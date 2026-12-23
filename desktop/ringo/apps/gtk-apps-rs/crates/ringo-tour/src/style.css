@@ -1,0 +1,172 @@
+/* Ringo Welcome Tour (`org.ringo.Tour`) — Liquid Glass + Light/Dark adaptive styling. */
+
+window.ringo-tour-window {
+  --tour-fg: #1c1c1e;
+  --tour-dim: rgba(28, 28, 30, 0.66);
+  --tour-card-bg: rgba(255, 255, 255, 0.78);
+  --tour-card-edge: rgba(0, 0, 0, 0.08);
+  --tour-card-shadow: rgba(0, 0, 0, 0.05);
+  --tour-code-bg: rgba(16, 20, 30, 0.06);
+  --tour-warn-bg: rgba(245, 158, 11, 0.14);
+  --tour-warn-edge: rgba(217, 119, 6, 0.42);
+  --tour-warn-fg: #92400e;
+  --tour-ok-bg: rgba(34, 197, 94, 0.15);
+  --tour-ok-fg: #15803d;
+  color: var(--tour-fg);
+}
+
+@media (prefers-color-scheme: dark) {
+  window.ringo-tour-window {
+    --tour-fg: #f3f5fa;
+    --tour-dim: rgba(235, 240, 250, 0.72);
+    --tour-card-bg: rgba(255, 255, 255, 0.065);
+    --tour-card-edge: rgba(255, 255, 255, 0.10);
+    --tour-card-shadow: rgba(0, 0, 0, 0.24);
+    --tour-code-bg: rgba(10, 14, 22, 0.76);
+    --tour-warn-bg: rgba(245, 158, 11, 0.16);
+    --tour-warn-edge: rgba(251, 191, 36, 0.44);
+    --tour-warn-fg: #fcd34d;
+    --tour-ok-bg: rgba(48, 209, 88, 0.18);
+    --tour-ok-fg: #51cf66;
+  }
+}
+
+window.ringo-tour-window .tour-header {
+  background: transparent;
+  box-shadow: none;
+  padding: 6px 12px 2px 12px;
+}
+
+window.ringo-tour-window button.tour-step-tab {
+  min-height: 28px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--tour-dim);
+  background-color: transparent;
+  border: 1px solid transparent;
+  transition: all 140ms ease;
+}
+
+window.ringo-tour-window button.tour-step-tab:hover {
+  background-color: var(--tour-card-bg);
+  color: var(--tour-fg);
+}
+
+window.ringo-tour-window button.tour-step-tab.is-current {
+  background-color: alpha(var(--accent-bg-color, #0a84ff), 0.18);
+  border-color: alpha(var(--accent-bg-color, #0a84ff), 0.42);
+  color: var(--accent-bg-color, #0a84ff);
+}
+
+window.ringo-tour-window .tour-step-kicker {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--accent-bg-color, #0a84ff);
+}
+
+window.ringo-tour-window .tour-slide-title {
+  font-size: 22px;
+  font-weight: 800;
+  color: var(--tour-fg);
+}
+
+window.ringo-tour-window .tour-slide-lead {
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--tour-dim);
+}
+
+window.ringo-tour-window .tour-card {
+  padding: 13px 15px;
+  border-radius: 13px;
+  background-color: var(--tour-card-bg);
+  border: 1px solid var(--tour-card-edge);
+  box-shadow: 0 2px 8px var(--tour-card-shadow);
+}
+
+window.ringo-tour-window .tour-card-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--tour-fg);
+}
+
+window.ringo-tour-window .tour-card-body {
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--tour-dim);
+}
+
+window.ringo-tour-window .tour-callout-ok {
+  padding: 12px 15px;
+  border-radius: 12px;
+  background-color: var(--tour-ok-bg);
+  border: 1px solid alpha(var(--tour-ok-fg), 0.36);
+}
+
+window.ringo-tour-window .tour-callout-ok-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--tour-ok-fg);
+}
+
+window.ringo-tour-window .tour-callout-warn {
+  padding: 12px 15px;
+  border-radius: 12px;
+  background-color: var(--tour-warn-bg);
+  border: 1px solid var(--tour-warn-edge);
+}
+
+window.ringo-tour-window .tour-callout-warn-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--tour-warn-fg);
+}
+
+window.ringo-tour-window .tour-badge {
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background-color: alpha(var(--accent-bg-color, #0a84ff), 0.16);
+  color: var(--accent-bg-color, #0a84ff);
+}
+
+window.ringo-tour-window .tour-copied-pill {
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background-color: var(--tour-ok-bg);
+  color: var(--tour-ok-fg);
+}
+
+window.ringo-tour-window textview.tour-code-view,
+window.ringo-tour-window textview.tour-code-view > text {
+  background-color: transparent;
+  color: var(--tour-fg);
+  font-family: "Fira Mono", "Noto Sans Mono CJK JP", "JetBrains Mono", monospace;
+  font-size: 11.5px;
+  line-height: 1.48;
+}
+
+window.ringo-tour-window .tour-code-frame {
+  border-radius: 10px;
+  background-color: var(--tour-code-bg);
+  border: 1px solid var(--tour-card-edge);
+  padding: 8px 10px;
+}
+
+window.ringo-tour-window .tour-footer {
+  padding: 10px 18px 14px 18px;
+  border-top: 1px solid var(--tour-card-edge);
+}
+
+window.ringo-tour-window .tour-page-counter {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--tour-dim);
+}

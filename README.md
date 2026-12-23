@@ -108,7 +108,7 @@
   <sub>システム管理 — CPU・メモリ・マルチ GPU・ローカル LLM・ストレージ監視、ファン制御、通信セキュリティを統合</sub>
 </p>
 
-- **標準アプリをすべて純 Rust + GTK4/libadwaita で内製**: テキストエディター（マルチタブ・検索置換）、関数電卓、画像ビューアー、Poppler PDF ビューアー、このコンピュータについて、ミュージック（GTK4 UI + ヘッドレス `cliamp-daemon-rs`）、AirDrop（LocalSend / KDE Connect 統合）、Android ミラーリング、AI エージェント共有記憶マネージャー（[`docs/AGENT-MEMORY.md`](docs/AGENT-MEMORY.md)）。
+- **標準アプリをすべて純 Rust + GTK4/libadwaita で内製**: テキストエディター（マルチタブ・検索置換）、関数電卓、画像ビューアー、Poppler PDF ビューアー、このコンピュータについて、**初回起動ツアーガイド（Ringo ツアーガイド）**、ミュージック（GTK4 UI + ヘッドレス `cliamp-daemon-rs`）、AirDrop（LocalSend / KDE Connect 統合）、Android ミラーリング、AI エージェント共有記憶マネージャー（[`docs/AGENT-MEMORY.md`](docs/AGENT-MEMORY.md)）。
 - **システム管理 (`system-manager-rs`)**: CPU・RAM・マルチ GPU（VRAM / 温度 / 使用率）・ローカル LLM（Strata）・ストレージをリアルタイム監視するアクティビティ画面に加え、汎用 hwmon ファン曲線制御（Fan Studio）・AI 利用枠・送受信パケット監視・不審通信検知・通信速度測定を 1 つのアプリに統合しています。
 
 ---
@@ -136,6 +136,7 @@
 | `ringo-files-rs` | Files(RS) — GTK4/libadwaita 既定ファイルマネージャー（`files-rs.portal` / `FileManager1` / Quick Look / zstd・7z 展開） |
 | `ringo-terminal-rs` | Ringo Terminal — Ghostty 互換の純 Rust 既定端末（GTK4/GSK 描画・Liquid Glass・アクセント連動） |
 | `ringo-software-rs` | ソフトウェア — Flatpak AppStream / Flathub 対応の GTK4/libadwaita ソフトウェアストア |
+| `ringo-tour-rs` | Ringo ツアーガイド — 初回起動時に自動表示されるグラフィカルな特徴・使い方・一括アップデート・AI 保守／手動保守ガイド |
 | `spotlight-rs` | Ringo Spotlight — アプリ・ローカルファイル・音楽・計算・AI 質問ランチャー |
 | `system-settings-rs` | システム設定 — 外観・ディスプレイ・ネットワーク・Bluetooth・キーボード・ノッチ・ソフトウェアアップデート・SPモード等を統合管理 |
 | `system-manager-rs` | システム管理 — リソース監視・ファン制御・通信セキュリティ統合アプリ |

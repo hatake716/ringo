@@ -229,8 +229,11 @@ class RingoInstallerTests(unittest.TestCase):
         expr = f"""
         let
           f = builtins.getFlake "{REPO_ROOT}";
-          pkgs = f.nixosConfigurations.ringo-8gb.config.environment.systemPackages;
-        in map (p: p.pname or p.name or "") pkgs
+          cfg = f.nixosConfigurations.ringo-8gb.config;
+        in {{
+          pkgs = map (p: p.pname or p.name or "") cfg.environment.systemPackages;
+          hasTourService = cfg.systemd.user.services ? ringo-tour-firstboot;
+        }}
         """
         proc = subprocess.run(
             ["nix", "eval", "--impure", "--json", "--expr", expr],
@@ -238,7 +241,9 @@ class RingoInstallerTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        names = json.loads(proc.stdout)
+        res = json.loads(proc.stdout)
+        names = res["pkgs"]
+        self.assertTrue(res["hasTourService"], "ringo-tour-firstboot systemd user service missing")
         for prefix in [
             "chromium-",
             "codex",
@@ -247,6 +252,7 @@ class RingoInstallerTests(unittest.TestCase):
             "chatgpt-",
             "claude-desktop",
             "antigravity-hub-",
+            "ringo-tour-rs",
         ]:
             self.assertTrue(
                 any(n == prefix or n.startswith(prefix) for n in names),

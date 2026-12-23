@@ -16,6 +16,7 @@ members = [
     "crates/ringo-image-viewer",
     "crates/ringo-pdf-viewer",
     "crates/ringo-software",
+    "crates/ringo-tour",
 ]
 
 [workspace.package]

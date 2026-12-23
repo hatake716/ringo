@@ -137,6 +137,10 @@
       "kind": "local",
       "note": "Ringo デスクトップ構成パッケージ (ringo-tools-rs)。pkgs/ringo-tools-rs.nix で管理。"
     },
+    "ringo-tour-rs": {
+      "kind": "local",
+      "note": "Ringo 初回起動グラフィカルツアーガイドの Rust + GTK4/libadwaita 版 (desktop/ringo/apps/gtk-apps-rs/crates/ringo-tour)。"
+    },
     "services-rs": {
       "kind": "local",
       "note": "常駐・定期サービスおよび Windows 11 VM 制御群の Rust 実装 (apps/services-rs: nix-spotlight-mouse / sunshine-tray / tailscale-tray / win11-usb-tray / win11-usb-switch / win11-reboot-watch / win11-gpu / win11-vfio / win11-qemu-hook / win11-gpu-hook-upgrade / win11-looking-glass / win11-release-idle-sd / win11-install-sd-handoff / win11-prepare / fan-studio-daemon / network-access-monitor / outbound-monitor / steam-dual-gpu-defaults / blendfarm-server / kdeconnect-daemon)。cargo test --workspace とパッケージビルドで確認。"

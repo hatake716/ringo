@@ -18,5 +18,6 @@
     ringo-pdf-viewer-rs
     ringo-software-rs
     ringo-terminal-rs
+    ringo-tour-rs
   ];
 }

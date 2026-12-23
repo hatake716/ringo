@@ -78,7 +78,8 @@ rustPlatform.buildRustPackage {
       ringo-text-editor-bin \
       ringo-image-viewer-bin \
       ringo-pdf-viewer-bin \
-      ringo-software-bin; do
+      ringo-software-bin \
+      ringo-tour-bin; do
       test -x "$out/bin/$bin"
     done
     runHook postInstallCheck

@@ -1012,6 +1012,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ringo-tour"
+version = "0.1.0"
+dependencies = [
+ "app-common",
+ "cairo-rs",
+ "common-glass",
+ "gio",
+ "glib",
+ "gtk4",
+ "libadwaita",
+ "pango",
+ "ringo-common",
+]
+
+[[package]]
 name = "rusqlite"
 version = "0.32.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

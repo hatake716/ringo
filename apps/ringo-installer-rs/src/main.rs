@@ -1240,9 +1240,9 @@ fn show_complete(
             out_dir.display()
         )
     } else if t.ja() {
-        "USB メディアを取り外してから再起動してください。\n初期状態から Chromium・Codex・Claude Code・Antigravity（CLI & デスクトップアプリ）が利用できます。\nGPU・仮想化・追加ストレージ・アプリ拡張（SPモード）は、起動後に「システム設定 → システム → Ringo SPモード」の専用プロンプトを AI エージェントへ渡して簡単に構成できます。".to_string()
+        "USB メディアを取り外してから再起動してください。\n初回ログイン時には「Ringo ツアーガイド」が自動で開き、使い方・初回推奨のソフトウェア一括アップデート・AI エージェントによる日常保守＆アプリ追加方法を案内します。\n初期状態から Chromium・Codex・Claude Code・Antigravity（CLI & デスクトップアプリ）が利用でき、SP 拡張も「システム設定 → システム → Ringo SPモード」の専用プロンプトから簡単に依頼できます。".to_string()
     } else {
-        "Remove the USB installation media before rebooting.\nChromium, Codex, Claude Code, and Antigravity (CLI & Desktop apps) are preinstalled.\nFor GPU, VM, storage, and app extensions (SP Mode), open System Settings -> System -> Ringo SP Mode after boot and paste the tailored prompt into your AI agent.".to_string()
+        "Remove the USB installation media before rebooting.\nOn first login, the graphical Ringo Welcome Tour launches automatically to guide you through Ringo features, the recommended bulk Software Update, and AI-assisted maintenance & app installation.\nChromium, Codex, Claude Code, and Antigravity (CLI & Desktop apps) are preinstalled, and SP extensions are available via prompts in System Settings -> System -> Ringo SP Mode.".to_string()
     };
     if !dry_run && answers.is_dual_boot() {
         desc.push_str(if t.ja() {

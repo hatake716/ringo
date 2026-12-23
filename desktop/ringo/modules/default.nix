@@ -9,6 +9,7 @@
     ./tailscale-tray.nix
     ./win11-usb-tray.nix
     ./apps.nix
+    ./tour.nix
     ./fan-studio.nix
   ];
 }

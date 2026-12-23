@@ -1,0 +1,20 @@
+[package]
+name = "ringo-tour"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ringo-tour-bin"
+path = "src/main.rs"
+
+[dependencies]
+adw = { workspace = true }
+cairo = { workspace = true }
+gio = { workspace = true }
+glib = { workspace = true }
+gtk = { workspace = true }
+pango = { workspace = true }
+app-common = { path = "../app-common" }
+common-glass = { path = "../common-glass" }
+ringo-common = { workspace = true }
