@@ -10,6 +10,7 @@
 [![Rust](https://img.shields.io/badge/Compositor%20%26%20Apps-Pure%20Rust-000000?logo=rust&logoColor=white)](desktop/ringo/shell/ringo-shell-rs/)
 [![Wayland](https://img.shields.io/badge/Display-Smithay%20Wayland-FFBC00?logo=wayland&logoColor=black)](desktop/ringo/shell/ringo-shell-rs/)
 [![GTK4](https://img.shields.io/badge/UI-GTK4%20%2F%20libadwaita-4A86CF?logo=gtk&logoColor=white)](desktop/ringo/apps/gtk-apps-rs/)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 </div>
 
@@ -233,3 +234,21 @@ nix flake check --no-build --no-update-lock-file
 ├── lib/install-config.nix      # インストール設定 (ringo-install.json) ローダー
 └── docs/                       # ドキュメント・Ringo マーク・スクリーンショット（docs/assets/*, AGENT-MEMORY.md）
 ```
+
+---
+
+## ライセンス
+
+Copyright © 2026 hatake716
+
+このリポジトリ全体および結合配布物は **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** のもとで公開されています。全文は [`LICENSE`](LICENSE) を参照してください。
+
+各コンポーネントはそれぞれの `Cargo.toml` / 同梱ライセンスファイルに記載のライセンス（いずれも `GPL-3.0-or-later` 互換）に従います。
+
+| ライセンス | 主な対象コンポーネント |
+|---|---|
+| **GPL-3.0-or-later** | `ringo-shell-rs`（コンポジタ・UI・IPC）、`ringo-liquid-glass-rs`、`ringo-menu-bar-rs`、`ringo-global-menu-rs` |
+| **GPL-2.0-or-later** | `ringo-dock-rs`、`apps/steel-legend-rgb`（[`COPYING`](apps/steel-legend-rgb/COPYING)） |
+| **MIT** ([`LICENSES/MIT.txt`](LICENSES/MIT.txt)) | `ringo-common`、`ringo-tools-rs`、`ringo-notch-rs`、`ringo-files-rs`、`ringo-terminal-rs`、`gtk-apps-rs`、`spotlight-rs`、`music-rs`、`web-launchers-rs`、`ringo-installer-rs`、`x-viewer-rs`、`elecom-mouse`、`services-rs`、`cleanup-temp-rs`、`package-update-rs`、`steam-dual-gpu-rs`、`strata-rs` 等 |
+
+※ `pkgs/` 配下の外部パッケージレシピ・パッチおよびサードパーティ製資産・壁紙・テーマは、各アップストリームのライセンスに従います。
