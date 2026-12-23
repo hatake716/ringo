@@ -6,4 +6,15 @@ enable-quick-settings-animation=false
 application-glass-all-windows=false
 application-window-whitelist=['org.ringo.FilesRs']
 blur-method=1
+dock-tint-strength=1.0
+menu-tint-strength=1.0
+panel-menu-tint-strength=1.0
+notification-tint-strength=1.0
+quick-settings-tint-strength=1.0
+osd-tint-strength=1.0
+application-tint-strength=1.0
+desktop-menu-tint-strength=1.0
+top-bar-tint-strength=1.0
+desktop-widget-tint-strength=1.0
+launcher-tint-strength=1.0
 

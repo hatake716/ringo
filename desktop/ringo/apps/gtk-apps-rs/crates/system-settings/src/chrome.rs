@@ -1749,7 +1749,7 @@ mod tests {
         assert!(one.contains("96%"));
         assert!(one.contains("98%"));
 
-        assert_eq!(build_glass_css(f64::NAN), build_glass_css(0.6));
+        assert_eq!(build_glass_css(f64::NAN), build_glass_css(common_glass::DEFAULT_TINT));
     }
 
     #[test]

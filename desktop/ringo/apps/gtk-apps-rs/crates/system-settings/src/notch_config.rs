@@ -221,16 +221,16 @@ pub const BLUR_PRESETS: &[BlurPreset] = &[
 
 pub const BLUR_RADIUS_MIN: i32 = 0;
 pub const BLUR_RADIUS_MAX: i32 = 64;
-pub const BLUR_DEFAULT_ENABLED: bool = true;
-pub const BLUR_DEFAULT_PRESET: &str = "clear";
-pub const BLUR_DEFAULT_COLLAPSED: i32 = 12;
-pub const BLUR_DEFAULT_EXPANDED: i32 = 24;
+pub const BLUR_DEFAULT_ENABLED: bool = false;
+pub const BLUR_DEFAULT_PRESET: &str = "liquid";
+pub const BLUR_DEFAULT_COLLAPSED: i32 = 18;
+pub const BLUR_DEFAULT_EXPANDED: i32 = 36;
 
 pub fn blur_preset(id: &str) -> &'static BlurPreset {
     BLUR_PRESETS
         .iter()
         .find(|p| p.id == id)
-        .unwrap_or(&BLUR_PRESETS[2])
+        .unwrap_or(&BLUR_PRESETS[0])
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -343,7 +343,7 @@ fn clamp_finite(v: f64, def: f64, (min, max): (f64, f64)) -> f64 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BlurConfig {
-    #[serde(default = "default_true")]
+    #[serde(default = "default_blur_enabled")]
     pub enabled: bool,
     #[serde(default = "default_blur_preset")]
     pub preset: String,
@@ -353,6 +353,9 @@ pub struct BlurConfig {
     pub expanded_radius: i32,
 }
 
+fn default_blur_enabled() -> bool {
+    BLUR_DEFAULT_ENABLED
+}
 fn default_blur_preset() -> String {
     BLUR_DEFAULT_PRESET.to_string()
 }
@@ -984,5 +987,11 @@ mod tests {
         assert_eq!(blur.preset, BLUR_DEFAULT_PRESET);
         assert_eq!(blur.collapsed_radius, BLUR_RADIUS_MIN);
         assert_eq!(blur.expanded_radius, BLUR_RADIUS_MAX);
+
+        let def_blur = BlurConfig::default();
+        assert!(!def_blur.enabled);
+        assert_eq!(def_blur.preset, "liquid");
+        assert_eq!(def_blur.collapsed_radius, 18);
+        assert_eq!(def_blur.expanded_radius, 36);
     }
 }

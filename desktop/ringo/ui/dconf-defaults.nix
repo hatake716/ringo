@@ -57,6 +57,7 @@ in
   # は利用者のデータベースに残っているので、apply-ringo-desktop (./apply.nix)
   # がその値のときだけ消し、ここの既定値が効くようにする。
   "org/gnome/desktop/interface" = {
+    color-scheme = "prefer-dark";
     gtk-theme = "Ringo-Dark";
     icon-theme = "Ringo-Icons-Dark";
 
@@ -68,6 +69,26 @@ in
     # 設定アプリの「バッテリー残量を数字で表示」(schema.rs) が同じキーを
     # 書くので desktopSettings には置かない (./apply.nix の衝突の検査)。
     show-battery-percentage = true;
+  };
+
+  # Ringo の既定外観 (ダークモード・透明度最低 = 色付き 1.0)。
+  # システムの dconf 既定層にのみ置くため、設定アプリで変更すれば利用者の値が優先される。
+  "org/ringo/shell/extensions/desktop" = {
+    appearance-auto = false;
+    glass-tint = 1.0;
+  };
+  "org/ringo/shell/extensions/liquid-glass" = {
+    dock-tint-strength = 1.0;
+    menu-tint-strength = 1.0;
+    panel-menu-tint-strength = 1.0;
+    notification-tint-strength = 1.0;
+    quick-settings-tint-strength = 1.0;
+    osd-tint-strength = 1.0;
+    application-tint-strength = 1.0;
+    desktop-menu-tint-strength = 1.0;
+    top-bar-tint-strength = 1.0;
+    desktop-widget-tint-strength = 1.0;
+    launcher-tint-strength = 1.0;
   };
 
   # DING (デスクトップのアイコン、desktop/ringo/ui/extensions.nix の

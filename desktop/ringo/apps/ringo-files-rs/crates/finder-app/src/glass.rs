@@ -21,7 +21,7 @@ const ACCENT_COLOR_KEY: &str = "accent-color";
 const WM_PREFS_SCHEMA: &str = "org.gnome.desktop.wm.preferences";
 const BUTTON_LAYOUT_KEY: &str = "button-layout";
 const SCHEMA_DIR_ENV: &str = "RINGO_DESKTOP_SCHEMA_DIR";
-const DEFAULT_TINT: f64 = 0.25;
+const DEFAULT_TINT: f64 = 1.0;
 const DEFAULT_BUTTON_LAYOUT: &str = "close,minimize,maximize:";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -35,7 +35,7 @@ pub struct GlassThemeState {
 impl Default for GlassThemeState {
     fn default() -> Self {
         Self {
-            dark: false,
+            dark: true,
             glass_tint: DEFAULT_TINT,
             button_layout: DEFAULT_BUTTON_LAYOUT.to_string(),
             accent_hex: None,
@@ -906,7 +906,6 @@ mod tests {
         assert!(high_one.contains("@define-color finder_bg rgba(35, 35, 38, 0.980);"));
 
         let nan_css = generate_dynamic_css(&GlassThemeState {
-            dark: false,
             glass_tint: f64::NAN,
             ..Default::default()
         });

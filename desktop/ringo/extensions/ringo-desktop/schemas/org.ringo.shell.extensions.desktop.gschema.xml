@@ -49,7 +49,7 @@
 
     <key name="glass-tint" type="d">
       <range min="0.0" max="1.0"/>
-      <default>0.6</default>
+      <default>1.0</default>
       <summary>Liquid Glass の濃さ</summary>
       <description>
         macOS 27 のシステム設定 > 外観 にある Liquid Glass のスライダーに

@@ -169,7 +169,7 @@ fn build_blur_group(page: &adw::PreferencesPage, config: &Rc<RefCell<ConfigStore
     let sel_idx = BLUR_PRESETS
         .iter()
         .position(|p| p.id == blur.preset)
-        .unwrap_or(2) as u32;
+        .unwrap_or(0) as u32;
 
     let preset_row = adw::ComboRow::builder()
         .title(tr_markup("Glass Preset"))

@@ -113,7 +113,7 @@ mod tests {
 
         assert_eq!(glass_tint_css(-1.0), low);
         assert_eq!(glass_tint_css(2.5), high);
-        assert_eq!(glass_tint_css(f64::NAN), mid);
+        assert_eq!(glass_tint_css(f64::NAN), glass_tint_css(glass::DEFAULT_TINT));
     }
 
     #[test]

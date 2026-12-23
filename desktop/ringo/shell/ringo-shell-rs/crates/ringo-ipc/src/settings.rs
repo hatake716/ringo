@@ -249,7 +249,7 @@ pub struct LiquidGlassSettings {
 
 impl Default for LiquidGlassSettings {
     fn default() -> Self {
-        Self::uniform(0.60)
+        Self::uniform(1.0)
     }
 }
 
@@ -525,9 +525,9 @@ pub struct RingoSettingsSnapshot {
 impl Default for RingoSettingsSnapshot {
     fn default() -> Self {
         Self {
-            appearance: AppearanceMode::Light,
+            appearance: AppearanceMode::Dark,
             appearance_auto: false,
-            glass_tint: 0.60,
+            glass_tint: 1.0,
             liquid_glass: LiquidGlassSettings::default(),
             wallpaper_uri_light: String::new(),
             wallpaper_uri_dark: String::new(),
@@ -917,7 +917,7 @@ pub fn read_ringo_settings() -> RingoSettingsSnapshot {
     let shared_tint = parse_f64_opt(&ringo, "liquid-glass/dock-tint-strength")
         .or_else(|| parse_f64_opt(&ringo, "desktop/glass-tint"))
         .or_else(|| parse_f64_opt(&ringo, "liquid-glass/menu-tint-strength"))
-        .unwrap_or(0.60)
+        .unwrap_or(1.0)
         .clamp(0.0, 1.0);
     snap.glass_tint = shared_tint;
     snap.liquid_glass = LiquidGlassSettings {
@@ -1444,9 +1444,12 @@ mod tests {
         assert!(snap.mouse.left_handed);
         assert!(snap.mouse.middle_click_emulation);
 
-        // Verify defaults when keys are omitted (matches gsettings-desktop-schemas).
+        // Verify defaults when keys are omitted (matches gsettings-desktop-schemas & Ringo defaults).
         let mut def = RingoSettingsSnapshot::default();
         apply_peripheral_settings(&HashMap::new(), &mut def);
+        assert_eq!(def.appearance, AppearanceMode::Dark);
+        assert!((def.glass_tint - 1.0).abs() < 1e-6);
+        assert!((def.liquid_glass.dock_tint - 1.0).abs() < 1e-6);
         assert!(def.touchpad.natural_scroll);
         assert!(def.touchpad.tap_to_click);
         assert!(def.touchpad.two_finger_scrolling_enabled);
