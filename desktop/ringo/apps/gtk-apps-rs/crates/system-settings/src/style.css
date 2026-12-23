@@ -1123,3 +1123,123 @@ window.macos-system-settings button.settings-sound-icon-btn:checked {
   background-color: alpha(var(--accent-bg-color, @liquid_accent), 0.14);
   color: var(--accent-bg-color, @liquid_accent);
 }
+
+/* ==================================================================
+ * ソフトウェアアップデート（進行状況シークバー + ターミナル出力）
+ * ================================================================== */
+
+window.macos-system-settings button.software-update-action-btn {
+  min-height: 28px;
+  min-width: 108px;
+  padding: 0 14px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+window.macos-system-settings .software-update-console-card {
+  padding: 14px;
+  border-radius: 12px;
+  background-color: var(--ss-card-bg);
+  border: 1px solid var(--ss-card-edge);
+  box-shadow:
+    inset 0 1px var(--ss-card-highlight),
+    0 2px 8px var(--ss-card-shadow);
+}
+
+window.macos-system-settings .software-update-runner-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings .software-update-badge {
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background-color: alpha(var(--accent-bg-color, @liquid_accent), 0.16);
+  color: var(--accent-bg-color, @liquid_accent);
+}
+
+window.macos-system-settings .software-update-badge.is-success {
+  background-color: rgba(48, 209, 88, 0.18);
+  color: #28a745;
+}
+
+window.macos-system-settings .software-update-badge.is-error {
+  background-color: rgba(255, 69, 58, 0.18);
+  color: #e03131;
+}
+
+@media (prefers-color-scheme: dark) {
+  window.macos-system-settings .software-update-badge.is-success {
+    color: #51cf66;
+  }
+
+  window.macos-system-settings .software-update-badge.is-error {
+    color: #ff6b6b;
+  }
+}
+
+window.macos-system-settings button.software-update-mini-btn {
+  min-height: 24px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+window.macos-system-settings .software-update-phase-label {
+  font-size: 12px;
+  color: var(--ss-dim);
+}
+
+window.macos-system-settings .software-update-percent-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings progressbar.software-update-progress trough {
+  min-height: 10px;
+  border-radius: 999px;
+  background-color: var(--ss-switch-off);
+  border: 1px solid var(--ss-switch-edge);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.10);
+}
+
+window.macos-system-settings progressbar.software-update-progress progress {
+  min-height: 10px;
+  border-radius: 999px;
+  border: none;
+  box-shadow: none;
+  background-color: var(--accent-bg-color, @liquid_accent);
+  transition: background-color 180ms ease;
+}
+
+window.macos-system-settings progressbar.software-update-progress.is-success progress {
+  background-color: #30d158;
+}
+
+window.macos-system-settings progressbar.software-update-progress.is-error progress {
+  background-color: #ff453a;
+}
+
+window.macos-system-settings scrolledwindow.software-update-terminal-scroller {
+  margin-top: 2px;
+  border-radius: 10px;
+  background-color: #14171f;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+
+window.macos-system-settings textview.software-update-terminal,
+window.macos-system-settings textview.software-update-terminal > text {
+  background-color: #14171f;
+  color: #e6edf3;
+  font-family: "Fira Mono", "JetBrains Mono", monospace;
+  font-size: 11.5px;
+  line-height: 1.42;
+}

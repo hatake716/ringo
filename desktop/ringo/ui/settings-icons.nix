@@ -109,6 +109,10 @@ let
       source = whiteSurSettingsIcon "preferences-system";
     }
     {
+      id = "software-update";
+      source = whiteSurSettingsIcon "system-software-update";
+    }
+    {
       id = "region";
       source = whiteSurSettingsIcon "cs-region";
     }

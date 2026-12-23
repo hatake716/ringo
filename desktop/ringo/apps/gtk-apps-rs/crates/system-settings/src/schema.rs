@@ -68,6 +68,7 @@ pub enum CustomPageKind {
     Displays,
     Keyboard,
     System,
+    SoftwareUpdate,
     Power,
 }
 
@@ -95,6 +96,7 @@ pub const SIDEBAR_ORDER: &[&str] = &[
     "app-notifications",
     "sound",
     "system",
+    "software-update",
     "appearance",
     "control-center",
     "accessibility",
@@ -124,6 +126,7 @@ pub fn search_aliases(panel_id: &str) -> &'static str {
         "notifications" => "通知 バナー notification",
         "applications" => "既定 アプリ 権限 バックグラウンド 自動起動 通知 カメラ マイク 位置情報 default apps background autostart notifications",
         "system" => "一般 バージョン メモリ CPU ストレージ 地域 言語 キーボード 配列 日本語 英語 about language keyboard layout locale SPモード SP mode 8GB 省メモリ 拡張機能 Dropbox Google Drive Steam VM Strata Sunshine Tailscale GPU ROCm RAID",
+        "software-update" => "ソフトウェアアップデート アップデート 更新 software update upgrade flatpak nixpkgs home-manager flake ringo 独自パッケージ 一括 rebuild switch",
         "keyboard" => "キーボード 入力 リピート 連続入力 ショートカット キーバインド shortcut keybinding omarchy キーボード配列 配列 日本語 英語 JIS US layout",
         "power" => "電源 バッテリー 省電力 明るさ 輝度 ディスプレイ 詳細設定 battery brightness display",
         "printers" => "印刷 プリンタ プリンター printer 追加 検出 用紙 ドライバ PPD 両面 CUPS",
@@ -561,6 +564,12 @@ pub const PANELS: &[PanelDef] = &[
         content: PanelContent::Custom(CustomPageKind::System),
     },
     PanelDef {
+        id: "software-update",
+        title: "ソフトウェアアップデート",
+        icon: "ringo-settings-software-update",
+        content: PanelContent::Custom(CustomPageKind::SoftwareUpdate),
+    },
+    PanelDef {
         id: "trackpad",
         title: "トラックパッド",
         icon: "ringo-settings-mouse",
@@ -659,6 +668,7 @@ pub const PANELS: &[PanelDef] = &[
 pub fn find_panel(id: &str) -> Option<&'static PanelDef> {
     let resolved = match id {
         "menubar" | "notch" => "control-center",
+        "update" | "updates" => "software-update",
         other => other,
     };
     PANELS.iter().find(|panel| panel.id == resolved)

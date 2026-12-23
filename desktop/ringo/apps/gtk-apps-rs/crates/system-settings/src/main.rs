@@ -18,6 +18,7 @@ mod notifications;
 mod power;
 mod printers;
 mod schema;
+mod software_update;
 mod sound;
 mod sp_mode;
 mod style;
@@ -491,6 +492,7 @@ fn build_custom_page(kind: CustomPageKind) -> gtk::Box {
         CustomPageKind::Displays => displays::build_displays_page(),
         CustomPageKind::Keyboard => keyboard::build_keyboard_page(),
         CustomPageKind::System => system::build_system_page(),
+        CustomPageKind::SoftwareUpdate => software_update::build_software_update_page(),
         CustomPageKind::Power => power::build_power_page(),
     }
 }
@@ -935,10 +937,19 @@ mod tests {
     fn schema_panels_and_sidebar_order_match() {
         let panel_ids: HashSet<&str> = PANELS.iter().map(|p| p.id).collect();
         assert_eq!(panel_ids.len(), PANELS.len(), "duplicate panel IDs");
-        assert_eq!(SIDEBAR_ORDER.len(), 21);
+        assert_eq!(SIDEBAR_ORDER.len(), 22);
         for &id in SIDEBAR_ORDER {
             assert!(panel_ids.contains(id), "missing panel: {id}");
         }
+        let system_pos = SIDEBAR_ORDER
+            .iter()
+            .position(|&id| id == "system")
+            .expect("system in SIDEBAR_ORDER");
+        assert_eq!(SIDEBAR_ORDER[system_pos + 1], "software-update");
+        assert_eq!(
+            schema::find_panel("update").map(|p| p.id),
+            Some("software-update")
+        );
         assert!(!panel_ids.contains("color"));
         assert!(!SIDEBAR_ORDER.contains(&"color"));
         let display_pos = SIDEBAR_ORDER

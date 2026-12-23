@@ -1,0 +1,2476 @@
+//! Software Update (`ソフトウェアアップデート`) panel for Ringo System Settings.
+//!
+//! Provides one-click update -> `nixos-rebuild switch` workflows for:
+//! 1. Flatpak (user & system apps)
+//! 2. nixpkgs (nixpkgs + home-manager flake inputs)
+//! 3. Ringo custom packages (`package-update` validate/check/update)
+//! 4. All-in-one batch update (nixpkgs + Ringo custom packages + Flatpak + rebuild switch)
+//!
+//! While running, displays a determinate progress seek bar (0%..100%) and a live
+//! terminal console view streaming the raw command output via a Linux PTY.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::ffi::CStr;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{FromRawFd, RawFd};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use adw::prelude::*;
+use serde_json::Value;
+
+use crate::helpers;
+
+const DEFAULT_NIXOS_DIR: &str = "/etc/nixos";
+const ACTIVE_SP_CONFIG_PATH: &str = "/etc/ringo/sp-mode-active.json";
+const SUDO_BIN: &str = "/run/wrappers/bin/sudo";
+const NIX_BIN: &str = "/run/current-system/sw/bin/nix";
+const NIXOS_REBUILD_BIN: &str = "/run/current-system/sw/bin/nixos-rebuild";
+const FLATPAK_BIN: &str = "/run/current-system/sw/bin/flatpak";
+const PACKAGE_UPDATE_BIN: &str = "/run/current-system/sw/bin/package-update";
+
+const MAX_TERMINAL_LINES: i32 = 4000;
+
+/// Sensitive password wrapper that scrubs its backing buffer on drop.
+struct SecretPassword {
+    bytes: Vec<u8>,
+}
+
+impl SecretPassword {
+    fn new(raw: String) -> Self {
+        Self {
+            bytes: raw.into_bytes(),
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes).unwrap_or("")
+    }
+}
+
+impl Drop for SecretPassword {
+    fn drop(&mut self) {
+        for b in &mut self.bytes {
+            // SAFETY: `b` points to a valid mutable byte owned exclusively by `self`.
+            unsafe {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        self.bytes.clear();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateTarget {
+    Flatpak,
+    Nixpkgs,
+    RingoPackages,
+    All,
+}
+
+impl UpdateTarget {
+    pub const ALL: &'static [UpdateTarget] = &[
+        UpdateTarget::Flatpak,
+        UpdateTarget::Nixpkgs,
+        UpdateTarget::RingoPackages,
+        UpdateTarget::All,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            UpdateTarget::Flatpak => "Flatpak",
+            UpdateTarget::Nixpkgs => "nixpkgs",
+            UpdateTarget::RingoPackages => "Ringo独自パッケージ",
+            UpdateTarget::All => "一括アップデート",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            UpdateTarget::Flatpak => {
+                "user / system の Flatpak アプリを更新し、nixos-rebuild switch まで実行"
+            }
+            UpdateTarget::Nixpkgs => {
+                "nixpkgs と home-manager（flake.lock）を更新し、nixos-rebuild switch まで実行"
+            }
+            UpdateTarget::RingoPackages => {
+                "pkgs/ 配下の自動更新対象（sources.json）を更新・検証し、nixos-rebuild switch まで実行"
+            }
+            UpdateTarget::All => {
+                "nixpkgs・Ringo独自パッケージ・Flatpak をまとめて更新し、nixos-rebuild switch まで一括完了"
+            }
+        }
+    }
+
+    pub fn icon_name(self) -> &'static str {
+        match self {
+            UpdateTarget::Flatpak => "system-software-install-symbolic",
+            UpdateTarget::Nixpkgs => "software-update-available-symbolic",
+            UpdateTarget::RingoPackages => "package-x-generic-symbolic",
+            UpdateTarget::All => "emblem-synchronizing-symbolic",
+        }
+    }
+
+    pub fn button_label(self) -> &'static str {
+        match self {
+            UpdateTarget::All => "一括アップデート",
+            _ => "アップデート",
+        }
+    }
+
+    pub fn is_primary(self) -> bool {
+        matches!(self, UpdateTarget::All)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SystemSummary {
+    nixos_dir: PathBuf,
+    flake_target: String,
+    profile_label: String,
+    nixpkgs_label: String,
+    ringo_packages_label: String,
+}
+
+fn nixos_dir() -> PathBuf {
+    std::env::var_os("RINGO_NIXOS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_NIXOS_DIR))
+}
+
+fn resolve_executable(preferred: &str, fallback: &str) -> String {
+    if Path::new(preferred).is_file() {
+        preferred.to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
+fn resolve_flake_target_from_json(
+    overrides_raw: Option<&str>,
+    active_raw: Option<&str>,
+) -> (&'static str, &'static str) {
+    for raw in [overrides_raw, active_raw].into_iter().flatten() {
+        if let Ok(val) = serde_json::from_str::<Value>(raw) {
+            if let Some(enabled) = val.get("spModeEnabled").and_then(Value::as_bool) {
+                return if enabled {
+                    ("#ringo-sp", "SPモード (#ringo-sp)")
+                } else {
+                    ("#ringo", "標準 8 GB (#ringo)")
+                };
+            }
+        }
+    }
+    ("#nixos", "既定構成 (#nixos)")
+}
+
+fn parse_flake_lock_summary(raw: &str) -> Option<(String, Option<i64>)> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let locked = val.get("nodes")?.get("nixpkgs")?.get("locked")?;
+    let rev = locked.get("rev")?.as_str()?;
+    let short_rev: String = rev.chars().take(7).collect();
+    let last_modified = locked.get("lastModified").and_then(Value::as_i64);
+    Some((short_rev, last_modified))
+}
+
+fn format_unix_date(ts: i64) -> Option<String> {
+    let dt = glib::DateTime::from_unix_local(ts).ok()?;
+    dt.format("%Y-%m-%d").ok().map(|s| s.to_string())
+}
+
+fn parse_ringo_packages_summary(
+    update_config_raw: Option<&str>,
+    sources_raw: Option<&str>,
+) -> String {
+    let total_pkgs = update_config_raw
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.get("packages").and_then(Value::as_object).map(|m| m.len()))
+        .unwrap_or(0);
+
+    let tracked: BTreeMap<String, String> = sources_raw
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .map(|obj| {
+            obj.into_iter()
+                .filter_map(|(name, entry)| {
+                    let ver = entry.get("version").and_then(Value::as_str)?.to_string();
+                    Some((name, ver))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if total_pkgs == 0 && tracked.is_empty() {
+        return "情報なし".to_string();
+    }
+    if tracked.is_empty() {
+        return format!("登録 {total_pkgs} 件（自動更新対象なし）");
+    }
+    let preview: Vec<String> = tracked
+        .iter()
+        .take(3)
+        .map(|(name, ver)| format!("{name} {ver}"))
+        .collect();
+    let suffix = if tracked.len() > 3 {
+        format!(" 他 {} 件", tracked.len() - 3)
+    } else {
+        String::new()
+    };
+    format!(
+        "全 {total_pkgs} 件 / 自動更新 {} 件（{}{suffix}）",
+        tracked.len(),
+        preview.join(", ")
+    )
+}
+
+fn collect_system_summary() -> SystemSummary {
+    let dir = nixos_dir();
+    let overrides_raw = std::fs::read_to_string(dir.join("sp-mode-overrides.json")).ok();
+    let active_raw = std::fs::read_to_string(ACTIVE_SP_CONFIG_PATH).ok();
+    let (flake_target, profile_label) =
+        resolve_flake_target_from_json(overrides_raw.as_deref(), active_raw.as_deref());
+
+    let nixpkgs_label = std::fs::read_to_string(dir.join("flake.lock"))
+        .ok()
+        .and_then(|raw| parse_flake_lock_summary(&raw))
+        .map(|(rev, ts)| match ts.and_then(format_unix_date) {
+            Some(date) => format!("{date} ({rev})"),
+            None => rev,
+        })
+        .unwrap_or_else(|| "不明".to_string());
+
+    let cfg_raw = std::fs::read_to_string(dir.join("pkgs/update-config.json")).ok();
+    let src_raw = std::fs::read_to_string(dir.join("pkgs/sources.json")).ok();
+    let ringo_packages_label =
+        parse_ringo_packages_summary(cfg_raw.as_deref(), src_raw.as_deref());
+
+    SystemSummary {
+        nixos_dir: dir,
+        flake_target: flake_target.to_string(),
+        profile_label: profile_label.to_string(),
+        nixpkgs_label,
+        ringo_packages_label,
+    }
+}
+
+// ============================================================================
+// Streaming UTF-8 decoder & ANSI terminal parser
+// ============================================================================
+
+#[derive(Default)]
+struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        if let Ok(valid) = std::str::from_utf8(&self.pending[..valid_up_to]) {
+                            out.push_str(valid);
+                        }
+                    }
+                    match err.error_len() {
+                        Some(invalid_len) => {
+                            out.push('\u{FFFD}');
+                            self.pending.drain(..valid_up_to + invalid_len);
+                        }
+                        None => {
+                            self.pending.drain(..valid_up_to);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn flush(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let s = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        s
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AnsiStyle {
+    fg: Option<u8>, // 0..=15 standard + bright ANSI colors
+    bold: bool,
+    dim: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TerminalEvent {
+    Append { text: String, style: AnsiStyle },
+    Newline,
+    CarriageReturn,
+    ClearCurrentLine,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AnsiParseState {
+    Normal,
+    Esc,
+    Csi(Vec<u8>),
+    Osc { saw_esc: bool },
+}
+
+struct AnsiStreamParser {
+    state: AnsiParseState,
+    style: AnsiStyle,
+}
+
+impl AnsiStreamParser {
+    fn new() -> Self {
+        Self {
+            state: AnsiParseState::Normal,
+            style: AnsiStyle::default(),
+        }
+    }
+
+    fn feed(&mut self, text: &str) -> Vec<TerminalEvent> {
+        let mut events = Vec::new();
+        let mut buf = String::new();
+        let mut buf_style = self.style;
+
+        let flush_buf = |buf: &mut String, style: AnsiStyle, events: &mut Vec<TerminalEvent>| {
+            if !buf.is_empty() {
+                events.push(TerminalEvent::Append {
+                    text: std::mem::take(buf),
+                    style,
+                });
+            }
+        };
+
+        for ch in text.chars() {
+            match &mut self.state {
+                AnsiParseState::Normal => match ch {
+                    '\x1b' => {
+                        flush_buf(&mut buf, buf_style, &mut events);
+                        self.state = AnsiParseState::Esc;
+                    }
+                    '\r' => {
+                        flush_buf(&mut buf, buf_style, &mut events);
+                        events.push(TerminalEvent::CarriageReturn);
+                    }
+                    '\n' => {
+                        flush_buf(&mut buf, buf_style, &mut events);
+                        events.push(TerminalEvent::Newline);
+                    }
+                    '\x08' => {
+                        // Backspace: drop last buffered char if present.
+                        buf.pop();
+                    }
+                    c if c.is_control() && c != '\t' => {}
+                    c => {
+                        if buf.is_empty() {
+                            buf_style = self.style;
+                        } else if buf_style != self.style {
+                            flush_buf(&mut buf, buf_style, &mut events);
+                            buf_style = self.style;
+                        }
+                        buf.push(c);
+                    }
+                },
+                AnsiParseState::Esc => match ch {
+                    '[' => {
+                        self.state = AnsiParseState::Csi(Vec::new());
+                    }
+                    ']' => {
+                        self.state = AnsiParseState::Osc { saw_esc: false };
+                    }
+                    '(' | ')' | '*' | '+' => {
+                        // Charset designation; ignore the next byte safely by returning to Normal.
+                        self.state = AnsiParseState::Normal;
+                    }
+                    _ => {
+                        self.state = AnsiParseState::Normal;
+                    }
+                },
+                AnsiParseState::Csi(params) => {
+                    if ch.is_ascii() {
+                        let b = ch as u8;
+                        if (0x40..=0x7E).contains(&b) {
+                            let raw = std::mem::take(params);
+                            self.state = AnsiParseState::Normal;
+                            self.apply_csi(&raw, b, &mut events);
+                        } else if params.len() < 64 {
+                            params.push(b);
+                        }
+                    } else {
+                        self.state = AnsiParseState::Normal;
+                    }
+                }
+                AnsiParseState::Osc { saw_esc } => {
+                    if ch == '\x07' {
+                        self.state = AnsiParseState::Normal;
+                    } else if *saw_esc && ch == '\\' {
+                        self.state = AnsiParseState::Normal;
+                    } else {
+                        *saw_esc = ch == '\x1b';
+                    }
+                }
+            }
+        }
+        flush_buf(&mut buf, buf_style, &mut events);
+        events
+    }
+
+    fn apply_csi(&mut self, params: &[u8], final_byte: u8, events: &mut Vec<TerminalEvent>) {
+        let param_str = std::str::from_utf8(params).unwrap_or("");
+        match final_byte {
+            b'm' => {
+                if param_str.is_empty() {
+                    self.style = AnsiStyle::default();
+                    return;
+                }
+                let nums: Vec<u32> = param_str
+                    .split(';')
+                    .map(|p| p.parse::<u32>().unwrap_or(0))
+                    .collect();
+                let mut i = 0;
+                while i < nums.len() {
+                    match nums[i] {
+                        0 => self.style = AnsiStyle::default(),
+                        1 => self.style.bold = true,
+                        2 => self.style.dim = true,
+                        22 => {
+                            self.style.bold = false;
+                            self.style.dim = false;
+                        }
+                        30..=37 => self.style.fg = Some((nums[i] - 30) as u8),
+                        39 => self.style.fg = None,
+                        90..=97 => self.style.fg = Some((nums[i] - 90 + 8) as u8),
+                        38 | 48 => {
+                            // Extended color: 38;5;N or 38;2;R;G;B
+                            if i + 1 < nums.len() && nums[i + 1] == 5 {
+                                i += 2;
+                            } else if i + 1 < nums.len() && nums[i + 1] == 2 {
+                                i += 4;
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            b'K' => {
+                // Erase in line (EL): 0 = cursor to end, 2 = whole line.
+                let mode = param_str.parse::<u32>().unwrap_or(0);
+                if mode == 2 || mode == 0 {
+                    events.push(TerminalEvent::ClearCurrentLine);
+                }
+            }
+            b'G' => {
+                // Cursor Horizontal Absolute: move to column 1 -> treat as CR.
+                let col = param_str.parse::<u32>().unwrap_or(1);
+                if col <= 1 {
+                    events.push(TerminalEvent::CarriageReturn);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Strip ANSI escapes and return plain printable text for progress/line parsing.
+fn strip_ansi(text: &str) -> String {
+    let mut parser = AnsiStreamParser::new();
+    let mut out = String::new();
+    for ev in parser.feed(text) {
+        match ev {
+            TerminalEvent::Append { text, .. } => out.push_str(&text),
+            TerminalEvent::Newline => out.push('\n'),
+            TerminalEvent::CarriageReturn | TerminalEvent::ClearCurrentLine => {}
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Progress estimation engine
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhaseKind {
+    Flatpak,
+    NixFlakeUpdate,
+    PackageUpdate,
+    NixosRebuild,
+}
+
+#[derive(Clone, Debug)]
+struct ProgressTracker {
+    phase_start: f64,
+    phase_end: f64,
+    phase_kind: PhaseKind,
+    overall: f64,
+    phase_sub: f64,
+    expected_builds: Option<u64>,
+    expected_fetches: Option<u64>,
+    seen_builds: u64,
+    seen_fetches: u64,
+    line_ticks: u64,
+}
+
+impl ProgressTracker {
+    fn new() -> Self {
+        Self {
+            phase_start: 0.0,
+            phase_end: 0.05,
+            phase_kind: PhaseKind::Flatpak,
+            overall: 0.0,
+            phase_sub: 0.0,
+            expected_builds: None,
+            expected_fetches: None,
+            seen_builds: 0,
+            seen_fetches: 0,
+            line_ticks: 0,
+        }
+    }
+
+    fn begin_phase(&mut self, start: f64, end: f64, kind: PhaseKind) -> f64 {
+        self.phase_start = start.clamp(0.0, 1.0);
+        self.phase_end = end.clamp(self.phase_start, 1.0);
+        self.phase_kind = kind;
+        self.phase_sub = 0.0;
+        self.expected_builds = None;
+        self.expected_fetches = None;
+        self.seen_builds = 0;
+        self.seen_fetches = 0;
+        self.line_ticks = 0;
+        self.overall = self.overall.max(self.phase_start);
+        self.overall
+    }
+
+    fn finish_phase(&mut self) -> f64 {
+        self.phase_sub = 1.0;
+        self.overall = self.overall.max(self.phase_end);
+        self.overall
+    }
+
+    fn complete(&mut self) -> f64 {
+        self.overall = 1.0;
+        1.0
+    }
+
+    fn feed_line(&mut self, raw_line: &str) -> f64 {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            return self.overall;
+        }
+        self.line_ticks += 1;
+
+        let candidate = match self.phase_kind {
+            PhaseKind::Flatpak => self.estimate_flatpak(line),
+            PhaseKind::NixFlakeUpdate => self.estimate_flake_update(line),
+            PhaseKind::PackageUpdate => self.estimate_package_update(line),
+            PhaseKind::NixosRebuild => self.estimate_nixos_rebuild(line),
+        };
+
+        if let Some(sub) = candidate {
+            self.phase_sub = self.phase_sub.max(sub.clamp(0.0, 0.99));
+        } else {
+            // Gently nudge progress on activity so the bar never looks frozen during long steps.
+            let cap = match self.phase_kind {
+                PhaseKind::NixosRebuild => 0.84,
+                _ => 0.90,
+            };
+            let step = if self.phase_sub < 0.3 { 0.008 } else { 0.002 };
+            if self.phase_sub < cap {
+                self.phase_sub = (self.phase_sub + step).min(cap);
+            }
+        }
+
+        let mapped = self.phase_start + (self.phase_end - self.phase_start) * self.phase_sub;
+        self.overall = self.overall.max(mapped.clamp(0.0, 0.995));
+        self.overall
+    }
+
+    fn estimate_flatpak(&self, line: &str) -> Option<f64> {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("nothing to do") || lower.contains("updates complete") {
+            return Some(0.98);
+        }
+        if let Some(pct) = extract_percentage(line) {
+            return Some((f64::from(pct.min(100)) / 100.0).clamp(0.05, 0.98));
+        }
+        if lower.starts_with("looking for updates") {
+            return Some(0.10);
+        }
+        if lower.starts_with("updating ") {
+            return Some((self.phase_sub + 0.08).min(0.92));
+        }
+        None
+    }
+
+    fn estimate_flake_update(&self, line: &str) -> Option<f64> {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("updated input 'nixpkgs'") {
+            return Some(0.55);
+        }
+        if lower.contains("updated input 'home-manager'") {
+            return Some(0.88);
+        }
+        if lower.contains("fetching") || lower.contains("downloading") {
+            return Some((self.phase_sub + 0.06).min(0.75));
+        }
+        if lower.contains("evaluating") || lower.contains("updating lock file") {
+            return Some((self.phase_sub + 0.12).min(0.85));
+        }
+        None
+    }
+
+    fn estimate_package_update(&self, line: &str) -> Option<f64> {
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("validated ") {
+            return Some(0.95);
+        }
+        if lower.starts_with("updated:") || lower.starts_with("no source-lock changes") {
+            return Some(0.95);
+        }
+        if lower.contains("prefetch") || lower.contains("downloading") {
+            return Some((self.phase_sub + 0.15).min(0.85));
+        }
+        None
+    }
+
+    fn estimate_nixos_rebuild(&mut self, line: &str) -> Option<f64> {
+        let lower = line.to_ascii_lowercase();
+
+        if lower.contains("done. the new configuration") || lower.contains("finished switching") {
+            return Some(0.99);
+        }
+        if lower.contains("starting the following units")
+            || lower.contains("restarting the following units")
+            || lower.contains("reloading user units")
+            || lower.contains("reloading the following units")
+        {
+            return Some(0.94);
+        }
+        if lower.contains("setting up /etc") || lower.contains("updating systemd-boot") || lower.contains("installing the boot loader") {
+            return Some(0.90);
+        }
+        if lower.contains("activating the configuration") {
+            return Some(0.85);
+        }
+        if lower.contains("building the system configuration") {
+            return Some(0.06);
+        }
+
+        // Parse "these N derivations will be built:"
+        if let Some(n) = extract_count_between(&lower, "these ", " derivation") {
+            self.expected_builds = Some(n.max(1));
+            return Some(0.14);
+        }
+        if lower.contains("this derivation will be built") {
+            self.expected_builds = Some(1);
+            return Some(0.14);
+        }
+
+        // Parse "these N paths will be fetched"
+        if let Some(n) = extract_count_between(&lower, "these ", " path") {
+            self.expected_fetches = Some(n.max(1));
+            return Some(0.14);
+        }
+        if lower.contains("this path will be fetched") {
+            self.expected_fetches = Some(1);
+            return Some(0.14);
+        }
+
+        // Parse Nix 2.x TTY status line: e.g. "[3/12 built, 5/20 copied (120.5/400.0 MiB)]"
+        if let Some(ratio) = parse_nix_bracket_ratio(line) {
+            return Some(0.15 + 0.67 * ratio);
+        }
+
+        if lower.starts_with("copying path ") || lower.starts_with("fetching path ") {
+            self.seen_fetches += 1;
+            let denom = self.expected_fetches.unwrap_or(self.seen_fetches.max(10));
+            let frac = (self.seen_fetches as f64 / denom as f64).clamp(0.0, 1.0);
+            let upper = if self.expected_builds.unwrap_or(0) > 0 {
+                0.45
+            } else {
+                0.78
+            };
+            return Some(0.15 + (upper - 0.15) * frac);
+        }
+
+        if lower.starts_with("building '/nix/store/") || lower.starts_with("building /nix/store/") {
+            self.seen_builds += 1;
+            let denom = self.expected_builds.unwrap_or(self.seen_builds.max(8));
+            let frac = (self.seen_builds as f64 / denom as f64).clamp(0.0, 1.0);
+            let base = if self.expected_fetches.unwrap_or(0) > 0 {
+                0.45
+            } else {
+                0.18
+            };
+            return Some(base + (0.82 - base) * frac);
+        }
+
+        if let Some(pct) = extract_percentage(line) {
+            let frac = f64::from(pct.min(100)) / 100.0;
+            return Some(0.12 + 0.70 * frac);
+        }
+
+        None
+    }
+}
+
+fn extract_percentage(line: &str) -> Option<u32> {
+    let bytes = line.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'%' && idx > 0 {
+            let mut start = idx;
+            while start > 0 && bytes[start - 1].is_ascii_digit() {
+                start -= 1;
+            }
+            if start < idx && idx - start <= 3 {
+                if let Ok(val) = line[start..idx].parse::<u32>() {
+                    if val <= 100 {
+                        return Some(val);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_count_between(haystack: &str, prefix: &str, suffix: &str) -> Option<u64> {
+    let start = haystack.find(prefix)? + prefix.len();
+    let rest = &haystack[start..];
+    let end = rest.find(suffix)?;
+    rest[..end].trim().parse::<u64>().ok()
+}
+
+fn parse_nix_bracket_ratio(line: &str) -> Option<f64> {
+    let open = line.find('[')?;
+    let close = line[open..].find(']')? + open;
+    let inner = &line[open + 1..close];
+    if !inner.contains("built") && !inner.contains("copied") && !inner.contains("downloaded") {
+        return None;
+    }
+
+    let mut done_sum: u64 = 0;
+    let mut total_sum: u64 = 0;
+    for part in inner.split(',') {
+        let p = part.trim();
+        let is_counter = p.contains("built") || p.contains("copied") || p.contains("downloaded");
+        if !is_counter {
+            continue;
+        }
+        let first_tok = p.split_whitespace().next()?;
+        let nums: Vec<u64> = first_tok
+            .split('/')
+            .filter_map(|t| t.parse::<u64>().ok())
+            .collect();
+        match nums.as_slice() {
+            // Format: done/total or running/done/total
+            [done, total] if *total > 0 => {
+                done_sum += (*done).min(*total);
+                total_sum += *total;
+            }
+            [_running, done, total] if *total > 0 => {
+                done_sum += (*done).min(*total);
+                total_sum += *total;
+            }
+            _ => {}
+        }
+    }
+
+    if total_sum > 0 {
+        Some((done_sum as f64 / total_sum as f64).clamp(0.0, 1.0))
+    } else {
+        None
+    }
+}
+
+/// Parse `package-update check` stdout lines (`<name>: <cur> -> <cand> (<status>)`)
+/// and return package names whose status is `"update"`.
+fn parse_package_update_check_output(output: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        let Some((name, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            continue;
+        }
+        if rest.trim().ends_with("(update)") {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+// ============================================================================
+// Linux PTY command execution
+// ============================================================================
+
+struct PtyPair {
+    master: File,
+    slave_fd: RawFd,
+}
+
+impl PtyPair {
+    fn open(rows: u16, cols: u16) -> io::Result<Self> {
+        unsafe {
+            let master_fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+            if master_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::grantpt(master_fd) != 0 {
+                let err = io::Error::last_os_error();
+                libc::close(master_fd);
+                return Err(err);
+            }
+            if libc::unlockpt(master_fd) != 0 {
+                let err = io::Error::last_os_error();
+                libc::close(master_fd);
+                return Err(err);
+            }
+
+            let mut name_buf = [0i8; 256];
+            if libc::ptsname_r(master_fd, name_buf.as_mut_ptr(), name_buf.len()) != 0 {
+                let err = io::Error::last_os_error();
+                libc::close(master_fd);
+                return Err(err);
+            }
+
+            let slave_fd = libc::open(name_buf.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+            if slave_fd < 0 {
+                let err = io::Error::last_os_error();
+                libc::close(master_fd);
+                return Err(err);
+            }
+
+            let ws = libc::winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            let _ = libc::ioctl(master_fd, libc::TIOCSWINSZ, &ws);
+
+            // Disable slave echo so stdin/control data is never mirrored accidentally.
+            let mut termios: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(slave_fd, &mut termios) == 0 {
+                termios.c_lflag &= !libc::ECHO;
+                let _ = libc::tcsetattr(slave_fd, libc::TCSANOW, &termios);
+            }
+
+            let _ = CStr::from_ptr(name_buf.as_ptr());
+
+            Ok(Self {
+                master: File::from_raw_fd(master_fd),
+                slave_fd,
+            })
+        }
+    }
+
+    fn dup_slave_stdio(&self) -> io::Result<(Stdio, Stdio)> {
+        unsafe {
+            let out_fd = libc::dup(self.slave_fd);
+            if out_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let err_fd = libc::dup(self.slave_fd);
+            if err_fd < 0 {
+                let err = io::Error::last_os_error();
+                libc::close(out_fd);
+                return Err(err);
+            }
+            Ok((Stdio::from_raw_fd(out_fd), Stdio::from_raw_fd(err_fd)))
+        }
+    }
+
+    fn close_slave(mut self) -> File {
+        if self.slave_fd >= 0 {
+            unsafe {
+                libc::close(self.slave_fd);
+            }
+            self.slave_fd = -1;
+        }
+        self.master
+    }
+}
+
+struct CmdRunOutput {
+    exit_code: i32,
+    plain_output: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_command_in_pty<F>(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    stdin_payload: Option<&str>,
+    cancel: &Arc<AtomicBool>,
+    active_pid: &Arc<Mutex<Option<i32>>>,
+    mut on_chunk: F,
+) -> Result<CmdRunOutput, String>
+where
+    F: FnMut(&[u8]) + Send + 'static,
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err("ユーザーにより中止されました。".to_string());
+    }
+
+    let pty = PtyPair::open(32, 108)
+        .map_err(|e| format!("擬似端末 (PTY) の作成に失敗しました: {e}"))?;
+    let (stdout_stdio, stderr_stdio) = pty
+        .dup_slave_stdio()
+        .map_err(|e| format!("PTY ファイル記述子の複製に失敗しました: {e}"))?;
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdout(stdout_stdio)
+        .stderr(stderr_stdio)
+        .stdin(if stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .env("TERM", "xterm-256color")
+        .env("CLICOLOR_FORCE", "1");
+
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+
+    // Put child into its own process group so cancellation can signal the entire tree.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("{program} を起動できませんでした: {e}"))?;
+
+    // Must close parent's slave handle immediately so master read receives EOF/EIO on exit.
+    let mut master = pty.close_slave();
+
+    let pid = child.id() as i32;
+    if let Ok(mut slot) = active_pid.lock() {
+        *slot = Some(pid);
+    }
+
+    if let Some(payload) = stdin_payload {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload.as_bytes());
+            let _ = stdin.write_all(b"\n");
+            let _ = stdin.flush();
+            // Explicitly drop stdin so `sudo -S` receives EOF promptly.
+            drop(stdin);
+        }
+    }
+
+    let reader_handle = std::thread::spawn(move || {
+        let mut decoder = Utf8StreamDecoder::default();
+        let mut collected = String::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match master.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let slice = &buf[..n];
+                    on_chunk(slice);
+                    let decoded = decoder.push(slice);
+                    collected.push_str(&strip_ansi(&decoded));
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.raw_os_error() == Some(libc::EIO) => {
+                    // Normal EOF condition on Linux PTY master when slave closes.
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        let rem = decoder.flush();
+        if !rem.is_empty() {
+            collected.push_str(&strip_ansi(&rem));
+        }
+        collected
+    });
+
+    let mut sent_term = false;
+    let mut term_at: Option<Instant> = None;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if cancel.load(Ordering::Relaxed) {
+                    if !sent_term {
+                        sent_term = true;
+                        term_at = Some(Instant::now());
+                        unsafe {
+                            let _ = libc::kill(-pid, libc::SIGTERM);
+                            let _ = libc::kill(pid, libc::SIGTERM);
+                        }
+                    } else if term_at.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
+                        unsafe {
+                            let _ = libc::kill(-pid, libc::SIGKILL);
+                            let _ = libc::kill(pid, libc::SIGKILL);
+                        }
+                        let _ = child.kill();
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                if let Ok(mut slot) = active_pid.lock() {
+                    *slot = None;
+                }
+                return Err(format!("プロセス待機エラー: {e}"));
+            }
+        }
+    };
+
+    if let Ok(mut slot) = active_pid.lock() {
+        *slot = None;
+    }
+
+    let plain_output = reader_handle.join().unwrap_or_default();
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err("ユーザーにより中止されました。".to_string());
+    }
+
+    Ok(CmdRunOutput {
+        exit_code: status.code().unwrap_or(1),
+        plain_output,
+    })
+}
+
+fn check_sudo_nopasswd() -> bool {
+    let sudo = resolve_executable(SUDO_BIN, "sudo");
+    Command::new(sudo)
+        .args(["-n", "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn verify_sudo_password(password: &str) -> Result<(), String> {
+    let sudo = resolve_executable(SUDO_BIN, "sudo");
+    let mut child = Command::new(&sudo)
+        .args(["-k", "-S", "-p", "", "-v"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{sudo} を起動できませんでした: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(password.as_bytes());
+        let _ = stdin.write_all(b"\n");
+        let _ = stdin.flush();
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("認証結果の確認に失敗しました: {e}"))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err("パスワードが正しくありません。もう一度入力してください。".to_string())
+    }
+}
+
+// ============================================================================
+// Worker orchestration (4 update workflows -> nixos-rebuild switch)
+// ============================================================================
+
+enum WorkerEvent {
+    Phase { label: String, fraction: f64 },
+    Output { bytes: Vec<u8>, fraction: f64 },
+    Line { text: String },
+    Finished { ok: bool, summary: String },
+}
+
+struct JobContext {
+    nixos_dir: PathBuf,
+    flake_target: String,
+    password: Option<SecretPassword>,
+    cancel: Arc<AtomicBool>,
+    active_pid: Arc<Mutex<Option<i32>>>,
+    tx: mpsc::Sender<WorkerEvent>,
+    tracker: Arc<Mutex<ProgressTracker>>,
+}
+
+impl JobContext {
+    fn emit_line(&self, line: impl Into<String>) {
+        let _ = self.tx.send(WorkerEvent::Line { text: line.into() });
+    }
+
+    fn begin_phase(&self, start: f64, end: f64, kind: PhaseKind, label: impl Into<String>) {
+        let frac = self
+            .tracker
+            .lock()
+            .map(|mut t| t.begin_phase(start, end, kind))
+            .unwrap_or(start);
+        let _ = self.tx.send(WorkerEvent::Phase {
+            label: label.into(),
+            fraction: frac,
+        });
+    }
+
+    fn finish_phase(&self, label: impl Into<String>) {
+        let frac = self
+            .tracker
+            .lock()
+            .map(|mut t| t.finish_phase())
+            .unwrap_or(0.0);
+        let _ = self.tx.send(WorkerEvent::Phase {
+            label: label.into(),
+            fraction: frac,
+        });
+    }
+
+    fn run_cmd(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+        as_root: bool,
+    ) -> Result<CmdRunOutput, String> {
+        let (actual_prog, actual_args, stdin_payload) = if as_root {
+            let sudo = resolve_executable(SUDO_BIN, "sudo");
+            let mut full_args = Vec::with_capacity(args.len() + 5);
+            if self.password.is_some() {
+                // Use `-k` so `sudo` always consumes the password line from stdin
+                // and never forwards it to the child command's stdin.
+                full_args.push("-k".to_string());
+                full_args.push("-S".to_string());
+                full_args.push("-p".to_string());
+                full_args.push(String::new());
+            } else {
+                full_args.push("-n".to_string());
+            }
+            full_args.push(program.to_string());
+            full_args.extend(args.iter().cloned());
+            (sudo, full_args, self.password.as_ref().map(|p| p.as_str()))
+        } else {
+            (program.to_string(), args.to_vec(), None)
+        };
+
+        let display_cmd = if as_root {
+            format!("$ sudo {program} {}", args.join(" "))
+        } else {
+            format!("$ {program} {}", args.join(" "))
+        };
+        self.emit_line(format!("\x1b[1;36m{display_cmd}\x1b[0m"));
+
+        let tx_chunk = self.tx.clone();
+        let tracker_chunk = Arc::clone(&self.tracker);
+        let mut line_decoder = Utf8StreamDecoder::default();
+        let mut partial_line = String::new();
+
+        run_command_in_pty(
+            &actual_prog,
+            &actual_args,
+            cwd,
+            stdin_payload,
+            &self.cancel,
+            &self.active_pid,
+            move |chunk| {
+                let decoded = line_decoder.push(chunk);
+                let mut latest_frac = tracker_chunk
+                    .lock()
+                    .map(|t| t.overall)
+                    .unwrap_or(0.0);
+
+                for ch in decoded.chars() {
+                    if ch == '\n' || ch == '\r' {
+                        let clean = strip_ansi(&partial_line);
+                        partial_line.clear();
+                        if !clean.trim().is_empty() {
+                            if let Ok(mut tr) = tracker_chunk.lock() {
+                                latest_frac = tr.feed_line(&clean);
+                            }
+                        }
+                    } else {
+                        partial_line.push(ch);
+                    }
+                }
+
+                let _ = tx_chunk.send(WorkerEvent::Output {
+                    bytes: chunk.to_vec(),
+                    fraction: latest_frac,
+                });
+            },
+        )
+    }
+
+    fn step_flatpak(&self, user_range: (f64, f64), sys_range: (f64, f64)) -> Result<(), String> {
+        let flatpak = resolve_executable(FLATPAK_BIN, "flatpak");
+
+        self.begin_phase(
+            user_range.0,
+            user_range.1,
+            PhaseKind::Flatpak,
+            "Flatpak（ユーザー）を更新中…",
+        );
+        self.emit_line("\n\x1b[1;34m==> Flatpak（ユーザー）を更新\x1b[0m");
+        let res_user = self.run_cmd(
+            &flatpak,
+            &[
+                "update".into(),
+                "--user".into(),
+                "--noninteractive".into(),
+            ],
+            None,
+            false,
+        )?;
+        if res_user.exit_code != 0 {
+            return Err(format!(
+                "Flatpak（ユーザー）の更新に失敗しました（終了コード: {}）",
+                res_user.exit_code
+            ));
+        }
+        self.finish_phase("Flatpak（ユーザー）の更新完了");
+
+        self.begin_phase(
+            sys_range.0,
+            sys_range.1,
+            PhaseKind::Flatpak,
+            "Flatpak（システム）を更新中…",
+        );
+        self.emit_line("\n\x1b[1;34m==> Flatpak（システム）を更新\x1b[0m");
+        let res_sys = self.run_cmd(
+            &flatpak,
+            &[
+                "update".into(),
+                "--system".into(),
+                "--noninteractive".into(),
+            ],
+            None,
+            true,
+        )?;
+        if res_sys.exit_code != 0 {
+            return Err(format!(
+                "Flatpak（システム）の更新に失敗しました（終了コード: {}）",
+                res_sys.exit_code
+            ));
+        }
+        self.finish_phase("Flatpak（システム）の更新完了");
+        Ok(())
+    }
+
+    fn step_nixpkgs(&self, range: (f64, f64)) -> Result<Option<PathBuf>, String> {
+        let mid = range.0 + (range.1 - range.0) * 0.82;
+        self.begin_phase(
+            range.0,
+            mid,
+            PhaseKind::NixFlakeUpdate,
+            "nixpkgs と home-manager（flake.lock）を更新中…",
+        );
+        self.emit_line("\n\x1b[1;34m==> nixpkgs と home-manager を更新\x1b[0m");
+
+        let lock_path = self.nixos_dir.join("flake.lock");
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let backup_path = std::env::temp_dir().join(format!(
+            "ringo-flake.lock.backup-{}-{nanos}",
+            std::process::id()
+        ));
+        let backup = if lock_path.is_file() {
+            std::fs::copy(&lock_path, &backup_path)
+                .map_err(|e| format!("flake.lock のバックアップ作成に失敗しました: {e}"))?;
+            self.emit_line(format!(
+                "  flake.lock バックアップ: {}",
+                backup_path.display()
+            ));
+            Some(backup_path)
+        } else {
+            None
+        };
+
+        let nix = resolve_executable(NIX_BIN, "nix");
+        let needs_root = !is_dir_writable(&self.nixos_dir);
+        let res = self.run_cmd(
+            &nix,
+            &[
+                "flake".into(),
+                "update".into(),
+                "nixpkgs".into(),
+                "home-manager".into(),
+            ],
+            Some(&self.nixos_dir),
+            needs_root,
+        )?;
+        if res.exit_code != 0 {
+            if let Some(ref bp) = backup {
+                self.emit_line(format!(
+                    "\x1b[33mバックアップは保持されています: {}\x1b[0m",
+                    bp.display()
+                ));
+            }
+            return Err(format!(
+                "nix flake update に失敗しました（終了コード: {}）",
+                res.exit_code
+            ));
+        }
+
+        self.begin_phase(
+            mid,
+            range.1,
+            PhaseKind::NixFlakeUpdate,
+            "flake.lock の変更差分を確認中…",
+        );
+        if let Some(ref bp) = backup {
+            if let Some(pkg_upd) = self.resolve_package_update_bin()? {
+                let _ = self.run_cmd(
+                    &pkg_upd,
+                    &[
+                        "--root".into(),
+                        self.nixos_dir.to_string_lossy().into_owned(),
+                        "flake-diff".into(),
+                        bp.to_string_lossy().into_owned(),
+                        lock_path.to_string_lossy().into_owned(),
+                    ],
+                    Some(&self.nixos_dir),
+                    false,
+                );
+            }
+        }
+        self.finish_phase("nixpkgs の更新完了");
+        Ok(backup)
+    }
+
+    fn resolve_package_update_bin(&self) -> Result<Option<String>, String> {
+        if Path::new(PACKAGE_UPDATE_BIN).is_file() {
+            return Ok(Some(PACKAGE_UPDATE_BIN.to_string()));
+        }
+        // Fallback: locate in PATH
+        if Command::new("package-update")
+            .arg("--help")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Ok(Some("package-update".to_string()));
+        }
+        // Last resort: build .#package-update-rs as update.sh does
+        let nix = resolve_executable(NIX_BIN, "nix");
+        let out = self.run_cmd(
+            &nix,
+            &[
+                "build".into(),
+                "--no-link".into(),
+                "--print-out-paths".into(),
+                "--no-update-lock-file".into(),
+                ".#package-update-rs".into(),
+            ],
+            Some(&self.nixos_dir),
+            false,
+        )?;
+        if out.exit_code != 0 {
+            return Err("package-update-rs のビルドに失敗しました".to_string());
+        }
+        let built_dir = out
+            .plain_output
+            .lines()
+            .rev()
+            .find(|l| l.trim().starts_with("/nix/store/"))
+            .map(str::trim);
+        Ok(built_dir.map(|p| format!("{p}/bin/package-update")))
+    }
+
+    fn step_ringo_packages(&self, range: (f64, f64)) -> Result<(), String> {
+        let p1 = range.0 + (range.1 - range.0) * 0.25;
+        let p2 = range.0 + (range.1 - range.0) * 0.60;
+
+        self.begin_phase(
+            range.0,
+            p1,
+            PhaseKind::PackageUpdate,
+            "Ringo独自パッケージの整合性を検証中…",
+        );
+        self.emit_line("\n\x1b[1;34m==> Ringo独自パッケージを検証・更新\x1b[0m");
+
+        let pkg_upd = self
+            .resolve_package_update_bin()?
+            .ok_or_else(|| "package-update コマンドが見つかりませんでした".to_string())?;
+        let root_str = self.nixos_dir.to_string_lossy().into_owned();
+
+        let val_res = self.run_cmd(
+            &pkg_upd,
+            &["--root".into(), root_str.clone(), "validate".into()],
+            Some(&self.nixos_dir),
+            false,
+        )?;
+        if val_res.exit_code != 0 {
+            return Err(format!(
+                "独自パッケージ台帳の検証に失敗しました（終了コード: {}）",
+                val_res.exit_code
+            ));
+        }
+
+        self.begin_phase(
+            p1,
+            p2,
+            PhaseKind::PackageUpdate,
+            "Ringo独自パッケージの更新候補を確認中…",
+        );
+        let check_res = self.run_cmd(
+            &pkg_upd,
+            &["--root".into(), root_str.clone(), "check".into()],
+            Some(&self.nixos_dir),
+            false,
+        )?;
+        if check_res.exit_code != 0 {
+            return Err(format!(
+                "独自パッケージの更新確認に失敗しました（終了コード: {}）",
+                check_res.exit_code
+            ));
+        }
+
+        let upgradable = parse_package_update_check_output(&check_res.plain_output);
+        self.begin_phase(
+            p2,
+            range.1,
+            PhaseKind::PackageUpdate,
+            "Ringo独自パッケージのソースロックを更新中…",
+        );
+        if upgradable.is_empty() {
+            self.emit_line(
+                "\x1b[32m  自動更新対象の独自パッケージは最新です。ローカル独自パッケージを含めて再ビルドへ進みます。\x1b[0m",
+            );
+        } else {
+            self.emit_line(format!(
+                "\x1b[32m  更新対象を検出: {}\x1b[0m",
+                upgradable.join(", ")
+            ));
+            let needs_root = !is_dir_writable(&self.nixos_dir.join("pkgs"));
+            let mut args = vec!["--root".into(), root_str, "update".into()];
+            args.extend(upgradable);
+            let upd_res = self.run_cmd(&pkg_upd, &args, Some(&self.nixos_dir), needs_root)?;
+            if upd_res.exit_code != 0 {
+                return Err(format!(
+                    "独自パッケージの更新に失敗しました（終了コード: {}）",
+                    upd_res.exit_code
+                ));
+            }
+        }
+        self.finish_phase("Ringo独自パッケージの更新確認完了");
+        Ok(())
+    }
+
+    fn step_rebuild_switch(&self, range: (f64, f64)) -> Result<(), String> {
+        let flake_ref = format!("{}{}", self.nixos_dir.display(), self.flake_target);
+        self.begin_phase(
+            range.0,
+            range.1,
+            PhaseKind::NixosRebuild,
+            format!("nixos-rebuild switch ({}) を実行中…", self.flake_target),
+        );
+        self.emit_line(format!(
+            "\n\x1b[1;34m==> nixos-rebuild switch ({flake_ref}) を実行\x1b[0m"
+        ));
+
+        let rebuild = resolve_executable(NIXOS_REBUILD_BIN, "nixos-rebuild");
+        let res = self.run_cmd(
+            &rebuild,
+            &[
+                "switch".into(),
+                "--flake".into(),
+                flake_ref,
+                "--no-update-lock-file".into(),
+            ],
+            Some(&self.nixos_dir),
+            true,
+        )?;
+        if res.exit_code != 0 {
+            return Err(format!(
+                "nixos-rebuild switch に失敗しました（終了コード: {}）",
+                res.exit_code
+            ));
+        }
+        self.finish_phase("nixos-rebuild switch 完了");
+        Ok(())
+    }
+
+    fn execute(&self, target: UpdateTarget) {
+        let mut flake_backup: Option<PathBuf> = None;
+        let result: Result<(), String> = match target {
+            UpdateTarget::Flatpak => self
+                .step_flatpak((0.0, 0.30), (0.30, 0.45))
+                .and_then(|()| self.step_rebuild_switch((0.45, 1.0))),
+            UpdateTarget::Nixpkgs => self
+                .step_nixpkgs((0.0, 0.25))
+                .and_then(|bp| {
+                    flake_backup = bp;
+                    self.step_rebuild_switch((0.25, 1.0))
+                }),
+            UpdateTarget::RingoPackages => self
+                .step_ringo_packages((0.0, 0.35))
+                .and_then(|()| self.step_rebuild_switch((0.35, 1.0))),
+            UpdateTarget::All => self
+                .step_nixpkgs((0.0, 0.18))
+                .and_then(|bp| {
+                    flake_backup = bp;
+                    self.step_ringo_packages((0.18, 0.32))
+                })
+                .and_then(|()| self.step_flatpak((0.32, 0.44), (0.44, 0.54)))
+                .and_then(|()| self.step_rebuild_switch((0.54, 1.0))),
+        };
+
+        match result {
+            Ok(()) => {
+                if let Some(bp) = flake_backup {
+                    let _ = std::fs::remove_file(bp);
+                }
+                if let Ok(mut tr) = self.tracker.lock() {
+                    tr.complete();
+                }
+                self.emit_line(format!(
+                    "\n\x1b[1;32m✔ {} と nixos-rebuild switch が正常に完了しました。\x1b[0m",
+                    target.title()
+                ));
+                let _ = self.tx.send(WorkerEvent::Finished {
+                    ok: true,
+                    summary: format!("{} が完了しました", target.title()),
+                });
+            }
+            Err(err) => {
+                if let Some(bp) = flake_backup {
+                    self.emit_line(format!(
+                        "\x1b[33mヒント: flake.lock を元に戻すには次を実行してください:\n  cp '{}' '{}/flake.lock'\x1b[0m",
+                        bp.display(),
+                        self.nixos_dir.display()
+                    ));
+                }
+                self.emit_line(format!("\n\x1b[1;31m✖ エラー: {err}\x1b[0m"));
+                let _ = self.tx.send(WorkerEvent::Finished {
+                    ok: false,
+                    summary: err,
+                });
+            }
+        }
+    }
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".ringo-write-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+// ============================================================================
+// GTK4 Terminal widget with ANSI styling & CR line overwrite
+// ============================================================================
+
+struct TerminalConsole {
+    scroller: gtk::ScrolledWindow,
+    view: gtk::TextView,
+    buffer: gtk::TextBuffer,
+    decoder: RefCell<Utf8StreamDecoder>,
+    parser: RefCell<AnsiStreamParser>,
+    overwrite_line: Cell<bool>,
+}
+
+const ANSI_COLORS: [&str; 16] = [
+    "#586069", // 0 black (readable on dark bg)
+    "#ff6b6b", // 1 red
+    "#51cf66", // 2 green
+    "#fcc419", // 3 yellow
+    "#4dabf7", // 4 blue
+    "#da77f2", // 5 magenta
+    "#22b8cf", // 6 cyan
+    "#dee2e6", // 7 white
+    "#868e96", // 8 bright black
+    "#ff8787", // 9 bright red
+    "#69db7c", // 10 bright green
+    "#ffd43b", // 11 bright yellow
+    "#74c0fc", // 12 bright blue
+    "#e599f7", // 13 bright magenta
+    "#66d9e8", // 14 bright cyan
+    "#f8f9fa", // 15 bright white
+];
+
+impl TerminalConsole {
+    fn new() -> Self {
+        let buffer = gtk::TextBuffer::new(None::<&gtk::TextTagTable>);
+        let table = buffer.tag_table();
+        for (idx, hex) in ANSI_COLORS.iter().enumerate() {
+            let tag = gtk::TextTag::builder()
+                .name(&format!("ansi-fg-{idx}"))
+                .foreground(*hex)
+                .build();
+            table.add(&tag);
+        }
+        let bold_tag = gtk::TextTag::builder()
+            .name("ansi-bold")
+            .weight(700)
+            .build();
+        table.add(&bold_tag);
+        let dim_tag = gtk::TextTag::builder()
+            .name("ansi-dim")
+            .foreground("#8b949e")
+            .build();
+        table.add(&dim_tag);
+
+        let view = gtk::TextView::with_buffer(&buffer);
+        view.set_editable(false);
+        view.set_cursor_visible(false);
+        view.set_monospace(true);
+        view.set_wrap_mode(gtk::WrapMode::Char);
+        view.set_left_margin(12);
+        view.set_right_margin(12);
+        view.set_top_margin(10);
+        view.set_bottom_margin(10);
+        view.add_css_class("software-update-terminal");
+
+        let scroller = gtk::ScrolledWindow::new();
+        scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroller.set_min_content_height(300);
+        scroller.set_vexpand(true);
+        scroller.set_hexpand(true);
+        scroller.add_css_class("software-update-terminal-scroller");
+        scroller.set_child(Some(&view));
+
+        Self {
+            scroller,
+            view,
+            buffer,
+            decoder: RefCell::new(Utf8StreamDecoder::default()),
+            parser: RefCell::new(AnsiStreamParser::new()),
+            overwrite_line: Cell::new(false),
+        }
+    }
+
+    fn clear(&self) {
+        self.buffer.set_text("");
+        *self.decoder.borrow_mut() = Utf8StreamDecoder::default();
+        *self.parser.borrow_mut() = AnsiStreamParser::new();
+        self.overwrite_line.set(false);
+    }
+
+    fn plain_text(&self) -> String {
+        let start = self.buffer.start_iter();
+        let end = self.buffer.end_iter();
+        self.buffer.text(&start, &end, false).to_string()
+    }
+
+    fn append_bytes(&self, bytes: &[u8]) {
+        let decoded = self.decoder.borrow_mut().push(bytes);
+        if decoded.is_empty() {
+            return;
+        }
+        self.append_ansi_str(&decoded);
+    }
+
+    fn append_line(&self, line: &str) {
+        let mut s = String::with_capacity(line.len() + 1);
+        s.push_str(line);
+        s.push('\n');
+        self.append_ansi_str(&s);
+    }
+
+    fn should_auto_scroll(&self) -> bool {
+        let vadj = self.scroller.vadjustment();
+        let upper = vadj.upper();
+        let page = vadj.page_size();
+        if upper <= page {
+            return true;
+        }
+        vadj.value() + page >= upper - 28.0
+    }
+
+    fn scroll_to_bottom(&self) {
+        let mut end = self.buffer.end_iter();
+        self.view
+            .scroll_to_iter(&mut end, 0.0, false, 0.0, 1.0);
+    }
+
+    fn clear_last_line(&self) {
+        let mut end = self.buffer.end_iter();
+        let line_idx = end.line();
+        if let Some(mut line_start) = self.buffer.iter_at_line(line_idx) {
+            if line_start < end {
+                self.buffer.delete(&mut line_start, &mut end);
+            }
+        }
+    }
+
+    fn append_ansi_str(&self, text: &str) {
+        let auto_scroll = self.should_auto_scroll();
+        let events = self.parser.borrow_mut().feed(text);
+        let table = self.buffer.tag_table();
+
+        for ev in events {
+            match ev {
+                TerminalEvent::CarriageReturn => {
+                    self.overwrite_line.set(true);
+                }
+                TerminalEvent::ClearCurrentLine => {
+                    self.clear_last_line();
+                    self.overwrite_line.set(false);
+                }
+                TerminalEvent::Newline => {
+                    self.overwrite_line.set(false);
+                    let mut end = self.buffer.end_iter();
+                    self.buffer.insert(&mut end, "\n");
+                }
+                TerminalEvent::Append { text, style } => {
+                    if self.overwrite_line.replace(false) {
+                        self.clear_last_line();
+                    }
+                    let start_offset = self.buffer.end_iter().offset();
+                    let mut end = self.buffer.end_iter();
+                    self.buffer.insert(&mut end, &text);
+                    let start = self.buffer.iter_at_offset(start_offset);
+                    let end_after = self.buffer.end_iter();
+
+                    if let Some(fg) = style.fg {
+                        if let Some(tag) = table.lookup(&format!("ansi-fg-{fg}")) {
+                            self.buffer.apply_tag(&tag, &start, &end_after);
+                        }
+                    } else if style.dim {
+                        if let Some(tag) = table.lookup("ansi-dim") {
+                            self.buffer.apply_tag(&tag, &start, &end_after);
+                        }
+                    }
+                    if style.bold {
+                        if let Some(tag) = table.lookup("ansi-bold") {
+                            self.buffer.apply_tag(&tag, &start, &end_after);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Trim oldest lines to keep UI responsive across very long builds.
+        let line_count = self.buffer.line_count();
+        if line_count > MAX_TERMINAL_LINES {
+            let excess = line_count - MAX_TERMINAL_LINES;
+            let mut start = self.buffer.start_iter();
+            if let Some(mut cut) = self.buffer.iter_at_line(excess) {
+                self.buffer.delete(&mut start, &mut cut);
+            }
+        }
+
+        if auto_scroll {
+            self.scroll_to_bottom();
+        }
+    }
+}
+
+// ============================================================================
+// Main Software Update page UI
+// ============================================================================
+
+struct ActiveJob {
+    cancel: Arc<AtomicBool>,
+    active_pid: Arc<Mutex<Option<i32>>>,
+}
+
+struct UpdateUiState {
+    root: gtk::Box,
+    profile_val: gtk::Label,
+    nixpkgs_val: gtk::Label,
+    ringo_val: gtk::Label,
+    action_buttons: Vec<gtk::Button>,
+
+    runner_group: adw::PreferencesGroup,
+    runner_title: gtk::Label,
+    runner_badge: gtk::Label,
+    runner_spinner: gtk::Spinner,
+    phase_label: gtk::Label,
+    percent_label: gtk::Label,
+    progress_bar: gtk::ProgressBar,
+    cancel_btn: gtk::Button,
+    console: TerminalConsole,
+
+    running: Cell<bool>,
+    active_job: RefCell<Option<ActiveJob>>,
+}
+
+impl UpdateUiState {
+    fn refresh_summary(&self) {
+        let sum = collect_system_summary();
+        self.profile_val.set_label(&sum.profile_label);
+        self.nixpkgs_val.set_label(&sum.nixpkgs_label);
+        self.ringo_val.set_label(&sum.ringo_packages_label);
+    }
+
+    fn set_buttons_sensitive(&self, sensitive: bool) {
+        for btn in &self.action_buttons {
+            btn.set_sensitive(sensitive);
+        }
+    }
+
+    fn set_progress_style(&self, state: &str) {
+        for cls in ["is-running", "is-success", "is-error"] {
+            self.progress_bar.remove_css_class(cls);
+            self.runner_badge.remove_css_class(cls);
+        }
+        self.progress_bar.add_css_class(state);
+        self.runner_badge.add_css_class(state);
+    }
+
+    fn begin_run(self: &Rc<Self>, target: UpdateTarget, password: Option<SecretPassword>) {
+        if self.running.get() {
+            return;
+        }
+        self.running.set(true);
+        self.set_buttons_sensitive(false);
+
+        let sum = collect_system_summary();
+        self.runner_group.set_visible(true);
+        self.runner_title
+            .set_label(&format!("{}を実行中…", target.title()));
+        self.runner_badge.set_label("実行中");
+        self.runner_spinner.set_visible(true);
+        self.runner_spinner.start();
+        self.phase_label.set_label("準備中…");
+        self.percent_label.set_label("0%");
+        self.progress_bar.set_fraction(0.0);
+        self.set_progress_style("is-running");
+        self.cancel_btn.set_visible(true);
+        self.cancel_btn.set_sensitive(true);
+        self.cancel_btn.set_label("中止");
+        self.console.clear();
+        self.console.append_line(&format!(
+            "\x1b[1;35m=== Ringo ソフトウェアアップデート: {} ({}) ===\x1b[0m",
+            target.title(),
+            sum.flake_target
+        ));
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active_pid = Arc::new(Mutex::new(None));
+        *self.active_job.borrow_mut() = Some(ActiveJob {
+            cancel: Arc::clone(&cancel),
+            active_pid: Arc::clone(&active_pid),
+        });
+
+        let (tx, rx) = mpsc::channel::<WorkerEvent>();
+        let ctx = JobContext {
+            nixos_dir: sum.nixos_dir,
+            flake_target: sum.flake_target,
+            password,
+            cancel,
+            active_pid,
+            tx,
+            tracker: Arc::new(Mutex::new(ProgressTracker::new())),
+        };
+
+        std::thread::spawn(move || {
+            ctx.execute(target);
+        });
+
+        let ui = Rc::clone(self);
+        glib::timeout_add_local(Duration::from_millis(45), move || {
+            let mut finished = false;
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    WorkerEvent::Phase { label, fraction } => {
+                        ui.phase_label.set_label(&label);
+                        let clamped = fraction.clamp(0.0, 1.0);
+                        ui.progress_bar.set_fraction(clamped);
+                        ui.percent_label
+                            .set_label(&format!("{}%", (clamped * 100.0).round() as u32));
+                    }
+                    WorkerEvent::Output { bytes, fraction } => {
+                        ui.console.append_bytes(&bytes);
+                        let clamped = fraction.clamp(0.0, 1.0);
+                        if clamped > ui.progress_bar.fraction() {
+                            ui.progress_bar.set_fraction(clamped);
+                            ui.percent_label
+                                .set_label(&format!("{}%", (clamped * 100.0).round() as u32));
+                        }
+                    }
+                    WorkerEvent::Line { text } => {
+                        ui.console.append_line(&text);
+                    }
+                    WorkerEvent::Finished { ok, summary } => {
+                        finished = true;
+                        ui.running.set(false);
+                        *ui.active_job.borrow_mut() = None;
+                        ui.set_buttons_sensitive(true);
+                        ui.runner_spinner.stop();
+                        ui.runner_spinner.set_visible(false);
+                        ui.cancel_btn.set_visible(false);
+
+                        if ok {
+                            ui.runner_title.set_label(&format!("{} 完了", target.title()));
+                            ui.runner_badge.set_label("完了");
+                            ui.phase_label.set_label(&summary);
+                            ui.progress_bar.set_fraction(1.0);
+                            ui.percent_label.set_label("100%");
+                            ui.set_progress_style("is-success");
+                            ui.refresh_summary();
+                        } else {
+                            ui.runner_title.set_label(&format!("{} 失敗", target.title()));
+                            ui.runner_badge.set_label("エラー");
+                            ui.phase_label.set_label(&summary);
+                            ui.set_progress_style("is-error");
+                        }
+                    }
+                }
+            }
+            if finished {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
+    fn request_start(self: &Rc<Self>, target: UpdateTarget) {
+        if self.running.get() {
+            return;
+        }
+        self.set_buttons_sensitive(false);
+
+        let (tx, rx) = mpsc::channel::<bool>();
+        std::thread::spawn(move || {
+            let _ = tx.send(check_sudo_nopasswd());
+        });
+
+        let ui = Rc::clone(self);
+        glib::timeout_add_local(Duration::from_millis(25), move || match rx.try_recv() {
+            Ok(true) => {
+                ui.begin_run(target, None);
+                glib::ControlFlow::Break
+            }
+            Ok(false) => {
+                ui.set_buttons_sensitive(true);
+                ui.prompt_password_and_start(target);
+                glib::ControlFlow::Break
+            }
+            Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                ui.set_buttons_sensitive(true);
+                glib::ControlFlow::Break
+            }
+        });
+    }
+
+    fn prompt_password_and_start(self: &Rc<Self>, target: UpdateTarget) {
+        let Some(window) = self.root.root().and_downcast::<adw::ApplicationWindow>() else {
+            return;
+        };
+
+        let dialog = adw::Dialog::builder()
+            .title("管理者認証")
+            .content_width(380)
+            .build();
+
+        let outer = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        outer.set_margin_top(18);
+        outer.set_margin_bottom(18);
+        outer.set_margin_start(18);
+        outer.set_margin_end(18);
+
+        let heading = gtk::Label::new(Some("管理者パスワードを入力"));
+        heading.add_css_class("title-3");
+        heading.set_xalign(0.0);
+        outer.append(&heading);
+
+        let body = gtk::Label::new(Some(&format!(
+            "「{}」のアップデートと nixos-rebuild switch を実行するため、管理者パスワードを入力してください。",
+            target.title()
+        )));
+        body.set_wrap(true);
+        body.set_xalign(0.0);
+        body.add_css_class("dimmed");
+        outer.append(&body);
+
+        let pw_entry = gtk::PasswordEntry::new();
+        pw_entry.set_show_peek_icon(true);
+        pw_entry.set_hexpand(true);
+        pw_entry.set_placeholder_text(Some("パスワード"));
+        outer.append(&pw_entry);
+
+        let err_label = gtk::Label::new(None);
+        err_label.set_wrap(true);
+        err_label.set_xalign(0.0);
+        err_label.add_css_class("error");
+        err_label.set_visible(false);
+        outer.append(&err_label);
+
+        let btn_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        btn_row.set_halign(gtk::Align::End);
+        btn_row.set_margin_top(6);
+
+        let cancel_btn = gtk::Button::with_label("キャンセル");
+        let ok_btn = gtk::Button::with_label("認証して開始");
+        ok_btn.add_css_class("suggested-action");
+
+        btn_row.append(&cancel_btn);
+        btn_row.append(&ok_btn);
+        outer.append(&btn_row);
+
+        dialog.set_child(Some(&outer));
+
+        let dlg_cancel = dialog.clone();
+        cancel_btn.connect_clicked(move |_| {
+            dlg_cancel.close();
+        });
+
+        let verifying = Rc::new(Cell::new(false));
+        let submit = {
+            let ui = Rc::clone(self);
+            let dialog = dialog.clone();
+            let pw_entry = pw_entry.clone();
+            let err_label = err_label.clone();
+            let ok_btn = ok_btn.clone();
+            let cancel_btn = cancel_btn.clone();
+            let verifying = Rc::clone(&verifying);
+            Rc::new(move || {
+                if verifying.get() {
+                    return;
+                }
+                let raw_pw = pw_entry.text().to_string();
+                if raw_pw.is_empty() {
+                    err_label.set_label("パスワードを入力してください。");
+                    err_label.set_visible(true);
+                    pw_entry.grab_focus();
+                    return;
+                }
+                verifying.set(true);
+                ok_btn.set_sensitive(false);
+                cancel_btn.set_sensitive(false);
+                pw_entry.set_sensitive(false);
+                err_label.set_visible(false);
+
+                let (tx, rx) = mpsc::channel::<Result<SecretPassword, String>>();
+                std::thread::spawn(move || {
+                    let secret = SecretPassword::new(raw_pw);
+                    let res = verify_sudo_password(secret.as_str()).map(|()| secret);
+                    let _ = tx.send(res);
+                });
+
+                let ui_cb = Rc::clone(&ui);
+                let dlg_cb = dialog.clone();
+                let pw_cb = pw_entry.clone();
+                let err_cb = err_label.clone();
+                let ok_cb = ok_btn.clone();
+                let can_cb = cancel_btn.clone();
+                let ver_cb = Rc::clone(&verifying);
+
+                glib::timeout_add_local(Duration::from_millis(30), move || match rx.try_recv() {
+                    Ok(Ok(secret)) => {
+                        ver_cb.set(false);
+                        dlg_cb.close();
+                        ui_cb.begin_run(target, Some(secret));
+                        glib::ControlFlow::Break
+                    }
+                    Ok(Err(msg)) => {
+                        ver_cb.set(false);
+                        ok_cb.set_sensitive(true);
+                        can_cb.set_sensitive(true);
+                        pw_cb.set_sensitive(true);
+                        pw_cb.set_text("");
+                        err_cb.set_label(&msg);
+                        err_cb.set_visible(true);
+                        pw_cb.grab_focus();
+                        glib::ControlFlow::Break
+                    }
+                    Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        ver_cb.set(false);
+                        ok_cb.set_sensitive(true);
+                        can_cb.set_sensitive(true);
+                        pw_cb.set_sensitive(true);
+                        glib::ControlFlow::Break
+                    }
+                });
+            })
+        };
+
+        let submit_btn = Rc::clone(&submit);
+        ok_btn.connect_clicked(move |_| submit_btn());
+
+        let submit_enter = Rc::clone(&submit);
+        pw_entry.connect_activate(move |_| submit_enter());
+
+        dialog.present(Some(&window));
+        pw_entry.grab_focus();
+    }
+}
+
+pub fn build_software_update_page() -> gtk::Box {
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    root.set_vexpand(true);
+    root.set_hexpand(true);
+
+    let page = adw::PreferencesPage::new();
+    page.set_vexpand(true);
+
+    // 1. System summary group
+    let summary = collect_system_summary();
+    let status_group = adw::PreferencesGroup::builder()
+        .title("現在のシステム状態")
+        .build();
+
+    let profile_row = adw::ActionRow::builder()
+        .title("適用プロファイル")
+        .subtitle("nixos-rebuild switch の対象構成")
+        .build();
+    let profile_val = helpers::dim_value_label(&summary.profile_label, true, true, Some(28));
+    profile_row.add_suffix(&profile_val);
+    status_group.add(&profile_row);
+
+    let nixpkgs_row = adw::ActionRow::builder()
+        .title("nixpkgs リビジョン")
+        .subtitle("/etc/nixos/flake.lock の現在の固定版")
+        .build();
+    let nixpkgs_val = helpers::dim_value_label(&summary.nixpkgs_label, true, true, Some(28));
+    nixpkgs_row.add_suffix(&nixpkgs_val);
+    status_group.add(&nixpkgs_row);
+
+    let ringo_row = adw::ActionRow::builder()
+        .title("Ringo独自パッケージ")
+        .subtitle("pkgs/ レシピと sources.json の管理状況")
+        .build();
+    let ringo_val = helpers::dim_value_label(&summary.ringo_packages_label, true, true, Some(36));
+    ringo_row.add_suffix(&ringo_val);
+    status_group.add(&ringo_row);
+
+    page.add(&status_group);
+
+    // 2. Four one-click update actions
+    let actions_group = adw::PreferencesGroup::builder()
+        .title("ソフトウェアアップデート")
+        .description("各項目をクリックすると、更新から nixos-rebuild switch の反映まで自動で完了します")
+        .build();
+
+    let mut action_buttons = Vec::with_capacity(UpdateTarget::ALL.len());
+    let mut target_buttons: Vec<(UpdateTarget, gtk::Button)> = Vec::new();
+
+    for &target in UpdateTarget::ALL {
+        let row = adw::ActionRow::builder()
+            .title(target.title())
+            .subtitle(target.subtitle())
+            .build();
+        let icon = gtk::Image::from_icon_name(target.icon_name());
+        icon.set_pixel_size(18);
+        row.add_prefix(&icon);
+
+        let btn = gtk::Button::with_label(target.button_label());
+        btn.set_valign(gtk::Align::Center);
+        btn.add_css_class("software-update-action-btn");
+        if target.is_primary() {
+            btn.add_css_class("suggested-action");
+        }
+        row.add_suffix(&btn);
+        actions_group.add(&row);
+
+        action_buttons.push(btn.clone());
+        target_buttons.push((target, btn));
+    }
+
+    page.add(&actions_group);
+
+    // 3. Running progress seek bar + live terminal output
+    let runner_group = adw::PreferencesGroup::builder()
+        .title("進行状況とターミナル出力")
+        .build();
+    runner_group.set_visible(false);
+
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    card.add_css_class("software-update-console-card");
+
+    // Header row
+    let header_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    header_row.set_valign(gtk::Align::Center);
+
+    let runner_spinner = gtk::Spinner::new();
+    runner_spinner.set_size_request(16, 16);
+    header_row.append(&runner_spinner);
+
+    let runner_title = gtk::Label::new(Some("待機中"));
+    runner_title.add_css_class("software-update-runner-title");
+    runner_title.set_xalign(0.0);
+    runner_title.set_hexpand(true);
+    header_row.append(&runner_title);
+
+    let runner_badge = gtk::Label::new(Some("実行中"));
+    runner_badge.add_css_class("software-update-badge");
+    header_row.append(&runner_badge);
+
+    let copy_btn = gtk::Button::with_label("コピー");
+    copy_btn.add_css_class("software-update-mini-btn");
+    copy_btn.set_tooltip_text(Some("ターミナル出力をクリップボードへコピー"));
+    header_row.append(&copy_btn);
+
+    let cancel_btn = gtk::Button::with_label("中止");
+    cancel_btn.add_css_class("software-update-mini-btn");
+    cancel_btn.add_css_class("destructive-action");
+    cancel_btn.set_visible(false);
+    header_row.append(&cancel_btn);
+
+    card.append(&header_row);
+
+    // Progress meta row (phase label + percentage)
+    let progress_meta = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let phase_label = gtk::Label::new(Some("準備中…"));
+    phase_label.add_css_class("software-update-phase-label");
+    phase_label.set_xalign(0.0);
+    phase_label.set_hexpand(true);
+    phase_label.set_ellipsize(pango::EllipsizeMode::End);
+    progress_meta.append(&phase_label);
+
+    let percent_label = gtk::Label::new(Some("0%"));
+    percent_label.add_css_class("software-update-percent-label");
+    progress_meta.append(&percent_label);
+    card.append(&progress_meta);
+
+    // Progress seek bar
+    let progress_bar = gtk::ProgressBar::new();
+    progress_bar.set_hexpand(true);
+    progress_bar.set_fraction(0.0);
+    progress_bar.add_css_class("software-update-progress");
+    card.append(&progress_bar);
+
+    // Live terminal console directly below the progress bar
+    let console = TerminalConsole::new();
+    card.append(&console.scroller);
+
+    runner_group.add(&card);
+    page.add(&runner_group);
+
+    let state = Rc::new(UpdateUiState {
+        root: root.clone(),
+        profile_val,
+        nixpkgs_val,
+        ringo_val,
+        action_buttons,
+        runner_group,
+        runner_title,
+        runner_badge,
+        runner_spinner,
+        phase_label,
+        percent_label,
+        progress_bar,
+        cancel_btn: cancel_btn.clone(),
+        console,
+        running: Cell::new(false),
+        active_job: RefCell::new(None),
+    });
+
+    for (target, btn) in target_buttons {
+        let st = Rc::clone(&state);
+        btn.connect_clicked(move |_| {
+            st.request_start(target);
+        });
+    }
+
+    let st_copy = Rc::clone(&state);
+    copy_btn.connect_clicked(move |btn| {
+        let text = st_copy.console.plain_text();
+        if let Some(display) = gtk::gdk::Display::default() {
+            display.clipboard().set_text(&text);
+            btn.set_label("コピー済み");
+            let btn_reset = btn.clone();
+            glib::timeout_add_local_once(Duration::from_millis(1400), move || {
+                btn_reset.set_label("コピー");
+            });
+        }
+    });
+
+    let st_cancel = Rc::clone(&state);
+    cancel_btn.connect_clicked(move |btn| {
+        if let Some(job) = st_cancel.active_job.borrow().as_ref() {
+            job.cancel.store(true, Ordering::Relaxed);
+            if let Ok(slot) = job.active_pid.lock() {
+                if let Some(pid) = *slot {
+                    unsafe {
+                        let _ = libc::kill(-pid, libc::SIGTERM);
+                        let _ = libc::kill(pid, libc::SIGTERM);
+                    }
+                }
+            }
+            btn.set_sensitive(false);
+            btn.set_label("中止中…");
+            st_cancel.phase_label.set_label("処理を中止しています…");
+        }
+    });
+
+    root.append(&page);
+    root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_stream_decoder_handles_split_multibyte_chars() {
+        let mut dec = Utf8StreamDecoder::default();
+        let src = "アップデート完了🎉".as_bytes();
+        let mut rebuilt = String::new();
+        for chunk in src.chunks(2) {
+            rebuilt.push_str(&dec.push(chunk));
+        }
+        rebuilt.push_str(&dec.flush());
+        assert_eq!(rebuilt, "アップデート完了🎉");
+    }
+
+    #[test]
+    fn ansi_parser_handles_split_csi_colors_cr_and_osc() {
+        let mut parser = AnsiStreamParser::new();
+        let ev1 = parser.feed("hello \x1b[1;");
+        let ev2 = parser.feed("32mworld\x1b[0m\r\x1b[2K\x1b]0;title\x07next\n");
+
+        let mut all = ev1;
+        all.extend(ev2);
+        assert_eq!(
+            all,
+            vec![
+                TerminalEvent::Append {
+                    text: "hello ".into(),
+                    style: AnsiStyle::default(),
+                },
+                TerminalEvent::Append {
+                    text: "world".into(),
+                    style: AnsiStyle {
+                        fg: Some(2),
+                        bold: true,
+                        dim: false,
+                    },
+                },
+                TerminalEvent::CarriageReturn,
+                TerminalEvent::ClearCurrentLine,
+                TerminalEvent::Append {
+                    text: "next".into(),
+                    style: AnsiStyle::default(),
+                },
+                TerminalEvent::Newline,
+            ]
+        );
+    }
+
+    #[test]
+    fn progress_tracker_parses_flatpak_and_nixos_rebuild_monotonically() {
+        let mut tr = ProgressTracker::new();
+        let p0 = tr.begin_phase(0.0, 0.4, PhaseKind::Flatpak);
+        assert!((p0 - 0.0).abs() < 1e-6);
+        let p1 = tr.feed_line("Updating 1/2… 50%");
+        assert!(p1 > 0.15 && p1 <= 0.4);
+        let p2 = tr.feed_line("Updating 2/2… 20%");
+        assert!(p2 >= p1, "progress should be monotonic");
+        let p3 = tr.finish_phase();
+        assert!((p3 - 0.4).abs() < 1e-6);
+
+        let r0 = tr.begin_phase(0.4, 1.0, PhaseKind::NixosRebuild);
+        assert!((r0 - 0.4).abs() < 1e-6);
+        let r1 = tr.feed_line("building the system configuration...");
+        let r2 = tr.feed_line("these 4 derivations will be built:");
+        let r3 = tr.feed_line("[1/2/4 built, 5/10 copied (100.0/200.0 MiB)]");
+        let r4 = tr.feed_line("activating the configuration...");
+        let r5 = tr.feed_line("restarting the following units: foo.service");
+        let r6 = tr.complete();
+        assert!(r1 >= r0);
+        assert!(r2 >= r1);
+        assert!(r3 > r2);
+        assert!(r4 > r3);
+        assert!(r5 > r4);
+        assert!((r6 - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_package_update_check_extracts_only_updates() {
+        let sample = "\
+claude-desktop: 19.9903.1 -> 19.9904.0 (update)
+foo-tool: 1.2.3 -> 1.2.3 (current)
+old-pkg: 2.0.0 -> 1.9.0 (older)
+bar-app: 0.5.0 -> 0.6.0 (update)
+";
+        assert_eq!(
+            parse_package_update_check_output(sample),
+            vec!["claude-desktop".to_string(), "bar-app".to_string()]
+        );
+    }
+
+    #[test]
+    fn flake_target_and_lock_summary_parsing() {
+        assert_eq!(
+            resolve_flake_target_from_json(Some(r#"{"spModeEnabled": true}"#), None).0,
+            "#ringo-sp"
+        );
+        assert_eq!(
+            resolve_flake_target_from_json(Some(r#"{"spModeEnabled": false}"#), None).0,
+            "#ringo"
+        );
+        assert_eq!(
+            resolve_flake_target_from_json(None, Some(r#"{"spModeEnabled": true}"#)).0,
+            "#ringo-sp"
+        );
+        assert_eq!(resolve_flake_target_from_json(None, None).0, "#nixos");
+
+        let lock = r#"{
+            "nodes": {
+                "nixpkgs": {
+                    "locked": {
+                        "lastModified": 1765843200,
+                        "rev": "23bf3288d87fd6d46b0f2ef6e7050b770839f5d6"
+                    }
+                }
+            }
+        }"#;
+        let (rev, ts) = parse_flake_lock_summary(lock).expect("parsed lock");
+        assert_eq!(rev, "23bf328");
+        assert_eq!(ts, Some(1765843200));
+    }
+
+    #[test]
+    fn update_target_list_contains_all_four_items() {
+        let titles: Vec<&str> = UpdateTarget::ALL.iter().map(|t| t.title()).collect();
+        assert_eq!(
+            titles,
+            vec!["Flatpak", "nixpkgs", "Ringo独自パッケージ", "一括アップデート"]
+        );
+    }
+}
