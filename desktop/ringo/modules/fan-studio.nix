@@ -1,4 +1,4 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, ringoInstall, ... }:
 
 let
   sp = config.ringo.spMode;
@@ -44,7 +44,7 @@ let
 
   startScript = pkgs.writeShellScript "fan-studio-start" ''
     set -eu
-    args=(--limits-file /etc/fan-studio/limits.json)
+    args=(--limits-file /etc/fan-studio/limits.json --allowed-user ${lib.escapeShellArg ringoInstall.userName})
     profile_file=${lib.escapeShellArg profilePath}
     profile_name=${lib.escapeShellArg pCfg.fanStudioProfile}
     if [ -n "$profile_name" ] && [ -r "$profile_file" ]; then
@@ -103,7 +103,7 @@ lib.mkIf (sp.features.peripheralsAndCooling && (pCfg.fanStudioEnable || sensorMo
         PrivateTmp = true;
         RestrictAddressFamilies = [ "AF_UNIX" ];
         CapabilityBoundingSet = "";
-        ReadWritePaths = [ "/sys/devices/platform" "/sys/class/hwmon" "/var/lib/fan-studio" "/run/fan-studio" ];
+        ReadWritePaths = [ "/sys/devices" "/var/lib/fan-studio" "/run/fan-studio" ];
       } // lib.optionalAttrs needBoardGuard {
         ExecCondition = "${boardCheck}";
       };

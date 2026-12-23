@@ -51,7 +51,7 @@ let
     PrivateTmp=true
     RestrictAddressFamilies=AF_UNIX
     CapabilityBoundingSet=
-    ReadWritePaths=/sys/devices/platform /var/lib/fan-studio /run/fan-studio
+    ReadWritePaths=/sys/devices /var/lib/fan-studio /run/fan-studio
 
     [Install]
     WantedBy=multi-user.target
@@ -113,8 +113,10 @@ pkgs.stdenvNoCC.mkDerivation {
       --set-default DISABLE_LSFGVK 1 \
       --set-default DISABLE_LSFGVK_DUAL_GPU 1 \
       --set-default SYSTEM_MANAGER_FAN_SETUP "$out/bin/fan-studio-setup" \
+      --set-default SYSTEM_MANAGER_AMDGPU_IDS "${pkgs.libdrm}/share/libdrm/amdgpu.ids" \
+      --set-default SYSTEM_MANAGER_PCI_IDS "${pkgs.hwdata}/share/hwdata/pci.ids" \
       --set RINGO_DESKTOP_SCHEMA_DIR ${glassSchemaDir} \
-      --prefix PATH : ${lib.makeBinPath [ pkgs.iproute2 pkgs.systemd ]} \
+      --prefix PATH : ${lib.makeBinPath [ pkgs.coreutils pkgs.iproute2 pkgs.systemd ]} \
       "''${gappsWrapperArgs[@]}"
   '';
 

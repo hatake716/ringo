@@ -1096,4 +1096,51 @@ mod tests {
         // Reject below minimum
         assert!(validate_config(&cfg, 60).is_err());
     }
+
+    #[test]
+    fn test_generic_hwmon_intel_it87_and_wheel_auth() {
+        let base = std::env::temp_dir().join(format!("fan-daemon-hw-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hwmon_dir = base.join("class/hwmon");
+        let coretemp = hwmon_dir.join("hwmon0");
+        let it87 = hwmon_dir.join("hwmon1");
+        let gpu = hwmon_dir.join("hwmon2");
+        fs::create_dir_all(&coretemp).unwrap();
+        fs::create_dir_all(&it87).unwrap();
+        fs::create_dir_all(&gpu).unwrap();
+
+        fs::write(coretemp.join("name"), "coretemp").unwrap();
+        fs::write(coretemp.join("temp1_label"), "Package id 0").unwrap();
+        fs::write(coretemp.join("temp1_input"), "56000").unwrap();
+        fs::write(coretemp.join("temp1_crit"), "100000").unwrap();
+
+        fs::write(it87.join("name"), "it8688").unwrap();
+        fs::write(it87.join("fan1_input"), "1100").unwrap();
+        fs::write(it87.join("fan8_input"), "800").unwrap();
+        fs::write(it87.join("pwm1"), "128").unwrap();
+        fs::write(it87.join("pwm1_enable"), "2").unwrap();
+        fs::write(it87.join("pwm8"), "190").unwrap();
+        fs::write(it87.join("pwm8_enable"), "1").unwrap();
+
+        fs::write(gpu.join("name"), "i915").unwrap();
+        fs::write(gpu.join("temp1_label"), "pkg").unwrap();
+        fs::write(gpu.join("temp1_input"), "48000").unwrap();
+        fs::write(gpu.join("pwm1"), "128").unwrap();
+        fs::write(gpu.join("pwm1_enable"), "2").unwrap();
+
+        let snap = Hardware::new(hwmon_dir).snapshot();
+        assert_eq!(snap.cpu_c, Some(56.0));
+        assert!(!snap.unsafe_state);
+        assert_eq!(snap.chips.len(), 1);
+        assert_eq!(snap.chips[0].name, "it8688");
+        assert_eq!(snap.controls.len(), 2);
+        assert_eq!(snap.controls[1].channel, 8);
+        assert_eq!(snap.fans.len(), 2);
+        assert!(snap.temperatures.iter().any(|t| t.id == "cpu"));
+        assert!(snap.temperatures.iter().any(|t| t.id.ends_with("-edge")));
+
+        // UID 0 is always authorized even without any --allowed-user
+        assert!(is_authorized_uid(0, &HashSet::new()));
+        let _ = fs::remove_dir_all(&base);
+    }
 }

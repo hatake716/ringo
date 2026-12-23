@@ -405,14 +405,14 @@ pub fn assess_connections(connections: &mut [NetConnection], now: f64) -> Vec<Ne
     alerts
 }
 
-fn bounded_json(path: &Path) -> Result<Value, String> {
-    let raw = fs::read(path).map_err(|e| e.to_string())?;
+fn bounded_json(path: &Path) -> Result<Value, (bool, String)> {
+    let raw = fs::read(path).map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string()))?;
     if raw.len() > MAX_JSON_BYTES {
-        return Err("JSON size limit exceeded".into());
+        return Err((false, "JSON size limit exceeded".into()));
     }
-    let val: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let val: Value = serde_json::from_slice(&raw).map_err(|e| (false, e.to_string()))?;
     if !val.is_object() {
-        return Err("expected JSON object".into());
+        return Err((false, "expected JSON object".into()));
     }
     Ok(val)
 }
@@ -428,9 +428,30 @@ fn nonneg_count(v: Option<&Value>, default: u64) -> u64 {
 }
 
 pub fn firewall_observation(directory: &Path, now: f64) -> (Value, Vec<NetAlert>) {
+    firewall_observation_with_service(directory, now, None)
+}
+
+pub fn firewall_observation_with_service(
+    directory: &Path,
+    now: f64,
+    monitor_installed: Option<bool>,
+) -> (Value, Vec<NetAlert>) {
     let status = match bounded_json(&directory.join("status.json")) {
         Ok(v) => v,
-        Err(e) => {
+        Err((not_found, e)) => {
+            if not_found && monitor_installed == Some(false) {
+                return (
+                    json!({
+                        "state": "disabled",
+                        "checked_at": null,
+                        "detail": "拒否ログ監視サービスは無効です（SPモード設定で有効化できます）",
+                        "refused_records": null,
+                        "muted_records": null,
+                        "sources": [],
+                    }),
+                    Vec::new(),
+                );
+            }
             return (
                 json!({
                     "state": "unavailable",
@@ -533,6 +554,16 @@ pub fn firewall_observation(directory: &Path, now: f64) -> (Value, Vec<NetAlert>
 }
 
 pub fn parse_firewall_service_props(stdout: &str, status: i32, stderr: &str, now: f64) -> Value {
+    parse_firewall_service_props_named("firewall.service", stdout, status, stderr, now)
+}
+
+pub fn parse_firewall_service_props_named(
+    unit_name: &str,
+    stdout: &str,
+    status: i32,
+    stderr: &str,
+    now: f64,
+) -> Value {
     let err = |msg: &str| {
         json!({
             "state": "unavailable",
@@ -559,33 +590,34 @@ pub fn parse_firewall_service_props(stdout: &str, status: i32, stderr: &str, now
     }
     let load_state = props.get("LoadState").copied().unwrap_or("unknown");
     if !matches!(load_state, "loaded" | "masked") {
-        return err(&format!("firewall.service を読み込めません: {load_state}"));
+        return err(&format!("{unit_name} を読み込めません: {load_state}"));
     }
     let Some(&active) = props.get("ActiveState") else {
-        return err("firewall.service の状態が不足しています");
+        return err(&format!("{unit_name} の状態が不足しています"));
     };
     let Some(&sub) = props.get("SubState") else {
-        return err("firewall.service の状態が不足しています");
+        return err(&format!("{unit_name} の状態が不足しています"));
     };
     let result_state = props.get("Result").copied();
     let (state, detail) = if active == "active" && matches!(result_state, None | Some("success")) {
         (
             "ok",
-            "firewall.service は active です。ルール本体と到達可能性は未検証です。".to_string(),
+            format!("{unit_name} は active です。ルール本体と到達可能性は未検証です。"),
         )
     } else if matches!(active, "inactive" | "failed") {
         (
             "inactive",
-            format!("firewall.service が {active} です。意図したファイアウォール設定が適用されているか確認してください。"),
+            format!("{unit_name} が {active} です。意図したファイアウォール設定が適用されているか確認してください。"),
         )
     } else {
         (
             "unavailable",
-            format!("firewall.service は {active}/{sub} です。サービスの処理完了・結果を確認してください。"),
+            format!("{unit_name} は {active}/{sub} です。サービスの処理完了・結果を確認してください。"),
         )
     };
     json!({
         "state": state,
+        "unit": unit_name,
         "service_active": active == "active",
         "active_state": active,
         "sub_state": sub,
@@ -595,31 +627,78 @@ pub fn parse_firewall_service_props(stdout: &str, status: i32, stderr: &str, now
     })
 }
 
-pub fn firewall_service_observation(systemctl: &str, now: f64) -> Value {
-    match run_command_timeout(
+fn is_systemd_unit_loaded(systemctl: &str, unit: &str) -> Option<bool> {
+    let out = run_command_timeout(
         systemctl,
-        &[
-            "show",
-            "firewall.service",
-            "--property=LoadState",
-            "--property=ActiveState",
-            "--property=SubState",
-            "--property=Result",
-            "--no-pager",
-        ],
+        &["show", unit, "--property=LoadState", "--no-pager"],
         None,
         None,
         Duration::from_secs(2),
-        64 * 1024,
-    ) {
-        Ok(out) => parse_firewall_service_props(
-            &String::from_utf8_lossy(&out.stdout),
-            out.status,
-            &String::from_utf8_lossy(&out.stderr),
-            now,
-        ),
-        Err(e) => parse_firewall_service_props("", 1, &e.to_string(), now),
+        16 * 1024,
+    )
+    .ok()?;
+    if out.status != 0 {
+        return None;
     }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(state) = line.strip_prefix("LoadState=") {
+            return Some(matches!(state.trim(), "loaded" | "masked"));
+        }
+    }
+    None
+}
+
+pub fn firewall_service_observation(systemctl: &str, now: f64) -> Value {
+    let mut first_result: Option<Value> = None;
+    for unit in ["firewall.service", "nftables.service", "firewalld.service", "ufw.service"] {
+        match run_command_timeout(
+            systemctl,
+            &[
+                "show",
+                unit,
+                "--property=LoadState",
+                "--property=ActiveState",
+                "--property=SubState",
+                "--property=Result",
+                "--no-pager",
+            ],
+            None,
+            None,
+            Duration::from_secs(2),
+            64 * 1024,
+        ) {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let parsed = parse_firewall_service_props_named(unit, &stdout, out.status, &stderr, now);
+                let not_found = out.status == 0
+                    && stdout
+                        .lines()
+                        .any(|l| l.trim() == "LoadState=not-found");
+                if !not_found {
+                    return parsed;
+                }
+                if first_result.is_none() {
+                    first_result = Some(parsed);
+                }
+            }
+            Err(e) => {
+                if first_result.is_none() {
+                    first_result = Some(parse_firewall_service_props_named(
+                        unit,
+                        "",
+                        1,
+                        &e.to_string(),
+                        now,
+                    ));
+                }
+                break;
+            }
+        }
+    }
+    first_result.unwrap_or_else(|| {
+        parse_firewall_service_props_named("firewall.service", "", 1, "unavailable", now)
+    })
 }
 
 pub struct Collector {
@@ -709,10 +788,41 @@ impl Collector {
                     let rx_bps = rate(Some(*rx_b), prev.map(|p| p.0), elapsed);
                     let tx_bps = rate(Some(*tx_b), prev.map(|p| p.1), elapsed);
                     let data = metadata.get(name);
-                    let is_virt = ["lo", "docker", "virbr", "br-", "veth", "tun", "tap", "tailscale"]
-                        .iter()
-                        .any(|p| name.starts_with(p));
-                    let is_phys = self.sys_class_net.join(name).join("device").exists();
+                    let is_virt = [
+                        "lo",
+                        "docker",
+                        "virbr",
+                        "br-",
+                        "veth",
+                        "tun",
+                        "tap",
+                        "tailscale",
+                        "wg",
+                        "zt",
+                        "cni",
+                        "flannel",
+                        "podman",
+                        "vnet",
+                        "dummy",
+                        "sit",
+                        "gre",
+                        "ip6tnl",
+                        "ifb",
+                    ]
+                    .iter()
+                    .any(|p| name.starts_with(p));
+                    let net_dir = self.sys_class_net.join(name);
+                    let is_phys = net_dir.join("device").exists();
+                    let is_wifi = net_dir.join("wireless").exists() || net_dir.join("phy80211").exists();
+                    let kind = if name == "lo" {
+                        "loopback"
+                    } else if is_wifi {
+                        "wifi"
+                    } else if is_phys {
+                        "ethernet"
+                    } else {
+                        "virtual"
+                    };
                     let included = if physical_any { is_phys } else { !is_virt };
                     if included {
                         included_totals.push((Some(*rx_b), Some(*tx_b), rx_bps, tx_bps));
@@ -727,6 +837,7 @@ impl Collector {
                     });
                     interfaces.push(json!({
                         "name": name,
+                        "kind": kind,
                         "rx_bytes": rx_b,
                         "tx_bytes": tx_b,
                         "rx_bps": rx_bps,
@@ -736,6 +847,17 @@ impl Collector {
                         "physical": is_phys,
                     }));
                 }
+                interfaces.sort_by(|a, b| {
+                    let key = |v: &Value| {
+                        (
+                            !v["included_in_totals"].as_bool().unwrap_or(false),
+                            !(v["up"].as_bool() == Some(true)),
+                            !v["physical"].as_bool().unwrap_or(false),
+                            v["name"].as_str().unwrap_or("").to_string(),
+                        )
+                    };
+                    key(a).cmp(&key(b))
+                });
                 self.interface_previous = counters;
                 health["interfaces"] = json!({
                     "state": "ok",
@@ -799,7 +921,14 @@ impl Collector {
                 },
             );
         }
-        let (fw_health, ref_alerts) = firewall_observation(&self.firewall_dir, now);
+        let monitor_installed = if !self.firewall_dir.join("status.json").exists() {
+            is_systemd_unit_loaded(&self.systemctl, "network-access-monitor.timer")
+                .or_else(|| is_systemd_unit_loaded(&self.systemctl, "network-access-monitor.service"))
+        } else {
+            Some(true)
+        };
+        let (fw_health, ref_alerts) =
+            firewall_observation_with_service(&self.firewall_dir, now, monitor_installed);
         health["firewall"] = fw_health;
         alerts.extend(ref_alerts);
         alerts.truncate(1024);
@@ -911,5 +1040,20 @@ mod tests {
         assert_eq!(h["state"], "ok");
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].id, "refused-8.8.8.8");
+
+        let empty_dir = TempDir::new();
+        let (disabled_h, disabled_a) = firewall_observation_with_service(&empty_dir.0, 1020.0, Some(false));
+        assert_eq!(disabled_h["state"], "disabled");
+        assert!(disabled_a.is_empty());
+
+        let nft_ok = parse_firewall_service_props_named(
+            "nftables.service",
+            "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\n",
+            0,
+            "",
+            1000.0,
+        );
+        assert_eq!(nft_ok["state"], "ok");
+        assert_eq!(nft_ok["unit"], "nftables.service");
     }
 }

@@ -737,9 +737,10 @@ impl NetworkPanel {
             "取得不完全".into()
         });
 
-        let incomplete = ["interfaces", "connections", "firewall", "protection"]
+        let incomplete = ["interfaces", "connections", "protection"]
             .iter()
-            .any(|k| health[*k]["state"].as_str() != Some("ok"));
+            .any(|k| health[*k]["state"].as_str() != Some("ok"))
+            || !matches!(health["firewall"]["state"].as_str(), Some("ok" | "disabled"));
         let prot_inactive = health["protection"]["state"].as_str() == Some("inactive");
         let title_str = if prot_inactive {
             "ファイアウォールの状態を確認してください".into()
@@ -790,8 +791,21 @@ impl NetworkPanel {
                     Some(true) => "接続中",
                     Some(false) => "未接続",
                 };
+                let kind_label = match iface["kind"].as_str() {
+                    Some("wifi") => "Wi-Fi · ",
+                    Some("ethernet") => "有線 · ",
+                    Some("loopback") => "ループバック · ",
+                    Some("virtual") => "仮想 · ",
+                    _ => "",
+                };
                 let inc_s = if included { "合計に含む" } else { "合計から除外" };
-                let det = make_label(&format!("{link_state} · {inc_s}"), "sm-caption", false, false, false);
+                let det = make_label(
+                    &format!("{kind_label}{link_state} · {inc_s}"),
+                    "sm-caption",
+                    false,
+                    false,
+                    false,
+                );
                 det.set_hexpand(true);
                 row.append(&det);
                 let rates = make_label(
@@ -1075,21 +1089,28 @@ impl NetworkPanel {
         clear_box(&self.alert_box);
         let snap = self.snapshot.borrow();
         let fw = &snap["health"]["firewall"];
-        let rec_s = fw["refused_records"]
-            .as_u64()
-            .map_or("不明".into(), |n| n.to_string());
-        let muted_s = fw["muted_records"]
-            .as_u64()
-            .map_or("不明".into(), |n| n.to_string());
-        let win_min = fw["window_seconds"].as_u64().unwrap_or(300) / 60;
-        let mut counts = format!("直近 {win_min} 分: 拒否 {rec_s} 件 / 既存設定による通知除外 {muted_s} 件");
-        if fw["log_limit_reached"].as_bool().unwrap_or(false) {
-            counts.push_str(" · ログ取得上限に到達（一部のみ）");
+        if fw["state"].as_str() == Some("disabled") {
+            self.alert_health.set_label(&format!(
+                "拒否ログ: {}",
+                fw["detail"].as_str().unwrap_or("無効")
+            ));
+        } else {
+            let rec_s = fw["refused_records"]
+                .as_u64()
+                .map_or("不明".into(), |n| n.to_string());
+            let muted_s = fw["muted_records"]
+                .as_u64()
+                .map_or("不明".into(), |n| n.to_string());
+            let win_min = fw["window_seconds"].as_u64().unwrap_or(300) / 60;
+            let mut counts = format!("直近 {win_min} 分: 拒否 {rec_s} 件 / 既存設定による通知除外 {muted_s} 件");
+            if fw["log_limit_reached"].as_bool().unwrap_or(false) {
+                counts.push_str(" · ログ取得上限に到達（一部のみ）");
+            }
+            self.alert_health.set_label(&format!(
+                "拒否ログ: {}\n{counts}\n拒否件数は間引かれたログの記録数です。通信総数ではありません。",
+                fw["detail"].as_str().unwrap_or("取得不可")
+            ));
         }
-        self.alert_health.set_label(&format!(
-            "拒否ログ: {}\n{counts}\n拒否件数は間引かれたログの記録数です。通信総数ではありません。",
-            fw["detail"].as_str().unwrap_or("取得不可")
-        ));
 
         let empty = Vec::new();
         let alerts = snap["alerts"].as_array().unwrap_or(&empty);

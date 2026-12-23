@@ -469,4 +469,20 @@ mod tests {
         assert_eq!(row.drive_used, None);
         assert_eq!(row.used, Some(90));
     }
+
+    #[test]
+    fn detects_custom_rclone_mount_and_prefers_configured_target() {
+        let mountinfo = "\
+10 1 0:40 / /mnt/custom-drive rw - fuse.rclone mydrive: rw\n\
+11 1 0:41 / /mnt/googledrive rw - fuse.rclone googledrive: rw\n";
+        let m1 = detect_rclone_mount_from_text(mountinfo, "/mnt/googledrive", "googledrive:").unwrap();
+        assert_eq!(m1.id, "11");
+        assert_eq!(m1.mount, "/mnt/googledrive");
+        assert_eq!(m1.remote, "googledrive:");
+
+        let m2 = detect_rclone_mount_from_text(mountinfo, "/mnt/other", "other:").unwrap();
+        assert_eq!(m2.id, "10");
+        assert_eq!(m2.mount, "/mnt/custom-drive");
+        assert_eq!(m2.remote, "mydrive:");
+    }
 }
