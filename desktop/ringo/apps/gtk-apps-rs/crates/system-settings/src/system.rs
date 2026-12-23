@@ -699,16 +699,22 @@ pub fn build_system_page() -> gtk::Box {
     page.add(&datetime_group(&root));
     page.add(&region_group(&root));
 
-    // 最下段に SPモード タブを配置し、8 GB 既定プロファイルから削ぎ落とした全要素を管理。
+    // 最下段に Ringo SPモード（AI エージェント向け拡張プロンプト集）を配置。
     let sp_group = adw::PreferencesGroup::builder()
-        .title("拡張プロファイル")
+        .title("Ringo SPモード")
+        .description("搭載済みの AI エージェント（Codex・Claude Code・Antigravity）へ依頼して、この PC に合わせたハードウェア最適化や追加機能を拡張します。")
         .build();
     let sp_row = adw::ActionRow::builder()
-        .title("SPモード")
+        .title("Ringo SPモード（AI 拡張プロンプト）")
         .subtitle(crate::sp_mode::summary_subtitle())
         .activatable(true)
         .build();
+    sp_row.set_subtitle_lines(0);
     sp_row.add_prefix(&gtk::Image::from_icon_name("preferences-system-symbolic"));
+    let sp_pill = gtk::Label::new(Some("プロンプト集"));
+    sp_pill.add_css_class("sp-prompt-pill");
+    sp_pill.set_valign(gtk::Align::Center);
+    sp_row.add_suffix(&sp_pill);
     let chevron = gtk::Image::from_icon_name("go-next-symbolic");
     chevron.set_pixel_size(14);
     chevron.add_css_class("settings-chevron");

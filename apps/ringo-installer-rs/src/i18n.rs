@@ -2,7 +2,7 @@
 
 use crate::model::{
     BootMode, DiskLayout, InstallAnswers, InstallTargetMode, KeyboardLayout, Language,
-    PartitionTable, PartitionTarget, SpModeChoice, UsernameError,
+    PartitionTable, PartitionTarget, UsernameError,
 };
 
 #[derive(Clone, Copy)]
@@ -277,96 +277,19 @@ impl Text {
         }
     }
 
-    pub fn step_sp_mode_title(&self) -> &'static str {
+    pub fn sp_mode_summary(&self) -> &'static str {
         if self.ja() {
-            "SPモード設定を選択してください"
+            "標準構成で導入（起動後にシステム設定「Ringo SPモード」の AI プロンプトで拡張）"
         } else {
-            "Select SP Mode Profile"
+            "Standard base (extend after boot via AI prompts in System Settings -> Ringo SP Mode)"
         }
     }
 
-    pub fn step_sp_mode_desc(&self, detected_gpu: Option<&str>) -> String {
-        let base = if self.ja() {
-            "初期インストールアプリおよびハードウェア最適化は、ここで選ぶ SPモード設定に従います。"
+    pub fn initial_apps_summary(&self) -> &'static str {
+        if self.ja() {
+            "Ringo 標準アプリ + Chromium・Codex・Claude Code・Antigravity (CLI & デスクトップ) + 基本 Flatpak 7 種"
         } else {
-            "Initial installed applications and hardware optimizations follow your SP Mode selection."
-        };
-        match detected_gpu {
-            Some(gpu) => {
-                if self.ja() {
-                    format!("{base}\n検出された GPU: {gpu}")
-                } else {
-                    format!("{base}\nDetected GPU: {gpu}")
-                }
-            }
-            None => base.to_string(),
-        }
-    }
-
-    pub fn sp_option_label(&self, sp: SpModeChoice) -> (&'static str, &'static str) {
-        match (self.lang, sp) {
-            (Language::Japanese, SpModeChoice::None) => (
-                "無し（Ringo 標準 8 GB プロファイル）",
-                "軽量・省メモリ構成。Ringo 標準アプリ + 基本 Flatpak 7 種（オフライン完結可能）",
-            ),
-            (Language::Japanese, SpModeChoice::Intel) => (
-                "Intel（SPモード: Intel GPU 構成）",
-                "Intel GPU (iHD/OpenCL/GuC)・thermald・VirGL 仮想化・制作/開発/ゲーム/AI 全 SP アプリ群",
-            ),
-            (Language::Japanese, SpModeChoice::Amd) => (
-                "AMD（SPモード: AMD GPU 構成）",
-                "AMD Radeon (amdgpu/ROCm OpenCL/LACT/Overdrive)・VirGL 仮想化・制作/開発/ゲーム/AI 全 SP アプリ群",
-            ),
-            (Language::Japanese, SpModeChoice::Nvidia) => (
-                "NVIDIA（SPモード: NVIDIA GPU 構成）",
-                "NVIDIA GeForce/RTX (Open Kernel/電源管理/nvtop)・VirGL 仮想化・制作/開発/ゲーム/AI 全 SP アプリ群",
-            ),
-            (Language::English, SpModeChoice::None) => (
-                "None (Ringo Standard 8 GB Profile)",
-                "Lightweight profile: Ringo core apps + 7 base Flatpaks (100% offline installable)",
-            ),
-            (Language::English, SpModeChoice::Intel) => (
-                "Intel (SP Mode: Intel GPU Profile)",
-                "Intel GPU (iHD/OpenCL/GuC), thermald, VirGL VMs + full SP creative/dev/gaming/AI app suite",
-            ),
-            (Language::English, SpModeChoice::Amd) => (
-                "AMD (SP Mode: AMD GPU Profile)",
-                "AMD Radeon (amdgpu/ROCm OpenCL/LACT/Overdrive), VirGL VMs + full SP creative/dev/gaming/AI app suite",
-            ),
-            (Language::English, SpModeChoice::Nvidia) => (
-                "NVIDIA (SP Mode: NVIDIA GPU Profile)",
-                "NVIDIA GeForce/RTX (Open Kernel/PM/nvtop), VirGL VMs + full SP creative/dev/gaming/AI app suite",
-            ),
-        }
-    }
-
-    pub fn sp_short_name(&self, sp: SpModeChoice) -> &'static str {
-        match (self.lang, sp) {
-            (Language::Japanese, SpModeChoice::None) => "無し (標準 8 GB)",
-            (Language::Japanese, SpModeChoice::Intel) => "Intel (SPモード)",
-            (Language::Japanese, SpModeChoice::Amd) => "AMD (SPモード)",
-            (Language::Japanese, SpModeChoice::Nvidia) => "NVIDIA (SPモード)",
-            (Language::English, SpModeChoice::None) => "None (Standard 8 GB)",
-            (Language::English, SpModeChoice::Intel) => "Intel (SP Mode)",
-            (Language::English, SpModeChoice::Amd) => "AMD (SP Mode)",
-            (Language::English, SpModeChoice::Nvidia) => "NVIDIA (SP Mode)",
-        }
-    }
-
-    pub fn initial_apps_summary(&self, sp: SpModeChoice) -> &'static str {
-        match (self.lang, sp) {
-            (Language::Japanese, SpModeChoice::None) => {
-                "Ringo 標準アプリ群 + 基本 Flatpak 7 種 (Chrome / LibreOffice / VLC 等)"
-            }
-            (Language::Japanese, _) => {
-                "Ringo 標準アプリ + SP ツール (Steam/VM/AI/冷却) + SP Flatpak 全 35 種"
-            }
-            (Language::English, SpModeChoice::None) => {
-                "Ringo core apps + 7 base Flatpaks (Chrome / LibreOffice / VLC, etc.)"
-            }
-            (Language::English, _) => {
-                "Ringo core apps + SP tools (Steam/VM/AI/Cooling) + all 35 SP Flatpaks"
-            }
+            "Ringo core apps + Chromium, Codex, Claude Code & Antigravity (CLI & Desktop) + 7 base Flatpaks"
         }
     }
 
@@ -531,22 +454,6 @@ impl Text {
             "インストール可能なディスクが見つかりません。接続を確認して再スキャンしてください。"
         } else {
             "No installable disks found. Check connections and rescan."
-        }
-    }
-
-    pub fn step_network_title(&self) -> &'static str {
-        if self.ja() {
-            "ネットワーク接続の確認（SPモード用）"
-        } else {
-            "Network Connection Required for SP Mode"
-        }
-    }
-
-    pub fn step_network_desc(&self) -> &'static str {
-        if self.ja() {
-            "SPモードの追加パッケージ（Steam・仮想化・開発・制作ツール等）を取得するため、インターネット接続が必要です。"
-        } else {
-            "An internet connection is needed to fetch upstream SP Mode packages (Steam, VMs, dev/creative tools)."
         }
     }
 

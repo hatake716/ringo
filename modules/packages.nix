@@ -18,6 +18,24 @@ let
   periph = sp.features.peripheralsAndCooling;
   periphCfg = sp.settings.peripheralsAndCooling;
 
+  chromiumBrowser = pkgs.symlinkJoin {
+    name = "chromium-${pkgs.chromium.version}";
+    paths = [ pkgs.chromium ];
+    nativeBuildInputs = [ pkgs.makeShellWrapper ];
+    postBuild = ''
+      rm "$out/bin/chromium" "$out/bin/chromium-browser"
+      makeShellWrapper ${pkgs.chromium}/bin/chromium "$out/bin/chromium" \
+        ${lib.concatStringsSep " \\\n        " (
+          lib.optional pinDisplayNode ''--run 'node=${displayNode}; if [ -c "$node" ]; then set -- "--render-node-override=$node" "$@"; fi' ''
+          ++ [
+            ''--add-flags "\''${NIXOS_OZONE_WL:+\''${WAYLAND_DISPLAY:+--enable-wayland-ime=true}}"''
+          ]
+        )}
+      ln -s chromium "$out/bin/chromium-browser"
+    '';
+    meta = pkgs.chromium.meta;
+  };
+
   antigravityHub = pkgs.symlinkJoin {
     name = "antigravity-hub-${pkgs.antigravity-hub.version}";
     paths = [ pkgs.antigravity-hub ];
@@ -43,8 +61,14 @@ let
     nativeBuildInputs = [ pkgs.makeShellWrapper ];
     postBuild = ''
       rm "$out/bin/chatgpt"
-      makeShellWrapper ${pkgs.chatgpt}/bin/chatgpt "$out/bin/chatgpt"${lib.optionalString pinDisplayNode '' \
-        --run 'node=${displayNode}; if [ -c "$node" ]; then set -- "--render-node-override=$node" "$@"; fi' ''}
+      makeShellWrapper ${pkgs.chatgpt}/bin/chatgpt "$out/bin/chatgpt" \
+        ${lib.concatStringsSep " \\\n        " (
+          lib.optional pinDisplayNode ''--run 'node=${displayNode}; if [ -c "$node" ]; then set -- "--render-node-override=$node" "$@"; fi' ''
+          ++ [
+            ''--add-flags "\''${NIXOS_OZONE_WL:+\''${WAYLAND_DISPLAY:+--enable-wayland-ime=true}}"''
+          ]
+        )}
+      ln -s chatgpt "$out/bin/codex-desktop"
     '';
     meta = pkgs.chatgpt.meta;
   };
@@ -62,12 +86,20 @@ in
   nixpkgs.config.allowUnfree = true;
 
   environment.systemPackages = with pkgs; (
-    # ---- 全端末共通 (8 GB 既定プロファイル含む) -----------------------------
+    # ---- 全端末共通 (8 GB 既定プロファイル・初期インストールアプリ含む) -----
     [
       localPackages.cleanup-temp-rs
       localPackages.package-update-rs
       localPackages.agent-memory-rs
       localPackages.x-viewer-rs
+      # 初期インストール Web ブラウザ & AI エージェント (CLI + デスクトップアプリ)
+      chromiumBrowser
+      codex
+      claude-code
+      antigravity-cli
+      chatgptDesktop
+      localPackages.claude-desktop
+      antigravityHub
       clipcat
       fastfetch
       flatpak-xdg-utils
@@ -153,12 +185,9 @@ in
     ++ lib.optionals sp.features.androidContinuity [
       localPackages.qtscrcpy
     ]
-    # ---- SP strataAi: AI CLI・ビルドツールチェイン --------------------------
+    # ---- SP strataAi: 追加 AI 監視・ビルドツールチェイン --------------------
     ++ lib.optionals sp.features.strataAi [
-      claude-code
       claude-monitor
-      codex
-      antigravity-cli
       cargo
       clang
       gcc
@@ -166,10 +195,7 @@ in
       bash-language-server
       perl
     ]
-    # ---- SP heavyFlatpakApps: デスクトップ AI・開発ビルド個別パッケージ -----
-    ++ lib.optionals (heavyAppEnabled "antigravity") [ antigravityHub ]
-    ++ lib.optionals (heavyAppEnabled "claude-desktop") [ localPackages.claude-desktop ]
-    ++ lib.optionals (heavyAppEnabled "chatgpt") [ chatgptDesktop ]
+    # ---- SP heavyFlatpakApps: 追加開発・メディア個別パッケージ --------------
     ++ lib.optionals (heavyAppEnabled "ffmpeg-full") [ ffmpeg-full ]
     ++ lib.optionals (heavyAppEnabled "flatpak-builder") [ flatpak-builder ]
     ++ lib.optionals (heavyAppEnabled "gparted") [ gparted ]

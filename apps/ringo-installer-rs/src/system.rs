@@ -9,9 +9,9 @@ use std::process::{Command, Stdio};
 use crate::model::{
     BIOS_GRUB_BYTES, BootMode, DiskInfo, DiskLayout, FreeSpaceRegion, GIB, InstallAnswers,
     InstallTargetMode, KeyboardLayout, MIB, MIN_ROOT_BYTES, NEW_ESP_BYTES, PartitionInfo,
-    PartitionTable, PartitionTarget, SpModeChoice,
+    PartitionTable, PartitionTarget,
 };
-use crate::sp_presets::{render_install_json, render_sp_mode_overrides_json};
+use crate::sp_presets::{render_install_json, render_standard_sp_overrides_json};
 
 const GPT_ESP_GUID: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
 const GPT_BIOS_GRUB_GUID: &str = "21686148-6449-6e6f-744e-656564454649";
@@ -26,7 +26,8 @@ pub fn detect_boot_mode() -> BootMode {
     }
 }
 
-/// Detects the primary PCI display controller vendor for a helpful SP Mode hint.
+/// Detects the primary PCI display controller vendor (kept available for diagnostics).
+#[allow(dead_code)]
 pub fn detect_gpu_hint() -> Option<String> {
     let entries = fs::read_dir("/sys/bus/pci/devices").ok()?;
     let mut found = Vec::new();
@@ -957,6 +958,7 @@ pub fn discover_disks(dry_run: bool) -> Vec<DiskInfo> {
     parse_lsblk_pairs(&String::from_utf8_lossy(&out.stdout), &protected)
 }
 
+#[allow(dead_code)]
 pub fn check_internet() -> bool {
     Command::new("curl")
         .args([
@@ -976,6 +978,7 @@ pub fn check_internet() -> bool {
         .unwrap_or(false)
 }
 
+#[allow(dead_code)]
 pub fn scan_wifi_ssids() -> Vec<(String, String)> {
     let _ = Command::new("nmcli")
         .args(["device", "wifi", "rescan"])
@@ -1004,6 +1007,7 @@ pub fn scan_wifi_ssids() -> Vec<(String, String)> {
     list
 }
 
+#[allow(dead_code)]
 pub fn connect_wifi(ssid: &str, password: &str) -> Result<(), String> {
     let mut cmd = Command::new("nmcli");
     cmd.args(["device", "wifi", "connect", ssid]);
@@ -1130,18 +1134,10 @@ fn set_target_password(user: &str, password: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Selects the NixOS flake configuration target for installation:
-/// - `defer_sp_online_install == true`: `#ringo-8gb` (ignores the SP-enabled overridesFile so offline install succeeds).
-/// - `SpModeChoice::None`: `#ringo` (applies the clean generic `sp-mode-overrides.json` offline so `/etc/ringo/sp-mode-active.json` matches on first boot).
-/// - `SpModeChoice::{Intel,Amd,Nvidia}` online: `#ringo-sp`.
-fn select_install_config_name(sp_mode: SpModeChoice, defer_sp_online_install: bool) -> &'static str {
-    if defer_sp_online_install {
-        "ringo-8gb"
-    } else if sp_mode == SpModeChoice::None {
-        "ringo"
-    } else {
-        "ringo-sp"
-    }
+/// Always installs the unified offline-ready `#ringo` configuration (standard base with
+/// Chromium + Codex / Claude Code / Antigravity CLI & Desktop apps preinstalled).
+fn select_install_config_name() -> &'static str {
+    "ringo"
 }
 
 /// RAII guard for temporary bind mounts into `/mnt` during `nixos-install` (e.g. `/run/udev` for `os-prober`).
@@ -1291,7 +1287,7 @@ pub fn execute_install(
         .ok_or_else(|| "No target disk selected".to_string())?;
 
     let install_json = render_install_json(answers);
-    let sp_json = render_sp_mode_overrides_json(answers.sp_mode);
+    let sp_json = render_standard_sp_overrides_json();
 
     if dry_run {
         let stage = PathBuf::from("/tmp/ringo-installer-dry-run");
@@ -1524,11 +1520,10 @@ pub fn execute_install(
     fs::write(target_nixos.join("sp-mode-overrides.json"), &sp_json)
         .map_err(|e| format!("write sp-mode-overrides.json: {e}"))?;
 
-    // Step 5: Build target system using ISO's pre-seeded flake inputs & store, then nixos-install --system
-    // SP=None uses `#ringo` (100% same offline closure as `#ringo-8gb`, while keeping `/etc/ringo/sp-mode-active.json`
-    // aligned with the clean `/etc/nixos/sp-mode-overrides.json`); deferred online SP uses `#ringo-8gb`; online SP uses `#ringo-sp`.
-    let config_name = select_install_config_name(answers.sp_mode, answers.defer_sp_online_install);
-    let offline_mode = answers.sp_mode == SpModeChoice::None || answers.defer_sp_online_install;
+    // Step 5: Build target system offline using ISO's pre-seeded flake inputs & store, then nixos-install --system
+    // Always installs `#ringo` (unified AI-ready base closure with clean `/etc/nixos/sp-mode-overrides.json`).
+    let config_name = select_install_config_name();
+    let offline_mode = true;
     let target_attr = format!("/mnt/etc/nixos#nixosConfigurations.{config_name}.config.system.build.toplevel");
     on_progress(
         5,
@@ -1684,12 +1679,8 @@ NAME="vda" SIZE="68719476736" MODEL="QEMU HARDDISK" TRAN="virtio" TYPE="disk" RM
     }
 
     #[test]
-    fn install_config_target_aligns_sp_none_and_deferred_sp() {
-        assert_eq!(select_install_config_name(SpModeChoice::None, false), "ringo");
-        assert_eq!(select_install_config_name(SpModeChoice::Intel, false), "ringo-sp");
-        assert_eq!(select_install_config_name(SpModeChoice::Amd, false), "ringo-sp");
-        assert_eq!(select_install_config_name(SpModeChoice::Nvidia, false), "ringo-sp");
-        assert_eq!(select_install_config_name(SpModeChoice::Amd, true), "ringo-8gb");
+    fn install_config_target_uses_unified_ringo_base() {
+        assert_eq!(select_install_config_name(), "ringo");
     }
 
     #[test]

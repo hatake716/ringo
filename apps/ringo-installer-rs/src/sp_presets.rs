@@ -1,8 +1,8 @@
 //! Deterministic JSON serialization for `/etc/nixos/ringo-install.json` and
-//! `/etc/nixos/sp-mode-overrides.json`, aligned 1:1 with `modules/ringo-profile.nix`
-//! and `desktop/ringo/apps/gtk-apps-rs/crates/system-settings/src/sp_mode.rs`.
+//! the initial clean `/etc/nixos/sp-mode-overrides.json` (standard base profile;
+//! post-boot SP Mode extensions are customized via AI agent prompts in System Settings).
 
-use crate::model::{BootMode, InstallAnswers, SpModeChoice};
+use crate::model::{BootMode, InstallAnswers};
 
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -85,10 +85,7 @@ pub fn render_install_json(answers: &InstallAnswers) -> String {
     )
 }
 
-const ALL_HEAVY_APPS: &[&str] = &[
-    "antigravity",
-    "chatgpt",
-    "claude-desktop",
+const OPTIONAL_HEAVY_APPS: &[&str] = &[
     "com.adobe.Reader",
     "com.discordapp.Discord",
     "com.google.AndroidStudio",
@@ -122,100 +119,55 @@ const ALL_HEAVY_APPS: &[&str] = &[
     "rustc",
 ];
 
-/// Generates `/etc/nixos/sp-mode-overrides.json` matching `SpFullPreset` / `default_standard_8gb`.
-pub fn render_sp_mode_overrides_json(choice: SpModeChoice) -> String {
-    let enabled = choice.is_sp();
-    let apps_entries: Vec<String> = ALL_HEAVY_APPS
+/// Generates the clean initial `/etc/nixos/sp-mode-overrides.json` for a newly installed
+/// standard Ringo OS host (all SP features off, zero dev-machine hardware identifiers).
+/// Users extend their system after boot via AI agent prompts in System Settings -> Ringo SP Mode.
+pub fn render_standard_sp_overrides_json() -> String {
+    let apps_entries: Vec<String> = OPTIONAL_HEAVY_APPS
         .iter()
-        .map(|k| format!("        {}: {}", json_escape(k), enabled))
+        .map(|k| format!("        {}: false", json_escape(k)))
         .collect();
     let apps_block = apps_entries.join(",\n");
-
-    let (
-        gpu_vendor,
-        cpu_vendor,
-        lact_enable,
-        opencl_enable,
-        overdrive_enable,
-        no_sys_mem_limit,
-        intel_compute,
-        intel_guc,
-        nvidia_cuda_tools,
-        thermald_enable,
-        hwmon_modules,
-        kvm_amd_avic,
-        kvm_intel_nested,
-    ) = match choice {
-        SpModeChoice::None => (
-            "auto", "auto", false, false, false, false, false, false, false, false, "", false,
-            false,
-        ),
-        SpModeChoice::Intel => (
-            "intel",
-            "intel",
-            false,
-            false,
-            false,
-            false,
-            true,
-            true,
-            false,
-            true,
-            "coretemp",
-            false,
-            true,
-        ),
-        SpModeChoice::Amd => (
-            "amd", "amd", true, true, true, true, false, false, false, false, "k10temp", true,
-            false,
-        ),
-        SpModeChoice::Nvidia => (
-            "nvidia", "auto", false, false, false, false, false, false, true, false, "", true, true,
-        ),
-    };
-
-    // Generic SP presets keep Wi-Fi enabled and extraStorage off (no dev-machine disk UUIDs).
-    let generic_feat = enabled;
 
     format!(
         r#"{{
   "features": {{
-    "amdDualGpu": {generic_feat},
-    "androidContinuity": {generic_feat},
-    "androidDev": {generic_feat},
-    "dropbox": {generic_feat},
+    "amdDualGpu": false,
+    "androidContinuity": false,
+    "androidDev": false,
+    "dropbox": false,
     "extraStorage": false,
-    "googleDrive": {generic_feat},
-    "heavyFlatpakApps": {generic_feat},
-    "highMemoryTuning": {generic_feat},
-    "onlineAccounts": {generic_feat},
-    "peripheralsAndCooling": {generic_feat},
-    "pipewireEchoCancel": {generic_feat},
-    "steamGaming": {generic_feat},
-    "strataAi": {generic_feat},
-    "sunshine": {generic_feat},
-    "tailscale": {generic_feat},
-    "virtualisation": {generic_feat},
+    "googleDrive": false,
+    "heavyFlatpakApps": false,
+    "highMemoryTuning": false,
+    "onlineAccounts": false,
+    "peripheralsAndCooling": false,
+    "pipewireEchoCancel": false,
+    "steamGaming": false,
+    "strataAi": false,
+    "sunshine": false,
+    "tailscale": false,
+    "virtualisation": false,
     "wifiDisabledDesktopNet": false
   }},
   "schemaVersion": 1,
   "settings": {{
     "amdDualGpu": {{
       "computeGpuPci": "",
-      "cpuVendor": {cpu_vendor},
+      "cpuVendor": "auto",
       "disablePcieAspm": false,
       "disableRunpm": false,
       "displayGpuPci": "",
       "dualGpuEnable": false,
-      "gpuVendor": {gpu_vendor},
+      "gpuVendor": "auto",
       "hsaOverrideGfxVersion": "",
-      "intelComputeRuntimeEnable": {intel_compute},
+      "intelComputeRuntimeEnable": false,
       "intelDriverMode": "iHD",
-      "intelGuCEnable": {intel_guc},
-      "lactEnable": {lact_enable},
+      "intelGuCEnable": false,
+      "lactEnable": false,
       "mesaShaderCacheMaxSize": "10G",
-      "noSystemMemLimit": {no_sys_mem_limit},
-      "nvidiaCudaToolsEnable": {nvidia_cuda_tools},
+      "noSystemMemLimit": false,
+      "nvidiaCudaToolsEnable": false,
       "nvidiaDgpuPci": "",
       "nvidiaDriverBranch": "stable",
       "nvidiaIgpuPci": "",
@@ -223,8 +175,8 @@ pub fn render_sp_mode_overrides_json(choice: SpModeChoice) -> String {
       "nvidiaOpenKernel": true,
       "nvidiaPowerManagement": true,
       "nvidiaPrimeOffload": false,
-      "openclEnable": {opencl_enable},
-      "overdriveEnable": {overdrive_enable},
+      "openclEnable": false,
+      "overdriveEnable": false,
       "powerProfilesDaemonEnable": true,
       "rasdaemonEnable": true
     }},
@@ -267,9 +219,9 @@ pub fn render_sp_mode_overrides_json(choice: SpModeChoice) -> String {
       "apps": {{
 {apps_block}
       }},
-      "includeCreativeSuite": {enabled},
-      "includeDesktopAiApps": {enabled},
-      "includeDevAndGameApps": {enabled},
+      "includeCreativeSuite": false,
+      "includeDesktopAiApps": false,
+      "includeDevAndGameApps": false,
       "pinRenderNode": false
     }},
     "highMemoryTuning": {{
@@ -305,7 +257,7 @@ pub fn render_sp_mode_overrides_json(choice: SpModeChoice) -> String {
       "fanStudioEnable": false,
       "fanStudioProfile": "",
       "fanStudioProfileFile": "",
-      "hwmonSensorModules": {hwmon_modules},
+      "hwmonSensorModules": "",
       "inputRemapperEnable": true,
       "openlogiEnable": false,
       "openrgbEnable": true,
@@ -313,7 +265,7 @@ pub fn render_sp_mode_overrides_json(choice: SpModeChoice) -> String {
       "ratbagdEnable": true,
       "solaarEnable": false,
       "steelLegendRgbEnable": false,
-      "thermaldEnable": {thermald_enable}
+      "thermaldEnable": false
     }},
     "pipewireEchoCancel": {{
       "delayAgnostic": true,
@@ -348,8 +300,8 @@ pub fn render_sp_mode_overrides_json(choice: SpModeChoice) -> String {
     "virtualisation": {{
       "dockerEnable": true,
       "gpuAccelMode": "auto",
-      "kvmAmdAvic": {kvm_amd_avic},
-      "kvmIntelNested": {kvm_intel_nested},
+      "kvmAmdAvic": false,
+      "kvmIntelNested": false,
       "libvirtEnable": true,
       "lookingGlassShmMiB": 128,
       "passthroughGpuPci": "",
@@ -370,12 +322,9 @@ pub fn render_sp_mode_overrides_json(choice: SpModeChoice) -> String {
       "tcpMaxBufMiB": 32
     }}
   }},
-  "spModeEnabled": {enabled}
+  "spModeEnabled": false
 }}
-"#,
-        cpu_vendor = json_escape(cpu_vendor),
-        gpu_vendor = json_escape(gpu_vendor),
-        hwmon_modules = json_escape(hwmon_modules),
+"#
     )
 }
 
@@ -441,28 +390,13 @@ mod tests {
     }
 
     #[test]
-    fn sp_presets_match_expected_vendors() {
-        let none = render_sp_mode_overrides_json(SpModeChoice::None);
+    fn standard_sp_overrides_are_clean_and_generic() {
+        let none = render_standard_sp_overrides_json();
         assert!(none.contains("\"spModeEnabled\": false"));
         assert!(none.contains("\"heavyFlatpakApps\": false"));
         assert!(none.contains("\"org.blender.Blender\": false"));
-
-        let intel = render_sp_mode_overrides_json(SpModeChoice::Intel);
-        assert!(intel.contains("\"spModeEnabled\": true"));
-        assert!(intel.contains("\"gpuVendor\": \"intel\""));
-        assert!(intel.contains("\"thermaldEnable\": true"));
-        assert!(intel.contains("\"extraStorage\": false"));
-        assert!(intel.contains("\"wifiDisabledDesktopNet\": false"));
-
-        let amd = render_sp_mode_overrides_json(SpModeChoice::Amd);
-        assert!(amd.contains("\"gpuVendor\": \"amd\""));
-        assert!(amd.contains("\"lactEnable\": true"));
-        assert!(amd.contains("\"openclEnable\": true"));
-        assert!(amd.contains("\"overdriveEnable\": true"));
-
-        let nvidia = render_sp_mode_overrides_json(SpModeChoice::Nvidia);
-        assert!(nvidia.contains("\"gpuVendor\": \"nvidia\""));
-        assert!(nvidia.contains("\"nvidiaOpenKernel\": true"));
-        assert!(nvidia.contains("\"nvidiaCudaToolsEnable\": true"));
+        assert!(none.contains("\"gpuVendor\": \"auto\""));
+        assert!(none.contains("\"extraStorage\": false"));
+        assert!(none.contains("\"wifiDisabledDesktopNet\": false"));
     }
 }

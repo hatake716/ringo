@@ -5,10 +5,10 @@
 #   Noto Sans CJK JP + 24bit TrueColor のターミナルで対話型インストーラー `ringo-installer` を自動起動。
 #   DRM/KMS が使えない環境では Linux VT へ自動フォールバック。
 # - キーボード配列選択 (jp / us) に合わせてライブ環境の XKB / コンソール配列を即時切替。
-# - 16 GB USB メディア (実効 ~14.3–14.9 GiB) に余裕で収まるハイブリッド構成:
-#   - Ringo 標準 8 GB クロージャ全体 + ロック済み Flake 入力を内蔵 -> SPモード「無し」は完全オフラインで導入可能
-#   - 独自ローカルパッケージ群 + 非フリー SP アプリ + Intel/AMD/NVIDIA ドライバも内蔵 ->
-#     SPモード選択時もローカルビルド不要で高速導入
+# - 16 GB USB メディア (実効 ~14.3–14.9 GiB) に余裕で収まる完全オフライン対応構成:
+#   - Ringo 標準ベースクロージャ全体（Chromium・Codex・Claude Code・Antigravity CLI & デスクトップ含む）+
+#     ロック済み Flake 入力を内蔵 -> 単独導入・デュアルブートとも 100% オフラインで完結
+#   - 導入後の SP 拡張は、システム設定「Ringo SPモード」の AI プロンプトから実機に合わせて構成
 
 {
   config,
@@ -262,10 +262,11 @@ let
     '';
   };
 
-  # オフラインでの SPモード「無し」導入、およびオンライン SPモード導入時の
-  # ローカル再ビルド回避のために ISO 内 Nix ストアへ同梱するパス群。
+  # 完全オフライン導入（単独 UEFI/BIOS・デュアルブート UEFI/BIOS）のために
+  # ISO 内 Nix ストアへ同梱するパス群。
+  # Chromium・Codex・Claude Code・Antigravity（CLI & デスクトップ）は標準ベースクロージャに含まれる。
   preseededStorePaths = [
-    # 1. Ringo 標準 8 GB システムクロージャ全体 (単独 UEFI/jp + デュアルブート UEFI/GRUB+os-prober +
+    # 1. Ringo 標準ベースシステムクロージャ全体 (単独 UEFI/jp + デュアルブート UEFI/GRUB+os-prober +
     #    Legacy BIOS/us 参照機を含め、任意ユーザー・言語・配列・タイムゾーン・単独/デュアルブートで
     #    100% オフライン導入を実現)
     ringo8gbSystem.config.system.build.toplevel
@@ -282,34 +283,7 @@ let
     installerPkg
     sanitizedFlakeSrc
 
-    # 4. 独自ローカルパッケージ群 & 非フリー / パッチ済み SP パッケージ
-    spPkgs.localPackages.claude-desktop
-    spPkgs.localPackages.qtscrcpy
-    spPkgs.localPackages.lsfg-vk-dual-gpu
-    spPkgs.localPackages.strata
-    spPkgs.localPackages.strata-rs
-    spPkgs.localPackages.mcp-nixos-rs
-    spPkgs.localPackages.steam-dual-gpu
-    spPkgs.localPackages.steam-dual-gpu-defaults
-    spPkgs.localPackages.elecom-mouse-rs
-    spPkgs.localPackages.steel-legend-rgb-rs
-    spPkgs.chatgpt
-    spPkgs.antigravity-hub
-    spPkgs.claude-code
-    spPkgs.opencode
-    spPkgs.opencode-desktop
-
-    # 5. Intel / AMD / NVIDIA 汎用 GPU ドライバ・管理ツール
-    spPkgs.linuxPackages_latest.nvidiaPackages.stable
-    spPkgs.linuxPackages_latest.nvidiaPackages.stable.open
-    spPkgs.nvidia-vaapi-driver
-    spPkgs.nvtop
-    spPkgs.intel-compute-runtime
-    spPkgs.intel-gpu-tools
-    spPkgs.lact
-    spPkgs.amdgpu_top
-
-    # 6. オフライン nix build で新規ホストの軽量 drv (etc/initrd/home-manager/GRUB/Plymouth) を
+    # 4. オフライン nix build で新規ホストの軽量 drv (etc/initrd/home-manager/GRUB/Plymouth) を
     #    組み立てるためのビルドツール群 (AMD/Intel マイクロコード・kmod 全出力・ラッパー/XKB 検証含む)
     pkgs.glibcLocales
     pkgs.grub2

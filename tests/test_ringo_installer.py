@@ -156,7 +156,7 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertTrue(b["dualNtfs"])
 
     def test_dry_run_generates_valid_nix_compatible_sp_overrides(self) -> None:
-        # Build installer binary via Nix and exercise all 4 SP choices in --dry-run
+        # Build installer binary via Nix and exercise the unified 7-step flow in --dry-run
         build = subprocess.run(
             ["nix", "build", "--no-link", "--no-update-lock-file", "--print-out-paths", f"{REPO_ROOT}#ringo-installer-rs"],
             capture_output=True,
@@ -166,36 +166,29 @@ class RingoInstallerTests(unittest.TestCase):
         bin_path = Path(build.stdout.strip()) / "bin" / "ringo-installer"
         self.assertTrue(bin_path.is_file())
 
-        # Test SP mode choices: 1=None, 2=Intel, 3=AMD, 4=NVIDIA on empty disk #2 (/dev/sda)
-        expected = {
-            "1": (False, "auto"),
-            "2": (True, "intel"),
-            "3": (True, "amd"),
-            "4": (True, "nvidia"),
-        }
-        for sp_num, (exp_enabled, exp_vendor) in expected.items():
-            stdin_seq = f"1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n{sp_num}\n2\n1\n\n"
-            proc = subprocess.run(
-                [str(bin_path), "--dry-run"],
-                input=stdin_seq,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            sp_file = Path("/tmp/ringo-installer-dry-run/sp-mode-overrides.json")
-            data = json.loads(sp_file.read_text(encoding="utf-8"))
-            self.assertEqual(data["spModeEnabled"], exp_enabled, f"SP={sp_num}")
-            self.assertEqual(data["settings"]["amdDualGpu"]["gpuVendor"], exp_vendor, f"SP={sp_num}")
-            self.assertEqual(data["features"]["heavyFlatpakApps"], exp_enabled, f"SP={sp_num}")
-            self.assertFalse(data["features"]["extraStorage"], f"SP={sp_num}")
-            self.assertFalse(data["features"]["wifiDisabledDesktopNet"], f"SP={sp_num}")
-            inst_file = Path("/tmp/ringo-installer-dry-run/ringo-install.json")
-            inst = json.loads(inst_file.read_text(encoding="utf-8"))
-            self.assertFalse(inst["dualBoot"], f"SP={sp_num}")
+        # Empty disk #2 (/dev/sda): single-OS erase install with clean standard sp-mode-overrides.json
+        stdin_empty = "1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n2\n1\n\n"
+        subprocess.run(
+            [str(bin_path), "--dry-run"],
+            input=stdin_empty,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        sp_file = Path("/tmp/ringo-installer-dry-run/sp-mode-overrides.json")
+        data = json.loads(sp_file.read_text(encoding="utf-8"))
+        self.assertFalse(data["spModeEnabled"])
+        self.assertEqual(data["settings"]["amdDualGpu"]["gpuVendor"], "auto")
+        self.assertFalse(data["features"]["heavyFlatpakApps"])
+        self.assertFalse(data["features"]["extraStorage"])
+        self.assertFalse(data["features"]["wifiDisabledDesktopNet"])
+        inst_file = Path("/tmp/ringo-installer-dry-run/ringo-install.json")
+        inst = json.loads(inst_file.read_text(encoding="utf-8"))
+        self.assertFalse(inst["dualBoot"])
 
         # Test existing-data disk #1 (/dev/nvme0n1):
         # (a) Choose 1 (Free partition / Dual-Boot) -> 1 (Unallocated space) -> 1 (Start)
-        stdin_dual_gap = "1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n1\n1\n1\n1\n1\n\n"
+        stdin_dual_gap = "1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n1\n1\n1\n1\n\n"
         subprocess.run(
             [str(bin_path), "--dry-run"],
             input=stdin_dual_gap,
@@ -209,7 +202,7 @@ class RingoInstallerTests(unittest.TestCase):
             self.assertEqual(inst_dual["efiMountPoint"], "/boot/efi")
 
         # (b) Choose 1 (Free partition / Dual-Boot) -> 2 (Existing unformatted partition p4) -> 1 (Start)
-        stdin_dual_part = "1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n1\n1\n1\n2\n1\n\n"
+        stdin_dual_part = "1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n1\n1\n2\n1\n\n"
         subprocess.run(
             [str(bin_path), "--dry-run"],
             input=stdin_dual_part,
@@ -221,7 +214,7 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertTrue(inst_part["dualBoot"])
 
         # (c) Choose 2 (Erase entire disk) on existing-data disk #1 -> 1 (Start)
-        stdin_erase = "1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n1\n1\n2\n1\n\n"
+        stdin_erase = "1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n1\n2\n1\n\n"
         subprocess.run(
             [str(bin_path), "--dry-run"],
             input=stdin_erase,
@@ -231,6 +224,34 @@ class RingoInstallerTests(unittest.TestCase):
         )
         inst_erase = json.loads(Path("/tmp/ringo-installer-dry-run/ringo-install.json").read_text(encoding="utf-8"))
         self.assertFalse(inst_erase["dualBoot"])
+
+    def test_standard_base_includes_chromium_and_ai_agents(self) -> None:
+        expr = f"""
+        let
+          f = builtins.getFlake "{REPO_ROOT}";
+          pkgs = f.nixosConfigurations.ringo-8gb.config.environment.systemPackages;
+        in map (p: p.pname or p.name or "") pkgs
+        """
+        proc = subprocess.run(
+            ["nix", "eval", "--impure", "--json", "--expr", expr],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        names = json.loads(proc.stdout)
+        for prefix in [
+            "chromium-",
+            "codex",
+            "claude-code",
+            "antigravity-cli",
+            "chatgpt-",
+            "claude-desktop",
+            "antigravity-hub-",
+        ]:
+            self.assertTrue(
+                any(n == prefix or n.startswith(prefix) for n in names),
+                f"Expected initial base app matching '{prefix}' in ringo-8gb systemPackages",
+            )
 
     def test_iso_sanitized_flake_src_is_clean_and_self_contained(self) -> None:
         build = subprocess.run(

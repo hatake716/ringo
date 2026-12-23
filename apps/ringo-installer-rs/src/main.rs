@@ -17,12 +17,11 @@ use i18n::Text;
 use model::{
     BootMode, COMMON_TIMEZONES_EN, COMMON_TIMEZONES_JA, DiskLayout, InstallAnswers,
     InstallTargetMode, KeyboardLayout, Language, PartitionTable, PartitionTarget, REGIONS,
-    SpModeChoice, default_region_for_timezone, validate_admin_name, validate_username,
+    default_region_for_timezone, validate_admin_name, validate_username,
 };
 use system::{
-    apply_console_keymap, check_internet, connect_wifi, detect_boot_mode, detect_gpu_hint,
-    discover_all_esps, discover_disks, eligible_free_targets, execute_install,
-    inspect_disk_layout, list_all_timezones, scan_wifi_ssids,
+    apply_console_keymap, detect_boot_mode, discover_all_esps, discover_disks,
+    eligible_free_targets, execute_install, inspect_disk_layout, list_all_timezones,
 };
 use term::{PromptOutcome, Screen, terminal_width};
 
@@ -31,7 +30,7 @@ use term::{PromptOutcome, Screen, terminal_width};
 const EXIT_RELAUNCH_JP: u8 = 42;
 const EXIT_RELAUNCH_US: u8 = 43;
 
-const TOTAL_QA_STEPS: usize = 8;
+const TOTAL_QA_STEPS: usize = 7;
 
 struct CliArgs {
     dry_run: bool,
@@ -123,13 +122,12 @@ fn main() -> ExitCode {
     let screen = Screen::new();
     let mut answers = InstallAnswers::default();
     answers.boot_mode = detect_boot_mode();
-    let detected_gpu = detect_gpu_hint();
 
     let mut step: usize = 1;
     if let Some((lang, kb, resume_step)) = InstallAnswers::load_resume_state(&cli.state_file) {
         answers.language = lang;
         answers.keyboard = kb;
-        step = resume_step.clamp(1, 9);
+        step = resume_step.clamp(1, 8);
         let _ = fs::remove_file(&cli.state_file);
     }
 
@@ -466,59 +464,11 @@ fn main() -> ExitCode {
                 }
             }
 
-            // Step 7: SPモード設定 (無し・Intel・AMD・NVIDIA)
+            // Step 7: インストール先ディスク選択
             7 => {
-                let choices = [
-                    SpModeChoice::None,
-                    SpModeChoice::Intel,
-                    SpModeChoice::Amd,
-                    SpModeChoice::Nvidia,
-                ];
-                let items: Vec<(String, String)> = choices
-                    .iter()
-                    .map(|&c| {
-                        let (l, d) = t.sp_option_label(c);
-                        (l.to_string(), d.to_string())
-                    })
-                    .collect();
-                let default_idx = choices
-                    .iter()
-                    .position(|&c| c == answers.sp_mode)
-                    .unwrap_or(0);
-
-                match screen.select_menu(
-                    Some((7, TOTAL_QA_STEPS)),
-                    t.banner_subtitle(),
-                    t.step_sp_mode_title(),
-                    &t.step_sp_mode_desc(detected_gpu.as_deref()),
-                    &items,
-                    default_idx,
-                    true,
-                    t.nav_hint(),
-                ) {
-                    PromptOutcome::Selected(idx) => {
-                        answers.sp_mode = choices[idx];
-                        answers.defer_sp_online_install = false;
-                        if answers.sp_mode.is_sp() && !cli.dry_run && !check_internet() {
-                            match resolve_sp_network(&screen, t, &mut answers) {
-                                PromptOutcome::Selected(()) => step = 8,
-                                PromptOutcome::Back => {}
-                                PromptOutcome::Abort => return ExitCode::from(130),
-                            }
-                        } else {
-                            step = 8;
-                        }
-                    }
-                    PromptOutcome::Back => step = 6,
-                    PromptOutcome::Abort => return ExitCode::from(130),
-                }
-            }
-
-            // Step 8: インストール先ディスク選択
-            8 => {
                 let disks = discover_disks(cli.dry_run);
                 if disks.is_empty() {
-                    screen.clear_and_banner(Some((8, TOTAL_QA_STEPS)), t.banner_subtitle());
+                    screen.clear_and_banner(Some((7, TOTAL_QA_STEPS)), t.banner_subtitle());
                     screen.print_section_header(t.step_disk_title(), t.step_disk_desc());
                     screen.print_error(t.no_disks_found());
                     let items = vec![
@@ -537,7 +487,7 @@ fn main() -> ExitCode {
                         ),
                     ];
                     match screen.select_menu(
-                        Some((8, TOTAL_QA_STEPS)),
+                        Some((7, TOTAL_QA_STEPS)),
                         t.banner_subtitle(),
                         t.step_disk_title(),
                         t.no_disks_found(),
@@ -548,7 +498,7 @@ fn main() -> ExitCode {
                     ) {
                         PromptOutcome::Selected(0) => continue,
                         PromptOutcome::Selected(1) | PromptOutcome::Back => {
-                            step = 7;
+                            step = 6;
                             continue;
                         }
                         PromptOutcome::Abort => return ExitCode::from(130),
@@ -582,7 +532,7 @@ fn main() -> ExitCode {
                     .unwrap_or(0);
 
                 match screen.select_menu(
-                    Some((8, TOTAL_QA_STEPS)),
+                    Some((7, TOTAL_QA_STEPS)),
                     t.banner_subtitle(),
                     t.step_disk_title(),
                     t.step_disk_desc(),
@@ -596,7 +546,7 @@ fn main() -> ExitCode {
                         let layout = &layouts[idx];
                         if !layout.has_existing_data {
                             answers.install_mode = InstallTargetMode::EraseDisk;
-                            step = 9;
+                            step = 8;
                         } else {
                             match choose_install_mode_for_existing_disk(
                                 &screen,
@@ -605,19 +555,19 @@ fn main() -> ExitCode {
                                 &mut answers,
                                 cli.dry_run,
                             ) {
-                                PromptOutcome::Selected(()) => step = 9,
+                                PromptOutcome::Selected(()) => step = 8,
                                 PromptOutcome::Back => {}
                                 PromptOutcome::Abort => return ExitCode::from(130),
                             }
                         }
                     }
                     PromptOutcome::Selected(_) => continue,
-                    PromptOutcome::Back => step = 7,
+                    PromptOutcome::Back => step = 6,
                     PromptOutcome::Abort => return ExitCode::from(130),
                 }
             }
 
-            // Step 9: 最終確認 & インストール実行
+            // Step 8: 最終確認 & インストール実行
             _ => {
                 let summary_desc = format_summary(&answers, t, cli.dry_run);
                 let items = vec![
@@ -648,15 +598,6 @@ fn main() -> ExitCode {
                             "設定を最初から見直す（言語〜ディスク）"
                         } else {
                             "Edit settings from the beginning"
-                        }
-                        .to_string(),
-                        String::new(),
-                    ),
-                    (
-                        if t.ja() {
-                            "SPモード設定を変更する"
-                        } else {
-                            "Change SP Mode selection"
                         }
                         .to_string(),
                         String::new(),
@@ -750,9 +691,8 @@ fn main() -> ExitCode {
                         }
                     }
                     PromptOutcome::Selected(1) => step = 1,
-                    PromptOutcome::Selected(2) => step = 7,
-                    PromptOutcome::Selected(3) | PromptOutcome::Back => step = 8,
-                    PromptOutcome::Selected(4) | PromptOutcome::Abort => {
+                    PromptOutcome::Selected(2) | PromptOutcome::Back => step = 7,
+                    PromptOutcome::Selected(3) | PromptOutcome::Abort => {
                         return ExitCode::from(0);
                     }
                     _ => {}
@@ -872,156 +812,6 @@ fn read_confirmed_password(
     }
 }
 
-fn resolve_sp_network(
-    screen: &Screen,
-    t: Text,
-    answers: &mut InstallAnswers,
-) -> PromptOutcome<()> {
-    loop {
-        let items = vec![
-            (
-                if t.ja() {
-                    "Wi-Fi をスキャンして接続する"
-                } else {
-                    "Scan and connect to Wi-Fi"
-                }
-                .to_string(),
-                String::new(),
-            ),
-            (
-                if t.ja() {
-                    "ネットワーク接続を再確認する (有線 LAN 等)"
-                } else {
-                    "Recheck network connection (Ethernet)"
-                }
-                .to_string(),
-                String::new(),
-            ),
-            (
-                if t.ja() {
-                    "オフラインで標準ベースを導入し、起動後に SPモードを反映する"
-                } else {
-                    "Install base Ringo offline now & apply SP Mode after reboot"
-                }
-                .to_string(),
-                if t.ja() {
-                    "選択した SP 設定を /etc/nixos/sp-mode-overrides.json へ保存します"
-                } else {
-                    "Saves your SP preset to /etc/nixos/sp-mode-overrides.json for post-boot apply"
-                }
-                .to_string(),
-            ),
-            (
-                if t.ja() {
-                    "SPモードを「無し」に変更してオフラインインストール"
-                } else {
-                    "Switch SP Mode to 'None' for full offline install"
-                }
-                .to_string(),
-                String::new(),
-            ),
-        ];
-
-        match screen.select_menu(
-            Some((7, TOTAL_QA_STEPS)),
-            t.banner_subtitle(),
-            t.step_network_title(),
-            t.step_network_desc(),
-            &items,
-            0,
-            true,
-            t.nav_hint(),
-        ) {
-            PromptOutcome::Selected(0) => {
-                let networks = scan_wifi_ssids();
-                if networks.is_empty() {
-                    screen.print_error(if t.ja() {
-                        "Wi-Fi アクセスポイントが見つかりませんでした。"
-                    } else {
-                        "No Wi-Fi networks detected."
-                    });
-                    screen.wait_for_enter("Enter...");
-                    continue;
-                }
-                match screen.select_menu(
-                    Some((7, TOTAL_QA_STEPS)),
-                    t.banner_subtitle(),
-                    if t.ja() { "Wi-Fi ネットワーク選択" } else { "Select Wi-Fi Network" },
-                    "",
-                    &networks,
-                    0,
-                    true,
-                    t.nav_hint(),
-                ) {
-                    PromptOutcome::Selected(i) => {
-                        let ssid = &networks[i].0;
-                        let pw = match screen.read_password(
-                            Some((7, TOTAL_QA_STEPS)),
-                            t.banner_subtitle(),
-                            &format!("Wi-Fi: {ssid}"),
-                            if t.ja() {
-                                "パスワード不要なオープンネットワークは空のまま Enter"
-                            } else {
-                                "Press Enter directly for open networks"
-                            },
-                            t.prompt_password(),
-                            None,
-                            true,
-                            t.input_hint(),
-                        ) {
-                            PromptOutcome::Selected(p) => p,
-                            PromptOutcome::Back => continue,
-                            PromptOutcome::Abort => return PromptOutcome::Abort,
-                        };
-                        match connect_wifi(ssid, &pw) {
-                            Ok(()) if check_internet() => return PromptOutcome::Selected(()),
-                            Ok(()) => {
-                                screen.print_info(if t.ja() {
-                                    "Wi-Fi 接続完了。インターネット到達を確認中..."
-                                } else {
-                                    "Connected to Wi-Fi. Rechecking internet..."
-                                });
-                                if check_internet() {
-                                    return PromptOutcome::Selected(());
-                                }
-                            }
-                            Err(e) => {
-                                screen.print_error(&e);
-                                screen.wait_for_enter("Enter...");
-                            }
-                        }
-                    }
-                    PromptOutcome::Back => continue,
-                    PromptOutcome::Abort => return PromptOutcome::Abort,
-                }
-            }
-            PromptOutcome::Selected(1) => {
-                if check_internet() {
-                    return PromptOutcome::Selected(());
-                }
-                screen.print_error(if t.ja() {
-                    "まだインターネットに接続できていません。"
-                } else {
-                    "Still offline."
-                });
-                screen.wait_for_enter("Enter...");
-            }
-            PromptOutcome::Selected(2) => {
-                answers.defer_sp_online_install = true;
-                return PromptOutcome::Selected(());
-            }
-            PromptOutcome::Selected(3) => {
-                answers.sp_mode = SpModeChoice::None;
-                answers.defer_sp_online_install = false;
-                return PromptOutcome::Selected(());
-            }
-            PromptOutcome::Back => return PromptOutcome::Back,
-            PromptOutcome::Abort => return PromptOutcome::Abort,
-            _ => {}
-        }
-    }
-}
-
 fn choose_install_mode_for_existing_disk(
     screen: &Screen,
     t: Text,
@@ -1041,7 +831,7 @@ fn choose_install_mode_for_existing_disk(
             InstallTargetMode::EraseDisk => 0,
         };
         match screen.select_menu(
-            Some((8, TOTAL_QA_STEPS)),
+            Some((7, TOTAL_QA_STEPS)),
             t.banner_subtitle(),
             t.step_disk_mode_title(),
             &t.step_disk_mode_desc(layout),
@@ -1096,7 +886,7 @@ fn choose_free_partition_target(
             ),
         ];
         return match screen.select_menu(
-            Some((8, TOTAL_QA_STEPS)),
+            Some((7, TOTAL_QA_STEPS)),
             t.banner_subtitle(),
             t.step_partition_title(),
             &t.no_free_targets_desc(answers.boot_mode, has_esp, layout),
@@ -1247,7 +1037,7 @@ fn choose_free_partition_target(
 
     loop {
         match screen.select_menu(
-            Some((8, TOTAL_QA_STEPS)),
+            Some((7, TOTAL_QA_STEPS)),
             t.banner_subtitle(),
             t.step_partition_title(),
             &t.step_partition_desc(&layout.disk.path, &esp_note),
@@ -1288,7 +1078,7 @@ fn choose_free_partition_target(
                             })
                             .collect();
                         match screen.select_menu(
-                            Some((8, TOTAL_QA_STEPS)),
+                            Some((7, TOTAL_QA_STEPS)),
                             t.banner_subtitle(),
                             t.step_esp_title(),
                             t.step_esp_desc(),
@@ -1391,19 +1181,9 @@ fn format_summary(a: &InstallAnswers, t: Text, dry_run: bool) -> String {
             (m, b)
         }
     };
-    let sp_suffix = if a.defer_sp_online_install {
-        if t.ja() {
-            " [オフライン先行導入・起動後反映]"
-        } else {
-            " [deferred online apply after reboot]"
-        }
-    } else {
-        ""
-    };
-
     if t.ja() {
         format!(
-            "  言語           : {} ({})\n  キーボード配列 : {}\n  タイムゾーン   : {}\n  地域           : {} ({})\n  ユーザー名     : {}\n  管理者         : {}\n  パスワード     : 設定済み\n  SPモード       : {}{}\n  初期アプリ     : {}\n  対象ディスク   : {}\n  導入方式       : {}\n  ブート構成     : {}{}",
+            "  言語           : {} ({})\n  キーボード配列 : {}\n  タイムゾーン   : {}\n  地域           : {} ({})\n  ユーザー名     : {}\n  管理者         : {}\n  パスワード     : 設定済み\n  SPモード       : {}\n  初期アプリ     : {}\n  対象ディスク   : {}\n  導入方式       : {}\n  ブート構成     : {}{}",
             match a.language { Language::Japanese => "日本語", Language::English => "English" },
             a.language.locale(),
             t.kb_label(a.keyboard),
@@ -1412,9 +1192,8 @@ fn format_summary(a: &InstallAnswers, t: Text, dry_run: bool) -> String {
             region.locale,
             a.user_name,
             admin_line,
-            t.sp_short_name(a.sp_mode),
-            sp_suffix,
-            t.initial_apps_summary(a.sp_mode),
+            t.sp_mode_summary(),
+            t.initial_apps_summary(),
             disk_line,
             mode_line,
             boot_line,
@@ -1422,7 +1201,7 @@ fn format_summary(a: &InstallAnswers, t: Text, dry_run: bool) -> String {
         )
     } else {
         format!(
-            "  Language       : {} ({})\n  Keyboard       : {}\n  Timezone       : {}\n  Region         : {} ({})\n  Username       : {}\n  Administrator  : {}\n  Passwords      : Configured\n  SP Mode        : {}{}\n  Initial Apps   : {}\n  Target Disk    : {}\n  Install Mode   : {}\n  Bootloader     : {}{}",
+            "  Language       : {} ({})\n  Keyboard       : {}\n  Timezone       : {}\n  Region         : {} ({})\n  Username       : {}\n  Administrator  : {}\n  Passwords      : Configured\n  SP Mode        : {}\n  Initial Apps   : {}\n  Target Disk    : {}\n  Install Mode   : {}\n  Bootloader     : {}{}",
             match a.language { Language::Japanese => "Japanese", Language::English => "English" },
             a.language.locale(),
             t.kb_label(a.keyboard),
@@ -1431,9 +1210,8 @@ fn format_summary(a: &InstallAnswers, t: Text, dry_run: bool) -> String {
             region.locale,
             a.user_name,
             admin_line,
-            t.sp_short_name(a.sp_mode),
-            sp_suffix,
-            t.initial_apps_summary(a.sp_mode),
+            t.sp_mode_summary(),
+            t.initial_apps_summary(),
             disk_line,
             mode_line,
             boot_line,
@@ -1462,22 +1240,15 @@ fn show_complete(
             out_dir.display()
         )
     } else if t.ja() {
-        "USB メディアを取り外してから再起動してください。\n初回起動後、ネットワークに接続すると選択した SPモードに応じた Flatpak アプリが自動で導入されます。\n起動後の更新や SPモード切替は「システム設定 → ソフトウェアアップデート / SPモード」から行えます。".to_string()
+        "USB メディアを取り外してから再起動してください。\n初期状態から Chromium・Codex・Claude Code・Antigravity（CLI & デスクトップアプリ）が利用できます。\nGPU・仮想化・追加ストレージ・アプリ拡張（SPモード）は、起動後に「システム設定 → システム → Ringo SPモード」の専用プロンプトを AI エージェントへ渡して簡単に構成できます。".to_string()
     } else {
-        "Remove the USB installation media before rebooting.\nOn first boot with internet access, Flatpak apps matching your SP Mode selection will install automatically.\nYou can update the system or switch SP Mode anytime from System Settings -> Software Update / SP Mode.".to_string()
+        "Remove the USB installation media before rebooting.\nChromium, Codex, Claude Code, and Antigravity (CLI & Desktop apps) are preinstalled.\nFor GPU, VM, storage, and app extensions (SP Mode), open System Settings -> System -> Ringo SP Mode after boot and paste the tailored prompt into your AI agent.".to_string()
     };
     if !dry_run && answers.is_dual_boot() {
         desc.push_str(if t.ja() {
             "\n\n※ デュアルブート構成: 起動時の GRUB メニュー（5 秒表示）から Ringo OS または既存の OS（Windows / 他の Linux 等）を選択できます。"
         } else {
             "\n\nNote (Dual-Boot): Use the GRUB boot menu (5-second timeout) at startup to choose between Ringo OS and your existing OS (Windows / other Linux)."
-        });
-    }
-    if answers.defer_sp_online_install {
-        desc.push_str(if t.ja() {
-            "\n\n※ オフライン導入のため、起動後にネットワークへ接続してから次を実行すると SPモードの全パッケージが反映されます:\n  sudo nixos-rebuild switch --flake /etc/nixos#ringo-sp --no-update-lock-file"
-        } else {
-            "\n\nNote: After connecting to the internet on first boot, run to apply full SP Mode packages:\n  sudo nixos-rebuild switch --flake /etc/nixos#ringo-sp --no-update-lock-file"
         });
     }
     screen.print_section_header(title, &desc);

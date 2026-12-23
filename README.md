@@ -76,9 +76,9 @@
 
 - **アプリ内完結の統合システム設定 (`system-settings-rs`)**: 外観・メニューバー・ノッチ・デスクトップと Dock・ディスプレイ・ネットワーク・Bluetooth・サウンド・通知・アプリごとの通知（バックグラウンド実行と双方向同期）・キーボード・オンラインアカウント・プリンター・電源・システム・**ソフトウェアアップデート**（Flatpak / nixpkgs / Ringo独自パッケージ / 一括のワンクリック更新＋`nixos-rebuild switch`、進捗バー＆ライブターミナル表示）を 1 つの GTK4 アプリで統合管理します。
 - **自在な外観とカラー同期**: 壁紙から自動抽出する Matugen 動的配色、固定アクセント、100 種類の人気カラーテーマ（Tokyo Night / Catppuccin / Kanagawa / Flexoki / Gruvbox / Oxocarbon 等）、アプリアイコンスタイル切替（デフォルト / アクセント連動 16bit ピクセルアート）、デフォルト壁紙 9 枚を備え、全自作 GTK4 アプリ・ノッチ・端末・ログイン画面までリアルタイム同期します。
-- **RAM 8 GB 既定プロファイル ⇄ 17 機能 Ringo SPモード (`modules/ringo-profile.nix`)**:
-  - 既定（`#ringo` / `#ringo-8gb`）は RAM 8 GB ノート PC 向けの省メモリ構成（Wi-Fi 有効、`zramSwap` 100%、軽量 Flatpak 構成）。
-  - 高性能 PC ではシステム設定「システム → SPモード」または `#ringo-sp` から、**Intel / AMD / NVIDIA GPU 最適化・複数マウント & MD RAID (0/1/5/6/10)・GPU 連動 VM 加速（VFIO + Looking Glass / VirGL 3D）・Steam ゲーム環境・ローカル LLM（Strata）・分散レンダー（BlendFarm）・冷却/周辺機器・制作/開発 34 アプリ個別 ON/OFF** の全 17 機能を 4 プリセットから宣言的に切り替えられます。
+- **AI エージェント標準搭載 & プロンプト駆動の Ringo SPモード (`modules/ringo-profile.nix`)**:
+  - 既定（`#ringo` / `#ringo-8gb`）は RAM 8 GB ノート PC でも軽快に動く省メモリ構成でありながら、**Chromium・Codex・Claude Code・Antigravity（各 CLI およびデスクトップアプリ）** を最初から搭載しています。
+  - GPU 最適化（Intel / AMD / NVIDIA）・複数マウント & MD RAID (0/1/5/6/10)・GPU 連動 VM 加速（VFIO + Looking Glass / VirGL 3D）・Steam ゲーム環境・ローカル LLM（Strata）・分散レンダー（BlendFarm）・冷却/周辺機器・制作/開発追加アプリなどの全 17 カテゴリは、システム設定「システム → Ringo SPモード」から項目をクリックして表示される **AI エージェント依頼プロンプト** を Codex / Claude Code / Antigravity へ渡すだけで、お使いの PC 実機に合わせた安全な診断・編集・検証まで一貫して構成できます。
 
 ---
 
@@ -121,8 +121,8 @@
   <sub>Ringo OS 対話型ターミナルインストーラー（外部クレート 0 の純 Rust 実装・16 GB USB 対応ハイブリッド ISO）</sub>
 </p>
 
-- **オフライン完結対応のハイブリッド ISO (`#installer-iso`)**: 起動すると `cage + foot`（DRM 非対応環境は Linux VT へ自動フォールバック）上で 20×20 Ringo エンブレム＆大型 `Ringo` ロゴ付きの対話型インストーラー（`ringo-installer` v1.2.0）が立ち上がります。
-- 8 ステップの質問（言語・キーボード配列・タイムゾーン・地域・ユーザー/管理者設定・パスワード・SPモード 4 択・ディスク選択）に答えるだけでクリーンな汎用 Ringo Flake を `/etc/nixos` へ宣言的に導入でき、**SPモード「無し」はネットワーク未接続のまま完全オフラインでインストール完結**します。既存データがあるディスクでは**ディスク全消去**または**空きパーティション／未割り当て領域を選んでのデュアルブート導入（GRUB2 + `os-prober`・既存 ESP `/boot/efi` 共有）**を選択できます（既存 Ringo ディスクへの再インストールや導入後の「システム設定 → ソフトウェアアップデート / SPモード」連携にも対応）。
+- **オフライン完結対応のハイブリッド ISO (`#installer-iso`)**: 起動すると `cage + foot`（DRM 非対応環境は Linux VT へ自動フォールバック）上で 20×20 Ringo エンブレム＆大型 `Ringo` ロゴ付きの対話型インストーラー（`ringo-installer` v1.3.0）が立ち上がります。
+- 7 ステップの質問（言語・キーボード配列・タイムゾーン・地域・ユーザー/管理者設定・パスワード・ディスク選択）に答えるだけで、Chromium・Codex・Claude Code・Antigravity（CLI & デスクトップ）入りのクリーンな汎用 Ringo Flake を `/etc/nixos` へ **100% オフラインで導入完結**できます。既存データがあるディスクでは**ディスク全消去**または**空きパーティション／未割り当て領域を選んでのデュアルブート導入（GRUB2 + `os-prober`・既存 ESP `/boot/efi` 共有）**を選択でき、起動後は「システム設定 → システム → Ringo SPモード」の AI プロンプトから PC に合わせた拡張を依頼できます。
 
 ---
 

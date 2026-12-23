@@ -65,20 +65,6 @@ impl KeyboardLayout {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SpModeChoice {
-    None,
-    Intel,
-    Amd,
-    Nvidia,
-}
-
-impl SpModeChoice {
-    pub fn is_sp(self) -> bool {
-        !matches!(self, Self::None)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootMode {
     Uefi,
     Bios,
@@ -600,12 +586,9 @@ pub struct InstallAnswers {
     pub user_password: String,
     pub admin_name: Option<String>,
     pub admin_password: String,
-    pub sp_mode: SpModeChoice,
     pub target_disk: Option<DiskInfo>,
     pub install_mode: InstallTargetMode,
     pub boot_mode: BootMode,
-    /// If SP mode was selected while offline and user chose deferred SP apply.
-    pub defer_sp_online_install: bool,
 }
 
 impl Default for InstallAnswers {
@@ -621,11 +604,9 @@ impl Default for InstallAnswers {
             user_password: String::new(),
             admin_name: None,
             admin_password: String::new(),
-            sp_mode: SpModeChoice::None,
             target_disk: None,
             install_mode: InstallTargetMode::EraseDisk,
             boot_mode: BootMode::Uefi,
-            defer_sp_online_install: false,
         }
     }
 }
