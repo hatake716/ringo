@@ -93,6 +93,8 @@ let
 
   bootMode = getStr "bootMode" "uefi";
   grubDevice = getNullableStr "grubDevice" null;
+  dualBoot = getBool "dualBoot" false;
+  efiMountPoint = getStr "efiMountPoint" (if dualBoot then "/boot/efi" else "/boot");
 in
 {
   isInstalledHost = hasConfig;
@@ -112,7 +114,9 @@ in
     regionLocale
     ntpServers
     bootMode
-    grubDevice;
+    grubDevice
+    dualBoot
+    efiMountPoint;
   timeZone = getStr "timeZone" "Asia/Tokyo";
   # インストールメディア導入機では全地域ロケールがオフラインで即時切替できるよう
   # ビルド済み標準 pkgs.glibcLocales ("all") を参照する。

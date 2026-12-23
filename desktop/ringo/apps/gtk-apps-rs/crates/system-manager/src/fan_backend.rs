@@ -218,7 +218,7 @@ fn handle_batch(
     assignments: &BTreeMap<String, Draft>,
     cb: &dyn Fn(BackendEvent),
 ) -> Result<(), String> {
-    if assignments.len() > 7 {
+    if assignments.len() > 64 {
         emit(cb, None, true, Some("Too many unique control IDs".into()), "batch");
         return Ok(());
     }

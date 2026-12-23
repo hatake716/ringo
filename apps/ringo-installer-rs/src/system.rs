@@ -6,8 +6,17 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::model::{BootMode, DiskInfo, InstallAnswers, KeyboardLayout, SpModeChoice};
+use crate::model::{
+    BIOS_GRUB_BYTES, BootMode, DiskInfo, DiskLayout, FreeSpaceRegion, GIB, InstallAnswers,
+    InstallTargetMode, KeyboardLayout, MIB, MIN_ROOT_BYTES, NEW_ESP_BYTES, PartitionInfo,
+    PartitionTable, PartitionTarget, SpModeChoice,
+};
 use crate::sp_presets::{render_install_json, render_sp_mode_overrides_json};
+
+const GPT_ESP_GUID: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+const GPT_BIOS_GRUB_GUID: &str = "21686148-6449-6e6f-744e-656564454649";
+const GPT_MSFT_RES_GUID: &str = "e3c9e316-0b5c-4db8-817d-f92df00215ae";
+const GPT_MSFT_RECOVERY_GUID: &str = "de94bba4-06d1-4d40-a16a-bfd50179d6ac";
 
 pub fn detect_boot_mode() -> BootMode {
     if Path::new("/sys/firmware/efi").exists() {
@@ -161,6 +170,46 @@ fn detect_boot_medium_disks() -> BTreeSet<String> {
     protected
 }
 
+/// Parses a single `lsblk -P` line of `KEY="VAL"` tokens safely without external crates.
+fn parse_lsblk_line(line: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    let mut rest = line.trim();
+    while !rest.is_empty() {
+        let Some(eq) = rest.find('=') else {
+            break;
+        };
+        let key = rest[..eq].trim().to_string();
+        rest = &rest[eq + 1..];
+        let val = if let Some(after_q) = rest.strip_prefix('"') {
+            let mut v = String::new();
+            let mut chars = after_q.chars();
+            let mut consumed = 1;
+            while let Some(c) = chars.next() {
+                consumed += c.len_utf8();
+                if c == '\\' {
+                    if let Some(esc) = chars.next() {
+                        consumed += esc.len_utf8();
+                        v.push(esc);
+                    }
+                } else if c == '"' {
+                    break;
+                } else {
+                    v.push(c);
+                }
+            }
+            rest = rest[consumed..].trim_start();
+            v
+        } else {
+            let end = rest.find(' ').unwrap_or(rest.len());
+            let v = rest[..end].to_string();
+            rest = rest[end..].trim_start();
+            v
+        };
+        pairs.push((key, val));
+    }
+    pairs
+}
+
 /// Parses `lsblk -P -b -d -o NAME,SIZE,MODEL,TRAN,TYPE,RM,RO` safely without external JSON crates.
 pub fn parse_lsblk_pairs(output: &str, protected: &BTreeSet<String>) -> Vec<DiskInfo> {
     let mut disks = Vec::new();
@@ -173,40 +222,8 @@ pub fn parse_lsblk_pairs(output: &str, protected: &BTreeSet<String>) -> Vec<Disk
         let mut removable = false;
         let mut read_only = false;
 
-        let mut rest = line.trim();
-        while !rest.is_empty() {
-            let Some(eq) = rest.find('=') else {
-                break;
-            };
-            let key = rest[..eq].trim();
-            rest = &rest[eq + 1..];
-            let val = if let Some(after_q) = rest.strip_prefix('"') {
-                let mut v = String::new();
-                let mut chars = after_q.chars();
-                let mut consumed = 1;
-                while let Some(c) = chars.next() {
-                    consumed += c.len_utf8();
-                    if c == '\\' {
-                        if let Some(esc) = chars.next() {
-                            consumed += esc.len_utf8();
-                            v.push(esc);
-                        }
-                    } else if c == '"' {
-                        break;
-                    } else {
-                        v.push(c);
-                    }
-                }
-                rest = rest[consumed..].trim_start();
-                v
-            } else {
-                let end = rest.find(' ').unwrap_or(rest.len());
-                let v = rest[..end].to_string();
-                rest = rest[end..].trim_start();
-                v
-            };
-
-            match key {
+        for (key, val) in parse_lsblk_line(line) {
+            match key.as_str() {
                 "NAME" => name = val,
                 "SIZE" => size_bytes = val.parse::<u64>().unwrap_or(0),
                 "MODEL" => model = val.trim().to_string(),
@@ -242,6 +259,670 @@ pub fn parse_lsblk_pairs(output: &str, protected: &BTreeSet<String>) -> Vec<Disk
         });
     }
     disks
+}
+
+#[derive(Debug, Clone)]
+struct PartedRow {
+    number: u32,
+    start_bytes: u64,
+    end_bytes: u64,
+    size_bytes: u64,
+    fs_hint: String,
+    name: String,
+    flags: String,
+}
+
+#[derive(Debug, Clone)]
+struct LsblkPartRow {
+    path: String,
+    disk_path: String,
+    size_bytes: u64,
+    fstype: String,
+    label: String,
+    partlabel: String,
+    parttype: String,
+    mountpoint: String,
+}
+
+fn parse_bytes_field(s: &str) -> Option<u64> {
+    s.trim().trim_end_matches('B').parse::<u64>().ok()
+}
+
+fn has_parted_flag(flags: &str, needle: &str) -> bool {
+    flags
+        .split(',')
+        .any(|f| f.trim().eq_ignore_ascii_case(needle))
+}
+
+fn parse_part_number_from_path(part_path: &str, disk_path: &str) -> Option<u32> {
+    let suffix = part_path.strip_prefix(disk_path)?;
+    let digits = suffix.strip_prefix('p').unwrap_or(suffix);
+    digits.parse::<u32>().ok()
+}
+
+fn parse_pttype(raw: &str) -> PartitionTable {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "gpt" => PartitionTable::Gpt,
+        "msdos" | "dos" | "mbr" => PartitionTable::Mbr,
+        "" | "unknown" => PartitionTable::None,
+        _ => PartitionTable::Other,
+    }
+}
+
+/// Parses `parted -m -s <disk> unit B print free`.
+fn parse_parted_free(
+    output: &str,
+    disk_path: &str,
+) -> (PartitionTable, Vec<PartedRow>, Vec<FreeSpaceRegion>) {
+    let mut table = PartitionTable::None;
+    let mut rows = Vec::new();
+    let mut raw_free = Vec::new();
+    let mut seen_header = false;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line == "BYT;" {
+            continue;
+        }
+        let trimmed = line.trim_end_matches(';');
+        let cols: Vec<&str> = trimmed.split(':').collect();
+        if !seen_header && cols.len() >= 6 && cols[0].starts_with("/dev/") {
+            table = parse_pttype(cols[5]);
+            seen_header = true;
+            continue;
+        }
+        if cols.len() >= 5 && cols[4].trim().eq_ignore_ascii_case("free") {
+            if let (Some(start), Some(end), Some(size)) = (
+                parse_bytes_field(cols[1]),
+                parse_bytes_field(cols[2]),
+                parse_bytes_field(cols[3]),
+            ) {
+                raw_free.push((start, end, size));
+            }
+            continue;
+        }
+        if cols.len() >= 7 {
+            if let (Ok(number), Some(start), Some(end), Some(size)) = (
+                cols[0].trim().parse::<u32>(),
+                parse_bytes_field(cols[1]),
+                parse_bytes_field(cols[2]),
+                parse_bytes_field(cols[3]),
+            ) {
+                rows.push(PartedRow {
+                    number,
+                    start_bytes: start,
+                    end_bytes: end,
+                    size_bytes: size,
+                    fs_hint: cols[4].trim().to_ascii_lowercase(),
+                    name: cols[5].trim().to_string(),
+                    flags: cols[6].trim().to_ascii_lowercase(),
+                });
+            }
+        }
+    }
+
+    let extended_bounds: Vec<(u64, u64)> = rows
+        .iter()
+        .filter(|r| {
+            table == PartitionTable::Mbr
+                && (r.fs_hint == "extended" || has_parted_flag(&r.flags, "extended"))
+        })
+        .map(|r| (r.start_bytes, r.end_bytes))
+        .collect();
+
+    let free_regions = raw_free
+        .into_iter()
+        .map(|(start_bytes, end_bytes, size_bytes)| {
+            let inside_extended = extended_bounds
+                .iter()
+                .any(|&(es, ee)| start_bytes >= es && end_bytes <= ee);
+            FreeSpaceRegion {
+                disk_path: disk_path.to_string(),
+                start_bytes,
+                end_bytes,
+                size_bytes,
+                inside_extended,
+            }
+        })
+        .collect();
+
+    (table, rows, free_regions)
+}
+
+/// Parses `lsblk -P -b -o NAME,PATH,SIZE,TYPE,FSTYPE,LABEL,PARTLABEL,PARTTYPE,PTTYPE,MOUNTPOINT,PKNAME`.
+fn parse_lsblk_block_rows(output: &str) -> (String, String, Vec<LsblkPartRow>) {
+    let mut disk_pttype = String::new();
+    let mut disk_fstype = String::new();
+    let mut parts = Vec::new();
+
+    for line in output.lines() {
+        let mut name = String::new();
+        let mut path = String::new();
+        let mut size_bytes = 0u64;
+        let mut dev_type = String::new();
+        let mut fstype = String::new();
+        let mut label = String::new();
+        let mut partlabel = String::new();
+        let mut parttype = String::new();
+        let mut pttype = String::new();
+        let mut mountpoint = String::new();
+        let mut pkname = String::new();
+
+        for (key, val) in parse_lsblk_line(line) {
+            match key.as_str() {
+                "NAME" => name = val,
+                "PATH" => path = val,
+                "SIZE" => size_bytes = val.parse::<u64>().unwrap_or(0),
+                "TYPE" => dev_type = val,
+                "FSTYPE" => fstype = val.trim().to_string(),
+                "LABEL" => label = val.trim().to_string(),
+                "PARTLABEL" => partlabel = val.trim().to_string(),
+                "PARTTYPE" => parttype = val.trim().to_ascii_lowercase(),
+                "PTTYPE" => pttype = val.trim().to_ascii_lowercase(),
+                "MOUNTPOINT" => mountpoint = val.trim().to_string(),
+                "PKNAME" => pkname = val.trim().to_string(),
+                _ => {}
+            }
+        }
+
+        if path.is_empty() && !name.is_empty() {
+            path = format!("/dev/{name}");
+        }
+        if dev_type == "disk" {
+            if disk_pttype.is_empty() {
+                disk_pttype = pttype;
+            }
+            if disk_fstype.is_empty() {
+                disk_fstype = fstype;
+            }
+        } else if dev_type == "part" {
+            let disk_path = if !pkname.is_empty() {
+                format!("/dev/{pkname}")
+            } else {
+                String::new()
+            };
+            parts.push(LsblkPartRow {
+                path,
+                disk_path,
+                size_bytes,
+                fstype,
+                label,
+                partlabel,
+                parttype,
+                mountpoint,
+            });
+        }
+    }
+
+    (disk_pttype, disk_fstype, parts)
+}
+
+fn is_esp_type(parttype: &str, flags: &str) -> bool {
+    let pt = parttype.to_ascii_lowercase();
+    pt == GPT_ESP_GUID || pt == "0xef" || pt == "ef" || has_parted_flag(flags, "esp")
+}
+
+fn is_vfat_fs(fstype: &str) -> bool {
+    matches!(
+        fstype.to_ascii_lowercase().as_str(),
+        "vfat" | "fat32" | "fat16" | "fat" | "msdos"
+    )
+}
+
+/// Combines `lsblk` metadata and `parted -m unit B print free` geometry into a complete `DiskLayout`.
+pub fn build_disk_layout(disk: DiskInfo, lsblk_out: &str, parted_out: &str) -> DiskLayout {
+    let (lsblk_pt, whole_disk_fstype, lsblk_parts) = parse_lsblk_block_rows(lsblk_out);
+    let (parted_pt, parted_rows, free_regions) = parse_parted_free(parted_out, &disk.path);
+
+    let table = if parted_pt != PartitionTable::None {
+        parted_pt
+    } else {
+        parse_pttype(&lsblk_pt)
+    };
+
+    let mut partitions = Vec::new();
+    let mut matched_paths = BTreeSet::new();
+
+    for prow in &parted_rows {
+        let ppath = partition_path(&disk.path, prow.number);
+        let lrow = lsblk_parts.iter().find(|lp| lp.path == ppath);
+        if let Some(lp) = lrow {
+            matched_paths.insert(lp.path.clone());
+        }
+
+        let fstype = lrow
+            .map(|lp| lp.fstype.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if prow.fs_hint == "extended" {
+                    String::new()
+                } else {
+                    prow.fs_hint.clone()
+                }
+            });
+        let label = lrow.map(|lp| lp.label.clone()).unwrap_or_default();
+        let partlabel = lrow
+            .map(|lp| lp.partlabel.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| prow.name.clone());
+        let parttype = lrow.map(|lp| lp.parttype.clone()).unwrap_or_default();
+        let mountpoint = lrow.map(|lp| lp.mountpoint.clone()).unwrap_or_default();
+        let size_bytes = lrow
+            .map(|lp| lp.size_bytes)
+            .filter(|&s| s > 0)
+            .unwrap_or(prow.size_bytes);
+
+        let is_esp = is_esp_type(&parttype, &prow.flags);
+        let is_bios_grub =
+            parttype == GPT_BIOS_GRUB_GUID || has_parted_flag(&prow.flags, "bios_grub");
+        let is_msft_reserved =
+            parttype == GPT_MSFT_RES_GUID || has_parted_flag(&prow.flags, "msftres");
+        let is_extended = table == PartitionTable::Mbr
+            && (matches!(parttype.as_str(), "0x5" | "0x05" | "0xf" | "0x0f" | "0x85")
+                || prow.fs_hint == "extended"
+                || has_parted_flag(&prow.flags, "extended"));
+        let is_logical = table == PartitionTable::Mbr && prow.number >= 5;
+        let is_recovery =
+            parttype == GPT_MSFT_RECOVERY_GUID || has_parted_flag(&prow.flags, "diag");
+
+        partitions.push(PartitionInfo {
+            path: ppath,
+            disk_path: disk.path.clone(),
+            number: prow.number,
+            start_bytes: prow.start_bytes,
+            end_bytes: prow.end_bytes,
+            size_bytes,
+            fstype,
+            label,
+            partlabel,
+            parttype,
+            mountpoint,
+            is_esp,
+            is_bios_grub,
+            is_msft_reserved,
+            is_extended,
+            is_logical,
+            is_recovery,
+        });
+    }
+
+    // Include any lsblk partition missed by parted (e.g. if parted exited early).
+    for lp in lsblk_parts {
+        if matched_paths.contains(&lp.path) {
+            continue;
+        }
+        let number = parse_part_number_from_path(&lp.path, &disk.path).unwrap_or(0);
+        let is_esp = is_esp_type(&lp.parttype, "");
+        let is_bios_grub = lp.parttype == GPT_BIOS_GRUB_GUID;
+        let is_msft_reserved = lp.parttype == GPT_MSFT_RES_GUID;
+        let is_extended = table == PartitionTable::Mbr
+            && matches!(lp.parttype.as_str(), "0x5" | "0x05" | "0xf" | "0x0f" | "0x85");
+        let is_logical = table == PartitionTable::Mbr && number >= 5;
+        let is_recovery = lp.parttype == GPT_MSFT_RECOVERY_GUID;
+        partitions.push(PartitionInfo {
+            path: lp.path,
+            disk_path: disk.path.clone(),
+            number,
+            start_bytes: 0,
+            end_bytes: 0,
+            size_bytes: lp.size_bytes,
+            fstype: lp.fstype,
+            label: lp.label,
+            partlabel: lp.partlabel,
+            parttype: lp.parttype,
+            mountpoint: lp.mountpoint,
+            is_esp,
+            is_bios_grub,
+            is_msft_reserved,
+            is_extended,
+            is_logical,
+            is_recovery,
+        });
+    }
+
+    partitions.sort_by_key(|p| p.number);
+
+    let has_existing_data = !partitions.is_empty() || !whole_disk_fstype.is_empty();
+    let mbr_primary_count = if table == PartitionTable::Mbr {
+        partitions
+            .iter()
+            .filter(|p| p.number >= 1 && p.number <= 4)
+            .count()
+    } else {
+        0
+    };
+    let has_mbr_extended = partitions.iter().any(|p| p.is_extended);
+
+    DiskLayout {
+        disk,
+        table,
+        whole_disk_fstype,
+        partitions,
+        free_regions,
+        has_existing_data,
+        mbr_primary_count,
+        has_mbr_extended,
+    }
+}
+
+fn dry_run_disk_layout(disk: &DiskInfo) -> DiskLayout {
+    if disk.path == "/dev/nvme0n1" {
+        let p1 = PartitionInfo {
+            path: "/dev/nvme0n1p1".into(),
+            disk_path: disk.path.clone(),
+            number: 1,
+            start_bytes: MIB,
+            end_bytes: 101 * MIB - 1,
+            size_bytes: 100 * MIB,
+            fstype: "vfat".into(),
+            label: "SYSTEM".into(),
+            partlabel: "EFI system partition".into(),
+            parttype: GPT_ESP_GUID.into(),
+            mountpoint: String::new(),
+            is_esp: true,
+            is_bios_grub: false,
+            is_msft_reserved: false,
+            is_extended: false,
+            is_logical: false,
+            is_recovery: false,
+        };
+        let p2 = PartitionInfo {
+            path: "/dev/nvme0n1p2".into(),
+            disk_path: disk.path.clone(),
+            number: 2,
+            start_bytes: 101 * MIB,
+            end_bytes: 117 * MIB - 1,
+            size_bytes: 16 * MIB,
+            fstype: String::new(),
+            label: String::new(),
+            partlabel: "Microsoft reserved partition".into(),
+            parttype: GPT_MSFT_RES_GUID.into(),
+            mountpoint: String::new(),
+            is_esp: false,
+            is_bios_grub: false,
+            is_msft_reserved: true,
+            is_extended: false,
+            is_logical: false,
+            is_recovery: false,
+        };
+        let p3 = PartitionInfo {
+            path: "/dev/nvme0n1p3".into(),
+            disk_path: disk.path.clone(),
+            number: 3,
+            start_bytes: 117 * MIB,
+            end_bytes: 117 * MIB + 250 * GIB - 1,
+            size_bytes: 250 * GIB,
+            fstype: "ntfs".into(),
+            label: "Windows".into(),
+            partlabel: "Basic data partition".into(),
+            parttype: "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7".into(),
+            mountpoint: String::new(),
+            is_esp: false,
+            is_bios_grub: false,
+            is_msft_reserved: false,
+            is_extended: false,
+            is_logical: false,
+            is_recovery: false,
+        };
+        let p4 = PartitionInfo {
+            path: "/dev/nvme0n1p4".into(),
+            disk_path: disk.path.clone(),
+            number: 4,
+            start_bytes: 117 * MIB + 250 * GIB,
+            end_bytes: 117 * MIB + 330 * GIB - 1,
+            size_bytes: 80 * GIB,
+            fstype: String::new(),
+            label: String::new(),
+            partlabel: "Empty partition".into(),
+            parttype: "0fc63daf-8483-4772-8e79-3d69d8477de4".into(),
+            mountpoint: String::new(),
+            is_esp: false,
+            is_bios_grub: false,
+            is_msft_reserved: false,
+            is_extended: false,
+            is_logical: false,
+            is_recovery: false,
+        };
+        let free = FreeSpaceRegion {
+            disk_path: disk.path.clone(),
+            start_bytes: 117 * MIB + 330 * GIB,
+            end_bytes: 511 * GIB - 1,
+            size_bytes: 511 * GIB - (117 * MIB + 330 * GIB),
+            inside_extended: false,
+        };
+        return DiskLayout {
+            disk: disk.clone(),
+            table: PartitionTable::Gpt,
+            whole_disk_fstype: String::new(),
+            partitions: vec![p1, p2, p3, p4],
+            free_regions: vec![free],
+            has_existing_data: true,
+            mbr_primary_count: 0,
+            has_mbr_extended: false,
+        };
+    }
+
+    DiskLayout {
+        disk: disk.clone(),
+        table: PartitionTable::None,
+        whole_disk_fstype: String::new(),
+        partitions: Vec::new(),
+        free_regions: Vec::new(),
+        has_existing_data: false,
+        mbr_primary_count: 0,
+        has_mbr_extended: false,
+    }
+}
+
+pub fn inspect_disk_layout(disk: &DiskInfo, dry_run: bool) -> DiskLayout {
+    if dry_run {
+        return dry_run_disk_layout(disk);
+    }
+    let lsblk_out = Command::new("lsblk")
+        .args([
+            "-P",
+            "-b",
+            "-o",
+            "NAME,PATH,SIZE,TYPE,FSTYPE,LABEL,PARTLABEL,PARTTYPE,PTTYPE,MOUNTPOINT,PKNAME",
+            &disk.path,
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+
+    let parted_out = Command::new("parted")
+        .args(["-m", "-s", &disk.path, "unit", "B", "print", "free"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+
+    build_disk_layout(disk.clone(), &lsblk_out, &parted_out)
+}
+
+/// Parses formatted FAT EFI System Partitions from a full `lsblk -P` dump, excluding live boot media.
+pub fn parse_all_esps_from_lsblk(
+    lsblk_out: &str,
+    protected: &BTreeSet<String>,
+) -> Vec<PartitionInfo> {
+    let (_, _, parts) = parse_lsblk_block_rows(lsblk_out);
+    let mut esps = Vec::new();
+    for lp in parts {
+        if protected.contains(&lp.path)
+            || (!lp.disk_path.is_empty() && protected.contains(&lp.disk_path))
+        {
+            continue;
+        }
+        if is_esp_type(&lp.parttype, "") && is_vfat_fs(&lp.fstype) {
+            let number = parse_part_number_from_path(&lp.path, &lp.disk_path).unwrap_or(0);
+            esps.push(PartitionInfo {
+                path: lp.path,
+                disk_path: lp.disk_path,
+                number,
+                start_bytes: 0,
+                end_bytes: 0,
+                size_bytes: lp.size_bytes,
+                fstype: lp.fstype,
+                label: lp.label,
+                partlabel: lp.partlabel,
+                parttype: lp.parttype,
+                mountpoint: lp.mountpoint,
+                is_esp: true,
+                is_bios_grub: false,
+                is_msft_reserved: false,
+                is_extended: false,
+                is_logical: false,
+                is_recovery: false,
+            });
+        }
+    }
+    esps
+}
+
+/// Discovers all formatted EFI System Partitions across non-live-media disks, preferring `preferred_disk`.
+pub fn discover_all_esps(preferred_disk: &str, dry_run: bool) -> Vec<PartitionInfo> {
+    let mut esps = if dry_run {
+        let nvme = DiskInfo {
+            path: "/dev/nvme0n1".into(),
+            size_bytes: 512 * GIB,
+            model: "DryRun NVMe SSD 512GB".into(),
+            transport: "nvme".into(),
+            removable: false,
+        };
+        dry_run_disk_layout(&nvme)
+            .partitions
+            .into_iter()
+            .filter(|p| p.is_esp)
+            .collect()
+    } else {
+        let protected = detect_boot_medium_disks();
+        let lsblk_out = Command::new("lsblk")
+            .args([
+                "-P",
+                "-b",
+                "-o",
+                "NAME,PATH,SIZE,TYPE,FSTYPE,LABEL,PARTLABEL,PARTTYPE,PTTYPE,MOUNTPOINT,PKNAME",
+            ])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        parse_all_esps_from_lsblk(&lsblk_out, &protected)
+    };
+
+    esps.sort_by_key(|e| {
+        let on_pref = if e.disk_path == preferred_disk { 0 } else { 1 };
+        (on_pref, e.path.clone())
+    });
+    esps
+}
+
+/// Returns candidate free/unallocated installation targets on `layout`, ordered from safest/recommended first.
+pub fn eligible_free_targets(
+    layout: &DiskLayout,
+    boot_mode: BootMode,
+    has_existing_esp: bool,
+) -> Vec<PartitionTarget> {
+    let mut out = Vec::new();
+
+    let need_new_esp_in_gap = boot_mode == BootMode::Uefi && !has_existing_esp;
+    let need_bios_grub_in_gap = boot_mode == BootMode::Bios
+        && layout.table == PartitionTable::Gpt
+        && !layout.partitions.iter().any(|p| p.is_bios_grub);
+
+    let required_gap_bytes = MIN_ROOT_BYTES
+        + if need_new_esp_in_gap { NEW_ESP_BYTES } else { 0 }
+        + if need_bios_grub_in_gap {
+            BIOS_GRUB_BYTES
+        } else {
+            0
+        };
+
+    // 1. Unallocated free-space gaps (safest: never touches any existing partition)
+    let mut free_candidates: Vec<&FreeSpaceRegion> = layout
+        .free_regions
+        .iter()
+        .filter(|r| {
+            if !layout.can_create_partition_in(r) || r.usable_bytes() < required_gap_bytes {
+                return false;
+            }
+            if need_new_esp_in_gap && layout.table != PartitionTable::Gpt {
+                return false;
+            }
+            true
+        })
+        .collect();
+    free_candidates.sort_by(|a, b| b.usable_bytes().cmp(&a.usable_bytes()));
+    for r in free_candidates {
+        out.push(PartitionTarget::UnallocatedSpace(r.clone()));
+    }
+
+    // Existing partitions require either an existing ESP (UEFI) or non-GPT/existing bios_grub (BIOS).
+    let existing_part_bootable = match boot_mode {
+        BootMode::Uefi => has_existing_esp,
+        BootMode::Bios => {
+            layout.table != PartitionTable::Gpt || layout.partitions.iter().any(|p| p.is_bios_grub)
+        }
+    };
+
+    if existing_part_bootable {
+        // 2. Unformatted / empty partitions
+        let mut unformatted: Vec<&PartitionInfo> = layout
+            .partitions
+            .iter()
+            .filter(|p| {
+                p.is_empty_unformatted()
+                    && p.mountpoint.is_empty()
+                    && p.size_bytes >= MIN_ROOT_BYTES
+            })
+            .collect();
+        unformatted.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+        for p in unformatted {
+            out.push(PartitionTarget::ExistingPartition(p.clone()));
+        }
+
+        // 3. Existing Ringo root partitions (clean reinstall in-place)
+        let mut ringo_parts: Vec<&PartitionInfo> = layout
+            .partitions
+            .iter()
+            .filter(|p| {
+                p.is_ringo_root()
+                    && !p.is_empty_unformatted()
+                    && !p.is_system_reserved()
+                    && p.mountpoint.is_empty()
+                    && p.size_bytes >= MIN_ROOT_BYTES
+            })
+            .collect();
+        ringo_parts.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+        for p in ringo_parts {
+            out.push(PartitionTarget::ExistingPartition(p.clone()));
+        }
+
+        // 4. Other non-system, non-recovery partitions >= MIN_ROOT_BYTES
+        //    (e.g. a user-prepared blank NTFS/exFAT/ext4 partition to format for Ringo)
+        let mut others: Vec<&PartitionInfo> = layout
+            .partitions
+            .iter()
+            .filter(|p| {
+                !p.is_system_reserved()
+                    && !p.is_recovery
+                    && !p.is_empty_unformatted()
+                    && !p.is_ringo_root()
+                    && p.mountpoint.is_empty()
+                    && p.size_bytes >= MIN_ROOT_BYTES
+            })
+            .collect();
+        others.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+        for p in others {
+            out.push(PartitionTarget::ExistingPartition(p.clone()));
+        }
+    }
+
+    out
 }
 
 pub fn discover_disks(dry_run: bool) -> Vec<DiskInfo> {
@@ -463,6 +1144,139 @@ fn select_install_config_name(sp_mode: SpModeChoice, defer_sp_online_install: bo
     }
 }
 
+/// RAII guard for temporary bind mounts into `/mnt` during `nixos-install` (e.g. `/run/udev` for `os-prober`).
+struct BindMountGuard {
+    target: Option<PathBuf>,
+}
+
+impl BindMountGuard {
+    fn mount_if_exists(src: &Path, dst: &Path) -> Self {
+        if src.exists() && fs::create_dir_all(dst).is_ok() {
+            let ok = Command::new("mount")
+                .args(["--bind", &src.to_string_lossy(), &dst.to_string_lossy()])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                return Self {
+                    target: Some(dst.to_path_buf()),
+                };
+            }
+        }
+        Self { target: None }
+    }
+}
+
+impl Drop for BindMountGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.target {
+            let _ = Command::new("umount").arg(p).status();
+        }
+    }
+}
+
+fn list_parted_numbers(disk_path: &str) -> Result<BTreeSet<u32>, String> {
+    let out = Command::new("parted")
+        .args(["-m", "-s", disk_path, "unit", "B", "print"])
+        .output()
+        .map_err(|e| format!("Failed to run parted on {disk_path}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "parted print failed on {disk_path}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let (_, rows, _) = parse_parted_free(&String::from_utf8_lossy(&out.stdout), disk_path);
+    Ok(rows.into_iter().map(|r| r.number).collect())
+}
+
+fn wait_for_block_device(dev_path: &str) -> Result<(), String> {
+    let _ = Command::new("udevadm").arg("settle").status();
+    for _ in 0..10 {
+        if Path::new(dev_path).exists() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    Err(format!("Block device did not appear: {dev_path}"))
+}
+
+#[derive(Clone, Copy)]
+enum NewPartKind {
+    Esp,
+    BiosGrub,
+    RootExt4,
+}
+
+fn create_partition_in_range(
+    disk_path: &str,
+    table: PartitionTable,
+    kind: NewPartKind,
+    start_bytes: u64,
+    end_bytes: u64,
+    inside_extended: bool,
+) -> Result<(u32, String), String> {
+    let before = list_parted_numbers(disk_path)?;
+    let start_arg = format!("{start_bytes}B");
+    let end_arg = format!("{end_bytes}B");
+
+    match (table, kind) {
+        (PartitionTable::Gpt, NewPartKind::Esp) => {
+            run_cmd("parted", &["-s", disk_path, "mkpart", "ESP", "fat32", &start_arg, &end_arg])?;
+        }
+        (PartitionTable::Gpt, NewPartKind::BiosGrub) => {
+            run_cmd("parted", &["-s", disk_path, "mkpart", "bios_grub", &start_arg, &end_arg])?;
+        }
+        (PartitionTable::Gpt, NewPartKind::RootExt4) => {
+            run_cmd(
+                "parted",
+                &["-s", disk_path, "mkpart", "RINGO_ROOT", "ext4", &start_arg, &end_arg],
+            )?;
+        }
+        (PartitionTable::Mbr, NewPartKind::RootExt4) => {
+            let part_kind = if inside_extended { "logical" } else { "primary" };
+            run_cmd(
+                "parted",
+                &["-s", disk_path, "mkpart", part_kind, "ext4", &start_arg, &end_arg],
+            )?;
+        }
+        _ => {
+            return Err(format!(
+                "Unsupported partition table ({:?}) for creating partition in unallocated space",
+                table
+            ));
+        }
+    }
+
+    let _ = Command::new("partprobe").arg(disk_path).status();
+    let _ = Command::new("udevadm").arg("settle").status();
+
+    let after = list_parted_numbers(disk_path)?;
+    let added: Vec<u32> = after.difference(&before).copied().collect();
+    if added.len() != 1 {
+        return Err(format!(
+            "Expected exactly 1 newly created partition on {disk_path}, found {:?}",
+            added
+        ));
+    }
+    let new_num = added[0];
+    let num_str = new_num.to_string();
+    match kind {
+        NewPartKind::Esp => {
+            run_cmd("parted", &["-s", disk_path, "set", &num_str, "esp", "on"])?;
+        }
+        NewPartKind::BiosGrub => {
+            run_cmd("parted", &["-s", disk_path, "set", &num_str, "bios_grub", "on"])?;
+        }
+        NewPartKind::RootExt4 => {}
+    }
+
+    let _ = Command::new("partprobe").arg(disk_path).status();
+    let dev_path = partition_path(disk_path, new_num);
+    wait_for_block_device(&dev_path)?;
+    Ok((new_num, dev_path))
+}
+
 /// Executes installation (or stages generated JSON configs in `/tmp/ringo-installer-dry-run` on dry run).
 pub fn execute_install(
     answers: &InstallAnswers,
@@ -492,55 +1306,184 @@ pub fn execute_install(
         return Ok(stage);
     }
 
-    // Step 1: Unmount stale targets & partition disk
-    on_progress(1, total_steps, &format!("Partitioning {} ...", disk.path));
+    // Step 1: Prepare partitions (either full-disk erase OR safe dual-boot partition/unallocated install)
     let _ = Command::new("umount").args(["-R", "/mnt"]).status();
-    let _ = Command::new("swapoff").arg("-a").status();
-    let _ = Command::new("wipefs").args(["-af", &disk.path]).status();
+    let (efi_part, format_efi, root_part) = match &answers.install_mode {
+        InstallTargetMode::EraseDisk => {
+            on_progress(1, total_steps, &format!("Partitioning {} (full erase) ...", disk.path));
+            let _ = Command::new("swapoff").arg("-a").status();
+            let _ = Command::new("wipefs").args(["-af", &disk.path]).status();
 
-    let (efi_part, root_part) = match answers.boot_mode {
-        BootMode::Uefi => {
-            run_cmd("parted", &["-s", &disk.path, "mklabel", "gpt"])?;
-            run_cmd(
-                "parted",
-                &["-s", &disk.path, "mkpart", "ESP", "fat32", "1MiB", "513MiB"],
-            )?;
-            run_cmd("parted", &["-s", &disk.path, "set", "1", "esp", "on"])?;
-            run_cmd(
-                "parted",
-                &["-s", &disk.path, "mkpart", "RINGO_ROOT", "ext4", "513MiB", "100%"],
-            )?;
-            (Some(partition_path(&disk.path, 1)), partition_path(&disk.path, 2))
+            let (efi, root) = match answers.boot_mode {
+                BootMode::Uefi => {
+                    run_cmd("parted", &["-s", &disk.path, "mklabel", "gpt"])?;
+                    run_cmd(
+                        "parted",
+                        &["-s", &disk.path, "mkpart", "ESP", "fat32", "1MiB", "513MiB"],
+                    )?;
+                    run_cmd("parted", &["-s", &disk.path, "set", "1", "esp", "on"])?;
+                    run_cmd(
+                        "parted",
+                        &["-s", &disk.path, "mkpart", "RINGO_ROOT", "ext4", "513MiB", "100%"],
+                    )?;
+                    (Some(partition_path(&disk.path, 1)), partition_path(&disk.path, 2))
+                }
+                BootMode::Bios => {
+                    run_cmd("parted", &["-s", &disk.path, "mklabel", "msdos"])?;
+                    run_cmd(
+                        "parted",
+                        &["-s", &disk.path, "mkpart", "primary", "ext4", "1MiB", "100%"],
+                    )?;
+                    run_cmd("parted", &["-s", &disk.path, "set", "1", "boot", "on"])?;
+                    (None, partition_path(&disk.path, 1))
+                }
+            };
+            let _ = Command::new("partprobe").arg(&disk.path).status();
+            let _ = Command::new("udevadm").arg("settle").status();
+            (efi, true, root)
         }
-        BootMode::Bios => {
-            run_cmd("parted", &["-s", &disk.path, "mklabel", "msdos"])?;
-            run_cmd(
-                "parted",
-                &["-s", &disk.path, "mkpart", "primary", "ext4", "1MiB", "100%"],
-            )?;
-            run_cmd("parted", &["-s", &disk.path, "set", "1", "boot", "on"])?;
-            (None, partition_path(&disk.path, 1))
+        InstallTargetMode::FreePartition {
+            target,
+            shared_esp,
+            create_new_esp,
+            create_bios_grub,
+        } => {
+            match target {
+                PartitionTarget::ExistingPartition(p) => {
+                    if p.is_system_reserved() {
+                        return Err(format!(
+                            "Refusing to format reserved system partition {}",
+                            p.path
+                        ));
+                    }
+                    on_progress(
+                        1,
+                        total_steps,
+                        &format!(
+                            "Preparing existing partition {} (preserving all other partitions) ...",
+                            p.path
+                        ),
+                    );
+                    let _ = Command::new("umount").arg(&p.path).status();
+                    let _ = Command::new("swapoff").arg(&p.path).status();
+                    let efi = match answers.boot_mode {
+                        BootMode::Uefi => Some(
+                            shared_esp
+                                .as_ref()
+                                .map(|e| e.path.clone())
+                                .ok_or_else(|| {
+                                    "UEFI dual-boot requires an EFI System Partition".to_string()
+                                })?,
+                        ),
+                        BootMode::Bios => None,
+                    };
+                    (efi, false, p.path.clone())
+                }
+                PartitionTarget::UnallocatedSpace(region) => {
+                    on_progress(
+                        1,
+                        total_steps,
+                        &format!(
+                            "Creating Ringo partition in unallocated space on {} (preserving existing OS/data) ...",
+                            disk.path
+                        ),
+                    );
+                    let live_layout = inspect_disk_layout(disk, false);
+                    let (mut cur_start, end_bytes) = region.aligned_bounds().ok_or_else(|| {
+                        "Selected unallocated space is too small after 1 MiB alignment".to_string()
+                    })?;
+
+                    let mut efi_opt = shared_esp.as_ref().map(|e| e.path.clone());
+                    let mut should_fmt_efi = false;
+
+                    if *create_new_esp {
+                        let esp_end = cur_start
+                            .checked_add(NEW_ESP_BYTES)
+                            .and_then(|v| v.checked_sub(1))
+                            .ok_or_else(|| "ESP range overflow".to_string())?;
+                        if esp_end >= end_bytes {
+                            return Err("Unallocated space too small for new ESP + root".into());
+                        }
+                        let (_, esp_dev) = create_partition_in_range(
+                            &disk.path,
+                            live_layout.table,
+                            NewPartKind::Esp,
+                            cur_start,
+                            esp_end,
+                            false,
+                        )?;
+                        efi_opt = Some(esp_dev);
+                        should_fmt_efi = true;
+                        cur_start = esp_end + 1;
+                    } else if *create_bios_grub {
+                        let bg_end = cur_start
+                            .checked_add(BIOS_GRUB_BYTES)
+                            .and_then(|v| v.checked_sub(1))
+                            .ok_or_else(|| "bios_grub range overflow".to_string())?;
+                        if bg_end >= end_bytes {
+                            return Err(
+                                "Unallocated space too small for BIOS boot + root".into(),
+                            );
+                        }
+                        let _ = create_partition_in_range(
+                            &disk.path,
+                            live_layout.table,
+                            NewPartKind::BiosGrub,
+                            cur_start,
+                            bg_end,
+                            false,
+                        )?;
+                        cur_start = bg_end + 1;
+                    }
+
+                    if end_bytes.saturating_sub(cur_start).saturating_add(1) < MIN_ROOT_BYTES {
+                        return Err(
+                            "Remaining unallocated space for root is smaller than 16 GiB".into(),
+                        );
+                    }
+
+                    let (_, root_dev) = create_partition_in_range(
+                        &disk.path,
+                        live_layout.table,
+                        NewPartKind::RootExt4,
+                        cur_start,
+                        end_bytes,
+                        region.inside_extended,
+                    )?;
+
+                    let efi = match answers.boot_mode {
+                        BootMode::Uefi => Some(efi_opt.ok_or_else(|| {
+                            "UEFI dual-boot requires an EFI System Partition".to_string()
+                        })?),
+                        BootMode::Bios => None,
+                    };
+                    (efi, should_fmt_efi, root_dev)
+                }
+            }
         }
     };
-    let _ = Command::new("udevadm").arg("settle").status();
 
-    // Step 2: Format and mount partitions
+    // Step 2: Format target root (and only newly created ESP) & mount filesystems
     on_progress(2, total_steps, "Formatting and mounting filesystems ...");
-    if let Some(ref efi) = efi_part {
-        run_cmd("mkfs.fat", &["-F", "32", "-n", "RINGO_EFI", efi])?;
+    if format_efi {
+        if let Some(ref efi) = efi_part {
+            run_cmd("mkfs.fat", &["-F", "32", "-n", "RINGO_EFI", efi])?;
+        }
     }
     run_cmd("mkfs.ext4", &["-F", "-L", "RINGO_ROOT", &root_part])?;
     let _ = Command::new("udevadm").arg("settle").status();
     let _ = Command::new("modprobe").arg("ext4").status();
     let _ = Command::new("modprobe").arg("vfat").status();
+    let _ = Command::new("modprobe").arg("ntfs3").status();
     fs::create_dir_all("/mnt").map_err(|e| format!("mkdir /mnt: {e}"))?;
     if run_cmd("mount", &["-t", "ext4", &root_part, "/mnt"]).is_err() {
         std::thread::sleep(std::time::Duration::from_secs(2));
         run_cmd("mount", &["-t", "ext4", &root_part, "/mnt"])?;
     }
-    if let Some(ref efi) = efi_part {
-        fs::create_dir_all("/mnt/boot").map_err(|e| format!("mkdir /mnt/boot: {e}"))?;
-        run_cmd("mount", &["-t", "vfat", "-o", "umask=0077", efi, "/mnt/boot"])?;
+    if let (Some(efi), Some(efi_mp)) = (&efi_part, answers.efi_mount_point()) {
+        let target_efi_dir = format!("/mnt{efi_mp}");
+        fs::create_dir_all(&target_efi_dir).map_err(|e| format!("mkdir {target_efi_dir}: {e}"))?;
+        run_cmd("mount", &["-t", "vfat", "-o", "umask=0077", efi, &target_efi_dir])?;
     }
 
     // Step 3: Copy Ringo flake source into /mnt/etc/nixos (preserve +x bits so Nix NAR hashes match ISO store!)
@@ -649,6 +1592,18 @@ pub fn execute_install(
         return Err(format!("Built system path not found: '{built_system}'"));
     }
 
+    // In dual-boot mode, bind-mount `/run/udev` into `/mnt/run/udev` during `nixos-install` so
+    // `os-prober` (`05efi`) can query udev partition type GUIDs and immediately detect Windows/Linux.
+    let _udev_guard = if answers.is_dual_boot() {
+        let _ = fs::create_dir_all("/mnt/var/lib/os-prober");
+        Some(BindMountGuard::mount_if_exists(
+            Path::new("/run/udev"),
+            Path::new("/mnt/run/udev"),
+        ))
+    } else {
+        None
+    };
+
     let mut install_cmd = Command::new("nixos-install");
     install_cmd.args([
         "--root",
@@ -663,6 +1618,7 @@ pub fn execute_install(
     let status = install_cmd
         .status()
         .map_err(|e| format!("Failed to start nixos-install: {e}"))?;
+    drop(_udev_guard);
     if !status.success() {
         return Err(format!("nixos-install failed with status {status}"));
     }
@@ -734,5 +1690,112 @@ NAME="vda" SIZE="68719476736" MODEL="QEMU HARDDISK" TRAN="virtio" TYPE="disk" RM
         assert_eq!(select_install_config_name(SpModeChoice::Amd, false), "ringo-sp");
         assert_eq!(select_install_config_name(SpModeChoice::Nvidia, false), "ringo-sp");
         assert_eq!(select_install_config_name(SpModeChoice::Amd, true), "ringo-8gb");
+    }
+
+    #[test]
+    fn gpt_windows_dual_boot_layout_and_candidates_parse_accurately() {
+        let disk = DiskInfo {
+            path: "/dev/nvme0n1".into(),
+            size_bytes: 512 * GIB,
+            model: "Samsung SSD".into(),
+            transport: "nvme".into(),
+            removable: false,
+        };
+        let lsblk_out = r#"
+NAME="nvme0n1" PATH="/dev/nvme0n1" SIZE="549755813888" TYPE="disk" FSTYPE="" LABEL="" PARTLABEL="" PARTTYPE="" PTTYPE="gpt" MOUNTPOINT="" PKNAME=""
+NAME="nvme0n1p1" PATH="/dev/nvme0n1p1" SIZE="104857600" TYPE="part" FSTYPE="vfat" LABEL="SYSTEM" PARTLABEL="EFI system partition" PARTTYPE="c12a7328-f81f-11d2-ba4b-00a0c93ec93b" PTTYPE="gpt" MOUNTPOINT="" PKNAME="nvme0n1"
+NAME="nvme0n1p2" PATH="/dev/nvme0n1p2" SIZE="16777216" TYPE="part" FSTYPE="" LABEL="" PARTLABEL="Microsoft reserved partition" PARTTYPE="e3c9e316-0b5c-4db8-817d-f92df00215ae" PTTYPE="gpt" MOUNTPOINT="" PKNAME="nvme0n1"
+NAME="nvme0n1p3" PATH="/dev/nvme0n1p3" SIZE="268435456000" TYPE="part" FSTYPE="ntfs" LABEL="Windows" PARTLABEL="Basic data partition" PARTTYPE="ebd0a0a2-b9e5-4433-87c0-68b6b72699c7" PTTYPE="gpt" MOUNTPOINT="" PKNAME="nvme0n1"
+NAME="nvme0n1p4" PATH="/dev/nvme0n1p4" SIZE="85899345920" TYPE="part" FSTYPE="" LABEL="" PARTLABEL="Empty" PARTTYPE="0fc63daf-8483-4772-8e79-3d69d8477de4" PTTYPE="gpt" MOUNTPOINT="" PKNAME="nvme0n1"
+NAME="nvme0n1p5" PATH="/dev/nvme0n1p5" SIZE="1073741824" TYPE="part" FSTYPE="ntfs" LABEL="Recovery" PARTLABEL="Basic data partition" PARTTYPE="de94bba4-06d1-4d40-a16a-bfd50179d6ac" PTTYPE="gpt" MOUNTPOINT="" PKNAME="nvme0n1"
+"#;
+        let parted_out = r#"BYT;
+/dev/nvme0n1:549755813888B:nvme:512:512:gpt:Samsung SSD:;
+1:1048576B:105906175B:104857600B:fat32:EFI system partition:boot, esp;
+2:105906176B:122683391B:16777216B::Microsoft reserved partition:msftres;
+3:122683392B:268558139391B:268435456000B:ntfs:Basic data partition:msftdata;
+4:268558139392B:354457485311B:85899345920B::Empty:;
+5:354457485312B:355531227135B:1073741824B:ntfs:Basic data partition:hidden, diag;
+1:355531227136B:549755796991B:194224569856B:free;
+"#;
+
+        let layout = build_disk_layout(disk, lsblk_out, parted_out);
+        assert!(layout.has_existing_data);
+        assert_eq!(layout.table, PartitionTable::Gpt);
+        assert_eq!(layout.partitions.len(), 5);
+        assert!(layout.partitions[0].is_esp);
+        assert!(layout.partitions[1].is_msft_reserved);
+        assert!(layout.partitions[3].is_empty_unformatted());
+        assert!(layout.partitions[4].is_recovery);
+        assert_eq!(layout.free_regions.len(), 1);
+        assert!(layout.free_regions[0].usable_bytes() > 180 * GIB);
+
+        let esps = parse_all_esps_from_lsblk(lsblk_out, &BTreeSet::new());
+        assert_eq!(esps.len(), 1);
+        assert_eq!(esps[0].path, "/dev/nvme0n1p1");
+
+        let candidates = eligible_free_targets(&layout, BootMode::Uefi, true);
+        // Should order: 1) unallocated space, 2) unformatted p4, 3) Windows p3
+        // Must NEVER include p1 (ESP), p2 (MSR), or p5 (Recovery)
+        assert_eq!(candidates.len(), 3);
+        assert!(matches!(candidates[0], PartitionTarget::UnallocatedSpace(_)));
+        assert!(
+            matches!(&candidates[1], PartitionTarget::ExistingPartition(p) if p.path == "/dev/nvme0n1p4")
+        );
+        assert!(
+            matches!(&candidates[2], PartitionTarget::ExistingPartition(p) if p.path == "/dev/nvme0n1p3")
+        );
+    }
+
+    #[test]
+    fn mbr_primary_limit_and_extended_logical_free_gap_work() {
+        let disk = DiskInfo {
+            path: "/dev/sda".into(),
+            size_bytes: 256 * GIB,
+            model: "Legacy HDD".into(),
+            transport: "sata".into(),
+            removable: false,
+        };
+        let parted_full_mbr = r#"BYT;
+/dev/sda:274877906944B:scsi:512:512:msdos:Legacy HDD:;
+1:1048576B:53791948799B:53790900224B:ntfs::boot;
+2:53791948800B:107583897599B:53791948800B:ntfs::;
+3:107583897600B:161375846399B:53791948800B:ext4::;
+4:161375846400B:215167795199B:53791948800B:ext4::;
+1:215167795200B:274877906943B:59710111744B:free;
+"#;
+        let layout_full = build_disk_layout(disk.clone(), "", parted_full_mbr);
+        assert_eq!(layout_full.table, PartitionTable::Mbr);
+        assert_eq!(layout_full.mbr_primary_count, 4);
+        assert!(!layout_full.can_create_partition_in(&layout_full.free_regions[0]));
+
+        let parted_ext = r#"BYT;
+/dev/sda:274877906944B:scsi:512:512:msdos:Legacy HDD:;
+1:1048576B:107375230975B:107374182400B:ntfs::boot;
+2:107375230976B:274877906943B:167502675968B:extended::lba;
+5:107376279552B:161062322175B:53686042624B:ext4::;
+1:161062322176B:274877906943B:113815584768B:free;
+"#;
+        let layout_ext = build_disk_layout(disk, "", parted_ext);
+        assert!(layout_ext.has_mbr_extended);
+        assert_eq!(layout_ext.free_regions.len(), 1);
+        assert!(layout_ext.free_regions[0].inside_extended);
+        assert!(layout_ext.can_create_partition_in(&layout_ext.free_regions[0]));
+    }
+
+    #[test]
+    fn empty_disk_reports_no_existing_data() {
+        let disk = DiskInfo {
+            path: "/dev/vdb".into(),
+            size_bytes: 64 * GIB,
+            model: "Blank Disk".into(),
+            transport: "virtio".into(),
+            removable: false,
+        };
+        let lsblk_empty = r#"NAME="vdb" PATH="/dev/vdb" SIZE="68719476736" TYPE="disk" FSTYPE="" LABEL="" PARTLABEL="" PARTTYPE="" PTTYPE="" MOUNTPOINT="" PKNAME="""#;
+        let layout = build_disk_layout(disk, lsblk_empty, "");
+        assert!(!layout.has_existing_data);
+        assert_eq!(layout.table, PartitionTable::None);
+        assert!(layout.partitions.is_empty());
     }
 }

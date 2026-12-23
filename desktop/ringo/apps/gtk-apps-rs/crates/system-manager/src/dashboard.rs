@@ -172,20 +172,29 @@ impl HardwareCard {
             .driver
             .clone()
             .unwrap_or_else(|| "ドライバー未割当".to_string());
-        if matches!(driver.as_str(), "vfio-pci" | "pci-stub") {
+        if gpu.suspended {
+            driver.push_str(" · スリープ中（省電力）");
+        } else if matches!(driver.as_str(), "vfio-pci" | "pci-stub") {
             driver.push_str(" · ホストから計測不可");
         }
         self.identity.set_label(&format!("{}   ·   {driver}", gpu.pci));
         if let Some(ref mem_lbl) = self.memory {
             let gib = (1u64 << 30) as f64;
-            let mut vram = match gpu.vram_used {
-                None => "—".to_string(),
-                Some(u) => format!("{:.2} GiB", (u as f64) / gib),
-            };
-            if let Some(tot) = gpu.vram_total {
-                vram.push_str(&format!(" / {:.1} GiB", (tot as f64) / gib));
+            if gpu.vram_used.is_some() || gpu.vram_total.is_some() {
+                let mut vram = match gpu.vram_used {
+                    None => "—".to_string(),
+                    Some(u) => format!("{:.2} GiB", (u as f64) / gib),
+                };
+                if let Some(tot) = gpu.vram_total {
+                    vram.push_str(&format!(" / {:.1} GiB", (tot as f64) / gib));
+                }
+                let prefix = if gpu.vram_is_shared { "共有 VRAM" } else { "VRAM" };
+                mem_lbl.set_label(&format!("{prefix}    {vram}"));
+            } else if gpu.vram_is_shared {
+                mem_lbl.set_label("VRAM    共有メモリ（システム RAM）");
+            } else {
+                mem_lbl.set_label("VRAM    —");
             }
-            mem_lbl.set_label(&format!("VRAM    {vram}"));
         }
     }
 }
@@ -295,7 +304,16 @@ impl StorageSection {
             if !rows.contains_key(&dev.mount) {
                 let title = match dev.mount.as_str() {
                     "/" => "システム".to_string(),
-                    "/boot" => "EFI 起動領域".to_string(),
+                    "/boot/efi" | "/efi" => "EFI 起動領域".to_string(),
+                    "/boot" => {
+                        if dev.filesystem == "vfat" {
+                            "EFI 起動領域".to_string()
+                        } else {
+                            "起動領域".to_string()
+                        }
+                    }
+                    "/home" => "ホーム".to_string(),
+                    "/nix" | "/nix/store" => "Nix ストア".to_string(),
                     "/mnt/steam" => "Steam".to_string(),
                     "/mnt/backup" => "バックアップ".to_string(),
                     "/tmp" => "一時領域".to_string(),
@@ -328,9 +346,10 @@ pub struct ActivityPage {
     mem_used: gtk::Label,
     mem_available: gtk::Label,
     mem_meter: gtk::ProgressBar,
-    gpu_box: gtk::Box,
+    gpu_box: gtk::FlowBox,
     gpu_cards: RefCell<BTreeMap<String, HardwareCard>>,
     no_gpu: gtk::Label,
+    llm_card: gtk::Box,
     llm_state: gtk::Label,
     prompt: gtk::Label,
     decode: gtk::Label,
@@ -374,7 +393,16 @@ impl ActivityPage {
         processors.append(&memory);
         content.append(&processors);
 
-        let gpu_box = gtk::Box::builder().spacing(12).homogeneous(true).build();
+        let gpu_box = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .min_children_per_line(1)
+            .max_children_per_line(2)
+            .homogeneous(true)
+            .row_spacing(12)
+            .column_spacing(12)
+            .valign(gtk::Align::Start)
+            .hexpand(true)
+            .build();
         content.append(&gpu_box);
         let no_gpu = make_label("グラフィックスを確認中…", "sm-muted", true, false, false);
         content.append(&no_gpu);
@@ -418,6 +446,7 @@ impl ActivityPage {
             gpu_box,
             gpu_cards: RefCell::new(BTreeMap::new()),
             no_gpu,
+            llm_card: llm,
             llm_state,
             prompt,
             decode,
@@ -542,7 +571,11 @@ impl ActivityPage {
             .collect();
         for pci in gone {
             if let Some(card) = gcards.remove(&pci) {
-                self.gpu_box.remove(&card.root);
+                if let Some(parent) = card.root.parent() {
+                    self.gpu_box.remove(&parent);
+                } else {
+                    self.gpu_box.remove(&card.root);
+                }
             }
         }
         for (idx, gpu) in s.gpus.iter().enumerate() {
@@ -555,18 +588,22 @@ impl ActivityPage {
             c.title.set_label(&format!("GPU {}  ·  {}", idx + 1, gpu.name));
             c.update_gpu(gpu);
         }
+        self.gpu_box.set_visible(!s.gpus.is_empty());
         self.no_gpu.set_visible(s.gpus.is_empty());
         self.no_gpu
-            .set_label("PCI バスにグラフィックスデバイスが見つかりません");
+            .set_label("グラフィックスデバイスが見つかりません");
 
-        let mut llm_parts = Vec::new();
-        if let Some(ref m) = s.llm.model {
-            llm_parts.push(m.as_str());
+        self.llm_card.set_visible(s.llm.configured);
+        if s.llm.configured {
+            let mut llm_parts = Vec::new();
+            if let Some(ref m) = s.llm.model {
+                llm_parts.push(m.as_str());
+            }
+            llm_parts.push(s.llm.status.as_str());
+            self.llm_state.set_label(&llm_parts.join("  ·  "));
+            self.prompt.set_label(&format_num(s.llm.input_tps, "tok/s", 1));
+            self.decode.set_label(&format_num(s.llm.output_tps, "tok/s", 1));
         }
-        llm_parts.push(s.llm.status.as_str());
-        self.llm_state.set_label(&llm_parts.join("  ·  "));
-        self.prompt.set_label(&format_num(s.llm.input_tps, "tok/s", 1));
-        self.decode.set_label(&format_num(s.llm.output_tps, "tok/s", 1));
 
         self.stamp.set_label(&format!(
             "最終更新  {}     毎秒更新",

@@ -133,7 +133,7 @@
               ringo.spMode.enable = false;
               ringo.spMode.overridesFile = null;
               fileSystems."/" = lib.mkForce { device = "/dev/disk/by-label/RINGO_ROOT"; fsType = "ext4"; };
-              fileSystems."/boot" = lib.mkIf (refInstall.bootMode == "uefi") (lib.mkForce { device = "/dev/disk/by-label/RINGO_EFI"; fsType = "vfat"; });
+              fileSystems.${refInstall.efiMountPoint} = lib.mkIf (refInstall.bootMode == "uefi") (lib.mkForce { device = "/dev/disk/by-label/RINGO_EFI"; fsType = "vfat"; });
             }
           ];
         };
@@ -147,6 +147,21 @@
         consoleKeyMap = "jp106";
         bootMode = "uefi";
         grubDevice = null;
+        dualBoot = false;
+        efiMountPoint = "/boot";
+      };
+
+      ringo8gbInstalledUefiDualBoot = mkInstalledRef {
+        language = "ja";
+        defaultLocale = "ja_JP.UTF-8";
+        keyboardLayout = "jp";
+        xkbLayout = "jp";
+        xkbModel = "jp106";
+        consoleKeyMap = "jp106";
+        bootMode = "uefi";
+        grubDevice = null;
+        dualBoot = true;
+        efiMountPoint = "/boot/efi";
       };
 
       ringo8gbInstalledBiosUs = mkInstalledRef {
@@ -158,12 +173,14 @@
         consoleKeyMap = "us";
         bootMode = "bios";
         grubDevice = "/dev/sda";
+        dualBoot = true;
+        efiMountPoint = "/boot";
       };
 
       # Ringo OS hybrid UEFI / Legacy BIOS interactive installer ISO.
       installerConfig = nixpkgs.lib.nixosSystem {
         specialArgs = {
-          inherit nixpkgs home-manager nix-flatpak ringo8gbInstalledUefiJp ringo8gbInstalledBiosUs;
+          inherit nixpkgs home-manager nix-flatpak ringo8gbInstalledUefiJp ringo8gbInstalledUefiDualBoot ringo8gbInstalledBiosUs;
           ringo8gbSystem = standardPureConfig;
           spPkgs = spConfig.pkgs;
         };

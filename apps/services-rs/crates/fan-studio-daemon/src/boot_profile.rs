@@ -102,8 +102,8 @@ fn validate_profile(profile: &Value) -> FanResult<BTreeMap<String, (String, i64,
         .get("assignments")
         .and_then(Value::as_object)
         .ok_or_else(|| FanError("assignments must be a dict".into()))?;
-    if assigns.len() > 7 {
-        return Err(FanError("assignments max 7".into()));
+    if assigns.len() > 64 {
+        return Err(FanError("assignments max 64".into()));
     }
     let mut out = BTreeMap::new();
     for (cid, draft) in assigns {

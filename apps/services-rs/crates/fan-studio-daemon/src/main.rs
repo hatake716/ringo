@@ -234,6 +234,48 @@ fn lookup_gid(groupname: &str) -> Option<u32> {
     }
 }
 
+fn uid_in_group(uid: u32, groupname: &str) -> bool {
+    let Ok(c_group) = CString::new(groupname) else {
+        return false;
+    };
+    unsafe {
+        let gr = libc::getgrnam(c_group.as_ptr());
+        if gr.is_null() {
+            return false;
+        }
+        let target_gid = (*gr).gr_gid;
+        let mut members: Vec<String> = Vec::new();
+        let mut mem_ptr = (*gr).gr_mem;
+        if !mem_ptr.is_null() {
+            while !(*mem_ptr).is_null() {
+                let s = std::ffi::CStr::from_ptr(*mem_ptr)
+                    .to_string_lossy()
+                    .into_owned();
+                members.push(s);
+                mem_ptr = mem_ptr.add(1);
+            }
+        }
+        let pw = libc::getpwuid(uid);
+        if pw.is_null() {
+            return false;
+        }
+        if (*pw).pw_gid == target_gid {
+            return true;
+        }
+        if !(*pw).pw_name.is_null() {
+            let uname = std::ffi::CStr::from_ptr((*pw).pw_name).to_string_lossy();
+            if members.iter().any(|m| m == uname.as_ref()) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn is_authorized_uid(uid: u32, extra_allowed_uids: &HashSet<u32>) -> bool {
+    uid == 0 || extra_allowed_uids.contains(&uid) || uid_in_group(uid, "wheel")
+}
+
 struct ServerState {
     controller: Controller,
     engine: CurveEngine,
@@ -811,7 +853,7 @@ fn serve(
                     let Some(uid) = peer_uid(&stream) else {
                         continue;
                     };
-                    if !allowed_uids.contains(&uid) {
+                    if !is_authorized_uid(uid, &allowed_uids) {
                         continue;
                     }
                     let accepted = {
@@ -872,6 +914,7 @@ fn main() {
     let mut profile_file: Option<PathBuf> = None;
     let mut profile_name: Option<String> = None;
     let mut limits_file: Option<PathBuf> = None;
+    let mut allowed_users: Vec<String> = Vec::new();
     let mut recover = false;
 
     let mut i = 0;
@@ -899,6 +942,14 @@ fn main() {
                     std::process::exit(1);
                 }
                 profile_name = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--allowed-user" => {
+                if i + 1 >= args.len() {
+                    eprintln!("Missing allowed user");
+                    std::process::exit(1);
+                }
+                allowed_users.push(args[i + 1].clone());
                 i += 2;
             }
             "--recover" => {
@@ -984,11 +1035,12 @@ fn main() {
 
     let mut allowed_uids = HashSet::new();
     allowed_uids.insert(0);
-    if let Some(uid) = lookup_uid("takeshi") {
-        allowed_uids.insert(uid);
-    } else {
-        eprintln!("User takeshi not found");
-        std::process::exit(1);
+    for user in &allowed_users {
+        if let Some(uid) = lookup_uid(user) {
+            allowed_uids.insert(uid);
+        } else {
+            eprintln!("Warning: allowed user '{user}' not found; wheel group members remain authorized");
+        }
     }
 
     install_signal_handlers();

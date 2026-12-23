@@ -1,6 +1,9 @@
 //! Bilingual UI strings (Japanese & English) for the Ringo terminal installer.
 
-use crate::model::{KeyboardLayout, Language, SpModeChoice, UsernameError};
+use crate::model::{
+    BootMode, DiskLayout, InstallAnswers, InstallTargetMode, KeyboardLayout, Language,
+    PartitionTable, PartitionTarget, SpModeChoice, UsernameError,
+};
 
 #[derive(Clone, Copy)]
 pub struct Text {
@@ -377,9 +380,149 @@ impl Text {
 
     pub fn step_disk_desc(&self) -> &'static str {
         if self.ja() {
-            "⚠ 選択したディスクの全データが消去され、Ringo がインストールされます（起動用 USB は除外済み）。"
+            "インストール先ディスクを選択してください。既存データがある場合は次の画面で「空きパーティションへデュアルブート導入」または「ディスク消去」を選べます（起動用 USB は除外済み）。"
         } else {
-            "⚠ ALL DATA on the selected disk will be erased (the live USB boot drive is excluded)."
+            "Select the target disk. If existing data is found, you can choose dual-boot on a free partition or erase the disk on the next screen (live USB excluded)."
+        }
+    }
+
+    pub fn step_disk_mode_title(&self) -> &'static str {
+        if self.ja() {
+            "既存データを検出しました — インストール方式を選択"
+        } else {
+            "Existing Data Detected — Choose Installation Mode"
+        }
+    }
+
+    pub fn step_disk_mode_desc(&self, layout: &DiskLayout) -> String {
+        let overview = layout.detailed_overview(self.ja());
+        if self.ja() {
+            format!(
+                "ディスク {} ({}) に既存のパーティションまたはデータがあります:\n{}\n\n既存の OS・データを残してデュアルブート導入するか、ディスク全体を消去するか選択してください。",
+                layout.disk.path,
+                layout.disk.size_human(),
+                overview
+            )
+        } else {
+            format!(
+                "Existing partitions or data were found on {} ({}):\n{}\n\nChoose whether to dual-boot using a free partition / unallocated space, or erase the entire disk.",
+                layout.disk.path,
+                layout.disk.size_human(),
+                overview
+            )
+        }
+    }
+
+    pub fn mode_free_partition_option(&self) -> (&'static str, &'static str) {
+        if self.ja() {
+            (
+                "空きパーティション / 空き領域を選んでインストール（デュアルブート対応）",
+                "既存の OS・データを保持し、GRUB2 + os-prober でデュアルブート起動メニューを構成します",
+            )
+        } else {
+            (
+                "Install into a free partition / unallocated space (Dual-Boot)",
+                "Preserves existing OS and data; configures GRUB2 + os-prober for a dual-boot menu",
+            )
+        }
+    }
+
+    pub fn mode_erase_disk_option(&self, disk: &str) -> (String, String) {
+        if self.ja() {
+            (
+                "ディスク全体を消去してインストール（単独 OS）".to_string(),
+                format!("⚠ {disk} のすべてのパーティションとデータを完全に消去します"),
+            )
+        } else {
+            (
+                "Erase entire disk and install (Single OS)".to_string(),
+                format!("⚠ Permanently erases ALL partitions and data on {disk}"),
+            )
+        }
+    }
+
+    pub fn step_partition_title(&self) -> &'static str {
+        if self.ja() {
+            "インストール先の空きパーティション / 未割り当て領域を選択"
+        } else {
+            "Select Free Partition or Unallocated Space (Dual-Boot)"
+        }
+    }
+
+    pub fn step_partition_desc(&self, disk: &str, esp_note: &str) -> String {
+        if self.ja() {
+            format!(
+                "ディスク {disk} 上で Ringo OS を導入する空き領域またはパーティションを選択してください（最低 16 GiB 必要）。\n選択した領域以外は一切変更しません。{esp_note}"
+            )
+        } else {
+            format!(
+                "Choose the unallocated space or partition on {disk} for Ringo OS (minimum 16 GiB required).\nAll other partitions remain untouched.{esp_note}"
+            )
+        }
+    }
+
+    pub fn no_free_targets_desc(
+        &self,
+        boot_mode: BootMode,
+        has_esp: bool,
+        layout: &DiskLayout,
+    ) -> String {
+        let mut reasons = Vec::new();
+        if boot_mode == BootMode::Uefi && !has_esp && layout.table != PartitionTable::Gpt {
+            reasons.push(if self.ja() {
+                "• UEFI モードで MBR ディスクへデュアルブートするには既存の EFI パーティションが必要です（既存 OS と同じブート方式で起動するか、GPT 変換してください）。"
+            } else {
+                "• UEFI dual-boot on an MBR disk requires an existing EFI System Partition (boot the installer in the same mode as the existing OS, or use GPT)."
+            });
+        } else if boot_mode == BootMode::Uefi && !has_esp {
+            reasons.push(if self.ja() {
+                "• 既存の EFI システムパーティションが見つかりません。GPT ディスク上に 16.5 GiB 以上の未割り当て領域が必要です。"
+            } else {
+                "• No existing EFI System Partition was found. At least 16.5 GiB of unallocated space on GPT is needed to create one."
+            });
+        } else if boot_mode == BootMode::Bios
+            && layout.table == PartitionTable::Gpt
+            && !layout.partitions.iter().any(|p| p.is_bios_grub)
+        {
+            reasons.push(if self.ja() {
+                "• Legacy BIOS モードで GPT ディスクへ導入するには、16 GiB 以上の未割り当て領域（BIOS Boot パーティション作成用）が必要です。"
+            } else {
+                "• Legacy BIOS on GPT requires at least 16 GiB of unallocated space (to create a 1 MiB BIOS Boot partition), or boot in UEFI mode."
+            });
+        } else if layout.table == PartitionTable::Mbr && layout.mbr_primary_count >= 4 {
+            reasons.push(if self.ja() {
+                "• MBR ディスクのプライマリパーティション数が上限 (4) に達しているため、未割り当て領域に新規作成できません。"
+            } else {
+                "• This MBR disk already has 4 primary partitions (MBR hardware limit) and cannot create another primary partition."
+            });
+        } else {
+            reasons.push(if self.ja() {
+                "• 16 GiB 以上の利用可能な空きパーティションまたは未割り当て領域が見つかりません。"
+            } else {
+                "• No eligible free partition or unallocated space of at least 16 GiB was found."
+            });
+        }
+        let hint = if self.ja() {
+            "既存の OS 側（Windows のディスクの管理や GParted 等）でパーティションを縮小して 16 GiB 以上（推奨 30 GiB 以上）の空き領域を作成してから再実行するか、「ディスク全体を消去」または別ディスクを選択してください。"
+        } else {
+            "Shrink an existing partition from your current OS (e.g. Windows Disk Management or GParted) to leave at least 16 GiB (30 GiB+ recommended), or choose 'Erase entire disk' / another disk."
+        };
+        format!("{}\n\n{hint}", reasons.join("\n"))
+    }
+
+    pub fn step_esp_title(&self) -> &'static str {
+        if self.ja() {
+            "共有する EFI システムパーティション (ESP) を選択"
+        } else {
+            "Select Existing EFI System Partition (ESP) to Share"
+        }
+    }
+
+    pub fn step_esp_desc(&self) -> &'static str {
+        if self.ja() {
+            "複数の EFI パーティションが検出されました。Ringo の GRUB ブートローダーを配置する ESP を選んでください（既存 OS のブートファイルは削除・フォーマットされません）。"
+        } else {
+            "Multiple EFI System Partitions were found. Choose which ESP to mount at /boot/efi for GRUB (existing OS bootloaders will NOT be formatted or erased)."
         }
     }
 
@@ -415,11 +558,56 @@ impl Text {
         }
     }
 
-    pub fn confirm_warning(&self, disk: &str) -> String {
-        if self.ja() {
-            format!("最終確認: ディスク {disk} の全データを消去してインストールを開始するには「INSTALL」と入力してください（キャンセルは空で Enter）")
-        } else {
-            format!("Final confirmation: Type 'INSTALL' to erase {disk} and start installation (empty Enter to cancel)")
+    pub fn confirm_warning_for(&self, answers: &InstallAnswers) -> String {
+        let disk = answers
+            .target_disk
+            .as_ref()
+            .map(|d| d.path.as_str())
+            .unwrap_or("");
+        match &answers.install_mode {
+            InstallTargetMode::EraseDisk => {
+                if self.ja() {
+                    format!(
+                        "最終確認: ディスク {disk} の全データを消去してインストールを開始するには「INSTALL」と入力してください（キャンセルは空で Enter）"
+                    )
+                } else {
+                    format!(
+                        "Final confirmation: Type 'INSTALL' to erase ALL data on {disk} and start installation (empty Enter to cancel)"
+                    )
+                }
+            }
+            InstallTargetMode::FreePartition { target, .. } => match target {
+                PartitionTarget::ExistingPartition(p) => {
+                    if self.ja() {
+                        format!(
+                            "最終確認: パーティション {} ({}) のみを初期化し、他のパーティション・既存 OS を保持したままデュアルブート導入を開始するには「INSTALL」と入力してください（キャンセルは空で Enter）",
+                            p.path,
+                            p.size_human()
+                        )
+                    } else {
+                        format!(
+                            "Final confirmation: Type 'INSTALL' to format ONLY {} ({}) and install Ringo for dual-boot while preserving all other partitions (empty Enter to cancel)",
+                            p.path,
+                            p.size_human()
+                        )
+                    }
+                }
+                PartitionTarget::UnallocatedSpace(r) => {
+                    if self.ja() {
+                        format!(
+                            "最終確認: {} の未割り当て領域 ({}) に新規パーティションを作成し、既存の OS・データを保持したままデュアルブート導入を開始するには「INSTALL」と入力してください（キャンセルは空で Enter）",
+                            r.disk_path,
+                            r.size_human()
+                        )
+                    } else {
+                        format!(
+                            "Final confirmation: Type 'INSTALL' to create a new Ringo partition in unallocated space ({}) on {} for dual-boot while preserving existing OS/data (empty Enter to cancel)",
+                            r.size_human(),
+                            r.disk_path
+                        )
+                    }
+                }
+            },
         }
     }
 }

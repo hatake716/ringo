@@ -20,6 +20,7 @@
   nix-flatpak,
   ringo8gbSystem,
   ringo8gbInstalledUefiJp,
+  ringo8gbInstalledUefiDualBoot,
   ringo8gbInstalledBiosUs,
   spPkgs,
   ...
@@ -264,10 +265,12 @@ let
   # オフラインでの SPモード「無し」導入、およびオンライン SPモード導入時の
   # ローカル再ビルド回避のために ISO 内 Nix ストアへ同梱するパス群。
   preseededStorePaths = [
-    # 1. Ringo 標準 8 GB システムクロージャ全体 (UEFI/jp + BIOS/us 参照機を含め、
-    #    任意ユーザー・言語・配列・タイムゾーン・UEFI/BIOS で 100% オフライン導入を実現)
+    # 1. Ringo 標準 8 GB システムクロージャ全体 (単独 UEFI/jp + デュアルブート UEFI/GRUB+os-prober +
+    #    Legacy BIOS/us 参照機を含め、任意ユーザー・言語・配列・タイムゾーン・単独/デュアルブートで
+    #    100% オフライン導入を実現)
     ringo8gbSystem.config.system.build.toplevel
     ringo8gbInstalledUefiJp.config.system.build.toplevel
+    ringo8gbInstalledUefiDualBoot.config.system.build.toplevel
     ringo8gbInstalledBiosUs.config.system.build.toplevel
 
     # 2. ロック済み Flake 入力 (オフライン評価に必須)
@@ -310,6 +313,10 @@ let
     #    組み立てるためのビルドツール群 (AMD/Intel マイクロコード・kmod 全出力・ラッパー/XKB 検証含む)
     pkgs.glibcLocales
     pkgs.grub2
+    pkgs.grub2_efi
+    pkgs.os-prober
+    pkgs.efibootmgr
+    pkgs.ntfs3g
     pkgs.microcode-amd
     pkgs.microcode-intel
     pkgs.libcap-text-verifier
@@ -483,6 +490,9 @@ in
     dosfstools
     e2fsprogs
     btrfs-progs
+    ntfs3g
+    efibootmgr
+    os-prober
     util-linux
     curl
     jq

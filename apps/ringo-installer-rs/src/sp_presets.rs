@@ -46,6 +46,8 @@ pub fn render_install_json(answers: &InstallAnswers) -> String {
         BootMode::Bios => answers.target_disk.as_ref().map(|d| d.path.as_str()),
         BootMode::Uefi => None,
     };
+    let dual_boot = answers.is_dual_boot();
+    let efi_mount = answers.efi_mount_point();
 
     format!(
         r#"{{
@@ -61,7 +63,9 @@ pub fn render_install_json(answers: &InstallAnswers) -> String {
   "userIsAdmin": {is_admin},
   "adminName": {admin},
   "bootMode": {boot_mode},
-  "grubDevice": {grub_dev}
+  "grubDevice": {grub_dev},
+  "dualBoot": {dual_boot},
+  "efiMountPoint": {efi_mount}
 }}
 "#,
         host = json_escape(&answers.host_name),
@@ -76,6 +80,8 @@ pub fn render_install_json(answers: &InstallAnswers) -> String {
         admin = json_opt_str(admin_opt),
         boot_mode = json_escape(answers.boot_mode.code()),
         grub_dev = json_opt_str(grub_dev),
+        dual_boot = dual_boot,
+        efi_mount = json_opt_str(efi_mount),
     )
 }
 
@@ -406,6 +412,32 @@ mod tests {
         assert!(js.contains("\"adminName\": \"sysadmin\""));
         assert!(js.contains("\"bootMode\": \"bios\""));
         assert!(js.contains("\"grubDevice\": \"/dev/vda\""));
+        assert!(js.contains("\"dualBoot\": false"));
+        assert!(js.contains("\"efiMountPoint\": null"));
+
+        // UEFI dual-boot serializes dualBoot=true and efiMountPoint="/boot/efi"
+        let mut db = InstallAnswers::default();
+        db.boot_mode = BootMode::Uefi;
+        db.user_name = "ringo".into();
+        db.install_mode = crate::model::InstallTargetMode::FreePartition {
+            target: crate::model::PartitionTarget::UnallocatedSpace(
+                crate::model::FreeSpaceRegion {
+                    disk_path: "/dev/nvme0n1".into(),
+                    start_bytes: 100 * crate::model::GIB,
+                    end_bytes: 200 * crate::model::GIB - 1,
+                    size_bytes: 100 * crate::model::GIB,
+                    inside_extended: false,
+                },
+            ),
+            shared_esp: None,
+            create_new_esp: true,
+            create_bios_grub: false,
+        };
+        let js_db = render_install_json(&db);
+        assert!(js_db.contains("\"bootMode\": \"uefi\""));
+        assert!(js_db.contains("\"grubDevice\": null"));
+        assert!(js_db.contains("\"dualBoot\": true"));
+        assert!(js_db.contains("\"efiMountPoint\": \"/boot/efi\""));
     }
 
     #[test]

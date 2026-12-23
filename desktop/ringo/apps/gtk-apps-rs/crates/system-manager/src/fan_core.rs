@@ -362,8 +362,8 @@ fn validate_profile_value(v: &Value) -> Result<BTreeMap<String, Draft>, String> 
     let Some(assigns) = obj.get("assignments").and_then(Value::as_object) else {
         return Err("assignments must be a dict".into());
     };
-    if assigns.len() > 7 {
-        return Err("assignments max 7".into());
+    if assigns.len() > 64 {
+        return Err("assignments max 64".into());
     }
     let mut out = BTreeMap::new();
     for (cid, d_val) in assigns {

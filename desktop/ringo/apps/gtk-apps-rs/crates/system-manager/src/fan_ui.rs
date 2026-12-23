@@ -20,6 +20,7 @@ use crate::fan_widgets::Sparkline;
 use crate::proc_util::run_command_timeout;
 
 struct MetricCard {
+    root: gtk::Box,
     label: gtk::Label,
     spark: Sparkline,
 }
@@ -60,6 +61,8 @@ pub struct FanControls {
     profile_entry: gtk::Entry,
     thermal_flow: gtk::FlowBox,
     fan_flow: gtk::FlowBox,
+    empty_fans_card: gtk::Box,
+    empty_fans_detail: gtk::Label,
     sensor_box: gtk::Box,
 
     worker: RefCell<Option<BackendWorker>>,
@@ -192,6 +195,7 @@ impl FanControls {
         switcher.add_css_class("sm-segmented");
         content.append(&switcher);
 
+        let fan_page = make_box(true, 12, "");
         let fan_flow = gtk::FlowBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .min_children_per_line(1)
@@ -201,8 +205,27 @@ impl FanControls {
             .column_spacing(14)
             .valign(gtk::Align::Start)
             .build();
+        let empty_fans_card = make_box(true, 6, "sm-card");
+        empty_fans_card.append(&make_label(
+            "制御可能な PWM ファンは検出されていません",
+            "sm-section-title",
+            true,
+            false,
+            false,
+        ));
+        let empty_fans_detail = make_label(
+            "ハードウェアのファンコントローラーを確認しています…",
+            "sm-muted",
+            true,
+            false,
+            false,
+        );
+        empty_fans_card.append(&empty_fans_detail);
+        fan_page.append(&fan_flow);
+        fan_page.append(&empty_fans_card);
+
         let sensor_box = make_box(true, 0, "sm-grouped-list");
-        stack.add_titled(&fan_flow, Some("fans"), "ファン");
+        stack.add_titled(&fan_page, Some("fans"), "ファン");
         stack.add_titled(&sensor_box, Some("sensors"), "センサー");
         content.append(&stack);
 
@@ -249,6 +272,8 @@ impl FanControls {
             profile_entry,
             thermal_flow,
             fan_flow,
+            empty_fans_card,
+            empty_fans_detail,
             sensor_box,
             worker: RefCell::new(None),
         });
@@ -419,10 +444,24 @@ impl FanControls {
             .unwrap_or(false);
         let snap_error = snap.get("error").and_then(Value::as_str);
 
+        let has_controls = snap
+            .get("controls")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+
         let (is_warn, reason_str) = if !ev.connected {
             (
                 true,
-                if ev.data.is_some() { "読み取り専用" } else { "接続待ち" }.to_string(),
+                if ev.data.is_some() {
+                    if has_controls {
+                        "読み取り専用（バックエンド未接続）"
+                    } else {
+                        "読み取り専用 · 制御可能な PWM ファン未検出"
+                    }
+                } else {
+                    "接続待ち"
+                }
+                .to_string(),
             )
         } else if snap_unsafe {
             (true, format!("温度保護: {snap_reason}"))
@@ -430,6 +469,8 @@ impl FanControls {
             (true, "復元待ち".to_string())
         } else if let Some(err) = snap_error {
             (true, format!("読み取り専用: {err}"))
+        } else if !has_controls {
+            (false, "接続済み · 制御可能な PWM ファンなし（センサー監視中）".to_string())
         } else {
             (false, "接続済み".to_string())
         };
@@ -465,11 +506,7 @@ impl FanControls {
         }
         self.status_label.set_label(&status_text);
 
-        let has_chips = snap
-            .get("chips")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty());
-        self.setup_btn.set_visible(!ev.connected || !has_chips);
+        self.setup_btn.set_visible(!ev.connected);
         self.setup_btn
             .set_sensitive(!self.setup_busy.get() && !self.closing.get());
         self.refresh_btn.set_sensitive(!self.closing.get());
@@ -524,6 +561,21 @@ impl FanControls {
         }
         {
             let mut mwidgets = self.metric_widgets.borrow_mut();
+            let active_metrics: HashSet<&str> = metric_ids.iter().map(String::as_str).collect();
+            let stale_metrics: Vec<String> = mwidgets
+                .keys()
+                .filter(|k| !active_metrics.contains(k.as_str()))
+                .cloned()
+                .collect();
+            for tid in stale_metrics {
+                if let Some(mw) = mwidgets.remove(&tid) {
+                    if let Some(parent) = mw.root.parent() {
+                        self.thermal_flow.remove(&parent);
+                    } else {
+                        self.thermal_flow.remove(&mw.root);
+                    }
+                }
+            }
             for tid in &metric_ids {
                 if !mwidgets.contains_key(tid) {
                     let outer = make_box(true, 6, "sm-card sm-metric-card");
@@ -538,7 +590,14 @@ impl FanControls {
                     outer.append(&cur);
                     outer.append(&spark.widget);
                     self.thermal_flow.append(&outer);
-                    mwidgets.insert(tid.clone(), MetricCard { label: cur, spark });
+                    mwidgets.insert(
+                        tid.clone(),
+                        MetricCard {
+                            root: outer,
+                            label: cur,
+                            spark,
+                        },
+                    );
                 }
             }
             let now = Instant::now();
@@ -571,6 +630,24 @@ impl FanControls {
 
         if let Some(carr) = controls {
             let mut cards = self.cards.borrow_mut();
+            let active_cids: HashSet<&str> = carr
+                .iter()
+                .filter_map(|c| c.get("id").and_then(Value::as_str))
+                .collect();
+            let stale_cids: Vec<String> = cards
+                .keys()
+                .filter(|k| !active_cids.contains(k.as_str()))
+                .cloned()
+                .collect();
+            for cid in stale_cids {
+                if let Some(card) = cards.remove(&cid) {
+                    if let Some(parent) = card.widget.parent() {
+                        self.fan_flow.remove(&parent);
+                    } else {
+                        self.fan_flow.remove(&card.widget);
+                    }
+                }
+            }
             let selected_name = self
                 .profile_keys
                 .borrow()
@@ -621,6 +698,21 @@ impl FanControls {
             for card in cards.values() {
                 card.update_snapshot(snap_opt, ev.connected);
             }
+            let has_any = !cards.is_empty();
+            self.fan_flow.set_visible(has_any);
+            self.empty_fans_card.set_visible(!has_any);
+            if !has_any {
+                self.empty_fans_detail.set_label(if !ev.connected {
+                    "ノート PC などファームウェア制御のみの機種では手動 PWM 制御は利用できません。マザーボードのセンサーモジュールが未読込の場合は、上部の「初期設定 (管理者認証)」をお試しください。検出された温度・回転数は「センサー」タブで確認できます。"
+                } else {
+                    "このハードウェアでは書き込み可能な PWM 出力が見つかりませんでした。検出された温度・回転数は「センサー」タブで確認できます。"
+                });
+            }
+        } else {
+            self.fan_flow.set_visible(false);
+            self.empty_fans_card.set_visible(true);
+            self.empty_fans_detail
+                .set_label("ハードウェアのファンコントローラーを確認しています…");
         }
 
         let mut seen_keys = HashSet::new();

@@ -55,7 +55,7 @@ pub fn validate_minimums(val: &Value) -> FanResult<HashMap<String, i64>> {
     Ok(result)
 }
 
-fn is_board_name(name: &str) -> bool {
+fn is_nuvoton_chip(name: &str) -> bool {
     matches!(
         name,
         "nct6106"
@@ -73,16 +73,223 @@ fn is_board_name(name: &str) -> bool {
     )
 }
 
-fn mode_name(mode: Option<i64>) -> &'static str {
+fn is_gpu_driver(name: &str) -> bool {
+    matches!(
+        name,
+        "amdgpu" | "radeon" | "nouveau" | "i915" | "xe" | "nvidia"
+    )
+}
+
+fn is_dedicated_cpu_driver(name: &str) -> bool {
+    matches!(
+        name,
+        "k10temp"
+            | "zenpower"
+            | "zenpower3"
+            | "zenpower5"
+            | "k8temp"
+            | "fam15h_power"
+            | "coretemp"
+            | "x86_pkg_temp"
+            | "cpu_thermal"
+            | "soc_thermal"
+            | "armada_thermal"
+            | "bcm2835_thermal"
+            | "qcom_tsens"
+            | "sun8i_thermal"
+            | "scmi_sensors"
+    )
+}
+
+fn mode_name_for_chip(chip_name: &str, mode: Option<i64>) -> String {
     match mode {
-        Some(0) => "全速",
-        Some(1) => "手動",
-        Some(2) => "Thermal Cruise",
-        Some(3) => "Fan Speed Cruise",
-        Some(4) => "Smart Fan III",
-        Some(5) => "Smart Fan IV",
-        _ => "不明",
+        Some(0) => "全速".into(),
+        Some(1) => "手動".into(),
+        Some(2) if is_nuvoton_chip(chip_name) => "Thermal Cruise".into(),
+        Some(3) if is_nuvoton_chip(chip_name) => "Fan Speed Cruise".into(),
+        Some(4) if is_nuvoton_chip(chip_name) => "Smart Fan III".into(),
+        Some(5) if is_nuvoton_chip(chip_name) => "Smart Fan IV".into(),
+        Some(2) => "自動制御".into(),
+        Some(m) if m >= 3 => format!("自動制御 ({m})"),
+        _ => "不明".into(),
     }
+}
+
+fn read_text(path: &Path) -> String {
+    fs::read_to_string(path)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn is_owner_writable(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o200) != 0)
+        .unwrap_or(false)
+}
+
+fn temp_channels(dir: &Path) -> Vec<(u32, PathBuf, String, Option<f64>)> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(rest) = fname.strip_prefix("temp").and_then(|s| s.strip_suffix("_input")) else {
+            continue;
+        };
+        let Ok(n) = rest.parse::<u32>() else {
+            continue;
+        };
+        let lbl = read_text(&dir.join(format!("temp{n}_label")));
+        let crit = safe_read_float(&dir.join(format!("temp{n}_crit")), 50.0, 140.0);
+        out.push((n, p, lbl, crit));
+    }
+    out.sort_by_key(|(n, _, _, _)| *n);
+    out
+}
+
+fn read_labeled_temp_and_crit(
+    channels: &[(u32, PathBuf, String, Option<f64>)],
+    wanted: &[&str],
+    min_c: f64,
+    max_c: f64,
+) -> Option<(f64, Option<f64>)> {
+    for w in wanted {
+        let wl = w.to_ascii_lowercase();
+        for (_, p, lbl, crit) in channels {
+            if lbl.to_ascii_lowercase() == wl {
+                if let Some(c) = safe_read_float(p, min_c, max_c) {
+                    return Some((c, *crit));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_prefixed_max_temp_and_crit(
+    channels: &[(u32, PathBuf, String, Option<f64>)],
+    prefixes: &[&str],
+    min_c: f64,
+    max_c: f64,
+) -> Option<(f64, Option<f64>)> {
+    for pref in prefixes {
+        let pl = pref.to_ascii_lowercase();
+        let mut best: Option<(f64, Option<f64>)> = None;
+        for (_, p, lbl, crit) in channels {
+            if lbl.to_ascii_lowercase().starts_with(&pl) {
+                if let Some(c) = safe_read_float(p, min_c, max_c) {
+                    if best.is_none_or(|(b, _)| c > b) {
+                        best = Some((c, *crit));
+                    }
+                }
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    None
+}
+
+fn read_first_temp_and_crit(
+    channels: &[(u32, PathBuf, String, Option<f64>)],
+    min_c: f64,
+    max_c: f64,
+) -> Option<(f64, Option<f64>)> {
+    for (_, p, _, crit) in channels {
+        if let Some(c) = safe_read_float(p, min_c, max_c) {
+            return Some((c, *crit));
+        }
+    }
+    None
+}
+
+fn is_safe_board_temp_label(label: &str) -> bool {
+    let low = label.trim().to_ascii_lowercase();
+    if low.is_empty() || low.starts_with("auxtin") || low.starts_with("pch_") {
+        return false;
+    }
+    matches!(
+        low.as_str(),
+        "systin"
+            | "motherboard"
+            | "mb"
+            | "system"
+            | "chipset"
+            | "vrm"
+            | "vrm mos"
+            | "mos"
+            | "water"
+            | "water_in"
+            | "water_out"
+            | "coolant"
+            | "liquid"
+            | "t_sensor"
+            | "t_sensor 1"
+            | "ambient"
+            | "chassis"
+            | "sodimm"
+            | "dimm"
+    )
+}
+
+fn thermal_zone_cpu_temp(sysfs: &Path) -> Option<(f64, String)> {
+    let sys_root = if sysfs.file_name().and_then(|s| s.to_str()) == Some("hwmon")
+        && sysfs
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            == Some("class")
+    {
+        sysfs.parent()?.parent()?
+    } else {
+        return None;
+    };
+    let thermal_dir = sys_root.join("class/thermal");
+    let Ok(rd) = fs::read_dir(&thermal_dir) else {
+        return None;
+    };
+    let mut zones: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("thermal_zone"))
+        })
+        .collect();
+    zones.sort();
+
+    let mut pkg: Option<(f64, String)> = None;
+    let mut cpu_zone: Option<(f64, String)> = None;
+    let mut acpi: Option<(f64, String)> = None;
+    for z in zones {
+        let ztype = read_text(&z.join("type"));
+        let zlow = ztype.to_ascii_lowercase();
+        let Some(c) = safe_read_float(&z.join("temp"), 1.0, 125.0) else {
+            continue;
+        };
+        if zlow == "x86_pkg_temp" {
+            if pkg.as_ref().is_none_or(|(p, _)| c > *p) {
+                pkg = Some((c, "CPU Package".to_string()));
+            }
+        } else if zlow.contains("cpu")
+            || zlow.contains("tcpu")
+            || zlow.contains("soc_thermal")
+            || zlow.contains("k10temp")
+            || zlow.contains("coretemp")
+        {
+            if cpu_zone.is_none() {
+                cpu_zone = Some((c, format!("CPU ({ztype})")));
+            }
+        } else if zlow == "acpitz" && acpi.is_none() {
+            acpi = Some((c, "CPU (ACPI)".to_string()));
+        }
+    }
+    pkg.or(cpu_zone).or(acpi)
 }
 
 fn safe_read_int(path: &Path, min_val: i64, max_val: i64) -> Option<i64> {
@@ -238,63 +445,177 @@ impl Hardware {
         let mut controls = Vec::new();
         let mut temperatures = Vec::new();
         let mut cpu_c: Option<f64> = None;
+        let mut cpu_name: Option<String> = None;
+        let mut cpu_crit: Option<f64> = None;
         let mut gpu_hot = false;
 
-        let Ok(read_dir) = fs::read_dir(&self.sysfs) else {
-            return Snapshot {
-                chips,
-                fans,
-                controls,
-                temperatures,
-                cpu_c: None,
-                unsafe_state: true,
-                reason: "CPU温度を取得できません".into(),
-            };
-        };
+        let mut resolved_hwmons: Vec<(String, PathBuf)> = Vec::new();
+        if let Ok(read_dir) = fs::read_dir(&self.sysfs) {
+            let mut entries: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
+            entries.sort();
 
-        let mut entries: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
-        entries.sort();
-
-        for entry in entries {
-            let Some(name_str) = entry.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if !is_hwmon_name(name_str) {
-                continue;
+            for entry in entries {
+                let Some(name_str) = entry.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !is_hwmon_name(name_str) {
+                    continue;
+                }
+                let Ok(resolved) = fs::canonicalize(&entry) else {
+                    continue;
+                };
+                let Ok(chip_name_raw) = fs::read_to_string(resolved.join("name")) else {
+                    continue;
+                };
+                let chip_name = chip_name_raw.trim().to_string();
+                if !chip_name.is_empty() {
+                    resolved_hwmons.push((chip_name, resolved));
+                }
             }
-            let Ok(resolved) = fs::canonicalize(&entry) else {
-                continue;
-            };
-            let Ok(chip_name_raw) = fs::read_to_string(resolved.join("name")) else {
-                continue;
-            };
-            let chip_name = chip_name_raw.trim().to_string();
+        }
 
+        // Pass 1: CPU temperature (AMD -> Intel -> SoC -> Board/EC -> thermal_zone)
+        for (chip_name, resolved) in &resolved_hwmons {
             if chip_name == "k10temp" {
-                if let Some(t) = safe_read_float(&resolved.join("temp1_input"), 0.0, 125.0) {
-                    if cpu_c.is_none() {
+                let chans = temp_channels(resolved);
+                if let Some((t, crit)) = read_labeled_temp_and_crit(&chans, &["Tctl", "Tdie", "Tccd1"], 0.0, 125.0)
+                    .or_else(|| read_first_temp_and_crit(&chans, 0.0, 125.0))
+                {
+                    cpu_c = Some(t);
+                    cpu_name = Some("CPU Tctl".into());
+                    cpu_crit = crit;
+                    break;
+                }
+            }
+        }
+        if cpu_c.is_none() {
+            for (chip_name, resolved) in &resolved_hwmons {
+                if matches!(
+                    chip_name.as_str(),
+                    "zenpower" | "zenpower3" | "zenpower5" | "k8temp" | "fam15h_power"
+                ) {
+                    let chans = temp_channels(resolved);
+                    if let Some((t, crit)) = read_labeled_temp_and_crit(&chans, &["Tdie", "Tctl", "Tccd1"], 0.0, 125.0)
+                        .or_else(|| read_first_temp_and_crit(&chans, 0.0, 125.0))
+                    {
                         cpu_c = Some(t);
+                        cpu_name = Some(format!("CPU ({chip_name})"));
+                        cpu_crit = crit;
+                        break;
                     }
+                }
+            }
+        }
+        if cpu_c.is_none() {
+            let mut best_pkg: Option<(f64, Option<f64>)> = None;
+            let mut best_core: Option<(f64, Option<f64>)> = None;
+            let mut first_val: Option<(f64, Option<f64>)> = None;
+            for (chip_name, resolved) in &resolved_hwmons {
+                if chip_name == "coretemp" {
+                    let chans = temp_channels(resolved);
+                    if let Some((t, crit)) = read_prefixed_max_temp_and_crit(&chans, &["package id"], 0.0, 125.0) {
+                        if best_pkg.is_none_or(|(b, _)| t > b) {
+                            best_pkg = Some((t, crit));
+                        }
+                    }
+                    if let Some((t, crit)) = read_prefixed_max_temp_and_crit(&chans, &["core "], 0.0, 125.0) {
+                        if best_core.is_none_or(|(b, _)| t > b) {
+                            best_core = Some((t, crit));
+                        }
+                    }
+                    if first_val.is_none() {
+                        first_val = read_first_temp_and_crit(&chans, 0.0, 125.0);
+                    }
+                }
+            }
+            if let Some((t, crit)) = best_pkg.or(best_core).or(first_val) {
+                cpu_c = Some(t);
+                cpu_name = Some("CPU Package".into());
+                cpu_crit = crit;
+            }
+        }
+        if cpu_c.is_none() {
+            for (chip_name, resolved) in &resolved_hwmons {
+                if is_dedicated_cpu_driver(chip_name) {
+                    let chans = temp_channels(resolved);
+                    if let Some((t, crit)) = read_first_temp_and_crit(&chans, 0.0, 125.0) {
+                        cpu_c = Some(t);
+                        cpu_name = Some(format!("CPU ({chip_name})"));
+                        cpu_crit = crit;
+                        break;
+                    }
+                }
+            }
+        }
+        if cpu_c.is_none() {
+            const CPU_LABELS: &[&str] = &[
+                "cpu package",
+                "cpu",
+                "cpu temp",
+                "cpu temperature",
+                "cputin",
+                "peci agent 0",
+                "peci agent 1",
+                "tctl",
+                "tdie",
+                "package id 0",
+                "tc0p",
+                "tc0d",
+                "tc0e",
+                "tc0f",
+            ];
+            for (chip_name, resolved) in &resolved_hwmons {
+                if is_gpu_driver(chip_name) || chip_name == "nvme" {
+                    continue;
+                }
+                let chans = temp_channels(resolved);
+                if let Some((t, crit)) = read_labeled_temp_and_crit(&chans, CPU_LABELS, 1.0, 125.0) {
+                    cpu_c = Some(t);
+                    cpu_name = Some(format!("CPU ({chip_name})"));
+                    cpu_crit = crit;
+                    break;
+                }
+            }
+        }
+        if cpu_c.is_none() {
+            if let Some((t, name)) = thermal_zone_cpu_temp(&self.sysfs) {
+                cpu_c = Some(t);
+                cpu_name = Some(name);
+            }
+        }
+
+        // Pass 2: GPU temps, NVMe temps, and generic fan/PWM controllers
+        let mut cpu_emitted = false;
+        for (chip_name, resolved) in &resolved_hwmons {
+            let parent_str = resolved
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let short_hash = sha256_short(&parent_str);
+            let dev_name = resolved
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown");
+
+            if chip_name == "k10temp" && !cpu_emitted {
+                if let Some(t) = cpu_c {
                     temperatures.push(TempInfo {
                         id: "cpu".into(),
-                        name: "CPU Tctl".into(),
+                        name: cpu_name.clone().unwrap_or_else(|| "CPU Tctl".into()),
                         c: t,
                     });
+                    cpu_emitted = true;
                 }
             } else if chip_name == "amdgpu" {
-                let edge_val = safe_read_float(&resolved.join("temp1_input"), 0.0, 150.0);
-                let junction_val = safe_read_float(&resolved.join("temp2_input"), 0.0, 150.0);
-                let parent_str = resolved
-                    .parent()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let short_hash = sha256_short(&parent_str);
-                let dev_name = resolved
-                    .parent()
-                    .and_then(|p| p.parent())
-                    .and_then(|p| p.file_name())
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("unknown");
+                let chans = temp_channels(resolved);
+                let edge_val = read_labeled_temp_and_crit(&chans, &["edge"], 0.0, 150.0)
+                    .map(|(v, _)| v)
+                    .or_else(|| safe_read_float(&resolved.join("temp1_input"), 0.0, 150.0));
+                let junction_val = read_labeled_temp_and_crit(&chans, &["junction", "hotspot"], 0.0, 150.0)
+                    .map(|(v, _)| v)
+                    .or_else(|| safe_read_float(&resolved.join("temp2_input"), 0.0, 150.0));
 
                 if let Some(v) = edge_val {
                     temperatures.push(TempInfo {
@@ -316,65 +637,159 @@ impl Hardware {
                         gpu_hot = true;
                     }
                 }
+            } else if matches!(chip_name.as_str(), "radeon" | "nouveau" | "i915" | "xe") {
+                let chans = temp_channels(resolved);
+                if let Some((v, _)) = read_labeled_temp_and_crit(&chans, &["edge", "pkg", "gpu", "gt", "core"], 0.0, 150.0)
+                    .or_else(|| read_first_temp_and_crit(&chans, 0.0, 150.0))
+                {
+                    temperatures.push(TempInfo {
+                        id: format!("gpu-{short_hash}-edge"),
+                        name: format!("GPU {dev_name} ({chip_name})"),
+                        c: v,
+                    });
+                    if v >= 85.0 {
+                        gpu_hot = true;
+                    }
+                }
+            } else if chip_name == "nvme" {
+                if let Some(v) = safe_read_float(&resolved.join("temp1_input"), 1.0, 125.0) {
+                    let nvme_dev = resolved
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(dev_name);
+                    temperatures.push(TempInfo {
+                        id: format!("nvme-{short_hash}-temp1"),
+                        name: format!("NVMe {nvme_dev}"),
+                        c: v,
+                    });
+                }
             }
 
-            if is_board_name(&chip_name) {
-                if self.sysfs == Path::new("/sys/class/hwmon")
-                    && !resolved.starts_with("/sys/devices/platform")
-                {
+            if is_gpu_driver(chip_name) {
+                continue;
+            }
+            if self.sysfs == Path::new("/sys/class/hwmon") && !resolved.starts_with("/sys/devices/") {
+                continue;
+            }
+
+            let chip_id = format!("{chip_name}-{short_hash}");
+            let mut fan_nums: Vec<u32> = Vec::new();
+            let mut pwm_nums: Vec<u32> = Vec::new();
+            if let Ok(rd) = fs::read_dir(resolved) {
+                for e in rd.flatten() {
+                    let Some(fname) = e.file_name().to_str().map(String::from) else {
+                        continue;
+                    };
+                    if let Some(rest) = fname.strip_prefix("fan").and_then(|s| s.strip_suffix("_input")) {
+                        if let Ok(n) = rest.parse::<u32>() {
+                            fan_nums.push(n);
+                        }
+                    } else if let Some(rest) = fname.strip_prefix("pwm") {
+                        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                            if let Ok(n) = rest.parse::<u32>() {
+                                pwm_nums.push(n);
+                            }
+                        }
+                    }
+                }
+            }
+            fan_nums.sort_unstable();
+            fan_nums.dedup();
+            pwm_nums.sort_unstable();
+            pwm_nums.dedup();
+
+            let mut chip_controls = Vec::new();
+            for n in pwm_nums {
+                let pwm_path = resolved.join(format!("pwm{n}"));
+                let enable_path = resolved.join(format!("pwm{n}_enable"));
+                if !enable_path.exists() || !is_owner_writable(&pwm_path) || !is_owner_writable(&enable_path) {
                     continue;
                 }
-                let parent_str = resolved
-                    .parent()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let chip_id = format!("{chip_name}-{}", sha256_short(&parent_str));
+                let duty = safe_read_int(&pwm_path, 0, 255);
+                let mode = safe_read_int(&enable_path, 0, 99);
+                let percent = duty.map(|d| ((d as f64 / 255.0 * 1000.0).round()) / 10.0);
+                let lbl = read_text(&resolved.join(format!("pwm{n}_label")));
+                let cname = if lbl.is_empty() {
+                    format!("制御出力 pwm{n}")
+                } else {
+                    format!("制御出力 pwm{n} ({lbl})")
+                };
+                chip_controls.push(ControlInfo {
+                    id: format!("{chip_id}-pwm{n}"),
+                    chip: chip_id.clone(),
+                    channel: n,
+                    name: cname,
+                    duty,
+                    percent,
+                    mode,
+                    mode_name: mode_name_for_chip(chip_name, mode),
+                    min_percent: None,
+                });
+            }
+
+            let has_chip_controls = !chip_controls.is_empty();
+            if has_chip_controls {
                 chips.push(ChipInfo {
                     id: chip_id.clone(),
                     name: chip_name.clone(),
                     device: resolved.to_string_lossy().into_owned(),
                 });
+                controls.extend(chip_controls);
+            }
 
-                for n in 1u32..=7 {
-                    let fan_input = resolved.join(format!("fan{n}_input"));
-                    if fan_input.exists() {
-                        let rpm = safe_read_int(&fan_input, 0, 100_000);
-                        fans.push(FanInfo {
-                            id: format!("{chip_id}-fan{n}"),
-                            chip: chip_id.clone(),
-                            channel: n,
-                            name: format!("回転数入力 fan{n}"),
-                            rpm,
-                        });
+            for n in &fan_nums {
+                let fan_input = resolved.join(format!("fan{n}_input"));
+                let rpm = safe_read_int(&fan_input, 0, 100_000);
+                let lbl = read_text(&resolved.join(format!("fan{n}_label")));
+                let fname = if lbl.is_empty() {
+                    format!("回転数入力 fan{n}")
+                } else {
+                    format!("回転数入力 fan{n} ({lbl})")
+                };
+                fans.push(FanInfo {
+                    id: format!("{chip_id}-fan{n}"),
+                    chip: chip_id.clone(),
+                    channel: *n,
+                    name: fname,
+                    rpm,
+                });
+            }
+
+            if has_chip_controls || !fan_nums.is_empty() {
+                for (n, p, lbl, _) in temp_channels(resolved) {
+                    if !is_safe_board_temp_label(&lbl) {
+                        continue;
                     }
-                }
-
-                for n in 1u32..=7 {
-                    let pwm_path = resolved.join(format!("pwm{n}"));
-                    let enable_path = resolved.join(format!("pwm{n}_enable"));
-                    if pwm_path.exists() && enable_path.exists() {
-                        let duty = safe_read_int(&pwm_path, 0, 255);
-                        let mode = safe_read_int(&enable_path, 0, 5);
-                        let percent = duty.map(|d| ((d as f64 / 255.0 * 1000.0).round()) / 10.0);
-                        controls.push(ControlInfo {
-                            id: format!("{chip_id}-pwm{n}"),
-                            chip: chip_id.clone(),
-                            channel: n,
-                            name: format!("制御出力 pwm{n}"),
-                            duty,
-                            percent,
-                            mode,
-                            mode_name: mode_name(mode).into(),
-                            min_percent: None,
+                    if let Some(v) = safe_read_float(&p, 5.0, 105.0) {
+                        temperatures.push(TempInfo {
+                            id: format!("{chip_id}-temp{n}"),
+                            name: format!("{chip_name} {lbl}"),
+                            c: v,
                         });
                     }
                 }
             }
         }
 
+        if !cpu_emitted {
+            if let Some(t) = cpu_c {
+                temperatures.push(TempInfo {
+                    id: "cpu".into(),
+                    name: cpu_name.unwrap_or_else(|| "CPU".into()),
+                    c: t,
+                });
+            }
+        }
+
+        let cpu_limit = cpu_crit
+            .filter(|&c| (85.0..=115.0).contains(&c))
+            .map(|c| (c - 10.0).clamp(80.0, 95.0))
+            .unwrap_or(80.0);
+
         let (unsafe_state, reason) = match cpu_c {
             None => (true, "CPU温度を取得できません".into()),
-            Some(c) if c >= 80.0 => (true, "CPUが80°C以上です".into()),
+            Some(c) if c >= cpu_limit => (true, format!("CPUが{cpu_limit:.0}°C以上です")),
             _ if gpu_hot => (true, "GPUが高温です".into()),
             _ => (false, String::new()),
         };
@@ -418,7 +833,7 @@ impl Hardware {
         let enable_path = resolved.join(format!("pwm{}_enable", control.channel));
         let duty = safe_read_int(&pwm_path, 0, 255)
             .ok_or_else(|| FanError(format!("Cannot read duty for {id}")))?;
-        let mode = safe_read_int(&enable_path, 0, 5)
+        let mode = safe_read_int(&enable_path, 0, 99)
             .ok_or_else(|| FanError(format!("Cannot read mode for {id}")))?;
 
         Ok(SavedControl {
@@ -432,8 +847,8 @@ impl Hardware {
         if !(0..=255).contains(&duty) {
             return Err(FanError("Duty out of range 0..255".into()));
         }
-        if !(0..=5).contains(&mode) {
-            return Err(FanError("Mode out of range 0..5".into()));
+        if !(0..=99).contains(&mode) {
+            return Err(FanError("Mode out of range 0..99".into()));
         }
 
         let snap = self.snapshot();
@@ -460,7 +875,7 @@ impl Hardware {
 
         let res = (|| -> std::io::Result<()> {
             if mode == 1 {
-                let current_mode = safe_read_int(&enable_path, 0, 5).ok_or_else(|| {
+                let current_mode = safe_read_int(&enable_path, 0, 99).ok_or_else(|| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "Unable to read current fan mode",
@@ -470,7 +885,7 @@ impl Hardware {
                     fs::write(&pwm_path, duty.to_string())?;
                 } else {
                     fs::write(&enable_path, "1")?;
-                    fs::write(&pwm_path, "255")?;
+                    let _ = fs::write(&pwm_path, "255");
                     fs::write(&pwm_path, duty.to_string())?;
                 }
             } else if mode >= 2 {
@@ -611,7 +1026,7 @@ impl Controller {
             let mode = match eobj.get("mode") {
                 Some(v) if !v.is_boolean() => v
                     .as_i64()
-                    .filter(|m| (0..=5).contains(m))
+                    .filter(|m| (0..=99).contains(m))
                     .ok_or_else(|| FanError("Invalid journal entry mode".into()))?,
                 _ => return Err(FanError("Invalid journal entry mode".into())),
             };

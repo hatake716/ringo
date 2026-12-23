@@ -257,7 +257,47 @@ pub const COMMON_TIMEZONES_EN: &[(&str, &str)] = &[
     ("Australia/Sydney", "Sydney (AEST/AEDT)"),
 ];
 
-#[derive(Debug, Clone)]
+pub const MIB: u64 = 1024 * 1024;
+pub const GIB: u64 = 1024 * 1024 * 1024;
+/// Minimum root partition size for Ringo OS (standard closure is ~10 GiB unpacked).
+pub const MIN_ROOT_BYTES: u64 = 16 * GIB;
+/// Size of a newly created EFI System Partition when none exists on a GPT disk.
+pub const NEW_ESP_BYTES: u64 = 512 * MIB;
+/// Size of a newly created BIOS Boot Partition (`bios_grub`) for Legacy BIOS on GPT.
+pub const BIOS_GRUB_BYTES: u64 = MIB;
+
+pub fn human_bytes(bytes: u64) -> String {
+    let gib = bytes as f64 / (GIB as f64);
+    if gib >= 1024.0 {
+        format!("{:.2} TiB", gib / 1024.0)
+    } else if gib >= 1.0 {
+        format!("{:.1} GiB", gib)
+    } else {
+        let mib = bytes as f64 / (MIB as f64);
+        format!("{:.0} MiB", mib)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartitionTable {
+    Gpt,
+    Mbr,
+    None,
+    Other,
+}
+
+impl PartitionTable {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gpt => "GPT",
+            Self::Mbr => "MBR",
+            Self::None => "Empty",
+            Self::Other => "Other",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskInfo {
     pub path: String,
     pub size_bytes: u64,
@@ -268,12 +308,7 @@ pub struct DiskInfo {
 
 impl DiskInfo {
     pub fn size_human(&self) -> String {
-        let gib = self.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-        if gib >= 1024.0 {
-            format!("{:.2} TiB", gib / 1024.0)
-        } else {
-            format!("{:.1} GiB", gib)
-        }
+        human_bytes(self.size_bytes)
     }
 
     pub fn display_label(&self) -> String {
@@ -291,6 +326,268 @@ impl DiskInfo {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionInfo {
+    pub path: String,
+    pub disk_path: String,
+    pub number: u32,
+    pub start_bytes: u64,
+    pub end_bytes: u64,
+    pub size_bytes: u64,
+    pub fstype: String,
+    pub label: String,
+    pub partlabel: String,
+    pub parttype: String,
+    pub mountpoint: String,
+    pub is_esp: bool,
+    pub is_bios_grub: bool,
+    pub is_msft_reserved: bool,
+    pub is_extended: bool,
+    pub is_logical: bool,
+    pub is_recovery: bool,
+}
+
+impl PartitionInfo {
+    pub fn size_human(&self) -> String {
+        human_bytes(self.size_bytes)
+    }
+
+    pub fn is_system_reserved(&self) -> bool {
+        self.is_esp || self.is_bios_grub || self.is_msft_reserved || self.is_extended
+    }
+
+    pub fn is_empty_unformatted(&self) -> bool {
+        self.fstype.is_empty() && !self.is_system_reserved() && !self.is_recovery
+    }
+
+    pub fn is_ringo_root(&self) -> bool {
+        self.label.eq_ignore_ascii_case("RINGO_ROOT")
+            || self.partlabel.eq_ignore_ascii_case("RINGO_ROOT")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreeSpaceRegion {
+    pub disk_path: String,
+    pub start_bytes: u64,
+    pub end_bytes: u64,
+    pub size_bytes: u64,
+    pub inside_extended: bool,
+}
+
+impl FreeSpaceRegion {
+    /// Returns 1 MiB-aligned inclusive byte bounds `[start, end]` strictly inside this gap.
+    /// Inside an MBR extended partition, reserves 1 MiB at the front for EBR alignment.
+    pub fn aligned_bounds(&self) -> Option<(u64, u64)> {
+        let raw_start = self
+            .start_bytes
+            .max(MIB)
+            .saturating_add(if self.inside_extended { MIB } else { 0 });
+        let aligned_start = ((raw_start + MIB - 1) / MIB) * MIB;
+        let exclusive_end = self.end_bytes.saturating_add(1);
+        let aligned_exclusive_end = (exclusive_end / MIB) * MIB;
+        if aligned_exclusive_end <= aligned_start {
+            return None;
+        }
+        let aligned_end = aligned_exclusive_end - 1;
+        if aligned_start < self.start_bytes || aligned_end > self.end_bytes {
+            return None;
+        }
+        Some((aligned_start, aligned_end))
+    }
+
+    pub fn usable_bytes(&self) -> u64 {
+        match self.aligned_bounds() {
+            Some((s, e)) => e.saturating_sub(s).saturating_add(1),
+            None => 0,
+        }
+    }
+
+    pub fn size_human(&self) -> String {
+        human_bytes(self.usable_bytes().max(self.size_bytes))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DiskLayout {
+    pub disk: DiskInfo,
+    pub table: PartitionTable,
+    pub whole_disk_fstype: String,
+    pub partitions: Vec<PartitionInfo>,
+    pub free_regions: Vec<FreeSpaceRegion>,
+    pub has_existing_data: bool,
+    pub mbr_primary_count: usize,
+    pub has_mbr_extended: bool,
+}
+
+impl DiskLayout {
+    pub fn can_create_partition_in(&self, region: &FreeSpaceRegion) -> bool {
+        match self.table {
+            PartitionTable::Gpt => self.partitions.len() < 126,
+            PartitionTable::Mbr => region.inside_extended || self.mbr_primary_count < 4,
+            PartitionTable::None | PartitionTable::Other => false,
+        }
+    }
+
+    pub fn largest_usable_free_bytes(&self) -> u64 {
+        self.free_regions
+            .iter()
+            .filter(|r| self.can_create_partition_in(r))
+            .map(|r| r.usable_bytes())
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn brief_status(&self, ja: bool) -> String {
+        if !self.has_existing_data {
+            return if ja {
+                "空きディスク（データなし）".to_string()
+            } else {
+                "Empty disk (no partitions/data)".to_string()
+            };
+        }
+        if self.partitions.is_empty() && !self.whole_disk_fstype.is_empty() {
+            return if ja {
+                format!("データあり (直接 {}) — 消去してインストール可能", self.whole_disk_fstype)
+            } else {
+                format!("Existing data (raw {}) — erase to install", self.whole_disk_fstype)
+            };
+        }
+        let free = self.largest_usable_free_bytes();
+        let unfmt_cnt = self
+            .partitions
+            .iter()
+            .filter(|p| p.is_empty_unformatted() && p.size_bytes >= MIN_ROOT_BYTES)
+            .count();
+        if ja {
+            let mut s = format!(
+                "既存データあり ({}, {} パーティション)",
+                self.table.label(),
+                self.partitions.len()
+            );
+            if free >= MIN_ROOT_BYTES {
+                s.push_str(&format!("・未割り当て {}", human_bytes(free)));
+            }
+            if unfmt_cnt > 0 {
+                s.push_str(&format!("・空きパーティション {unfmt_cnt} 個"));
+            }
+            s
+        } else {
+            let mut s = format!(
+                "Existing data ({}, {} partitions)",
+                self.table.label(),
+                self.partitions.len()
+            );
+            if free >= MIN_ROOT_BYTES {
+                s.push_str(&format!(", unallocated {}", human_bytes(free)));
+            }
+            if unfmt_cnt > 0 {
+                s.push_str(&format!(", {unfmt_cnt} empty partition(s)"));
+            }
+            s
+        }
+    }
+
+    pub fn detailed_overview(&self, ja: bool) -> String {
+        let mut lines = Vec::new();
+        if self.partitions.is_empty() && !self.whole_disk_fstype.is_empty() {
+            lines.push(format!(
+                "  • {} ({})",
+                self.disk.path, self.whole_disk_fstype
+            ));
+        } else {
+            for p in &self.partitions {
+                let kind = if p.is_esp {
+                    "EFI"
+                } else if p.is_msft_reserved {
+                    "MSR"
+                } else if p.is_bios_grub {
+                    "BIOS-Boot"
+                } else if p.is_extended {
+                    "Extended"
+                } else if p.is_recovery {
+                    "Recovery"
+                } else if p.fstype.is_empty() {
+                    if ja { "未フォーマット/空き" } else { "Unformatted/Empty" }
+                } else {
+                    p.fstype.as_str()
+                };
+                let label = if !p.label.is_empty() {
+                    format!(" \"{}\"", p.label)
+                } else if !p.partlabel.is_empty() {
+                    format!(" [{}]", p.partlabel)
+                } else {
+                    String::new()
+                };
+                lines.push(format!(
+                    "  • {}  {:>8}  {}{}",
+                    p.path,
+                    p.size_human(),
+                    kind,
+                    label
+                ));
+            }
+            for r in &self.free_regions {
+                if r.usable_bytes() >= 64 * MIB {
+                    lines.push(format!(
+                        "  • {}  {:>8}{}",
+                        if ja { "未割り当て領域" } else { "Unallocated space" },
+                        r.size_human(),
+                        if r.inside_extended {
+                            if ja { " (拡張パーティション内)" } else { " (inside extended)" }
+                        } else {
+                            ""
+                        }
+                    ));
+                }
+            }
+        }
+        lines.join("\n")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartitionTarget {
+    ExistingPartition(PartitionInfo),
+    UnallocatedSpace(FreeSpaceRegion),
+}
+
+impl PartitionTarget {
+    pub fn summary_label(&self, ja: bool) -> String {
+        match self {
+            Self::ExistingPartition(p) => {
+                if p.fstype.is_empty() {
+                    if ja {
+                        format!("{} ({} / 未フォーマット)", p.path, p.size_human())
+                    } else {
+                        format!("{} ({} / unformatted)", p.path, p.size_human())
+                    }
+                } else {
+                    format!("{} ({} / {})", p.path, p.size_human(), p.fstype)
+                }
+            }
+            Self::UnallocatedSpace(r) => {
+                if ja {
+                    format!("{} の未割り当て領域 ({})", r.disk_path, r.size_human())
+                } else {
+                    format!("Unallocated space on {} ({})", r.disk_path, r.size_human())
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallTargetMode {
+    EraseDisk,
+    FreePartition {
+        target: PartitionTarget,
+        shared_esp: Option<PartitionInfo>,
+        create_new_esp: bool,
+        create_bios_grub: bool,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct InstallAnswers {
     pub language: Language,
@@ -305,6 +602,7 @@ pub struct InstallAnswers {
     pub admin_password: String,
     pub sp_mode: SpModeChoice,
     pub target_disk: Option<DiskInfo>,
+    pub install_mode: InstallTargetMode,
     pub boot_mode: BootMode,
     /// If SP mode was selected while offline and user chose deferred SP apply.
     pub defer_sp_online_install: bool,
@@ -325,6 +623,7 @@ impl Default for InstallAnswers {
             admin_password: String::new(),
             sp_mode: SpModeChoice::None,
             target_disk: None,
+            install_mode: InstallTargetMode::EraseDisk,
             boot_mode: BootMode::Uefi,
             defer_sp_online_install: false,
         }
@@ -332,6 +631,20 @@ impl Default for InstallAnswers {
 }
 
 impl InstallAnswers {
+    pub fn is_dual_boot(&self) -> bool {
+        matches!(self.install_mode, InstallTargetMode::FreePartition { .. })
+    }
+
+    pub fn efi_mount_point(&self) -> Option<&'static str> {
+        match self.boot_mode {
+            BootMode::Bios => None,
+            BootMode::Uefi => Some(if self.is_dual_boot() {
+                "/boot/efi"
+            } else {
+                "/boot"
+            }),
+        }
+    }
     pub fn region(&self) -> &'static RegionSpec {
         find_region(&self.region_code)
     }
@@ -495,5 +808,32 @@ mod tests {
         assert_eq!(default_region_for_timezone("Europe/London", Language::Japanese), "GB");
         assert_eq!(default_region_for_timezone("UTC", Language::Japanese), "JP");
         assert_eq!(default_region_for_timezone("UTC", Language::English), "US");
+    }
+
+    #[test]
+    fn free_space_alignment_stays_strictly_inside_gap() {
+        let gap = FreeSpaceRegion {
+            disk_path: "/dev/nvme0n1".into(),
+            start_bytes: 268_972_457_984, // exact 256512 MiB
+            end_bytes: 512_110_173_695,   // unaligned end before backup GPT
+            size_bytes: 243_137_715_712,
+            inside_extended: false,
+        };
+        let (s, e) = gap.aligned_bounds().expect("valid aligned bounds");
+        assert!(s >= gap.start_bytes);
+        assert!(e <= gap.end_bytes);
+        assert_eq!(s % MIB, 0);
+        assert_eq!((e + 1) % MIB, 0);
+
+        let logical_gap = FreeSpaceRegion {
+            disk_path: "/dev/sda".into(),
+            start_bytes: 100 * MIB,
+            end_bytes: 20_100 * MIB - 1,
+            size_bytes: 20_000 * MIB,
+            inside_extended: true,
+        };
+        let (ls, le) = logical_gap.aligned_bounds().expect("logical gap bounds");
+        assert_eq!(ls, 101 * MIB);
+        assert_eq!(le, 20_100 * MIB - 1);
     }
 }

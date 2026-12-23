@@ -45,8 +45,10 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertEqual(cfg["xkbLayout"], "jp")
         self.assertEqual(cfg["consoleKeyMap"], "jp106")
         self.assertEqual(cfg["bootMode"], "uefi")
+        self.assertFalse(cfg["dualBoot"])
+        self.assertEqual(cfg["efiMountPoint"], "/boot")
 
-        # 2. Separate admin + English + US keyboard + BIOS GRUB
+        # 2. Separate admin + English + US keyboard + BIOS GRUB + Dual-Boot
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "ringo-install.json"
             p.write_text(
@@ -64,6 +66,7 @@ class RingoInstallerTests(unittest.TestCase):
                         "adminName": "sysadmin",
                         "bootMode": "bios",
                         "grubDevice": "/dev/vda",
+                        "dualBoot": True,
                     }
                 ),
                 encoding="utf-8",
@@ -93,6 +96,64 @@ class RingoInstallerTests(unittest.TestCase):
             self.assertEqual(cfg2["supportedLocales"], ["all"])
             self.assertEqual(cfg2["bootMode"], "bios")
             self.assertEqual(cfg2["grubDevice"], "/dev/vda")
+            self.assertTrue(cfg2["dualBoot"])
+            self.assertEqual(cfg2["efiMountPoint"], "/boot/efi")
+
+        # 3. Verify modules/boot.nix switches cleanly between single-OS systemd-boot and dual-boot GRUB+os-prober
+        expr_boot = f"""
+        let
+          f = builtins.getFlake "{REPO_ROOT}";
+          single = f.nixosConfigurations.ringo.config.boot.loader;
+          dualUefi = f.inputs.nixpkgs.lib.nixosSystem {{
+            specialArgs = {{
+              ringoInstall = (import {REPO_ROOT}/lib/install-config.nix {{
+                lib = f.inputs.nixpkgs.lib;
+                configPath = null;
+              }}) // {{
+                isInstalledHost = true;
+                bootMode = "uefi";
+                dualBoot = true;
+                efiMountPoint = "/boot/efi";
+                grubDevice = null;
+              }};
+            }};
+            modules = [
+              {{ nixpkgs.hostPlatform = "x86_64-linux"; nixpkgs.config.allowUnfree = true; nixpkgs.overlays = [ (import {REPO_ROOT}/pkgs/overlay.nix) ]; }}
+              {REPO_ROOT}/modules/ringo-profile.nix
+              {REPO_ROOT}/modules/boot.nix
+            ];
+          }};
+          db = dualUefi.config.boot.loader;
+        in {{
+          singleSystemd = single.systemd-boot.enable;
+          singleGrub = single.grub.enable;
+          singleTimeout = single.timeout;
+          dualSystemd = db.systemd-boot.enable;
+          dualGrub = db.grub.enable;
+          dualEfiSupport = db.grub.efiSupport;
+          dualOsProber = db.grub.useOSProber;
+          dualEfiMp = db.efi.efiSysMountPoint;
+          dualTimeout = db.timeout;
+          dualNtfs = dualUefi.config.boot.supportedFilesystems.ntfs or false;
+        }}
+        """
+        proc_boot = subprocess.run(
+            ["nix", "eval", "--impure", "--json", "--expr", expr_boot],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        b = json.loads(proc_boot.stdout)
+        self.assertTrue(b["singleSystemd"])
+        self.assertFalse(b["singleGrub"])
+        self.assertEqual(b["singleTimeout"], 1)
+        self.assertFalse(b["dualSystemd"])
+        self.assertTrue(b["dualGrub"])
+        self.assertTrue(b["dualEfiSupport"])
+        self.assertTrue(b["dualOsProber"])
+        self.assertEqual(b["dualEfiMp"], "/boot/efi")
+        self.assertEqual(b["dualTimeout"], 5)
+        self.assertTrue(b["dualNtfs"])
 
     def test_dry_run_generates_valid_nix_compatible_sp_overrides(self) -> None:
         # Build installer binary via Nix and exercise all 4 SP choices in --dry-run
@@ -105,7 +166,7 @@ class RingoInstallerTests(unittest.TestCase):
         bin_path = Path(build.stdout.strip()) / "bin" / "ringo-installer"
         self.assertTrue(bin_path.is_file())
 
-        # Test SP mode choices: 1=None, 2=Intel, 3=AMD, 4=NVIDIA
+        # Test SP mode choices: 1=None, 2=Intel, 3=AMD, 4=NVIDIA on empty disk #2 (/dev/sda)
         expected = {
             "1": (False, "auto"),
             "2": (True, "intel"),
@@ -113,7 +174,7 @@ class RingoInstallerTests(unittest.TestCase):
             "4": (True, "nvidia"),
         }
         for sp_num, (exp_enabled, exp_vendor) in expected.items():
-            stdin_seq = f"1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n{sp_num}\n1\n1\n\n"
+            stdin_seq = f"1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n{sp_num}\n2\n1\n\n"
             proc = subprocess.run(
                 [str(bin_path), "--dry-run"],
                 input=stdin_seq,
@@ -128,6 +189,48 @@ class RingoInstallerTests(unittest.TestCase):
             self.assertEqual(data["features"]["heavyFlatpakApps"], exp_enabled, f"SP={sp_num}")
             self.assertFalse(data["features"]["extraStorage"], f"SP={sp_num}")
             self.assertFalse(data["features"]["wifiDisabledDesktopNet"], f"SP={sp_num}")
+            inst_file = Path("/tmp/ringo-installer-dry-run/ringo-install.json")
+            inst = json.loads(inst_file.read_text(encoding="utf-8"))
+            self.assertFalse(inst["dualBoot"], f"SP={sp_num}")
+
+        # Test existing-data disk #1 (/dev/nvme0n1):
+        # (a) Choose 1 (Free partition / Dual-Boot) -> 1 (Unallocated space) -> 1 (Start)
+        stdin_dual_gap = "1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n1\n1\n1\n1\n1\n\n"
+        subprocess.run(
+            [str(bin_path), "--dry-run"],
+            input=stdin_dual_gap,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        inst_dual = json.loads(Path("/tmp/ringo-installer-dry-run/ringo-install.json").read_text(encoding="utf-8"))
+        self.assertTrue(inst_dual["dualBoot"])
+        if inst_dual["bootMode"] == "uefi":
+            self.assertEqual(inst_dual["efiMountPoint"], "/boot/efi")
+
+        # (b) Choose 1 (Free partition / Dual-Boot) -> 2 (Existing unformatted partition p4) -> 1 (Start)
+        stdin_dual_part = "1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n1\n1\n1\n2\n1\n\n"
+        subprocess.run(
+            [str(bin_path), "--dry-run"],
+            input=stdin_dual_part,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        inst_part = json.loads(Path("/tmp/ringo-installer-dry-run/ringo-install.json").read_text(encoding="utf-8"))
+        self.assertTrue(inst_part["dualBoot"])
+
+        # (c) Choose 2 (Erase entire disk) on existing-data disk #1 -> 1 (Start)
+        stdin_erase = "1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n1\n1\n2\n1\n\n"
+        subprocess.run(
+            [str(bin_path), "--dry-run"],
+            input=stdin_erase,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        inst_erase = json.loads(Path("/tmp/ringo-installer-dry-run/ringo-install.json").read_text(encoding="utf-8"))
+        self.assertFalse(inst_erase["dualBoot"])
 
     def test_iso_sanitized_flake_src_is_clean_and_self_contained(self) -> None:
         build = subprocess.run(

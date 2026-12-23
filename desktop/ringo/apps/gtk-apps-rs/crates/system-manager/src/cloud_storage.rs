@@ -33,6 +33,66 @@ pub struct DriveSample {
     pub status: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RcloneMount {
+    pub id: String,
+    pub mount: String,
+    pub remote: String,
+}
+
+fn configured_mount_remote() -> (String, String) {
+    if let Ok(raw) = fs::read_to_string("/etc/ringo/sp-mode-active.json") {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(gd) = val.get("settings").and_then(|s| s.get("googleDrive")) {
+                let mp = gd
+                    .get("mountPoint")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(MOUNT)
+                    .to_string();
+                let rm = gd
+                    .get("remoteName")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|r| if r.ends_with(':') { r.to_string() } else { format!("{r}:") })
+                    .unwrap_or_else(|| REMOTE.to_string());
+                return (mp, rm);
+            }
+        }
+    }
+    (MOUNT.to_string(), REMOTE.to_string())
+}
+
+pub fn detect_rclone_mount_from_text(
+    text: &str,
+    preferred_mount: &str,
+    preferred_remote: &str,
+) -> Option<RcloneMount> {
+    let mut fallback: Option<RcloneMount> = None;
+    for line in text.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let before: Vec<&str> = left.split_whitespace().collect();
+        let after: Vec<&str> = right.split_whitespace().collect();
+        if before.len() < 5 || after.len() < 2 || after[0] != "fuse.rclone" {
+            continue;
+        }
+        let found = RcloneMount {
+            id: before[0].to_string(),
+            mount: before[4].to_string(),
+            remote: after[1].to_string(),
+        };
+        if found.mount == preferred_mount && found.remote == preferred_remote {
+            return Some(found);
+        }
+        if fallback.is_none() {
+            fallback = Some(found);
+        }
+    }
+    fallback
+}
+
 pub fn mount_id_from_text(text: &str) -> Option<String> {
     for line in text.lines() {
         let Some((left, right)) = line.split_once(" - ") else {
@@ -52,6 +112,13 @@ pub fn mount_id_from_text(text: &str) -> Option<String> {
     None
 }
 
+pub fn detect_rclone_mount() -> Option<RcloneMount> {
+    let text = fs::read_to_string(MOUNTINFO).ok()?;
+    let (pref_mount, pref_remote) = configured_mount_remote();
+    detect_rclone_mount_from_text(&text, &pref_mount, &pref_remote)
+}
+
+#[allow(dead_code)]
 pub fn mount_id() -> Option<String> {
     let text = fs::read_to_string(MOUNTINFO).ok()?;
     mount_id_from_text(&text)
@@ -91,7 +158,7 @@ pub fn parse_about_output(stdout: &[u8]) -> Result<DriveValues, String> {
     })
 }
 
-pub fn query_about() -> Result<DriveValues, String> {
+pub fn query_about_remote(remote: &str) -> Result<DriveValues, String> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| glib::home_dir());
@@ -103,7 +170,7 @@ pub fn query_about() -> Result<DriveValues, String> {
             "--config",
             &conf_s,
             "about",
-            REMOTE,
+            remote,
             "--json",
             "--retries",
             "1",
@@ -134,6 +201,11 @@ pub fn query_about() -> Result<DriveValues, String> {
     parse_about_output(&out.stdout)
 }
 
+#[allow(dead_code)]
+pub fn query_about() -> Result<DriveValues, String> {
+    query_about_remote(REMOTE)
+}
+
 pub fn parse_stat_output(stdout: &[u8]) -> Option<DriveValues> {
     let text = String::from_utf8_lossy(stdout);
     let mut parts = text.split_whitespace();
@@ -157,10 +229,10 @@ pub fn parse_stat_output(stdout: &[u8]) -> Option<DriveValues> {
     })
 }
 
-pub fn mount_usage() -> Option<DriveValues> {
+pub fn mount_usage_at(mount: &str) -> Option<DriveValues> {
     let out = run_command_timeout(
         "stat",
-        &["--file-system", "--format=%S %b %a", "--", MOUNT],
+        &["--file-system", "--format=%S %b %a", "--", mount],
         None,
         None,
         Duration::from_secs(2),
@@ -171,6 +243,11 @@ pub fn mount_usage() -> Option<DriveValues> {
         return None;
     }
     parse_stat_output(&out.stdout)
+}
+
+#[allow(dead_code)]
+pub fn mount_usage() -> Option<DriveValues> {
+    mount_usage_at(MOUNT)
 }
 
 pub struct GoogleDriveStorage {
@@ -197,7 +274,21 @@ impl GoogleDriveStorage {
     }
 
     pub fn sample(&mut self) -> Option<DriveSample> {
-        self.sample_with(&mount_id, &query_about, &mount_usage)
+        let detected = detect_rclone_mount();
+        let mount_path = detected
+            .as_ref()
+            .map(|m| m.mount.clone())
+            .unwrap_or_else(|| MOUNT.to_string());
+        let remote_name = detected
+            .as_ref()
+            .map(|m| m.remote.clone())
+            .unwrap_or_else(|| REMOTE.to_string());
+        let get_m = || detect_rclone_mount().map(|m| format!("{}:{}:{}", m.id, m.mount, m.remote));
+        let get_a = || query_about_remote(&remote_name);
+        let get_c = || mount_usage_at(&mount_path);
+        let mut res = self.sample_with(&get_m, &get_a, &get_c)?;
+        res.mount = mount_path;
+        Some(res)
     }
 
     pub fn sample_with(

@@ -15,12 +15,14 @@ use std::process::{Command, ExitCode};
 use banner::{render_banner, supports_truecolor};
 use i18n::Text;
 use model::{
-    COMMON_TIMEZONES_EN, COMMON_TIMEZONES_JA, InstallAnswers, KeyboardLayout, Language, REGIONS,
+    BootMode, COMMON_TIMEZONES_EN, COMMON_TIMEZONES_JA, DiskLayout, InstallAnswers,
+    InstallTargetMode, KeyboardLayout, Language, PartitionTable, PartitionTarget, REGIONS,
     SpModeChoice, default_region_for_timezone, validate_admin_name, validate_username,
 };
 use system::{
     apply_console_keymap, check_internet, connect_wifi, detect_boot_mode, detect_gpu_hint,
-    discover_disks, execute_install, list_all_timezones, scan_wifi_ssids,
+    discover_all_esps, discover_disks, eligible_free_targets, execute_install,
+    inspect_disk_layout, list_all_timezones, scan_wifi_ssids,
 };
 use term::{PromptOutcome, Screen, terminal_width};
 
@@ -554,15 +556,14 @@ fn main() -> ExitCode {
                     }
                 }
 
-                let mut items: Vec<(String, String)> = disks
+                let layouts: Vec<DiskLayout> = disks
                     .iter()
-                    .map(|d| {
-                        let fw = match answers.boot_mode {
-                            model::BootMode::Uefi => "UEFI GPT (512 MiB ESP + ext4 /)",
-                            model::BootMode::Bios => "Legacy BIOS MBR (ext4 / + GRUB)",
-                        };
-                        (d.display_label(), fw.to_string())
-                    })
+                    .map(|d| inspect_disk_layout(d, cli.dry_run))
+                    .collect();
+
+                let mut items: Vec<(String, String)> = layouts
+                    .iter()
+                    .map(|l| (l.disk.display_label(), l.brief_status(t.ja())))
                     .collect();
                 items.push((
                     if t.ja() {
@@ -592,7 +593,23 @@ fn main() -> ExitCode {
                 ) {
                     PromptOutcome::Selected(idx) if idx < disks.len() => {
                         answers.target_disk = Some(disks[idx].clone());
-                        step = 9;
+                        let layout = &layouts[idx];
+                        if !layout.has_existing_data {
+                            answers.install_mode = InstallTargetMode::EraseDisk;
+                            step = 9;
+                        } else {
+                            match choose_install_mode_for_existing_disk(
+                                &screen,
+                                t,
+                                layout,
+                                &mut answers,
+                                cli.dry_run,
+                            ) {
+                                PromptOutcome::Selected(()) => step = 9,
+                                PromptOutcome::Back => {}
+                                PromptOutcome::Abort => return ExitCode::from(130),
+                            }
+                        }
                     }
                     PromptOutcome::Selected(_) => continue,
                     PromptOutcome::Back => step = 7,
@@ -613,6 +630,12 @@ fn main() -> ExitCode {
                         .to_string(),
                         if cli.dry_run {
                             "Dry-run mode: writes JSON configs to /tmp/ringo-installer-dry-run"
+                        } else if answers.is_dual_boot() {
+                            if t.ja() {
+                                "既存 OS・データを保持し、選択した空き領域へ Ringo OS をデュアルブート導入します"
+                            } else {
+                                "Preserve existing OS/data and install Ringo OS into the selected free partition for dual-boot"
+                            }
                         } else if t.ja() {
                             "対象ディスクを初期化して Ringo OS をインストールします"
                         } else {
@@ -669,17 +692,12 @@ fn main() -> ExitCode {
                     t.nav_hint(),
                 ) {
                     PromptOutcome::Selected(0) => {
-                        let disk_path = answers
-                            .target_disk
-                            .as_ref()
-                            .map(|d| d.path.as_str())
-                            .unwrap_or("");
                         if !cli.dry_run {
                             match screen.read_text(
                                 None,
                                 t.banner_subtitle(),
                                 t.step_confirm_title(),
-                                &t.confirm_warning(disk_path),
+                                &t.confirm_warning_for(&answers),
                                 "INSTALL",
                                 "",
                                 None,
@@ -1004,6 +1022,304 @@ fn resolve_sp_network(
     }
 }
 
+fn choose_install_mode_for_existing_disk(
+    screen: &Screen,
+    t: Text,
+    layout: &DiskLayout,
+    answers: &mut InstallAnswers,
+    dry_run: bool,
+) -> PromptOutcome<()> {
+    loop {
+        let (free_lbl, free_desc) = t.mode_free_partition_option();
+        let (erase_lbl, erase_desc) = t.mode_erase_disk_option(&layout.disk.path);
+        let items = vec![
+            (free_lbl.to_string(), free_desc.to_string()),
+            (erase_lbl, erase_desc),
+        ];
+        let default_idx = match answers.install_mode {
+            InstallTargetMode::FreePartition { .. } => 0,
+            InstallTargetMode::EraseDisk => 0,
+        };
+        match screen.select_menu(
+            Some((8, TOTAL_QA_STEPS)),
+            t.banner_subtitle(),
+            t.step_disk_mode_title(),
+            &t.step_disk_mode_desc(layout),
+            &items,
+            default_idx,
+            true,
+            t.nav_hint(),
+        ) {
+            PromptOutcome::Selected(0) => {
+                match choose_free_partition_target(screen, t, layout, answers, dry_run) {
+                    PromptOutcome::Selected(()) => return PromptOutcome::Selected(()),
+                    PromptOutcome::Back => continue,
+                    PromptOutcome::Abort => return PromptOutcome::Abort,
+                }
+            }
+            PromptOutcome::Selected(1) => {
+                answers.install_mode = InstallTargetMode::EraseDisk;
+                return PromptOutcome::Selected(());
+            }
+            PromptOutcome::Back => return PromptOutcome::Back,
+            PromptOutcome::Abort => return PromptOutcome::Abort,
+            _ => {}
+        }
+    }
+}
+
+fn choose_free_partition_target(
+    screen: &Screen,
+    t: Text,
+    layout: &DiskLayout,
+    answers: &mut InstallAnswers,
+    dry_run: bool,
+) -> PromptOutcome<()> {
+    let esps = if answers.boot_mode == BootMode::Uefi {
+        discover_all_esps(&layout.disk.path, dry_run)
+    } else {
+        Vec::new()
+    };
+    let has_esp = !esps.is_empty();
+    let candidates = eligible_free_targets(layout, answers.boot_mode, has_esp);
+
+    if candidates.is_empty() {
+        let items = vec![
+            (
+                if t.ja() {
+                    "インストール方式の選択へ戻る（ディスク消去など）"
+                } else {
+                    "Return to install mode selection (e.g. Erase disk)"
+                }
+                .to_string(),
+                String::new(),
+            ),
+        ];
+        return match screen.select_menu(
+            Some((8, TOTAL_QA_STEPS)),
+            t.banner_subtitle(),
+            t.step_partition_title(),
+            &t.no_free_targets_desc(answers.boot_mode, has_esp, layout),
+            &items,
+            0,
+            true,
+            t.nav_hint(),
+        ) {
+            PromptOutcome::Abort => PromptOutcome::Abort,
+            _ => PromptOutcome::Back,
+        };
+    }
+
+    let create_new_esp_if_gap = answers.boot_mode == BootMode::Uefi && !has_esp;
+    let create_bios_grub_if_gap = answers.boot_mode == BootMode::Bios
+        && layout.table == PartitionTable::Gpt
+        && !layout.partitions.iter().any(|p| p.is_bios_grub);
+
+    let esp_note = if answers.boot_mode == BootMode::Uefi {
+        if let Some(first_esp) = esps.first() {
+            if t.ja() {
+                format!(
+                    "\n検出された EFI パーティション: {} ({}) を /boot/efi として共有します（フォーマットしません）。",
+                    first_esp.path,
+                    first_esp.size_human()
+                )
+            } else {
+                format!(
+                    "\nDetected EFI System Partition: {} ({}) will be shared at /boot/efi (never formatted).",
+                    first_esp.path,
+                    first_esp.size_human()
+                )
+            }
+        } else if t.ja() {
+            "\n既存の EFI パーティションがないため、未割り当て領域の先頭に 512 MiB の EFI パーティションを自動作成します。"
+                .to_string()
+        } else {
+            "\nNo existing EFI partition found; a 512 MiB ESP will be created in the chosen unallocated space."
+                .to_string()
+        }
+    } else {
+        String::new()
+    };
+
+    let items: Vec<(String, String)> = candidates
+        .iter()
+        .map(|cand| match cand {
+            PartitionTarget::UnallocatedSpace(r) => {
+                let title = if t.ja() {
+                    format!(
+                        "未割り当て領域  {:>8}  [空き領域 — 推奨]",
+                        r.size_human()
+                    )
+                } else {
+                    format!(
+                        "Unallocated Space  {:>8}  [Free space — Recommended]",
+                        r.size_human()
+                    )
+                };
+                let mut desc = if t.ja() {
+                    "既存パーティションに触れず、空き領域に Ringo 用 ext4 パーティションを作成"
+                        .to_string()
+                } else {
+                    "Creates a new ext4 root partition in free space without touching existing partitions"
+                        .to_string()
+                };
+                if create_new_esp_if_gap {
+                    desc.push_str(if t.ja() {
+                        "（先頭に 512 MiB EFI を作成）"
+                    } else {
+                        " (+ 512 MiB EFI partition)"
+                    });
+                } else if create_bios_grub_if_gap {
+                    desc.push_str(if t.ja() {
+                        "（先頭に 1 MiB BIOS Boot を作成）"
+                    } else {
+                        " (+ 1 MiB BIOS Boot partition)"
+                    });
+                }
+                (title, desc)
+            }
+            PartitionTarget::ExistingPartition(p) => {
+                if p.is_empty_unformatted() {
+                    let title = if t.ja() {
+                        format!(
+                            "{}  {:>8}  [空き / 未フォーマット — 推奨]",
+                            p.path,
+                            p.size_human()
+                        )
+                    } else {
+                        format!(
+                            "{}  {:>8}  [Empty / Unformatted — Recommended]",
+                            p.path,
+                            p.size_human()
+                        )
+                    };
+                    let desc = if t.ja() {
+                        "このパーティションのみ ext4 で初期化（他のパーティション・既存 OS は保持）"
+                    } else {
+                        "Formats ONLY this partition as ext4 (all other partitions and OSes preserved)"
+                    };
+                    (title, desc.to_string())
+                } else if p.is_ringo_root() {
+                    let title = if t.ja() {
+                        format!(
+                            "{}  {:>8}  [既存の Ringo OS ({})]",
+                            p.path,
+                            p.size_human(),
+                            p.fstype
+                        )
+                    } else {
+                        format!(
+                            "{}  {:>8}  [Existing Ringo OS ({})]",
+                            p.path,
+                            p.size_human(),
+                            p.fstype
+                        )
+                    };
+                    let desc = if t.ja() {
+                        "既存の Ringo パーティションのみ初期化して再インストール（他の OS は保持）"
+                    } else {
+                        "Reinstalls Ringo in-place by formatting ONLY this partition (other OSes preserved)"
+                    };
+                    (title, desc.to_string())
+                } else {
+                    let lbl = if !p.label.is_empty() {
+                        format!(" \"{}\"", p.label)
+                    } else {
+                        String::new()
+                    };
+                    let title = format!(
+                        "{}  {:>8}  [{}{}]",
+                        p.path,
+                        p.size_human(),
+                        p.fstype,
+                        lbl
+                    );
+                    let desc = if t.ja() {
+                        "⚠ このパーティション内のデータのみ消去し ext4 で初期化（他のパーティションは保持）"
+                    } else {
+                        "⚠ Formats ONLY this partition as ext4 (other partitions and OSes preserved)"
+                    };
+                    (title, desc.to_string())
+                }
+            }
+        })
+        .collect();
+
+    loop {
+        match screen.select_menu(
+            Some((8, TOTAL_QA_STEPS)),
+            t.banner_subtitle(),
+            t.step_partition_title(),
+            &t.step_partition_desc(&layout.disk.path, &esp_note),
+            &items,
+            0,
+            true,
+            t.nav_hint(),
+        ) {
+            PromptOutcome::Selected(idx) => {
+                let chosen = candidates[idx].clone();
+                let is_gap = matches!(chosen, PartitionTarget::UnallocatedSpace(_));
+                let shared_esp = if answers.boot_mode == BootMode::Uefi && !esps.is_empty() {
+                    if esps.len() == 1 {
+                        Some(esps[0].clone())
+                    } else {
+                        let esp_items: Vec<(String, String)> = esps
+                            .iter()
+                            .map(|e| {
+                                let lbl = if !e.label.is_empty() {
+                                    format!(" \"{}\"", e.label)
+                                } else {
+                                    String::new()
+                                };
+                                let same = if e.disk_path == layout.disk.path {
+                                    if t.ja() { " [選択ディスク上 — 推奨]" } else { " [same disk — Recommended]" }
+                                } else {
+                                    ""
+                                };
+                                (
+                                    format!("{}  {:>8}  {}{}{}", e.path, e.size_human(), e.fstype, lbl, same),
+                                    if t.ja() {
+                                        "既存ファイルを保持したまま /boot/efi として共有"
+                                    } else {
+                                        "Mounted at /boot/efi without formatting"
+                                    }
+                                    .to_string(),
+                                )
+                            })
+                            .collect();
+                        match screen.select_menu(
+                            Some((8, TOTAL_QA_STEPS)),
+                            t.banner_subtitle(),
+                            t.step_esp_title(),
+                            t.step_esp_desc(),
+                            &esp_items,
+                            0,
+                            true,
+                            t.nav_hint(),
+                        ) {
+                            PromptOutcome::Selected(ei) => Some(esps[ei].clone()),
+                            PromptOutcome::Back => continue,
+                            PromptOutcome::Abort => return PromptOutcome::Abort,
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                answers.install_mode = InstallTargetMode::FreePartition {
+                    target: chosen,
+                    shared_esp,
+                    create_new_esp: is_gap && create_new_esp_if_gap,
+                    create_bios_grub: is_gap && create_bios_grub_if_gap,
+                };
+                return PromptOutcome::Selected(());
+            }
+            PromptOutcome::Back => return PromptOutcome::Back,
+            PromptOutcome::Abort => return PromptOutcome::Abort,
+        }
+    }
+}
+
 fn format_summary(a: &InstallAnswers, t: Text, dry_run: bool) -> String {
     let region = a.region();
     let region_name = if t.ja() { region.name_ja } else { region.name_en };
@@ -1021,6 +1337,60 @@ fn format_summary(a: &InstallAnswers, t: Text, dry_run: bool) -> String {
         .as_ref()
         .map(|d| d.display_label())
         .unwrap_or_else(|| "-".to_string());
+    let (mode_line, boot_line) = match &a.install_mode {
+        InstallTargetMode::EraseDisk => {
+            let m = if t.ja() {
+                "ディスク全消去（単独インストール）".to_string()
+            } else {
+                "Erase entire disk (Single OS)".to_string()
+            };
+            let b = match a.boot_mode {
+                BootMode::Uefi => "UEFI (systemd-boot, /boot)".to_string(),
+                BootMode::Bios => "Legacy BIOS (GRUB2)".to_string(),
+            };
+            (m, b)
+        }
+        InstallTargetMode::FreePartition {
+            target,
+            shared_esp,
+            create_new_esp,
+            ..
+        } => {
+            let tgt = target.summary_label(t.ja());
+            let m = if t.ja() {
+                format!("空きパーティション導入（デュアルブート）→ {tgt}")
+            } else {
+                format!("Free partition install (Dual-Boot) -> {tgt}")
+            };
+            let b = match a.boot_mode {
+                BootMode::Uefi => {
+                    if let Some(esp) = shared_esp {
+                        if t.ja() {
+                            format!("UEFI GRUB2 + os-prober（共有 ESP: {} → /boot/efi・非フォーマット）", esp.path)
+                        } else {
+                            format!("UEFI GRUB2 + os-prober (shared ESP: {} -> /boot/efi, preserved)", esp.path)
+                        }
+                    } else if *create_new_esp {
+                        if t.ja() {
+                            "UEFI GRUB2 + os-prober（空き領域に 512 MiB ESP を新規作成 → /boot/efi）".to_string()
+                        } else {
+                            "UEFI GRUB2 + os-prober (new 512 MiB ESP in free space -> /boot/efi)".to_string()
+                        }
+                    } else {
+                        "UEFI GRUB2 + os-prober (/boot/efi)".to_string()
+                    }
+                }
+                BootMode::Bios => {
+                    if t.ja() {
+                        "Legacy BIOS GRUB2 + os-prober（デュアルブート）".to_string()
+                    } else {
+                        "Legacy BIOS GRUB2 + os-prober (Dual-Boot)".to_string()
+                    }
+                }
+            };
+            (m, b)
+        }
+    };
     let sp_suffix = if a.defer_sp_online_install {
         if t.ja() {
             " [オフライン先行導入・起動後反映]"
@@ -1033,7 +1403,7 @@ fn format_summary(a: &InstallAnswers, t: Text, dry_run: bool) -> String {
 
     if t.ja() {
         format!(
-            "  言語           : {} ({})\n  キーボード配列 : {}\n  タイムゾーン   : {}\n  地域           : {} ({})\n  ユーザー名     : {}\n  管理者         : {}\n  パスワード     : 設定済み\n  SPモード       : {}{}\n  初期アプリ     : {}\n  インストール先 : {} [{}]{}",
+            "  言語           : {} ({})\n  キーボード配列 : {}\n  タイムゾーン   : {}\n  地域           : {} ({})\n  ユーザー名     : {}\n  管理者         : {}\n  パスワード     : 設定済み\n  SPモード       : {}{}\n  初期アプリ     : {}\n  対象ディスク   : {}\n  導入方式       : {}\n  ブート構成     : {}{}",
             match a.language { Language::Japanese => "日本語", Language::English => "English" },
             a.language.locale(),
             t.kb_label(a.keyboard),
@@ -1046,12 +1416,13 @@ fn format_summary(a: &InstallAnswers, t: Text, dry_run: bool) -> String {
             sp_suffix,
             t.initial_apps_summary(a.sp_mode),
             disk_line,
-            a.boot_mode.code().to_uppercase(),
+            mode_line,
+            boot_line,
             if dry_run { "\n  モード         : DRY-RUN (ディスク書き込みなし)" } else { "" },
         )
     } else {
         format!(
-            "  Language       : {} ({})\n  Keyboard       : {}\n  Timezone       : {}\n  Region         : {} ({})\n  Username       : {}\n  Administrator  : {}\n  Passwords      : Configured\n  SP Mode        : {}{}\n  Initial Apps   : {}\n  Target Disk    : {} [{}]{}",
+            "  Language       : {} ({})\n  Keyboard       : {}\n  Timezone       : {}\n  Region         : {} ({})\n  Username       : {}\n  Administrator  : {}\n  Passwords      : Configured\n  SP Mode        : {}{}\n  Initial Apps   : {}\n  Target Disk    : {}\n  Install Mode   : {}\n  Bootloader     : {}{}",
             match a.language { Language::Japanese => "Japanese", Language::English => "English" },
             a.language.locale(),
             t.kb_label(a.keyboard),
@@ -1064,7 +1435,8 @@ fn format_summary(a: &InstallAnswers, t: Text, dry_run: bool) -> String {
             sp_suffix,
             t.initial_apps_summary(a.sp_mode),
             disk_line,
-            a.boot_mode.code().to_uppercase(),
+            mode_line,
+            boot_line,
             if dry_run { "\n  Mode           : DRY-RUN (no disk changes)" } else { "" },
         )
     }
@@ -1094,6 +1466,13 @@ fn show_complete(
     } else {
         "Remove the USB installation media before rebooting.\nOn first boot with internet access, Flatpak apps matching your SP Mode selection will install automatically.\nYou can update the system or switch SP Mode anytime from System Settings -> Software Update / SP Mode.".to_string()
     };
+    if !dry_run && answers.is_dual_boot() {
+        desc.push_str(if t.ja() {
+            "\n\n※ デュアルブート構成: 起動時の GRUB メニュー（5 秒表示）から Ringo OS または既存の OS（Windows / 他の Linux 等）を選択できます。"
+        } else {
+            "\n\nNote (Dual-Boot): Use the GRUB boot menu (5-second timeout) at startup to choose between Ringo OS and your existing OS (Windows / other Linux)."
+        });
+    }
     if answers.defer_sp_online_install {
         desc.push_str(if t.ja() {
             "\n\n※ オフライン導入のため、起動後にネットワークへ接続してから次を実行すると SPモードの全パッケージが反映されます:\n  sudo nixos-rebuild switch --flake /etc/nixos#ringo-sp --no-update-lock-file"

@@ -17,6 +17,16 @@ use crate::fan_hw::hardware_snapshot;
 const UNIT_MARKER: &str = "# Fan Studio managed unit";
 const RUNTIME_UNIT_PATH: &str = "/run/systemd/system/fan-studio.service";
 const ETC_UNIT_PATH: &str = "/etc/systemd/system/fan-studio.service";
+const PROBE_HWMON_MODULES: &[&str] = &[
+    "nct6775",
+    "nct6683",
+    "it87",
+    "f71882fg",
+    "w83627ehf",
+    "w83627hf",
+    "asus-ec-sensors",
+    "dell-smm-hwmon",
+];
 
 fn env_or(key: &str, default: &str) -> String {
     env::var(key)
@@ -46,6 +56,24 @@ fn run_checked(prog: &str, args: &[&str]) {
             std::process::exit(1);
         }
     }
+}
+
+fn has_controllable_fans(snap: &Value) -> bool {
+    snap.get("controls")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+}
+
+fn try_modprobe(prog: &str, module: &str) -> bool {
+    let mut cmd = Command::new(prog);
+    cmd.arg(module)
+        .env_clear()
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (k, v) in clean_env() {
+        cmd.env(k, v);
+    }
+    cmd.status().is_ok_and(|s| s.success())
 }
 
 fn check_runtime_unit() -> (Option<String>, bool) {
@@ -156,15 +184,21 @@ fn main() -> ExitCode {
         }
     }
 
-    run_checked(&modprobe_path, &["nct6775"]);
+    let hwmon_path = Path::new("/sys/class/hwmon");
+    let mut snap = hardware_snapshot(hwmon_path);
+    if !has_controllable_fans(&snap) {
+        for module in PROBE_HWMON_MODULES {
+            if try_modprobe(&modprobe_path, module) {
+                snap = hardware_snapshot(hwmon_path);
+                if has_controllable_fans(&snap) {
+                    break;
+                }
+            }
+        }
+    }
 
-    let snap = hardware_snapshot(Path::new("/sys/class/hwmon"));
-    if snap
-        .get("chips")
-        .and_then(Value::as_array)
-        .is_none_or(|a| a.is_empty())
-    {
-        eprintln!("サポートされていないハードウェアまたはACPIドライバの問題です");
+    if !has_controllable_fans(&snap) {
+        eprintln!("制御可能な PWM ファンコントローラーが見つかりませんでした（ACPI/EC によりファームウェア制御のみ、または未対応のハードウェアです）");
         return ExitCode::from(1);
     }
 
@@ -208,6 +242,6 @@ fn main() -> ExitCode {
     }
 
     println!("Fan Studioは現在のブートセッションでのみ有効です。");
-    println!("永続的な有効化には、desktop/ringo/modules/fan-studio.nixをRingo設定に追加し、システムを再ビルドしてください。");
+    println!("永続的な有効化には、システム設定の「SPモード」からファン制御を有効化するか、desktop/ringo/modules/fan-studio.nixを設定してください。");
     ExitCode::SUCCESS
 }
