@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::ffi::CStr;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -836,7 +836,7 @@ fn parse_package_update_check_output(output: &str) -> Vec<String> {
 // ============================================================================
 
 struct PtyPair {
-    master: File,
+    master: Option<File>,
     slave_fd: RawFd,
 }
 
@@ -880,17 +880,18 @@ impl PtyPair {
             };
             let _ = libc::ioctl(master_fd, libc::TIOCSWINSZ, &ws);
 
-            // Disable slave echo so stdin/control data is never mirrored accidentally.
+            // Disable slave echo and ONLCR so output is clean and stdin is never echoed.
             let mut termios: libc::termios = std::mem::zeroed();
             if libc::tcgetattr(slave_fd, &mut termios) == 0 {
                 termios.c_lflag &= !libc::ECHO;
+                termios.c_oflag &= !libc::ONLCR;
                 let _ = libc::tcsetattr(slave_fd, libc::TCSANOW, &termios);
             }
 
             let _ = CStr::from_ptr(name_buf.as_ptr());
 
             Ok(Self {
-                master: File::from_raw_fd(master_fd),
+                master: Some(File::from_raw_fd(master_fd)),
                 slave_fd,
             })
         }
@@ -898,11 +899,11 @@ impl PtyPair {
 
     fn dup_slave_stdio(&self) -> io::Result<(Stdio, Stdio)> {
         unsafe {
-            let out_fd = libc::dup(self.slave_fd);
+            let out_fd = libc::fcntl(self.slave_fd, libc::F_DUPFD_CLOEXEC, 0);
             if out_fd < 0 {
                 return Err(io::Error::last_os_error());
             }
-            let err_fd = libc::dup(self.slave_fd);
+            let err_fd = libc::fcntl(self.slave_fd, libc::F_DUPFD_CLOEXEC, 0);
             if err_fd < 0 {
                 let err = io::Error::last_os_error();
                 libc::close(out_fd);
@@ -919,7 +920,18 @@ impl PtyPair {
             }
             self.slave_fd = -1;
         }
-        self.master
+        self.master.take().expect("pty master already taken")
+    }
+}
+
+impl Drop for PtyPair {
+    fn drop(&mut self) {
+        if self.slave_fd >= 0 {
+            unsafe {
+                libc::close(self.slave_fd);
+            }
+            self.slave_fd = -1;
+        }
     }
 }
 
@@ -979,7 +991,10 @@ where
         .spawn()
         .map_err(|e| format!("{program} を起動できませんでした: {e}"))?;
 
-    // Must close parent's slave handle immediately so master read receives EOF/EIO on exit.
+    // CRITICAL: Drop `cmd` immediately so its owned stdout/stderr PTY slave FDs
+    // are closed in the parent process. Otherwise the PTY master never observes
+    // EOF/EIO after the child exits and `reader_handle.join()` deadlocks forever.
+    drop(cmd);
     let mut master = pty.close_slave();
 
     let pid = child.id() as i32;
@@ -997,25 +1012,58 @@ where
         }
     }
 
+    let child_exited = Arc::new(AtomicBool::new(false));
+    let reader_exited = Arc::clone(&child_exited);
     let reader_handle = std::thread::spawn(move || {
         let mut decoder = Utf8StreamDecoder::default();
         let mut collected = String::new();
         let mut buf = [0u8; 4096];
+        let master_fd = master.as_raw_fd();
+        let mut idle_polls_after_exit = 0u32;
+
         loop {
-            match master.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let slice = &buf[..n];
-                    on_chunk(slice);
-                    let decoded = decoder.push(slice);
-                    collected.push_str(&strip_ansi(&decoded));
+            let mut pfd = libc::pollfd {
+                fd: master_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
                 }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) if err.raw_os_error() == Some(libc::EIO) => {
-                    // Normal EOF condition on Linux PTY master when slave closes.
-                    break;
+                break;
+            }
+            if rc == 0 {
+                if reader_exited.load(Ordering::Acquire) {
+                    idle_polls_after_exit += 1;
+                    if idle_polls_after_exit >= 2 {
+                        break;
+                    }
                 }
-                Err(_) => break,
+                continue;
+            }
+
+            if (pfd.revents & libc::POLLIN) != 0 {
+                idle_polls_after_exit = 0;
+                match master.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let slice = &buf[..n];
+                        on_chunk(slice);
+                        let decoded = decoder.push(slice);
+                        collected.push_str(&strip_ansi(&decoded));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) if err.raw_os_error() == Some(libc::EIO) => {
+                        // Normal EOF condition on Linux PTY master when slave closes.
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            } else if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                break;
             }
         }
         let rem = decoder.flush();
@@ -1050,14 +1098,17 @@ where
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => {
+                child_exited.store(true, Ordering::Release);
                 if let Ok(mut slot) = active_pid.lock() {
                     *slot = None;
                 }
+                let _ = reader_handle.join();
                 return Err(format!("プロセス待機エラー: {e}"));
             }
         }
     };
 
+    child_exited.store(true, Ordering::Release);
     if let Ok(mut slot) = active_pid.lock() {
         *slot = None;
     }
@@ -1824,7 +1875,7 @@ struct UpdateUiState {
     runner_group: adw::PreferencesGroup,
     runner_title: gtk::Label,
     runner_badge: gtk::Label,
-    runner_spinner: gtk::Spinner,
+    runner_icon: gtk::Image,
     phase_label: gtk::Label,
     percent_label: gtk::Label,
     progress_bar: gtk::ProgressBar,
@@ -1870,8 +1921,8 @@ impl UpdateUiState {
         self.runner_title
             .set_label(&format!("{}を実行中…", target.title()));
         self.runner_badge.set_label("実行中");
-        self.runner_spinner.set_visible(true);
-        self.runner_spinner.start();
+        self.runner_icon
+            .set_icon_name(Some("emblem-synchronizing-symbolic"));
         self.phase_label.set_label("準備中…");
         self.percent_label.set_label("0%");
         self.progress_bar.set_fraction(0.0);
@@ -1937,11 +1988,10 @@ impl UpdateUiState {
                         ui.running.set(false);
                         *ui.active_job.borrow_mut() = None;
                         ui.set_buttons_sensitive(true);
-                        ui.runner_spinner.stop();
-                        ui.runner_spinner.set_visible(false);
                         ui.cancel_btn.set_visible(false);
 
                         if ok {
+                            ui.runner_icon.set_icon_name(Some("emblem-ok-symbolic"));
                             ui.runner_title.set_label(&format!("{} 完了", target.title()));
                             ui.runner_badge.set_label("完了");
                             ui.phase_label.set_label(&summary);
@@ -1950,6 +2000,7 @@ impl UpdateUiState {
                             ui.set_progress_style("is-success");
                             ui.refresh_summary();
                         } else {
+                            ui.runner_icon.set_icon_name(Some("dialog-error-symbolic"));
                             ui.runner_title.set_label(&format!("{} 失敗", target.title()));
                             ui.runner_badge.set_label("エラー");
                             ui.phase_label.set_label(&summary);
@@ -2226,9 +2277,9 @@ pub fn build_software_update_page() -> gtk::Box {
     let header_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     header_row.set_valign(gtk::Align::Center);
 
-    let runner_spinner = gtk::Spinner::new();
-    runner_spinner.set_size_request(16, 16);
-    header_row.append(&runner_spinner);
+    let runner_icon = gtk::Image::from_icon_name("emblem-synchronizing-symbolic");
+    runner_icon.set_pixel_size(16);
+    header_row.append(&runner_icon);
 
     let runner_title = gtk::Label::new(Some("待機中"));
     runner_title.add_css_class("software-update-runner-title");
@@ -2290,7 +2341,7 @@ pub fn build_software_update_page() -> gtk::Box {
         runner_group,
         runner_title,
         runner_badge,
-        runner_spinner,
+        runner_icon,
         phase_label,
         percent_label,
         progress_bar,
@@ -2472,5 +2523,69 @@ bar-app: 0.5.0 -> 0.6.0 (update)
             titles,
             vec!["Flatpak", "nixpkgs", "Ringo独自パッケージ", "一括アップデート"]
         );
+    }
+
+    #[test]
+    fn pty_command_exits_cleanly_without_deadlock() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active_pid = Arc::new(Mutex::new(None));
+        let chunks = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let chunks_cb = Arc::clone(&chunks);
+        let started = Instant::now();
+
+        let out = run_command_in_pty(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                "printf 'hello stdout\\n'; printf 'hello stderr\\n' >&2".to_string(),
+            ],
+            None,
+            None,
+            &cancel,
+            &active_pid,
+            move |bytes| {
+                if let Ok(mut buf) = chunks_cb.lock() {
+                    buf.extend_from_slice(bytes);
+                }
+            },
+        )
+        .expect("pty command should succeed");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "pty command took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(out.exit_code, 0);
+        assert!(out.plain_output.contains("hello stdout"));
+        assert!(out.plain_output.contains("hello stderr"));
+        let streamed = String::from_utf8_lossy(&chunks.lock().unwrap()).into_owned();
+        assert!(streamed.contains("hello stdout"));
+        assert!(streamed.contains("hello stderr"));
+    }
+
+    #[test]
+    fn pty_command_with_stdin_payload_and_nonzero_exit() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active_pid = Arc::new(Mutex::new(None));
+        let started = Instant::now();
+
+        let out = run_command_in_pty(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                "IFS= read -r line; printf 'got=%s\\n' \"$line\"; exit 7".to_string(),
+            ],
+            None,
+            Some("secret-token"),
+            &cancel,
+            &active_pid,
+            |_| {},
+        )
+        .expect("pty command with stdin should return exit code");
+
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(out.exit_code, 7);
+        assert!(out.plain_output.contains("got=secret-token"));
     }
 }
