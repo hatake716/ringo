@@ -405,6 +405,9 @@ pub fn toggle_wifi() {
     let next = !cur_enabled;
     if let Some(rt) = runtime() {
         rt.spawn(async move {
+            if next {
+                let _ = Command::new("rfkill").args(["unblock", "wifi"]).status();
+            }
             if let Some(conn) = system_connection().await {
                 if let Ok(proxy) = zbus::Proxy::new(
                     &conn,
@@ -891,21 +894,22 @@ async fn probe_wifi(conn: &zbus::Connection) -> WifiState {
         return state;
     };
 
-    if let Ok(hw) = nm_props
+    let hw_enabled = nm_props
         .call::<_, _, OwnedValue>(
             "Get",
             &("org.freedesktop.NetworkManager", "WirelessHardwareEnabled"),
         )
         .await
-    {
-        state.available = bool::try_from(&hw).unwrap_or(false);
-    }
-    if let Ok(en) = nm_props
+        .ok()
+        .and_then(|v| bool::try_from(&v).ok())
+        .unwrap_or(true);
+    let sw_enabled = nm_props
         .call::<_, _, OwnedValue>("Get", &("org.freedesktop.NetworkManager", "WirelessEnabled"))
         .await
-    {
-        state.enabled = bool::try_from(&en).unwrap_or(false);
-    }
+        .ok()
+        .and_then(|v| bool::try_from(&v).ok())
+        .unwrap_or(false);
+    state.enabled = hw_enabled && sw_enabled;
 
     let Ok(nm) = zbus::Proxy::new(
         conn,

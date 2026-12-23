@@ -1,7 +1,7 @@
 # modules/network.nix — ネットワーク: NetworkManager・DNS・TCP 調整・ファイアウォール・
 # SSH・Tailscale。
 
-{ config, lib, ringoInstall, ... }:
+{ config, lib, pkgs, ringoInstall, ... }:
 
 let
   sp = config.ringo.spMode;
@@ -29,6 +29,9 @@ in
   {
     networking.hostName = ringoInstall.hostName;
     networking.networkmanager.enable = true;
+    # ノート PC の Intel / Realtek / MediaTek Wi-Fi で省電力バグによるスキャン失敗や切断を防ぐ。
+    networking.networkmanager.wifi.powersave = lib.mkDefault false;
+    environment.systemPackages = lib.optionals (!deskNet) [ pkgs.iw ];
 
     systemd.services.NetworkManager-wait-online.enable = false;
     systemd.services.ModemManager.enable = false;

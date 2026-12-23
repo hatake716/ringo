@@ -13,13 +13,6 @@
     "hash": "sha256-M6K/KW0mgPO3Z1yXV1xEikciZNdEFr/WfLUXUBJ/SSw=",
     "policy": "frozen"
   },
-  "art": {
-    "owner": "Inled-Pulsar-OS",
-    "repo": "pulsar-art",
-    "rev": "e6ff045183c565ed4393f4c5b4f7f45f01c2d786",
-    "hash": "sha256-tsdCTmj/4cGXzbe3BrMXALrlKdB1BhcYK2LWz9TeMwg=",
-    "policy": "frozen"
-  },
   "sound": {
     "owner": "Inled-Pulsar-OS",
     "repo": "pulsar-pear-sound-theme",

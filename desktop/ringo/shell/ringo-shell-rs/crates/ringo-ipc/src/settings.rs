@@ -438,6 +438,52 @@ pub fn parse_css_rgb(spec: &str) -> Option<[u8; 3]> {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TouchpadSettings {
+    pub natural_scroll: bool,
+    pub speed: f64,
+    pub tap_to_click: bool,
+    pub tap_and_drag: bool,
+    pub click_method: String,
+    pub two_finger_scrolling_enabled: bool,
+    pub disable_while_typing: bool,
+    pub send_events: String,
+}
+
+impl Default for TouchpadSettings {
+    fn default() -> Self {
+        Self {
+            natural_scroll: true,
+            speed: 0.0,
+            tap_to_click: true,
+            tap_and_drag: true,
+            click_method: "fingers".to_string(),
+            two_finger_scrolling_enabled: true,
+            disable_while_typing: true,
+            send_events: "enabled".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MouseSettings {
+    pub natural_scroll: bool,
+    pub speed: f64,
+    pub left_handed: bool,
+    pub middle_click_emulation: bool,
+}
+
+impl Default for MouseSettings {
+    fn default() -> Self {
+        Self {
+            natural_scroll: false,
+            speed: 0.0,
+            left_handed: false,
+            middle_click_emulation: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RingoSettingsSnapshot {
     pub appearance: AppearanceMode,
     pub appearance_auto: bool,
@@ -472,6 +518,8 @@ pub struct RingoSettingsSnapshot {
     pub accent_choice: String,
     pub manual_palette: String,
     pub matugen: MatugenSurfaceTokens,
+    pub touchpad: TouchpadSettings,
+    pub mouse: MouseSettings,
 }
 
 impl Default for RingoSettingsSnapshot {
@@ -510,6 +558,8 @@ impl Default for RingoSettingsSnapshot {
             accent_choice: "blue".to_string(),
             manual_palette: String::new(),
             matugen: MatugenSurfaceTokens::default(),
+            touchpad: TouchpadSettings::default(),
+            mouse: MouseSettings::default(),
         }
     }
 }
@@ -635,18 +685,8 @@ fn apply_dock_magnification_from_dconf(
     }
 }
 
-/// Parses `dconf dump <root>` INI output into a flat `section/key -> raw_value` map.
-fn dconf_dump_map(root: &str) -> HashMap<String, String> {
+fn parse_dconf_dump(text: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    let Ok(out) = Command::new("dconf").args(["dump", root]).output() else {
-        return map;
-    };
-    if !out.status.success() {
-        return map;
-    }
-    let Ok(text) = String::from_utf8(out.stdout) else {
-        return map;
-    };
     let mut section = String::new();
     for line in text.lines() {
         let trimmed = line.trim();
@@ -667,6 +707,20 @@ fn dconf_dump_map(root: &str) -> HashMap<String, String> {
         }
     }
     map
+}
+
+/// Parses `dconf dump <root>` INI output into a flat `section/key -> raw_value` map.
+fn dconf_dump_map(root: &str) -> HashMap<String, String> {
+    let Ok(out) = Command::new("dconf").args(["dump", root]).output() else {
+        return HashMap::new();
+    };
+    if !out.status.success() {
+        return HashMap::new();
+    }
+    let Ok(text) = String::from_utf8(out.stdout) else {
+        return HashMap::new();
+    };
+    parse_dconf_dump(&text)
 }
 
 fn unquote_gvariant_str(raw: &str) -> String {
@@ -739,6 +793,54 @@ fn parse_xkb_source(raw: &str) -> Option<(&'static str, &'static str)> {
     None
 }
 
+fn apply_peripheral_settings(gnome: &HashMap<String, String>, snap: &mut RingoSettingsSnapshot) {
+    if let Some(b) = parse_bool_opt(gnome, "desktop/peripherals/touchpad/natural-scroll") {
+        snap.touchpad.natural_scroll = b;
+    }
+    if let Some(v) = parse_f64_opt(gnome, "desktop/peripherals/touchpad/speed") {
+        snap.touchpad.speed = v.clamp(-1.0, 1.0);
+    }
+    if let Some(b) = parse_bool_opt(gnome, "desktop/peripherals/touchpad/tap-to-click") {
+        snap.touchpad.tap_to_click = b;
+    }
+    if let Some(b) = parse_bool_opt(gnome, "desktop/peripherals/touchpad/tap-and-drag") {
+        snap.touchpad.tap_and_drag = b;
+    }
+    if let Some(v) = gnome.get("desktop/peripherals/touchpad/click-method") {
+        let s = unquote_gvariant_str(v);
+        if !s.is_empty() {
+            snap.touchpad.click_method = s;
+        }
+    }
+    if let Some(b) =
+        parse_bool_opt(gnome, "desktop/peripherals/touchpad/two-finger-scrolling-enabled")
+    {
+        snap.touchpad.two_finger_scrolling_enabled = b;
+    }
+    if let Some(b) = parse_bool_opt(gnome, "desktop/peripherals/touchpad/disable-while-typing") {
+        snap.touchpad.disable_while_typing = b;
+    }
+    if let Some(v) = gnome.get("desktop/peripherals/touchpad/send-events") {
+        let s = unquote_gvariant_str(v);
+        if !s.is_empty() {
+            snap.touchpad.send_events = s;
+        }
+    }
+
+    if let Some(b) = parse_bool_opt(gnome, "desktop/peripherals/mouse/natural-scroll") {
+        snap.mouse.natural_scroll = b;
+    }
+    if let Some(v) = parse_f64_opt(gnome, "desktop/peripherals/mouse/speed") {
+        snap.mouse.speed = v.clamp(-1.0, 1.0);
+    }
+    if let Some(b) = parse_bool_opt(gnome, "desktop/peripherals/mouse/left-handed") {
+        snap.mouse.left_handed = b;
+    }
+    if let Some(b) = parse_bool_opt(gnome, "desktop/peripherals/mouse/middle-click-emulation") {
+        snap.mouse.middle_click_emulation = b;
+    }
+}
+
 /// Loads the current Ringo configuration snapshot from `dconf` and `~/.local/state/ringo-appearance-apply/`.
 pub fn read_ringo_settings() -> RingoSettingsSnapshot {
     let mut snap = RingoSettingsSnapshot::default();
@@ -789,6 +891,9 @@ pub fn read_ringo_settings() -> RingoSettingsSnapshot {
             snap.xkb_model = model.to_string();
         }
     }
+
+    // Touchpad & Mouse libinput settings (`org.gnome.desktop.peripherals.{touchpad,mouse}`).
+    apply_peripheral_settings(&gnome, &mut snap);
 
     if let Some(b) = parse_bool_opt(&ringo, "desktop/appearance-auto") {
         snap.appearance_auto = b;
@@ -1302,5 +1407,49 @@ mod tests {
         assert_eq!(parse_xkb_source("@a(ss) []"), None);
         assert_eq!(parse_xkb_source("[('xkb', 'de')]"), None);
         assert_eq!(parse_xkb_source(""), None);
+    }
+
+    #[test]
+    fn parses_touchpad_and_mouse_peripheral_settings() {
+        let gnome = parse_dconf_dump(
+            "[desktop/peripherals/touchpad]\n\
+             natural-scroll=false\n\
+             speed=0.35\n\
+             tap-to-click=false\n\
+             tap-and-drag=false\n\
+             click-method='areas'\n\
+             two-finger-scrolling-enabled=false\n\
+             disable-while-typing=false\n\
+             send-events='disabled-on-external-mouse'\n\
+             \n\
+             [desktop/peripherals/mouse]\n\
+             natural-scroll=true\n\
+             speed=-0.25\n\
+             left-handed=true\n\
+             middle-click-emulation=true\n",
+        );
+        let mut snap = RingoSettingsSnapshot::default();
+        apply_peripheral_settings(&gnome, &mut snap);
+        assert!(!snap.touchpad.natural_scroll);
+        assert!((snap.touchpad.speed - 0.35).abs() < 1e-6);
+        assert!(!snap.touchpad.tap_to_click);
+        assert!(!snap.touchpad.tap_and_drag);
+        assert_eq!(snap.touchpad.click_method, "areas");
+        assert!(!snap.touchpad.two_finger_scrolling_enabled);
+        assert!(!snap.touchpad.disable_while_typing);
+        assert_eq!(snap.touchpad.send_events, "disabled-on-external-mouse");
+
+        assert!(snap.mouse.natural_scroll);
+        assert!((snap.mouse.speed - (-0.25)).abs() < 1e-6);
+        assert!(snap.mouse.left_handed);
+        assert!(snap.mouse.middle_click_emulation);
+
+        // Verify defaults when keys are omitted (matches gsettings-desktop-schemas).
+        let mut def = RingoSettingsSnapshot::default();
+        apply_peripheral_settings(&HashMap::new(), &mut def);
+        assert!(def.touchpad.natural_scroll);
+        assert!(def.touchpad.tap_to_click);
+        assert!(def.touchpad.two_finger_scrolling_enabled);
+        assert!(!def.mouse.natural_scroll);
     }
 }

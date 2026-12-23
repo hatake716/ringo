@@ -50,11 +50,10 @@ let
 
   defaultFavoriteAppsOverride = ''
     [org.gnome.shell]
-    favorite-apps=[ 'org.nixos.GoogleCalendar.desktop', 'org.ringo.TextEditor.desktop', 'org.ringo.FilesRs.desktop' ]
+    favorite-apps=[ 'org.nixos.Spotlight.desktop', 'org.ringo.Terminal.desktop', 'org.nixos.SystemSettings.desktop', 'io.github.hatake716.SystemManager.desktop', 'org.ringo.FilesRs.desktop' ]
   '';
 
-  nixos-background-light = pkgs.nixos-artwork.wallpapers.simple-blue;
-  nixos-background-dark = pkgs.nixos-artwork.wallpapers.simple-dark-gray;
+  defaultWallpaperUri = "file:///run/current-system/sw/share/backgrounds/ringo-wallpapers/lofi-boy-landscape-3840x2160-15195.jpg";
 
   gsettingsOverridePackages = [
     pkgs.gsettings-desktop-schemas
@@ -64,11 +63,11 @@ let
 
   gsettingsOverridesText = ''
     [org.gnome.desktop.background]
-    picture-uri='file://${nixos-background-light.gnomeFilePath}'
-    picture-uri-dark='file://${nixos-background-dark.gnomeFilePath}'
+    picture-uri='${defaultWallpaperUri}'
+    picture-uri-dark='${defaultWallpaperUri}'
 
     [org.gnome.desktop.screensaver]
-    picture-uri='file://${nixos-background-dark.gnomeFilePath}'
+    picture-uri='${defaultWallpaperUri}'
 
     ${cfg.favoriteAppsOverride}
 

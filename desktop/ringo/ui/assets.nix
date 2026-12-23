@@ -14,7 +14,6 @@ let
     };
   gtk = fetchFrozen "gtk";
   icons = fetchFrozen "icons";
-  art = fetchFrozen "art";
   sound = fetchFrozen "sound";
 in {
   themes = pkgs.runCommand "ringo-base-themes" {
@@ -152,23 +151,7 @@ MaxSize=512
 THEME
     gtk-update-icon-cache --force --ignore-theme-index "$norm"
 
-    bg="$out/share/backgrounds"
-    props="$out/share/gnome-background-properties"
-    mkdir -p "$bg/Ringo" "$props" "$out/share/sounds/ringo"
-    cp ${gtk}/wallpaper/MacTahoe-day.jpeg "$bg/Ringo/Ringo-day.jpeg"
-    cp ${gtk}/wallpaper/MacTahoe-night.jpeg "$bg/Ringo/Ringo-night.jpeg"
-    sed -e 's|@BACKGROUNDDIR@|'"$bg"'|g' \
-        -e 's|MacTahoe/MacTahoe-|Ringo/Ringo-|g' \
-        -e 's|<name>MacTahoe</name>|<name>Ringo</name>|g' \
-        ${gtk}/wallpaper/MacTahoe.xml > "$props/ringo.xml"
-    cp ${art}/pulsar-os-tahoe.png "$bg/ringo-tahoe.png"
-    cat > "$props/ringo-tahoe.xml" <<XML
-<?xml version="1.0"?>
-<!DOCTYPE wallpapers SYSTEM "gnome-wp-list.dtd">
-<wallpapers><wallpaper deleted="false"><name>Ringo Tahoe</name>
-<filename>$bg/ringo-tahoe.png</filename><options>zoom</options>
-</wallpaper></wallpapers>
-XML
+    mkdir -p "$out/share/sounds/ringo"
     cp -r ${sound}/theme/bigsur/. "$out/share/sounds/ringo/"
     if [ -f "$out/share/sounds/ringo/index.theme" ]; then
       sed -i 's/^Name=.*/Name=Ringo/' "$out/share/sounds/ringo/index.theme"

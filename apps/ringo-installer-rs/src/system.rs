@@ -391,6 +391,39 @@ fn hash_password(password: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Copies live-session NetworkManager profiles (e.g. Wi-Fi connected during install)
+/// into `/mnt/etc/NetworkManager/system-connections` with strict `0600` permissions.
+fn copy_live_nm_connections() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let src_dir = Path::new("/etc/NetworkManager/system-connections");
+    let Ok(entries) = fs::read_dir(src_dir) else {
+        return;
+    };
+    let dst_dir = Path::new("/mnt/etc/NetworkManager/system-connections");
+    let mut created_dir = false;
+    for entry in entries.flatten() {
+        let src_path = entry.path();
+        if !src_path.is_file() {
+            continue;
+        }
+        let Some(name) = src_path.file_name() else {
+            continue;
+        };
+        if !created_dir {
+            if fs::create_dir_all(dst_dir).is_err() {
+                return;
+            }
+            let _ = fs::set_permissions(dst_dir, fs::Permissions::from_mode(0o755));
+            created_dir = true;
+        }
+        let dst_path = dst_dir.join(name);
+        if fs::copy(&src_path, &dst_path).is_ok() {
+            let _ = fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
 fn set_target_password(user: &str, password: &str) -> Result<(), String> {
     let hash = hash_password(password)?;
     let mut child = Command::new("nixos-enter")
@@ -624,7 +657,8 @@ pub fn execute_install(
     }
 
     // Step 6: Set user and administrator passwords securely into target /etc/shadow
-    on_progress(6, total_steps, "Setting account passwords ...");
+    on_progress(6, total_steps, "Setting account passwords & network profiles ...");
+    copy_live_nm_connections();
     if answers.user_is_admin {
         set_target_password(&answers.user_name, &answers.admin_password)?;
     } else {

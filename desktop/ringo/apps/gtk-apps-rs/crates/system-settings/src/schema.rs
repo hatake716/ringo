@@ -502,7 +502,7 @@ pub const PANELS: &[PanelDef] = &[
         content: PanelContent::Groups(&[
             GroupDef {
                 title: "ポインタ",
-                description: Some("GNOME 互換キーです（Ringo シェルでは libinput の既定動作で動作します）"),
+                description: Some("Ringo コンポジタ (libinput) へ即時反映されます"),
                 rows: &[
                     RowDef::Range {
                         schema: "org.gnome.desktop.peripherals.mouse",
@@ -545,7 +545,7 @@ pub const PANELS: &[PanelDef] = &[
                         schema: "org.gnome.desktop.peripherals.mouse",
                         key: "middle-click-emulation",
                         title: "左右同時押しで中クリック",
-                        subtitle: Some("Ringo シェルでは未適用の互換キー"),
+                        subtitle: None,
                     },
                 ],
             },
@@ -576,7 +576,7 @@ pub const PANELS: &[PanelDef] = &[
         content: PanelContent::Groups(&[
             GroupDef {
                 title: "ポイントとクリック",
-                description: Some("GNOME 互換キーです（Ringo シェルでは libinput の既定動作で動作します）"),
+                description: Some("Ringo コンポジタ (libinput) へ即時反映されます"),
                 rows: &[
                     RowDef::Range {
                         schema: "org.gnome.desktop.peripherals.touchpad",

@@ -246,13 +246,17 @@ pub fn map_wallpaper(val: &str) -> Option<String> {
     if !uri.starts_with("file:///run/current-system/sw/share/backgrounds/") {
         return None;
     }
-    for (old, new) in [
-        ("pulsar-os-tahoe.png", "ringo-tahoe.png"),
-        ("MacTahoe/MacTahoe-day.jpeg", "Ringo/Ringo-day.jpeg"),
-        ("MacTahoe/MacTahoe-night.jpeg", "Ringo/Ringo-night.jpeg"),
+    const RINGO_DEFAULT_WP: &str = "ringo-wallpapers/lofi-boy-landscape-3840x2160-15195.jpg";
+    for old in [
+        "pulsar-os-tahoe.png",
+        "ringo-tahoe.png",
+        "MacTahoe/MacTahoe-day.jpeg",
+        "MacTahoe/MacTahoe-night.jpeg",
+        "Ringo/Ringo-day.jpeg",
+        "Ringo/Ringo-night.jpeg",
     ] {
         if let Some(prefix) = uri.strip_suffix(old) {
-            return Some(format!("'{prefix}{new}'"));
+            return Some(format!("'{prefix}{RINGO_DEFAULT_WP}'"));
         }
     }
     None
@@ -595,7 +599,7 @@ blur=true\n",
         assert!(!payload["/org/gnome/desktop/background"].contains_key("picture-uri"));
         assert_eq!(
             payload["/org/gnome/desktop/background"]["picture-uri-dark"],
-            "'file:///run/current-system/sw/share/backgrounds/ringo-tahoe.png'"
+            "'file:///run/current-system/sw/share/backgrounds/ringo-wallpapers/lofi-boy-landscape-3840x2160-15195.jpg'"
         );
         assert!(
             payload["/org/gnome/shell"]["favorite-apps"].contains(RINGO_FILES_RS)

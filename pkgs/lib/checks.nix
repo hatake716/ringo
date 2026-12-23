@@ -102,7 +102,7 @@ in
       exit 1
     fi
 
-    # 3. tokens.json matches palette.js & frozen-assets.json has 4 frozen entries.
+    # 3. tokens.json matches palette.js & frozen-assets.json has 3 frozen entries.
     python3 - <<'PY'
     import json
     import re
@@ -135,7 +135,7 @@ in
     assert rgb_hex(tokens["colors"]["light"]["glassRgb"]) == tokens["colors"]["light"]["glassHex"]
 
     frozen = json.loads(Path("desktop/ringo/ui/frozen-assets.json").read_text())
-    assert sorted(frozen.keys()) == ["art", "gtk", "icons", "sound"], list(frozen.keys())
+    assert sorted(frozen.keys()) == ["gtk", "icons", "sound"], list(frozen.keys())
     for k, v in frozen.items():
         assert v.get("policy") == "frozen", f"{k} policy != frozen"
         assert v.get("owner") and v.get("repo") and v.get("rev") and v.get("hash"), f"{k} incomplete"

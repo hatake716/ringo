@@ -152,6 +152,7 @@ fn spawn_dconf_watcher() -> mpsc::Receiver<()> {
                     || line.starts_with("/org/gnome/desktop/background/")
                     || line.starts_with("/org/gnome/desktop/a11y/interface/")
                     || line.starts_with("/org/gnome/desktop/input-sources/")
+                    || line.starts_with("/org/gnome/desktop/peripherals/")
                     || line.starts_with("/org/gnome/shell/favorite-apps");
                 if relevant && tx.send(()).is_err() {
                     break;
@@ -1930,6 +1931,8 @@ fn main() {
                 || new_settings.tiling != old_settings.tiling
                 || new_settings.xkb_layout != old_settings.xkb_layout
                 || new_settings.xkb_model != old_settings.xkb_model
+                || new_settings.touchpad != old_settings.touchpad
+                || new_settings.mouse != old_settings.mouse
             {
                 ipc_watch.send(CompositorCommand::UpdateGlassConfig(GlassConfig {
                     enabled: !new_settings.high_contrast,

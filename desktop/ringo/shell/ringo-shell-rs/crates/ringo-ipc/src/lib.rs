@@ -24,7 +24,8 @@ pub use settings::{
     appearance_key, is_dynamic_accent_active, is_manual_active, is_multicolor_active,
     native_accent_hex, normalize_accent, parse_css_rgb, read_ringo_settings,
     refresh_accent_from_state_dir, resolve_accent_from_state, wallpaper_file_mtime_key,
-    LiquidGlassSettings, MatugenSurfaceTokens, RingoSettingsSnapshot, TilingSettings, VALID_ACCENTS,
+    LiquidGlassSettings, MatugenSurfaceTokens, MouseSettings, RingoSettingsSnapshot,
+    TilingSettings, TouchpadSettings, VALID_ACCENTS,
 };
 pub use sun::{is_light_now, local_minutes_to_unix, sun_times, SunTimes, TOKYO_LAT, TOKYO_LON};
 

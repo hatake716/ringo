@@ -161,22 +161,40 @@ impl ControlCenter {
         let conn_card = gtk::Box::new(gtk::Orientation::Vertical, 2);
         conn_card.add_css_class("ringo-cc-group");
 
-        // Wi-Fi row: left-click toggles Wi-Fi via NM D-Bus, right-click opens Network settings.
+        // Wi-Fi row: left-click toggles Wi-Fi via NM D-Bus, chevron or right-click opens Wi-Fi settings.
         let (wifi_btn, wifi_img, wifi_sub) = make_live_btn(
             "ringo-cc-group-row",
             "Wi-Fi",
             "確認中…",
             "network-wireless-signal-excellent-symbolic",
         );
+        wifi_btn.set_hexpand(true);
         wifi_btn.connect_clicked(|_| sysinfo::toggle_wifi());
         {
+            let win_w = window.clone();
             let rc = gtk::GestureClick::builder().button(3).build();
-            rc.connect_pressed(|_, _, _, _| {
-                sysinfo::spawn_detached_app("nixos-system-settings", &["--panel", "network"]);
+            rc.connect_pressed(move |_, _, _, _| {
+                win_w.set_visible(false);
+                sysinfo::spawn_detached_app("nixos-system-settings", &["--panel", "wifi"]);
             });
             wifi_btn.add_controller(rc);
         }
-        conn_card.append(&wifi_btn);
+        let wifi_row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        wifi_row.append(&wifi_btn);
+        let wifi_open_btn = gtk::Button::from_icon_name("go-next-symbolic");
+        wifi_open_btn.add_css_class("ringo-cc-group-row");
+        wifi_open_btn.set_has_frame(false);
+        wifi_open_btn.set_valign(gtk::Align::Center);
+        wifi_open_btn.set_tooltip_text(Some("Wi-Fi 設定を開く"));
+        {
+            let win_w = window.clone();
+            wifi_open_btn.connect_clicked(move |_| {
+                win_w.set_visible(false);
+                sysinfo::spawn_detached_app("nixos-system-settings", &["--panel", "wifi"]);
+            });
+        }
+        wifi_row.append(&wifi_open_btn);
+        conn_card.append(&wifi_row);
 
         // Bluetooth row: left-click toggles BlueZ power, right-click opens Bluetooth settings.
         let (bt_btn, bt_img, bt_sub) = make_live_btn(

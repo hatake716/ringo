@@ -230,6 +230,15 @@ pub fn run_udev(
     event_loop
         .handle()
         .insert_source(libinput_backend, |event, _, state| {
+            match &event {
+                smithay::backend::input::InputEvent::DeviceAdded { device } => {
+                    state.register_libinput_device(device.clone());
+                }
+                smithay::backend::input::InputEvent::DeviceRemoved { device } => {
+                    state.unregister_libinput_device(device);
+                }
+                _ => {}
+            }
             process_input_event(state, event);
         })
         .map_err(|e| format!("failed to register libinput source: {e}"))?;
@@ -304,6 +313,7 @@ pub fn run_udev(
                 if let Err(err) = libinput_for_session.resume() {
                     tracing::warn!("libinput resume failed: {err:?}");
                 }
+                state.reapply_libinput_settings();
                 let _ = session_tx.send(SessionEvent::ActivateSession);
                 state.needs_redraw = true;
                 tracing::info!("session resumed");

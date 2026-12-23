@@ -593,6 +593,8 @@ in
     ringo.spMode.features = lib.genAttrs featureNames (name:
       if builtins.hasAttr name overrideFeatures && builtins.isBool overrideFeatures.${name} then
         lib.mkOverride 900 overrideFeatures.${name}
+      else if name == "wifiDisabledDesktopNet" then
+        lib.mkDefault false
       else
         lib.mkDefault cfg.enable
     );

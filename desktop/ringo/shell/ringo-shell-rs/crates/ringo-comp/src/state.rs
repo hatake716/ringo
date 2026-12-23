@@ -260,6 +260,89 @@ pub fn effective_brightness(
         .clamp(MIN_BRIGHTNESS, 1.0)
 }
 
+/// Applies `org.gnome.desktop.peripherals.{touchpad,mouse}` settings directly onto a libinput
+/// device handle (both on hotplug `DeviceAdded` and live on dconf changes).
+pub fn apply_libinput_device_config(
+    dev: &mut smithay::reexports::input::Device,
+    touchpad: &ringo_ipc::TouchpadSettings,
+    mouse: &ringo_ipc::MouseSettings,
+) {
+    use smithay::reexports::input::{ClickMethod, DeviceCapability, ScrollMethod, SendEventsMode};
+
+    let is_touchpad = dev.config_tap_finger_count() > 0;
+    if is_touchpad {
+        if dev.config_scroll_has_natural_scroll() {
+            let _ = dev.config_scroll_set_natural_scroll_enabled(touchpad.natural_scroll);
+        }
+        let _ = dev.config_tap_set_enabled(touchpad.tap_to_click);
+        let _ = dev.config_tap_set_drag_enabled(touchpad.tap_and_drag);
+        if dev.config_accel_is_available() {
+            let _ = dev.config_accel_set_speed(touchpad.speed.clamp(-1.0, 1.0));
+        }
+        let avail_click = dev.config_click_methods();
+        let desired_click = match touchpad.click_method.as_str() {
+            "areas" => Some(ClickMethod::ButtonAreas),
+            "fingers" => Some(ClickMethod::Clickfinger),
+            _ => None,
+        };
+        if let Some(m) = desired_click {
+            if avail_click.contains(&m) {
+                let _ = dev.config_click_set_method(m);
+            }
+        }
+        let avail_scroll = dev.config_scroll_methods();
+        let desired_scroll = if touchpad.two_finger_scrolling_enabled {
+            ScrollMethod::TwoFinger
+        } else if avail_scroll.contains(&ScrollMethod::Edge) {
+            ScrollMethod::Edge
+        } else {
+            ScrollMethod::NoScroll
+        };
+        if avail_scroll.contains(&desired_scroll) {
+            let _ = dev.config_scroll_set_method(desired_scroll);
+        }
+        if dev.config_dwt_is_available() {
+            let _ = dev.config_dwt_set_enabled(touchpad.disable_while_typing);
+        }
+        let desired_send = match touchpad.send_events.as_str() {
+            "disabled" => SendEventsMode::DISABLED,
+            "disabled-on-external-mouse" => SendEventsMode::DISABLED_ON_EXTERNAL_MOUSE,
+            _ => SendEventsMode::ENABLED,
+        };
+        if dev.config_send_events_modes().contains(desired_send) {
+            let _ = dev.config_send_events_set_mode(desired_send);
+        }
+        tracing::info!(
+            device = dev.name(),
+            natural_scroll = touchpad.natural_scroll,
+            tap = touchpad.tap_to_click,
+            two_finger_scroll = touchpad.two_finger_scrolling_enabled,
+            speed = touchpad.speed,
+            "applied touchpad libinput config"
+        );
+    } else if dev.has_capability(DeviceCapability::Pointer) {
+        if dev.config_scroll_has_natural_scroll() {
+            let _ = dev.config_scroll_set_natural_scroll_enabled(mouse.natural_scroll);
+        }
+        if dev.config_accel_is_available() {
+            let _ = dev.config_accel_set_speed(mouse.speed.clamp(-1.0, 1.0));
+        }
+        if dev.config_left_handed_is_available() {
+            let _ = dev.config_left_handed_set(mouse.left_handed);
+        }
+        if dev.config_middle_emulation_is_available() {
+            let _ = dev.config_middle_emulation_set_enabled(mouse.middle_click_emulation);
+        }
+        tracing::info!(
+            device = dev.name(),
+            natural_scroll = mouse.natural_scroll,
+            speed = mouse.speed,
+            left_handed = mouse.left_handed,
+            "applied pointer libinput config"
+        );
+    }
+}
+
 /// Central compositor state owned by the main `calloop` event loop thread.
 pub struct RingoState {
     pub display_handle: DisplayHandle,
@@ -351,6 +434,7 @@ pub struct RingoState {
     pub wallpaper: WallpaperManager,
     pub fbo_pool: FboPoolRegistry,
     pub settings: RingoSettingsSnapshot,
+    pub libinput_devices: Vec<smithay::reexports::input::Device>,
     pub keybindings: crate::input::KeybindingsRuntime,
     pub glass_config: GlassConfig,
     pub dock_icon_rects: HashMap<String, HashMap<String, RectI32>>,
@@ -544,6 +628,7 @@ impl RingoState {
             wallpaper,
             fbo_pool: FboPoolRegistry::default(),
             settings,
+            libinput_devices: Vec::new(),
             keybindings: crate::input::KeybindingsRuntime::load(),
             glass_config,
             dock_icon_rects: HashMap::new(),
@@ -577,6 +662,25 @@ impl RingoState {
     pub fn reload_keybindings_if_changed(&mut self) {
         if self.keybindings.reload_if_changed() {
             tracing::info!("reloaded user keybindings from keybindings.json");
+        }
+    }
+
+    pub fn register_libinput_device(&mut self, mut device: smithay::reexports::input::Device) {
+        apply_libinput_device_config(&mut device, &self.settings.touchpad, &self.settings.mouse);
+        if !self.libinput_devices.iter().any(|d| d == &device) {
+            self.libinput_devices.push(device);
+        }
+    }
+
+    pub fn unregister_libinput_device(&mut self, device: &smithay::reexports::input::Device) {
+        self.libinput_devices.retain(|d| d != device);
+    }
+
+    pub fn reapply_libinput_settings(&mut self) {
+        let touchpad = self.settings.touchpad.clone();
+        let mouse = self.settings.mouse.clone();
+        for dev in &mut self.libinput_devices {
+            apply_libinput_device_config(dev, &touchpad, &mouse);
         }
     }
 
@@ -4726,7 +4830,12 @@ impl RingoState {
                 let was_tiling_mode = self.tiling.settings.tiling_window_mode;
                 let old_xkb_layout = self.settings.xkb_layout.clone();
                 let old_xkb_model = self.settings.xkb_model.clone();
+                let old_touchpad = self.settings.touchpad.clone();
+                let old_mouse = self.settings.mouse.clone();
                 self.settings = read_ringo_settings();
+                if self.settings.touchpad != old_touchpad || self.settings.mouse != old_mouse {
+                    self.reapply_libinput_settings();
+                }
                 self.tiling.update_settings(self.settings.tiling.clone());
                 self.animations.enabled = self.settings.enable_animations;
                 if !was_tiling_mode && self.tiling.settings.tiling_window_mode {

@@ -348,9 +348,15 @@ impl PanelWindow {
         let net_icon = gtk::Image::from_icon_name("network-wireless-signal-excellent-symbolic");
         net_icon.set_pixel_size(16);
         net_btn.set_child(Some(&net_icon));
-        net_btn.set_tooltip_text(Some("ネットワーク設定"));
+        net_btn.set_tooltip_text(Some("Wi-Fi / ネットワーク設定"));
         net_btn.connect_clicked(|_| {
-            sysinfo::spawn_detached_app("nixos-system-settings", &["--panel", "network"]);
+            let wifi = sysinfo::snapshot().wifi;
+            let panel = if wifi.available && !(wifi.connected && wifi.ssid == "有線LAN") {
+                "wifi"
+            } else {
+                "network"
+            };
+            sysinfo::spawn_detached_app("nixos-system-settings", &["--panel", panel]);
         });
         right.append(&net_btn);
 
@@ -551,10 +557,18 @@ impl PanelWindow {
                             "network-wireless-signal-weak-symbolic"
                         };
                         (ic, format!("Wi-Fi: {} ({}%)", t.wifi.ssid, t.wifi.signal))
+                    } else if t.wifi.available && t.wifi.enabled && !t.wifi.connected {
+                        (
+                            "network-wireless-signal-none-symbolic",
+                            "Wi-Fi: 未接続 (クリックで設定)".to_string(),
+                        )
                     } else if !t.wifi.available && !t.wifi.connected {
                         ("network-wired-disconnected-symbolic", "ネットワーク未接続".to_string())
                     } else {
-                        ("network-wireless-offline-symbolic", "Wi-Fi オフ".to_string())
+                        (
+                            "network-wireless-offline-symbolic",
+                            "Wi-Fi オフ (クリックで設定)".to_string(),
+                        )
                     };
                     ni.set_icon_name(Some(icon));
                     nb.set_tooltip_text(Some(&tip));

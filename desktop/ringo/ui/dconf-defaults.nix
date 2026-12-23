@@ -18,8 +18,22 @@ in
     sources = [ (gv.mkTuple [ "xkb" xkbLayout ]) ];
   };
   "org/gnome/desktop/background" = {
-    picture-uri = "file:///run/current-system/sw/share/backgrounds/ringo-tahoe.png";
-    picture-uri-dark = "file:///run/current-system/sw/share/backgrounds/ringo-tahoe.png";
+    picture-uri = "file:///run/current-system/sw/share/backgrounds/ringo-wallpapers/lofi-boy-landscape-3840x2160-15195.jpg";
+    picture-uri-dark = "file:///run/current-system/sw/share/backgrounds/ringo-wallpapers/lofi-boy-landscape-3840x2160-15195.jpg";
+  };
+  "org/gnome/shell" = {
+    favorite-apps = [
+      "org.nixos.Spotlight.desktop"
+      "org.ringo.Terminal.desktop"
+      "org.nixos.SystemSettings.desktop"
+      "io.github.hatake716.SystemManager.desktop"
+      "org.ringo.FilesRs.desktop"
+    ];
+  };
+  "org/gnome/desktop/peripherals/touchpad" = {
+    natural-scroll = true;
+    tap-to-click = true;
+    two-finger-scrolling-enabled = true;
   };
   "org/gnome/desktop/sound".theme-name = "ringo";
   "org/ringo/shell/extensions/circle-to-search" = {

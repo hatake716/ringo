@@ -34,7 +34,7 @@ Ringo は `gnome-shell`・`mutter`・`gjs`・`gnome-session`・`gnome-settings-d
 
 - **Ringo 専有の公開 API・設定スキーマ・バイナリ**: すべて `org.ringo.*` / `ringo-*` を使用します（`desktop/ringo/` 配下で旧 `macos-appearance-apply` や `org.gnome.shell.extensions.*` が意図外の箇所に残っていないことを `checks.ringo-contracts` が検証）。
 - **保持する内部 CSS / DOM クラス名**: 既存テーマ CSS との契約（`.macos-control-center`, `.macos-notification-center`, `.pulsar-status-menu-content`, `-pulsar-panel-tint`, `#NotchNux` 等）は破壊的変更を避けるため意図的に維持し、色・透明度の基準値は `desktop/ringo/ui/tokens.json` と `desktop/ringo/extensions/ringo-desktop/lib/glass/palette.js` の一致を CI チェックで担保します。
-- **固定ハッシュ管理**: `desktop/ringo/ui/frozen-assets.json` で 4 資産リポジトリ（`art`, `gtk`, `icons`, `sound`）を `"policy": "frozen"` として管理します。
+- **固定ハッシュ管理**: `desktop/ringo/ui/frozen-assets.json` で 3 資産リポジトリ（`gtk`, `icons`, `sound`）を `"policy": "frozen"` として管理します。
 
 ## `desktop/ringo/extensions/`（11 ディレクトリ）の現在の役割
 

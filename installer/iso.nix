@@ -387,10 +387,11 @@ in
   hardware.enableAllFirmware = true;
   hardware.graphics.enable = true;
 
-  # ---- ネットワーク (NetworkManager + nmcli Wi-Fi 対応) --------------------
+  # ---- ネットワーク (NetworkManager + wpa_supplicant + nmcli Wi-Fi 対応) ---
+  # networking.networkmanager.enable = true が DBus 制御の wpa_supplicant を自動で有効化する。
   networking.hostName = "ringo-installer";
-  networking.wireless.enable = lib.mkForce false;
   networking.networkmanager.enable = true;
+  networking.networkmanager.wifi.powersave = false;
 
   # ---- ロケール・フォント・コンソール --------------------------------------
   i18n.defaultLocale = "ja_JP.UTF-8";
@@ -466,6 +467,7 @@ in
     pciutils
     usbutils
     kbd
+    iw
     networkmanager
   ];
 

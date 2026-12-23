@@ -606,6 +606,14 @@ pub(crate) fn reorder_pinned_favorites(
     Some(list)
 }
 
+pub(crate) const DEFAULT_FAVORITE_APPS: &[&str] = &[
+    "org.nixos.Spotlight.desktop",
+    "org.ringo.Terminal.desktop",
+    "org.nixos.SystemSettings.desktop",
+    "io.github.hatake716.SystemManager.desktop",
+    "org.ringo.FilesRs.desktop",
+];
+
 /// Inserts an unpinned app's desktop ID into the pinned favorites list at `insert_pinned_idx`.
 pub(crate) fn insert_pinned_favorite(
     favorites: &[String],
@@ -618,7 +626,7 @@ pub(crate) fn insert_pinned_favorite(
     }
     let mut list = normalize_favorites(favorites);
     if list.is_empty() {
-        list.push("org.ringo.FilesRs.desktop".to_string());
+        list.extend(DEFAULT_FAVORITE_APPS.iter().map(|s| (*s).to_string()));
     }
     if list.iter().any(|f| f.eq_ignore_ascii_case(did_trimmed)) {
         return None;
@@ -1977,19 +1985,27 @@ fn plan_dock_groups<'a>(
     }
 
     if pinned_slots.is_empty() {
-        let def = "org.ringo.FilesRs.desktop".to_string();
-        let canon = canonical(&def);
-        pinned_lookup.insert(def.to_ascii_lowercase(), 0);
-        pinned_lookup.insert("org.ringo.filesrs".to_string(), 0);
-        if let Some(c) = canon.as_deref() {
-            pinned_lookup.entry(c.to_ascii_lowercase()).or_insert(0);
+        for &def_str in DEFAULT_FAVORITE_APPS {
+            let def = def_str.to_string();
+            let canon = canonical(&def);
+            let idx = pinned_slots.len();
+            pinned_lookup.entry(def.to_ascii_lowercase()).or_insert(idx);
+            pinned_lookup
+                .entry(def.trim_end_matches(".desktop").to_ascii_lowercase())
+                .or_insert(idx);
+            if let Some(c) = canon.as_deref() {
+                pinned_lookup.entry(c.to_ascii_lowercase()).or_insert(idx);
+                pinned_lookup
+                    .entry(c.trim_end_matches(".desktop").to_ascii_lowercase())
+                    .or_insert(idx);
+            }
+            pinned_slots.push(DockSlot {
+                key: def.clone(),
+                desktop_id: canon.or(Some(def)),
+                windows: Vec::new(),
+                is_pinned: true,
+            });
         }
-        pinned_slots.push(DockSlot {
-            key: def.clone(),
-            desktop_id: canon.or(Some(def)),
-            windows: Vec::new(),
-            is_pinned: true,
-        });
     }
 
     let mut unpinned_map: HashMap<String, DockSlot<'a>> = HashMap::new();
@@ -4742,13 +4758,15 @@ mod tests {
                 "d.desktop".to_string(),
             ])
         );
+        let mut expected_from_empty = vec!["new.desktop".to_string()];
+        expected_from_empty.extend(DEFAULT_FAVORITE_APPS.iter().map(|s| (*s).to_string()));
         assert_eq!(
             insert_pinned_favorite(&[], "new.desktop", 0),
-            Some(vec![
-                "new.desktop".to_string(),
-                "org.ringo.FilesRs.desktop".to_string(),
-            ])
+            Some(expected_from_empty)
         );
+        let (default_pinned, _) = plan_dock_groups(&[], &[], |_| None, |s| Some(s.to_string()));
+        let default_keys: Vec<&str> = default_pinned.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(default_keys, DEFAULT_FAVORITE_APPS);
     }
 
     #[test]
