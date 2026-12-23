@@ -449,6 +449,20 @@ fn set_target_password(user: &str, password: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Selects the NixOS flake configuration target for installation:
+/// - `defer_sp_online_install == true`: `#ringo-8gb` (ignores the SP-enabled overridesFile so offline install succeeds).
+/// - `SpModeChoice::None`: `#ringo` (applies the clean generic `sp-mode-overrides.json` offline so `/etc/ringo/sp-mode-active.json` matches on first boot).
+/// - `SpModeChoice::{Intel,Amd,Nvidia}` online: `#ringo-sp`.
+fn select_install_config_name(sp_mode: SpModeChoice, defer_sp_online_install: bool) -> &'static str {
+    if defer_sp_online_install {
+        "ringo-8gb"
+    } else if sp_mode == SpModeChoice::None {
+        "ringo"
+    } else {
+        "ringo-sp"
+    }
+}
+
 /// Executes installation (or stages generated JSON configs in `/tmp/ringo-installer-dry-run` on dry run).
 pub fn execute_install(
     answers: &InstallAnswers,
@@ -568,12 +582,9 @@ pub fn execute_install(
         .map_err(|e| format!("write sp-mode-overrides.json: {e}"))?;
 
     // Step 5: Build target system using ISO's pre-seeded flake inputs & store, then nixos-install --system
-    // Match `system-settings` Software Update / `ringo-sp-mode-apply` target selection (#ringo-8gb vs #ringo-sp).
-    let config_name = if answers.sp_mode == SpModeChoice::None || answers.defer_sp_online_install {
-        "ringo-8gb"
-    } else {
-        "ringo-sp"
-    };
+    // SP=None uses `#ringo` (100% same offline closure as `#ringo-8gb`, while keeping `/etc/ringo/sp-mode-active.json`
+    // aligned with the clean `/etc/nixos/sp-mode-overrides.json`); deferred online SP uses `#ringo-8gb`; online SP uses `#ringo-sp`.
+    let config_name = select_install_config_name(answers.sp_mode, answers.defer_sp_online_install);
     let offline_mode = answers.sp_mode == SpModeChoice::None || answers.defer_sp_online_install;
     let target_attr = format!("/mnt/etc/nixos#nixosConfigurations.{config_name}.config.system.build.toplevel");
     on_progress(
@@ -714,5 +725,14 @@ NAME="vda" SIZE="68719476736" MODEL="QEMU HARDDISK" TRAN="virtio" TYPE="disk" RM
         assert!(!is_live_media_label("RINGO_ROOT"));
         assert!(!is_live_media_label("RINGO_EFI"));
         assert!(!is_live_media_label("nixos"));
+    }
+
+    #[test]
+    fn install_config_target_aligns_sp_none_and_deferred_sp() {
+        assert_eq!(select_install_config_name(SpModeChoice::None, false), "ringo");
+        assert_eq!(select_install_config_name(SpModeChoice::Intel, false), "ringo-sp");
+        assert_eq!(select_install_config_name(SpModeChoice::Amd, false), "ringo-sp");
+        assert_eq!(select_install_config_name(SpModeChoice::Nvidia, false), "ringo-sp");
+        assert_eq!(select_install_config_name(SpModeChoice::Amd, true), "ringo-8gb");
     }
 }

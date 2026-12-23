@@ -821,6 +821,8 @@ fn run_self_check() -> Result<(), String> {
             appearance::self_check_liquid_glass()
                 .map_err(|err| format!("liquid glass check failed: {err}"))?;
         }
+        sp_mode::self_check_detail_pages()
+            .map_err(|err| format!("sp_mode detail page check failed: {err}"))?;
     }
     Ok(())
 }

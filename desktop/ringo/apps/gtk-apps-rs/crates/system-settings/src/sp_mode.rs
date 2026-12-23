@@ -1501,11 +1501,17 @@ pub fn user_config_path() -> PathBuf {
     glib::user_config_dir().join("ringo").join("sp-mode.json")
 }
 
-pub fn load_effective_draft(active: &SpModeConfig) -> SpModeConfig {
+pub fn load_effective_draft(
+    active: &SpModeConfig,
+    saved_overrides: Option<&SpModeConfig>,
+) -> SpModeConfig {
     if let Ok(raw) = std::fs::read_to_string(user_config_path()) {
         if let Ok(cfg) = serde_json::from_str::<SpModeConfig>(&raw) {
             return cfg;
         }
+    }
+    if let Some(saved) = saved_overrides {
+        return saved.clone();
     }
     active.clone()
 }
@@ -1764,8 +1770,8 @@ pub fn active_profile_label() -> &'static str {
 
 pub fn summary_subtitle() -> String {
     let (active, found) = load_active_config();
-    let draft = load_effective_draft(&active);
     let saved = load_saved_overrides();
+    let draft = load_effective_draft(&active, saved.as_ref());
     let enabled = draft.features.enabled_count();
     let total = ALL_FEATURES.len();
     let diffs = count_differences(&active, &draft);
@@ -2054,6 +2060,7 @@ struct SpModeState {
     saved_overrides: RefCell<Option<SpModeConfig>>,
     draft: RefCell<SpModeConfig>,
     saving: Cell<bool>,
+    persist_enabled: bool,
     root_for_alerts: gtk::Box,
     main_status_row: RefCell<Option<adw::ActionRow>>,
     apply_btn: RefCell<Option<gtk::Button>>,
@@ -2067,13 +2074,15 @@ struct SpModeState {
 
 impl SpModeState {
     fn persist_and_refresh(&self) {
-        let draft = self.draft.borrow().clone();
-        if let Err(err) = save_draft(&draft) {
-            helpers::show_error_for(
-                &self.root_for_alerts,
-                "SPモード設定を保存できませんでした",
-                &err,
-            );
+        if self.persist_enabled {
+            let draft = self.draft.borrow().clone();
+            if let Err(err) = save_draft(&draft) {
+                helpers::show_error_for(
+                    &self.root_for_alerts,
+                    "SPモード設定を保存できませんでした",
+                    &err,
+                );
+            }
         }
         self.refresh_summary();
         (self.on_summary_changed)();
@@ -2265,7 +2274,10 @@ fn add_bool_row(
         if st.syncing_ui.get() {
             return;
         }
-        updater(&mut st.draft.borrow_mut(), r.is_active());
+        {
+            let mut draft = st.draft.borrow_mut();
+            updater(&mut draft, r.is_active());
+        }
         st.persist_and_refresh();
     });
     group.add(&row);
@@ -2302,7 +2314,10 @@ fn add_entry_row(
         if st.syncing_ui.get() {
             return;
         }
-        updater(&mut st.draft.borrow_mut(), e.text().trim().to_string());
+        {
+            let mut draft = st.draft.borrow_mut();
+            updater(&mut draft, e.text().trim().to_string());
+        }
         st.persist_and_refresh();
     });
     row.add_suffix(&entry);
@@ -2333,7 +2348,10 @@ fn add_int_row(
         if st.syncing_ui.get() {
             return;
         }
-        updater(&mut st.draft.borrow_mut(), r.value().round() as i64);
+        {
+            let mut draft = st.draft.borrow_mut();
+            updater(&mut draft, r.value().round() as i64);
+        }
         st.persist_and_refresh();
     });
     group.add(&row);
@@ -2364,7 +2382,10 @@ fn add_combo_row(
             return;
         }
         if let Some(val) = values.get(r.selected() as usize) {
-            updater(&mut st.draft.borrow_mut(), (*val).to_string());
+            {
+                let mut draft = st.draft.borrow_mut();
+                updater(&mut draft, (*val).to_string());
+            }
             st.persist_and_refresh();
         }
     });
@@ -3548,15 +3569,14 @@ fn build_feature_detail_page(meta: &'static FeatureMeta, state: &Rc<SpModeState>
             let link_row = adw::ActionRow::new();
             link_row.set_subtitle_lines(0);
             let refresh_link_row = {
-                let st_l = Rc::clone(state);
                 let lr = link_row.clone();
-                move || {
-                    let (title, sub) = describe_vm_gpu_accel_link(&st_l.draft.borrow());
+                move |cfg: &SpModeConfig| {
+                    let (title, sub) = describe_vm_gpu_accel_link(cfg);
                     lr.set_title(&title);
                     lr.set_subtitle(&sub);
                 }
             };
-            refresh_link_row();
+            refresh_link_row(&state.draft.borrow());
             g_gpu.add(&link_row);
 
             const ACCEL_LABELS: &[&str] = &[
@@ -3577,7 +3597,7 @@ fn build_feature_detail_page(meta: &'static FeatureMeta, state: &Rc<SpModeState>
                 state,
                 move |c, v| {
                     c.settings.virtualisation.gpu_accel_mode = v;
-                    rl_mode();
+                    rl_mode(c);
                 },
             );
 
@@ -3590,7 +3610,7 @@ fn build_feature_detail_page(meta: &'static FeatureMeta, state: &Rc<SpModeState>
                 state,
                 move |c, v| {
                     c.settings.virtualisation.sync_gpu_performance_profile = v;
-                    rl_perf();
+                    rl_perf(c);
                 },
             );
 
@@ -3604,7 +3624,7 @@ fn build_feature_detail_page(meta: &'static FeatureMeta, state: &Rc<SpModeState>
                 state,
                 move |c, v| {
                     c.settings.virtualisation.passthrough_gpu_pci = v;
-                    rl_pci();
+                    rl_pci(c);
                 },
             );
 
@@ -3620,7 +3640,7 @@ fn build_feature_detail_page(meta: &'static FeatureMeta, state: &Rc<SpModeState>
                 state,
                 move |c, v| {
                     c.settings.virtualisation.looking_glass_shm_mib = v;
-                    rl_shm();
+                    rl_shm(c);
                 },
             );
 
@@ -3686,7 +3706,7 @@ fn build_feature_detail_page(meta: &'static FeatureMeta, state: &Rc<SpModeState>
                 state,
                 move |c, v| {
                     c.settings.virtualisation.win11_vfio_enable = v;
-                    rl_vfio();
+                    rl_vfio(c);
                 },
             );
             add_bool_row(
@@ -4369,15 +4389,14 @@ fn build_feature_detail_page(meta: &'static FeatureMeta, state: &Rc<SpModeState>
             let bf_link_row = adw::ActionRow::new();
             bf_link_row.set_subtitle_lines(0);
             let refresh_bf_row = {
-                let st_bf = Rc::clone(state);
                 let row_bf = bf_link_row.clone();
-                move || {
-                    let (t, s) = describe_blendfarm_link(&st_bf.draft.borrow());
+                move |cfg: &SpModeConfig| {
+                    let (t, s) = describe_blendfarm_link(cfg);
                     row_bf.set_title(&t);
                     row_bf.set_subtitle(&s);
                 }
             };
-            refresh_bf_row();
+            refresh_bf_row(&state.draft.borrow());
             g_bf.add(&bf_link_row);
 
             add_bool_row(
@@ -4409,7 +4428,7 @@ fn build_feature_detail_page(meta: &'static FeatureMeta, state: &Rc<SpModeState>
                 state,
                 move |c, v| {
                     c.settings.peripherals_and_cooling.blendfarm_compute_backend = v;
-                    rbf_b();
+                    rbf_b(c);
                 },
             );
             let rbf_p = refresh_bf_row.clone();
@@ -4424,7 +4443,7 @@ fn build_feature_detail_page(meta: &'static FeatureMeta, state: &Rc<SpModeState>
                 state,
                 move |c, v| {
                     c.settings.peripherals_and_cooling.blendfarm_port = v;
-                    rbf_p();
+                    rbf_p(c);
                 },
             );
             let rbf_bp = refresh_bf_row.clone();
@@ -4439,7 +4458,7 @@ fn build_feature_detail_page(meta: &'static FeatureMeta, state: &Rc<SpModeState>
                 state,
                 move |c, v| {
                     c.settings.peripherals_and_cooling.blendfarm_broadcast_port = v;
-                    rbf_bp();
+                    rbf_bp(c);
                 },
             );
             let rbf_fw = refresh_bf_row.clone();
@@ -4451,7 +4470,7 @@ fn build_feature_detail_page(meta: &'static FeatureMeta, state: &Rc<SpModeState>
                 state,
                 move |c, v| {
                     c.settings.peripherals_and_cooling.blendfarm_open_firewall = v;
-                    rbf_fw();
+                    rbf_fw(c);
                 },
             );
             let rbf_cidr = refresh_bf_row.clone();
@@ -4464,7 +4483,7 @@ fn build_feature_detail_page(meta: &'static FeatureMeta, state: &Rc<SpModeState>
                 state,
                 move |c, v| {
                     c.settings.peripherals_and_cooling.blendfarm_allowed_cidr = v;
-                    rbf_cidr();
+                    rbf_cidr(c);
                 },
             );
             page.add(&g_bf);
@@ -4612,10 +4631,9 @@ fn build_feature_detail_page(meta: &'static FeatureMeta, state: &Rc<SpModeState>
             let summary_row = adw::ActionRow::new();
             summary_row.set_subtitle_lines(0);
             let refresh_app_summary = {
-                let st_sum = Rc::clone(state);
                 let row_sum = summary_row.clone();
-                move || {
-                    let h = &st_sum.draft.borrow().settings.heavy_flatpak_apps;
+                move |cfg: &SpModeConfig| {
+                    let h = &cfg.settings.heavy_flatpak_apps;
                     let total_on = h.total_enabled();
                     let total = ALL_HEAVY_APPS.len();
                     let (c_on, c_tot) = h.category_counts(HeavyAppCategory::Creative);
@@ -4627,7 +4645,7 @@ fn build_feature_detail_page(meta: &'static FeatureMeta, state: &Rc<SpModeState>
                     ));
                 }
             };
-            refresh_app_summary();
+            refresh_app_summary(&state.draft.borrow());
 
             let all_switches: Rc<RefCell<Vec<(HeavyAppCategory, &'static str, adw::SwitchRow)>>> =
                 Rc::new(RefCell::new(Vec::new()));
@@ -4653,7 +4671,7 @@ fn build_feature_detail_page(meta: &'static FeatureMeta, state: &Rc<SpModeState>
                     }
                     st_on.syncing_ui.set(false);
                     st_on.persist_and_refresh();
-                    ref_on();
+                    ref_on(&st_on.draft.borrow());
                 });
             }
             {
@@ -4673,7 +4691,7 @@ fn build_feature_detail_page(meta: &'static FeatureMeta, state: &Rc<SpModeState>
                     }
                     st_off.syncing_ui.set(false);
                     st_off.persist_and_refresh();
-                    ref_off();
+                    ref_off(&st_off.draft.borrow());
                 });
             }
             bulk_all_box.append(&all_on_btn);
@@ -4738,7 +4756,7 @@ fn build_feature_detail_page(meta: &'static FeatureMeta, state: &Rc<SpModeState>
                         }
                         st_c.syncing_ui.set(false);
                         st_c.persist_and_refresh();
-                        ref_c();
+                        ref_c(&st_c.draft.borrow());
                     });
                 }
                 {
@@ -4759,7 +4777,7 @@ fn build_feature_detail_page(meta: &'static FeatureMeta, state: &Rc<SpModeState>
                         }
                         st_c.syncing_ui.set(false);
                         st_c.persist_and_refresh();
-                        ref_c();
+                        ref_c(&st_c.draft.borrow());
                     });
                 }
                 hdr_box.append(&cat_on_btn);
@@ -4780,7 +4798,7 @@ fn build_feature_detail_page(meta: &'static FeatureMeta, state: &Rc<SpModeState>
                             c.settings
                                 .heavy_flatpak_apps
                                 .set_app_enabled(app_id, v);
-                            ref_each();
+                            ref_each(c);
                         },
                     );
                     all_switches.borrow_mut().push((cat, app_id, row));
@@ -4880,7 +4898,7 @@ pub fn build_sp_mode_page(
 ) -> adw::NavigationPage {
     let (active, active_found) = load_active_config();
     let saved_overrides = load_saved_overrides();
-    let draft = load_effective_draft(&active);
+    let draft = load_effective_draft(&active, saved_overrides.as_ref());
 
     let state = Rc::new(SpModeState {
         nav_view: nav_view.clone(),
@@ -4889,6 +4907,7 @@ pub fn build_sp_mode_page(
         saved_overrides: RefCell::new(saved_overrides),
         draft: RefCell::new(draft),
         saving: Cell::new(false),
+        persist_enabled: true,
         root_for_alerts: root_for_alerts.clone(),
         main_status_row: RefCell::new(None),
         apply_btn: RefCell::new(None),
@@ -5082,6 +5101,150 @@ pub fn build_sp_mode_page(
         .title("SPモード")
         .child(&outer)
         .build()
+}
+
+fn collect_widgets_recursive(root: &gtk::Widget, out: &mut Vec<gtk::Widget>) {
+    out.push(root.clone());
+    let mut child = root.first_child();
+    while let Some(w) = child {
+        collect_widgets_recursive(&w, out);
+        child = w.next_sibling();
+    }
+}
+
+/// Live GTK4/libadwaita widget regression check exercised by `nixos-system-settings --self-check`.
+/// Verifies that toggling individual switches/controls in SP Mode detail pages never triggers
+/// a `RefCell` double-borrow panic (e.g., SP=None -> enable all 34 apps -> disable individually).
+pub fn self_check_detail_pages() -> Result<(), String> {
+    let _ = adw::init();
+
+    let mut initial = SpModeConfig::default_standard_8gb();
+    initial.features.heavy_flatpak_apps = true;
+    initial.settings.heavy_flatpak_apps.set_all_apps(false);
+    initial.settings.heavy_flatpak_apps.pin_render_node = false;
+
+    let nav_view = adw::NavigationView::new();
+    let root_for_alerts = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let state = Rc::new(SpModeState {
+        nav_view,
+        active: initial.clone(),
+        active_found: true,
+        saved_overrides: RefCell::new(Some(initial.clone())),
+        draft: RefCell::new(initial),
+        saving: Cell::new(false),
+        persist_enabled: false,
+        root_for_alerts,
+        main_status_row: RefCell::new(None),
+        apply_btn: RefCell::new(None),
+        save_sys_btn: RefCell::new(None),
+        master_switch: RefCell::new(None),
+        feature_switches: RefCell::new(Vec::new()),
+        detail_buttons: RefCell::new(Vec::new()),
+        syncing_ui: Cell::new(false),
+        on_summary_changed: Rc::new(|| {}),
+    });
+
+    // 1. HeavyFlatpakApps: bulk enable all 34 -> individually disable apps in every category -> re-enable one
+    let heavy_meta = ALL_FEATURES
+        .iter()
+        .find(|m| m.id == FeatureId::HeavyFlatpakApps)
+        .ok_or_else(|| "HeavyFlatpakApps meta not found".to_string())?;
+    let heavy_page = build_feature_detail_page(heavy_meta, &state);
+    let mut widgets = Vec::new();
+    collect_widgets_recursive(heavy_page.upcast_ref(), &mut widgets);
+
+    let all_on_btn = widgets
+        .iter()
+        .filter_map(|w| w.downcast_ref::<gtk::Button>())
+        .find(|b| b.label().as_deref() == Some("すべてオン"))
+        .ok_or_else(|| "HeavyFlatpakApps 'すべてオン' button not found".to_string())?
+        .clone();
+    all_on_btn.emit_clicked();
+    if state.draft.borrow().settings.heavy_flatpak_apps.total_enabled() != ALL_HEAVY_APPS.len() {
+        return Err("bulk 'すべてオン' did not enable all 34 apps".to_string());
+    }
+
+    for (title, app_id, cat) in [
+        ("Blender", "org.blender.Blender", HeavyAppCategory::Creative),
+        ("VSCodium", "com.vscodium.codium", HeavyAppCategory::DevGame),
+        ("Antigravity", "antigravity", HeavyAppCategory::DesktopAiBuild),
+    ] {
+        let sw = widgets
+            .iter()
+            .filter_map(|w| w.downcast_ref::<adw::SwitchRow>())
+            .find(|r| r.title().as_str() == title)
+            .ok_or_else(|| format!("HeavyFlatpakApps switch row '{title}' not found"))?
+            .clone();
+        if !sw.is_active() {
+            return Err(format!("switch '{title}' should be active after 'すべてオン'"));
+        }
+        sw.set_active(false);
+        if sw.is_active() {
+            return Err(format!("switch '{title}' remained active after disabling"));
+        }
+        if state
+            .draft
+            .borrow()
+            .settings
+            .heavy_flatpak_apps
+            .is_app_enabled(app_id, cat)
+        {
+            return Err(format!("draft still has '{app_id}' enabled after toggling off"));
+        }
+    }
+    if state.draft.borrow().settings.heavy_flatpak_apps.total_enabled() != ALL_HEAVY_APPS.len() - 3 {
+        return Err("draft total_enabled count did not decrement to 31".to_string());
+    }
+
+    // 2. Virtualisation: exercise link-row refresh callbacks via live ComboRow/SwitchRow changes
+    let virt_meta = ALL_FEATURES
+        .iter()
+        .find(|m| m.id == FeatureId::Virtualisation)
+        .ok_or_else(|| "Virtualisation meta not found".to_string())?;
+    let virt_page = build_feature_detail_page(virt_meta, &state);
+    let mut virt_widgets = Vec::new();
+    collect_widgets_recursive(virt_page.upcast_ref(), &mut virt_widgets);
+    if let Some(combo) = virt_widgets
+        .iter()
+        .filter_map(|w| w.downcast_ref::<adw::ComboRow>())
+        .find(|r| r.title().as_str() == "ハードウェアアクセラレーション方式")
+    {
+        combo.set_selected(2);
+    }
+    if let Some(sw) = virt_widgets
+        .iter()
+        .filter_map(|w| w.downcast_ref::<adw::SwitchRow>())
+        .find(|r| r.title().as_str() == "GPU パフォーマンス設定と自動連動")
+    {
+        let cur = sw.is_active();
+        sw.set_active(!cur);
+    }
+
+    // 3. PeripheralsAndCooling: exercise BlendFarm link-row refresh callbacks
+    let periph_meta = ALL_FEATURES
+        .iter()
+        .find(|m| m.id == FeatureId::PeripheralsAndCooling)
+        .ok_or_else(|| "PeripheralsAndCooling meta not found".to_string())?;
+    let periph_page = build_feature_detail_page(periph_meta, &state);
+    let mut periph_widgets = Vec::new();
+    collect_widgets_recursive(periph_page.upcast_ref(), &mut periph_widgets);
+    if let Some(combo) = periph_widgets
+        .iter()
+        .filter_map(|w| w.downcast_ref::<adw::ComboRow>())
+        .find(|r| r.title().as_str() == "レンダー計算バックエンド")
+    {
+        combo.set_selected(1);
+    }
+    if let Some(sw) = periph_widgets
+        .iter()
+        .filter_map(|w| w.downcast_ref::<adw::SwitchRow>())
+        .find(|r| r.title().as_str() == "ファイアウォールを開放（LAN ワーカー接続受付）")
+    {
+        let cur = sw.is_active();
+        sw.set_active(!cur);
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
