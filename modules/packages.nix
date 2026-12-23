@@ -25,9 +25,13 @@ let
     postBuild = ''
       rm "$out/bin/antigravity"
       makeShellWrapper ${pkgs.antigravity-hub}/bin/antigravity "$out/bin/antigravity" \
-        ${lib.optionalString pinDisplayNode ''--run 'node=${displayNode}; if [ -c "$node" ]; then set -- "--render-node-override=$node" "$@"; fi' \''}
-        --suffix PATH : ${lib.makeBinPath [ pkgs.xdg-utils pkgs.git pkgs.bubblewrap ]} \
-        --add-flags "\''${NIXOS_OZONE_WL:+\''${WAYLAND_DISPLAY:+--enable-wayland-ime=true}}"
+        ${lib.concatStringsSep " \\\n        " (
+          lib.optional pinDisplayNode ''--run 'node=${displayNode}; if [ -c "$node" ]; then set -- "--render-node-override=$node" "$@"; fi' ''
+          ++ [
+            "--suffix PATH : ${lib.makeBinPath [ pkgs.xdg-utils pkgs.git pkgs.bubblewrap ]}"
+            ''--add-flags "\''${NIXOS_OZONE_WL:+\''${WAYLAND_DISPLAY:+--enable-wayland-ime=true}}"''
+          ]
+        )}
       ln -s antigravity "$out/bin/antigravity-desktop"
     '';
     meta = pkgs.antigravity-hub.meta;
@@ -95,12 +99,12 @@ in
     ]
     ++ lib.optionals (gpuOn && gpuVendor == "intel") [
       intel-gpu-tools
-      nvtopPackages.intel
+      nvtop
       mesaOverlayTools
     ]
     ++ lib.optionals (gpuOn && gpuVendor == "nvidia") (
       [ mesaOverlayTools ]
-      ++ lib.optionals gpuCfg.nvidiaCudaToolsEnable [ nvtopPackages.nvidia ]
+      ++ lib.optionals gpuCfg.nvidiaCudaToolsEnable [ nvtop ]
     )
     ++ lib.optionals (gpuOn && gpuVendor == "auto") [
       intel-gpu-tools
