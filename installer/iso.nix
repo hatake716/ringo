@@ -27,6 +27,7 @@
 
 let
   installerPkg = pkgs.localPackages.ringo-installer-rs;
+  bootArtwork = import ./boot-artwork.nix { inherit pkgs; };
 
   # インストール先 /etc/nixos へ複製するクリーンな Ringo Flake ソース。
   # ホワイトリスト方式で Ringo OS 汎用ファイルのみ抽出し、開発機固有データや
@@ -176,6 +177,7 @@ let
       pkgs.foot
       pkgs.coreutils
       pkgs.kbd
+      pkgs.plymouth
       pkgs.bashInteractive
       installerPkg
     ];
@@ -183,6 +185,9 @@ let
       export LANG=ja_JP.UTF-8
       export LC_ALL=ja_JP.UTF-8
       export PATH="/run/current-system/sw/bin:$PATH"
+
+      # Plymouth ブートスプラッシュが起動中なら DRM マスターを解放してインストーラーへ引き継ぐ。
+      plymouth quit --wait 2>/dev/null || true
 
       state_dir="/run/ringo-installer"
       state_file="$state_dir/state.env"
@@ -366,6 +371,10 @@ in
     makeUsbBootable = true;
     squashfsCompression = "zstd -Xcompression-level 19";
     storeContents = preseededStorePaths;
+    grubTheme = lib.mkForce bootArtwork.grubTheme;
+    efiSplashImage = lib.mkForce bootArtwork.efiSplashImage;
+    splashImage = lib.mkForce bootArtwork.biosSplashImage;
+    syslinuxTheme = lib.mkForce bootArtwork.syslinuxTheme;
   };
 
   # ---- OS ブランド・カーネル・ハードウェア ---------------------------------
@@ -381,7 +390,22 @@ in
   boot.kernelPackages = lib.mkForce pkgs.linuxPackages_latest;
   boot.supportedFilesystems.zfs = lib.mkForce false;
   boot.kernelModules = [ "ext4" "vfat" "btrfs" "xfs" "exfat" "ntfs3" ];
-  boot.kernelParams = [ "quiet" "loglevel=3" ];
+  boot.consoleLogLevel = 3;
+  boot.kernelParams = [
+    "quiet"
+    "splash"
+    "loglevel=3"
+    "udev.log_level=3"
+    "rd.systemd.show_status=auto"
+    "systemd.show_status=auto"
+    "vt.global_cursor_default=0"
+  ];
+  boot.plymouth = {
+    enable = true;
+    theme = "ringo-installer";
+    themePackages = [ bootArtwork.plymouthTheme ];
+    logo = bootArtwork.plymouthLogo;
+  };
 
   hardware.enableRedistributableFirmware = true;
   hardware.enableAllFirmware = true;
@@ -483,6 +507,7 @@ in
       "systemd-user-sessions.service"
       "systemd-udev-settle.service"
       "NetworkManager.service"
+      "plymouth-quit-wait.service"
     ];
     conflicts = [ "getty@tty1.service" "autovt@tty1.service" ];
     serviceConfig = {
