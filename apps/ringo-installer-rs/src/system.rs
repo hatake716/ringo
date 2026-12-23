@@ -100,6 +100,18 @@ pub fn apply_console_keymap(kb: KeyboardLayout) {
         .status();
 }
 
+/// Returns true only for live installation media volume labels (never installed `RINGO_ROOT` / `RINGO_EFI`).
+fn is_live_media_label(label: &str) -> bool {
+    let upper = label.to_ascii_uppercase();
+    upper == "RINGO_INSTALLER"
+        || upper.starts_with("RINGO_INSTALLER_")
+        || upper.starts_with("RINGO_ISO")
+        || upper.starts_with("NIXOS_ISO")
+        || upper.starts_with("NIXOS_MINIMAL")
+        || upper.starts_with("NIXOS_GRAPHICAL")
+        || upper.starts_with("NIXOS_LIVE")
+}
+
 /// Resolves the block device name(s) backing the live ISO media so they are never offered as install targets.
 fn detect_boot_medium_disks() -> BTreeSet<String> {
     let mut protected = BTreeSet::new();
@@ -129,8 +141,8 @@ fn detect_boot_medium_disks() -> BTreeSet<String> {
     }
     if let Ok(rd) = fs::read_dir("/dev/disk/by-label") {
         for entry in rd.flatten() {
-            let name = entry.file_name().to_string_lossy().to_uppercase();
-            if name.starts_with("RINGO") || name.starts_with("NIXOS") {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if is_live_media_label(&name) {
                 if let Ok(target) = fs::canonicalize(entry.path()) {
                     let s = target.to_string_lossy().to_string();
                     protected.insert(s.clone());
@@ -523,10 +535,11 @@ pub fn execute_install(
         .map_err(|e| format!("write sp-mode-overrides.json: {e}"))?;
 
     // Step 5: Build target system using ISO's pre-seeded flake inputs & store, then nixos-install --system
+    // Match `system-settings` Software Update / `ringo-sp-mode-apply` target selection (#ringo-8gb vs #ringo-sp).
     let config_name = if answers.sp_mode == SpModeChoice::None || answers.defer_sp_online_install {
         "ringo-8gb"
     } else {
-        "ringo"
+        "ringo-sp"
     };
     let offline_mode = answers.sp_mode == SpModeChoice::None || answers.defer_sp_online_install;
     let target_attr = format!("/mnt/etc/nixos#nixosConfigurations.{config_name}.config.system.build.toplevel");
@@ -655,5 +668,17 @@ NAME="vda" SIZE="68719476736" MODEL="QEMU HARDDISK" TRAN="virtio" TYPE="disk" RM
         assert_eq!(partition_path("/dev/mmcblk0", 2), "/dev/mmcblk0p2");
         assert_eq!(partition_path("/dev/sda", 1), "/dev/sda1");
         assert_eq!(partition_path("/dev/vda", 2), "/dev/vda2");
+    }
+
+    #[test]
+    fn live_media_label_excludes_installed_ringo_partitions() {
+        assert!(is_live_media_label("RINGO_INSTALLER"));
+        assert!(is_live_media_label("ringo_installer"));
+        assert!(is_live_media_label("NIXOS_ISO"));
+        assert!(is_live_media_label("NIXOS_MINIMAL_27.05"));
+        // Previously installed Ringo partitions must remain selectable for reinstallation
+        assert!(!is_live_media_label("RINGO_ROOT"));
+        assert!(!is_live_media_label("RINGO_EFI"));
+        assert!(!is_live_media_label("nixos"));
     }
 }

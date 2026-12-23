@@ -74,7 +74,7 @@
   <sub>システム設定「外観」 — ライト/ダーク/自動・動的アクセント・100 種類のカラーテーマ・Liquid Glass 透過度・デフォルト壁紙 9 枚</sub>
 </p>
 
-- **アプリ内完結の統合システム設定 (`system-settings-rs`)**: 外観・メニューバー・ノッチ・デスクトップと Dock・ディスプレイ・ネットワーク・Bluetooth・サウンド・通知・アプリごとの通知（バックグラウンド実行と双方向同期）・キーボード・オンラインアカウント・プリンター・電源・システムを 1 つの GTK4 アプリで統合管理します。
+- **アプリ内完結の統合システム設定 (`system-settings-rs`)**: 外観・メニューバー・ノッチ・デスクトップと Dock・ディスプレイ・ネットワーク・Bluetooth・サウンド・通知・アプリごとの通知（バックグラウンド実行と双方向同期）・キーボード・オンラインアカウント・プリンター・電源・システム・**ソフトウェアアップデート**（Flatpak / nixpkgs / Ringo独自パッケージ / 一括のワンクリック更新＋`nixos-rebuild switch`、進捗バー＆ライブターミナル表示）を 1 つの GTK4 アプリで統合管理します。
 - **自在な外観とカラー同期**: 壁紙から自動抽出する Matugen 動的配色、固定アクセント、100 種類の人気カラーテーマ（Tokyo Night / Catppuccin / Kanagawa / Flexoki / Gruvbox / Oxocarbon 等）、アプリアイコンスタイル切替（デフォルト / アクセント連動 16bit ピクセルアート）、デフォルト壁紙 9 枚を備え、全自作 GTK4 アプリ・ノッチ・端末・ログイン画面までリアルタイム同期します。
 - **RAM 8 GB 既定プロファイル ⇄ 17 機能 Ringo SPモード (`modules/ringo-profile.nix`)**:
   - 既定（`#ringo` / `#ringo-8gb`）は RAM 8 GB ノート PC 向けの省メモリ構成（Wi-Fi 有効、`zramSwap` 100%、軽量 Flatpak 構成）。
@@ -121,8 +121,8 @@
   <sub>Ringo OS 対話型ターミナルインストーラー（外部クレート 0 の純 Rust 実装・16 GB USB 対応ハイブリッド ISO）</sub>
 </p>
 
-- **オフライン完結対応のハイブリッド ISO (`#installer-iso`)**: 起動すると `cage + foot`（DRM 非対応環境は Linux VT へ自動フォールバック）上で 20×20 Ringo エンブレム＆大型 `Ringo` ロゴ付きの対話型インストーラー（`ringo-installer`）が立ち上がります。
-- 8 ステップの質問（言語・キーボード配列・タイムゾーン・地域・ディスク選択・ユーザー/管理者設定・パスワード・SPモード 4 択）に答えるだけで宣言的に導入でき、**SPモード「無し」はネットワーク未接続のまま完全オフラインでインストール完結**します。
+- **オフライン完結対応のハイブリッド ISO (`#installer-iso`)**: 起動すると `cage + foot`（DRM 非対応環境は Linux VT へ自動フォールバック）上で 20×20 Ringo エンブレム＆大型 `Ringo` ロゴ付きの対話型インストーラー（`ringo-installer` v1.1.0）が立ち上がります。
+- 8 ステップの質問（言語・キーボード配列・タイムゾーン・地域・ユーザー/管理者設定・パスワード・SPモード 4 択・ディスク選択）に答えるだけでクリーンな汎用 Ringo Flake を `/etc/nixos` へ宣言的に導入でき、**SPモード「無し」はネットワーク未接続のまま完全オフラインでインストール完結**します（既存 Ringo ディスクへの再インストールや導入後の「システム設定 → ソフトウェアアップデート / SPモード」連携にも対応）。
 
 ---
 
@@ -137,7 +137,7 @@
 | `ringo-terminal-rs` | Ringo Terminal — Ghostty 互換の純 Rust 既定端末（GTK4/GSK 描画・Liquid Glass・アクセント連動） |
 | `ringo-software-rs` | ソフトウェア — Flatpak AppStream / Flathub 対応の GTK4/libadwaita ソフトウェアストア |
 | `spotlight-rs` | Ringo Spotlight — アプリ・ローカルファイル・音楽・計算・AI 質問ランチャー |
-| `system-settings-rs` | システム設定 — 外観・ディスプレイ・ネットワーク・Bluetooth・キーボード・ノッチ・SPモード等を統合管理 |
+| `system-settings-rs` | システム設定 — 外観・ディスプレイ・ネットワーク・Bluetooth・キーボード・ノッチ・ソフトウェアアップデート・SPモード等を統合管理 |
 | `system-manager-rs` | システム管理 — リソース監視・ファン制御・通信セキュリティ統合アプリ |
 | `about-this-computer-rs` | このコンピュータについて |
 | `ringo-calculator-rs` | 電卓（GTK4/libadwaita・関数計算対応） |

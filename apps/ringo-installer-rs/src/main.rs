@@ -1090,15 +1090,15 @@ fn show_complete(
             out_dir.display()
         )
     } else if t.ja() {
-        "USB メディアを取り外してから再起動してください。\n初回起動後、ネットワークに接続すると選択した SPモードに応じた Flatpak アプリが自動で導入されます。".to_string()
+        "USB メディアを取り外してから再起動してください。\n初回起動後、ネットワークに接続すると選択した SPモードに応じた Flatpak アプリが自動で導入されます。\n起動後の更新や SPモード切替は「システム設定 → ソフトウェアアップデート / SPモード」から行えます。".to_string()
     } else {
-        "Remove the USB installation media before rebooting.\nOn first boot with internet access, Flatpak apps matching your SP Mode selection will install automatically.".to_string()
+        "Remove the USB installation media before rebooting.\nOn first boot with internet access, Flatpak apps matching your SP Mode selection will install automatically.\nYou can update the system or switch SP Mode anytime from System Settings -> Software Update / SP Mode.".to_string()
     };
     if answers.defer_sp_online_install {
         desc.push_str(if t.ja() {
-            "\n\n※ オフライン導入のため、起動後にネットワークへ接続してから次を実行すると SPモードの全パッケージが反映されます:\n  sudo nixos-rebuild switch --flake /etc/nixos#ringo --no-update-lock-file"
+            "\n\n※ オフライン導入のため、起動後にネットワークへ接続してから次を実行すると SPモードの全パッケージが反映されます:\n  sudo nixos-rebuild switch --flake /etc/nixos#ringo-sp --no-update-lock-file"
         } else {
-            "\n\nNote: After connecting to the internet on first boot, run to apply full SP Mode packages:\n  sudo nixos-rebuild switch --flake /etc/nixos#ringo --no-update-lock-file"
+            "\n\nNote: After connecting to the internet on first boot, run to apply full SP Mode packages:\n  sudo nixos-rebuild switch --flake /etc/nixos#ringo-sp --no-update-lock-file"
         });
     }
     screen.print_section_header(title, &desc);

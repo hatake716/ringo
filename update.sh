@@ -126,10 +126,30 @@ update_flatpak_scope() {
 update_flatpak_scope user
 update_flatpak_scope system
 
+resolve_flake_target() {
+  if nix eval --no-update-lock-file --raw .#nixosConfigurations.nixos.config.system.stateVersion >/dev/null 2>&1; then
+    printf '%s\n' "nixos"
+    return 0
+  fi
+  local cfg=""
+  if [[ -f sp-mode-overrides.json ]]; then
+    cfg="sp-mode-overrides.json"
+  elif [[ -f /etc/ringo/sp-mode-active.json ]]; then
+    cfg="/etc/ringo/sp-mode-active.json"
+  fi
+  if [[ -n "$cfg" ]] && grep -Eq '"spModeEnabled"[[:space:]]*:[[:space:]]*true' "$cfg"; then
+    printf '%s\n' "ringo-sp"
+  else
+    printf '%s\n' "ringo"
+  fi
+}
+
+flake_target=$(resolve_flake_target)
+
 echo
-echo "== 3/3  ビルド確認 =="
+echo "== 3/3  ビルド確認 (#$flake_target) =="
 # --no-link: result シンボリックリンクを作らない (git の作業ツリーを汚さない)
-if nix build --no-link --no-update-lock-file .#nixosConfigurations.nixos.config.system.build.toplevel; then
+if nix build --no-link --no-update-lock-file ".#nixosConfigurations.${flake_target}.config.system.build.toplevel"; then
   echo "  ビルド成功"
 else
   echo "ビルドに失敗した。flake.lock を元に戻すには:" >&2
@@ -148,7 +168,7 @@ echo
 echo "Ringo デスクトップ基盤は desktop/ringo/core/ に固定されているため、nixpkgs の GNOME 更新の影響は受けません。"
 
 echo "問題なければ次を実行して反映する:"
-echo "  sudo nixos-rebuild switch --flake /etc/nixos#nixos"
+echo "  sudo nixos-rebuild switch --flake /etc/nixos#${flake_target}"
 echo
 echo "反映後、変更をコミットしておくこと:"
 echo "  git -C $(pwd) add flake.lock && git -C $(pwd) commit -m 'nixpkgs, home-manager と Flatpak を更新'"

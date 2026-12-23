@@ -29,27 +29,103 @@ let
   installerPkg = pkgs.localPackages.ringo-installer-rs;
 
   # インストール先 /etc/nixos へ複製するクリーンな Ringo Flake ソース。
-  # 開発機固有のバックアップ (desktop-backup) や .git / target / result を除外する。
-  sanitizedFlakeSrc = lib.cleanSourceWith {
+  # ホワイトリスト方式で Ringo OS 汎用ファイルのみ抽出し、開発機固有データや
+  # .git / target / result を混入させない。開発リポジトリからのビルド時は
+  # 汎用 Flake オーバーレイ (flake.nix / README.md / LICENSE 等) を自動適用する。
+  hasPublicOverlay = builtins.pathExists ../public-sync/overlay/flake.nix;
+
+  allowlistedFullDirs = [
+    "desktop"
+    "apps"
+    "pkgs"
+    "modules"
+    "installer"
+    "LICENSES"
+  ];
+
+  allowlistedTopFiles = [
+    "flake.nix"
+    "flake.lock"
+    "configuration.nix"
+    "hardware-configuration.nix"
+    "update.sh"
+    "README.md"
+    "LICENSE"
+    ".gitignore"
+    ".gitattributes"
+  ];
+
+  allowlistedExactPaths = [
+    "profiles"
+    "profiles/ringo-sp.nix"
+    "lib"
+    "lib/install-config.nix"
+    "home"
+    "home/ringo-user.nix"
+    "docs"
+    "docs/AGENT-MEMORY.md"
+    "docs/assets"
+    "docs/opencode-migration"
+    "docs/opencode-migration/files"
+    "docs/opencode-migration/files/opencode.template.json"
+    "restore"
+    "restore/fan-studio"
+    "restore/fan-studio/profiles.json"
+    "vms"
+    "vms/googlebook-os"
+    "vms/googlebook-os/graphics"
+    "vms/googlebook-os/graphics/virglrenderer"
+    "vms/windows11"
+    "vms/windows11/deny-device-open.bpf.c"
+    "vms/windows11/device-open-guard.c"
+    "vms/windows11/sd-handoff-extension.py"
+    "vms/windows11/icon.svg"
+    "tests"
+    "tests/check_looking_glass_handlers.py"
+    "tests/test_package_update.py"
+    "tests/test_steam_lossless_dll.py"
+    "tests/steam_gpu_topology.py"
+    "tests/test_ringo_installer.py"
+  ];
+
+  rawSanitizedFlakeSrc = lib.cleanSourceWith {
     src = ../.;
     filter = path: type:
       let
-        rel = lib.removePrefix (toString ../. + "/") (toString path);
+        rootPrefix = toString ../. + "/";
+        rel = lib.removePrefix rootPrefix (toString path);
         base = builtins.baseNameOf path;
+        topDir = builtins.head (lib.splitString "/" rel);
+        notIgnored =
+          !(builtins.elem base [
+            ".git"
+            "target"
+            "__pycache__"
+          ])
+          && !(lib.hasPrefix "result" base)
+          && !(lib.hasSuffix ".pyc" base)
+          && !(lib.hasSuffix ".pyo" base)
+          && !(lib.hasSuffix ".backup" base)
+          && lib.cleanSourceFilter path type;
+        isAllowed =
+          builtins.elem topDir allowlistedFullDirs
+          || builtins.elem rel allowlistedTopFiles
+          || builtins.elem rel allowlistedExactPaths
+          || lib.hasPrefix "docs/assets/" rel
+          || lib.hasPrefix "vms/googlebook-os/graphics/virglrenderer/" rel;
       in
-      !(builtins.elem base [
-        ".git"
-        ".github"
-        ".claude"
-        ".codex"
-        "desktop-backup"
-        "public-sync"
-        "target"
-      ])
-      && !(lib.hasPrefix "result" base)
-      && !(lib.hasPrefix "desktop-backup/" rel)
-      && lib.cleanSourceFilter path type;
+      notIgnored && isAllowed;
   };
+
+  sanitizedFlakeSrc =
+    pkgs.runCommandLocal "ringo-installer-flake-src" { } (''
+      mkdir -p "$out"
+      cp -a ${rawSanitizedFlakeSrc}/. "$out/"
+      chmod -R u+w "$out"
+    '' + lib.optionalString hasPublicOverlay ''
+      cp -a --no-preserve=ownership ${lib.cleanSource ../public-sync/overlay}/. "$out/"
+      chmod -R u+w "$out"
+    '');
 
   # Ringo ダーク配色 (tuigreet の #0d1a2a + 5 色プリズム) と日本語フォントを備えた foot 設定。
   footConfig = pkgs.writeText "ringo-installer-foot.ini" ''
@@ -239,6 +315,7 @@ let
     pkgs.buildPackages.lndir
     pkgs.buildPackages.texinfo
     pkgs.buildPackages.libxml2.bin
+    pkgs.buildPackages.libxml2.dev
     pkgs.buildPackages.nukeReferences
     pkgs.buildPackages.installShellFiles
     pkgs.perl
@@ -270,7 +347,11 @@ let
     pkgs.util-linux
     pkgs.mkpasswd
     pkgs.nixos-install-tools
-  ] ++ pkgs.kmod.all;
+    pkgs.babelfish
+    pkgs.emptyDirectory
+  ]
+  ++ pkgs.kmod.all
+  ++ ((pkgs.formats.toml { }).generate "ringo-iso-toml-probe.toml" { a = 1; }).nativeBuildInputs;
 in
 {
   imports = [

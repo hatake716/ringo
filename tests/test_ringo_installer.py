@@ -129,6 +129,43 @@ class RingoInstallerTests(unittest.TestCase):
             self.assertFalse(data["features"]["extraStorage"], f"SP={sp_num}")
             self.assertFalse(data["features"]["wifiDisabledDesktopNet"], f"SP={sp_num}")
 
+    def test_iso_sanitized_flake_src_is_clean_and_self_contained(self) -> None:
+        build = subprocess.run(
+            [
+                "nix",
+                "build",
+                "--no-link",
+                "--no-update-lock-file",
+                "--print-out-paths",
+                f"{REPO_ROOT}#nixosConfigurations.ringo-installer.config.environment.etc.\"ringo-installer/flake-src\".source",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        src_dir = Path(build.stdout.strip())
+        self.assertTrue((src_dir / "flake.nix").is_file())
+        self.assertTrue((src_dir / "flake.lock").is_file())
+        self.assertTrue((src_dir / "configuration.nix").is_file())
+        self.assertTrue((src_dir / "home" / "ringo-user.nix").is_file())
+        self.assertTrue((src_dir / "restore" / "fan-studio" / "profiles.json").is_file())
+        # Only generic ringo-user.nix should be present under home/
+        home_entries = sorted(p.name for p in (src_dir / "home").iterdir())
+        self.assertEqual(home_entries, ["ringo-user.nix"])
+        # Private/dev-machine files must never leak into the ISO flake-src
+        for forbidden in [
+            "sp-mode-overrides.json",
+            "AGENTS.md",
+            "CLAUDE.md",
+            "nixos-restore.sh",
+            "desktop-backup",
+            "public-sync",
+            "docs/SYSTEM_PROFILE.txt",
+            "docs/OPERATIONS.md",
+            "docs/BOOT-PERFORMANCE.md",
+        ]:
+            self.assertFalse((src_dir / forbidden).exists(), f"unexpected path in ISO flake-src: {forbidden}")
+
 
 if __name__ == "__main__":
     unittest.main()
