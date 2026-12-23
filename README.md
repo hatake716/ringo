@@ -193,11 +193,164 @@
 
 ### 2. Ringo OS インストールメディア (ISO) をビルドする
 
+> **前提条件・推奨スペック**
+> - 対象アーキテクチャ: **x86_64 (amd64)**
+> - 空きストレージ: **40〜50 GB 以上**（ビルド中間キャッシュ + 出力 ISO 約 8.3 GiB）
+> - メモリ: **8 GB 以上（16 GB 推奨）**（Rust 製コンポジタ・GTK4 アプリ群をソースからビルドするため）
+> - 書き込み用 USB メモリ: **16 GB 以上**
+>
+> Ringo OS の ISO 定義は NixOS Flake ですが、NixOS 以外の OS（Windows / Debian・Ubuntu / Arch Linux）でも **Docker コンテナ（`nixos/nix`）** または **各 OS の Nix パッケージマネージャー / WSL2** を使って同じ ISO をそのままビルドできます。ホスト環境へ Nix を直接入れたくない場合は **Docker 方式** を推奨します。
+
+#### NixOS の場合
+
 ```bash
 nix build github:hatake716/ringo#installer-iso
 ```
 
-生成された `result/iso/*.iso` を USB メモリへ書き込んで起動すると、対話型インストーラーが自動で立ち上がります。
+出力先: `result/iso/ringo-installer-*.iso`
+
+#### Windows の場合（Docker Desktop / WSL2）
+
+- **方法 A: Docker Desktop（ホスト・WSL2 へ Nix を個別導入せずビルド）**
+
+  [Docker Desktop for Windows](https://www.docker.com/products/docker-desktop/)（WSL2 バックエンド有効）を起動し、PowerShell で実行します。
+
+  ```powershell
+  mkdir -Force .\out
+  docker run --rm `
+    -v ringo-nix-store:/nix `
+    -v "${PWD}/out:/out" `
+    nixos/nix:latest `
+    sh -euxc 'nix --extra-experimental-features "nix-command flakes" --option sandbox false --option filter-syscalls false build github:hatake716/ringo#installer-iso --out-link /tmp/ringo-iso && cp -L /tmp/ringo-iso/iso/*.iso /out/ && chmod 0644 /out/*.iso'
+  ```
+
+  出力先: `.\out\ringo-installer-*.iso`（ビルド後にキャッシュ用ボリュームを削除する場合: `docker volume rm ringo-nix-store`）
+
+- **方法 B: WSL2（Ubuntu）+ Nix パッケージマネージャー**
+
+  1. PowerShell（管理者）で WSL2 に Ubuntu を導入します（メモリ不足を防ぐため、必要に応じて `%USERPROFILE%\.wslconfig` に `memory=12GB` / `swap=8GB` 等を設定してください）。
+
+     ```powershell
+     wsl --install -d Ubuntu
+     ```
+
+  2. Ubuntu (WSL2) ターミナルで Nix を導入します（`systemd` が無効な WSL2 環境では `--daemon` の代わりに `--no-daemon` を指定）。
+
+     ```bash
+     sudo apt update && sudo apt install -y curl xz-utils
+     sh <(curl --proto '=https' --tlsv1.2 -L https://nixos.org/nix/install) --daemon
+     ```
+
+  3. Ubuntu (WSL2) ターミナルを開き直し、ISO をビルドして Windows 側へコピーします。
+
+     ```bash
+     nix --extra-experimental-features "nix-command flakes" \
+       build github:hatake716/ringo#installer-iso
+
+     # Windows のダウンロードフォルダへコピー（<Windowsユーザー名> を置換）
+     cp -L result/iso/*.iso "/mnt/c/Users/<Windowsユーザー名>/Downloads/"
+     ```
+
+#### Debian / Ubuntu の場合
+
+- **方法 A: Docker コンテナでビルド（ホストに Nix を入れない・推奨）**
+
+  ```bash
+  sudo apt update && sudo apt install -y docker.io
+  sudo systemctl enable --now docker
+
+  mkdir -p ./out
+  sudo docker run --rm \
+    -v ringo-nix-store:/nix \
+    -v "$PWD/out:/out" \
+    nixos/nix:latest \
+    sh -euxc '
+      nix --extra-experimental-features "nix-command flakes" \
+        --option sandbox false \
+        --option filter-syscalls false \
+        build github:hatake716/ringo#installer-iso \
+        --out-link /tmp/ringo-iso
+      cp -L /tmp/ringo-iso/iso/*.iso /out/
+      chmod 0644 /out/*.iso
+    '
+  ```
+
+  出力先: `./out/ringo-installer-*.iso`（キャッシュ削除: `sudo docker volume rm ringo-nix-store`。`podman` でも同等の引数で実行できます）
+
+- **方法 B: Nix パッケージマネージャーを直接導入してビルド**
+
+  ```bash
+  sudo apt update && sudo apt install -y curl xz-utils
+  sh <(curl --proto '=https' --tlsv1.2 -L https://nixos.org/nix/install) --daemon
+  ```
+
+  シェルを開き直したあと、以下を実行します（出力先: `result/iso/ringo-installer-*.iso`）。
+
+  ```bash
+  nix --extra-experimental-features "nix-command flakes" \
+    build github:hatake716/ringo#installer-iso
+  ```
+
+#### Arch Linux の場合
+
+- **方法 A: Docker コンテナでビルド（ホストに Nix を入れない）**
+
+  ```bash
+  sudo pacman -S --needed docker
+  sudo systemctl enable --now docker
+
+  mkdir -p ./out
+  sudo docker run --rm \
+    -v ringo-nix-store:/nix \
+    -v "$PWD/out:/out" \
+    nixos/nix:latest \
+    sh -euxc '
+      nix --extra-experimental-features "nix-command flakes" \
+        --option sandbox false \
+        --option filter-syscalls false \
+        build github:hatake716/ringo#installer-iso \
+        --out-link /tmp/ringo-iso
+      cp -L /tmp/ringo-iso/iso/*.iso /out/
+      chmod 0644 /out/*.iso
+    '
+  ```
+
+  出力先: `./out/ringo-installer-*.iso`（キャッシュ削除: `sudo docker volume rm ringo-nix-store`）
+
+- **方法 B: `pacman` から公式 `nix` パッケージを導入してビルド**
+
+  ```bash
+  sudo pacman -S --needed nix
+  sudo usermod -aG nix-users "$USER"
+  sudo systemctl enable --now nix-daemon.socket
+  ```
+
+  グループ反映のため一度ログインし直したあと（必要に応じて `source /etc/profile.d/nix-daemon.sh` を実行）、以下でビルドします（出力先: `result/iso/ringo-installer-*.iso`）。
+
+  ```bash
+  nix --extra-experimental-features "nix-command flakes" \
+    build github:hatake716/ringo#installer-iso
+  ```
+
+  > **Tip**: Arch Linux は既定で `/tmp` が RAM 上の `tmpfs` のため、メモリ容量が少ない環境では `sudo systemctl edit nix-daemon.service` で `[Service]` に `Environment="TMPDIR=/var/tmp"` を追記し、`sudo systemctl restart nix-daemon.service` してからビルドすると `/tmp` 容量不足を防げます。
+
+#### 生成された ISO を USB メモリへ書き込む
+
+- **Linux（NixOS / Debian / Ubuntu / Arch 共通）**
+
+  ```bash
+  # 接続した 16 GB 以上の USB メモリのデバイス名（例: /dev/sdX）を確認
+  lsblk -d -o NAME,SIZE,MODEL,TRAN,RM
+
+  # ISO を書き込み（/dev/sdX は必ず確認した USB デバイスへ置換）
+  sudo dd if=result/iso/ringo-installer-*.iso of=/dev/sdX bs=4M status=progress oflag=sync
+  # ※ Docker 方式で出力した場合は if=./out/ringo-installer-*.iso を指定
+  ```
+
+- **Windows**
+  - [Rufus](https://rufus.ie/)（書き込み方式の確認画面では **「DD イメージモードで書き込む」** を選択）または [balenaEtcher](https://etcher.balena.io/) で 16 GB 以上の USB メモリへ書き込みます。
+
+書き込んだ USB メモリから PC を起動すると、対話型インストーラーが自動で立ち上がります。
 
 ### 3. 独自アプリを個別にビルド・試用する
 
