@@ -1,0 +1,1977 @@
+//! Dynamic GTK4 CSS generator faithfully modeled on the GNOME Shell Ringo macOS theme:
+//! - `desktop/ringo/extensions/ringo-desktop/lib/glass/palette.js` & `tokens.js`
+//! - `desktop/ringo/extensions/ringo-desktop/stylesheet.css` & `stylesheet-widgets.css`
+//! - `desktop/ringo/extensions/ringo-desktop/lib/dock/config.js`
+//! - `apps/ringo-notch-rs/assets/stylesheet.css`
+//!
+//! Every surface's transparency is synced 1-to-1 with `/org/ringo/shell/extensions/liquid-glass/`
+//! (`top-bar-tint-strength`, `dock-tint-strength`, `desktop-widget-tint-strength`,
+//! `quick-settings-tint-strength`, `notification-tint-strength`, `panel-menu-tint-strength`,
+//! `osd-tint-strength`) and `/org/ringo/shell/extensions/desktop/glass-tint`.
+
+use ringo_common::color::{parse_hex_rgb, rgb_to_hex};
+use ringo_ipc::{AppearanceMode, LiquidGlassSettings, MatugenSurfaceTokens};
+
+const GLASS_RGB_DARK: [u8; 3] = [38, 41, 49];
+const BAR_RGB_DARK: [u8; 3] = [14, 16, 22];
+const DOCK_RGB_DARK: [u8; 3] = [42, 45, 54];
+const GLASS_RGB_LIGHT: [u8; 3] = [246, 246, 248];
+const BAR_RGB_LIGHT: [u8; 3] = [246, 246, 248];
+const DOCK_RGB_LIGHT: [u8; 3] = [246, 246, 248];
+
+fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f64) -> [u8; 3] {
+    let u = t.clamp(0.0, 1.0);
+    [
+        (a[0] as f64 + (b[0] as f64 - a[0] as f64) * u).round().clamp(0.0, 255.0) as u8,
+        (a[1] as f64 + (b[1] as f64 - a[1] as f64) * u).round().clamp(0.0, 255.0) as u8,
+        (a[2] as f64 + (b[2] as f64 - a[2] as f64) * u).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn rgba(rgb: [u8; 3], alpha: f64) -> String {
+    format!("rgba({}, {}, {}, {:.3})", rgb[0], rgb[1], rgb[2], alpha.clamp(0.0, 1.0))
+}
+
+fn rgb_luma([r, g, b]: [u8; 3]) -> f64 {
+    let lin = |c: u8| {
+        let s = c as f64 / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+}
+
+/// Maps a 0.0..=1.0 Liquid Glass tint strength slider to surface alpha over our frosted backdrop:
+/// - At `0.0`: crystal-clear frosted glass (`0.14`) so the blurred backdrop & specular rim shine.
+/// - At `0.79`: rich macOS frosted glass (`0.76`).
+/// - At `1.0`: opaque-tinted macOS glass (`0.94`).
+pub fn glass_surface_alpha(tint: f64, min_a: f64, max_a: f64) -> f64 {
+    let t = tint.clamp(0.0, 1.0);
+    (min_a + (max_a - min_a) * t).clamp(0.0, 1.0)
+}
+
+/// Exact menu bar alpha formula from `desktop/ringo/extensions/ringo-desktop/lib/glass/palette.js`:
+/// Light: `0.02 + 0.60 * t^2`, Dark: `0.02 + 0.50 * t^2`.
+pub fn bar_alpha(tint: f64, mode: AppearanceMode) -> f64 {
+    let t = tint.clamp(0.0, 1.0);
+    match mode {
+        AppearanceMode::Light => (0.02 + 0.60 * t * t).clamp(0.02, 0.75),
+        AppearanceMode::Dark => (0.02 + 0.50 * t * t).clamp(0.02, 0.65),
+    }
+}
+
+/// Exact Liquid Glass color components for the Dock pill, shared between CSS and the
+/// dynamic expanding Cairo backdrop so light/dark mode, Liquid Glass tint, and high-contrast
+/// always remain 1-to-1 synchronized.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DockPillStyle {
+    pub bg: [f64; 4],
+    pub border: [f64; 4],
+    pub rim_top: [f64; 4],
+    pub rim_bottom: [f64; 4],
+    pub dot: [f64; 4],
+    pub dot_focused: [f64; 4],
+    pub sep: [f64; 4],
+    pub tile_bg: [f64; 4],
+    pub tile_border: [f64; 4],
+}
+
+fn rgba01(rgb: [u8; 3], alpha: f64) -> [f64; 4] {
+    [
+        rgb[0] as f64 / 255.0,
+        rgb[1] as f64 / 255.0,
+        rgb[2] as f64 / 255.0,
+        alpha.clamp(0.0, 1.0),
+    ]
+}
+
+pub fn compute_dock_pill_style(
+    mode: AppearanceMode,
+    lg: &LiquidGlassSettings,
+    accent_hex: &str,
+    high_contrast: bool,
+) -> DockPillStyle {
+    let is_light = mode == AppearanceMode::Light;
+    let base_dock = if is_light { DOCK_RGB_LIGHT } else { DOCK_RGB_DARK };
+    let t_dock = lg.dock_tint.clamp(0.0, 1.0);
+    let t_shared = lg.shared_tint.clamp(0.0, 1.0);
+    let eff_dock = mix_rgb([166, 158, 162], base_dock, t_dock);
+    let dock_a = if high_contrast {
+        1.0
+    } else {
+        glass_surface_alpha(lg.dock_tint, 0.14, 0.90)
+    };
+    let border = if is_light {
+        rgba01([0, 0, 0], 0.12)
+    } else {
+        rgba01([255, 255, 255], 0.30 - 0.12 * t_shared)
+    };
+    let rim_top = rgba01(
+        [255, 255, 255],
+        if is_light { 0.84 - 0.16 * t_dock } else { 0.44 - 0.14 * t_dock },
+    );
+    let rim_bottom = rgba01(
+        [0, 0, 0],
+        if is_light { 0.18 - 0.04 * t_dock } else { 0.30 - 0.06 * t_dock },
+    );
+    let dot = if is_light {
+        rgba01([0, 0, 0], 0.55)
+    } else {
+        rgba01([255, 255, 255], 0.82)
+    };
+    let accent_rgb = parse_hex_rgb(accent_hex).unwrap_or([10, 132, 255]);
+    let dot_focused = rgba01(accent_rgb, 1.0);
+    let sep = if is_light {
+        rgba01([0, 0, 0], 0.16)
+    } else {
+        rgba01([255, 255, 255], 0.28)
+    };
+    let tile_bg = rgba01([255, 255, 255], 0.14);
+    let tile_border = if is_light {
+        rgba01([0, 0, 0], 0.14 - 0.04 * t_shared)
+    } else {
+        rgba01([255, 255, 255], 0.30 - 0.12 * t_shared)
+    };
+    DockPillStyle {
+        bg: rgba01(eff_dock, dock_a),
+        border,
+        rim_top,
+        rim_bottom,
+        dot,
+        dot_focused,
+        sep,
+        tile_bg,
+        tile_border,
+    }
+}
+
+/// Notch-specific appearance settings synced from `~/.config/notchnux/config.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotchStyleConfig {
+    pub blur: notchnux_core::config::BlurConfig,
+}
+
+impl Default for NotchStyleConfig {
+    fn default() -> Self {
+        Self {
+            blur: notchnux_core::config::BlurConfig {
+                enabled: false,
+                ..notchnux_core::config::BlurConfig::default()
+            },
+        }
+    }
+}
+
+pub fn build_css(
+    mode: AppearanceMode,
+    lg: &LiquidGlassSettings,
+    accent_hex: &str,
+    matugen: &MatugenSurfaceTokens,
+    wallpaper_luma: f64,
+    high_contrast: bool,
+) -> String {
+    build_css_with_notch(
+        mode,
+        lg,
+        accent_hex,
+        matugen,
+        wallpaper_luma,
+        high_contrast,
+        &NotchStyleConfig::default(),
+    )
+}
+
+pub fn build_css_with_notch(
+    mode: AppearanceMode,
+    lg: &LiquidGlassSettings,
+    accent_hex: &str,
+    matugen: &MatugenSurfaceTokens,
+    wallpaper_luma: f64,
+    high_contrast: bool,
+    notch: &NotchStyleConfig,
+) -> String {
+    let is_light = mode == AppearanceMode::Light;
+    let base_glass = if is_light { GLASS_RGB_LIGHT } else { GLASS_RGB_DARK };
+    let base_bar = if is_light { BAR_RGB_LIGHT } else { BAR_RGB_DARK };
+    let base_dock = if is_light { DOCK_RGB_LIGHT } else { DOCK_RGB_DARK };
+
+    // Apply Matugen wallpaper surface tinting identically to `glass/palette.js::matugenSurfaceOverrides`.
+    let eff_glass = if matugen.active {
+        matugen
+            .surface_container
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .map(|sc| mix_rgb(base_glass, sc, if is_light { 0.22 } else { 0.28 }))
+            .unwrap_or(base_glass)
+    } else {
+        base_glass
+    };
+    let eff_bar = if matugen.active {
+        matugen
+            .surface
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .map(|s| mix_rgb(base_bar, s, if is_light { 0.18 } else { 0.20 }))
+            .unwrap_or(base_bar)
+    } else {
+        base_bar
+    };
+
+    // Dock tint mixes neutral frosted glass [166,158,162] -> DOCK_COLORS[v].rgb by dock_tint.
+    let t_dock = lg.dock_tint.clamp(0.0, 1.0);
+    let eff_dock = mix_rgb([166, 158, 162], base_dock, t_dock);
+
+    let accent = if parse_hex_rgb(accent_hex).is_some() {
+        accent_hex.to_string()
+    } else {
+        "#0a84ff".to_string()
+    };
+    let accent_fg = if matugen.active {
+        matugen.on_primary.as_deref().unwrap_or("#ffffff").to_string()
+    } else if is_light {
+        "#1c1c1e".to_string()
+    } else {
+        "#ffffff".to_string()
+    };
+    // Notch is ALWAYS dark glass unless a BlurPreset overrides tint/alpha.
+    // Notch accent always stays in sync with the system Appearance accent color.
+    let notch_accent = if matugen.active {
+        matugen
+            .dark_primary
+            .as_deref()
+            .filter(|h| parse_hex_rgb(h).is_some())
+            .unwrap_or(&accent)
+            .to_string()
+    } else {
+        accent.clone()
+    };
+    let notch_accent_fg = if matugen.active {
+        matugen
+            .dark_on_primary
+            .as_deref()
+            .filter(|h| parse_hex_rgb(h).is_some())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if parse_hex_rgb(&notch_accent).map(rgb_luma).unwrap_or(0.0) > 0.36 {
+                    "#0d0d10".to_string()
+                } else {
+                    "#ffffff".to_string()
+                }
+            })
+    } else if parse_hex_rgb(&notch_accent).map(rgb_luma).unwrap_or(0.0) > 0.36 {
+        "#0d0d10".to_string()
+    } else {
+        "#ffffff".to_string()
+    };
+
+    // Exact Light/Dark ink & module colors from `glass/tokens.js` & `glass/palette.js`.
+    let t_shared = lg.shared_tint.clamp(0.0, 1.0);
+    let edge_alpha = if is_light {
+        0.14 - 0.04 * t_shared
+    } else {
+        0.30 - 0.12 * t_shared
+    };
+    let edge_rgb = if is_light { [0u8, 0, 0] } else { [255u8, 255, 255] };
+    let edge = rgba(edge_rgb, edge_alpha);
+
+    // Directional macOS Liquid Glass rim (`glassRim` in palette.js).
+    let rim_top = rgba([255, 255, 255], if is_light { 0.80 - 0.18 * t_shared } else { 0.40 - 0.14 * t_shared });
+    let rim_bottom = rgba([0, 0, 0], if is_light { 0.16 - 0.04 * t_shared } else { 0.28 - 0.06 * t_shared });
+    let dock_rim_top = rgba([255, 255, 255], if is_light { 0.84 - 0.16 * t_dock } else { 0.44 - 0.14 * t_dock });
+    let dock_rim_bottom = rgba([0, 0, 0], if is_light { 0.18 - 0.04 * t_dock } else { 0.30 - 0.06 * t_dock });
+
+    let (fg, fg_muted, fg_faint) = if is_light {
+        ("rgba(0, 0, 0, 0.85)", "rgba(0, 0, 0, 0.62)", "rgba(0, 0, 0, 0.40)")
+    } else {
+        ("rgba(255, 255, 255, 0.95)", "rgba(255, 255, 255, 0.70)", "rgba(255, 255, 255, 0.44)")
+    };
+
+    // Per-surface synced alpha values (High Contrast forces opaque 1.0 surfaces per APPEARANCE.md).
+    let top_bar_a = if high_contrast { 1.0 } else { bar_alpha(lg.top_bar_tint, mode) };
+    let dock_a = if high_contrast { 1.0 } else { glass_surface_alpha(lg.dock_tint, 0.14, 0.90) };
+    let widget_a = if high_contrast { 1.0 } else { glass_surface_alpha(lg.desktop_widget_tint, 0.18, 0.92) };
+    let cc_a = if high_contrast { 1.0 } else { glass_surface_alpha(lg.quick_settings_tint, 0.22, 0.94) };
+    let nc_a = if high_contrast { 1.0 } else { glass_surface_alpha(lg.notification_tint, 0.22, 0.92) };
+    let menu_a = if high_contrast { 1.0 } else { glass_surface_alpha(lg.panel_menu_tint, 0.28, 0.95) };
+    let osd_a = if high_contrast { 1.0 } else { glass_surface_alpha(lg.osd_tint, 0.24, 0.92) };
+    let notch_a = if high_contrast {
+        1.0
+    } else {
+        (0.76 + 0.22 * t_shared).clamp(0.76, 0.98)
+    };
+    let (notch_bg, notch_border, notch_text_shadow) = if high_contrast {
+        (
+            rgba([13, 13, 16], 1.0),
+            "rgba(255, 255, 255, 0.16)".to_string(),
+            "none".to_string(),
+        )
+    } else if notch.blur.enabled {
+        let preset = notchnux_core::config::blur_preset(&notch.blur.preset);
+        let shadow = if preset.id == "liquid" {
+            "0 1px 2px rgba(0, 0, 0, 0.42)".to_string()
+        } else {
+            "none".to_string()
+        };
+        (
+            format!("rgba({}, {:.3})", preset.tint, preset.alpha),
+            format!("rgba(255, 255, 255, {:.3})", preset.rim),
+            shadow,
+        )
+    } else {
+        (
+            rgba([13, 13, 16], notch_a),
+            "rgba(255, 255, 255, 0.06)".to_string(),
+            "none".to_string(),
+        )
+    };
+
+    // Effective top-bar luminance (`menu-bar.js` formula: blend wallpaper luma with bar tint).
+    let eff_bar_luma = wallpaper_luma.clamp(0.0, 1.0) * (1.0 - top_bar_a) + rgb_luma(eff_bar) * top_bar_a;
+    let dark_panel_glyphs = eff_bar_luma > 0.60;
+    let (panel_fg, panel_hover, panel_active, panel_shadow) = if dark_panel_glyphs {
+        (
+            "rgba(0, 0, 0, 0.85)",
+            "rgba(0, 0, 0, 0.08)",
+            "rgba(0, 0, 0, 0.14)",
+            "none",
+        )
+    } else {
+        (
+            "#ffffff",
+            "rgba(255, 255, 255, 0.14)",
+            "rgba(255, 255, 255, 0.22)",
+            "0 1px 2px rgba(0, 0, 0, 0.28)",
+        )
+    };
+    let panel_bg = rgba(eff_bar, top_bar_a);
+    let warn_color = if is_light { "#ff8d28" } else { "#ff9f0a" };
+
+    // Dock indicator & separator colors (`dock/config.js`).
+    let (dock_dot, dock_sep, dock_border) = if is_light {
+        ("rgba(0, 0, 0, 0.55)", "rgba(0, 0, 0, 0.16)", "rgba(0, 0, 0, 0.12)")
+    } else {
+        ("rgba(255, 255, 255, 0.82)", "rgba(255, 255, 255, 0.28)", edge.as_str())
+    };
+    let dock_bg = rgba(eff_dock, dock_a);
+
+    // Control Center inner modules (`glass/tokens.js`).
+    let module_a = if is_light { 0.25 + 0.40 * lg.quick_settings_tint } else { 0.07 + 0.05 * lg.quick_settings_tint };
+    let (tile_bg, tile_hover, tile_border, icon_circle_bg, slider_track, slider_knob) = if is_light {
+        (
+            rgba([255, 255, 255], module_a),
+            rgba([255, 255, 255], (module_a + 0.20).min(1.0)),
+            "rgba(0, 0, 0, 0.06)".to_string(),
+            "rgba(0, 0, 0, 0.08)".to_string(),
+            "rgba(0, 0, 0, 0.11)".to_string(),
+            "#e5e5ea".to_string(),
+        )
+    } else {
+        (
+            "rgba(255, 255, 255, 0.08)".to_string(),
+            "rgba(255, 255, 255, 0.14)".to_string(),
+            "rgba(255, 255, 255, 0.11)".to_string(),
+            "rgba(255, 255, 255, 0.16)".to_string(),
+            "rgba(255, 255, 255, 0.15)".to_string(),
+            "#ffffff".to_string(),
+        )
+    };
+
+    // Widget specific surfaces (`glass.js:468-490`):
+    // - General glass widgets use `desktop_widget_tint` over frosted blurred wallpaper.
+    // - Calendar stays crisp white in Light Mode, dark glass in Dark Mode, crimson today circle `#be2540`.
+    // - Weather uses macOS sky-blue card with white text.
+    let widget_bg = rgba(eff_glass, widget_a);
+    let cal_bg = if is_light {
+        rgba([255, 255, 255], (0.76 + 0.24 * lg.desktop_widget_tint).clamp(0.76, 1.0))
+    } else {
+        rgba(eff_glass, (0.68 + 0.28 * lg.desktop_widget_tint).clamp(0.68, 0.96))
+    };
+    let cal_title_fg = if is_light { "#901d33" } else { "#ff919e" };
+    let weather_rgb = if is_light { [35u8, 87, 134] } else { [25u8, 62, 99] };
+    let weather_bg = rgba(weather_rgb, (0.72 + 0.26 * lg.desktop_widget_tint).clamp(0.72, 0.98));
+
+    let cc_bg = rgba(eff_glass, cc_a);
+    let nc_bg = rgba(eff_glass, nc_a);
+    let menu_bg = rgba(eff_glass, menu_a);
+    let osd_bg = rgba(eff_glass, osd_a);
+    let dialog_bg = rgba(eff_glass, (0.86 + 0.10 * t_shared).clamp(0.86, 0.96));
+    let accent_soft = parse_hex_rgb(&accent)
+        .map(|rgb| rgba(rgb, if is_light { 0.18 } else { 0.28 }))
+        .unwrap_or_else(|| "rgba(10, 132, 255, 0.22)".to_string());
+    let notch_accent_soft = parse_hex_rgb(&notch_accent)
+        .map(|rgb| rgba(rgb, 0.26))
+        .unwrap_or_else(|| "rgba(122, 162, 255, 0.26)".to_string());
+    let hover_subtle = if is_light { "rgba(0, 0, 0, 0.07)" } else { "rgba(255, 255, 255, 0.10)" };
+    let light_accent_pill = parse_hex_rgb(&accent)
+        .map(|rgb| rgb_to_hex(mix_rgb(rgb, [255, 255, 255], if is_light && !matugen.active { 0.28 } else { 0.0 })))
+        .unwrap_or_else(|| accent.clone());
+    let slider_accent_rgb = parse_hex_rgb(&light_accent_pill).unwrap_or([10, 132, 255]);
+    let slider_fill_top = rgb_to_hex(mix_rgb(slider_accent_rgb, [255, 255, 255], 0.12));
+    let slider_fill_bottom = if is_light {
+        light_accent_pill.clone()
+    } else {
+        rgb_to_hex(mix_rgb(slider_accent_rgb, [0, 0, 0], 0.10))
+    };
+    let slider_fill_highlight = rgba([255, 255, 255], if is_light { 0.34 } else { 0.24 });
+    let slider_hover_border = rgba(slider_accent_rgb, if is_light { 0.70 } else { 0.80 });
+    let slider_hover_glow = rgba(slider_accent_rgb, if is_light { 0.22 } else { 0.30 });
+
+    format!(
+        r#"
+/* Ringo Shell macOS Liquid Glass CSS (mode={mode:?}, top_bar={:.2}, dock={:.2}, widgets={:.2}, cc={:.2}) */
+@define-color accent_bg_color {light_accent_pill};
+@define-color accent_fg_color {accent_fg};
+@define-color accent_color {accent};
+@define-color liquid_accent {light_accent_pill};
+
+:root {{
+    --accent-bg-color: {light_accent_pill};
+    --accent-fg-color: {accent_fg};
+    --accent-color: {accent};
+}}
+
+window.ringo-layer,
+window.ringo-layer.background,
+window.ringo-layer:backdrop,
+window.ringo-layer.background:backdrop,
+window.ringo-ctx-backdrop,
+window.ringo-ctx-backdrop.background,
+window.ringo-ctx-backdrop:backdrop,
+window.ringo-ctx-backdrop.background:backdrop,
+window.ringo-layer > box,
+window.ringo-layer > overlay,
+window.ringo-layer > fixed {{
+    background: transparent;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    outline: none;
+}}
+
+/* ---- Top Menu Bar (32px, GNOME Shell #panel parity) ---- */
+.ringo-panel-wrap {{
+    background: transparent;
+    background-color: transparent;
+    border-radius: 0;
+}}
+
+.ringo-panel {{
+    background-color: {panel_bg};
+    color: {panel_fg};
+    padding: 0 10px;
+    min-height: 32px;
+    font-family: "Geist", "IBM Plex Sans JP", "Noto Sans CJK JP", sans-serif;
+    font-size: 13px;
+    font-weight: 500;
+    box-shadow: inset 0 -1px 0 rgba({er}, {eg}, {eb}, 0.08);
+}}
+
+.ringo-panel label {{
+    color: {panel_fg};
+    text-shadow: {panel_shadow};
+}}
+
+.ringo-panel image,
+.ringo-panel .ringo-panel-glyph {{
+    color: {panel_fg};
+}}
+
+.ringo-panel button,
+.ringo-panel menubutton > button {{
+    background: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 6px;
+    color: {panel_fg};
+    padding: 0 8px;
+    min-height: 24px;
+    min-width: 24px;
+    margin: 3px 0;
+    box-shadow: none;
+    transition: background-color 120ms ease;
+}}
+
+.ringo-panel menubutton.ringo-panel-logo-btn > button {{
+    padding: 0 9px;
+}}
+
+.ringo-panel button.ringo-panel-icon-btn,
+.ringo-panel .ringo-tray button.ringo-tray-btn {{
+    padding: 0 6px;
+    min-width: 24px;
+}}
+
+.ringo-panel button.ringo-panel-clock-btn {{
+    padding: 0 8px;
+}}
+
+.ringo-panel button:hover,
+.ringo-panel menubutton > button:hover {{
+    background-color: {panel_hover};
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+}}
+
+.ringo-panel button:active,
+.ringo-panel button:checked,
+.ringo-panel menubutton > button:active,
+.ringo-panel menubutton > button:checked {{
+    background-color: {panel_active};
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+}}
+
+.ringo-panel button:focus,
+.ringo-panel button:focus-visible,
+.ringo-panel menubutton > button:focus,
+.ringo-panel menubutton > button:focus-visible {{
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+}}
+
+/* Per-monitor adaptive Menu Bar glyph contrast (independent per monitor wallpaper luma). */
+.ringo-panel.macos-panel-dark,
+.ringo-panel.macos-panel-dark label,
+.ringo-panel.macos-panel-dark image,
+.ringo-panel.macos-panel-dark .ringo-panel-glyph,
+.ringo-panel.macos-panel-dark button,
+.ringo-panel.macos-panel-dark menubutton > button,
+.ringo-panel.macos-panel-dark .ringo-app-title {{
+    color: rgba(0, 0, 0, 0.85);
+    text-shadow: none;
+}}
+
+.ringo-panel.macos-panel-dark button:hover,
+.ringo-panel.macos-panel-dark menubutton > button:hover {{
+    background-color: rgba(0, 0, 0, 0.08);
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}}
+
+.ringo-panel.macos-panel-light,
+.ringo-panel.macos-panel-light label,
+.ringo-panel.macos-panel-light image,
+.ringo-panel.macos-panel-light .ringo-panel-glyph,
+.ringo-panel.macos-panel-light button,
+.ringo-panel.macos-panel-light menubutton > button,
+.ringo-panel.macos-panel-light .ringo-app-title {{
+    color: #ffffff;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+}}
+
+.ringo-panel.macos-panel-light button:hover,
+.ringo-panel.macos-panel-light menubutton > button:hover {{
+    background-color: rgba(255, 255, 255, 0.14);
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}}
+
+.ringo-panel-warn {{
+    color: {warn_color};
+}}
+
+.ringo-app-title {{
+    font-weight: 700;
+    font-size: 13px;
+    padding: 0 7px;
+    color: {panel_fg};
+}}
+
+.ringo-ime-badge {{
+    font-size: 12px;
+    font-weight: 700;
+    padding: 0 6px;
+    min-width: 22px;
+    min-height: 20px;
+    border-radius: 5px;
+    border: 1px solid {panel_hover};
+}}
+
+.ringo-ime-badge.ime-active {{
+    background-color: {panel_active};
+}}
+
+.ringo-clock-label {{
+    font-weight: 500;
+    font-feature-settings: "tnum";
+}}
+
+/* ---- Popover Menus (Apple Menu, Global Menu, Dock Context Menu) ---- */
+popover.ringo-menu-popover > contents,
+popover > contents {{
+    background-color: {menu_bg};
+    color: {fg};
+    border-radius: 14px;
+    border: 1px solid {edge};
+    border-top-color: {rim_top};
+    border-bottom-color: {rim_bottom};
+    padding: 5px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+}}
+
+popover.ringo-menu-popover > arrow,
+popover > arrow {{
+    background-color: transparent;
+    border: none;
+}}
+
+.ringo-menu-item {{
+    background: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 8px;
+    color: {fg};
+    padding: 5px 10px;
+    min-height: 24px;
+    font-size: 13px;
+    font-weight: 400;
+    box-shadow: none;
+    transition: background-color 90ms ease, color 90ms ease;
+}}
+
+.ringo-menu-item:hover {{
+    background-color: {light_accent_pill};
+    color: {accent_fg};
+}}
+
+.ringo-menu-item:hover .ringo-menu-shortcut {{
+    color: {accent_fg};
+}}
+
+.ringo-menu-shortcut {{
+    color: {fg_faint};
+    font-size: 12px;
+    font-feature-settings: "tnum";
+    margin-left: 20px;
+}}
+
+.ringo-menu-sep {{
+    background-color: {edge};
+    min-height: 1px;
+    margin: 4px 8px;
+}}
+
+/* ---- NotchNux Island (authentic hanging obsidian notch: flat top flush with y=0, curved 22px bottom) ---- */
+.ringo-notch-wrap {{
+    background: transparent;
+    background-color: transparent;
+    padding: 0px 12px 12px 12px;
+}}
+
+.ringo-notch-wrap.peek {{
+    padding: 0px 14px 16px 14px;
+}}
+
+.ringo-notch-wrap.expanded {{
+    padding: 0px 18px 22px 18px;
+}}
+
+.ringo-notch-island {{
+    background-color: {notch_bg};
+    background-image: none;
+    color: #f4f4f6;
+    text-shadow: {notch_text_shadow};
+    border-radius: 0px 0px 22px 22px;
+    border: 1px solid {notch_border};
+    border-top: none;
+    padding: 0px 16px;
+    min-height: 34px;
+    min-width: 224px;
+    box-shadow: 0px 6px 14px rgba(0, 0, 0, 0.28);
+    outline: none;
+    transition: background-color 140ms ease, box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}}
+
+.ringo-notch-island.music {{
+    min-width: 300px;
+}}
+
+.ringo-notch-island.peek {{
+    border-radius: 0px 0px 24px 24px;
+    padding: 0px 16px 12px 16px;
+    min-width: 430px;
+    box-shadow: 0px 8px 22px rgba(0, 0, 0, 0.32);
+}}
+
+.ringo-notch-island.expanded {{
+    border-radius: 0px 0px 28px 28px;
+    padding: 0px 20px 20px 20px;
+    min-width: 620px;
+    box-shadow: 0px 10px 28px rgba(0, 0, 0, 0.35);
+}}
+
+.ringo-notch-badge {{
+    background-color: {notch_accent};
+    color: {notch_accent_fg};
+    font-size: 10px;
+    font-weight: 700;
+    border-radius: 999px;
+    padding: 0 5px;
+    min-height: 15px;
+}}
+
+.ringo-notch-eq-bar {{
+    background-color: {notch_accent};
+    border-radius: 99px;
+    min-width: 3px;
+}}
+
+.ringo-notch-shelf-drop {{
+    border: 1px dashed rgba(255, 255, 255, 0.22);
+    border-radius: 12px;
+    padding: 10px;
+    background-color: rgba(255, 255, 255, 0.04);
+}}
+
+.ringo-notch-shelf-drop.drag-hover {{
+    border-color: {notch_accent};
+    background-color: {notch_accent_soft};
+}}
+
+.ringo-notch-island button {{
+    background: transparent;
+    background-image: none;
+    border: none;
+    color: rgba(250, 250, 255, 0.94);
+    border-radius: 10px;
+    padding: 4px 8px;
+    box-shadow: none;
+    outline: none;
+    transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms ease;
+}}
+
+.ringo-notch-island button:hover {{
+    background-color: rgba(255, 255, 255, 0.12);
+    background-image: none;
+    border-color: transparent;
+    box-shadow: none;
+    outline: none;
+}}
+
+.ringo-notch-island button:active,
+.ringo-notch-island button:focus,
+.ringo-notch-island button:focus-visible {{
+    background-image: none;
+    box-shadow: none;
+    outline: none;
+}}
+
+.ringo-notch-island button.ringo-notch-pill-btn,
+.ringo-notch-island button.ringo-notch-pill-btn:hover,
+.ringo-notch-island button.ringo-notch-pill-btn:active,
+.ringo-notch-island button.ringo-notch-pill-btn:focus {{
+    background: transparent;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    outline: none;
+    padding: 0 4px;
+    margin: 0;
+    min-height: 34px;
+}}
+
+.ringo-notch-island.expanded button.ringo-notch-pill-btn {{
+    margin-bottom: 10px;
+}}
+
+.ringo-notch-island.peek button.ringo-notch-pill-btn {{
+    margin-bottom: 8px;
+}}
+
+.ringo-notch-accent {{
+    color: {notch_accent};
+}}
+
+.ringo-notch-pill-clock {{
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+    font-feature-settings: "tnum";
+    color: rgba(255, 255, 255, 0.92);
+}}
+
+.ringo-notch-pill-title {{
+    font-size: 12px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.90);
+}}
+
+.ringo-notch-pill-icon {{
+    color: rgba(255, 255, 255, 0.75);
+}}
+
+.ringo-notch-pill-notif-count {{
+    font-size: 12px;
+    font-weight: 700;
+    color: {notch_accent};
+}}
+
+.ringo-notch-pill-batt-pct {{
+    font-size: 12px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.88);
+}}
+
+.ringo-notch-priv {{
+    color: rgba(255, 255, 255, 0.85);
+}}
+
+.ringo-notch-priv.priv-green {{
+    color: #57d977;
+}}
+
+.ringo-notch-priv.priv-orange {{
+    color: #ff9f0a;
+}}
+
+.ringo-notch-priv.priv-red {{
+    color: #ff6b5e;
+}}
+
+.ringo-notch-pill-label {{
+    font-size: 12.5px;
+    font-weight: 600;
+    color: rgba(244, 244, 248, 0.94);
+}}
+
+.ringo-notch-peek-iconbin {{
+    min-width: 40px;
+    min-height: 40px;
+    border-radius: 11px;
+    background-color: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+}}
+
+.ringo-notch-tab-strip {{
+    background-color: rgba(255, 255, 255, 0.07);
+    border-radius: 12px;
+    padding: 3px;
+}}
+
+.ringo-notch-island button.ringo-notch-tab {{
+    padding: 6px 12px;
+    border-radius: 9px;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.54);
+    background-color: transparent;
+    border: 1px solid transparent;
+}}
+
+.ringo-notch-island button.ringo-notch-tab:hover {{
+    color: rgba(255, 255, 255, 0.88);
+    background-color: rgba(255, 255, 255, 0.06);
+}}
+
+.ringo-notch-island button.ringo-notch-tab.active {{
+    background-color: {notch_accent_soft};
+    border: 1px solid {notch_accent};
+    color: #ffffff;
+}}
+
+.ringo-notch-tab-count {{
+    margin-left: 5px;
+    padding: 0 6px;
+    border-radius: 9px;
+    background-color: {notch_accent};
+    color: {notch_accent_fg};
+    font-size: 10px;
+    font-weight: 700;
+}}
+
+.ringo-notch-island button.ringo-notch-tab.active .ringo-notch-tab-count {{
+    background-color: #ffffff;
+    color: #0d0d10;
+}}
+
+.ringo-notch-island button.ringo-notch-header-btn {{
+    min-width: 34px;
+    min-height: 34px;
+    padding: 0;
+    border-radius: 10px;
+    background-color: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: rgba(255, 255, 255, 0.70);
+}}
+
+.ringo-notch-island button.ringo-notch-header-btn:hover {{
+    color: #ffffff;
+    background-color: {notch_accent_soft};
+    border: 1px solid {notch_accent};
+}}
+
+.ringo-notch-island button.ringo-notch-power-btn:hover {{
+    color: #ffd3d3;
+    background-color: rgba(255, 92, 92, 0.22);
+    border: 1px solid rgba(255, 92, 92, 0.42);
+}}
+
+.ringo-notch-card {{
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 14px;
+    padding: 12px 14px;
+}}
+
+.ringo-notch-card .ringo-widget-weekday {{
+    color: rgba(255, 255, 255, 0.56);
+}}
+
+.ringo-notch-card .ringo-widget-day {{
+    color: rgba(255, 255, 255, 0.90);
+}}
+
+.ringo-notch-card .ringo-widget-day-today {{
+    background-color: {notch_accent};
+    color: {notch_accent_fg};
+    font-weight: 700;
+    border-radius: 999px;
+}}
+
+.ringo-notch-wp-thumb {{
+    border: 2px solid transparent;
+    border-radius: 10px;
+    padding: 3px;
+    background-color: rgba(255, 255, 255, 0.04);
+}}
+
+.ringo-notch-wp-thumb.active {{
+    border-color: {notch_accent};
+    background-color: {notch_accent_soft};
+}}
+
+.ringo-notch-cal-event {{
+    padding: 4px 8px;
+    border-radius: 8px;
+    background-color: rgba(255, 255, 255, 0.05);
+    border-left: 2px solid {notch_accent};
+}}
+
+.ringo-notch-card .ringo-widget-value {{
+    color: #ffffff;
+}}
+
+.ringo-notch-card .ringo-muted {{
+    color: rgba(255, 255, 255, 0.62);
+}}
+
+/* ---- macOS Liquid Glass Dock (24px radius, 6px bottom edge, 0px outer bottom pad, synced dock-tint-strength) ---- */
+.ringo-dock-outer {{
+    padding: 12px 14px 0px 14px;
+    background: transparent;
+}}
+
+.ringo-dock-frame {{
+    border-radius: 24px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+    background-color: {dock_bg};
+    border: 1px solid {dock_border};
+    border-top-color: {dock_rim_top};
+    border-bottom-color: {dock_rim_bottom};
+}}
+
+.ringo-dock-shell {{
+    background: transparent;
+    padding: 6px 11px 4px 11px;
+}}
+
+.ringo-dock-item.ringo-dock-focused .ringo-dock-dot,
+.ringo-dock-dot.ringo-dock-focused {{
+    min-width: 6px;
+    background-color: {accent};
+}}
+
+.ringo-dock-minimized {{
+    opacity: 0.92;
+    border-radius: 6px;
+    background-color: rgba(255, 255, 255, 0.14);
+    border: 1px solid {edge};
+    padding: 2px;
+    min-width: 0px;
+    min-height: 0px;
+}}
+
+tooltip.background {{
+    background-color: {menu_bg};
+    color: {fg};
+    border-radius: 10px;
+    border: 1px solid {edge};
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.26);
+}}
+
+@keyframes ringo-dock-bounce {{
+    0% {{ transform: translateY(0px) scale(1.0); }}
+    22% {{ transform: translateY(-14px) scale(1.10); }}
+    46% {{ transform: translateY(0px) scale(0.98); }}
+    68% {{ transform: translateY(-9px) scale(1.05); }}
+    86% {{ transform: translateY(0px) scale(0.99); }}
+    100% {{ transform: translateY(0px) scale(1.0); }}
+}}
+
+button.ringo-dock-item,
+.ringo-dock-item {{
+    background: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 12px;
+    padding: 0px;
+    margin: 0px;
+    min-width: 0px;
+    min-height: 0px;
+    box-shadow: none;
+    transition: transform 90ms cubic-bezier(0.22, 1, 0.36, 1);
+}}
+
+button.ringo-dock-item:hover,
+button.ringo-dock-item:focus,
+.ringo-dock-item:hover {{
+    background: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}}
+
+button.ringo-dock-item:active,
+.ringo-dock-item:active {{
+    background: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    transform: scale(0.94);
+}}
+
+.ringo-dock-item.ringo-dock-bouncing {{
+    animation: ringo-dock-bounce 1050ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}}
+
+.ringo-dock-dot {{
+    background-color: {dock_dot};
+    border-radius: 99px;
+    min-width: 4px;
+    min-height: 4px;
+    margin-top: 0px;
+}}
+
+.ringo-dock-dot-hidden {{
+    background-color: transparent;
+    min-width: 4px;
+    min-height: 4px;
+    margin-top: 0px;
+}}
+
+.ringo-dock-dot.ringo-dock-dot-compact,
+.ringo-dock-dot-hidden.ringo-dock-dot-compact {{
+    min-width: 3px;
+    min-height: 3px;
+}}
+
+.ringo-dock-dot.ringo-dock-focused.ringo-dock-dot-compact {{
+    min-width: 5px;
+}}
+
+.ringo-dock-dot.ringo-dock-dot-tiny,
+.ringo-dock-dot-hidden.ringo-dock-dot-tiny {{
+    min-width: 2px;
+    min-height: 2px;
+}}
+
+.ringo-dock-dot.ringo-dock-focused.ringo-dock-dot-tiny {{
+    min-width: 4px;
+}}
+
+.ringo-dock-sep {{
+    background-color: {dock_sep};
+    min-width: 1px;
+    margin: 6px 5px;
+}}
+
+.ringo-dock-sep.ringo-dock-sep-fixed {{
+    margin: 0px;
+    min-width: 1px;
+}}
+
+/* ---- macOS Control Center (24px floating glass, Bento connectivity card, circular 34px icon badges, 22px sliders) ---- */
+.ringo-cc-outer {{
+    padding: 4px 10px 18px 10px;
+    background: transparent;
+}}
+
+.ringo-cc-group {{
+    background-color: {tile_bg};
+    border-radius: 16px;
+    border: 1px solid {tile_border};
+    padding: 6px;
+}}
+
+.ringo-cc-group-row {{
+    background: transparent;
+    background-image: none;
+    color: {fg};
+    border: none;
+    border-radius: 12px;
+    padding: 5px 6px;
+    min-height: 40px;
+    box-shadow: none;
+    transition: background-color 120ms ease;
+}}
+
+.ringo-cc-group-row:hover {{
+    background-color: {hover_subtle};
+}}
+
+.ringo-cc-group-row.active .ringo-tile-circle {{
+    background-color: {light_accent_pill};
+    color: {accent_fg};
+}}
+
+.ringo-cc-sub-sep {{
+    background-color: {tile_border};
+    min-height: 1px;
+    margin: 4px 2px;
+}}
+
+.ringo-cc-frame {{
+    background: transparent;
+    background-color: transparent;
+    border-radius: 24px;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.24);
+}}
+
+.ringo-popover {{
+    background-color: {cc_bg};
+    color: {fg};
+    border-radius: 24px;
+    border: 1px solid {edge};
+    border-top-color: {rim_top};
+    border-bottom-color: {rim_bottom};
+    padding: 14px;
+}}
+
+.ringo-cc-section-title {{
+    color: {fg};
+    font-size: 12px;
+    font-weight: 700;
+    margin: 2px 4px 2px 4px;
+}}
+
+.ringo-tile {{
+    background-color: {tile_bg};
+    background-image: none;
+    color: {fg};
+    border-radius: 16px;
+    padding: 8px 10px;
+    min-height: 48px;
+    border: 1px solid {tile_border};
+    box-shadow: none;
+    transition: background-color 120ms ease;
+}}
+
+.ringo-tile:hover {{
+    background-color: {tile_hover};
+}}
+
+.ringo-tile-circle {{
+    background-color: {icon_circle_bg};
+    color: {fg};
+    border-radius: 999px;
+    min-width: 34px;
+    min-height: 34px;
+}}
+
+.ringo-tile.active .ringo-tile-circle,
+.ringo-tile-circle.active {{
+    background-color: {light_accent_pill};
+    color: {accent_fg};
+}}
+
+.ringo-tile-title {{
+    font-size: 13px;
+    font-weight: 600;
+    color: {fg};
+}}
+
+.ringo-tile-sub {{
+    font-size: 11px;
+    color: {fg_muted};
+}}
+
+.ringo-cc-appearance {{
+    background-color: {tile_bg};
+    border-radius: 16px;
+    border: 1px solid {tile_border};
+    padding: 8px 8px;
+}}
+
+.ringo-cc-app-btn {{
+    background: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 12px;
+    padding: 4px 6px;
+    box-shadow: none;
+}}
+
+.ringo-cc-app-btn:hover {{
+    background-color: {hover_subtle};
+}}
+
+.ringo-cc-app-btn.active .ringo-tile-circle {{
+    background-color: {light_accent_pill};
+    color: {accent_fg};
+    box-shadow: 0 0 0 2px {accent_soft};
+}}
+
+.ringo-cc-app-label {{
+    font-size: 11px;
+    font-weight: 500;
+    color: {fg_muted};
+    margin-top: 3px;
+}}
+
+.ringo-cc-slider-card {{
+    background-color: {tile_bg};
+    border-radius: 16px;
+    border: 1px solid {tile_border};
+    padding: 8px 12px 10px 12px;
+}}
+
+button.ringo-cc-icon-btn {{
+    background: transparent;
+    background-color: transparent;
+    background-image: none;
+    color: {fg};
+    border: none;
+    border-radius: 8px;
+    padding: 4px 6px;
+    min-width: 28px;
+    min-height: 28px;
+    box-shadow: none;
+    outline: none;
+    transition: background-color 120ms ease, color 120ms ease;
+}}
+
+button.ringo-cc-icon-btn:hover {{
+    background-color: {hover_subtle};
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}}
+
+button.ringo-cc-icon-btn:active,
+button.ringo-cc-icon-btn:checked {{
+    background-color: {tile_hover};
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}}
+
+button.ringo-cc-icon-btn:focus,
+button.ringo-cc-icon-btn:focus-visible {{
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+}}
+
+scale.ringo-mac-slider trough {{
+    min-height: 22px;
+    border-radius: 11px;
+    background-color: {slider_track};
+    background-image: none;
+    border: 1px solid {tile_border};
+    box-shadow: none;
+}}
+
+scale.ringo-mac-slider highlight {{
+    min-height: 22px;
+    border-radius: 11px;
+    background-color: {light_accent_pill};
+    background-image: linear-gradient(to bottom, {slider_fill_top}, {slider_fill_bottom});
+    border: none;
+    border-color: transparent;
+    box-shadow: inset 0 1px {slider_fill_highlight};
+}}
+
+scale.ringo-mac-slider slider {{
+    min-width: 22px;
+    min-height: 22px;
+    border-radius: 999px;
+    background-color: {slider_knob};
+    background-image: none;
+    border: 1px solid rgba(0, 0, 0, 0.12);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
+    margin: -1px;
+}}
+
+scale.ringo-mac-slider slider:hover,
+scale.ringo-mac-slider slider:active {{
+    background-color: {slider_knob};
+    background-image: none;
+    border-color: {slider_hover_border};
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22), 0 0 0 3px {slider_hover_glow};
+}}
+
+/* ---- macOS Notification Center (transparent column, floating 24px cards) ---- */
+.ringo-nc-column {{
+    background: transparent;
+    padding: 4px 10px 18px 10px;
+}}
+
+.ringo-nc-card-frame {{
+    background: transparent;
+    background-color: transparent;
+    border-radius: 24px;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.16);
+}}
+
+.ringo-nc-card {{
+    background-color: {nc_bg};
+    color: {fg};
+    border-radius: 24px;
+    border: 1px solid {edge};
+    border-top-color: {rim_top};
+    border-bottom-color: {rim_bottom};
+    padding: 12px 14px;
+}}
+
+.ringo-nc-clear-btn {{
+    background-color: {tile_bg};
+    background-image: none;
+    color: {fg};
+    border: 1px solid {tile_border};
+    border-radius: 999px;
+    padding: 3px 11px;
+    font-size: 11px;
+    font-weight: 600;
+    box-shadow: none;
+}}
+
+.ringo-nc-clear-btn:hover {{
+    background-color: {tile_hover};
+}}
+
+.ringo-muted {{
+    color: {fg_muted};
+    font-size: 12px;
+}}
+
+/* ---- macOS OSD (top-right pill 10px below menu bar, 12px from right edge) ---- */
+.ringo-osd-outer {{
+    padding: 4px 10px 14px 10px;
+}}
+
+.ringo-osd-frame {{
+    background: transparent;
+    background-color: transparent;
+    border-radius: 16px;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+}}
+
+.ringo-osd {{
+    background-color: {osd_bg};
+    color: {fg};
+    border-radius: 16px;
+    border: 1px solid {edge};
+    border-top-color: {rim_top};
+    border-bottom-color: {rim_bottom};
+    padding: 10px 14px;
+    min-width: 220px;
+}}
+
+progressbar.ringo-osd-bar trough {{
+    min-height: 6px;
+    border-radius: 3px;
+    background-color: {slider_track};
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}}
+
+progressbar.ringo-osd-bar progress {{
+    min-height: 6px;
+    border-radius: 3px;
+    background-color: {fg};
+    background-image: none;
+    border: none;
+    border-color: transparent;
+    box-shadow: none;
+}}
+
+/* ---- Modal Dialogs (Polkit, EndSession, Force Quit) ---- */
+.ringo-dialog {{
+    background-color: {dialog_bg};
+    color: {fg};
+    border-radius: 24px;
+    border: 1px solid {edge};
+    border-top-color: {rim_top};
+    border-bottom-color: {rim_bottom};
+    padding: 20px 24px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.36);
+}}
+
+.ringo-accent-btn {{
+    background-color: {light_accent_pill};
+    background-image: none;
+    color: {accent_fg};
+    border: none;
+    border-radius: 10px;
+    padding: 6px 16px;
+    font-weight: 600;
+    box-shadow: none;
+}}
+
+/* ---- macOS Desktop Widgets (`stylesheet-widgets.css` + `glass.js` exact parity) ---- */
+.ringo-widget-frame {{
+    background: transparent;
+    background-color: transparent;
+    border-radius: 24px;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.16);
+}}
+
+.ringo-widget-card {{
+    background-color: {widget_bg};
+    color: {fg};
+    border-radius: 24px;
+    border: 1px solid {edge};
+    border-top-color: {rim_top};
+    border-bottom-color: {rim_bottom};
+    padding: 14px;
+    transition: opacity 220ms ease;
+}}
+
+.ringo-widget-card.subdued {{
+    opacity: 0.44;
+}}
+
+.ringo-widget-check {{
+    font-size: 12px;
+    color: {fg};
+}}
+
+.ringo-widget-check.done {{
+    color: {fg_faint};
+    text-decoration: line-through;
+}}
+
+.ringo-stock-up {{
+    color: #30d158;
+    font-size: 11px;
+    font-weight: 700;
+}}
+
+.ringo-stock-down {{
+    color: #ff453a;
+    font-size: 11px;
+    font-weight: 700;
+}}
+
+.ringo-nc-search-btn {{
+    background-color: {tile_bg};
+    background-image: none;
+    color: {fg_muted};
+    border: 1px solid {tile_border};
+    border-radius: 999px;
+    padding: 6px 12px;
+    box-shadow: none;
+}}
+
+.ringo-nc-search-btn:hover {{
+    background-color: {tile_hover};
+    color: {fg};
+}}
+
+.ringo-nc-fav-btn {{
+    background: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 12px;
+    padding: 4px;
+    box-shadow: none;
+}}
+
+.ringo-nc-fav-btn:hover {{
+    background-color: {tile_hover};
+}}
+
+.ringo-nc-app-name {{
+    font-size: 11px;
+    font-weight: 700;
+    color: {fg_muted};
+}}
+
+.ringo-nc-time {{
+    font-size: 10px;
+    color: {fg_faint};
+    font-feature-settings: "tnum";
+}}
+
+.ringo-widget-calendar {{
+    background-color: {cal_bg};
+}}
+
+.ringo-widget-calendar .ringo-widget-cal-title {{
+    color: {cal_title_fg};
+    font-size: 11px;
+    font-weight: 700;
+    padding: 0;
+    min-height: 0;
+    background: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}}
+
+.ringo-widget-weather {{
+    background-color: {weather_bg};
+    color: #ffffff;
+}}
+
+.ringo-widget-weather .ringo-widget-title,
+.ringo-widget-weather .ringo-widget-value,
+.ringo-widget-weather .ringo-widget-caption,
+.ringo-widget-weather image {{
+    color: #ffffff;
+}}
+
+.ringo-widget-title {{
+    font-size: 11px;
+    font-weight: 700;
+    color: {fg};
+}}
+
+.ringo-widget-caption {{
+    font-size: 11px;
+    color: {fg_muted};
+}}
+
+.ringo-widget-clock-date {{
+    font-size: 11px;
+    font-weight: 600;
+    color: {fg_muted};
+}}
+
+.ringo-widget-value {{
+    font-size: 40px;
+    font-weight: 500;
+    font-feature-settings: "tnum";
+    color: {fg};
+}}
+
+.ringo-widget-world-city {{
+    font-size: 12px;
+    font-weight: 600;
+    color: {fg_muted};
+}}
+
+.ringo-widget-world-time {{
+    font-size: 22px;
+    font-weight: 500;
+    font-feature-settings: "tnum";
+    color: {fg};
+}}
+
+.ringo-widget-weekday {{
+    font-size: 10px;
+    font-weight: 600;
+    min-width: 17px;
+    color: {fg_muted};
+}}
+
+.ringo-widget-day {{
+    font-size: 11px;
+    min-width: 17px;
+    min-height: 17px;
+    border-radius: 999px;
+    color: {fg};
+}}
+
+.ringo-widget-day-today {{
+    background-color: #be2540;
+    color: #ffffff;
+    font-weight: 700;
+    border-radius: 999px;
+}}
+
+/* ---- macOS Desktop Context Menu (Liquid Glass Overlay + Cascading Submenus) ---- */
+window.ringo-ctx-backdrop,
+window.ringo-ctx-backdrop:backdrop {{
+    background: transparent;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+}}
+
+.ringo-ctx-frame {{
+    background: transparent;
+    background-color: transparent;
+    border-radius: 12px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
+}}
+
+.ringo-ctx-menu {{
+    background-color: {menu_bg};
+    color: {fg};
+    border-radius: 12px;
+    border: 1px solid {edge};
+    border-top-color: {rim_top};
+    border-bottom-color: {rim_bottom};
+    padding: 5px;
+}}
+
+.ringo-ctx-item {{
+    background: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 7px;
+    color: {fg};
+    padding: 4px 8px;
+    min-height: 24px;
+    font-size: 13px;
+    font-weight: 400;
+    box-shadow: none;
+    transition: background-color 90ms ease;
+}}
+
+.ringo-ctx-item:hover,
+.ringo-ctx-item.submenu-open {{
+    background-color: {light_accent_pill};
+    color: {accent_fg};
+}}
+
+.ringo-ctx-item:hover .ringo-menu-shortcut,
+.ringo-ctx-item:hover .ringo-ctx-chevron,
+.ringo-ctx-item:hover .ringo-ctx-check,
+.ringo-ctx-item.submenu-open .ringo-ctx-chevron {{
+    color: {accent_fg};
+}}
+
+.ringo-ctx-item.destructive {{
+    color: #ff453a;
+}}
+
+.ringo-ctx-item.destructive:hover {{
+    background-color: #ff453a;
+    color: #ffffff;
+}}
+
+.ringo-ctx-item.disabled,
+.ringo-ctx-item:disabled {{
+    color: {fg_faint};
+    opacity: 0.6;
+}}
+
+.ringo-ctx-check {{
+    font-size: 12px;
+    font-weight: 700;
+    color: {fg};
+}}
+
+.ringo-ctx-chevron {{
+    font-size: 11px;
+    color: {fg_muted};
+    margin-left: 12px;
+}}
+
+/* ---- macOS Desktop Floating Panels (View Options / Widget Editor) ---- */
+.ringo-desktop-panel-frame {{
+    background: transparent;
+    background-color: transparent;
+    border-radius: 20px;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.28);
+}}
+
+.ringo-desktop-panel {{
+    background-color: {cc_bg};
+    color: {fg};
+    border-radius: 20px;
+    border: 1px solid {edge};
+    border-top-color: {rim_top};
+    border-bottom-color: {rim_bottom};
+    padding: 16px;
+}}
+
+.ringo-desktop-close-btn {{
+    background-color: {tile_bg};
+    background-image: none;
+    color: {fg_muted};
+    border: 1px solid {tile_border};
+    border-radius: 999px;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 2px;
+    box-shadow: none;
+}}
+
+.ringo-desktop-close-btn:hover {{
+    background-color: {tile_hover};
+    color: {fg};
+}}
+
+.ringo-desktop-nudge-btn {{
+    background-color: {tile_bg};
+    background-image: none;
+    color: {fg};
+    border: 1px solid {tile_border};
+    border-radius: 6px;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0 4px;
+    font-size: 11px;
+    box-shadow: none;
+}}
+
+.ringo-desktop-nudge-btn:hover {{
+    background-color: {tile_hover};
+}}
+
+.ringo-desktop-remove-btn {{
+    background-color: rgba(255, 69, 58, 0.16);
+    background-image: none;
+    color: #ff453a;
+    border: 1px solid rgba(255, 69, 58, 0.32);
+    border-radius: 999px;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0;
+    font-weight: 700;
+    box-shadow: none;
+}}
+
+.ringo-desktop-remove-btn:hover {{
+    background-color: #ff453a;
+    color: #ffffff;
+}}
+
+.ringo-chip-active {{
+    background-color: {light_accent_pill};
+    color: {accent_fg};
+    border-color: transparent;
+}}
+
+.ringo-desktop-error {{
+    color: #ff453a;
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+/* ---- macOS Desktop Icons & Stacks ---- */
+.ringo-desktop-icon {{
+    background: transparent;
+    border-radius: 10px;
+    padding: 6px 4px;
+    border: 1px solid transparent;
+    transition: background-color 100ms ease;
+}}
+
+.ringo-desktop-icon:hover {{
+    background-color: rgba(255, 255, 255, 0.10);
+}}
+
+.ringo-desktop-icon.selected {{
+    background-color: {accent_soft};
+    border: 1px solid {light_accent_pill};
+}}
+
+.ringo-desktop-icon-label {{
+    color: #ffffff;
+    font-weight: 500;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85), 0 0 6px rgba(0, 0, 0, 0.55);
+    padding: 1px 5px;
+    border-radius: 5px;
+}}
+
+.ringo-desktop-icon.dark-label .ringo-desktop-icon-label {{
+    color: rgba(15, 18, 24, 0.92);
+    text-shadow: 0 1px 2px rgba(255, 255, 255, 0.72);
+}}
+
+.ringo-desktop-icon.selected .ringo-desktop-icon-label {{
+    background-color: {light_accent_pill};
+    color: {accent_fg};
+    text-shadow: none;
+}}
+
+.ringo-desktop-icon-info {{
+    color: rgba(255, 255, 255, 0.86);
+    font-size: 10px;
+    font-weight: 500;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85);
+}}
+
+.ringo-desktop-icon.dark-label .ringo-desktop-icon-info {{
+    color: rgba(15, 18, 24, 0.72);
+    text-shadow: none;
+}}
+
+.ringo-stack-badge {{
+    background-color: {light_accent_pill};
+    color: {accent_fg};
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 999px;
+    margin: 2px;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}}
+"#,
+        lg.top_bar_tint,
+        lg.dock_tint,
+        lg.desktop_widget_tint,
+        lg.quick_settings_tint,
+        er = edge_rgb[0],
+        eg = edge_rgb[1],
+        eb = edge_rgb[2],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_glyph_tracks_tray_icon_contrast_rules() {
+        let css = build_css(
+            AppearanceMode::Dark,
+            &LiquidGlassSettings::default(),
+            "#0a84ff",
+            &MatugenSurfaceTokens::default(),
+            0.2,
+            false,
+        );
+        assert!(css.contains(".ringo-panel image,\n.ringo-panel .ringo-panel-glyph {"));
+        assert!(css.contains(".ringo-panel.macos-panel-dark .ringo-panel-glyph,"));
+        assert!(css.contains(".ringo-panel.macos-panel-light .ringo-panel-glyph,"));
+    }
+
+    #[test]
+    fn control_center_sliders_and_buttons_track_color_theme_live() {
+        let lg = LiquidGlassSettings::default();
+        let mat_dark_yellow = MatugenSurfaceTokens {
+            active: true,
+            primary: Some("#ffbe00".into()),
+            on_primary: Some("#1c1c1e".into()),
+            surface: Some("#282c34".into()),
+            surface_container: Some("#30343c".into()),
+            dark_primary: Some("#ffbe00".into()),
+            dark_on_primary: Some("#1c1c1e".into()),
+        };
+        let mat_light_gold = MatugenSurfaceTokens {
+            active: true,
+            primary: Some("#c59407".into()),
+            on_primary: Some("#1c1c1e".into()),
+            surface: Some("#ececec".into()),
+            surface_container: Some("#d9d9da".into()),
+            dark_primary: Some("#ffbe00".into()),
+            dark_on_primary: Some("#1c1c1e".into()),
+        };
+
+        let css_yellow = build_css(
+            AppearanceMode::Dark,
+            &lg,
+            "#ffbe00",
+            &mat_dark_yellow,
+            0.2,
+            false,
+        );
+        let css_purple = build_css(
+            AppearanceMode::Dark,
+            &lg,
+            "#9141ac",
+            &MatugenSurfaceTokens::default(),
+            0.2,
+            false,
+        );
+        let css_light_gold = build_css(
+            AppearanceMode::Light,
+            &lg,
+            "#c59407",
+            &mat_light_gold,
+            0.8,
+            false,
+        );
+
+        // Live accent definitions for inherited GTK4 rules.
+        assert!(css_yellow.contains("@define-color liquid_accent #ffbe00;"));
+        assert!(css_yellow.contains("--accent-bg-color: #ffbe00;"));
+        assert!(css_purple.contains("@define-color liquid_accent #9141ac;"));
+        assert!(css_purple.contains("--accent-bg-color: #9141ac;"));
+        assert!(css_light_gold.contains("@define-color liquid_accent #c59407;"));
+        assert!(css_light_gold.contains("--accent-bg-color: #c59407;"));
+
+        // Slider highlight uses theme-derived gradient and clears inherited borders.
+        let extract_block = |css: &str, selector: &str| -> String {
+            let start = css
+                .find(selector)
+                .unwrap_or_else(|| panic!("missing selector {selector}"));
+            let rest = &css[start..];
+            let end = rest.find('}').expect("closing brace");
+            rest[..=end].to_string()
+        };
+
+        let hl_yellow = extract_block(&css_yellow, "scale.ringo-mac-slider highlight {");
+        let hl_purple = extract_block(&css_purple, "scale.ringo-mac-slider highlight {");
+        let hl_light = extract_block(&css_light_gold, "scale.ringo-mac-slider highlight {");
+        assert!(hl_yellow.contains("background-color: #ffbe00;"));
+        assert!(hl_yellow.contains("background-image: linear-gradient(to bottom,"));
+        assert!(hl_yellow.contains("border: none;"));
+        assert!(hl_purple.contains("background-color: #9141ac;"));
+        assert!(hl_purple.contains("background-image: linear-gradient(to bottom,"));
+        assert!(hl_light.contains("background-color: #c59407;"));
+        assert_ne!(hl_yellow, hl_purple);
+
+        // Explicit background-image resets on trough, slider, hover, icon button, and OSD bar.
+        for css in [&css_yellow, &css_purple, &css_light_gold] {
+            assert!(
+                extract_block(css, "scale.ringo-mac-slider trough {")
+                    .contains("background-image: none;")
+            );
+            assert!(
+                extract_block(css, "scale.ringo-mac-slider slider {")
+                    .contains("background-image: none;")
+            );
+            assert!(
+                extract_block(css, "scale.ringo-mac-slider slider:hover,")
+                    .contains("background-image: none;")
+            );
+            assert!(
+                extract_block(css, "button.ringo-cc-icon-btn {")
+                    .contains("background-image: none;")
+            );
+            assert!(
+                extract_block(css, "progressbar.ringo-osd-bar progress {")
+                    .contains("background-image: none;")
+            );
+        }
+
+        // Hover border/glow reflect active theme RGB.
+        let hover_yellow = extract_block(&css_yellow, "scale.ringo-mac-slider slider:hover,");
+        let hover_purple = extract_block(&css_purple, "scale.ringo-mac-slider slider:hover,");
+        let hover_light = extract_block(&css_light_gold, "scale.ringo-mac-slider slider:hover,");
+        assert!(hover_yellow.contains("rgba(255, 190, 0, 0.800)"));
+        assert!(hover_yellow.contains("rgba(255, 190, 0, 0.300)"));
+        assert!(hover_purple.contains("rgba(145, 65, 172, 0.800)"));
+        assert!(hover_purple.contains("rgba(145, 65, 172, 0.300)"));
+        assert!(hover_light.contains("rgba(197, 148, 7, 0.700)"));
+        assert!(hover_light.contains("rgba(197, 148, 7, 0.220)"));
+    }
+}

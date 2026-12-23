@@ -1,0 +1,33 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Android ミラーリング
+Name[en]=Android Mirroring
+Comment=Android スマートフォンをこのコンピュータから操作し、カメラを Web カメラとして使います
+Comment[en]=Use your Android phone from this computer, and its camera as a webcam
+Exec=android-mirroring
+TryExec=android-mirroring
+Icon=org.nixos.AndroidMirroring
+Terminal=false
+StartupNotify=true
+StartupWMClass=org.nixos.AndroidMirroring
+DBusActivatable=true
+Categories=Utility;
+Keywords=android;phone;smartphone;mirror;mirroring;scrcpy;camera;webcam;continuity;スマートフォン;スマホ;ミラーリング;カメラ;連係カメラ;
+X-GNOME-SingleWindow=true
+Actions=start-camera;stop-camera;stop-mirroring;
+
+[Desktop Action start-camera]
+Name=連係カメラを開始
+Name[en]=Start Continuity Camera
+Exec=android-mirroring --camera
+
+[Desktop Action stop-camera]
+Name=連係カメラを停止
+Name[en]=Stop Continuity Camera
+Exec=android-mirroring --stop-camera
+
+[Desktop Action stop-mirroring]
+Name=ミラーリングを停止
+Name[en]=Stop Mirroring
+Exec=android-mirroring --stop-mirroring

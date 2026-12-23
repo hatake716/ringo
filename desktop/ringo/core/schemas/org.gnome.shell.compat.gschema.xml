@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell" path="/org/gnome/shell/">
+    <key name="favorite-apps" type="as">
+      <default>[]</default>
+      <summary>List of desktop file IDs for favorite applications</summary>
+    </key>
+    <key name="enabled-extensions" type="as">
+      <default>[]</default>
+      <summary>UUIDs of extensions to enable</summary>
+    </key>
+    <key name="disable-user-extensions" type="b">
+      <default>false</default>
+      <summary>Disable user extensions</summary>
+    </key>
+    <key name="welcome-dialog-last-shown-version" type="s">
+      <default>''</default>
+      <summary>Last version for which the welcome dialog was shown</summary>
+    </key>
+  </schema>
+</schemalist>

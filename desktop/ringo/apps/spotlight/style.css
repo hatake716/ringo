@@ -1,0 +1,741 @@
+/* Spotlight の外観。macOS の Liquid Glass に寄せる。
+ *
+ * 質感の作り方は 3 層の重ね合わせで、上から順に:
+ *
+ *   1. 面    半透明の地。背後が透けることでガラスに見える
+ *   2. 艶    上辺だけ明るくする縦のグラデーション (光が上から当たる想定)
+ *   3. ふち  外側に 1px の線、内側に inset の白。厚みを出す
+ *
+ * 背景のぼかし (backdrop-filter) は GTK4 の CSS に無い。ぼかしの代わりに、
+ * 艶とふちで縁を立てて「ガラスらしさ」を作っている。
+ *
+ * 影と角丸の関係に注意: blur 半径が border-radius を超えると角が崩れて矩形が
+ * はみ出す。ここでは常に radius > blur を保っている。
+ *
+ * ---- ライトとダーク (2026-09-27) ----------------------------------------
+ *
+ * macOS 27 の Spotlight は外観 (ライト / ダーク) に従う。ここも従う。
+ * 下の規則はライトの値で書き、ダークの値はファイル末尾の
+ * @media (prefers-color-scheme: dark) にまとめた。ダークの値は、それまで
+ * ダーク固定だったときの見た目 (後ろに重ねていた「macOS 27」の上書きを
+ * 畳んだ実効値) そのままで、変えていない (2026-10-04 に、透明の端で読めない
+ * 補助の字と入力欄の案内だけを上げた。ファイル末尾のダークの注記)。
+ *
+ * @media が効くのは spotlight.py の install_style() がこの provider を
+ * GtkSettings:gtk-interface-color-scheme に束ねているから。束ねないと
+ * provider は常にライトとして読まれる (gtk-4.22.4 gtk/gtkcssprovider.c:554-567)。
+ * 常駐プロセスでも、切り替えのたびに GTK が読み直す (同 877-884・910-932)。
+ *
+ * ---- 面の濃さ (2026-10-04) ------------------------------------------------
+ *
+ * 面 (.spotlight-panel) の不透明度は、設定 > 外観 の Liquid Glass のスライダー
+ * (macos-desktop 拡張の glass-tint) に従う。spotlight.py の install_glass が、
+ * この上 (601) に面の background-color だけを書いた provider を重ね、値が
+ * 変わるたびに作り直す (glass.py)。式はライト 0.62 + 0.35t (Shell の浮いた面と
+ * 同じ)、ダーク 0.75 + 0.22t (desktop/APPEARANCE.md 5 章)。下に書いた 0.96 /
+ * 0.94 は、スキーマが読めないとき (単体で動かしたときなど) の見た目。
+ *
+ * 透明の端 (ライト 0.62・ダーク 0.75) でも、本文はいちばん厳しい窓 (ライトは
+ * 黒い窓、ダークは白い窓) の上で 4.5:1、補助は約 3:1 を保つ
+ * (tests/test_glass.py)。ダークの下限を Shell より上げたのは、暗い地は白い
+ * 窓の上で明るくなり、白い字との差がすぐ縮むため。
+ * 色の出どころは desktop/APPEARANCE.md の 5 (本文 0.85・補助 0.50・薄い 0.26、
+ * アクセントはネイティブの --accent-bg-color / --accent-color / --accent-fg-color、
+ * 選択行は --macos-selection-bg-color / --macos-selection-fg-color、面の地 rgb(246, 246, 248))。
+ * 字は本文 (0.85) と補助 (0.50) を基本にし、入力欄の案内とスピナーは 0.40、
+ * 補助表示 (↩) は 0.30 にした。薄い (0.26) のままでは、透ける面の上で
+ * 壁紙に負ける。
+ *
+ * 優先度: このファイルは APPLICATION (600)。~/.config/gtk-4.0/gtk.css
+ * (desktop/themes/gtk4-macos.css、USER 800) は provider の優先度で必ず勝つ。
+ * あちらは window.spotlight-window の文字色、全ボタンの :hover / :active /
+ * :checked の地と影、区分ボタンの影、ポップオーバーの面を塗る。よってここで
+ * 書いたボタンの地は実際には gtk.css の値になることが多い。ライトでは地が
+ * どちらの値になっても読めるよう、ボタンの文字は地の色に頼らない色
+ * (本文の色・アクセントの色) にしてある。選択色の地に選択色の字を置くのは、
+ * gtk.css が触らない選択行 (.spotlight-row.selected は Gtk.Box) だけ。
+ */
+
+/* ---- ウィンドウ本体 ------------------------------------------------------ */
+
+/* 背後を透かすため、ウィンドウ自身の地は完全に透明にする。
+ * 実際の面は .spotlight-panel が描く。
+ *
+ * ここは「同じ要素が .background と .spotlight-window の両方を持つ」ことに
+ * 注意が要る。GTK はウィンドウ自身に .background を付けており、その規則が
+ * 不透明な地を塗る。子孫セレクタ (.spotlight-window .background) は自分自身
+ * には当たらないため、それだけでは透過しない。
+ *
+ * 実測した木構造:
+ *   SpotlightWindow  css=[background, csd, spotlight-window]  ← ここが塗る
+ *     AdwDialogHost → AdwBin → AdwBreakpointBin
+ *       GtkBox      css=[vertical, spotlight-panel]           ← 面はこちら
+ *
+ * よって自分自身を指す .spotlight-window.background と、内側の器 (Adw の
+ * 中間ウィジェット) の両方を透明にする。中間ウィジェットは既定では地を
+ * 持たないが、テーマが塗る場合に備えて明示しておく。 */
+.spotlight-window,
+.spotlight-window.background,
+.spotlight-window > dialog-host,
+.spotlight-window dialog-host,
+.spotlight-window > .background,
+.spotlight-window .background,
+.spotlight-window windowhandle,
+.spotlight-window contents {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+
+/* CSD の陰。GTK はウィンドウの外側に自前の影を落とすが、角丸のパネルに対して
+ * 矩形の影が付くと縁が濁る。パネル自身が影を持っているのでこちらは消す。 */
+.spotlight-window.csd {
+  background-color: transparent;
+  box-shadow: none;
+}
+
+/* 面。macOS 27 の、静かに色の乗った素材と連続した角丸 (26px)。
+ *
+ * 不透明度は Liquid Glass のスライダーに従う (冒頭の「面の濃さ」)。ここの
+ * 0.96 はスキーマが読めないときの値。ぼかしが無いぶん、艶とふちで縁を
+ * 立てて補っている。文字色をここにも置くのは、gtk.css (800) が
+ * window.spotlight-window の文字色を塗るため。窓から受け継ぐ色に頼ると、
+ * 個別に色を書いていない部品 (今後足すものを含む) がテーマの色になる。 */
+.spotlight-panel {
+  border-radius: 26px;
+  background-color: rgba(246, 246, 248, 0.96);
+  background-image: linear-gradient(to bottom,
+    rgba(255, 255, 255, 0.60) 0%,
+    rgba(255, 255, 255, 0.20) 42%,
+    rgba(255, 255, 255, 0.0) 100%);
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  color: rgba(0, 0, 0, 0.85);
+  box-shadow:
+    /* 内側の上辺。ガラスの厚みの中で光る線。 */
+    inset 0 1px rgba(255, 255, 255, 0.90),
+    /* 内側の下辺。わずかに沈ませて厚みを閉じる。 */
+    inset 0 -1px rgba(0, 0, 0, 0.05),
+    /* 接地影。角丸 26px を超えないよう blur は 18px に留める。 */
+    0 12px 18px rgba(0, 0, 0, 0.18);
+}
+
+/* ---- 検索欄 -------------------------------------------------------------- */
+
+.spotlight-search {
+  background-color: transparent;
+  padding: 14px 18px;
+}
+
+/* 検索欄と一覧の間に線は引かない (macOS 27 は区分の切り替えが境目になる)。 */
+.spotlight-search.has-results {
+  border-bottom: none;
+  box-shadow: none;
+}
+
+.spotlight-search-icon {
+  color: rgba(0, 0, 0, 0.50);
+}
+
+/* 入力欄は枠を持たない。パネルそのものが枠の役目を果たす。 */
+.spotlight-entry {
+  background: none;
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
+  outline: none;
+  padding: 0;
+  min-height: 34px;
+  caret-color: var(--accent-color);
+  color: rgba(0, 0, 0, 0.85);
+  font-size: 23px;
+  font-weight: 400;
+  text-shadow: none;
+}
+
+.spotlight-entry:focus {
+  background: none;
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
+  outline: none;
+}
+
+/* 薄い (0.26) では、透ける面の上で 23px の案内が読めない。
+ * libadwaita は案内に opacity: var(--dim-opacity) (55%) を掛けるので、
+ * 打ち消さないと色の 0.40 がさらに 0.22 まで薄まる (2026-10-04 に Xvfb の
+ * 画素で確かめた)。この opacity: 1 はダークにも効き、ダークの案内も実効
+ * 0.32 から色どおりの 0.58 になる。 */
+.spotlight-entry > text > placeholder {
+  color: rgba(0, 0, 0, 0.40);
+  font-weight: 300;
+  opacity: 1;
+}
+
+/* 検索中に回る小さなスピナー。 */
+.spotlight-spinner {
+  color: rgba(0, 0, 0, 0.40);
+  min-width: 16px;
+  min-height: 16px;
+}
+
+/* ---- 区分の切り替え (すべて / アプリ / ファイル …) ------------------------ */
+
+.spotlight-scopes {
+  padding: 0 12px 10px;
+}
+
+.spotlight-scopes button {
+  border-radius: 16px;
+  padding: 5px 11px;
+  min-height: 22px;
+  font-size: 12px;
+  color: rgba(0, 0, 0, 0.62);
+  background-color: transparent;
+  border: 1px solid transparent;
+}
+
+/* 選んだ区分は白いカプセル。地と影は gtk.css (800) の :checked が勝つことが
+ * あるので、字は本文の色にして、地がどちらでも読めるようにする。 */
+.spotlight-scopes button:checked {
+  color: rgba(0, 0, 0, 0.85);
+  background-color: rgba(255, 255, 255, 0.85);
+  border-color: rgba(0, 0, 0, 0.10);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.spotlight-scopes button:focus-visible {
+  outline: 3px solid alpha(var(--accent-color), 0.50);
+}
+
+/* ---- 結果一覧 ------------------------------------------------------------ */
+
+.spotlight-results {
+  background-color: transparent;
+}
+
+.spotlight-results list,
+.spotlight-results row {
+  background-color: transparent;
+}
+
+/* 区分の見出し (「ファイル」「インターネット検索」…)。
+ * macOS の Spotlight は見出しを小さく薄く出す。 */
+.spotlight-section {
+  color: rgba(0, 0, 0, 0.50);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 10px 18px 4px 18px;
+}
+
+.spotlight-row {
+  padding: 9px 12px;
+  margin: 0 8px;
+  border-radius: 12px;
+  transition: background-color 110ms ease-out;
+}
+
+.spotlight-row:hover {
+  background-color: rgba(0, 0, 0, 0.05);
+}
+
+/* 選択行。macOS の Spotlight は選択をアクセントの塗りで示す。
+ * 上辺だけ明るくして、行そのものをガラスの粒に見せる。艶と字の色は
+ * どちらの外観でも同じ (地の濃さだけが違う)。 */
+.spotlight-row.selected {
+  background-color: var(--macos-selection-bg-color);
+  background-image: linear-gradient(to bottom,
+    rgba(255, 255, 255, 0.16),
+    rgba(255, 255, 255, 0.0));
+  box-shadow: inset 0 1px rgba(255, 255, 255, 0.24);
+}
+
+/* text-shadow は受け継がれる性質なので、どちらの外観でも none を明示する
+ * (ダーク固定のころ、影を敷いていた版を上書きで消していた名残でもある)。 */
+.spotlight-row-title {
+  color: rgba(0, 0, 0, 0.85);
+  font-size: 13px;
+  text-shadow: none;
+}
+
+.spotlight-row-subtitle {
+  color: rgba(0, 0, 0, 0.50);
+  font-size: 11px;
+  text-shadow: none;
+}
+
+/* 選択行の中では、副題も含めて選択色の字へ寄せる。地の上で灰色は沈んで読めない。 */
+.spotlight-row.selected .spotlight-row-title {
+  color: var(--macos-selection-fg-color);
+  font-weight: 500;
+}
+
+.spotlight-row.selected .spotlight-row-subtitle {
+  color: var(--macos-selection-fg-color);
+}
+
+.spotlight-row-icon {
+  color: rgba(0, 0, 0, 0.65);
+}
+
+.spotlight-artwork {
+  border-radius: 6px;
+  min-width: 40px;
+  min-height: 40px;
+}
+
+.spotlight-row.selected .spotlight-row-icon {
+  color: var(--macos-selection-fg-color);
+}
+
+/* 行の右端に出す補助表示 (Enter の案内など)。 */
+.spotlight-row-accessory {
+  color: rgba(0, 0, 0, 0.30);
+  font-size: 10px;
+}
+
+.spotlight-row.selected .spotlight-row-accessory {
+  color: var(--macos-selection-fg-color);
+}
+
+/* ---- 状態表示 ------------------------------------------------------------ */
+
+.spotlight-status {
+  color: rgba(0, 0, 0, 0.50);
+  font-size: 12px;
+  padding: 22px 18px;
+}
+
+/* 下端の帯。件数と操作の案内を出す。 */
+.spotlight-footer {
+  padding: 9px 16px;
+  border-top: 1px solid rgba(0, 0, 0, 0.08);
+  background-color: rgba(0, 0, 0, 0.02);
+}
+
+.spotlight-footer-label {
+  color: rgba(0, 0, 0, 0.50);
+  font-size: 10px;
+}
+
+/* ---- 右クリックのメニュー ------------------------------------------------- */
+
+/* Gio.Menu ではなく自前のボタンで組んでいる (spotlight.py の
+ * _show_context_menu 参照)。そのぶん見た目もここで作る。面 (popover) は
+ * gtk.css が塗る。触れたときの地は Shell のメニューと同じく薄い黒で、
+ * 字は本文の色のまま (APPEARANCE.md の 5)。gtk.css の :hover が地を
+ * 上書きしても字は読める。 */
+.spotlight-menu {
+  padding: 4px;
+}
+
+.spotlight-menu-item {
+  padding: 6px 14px;
+  border-radius: 7px;
+  font-size: 13px;
+  color: rgba(0, 0, 0, 0.85);
+  background-image: none;
+  box-shadow: none;
+  border: none;
+  min-height: 0;
+}
+
+.spotlight-menu-item:hover {
+  background-color: rgba(0, 0, 0, 0.07);
+}
+
+/* ---- 質問 (✦)。macOS 27 の Search or Ask ------------------------------- */
+
+/* 検索欄の右端の「検索 / 質問」切り替え。小さな 2 つの丸いボタンを
+ * 1 本のカプセルに収める (区分の切り替えと同じ丸い部品の語彙)。 */
+.spotlight-mode {
+  padding: 2px;
+  border-radius: 16px;
+  background-color: rgba(0, 0, 0, 0.05);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+}
+
+.spotlight-mode button {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0;
+  border-radius: 13px;
+  color: rgba(0, 0, 0, 0.50);
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+.spotlight-mode button:hover {
+  background-color: rgba(0, 0, 0, 0.06);
+  color: rgba(0, 0, 0, 0.85);
+}
+
+.spotlight-mode button:checked {
+  color: rgba(0, 0, 0, 0.85);
+  background-color: rgba(255, 255, 255, 0.90);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+
+/* 質問側が選ばれているとき。ライトでは白いカプセルにアクセントの ✦ を置く
+ * (地は gtk.css の :checked が上書きしうるので、字を地の色に頼らない)。 */
+.spotlight-mode button.spotlight-mode-ask:checked {
+  color: var(--accent-color);
+  background-color: rgba(255, 255, 255, 0.90);
+  background-image: none;
+}
+
+.spotlight-mode-glyph {
+  font-size: 13px;
+}
+
+/* 質問モードの先頭の印。虫眼鏡と同じ位置・大きさに収める。 */
+.spotlight-ask-lead {
+  color: var(--accent-color);
+  font-size: 20px;
+  min-width: 22px;
+}
+
+/* 質問モードでは区分の切り替えの代わりに操作の案内を出す。 */
+.spotlight-ask-hint {
+  padding: 0 20px 10px;
+}
+
+.spotlight-ask-hint label {
+  color: rgba(0, 0, 0, 0.50);
+  font-size: 12px;
+}
+
+/* 検索結果の「✦ …について質問する」行。 */
+.spotlight-ask-glyph {
+  color: var(--accent-color);
+  font-size: 18px;
+}
+
+.spotlight-row.selected .spotlight-ask-glyph {
+  color: var(--macos-selection-fg-color);
+}
+
+/* 答えのカード。パネルの中に浮かぶ、ひと回り明るい半透明の面。
+ * 上辺にアクセントをわずかに差して、Siri の答えの面だと分かるようにする。
+ * 影は付けない (パネルの中の面なので、縁と艶だけで立てる)。 */
+.spotlight-answer {
+  margin: 0 12px 12px;
+  padding: 11px 14px 12px;
+  border-radius: 16px;
+  background-color: rgba(255, 255, 255, 0.70);
+  background-image: linear-gradient(to bottom,
+    alpha(var(--accent-bg-color), 0.10) 0%,
+    alpha(var(--accent-bg-color), 0.0) 55%);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: inset 0 1px rgba(255, 255, 255, 0.90);
+}
+
+.spotlight-answer.failed {
+  background-image: linear-gradient(to bottom,
+    rgba(255, 56, 60, 0.10) 0%,
+    rgba(255, 56, 60, 0.0) 55%);
+  border-color: rgba(255, 56, 60, 0.30);
+}
+
+.spotlight-answer-glyph {
+  color: var(--accent-color);
+  font-size: 15px;
+}
+
+.spotlight-answer.failed .spotlight-answer-glyph {
+  color: #ff383c;
+}
+
+.spotlight-answer-title {
+  color: rgba(0, 0, 0, 0.85);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.spotlight-answer.thinking .spotlight-answer-title {
+  color: rgba(0, 0, 0, 0.60);
+  font-weight: 400;
+}
+
+.spotlight-answer-spinner {
+  color: rgba(0, 0, 0, 0.40);
+  min-width: 14px;
+  min-height: 14px;
+}
+
+.spotlight-answer-meta {
+  color: rgba(0, 0, 0, 0.50);
+  font-size: 11px;
+}
+
+.spotlight-answer-content {
+  padding-top: 8px;
+}
+
+.spotlight-answer-body {
+  color: rgba(0, 0, 0, 0.85);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+/* ライトの選択は淡いアクセントの上に黒い字 (macOS の selectedTextBackgroundColor)。 */
+.spotlight-answer-body > selection {
+  background-color: alpha(var(--accent-bg-color), 0.25);
+  color: rgba(0, 0, 0, 0.85);
+}
+
+.spotlight-answer-actions {
+  margin-top: 10px;
+}
+
+.spotlight-answer-action {
+  padding: 3px 11px;
+  min-height: 24px;
+  border-radius: 13px;
+  font-size: 12px;
+  color: rgba(0, 0, 0, 0.85);
+  background-color: rgba(0, 0, 0, 0.05);
+  background-image: none;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: none;
+}
+
+.spotlight-answer-action:hover {
+  background-color: rgba(0, 0, 0, 0.08);
+}
+
+.spotlight-answer-action:active {
+  background-color: rgba(0, 0, 0, 0.12);
+}
+
+/* ---- ダーク ---------------------------------------------------------------
+ *
+ * 2026-09-27 まで常にこの見た目だった (ダーク固定)。値はそのときの実効値で、
+ * 変えていない (2026-10-04 に、透明の端で 3:1 を大きく割る補助の字だけを
+ * 上げた: 状態表示 0.42 → 0.62、質問の案内 0.56 → 0.66、答えの付記
+ * 0.50 → 0.70。艶と答えのカードの白が重なる所ほど要る。入力欄の案内は
+ * 色は 0.58 のまま、libadwaita の 55% をライトの規則の opacity: 1 で
+ * 打ち消したので、実効が 0.32 から 0.58 になった)。上のライトの規則と同じセレクタで書き直しているので、
+ * 詳細度に関係なくここが勝つ (同じ詳細度なら後に書いたものが勝つ)。
+ * 上で色を書いた規則を足したら、ここにも同じセレクタで足すこと。書き忘れると
+ * ダークでもその部品だけライトの色になる (tests/test_spotlight.py の
+ * test_style がライトとダークの文字色の明暗を比べて止める)。 */
+@media (prefers-color-scheme: dark) {
+  /* 面は背後が透ける暗い地。0.94 はスキーマが読めないときの値で、実際は
+   * Liquid Glass のスライダーに従う (冒頭の「面の濃さ」、0.75〜0.97)。
+   * 文字色は窓から受け継ぐ (ダーク固定のころと同じ)。 */
+  .spotlight-panel {
+    background-color: rgba(32, 35, 43, 0.94);
+    background-image: linear-gradient(to bottom,
+      rgba(255, 255, 255, 0.10) 0%,
+      rgba(255, 255, 255, 0.035) 42%,
+      rgba(255, 255, 255, 0.015) 100%);
+    border-color: rgba(255, 255, 255, 0.24);
+    color: inherit;
+    box-shadow:
+      inset 0 1px rgba(255, 255, 255, 0.22),
+      inset 0 -1px rgba(0, 0, 0, 0.30),
+      0 12px 18px rgba(0, 0, 0, 0.42);
+  }
+
+  .spotlight-search-icon {
+    color: rgba(235, 235, 245, 0.55);
+  }
+
+  .spotlight-entry {
+    caret-color: alpha(var(--accent-color), 0.95);
+    color: rgba(255, 255, 255, 0.98);
+  }
+
+  .spotlight-entry > text > placeholder {
+    color: rgba(235, 235, 245, 0.58);
+  }
+
+  .spotlight-spinner {
+    color: rgba(235, 235, 245, 0.45);
+  }
+
+  .spotlight-scopes button {
+    color: rgba(235, 235, 245, 0.76);
+  }
+
+  .spotlight-scopes button:checked {
+    color: white;
+    background-color: rgba(255, 255, 255, 0.13);
+    border-color: rgba(255, 255, 255, 0.15);
+    box-shadow: inset 0 1px rgba(255, 255, 255, 0.1);
+  }
+
+  .spotlight-scopes button:focus-visible {
+    outline: 2px solid var(--accent-color);
+  }
+
+  /* 見出しは暗い面の上で影を敷いて縁を立てる。 */
+  .spotlight-section {
+    color: rgba(235, 235, 245, 0.62);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.50);
+  }
+
+  .spotlight-row:hover {
+    background-color: rgba(255, 255, 255, 0.07);
+  }
+
+  .spotlight-row.selected {
+    background-color: var(--macos-selection-bg-color);
+    background-image: linear-gradient(to bottom,
+      var(--macos-selection-bg-color),
+      color-mix(in srgb, var(--macos-selection-bg-color) 90%, black));
+  }
+
+  .spotlight-row.selected .spotlight-row-subtitle {
+    color: alpha(var(--macos-selection-fg-color), 0.72);
+  }
+
+  .spotlight-row.selected .spotlight-row-accessory {
+    color: alpha(var(--macos-selection-fg-color), 0.62);
+  }
+
+  .spotlight-row-title {
+    color: rgba(255, 255, 255, 0.98);
+  }
+
+  .spotlight-row-subtitle {
+    color: rgba(235, 235, 245, 0.72);
+  }
+
+  .spotlight-row-icon {
+    color: rgba(235, 235, 245, 0.85);
+  }
+
+  .spotlight-row-accessory {
+    color: rgba(235, 235, 245, 0.32);
+  }
+
+  .spotlight-status {
+    color: rgba(235, 235, 245, 0.62);
+  }
+
+  .spotlight-footer {
+    border-top-color: rgba(255, 255, 255, 0.08);
+    background-color: rgba(255, 255, 255, 0.022);
+  }
+
+  .spotlight-footer-label {
+    color: rgba(235, 235, 245, 0.66);
+  }
+
+  .spotlight-menu-item {
+    color: rgba(255, 255, 255, 0.92);
+  }
+
+  .spotlight-menu-item:hover {
+    background-color: alpha(var(--accent-bg-color), 0.85);
+    color: var(--accent-fg-color);
+  }
+
+  .spotlight-mode {
+    background-color: rgba(255, 255, 255, 0.07);
+    border-color: rgba(255, 255, 255, 0.10);
+  }
+
+  .spotlight-mode button {
+    color: rgba(235, 235, 245, 0.62);
+  }
+
+  .spotlight-mode button:hover {
+    background-color: rgba(255, 255, 255, 0.08);
+    color: rgba(255, 255, 255, 0.9);
+  }
+
+  .spotlight-mode button:checked {
+    color: #FFFFFF;
+    background-color: rgba(255, 255, 255, 0.16);
+    box-shadow: inset 0 1px rgba(255, 255, 255, 0.18);
+  }
+
+  /* 質問側が選ばれているときはアクセントの塗りで示す。 */
+  .spotlight-mode button.spotlight-mode-ask:checked {
+    color: var(--accent-fg-color);
+    background-color: var(--accent-bg-color);
+    background-image: linear-gradient(to bottom,
+      var(--accent-bg-color),
+      color-mix(in srgb, var(--accent-bg-color) 90%, black));
+  }
+
+  .spotlight-ask-lead {
+    color: var(--accent-color);
+  }
+
+  .spotlight-ask-hint label {
+    color: rgba(235, 235, 245, 0.66);
+  }
+
+  .spotlight-ask-glyph {
+    color: var(--accent-color);
+  }
+
+  .spotlight-answer {
+    background-color: rgba(255, 255, 255, 0.07);
+    background-image: linear-gradient(to bottom,
+      alpha(var(--accent-bg-color), 0.16) 0%,
+      alpha(var(--accent-bg-color), 0.0) 55%);
+    border-color: rgba(255, 255, 255, 0.12);
+    box-shadow: inset 0 1px rgba(255, 255, 255, 0.12);
+  }
+
+  .spotlight-answer.failed {
+    background-image: linear-gradient(to bottom,
+      rgba(255, 69, 58, 0.16) 0%,
+      rgba(255, 69, 58, 0.0) 55%);
+    border-color: rgba(255, 105, 97, 0.30);
+  }
+
+  .spotlight-answer-glyph {
+    color: var(--accent-color);
+  }
+
+  .spotlight-answer.failed .spotlight-answer-glyph {
+    color: #ff6961;
+  }
+
+  .spotlight-answer-title {
+    color: rgba(255, 255, 255, 0.92);
+  }
+
+  .spotlight-answer.thinking .spotlight-answer-title {
+    color: rgba(235, 235, 245, 0.72);
+  }
+
+  .spotlight-answer-spinner {
+    color: rgba(235, 235, 245, 0.55);
+  }
+
+  .spotlight-answer-meta {
+    color: rgba(235, 235, 245, 0.70);
+  }
+
+  .spotlight-answer-body {
+    color: rgba(255, 255, 255, 0.95);
+  }
+
+  .spotlight-answer-body > selection {
+    background-color: alpha(var(--accent-bg-color), 0.55);
+    color: var(--accent-fg-color);
+  }
+
+  .spotlight-answer-action {
+    color: rgba(255, 255, 255, 0.90);
+    background-color: rgba(255, 255, 255, 0.10);
+    border-color: rgba(255, 255, 255, 0.10);
+  }
+
+  .spotlight-answer-action:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+  }
+
+  .spotlight-answer-action:active {
+    background-color: alpha(var(--accent-bg-color), 0.85);
+    color: var(--accent-fg-color);
+  }
+}

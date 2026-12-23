@@ -1,0 +1,50 @@
+{
+  "manifest_version": 3,
+  "name": "YouTube",
+  "version": "1.0.15",
+  "description": "Chromium dedicated app extension for YouTube summarization via Gemini Apps UI.",
+  "permissions": ["storage", "tabs", "alarms"],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self';"
+  },
+  "host_permissions": [
+    "https://www.youtube.com/*",
+    "https://gemini.google.com/*",
+    "https://www.googleapis.com/*",
+    "https://charts.youtube.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://charts.youtube.com/*"],
+      "js": ["charts.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": ["https://www.youtube.com/*"],
+      "js": ["summary-format.js", "youtube.js", "rankings.js"],
+      "css": ["youtube.css"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://www.youtube.com/*"],
+      "js": ["player.js"],
+      "world": "MAIN",
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["summary-format.js", "gemini.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "options_page": "options.html",
+  "action": {
+    "default_title": "YouTube"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqLFY8WsPS7rncKlYtmXPQG8Z5ZkqReRwGYjClTpB1MS115o+AaMLTob2EAKDxx3S42DDhJHgnPuL2uP/g8x3P2eyLbDSgr3OBadKkYmDdTqrAlq4X3yb63yNUyxc3NMC7OwJhJt5K1we2Xyl1g6T3oukp19XwqxK3B98kUkL0yTjxv3iw6XI33+eKPbGxOK/jwIFiLXgcYI+Ly5XXcHDF9ZuM5UNbE1h7RTcFCFapT+uNa230byCgaM5s4L5/FL/WkWDQHRlahoi1+fyutfwXlZItBGgALMYVG6XQDNHdQqmoKkFurISJQXuEUvyJVV9a8vcP4lphJ1ozuJR9g4E4wIDAQAB"
+}

@@ -1,0 +1,181 @@
+--- a/src/app.c
++++ b/src/app.c
+@@ -27,6 +27,7 @@
+ #include "render_queue.h"
+ 
+ #include "kb.h"
++#include "escape_chord.h"
+ 
+ #include "common/debug.h"
+ #include "common/stringutils.h"
+@@ -40,6 +41,35 @@
+ #include <string.h>
+ #include <ctype.h>
+ 
++static LGEscapeChord escapeChord;
++
++static int escapeChordPart(int sc)
++{
++  if (sc == g_params.escapeKey)
++    return LG_ESCAPE_PRIMARY;
++  if (sc == KEY_LEFTSHIFT)
++    return LG_ESCAPE_LEFT_SHIFT;
++  if (sc == KEY_RIGHTSHIFT)
++    return LG_ESCAPE_RIGHT_SHIFT;
++  return LG_ESCAPE_OTHER;
++}
++
++static void escapeChordReleaseGuestKeys(void)
++{
++  const int keys[] = { g_params.escapeKey, KEY_LEFTSHIFT, KEY_RIGHTSHIFT };
++  for (unsigned int i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
++  {
++    const int key = keys[i];
++    if (!g_state.keyDown[key])
++      continue;
++    // 先にゲストへ渡した修飾キーを解放し、操作キーの押下残りを防ぐ。
++    if (purespice_keyUp(linux_to_ps2[key]))
++      g_state.keyDown[key] = false;
++    else
++      DEBUG_ERROR("escape chord: failed to release guest modifier");
++  }
++}
++
+ bool app_isRunning(void)
+ {
+   return
+@@ -99,6 +129,12 @@
+     return;
+ 
+   g_state.focused = focused;
++
++  if (!focused && g_params.escapeShift)
++  {
++    lgEscapeChordReset(&escapeChord);
++    g_state.escapeActive = false;
++  }
+ 
+   // release any imgui buttons/keys if we lost focus
+   if (!focused && app_isOverlayMode())
+@@ -313,10 +349,17 @@
+ 
+ void app_handleKeyPress(int sc, int charcode)
+ {
++  const unsigned int chordEvent = g_params.escapeShift ?
++    lgEscapeChordUpdate(&escapeChord, escapeChordPart(sc), true) :
++    LG_ESCAPE_CHORD_NONE;
++
+   if (!app_isOverlayMode() || !g_state.io->WantCaptureKeyboard)
+   {
+-    if (sc == g_params.escapeKey && !g_state.escapeActive)
+-    {
++    if ((g_params.escapeShift ? (chordEvent & LG_ESCAPE_CHORD_BEGIN) :
++         sc == g_params.escapeKey) && !g_state.escapeActive)
++    {
++      if (g_params.escapeShift)
++        escapeChordReleaseGuestKeys();
+       g_state.escapeActive = true;
+       g_state.escapeTime   = microtime();
+       g_state.escapeAction = -1;
+@@ -325,6 +368,8 @@
+ 
+     if (g_state.escapeActive)
+     {
++      if (g_params.escapeShift && (chordEvent & LG_ESCAPE_CHORD_RESERVED))
++        return;
+       g_state.escapeAction = sc;
+       KeybindHandle handle;
+       ll_forEachNL(g_state.bindings, item, handle)
+@@ -376,7 +421,21 @@
+ 
+ void app_handleKeyRelease(int sc, int charcode)
+ {
+-  if (g_state.escapeActive)
++  const unsigned int chordEvent = g_params.escapeShift ?
++    lgEscapeChordUpdate(&escapeChord, escapeChordPart(sc), false) :
++    LG_ESCAPE_CHORD_NONE;
++
++  if (g_params.escapeShift)
++  {
++    if (g_state.escapeActive && (chordEvent & LG_ESCAPE_CHORD_END))
++    {
++      if (g_state.escapeAction == -1 && !g_state.escapeHelp &&
++          g_params.useSpiceInput && !app_isOverlayMode())
++        core_setGrab(!g_cursor.grab);
++      g_state.escapeActive = false;
++    }
++  }
++  else if (g_state.escapeActive)
+   {
+     if (g_state.escapeAction == -1)
+     {
+--- a/src/main.h
++++ b/src/main.h
+@@ -190,6 +190,7 @@
+   bool                 grabKeyboard;
+   bool                 grabKeyboardOnFocus;
+   int                  escapeKey;
++  bool                 escapeShift;
+   bool                 ignoreWindowsKeys;
+   bool                 releaseKeysOnFocusLoss;
+   bool                 showAlerts;
+--- a/src/config.c
++++ b/src/config.c
+@@ -356,6 +356,13 @@
+     .module         = "input",
+     .name           = "ignoreWindowsKeys",
+     .description    = "Do not pass events for the windows keys to the guest",
++    .type           = OPTION_TYPE_BOOL,
++    .value.x_bool   = false
++  },
++  {
++    .module         = "input",
++    .name           = "escapeShift",
++    .description    = "操作キーを Shift との同時押しで有効にする",
+     .type           = OPTION_TYPE_BOOL,
+     .value.x_bool   = false
+   },
+@@ -699,6 +706,7 @@
+   g_params.grabKeyboardOnFocus    = option_get_bool("input", "grabKeyboardOnFocus"   );
+   g_params.releaseKeysOnFocusLoss = option_get_bool("input", "releaseKeysOnFocusLoss");
+   g_params.escapeKey              = option_get_int ("input", "escapeKey"             );
++  g_params.escapeShift            = option_get_bool("input", "escapeShift"           );
+   g_params.ignoreWindowsKeys      = option_get_bool("input", "ignoreWindowsKeys"     );
+   g_params.hideMouse              = option_get_bool("input", "hideCursor"            );
+   g_params.mouseSens              = option_get_int ("input", "mouseSens"             );
+@@ -707,6 +715,9 @@
+   g_params.mouseRedraw            = option_get_bool("input", "mouseRedraw"           );
+   g_params.autoCapture            = option_get_bool("input", "autoCapture"           );
+   g_params.captureInputOnly       = option_get_bool("input", "captureOnly"           );
++
++  if (g_params.escapeShift)
++    DEBUG_INFO("操作キーに Shift 併用を要求します: %s", linux_to_str[g_params.escapeKey]);
+ 
+   if (g_params.jitRender && !g_params.mouseRedraw)
+   {
+--- a/src/overlay/help.c
++++ b/src/overlay/help.c
+@@ -57,9 +57,10 @@
+   if (igBeginTable("Help", 2, 0, (ImVec2) { 0.0f, 0.0f }, 0.0f))
+   {
+     const char * escapeName = linux_to_display[g_params.escapeKey];
++    const char * escapeSuffix = g_params.escapeShift ? "+Shift" : "";
+ 
+     igTableNextColumn();
+-    igText("%s", escapeName);
++    igText("%s%s", escapeName, escapeSuffix);
+     igTableNextColumn();
+     igText("Toggle capture mode");
+ 
+@@ -71,9 +72,9 @@
+ 
+       igTableNextColumn();
+       if (handle->sc)
+-        igText("%s+%s", escapeName, linux_to_display[handle->sc]);
++        igText("%s%s+%s", escapeName, escapeSuffix, linux_to_display[handle->sc]);
+       else
+-        igText("%s+%c", escapeName, handle->charcode);
++        igText("%s%s+%c", escapeName, escapeSuffix, handle->charcode);
+       igTableNextColumn();
+       igText(handle->description);
+     }

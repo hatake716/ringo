@@ -1,0 +1,30 @@
+{
+  "gtk": {
+    "owner": "Inled-Pulsar-OS",
+    "repo": "MacTahoe-gtk-theme",
+    "rev": "65374836a94c8c623fef661d72dee6a785b8095f",
+    "hash": "sha256-PUKksbOhi2JSMKl/9v2teqc/ESaGmU96Zn0RZBJJyfU=",
+    "policy": "frozen"
+  },
+  "icons": {
+    "owner": "Inled-Pulsar-OS",
+    "repo": "MacTahoe-icon-theme",
+    "rev": "c3dcff7988307a3e413ec73a4022a01507bfa60e",
+    "hash": "sha256-M6K/KW0mgPO3Z1yXV1xEikciZNdEFr/WfLUXUBJ/SSw=",
+    "policy": "frozen"
+  },
+  "art": {
+    "owner": "Inled-Pulsar-OS",
+    "repo": "pulsar-art",
+    "rev": "e6ff045183c565ed4393f4c5b4f7f45f01c2d786",
+    "hash": "sha256-tsdCTmj/4cGXzbe3BrMXALrlKdB1BhcYK2LWz9TeMwg=",
+    "policy": "frozen"
+  },
+  "sound": {
+    "owner": "Inled-Pulsar-OS",
+    "repo": "pulsar-pear-sound-theme",
+    "rev": "88275891dc8ce9c14f69431eddbb3d04d5069e53",
+    "hash": "sha256-+BuQc9LO517Y8RDRtCoYSFezya+hSPmwgu3hzk/j1zg=",
+    "policy": "frozen"
+  }
+}

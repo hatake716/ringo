@@ -1,0 +1,56 @@
+[package]
+name = "ringo-comp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ringo-shell"
+path = "src/main.rs"
+
+[dependencies]
+ringo-common = { workspace = true }
+ringo-ipc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+libc = { workspace = true }
+chrono = { workspace = true }
+zbus = { workspace = true }
+tokio = { workspace = true }
+gio = { workspace = true }
+glib = { workspace = true }
+
+smithay = { version = "0.7", default-features = false, features = [
+    "backend_udev",
+    "backend_drm",
+    "backend_gbm",
+    "backend_egl",
+    "backend_libinput",
+    "backend_session_libseat",
+    "backend_winit",
+    "renderer_gl",
+    "renderer_multi",
+    "wayland_frontend",
+    "desktop",
+    "xwayland",
+] }
+smithay-drm-extras = { version = "0.1", default-features = false }
+calloop = { version = "0.14", features = ["executor", "signals"] }
+wayland-server = "0.31"
+wayland-protocols = { version = "0.32", features = ["server", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["server"] }
+drm = "0.14"
+input = "0.9"
+udev = "0.9"
+xkbcommon = "0.8"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+tiny-skia = "0.11"
+cosmic-text = "0.12"
+bitflags = "2"
+
+[dev-dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+tempfile = "3"

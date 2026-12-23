@@ -1,0 +1,15 @@
+[package]
+name = "win11-usb-switch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "win11-usb-switch"
+path = "src/main.rs"
+
+[dependencies]
+win11-libvirt = { path = "../win11-libvirt" }
+
+[dev-dependencies]
+serde_json = "1"

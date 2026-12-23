@@ -1,0 +1,1515 @@
+/*
+ * Native Adw accent propagation:
+ * --accent-bg-color is derived from the framework's native base in Light
+ * appearance only (see :root block below). Dark remains byte-equivalent to
+ * previous behavior (no override).
+ * @define-color palette lines remain as legacy/non-Adw fallback.
+ */
+/*
+ * macOS finishing sheet for GTK 4 and libadwaita applications.
+ *
+ * Two layers live here: the traffic-light window controls, and a density
+ * layer that recomposes libadwaita's roomy metrics into the tighter ones
+ * macOS System Settings uses (13px body text, 25px sidebar rows, 10px cards).
+ *
+ * This file lands in ~/.config/gtk-4.0/gtk.css, which GTK registers at
+ * USER priority (800).  libadwaita's stylesheet sits at THEME priority
+ * (200), and the cascade resolves per property by provider priority
+ * BEFORE selector specificity — every rule below beats the theme outright,
+ * including the theme's own exceptions.  Exceptions we still want
+ * (circular buttons and the like) are therefore restated explicitly.
+ *
+ * ライトとダーク (desktop/APPEARANCE.md、2026-09-27)
+ *
+ * 色はすべて先頭の「パレット」に集め、規則の本文は @liquid_* の名前だけで
+ * 書く。パレットはライトの値を既定にし、ダークの値を
+ * @media (prefers-color-scheme: dark) の中で定義し直す。ダークの値は
+ * 2026-09-27 より前のこのシートに直に書かれていた値そのもので、規則の形
+ * (セレクタ・順序・影の層の数) も変えていない。したがってダークで解決される
+ * 色は以前と 1 つも変わらない。
+ *
+ * CSS 変数 (:root の --*) だけは名前を経由させず、同じセレクタの規則を
+ * ライト (既定) とダーク (@media の中、後ろ) で対にして置く。持つ変数の
+ * 組は必ず同じにすること。片方にしか無い変数は、ダークのときにライトの
+ * 値が漏れる。ライトにだけ要る変数は @media (prefers-color-scheme: light)
+ * の中へ置く。組の一致と名前の定義漏れは desktop/macos/gtk-palette.py が
+ * ビルド時に検査する (名前の打ち間違いは GTK が黙って透明にするため)。
+ *
+ * このファイルを読む provider の prefers-color-scheme は GTK 4.22 が
+ * gtk-interface-color-scheme に束ねている (gtk/gtksettings.c:1118-1161)。
+ * libadwaita はそれを各アプリの解決済みの外観 (FORCE_DARK も含む) に
+ * 合わせるので (adw-style-manager.c:266-290)、アプリごとに正しい側が効き、
+ * 切り替えは再起動なしで反映される。
+ *
+ * 既知の制約: GDK の X11 の後端 (XWayland) は gtk-interface-color-scheme を
+ * 設定しない。GTK 4.22.4 でポータルの color-scheme を写すのは
+ * gdk/wayland/gdksettings-wayland.c:306 だけで、gdk/x11/gdksettings.c に
+ * 対応が無い (既定は UNSUPPORTED、gtk/gtksettings.c:1001)。libadwaita を
+ * 使わない素の GTK4 アプリを X11 で動かすと @media (prefers-color-scheme:
+ * dark) が当たらず、ダークでもライトの値になる。libadwaita のアプリと
+ * mutter-x11-frames は AdwStyleManager が値を入れるので当たらない。この機体で
+ * GDK_BACKEND=x11 を強制しているものは無い (2026-09-27 に grep で確認)。
+ * ~/.config/gtk-4.0/settings.ini の gtk-interface-color-scheme (値は nick。
+ * gtksettings.c:1860 の g_enum_get_value_by_nick) で起動時の値は渡せるが、
+ * Wayland ではポータルの値 (XSETTING) がそれに勝つ。
+ */
+
+/* ==================================================================
+ * パレット
+ * ================================================================== */
+
+/* ライトのグラデーションは、両端を同じ色 (白どうし・黒どうし) にして alpha
+ * だけを変える。白 0.45 → 黒 0.015 のように色の違う端を混ぜると途中が灰色に
+ * 沈む (GTK3 のサイドバーで rgba(242, 242, 246, 0.92) の面が 215 まで暗く
+ * なった。2026-09-27 に Xvfb で実測)。ダークの値は以前のまま。 */
+
+/* 信号 (閉じる・しまう・拡大) の色は外観で変わらない。変わるのは背後の窓
+ * での灰色だけ。ライトの値は APPEARANCE.md §5 の #cdcdcd / 縁
+ * rgba(0,0,0,0.12) に見えるよう逆算してある。
+ *
+ * 背後の窓の信号に掛かる不透明度は 0.62 ではなく 0.31。下の規則の
+ * opacity: 0.62 に、libadwaita 1.9.3 (リソース
+ * /org/gnome/Adwaita/styles/gtk.css) の filter: opacity(0.5) がちょうど
+ * 1 回重なる。
+ *   素の GtkHeaderBar: 1171 行目の headerbar:backdrop > windowhandle。
+ *     mutter-x11-frames のタイトルバーもこれ (mutter 50.4 の
+ *     src/frames/meta-frame-header.c:117 が gtk_header_bar_new)。
+ *   AdwToolbarView の中の AdwHeaderBar: 2884 行目の
+ *     toolbarview > .top-bar:backdrop > windowhandle。ヘッダーバー自身の
+ *     1171 行目の filter は、1207 行目の toolbarview > .top-bar
+ *     headerbar:backdrop > windowhandle { filter: none; } が打ち消すので、
+ *     0.5 × 0.5 にはならない。
+ * 最初に 0.62 だけで逆算した #b3b3b5 は、背後のヘッダーバー (248, 248, 250)
+ * の上で #e2e2e4 にしかならず、ほとんど見えなかった。この値では両方の形で
+ * 同じ 204〜205 (#cdcdcd) になる (2026-09-27、Xvfb の FORCE_LIGHT で
+ * AdwToolbarView と素の GtkHeaderBar の両方を実測)。
+ *   丸: (205 − 0.69 × 248) / 0.31 ≈ 109
+ *   縁: (205 × 0.88 − 0.69 × 248) / 0.31 ≈ 30
+ * GTK3 には filter が無く libadwaita も効かないので、GTK3 のシートの同名の
+ * 値 (0.62 だけで逆算) はこれと違ってよい。
+ * ダークの値は以前のまま (同じ 0.31 が掛かった見た目が今のダーク)。 */
+@define-color liquid_traffic_backdrop #6d6d6d;
+@define-color liquid_traffic_backdrop_edge #1e1e1e;
+
+/* Content stays opaque. Apple reserves Liquid Glass for navigation and
+ * controls; making the whole application translucent flattens hierarchy and
+ * also forces the compositor to blur animated MetaWindow actors. */
+@define-color liquid_window #f5f5f7;
+@define-color liquid_view #ffffff;
+@define-color liquid_chrome rgba(246, 246, 248, 0.80);
+@define-color liquid_sidebar rgba(242, 242, 246, 0.92);
+@define-color liquid_floating rgba(250, 250, 252, 0.96);
+@define-color liquid_card rgba(0, 0, 0, 0.035);
+@define-color liquid_edge rgba(0, 0, 0, 0.12);
+@define-color liquid_edge_soft rgba(0, 0, 0, 0.08);
+@define-color liquid_shadow rgba(0, 0, 0, 0.16);
+
+/* 文字。システム設定は窓が透けるので、alpha を持たない色で薄さを出す
+ * (下の規則のコメントを参照)。 */
+@define-color liquid_fg rgba(0, 0, 0, 0.85);
+@define-color liquid_settings_fg rgb(38, 38, 38);
+@define-color liquid_settings_dim rgb(110, 110, 115);
+
+/* 移動の層 (ヘッダーバー・ツールバー)。ライトは明るいガラス: 上に白い
+ * 照り返し、下に区切り線 (separator) の濃さの縁。 */
+@define-color liquid_chrome_sheen_top rgba(255, 255, 255, 0.50);
+@define-color liquid_chrome_sheen_bottom rgba(255, 255, 255, 0);
+@define-color liquid_chrome_highlight rgba(255, 255, 255, 0.80);
+@define-color liquid_chrome_lowline rgba(0, 0, 0, 0.10);
+@define-color liquid_chrome_shadow rgba(0, 0, 0, 0.05);
+@define-color liquid_chrome_backdrop rgba(246, 246, 248, 0.90);
+@define-color liquid_chrome_backdrop_sheen_top rgba(255, 255, 255, 0.30);
+@define-color liquid_chrome_backdrop_sheen_bottom rgba(255, 255, 255, 0);
+@define-color liquid_chrome_backdrop_lowline rgba(0, 0, 0, 0.08);
+
+@define-color liquid_sidebar_sheen_top rgba(255, 255, 255, 0.45);
+@define-color liquid_sidebar_sheen_bottom rgba(255, 255, 255, 0);
+@define-color liquid_sidebar_edge rgba(0, 0, 0, 0.08);
+@define-color liquid_sidebar_highlight rgba(255, 255, 255, 0.60);
+@define-color liquid_sidebar_shadow rgba(0, 0, 0, 0.04);
+@define-color liquid_sidebar_backdrop rgba(246, 246, 248, 0.94);
+
+/* 浮いた面 (ポップオーバー・ダイアログ)。APPEARANCE.md §5 の
+ * rgba(250, 250, 252, 0.96) + 縁 rgba(0, 0, 0, 0.12)。 */
+@define-color liquid_floating_sheen_top rgba(255, 255, 255, 0.60);
+@define-color liquid_floating_sheen_bottom rgba(255, 255, 255, 0);
+@define-color liquid_floating_edge rgba(0, 0, 0, 0.12);
+@define-color liquid_floating_highlight rgba(255, 255, 255, 0.80);
+@define-color liquid_floating_lowline rgba(0, 0, 0, 0.05);
+@define-color liquid_floating_arrow rgba(250, 250, 252, 0.96);
+@define-color liquid_floating_arrow_edge rgba(0, 0, 0, 0.12);
+
+/* トースト・OSD・ツールチップは外観によらず暗いガラスのまま。libadwaita
+ * 1.9.3 はこれらの文字をどちらの外観でも白に固定している (toast は
+ * color: white、.osd は RGB(255 255 255/90%)、tooltip.background は
+ * color: white)。明るい地にすると白い字が消える。値はダークと同じなので
+ * @media の中で定義し直さない。 */
+@define-color liquid_osd rgba(42, 45, 56, 0.82);
+@define-color liquid_osd_sheen_top rgba(255, 255, 255, 0.15);
+@define-color liquid_osd_sheen_bottom rgba(19, 22, 30, 0.32);
+@define-color liquid_osd_edge rgba(255, 255, 255, 0.24);
+@define-color liquid_osd_highlight rgba(255, 255, 255, 0.22);
+@define-color liquid_osd_lowline rgba(0, 0, 0, 0.36);
+@define-color liquid_osd_shadow rgba(0, 0, 0, 0.44);
+
+/* ライトの OSD (.osd・button.osd・OSD の中のポップオーバー・ツールチップ) の
+ * 地。.osd は明るい内容 (白い view・写真) の上に浮くので、liquid_osd の
+ * 0.82 のままだと下の白が 18% 透けて暗いガラスが灰色になる。そこで、
+ * ダークの .osd が暗い view (rgb(16, 18, 24)) の上で見せる色 (37, 40, 50)
+ * が白の上でも同じに見えるよう alpha 0.94 で逆算した
+ * ((37 − 0.06 × 255) / 0.94 ≈ 23 など)。
+ * 白い字のコントラスト (2026-09-27、Xvfb で view の上に .osd.toolbar を
+ * 置いて実測。左は .osd の中のボタンの字、右はガラスに直に載る字):
+ *   ライト liquid_osd 0.82 のまま     3.9:1 / 5.3:1
+ *   ライト 色はそのまま alpha 0.92    4.6:1 / 6.8:1
+ *   ライト この値                     5.6:1 / 8.7:1
+ *   ダーク (暗い view の上)           5.6:1 / 8.6:1
+ * 地は字と同じ行の余白の画素の中央値、字はその地に対して最も差のある
+ * 画素で測る。範囲全体の最頻色を地にすると、上下にグラデーションのある
+ * ボタンでは字の白が最頻色になり、地と字が入れ替わった値が出る。
+ * ライトだけの規則からしか使わない。 */
+@define-color liquid_osd_dense rgba(23, 26, 37, 0.94);
+
+/* 暗い面や色の付いた面の上のボタン (トースト・.osd・button.osd・
+ * suggested-action の splitbutton / menubutton の中のボタン)。libadwaita は
+ * これらの字をどちらの外観でも白にするので、ライトでもダークのボタンと同じ
+ * 値で塗る (下の liquid_button* のダークの値の写し)。ライトだけの規則
+ * (「暗い面の上のボタン」) からしか使わない。 */
+@define-color liquid_dark_button rgba(255, 255, 255, 0.095);
+@define-color liquid_dark_button_sheen_top rgba(255, 255, 255, 0.13);
+@define-color liquid_dark_button_sheen_bottom rgba(255, 255, 255, 0.025);
+@define-color liquid_dark_button_edge rgba(255, 255, 255, 0.15);
+@define-color liquid_dark_button_highlight rgba(255, 255, 255, 0.15);
+@define-color liquid_dark_button_shadow rgba(0, 0, 0, 0.14);
+@define-color liquid_dark_button_hover rgba(255, 255, 255, 0.16);
+@define-color liquid_dark_button_hover_edge rgba(255, 255, 255, 0.24);
+@define-color liquid_dark_button_hover_highlight rgba(255, 255, 255, 0.22);
+@define-color liquid_dark_button_hover_shadow rgba(0, 0, 0, 0.18);
+@define-color liquid_dark_button_active rgba(255, 255, 255, 0.20);
+@define-color liquid_dark_button_active_edge rgba(255, 255, 255, 0.27);
+@define-color liquid_dark_button_active_inset rgba(0, 0, 0, 0.24);
+
+/* カード・グループ。APPEARANCE.md §5 の rgba(0, 0, 0, 0.035) + 縁 0.06。 */
+@define-color liquid_card_sheen_top rgba(255, 255, 255, 0);
+@define-color liquid_card_sheen_bottom rgba(255, 255, 255, 0);
+@define-color liquid_card_edge rgba(0, 0, 0, 0.06);
+@define-color liquid_card_highlight rgba(255, 255, 255, 0.40);
+@define-color liquid_card_shadow rgba(0, 0, 0, 0.04);
+@define-color liquid_row_hover rgba(0, 0, 0, 0.04);
+@define-color liquid_row_active rgba(0, 0, 0, 0.08);
+@define-color liquid_row_separator rgba(0, 0, 0, 0.10);
+
+/* ボタン。ライトはヘッダーバーのカプセルと同じ白 (APPEARANCE.md §5:
+ * rgba(255, 255, 255, 0.78) + 縁 rgba(0, 0, 0, 0.08) + 影 0.10)。 */
+@define-color liquid_button rgba(255, 255, 255, 0.78);
+@define-color liquid_button_sheen_top rgba(255, 255, 255, 0.35);
+@define-color liquid_button_sheen_bottom rgba(255, 255, 255, 0);
+@define-color liquid_button_edge rgba(0, 0, 0, 0.08);
+@define-color liquid_button_highlight rgba(255, 255, 255, 0.90);
+@define-color liquid_button_shadow rgba(0, 0, 0, 0.10);
+@define-color liquid_button_hover rgba(236, 236, 240, 0.92);
+@define-color liquid_button_hover_edge rgba(0, 0, 0, 0.12);
+@define-color liquid_button_hover_highlight rgba(255, 255, 255, 0.90);
+@define-color liquid_button_hover_shadow rgba(0, 0, 0, 0.12);
+@define-color liquid_button_active rgba(0, 0, 0, 0.09);
+@define-color liquid_button_active_edge rgba(0, 0, 0, 0.14);
+@define-color liquid_button_active_inset rgba(0, 0, 0, 0.12);
+
+/* システムアクセントは libadwaita から継承する。ここでは変数を強制しない。 */
+@define-color liquid_accent #0088ff;
+@define-color liquid_accent_sheen_top #1f95ff;
+@define-color liquid_accent_sheen_bottom #007ae6;
+@define-color liquid_accent_edge rgba(0, 0, 0, 0.10);
+@define-color liquid_accent_highlight rgba(255, 255, 255, 0.28);
+@define-color liquid_accent_glow rgba(0, 136, 255, 0.22);
+
+/* 入力欄。APPEARANCE.md §5 の地 rgba(0, 0, 0, 0.05) + 縁 0.10、
+ * フォーカスの輪 rgba(0, 103, 244, 0.50) 3px。 */
+@define-color liquid_field rgba(0, 0, 0, 0.05);
+@define-color liquid_field_sheen_top rgba(0, 0, 0, 0.03);
+@define-color liquid_field_sheen_bottom rgba(0, 0, 0, 0);
+@define-color liquid_field_edge rgba(0, 0, 0, 0.10);
+@define-color liquid_field_inset rgba(0, 0, 0, 0.06);
+@define-color liquid_field_underlight rgba(255, 255, 255, 0.60);
+@define-color liquid_focus_edge rgba(0, 103, 244, 0.70);
+@define-color liquid_focus_inset rgba(0, 103, 244, 0.35);
+@define-color liquid_focus_ring rgba(0, 103, 244, 0.50);
+
+/* スイッチ。切はHIG の systemFill rgba(120, 120, 128, 0.20)。 */
+@define-color liquid_switch rgba(120, 120, 128, 0.20);
+@define-color liquid_switch_sheen_top rgba(0, 0, 0, 0);
+@define-color liquid_switch_sheen_bottom rgba(0, 0, 0, 0.03);
+@define-color liquid_switch_edge rgba(0, 0, 0, 0.05);
+@define-color liquid_switch_inset rgba(0, 0, 0, 0.10);
+@define-color liquid_switch_on_top #1a93ff;
+@define-color liquid_switch_on_edge rgba(0, 0, 0, 0.06);
+@define-color liquid_switch_on_highlight rgba(255, 255, 255, 0.24);
+@define-color liquid_switch_on_glow rgba(0, 136, 255, 0.18);
+@define-color liquid_knob_bottom #f2f2f4;
+@define-color liquid_knob_shadow rgba(0, 0, 0, 0.22);
+
+@define-color liquid_undershoot rgba(0, 0, 0, 0.06);
+@define-color liquid_undershoot_edge_top rgba(0, 0, 0, 0.05);
+@define-color liquid_undershoot_edge_bottom rgba(0, 0, 0, 0.05);
+
+@define-color liquid_tabstrip rgba(0, 0, 0, 0.04);
+@define-color liquid_tabstrip_edge rgba(0, 0, 0, 0.08);
+@define-color liquid_tabstrip_lowline rgba(0, 0, 0, 0.06);
+@define-color liquid_tab_checked rgba(255, 255, 255, 0.90);
+@define-color liquid_tab_checked_highlight rgba(0, 0, 0, 0.04);
+
+/* システム設定。選択行は APPEARANCE.md §5 の「選択行 (鍵窓)」。背後の窓の
+ * 選択 (#dcdcdc) はライトだけの規則からしか使わない (ダークは以前どおり
+ * 背後の窓でも青)。 */
+@define-color liquid_settings_selected rgb(0, 99, 225);
+@define-color liquid_settings_selected_backdrop #dcdcdc;
+@define-color liquid_settings_card rgba(0, 0, 0, 0.035);
+@define-color liquid_settings_card_edge rgba(0, 0, 0, 0.06);
+
+/* Finder (Nautilus) の Golden Gate の面。desktop/themes/nautilus-finder.css の
+ * finder_golden_gate と同じ値にしておく (このシートが USER 優先度で勝つので、
+ * 両方を揃えないとツールバーとサイドバーで色がずれる)。 */
+@define-color liquid_finder_chrome rgb(242, 242, 245);
+@define-color liquid_finder_chrome_line rgba(0, 0, 0, 0.08);
+@define-color liquid_finder_capsule rgba(255, 255, 255, 0.78);
+@define-color liquid_finder_capsule_edge rgba(0, 0, 0, 0.08);
+@define-color liquid_finder_capsule_highlight rgba(255, 255, 255, 0.90);
+
+@media (prefers-color-scheme: dark) {
+  /* ここから下は 2026-09-27 以前の値。変えないこと (ダークは利用者の
+   * 今の見た目)。 */
+  @define-color liquid_traffic_backdrop #737373;
+  @define-color liquid_traffic_backdrop_edge #626262;
+
+  @define-color liquid_window rgb(18, 20, 27);
+  @define-color liquid_view rgb(16, 18, 24);
+  @define-color liquid_chrome rgba(38, 41, 51, 0.64);
+  @define-color liquid_sidebar rgba(42, 45, 56, 0.58);
+  @define-color liquid_floating rgba(42, 45, 56, 0.82);
+  @define-color liquid_card rgba(255, 255, 255, 0.075);
+  @define-color liquid_edge rgba(255, 255, 255, 0.22);
+  @define-color liquid_edge_soft rgba(255, 255, 255, 0.11);
+  @define-color liquid_shadow rgba(0, 0, 0, 0.44);
+
+  @define-color liquid_fg rgba(255, 255, 255, 0.94);
+  @define-color liquid_settings_fg rgb(255, 255, 255);
+  @define-color liquid_settings_dim rgb(188, 188, 192);
+
+  @define-color liquid_chrome_sheen_top rgba(255, 255, 255, 0.115);
+  @define-color liquid_chrome_sheen_bottom rgba(20, 23, 31, 0.18);
+  @define-color liquid_chrome_highlight rgba(255, 255, 255, 0.18);
+  @define-color liquid_chrome_lowline rgba(0, 0, 0, 0.30);
+  @define-color liquid_chrome_shadow rgba(0, 0, 0, 0.14);
+  @define-color liquid_chrome_backdrop rgba(32, 34, 43, 0.74);
+  @define-color liquid_chrome_backdrop_sheen_top rgba(255, 255, 255, 0.055);
+  @define-color liquid_chrome_backdrop_sheen_bottom rgba(18, 20, 27, 0.20);
+  @define-color liquid_chrome_backdrop_lowline rgba(0, 0, 0, 0.28);
+
+  @define-color liquid_sidebar_sheen_top rgba(255, 255, 255, 0.10);
+  @define-color liquid_sidebar_sheen_bottom rgba(22, 25, 34, 0.18);
+  @define-color liquid_sidebar_edge rgba(255, 255, 255, 0.13);
+  @define-color liquid_sidebar_highlight rgba(255, 255, 255, 0.09);
+  @define-color liquid_sidebar_shadow rgba(0, 0, 0, 0.12);
+  @define-color liquid_sidebar_backdrop rgba(34, 37, 46, 0.72);
+
+  @define-color liquid_floating_sheen_top rgba(255, 255, 255, 0.15);
+  @define-color liquid_floating_sheen_bottom rgba(19, 22, 30, 0.32);
+  @define-color liquid_floating_edge rgba(255, 255, 255, 0.24);
+  @define-color liquid_floating_highlight rgba(255, 255, 255, 0.22);
+  @define-color liquid_floating_lowline rgba(0, 0, 0, 0.36);
+  @define-color liquid_floating_arrow rgba(42, 45, 56, 0.88);
+  @define-color liquid_floating_arrow_edge rgba(255, 255, 255, 0.20);
+
+  @define-color liquid_card_sheen_top rgba(255, 255, 255, 0.075);
+  @define-color liquid_card_sheen_bottom rgba(255, 255, 255, 0.025);
+  @define-color liquid_card_edge rgba(255, 255, 255, 0.13);
+  @define-color liquid_card_highlight rgba(255, 255, 255, 0.10);
+  @define-color liquid_card_shadow rgba(0, 0, 0, 0.16);
+  @define-color liquid_row_hover rgba(255, 255, 255, 0.075);
+  @define-color liquid_row_active rgba(255, 255, 255, 0.12);
+  @define-color liquid_row_separator rgba(255, 255, 255, 0.10);
+
+  @define-color liquid_button rgba(255, 255, 255, 0.095);
+  @define-color liquid_button_sheen_top rgba(255, 255, 255, 0.13);
+  @define-color liquid_button_sheen_bottom rgba(255, 255, 255, 0.025);
+  @define-color liquid_button_edge rgba(255, 255, 255, 0.15);
+  @define-color liquid_button_highlight rgba(255, 255, 255, 0.15);
+  @define-color liquid_button_shadow rgba(0, 0, 0, 0.14);
+  @define-color liquid_button_hover rgba(255, 255, 255, 0.16);
+  @define-color liquid_button_hover_edge rgba(255, 255, 255, 0.24);
+  @define-color liquid_button_hover_highlight rgba(255, 255, 255, 0.22);
+  @define-color liquid_button_hover_shadow rgba(0, 0, 0, 0.18);
+  @define-color liquid_button_active rgba(255, 255, 255, 0.20);
+  @define-color liquid_button_active_edge rgba(255, 255, 255, 0.27);
+  @define-color liquid_button_active_inset rgba(0, 0, 0, 0.24);
+
+  @define-color liquid_accent #0a84ff;
+  @define-color liquid_accent_sheen_top #3198ff;
+  @define-color liquid_accent_sheen_bottom #0878e8;
+  @define-color liquid_accent_edge rgba(255, 255, 255, 0.28);
+  @define-color liquid_accent_glow rgba(10, 132, 255, 0.30);
+
+  @define-color liquid_field rgba(7, 9, 14, 0.40);
+  @define-color liquid_field_sheen_top rgba(0, 0, 0, 0.16);
+  @define-color liquid_field_sheen_bottom rgba(255, 255, 255, 0.035);
+  @define-color liquid_field_edge rgba(255, 255, 255, 0.16);
+  @define-color liquid_field_inset rgba(0, 0, 0, 0.20);
+  @define-color liquid_field_underlight rgba(255, 255, 255, 0.055);
+  @define-color liquid_focus_edge rgba(10, 132, 255, 0.92);
+  @define-color liquid_focus_inset rgba(10, 132, 255, 0.70);
+  @define-color liquid_focus_ring rgba(10, 132, 255, 0.18);
+
+  @define-color liquid_switch rgba(255, 255, 255, 0.13);
+  @define-color liquid_switch_sheen_top rgba(255, 255, 255, 0.08);
+  @define-color liquid_switch_sheen_bottom rgba(0, 0, 0, 0.16);
+  @define-color liquid_switch_edge rgba(255, 255, 255, 0.13);
+  @define-color liquid_switch_inset rgba(0, 0, 0, 0.23);
+  @define-color liquid_switch_on_top #2b97ff;
+  @define-color liquid_switch_on_edge rgba(255, 255, 255, 0.24);
+  @define-color liquid_switch_on_glow rgba(10, 132, 255, 0.24);
+  @define-color liquid_knob_bottom #d8d8dc;
+  @define-color liquid_knob_shadow rgba(0, 0, 0, 0.34);
+
+  @define-color liquid_undershoot rgba(14, 16, 22, 0.52);
+  @define-color liquid_undershoot_edge_top rgba(255, 255, 255, 0.055);
+  @define-color liquid_undershoot_edge_bottom rgba(255, 255, 255, 0.045);
+
+  @define-color liquid_tabstrip rgba(31, 34, 43, 0.52);
+  @define-color liquid_tabstrip_edge rgba(255, 255, 255, 0.10);
+  @define-color liquid_tabstrip_lowline rgba(0, 0, 0, 0.26);
+  @define-color liquid_tab_checked rgba(255, 255, 255, 0.13);
+  @define-color liquid_tab_checked_highlight rgba(255, 255, 255, 0.14);
+
+  @define-color liquid_settings_selected #297bea;
+  @define-color liquid_settings_card rgba(255, 255, 255, 0.055);
+  @define-color liquid_settings_card_edge rgba(255, 255, 255, 0.09);
+
+  @define-color liquid_finder_chrome rgb(42, 45, 52);
+  @define-color liquid_finder_chrome_line rgba(255, 255, 255, 0.07);
+  @define-color liquid_finder_capsule rgba(255, 255, 255, 0.055);
+  @define-color liquid_finder_capsule_edge rgba(255, 255, 255, 0.10);
+  @define-color liquid_finder_capsule_highlight rgba(255, 255, 255, 0.07);
+}
+
+/*
+ * libadwaita 1.9 consumes these variables for all of its standard surfaces.
+ * Setting them at USER priority gives native and Flatpak libadwaita apps the
+ * same material palette while leaving app-specific accent colours intact.
+ *
+ * 角の丸みは外観で変わらないので対の外に置く。
+ */
+:root {
+  --popover-radius: 18px;
+  --card-radius: 14px;
+
+  /* Shared selection defaults. Dark uses native base darkened; Light overrides
+   * in the light-only block below to use a brighter native-derived base. */
+  --macos-selection-bg-color: color-mix(in srgb, var(--accent-bg-color, @liquid_accent) 80%, black);
+  --macos-selection-fg-color: white;
+}
+
+:root {
+  --window-bg-color: #f5f5f7;
+  --view-bg-color: #ffffff;
+  --headerbar-bg-color: rgba(246, 246, 248, 0.80);
+  --headerbar-backdrop-color: rgba(246, 246, 248, 0.90);
+  --headerbar-shade-color: rgba(0, 0, 0, 0.10);
+  --headerbar-darker-shade-color: rgba(0, 0, 0, 0.14);
+  --sidebar-bg-color: rgba(242, 242, 246, 0.92);
+  --sidebar-backdrop-color: rgba(246, 246, 248, 0.94);
+  --sidebar-border-color: rgba(0, 0, 0, 0.10);
+  --sidebar-shade-color: rgba(0, 0, 0, 0.07);
+  --secondary-sidebar-bg-color: rgba(246, 246, 249, 0.92);
+  --secondary-sidebar-backdrop-color: rgba(249, 249, 251, 0.94);
+  --secondary-sidebar-border-color: rgba(0, 0, 0, 0.08);
+  --card-bg-color: rgba(0, 0, 0, 0.035);
+  --card-shade-color: rgba(0, 0, 0, 0.07);
+  --dialog-bg-color: rgba(250, 250, 252, 0.96);
+  --popover-bg-color: rgba(250, 250, 252, 0.96);
+  --popover-shade-color: rgba(0, 0, 0, 0.10);
+  --shade-color: rgba(0, 0, 0, 0.07);
+  --border-color: rgba(0, 0, 0, 0.10);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --window-bg-color: rgb(18, 20, 27);
+    --view-bg-color: rgb(16, 18, 24);
+    --headerbar-bg-color: rgba(38, 41, 51, 0.64);
+    --headerbar-backdrop-color: rgba(32, 34, 43, 0.72);
+    --headerbar-shade-color: rgba(0, 0, 0, 0.34);
+    --headerbar-darker-shade-color: rgba(0, 0, 0, 0.58);
+    --sidebar-bg-color: rgba(42, 45, 56, 0.58);
+    --sidebar-backdrop-color: rgba(34, 37, 46, 0.70);
+    --sidebar-border-color: rgba(255, 255, 255, 0.14);
+    --sidebar-shade-color: rgba(0, 0, 0, 0.28);
+    --secondary-sidebar-bg-color: rgba(34, 37, 47, 0.64);
+    --secondary-sidebar-backdrop-color: rgba(30, 32, 40, 0.74);
+    --secondary-sidebar-border-color: rgba(255, 255, 255, 0.11);
+    --card-bg-color: rgba(255, 255, 255, 0.075);
+    --card-shade-color: rgba(0, 0, 0, 0.34);
+    --dialog-bg-color: rgba(42, 45, 56, 0.86);
+    --popover-bg-color: rgba(42, 45, 56, 0.86);
+    --popover-shade-color: rgba(0, 0, 0, 0.34);
+    --shade-color: rgba(0, 0, 0, 0.30);
+    --border-color: rgba(255, 255, 255, 0.16);
+  }
+}
+
+/* 文字の変数はライトでだけ書く。ダークはもともと libadwaita の既定の白の
+ * ままで、ここで対にするとダークの値が変わりうる。ライトの本文は
+ * APPEARANCE.md §5 の label rgba(0, 0, 0, 0.85) (libadwaita の既定は
+ * rgb(0 0 6 / 80%))。 */
+@media (prefers-color-scheme: light) {
+  :root {
+    /* システムの色 (APPEARANCE.md §5、HIG 2025-06 のライトの値)。ダークは
+     * これまで libadwaita の既定のままだったので、ここでも触れない。 */
+    --destructive-bg-color: #ff383c;
+    --error-bg-color: #ff383c;
+    --warning-bg-color: #ff8d28;
+    --success-bg-color: #34c759;
+
+    --window-fg-color: rgba(0, 0, 0, 0.85);
+    --view-fg-color: rgba(0, 0, 0, 0.85);
+    --headerbar-fg-color: rgba(0, 0, 0, 0.85);
+    --sidebar-fg-color: rgba(0, 0, 0, 0.85);
+    --secondary-sidebar-fg-color: rgba(0, 0, 0, 0.85);
+    --card-fg-color: rgba(0, 0, 0, 0.85);
+    --dialog-fg-color: rgba(0, 0, 0, 0.85);
+    --popover-fg-color: rgba(0, 0, 0, 0.85);
+
+    /* Light-only accent derivation: brighten native base by mixing with white.
+     * Uses framework @accent_bg_color as independent input to avoid recursion.
+     * No GSettings mutation on mode switch; Dark preserved via absence here. */
+    --accent-bg-color: color-mix(in srgb, @accent_bg_color 72%, white);
+    --accent-fg-color: #1c1c1e;
+    --macos-selection-bg-color: var(--accent-bg-color);
+    --macos-selection-fg-color: #1c1c1e;
+  }
+}
+
+/* ==================================================================
+ * Traffic lights
+ * ================================================================== */
+
+windowcontrols {
+  border-spacing: 7px;
+}
+
+windowcontrols button {
+  min-width: 13px;
+  min-height: 13px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+  box-shadow: none;
+  transition: filter 120ms ease, opacity 120ms ease;
+}
+
+/* macOS 27 の信号は Liquid Glass の陰影を持つ: 上寄りに小さな照り返しがあり、
+ * 下へ向かって色がわずかに深くなる。一番上の層が照り返し、次が色の丸と縁。
+ * どちらも radial-gradient なので、丸の外 (6.6px より外) は透明のまま。 */
+windowcontrols button.close {
+  background-image:
+    radial-gradient(circle at 50% 30%, rgba(255, 255, 255, 0.40) 0, rgba(255, 255, 255, 0) 3.4px),
+    radial-gradient(circle at 50% 42%,
+      #ff6a62 0, #ff5f57 4.2px, #f0504a 5.9px, #d94741 6px, transparent 6.6px);
+}
+
+windowcontrols button.minimize {
+  background-image:
+    radial-gradient(circle at 50% 30%, rgba(255, 255, 255, 0.40) 0, rgba(255, 255, 255, 0) 3.4px),
+    radial-gradient(circle at 50% 42%,
+      #ffc53f 0, #febc2e 4.2px, #f2ad22 5.9px, #d89b24 6px, transparent 6.6px);
+}
+
+windowcontrols button.maximize {
+  background-image:
+    radial-gradient(circle at 50% 30%, rgba(255, 255, 255, 0.40) 0, rgba(255, 255, 255, 0) 3.4px),
+    radial-gradient(circle at 50% 42%,
+      #34d34c 0, #28c840 4.2px, #22b537 5.9px, #1fa733 6px, transparent 6.6px);
+}
+
+windowcontrols button image {
+  min-width: 8px;
+  min-height: 8px;
+  padding: 0;
+  color: rgba(45, 45, 45, 0.88);
+  opacity: 0;
+  -gtk-icon-size: 8px;
+  transition: opacity 100ms ease;
+}
+
+windowcontrols:hover button image,
+windowcontrols button:hover image {
+  opacity: 1;
+}
+
+windowcontrols button:hover {
+  filter: brightness(1.05);
+}
+
+windowcontrols button:active {
+  filter: brightness(0.88);
+}
+
+window:backdrop windowcontrols button {
+  background-image: radial-gradient(circle at center,
+    @liquid_traffic_backdrop 0, @liquid_traffic_backdrop 5.9px,
+    @liquid_traffic_backdrop_edge 6px, transparent 6.6px);
+  opacity: 0.62;
+}
+
+/* ==================================================================
+ * Liquid Glass material layer
+ *
+ * GTK cannot reproduce Apple's lensing shader, but it can preserve the same
+ * hierarchy: dense content, translucent navigation, a bright incident-light
+ * edge, a darker lower edge, and deeper shadows for thicker floating pieces.
+ * These rules reproduce that optical hierarchy without attaching a compositor
+ * effect to application windows, keeping their spatial animations stable.
+ * ================================================================== */
+
+/* Nix-Spotlight とシステム設定は背後が透ける前提で作られており、自前の
+ * 半透明な面をアプリ側が描く。ここで全ウィンドウに不透明な地を塗ると、その面が
+ * 常に不透明な板の上に乗ることになり、アプリ側で何を書いても透過しない
+ * (このファイルは USER 優先度 800 で、アプリの APPLICATION 優先度 600 に
+ * 必ず勝つため)。除外はここで行うしかない。
+ *
+ * 地が不透明だと GTK は Wayland へ不透明領域 (set_opaque_region) を申告し、
+ * コンポジタが背後の合成をやめる。CSS の色をいくら薄くしても透けないのは
+ * このためで、切り分けは WAYLAND_DEBUG=1 で申告の有無を見るのが早い。 */
+window.background:not(.spotlight-window):not(.macos-system-settings):not(.ringo-layer):not(.ringo-ctx-backdrop),
+window:not(.ssd-frame):not(.spotlight-window):not(.macos-system-settings):not(.ringo-layer):not(.ringo-ctx-backdrop) {
+  background-color: @liquid_window;
+  color: @liquid_fg;
+}
+
+window:backdrop:not(.spotlight-window):not(.macos-system-settings):not(.ringo-layer):not(.ringo-ctx-backdrop) {
+  background-color: @liquid_window;
+}
+
+/* 同上。地は完全に透明にし、面はアプリ側が描く
+ * (Spotlight は .spotlight-panel、システム設定は .sidebar-pane と
+ * .content-pane)。 */
+window.spotlight-window,
+window.spotlight-window:backdrop {
+  background-color: transparent;
+  color: @liquid_fg;
+}
+
+/* システム設定は地だけを透かし、文字は透かさない。背後の壁紙が
+ * そのまま出るぶん、alpha が少しでも入ると像が字に重なって読みにくい。
+ * ぼかし (backdrop-filter) が GTK4 に無いので、ここは不透明で通す。 */
+window.macos-system-settings,
+window.macos-system-settings:backdrop {
+  background-color: transparent;
+  color: @liquid_settings_fg;
+}
+
+/* Ringo Shell (ringo-shell-ui) の layer-shell ウィンドウは Dock・メニューバー・
+ * ノッチ・デスクトップウィジェット・オーバーレイを透明な面の上に描画する。 */
+window.ringo-layer,
+window.ringo-layer.background,
+window.ringo-layer:backdrop,
+window.ringo-layer.background:backdrop,
+window.ringo-ctx-backdrop,
+window.ringo-ctx-backdrop.background,
+window.ringo-ctx-backdrop:backdrop,
+window.ringo-ctx-backdrop.background:backdrop {
+  background: transparent;
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  outline: none;
+}
+
+/* Navigation is the primary glass layer in macOS Tahoe.  A translucent
+ * highlight at the top and a denser bottom edge imply refraction and material
+ * thickness without painting a fake glossy stripe across the content.
+ *
+ * mutter-x11-frames (X11 の窓のタイトルバー) も libadwaita のプロセスで、
+ * この headerbar / .titlebar の規則で描かれる (meta-frame-header.c)。 */
+headerbar,
+.titlebar,
+toolbarview > .top-bar,
+toolbarview > .bottom-bar,
+.toolbar,
+searchbar > revealer > box,
+actionbar > revealer > box {
+  background-color: @liquid_chrome;
+  background-image: linear-gradient(to bottom,
+    @liquid_chrome_sheen_top,
+    @liquid_chrome_sheen_bottom);
+  border-color: @liquid_edge_soft;
+  box-shadow:
+    inset 0 1px @liquid_chrome_highlight,
+    inset 0 -1px @liquid_chrome_lowline,
+    0 3px 12px @liquid_chrome_shadow;
+}
+
+headerbar:backdrop,
+.titlebar:backdrop,
+toolbarview > .top-bar:backdrop,
+toolbarview > .bottom-bar:backdrop {
+  background-color: @liquid_chrome_backdrop;
+  background-image: linear-gradient(to bottom,
+    @liquid_chrome_backdrop_sheen_top,
+    @liquid_chrome_backdrop_sheen_bottom);
+  box-shadow: inset 0 -1px @liquid_chrome_backdrop_lowline;
+}
+
+.sidebar:not(separator),
+placessidebar,
+.navigation-sidebar,
+navigation-split-view > sidebar,
+overlay-split-view > sidebar {
+  background-color: @liquid_sidebar;
+  background-image: linear-gradient(to bottom right,
+    @liquid_sidebar_sheen_top,
+    @liquid_sidebar_sheen_bottom);
+  border-color: @liquid_sidebar_edge;
+  box-shadow:
+    inset -1px 0 @liquid_sidebar_highlight,
+    5px 0 20px @liquid_sidebar_shadow;
+}
+
+.sidebar:backdrop,
+placessidebar:backdrop,
+.navigation-sidebar:backdrop {
+  background-color: @liquid_sidebar_backdrop;
+  background-image: none;
+}
+
+/* Thicker floating glass: menus, dialogs, toasts and cards use more tint,
+ * stronger edge light and a richer shadow than navigation chrome.
+ *
+ * 2026-09-27 に 2 つの規則へ分けた。ダークではどちらも以前の 1 つの規則と
+ * 同じ値になる。トースト・OSD・ツールチップは上のパレットのとおり暗いまま。 */
+popover > contents,
+dialog-host > dialog sheet {
+  background-color: @liquid_floating;
+  background-image: linear-gradient(to bottom,
+    @liquid_floating_sheen_top,
+    @liquid_floating_sheen_bottom);
+  border: 1px solid @liquid_floating_edge;
+  border-radius: 18px;
+  box-shadow:
+    inset 0 1px @liquid_floating_highlight,
+    inset 0 -1px @liquid_floating_lowline,
+    0 18px 46px @liquid_shadow;
+}
+
+.toast,
+.osd:not(progressbar):not(button),
+tooltip.background {
+  background-color: @liquid_osd;
+  background-image: linear-gradient(to bottom,
+    @liquid_osd_sheen_top,
+    @liquid_osd_sheen_bottom);
+  border: 1px solid @liquid_osd_edge;
+  border-radius: 18px;
+  box-shadow:
+    inset 0 1px @liquid_osd_highlight,
+    inset 0 -1px @liquid_osd_lowline,
+    0 18px 46px @liquid_osd_shadow;
+}
+
+/* ライトでは OSD とツールチップの暗いガラスを濃くし (liquid_osd_dense の
+ * 説明を参照)、影は APPEARANCE.md §5 の浮いた面の形 (0 8px 24px、0.16) に
+ * する。ダークの 0 18px 46px 0.44 の影は、明るい窓の上では下に灰色の
+ * 大きなにじみとして見えた (Xvfb で白い view の上の .osd.toolbar)。
+ * セレクタは上の規則と同じ (トーストは要素名 toast なので上の .toast も
+ * ここも当たらない)。後ろにあるので勝つ。ダークは何も変えない。 */
+@media (prefers-color-scheme: light) {
+  .osd:not(progressbar):not(button),
+  tooltip.background {
+    background-color: @liquid_osd_dense;
+    box-shadow:
+      inset 0 1px @liquid_osd_highlight,
+      inset 0 -1px @liquid_osd_lowline,
+      0 8px 24px @liquid_shadow;
+  }
+}
+
+popover > arrow {
+  background-color: @liquid_floating_arrow;
+  border-color: @liquid_floating_arrow_edge;
+}
+
+.card,
+list.boxed-list,
+list.content,
+list.boxed-list-separate > row,
+.boxed-list {
+  background-color: @liquid_card;
+  background-image: linear-gradient(to bottom,
+    @liquid_card_sheen_top,
+    @liquid_card_sheen_bottom);
+  border: 1px solid @liquid_card_edge;
+  box-shadow:
+    inset 0 1px @liquid_card_highlight,
+    0 6px 20px @liquid_card_shadow;
+}
+
+list.boxed-list > row,
+list.content > row {
+  background-color: transparent;
+}
+
+list.boxed-list > row:hover,
+list.content > row:hover,
+.navigation-sidebar > row:hover {
+  background-color: @liquid_row_hover;
+}
+
+list.boxed-list > row:active,
+list.content > row:active,
+.navigation-sidebar > row:active {
+  background-color: @liquid_row_active;
+}
+
+/* Controls float on a shallower clear-glass layer.  Accent controls remain
+ * tinted selectively, matching Apple's guidance rather than colouring every
+ * piece of glass. */
+button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action),
+menubutton:not(.flat) > button:not(.suggested-action):not(.destructive-action) {
+  background-color: @liquid_button;
+  background-image: linear-gradient(to bottom,
+    @liquid_button_sheen_top,
+    @liquid_button_sheen_bottom);
+  border: 1px solid @liquid_button_edge;
+  box-shadow:
+    inset 0 1px @liquid_button_highlight,
+    0 2px 7px @liquid_button_shadow;
+  transition: background-color 140ms ease, border-color 140ms ease,
+    box-shadow 140ms ease, filter 140ms ease;
+}
+
+button.flat:not(.close):not(.minimize):not(.maximize),
+menubutton.flat > button {
+  background-color: transparent;
+  background-image: none;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+/* The full selector is intentional: the six exclusions in the glass base
+ * otherwise outrank :hover / :active, leaving filled controls visually inert.
+ * The dark OSD exceptions below carry the same state-specific exclusions. */
+button:not(.close):not(.minimize):not(.maximize):hover,
+menubutton > button:hover,
+button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action):hover {
+  background-color: @liquid_button_hover;
+  border-color: @liquid_button_hover_edge;
+  box-shadow:
+    inset 0 1px @liquid_button_hover_highlight,
+    0 4px 12px @liquid_button_hover_shadow;
+}
+
+button:not(.close):not(.minimize):not(.maximize):active,
+button:not(.close):not(.minimize):not(.maximize):checked,
+menubutton > button:active,
+menubutton > button:checked,
+button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action):active,
+button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action):checked {
+  background-color: @liquid_button_active;
+  border-color: @liquid_button_active_edge;
+  box-shadow: inset 0 1px 3px @liquid_button_active_inset;
+}
+
+button.suggested-action,
+button:checked.suggested-action {
+  background-color: var(--accent-bg-color, @liquid_accent);
+  background-image: linear-gradient(to bottom, color-mix(in srgb, var(--accent-bg-color, @liquid_accent) 88%, white), color-mix(in srgb, var(--accent-bg-color, @liquid_accent) 90%, black));
+  border-color: @liquid_accent_edge;
+  box-shadow:
+    inset 0 1px @liquid_accent_highlight,
+    0 5px 15px alpha(var(--accent-bg-color, @liquid_accent), var(--macos-liquid-accent-glow-alpha, 0.22));
+}
+
+@media (prefers-color-scheme: light) {
+  button.suggested-action,
+  button:checked.suggested-action {
+    background-image: linear-gradient(to bottom, color-mix(in srgb, var(--accent-bg-color, @liquid_accent) 88%, white), var(--accent-bg-color, @liquid_accent));
+  }
+}
+
+/* 暗い面・色の付いた面の上のボタン (ライトだけ。2026-09-27 の見直し)。
+ *
+ * 上の汎用のボタンの規則は、ライトでは白いカプセル (liquid_button) を塗る。
+ * libadwaita 1.9.3 は次のボタンの字をどちらの外観でも白にするので、白い字が
+ * 白いカプセルに載って消える (Xvfb の FORCE_LIGHT で確認):
+ *   - トースト (要素名 toast。地は #505053 で外観によらず暗い。「元に戻す」)
+ *   - .osd の中 (画像・動画の操作) と button.osd、.app-notification、
+ *     popover.touch-selection (いずれも RGB(255 255 255 / 90%))
+ *   - suggested-action の splitbutton / menubutton の中のボタン
+ *     (地は外側の要素が青で塗り、中のボタンは color: inherit)
+ * 暗い面の上はダークのボタンの値 (liquid_dark_button*) に戻し、青い
+ * splitbutton / menubutton の中は button.suggested-action と同じ青にする
+ * (ダークと同じ半透明の白を重ねると、ライトの明るい青の上で白い字が
+ * 2.8:1 まで下がった)。ダークでは何も足さない (汎用の規則がもともと
+ * 塗っている値のまま)。
+ *
+ * 詳細度はそれぞれ汎用の規則より高い (地 0,6,1 に対し 0,7,1 / 0,6,2 など、
+ * :hover 0,4,1 に対し 0,5,1 / 0,4,2)。汎用の規則どうしと同じく、平らで
+ * ないボタンでは地の規則が :hover / :active に勝つ (ダークと同じふるまい)。
+ * なお上の暗いガラスの規則の .toast は libadwaita 1.9 の toast には当たら
+ * ない (class ではなく要素名)。ダークの見た目を変えないため、そのままにする。 */
+@media (prefers-color-scheme: light) {
+  toast button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action),
+  .osd button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action),
+  button.osd:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action),
+  .app-notification button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action),
+  popover.touch-selection button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action) {
+    background-color: @liquid_dark_button;
+    background-image: linear-gradient(to bottom,
+      @liquid_dark_button_sheen_top,
+      @liquid_dark_button_sheen_bottom);
+    border-color: @liquid_dark_button_edge;
+    box-shadow:
+      inset 0 1px @liquid_dark_button_highlight,
+      0 2px 7px @liquid_dark_button_shadow;
+  }
+
+  /* button.osd と menubutton.osd は暗い入れ物の中ではなく画像や動画の上に
+   * 直に浮くので、上の半透明の白では地にならない。暗いガラス (libadwaita
+   * 自身も RGB(0 0 0 / 65%) の地)。同じ詳細度で後ろにあるので地だけ勝つ。
+   * 明るい写真の上でも字が残るよう、ライトの .osd と同じ濃いほうの地。 */
+  button.osd:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action),
+  menubutton.osd > button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action) {
+    background-color: @liquid_osd_dense;
+  }
+
+  splitbutton.suggested-action > button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action),
+  splitbutton.suggested-action > menubutton > button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action),
+  menubutton.suggested-action > button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action) {
+    background-color: var(--accent-bg-color, @liquid_accent);
+    background-image: linear-gradient(to bottom, color-mix(in srgb, var(--accent-bg-color, @liquid_accent) 88%, white), var(--accent-bg-color, @liquid_accent));
+    border-color: @liquid_accent_edge;
+    box-shadow: inset 0 1px @liquid_accent_highlight;
+  }
+
+  toast button:not(.close):not(.minimize):not(.maximize):hover,
+  .osd button:not(.close):not(.minimize):not(.maximize):hover,
+  button.osd:not(.close):not(.minimize):not(.maximize):hover,
+  .app-notification button:not(.close):not(.minimize):not(.maximize):hover,
+  popover.touch-selection button:not(.close):not(.minimize):not(.maximize):hover,
+  toast button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action):hover,
+  .osd button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action):hover,
+  button.osd:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action):hover,
+  .app-notification button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action):hover,
+  popover.touch-selection button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action):hover {
+    background-color: @liquid_dark_button_hover;
+    border-color: @liquid_dark_button_hover_edge;
+    box-shadow:
+      inset 0 1px @liquid_dark_button_hover_highlight,
+      0 4px 12px @liquid_dark_button_hover_shadow;
+  }
+
+  toast button:not(.close):not(.minimize):not(.maximize):active,
+  toast button:not(.close):not(.minimize):not(.maximize):checked,
+  .osd button:not(.close):not(.minimize):not(.maximize):active,
+  .osd button:not(.close):not(.minimize):not(.maximize):checked,
+  button.osd:not(.close):not(.minimize):not(.maximize):active,
+  button.osd:not(.close):not(.minimize):not(.maximize):checked,
+  .app-notification button:not(.close):not(.minimize):not(.maximize):active,
+  .app-notification button:not(.close):not(.minimize):not(.maximize):checked,
+  popover.touch-selection button:not(.close):not(.minimize):not(.maximize):active,
+  popover.touch-selection button:not(.close):not(.minimize):not(.maximize):checked,
+  toast button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action):active,
+  toast button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action):checked,
+  .osd button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action):active,
+  .osd button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action):checked,
+  button.osd:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action):active,
+  button.osd:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action):checked,
+  .app-notification button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action):active,
+  .app-notification button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action):checked,
+  popover.touch-selection button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action):active,
+  popover.touch-selection button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action):checked {
+    background-color: @liquid_dark_button_active;
+    border-color: @liquid_dark_button_active_edge;
+    box-shadow: inset 0 1px 3px @liquid_dark_button_active_inset;
+  }
+
+  /* OSD の中のポップオーバー (再生速度などのメニュー) と文字選択の
+   * ポップオーバーも、libadwaita は白い字で描く。下の popover > contents の
+   * 明るい地の代わりに暗いガラスにする (地はライトの .osd と同じ濃さ)。 */
+  .osd popover > contents,
+  popover.touch-selection > contents {
+    background-color: @liquid_osd_dense;
+    background-image: linear-gradient(to bottom,
+      @liquid_osd_sheen_top,
+      @liquid_osd_sheen_bottom);
+    border-color: @liquid_osd_edge;
+    box-shadow:
+      inset 0 1px @liquid_osd_highlight,
+      inset 0 -1px @liquid_osd_lowline,
+      0 8px 24px @liquid_shadow;
+  }
+
+  .osd popover > arrow,
+  popover.touch-selection > arrow {
+    background-color: @liquid_osd_dense;
+    border-color: @liquid_osd_edge;
+  }
+}
+
+entry,
+searchentry,
+spinbutton,
+dropdown > button {
+  background-color: @liquid_field;
+  background-image: linear-gradient(to bottom,
+    @liquid_field_sheen_top,
+    @liquid_field_sheen_bottom);
+  border: 1px solid @liquid_field_edge;
+  border-radius: 9px;
+  box-shadow:
+    inset 0 1px 2px @liquid_field_inset,
+    0 1px @liquid_field_underlight;
+}
+
+entry:focus-within,
+searchentry:focus-within,
+spinbutton:focus-within,
+dropdown > button:focus {
+  border-color: alpha(var(--accent-bg-color, @liquid_accent), var(--macos-liquid-focus-edge-alpha, 0.70));
+  box-shadow:
+    inset 0 0 0 1px alpha(var(--accent-bg-color, @liquid_accent), var(--macos-liquid-focus-inset-alpha, 0.35)),
+    0 0 0 3px alpha(var(--accent-bg-color, @liquid_accent), var(--macos-liquid-focus-ring-alpha, 0.50));
+}
+
+switch {
+  background-color: @liquid_switch;
+  background-image: linear-gradient(to bottom,
+    @liquid_switch_sheen_top,
+    @liquid_switch_sheen_bottom);
+  border: 0;
+  box-shadow:
+    inset 0 0 0 1px @liquid_switch_edge,
+    inset 0 1px 2px @liquid_switch_inset;
+}
+
+switch:checked {
+  background-color: var(--accent-bg-color, @liquid_accent);
+  background-image: linear-gradient(to bottom, color-mix(in srgb, var(--accent-bg-color, @liquid_accent) 90%, white), color-mix(in srgb, var(--accent-bg-color, @liquid_accent) 90%, black));
+  box-shadow:
+    inset 0 0 0 1px @liquid_switch_on_edge,
+    inset 0 1px @liquid_switch_on_highlight,
+    0 3px 10px alpha(var(--accent-bg-color, @liquid_accent), var(--macos-liquid-switch-on-glow-alpha, 0.18));
+}
+
+@media (prefers-color-scheme: light) {
+  switch:checked {
+    background-image: linear-gradient(to bottom, color-mix(in srgb, var(--accent-bg-color, @liquid_accent) 90%, white), var(--accent-bg-color, @liquid_accent));
+  }
+}
+
+switch > slider {
+  background-color: rgba(255, 255, 255, 0.96);
+  background-image: linear-gradient(to bottom, white, @liquid_knob_bottom);
+  box-shadow:
+    inset 0 1px rgba(255, 255, 255, 0.80),
+    0 2px 5px @liquid_knob_shadow;
+}
+
+/* Scroll-edge diffusion lifts the glass toolbar above moving content. */
+scrolledwindow:not(.undershoot-top) > undershoot.top {
+  background: linear-gradient(to bottom,
+    @liquid_undershoot, transparent 10px);
+  box-shadow: inset 0 1px @liquid_undershoot_edge_top;
+}
+
+scrolledwindow:not(.undershoot-bottom) > undershoot.bottom {
+  background: linear-gradient(to top,
+    @liquid_undershoot, transparent 10px);
+  box-shadow: inset 0 -1px @liquid_undershoot_edge_bottom;
+}
+
+notebook > header,
+tabbar tabbox {
+  background-color: @liquid_tabstrip;
+  border-color: @liquid_tabstrip_edge;
+  box-shadow: inset 0 -1px @liquid_tabstrip_lowline;
+}
+
+notebook > header tab:checked,
+tabbar tab:checked {
+  background-color: @liquid_tab_checked;
+  box-shadow: inset 0 1px @liquid_tab_checked_highlight;
+}
+
+/* ==================================================================
+ * Density layer — macOS System Settings metrics
+ * ================================================================== */
+
+/* macOS renders UI text at 13px; GNOME inherits the desktop's 11pt
+ * (≈14.7px).  Adwaita's headings and captions are percentages of this,
+ * so the whole type scale follows. */
+window {
+  font-size: 13px;
+}
+
+:root {
+  /* Match the rounded-window-corners extension's Liquid Glass radius. */
+  --window-radius: 16px;
+}
+
+/* システムアクセントは libadwaita から継承する。ここでは変数を強制しない。 */
+
+/* --- Shared application geometry ---------------------------------
+ * Keep host and Flatpak GTK applications on one macOS-like 8pt grid.
+ * These are deliberately widget metrics, not blanket container margins:
+ * applications remain free to compose complex canvases while ordinary
+ * chrome, controls and list rows no longer jump in size between runtimes. */
+headerbar {
+  min-height: 38px;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+headerbar button:not(.titlebutton):not(.close):not(.minimize):not(.maximize) {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0 8px;
+}
+
+entry,
+entry.search {
+  min-height: 22px;
+  padding: 0 8px;
+  border-radius: 8px;
+}
+
+button:not(.circular):not(.pill):not(.titlebutton):not(.close):not(.minimize):not(.maximize) {
+  min-height: 22px;
+  padding: 0 10px;
+}
+
+list.boxed-list > row,
+list.content > row,
+list.boxed-list-separate > row {
+  min-height: 31px;
+}
+
+/* Eight pixels is the small inset and sixteen the content/card inset in
+ * the matching GTK 3 sheet.  Restrict this to standard preferences groups
+ * so file grids, editors and application-owned canvases are untouched. */
+preferencesgroup > box > box.header {
+  margin-left: 16px;
+  margin-right: 16px;
+}
+
+/* --- Sidebar ------------------------------------------------------
+ * Apple's current 2x reference image measures 50 physical pixels per
+ * selected row and about 36 for each icon: 25pt and 18pt respectively.
+ * The selected panel uses a 5pt radius and a system accent fill. */
+window.macos-system-settings .navigation-sidebar > row {
+  min-height: 26px;
+  padding: 0;
+  margin: 0 10px 1px;
+  border-radius: 5px;
+}
+
+window.macos-system-settings .navigation-sidebar > row image {
+  -gtk-icon-size: 18px;
+}
+
+window.macos-system-settings .navigation-sidebar > row label {
+  font-size: 13px;
+  font-weight: 400;
+}
+
+/* 選択行。地が完全に不透明だと、その行のぶんだけ GTK が Wayland へ
+ * 不透明領域を申告し、そこだけ背後が合成されなくなる。透過する窓なので
+ * わずかに alpha を落とす。透過の上でも埋もれないよう濃さは保つ。 */
+window.macos-system-settings .navigation-sidebar > row:selected {
+  background-color: var(--macos-selection-bg-color, alpha(var(--accent-bg-color), 0.92));
+  color: var(--macos-selection-fg-color, white);
+}
+
+window.macos-system-settings .navigation-sidebar > row:selected image,
+window.macos-system-settings .navigation-sidebar > row:selected label {
+  color: var(--macos-selection-fg-color, white);
+}
+
+window.macos-system-settings .navigation-sidebar > row:selected label {
+  font-weight: 500;
+}
+
+window.macos-system-settings .navigation-sidebar > row:selected .dim-label {
+  /* 選択行の副題。ここも alpha を入れない (窓全体と同じ理由)。
+   * Darkテーマではセカンダリテキストのフォールバックとして機能し、Lightテーマでは以下のオーバーライドで上書きされる。 */
+  color: rgb(216, 216, 216);
+  opacity: 1;
+}
+
+@media (prefers-color-scheme: light) {
+  window.macos-system-settings .navigation-sidebar > row:selected .dim-label {
+    color: var(--macos-selection-fg-color, white);
+  }
+}
+
+/* --- Grouped lists (cards) ----------------------------------------
+ * macOS cards: 10px corners, ~31px single-line rows, 16px insets and
+ * light hairline separators.  Adwaita rounds the list AND the first /
+ * last rows individually, so all of them need the new radius. */
+list.boxed-list,
+list.content,
+.card {
+  border-radius: 10px;
+}
+
+list.boxed-list > row:first-child,
+list.content > row:first-child {
+  border-top-left-radius: 10px;
+  border-top-right-radius: 10px;
+}
+
+list.boxed-list > row:last-child,
+list.content > row:last-child {
+  border-bottom-left-radius: 10px;
+  border-bottom-right-radius: 10px;
+}
+
+list.boxed-list-separate > row {
+  border-radius: 10px;
+}
+
+/* Dark hairlines between rows read as engravings; macOS uses a light
+ * 10% white line (ライトでは 10% の黒、APPEARANCE.md §5 の separator)。 */
+list.boxed-list > row,
+list.content > row {
+  border-color: @liquid_row_separator;
+}
+
+/* AdwActionRow sizes its inner header box, not the row node itself. */
+window.macos-system-settings row > box.header {
+  min-height: 26px;
+  margin-left: 16px;
+  margin-right: 16px;
+}
+
+window.macos-system-settings row > box.header > box.title {
+  margin-top: 2px;
+  margin-bottom: 2px;
+}
+
+window.macos-system-settings row > box.header > box.title > label.title {
+  font-size: 13px;
+  font-weight: 400;
+}
+
+/* 副題や補助の文字。libadwaita の既定はこれらを alpha 付きの色で薄くする
+ * (.dimmed / .subtitle。opacity ではなく色そのものに alpha が入っている)。
+ * この窓は地が透けるので、alpha があると背後の壁紙が字に重なって読みにくい。
+ * 薄さは alpha ではなく明るさで出す。 */
+window.macos-system-settings row > box.header > box.title > label.subtitle,
+window.macos-system-settings .caption,
+window.macos-system-settings .dimmed,
+window.macos-system-settings .dim-label {
+  font-size: 11px;
+  color: @liquid_settings_dim;
+  opacity: 1;
+}
+
+window.macos-system-settings .heading {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* --- Controls -----------------------------------------------------
+ * macOS push buttons carry 6px corners.  The blanket rule would also
+ * flatten the theme's round variants (provider priority ignores their
+ * higher specificity), so those are restated. */
+button {
+  border-radius: 6px;
+}
+
+button.circular,
+button.pill {
+  border-radius: 9999px;
+}
+
+/* Adwaita toggles are 48x26; macOS sits nearer 38x22. */
+switch {
+  min-width: 38px;
+  min-height: 22px;
+  padding: 2px;
+  border-radius: 9999px;
+}
+
+switch > slider {
+  min-width: 18px;
+  min-height: 18px;
+  border-radius: 9999px;
+}
+
+/* libadwaita adds switch padding outside min-size. Compensate inside
+ * System Settings so the rendered control is 38x22, not 42x26. */
+window.macos-system-settings switch {
+  min-width: 34px;
+  min-height: 18px;
+}
+
+window.macos-system-settings switch > slider {
+  min-width: 16px;
+  min-height: 16px;
+}
+
+/* --- Appearance / Wallpaper --------------------------------------
+ * The custom Settings app owns this canvas.  These selectors live at USER
+ * priority so the shared button-density rule above does not flatten the
+ * macOS-style appearance cards and wallpaper thumbnails. */
+window.macos-system-settings button.appearance-mode-card {
+  min-height: 74px;
+  padding: 4px;
+  border-radius: 12px;
+}
+
+/* 外観 (ライト・ダーク・自動) の今選ばれているカード。macOS のシステム
+ * 設定 > 外観と同じく、選んだ見本をアクセントの輪 (3px) で囲む
+ * (2026-09-27 のギャラリーの見直し。どちらの外観でも直す)。
+ *
+ * アプリの style.css も button.appearance-mode-card:checked で縁を
+ * @accent_bg_color にしているが、APPLICATION 優先度なので USER 優先度の
+ * このシートに負ける。このシートの中でも、選んだカードの地・縁・影を
+ * 決めているのは汎用の :checked ではなく、上の Controls の規則
+ * button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action)
+ * (詳細度はクラス 6・要素 1。:not() も 1 つずつ数える) で、:checked・
+ * :hover・:active の規則 (クラス 4・要素 1) より強い。このため選んだ
+ * カードが他と見分けられなかった (ライトもダークも。ダーク固定の頃からの
+ * 不具合)。ここは祖先のクラス (.appearance-page・.appearance-mode-picker)
+ * と .toggle (GtkToggleButton が必ず持つ) を足してクラス 6・要素 2 にし、
+ * それとライトだけの影の規則 (末尾の @media、同じクラス 6・要素 1) を
+ * 上回らせる (2026-09-27 に Xvfb で、クラス 4・要素 2 では輪が出ないことを
+ * 確かめた)。
+ *
+ * 地と艶は上の Controls の規則のまま (選んでいないカードと同じ)。輪は
+ * 1px の縁をアクセントにし、外へ 2px の影を重ねて 3px にする。縁の幅を
+ * 変えると、選ぶたびに中身が 2px ずれる。下の落ち影は輪に隠れるので
+ * 描かない (外観で形が違う影を持たずに、1 つの規則で両方を賄える)。 */
+window.macos-system-settings .appearance-page .appearance-mode-picker > button.appearance-mode-card.toggle:checked {
+  border-color: var(--accent-bg-color, @liquid_accent);
+  box-shadow:
+    inset 0 1px @liquid_button_highlight,
+    0 0 0 2px var(--accent-bg-color, @liquid_accent);
+}
+
+window.macos-system-settings button.wallpaper-tile {
+  min-height: 88px;
+  padding: 3px;
+  border-radius: 11px;
+}
+
+window.macos-system-settings button.wallpaper-add-button {
+  min-height: 26px;
+  padding-left: 12px;
+  padding-right: 12px;
+  border-radius: 7px;
+}
+
+/* Golden Gate geometry shared by native and Flatpak GTK4 applications. */
+window:not(.maximized):not(.fullscreen):not(.spotlight-window):not(.ringo-layer):not(.ringo-ctx-backdrop) { border-radius: 20px; }
+window.macos-system-settings .navigation-sidebar > row {
+  min-height: 32px; border-radius: 9px; margin: 1px 0; padding: 0 5px;
+}
+window.macos-system-settings .navigation-sidebar > row:selected { background-color: var(--macos-selection-bg-color, color-mix(in srgb, var(--accent-bg-color, @liquid_settings_selected) 80%, black)); }
+window.macos-system-settings .settings-search {
+  margin: 0 12px 12px; min-height: 30px; border-radius: 10px;
+}
+window.macos-system-settings preferencesgroup .boxed-list { border-radius: 12px; }
+window.spotlight-window .spotlight-scopes button {
+  min-height: 22px; border-radius: 16px; padding: 5px 11px;
+}
+window.spotlight-window entry.spotlight-entry,
+window.spotlight-window entry.spotlight-entry:focus,
+window.spotlight-window entry.spotlight-entry:focus-within {
+  background: transparent; border: 0; box-shadow: none; outline: none;
+  padding: 0; min-height: 34px; font-size: 23px; font-weight: 400;
+}
+window.spotlight-window .spotlight-scopes button {
+  background-image: none; box-shadow: none; font-weight: 500;
+}
+window.macos-system-settings preferencesgroup .boxed-list {
+  background-color: @liquid_settings_card; background-image: none;
+  box-shadow: none; border: 1px solid @liquid_settings_card_edge;
+}
+window.macos-system-settings .macos-titlebar,
+window.macos-system-settings .settings-search {
+  background-image: none; box-shadow: none;
+}
+/* USER priority must retain Nautilus's app-local Golden Gate composition. */
+window.nautilus-window headerbar,
+window.nautilus-window toolbarview > .top-bar {
+  min-height: 52px; background-color: @liquid_finder_chrome;
+  background-image: none; box-shadow: none;
+  border-bottom: 1px solid @liquid_finder_chrome_line;
+}
+window.nautilus-window placessidebar,
+window.nautilus-window .sidebar-pane {
+  background-color: @liquid_finder_chrome; background-image: none; box-shadow: none;
+}
+window.nautilus-window headerbar button:not(.close):not(.minimize):not(.maximize),
+window.nautilus-window headerbar menubutton > button {
+  min-height: 30px; min-width: 26px; padding: 0 7px; border-radius: 18px;
+  background-color: @liquid_finder_capsule; background-image: none;
+  border: 1px solid @liquid_finder_capsule_edge;
+  box-shadow: inset 0 1px @liquid_finder_capsule_highlight;
+}
+:root { --window-radius: 20px; }
+
+/* ライトにだけ要る形。ダークには効かないので、ダークの見た目は変えない。
+ * APPEARANCE.md §5 のカプセルは白い地に薄い影を落とす (ダークは縁の
+ * 照り返しだけで影を持たない)。 */
+@media (prefers-color-scheme: light) {
+  window.nautilus-window headerbar button:not(.close):not(.minimize):not(.maximize),
+  window.nautilus-window headerbar menubutton > button {
+    box-shadow:
+      inset 0 1px @liquid_finder_capsule_highlight,
+      0 1px 3px rgba(0, 0, 0, 0.10);
+  }
+
+  /* スクロールバーのつまみ (APPEARANCE.md §5)。ダークは libadwaita の既定の
+   * まま (このシートはこれまで触れていない)。 */
+  scrollbar > range > trough > slider {
+    background-color: rgba(0, 0, 0, 0.40);
+  }
+
+  scrollbar > range > trough > slider:hover,
+  scrollbar > range > trough > slider:active {
+    background-color: rgba(0, 0, 0, 0.55);
+  }
+
+  /* 影の形 (APPEARANCE.md §5)。ポップオーバー・ダイアログは 0 8px 24px、
+   * ボタンのカプセルは 0 1px 3px。色はパレットのまま (liquid_shadow・
+   * liquid_button_shadow のライトの値が表の 0.16・0.10)。ダークは以前の
+   * 形 (0 18px 46px・0 2px 7px) のまま。セレクタは上の規則と同じで、後ろに
+   * あるので勝つ。 */
+  popover > contents,
+  dialog-host > dialog sheet {
+    box-shadow:
+      inset 0 1px @liquid_floating_highlight,
+      inset 0 -1px @liquid_floating_lowline,
+      0 8px 24px @liquid_shadow;
+  }
+
+  button:not(.close):not(.minimize):not(.maximize):not(.flat):not(.suggested-action):not(.destructive-action),
+  menubutton:not(.flat) > button:not(.suggested-action):not(.destructive-action) {
+    box-shadow:
+      inset 0 1px @liquid_button_highlight,
+      0 1px 3px @liquid_button_shadow;
+  }
+
+  /* システム設定の背後の窓の選択行 (APPEARANCE.md §5 の #dcdcdc)。字と
+   * 記号は白から本文の色へ戻す。ダークは以前どおり背後の窓でも青。 */
+  window.macos-system-settings:backdrop .navigation-sidebar > row:selected {
+    background-color: @liquid_settings_selected_backdrop;
+    color: @liquid_settings_fg;
+  }
+
+  window.macos-system-settings:backdrop .navigation-sidebar > row:selected image,
+  window.macos-system-settings:backdrop .navigation-sidebar > row:selected label {
+    color: @liquid_settings_fg;
+  }
+
+  window.macos-system-settings:backdrop .navigation-sidebar > row:selected .dim-label {
+    color: @liquid_settings_dim;
+  }
+}
+
+/* Shared material motion for native GTK4 and libadwaita. Only paint changes
+ * animate; focus and pointer feedback must not reflow a toolbar or list.
+ * GTK's enable-animations preference still controls these transitions. */
+headerbar,
+.titlebar,
+.navigation-sidebar,
+entry,
+searchentry,
+spinbutton,
+switch,
+switch > slider,
+notebook > header tab,
+tabbar tab,
+list.boxed-list > row,
+list.content > row,
+.navigation-sidebar > row {
+  transition: background-color 180ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    border-color 180ms ease-out, box-shadow 180ms ease-out;
+}
+
+headerbar button:not(.close):not(.minimize):not(.maximize):not(.suggested-action):not(.destructive-action),
+.titlebar button:not(.close):not(.minimize):not(.maximize):not(.suggested-action):not(.destructive-action) {
+  border-radius: 999px;
+}
+
+scale trough,
+progressbar trough {
+  background-color: @liquid_field;
+  background-image: none;
+  border: 1px solid @liquid_field_edge;
+  border-radius: 999px;
+  box-shadow: inset 0 1px 2px @liquid_field_inset;
+}
+
+scale highlight,
+progressbar progress {
+  background-color: var(--accent-bg-color, @liquid_accent);
+  background-image: linear-gradient(to bottom,
+    color-mix(in srgb, var(--accent-bg-color, @liquid_accent) 88%, white), color-mix(in srgb, var(--accent-bg-color, @liquid_accent) 90%, black));
+  border-radius: 999px;
+  border-color: @liquid_accent_edge;
+  box-shadow: inset 0 1px @liquid_accent_highlight;
+}
+
+@media (prefers-color-scheme: light) {
+  scale highlight,
+  progressbar progress {
+    background-image: linear-gradient(to bottom,
+      color-mix(in srgb, var(--accent-bg-color, @liquid_accent) 88%, white), var(--accent-bg-color, @liquid_accent));
+  }
+}
+
+scale slider {
+  min-width: 16px;
+  min-height: 16px;
+  background-color: white;
+  background-image: linear-gradient(to bottom, white, @liquid_knob_bottom);
+  border: 1px solid @liquid_button_edge;
+  border-radius: 999px;
+  box-shadow: inset 0 1px rgba(255, 255, 255, 0.8),
+    0 2px 5px @liquid_knob_shadow;
+  transition: border-color 160ms ease-out, box-shadow 160ms ease-out;
+}
+
+scale slider:hover,
+scale slider:active {
+  border-color: alpha(var(--accent-bg-color, @liquid_accent), var(--macos-liquid-focus-edge-alpha, 0.70));
+  box-shadow: inset 0 1px rgba(255, 255, 255, 0.8),
+    0 2px 5px @liquid_knob_shadow, 0 0 0 3px alpha(var(--accent-bg-color, @liquid_accent), var(--macos-liquid-accent-glow-alpha, 0.22));
+}
+
+:root {
+  /* Light-scheme alpha coefficients for derived accent sheen. */
+  --macos-liquid-accent-glow-alpha: 0.22;
+  --macos-liquid-switch-on-glow-alpha: 0.18;
+  --macos-liquid-focus-edge-alpha: 0.70;
+  --macos-liquid-focus-inset-alpha: 0.35;
+  --macos-liquid-focus-ring-alpha: 0.50;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    /* Dark-scheme alpha coefficients for derived accent sheen. */
+    --macos-liquid-accent-glow-alpha: 0.30;
+    --macos-liquid-switch-on-glow-alpha: 0.24;
+    --macos-liquid-focus-edge-alpha: 0.92;
+    --macos-liquid-focus-inset-alpha: 0.70;
+    --macos-liquid-focus-ring-alpha: 0.18;
+  }
+}

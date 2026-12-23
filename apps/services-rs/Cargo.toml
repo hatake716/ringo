@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/spotlight-mouse",
+    "crates/sunshine-tray",
+    "crates/tailscale-tray",
+    "crates/win11-libvirt",
+    "crates/win11-vm",
+    "crates/win11-usb-tray",
+    "crates/win11-usb-switch",
+    "crates/win11-reboot-watch",
+    "crates/fan-studio-daemon",
+    "crates/network-access-monitor",
+    "crates/outbound-monitor",
+    "crates/steam-dual-gpu-defaults",
+    "crates/clipboard-tray",
+    "crates/bluetooth-agent-tray",
+    "crates/global-menu-daemon",
+    "crates/blendfarm-server",
+    "crates/kdeconnect-daemon",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

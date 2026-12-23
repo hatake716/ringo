@@ -1,0 +1,19 @@
+[package]
+name = "agent-memory-core"
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+libc.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+toml.workspace = true
+unicode-general-category.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

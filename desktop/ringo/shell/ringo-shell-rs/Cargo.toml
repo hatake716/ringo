@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ringo-ipc",
+    "crates/ringo-comp",
+    "crates/ringo-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+ringo-common = { path = "../ringo-common" }
+ringo-ipc = { path = "crates/ringo-ipc" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+libc = "0.2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+glib = "0.20"
+gio = "0.20"
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "process", "macros", "io-util"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

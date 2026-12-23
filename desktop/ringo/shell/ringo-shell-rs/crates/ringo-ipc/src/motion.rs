@@ -1,0 +1,374 @@
+//! Canonical macOS / macOS 26 Liquid Glass motion curves, timing constants, and
+//! anchor-pivot helpers shared by `ringo-comp` (compositor) and `ringo-ui` (chrome).
+//!
+//! Durations and curves are synchronized with Ringo's proven macOS motion policy:
+//! - App window open: 220ms `ease_out_quint`, scale `0.96 -> 1.0` from center
+//! - App window close: 140ms `ease_in_quad`, scale `1.0 -> 0.97` toward center
+//! - Spotlight open: 180ms `ease_out_quint`, scale `0.95 -> 1.0`, `-8px -> 0`
+//! - Minimize / Unminimize (Magic Lamp / Genie): 420ms `ease_in_out_cubic`
+//! - Tile / Maximize / Restore geometry glide: 260ms `ease_out_quint`
+//! - Spaces (Workspace switch): 420ms `ease_out_quint`
+//! - Menus / System Tray / Control Center / Notch bloom:
+//!   - Geometry: 280ms `ease_out_back` (~0.8% overshoot, scale `0.92 -> 1.0`)
+//!   - Opacity: 160ms `ease_out_quad` (strictly monotonic `[0, 1]`, never overshoots!)
+//!   - Dismiss: 150ms `ease_in_cubic`, scale `1.0 -> 0.97`, opacity `1 -> 0`
+//! - Notification Center & Banners: 280ms `ease_out_expo` slide-in / 150ms `ease_in_cubic` slide-out
+
+use std::time::Duration;
+
+// ---- App window timings ----
+pub const WINDOW_OPEN_MS: u64 = 220;
+pub const WINDOW_CLOSE_MS: u64 = 140;
+pub const SPOTLIGHT_OPEN_MS: u64 = 180;
+pub const SPOTLIGHT_CLOSE_MS: u64 = 120;
+pub const WINDOW_MINIMIZE_MS: u64 = 420;
+pub const WINDOW_GEOMETRY_MS: u64 = 260;
+
+// ---- Hyprland-style tiling window mode timings ----
+pub const HYPR_WINDOW_OPEN_MS: u64 = 320;
+pub const HYPR_WINDOW_OPEN_FADE_MS: u64 = 170;
+pub const HYPR_WINDOW_OPEN_SCALE: f32 = 0.82;
+pub const HYPR_WINDOW_CLOSE_MS: u64 = 220;
+pub const HYPR_WINDOW_CLOSE_SCALE: f32 = 0.84;
+pub const HYPR_WINDOW_MOVE_MS: u64 = 340;
+
+pub const WINDOW_OPEN_SCALE: f32 = 0.96;
+pub const WINDOW_CLOSE_SCALE: f32 = 0.97;
+pub const SPOTLIGHT_OPEN_SCALE: f32 = 0.95;
+pub const SPOTLIGHT_OPEN_OFFSET_Y: f32 = -8.0;
+
+// ---- Spaces & Mission Control overlays ----
+pub const SPACES_SWITCH_MS: u64 = 420;
+pub const OVERVIEW_OPEN_MS: u64 = 260;
+pub const OVERVIEW_CLOSE_MS: u64 = 180;
+pub const APP_GRID_OPEN_MS: u64 = 240;
+pub const APP_GRID_CLOSE_MS: u64 = 160;
+pub const SWITCHER_OPEN_MS: u64 = 160;
+pub const SWITCHER_CLOSE_MS: u64 = 130;
+
+// ---- Menus, System Tray, Control Center, and Notch (macOS 26 Liquid Glass bloom) ----
+pub const MENU_OPEN_MS: u64 = 280;
+pub const MENU_FADE_MS: u64 = 160;
+pub const MENU_CLOSE_MS: u64 = 150;
+pub const MENU_OPEN_SCALE: f32 = 0.92;
+pub const MENU_CLOSE_SCALE: f32 = 0.97;
+pub const MENU_OPEN_OFFSET_PX: f32 = 6.0;
+
+// ---- Notification Center & Banners (macOS right-edge slide) ----
+pub const SLIDE_IN_MS: u64 = 280;
+pub const SLIDE_OUT_MS: u64 = 150;
+pub const SLIDE_MARGIN_PX: f32 = 24.0;
+
+// ---- OSD, Dialogs, Panel & Dock Auto-Hide ----
+pub const OSD_OPEN_MS: u64 = 200;
+pub const OSD_CLOSE_MS: u64 = 180;
+pub const OSD_OPEN_SCALE: f32 = 0.92;
+pub const OSD_CLOSE_SCALE: f32 = 0.96;
+pub const OSD_OPEN_OFFSET_Y: f32 = 10.0;
+
+pub const DIALOG_OPEN_MS: u64 = 220;
+pub const DIALOG_CLOSE_MS: u64 = 140;
+pub const DIALOG_OPEN_SCALE: f32 = 0.94;
+pub const DIALOG_CLOSE_SCALE: f32 = 0.97;
+
+pub const PANEL_SHOW_MS: u64 = 240;
+pub const PANEL_HIDE_MS: u64 = 180;
+pub const DOCK_SHOW_MS: u64 = 260;
+pub const DOCK_HIDE_MS: u64 = 200;
+
+/// Duration constructors for ergonomic compositor/UI usage.
+pub const WINDOW_OPEN_DURATION: Duration = Duration::from_millis(WINDOW_OPEN_MS);
+pub const WINDOW_CLOSE_DURATION: Duration = Duration::from_millis(WINDOW_CLOSE_MS);
+pub const SPOTLIGHT_OPEN_DURATION: Duration = Duration::from_millis(SPOTLIGHT_OPEN_MS);
+pub const SPOTLIGHT_CLOSE_DURATION: Duration = Duration::from_millis(SPOTLIGHT_CLOSE_MS);
+pub const WINDOW_MINIMIZE_DURATION: Duration = Duration::from_millis(WINDOW_MINIMIZE_MS);
+pub const WINDOW_GEOMETRY_DURATION: Duration = Duration::from_millis(WINDOW_GEOMETRY_MS);
+pub const HYPR_WINDOW_OPEN_DURATION: Duration = Duration::from_millis(HYPR_WINDOW_OPEN_MS);
+pub const HYPR_WINDOW_CLOSE_DURATION: Duration = Duration::from_millis(HYPR_WINDOW_CLOSE_MS);
+pub const HYPR_WINDOW_MOVE_DURATION: Duration = Duration::from_millis(HYPR_WINDOW_MOVE_MS);
+pub const SPACES_SWITCH_DURATION: Duration = Duration::from_millis(SPACES_SWITCH_MS);
+pub const OVERVIEW_OPEN_DURATION: Duration = Duration::from_millis(OVERVIEW_OPEN_MS);
+pub const OVERVIEW_CLOSE_DURATION: Duration = Duration::from_millis(OVERVIEW_CLOSE_MS);
+pub const MENU_OPEN_DURATION: Duration = Duration::from_millis(MENU_OPEN_MS);
+pub const MENU_FADE_DURATION: Duration = Duration::from_millis(MENU_FADE_MS);
+pub const MENU_CLOSE_DURATION: Duration = Duration::from_millis(MENU_CLOSE_MS);
+pub const SLIDE_IN_DURATION: Duration = Duration::from_millis(SLIDE_IN_MS);
+pub const SLIDE_OUT_DURATION: Duration = Duration::from_millis(SLIDE_OUT_MS);
+pub const OSD_OPEN_DURATION: Duration = Duration::from_millis(OSD_OPEN_MS);
+pub const OSD_CLOSE_DURATION: Duration = Duration::from_millis(OSD_CLOSE_MS);
+pub const DIALOG_OPEN_DURATION: Duration = Duration::from_millis(DIALOG_OPEN_MS);
+pub const DIALOG_CLOSE_DURATION: Duration = Duration::from_millis(DIALOG_CLOSE_MS);
+pub const PANEL_SHOW_DURATION: Duration = Duration::from_millis(PANEL_SHOW_MS);
+pub const PANEL_HIDE_DURATION: Duration = Duration::from_millis(PANEL_HIDE_MS);
+pub const DOCK_SHOW_DURATION: Duration = Duration::from_millis(DOCK_SHOW_MS);
+pub const DOCK_HIDE_DURATION: Duration = Duration::from_millis(DOCK_HIDE_MS);
+
+/// Linear interpolation helper.
+#[inline]
+pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Standard quadratic ease-in (`t^2`), used for crisp macOS window close.
+#[inline]
+pub fn ease_in_quad(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    u * u
+}
+
+/// Standard quadratic ease-out (`1 - (1 - t)^2`), strictly monotonic for opacity fades.
+#[inline]
+pub fn ease_out_quad(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - u) * (1.0 - u)
+}
+
+/// Cubic ease-in (`t^3`), used for menu/tray/notch/notification dismissal.
+#[inline]
+pub fn ease_in_cubic(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    u * u * u
+}
+
+/// Cubic ease-out (`1 - (1 - t)^3`).
+#[inline]
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+/// Cubic ease-in-out, used for macOS Magic Lamp (Genie) minimize/unminimize.
+#[inline]
+pub fn ease_in_out_cubic(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    if u < 0.5 {
+        4.0 * u * u * u
+    } else {
+        1.0 - (-2.0 * u + 2.0).powi(3) * 0.5
+    }
+}
+
+/// Quintic ease-out (`1 - (1 - t)^5`): fast macOS launch with a long, serene deceleration.
+/// Used for app window open, tile/maximize glide, Spaces switch, and Mission Control.
+#[inline]
+pub fn ease_out_quint(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    let inv2 = inv * inv;
+    1.0 - inv2 * inv2 * inv
+}
+
+/// Exponential ease-out (`1 - 2^(-10t)`), used for macOS Notification Center & banner slide-in.
+#[inline]
+pub fn ease_out_expo(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    if u >= 1.0 {
+        1.0
+    } else if u <= 0.0 {
+        0.0
+    } else {
+        1.0 - 2.0_f32.powf(-10.0 * u)
+    }
+}
+
+/// Clutter-compatible `EASE_OUT_BACK` (`s = 1.70158`): ~10% overshoot of the delta
+/// (for `0.92 -> 1.0`, scale peaks softly at `~1.008`, matching macOS 26 Liquid Glass bloom).
+/// NEVER apply this curve to opacity — use `ease_out_quad` separately for opacity.
+#[inline]
+pub fn ease_out_back(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    const S: f32 = 1.70158;
+    let p = u - 1.0;
+    1.0 + p * p * ((S + 1.0) * p + S)
+}
+
+/// Evaluates a CSS/Hyprland cubic-bezier `(x1, y1, x2, y2)` at normalized time `t` in `[0, 1]`.
+/// Solves `B_x(u) = t` via Newton-Raphson with bisection fallback, then returns `B_y(u)`,
+/// preserving gentle overshoot when `y1` or `y2` exceeds `1.0`.
+pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+
+    let sample_x = |u: f32| -> f32 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * x1 + 3.0 * inv * u * u * x2 + u * u * u
+    };
+    let sample_dx = |u: f32| -> f32 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * x1 + 6.0 * inv * u * (x2 - x1) + 3.0 * u * u * (1.0 - x2)
+    };
+    let sample_y = |u: f32| -> f32 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * y1 + 3.0 * inv * u * u * y2 + u * u * u
+    };
+
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    let mut u = t;
+
+    for _ in 0..8 {
+        let x = sample_x(u) - t;
+        if x.abs() < 1e-5 {
+            return sample_y(u);
+        }
+        if x < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        let dx = sample_dx(u);
+        if dx.abs() < 1e-5 {
+            break;
+        }
+        let next = u - x / dx;
+        if next <= lo || next >= hi {
+            u = 0.5 * (lo + hi);
+        } else {
+            u = next;
+        }
+    }
+
+    for _ in 0..12 {
+        let x = sample_x(u) - t;
+        if x.abs() < 1e-5 {
+            break;
+        }
+        if x < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        u = 0.5 * (lo + hi);
+    }
+
+    sample_y(u)
+}
+
+/// Hyprland-style snappy pop-in curve with subtle overshoot (`bezier = 0.05, 0.9, 0.1, 1.02`).
+#[inline]
+pub fn hypr_ease_open(t: f32) -> f32 {
+    cubic_bezier(0.05, 0.9, 0.1, 1.02, t)
+}
+
+/// Hyprland-style smooth tiling move/resize glide (`bezier = 0.05, 0.9, 0.1, 1.01`).
+#[inline]
+pub fn hypr_ease_move(t: f32) -> f32 {
+    cubic_bezier(0.05, 0.9, 0.1, 1.01, t)
+}
+
+/// Hyprland-style crisp pop-out curve for closing tiled windows (`bezier = 0.2, 0.0, 0.3, 1.0`).
+#[inline]
+pub fn hypr_ease_close(t: f32) -> f32 {
+    cubic_bezier(0.2, 0.0, 0.3, 1.0, t)
+}
+
+/// Edge from which a popover/menu blooms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchorEdge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+/// Computes normalized `(pivot_x, pivot_y)` in `[0, 1]^2` matching `motion-policy.js::menuPivot`.
+#[inline]
+pub fn menu_pivot(side: AnchorEdge, width: f32, height: f32, origin: f32) -> (f32, f32) {
+    let horizontal = matches!(side, AnchorEdge::Top | AnchorEdge::Bottom);
+    let length = if horizontal { width } else { height };
+    let fraction = if origin.is_finite() && length.is_finite() && length > 0.0 {
+        (origin / length).clamp(0.05, 0.95)
+    } else {
+        0.5
+    };
+    match side {
+        AnchorEdge::Top => (fraction, 0.0),
+        AnchorEdge::Bottom => (fraction, 1.0),
+        AnchorEdge::Left => (0.0, fraction),
+        AnchorEdge::Right => (1.0, fraction),
+    }
+}
+
+/// Critically damped exponential smoothing factor for continuous 60-144Hz UI animations
+/// (e.g., Dock icon magnification). `tau_s` is the response time constant in seconds.
+#[inline]
+pub fn smooth_damp_alpha(dt_s: f64, tau_s: f64) -> f64 {
+    if dt_s <= 0.0 || tau_s <= 1e-6 {
+        return 1.0;
+    }
+    (1.0 - (-dt_s / tau_s).exp()).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn easing_endpoints_are_exact() {
+        for f in [
+            ease_in_quad,
+            ease_out_quad,
+            ease_in_cubic,
+            ease_out_cubic,
+            ease_in_out_cubic,
+            ease_out_quint,
+            ease_out_expo,
+            ease_out_back,
+        ] {
+            assert!((f(0.0) - 0.0).abs() < 1e-5, "f(0) must be 0");
+            assert!((f(1.0) - 1.0).abs() < 1e-5, "f(1) must be 1");
+        }
+    }
+
+    #[test]
+    fn ease_out_back_overshoots_subtly_for_liquid_glass_bloom() {
+        let peak = (0..=100)
+            .map(|i| ease_out_back(i as f32 / 100.0))
+            .fold(0.0_f32, f32::max);
+        let max_scale = lerp(MENU_OPEN_SCALE, 1.0, peak);
+        assert!(max_scale > 1.005 && max_scale < 1.015, "peak bloom scale={max_scale}");
+    }
+
+    #[test]
+    fn opacity_curve_never_overshoots() {
+        for i in 0..=100 {
+            let v = ease_out_quad(i as f32 / 100.0);
+            assert!((0.0..=1.0).contains(&v), "opacity curve out of range: {v}");
+        }
+    }
+
+    #[test]
+    fn menu_pivot_clamps_within_bounds() {
+        let (px, py) = menu_pivot(AnchorEdge::Top, 200.0, 300.0, 100.0);
+        assert!((px - 0.5).abs() < 1e-5 && py == 0.0);
+        let (px_b, py_b) = menu_pivot(AnchorEdge::Bottom, 200.0, 300.0, 40.0);
+        assert!((px_b - 0.2).abs() < 1e-5 && py_b == 1.0);
+    }
+
+    #[test]
+    fn hypr_bezier_curves_match_contract() {
+        for f in [hypr_ease_open, hypr_ease_move, hypr_ease_close] {
+            assert!((f(0.0) - 0.0).abs() < 1e-5);
+            assert!((f(1.0) - 1.0).abs() < 1e-5);
+        }
+
+        let open_peak = (0..=100)
+            .map(|i| hypr_ease_open(i as f32 / 100.0))
+            .fold(0.0_f32, f32::max);
+        assert!(open_peak > 1.001 && open_peak < 1.04, "open_peak={open_peak}");
+
+        let move_peak = (0..=100)
+            .map(|i| hypr_ease_move(i as f32 / 100.0))
+            .fold(0.0_f32, f32::max);
+        assert!(move_peak > 1.0005 && move_peak < 1.025, "move_peak={move_peak}");
+
+        for i in 0..=100 {
+            let v = hypr_ease_close(i as f32 / 100.0);
+            assert!((0.0..=1.0).contains(&v), "close curve out of bounds: {v}");
+        }
+    }
+}

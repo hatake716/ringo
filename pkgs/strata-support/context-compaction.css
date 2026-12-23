@@ -1,0 +1,13 @@
+.context-compaction { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
+  max-width: 860px; margin: 0 auto; padding: 0 4px 6px;
+  color: var(--st-ink-muted); font-size: 11px; line-height: 1.6; }
+#context-compaction-status { flex-shrink: 0; }
+.context-compaction-detail { overflow-wrap: anywhere; }
+.context-compaction[data-state="start"] #context-compaction-status,
+.context-compaction[data-state="progress"] #context-compaction-status,
+.context-compaction[data-state="complete"] #context-compaction-status { color: var(--st-accent-text); }
+.context-compaction[data-state="error"] { color: var(--st-warn-text); }
+@media (max-width: 560px) {
+  .context-compaction { gap: 2px 8px; }
+  .context-compaction-detail { flex-basis: 100%; }
+}

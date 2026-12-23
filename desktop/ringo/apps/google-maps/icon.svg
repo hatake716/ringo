@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <clipPath id="squircle">
+      <rect x="8" y="8" width="240" height="240" rx="52"/>
+    </clipPath>
+  </defs>
+
+  <g transform="translate(128 128) scale(0.9333333) translate(-128 -128)">
+    <rect x="8" y="8" width="240" height="240" rx="52" fill="#E9E9EA"/>
+
+    <g clip-path="url(#squircle)">
+      <rect x="8" y="8" width="150" height="120" fill="#1C3A57"/>
+      <path d="M 8,8 L 158,8 L 158,128 L 8,128 Z" fill="#1C3A57"/>
+      <path d="M 8,60 L 62,8 L 108,8 L 8,96 Z" fill="#3F6FA8"/>
+      <path d="M 108,8 L 158,8 L 158,54 L 108,54 Z" fill="#4C7FBF"/>
+      <path d="M 158,128 L 158,8 L 230,8 C 240,8 248,16 248,26 L 248,128 Z" fill="#63B747"/>
+      <path d="M 8,128 L 8,230 L 158,230 L 158,128 Z" fill="#E3F0C7"/>
+      <path d="M 158,230 L 248,230 L 248,128 L 158,128 Z" fill="#63B747"/>
+
+      <g transform="rotate(-45 128 128)">
+        <line x1="-60" y1="128" x2="316" y2="128" stroke="#3D3E40" stroke-width="44"/>
+        <line x1="-60" y1="128" x2="316" y2="128" stroke="#FFFFFF" stroke-width="5" stroke-dasharray="16 14"/>
+      </g>
+
+      <path d="M 128,110 C 116,98 106,88 106,74 C 106,60 116,50 128,50 C 140,50 150,60 150,74 C 150,88 140,98 128,110 Z" fill="#E7000E"/>
+      <circle cx="128" cy="72" r="12" fill="#FFFFFF"/>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,16 @@
+[package]
+name = "steam-dual-gpu"
+version = "3.1.0"
+edition = "2021"
+license = "MIT"
+
+[[bin]]
+name = "steam-dual-gpu"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

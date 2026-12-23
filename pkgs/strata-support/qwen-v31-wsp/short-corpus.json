@@ -1,0 +1,404 @@
+{
+  "description": "Synthetic small smoke/calibration set; heldout prompts must not select the candidate. Tools are scored as text and never executed.",
+  "cases": [
+    {
+      "id": "cal-ja-cache",
+      "split": "calibration",
+      "group": "ja",
+      "messages": [
+        {
+          "role": "system",
+          "content": "あなたは正確で簡潔な日本語のアシスタントです。指定された形式を守り、必要な場合だけツールを呼び出してください。"
+        },
+        {
+          "role": "user",
+          "content": "キャッシュとは何ですか。初心者向けに日本語で二文で説明してください。"
+        }
+      ],
+      "tools": [],
+      "assistant": {
+        "role": "assistant",
+        "content": "キャッシュは、一度使ったデータを一時的に保存して、次に必要になったときに速く取り出す仕組みです。たとえば、よく開くページの画像を保存しておくと、表示にかかる時間を短くできます。",
+        "reasoning_content": "Explain storage and reuse with one everyday example."
+      }
+    },
+    {
+      "id": "cal-ja-fact",
+      "split": "calibration",
+      "group": "ja",
+      "messages": [
+        {
+          "role": "system",
+          "content": "あなたは正確で簡潔な日本語のアシスタントです。指定された形式を守り、必要な場合だけツールを呼び出してください。"
+        },
+        {
+          "role": "user",
+          "content": "次の文章から、名前と参加人数をJSONだけで返してください。「金曜日の読書会には12人が参加した。」キーはnameとcountです。"
+        }
+      ],
+      "tools": [],
+      "assistant": {
+        "role": "assistant",
+        "content": "{\"name\":\"読書会\",\"count\":12}",
+        "reasoning_content": "Extract the meeting name and the integer count; output only JSON."
+      }
+    },
+    {
+      "id": "cal-code-unique",
+      "split": "calibration",
+      "group": "code",
+      "messages": [
+        {
+          "role": "system",
+          "content": "あなたは正確で簡潔な日本語のアシスタントです。指定された形式を守り、必要な場合だけツールを呼び出してください。"
+        },
+        {
+          "role": "user",
+          "content": "Pythonで順序を保ったまま整数のリストの重複を除く関数unique(xs)を書いてください。コードだけで答えてください。"
+        }
+      ],
+      "tools": [],
+      "assistant": {
+        "role": "assistant",
+        "content": "def unique(xs):\n    seen = set()\n    result = []\n    for x in xs:\n        if x not in seen:\n            seen.add(x)\n            result.append(x)\n    return result",
+        "reasoning_content": "Track values in a set and append the first occurrence, preserving order."
+      }
+    },
+    {
+      "id": "cal-code-div",
+      "split": "calibration",
+      "group": "code",
+      "messages": [
+        {
+          "role": "system",
+          "content": "あなたは正確で簡潔な日本語のアシスタントです。指定された形式を守り、必要な場合だけツールを呼び出してください。"
+        },
+        {
+          "role": "user",
+          "content": "Pythonで整数a,bを割るsafe_divide(a,b)を書いてください。bが0ならNoneを返してください。コードだけで答えてください。"
+        }
+      ],
+      "tools": [],
+      "assistant": {
+        "role": "assistant",
+        "content": "def safe_divide(a, b):\n    if b == 0:\n        return None\n    return a / b",
+        "reasoning_content": "Check the denominator before division; zero returns None."
+      }
+    },
+    {
+      "id": "test-ja-backup",
+      "split": "heldout",
+      "group": "ja",
+      "messages": [
+        {
+          "role": "system",
+          "content": "あなたは正確で簡潔な日本語のアシスタントです。指定された形式を守り、必要な場合だけツールを呼び出してください。"
+        },
+        {
+          "role": "user",
+          "content": "バックアップを別の機器にも保存する理由を、日本語で二文で説明してください。"
+        }
+      ],
+      "tools": [],
+      "assistant": {
+        "role": "assistant",
+        "content": "同じ機器にだけ保存すると、その機器が故障したときに元のデータもバックアップも失う可能性があります。別の機器にも保存しておけば、故障した機器から取り出せなくなってもデータを復元できます。",
+        "reasoning_content": "Explain the shared failure risk and the independent recovery copy."
+      }
+    },
+    {
+      "id": "test-ja-fact",
+      "split": "heldout",
+      "group": "ja",
+      "messages": [
+        {
+          "role": "system",
+          "content": "あなたは正確で簡潔な日本語のアシスタントです。指定された形式を守り、必要な場合だけツールを呼び出してください。"
+        },
+        {
+          "role": "user",
+          "content": "次の文章から、目的地と出発時刻をJSONだけで返してください。「京都行きの列車は09:35に出発します。」キーはdestinationとdepartureです。"
+        }
+      ],
+      "tools": [],
+      "assistant": {
+        "role": "assistant",
+        "content": "{\"destination\":\"京都\",\"departure\":\"09:35\"}",
+        "reasoning_content": "Extract the destination and preserve the time as a string."
+      }
+    },
+    {
+      "id": "test-code-chunks",
+      "split": "heldout",
+      "group": "code",
+      "messages": [
+        {
+          "role": "system",
+          "content": "あなたは正確で簡潔な日本語のアシスタントです。指定された形式を守り、必要な場合だけツールを呼び出してください。"
+        },
+        {
+          "role": "user",
+          "content": "Pythonでリストxsを長さn以下のリストに分割するchunks(xs,n)を書いてください。nが0以下ならValueErrorを投げてください。コードだけで答えてください。"
+        }
+      ],
+      "tools": [],
+      "assistant": {
+        "role": "assistant",
+        "content": "def chunks(xs, n):\n    if n <= 0:\n        raise ValueError(\"n must be positive\")\n    return [xs[i:i + n] for i in range(0, len(xs), n)]",
+        "reasoning_content": "Validate the chunk size and slice in positive steps, allowing an empty input."
+      }
+    },
+    {
+      "id": "test-code-count",
+      "split": "heldout",
+      "group": "code",
+      "messages": [
+        {
+          "role": "system",
+          "content": "あなたは正確で簡潔な日本語のアシスタントです。指定された形式を守り、必要な場合だけツールを呼び出してください。"
+        },
+        {
+          "role": "user",
+          "content": "JavaScriptで文字列の配列xsの各文字列の出現回数をMapで返すcountItems(xs)を書いてください。コードだけで答えてください。"
+        }
+      ],
+      "tools": [],
+      "assistant": {
+        "role": "assistant",
+        "content": "function countItems(xs) {\n  const counts = new Map();\n  for (const x of xs) {\n    counts.set(x, (counts.get(x) ?? 0) + 1);\n  }\n  return counts;\n}",
+        "reasoning_content": "Use a Map to avoid object prototype keys; increment each string count."
+      }
+    },
+    {
+      "id": "cal-tool-read",
+      "split": "calibration",
+      "group": "tool",
+      "messages": [
+        {
+          "role": "system",
+          "content": "あなたは正確で簡潔な日本語のアシスタントです。指定された形式を守り、必要な場合だけツールを呼び出してください。"
+        },
+        {
+          "role": "user",
+          "content": "/tmp/example.txtを読んでください。まずread_fileを呼び出してください。"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "description": "Read a local text file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "additionalProperties": false
+            }
+          }
+        }
+      ],
+      "assistant": {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "The requested information is in a file. Read that exact path.",
+        "tool_calls": [
+          {
+            "id": "call_cal-tool-read",
+            "type": "function",
+            "function": {
+              "name": "read_file",
+              "arguments": {
+                "path": "/tmp/example.txt"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "cal-tool-weather",
+      "split": "calibration",
+      "group": "tool",
+      "messages": [
+        {
+          "role": "system",
+          "content": "あなたは正確で簡潔な日本語のアシスタントです。指定された形式を守り、必要な場合だけツールを呼び出してください。"
+        },
+        {
+          "role": "user",
+          "content": "東京の明日の天気を調べてください。get_weatherを使ってください。"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get a weather forecast.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                },
+                "day": {
+                  "type": "string",
+                  "enum": [
+                    "today",
+                    "tomorrow"
+                  ]
+                }
+              },
+              "required": [
+                "city",
+                "day"
+              ],
+              "additionalProperties": false
+            }
+          }
+        }
+      ],
+      "assistant": {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "Use the weather tool for Tokyo and tomorrow, without inventing a forecast.",
+        "tool_calls": [
+          {
+            "id": "call_cal-tool-weather",
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": {
+                "city": "東京",
+                "day": "tomorrow"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "test-tool-search",
+      "split": "heldout",
+      "group": "tool",
+      "messages": [
+        {
+          "role": "system",
+          "content": "あなたは正確で簡潔な日本語のアシスタントです。指定された形式を守り、必要な場合だけツールを呼び出してください。"
+        },
+        {
+          "role": "user",
+          "content": "find_textを使って、/tmp/projectの中から文字列TODOを大文字小文字を区別して検索してください。"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "find_text",
+            "description": "Search text within a directory.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "directory": {
+                  "type": "string"
+                },
+                "query": {
+                  "type": "string"
+                },
+                "case_sensitive": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "directory",
+                "query",
+                "case_sensitive"
+              ],
+              "additionalProperties": false
+            }
+          }
+        }
+      ],
+      "assistant": {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "Preserve the requested directory, literal query, and case sensitivity.",
+        "tool_calls": [
+          {
+            "id": "call_test-tool-search",
+            "type": "function",
+            "function": {
+              "name": "find_text",
+              "arguments": {
+                "directory": "/tmp/project",
+                "query": "TODO",
+                "case_sensitive": true
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "test-tool-math",
+      "split": "heldout",
+      "group": "tool",
+      "messages": [
+        {
+          "role": "system",
+          "content": "あなたは正確で簡潔な日本語のアシスタントです。指定された形式を守り、必要な場合だけツールを呼び出してください。"
+        },
+        {
+          "role": "user",
+          "content": "calculateを呼び出して、(17 + 25) * 3を計算してください。"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "calculate",
+            "description": "Evaluate an arithmetic expression.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "expression": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "expression"
+              ],
+              "additionalProperties": false
+            }
+          }
+        }
+      ],
+      "assistant": {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "Call the requested calculator with the exact arithmetic expression.",
+        "tool_calls": [
+          {
+            "id": "call_test-tool-math",
+            "type": "function",
+            "function": {
+              "name": "calculate",
+              "arguments": {
+                "expression": "(17 + 25) * 3"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

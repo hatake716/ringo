@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=システム設定
+Name[en]=System Settings
+Comment=macOS 風のシステム設定
+Comment[en]=macOS-style system settings
+Exec=nixos-system-settings
+Icon=org.nixos.SystemSettings
+Terminal=false
+Categories=GNOME;GTK;Settings;DesktopSettings;
+Keywords=設定;せってい;Settings;Preferences;System;
+StartupWMClass=org.gnome.Settings

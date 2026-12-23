@@ -1,0 +1,9 @@
+[org.ringo.shell.extensions.liquid-glass]
+enable-glass-clock=false
+enable-menu-animation=false
+enable-panel-menu-animation=false
+enable-quick-settings-animation=false
+application-glass-all-windows=false
+application-window-whitelist=['org.ringo.FilesRs']
+blur-method=1
+

@@ -1,0 +1,278 @@
+{
+  "date": "2026-11-16",
+  "hardware": {
+    "cpu": "Ryzen7 5700X3D",
+    "ram_gib": 62,
+    "gpus": [
+      "RX7800XT16GiB",
+      "RX7800XT16GiB"
+    ]
+  },
+  "before": {
+    "strata": "0.2.12",
+    "engine": "0.1.58",
+    "context": 65536,
+    "memory_high_gib": 38,
+    "memory_max_gib": 40
+  },
+  "after": {
+    "strata": "0.2.14.1",
+    "engine": "0.1.60.1",
+    "context": 131072,
+    "memory_high_gib": 42,
+    "memory_max_gib": 44,
+    "opencode_input": 114688,
+    "opencode_output": 16384
+  },
+  "method": {
+    "repeats_per_case": 2,
+    "max_new_tokens": 256,
+    "temperature": 0,
+    "seed": 42,
+    "reasoning": "none",
+    "prompt_cache": "fresh prefix, verified cached_tokens=0",
+    "rates": "API token counts and engine timings; medians",
+    "caveats": [
+      "Small sample; run-to-run variance.",
+      "Combined update/configuration comparison, not version-only causality.",
+      "Two GPUs, VM stopped; Windows-running single-GPU long-context performance not measured.",
+      "Synthetic retrieval does not assess general long-context reasoning quality.",
+      "OS/expert caches not flushed."
+    ]
+  },
+  "cases": {
+    "prose": {
+      "before": {
+        "prompt_tokens": 144.0,
+        "generated_tokens": 256.0,
+        "prompt_tps": 55.7,
+        "decode_tps": 37.7,
+        "ttft_s": 2.668480288000069
+      },
+      "after": {
+        "prompt_tokens": 144.0,
+        "generated_tokens": 256.0,
+        "prompt_tps": 57.05,
+        "decode_tps": 39.4,
+        "ttft_s": 2.6079184940001596
+      },
+      "prompt_change_percent": 2.4236983842010673,
+      "decode_change_percent": 4.509283819628629
+    },
+    "code": {
+      "before": {
+        "prompt_tokens": 153.0,
+        "generated_tokens": 256.0,
+        "prompt_tps": 70.0,
+        "decode_tps": 40.2,
+        "ttft_s": 2.2247945704999665
+      },
+      "after": {
+        "prompt_tokens": 153.0,
+        "generated_tokens": 256.0,
+        "prompt_tps": 69.25,
+        "decode_tps": 43.05,
+        "ttft_s": 2.2500174869999228
+      },
+      "prompt_change_percent": -1.0714285714285676,
+      "decode_change_percent": 7.089552238805963
+    },
+    "long4k": {
+      "before": {
+        "prompt_tokens": 4102.0,
+        "generated_tokens": 256.0,
+        "prompt_tps": 477.5,
+        "decode_tps": 34.75,
+        "ttft_s": 8.630031076499904
+      },
+      "after": {
+        "prompt_tokens": 4102.0,
+        "generated_tokens": 256.0,
+        "prompt_tps": 491.70000000000005,
+        "decode_tps": 35.3,
+        "ttft_s": 8.380336776500144
+      },
+      "prompt_change_percent": 2.973821989528802,
+      "decode_change_percent": 1.5827338129496216
+    },
+    "long16k": {
+      "before": {
+        "prompt_tokens": 15912.0,
+        "generated_tokens": 256.0,
+        "prompt_tps": 731.55,
+        "decode_tps": 39.1,
+        "ttft_s": 21.80112379549996
+      },
+      "after": {
+        "prompt_tokens": 15912.0,
+        "generated_tokens": 256.0,
+        "prompt_tps": 740.55,
+        "decode_tps": 40.4,
+        "ttft_s": 21.536429531500062
+      },
+      "prompt_change_percent": 1.2302645068689833,
+      "decode_change_percent": 3.324808184143224
+    }
+  },
+  "long_context": [
+    {
+      "case": "long-retrieval",
+      "pass": true,
+      "elapsed_s": 131.49734396600024,
+      "usage": {
+        "prompt_tokens": 125000,
+        "completion_tokens": 31,
+        "total_tokens": 125031,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 125000,
+        "prompt_ms": 130400.1,
+        "prompt_per_token_ms": 1.043,
+        "prompt_per_second": 958.6,
+        "predicted_n": 31,
+        "predicted_ms": 1004.4,
+        "predicted_per_token_ms": 32.4,
+        "predicted_per_second": 30.9,
+        "draft_n": 28,
+        "draft_n_accepted": 21
+      },
+      "answer": {
+        "role": "assistant",
+        "content": "[\"AZURE-58371\", \"CEDAR-92640\", \"MAPLE-17483\"]"
+      }
+    },
+    {
+      "case": "long-followup",
+      "pass": true,
+      "elapsed_s": 0.8689690820001488,
+      "usage": {
+        "prompt_tokens": 125055,
+        "completion_tokens": 11,
+        "total_tokens": 125066,
+        "prompt_tokens_details": {
+          "cached_tokens": 125030
+        }
+      },
+      "timings": {
+        "cache_n": 125030,
+        "prompt_n": 25,
+        "prompt_ms": 461.2,
+        "prompt_per_token_ms": 18.448,
+        "prompt_per_second": 54.2,
+        "predicted_n": 11,
+        "predicted_ms": 364.5,
+        "predicted_per_token_ms": 33.136,
+        "predicted_per_second": 30.2,
+        "draft_n": 9,
+        "draft_n_accepted": 6
+      },
+      "answer": {
+        "role": "assistant",
+        "content": "[\"CEDAR-92640\"]"
+      }
+    }
+  ],
+  "service_memory_peak_bytes": 42162647040,
+  "spec_min_p": {
+    "adopted": 0.5,
+    "candidates": [
+      0.3,
+      0.5,
+      0.7
+    ],
+    "reason": "No consistent gain over repeated baseline; retain existing setting."
+  },
+  "raw_results": "/home/takeshi/.local/state/strata/update-0.2.14.1-20261116",
+  "single_gpu_smoke": {
+    "gpu": "ASUS RX7800XT PCI0000:06:00.0",
+    "context": 131072,
+    "vm_running": false,
+    "full_context_tested": false,
+    "memory_peak_bytes": 42603270144,
+    "results": [
+      {
+        "case": "japanese",
+        "pass": true,
+        "elapsed_s": 5.886030468000172,
+        "usage": {
+          "prompt_tokens": 71,
+          "completion_tokens": 49,
+          "total_tokens": 120,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      {
+        "case": "json",
+        "pass": true,
+        "elapsed_s": 8.328450212999996,
+        "usage": {
+          "prompt_tokens": 92,
+          "completion_tokens": 27,
+          "total_tokens": 119,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      {
+        "case": "tool",
+        "pass": true,
+        "elapsed_s": 13.484061815999667,
+        "usage": {
+          "prompt_tokens": 326,
+          "completion_tokens": 19,
+          "total_tokens": 345,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      }
+    ]
+  },
+  "glm_compatibility": {
+    "engine_unchanged": "Maya1.1.56",
+    "actual_switch_and_tool_call_passed": true,
+    "qwen_image_passed": true,
+    "quality_probe": {
+      "old": [
+        {
+          "reasoning_effort": "none",
+          "semantic_json_correct": false,
+          "bare_json": false,
+          "prompt_tokens": 43,
+          "completion_tokens": 256
+        },
+        {
+          "reasoning_effort": "low",
+          "semantic_json_correct": true,
+          "bare_json": false,
+          "prompt_tokens": 42,
+          "completion_tokens": 41
+        }
+      ],
+      "new": [
+        {
+          "reasoning_effort": "none",
+          "semantic_json_correct": false,
+          "bare_json": false,
+          "prompt_tokens": 43,
+          "completion_tokens": 28
+        },
+        {
+          "reasoning_effort": "low",
+          "semantic_json_correct": true,
+          "bare_json": false,
+          "prompt_tokens": 42,
+          "completion_tokens": 39
+        }
+      ]
+    },
+    "note": "Neither old nor new frontend passed the no-thinking arithmetic/format probe. Both low-thinking probes returned the correct object in a JSON code fence. These checks do not establish general quality improvements."
+  }
+}

@@ -1,0 +1,3464 @@
+diff --git a/lsfg-vk-config/include/lsfg-vk-utils/config.hpp b/lsfg-vk-config/include/lsfg-vk-utils/config.hpp
+index 8b46ae5..5feb757 100644
+--- a/lsfg-vk-config/include/lsfg-vk-utils/config.hpp
++++ b/lsfg-vk-config/include/lsfg-vk-utils/config.hpp
+@@ -68,6 +68,7 @@ namespace lsfgvk::utils {
+     struct [[gnu::visibility("default")]] Profile {
+         std::string name;
+         std::vector<std::string> activeIn; //!< List of game identifiers associated with profile
++        std::optional<std::string> gpu; //!< Optional processing GPU override for dual-GPU mode
+         uint32_t multiplier{2};
+         float flowScale{1.0F};
+         bool performanceMode{false};
+diff --git a/lsfg-vk-config/src/config.cpp b/lsfg-vk-config/src/config.cpp
+index b56df0f..87a14d2 100644
+--- a/lsfg-vk-config/src/config.cpp
++++ b/lsfg-vk-config/src/config.cpp
+@@ -73,6 +73,12 @@ namespace {
+         const char* logFile{std::getenv("LSFGVK_LOG_FILE")};
+         if (logFile && *logFile != '\0')
+             config.logFile = std::filesystem::path(logFile);
++        const char* gpu{std::getenv("LSFGVK_GPU")};
++        if (gpu && *gpu != '\0') {
++            for (auto& profile : config.profiles) {
++                profile.gpu = std::string(gpu);
++            }
++        }
+     }
+ }
+ 
+@@ -85,6 +91,10 @@ Configuration utils::getOrDefault() {
+         Profile& profile{config.profiles.emplace_back()};
+         profile.name = "(environment)";
+ 
++        const char* gpu{std::getenv("LSFGVK_GPU")};
++        if (gpu && *gpu != '\0')
++            profile.gpu = std::string(gpu);
++
+         const char* multiplier{std::getenv("LSFGVK_MULTIPLIER")};
+         if (multiplier && *multiplier != '\0')
+             profile.multiplier = static_cast<uint32_t>(std::stoul(multiplier));
+@@ -258,6 +268,8 @@ Configuration utils::readConfig(const std::filesystem::path& path) {
+                 } else {
+                     throw std::runtime_error("Invalid type for active_in");
+                 }
++            else if (key == "gpu")
++                profile.gpu = get<std::string>(key, value);
+             else if (key == "multiplier")
+                 profile.multiplier = get<uint32_t>(key, value);
+             else if (key == "flow_scale")
+@@ -315,6 +327,8 @@ void utils::writeConfig(const std::filesystem::path& path, const Configuration&
+                 activeIn.push_back(entry);
+             profileTbl.insert("active_in", activeIn);
+         }
++        if (profile.gpu)
++            profileTbl.insert("gpu", *profile.gpu);
+         profileTbl.insert("multiplier", static_cast<int64_t>(profile.multiplier));
+         profileTbl.insert("flow_scale", profile.flowScale);
+         profileTbl.insert("performance_mode", profile.performanceMode);
+@@ -457,9 +471,106 @@ std::optional<std::filesystem::path> utils::findDll() {
+     return std::nullopt;
+ }
+ 
++namespace {
++    bool asciiEqualIgnoreCase(std::string_view a, std::string_view b) {
++        if (a.size() != b.size())
++            return false;
++        for (size_t i = 0; i < a.size(); i++) {
++            if (std::tolower(static_cast<unsigned char>(a[i]))
++                    != std::tolower(static_cast<unsigned char>(b[i])))
++                return false;
++        }
++        return true;
++    }
++
++    std::string_view pathBasename(std::string_view path) {
++        const size_t pos = path.find_last_of("/\\");
++        return pos == std::string_view::npos ? path : path.substr(pos + 1);
++    }
++
++    bool isProcessExcluded() {
++        const char* raw{std::getenv("LSFGVK_EXCLUDE_PROCESSES")};
++        if (!raw || *raw == '\0')
++            return false;
++
++        std::vector<std::string_view> excluded;
++        std::string_view sv{raw};
++        while (!sv.empty()) {
++            const size_t comma = sv.find(',');
++            std::string_view item = comma == std::string_view::npos ? sv : sv.substr(0, comma);
++            while (!item.empty() && std::isspace(static_cast<unsigned char>(item.front())))
++                item.remove_prefix(1);
++            while (!item.empty() && std::isspace(static_cast<unsigned char>(item.back())))
++                item.remove_suffix(1);
++            if (!item.empty())
++                excluded.push_back(item);
++            if (comma == std::string_view::npos)
++                break;
++            sv.remove_prefix(comma + 1);
++        }
++        if (excluded.empty())
++            return false;
++
++        auto matchesExcluded = [&](std::string_view candidate) -> bool {
++            const std::string_view base = pathBasename(candidate);
++            if (base.empty())
++                return false;
++            for (const auto item : excluded) {
++                if (asciiEqualIgnoreCase(base, item))
++                    return true;
++            }
++            return false;
++        };
++
++        std::error_code ec;
++        const std::string executable{
++            std::filesystem::read_symlink("/proc/self/exe", ec).string()
++        };
++        if (!executable.empty() && matchesExcluded(executable))
++            return true;
++
++        std::ifstream comm("/proc/self/comm");
++        if (comm.is_open()) {
++            std::string line;
++            std::getline(comm, line);
++            if (!line.empty() && matchesExcluded(line))
++                return true;
++        }
++
++        if (!executable.empty()
++                && (executable.find("wine") != std::string::npos
++                    || executable.find("proton") != std::string::npos)) {
++            std::ifstream maps("/proc/self/maps");
++            std::string line;
++            while (maps.is_open() && std::getline(maps, line)) {
++                if (line.size() < 4)
++                    continue;
++                const std::string_view tail{line.data() + line.size() - 4, 4};
++                if (!asciiEqualIgnoreCase(tail, ".exe"))
++                    continue;
++                size_t pathBegin{line.find_first_of('/')};
++                if (pathBegin == std::string::npos) {
++                    pathBegin = line.find_first_of(' ');
++                    if (pathBegin == std::string::npos)
++                        continue;
++                }
++                const std::string_view wineExecutable{line.data() + pathBegin, line.size() - pathBegin};
++                if (matchesExcluded(wineExecutable))
++                    return true;
++            }
++        }
++
++        return false;
++    }
++}
++
+ std::optional<std::pair<IdentifyMethod, Profile>> utils::identifyProcess(
+     const Configuration& config
+ ) {
++    if (isProcessExcluded()) {
++        return std::nullopt;
++    }
++
+     // Check for `LSFGVK_ENV`
+     if (std::getenv("LSFGVK_ENV")) {
+         return std::make_pair(IdentifyMethod::Environment, config.profiles.front());
+@@ -478,7 +589,8 @@ std::optional<std::pair<IdentifyMethod, Profile>> utils::identifyProcess(
+     }
+ 
+     // Check the executable filename
+-    const std::string executable{std::filesystem::read_symlink("/proc/self/exe")};
++    std::error_code ec;
++    const std::string executable{std::filesystem::read_symlink("/proc/self/exe", ec).string()};
+     for (const auto& profile : config.profiles) {
+         for (const auto& active : profile.activeIn) {
+             if (!executable.ends_with(active))
+@@ -488,7 +600,7 @@ std::optional<std::pair<IdentifyMethod, Profile>> utils::identifyProcess(
+     }
+ 
+     // Try to check for wine/proton executable
+-    if (executable.find("wine") != std::string::npos || executable.find("proton")) {
++    if (executable.find("wine") != std::string::npos || executable.find("proton") != std::string::npos) {
+         std::ifstream maps("/proc/self/maps"); // Shouldn't throw exceptions
+ 
+         std::string line;
+@@ -552,12 +664,21 @@ std::optional<std::pair<IdentifyMethod, Profile>> utils::identifyProcess(
+ std::filesystem::path utils::fixDllPath(const std::filesystem::path& path) {
+     const std::string filename{path.filename().string()};
+     if (filename == "Lossless Scaling") {
+-        return path / "lsfg-vk.dll";
++        const auto preferred{path / "lsfg-vk.dll"};
++        if (std::filesystem::exists(preferred))
++            return preferred;
++        const auto legacy{path / "Lossless.dll"};
++        if (std::filesystem::exists(legacy))
++            return legacy;
++        return preferred;
+     }
+     const std::string parent{path.parent_path().filename().string()};
+     if (filename == "Lossless.dll" || filename == "LosslessScaling.dll"
+             || (filename.empty() && parent == "Lossless Scaling")) {
+-        return path.parent_path() / "lsfg-vk.dll";
++        const auto preferred{path.parent_path() / "lsfg-vk.dll"};
++        if (std::filesystem::exists(preferred))
++            return preferred;
++        return path;
+     }
+     return path;
+ }
+diff --git a/lsfg-vk-helper/include/lsfg-vk-helper/vkhelper.hpp b/lsfg-vk-helper/include/lsfg-vk-helper/vkhelper.hpp
+index d4857e9..b724784 100644
+--- a/lsfg-vk-helper/include/lsfg-vk-helper/vkhelper.hpp
++++ b/lsfg-vk-helper/include/lsfg-vk-helper/vkhelper.hpp
+@@ -2,9 +2,11 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <bitset>
+ #include <cstddef>
+ #include <cstdint>
++#include <optional>
+ #include <span>
+ #include <string>
+ #include <string_view>
+@@ -34,13 +36,39 @@ namespace vkhelper {
+         uint32_t version
+     );
+ 
++    ///
++    /// Identity metadata for a Vulkan physical device
++    ///
++    struct DeviceIdentity {
++        std::string name;
++        std::array<uint8_t, 16> uuid{};
++        std::optional<std::string> pciBusId;
++    };
++
++    ///
++    /// Query device name, UUID, and PCI bus ID (when VK_EXT_pci_bus_info is supported)
++    ///
++    DeviceIdentity getDeviceIdentity(
++        const vk::detail::DispatchLoaderDynamic& dld,
++        const vk::PhysicalDevice& physdev
++    );
++
++    ///
++    /// Check whether a physical device supports a given device extension
++    ///
++    bool hasDeviceExtension(
++        const vk::detail::DispatchLoaderDynamic& dld,
++        const vk::PhysicalDevice& physdev,
++        std::string_view extensionName
++    );
++
+     ///
+     /// Find a physical device through a custom identifier
+     ///
+     /// The custom identifier may be one of:
+     /// - Device name (e.g. "NVIDIA GeForce RTX 5080")
+-    /// - Vendor ID + Device ID in lowercase hexadecimal (e.g. "10de:2c02")
+-    /// - PCI bus ID with padded zeroes (e.g. "0000:01:00.0")
++    /// - Vendor ID + Device ID in hexadecimal (e.g. "10de:2c02" or "0x10de:0x2c02")
++    /// - PCI bus ID with padded zeroes (e.g. "0000:01:00.0") or short bus:dev.func (e.g. "1:0.0")
+     ///
+     /// Throws if no device matching the identifier is found.
+     ///
+@@ -66,6 +94,26 @@ namespace vkhelper {
+         bool requireDedicated = false
+     );
+ 
++    ///
++    /// Find a dedicated async compute queue family (compute without graphics)
++    ///
++    /// @return Optional { queueFamilyIndex, maxQueueCount }
++    ///
++    std::optional<std::pair<uint32_t, uint32_t>> findAsyncComputeQueueFamily(
++        const vk::detail::DispatchLoaderDynamic& dld,
++        const vk::PhysicalDevice& physdev
++    );
++
++    ///
++    /// Check if a physical device supports DRM_FORMAT_MODIFIER_LINEAR with the required features
++    ///
++    bool supportsDrmLinearFormat(
++        const vk::detail::DispatchLoaderDynamic& dld,
++        const vk::PhysicalDevice& physdev,
++        vk::Format format,
++        vk::FormatFeatureFlags requiredFeatures
++    );
++
+     ///
+     /// Check a physical device for half-precision float support
+     ///
+@@ -141,6 +189,20 @@ namespace vkhelper {
+         bool external = false
+     );
+ 
++    ///
++    /// Create an unallocated Vulkan image backed by explicit DRM format modifier (DMA-BUF)
++    ///
++    vk::UniqueImage createDmaBufImage(
++        const vk::detail::DispatchLoaderDynamic& dld,
++        const vk::Device& device,
++        vk::Extent2D extent,
++        vk::Format format,
++        vk::ImageUsageFlags usage,
++        vk::DeviceSize rowPitch,
++        uint64_t drmModifier = 0,
++        bool external = true
++    );
++
+     ///
+     /// Create a Vulkan sampler
+     ///
+@@ -204,6 +266,20 @@ namespace vkhelper {
+         const void* next = nullptr
+     );
+ 
++    ///
++    /// Allocate or import dedicated DMA-BUF memory for an image
++    ///
++    vk::UniqueDeviceMemory allocateDmaBufMemory(
++        const vk::detail::DispatchLoaderDynamic& dld,
++        const vk::Device& device,
++        const vk::PhysicalDevice& physdev,
++        const vk::Image& image,
++        bool exportable,
++        std::optional<int> importFd = std::nullopt,
++        vk::DeviceSize minSize = 0,
++        bool preferHostVisible = true
++    );
++
+     ///
+     /// Align a memory allocation
+     ///
+@@ -301,6 +377,21 @@ namespace vkhelper {
+         vk::Extent2D extent
+     );
+ 
++    ///
++    /// Perform a raw image copy operation (valid on Async Compute queues)
++    ///
++    void copyImage(
++        const vk::detail::DispatchLoaderDynamic& dld,
++        const vk::CommandBuffer& cmdbuf,
++        const vk::Image& srcImage,
++        uint32_t srcLayer,
++        const vk::Image& dstImage,
++        uint32_t dstLayer,
++        vk::Extent2D extent,
++        vk::ImageLayout srcLayout = vk::ImageLayout::eGeneral,
++        vk::ImageLayout dstLayout = vk::ImageLayout::eGeneral
++    );
++
+     /* Synchronization */
+ 
+     ///
+@@ -358,4 +449,40 @@ namespace vkhelper {
+         int fd
+     );
+ 
++    ///
++    /// Export a Vulkan memory allocation as a DMA-BUF fd
++    ///
++    int exportDmaBufFd(
++        const vk::detail::DispatchLoaderDynamic& dld,
++        const vk::Device& device,
++        const vk::DeviceMemory& memory
++    );
++
++    ///
++    /// Create a binary semaphore exportable as a SYNC_FD
++    ///
++    vk::UniqueSemaphore createSyncFdSemaphore(
++        const vk::detail::DispatchLoaderDynamic& dld,
++        const vk::Device& device
++    );
++
++    ///
++    /// Export a binary semaphore as a SYNC_FD
++    ///
++    int exportSyncFd(
++        const vk::detail::DispatchLoaderDynamic& dld,
++        const vk::Device& device,
++        const vk::Semaphore& semaphore
++    );
++
++    ///
++    /// Import a SYNC_FD temporarily into a binary semaphore (closes fd on failure)
++    ///
++    void importSyncFd(
++        const vk::detail::DispatchLoaderDynamic& dld,
++        const vk::Device& device,
++        const vk::Semaphore& semaphore,
++        int fd
++    );
++
+ }
+diff --git a/lsfg-vk-helper/src/vkhelper.cpp b/lsfg-vk-helper/src/vkhelper.cpp
+index bc06b12..1333b1a 100644
+--- a/lsfg-vk-helper/src/vkhelper.cpp
++++ b/lsfg-vk-helper/src/vkhelper.cpp
+@@ -5,6 +5,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <bitset>
++#include <cctype>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdlib>
+@@ -21,6 +22,7 @@
+ #include <string_view>
+ #include <utility>
+ #include <vector>
++#include <unistd.h>
+ #include <vk>
+ 
+ /* Device initialization */
+@@ -48,21 +50,75 @@ vk::UniqueInstance vkhelper::createInstance(
+     return instance;
+ }
+ 
++namespace {
++    std::string toLowerAscii(std::string s) {
++        std::ranges::transform(s, s.begin(), [](unsigned char c) {
++            return static_cast<char>(std::tolower(c));
++        });
++        return s;
++    }
++}
++
++bool vkhelper::hasDeviceExtension(
++    const vk::detail::DispatchLoaderDynamic& dld,
++    const vk::PhysicalDevice& physdev,
++    std::string_view extensionName
++) {
++    for (const auto& ext : physdev.enumerateDeviceExtensionProperties(nullptr, dld)) {
++        if (std::string_view(ext.extensionName) == extensionName)
++            return true;
++    }
++    return false;
++}
++
++vkhelper::DeviceIdentity vkhelper::getDeviceIdentity(
++    const vk::detail::DispatchLoaderDynamic& dld,
++    const vk::PhysicalDevice& physdev
++) {
++    const bool supportsPCIEXT{
++        vkhelper::hasDeviceExtension(dld, physdev, vk::EXTPciBusInfoExtensionName)
++    };
++
++    vk::PhysicalDevicePCIBusInfoPropertiesEXT busInfo{};
++    vk::PhysicalDeviceIDProperties idProps{
++        .pNext = supportsPCIEXT ? &busInfo : nullptr
++    };
++    vk::PhysicalDeviceProperties2 info{
++        .pNext = &idProps
++    };
++    physdev.getProperties2(&info, dld);
++
++    auto& props{info.properties};
++    props.deviceName.back() = '\0';
++
++    DeviceIdentity out{
++        .name = std::string(props.deviceName),
++        .uuid = idProps.deviceUUID,
++    };
++    if (supportsPCIEXT) {
++        std::ostringstream pciss;
++        pciss << std::hex << std::setfill('0')
++            << std::setw(4) << busInfo.pciDomain << ":"
++            << std::setw(2) << busInfo.pciBus << ":"
++            << std::setw(2) << busInfo.pciDevice << "."
++            << std::setw(1) << busInfo.pciFunction;
++        out.pciBusId = pciss.str();
++    }
++    return out;
++}
++
+ vk::PhysicalDevice vkhelper::findPhysicalDevice(
+     const vk::detail::DispatchLoaderDynamic& dld,
+     const vk::Instance& instance,
+     const std::string& id
+ ) {
++    const std::string idLower{toLowerAscii(id)};
++
+     for (const auto& physdev : instance.enumeratePhysicalDevices(dld)) {
+         // Check for VK_EXT_pci_bus_info
+-        bool supportsPCIEXT{false};
+-        for (const auto& ext : physdev.enumerateDeviceExtensionProperties(nullptr, dld)) {
+-            if (std::string(ext.extensionName) != vk::EXTPciBusInfoExtensionName)
+-                continue;
+-
+-            supportsPCIEXT = true;
+-            break;
+-        }
++        const bool supportsPCIEXT{
++            vkhelper::hasDeviceExtension(dld, physdev, vk::EXTPciBusInfoExtensionName)
++        };
+ 
+         // Fetch properties
+         vk::PhysicalDevicePCIBusInfoPropertiesEXT busInfo{};
+@@ -82,12 +138,16 @@ vk::PhysicalDevice vkhelper::findPhysicalDevice(
+         if (id == std::string(props.deviceName))
+             return physdev;
+ 
+-        // Compare Vendor ID + Device ID
++        // Compare Vendor ID + Device ID (both "1002:747e" and "0x1002:0x747e")
+         std::ostringstream gpuss;
+         gpuss << std::hex << std::setfill('0')
+             << std::setw(4) << props.vendorID << ":"
+             << std::setw(4) << props.deviceID;
+-        if (id == gpuss.str())
++        std::ostringstream gpussPrefixed;
++        gpussPrefixed << "0x" << std::hex << std::setfill('0')
++            << std::setw(4) << props.vendorID << ":0x"
++            << std::setw(4) << props.deviceID;
++        if (idLower == gpuss.str() || idLower == gpussPrefixed.str())
+             return physdev;
+ 
+         // Compare PCI bus ID
+@@ -100,8 +160,18 @@ vk::PhysicalDevice vkhelper::findPhysicalDevice(
+             << std::setw(2) << busInfo.pciBus << ":"
+             << std::setw(2) << busInfo.pciDevice << "."
+             << std::setw(1) << busInfo.pciFunction;
+-        if (id == pciss.str())
++        if (idLower == pciss.str())
+             return physdev;
++
++        if (busInfo.pciDomain == 0) {
++            std::ostringstream shortDecPci;
++            shortDecPci << std::dec
++                << busInfo.pciBus << ":"
++                << busInfo.pciDevice << "."
++                << busInfo.pciFunction;
++            if (idLower == shortDecPci.str())
++                return physdev;
++        }
+     }
+ 
+     throw std::runtime_error("No physical device matching '" + id + "' found");
+@@ -113,18 +183,62 @@ uint32_t vkhelper::findQueueFamilyIndex(
+     vk::QueueFlags flags,
+     bool requireDedicated
+ ) {
+-    uint32_t idx{0};
+-    for (const auto& family : physdev.getQueueFamilyProperties(dld)) {
++    const auto families{physdev.getQueueFamilyProperties(dld)};
++    for (uint32_t idx = 0; idx < static_cast<uint32_t>(families.size()); idx++) {
++        const auto& family{families.at(idx)};
+         if (requireDedicated && (family.queueFlags & vk::QueueFlagBits::eGraphics))
+             continue;
+-        if (family.queueFlags & flags)
++        if ((family.queueFlags & flags) == flags)
+             return idx;
+-        idx++;
+     }
+ 
+     throw std::runtime_error("No compute-capable queue family found");
+ }
+ 
++std::optional<std::pair<uint32_t, uint32_t>> vkhelper::findAsyncComputeQueueFamily(
++    const vk::detail::DispatchLoaderDynamic& dld,
++    const vk::PhysicalDevice& physdev
++) {
++    const auto families{physdev.getQueueFamilyProperties(dld)};
++    for (uint32_t idx = 0; idx < static_cast<uint32_t>(families.size()); idx++) {
++        const auto& family{families.at(idx)};
++        if ((family.queueFlags & vk::QueueFlagBits::eCompute)
++                && !(family.queueFlags & vk::QueueFlagBits::eGraphics)
++                && family.queueCount > 0) {
++            return std::make_pair(idx, family.queueCount);
++        }
++    }
++    return std::nullopt;
++}
++
++bool vkhelper::supportsDrmLinearFormat(
++    const vk::detail::DispatchLoaderDynamic& dld,
++    const vk::PhysicalDevice& physdev,
++    vk::Format format,
++    vk::FormatFeatureFlags requiredFeatures
++) {
++    if (!vkhelper::hasDeviceExtension(dld, physdev, vk::EXTImageDrmFormatModifierExtensionName))
++        return false;
++
++    vk::DrmFormatModifierPropertiesListEXT modList{};
++    vk::FormatProperties2 fmtProps2{ .pNext = &modList };
++    physdev.getFormatProperties2(format, &fmtProps2, dld);
++    if (modList.drmFormatModifierCount == 0)
++        return false;
++
++    std::vector<vk::DrmFormatModifierPropertiesEXT> mods(modList.drmFormatModifierCount);
++    modList.pDrmFormatModifierProperties = mods.data();
++    physdev.getFormatProperties2(format, &fmtProps2, dld);
++
++    for (const auto& m : mods) {
++        if (m.drmFormatModifier == 0
++                && (m.drmFormatModifierTilingFeatures & requiredFeatures) == requiredFeatures) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ bool vkhelper::checkHalfPrecisionSupport(
+     const vk::detail::DispatchLoaderDynamic& dld,
+     const vk::PhysicalDevice& physdev
+@@ -306,6 +420,47 @@ vk::UniqueImage vkhelper::createImage(
+     return device.createImageUnique(imageInfo, nullptr, dld);
+ }
+ 
++vk::UniqueImage vkhelper::createDmaBufImage(
++    const vk::detail::DispatchLoaderDynamic& dld,
++    const vk::Device& device,
++    vk::Extent2D extent,
++    vk::Format format,
++    vk::ImageUsageFlags usage,
++    vk::DeviceSize rowPitch,
++    uint64_t drmModifier,
++    bool external
++) {
++    const vk::ExternalMemoryImageCreateInfo externalInfo{
++        .handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT
++    };
++    const vk::SubresourceLayout planeLayout{
++        .offset = 0,
++        .rowPitch = rowPitch
++    };
++    const vk::ImageDrmFormatModifierExplicitCreateInfoEXT modifierInfo{
++        .pNext = external ? &externalInfo : nullptr,
++        .drmFormatModifier = drmModifier,
++        .drmFormatModifierPlaneCount = 1,
++        .pPlaneLayouts = &planeLayout
++    };
++    const vk::ImageCreateInfo imageInfo{
++        .pNext = &modifierInfo,
++        .imageType = vk::ImageType::e2D,
++        .format = format,
++        .extent = {
++            .width = extent.width,
++            .height = extent.height,
++            .depth = 1
++        },
++        .mipLevels = 1,
++        .arrayLayers = 1,
++        .samples = vk::SampleCountFlagBits::e1,
++        .tiling = vk::ImageTiling::eDrmFormatModifierEXT,
++        .usage = usage
++    };
++    return device.createImageUnique(imageInfo, nullptr, dld);
++}
++
+ vk::UniqueSampler vkhelper::createSampler(
+     const vk::detail::DispatchLoaderDynamic& dld,
+     const vk::Device& device,
+@@ -439,6 +594,126 @@ vk::UniqueDeviceMemory vkhelper::allocateMemory(
+     }
+ }
+ 
++vk::UniqueDeviceMemory vkhelper::allocateDmaBufMemory(
++    const vk::detail::DispatchLoaderDynamic& dld,
++    const vk::Device& device,
++    const vk::PhysicalDevice& physdev,
++    const vk::Image& image,
++    bool exportable,
++    std::optional<int> importFd,
++    vk::DeviceSize minSize,
++    bool preferHostVisible
++) {
++    const auto reqs{device.getImageMemoryRequirements(image, dld)};
++    uint32_t candidateBits{reqs.memoryTypeBits};
++
++    if (importFd.has_value()) {
++        try {
++            const auto fdProps{device.getMemoryFdPropertiesKHR(
++                vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT,
++                *importFd,
++                dld
++            )};
++            candidateBits &= fdProps.memoryTypeBits;
++        } catch (...) {
++            ::close(*importFd);
++            throw;
++        }
++        if (candidateBits == 0) {
++            ::close(*importFd);
++            throw std::runtime_error(
++                "No compatible memory type between imported DMA-BUF fd and image requirements"
++            );
++        }
++    }
++
++    const auto memProps{physdev.getMemoryProperties(dld)};
++    std::optional<uint32_t> hostGttIdx{};
++    std::optional<uint32_t> deviceLocalIdx{};
++    std::optional<uint32_t> fallbackIdx{};
++    const auto hostCoherentFlags{
++        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent
++    };
++    for (uint32_t i = 0; i < memProps.memoryTypeCount; i++) {
++        if ((candidateBits & (1U << i)) == 0U)
++            continue;
++        const auto flags = memProps.memoryTypes.at(i).propertyFlags;
++        if ((flags & hostCoherentFlags) == hostCoherentFlags
++                && !(flags & vk::MemoryPropertyFlagBits::eDeviceLocal)
++                && !hostGttIdx.has_value()) {
++            hostGttIdx = i;
++        } else if ((flags & vk::MemoryPropertyFlagBits::eDeviceLocal) && !deviceLocalIdx.has_value()) {
++            deviceLocalIdx = i;
++        } else if (!fallbackIdx.has_value()) {
++            fallbackIdx = i;
++        }
++    }
++
++    std::vector<uint32_t> orderedCandidates;
++    if (preferHostVisible) {
++        if (hostGttIdx.has_value())
++            orderedCandidates.push_back(*hostGttIdx);
++        if (deviceLocalIdx.has_value())
++            orderedCandidates.push_back(*deviceLocalIdx);
++    } else {
++        if (deviceLocalIdx.has_value())
++            orderedCandidates.push_back(*deviceLocalIdx);
++        if (hostGttIdx.has_value())
++            orderedCandidates.push_back(*hostGttIdx);
++    }
++    if (fallbackIdx.has_value())
++        orderedCandidates.push_back(*fallbackIdx);
++
++    const vk::DeviceSize allocSize{std::max(reqs.size, minSize)};
++    auto tryAlloc = [&](uint32_t typeIdx) -> vk::UniqueDeviceMemory {
++        if (importFd.has_value()) {
++            const vk::MemoryDedicatedAllocateInfo dedicatedInfo{
++                .image = image
++            };
++            const vk::ImportMemoryFdInfoKHR importInfo{
++                .pNext = &dedicatedInfo,
++                .handleType = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT,
++                .fd = *importFd
++            };
++            const vk::MemoryAllocateInfo allocInfo{
++                .pNext = &importInfo,
++                .allocationSize = allocSize,
++                .memoryTypeIndex = typeIdx
++            };
++            return device.allocateMemoryUnique(allocInfo, nullptr, dld);
++        }
++
++        const vk::ExportMemoryAllocateInfo exportInfo{
++            .handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT
++        };
++        const vk::MemoryDedicatedAllocateInfo dedicatedInfo{
++            .pNext = exportable ? &exportInfo : nullptr,
++            .image = image
++        };
++        const vk::MemoryAllocateInfo allocInfo{
++            .pNext = &dedicatedInfo,
++            .allocationSize = allocSize,
++            .memoryTypeIndex = typeIdx
++        };
++        return device.allocateMemoryUnique(allocInfo, nullptr, dld);
++    };
++
++    for (size_t idx = 0; idx < orderedCandidates.size(); idx++) {
++        try {
++            return tryAlloc(orderedCandidates.at(idx));
++        } catch (...) {
++            if (idx + 1 == orderedCandidates.size()) {
++                if (importFd.has_value())
++                    ::close(*importFd);
++                throw;
++            }
++        }
++    }
++    if (importFd.has_value())
++        ::close(*importFd);
++    throw std::runtime_error("No suitable memory type found for DMA-BUF allocation");
++}
++
+ /* Descriptors */
+ 
+ std::pair<vk::UniqueDescriptorPool, vk::DescriptorSet> vkhelper::createDescriptorSet(
+@@ -563,6 +838,38 @@ void vkhelper::blitImage(
+     );
+ }
+ 
++void vkhelper::copyImage(
++    const vk::detail::DispatchLoaderDynamic& dld,
++    const vk::CommandBuffer& cmdbuf,
++    const vk::Image& srcImage,
++    uint32_t srcLayer,
++    const vk::Image& dstImage,
++    uint32_t dstLayer,
++    vk::Extent2D extent,
++    vk::ImageLayout srcLayout,
++    vk::ImageLayout dstLayout
++) {
++    const vk::ImageCopy copyInfo{
++        .srcSubresource = {
++            .aspectMask = vk::ImageAspectFlagBits::eColor,
++            .baseArrayLayer = srcLayer,
++            .layerCount = 1,
++        },
++        .dstSubresource = {
++            .aspectMask = vk::ImageAspectFlagBits::eColor,
++            .baseArrayLayer = dstLayer,
++            .layerCount = 1,
++        },
++        .extent = { extent.width, extent.height, 1 }
++    };
++    cmdbuf.copyImage(
++        srcImage, srcLayout,
++        dstImage, dstLayout,
++        copyInfo,
++        dld
++    );
++}
++
+ /* Synchronization */
+ 
+ vk::UniqueSemaphore vkhelper::createSemaphore(
+@@ -631,3 +938,60 @@ void vkhelper::importSemaphoreFd(
+     };
+     device.importSemaphoreFdKHR(importInfo, dld);
+ }
++
++int vkhelper::exportDmaBufFd(
++    const vk::detail::DispatchLoaderDynamic& dld,
++    const vk::Device& device,
++    const vk::DeviceMemory& memory
++) {
++    const vk::MemoryGetFdInfoKHR fdInfo{
++        .memory = memory,
++        .handleType = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT
++    };
++    return device.getMemoryFdKHR(fdInfo, dld);
++}
++
++vk::UniqueSemaphore vkhelper::createSyncFdSemaphore(
++    const vk::detail::DispatchLoaderDynamic& dld,
++    const vk::Device& device
++) {
++    const vk::ExportSemaphoreCreateInfo exportInfo{
++        .handleTypes = vk::ExternalSemaphoreHandleTypeFlagBits::eSyncFd
++    };
++    const vk::SemaphoreCreateInfo createInfo{
++        .pNext = &exportInfo
++    };
++    return device.createSemaphoreUnique(createInfo, nullptr, dld);
++}
++
++int vkhelper::exportSyncFd(
++    const vk::detail::DispatchLoaderDynamic& dld,
++    const vk::Device& device,
++    const vk::Semaphore& semaphore
++) {
++    const vk::SemaphoreGetFdInfoKHR fdInfo{
++        .semaphore = semaphore,
++        .handleType = vk::ExternalSemaphoreHandleTypeFlagBits::eSyncFd
++    };
++    return device.getSemaphoreFdKHR(fdInfo, dld);
++}
++
++void vkhelper::importSyncFd(
++    const vk::detail::DispatchLoaderDynamic& dld,
++    const vk::Device& device,
++    const vk::Semaphore& semaphore,
++    int fd
++) {
++    const vk::ImportSemaphoreFdInfoKHR importInfo{
++        .semaphore = semaphore,
++        .flags = vk::SemaphoreImportFlagBits::eTemporary,
++        .handleType = vk::ExternalSemaphoreHandleTypeFlagBits::eSyncFd,
++        .fd = fd
++    };
++    try {
++        device.importSemaphoreFdKHR(importInfo, dld);
++    } catch (...) {
++        ::close(fd);
++        throw;
++    }
++}
+diff --git a/lsfg-vk-layer/VkLayer_LSFGVK_frame_generation.json.in b/lsfg-vk-layer/VkLayer_LSFGVK_frame_generation.json.in
+index 745ba7c..b425c98 100644
+--- a/lsfg-vk-layer/VkLayer_LSFGVK_frame_generation.json.in
++++ b/lsfg-vk-layer/VkLayer_LSFGVK_frame_generation.json.in
+@@ -1,14 +1,14 @@
+ {
+   "file_format_version": "1.1.0",
+   "layer": {
+-    "name": "VK_LAYER_LSFGVK_frame_generation@_layer_name_suffix@",
+-    "description": "Lossless Scaling frame generation layer",
++    "name": "VK_LAYER_LSFGVK_dual_gpu@_layer_name_suffix@",
++    "description": "Lossless Scaling frame generation layer (dual-GPU)",
+     "implementation_version": "2",
+     "library_path": "@LSFGVK_LAYER_LIBRARY_PATH@",
+     "type": "GLOBAL",
+     "api_version": "1.4.350",
+     "disable_environment": {
+-      "DISABLE_LSFGVK": "1"
++      "DISABLE_LSFGVK_DUAL_GPU": "1"
+     }
+   }
+ }
+diff --git a/lsfg-vk-layer/src/hooks.cpp b/lsfg-vk-layer/src/hooks.cpp
+index 87d343e..22afa9e 100644
+--- a/lsfg-vk-layer/src/hooks.cpp
++++ b/lsfg-vk-layer/src/hooks.cpp
+@@ -74,6 +74,8 @@ layer::Layer::Layer() : m_configuration(utils::getOrDefault()) {
+     LOG(Info) << "  Flow scale: "<< std::fixed << std::setprecision(2)
+         << this->m_profile.flowScale;
+     LOG(Info) << "  Performance mode: " << (this->m_profile.performanceMode ? "true" : "false");
++    if (this->m_profile.gpu)
++        LOG(Info) << "  Processing GPU: " << *this->m_profile.gpu;
+ 
+     if (std::getenv("LSFGVK_ENV")) // No need to watch an environment variable
+         return;
+@@ -264,16 +266,32 @@ layer::Device::Device(
+     LOG(Info) << "Hooked new Vulkan device creation";
+ 
+     // Add required extensions
++    std::vector<const char*> requiredExtensions{
++        vk::KHRExternalMemoryExtensionName,
++        vk::KHRExternalMemoryFdExtensionName,
++        vk::KHRExternalSemaphoreExtensionName,
++        vk::KHRExternalSemaphoreFdExtensionName,
++        vk::KHRTimelineSemaphoreExtensionName
++    };
++    const std::array<const char*, 7> optionalCrossDeviceExtensions{{
++        vk::EXTExternalMemoryDmaBufExtensionName,
++        vk::EXTImageDrmFormatModifierExtensionName,
++        vk::KHRBindMemory2ExtensionName,
++        vk::KHRGetMemoryRequirements2ExtensionName,
++        vk::KHRImageFormatListExtensionName,
++        vk::KHRSamplerYcbcrConversionExtensionName,
++        vk::KHRMaintenance1ExtensionName
++    }};
++    const vk::PhysicalDevice physdevHandle(physdev);
++    for (const char* ext : optionalCrossDeviceExtensions) {
++        if (vkhelper::hasDeviceExtension(instanceHook.dld(), physdevHandle, ext)) {
++            requiredExtensions.push_back(ext);
++        }
++    }
+     auto extensions{addExtensions(
+         info.ppEnabledExtensionNames,
+         info.enabledExtensionCount,
+-        {
+-            vk::KHRExternalMemoryExtensionName,
+-            vk::KHRExternalMemoryFdExtensionName,
+-            vk::KHRExternalSemaphoreExtensionName,
+-            vk::KHRExternalSemaphoreFdExtensionName,
+-            vk::KHRTimelineSemaphoreExtensionName
+-        }
++        requiredExtensions
+     )};
+     info.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
+     info.ppEnabledExtensionNames = extensions.data();
+@@ -302,6 +320,78 @@ layer::Device::Device(
+         info.pNext = &timelineFeatures;
+     }
+ 
++    // Inject up to two dedicated async compute queues (TX upload + RX download) for full-duplex overlap
++    const vk::PhysicalDevice prePhysdev{physdev};
++    std::vector<VkDeviceQueueCreateInfo> queueCreateInfos;
++    std::vector<std::vector<float>> queuePriorities;
++    struct AsyncQueuePlan {
++        uint32_t family{0};
++        uint32_t uploadIdx{0};
++        uint32_t downloadIdx{0};
++    };
++    std::optional<AsyncQueuePlan> reservedAsync;
++    if (layerHook.profile().gpu.has_value()
++            && info.pQueueCreateInfos != nullptr
++            && info.queueCreateInfoCount > 0) {
++        const auto asyncFamilyOpt{
++            vkhelper::findAsyncComputeQueueFamily(instanceHook.dld(), prePhysdev)
++        };
++        if (asyncFamilyOpt.has_value()) {
++            const auto [asyncFam, maxAsyncQueues] = *asyncFamilyOpt;
++            queueCreateInfos.assign(
++                info.pQueueCreateInfos,
++                info.pQueueCreateInfos + info.queueCreateInfoCount
++            );
++            queuePriorities.resize(queueCreateInfos.size());
++            bool foundAsync{false};
++            for (size_t i = 0; i < queueCreateInfos.size(); i++) {
++                auto& qci = queueCreateInfos.at(i);
++                if (qci.queueCount > 0 && qci.pQueuePriorities != nullptr) {
++                    queuePriorities.at(i).assign(
++                        qci.pQueuePriorities,
++                        qci.pQueuePriorities + qci.queueCount
++                    );
++                } else {
++                    queuePriorities.at(i).assign(qci.queueCount, 0.5F);
++                }
++                if (qci.queueFamilyIndex == asyncFam) {
++                    foundAsync = true;
++                    const uint32_t avail{
++                        qci.queueCount < maxAsyncQueues ? (maxAsyncQueues - qci.queueCount) : 0U
++                    };
++                    if (avail >= 2U) {
++                        const uint32_t idx0{qci.queueCount};
++                        queuePriorities.at(i).push_back(1.0F);
++                        queuePriorities.at(i).push_back(1.0F);
++                        qci.queueCount += 2U;
++                        reservedAsync = AsyncQueuePlan{ asyncFam, idx0, idx0 + 1U };
++                    } else if (avail == 1U) {
++                        const uint32_t idx0{qci.queueCount};
++                        queuePriorities.at(i).push_back(1.0F);
++                        qci.queueCount += 1U;
++                        reservedAsync = AsyncQueuePlan{ asyncFam, idx0, idx0 };
++                    }
++                }
++                qci.pQueuePriorities = queuePriorities.at(i).data();
++            }
++            if (!foundAsync) {
++                const uint32_t count{maxAsyncQueues >= 2U ? 2U : 1U};
++                queuePriorities.emplace_back(count, 1.0F);
++                queueCreateInfos.push_back({
++                    .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
++                    .queueFamilyIndex = asyncFam,
++                    .queueCount = count,
++                    .pQueuePriorities = queuePriorities.back().data()
++                });
++                reservedAsync = AsyncQueuePlan{ asyncFam, 0U, count >= 2U ? 1U : 0U };
++            }
++            if (reservedAsync.has_value()) {
++                info.queueCreateInfoCount = static_cast<uint32_t>(queueCreateInfos.size());
++                info.pQueueCreateInfos = queueCreateInfos.data();
++            }
++        }
++    }
++
+     // Create the device
+     const auto result{createFunc(physdev, &info, alloc, device)};
+     if (result != VK_SUCCESS) {
+@@ -321,6 +411,7 @@ layer::Device::Device(
+         vk::QueueFlagBits::eGraphics,
+         false
+     )};
++    this->m_gfxQueueFamily = queueFamily;
+     this->m_commandPool = vkhelper::createCommandPool(
+         this->m_dld,
+         this->m_device,
+@@ -328,12 +419,37 @@ layer::Device::Device(
+         true
+     );
+ 
++    if (reservedAsync.has_value()) {
++        const auto plan = *reservedAsync;
++        this->m_asyncUploadQueue = this->m_device.getQueue(plan.family, plan.uploadIdx, this->m_dld);
++        this->m_setDeviceLoaderData(*device, static_cast<VkQueue>(this->m_asyncUploadQueue));
++        if (plan.downloadIdx != plan.uploadIdx) {
++            this->m_asyncDownloadQueue = this->m_device.getQueue(plan.family, plan.downloadIdx, this->m_dld);
++            this->m_setDeviceLoaderData(*device, static_cast<VkQueue>(this->m_asyncDownloadQueue));
++        } else {
++            this->m_asyncDownloadQueue = this->m_asyncUploadQueue;
++        }
++        this->m_asyncCommandPool = vkhelper::createCommandPool(
++            this->m_dld,
++            this->m_device,
++            plan.family,
++            true
++        );
++        this->m_asyncQueueFamily = plan.family;
++        this->m_hasAsyncQueue = true;
++        LOG(Info) << "Reserved async compute queues (family " << plan.family
++            << ", upload=" << plan.uploadIdx
++            << ", download=" << plan.downloadIdx
++            << ") for full-duplex cross-device copy";
++    }
++
+     // Create lsfg-vk pipeline holder
+     this->m_lsfgvkInstance = std::make_unique<InstanceWrapper>(
+         this->m_dld,
+         this->m_device,
+         this->m_physdev,
+-        layerHook.configuration()
++        layerHook.configuration(),
++        layerHook.profile().gpu
+     );
+ }
+ 
+@@ -419,8 +535,9 @@ Swapchain::Swapchain(
+     }
+ 
+     // Set up color management
+-    this->m_isSrgb = isSrgb(static_cast<vk::Format>(info.imageFormat));
+-    this->m_depth = findBitDepth(static_cast<vk::Format>(info.imageFormat));
++    this->m_format = static_cast<vk::Format>(info.imageFormat);
++    this->m_isSrgb = isSrgb(this->m_format);
++    this->m_depth = findBitDepth(this->m_format);
+ 
+     // Create lsfg-vk pipeline context
+     if (profile.multiplier != 1) {
+@@ -431,7 +548,9 @@ Swapchain::Swapchain(
+             this->m_isSrgb,
+             this->m_depth,
+             static_cast<lsfgvk::ColorSpace>(profile.colorSpace),
+-            static_cast<lsfgvk::TransferFunction>(profile.transferFunction)
++            static_cast<lsfgvk::TransferFunction>(profile.transferFunction),
++            this->m_format,
++            deviceHook.hasAsyncQueue()
+         );
+     }
+ 
+@@ -476,7 +595,9 @@ VkResult Swapchain::QueuePresentKHR(
+                 this->m_isSrgb,
+                 this->m_depth,
+                 static_cast<lsfgvk::ColorSpace>(profile.colorSpace),
+-                static_cast<lsfgvk::TransferFunction>(profile.transferFunction)
++                static_cast<lsfgvk::TransferFunction>(profile.transferFunction),
++                this->m_format,
++                device.hasAsyncQueue()
+             );
+         }
+ 
+diff --git a/lsfg-vk-layer/src/hooks.hpp b/lsfg-vk-layer/src/hooks.hpp
+index 7d99831..ca2b9b4 100644
+--- a/lsfg-vk-layer/src/hooks.hpp
++++ b/lsfg-vk-layer/src/hooks.hpp
+@@ -156,6 +156,12 @@ namespace lsfgvk::layer {
+         GETTER(device)
+         GETTER(physdev)
+         GETTER(commandPool)
++        GETTER(gfxQueueFamily)
++        GETTER(hasAsyncQueue)
++        GETTER(asyncQueueFamily)
++        GETTER(asyncUploadQueue)
++        GETTER(asyncDownloadQueue)
++        GETTER(asyncCommandPool)
+ 
+         GETTER(setDeviceLoaderData)
+ 
+@@ -175,6 +181,12 @@ namespace lsfgvk::layer {
+         vk::Device m_device;
+         vk::PhysicalDevice m_physdev;
+         vk::UniqueCommandPool m_commandPool;
++        uint32_t m_gfxQueueFamily{0};
++        bool m_hasAsyncQueue{false};
++        uint32_t m_asyncQueueFamily{0};
++        vk::Queue m_asyncUploadQueue{};
++        vk::Queue m_asyncDownloadQueue{};
++        vk::UniqueCommandPool m_asyncCommandPool;
+ 
+         PFN_vkSetDeviceLoaderData m_setDeviceLoaderData;
+ 
+@@ -214,6 +226,7 @@ namespace lsfgvk::layer {
+         vk::SwapchainKHR m_swapchain;
+         std::vector<vk::Image> m_swapchainImages;
+         vk::Extent2D m_extent;
++        vk::Format m_format{vk::Format::eUndefined};
+         bool m_isSrgb;
+         lsfgvk::BitDepth m_depth;
+ 
+diff --git a/lsfg-vk-layer/src/modes/vsync.cpp b/lsfg-vk-layer/src/modes/vsync.cpp
+index c59d631..0726681 100644
+--- a/lsfg-vk-layer/src/modes/vsync.cpp
++++ b/lsfg-vk-layer/src/modes/vsync.cpp
+@@ -15,14 +15,25 @@
+ 
+ using namespace lsfgvk::layer;
+ 
+-namespace {
+-    /// Modify swapchain create info
+-    VkSwapchainCreateInfoKHR modifySwapchainCreateInfo(
++namespace lsfgvk::layer {
++    struct VsyncSwapchain::ModifiedSwapchainInfo {
++        VkSwapchainCreateInfoKHR info{};
++        std::vector<uint32_t> queueFamilies;
++    };
++
++    VsyncSwapchain::ModifiedSwapchainInfo VsyncSwapchain::modifySwapchainCreateInfo(
+         VkSwapchainCreateInfoKHR info,
+         const Layer& layerHook,
+         const Device& deviceHook
+     ) {
++        VsyncSwapchain::ModifiedSwapchainInfo out{};
+         const auto& profile{layerHook.profile()};
++        const bool useConcurrentAsync{
++            deviceHook.hasAsyncQueue()
++            && profile.gpu.has_value()
++            && profile.multiplier != 1
++            && deviceHook.lsfgvkInstance()->isCrossDevice()
++        };
+ 
+         // Allow reading and writing from swapchain images
+         info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+@@ -33,20 +44,62 @@ namespace {
+                 static_cast<vk::SurfaceKHR>(info.surface),
+                 deviceHook.dld()
+             )};
+-            info.minImageCount += (profile.multiplier - 1) + 1; // Inserted frames + delayed frame
++            const uint32_t targetCount{
++                useConcurrentAsync
++                    ? std::max(info.minImageCount, profile.multiplier + 3U)
++                    : (info.minImageCount + (profile.multiplier - 1) + 1)
++            };
+             info.minImageCount = std::min({
+-                info.minImageCount,
++                std::max(surfaceCaps.minImageCount, targetCount),
+                 8U,
+                 surfaceCaps.maxImageCount == 0 ? 999U : surfaceCaps.maxImageCount
+             });
+         }
+ 
++        if (useConcurrentAsync) {
++            if (info.imageSharingMode == VK_SHARING_MODE_CONCURRENT
++                    && info.pQueueFamilyIndices != nullptr
++                    && info.queueFamilyIndexCount > 0) {
++                out.queueFamilies.assign(
++                    info.pQueueFamilyIndices,
++                    info.pQueueFamilyIndices + info.queueFamilyIndexCount
++                );
++                if (std::find(out.queueFamilies.begin(), out.queueFamilies.end(), deviceHook.gfxQueueFamily())
++                        == out.queueFamilies.end()) {
++                    out.queueFamilies.push_back(deviceHook.gfxQueueFamily());
++                }
++                if (std::find(out.queueFamilies.begin(), out.queueFamilies.end(), deviceHook.asyncQueueFamily())
++                        == out.queueFamilies.end()) {
++                    out.queueFamilies.push_back(deviceHook.asyncQueueFamily());
++                }
++            } else {
++                out.queueFamilies = {
++                    deviceHook.gfxQueueFamily(),
++                    deviceHook.asyncQueueFamily()
++                };
++            }
++            info.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
++            info.queueFamilyIndexCount = static_cast<uint32_t>(out.queueFamilies.size());
++            info.pQueueFamilyIndices = out.queueFamilies.data();
++        }
++
+         // Override the present mode if requested
+         if (profile.overridePresentMode) {
+             info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+         }
+ 
+-        return info;
++        out.info = info;
++        return out;
++    }
++
++    VkSwapchainCreateInfoKHR VsyncSwapchain::finalizeSwapchainCreateInfo(
++        VsyncSwapchain::ModifiedSwapchainInfo& modified
++    ) {
++        if (!modified.queueFamilies.empty()) {
++            modified.info.queueFamilyIndexCount = static_cast<uint32_t>(modified.queueFamilies.size());
++            modified.info.pQueueFamilyIndices = modified.queueFamilies.data();
++        }
++        return modified.info;
+     }
+ }
+ 
+@@ -58,25 +111,45 @@ VsyncSwapchain::VsyncSwapchain(
+     VkSwapchainCreateInfoKHR info,
+     const VkAllocationCallbacks* alloc,
+     VkSwapchainKHR* swapchain
++) : VsyncSwapchain(
++        createFunc,
++        layerHook,
++        instanceHook,
++        deviceHook,
++        VsyncSwapchain::modifySwapchainCreateInfo(info, layerHook, deviceHook),
++        alloc,
++        swapchain
++    ) {}
++
++VsyncSwapchain::VsyncSwapchain(
++    PFN_vkCreateSwapchainKHR createFunc,
++    Layer& layerHook,
++    Instance& instanceHook,
++    Device& deviceHook,
++    ModifiedSwapchainInfo modified,
++    const VkAllocationCallbacks* alloc,
++    VkSwapchainKHR* swapchain
+ ) : Swapchain(
+         createFunc,
+         layerHook,
+         instanceHook,
+         deviceHook,
+-        modifySwapchainCreateInfo(
+-            info,
+-            layerHook,
+-            deviceHook
+-        ),
++        VsyncSwapchain::finalizeSwapchainCreateInfo(modified),
+         alloc,
+         swapchain
+ ) {
++    const auto& copyPool{
++        (this->m_lsfgvkContext && this->m_lsfgvkContext->usesAsyncCopy() && deviceHook.hasAsyncQueue())
++            ? *deviceHook.asyncCommandPool()
++            : *deviceHook.commandPool()
++    };
++
+     this->m_syncPasses.resize(this->m_swapchainImages.size());
+     for (auto& syncPass : this->m_syncPasses) {
+         syncPass.copyCmdbuf = vkhelper::createCommandBuffer(
+             deviceHook.dld(),
+             deviceHook.device(),
+-            *deviceHook.commandPool()
++            copyPool
+         );
+         deviceHook.setDeviceLoaderData()(deviceHook.device(), *syncPass.copyCmdbuf);
+         syncPass.presentSemaphore = vkhelper::createSemaphore(
+@@ -91,6 +164,11 @@ VsyncSwapchain::VsyncSwapchain(
+ 
+ void VsyncSwapchain::resizeInnerSyncPasses(size_t minSize) {
+     const auto& deviceHook{this->m_device.get()};
++    const auto& copyPool{
++        (this->m_lsfgvkContext && this->m_lsfgvkContext->usesAsyncCopy() && deviceHook.hasAsyncQueue())
++            ? *deviceHook.asyncCommandPool()
++            : *deviceHook.commandPool()
++    };
+ 
+     for (auto& syncPass : this->m_syncPasses) {
+         if (syncPass.innerSyncPasses.size() >= minSize) {
+@@ -106,7 +184,7 @@ void VsyncSwapchain::resizeInnerSyncPasses(size_t minSize) {
+             innerSyncPass.copyCmdbuf = vkhelper::createCommandBuffer(
+                 deviceHook.dld(),
+                 deviceHook.device(),
+-                *deviceHook.commandPool()
++                copyPool
+             );
+             deviceHook.setDeviceLoaderData()(deviceHook.device(), *innerSyncPass.copyCmdbuf);
+             innerSyncPass.acquireSemaphore = vkhelper::createSemaphore(
+@@ -155,6 +233,15 @@ VkResult VsyncSwapchain::QueuePresentKHR(
+     }
+ 
+     const vk::Queue presentQueue{queue};
++    const bool useDualAsyncQueues{
++        this->m_lsfgvkContext->usesAsyncCopy() && deviceHook.hasAsyncQueue()
++    };
++    const vk::Queue uploadQueue{
++        useDualAsyncQueues ? deviceHook.asyncUploadQueue() : presentQueue
++    };
++    const vk::Queue downloadQueue{
++        useDualAsyncQueues ? deviceHook.asyncDownloadQueue() : presentQueue
++    };
+     const auto& presentImage{this->m_swapchainImages.at(*presentInfo->pImageIndices)};
+     const auto& syncPass{this->m_syncPasses.at(*presentInfo->pImageIndices)};
+ 
+@@ -222,7 +309,7 @@ VkResult VsyncSwapchain::QueuePresentKHR(
+ 
+     this->m_lsfgvkContext->dispatch(
+         *syncPass.copyCmdbuf,
+-        presentQueue,
++        uploadQueue,
+         presentImage,
+         intoCpp(*presentInfo),
+         imagesToInsert
+@@ -251,7 +338,7 @@ VkResult VsyncSwapchain::QueuePresentKHR(
+ 
+         this->m_lsfgvkContext->acquire(
+             *innerSyncPass.copyCmdbuf,
+-            presentQueue,
++            downloadQueue,
+             swapchainImage,
+             { *innerSyncPass.acquireSemaphore },
+             signalSemaphores
+diff --git a/lsfg-vk-layer/src/modes/vsync.hpp b/lsfg-vk-layer/src/modes/vsync.hpp
+index 0e24f33..521c381 100644
+--- a/lsfg-vk-layer/src/modes/vsync.hpp
++++ b/lsfg-vk-layer/src/modes/vsync.hpp
+@@ -40,6 +40,16 @@ namespace lsfgvk::layer {
+             const VkPresentInfoKHR* presentInfo
+         ) override;
+     private:
++        struct ModifiedSwapchainInfo;
++        static ModifiedSwapchainInfo modifySwapchainCreateInfo(
++            VkSwapchainCreateInfoKHR info,
++            const Layer& layerHook,
++            const Device& deviceHook
++        );
++        static VkSwapchainCreateInfoKHR finalizeSwapchainCreateInfo(
++            ModifiedSwapchainInfo& modified
++        );
++
+         struct SyncPass {
+             vk::UniqueCommandBuffer copyCmdbuf;
+             vk::UniqueSemaphore presentSemaphore;
+@@ -52,6 +62,16 @@ namespace lsfgvk::layer {
+         };
+         std::vector<SyncPass> m_syncPasses;
+ 
++        VsyncSwapchain(
++            PFN_vkCreateSwapchainKHR createFunc,
++            Layer& layerHook,
++            Instance& instanceHook,
++            Device& deviceHook,
++            ModifiedSwapchainInfo modified,
++            const VkAllocationCallbacks* alloc,
++            VkSwapchainKHR* swapchain
++        );
++
+         void resizeInnerSyncPasses(size_t minSize);
+     };
+ 
+diff --git a/lsfg-vk-layer/src/wrapper.cpp b/lsfg-vk-layer/src/wrapper.cpp
+index 389c89d..85b47f4 100644
+--- a/lsfg-vk-layer/src/wrapper.cpp
++++ b/lsfg-vk-layer/src/wrapper.cpp
+@@ -7,7 +7,10 @@
+ #include "lsfg-vk-utils/config.hpp"
+ #include "lsfg-vk/lsfgvk.hpp"
+ 
++#include <algorithm>
++#include <array>
+ #include <cstdint>
++#include <cstdlib>
+ #include <filesystem>
+ #include <iomanip>
+ #include <ios>
+@@ -16,74 +19,122 @@
+ #include <optional>
+ #include <ostream>
+ #include <sstream>
++#include <stdexcept>
+ #include <string>
+ #include <utility>
+ #include <vector>
++#include <unistd.h>
+ #include <vk>
+ 
+ using namespace lsfgvk;
+ using namespace lsfgvk::layer;
+ 
+ namespace {
++    struct ScopedFd {
++        int fd{-1};
++        ScopedFd() = default;
++        explicit ScopedFd(int f) : fd(f) {}
++        ScopedFd(const ScopedFd&) = delete;
++        ScopedFd& operator=(const ScopedFd&) = delete;
++        ScopedFd(ScopedFd&& other) noexcept : fd(std::exchange(other.fd, -1)) {}
++        ScopedFd& operator=(ScopedFd&& other) noexcept {
++            if (this != &other) {
++                if (this->fd >= 0) {
++                    ::close(this->fd);
++                }
++                this->fd = std::exchange(other.fd, -1);
++            }
++            return *this;
++        }
++        ~ScopedFd() {
++            if (this->fd >= 0) {
++                ::close(this->fd);
++            }
++        }
++        int release() noexcept {
++            return std::exchange(this->fd, -1);
++        }
++    };
++
++    class ScopedEnvGuard {
++    public:
++        explicit ScopedEnvGuard(std::vector<std::pair<const char*, const char*>> vars) {
++            for (const auto& [name, val] : vars) {
++                const char* prev = std::getenv(name);
++                this->m_saved.emplace_back(
++                    name,
++                    prev ? std::optional<std::string>(prev) : std::nullopt
++                );
++                ::setenv(name, val, 1);
++            }
++        }
++        ScopedEnvGuard(const ScopedEnvGuard&) = delete;
++        ScopedEnvGuard& operator=(const ScopedEnvGuard&) = delete;
++        ~ScopedEnvGuard() {
++            for (auto it = this->m_saved.rbegin(); it != this->m_saved.rend(); ++it) {
++                if (it->second.has_value()) {
++                    ::setenv(it->first.c_str(), it->second->c_str(), 1);
++                } else {
++                    ::unsetenv(it->first.c_str());
++                }
++            }
++        }
++    private:
++        std::vector<std::pair<std::string, std::optional<std::string>>> m_saved;
++    };
++
+     /// Identify the current Vulkan device
+     std::string identifyDevice(
+         const vk::detail::DispatchLoaderDynamic& dld,
+         const vk::PhysicalDevice& physdev
+     ) {
+-        // Check for VK_EXT_pci_bus_info
+-        bool supportsPCIEXT{false};
+-        for (const auto& ext : physdev.enumerateDeviceExtensionProperties(nullptr, dld)) {
+-            if (std::string(ext.extensionName) != vk::EXTPciBusInfoExtensionName)
+-                continue;
+-
+-            supportsPCIEXT = true;
+-            break;
+-        }
+-
+-        // Fetch properties
+-        vk::PhysicalDevicePCIBusInfoPropertiesEXT busInfo{};
+-        vk::PhysicalDeviceProperties2KHR info{
+-            .pNext = supportsPCIEXT ? &busInfo : nullptr
+-        };
+-        physdev.getProperties2KHR(&info, dld);
+-
+-        auto& props{info.properties};
+-
+-        // 1. PCI bus ID
+-        if (supportsPCIEXT) {
+-            std::ostringstream pciss;
+-            pciss << std::hex << std::setfill('0')
+-                << std::setw(4) << busInfo.pciDomain << ":"
+-                << std::setw(2) << busInfo.pciBus << ":"
+-                << std::setw(2) << busInfo.pciDevice << "."
+-                << std::setw(1) << busInfo.pciFunction;
+-            return pciss.str();
+-        }
+-
+-        // 2. Device name
+-        props.deviceName.back() = '\0'; // Ensure null-termination
+-        if (props.deviceName && *props.deviceName != '\0') {
+-            return{props.deviceName};
+-        }
++        const auto identity = vkhelper::getDeviceIdentity(dld, physdev);
++        if (identity.pciBusId)
++            return *identity.pciBusId;
++        if (!identity.name.empty())
++            return identity.name;
+ 
+-        // 3. Vendor ID + Device ID
++        const auto props = physdev.getProperties(dld);
+         std::ostringstream gpuss;
+         gpuss << std::hex << std::setfill('0')
+             << std::setw(4) << props.vendorID << ":"
+             << std::setw(4) << props.deviceID;
+         return gpuss.str();
+     }
++
++    std::optional<vk::Format> unormExchangeFormat(vk::Format fmt) {
++        switch (fmt) {
++            case vk::Format::eB8G8R8A8Srgb:
++            case vk::Format::eB8G8R8A8Unorm:
++                return vk::Format::eB8G8R8A8Unorm;
++            case vk::Format::eR8G8B8A8Srgb:
++            case vk::Format::eR8G8B8A8Unorm:
++                return vk::Format::eR8G8B8A8Unorm;
++            case vk::Format::eA2B10G10R10UnormPack32:
++                return vk::Format::eA2B10G10R10UnormPack32;
++            case vk::Format::eA2R10G10B10UnormPack32:
++                return vk::Format::eA2R10G10B10UnormPack32;
++            case vk::Format::eR16G16B16A16Sfloat:
++                return vk::Format::eR16G16B16A16Sfloat;
++            default:
++                return std::nullopt;
++        }
++    }
+ }
+ 
+ InstanceWrapper::InstanceWrapper(
+     const vk::detail::DispatchLoaderDynamic& dld,
+     const vk::Device& device,
+     const vk::PhysicalDevice& physdev,
+-    const utils::Configuration& config
++    const utils::Configuration& config,
++    std::optional<std::string> targetGpu
+ ) : m_dld(dld), m_device(device), m_physdev(physdev) {
+     // Setup lazy initializer for lsfg-vk instance creation
+-    this->m_lazyInitializer = [dld, physdev, config, this] {
+-        setenv("DISABLE_LSFGVK", "1", 1); // NOLINT (broken IWYU)
++    this->m_lazyInitializer = [dld, physdev, config, targetGpu = std::move(targetGpu), this] {
++        const ScopedEnvGuard envGuard({
++            { "DISABLE_LSFGVK", "1" },
++            { "DISABLE_LSFGVK_DUAL_GPU", "1" }
++        });
+ 
+         std::filesystem::path dllPath{""};
+         if (const auto configDllPath = config.dll)
+@@ -91,23 +142,59 @@ InstanceWrapper::InstanceWrapper(
+         else if (const auto foundDllPath = utils::findDll())
+             dllPath = *foundDllPath;
+ 
++        const auto gameIdentity{vkhelper::getDeviceIdentity(dld, physdev)};
++        const bool hasRequestedGpu{targetGpu.has_value() && !targetGpu->empty()};
++        const std::string deviceId{
++            hasRequestedGpu ? *targetGpu : identifyDevice(dld, physdev)
++        };
++
+         LOG(Info) << "Initializing lsfg-vk instance with half precision "
+             << (config.allowHalfPrecision ? "enabled" : "disabled");
+ 
+         this->m_lsfgvkInstance = std::make_unique<lsfgvk::Instance>(
+-            identifyDevice(dld, physdev),
++            deviceId,
+             dllPath,
+             config.allowHalfPrecision,
+             true, // Workaround a loader bug
+             [](const std::string& message) {
+                 LOG(Debug) << message;
+-            }
++            },
++            hasRequestedGpu
+         );
+ 
+-        unsetenv("DISABLE_LSFGVK"); // NOLINT (broken IWYU)
++        this->m_crossDevice =
++            this->m_lsfgvkInstance->deviceUuid() != gameIdentity.uuid;
++
++        if (this->m_crossDevice) {
++            if (!vkhelper::hasDeviceExtension(dld, physdev, vk::EXTExternalMemoryDmaBufExtensionName)) {
++                throw std::runtime_error(
++                    "Game GPU '" + gameIdentity.name + "' does not support VK_EXT_external_memory_dma_buf"
++                );
++            }
++            if (!vkhelper::hasDeviceExtension(dld, physdev, vk::EXTImageDrmFormatModifierExtensionName)) {
++                throw std::runtime_error(
++                    "Game GPU '" + gameIdentity.name + "' does not support VK_EXT_image_drm_format_modifier"
++                );
++            }
++            LOG(Info) << "Dual-GPU mode: game on '" << gameIdentity.name
++                << "' [" << gameIdentity.pciBusId.value_or("unknown")
++                << "], frame generation on '" << this->m_lsfgvkInstance->deviceName()
++                << "' [" << this->m_lsfgvkInstance->pciBusId().value_or("unknown")
++                << "], dma-buf: yes";
++        } else {
++            LOG(Info) << "Single-GPU mode: frame generation on '" << gameIdentity.name
++                << "' [" << gameIdentity.pciBusId.value_or("unknown") << "]";
++        }
+     };
+ }
+ 
++bool InstanceWrapper::isCrossDevice() {
++    if (!this->m_lsfgvkInstance && this->m_lazyInitializer) {
++        this->m_lazyInitializer();
++    }
++    return this->m_crossDevice;
++}
++
+ std::unique_ptr<ContextWrapper> InstanceWrapper::createPipeline(
+     const utils::Profile& profile,
+     uint32_t width,
+@@ -115,7 +202,9 @@ std::unique_ptr<ContextWrapper> InstanceWrapper::createPipeline(
+     bool isSrgb,
+     lsfgvk::BitDepth depth,
+     lsfgvk::ColorSpace colorSpace,
+-    lsfgvk::TransferFunction transferFunction
++    lsfgvk::TransferFunction transferFunction,
++    vk::Format swapchainFormat,
++    bool hasAsyncQueue
+ ) {
+     return std::unique_ptr<ContextWrapper>(new ContextWrapper(
+         *this,
+@@ -125,7 +214,9 @@ std::unique_ptr<ContextWrapper> InstanceWrapper::createPipeline(
+         isSrgb,
+         depth,
+         colorSpace,
+-        transferFunction
++        transferFunction,
++        swapchainFormat,
++        hasAsyncQueue
+     ));
+ }
+ 
+@@ -178,6 +269,48 @@ namespace {
+             std::move(memory)
+         };
+     }
++
++    /// Import a linear DMA-BUF image from the processing GPU
++    std::pair<vk::UniqueImage, vk::UniqueDeviceMemory> importDmaBufImage(
++        const vk::detail::DispatchLoaderDynamic& dld,
++        const vk::Device& device,
++        const vk::PhysicalDevice& physdev,
++        uint32_t width,
++        uint32_t height,
++        vk::Format format,
++        vk::ImageUsageFlags usage,
++        vk::DeviceSize rowPitch,
++        uint64_t drmModifier,
++        int fd,
++        vk::DeviceSize minSize
++    ) {
++        auto image{vkhelper::createDmaBufImage(
++            dld,
++            device,
++            { width, height },
++            format,
++            usage,
++            rowPitch,
++            drmModifier,
++            true
++        )};
++        auto memory{vkhelper::allocateDmaBufMemory(
++            dld,
++            device,
++            physdev,
++            *image,
++            false,
++            fd,
++            minSize,
++            true
++        )};
++        device.bindImageMemory(*image, *memory, 0, dld);
++
++        return {
++            std::move(image),
++            std::move(memory)
++        };
++    }
+ }
+ 
+ ContextWrapper::ContextWrapper(
+@@ -188,13 +321,54 @@ ContextWrapper::ContextWrapper(
+     bool isSrgb,
+     lsfgvk::BitDepth depth,
+     lsfgvk::ColorSpace colorSpace,
+-    lsfgvk::TransferFunction transferFunction
++    lsfgvk::TransferFunction transferFunction,
++    vk::Format swapchainFormat,
++    bool hasAsyncQueue
+ ) : m_instance(instance), m_extent{width, height} {
+     // Create lsfg-vk instance (emplace late; loader bug)
+     if (!instance.m_lsfgvkInstance) {
+         instance.m_lazyInitializer();
+     }
+ 
++    this->m_crossDevice = instance.m_crossDevice;
++
++    vk::Format imageFormat{isSrgb ? vk::Format::eR8G8B8A8Srgb : vk::Format::eR8G8B8A8Unorm};
++    vk::Format pipelineFormat{vk::Format::eR8G8B8A8Unorm};
++    if (depth == lsfgvk::BitDepth::A2B10G10R10) {
++        imageFormat = vk::Format::eA2B10G10R10UnormPack32;
++        pipelineFormat = vk::Format::eA2B10G10R10UnormPack32;
++    } else if (depth == lsfgvk::BitDepth::R16G16B16A16) {
++        imageFormat = vk::Format::eR16G16B16A16Sfloat;
++        pipelineFormat = vk::Format::eR16G16B16A16Sfloat;
++    }
++
++    vk::Format exchangeFormat{imageFormat};
++    uint32_t destPerFrame{1};
++    if (this->m_crossDevice) {
++        destPerFrame = std::clamp(profile.multiplier - 1U, 1U, 4U);
++        this->m_destPerFrame = destPerFrame;
++
++        if (const auto rawFmt{unormExchangeFormat(swapchainFormat)}) {
++            const vk::FormatFeatureFlags renderReq{
++                vk::FormatFeatureFlagBits::eTransferSrc | vk::FormatFeatureFlagBits::eTransferDst
++            };
++            const bool renderOk{vkhelper::supportsDrmLinearFormat(
++                instance.m_dld, instance.m_physdev, *rawFmt, renderReq
++            )};
++            const bool fgOk{instance.m_lsfgvkInstance->supportsDrmLinearFormat(
++                static_cast<uint32_t>(*rawFmt), *rawFmt != pipelineFormat
++            )};
++            if (renderOk && fgOk) {
++                exchangeFormat = *rawFmt;
++                this->m_useAsyncCopy = hasAsyncQueue;
++            }
++        }
++        LOG(Info) << "Cross-device sync: double-buffered, asyncCopy="
++            << (this->m_useAsyncCopy ? "on" : "off")
++            << ", destPerFrame=" << destPerFrame
++            << ", exchangeVkFormat=" << static_cast<uint32_t>(exchangeFormat);
++    }
++
+     // Create lsfg-vk context
+     this->m_lsfgvkContext = std::make_unique<lsfgvk::Context>(
+         *instance.m_lsfgvkInstance,
+@@ -204,10 +378,87 @@ ContextWrapper::ContextWrapper(
+         profile.performanceMode,
+         depth,
+         colorSpace,
+-        transferFunction
++        transferFunction,
++        this->m_crossDevice,
++        isSrgb,
++        this->m_crossDevice ? static_cast<uint32_t>(exchangeFormat) : 0U,
++        destPerFrame
+     );
+ 
+-    // Import pipeline objects
++    if (this->m_crossDevice) {
++        const auto ex{this->m_lsfgvkContext->exportCrossDevice()};
++        std::vector<ScopedFd> srcGuards;
++        srcGuards.reserve(ex.sourceFds.size());
++        for (int fd : ex.sourceFds) {
++            srcGuards.emplace_back(fd);
++        }
++        std::vector<ScopedFd> dstGuards;
++        dstGuards.reserve(ex.destinationFds.size());
++        for (int fd : ex.destinationFds) {
++            dstGuards.emplace_back(fd);
++        }
++
++        const vk::ImageUsageFlags exUsage{
++            vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst
++        };
++        const vk::Format importedFmt{
++            ex.exchangeFormat != 0 ? static_cast<vk::Format>(ex.exchangeFormat) : exchangeFormat
++        };
++        for (size_t slot = 0; slot < 2; slot++) {
++            this->m_sourceImages.at(slot) = importDmaBufImage(
++                instance.m_dld,
++                instance.m_device,
++                instance.m_physdev,
++                width,
++                height,
++                importedFmt,
++                exUsage,
++                ex.sourceRowPitch,
++                ex.drmModifier,
++                srcGuards.at(slot).release(),
++                ex.sourceSize
++            );
++            this->m_slotFences.at(slot) = {
++                vkhelper::createFence(instance.m_dld, instance.m_device),
++                false
++            };
++            this->m_captureSems.at(slot) = vkhelper::createSyncFdSemaphore(
++                instance.m_dld, instance.m_device
++            );
++        }
++
++        this->m_destImages.reserve(dstGuards.size());
++        this->m_doneWaitSems.reserve(dstGuards.size());
++        for (auto& fdGuard : dstGuards) {
++            this->m_destImages.push_back(importDmaBufImage(
++                instance.m_dld,
++                instance.m_device,
++                instance.m_physdev,
++                width,
++                height,
++                importedFmt,
++                exUsage,
++                ex.destinationRowPitch,
++                ex.drmModifier,
++                fdGuard.release(),
++                ex.destinationSize
++            ));
++            this->m_doneWaitSems.push_back(
++                vkhelper::createSemaphore(instance.m_dld, instance.m_device, false, false)
++            );
++        }
++        return;
++    }
++
++    this->m_completionFence = {
++        vkhelper::createFence(
++            instance.m_dld,
++            instance.m_device
++        ),
++        false
++    };
++
++    // Import pipeline objects (single-GPU opaque fd path)
+     const lsfgvk::FileDescriptors fds{this->m_lsfgvkContext->exportFds()};
+ 
+     this->m_syncSemaphore = {
+@@ -226,13 +477,6 @@ ContextWrapper::ContextWrapper(
+         fds.syncFd
+     );
+ 
+-    vk::Format imageFormat{isSrgb ? vk::Format::eR8G8B8A8Srgb : vk::Format::eR8G8B8A8Unorm};
+-    if (depth == lsfgvk::BitDepth::A2B10G10R10) {
+-        imageFormat = vk::Format::eA2B10G10R10UnormPack32;
+-    } else if (depth == lsfgvk::BitDepth::R16G16B16A16) {
+-        imageFormat = vk::Format::eR16G16B16A16Sfloat;
+-    }
+-
+     this->m_sourceImage = importImage(
+         instance.m_dld,
+         instance.m_device,
+@@ -255,13 +499,6 @@ ContextWrapper::ContextWrapper(
+         1,
+         fds.destinationFd
+     );
+-    this->m_completionFence = {
+-        vkhelper::createFence(
+-            instance.m_dld,
+-            instance.m_device
+-        ),
+-        false
+-    };
+ }
+ 
+ void ContextWrapper::dispatch(
+@@ -273,14 +510,51 @@ void ContextWrapper::dispatch(
+ ) {
+     const auto& instance{this->m_instance.get()};
+ 
+-    // Wait for any previous frame to finish
+-    if (this->m_completionFence.second) {
+-        const auto _ = instance.m_device.waitForFences(
++    if (this->m_pendingReleaseFd >= 0) {
++        ::close(std::exchange(this->m_pendingReleaseFd, -1));
++    }
++
++    const uint32_t slot{this->m_crossDevice ? static_cast<uint32_t>(this->m_iteration % 2ULL) : 0U};
++
++    // Wait for any previous frame (or previous frame in this double-buffered slot) to finish
++    if (this->m_crossDevice) {
++        auto& slotFence{this->m_slotFences.at(slot)};
++        if (slotFence.second) {
++            const auto fenceRes = instance.m_device.waitForFences(
++                *slotFence.first,
++                vk::True,
++                5'000'000'000ULL,
++                instance.m_dld
++            );
++            if (fenceRes != vk::Result::eSuccess) {
++                LOG(Warning) << "Slot " << slot << " fence wait timed out, draining copy queues";
++                if (this->m_lastUploadQueue) {
++                    this->m_lastUploadQueue.waitIdle(instance.m_dld);
++                }
++                if (this->m_lastDownloadQueue && this->m_lastDownloadQueue != this->m_lastUploadQueue) {
++                    this->m_lastDownloadQueue.waitIdle(instance.m_dld);
++                }
++                if (!this->m_lastUploadQueue && !this->m_lastDownloadQueue && this->m_lastQueue) {
++                    this->m_lastQueue.waitIdle(instance.m_dld);
++                }
++            }
++            instance.m_device.resetFences(*slotFence.first, instance.m_dld);
++            slotFence.second = false;
++        }
++        this->m_retiredReleaseSems.clear();
++    } else if (this->m_completionFence.second) {
++        const auto fenceRes = instance.m_device.waitForFences(
+             *this->m_completionFence.first,
+             vk::True,
+-            1'000'000'000, // 1 second timeout
++            5'000'000'000ULL, // 5 second timeout
+             instance.m_dld
+         );
++        if (fenceRes != vk::Result::eSuccess) {
++            LOG(Warning) << "Completion fence wait timed out, draining present queue";
++            if (this->m_lastQueue) {
++                this->m_lastQueue.waitIdle(instance.m_dld);
++            }
++        }
+         instance.m_device.resetFences(
+             *this->m_completionFence.first,
+             instance.m_dld
+@@ -289,6 +563,16 @@ void ContextWrapper::dispatch(
+         this->m_completionFence.second = false;
+     }
+ 
++    const uint32_t srcLayer = this->m_crossDevice ? 0U : static_cast<uint32_t>(this->m_iteration % 2);
++    const vk::Image targetSrcImage{
++        this->m_crossDevice ? *this->m_sourceImages.at(slot).first : *this->m_sourceImage.first
++    };
++    const vk::ImageLayout swapWorkLayout{
++        (this->m_crossDevice && this->m_useAsyncCopy)
++            ? vk::ImageLayout::eTransferSrcOptimal
++            : vk::ImageLayout::eGeneral
++    };
++
+     // Copy swapchain image into lsfg-vk context
+     cmdbuf.begin(
+         {
+@@ -307,53 +591,106 @@ void ContextWrapper::dispatch(
+                 vk::AccessFlagBits::eNone,
+                 vk::AccessFlagBits::eTransferRead,
+                 vk::ImageLayout::ePresentSrcKHR,
+-                vk::ImageLayout::eGeneral
++                swapWorkLayout
+             ),
+             vkhelper::barrier(
+-                *this->m_sourceImage.first,
++                targetSrcImage,
+                 vk::AccessFlagBits::eNone,
+                 vk::AccessFlagBits::eTransferWrite,
+                 vk::ImageLayout::eUndefined,
+                 vk::ImageLayout::eGeneral,
+-                this->m_iteration % 2, 1
++                srcLayer, 1
+             ),
+         },
+         instance.m_dld
+     );
+ 
+-    vkhelper::blitImage(
+-        instance.m_dld,
+-        cmdbuf,
+-        swapchainImage, 0,
+-        *this->m_sourceImage.first, this->m_iteration % 2,
+-        this->m_extent
+-    );
++    if (this->m_crossDevice && this->m_useAsyncCopy) {
++        vkhelper::copyImage(
++            instance.m_dld,
++            cmdbuf,
++            swapchainImage, 0,
++            targetSrcImage, 0,
++            this->m_extent,
++            vk::ImageLayout::eTransferSrcOptimal,
++            vk::ImageLayout::eGeneral
++        );
++    } else {
++        vkhelper::blitImage(
++            instance.m_dld,
++            cmdbuf,
++            swapchainImage, 0,
++            targetSrcImage, srcLayer,
++            this->m_extent
++        );
++    }
+ 
++    std::vector<vk::ImageMemoryBarrier> postBarriers{
++        vkhelper::barrier(
++            swapchainImage,
++            vk::AccessFlagBits::eTransferRead,
++            vk::AccessFlagBits::eNone,
++            swapWorkLayout,
++            vk::ImageLayout::ePresentSrcKHR
++        )
++    };
++    if (this->m_crossDevice) {
++        postBarriers.push_back(vkhelper::barrier(
++            targetSrcImage,
++            vk::AccessFlagBits::eTransferWrite,
++            vk::AccessFlagBits::eMemoryRead,
++            vk::ImageLayout::eGeneral,
++            vk::ImageLayout::eGeneral,
++            0, 1
++        ));
++    }
+     cmdbuf.pipelineBarrier(
+         vk::PipelineStageFlagBits::eTransfer,
+         vk::PipelineStageFlagBits::eBottomOfPipe,
+         {}, {}, {},
+-        {
+-            vkhelper::barrier(
+-                swapchainImage,
+-                vk::AccessFlagBits::eTransferRead,
+-                vk::AccessFlagBits::eNone,
+-                vk::ImageLayout::eGeneral,
+-                vk::ImageLayout::ePresentSrcKHR
+-            )
+-        },
++        postBarriers,
+         instance.m_dld
+     );
+ 
+     cmdbuf.end(instance.m_dld);
+ 
+-    // Submit command buffer and signal begin of frame generation
+-    const uint64_t nextSyncValue{this->m_syncSemaphore.second + 1};
+-
+     const std::vector<vk::PipelineStageFlags> waitStages{
+         waitSemaphores.size(),
+-        vk::PipelineStageFlagBits::eTopOfPipe
++        (this->m_crossDevice && this->m_useAsyncCopy)
++            ? vk::PipelineStageFlagBits::eTransfer
++            : vk::PipelineStageFlagBits::eTopOfPipe
+     };
++
++    if (this->m_crossDevice) {
++        const vk::Semaphore captureSemHandle{*this->m_captureSems.at(slot)};
++        queue.submit(
++            {{
++                .waitSemaphoreCount = static_cast<uint32_t>(waitSemaphores.size()),
++                .pWaitSemaphores = waitSemaphores.data(),
++                .pWaitDstStageMask = waitStages.data(),
++                .commandBufferCount = 1,
++                .pCommandBuffers = &cmdbuf,
++                .signalSemaphoreCount = 1,
++                .pSignalSemaphores = &captureSemHandle
++            }},
++            nullptr,
++            instance.m_dld
++        );
++
++        const int captureFd{vkhelper::exportSyncFd(instance.m_dld, instance.m_device, captureSemHandle)};
++        this->m_lsfgvkContext->dispatchCrossDevice(imagesToInsert, slot, captureFd);
++
++        this->m_currentSlot = slot;
++        this->m_lastQueue = queue;
++        this->m_lastUploadQueue = queue;
++        this->m_acquireIndex = 0;
++        this->m_remainingImages = imagesToInsert;
++        this->m_iteration++;
++        return;
++    }
++
++    // Submit command buffer and signal begin of frame generation
++    const uint64_t nextSyncValue{this->m_syncSemaphore.second + 1};
+     const std::vector<vk::Semaphore> signalSemaphores = { *this->m_syncSemaphore.first };
+ 
+     const vk::TimelineSemaphoreSubmitInfo timelineInfo{
+@@ -379,6 +716,7 @@ void ContextWrapper::dispatch(
+     this->m_lsfgvkContext->dispatch(imagesToInsert);
+ 
+     // Update state
++    this->m_lastQueue = queue;
+     this->m_remainingImages = imagesToInsert;
+     this->m_syncSemaphore.second++;
+     this->m_iteration++;
+@@ -393,6 +731,23 @@ void ContextWrapper::acquire(
+ ) {
+     const auto& instance{this->m_instance.get()};
+ 
++    const uint32_t passIdx{static_cast<uint32_t>(this->m_acquireIndex)};
++    const uint32_t destSlotIdx{
++        this->m_crossDevice
++            ? (this->m_currentSlot * this->m_destPerFrame + (passIdx % this->m_destPerFrame))
++            : 0U
++    };
++    const vk::Image srcDestImage{
++        this->m_crossDevice
++            ? *this->m_destImages.at(destSlotIdx).first
++            : *this->m_destinationImage.first
++    };
++    const vk::ImageLayout swapWorkLayout{
++        (this->m_crossDevice && this->m_useAsyncCopy)
++            ? vk::ImageLayout::eTransferDstOptimal
++            : vk::ImageLayout::eGeneral
++    };
++
+     // Copy lsfg-vk context image into swapchain image
+     cmdbuf.begin(
+         {
+@@ -407,8 +762,8 @@ void ContextWrapper::acquire(
+         {}, {}, {},
+         {
+             vkhelper::barrier(
+-                *this->m_destinationImage.first,
+-                vk::AccessFlagBits::eNone,
++                srcDestImage,
++                this->m_crossDevice ? vk::AccessFlagBits::eMemoryWrite : vk::AccessFlagBits::eNone,
+                 vk::AccessFlagBits::eTransferRead,
+                 vk::ImageLayout::eGeneral,
+                 vk::ImageLayout::eGeneral
+@@ -418,18 +773,30 @@ void ContextWrapper::acquire(
+                 vk::AccessFlagBits::eNone,
+                 vk::AccessFlagBits::eTransferWrite,
+                 vk::ImageLayout::eUndefined,
+-                vk::ImageLayout::eGeneral
++                swapWorkLayout
+             ),
+         },
+         instance.m_dld
+     );
+-    vkhelper::blitImage(
+-        instance.m_dld,
+-        cmdbuf,
+-        *this->m_destinationImage.first, 0,
+-        swapchainImage, 0,
+-        this->m_extent
+-    );
++    if (this->m_crossDevice && this->m_useAsyncCopy) {
++        vkhelper::copyImage(
++            instance.m_dld,
++            cmdbuf,
++            srcDestImage, 0,
++            swapchainImage, 0,
++            this->m_extent,
++            vk::ImageLayout::eGeneral,
++            vk::ImageLayout::eTransferDstOptimal
++        );
++    } else {
++        vkhelper::blitImage(
++            instance.m_dld,
++            cmdbuf,
++            srcDestImage, 0,
++            swapchainImage, 0,
++            this->m_extent
++        );
++    }
+     cmdbuf.pipelineBarrier(
+         vk::PipelineStageFlagBits::eTransfer,
+         vk::PipelineStageFlagBits::eBottomOfPipe,
+@@ -439,7 +806,7 @@ void ContextWrapper::acquire(
+                 swapchainImage,
+                 vk::AccessFlagBits::eTransferWrite,
+                 vk::AccessFlagBits::eMemoryRead,
+-                vk::ImageLayout::eGeneral,
++                swapWorkLayout,
+                 vk::ImageLayout::ePresentSrcKHR
+             )
+         },
+@@ -448,6 +815,66 @@ void ContextWrapper::acquire(
+ 
+     cmdbuf.end(instance.m_dld);
+ 
++    if (this->m_crossDevice) {
++        const int releaseFd{
++            passIdx >= this->m_destPerFrame ? std::exchange(this->m_pendingReleaseFd, -1) : -1
++        };
++        ScopedFd doneFdGuard(
++            this->m_lsfgvkContext->acquireCrossDevice(this->m_currentSlot, passIdx, releaseFd)
++        );
++
++        if (doneFdGuard.fd >= 0) {
++            const vk::Semaphore doneWaitSem{*this->m_doneWaitSems.at(destSlotIdx)};
++            vkhelper::importSyncFd(instance.m_dld, instance.m_device, doneWaitSem, doneFdGuard.release());
++            waitSemaphores.insert(waitSemaphores.begin(), doneWaitSem);
++        }
++
++        const bool needRelease{
++            this->m_remainingImages > 1 && (passIdx + 1) >= this->m_destPerFrame
++        };
++        vk::Semaphore releaseSemHandle{};
++        if (needRelease) {
++            auto relSem{vkhelper::createSyncFdSemaphore(instance.m_dld, instance.m_device)};
++            releaseSemHandle = *relSem;
++            signalSemaphores.push_back(releaseSemHandle);
++            this->m_retiredReleaseSems.push_back(std::move(relSem));
++        }
++
++        const std::vector<vk::PipelineStageFlags> waitStages{
++            waitSemaphores.size(),
++            this->m_useAsyncCopy
++                ? vk::PipelineStageFlagBits::eTransfer
++                : vk::PipelineStageFlagBits::eTopOfPipe
++        };
++        const bool isLast{this->m_remainingImages == 1};
++        queue.submit(
++            {{
++                .waitSemaphoreCount = static_cast<uint32_t>(waitSemaphores.size()),
++                .pWaitSemaphores = waitSemaphores.data(),
++                .pWaitDstStageMask = waitStages.data(),
++                .commandBufferCount = 1,
++                .pCommandBuffers = &cmdbuf,
++                .signalSemaphoreCount = static_cast<uint32_t>(signalSemaphores.size()),
++                .pSignalSemaphores = signalSemaphores.data()
++            }},
++            isLast ? *this->m_slotFences.at(this->m_currentSlot).first : nullptr,
++            instance.m_dld
++        );
++
++        if (isLast) {
++            this->m_slotFences.at(this->m_currentSlot).second = true;
++        } else if (needRelease) {
++            this->m_pendingReleaseFd =
++                vkhelper::exportSyncFd(instance.m_dld, instance.m_device, releaseSemHandle);
++        }
++
++        this->m_lastQueue = queue;
++        this->m_lastDownloadQueue = queue;
++        this->m_acquireIndex++;
++        this->m_remainingImages--;
++        return;
++    }
++
+     // Submit command buffer when lsfg-vk context is done and signal next frame generation
+     waitSemaphores.insert(waitSemaphores.begin(), *this->m_syncSemaphore.first);
+     if (this->m_remainingImages > 1) {
+@@ -492,6 +919,7 @@ void ContextWrapper::acquire(
+     this->m_lsfgvkContext->acquire();
+ 
+     // Update state
++    this->m_lastQueue = queue;
+     this->m_remainingImages--;
+     this->m_syncSemaphore.second++;
+     if (this->m_remainingImages > 0) {
+@@ -500,19 +928,63 @@ void ContextWrapper::acquire(
+ }
+ 
+ ContextWrapper::~ContextWrapper() {
+-    if (!this->m_completionFence.second)
+-        return;
++    if (this->m_pendingReleaseFd >= 0) {
++        ::close(std::exchange(this->m_pendingReleaseFd, -1));
++    }
+ 
+     const auto& instance{this->m_instance.get()};
+ 
+     try {
+-        const auto _ = instance.m_device.waitForFences(
+-            *this->m_completionFence.first,
+-            vk::True,
+-            1'000'000'000, // 1 second timeout
+-            instance.m_dld
+-        );
++        if (this->m_crossDevice) {
++            for (auto& slotFence : this->m_slotFences) {
++                if (!slotFence.second)
++                    continue;
++                const auto fenceRes = instance.m_device.waitForFences(
++                    *slotFence.first,
++                    vk::True,
++                    5'000'000'000ULL,
++                    instance.m_dld
++                );
++                if (fenceRes != vk::Result::eSuccess) {
++                    if (this->m_lastUploadQueue) {
++                        this->m_lastUploadQueue.waitIdle(instance.m_dld);
++                    }
++                    if (this->m_lastDownloadQueue && this->m_lastDownloadQueue != this->m_lastUploadQueue) {
++                        this->m_lastDownloadQueue.waitIdle(instance.m_dld);
++                    }
++                    if (this->m_lastQueue
++                            && this->m_lastQueue != this->m_lastUploadQueue
++                            && this->m_lastQueue != this->m_lastDownloadQueue) {
++                        this->m_lastQueue.waitIdle(instance.m_dld);
++                    }
++                }
++                slotFence.second = false;
++            }
++            if (this->m_remainingImages > 0) {
++                if (this->m_lastUploadQueue) {
++                    this->m_lastUploadQueue.waitIdle(instance.m_dld);
++                }
++                if (this->m_lastDownloadQueue && this->m_lastDownloadQueue != this->m_lastUploadQueue) {
++                    this->m_lastDownloadQueue.waitIdle(instance.m_dld);
++                }
++            }
++        } else if (this->m_completionFence.second) {
++            const auto fenceRes = instance.m_device.waitForFences(
++                *this->m_completionFence.first,
++                vk::True,
++                5'000'000'000ULL, // 5 second timeout
++                instance.m_dld
++            );
++            if (fenceRes != vk::Result::eSuccess && this->m_lastQueue) {
++                this->m_lastQueue.waitIdle(instance.m_dld);
++            }
++        } else if (this->m_remainingImages > 0 && this->m_lastQueue) {
++            this->m_lastQueue.waitIdle(instance.m_dld);
++        }
+     } catch (...) { // NOLINT (empty catch)
+         // Ignore errors during destruction
+     }
++
++    // Drain and destroy FG GPU context before releasing shared DMA-BUF/semaphore resources.
++    this->m_lsfgvkContext.reset();
+ }
+diff --git a/lsfg-vk-layer/src/wrapper.hpp b/lsfg-vk-layer/src/wrapper.hpp
+index 720d9e1..dea7dc7 100644
+--- a/lsfg-vk-layer/src/wrapper.hpp
++++ b/lsfg-vk-layer/src/wrapper.hpp
+@@ -5,9 +5,12 @@
+ #include "lsfg-vk/lsfgvk.hpp"
+ #include "lsfg-vk-utils/config.hpp"
+ 
++#include <array>
+ #include <cstdint>
+ #include <functional>
+ #include <memory>
++#include <optional>
++#include <string>
+ #include <utility>
+ #include <vector>
+ #include <vk>
+@@ -32,9 +35,15 @@ namespace lsfgvk::layer {
+             const vk::detail::DispatchLoaderDynamic& dld,
+             const vk::Device& device,
+             const vk::PhysicalDevice& physdev,
+-            const utils::Configuration& config
++            const utils::Configuration& config,
++            std::optional<std::string> targetGpu = std::nullopt
+         );
+ 
++        ///
++        /// Ensure the underlying lsfg-vk instance is initialized and report cross-device mode.
++        ///
++        [[nodiscard]] bool isCrossDevice();
++
+         ///
+         /// Create a new pipeline
+         ///
+@@ -45,10 +54,12 @@ namespace lsfgvk::layer {
+             bool isSrgb,
+             lsfgvk::BitDepth depth,
+             lsfgvk::ColorSpace colorSpace,
+-            lsfgvk::TransferFunction transferFunction
++            lsfgvk::TransferFunction transferFunction,
++            vk::Format swapchainFormat = vk::Format::eUndefined,
++            bool hasAsyncQueue = false
+         );
+ 
+-        // Non-copyable, non-movable
++        /// Whether DMA-BUF? No - keep InstanceWrapper clean
+         InstanceWrapper(const InstanceWrapper&) = delete;
+         InstanceWrapper& operator=(const InstanceWrapper&) = delete;
+         InstanceWrapper(InstanceWrapper&&) = delete;
+@@ -61,6 +72,7 @@ namespace lsfgvk::layer {
+ 
+         std::unique_ptr<lsfgvk::Instance> m_lsfgvkInstance;
+         std::function<void()> m_lazyInitializer;
++        bool m_crossDevice{false};
+     };
+ 
+     ///
+@@ -102,6 +114,9 @@ namespace lsfgvk::layer {
+             std::vector<vk::Semaphore> signalSemaphores
+         );
+ 
++        /// Whether cross-device mode is configured to submit copies on the async compute queue
++        [[nodiscard]] bool usesAsyncCopy() const noexcept { return this->m_useAsyncCopy; }
++
+         // Non-copyable, non-movable
+         ContextWrapper(const ContextWrapper&) = delete;
+         ContextWrapper& operator=(const ContextWrapper&) = delete;
+@@ -121,6 +136,22 @@ namespace lsfgvk::layer {
+         std::pair<vk::UniqueFence, bool> m_completionFence;
+         vk::Extent2D m_extent;
+ 
++        bool m_crossDevice{false};
++        bool m_useAsyncCopy{false};
++        uint32_t m_destPerFrame{1};
++        uint32_t m_currentSlot{0};
++        vk::Queue m_lastQueue{};
++        vk::Queue m_lastUploadQueue{};
++        vk::Queue m_lastDownloadQueue{};
++        int m_pendingReleaseFd{-1};
++        size_t m_acquireIndex{0};
++        std::array<std::pair<vk::UniqueImage, vk::UniqueDeviceMemory>, 2> m_sourceImages;
++        std::vector<std::pair<vk::UniqueImage, vk::UniqueDeviceMemory>> m_destImages;
++        std::array<std::pair<vk::UniqueFence, bool>, 2> m_slotFences;
++        std::array<vk::UniqueSemaphore, 2> m_captureSems;
++        std::vector<vk::UniqueSemaphore> m_doneWaitSems;
++        std::vector<vk::UniqueSemaphore> m_retiredReleaseSems;
++
+         ContextWrapper(
+             InstanceWrapper& instance,
+             const utils::Profile& profile,
+@@ -129,7 +160,9 @@ namespace lsfgvk::layer {
+             bool isSrgb,
+             lsfgvk::BitDepth depth,
+             lsfgvk::ColorSpace colorSpace,
+-            lsfgvk::TransferFunction transferFunction
++            lsfgvk::TransferFunction transferFunction,
++            vk::Format swapchainFormat,
++            bool hasAsyncQueue
+         );
+     };
+ 
+diff --git a/lsfg-vk-pipeline/include/lsfg-vk/lsfgvk.hpp b/lsfg-vk-pipeline/include/lsfg-vk/lsfgvk.hpp
+index bee655f..67c2c29 100644
+--- a/lsfg-vk-pipeline/include/lsfg-vk/lsfgvk.hpp
++++ b/lsfg-vk-pipeline/include/lsfg-vk/lsfgvk.hpp
+@@ -2,11 +2,14 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <cstdint>
+ #include <filesystem>
+ #include <functional>
+ #include <memory>
++#include <optional>
+ #include <string>
++#include <vector>
+ 
+ #ifdef LSFGVK_EXPOSE_VULKAN
+ #include <vulkan/vulkan.h>
+@@ -46,9 +49,25 @@ namespace lsfgvk {
+             const std::filesystem::path& lsfgvkDllPath,
+             bool allowFP16,
+             bool leakInstance = false,
+-            std::function<void(const std::string&)> logCallback = nullptr
++            std::function<void(const std::string&)> logCallback = nullptr,
++            bool enableDmaBuf = false
+         );
+ 
++        /// Get the selected physical device name
++        [[nodiscard]] const std::string& deviceName() const noexcept;
++
++        /// Get the selected physical device UUID
++        [[nodiscard]] const std::array<uint8_t, 16>& deviceUuid() const noexcept;
++
++        /// Get the selected physical device PCI bus ID (if available)
++        [[nodiscard]] const std::optional<std::string>& pciBusId() const noexcept;
++
++        /// Whether DMA-BUF external memory extensions are enabled on this instance
++        [[nodiscard]] bool isDmaBufEnabled() const noexcept;
++
++        /// Whether DRM_FORMAT_MODIFIER_LINEAR supports transfer (and optional blit) on this GPU
++        [[nodiscard]] bool supportsDrmLinearFormat(uint32_t vkFormat, bool needBlit) const;
++
+ #ifdef LSFGVK_EXPOSE_VULKAN
+         /// Get the underlying Vulkan instance handle
+         /// @return Vulkan instance
+@@ -97,6 +116,21 @@ namespace lsfgvk {
+         int syncFd;
+     };
+ 
++    ///
++    /// Linear DMA-BUF exchange allocations exported from a cross-device context.
++    ///
++    struct [[gnu::visibility("default")]] CrossDeviceExport {
++        std::vector<int> sourceFds;
++        uint64_t sourceSize{0};
++        uint64_t sourceRowPitch{0};
++        std::vector<int> destinationFds;
++        uint64_t destinationSize{0};
++        uint64_t destinationRowPitch{0};
++        uint64_t drmModifier{0};
++        uint32_t destPerFrame{1};
++        uint32_t exchangeFormat{0};
++    };
++
+ 
+     ///
+     /// Supported bit depths
+@@ -168,7 +202,11 @@ namespace lsfgvk {
+             bool performanceMode,
+             BitDepth depth = BitDepth::R8G8B8A8,
+             ColorSpace colorSpace = ColorSpace::SRGB,
+-            TransferFunction transferFunction = TransferFunction::SRGB
++            TransferFunction transferFunction = TransferFunction::SRGB,
++            bool crossDevice = false,
++            bool isSrgb = false,
++            uint32_t exchangeVkFormat = 0,
++            uint32_t destPerFrame = 1
+         );
+ 
+         ///
+@@ -179,6 +217,11 @@ namespace lsfgvk {
+         ///
+         [[nodiscard]] FileDescriptors exportFds() const;
+ 
++        ///
++        /// Export linear DMA-BUF exchange images for cross-device dual-GPU mode.
++        ///
++        [[nodiscard]] CrossDeviceExport exportCrossDevice() const;
++
+         ///
+         /// Dispatch frame generation
+         ///
+@@ -198,6 +241,12 @@ namespace lsfgvk {
+         ///
+         void dispatch(uint32_t total, bool unsignaled = false);
+ 
++        ///
++        /// Dispatch cross-device frame generation, waiting on the game GPU's capture SYNC_FD.
++        /// Takes ownership of captureFd (closes it even on failure).
++        ///
++        void dispatchCrossDevice(uint32_t total, uint32_t slot, int captureFd);
++
+         ///
+         /// Acquire a generated image
+         ///
+@@ -205,6 +254,14 @@ namespace lsfgvk {
+         ///
+         void acquire(bool unsignaled = false);
+ 
++        ///
++        /// Acquire a generated image in cross-device mode, optionally waiting on releaseFd
++        /// from the previous pass's game GPU copy, and returning a SYNC_FD signaled when the
++        /// generated image has been copied to destExchange.
++        /// Takes ownership of releaseFd (closes it even on failure).
++        ///
++        [[nodiscard]] int acquireCrossDevice(uint32_t slot, uint32_t passIdx, int releaseFd);
++
+         ///
+         /// Wait for the dispatch to complete. This should only be
+         /// called after the last acquire() and will block until the
+diff --git a/lsfg-vk-pipeline/src/lsfgvk.cpp b/lsfg-vk-pipeline/src/lsfgvk.cpp
+index 87c4910..0836cc3 100644
+--- a/lsfg-vk-pipeline/src/lsfgvk.cpp
++++ b/lsfg-vk-pipeline/src/lsfgvk.cpp
+@@ -12,26 +12,80 @@
+ #include <filesystem>
+ #include <functional>
+ #include <memory>
++#include <optional>
+ #include <stdexcept>
+ #include <string>
+ #include <utility>
++#include <vector>
++#include <unistd.h>
+ #include <vk>
+ 
+ using namespace lsfgvk;
+ 
+ namespace {
++    struct ScopedFd {
++        int fd{-1};
++        ScopedFd() = default;
++        explicit ScopedFd(int f) : fd(f) {}
++        ScopedFd(const ScopedFd&) = delete;
++        ScopedFd& operator=(const ScopedFd&) = delete;
++        ScopedFd(ScopedFd&& other) noexcept : fd(std::exchange(other.fd, -1)) {}
++        ScopedFd& operator=(ScopedFd&& other) noexcept {
++            if (this != &other) {
++                if (this->fd >= 0) {
++                    ::close(this->fd);
++                }
++                this->fd = std::exchange(other.fd, -1);
++            }
++            return *this;
++        }
++        ~ScopedFd() {
++            if (this->fd >= 0) {
++                ::close(this->fd);
++            }
++        }
++        int release() noexcept {
++            return std::exchange(this->fd, -1);
++        }
++    };
++
++    vk::Format exchangeFormatFor(BitDepth depth, bool isSrgb) {
++        switch (depth) {
++            case BitDepth::R8G8B8A8:
++                return isSrgb ? vk::Format::eR8G8B8A8Srgb : vk::Format::eR8G8B8A8Unorm;
++            case BitDepth::A2B10G10R10:
++                return vk::Format::eA2B10G10R10UnormPack32;
++            case BitDepth::R16G16B16A16:
++                return vk::Format::eR16G16B16A16Sfloat;
++        }
++        return vk::Format::eR8G8B8A8Unorm;
++    }
++
++    vk::DeviceSize exchangeBppFor(BitDepth depth) {
++        return depth == BitDepth::R16G16B16A16 ? 8ULL : 4ULL;
++    }
++
++    vk::DeviceSize bppForVkFormat(vk::Format format) {
++        return format == vk::Format::eR16G16B16A16Sfloat ? 8ULL : 4ULL;
++    }
++
+     /// Create a Vulkan device
+     std::pair<vk::UniqueDevice, vk::Queue> createDevice(
+         vk::detail::DispatchLoaderDynamic& dld,
+         const vk::PhysicalDevice& physdev,
+         uint32_t qfi,
+-        bool fp16
++        bool fp16,
++        bool enableDmaBuf
+     ) {
+-        constexpr std::array<const char*, 3> EXTENSIONS{
++        std::vector<const char*> extensions{
+             vk::KHRSynchronization2ExtensionName,
+             vk::KHRExternalMemoryFdExtensionName,
+             vk::KHRExternalSemaphoreFdExtensionName
+         };
++        if (enableDmaBuf) {
++            extensions.push_back(vk::EXTExternalMemoryDmaBufExtensionName);
++            extensions.push_back(vk::EXTImageDrmFormatModifierExtensionName);
++        }
+ 
+         vk::PhysicalDeviceSynchronization2FeaturesKHR sync2Info{
+             .synchronization2 = vk::True
+@@ -51,8 +105,8 @@ namespace {
+             .pNext = &vk12Info,
+             .queueCreateInfoCount = 1,
+             .pQueueCreateInfos = &queueInfo,
+-            .enabledExtensionCount = static_cast<uint32_t>(EXTENSIONS.size()),
+-            .ppEnabledExtensionNames = EXTENSIONS.data()
++            .enabledExtensionCount = static_cast<uint32_t>(extensions.size()),
++            .ppEnabledExtensionNames = extensions.data()
+         };
+         auto device{physdev.createDeviceUnique(deviceInfo, nullptr, dld)};
+         dld.init(*device);
+@@ -69,7 +123,8 @@ Instance::Instance(
+     const std::filesystem::path& lsfgvkDllPath,
+     bool allowFP16,
+     bool leakInstance,
+-    std::function<void(const std::string&)> logCallback
++    std::function<void(const std::string&)> logCallback,
++    bool enableDmaBuf
+ ) {
+     // Create Vulkan context
+     auto dld{std::make_unique<vk::detail::DispatchLoaderDynamic>()};
+@@ -80,15 +135,31 @@ Instance::Instance(
+         vk::ApiVersion12 // Fully supported by all Vulkan-capable GPUs
+     )};
+     const auto physdev{vkhelper::findPhysicalDevice(*dld, *instance, deviceId)};
++    const auto identity{vkhelper::getDeviceIdentity(*dld, physdev)};
++
++    if (enableDmaBuf) {
++        if (!vkhelper::hasDeviceExtension(*dld, physdev, vk::EXTExternalMemoryDmaBufExtensionName)) {
++            throw std::runtime_error(
++                "Processing GPU '" + identity.name + "' does not support VK_EXT_external_memory_dma_buf"
++            );
++        }
++        if (!vkhelper::hasDeviceExtension(*dld, physdev, vk::EXTImageDrmFormatModifierExtensionName)) {
++            throw std::runtime_error(
++                "Processing GPU '" + identity.name + "' does not support VK_EXT_image_drm_format_modifier"
++            );
++        }
++    }
+ 
+     const uint32_t qfi{vkhelper::findQueueFamilyIndex(
+         *dld,
+         physdev,
+-        vk::QueueFlagBits::eCompute
++        enableDmaBuf
++            ? (vk::QueueFlagBits::eGraphics | vk::QueueFlagBits::eCompute)
++            : vk::QueueFlagBits::eCompute
+     )};
+     const bool fp16{allowFP16 && vkhelper::checkHalfPrecisionSupport(*dld, physdev)};
+ 
+-    auto [device, queue] = createDevice(*dld, physdev, qfi, fp16);
++    auto [device, queue] = createDevice(*dld, physdev, qfi, fp16, enableDmaBuf);
+ 
+     // Construct instance
+     ShaderLibrary library{
+@@ -108,13 +179,47 @@ Instance::Instance(
+             .queue = queue,
+             .qfi = qfi,
+             .fp16 = fp16,
+-            .leakInstance = leakInstance
++            .leakInstance = leakInstance,
++            .dmaBufEnabled = enableDmaBuf,
++            .identity = identity
+         },
+         .shaderLibrary = std::move(library),
+         .logCallback = std::move(logCallback)
+     });
+ }
+ 
++const std::string& Instance::deviceName() const noexcept {
++    return this->m_impl->vk.identity.name;
++}
++
++const std::array<uint8_t, 16>& Instance::deviceUuid() const noexcept {
++    return this->m_impl->vk.identity.uuid;
++}
++
++const std::optional<std::string>& Instance::pciBusId() const noexcept {
++    return this->m_impl->vk.identity.pciBusId;
++}
++
++bool Instance::isDmaBufEnabled() const noexcept {
++    return this->m_impl->vk.dmaBufEnabled;
++}
++
++bool Instance::supportsDrmLinearFormat(uint32_t vkFormat, bool needBlit) const {
++    const auto& vk{this->m_impl->vk};
++    vk::FormatFeatureFlags req{
++        vk::FormatFeatureFlagBits::eTransferSrc | vk::FormatFeatureFlagBits::eTransferDst
++    };
++    if (needBlit) {
++        req |= vk::FormatFeatureFlagBits::eBlitSrc | vk::FormatFeatureFlagBits::eBlitDst;
++    }
++    return vkhelper::supportsDrmLinearFormat(
++        *vk.dld,
++        vk.physdev,
++        static_cast<vk::Format>(vkFormat),
++        req
++    );
++}
++
+ Context::Context(
+     const Instance& instance,
+     uint32_t width,
+@@ -123,9 +228,16 @@ Context::Context(
+     bool performanceMode,
+     BitDepth depth,
+     ColorSpace colorSpace,
+-    TransferFunction transferFunction
++    TransferFunction transferFunction,
++    bool crossDevice,
++    bool isSrgb,
++    uint32_t exchangeVkFormat,
++    uint32_t destPerFrame
+ ) {
+     const auto& vk{instance.m_impl->vk};
++    if (crossDevice && !vk.dmaBufEnabled) {
++        throw std::runtime_error("Cross-device context requested without DMA-BUF enabled on Instance");
++    }
+ 
+     Pipeline pipeline{
+         *vk.dld,
+@@ -147,10 +259,348 @@ Context::Context(
+     this->m_impl = std::make_unique<impl::Context>(impl::Context {
+         .instance = std::ref(*instance.m_impl),
+         .pipeline = std::move(pipeline),
+-        .syncSemaphore = { vkhelper::createSemaphore(*vk.dld, *vk.device, true, true), 0 },
++        .syncSemaphore = { vkhelper::createSemaphore(*vk.dld, *vk.device, true, !crossDevice), 0 },
+         .internalSemaphores = { vkhelper::createSemaphore(*vk.dld, *vk.device, true), 0 },
+-        .fence = { vkhelper::createFence(*vk.dld, *vk.device), false }
++        .fence = { vkhelper::createFence(*vk.dld, *vk.device), false },
++        .crossDevice = crossDevice
+     });
++
++    if (!crossDevice) {
++        return;
++    }
++
++    auto& ctx{*this->m_impl};
++    const uint32_t clampedDestPerFrame{std::clamp(destPerFrame, 1U, 4U)};
++    const vk::Extent2D extent{width, height};
++    const vk::Format exFmt{
++        exchangeVkFormat != 0
++            ? static_cast<vk::Format>(exchangeVkFormat)
++            : exchangeFormatFor(depth, isSrgb)
++    };
++    const vk::DeviceSize bpp{
++        exchangeVkFormat != 0 ? bppForVkFormat(exFmt) : exchangeBppFor(depth)
++    };
++    const vk::DeviceSize rowPitch{
++        ((static_cast<vk::DeviceSize>(width) * bpp) + 255ULL) & ~255ULL
++    };
++    const vk::ImageUsageFlags exUsage{
++        vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst
++    };
++
++    ctx.destPerFrame = clampedDestPerFrame;
++    ctx.exchangeVkFormat = static_cast<uint32_t>(exFmt);
++    ctx.transferPool = vkhelper::createCommandPool(*vk.dld, *vk.device, vk.qfi, true);
++
++    std::vector<vk::ImageMemoryBarrier2KHR> initBarriers;
++    initBarriers.reserve(impl::Context::kFrameSlots * (1U + clampedDestPerFrame));
++
++    for (size_t slot = 0; slot < impl::Context::kFrameSlots; slot++) {
++        auto srcImg{vkhelper::createDmaBufImage(
++            *vk.dld, *vk.device, extent, exFmt, exUsage, rowPitch, 0, true
++        )};
++        auto srcMem{vkhelper::allocateDmaBufMemory(
++            *vk.dld, *vk.device, vk.physdev, *srcImg, true, std::nullopt, 0, true
++        )};
++        vk.device->bindImageMemory(*srcImg, *srcMem, 0, *vk.dld);
++        ctx.sourceExchangeSize = std::max(
++            ctx.sourceExchangeSize,
++            vk.device->getImageMemoryRequirements(*srcImg, *vk.dld).size
++        );
++        ctx.sourceRowPitch = rowPitch;
++        initBarriers.push_back({
++            .srcStageMask = vk::PipelineStageFlagBits2::eTopOfPipe,
++            .srcAccessMask = vk::AccessFlagBits2::eNone,
++            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
++            .dstAccessMask = vk::AccessFlagBits2::eNone,
++            .oldLayout = vk::ImageLayout::eUndefined,
++            .newLayout = vk::ImageLayout::eGeneral,
++            .image = *srcImg,
++            .subresourceRange = {
++                .aspectMask = vk::ImageAspectFlagBits::eColor,
++                .levelCount = 1,
++                .layerCount = 1
++            }
++        });
++        ctx.sourceExchanges.at(slot) = { std::move(srcImg), std::move(srcMem) };
++        ctx.slotFences.at(slot) = { vkhelper::createFence(*vk.dld, *vk.device), false };
++        ctx.captureWaitSems.at(slot) = vkhelper::createSemaphore(*vk.dld, *vk.device, false, false);
++        ctx.iterUpdateCmdbufs.at(slot) = vkhelper::createCommandBuffer(
++            *vk.dld, *vk.device, *ctx.transferPool
++        );
++    }
++
++    const size_t totalDest{impl::Context::kFrameSlots * clampedDestPerFrame};
++    ctx.destExchanges.reserve(totalDest);
++    ctx.doneSems.reserve(totalDest);
++    ctx.copyOutCmdbufs.reserve(totalDest);
++
++    for (size_t idx = 0; idx < totalDest; idx++) {
++        auto dstImg{vkhelper::createDmaBufImage(
++            *vk.dld, *vk.device, extent, exFmt, exUsage, rowPitch, 0, true
++        )};
++        auto dstMem{vkhelper::allocateDmaBufMemory(
++            *vk.dld, *vk.device, vk.physdev, *dstImg, true, std::nullopt, 0, true
++        )};
++        vk.device->bindImageMemory(*dstImg, *dstMem, 0, *vk.dld);
++        ctx.destExchangeSize = std::max(
++            ctx.destExchangeSize,
++            vk.device->getImageMemoryRequirements(*dstImg, *vk.dld).size
++        );
++        ctx.destRowPitch = rowPitch;
++        initBarriers.push_back({
++            .srcStageMask = vk::PipelineStageFlagBits2::eTopOfPipe,
++            .srcAccessMask = vk::AccessFlagBits2::eNone,
++            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
++            .dstAccessMask = vk::AccessFlagBits2::eNone,
++            .oldLayout = vk::ImageLayout::eUndefined,
++            .newLayout = vk::ImageLayout::eGeneral,
++            .image = *dstImg,
++            .subresourceRange = {
++                .aspectMask = vk::ImageAspectFlagBits::eColor,
++                .levelCount = 1,
++                .layerCount = 1
++            }
++        });
++        ctx.destExchanges.emplace_back(std::move(dstImg), std::move(dstMem));
++        ctx.doneSems.push_back(vkhelper::createSyncFdSemaphore(*vk.dld, *vk.device));
++    }
++
++    // Transition all exchange images to VK_IMAGE_LAYOUT_GENERAL once at creation
++    {
++        const auto initCmd{vkhelper::createCommandBuffer(*vk.dld, *vk.device, *ctx.transferPool)};
++        initCmd->begin({ .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit }, *vk.dld);
++        initCmd->pipelineBarrier2KHR({
++            .imageMemoryBarrierCount = static_cast<uint32_t>(initBarriers.size()),
++            .pImageMemoryBarriers = initBarriers.data()
++        }, *vk.dld);
++        initCmd->end(*vk.dld);
++
++        const auto initFence{vkhelper::createFence(*vk.dld, *vk.device)};
++        vk.queue.submit({{ .commandBufferCount = 1, .pCommandBuffers = &*initCmd }}, *initFence, *vk.dld);
++        if (vk.device->waitForFences(*initFence, vk::True, 5'000'000'000ULL, *vk.dld) != vk::Result::eSuccess) {
++            throw std::runtime_error("Timed out transitioning cross-device DMA-BUF exchange images");
++        }
++    }
++
++    const auto& extInput{ctx.pipeline.getExternalInputs().front()};
++    const auto& extOutput{ctx.pipeline.getExternalOutputs().front()};
++    const bool copyInNeedsBlit{exFmt != extInput.format};
++    const bool copyOutNeedsBlit{exFmt != extOutput.format};
++
++    // Pre-record copy-in command buffers (sourceExchanges[slot] -> externalInputs[0] layer slot)
++    for (uint32_t slot = 0; slot < impl::Context::kFrameSlots; slot++) {
++        auto cmd{vkhelper::createCommandBuffer(*vk.dld, *vk.device, *ctx.transferPool)};
++        cmd->begin({ .flags = vk::CommandBufferUsageFlagBits::eSimultaneousUse }, *vk.dld);
++        const std::array<vk::ImageMemoryBarrier2KHR, 2> preBarriers{{
++            {
++                .srcStageMask = vk::PipelineStageFlagBits2::eTopOfPipe,
++                .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
++                .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
++                .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
++                .oldLayout = vk::ImageLayout::eGeneral,
++                .newLayout = vk::ImageLayout::eGeneral,
++                .image = *ctx.sourceExchanges.at(slot).first,
++                .subresourceRange = {
++                    .aspectMask = vk::ImageAspectFlagBits::eColor,
++                    .levelCount = 1,
++                    .layerCount = 1
++                }
++            },
++            {
++                .srcStageMask = vk::PipelineStageFlagBits2::eTopOfPipe,
++                .srcAccessMask = vk::AccessFlagBits2::eNone,
++                .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
++                .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
++                .oldLayout = vk::ImageLayout::eGeneral,
++                .newLayout = vk::ImageLayout::eGeneral,
++                .image = extInput.image,
++                .subresourceRange = {
++                    .aspectMask = vk::ImageAspectFlagBits::eColor,
++                    .levelCount = 1,
++                    .baseArrayLayer = slot,
++                    .layerCount = 1
++                }
++            }
++        }};
++        cmd->pipelineBarrier2KHR({
++            .imageMemoryBarrierCount = static_cast<uint32_t>(preBarriers.size()),
++            .pImageMemoryBarriers = preBarriers.data()
++        }, *vk.dld);
++
++        if (copyInNeedsBlit) {
++            vkhelper::blitImage(
++                *vk.dld,
++                *cmd,
++                *ctx.sourceExchanges.at(slot).first, 0,
++                extInput.image, slot,
++                extent
++            );
++        } else {
++            vkhelper::copyImage(
++                *vk.dld,
++                *cmd,
++                *ctx.sourceExchanges.at(slot).first, 0,
++                extInput.image, slot,
++                extent
++            );
++        }
++
++        const vk::ImageMemoryBarrier2KHR postBarrier{
++            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
++            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
++            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
++            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
++            .oldLayout = vk::ImageLayout::eGeneral,
++            .newLayout = vk::ImageLayout::eGeneral,
++            .image = extInput.image,
++            .subresourceRange = {
++                .aspectMask = vk::ImageAspectFlagBits::eColor,
++                .levelCount = 1,
++                .baseArrayLayer = slot,
++                .layerCount = 1
++            }
++        };
++        cmd->pipelineBarrier2KHR({
++            .imageMemoryBarrierCount = 1,
++            .pImageMemoryBarriers = &postBarrier
++        }, *vk.dld);
++        cmd->end(*vk.dld);
++        ctx.copyInCmdbufs.at(slot) = std::move(cmd);
++    }
++
++    // Pre-record copy-out command buffers (externalOutputs[0] -> destExchanges[idx])
++    for (size_t idx = 0; idx < totalDest; idx++) {
++        auto cmd{vkhelper::createCommandBuffer(*vk.dld, *vk.device, *ctx.transferPool)};
++        cmd->begin({ .flags = vk::CommandBufferUsageFlagBits::eSimultaneousUse }, *vk.dld);
++        const std::array<vk::ImageMemoryBarrier2KHR, 2> preBarriers{{
++            {
++                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
++                .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
++                .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
++                .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
++                .oldLayout = vk::ImageLayout::eGeneral,
++                .newLayout = vk::ImageLayout::eGeneral,
++                .image = extOutput.image,
++                .subresourceRange = {
++                    .aspectMask = vk::ImageAspectFlagBits::eColor,
++                    .levelCount = 1,
++                    .layerCount = 1
++                }
++            },
++            {
++                .srcStageMask = vk::PipelineStageFlagBits2::eTopOfPipe,
++                .srcAccessMask = vk::AccessFlagBits2::eNone,
++                .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
++                .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
++                .oldLayout = vk::ImageLayout::eGeneral,
++                .newLayout = vk::ImageLayout::eGeneral,
++                .image = *ctx.destExchanges.at(idx).first,
++                .subresourceRange = {
++                    .aspectMask = vk::ImageAspectFlagBits::eColor,
++                    .levelCount = 1,
++                    .layerCount = 1
++                }
++            }
++        }};
++        cmd->pipelineBarrier2KHR({
++            .imageMemoryBarrierCount = static_cast<uint32_t>(preBarriers.size()),
++            .pImageMemoryBarriers = preBarriers.data()
++        }, *vk.dld);
++
++        if (copyOutNeedsBlit) {
++            vkhelper::blitImage(
++                *vk.dld,
++                *cmd,
++                extOutput.image, 0,
++                *ctx.destExchanges.at(idx).first, 0,
++                extent
++            );
++        } else {
++            vkhelper::copyImage(
++                *vk.dld,
++                *cmd,
++                extOutput.image, 0,
++                *ctx.destExchanges.at(idx).first, 0,
++                extent
++            );
++        }
++
++        const std::array<vk::ImageMemoryBarrier2KHR, 2> postBarriers{{
++            {
++                .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
++                .srcAccessMask = vk::AccessFlagBits2::eTransferRead,
++                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
++                .dstAccessMask = vk::AccessFlagBits2::eShaderWrite,
++                .oldLayout = vk::ImageLayout::eGeneral,
++                .newLayout = vk::ImageLayout::eGeneral,
++                .image = extOutput.image,
++                .subresourceRange = {
++                    .aspectMask = vk::ImageAspectFlagBits::eColor,
++                    .levelCount = 1,
++                    .layerCount = 1
++                }
++            },
++            {
++                .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
++                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
++                .dstStageMask = vk::PipelineStageFlagBits2::eBottomOfPipe,
++                .dstAccessMask = vk::AccessFlagBits2::eMemoryRead,
++                .oldLayout = vk::ImageLayout::eGeneral,
++                .newLayout = vk::ImageLayout::eGeneral,
++                .image = *ctx.destExchanges.at(idx).first,
++                .subresourceRange = {
++                    .aspectMask = vk::ImageAspectFlagBits::eColor,
++                    .levelCount = 1,
++                    .layerCount = 1
++                }
++            }
++        }};
++        cmd->pipelineBarrier2KHR({
++            .imageMemoryBarrierCount = static_cast<uint32_t>(postBarriers.size()),
++            .pImageMemoryBarriers = postBarriers.data()
++        }, *vk.dld);
++        cmd->end(*vk.dld);
++        ctx.copyOutCmdbufs.push_back(std::move(cmd));
++    }
++}
++
++CrossDeviceExport Context::exportCrossDevice() const {
++    const auto& ctx{*this->m_impl};
++    const auto& vk{ctx.instance.get().vk};
++    if (!ctx.crossDevice) {
++        throw std::runtime_error("exportCrossDevice() called on non-cross-device Context");
++    }
++
++    std::vector<ScopedFd> srcGuards;
++    srcGuards.reserve(ctx.sourceExchanges.size());
++    for (const auto& entry : ctx.sourceExchanges) {
++        srcGuards.emplace_back(vkhelper::exportDmaBufFd(*vk.dld, *vk.device, *entry.second));
++    }
++
++    std::vector<ScopedFd> dstGuards;
++    dstGuards.reserve(ctx.destExchanges.size());
++    for (const auto& entry : ctx.destExchanges) {
++        dstGuards.emplace_back(vkhelper::exportDmaBufFd(*vk.dld, *vk.device, *entry.second));
++    }
++
++    CrossDeviceExport out{
++        .sourceSize = ctx.sourceExchangeSize,
++        .sourceRowPitch = ctx.sourceRowPitch,
++        .destinationSize = ctx.destExchangeSize,
++        .destinationRowPitch = ctx.destRowPitch,
++        .drmModifier = ctx.drmModifier,
++        .destPerFrame = ctx.destPerFrame,
++        .exchangeFormat = ctx.exchangeVkFormat
++    };
++    out.sourceFds.reserve(srcGuards.size());
++    for (auto& g : srcGuards) {
++        out.sourceFds.push_back(g.release());
++    }
++    out.destinationFds.reserve(dstGuards.size());
++    for (auto& g : dstGuards) {
++        out.destinationFds.push_back(g.release());
++    }
++    return out;
+ }
+ 
+ FileDescriptors Context::exportFds() const {
+@@ -233,6 +683,118 @@ void Context::dispatch(uint32_t total, bool unsignaled) {
+     ctx.index = 0;
+ }
+ 
++void Context::dispatchCrossDevice(uint32_t total, uint32_t slot, int captureFd) {
++    ScopedFd captureFdGuard(captureFd);
++    auto& ctx{*this->m_impl};
++    const auto& vk{ctx.instance.get().vk};
++
++    if (!ctx.crossDevice) {
++        throw std::runtime_error("dispatchCrossDevice() called on non-cross-device Context");
++    }
++
++    const uint32_t clampedSlot{slot % impl::Context::kFrameSlots};
++    auto& slotFence{ctx.slotFences.at(clampedSlot)};
++    if (slotFence.second) {
++        const auto result{vk.device->waitForFences(*slotFence.first, true, UINT64_MAX, *vk.dld)};
++        if (result != vk::Result::eSuccess)
++            throw std::runtime_error("Unable to wait for completion of previous cross-device slot");
++        vk.device->resetFences(*slotFence.first, *vk.dld);
++        slotFence.second = false;
++    }
++
++    uint32_t nextIter{0};
++    if (ctx.firstIteration) {
++        ctx.firstIteration = false;
++        nextIter = 0;
++    } else {
++        nextIter = ctx.iteration + 1;
++    }
++
++    // Record GPU-side UBO iteration update so Frame N+1 does not race Frame N's main pass.
++    auto& iterCmd{ctx.iterUpdateCmdbufs.at(clampedSlot)};
++    iterCmd->reset({}, *vk.dld);
++    iterCmd->begin({ .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit }, *vk.dld);
++    const vk::Buffer ubo{ctx.pipeline.getUniformBuffer()};
++    const vk::BufferMemoryBarrier2KHR preUboBarrier{
++        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
++        .srcAccessMask = vk::AccessFlagBits2::eUniformRead,
++        .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
++        .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
++        .buffer = ubo,
++        .offset = 4,
++        .size = 4
++    };
++    iterCmd->pipelineBarrier2KHR({
++        .bufferMemoryBarrierCount = 1,
++        .pBufferMemoryBarriers = &preUboBarrier
++    }, *vk.dld);
++    iterCmd->updateBuffer(ubo, 4, 4, static_cast<const void*>(&nextIter), *vk.dld);
++    const vk::BufferMemoryBarrier2KHR postUboBarrier{
++        .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
++        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
++        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
++        .dstAccessMask = vk::AccessFlagBits2::eUniformRead,
++        .buffer = ubo,
++        .offset = 4,
++        .size = 4
++    };
++    iterCmd->pipelineBarrier2KHR({
++        .bufferMemoryBarrierCount = 1,
++        .pBufferMemoryBarriers = &postUboBarrier
++    }, *vk.dld);
++    iterCmd->end(*vk.dld);
++
++    auto& internal{ctx.internalSemaphores};
++    std::vector<vk::Semaphore> waits;
++    std::vector<uint64_t> waitVals;
++    std::vector<vk::PipelineStageFlags> waitStages;
++
++    if (captureFdGuard.fd >= 0) {
++        auto& capSem{ctx.captureWaitSems.at(clampedSlot)};
++        vkhelper::importSyncFd(*vk.dld, *vk.device, *capSem, captureFdGuard.release());
++        waits.push_back(*capSem);
++        waitVals.push_back(0);
++        waitStages.push_back(vk::PipelineStageFlagBits::eTransfer);
++    }
++    if (internal.second > 0) {
++        waits.push_back(*internal.first);
++        waitVals.push_back(internal.second);
++        waitStages.push_back(vk::PipelineStageFlagBits::eTopOfPipe);
++    }
++
++    internal.second++;
++    const std::array<vk::CommandBuffer, 3> cmdbufs{{
++        *ctx.copyInCmdbufs.at(clampedSlot),
++        *iterCmd,
++        *ctx.pipeline.getCmdbufs().at(0)
++    }};
++
++    const vk::TimelineSemaphoreSubmitInfo timelineInfo{
++        .waitSemaphoreValueCount = static_cast<uint32_t>(waitVals.size()),
++        .pWaitSemaphoreValues = waitVals.data(),
++        .signalSemaphoreValueCount = 1,
++        .pSignalSemaphoreValues = &internal.second
++    };
++    vk.queue.submit(
++        {{
++            .pNext = &timelineInfo,
++            .waitSemaphoreCount = static_cast<uint32_t>(waits.size()),
++            .pWaitSemaphores = waits.data(),
++            .pWaitDstStageMask = waitStages.data(),
++            .commandBufferCount = static_cast<uint32_t>(cmdbufs.size()),
++            .pCommandBuffers = cmdbufs.data(),
++            .signalSemaphoreCount = 1,
++            .pSignalSemaphores = &*internal.first
++        }},
++        nullptr,
++        *vk.dld
++    );
++
++    ctx.iteration = nextIter;
++    ctx.total = total;
++    ctx.index = 0;
++}
++
+ void Context::acquire(bool unsignaled) {
+     auto& ctx{*this->m_impl};
+     const auto& vk{ctx.instance.get().vk};
+@@ -321,16 +883,117 @@ void Context::acquire(bool unsignaled) {
+     ctx.index++;
+ }
+ 
+-void Context::idle() {
+-    if (!this->m_impl->fence.second)
+-        return;
++int Context::acquireCrossDevice(uint32_t slot, uint32_t passIdx, int releaseFd) {
++    ScopedFd releaseFdGuard(releaseFd);
++    auto& ctx{*this->m_impl};
++    const auto& vk{ctx.instance.get().vk};
++
++    if (!ctx.crossDevice) {
++        throw std::runtime_error("acquireCrossDevice() called on non-cross-device Context");
++    }
++    if (ctx.total == 0 || ctx.index >= ctx.total) {
++        throw std::runtime_error("No more frames to acquire");
++    }
++
++    const uint32_t clampedSlot{slot % impl::Context::kFrameSlots};
++    const uint32_t destIdx{clampedSlot * ctx.destPerFrame + (passIdx % ctx.destPerFrame)};
++
++    const auto& transCmdbuf{ctx.pipeline.buildTransCmdbuf(
++        *vk.dld, *vk.device,
++        ctx.iteration,
++        ctx.index, ctx.total
++    )};
++
++    auto& internal{ctx.internalSemaphores};
++    const uint64_t waitInternalVal{internal.second};
++    internal.second++;
++    const uint64_t sigMainVal{internal.second};
++
++    std::vector<vk::Semaphore> waits{ *internal.first };
++    std::vector<uint64_t> waitVals{ waitInternalVal };
++    std::vector<vk::PipelineStageFlags> waitStages{ vk::PipelineStageFlagBits::eTopOfPipe };
++
++    if (releaseFdGuard.fd >= 0) {
++        while (ctx.releaseWaitSems.size() <= ctx.index) {
++            ctx.releaseWaitSems.push_back(
++                vkhelper::createSemaphore(*vk.dld, *vk.device, false, false)
++            );
++        }
++        auto& relSem = *ctx.releaseWaitSems.at(ctx.index);
++        vkhelper::importSyncFd(*vk.dld, *vk.device, relSem, releaseFdGuard.release());
++        waits.push_back(relSem);
++        waitVals.push_back(0);
++        waitStages.push_back(vk::PipelineStageFlagBits::eTopOfPipe);
++    }
++
++    auto& doneSem{*ctx.doneSems.at(destIdx)};
++    const std::array<vk::Semaphore, 2> signals{{ *internal.first, doneSem }};
++    const std::array<uint64_t, 2> sigVals{{ sigMainVal, 0 }};
++
++    const std::array<vk::CommandBuffer, 3> cmdbufs{{
++        transCmdbuf,
++        *ctx.pipeline.getCmdbufs().at(1),
++        *ctx.copyOutCmdbufs.at(destIdx)
++    }};
++    const vk::TimelineSemaphoreSubmitInfo timelineInfo{
++        .waitSemaphoreValueCount = static_cast<uint32_t>(waitVals.size()),
++        .pWaitSemaphoreValues = waitVals.data(),
++        .signalSemaphoreValueCount = static_cast<uint32_t>(sigVals.size()),
++        .pSignalSemaphoreValues = sigVals.data()
++    };
++    const bool isLast{ctx.index == (ctx.total - 1)};
++    vk.queue.submit(
++        {{
++            .pNext = &timelineInfo,
++            .waitSemaphoreCount = static_cast<uint32_t>(waits.size()),
++            .pWaitSemaphores = waits.data(),
++            .pWaitDstStageMask = waitStages.data(),
++            .commandBufferCount = static_cast<uint32_t>(cmdbufs.size()),
++            .pCommandBuffers = cmdbufs.data(),
++            .signalSemaphoreCount = static_cast<uint32_t>(signals.size()),
++            .pSignalSemaphores = signals.data()
++        }},
++        isLast ? *ctx.slotFences.at(clampedSlot).first : nullptr,
++        *vk.dld
++    );
+ 
++    if (isLast) {
++        ctx.slotFences.at(clampedSlot).second = true;
++    }
++
++    const int doneFd{vkhelper::exportSyncFd(*vk.dld, *vk.device, doneSem)};
++    ctx.index++;
++
++    return doneFd;
++}
++
++void Context::idle() {
+     auto& ctx{*this->m_impl};
+     const auto& vk{this->m_impl->instance.get().vk};
+ 
+-    const auto result{vk.device->waitForFences(*ctx.fence.first, true, UINT64_MAX, *vk.dld)};
+-    if (result != vk::Result::eSuccess)
+-        throw std::runtime_error("Unable to wait for completion of current iteration");
++    if (ctx.crossDevice) {
++        for (auto& slotFence : ctx.slotFences) {
++            if (!slotFence.second)
++                continue;
++            const auto result{vk.device->waitForFences(*slotFence.first, true, UINT64_MAX, *vk.dld)};
++            if (result != vk::Result::eSuccess)
++                throw std::runtime_error("Unable to wait for completion of cross-device slot");
++            vk.device->resetFences(*slotFence.first, *vk.dld);
++            slotFence.second = false;
++        }
++        if (ctx.total > 0 && ctx.index < ctx.total) {
++            vk.queue.waitIdle(*vk.dld);
++        }
++        return;
++    }
++
++    if (ctx.fence.second) {
++        const auto result{vk.device->waitForFences(*ctx.fence.first, true, UINT64_MAX, *vk.dld)};
++        if (result != vk::Result::eSuccess)
++            throw std::runtime_error("Unable to wait for completion of current iteration");
++    } else if (ctx.total > 0 && ctx.index < ctx.total) {
++        vk.queue.waitIdle(*vk.dld);
++    }
+ }
+ 
+ Context::~Context() {
+diff --git a/lsfg-vk-pipeline/src/lsfgvk.hpp b/lsfg-vk-pipeline/src/lsfgvk.hpp
+index 0905137..4fe83bd 100644
+--- a/lsfg-vk-pipeline/src/lsfgvk.hpp
++++ b/lsfg-vk-pipeline/src/lsfgvk.hpp
+@@ -7,11 +7,15 @@
+ 
+ #include "pipeline.hpp"
+ #include "library.hpp"
++#include "lsfg-vk-helper/vkhelper.hpp"
+ 
++#include <array>
+ #include <cstdint>
+ #include <functional>
+ #include <memory>
++#include <optional>
+ #include <utility>
++#include <vector>
+ #include <vk>
+ 
+ namespace lsfgvk::impl {
+@@ -37,6 +41,10 @@ namespace lsfgvk::impl {
+             bool fp16;
+             /// Whether this instance should be leaked
+             bool leakInstance;
++            /// Whether DMA-BUF external memory extensions are enabled
++            bool dmaBufEnabled{false};
++            /// Selected device identity
++            vkhelper::DeviceIdentity identity;
+         } vk;
+         /// Shader library
+         lsfgvk::ShaderLibrary shaderLibrary;
+@@ -64,6 +72,38 @@ namespace lsfgvk::impl {
+         uint32_t total{0};
+         /// Current dispatch image index
+         uint32_t index{0};
++        static constexpr uint32_t kFrameSlots{2};
++        /// Whether this context uses cross-device DMA-BUF exchange
++        bool crossDevice{false};
++        /// Number of destination exchange images allocated per frame slot
++        uint32_t destPerFrame{1};
++        /// Vulkan format used for cross-device exchange images
++        uint32_t exchangeVkFormat{0};
++        /// Transfer command pool for cross-device copy commands
++        vk::UniqueCommandPool transferPool;
++        /// Pre-recorded copy-in command buffers (indexed by slot % kFrameSlots)
++        std::array<vk::UniqueCommandBuffer, kFrameSlots> copyInCmdbufs;
++        /// GPU-timeline iteration update command buffers (indexed by slot % kFrameSlots)
++        std::array<vk::UniqueCommandBuffer, kFrameSlots> iterUpdateCmdbufs;
++        /// Pre-recorded copy-out command buffers (indexed by slot * destPerFrame + pass)
++        std::vector<vk::UniqueCommandBuffer> copyOutCmdbufs;
++        /// Linear DMA-BUF source exchange images (FG GPU reads)
++        std::array<std::pair<vk::UniqueImage, vk::UniqueDeviceMemory>, kFrameSlots> sourceExchanges;
++        vk::DeviceSize sourceExchangeSize{0};
++        vk::DeviceSize sourceRowPitch{0};
++        /// Linear DMA-BUF destination exchange images (FG GPU writes)
++        std::vector<std::pair<vk::UniqueImage, vk::UniqueDeviceMemory>> destExchanges;
++        vk::DeviceSize destExchangeSize{0};
++        vk::DeviceSize destRowPitch{0};
++        uint64_t drmModifier{0};
++        /// Per-slot completion fences on the FG queue
++        std::array<std::pair<vk::UniqueFence, bool>, kFrameSlots> slotFences;
++        /// Per-slot binary semaphores importing game capture SYNC_FD
++        std::array<vk::UniqueSemaphore, kFrameSlots> captureWaitSems;
++        /// Per-pass binary semaphores importing game release SYNC_FDs
++        std::vector<vk::UniqueSemaphore> releaseWaitSems;
++        /// Pre-allocated SYNC_FD exportable semaphores (indexed by slot * destPerFrame + pass)
++        std::vector<vk::UniqueSemaphore> doneSems;
+     };
+ 
+     /// Stream-like interface for logging
+diff --git a/lsfg-vk-pipeline/src/pipeline.cpp b/lsfg-vk-pipeline/src/pipeline.cpp
+index f8378ef..78583fc 100644
+--- a/lsfg-vk-pipeline/src/pipeline.cpp
++++ b/lsfg-vk-pipeline/src/pipeline.cpp
+@@ -840,10 +840,9 @@ vk::CommandBuffer Pipeline::buildTransCmdbuf(
+     uint32_t index,
+     uint32_t total
+ ) {
+-    const bool persist{total > 8};
+-    const uint64_t key{persist ? ((static_cast<uint64_t>(index) << 32) | total) : index};
++    const uint64_t key{(static_cast<uint64_t>(total) << 32) | index};
+ 
+-    if (persist && this->m_transCmdbufs.contains(key))
++    if (this->m_transCmdbufs.contains(key))
+         return *this->m_transCmdbufs.at(key);
+ 
+     auto& cmdbuf{this->m_transCmdbufs[key]};
+@@ -854,8 +853,7 @@ vk::CommandBuffer Pipeline::buildTransCmdbuf(
+     );
+ 
+     cmdbuf->begin({
+-        .flags = persist ? vk::CommandBufferUsageFlagBits::eSimultaneousUse :
+-            vk::CommandBufferUsageFlagBits::eOneTimeSubmit
++        .flags = vk::CommandBufferUsageFlagBits::eSimultaneousUse
+     }, dld);
+ 
+     vk::BufferMemoryBarrier2KHR barrier{
+diff --git a/lsfg-vk-pipeline/src/pipeline.hpp b/lsfg-vk-pipeline/src/pipeline.hpp
+index 1bb705d..5fc04c2 100644
+--- a/lsfg-vk-pipeline/src/pipeline.hpp
++++ b/lsfg-vk-pipeline/src/pipeline.hpp
+@@ -99,6 +99,11 @@ namespace lsfgvk {
+             return *this->m_descriptorSet.mappedBuffer.get();
+         }
+ 
++        /// Get the underlying uniform buffer handle
++        [[nodiscard]] vk::Buffer getUniformBuffer() const noexcept {
++            return *this->m_descriptorSet.buffer.first;
++        }
++
+         /// Get all command buffers
+         [[nodiscard]] auto& getCmdbufs() const {
+             return this->m_cmdbufs;

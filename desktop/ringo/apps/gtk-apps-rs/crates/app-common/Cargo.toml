@@ -1,0 +1,16 @@
+[package]
+name = "app-common"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+adw.workspace = true
+gio.workspace = true
+glib.workspace = true
+gtk.workspace = true
+libc.workspace = true
+pango.workspace = true
+
+[build-dependencies]
+pkg-config = "0.3"

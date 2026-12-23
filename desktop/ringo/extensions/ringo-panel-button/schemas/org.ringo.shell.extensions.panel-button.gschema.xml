@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  nixos-panel-button の設定。ロゴのメニュー ( メニュー相当) から開く
+  「強制終了」のショートカットだけを持つ。
+
+  macOS の Option + Command + Esc。この構成ではデスクトップ操作の Command を
+  Super に割り当てているので Super + Alt + Esc にする。割り当て前に
+  gsettings list-recursively で未使用を確認済み。
+-->
+<schemalist>
+  <schema id="org.ringo.shell.extensions.panel-button"
+          path="/org/ringo/shell/extensions/panel-button/">
+    <key name="force-quit" type="as">
+      <default><![CDATA[['<Super><Alt>Escape']]]></default>
+      <summary>アプリケーションの強制終了を開く</summary>
+    </key>
+  </schema>
+</schemalist>

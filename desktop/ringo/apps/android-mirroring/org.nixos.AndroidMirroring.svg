@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Android ミラーリングのアイコン。
+       角丸の地に、大きな端末の輪郭と、その中に映った小さな端末。
+       端末は Pixel 風のパンチホールで、iPhone の意匠 (ノッチ・Dynamic Island) は使わない。
+       地の色は Android の緑からシステムの青 (#0a84ff) へのグラデーション。 -->
+  <defs>
+    <linearGradient id="base" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0" stop-color="#3ad68a"/>
+      <stop offset="0.55" stop-color="#1a9fd8"/>
+      <stop offset="1" stop-color="#0a6cff"/>
+    </linearGradient>
+    <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.34"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="inner" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e3f1ff"/>
+    </linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="2.2"/>
+      <feOffset dy="2" result="blur"/>
+      <feComponentTransfer><feFuncA type="linear" slope="0.28"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <!-- 地 -->
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#base)"/>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#gloss)"/>
+  <rect x="8.5" y="8.5" width="111" height="111" rx="25.5" fill="none"
+        stroke="#ffffff" stroke-opacity="0.22"/>
+
+  <!-- 大きな端末 (輪郭) -->
+  <g filter="url(#shadow)">
+    <rect x="37" y="18" width="54" height="92" rx="13"
+          fill="#ffffff" fill-opacity="0.13" stroke="#ffffff" stroke-width="5"/>
+    <circle cx="64" cy="27.5" r="2.6" fill="#ffffff"/>
+  </g>
+
+  <!-- 映った小さな端末 -->
+  <g filter="url(#shadow)">
+    <rect x="50.5" y="42" width="27" height="46" rx="7.5" fill="url(#inner)"/>
+    <circle cx="64" cy="47.5" r="1.5" fill="#1a9fd8"/>
+    <rect x="57" y="81.5" width="14" height="2" rx="1" fill="#1a9fd8" fill-opacity="0.45"/>
+  </g>
+</svg>

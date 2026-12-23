@@ -1,0 +1,273 @@
+diff --git a/daemon/gamemode-context.c b/daemon/gamemode-context.c
+index 1e8ed9d..3b9e281 100644
+--- a/daemon/gamemode-context.c
++++ b/daemon/gamemode-context.c
+@@ -482,38 +482,36 @@ static void game_mode_context_leave(GameModeContext *self)
+ 	game_mode_execute_scripts(scripts, (int)timeout);
+ }
+ 
+-/**
+- * Automatically expire all dead processes
+- *
+- * This has to take special care to ensure thread safety and ensuring that our
+- * pointer is never cached incorrectly.
+- */
+-static void game_mode_context_auto_expire(GameModeContext *self)
++/* Caller holds the write lock and emits the removal signal after unlocking. */
++static GameModeClient *game_mode_unlink_client(GameModeContext *self, GameModeClient **link)
+ {
+-	bool removing = true;
++	GameModeClient *client = *link;
++	*link = client->next;
++	client->next = NULL;
++	if (atomic_fetch_sub_explicit(&self->refcount, 1, memory_order_seq_cst) == 1)
++		game_mode_context_leave(self);
++	return client;
++}
+ 
+-	while (removing) {
+-		pthread_rwlock_rdlock(&self->rwlock);
+-		removing = false;
+-
+-		/* Each time we hit an expired game, start the loop back */
+-		for (GameModeClient *client = self->client; client; client = client->next) {
+-			if (kill(client->pid, 0) != 0) {
+-				LOG_MSG("Removing expired game [%i]...\n", client->pid);
+-				pthread_rwlock_unlock(&self->rwlock);
+-				game_mode_context_unregister(self, client->pid, client->pid);
+-				removing = true;
++static void game_mode_context_auto_expire(GameModeContext *self)
++{
++	for (;;) {
++		pid_t expired = 0;
++		pthread_rwlock_wrlock(&self->rwlock);
++		for (GameModeClient **link = &self->client; *link; link = &(*link)->next) {
++			pid_t pid = (*link)->pid;
++			if (kill(pid, 0) == -1 && errno == ESRCH) {
++				expired = pid;
++				LOG_MSG("Removing expired game [%i]...\n", pid);
++				/* Its threads are gone. Only the global optimisations need cleanup. */
++				game_mode_client_unref(game_mode_unlink_client(self, link));
+ 				break;
+ 			}
+ 		}
+-
+-		if (!removing) {
+-			pthread_rwlock_unlock(&self->rwlock);
++		pthread_rwlock_unlock(&self->rwlock);
++		if (!expired)
+ 			break;
+-		}
+-
+-		if (game_mode_context_num_clients(self) == 0)
+-			LOG_MSG("Properly cleaned up all expired games.\n");
++		game_mode_client_unregistered(expired);
+ 	}
+ }
+ 
+@@ -723,9 +721,7 @@ static int game_mode_remove_client_optimisations(GameModeContext *self, pid_t cl
+ 
+ int game_mode_context_unregister(GameModeContext *self, pid_t client, pid_t requester)
+ {
+-	GameModeClient *cl = NULL;
+-	GameModeClient *prev = NULL;
+-	bool found = false;
++	GameModeClient **link;
+ 
+ 	/* Check our requester config first */
+ 	if (requester != client) {
+@@ -755,26 +751,11 @@ int game_mode_context_unregister(GameModeContext *self, pid_t client, pid_t requ
+ 	/* Requires locking. */
+ 	pthread_rwlock_wrlock(&self->rwlock);
+ 
+-	for (prev = cl = self->client; cl; cl = cl->next) {
+-		if (cl->pid != client) {
+-			prev = cl;
+-			continue;
+-		}
+-
+-		LOG_MSG("Removing game: %d [%s]\n", client, cl->executable);
+-
+-		/* Found it */
+-		found = true;
+-		prev->next = cl->next;
+-		if (cl == self->client) {
+-			self->client = cl->next;
+-		}
+-		cl->next = NULL;
+-		game_mode_client_unref(cl);
+-		break;
++	for (link = &self->client; *link; link = &(*link)->next) {
++		if ((*link)->pid == client)
++			break;
+ 	}
+-
+-	if (!found) {
++	if (!*link) {
+ 		LOG_HINTED(
+ 		    ERROR,
+ 		    "Removal requested for unknown process [%d].\n",
+@@ -787,12 +768,10 @@ int game_mode_context_unregister(GameModeContext *self, pid_t client, pid_t requ
+ 		return -1;
+ 	}
+ 
+-	/* When we hit bottom then end the game mode */
+-	if (atomic_fetch_sub_explicit(&self->refcount, 1, memory_order_seq_cst) == 1) {
+-		game_mode_context_leave(self);
+-	}
+-
++	LOG_MSG("Removing game: %d [%s]\n", client, (*link)->executable);
++	GameModeClient *removed = game_mode_unlink_client(self, link);
+ 	game_mode_remove_client_optimisations(self, client);
++	game_mode_client_unref(removed);
+ 
+ 	/* Unlock now we're done applying optimisations */
+ 	pthread_rwlock_unlock(&self->rwlock);
+diff --git a/daemon/gamemode-wine.c b/daemon/gamemode-wine.c
+index 056b50a..16f72f1 100644
+--- a/daemon/gamemode-wine.c
++++ b/daemon/gamemode-wine.c
+@@ -157,31 +157,41 @@ char *game_mode_resolve_wine_preloader(const char *exe, const pid_t pid)
+ 
+ 	/* Open the command line */
+ 	int fd = openat(proc_fd, "cmdline", O_RDONLY | O_CLOEXEC);
+-	if (fd != -1) {
+-		FILE *stream = fdopen(fd, "r");
+-		if (stream) {
+-			char *argv = NULL;
+-			size_t args = 0;
+-			int argc = 0;
+-			while (!wine_exe && (argc++ < 2) && (getdelim(&argv, &args, 0, stream) != -1)) {
+-				/* If we see the wine loader here, we have to use the next argument */
+-				if (strtail(argv, "/wine") || strtail(argv, "/wine64"))
+-					continue;
+-				free(wine_exe); // just in case
+-				/* Check presence of the drive letter, we assume that below */
+-				wine_exe = args > 2 && argv[1] == ':' ? strndup(argv, args) : NULL;
+-			}
+-			free(argv);
+-			fclose(stream);
+-		} else
+-			close(fd);
++	if (fd == -1)
++		goto fail_cmdline;
++
++	FILE *stream = fdopen(fd, "r");
++	if (!stream) {
++		int err = errno;
++		close(fd);
++		errno = err;
++		goto fail_cmdline;
+ 	}
+ 
+-	/* Did we get wine exe from cmdline? */
+-	if (wine_exe)
+-		LOG_MSG("Detected wine exe for client %d [%s].\n", pid, wine_exe);
+-	else
++	char *arg = NULL;
++	size_t capacity = 0;
++	for (int i = 0; i < 2 && !wine_exe; i++) {
++		ssize_t length = getdelim(&arg, &capacity, 0, stream);
++		if (length < 0)
++			break;
++		if (length > 2 && arg[1] == ':') {
++			wine_exe = arg;
++			arg = NULL;
++		}
++	}
++	free(arg);
++	int read_error = ferror(stream) ? errno : 0;
++	fclose(stream);
++	if (read_error) {
++		errno = read_error;
+ 		goto fail_cmdline;
++	}
++
++	if (!wine_exe) {
++		LOG_MSG("Wine client %d has no Windows executable in its command line yet.\n", pid);
++		goto error_cleanup;
++	}
++	LOG_MSG("Detected wine exe for client %d [%s].\n", pid, wine_exe);
+ 
+ 	/* Open the process environment and find the WINEPREFIX */
+ 	errno = 0;
+@@ -234,7 +244,7 @@ fail:
+ 	goto error_cleanup;
+ 
+ fail_cmdline:
+-	LOG_ERROR("Wine loader has no accepted cmdline for client %d yet, deferring.\n", pid);
++	LOG_ERROR("Failed to read Wine command line for client %d: %s\n", pid, strerror(errno));
+ 	goto error_cleanup;
+ 
+ fail_env:
+diff --git a/lib/client_loader.c b/lib/client_loader.c
+index 08c86d0..04a9207 100644
+--- a/lib/client_loader.c
++++ b/lib/client_loader.c
+@@ -29,7 +29,40 @@ POSSIBILITY OF SUCH DAMAGE.
+ 
+  */
+ 
+-// Simply include the header with GAMEMODE_AUTO set
+-// This will ensure it calls the functions when it's loaded
++#define _POSIX_C_SOURCE 200809L
++#define GAMEMODE_PRELOAD
+ #define GAMEMODE_AUTO
+ #include "gamemode_client.h"
++
++#include <stdlib.h>
++#include <unistd.h>
++
++/* A fork-only child inherits the destructor but owns no registration. An exec
++ * of the registered process, on the other hand, inherits the same registration
++ * across the new preload constructor. Keep this logic out of the explicit API. */
++static pid_t auto_owner;
++
++__attribute__((constructor)) static void gamemode_auto_start(void)
++{
++	char identity[96];
++	snprintf(identity, sizeof(identity), "%ld:%lu:%lu:%lu:%lu", (long)getpid(),
++	         (unsigned long)getuid(), (unsigned long)geteuid(),
++	         (unsigned long)getgid(), (unsigned long)getegid());
++	const char *inherited = getenv("GAMEMODE_AUTO_OWNER");
++	if (inherited && strcmp(inherited, identity) == 0 && gamemode_query_status() == 2) {
++		auto_owner = getpid();
++		return;
++	}
++	if (gamemode_request_start() == 0) {
++		auto_owner = getpid();
++		setenv("GAMEMODE_AUTO_OWNER", identity, 1);
++	}
++}
++
++__attribute__((destructor)) static void gamemode_auto_end(void)
++{
++	if (auto_owner == getpid()) {
++		unsetenv("GAMEMODE_AUTO_OWNER");
++		gamemode_request_end();
++	}
++}
+diff --git a/lib/gamemode_client.h b/lib/gamemode_client.h
+index b9f64fe..24085ce 100644
+--- a/lib/gamemode_client.h
++++ b/lib/gamemode_client.h
+@@ -245,7 +245,9 @@ __attribute__((always_inline)) static inline const char *gamemode_error_string(v
+  * Also prints errors as they happen.
+  */
+ #ifdef GAMEMODE_AUTO
++#ifndef GAMEMODE_PRELOAD
+ __attribute__((constructor))
++#endif
+ #else
+ __attribute__((always_inline)) static inline
+ #endif
+@@ -274,7 +276,9 @@ int gamemode_request_start(void)
+ 
+ /* Redirect to the real libgamemode */
+ #ifdef GAMEMODE_AUTO
++#ifndef GAMEMODE_PRELOAD
+ __attribute__((destructor))
++#endif
+ #else
+ __attribute__((always_inline)) static inline
+ #endif

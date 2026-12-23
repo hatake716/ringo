@@ -1,0 +1,13 @@
+/* Profile readiness follows the same compact styling as the composer. */
+.system-profile { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
+  max-width: 860px; margin: 0 auto; padding: 0 4px 10px;
+  color: var(--st-ink-muted); font-size: 11px; line-height: 1.6; }
+#system-profile-status { flex-shrink: 0; }
+.system-profile-detail { overflow-wrap: anywhere; }
+.system-profile[data-state="loaded"] #system-profile-status { color: var(--st-accent-text); }
+.system-profile[data-state="error"] { color: var(--st-warn-text); }
+#system-profile-retry { height: 26px; min-height: 26px; padding: 0 9px; font-size: 11px; }
+@media (max-width: 560px) {
+  .system-profile { gap: 2px 8px; }
+  .system-profile-detail { flex-basis: 100%; }
+}

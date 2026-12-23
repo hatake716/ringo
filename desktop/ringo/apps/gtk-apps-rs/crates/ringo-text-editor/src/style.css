@@ -1,0 +1,72 @@
+/* Ringo Text Editor — Liquid Glass & Matugen accent styling */
+
+window.ringo-editor-window {
+  background-color: rgba(246, 246, 248, 0.90);
+}
+
+.ringo-editor-header,
+.ringo-editor-tabbar,
+.ringo-editor-statusbar,
+.ringo-editor-findbar {
+  background-color: rgba(246, 246, 248, 0.74);
+}
+
+.ringo-editor-header {
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: none;
+}
+
+.ringo-editor-findbar {
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+  padding: 6px 12px;
+}
+
+.ringo-editor-statusbar {
+  border-top: 1px solid rgba(0, 0, 0, 0.08);
+  padding: 4px 12px;
+  font-size: 12px;
+  color: alpha(currentColor, 0.72);
+}
+
+textview.ringo-editor-view,
+textview.ringo-editor-view text {
+  background-color: rgba(255, 255, 255, 0.92);
+  color: #1c1d22;
+  caret-color: @accent_bg_color;
+}
+
+textview.ringo-editor-view selection {
+  background-color: alpha(@accent_bg_color, 0.28);
+}
+
+@media (prefers-color-scheme: dark) {
+  window.ringo-editor-window {
+    background-color: rgba(38, 41, 49, 0.90);
+  }
+
+  .ringo-editor-header,
+  .ringo-editor-tabbar,
+  .ringo-editor-statusbar,
+  .ringo-editor-findbar {
+    background-color: rgba(38, 41, 49, 0.74);
+  }
+
+  .ringo-editor-header,
+  .ringo-editor-findbar {
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  .ringo-editor-statusbar {
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  textview.ringo-editor-view,
+  textview.ringo-editor-view text {
+    background-color: rgba(24, 26, 32, 0.94);
+    color: #eef0f5;
+  }
+
+  textview.ringo-editor-view selection {
+    background-color: alpha(@accent_bg_color, 0.38);
+  }
+}

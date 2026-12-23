@@ -1,0 +1,97 @@
+/* ringo-terminal — Liquid Glass & dynamic Ringo accent styling */
+
+window.ringo-terminal-window {
+  background-color: transparent;
+}
+
+.ringo-term-header {
+  background-color: rgba(246, 246, 248, 0.78);
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: none;
+  min-height: 36px;
+}
+
+.ringo-term-header tabbar.inline-tabs,
+tabbar.ringo-term-tabbar {
+  background-color: rgba(246, 246, 248, 0.72);
+}
+
+.ringo-term-header tabbar.inline-tabs tab:checked,
+tabbar.ringo-term-tabbar tab:checked {
+  background-color: alpha(@accent_bg_color, 0.16);
+  color: @accent_color;
+}
+
+.ringo-term-searchbar {
+  background-color: rgba(246, 246, 248, 0.92);
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  border-radius: 10px;
+  padding: 6px 10px;
+  margin: 8px 12px 0 0;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14);
+}
+
+.ringo-term-inspector {
+  background-color: rgba(246, 246, 248, 0.88);
+  border-left: 1px solid rgba(0, 0, 0, 0.10);
+  padding: 12px;
+}
+
+.ringo-term-swatch {
+  border-radius: 4px;
+  min-width: 18px;
+  min-height: 18px;
+  border: 1px solid rgba(0, 0, 0, 0.16);
+}
+
+.ringo-term-palette-row {
+  padding: 8px 12px;
+  border-radius: 8px;
+}
+
+.ringo-term-palette-row:selected {
+  background-color: alpha(@accent_bg_color, 0.22);
+}
+
+paned > separator {
+  min-width: 1px;
+  min-height: 1px;
+  background-color: alpha(@accent_bg_color, 0.28);
+}
+
+@media (prefers-color-scheme: dark) {
+  .ringo-term-header {
+    background-color: rgba(30, 32, 42, 0.78);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  .ringo-term-header tabbar.inline-tabs,
+  tabbar.ringo-term-tabbar {
+    background-color: rgba(30, 32, 42, 0.72);
+  }
+
+  .ringo-term-header tabbar.inline-tabs tab:checked,
+  tabbar.ringo-term-tabbar tab:checked {
+    background-color: alpha(@accent_bg_color, 0.24);
+    color: @accent_color;
+  }
+
+  .ringo-term-searchbar {
+    background-color: rgba(32, 35, 45, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
+  }
+
+  .ringo-term-inspector {
+    background-color: rgba(28, 30, 40, 0.90);
+    border-left: 1px solid rgba(255, 255, 255, 0.10);
+  }
+
+  .ringo-term-swatch {
+    border: 1px solid rgba(255, 255, 255, 0.18);
+  }
+
+  paned > separator {
+    background-color: alpha(@accent_bg_color, 0.32);
+  }
+}

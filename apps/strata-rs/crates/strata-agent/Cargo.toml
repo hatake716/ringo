@@ -1,0 +1,26 @@
+[package]
+name = "strata-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "strata-agent-mcp"
+path = "src/bin/strata_agent_mcp.rs"
+
+[[bin]]
+name = "strata-agent-workspace"
+path = "src/bin/strata_agent_workspace.rs"
+
+[[bin]]
+name = "strata-agent-askpass"
+path = "src/bin/strata_agent_askpass.rs"
+
+[dependencies]
+libc.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,24 @@
+[package]
+name = "ringo-terminal-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ringo-terminal"
+path = "src/main.rs"
+
+[dependencies]
+adw.workspace = true
+gdk.workspace = true
+gio.workspace = true
+glib.workspace = true
+graphene.workspace = true
+gsk.workspace = true
+gtk.workspace = true
+libc.workspace = true
+pango.workspace = true
+ringo-common.workspace = true
+ringo-pty = { path = "../ringo-pty" }
+ringo-term-config = { path = "../ringo-term-config" }
+ringo-vt = { path = "../ringo-vt" }

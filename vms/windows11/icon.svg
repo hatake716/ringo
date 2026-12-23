@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>Windows 11 VM Launcher Icon</title>
+  <desc>iOS 風の角丸四角に、4 枚の窓のマークを白で置いたアイコン。</desc>
+
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#45BBF8" />
+      <stop offset="50%" stop-color="#0C86EA" />
+      <stop offset="100%" stop-color="#0059C6" />
+    </linearGradient>
+
+    <linearGradient id="glossGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0" />
+    </linearGradient>
+
+    <!-- 4 枚の窓。全体 56x56、すき間 4。 -->
+    <g id="panes">
+      <rect x="36" y="36" width="26" height="26" rx="1.5" />
+      <rect x="66" y="36" width="26" height="26" rx="1.5" />
+      <rect x="36" y="66" width="26" height="26" rx="1.5" />
+      <rect x="66" y="66" width="26" height="26" rx="1.5" />
+    </g>
+  </defs>
+
+  <!-- 土台: 他の自作アイコンと同じ 112x112・角丸 26 -->
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bgGrad)" />
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#glossGrad)" />
+
+  <!-- 窓の影 -->
+  <use href="#panes" transform="translate(0, 2)" fill="#00264d" opacity="0.16" />
+
+  <!-- 窓 -->
+  <use href="#panes" fill="#ffffff" />
+
+  <!-- 上端の細い光 -->
+  <rect x="8.5" y="8.5" width="111" height="111" rx="25.5" fill="none" stroke="#ffffff" stroke-opacity="0.24" stroke-width="1" />
+</svg>

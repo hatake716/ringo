@@ -1,0 +1,867 @@
+//! Main `adw::ApplicationWindow` with Liquid Glass HeaderBar, integrated TabBar
+//! (`macos-titlebar-style = tabs`), search overlay, Command Palette, and Terminal Inspector.
+
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use adw::prelude::*;
+use ringo_term_config::config::{default_config_home, main_config_path, SubtitleMode, TitlebarStyle};
+use ringo_term_config::{Action, Config, SplitDir, SplitFocus, TerminalPalette};
+
+use crate::split::SplitNode;
+use crate::surface::TerminalSession;
+use crate::theme::ThemeCoordinator;
+
+struct TabEntry {
+    page: adw::TabPage,
+    container: gtk::Box,
+    root_split: RefCell<SplitNode>,
+    active_session: RefCell<Rc<TerminalSession>>,
+    zoomed: Cell<bool>,
+}
+
+pub struct TerminalWindow {
+    pub window: adw::ApplicationWindow,
+    app: adw::Application,
+    theme: Rc<ThemeCoordinator>,
+    tab_view: adw::TabView,
+    tab_overview: adw::TabOverview,
+    title_widget: adw::WindowTitle,
+    search_revealer: gtk::Revealer,
+    search_entry: gtk::SearchEntry,
+    search_count: gtk::Label,
+    search_case: gtk::ToggleButton,
+    search_regex: gtk::ToggleButton,
+    inspector_revealer: gtk::Revealer,
+    inspector_body: gtk::Box,
+    tabs: RefCell<Vec<Rc<TabEntry>>>,
+}
+
+impl TerminalWindow {
+    pub fn new(
+        app: &adw::Application,
+        theme: Rc<ThemeCoordinator>,
+        initial_cwd: Option<PathBuf>,
+        initial_cmd: Option<Vec<String>>,
+    ) -> Rc<Self> {
+        let cfg = theme.config.borrow().clone();
+
+        let window = adw::ApplicationWindow::builder()
+            .application(app)
+            .title("ターミナル")
+            .default_width((cfg.window_width as i32 * 9).clamp(640, 1440))
+            .default_height((cfg.window_height as i32 * 20).clamp(400, 960))
+            .decorated(cfg.window_decoration)
+            .build();
+        window.add_css_class("ringo-terminal-window");
+
+        if cfg.maximize {
+            window.maximize();
+        }
+        if cfg.fullscreen {
+            window.fullscreen();
+        }
+
+        let title_widget = adw::WindowTitle::new("ターミナル", "");
+        let header = adw::HeaderBar::new();
+        header.add_css_class("ringo-term-header");
+        header.set_title_widget(Some(&title_widget));
+
+        let new_tab_btn = gtk::Button::from_icon_name("tab-new-symbolic");
+        new_tab_btn.set_tooltip_text(Some("新しいタブ (Ctrl+Shift+T)"));
+        header.pack_start(&new_tab_btn);
+
+        let split_right_btn = gtk::Button::from_icon_name("view-dual-symbolic");
+        split_right_btn.set_tooltip_text(Some("左右に分割 (Ctrl+Shift+O)"));
+        header.pack_end(&split_right_btn);
+
+        let search_btn = gtk::Button::from_icon_name("system-search-symbolic");
+        search_btn.set_tooltip_text(Some("検索 (Ctrl+Shift+F)"));
+        header.pack_end(&search_btn);
+
+        let palette_btn = gtk::Button::from_icon_name("open-menu-symbolic");
+        palette_btn.set_tooltip_text(Some("コマンドパレット (Ctrl+Shift+P)"));
+        header.pack_end(&palette_btn);
+
+        let tab_view = adw::TabView::new();
+        tab_view.set_hexpand(true);
+        tab_view.set_vexpand(true);
+
+        let tab_bar = adw::TabBar::new();
+        tab_bar.set_view(Some(&tab_view));
+        tab_bar.add_css_class("ringo-term-tabbar");
+        tab_bar.set_autohide(cfg.titlebar_style != TitlebarStyle::Tabs);
+
+        let tab_overview = adw::TabOverview::new();
+        tab_overview.set_view(Some(&tab_view));
+        tab_overview.set_enable_new_tab(true);
+
+        // Search overlay bar
+        let search_revealer = gtk::Revealer::new();
+        search_revealer.set_transition_type(gtk::RevealerTransitionType::SlideDown);
+        search_revealer.set_halign(gtk::Align::End);
+        search_revealer.set_valign(gtk::Align::Start);
+
+        let search_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        search_box.add_css_class("ringo-term-searchbar");
+        let search_entry = gtk::SearchEntry::new();
+        search_entry.set_placeholder_text(Some("検索..."));
+        search_entry.set_width_chars(22);
+        let search_count = gtk::Label::new(Some("0/0"));
+        search_count.add_css_class("caption");
+        search_count.add_css_class("dimmed");
+        let search_case = gtk::ToggleButton::with_label("Aa");
+        search_case.set_tooltip_text(Some("大文字・小文字を区別"));
+        let search_regex = gtk::ToggleButton::with_label(".*");
+        search_regex.set_tooltip_text(Some("正規表現"));
+        let prev_btn = gtk::Button::from_icon_name("go-up-symbolic");
+        let next_btn = gtk::Button::from_icon_name("go-down-symbolic");
+        let close_search_btn = gtk::Button::from_icon_name("window-close-symbolic");
+        for w in [
+            search_entry.clone().upcast::<gtk::Widget>(),
+            search_count.clone().upcast(),
+            search_case.clone().upcast(),
+            search_regex.clone().upcast(),
+            prev_btn.clone().upcast(),
+            next_btn.clone().upcast(),
+            close_search_btn.clone().upcast(),
+        ] {
+            search_box.append(&w);
+        }
+        search_revealer.set_child(Some(&search_box));
+
+        // Terminal Inspector side panel
+        let inspector_revealer = gtk::Revealer::new();
+        inspector_revealer.set_transition_type(gtk::RevealerTransitionType::SlideLeft);
+        let inspector_scroll = gtk::ScrolledWindow::new();
+        inspector_scroll.set_min_content_width(290);
+        let inspector_body = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        inspector_body.add_css_class("ringo-term-inspector");
+        inspector_scroll.set_child(Some(&inspector_body));
+        inspector_revealer.set_child(Some(&inspector_scroll));
+
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&tab_view));
+        overlay.add_overlay(&search_revealer);
+
+        let content_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        content_row.set_hexpand(true);
+        content_row.set_vexpand(true);
+        content_row.append(&overlay);
+        content_row.append(&inspector_revealer);
+
+        let toolbar_view = adw::ToolbarView::new();
+        if cfg.gtk_titlebar && cfg.titlebar_style != TitlebarStyle::Hidden {
+            toolbar_view.add_top_bar(&header);
+            toolbar_view.add_top_bar(&tab_bar);
+        }
+        toolbar_view.set_content(Some(&content_row));
+        tab_overview.set_child(Some(&toolbar_view));
+        window.set_content(Some(&tab_overview));
+
+        let win = Rc::new(Self {
+            window: window.clone(),
+            app: app.clone(),
+            theme: Rc::clone(&theme),
+            tab_view: tab_view.clone(),
+            tab_overview: tab_overview.clone(),
+            title_widget,
+            search_revealer: search_revealer.clone(),
+            search_entry: search_entry.clone(),
+            search_count: search_count.clone(),
+            search_case: search_case.clone(),
+            search_regex: search_regex.clone(),
+            inspector_revealer: inspector_revealer.clone(),
+            inspector_body,
+            tabs: RefCell::new(Vec::new()),
+        });
+
+        // Wire buttons
+        {
+            let w = Rc::downgrade(&win);
+            new_tab_btn.connect_clicked(move |_| {
+                if let Some(w) = w.upgrade() { w.perform_action(&Action::NewTab); }
+            });
+        }
+        {
+            let w = Rc::downgrade(&win);
+            split_right_btn.connect_clicked(move |_| {
+                if let Some(w) = w.upgrade() { w.perform_action(&Action::NewSplit(SplitDir::Right)); }
+            });
+        }
+        {
+            let w = Rc::downgrade(&win);
+            search_btn.connect_clicked(move |_| {
+                if let Some(w) = w.upgrade() { w.perform_action(&Action::StartSearch); }
+            });
+        }
+        {
+            let w = Rc::downgrade(&win);
+            palette_btn.connect_clicked(move |_| {
+                if let Some(w) = w.upgrade() { w.perform_action(&Action::ToggleCommandPalette); }
+            });
+        }
+        {
+            let w = Rc::downgrade(&win);
+            tab_overview.connect_create_tab(move |_| {
+                let w = w.upgrade().expect("window alive");
+                w.add_tab(w.active_cwd(), None)
+            });
+        }
+
+        // Wire search signals
+        {
+            let w = Rc::downgrade(&win);
+            search_entry.connect_search_changed(move |_| {
+                if let Some(w) = w.upgrade() { w.run_search(); }
+            });
+            let w2 = Rc::downgrade(&win);
+            search_entry.connect_activate(move |_| {
+                if let Some(w) = w2.upgrade() { w.nav_search(1); }
+            });
+            let w3 = Rc::downgrade(&win);
+            search_case.connect_toggled(move |_| {
+                if let Some(w) = w3.upgrade() { w.run_search(); }
+            });
+            let w4 = Rc::downgrade(&win);
+            search_regex.connect_toggled(move |_| {
+                if let Some(w) = w4.upgrade() { w.run_search(); }
+            });
+            let w5 = Rc::downgrade(&win);
+            prev_btn.connect_clicked(move |_| {
+                if let Some(w) = w5.upgrade() { w.nav_search(-1); }
+            });
+            let w6 = Rc::downgrade(&win);
+            next_btn.connect_clicked(move |_| {
+                if let Some(w) = w6.upgrade() { w.nav_search(1); }
+            });
+            let w7 = Rc::downgrade(&win);
+            close_search_btn.connect_clicked(move |_| {
+                if let Some(w) = w7.upgrade() { w.perform_action(&Action::EndSearch); }
+            });
+        }
+
+        // Tab switch updates title & focus
+        {
+            let w = Rc::downgrade(&win);
+            tab_view.connect_selected_page_notify(move |_| {
+                if let Some(w) = w.upgrade() {
+                    w.refresh_title();
+                    if let Some(tab) = w.active_tab() {
+                        tab.active_session.borrow().widget.grab_focus();
+                    }
+                    if w.inspector_revealer.reveals_child() {
+                        w.refresh_inspector();
+                    }
+                }
+            });
+        }
+        {
+            let w = Rc::downgrade(&win);
+            tab_view.connect_close_page(move |_, page| {
+                if let Some(w) = w.upgrade() {
+                    w.tabs.borrow_mut().retain(|t| t.page != *page);
+                    if w.tabs.borrow().is_empty() {
+                        w.window.close();
+                    }
+                }
+                glib::Propagation::Proceed
+            });
+        }
+
+        // Subscribe to live Ringo accent/config/glass-tint updates
+        {
+            let w = Rc::downgrade(&win);
+            theme.on_change(move |pal, cfg, tint| {
+                if let Some(w) = w.upgrade() {
+                    w.apply_live_theme(pal, cfg, tint);
+                }
+            });
+        }
+
+        win.add_tab(initial_cwd, initial_cmd);
+        win
+    }
+
+    fn apply_live_theme(&self, pal: &TerminalPalette, cfg: &Config, tint: f64) {
+        for tab in self.tabs.borrow().iter() {
+            let mut sessions = Vec::new();
+            tab.root_split.borrow().collect_sessions(&mut sessions);
+            for s in sessions {
+                {
+                    let mut st = s.state.borrow_mut();
+                    st.apply_palette(pal);
+                    st.apply_config(cfg);
+                    st.glass_tint = tint;
+                }
+                s.recompute_font();
+            }
+        }
+        if self.inspector_revealer.reveals_child() {
+            self.refresh_inspector();
+        }
+        self.refresh_title();
+    }
+
+    fn active_tab(&self) -> Option<Rc<TabEntry>> {
+        let sel = self.tab_view.selected_page()?;
+        self.tabs.borrow().iter().find(|t| t.page == sel).cloned()
+    }
+
+    fn active_session(&self) -> Option<Rc<TerminalSession>> {
+        self.active_tab().map(|t| Rc::clone(&t.active_session.borrow()))
+    }
+
+    fn active_cwd(&self) -> Option<PathBuf> {
+        let inherit = self.theme.config.borrow().window_inherit_working_directory;
+        if !inherit {
+            return None;
+        }
+        self.active_session()?.state.borrow().current_cwd()
+    }
+
+    fn refresh_title(&self) {
+        let Some(s) = self.active_session() else {
+            return;
+        };
+        let st = s.state.borrow();
+        let title = if st.terminal.title.is_empty() {
+            "ターミナル".to_string()
+        } else {
+            st.terminal.title.clone()
+        };
+        self.title_widget.set_title(&title);
+        if st.config.window_subtitle == SubtitleMode::WorkingDirectory {
+            let cwd_str = st
+                .current_cwd()
+                .map(|p| shorten_home(&p.to_string_lossy()))
+                .unwrap_or_default();
+            self.title_widget.set_subtitle(&cwd_str);
+        } else {
+            self.title_widget.set_subtitle("");
+        }
+        if let Some(tab) = self.active_tab() {
+            let tab_label = if let Some(cwd) = st.current_cwd() {
+                cwd.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| title.clone())
+            } else {
+                title
+            };
+            tab.page.set_title(&tab_label);
+        }
+    }
+
+    fn make_session(
+        self: &Rc<Self>,
+        tab_ref: &Rc<RefCell<Option<Rc<TabEntry>>>>,
+        cwd: Option<PathBuf>,
+        cmd: Option<Vec<String>>,
+    ) -> Rc<TerminalSession> {
+        let cfg = self.theme.config.borrow().clone();
+        let pal = self.theme.effective_palette();
+        let tint = self.theme.glass_tint.get();
+
+        let w_act = Rc::downgrade(self);
+        let on_action: Rc<dyn Fn(&Action)> = Rc::new(move |act| {
+            if let Some(w) = w_act.upgrade() {
+                w.perform_action(act);
+            }
+        });
+
+        let tab_focus = Rc::clone(tab_ref);
+        let w_focus = Rc::downgrade(self);
+        let holder: Rc<RefCell<Option<Rc<TerminalSession>>>> = Rc::new(RefCell::new(None));
+        let holder_focus = Rc::clone(&holder);
+        let on_focus: Rc<dyn Fn()> = Rc::new(move || {
+            if let (Some(tab), Some(s)) = (tab_focus.borrow().as_ref(), holder_focus.borrow().as_ref()) {
+                *tab.active_session.borrow_mut() = Rc::clone(s);
+            }
+            if let Some(w) = w_focus.upgrade() {
+                w.refresh_title();
+                if w.inspector_revealer.reveals_child() {
+                    w.refresh_inspector();
+                }
+            }
+        });
+
+        let w_title = Rc::downgrade(self);
+        let on_title = Box::new(move |_t: &str| {
+            if let Some(w) = w_title.upgrade() {
+                w.refresh_title();
+            }
+        });
+
+        let w_cwd = Rc::downgrade(self);
+        let on_cwd = Box::new(move |_c: &str| {
+            if let Some(w) = w_cwd.upgrade() {
+                w.refresh_title();
+            }
+        });
+
+        let w_exit = Rc::downgrade(self);
+        let holder_exit = Rc::clone(&holder);
+        let on_exit = Box::new(move |_code: Option<i32>| {
+            if let (Some(w), Some(s)) = (w_exit.upgrade(), holder_exit.borrow().as_ref()) {
+                w.close_session(s);
+            }
+        });
+
+        let session = TerminalSession::new(cfg, pal, tint, cwd, cmd, on_action, on_focus, on_title, on_cwd, on_exit);
+        *holder.borrow_mut() = Some(Rc::clone(&session));
+        session
+    }
+
+    pub fn add_tab(self: &Rc<Self>, cwd: Option<PathBuf>, cmd: Option<Vec<String>>) -> adw::TabPage {
+        let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        container.set_hexpand(true);
+        container.set_vexpand(true);
+
+        let tab_slot: Rc<RefCell<Option<Rc<TabEntry>>>> = Rc::new(RefCell::new(None));
+        let session = self.make_session(&tab_slot, cwd, cmd);
+        container.append(&session.widget);
+
+        let page = self.tab_view.append(&container);
+        page.set_title("ターミナル");
+
+        let entry = Rc::new(TabEntry {
+            page: page.clone(),
+            container,
+            root_split: RefCell::new(SplitNode::Leaf(Rc::clone(&session))),
+            active_session: RefCell::new(Rc::clone(&session)),
+            zoomed: Cell::new(false),
+        });
+        *tab_slot.borrow_mut() = Some(Rc::clone(&entry));
+        self.tabs.borrow_mut().push(entry);
+        self.tab_view.set_selected_page(&page);
+        session.widget.grab_focus();
+        self.refresh_title();
+        page
+    }
+
+    fn close_session(&self, target: &Rc<TerminalSession>) {
+        let mut drop_page = None;
+        for tab in self.tabs.borrow().iter() {
+            let removed = tab.root_split.borrow_mut().remove_leaf(target);
+            match removed {
+                Some(false) => {
+                    drop_page = Some(tab.page.clone());
+                    break;
+                }
+                Some(true) => {
+                    while let Some(child) = tab.container.first_child() {
+                        tab.container.remove(&child);
+                    }
+                    tab.container.append(&tab.root_split.borrow().widget());
+                    let mut rem = Vec::new();
+                    tab.root_split.borrow().collect_sessions(&mut rem);
+                    if let Some(first) = rem.first() {
+                        *tab.active_session.borrow_mut() = Rc::clone(first);
+                        first.widget.grab_focus();
+                    }
+                    tab.zoomed.set(false);
+                    return;
+                }
+                None => {}
+            }
+        }
+        if let Some(page) = drop_page {
+            self.tab_view.close_page(&page);
+        }
+    }
+
+    fn run_search(&self) {
+        let Some(s) = self.active_session() else { return };
+        let q = self.search_entry.text().to_string();
+        if q.is_empty() {
+            s.clear_search();
+            self.search_count.set_label("0/0");
+            return;
+        }
+        let (idx, total) = s.update_search(&q, self.search_case.is_active(), self.search_regex.is_active());
+        self.search_count.set_label(&format!("{idx}/{total}"));
+    }
+
+    fn nav_search(&self, delta: i32) {
+        let Some(s) = self.active_session() else { return };
+        let (idx, total) = s.navigate_search(delta);
+        self.search_count.set_label(&format!("{idx}/{total}"));
+    }
+
+    fn refresh_inspector(&self) {
+        while let Some(child) = self.inspector_body.first_child() {
+            self.inspector_body.remove(&child);
+        }
+        let header = gtk::Label::new(Some("Terminal Inspector"));
+        header.add_css_class("heading");
+        header.set_xalign(0.0);
+        self.inspector_body.append(&header);
+
+        let pal = self.theme.effective_palette();
+        let bundle = self.theme.bundle.borrow();
+        let accent_lbl = gtk::Label::new(Some(&format!("パレット: {} ({})", bundle.label, bundle.mode)));
+        accent_lbl.add_css_class("caption");
+        accent_lbl.set_xalign(0.0);
+        self.inspector_body.append(&accent_lbl);
+
+        // Live Ringo accent palette swatches
+        let grid = gtk::Grid::new();
+        grid.set_column_spacing(4);
+        grid.set_row_spacing(4);
+        for (idx, c) in pal.palette.iter().enumerate() {
+            let sw = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            sw.add_css_class("ringo-term-swatch");
+            sw.set_tooltip_text(Some(&format!("ANSI {idx}: {}", c.hex())));
+            let prov = gtk::CssProvider::new();
+            prov.load_from_string(&format!("box {{ background-color: {}; }}", c.hex()));
+            sw.style_context().add_provider(&prov, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+            grid.attach(&sw, (idx % 8) as i32, (idx / 8) as i32, 1, 1);
+        }
+        self.inspector_body.append(&grid);
+
+        if let Some(s) = self.active_session() {
+            let st = s.state.borrow();
+            let pid = st.pty.as_ref().map(|p| p.child_pid().to_string()).unwrap_or_else(|| "-".into());
+            let cwd = st.current_cwd().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "-".into());
+            let info = format!(
+                "PID: {pid}\nCWD: {cwd}\nSize: {} cols × {} rows\nScrollback: {} lines\nBG/FG: {} / {}\nAccent/Cursor: {} / {}\nOpacity: {:.2}",
+                st.terminal.cols(),
+                st.terminal.rows(),
+                st.terminal.grid().scrollback.len(),
+                pal.background.hex(),
+                pal.foreground.hex(),
+                pal.accent_bg.hex(),
+                pal.cursor_color.hex(),
+                st.config.background_opacity,
+            );
+            let lbl = gtk::Label::new(Some(&info));
+            lbl.set_xalign(0.0);
+            lbl.set_wrap(true);
+            lbl.set_selectable(true);
+            lbl.add_css_class("caption");
+            self.inspector_body.append(&lbl);
+
+            let modes = st.terminal.modes.summary_lines();
+            let mode_lbl = gtk::Label::new(Some(&format!("Modes: {}", if modes.is_empty() { "default".into() } else { modes.join(", ") })));
+            mode_lbl.set_xalign(0.0);
+            mode_lbl.set_wrap(true);
+            mode_lbl.add_css_class("caption");
+            self.inspector_body.append(&mode_lbl);
+
+            let trace_hdr = gtk::Label::new(Some("Recent VT Sequences"));
+            trace_hdr.add_css_class("heading");
+            trace_hdr.set_xalign(0.0);
+            self.inspector_body.append(&trace_hdr);
+            let trace_txt = st.terminal.recent_sequences.iter().rev().take(16).cloned().collect::<Vec<_>>().join("\n");
+            let trace_lbl = gtk::Label::new(Some(&trace_txt));
+            trace_lbl.set_xalign(0.0);
+            trace_lbl.add_css_class("monospace");
+            trace_lbl.add_css_class("caption");
+            self.inspector_body.append(&trace_lbl);
+        }
+    }
+
+    fn show_command_palette(self: &Rc<Self>) {
+        let dialog = adw::Dialog::builder()
+            .title("コマンドパレット")
+            .content_width(440)
+            .content_height(380)
+            .build();
+        let tv = adw::ToolbarView::new();
+        tv.add_top_bar(&adw::HeaderBar::new());
+
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        root.set_margin_top(10);
+        root.set_margin_bottom(12);
+        root.set_margin_start(12);
+        root.set_margin_end(12);
+
+        let entry = gtk::SearchEntry::new();
+        entry.set_placeholder_text(Some("アクションを検索..."));
+        root.append(&entry);
+
+        let list = gtk::ListBox::new();
+        list.set_selection_mode(gtk::SelectionMode::Single);
+        let scroll = gtk::ScrolledWindow::new();
+        scroll.set_vexpand(true);
+        scroll.set_child(Some(&list));
+        root.append(&scroll);
+
+        let entries: Vec<(&str, &str, Action)> = vec![
+            ("新しいタブ", "Ctrl+Shift+T", Action::NewTab),
+            ("新しいウィンドウ", "Ctrl+Shift+N", Action::NewWindow),
+            ("左右に分割", "Ctrl+Shift+O", Action::NewSplit(SplitDir::Right)),
+            ("上下に分割", "Ctrl+Shift+E", Action::NewSplit(SplitDir::Down)),
+            ("分割ズーム切替", "Ctrl+Shift+Enter", Action::ToggleSplitZoom),
+            ("分割サイズを均等化", "", Action::EqualizeSplits),
+            ("検索", "Ctrl+Shift+F", Action::StartSearch),
+            ("タブ一覧", "", Action::ToggleTabOverview),
+            ("フォント拡大", "Ctrl++", Action::IncreaseFontSize(1)),
+            ("フォント縮小", "Ctrl+-", Action::DecreaseFontSize(1)),
+            ("フォントサイズをリセット", "Ctrl+0", Action::ResetFontSize),
+            ("全画面切替", "Ctrl+Enter", Action::ToggleFullscreen),
+            ("透過切替", "", Action::ToggleBackgroundOpacity),
+            ("ターミナルインスペクター", "Ctrl+Shift+I", Action::ToggleInspector),
+            ("設定ファイルを開く", "Ctrl+,", Action::OpenConfig),
+            ("設定・アクセントを再読込", "Ctrl+Shift+,", Action::ReloadConfig),
+            ("画面をクリア", "", Action::ClearScreen),
+            ("すべて選択", "Ctrl+Shift+A", Action::SelectAll),
+            ("コピー", "Ctrl+Shift+C", Action::CopyToClipboard),
+            ("貼り付け", "Ctrl+Shift+V", Action::PasteFromClipboard),
+        ];
+
+        let rebuild = {
+            let list = list.clone();
+            let entries = entries.clone();
+            move |filter: &str| {
+                while let Some(c) = list.first_child() {
+                    list.remove(&c);
+                }
+                let q = filter.to_ascii_lowercase();
+                for (idx, (label, hint, _)) in entries.iter().enumerate() {
+                    if !q.is_empty() && !label.to_ascii_lowercase().contains(&q) && !hint.to_ascii_lowercase().contains(&q) {
+                        continue;
+                    }
+                    let row = gtk::ListBoxRow::new();
+                    row.add_css_class("ringo-term-palette-row");
+                    row.set_widget_name(&idx.to_string());
+                    let hb = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                    let lbl = gtk::Label::new(Some(label));
+                    lbl.set_hexpand(true);
+                    lbl.set_xalign(0.0);
+                    let hlbl = gtk::Label::new(Some(hint));
+                    hlbl.add_css_class("caption");
+                    hlbl.add_css_class("dimmed");
+                    hb.append(&lbl);
+                    hb.append(&hlbl);
+                    row.set_child(Some(&hb));
+                    list.append(&row);
+                }
+            }
+        };
+        rebuild("");
+
+        let rebuild_cb = rebuild.clone();
+        entry.connect_search_changed(move |e| rebuild_cb(&e.text()));
+
+        let w_weak = Rc::downgrade(self);
+        let dlg = dialog.clone();
+        let entries_act = entries.clone();
+        list.connect_row_activated(move |_, row| {
+            if let Ok(idx) = row.widget_name().parse::<usize>() {
+                if let Some((_, _, act)) = entries_act.get(idx) {
+                    dlg.close();
+                    if let Some(w) = w_weak.upgrade() {
+                        w.perform_action(act);
+                    }
+                }
+            }
+        });
+
+        tv.set_content(Some(&root));
+        dialog.set_child(Some(&tv));
+        dialog.present(Some(&self.window));
+        entry.grab_focus();
+    }
+
+    pub fn perform_action(self: &Rc<Self>, action: &Action) {
+        match action {
+            Action::CopyToClipboard => if let Some(s) = self.active_session() { s.copy_selection(); },
+            Action::PasteFromClipboard => if let Some(s) = self.active_session() { s.paste_clipboard(); },
+            Action::PasteFromSelection => if let Some(s) = self.active_session() { s.paste_clipboard(); },
+            Action::SelectAll => if let Some(s) = self.active_session() { s.select_all(); },
+            Action::ClearScreen => if let Some(s) = self.active_session() {
+                let mut st = s.state.borrow_mut();
+                st.terminal.feed(b"\x1b[2J\x1b[H");
+                st.terminal.grid_mut().clear_scrollback();
+                s.widget.queue_draw();
+            },
+            Action::Reset => if let Some(s) = self.active_session() {
+                s.state.borrow_mut().terminal.hard_reset();
+                s.widget.queue_draw();
+            },
+            Action::IncreaseFontSize(n) => if let Some(s) = self.active_session() { s.adjust_font_size(*n as f64); },
+            Action::DecreaseFontSize(n) => if let Some(s) = self.active_session() { s.adjust_font_size(-(*n as f64)); },
+            Action::ResetFontSize => if let Some(s) = self.active_session() { s.reset_font_size(); },
+            Action::NewWindow => {
+                let w = TerminalWindow::new(&self.app, Rc::clone(&self.theme), self.active_cwd(), None);
+                w.window.present();
+                std::mem::forget(w);
+            }
+            Action::NewTab => { self.add_tab(self.active_cwd(), None); },
+            Action::CloseSurface => if let Some(s) = self.active_session() { self.close_session(&s); },
+            Action::CloseTab => if let Some(p) = self.tab_view.selected_page() { self.tab_view.close_page(&p); },
+            Action::CloseWindow => self.window.close(),
+            Action::Quit => self.app.quit(),
+            Action::PreviousTab => { let _ = self.tab_view.select_previous_page(); },
+            Action::NextTab => { let _ = self.tab_view.select_next_page(); },
+            Action::LastTab => {
+                let n = self.tab_view.n_pages();
+                if n > 0 {
+                    let p = self.tab_view.nth_page(n - 1);
+                    self.tab_view.set_selected_page(&p);
+                }
+            }
+            Action::GotoTab(i) => {
+                let n = self.tab_view.n_pages();
+                if *i >= 1 && (*i as i32) <= n {
+                    let p = self.tab_view.nth_page((*i - 1) as i32);
+                    self.tab_view.set_selected_page(&p);
+                }
+            }
+            Action::MoveTab(delta) => {
+                if let Some(p) = self.tab_view.selected_page() {
+                    let pos = self.tab_view.page_position(&p);
+                    let target = (pos + delta).clamp(0, self.tab_view.n_pages() - 1);
+                    let _ = self.tab_view.reorder_page(&p, target);
+                }
+            }
+            Action::ToggleTabOverview => self.tab_overview.set_open(!self.tab_overview.is_open()),
+            Action::NewSplit(dir) => {
+                let Some(tab) = self.active_tab() else { return };
+                let target = Rc::clone(&tab.active_session.borrow());
+                let cwd = self.active_cwd();
+                let tab_slot = Rc::new(RefCell::new(Some(Rc::clone(&tab))));
+                let new_s = self.make_session(&tab_slot, cwd, None);
+                if tab.root_split.borrow_mut().split_leaf(&target, *dir, Rc::clone(&new_s)) {
+                    while let Some(c) = tab.container.first_child() {
+                        tab.container.remove(&c);
+                    }
+                    tab.container.append(&tab.root_split.borrow().widget());
+                    *tab.active_session.borrow_mut() = Rc::clone(&new_s);
+                    tab.zoomed.set(false);
+                    new_s.widget.grab_focus();
+                }
+            }
+            Action::GotoSplit(focus) => {
+                let Some(tab) = self.active_tab() else { return };
+                let active = Rc::clone(&tab.active_session.borrow());
+                let next = tab.root_split.borrow().navigate(&active, *focus);
+                if let Some(next) = next {
+                    *tab.active_session.borrow_mut() = Rc::clone(&next);
+                    next.widget.grab_focus();
+                }
+            }
+            Action::ResizeSplit(dir, amt) => {
+                let Some(tab) = self.active_tab() else { return };
+                let active = Rc::clone(&tab.active_session.borrow());
+                tab.root_split.borrow().resize_active(&active, *dir, *amt);
+            }
+            Action::EqualizeSplits => {
+                if let Some(tab) = self.active_tab() {
+                    tab.root_split.borrow().equalize();
+                }
+            }
+            Action::ToggleSplitZoom => {
+                let Some(tab) = self.active_tab() else { return };
+                while let Some(c) = tab.container.first_child() {
+                    tab.container.remove(&c);
+                }
+                if tab.zoomed.get() {
+                    tab.container.append(&tab.root_split.borrow().widget());
+                    tab.zoomed.set(false);
+                } else {
+                    tab.container.append(&tab.active_session.borrow().widget);
+                    tab.zoomed.set(true);
+                }
+                tab.active_session.borrow().widget.grab_focus();
+            }
+            Action::StartSearch => {
+                self.search_revealer.set_reveal_child(true);
+                self.search_entry.grab_focus();
+            }
+            Action::EndSearch => {
+                self.search_revealer.set_reveal_child(false);
+                if let Some(s) = self.active_session() {
+                    s.clear_search();
+                    s.widget.grab_focus();
+                }
+            }
+            Action::NavigateSearch(d) => self.nav_search(*d),
+            Action::ScrollToTop => if let Some(s) = self.active_session() {
+                s.state.borrow_mut().terminal.grid_mut().scroll_to_top();
+                s.widget.queue_draw();
+            },
+            Action::ScrollToBottom => if let Some(s) = self.active_session() {
+                s.state.borrow_mut().terminal.grid_mut().scroll_to_bottom();
+                s.widget.queue_draw();
+            },
+            Action::ScrollPageUp => if let Some(s) = self.active_session() {
+                let mut st = s.state.borrow_mut();
+                let r = st.terminal.rows() as isize;
+                st.terminal.grid_mut().scroll_view(r.saturating_sub(1).max(1));
+                s.widget.queue_draw();
+            },
+            Action::ScrollPageDown => if let Some(s) = self.active_session() {
+                let mut st = s.state.borrow_mut();
+                let r = st.terminal.rows() as isize;
+                st.terminal.grid_mut().scroll_view(-r.saturating_sub(1).max(1));
+                s.widget.queue_draw();
+            },
+            Action::ScrollPageLines(n) => if let Some(s) = self.active_session() {
+                s.state.borrow_mut().terminal.grid_mut().scroll_view(*n as isize);
+                s.widget.queue_draw();
+            },
+            Action::JumpToPrompt(d) => if let Some(s) = self.active_session() {
+                s.jump_to_prompt(*d);
+            },
+            Action::ToggleFullscreen => {
+                if self.window.is_fullscreen() { self.window.unfullscreen(); } else { self.window.fullscreen(); }
+            }
+            Action::ToggleMaximize => {
+                if self.window.is_maximized() { self.window.unmaximize(); } else { self.window.maximize(); }
+            }
+            Action::ToggleCommandPalette => self.show_command_palette(),
+            Action::ToggleInspector => {
+                let show = !self.inspector_revealer.reveals_child();
+                self.inspector_revealer.set_reveal_child(show);
+                if show { self.refresh_inspector(); }
+            }
+            Action::ToggleBackgroundOpacity => if let Some(s) = self.active_session() {
+                let mut st = s.state.borrow_mut();
+                st.opacity_override = if st.opacity_override.is_some() { None } else { Some(1.0) };
+                s.widget.queue_draw();
+            },
+            Action::OpenConfig => {
+                let cfg_path = main_config_path(&default_config_home());
+                let editor = std::env::var("EDITOR").unwrap_or_else(|_| "ringo-text-editor".to_string());
+                let _ = std::process::Command::new(editor).arg(cfg_path).spawn();
+            }
+            Action::ReloadConfig => {
+                if let Some(disp) = gdk::Display::default() {
+                    self.theme.reload_config_and_accent(&disp, &[]);
+                }
+            }
+            Action::Text(t) => if let Some(s) = self.active_session() {
+                s.state.borrow().write_pty(t.as_bytes());
+            },
+            Action::Csi(c) => if let Some(s) = self.active_session() {
+                s.state.borrow().write_pty(format!("\x1b[{c}").as_bytes());
+            },
+            Action::Esc(e) => if let Some(s) = self.active_session() {
+                s.state.borrow().write_pty(format!("\x1b{e}").as_bytes());
+            },
+            Action::Ignore | Action::Unbind => {}
+        }
+    }
+}
+
+fn shorten_home(path: &str) -> String {
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() && path.starts_with(&home) {
+            let rest = &path[home.len()..];
+            if rest.is_empty() {
+                return "~".to_string();
+            }
+            if rest.starts_with('/') {
+                return format!("~{rest}");
+            }
+        }
+    }
+    path.to_string()
+}
+
+// Keep SplitFocus imported cleanly
+#[allow(dead_code)]
+fn _use_split_focus(_: SplitFocus) {}

@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# システムをまとめて更新する。
+#
+#   1. nixpkgs と home-manager を最新へ (flake.lock の更新)
+#   2. user / system の Flatpak アプリを各配置先で最新へ (一覧は modules/flatpak.nix)
+#   3. ビルドが通るか確認
+#
+# 反映 (switch) は行わない。ビルドの成否と変更内容を見てから、自分で
+#   sudo nixos-rebuild switch --flake /etc/nixos#nixos
+# を実行すること。
+# Flatpak は step2 で即時反映されるが、NixOS と Home Manager の設定は
+# switch 後に反映される。
+#
+# 独自パッケージは ./update.sh packages <list|check|update|build|validate>。
+# 日常の更新手順と追加方法は pkgs/README.md を参照。
+set -euo pipefail
+
+cd "$(dirname "$0")"
+
+run_package_update() {
+  local bin="${PACKAGE_UPDATE_BIN:-}"
+  if [[ -z "$bin" ]]; then
+    # Use this checkout's engine even when a different system generation is active.
+    local out
+    out=$(nix build --no-link --print-out-paths --no-update-lock-file .#package-update-rs)
+    bin="$out/bin/package-update"
+  fi
+  "$bin" --root "$(pwd)" "$@"
+}
+
+# 個別操作では OS/Flatpak の更新やシステム全体のビルドへ進まない。
+case "${1:-system}" in
+  packages)
+    shift
+    run_package_update "$@"
+    exit $?
+    ;;
+  -h|--help|help)
+    cat <<'EOF'
+使い方:
+  ./update.sh                           OS/HM・Flatpak 更新と全体ビルド
+  ./update.sh system                    同上 (switch は別途実行)
+  ./update.sh packages list             独自パッケージと更新方法の一覧
+  ./update.sh packages check            自動更新対象の候補を並列確認
+  ./update.sh packages update NAME...   指定した配布物の版とハッシュを更新
+  ./update.sh packages build NAME...    指定したパッケージだけをビルド
+  ./update.sh packages validate         台帳・ロック情報の整合性を確認
+詳細: pkgs/README.md
+EOF
+    exit 0
+    ;;
+  system)
+    if [[ $# -gt 0 ]]; then shift; fi
+    if [[ $# -ne 0 ]]; then
+      echo "system は引数を取りません。./update.sh --help を参照してください。" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "不明な操作: $1。./update.sh --help を参照してください。" >&2
+    exit 2
+    ;;
+esac
+
+# Ringo デスクトップ基盤 (desktop/ringo/core/) は nixpkgs から切り離して固定している。
+
+echo "== 1/3  nixpkgs と home-manager を更新 =="
+
+# flake.lock のバックアップを作成
+backup_lock=$(mktemp /tmp/flake.lock.backup.XXXXXX)
+cp flake.lock "$backup_lock"
+echo "  バックアップ作成: $backup_lock"
+
+# 失敗時にバックアップを保持し、復元手順を表示する EXIT ハンドラ
+cleanup_backup() {
+  local exit_code=$?
+  if [[ $exit_code -ne 0 ]]; then
+    echo "エラーが発生しました (exit code: $exit_code)。" >&2
+    echo "バックアップは保持されています: $backup_lock" >&2
+    echo "復元するには: cp '$backup_lock' flake.lock" >&2
+  else
+    # 成功時はバックアップを削除
+    rm -f "$backup_lock"
+  fi
+  exit $exit_code
+}
+trap cleanup_backup EXIT
+
+# nixpkgs と home-manager を更新
+if ! nix flake update nixpkgs home-manager; then
+  echo "エラー: nix flake update が失敗しました。" >&2
+  echo "バックアップを復元するには: cp '$backup_lock' flake.lock" >&2
+  exit 1
+fi
+
+echo
+echo "== 2/3  Flatpak アプリを更新 =="
+# Home Manager と NixOS の管理サービスをそれぞれ実行する。毎日の
+# タイマーと同じ実体が、配備済みの宣言に沿って各 scope を同期する。
+# list-unit-files は対象が無くても成功しうるため、LoadState を確認する。
+update_flatpak_scope() {
+  local scope=$1 load_state installed_apps
+  local -a manager_args=()
+  if [[ "$scope" == user ]]; then manager_args=(--user); fi
+
+  load_state=$(systemctl "${manager_args[@]}" show \
+    --property=LoadState --value flatpak-managed-install-timer.service 2>/dev/null || true)
+  if [[ "$load_state" == loaded ]]; then
+    echo "  $scope: 宣言管理サービスを実行"
+    # system scope の権限確認は systemctl / polkit に任せる。
+    systemctl "${manager_args[@]}" start flatpak-managed-install-timer.service
+    echo "  $scope: 完了 (journalctl ${manager_args[*]} -u flatpak-managed-install-timer)"
+  else
+    # switch 前などで管理サービスが未配備なら、既存アプリだけを更新する。
+    # scope 間の移動や、新しい宣言のインストール・削除は行わない。
+    installed_apps=$(flatpak list "--$scope" --app --columns=application)
+    if [[ -n "$installed_apps" ]]; then
+      echo "  $scope: 管理サービスが未配備のため、既存アプリを更新"
+      flatpak update "--$scope" --noninteractive
+    else
+      echo "  $scope: 管理サービス・インストール済みアプリなし"
+    fi
+  fi
+}
+
+update_flatpak_scope user
+update_flatpak_scope system
+
+echo
+echo "== 3/3  ビルド確認 =="
+# --no-link: result シンボリックリンクを作らない (git の作業ツリーを汚さない)
+if nix build --no-link --no-update-lock-file .#nixosConfigurations.nixos.config.system.build.toplevel; then
+  echo "  ビルド成功"
+else
+  echo "ビルドに失敗した。flake.lock を元に戻すには:" >&2
+  echo "  cp '$backup_lock' flake.lock" >&2
+  exit 1
+fi
+
+echo
+echo "== 変更内容 =="
+if cmp -s "$backup_lock" flake.lock; then
+  echo "  nixpkgs/home-manager に変更なし (既に最新)"
+fi
+run_package_update flake-diff "$backup_lock" flake.lock
+
+echo
+echo "Ringo デスクトップ基盤は desktop/ringo/core/ に固定されているため、nixpkgs の GNOME 更新の影響は受けません。"
+
+echo "問題なければ次を実行して反映する:"
+echo "  sudo nixos-rebuild switch --flake /etc/nixos#nixos"
+echo
+echo "反映後、変更をコミットしておくこと:"
+echo "  git -C $(pwd) add flake.lock && git -C $(pwd) commit -m 'nixpkgs, home-manager と Flatpak を更新'"

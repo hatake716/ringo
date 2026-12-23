@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>Spotlight</title>
+  <desc>macOS 風の角丸スクエアに、ガラスの虫眼鏡を重ねた検索アイコン</desc>
+  <defs>
+    <!-- 土台。macOS のアイコンは上が明るく下が沈む縦のグラデーション。 -->
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5B6470"/>
+      <stop offset="0.5" stop-color="#39414C"/>
+      <stop offset="1" stop-color="#20262F"/>
+    </linearGradient>
+
+    <!-- 土台のふちに乗る光。上辺だけ強く光らせて厚みを出す。 -->
+    <linearGradient id="tile-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.55"/>
+      <stop offset="0.35" stop-color="#FFFFFF" stop-opacity="0.10"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.16"/>
+    </linearGradient>
+
+    <!-- 土台上部の艶。液体ガラスらしさはこの一枚がほとんどを担う。 -->
+    <linearGradient id="tile-gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- レンズの中身。奥ほど青く沈ませて、ガラスの厚みを見せる。 -->
+    <radialGradient id="lens" cx="36%" cy="30%" r="82%">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.62"/>
+      <stop offset="0.45" stop-color="#CFE3FF" stop-opacity="0.30"/>
+      <stop offset="1" stop-color="#1E90FF" stop-opacity="0.20"/>
+    </radialGradient>
+
+    <!-- レンズのふち。金属ではなくガラスの縁として、光の当たる側だけ白く。 -->
+    <linearGradient id="lens-rim" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="0.45" stop-color="#EAF2FF" stop-opacity="0.72"/>
+      <stop offset="1" stop-color="#9FB4CC" stop-opacity="0.60"/>
+    </linearGradient>
+
+    <!-- 持ち手。上面に光、下面に影を置いて円柱に見せる。 -->
+    <linearGradient id="handle" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.98"/>
+      <stop offset="0.5" stop-color="#E4ECF6" stop-opacity="0.92"/>
+      <stop offset="1" stop-color="#9AAEC4" stop-opacity="0.92"/>
+    </linearGradient>
+
+    <!-- レンズ内側の上端に溜まる光。ガラス玉の定番の表現。 -->
+    <linearGradient id="lens-gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.85"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- 虫眼鏡が土台に落とす影。 -->
+    <filter id="drop" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4"
+                    flood-color="#0A0F16" flood-opacity="0.55"/>
+    </filter>
+
+    <!-- レンズの中だけを光らせるための切り抜き。 -->
+    <clipPath id="lens-clip">
+      <circle cx="55" cy="55" r="25"/>
+    </clipPath>
+  </defs>
+
+  <!-- 土台: macOS Big Sur 以降の角丸スクエア (squircle 相当の丸み)。 -->
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#tile)"/>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#tile-gloss)"/>
+  <rect x="8.75" y="8.75" width="110.5" height="110.5" rx="25.25"
+        fill="none" stroke="url(#tile-rim)" stroke-width="1.5"/>
+
+  <!-- 虫眼鏡。持ち手を先に描き、レンズを上に重ねて接合部を隠す。 -->
+  <g filter="url(#drop)">
+    <!-- 持ち手。レンズの中心から右下へ。 -->
+    <line x1="73" y1="73" x2="94" y2="94"
+          stroke="#66788C" stroke-opacity="0.55"
+          stroke-width="13" stroke-linecap="round"/>
+    <line x1="73" y1="73" x2="94" y2="94"
+          stroke="url(#handle)"
+          stroke-width="10" stroke-linecap="round"/>
+    <!-- 持ち手の上面に走るハイライト。 -->
+    <line x1="74" y1="71" x2="92" y2="89"
+          stroke="#FFFFFF" stroke-opacity="0.75"
+          stroke-width="2.5" stroke-linecap="round"/>
+
+    <!-- レンズ本体。 -->
+    <circle cx="55" cy="55" r="25" fill="url(#lens)"/>
+    <g clip-path="url(#lens-clip)">
+      <!-- 内側上端の光の溜まり。 -->
+      <ellipse cx="55" cy="38" rx="23" ry="14" fill="url(#lens-gloss)"/>
+      <!-- ガラスを横切る反射。液体ガラスの質感はこの斜めの帯が決める。 -->
+      <path d="M31 66 L58 30 L70 30 L38 74 Z"
+            fill="#FFFFFF" fill-opacity="0.20"/>
+      <path d="M40 74 L72 32 L77 32 L47 76 Z"
+            fill="#FFFFFF" fill-opacity="0.12"/>
+    </g>
+    <!-- レンズのふち。二重にして、内側に薄い線を足し厚みを見せる。 -->
+    <circle cx="55" cy="55" r="25" fill="none"
+            stroke="url(#lens-rim)" stroke-width="7"/>
+    <circle cx="55" cy="55" r="21.5" fill="none"
+            stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="1.5"/>
+    <!-- ふちの左上に乗る強い光点。 -->
+    <path d="M38 42 A25 25 0 0 1 52 31"
+          fill="none" stroke="#FFFFFF" stroke-opacity="0.9"
+          stroke-width="3" stroke-linecap="round"/>
+  </g>
+</svg>

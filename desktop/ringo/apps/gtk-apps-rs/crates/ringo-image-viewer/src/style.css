@@ -1,0 +1,44 @@
+/* Ringo Image Viewer — Liquid Glass & Matugen accent styling */
+
+window.ringo-img-window {
+  background-color: rgba(242, 242, 245, 0.96);
+}
+
+.ringo-img-header {
+  background-color: rgba(246, 246, 248, 0.72);
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: none;
+}
+
+.ringo-img-hud {
+  background-color: rgba(246, 246, 248, 0.76);
+  border: 1px solid rgba(0, 0, 0, 0.10);
+  border-radius: 999px;
+  padding: 4px 10px;
+}
+
+.ringo-img-hud button.toggled,
+button.ringo-img-accent-active {
+  background-color: @accent_bg_color;
+  color: @accent_fg_color;
+}
+
+.ringo-img-empty {
+  color: alpha(currentColor, 0.65);
+}
+
+@media (prefers-color-scheme: dark) {
+  window.ringo-img-window {
+    background-color: rgba(22, 24, 30, 0.96);
+  }
+
+  .ringo-img-header {
+    background-color: rgba(38, 41, 49, 0.72);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  .ringo-img-hud {
+    background-color: rgba(38, 41, 49, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+  }
+}

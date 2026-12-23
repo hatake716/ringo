@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="body" x2=".85" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#8ddcff"/><stop offset=".5" stop-color="#4091d7"/><stop offset="1" stop-color="#3657af"/>
+    </linearGradient>
+    <linearGradient id="edge" x2="0" y2="1"><stop stop-color="#dbfaff"/><stop offset="1" stop-color="#3059a4"/></linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2=".8" y2="1">
+      <stop stop-color="#6cadd0"/><stop offset=".47" stop-color="#38668b"/><stop offset="1" stop-color="#214468"/>
+    </linearGradient>
+    <linearGradient id="trace" x2="1" y2=".25"><stop stop-color="#b0f1fc"/><stop offset="1" stop-color="#fff"/></linearGradient>
+  </defs>
+  <rect x="9" y="11" width="110" height="110" rx="26" fill="#1b3158" opacity=".22"/>
+  <rect x="9" y="8" width="110" height="110" rx="26" fill="url(#body)" stroke="url(#edge)" stroke-width="2"/>
+  <rect x="22" y="29" width="84" height="69" rx="14" fill="#184976" opacity=".32"/>
+  <rect x="22" y="26" width="84" height="69" rx="14" fill="url(#glass)" stroke="#c7ebff" stroke-opacity=".85" stroke-width="2.5"/>
+  <path d="M25 44q0-15 13-15h52q11 0 13 10c-29-3-51 13-78 9z" fill="#fff" opacity=".10"/>
+  <path d="M32 66h13l8-18 11 29 10-37 8 24h14" fill="none" stroke="#143b69" stroke-opacity=".6" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round" transform="translate(0 2)"/>
+  <path d="M32 66h13l8-18 11 29 10-37 8 24h14" fill="none" stroke="url(#trace)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M52 104h24" fill="none" stroke="#dcf4ff" stroke-opacity=".8" stroke-width="3" stroke-linecap="round"/>
+</svg>

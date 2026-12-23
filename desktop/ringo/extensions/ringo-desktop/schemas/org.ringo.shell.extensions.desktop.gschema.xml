@@ -1,0 +1,146 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  macos-desktop の設定。
+
+  外観に関わる値はすべてコード側に固定してある (desktop/macos-theme.nix の
+  dconf で持っていたものを、この拡張が抱え込んだ)。利用者が変えられるのは
+  Dock の出しかた・拡大倍率、Liquid Glass の濃さ、アクセントカラー、外観の
+  「自動」など。設定アプリ (pkgs/system-settings-rs.nix) の「デスクトップ」と
+  「外観」から読み書きする。
+
+  ここに項目を足すときは、設定アプリ側の schema.rs にも足すこと。片方だけだと
+  アプリに出ないか、出ても書き込み先が無くて落ちる。
+-->
+<schemalist>
+  <schema id="org.ringo.shell.extensions.desktop"
+          path="/org/ringo/shell/extensions/desktop/">
+
+    <key name="dock-visible" type="b">
+      <default>true</default>
+      <summary>Dock を表示する</summary>
+      <description>
+        false にすると Dock を出さない。macOS の「Dock を自動的に表示/非表示」
+        とは別で、こちらは Dock そのものの有無を決める。
+      </description>
+    </key>
+
+    <key name="dock-autohide" type="b">
+      <default>true</default>
+      <summary>Dock を自動的に表示/非表示</summary>
+      <description>
+        true のとき、使用していない Dock を画面下へ隠す。ポインタを画面下端の
+        2px まで寄せるか、下端へ押し付けると戻る。false なら通常画面では出した
+        ままになるが、フルスクリーン中は画面端へ自動的に隠す。
+      </description>
+    </key>
+
+    <key name="dock-magnification-scale" type="d">
+      <range min="1.0" max="3.0"/>
+      <default>1.42</default>
+      <summary>Dock アイコンの拡大倍率</summary>
+      <description>
+        Dock のアイコンにマウスポインタを寄せたときの最大拡大倍率。1.0 で拡大
+        しない (等倍)、3.0 で最大 3 倍まで拡大する。Pulsar Dock 統合時は
+        HostDock が dash-to-dock の dock-magnification と
+        magnification-size-factor へ同期し、フォールバックの自作 Dock でも
+        同じ倍率を使う。
+      </description>
+    </key>
+
+    <key name="glass-tint" type="d">
+      <range min="0.0" max="1.0"/>
+      <default>0.6</default>
+      <summary>Liquid Glass の濃さ</summary>
+      <description>
+        macOS 27 のシステム設定 > 外観 にある Liquid Glass のスライダーに
+        あたる。0.0 で最も透明、1.0 で最も色付き (不透明寄り) になる。
+        メニューバー、メニュー、コントロールセンター、通知、OSD、Dock の
+        地の色がこの値に従う (換算式は lib/glass.js)。Spotlight・AirDrop・
+        このコンピュータについての面も、各アプリの glass.py が従わせる。
+      </description>
+    </key>
+
+    <key name="accent-color-choice" type="s">
+      <choices>
+        <choice value="multicolor"/>
+        <choice value="blue"/>
+        <choice value="purple"/>
+        <choice value="pink"/>
+        <choice value="red"/>
+        <choice value="orange"/>
+        <choice value="yellow"/>
+        <choice value="green"/>
+        <choice value="graphite"/>
+        <choice value="manual"/>
+      </choices>
+      <default>'multicolor'</default>
+      <summary>macOS のアクセントカラー</summary>
+      <description>
+        設定アプリの外観にある macOS 風のアクセントカラー選択。multicolor は
+        現在の壁紙から Matugen (Material You) パレットを自動抽出して全アプリへ
+        反映する動的モードを意味する。graphite は native slate へ対応する。
+        native 値がスキーマ外の値や外部変更のときはこの選択を強制せず、
+        システムのカラーとして表示する。
+      </description>
+    </key>
+
+    <key name="multicolor-native-accent" type="s">
+      <default>''</default>
+      <summary>マルチカラーが最後に自動設定したネイティブアクセント</summary>
+      <description>
+        accent-color-choice が multicolor の間に壁紙から決定して
+        org.gnome.desktop.interface accent-color へ書いた最後の値を保持する。
+        外部ツールによる accent-color 上書きを検知するために使う。
+      </description>
+    </key>
+
+    <key name="manual-accent-palette" type="s">
+      <default>''</default>
+      <summary>手動設定のアクセント・配色パレット (JSON)</summary>
+      <description>
+        accent-color-choice が manual のときに適用する Light/Dark 各色ロールの
+        カラーコードおよび選択済み Neovim カラーテーマ ID を JSON で保持する。
+      </description>
+    </key>
+
+    <key name="appearance-auto" type="b">
+      <default>false</default>
+      <summary>外観を日の出・日の入りで自動的に切り替える</summary>
+      <description>
+        macOS のシステム設定 > 外観 の「自動」にあたる。true の間、日の出から
+        日の入りまではライト、それ以外はダークになるよう、この拡張
+        (lib/appearance.js) が org.gnome.desktop.interface の color-scheme を
+        prefer-light / prefer-dark に書き換える。時刻は time.timeZone の代表
+        地点 (zone1970.tab) から NOAA の式 (lib/sun.js) で求め、座標が分から
+        なければ 7:00 / 19:00 で切り替える。書くのは境目・拡張の有効化・
+        スリープからの復帰・このキーが true になった時だけ。自動のまま外観を
+        手で切り替えると false に戻る (設定アプリで「自動」を選び直すまで
+        手動のまま)。仕組みは desktop/APPEARANCE.md の 2。
+      </description>
+    </key>
+
+    <key name="tiling-window-mode" type="b">
+      <default>false</default>
+      <summary>タイリングウィンドウモード</summary>
+      <description>
+        true のとき、開いたウィンドウをタイリングアシスタントに強制的に従って重なりなく自動配置する。
+        ウィンドウが 1 枚だけのときは最大化、複数枚のときは画面を重なりなく分割し、開閉や位置入れ替えを滑らかにアニメーションする。
+      </description>
+    </key>
+
+    <key name="app-icon-style" type="s">
+      <choices>
+        <choice value="default"/>
+        <choice value="pixel-art"/>
+      </choices>
+      <default>'default'</default>
+      <summary>アプリアイコンのスタイル</summary>
+      <description>
+        システム設定の外観にある「アプリアイコン」の選択。default は現在の
+        iPhone 風のアプリアイコンを使用し、pixel-art は iPhone 風アイコンから
+        生成した 16bit ゲーム機風のピクセルアートアイコンに切り替える。
+      </description>
+    </key>
+
+  </schema>
+</schemalist>

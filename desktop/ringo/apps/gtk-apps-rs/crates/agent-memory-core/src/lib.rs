@@ -1,0 +1,11 @@
+//! CLI・MCP・フック・GUI で共有する `agent-memory` 非 GTK コアライブラリ。
+
+pub mod adapters;
+pub mod frontmatter;
+pub mod index;
+pub mod install;
+pub mod notes;
+pub mod paths;
+pub mod query;
+pub mod recall;
+pub mod scrub;

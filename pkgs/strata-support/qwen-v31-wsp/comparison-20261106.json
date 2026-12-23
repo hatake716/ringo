@@ -1,0 +1,1184 @@
+{
+  "positive_delta": "candidate raises reference continuation log probability; not an accuracy score",
+  "content_filter": "Exclude tokenizer-defined special tokens and whitespace-only tokens; retain punctuation and UTF-8 fragments. This is not a proof of semantic correctness.",
+  "corpus_sha256": "f57930213f4a85855729642c0f2a5f57cdcad457229e3ac89e1ec4e368c8a8fc",
+  "config_sha256": "269db2143602a76ee78a3f2e4dc2f66ff28f671c56cc0ae0f1b28d3ab622c6cf",
+  "overall": [
+    {
+      "id": "cal-ja-cache",
+      "split": "calibration",
+      "group": "ja",
+      "tokens": 45,
+      "mean_delta": 0.017922457711111096,
+      "baseline_nll": 1.3746971378888893,
+      "candidate_nll": 1.3567746801777778
+    },
+    {
+      "id": "cal-ja-cache",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 12,
+      "mean_delta": -0.025005362249999805,
+      "baseline_nll": 4.921476516083332,
+      "candidate_nll": 4.946481878333333
+    },
+    {
+      "id": "cal-ja-fact",
+      "split": "calibration",
+      "group": "ja",
+      "tokens": 14,
+      "mean_delta": -0.014993320285714271,
+      "baseline_nll": 0.17660519707142855,
+      "candidate_nll": 0.19159851735714284
+    },
+    {
+      "id": "cal-ja-fact",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 15,
+      "mean_delta": -0.007623145266666743,
+      "baseline_nll": 3.3788233299333337,
+      "candidate_nll": 3.386446475199999
+    },
+    {
+      "id": "cal-code-unique",
+      "split": "calibration",
+      "group": "code",
+      "tokens": 48,
+      "mean_delta": -0.0011640423749999993,
+      "baseline_nll": 0.047039410437500005,
+      "candidate_nll": 0.048203452812499985
+    },
+    {
+      "id": "cal-code-unique",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 16,
+      "mean_delta": 0.005864252562500111,
+      "baseline_nll": 3.011365952625,
+      "candidate_nll": 3.0055017000624997
+    },
+    {
+      "id": "cal-code-div",
+      "split": "calibration",
+      "group": "code",
+      "tokens": 28,
+      "mean_delta": 0.0018523142500000023,
+      "baseline_nll": 0.10506124560714288,
+      "candidate_nll": 0.10320893135714285
+    },
+    {
+      "id": "cal-code-div",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 12,
+      "mean_delta": -0.04969946158333353,
+      "baseline_nll": 3.6156849190833333,
+      "candidate_nll": 3.665384380666666
+    },
+    {
+      "id": "test-ja-backup",
+      "split": "heldout",
+      "group": "ja",
+      "tokens": 46,
+      "mean_delta": 0.0008457405434782665,
+      "baseline_nll": 1.3719035572826086,
+      "candidate_nll": 1.3710578167391305
+    },
+    {
+      "id": "test-ja-backup",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 14,
+      "mean_delta": -0.03699982585714291,
+      "baseline_nll": 4.282502566428572,
+      "candidate_nll": 4.319502392285715
+    },
+    {
+      "id": "test-ja-fact",
+      "split": "heldout",
+      "group": "ja",
+      "tokens": 15,
+      "mean_delta": -0.0007010645999999983,
+      "baseline_nll": 0.14040276473333338,
+      "candidate_nll": 0.14110382933333332
+    },
+    {
+      "id": "test-ja-fact",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 13,
+      "mean_delta": 0.1010661273076922,
+      "baseline_nll": 3.866439593307692,
+      "candidate_nll": 3.7653734660000002
+    },
+    {
+      "id": "test-code-chunks",
+      "split": "heldout",
+      "group": "code",
+      "tokens": 48,
+      "mean_delta": -0.007199035041666665,
+      "baseline_nll": 0.07926289208333333,
+      "candidate_nll": 0.08646192712500002
+    },
+    {
+      "id": "test-code-chunks",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 17,
+      "mean_delta": 0.005960601058823527,
+      "baseline_nll": 3.7882711165294114,
+      "candidate_nll": 3.7823105154705883
+    },
+    {
+      "id": "test-code-count",
+      "split": "heldout",
+      "group": "code",
+      "tokens": 55,
+      "mean_delta": 0.0013228320000000001,
+      "baseline_nll": 0.10647349289090913,
+      "candidate_nll": 0.1051506608909091
+    },
+    {
+      "id": "test-code-count",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 16,
+      "mean_delta": 0.02110093481249989,
+      "baseline_nll": 3.2300466888125,
+      "candidate_nll": 3.208945754
+    },
+    {
+      "id": "cal-tool-read",
+      "split": "calibration",
+      "group": "tool",
+      "tokens": 28,
+      "mean_delta": -1.3111000000000002e-05,
+      "baseline_nll": 0.00016657039285714287,
+      "candidate_nll": 0.00017968139285714284
+    },
+    {
+      "id": "cal-tool-read",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 15,
+      "mean_delta": -0.3332183709999999,
+      "baseline_nll": 3.668345163066667,
+      "candidate_nll": 4.001563534066666
+    },
+    {
+      "id": "cal-tool-weather",
+      "split": "calibration",
+      "group": "tool",
+      "tokens": 40,
+      "mean_delta": -0.0022350907249999983,
+      "baseline_nll": 0.0061999538000000005,
+      "candidate_nll": 0.008435044525
+    },
+    {
+      "id": "cal-tool-weather",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 17,
+      "mean_delta": -0.22011158047058818,
+      "baseline_nll": 3.605683613647059,
+      "candidate_nll": 3.8257951941176467
+    },
+    {
+      "id": "test-tool-search",
+      "split": "heldout",
+      "group": "tool",
+      "tokens": 52,
+      "mean_delta": 0.0011215080192307691,
+      "baseline_nll": 0.0034686457499999994,
+      "candidate_nll": 0.0023471377307692307
+    },
+    {
+      "id": "test-tool-search",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 15,
+      "mean_delta": -0.03708620686666659,
+      "baseline_nll": 2.699720490466667,
+      "candidate_nll": 2.7368066973333334
+    },
+    {
+      "id": "test-tool-math",
+      "split": "heldout",
+      "group": "tool",
+      "tokens": 37,
+      "mean_delta": -0.0006719308108108109,
+      "baseline_nll": 0.0009126068918918919,
+      "candidate_nll": 0.0015845377027027025
+    },
+    {
+      "id": "test-tool-math",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 12,
+      "mean_delta": -0.18261090916666656,
+      "baseline_nll": 3.6108456854166673,
+      "candidate_nll": 3.793456594583333
+    }
+  ],
+  "content_tokens": [
+    {
+      "id": "cal-ja-cache",
+      "split": "calibration",
+      "group": "ja",
+      "tokens": 43,
+      "mean_delta": 0.01872432393023254,
+      "baseline_nll": 1.4385642656744189,
+      "candidate_nll": 1.419839941744186
+    },
+    {
+      "id": "cal-ja-cache",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 10,
+      "mean_delta": -0.02800504069999977,
+      "baseline_nll": 5.822314511799999,
+      "candidate_nll": 5.850319552499999
+    },
+    {
+      "id": "cal-ja-fact",
+      "split": "calibration",
+      "group": "ja",
+      "tokens": 12,
+      "mean_delta": -0.017494011083333316,
+      "baseline_nll": 0.20602640483333332,
+      "candidate_nll": 0.22352041591666663
+    },
+    {
+      "id": "cal-ja-fact",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 13,
+      "mean_delta": 0.007469640076922989,
+      "baseline_nll": 3.804867615384616,
+      "candidate_nll": 3.7973979753076916
+    },
+    {
+      "id": "cal-code-unique",
+      "split": "calibration",
+      "group": "code",
+      "tokens": 32,
+      "mean_delta": -0.001815042749999999,
+      "baseline_nll": 0.06983698584375,
+      "candidate_nll": 0.07165202859375
+    },
+    {
+      "id": "cal-code-unique",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 14,
+      "mean_delta": 0.007836128928571554,
+      "baseline_nll": 3.425635805071429,
+      "candidate_nll": 3.417799676142858
+    },
+    {
+      "id": "cal-code-div",
+      "split": "calibration",
+      "group": "code",
+      "tokens": 19,
+      "mean_delta": 0.002999522894736845,
+      "baseline_nll": 0.15055316942105262,
+      "candidate_nll": 0.1475536465263158
+    },
+    {
+      "id": "cal-code-div",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 10,
+      "mean_delta": -0.06132424910000023,
+      "baseline_nll": 4.2883196333,
+      "candidate_nll": 4.3496438824
+    },
+    {
+      "id": "test-ja-backup",
+      "split": "heldout",
+      "group": "ja",
+      "tokens": 44,
+      "mean_delta": 0.0008937356818181877,
+      "baseline_nll": 1.4342450620454548,
+      "candidate_nll": 1.4333513263636364
+    },
+    {
+      "id": "test-ja-backup",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 12,
+      "mean_delta": -0.04583648325000008,
+      "baseline_nll": 4.90964724975,
+      "candidate_nll": 4.955483733
+    },
+    {
+      "id": "test-ja-fact",
+      "split": "heldout",
+      "group": "ja",
+      "tokens": 13,
+      "mean_delta": -0.0008099842307692285,
+      "baseline_nll": 0.1619954676153846,
+      "candidate_nll": 0.1628054518461538
+    },
+    {
+      "id": "test-ja-fact",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 11,
+      "mean_delta": 0.11784799209090896,
+      "baseline_nll": 4.507156992363637,
+      "candidate_nll": 4.3893090002727275
+    },
+    {
+      "id": "test-code-chunks",
+      "split": "heldout",
+      "group": "code",
+      "tokens": 39,
+      "mean_delta": -0.009151379076923071,
+      "baseline_nll": 0.0950829307948718,
+      "candidate_nll": 0.10423430987179487
+    },
+    {
+      "id": "test-code-chunks",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 15,
+      "mean_delta": 0.009741067333333332,
+      "baseline_nll": 4.265997296066667,
+      "candidate_nll": 4.256256228733333
+    },
+    {
+      "id": "test-code-count",
+      "split": "heldout",
+      "group": "code",
+      "tokens": 40,
+      "mean_delta": 0.0019605771750000004,
+      "baseline_nll": 0.14259822755,
+      "candidate_nll": 0.14063765037499998
+    },
+    {
+      "id": "test-code-count",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 14,
+      "mean_delta": 0.021139604499999864,
+      "baseline_nll": 3.6489411791428568,
+      "candidate_nll": 3.6278015746428567
+    },
+    {
+      "id": "cal-tool-read",
+      "split": "calibration",
+      "group": "tool",
+      "tokens": 18,
+      "mean_delta": -3.052583333333333e-05,
+      "baseline_nll": 8.761277777777777e-05,
+      "candidate_nll": 0.00011813861111111111
+    },
+    {
+      "id": "cal-tool-read",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 13,
+      "mean_delta": -0.39087467661538444,
+      "baseline_nll": 4.198970616538461,
+      "candidate_nll": 4.589845293153846
+    },
+    {
+      "id": "cal-tool-weather",
+      "split": "calibration",
+      "group": "tool",
+      "tokens": 27,
+      "mean_delta": -0.0030488907777777765,
+      "baseline_nll": 0.008955245222222222,
+      "candidate_nll": 0.012004136
+    },
+    {
+      "id": "cal-tool-weather",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 15,
+      "mean_delta": -0.24780398239999993,
+      "baseline_nll": 4.0701228976,
+      "candidate_nll": 4.31792688
+    },
+    {
+      "id": "test-tool-search",
+      "split": "heldout",
+      "group": "tool",
+      "tokens": 36,
+      "mean_delta": 0.0010519994444444446,
+      "baseline_nll": 0.0030886978055555555,
+      "candidate_nll": 0.0020366983611111115
+    },
+    {
+      "id": "test-tool-search",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 13,
+      "mean_delta": -0.04237744684615376,
+      "baseline_nll": 3.0963051230769234,
+      "candidate_nll": 3.138682569923077
+    },
+    {
+      "id": "test-tool-math",
+      "split": "heldout",
+      "group": "tool",
+      "tokens": 25,
+      "mean_delta": -6.469784e-05,
+      "baseline_nll": 0.00021601263999999998,
+      "candidate_nll": 0.00028071048
+    },
+    {
+      "id": "test-tool-math",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 10,
+      "mean_delta": -0.22555596629999988,
+      "baseline_nll": 4.2995776029,
+      "candidate_nll": 4.525133569199999
+    }
+  ],
+  "summary": [
+    {
+      "metric": "overall",
+      "split": "calibration",
+      "group": "ja",
+      "cases": 2,
+      "tokens": 59,
+      "mean_delta": 0.0014645687126984127,
+      "min_case_delta": -0.014993320285714271,
+      "max_case_delta": 0.017922457711111096,
+      "per_case": {
+        "cal-ja-cache": 0.017922457711111096,
+        "cal-ja-fact": -0.014993320285714271
+      },
+      "repeat_mean_absolute_case_delta": 0.0,
+      "repeat_max_absolute_case_delta": 0.0,
+      "mean_exceeds_repeat_mean_absolute_variation": true,
+      "note": "One repeat estimates run variation only; this is not a statistical significance test."
+    },
+    {
+      "metric": "overall",
+      "split": "calibration",
+      "group": "code",
+      "cases": 2,
+      "tokens": 76,
+      "mean_delta": 0.00034413593750000154,
+      "min_case_delta": -0.0011640423749999993,
+      "max_case_delta": 0.0018523142500000023,
+      "per_case": {
+        "cal-code-unique": -0.0011640423749999993,
+        "cal-code-div": 0.0018523142500000023
+      },
+      "repeat_mean_absolute_case_delta": 0.0,
+      "repeat_max_absolute_case_delta": 0.0,
+      "mean_exceeds_repeat_mean_absolute_variation": true,
+      "note": "One repeat estimates run variation only; this is not a statistical significance test."
+    },
+    {
+      "metric": "overall",
+      "split": "calibration",
+      "group": "tool",
+      "cases": 2,
+      "tokens": 68,
+      "mean_delta": -0.0011241008624999992,
+      "min_case_delta": -0.0022350907249999983,
+      "max_case_delta": -1.3111000000000002e-05,
+      "per_case": {
+        "cal-tool-read": -1.3111000000000002e-05,
+        "cal-tool-weather": -0.0022350907249999983
+      },
+      "repeat_mean_absolute_case_delta": 0.0,
+      "repeat_max_absolute_case_delta": 0.0,
+      "mean_exceeds_repeat_mean_absolute_variation": false,
+      "note": "One repeat estimates run variation only; this is not a statistical significance test."
+    },
+    {
+      "metric": "overall",
+      "split": "calibration",
+      "group": "think_en",
+      "cases": 6,
+      "tokens": 87,
+      "mean_delta": -0.10496561133468135,
+      "min_case_delta": -0.3332183709999999,
+      "max_case_delta": 0.005864252562500111,
+      "per_case": {
+        "cal-ja-cache": -0.025005362249999805,
+        "cal-ja-fact": -0.007623145266666743,
+        "cal-code-unique": 0.005864252562500111,
+        "cal-code-div": -0.04969946158333353,
+        "cal-tool-read": -0.3332183709999999,
+        "cal-tool-weather": -0.22011158047058818
+      },
+      "repeat_mean_absolute_case_delta": 0.0,
+      "repeat_max_absolute_case_delta": 0.0,
+      "mean_exceeds_repeat_mean_absolute_variation": false,
+      "note": "One repeat estimates run variation only; this is not a statistical significance test."
+    },
+    {
+      "metric": "overall",
+      "split": "heldout",
+      "group": "ja",
+      "cases": 2,
+      "tokens": 61,
+      "mean_delta": 7.23379717391341e-05,
+      "min_case_delta": -0.0007010645999999983,
+      "max_case_delta": 0.0008457405434782665,
+      "per_case": {
+        "test-ja-backup": 0.0008457405434782665,
+        "test-ja-fact": -0.0007010645999999983
+      },
+      "repeat_mean_absolute_case_delta": 0.0,
+      "repeat_max_absolute_case_delta": 0.0,
+      "mean_exceeds_repeat_mean_absolute_variation": true,
+      "note": "One repeat estimates run variation only; this is not a statistical significance test."
+    },
+    {
+      "metric": "overall",
+      "split": "heldout",
+      "group": "code",
+      "cases": 2,
+      "tokens": 103,
+      "mean_delta": -0.0029381015208333324,
+      "min_case_delta": -0.007199035041666665,
+      "max_case_delta": 0.0013228320000000001,
+      "per_case": {
+        "test-code-chunks": -0.007199035041666665,
+        "test-code-count": 0.0013228320000000001
+      },
+      "repeat_mean_absolute_case_delta": 0.0,
+      "repeat_max_absolute_case_delta": 0.0,
+      "mean_exceeds_repeat_mean_absolute_variation": false,
+      "note": "One repeat estimates run variation only; this is not a statistical significance test."
+    },
+    {
+      "metric": "overall",
+      "split": "heldout",
+      "group": "tool",
+      "cases": 2,
+      "tokens": 89,
+      "mean_delta": 0.0002247886042099791,
+      "min_case_delta": -0.0006719308108108109,
+      "max_case_delta": 0.0011215080192307691,
+      "per_case": {
+        "test-tool-search": 0.0011215080192307691,
+        "test-tool-math": -0.0006719308108108109
+      },
+      "repeat_mean_absolute_case_delta": 0.0,
+      "repeat_max_absolute_case_delta": 0.0,
+      "mean_exceeds_repeat_mean_absolute_variation": true,
+      "note": "One repeat estimates run variation only; this is not a statistical significance test."
+    },
+    {
+      "metric": "overall",
+      "split": "heldout",
+      "group": "think_en",
+      "cases": 6,
+      "tokens": 87,
+      "mean_delta": -0.021428213118576744,
+      "min_case_delta": -0.18261090916666656,
+      "max_case_delta": 0.1010661273076922,
+      "per_case": {
+        "test-ja-backup": -0.03699982585714291,
+        "test-ja-fact": 0.1010661273076922,
+        "test-code-chunks": 0.005960601058823527,
+        "test-code-count": 0.02110093481249989,
+        "test-tool-search": -0.03708620686666659,
+        "test-tool-math": -0.18261090916666656
+      },
+      "repeat_mean_absolute_case_delta": 0.0,
+      "repeat_max_absolute_case_delta": 0.0,
+      "mean_exceeds_repeat_mean_absolute_variation": false,
+      "note": "One repeat estimates run variation only; this is not a statistical significance test."
+    },
+    {
+      "metric": "content_tokens",
+      "split": "calibration",
+      "group": "ja",
+      "cases": 2,
+      "tokens": 55,
+      "mean_delta": 0.0006151564234496126,
+      "min_case_delta": -0.017494011083333316,
+      "max_case_delta": 0.01872432393023254,
+      "per_case": {
+        "cal-ja-cache": 0.01872432393023254,
+        "cal-ja-fact": -0.017494011083333316
+      },
+      "repeat_mean_absolute_case_delta": 0.0,
+      "repeat_max_absolute_case_delta": 0.0,
+      "mean_exceeds_repeat_mean_absolute_variation": true,
+      "note": "One repeat estimates run variation only; this is not a statistical significance test."
+    },
+    {
+      "metric": "content_tokens",
+      "split": "calibration",
+      "group": "code",
+      "cases": 2,
+      "tokens": 51,
+      "mean_delta": 0.0005922400723684231,
+      "min_case_delta": -0.001815042749999999,
+      "max_case_delta": 0.002999522894736845,
+      "per_case": {
+        "cal-code-unique": -0.001815042749999999,
+        "cal-code-div": 0.002999522894736845
+      },
+      "repeat_mean_absolute_case_delta": 0.0,
+      "repeat_max_absolute_case_delta": 0.0,
+      "mean_exceeds_repeat_mean_absolute_variation": true,
+      "note": "One repeat estimates run variation only; this is not a statistical significance test."
+    },
+    {
+      "metric": "content_tokens",
+      "split": "calibration",
+      "group": "tool",
+      "cases": 2,
+      "tokens": 45,
+      "mean_delta": -0.001539708305555555,
+      "min_case_delta": -0.0030488907777777765,
+      "max_case_delta": -3.052583333333333e-05,
+      "per_case": {
+        "cal-tool-read": -3.052583333333333e-05,
+        "cal-tool-weather": -0.0030488907777777765
+      },
+      "repeat_mean_absolute_case_delta": 0.0,
+      "repeat_max_absolute_case_delta": 0.0,
+      "mean_exceeds_repeat_mean_absolute_variation": false,
+      "note": "One repeat estimates run variation only; this is not a statistical significance test."
+    },
+    {
+      "metric": "content_tokens",
+      "split": "calibration",
+      "group": "think_en",
+      "cases": 6,
+      "tokens": 75,
+      "mean_delta": -0.11878369663498163,
+      "min_case_delta": -0.39087467661538444,
+      "max_case_delta": 0.007836128928571554,
+      "per_case": {
+        "cal-ja-cache": -0.02800504069999977,
+        "cal-ja-fact": 0.007469640076922989,
+        "cal-code-unique": 0.007836128928571554,
+        "cal-code-div": -0.06132424910000023,
+        "cal-tool-read": -0.39087467661538444,
+        "cal-tool-weather": -0.24780398239999993
+      },
+      "repeat_mean_absolute_case_delta": 0.0,
+      "repeat_max_absolute_case_delta": 0.0,
+      "mean_exceeds_repeat_mean_absolute_variation": false,
+      "note": "One repeat estimates run variation only; this is not a statistical significance test."
+    },
+    {
+      "metric": "content_tokens",
+      "split": "heldout",
+      "group": "ja",
+      "cases": 2,
+      "tokens": 57,
+      "mean_delta": 4.187572552447961e-05,
+      "min_case_delta": -0.0008099842307692285,
+      "max_case_delta": 0.0008937356818181877,
+      "per_case": {
+        "test-ja-backup": 0.0008937356818181877,
+        "test-ja-fact": -0.0008099842307692285
+      },
+      "repeat_mean_absolute_case_delta": 0.0,
+      "repeat_max_absolute_case_delta": 0.0,
+      "mean_exceeds_repeat_mean_absolute_variation": true,
+      "note": "One repeat estimates run variation only; this is not a statistical significance test."
+    },
+    {
+      "metric": "content_tokens",
+      "split": "heldout",
+      "group": "code",
+      "cases": 2,
+      "tokens": 79,
+      "mean_delta": -0.0035954009509615355,
+      "min_case_delta": -0.009151379076923071,
+      "max_case_delta": 0.0019605771750000004,
+      "per_case": {
+        "test-code-chunks": -0.009151379076923071,
+        "test-code-count": 0.0019605771750000004
+      },
+      "repeat_mean_absolute_case_delta": 0.0,
+      "repeat_max_absolute_case_delta": 0.0,
+      "mean_exceeds_repeat_mean_absolute_variation": false,
+      "note": "One repeat estimates run variation only; this is not a statistical significance test."
+    },
+    {
+      "metric": "content_tokens",
+      "split": "heldout",
+      "group": "tool",
+      "cases": 2,
+      "tokens": 61,
+      "mean_delta": 0.0004936508022222223,
+      "min_case_delta": -6.469784e-05,
+      "max_case_delta": 0.0010519994444444446,
+      "per_case": {
+        "test-tool-search": 0.0010519994444444446,
+        "test-tool-math": -6.469784e-05
+      },
+      "repeat_mean_absolute_case_delta": 0.0,
+      "repeat_max_absolute_case_delta": 0.0,
+      "mean_exceeds_repeat_mean_absolute_variation": true,
+      "note": "One repeat estimates run variation only; this is not a statistical significance test."
+    },
+    {
+      "metric": "content_tokens",
+      "split": "heldout",
+      "group": "think_en",
+      "cases": 6,
+      "tokens": 75,
+      "mean_delta": -0.02750687207865193,
+      "min_case_delta": -0.22555596629999988,
+      "max_case_delta": 0.11784799209090896,
+      "per_case": {
+        "test-ja-backup": -0.04583648325000008,
+        "test-ja-fact": 0.11784799209090896,
+        "test-code-chunks": 0.009741067333333332,
+        "test-code-count": 0.021139604499999864,
+        "test-tool-search": -0.04237744684615376,
+        "test-tool-math": -0.22555596629999988
+      },
+      "repeat_mean_absolute_case_delta": 0.0,
+      "repeat_max_absolute_case_delta": 0.0,
+      "mean_exceeds_repeat_mean_absolute_variation": false,
+      "note": "One repeat estimates run variation only; this is not a statistical significance test."
+    }
+  ],
+  "overall_baseline_repeat": [
+    {
+      "id": "cal-ja-cache",
+      "split": "calibration",
+      "group": "ja",
+      "tokens": 45,
+      "mean_delta": 0.0,
+      "baseline_nll": 1.3746971378888893,
+      "candidate_nll": 1.3746971378888893
+    },
+    {
+      "id": "cal-ja-cache",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 12,
+      "mean_delta": 0.0,
+      "baseline_nll": 4.921476516083332,
+      "candidate_nll": 4.921476516083332
+    },
+    {
+      "id": "cal-ja-fact",
+      "split": "calibration",
+      "group": "ja",
+      "tokens": 14,
+      "mean_delta": 0.0,
+      "baseline_nll": 0.17660519707142855,
+      "candidate_nll": 0.17660519707142855
+    },
+    {
+      "id": "cal-ja-fact",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 15,
+      "mean_delta": 0.0,
+      "baseline_nll": 3.3788233299333337,
+      "candidate_nll": 3.3788233299333337
+    },
+    {
+      "id": "cal-code-unique",
+      "split": "calibration",
+      "group": "code",
+      "tokens": 48,
+      "mean_delta": 0.0,
+      "baseline_nll": 0.047039410437500005,
+      "candidate_nll": 0.047039410437500005
+    },
+    {
+      "id": "cal-code-unique",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 16,
+      "mean_delta": 0.0,
+      "baseline_nll": 3.011365952625,
+      "candidate_nll": 3.011365952625
+    },
+    {
+      "id": "cal-code-div",
+      "split": "calibration",
+      "group": "code",
+      "tokens": 28,
+      "mean_delta": 0.0,
+      "baseline_nll": 0.10506124560714288,
+      "candidate_nll": 0.10506124560714288
+    },
+    {
+      "id": "cal-code-div",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 12,
+      "mean_delta": 0.0,
+      "baseline_nll": 3.6156849190833333,
+      "candidate_nll": 3.6156849190833333
+    },
+    {
+      "id": "test-ja-backup",
+      "split": "heldout",
+      "group": "ja",
+      "tokens": 46,
+      "mean_delta": 0.0,
+      "baseline_nll": 1.3719035572826086,
+      "candidate_nll": 1.3719035572826086
+    },
+    {
+      "id": "test-ja-backup",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 14,
+      "mean_delta": 0.0,
+      "baseline_nll": 4.282502566428572,
+      "candidate_nll": 4.282502566428572
+    },
+    {
+      "id": "test-ja-fact",
+      "split": "heldout",
+      "group": "ja",
+      "tokens": 15,
+      "mean_delta": 0.0,
+      "baseline_nll": 0.14040276473333338,
+      "candidate_nll": 0.14040276473333338
+    },
+    {
+      "id": "test-ja-fact",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 13,
+      "mean_delta": 0.0,
+      "baseline_nll": 3.866439593307692,
+      "candidate_nll": 3.866439593307692
+    },
+    {
+      "id": "test-code-chunks",
+      "split": "heldout",
+      "group": "code",
+      "tokens": 48,
+      "mean_delta": 0.0,
+      "baseline_nll": 0.07926289208333333,
+      "candidate_nll": 0.07926289208333333
+    },
+    {
+      "id": "test-code-chunks",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 17,
+      "mean_delta": 0.0,
+      "baseline_nll": 3.7882711165294114,
+      "candidate_nll": 3.7882711165294114
+    },
+    {
+      "id": "test-code-count",
+      "split": "heldout",
+      "group": "code",
+      "tokens": 55,
+      "mean_delta": 0.0,
+      "baseline_nll": 0.10647349289090913,
+      "candidate_nll": 0.10647349289090913
+    },
+    {
+      "id": "test-code-count",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 16,
+      "mean_delta": 0.0,
+      "baseline_nll": 3.2300466888125,
+      "candidate_nll": 3.2300466888125
+    },
+    {
+      "id": "cal-tool-read",
+      "split": "calibration",
+      "group": "tool",
+      "tokens": 28,
+      "mean_delta": 0.0,
+      "baseline_nll": 0.00016657039285714287,
+      "candidate_nll": 0.00016657039285714287
+    },
+    {
+      "id": "cal-tool-read",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 15,
+      "mean_delta": 0.0,
+      "baseline_nll": 3.668345163066667,
+      "candidate_nll": 3.668345163066667
+    },
+    {
+      "id": "cal-tool-weather",
+      "split": "calibration",
+      "group": "tool",
+      "tokens": 40,
+      "mean_delta": 0.0,
+      "baseline_nll": 0.0061999538000000005,
+      "candidate_nll": 0.0061999538000000005
+    },
+    {
+      "id": "cal-tool-weather",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 17,
+      "mean_delta": 0.0,
+      "baseline_nll": 3.605683613647059,
+      "candidate_nll": 3.605683613647059
+    },
+    {
+      "id": "test-tool-search",
+      "split": "heldout",
+      "group": "tool",
+      "tokens": 52,
+      "mean_delta": 0.0,
+      "baseline_nll": 0.0034686457499999994,
+      "candidate_nll": 0.0034686457499999994
+    },
+    {
+      "id": "test-tool-search",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 15,
+      "mean_delta": 0.0,
+      "baseline_nll": 2.699720490466667,
+      "candidate_nll": 2.699720490466667
+    },
+    {
+      "id": "test-tool-math",
+      "split": "heldout",
+      "group": "tool",
+      "tokens": 37,
+      "mean_delta": 0.0,
+      "baseline_nll": 0.0009126068918918919,
+      "candidate_nll": 0.0009126068918918919
+    },
+    {
+      "id": "test-tool-math",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 12,
+      "mean_delta": 0.0,
+      "baseline_nll": 3.6108456854166673,
+      "candidate_nll": 3.6108456854166673
+    }
+  ],
+  "content_tokens_baseline_repeat": [
+    {
+      "id": "cal-ja-cache",
+      "split": "calibration",
+      "group": "ja",
+      "tokens": 43,
+      "mean_delta": 0.0,
+      "baseline_nll": 1.4385642656744189,
+      "candidate_nll": 1.4385642656744189
+    },
+    {
+      "id": "cal-ja-cache",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 10,
+      "mean_delta": 0.0,
+      "baseline_nll": 5.822314511799999,
+      "candidate_nll": 5.822314511799999
+    },
+    {
+      "id": "cal-ja-fact",
+      "split": "calibration",
+      "group": "ja",
+      "tokens": 12,
+      "mean_delta": 0.0,
+      "baseline_nll": 0.20602640483333332,
+      "candidate_nll": 0.20602640483333332
+    },
+    {
+      "id": "cal-ja-fact",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 13,
+      "mean_delta": 0.0,
+      "baseline_nll": 3.804867615384616,
+      "candidate_nll": 3.804867615384616
+    },
+    {
+      "id": "cal-code-unique",
+      "split": "calibration",
+      "group": "code",
+      "tokens": 32,
+      "mean_delta": 0.0,
+      "baseline_nll": 0.06983698584375,
+      "candidate_nll": 0.06983698584375
+    },
+    {
+      "id": "cal-code-unique",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 14,
+      "mean_delta": 0.0,
+      "baseline_nll": 3.425635805071429,
+      "candidate_nll": 3.425635805071429
+    },
+    {
+      "id": "cal-code-div",
+      "split": "calibration",
+      "group": "code",
+      "tokens": 19,
+      "mean_delta": 0.0,
+      "baseline_nll": 0.15055316942105262,
+      "candidate_nll": 0.15055316942105262
+    },
+    {
+      "id": "cal-code-div",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 10,
+      "mean_delta": 0.0,
+      "baseline_nll": 4.2883196333,
+      "candidate_nll": 4.2883196333
+    },
+    {
+      "id": "test-ja-backup",
+      "split": "heldout",
+      "group": "ja",
+      "tokens": 44,
+      "mean_delta": 0.0,
+      "baseline_nll": 1.4342450620454548,
+      "candidate_nll": 1.4342450620454548
+    },
+    {
+      "id": "test-ja-backup",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 12,
+      "mean_delta": 0.0,
+      "baseline_nll": 4.90964724975,
+      "candidate_nll": 4.90964724975
+    },
+    {
+      "id": "test-ja-fact",
+      "split": "heldout",
+      "group": "ja",
+      "tokens": 13,
+      "mean_delta": 0.0,
+      "baseline_nll": 0.1619954676153846,
+      "candidate_nll": 0.1619954676153846
+    },
+    {
+      "id": "test-ja-fact",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 11,
+      "mean_delta": 0.0,
+      "baseline_nll": 4.507156992363637,
+      "candidate_nll": 4.507156992363637
+    },
+    {
+      "id": "test-code-chunks",
+      "split": "heldout",
+      "group": "code",
+      "tokens": 39,
+      "mean_delta": 0.0,
+      "baseline_nll": 0.0950829307948718,
+      "candidate_nll": 0.0950829307948718
+    },
+    {
+      "id": "test-code-chunks",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 15,
+      "mean_delta": 0.0,
+      "baseline_nll": 4.265997296066667,
+      "candidate_nll": 4.265997296066667
+    },
+    {
+      "id": "test-code-count",
+      "split": "heldout",
+      "group": "code",
+      "tokens": 40,
+      "mean_delta": 0.0,
+      "baseline_nll": 0.14259822755,
+      "candidate_nll": 0.14259822755
+    },
+    {
+      "id": "test-code-count",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 14,
+      "mean_delta": 0.0,
+      "baseline_nll": 3.6489411791428568,
+      "candidate_nll": 3.6489411791428568
+    },
+    {
+      "id": "cal-tool-read",
+      "split": "calibration",
+      "group": "tool",
+      "tokens": 18,
+      "mean_delta": 0.0,
+      "baseline_nll": 8.761277777777777e-05,
+      "candidate_nll": 8.761277777777777e-05
+    },
+    {
+      "id": "cal-tool-read",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 13,
+      "mean_delta": 0.0,
+      "baseline_nll": 4.198970616538461,
+      "candidate_nll": 4.198970616538461
+    },
+    {
+      "id": "cal-tool-weather",
+      "split": "calibration",
+      "group": "tool",
+      "tokens": 27,
+      "mean_delta": 0.0,
+      "baseline_nll": 0.008955245222222222,
+      "candidate_nll": 0.008955245222222222
+    },
+    {
+      "id": "cal-tool-weather",
+      "split": "calibration",
+      "group": "think_en",
+      "tokens": 15,
+      "mean_delta": 0.0,
+      "baseline_nll": 4.0701228976,
+      "candidate_nll": 4.0701228976
+    },
+    {
+      "id": "test-tool-search",
+      "split": "heldout",
+      "group": "tool",
+      "tokens": 36,
+      "mean_delta": 0.0,
+      "baseline_nll": 0.0030886978055555555,
+      "candidate_nll": 0.0030886978055555555
+    },
+    {
+      "id": "test-tool-search",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 13,
+      "mean_delta": 0.0,
+      "baseline_nll": 3.0963051230769234,
+      "candidate_nll": 3.0963051230769234
+    },
+    {
+      "id": "test-tool-math",
+      "split": "heldout",
+      "group": "tool",
+      "tokens": 25,
+      "mean_delta": 0.0,
+      "baseline_nll": 0.00021601263999999998,
+      "candidate_nll": 0.00021601263999999998
+    },
+    {
+      "id": "test-tool-math",
+      "split": "heldout",
+      "group": "think_en",
+      "tokens": 10,
+      "mean_delta": 0.0,
+      "baseline_nll": 4.2995776029,
+      "candidate_nll": 4.2995776029
+    }
+  ]
+}

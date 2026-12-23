@@ -1,0 +1,693 @@
+{
+  "date": "2026-12-17",
+  "model": "qwen4-35b-a3b-enpitsu-ja-v2.1",
+  "model_format": "Qwen4-35B-A3B Enpitsu-JA v2.1 (yasono-enpitsu / Unbound v1.4 Q4_K_M GGUF trunk + in-file blk.40 MTP Q4_0 + shared Q8_0 PLE + v2.1 BF16 mmproj on q4_lite main engine)",
+  "repository": "yasono-enpitsu/Qwen4-35B-A3B-Enpitsu-JA",
+  "revision": "2745f6800d2293dd7bd0fd868721a489c7ecbc20",
+  "strata": "0.2.32",
+  "control": "0.1.82",
+  "engine": "strata 0.1.81 (q4_lite, HIP gfx1101)",
+  "host": {
+    "cpu": "AMD Ryzen 7 5700X3D (8C/16T, AVX2/FMA/F16C)",
+    "gpus": [
+      "0000:06:00.0: ASUS Radeon RX 7800 XT 16 GiB (display, PCIe 3.0 x4 upstream)",
+      "0000:0b:00.0: ASRock Radeon RX 7800 XT 16 GiB (compute, PCIe 4.0 x16)"
+    ],
+    "ram_gib": 62.7,
+    "unit_memory_high_gib": 42,
+    "unit_memory_max_gib": 44,
+    "unit_swap_max_gib": 0
+  },
+  "adopted": {
+    "route": "main q4_lite engine (q4-lite/strata 0.1.81)",
+    "run_config": "restore/strata/configs/strata-qwen4-35b-a3b-enpitsu-ja.json",
+    "context_tokens": 524288,
+    "layer_split": "18 (CUDA0 ASUS 0-17, CUDA1 ASRock 18-39)",
+    "resident_experts": "10240 / 10240 (100%)",
+    "kv": "int8",
+    "kv_resident": 131072,
+    "ple": "Q8_0 (shared Qwen4-35B-A3B-PLE-Q8_0.gguf, identical SHA-256 to Unbound v1.4 Q8_0 PLE, --ple-io direct --ple-row-cache 16777216)",
+    "prefill": 4096,
+    "mtp": true,
+    "mtp_source": "in-file blk.40 (mtp-rt-blk40, native Q4_0/Q4_0)",
+    "spec": 4,
+    "spec_min_p": 0.5,
+    "pipeline_windows": 2,
+    "vision": "CPU strata-vision + Enpitsu-JA v2.1 mmproj-BF16.gguf (threads=8, max_tokens=300)",
+    "win11_1gpu_fallback": "ASUS 06:00.0 (--kv-grow --vram-reserve-mib 1536 --prefill auto --spec 2)"
+  },
+  "method": {
+    "sampling": "temperature 0, seed 42, reasoning_effort none (plus reasoning_effort high & tool-call verification)",
+    "cgroup": "systemd-run --user --scope -p MemoryAccounting=yes -p MemoryHigh=42G -p MemoryMax=44G -p MemorySwapMax=0",
+    "retrieval": "Different codes at 10%, 50%, and 90% of Japanese input (3K/14K/276K), plus reverse-order cached follow-up, Vision PNG test, thinking test, and tool-call test."
+  },
+  "runs": [
+    {
+      "case": "s19_kv32k_spec3",
+      "gpus": [
+        "asus",
+        "asrock"
+      ],
+      "kwargs": {
+        "split": 19,
+        "kv_resident": 32768,
+        "kv_grow": false,
+        "vram_reserve_mib": null,
+        "prefill": "4096",
+        "spec": 3,
+        "vision": false
+      },
+      "ready_s": 26.081,
+      "rss_gib": 30.424,
+      "hwm_gib": 30.424,
+      "vram_free_mib": [
+        1122,
+        2466
+      ],
+      "expert_residency": "100% (10240 / 10240)",
+      "recalled_2k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_10k": [
+        true,
+        true,
+        false
+      ],
+      "stat_runs": [
+        {
+          "prompt_tokens": 38,
+          "reused_tokens": 0,
+          "read_tokens": 38,
+          "prefill_ms": 536.0,
+          "prefill_tok_s": 70.9,
+          "generated_tokens": 64,
+          "decode_ms": 853.0,
+          "decode_tok_s": 75.0
+        },
+        {
+          "prompt_tokens": 46,
+          "reused_tokens": 0,
+          "read_tokens": 46,
+          "prefill_ms": 210.0,
+          "prefill_tok_s": 219.4,
+          "generated_tokens": 64,
+          "decode_ms": 393.0,
+          "decode_tok_s": 162.6
+        },
+        {
+          "prompt_tokens": 3112,
+          "reused_tokens": 0,
+          "read_tokens": 3112,
+          "prefill_ms": 4442.0,
+          "prefill_tok_s": 700.6,
+          "generated_tokens": 32,
+          "decode_ms": 262.0,
+          "decode_tok_s": 122.0
+        },
+        {
+          "prompt_tokens": 13851,
+          "reused_tokens": 0,
+          "read_tokens": 13851,
+          "prefill_ms": 7056.0,
+          "prefill_tok_s": 1963.1,
+          "generated_tokens": 32,
+          "decode_ms": 252.0,
+          "decode_tok_s": 126.8
+        }
+      ]
+    },
+    {
+      "case": "s19_kv64k_spec4",
+      "gpus": [
+        "asus",
+        "asrock"
+      ],
+      "kwargs": {
+        "split": 19,
+        "kv_resident": 65536,
+        "kv_grow": false,
+        "vram_reserve_mib": null,
+        "prefill": "4096",
+        "spec": 4,
+        "vision": false
+      },
+      "ready_s": 17.79,
+      "rss_gib": 30.424,
+      "hwm_gib": 30.424,
+      "vram_free_mib": [
+        1003,
+        2283
+      ],
+      "expert_residency": "100% (10240 / 10240)",
+      "recalled_2k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_10k": [
+        true,
+        true,
+        false
+      ],
+      "stat_runs": [
+        {
+          "prompt_tokens": 38,
+          "reused_tokens": 0,
+          "read_tokens": 38,
+          "prefill_ms": 547.0,
+          "prefill_tok_s": 69.4,
+          "generated_tokens": 64,
+          "decode_ms": 1126.0,
+          "decode_tok_s": 56.8
+        },
+        {
+          "prompt_tokens": 46,
+          "reused_tokens": 0,
+          "read_tokens": 46,
+          "prefill_ms": 371.0,
+          "prefill_tok_s": 124.2,
+          "generated_tokens": 64,
+          "decode_ms": 408.0,
+          "decode_tok_s": 156.9
+        },
+        {
+          "prompt_tokens": 3112,
+          "reused_tokens": 0,
+          "read_tokens": 3112,
+          "prefill_ms": 2757.0,
+          "prefill_tok_s": 1128.8,
+          "generated_tokens": 32,
+          "decode_ms": 267.0,
+          "decode_tok_s": 119.8
+        },
+        {
+          "prompt_tokens": 13851,
+          "reused_tokens": 0,
+          "read_tokens": 13851,
+          "prefill_ms": 7057.0,
+          "prefill_tok_s": 1962.8,
+          "generated_tokens": 32,
+          "decode_ms": 253.0,
+          "decode_tok_s": 126.7
+        }
+      ]
+    },
+    {
+      "case": "s18_kv64k_spec4",
+      "gpus": [
+        "asus",
+        "asrock"
+      ],
+      "kwargs": {
+        "split": 18,
+        "kv_resident": 65536,
+        "kv_grow": false,
+        "vram_reserve_mib": null,
+        "prefill": "4096",
+        "spec": 4,
+        "vision": false
+      },
+      "ready_s": 16.292,
+      "rss_gib": 30.432,
+      "hwm_gib": 30.432,
+      "vram_free_mib": [
+        1568,
+        1733
+      ],
+      "expert_residency": "100% (10240 / 10240)",
+      "recalled_2k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_10k": [
+        true,
+        true,
+        false
+      ],
+      "stat_runs": [
+        {
+          "prompt_tokens": 38,
+          "reused_tokens": 0,
+          "read_tokens": 38,
+          "prefill_ms": 545.0,
+          "prefill_tok_s": 69.7,
+          "generated_tokens": 64,
+          "decode_ms": 893.0,
+          "decode_tok_s": 71.7
+        },
+        {
+          "prompt_tokens": 46,
+          "reused_tokens": 0,
+          "read_tokens": 46,
+          "prefill_ms": 209.0,
+          "prefill_tok_s": 220.5,
+          "generated_tokens": 64,
+          "decode_ms": 412.0,
+          "decode_tok_s": 155.3
+        },
+        {
+          "prompt_tokens": 3112,
+          "reused_tokens": 0,
+          "read_tokens": 3112,
+          "prefill_ms": 2772.0,
+          "prefill_tok_s": 1122.5,
+          "generated_tokens": 32,
+          "decode_ms": 260.0,
+          "decode_tok_s": 123.3
+        },
+        {
+          "prompt_tokens": 13851,
+          "reused_tokens": 0,
+          "read_tokens": 13851,
+          "prefill_ms": 7095.0,
+          "prefill_tok_s": 1952.3,
+          "generated_tokens": 32,
+          "decode_ms": 252.0,
+          "decode_tok_s": 127.1
+        }
+      ]
+    },
+    {
+      "case": "s19_kv128k_spec4",
+      "gpus": [
+        "asus",
+        "asrock"
+      ],
+      "kwargs": {
+        "split": 19,
+        "kv_resident": 131072,
+        "kv_grow": false,
+        "vram_reserve_mib": null,
+        "prefill": "4096",
+        "spec": 4,
+        "vision": false
+      },
+      "ready_s": 16.795,
+      "rss_gib": 30.475,
+      "hwm_gib": 30.475,
+      "vram_free_mib": [
+        748,
+        1885
+      ],
+      "expert_residency": "100% (10240 / 10240)",
+      "recalled_2k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_10k": [
+        true,
+        true,
+        false
+      ],
+      "stat_runs": [
+        {
+          "prompt_tokens": 38,
+          "reused_tokens": 0,
+          "read_tokens": 38,
+          "prefill_ms": 579.0,
+          "prefill_tok_s": 65.6,
+          "generated_tokens": 64,
+          "decode_ms": 876.0,
+          "decode_tok_s": 73.1
+        },
+        {
+          "prompt_tokens": 46,
+          "reused_tokens": 0,
+          "read_tokens": 46,
+          "prefill_ms": 204.0,
+          "prefill_tok_s": 226.0,
+          "generated_tokens": 64,
+          "decode_ms": 394.0,
+          "decode_tok_s": 162.6
+        },
+        {
+          "prompt_tokens": 3112,
+          "reused_tokens": 0,
+          "read_tokens": 3112,
+          "prefill_ms": 2912.0,
+          "prefill_tok_s": 1068.8,
+          "generated_tokens": 32,
+          "decode_ms": 266.0,
+          "decode_tok_s": 120.1
+        },
+        {
+          "prompt_tokens": 13851,
+          "reused_tokens": 0,
+          "read_tokens": 13851,
+          "prefill_ms": 7075.0,
+          "prefill_tok_s": 1957.6,
+          "generated_tokens": 32,
+          "decode_ms": 252.0,
+          "decode_tok_s": 127.2
+        }
+      ]
+    },
+    {
+      "case": "s18_kv128k_spec4",
+      "gpus": [
+        "asus",
+        "asrock"
+      ],
+      "kwargs": {
+        "split": 18,
+        "kv_resident": 131072,
+        "kv_grow": false,
+        "vram_reserve_mib": null,
+        "prefill": "4096",
+        "spec": 4,
+        "vision": false
+      },
+      "ready_s": 15.538,
+      "rss_gib": 30.432,
+      "hwm_gib": 30.432,
+      "vram_free_mib": [
+        1302,
+        1336
+      ],
+      "expert_residency": "100% (10240 / 10240)",
+      "recalled_2k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_10k": [
+        true,
+        true,
+        false
+      ],
+      "stat_runs": [
+        {
+          "prompt_tokens": 38,
+          "reused_tokens": 0,
+          "read_tokens": 38,
+          "prefill_ms": 548.0,
+          "prefill_tok_s": 69.3,
+          "generated_tokens": 64,
+          "decode_ms": 883.0,
+          "decode_tok_s": 72.4
+        },
+        {
+          "prompt_tokens": 46,
+          "reused_tokens": 0,
+          "read_tokens": 46,
+          "prefill_ms": 203.0,
+          "prefill_tok_s": 226.6,
+          "generated_tokens": 64,
+          "decode_ms": 423.0,
+          "decode_tok_s": 151.5
+        },
+        {
+          "prompt_tokens": 3112,
+          "reused_tokens": 0,
+          "read_tokens": 3112,
+          "prefill_ms": 2758.0,
+          "prefill_tok_s": 1128.4,
+          "generated_tokens": 32,
+          "decode_ms": 259.0,
+          "decode_tok_s": 123.3
+        },
+        {
+          "prompt_tokens": 13851,
+          "reused_tokens": 0,
+          "read_tokens": 13851,
+          "prefill_ms": 7100.0,
+          "prefill_tok_s": 1950.9,
+          "generated_tokens": 32,
+          "decode_ms": 253.0,
+          "decode_tok_s": 126.6
+        }
+      ]
+    },
+    {
+      "case": "win11_1gpu_asus",
+      "gpus": [
+        "asus"
+      ],
+      "kwargs": {
+        "split": null,
+        "kv_resident": null,
+        "kv_grow": true,
+        "vram_reserve_mib": 1536,
+        "prefill": "auto",
+        "spec": 2,
+        "vision": false
+      },
+      "ready_s": 12.782,
+      "rss_gib": 24.808,
+      "hwm_gib": 24.835,
+      "vram_free_mib": [
+        325
+      ],
+      "expert_residency": "4164 / 10240 (40.7%, elastic KV)",
+      "recalled_2k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_10k": [
+        true,
+        true,
+        false
+      ],
+      "stat_runs": [
+        {
+          "prompt_tokens": 38,
+          "reused_tokens": 0,
+          "read_tokens": 38,
+          "prefill_ms": 430.0,
+          "prefill_tok_s": 88.4,
+          "generated_tokens": 64,
+          "decode_ms": 1548.0,
+          "decode_tok_s": 41.3
+        },
+        {
+          "prompt_tokens": 46,
+          "reused_tokens": 0,
+          "read_tokens": 46,
+          "prefill_ms": 461.0,
+          "prefill_tok_s": 99.8,
+          "generated_tokens": 64,
+          "decode_ms": 1276.0,
+          "decode_tok_s": 50.1
+        },
+        {
+          "prompt_tokens": 3112,
+          "reused_tokens": 0,
+          "read_tokens": 3112,
+          "prefill_ms": 5079.0,
+          "prefill_tok_s": 612.7,
+          "generated_tokens": 32,
+          "decode_ms": 666.0,
+          "decode_tok_s": 48.1
+        },
+        {
+          "prompt_tokens": 13851,
+          "reused_tokens": 0,
+          "read_tokens": 13851,
+          "prefill_ms": 9422.0,
+          "prefill_tok_s": 1470.1,
+          "generated_tokens": 32,
+          "decode_ms": 594.0,
+          "decode_tok_s": 53.9
+        }
+      ],
+      "engine_vram_free_mib": [
+        1686
+      ]
+    },
+    {
+      "case": "s18_kv128k_spec4_full",
+      "gpus": [
+        "asus",
+        "asrock"
+      ],
+      "kwargs": {
+        "split": 18,
+        "kv_resident": 131072,
+        "kv_grow": false,
+        "vram_reserve_mib": null,
+        "prefill": "4096",
+        "spec": 4,
+        "vision": true
+      },
+      "ready_s": 15.304,
+      "rss_gib": 30.544,
+      "hwm_gib": 30.887,
+      "vram_free_mib": [
+        1251,
+        1327
+      ],
+      "expert_residency": "100% (10240 / 10240)",
+      "recalled_2k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_10k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_long": [
+        true,
+        true,
+        true
+      ],
+      "recalled_followup": [
+        true,
+        true,
+        true
+      ],
+      "vision": {
+        "reply": "左側に赤い円、右側に青い四角形があります。",
+        "usage": {
+          "prompt_tokens": 57,
+          "completion_tokens": 16,
+          "total_tokens": 73,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0
+          }
+        }
+      },
+      "thinking_test": {
+        "content": "391",
+        "reasoning_len": 40,
+        "ok": true
+      },
+      "tool_call_test": {
+        "tool_calls": [
+          {
+            "id": "call_37eb5d5be1224b2e8fba9273",
+            "type": "function",
+            "function": {
+              "name": "read_file",
+              "arguments": "{\"path\":\"/etc/hostname\"}"
+            }
+          }
+        ],
+        "ok": true
+      },
+      "stat_runs": [
+        {
+          "prompt_tokens": 38,
+          "reused_tokens": 0,
+          "read_tokens": 38,
+          "prefill_ms": 673.0,
+          "prefill_tok_s": 56.5,
+          "generated_tokens": 64,
+          "decode_ms": 884.0,
+          "decode_tok_s": 72.4,
+          "drafts_accepted": 24,
+          "drafts_offered": 55
+        },
+        {
+          "prompt_tokens": 46,
+          "reused_tokens": 0,
+          "read_tokens": 46,
+          "prefill_ms": 204.0,
+          "prefill_tok_s": 225.9,
+          "generated_tokens": 64,
+          "decode_ms": 409.0,
+          "decode_tok_s": 156.5,
+          "drafts_accepted": 44,
+          "drafts_offered": 54
+        },
+        {
+          "prompt_tokens": 3112,
+          "reused_tokens": 0,
+          "read_tokens": 3112,
+          "prefill_ms": 2751.0,
+          "prefill_tok_s": 1131.1,
+          "generated_tokens": 33,
+          "decode_ms": 257.0,
+          "decode_tok_s": 128.5,
+          "drafts_accepted": 22,
+          "drafts_offered": 30
+        },
+        {
+          "prompt_tokens": 13851,
+          "reused_tokens": 0,
+          "read_tokens": 13851,
+          "prefill_ms": 7059.0,
+          "prefill_tok_s": 1962.3,
+          "generated_tokens": 34,
+          "decode_ms": 270.0,
+          "decode_tok_s": 126.0,
+          "drafts_accepted": 23,
+          "drafts_offered": 30
+        },
+        {
+          "prompt_tokens": 275927,
+          "reused_tokens": 0,
+          "read_tokens": 275927,
+          "prefill_ms": 104412.0,
+          "prefill_tok_s": 2642.7,
+          "generated_tokens": 32,
+          "decode_ms": 363.0,
+          "decode_tok_s": 88.3,
+          "drafts_accepted": 21,
+          "drafts_offered": 27
+        },
+        {
+          "prompt_tokens": 275991,
+          "reused_tokens": 275958,
+          "read_tokens": 33,
+          "prefill_ms": 182.0,
+          "prefill_tok_s": 181.4,
+          "generated_tokens": 21,
+          "decode_ms": 254.0,
+          "decode_tok_s": 82.7,
+          "drafts_accepted": 13,
+          "drafts_offered": 21
+        },
+        {
+          "prompt_tokens": 57,
+          "reused_tokens": 0,
+          "read_tokens": 57,
+          "prefill_ms": 566.0,
+          "prefill_tok_s": 100.7,
+          "generated_tokens": 16,
+          "decode_ms": 158.0,
+          "decode_tok_s": 101.5,
+          "drafts_accepted": 8,
+          "drafts_offered": 14
+        },
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 177.0,
+          "prefill_tok_s": 220.5,
+          "generated_tokens": 23,
+          "decode_ms": 150.0,
+          "decode_tok_s": 153.0,
+          "drafts_accepted": 16,
+          "drafts_offered": 18
+        },
+        {
+          "prompt_tokens": 180,
+          "reused_tokens": 0,
+          "read_tokens": 180,
+          "prefill_ms": 792.0,
+          "prefill_tok_s": 227.3,
+          "generated_tokens": 27,
+          "decode_ms": 179.0,
+          "decode_tok_s": 150.4,
+          "drafts_accepted": 18,
+          "drafts_offered": 23
+        }
+      ],
+      "engine_vram_free_mib": [
+        2508,
+        1428
+      ]
+    }
+  ]
+}

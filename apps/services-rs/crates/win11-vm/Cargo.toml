@@ -1,0 +1,49 @@
+[package]
+name = "win11-vm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "win11-vfio"
+path = "src/bin/win11_vfio.rs"
+
+[[bin]]
+name = "win11-qemu-hook"
+path = "src/bin/win11_qemu_hook.rs"
+
+[[bin]]
+name = "win11-gpu-hook-upgrade"
+path = "src/bin/win11_gpu_hook_upgrade.rs"
+
+[[bin]]
+name = "win11-gpu"
+path = "src/bin/win11_gpu.rs"
+
+[[bin]]
+name = "win11-looking-glass"
+path = "src/bin/win11_looking_glass.rs"
+
+[[bin]]
+name = "win11-release-idle-sd"
+path = "src/bin/win11_release_idle_sd.rs"
+
+[[bin]]
+name = "win11-install-sd-handoff"
+path = "src/bin/win11_install_sd_handoff.rs"
+
+[[bin]]
+name = "win11-prepare"
+path = "src/bin/win11_prepare.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+hex = "0.4"
+libc = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+url = "2"
+win11-libvirt = { path = "../win11-libvirt" }

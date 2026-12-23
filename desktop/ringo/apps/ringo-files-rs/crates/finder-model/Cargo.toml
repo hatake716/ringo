@@ -1,0 +1,18 @@
+[package]
+name = "finder-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+gio.workspace = true
+glib.workspace = true
+libc.workspace = true
+mime_guess.workspace = true
+percent-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

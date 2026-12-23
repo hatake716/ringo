@@ -1,0 +1,116 @@
+diff --git a/engine/src/core/expert_source.cpp b/engine/src/core/expert_source.cpp
+index 223426b..efc7d03 100644
+--- a/engine/src/core/expert_source.cpp
++++ b/engine/src/core/expert_source.cpp
+@@ -1606,13 +1606,11 @@ void FileExpertSource::close() {
+     io_stop();
+     inputs_.clear();
+     if (complement_arena_ != nullptr) {
++        if (complement_registered_) (void) cudaHostUnregister(complement_arena_);
++        if (complement_locked_ > 0)
++            strata::platform::unlock_resident((uint8_t*) complement_arena_ + complement_lock_off_, complement_locked_);
+         if (complement_pinned_ && !complement_registered_) (void) cudaFreeHost(complement_arena_);
+-        else {
+-            if (complement_registered_) (void) cudaHostUnregister(complement_arena_);
+-            if (complement_locked_ > 0)
+-                strata::platform::unlock_resident((uint8_t*) complement_arena_ + complement_lock_off_, complement_locked_);
+-            std::free(complement_arena_);
+-        }
++        else std::free(complement_arena_);
+     }
+     if (xstage_ != nullptr) {
+         if (xstage_pinned_) (void) cudaFreeHost(xstage_);
+@@ -3810,12 +3808,10 @@ bool FileExpertSource::pin_cache_complement(
+ #endif
+     auto release = [&]() {
+         if (arena == nullptr) return;
++        if (partial_pin > 0) (void) cudaHostUnregister(arena);
++        if (locked > 0) strata::platform::unlock_resident((uint8_t*) arena + lock_off, locked);
+         if (pinned_ok) (void) cudaFreeHost(arena);
+-        else {
+-            if (partial_pin > 0) (void) cudaHostUnregister(arena);
+-            if (locked > 0) strata::platform::unlock_resident((uint8_t*) arena + lock_off, locked);
+-            std::free(arena);
+-        }
++        else std::free(arena);
+         arena = nullptr;
+     };
+ #if defined(__linux__)
+@@ -3902,6 +3898,13 @@ bool FileExpertSource::pin_cache_complement(
+             std::fprintf(stderr, "FileExpertSource: WARNING: NUMA placement FAILED: the complement is not page-locked, "
+                                  "nothing placed\n");
+         }
++#endif
++#if defined(__linux__) && defined(STRATA_USE_HIP)
++        if (getenv("STRATA_RESIDENT_MLOCK") &&
++            strcmp(getenv("STRATA_RESIDENT_MLOCK"), "1") == 0) {
++            fprintf(stderr, "strict OS lock uses page-aligned ordinary RAM, bypasses driver host allocation\n");
++            paced = true;
++        }
+ #endif
+         if (pin && !paced) {
+             const cudaError_t allocated = cudaHostAlloc(&arena, (size_t) bytes,
+@@ -4207,6 +4210,41 @@ bool FileExpertSource::pin_cache_complement(
+         release();
+         return false;
+     }
++#if defined(__linux__) && defined(STRATA_USE_HIP)
++    // Opt-in: lock the entire complement arena into physical RAM after the copy.
++    // GPU registration (cudaHostRegister) and OS page-lock (mlock) are independent;
++    // this adds the OS lock so the kernel cannot evict these pages.
++    if (bytes > 0 && std::getenv("STRATA_RESIDENT_MLOCK") != nullptr
++        && std::strcmp(std::getenv("STRATA_RESIDENT_MLOCK"), "1") == 0) {
++        errno = 0;
++        const strata::platform::LockResult lr = strata::platform::lock_resident(arena, bytes);
++        const int mlock_errno = errno;
++        if (lr.ok && lr.locked_bytes == bytes) {
++            // promote the existing suffix ownership to a single full-arena lock
++            locked = bytes;
++            lock_off = 0;
++            std::fprintf(stderr, "FileExpertSource: STRATA_RESIDENT_MLOCK: OS-locked %.2f GiB "
++                         "(GPU-registered %.2f GiB)\n",
++                         (double) bytes / 1073741824.0,
++                         (double) (partial_pin > 0 ? partial_pin : (pinned_ok ? bytes : 0)) / 1073741824.0);
++        } else {
++            // Even when LockResult reports failure with locked_bytes=0, the kernel may have
++            // changed page state in part of the range (mlock is not guaranteed atomic across
++            // the full span). Unlock all trial ranges unconditionally to release any partial
++            // state the kernel may have left (covers any pre-existing suffix lock too).
++            strata::platform::unlock_resident(arena, bytes);
++            locked = 0;
++            lock_off = 0;
++            err = std::string("FileExpertSource: STRATA_RESIDENT_MLOCK: mlock failed (errno ")
++                + std::to_string(mlock_errno) + "): "
++                + std::strerror(mlock_errno)
++                + " (requested " + std::to_string(bytes) + " bytes, locked "
++                + std::to_string(lr.locked_bytes) + " bytes)";
++            release();
++            return false;
++        }
++    }
++#endif
+ #if defined(_WIN32)
+     // The mapped pages this process touched (the GPU cache's fill and this copy) leave its working set for the
+     // standby list: VirtualUnlock on pages that are not locked does exactly that (it then reports ERROR_NOT_LOCKED).
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 08273c3..fc69e4b 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -11398,6 +11398,17 @@ int main(int argc, char** argv) {
+         src.budget_is_automatic(ram_fallback_resident);   // its clamp line then names no flag
+         bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
+                                                     o.resident_headroom, o.resident_budget, &rank_all);
++#if defined(__linux__) && defined(STRATA_USE_HIP)
++        if (!resident_ok) {
++            const char* mlock_env = std::getenv("STRATA_RESIDENT_MLOCK");
++            if (mlock_env && mlock_env[0] == '1' && mlock_env[1] == '\0') {
++                std::fprintf(stderr,
++                    "generate: STRATA_RESIDENT_MLOCK=1 strict policy: complement pin failed, aborting: %s\n",
++                    err.c_str());
++                return 1;
++            }
++        }
++#endif
+ #if defined(STRATA_USE_HIP) && defined(_WIN32)
+         // cut = the RAM copy reached the cap (within 16 MiB: the ranked experts are taken while they fit, the last gap is under one expert's blob, about 4 MiB)
+         if (uma_cap_applied && resident_ok && src.resident_bytes() + (16ull << 20) >= uma_cap) {

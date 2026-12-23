@@ -1,0 +1,47 @@
+[package]
+name = "cliamp-daemon-rs"
+version = "2.4.0"
+edition = "2021"
+description = "Headless Rust audio daemon and Spotify Soloist launcher for cliamp IPC API 1"
+license = "MIT"
+
+[[bin]]
+name = "cliamp-daemon"
+path = "src/main.rs"
+
+[[bin]]
+name = "cliamp-music-soloist"
+path = "src/bin/soloist.rs"
+
+[[bin]]
+name = "cliamp-music-soloist-install"
+path = "src/bin/soloist_install.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+flate2 = "1"
+libc = "0.2"
+listenfd = "1.0.2"
+lofty = "0.22"
+percent-encoding = "2"
+rand = "0.8"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "io-util", "process"] }
+toml = "0.8"
+ureq = { version = "2", features = ["json"] }
+url = "2"
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

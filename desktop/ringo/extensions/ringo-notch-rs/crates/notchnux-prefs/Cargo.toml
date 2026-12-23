@@ -1,0 +1,23 @@
+[package]
+name = "notchnux-prefs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "notchnux_prefs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "notchnux-prefs-check"
+path = "src/main.rs"
+
+[dependencies]
+adw = { workspace = true }
+gdk = { workspace = true }
+gdk-pixbuf = { workspace = true }
+gio = { workspace = true }
+glib = { workspace = true }
+gtk = { workspace = true }
+libc = { workspace = true }
+notchnux-core = { path = "../notchnux-core" }

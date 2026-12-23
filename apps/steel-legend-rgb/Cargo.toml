@@ -1,0 +1,28 @@
+[package]
+name = "steel-legend-rgb"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+
+[[bin]]
+name = "steel-legend-rgb-bin"
+path = "src/main.rs"
+
+[[bin]]
+name = "steel-legend-rgb-cli-bin"
+path = "src/cli.rs"
+
+[dependencies]
+adw = { package = "libadwaita", version = "0.7", features = ["v1_7"] }
+gio = "0.20"
+glib = "0.20"
+gtk = { package = "gtk4", version = "0.9", features = ["v4_14"] }
+libc = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

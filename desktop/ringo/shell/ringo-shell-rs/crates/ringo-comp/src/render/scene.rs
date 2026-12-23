@@ -1,0 +1,1661 @@
+//! Unified front-to-back GLES scene composer shared by both bare-metal `udev`/`DrmCompositor`
+//! and nested `winit` backends, with macOS-conformant GPU animations:
+//! - App window open (220ms `ease_out_quint`), close (140ms `ease_in_quad` zero-copy snapshot),
+//!   tile/maximize glide (260ms `ease_out_quint`), and 2-phase Magic Lamp / Genie minimize/unminimize (420ms)
+//! - Spaces horizontal slide transitions (420ms `ease_out_quint`)
+//! - Layer-shell chrome animations (Notch Dynamic Island bloom, Control Center bloom,
+//!   Notification Center & Banner right-edge slide, OSD float, Modal Dialog bloom, Panel/Dock slide)
+//! - Anchor-pivoted macOS 26 Liquid Glass bloom/retract for all menu bar, system tray, and Dock popups
+//!
+//! Strict front-to-back ordering (matching Smithay `render_frame` / `OutputDamageTracker`):
+//! 1. Software cursor (surface cursor or cached named pointer glyph)
+//! 2. Lock screen ONLY when `state.overlays.locked` (never renders client windows while locked!)
+//! 3. Active or fading-out compositor overlay (`Overview`, `AppGrid`, `Switcher`, `TilePreview`)
+//! 4. `Layer::Overlay` surfaces + popups + closing overlays/popups
+//! 5. `Layer::Top` surfaces + popups + closing top panels
+//! 6. Override-redirect X11 surfaces + active/transitioning windows + closing window snapshots
+//! 7. `Layer::Bottom` & `Layer::Background` surfaces (`ding-daemon`, widgets)
+//! 8. Cached Wallpaper buffer (re-uploaded only when `wallpaper.generation` changes)
+
+use ringo_ipc::RectI32;
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::renderer::element::memory::{
+    MemoryRenderBuffer, MemoryRenderBufferRenderElement,
+};
+use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
+use smithay::backend::renderer::element::surface::{
+    render_elements_from_surface_tree, WaylandSurfaceRenderElement, WaylandSurfaceTexture,
+};
+use smithay::backend::renderer::element::texture::TextureRenderElement;
+use smithay::backend::renderer::element::utils::{
+    Relocate, RelocateRenderElement, RescaleRenderElement,
+};
+use smithay::backend::renderer::element::{AsRenderElements, Element, Id, Kind};
+use smithay::backend::renderer::gles::element::TextureShaderElement;
+use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture, Uniform};
+use smithay::backend::renderer::{ContextId, ImportMem, Renderer, Texture};
+use smithay::desktop::{layer_map_for_output, PopupManager};
+use smithay::input::pointer::CursorImageStatus;
+use smithay::output::Output;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::Resource;
+use smithay::render_elements;
+use smithay::utils::{Buffer as BufferCoord, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
+use smithay::wayland::shell::wlr_layer::Layer;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::Instant;
+
+use crate::render::animations::{AnimationManager, SurfaceTransform};
+use crate::render::cursor::{surface_cursor_hotspot, CursorCache};
+use crate::render::decorations::{DecorationCache, TitlebarKey, SSD_CORNER_RADIUS};
+use crate::render::shaders::RingoShaders;
+use crate::state::RingoState;
+
+render_elements! {
+    pub RingoRenderElement<=GlesRenderer>;
+    Surface=WaylandSurfaceRenderElement<GlesRenderer>,
+    RescaledSurface=RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>,
+    RelocatedSurface=RelocateRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>,
+    TransformedSurface=RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>,
+    Texture=TextureRenderElement<GlesTexture>,
+    RescaledTexture=RescaleRenderElement<TextureRenderElement<GlesTexture>>,
+    TransformedTexture=RelocateRenderElement<RescaleRenderElement<TextureRenderElement<GlesTexture>>>,
+    Shader=TextureShaderElement,
+    Solid=SolidColorRenderElement,
+    Memory=MemoryRenderBufferRenderElement<GlesRenderer>,
+    RescaledMemory=RescaleRenderElement<MemoryRenderBufferRenderElement<GlesRenderer>>,
+    RelocatedMemory=RelocateRenderElement<MemoryRenderBufferRenderElement<GlesRenderer>>,
+    TransformedMemory=RelocateRenderElement<RescaleRenderElement<MemoryRenderBufferRenderElement<GlesRenderer>>>,
+}
+
+/// Stable hash key for a Wayland surface's protocol `ObjectId` (used for popup animations).
+pub fn wl_surface_key(wl: &WlSurface) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    wl.id().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Zero-copy `Arc`-cloned GPU texture reference for animating closing windows/popups/layers.
+/// Costs zero extra VRAM while the source surface is alive and is immediately evicted when
+/// the 140-200ms close animation completes.
+#[derive(Clone)]
+pub struct CachedSurfacePart {
+    pub id: Id,
+    pub texture: GlesTexture,
+    pub rel_loc: Point<f64, Logical>,
+    pub logical_size: Size<i32, Logical>,
+    pub src_logical: Rectangle<f64, Logical>,
+    pub buffer_scale: i32,
+    pub transform: Transform,
+}
+
+#[derive(Clone)]
+pub struct CachedSurfaceSnapshot {
+    pub parts: Vec<CachedSurfacePart>,
+    pub bounds: RectI32,
+}
+
+struct UploadedWallpaper {
+    generation: u64,
+    id: Id,
+    context_id: ContextId<GlesTexture>,
+    texture: GlesTexture,
+    width: u32,
+    height: u32,
+}
+
+/// Shared per-GPU resident wallpaper texture reused across all outputs attached to that GPU.
+#[derive(Default)]
+pub struct GpuWallpaperCache {
+    entry: Option<UploadedWallpaper>,
+}
+
+impl GpuWallpaperCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.entry = None;
+    }
+
+    fn matches(&self, generation: u64, ctx: &ContextId<GlesTexture>) -> bool {
+        self.entry
+            .as_ref()
+            .is_some_and(|e| e.generation == generation && &e.context_id == ctx)
+    }
+}
+
+/// Strictly bounded cache of CPU-backed `MemoryRenderBuffer`s (cursor cache, 1 overlay)
+/// plus short-lived zero-copy GPU texture handles for closing animations.
+pub struct SceneBufferCache {
+    cursor_cache: CursorCache,
+    decorations: DecorationCache,
+    overlay_buf: Option<(u64, MemoryRenderBuffer)>,
+    output_geo_cache: HashMap<String, (u32, u32)>,
+    dim_buffers: HashMap<String, SolidColorBuffer>,
+    live_windows: HashMap<u64, CachedSurfaceSnapshot>,
+    closing_windows: HashMap<u64, CachedSurfaceSnapshot>,
+    live_popups: HashMap<u64, CachedSurfaceSnapshot>,
+    closing_popups: HashMap<u64, CachedSurfaceSnapshot>,
+    live_layers: HashMap<String, CachedSurfaceSnapshot>,
+    closing_layers: HashMap<String, CachedSurfaceSnapshot>,
+}
+
+impl Default for SceneBufferCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SceneBufferCache {
+    pub fn new() -> Self {
+        Self {
+            cursor_cache: CursorCache::new(),
+            decorations: DecorationCache::new(),
+            overlay_buf: None,
+            output_geo_cache: HashMap::new(),
+            dim_buffers: HashMap::new(),
+            live_windows: HashMap::new(),
+            closing_windows: HashMap::new(),
+            live_popups: HashMap::new(),
+            closing_popups: HashMap::new(),
+            live_layers: HashMap::new(),
+            closing_layers: HashMap::new(),
+        }
+    }
+
+    pub fn clear_overlay(&mut self) {
+        self.overlay_buf = None;
+    }
+
+    pub fn retain_outputs(&mut self, names: &[String]) {
+        self.output_geo_cache.retain(|k, _| names.iter().any(|n| n == k));
+        self.dim_buffers.retain(|k, _| names.iter().any(|n| n == k));
+    }
+
+    pub fn entry_count(&self) -> u64 {
+        let mut n = self.cursor_cache.entry_count().max(1);
+        if self.overlay_buf.is_some() {
+            n += 1;
+        }
+        n
+    }
+
+    /// Promotes newly-closing live handles into closing maps and evicts completed closing snapshots.
+    fn sync_closing_snapshots(&mut self, anims: &AnimationManager) {
+        let closing_win_ids: Vec<u64> = anims.closing_windows().map(|a| a.id).collect();
+        for id in &closing_win_ids {
+            if !self.closing_windows.contains_key(id) {
+                if let Some(snap) = self.live_windows.remove(id) {
+                    self.closing_windows.insert(*id, snap);
+                }
+            }
+        }
+        self.closing_windows.retain(|id, _| anims.has_closing_window(*id));
+
+        let closing_pop_ids: Vec<u64> = anims.closing_popups().map(|a| a.surface_key).collect();
+        for id in &closing_pop_ids {
+            if !self.closing_popups.contains_key(id) {
+                if let Some(snap) = self.live_popups.remove(id) {
+                    self.closing_popups.insert(*id, snap);
+                }
+            }
+        }
+        self.closing_popups.retain(|id, _| anims.has_closing_popup(*id));
+
+        let closing_layer_keys: Vec<String> = anims.closing_layers().map(|a| a.key.clone()).collect();
+        for key in &closing_layer_keys {
+            if !self.closing_layers.contains_key(key) {
+                if let Some(snap) = self.live_layers.remove(key) {
+                    self.closing_layers.insert(key.clone(), snap);
+                } else if let Some(prefix) = key.strip_suffix("::ringo-notch-collapse") {
+                    // Notch collapse morph clones the last expanded `ringo-notch` frame while the live pill stays visible.
+                    let src_key = format!("{prefix}::ringo-notch");
+                    if let Some(snap) = self.live_layers.get(&src_key).cloned() {
+                        self.closing_layers.insert(key.clone(), snap);
+                    }
+                }
+            }
+        }
+        self.closing_layers.retain(|k, _| anims.has_closing_layer(k));
+    }
+}
+
+fn snapshot_from_elements(
+    els: &[WaylandSurfaceRenderElement<GlesRenderer>],
+    scale: Scale<f64>,
+    fallback_bounds: RectI32,
+) -> Option<CachedSurfaceSnapshot> {
+    let mut parts = Vec::with_capacity(els.len());
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+
+    for el in els {
+        let WaylandSurfaceTexture::Texture(tex) = el.texture() else {
+            continue;
+        };
+        let geo_phys = el.geometry(scale);
+        let geo_log = geo_phys.to_f64().to_logical(scale);
+        let buf_log = el.buffer_size();
+        let tex_sz = tex.size();
+        let buffer_scale = if buf_log.w > 0 {
+            (tex_sz.w / buf_log.w).max(1)
+        } else {
+            1
+        };
+        let lsize: Size<i32, Logical> = (
+            geo_log.size.w.round().max(1.0) as i32,
+            geo_log.size.h.round().max(1.0) as i32,
+        )
+            .into();
+        let lx = geo_log.loc.x.round() as i32;
+        let ly = geo_log.loc.y.round() as i32;
+        min_x = min_x.min(lx);
+        min_y = min_y.min(ly);
+        max_x = max_x.max(lx + lsize.w);
+        max_y = max_y.max(ly + lsize.h);
+
+        parts.push(CachedSurfacePart {
+            id: Id::new(),
+            texture: tex.clone(),
+            rel_loc: geo_log.loc,
+            logical_size: lsize,
+            src_logical: el.view().src,
+            buffer_scale,
+            transform: el.transform(),
+        });
+    }
+
+    if parts.is_empty() {
+        return None;
+    }
+    let bounds = if min_x < max_x && min_y < max_y {
+        RectI32::new(min_x, min_y, max_x - min_x, max_y - min_y)
+    } else {
+        fallback_bounds
+    };
+    Some(CachedSurfaceSnapshot { parts, bounds })
+}
+
+fn push_transformed_surface_elements(
+    els: Vec<WaylandSurfaceRenderElement<GlesRenderer>>,
+    bounds: RectI32,
+    tf: SurfaceTransform,
+    scale: Scale<f64>,
+    out: &mut Vec<RingoRenderElement>,
+) {
+    if tf.alpha <= 0.002 {
+        return;
+    }
+    let has_scale = (tf.scale_x - 1.0).abs() > 1e-4 || (tf.scale_y - 1.0).abs() > 1e-4;
+    let delta_phys: Point<i32, Physical> = Point::<f64, Logical>::from((tf.translate.0 as f64, tf.translate.1 as f64))
+        .to_physical_precise_round(scale);
+    let has_translate = delta_phys.x != 0 || delta_phys.y != 0;
+
+    if !has_scale && !has_translate {
+        for el in els {
+            out.push(el.into());
+        }
+        return;
+    }
+
+    let origin_phys: Point<i32, Physical> = Point::<f64, Logical>::from((
+        bounds.x as f64 + bounds.width.max(1) as f64 * tf.pivot.0 as f64,
+        bounds.y as f64 + bounds.height.max(1) as f64 * tf.pivot.1 as f64,
+    ))
+    .to_physical_precise_round(scale);
+    let s_vec = Scale::from((tf.scale_x.max(0.05) as f64, tf.scale_y.max(0.05) as f64));
+
+    for el in els {
+        if has_scale && has_translate {
+            let rescaled = RescaleRenderElement::from_element(el, origin_phys, s_vec);
+            out.push(RelocateRenderElement::from_element(rescaled, delta_phys, Relocate::Relative).into());
+        } else if has_scale {
+            out.push(RescaleRenderElement::from_element(el, origin_phys, s_vec).into());
+        } else {
+            out.push(RelocateRenderElement::from_element(el, delta_phys, Relocate::Relative).into());
+        }
+    }
+}
+
+fn push_transformed_memory_element(
+    elem: MemoryRenderBufferRenderElement<GlesRenderer>,
+    bounds: RectI32,
+    tf: SurfaceTransform,
+    scale: Scale<f64>,
+    out: &mut Vec<RingoRenderElement>,
+) {
+    if tf.alpha <= 0.002 {
+        return;
+    }
+    let has_scale = (tf.scale_x - 1.0).abs() > 1e-4 || (tf.scale_y - 1.0).abs() > 1e-4;
+    let delta_phys: Point<i32, Physical> = Point::<f64, Logical>::from((tf.translate.0 as f64, tf.translate.1 as f64))
+        .to_physical_precise_round(scale);
+    let has_translate = delta_phys.x != 0 || delta_phys.y != 0;
+
+    if !has_scale && !has_translate {
+        out.push(elem.into());
+        return;
+    }
+
+    let origin_phys: Point<i32, Physical> = Point::<f64, Logical>::from((
+        bounds.x as f64 + bounds.width.max(1) as f64 * tf.pivot.0 as f64,
+        bounds.y as f64 + bounds.height.max(1) as f64 * tf.pivot.1 as f64,
+    ))
+    .to_physical_precise_round(scale);
+    let s_vec = Scale::from((tf.scale_x.max(0.05) as f64, tf.scale_y.max(0.05) as f64));
+
+    if has_scale && has_translate {
+        let rescaled = RescaleRenderElement::from_element(elem, origin_phys, s_vec);
+        out.push(RelocateRenderElement::from_element(rescaled, delta_phys, Relocate::Relative).into());
+    } else if has_scale {
+        out.push(RescaleRenderElement::from_element(elem, origin_phys, s_vec).into());
+    } else {
+        out.push(RelocateRenderElement::from_element(elem, delta_phys, Relocate::Relative).into());
+    }
+}
+
+fn push_transformed_snapshot(
+    renderer: &GlesRenderer,
+    snap: &CachedSurfaceSnapshot,
+    tf: SurfaceTransform,
+    scale: Scale<f64>,
+    out: &mut Vec<RingoRenderElement>,
+) {
+    if tf.alpha <= 0.002 || snap.parts.is_empty() {
+        return;
+    }
+    let bounds = snap.bounds;
+    let origin_phys: Point<i32, Physical> = Point::<f64, Logical>::from((
+        bounds.x as f64 + bounds.width.max(1) as f64 * tf.pivot.0 as f64,
+        bounds.y as f64 + bounds.height.max(1) as f64 * tf.pivot.1 as f64,
+    ))
+    .to_physical_precise_round(scale);
+    let delta_phys: Point<i32, Physical> = Point::<f64, Logical>::from((tf.translate.0 as f64, tf.translate.1 as f64))
+        .to_physical_precise_round(scale);
+    let has_scale = (tf.scale_x - 1.0).abs() > 1e-4 || (tf.scale_y - 1.0).abs() > 1e-4;
+    let has_translate = delta_phys.x != 0 || delta_phys.y != 0;
+    let s_vec = Scale::from((tf.scale_x.max(0.05) as f64, tf.scale_y.max(0.05) as f64));
+    let ctx_id = renderer.context_id();
+
+    for part in &snap.parts {
+        let loc_phys = part.rel_loc.to_physical(scale);
+        let tex_el = TextureRenderElement::from_static_texture(
+            part.id.clone(),
+            ctx_id.clone(),
+            loc_phys,
+            part.texture.clone(),
+            part.buffer_scale,
+            part.transform,
+            Some(tf.alpha.clamp(0.0, 1.0)),
+            Some(part.src_logical),
+            Some(part.logical_size),
+            None,
+            Kind::Unspecified,
+        );
+        if has_scale && has_translate {
+            let rescaled = RescaleRenderElement::from_element(tex_el, origin_phys, s_vec);
+            out.push(RelocateRenderElement::from_element(rescaled, delta_phys, Relocate::Relative).into());
+        } else if has_scale {
+            out.push(RescaleRenderElement::from_element(tex_el, origin_phys, s_vec).into());
+        } else if has_translate {
+            let rescaled = RescaleRenderElement::from_element(tex_el, origin_phys, Scale::from(1.0));
+            out.push(RelocateRenderElement::from_element(rescaled, delta_phys, Relocate::Relative).into());
+        } else {
+            out.push(tex_el.into());
+        }
+    }
+}
+
+fn push_magic_lamp_elements(
+    renderer: &GlesRenderer,
+    shaders: &RingoShaders,
+    els: &[WaylandSurfaceRenderElement<GlesRenderer>],
+    win_rect: RectI32,
+    icon_rect: RectI32,
+    progress: f32,
+    scale: Scale<f64>,
+    out: &mut Vec<RingoRenderElement>,
+) {
+    let p = progress.clamp(0.0, 1.0);
+    let k = (p / 0.30).clamp(0.0, 1.0);
+    let j = ((p - 0.30) / 0.70).clamp(0.0, 1.0);
+
+    let win_x = win_rect.x as f32;
+    let win_y = win_rect.y as f32;
+    let win_w = win_rect.width.max(4) as f32;
+    let win_h = win_rect.height.max(4) as f32;
+
+    let icon_x = icon_rect.x as f32;
+    let icon_y = icon_rect.y as f32;
+    let icon_w = icon_rect.width.max(24) as f32;
+    let icon_h = icon_rect.height.max(24) as f32;
+
+    let icon_bot = (icon_y + icon_h * 0.5).max(win_y + 4.0);
+    let dst_top = ringo_ipc::motion::lerp(win_y, icon_y.min(icon_bot - 2.0), j);
+    let dst_bot = ringo_ipc::motion::lerp(win_y + win_h, icon_bot, k).max(dst_top + 2.0);
+    let dst_left = win_x.min(icon_x) - 2.0;
+    let dst_right = (win_x + win_w).max(icon_x + icon_w) + 2.0;
+    let dst_w = (dst_right - dst_left).max(4.0);
+    let dst_h = (dst_bot - dst_top).max(2.0);
+
+    let dst_loc_phys = Point::<f64, Logical>::from((dst_left as f64, dst_top as f64)).to_physical(scale);
+    let dst_size_log: Size<i32, Logical> = (dst_w.round() as i32, dst_h.round() as i32).into();
+    let ctx_id = renderer.context_id();
+
+    // Only warp primary/full-window elements (avoid blowing up tiny child subsurfaces like
+    // video/popover layers to full `dst_rect` during the 420ms genie warp).
+    let primary_min_w = (win_w * 0.45).max(16.0);
+    let primary_min_h = (win_h * 0.45).max(16.0);
+    let has_large = els.iter().any(|el| {
+        let sz = el.geometry(scale).size;
+        (sz.w as f32 / scale.x as f32) >= primary_min_w
+            && (sz.h as f32 / scale.y as f32) >= primary_min_h
+    });
+
+    for el in els {
+        if has_large {
+            let sz = el.geometry(scale).size;
+            if (sz.w as f32 / scale.x as f32) < primary_min_w
+                || (sz.h as f32 / scale.y as f32) < primary_min_h
+            {
+                continue;
+            }
+        }
+        let WaylandSurfaceTexture::Texture(tex) = el.texture() else {
+            continue;
+        };
+        let tex_sz = tex.size();
+        let tw = tex_sz.w.max(1) as f32;
+        let th = tex_sz.h.max(1) as f32;
+        let src_buf = el.src();
+        let uv_rect = [
+            src_buf.loc.x as f32 / tw,
+            src_buf.loc.y as f32 / th,
+            src_buf.size.w as f32 / tw,
+            src_buf.size.h as f32 / th,
+        ];
+        let y_sign = if tex.is_y_inverted() { -1.0_f32 } else { 1.0_f32 };
+        let buf_log = el.buffer_size();
+        let buf_scale = if buf_log.w > 0 {
+            (tex_sz.w / buf_log.w).max(1)
+        } else {
+            1
+        };
+
+        let tex_el = TextureRenderElement::from_static_texture(
+            el.id().clone(),
+            ctx_id.clone(),
+            dst_loc_phys,
+            tex.clone(),
+            buf_scale,
+            el.transform(),
+            Some(1.0),
+            Some(el.view().src),
+            Some(dst_size_log),
+            None,
+            Kind::Unspecified,
+        );
+        let shader_el = TextureShaderElement::new(
+            tex_el,
+            shaders.magic_lamp.clone(),
+            vec![
+                Uniform::new("progress", p),
+                Uniform::new("win_rect", [win_x, win_y, win_w, win_h]),
+                Uniform::new("icon_rect", [icon_x, icon_y, icon_w, icon_h]),
+                Uniform::new("dst_rect", [dst_left, dst_top, dst_w, dst_h]),
+                Uniform::new("uv_rect", uv_rect),
+                Uniform::new("y_sign", y_sign),
+            ],
+        );
+        out.push(shader_el.into());
+    }
+}
+
+/// Builds the front-to-back render element list for `output`.
+pub fn compose_output_elements(
+    state: &mut RingoState,
+    renderer: &mut GlesRenderer,
+    shaders: &RingoShaders,
+    output: &Output,
+    cache: &mut SceneBufferCache,
+    gpu_wallpaper: &mut GpuWallpaperCache,
+) -> Vec<RingoRenderElement> {
+    let now = Instant::now();
+    crate::protocols::reposition_active_im_popups(state);
+    cache.sync_closing_snapshots(&state.animations);
+
+    let mut elements: Vec<RingoRenderElement> = Vec::new();
+    let out_name = output.name();
+    let out_geo = state
+        .space
+        .output_geometry(output)
+        .unwrap_or_else(|| Rectangle::new((0, 0).into(), (1920, 1080).into()));
+    let scale = Scale::from(output.current_scale().fractional_scale());
+    let out_w = out_geo.size.w.max(1) as u32;
+    let out_h = out_geo.size.h.max(1) as u32;
+    cache.output_geo_cache.insert(out_name.clone(), (out_w, out_h));
+
+    // 1. Cursor (topmost, `Kind::Cursor` so DrmCompositor promotes it to the HW cursor plane).
+    let ptr_rel = Point::<f64, Logical>::from((
+        state.pointer_location.x - out_geo.loc.x as f64,
+        state.pointer_location.y - out_geo.loc.y as f64,
+    ));
+    if ptr_rel.x >= -64.0
+        && ptr_rel.y >= -64.0
+        && ptr_rel.x <= out_geo.size.w as f64 + 64.0
+        && ptr_rel.y <= out_geo.size.h as f64 + 64.0
+    {
+        let scale_int = output.current_scale().integer_scale().max(1);
+        match &state.cursor_status {
+            CursorImageStatus::Hidden => {}
+            CursorImageStatus::Surface(surf) => {
+                if surf.alive() {
+                    let hot = surface_cursor_hotspot(surf);
+                    let cur_loc = Point::<f64, Logical>::from((
+                        ptr_rel.x - hot.x as f64,
+                        ptr_rel.y - hot.y as f64,
+                    ))
+                    .to_physical_precise_round(scale);
+                    let mut cur_els: Vec<RingoRenderElement> = render_elements_from_surface_tree(
+                        renderer,
+                        surf,
+                        cur_loc,
+                        scale,
+                        1.0,
+                        Kind::Cursor,
+                    );
+                    elements.append(&mut cur_els);
+                } else {
+                    let cached = cache
+                        .cursor_cache
+                        .get_or_load(smithay::input::pointer::CursorIcon::Default, scale_int);
+                    let cur_loc = Point::<f64, Logical>::from((
+                        ptr_rel.x - cached.hotspot.x as f64,
+                        ptr_rel.y - cached.hotspot.y as f64,
+                    ))
+                    .to_physical(scale);
+                    if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                        renderer,
+                        cur_loc,
+                        &cached.buffer,
+                        None,
+                        None,
+                        None,
+                        Kind::Cursor,
+                    ) {
+                        elements.push(elem.into());
+                    }
+                }
+            }
+            CursorImageStatus::Named(icon) => {
+                let cached = cache.cursor_cache.get_or_load(*icon, scale_int);
+                let cur_loc = Point::<f64, Logical>::from((
+                    ptr_rel.x - cached.hotspot.x as f64,
+                    ptr_rel.y - cached.hotspot.y as f64,
+                ))
+                .to_physical(scale);
+                if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    cur_loc,
+                    &cached.buffer,
+                    None,
+                    None,
+                    None,
+                    Kind::Cursor,
+                ) {
+                    elements.push(elem.into());
+                }
+            }
+        }
+        if let Some(ref icon) = state.dnd_icon {
+            if icon.alive() {
+                let dnd_loc = ptr_rel.to_physical_precise_round(scale);
+                let mut dnd_els: Vec<RingoRenderElement> = render_elements_from_surface_tree(
+                    renderer,
+                    icon,
+                    dnd_loc,
+                    scale,
+                    0.88,
+                    Kind::Unspecified,
+                );
+                elements.append(&mut dnd_els);
+            }
+        }
+    }
+
+    let cursor_el_count = elements.len();
+    let out_geo_rect = RectI32::new(out_geo.loc.x, out_geo.loc.y, out_geo.size.w, out_geo.size.h);
+
+    // 2. Session lock: NEVER expose client windows while locked!
+    if state.overlays.locked {
+        if let Some(lock_surf) = state.lock_surfaces.get(&out_name) {
+            let mut lock_els: Vec<RingoRenderElement> = render_elements_from_surface_tree(
+                renderer,
+                lock_surf.wl_surface(),
+                (0, 0),
+                scale,
+                1.0,
+                Kind::Unspecified,
+            );
+            elements.append(&mut lock_els);
+        } else {
+            append_overlay_element(state, renderer, &out_name, out_geo_rect, scale, 1.0, cache, &mut elements);
+        }
+        append_wallpaper_element(state, renderer, out_w, out_h, scale, gpu_wallpaper, &mut elements);
+        apply_output_brightness(state, &out_name, out_geo, scale, cache, &mut elements);
+        return elements;
+    }
+
+    // 3. Determine active/fading compositor overlay Z-band:
+    //    - Modal Switcher & Snap Layouts draw ABOVE chrome (`Layer::Overlay` / `Layer::Top`).
+    //    - Mission Control Overview, App Grid, Tile Drag Preview & Snap Assist draw BELOW the
+    //      Top Menu Bar so the macOS Menu Bar stays crisp and interactive at top!
+    let active_here = state.overlays.has_active_for_output(&out_name);
+    let instant_here = state.overlays.is_instant_overlay_for_output(&out_name);
+    let ov_alpha = if instant_here {
+        1.0
+    } else if active_here {
+        if state.animations.enabled {
+            state.animations.overlay_eased().max(0.02)
+        } else {
+            1.0
+        }
+    } else if state.animations.enabled {
+        state.animations.overlay_eased()
+    } else {
+        0.0
+    };
+    let should_draw_overlay = active_here || (ov_alpha > 0.005 && cache.overlay_buf.is_some());
+    let overlay_above_chrome =
+        state.overlays.switcher_active || state.overlays.snap_layout_modal.is_some();
+
+    if should_draw_overlay && overlay_above_chrome {
+        append_overlay_element(state, renderer, &out_name, out_geo_rect, scale, ov_alpha, cache, &mut elements);
+    } else if !should_draw_overlay {
+        cache.clear_overlay();
+    }
+
+    // Determine if this output currently shows a fullscreen or VM window.
+    let out_ws = state.workspace_for_output(&out_name);
+    let monitor_fullscreen = state.windows.iter().any(|w| {
+        let on_active = w
+            .meta
+            .lock()
+            .map(|m| m.monitor == out_name && m.workspace == out_ws && !m.minimized)
+            .unwrap_or(false);
+        on_active && w.is_fullscreen()
+    });
+
+    let mut seen_popups: HashSet<u64> = HashSet::new();
+    let mut seen_layers: HashSet<String> = HashSet::new();
+
+    // 4. Layer::Overlay (Dock, Control Center, Notch, Notification Center, OSD, Dialogs) + popups.
+    append_layer_elements(
+        state,
+        renderer,
+        output,
+        &out_name,
+        Layer::Overlay,
+        scale,
+        now,
+        cache,
+        &mut seen_popups,
+        &mut seen_layers,
+        &mut elements,
+    );
+
+    // 5. Layer::Top (Top menu bar panel — stays crisp above Mission Control & hidden on fullscreen) + popups.
+    if !monitor_fullscreen {
+        append_layer_elements(
+            state,
+            renderer,
+            output,
+            &out_name,
+            Layer::Top,
+            scale,
+            now,
+            cache,
+            &mut seen_popups,
+            &mut seen_layers,
+            &mut elements,
+        );
+    }
+
+    // 5b. Below-chrome compositor overlays (Mission Control Overview scrim + window cutouts, App Grid,
+    //     Tile Drag Preview, Tiling Popup) render in front of client windows and behind the Menu Bar.
+    if should_draw_overlay && !overlay_above_chrome {
+        append_overlay_element(state, renderer, &out_name, out_geo_rect, scale, ov_alpha, cache, &mut elements);
+    }
+
+    // 6a. Override-redirect X11 popups/tooltips/IME candidates.
+    for or_x11 in state.override_redirect_x11.iter().rev() {
+        if let Some(wl) = or_x11.wl_surface() {
+            let g = or_x11.geometry();
+            let loc = Point::<f64, Logical>::from((
+                (g.loc.x - out_geo.loc.x) as f64,
+                (g.loc.y - out_geo.loc.y) as f64,
+            ))
+            .to_physical_precise_round(scale);
+            let mut or_els: Vec<RingoRenderElement> =
+                render_elements_from_surface_tree(renderer, &wl, loc, scale, 1.0, Kind::Unspecified);
+            elements.append(&mut or_els);
+        }
+    }
+
+    // 6b. Closing window snapshots (140ms macOS close scale+fade on this output's workspace).
+    let closing_win_list: Vec<_> = state
+        .animations
+        .closing_windows()
+        .filter(|cw| {
+            (cw.output_name.is_empty() || cw.output_name == out_name) && cw.workspace == out_ws
+        })
+        .cloned()
+        .collect();
+    for cw in &closing_win_list {
+        if let Some(snap) = cache.closing_windows.get(&cw.id) {
+            let tf = cw.sample_transform(now);
+            push_transformed_snapshot(renderer, snap, tf, scale, &mut elements);
+        }
+    }
+
+    // 6c. Active-viewport (and Spaces-transitioning) windows (topmost -> bottommost).
+    let ws_transition = state.animations.workspace_progress(now);
+    let output_rects = state.ordered_output_rects();
+    let ov_p = if state.animations.enabled {
+        ringo_ipc::motion::ease_out_quint(state.animations.overview_progress())
+    } else if state.overlays.overview_active {
+        1.0
+    } else {
+        0.0
+    };
+
+    // Compute Mission Control grid targets for live windows on THIS output (matching overlay.rs & input.rs).
+    let ov_window_ids: Vec<u64> = if ov_p > 0.001 {
+        state
+            .windows
+            .iter()
+            .filter(|win| {
+                win.workspace() == out_ws
+                    && !win.is_minimized()
+                    && !crate::wm::is_desktop_icons_window(&win.app_id())
+                    && win
+                        .meta
+                        .lock()
+                        .map(|m| m.monitor.is_empty() || m.monitor == out_name)
+                        .unwrap_or(true)
+            })
+            .map(|w| w.id)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let pure_fullscreen_candidate = monitor_fullscreen
+        && !should_draw_overlay
+        && ov_p <= 0.001
+        && ws_transition.is_none()
+        && closing_win_list.is_empty()
+        && elements.len() == cursor_el_count;
+
+    let mut seen_windows: HashSet<u64> = HashSet::new();
+    let scale_int = output.current_scale().integer_scale().max(1);
+    let maximize_with_gap = state.tiling.settings.maximize_with_gap;
+    let win_list: Vec<_> = state
+        .space
+        .elements()
+        .rev()
+        .filter_map(|space_win| {
+            let rw = state
+                .ringo_window_for_space_elem(space_win)
+                .filter(|rw| rw.wl_surface().is_some())?;
+            let (minimized, ws, sticky, last_rect, tiled_state) = rw
+                .meta
+                .lock()
+                .map(|m| (m.minimized, m.workspace, m.sticky, m.last_rect, m.tiled))
+                .unwrap_or((false, out_ws, false, RectI32::default(), ringo_ipc::TiledState::None));
+            let is_minimizing = state.animations.is_window_minimizing(rw.id);
+            if minimized && !is_minimizing {
+                return None;
+            }
+            let ws_offset_x = if sticky {
+                0.0_f32
+            } else if let Some((from_ws, to_ws, p)) = ws_transition {
+                compute_workspace_slide_offset_x(ws, from_ws, to_ws, p, &output_rects)?
+            } else if state.is_workspace_visible(ws) {
+                0.0_f32
+            } else {
+                return None;
+            };
+            let app_id = rw.app_id();
+            let title = rw.title();
+            let is_fs = rw.is_fullscreen();
+            let ssd_h = rw.ssd_height();
+            let is_maximized_flush =
+                tiled_state == ringo_ipc::TiledState::Maximized && !maximize_with_gap;
+            Some((
+                space_win.clone(),
+                rw.id,
+                app_id,
+                title,
+                is_fs,
+                ssd_h,
+                is_maximized_flush,
+                last_rect,
+                ws_offset_x,
+            ))
+        })
+        .collect();
+
+    for (space_win, win_id, app_id, title, is_fs, ssd_h, is_maximized_flush, last_rect, ws_offset_x) in win_list {
+        let Some(elem_loc) = state.space.element_location(&space_win) else {
+            continue;
+        };
+        seen_windows.insert(win_id);
+        // Subtract CSD window geometry offset (drop-shadow margin) matching Smithay's
+        // `Space::render_location() = elem_loc - win.geometry().loc`, so visible window frames
+        // align pixel-accurately with tiled/maximized/workarea bounds and hit-testing.
+        let win_geo = space_win.geometry();
+        let rel_log = Point::<f64, Logical>::from((
+            (elem_loc.x - win_geo.loc.x - out_geo.loc.x) as f64,
+            (elem_loc.y - win_geo.loc.y - out_geo.loc.y) as f64,
+        ));
+        let rel_phys = rel_log.to_physical_precise_round(scale);
+        let win_geo_size = win_geo.size;
+        let content_w = if win_geo_size.w > 0 {
+            win_geo_size.w
+        } else {
+            last_rect.width.max(64)
+        };
+        let content_h = if win_geo_size.h > 0 {
+            win_geo_size.h
+        } else {
+            (last_rect.height - ssd_h).max(64)
+        };
+        let content_rect_rel = RectI32::new(
+            elem_loc.x - out_geo.loc.x,
+            elem_loc.y - out_geo.loc.y,
+            content_w,
+            content_h,
+        );
+        let outer_w = content_w;
+        let outer_h = content_h + ssd_h;
+        let outer_rect_rel = RectI32::new(
+            elem_loc.x - out_geo.loc.x,
+            elem_loc.y - ssd_h - out_geo.loc.y,
+            outer_w,
+            outer_h,
+        );
+        let outer_rect_abs = RectI32::new(elem_loc.x, elem_loc.y - ssd_h, outer_w, outer_h);
+
+        let win_anim = state.animations.get_window(win_id).cloned();
+
+        // Cull windows wholly outside this output's horizontal span (keeps cross-bezel drag/slide intact).
+        if ov_p <= 0.001 && win_anim.is_none() {
+            let vis_left = outer_rect_rel.x as f32 + ws_offset_x;
+            let vis_right = vis_left + outer_w as f32;
+            if vis_right < -64.0 || vis_left > out_w as f32 + 64.0 {
+                continue;
+            }
+        }
+
+        // Magic Lamp (Genie) GPU shader path for Minimize / Unminimize.
+        if let Some(ref anim) = win_anim {
+            if let Some(lamp_p) = anim.magic_lamp_progress(now) {
+                let raw_els: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+                    space_win.render_elements(renderer, rel_phys, scale, 1.0);
+                if !raw_els.is_empty() {
+                    let icon_rect_rel = anim
+                        .dock_target
+                        .map(|r| {
+                            RectI32::new(
+                                (r.x - out_geo.loc.x).clamp(8, out_geo.size.w.saturating_sub(32).max(8)),
+                                (r.y - out_geo.loc.y).clamp(8, out_geo.size.h.saturating_sub(16).max(8)),
+                                r.width.clamp(28, 96),
+                                r.height.clamp(28, 96),
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            RectI32::new(
+                                (out_geo.size.w / 2 - 24).max(0),
+                                (out_geo.size.h - 56).max(0),
+                                48,
+                                48,
+                            )
+                        });
+                    push_magic_lamp_elements(
+                        renderer,
+                        shaders,
+                        &raw_els,
+                        content_rect_rel,
+                        icon_rect_rel,
+                        lamp_p,
+                        scale,
+                        &mut elements,
+                    );
+                    continue;
+                }
+            }
+        }
+
+        // Compose Map / Spotlight / Geometry + Spaces slide + live Mission Control spread.
+        let mut tf = win_anim
+            .as_ref()
+            .map(|a| a.sample_transform(now, outer_rect_abs))
+            .unwrap_or(SurfaceTransform::IDENTITY);
+        tf.translate.0 += ws_offset_x;
+        if ov_p > 0.001 {
+            if let Some(ov_idx) = ov_window_ids.iter().position(|&id| id == win_id) {
+                let slot = crate::render::overlay::compute_overview_window_slot(
+                    out_w as f32,
+                    out_h as f32,
+                    ov_idx,
+                    ov_window_ids.len(),
+                    outer_w as f32,
+                    outer_h as f32,
+                );
+                let target_cx = slot.px + slot.pw * 0.5;
+                let target_cy = slot.py + slot.ph * 0.5;
+                let cur_cx = outer_rect_rel.x as f32 + outer_w as f32 * 0.5;
+                let cur_cy = outer_rect_rel.y as f32 + outer_h as f32 * 0.5;
+                let s = ringo_ipc::motion::lerp(1.0, slot.scale, ov_p);
+                tf.pivot = (0.5, 0.5);
+                tf.scale_x *= s;
+                tf.scale_y *= s;
+                tf.translate.0 += (target_cx - cur_cx) * ov_p;
+                tf.translate.1 += (target_cy - cur_cy) * ov_p;
+            }
+        }
+
+        let raw_els: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+            space_win.render_elements(renderer, rel_phys, scale, tf.alpha.clamp(0.0, 1.0));
+
+        // Capture zero-copy Arc<GlesTexture> snapshot while un-animated/live so close anims are instant.
+        if let Some(snap) = snapshot_from_elements(&raw_els, scale, content_rect_rel) {
+            cache.live_windows.insert(win_id, snap);
+        }
+
+        // Prepare SSD titlebar element before pushing client surface so front-to-back order puts
+        // client `xdg_popup`s overlapping the titlebar ABOVE the titlebar chrome.
+        let ssd_titlebar_el = if ssd_h > 0 {
+            let key = TitlebarKey {
+                width: outer_w.max(64),
+                scale_int,
+                title,
+                focused: state.focused_window_id == Some(win_id),
+                appearance: state.glass_config.appearance,
+                cluster_hovered: state.hovered_ssd_cluster == Some(win_id),
+                hovered_button: state
+                    .hovered_ssd_button
+                    .filter(|(id, _)| *id == win_id)
+                    .map(|(_, b)| b),
+                square_top: is_maximized_flush,
+            };
+            let buf = cache.decorations.get_or_rasterize(
+                win_id,
+                key,
+                &mut state.font_system,
+                &mut state.swash_cache,
+            );
+            let tb_loc_phys = Point::<f64, Logical>::from((
+                outer_rect_rel.x as f64,
+                outer_rect_rel.y as f64,
+            ))
+            .to_physical(scale);
+            let tb_size_log: Size<i32, Logical> = (outer_w.max(64), ssd_h).into();
+            MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                tb_loc_phys,
+                buf,
+                Some(tf.alpha.clamp(0.0, 1.0)),
+                None,
+                Some(tb_size_log),
+                Kind::Unspecified,
+            )
+            .ok()
+        } else {
+            None
+        };
+
+        // Apply macOS continuous squircle rounded corners + subtle 1px Light/Dark glass border
+        // on non-fullscreen, non-CSD-shadowed windows (skipping GNOME/libadwaita apps that draw
+        // their own CSD rounded corners & shadows, matching legacy rounded-corners.js).
+        let is_identity_tf = (tf.scale_x - 1.0).abs() <= 1e-4
+            && (tf.scale_y - 1.0).abs() <= 1e-4
+            && tf.translate.0.abs() <= 0.25
+            && tf.translate.1.abs() <= 0.25;
+        let skip_rounding = is_fs
+            || win_geo.loc.x != 0
+            || win_geo.loc.y != 0
+            || crate::wm::is_desktop_icons_window(&app_id)
+            || app_id.starts_with("org.gnome.")
+            || app_id.starts_with("gnome-")
+            || app_id.starts_with("org.ringo.")
+            || (app_id.starts_with("org.nixos.") && app_id != "org.nixos.AndroidMirroring");
+
+        let mut pushed_rounded = false;
+        if is_identity_tf && !skip_rounding && !(ssd_h > 0 && is_maximized_flush) && raw_els.len() == 1 {
+            let corner_r = if ssd_h > 0 {
+                SSD_CORNER_RADIUS
+            } else if app_id == "org.nixos.AndroidMirroring" {
+                34.0_f32
+            } else {
+                20.0_f32
+            };
+            let border_color = match state.glass_config.appearance {
+                ringo_ipc::AppearanceMode::Light => [0.0_f32, 0.0, 0.0, 0.10],
+                ringo_ipc::AppearanceMode::Dark => [1.0_f32, 1.0, 1.0, 0.20],
+            };
+            pushed_rounded = push_rounded_window_element(
+                renderer,
+                shaders,
+                &raw_els[0],
+                content_rect_rel,
+                corner_r,
+                border_color,
+                tf.alpha.clamp(0.0, 1.0),
+                ssd_h > 0,
+                scale,
+                &mut elements,
+            );
+        }
+
+        if !pushed_rounded {
+            push_transformed_surface_elements(raw_els, outer_rect_rel, tf, scale, &mut elements);
+        }
+        if let Some(tb_el) = ssd_titlebar_el {
+            push_transformed_memory_element(tb_el, outer_rect_rel, tf, scale, &mut elements);
+        }
+
+        // Pure fullscreen fast path: skip occluded windows, desktop layers, wallpaper, and
+        // snapshot pruning so DrmCompositor can promote the game surface to direct scanout.
+        if pure_fullscreen_candidate
+            && is_fs
+            && is_identity_tf
+            && tf.alpha >= 0.999
+            && ssd_h == 0
+            && !pushed_rounded
+        {
+            apply_output_brightness(state, &out_name, out_geo, scale, cache, &mut elements);
+            return elements;
+        }
+    }
+
+    // 7. Layer::Bottom & Layer::Background (desktop icons, widgets).
+    append_layer_elements(
+        state,
+        renderer,
+        output,
+        &out_name,
+        Layer::Bottom,
+        scale,
+        now,
+        cache,
+        &mut seen_popups,
+        &mut seen_layers,
+        &mut elements,
+    );
+    append_layer_elements(
+        state,
+        renderer,
+        output,
+        &out_name,
+        Layer::Background,
+        scale,
+        now,
+        cache,
+        &mut seen_popups,
+        &mut seen_layers,
+        &mut elements,
+    );
+
+    // Prune stale live snapshots and cached SSD titlebars for surfaces no longer on this output.
+    cache.live_windows.retain(|id, _| seen_windows.contains(id));
+    cache.decorations.retain_windows(&seen_windows);
+    cache.live_popups.retain(|id, _| seen_popups.contains(id));
+    cache.live_layers.retain(|k, _| seen_layers.contains(k));
+
+    // 8. Cached GPU-shared Wallpaper texture.
+    append_wallpaper_element(state, renderer, out_w, out_h, scale, gpu_wallpaper, &mut elements);
+
+    // 9. Per-output software brightness dimming overlay (zero cost at 100%).
+    apply_output_brightness(state, &out_name, out_geo, scale, cache, &mut elements);
+
+    elements
+}
+
+fn apply_output_brightness(
+    state: &RingoState,
+    out_name: &str,
+    out_geo: Rectangle<i32, Logical>,
+    scale: Scale<f64>,
+    cache: &mut SceneBufferCache,
+    elements: &mut Vec<RingoRenderElement>,
+) {
+    let br = state.brightness_for_output(out_name);
+    if br >= 0.999 {
+        cache.dim_buffers.remove(out_name);
+        return;
+    }
+    let alpha = (1.0 - br).clamp(0.0, 0.90) as f32;
+    let color = [0.0_f32, 0.0, 0.0, alpha];
+    let buf = cache
+        .dim_buffers
+        .entry(out_name.to_string())
+        .or_insert_with(|| SolidColorBuffer::new(out_geo.size, color));
+    buf.update(out_geo.size, color);
+    elements.insert(
+        0,
+        SolidColorRenderElement::from_buffer(buf, (0, 0), scale, 1.0, Kind::Unspecified).into(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_layer_elements(
+    state: &RingoState,
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    out_name: &str,
+    layer: Layer,
+    scale: Scale<f64>,
+    now: Instant,
+    cache: &mut SceneBufferCache,
+    seen_popups: &mut HashSet<u64>,
+    seen_layers: &mut HashSet<String>,
+    out: &mut Vec<RingoRenderElement>,
+) {
+    // Render closing popups (topmost within Overlay pass so retracting menus draw cleanly above chrome).
+    if layer == Layer::Overlay {
+        for cp in state.animations.closing_popups() {
+            if cp.output_name == out_name {
+                if let Some(snap) = cache.closing_popups.get(&cp.surface_key) {
+                    let tf = cp.sample_transform(now);
+                    push_transformed_snapshot(renderer, snap, tf, scale, out);
+                }
+            }
+        }
+    }
+
+    // Render closing layer surfaces matching this layer band (Control Center, Notch, NC, Banners, OSD, Dialog, Panel, Dock).
+    if matches!(layer, Layer::Overlay | Layer::Top) {
+        let want_overlay = layer == Layer::Overlay;
+        for cl in state.animations.closing_layers() {
+            if cl.output_name == out_name && cl.layer_is_overlay == want_overlay {
+                if let Some(snap) = cache.closing_layers.get(&cl.key) {
+                    let tf = cl.sample_transform(now);
+                    push_transformed_snapshot(renderer, snap, tf, scale, out);
+                }
+            }
+        }
+    }
+
+    let map = layer_map_for_output(output);
+    for ls in map.layers_on(layer).rev() {
+        let Some(geo) = map.layer_geometry(ls) else {
+            continue;
+        };
+
+        // Render attached xdg_popups in leaf-to-root (child-before-parent) order in the
+        // front-to-back render list so nested submenus always draw ON TOP of parent menus.
+        let popups_vec: Vec<_> = PopupManager::popups_for_surface(ls.wl_surface()).collect();
+        for (popup, popup_offset) in popups_vec.into_iter().rev() {
+            let pop_key = wl_surface_key(popup.wl_surface());
+            seen_popups.insert(pop_key);
+            let pop_geo = popup.geometry();
+            let pop_origin = geo.loc + popup_offset - pop_geo.loc;
+            let pop_loc_phys = pop_origin.to_f64().to_physical_precise_round(scale);
+            let pop_bounds = RectI32::new(
+                pop_origin.x,
+                pop_origin.y,
+                pop_geo.size.w.max(32),
+                pop_geo.size.h.max(24),
+            );
+            let pop_tf = state
+                .animations
+                .get_popup_open(pop_key)
+                .map(|a| a.sample_transform(now))
+                .unwrap_or(SurfaceTransform::IDENTITY);
+            let pop_els: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+                render_elements_from_surface_tree(
+                    renderer,
+                    popup.wl_surface(),
+                    pop_loc_phys,
+                    scale,
+                    pop_tf.alpha.clamp(0.0, 1.0),
+                    Kind::Unspecified,
+                );
+            if let Some(snap) = snapshot_from_elements(&pop_els, scale, pop_bounds) {
+                cache.live_popups.insert(pop_key, snap);
+            }
+            push_transformed_surface_elements(pop_els, pop_bounds, pop_tf, scale, out);
+        }
+
+        // Render the layer surface itself with its macOS namespace animation preset.
+        let ns = ls.namespace();
+        let layer_key = AnimationManager::layer_key(out_name, ns);
+        seen_layers.insert(layer_key.clone());
+        let layer_bounds = RectI32::new(geo.loc.x, geo.loc.y, geo.size.w.max(1), geo.size.h.max(1));
+        let layer_tf = state
+            .animations
+            .get_layer_open(out_name, ns)
+            .map(|a| a.sample_transform(now, layer_bounds))
+            .unwrap_or(SurfaceTransform::IDENTITY);
+
+        let loc = geo.loc.to_f64().to_physical_precise_round(scale);
+        let ls_els: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+            render_elements_from_surface_tree(
+                renderer,
+                ls.wl_surface(),
+                loc,
+                scale,
+                layer_tf.alpha.clamp(0.0, 1.0),
+                Kind::Unspecified,
+            );
+        if let Some(snap) = snapshot_from_elements(&ls_els, scale, layer_bounds) {
+            cache.live_layers.insert(layer_key, snap);
+        }
+        push_transformed_surface_elements(ls_els, layer_bounds, layer_tf, scale, out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_overlay_element(
+    state: &mut RingoState,
+    renderer: &mut GlesRenderer,
+    out_name: &str,
+    out_geo: RectI32,
+    scale: Scale<f64>,
+    overlay_alpha: f32,
+    cache: &mut SceneBufferCache,
+    out: &mut Vec<RingoRenderElement>,
+) {
+    let out_w = out_geo.width.max(1) as u32;
+    let out_h = out_geo.height.max(1) as u32;
+    if state.overlays.has_active_for_output(out_name) {
+        let out_ws = state.workspace_for_output(out_name);
+        let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let ws_snaps = state.workspaces.snapshots(&win_ws);
+        let win_snaps: Vec<_> = if state.overlays.switcher_active {
+            state
+                .mru_ordered_windows()
+                .iter()
+                .map(|w| w.snapshot(state.focused_window_id, None))
+                .collect()
+        } else {
+            state
+                .windows
+                .iter()
+                .map(|w| w.snapshot(state.focused_window_id, None))
+                .collect()
+        };
+        let accent = state.glass_config.accent_hex.clone();
+        let appearance = state.glass_config.appearance;
+
+        if let Some(surf) = state.overlays.ensure_rasterized(
+            out_name,
+            out_geo,
+            appearance,
+            &ws_snaps,
+            out_ws,
+            &win_snaps,
+            &accent,
+            &mut state.font_system,
+            &mut state.swash_cache,
+        ) {
+            let need_upload = cache
+                .overlay_buf
+                .as_ref()
+                .is_none_or(|(ver, _)| *ver != surf.version);
+            if need_upload {
+                let buf = MemoryRenderBuffer::from_slice(
+                    &surf.rgba,
+                    Fourcc::Abgr8888,
+                    (surf.width as i32, surf.height as i32),
+                    1,
+                    Transform::Normal,
+                    None,
+                );
+                cache.overlay_buf = Some((surf.version, buf));
+            }
+        }
+    }
+
+    if let Some((_, buf)) = &cache.overlay_buf {
+        let alpha = overlay_alpha.clamp(0.0, 1.0);
+        if alpha <= 0.002 {
+            return;
+        }
+        if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            (0.0, 0.0),
+            buf,
+            Some(alpha),
+            None,
+            None,
+            Kind::Unspecified,
+        ) {
+            let s = ringo_ipc::motion::lerp(0.985, 1.0, alpha) as f64;
+            if (s - 1.0).abs() > 1e-4 {
+                let center_phys: Point<i32, Physical> = Point::<f64, Logical>::from((
+                    out_w as f64 * 0.5,
+                    out_h as f64 * 0.5,
+                ))
+                .to_physical_precise_round(scale);
+                out.push(RescaleRenderElement::from_element(elem, center_phys, Scale::from(s)).into());
+            } else {
+                out.push(elem.into());
+            }
+        }
+    }
+}
+
+fn append_wallpaper_element(
+    state: &mut RingoState,
+    renderer: &mut GlesRenderer,
+    out_w: u32,
+    out_h: u32,
+    scale: Scale<f64>,
+    gpu_wallpaper: &mut GpuWallpaperCache,
+    out: &mut Vec<RingoRenderElement>,
+) {
+    if !state.wallpaper.has_wallpaper() {
+        gpu_wallpaper.clear();
+        return;
+    }
+    let gen = state.wallpaper.generation();
+    let ctx_id = renderer.context_id();
+    if !gpu_wallpaper.matches(gen, &ctx_id) {
+        if let Some((w, h, rgba)) = state.wallpaper.take_or_decode_pixels() {
+            let size = Size::<i32, BufferCoord>::from((w as i32, h as i32));
+            let res = renderer.import_memory(&rgba, Fourcc::Abgr8888, size, false);
+            drop(rgba);
+            crate::render::wallpaper::trim_process_heap();
+            match res {
+                Ok(texture) => {
+                    gpu_wallpaper.entry = Some(UploadedWallpaper {
+                        generation: gen,
+                        id: Id::new(),
+                        context_id: ctx_id.clone(),
+                        texture,
+                        width: w,
+                        height: h,
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!("failed to upload wallpaper texture to GPU: {err}");
+                }
+            }
+        }
+    }
+    if let Some(wp) = &gpu_wallpaper.entry {
+        let iw = wp.width.max(1) as f64;
+        let ih = wp.height.max(1) as f64;
+        let ow = out_w.max(1) as f64;
+        let oh = out_h.max(1) as f64;
+        let out_aspect = ow / oh;
+        let img_aspect = iw / ih;
+        let src = if img_aspect > out_aspect {
+            let crop_w = ih * out_aspect;
+            Rectangle::new(((iw - crop_w) * 0.5, 0.0).into(), (crop_w, ih).into())
+        } else {
+            let crop_h = iw / out_aspect;
+            Rectangle::new((0.0, (ih - crop_h) * 0.5).into(), (iw, crop_h).into())
+        };
+        let dst_size: Size<i32, Logical> = (out_w as i32, out_h as i32).into();
+        let opaque = vec![Rectangle::from_size(Size::<i32, BufferCoord>::from((
+            wp.width as i32,
+            wp.height as i32,
+        )))];
+        let elem = TextureRenderElement::from_static_texture(
+            wp.id.clone(),
+            ctx_id,
+            (0.0, 0.0),
+            wp.texture.clone(),
+            1,
+            Transform::Normal,
+            None,
+            Some(src),
+            Some(dst_size),
+            Some(opaque),
+            Kind::Unspecified,
+        );
+        let _ = scale;
+        out.push(elem.into());
+    }
+}
+
+/// Renders a single primary window surface through `shaders.rounded_corner` with squircle
+/// continuous corners, `y_sign`/`uv_rect` normalization, and subtle 1px Light/Dark glass border.
+#[allow(clippy::too_many_arguments)]
+fn push_rounded_window_element(
+    renderer: &GlesRenderer,
+    shaders: &RingoShaders,
+    el: &WaylandSurfaceRenderElement<GlesRenderer>,
+    win_rect: RectI32,
+    corner_radius: f32,
+    border_color: [f32; 4],
+    alpha: f32,
+    ssd_attached: bool,
+    scale: Scale<f64>,
+    out: &mut Vec<RingoRenderElement>,
+) -> bool {
+    let WaylandSurfaceTexture::Texture(tex) = el.texture() else {
+        return false;
+    };
+    let tex_sz = tex.size();
+    let tw = tex_sz.w.max(1) as f32;
+    let th = tex_sz.h.max(1) as f32;
+    let src_buf = el.src();
+    let uv_rect = [
+        src_buf.loc.x as f32 / tw,
+        src_buf.loc.y as f32 / th,
+        src_buf.size.w as f32 / tw,
+        src_buf.size.h as f32 / th,
+    ];
+    let y_sign = if tex.is_y_inverted() { -1.0_f32 } else { 1.0_f32 };
+    let buf_log = el.buffer_size();
+    let buf_scale = if buf_log.w > 0 {
+        (tex_sz.w / buf_log.w).max(1)
+    } else {
+        1
+    };
+    let dst_loc_phys = Point::<f64, Logical>::from((win_rect.x as f64, win_rect.y as f64))
+        .to_physical(scale);
+    let dst_size_log: Size<i32, Logical> = (win_rect.width.max(1), win_rect.height.max(1)).into();
+
+    let tex_el = TextureRenderElement::from_static_texture(
+        el.id().clone(),
+        renderer.context_id(),
+        dst_loc_phys,
+        tex.clone(),
+        buf_scale,
+        el.transform(),
+        Some(alpha),
+        Some(el.view().src),
+        Some(dst_size_log),
+        None,
+        Kind::Unspecified,
+    );
+    let shader_el = TextureShaderElement::new(
+        tex_el,
+        shaders.rounded_corner.clone(),
+        vec![
+            Uniform::new("geo_size", [win_rect.width.max(1) as f32, win_rect.height.max(1) as f32]),
+            Uniform::new("corner_radius", corner_radius),
+            Uniform::new("border_color", border_color),
+            Uniform::new("border_width", 1.0_f32),
+            Uniform::new("smoothing", 0.55_f32),
+            Uniform::new("uv_rect", uv_rect),
+            Uniform::new("y_sign", y_sign),
+            Uniform::new("ssd_attached", if ssd_attached { 1.0_f32 } else { 0.0_f32 }),
+        ],
+    );
+    out.push(shader_el.into());
+    true
+}
+
+/// Computes the horizontal logical pixel offset for a window on workspace `ws` during a
+/// Spaces viewport slide transition from `from_vp` to `to_vp` at eased progress `p` in `[0, 1]`.
+///
+/// On multi-monitor setups (`output_rects.len() >= 2`), workspaces form a single horizontal strip
+/// viewed through a sliding `M`-monitor viewport (`vp .. vp + M`, ordered left-to-right).
+/// Windows remaining visible have already been logically re-homed from `old_slot` to `new_slot`,
+/// so this offsets them from their previous monitor back to their new monitor smoothly to `0.0`
+/// with zero jump when the animation completes.
+pub(crate) fn compute_workspace_slide_offset_x(
+    ws: usize,
+    from_vp: usize,
+    to_vp: usize,
+    p: f32,
+    output_rects: &[RectI32],
+) -> Option<f32> {
+    let m = output_rects.len().max(1);
+    if output_rects.is_empty() || m == 1 {
+        let out_w = output_rects.first().map(|r| r.width).unwrap_or(1920) as f32;
+        let slide_span = out_w + 48.0;
+        let dir = if to_vp > from_vp { 1.0_f32 } else { -1.0_f32 };
+        return if ws == from_vp {
+            Some(-dir * slide_span * p)
+        } else if ws == to_vp {
+            Some(dir * slide_span * (1.0 - p))
+        } else {
+            None
+        };
+    }
+
+    let old_slot = (ws >= from_vp && ws < from_vp + m).then(|| ws - from_vp);
+    let new_slot = (ws >= to_vp && ws < to_vp + m).then(|| ws - to_vp);
+    let step = to_vp as isize - from_vp as isize;
+    let strip_left = output_rects[0].x;
+    let last = output_rects[m - 1];
+    let strip_right = last.x + last.width;
+    let strip_w = (strip_right - strip_left).max(1) as f32;
+
+    match (old_slot, new_slot) {
+        (Some(os), Some(ns)) => {
+            let dx_start = (output_rects[os].x - output_rects[ns].x) as f32;
+            Some(dx_start * (1.0 - p))
+        }
+        (Some(os), None) => {
+            if step > 0 {
+                let shift = if (step as usize) < m {
+                    (output_rects[0].x - output_rects[step as usize].x) as f32
+                } else {
+                    -strip_w
+                };
+                let min_exit = (strip_left - (output_rects[os].x + output_rects[os].width)) as f32;
+                let eff = shift.min(min_exit);
+                Some(eff * p)
+            } else {
+                let abs_step = step.unsigned_abs();
+                let shift = if abs_step < m {
+                    (output_rects[m - 1].x - output_rects[m - 1 - abs_step].x) as f32
+                } else {
+                    strip_w
+                };
+                let min_exit = (strip_right - output_rects[os].x) as f32;
+                let eff = shift.max(min_exit);
+                Some(eff * p)
+            }
+        }
+        (None, Some(ns)) => {
+            if step > 0 {
+                let shift = if (step as usize) < m {
+                    (output_rects[step as usize].x - output_rects[0].x) as f32
+                } else {
+                    strip_w
+                };
+                let min_start = (strip_right - output_rects[ns].x) as f32;
+                let eff = shift.max(min_start);
+                Some(eff * (1.0 - p))
+            } else {
+                let abs_step = step.unsigned_abs();
+                let shift = if abs_step < m {
+                    (output_rects[0].x - output_rects[abs_step].x) as f32
+                } else {
+                    -strip_w
+                };
+                let min_start = (strip_left - output_rects[ns].width - output_rects[ns].x) as f32;
+                let eff = shift.min(min_start);
+                Some(eff * (1.0 - p))
+            }
+        }
+        (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dual_monitor_equal_slide_moves_right_space_to_left_seamlessly() {
+        let outs = [
+            RectI32::new(0, 0, 1920, 1080),
+            RectI32::new(1920, 0, 1920, 1080),
+        ];
+        // Shift viewport 0 -> 1 (Space 0 exits left, Space 1 moves Right->Left, Space 2 enters right).
+        // Space 0 (still logically at x=0): 0 -> -1920.
+        assert_eq!(compute_workspace_slide_offset_x(0, 0, 1, 0.0, &outs), Some(0.0));
+        assert_eq!(compute_workspace_slide_offset_x(0, 0, 1, 0.5, &outs), Some(-960.0));
+        assert_eq!(compute_workspace_slide_offset_x(0, 0, 1, 1.0, &outs), Some(-1920.0));
+        // Space 1 (already logically at x=0): +1920 -> 0 (no jump at end!).
+        assert_eq!(compute_workspace_slide_offset_x(1, 0, 1, 0.0, &outs), Some(1920.0));
+        assert_eq!(compute_workspace_slide_offset_x(1, 0, 1, 0.5, &outs), Some(960.0));
+        assert_eq!(compute_workspace_slide_offset_x(1, 0, 1, 1.0, &outs), Some(0.0));
+        // Space 2 (already logically at x=1920): +1920 -> 0 (enters from x=3840 to x=1920).
+        assert_eq!(compute_workspace_slide_offset_x(2, 0, 1, 0.0, &outs), Some(1920.0));
+        assert_eq!(compute_workspace_slide_offset_x(2, 0, 1, 1.0, &outs), Some(0.0));
+        assert_eq!(compute_workspace_slide_offset_x(3, 0, 1, 0.5, &outs), None);
+
+        // Shift viewport 1 -> 0 (reverse): Space 1 moves Left->Right (logically at x=1920: -1920 -> 0).
+        assert_eq!(compute_workspace_slide_offset_x(1, 1, 0, 0.0, &outs), Some(-1920.0));
+        assert_eq!(compute_workspace_slide_offset_x(1, 1, 0, 1.0, &outs), Some(0.0));
+        // Space 0 enters from left (logically at x=0: -1920 -> 0).
+        assert_eq!(compute_workspace_slide_offset_x(0, 1, 0, 0.0, &outs), Some(-1920.0));
+        assert_eq!(compute_workspace_slide_offset_x(0, 1, 0, 1.0, &outs), Some(0.0));
+        // Space 2 exits right (logically at x=1920: 0 -> +1920).
+        assert_eq!(compute_workspace_slide_offset_x(2, 1, 0, 0.0, &outs), Some(0.0));
+        assert_eq!(compute_workspace_slide_offset_x(2, 1, 0, 1.0, &outs), Some(1920.0));
+    }
+
+    #[test]
+    fn dual_monitor_unequal_slide_and_multi_step_and_single_monitor() {
+        let unequal = [
+            RectI32::new(0, 0, 1080, 1920),
+            RectI32::new(1080, 0, 1920, 1080),
+        ];
+        // Space 1 re-homed from x=1080 -> x=0 during 0 -> 1.
+        assert_eq!(compute_workspace_slide_offset_x(1, 0, 1, 0.0, &unequal), Some(1080.0));
+        assert_eq!(compute_workspace_slide_offset_x(1, 0, 1, 1.0, &unequal), Some(0.0));
+        // Space 0 exits completely off left edge (<= -1080).
+        assert_eq!(compute_workspace_slide_offset_x(0, 0, 1, 1.0, &unequal), Some(-1080.0));
+        // Space 2 starts at strip_right (3000) when logically at 1080 => +1920.
+        assert_eq!(compute_workspace_slide_offset_x(2, 0, 1, 0.0, &unequal), Some(1920.0));
+        assert_eq!(compute_workspace_slide_offset_x(2, 0, 1, 1.0, &unequal), Some(0.0));
+
+        // Reverse 1 -> 0: Space 2 (at x=1080) exits to strip_right (3000) => +1920.
+        assert_eq!(compute_workspace_slide_offset_x(2, 1, 0, 1.0, &unequal), Some(1920.0));
+        // Space 0 (at x=0) starts at strip_left - width (-1080) => -1080.
+        assert_eq!(compute_workspace_slide_offset_x(0, 1, 0, 0.0, &unequal), Some(-1080.0));
+
+        // Multi-step jump 0 -> 2 on equal monitors.
+        let equal = [
+            RectI32::new(0, 0, 1920, 1080),
+            RectI32::new(1920, 0, 1920, 1080),
+        ];
+        assert_eq!(compute_workspace_slide_offset_x(0, 0, 2, 1.0, &equal), Some(-3840.0));
+        assert_eq!(compute_workspace_slide_offset_x(1, 0, 2, 1.0, &equal), Some(-3840.0));
+        assert_eq!(compute_workspace_slide_offset_x(2, 0, 2, 0.0, &equal), Some(3840.0));
+        assert_eq!(compute_workspace_slide_offset_x(3, 0, 2, 0.0, &equal), Some(3840.0));
+
+        // Single monitor preserves 48px gutter.
+        let single = [RectI32::new(0, 0, 1920, 1080)];
+        assert_eq!(compute_workspace_slide_offset_x(0, 0, 1, 1.0, &single), Some(-1968.0));
+        assert_eq!(compute_workspace_slide_offset_x(1, 0, 1, 0.0, &single), Some(1968.0));
+    }
+}

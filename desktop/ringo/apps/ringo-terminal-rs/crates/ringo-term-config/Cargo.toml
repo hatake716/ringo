@@ -1,0 +1,14 @@
+[package]
+name = "ringo-term-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ringo-common.workspace = true
+ringo-vt = { path = "../ringo-vt" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

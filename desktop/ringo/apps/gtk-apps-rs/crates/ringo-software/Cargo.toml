@@ -1,0 +1,24 @@
+[package]
+name = "ringo-software"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ringo-software-bin"
+path = "src/main.rs"
+
+[dependencies]
+adw = { workspace = true }
+app-common = { path = "../app-common" }
+chrono = { workspace = true }
+common-glass = { path = "../common-glass" }
+gdk-pixbuf = { workspace = true }
+gio = { workspace = true }
+glib = { workspace = true }
+gtk = { workspace = true }
+pango = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha1 = { workspace = true }

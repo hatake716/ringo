@@ -1,0 +1,424 @@
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -47,6 +47,10 @@
+ 
+ #include "vrend_object.h"
+ #include "vrend_shader.h"
++
++#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
++#include <drm_fourcc.h>
++#endif
+ 
+ #include "vrend_renderer.h"
+ #include "vrend_blitter.h"
+@@ -897,6 +901,98 @@
+ 
+ static uint32_t vrend_renderer_get_video_memory(void);
+ 
++#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
++static bool vrend_create_linear_yv12(struct vrend_resource *gr)
++{
++   const uint32_t width = gr->base.width0;
++   const uint32_t height = gr->base.height0;
++   if (!width || !height || width > INT_MAX || height > INT_MAX / 2 ||
++       !gbm || !gbm->device || !egl || gr->base.target != PIPE_TEXTURE_2D ||
++       gr->base.array_size != 1 || gr->base.depth0 != 1 ||
++       gr->base.last_level || gr->base.nr_samples > 1 ||
++       (gr->base.bind & VIRGL_BIND_MINIGBM_PROTECTED) == VIRGL_BIND_MINIGBM_PROTECTED)
++      return false;
++
++   /* Each imported R8 plane needs the driver's aligned row pitch. The
++    * two chroma planes share the luma pitch, with half as many active pixels. */
++   const uint32_t chroma_rows = DIV_ROUND_UP(height, 2);
++   struct gbm_bo *raw = gbm_bo_create(gbm->device, width, height + 2u * chroma_rows,
++                                       GBM_FORMAT_R8, GBM_BO_USE_LINEAR);
++   if (!raw)
++      return false;
++
++   const uint32_t stride = gbm_bo_get_stride(raw);
++   const uint64_t v_offset = (uint64_t)height * stride;
++   const uint64_t u_offset = v_offset + (uint64_t)chroma_rows * stride;
++   struct gbm_bo *planar = NULL;
++   void *plane_image[3] = {NULL};
++   void *primary = NULL;
++
++   const uint64_t modifier = gbm_bo_get_modifier(raw);
++   if (stride < width || stride > INT_MAX || u_offset > INT_MAX ||
++       (modifier != DRM_FORMAT_MOD_LINEAR && modifier != DRM_FORMAT_MOD_INVALID))
++      goto failed;
++
++   int fd = gbm_bo_get_fd(raw);
++   if (fd < 0)
++      goto failed;
++   struct gbm_import_fd_modifier_data layout = {
++      .width = width, .height = height, .format = GBM_FORMAT_YVU420, .num_fds = 3,
++      .fds = {fd, fd, fd}, .strides = {stride, stride, stride},
++      .offsets = {0, v_offset, u_offset}, .modifier = DRM_FORMAT_MOD_LINEAR
++   };
++   planar = gbm_bo_import(gbm->device, GBM_BO_IMPORT_FD_MODIFIER, &layout, 0);
++   close(fd);
++   if (!planar || gbm_bo_get_plane_count(planar) != 3)
++      goto failed;
++
++   for (unsigned p = 0; p < 3; ++p) {
++      plane_image[p] = virgl_egl_aux_plane_image_from_gbm_bo(egl, planar, p);
++      if (!plane_image[p])
++         goto failed;
++   }
++   /* Keep the primary object separate from the three sampler lifetimes. */
++   primary = virgl_egl_aux_plane_image_from_gbm_bo(egl, planar, 0);
++   if (!primary)
++      goto failed;
++
++   gr->gbm_bo = planar;
++   gr->planar_backing = raw;
++   gr->egl_image = primary;
++   memcpy(gr->aux_plane_egl_image, plane_image, sizeof(plane_image));
++   gr->storage_bits |= VREND_STORAGE_GBM_BUFFER | VREND_STORAGE_EGL_IMAGE;
++   gr->map_info = virgl_gbm_get_map_info(raw);
++   return true;
++
++failed:
++   for (unsigned p = 0; p < 3; ++p)
++      if (plane_image[p])
++         virgl_egl_image_destroy(egl, plane_image[p]);
++   if (planar)
++      gbm_bo_destroy(planar);
++   gbm_bo_destroy(raw);
++   return false;
++}
++
++static bool vrend_supports_linear_yv12(void)
++{
++   struct vrend_resource probe = {0};
++   probe.base.target = PIPE_TEXTURE_2D;
++   probe.base.width0 = probe.base.height0 = 64;
++   probe.base.array_size = probe.base.depth0 = 1;
++   if (!vrend_create_linear_yv12(&probe))
++      return false;
++   virgl_egl_image_destroy(egl, probe.egl_image);
++   for (unsigned p = 0; p < 3; ++p)
++      virgl_egl_image_destroy(egl, probe.aux_plane_egl_image[p]);
++   gbm_bo_destroy(probe.gbm_bo);
++   gbm_bo_destroy(probe.planar_backing);
++   return true;
++}
++#endif
++
++static void vrend_resource_gbm_init(struct vrend_resource *gr, uint32_t format);
++
+ static inline bool vrend_format_can_sample(enum virgl_formats format)
+ {
+    if (tex_conv_table[format].bindings & VIRGL_BIND_SAMPLER_VIEW)
+@@ -909,6 +1005,26 @@
+ 
+    if (!gbm || !gbm->device || !gbm_format)
+       return false;
++
++   if (format == VIRGL_FORMAT_YV12)
++      return vrend_supports_linear_yv12();
++
++   if (format == VIRGL_FORMAT_NV12) {
++      /* minigbm uses NV12 as a proxy for native GBM video resources. A
++       * format query alone can succeed on drivers that cannot allocate it. */
++      struct vrend_resource probe = {0};
++      probe.base.target = PIPE_TEXTURE_2D;
++      probe.base.bind = VIRGL_BIND_SHARED | VIRGL_BIND_SAMPLER_VIEW;
++      probe.base.width0 = probe.base.height0 = 64;
++      probe.base.array_size = probe.base.depth0 = 1;
++      vrend_resource_gbm_init(&probe, format);
++      bool supported = probe.gbm_bo && probe.egl_image;
++      if (probe.egl_image)
++         virgl_egl_image_destroy(egl, probe.egl_image);
++      if (probe.gbm_bo)
++         gbm_bo_destroy(probe.gbm_bo);
++      return supported;
++   }
+ 
+    uint32_t gbm_usage = GBM_BO_USE_TEXTURING;
+    return gbm_device_is_format_supported(gbm->device, gbm_format, gbm_usage);
+@@ -2673,6 +2789,12 @@
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_FORMAT, format);
+       return EINVAL;
+    }
++
++   /* The Mesa virgl encoder places the external plane index in val0.
++    * Each imported R8 image has one level and a single array layer. */
++   if (res->planar_backing &&
++       (val0 >= 3 || val1 != 0 || format != VIRGL_FORMAT_R8_UNORM))
++      return EINVAL;
+ 
+    for (int i = 0; i < 4; ++i) {
+       swizzle[i] = (swizzle_packed  >> (3 * i)) & 0x7;
+@@ -8588,6 +8710,12 @@
+ static void vrend_resource_gbm_init(struct vrend_resource *gr, uint32_t format)
+ {
+ #if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
++   if (format == VIRGL_FORMAT_YV12) {
++      if (!vrend_create_linear_yv12(gr))
++         virgl_warn("Failed to allocate YV12 planes for %ux%u\n",
++                    gr->base.width0, gr->base.height0);
++      return;
++   }
+    uint32_t gbm_flags = virgl_gbm_convert_flags(gr->base.bind);
+    uint32_t gbm_format = 0;
+    if (virgl_gbm_convert_format(&format, &gbm_format))
+@@ -8826,7 +8954,7 @@
+ 
+    glBindTexture(gr->target, 0);
+ 
+-   if (image_oes && gr->gbm_bo) {
++   if (image_oes && gr->gbm_bo && !gr->planar_backing) {
+ #if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
+       if (!has_bit(gr->storage_bits, VREND_STORAGE_GL_BUFFER) &&
+             !vrend_format_can_texture_view(gr->base.format)) {
+@@ -8932,6 +9060,8 @@
+ #if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
+    if (res->gbm_bo)
+       gbm_bo_destroy(res->gbm_bo);
++   if (res->planar_backing)
++      gbm_bo_destroy(res->planar_backing);
+ #endif
+ #ifdef WIN32
+    if (res->d3d_tex2d)
+@@ -9975,6 +10105,25 @@
+    return 0;
+ }
+ 
++#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
++static int vrend_transfer_gbm(struct vrend_resource *res, uint32_t direction,
++                              const struct iovec *iov, uint32_t num_iovs,
++                              const struct vrend_transfer_info *info)
++{
++   struct vrend_transfer_info params = *info;
++   const uint32_t sw_write = VIRGL_BIND_MINIGBM_SW_WRITE_OFTEN |
++                             VIRGL_BIND_MINIGBM_SW_WRITE_RARELY;
++   /* minigbm aligns YVU420_ANDROID to 32 bytes for luma and 16 for chroma.
++    * Without native NV12 it omits the legacy stride-in-level extension. */
++   if (res->planar_backing && !params.stride && !params.level &&
++       (res->base.bind & VIRGL_BIND_SHARED) && (res->base.bind & sw_write))
++      params.stride = align64(res->base.width0, 32);
++
++   return virgl_gbm_transfer(res->gbm_bo, res->planar_backing, direction,
++                             iov, num_iovs, &params);
++}
++#endif
++
+ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
+                                             struct vrend_resource *res,
+                                             const struct vrend_transfer_info *info,
+@@ -9999,11 +10148,13 @@
+    }
+ 
+ #if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
+-   if (res->gbm_bo && (transfer_mode == VIRGL_TRANSFER_TO_HOST ||
++   if (res->gbm_bo && (res->planar_backing || transfer_mode == VIRGL_TRANSFER_TO_HOST ||
+                        !has_bit(res->storage_bits, VREND_STORAGE_EGL_IMAGE))) {
+-      const bool success = virgl_gbm_transfer(res->gbm_bo, transfer_mode, iov, num_iovs, info) == 0;
++      const bool success = vrend_transfer_gbm(res, transfer_mode, iov, num_iovs, info) == 0;
+       if (success)
+          return 0;
++      else if (res->planar_backing)
++         return EINVAL;
+       else
+          virgl_warn("GBM upload failed, try GL code path\n");
+    }
+@@ -10094,7 +10245,7 @@
+ #if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
+    if (res->gbm_bo) {
+       assert(!info->synchronized);
+-      return virgl_gbm_transfer(res->gbm_bo,
++      return vrend_transfer_gbm(res,
+                                 VIRGL_TRANSFER_TO_HOST,
+                                 info->iovec,
+                                 info->iovec_cnt,
+@@ -10147,13 +10298,15 @@
+       }
+ 
+       if (use_gbm) {
+-         bool success = virgl_gbm_transfer(dst_res->gbm_bo,
++         bool success = vrend_transfer_gbm(dst_res,
+                                            VIRGL_TRANSFER_TO_HOST,
+                                            src_res->iov,
+                                            src_res->num_iovs,
+                                            info) == 0;
+          if (success)
+             return 0;
++         if (dst_res->planar_backing)
++            return EINVAL;
+          virgl_warn("GBM copy transfer failed, try GL\n");
+       }
+    }
+@@ -10201,7 +10354,7 @@
+          bool can_readpixels = vrend_format_can_render(src_res->base.format) ||
+                vrend_format_is_ds(src_res->base.format);
+ 
+-         if ((can_readpixels || !vrend_state.use_gles) &&
++         if (!src_res->planar_backing && (can_readpixels || !vrend_state.use_gles) &&
+              src_res->base.format != VIRGL_FORMAT_B8G8R8X8_UNORM)
+             use_gbm = false;
+          else
+@@ -10209,13 +10362,15 @@
+       }
+ 
+       if (use_gbm) {
+-         bool success = virgl_gbm_transfer(src_res->gbm_bo,
++         bool success = vrend_transfer_gbm(src_res,
+                                            VIRGL_TRANSFER_FROM_HOST,
+                                            dst_res->iov,
+                                            dst_res->num_iovs,
+                                            info) == 0;
+          if (success)
+             return 0;
++         if (src_res->planar_backing)
++            return EINVAL;
+          virgl_warn("GBM read failed, try GL\n");
+       }
+    }
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -102,7 +102,7 @@
+    const struct iovec *iov;
+    uint32_t num_iovs;
+    uint64_t mipmap_offsets[VR_MAX_TEXTURE_2D_LEVELS];
+-   void *gbm_bo, *egl_image;
++   void *gbm_bo, *egl_image, *planar_backing;
+    void *aux_plane_egl_image[VIRGL_GBM_MAX_PLANES];
+ #ifdef WIN32
+    ID3D11Texture2D *d3d_tex2d;
+--- a/src/vrend/vrend_winsys_gbm.c
++++ b/src/vrend/vrend_winsys_gbm.c
+@@ -335,9 +335,103 @@
+ }
+ 
+ #ifdef ENABLE_GBM_ALLOCATION
+-int virgl_gbm_transfer(struct gbm_bo *bo, uint32_t direction, const struct iovec *iovecs,
++/* Mesa exposes the imported planes as EGLImages but maps the owning R8 BO.
++ * Validate both row ranges before accessing the mapping or the guest iovec. */
++static int virgl_gbm_linear_yv12_transfer(struct gbm_bo *bo, struct gbm_bo *backing,
++                                          uint32_t direction, const struct iovec *iov,
++                                          uint32_t count, const struct vrend_transfer_info *info)
++{
++   const struct pipe_box *box = info->box;
++   const uint32_t width = gbm_bo_get_width(bo), height = gbm_bo_get_height(bo);
++   if (!box || box->x < 0 || box->y < 0 || box->z || box->depth != 1 ||
++       box->width <= 0 || box->height <= 0 ||
++       (uint64_t)box->x + box->width > width || (uint64_t)box->y + box->height > height ||
++       count > INT_MAX || (direction != VIRGL_TRANSFER_TO_HOST && direction != VIRGL_TRANSFER_FROM_HOST))
++      return -1;
++
++   const uint32_t pitch = gbm_bo_get_stride(backing);
++   const uint32_t rows = gbm_bo_get_height(backing);
++   const uint64_t map_size = (uint64_t)pitch * rows;
++   const size_t guest_size = vrend_get_iovec_size(iov, count);
++   const uint32_t guest_pitch = info->stride ? info->stride : info->level ? info->level : width;
++   if (guest_pitch < width || guest_pitch > INT_MAX || info->offset > guest_size)
++      return -1;
++
++   uint64_t guest_offset = info->offset;
++   struct {
++      size_t src, dst, guest_stride, host_stride, nbytes, nrows;
++   } transfers[3];
++   for (unsigned plane = 0; plane < 3; ++plane) {
++      const unsigned sub = plane ? 2 : 1;
++      const uint32_t x = box->x / sub, y = box->y / sub;
++      const uint32_t w = DIV_ROUND_UP((uint32_t)box->x + box->width, sub) - x;
++      const uint32_t h = DIV_ROUND_UP((uint32_t)box->y + box->height, sub) - y;
++      const uint32_t gs = DIV_ROUND_UP(guest_pitch, sub);
++      const uint32_t hs = gbm_bo_get_stride_for_plane(bo, plane);
++      const uint64_t full_rows = DIV_ROUND_UP(height, sub);
++      const uint64_t guest_span = full_rows * gs;
++      const uint64_t guest_box_offset = (uint64_t)y * gs + x;
++      if (gs < x + w || hs < x + w || guest_offset > guest_size ||
++          guest_box_offset > guest_size - guest_offset)
++         return -1;
++      const uint64_t src = guest_offset + guest_box_offset;
++      const uint64_t dst = gbm_bo_get_offset(bo, plane) + (uint64_t)y * hs + x;
++      if ((uint64_t)(h - 1) * gs + w > guest_size - src ||
++          dst > map_size || (uint64_t)(h - 1) * hs + w > map_size - dst)
++         return -1;
++      transfers[plane].src = src;
++      transfers[plane].dst = dst;
++      transfers[plane].guest_stride = gs;
++      transfers[plane].host_stride = hs;
++      transfers[plane].nbytes = w;
++      transfers[plane].nrows = h;
++      if (plane < 2) {
++         /* The legacy planar layout uses layer_stride for luma and a
++          * quarter of that span between chroma planes. Round out the
++          * actual chroma rows and columns before locating the last plane. */
++         uint64_t increment = guest_span;
++         if (info->layer_stride && plane == 0)
++            increment = info->layer_stride;
++         else if (info->layer_stride)
++            increment = MAX2(guest_span, (uint64_t)info->layer_stride / 4);
++         if (increment < guest_span || increment > guest_size - guest_offset)
++            return -1;
++         guest_offset += increment;
++      }
++   }
++
++   uint32_t mapped_stride;
++   void *map_data = NULL;
++   void *map = gbm_bo_map(backing, 0, 0, width, rows, direction == VIRGL_TRANSFER_TO_HOST ?
++                          GBM_BO_TRANSFER_READ_WRITE : GBM_BO_TRANSFER_READ, &mapped_stride, &map_data);
++   if (!map || map == MAP_FAILED)
++      return -1;
++   int ret = -1;
++   if (mapped_stride != pitch)
++      goto out;
++   for (unsigned p = 0; p < 3; ++p) {
++      for (size_t row = 0; row < transfers[p].nrows; ++row) {
++         size_t offset = transfers[p].src + row * transfers[p].guest_stride;
++         char *pixels = (char *)map + transfers[p].dst + row * transfers[p].host_stride;
++         size_t bytes = transfers[p].nbytes;
++         size_t actual = direction == VIRGL_TRANSFER_TO_HOST ?
++            vrend_read_from_iovec(iov, count, offset, pixels, bytes) :
++            vrend_write_to_iovec(iov, count, offset, pixels, bytes);
++         if (actual != bytes)
++            goto out;
++      }
++   }
++   ret = 0;
++out:
++   gbm_bo_unmap(backing, map_data);
++   return ret;
++}
++
++int virgl_gbm_transfer(struct gbm_bo *bo, struct gbm_bo *backing, uint32_t direction, const struct iovec *iovecs,
+                        uint32_t num_iovecs, const struct vrend_transfer_info *info)
+ {
++   if (backing)
++      return virgl_gbm_linear_yv12_transfer(bo, backing, direction, iovecs, num_iovecs, info);
+    void *map_data = NULL;
+    uint32_t guest_plane_offset, guest_stride0, host_map_stride0;
+ 
+@@ -583,7 +677,7 @@
+    const struct planar_layout *layout = layout_from_format(format);
+    if (!layout)
+       return -1;
+-   return gbm_bo_get_width(bo) / layout->horizontal_subsampling[plane];
++   return DIV_ROUND_UP(gbm_bo_get_width(bo), layout->horizontal_subsampling[plane]);
+ }
+ 
+ int virgl_gbm_get_plane_height(struct gbm_bo *bo, int plane) {
+@@ -591,7 +685,7 @@
+    const struct planar_layout *layout = layout_from_format(format);
+    if (!layout)
+       return -1;
+-   return gbm_bo_get_height(bo) / layout->vertical_subsampling[plane];
++   return DIV_ROUND_UP(gbm_bo_get_height(bo), layout->vertical_subsampling[plane]);
+ }
+ 
+ int virgl_gbm_get_plane_bytes_per_pixel(struct gbm_bo *bo, int plane) {
+--- a/src/vrend/vrend_winsys_gbm.h
++++ b/src/vrend/vrend_winsys_gbm.h
+@@ -129,7 +129,7 @@
+ 
+ int virgl_gbm_convert_format(uint32_t *virgl_format, uint32_t *gbm_format);
+ 
+-int virgl_gbm_transfer(struct gbm_bo *bo, uint32_t direction, const struct iovec *iovecs,
++int virgl_gbm_transfer(struct gbm_bo *bo, struct gbm_bo *backing, uint32_t direction, const struct iovec *iovecs,
+                        uint32_t num_iovecs, const struct vrend_transfer_info *info);
+ 
+ uint32_t virgl_gbm_convert_flags(uint32_t virgl_bind_flags);

@@ -1,0 +1,22 @@
+[Desktop Entry]
+Name=Files(RS)
+Name[ja]=Files(RS)
+GenericName=File Manager
+GenericName[ja]=ファイルマネージャー
+Comment=Browse files and manage folders
+Comment[ja]=ファイルやフォルダを閲覧・整理します
+Keywords=files;folders;directory;finder;files-rs;ファイル;フォルダ;
+Exec=files-rs %U
+Icon=org.ringo.FilesRs
+Terminal=false
+Type=Application
+Categories=System;FileManager;Utility;
+MimeType=inode/directory;x-scheme-handler/trash;
+StartupWMClass=org.ringo.FilesRs
+StartupNotify=true
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Name[ja]=新規ウィンドウ
+Exec=files-rs --new-window

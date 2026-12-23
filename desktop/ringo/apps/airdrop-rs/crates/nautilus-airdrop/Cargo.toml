@@ -1,0 +1,22 @@
+[package]
+name = "nautilus-airdrop"
+version = "1.4.1"
+edition = "2021"
+license = "MIT"
+description = "Native Nautilus 4 context menu extension for AirDrop"
+
+[lib]
+name = "nautilus_airdrop"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+glib = "0.20"
+gio = "0.20"
+gdk = { package = "gdk4", version = "0.9" }
+libc = "0.2"
+
+[build-dependencies]
+pkg-config = "0.3"
+
+[dev-dependencies]
+tempfile = "3"

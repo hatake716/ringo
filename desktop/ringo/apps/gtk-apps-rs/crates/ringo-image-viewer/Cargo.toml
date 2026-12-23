@@ -1,0 +1,19 @@
+[package]
+name = "ringo-image-viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ringo-image-viewer-bin"
+path = "src/main.rs"
+
+[dependencies]
+adw = { workspace = true }
+cairo = { workspace = true }
+gdk-pixbuf = { workspace = true }
+gio = { workspace = true }
+glib = { workspace = true }
+gtk = { workspace = true }
+app-common = { path = "../app-common" }
+common-glass = { path = "../common-glass" }

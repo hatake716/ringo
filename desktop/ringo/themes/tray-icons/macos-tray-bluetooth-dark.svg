@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- A compact, optically centred Bluetooth rune for a 16 px menu bar. -->
+  <g fill="none" stroke="#f5f5f7" stroke-width="1.28" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M7.05 1.75v12.5l4.28-3.62L4.67 5.19"/>
+    <path d="m7.05 1.75 4.28 3.62-6.66 5.44"/>
+  </g>
+</svg>

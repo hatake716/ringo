@@ -1,0 +1,32 @@
+[package]
+name = "x-viewer-rs"
+version = "1.0.6"
+edition = "2021"
+license = "MIT"
+description = "X公式Web版を最大3カラムで閲覧するデスクトップアプリ (GTK4 + WebKitGTK 6.0)"
+
+[[bin]]
+name = "x-viewer-bin"
+path = "src/main.rs"
+
+[dependencies]
+webkit6 = { version = "0.4", features = ["v2_46"] }
+soup = { package = "soup3", version = "0.7" }
+javascriptcore = { package = "javascriptcore6", version = "0.4" }
+gtk = { package = "gtk4", version = "0.9", features = ["v4_10"] }
+adw = { package = "libadwaita", version = "0.7", features = ["v1_7"] }
+gdk = { package = "gdk4", version = "0.9", features = ["v4_10"] }
+gio = "0.20"
+glib = "0.20"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,9 @@
+[Plymouth Theme]
+Name=Ringo
+Description=Minimal black Ringo boot screen with a macOS-style progress bar
+ModuleName=script
+
+[script]
+ImageDir=/run/plymouth/ringo-theme
+ScriptFile=@THEME_DIR@/ringo.script
+ConsoleLogBackgroundColor=0x000000

@@ -1,0 +1,9 @@
+[org.ringo.shell.extensions.dock]
+multi-monitor=true
+intellihide=false
+show-show-apps-button=false
+show-icons-notifications-counter=false
+show-mounts=false
+hot-keys=false
+autohide-in-fullscreen=true
+

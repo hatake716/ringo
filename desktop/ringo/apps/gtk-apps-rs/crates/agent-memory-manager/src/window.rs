@@ -1,0 +1,4026 @@
+//! `agent-memory-manager` の GTK4 / libadwaita ウィンドウ実装 (macOS Tahoe / Liquid Glass)。
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::Path;
+use std::rc::Rc;
+use std::time::Duration;
+
+use adw::prelude::*;
+use app_common::{
+    clear_box, clear_listbox, get_textview_text, make_box, make_label, make_text_editor, rsvg,
+    set_textview_text, show_error_dialog, validate_css,
+};
+use common_glass as glass;
+
+use crate::adapters::SOURCE_ORDER;
+use crate::index::Hit;
+use crate::notes::TYPES as NOTE_TYPES;
+use crate::store::{
+    format_bytes, format_timestamp, kind_label, source_label, AgyMdItem, BackupItem,
+    ClaudeFileItem, CodexFileItem, DocDetail, HistoryItem, MemoryStore, OverviewStats,
+    SharedNoteItem, TrashItem,
+};
+
+pub const APP_ID: &str = "io.github.hatake716.AgentMemoryManager";
+pub const STYLE_CSS: &str = include_str!("style.css");
+pub const ICON_SVG: &[u8] = include_bytes!("icon.svg");
+
+pub const GLASS_SIDEBAR_SELECTORS: &[&str] = &[
+    "window.memory-manager overlay-split-view.mm-split:not(.collapsed) > .sidebar-pane",
+];
+const GLASS_SIDEBAR_LIGHT_RGB: (u8, u8, u8) = (242, 242, 246);
+const GLASS_SIDEBAR_DARK_RGB: (u8, u8, u8) = (41, 43, 50);
+
+const SECTIONS: &[(&str, &[(&str, &str, &str)])] = &[
+    (
+        "共有記憶",
+        &[
+            ("search", "system-search-symbolic", "横断検索"),
+            ("shared", "document-edit-symbolic", "共有ノート"),
+            ("history", "document-open-recent-symbolic", "変更履歴"),
+            ("trash", "user-trash-symbolic", "ゴミ箱"),
+        ],
+    ),
+    (
+        "エージェント",
+        &[
+            ("claude", "folder-documents-symbolic", "Claude Code"),
+            ("codex", "accessories-text-editor-symbolic", "Codex"),
+            ("opencode", "utilities-terminal-symbolic", "OpenCode"),
+            ("antigravity", "starred-symbolic", "Antigravity"),
+        ],
+    ),
+    (
+        "システム",
+        &[
+            ("config", "preferences-system-symbolic", "除外設定・バックアップ"),
+            ("index", "drive-harddisk-symbolic", "索引・自動想起ログ"),
+        ],
+    ),
+];
+
+fn page_meta(page_id: &str) -> (&'static str, &'static str) {
+    match page_id {
+        "search" => ("横断検索", "4 つの AI と共有ノートを検索"),
+        "shared" => ("共有ノート", "notes/*.md — 上書き時は history/ に自動退避"),
+        "history" => ("変更履歴", "history/ — 過去版の差分確認・復元"),
+        "trash" => ("ゴミ箱", "trash/ — 取り消した共有ノートの確認・復元"),
+        "claude" => ("Claude Code", "~/.claude/projects/*/memory/*.md"),
+        "codex" => ("Codex", "memories_v2 / memories / state_*.sqlite"),
+        "opencode" => ("OpenCode", "opencode.db（閲覧専用）"),
+        "antigravity" => ("Antigravity", "conversation_summaries.db / brain / knowledge"),
+        "config" => ("除外設定・バックアップ", "config.json と backups/ の管理"),
+        "index" => ("索引・自動想起ログ", "index.sqlite・接続診断・recall.log"),
+        _ => ("AI 共有記憶", "Claude Code・Codex・OpenCode・Antigravity"),
+    }
+}
+
+pub fn install_style(display: Option<&gtk::gdk::Display>) -> Vec<String> {
+    let provider = gtk::CssProvider::new();
+    let errors: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let errs_clone = errors.clone();
+    provider.connect_parsing_error(move |_, _, err| {
+        errs_clone.borrow_mut().push(err.message().to_string());
+    });
+    provider.load_from_string(STYLE_CSS);
+
+    if let Some(disp) = display.cloned().or_else(gtk::gdk::Display::default) {
+        glass::bind_color_scheme(&disp, &provider);
+        gtk::style_context_add_provider_for_display(
+            &disp,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
+        );
+        if let Some(glass_style) = glass::install(
+            &disp,
+            glass::find_settings("agent-memory-manager"),
+            GLASS_SIDEBAR_SELECTORS,
+            GLASS_SIDEBAR_LIGHT_RGB,
+            GLASS_SIDEBAR_DARK_RGB,
+            gtk::STYLE_PROVIDER_PRIORITY_USER + 2,
+        ) {
+            std::mem::forget(glass_style);
+        }
+    }
+
+    // アプリケーション生存期間中は CssProvider を保持する
+    std::mem::forget(provider);
+
+    let out = errors.borrow().clone();
+    out
+}
+
+pub fn check_self_check() -> Result<(), String> {
+    let handle = rsvg::Handle::from_data(ICON_SVG).map_err(|e| format!("icon.svg error: {e}"))?;
+    let _ = handle.intrinsic_size_in_pixels();
+
+    if let Err(errs) = validate_css(STYLE_CSS) {
+        return Err(format!("CSS error (style.css): {errs:?}"));
+    }
+    for tint in [0.0, 0.6, 1.0] {
+        let css = glass::css(
+            GLASS_SIDEBAR_SELECTORS,
+            GLASS_SIDEBAR_LIGHT_RGB,
+            GLASS_SIDEBAR_DARK_RGB,
+            tint,
+        );
+        if let Err(errs) = validate_css(&css) {
+            return Err(format!("CSS error (glass tint={tint}): {errs:?}"));
+        }
+    }
+    let errs = install_style(gtk::gdk::Display::default().as_ref());
+    if !errs.is_empty() {
+        return Err(format!("Style provider errors: {errs:?}"));
+    }
+    Ok(())
+}
+
+// ---- Widget Groups ----
+
+struct SearchWidgets {
+    entry: gtk::SearchEntry,
+    source_dd: gtk::DropDown,
+    kind_dd: gtk::DropDown,
+    listbox: gtk::ListBox,
+    detail_title: gtk::Label,
+    detail_meta: gtk::Label,
+    detail_path: gtk::Label,
+    detail_tv: gtk::TextView,
+    open_shared_btn: gtk::Button,
+    save_md_btn: gtk::Button,
+    full_session_btn: gtk::Button,
+    correct_btn: gtk::Button,
+    row_ids: RefCell<Vec<String>>,
+    current_doc: RefCell<Option<DocDetail>>,
+}
+
+struct SharedWidgets {
+    filter_entry: gtk::SearchEntry,
+    new_btn: gtk::Button,
+    save_btn: gtk::Button,
+    listbox: gtk::ListBox,
+    raw_toggle: gtk::ToggleButton,
+    inspector: gtk::Box,
+    name_entry: gtk::Entry,
+    desc_entry: gtk::Entry,
+    type_dd: gtk::DropDown,
+    project_entry: gtk::Entry,
+    agent_entry: gtk::Entry,
+    corrects_entry: gtk::Entry,
+    body_tv: gtk::TextView,
+    meta_label: gtk::Label,
+    forget_btn: gtk::Button,
+    view_hist_btn: gtk::Button,
+    items: RefCell<Vec<SharedNoteItem>>,
+    selected_stem: RefCell<Option<String>>,
+}
+
+struct HistoryWidgets {
+    filter_entry: gtk::SearchEntry,
+    listbox: gtk::ListBox,
+    detail_title: gtk::Label,
+    detail_meta: gtk::Label,
+    diff_toggle: gtk::ToggleButton,
+    restore_btn: gtk::Button,
+    delete_btn: gtk::Button,
+    tv: gtk::TextView,
+    items: RefCell<Vec<HistoryItem>>,
+    selected: RefCell<Option<HistoryItem>>,
+}
+
+struct TrashWidgets {
+    filter_entry: gtk::SearchEntry,
+    listbox: gtk::ListBox,
+    detail_title: gtk::Label,
+    detail_meta: gtk::Label,
+    restore_btn: gtk::Button,
+    delete_btn: gtk::Button,
+    tv: gtk::TextView,
+    items: RefCell<Vec<TrashItem>>,
+    selected: RefCell<Option<TrashItem>>,
+}
+
+struct ClaudeWidgets {
+    project_dd: gtk::DropDown,
+    search_entry: gtk::SearchEntry,
+    new_btn: gtk::Button,
+    listbox: gtk::ListBox,
+    detail_title: gtk::Label,
+    detail_path: gtk::Label,
+    save_btn: gtk::Button,
+    copy_btn: gtk::Button,
+    delete_btn: gtk::Button,
+    tv: gtk::TextView,
+    items: RefCell<Vec<ClaudeFileItem>>,
+    selected: RefCell<Option<ClaudeFileItem>>,
+    project_slugs: RefCell<Vec<String>>,
+    reloading_dd: Cell<bool>,
+}
+
+enum CodexRow {
+    Thread(Hit),
+    File(CodexFileItem),
+}
+
+struct CodexWidgets {
+    mode_dd: gtk::DropDown,
+    search_entry: gtk::SearchEntry,
+    new_btn: gtk::Button,
+    listbox: gtk::ListBox,
+    detail_title: gtk::Label,
+    detail_path: gtk::Label,
+    save_btn: gtk::Button,
+    copy_btn: gtk::Button,
+    tv: gtk::TextView,
+    rows: RefCell<Vec<CodexRow>>,
+    selected: RefCell<Option<CodexRow>>,
+}
+
+struct OpenCodeWidgets {
+    search_entry: gtk::SearchEntry,
+    listbox: gtk::ListBox,
+    detail_title: gtk::Label,
+    detail_meta: gtk::Label,
+    full_toggle: gtk::ToggleButton,
+    copy_btn: gtk::Button,
+    tv: gtk::TextView,
+    hits: RefCell<Vec<Hit>>,
+    selected: RefCell<Option<Hit>>,
+}
+
+enum AgyRow {
+    Session(Hit),
+    Md(AgyMdItem),
+}
+
+struct AgyWidgets {
+    mode_dd: gtk::DropDown,
+    search_entry: gtk::SearchEntry,
+    listbox: gtk::ListBox,
+    detail_title: gtk::Label,
+    detail_meta: gtk::Label,
+    save_btn: gtk::Button,
+    full_toggle: gtk::ToggleButton,
+    copy_btn: gtk::Button,
+    tv: gtk::TextView,
+    rows: RefCell<Vec<AgyRow>>,
+    selected: RefCell<Option<AgyRow>>,
+}
+
+struct ConfigWidgets {
+    status_label: gtk::Label,
+    save_btn: gtk::Button,
+    reset_btn: gtk::Button,
+    source_switches: Vec<(&'static str, gtk::Switch)>,
+    projects_tv: gtk::TextView,
+    backup_listbox: gtk::ListBox,
+    backup_title: gtk::Label,
+    backup_meta: gtk::Label,
+    backup_diff_toggle: gtk::ToggleButton,
+    backup_restore_btn: gtk::Button,
+    backup_tv: gtk::TextView,
+    backups: RefCell<Vec<BackupItem>>,
+    selected_backup: RefCell<Option<BackupItem>>,
+}
+
+struct IndexWidgets {
+    metric_total: gtk::Label,
+    metric_size: gtk::Label,
+    metric_notes: gtk::Label,
+    metric_hist_trash: gtk::Label,
+    metric_recall: gtk::Label,
+    metric_recall_sub: gtk::Label,
+    metric_updated: gtk::Label,
+    btn_refresh: gtk::Button,
+    btn_force: gtk::Button,
+    btn_recreate: gtk::Button,
+    hooks_btn: gtk::Button,
+    nohooks_btn: gtk::Button,
+    clear_rec_btn: gtk::Button,
+    doctor_box: gtk::Box,
+    recall_only_injected: gtk::CheckButton,
+    recall_listbox: gtk::ListBox,
+}
+
+struct AppState {
+    store: MemoryStore,
+    window: adw::ApplicationWindow,
+    toast_overlay: adw::ToastOverlay,
+    split: adw::OverlaySplitView,
+    stack: gtk::Stack,
+    sidebar_list: gtk::ListBox,
+    nav_rows: HashMap<&'static str, gtk::ListBoxRow>,
+    nav_row_order: Vec<&'static str>,
+    nav_counts: HashMap<&'static str, gtk::Label>,
+    syncing_nav: Cell<bool>,
+    sidebar_status_btn: gtk::Button,
+    sidebar_status_dot: gtk::Box,
+    sidebar_status_label: gtk::Label,
+    toolbar_title: gtk::Label,
+    toolbar_subtitle: gtk::Label,
+    last_stats: RefCell<Option<OverviewStats>>,
+    search: SearchWidgets,
+    shared: SharedWidgets,
+    history: HistoryWidgets,
+    trash: TrashWidgets,
+    claude: ClaudeWidgets,
+    codex: CodexWidgets,
+    opencode: OpenCodeWidgets,
+    agy: AgyWidgets,
+    config: ConfigWidgets,
+    index: IndexWidgets,
+}
+
+fn empty_stats() -> OverviewStats {
+    OverviewStats {
+        total: 0,
+        by_source: Default::default(),
+        by_kind: Default::default(),
+        index_path: String::new(),
+        index_size: 0,
+        index_mtime: 0.0,
+        notes_count: 0,
+        history_count: 0,
+        trash_count: 0,
+        backups_count: 0,
+        recall_total: 0,
+        recall_injected: 0,
+        config_error: None,
+    }
+}
+
+fn set_nav_count(lbl: Option<&gtk::Label>, count: usize) {
+    let Some(l) = lbl else { return };
+    if count > 0 {
+        l.set_text(&count.to_string());
+        l.set_visible(true);
+    } else {
+        l.set_text("");
+        l.set_visible(false);
+    }
+}
+
+fn format_short_date(ts: f64) -> String {
+    let full = format_timestamp(ts);
+    if full == "—" {
+        return full;
+    }
+    full.get(0..16).unwrap_or(&full).to_string()
+}
+
+impl AppState {
+    fn toast(&self, msg: &str) {
+        let t = adw::Toast::new(msg);
+        t.set_timeout(3);
+        self.toast_overlay.add_toast(t);
+    }
+
+    fn show_error(&self, heading: &str, body: &str) {
+        show_error_dialog(Some(&self.window), heading, body);
+    }
+
+    fn update_sidebar_counts(&self, stats: &OverviewStats) {
+        set_nav_count(self.nav_counts.get("search"), stats.total);
+        set_nav_count(self.nav_counts.get("shared"), stats.notes_count);
+        set_nav_count(self.nav_counts.get("history"), stats.history_count);
+        set_nav_count(self.nav_counts.get("trash"), stats.trash_count);
+        set_nav_count(
+            self.nav_counts.get("claude"),
+            stats.by_source.get("claude").copied().unwrap_or(0),
+        );
+        set_nav_count(
+            self.nav_counts.get("codex"),
+            stats.by_source.get("codex").copied().unwrap_or(0),
+        );
+        set_nav_count(
+            self.nav_counts.get("opencode"),
+            stats.by_source.get("opencode").copied().unwrap_or(0),
+        );
+        set_nav_count(
+            self.nav_counts.get("antigravity"),
+            stats.by_source.get("antigravity").copied().unwrap_or(0),
+        );
+
+        self.sidebar_status_dot.remove_css_class("ok");
+        self.sidebar_status_dot.remove_css_class("warn");
+        if let Some(ref err) = stats.config_error {
+            self.sidebar_status_dot.add_css_class("warn");
+            self.sidebar_status_label.set_text("設定エラーあり");
+            self.sidebar_status_btn.set_tooltip_text(Some(err));
+        } else {
+            self.sidebar_status_dot.add_css_class("ok");
+            self.sidebar_status_label
+                .set_text(&format!("索引済み · {} 件", stats.total));
+            self.sidebar_status_btn
+                .set_tooltip_text(Some("索引・接続診断・自動想起ログを開く"));
+        }
+
+        if self.stack.visible_child_name().as_deref() == Some("search") {
+            self.toolbar_subtitle.set_text(&format!(
+                "索引 {} 件 · 履歴 {} · ゴミ箱 {}",
+                stats.total, stats.history_count, stats.trash_count
+            ));
+        }
+
+        *self.last_stats.borrow_mut() = Some(stats.clone());
+    }
+
+    fn update_toolbar_meta(&self, page_id: &str) {
+        let (title, subtitle) = page_meta(page_id);
+        self.toolbar_title.set_text(title);
+        if page_id == "search" {
+            if let Some(ref stats) = *self.last_stats.borrow() {
+                self.toolbar_subtitle.set_text(&format!(
+                    "索引 {} 件 · 履歴 {} · ゴミ箱 {}",
+                    stats.total, stats.history_count, stats.trash_count
+                ));
+                return;
+            }
+        }
+        self.toolbar_subtitle.set_text(subtitle);
+    }
+
+    fn switch_to_page(self: &Rc<Self>, page_id: &str) {
+        if let Some(row) = self.nav_rows.get(page_id) {
+            let needs_select = self.sidebar_list.selected_row().as_ref() != Some(row);
+            if needs_select {
+                self.syncing_nav.set(true);
+                self.sidebar_list.select_row(Some(row));
+                self.syncing_nav.set(false);
+            }
+        }
+        self.activate_page(page_id);
+    }
+
+    fn activate_page(self: &Rc<Self>, page_id: &str) {
+        self.stack.set_visible_child_name(page_id);
+        self.update_toolbar_meta(page_id);
+        if self.split.is_collapsed() {
+            self.split.set_show_sidebar(false);
+        }
+        match page_id {
+            "search" => self.load_search_results(false),
+            "shared" => self.load_shared_notes(),
+            "history" => self.load_history_list(),
+            "trash" => self.load_trash_list(),
+            "claude" => self.load_claude_files(true),
+            "codex" => self.load_codex_view(),
+            "opencode" => self.load_opencode_sessions(),
+            "antigravity" => self.load_antigravity_view(),
+            "config" => self.load_config_and_backups(),
+            "index" => self.load_index_and_recall(),
+            _ => {}
+        }
+    }
+
+    fn focus_current_search(self: &Rc<Self>) {
+        let cur = self
+            .stack
+            .visible_child_name()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "search".into());
+        match cur.as_str() {
+            "search" => {
+                self.search.entry.grab_focus();
+            }
+            "shared" => {
+                self.shared.filter_entry.grab_focus();
+            }
+            "history" => {
+                self.history.filter_entry.grab_focus();
+            }
+            "trash" => {
+                self.trash.filter_entry.grab_focus();
+            }
+            "claude" => {
+                self.claude.search_entry.grab_focus();
+            }
+            "codex" => {
+                self.codex.search_entry.grab_focus();
+            }
+            "opencode" => {
+                self.opencode.search_entry.grab_focus();
+            }
+            "antigravity" => {
+                self.agy.search_entry.grab_focus();
+            }
+            _ => {
+                self.switch_to_page("search");
+                self.search.entry.grab_focus();
+            }
+        }
+    }
+
+    fn trigger_save_current(&self) {
+        let cur = self
+            .stack
+            .visible_child_name()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        match cur.as_str() {
+            "search" => {
+                if self.search.save_md_btn.is_visible() && self.search.save_md_btn.is_sensitive() {
+                    self.search.save_md_btn.emit_clicked();
+                }
+            }
+            "shared" => self.shared.save_btn.emit_clicked(),
+            "claude" => {
+                if self.claude.save_btn.is_sensitive() {
+                    self.claude.save_btn.emit_clicked();
+                }
+            }
+            "codex" => {
+                if self.codex.save_btn.is_visible() && self.codex.save_btn.is_sensitive() {
+                    self.codex.save_btn.emit_clicked();
+                }
+            }
+            "antigravity" => {
+                if self.agy.save_btn.is_visible() && self.agy.save_btn.is_sensitive() {
+                    self.agy.save_btn.emit_clicked();
+                }
+            }
+            "config" => self.config.save_btn.emit_clicked(),
+            _ => {}
+        }
+    }
+
+    // ---- Search ----
+    fn load_search_results(&self, refresh: bool) {
+        let stats = self
+            .store
+            .get_overview_stats(refresh)
+            .unwrap_or_else(|_| empty_stats());
+        self.update_sidebar_counts(&stats);
+
+        let src_codes = [
+            None,
+            Some("shared"),
+            Some("claude"),
+            Some("codex"),
+            Some("opencode"),
+            Some("antigravity"),
+        ];
+        let kind_codes = [
+            None,
+            Some("note"),
+            Some("memory"),
+            Some("summary"),
+            Some("session"),
+        ];
+        let src = src_codes
+            .get(self.search.source_dd.selected() as usize)
+            .copied()
+            .flatten();
+        let kind = kind_codes
+            .get(self.search.kind_dd.selected() as usize)
+            .copied()
+            .flatten();
+        let q = self.search.entry.text().to_string();
+        let hits = self
+            .store
+            .search_docs(&q, src, kind, 250, false)
+            .unwrap_or_default();
+
+        clear_listbox(&self.search.listbox);
+        let mut ids = Vec::new();
+        if hits.is_empty() {
+            append_empty_row(&self.search.listbox, "一致する記憶が見つかりませんでした。");
+        } else {
+            for hit in hits {
+                let row = gtk::ListBoxRow::new();
+                let bx = make_box(true, 4, "");
+
+                let title_text = if hit.title.is_empty() {
+                    hit.id.as_str()
+                } else {
+                    hit.title.as_str()
+                };
+                bx.append(&make_row_head(title_text, &format_short_date(hit.updated)));
+
+                if !hit.snippet.is_empty() {
+                    let clean = hit.snippet.replace('\n', " ");
+                    bx.append(&make_snippet_label(&clean));
+                }
+
+                let meta = make_box(false, 5, "");
+                meta.append(&make_label(
+                    source_label(&hit.source),
+                    &format!("mm-badge {}", hit.source),
+                    false,
+                    false,
+                    false,
+                ));
+                meta.append(&make_label(
+                    kind_label(&hit.kind),
+                    "mm-badge",
+                    false,
+                    false,
+                    false,
+                ));
+                if !hit.corrected_by.is_empty() {
+                    meta.append(&make_label("訂正あり", "mm-badge warn", false, false, false));
+                }
+                let id_lbl = make_label(&hit.id, "mm-muted mm-mono mm-row-id", false, false, true);
+                id_lbl.set_hexpand(true);
+                id_lbl.set_xalign(1.0);
+                meta.append(&id_lbl);
+                bx.append(&meta);
+
+                row.set_child(Some(&bx));
+                self.search.listbox.append(&row);
+                ids.push(hit.id);
+            }
+        }
+        *self.search.row_ids.borrow_mut() = ids;
+        select_first_selectable(&self.search.listbox);
+    }
+
+    fn on_search_row_selected(&self, row: Option<&gtk::ListBoxRow>) {
+        let Some(r) = row else { return };
+        let idx = r.index();
+        if idx < 0 {
+            return;
+        }
+        let doc_id = {
+            let ids = self.search.row_ids.borrow();
+            let Some(id) = ids.get(idx as usize) else {
+                return;
+            };
+            id.clone()
+        };
+        let Ok(Some(doc)) = self.store.get_doc(&doc_id) else {
+            return;
+        };
+        self.search.detail_title.set_text(if doc.title.is_empty() {
+            &doc.id
+        } else {
+            &doc.title
+        });
+        let mut meta_parts = vec![
+            format!("ID: {}", doc.id),
+            source_label(&doc.source).to_string(),
+            kind_label(&doc.kind).to_string(),
+            format!("更新: {}", format_timestamp(doc.updated)),
+        ];
+        if !doc.project.is_empty() {
+            meta_parts.push(doc.project.clone());
+        }
+        if !doc.corrected_by.is_empty() {
+            meta_parts.push(format!("訂正ノート: {}", doc.corrected_by.join(", ")));
+        }
+        if !doc.corrects.is_empty() {
+            meta_parts.push(format!("訂正対象: {}", doc.corrects.join(", ")));
+        }
+        self.search.detail_meta.set_text(&meta_parts.join("  ·  "));
+        self.search.detail_path.set_text(if doc.path.is_empty() {
+            "所在地: —"
+        } else {
+            &doc.path
+        });
+
+        self.search.open_shared_btn.set_visible(doc.is_shared_note);
+        self.search
+            .save_md_btn
+            .set_visible(doc.is_editable_md && !doc.is_shared_note);
+        self.search
+            .full_session_btn
+            .set_visible(doc.kind == "session");
+        self.search.correct_btn.set_sensitive(true);
+
+        let can_edit = doc.is_editable_md && !doc.is_shared_note;
+        self.search.detail_tv.set_editable(can_edit);
+        self.search.detail_tv.set_cursor_visible(can_edit);
+        if can_edit {
+            if let Some(ref rt) = doc.raw_text {
+                set_textview_text(&self.search.detail_tv, rt);
+            }
+        } else {
+            let head = if doc.description.is_empty() {
+                String::new()
+            } else {
+                format!("【説明】 {}\n\n", doc.description)
+            };
+            set_textview_text(&self.search.detail_tv, &format!("{head}{}", doc.body));
+        }
+        *self.search.current_doc.borrow_mut() = Some(doc);
+    }
+
+    // ---- Shared Notes ----
+    fn open_new_shared_note(
+        self: &Rc<Self>,
+        corrects_id: &str,
+        project: &str,
+        suggested_name: &str,
+        suggested_desc: &str,
+        suggested_body: &str,
+    ) {
+        self.switch_to_page("shared");
+        self.reset_shared_editor(
+            corrects_id,
+            project,
+            suggested_name,
+            suggested_desc,
+            suggested_body,
+        );
+    }
+
+    fn reset_shared_editor(
+        &self,
+        corrects_id: &str,
+        project: &str,
+        suggested_name: &str,
+        suggested_desc: &str,
+        suggested_body: &str,
+    ) {
+        *self.shared.selected_stem.borrow_mut() = None;
+        self.shared.raw_toggle.set_active(false);
+        self.shared.inspector.set_visible(true);
+        self.shared.name_entry.set_text(suggested_name);
+        self.shared.desc_entry.set_text(suggested_desc);
+        self.shared.type_dd.set_selected(2);
+        self.shared.project_entry.set_text(project);
+        self.shared.agent_entry.set_text("user");
+        self.shared.corrects_entry.set_text(corrects_id);
+        set_textview_text(&self.shared.body_tv, suggested_body);
+        self.shared.meta_label.set_text(
+            "新規作成モード — 保存すると ~/.local/share/agent-memory/notes/ に書き込まれます。",
+        );
+        self.shared.forget_btn.set_sensitive(false);
+        self.shared.view_hist_btn.set_sensitive(false);
+    }
+
+    fn load_shared_notes(&self) {
+        let q = self.shared.filter_entry.text().to_string();
+        let items = self.store.list_shared_notes(&q);
+        clear_listbox(&self.shared.listbox);
+        if items.is_empty() {
+            append_empty_row(&self.shared.listbox, "共有ノートがありません。");
+        } else {
+            for item in &items {
+                let row = gtk::ListBoxRow::new();
+                let bx = make_box(true, 4, "");
+                bx.append(&make_row_head(&item.name, &format_short_date(item.updated)));
+                if !item.description.is_empty() {
+                    bx.append(&make_snippet_label(&item.description));
+                }
+                let meta = make_box(false, 5, "");
+                meta.append(&make_label(
+                    &item.note_type,
+                    "mm-badge shared",
+                    false,
+                    false,
+                    false,
+                ));
+                meta.append(&make_label(&item.agent, "mm-badge", false, false, false));
+                if !item.project.is_empty() {
+                    let proj =
+                        make_label(&item.project, "mm-muted mm-mono mm-row-id", false, false, true);
+                    proj.set_hexpand(true);
+                    proj.set_xalign(1.0);
+                    meta.append(&proj);
+                }
+                bx.append(&meta);
+                row.set_child(Some(&bx));
+                self.shared.listbox.append(&row);
+            }
+        }
+        *self.shared.items.borrow_mut() = items;
+        if let Ok(stats) = self.store.get_overview_stats(false) {
+            self.update_sidebar_counts(&stats);
+        }
+    }
+
+    fn select_shared_note_by_stem(&self, stem: &str) {
+        let pos = self
+            .shared
+            .items
+            .borrow()
+            .iter()
+            .position(|it| it.stem == stem);
+        if let Some(i) = pos {
+            if let Some(row) = self.shared.listbox.row_at_index(i as i32) {
+                self.shared.listbox.select_row(Some(&row));
+            }
+        }
+    }
+
+    fn on_shared_row_selected(&self, row: Option<&gtk::ListBoxRow>) {
+        let Some(r) = row else { return };
+        let idx = r.index();
+        if idx < 0 {
+            return;
+        }
+        let items = self.shared.items.borrow();
+        let Some(item) = items.get(idx as usize) else {
+            return;
+        };
+        *self.shared.selected_stem.borrow_mut() = Some(item.stem.clone());
+        self.shared.name_entry.set_text(&item.name);
+        self.shared.desc_entry.set_text(&item.description);
+        let type_idx = NOTE_TYPES
+            .iter()
+            .position(|&t| t == item.note_type)
+            .unwrap_or(2) as u32;
+        self.shared.type_dd.set_selected(type_idx);
+        self.shared.project_entry.set_text(&item.project);
+        self.shared.agent_entry.set_text(&item.agent);
+        self.shared.corrects_entry.set_text(&item.corrects.join(", "));
+        if self.shared.raw_toggle.is_active() {
+            set_textview_text(&self.shared.body_tv, &item.raw_text);
+        } else {
+            set_textview_text(&self.shared.body_tv, &item.body);
+        }
+        self.shared.meta_label.set_text(&format!(
+            "{}  ·  更新 {}  ·  {}  ·  {}",
+            item.id,
+            format_timestamp(item.updated),
+            format_bytes(item.size),
+            item.path
+        ));
+        self.shared.forget_btn.set_sensitive(true);
+        self.shared.view_hist_btn.set_sensitive(true);
+    }
+
+    // ---- History ----
+    fn load_history_list(&self) {
+        let q = self.history.filter_entry.text().to_string();
+        let items = self.store.list_history(&q);
+        clear_listbox(&self.history.listbox);
+        *self.history.selected.borrow_mut() = None;
+        self.history.restore_btn.set_sensitive(false);
+        self.history.delete_btn.set_sensitive(false);
+        if items.is_empty() {
+            append_empty_row(&self.history.listbox, "変更履歴 (history/) はありません。");
+        } else {
+            for item in &items {
+                let row = gtk::ListBoxRow::new();
+                let bx = make_box(true, 4, "");
+                bx.append(&make_row_head(&item.name, &format_short_date(item.timestamp)));
+                let meta = make_box(false, 5, "");
+                meta.append(&make_label(
+                    &item.stem,
+                    "mm-badge shared",
+                    false,
+                    false,
+                    false,
+                ));
+                meta.append(&make_label(&item.agent, "mm-badge", false, false, false));
+                let fn_lbl =
+                    make_label(&item.filename, "mm-muted mm-mono mm-row-id", false, false, true);
+                fn_lbl.set_hexpand(true);
+                fn_lbl.set_xalign(1.0);
+                meta.append(&fn_lbl);
+                bx.append(&meta);
+                row.set_child(Some(&bx));
+                self.history.listbox.append(&row);
+            }
+        }
+        *self.history.items.borrow_mut() = items;
+        select_first_selectable(&self.history.listbox);
+    }
+
+    fn refresh_history_detail(&self) {
+        let sel = self.history.selected.borrow().clone();
+        let Some(item) = sel else {
+            set_textview_text(&self.history.tv, "");
+            return;
+        };
+        if self.history.diff_toggle.is_active() {
+            if item.has_current && !item.diff_with_current.is_empty() {
+                set_textview_text(&self.history.tv, &item.diff_with_current);
+            } else if item.has_current {
+                set_textview_text(&self.history.tv, "現在の共有ノートと完全に同一内容です。");
+            } else {
+                set_textview_text(&self.history.tv, "現在の notes/ に同名のノートはありません。");
+            }
+        } else {
+            set_textview_text(&self.history.tv, &item.raw_text);
+        }
+    }
+
+    // ---- Trash ----
+    fn load_trash_list(&self) {
+        let q = self.trash.filter_entry.text().to_string();
+        let items = self.store.list_trash(&q);
+        clear_listbox(&self.trash.listbox);
+        *self.trash.selected.borrow_mut() = None;
+        self.trash.restore_btn.set_sensitive(false);
+        self.trash.delete_btn.set_sensitive(false);
+        if items.is_empty() {
+            append_empty_row(&self.trash.listbox, "ゴミ箱 (trash/) は空です。");
+        } else {
+            for item in &items {
+                let row = gtk::ListBoxRow::new();
+                let bx = make_box(true, 4, "");
+                bx.append(&make_row_head(&item.name, &format_short_date(item.timestamp)));
+                if !item.forgotten_reason.is_empty() {
+                    bx.append(&make_snippet_label(&format!(
+                        "理由: {}",
+                        item.forgotten_reason
+                    )));
+                }
+                let meta = make_box(false, 5, "");
+                meta.append(&make_label(
+                    &item.stem,
+                    "mm-badge warn",
+                    false,
+                    false,
+                    false,
+                ));
+                meta.append(&make_label(
+                    &item.forgotten_by,
+                    "mm-badge",
+                    false,
+                    false,
+                    false,
+                ));
+                bx.append(&meta);
+                row.set_child(Some(&bx));
+                self.trash.listbox.append(&row);
+            }
+        }
+        *self.trash.items.borrow_mut() = items;
+        select_first_selectable(&self.trash.listbox);
+    }
+
+    // ---- Claude ----
+    fn load_claude_files(&self, rebuild_projects: bool) {
+        if rebuild_projects {
+            self.claude.reloading_dd.set(true);
+            let slugs = self.store.list_claude_projects();
+            let labels: Vec<String> = std::iter::once("すべてのプロジェクト".to_string())
+                .chain(slugs.iter().cloned())
+                .collect();
+            let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+            self.claude
+                .project_dd
+                .set_model(Some(&gtk::StringList::new(&refs)));
+            *self.claude.project_slugs.borrow_mut() = slugs;
+            self.claude.reloading_dd.set(false);
+        }
+        let sel_idx = self.claude.project_dd.selected() as usize;
+        let slug = if sel_idx == 0 {
+            String::new()
+        } else {
+            self.claude
+                .project_slugs
+                .borrow()
+                .get(sel_idx - 1)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let q = self.claude.search_entry.text().to_string();
+        let items = self.store.list_claude_files(&slug, &q);
+        clear_listbox(&self.claude.listbox);
+        *self.claude.selected.borrow_mut() = None;
+        self.claude.save_btn.set_sensitive(false);
+        self.claude.copy_btn.set_sensitive(false);
+        self.claude.delete_btn.set_sensitive(false);
+
+        if items.is_empty() {
+            append_empty_row(
+                &self.claude.listbox,
+                "Claude Code の記憶ファイルが見つかりません。",
+            );
+        } else {
+            for item in &items {
+                let row = gtk::ListBoxRow::new();
+                let bx = make_box(true, 4, "");
+                bx.append(&make_row_head(&item.title, &format_short_date(item.updated)));
+                let meta = make_box(false, 5, "");
+                meta.append(&make_label(
+                    &item.project,
+                    "mm-badge claude",
+                    false,
+                    false,
+                    false,
+                ));
+                if item.is_index {
+                    meta.append(&make_label("目次", "mm-badge warn", false, false, false));
+                }
+                let fn_lbl = make_label(
+                    &format!("{} · {}", item.filename, format_bytes(item.size)),
+                    "mm-muted mm-mono mm-row-id",
+                    false,
+                    false,
+                    true,
+                );
+                fn_lbl.set_hexpand(true);
+                fn_lbl.set_xalign(1.0);
+                meta.append(&fn_lbl);
+                bx.append(&meta);
+                row.set_child(Some(&bx));
+                self.claude.listbox.append(&row);
+            }
+        }
+        *self.claude.items.borrow_mut() = items;
+        select_first_selectable(&self.claude.listbox);
+    }
+
+    // ---- Codex ----
+    fn load_codex_view(&self) {
+        let mode_idx = self.codex.mode_dd.selected();
+        let q = self.codex.search_entry.text().to_string();
+        clear_listbox(&self.codex.listbox);
+        *self.codex.selected.borrow_mut() = None;
+        let mut rows = Vec::new();
+
+        if mode_idx == 4 {
+            let hits = self
+                .store
+                .search_docs(&q, Some("codex"), Some("session"), 200, false)
+                .unwrap_or_default();
+            if hits.is_empty() {
+                append_empty_row(&self.codex.listbox, "該当する Codex 会話スレッドはありません。");
+            } else {
+                for hit in hits {
+                    let row = gtk::ListBoxRow::new();
+                    let bx = make_box(true, 4, "");
+                    bx.append(&make_row_head(&hit.title, &format_short_date(hit.updated)));
+                    let meta = make_box(false, 5, "");
+                    meta.append(&make_label(
+                        "state_*.sqlite",
+                        "mm-badge codex",
+                        false,
+                        false,
+                        false,
+                    ));
+                    let id_lbl =
+                        make_label(&hit.id, "mm-muted mm-mono mm-row-id", false, false, true);
+                    id_lbl.set_hexpand(true);
+                    id_lbl.set_xalign(1.0);
+                    meta.append(&id_lbl);
+                    bx.append(&meta);
+                    row.set_child(Some(&bx));
+                    self.codex.listbox.append(&row);
+                    rows.push(CodexRow::Thread(hit));
+                }
+            }
+        } else {
+            let mut files = match mode_idx {
+                1 => self.store.list_codex_files("core", &q),
+                2 => {
+                    let mut f = self.store.list_codex_files("notes", &q);
+                    f.extend(self.store.list_codex_files("skills", &q));
+                    f
+                }
+                3 => self.store.list_codex_files("rollout", &q),
+                _ => self.store.list_codex_files("", &q),
+            };
+            files.truncate(250);
+            if files.is_empty() {
+                append_empty_row(
+                    &self.codex.listbox,
+                    "該当する Codex Markdown ファイルはありません。",
+                );
+            } else {
+                for f in files {
+                    let row = gtk::ListBoxRow::new();
+                    let bx = make_box(true, 4, "");
+                    bx.append(&make_row_head(&f.title, &format_short_date(f.updated)));
+                    let meta = make_box(false, 5, "");
+                    meta.append(&make_label(
+                        &f.root_label,
+                        "mm-badge codex",
+                        false,
+                        false,
+                        false,
+                    ));
+                    meta.append(&make_label(&f.category, "mm-badge", false, false, false));
+                    let rp_lbl = make_label(
+                        &format!("{} · {}", f.relative_path, format_bytes(f.size)),
+                        "mm-muted mm-mono mm-row-id",
+                        false,
+                        false,
+                        true,
+                    );
+                    rp_lbl.set_hexpand(true);
+                    rp_lbl.set_xalign(1.0);
+                    meta.append(&rp_lbl);
+                    bx.append(&meta);
+                    row.set_child(Some(&bx));
+                    self.codex.listbox.append(&row);
+                    rows.push(CodexRow::File(f));
+                }
+            }
+        }
+        *self.codex.rows.borrow_mut() = rows;
+        select_first_selectable(&self.codex.listbox);
+    }
+
+    // ---- OpenCode ----
+    fn load_opencode_sessions(&self) {
+        let q = self.opencode.search_entry.text().to_string();
+        let hits = self
+            .store
+            .search_docs(&q, Some("opencode"), None, 200, false)
+            .unwrap_or_default();
+        clear_listbox(&self.opencode.listbox);
+        *self.opencode.selected.borrow_mut() = None;
+        self.opencode.copy_btn.set_sensitive(false);
+
+        if hits.is_empty() {
+            append_empty_row(&self.opencode.listbox, "OpenCode の会話が見つかりません。");
+        } else {
+            for hit in &hits {
+                let row = gtk::ListBoxRow::new();
+                let bx = make_box(true, 4, "");
+                let title = if hit.title.is_empty() {
+                    hit.id.as_str()
+                } else {
+                    hit.title.as_str()
+                };
+                bx.append(&make_row_head(title, &format_short_date(hit.updated)));
+                let meta = make_box(false, 5, "");
+                meta.append(&make_label(
+                    "opencode.db",
+                    "mm-badge opencode",
+                    false,
+                    false,
+                    false,
+                ));
+                if !hit.project.is_empty() {
+                    let proj =
+                        make_label(&hit.project, "mm-muted mm-mono mm-row-id", false, false, true);
+                    proj.set_hexpand(true);
+                    proj.set_xalign(1.0);
+                    meta.append(&proj);
+                }
+                bx.append(&meta);
+                row.set_child(Some(&bx));
+                self.opencode.listbox.append(&row);
+            }
+        }
+        *self.opencode.hits.borrow_mut() = hits;
+        select_first_selectable(&self.opencode.listbox);
+    }
+
+    fn refresh_opencode_detail(&self) {
+        let sel = self.opencode.selected.borrow().clone();
+        let Some(hit) = sel else {
+            set_textview_text(&self.opencode.tv, "");
+            return;
+        };
+        if self.opencode.full_toggle.is_active() {
+            set_textview_text(
+                &self.opencode.tv,
+                &self.store.get_full_session_transcript(&hit.id),
+            );
+        } else if let Ok(Some(doc)) = self.store.get_doc(&hit.id) {
+            set_textview_text(&self.opencode.tv, &doc.body);
+        }
+    }
+
+    // ---- Antigravity ----
+    fn load_antigravity_view(&self) {
+        let mode_idx = self.agy.mode_dd.selected();
+        let q = self.agy.search_entry.text().to_string();
+        clear_listbox(&self.agy.listbox);
+        *self.agy.selected.borrow_mut() = None;
+        let mut rows = Vec::new();
+
+        if mode_idx == 1 {
+            let hits = self
+                .store
+                .search_docs(&q, Some("antigravity"), Some("session"), 200, false)
+                .unwrap_or_default();
+            for h in hits {
+                let row = gtk::ListBoxRow::new();
+                let bx = make_box(true, 4, "");
+                let title = if h.title.is_empty() {
+                    h.id.as_str()
+                } else {
+                    h.title.as_str()
+                };
+                bx.append(&make_row_head(title, &format_short_date(h.updated)));
+                let meta = make_box(false, 5, "");
+                meta.append(&make_label(
+                    "会話記録",
+                    "mm-badge antigravity",
+                    false,
+                    false,
+                    false,
+                ));
+                let id_lbl = make_label(&h.id, "mm-muted mm-mono mm-row-id", false, false, true);
+                id_lbl.set_hexpand(true);
+                id_lbl.set_xalign(1.0);
+                meta.append(&id_lbl);
+                bx.append(&meta);
+                row.set_child(Some(&bx));
+                self.agy.listbox.append(&row);
+                rows.push(AgyRow::Session(h));
+            }
+        } else if mode_idx == 2 || mode_idx == 3 {
+            let want_cat = if mode_idx == 2 {
+                "artifact"
+            } else {
+                "knowledge"
+            };
+            let md_items: Vec<AgyMdItem> = self
+                .store
+                .list_antigravity_md_files(&q)
+                .into_iter()
+                .filter(|it| it.category == want_cat)
+                .take(250)
+                .collect();
+            for item in md_items {
+                let row = gtk::ListBoxRow::new();
+                let bx = make_box(true, 4, "");
+                bx.append(&make_row_head(&item.title, ""));
+                let meta = make_box(false, 5, "");
+                meta.append(&make_label(
+                    &item.root_label,
+                    "mm-badge antigravity",
+                    false,
+                    false,
+                    false,
+                ));
+                meta.append(&make_label(
+                    &item.category,
+                    "mm-badge",
+                    false,
+                    false,
+                    false,
+                ));
+                let fn_lbl = make_label(
+                    &format!("{} · {}", item.conversation_id, item.filename),
+                    "mm-muted mm-mono mm-row-id",
+                    false,
+                    false,
+                    true,
+                );
+                fn_lbl.set_hexpand(true);
+                fn_lbl.set_xalign(1.0);
+                meta.append(&fn_lbl);
+                bx.append(&meta);
+                row.set_child(Some(&bx));
+                self.agy.listbox.append(&row);
+                rows.push(AgyRow::Md(item));
+            }
+        } else {
+            let hits = self
+                .store
+                .search_docs(&q, Some("antigravity"), None, 200, false)
+                .unwrap_or_default();
+            let md_by_path: HashMap<String, AgyMdItem> = self
+                .store
+                .list_antigravity_md_files(&q)
+                .into_iter()
+                .map(|m| (m.path.clone(), m))
+                .collect();
+            for h in hits {
+                let row = gtk::ListBoxRow::new();
+                let bx = make_box(true, 4, "");
+                let title = if h.title.is_empty() {
+                    h.id.as_str()
+                } else {
+                    h.title.as_str()
+                };
+                bx.append(&make_row_head(title, &format_short_date(h.updated)));
+                let meta = make_box(false, 5, "");
+                meta.append(&make_label(
+                    kind_label(&h.kind),
+                    "mm-badge antigravity",
+                    false,
+                    false,
+                    false,
+                ));
+                let id_lbl = make_label(&h.id, "mm-muted mm-mono mm-row-id", false, false, true);
+                id_lbl.set_hexpand(true);
+                id_lbl.set_xalign(1.0);
+                meta.append(&id_lbl);
+                bx.append(&meta);
+                row.set_child(Some(&bx));
+                self.agy.listbox.append(&row);
+                if let Some(m) = md_by_path.get(&h.path) {
+                    rows.push(AgyRow::Md(m.clone()));
+                } else {
+                    rows.push(AgyRow::Session(h));
+                }
+            }
+        }
+        if rows.is_empty() {
+            append_empty_row(&self.agy.listbox, "該当する Antigravity の記憶はありません。");
+        }
+        *self.agy.rows.borrow_mut() = rows;
+        select_first_selectable(&self.agy.listbox);
+    }
+
+    fn refresh_agy_detail(&self) {
+        let sel = self.agy.selected.borrow().clone();
+        match sel {
+            None => set_textview_text(&self.agy.tv, ""),
+            Some(AgyRow::Md(item)) => set_textview_text(&self.agy.tv, &item.raw_text),
+            Some(AgyRow::Session(h)) => {
+                if self.agy.full_toggle.is_active() {
+                    set_textview_text(
+                        &self.agy.tv,
+                        &self.store.get_full_session_transcript(&h.id),
+                    );
+                } else if let Ok(Some(doc)) = self.store.get_doc(&h.id) {
+                    set_textview_text(&self.agy.tv, &doc.body);
+                }
+            }
+        }
+    }
+
+    // ---- Config & Backups ----
+    fn load_config_and_backups(&self) {
+        let cfg = self.store.get_config();
+        if !cfg.valid {
+            self.config
+                .status_label
+                .set_text(&format!("設定エラー: {}", cfg.error.unwrap_or_default()));
+        } else if cfg.exists {
+            self.config
+                .status_label
+                .set_text(&format!("設定ファイル: {}（有効）", cfg.path));
+        } else {
+            self.config
+                .status_label
+                .set_text(&format!("設定ファイル: {}（未作成・既定ですべて共有）", cfg.path));
+        }
+        for (src, sw) in &self.config.source_switches {
+            sw.set_active(!cfg.exclude_sources.iter().any(|x| x == src));
+        }
+        set_textview_text(&self.config.projects_tv, &cfg.exclude_projects.join("\n"));
+
+        let backups = self.store.list_backups();
+        clear_listbox(&self.config.backup_listbox);
+        *self.config.selected_backup.borrow_mut() = None;
+        self.config.backup_restore_btn.set_sensitive(false);
+        if backups.is_empty() {
+            append_empty_row(
+                &self.config.backup_listbox,
+                "バックアップ (backups/) はありません。",
+            );
+        } else {
+            for bkp in &backups {
+                let row = gtk::ListBoxRow::new();
+                let bx = make_box(true, 4, "");
+                bx.append(&make_row_head(
+                    &bkp.original_name,
+                    &format_short_date(bkp.timestamp),
+                ));
+                let meta = make_box(false, 5, "");
+                meta.append(&make_label(
+                    &bkp.agent,
+                    &format!("mm-badge {}", bkp.agent),
+                    false,
+                    false,
+                    false,
+                ));
+                let fn_lbl = make_label(
+                    &format!("{} · {}", bkp.filename, format_bytes(bkp.size)),
+                    "mm-muted mm-mono mm-row-id",
+                    false,
+                    false,
+                    true,
+                );
+                fn_lbl.set_hexpand(true);
+                fn_lbl.set_xalign(1.0);
+                meta.append(&fn_lbl);
+                bx.append(&meta);
+                row.set_child(Some(&bx));
+                self.config.backup_listbox.append(&row);
+            }
+        }
+        *self.config.backups.borrow_mut() = backups;
+        select_first_selectable(&self.config.backup_listbox);
+    }
+
+    fn refresh_backup_detail(&self) {
+        let sel = self.config.selected_backup.borrow().clone();
+        let Some(bkp) = sel else {
+            set_textview_text(&self.config.backup_tv, "");
+            return;
+        };
+        if self.config.backup_diff_toggle.is_active() {
+            if bkp.live_exists && !bkp.diff_with_live.is_empty() {
+                set_textview_text(&self.config.backup_tv, &bkp.diff_with_live);
+            } else if bkp.live_exists {
+                set_textview_text(
+                    &self.config.backup_tv,
+                    "現在のファイルと完全に同一内容です。",
+                );
+            } else {
+                set_textview_text(
+                    &self.config.backup_tv,
+                    "復元先の現在のファイルはまだ存在しません。",
+                );
+            }
+        } else {
+            set_textview_text(&self.config.backup_tv, &bkp.content);
+        }
+    }
+
+    // ---- Index & Recall ----
+    fn load_index_and_recall(&self) {
+        if let Ok(stats) = self.store.get_overview_stats(false) {
+            self.index.metric_total.set_text(&format!("{} 件", stats.total));
+            self.index
+                .metric_size
+                .set_text(&format!("サイズ {}", format_bytes(stats.index_size)));
+            self.index
+                .metric_notes
+                .set_text(&format!("{} 件", stats.notes_count));
+            self.index.metric_hist_trash.set_text(&format!(
+                "履歴 {} · ゴミ箱 {}",
+                stats.history_count, stats.trash_count
+            ));
+            self.index
+                .metric_recall
+                .set_text(&format!("{} 件", stats.recall_injected));
+            self.index
+                .metric_recall_sub
+                .set_text(&format!("全 {} 件中 注入", stats.recall_total));
+            self.index
+                .metric_updated
+                .set_text(&format_short_date(stats.index_mtime));
+            self.update_sidebar_counts(&stats);
+        }
+
+        clear_box(&self.index.doctor_box);
+        if let Ok(doctors) = self.store.get_doctor_status() {
+            for doc in doctors {
+                let row = make_box(false, 10, "mm-settings-row");
+                let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                dot.add_css_class("mm-dot");
+                dot.add_css_class(&doc.agent);
+                dot.set_valign(gtk::Align::Center);
+                row.append(&dot);
+
+                let left = make_box(true, 2, "");
+                left.set_hexpand(true);
+                left.append(&make_label(
+                    doc.label,
+                    "mm-settings-row-title",
+                    false,
+                    false,
+                    true,
+                ));
+                if !doc.status.notes.is_empty() {
+                    left.append(&make_label(
+                        &doc.status.notes.join(" / "),
+                        "mm-muted",
+                        true,
+                        false,
+                        false,
+                    ));
+                }
+                row.append(&left);
+
+                let badges = make_box(false, 6, "");
+                badges.set_valign(gtk::Align::Center);
+                badges.append(&make_label(
+                    if doc.status.rule {
+                        "規則: OK"
+                    } else {
+                        "規則: 未設定"
+                    },
+                    if doc.status.rule {
+                        "mm-badge shared"
+                    } else {
+                        "mm-badge warn"
+                    },
+                    false,
+                    false,
+                    false,
+                ));
+                badges.append(&make_label(
+                    if doc.status.mcp {
+                        "MCP: OK"
+                    } else {
+                        "MCP: 未設定"
+                    },
+                    if doc.status.mcp {
+                        "mm-badge shared"
+                    } else {
+                        "mm-badge warn"
+                    },
+                    false,
+                    false,
+                    false,
+                ));
+                let hook_lbl = if doc.agent == "opencode" {
+                    "フック: 非対応"
+                } else if doc.status.hook {
+                    "フック: OK"
+                } else {
+                    "フック: 未設定"
+                };
+                badges.append(&make_label(
+                    hook_lbl,
+                    if doc.status.hook {
+                        "mm-badge shared"
+                    } else {
+                        "mm-badge"
+                    },
+                    false,
+                    false,
+                    false,
+                ));
+                row.append(&badges);
+                self.index.doctor_box.append(&row);
+            }
+        }
+
+        let only_inj = self.index.recall_only_injected.is_active();
+        let entries = self.store.list_recall_log(300, only_inj);
+        clear_listbox(&self.index.recall_listbox);
+        if entries.is_empty() {
+            append_empty_row(
+                &self.index.recall_listbox,
+                "該当する自動想起ログはありません。",
+            );
+        } else {
+            for entry in entries.into_iter().take(150) {
+                let row = gtk::ListBoxRow::new();
+                row.set_activatable(false);
+                let bx = make_box(false, 8, "");
+                let ts = make_label(&entry.local_time, "mm-muted mm-mono", false, false, false);
+                ts.set_valign(gtk::Align::Center);
+                bx.append(&ts);
+                let ag = make_label(
+                    &entry.agent,
+                    &format!("mm-badge {}", entry.agent),
+                    false,
+                    false,
+                    false,
+                );
+                ag.set_valign(gtk::Align::Center);
+                bx.append(&ag);
+                let summary = if entry.items.is_empty() {
+                    "注入なし".to_string()
+                } else {
+                    entry
+                        .items
+                        .iter()
+                        .map(|it| format!("{} ({:.2})", it.id, it.coverage))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let lbl = make_label(&summary, "mm-mono", true, true, false);
+                lbl.set_hexpand(true);
+                lbl.set_valign(gtk::Align::Center);
+                bx.append(&lbl);
+                row.set_child(Some(&bx));
+                self.index.recall_listbox.append(&row);
+            }
+        }
+    }
+}
+
+// ---- Shared Layout Helpers ----
+
+fn make_master_detail(position: i32) -> gtk::Paned {
+    let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
+    paned.add_css_class("mm-master-detail");
+    paned.set_position(position);
+    paned.set_vexpand(true);
+    paned.set_hexpand(true);
+    paned.set_resize_start_child(false);
+    paned.set_shrink_start_child(false);
+    paned.set_resize_end_child(true);
+    paned.set_shrink_end_child(false);
+    paned
+}
+
+fn make_item_listbox() -> (gtk::ScrolledWindow, gtk::ListBox) {
+    let sc = gtk::ScrolledWindow::new();
+    sc.set_hscrollbar_policy(gtk::PolicyType::Never);
+    sc.set_vexpand(true);
+    sc.add_css_class("mm-list-scroll");
+    let lb = gtk::ListBox::new();
+    lb.set_selection_mode(gtk::SelectionMode::Single);
+    lb.add_css_class("mm-item-list");
+    sc.set_child(Some(&lb));
+    (sc, lb)
+}
+
+fn make_doc_editor(editable: bool, min_height: i32, flush: bool) -> (gtk::ScrolledWindow, gtk::TextView) {
+    let (scroll, tv) = make_text_editor(editable, min_height);
+    tv.set_left_margin(18);
+    tv.set_right_margin(18);
+    tv.set_top_margin(14);
+    tv.set_bottom_margin(18);
+    tv.set_pixels_below_lines(2);
+    tv.set_pixels_inside_wrap(2);
+    if flush {
+        scroll.add_css_class("mm-editor-flush");
+    }
+    (scroll, tv)
+}
+
+fn make_snippet_label(text: &str) -> gtk::Label {
+    let lbl = make_label(text, "mm-muted mm-row-snippet", true, false, true);
+    lbl.set_lines(2);
+    lbl
+}
+
+fn make_row_head(title: &str, date: &str) -> gtk::Box {
+    let top = make_box(false, 8, "");
+    let title_lbl = make_label(title, "mm-row-title", false, false, true);
+    title_lbl.set_hexpand(true);
+    top.append(&title_lbl);
+    if !date.is_empty() {
+        let date_lbl = make_label(date, "mm-muted mm-row-date", false, false, false);
+        date_lbl.set_xalign(1.0);
+        top.append(&date_lbl);
+    }
+    top
+}
+
+fn append_empty_row(lb: &gtk::ListBox, msg: &str) {
+    let row = gtk::ListBoxRow::new();
+    row.set_selectable(false);
+    row.set_activatable(false);
+    row.add_css_class("mm-empty-row");
+    let lbl = make_label(msg, "mm-muted", true, false, false);
+    lbl.set_margin_top(12);
+    lbl.set_margin_bottom(12);
+    row.set_child(Some(&lbl));
+    lb.append(&row);
+}
+
+fn select_first_selectable(lb: &gtk::ListBox) {
+    if let Some(first) = lb.row_at_index(0) {
+        if first.is_selectable() {
+            lb.select_row(Some(&first));
+        }
+    }
+}
+
+fn make_list_pane(min_width: i32, toolbar: &gtk::Box, sc: &gtk::ScrolledWindow) -> gtk::Box {
+    let pane = make_box(true, 0, "mm-list-pane");
+    pane.set_size_request(min_width, -1);
+    pane.append(toolbar);
+    pane.append(sc);
+    pane
+}
+
+fn make_field_label(text: &str) -> gtk::Label {
+    let lbl = make_label(text, "mm-field-label", false, false, false);
+    lbl.set_xalign(1.0);
+    lbl.set_valign(gtk::Align::Center);
+    lbl
+}
+
+fn make_form_entry(placeholder: &str) -> gtk::Entry {
+    let e = gtk::Entry::new();
+    e.set_placeholder_text(Some(placeholder));
+    e.set_hexpand(true);
+    e.add_css_class("mm-input");
+    e
+}
+
+fn make_settings_section_header(title: &str) -> gtk::Box {
+    let row = make_box(false, 8, "");
+    let lbl = make_label(title, "mm-settings-section-title", false, false, false);
+    lbl.set_hexpand(true);
+    lbl.set_valign(gtk::Align::Center);
+    row.append(&lbl);
+    row
+}
+
+fn make_metric_tile(label: &str) -> (gtk::Box, gtk::Label, gtk::Label) {
+    let tile = make_box(true, 3, "mm-metric-tile");
+    tile.append(&make_label(label, "mm-metric-label", false, false, true));
+    let val = make_label("—", "mm-metric-value", false, false, true);
+    tile.append(&val);
+    let sub = make_label("", "mm-muted", false, false, true);
+    tile.append(&sub);
+    (tile, val, sub)
+}
+
+fn make_icon_compose_button(tooltip: &str) -> gtk::Button {
+    let btn = gtk::Button::builder()
+        .icon_name("list-add-symbolic")
+        .tooltip_text(tooltip)
+        .build();
+    btn.add_css_class("mm-action");
+    btn.add_css_class("mm-icon-btn");
+    btn
+}
+
+// ---- Application Entry ----
+
+pub fn build_and_run(smoke_test: bool) -> i32 {
+    let flags = if smoke_test {
+        gtk::gio::ApplicationFlags::NON_UNIQUE
+    } else {
+        gtk::gio::ApplicationFlags::FLAGS_NONE
+    };
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(flags)
+        .build();
+
+    let state_cell: Rc<RefCell<Option<Rc<AppState>>>> = Rc::new(RefCell::new(None));
+    let sc_clone = state_cell.clone();
+
+    app.connect_activate(move |app_ref| {
+        if let Some(ref existing) = *sc_clone.borrow() {
+            existing.window.present();
+            return;
+        }
+        glib::set_application_name("AI 共有記憶");
+        let _ = install_style(None);
+
+        let window = adw::ApplicationWindow::builder()
+            .application(app_ref)
+            .title("AI 共有記憶")
+            .default_width(1240)
+            .default_height(840)
+            .icon_name(APP_ID)
+            .build();
+        window.set_size_request(760, 500);
+        window.add_css_class("memory-manager");
+
+        let toast_overlay = adw::ToastOverlay::new();
+        window.set_content(Some(&toast_overlay));
+
+        let split = adw::OverlaySplitView::builder()
+            .min_sidebar_width(216.0)
+            .max_sidebar_width(248.0)
+            .sidebar_width_fraction(0.20)
+            .build();
+        split.add_css_class("mm-split");
+        toast_overlay.set_child(Some(&split));
+
+        let bp = adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 900sp").unwrap());
+        bp.add_setter(&split, "collapsed", Some(&true.to_value()));
+        window.add_breakpoint(bp);
+
+        // ---- Sidebar ----
+        let sidebar = adw::ToolbarView::new();
+        sidebar.add_css_class("mm-sidebar");
+
+        let side_hdr = adw::HeaderBar::builder()
+            .show_title(false)
+            .show_end_title_buttons(false)
+            .build();
+        side_hdr.add_css_class("mm-sidebar-header");
+        side_hdr.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+        sidebar.add_top_bar(&side_hdr);
+
+        let sidebar_list = gtk::ListBox::new();
+        sidebar_list.add_css_class("navigation-sidebar");
+        sidebar_list.add_css_class("mm-sidebar-list");
+        sidebar_list.set_selection_mode(gtk::SelectionMode::Single);
+        sidebar_list.set_activate_on_single_click(true);
+
+        let mut nav_rows = HashMap::new();
+        let mut nav_row_order = Vec::new();
+        let mut nav_counts = HashMap::new();
+
+        for (sec_idx, &(sec_title, items)) in SECTIONS.iter().enumerate() {
+            for (item_idx, &(pid, icon_name, label)) in items.iter().enumerate() {
+                let row = gtk::ListBoxRow::new();
+                row.add_css_class("mm-sidebar-row");
+
+                let inner = make_box(false, 9, "");
+                inner.set_valign(gtk::Align::Center);
+                let icon = gtk::Image::from_icon_name(icon_name);
+                icon.add_css_class("mm-nav-icon");
+                inner.append(&icon);
+
+                let text_lbl = make_label(label, "mm-nav-label", false, false, true);
+                text_lbl.set_hexpand(true);
+                inner.append(&text_lbl);
+
+                let count_lbl = make_label("", "mm-nav-count", false, false, false);
+                count_lbl.set_xalign(1.0);
+                count_lbl.set_visible(false);
+                inner.append(&count_lbl);
+
+                row.set_child(Some(&inner));
+
+                if item_idx == 0 {
+                    let hdr = make_label(
+                        sec_title,
+                        if sec_idx == 0 {
+                            "mm-sidebar-section mm-sidebar-section-first"
+                        } else {
+                            "mm-sidebar-section"
+                        },
+                        false,
+                        false,
+                        true,
+                    );
+                    row.set_header(Some(&hdr));
+                }
+
+                sidebar_list.append(&row);
+                nav_rows.insert(pid, row);
+                nav_row_order.push(pid);
+                nav_counts.insert(pid, count_lbl);
+            }
+        }
+
+        let side_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&sidebar_list)
+            .build();
+        sidebar.set_content(Some(&side_scroll));
+
+        let footer_box = make_box(true, 0, "mm-sidebar-footer");
+        let sidebar_status_btn = gtk::Button::new();
+        sidebar_status_btn.add_css_class("mm-sidebar-status-btn");
+        let status_row = make_box(false, 8, "");
+        status_row.set_valign(gtk::Align::Center);
+        let sidebar_status_dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        sidebar_status_dot.add_css_class("mm-status-dot");
+        sidebar_status_dot.set_valign(gtk::Align::Center);
+        status_row.append(&sidebar_status_dot);
+        let sidebar_status_label = make_label("索引を確認中…", "", false, false, true);
+        sidebar_status_label.set_hexpand(true);
+        status_row.append(&sidebar_status_label);
+        sidebar_status_btn.set_child(Some(&status_row));
+        footer_box.append(&sidebar_status_btn);
+        sidebar.add_bottom_bar(&footer_box);
+
+        split.set_sidebar(Some(&sidebar));
+
+        // ---- Main Unified Toolbar & Stack ----
+        let main_view = adw::ToolbarView::new();
+        main_view.add_css_class("mm-main-view");
+        let header = adw::HeaderBar::builder().show_title(true).build();
+        header.add_css_class("mm-header");
+
+        let title_box = make_box(true, 0, "");
+        title_box.set_valign(gtk::Align::Center);
+        let toolbar_title = make_label("横断検索", "mm-toolbar-title", false, false, true);
+        toolbar_title.set_xalign(0.5);
+        let toolbar_subtitle =
+            make_label("4 つの AI と共有ノートを検索", "mm-toolbar-subtitle", false, false, true);
+        toolbar_subtitle.set_xalign(0.5);
+        title_box.append(&toolbar_title);
+        title_box.append(&toolbar_subtitle);
+        header.set_title_widget(Some(&title_box));
+
+        let sidebar_toggle = gtk::ToggleButton::builder()
+            .icon_name("sidebar-show-symbolic")
+            .tooltip_text("サイドバーを切り替え (Ctrl+\\)")
+            .build();
+        sidebar_toggle.add_css_class("mm-toolbar-btn");
+        split
+            .bind_property("show-sidebar", &sidebar_toggle, "active")
+            .flags(glib::BindingFlags::BIDIRECTIONAL | glib::BindingFlags::SYNC_CREATE)
+            .build();
+        header.pack_start(&sidebar_toggle);
+
+        let capsule = make_box(false, 0, "mm-toolbar-capsule");
+        capsule.set_valign(gtk::Align::Center);
+        let refresh_btn = gtk::Button::builder()
+            .icon_name("view-refresh-symbolic")
+            .tooltip_text("索引を更新して再読み込み (Ctrl+R)")
+            .build();
+        refresh_btn.add_css_class("mm-toolbar-capsule-btn");
+        refresh_btn.add_css_class("left");
+        let sep = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        sep.add_css_class("mm-toolbar-capsule-sep");
+        let new_note_btn = gtk::Button::builder()
+            .icon_name("list-add-symbolic")
+            .tooltip_text("新しい共有ノートを作成 (Ctrl+N)")
+            .build();
+        new_note_btn.add_css_class("mm-toolbar-capsule-btn");
+        new_note_btn.add_css_class("right");
+        capsule.append(&refresh_btn);
+        capsule.append(&sep);
+        capsule.append(&new_note_btn);
+        header.pack_end(&capsule);
+
+        main_view.add_top_bar(&header);
+
+        let stack = gtk::Stack::builder()
+            .transition_type(gtk::StackTransitionType::Crossfade)
+            .transition_duration(120)
+            .build();
+        main_view.set_content(Some(&stack));
+        split.set_content(Some(&main_view));
+
+        let store = MemoryStore::from_env();
+
+        let (search_page, search_w) = build_search_page();
+        let (shared_page, shared_w) = build_shared_page();
+        let (history_page, history_w) = build_history_page();
+        let (trash_page, trash_w) = build_trash_page();
+        let (claude_page, claude_w) = build_claude_page();
+        let (codex_page, codex_w) = build_codex_page();
+        let (opencode_page, opencode_w) = build_opencode_page();
+        let (agy_page, agy_w) = build_antigravity_page();
+        let (config_page, config_w) = build_config_page(&store);
+        let (index_page, index_w) = build_index_page(&store);
+
+        stack.add_named(&search_page, Some("search"));
+        stack.add_named(&shared_page, Some("shared"));
+        stack.add_named(&history_page, Some("history"));
+        stack.add_named(&trash_page, Some("trash"));
+        stack.add_named(&claude_page, Some("claude"));
+        stack.add_named(&codex_page, Some("codex"));
+        stack.add_named(&opencode_page, Some("opencode"));
+        stack.add_named(&agy_page, Some("antigravity"));
+        stack.add_named(&config_page, Some("config"));
+        stack.add_named(&index_page, Some("index"));
+
+        let st = Rc::new(AppState {
+            store,
+            window: window.clone(),
+            toast_overlay,
+            split,
+            stack,
+            sidebar_list,
+            nav_rows,
+            nav_row_order,
+            nav_counts,
+            syncing_nav: Cell::new(false),
+            sidebar_status_btn,
+            sidebar_status_dot,
+            sidebar_status_label,
+            toolbar_title,
+            toolbar_subtitle,
+            last_stats: RefCell::new(None),
+            search: search_w,
+            shared: shared_w,
+            history: history_w,
+            trash: trash_w,
+            claude: claude_w,
+            codex: codex_w,
+            opencode: opencode_w,
+            agy: agy_w,
+            config: config_w,
+            index: index_w,
+        });
+
+        connect_all_signals(&st, &new_note_btn, &refresh_btn);
+        register_shortcuts(app_ref, &st);
+
+        st.switch_to_page("search");
+        st.load_search_results(true);
+        window.present();
+
+        if smoke_test {
+            let st_smoke = st.clone();
+            let app_quit = app_ref.clone();
+            glib::timeout_add_local_once(Duration::from_millis(180), move || {
+                for pid in [
+                    "shared",
+                    "history",
+                    "trash",
+                    "claude",
+                    "codex",
+                    "opencode",
+                    "antigravity",
+                    "config",
+                    "index",
+                    "search",
+                ] {
+                    st_smoke.switch_to_page(pid);
+                }
+                st_smoke.window.close();
+                app_quit.quit();
+            });
+        }
+
+        *sc_clone.borrow_mut() = Some(st);
+    });
+
+    app.run_with_args::<&str>(&[]).into()
+}
+
+fn register_shortcuts(app: &adw::Application, st: &Rc<AppState>) {
+    let win = &st.window;
+
+    let act_new = gtk::gio::SimpleAction::new("new-note", None);
+    {
+        let s = st.clone();
+        act_new.connect_activate(move |_, _| {
+            s.open_new_shared_note("", "/etc/nixos", "", "", "");
+        });
+    }
+    win.add_action(&act_new);
+    app.set_accels_for_action("win.new-note", &["<Primary>n"]);
+
+    let act_refresh = gtk::gio::SimpleAction::new("refresh-index", None);
+    {
+        let s = st.clone();
+        act_refresh.connect_activate(move |_, _| {
+            match s.store.refresh_index(false) {
+                Ok((_, total)) => s.toast(&format!("索引を更新しました（全 {total} 件）")),
+                Err(e) => s.toast(&format!("更新エラー: {e}")),
+            }
+            let cur = s
+                .stack
+                .visible_child_name()
+                .map(|g| g.to_string())
+                .unwrap_or_else(|| "search".into());
+            s.activate_page(&cur);
+        });
+    }
+    win.add_action(&act_refresh);
+    app.set_accels_for_action("win.refresh-index", &["<Primary>r", "F5"]);
+
+    let act_search = gtk::gio::SimpleAction::new("focus-search", None);
+    {
+        let s = st.clone();
+        act_search.connect_activate(move |_, _| {
+            s.focus_current_search();
+        });
+    }
+    win.add_action(&act_search);
+    app.set_accels_for_action("win.focus-search", &["<Primary>f"]);
+
+    let act_save = gtk::gio::SimpleAction::new("save-current", None);
+    {
+        let s = st.clone();
+        act_save.connect_activate(move |_, _| {
+            s.trigger_save_current();
+        });
+    }
+    win.add_action(&act_save);
+    app.set_accels_for_action("win.save-current", &["<Primary>s"]);
+
+    let act_sidebar = gtk::gio::SimpleAction::new("toggle-sidebar", None);
+    {
+        let s = st.clone();
+        act_sidebar.connect_activate(move |_, _| {
+            let cur = s.split.shows_sidebar();
+            s.split.set_show_sidebar(!cur);
+        });
+    }
+    win.add_action(&act_sidebar);
+    app.set_accels_for_action("win.toggle-sidebar", &["<Primary>backslash", "F9"]);
+}
+
+// ---- Page Builders ----
+
+fn build_search_page() -> (gtk::Widget, SearchWidgets) {
+    let paned = make_master_detail(360);
+
+    let toolbar = make_box(true, 7, "mm-list-toolbar");
+    let entry = gtk::SearchEntry::new();
+    entry.set_placeholder_text(Some("キーワード・記憶 ID で検索…"));
+    entry.set_hexpand(true);
+    entry.add_css_class("mm-search-entry");
+    toolbar.append(&entry);
+
+    let filters = make_box(false, 6, "");
+    let source_dd = gtk::DropDown::from_strings(&[
+        "全ソース",
+        "共有ノート",
+        "Claude Code",
+        "Codex",
+        "OpenCode",
+        "Antigravity",
+    ]);
+    source_dd.set_hexpand(true);
+    source_dd.add_css_class("mm-filter-dd");
+    filters.append(&source_dd);
+
+    let kind_dd = gtk::DropDown::from_strings(&[
+        "全種別",
+        "共有ノート",
+        "記憶・手引き",
+        "会話の要約",
+        "会話記録",
+    ]);
+    kind_dd.set_hexpand(true);
+    kind_dd.add_css_class("mm-filter-dd");
+    filters.append(&kind_dd);
+    toolbar.append(&filters);
+
+    let (left_sc, listbox) = make_item_listbox();
+    paned.set_start_child(Some(&make_list_pane(310, &toolbar, &left_sc)));
+
+    let right = make_box(true, 0, "mm-detail-pane");
+    let dhead = make_box(true, 5, "mm-detail-header");
+    let dbar = make_box(false, 8, "");
+    let detail_title = make_label("項目を選択してください", "mm-detail-title", false, false, true);
+    detail_title.set_hexpand(true);
+    detail_title.set_valign(gtk::Align::Center);
+    dbar.append(&detail_title);
+
+    let open_shared_btn = gtk::Button::with_label("共有ノートで編集");
+    open_shared_btn.add_css_class("mm-primary");
+    open_shared_btn.set_visible(false);
+    dbar.append(&open_shared_btn);
+
+    let save_md_btn = gtk::Button::with_label("保存");
+    save_md_btn.set_tooltip_text(Some("Markdown を直接保存 (Ctrl+S)"));
+    save_md_btn.add_css_class("mm-primary");
+    save_md_btn.set_visible(false);
+    dbar.append(&save_md_btn);
+
+    let full_session_btn = gtk::Button::with_label("会話全文");
+    full_session_btn.set_tooltip_text(Some("会話の全メッセージ履歴を読み込む"));
+    full_session_btn.add_css_class("mm-action");
+    full_session_btn.set_visible(false);
+    dbar.append(&full_session_btn);
+
+    let correct_btn = gtk::Button::with_label("訂正ノート作成");
+    correct_btn.set_tooltip_text(Some("この記憶に対する訂正・補足ノートを作成"));
+    correct_btn.add_css_class("mm-action");
+    correct_btn.set_sensitive(false);
+    dbar.append(&correct_btn);
+    dhead.append(&dbar);
+
+    let detail_meta = make_label("", "mm-muted", true, true, false);
+    dhead.append(&detail_meta);
+    let detail_path = make_label("", "mm-muted mm-mono mm-row-id", true, true, false);
+    dhead.append(&detail_path);
+    right.append(&dhead);
+
+    let (tv_sc, detail_tv) = make_doc_editor(false, 240, true);
+    right.append(&tv_sc);
+    paned.set_end_child(Some(&right));
+
+    (
+        paned.upcast(),
+        SearchWidgets {
+            entry,
+            source_dd,
+            kind_dd,
+            listbox,
+            detail_title,
+            detail_meta,
+            detail_path,
+            detail_tv,
+            open_shared_btn,
+            save_md_btn,
+            full_session_btn,
+            correct_btn,
+            row_ids: RefCell::new(Vec::new()),
+            current_doc: RefCell::new(None),
+        },
+    )
+}
+
+fn build_shared_page() -> (gtk::Widget, SharedWidgets) {
+    let paned = make_master_detail(340);
+
+    let toolbar = make_box(true, 7, "mm-list-toolbar");
+    let srow = make_box(false, 6, "");
+    let filter_entry = gtk::SearchEntry::new();
+    filter_entry.set_placeholder_text(Some("共有ノートを絞り込み…"));
+    filter_entry.set_hexpand(true);
+    filter_entry.add_css_class("mm-search-entry");
+    srow.append(&filter_entry);
+    let new_btn = make_icon_compose_button("新しい共有ノートを作成");
+    srow.append(&new_btn);
+    toolbar.append(&srow);
+
+    let (sc, listbox) = make_item_listbox();
+    paned.set_start_child(Some(&make_list_pane(290, &toolbar, &sc)));
+
+    let right = make_box(true, 0, "mm-detail-pane");
+    let dhead = make_box(true, 5, "mm-detail-header");
+    let ab = make_box(false, 7, "");
+    let save_btn = gtk::Button::with_label("保存");
+    save_btn.set_tooltip_text(Some("保存（旧版は自動で history/ に退避されます） (Ctrl+S)"));
+    save_btn.add_css_class("mm-primary");
+    ab.append(&save_btn);
+
+    let raw_toggle = gtk::ToggleButton::with_label("Raw");
+    raw_toggle.set_tooltip_text(Some("Markdown 原文 (Frontmatter 含む) を直接編集"));
+    raw_toggle.add_css_class("mm-action");
+    ab.append(&raw_toggle);
+
+    let view_hist_btn = gtk::Button::with_label("履歴");
+    view_hist_btn.set_tooltip_text(Some("このノートの変更履歴を見る"));
+    view_hist_btn.add_css_class("mm-action");
+    view_hist_btn.set_sensitive(false);
+    ab.append(&view_hist_btn);
+
+    let sp = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    sp.set_hexpand(true);
+    ab.append(&sp);
+
+    let forget_btn = gtk::Button::with_label("ゴミ箱へ");
+    forget_btn.set_tooltip_text(Some("共有ノートをゴミ箱へ移動 (memory_forget)"));
+    forget_btn.add_css_class("mm-danger");
+    forget_btn.set_sensitive(false);
+    ab.append(&forget_btn);
+    dhead.append(&ab);
+
+    let meta_label = make_label("新規作成モード", "mm-muted mm-mono", true, true, false);
+    dhead.append(&meta_label);
+    right.append(&dhead);
+
+    let inspector = make_box(true, 0, "mm-inspector");
+    let form_grid = gtk::Grid::builder()
+        .column_spacing(10)
+        .row_spacing(7)
+        .build();
+    let name_entry = make_form_entry("例: fan-pump-min-duty（英数字・日本語・ハイフン可）");
+    let desc_entry = make_form_entry("1行の説明（300文字以内・必須）");
+    let type_dd = gtk::DropDown::from_strings(&NOTE_TYPES);
+    type_dd.set_selected(2);
+    type_dd.set_hexpand(true);
+    type_dd.add_css_class("mm-filter-dd");
+    let project_entry = make_form_entry("例: /etc/nixos");
+    let agent_entry = make_form_entry("例: user, claude, codex, opencode, antigravity");
+    agent_entry.set_text("user");
+    let corrects_entry = make_form_entry("訂正する記憶 ID（カンマ区切り、任意）");
+
+    form_grid.attach(&make_field_label("ノート名"), 0, 0, 1, 1);
+    form_grid.attach(&name_entry, 1, 0, 3, 1);
+    form_grid.attach(&make_field_label("説明"), 0, 1, 1, 1);
+    form_grid.attach(&desc_entry, 1, 1, 3, 1);
+    form_grid.attach(&make_field_label("種類"), 0, 2, 1, 1);
+    form_grid.attach(&type_dd, 1, 2, 1, 1);
+    form_grid.attach(&make_field_label("プロジェクト"), 2, 2, 1, 1);
+    form_grid.attach(&project_entry, 3, 2, 1, 1);
+    form_grid.attach(&make_field_label("作成/更新者"), 0, 3, 1, 1);
+    form_grid.attach(&agent_entry, 1, 3, 1, 1);
+    form_grid.attach(&make_field_label("訂正対象"), 2, 3, 1, 1);
+    form_grid.attach(&corrects_entry, 3, 3, 1, 1);
+    inspector.append(&form_grid);
+    right.append(&inspector);
+
+    let (body_sc, body_tv) = make_doc_editor(true, 240, true);
+    right.append(&body_sc);
+    paned.set_end_child(Some(&right));
+
+    (
+        paned.upcast(),
+        SharedWidgets {
+            filter_entry,
+            new_btn,
+            save_btn,
+            listbox,
+            raw_toggle,
+            inspector,
+            name_entry,
+            desc_entry,
+            type_dd,
+            project_entry,
+            agent_entry,
+            corrects_entry,
+            body_tv,
+            meta_label,
+            forget_btn,
+            view_hist_btn,
+            items: RefCell::new(Vec::new()),
+            selected_stem: RefCell::new(None),
+        },
+    )
+}
+
+fn build_history_page() -> (gtk::Widget, HistoryWidgets) {
+    let paned = make_master_detail(350);
+
+    let toolbar = make_box(true, 7, "mm-list-toolbar");
+    let filter_entry = gtk::SearchEntry::new();
+    filter_entry.set_placeholder_text(Some("ノート名や説明で履歴を絞り込み…"));
+    filter_entry.set_hexpand(true);
+    filter_entry.add_css_class("mm-search-entry");
+    toolbar.append(&filter_entry);
+
+    let (sc, listbox) = make_item_listbox();
+    paned.set_start_child(Some(&make_list_pane(290, &toolbar, &sc)));
+
+    let right = make_box(true, 0, "mm-detail-pane");
+    let dhead = make_box(true, 5, "mm-detail-header");
+    let bar = make_box(false, 8, "");
+    let detail_title =
+        make_label("履歴ファイルを選択してください", "mm-detail-title", false, false, true);
+    detail_title.set_hexpand(true);
+    detail_title.set_valign(gtk::Align::Center);
+    bar.append(&detail_title);
+
+    let diff_toggle = gtk::ToggleButton::with_label("差分");
+    diff_toggle.set_tooltip_text(Some("現在の共有ノートとの差分 (Diff) を表示"));
+    diff_toggle.add_css_class("mm-action");
+    bar.append(&diff_toggle);
+
+    let restore_btn = gtk::Button::with_label("復元");
+    restore_btn.set_tooltip_text(Some("この版を現在の共有ノートへ復元"));
+    restore_btn.add_css_class("mm-primary");
+    restore_btn.set_sensitive(false);
+    bar.append(&restore_btn);
+
+    let delete_btn = gtk::Button::with_label("削除");
+    delete_btn.set_tooltip_text(Some("この履歴ファイルを削除"));
+    delete_btn.add_css_class("mm-danger");
+    delete_btn.set_sensitive(false);
+    bar.append(&delete_btn);
+    dhead.append(&bar);
+
+    let detail_meta = make_label("", "mm-muted mm-mono", true, true, false);
+    dhead.append(&detail_meta);
+    right.append(&dhead);
+
+    let (tv_sc, tv) = make_doc_editor(false, 240, true);
+    right.append(&tv_sc);
+    paned.set_end_child(Some(&right));
+
+    (
+        paned.upcast(),
+        HistoryWidgets {
+            filter_entry,
+            listbox,
+            detail_title,
+            detail_meta,
+            diff_toggle,
+            restore_btn,
+            delete_btn,
+            tv,
+            items: RefCell::new(Vec::new()),
+            selected: RefCell::new(None),
+        },
+    )
+}
+
+fn build_trash_page() -> (gtk::Widget, TrashWidgets) {
+    let paned = make_master_detail(350);
+
+    let toolbar = make_box(true, 7, "mm-list-toolbar");
+    let filter_entry = gtk::SearchEntry::new();
+    filter_entry.set_placeholder_text(Some("ゴミ箱のノートを検索…"));
+    filter_entry.set_hexpand(true);
+    filter_entry.add_css_class("mm-search-entry");
+    toolbar.append(&filter_entry);
+
+    let (sc, listbox) = make_item_listbox();
+    paned.set_start_child(Some(&make_list_pane(290, &toolbar, &sc)));
+
+    let right = make_box(true, 0, "mm-detail-pane");
+    let dhead = make_box(true, 5, "mm-detail-header");
+    let bar = make_box(false, 8, "");
+    let detail_title = make_label("ファイルを選択してください", "mm-detail-title", false, false, true);
+    detail_title.set_hexpand(true);
+    detail_title.set_valign(gtk::Align::Center);
+    bar.append(&detail_title);
+
+    let restore_btn = gtk::Button::with_label("復元");
+    restore_btn.set_tooltip_text(Some("元の共有ノートへ復元"));
+    restore_btn.add_css_class("mm-primary");
+    restore_btn.set_sensitive(false);
+    bar.append(&restore_btn);
+
+    let delete_btn = gtk::Button::with_label("完全に削除");
+    delete_btn.add_css_class("mm-danger");
+    delete_btn.set_sensitive(false);
+    bar.append(&delete_btn);
+    dhead.append(&bar);
+
+    let detail_meta = make_label("", "mm-muted", true, true, false);
+    dhead.append(&detail_meta);
+    right.append(&dhead);
+
+    let (tv_sc, tv) = make_doc_editor(false, 240, true);
+    right.append(&tv_sc);
+    paned.set_end_child(Some(&right));
+
+    (
+        paned.upcast(),
+        TrashWidgets {
+            filter_entry,
+            listbox,
+            detail_title,
+            detail_meta,
+            restore_btn,
+            delete_btn,
+            tv,
+            items: RefCell::new(Vec::new()),
+            selected: RefCell::new(None),
+        },
+    )
+}
+
+fn build_claude_page() -> (gtk::Widget, ClaudeWidgets) {
+    let paned = make_master_detail(350);
+
+    let toolbar = make_box(true, 7, "mm-list-toolbar");
+    let srow = make_box(false, 6, "");
+    let search_entry = gtk::SearchEntry::new();
+    search_entry.set_placeholder_text(Some("Claude 記憶ファイルを検索…"));
+    search_entry.set_hexpand(true);
+    search_entry.add_css_class("mm-search-entry");
+    srow.append(&search_entry);
+    let new_btn = make_icon_compose_button("新規 Claude Code 記憶を作成");
+    srow.append(&new_btn);
+    toolbar.append(&srow);
+
+    let project_dd = gtk::DropDown::from_strings(&["すべてのプロジェクト"]);
+    project_dd.set_hexpand(true);
+    project_dd.add_css_class("mm-filter-dd");
+    toolbar.append(&project_dd);
+
+    let (sc, listbox) = make_item_listbox();
+    paned.set_start_child(Some(&make_list_pane(290, &toolbar, &sc)));
+
+    let right = make_box(true, 0, "mm-detail-pane");
+    let dhead = make_box(true, 5, "mm-detail-header");
+    let dbar = make_box(false, 8, "");
+    let detail_title = make_label("ファイルを選択してください", "mm-detail-title", false, false, true);
+    detail_title.set_hexpand(true);
+    detail_title.set_valign(gtk::Align::Center);
+    dbar.append(&detail_title);
+
+    let save_btn = gtk::Button::with_label("保存");
+    save_btn.set_tooltip_text(Some("Markdown を直接保存（編集前は自動バックアップ） (Ctrl+S)"));
+    save_btn.add_css_class("mm-primary");
+    save_btn.set_sensitive(false);
+    dbar.append(&save_btn);
+
+    let copy_btn = gtk::Button::with_label("共有ノートへ");
+    copy_btn.set_tooltip_text(Some("この内容を共有ノートへ複製/訂正"));
+    copy_btn.add_css_class("mm-action");
+    copy_btn.set_sensitive(false);
+    dbar.append(&copy_btn);
+
+    let delete_btn = gtk::Button::with_label("削除");
+    delete_btn.set_tooltip_text(Some("削除（backups/ へ退避）"));
+    delete_btn.add_css_class("mm-danger");
+    delete_btn.set_sensitive(false);
+    dbar.append(&delete_btn);
+    dhead.append(&dbar);
+
+    let detail_path = make_label("", "mm-muted mm-mono mm-row-id", true, true, false);
+    dhead.append(&detail_path);
+    right.append(&dhead);
+
+    let (tv_sc, tv) = make_doc_editor(true, 240, true);
+    right.append(&tv_sc);
+    paned.set_end_child(Some(&right));
+
+    (
+        paned.upcast(),
+        ClaudeWidgets {
+            project_dd,
+            search_entry,
+            new_btn,
+            listbox,
+            detail_title,
+            detail_path,
+            save_btn,
+            copy_btn,
+            delete_btn,
+            tv,
+            items: RefCell::new(Vec::new()),
+            selected: RefCell::new(None),
+            project_slugs: RefCell::new(Vec::new()),
+            reloading_dd: Cell::new(false),
+        },
+    )
+}
+
+fn build_codex_page() -> (gtk::Widget, CodexWidgets) {
+    let paned = make_master_detail(360);
+
+    let toolbar = make_box(true, 7, "mm-list-toolbar");
+    let srow = make_box(false, 6, "");
+    let search_entry = gtk::SearchEntry::new();
+    search_entry.set_placeholder_text(Some("Codex の記憶を検索…"));
+    search_entry.set_hexpand(true);
+    search_entry.add_css_class("mm-search-entry");
+    srow.append(&search_entry);
+    let new_btn = make_icon_compose_button("新規 Codex 指示メモを作成");
+    srow.append(&new_btn);
+    toolbar.append(&srow);
+
+    let mode_dd = gtk::DropDown::from_strings(&[
+        "すべて (Markdown)",
+        "要約・手引き",
+        "指示メモ・スキル",
+        "会話要約 (rollout)",
+        "会話スレッド (SQLite)",
+    ]);
+    mode_dd.set_hexpand(true);
+    mode_dd.add_css_class("mm-filter-dd");
+    toolbar.append(&mode_dd);
+
+    let (sc, listbox) = make_item_listbox();
+    paned.set_start_child(Some(&make_list_pane(290, &toolbar, &sc)));
+
+    let right = make_box(true, 0, "mm-detail-pane");
+    let dhead = make_box(true, 5, "mm-detail-header");
+    let bar = make_box(false, 8, "");
+    let detail_title = make_label("項目を選択してください", "mm-detail-title", false, false, true);
+    detail_title.set_hexpand(true);
+    detail_title.set_valign(gtk::Align::Center);
+    bar.append(&detail_title);
+
+    let save_btn = gtk::Button::with_label("保存");
+    save_btn.set_tooltip_text(Some("Markdown を直接保存 (Ctrl+S)"));
+    save_btn.add_css_class("mm-primary");
+    bar.append(&save_btn);
+
+    let copy_btn = gtk::Button::with_label("共有ノートへ");
+    copy_btn.set_tooltip_text(Some("この内容を共有ノートへ複製/訂正"));
+    copy_btn.add_css_class("mm-action");
+    bar.append(&copy_btn);
+    dhead.append(&bar);
+
+    let detail_path = make_label("", "mm-muted mm-mono mm-row-id", true, true, false);
+    dhead.append(&detail_path);
+    right.append(&dhead);
+
+    let (tv_sc, tv) = make_doc_editor(true, 240, true);
+    right.append(&tv_sc);
+    paned.set_end_child(Some(&right));
+
+    (
+        paned.upcast(),
+        CodexWidgets {
+            mode_dd,
+            search_entry,
+            new_btn,
+            listbox,
+            detail_title,
+            detail_path,
+            save_btn,
+            copy_btn,
+            tv,
+            rows: RefCell::new(Vec::new()),
+            selected: RefCell::new(None),
+        },
+    )
+}
+
+fn build_opencode_page() -> (gtk::Widget, OpenCodeWidgets) {
+    let paned = make_master_detail(350);
+
+    let toolbar = make_box(true, 7, "mm-list-toolbar");
+    let search_entry = gtk::SearchEntry::new();
+    search_entry.set_placeholder_text(Some("OpenCode の会話を検索…"));
+    search_entry.set_hexpand(true);
+    search_entry.add_css_class("mm-search-entry");
+    toolbar.append(&search_entry);
+
+    let (sc, listbox) = make_item_listbox();
+    paned.set_start_child(Some(&make_list_pane(290, &toolbar, &sc)));
+
+    let right = make_box(true, 0, "mm-detail-pane");
+    let dhead = make_box(true, 5, "mm-detail-header");
+    let bar = make_box(false, 8, "");
+    let detail_title = make_label("会話を選択してください", "mm-detail-title", false, false, true);
+    detail_title.set_hexpand(true);
+    detail_title.set_valign(gtk::Align::Center);
+    bar.append(&detail_title);
+
+    let full_toggle = gtk::ToggleButton::with_label("全ステップ履歴");
+    full_toggle.add_css_class("mm-action");
+    bar.append(&full_toggle);
+
+    let copy_btn = gtk::Button::with_label("共有ノート作成");
+    copy_btn.set_tooltip_text(Some("この内容から共有ノートを作成"));
+    copy_btn.add_css_class("mm-primary");
+    copy_btn.set_sensitive(false);
+    bar.append(&copy_btn);
+    dhead.append(&bar);
+
+    let detail_meta = make_label("", "mm-muted mm-mono", true, true, false);
+    dhead.append(&detail_meta);
+    right.append(&dhead);
+
+    let (tv_sc, tv) = make_doc_editor(false, 240, true);
+    right.append(&tv_sc);
+    paned.set_end_child(Some(&right));
+
+    (
+        paned.upcast(),
+        OpenCodeWidgets {
+            search_entry,
+            listbox,
+            detail_title,
+            detail_meta,
+            full_toggle,
+            copy_btn,
+            tv,
+            hits: RefCell::new(Vec::new()),
+            selected: RefCell::new(None),
+        },
+    )
+}
+
+fn build_antigravity_page() -> (gtk::Widget, AgyWidgets) {
+    let paned = make_master_detail(360);
+
+    let toolbar = make_box(true, 7, "mm-list-toolbar");
+    let search_entry = gtk::SearchEntry::new();
+    search_entry.set_placeholder_text(Some("Antigravity の記憶を検索…"));
+    search_entry.set_hexpand(true);
+    search_entry.add_css_class("mm-search-entry");
+    toolbar.append(&search_entry);
+
+    let mode_dd = gtk::DropDown::from_strings(&[
+        "すべて",
+        "会話記録",
+        "成果物 (brain)",
+        "知識 (knowledge)",
+    ]);
+    mode_dd.set_hexpand(true);
+    mode_dd.add_css_class("mm-filter-dd");
+    toolbar.append(&mode_dd);
+
+    let (sc, listbox) = make_item_listbox();
+    paned.set_start_child(Some(&make_list_pane(290, &toolbar, &sc)));
+
+    let right = make_box(true, 0, "mm-detail-pane");
+    let dhead = make_box(true, 5, "mm-detail-header");
+    let bar = make_box(false, 8, "");
+    let detail_title = make_label("項目を選択してください", "mm-detail-title", false, false, true);
+    detail_title.set_hexpand(true);
+    detail_title.set_valign(gtk::Align::Center);
+    bar.append(&detail_title);
+
+    let save_btn = gtk::Button::with_label("保存");
+    save_btn.set_tooltip_text(Some("Markdown を直接保存 (Ctrl+S)"));
+    save_btn.add_css_class("mm-primary");
+    save_btn.set_visible(false);
+    bar.append(&save_btn);
+
+    let full_toggle = gtk::ToggleButton::with_label("transcript 全文");
+    full_toggle.add_css_class("mm-action");
+    full_toggle.set_visible(false);
+    bar.append(&full_toggle);
+
+    let copy_btn = gtk::Button::with_label("共有ノートへ");
+    copy_btn.set_tooltip_text(Some("共有ノートを作成/訂正"));
+    copy_btn.add_css_class("mm-action");
+    bar.append(&copy_btn);
+    dhead.append(&bar);
+
+    let detail_meta = make_label("", "mm-muted mm-mono", true, true, false);
+    dhead.append(&detail_meta);
+    right.append(&dhead);
+
+    let (tv_sc, tv) = make_doc_editor(false, 240, true);
+    right.append(&tv_sc);
+    paned.set_end_child(Some(&right));
+
+    (
+        paned.upcast(),
+        AgyWidgets {
+            mode_dd,
+            search_entry,
+            listbox,
+            detail_title,
+            detail_meta,
+            save_btn,
+            full_toggle,
+            copy_btn,
+            tv,
+            rows: RefCell::new(Vec::new()),
+            selected: RefCell::new(None),
+        },
+    )
+}
+
+fn build_config_page(store: &MemoryStore) -> (gtk::Widget, ConfigWidgets) {
+    let sc = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .build();
+    sc.add_css_class("mm-settings-scroll");
+
+    let clamp = adw::Clamp::builder()
+        .maximum_size(920)
+        .tightening_threshold(620)
+        .build();
+    let page = make_box(true, 20, "mm-settings-page");
+    clamp.set_child(Some(&page));
+    sc.set_child(Some(&clamp));
+
+    // Section 1: 共有対象のツール
+    let sec1 = make_box(true, 8, "");
+    let sec1_hdr = make_settings_section_header("共有対象のツール");
+    let reset_btn = gtk::Button::with_label("すべて共有に戻す");
+    reset_btn.add_css_class("mm-action");
+    sec1_hdr.append(&reset_btn);
+    let save_btn = gtk::Button::with_label("保存して索引を更新");
+    save_btn.add_css_class("mm-primary");
+    sec1_hdr.append(&save_btn);
+    sec1.append(&sec1_hdr);
+
+    let grp = make_box(true, 0, "mm-settings-group");
+    let mut source_switches = Vec::new();
+    for src in SOURCE_ORDER {
+        let row = make_box(false, 10, "mm-settings-row");
+        let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        dot.add_css_class("mm-dot");
+        dot.add_css_class(src);
+        dot.set_valign(gtk::Align::Center);
+        row.append(&dot);
+
+        let left = make_box(true, 1, "");
+        left.set_hexpand(true);
+        left.set_valign(gtk::Align::Center);
+        left.append(&make_label(
+            source_label(src),
+            "mm-settings-row-title",
+            false,
+            false,
+            false,
+        ));
+        left.append(&make_label(src, "mm-muted mm-mono", false, false, false));
+        row.append(&left);
+
+        let sw = gtk::Switch::builder()
+            .active(true)
+            .valign(gtk::Align::Center)
+            .build();
+        row.append(&sw);
+        grp.append(&row);
+        source_switches.push((src, sw));
+    }
+    sec1.append(&grp);
+
+    let status_label = make_label("", "mm-settings-caption mm-mono", true, true, false);
+    sec1.append(&status_label);
+    sec1.append(&make_label(
+        "オフにしたツールの記憶は索引 (index.sqlite) から除外され、他のエージェントの検索対象から外れます。",
+        "mm-settings-caption",
+        true,
+        false,
+        false,
+    ));
+    page.append(&sec1);
+
+    // Section 2: 除外するプロジェクト
+    let sec2 = make_box(true, 8, "");
+    sec2.append(&make_settings_section_header(
+        "除外するプロジェクト（絶対パス・1行に1つ）",
+    ));
+    let (proj_sc, projects_tv) = make_doc_editor(true, 96, false);
+    sec2.append(&proj_sc);
+    page.append(&sec2);
+
+    // Section 3: バックアップ
+    let sec3 = make_box(true, 8, "");
+    sec3.set_vexpand(true);
+    sec3.append(&make_settings_section_header("バックアップ (backups/)"));
+    sec3.append(&make_label(
+        &format!(
+            "所在地: {}（install が書き換えた各ツールの設定や Markdown 編集前の写し）",
+            store.paths.backups().display()
+        ),
+        "mm-settings-caption mm-mono",
+        true,
+        true,
+        false,
+    ));
+
+    let split_card = make_box(true, 0, "mm-backup-split-card");
+    let paned = make_master_detail(340);
+    paned.set_size_request(-1, 340);
+
+    let (b_left, backup_listbox) = make_item_listbox();
+    let b_left_pane = make_box(true, 0, "mm-list-pane");
+    b_left_pane.set_size_request(260, -1);
+    b_left_pane.append(&b_left);
+    paned.set_start_child(Some(&b_left_pane));
+
+    let b_right = make_box(true, 0, "mm-detail-pane");
+    let b_head = make_box(true, 5, "mm-detail-header");
+    let b_bar = make_box(false, 8, "");
+    let backup_title =
+        make_label("バックアップを選択してください", "mm-detail-title", false, false, true);
+    backup_title.set_hexpand(true);
+    backup_title.set_valign(gtk::Align::Center);
+    b_bar.append(&backup_title);
+
+    let backup_diff_toggle = gtk::ToggleButton::with_label("差分");
+    backup_diff_toggle.set_tooltip_text(Some("現在のファイルとの差分 (Diff) を表示"));
+    backup_diff_toggle.add_css_class("mm-action");
+    b_bar.append(&backup_diff_toggle);
+
+    let backup_restore_btn = gtk::Button::with_label("復元");
+    backup_restore_btn.set_tooltip_text(Some("このバックアップを元の場所へ復元"));
+    backup_restore_btn.add_css_class("mm-primary");
+    backup_restore_btn.set_sensitive(false);
+    b_bar.append(&backup_restore_btn);
+    b_head.append(&b_bar);
+
+    let backup_meta = make_label("", "mm-muted mm-mono", true, true, false);
+    b_head.append(&backup_meta);
+    b_right.append(&b_head);
+
+    let (b_tv_sc, backup_tv) = make_doc_editor(false, 220, true);
+    b_right.append(&b_tv_sc);
+    paned.set_end_child(Some(&b_right));
+    split_card.append(&paned);
+    sec3.append(&split_card);
+    page.append(&sec3);
+
+    (
+        sc.upcast(),
+        ConfigWidgets {
+            status_label,
+            save_btn,
+            reset_btn,
+            source_switches,
+            projects_tv,
+            backup_listbox,
+            backup_title,
+            backup_meta,
+            backup_diff_toggle,
+            backup_restore_btn,
+            backup_tv,
+            backups: RefCell::new(Vec::new()),
+            selected_backup: RefCell::new(None),
+        },
+    )
+}
+
+fn build_index_page(store: &MemoryStore) -> (gtk::Widget, IndexWidgets) {
+    let sc = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .build();
+    sc.add_css_class("mm-settings-scroll");
+
+    let clamp = adw::Clamp::builder()
+        .maximum_size(920)
+        .tightening_threshold(620)
+        .build();
+    let page = make_box(true, 20, "mm-settings-page");
+    clamp.set_child(Some(&page));
+    sc.set_child(Some(&clamp));
+
+    // Section 1: 検索索引
+    let sec1 = make_box(true, 8, "");
+    let sec1_hdr = make_settings_section_header("検索索引 (SQLite FTS5)");
+    let btn_refresh = gtk::Button::with_label("差分更新");
+    btn_refresh.add_css_class("mm-action");
+    sec1_hdr.append(&btn_refresh);
+    let btn_force = gtk::Button::with_label("強制再構築");
+    btn_force.add_css_class("mm-primary");
+    sec1_hdr.append(&btn_force);
+    let btn_recreate = gtk::Button::with_label("再生成");
+    btn_recreate.set_tooltip_text(Some("index.sqlite を削除してゼロから再生成"));
+    btn_recreate.add_css_class("mm-danger");
+    sec1_hdr.append(&btn_recreate);
+    sec1.append(&sec1_hdr);
+
+    let tiles = make_box(false, 10, "");
+    tiles.set_homogeneous(true);
+    let (t1, metric_total, metric_size) = make_metric_tile("総記憶数");
+    let (t2, metric_notes, metric_hist_trash) = make_metric_tile("共有ノート");
+    let (t3, metric_recall, metric_recall_sub) = make_metric_tile("自動想起");
+    let (t4, metric_updated, _) = make_metric_tile("最終更新");
+    tiles.append(&t1);
+    tiles.append(&t2);
+    tiles.append(&t3);
+    tiles.append(&t4);
+    sec1.append(&tiles);
+
+    sec1.append(&make_label(
+        &format!("所在地: {}", store.paths.index_db().display()),
+        "mm-settings-caption mm-mono",
+        true,
+        true,
+        false,
+    ));
+    page.append(&sec1);
+
+    // Section 2: 各ツールの接続状態
+    let sec2 = make_box(true, 8, "");
+    let sec2_hdr = make_settings_section_header("各ツールの接続状態 (doctor / install)");
+    let nohooks_btn = gtk::Button::with_label("フックなしで接続");
+    nohooks_btn.add_css_class("mm-action");
+    sec2_hdr.append(&nohooks_btn);
+    let hooks_btn = gtk::Button::with_label("フック付きで更新");
+    hooks_btn.add_css_class("mm-primary");
+    sec2_hdr.append(&hooks_btn);
+    sec2.append(&sec2_hdr);
+
+    let doc_grp = make_box(true, 0, "mm-settings-group");
+    let doctor_box = make_box(true, 0, "");
+    doc_grp.append(&doctor_box);
+    sec2.append(&doc_grp);
+    page.append(&sec2);
+
+    // Section 3: 自動想起ログ
+    let sec3 = make_box(true, 8, "");
+    let sec3_hdr = make_settings_section_header("自動想起ログ (recall.log)");
+    let recall_only_injected = gtk::CheckButton::with_label("注入ありのみ");
+    sec3_hdr.append(&recall_only_injected);
+    let clear_rec_btn = gtk::Button::with_label("クリア");
+    clear_rec_btn.set_tooltip_text(Some("recall.log をクリア"));
+    clear_rec_btn.add_css_class("mm-danger");
+    sec3_hdr.append(&clear_rec_btn);
+    sec3.append(&sec3_hdr);
+
+    let rec_grp = make_box(true, 0, "mm-settings-group");
+    let recall_listbox = gtk::ListBox::new();
+    recall_listbox.set_selection_mode(gtk::SelectionMode::None);
+    recall_listbox.add_css_class("mm-recall-list");
+    rec_grp.append(&recall_listbox);
+    sec3.append(&rec_grp);
+
+    sec3.append(&make_label(
+        &format!(
+            "所在地: {}（時刻・エージェント・注入した記憶 ID と一致度）",
+            store.paths.state().join("recall.log").display()
+        ),
+        "mm-settings-caption mm-mono",
+        true,
+        true,
+        false,
+    ));
+    page.append(&sec3);
+
+    (
+        sc.upcast(),
+        IndexWidgets {
+            metric_total,
+            metric_size,
+            metric_notes,
+            metric_hist_trash,
+            metric_recall,
+            metric_recall_sub,
+            metric_updated,
+            btn_refresh,
+            btn_force,
+            btn_recreate,
+            hooks_btn,
+            nohooks_btn,
+            clear_rec_btn,
+            doctor_box,
+            recall_only_injected,
+            recall_listbox,
+        },
+    )
+}
+
+// ---- Signal Wiring ----
+
+fn connect_all_signals(st: &Rc<AppState>, new_note_btn: &gtk::Button, refresh_btn: &gtk::Button) {
+    // Sidebar navigation
+    {
+        let s = st.clone();
+        st.sidebar_list.connect_row_selected(move |_, row| {
+            if s.syncing_nav.get() {
+                return;
+            }
+            let Some(r) = row else { return };
+            let idx = r.index();
+            if idx < 0 {
+                return;
+            }
+            if let Some(&pid) = s.nav_row_order.get(idx as usize) {
+                s.activate_page(pid);
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.sidebar_status_btn.connect_clicked(move |_| {
+            s.switch_to_page("index");
+        });
+    }
+
+    // Header actions
+    {
+        let s = st.clone();
+        new_note_btn.connect_clicked(move |_| {
+            s.open_new_shared_note("", "/etc/nixos", "", "", "");
+        });
+    }
+    {
+        let s = st.clone();
+        refresh_btn.connect_clicked(move |_| {
+            match s.store.refresh_index(false) {
+                Ok((_, total)) => s.toast(&format!("索引を更新しました（全 {total} 件）")),
+                Err(e) => s.toast(&format!("更新エラー: {e}")),
+            }
+            let cur = s
+                .stack
+                .visible_child_name()
+                .map(|g| g.to_string())
+                .unwrap_or_else(|| "search".into());
+            s.activate_page(&cur);
+        });
+    }
+
+    // Search page signals
+    {
+        let s = st.clone();
+        st.search
+            .entry
+            .connect_search_changed(move |_| s.load_search_results(false));
+    }
+    {
+        let s = st.clone();
+        st.search
+            .source_dd
+            .connect_selected_notify(move |_| s.load_search_results(false));
+    }
+    {
+        let s = st.clone();
+        st.search
+            .kind_dd
+            .connect_selected_notify(move |_| s.load_search_results(false));
+    }
+    {
+        let s = st.clone();
+        st.search
+            .listbox
+            .connect_row_selected(move |_, row| s.on_search_row_selected(row));
+    }
+    {
+        let s = st.clone();
+        st.search.save_md_btn.connect_clicked(move |_| {
+            let doc = s.search.current_doc.borrow().clone();
+            let Some(d) = doc else { return };
+            let text = get_textview_text(&s.search.detail_tv);
+            match s.store.save_markdown_file(Path::new(&d.path), &text) {
+                Ok(p) => {
+                    let fname = p.file_name().and_then(|x| x.to_str()).unwrap_or("");
+                    s.toast(&format!("保存しました: {fname}"));
+                    s.load_search_results(false);
+                }
+                Err(e) => s.show_error("保存エラー", &e.to_string()),
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.search.open_shared_btn.connect_clicked(move |_| {
+            let doc = s.search.current_doc.borrow().clone();
+            let Some(d) = doc else { return };
+            let stem = d.id.strip_prefix("shared:").unwrap_or(&d.id);
+            s.switch_to_page("shared");
+            s.select_shared_note_by_stem(stem);
+        });
+    }
+    {
+        let s = st.clone();
+        st.search.full_session_btn.connect_clicked(move |_| {
+            let doc = s.search.current_doc.borrow().clone();
+            let Some(d) = doc else { return };
+            let full = s.store.get_full_session_transcript(&d.id);
+            set_textview_text(&s.search.detail_tv, &full);
+            s.toast("会話の全メッセージ履歴を読み込みました");
+        });
+    }
+    {
+        let s = st.clone();
+        st.search.correct_btn.connect_clicked(move |_| {
+            let doc = s.search.current_doc.borrow().clone();
+            let Some(d) = doc else { return };
+            let last_seg = d.id.rsplit('/').next().unwrap_or(&d.id);
+            let short_seg: String = last_seg.chars().take(30).collect();
+            let proj = if d.project.is_empty() {
+                "/etc/nixos"
+            } else {
+                &d.project
+            };
+            let title = if d.title.is_empty() { &d.id } else { &d.title };
+            s.open_new_shared_note(
+                &d.id,
+                proj,
+                &format!("note-on-{short_seg}"),
+                &format!("{title} に関する補足・訂正"),
+                &format!("対象記憶: `{}` ({})\n\n## 訂正・補足内容\n\n", d.id, d.title),
+            );
+        });
+    }
+
+    // Shared page signals
+    {
+        let s = st.clone();
+        st.shared
+            .new_btn
+            .connect_clicked(move |_| s.reset_shared_editor("", "/etc/nixos", "", "", ""));
+    }
+    {
+        let s = st.clone();
+        st.shared.save_btn.connect_clicked(move |_| {
+            let text = get_textview_text(&s.shared.body_tv);
+            let orig = s.shared.selected_stem.borrow().clone();
+            let res = if s.shared.raw_toggle.is_active() {
+                let fb = s.shared.name_entry.text();
+                s.store
+                    .save_shared_note_raw(&text, fb.as_str(), orig.as_deref())
+            } else {
+                let tidx = s.shared.type_dd.selected() as usize;
+                let ntype = NOTE_TYPES.get(tidx).copied().unwrap_or("project");
+                let corrects: Vec<String> = s
+                    .shared
+                    .corrects_entry
+                    .text()
+                    .split(',')
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty())
+                    .collect();
+                let ag_raw = s.shared.agent_entry.text();
+                let ag = if ag_raw.trim().is_empty() {
+                    "user"
+                } else {
+                    ag_raw.as_str()
+                };
+                s.store.save_shared_note(
+                    s.shared.name_entry.text().as_str(),
+                    s.shared.desc_entry.text().as_str(),
+                    &text,
+                    ntype,
+                    s.shared.project_entry.text().as_str(),
+                    ag,
+                    &corrects,
+                    orig.as_deref(),
+                )
+            };
+            match res {
+                Ok(saved) => {
+                    *s.shared.selected_stem.borrow_mut() = Some(saved.name.clone());
+                    s.load_shared_notes();
+                    s.select_shared_note_by_stem(&saved.name);
+                    let word = if saved.created {
+                        "新規作成"
+                    } else {
+                        "上書き保存（旧版を history/ に退避）"
+                    };
+                    s.toast(&format!("共有ノートを{word}しました: {}", saved.id));
+                }
+                Err(e) => s.show_error("共有ノートの保存エラー", &e.to_string()),
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.shared
+            .filter_entry
+            .connect_search_changed(move |_| s.load_shared_notes());
+    }
+    {
+        let s = st.clone();
+        st.shared
+            .listbox
+            .connect_row_selected(move |_, row| s.on_shared_row_selected(row));
+    }
+    {
+        let s = st.clone();
+        st.shared.raw_toggle.connect_toggled(move |btn| {
+            let is_raw = btn.is_active();
+            s.shared.inspector.set_visible(!is_raw);
+            let stem_opt = s.shared.selected_stem.borrow().clone();
+            if let Some(stem) = stem_opt {
+                if let Some(it) = s.shared.items.borrow().iter().find(|x| x.stem == stem) {
+                    set_textview_text(
+                        &s.shared.body_tv,
+                        if is_raw { &it.raw_text } else { &it.body },
+                    );
+                }
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.shared.view_hist_btn.connect_clicked(move |_| {
+            let stem = s.shared.selected_stem.borrow().clone().unwrap_or_default();
+            s.switch_to_page("history");
+            s.history.filter_entry.set_text(&stem);
+        });
+    }
+    {
+        let s = st.clone();
+        st.shared.forget_btn.connect_clicked(move |_| {
+            let Some(stem) = s.shared.selected_stem.borrow().clone() else {
+                return;
+            };
+            let dlg = adw::AlertDialog::new(
+                Some(&format!("共有ノート「{stem}」をゴミ箱へ移動しますか？")),
+                Some("取り消したノートは ~/.local/share/agent-memory/trash/ に移動し、いつでも復元できます。"),
+            );
+            let reason_entry = gtk::Entry::new();
+            reason_entry.set_placeholder_text(Some("取り消しの理由（必須）"));
+            reason_entry.set_text("内容の整理・不要になったため");
+            dlg.set_extra_child(Some(&reason_entry));
+            dlg.add_response("cancel", "キャンセル");
+            dlg.add_response("forget", "ゴミ箱へ移動");
+            dlg.set_response_appearance("forget", adw::ResponseAppearance::Destructive);
+            let s2 = s.clone();
+            let stem2 = stem.clone();
+            dlg.connect_response(None, move |_, resp| {
+                if resp == "forget" {
+                    let r = reason_entry.text();
+                    let reason = if r.trim().is_empty() {
+                        "不要になったため"
+                    } else {
+                        r.trim()
+                    };
+                    match s2.store.forget_shared_note(&stem2, reason, "user") {
+                        Ok(_) => {
+                            s2.toast(&format!("ゴミ箱へ移動しました: shared:{stem2}"));
+                            s2.reset_shared_editor("", "/etc/nixos", "", "", "");
+                            s2.load_shared_notes();
+                        }
+                        Err(e) => s2.show_error("ゴミ箱移動エラー", &e.to_string()),
+                    }
+                }
+            });
+            dlg.present(Some(&s.window));
+        });
+    }
+
+    // History signals
+    {
+        let s = st.clone();
+        st.history
+            .filter_entry
+            .connect_search_changed(move |_| s.load_history_list());
+    }
+    {
+        let s = st.clone();
+        st.history
+            .diff_toggle
+            .connect_toggled(move |_| s.refresh_history_detail());
+    }
+    {
+        let s = st.clone();
+        st.history.listbox.connect_row_selected(move |_, row| {
+            let Some(r) = row else { return };
+            let idx = r.index();
+            if idx < 0 {
+                return;
+            }
+            let item = s.history.items.borrow().get(idx as usize).cloned();
+            if let Some(it) = item {
+                s.history
+                    .detail_title
+                    .set_text(&format!("{} ({})", it.name, it.filename));
+                s.history.detail_meta.set_text(&format!(
+                    "保存日時: {}  ·  編集者: {}  ·  {}  ·  現在版: {}",
+                    format_timestamp(it.timestamp),
+                    it.agent,
+                    format_bytes(it.size),
+                    if it.has_current { "あり" } else { "なし" }
+                ));
+                s.history.restore_btn.set_sensitive(true);
+                s.history.delete_btn.set_sensitive(true);
+                *s.history.selected.borrow_mut() = Some(it);
+                s.refresh_history_detail();
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.history.restore_btn.connect_clicked(move |_| {
+            let Some(it) = s.history.selected.borrow().clone() else {
+                return;
+            };
+            match s.store.restore_from_history(Path::new(&it.path)) {
+                Ok(res) => {
+                    s.toast(&format!("履歴から復元しました: {}", res.id));
+                    s.load_history_list();
+                }
+                Err(e) => s.show_error("復元エラー", &e.to_string()),
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.history.delete_btn.connect_clicked(move |_| {
+            let Some(it) = s.history.selected.borrow().clone() else {
+                return;
+            };
+            match s.store.delete_history_file(Path::new(&it.path)) {
+                Ok(()) => {
+                    s.toast(&format!("履歴を削除しました: {}", it.filename));
+                    s.load_history_list();
+                }
+                Err(e) => s.show_error("削除エラー", &e.to_string()),
+            }
+        });
+    }
+
+    // Trash signals
+    {
+        let s = st.clone();
+        st.trash
+            .filter_entry
+            .connect_search_changed(move |_| s.load_trash_list());
+    }
+    {
+        let s = st.clone();
+        st.trash.listbox.connect_row_selected(move |_, row| {
+            let Some(r) = row else { return };
+            let idx = r.index();
+            if idx < 0 {
+                return;
+            }
+            let item = s.trash.items.borrow().get(idx as usize).cloned();
+            if let Some(it) = item {
+                s.trash
+                    .detail_title
+                    .set_text(&format!("{} ({})", it.name, it.filename));
+                s.trash.detail_meta.set_text(&format!(
+                    "削除者: {}  ·  日時: {}  ·  理由: {}",
+                    it.forgotten_by,
+                    format_timestamp(it.timestamp),
+                    if it.forgotten_reason.is_empty() {
+                        "—"
+                    } else {
+                        &it.forgotten_reason
+                    }
+                ));
+                s.trash.restore_btn.set_sensitive(true);
+                s.trash.delete_btn.set_sensitive(true);
+                set_textview_text(&s.trash.tv, &it.raw_text);
+                *s.trash.selected.borrow_mut() = Some(it);
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.trash.restore_btn.connect_clicked(move |_| {
+            let Some(it) = s.trash.selected.borrow().clone() else {
+                return;
+            };
+            match s.store.restore_from_trash(Path::new(&it.path)) {
+                Ok(res) => {
+                    s.toast(&format!("ゴミ箱から復元しました: {}", res.id));
+                    s.load_trash_list();
+                }
+                Err(e) => s.show_error("復元エラー", &e.to_string()),
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.trash.delete_btn.connect_clicked(move |_| {
+            let Some(it) = s.trash.selected.borrow().clone() else {
+                return;
+            };
+            match s.store.delete_trash_file(Path::new(&it.path)) {
+                Ok(()) => {
+                    s.toast(&format!("ゴミ箱から完全削除しました: {}", it.filename));
+                    s.load_trash_list();
+                }
+                Err(e) => s.show_error("削除エラー", &e.to_string()),
+            }
+        });
+    }
+
+    // Claude signals
+    {
+        let s = st.clone();
+        st.claude.project_dd.connect_selected_notify(move |_| {
+            if !s.claude.reloading_dd.get() {
+                s.load_claude_files(false);
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.claude
+            .search_entry
+            .connect_search_changed(move |_| s.load_claude_files(false));
+    }
+    {
+        let s = st.clone();
+        st.claude.listbox.connect_row_selected(move |_, row| {
+            let Some(r) = row else { return };
+            let idx = r.index();
+            if idx < 0 {
+                return;
+            }
+            let item = s.claude.items.borrow().get(idx as usize).cloned();
+            if let Some(it) = item {
+                s.claude
+                    .detail_title
+                    .set_text(&format!("[{}] {}", it.project, it.title));
+                s.claude.detail_path.set_text(&it.path);
+                s.claude.save_btn.set_sensitive(true);
+                s.claude.copy_btn.set_sensitive(true);
+                s.claude.delete_btn.set_sensitive(true);
+                set_textview_text(&s.claude.tv, &it.raw_text);
+                *s.claude.selected.borrow_mut() = Some(it);
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.claude.save_btn.connect_clicked(move |_| {
+            let Some(it) = s.claude.selected.borrow().clone() else {
+                return;
+            };
+            let txt = get_textview_text(&s.claude.tv);
+            match s.store.save_markdown_file(Path::new(&it.path), &txt) {
+                Ok(_) => {
+                    s.toast(&format!("保存しました: {}", it.filename));
+                    s.load_claude_files(false);
+                }
+                Err(e) => s.show_error("Claude 記憶保存エラー", &e.to_string()),
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.claude.copy_btn.connect_clicked(move |_| {
+            let Some(it) = s.claude.selected.borrow().clone() else {
+                return;
+            };
+            let stem = it.filename.strip_suffix(".md").unwrap_or(&it.filename);
+            s.open_new_shared_note(
+                &format!("claude:{}/{stem}", it.project),
+                "/etc/nixos",
+                &format!("claude-{stem}"),
+                &format!("Claude Code ({}) からの複製", it.filename),
+                &it.raw_text,
+            );
+        });
+    }
+    {
+        let s = st.clone();
+        st.claude.delete_btn.connect_clicked(move |_| {
+            let Some(it) = s.claude.selected.borrow().clone() else {
+                return;
+            };
+            match s.store.delete_markdown_file(Path::new(&it.path)) {
+                Ok(()) => {
+                    s.toast(&format!("削除しました（backups/ へ退避）: {}", it.filename));
+                    s.load_claude_files(false);
+                }
+                Err(e) => s.show_error("削除エラー", &e.to_string()),
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.claude.new_btn.connect_clicked(move |_| {
+            let dlg = adw::AlertDialog::new(Some("新規 Claude Code 記憶を作成"), None);
+            let bx = make_box(true, 8, "");
+            let slug_e = gtk::Entry::new();
+            slug_e.set_placeholder_text(Some("プロジェクト slug (例: -etc-nixos)"));
+            slug_e.set_text("-etc-nixos");
+            let name_e = gtk::Entry::new();
+            name_e.set_placeholder_text(Some("ファイル識別名 (例: nixos-tips)"));
+            let desc_e = gtk::Entry::new();
+            desc_e.set_placeholder_text(Some("1行説明 (description)"));
+            let idx_chk = gtk::CheckButton::with_label("MEMORY.md (目次) にリンク行を自動追記する");
+            idx_chk.set_active(true);
+            bx.append(&slug_e);
+            bx.append(&name_e);
+            bx.append(&desc_e);
+            bx.append(&idx_chk);
+            dlg.set_extra_child(Some(&bx));
+            dlg.add_response("cancel", "キャンセル");
+            dlg.add_response("create", "作成");
+            let s2 = s.clone();
+            dlg.connect_response(None, move |_, resp| {
+                if resp == "create" {
+                    let nm = name_e.text().trim().to_string();
+                    let dc = desc_e.text().trim().to_string();
+                    let sl = slug_e.text().trim().to_string();
+                    if nm.is_empty() || sl.is_empty() {
+                        return;
+                    }
+                    match s2.store.save_claude_file(
+                        &sl,
+                        &format!("{nm}.md"),
+                        None,
+                        &nm,
+                        if dc.is_empty() { &nm } else { &dc },
+                        "project",
+                        &format!("# {nm}\n\n（ここに内容を記述）\n"),
+                        idx_chk.is_active(),
+                    ) {
+                        Ok(p) => {
+                            let fnm = p.file_name().and_then(|x| x.to_str()).unwrap_or("");
+                            s2.toast(&format!("作成しました: {fnm}"));
+                            s2.load_claude_files(true);
+                        }
+                        Err(e) => s2.show_error("Claude 記憶作成エラー", &e.to_string()),
+                    }
+                }
+            });
+            dlg.present(Some(&s.window));
+        });
+    }
+
+    // Codex signals
+    {
+        let s = st.clone();
+        st.codex
+            .mode_dd
+            .connect_selected_notify(move |_| s.load_codex_view());
+    }
+    {
+        let s = st.clone();
+        st.codex
+            .search_entry
+            .connect_search_changed(move |_| s.load_codex_view());
+    }
+    {
+        let s = st.clone();
+        st.codex.listbox.connect_row_selected(move |_, row| {
+            let Some(r) = row else { return };
+            let idx = r.index();
+            if idx < 0 {
+                return;
+            }
+            let item = s.codex.rows.borrow().get(idx as usize).cloned();
+            match item {
+                None => {}
+                Some(CodexRow::Thread(hit)) => {
+                    s.codex.detail_title.set_text(&hit.title);
+                    s.codex
+                        .detail_path
+                        .set_text(&format!("{} ({})", hit.id, hit.path));
+                    s.codex.save_btn.set_visible(false);
+                    s.codex.tv.set_editable(false);
+                    s.codex.tv.set_cursor_visible(false);
+                    if let Ok(Some(doc)) = s.store.get_doc(&hit.id) {
+                        set_textview_text(&s.codex.tv, &doc.body);
+                    }
+                    *s.codex.selected.borrow_mut() = Some(CodexRow::Thread(hit));
+                }
+                Some(CodexRow::File(f)) => {
+                    s.codex
+                        .detail_title
+                        .set_text(&format!("[{}] {}", f.root_label, f.title));
+                    s.codex.detail_path.set_text(&f.path);
+                    s.codex.save_btn.set_visible(true);
+                    s.codex.tv.set_editable(true);
+                    s.codex.tv.set_cursor_visible(true);
+                    set_textview_text(&s.codex.tv, &f.raw_text);
+                    *s.codex.selected.borrow_mut() = Some(CodexRow::File(f));
+                }
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.codex.save_btn.connect_clicked(move |_| {
+            let sel = s.codex.selected.borrow().clone();
+            if let Some(CodexRow::File(f)) = sel {
+                let txt = get_textview_text(&s.codex.tv);
+                match s.store.save_markdown_file(Path::new(&f.path), &txt) {
+                    Ok(_) => {
+                        s.toast(&format!("保存しました: {}", f.filename));
+                        s.load_codex_view();
+                    }
+                    Err(e) => s.show_error("Codex 保存エラー", &e.to_string()),
+                }
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.codex.copy_btn.connect_clicked(move |_| {
+            match s.codex.selected.borrow().clone() {
+                Some(CodexRow::Thread(h)) => {
+                    let body = get_textview_text(&s.codex.tv);
+                    s.open_new_shared_note(&h.id, "/etc/nixos", "codex-thread-note", &h.title, &body);
+                }
+                Some(CodexRow::File(f)) => {
+                    let stem = f.filename.strip_suffix(".md").unwrap_or(&f.filename);
+                    s.open_new_shared_note(
+                        "",
+                        "/etc/nixos",
+                        &format!("codex-{stem}"),
+                        &format!("Codex {} からの抜粋", f.filename),
+                        &get_textview_text(&s.codex.tv),
+                    );
+                }
+                None => {}
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.codex.new_btn.connect_clicked(move |_| {
+            let dlg = adw::AlertDialog::new(Some("新規 Codex 指示メモを作成"), None);
+            let bx = make_box(true, 8, "");
+            let name_e = gtk::Entry::new();
+            name_e.set_placeholder_text(Some("ノート識別名 (例: workflow-tips)"));
+            let title_e = gtk::Entry::new();
+            title_e.set_placeholder_text(Some("見出しタイトル"));
+            bx.append(&name_e);
+            bx.append(&title_e);
+            dlg.set_extra_child(Some(&bx));
+            dlg.add_response("cancel", "キャンセル");
+            dlg.add_response("create", "作成");
+            let s2 = s.clone();
+            dlg.connect_response(None, move |_, resp| {
+                if resp == "create" {
+                    let nm = name_e.text().trim().to_string();
+                    if nm.is_empty() {
+                        return;
+                    }
+                    let tt = {
+                        let t = title_e.text();
+                        if t.trim().is_empty() {
+                            nm.clone()
+                        } else {
+                            t.trim().to_string()
+                        }
+                    };
+                    match s2
+                        .store
+                        .create_codex_note(&nm, &format!("# {tt}\n\n（ここに記述）\n"))
+                    {
+                        Ok(p) => {
+                            let fnm = p.file_name().and_then(|x| x.to_str()).unwrap_or("");
+                            s2.toast(&format!("Codex 指示メモを作成しました: {fnm}"));
+                            s2.load_codex_view();
+                        }
+                        Err(e) => s2.show_error("Codex メモ作成エラー", &e.to_string()),
+                    }
+                }
+            });
+            dlg.present(Some(&s.window));
+        });
+    }
+
+    // OpenCode signals
+    {
+        let s = st.clone();
+        st.opencode
+            .search_entry
+            .connect_search_changed(move |_| s.load_opencode_sessions());
+    }
+    {
+        let s = st.clone();
+        st.opencode
+            .full_toggle
+            .connect_toggled(move |_| s.refresh_opencode_detail());
+    }
+    {
+        let s = st.clone();
+        st.opencode.listbox.connect_row_selected(move |_, row| {
+            let Some(r) = row else { return };
+            let idx = r.index();
+            if idx < 0 {
+                return;
+            }
+            let hit = s.opencode.hits.borrow().get(idx as usize).cloned();
+            if let Some(h) = hit {
+                s.opencode.detail_title.set_text(if h.title.is_empty() {
+                    &h.id
+                } else {
+                    &h.title
+                });
+                s.opencode.detail_meta.set_text(&format!(
+                    "ID: {}  ·  更新: {}  ·  {}",
+                    h.id,
+                    format_timestamp(h.updated),
+                    if h.project.is_empty() {
+                        "—"
+                    } else {
+                        &h.project
+                    }
+                ));
+                s.opencode.copy_btn.set_sensitive(true);
+                *s.opencode.selected.borrow_mut() = Some(h);
+                s.refresh_opencode_detail();
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.opencode.copy_btn.connect_clicked(move |_| {
+            let Some(h) = s.opencode.selected.borrow().clone() else {
+                return;
+            };
+            let proj = if h.project.is_empty() {
+                "/etc/nixos"
+            } else {
+                &h.project
+            };
+            let sid = h.id.strip_prefix("opencode:").unwrap_or(&h.id);
+            let short_id: String = sid.chars().take(16).collect();
+            let title = if h.title.is_empty() {
+                "OpenCode 会話要点"
+            } else {
+                &h.title
+            };
+            let body = get_textview_text(&s.opencode.tv);
+            s.open_new_shared_note(&h.id, proj, &format!("opencode-{short_id}"), title, &body);
+        });
+    }
+
+    // Antigravity signals
+    {
+        let s = st.clone();
+        st.agy
+            .mode_dd
+            .connect_selected_notify(move |_| s.load_antigravity_view());
+    }
+    {
+        let s = st.clone();
+        st.agy
+            .search_entry
+            .connect_search_changed(move |_| s.load_antigravity_view());
+    }
+    {
+        let s = st.clone();
+        st.agy
+            .full_toggle
+            .connect_toggled(move |_| s.refresh_agy_detail());
+    }
+    {
+        let s = st.clone();
+        st.agy.listbox.connect_row_selected(move |_, row| {
+            let Some(r) = row else { return };
+            let idx = r.index();
+            if idx < 0 {
+                return;
+            }
+            let item = s.agy.rows.borrow().get(idx as usize).cloned();
+            match item {
+                None => {}
+                Some(AgyRow::Md(m)) => {
+                    s.agy
+                        .detail_title
+                        .set_text(&format!("[{}] {}", m.root_label, m.title));
+                    s.agy.detail_meta.set_text(&m.path);
+                    s.agy.save_btn.set_visible(true);
+                    s.agy.full_toggle.set_visible(false);
+                    s.agy.tv.set_editable(true);
+                    s.agy.tv.set_cursor_visible(true);
+                    *s.agy.selected.borrow_mut() = Some(AgyRow::Md(m));
+                    s.refresh_agy_detail();
+                }
+                Some(AgyRow::Session(h)) => {
+                    s.agy.detail_title.set_text(if h.title.is_empty() {
+                        &h.id
+                    } else {
+                        &h.title
+                    });
+                    s.agy
+                        .detail_meta
+                        .set_text(&format!("ID: {}  ·  更新: {}", h.id, format_timestamp(h.updated)));
+                    s.agy.save_btn.set_visible(false);
+                    s.agy.full_toggle.set_visible(true);
+                    s.agy.tv.set_editable(false);
+                    s.agy.tv.set_cursor_visible(false);
+                    *s.agy.selected.borrow_mut() = Some(AgyRow::Session(h));
+                    s.refresh_agy_detail();
+                }
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.agy.save_btn.connect_clicked(move |_| {
+            if let Some(AgyRow::Md(m)) = s.agy.selected.borrow().clone() {
+                let txt = get_textview_text(&s.agy.tv);
+                match s.store.save_markdown_file(Path::new(&m.path), &txt) {
+                    Ok(_) => {
+                        s.toast(&format!("保存しました: {}", m.filename));
+                        s.load_antigravity_view();
+                    }
+                    Err(e) => s.show_error("Antigravity 保存エラー", &e.to_string()),
+                }
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.agy.copy_btn.connect_clicked(move |_| {
+            match s.agy.selected.borrow().clone() {
+                Some(AgyRow::Session(h)) => {
+                    let body = get_textview_text(&s.agy.tv);
+                    let cid = h.id.strip_prefix("antigravity:").unwrap_or(&h.id);
+                    let short_c: String = cid.chars().take(12).collect();
+                    let proj = if h.project.is_empty() {
+                        "/etc/nixos"
+                    } else {
+                        &h.project
+                    };
+                    s.open_new_shared_note(&h.id, proj, &format!("agy-{short_c}"), &h.title, &body);
+                }
+                Some(AgyRow::Md(m)) => {
+                    let stem = m.filename.strip_suffix(".md").unwrap_or(&m.filename);
+                    s.open_new_shared_note(
+                        "",
+                        "/etc/nixos",
+                        &format!("agy-{stem}"),
+                        &m.title,
+                        &get_textview_text(&s.agy.tv),
+                    );
+                }
+                None => {}
+            }
+        });
+    }
+
+    // Config & Backups signals
+    {
+        let s = st.clone();
+        st.config.save_btn.connect_clicked(move |_| {
+            let excl_src: Vec<String> = s
+                .config
+                .source_switches
+                .iter()
+                .filter(|(_, sw)| !sw.is_active())
+                .map(|(src, _)| (*src).to_string())
+                .collect();
+            let excl_proj: Vec<String> = get_textview_text(&s.config.projects_tv)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            match s.store.save_config(&excl_src, &excl_proj) {
+                Ok(_) => {
+                    s.toast("除外設定を保存し、索引を更新しました");
+                    s.load_config_and_backups();
+                }
+                Err(e) => s.show_error("除外設定エラー", &e.to_string()),
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.config
+            .reset_btn
+            .connect_clicked(move |_| match s.store.reset_config() {
+                Ok(_) => {
+                    s.toast("config.json を削除し、すべて共有に戻しました");
+                    s.load_config_and_backups();
+                }
+                Err(e) => s.show_error("エラー", &e.to_string()),
+            });
+    }
+    {
+        let s = st.clone();
+        st.config
+            .backup_diff_toggle
+            .connect_toggled(move |_| s.refresh_backup_detail());
+    }
+    {
+        let s = st.clone();
+        st.config.backup_listbox.connect_row_selected(move |_, row| {
+            let Some(r) = row else { return };
+            let idx = r.index();
+            if idx < 0 {
+                return;
+            }
+            let bkp = s.config.backups.borrow().get(idx as usize).cloned();
+            if let Some(it) = bkp {
+                s.config
+                    .backup_title
+                    .set_text(&format!("[{}] {}", it.agent, it.original_name));
+                s.config.backup_meta.set_text(&format!(
+                    "バックアップ: {}  ·  元の場所: {}",
+                    it.path,
+                    if it.live_path.is_empty() {
+                        "不明"
+                    } else {
+                        &it.live_path
+                    }
+                ));
+                s.config
+                    .backup_restore_btn
+                    .set_sensitive(!it.live_path.is_empty());
+                *s.config.selected_backup.borrow_mut() = Some(it);
+                s.refresh_backup_detail();
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.config.backup_restore_btn.connect_clicked(move |_| {
+            let Some(it) = s.config.selected_backup.borrow().clone() else {
+                return;
+            };
+            match s.store.restore_backup(Path::new(&it.path)) {
+                Ok(dest) => {
+                    s.toast(&format!("バックアップから復元しました: {}", dest.display()));
+                    s.load_config_and_backups();
+                }
+                Err(e) => s.show_error("復元エラー", &e.to_string()),
+            }
+        });
+    }
+
+    // Index & Recall signals
+    {
+        let s = st.clone();
+        st.index.btn_refresh.connect_clicked(move |_| {
+            match s.store.refresh_index(false) {
+                Ok((res, total)) => s.toast(&format!(
+                    "差分更新完了: 変更 {}, 削除 {}, 合計 {total} 件",
+                    res.changed, res.removed
+                )),
+                Err(e) => s.show_error("索引エラー", &e.to_string()),
+            }
+            s.load_index_and_recall();
+        });
+    }
+    {
+        let s = st.clone();
+        st.index.btn_force.connect_clicked(move |_| {
+            match s.store.refresh_index(true) {
+                Ok((_, total)) => s.toast(&format!("全件再構築が完了しました（合計 {total} 件）")),
+                Err(e) => s.show_error("索引エラー", &e.to_string()),
+            }
+            s.load_index_and_recall();
+        });
+    }
+    {
+        let s = st.clone();
+        st.index.btn_recreate.connect_clicked(move |_| {
+            match s.store.rebuild_index_from_scratch() {
+                Ok((_, total)) => s.toast(&format!("index.sqlite を再生成しました（合計 {total} 件）")),
+                Err(e) => s.show_error("再生成エラー", &e.to_string()),
+            }
+            s.load_index_and_recall();
+        });
+    }
+    {
+        let s = st.clone();
+        st.index.hooks_btn.connect_clicked(move |_| {
+            let (logs, errs) = s.store.run_install(Some(true));
+            s.toast(&crate::install::format_install_logs_summary(&logs, &errs));
+            s.load_index_and_recall();
+        });
+    }
+    {
+        let s = st.clone();
+        st.index.nohooks_btn.connect_clicked(move |_| {
+            let (logs, errs) = s.store.run_install(Some(false));
+            s.toast(&crate::install::format_install_logs_summary(&logs, &errs));
+            s.load_index_and_recall();
+        });
+    }
+    {
+        let s = st.clone();
+        st.index.clear_rec_btn.connect_clicked(move |_| {
+            s.store.clear_recall_log();
+            s.toast("recall.log をクリアしました");
+            s.load_index_and_recall();
+        });
+    }
+    {
+        let s = st.clone();
+        st.index
+            .recall_only_injected
+            .connect_toggled(move |_| s.load_index_and_recall());
+    }
+}
+
+impl Clone for CodexRow {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Thread(h) => Self::Thread(h.clone()),
+            Self::File(f) => Self::File(f.clone()),
+        }
+    }
+}
+
+impl Clone for AgyRow {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Session(h) => Self::Session(h.clone()),
+            Self::Md(m) => Self::Md(m.clone()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn sections_and_page_meta_cover_all_pages() {
+        let mut seen = HashSet::new();
+        for &(_sec_title, items) in SECTIONS {
+            for &(pid, icon, label) in items {
+                assert!(seen.insert(pid), "duplicate page id: {pid}");
+                assert!(!icon.is_empty(), "empty icon for {pid}");
+                assert!(!label.is_empty(), "empty label for {pid}");
+                let (title, subtitle) = page_meta(pid);
+                assert!(!title.is_empty(), "empty title for {pid}");
+                assert!(!subtitle.is_empty(), "empty subtitle for {pid}");
+                assert_ne!(title, "AI 共有記憶", "missing page_meta entry for {pid}");
+            }
+        }
+        assert_eq!(seen.len(), 10);
+    }
+
+    #[test]
+    fn style_css_has_light_and_dark_themes() {
+        assert!(STYLE_CSS.contains("--mm-canvas"));
+        assert!(STYLE_CSS.contains("@media (prefers-color-scheme: dark)"));
+        assert!(STYLE_CSS.contains("--accent-bg-color"));
+        assert!(STYLE_CSS.contains("--macos-selection-bg-color"));
+        assert!(!STYLE_CSS.contains("#2563eb"));
+        assert!(!STYLE_CSS.contains("#161b26"));
+        assert!(!STYLE_CSS.contains("windowcontrols"));
+    }
+
+    #[test]
+    fn glass_sidebar_css_matches_spec() {
+        let css = glass::css(
+            GLASS_SIDEBAR_SELECTORS,
+            GLASS_SIDEBAR_LIGHT_RGB,
+            GLASS_SIDEBAR_DARK_RGB,
+            0.6,
+        );
+        assert!(css.contains(GLASS_SIDEBAR_SELECTORS[0]));
+        assert!(css.contains("rgba(242, 242, 246, 0.830)"));
+        assert!(css.contains("@media (prefers-color-scheme: dark)"));
+        assert!(css.contains("rgba(41, 43, 50, 0.882)"));
+    }
+}

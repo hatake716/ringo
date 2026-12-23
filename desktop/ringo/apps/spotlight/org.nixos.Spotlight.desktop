@@ -1,0 +1,21 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Ringo Spotlight
+Comment=ファイル・アプリ・設定・インターネットをまとめて検索します
+Comment[en]=Search files, apps, settings, and the web from one place
+Exec=nix-spotlight
+TryExec=nix-spotlight
+Icon=org.nixos.Spotlight
+Terminal=false
+StartupNotify=true
+StartupWMClass=org.nixos.Spotlight
+Categories=Utility;
+Keywords=search;find;launcher;spotlight;検索;探す;ランチャー;
+X-GNOME-SingleWindow=true
+Actions=all-apps;
+
+[Desktop Action all-apps]
+Name=すべてのアプリ
+Name[en]=All Applications
+Exec=nix-spotlight --all-apps

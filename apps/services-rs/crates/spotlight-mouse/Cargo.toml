@@ -1,0 +1,13 @@
+[package]
+name = "nix-spotlight-mouse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nix-spotlight-mouse"
+path = "src/main.rs"
+
+[dependencies]
+evdev = "0.13"
+libc = "0.2"

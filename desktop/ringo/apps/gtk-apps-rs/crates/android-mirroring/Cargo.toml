@@ -1,0 +1,25 @@
+[package]
+name = "android-mirroring"
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "android-mirroring-bin"
+path = "src/main.rs"
+
+[dependencies]
+adw.workspace = true
+app-common = { path = "../app-common" }
+common-glass = { path = "../common-glass" }
+gio.workspace = true
+glib.workspace = true
+gtk.workspace = true
+libc.workspace = true
+qrcode = { version = "0.14", default-features = false }
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

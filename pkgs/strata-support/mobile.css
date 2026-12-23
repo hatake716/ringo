@@ -1,0 +1,278 @@
+/* Smartphone-friendly refinements. Loaded after the feature CSS so it can tune
+   the layout for touch screens without changing the upstream design or the
+   history / workspace / model-switching behaviour. Desktop (wide) layouts are
+   left as they are, and every control stays reachable on a phone. */
+
+/* Let the page draw edge-to-edge so the safe-area insets below can keep the
+   header and composer clear of a notch or home indicator. env() resolves to 0
+   on screens with no inset, so this is a no-op on a desktop browser. */
+.st-header {
+  height: auto;
+  min-height: calc(60px + env(safe-area-inset-top));
+  padding-top: env(safe-area-inset-top);
+}
+.composer-wrap { padding-bottom: calc(var(--st-s-6) + env(safe-area-inset-bottom)); }
+
+@media (max-width: 640px) {
+  /* A mobile browser's toolbars and on-screen keyboard keep changing the
+     visible height. Dynamic viewport units keep the composer above the
+     keyboard and the whole chat reachable, instead of the page becoming one
+     tall block that scrolls behind the keyboard. */
+  html, body { height: 100dvh; }
+
+  /* Scrolling the chat to its ends should not trigger the browser's
+     pull-to-refresh or rubber-band the whole page on a touch device. */
+  .chat-scroll { overscroll-behavior: contain; }
+
+  /* iOS zooms the entire page when a focused field is smaller than 16px.
+     Pinning every text control to 16px stops focusing from zooming the chat,
+     while still letting the workspace path field accept any absolute path. */
+  .st-composer textarea, #history-search, .history-dialog input,
+  #workspace-path, .st-input { font-size: 16px; }
+
+  /* Comfortable touch targets (platform guidance is roughly 40px or more).
+     The small icon buttons inside message rows, chips and facts keep their
+     own more specific sizes and are left untouched. */
+  .st-btn--icon { width: 40px; height: 40px; }
+  .st-btn--send { width: 44px; height: 44px; }
+  .st-tab { height: 38px; }
+
+  /* The header already carries the "Strata" wordmark, so hide the duplicate
+     one in the model toolbar to free room for the model name. */
+  .models-brand { display: none; }
+
+  /* "Shift+Enter" is not available on a phone keyboard. */
+  .composer-hint { display: none; }
+
+  /* Rename / delete are tiny text buttons; give them a tappable area. */
+  .history-item-actions { gap: 4px; padding: 0 6px 6px; }
+  .history-action { padding: 8px 10px; font-size: 13px; border-radius: 8px; }
+  .history-action:hover { text-decoration: none; background: var(--st-surface-2); }
+
+  /* The folder browser list is short on a phone: use more height and make
+     each row a full-height touch target so PC folders are easy to open. */
+  .workspace-directories { height: min(42vh, 260px); }
+  .workspace-directory { padding: 12px; min-height: 44px; }
+  .workspace-recent-item, .workspace-shortcut { padding: 8px 11px; }
+  .workspace-breadcrumbs button { padding: 8px 6px; }
+
+  /* Model rows in the switcher menu: a comfortable tap height. */
+  .models-option { padding: 13px 12px; }
+}
+
+/* The context-compaction and system-profile strips are injected directly above
+   the composer. Their wrapped detail text stacked four lines there and pushed
+   the whole composer to ~318px tall, squeezing the conversation into a sliver
+   on a phone (the reported breakage). Keep only the short status word on one
+   line and reveal the longer detail only when something is wrong, so the chat
+   keeps the dominant share of the screen while every status, the profile retry
+   button and the workspace folder picker all stay reachable. */
+@media (max-width: 640px) {
+  .context-compaction,
+  .system-profile { gap: 0 8px; padding: 0 4px 2px; }
+  .context-compaction-detail,
+  .system-profile-detail { display: none; }
+  .context-compaction[data-state="error"] .context-compaction-detail,
+  .system-profile[data-state="error"] .system-profile-detail { display: block; }
+
+  /* The chat-history bar is a slim glance strip on a phone; trim its padding so
+     its title and status never grow into a tall band. */
+  .history-current { padding: 8px 12px; gap: 2px; }
+  #history-retry { margin-top: 2px; }
+}
+
+/* Narrow portrait phones (typical Android widths). Keep the header on a single
+   row so its controls never clip against the rounded edge, and let the model
+   toolbar breathe. */
+@media (max-width: 430px) {
+  .st-header { gap: 4px; padding: 0 8px; }
+  .st-header .st-tabs { padding: 2px; gap: 0; }
+  .st-header .st-tab { padding: 0 8px; height: 34px; }
+  #history-toggle { padding: 0 8px; }
+  .models-toolbar { padding: 6px 10px; gap: 6px; }
+  .models-status { max-width: 34%; }
+}
+
+/* Very narrow portrait: shrink the header wordmark and tighten the gaps so the
+   controls still fit on a small phone while the app stays identifiable. */
+@media (max-width: 360px) {
+  .st-header { gap: 3px; }
+  .st-header__brand { font-size: 14px; }
+  #history-toggle { padding: 0 6px; }
+}
+
+/* Keep full status details available through a disclosure on a phone. */
+.composer-status { display: contents; }
+.composer-status > summary { display: none; }
+
+@media (max-width: 640px), (max-width: 999px) and (pointer: coarse) {
+  html { height: 100%; }
+  body { height: var(--strata-viewport-height, 100dvh); }
+  main, .view, .history-content, .chat-scroll { min-width: 0; }
+  /* A separate navigation row keeps all three views labelled and tappable. */
+  .st-header { display: grid; grid-template-columns: auto auto 1fr auto auto; gap: 4px 8px;
+    height: auto; min-height: 0; padding: calc(6px + env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 6px max(12px, env(safe-area-inset-left)); }
+  .st-header__brand { grid-column: 1; grid-row: 1; font-size: 18px; }
+  #history-toggle { grid-column: 2; grid-row: 1; margin: 0; height: 44px; padding: 0 14px; }
+  .st-header__spacer { display: none; }
+  .st-header .st-pill { grid-column: 4; grid-row: 1; padding: 0 10px; }
+  #theme-btn { grid-column: 5; grid-row: 1; }
+  .st-header .st-tabs { grid-column: 1 / -1; grid-row: 2; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+    margin: 0; padding: 3px; gap: 3px; width: 100%; }
+  .st-header .st-tab { justify-content: center; height: 44px; padding: 0 6px; font-size: 13px; gap: 6px; }
+  .st-header .st-tab .st-icon { display: block; flex-shrink: 0; }
+  .st-btn--icon { width: 44px; height: 44px; flex-shrink: 0; }
+  .st-btn--send { width: 44px; height: 44px; }
+  .models-toolbar { min-height: 46px; gap: 8px; padding: 3px 12px; }
+  .models-selector { flex: 1; }
+  .models-brand, .composer-hint { display: none; }
+  .models-button { min-height: 44px; padding: 6px 8px; }
+  #models-current { font-size: 12px; }
+  .models-status { max-width: 38%; overflow-wrap: anywhere; }
+  .models-option { min-height: 52px; padding: 13px 12px; }
+  .models-menu { max-height: calc(var(--strata-viewport-height, 100dvh) - 176px); }
+  .history-current { flex-direction: row; align-items: center; flex-wrap: wrap; min-height: 36px; padding: 6px 14px; gap: 2px 8px; }
+  #history-current-title { flex: 1; min-width: 0; }
+  #history-status { margin-left: auto; max-width: 60%; font-size: 10px; }
+  .history-current[data-warning="true"] #history-status { flex-basis: 100%; max-width: 100%; }
+  #history-retry, #history-close { min-height: 44px; height: 44px; }
+  #history-close { width: 44px; }
+  .history-action { min-height: 44px; }
+  .chat-scroll, .view--monitor, .view--about, .st-drawer__body { overscroll-behavior: contain; }
+  .chat { padding: 18px 12px; gap: 18px; }
+  .chat-empty { margin-top: 8vh; }
+  .chat-empty__title { font-size: 30px; }
+  .chat-empty__sub { font-size: 13px; }
+  .st-msg, .st-bubble, .st-collapse, .st-collapse__body, .st-code, .tool-call { min-width: 0; max-width: 100%; }
+  .st-bubble { overflow-wrap: anywhere; }
+  .st-bubble table { display: block; max-width: 100%; overflow-x: auto; }
+  .st-msg__meta { flex-wrap: wrap; }
+  .st-msg__meta .st-btn--icon, .facts .st-btn--icon { width: 44px; height: 44px; }
+  .tool-call > summary { flex-wrap: wrap; gap: 6px; }
+  .tool-call__name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  .msg-images img { max-width: 100%; }
+  .composer-wrap { padding: 0 max(10px, env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
+  .st-composer { padding: 8px; gap: 6px; }
+  .st-composer textarea { min-height: 48px; max-height: min(28vh, 180px); font-size: 16px; padding: 4px; }
+  .st-composer__bar { gap: 2px; }
+  .workspace-composer { padding: 0; }
+  .workspace-chip { min-height: 44px; max-width: 100%; }
+  .chip { max-width: 100%; min-height: 36px; height: auto; overflow-wrap: anywhere; }
+  .chip .st-btn--icon { width: 36px; height: 36px; }
+  #stop-btn { min-height: 44px; padding: 0 10px; }
+  #stop-btn:not([hidden]) + #send-btn { display: none; }
+  .composer-status { display: block; max-width: 860px; margin: 0 auto; }
+  .composer-status > summary { display: flex; align-items: center; gap: 8px; min-height: 40px;
+    padding: 4px 6px; color: var(--st-ink-muted); font-size: 11px; cursor: pointer; list-style: none; }
+  .composer-status > summary::-webkit-details-marker { display: none; }
+  .composer-status > summary::after { content: "⌄"; margin-left: auto; font-size: 16px; }
+  .composer-status[open] > summary::after { transform: rotate(180deg); }
+  .composer-status > summary:focus-visible { outline: 2px solid var(--st-focus); border-radius: 6px; }
+  .composer-status[data-attention="true"] > summary { color: var(--st-warn-text); }
+  .composer-status:not([open]) > .context-compaction, .composer-status:not([open]) > .system-profile { display: none; }
+  .context-compaction, .system-profile { gap: 2px 8px; padding: 0 6px 8px; }
+  .context-compaction-detail, .system-profile-detail { display: block; flex-basis: 100%; }
+  #context-compaction-status, #system-profile-status { flex-shrink: 1; }
+  #system-profile-retry { height: 44px; min-height: 44px; }
+  .st-input, #history-search, .history-dialog input, #workspace-path { font-size: 16px; }
+  .workspace-dialog, .history-dialog { width: calc(100vw - 20px); max-height: calc(var(--strata-viewport-height, 100dvh) - 20px); padding: 18px; border-radius: 20px; }
+  .workspace-heading { gap: 10px; margin-bottom: 16px; }
+  .workspace-heading h2 { font-size: 18px; }
+  .workspace-heading p { font-size: 12px; }
+  .workspace-icon-button { width: 44px; height: 44px; flex-basis: 44px; }
+  .workspace-go { width: 44px; height: 44px; flex-basis: 44px; margin-right: 2px; }
+  .workspace-directory, .workspace-shortcut, .workspace-recent-item { min-height: 44px; }
+  .workspace-directories { height: clamp(120px, 28dvh, 260px); }
+  .workspace-breadcrumbs button { min-height: 44px; padding: 8px 6px; }
+  .workspace-browser-footer { flex-wrap: wrap; }
+  .workspace-hidden-label, .workspace-more { min-height: 44px; font-size: 12px !important; }
+  .workspace-hidden-label input { width: 18px; height: 18px; }
+  .workspace-selection { margin-top: 12px; }
+  #workspace-selected-path { white-space: normal; overflow-wrap: anywhere; }
+  .workspace-actions { gap: 8px; margin-top: 16px; }
+  .workspace-actions { position: sticky; bottom: -18px; padding: 12px 0; background: var(--st-surface); border-top: 1px solid var(--st-line-soft); }
+  .workspace-actions button, .history-dialog-actions button { min-height: 44px; }
+  .monitor, .about { padding: 12px; gap: 12px; }
+  .monitor .st-card, .about .st-card { min-width: 0; padding: 16px; }
+  .state-card__row, .req-head, .cfg-actions { flex-wrap: wrap; }
+  .state-card__row > span, .req-head > span, .facts dd { min-width: 0; overflow-wrap: anywhere; }
+  .metrics { gap: 10px; }
+  .metric-card { padding: 12px !important; }
+  .st-metric__value { font-size: 26px; }
+  .facts { grid-template-columns: 1fr; gap: 2px; }
+  .facts dd { margin-bottom: 8px; }
+  .facts dd code { overflow-wrap: anywhere; }
+  .st-drawer { top: 0; bottom: auto; height: var(--strata-viewport-height, 100dvh); width: min(380px, 100vw); }
+  .st-drawer__head { padding-top: calc(12px + env(safe-area-inset-top)); }
+  .st-drawer__body { min-height: 0; padding-bottom: calc(20px + env(safe-area-inset-bottom)); }
+  .seg button, .drawer-actions button { min-height: 44px; }
+  .st-toasts { left: 10px; right: 10px; bottom: calc(10px + env(safe-area-inset-bottom)); max-height: 45%; overflow-y: auto; }
+  .st-toast { max-width: 100%; }
+}
+/* A phone in landscape needs room for the conversation as well as controls. */
+@media (max-width: 999px) and (max-height: 500px) {
+  .st-header { display: flex; flex-wrap: nowrap; min-height: 48px; padding-block: env(safe-area-inset-top) 0; }
+  .st-header .st-tabs { display: flex; width: auto; flex: 1; }
+  .st-header .st-tab { flex: 1; font-size: 12px; }
+  .st-header__brand { font-size: 16px; }
+  .models-toolbar { min-height: 40px; padding-block: 0; }
+  .models-button { min-height: 40px; }
+  .chat { padding-block: 12px; }
+  .chat-empty { margin-top: 0; }
+  .chat-empty__title { font-size: 24px; }
+  .composer-wrap { padding-bottom: calc(6px + env(safe-area-inset-bottom)); }
+  .st-composer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; padding: 6px; }
+  .workspace-composer, .attachments, .st-composer textarea { grid-column: 1 / -1; }
+  .st-composer__bar { grid-column: 2; grid-row: 1; }
+  .workspace-composer { grid-column: 1; grid-row: 1; }
+  .st-composer textarea { max-height: 80px; }
+  .composer-status > summary { min-height: 32px; }
+  .history-current { min-height: 30px; padding-block: 4px; }
+}
+@media (max-width: 560px) and (max-height: 500px) {
+  .st-header .st-tab { font-size: 0; gap: 0; padding: 0 4px; }
+  .st-header { gap: 4px; }
+  .st-header__brand { font-size: 14px; }
+  #history-toggle { padding-inline: 8px; }
+  .st-composer { display: flex; }
+}
+@media (max-width: 360px) {
+  .st-header { padding-inline: 10px; gap: 4px 6px; }
+  .st-composer__bar { gap: 0; }
+  .history-current { flex-direction: column; align-items: flex-start; }
+  #history-status { margin-left: 0; max-width: 100%; }
+}
+.mobile-copy-dialog { box-sizing: border-box; width: min(620px, calc(100vw - 24px)); max-height: calc(100dvh - 24px);
+  overflow-y: auto; margin: auto; padding: 24px; color: var(--st-ink); background: var(--st-surface);
+  border: 1px solid var(--st-line); border-radius: 20px; font: 400 14px/1.6 var(--st-font); }
+.mobile-copy-dialog::backdrop { background: rgb(0 0 0 / .35); }
+.mobile-copy-dialog textarea { box-sizing: border-box; width: 100%; min-height: 140px; max-height: 50dvh;
+  padding: 12px; border: 1px solid var(--st-line); border-radius: 8px; background: var(--st-surface-2); color: var(--st-ink); font-size: 16px; }
+.mobile-copy-dialog button { min-height: 44px; }
+.mobile-copy-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+
+/* Some phone browsers resize only visualViewport when the keyboard opens.
+   Media queries still see the tall layout viewport, so apply compact chrome
+   from the visible height as well. Pinch zoom never changes this flag. */
+@media (max-width: 999px) {
+  html[data-strata-compact="true"] .st-header { display: flex; flex-wrap: nowrap; min-height: 48px; padding-block: env(safe-area-inset-top) 0; }
+  html[data-strata-compact="true"] .st-header .st-tabs { display: flex; width: auto; flex: 1; }
+  html[data-strata-compact="true"] .st-header .st-tab { flex: 1; font-size: 12px; }
+  html[data-strata-compact="true"] .st-header__brand { font-size: 16px; }
+  html[data-strata-compact="true"] .models-toolbar { min-height: 40px; padding-block: 0; }
+  html[data-strata-compact="true"] .models-button { min-height: 40px; }
+  html[data-strata-compact="true"] .history-current { min-height: 30px; padding-block: 4px; }
+  html[data-strata-compact="true"] .chat { padding-block: 12px; }
+  html[data-strata-compact="true"] .chat-empty { margin-top: 0; }
+  html[data-strata-compact="true"] .chat-empty__title { font-size: 24px; }
+  html[data-strata-compact="true"] .composer-wrap { padding-bottom: calc(6px + env(safe-area-inset-bottom)); }
+  html[data-strata-compact="true"] .composer-status > summary { min-height: 32px; }
+  html[data-strata-compact="true"] .st-composer { gap: 2px 8px; padding: 6px; }
+  html[data-strata-compact="true"] .st-composer textarea { max-height: 80px; }
+}
+@media (max-width: 560px) {
+  html[data-strata-compact="true"] .st-header .st-tab { font-size: 0; gap: 0; padding: 0 4px; }
+  html[data-strata-compact="true"] .st-header { gap: 4px; }
+  html[data-strata-compact="true"] .st-header__brand { font-size: 14px; }
+  html[data-strata-compact="true"] #history-toggle { padding-inline: 8px; }
+}

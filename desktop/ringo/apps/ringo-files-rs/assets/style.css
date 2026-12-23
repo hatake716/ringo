@@ -1,0 +1,1010 @@
+/*
+ * Files(RS) (files-rs) — Forma / macOS 26 Liquid Glass Stylesheet
+ * Palette tokens mirror Forma Theme::make() and are dynamically overridden at
+ * USER priority by crates/finder-app/src/glass.rs.
+ */
+
+/* Light palette (Forma Appearance::Light) */
+@define-color finder_bg rgba(245, 245, 247, 0.90);
+@define-color finder_content_bg rgba(255, 255, 255, 0.97);
+@define-color finder_canvas rgba(255, 255, 255, 0.97);
+@define-color finder_chrome_bg rgba(245, 245, 247, 0.92);
+
+@define-color finder_ink rgba(0, 0, 0, 0.85);
+@define-color finder_fg rgba(0, 0, 0, 0.85);
+@define-color finder_backdrop_fg rgba(0, 0, 0, 0.50);
+@define-color finder_muted rgba(0, 0, 0, 0.52);
+@define-color finder_caption rgba(0, 0, 0, 0.52);
+@define-color finder_tertiary rgba(0, 0, 0, 0.28);
+
+@define-color finder_accent #0088ff;
+@define-color finder_selection #0088ff;
+@define-color finder_selection_fg #ffffff;
+@define-color finder_selection_unfocused rgba(0, 0, 0, 0.09);
+@define-color finder_selection_backdrop rgba(0, 0, 0, 0.09);
+@define-color finder_selection_highlight rgba(255, 255, 255, 0.20);
+
+@define-color finder_separator rgba(0, 0, 0, 0.10);
+@define-color finder_hover rgba(0, 0, 0, 0.05);
+@define-color finder_list_stripe rgba(0, 0, 0, 0.03);
+@define-color finder_icon_shadow rgba(0, 0, 0, 0.18);
+
+/* Floating sidebar card */
+@define-color finder_sidebar rgba(239, 239, 244, 0.86);
+@define-color finder_sidebar_edge rgba(0, 0, 0, 0.09);
+@define-color finder_sidebar_shadow rgba(0, 0, 0, 0.12);
+@define-color finder_sidebar_sel rgba(0, 0, 0, 0.08);
+@define-color finder_row_icon #0088ff;
+
+/* Unified toolbar & capsules */
+@define-color finder_toolbar transparent;
+@define-color finder_toolbar_line rgba(0, 0, 0, 0.08);
+@define-color finder_toolbar_highlight rgba(255, 255, 255, 0.80);
+
+@define-color finder_capsule rgba(0, 0, 0, 0.055);
+@define-color finder_capsule_sheen_top rgba(255, 255, 255, 0.45);
+@define-color finder_capsule_sheen_bottom rgba(255, 255, 255, 0.05);
+@define-color finder_capsule_edge rgba(0, 0, 0, 0.08);
+@define-color finder_capsule_highlight rgba(255, 255, 255, 0.72);
+@define-color finder_capsule_shadow rgba(0, 0, 0, 0.08);
+@define-color finder_capsule_hover rgba(0, 0, 0, 0.09);
+@define-color finder_capsule_hover_edge rgba(0, 0, 0, 0.14);
+@define-color finder_capsule_checked rgba(0, 0, 0, 0.12);
+
+@define-color finder_seg_active_top rgba(255, 255, 255, 0.98);
+@define-color finder_seg_active_bottom rgba(237, 237, 240, 0.96);
+@define-color finder_seg_active_edge rgba(0, 0, 0, 0.08);
+@define-color finder_seg_active_highlight rgba(255, 255, 255, 0.90);
+@define-color finder_seg_active_shadow rgba(0, 0, 0, 0.14);
+
+@define-color finder_search_bg rgba(0, 0, 0, 0.055);
+
+/* Traffic lights backdrop */
+@define-color finder_traffic_backdrop #ceced2;
+@define-color finder_traffic_backdrop_edge #9e9ea4;
+
+/* Tabs, statusbar, quicklook, cards */
+@define-color finder_tabbar rgba(240, 240, 244, 0.92);
+@define-color finder_tab_active rgba(255, 255, 255, 0.94);
+@define-color finder_tab_hover rgba(0, 0, 0, 0.05);
+@define-color finder_statusbar rgba(245, 245, 247, 0.92);
+@define-color finder_pickerbar rgba(245, 245, 247, 0.94);
+@define-color finder_preview_pane rgba(255, 255, 255, 0.97);
+@define-color finder_quicklook rgba(245, 245, 247, 0.94);
+@define-color finder_quicklook_header rgba(239, 239, 244, 0.92);
+@define-color finder_quicklook_edge rgba(0, 0, 0, 0.10);
+@define-color finder_backdrop_chrome rgba(245, 245, 247, 0.94);
+
+@define-color finder_drop_bg alpha(@finder_accent, 0.14);
+@define-color finder_drop_edge alpha(@finder_accent, 0.72);
+@define-color finder_rubberband_bg alpha(@finder_accent, 0.16);
+@define-color finder_rubberband_border alpha(@finder_accent, 0.78);
+@define-color finder_card_bg rgba(255, 255, 255, 0.80);
+@define-color finder_card_edge rgba(0, 0, 0, 0.08);
+
+@media (prefers-color-scheme: dark) {
+  @define-color finder_bg rgba(35, 35, 38, 0.90);
+  @define-color finder_content_bg rgba(28, 28, 30, 0.97);
+  @define-color finder_canvas rgba(28, 28, 30, 0.97);
+  @define-color finder_chrome_bg rgba(35, 35, 38, 0.92);
+
+  @define-color finder_ink rgba(255, 255, 255, 0.88);
+  @define-color finder_fg rgba(255, 255, 255, 0.88);
+  @define-color finder_backdrop_fg rgba(255, 255, 255, 0.60);
+  @define-color finder_muted rgba(255, 255, 255, 0.55);
+  @define-color finder_caption rgba(255, 255, 255, 0.55);
+  @define-color finder_tertiary rgba(255, 255, 255, 0.28);
+
+  @define-color finder_accent #0091ff;
+  @define-color finder_selection #0091ff;
+  @define-color finder_selection_fg #ffffff;
+  @define-color finder_selection_unfocused rgba(255, 255, 255, 0.13);
+  @define-color finder_selection_backdrop rgba(255, 255, 255, 0.13);
+  @define-color finder_selection_highlight rgba(255, 255, 255, 0.18);
+
+  @define-color finder_separator rgba(255, 255, 255, 0.12);
+  @define-color finder_hover rgba(255, 255, 255, 0.07);
+  @define-color finder_list_stripe rgba(255, 255, 255, 0.032);
+  @define-color finder_icon_shadow rgba(0, 0, 0, 0.34);
+
+  @define-color finder_sidebar rgba(40, 40, 44, 0.86);
+  @define-color finder_sidebar_edge rgba(255, 255, 255, 0.12);
+  @define-color finder_sidebar_shadow rgba(0, 0, 0, 0.45);
+  @define-color finder_sidebar_sel rgba(255, 255, 255, 0.11);
+  @define-color finder_row_icon #0091ff;
+
+  @define-color finder_toolbar transparent;
+  @define-color finder_toolbar_line rgba(255, 255, 255, 0.10);
+  @define-color finder_toolbar_highlight rgba(255, 255, 255, 0.10);
+
+  @define-color finder_capsule rgba(255, 255, 255, 0.075);
+  @define-color finder_capsule_sheen_top rgba(255, 255, 255, 0.09);
+  @define-color finder_capsule_sheen_bottom rgba(255, 255, 255, 0.02);
+  @define-color finder_capsule_edge rgba(255, 255, 255, 0.10);
+  @define-color finder_capsule_highlight rgba(255, 255, 255, 0.08);
+  @define-color finder_capsule_shadow rgba(0, 0, 0, 0.26);
+  @define-color finder_capsule_hover rgba(255, 255, 255, 0.13);
+  @define-color finder_capsule_hover_edge rgba(255, 255, 255, 0.18);
+  @define-color finder_capsule_checked rgba(255, 255, 255, 0.20);
+
+  @define-color finder_seg_active_top rgba(255, 255, 255, 0.24);
+  @define-color finder_seg_active_bottom rgba(255, 255, 255, 0.14);
+  @define-color finder_seg_active_edge rgba(255, 255, 255, 0.16);
+  @define-color finder_seg_active_highlight rgba(255, 255, 255, 0.22);
+  @define-color finder_seg_active_shadow rgba(0, 0, 0, 0.35);
+
+  @define-color finder_search_bg rgba(255, 255, 255, 0.07);
+
+  @define-color finder_traffic_backdrop #525256;
+  @define-color finder_traffic_backdrop_edge #424246;
+
+  @define-color finder_tabbar rgba(35, 35, 38, 0.92);
+  @define-color finder_tab_active rgba(255, 255, 255, 0.12);
+  @define-color finder_tab_hover rgba(255, 255, 255, 0.07);
+  @define-color finder_statusbar rgba(35, 35, 38, 0.92);
+  @define-color finder_pickerbar rgba(35, 35, 38, 0.94);
+  @define-color finder_preview_pane rgba(28, 28, 30, 0.97);
+  @define-color finder_quicklook rgba(35, 35, 38, 0.94);
+  @define-color finder_quicklook_header rgba(40, 40, 44, 0.92);
+  @define-color finder_quicklook_edge rgba(255, 255, 255, 0.14);
+  @define-color finder_backdrop_chrome rgba(35, 35, 38, 0.92);
+
+  @define-color finder_drop_bg alpha(@finder_accent, 0.18);
+  @define-color finder_drop_edge alpha(@finder_accent, 0.80);
+  @define-color finder_rubberband_bg alpha(@finder_accent, 0.22);
+  @define-color finder_rubberband_border alpha(@finder_accent, 0.85);
+  @define-color finder_card_bg rgba(255, 255, 255, 0.06);
+  @define-color finder_card_edge rgba(255, 255, 255, 0.10);
+}
+
+/* Main Finder Window & Paned Divider */
+window.finder-window,
+.finder-window {
+  --view-bg-color: @finder_content_bg;
+  --window-bg-color: @finder_bg;
+  --headerbar-bg-color: @finder_chrome_bg;
+  --headerbar-backdrop-color: @finder_backdrop_chrome;
+  --sidebar-bg-color: @finder_sidebar;
+  --sidebar-backdrop-color: @finder_sidebar;
+  --sidebar-border-color: @finder_sidebar_edge;
+  --accent-bg-color: @finder_accent;
+  --accent-fg-color: @finder_selection_fg;
+  --accent-color: @finder_accent;
+  background-color: @finder_bg;
+  color: @finder_ink;
+  font-size: 13px;
+}
+
+window.finder-window:backdrop {
+  color: @finder_backdrop_fg;
+}
+
+paned > separator {
+  background: transparent;
+  min-width: 0;
+  min-height: 0;
+  border: none;
+}
+
+/* Thin macOS-style scrollbars */
+window.finder-window scrollbar {
+  background: transparent;
+  border: none;
+}
+
+window.finder-window scrollbar slider {
+  min-width: 6px;
+  min-height: 6px;
+  margin: 2px;
+  border-radius: 999px;
+  background-color: alpha(@finder_ink, 0.22);
+}
+
+window.finder-window scrollbar slider:hover {
+  background-color: alpha(@finder_ink, 0.36);
+}
+
+/* Floating Liquid Glass Sidebar Card */
+.finder-sidebar-shell {
+  background: transparent;
+  padding: 8px 4px 8px 8px;
+}
+
+.finder-sidebar {
+  border-radius: 12px;
+  background-color: @finder_sidebar;
+  border: 1px solid @finder_sidebar_edge;
+  box-shadow: 0 4px 16px @finder_sidebar_shadow;
+}
+
+.finder-sidebar-header {
+  min-height: 52px;
+  padding: 0 12px;
+  background: transparent;
+}
+
+.finder-sidebar scrolledwindow,
+.finder-sidebar viewport,
+.finder-sidebar list,
+.finder-sidebar listview {
+  background: transparent;
+  padding: 0 0 8px 0;
+}
+
+.finder-sidebar-section-row {
+  background: transparent;
+  margin: 0;
+  padding: 0;
+  min-height: 0;
+}
+
+.finder-sidebar-section-row:hover {
+  background: transparent;
+}
+
+.finder-sidebar-section {
+  margin: 7px 14px 2px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.1px;
+  color: @finder_tertiary;
+}
+
+.finder-sidebar-header-action {
+  min-width: 22px;
+  min-height: 22px;
+  margin: 6px 8px 0 0;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+}
+
+.finder-sidebar-header-action:hover {
+  background-color: @finder_hover;
+}
+
+.finder-sidebar-row,
+.finder-sidebar list > row.finder-sidebar-row {
+  min-height: 24px;
+  margin: 1px 10px;
+  padding: 1px 8px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: @finder_ink;
+  box-shadow: none;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.finder-sidebar-row:hover,
+.finder-sidebar list > row.finder-sidebar-row:hover {
+  background-color: @finder_hover;
+}
+
+.finder-sidebar-row:selected,
+.finder-sidebar list > row.finder-sidebar-row:selected,
+window.finder-window:backdrop .finder-sidebar-row:selected,
+window.finder-window:backdrop .finder-sidebar list > row.finder-sidebar-row:selected {
+  background-color: @finder_sidebar_sel;
+  color: @finder_ink;
+  box-shadow: none;
+}
+
+.finder-sidebar-row label,
+.finder-sidebar-row:selected label {
+  color: @finder_ink;
+  font-size: 13px;
+  font-weight: 450;
+}
+
+.finder-sidebar-row:selected label {
+  font-weight: 500;
+}
+
+/* Unified 52px Toolbar & Liquid Glass Pill Controls */
+.finder-toolbar {
+  min-height: 52px;
+  padding: 8px 14px;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+}
+
+.finder-toolbar-title {
+  margin-left: 6px;
+  font-size: 15px;
+  font-weight: 600;
+  color: @finder_ink;
+}
+
+.finder-nav-capsule {
+  min-height: 26px;
+  padding: 0;
+  border-radius: 13px;
+  background-color: @finder_capsule;
+  background-image: linear-gradient(
+    to bottom,
+    @finder_capsule_sheen_top,
+    @finder_capsule_sheen_bottom
+  );
+  border: 1px solid @finder_capsule_edge;
+  box-shadow:
+    inset 0 1px @finder_capsule_highlight,
+    0 1px 2px @finder_capsule_shadow;
+}
+
+button.finder-nav-btn,
+.finder-nav-btn {
+  min-width: 27px;
+  min-height: 24px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: @finder_ink;
+}
+
+.finder-nav-left {
+  border-radius: 12px 0 0 12px;
+}
+
+.finder-nav-right {
+  border-radius: 0 12px 12px 0;
+}
+
+.finder-nav-btn:hover:not(:disabled) {
+  background-color: @finder_hover;
+}
+
+.finder-nav-btn:active:not(:disabled) {
+  background-color: @finder_capsule_checked;
+}
+
+.finder-nav-sep {
+  min-width: 1px;
+  margin: 5px 0;
+  background-color: @finder_separator;
+}
+
+menubutton.finder-capsule-btn {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+  margin: 0;
+}
+
+button.finder-capsule-btn,
+menubutton.finder-capsule-btn > button,
+.finder-capsule-btn {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0 10px;
+  border: 1px solid @finder_capsule_edge;
+  border-radius: 13px;
+  background-color: @finder_capsule;
+  background-image: linear-gradient(
+    to bottom,
+    @finder_capsule_sheen_top,
+    @finder_capsule_sheen_bottom
+  );
+  color: @finder_ink;
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow:
+    inset 0 1px @finder_capsule_highlight,
+    0 1px 2px @finder_capsule_shadow;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+button.finder-capsule-btn:hover,
+menubutton.finder-capsule-btn > button:hover {
+  background-color: @finder_capsule_hover;
+  border-color: @finder_capsule_hover_edge;
+}
+
+button.finder-capsule-btn:checked,
+button.finder-capsule-btn:active,
+menubutton.finder-capsule-btn > button:checked,
+menubutton.finder-capsule-btn > button:active {
+  background-color: @finder_capsule_checked;
+}
+
+.finder-segmented {
+  min-height: 26px;
+  border-radius: 13px;
+  padding: 2px;
+  background-color: @finder_capsule;
+  border: 1px solid @finder_capsule_edge;
+  box-shadow:
+    inset 0 1px @finder_capsule_highlight,
+    0 1px 2px @finder_capsule_shadow;
+}
+
+button.finder-seg-btn,
+.finder-seg-btn {
+  min-height: 22px;
+  min-width: 30px;
+  padding: 0 5px;
+  margin: 0;
+  border: 1px solid transparent;
+  border-radius: 11px;
+  background: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: @finder_ink;
+  transition: background-color 110ms ease;
+}
+
+.finder-seg-btn:hover:not(:checked) {
+  background-color: @finder_hover;
+}
+
+.finder-seg-btn:checked {
+  background-color: @finder_seg_active_top;
+  background-image: linear-gradient(
+    to bottom,
+    @finder_seg_active_top,
+    @finder_seg_active_bottom
+  );
+  border-color: @finder_seg_active_edge;
+  box-shadow:
+    inset 0 1px @finder_seg_active_highlight,
+    0 1px 3px @finder_seg_active_shadow;
+}
+
+entry.finder-search-entry {
+  min-height: 26px;
+  min-width: 170px;
+  padding: 0 9px;
+  border-radius: 13px;
+  border: 1px solid @finder_capsule_edge;
+  background-color: @finder_search_bg;
+  background-image: none;
+  color: @finder_ink;
+  font-size: 12.5px;
+  box-shadow: inset 0 1px rgba(0, 0, 0, 0.08);
+  outline: none;
+}
+
+entry.finder-search-entry:focus-within {
+  border-color: alpha(@finder_accent, 0.85);
+  box-shadow: 0 0 0 2px alpha(@finder_accent, 0.24);
+}
+
+entry.finder-search-entry > text {
+  background: transparent;
+  color: @finder_ink;
+}
+
+entry.finder-search-entry > text placeholder {
+  color: @finder_muted;
+}
+
+entry.finder-search-entry > image {
+  color: @finder_muted;
+  -gtk-icon-size: 13px;
+}
+
+/* macOS Traffic Light Window Controls (fallback / QuickLook) */
+window.finder-window windowcontrols button.close,
+window.finder-window windowcontrols button.minimize,
+window.finder-window windowcontrols button.maximize,
+window.finder-quicklook windowcontrols button.close {
+  min-width: 13px;
+  min-height: 13px;
+  margin: 0 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+window.finder-window windowcontrols button.close,
+window.finder-quicklook windowcontrols button.close {
+  background-image: radial-gradient(
+    circle at center,
+    #ff5f57 0,
+    #ff5f57 5.9px,
+    #d94741 6px,
+    transparent 6.6px
+  );
+}
+
+window.finder-window windowcontrols button.minimize {
+  background-image: radial-gradient(
+    circle at center,
+    #febc2e 0,
+    #febc2e 5.9px,
+    #d89b24 6px,
+    transparent 6.6px
+  );
+}
+
+window.finder-window windowcontrols button.maximize {
+  background-image: radial-gradient(
+    circle at center,
+    #28c840 0,
+    #28c840 5.9px,
+    #1fa733 6px,
+    transparent 6.6px
+  );
+}
+
+window.finder-window:backdrop windowcontrols button.close,
+window.finder-window:backdrop windowcontrols button.minimize,
+window.finder-window:backdrop windowcontrols button.maximize,
+window.finder-quicklook:backdrop windowcontrols button.close {
+  background-image: radial-gradient(
+    circle at center,
+    @finder_traffic_backdrop 0,
+    @finder_traffic_backdrop 5.9px,
+    @finder_traffic_backdrop_edge 6px,
+    transparent 6.6px
+  );
+  opacity: 0.72;
+}
+
+/* Tabbar & Tab Pills */
+.finder-tabbar {
+  min-height: 30px;
+  padding: 2px 10px;
+  background-color: @finder_tabbar;
+  border-top: 1px solid alpha(@finder_separator, 0.55);
+  border-bottom: 1px solid @finder_separator;
+}
+
+.finder-tab {
+  min-height: 24px;
+  margin: 1px 2px;
+  padding: 1px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: @finder_muted;
+  font-size: 11.5px;
+  font-weight: 500;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.finder-tab button {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  min-height: 20px;
+  padding: 0 4px;
+}
+
+.finder-tab:hover {
+  background-color: @finder_tab_hover;
+  color: @finder_ink;
+}
+
+.finder-tab-active,
+.finder-tab:checked {
+  background-color: @finder_tab_active;
+  border-color: @finder_separator;
+  color: @finder_ink;
+  font-weight: 600;
+}
+
+/* Flat Pathbar Breadcrumbs (28px) */
+.finder-pathbar {
+  min-height: 28px;
+  padding: 2px 12px;
+  background: @finder_chrome_bg;
+  border-top: 1px solid @finder_separator;
+}
+
+.finder-pathbar scrolledwindow,
+.finder-pathbar viewport {
+  background: transparent;
+}
+
+.finder-crumb {
+  min-height: 20px;
+  border: none;
+  background: transparent;
+  background-image: none;
+  box-shadow: none;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-weight: 450;
+  color: @finder_muted;
+}
+
+.finder-crumb:hover {
+  background: @finder_hover;
+  color: @finder_ink;
+}
+
+.finder-crumb-current {
+  color: @finder_ink;
+  font-weight: 500;
+}
+
+.finder-crumb-sep {
+  margin: 0 2px;
+  color: @finder_tertiary;
+  opacity: 0.7;
+}
+
+/* Centered Statusbar (26px) */
+.finder-statusbar {
+  min-height: 26px;
+  padding: 0 12px;
+  background: @finder_chrome_bg;
+  border-top: 1px solid alpha(@finder_separator, 0.55);
+  font-size: 11.5px;
+  color: @finder_muted;
+  font-feature-settings: "tnum";
+}
+
+scale.finder-icon-slider {
+  padding: 0;
+  min-height: 18px;
+}
+
+scale.finder-icon-slider trough {
+  min-height: 3px;
+  border-radius: 999px;
+  background-color: alpha(@finder_ink, 0.16);
+}
+
+scale.finder-icon-slider highlight {
+  min-height: 3px;
+  border-radius: 999px;
+  background-color: @finder_accent;
+}
+
+scale.finder-icon-slider slider {
+  min-width: 12px;
+  min-height: 12px;
+  margin: -5px 0;
+  border-radius: 999px;
+  background-color: #ffffff;
+  border: 1px solid rgba(0, 0, 0, 0.18);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+/* File Picker Action Bar */
+.finder-pickerbar {
+  padding: 10px 14px;
+  background-color: @finder_pickerbar;
+  border-top: 1px solid @finder_separator;
+}
+
+/* Content Views: Canvas, List, Icons/Grid, Columns, Preview Pane */
+.finder-view-canvas {
+  background: @finder_content_bg;
+  color: @finder_ink;
+}
+
+.finder-view-canvas scrolledwindow,
+.finder-view-canvas viewport,
+.finder-view-canvas list,
+.finder-view-canvas listview,
+.finder-view-canvas gridview {
+  background: transparent;
+}
+
+.finder-list-header {
+  min-height: 26px;
+  padding: 0 8px;
+  background: transparent;
+  border-bottom: 1px solid @finder_separator;
+}
+
+.finder-list-header-btn {
+  min-height: 22px;
+  padding: 2px 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  background-image: none;
+  box-shadow: none;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: @finder_muted;
+}
+
+.finder-list-header-btn:hover {
+  background-color: @finder_hover;
+  color: @finder_ink;
+}
+
+.finder-list-divider {
+  min-width: 1px;
+  min-height: 14px;
+  margin: 5px 0;
+  background-color: @finder_separator;
+}
+
+.finder-list-row {
+  min-height: 24px;
+  margin: 0 8px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: transparent;
+  color: @finder_ink;
+}
+
+.finder-list-row-stripe {
+  background-color: @finder_list_stripe;
+}
+
+.finder-list-row:hover:not(.selected):not(:selected):not(.selected-unfocused) {
+  background-color: @finder_hover;
+}
+
+.finder-list-row.selected,
+.finder-list-row:selected,
+listview > row:selected .finder-list-row,
+columnview > listview > row:selected {
+  background-color: @finder_selection;
+  color: @finder_selection_fg;
+  box-shadow: none;
+}
+
+.finder-list-row.selected label,
+.finder-list-row:selected label,
+.finder-list-row.selected .finder-muted,
+.finder-list-row:selected .finder-muted {
+  color: @finder_selection_fg;
+}
+
+.finder-list-row.selected .finder-muted,
+.finder-list-row:selected .finder-muted {
+  opacity: 0.85;
+}
+
+.finder-list-row.selected-unfocused,
+window.finder-window:backdrop .finder-list-row.selected,
+window.finder-window:backdrop .finder-list-row:selected {
+  background-color: @finder_selection_unfocused;
+  color: @finder_ink;
+}
+
+.finder-list-row.selected-unfocused label,
+.finder-list-row.selected-unfocused .finder-muted,
+window.finder-window:backdrop .finder-list-row.selected label,
+window.finder-window:backdrop .finder-list-row.selected .finder-muted {
+  color: @finder_ink;
+}
+
+.finder-row-join-above {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+.finder-row-join-below {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.finder-grid-item {
+  padding: 6px 6px;
+  border-radius: 8px;
+  background: transparent;
+  transition: background-color 100ms ease;
+}
+
+.finder-grid-item:hover:not(.selected):not(:selected) {
+  background-color: @finder_hover;
+}
+
+.finder-grid-icon-wrap {
+  padding: 5px;
+  border-radius: 7px;
+  background: transparent;
+}
+
+.finder-grid-item.selected .finder-grid-icon-wrap,
+.finder-grid-item:selected .finder-grid-icon-wrap {
+  background-color: @finder_selection_unfocused;
+}
+
+.finder-grid-label {
+  margin-top: 4px;
+  padding: 1px 6px 2px;
+  border-radius: 4px;
+  color: @finder_ink;
+  font-size: 12px;
+  font-weight: 450;
+}
+
+.finder-grid-item.selected .finder-grid-label,
+.finder-grid-item:selected .finder-grid-label,
+gridview > child:selected .finder-grid-item .finder-grid-label {
+  background-color: @finder_selection;
+  color: @finder_selection_fg;
+}
+
+.finder-grid-item.selected-unfocused .finder-grid-label,
+window.finder-window:backdrop .finder-grid-item.selected .finder-grid-label,
+window.finder-window:backdrop .finder-grid-item:selected .finder-grid-label {
+  background-color: @finder_selection_unfocused;
+  color: @finder_ink;
+}
+
+.finder-grid-item .caption {
+  color: @finder_muted;
+  font-size: 10.5px;
+}
+
+.finder-column {
+  min-width: 210px;
+  border-right: 1px solid @finder_separator;
+  background-color: @finder_content_bg;
+}
+
+.finder-column-row,
+.finder-column row {
+  min-height: 24px;
+  margin: 0 6px;
+  padding: 0 8px;
+  border-radius: 6px;
+  color: @finder_ink;
+}
+
+.finder-column-row:hover:not(.selected):not(.ancestor-selected),
+.finder-column row:hover:not(.selected):not(.ancestor-selected):not(:selected) {
+  background-color: @finder_hover;
+}
+
+.finder-column-row.selected,
+.finder-column row:selected {
+  background-color: @finder_selection;
+  color: @finder_selection_fg;
+}
+
+.finder-column-row.selected label,
+.finder-column row:selected label {
+  color: @finder_selection_fg;
+}
+
+.finder-column-row.ancestor-selected,
+window.finder-window:backdrop .finder-column-row.selected {
+  background-color: @finder_selection_unfocused;
+  color: @finder_ink;
+}
+
+.finder-column-row.ancestor-selected label,
+window.finder-window:backdrop .finder-column-row.selected label {
+  color: @finder_ink;
+}
+
+.finder-preview-pane {
+  min-width: 260px;
+  padding: 16px;
+  background-color: @finder_content_bg;
+  border-left: 1px solid @finder_separator;
+}
+
+.finder-info-row {
+  padding: 4px 0;
+  border-bottom: 1px solid alpha(@finder_separator, 0.6);
+  font-size: 12px;
+}
+
+/* Drag and Drop Target Highlight */
+.drop-target-active {
+  background-color: @finder_drop_bg;
+  outline: 2px solid @finder_drop_edge;
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+
+/* Rubber-band / Marquee Selection Rectangle */
+.finder-rubberband {
+  background-color: @finder_rubberband_bg;
+  border: 1px solid @finder_rubberband_border;
+  border-radius: 4px;
+}
+
+/* Quick Look Preview Window */
+window.finder-quicklook {
+  background-color: @finder_quicklook;
+  color: @finder_ink;
+  border: 1px solid @finder_quicklook_edge;
+}
+
+.finder-quicklook-header {
+  min-height: 44px;
+  padding: 0 10px;
+  background-color: @finder_quicklook_header;
+  border-bottom: 1px solid @finder_separator;
+}
+
+.finder-quicklook-body {
+  background-color: @finder_content_bg;
+  padding: 14px;
+}
+
+.finder-quicklook-footer {
+  padding: 8px 14px;
+  background-color: @finder_quicklook_header;
+  border-top: 1px solid @finder_separator;
+  color: @finder_muted;
+  font-size: 12px;
+}
+
+.finder-quicklook-text {
+  font-size: 12.5px;
+  padding: 10px;
+}
+
+/* Cards & Info Inspector Helpers */
+.finder-dialog-card {
+  background-color: @finder_card_bg;
+  border: 1px solid @finder_card_edge;
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+
+.finder-muted {
+  color: @finder_muted;
+  font-size: 12px;
+}
+
+/* 7 macOS Finder Color Tags */
+.tag-dot {
+  min-width: 10px;
+  min-height: 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(0, 0, 0, 0.16);
+}
+
+.tag-dot-red {
+  background-color: #FF3B30;
+}
+
+.tag-dot-orange {
+  background-color: #FF9500;
+}
+
+.tag-dot-yellow {
+  background-color: #FFCC00;
+}
+
+.tag-dot-green {
+  background-color: #34C759;
+}
+
+.tag-dot-blue {
+  background-color: #007AFF;
+}
+
+.tag-dot-purple {
+  background-color: #AF52DE;
+}
+
+.tag-dot-gray {
+  background-color: #8E8E93;
+}
+
+.tag-pill {
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid @finder_capsule_edge;
+  background-color: @finder_capsule;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.tag-pill:hover {
+  background-color: @finder_capsule_hover;
+}
+
+.tag-pill-active,
+.tag-pill:checked {
+  background-color: alpha(@finder_selection, 0.16);
+  border-color: @finder_selection;
+  font-weight: 650;
+}

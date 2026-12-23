@@ -1,0 +1,188 @@
+# macOS 27 のライトの配色 (KDE の配色の書式)。
+#
+# 使うのは Kdenlive (desktop/APPEARANCE.md の 3 章・6 章)。Kdenlive は
+# システムの kdeglobals ではなく自分の設定 ([UiSettings] ColorSchemePath) の
+# 配色で描くので、外観に合わせてこのファイルとダークの MacOSDark.colors を
+# 補助スクリプト ringo-appearance-apply が切り替える。形 (ボタン・タブ・枠) は
+# Kvantum の WhiteSur が描き、色はこのファイルが決める。
+#
+# 値は desktop/APPEARANCE.md 5 章の表から取る。半透明の値は、その色が載る地
+# (本文なら内容の地の白) に重ねた結果の不透明な色にしてある。
+#   本文 rgba(0,0,0,0.85) → 38,38,38     補助 rgba(0,0,0,0.50) → 128,128,128
+#   窓の地 #f5f5f7 / 内容の地 #ffffff / 選択行 rgb(0,99,225)
+#   アクセント #0088ff / リンク #0068da / 赤 #ff383c / 橙 #ff8d28 / 緑 #34c759
+#   交互の行 #f4f5f5 は macOS の alternatingContentBackgroundColors [M12]。
+#   非アクティブの窓の選択行 #dcdcdc と本文の色 (表の「選択行 (背後の窓)」)。
+#   KColorScheme 6.26 は ChangeSelectionColor=true だと非アクティブの選択を
+#   「窓の地を選択の青で 40% 染めた色」にする (src/kcolorscheme.cpp の
+#   initFromConfig)。false にして [Colors:Selection][Inactive] を読ませる。
+#   補助の文字だけは 100,100,100 (表の 0.50 では灰の地の上で 2.9:1)。
+#
+# Kdenlive のタイムラインは、この表の意味の色でクリップを塗り分ける
+# (src/timeline2/view/timelinecontroller.cpp): 映像 = View のリンク、画像 =
+# View の橙、ロック = View の赤、グループ = View の Active を暗くしたもの、
+# 選んだクリップの縁 = Complementary の橙 (Neutral)。最後のものは Final Cut Pro
+# と同じ黄色にするため、Complementary の Neutral だけを黄 #ffcc00 にしている。
+
+[ColorEffects:Disabled]
+Color=56,56,56
+ColorAmount=0
+ColorEffect=0
+ContrastAmount=0.65
+ContrastEffect=1
+IntensityAmount=0.1
+IntensityEffect=2
+
+[ColorEffects:Inactive]
+ChangeSelectionColor=false
+Color=112,111,110
+ColorAmount=0.025
+ColorEffect=2
+ContrastAmount=0.1
+ContrastEffect=2
+Enable=false
+IntensityAmount=0
+IntensityEffect=0
+
+[Colors:Button]
+BackgroundAlternate=245,245,247
+BackgroundNormal=255,255,255
+DecorationFocus=0,136,255
+DecorationHover=0,136,255
+ForegroundActive=0,136,255
+ForegroundInactive=128,128,128
+ForegroundLink=0,104,218
+ForegroundNegative=255,56,60
+ForegroundNeutral=255,141,40
+ForegroundNormal=38,38,38
+ForegroundPositive=52,199,89
+ForegroundVisited=203,48,224
+
+[Colors:Complementary]
+BackgroundAlternate=44,44,46
+BackgroundNormal=30,30,30
+DecorationFocus=10,132,255
+DecorationHover=10,132,255
+ForegroundActive=10,132,255
+ForegroundInactive=154,154,154
+ForegroundLink=65,156,255
+ForegroundNegative=255,66,69
+ForegroundNeutral=255,204,0
+ForegroundNormal=235,235,235
+ForegroundPositive=48,209,88
+ForegroundVisited=219,52,242
+
+[Colors:Header]
+BackgroundAlternate=236,236,238
+BackgroundNormal=245,245,247
+DecorationFocus=0,136,255
+DecorationHover=0,136,255
+ForegroundActive=0,136,255
+ForegroundInactive=128,128,128
+ForegroundLink=0,104,218
+ForegroundNegative=255,56,60
+ForegroundNeutral=255,141,40
+ForegroundNormal=38,38,38
+ForegroundPositive=52,199,89
+ForegroundVisited=203,48,224
+
+[Colors:Header][Inactive]
+BackgroundAlternate=236,236,238
+BackgroundNormal=245,245,247
+DecorationFocus=0,136,255
+DecorationHover=0,136,255
+ForegroundActive=0,136,255
+ForegroundInactive=128,128,128
+ForegroundLink=0,104,218
+ForegroundNegative=255,56,60
+ForegroundNeutral=255,141,40
+ForegroundNormal=38,38,38
+ForegroundPositive=52,199,89
+ForegroundVisited=203,48,224
+
+[Colors:Selection]
+BackgroundAlternate=0,88,208
+BackgroundNormal=0,99,225
+DecorationFocus=0,99,225
+DecorationHover=0,136,255
+ForegroundActive=255,255,255
+ForegroundInactive=204,224,249
+ForegroundLink=255,255,255
+ForegroundNegative=255,205,206
+ForegroundNeutral=255,226,200
+ForegroundNormal=255,255,255
+ForegroundPositive=204,242,214
+ForegroundVisited=240,208,248
+
+[Colors:Selection][Inactive]
+BackgroundAlternate=210,210,210
+BackgroundNormal=220,220,220
+DecorationFocus=0,136,255
+DecorationHover=0,136,255
+ForegroundActive=38,38,38
+ForegroundInactive=100,100,100
+ForegroundLink=38,38,38
+ForegroundNegative=38,38,38
+ForegroundNeutral=38,38,38
+ForegroundNormal=38,38,38
+ForegroundPositive=38,38,38
+ForegroundVisited=38,38,38
+
+[Colors:Tooltip]
+BackgroundAlternate=236,236,238
+BackgroundNormal=246,246,248
+DecorationFocus=0,136,255
+DecorationHover=0,136,255
+ForegroundActive=0,136,255
+ForegroundInactive=128,128,128
+ForegroundLink=0,104,218
+ForegroundNegative=255,56,60
+ForegroundNeutral=255,141,40
+ForegroundNormal=38,38,38
+ForegroundPositive=52,199,89
+ForegroundVisited=203,48,224
+
+[Colors:View]
+BackgroundAlternate=244,245,245
+BackgroundNormal=255,255,255
+DecorationFocus=0,136,255
+DecorationHover=0,136,255
+ForegroundActive=0,136,255
+ForegroundInactive=128,128,128
+ForegroundLink=0,104,218
+ForegroundNegative=255,56,60
+ForegroundNeutral=255,141,40
+ForegroundNormal=38,38,38
+ForegroundPositive=52,199,89
+ForegroundVisited=203,48,224
+
+[Colors:Window]
+BackgroundAlternate=236,236,238
+BackgroundNormal=245,245,247
+DecorationFocus=0,136,255
+DecorationHover=0,136,255
+ForegroundActive=0,136,255
+ForegroundInactive=128,128,128
+ForegroundLink=0,104,218
+ForegroundNegative=255,56,60
+ForegroundNeutral=255,141,40
+ForegroundNormal=38,38,38
+ForegroundPositive=52,199,89
+ForegroundVisited=203,48,224
+
+[General]
+ColorScheme=RingoLight
+Name=Ringo Light
+Name[ja]=macOS ライト
+shadeSortColumn=false
+
+[KDE]
+contrast=4
+
+[WM]
+activeBackground=245,245,247
+activeBlend=38,38,38
+activeForeground=38,38,38
+inactiveBackground=245,245,247
+inactiveBlend=128,128,128
+inactiveForeground=128,128,128

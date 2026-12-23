@@ -1,0 +1,281 @@
+/* このコンピュータについて の外観。Spotlight (apps/spotlight/style.css) と
+ * 同じガラスに揃える。
+ *
+ * このファイルは USER 優先度より 1 段上 (801) で読み込む
+ * (about_this_computer.py の STYLE_PRIORITY)。NixOS 側の gtk.css が USER
+ * 優先度で全ウィンドウに不透明な地を塗っており、アプリ既定の優先度では
+ * 地を透かせないため。そのぶん、ここに書いたものは利用者の gtk.css にも
+ * 勝つ。範囲は .about-window の中に閉じておくこと。
+ *
+ * ガラスの作り方は Spotlight と同じ 3 層:
+ *   1. 面    半透明の地。背後が少し透ける
+ *   2. 艶    上辺だけ明るくする縦のグラデーション
+ *   3. ふち  内側に 1px の白い線 (上辺は強め)。厚みを出す
+ * 背景のぼかしは GTK4 の CSS に無いので、文字が読める濃さに留めている。
+ *
+ * ---- ライトとダーク (2026-09-27) ----------------------------------------
+ *
+ * macOS の「この Mac について」は外観 (ライト / ダーク) に従う。ここも従う。
+ * 下の規則はライトの値で書き、ダークの値はファイル末尾の
+ * @media (prefers-color-scheme: dark) にまとめた。ダークの値は、それまで
+ * ダーク固定だったときの値そのままで、変えていない (2026-10-04 に、透明の端で
+ * 読めない字を 2 つだけ上げた。ファイル末尾のダークの注記)。@media が効くのは
+ * about_this_computer.py の install_style() が provider を
+ * GtkSettings:gtk-interface-color-scheme に束ねているから (束ねないと GTK は
+ * 常にライトとして読む。gtk-4.22.4 gtk/gtkcssprovider.c:554-567)。
+ *
+ * 固定の濃さ (スキーマが読めないときの値。下の「面の濃さ」) は、ライトの
+ * 面をダークより濃くしてある (0.94 と 0.86)。ぼかしが無いので、白い面の
+ * 上の黒い字には背後の暗い壁紙がそのまま重なる。濃くして像を沈める。
+ * スライダーに従うときは逆で、t < 1 ではダークの下限のほうが高い (desktop/APPEARANCE.md 5 章の「自作アプリのガラスの面」)。
+ * 色の出どころは desktop/APPEARANCE.md の 5 (本文 0.85・補助 0.50、
+ * 面の地 rgb(246, 246, 248)、ボタンのカプセル、フォーカスの輪)。
+ *
+ * ---- 面の濃さ (2026-10-04) ------------------------------------------------
+ *
+ * 窓の面 (window.about-window の地) の不透明度は、設定 > 外観 の Liquid Glass
+ * のスライダー (macos-desktop 拡張の glass-tint) に従う。about_this_computer.py
+ * の install_glass が、この上 (802) に面の background-color だけを書いた
+ * provider を重ね、値が変わるたびに作り直す (glass.py)。式はライト
+ * 0.62 + 0.35t (Shell の浮いた面と同じ)、ダーク 0.75 + 0.22t
+ * (desktop/APPEARANCE.md 5 章)。下に書いた 0.94 / 0.86 は、スキーマが
+ * 読めないとき (単体で動かしたときなど) の見た目。
+ *
+ * 透明の端 (ライト 0.62・ダーク 0.75) でも、本文はいちばん厳しい窓 (ライトは
+ * 黒い窓、ダークは白い窓) の上で 4.5:1、補助は約 3:1 を保つ
+ * (tests/test_glass.py)。ダークの下限を Shell より上げたのは、暗い地は白い
+ * 窓の上で明るくなり、白い字との差がすぐ縮むため。本文は名前・表の見出し・
+ * 詳細情報…、補助は機種・表の値と補足・下端の一行。
+ */
+
+/* ---- 窓 ------------------------------------------------------------------ */
+
+/* 地そのもの。不透明度は Liquid Glass のスライダーに従う (冒頭の
+ * 「面の濃さ」)。ここの 0.94 はスキーマが読めないときの値。外側の影
+ * (box-shadow) は GTK の CSD が窓の影に使うのでここでは触らない。艶と
+ * ふちは中の .about-surface に描く。 */
+window.about-window,
+window.about-window:backdrop {
+  font-family: "Geist", "IBM Plex Sans JP", sans-serif;
+  border-radius: 20px;
+  background-color: rgba(246, 246, 248, 0.94);
+  color: rgba(0, 0, 0, 0.85);
+}
+
+.about-window .about-surface {
+  border-radius: 20px;
+  background-color: transparent;
+  background-image: linear-gradient(to bottom,
+    rgba(255, 255, 255, 0.55) 0%,
+    rgba(255, 255, 255, 0.15) 38%,
+    rgba(255, 255, 255, 0.0) 100%);
+  box-shadow:
+    /* ふち。全周に薄く、上辺だけもう 1 本重ねて光らせる。 */
+    inset 0 0 0 1px rgba(255, 255, 255, 0.50),
+    inset 0 1px rgba(255, 255, 255, 0.90),
+    /* 下辺をわずかに沈ませて厚みを閉じる。 */
+    inset 0 -1px rgba(0, 0, 0, 0.05);
+}
+
+.about-window:backdrop .about-surface {
+  background-image: linear-gradient(to bottom,
+    rgba(255, 255, 255, 0.30),
+    rgba(255, 255, 255, 0.0));
+}
+
+/* 見出しの帯は透明にして、信号機だけを地の上に浮かべる。
+ * gtk.css は headerbar にガラスの地と影を付けるので、全部打ち消す。 */
+.about-window headerbar.about-header,
+.about-window headerbar.about-header:backdrop,
+.about-window toolbarview > .top-bar,
+.about-window toolbarview > .top-bar:backdrop {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  min-height: 34px;
+}
+
+/* ---- 中身 ---------------------------------------------------------------- */
+
+/* 左右の余白は about_this_computer.py の SIDE_MARGIN が持つ (列幅の計算に
+ * 使うため)。ここでは下端だけ。 */
+.about-content {
+  padding-bottom: 14px;
+}
+
+.about-illustration {
+  margin-top: 2px;
+  margin-bottom: 12px;
+}
+
+/* 絵の下に来る太字の名前。macOS はここに機種名を出すが、このアプリでは
+ * コンピュータ名 (ホスト名) を出す。 */
+.about-name {
+  color: rgba(0, 0, 0, 0.85);
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: -0.2px;
+}
+
+.about-model {
+  margin-top: 2px;
+  color: rgba(0, 0, 0, 0.50);
+  font-size: 12px;
+}
+
+/* 2 列の表。見出しは右寄せで濃く、値は左寄せで一段薄く (macOS と同じ)。
+ * 値の補足 (「8 コア・16 スレッド」) はマークアップの alpha="55%"
+ * (about_this_computer.py の value_markup)。Pango の alpha は字の色の alpha に
+ * 掛かるのではなく、置き換わる (2026-10-04 に Xvfb の画素で確かめた。0.50 の
+ * 字に 55% を付けると 0.55 で描かれる)。補足は .about-value の色の 0.55 に
+ * なり、ダークでは値 (0.64) より薄いが、ライトでは値 (0.50) より少し濃い。
+ * 色 (RGB) は .about-value から受け継ぐので、外観が変わっても書き直さずに
+ * 済む。 */
+.about-specs {
+  margin-top: 16px;
+  margin-bottom: 16px;
+}
+
+.about-key {
+  color: rgba(0, 0, 0, 0.85);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.about-value {
+  color: rgba(0, 0, 0, 0.50);
+  font-size: 12px;
+}
+
+/* ---- 詳細情報… ----------------------------------------------------------- */
+
+/* macOS の押しボタン。小さなカプセル形のガラス。ライトは白いカプセルに
+ * 細い縁と浅い影 (ヘッダーバーのボタンのカプセルと同じ値)。 */
+.about-window button.about-more {
+  min-height: 24px;
+  padding: 2px 16px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: rgba(0, 0, 0, 0.85);
+  background-color: rgba(255, 255, 255, 0.78);
+  background-image: none;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.10);
+}
+
+.about-window button.about-more:hover {
+  background-color: rgba(255, 255, 255, 0.96);
+  border-color: rgba(0, 0, 0, 0.12);
+}
+
+.about-window button.about-more:active {
+  background-color: rgba(0, 0, 0, 0.06);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.10);
+}
+
+.about-window button.about-more:focus-visible {
+  outline: 3px solid alpha(var(--accent-color), 0.50);
+  outline-offset: 1px;
+}
+
+/* 著作権表示の代わりの一行。補助 (0.50) と同じ濃さ。2026-10-04 までは
+ * 補助より一段薄い 0.40 だったが、面が Liquid Glass の透明の端 (0.62) まで
+ * 薄くなると、黒い窓の上で 2.35:1 しか出ず補助の約 3:1 に届かない (固定の
+ * 0.94 の面でも 2.77:1)。10px と小さいので、補助より薄くする余地は無い。 */
+.about-footer {
+  margin-top: 10px;
+  color: rgba(0, 0, 0, 0.50);
+  font-size: 10px;
+}
+
+/* ---- ダーク ---------------------------------------------------------------
+ *
+ * 2026-09-27 まで常にこの見た目だった (ダーク固定)。値はそのときのまま
+ * (2026-10-04 に、透明の端で読みやすさの約束に届かない字だけを上げた:
+ * 詳細情報… 0.94 → 1.0、下端の一行 0.36 → 0.58)。
+ * 上のライトの規則と同じセレクタで書き直しているので、ここが勝つ。
+ * 上で色を書いた規則を足したら、ここにも同じセレクタで足すこと
+ * (tests/test_style.py がライトとダークの文字色の明暗を比べて止める)。 */
+@media (prefers-color-scheme: dark) {
+  /* 暗いガラス。0.86 はスキーマが読めないときの値で、実際は Liquid Glass
+   * のスライダーに従う (冒頭の「面の濃さ」、0.75〜0.97)。 */
+  window.about-window,
+  window.about-window:backdrop {
+    background-color: rgba(28, 30, 38, 0.86);
+    color: rgba(255, 255, 255, 0.94);
+  }
+
+  .about-window .about-surface {
+    background-image: linear-gradient(to bottom,
+      rgba(255, 255, 255, 0.085) 0%,
+      rgba(255, 255, 255, 0.030) 38%,
+      rgba(255, 255, 255, 0.010) 100%);
+    box-shadow:
+      inset 0 0 0 1px rgba(255, 255, 255, 0.12),
+      inset 0 1px rgba(255, 255, 255, 0.20),
+      inset 0 -1px rgba(0, 0, 0, 0.30);
+  }
+
+  .about-window:backdrop .about-surface {
+    background-image: linear-gradient(to bottom,
+      rgba(255, 255, 255, 0.045),
+      rgba(255, 255, 255, 0.010));
+  }
+
+  .about-name {
+    color: #ffffff;
+  }
+
+  .about-model {
+    color: rgba(235, 235, 245, 0.58);
+  }
+
+  .about-key {
+    color: rgba(255, 255, 255, 0.90);
+  }
+
+  .about-value {
+    color: rgba(235, 235, 245, 0.64);
+  }
+
+  /* 透明なガラスのカプセル。字は純白 (2026-10-04 まで 0.94)。カプセルの地
+   * (0.10) と艶 (字の中ほどで 0.07) が面をさらに明るくするので、透明の端
+   * (0.75) の白い窓の上では 0.94 で 4.34:1 しか出ず、本文の 4.5:1 に届かない
+   * (純白で 4.66:1)。名前 (.about-name) と同じ白にそろえた。 */
+  .about-window button.about-more {
+    color: #ffffff;
+    background-color: rgba(255, 255, 255, 0.10);
+    background-image: linear-gradient(to bottom,
+      rgba(255, 255, 255, 0.12),
+      rgba(255, 255, 255, 0.02));
+    border-color: rgba(255, 255, 255, 0.15);
+    box-shadow:
+      inset 0 1px rgba(255, 255, 255, 0.16),
+      0 2px 6px rgba(0, 0, 0, 0.18);
+  }
+
+  /* 触れている間・押している間は、カプセルの白が濃くなるぶん、透明の端
+   * (0.75) の白い窓の上で字の比が 4.1 / 3.6 まで下がる (字はもう純白)。
+   * 一時の状態なので、カプセルの見た目を優先してそのままにする。 */
+  .about-window button.about-more:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+    border-color: rgba(255, 255, 255, 0.24);
+  }
+
+  .about-window button.about-more:active {
+    background-color: rgba(255, 255, 255, 0.22);
+    box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.24);
+  }
+
+  .about-window button.about-more:focus-visible {
+    outline: 2px solid alpha(var(--accent-color), 0.85);
+  }
+
+  /* 機種 (.about-model) と同じ補助の白。0.36 では透明の端の白い窓の上で
+   * 2.14:1 だった (上のライトの .about-footer と同じ理由)。 */
+  .about-footer {
+    color: rgba(235, 235, 245, 0.58);
+  }
+}

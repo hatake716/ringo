@@ -1,0 +1,61 @@
+/* Ringo PDF Viewer — Liquid Glass & Matugen accent styling */
+
+window.ringo-pdf-window {
+  background-color: rgba(236, 238, 242, 0.96);
+}
+
+.ringo-pdf-header,
+.ringo-pdf-searchbar,
+.ringo-pdf-sidebar {
+  background-color: rgba(246, 246, 248, 0.74);
+}
+
+.ringo-pdf-header {
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: none;
+}
+
+.ringo-pdf-searchbar {
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+  padding: 6px 12px;
+}
+
+.ringo-pdf-sidebar {
+  border-right: 1px solid rgba(0, 0, 0, 0.08);
+}
+
+row.ringo-pdf-thumb-row {
+  border-radius: 10px;
+  padding: 6px;
+  margin: 4px 8px;
+}
+
+row.ringo-pdf-thumb-row:selected {
+  background-color: alpha(@accent_bg_color, 0.20);
+  outline: 2px solid @accent_bg_color;
+}
+
+.ringo-pdf-page-entry {
+  font-feature-settings: "tnum";
+}
+
+@media (prefers-color-scheme: dark) {
+  window.ringo-pdf-window {
+    background-color: rgba(24, 26, 32, 0.96);
+  }
+
+  .ringo-pdf-header,
+  .ringo-pdf-searchbar,
+  .ringo-pdf-sidebar {
+    background-color: rgba(38, 41, 49, 0.74);
+  }
+
+  .ringo-pdf-header,
+  .ringo-pdf-searchbar {
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  .ringo-pdf-sidebar {
+    border-right: 1px solid rgba(255, 255, 255, 0.08);
+  }
+}

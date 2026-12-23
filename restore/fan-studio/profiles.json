@@ -1,0 +1,333 @@
+{
+  "version": 1,
+  "profiles": {
+    "CPU静音・性能両立": {
+      "assignments": {
+        "nct6798-964fb5fa49f4d982-pwm3": {
+          "mode": "curve",
+          "percent": 30,
+          "config": {
+            "type": "graph",
+            "sources": [
+              "cpu"
+            ],
+            "mix": "max",
+            "points": [
+              [
+                30,
+                30
+              ],
+              [
+                45,
+                30
+              ],
+              [
+                55,
+                40
+              ],
+              [
+                65,
+                60
+              ],
+              [
+                72,
+                80
+              ],
+              [
+                78,
+                100
+              ]
+            ],
+            "hysteresis": 3.0,
+            "rise_delay": 1.0,
+            "fall_delay": 12.0,
+            "step_up": 40.0,
+            "step_down": 3.0,
+            "max_percent": 100.0
+          }
+        },
+        "nct6798-964fb5fa49f4d982-pwm4": {
+          "mode": "fixed",
+          "percent": 100,
+          "config": {
+            "type": "linear",
+            "sources": [
+              "cpu"
+            ],
+            "mix": "max",
+            "points": [
+              [
+                30,
+                100
+              ],
+              [
+                78,
+                100
+              ]
+            ],
+            "hysteresis": 0.0,
+            "rise_delay": 0.0,
+            "fall_delay": 0.0,
+            "step_up": 100.0,
+            "step_down": 100.0,
+            "max_percent": 100.0
+          }
+        }
+      }
+    },
+    "CPU・吸気 静音・性能両立": {
+      "assignments": {
+        "nct6798-964fb5fa49f4d982-pwm3": {
+          "mode": "curve",
+          "percent": 30,
+          "config": {
+            "type": "graph",
+            "sources": [
+              "cpu"
+            ],
+            "mix": "max",
+            "points": [
+              [
+                30,
+                30
+              ],
+              [
+                55,
+                30
+              ],
+              [
+                65,
+                40
+              ],
+              [
+                70,
+                50
+              ],
+              [
+                74,
+                65
+              ],
+              [
+                77,
+                85
+              ],
+              [
+                79,
+                100
+              ]
+            ],
+            "hysteresis": 2.0,
+            "rise_delay": 5.0,
+            "fall_delay": 8.0,
+            "step_up": 10.0,
+            "step_down": 3.0,
+            "max_percent": 100.0
+          }
+        },
+        "nct6798-964fb5fa49f4d982-pwm4": {
+          "mode": "curve",
+          "percent": 60,
+          "config": {
+            "type": "graph",
+            "sources": [
+              "cpu"
+            ],
+            "mix": "max",
+            "points": [
+              [
+                30,
+                60
+              ],
+              [
+                70,
+                60
+              ],
+              [
+                74,
+                75
+              ],
+              [
+                78,
+                100
+              ]
+            ],
+            "hysteresis": 2.0,
+            "rise_delay": 2.0,
+            "fall_delay": 15.0,
+            "step_up": 20.0,
+            "step_down": 3.0,
+            "max_percent": 100.0
+          }
+        },
+        "nct6798-964fb5fa49f4d982-pwm5": {
+          "mode": "curve",
+          "percent": 40,
+          "config": {
+            "type": "graph",
+            "sources": [
+              "cpu",
+              "gpu-911dc144155f5fde-edge"
+            ],
+            "mix": "max",
+            "points": [
+              [
+                30,
+                40
+              ],
+              [
+                45,
+                40
+              ],
+              [
+                55,
+                55
+              ],
+              [
+                65,
+                70
+              ],
+              [
+                75,
+                90
+              ]
+            ],
+            "hysteresis": 3.0,
+            "rise_delay": 5.0,
+            "fall_delay": 20.0,
+            "step_up": 25.0,
+            "step_down": 3.0,
+            "max_percent": 90.0
+          }
+        }
+      }
+    },
+    "CPU・吸気 静音・性能両立（調整前・2026-10-29）": {
+      "assignments": {
+        "nct6798-964fb5fa49f4d982-pwm3": {
+          "mode": "curve",
+          "percent": 30,
+          "config": {
+            "type": "graph",
+            "sources": [
+              "cpu"
+            ],
+            "mix": "max",
+            "points": [
+              [
+                30,
+                30
+              ],
+              [
+                45,
+                30
+              ],
+              [
+                55,
+                40
+              ],
+              [
+                65,
+                60
+              ],
+              [
+                72,
+                80
+              ],
+              [
+                78,
+                100
+              ]
+            ],
+            "hysteresis": 3.0,
+            "rise_delay": 1.0,
+            "fall_delay": 12.0,
+            "step_up": 40.0,
+            "step_down": 3.0,
+            "max_percent": 100.0
+          }
+        },
+        "nct6798-964fb5fa49f4d982-pwm4": {
+          "mode": "fixed",
+          "percent": 100,
+          "config": {
+            "type": "linear",
+            "sources": [
+              "cpu"
+            ],
+            "mix": "max",
+            "points": [
+              [
+                30,
+                100
+              ],
+              [
+                78,
+                100
+              ]
+            ],
+            "hysteresis": 0.0,
+            "rise_delay": 0.0,
+            "fall_delay": 0.0,
+            "step_up": 100.0,
+            "step_down": 100.0,
+            "max_percent": 100.0
+          }
+        },
+        "nct6798-964fb5fa49f4d982-pwm5": {
+          "mode": "curve",
+          "percent": 40,
+          "config": {
+            "type": "graph",
+            "sources": [
+              "cpu",
+              "gpu-911dc144155f5fde-edge"
+            ],
+            "mix": "max",
+            "points": [
+              [
+                30,
+                40
+              ],
+              [
+                45,
+                40
+              ],
+              [
+                55,
+                55
+              ],
+              [
+                65,
+                70
+              ],
+              [
+                75,
+                90
+              ]
+            ],
+            "hysteresis": 3.0,
+            "rise_delay": 2.0,
+            "fall_delay": 20.0,
+            "step_up": 25.0,
+            "step_down": 3.0,
+            "max_percent": 90.0
+          }
+        }
+      }
+    }
+  },
+  "metadata": {
+    "nct6798-964fb5fa49f4d982-pwm3": {
+      "alias": "CPUラジエーターファン",
+      "pairing": "nct6798-964fb5fa49f4d982-fan3"
+    },
+    "nct6798-964fb5fa49f4d982-pwm4": {
+      "alias": "水冷ポンプ",
+      "pairing": "nct6798-964fb5fa49f4d982-fan4"
+    },
+    "nct6798-964fb5fa49f4d982-pwm5": {
+      "alias": "前面吸気3台（CHA_FAN2/WP・DC）",
+      "pairing": "nct6798-964fb5fa49f4d982-fan5"
+    }
+  }
+}

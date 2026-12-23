@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <clipPath id="squircle">
+      <rect x="8" y="8" width="240" height="240" rx="52"/>
+    </clipPath>
+    <clipPath id="calBody">
+      <rect x="44" y="44" width="168" height="168" rx="22"/>
+    </clipPath>
+  </defs>
+
+  <g transform="translate(128 128) scale(0.9333333) translate(-128 -128)">
+    <g clip-path="url(#squircle)">
+      <rect x="8" y="8" width="240" height="240" fill="#F5F7FA"/>
+      <g clip-path="url(#calBody)">
+        <!-- White calendar center -->
+        <rect x="44" y="44" width="168" height="168" fill="#FFFFFF"/>
+        <!-- Top bar (blue) -->
+        <rect x="44" y="44" width="128" height="40" fill="#4285F4"/>
+        <!-- Top-right corner (dark blue) -->
+        <rect x="172" y="44" width="40" height="40" fill="#1967D2"/>
+        <!-- Left bar (blue) -->
+        <rect x="44" y="84" width="40" height="88" fill="#4285F4"/>
+        <!-- Right bar (yellow) -->
+        <rect x="172" y="84" width="40" height="88" fill="#FBBC04"/>
+        <!-- Bottom-left corner (green) -->
+        <rect x="44" y="172" width="40" height="40" fill="#188038"/>
+        <!-- Bottom bar (green) -->
+        <rect x="84" y="172" width="88" height="40" fill="#34A853"/>
+        <!-- Bottom-right folded corner (red) -->
+        <polygon points="172,172 212,172 172,212" fill="#EA4335"/>
+      </g>
+      <!-- "31" rendered as clean vector paths -->
+      <g fill="none" stroke="#1A73E8" stroke-width="11" stroke-linecap="round" stroke-linejoin="round">
+        <!-- Digit 3 -->
+        <path d="M 97 109 C 102 103 116 103 121 109 C 125 114 123 123 114 126 L 107 126"/>
+        <path d="M 114 126 C 124 128 126 138 121 144 C 116 151 101 151 96 144"/>
+        <!-- Digit 1 -->
+        <path d="M 139 112 L 151 104 L 151 149"/>
+      </g>
+    </g>
+  </g>
+</svg>

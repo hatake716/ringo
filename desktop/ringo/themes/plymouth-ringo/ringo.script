@@ -1,0 +1,183 @@
+# macOS-style composition using the Ringo emblem synced with greetd.
+
+Window.SetBackgroundTopColor(0.0, 0.0, 0.0);
+Window.SetBackgroundBottomColor(0.0, 0.0, 0.0);
+
+screen.x = Window.GetX();
+screen.y = Window.GetY();
+screen.width = Window.GetWidth();
+screen.height = Window.GetHeight();
+
+short_edge = screen.width;
+if (screen.height < short_edge)
+  short_edge = screen.height;
+
+logo.size = Math.Int(short_edge * 0.12);
+if (logo.size < 96)
+  logo.size = 96;
+if (logo.size > 144)
+  logo.size = 144;
+
+logo.original_image = Image("ringo-logo.png");
+logo.image = logo.original_image.Scale(logo.size, logo.size);
+logo.sprite = Sprite(logo.image);
+logo.x = screen.x + screen.width / 2 - logo.image.GetWidth() / 2;
+logo.y = screen.y + screen.height * 0.43 - logo.image.GetHeight() / 2;
+logo.sprite.SetPosition(logo.x, logo.y, 10);
+logo.live_loaded = 0;
+
+fun reload_live_logo()
+  {
+    live_image = Image("ringo-logo-live.png");
+    if (live_image)
+      {
+        live_w = live_image.GetWidth();
+        live_h = live_image.GetHeight();
+        if (live_w > 0 && live_h > 0)
+          {
+            global.logo.original_image = live_image;
+            global.logo.image = live_image.Scale(global.logo.size, global.logo.size);
+            global.logo.sprite.SetImage(global.logo.image);
+            global.logo.live_loaded = 1;
+          }
+      }
+  }
+
+fun update_status_callback(status)
+  {
+    if (status == "ringo-logo-sync" && !global.logo.live_loaded)
+      reload_live_logo();
+  }
+
+Plymouth.SetUpdateStatusFunction(update_status_callback);
+
+progress.width = Math.Int(screen.width * 0.125);
+if (progress.width < 180)
+  progress.width = 180;
+if (progress.width > 260)
+  progress.width = 260;
+
+progress.height = Math.Int(short_edge * 0.006);
+if (progress.height < 5)
+  progress.height = 5;
+if (progress.height > 8)
+  progress.height = 8;
+
+progress.gap = Math.Int(short_edge * 0.05);
+if (progress.gap < 42)
+  progress.gap = 42;
+if (progress.gap > 60)
+  progress.gap = 60;
+
+progress.x = screen.x + screen.width / 2 - progress.width / 2;
+progress.y = logo.y + logo.image.GetHeight() + progress.gap;
+progress.value = 0.0;
+
+progress.track_original = Image("progress-track.png");
+progress.track_image = progress.track_original.Scale(progress.width, progress.height);
+progress.track_sprite = Sprite(progress.track_image);
+progress.track_sprite.SetPosition(progress.x, progress.y, 10);
+
+progress.fill_original = Image("progress-fill.png");
+progress.fill_sprite = Sprite();
+progress.fill_sprite.SetPosition(progress.x, progress.y, 11);
+progress.fill_sprite.SetOpacity(0);
+
+fun set_progress(value)
+  {
+    if (value < global.progress.value)
+      value = global.progress.value;
+    if (value > 1.0)
+      value = 1.0;
+
+    global.progress.value = value;
+    fill_width = Math.Int(global.progress.width * value);
+
+    if (fill_width > 0)
+      {
+        fill_image = global.progress.fill_original.Scale(fill_width, global.progress.height);
+        global.progress.fill_sprite.SetImage(fill_image);
+        global.progress.fill_sprite.SetOpacity(1);
+      }
+    else
+      global.progress.fill_sprite.SetOpacity(0);
+  }
+
+fun boot_progress_callback(duration, progress_value)
+  {
+    set_progress(progress_value);
+  }
+
+Plymouth.SetBootProgressFunction(boot_progress_callback);
+
+# Keep unlock and recovery prompts usable if this machine gains an encrypted
+# volume later. The normal boot remains free of text.
+prompt.sprite = Sprite();
+prompt.sprite.SetPosition(screen.x, screen.y, 100);
+prompt.bullet_image = progress.fill_original.Scale(8, 8);
+
+fun set_normal_visibility(opacity)
+  {
+    global.logo.sprite.SetOpacity(opacity);
+    global.progress.track_sprite.SetOpacity(opacity);
+    global.progress.fill_sprite.SetOpacity(opacity);
+  }
+
+fun hide_prompt()
+  {
+    global.prompt.sprite.SetOpacity(0);
+    for (index = 0; global.prompt.bullet[index]; index++)
+      global.prompt.bullet[index].sprite.SetOpacity(0);
+  }
+
+fun display_normal_callback()
+  {
+    set_normal_visibility(1);
+    hide_prompt();
+    set_progress(global.progress.value);
+  }
+
+fun display_password_callback(text, bullets)
+  {
+    set_normal_visibility(0);
+
+    prompt_image = Image.Text(text, 0.96, 0.96, 0.97);
+    global.prompt.sprite.SetImage(prompt_image);
+    global.prompt.sprite.SetPosition(
+      global.screen.x + global.screen.width / 2 - prompt_image.GetWidth() / 2,
+      global.screen.y + global.screen.height * 0.48 - prompt_image.GetHeight() / 2,
+      100
+    );
+    global.prompt.sprite.SetOpacity(1);
+
+    bullet_gap = 14;
+    bullets_width = bullets * bullet_gap;
+    for (index = 0; global.prompt.bullet[index] || index < bullets; index++)
+      {
+        if (!global.prompt.bullet[index])
+          {
+            global.prompt.bullet[index].sprite = Sprite(global.prompt.bullet_image);
+          }
+
+        global.prompt.bullet[index].sprite.SetPosition(
+          global.screen.x + global.screen.width / 2 - bullets_width / 2 + index * bullet_gap,
+          global.screen.y + global.screen.height * 0.55,
+          101
+        );
+
+        if (index < bullets)
+          global.prompt.bullet[index].sprite.SetOpacity(1);
+        else
+          global.prompt.bullet[index].sprite.SetOpacity(0);
+      }
+  }
+
+Plymouth.SetDisplayNormalFunction(display_normal_callback);
+Plymouth.SetDisplayPasswordFunction(display_password_callback);
+
+fun quit_callback()
+  {
+    set_progress(1.0);
+  }
+
+Plymouth.SetQuitFunction(quit_callback);

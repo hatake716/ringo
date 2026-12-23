@@ -1,0 +1,528 @@
+//! Dedicated single-instance X compose dialog window and WebKitGTK policy
+//! guards matching `apps/x-viewer/{main.cjs,compose.html,style.css}` (v1.0.6).
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use adw::prelude::*;
+use webkit6::prelude::*;
+
+use crate::core::{
+    NavPolicy, classify_main_frame_response, classify_navigation_uri, is_x_url, parse_web_url,
+    sanitized_user_agent,
+};
+use crate::presentation::{PRESENTATION_CSS, install_presentation_script};
+use crate::style::build_titlebar;
+
+pub const COMPOSE_URL: &str = "https://x.com/compose/post";
+
+pub fn is_ignorable_load_error(err: &glib::Error) -> bool {
+    err.matches(webkit6::NetworkError::Cancelled)
+        || err.matches(webkit6::PolicyError::FrameLoadInterruptedByPolicyChange)
+}
+
+fn apply_nav_policy<E>(decision: &webkit6::PolicyDecision, uri: &str, policy: NavPolicy, on_ext: &E)
+where
+    E: Fn(&str),
+{
+    match policy {
+        NavPolicy::Use => decision.use_(),
+        NavPolicy::IgnoreOnly => decision.ignore(),
+        NavPolicy::OpenExternal => {
+            decision.ignore();
+            on_ext(uri);
+        }
+    }
+}
+
+pub fn install_webview_guards<F, E>(
+    view: &webkit6::WebView,
+    on_same_pane_url: F,
+    on_open_external: E,
+) where
+    F: Fn(&webkit6::WebView, &str) + 'static,
+    E: Fn(&str) + 'static,
+{
+    let on_same = Rc::new(on_same_pane_url);
+    let on_ext = Rc::new(on_open_external);
+
+    view.connect_permission_request(|_, req| {
+        req.deny();
+        true
+    });
+
+    view.connect_decide_policy(move |wv, decision, dtype| match dtype {
+        webkit6::PolicyDecisionType::NavigationAction => {
+            if let Some(nav) = decision.downcast_ref::<webkit6::NavigationPolicyDecision>() {
+                if let Some(mut action) = nav.navigation_action() {
+                    let is_link_click_no_frame =
+                        action.navigation_type() == webkit6::NavigationType::LinkClicked
+                            && action.frame_name().as_deref().map_or(true, str::is_empty);
+                    if let Some(req) = action.request() {
+                        let sec_fetch_dest = req
+                            .http_headers()
+                            .and_then(|h| h.one("Sec-Fetch-Dest"))
+                            .map(|s| s.to_ascii_lowercase());
+                        if let Some(uri) = req.uri() {
+                            let policy = classify_navigation_uri(
+                                uri.as_str(),
+                                sec_fetch_dest.as_deref(),
+                                is_link_click_no_frame,
+                            );
+                            apply_nav_policy(decision, uri.as_str(), policy, &*on_ext);
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        webkit6::PolicyDecisionType::NewWindowAction => {
+            decision.ignore();
+            if let Some(nav) = decision.downcast_ref::<webkit6::NavigationPolicyDecision>() {
+                if let Some(mut action) = nav.navigation_action() {
+                    let user_gesture = action.is_user_gesture();
+                    if let Some(req) = action.request() {
+                        if let Some(uri) = req.uri() {
+                            if is_x_url(uri.as_str()) {
+                                on_same(wv, uri.as_str());
+                            } else if user_gesture && parse_web_url(uri.as_str()).is_some() {
+                                on_ext(uri.as_str());
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        }
+        webkit6::PolicyDecisionType::Response => {
+            if let Some(resp) = decision.downcast_ref::<webkit6::ResponsePolicyDecision>() {
+                if !resp.is_main_frame_main_resource() {
+                    return false;
+                }
+                if let Some(req) = resp.request() {
+                    if let Some(uri) = req.uri() {
+                        let policy = classify_main_frame_response(
+                            uri.as_str(),
+                            resp.is_mime_type_supported(),
+                        );
+                        apply_nav_policy(decision, uri.as_str(), policy, &*on_ext);
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    });
+}
+
+pub fn build_x_webview(session: &webkit6::NetworkSession) -> webkit6::WebView {
+    let settings = webkit6::Settings::new();
+    settings.set_enable_developer_extras(false);
+    settings.set_enable_javascript(true);
+    settings.set_enable_site_specific_quirks(true);
+    settings.set_enable_html5_local_storage(true);
+    settings.set_enable_html5_database(true);
+    settings.set_javascript_can_open_windows_automatically(false);
+    settings.set_allow_top_navigation_to_data_urls(false);
+    settings.set_enable_back_forward_navigation_gestures(false);
+    settings.set_default_font_family("Sans");
+    if let Some(raw_ua) = settings.user_agent() {
+        if let Some(ua) = sanitized_user_agent(raw_ua.as_str()) {
+            if ua != raw_ua.as_str() {
+                settings.set_user_agent(Some(&ua));
+            }
+        }
+    }
+
+    let ucm = webkit6::UserContentManager::new();
+    let sheet = webkit6::UserStyleSheet::new(
+        PRESENTATION_CSS,
+        webkit6::UserContentInjectedFrames::TopFrame,
+        webkit6::UserStyleLevel::User,
+        &[],
+        &[],
+    );
+    ucm.add_style_sheet(&sheet);
+
+    let view = webkit6::WebView::builder()
+        .network_session(session)
+        .settings(&settings)
+        .user_content_manager(&ucm)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    let black = gtk::gdk::RGBA::BLACK;
+    view.set_background_color(&black);
+    view
+}
+
+pub struct ComposeState {
+    pub window: adw::Window,
+    pub view: webkit6::WebView,
+    status_label: gtk::Label,
+    cover_box: gtk::Box,
+    retry_btn: gtk::Button,
+    reopen_btn: gtk::Button,
+    failed: Rc<Cell<bool>>,
+    ever_ready: Rc<Cell<bool>>,
+    deadline: Rc<Cell<Instant>>,
+    timer_id: RefCell<Option<glib::SourceId>>,
+}
+
+#[derive(Clone, Default)]
+pub struct ComposeController {
+    inner: Rc<RefCell<Option<Rc<ComposeState>>>>,
+}
+
+impl ComposeController {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.inner.borrow().is_some()
+    }
+
+    pub fn close_if_open(&self) {
+        let st = self.inner.borrow().as_ref().cloned();
+        if let Some(st) = st {
+            st.window.close();
+        }
+    }
+
+    pub fn reload_for_auth_change(&self) {
+        let st = self.inner.borrow().as_ref().cloned();
+        if let Some(st) = st {
+            Self::navigate(&st, COMPOSE_URL);
+            st.status_label
+                .set_text("ログイン状態が変わったため、投稿画面を再読み込みしました。");
+            st.status_label.remove_css_class("xviewer-notice-error");
+        }
+    }
+
+    fn say(
+        st: &ComposeState,
+        message: &str,
+        error: bool,
+        retry: bool,
+        reopen: bool,
+        show_page: bool,
+    ) {
+        st.status_label.set_text(message);
+        if error {
+            st.status_label.add_css_class("xviewer-notice-error");
+        } else {
+            st.status_label.remove_css_class("xviewer-notice-error");
+        }
+        st.retry_btn.set_visible(retry);
+        st.reopen_btn.set_visible(reopen);
+        st.cover_box.set_visible(!show_page);
+    }
+
+    fn navigate(st: &ComposeState, url: &str) {
+        if !is_x_url(url) {
+            return;
+        }
+        st.failed.set(false);
+        st.ever_ready.set(false);
+        st.deadline.set(Instant::now() + Duration::from_secs(15));
+        Self::say(st, "読み込み中…", false, false, false, false);
+        st.view.load_uri(url);
+    }
+
+    fn check(st: &Rc<ComposeState>) {
+        if st.failed.get() {
+            st.cover_box.set_visible(true);
+            return;
+        }
+        let st_c = Rc::clone(st);
+        let script = install_presentation_script("compose-window");
+        st.view
+            .evaluate_javascript(&script, None, None, gio::Cancellable::NONE, move |res| {
+                if st_c.failed.get() {
+                    st_c.cover_box.set_visible(true);
+                    return;
+                }
+                let result = match res {
+                    Ok(val) => val.to_str().to_string(),
+                    Err(_) => "waiting".to_string(),
+                };
+                match result.as_str() {
+                    "ready" => {
+                        st_c.ever_ready.set(true);
+                        Self::say(&st_c, "Xの公式投稿画面です。", false, false, false, true);
+                    }
+                    "editing" => {
+                        Self::say(&st_c, "Xの公式投稿画面です。", false, false, false, true);
+                    }
+                    "login" => {
+                        Self::say(
+                            &st_c,
+                            "Xにログインしていません。「おすすめ」列でログインしてから「投稿」を開き直してください。",
+                            true,
+                            false,
+                            false,
+                            false,
+                        );
+                    }
+                    "page" => {
+                        Self::say(
+                            &st_c,
+                            "このページでは投稿できません。",
+                            true,
+                            true,
+                            false,
+                            false,
+                        );
+                    }
+                    "waiting" => {
+                        if !st_c.ever_ready.get() && Instant::now() > st_c.deadline.get() {
+                            Self::say(
+                                &st_c,
+                                "投稿画面を開けませんでした。「再試行」で読み込み直してください。",
+                                true,
+                                true,
+                                false,
+                                false,
+                            );
+                        } else if st_c.ever_ready.get() {
+                            Self::say(&st_c, "Xの公式投稿画面です。", false, false, false, true);
+                        } else {
+                            Self::say(&st_c, "読み込み中…", false, false, false, false);
+                        }
+                    }
+                    _ => {
+                        if st_c.ever_ready.get() {
+                            Self::say(
+                                &st_c,
+                                "投稿画面を閉じました。もう一度投稿する場合は「もう一度投稿」を押してください。",
+                                false,
+                                false,
+                                true,
+                                false,
+                            );
+                        } else if Instant::now() > st_c.deadline.get() {
+                            Self::say(
+                                &st_c,
+                                "投稿画面を開けませんでした。「再試行」で読み込み直してください。",
+                                true,
+                                true,
+                                false,
+                                false,
+                            );
+                        } else {
+                            Self::say(&st_c, "読み込み中…", false, false, false, false);
+                        }
+                    }
+                }
+            });
+    }
+
+    pub fn open(
+        &self,
+        parent: &adw::ApplicationWindow,
+        session: &webkit6::NetworkSession,
+        open_external: Rc<dyn Fn(&str)>,
+        smoke_skip_remote: bool,
+    ) {
+        if let Some(existing) = self.inner.borrow().as_ref().cloned() {
+            existing.window.unminimize();
+            existing.window.present();
+            return;
+        }
+
+        let win = adw::Window::builder()
+            .title("投稿")
+            .default_width(600)
+            .default_height(720)
+            .transient_for(parent)
+            .build();
+        win.set_size_request(420, 400);
+        win.set_decorated(false);
+        win.add_css_class("compose-root");
+
+        let root_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root_box.append(&build_titlebar("投稿", false));
+
+        let compose_bar = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        compose_bar.add_css_class("xviewer-compose-bar");
+
+        let title = gtk::Label::new(Some("投稿"));
+        title.add_css_class("xviewer-compose-title");
+        compose_bar.append(&title);
+
+        let status_label = gtk::Label::new(Some("読み込み中…"));
+        status_label.set_xalign(0.0);
+        status_label.set_hexpand(true);
+        status_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        status_label.add_css_class("xviewer-compose-status");
+        compose_bar.append(&status_label);
+
+        let retry_btn = gtk::Button::with_label("再試行");
+        retry_btn.add_css_class("xviewer-btn");
+        retry_btn.set_valign(gtk::Align::Center);
+        retry_btn.set_visible(false);
+        compose_bar.append(&retry_btn);
+
+        let reopen_btn = gtk::Button::with_label("もう一度投稿");
+        reopen_btn.add_css_class("xviewer-btn");
+        reopen_btn.set_valign(gtk::Align::Center);
+        reopen_btn.set_visible(false);
+        compose_bar.append(&reopen_btn);
+
+        root_box.append(&compose_bar);
+
+        let view = build_x_webview(session);
+
+        let overlay = gtk::Overlay::new();
+        overlay.set_hexpand(true);
+        overlay.set_vexpand(true);
+        overlay.set_child(Some(&view));
+
+        let cover_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        cover_box.set_hexpand(true);
+        cover_box.set_vexpand(true);
+        cover_box.add_css_class("xviewer-compose-cover");
+
+        overlay.add_overlay(&cover_box);
+        root_box.append(&overlay);
+        win.set_content(Some(&root_box));
+
+        let state = Rc::new(ComposeState {
+            window: win.clone(),
+            view: view.clone(),
+            status_label,
+            cover_box,
+            retry_btn: retry_btn.clone(),
+            reopen_btn: reopen_btn.clone(),
+            failed: Rc::new(Cell::new(false)),
+            ever_ready: Rc::new(Cell::new(false)),
+            deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(15))),
+            timer_id: RefCell::new(None),
+        });
+
+        *self.inner.borrow_mut() = Some(Rc::clone(&state));
+
+        {
+            let st = Rc::clone(&state);
+            retry_btn.connect_clicked(move |_| Self::navigate(&st, COMPOSE_URL));
+        }
+        {
+            let st = Rc::clone(&state);
+            reopen_btn.connect_clicked(move |_| Self::navigate(&st, COMPOSE_URL));
+        }
+
+        {
+            let st_nav = Rc::clone(&state);
+            let ext_c = Rc::clone(&open_external);
+            install_webview_guards(
+                &view,
+                move |_, uri| Self::navigate(&st_nav, uri),
+                move |uri| ext_c(uri),
+            );
+        }
+
+        {
+            let st = Rc::clone(&state);
+            view.connect_load_changed(move |_, event| match event {
+                webkit6::LoadEvent::Started => {
+                    st.failed.set(false);
+                    Self::say(&st, "読み込み中…", false, false, false, false);
+                }
+                webkit6::LoadEvent::Committed | webkit6::LoadEvent::Finished => {
+                    if !st.failed.get() {
+                        Self::check(&st);
+                    }
+                }
+                _ => {}
+            });
+        }
+        {
+            let st = Rc::clone(&state);
+            view.connect_uri_notify(move |_| Self::check(&st));
+        }
+        {
+            let st = Rc::clone(&state);
+            view.connect_load_failed(move |_, _, _, err| {
+                if is_ignorable_load_error(err) {
+                    return true;
+                }
+                st.failed.set(true);
+                Self::say(
+                    &st,
+                    "接続できません。「再試行」で読み込み直してください。",
+                    true,
+                    true,
+                    false,
+                    false,
+                );
+                true
+            });
+        }
+        {
+            let st = Rc::clone(&state);
+            view.connect_web_process_terminated(move |_, _| {
+                st.failed.set(true);
+                Self::say(
+                    &st,
+                    "投稿画面が停止しました。「再試行」で読み込み直してください。",
+                    true,
+                    true,
+                    false,
+                    false,
+                );
+            });
+        }
+
+        let key_ctrl = gtk::EventControllerKey::new();
+        key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
+        {
+            let st = Rc::clone(&state);
+            key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+                let is_ctrl = mods.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+                if is_ctrl && matches!(key, gtk::gdk::Key::r | gtk::gdk::Key::R) {
+                    Self::navigate(&st, COMPOSE_URL);
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        win.add_controller(key_ctrl);
+
+        let tid = glib::timeout_add_local(Duration::from_millis(700), {
+            let weak_st = Rc::downgrade(&state);
+            move || {
+                let Some(st) = weak_st.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                if !smoke_skip_remote {
+                    Self::check(&st);
+                }
+                glib::ControlFlow::Continue
+            }
+        });
+        *state.timer_id.borrow_mut() = Some(tid);
+
+        {
+            let controller = self.clone();
+            let weak_st = Rc::downgrade(&state);
+            win.connect_close_request(move |_| {
+                if let Some(st) = weak_st.upgrade() {
+                    if let Some(id) = st.timer_id.borrow_mut().take() {
+                        id.remove();
+                    }
+                }
+                *controller.inner.borrow_mut() = None;
+                glib::Propagation::Proceed
+            });
+        }
+
+        win.present();
+        if !smoke_skip_remote {
+            view.load_uri(COMPOSE_URL);
+        }
+    }
+}

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist gettext-domain="fullscreen-space">
+  <schema id="org.ringo.shell.extensions.fullscreen-space"
+          path="/org/ringo/shell/extensions/fullscreen-space/">
+    <key name="toggle-fullscreen-space" type="as">
+      <default><![CDATA[['<Control><Super>f']]]></default>
+      <summary>Toggle fullscreen in its own Space</summary>
+      <description>
+        Move the focused window to a new workspace and make it fullscreen.
+        Pressing the shortcut again restores the window to its original
+        workspace. Mirrors Control+Command+F on macOS.
+      </description>
+    </key>
+  </schema>
+</schemalist>

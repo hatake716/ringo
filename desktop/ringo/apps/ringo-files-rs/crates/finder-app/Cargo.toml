@@ -1,0 +1,32 @@
+[package]
+name = "finder-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Files(RS) file manager in Rust (GTK4 + libadwaita)"
+
+[[bin]]
+name = "files-rs"
+path = "src/main.rs"
+
+[dependencies]
+adw.workspace = true
+cairo.workspace = true
+chrono.workspace = true
+finder-model = { path = "../finder-model" }
+finder-ops = { path = "../finder-ops" }
+finder-preview = { path = "../finder-preview" }
+finder-volumes = { path = "../finder-volumes" }
+gdk.workspace = true
+gdk-pixbuf.workspace = true
+gio.workspace = true
+glib.workspace = true
+gtk.workspace = true
+libc.workspace = true
+pango.workspace = true
+percent-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

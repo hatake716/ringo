@@ -1,0 +1,124 @@
+/* Ringo Calculator — Liquid Glass & Matugen accent styling */
+
+window.ringo-calc-window {
+  background-color: rgba(246, 246, 248, 0.88);
+}
+
+.ringo-calc-header {
+  background-color: rgba(246, 246, 248, 0.72);
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: none;
+}
+
+.ringo-calc-display-card {
+  background-color: rgba(255, 255, 255, 0.55);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  border-radius: 16px;
+  padding: 12px 16px;
+}
+
+.ringo-calc-expr-entry {
+  font-size: 14px;
+  color: alpha(currentColor, 0.65);
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+  min-height: 22px;
+}
+
+.ringo-calc-result-label {
+  font-size: 38px;
+  font-weight: 300;
+  font-feature-settings: "tnum";
+}
+
+.ringo-calc-error-label {
+  font-size: 12px;
+  color: @error_color;
+}
+
+button.ringo-calc-key {
+  border-radius: 14px;
+  font-size: 18px;
+  font-weight: 500;
+  min-height: 50px;
+  background-color: rgba(255, 255, 255, 0.78);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: none;
+  transition: background-color 120ms ease;
+}
+
+button.ringo-calc-key:hover {
+  background-color: rgba(255, 255, 255, 0.94);
+}
+
+button.ringo-calc-key-fn {
+  background-color: rgba(226, 228, 234, 0.78);
+  font-size: 15px;
+}
+
+button.ringo-calc-key-fn:hover {
+  background-color: rgba(214, 217, 226, 0.92);
+}
+
+button.ringo-calc-key-op {
+  background-color: @accent_bg_color;
+  color: @accent_fg_color;
+  border-color: alpha(@accent_bg_color, 0.6);
+  font-size: 20px;
+  font-weight: 600;
+}
+
+button.ringo-calc-key-op:hover {
+  background-color: shade(@accent_bg_color, 1.08);
+}
+
+button.ringo-calc-key-op:active {
+  background-color: shade(@accent_bg_color, 0.90);
+}
+
+button.ringo-calc-mode-pill {
+  border-radius: 999px;
+  font-size: 12px;
+  padding: 2px 10px;
+  min-height: 26px;
+}
+
+.ringo-calc-history-item {
+  border-radius: 10px;
+  padding: 6px 10px;
+}
+
+@media (prefers-color-scheme: dark) {
+  window.ringo-calc-window {
+    background-color: rgba(38, 41, 49, 0.88);
+  }
+
+  .ringo-calc-header {
+    background-color: rgba(38, 41, 49, 0.72);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  .ringo-calc-display-card {
+    background-color: rgba(20, 22, 28, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  button.ringo-calc-key {
+    background-color: rgba(68, 72, 84, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+  }
+
+  button.ringo-calc-key:hover {
+    background-color: rgba(84, 89, 104, 0.90);
+  }
+
+  button.ringo-calc-key-fn {
+    background-color: rgba(52, 55, 65, 0.86);
+  }
+
+  button.ringo-calc-key-fn:hover {
+    background-color: rgba(66, 70, 82, 0.94);
+  }
+}

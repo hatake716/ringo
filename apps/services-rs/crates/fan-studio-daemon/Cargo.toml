@@ -1,0 +1,13 @@
+[package]
+name = "fan-studio-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fan-studio-daemon"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"

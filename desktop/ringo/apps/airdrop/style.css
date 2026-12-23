@@ -1,0 +1,600 @@
+/* AirDrop の外観。Finder の AirDrop 画面と、Nix-Spotlight のガラスに寄せる。
+ *
+ * このファイルは airdrop.py が USER 優先度 + 1 (801) で読み込む。
+ * デスクトップのテーマ gtk4-macos.css が USER (800) で全ウィンドウの地を
+ * 不透明な @liquid_window で塗るため、通常の APPLICATION (600) では何を
+ * 書いても半透明にならない。優先度を上げた代わりに、規則は必ず
+ * .airdrop-window の配下に書くこと (他のアプリへは読み込まれないが、
+ * 同じ窓の中のテーマの規則をすべて上書きしてしまうため、範囲を絞る)。
+ *
+ * 質感は Spotlight と同じ 3 層:
+ *   1. 面    半透明の地
+ *   2. 艶    上辺だけ明るくする縦のグラデーション
+ *   3. ふち  inset の白い線で厚みを出す
+ *
+ * 窓の角丸は 20px。macos-desktop 拡張の rounded-corners.js が org.nixos.*
+ * の窓を 20px で切り抜くので、GTK 側の角丸もそれに揃えて縁を二重にしない。
+ * 影と角丸の関係: blur 半径が border-radius を超えると角が崩れる。
+ * アバターは半径 48px なので、影の blur はそれより小さく保つ。
+ *
+ * ---- ライトとダーク (2026-09-27) ----------------------------------------
+ *
+ * macOS の AirDrop の画面は外観 (ライト / ダーク) に従う。ここも従う。
+ * 下の規則はライトの値で書き、ダークの値はファイル末尾の
+ * @media (prefers-color-scheme: dark) にまとめた。ダークの値は、それまで
+ * ダーク固定だったときの値そのままで、変えていない (2026-10-04 に、透明の端で
+ * 読めない字だけを上げた。ファイル末尾のダークの注記)。@media が効くのは
+ * airdrop.py の install_style() が provider を
+ * GtkSettings:gtk-interface-color-scheme に束ねているから (束ねないと GTK は
+ * 常にライトとして読む。gtk-4.22.4 gtk/gtkcssprovider.c:554-567)。
+ *
+ * ---- 面の濃さ (2026-10-04) ------------------------------------------------
+ *
+ * 窓の面 (window.airdrop-window) の不透明度は、設定 > 外観 の Liquid Glass の
+ * スライダー (macos-desktop 拡張の glass-tint) に従う。airdrop.py の
+ * install_glass が、この上 (802) に窓の background-color だけを書いた
+ * provider を重ね、値が変わるたびに作り直す (glass.py)。式はライト
+ * 0.62 + 0.35t (Shell の浮いた面と同じ)、ダーク 0.75 + 0.22t
+ * (desktop/APPEARANCE.md 5 章)。下に書いた 0.94 / 0.82 は、スキーマが
+ * 読めないとき (単体で動かしたときなど) の見た目。:backdrop の規則も同じ地
+ * なので、glass.py の provider は窓の規則 1 つで両方を置き換える (優先度の
+ * 違う provider の間では、詳細度に関係なく優先度の高いほうが勝つ)。
+ *
+ * 透明の端 (ライト 0.62・ダーク 0.75) でも、本文はいちばん厳しい窓 (ライトは
+ * 黒い窓、ダークは白い窓) の上で 4.5:1、補助は約 3:1 を保つ
+ * (tests/test_glass.py)。ダークの下限を Shell より上げたのは、暗い地は白い
+ * 窓の上で明るくなり、白い字との差がすぐ縮むため。届かなかった字だけを
+ * 2026-10-04 に直した (注意の一行・見出しの帯の副題・受け入れの区分・ダークの
+ * 2 つの見出し。各規則の注記)。
+ *
+ * 固定の濃さ (スキーマが読めないとき) では、ライトの面はダークより濃い
+ * (0.94 と 0.82)。ぼかしが無いので、白い面の上の黒い字には背後の暗い壁紙が
+ * そのまま重なる。濃くして像を沈める。スライダーに従うときは逆で、t < 1 ではダークの下限のほうが高い (desktop/APPEARANCE.md 5 章の「自作アプリのガラスの面」)。
+ * 色の出どころは desktop/APPEARANCE.md の 5 (本文 0.85・補助 0.50・薄い 0.26・
+ * 区切り線 0.10、アクセント #0088ff、面の地 rgb(246, 246, 248))。
+ * 青い地に白い字を置くのは、この 801 の規則が地も塗る所 (送れる端末・選んだ
+ * 区分ボタン) だけにしてある。
+ */
+
+/* ---- 窓 ------------------------------------------------------------------- */
+
+/* 窓の面。不透明度は Liquid Glass のスライダーに従う (冒頭の「面の濃さ」)。
+ * ここの 0.94 はスキーマが読めないときの値。 */
+window.airdrop-window,
+window.airdrop-window:backdrop {
+  border-radius: 20px;
+  background-color: rgba(246, 246, 248, 0.94);
+  background-image: linear-gradient(to bottom,
+    rgba(255, 255, 255, 0.55) 0%,
+    rgba(255, 255, 255, 0.15) 38%,
+    rgba(0, 0, 0, 0.02) 100%);
+  color: rgba(0, 0, 0, 0.85);
+}
+
+/* 見出しの帯は窓の面に溶かす。Finder の AirDrop 画面は、帯と中身の境目を
+ * 線ではなく明るさの差だけで分けている。 */
+window.airdrop-window headerbar,
+window.airdrop-window headerbar:backdrop,
+window.airdrop-window toolbarview > .top-bar,
+window.airdrop-window toolbarview > .top-bar:backdrop {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  border: none;
+}
+
+/* 見出しの帯の副題 (「KDE Connect に接続できません」「2 台に送信できます」)。
+ * libadwaita は副題に opacity: var(--dim-opacity) (55%) を掛け、見出しの帯の
+ * 字 (テーマの --headerbar-fg-color、ライトは 0.85) から受け継ぐ色が実効 0.47
+ * まで薄まる。透明の端の黒い窓の上で
+ * 2.8:1 になり、補助の 3:1 を割る。打ち消して補助の色を直に書く。 */
+.airdrop-window windowtitle .subtitle {
+  color: rgba(0, 0, 0, 0.50);
+  opacity: 1;
+}
+
+window.airdrop-window toolbarview,
+window.airdrop-window scrolledwindow,
+window.airdrop-window stack,
+window.airdrop-window statuspage,
+window.airdrop-window statuspage > scrolledwindow > viewport {
+  background-color: transparent;
+}
+
+/* ---- 待機中の送る中身 ----------------------------------------------------- */
+
+.airdrop-window .airdrop-pending {
+  padding: 10px 10px 10px 14px;
+  border-radius: 14px;
+  background-color: alpha(var(--accent-bg-color), 0.10);
+  background-image: linear-gradient(to bottom,
+    rgba(255, 255, 255, 0.50),
+    rgba(255, 255, 255, 0.0));
+  border: 1px solid alpha(var(--accent-bg-color), 0.40);
+  box-shadow: inset 0 1px rgba(255, 255, 255, 0.70);
+}
+
+.airdrop-window .airdrop-pending-icon {
+  color: var(--accent-color);
+}
+
+.airdrop-window .airdrop-pending-heading {
+  color: rgba(0, 0, 0, 0.50);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.airdrop-window .airdrop-pending-label {
+  color: rgba(0, 0, 0, 0.85);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.airdrop-window .airdrop-pending-hint {
+  color: rgba(0, 0, 0, 0.55);
+  font-size: 11px;
+}
+
+/* ---- 近くのデバイス ------------------------------------------------------- */
+
+/* 背後の同心円。AirDrop の「電波が広がる」意匠を、中身の邪魔にならない
+ * 濃さで敷く。中心は下端 (説明文の上の紋章) に置き、そこから広がって
+ * 見えるようにする。 */
+.airdrop-window .airdrop-stage-scroller {
+  background-image: repeating-radial-gradient(circle at 50% 108%,
+    rgba(0, 0, 0, 0.0) 0px,
+    rgba(0, 0, 0, 0.0) 78px,
+    rgba(0, 0, 0, 0.05) 79px,
+    rgba(0, 0, 0, 0.0) 81px,
+    rgba(0, 0, 0, 0.0) 96px);
+}
+
+.airdrop-window .airdrop-section {
+  color: rgba(0, 0, 0, 0.50);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+}
+
+.airdrop-window button.airdrop-device {
+  padding: 10px 8px 8px 8px;
+  min-width: 118px;
+  border-radius: 18px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  border: none;
+  transition: background-color 120ms ease-out;
+}
+
+.airdrop-window button.airdrop-device:hover {
+  background-color: rgba(0, 0, 0, 0.05);
+}
+
+.airdrop-window button.airdrop-device:active {
+  background-color: rgba(0, 0, 0, 0.08);
+}
+
+/* ファイルを重ねている間。GTK が :drop(active) を付ける。 */
+.airdrop-window button.airdrop-device:drop(active) {
+  background-color: alpha(var(--accent-bg-color), 0.12);
+  box-shadow: none;
+}
+
+/* 送れない端末は灰色の円盤に白い記号 (macOS の連絡先の頭文字の円と同じ)。 */
+.airdrop-window .airdrop-avatar {
+  min-width: 96px;
+  min-height: 96px;
+  border-radius: 48px;
+  color: rgba(255, 255, 255, 0.95);
+  background-image: linear-gradient(to bottom, #b4b9c3, #8e939d);
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  box-shadow:
+    inset 0 1px rgba(255, 255, 255, 0.40),
+    inset 0 -1px rgba(0, 0, 0, 0.10),
+    0 6px 14px rgba(0, 0, 0, 0.16);
+  transition: box-shadow 160ms ease-out;
+}
+
+/* 送れる端末はアクセントのガラス。どちらの外観でも同じ色にする (白い地の上でも
+ * 暗い地の上でも、モード対応の前景が読める濃さ)。 */
+.airdrop-window .airdrop-device.sendable .airdrop-avatar {
+  color: var(--accent-fg-color);
+  background-image: linear-gradient(to bottom,
+    color-mix(in srgb, var(--accent-bg-color) 85%, white),
+    var(--accent-bg-color));
+  border-color: rgba(255, 255, 255, 0.26);
+}
+
+.airdrop-window .airdrop-device:drop(active) .airdrop-avatar {
+  box-shadow:
+    inset 0 1px rgba(255, 255, 255, 0.30),
+    0 0 0 4px alpha(var(--accent-bg-color), 0.95),
+    0 0 0 9px alpha(var(--accent-bg-color), 0.28),
+    0 6px 14px rgba(0, 0, 0, 0.16);
+}
+
+/* 送る中身を抱えていて、送り先がこの 1 台に決まっているとき。
+ * 押せば送れることを、ゆっくり広がる輪で知らせる (勝手には送らない)。
+ * 輪の色と接地影が外観で違うので、キーフレームを 2 つ持つ
+ * (ダークは下の @media で airdrop-ready-pulse に差し替える)。 */
+@keyframes airdrop-ready-pulse-light {
+  from {
+    box-shadow:
+      inset 0 1px rgba(255, 255, 255, 0.30),
+      0 0 0 3px alpha(var(--accent-bg-color), 0.95),
+      0 0 0 3px alpha(var(--accent-bg-color), 0.45),
+      0 6px 14px rgba(0, 0, 0, 0.16);
+  }
+  to {
+    box-shadow:
+      inset 0 1px rgba(255, 255, 255, 0.30),
+      0 0 0 3px alpha(var(--accent-bg-color), 0.95),
+      0 0 0 16px alpha(var(--accent-bg-color), 0.0),
+      0 6px 14px rgba(0, 0, 0, 0.16);
+  }
+}
+
+@keyframes airdrop-ready-pulse {
+  from {
+    box-shadow:
+      inset 0 1px rgba(255, 255, 255, 0.30),
+      0 0 0 3px alpha(var(--accent-bg-color), 0.95),
+      0 0 0 3px alpha(var(--accent-bg-color), 0.45),
+      0 6px 14px rgba(0, 0, 0, 0.34);
+  }
+  to {
+    box-shadow:
+      inset 0 1px rgba(255, 255, 255, 0.30),
+      0 0 0 3px alpha(var(--accent-bg-color), 0.95),
+      0 0 0 16px alpha(var(--accent-bg-color), 0.0),
+      0 6px 14px rgba(0, 0, 0, 0.34);
+  }
+}
+
+.airdrop-window .airdrop-device.ready .airdrop-avatar {
+  animation: airdrop-ready-pulse-light 1.8s ease-out infinite;
+}
+
+.airdrop-window .airdrop-device.sending .airdrop-avatar {
+  opacity: 0.7;
+}
+
+.airdrop-window .airdrop-device.share-off .airdrop-avatar {
+  opacity: 0.72;
+}
+
+/* 到達できない端末は薄く。押せない (insensitive) ことはテーマ任せにせず
+ * ここで明示する。テーマの :disabled は文字色しか変えない。 */
+.airdrop-window button.airdrop-device.offline,
+.airdrop-window button.airdrop-device:disabled {
+  opacity: 0.5;
+  background-color: transparent;
+}
+
+/* ライトだけ: 薄くするのを円盤と名前に限る (2026-09-27 のギャラリーの
+ * 見直し)。
+ *
+ * 上の opacity 0.5 に、libadwaita 1.9.3 の button:disabled の
+ * filter: opacity(var(--disabled-opacity)) (50%) が重なり、全体が 0.25 に
+ * なる。ライトでは「リビングのテレビ / オフライン」が #e8 の地に #c1 前後
+ * (約 1.5:1) で、ほとんど消えていた。ボタンごと薄めるのをやめ、円盤は
+ * 0.45 で沈め、名前は黒 0.85 × 0.59 ≒ 0.50 (窓の地 #ee の上で計算 3.9:1)、
+ * 状態の字は元の黒 0.50 のままにする。送れる端末 (名前 0.85・状態 0.62)
+ * より一段薄く、それでも 3:1 を割らない (Xvfb の撮影で字の最も濃い画素が
+ * 名前 4.3:1・状態 4.1:1。変える前は 1.5:1・1.3:1)。面が Liquid Glass の
+ * 透明の端 (0.62) まで透けて黒い窓が下にあっても、名前は計算で 3.0:1
+ * (tests/test_glass.py)。
+ * 字は color でなく opacity で薄める。色の規則にはダークの対が要る
+ * (tests/test_style.py) が、ダークは 2026-09-27 までの見た目 (約 1.8:1) の
+ * まま変えない約束 (desktop/APPEARANCE.md §7) なので、ここはライトに閉じる。 */
+@media (prefers-color-scheme: light) {
+  .airdrop-window button.airdrop-device.offline,
+  .airdrop-window button.airdrop-device:disabled {
+    opacity: 1;
+    filter: none;
+  }
+
+  .airdrop-window button.airdrop-device.offline .airdrop-avatar,
+  .airdrop-window button.airdrop-device:disabled .airdrop-avatar {
+    opacity: 0.45;
+  }
+
+  .airdrop-window button.airdrop-device.offline .airdrop-device-name,
+  .airdrop-window button.airdrop-device:disabled .airdrop-device-name {
+    opacity: 0.59;
+  }
+}
+
+.airdrop-window .airdrop-device-name {
+  color: rgba(0, 0, 0, 0.85);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.airdrop-window .airdrop-device-status {
+  color: rgba(0, 0, 0, 0.50);
+  font-size: 11px;
+}
+
+.airdrop-window .airdrop-device.sendable .airdrop-device-status {
+  color: rgba(0, 0, 0, 0.62);
+}
+
+.airdrop-window .airdrop-battery-icon {
+  color: rgba(0, 0, 0, 0.55);
+}
+
+.airdrop-window .airdrop-muted {
+  color: rgba(0, 0, 0, 0.50);
+}
+
+/* ---- 空の状態 ------------------------------------------------------------- */
+
+.airdrop-window statuspage.airdrop-empty > scrolledwindow > viewport > box > .icon,
+.airdrop-window statuspage.airdrop-empty .icon {
+  color: rgba(0, 0, 0, 0.26);
+}
+
+.airdrop-window statuspage.airdrop-empty .title {
+  color: rgba(0, 0, 0, 0.85);
+  font-size: 18px;
+}
+
+.airdrop-window statuspage.airdrop-empty .description {
+  color: rgba(0, 0, 0, 0.55);
+}
+
+/* ---- 下端 ----------------------------------------------------------------- */
+
+.airdrop-window .airdrop-footer {
+  padding: 14px 20px 16px 20px;
+  border-top: 1px solid rgba(0, 0, 0, 0.10);
+  background-color: rgba(0, 0, 0, 0.02);
+}
+
+.airdrop-window .airdrop-emblem {
+  -gtk-icon-shadow: 0 3px 8px rgba(0, 0, 0, 0.18);
+}
+
+.airdrop-window .airdrop-hint {
+  color: rgba(0, 0, 0, 0.60);
+  font-size: 12px;
+}
+
+.airdrop-window .airdrop-accept-label {
+  color: rgba(0, 0, 0, 0.55);
+  font-size: 12px;
+}
+
+/* 注意の一行。APPEARANCE.md の橙 (#ff8d28) は白い地の上の 11px の字には
+ * 薄すぎる (約 2.3:1)。同じ色相を字の濃さまで落としてある。
+ *
+ * 2026-10-04 に #b25000 から #763500 へさらに落とした。不透明な色の字は、
+ * 面が透けて地が暗くなっても一緒に暗くならない。#b25000 は透明の端の
+ * 黒い窓の上で 1.7:1 だった (#763500 で 3.1:1。固定の 0.94 の白い窓の上では
+ * 4.6:1 → 8.2:1)。同じ色相 (27°) のまま明るさだけを落としたので、橙では
+ * なく暗い茶色に見える。不透明な色の字で透明の端に 2.9:1 を取るには、橙に
+ * 見える明るさとは両立しない。黒の半透明に替えて橙を記号に回す手もあるが、
+ * 記号も透明の端では読めない明るさになる (#ff8d28 で 1.3:1) ので、字の色に
+ * 注意の暖かさを少しだけ残すこちらを選んだ。 */
+.airdrop-window .airdrop-note {
+  color: #763500;
+  font-size: 11px;
+}
+
+/* 受け入れる/受け入れない。選んでいる側を青く塗る (macOS の区分ボタン)。
+ * 溝はライトの区分ボタンの灰 (HIG の tertiarySystemFill)。 */
+.airdrop-window toggle-group.airdrop-accept {
+  border-radius: 9px;
+  background-color: rgba(118, 118, 128, 0.12);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.06);
+}
+
+.airdrop-window toggle-group.airdrop-accept > toggle {
+  min-height: 22px;
+  padding: 2px 12px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: rgba(0, 0, 0, 0.85);
+}
+
+.airdrop-window toggle-group.airdrop-accept > toggle:checked {
+  color: var(--accent-fg-color);
+  background-color: var(--accent-bg-color);
+  background-image: linear-gradient(to bottom,
+    rgba(255, 255, 255, 0.16),
+    rgba(255, 255, 255, 0.0));
+  box-shadow: inset 0 1px rgba(255, 255, 255, 0.22);
+}
+
+/* ---- トースト ------------------------------------------------------------- */
+
+.airdrop-window toast {
+  border-radius: 14px;
+}
+
+/* ---- ダーク ---------------------------------------------------------------
+ *
+ * 2026-09-27 まで常にこの見た目だった (ダーク固定)。値はそのときのまま
+ * (2026-10-04 に、透明の端の白い窓の上で届かない字だけを上げた: 近くの
+ * デバイスの見出し 0.55 → 0.62、送る中身の見出し 0.62 → 0.68、受け入れの
+ * 区分 0.80 → 白 0.92。副題の規則は新しく足した。どれも冒頭の「面の濃さ」)。
+ * 上のライトの規則と同じセレクタで書き直しているので、ここが勝つ。
+ * 上で色を書いた規則を足したら、ここにも同じセレクタで足すこと
+ * (tests/test_style.py がライトとダークの文字色の明暗を比べて止める)。 */
+@media (prefers-color-scheme: dark) {
+  /* 半透明の暗い地。0.82 はスキーマが読めないときの値で、実際は Liquid Glass
+   * のスライダーに従う (冒頭の「面の濃さ」、0.75〜0.97)。 */
+  window.airdrop-window,
+  window.airdrop-window:backdrop {
+    background-color: rgba(26, 28, 36, 0.82);
+    background-image: linear-gradient(to bottom,
+      rgba(255, 255, 255, 0.075) 0%,
+      rgba(255, 255, 255, 0.025) 38%,
+      rgba(0, 0, 0, 0.06) 100%);
+    color: rgba(255, 255, 255, 0.94);
+  }
+
+  /* 副題 (上の同じ規則の注記)。帯は窓の上端で、艶がいちばん強い。 */
+  .airdrop-window windowtitle .subtitle {
+    color: rgba(235, 235, 245, 0.62);
+  }
+
+  .airdrop-window .airdrop-pending {
+    background-color: alpha(var(--accent-bg-color), 0.16);
+    background-image: linear-gradient(to bottom,
+      rgba(255, 255, 255, 0.07),
+      rgba(255, 255, 255, 0.0));
+    border-color: alpha(var(--accent-bg-color), 0.46);
+    box-shadow: inset 0 1px rgba(255, 255, 255, 0.10);
+  }
+
+  .airdrop-window .airdrop-pending-icon {
+    color: var(--accent-color);
+  }
+
+  /* ガラス端の白背景で、アルファ0.68ではコントラストが2.86となり
+   * 最小要件2.9を満たさないため、0.70（コントラスト2.94）を採用する。 */
+  .airdrop-window .airdrop-pending-heading {
+    color: rgba(235, 235, 245, 0.70);
+  }
+
+  .airdrop-window .airdrop-pending-label {
+    color: #ffffff;
+  }
+
+  .airdrop-window .airdrop-pending-hint {
+    color: rgba(235, 235, 245, 0.70);
+  }
+
+  .airdrop-window .airdrop-stage-scroller {
+    background-image: repeating-radial-gradient(circle at 50% 108%,
+      rgba(255, 255, 255, 0.0) 0px,
+      rgba(255, 255, 255, 0.0) 78px,
+      rgba(255, 255, 255, 0.055) 79px,
+      rgba(255, 255, 255, 0.0) 81px,
+      rgba(255, 255, 255, 0.0) 96px);
+  }
+
+  /* 0.55 は透明の端の白い窓の上で 2.9:1 を割った (0.62 で 3.2:1。副題と
+   * 同じ値)。 */
+  .airdrop-window .airdrop-section {
+    color: rgba(235, 235, 245, 0.62);
+  }
+
+  .airdrop-window button.airdrop-device:hover {
+    background-color: rgba(255, 255, 255, 0.065);
+  }
+
+  .airdrop-window button.airdrop-device:active {
+    background-color: rgba(255, 255, 255, 0.10);
+  }
+
+  .airdrop-window button.airdrop-device:drop(active) {
+    background-color: alpha(var(--accent-bg-color), 0.16);
+  }
+
+  .airdrop-window .airdrop-avatar {
+    color: rgba(255, 255, 255, 0.92);
+    background-image: linear-gradient(to bottom, #5c6372, #343a47);
+    border-color: rgba(255, 255, 255, 0.16);
+    box-shadow:
+      inset 0 1px rgba(255, 255, 255, 0.26),
+      inset 0 -1px rgba(0, 0, 0, 0.32),
+      0 6px 14px rgba(0, 0, 0, 0.34);
+  }
+
+  .airdrop-window .airdrop-device.sendable .airdrop-avatar {
+    color: var(--accent-fg-color);
+    background-image: linear-gradient(to bottom,
+      var(--accent-bg-color),
+      color-mix(in srgb, var(--accent-bg-color) 90%, black));
+  }
+
+  .airdrop-window .airdrop-device:drop(active) .airdrop-avatar {
+    box-shadow:
+      inset 0 1px rgba(255, 255, 255, 0.30),
+      0 0 0 4px alpha(var(--accent-bg-color), 0.95),
+      0 0 0 9px alpha(var(--accent-bg-color), 0.28),
+      0 6px 14px rgba(0, 0, 0, 0.34);
+  }
+
+  .airdrop-window .airdrop-device.ready .airdrop-avatar {
+    animation: airdrop-ready-pulse 1.8s ease-out infinite;
+  }
+
+  .airdrop-window .airdrop-device-name {
+    color: rgba(255, 255, 255, 0.96);
+  }
+
+  .airdrop-window .airdrop-device-status {
+    color: rgba(235, 235, 245, 0.60);
+  }
+
+  .airdrop-window .airdrop-device.sendable .airdrop-device-status {
+    color: rgba(235, 235, 245, 0.72);
+  }
+
+  .airdrop-window .airdrop-battery-icon {
+    color: rgba(235, 235, 245, 0.70);
+  }
+
+  .airdrop-window .airdrop-muted {
+    color: rgba(235, 235, 245, 0.58);
+  }
+
+  .airdrop-window statuspage.airdrop-empty > scrolledwindow > viewport > box > .icon,
+  .airdrop-window statuspage.airdrop-empty .icon {
+    color: rgba(235, 235, 245, 0.38);
+  }
+
+  .airdrop-window statuspage.airdrop-empty .title {
+    color: rgba(255, 255, 255, 0.94);
+  }
+
+  .airdrop-window statuspage.airdrop-empty .description {
+    color: rgba(235, 235, 245, 0.66);
+  }
+
+  .airdrop-window .airdrop-footer {
+    border-top-color: rgba(255, 255, 255, 0.07);
+    background-color: rgba(255, 255, 255, 0.022);
+  }
+
+  .airdrop-window .airdrop-emblem {
+    -gtk-icon-shadow: 0 3px 8px rgba(0, 0, 0, 0.35);
+  }
+
+  .airdrop-window .airdrop-hint {
+    color: rgba(235, 235, 245, 0.74);
+  }
+
+  .airdrop-window .airdrop-accept-label {
+    color: rgba(235, 235, 245, 0.66);
+  }
+
+  .airdrop-window .airdrop-note {
+    color: rgba(255, 196, 92, 0.86);
+  }
+
+  .airdrop-window toggle-group.airdrop-accept {
+    background-color: rgba(255, 255, 255, 0.07);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.10);
+  }
+
+  /* 選んでいない側の字は本文。0.80 は溝の白 (上) と下端の帯が重なる所で、
+   * 透明の端の白い窓の上で 3.8:1 だった。APPEARANCE.md のダークの本文
+   * (白 0.92) にそろえた (5.3:1)。 */
+  .airdrop-window toggle-group.airdrop-accept > toggle {
+    color: rgba(255, 255, 255, 0.92);
+  }
+
+  .airdrop-window toggle-group.airdrop-accept > toggle:checked {
+    color: var(--accent-fg-color);
+    background-color: var(--accent-bg-color);
+    background-image: linear-gradient(to bottom,
+      var(--accent-bg-color),
+      color-mix(in srgb, var(--accent-bg-color) 90%, black));
+  }
+}

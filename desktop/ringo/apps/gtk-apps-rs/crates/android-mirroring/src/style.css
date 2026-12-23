@@ -1,0 +1,545 @@
+/* Android ミラーリングの外観。macOS 27 の iPhone ミラーリングの初回画面に寄せる。
+ *
+ * 質感は Nix-Spotlight (apps/spotlight/style.css) と同じ 3 層の重ね合わせ:
+ *
+ *   1. 面    半透明の地。背後が透けることでガラスに見える
+ *   2. 艶    上辺だけ明るくする縦のグラデーション (光が上から当たる想定)
+ *   3. ふち  カードやボタンの内側の上辺に明るい線。厚みを出す
+ *            (窓そのものの外側の影と輪郭は libadwaita に任せる。下の「窓」参照)
+ *
+ * Spotlight と違い、こちらは説明文を長く読ませる窓なので面は濃いめ (ダーク
+ * 0.86、ライト 0.94)。明るい壁紙の上でも本文が読めることを優先している。
+ *
+ * 影と角丸の関係に注意: blur 半径が border-radius を超えると角が崩れて矩形が
+ * はみ出す (メモ「St の box-shadow と角丸」)。ここでは常に radius > blur を保つ。
+ *
+ * ---- 外観 (ライト / ダーク) ------------------------------------------------
+ *
+ * 2026-09-27 まではダーク固定 (FORCE_DARK) だった。今はシステムの外観に従う
+ * (desktop/APPEARANCE.md)。外観で変わる色はすべて下の @define-color に集め、
+ * ライトを既定に、ダークを @media (prefers-color-scheme: dark) で上書きする。
+ * ダークの値は固定していた頃の値そのまま。規則の側は名前を引くだけなので、
+ * 規則の並び (同じ詳細度どうしの勝ち負け) は外観によらず変わらない。
+ *
+ * この @media が効くのは、android_mirroring.py が provider の
+ * prefers-color-scheme を GtkSettings:gtk-interface-color-scheme に束ねて
+ * いるから。束ねない自前の provider は常にライト扱いになる
+ * (gtk-4.22.4 gtk/gtkcssprovider.c:558-566)。
+ *
+ * 名前は mirroring_ で始める。@name はすべての provider をまたいで優先度の
+ * 高い順に引かれる (gtk/gtkstylecascade.c:130-150) ので、gtk.css (USER 800) や
+ * libadwaita と同じ名前を使うと、そちらの値に取られる。
+ *
+ * 外観で変えないもの (直接書いてある色):
+ *   - QR コードの白い地と黒い升目 (ui.py の QrCodeView)。読み取り機の多くは
+ *     明るい地に暗い升目しか読めない
+ *   - 端末とコンピュータの「画面」の中身 (黒い画面・アプリの点・壁紙代わりの
+ *     グラデーション・画面に映った端末)。絵の中の画面は窓の外観と関係ない
+ *   - 青いボタンの白い文字
+ *
+ * このファイルは APPLICATION 優先度 (600) で読まれ、システムの gtk.css
+ * (desktop/themes/gtk4-macos.css、USER 800) が塗る所 (窓の地の色と文字色、
+ * ヘッダーバー、ボタンの地と縁と影) はそちらが勝つ。ここに書いた値が画面に
+ * 出るのは、その gtk.css が読まれない環境 (試験用の Shell など) だけ。
+ */
+
+/* ---- 色 ------------------------------------------------------------------ */
+
+/* ライト。文字の段は APPEARANCE.md の表 (本文 0.85 / 補助 0.50 / 薄い 0.26)
+ * に、ダークでの濃さの順を保って割り付けた。 */
+
+/* 窓 */
+@define-color mirroring_window_bg rgba(245, 245, 247, 0.94);
+@define-color mirroring_window_sheen_top rgba(255, 255, 255, 0.55);
+@define-color mirroring_window_sheen_mid rgba(255, 255, 255, 0.18);
+
+/* 文字 */
+@define-color mirroring_title rgba(0, 0, 0, 0.85);
+@define-color mirroring_label rgba(0, 0, 0, 0.85);
+@define-color mirroring_feature_title rgba(0, 0, 0, 0.85);
+@define-color mirroring_step_fg rgba(0, 0, 0, 0.75);
+@define-color mirroring_status_fg rgba(0, 0, 0, 0.70);
+@define-color mirroring_body rgba(0, 0, 0, 0.65);
+@define-color mirroring_subtitle rgba(0, 0, 0, 0.50);
+@define-color mirroring_secondary rgba(0, 0, 0, 0.50);
+@define-color mirroring_note rgba(0, 0, 0, 0.42);
+@define-color mirroring_chevron rgba(0, 0, 0, 0.30);
+
+/* アクセント (systemBlue) と「続ける」 */
+:root {
+  --mirroring-accent-glow: alpha(var(--accent-bg-color), 0.30);
+  --mirroring-card-pressed: alpha(var(--accent-bg-color), 0.15);
+  --mirroring-step-bg: alpha(var(--accent-bg-color), 0.12);
+}
+
+/* 「キャンセル」「新しいコード」 */
+@define-color mirroring_pill_bg rgba(0, 0, 0, 0.05);
+@define-color mirroring_pill_hover rgba(0, 0, 0, 0.08);
+@define-color mirroring_pill_border rgba(0, 0, 0, 0.10);
+@define-color mirroring_pill_highlight rgba(255, 255, 255, 0.50);
+@define-color mirroring_pill_fg rgba(0, 0, 0, 0.85);
+
+/* つなぎ方のカード (APPEARANCE.md のカード・グループ) */
+@define-color mirroring_card_bg rgba(0, 0, 0, 0.035);
+@define-color mirroring_card_hover rgba(0, 0, 0, 0.06);
+
+@define-color mirroring_card_border rgba(0, 0, 0, 0.06);
+@define-color mirroring_card_highlight rgba(255, 255, 255, 0.50);
+
+/* 手順の番号。小さな文字なので青はリンクの文字の色 (白地で読める濃さ) */
+
+
+/* 状態の 1 行。注意はライトでは橙 (APPEARANCE.md の「注意」)。黄色の
+ * 記号は白い地にほとんど見えない。うまくいった時の文字は本文の色にし、
+ * 緑は印だけに付ける (#34c759 の文字は白地で 2:1 ほどしかない)。 */
+@define-color mirroring_status_bg rgba(0, 0, 0, 0.03);
+@define-color mirroring_status_border rgba(0, 0, 0, 0.06);
+@define-color mirroring_success #34c759;
+@define-color mirroring_success_text rgba(0, 0, 0, 0.85);
+@define-color mirroring_warning #ff8d28;
+@define-color mirroring_error #ff383c;
+
+/* QR コードのカードの輪郭と影 (地は外観によらず白) */
+@define-color mirroring_qr_ring rgba(0, 0, 0, 0.10);
+@define-color mirroring_qr_shadow rgba(0, 0, 0, 0.12);
+
+/* 端末とコンピュータの絵。明るい窓の上では、ダークの白っぽい縁と台が
+ * 地に溶けるので、黒い縁 (実物の端末や Studio Display と同じ) と銀の台に
+ * する。影は薄く。 */
+@define-color mirroring_phone_rim #3a3a3c;
+@define-color mirroring_device_shadow rgba(0, 0, 0, 0.18);
+@define-color mirroring_hero_shadow rgba(0, 0, 0, 0.16);
+@define-color mirroring_display_bezel rgba(0, 0, 0, 0.78);
+@define-color mirroring_display_shadow rgba(0, 0, 0, 0.16);
+@define-color mirroring_stand_top rgba(0, 0, 0, 0.14);
+@define-color mirroring_stand_bottom rgba(0, 0, 0, 0.26);
+@define-color mirroring_stand_base rgba(0, 0, 0, 0.30);
+@define-color mirroring_cable_plug rgba(60, 60, 67, 0.55);
+@define-color mirroring_cable rgba(60, 60, 67, 0.45);
+@define-color mirroring_cable_end rgba(60, 60, 67, 0.0);
+
+/* 接続中の窓の端末。ライトでは画面を明るくする。回る印は窓の文字色
+ * (ライトでは黒に近い) で描かれるので、暗い画面の上では見えなくなる。 */
+@define-color mirroring_frame_screen rgba(0, 0, 0, 0.04);
+@define-color mirroring_frame_edge rgba(0, 0, 0, 0.10);
+
+/* ダーク。値は 2026-09-27 までの固定のダークと同じ (変えないこと)。 */
+@media (prefers-color-scheme: dark) {
+  @define-color mirroring_window_bg rgba(28, 28, 32, 0.86);
+  @define-color mirroring_window_sheen_top rgba(255, 255, 255, 0.075);
+  @define-color mirroring_window_sheen_mid rgba(255, 255, 255, 0.025);
+
+  @define-color mirroring_title rgba(255, 255, 255, 0.98);
+  @define-color mirroring_label rgba(255, 255, 255, 0.96);
+  @define-color mirroring_feature_title rgba(255, 255, 255, 0.95);
+  @define-color mirroring_step_fg rgba(235, 235, 245, 0.82);
+  @define-color mirroring_status_fg rgba(235, 235, 245, 0.78);
+  @define-color mirroring_body rgba(235, 235, 245, 0.72);
+  @define-color mirroring_subtitle rgba(235, 235, 245, 0.62);
+  @define-color mirroring_secondary rgba(235, 235, 245, 0.60);
+  @define-color mirroring_note rgba(235, 235, 245, 0.45);
+  @define-color mirroring_chevron rgba(235, 235, 245, 0.36);
+
+  :root {
+    --mirroring-accent-glow: alpha(var(--accent-bg-color), 0.35);
+    --mirroring-card-pressed: alpha(var(--accent-bg-color), 0.22);
+    --mirroring-step-bg: alpha(var(--accent-bg-color), 0.22);
+  }
+
+
+
+  @define-color mirroring_pill_bg rgba(255, 255, 255, 0.09);
+  @define-color mirroring_pill_hover rgba(255, 255, 255, 0.14);
+  @define-color mirroring_pill_border rgba(255, 255, 255, 0.10);
+  @define-color mirroring_pill_highlight rgba(255, 255, 255, 0.08);
+  @define-color mirroring_pill_fg rgba(255, 255, 255, 0.92);
+
+  @define-color mirroring_card_bg rgba(255, 255, 255, 0.06);
+  @define-color mirroring_card_hover rgba(255, 255, 255, 0.10);
+
+  @define-color mirroring_card_border rgba(255, 255, 255, 0.10);
+  @define-color mirroring_card_highlight rgba(255, 255, 255, 0.07);
+
+
+
+  @define-color mirroring_status_bg rgba(255, 255, 255, 0.05);
+  @define-color mirroring_status_border rgba(255, 255, 255, 0.07);
+  @define-color mirroring_success #30d158;
+  @define-color mirroring_success_text #30d158;
+  @define-color mirroring_warning #ffd60a;
+  @define-color mirroring_error #ff6961;
+
+  @define-color mirroring_qr_ring rgba(255, 255, 255, 0.20);
+  @define-color mirroring_qr_shadow rgba(0, 0, 0, 0.40);
+
+  @define-color mirroring_phone_rim rgba(255, 255, 255, 0.86);
+  @define-color mirroring_device_shadow rgba(0, 0, 0, 0.45);
+  @define-color mirroring_hero_shadow rgba(0, 0, 0, 0.40);
+  @define-color mirroring_display_bezel rgba(255, 255, 255, 0.55);
+  @define-color mirroring_display_shadow rgba(0, 0, 0, 0.42);
+  @define-color mirroring_stand_top rgba(255, 255, 255, 0.38);
+  @define-color mirroring_stand_bottom rgba(255, 255, 255, 0.22);
+  @define-color mirroring_stand_base rgba(255, 255, 255, 0.45);
+  @define-color mirroring_cable_plug rgba(235, 235, 245, 0.70);
+  @define-color mirroring_cable rgba(235, 235, 245, 0.55);
+  @define-color mirroring_cable_end rgba(235, 235, 245, 0.0);
+
+  @define-color mirroring_frame_screen rgba(0, 0, 0, 0.55);
+  @define-color mirroring_frame_edge rgba(0, 0, 0, 0.6);
+}
+
+/* ---- 窓 ------------------------------------------------------------------ */
+
+/* 角丸 20px。システムの gtk.css (desktop/themes/gtk4-macos.css) も 20px に
+ * しているが、それが読まれない環境 (試験用の Shell など) でも同じ形になる
+ * よう、ここでも指定する。 */
+window.android-mirroring-window {
+  --window-radius: 20px;
+}
+
+window.android-mirroring-window:not(.maximized):not(.fullscreen):not(.tiled) {
+  border-radius: 20px;
+}
+
+window.android-mirroring-window,
+window.android-mirroring-window.background {
+  background-color: @mirroring_window_bg;
+  background-image: linear-gradient(to bottom,
+    @mirroring_window_sheen_top 0%,
+    @mirroring_window_sheen_mid 38%,
+    rgba(255, 255, 255, 0.0) 100%);
+  color: @mirroring_label;
+  /* box-shadow は触らない。窓の外側の影と 1px の輪郭は libadwaita の
+   * window.csd が box-shadow で描いており、ここで上書きすると影が消える。 */
+}
+
+/* 統一されたツールバー: タイトルバーを透明にして、中身と一続きの面にする。
+ * 題名は出さない (iPhone ミラーリングの初回画面も信号機のボタンだけ)。 */
+.android-mirroring-window toolbarview > .top-bar,
+.android-mirroring-window headerbar.unified-header {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  border: none;
+  min-height: 42px;
+}
+
+.android-mirroring-window toolbarview,
+.android-mirroring-window stack {
+  background-color: transparent;
+}
+
+/* ---- 文字 ---------------------------------------------------------------- */
+
+.onboarding-title {
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.2px;
+  color: @mirroring_title;
+}
+
+.onboarding-body {
+  font-size: 14px;
+  color: @mirroring_body;
+}
+
+.onboarding-note {
+  font-size: 11px;
+  color: @mirroring_note;
+}
+
+.page-title {
+  font-size: 22px;
+  font-weight: 700;
+  color: @mirroring_title;
+}
+
+.page-subtitle {
+  font-size: 13px;
+  color: @mirroring_subtitle;
+}
+
+/* ---- 機能の一覧 (初回画面) ---------------------------------------------- */
+
+.feature-icon {
+  color: var(--accent-color);
+}
+
+.feature-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: @mirroring_feature_title;
+}
+
+.feature-body {
+  font-size: 12px;
+  color: @mirroring_secondary;
+}
+
+/* ---- ボタン -------------------------------------------------------------- */
+
+/* 「続ける」。macOS の既定ボタンと同じく塗りつぶしの青。 */
+button.continue-button {
+  min-width: 220px;
+  min-height: 34px;
+  border-radius: 10px;
+  background-color: var(--accent-bg-color);
+  background-image: linear-gradient(to bottom,
+    rgba(255, 255, 255, 0.16),
+    rgba(255, 255, 255, 0.0));
+  color: var(--accent-fg-color);
+  font-weight: 600;
+  box-shadow:
+    inset 0 1px rgba(255, 255, 255, 0.22),
+    0 2px 6px var(--mirroring-accent-glow);
+}
+
+button.continue-button:hover {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 85%, white);
+}
+
+button.continue-button:active {
+  background-color: var(--accent-bg-color);
+}
+
+button.cancel-button,
+button.retry-button {
+  min-height: 30px;
+  padding: 0 18px;
+  background-color: @mirroring_pill_bg;
+  background-image: none;
+  border: 1px solid @mirroring_pill_border;
+  box-shadow: inset 0 1px @mirroring_pill_highlight;
+  color: @mirroring_pill_fg;
+}
+
+button.cancel-button:hover,
+button.retry-button:hover {
+  background-color: @mirroring_pill_hover;
+}
+
+/* ---- つなぎ方の選択 ------------------------------------------------------ */
+
+button.method-card {
+  padding: 14px 16px;
+  border-radius: 14px;
+  background-color: @mirroring_card_bg;
+  background-image: none;
+  border: 1px solid @mirroring_card_border;
+  box-shadow: inset 0 1px @mirroring_card_highlight;
+  transition: background-color 120ms ease-out;
+}
+
+button.method-card:hover {
+  background-color: @mirroring_card_hover;
+}
+
+button.method-card:active {
+  background-color: var(--mirroring-card-pressed);
+}
+
+.method-icon {
+  color: var(--accent-color);
+}
+
+.method-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: @mirroring_label;
+}
+
+.method-body {
+  font-size: 12px;
+  color: @mirroring_secondary;
+}
+
+.method-arrow {
+  color: @mirroring_chevron;
+}
+
+/* ---- 手順 ---------------------------------------------------------------- */
+
+.step-number {
+  border-radius: 9999px;
+  background-color: var(--mirroring-step-bg);
+  color: var(--accent-color);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.step-text {
+  font-size: 13px;
+  color: @mirroring_step_fg;
+}
+
+/* ---- 状態の 1 行 --------------------------------------------------------- */
+
+.status-row {
+  padding: 10px 14px;
+  border-radius: 12px;
+  background-color: @mirroring_status_bg;
+  border: 1px solid @mirroring_status_border;
+}
+
+.status-text {
+  font-size: 12px;
+  color: @mirroring_status_fg;
+}
+
+.status-row.success image {
+  color: @mirroring_success;
+}
+
+.status-row.success .status-text {
+  color: @mirroring_success_text;
+}
+
+.status-row.problem image {
+  color: @mirroring_warning;
+}
+
+.status-row.error image,
+.status-row.error .status-text {
+  color: @mirroring_error;
+}
+
+/* ---- QR コード ----------------------------------------------------------- */
+
+/* 白い地と余白 (quiet zone)。升目 4 つ分以上の余白が読み取りに要る。
+ * 地の白は外観によらず変えない (升目の黒と対)。 */
+.qr-card {
+  padding: 16px;
+  border-radius: 18px;
+  background-color: #ffffff;
+  box-shadow:
+    0 0 0 1px @mirroring_qr_ring,
+    0 8px 14px @mirroring_qr_shadow;
+}
+
+/* ---- 端末の絵 ------------------------------------------------------------ */
+
+/* 端末の輪郭は単純な角丸の矩形。縁の色と、画面の黒だけで描く。 */
+.phone-outline {
+  border-style: solid;
+  border-color: @mirroring_phone_rim;
+  background-color: #050507;
+}
+
+.punch-hole {
+  border-radius: 9999px;
+  background-color: rgba(255, 255, 255, 0.30);
+}
+
+/* 手元の本体。画面は消えている。 */
+.illus-phone {
+  border-width: 3px;
+  border-radius: 18px;
+  box-shadow: 0 10px 14px @mirroring_device_shadow;
+}
+
+.screen-off-lock {
+  color: rgba(235, 235, 245, 0.28);
+}
+
+/* コンピュータの画面。壁紙代わりに、青から緑への斜めのグラデーション。 */
+.illus-display {
+  border-radius: 14px;
+  border: 2px solid @mirroring_display_bezel;
+  background-image: linear-gradient(135deg,
+    #1d2b53 0%,
+    #0a84ff 58%,
+    #30c48d 100%);
+  box-shadow:
+    inset 0 1px rgba(255, 255, 255, 0.25),
+    0 10px 12px @mirroring_display_shadow;
+}
+
+.illus-stand {
+  background-image: linear-gradient(to bottom,
+    @mirroring_stand_top,
+    @mirroring_stand_bottom);
+}
+
+.illus-base {
+  border-radius: 3px;
+  background-color: @mirroring_stand_base;
+}
+
+/* 画面に映ったスマートフォン。こちらは画面が点いている。コンピュータの
+ * 画面の中にあるので、縁も影も外観で変えない。 */
+.illus-mirror {
+  border-width: 2px;
+  border-radius: 11px;
+  border-color: rgba(255, 255, 255, 0.95);
+  background-image: linear-gradient(to bottom, #2a2d3a, #14151c);
+  box-shadow: 0 6px 9px rgba(0, 0, 0, 0.45);
+}
+
+.app-dot {
+  border-radius: 3px;
+}
+
+.app-dot-0 { background-color: #0a84ff; }
+.app-dot-1 { background-color: #30d158; }
+.app-dot-2 { background-color: #ff9f0a; }
+.app-dot-3 { background-color: #bf5af2; }
+.app-dot-4 { background-color: #ff453a; }
+.app-dot-5 { background-color: #64d2ff; }
+
+/* ---- 接続中の窓 ---------------------------------------------------------- */
+
+.device-frame {
+  border-width: 3px;
+  border-radius: 28px;
+  background-color: @mirroring_frame_screen;
+  box-shadow:
+    inset 0 0 0 1px @mirroring_frame_edge,
+    0 12px 18px @mirroring_device_shadow;
+}
+
+.connecting-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: @mirroring_label;
+}
+
+.connecting-body {
+  font-size: 12px;
+  color: @mirroring_secondary;
+}
+
+/* ---- 案内の画面の小さな絵 ------------------------------------------------ */
+
+.hero-phone {
+  border-width: 3px;
+  border-radius: 15px;
+  box-shadow: 0 8px 12px @mirroring_hero_shadow;
+}
+
+/* USB の差し込み口とケーブル。端末の下辺から伸びる。 */
+.usb-plug {
+  margin-top: 4px;
+  border-radius: 2px 2px 4px 4px;
+  background-color: @mirroring_cable_plug;
+}
+
+.usb-cable {
+  border-radius: 0 0 2px 2px;
+  background-image: linear-gradient(to bottom,
+    @mirroring_cable,
+    @mirroring_cable_end);
+}
+
+@media (prefers-color-scheme: dark) {
+  button.continue-button {
+    background-image: linear-gradient(to bottom, var(--accent-bg-color), color-mix(in srgb, var(--accent-bg-color) 90%, black));
+  }
+
+  button:hover.continue-button {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 90%, black);
+  }
+
+  button:active.continue-button {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 90%, black);
+  }
+}

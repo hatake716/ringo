@@ -1,0 +1,1065 @@
+/* AI 共有記憶 (agent-memory-manager) — macOS 26/27 (Tahoe / Liquid Glass) スタイルシート。
+ *
+ * USER 優先度 + 1 (801) で読み込み、window.memory-manager の配下に閉じ込める。
+ * サイドバーの背景不透明度は common_glass が USER + 2 (802) で glass-tint から上書きする。
+ * 外観 (ライト / ダーク) は @media (prefers-color-scheme: dark) で切り替わる。
+ * 信号ボタンはシステム側の gtk4-macos.css に任せるためここでは触らない。
+ */
+
+window.memory-manager {
+  /* ---- ライト ---- */
+  --mm-canvas: #ffffff;
+  --mm-list-bg: #f7f7f9;
+  --mm-settings-bg: #f5f5f7;
+  --mm-chrome: rgba(246, 246, 248, 0.86);
+  --mm-sidebar: rgba(242, 242, 246, 0.90);
+  --mm-sidebar-solid: rgb(242, 242, 246);
+  --mm-card: rgba(0, 0, 0, 0.032);
+  --mm-card-elevated: #ffffff;
+
+  --mm-fg: rgba(0, 0, 0, 0.85);
+  --mm-secondary: rgba(0, 0, 0, 0.52);
+  --mm-tertiary: rgba(0, 0, 0, 0.34);
+
+  --mm-separator: rgba(0, 0, 0, 0.09);
+  --mm-separator-strong: rgba(0, 0, 0, 0.12);
+  --mm-hover: rgba(0, 0, 0, 0.045);
+  --mm-active: rgba(0, 0, 0, 0.085);
+
+  --mm-field: rgba(0, 0, 0, 0.048);
+  --mm-field-edge: rgba(0, 0, 0, 0.10);
+
+  --mm-control: rgba(255, 255, 255, 0.82);
+  --mm-control-hover: rgba(238, 238, 242, 0.95);
+  --mm-control-active: rgba(0, 0, 0, 0.09);
+  --mm-control-edge: rgba(0, 0, 0, 0.09);
+  --mm-control-highlight: rgba(255, 255, 255, 0.92);
+  --mm-control-shadow: rgba(0, 0, 0, 0.09);
+
+  --mm-accent: var(--accent-bg-color, @accent_bg_color);
+  --mm-accent-fg: var(--accent-fg-color, #ffffff);
+  --mm-accent-text: var(--accent-color, @accent_color);
+  --mm-selection-bg: var(--macos-selection-bg-color, var(--accent-bg-color, @accent_bg_color));
+  --mm-selection-fg: var(--macos-selection-fg-color, #ffffff);
+  --mm-unfocused-sel: rgba(0, 0, 0, 0.085);
+
+  --mm-danger: #ff383c;
+  --mm-danger-text: #d70015;
+  --mm-danger-bg: rgba(255, 56, 60, 0.10);
+  --mm-danger-bg-hover: rgba(255, 56, 60, 0.18);
+  --mm-danger-edge: rgba(255, 56, 60, 0.24);
+
+  --mm-scrollbar: rgba(0, 0, 0, 0.24);
+  --mm-scrollbar-hover: rgba(0, 0, 0, 0.42);
+  --mm-float-shadow: rgba(0, 0, 0, 0.16);
+
+  --mm-green: #34c759;
+  --mm-amber: #ff9500;
+  --mm-dot-shared: #34c759;
+  --mm-dot-claude: #ff9500;
+  --mm-dot-codex: #007aff;
+  --mm-dot-opencode: #af52de;
+  --mm-dot-antigravity: #32ade6;
+
+  --mm-badge-bg: rgba(118, 118, 128, 0.12);
+  --mm-badge-fg: rgba(0, 0, 0, 0.62);
+  --mm-badge-shared-bg: rgba(52, 199, 89, 0.14);
+  --mm-badge-shared-fg: #1b7f37;
+  --mm-badge-claude-bg: rgba(255, 149, 0, 0.14);
+  --mm-badge-claude-fg: #b25000;
+  --mm-badge-codex-bg: rgba(0, 122, 255, 0.13);
+  --mm-badge-codex-fg: #005fcc;
+  --mm-badge-opencode-bg: rgba(175, 82, 222, 0.13);
+  --mm-badge-opencode-fg: #7d2fa8;
+  --mm-badge-antigravity-bg: rgba(50, 173, 230, 0.15);
+  --mm-badge-antigravity-fg: #006c99;
+  --mm-badge-warn-bg: rgba(255, 204, 0, 0.22);
+  --mm-badge-warn-fg: #8a5600;
+}
+
+@media (prefers-color-scheme: dark) {
+  window.memory-manager {
+    --mm-canvas: rgb(28, 29, 33);
+    --mm-list-bg: rgb(33, 35, 41);
+    --mm-settings-bg: rgb(28, 29, 33);
+    --mm-chrome: rgba(36, 38, 45, 0.86);
+    --mm-sidebar: rgba(41, 43, 50, 0.88);
+    --mm-sidebar-solid: rgb(41, 43, 50);
+    --mm-card: rgba(255, 255, 255, 0.055);
+    --mm-card-elevated: rgba(255, 255, 255, 0.055);
+
+    --mm-fg: rgba(255, 255, 255, 0.92);
+    --mm-secondary: rgba(235, 235, 245, 0.60);
+    --mm-tertiary: rgba(235, 235, 245, 0.34);
+
+    --mm-separator: rgba(255, 255, 255, 0.09);
+    --mm-separator-strong: rgba(255, 255, 255, 0.13);
+    --mm-hover: rgba(255, 255, 255, 0.06);
+    --mm-active: rgba(255, 255, 255, 0.11);
+
+    --mm-field: rgba(118, 118, 128, 0.24);
+    --mm-field-edge: rgba(255, 255, 255, 0.10);
+
+    --mm-control: rgba(255, 255, 255, 0.09);
+    --mm-control-hover: rgba(255, 255, 255, 0.15);
+    --mm-control-active: rgba(255, 255, 255, 0.20);
+    --mm-control-edge: rgba(255, 255, 255, 0.12);
+    --mm-control-highlight: rgba(255, 255, 255, 0.14);
+    --mm-control-shadow: rgba(0, 0, 0, 0.24);
+
+    --mm-unfocused-sel: rgba(255, 255, 255, 0.12);
+
+    --mm-danger: #ff453a;
+    --mm-danger-text: #ff6961;
+    --mm-danger-bg: rgba(255, 69, 58, 0.15);
+    --mm-danger-bg-hover: rgba(255, 69, 58, 0.25);
+    --mm-danger-edge: rgba(255, 69, 58, 0.32);
+
+    --mm-scrollbar: rgba(255, 255, 255, 0.26);
+    --mm-scrollbar-hover: rgba(255, 255, 255, 0.44);
+    --mm-float-shadow: rgba(0, 0, 0, 0.38);
+
+    --mm-green: #30d158;
+    --mm-amber: #ff9f0a;
+    --mm-dot-shared: #30d158;
+    --mm-dot-claude: #ff9f0a;
+    --mm-dot-codex: #0a84ff;
+    --mm-dot-opencode: #bf5af2;
+    --mm-dot-antigravity: #64d2ff;
+
+    --mm-badge-bg: rgba(118, 118, 128, 0.26);
+    --mm-badge-fg: rgba(235, 235, 245, 0.72);
+    --mm-badge-shared-bg: rgba(48, 209, 88, 0.16);
+    --mm-badge-shared-fg: #30d158;
+    --mm-badge-claude-bg: rgba(255, 159, 10, 0.16);
+    --mm-badge-claude-fg: #ff9f0a;
+    --mm-badge-codex-bg: rgba(10, 132, 255, 0.18);
+    --mm-badge-codex-fg: #409cff;
+    --mm-badge-opencode-bg: rgba(191, 90, 242, 0.18);
+    --mm-badge-opencode-fg: #da8fff;
+    --mm-badge-antigravity-bg: rgba(100, 210, 255, 0.16);
+    --mm-badge-antigravity-fg: #64d2ff;
+    --mm-badge-warn-bg: rgba(255, 214, 10, 0.18);
+    --mm-badge-warn-fg: #ffd60a;
+  }
+}
+
+/* ------------------------------------------------------------------
+ * ウィンドウ・分割骨格 (Liquid Glass)
+ * ------------------------------------------------------------------ */
+
+window.memory-manager,
+window.memory-manager:backdrop {
+  background-color: transparent;
+  background-image: none;
+  color: var(--mm-fg);
+  font-family: "Geist", "IBM Plex Sans JP", sans-serif;
+  font-size: 13px;
+}
+
+window.memory-manager overlay-split-view.mm-split {
+  background-color: transparent;
+  background-image: none;
+}
+
+window.memory-manager overlay-split-view.mm-split > border,
+window.memory-manager overlay-split-view.mm-split > outline {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+
+window.memory-manager overlay-split-view.mm-split > .sidebar-pane {
+  background-color: var(--mm-sidebar);
+  background-image: none;
+  border: none;
+  box-shadow: inset -1px 0 var(--mm-separator-strong);
+  color: var(--mm-fg);
+}
+
+window.memory-manager overlay-split-view.mm-split.collapsed > .sidebar-pane,
+window.memory-manager overlay-split-view.mm-split > widget.background {
+  background-color: var(--mm-sidebar-solid);
+  background-image: none;
+  border: none;
+  box-shadow: 1px 0 var(--mm-separator-strong), 10px 0 26px var(--mm-float-shadow);
+  color: var(--mm-fg);
+}
+
+window.memory-manager overlay-split-view.mm-split > dimming {
+  background-color: rgba(0, 0, 0, 0.16);
+}
+
+window.memory-manager overlay-split-view.mm-split > .content-pane {
+  background-color: var(--mm-canvas);
+  background-image: none;
+}
+
+/* サイドバー内側の地を透明にして Liquid Glass の面を通す */
+window.memory-manager .mm-sidebar,
+window.memory-manager .mm-sidebar toolbarview > .top-bar,
+window.memory-manager .mm-sidebar toolbarview > .bottom-bar,
+window.memory-manager .mm-sidebar headerbar.mm-sidebar-header,
+window.memory-manager .mm-sidebar headerbar.mm-sidebar-header:backdrop,
+window.memory-manager .mm-sidebar scrolledwindow,
+window.memory-manager .mm-sidebar viewport,
+window.memory-manager .mm-sidebar list.mm-sidebar-list,
+window.memory-manager .mm-sidebar list.mm-sidebar-list:backdrop {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+window.memory-manager .mm-sidebar headerbar.mm-sidebar-header {
+  min-height: 52px;
+  padding: 0 12px;
+  margin: 0;
+}
+
+/* ------------------------------------------------------------------
+ * メインの統一ツールバー (macOS Tahoe 52px)
+ * ------------------------------------------------------------------ */
+
+window.memory-manager toolbarview.mm-main-view > .top-bar,
+window.memory-manager toolbarview.mm-main-view > .top-bar:backdrop {
+  background-color: var(--mm-chrome);
+  background-image: none;
+  border: none;
+  box-shadow: inset 0 -1px var(--mm-separator);
+}
+
+window.memory-manager headerbar.mm-header,
+window.memory-manager headerbar.mm-header:backdrop {
+  min-height: 52px;
+  padding: 0 12px;
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+window.memory-manager .mm-toolbar-title {
+  font-size: 14.5px;
+  font-weight: 650;
+  letter-spacing: -0.15px;
+  color: var(--mm-fg);
+}
+
+window.memory-manager .mm-toolbar-subtitle {
+  font-size: 11px;
+  color: var(--mm-secondary);
+}
+
+window.memory-manager:backdrop .mm-toolbar-title {
+  color: var(--mm-secondary);
+}
+
+window.memory-manager:backdrop .mm-toolbar-subtitle {
+  color: var(--mm-tertiary);
+}
+
+/* ツールバーの丸カプセル操作群 */
+window.memory-manager .mm-toolbar-capsule {
+  min-height: 28px;
+  padding: 0;
+  border-radius: 14px;
+  background-color: var(--mm-control);
+  background-image: none;
+  border: 1px solid var(--mm-control-edge);
+  box-shadow: inset 0 1px var(--mm-control-highlight), 0 1px 2px var(--mm-control-shadow);
+}
+
+window.memory-manager button.mm-toolbar-capsule-btn {
+  min-width: 30px;
+  min-height: 26px;
+  padding: 0 8px;
+  margin: 0;
+  border: none;
+  border-radius: 13px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: var(--mm-fg);
+  transition: background-color 110ms ease;
+}
+
+window.memory-manager button.mm-toolbar-capsule-btn.left {
+  border-radius: 13px 0 0 13px;
+}
+
+window.memory-manager button.mm-toolbar-capsule-btn.right {
+  border-radius: 0 13px 13px 0;
+}
+
+window.memory-manager button.mm-toolbar-capsule-btn:hover {
+  background-color: var(--mm-hover);
+}
+
+window.memory-manager button.mm-toolbar-capsule-btn:active {
+  background-color: var(--mm-active);
+}
+
+window.memory-manager .mm-toolbar-capsule-sep {
+  min-width: 1px;
+  margin: 5px 0;
+  background-color: var(--mm-separator);
+}
+
+window.memory-manager button.mm-toolbar-btn,
+window.memory-manager togglebutton.mm-toolbar-btn {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0 7px;
+  margin: 0;
+  border-radius: 14px;
+  background-color: transparent;
+  background-image: none;
+  border: 1px solid transparent;
+  box-shadow: none;
+  color: var(--mm-fg);
+  transition: background-color 110ms ease, border-color 110ms ease;
+}
+
+window.memory-manager button.mm-toolbar-btn:hover,
+window.memory-manager togglebutton.mm-toolbar-btn:hover {
+  background-color: var(--mm-hover);
+}
+
+window.memory-manager button.mm-toolbar-btn:active,
+window.memory-manager togglebutton.mm-toolbar-btn:active {
+  background-color: var(--mm-active);
+}
+
+window.memory-manager togglebutton.mm-toolbar-btn:checked {
+  background-color: var(--mm-control);
+  border-color: var(--mm-control-edge);
+  box-shadow: inset 0 1px var(--mm-control-highlight), 0 1px 2px var(--mm-control-shadow);
+}
+
+/* ------------------------------------------------------------------
+ * macOS サイドバーナビゲーション
+ * ------------------------------------------------------------------ */
+
+window.memory-manager list.mm-sidebar-list {
+  padding: 2px 0 12px;
+  margin: 0;
+  color: var(--mm-fg);
+}
+
+window.memory-manager label.mm-sidebar-section {
+  margin: 14px 16px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--mm-tertiary);
+}
+
+window.memory-manager label.mm-sidebar-section.mm-sidebar-section-first {
+  margin-top: 4px;
+}
+
+window.memory-manager list.mm-sidebar-list > row.mm-sidebar-row {
+  min-height: 30px;
+  margin: 1px 10px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 8px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: var(--mm-fg);
+  outline-offset: -2px;
+  transition: background-color 110ms ease;
+}
+
+window.memory-manager list.mm-sidebar-list > row.mm-sidebar-row:hover {
+  background-color: var(--mm-hover);
+}
+
+window.memory-manager list.mm-sidebar-list > row.mm-sidebar-row:active {
+  background-color: var(--mm-active);
+}
+
+window.memory-manager list.mm-sidebar-list > row.mm-sidebar-row image.mm-nav-icon {
+  color: var(--mm-accent-text);
+  -gtk-icon-size: 16px;
+  min-width: 18px;
+}
+
+window.memory-manager list.mm-sidebar-list > row.mm-sidebar-row label.mm-nav-label {
+  font-size: 13px;
+  font-weight: 450;
+  color: var(--mm-fg);
+}
+
+window.memory-manager list.mm-sidebar-list > row.mm-sidebar-row label.mm-nav-count {
+  font-size: 11.5px;
+  font-weight: 500;
+  font-feature-settings: "tnum";
+  color: var(--mm-secondary);
+}
+
+window.memory-manager list.mm-sidebar-list > row.mm-sidebar-row:selected,
+window.memory-manager list.mm-sidebar-list > row.mm-sidebar-row:selected:hover,
+window.memory-manager list.mm-sidebar-list > row.mm-sidebar-row:selected:focus-within {
+  background-color: var(--mm-selection-bg);
+  color: var(--mm-selection-fg);
+}
+
+window.memory-manager list.mm-sidebar-list > row.mm-sidebar-row:selected image.mm-nav-icon,
+window.memory-manager list.mm-sidebar-list > row.mm-sidebar-row:selected label.mm-nav-label {
+  color: var(--mm-selection-fg);
+}
+
+window.memory-manager list.mm-sidebar-list > row.mm-sidebar-row:selected label.mm-nav-label {
+  font-weight: 600;
+}
+
+window.memory-manager list.mm-sidebar-list > row.mm-sidebar-row:selected label.mm-nav-count {
+  color: color-mix(in srgb, var(--mm-selection-fg) 80%, transparent);
+}
+
+window.memory-manager:backdrop list.mm-sidebar-list > row.mm-sidebar-row:selected,
+window.memory-manager:backdrop list.mm-sidebar-list > row.mm-sidebar-row:selected:hover {
+  background-color: var(--mm-unfocused-sel);
+  color: var(--mm-fg);
+}
+
+window.memory-manager:backdrop list.mm-sidebar-list > row.mm-sidebar-row:selected image.mm-nav-icon {
+  color: var(--mm-secondary);
+}
+
+window.memory-manager:backdrop list.mm-sidebar-list > row.mm-sidebar-row:selected label.mm-nav-label {
+  color: var(--mm-fg);
+}
+
+window.memory-manager:backdrop list.mm-sidebar-list > row.mm-sidebar-row:selected label.mm-nav-count {
+  color: var(--mm-secondary);
+}
+
+/* サイドバー下端の索引ステータスボタン */
+window.memory-manager .mm-sidebar-footer {
+  padding: 2px 10px 10px;
+  border-top: 1px solid var(--mm-separator);
+}
+
+window.memory-manager button.mm-sidebar-status-btn,
+window.memory-manager button.mm-sidebar-status-btn:backdrop {
+  min-height: 32px;
+  padding: 4px 10px;
+  margin: 4px 0 0;
+  border: none;
+  border-radius: 8px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: var(--mm-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  transition: background-color 110ms ease;
+}
+
+window.memory-manager button.mm-sidebar-status-btn:hover {
+  background-color: var(--mm-hover);
+  color: var(--mm-fg);
+}
+
+window.memory-manager button.mm-sidebar-status-btn:active {
+  background-color: var(--mm-active);
+}
+
+window.memory-manager .mm-status-dot {
+  min-width: 7px;
+  min-height: 7px;
+  border-radius: 999px;
+  background-color: var(--mm-tertiary);
+}
+
+window.memory-manager .mm-status-dot.ok {
+  background-color: var(--mm-green);
+}
+
+window.memory-manager .mm-status-dot.warn {
+  background-color: var(--mm-amber);
+}
+
+/* ------------------------------------------------------------------
+ * 3 カラム Master-Detail レイアウト
+ * ------------------------------------------------------------------ */
+
+window.memory-manager paned.mm-master-detail {
+  background-color: transparent;
+  background-image: none;
+}
+
+window.memory-manager paned.mm-master-detail > separator {
+  min-width: 1px;
+  min-height: 1px;
+  background-color: var(--mm-separator);
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+window.memory-manager .mm-list-pane {
+  background-color: var(--mm-list-bg);
+}
+
+window.memory-manager .mm-list-toolbar {
+  padding: 10px 10px 9px;
+  border-bottom: 1px solid var(--mm-separator);
+  background-color: transparent;
+}
+
+window.memory-manager .mm-list-scroll,
+window.memory-manager .mm-list-scroll > viewport {
+  background-color: transparent;
+  background-image: none;
+}
+
+window.memory-manager list.mm-item-list,
+window.memory-manager list.mm-item-list:backdrop {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  padding: 6px 0 10px;
+}
+
+window.memory-manager list.mm-item-list > row {
+  margin: 1px 8px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: none;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: var(--mm-fg);
+  outline-offset: -2px;
+  transition: background-color 100ms ease;
+}
+
+window.memory-manager list.mm-item-list > row:hover {
+  background-color: var(--mm-hover);
+}
+
+window.memory-manager list.mm-item-list > row:active {
+  background-color: var(--mm-active);
+}
+
+window.memory-manager list.mm-item-list > row.mm-empty-row:hover,
+window.memory-manager list.mm-item-list > row.mm-empty-row:active {
+  background-color: transparent;
+}
+
+window.memory-manager .mm-row-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--mm-fg);
+}
+
+window.memory-manager .mm-row-date {
+  font-size: 11px;
+  font-feature-settings: "tnum";
+  color: var(--mm-secondary);
+}
+
+window.memory-manager .mm-row-snippet {
+  font-size: 12px;
+  color: var(--mm-secondary);
+}
+
+window.memory-manager .mm-row-id {
+  font-size: 11px;
+  color: var(--mm-tertiary);
+}
+
+window.memory-manager list.mm-item-list > row:selected,
+window.memory-manager list.mm-item-list > row:selected:hover,
+window.memory-manager list.mm-item-list > row:selected:focus-within {
+  background-color: var(--mm-selection-bg);
+  color: var(--mm-selection-fg);
+}
+
+window.memory-manager list.mm-item-list > row:selected .mm-row-title {
+  color: var(--mm-selection-fg);
+}
+
+window.memory-manager list.mm-item-list > row:selected .mm-muted,
+window.memory-manager list.mm-item-list > row:selected .mm-row-snippet,
+window.memory-manager list.mm-item-list > row:selected .mm-row-date,
+window.memory-manager list.mm-item-list > row:selected .mm-row-id {
+  color: color-mix(in srgb, var(--mm-selection-fg) 80%, transparent);
+}
+
+window.memory-manager list.mm-item-list > row:selected .mm-badge,
+window.memory-manager list.mm-item-list > row:selected .mm-badge.shared,
+window.memory-manager list.mm-item-list > row:selected .mm-badge.claude,
+window.memory-manager list.mm-item-list > row:selected .mm-badge.codex,
+window.memory-manager list.mm-item-list > row:selected .mm-badge.opencode,
+window.memory-manager list.mm-item-list > row:selected .mm-badge.antigravity,
+window.memory-manager list.mm-item-list > row:selected .mm-badge.warn {
+  background-color: color-mix(in srgb, var(--mm-selection-fg) 18%, transparent);
+  color: var(--mm-selection-fg);
+}
+
+window.memory-manager:backdrop list.mm-item-list > row:selected,
+window.memory-manager:backdrop list.mm-item-list > row:selected:hover {
+  background-color: var(--mm-unfocused-sel);
+  color: var(--mm-fg);
+}
+
+window.memory-manager:backdrop list.mm-item-list > row:selected .mm-row-title {
+  color: var(--mm-fg);
+}
+
+window.memory-manager:backdrop list.mm-item-list > row:selected .mm-muted,
+window.memory-manager:backdrop list.mm-item-list > row:selected .mm-row-snippet,
+window.memory-manager:backdrop list.mm-item-list > row:selected .mm-row-date,
+window.memory-manager:backdrop list.mm-item-list > row:selected .mm-row-id {
+  color: var(--mm-secondary);
+}
+
+window.memory-manager:backdrop list.mm-item-list > row:selected .mm-badge {
+  background-color: var(--mm-badge-bg);
+  color: var(--mm-badge-fg);
+}
+
+/* 右側詳細ペイン */
+window.memory-manager .mm-detail-pane {
+  background-color: var(--mm-canvas);
+}
+
+window.memory-manager .mm-detail-header {
+  padding: 12px 18px 11px;
+  border-bottom: 1px solid var(--mm-separator);
+  background-color: transparent;
+}
+
+window.memory-manager .mm-detail-title {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.2px;
+  color: var(--mm-fg);
+}
+
+window.memory-manager .mm-inspector {
+  padding: 10px 18px 12px;
+  background-color: var(--mm-card);
+  border-bottom: 1px solid var(--mm-separator);
+}
+
+window.memory-manager .mm-field-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--mm-secondary);
+}
+
+/* ------------------------------------------------------------------
+ * テキスト補助・バッジ・ドット
+ * ------------------------------------------------------------------ */
+
+window.memory-manager .mm-muted {
+  font-size: 11.5px;
+  color: var(--mm-secondary);
+}
+
+window.memory-manager .mm-mono {
+  font-family: "Fira Mono", "IBM Plex Sans JP", monospace;
+  font-size: 11.5px;
+}
+
+window.memory-manager .mm-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background-color: var(--mm-badge-bg);
+  color: var(--mm-badge-fg);
+}
+
+window.memory-manager .mm-badge.shared {
+  background-color: var(--mm-badge-shared-bg);
+  color: var(--mm-badge-shared-fg);
+}
+
+window.memory-manager .mm-badge.claude {
+  background-color: var(--mm-badge-claude-bg);
+  color: var(--mm-badge-claude-fg);
+}
+
+window.memory-manager .mm-badge.codex {
+  background-color: var(--mm-badge-codex-bg);
+  color: var(--mm-badge-codex-fg);
+}
+
+window.memory-manager .mm-badge.opencode {
+  background-color: var(--mm-badge-opencode-bg);
+  color: var(--mm-badge-opencode-fg);
+}
+
+window.memory-manager .mm-badge.antigravity {
+  background-color: var(--mm-badge-antigravity-bg);
+  color: var(--mm-badge-antigravity-fg);
+}
+
+window.memory-manager .mm-badge.warn {
+  background-color: var(--mm-badge-warn-bg);
+  color: var(--mm-badge-warn-fg);
+}
+
+window.memory-manager .mm-dot {
+  min-width: 9px;
+  min-height: 9px;
+  border-radius: 999px;
+  background-color: var(--mm-tertiary);
+}
+
+window.memory-manager .mm-dot.shared { background-color: var(--mm-dot-shared); }
+window.memory-manager .mm-dot.claude { background-color: var(--mm-dot-claude); }
+window.memory-manager .mm-dot.codex { background-color: var(--mm-dot-codex); }
+window.memory-manager .mm-dot.opencode { background-color: var(--mm-dot-opencode); }
+window.memory-manager .mm-dot.antigravity { background-color: var(--mm-dot-antigravity); }
+
+/* ------------------------------------------------------------------
+ * エディタ・入力欄・ドロップダウン
+ * ------------------------------------------------------------------ */
+
+window.memory-manager scrolledwindow.mm-editor-frame {
+  border: 1px solid var(--mm-separator-strong);
+  border-radius: 10px;
+  background-color: var(--mm-card-elevated);
+  box-shadow: none;
+}
+
+window.memory-manager scrolledwindow.mm-editor-frame.mm-editor-flush {
+  border: none;
+  border-radius: 0;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+window.memory-manager textview.mm-editor {
+  background-color: transparent;
+  color: var(--mm-fg);
+  font-family: "Fira Mono", "IBM Plex Sans JP", monospace;
+  font-size: 13px;
+  caret-color: var(--mm-accent);
+}
+
+window.memory-manager textview.mm-editor text {
+  background-color: transparent;
+  color: var(--mm-fg);
+}
+
+window.memory-manager textview.mm-editor text selection {
+  background-color: var(--mm-selection-bg);
+  color: var(--mm-selection-fg);
+}
+
+window.memory-manager entry.mm-input,
+window.memory-manager searchentry.mm-search-entry {
+  min-height: 28px;
+  padding: 0 9px;
+  border-radius: 8px;
+  background-color: var(--mm-field);
+  background-image: none;
+  border: 1px solid var(--mm-field-edge);
+  box-shadow: none;
+  color: var(--mm-fg);
+  font-size: 12.5px;
+}
+
+window.memory-manager entry.mm-input > text,
+window.memory-manager searchentry.mm-search-entry > text {
+  background-color: transparent;
+  color: var(--mm-fg);
+  caret-color: var(--mm-accent);
+}
+
+window.memory-manager entry.mm-input > text placeholder,
+window.memory-manager searchentry.mm-search-entry > text placeholder {
+  color: var(--mm-tertiary);
+}
+
+window.memory-manager searchentry.mm-search-entry > image {
+  color: var(--mm-secondary);
+  -gtk-icon-size: 13px;
+}
+
+window.memory-manager entry.mm-input:focus-within,
+window.memory-manager searchentry.mm-search-entry:focus-within {
+  border-color: color-mix(in srgb, var(--mm-accent) 75%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--mm-accent) 26%, transparent);
+}
+
+window.memory-manager dropdown.mm-filter-dd > button {
+  min-height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  background-color: var(--mm-control);
+  background-image: none;
+  border: 1px solid var(--mm-control-edge);
+  box-shadow: inset 0 1px var(--mm-control-highlight), 0 1px 2px var(--mm-control-shadow);
+  color: var(--mm-fg);
+}
+
+window.memory-manager dropdown.mm-filter-dd > button:hover {
+  background-color: var(--mm-control-hover);
+}
+
+window.memory-manager dropdown.mm-filter-dd > button:active {
+  background-color: var(--mm-control-active);
+  box-shadow: none;
+}
+
+/* ------------------------------------------------------------------
+ * ボタン (macOS プッシュボタン / システムアクセント / 危険操作)
+ * ------------------------------------------------------------------ */
+
+window.memory-manager button.mm-action,
+window.memory-manager togglebutton.mm-action {
+  min-height: 27px;
+  padding: 0 11px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  background-color: var(--mm-control);
+  background-image: none;
+  border: 1px solid var(--mm-control-edge);
+  box-shadow: inset 0 1px var(--mm-control-highlight), 0 1px 2px var(--mm-control-shadow);
+  color: var(--mm-fg);
+  transition: background-color 110ms ease, border-color 110ms ease;
+}
+
+window.memory-manager button.mm-action.mm-icon-btn {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 8px;
+}
+
+window.memory-manager button.mm-action:hover,
+window.memory-manager togglebutton.mm-action:hover {
+  background-color: var(--mm-control-hover);
+}
+
+window.memory-manager button.mm-action:active,
+window.memory-manager togglebutton.mm-action:active {
+  background-color: var(--mm-control-active);
+  box-shadow: none;
+}
+
+window.memory-manager togglebutton.mm-action:checked,
+window.memory-manager button.mm-action:checked {
+  background-color: color-mix(in srgb, var(--mm-accent) 16%, transparent);
+  border-color: color-mix(in srgb, var(--mm-accent) 42%, transparent);
+  color: var(--mm-accent-text);
+  box-shadow: none;
+}
+
+window.memory-manager button.mm-primary {
+  min-height: 27px;
+  padding: 0 13px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  background-color: var(--mm-accent);
+  background-image: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--mm-accent) 88%, white),
+    var(--mm-accent)
+  );
+  border: 1px solid color-mix(in srgb, var(--mm-accent) 72%, black);
+  box-shadow:
+    inset 0 1px rgba(255, 255, 255, 0.25),
+    0 1px 3px color-mix(in srgb, var(--mm-accent) 26%, transparent);
+  color: var(--mm-accent-fg);
+  transition: filter 110ms ease;
+}
+
+window.memory-manager button.mm-primary label,
+window.memory-manager button.mm-primary image {
+  color: var(--mm-accent-fg);
+}
+
+window.memory-manager button.mm-primary:hover {
+  filter: brightness(1.06);
+}
+
+window.memory-manager button.mm-primary:active {
+  filter: brightness(0.94);
+}
+
+window.memory-manager button.mm-danger {
+  min-height: 27px;
+  padding: 0 11px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 550;
+  background-color: var(--mm-danger-bg);
+  background-image: none;
+  border: 1px solid var(--mm-danger-edge);
+  box-shadow: none;
+  color: var(--mm-danger-text);
+  transition: background-color 110ms ease;
+}
+
+window.memory-manager button.mm-danger label,
+window.memory-manager button.mm-danger image {
+  color: var(--mm-danger-text);
+}
+
+window.memory-manager button.mm-danger:hover {
+  background-color: var(--mm-danger-bg-hover);
+}
+
+window.memory-manager button.mm-danger:active {
+  background-color: var(--mm-danger-bg-hover);
+  filter: brightness(0.94);
+}
+
+window.memory-manager button.mm-action:disabled,
+window.memory-manager togglebutton.mm-action:disabled,
+window.memory-manager button.mm-primary:disabled,
+window.memory-manager button.mm-danger:disabled {
+  opacity: 0.42;
+}
+
+/* ------------------------------------------------------------------
+ * システム設定風ページ (除外設定・バックアップ / 索引・自動想起ログ)
+ * ------------------------------------------------------------------ */
+
+window.memory-manager scrolledwindow.mm-settings-scroll,
+window.memory-manager scrolledwindow.mm-settings-scroll > viewport {
+  background-color: var(--mm-settings-bg);
+  background-image: none;
+}
+
+window.memory-manager .mm-settings-page {
+  padding: 20px 24px 32px;
+}
+
+window.memory-manager .mm-settings-section-title {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--mm-secondary);
+  margin: 0 0 0 4px;
+}
+
+window.memory-manager .mm-settings-caption {
+  font-size: 11.5px;
+  color: var(--mm-secondary);
+  margin: 0 4px;
+}
+
+window.memory-manager .mm-settings-group {
+  background-color: var(--mm-card-elevated);
+  border: 1px solid var(--mm-separator-strong);
+  border-radius: 12px;
+}
+
+window.memory-manager .mm-settings-row {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--mm-separator);
+}
+
+window.memory-manager .mm-settings-row:last-child {
+  border-bottom: none;
+}
+
+window.memory-manager .mm-settings-row-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--mm-fg);
+}
+
+window.memory-manager .mm-metric-tile {
+  background-color: var(--mm-card-elevated);
+  border: 1px solid var(--mm-separator-strong);
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+
+window.memory-manager .mm-metric-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--mm-secondary);
+}
+
+window.memory-manager .mm-metric-value {
+  font-size: 21px;
+  font-weight: 700;
+  font-feature-settings: "tnum";
+  letter-spacing: -0.3px;
+  color: var(--mm-fg);
+}
+
+window.memory-manager .mm-backup-split-card {
+  background-color: var(--mm-card-elevated);
+  border: 1px solid var(--mm-separator-strong);
+  border-radius: 12px;
+}
+
+window.memory-manager .mm-backup-split-card .mm-list-pane {
+  background-color: var(--mm-list-bg);
+  border-top-left-radius: 11px;
+  border-bottom-left-radius: 11px;
+}
+
+window.memory-manager .mm-backup-split-card .mm-detail-pane {
+  background-color: transparent;
+  border-top-right-radius: 11px;
+  border-bottom-right-radius: 11px;
+}
+
+window.memory-manager list.mm-recall-list,
+window.memory-manager list.mm-recall-list:backdrop {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+}
+
+window.memory-manager list.mm-recall-list > row {
+  margin: 0;
+  padding: 9px 14px;
+  border-radius: 0;
+  border-bottom: 1px solid var(--mm-separator);
+  background-color: transparent;
+}
+
+window.memory-manager list.mm-recall-list > row:last-child {
+  border-bottom: none;
+}
+
+window.memory-manager list.mm-recall-list > row:hover {
+  background-color: transparent;
+}
+
+/* ------------------------------------------------------------------
+ * 細い macOS スクロールバー
+ * ------------------------------------------------------------------ */
+
+window.memory-manager scrollbar,
+window.memory-manager scrollbar trough {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+}
+
+window.memory-manager scrollbar slider {
+  min-width: 6px;
+  min-height: 6px;
+  margin: 2px;
+  border-radius: 999px;
+  background-color: var(--mm-scrollbar);
+  transition: background-color 120ms ease;
+}
+
+window.memory-manager scrollbar slider:hover {
+  background-color: var(--mm-scrollbar-hover);
+}

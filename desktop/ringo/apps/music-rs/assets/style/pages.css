@@ -1,0 +1,391 @@
+/*
+ * ミュージック — 各ページ (pages/*.py)
+ *
+ * base.css の後に USER + 1 で読む。すべて window.music の下に閉じ込める。
+ * 全体の ~/.config/gtk-4.0/gtk.css が USER (800) で headerbar・button・entry に
+ * ガラスの地や高さを当ててくるので、ここで触る性質は必ず書き切る
+ * (背景色・背景画像・枠・影・高さ・余白)。
+ * 数値は macOS 27 のミュージックの画面写真からの実測を丸めたもの (DESIGN.md §4・§5)。
+ */
+
+/* ------------------------------------------------------------------
+ * ページのヘッダー (透明。スクロールすると上端に地の色がにじむ)
+ * ------------------------------------------------------------------ */
+
+/* 利用者の gtk.css は toolbarview > .top-bar にガラスの帯を塗る。ページでは外す
+ * (shell.css も骨格の中で外しているが、ページ単体でも透明にしておく) */
+window.music .music-page toolbarview > .top-bar {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+window.music headerbar.music-page-header {
+  min-height: 52px;
+  padding: 0 10px;
+  margin: 0;
+  border: none;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: var(--m-label);
+}
+
+window.music headerbar.music-page-header.scrolled {
+  background-image: var(--m-header-fade);
+}
+
+window.music .music-header-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--m-label);
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+
+window.music .music-header-title.shown { opacity: 1; }
+
+/* 戻る (ガラスの丸) */
+window.music headerbar.music-page-header button.music-back-button {
+  margin: 0 0 0 4px;
+  color: var(--m-label);
+}
+
+/* ------------------------------------------------------------------
+ * 本文
+ * ------------------------------------------------------------------ */
+
+window.music scrolledwindow.music-page-scroller,
+window.music scrolledwindow.music-page-scroller > viewport {
+  background-color: transparent;
+  background-image: none;
+}
+
+/* 大見出しと最初の棚の間 (Apple: 見出しの下端から棚の見出しまで約 30pt) */
+window.music .music-page-large-title {
+  margin-top: 0;
+  margin-bottom: 22px;
+}
+
+window.music .music-title-row { margin-bottom: 8px; }
+window.music .music-title-row .music-page-large-title { margin-bottom: 0; }
+
+/* 棚と棚の間 */
+window.music .music-page-shelf { margin-bottom: 30px; }
+
+/* 棚の見出しの下の小さな注意書き (サインインが必要・読めなかった理由) */
+window.music .music-page-note {
+  margin-top: 4px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: var(--m-secondary);
+}
+
+/* 読み込み中・空の表示は本文の中で上下に余白を持たせる */
+window.music .music-page-state {
+  min-height: 300px;
+}
+
+/* 見出しの右の赤い文字のボタン (「消去」) */
+window.music button.music-text-link {
+  min-width: 0;
+  min-height: 0;
+  padding: 2px 4px;
+  margin: 0;
+  border: none;
+  border-radius: 6px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: var(--m-key-text);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+window.music button.music-text-link:hover { background-color: transparent; opacity: 0.78; }
+window.music button.music-text-link:active { opacity: 0.6; }
+
+/* ヘッダーの右のガラスのカプセル (すべてのプレイリストの「Spotify から取り込む」) */
+window.music headerbar.music-page-header button.music-header-action { margin: 0 4px 0 0; }
+
+/* 節の注意書きの下の「Spotify から取り込む…」(ローカルが空・Spotify のライブラリが読めない) */
+window.music button.music-capsule.music-section-action {
+  min-width: 0;
+  margin-top: 2px;
+  margin-bottom: 16px;
+  padding: 0 16px 0 14px;
+}
+
+/* ------------------------------------------------------------------
+ * 詳細ページの頭 (プレイリスト・再生中のリスト)
+ * ------------------------------------------------------------------ */
+
+window.music .music-detail-header { margin-top: 2px; }
+
+window.music .music-detail-texts { margin-top: 8px; margin-bottom: 14px; }
+
+window.music .music-detail-subtitle { margin-top: 1px; }
+
+window.music .music-detail-info {
+  font-feature-settings: "tnum";
+}
+
+/* 情報の行の下の書き添え (「曲は YouTube で探して再生します」)。情報の行より控えめに */
+window.music .music-detail-note {
+  font-weight: 500;
+}
+
+/* 「▶ 再生」は 34x120 (Apple 122x34) */
+window.music button.music-capsule.music-detail-play {
+  min-width: 84px;
+  padding: 0 18px;
+}
+
+/* 「…」の丸 (MenuButton の中のボタンを CircleButton と同じに) */
+window.music menubutton.music-circle-menu > button {
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  border-radius: 9999px;
+  background-color: var(--m-fill);
+  background-image: none;
+  box-shadow: none;
+  color: var(--m-key-text);
+  outline-offset: 1px;
+  transition: background-color 120ms ease;
+}
+
+window.music menubutton.music-circle-menu > button:hover { background-color: var(--m-fill-hover); }
+window.music menubutton.music-circle-menu > button:active,
+window.music menubutton.music-circle-menu > button:checked { background-color: var(--m-fill-active); }
+window.music menubutton.music-circle-menu > button:disabled { color: var(--m-tertiary); }
+
+window.music menubutton.playlist-card-save > button {
+  background-color: var(--m-glass);
+  color: var(--m-key-text);
+  box-shadow: var(--m-glass-small-shadow);
+}
+
+window.music menubutton.playlist-card-save > button:hover {
+  background-color: var(--m-glass-hover);
+}
+
+window.music menubutton.playlist-card-save > button:active,
+window.music menubutton.playlist-card-save > button:checked {
+  background-color: var(--m-glass-active);
+}
+
+/* ------------------------------------------------------------------
+ * 検索
+ * ------------------------------------------------------------------ */
+
+/* ヘッダーの中の検索欄は少し高く (Apple 34pt のカプセル) */
+window.music headerbar entry.music-search-entry {
+  min-height: 32px;
+}
+
+window.music headerbar toggle-group.music-scope > toggle {
+  min-height: 26px;
+  padding: 0 12px;
+}
+
+window.music .music-search-browse { margin-top: 6px; }
+window.music .music-search-recent { margin-bottom: 30px; }
+
+window.music .music-chips > flowboxchild {
+  padding: 0;
+  margin: 0;
+  background-color: transparent;
+  background-image: none;
+}
+
+window.music .music-search-top {
+  margin-top: 6px;
+  margin-bottom: 30px;
+}
+
+window.music .music-search-all-header { margin-bottom: 8px; }
+
+/* トップの結果: 薄い面の上に大きめの絵と題、右下に赤い再生の丸 */
+window.music button.music-top-result {
+  min-width: 0;
+  min-height: 0;
+  padding: 18px;
+  margin: 0;
+  border: none;
+  border-radius: 12px;
+  background-color: var(--m-card);
+  background-image: none;
+  box-shadow: none;
+  color: var(--m-label);
+  outline-offset: 2px;
+  transition: background-color 140ms ease;
+}
+
+window.music button.music-top-result:hover { background-color: var(--m-wash-08); }
+window.music button.music-top-result:active { background-color: var(--m-wash-11); }
+
+window.music .music-top-result-title {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.2px;
+  color: var(--m-label);
+}
+
+window.music .music-top-result-subtitle {
+  font-size: 13px;
+  color: var(--m-secondary);
+}
+
+window.music .music-top-result-play {
+  min-width: 40px;
+  min-height: 40px;
+  border-radius: 9999px;
+  background-color: var(--m-key);
+  color: var(--accent-fg-color);
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.30);
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+
+window.music button.music-top-result:hover .music-top-result-play,
+window.music button.music-top-result:focus-visible .music-top-result-play {
+  opacity: 1;
+}
+
+/* ------------------------------------------------------------------
+ * ラジオ
+ * ------------------------------------------------------------------ */
+
+window.music headerbar .music-radio-search entry.music-search-entry {
+  min-height: 30px;
+}
+
+/* ------------------------------------------------------------------
+ * すべてのプレイリスト
+ * ------------------------------------------------------------------ */
+
+window.music .music-playlists-section { margin-bottom: 34px; }
+window.music .music-playlists-section .music-section-header { margin-bottom: 12px; }
+
+window.music .music-playlists-group {
+  margin-top: 4px;
+  margin-bottom: 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--m-secondary);
+}
+
+window.music .music-playlists-grid { margin-bottom: 18px; }
+
+/* ------------------------------------------------------------------
+ * 「Spotify から取り込む」の窓 (importer.py の Adw.AlertDialog)
+ *
+ * 窓の中に出す (AdwDialog は窓の子) ので window.music の下で当たる。
+ * 入力欄は角 8 の灰色の面に赤いフォーカスの輪、案内と誤りは 12px (誤りは琥珀色。
+ * 赤は操作の色なので使わない)。リンクの下の 1 つの薄い面 (高さ一定) に、案内・誤り・スピナー・
+ * 読めたもの (絵 56px と名前・種類と曲数) のどれか。左は 56px の升で揃える。
+ * ------------------------------------------------------------------ */
+
+window.music .music-import-form { margin-top: 2px; }
+
+window.music .music-import-dialog entry.music-import-entry {
+  min-height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--m-control-edge);
+  border-radius: 8px;
+  background-color: var(--m-dialog-field);
+  background-image: none;
+  box-shadow: none;
+  color: var(--m-label);
+}
+
+window.music .music-import-dialog entry.music-import-entry:focus-within {
+  border-color: color-mix(in srgb, var(--m-key-text) 90%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--m-key) 28%, transparent);
+}
+
+window.music .music-import-dialog entry.music-import-entry > text > placeholder { color: var(--m-tertiary); }
+
+window.music .music-import-hint {
+  margin: 6px 2px 0;
+  font-size: 12px;
+  color: var(--m-secondary);
+}
+
+window.music .music-import-hint.problem { color: var(--m-warning); }
+
+window.music .music-import-well {
+  margin-top: 12px;
+  padding: 10px 12px 10px 10px;
+  border: 1px solid var(--m-card-edge);
+  border-radius: 12px;
+  background-color: var(--m-card);
+}
+
+/* 誤りのときは縁を琥珀色に */
+window.music .music-import-well.problem { border-color: var(--m-warning-edge); }
+
+/* どの頁も同じ高さ (窓が上下に動かない)。絵 56px と、3 行までの誤り + 「もう一度読む」が入る */
+window.music .music-import-well-page { min-height: 60px; }
+
+window.music .music-import-tile {
+  border-radius: 6px;
+  background-color: var(--m-wash-06);
+}
+
+window.music .music-import-tile.placeholder image { color: var(--m-tertiary); }
+window.music .music-import-tile.problem { background-color: var(--m-warning-soft); }
+window.music .music-import-tile.problem image { color: var(--m-warning); }
+
+window.music .music-import-placeholder-label,
+window.music .music-import-loading-label { font-size: 12px; color: var(--m-secondary); }
+
+window.music .music-import-problem {
+  font-size: 12px;
+  color: var(--m-warning);
+}
+
+window.music button.music-import-retry {
+  min-height: 0;
+  margin: 2px 0 0 -6px;
+  padding: 1px 6px;
+  border-radius: 6px;
+}
+
+window.music .music-import-retry-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--m-key-text);
+}
+
+window.music .music-import-preview-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--m-label);
+}
+
+window.music .music-import-preview-summary {
+  font-size: 12px;
+  color: var(--m-secondary);
+  font-feature-settings: "tnum";
+}
+
+window.music .music-import-preview-note {
+  margin-top: 2px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--m-warning);
+}
+
+window.music .music-import-name { margin-top: 14px; }
+
+window.music .music-import-label {
+  margin: 0 2px 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--m-secondary);
+}

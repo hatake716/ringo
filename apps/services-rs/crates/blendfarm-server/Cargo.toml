@@ -1,0 +1,19 @@
+[package]
+name = "blendfarm-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "blendfarm-server"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = "1"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = "0.6"
+
+[dev-dependencies]
+tempfile = "3"

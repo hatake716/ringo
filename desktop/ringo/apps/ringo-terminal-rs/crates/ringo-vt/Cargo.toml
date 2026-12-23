@@ -1,0 +1,13 @@
+[package]
+name = "ringo-vt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+bitflags.workspace = true
+flate2.workspace = true
+png.workspace = true
+regex.workspace = true
+unicode-segmentation.workspace = true

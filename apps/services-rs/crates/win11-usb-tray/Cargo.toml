@@ -1,0 +1,13 @@
+[package]
+name = "win11-usb-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "win11-usb-tray"
+path = "src/main.rs"
+
+[dependencies]
+ksni = { version = "0.3", features = ["blocking"] }
+win11-libvirt = { path = "../win11-libvirt" }

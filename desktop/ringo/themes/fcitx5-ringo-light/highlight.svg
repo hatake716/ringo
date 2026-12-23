@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40">
+  <!-- 選んでいる候補: ライトのアクセント #0088ff (APPEARANCE.md §5) に白い字。
+       ライトの地の上では半透明にすると色が薄まるので不透明にする。 -->
+  <rect x="4" y="4" width="32" height="32" rx="8" fill="#0088ff"/>
+  <rect x="4.5" y="4.5" width="31" height="31" rx="7.5" fill="none" stroke="#ffffff" stroke-opacity="0.18"/>
+</svg>

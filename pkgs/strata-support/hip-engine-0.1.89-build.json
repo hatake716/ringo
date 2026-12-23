@@ -1,0 +1,33 @@
+{
+  "date": "2026-12-22",
+  "source_commit": "7c98495a367b22cd968bb46f0a474058dbaf377b",
+  "terminal_commit": "7c98495a367b22cd968bb46f0a474058dbaf377b",
+  "build": {
+    "source": "local-hip",
+    "backend": "hip",
+    "version": "0.1.89",
+    "archs": [
+      "gfx1101"
+    ],
+    "vision": "cpu",
+    "lib_dirs": [
+      "/nix/store/jkcmjqq96qngrldywa8d8mcsi6wyg8gj-strata-rocm-7.2.4/lib"
+    ],
+    "src": "125bd75db6a9d2bb",
+    "vision_src": "1065c0df6d16bcee"
+  },
+  "binary_sha256": {
+    "strata": "84f3780bb997bdf257bf8525388adb30cf826e156bafccc3f743cb0476274318",
+    "strata-device": "c590288b9efb907ffc2e6ea46743c8289c9b76d2b97758c2e811eab3b1ec5fdd",
+    "strata-vision": "96a95f00625985c97c9842a66f037b33da3602ca4fa2c605ffb120a4c48d8cb5"
+  },
+  "rebuild": {
+    "script": "pkgs/strata-support/build-hip-0.1.89.sh",
+    "patches": [
+      "resident-mlock-0.1.62.patch",
+      "runtime-compat-0.2.37.patch"
+    ],
+    "runtime": "strata-runtime (ROCm 7.2.4)"
+  },
+  "validated_terminal_commit": "7c98495a367b22cd968bb46f0a474058dbaf377b"
+}

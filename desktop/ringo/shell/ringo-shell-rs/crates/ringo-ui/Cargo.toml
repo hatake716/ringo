@@ -1,0 +1,38 @@
+[package]
+name = "ringo-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ringo-shell-ui"
+path = "src/main.rs"
+
+[dependencies]
+ringo-common = { workspace = true }
+ringo-ipc = { workspace = true }
+dock-core = { path = "../../../../extensions/ringo-dock-rs/crates/dock-core" }
+lg-core = { path = "../../../../extensions/ringo-liquid-glass-rs/crates/lg-core" }
+menubar-core = { path = "../../../../extensions/ringo-menu-bar-rs/crates/menubar-core" }
+global-menu-core = { path = "../../../../extensions/ringo-global-menu-rs/crates/global-menu-core" }
+notchnux-core = { path = "../../../../extensions/ringo-notch-rs/crates/notchnux-core" }
+notchnux-prefs = { path = "../../../../extensions/ringo-notch-rs/crates/notchnux-prefs" }
+
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+libc = { workspace = true }
+chrono = { workspace = true }
+glib = { workspace = true }
+gio = { workspace = true }
+zbus = { workspace = true }
+tokio = { workspace = true }
+
+gtk = { package = "gtk4", version = "0.9", features = ["v4_14"] }
+adw = { package = "libadwaita", version = "0.7", features = ["v1_7"] }
+gdk = { package = "gdk4", version = "0.9", features = ["v4_14"] }
+gdk-pixbuf = "0.20"
+cairo = { package = "cairo-rs", version = "0.20" }
+pango = "0.20"
+gtk4-layer-shell = "0.5"

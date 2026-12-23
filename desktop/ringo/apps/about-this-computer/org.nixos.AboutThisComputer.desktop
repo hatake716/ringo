@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=このコンピュータについて
+Name[en]=About This Computer
+Comment=このコンピュータの機種・チップ・メモリ・OS を表示します
+Comment[en]=Show this computer's model, chip, memory, and operating system
+Exec=nixos-about
+TryExec=nixos-about
+Icon=org.nixos.AboutThisComputer
+Terminal=false
+StartupNotify=true
+StartupWMClass=org.nixos.AboutThisComputer
+Categories=System;
+Keywords=about;system;hardware;information;このコンピュータについて;この Mac について;システム情報;ハードウェア;
+X-GNOME-SingleWindow=true
+# パネル左端のメニューから desktop ID で開く。アプリ一覧や Spotlight の
+# アプリ候補には出さない (macOS でも「この Mac について」はアップルメニュー
+# から開くもので、Launchpad には無い)。
+NoDisplay=true

@@ -1,0 +1,250 @@
+diff --git a/terminal/serve/mcp.py b/terminal/serve/mcp.py
+index 3701ca8..5bb183b 100644
+--- a/terminal/serve/mcp.py
++++ b/terminal/serve/mcp.py
+@@ -761,7 +761,8 @@ def settings_from(cfg: dict) -> dict:
+ 
+ def hub_from_config(cfg: dict, mcp_config_path: str | None = None) -> McpHub | None:
+     """The run config's `"mcp_servers"` (or `"mcpServers"`) plus the servers in the --mcp-config file (Claude
+-    Desktop's format: {"mcpServers": {...}}); a name in both takes the file's entry.  None when there are none."""
++    Desktop's format: {"mcpServers": {...}}); a name in both takes the file's entry.  None when there are none.
++    `"workspace"` in `cfg` sets `cwd` on stdio servers that do not have their own `cwd`."""
+     servers = {}
+     servers.update(servers_from(cfg.get("mcp_servers"), "config mcp_servers"))
+     servers.update(servers_from(cfg.get("mcpServers"), "config mcpServers"))
+@@ -777,6 +778,11 @@ def hub_from_config(cfg: dict, mcp_config_path: str | None = None) -> McpHub | N
+         servers.update(servers_from(block, f"--mcp-config {mcp_config_path}"))
+     if not servers:
+         return None
++    workspace = cfg.get("workspace")
++    if workspace and isinstance(workspace, str) and workspace.strip():
++        for name, s in servers.items():
++            if not s.get("url") and not s.get("cwd"):     # stdio servers only; a per-server cwd wins
++                s["cwd"] = workspace
+     return McpHub(servers, settings_from(cfg))
+ 
+ 
+diff --git a/terminal/serve/runconfig.py b/terminal/serve/runconfig.py
+index 045f7e6..ed0027f 100644
+--- a/terminal/serve/runconfig.py
++++ b/terminal/serve/runconfig.py
+@@ -42,6 +42,8 @@ EDITABLE = [
+     ("open_browser", "bool", "Open the chat page in the browser when the model is ready"),
+     ("vram_reserve_mib", ("arg", "--vram-reserve-mib"),
+      "VRAM in MiB the engine leaves free for other programs (engine default 700)"),
++    ("workspace", "path",
++     "Default working directory for MCP tools; relative paths in tool calls resolve against it"),
+ ]
+ SPEC = {k: kind for k, kind, _ in EDITABLE}
+ 
+@@ -112,6 +114,13 @@ def check(key: str, v, cfg: dict):
+         return _number(key, v)
+     if k == "arg":
+         return _number(key, v, whole=True)
++    if k == "path":
++        if not isinstance(v, str) or not v.strip():
++            raise ValueError(f"{key}: expected an absolute directory path, not {v!r}")
++        p = Path(v.strip())
++        if not p.is_absolute():
++            raise ValueError(f"{key}: path must be absolute: {v!r}")
++        return str(p)
+     rule = kind[1]                                     # a sampling key: the server's own rules
+     if rule == "num>=0":
+         return float(_number(key, v))
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 3cd97f7..dbacd1e 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -254,6 +254,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
+     hook_reason,
+     hook_text,
+     igpu_cards,
++    helper_expert_caches_of,
+     layer_split_of,
+     layer_split_value,
+     learned_profile_args,
+@@ -11020,6 +11021,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+     ap.add_argument("--mcp-config", help="a JSON file with MCP servers in Claude Desktop's format ({\"mcpServers\": "
+                                          "{...}}); the web app's chat can use their tools (also \"mcp_servers\" in "
+                                          "the config)")
++    ap.add_argument("--workspace", default=None, metavar="DIR",
++                    help="default working directory for MCP tools; relative paths resolve against it "
++                         "(also \"workspace\" in the config)")
+     ap.add_argument("--lazy", action="store_true", help="start the API unloaded (the engine and the vision encoder start with the first request)")
+     ap.add_argument("--api-monitor", action="store_true",
+                     help="the API request monitor at /api-monitor: keeps the last 100 requests' prompts and answers in "
+@@ -11139,6 +11143,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+             ap.error("--batch-groups conflicts with the saved engine args")
+         cfg["args"] = [*cfg["args"], "--batch-groups", a.batch_groups]
+     lift_reasoning_effort_arg(cfg)
++    if a.workspace:
++        cfg["workspace"] = str(Path(a.workspace).resolve())
+     if a.replicas is not None:
+         cfg["replicas"] = a.replicas
+     if a.split_serve is not None:
+@@ -11303,8 +11309,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+                 raise SystemExit(f"[strata] config {e}")
+             print(f"[strata] layer split across GPUs {gpu_list(cfg)} ({split})", flush=True)
+         elif not groups and len(gpu_list(cfg)) > 1:
+-            print(f"[strata] GPUs {gpu_list(cfg)}: the later card(s) serve as the peer expert tier (--peer-device)",
+-                  flush=True)
++            tier = "helper expert caches" if helper_expert_caches_of(cfg) else "the peer expert tier (--peer-device)"
++            print(f"[strata] GPUs {gpu_list(cfg)}: the later card(s) serve as {tier}", flush=True)
+         # a relative "exe" is the config's cwd's: Windows' CreateProcess resolves "engine/strata.exe" against nothing
+         # it is told about (WinError 2), so it is made absolute here
+         if engine_component.is_reference(cfg["exe"]):      # "component:strata-engine": the engine package for this PC
+@@ -11600,6 +11606,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+     svc.terminal_topology_mode = ("replicas (configured)" if a.engine == "strata" and groups
+                                   else "split serve (configured)" if a.engine == "strata" and split
+                                   else "layer split (configured)" if a.engine == "strata" and layer_split_of(cfg)
++                                  else "helper expert caches (configured)" if a.engine == "strata" and helper_expert_caches_of(cfg)
+                                   else "single GPU or CPU" if a.engine == "strata" else "mock")
+     svc.terminal_configured_split = (layer_split_value(cfg) if a.engine == "strata" and layer_split_of(cfg)
+                                      else None)
+diff --git a/terminal/serve/server_parts/engines.py b/terminal/serve/server_parts/engines.py
+index 9f2b99b..32f0527 100644
+--- a/terminal/serve/server_parts/engines.py
++++ b/terminal/serve/server_parts/engines.py
+@@ -18,6 +18,7 @@ from typing import Iterator, Protocol
+ from strata_control import engine_component
+ from strata_control import reader_room
+ from strata_control import gpu_roles
++from strata_control import user_args
+ 
+ from serve.server_parts.base import ENGINE_SILENCE_S
+ 
+@@ -796,13 +797,26 @@ def layer_split_value(cfg: dict) -> str:
+     return ",".join(str(x) for x in vals)
+ 
+ 
++def helper_expert_caches_of(cfg: dict) -> bool:
++    """The later GPUs were explicitly assigned expert caches, after the saved argument overrides."""
++    args = user_args.merge(cfg.get("args", []), cfg.get("user_args", []))
++    values = {group[0]: group[1] for group in user_args.groups(args) if len(group) > 1}
++    for flag in ("--expert-cache-device1", "--expert-cache-device2", "--expert-cache-device3"):
++        value = values.get(flag, "0")
++        if value == "auto" or (value.isdigit() and int(value) > 0):
++            return True
++    return False
++
++
+ def layer_split_of(cfg: dict) -> bool:
+-    """Several GPUs in the config are a layer split, unless the args put the later card(s) to another use: with
+-    --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665).
++    """Several GPUs imply a layer split unless an expert tier uses them. An explicit split keeps spare helpers.
+     NemoChonk (ncx) never uses --layer-split (#10329)."""
+     if str(cfg.get("arch") or "").lower() == "nemochonk":
+         return False
+-    return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
++    args = user_args.merge(cfg.get("args", []), cfg.get("user_args", []))
++    if len(gpu_list(cfg)) < 2 or "--peer-device" in args:
++        return False
++    return "--layer-split" in args or not helper_expert_caches_of(cfg)
+ 
+ 
+ def own_path_context_warning(cfg: dict, args: list, vram_mib: float | None) -> str | None:
+diff --git a/terminal/serve/test_mcp.py b/terminal/serve/test_mcp.py
+index efbd20c..86481b4 100644
+--- a/terminal/serve/test_mcp.py
++++ b/terminal/serve/test_mcp.py
+@@ -306,6 +306,18 @@ class Config(unittest.TestCase):
+         self.assertIsNone(hub_from_config({}))
+         self.assertEqual(McpHub({}).settings["max_result_chars"], 20000)
+ 
++    def test_workspace_injects_cwd_into_stdio_servers(self):
++        cfg = {"workspace": "/home/takeshi/StrataWorkspace",
++               "mcp_servers": {"files": stdio(), "http": {"url": "http://x/mcp"},
++                               "own": {**stdio(), "cwd": "/tmp/own"}}}
++        hub = hub_from_config(cfg)
++        self.assertEqual(hub.servers["files"].cfg.get("cwd"), "/home/takeshi/StrataWorkspace")
++        self.assertIsNone(hub.servers["http"].cfg.get("cwd"))
++        self.assertEqual(hub.servers["own"].cfg.get("cwd"), "/tmp/own")
++        # no workspace: no cwd injected
++        hub2 = hub_from_config({"mcp_servers": {"files": stdio()}})
++        self.assertIsNone(hub2.servers["files"].cfg.get("cwd"))
++
+     def test_bad_entries_stop_the_start(self):
+         for cfg in ({"mcp_servers": {"x": {}}}, {"mcp_servers": {"x": {"command": "a", "args": "b"}}},
+                     {"mcp_servers": ["x"]}, {"mcpServers": {"x": {"url": "http://a", "type": "sse"}}},
+diff --git a/terminal/serve/test_runconfig.py b/terminal/serve/test_runconfig.py
+index 2e624e9..5930855 100644
+--- a/terminal/serve/test_runconfig.py
++++ b/terminal/serve/test_runconfig.py
+@@ -81,6 +81,21 @@ class Apply(unittest.TestCase):
+         self.assertEqual(got["anthropic_thinking"]["choices"], ["model", "on_request"])
+         self.assertNotIn("api_key", got)
+         self.assertNotIn("mcp_servers", got)
++        self.assertEqual(got["workspace"]["kind"], "path")
++        self.assertIsNone(got["workspace"]["value"])
++
++    def test_workspace(self):
++        new, changed = runconfig.apply(CFG, {"workspace": "/home/takeshi/StrataWorkspace"})
++        self.assertEqual(changed, ["workspace"])
++        self.assertEqual(new["workspace"], "/home/takeshi/StrataWorkspace")
++        # relative path refused
++        for bad in ("relative/path", "   ", 123, True, ["x"]):
++            with self.subTest(bad=bad), self.assertRaises(ValueError):
++                runconfig.apply(CFG, {"workspace": bad})
++        # None removes the key
++        new, changed = runconfig.apply({"workspace": "/tmp/x"}, {"workspace": None})
++        self.assertEqual(changed, ["workspace"])
++        self.assertNotIn("workspace", new)
+ 
+ 
+ class Http(unittest.TestCase):
+diff --git a/terminal/serve/test_server.py b/terminal/serve/test_server.py
+index 5304f41..4eb3dc9 100644
+--- a/terminal/serve/test_server.py
++++ b/terminal/serve/test_server.py
+@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
+ from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
+                           PP_DONE_TAIL, Service,
+-                          StrataEngine, Vision, api_key_of, engine_args, key_matches, layer_split_value, prompt_progress,
++                          StrataEngine, Vision, api_key_of, engine_args, key_matches, layer_split_of, layer_split_value, prompt_progress,
+                           prompt_tokens_seen,
+                           request_stats, request_timings, serve, start_failure_hint)
+ from types import SimpleNamespace  # noqa: E402
+@@ -3169,6 +3169,42 @@ class PeerDevice(unittest.TestCase):
+         self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0,1")
+ 
+ 
++class HelperExpertCaches(unittest.TestCase):
++    def test_no_implicit_split_for_enabled_helper_caches(self):
++        for flag in ("--expert-cache-device1", "--expert-cache-device2", "--expert-cache-device3"):
++            for value in ("auto", "1200"):
++                with self.subTest(flag=flag, value=value):
++                    args = ["--native", "x", flag, value]
++                    cfg = {"args": args, "gpu": [1, 0], "gpu_order": "as_given", "split_skip_if_fits": True}
++                    self.assertFalse(layer_split_of(cfg))
++                    self.assertEqual(engine_args(cfg), args)
++
++    def test_saved_user_arguments_determine_topology(self):
++        for base, override, split in (("0", "auto", False), ("auto", "0", True)):
++            cfg = {"args": ["--native", "x", "--expert-cache-device1", base],
++                   "user_args": ["--expert-cache-device1", override], "gpu": [1, 0]}
++            with self.subTest(override=override):
++                self.assertEqual(layer_split_of(cfg), split)
++                got = engine_args(cfg)
++                self.assertEqual(got.count("--expert-cache-device1"), 1)
++                self.assertEqual("--layer-split" in got, split)
++        cfg = {"args": ["--native", "x"], "user_args": ["--expert-cache-device1", "auto"], "gpu": [1, 0]}
++        self.assertFalse(layer_split_of(cfg))
++        self.assertNotIn("--layer-split", engine_args(cfg))
++
++    def test_explicit_split_can_use_a_spare_helper_gpu(self):
++        args = ["--native", "x", "--layer-split", "24", "--expert-cache-device1", "auto"]
++        cfg = {"args": args, "gpu": [0, 1, 2]}
++        self.assertTrue(layer_split_of(cfg))
++        self.assertEqual(engine_args(cfg), args)
++
++    def test_hip_device_order_stays_fast_primary_first(self):
++        from serve.server import child_env
++        cfg = {"args": ["--expert-cache-device1", "auto"], "gpu": [1, 0],
++               "backend": "hip", "gpu_order": "as_given"}
++        self.assertEqual(child_env(cfg)["HIP_VISIBLE_DEVICES"], "1,0")
++
++
+ class LearnedProfile(unittest.TestCase):
+     """#477: "expert_profile_save" in the config: the engine saves its learned profile there, and the next start
+     begins from it when it is a profile of the same model; without the key the arguments are unchanged."""

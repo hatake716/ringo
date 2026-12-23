@@ -1,0 +1,3079 @@
+//! Input routing: XKB `jp`/`jp106`, Super-tap Overview, all Ringo & Tile Assistant keybindings,
+//! Snap Assist (Tiling Popup) + Snap Layouts (`Super+Z`) navigation, drag-to-untile,
+//! complementing tile-group resize, `zwp_keyboard_shortcuts_inhibit_v1`, and 3-finger gestures.
+
+use ringo_common::keybindings::{
+    config_path as keybindings_config_path, parse_accel, KeybindingsConfig, BUILTIN_SHORTCUTS,
+};
+use ringo_ipc::{
+    CompositorCommand, CompositorEvent, OsdEvent, OsdKind, RectI32, ScreenshotMode, TiledState,
+    TilingSettings,
+};
+use smithay::backend::input::{
+    AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureBeginEvent,
+    GestureEndEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent, KeyState,
+    KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+};
+use smithay::input::keyboard::{keysyms, FilterResult, Keysym, ModifiersState};
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, RelativeMotionEvent,
+};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER};
+use smithay::wayland::compositor::{RectangleKind, RegionAttributes};
+use smithay::wayland::pointer_constraints::{with_pointer_constraint, PointerConstraint};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::render::decorations::{
+    hit_test_ssd, is_in_traffic_light_cluster, ssd_hit_cursor, SsdButton, SsdHit,
+};
+use crate::session::{spawn_detached, spawn_detached_scoped};
+use crate::state::{InteractiveGrab, RingoState};
+use crate::wm::{
+    compute_snap_layout_bar_geometry, compute_tiling_popup_geometry, rect_add_gaps, Direction,
+    TileAction, SNAP_LAYOUTS, UNTAB_DRAG_DEADZONE_PX,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyAction {
+    None,
+    VtSwitch(i32),
+    ToggleOverview,
+    ToggleAppGrid,
+    LaunchSpotlight,
+    LaunchCommand(String),
+    SwitcherStep(i32),
+    FocusDirection(Direction),
+    FocusMonitorDelta(i32),
+    MoveFocusedToMonitor(Direction),
+    Tile(TiledState),
+    TileAction(TileAction),
+    SwapOrSnap(Direction),
+    ToggleFloatingTiling,
+    ToggleWindowSplit,
+    ToggleTilingWindowMode,
+    PopWindowOut,
+    ToggleScratchpad,
+    MoveFocusedToScratchpad,
+    ResizeFocused(i32, i32),
+    ToggleWindowGaps,
+    StepWorkspace(i32),
+    SwitchFormerWorkspace,
+    MoveFocusedToWorkspaceDelta(i32),
+    MoveFocusedToWorkspace { index: usize, follow: bool },
+    SwitchWorkspace(usize),
+    ToggleFullscreenSpace,
+    ToggleShowDesktop,
+    ShowForceQuit,
+    ShowSystemMenu,
+    ShowKeybindings { tmux_only: bool },
+    ShowClipboardManager,
+    ToggleControlCenter,
+    ToggleNotificationCenter,
+    ToggleTopBar,
+    ToggleAppearanceMode,
+    ToggleDnd,
+    NotificationDismissLatest,
+    NotificationDismissAll,
+    ShowTimeOsd,
+    LockScreen,
+    CloseFocused,
+    CloseAllWindows,
+    MinimizeFocused,
+    Screenshot(ScreenshotMode),
+    VolumeStep(i32),
+    VolumeMute,
+    MicMute,
+    MediaAction(&'static str),
+    BrightnessStep(i32),
+}
+
+/// Maps a canonical key name from `ringo_common::keybindings` to an XKB keysym.
+pub fn key_name_to_keysym(name: &str) -> Option<u32> {
+    let sym = match name {
+        "Left" => keysyms::KEY_Left,
+        "Right" => keysyms::KEY_Right,
+        "Up" => keysyms::KEY_Up,
+        "Down" => keysyms::KEY_Down,
+        "KP_0" | "KP_Insert" => keysyms::KEY_KP_0,
+        "KP_1" | "KP_End" => keysyms::KEY_KP_1,
+        "KP_2" | "KP_Down" => keysyms::KEY_KP_2,
+        "KP_3" | "KP_Next" | "KP_Page_Down" => keysyms::KEY_KP_3,
+        "KP_4" | "KP_Left" => keysyms::KEY_KP_4,
+        "KP_5" | "KP_Begin" => keysyms::KEY_KP_5,
+        "KP_6" | "KP_Right" => keysyms::KEY_KP_6,
+        "KP_7" | "KP_Home" => keysyms::KEY_KP_7,
+        "KP_8" | "KP_Up" => keysyms::KEY_KP_8,
+        "KP_9" | "KP_Prior" | "KP_Page_Up" => keysyms::KEY_KP_9,
+        "Page_Up" => keysyms::KEY_Page_Up,
+        "Page_Down" => keysyms::KEY_Page_Down,
+        "space" => keysyms::KEY_space,
+        "Return" => keysyms::KEY_Return,
+        "Tab" => keysyms::KEY_Tab,
+        "Home" => keysyms::KEY_Home,
+        "End" => keysyms::KEY_End,
+        "Escape" => keysyms::KEY_Escape,
+        "BackSpace" => keysyms::KEY_BackSpace,
+        "Delete" => keysyms::KEY_Delete,
+        "Print" => keysyms::KEY_Print,
+        "comma" => keysyms::KEY_comma,
+        "period" => keysyms::KEY_period,
+        "minus" => keysyms::KEY_minus,
+        "equal" => keysyms::KEY_equal,
+        "asciicircum" => keysyms::KEY_asciicircum,
+        "slash" => keysyms::KEY_slash,
+        "F1" => keysyms::KEY_F1,
+        "F2" => keysyms::KEY_F2,
+        "F3" => keysyms::KEY_F3,
+        "F4" => keysyms::KEY_F4,
+        "F5" => keysyms::KEY_F5,
+        "F6" => keysyms::KEY_F6,
+        "F7" => keysyms::KEY_F7,
+        "F8" => keysyms::KEY_F8,
+        "F9" => keysyms::KEY_F9,
+        "F10" => keysyms::KEY_F10,
+        "F11" => keysyms::KEY_F11,
+        "F12" => keysyms::KEY_F12,
+        other if other.len() == 1 => {
+            let b = other.as_bytes()[0];
+            if b.is_ascii_alphabetic() {
+                b.to_ascii_lowercase() as u32
+            } else if b.is_ascii_digit() {
+                b as u32
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    Some(sym)
+}
+
+/// Parses a GNOME accelerator string such as `<Super>Left`, `<Control><Super>c`, or `<Super>KP_7`.
+pub fn parse_accelerator(spec: &str) -> Option<(bool, bool, bool, bool, u32)> {
+    let parsed = parse_accel(spec)?;
+    let sym = key_name_to_keysym(&parsed.key)?;
+    Some((parsed.ctrl, parsed.alt, parsed.shift, parsed.super_key, sym))
+}
+
+fn matches_accel_list(mods: ModifiersState, sym: Keysym, list: &[String]) -> bool {
+    let raw = sym.raw();
+    let lower_raw = if (keysyms::KEY_A..=keysyms::KEY_Z).contains(&raw) {
+        raw + 32
+    } else {
+        raw
+    };
+    for spec in list {
+        if let Some((ctrl, alt, shift, super_key, target)) = parse_accelerator(spec) {
+            let sym_match = raw == target || lower_raw == target;
+            if sym_match
+                && mods.ctrl == ctrl
+                && mods.alt == alt
+                && mods.shift == shift
+                && mods.logo == super_key
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Matches user-configured Tile Assistant dconf shortcuts before falling back to standard keybindings.
+pub fn match_tiling_keybinding(
+    mods: ModifiersState,
+    sym: Keysym,
+    settings: &TilingSettings,
+) -> Option<TileAction> {
+    let table: &[(&[String], TileAction)] = &[
+        (&settings.key_tile_left_half, TileAction::LeftHalf),
+        (&settings.key_tile_right_half, TileAction::RightHalf),
+        (&settings.key_tile_top_half, TileAction::TopHalf),
+        (&settings.key_tile_bottom_half, TileAction::BottomHalf),
+        (&settings.key_tile_topleft_quarter, TileAction::TopLeft),
+        (&settings.key_tile_topright_quarter, TileAction::TopRight),
+        (&settings.key_tile_bottomleft_quarter, TileAction::BottomLeft),
+        (&settings.key_tile_bottomright_quarter, TileAction::BottomRight),
+        (&settings.key_tile_maximize, TileAction::Maximize),
+        (&settings.key_tile_maximize_vertically, TileAction::MaximizeVertically),
+        (&settings.key_tile_maximize_horizontally, TileAction::MaximizeHorizontally),
+        (&settings.key_restore_window, TileAction::Restore),
+        (&settings.key_center_window, TileAction::Center),
+        (&settings.key_auto_tile, TileAction::AutoTile),
+        (&settings.key_toggle_tiling_popup, TileAction::ToggleTilingPopup),
+    ];
+    for &(list, action) in table {
+        if matches_accel_list(mods, sym, list) {
+            return Some(action);
+        }
+    }
+    None
+}
+
+/// Normalizes ASCII uppercase and JIS/US shifted punctuation symbols back to base keysyms.
+fn normalize_shifted_sym(raw: u32) -> u32 {
+    if (keysyms::KEY_A..=keysyms::KEY_Z).contains(&raw) {
+        return raw + 32;
+    }
+    match raw {
+        keysyms::KEY_exclam => keysyms::KEY_1,
+        keysyms::KEY_quotedbl | keysyms::KEY_at => keysyms::KEY_2,
+        keysyms::KEY_numbersign => keysyms::KEY_3,
+        keysyms::KEY_dollar => keysyms::KEY_4,
+        keysyms::KEY_percent => keysyms::KEY_5,
+        keysyms::KEY_ampersand => keysyms::KEY_6,
+        keysyms::KEY_apostrophe => keysyms::KEY_7,
+        keysyms::KEY_parenleft => keysyms::KEY_8,
+        keysyms::KEY_parenright => keysyms::KEY_9,
+        keysyms::KEY_asciitilde => keysyms::KEY_equal,
+        keysyms::KEY_plus => keysyms::KEY_equal,
+        keysyms::KEY_underscore => keysyms::KEY_minus,
+        keysyms::KEY_question => keysyms::KEY_slash,
+        keysyms::KEY_less => keysyms::KEY_comma,
+        keysyms::KEY_greater => keysyms::KEY_period,
+        _ => raw,
+    }
+}
+
+/// Maps a `ringo_common::keybindings::BUILTIN_SHORTCUTS` ID to its compositor `KeyAction`.
+pub fn action_from_builtin_id(id: &str, command: Option<&str>) -> Option<KeyAction> {
+    if let Some(cmd) = command.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(KeyAction::LaunchCommand(cmd.to_string()));
+    }
+    let act = match id {
+        "launch_spotlight" => KeyAction::LaunchSpotlight,
+        "toggle_app_grid" => KeyAction::ToggleAppGrid,
+        "show_keybindings" => KeyAction::ShowKeybindings { tmux_only: false },
+        "show_tmux_keybindings" => KeyAction::ShowKeybindings { tmux_only: true },
+        "show_system_menu" => KeyAction::ShowSystemMenu,
+        "show_force_quit" => KeyAction::ShowForceQuit,
+        "lock_screen" => KeyAction::LockScreen,
+        "close_window" => KeyAction::CloseFocused,
+        "close_all_windows" => KeyAction::CloseAllWindows,
+        "focus_west" => KeyAction::FocusDirection(Direction::West),
+        "focus_east" => KeyAction::FocusDirection(Direction::East),
+        "focus_north" => KeyAction::FocusDirection(Direction::North),
+        "focus_south" => KeyAction::FocusDirection(Direction::South),
+        "swap_snap_west" => KeyAction::SwapOrSnap(Direction::West),
+        "swap_snap_east" => KeyAction::SwapOrSnap(Direction::East),
+        "swap_snap_north" => KeyAction::SwapOrSnap(Direction::North),
+        "swap_snap_south" => KeyAction::SwapOrSnap(Direction::South),
+        "tile_left_half" => KeyAction::TileAction(TileAction::LeftHalf),
+        "tile_right_half" => KeyAction::TileAction(TileAction::RightHalf),
+        "tile_top_half" => KeyAction::TileAction(TileAction::TopHalf),
+        "tile_bottom_half" => KeyAction::TileAction(TileAction::BottomHalf),
+        "tile_top_left" => KeyAction::TileAction(TileAction::TopLeft),
+        "tile_top_right" => KeyAction::TileAction(TileAction::TopRight),
+        "tile_bottom_left" => KeyAction::TileAction(TileAction::BottomLeft),
+        "tile_bottom_right" => KeyAction::TileAction(TileAction::BottomRight),
+        "tile_maximize" => KeyAction::Tile(TiledState::Maximized),
+        "tile_restore" => KeyAction::TileAction(TileAction::Restore),
+        "toggle_fullscreen" => KeyAction::ToggleFullscreenSpace,
+        "toggle_floating" => KeyAction::ToggleFloatingTiling,
+        "toggle_split" => KeyAction::ToggleWindowSplit,
+        "toggle_tiling_mode" => KeyAction::ToggleTilingWindowMode,
+        "pop_window_out" => KeyAction::PopWindowOut,
+        "minimize_window" => KeyAction::MinimizeFocused,
+        "show_desktop" => KeyAction::ToggleShowDesktop,
+        "toggle_scratchpad" => KeyAction::ToggleScratchpad,
+        "move_to_scratchpad" => KeyAction::MoveFocusedToScratchpad,
+        "open_snap_layouts" => KeyAction::TileAction(TileAction::OpenSnapLayouts),
+        "toggle_window_gaps" => KeyAction::ToggleWindowGaps,
+        "resize_w_dec" => KeyAction::ResizeFocused(-100, 0),
+        "resize_w_inc" => KeyAction::ResizeFocused(100, 0),
+        "resize_h_dec" => KeyAction::ResizeFocused(0, -100),
+        "resize_h_inc" => KeyAction::ResizeFocused(0, 100),
+        "resize_w_dec_fine" => KeyAction::ResizeFocused(-25, 0),
+        "resize_w_inc_fine" => KeyAction::ResizeFocused(25, 0),
+        "resize_h_dec_fine" => KeyAction::ResizeFocused(0, -25),
+        "resize_h_inc_fine" => KeyAction::ResizeFocused(0, 25),
+        "resize_w_dec_large" => KeyAction::ResizeFocused(-300, 0),
+        "resize_w_inc_large" => KeyAction::ResizeFocused(300, 0),
+        "resize_h_dec_large" => KeyAction::ResizeFocused(0, -300),
+        "resize_h_inc_large" => KeyAction::ResizeFocused(0, 300),
+        "ws_next" => KeyAction::StepWorkspace(1),
+        "ws_prev" => KeyAction::StepWorkspace(-1),
+        "ws_former" => KeyAction::SwitchFormerWorkspace,
+        "ws_move_next" => KeyAction::MoveFocusedToWorkspaceDelta(1),
+        "ws_move_prev" => KeyAction::MoveFocusedToWorkspaceDelta(-1),
+        "switcher_next" => KeyAction::SwitcherStep(1),
+        "switcher_prev" => KeyAction::SwitcherStep(-1),
+        "monitor_focus_next" => KeyAction::FocusMonitorDelta(1),
+        "monitor_focus_prev" => KeyAction::FocusMonitorDelta(-1),
+        "monitor_move_west" => KeyAction::MoveFocusedToMonitor(Direction::West),
+        "monitor_move_east" => KeyAction::MoveFocusedToMonitor(Direction::East),
+        "monitor_move_north" => KeyAction::MoveFocusedToMonitor(Direction::North),
+        "monitor_move_south" => KeyAction::MoveFocusedToMonitor(Direction::South),
+        "toggle_top_bar" => KeyAction::ToggleTopBar,
+        "toggle_appearance" => KeyAction::ToggleAppearanceMode,
+        "show_clipboard" => KeyAction::ShowClipboardManager,
+        "toggle_control_center" => KeyAction::ToggleControlCenter,
+        "show_time_osd" => KeyAction::ShowTimeOsd,
+        "notif_dismiss_latest" => KeyAction::NotificationDismissLatest,
+        "notif_dismiss_all" => KeyAction::NotificationDismissAll,
+        "toggle_notification_center" => KeyAction::ToggleNotificationCenter,
+        "toggle_dnd" => KeyAction::ToggleDnd,
+        "screenshot_full" => KeyAction::Screenshot(ScreenshotMode::Full),
+        "screenshot_ocr" => KeyAction::Screenshot(ScreenshotMode::CircleToSearch),
+        _ => {
+            if let Some(n) = id.strip_prefix("ws_move_silent_").and_then(|s| s.parse::<usize>().ok()) {
+                if (1..=10).contains(&n) {
+                    return Some(KeyAction::MoveFocusedToWorkspace {
+                        index: n - 1,
+                        follow: false,
+                    });
+                }
+            } else if let Some(n) = id.strip_prefix("ws_move_").and_then(|s| s.parse::<usize>().ok()) {
+                if (1..=10).contains(&n) {
+                    return Some(KeyAction::MoveFocusedToWorkspace {
+                        index: n - 1,
+                        follow: true,
+                    });
+                }
+            } else if let Some(n) = id.strip_prefix("ws_").and_then(|s| s.parse::<usize>().ok()) {
+                if (1..=10).contains(&n) {
+                    return Some(KeyAction::SwitchWorkspace(n - 1));
+                }
+            }
+            return None;
+        }
+    };
+    Some(act)
+}
+
+#[derive(Debug, Clone)]
+struct CompiledBinding {
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    super_key: bool,
+    sym: u32,
+    action: KeyAction,
+}
+
+/// Live-reloading keybinding matcher backed by `~/.config/ringo/keybindings.json`.
+pub struct KeybindingsRuntime {
+    config: KeybindingsConfig,
+    compiled: Vec<CompiledBinding>,
+    path: Option<PathBuf>,
+    last_mtime: Option<SystemTime>,
+    last_check: Instant,
+}
+
+fn compile_bindings(config: &KeybindingsConfig) -> Vec<CompiledBinding> {
+    let mut compiled = Vec::new();
+    // Custom shortcuts are matched ahead of builtins so user additions feel authoritative.
+    for c in &config.custom {
+        let cmd = c.command.trim();
+        if cmd.is_empty() {
+            continue;
+        }
+        let action = KeyAction::LaunchCommand(cmd.to_string());
+        for spec in &c.bindings {
+            if let Some((ctrl, alt, shift, super_key, sym)) = parse_accelerator(spec) {
+                compiled.push(CompiledBinding {
+                    ctrl,
+                    alt,
+                    shift,
+                    super_key,
+                    sym,
+                    action: action.clone(),
+                });
+            }
+        }
+    }
+    for def in BUILTIN_SHORTCUTS {
+        let cmd = config.effective_command(def.id);
+        let Some(action) = action_from_builtin_id(def.id, cmd.as_deref()) else {
+            continue;
+        };
+        for spec in config.effective_bindings(def.id) {
+            if let Some((ctrl, alt, shift, super_key, sym)) = parse_accelerator(&spec) {
+                compiled.push(CompiledBinding {
+                    ctrl,
+                    alt,
+                    shift,
+                    super_key,
+                    sym,
+                    action: action.clone(),
+                });
+            }
+        }
+    }
+    compiled
+}
+
+fn file_mtime(path: &PathBuf) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+impl KeybindingsRuntime {
+    pub fn from_config(config: KeybindingsConfig) -> Self {
+        let compiled = compile_bindings(&config);
+        Self {
+            config,
+            compiled,
+            path: None,
+            last_mtime: None,
+            last_check: Instant::now(),
+        }
+    }
+
+    pub fn load() -> Self {
+        let path = keybindings_config_path();
+        let last_mtime = path.as_ref().and_then(file_mtime);
+        let config = path
+            .as_deref()
+            .map(KeybindingsConfig::load_from)
+            .unwrap_or_default();
+        let compiled = compile_bindings(&config);
+        Self {
+            config,
+            compiled,
+            path,
+            last_mtime,
+            last_check: Instant::now(),
+        }
+    }
+
+    pub fn reload_if_changed(&mut self) -> bool {
+        let Some(path) = self.path.clone() else {
+            return false;
+        };
+        let now = Instant::now();
+        if now.saturating_duration_since(self.last_check) < Duration::from_millis(250) {
+            return false;
+        }
+        self.last_check = now;
+        let cur_mtime = file_mtime(&path);
+        if cur_mtime == self.last_mtime {
+            return false;
+        }
+        self.last_mtime = cur_mtime;
+        self.config = KeybindingsConfig::load_from(&path);
+        self.compiled = compile_bindings(&self.config);
+        true
+    }
+
+    pub fn match_key(&self, mods: ModifiersState, sym: Keysym, raw_sym: Option<Keysym>) -> KeyAction {
+        let hw = match_hardware_or_vt(mods, sym);
+        if hw != KeyAction::None {
+            return hw;
+        }
+        let mod_raw = sym.raw();
+        let base = raw_sym
+            .map(|s| normalize_shifted_sym(s.raw()))
+            .unwrap_or_else(|| normalize_shifted_sym(mod_raw));
+        let mod_norm = normalize_shifted_sym(mod_raw);
+        for b in &self.compiled {
+            let sym_match = b.sym == base || b.sym == mod_norm || b.sym == mod_raw;
+            if sym_match
+                && b.ctrl == mods.ctrl
+                && b.alt == mods.alt
+                && b.shift == mods.shift
+                && b.super_key == mods.logo
+            {
+                return b.action.clone();
+            }
+        }
+        KeyAction::None
+    }
+}
+
+/// Hardware media/search/power/display/VT keys that bypass user keybinding overrides.
+fn match_hardware_or_vt(mods: ModifiersState, sym: Keysym) -> KeyAction {
+    let mod_raw = sym.raw();
+
+    if mods.ctrl && mods.alt && !mods.logo && !mods.shift {
+        if (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&mod_raw) {
+            let vt = (mod_raw - keysyms::KEY_XF86Switch_VT_1 + 1) as i32;
+            return KeyAction::VtSwitch(vt);
+        }
+        if (keysyms::KEY_F1..=keysyms::KEY_F12).contains(&mod_raw) {
+            let vt = (mod_raw - keysyms::KEY_F1 + 1) as i32;
+            return KeyAction::VtSwitch(vt);
+        }
+    }
+
+    match mod_raw {
+        keysyms::KEY_XF86Search => KeyAction::LaunchSpotlight,
+        keysyms::KEY_XF86Calculator => KeyAction::LaunchCommand("ringo-calculator".to_string()),
+        keysyms::KEY_XF86PowerOff => KeyAction::ShowSystemMenu,
+        keysyms::KEY_XF86Display => KeyAction::ToggleTilingWindowMode,
+        0x1008_ffb3 /* XKB_KEY_XF86Keyboard */ => {
+            KeyAction::LaunchCommand("fcitx5-remote -t".to_string())
+        }
+        keysyms::KEY_XF86AudioRaiseVolume => KeyAction::VolumeStep(if mods.alt { 1 } else { 5 }),
+        keysyms::KEY_XF86AudioLowerVolume => KeyAction::VolumeStep(if mods.alt { -1 } else { -5 }),
+        keysyms::KEY_XF86AudioMute => KeyAction::VolumeMute,
+        keysyms::KEY_XF86AudioMicMute => KeyAction::MicMute,
+        keysyms::KEY_XF86AudioPlay | keysyms::KEY_XF86AudioPause => {
+            if mods.alt && mods.shift {
+                KeyAction::MediaAction("previous")
+            } else if mods.alt {
+                KeyAction::MediaAction("next")
+            } else {
+                KeyAction::MediaAction("play-pause")
+            }
+        }
+        keysyms::KEY_XF86AudioNext => KeyAction::MediaAction("next"),
+        keysyms::KEY_XF86AudioPrev => KeyAction::MediaAction("previous"),
+        keysyms::KEY_XF86MonBrightnessUp => KeyAction::BrightnessStep(if mods.shift {
+            100
+        } else if mods.alt {
+            1
+        } else {
+            5
+        }),
+        keysyms::KEY_XF86MonBrightnessDown => KeyAction::BrightnessStep(if mods.shift {
+            -99
+        } else if mods.alt {
+            -1
+        } else {
+            -5
+        }),
+        _ => KeyAction::None,
+    }
+}
+
+fn default_runtime() -> &'static KeybindingsRuntime {
+    static DEFAULT: OnceLock<KeybindingsRuntime> = OnceLock::new();
+    DEFAULT.get_or_init(|| KeybindingsRuntime::from_config(KeybindingsConfig::default()))
+}
+
+/// Pure keybinding matcher against default Omarchy 4.0 bindings (unit-test friendly).
+pub fn match_keybinding(mods: ModifiersState, sym: Keysym) -> KeyAction {
+    default_runtime().match_key(mods, sym, None)
+}
+
+/// Pure default matcher preferring `raw_sym` for JIS/US Shift-symbol parity.
+pub fn match_keybinding_with_raw(
+    mods: ModifiersState,
+    sym: Keysym,
+    raw_sym: Option<Keysym>,
+) -> KeyAction {
+    default_runtime().match_key(mods, sym, raw_sym)
+}
+
+pub fn process_input_event<B: InputBackend>(state: &mut RingoState, event: InputEvent<B>) {
+    state.notify_user_activity();
+    match event {
+        InputEvent::Keyboard { event } => handle_keyboard::<B>(state, event),
+        InputEvent::PointerMotion { event } => handle_pointer_motion::<B>(state, event),
+        InputEvent::PointerMotionAbsolute { event } => handle_pointer_abs::<B>(state, event),
+        InputEvent::PointerButton { event } => handle_pointer_button::<B>(state, event),
+        InputEvent::PointerAxis { event } => handle_pointer_axis::<B>(state, event),
+        InputEvent::GestureSwipeBegin { event } => {
+            state.swipe_fingers = event.fingers();
+            state.swipe_accum = (0.0, 0.0);
+        }
+        InputEvent::GestureSwipeUpdate { event } => {
+            state.swipe_accum.0 += event.delta_x();
+            state.swipe_accum.1 += event.delta_y();
+        }
+        InputEvent::GestureSwipeEnd { event } => {
+            if !event.cancelled() && state.swipe_fingers == 3 {
+                let (dx, dy) = state.swipe_accum;
+                if dx.abs() > 80.0 && dx.abs() > dy.abs() {
+                    let delta = if dx < 0.0 { 1 } else { -1 };
+                    state.apply_ipc_command(CompositorCommand::StepWorkspace(delta));
+                } else if dy < -70.0 {
+                    state.apply_ipc_command(CompositorCommand::ToggleOverview);
+                }
+            }
+            state.swipe_fingers = 0;
+            state.swipe_accum = (0.0, 0.0);
+        }
+        _ => {}
+    }
+}
+
+enum ModalKeyOutcome {
+    ConfirmPopup { shift: bool, alt: bool },
+    ConfirmSnapLayout,
+    Dismiss,
+    Consumed,
+}
+
+fn handle_keyboard<B: InputBackend>(state: &mut RingoState, event: B::KeyboardKeyEvent) {
+    process_keyboard_key(state, event.key_code(), event.state(), event.time_msec());
+}
+
+pub(crate) fn process_keyboard_key(
+    state: &mut RingoState,
+    keycode: smithay::backend::input::Keycode,
+    key_state: KeyState,
+    time: u32,
+) {
+    let serial = SERIAL_COUNTER.next_serial();
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        return;
+    };
+
+    // Route all keys to compositor lock screen while locked.
+    if state.overlays.locked {
+        let _ = keyboard.input::<(), _>(state, keycode, key_state, serial, time, |st, _mods, handle| {
+            if key_state == KeyState::Pressed {
+                let sym = handle.modified_sym();
+                match sym.raw() {
+                    keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
+                        st.overlays.submit_lock_password();
+                        st.needs_redraw = true;
+                    }
+                    keysyms::KEY_BackSpace => {
+                        st.overlays.lock_password.pop();
+                        st.overlays.bump();
+                        st.needs_redraw = true;
+                    }
+                    keysyms::KEY_Escape => {
+                        st.overlays.lock_password.clear();
+                        st.overlays.bump();
+                        st.needs_redraw = true;
+                    }
+                    _ => {
+                        let ch = sym.key_char();
+                        if let Some(c) = ch {
+                            if !c.is_control() {
+                                st.overlays.lock_password.push(c);
+                                st.overlays.bump();
+                                st.needs_redraw = true;
+                            }
+                        }
+                    }
+                }
+            }
+            FilterResult::Intercept(())
+        });
+        return;
+    }
+
+    // Route keyboard input to active Snap Assist (Tiling Popup) or Snap Layouts Modal (`Super+Z`).
+    if state.tiling.popup.is_some() || state.tiling.snap_layouts_modal.is_some() {
+        let outcome = keyboard.input::<ModalKeyOutcome, _>(
+            state,
+            keycode,
+            key_state,
+            serial,
+            time,
+            |st, mods, handle| {
+                let sym = handle.modified_sym();
+                let raw = sym.raw();
+
+                if st.tiling.popup.is_some() {
+                    let mut changed = false;
+                    let mut early: Option<ModalKeyOutcome> = None;
+                    if let Some(popup) = &mut st.tiling.popup {
+                        let prev_mod = (popup.shift_held, popup.alt_held);
+                        popup.shift_held = mods.shift;
+                        popup.alt_held = mods.alt;
+                        if prev_mod != (popup.shift_held, popup.alt_held) {
+                            changed = true;
+                        }
+                        if key_state == KeyState::Pressed {
+                            let count = popup.candidates.len();
+                            let geom = compute_tiling_popup_geometry(popup.free_rect, count);
+                            let cols = geom.cols.max(1);
+                            match raw {
+                                keysyms::KEY_Escape => early = Some(ModalKeyOutcome::Dismiss),
+                                keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space => {
+                                    early = Some(ModalKeyOutcome::ConfirmPopup {
+                                        shift: mods.shift,
+                                        alt: mods.alt,
+                                    });
+                                }
+                                keysyms::KEY_Left | keysyms::KEY_a | keysyms::KEY_A | keysyms::KEY_h | keysyms::KEY_H => {
+                                    if count > 0 {
+                                        popup.selected_index = (popup.selected_index + count - 1) % count;
+                                        changed = true;
+                                    }
+                                }
+                                keysyms::KEY_Right | keysyms::KEY_d | keysyms::KEY_D | keysyms::KEY_l | keysyms::KEY_L => {
+                                    if count > 0 {
+                                        popup.selected_index = (popup.selected_index + 1) % count;
+                                        changed = true;
+                                    }
+                                }
+                                keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab => {
+                                    if count > 0 {
+                                        if mods.shift || raw == keysyms::KEY_ISO_Left_Tab {
+                                            popup.selected_index = (popup.selected_index + count - 1) % count;
+                                        } else {
+                                            popup.selected_index = (popup.selected_index + 1) % count;
+                                        }
+                                        changed = true;
+                                    }
+                                }
+                                keysyms::KEY_Up | keysyms::KEY_w | keysyms::KEY_W | keysyms::KEY_k | keysyms::KEY_K => {
+                                    if count > cols {
+                                        popup.selected_index = if popup.selected_index >= cols {
+                                            popup.selected_index - cols
+                                        } else {
+                                            let col = popup.selected_index % cols;
+                                            let last_row = (count - 1) / cols;
+                                            (last_row * cols + col).min(count - 1)
+                                        };
+                                        changed = true;
+                                    }
+                                }
+                                keysyms::KEY_Down | keysyms::KEY_s | keysyms::KEY_S | keysyms::KEY_j | keysyms::KEY_J => {
+                                    if count > cols {
+                                        popup.selected_index = if popup.selected_index + cols < count {
+                                            popup.selected_index + cols
+                                        } else {
+                                            popup.selected_index % cols
+                                        };
+                                        changed = true;
+                                    }
+                                }
+                                keysyms::KEY_1..=keysyms::KEY_9 => {
+                                    let idx = (raw - keysyms::KEY_1) as usize;
+                                    if idx < count {
+                                        popup.selected_index = idx;
+                                        early = Some(ModalKeyOutcome::ConfirmPopup {
+                                            shift: mods.shift,
+                                            alt: mods.alt,
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if changed {
+                        st.sync_tiling_overlays();
+                        st.needs_redraw = true;
+                    }
+                    return FilterResult::Intercept(early.unwrap_or(ModalKeyOutcome::Consumed));
+                }
+
+                if st.tiling.snap_layouts_modal.is_some() {
+                    if key_state != KeyState::Pressed {
+                        return FilterResult::Intercept(ModalKeyOutcome::Consumed);
+                    }
+                    let mut changed = false;
+                    let mut early: Option<ModalKeyOutcome> = None;
+                    if let Some(modal) = &mut st.tiling.snap_layouts_modal {
+                        match raw {
+                            keysyms::KEY_Escape => early = Some(ModalKeyOutcome::Dismiss),
+                            keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space => {
+                                early = Some(ModalKeyOutcome::ConfirmSnapLayout);
+                            }
+                            keysyms::KEY_Left | keysyms::KEY_a | keysyms::KEY_h => {
+                                modal.step_zone(-1);
+                                changed = true;
+                            }
+                            keysyms::KEY_Right | keysyms::KEY_d | keysyms::KEY_l => {
+                                modal.step_zone(1);
+                                changed = true;
+                            }
+                            keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab => {
+                                let d = if mods.shift || raw == keysyms::KEY_ISO_Left_Tab { -1 } else { 1 };
+                                modal.step_zone(d);
+                                changed = true;
+                            }
+                            keysyms::KEY_Up | keysyms::KEY_w | keysyms::KEY_k => {
+                                modal.step_layout(-3);
+                                changed = true;
+                            }
+                            keysyms::KEY_Down | keysyms::KEY_s | keysyms::KEY_j => {
+                                modal.step_layout(3);
+                                changed = true;
+                            }
+                            keysyms::KEY_1..=keysyms::KEY_6 => {
+                                let li = (raw - keysyms::KEY_1) as usize;
+                                if li < SNAP_LAYOUTS.len() {
+                                    modal.selected_layout = li;
+                                    modal.selected_zone = 0;
+                                    changed = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if changed {
+                        st.sync_tiling_overlays();
+                        st.needs_redraw = true;
+                    }
+                    return FilterResult::Intercept(early.unwrap_or(ModalKeyOutcome::Consumed));
+                }
+
+                FilterResult::Forward
+            },
+        );
+
+        match outcome {
+            Some(ModalKeyOutcome::ConfirmPopup { shift, alt }) => {
+                state.confirm_tiling_popup(None, shift, alt);
+            }
+            Some(ModalKeyOutcome::ConfirmSnapLayout) => {
+                state.confirm_snap_layouts_modal();
+            }
+            Some(ModalKeyOutcome::Dismiss) => {
+                state.dismiss_tiling_modals();
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    let focused_surface = keyboard
+        .current_focus()
+        .and_then(|f| f.wl_surface_owned());
+    let shortcuts_inhibited = focused_surface
+        .as_ref()
+        .is_some_and(|s| state.shortcut_inhibitors.contains(s));
+
+    let action = keyboard.input::<KeyAction, _>(
+        state,
+        keycode,
+        key_state,
+        serial,
+        time,
+        |st, mods, handle| {
+            let sym = handle.modified_sym();
+            let raw = sym.raw();
+            let is_super = raw == keysyms::KEY_Super_L || raw == keysyms::KEY_Super_R;
+
+            if key_state == KeyState::Pressed {
+                if is_super {
+                    st.super_pressed_alone = true;
+                } else {
+                    st.super_pressed_alone = false;
+                }
+
+                // Close overlays or open xdg_popups on Escape.
+                if raw == keysyms::KEY_Escape {
+                    if st.overlays.overview_active || st.overlays.app_grid_active || st.overlays.switcher_active {
+                        st.overlays.overview_active = false;
+                        st.overlays.app_grid_active = false;
+                        st.overlays.switcher_active = false;
+                        st.overlays.bump();
+                        st.overlays.clear_cache_if_idle();
+                        st.animations.set_overview_target(false);
+                        st.animations.set_overlay_target(st.overlays.any_active());
+                        st.snapshot_dirty = true;
+                        st.needs_redraw = true;
+                        return FilterResult::Intercept(KeyAction::None);
+                    }
+                    if st.dismiss_open_popups(None) {
+                        return FilterResult::Intercept(KeyAction::None);
+                    }
+                }
+
+                st.reload_keybindings_if_changed();
+                let raw_sym = handle.raw_syms().first().copied();
+                let mut matched = st.keybindings.match_key(*mods, sym, raw_sym);
+                if matches!(matched, KeyAction::VtSwitch(_)) {
+                    return FilterResult::Intercept(matched);
+                }
+                if !shortcuts_inhibited {
+                    if matched == KeyAction::None {
+                        if let Some(ta) = match_tiling_keybinding(*mods, sym, &st.tiling.settings) {
+                            matched = KeyAction::TileAction(ta);
+                        }
+                    }
+                    if matched != KeyAction::None {
+                        return FilterResult::Intercept(matched);
+                    }
+                }
+            } else if key_state == KeyState::Released {
+                if is_super && st.super_pressed_alone && !shortcuts_inhibited {
+                    st.super_pressed_alone = false;
+                    return FilterResult::Intercept(KeyAction::ToggleOverview);
+                }
+                if st.overlays.switcher_active && (is_super || raw == keysyms::KEY_Alt_L || raw == keysyms::KEY_Alt_R) {
+                    st.overlays.switcher_active = false;
+                    let idx = st.overlays.switcher_index;
+                    st.overlays.clear_cache_if_idle();
+                    st.animations.set_overlay_target(st.overlays.any_active());
+                    st.needs_redraw = true;
+                    let mru = st.mru_ordered_windows();
+                    if let Some(w) = mru.get(idx % mru.len().max(1)).cloned() {
+                        st.focus_window(w.id);
+                    }
+                    return FilterResult::Intercept(KeyAction::None);
+                }
+            }
+
+            FilterResult::Forward
+        },
+    );
+
+    // If a move drag is active, modifier changes (e.g. pressing/releasing Ctrl for Adaptive Tiling
+    // or Super for multi-tile spanning) should immediately refresh the tile preview.
+    if matches!(state.interactive_grab, Some(InteractiveGrab::Move { drag_untiled: true, .. })) {
+        refresh_active_drag_preview(state);
+    }
+
+    if let Some(act) = action {
+        execute_key_action(state, act);
+    }
+}
+
+fn execute_key_action(state: &mut RingoState, action: KeyAction) {
+    match action {
+        KeyAction::None => {}
+        KeyAction::VtSwitch(vt) => state.vt_switch_request = Some(vt),
+        KeyAction::ToggleOverview => state.apply_ipc_command(CompositorCommand::ToggleOverview),
+        KeyAction::ToggleAppGrid => state.apply_ipc_command(CompositorCommand::ToggleAppGrid),
+        KeyAction::LaunchSpotlight => {
+            spawn_detached_scoped(
+                "nix-spotlight",
+                "nix-spotlight",
+                &[("WAYLAND_DISPLAY", state.socket_name.as_str())],
+            );
+        }
+        KeyAction::LaunchCommand(cmd) => {
+            let hint = cmd.split_whitespace().next().unwrap_or("app");
+            spawn_detached_scoped(hint, &cmd, &[("WAYLAND_DISPLAY", state.socket_name.as_str())]);
+        }
+        KeyAction::SwitcherStep(delta) => {
+            deactivate_active_pointer_constraint(state);
+            let mru = state.mru_ordered_windows();
+            if !mru.is_empty() {
+                if !state.overlays.switcher_active {
+                    state.overlays.switcher_index = 0;
+                }
+                state.overlays.switcher_active = true;
+                let len = mru.len() as isize;
+                let next = (state.overlays.switcher_index as isize + delta as isize).rem_euclid(len) as usize;
+                state.overlays.switcher_index = next;
+                state.overlays.bump();
+                state.animations.set_overlay_target(true);
+                state.needs_redraw = true;
+            }
+        }
+        KeyAction::FocusDirection(dir) => state.focus_window_in_direction(dir),
+        KeyAction::FocusMonitorDelta(delta) => state.focus_monitor_delta(delta),
+        KeyAction::MoveFocusedToMonitor(dir) => state.move_focused_to_monitor_direction(dir),
+        KeyAction::Tile(tiled) => {
+            let ta = TileAction::from_tiled_state(tiled);
+            state.execute_tile_action(state.focused_window_id, ta);
+        }
+        KeyAction::TileAction(ta) => {
+            state.execute_tile_action(state.focused_window_id, ta);
+        }
+        KeyAction::SwapOrSnap(dir) => state.swap_or_snap_in_direction(dir),
+        KeyAction::ToggleFloatingTiling => state.toggle_floating_tiling(),
+        KeyAction::ToggleWindowSplit => state.toggle_window_split(),
+        KeyAction::ToggleTilingWindowMode => state.toggle_tiling_window_mode(),
+        KeyAction::PopWindowOut => state.pop_window_out(),
+        KeyAction::ToggleScratchpad => state.toggle_scratchpad(),
+        KeyAction::MoveFocusedToScratchpad => state.move_focused_to_scratchpad(),
+        KeyAction::ResizeFocused(dw, dh) => state.resize_focused_window(dw, dh),
+        KeyAction::ToggleWindowGaps => state.toggle_window_gaps(),
+        KeyAction::StepWorkspace(d) => state.apply_ipc_command(CompositorCommand::StepWorkspace(d)),
+        KeyAction::SwitchFormerWorkspace => state.switch_former_workspace(),
+        KeyAction::MoveFocusedToWorkspaceDelta(d) => {
+            if let Some(id) = state.focused_window_id {
+                let win_ws = state
+                    .windows
+                    .iter()
+                    .find(|w| w.id == id)
+                    .map(|w| w.workspace())
+                    .unwrap_or_else(|| state.workspaces.active());
+                let max_idx = state.workspaces.len().saturating_sub(1);
+                let target = if d > 0 {
+                    win_ws.saturating_add(d as usize).min(max_idx)
+                } else {
+                    win_ws.saturating_sub(d.unsigned_abs() as usize)
+                };
+                state.apply_ipc_command(CompositorCommand::MoveWindowToWorkspace {
+                    window_id: id,
+                    workspace: target,
+                });
+                let vis = state.visible_monitor_count();
+                let from = state.workspaces.active();
+                let desired_vp = if target < from {
+                    target
+                } else if target >= from + vis {
+                    target.saturating_sub(vis.saturating_sub(1))
+                } else {
+                    from
+                };
+                if desired_vp != from {
+                    state.apply_ipc_command(CompositorCommand::SwitchWorkspace(desired_vp));
+                }
+            }
+        }
+        KeyAction::MoveFocusedToWorkspace { index, follow } => {
+            if let Some(id) = state.focused_window_id {
+                let target = index.min(state.workspaces.len().saturating_sub(1));
+                state.apply_ipc_command(CompositorCommand::MoveWindowToWorkspace {
+                    window_id: id,
+                    workspace: target,
+                });
+                if follow {
+                    state.apply_ipc_command(CompositorCommand::SwitchWorkspace(target));
+                }
+            }
+        }
+        KeyAction::SwitchWorkspace(idx) => {
+            state.apply_ipc_command(CompositorCommand::SwitchWorkspace(idx));
+        }
+        KeyAction::ToggleFullscreenSpace => {
+            if let Some(id) = state.focused_window_id {
+                state.toggle_fullscreen_space(id);
+            }
+        }
+        KeyAction::ToggleShowDesktop => {
+            state.toggle_show_desktop();
+        }
+        KeyAction::ShowForceQuit => {
+            state.emit_event(CompositorEvent::ShowForceQuit);
+        }
+        KeyAction::ShowSystemMenu => {
+            state.emit_event(CompositorEvent::ShowSystemMenu);
+        }
+        KeyAction::ShowKeybindings { tmux_only } => {
+            state.emit_event(CompositorEvent::ShowKeybindings { tmux_only });
+        }
+        KeyAction::ShowClipboardManager => {
+            state.emit_event(CompositorEvent::ShowClipboardManager);
+        }
+        KeyAction::ToggleControlCenter => {
+            state.emit_event(CompositorEvent::ToggleControlCenter);
+        }
+        KeyAction::ToggleNotificationCenter => {
+            state.emit_event(CompositorEvent::ToggleNotificationCenter);
+        }
+        KeyAction::ToggleTopBar => {
+            state.emit_event(CompositorEvent::ToggleTopBar);
+        }
+        KeyAction::ToggleAppearanceMode => {
+            state.emit_event(CompositorEvent::ToggleAppearanceMode);
+        }
+        KeyAction::ToggleDnd => {
+            state.emit_event(CompositorEvent::ToggleDnd);
+        }
+        KeyAction::NotificationDismissLatest => {
+            state.emit_event(CompositorEvent::NotificationDismissLatest);
+        }
+        KeyAction::NotificationDismissAll => {
+            state.emit_event(CompositorEvent::NotificationDismissAll);
+        }
+        KeyAction::ShowTimeOsd => state.show_time_osd(),
+        KeyAction::LockScreen => state.apply_ipc_command(CompositorCommand::LockScreen),
+        KeyAction::CloseFocused => {
+            if let Some(id) = state.focused_window_id {
+                state.apply_ipc_command(CompositorCommand::CloseWindow(id));
+            }
+        }
+        KeyAction::CloseAllWindows => state.close_all_windows(),
+        KeyAction::MinimizeFocused => {
+            if let Some(id) = state.focused_window_id {
+                state.minimize_window(id);
+            }
+        }
+        KeyAction::Screenshot(mode) => {
+            state.apply_ipc_command(CompositorCommand::TriggerScreenshot { mode });
+        }
+        KeyAction::VolumeStep(pct) => {
+            let sign = if pct >= 0 { "+" } else { "-" };
+            let abs = pct.unsigned_abs();
+            spawn_detached(&format!("wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ {abs}%{sign}"), &[]);
+            state.emit_event(CompositorEvent::Osd(OsdEvent {
+                kind: OsdKind::Volume,
+                level: None,
+                max_level: Some(1.0),
+                muted: false,
+                icon_name: Some("audio-volume-medium-symbolic".into()),
+                label: Some(format!("{sign}{abs}%")),
+            }));
+        }
+        KeyAction::VolumeMute => {
+            spawn_detached("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle", &[]);
+            state.emit_event(CompositorEvent::Osd(OsdEvent {
+                kind: OsdKind::Volume,
+                level: None,
+                max_level: Some(1.0),
+                muted: true,
+                icon_name: Some("audio-volume-muted-symbolic".into()),
+                label: None,
+            }));
+        }
+        KeyAction::MicMute => {
+            spawn_detached("wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle", &[]);
+            state.emit_event(CompositorEvent::Osd(OsdEvent {
+                kind: OsdKind::Microphone,
+                level: None,
+                max_level: Some(1.0),
+                muted: true,
+                icon_name: Some("microphone-sensitivity-muted-symbolic".into()),
+                label: Some("マイク消音切替".into()),
+            }));
+        }
+        KeyAction::MediaAction(cmd) => {
+            let method = match cmd {
+                "next" => "Next",
+                "previous" => "Previous",
+                _ => "PlayPause",
+            };
+            std::thread::spawn(move || {
+                send_mpris_player_method(method);
+            });
+        }
+        KeyAction::BrightnessStep(pct) => {
+            let sign = if pct >= 0 { "+" } else { "-" };
+            let abs = pct.unsigned_abs();
+            let new_level = step_backlight_percent(pct).or_else(|| {
+                let next = crate::state::clamp_brightness(
+                    state.global_brightness + (pct as f64 / 100.0),
+                );
+                state.set_brightness(None, next);
+                Some(next)
+            });
+            state.emit_event(CompositorEvent::Osd(OsdEvent {
+                kind: OsdKind::Brightness,
+                level: new_level,
+                max_level: Some(1.0),
+                muted: false,
+                icon_name: Some("display-brightness-symbolic".into()),
+                label: Some(
+                    new_level
+                        .map(|v| format!("{}%", (v * 100.0).round() as i32))
+                        .unwrap_or_else(|| format!("{sign}{abs}%")),
+                ),
+            }));
+        }
+    }
+}
+
+/// Sends an MPRIS2 media control method (`PlayPause`, `Next`, `Previous`) over session D-Bus
+/// without requiring external `playerctl`.
+fn send_mpris_player_method(method: &str) {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        return;
+    };
+    rt.block_on(async move {
+        let Ok(conn) = zbus::Connection::session().await else {
+            return;
+        };
+        let Ok(msg) = conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "ListNames",
+                &(),
+            )
+            .await
+        else {
+            return;
+        };
+        let Ok(names) = msg.body().deserialize::<Vec<String>>() else {
+            return;
+        };
+        let players: Vec<String> = names
+            .into_iter()
+            .filter(|n| n.starts_with("org.mpris.MediaPlayer2."))
+            .collect();
+        // Prefer an actively Playing player, otherwise the first registered MPRIS2 player.
+        let mut chosen = players.first().cloned();
+        for p in &players {
+            if let Ok(reply) = conn
+                .call_method(
+                    Some(p.as_str()),
+                    "/org/mpris/MediaPlayer2",
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &("org.mpris.MediaPlayer2.Player", "PlaybackStatus"),
+                )
+                .await
+            {
+                if let Ok(val) = reply.body().deserialize::<zbus::zvariant::OwnedValue>() {
+                    if String::try_from(val).ok().as_deref() == Some("Playing") {
+                        chosen = Some(p.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(bus_name) = chosen {
+            let _ = conn
+                .call_method(
+                    Some(bus_name.as_str()),
+                    "/org/mpris/MediaPlayer2",
+                    Some("org.mpris.MediaPlayer2.Player"),
+                    method,
+                    &(),
+                )
+                .await;
+        }
+    });
+}
+
+/// Steps hardware backlight brightness via sysfs (`/sys/class/backlight/*`) or
+/// `org.gnome.SettingsDaemon.Power.Screen` D-Bus (returns new 0.0..1.0 level if available).
+fn step_backlight_percent(delta_pct: i32) -> Option<f64> {
+    if let Ok(entries) = std::fs::read_dir("/sys/class/backlight") {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let max_v: f64 = std::fs::read_to_string(p.join("max_brightness"))
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0.0);
+            let cur_v: f64 = std::fs::read_to_string(p.join("brightness"))
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0.0);
+            if max_v > 0.0 {
+                let next_ratio = ((cur_v / max_v) + (delta_pct as f64 / 100.0)).clamp(0.05, 1.0);
+                let next_raw = (next_ratio * max_v).round() as u64;
+                if std::fs::write(p.join("brightness"), format!("{next_raw}\n")).is_ok() {
+                    return Some(next_ratio);
+                }
+            }
+        }
+    }
+    let method = if delta_pct >= 0 { "StepUp" } else { "StepDown" };
+    std::thread::spawn(move || {
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            rt.block_on(async move {
+                if let Ok(conn) = zbus::Connection::session().await {
+                    let _ = conn
+                        .call_method(
+                            Some("org.gnome.SettingsDaemon.Power"),
+                            "/org/gnome/SettingsDaemon/Power",
+                            Some("org.gnome.SettingsDaemon.Power.Screen"),
+                            method,
+                            &(),
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+    None
+}
+
+pub(crate) fn clamp_pointer(state: &mut RingoState) {
+    if state.outputs.is_empty() {
+        return;
+    }
+    let mut min_x = f64::MAX;
+    let mut min_y = f64::MAX;
+    let mut max_x = f64::MIN;
+    let mut max_y = f64::MIN;
+    for o in &state.outputs {
+        if let Some(g) = state.space.output_geometry(o) {
+            min_x = min_x.min(g.loc.x as f64);
+            min_y = min_y.min(g.loc.y as f64);
+            max_x = max_x.max((g.loc.x + g.size.w) as f64 - 1.0);
+            max_y = max_y.max((g.loc.y + g.size.h) as f64 - 1.0);
+        }
+    }
+    if min_x < max_x {
+        state.pointer_location.x = state.pointer_location.x.clamp(min_x, max_x);
+        state.pointer_location.y = state.pointer_location.y.clamp(min_y, max_y);
+    }
+}
+
+pub(crate) fn output_has_fullscreen_window(
+    state: &RingoState,
+    out: &smithay::output::Output,
+) -> bool {
+    let out_name = out.name();
+    let out_ws = state.workspace_for_output(&out_name);
+    state.windows.iter().any(|w| {
+        let on_active = w
+            .meta
+            .lock()
+            .map(|m| {
+                !m.minimized
+                    && (m.monitor == out_name || m.monitor.is_empty())
+                    && (m.workspace == out_ws || m.sticky)
+            })
+            .unwrap_or(false);
+        on_active && w.is_fullscreen()
+    })
+}
+
+pub(crate) fn surface_location_and_bounds(
+    state: &RingoState,
+    surface: &WlSurface,
+) -> Option<(Point<f64, Logical>, Rectangle<f64, Logical>)> {
+    let mut root = surface.clone();
+    while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+        root = parent;
+    }
+
+    for win in state.space.elements().rev() {
+        let Some(rw) = state.ringo_window_for_space_elem(win) else {
+            continue;
+        };
+        if rw.wl_surface().as_ref() != Some(&root) {
+            continue;
+        }
+        let hidden = rw
+            .meta
+            .lock()
+            .map(|m| m.minimized || (!state.is_workspace_visible(m.workspace) && !m.sticky))
+            .unwrap_or(false);
+        if hidden {
+            return None;
+        }
+        let loc = state.space.element_location(win)?;
+        let win_geo = win.geometry();
+        let render_loc = (loc - win_geo.loc).to_f64();
+        let (w, h) = if win_geo.size.w > 0 && win_geo.size.h > 0 {
+            (win_geo.size.w, win_geo.size.h)
+        } else {
+            let (cw, ch) = rw.current_size();
+            (cw.max(1), ch.max(1))
+        };
+        return Some((
+            render_loc,
+            Rectangle::new(render_loc, (w as f64, h as f64).into()),
+        ));
+    }
+
+    for (out, ls, _) in &state.layer_surfaces {
+        if ls.wl_surface() == &root {
+            let out_geo = state.space.output_geometry(out)?;
+            let map = smithay::desktop::layer_map_for_output(out);
+            let geo = map.layer_geometry(ls)?;
+            let abs_loc = (out_geo.loc + geo.loc).to_f64();
+            let size = (geo.size.w.max(1) as f64, geo.size.h.max(1) as f64).into();
+            return Some((abs_loc, Rectangle::new(abs_loc, size)));
+        }
+    }
+
+    None
+}
+
+fn region_contains_local(region: Option<&RegionAttributes>, local: Point<f64, Logical>) -> bool {
+    match region {
+        None => true,
+        Some(r) => r.contains((local.x.floor() as i32, local.y.floor() as i32)),
+    }
+}
+
+fn clamp_to_confined_region(
+    candidate: Point<f64, Logical>,
+    surf_loc: Point<f64, Logical>,
+    surf_bounds: Rectangle<f64, Logical>,
+    region: Option<&RegionAttributes>,
+) -> Point<f64, Logical> {
+    let min_x = surf_bounds.loc.x;
+    let min_y = surf_bounds.loc.y;
+    let max_x = (surf_bounds.loc.x + surf_bounds.size.w - 1.0).max(min_x);
+    let max_y = (surf_bounds.loc.y + surf_bounds.size.h - 1.0).max(min_y);
+    let clamped = Point::from((candidate.x.clamp(min_x, max_x), candidate.y.clamp(min_y, max_y)));
+    let Some(reg) = region else {
+        return clamped;
+    };
+    if region_contains_local(Some(reg), clamped - surf_loc) {
+        return clamped;
+    }
+
+    let mut best: Option<(f64, Point<f64, Logical>)> = None;
+    for (kind, rect) in &reg.rects {
+        if !matches!(kind, RectangleKind::Add) || rect.size.w <= 0 || rect.size.h <= 0 {
+            continue;
+        }
+        let rx0 = (surf_loc.x + rect.loc.x as f64).clamp(min_x, max_x);
+        let ry0 = (surf_loc.y + rect.loc.y as f64).clamp(min_y, max_y);
+        let rx1 = (surf_loc.x + (rect.loc.x + rect.size.w) as f64 - 1.0)
+            .clamp(rx0, max_x);
+        let ry1 = (surf_loc.y + (rect.loc.y + rect.size.h) as f64 - 1.0)
+            .clamp(ry0, max_y);
+        let pt = Point::from((clamped.x.clamp(rx0, rx1), clamped.y.clamp(ry0, ry1)));
+        let dx = pt.x - clamped.x;
+        let dy = pt.y - clamped.y;
+        let dist2 = dx * dx + dy * dy;
+        if best.is_none_or(|(best_d2, _)| dist2 < best_d2) {
+            best = Some((dist2, pt));
+        }
+    }
+    best.map(|(_, pt)| pt).unwrap_or(clamped)
+}
+
+fn compositor_blocks_pointer_constraint(state: &RingoState) -> bool {
+    state.overlays.locked
+        || state.overlays.overview_active
+        || state.overlays.app_grid_active
+        || state.overlays.switcher_active
+        || state.interactive_grab.is_some()
+        || state.tiling.popup.is_some()
+        || state.tiling.snap_layouts_modal.is_some()
+}
+
+pub(crate) fn maybe_activate_pointer_constraint(
+    state: &RingoState,
+    surface: &WlSurface,
+    surf_loc: Point<f64, Logical>,
+) {
+    if compositor_blocks_pointer_constraint(state) {
+        return;
+    }
+    if let Some(ptr) = state.seat.get_pointer() {
+        if ptr.current_focus().as_ref() == Some(surface) {
+            with_pointer_constraint(surface, &ptr, |constraint| {
+                if let Some(c) = constraint {
+                    if !c.is_active()
+                        && region_contains_local(c.region(), state.pointer_location - surf_loc)
+                    {
+                        c.activate();
+                    }
+                }
+            });
+        }
+    }
+}
+
+pub(crate) fn deactivate_active_pointer_constraint(state: &RingoState) {
+    if let Some(ptr) = state.seat.get_pointer() {
+        if let Some(surf) = ptr.current_focus() {
+            with_pointer_constraint(&surf, &ptr, |constraint| {
+                if let Some(c) = constraint {
+                    if c.is_active() {
+                        c.deactivate();
+                    }
+                }
+            });
+        }
+    }
+}
+
+pub(crate) fn pointer_has_active_lock(state: &RingoState) -> Option<WlSurface> {
+    if compositor_blocks_pointer_constraint(state) {
+        return None;
+    }
+    let ptr = state.seat.get_pointer()?;
+    let surf = ptr.current_focus()?;
+    let locked = with_pointer_constraint(&surf, &ptr, |c| {
+        matches!(c.as_deref(), Some(pc @ PointerConstraint::Locked(_)) if pc.is_active())
+    });
+    locked.then_some(surf)
+}
+
+fn input_shortcuts_inhibited(state: &RingoState) -> bool {
+    let kb_inhibited = state
+        .seat
+        .get_keyboard()
+        .and_then(|kb| kb.current_focus())
+        .and_then(|f| f.wl_surface_owned())
+        .is_some_and(|s| state.shortcut_inhibitors.contains(&s));
+    kb_inhibited || pointer_has_active_lock(state).is_some()
+}
+
+pub(crate) fn process_pointer_motion(
+    state: &mut RingoState,
+    delta: Point<f64, Logical>,
+    delta_unaccel: Point<f64, Logical>,
+    time: u32,
+    utime: u64,
+) {
+    let rel_event = RelativeMotionEvent {
+        delta,
+        delta_unaccel,
+        utime,
+    };
+
+    if !compositor_blocks_pointer_constraint(state) {
+        if let Some(ptr) = state.seat.get_pointer() {
+            if let Some(focused) = ptr.current_focus() {
+                enum ActiveConstraint {
+                    None,
+                    Locked,
+                    Confined(Option<RegionAttributes>),
+                }
+                let active = with_pointer_constraint(&focused, &ptr, |constraint| {
+                    match constraint.as_deref() {
+                        Some(pc @ PointerConstraint::Locked(_)) if pc.is_active() => {
+                            ActiveConstraint::Locked
+                        }
+                        Some(pc @ PointerConstraint::Confined(c)) if pc.is_active() => {
+                            ActiveConstraint::Confined(c.region().cloned())
+                        }
+                        _ => ActiveConstraint::None,
+                    }
+                });
+                match active {
+                    ActiveConstraint::Locked => {
+                        if let Some((surf_loc, _)) = surface_location_and_bounds(state, &focused) {
+                            ptr.relative_motion(state, Some((focused, surf_loc)), &rel_event);
+                            ptr.frame(state);
+                            return;
+                        }
+                        deactivate_active_pointer_constraint(state);
+                    }
+                    ActiveConstraint::Confined(region) => {
+                        if let Some((surf_loc, surf_bounds)) =
+                            surface_location_and_bounds(state, &focused)
+                        {
+                            state.pointer_location += delta;
+                            clamp_pointer(state);
+                            state.pointer_location = clamp_to_confined_region(
+                                state.pointer_location,
+                                surf_loc,
+                                surf_bounds,
+                                region.as_ref(),
+                            );
+                            update_dock_edge_hover(state);
+                            ptr.motion(
+                                state,
+                                Some((focused.clone(), surf_loc)),
+                                &MotionEvent {
+                                    location: state.pointer_location,
+                                    serial: SERIAL_COUNTER.next_serial(),
+                                    time,
+                                },
+                            );
+                            ptr.relative_motion(state, Some((focused, surf_loc)), &rel_event);
+                            ptr.frame(state);
+                            state.needs_redraw = true;
+                            return;
+                        }
+                        deactivate_active_pointer_constraint(state);
+                    }
+                    ActiveConstraint::None => {}
+                }
+            }
+        }
+    }
+
+    state.pointer_location += delta;
+    clamp_pointer(state);
+    update_pointer_focus_with_relative(state, time, Some(rel_event));
+}
+
+fn handle_pointer_motion<B: InputBackend>(state: &mut RingoState, event: B::PointerMotionEvent) {
+    process_pointer_motion(
+        state,
+        event.delta(),
+        event.delta_unaccel(),
+        event.time_msec(),
+        event.time(),
+    );
+}
+
+fn handle_pointer_abs<B: InputBackend>(
+    state: &mut RingoState,
+    event: B::PointerMotionAbsoluteEvent,
+) {
+    let Some(output) = state.outputs.first().cloned() else {
+        return;
+    };
+    let geo = state.space.output_geometry(&output).unwrap_or_default();
+    let pos = event.position_transformed(geo.size);
+    state.pointer_location = (geo.loc.x as f64 + pos.x, geo.loc.y as f64 + pos.y).into();
+    clamp_pointer(state);
+    update_pointer_focus(state, event.time_msec());
+}
+
+pub(crate) enum PointerTarget {
+    Surface {
+        surface: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        loc: smithay::utils::Point<f64, smithay::utils::Logical>,
+        window_id: Option<u64>,
+        kb_focusable: bool,
+    },
+    SsdChrome {
+        window_id: u64,
+        hit: SsdHit,
+        in_cluster: bool,
+    },
+}
+
+/// Full Z-order pointer hit-test across the active output:
+/// 1. `Layer::Overlay` & `Layer::Top` popups and surfaces
+/// 2. Override-redirect X11 surfaces
+/// 3. Active-workspace windows in `Space` (popups -> SSD chrome -> client surface)
+/// 4. `Layer::Bottom` & `Layer::Background` (Desktop icons, widgets)
+pub(crate) fn pointer_target_under(
+    state: &RingoState,
+    pos: smithay::utils::Point<f64, smithay::utils::Logical>,
+) -> Option<PointerTarget> {
+    use smithay::desktop::{layer_map_for_output, WindowSurfaceType};
+    use smithay::wayland::shell::wlr_layer::Layer;
+
+    let active_out = state.outputs.iter().find(|o| {
+        state
+            .space
+            .output_geometry(o)
+            .is_some_and(|g| g.to_f64().contains(pos))
+    });
+
+    if let Some(out) = active_out {
+        let out_geo = state.space.output_geometry(out).unwrap();
+        let rel = smithay::utils::Point::from((pos.x - out_geo.loc.x as f64, pos.y - out_geo.loc.y as f64));
+        let map = layer_map_for_output(out);
+        let monitor_fullscreen = output_has_fullscreen_window(state, out);
+        let layers: &[Layer] = if monitor_fullscreen {
+            &[Layer::Overlay]
+        } else {
+            &[Layer::Overlay, Layer::Top]
+        };
+        // Check popups anchored to Overlay/Top layer surfaces first (Apple Menu, Dock context menus),
+        // because popups extend outside the parent LayerSurface's own bounding box.
+        for &layer in layers {
+            for ls in map.layers_on(layer).rev() {
+                if let Some(geo) = map.layer_geometry(ls) {
+                    let local = rel - geo.loc.to_f64();
+                    if let Some((surf, s_loc)) = ls.surface_under(local, WindowSurfaceType::POPUP) {
+                        let abs_loc = (geo.loc + out_geo.loc + s_loc).to_f64();
+                        return Some(PointerTarget::Surface {
+                            surface: surf,
+                            loc: abs_loc,
+                            window_id: None,
+                            kb_focusable: true,
+                        });
+                    }
+                }
+            }
+        }
+        for &layer in layers {
+            for ls in map.layers_on(layer).rev() {
+                if let Some(geo) = map.layer_geometry(ls) {
+                    if geo.to_f64().contains(rel) {
+                        let local = rel - geo.loc.to_f64();
+                        if let Some((surf, s_loc)) = ls.surface_under(local, WindowSurfaceType::ALL) {
+                            let abs_loc = (geo.loc + out_geo.loc + s_loc).to_f64();
+                            return Some(PointerTarget::Surface {
+                                surface: surf,
+                                loc: abs_loc,
+                                window_id: None,
+                                kb_focusable: ls.can_receive_keyboard_focus(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Check override-redirect X11 surfaces (X11 menus/tooltips/IME popups) above regular windows.
+    for or_x11 in state.override_redirect_x11.iter().rev() {
+        if let Some(wl) = or_x11.wl_surface() {
+            let g = or_x11.geometry();
+            let local = pos - g.loc.to_f64();
+            if let Some((surf, s_loc)) =
+                smithay::desktop::utils::under_from_surface_tree(&wl, local, (0, 0), WindowSurfaceType::ALL)
+            {
+                return Some(PointerTarget::Surface {
+                    surface: surf,
+                    loc: (g.loc + s_loc).to_f64(),
+                    window_id: None,
+                    kb_focusable: false,
+                });
+            }
+        }
+    }
+
+    for win in state.space.elements().rev() {
+        let Some(rw) = state.ringo_window_for_space_elem(win) else {
+            continue;
+        };
+        let (hidden, last_rect, tiled) = rw
+            .meta
+            .lock()
+            .map(|m| {
+                (
+                    m.minimized || (!state.is_workspace_visible(m.workspace) && !m.sticky),
+                    m.last_rect,
+                    m.tiled,
+                )
+            })
+            .unwrap_or((false, RectI32::default(), TiledState::None));
+        if hidden {
+            continue;
+        }
+        let Some(loc) = state.space.element_location(win) else {
+            continue;
+        };
+        // Match Smithay's `Space::render_location() = loc - win.geometry().loc` so CSD shadow
+        // margins do not shift pointer coordinates relative to visual rendering.
+        let win_geo = win.geometry();
+        let render_loc = loc - win_geo.loc;
+        let local = pos - render_loc.to_f64();
+        // Open popups always win over SSD titlebars below them.
+        if let Some((surf, s_loc)) = win.surface_under(local, WindowSurfaceType::POPUP) {
+            return Some(PointerTarget::Surface {
+                surface: surf,
+                loc: (render_loc + s_loc).to_f64(),
+                window_id: Some(rw.id),
+                kb_focusable: true,
+            });
+        }
+        let ssd_h = rw.ssd_height();
+        if ssd_h > 0 {
+            let content_w = if win_geo.size.w > 0 {
+                win_geo.size.w
+            } else {
+                last_rect.width.max(64)
+            };
+            let content_h = if win_geo.size.h > 0 {
+                win_geo.size.h
+            } else {
+                (last_rect.height - ssd_h).max(64)
+            };
+            let outer_rect = RectI32::new(loc.x, loc.y - ssd_h, content_w, content_h + ssd_h);
+            let is_maximized = tiled == TiledState::Maximized;
+            if let Some(hit) = hit_test_ssd(outer_rect, pos, is_maximized) {
+                return Some(PointerTarget::SsdChrome {
+                    window_id: rw.id,
+                    hit,
+                    in_cluster: is_in_traffic_light_cluster(outer_rect, pos),
+                });
+            }
+        }
+        if let Some((surf, s_loc)) = win.surface_under(local, WindowSurfaceType::ALL) {
+            return Some(PointerTarget::Surface {
+                surface: surf,
+                loc: (render_loc + s_loc).to_f64(),
+                window_id: Some(rw.id),
+                kb_focusable: true,
+            });
+        }
+    }
+
+    if let Some(out) = active_out {
+        let out_geo = state.space.output_geometry(out).unwrap();
+        let rel = smithay::utils::Point::from((pos.x - out_geo.loc.x as f64, pos.y - out_geo.loc.y as f64));
+        let map = layer_map_for_output(out);
+        for layer in [Layer::Bottom, Layer::Background] {
+            for ls in map.layers_on(layer).rev() {
+                if let Some(geo) = map.layer_geometry(ls) {
+                    let local = rel - geo.loc.to_f64();
+                    if let Some((surf, s_loc)) = ls.surface_under(local, WindowSurfaceType::POPUP) {
+                        let abs_loc = (geo.loc + out_geo.loc + s_loc).to_f64();
+                        return Some(PointerTarget::Surface {
+                            surface: surf,
+                            loc: abs_loc,
+                            window_id: None,
+                            kb_focusable: true,
+                        });
+                    }
+                }
+            }
+        }
+        for layer in [Layer::Bottom, Layer::Background] {
+            if let Some(ls) = map.layer_under(layer, rel) {
+                if let Some(geo) = map.layer_geometry(ls) {
+                    let local = rel - geo.loc.to_f64();
+                    if let Some((surf, s_loc)) = ls.surface_under(local, WindowSurfaceType::ALL) {
+                        let abs_loc = (geo.loc + out_geo.loc + s_loc).to_f64();
+                        return Some(PointerTarget::Surface {
+                            surface: surf,
+                            loc: abs_loc,
+                            window_id: None,
+                            kb_focusable: ls.can_receive_keyboard_focus(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[allow(dead_code)]
+pub(crate) fn surface_under_pointer(
+    state: &RingoState,
+    pos: smithay::utils::Point<f64, smithay::utils::Logical>,
+) -> Option<(
+    smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    smithay::utils::Point<f64, smithay::utils::Logical>,
+    Option<u64>,
+    bool, // can_receive_keyboard_focus for layer surfaces
+)> {
+    match pointer_target_under(state, pos) {
+        Some(PointerTarget::Surface {
+            surface,
+            loc,
+            window_id,
+            kb_focusable,
+        }) => Some((surface, loc, window_id, kb_focusable)),
+        _ => None,
+    }
+}
+
+fn handle_overview_click(
+    state: &mut RingoState,
+    pos: smithay::utils::Point<f64, smithay::utils::Logical>,
+) -> bool {
+    let Some(out) = state.active_output() else {
+        return false;
+    };
+    let out_name = out.name();
+    let geo = state.space.output_geometry(&out).unwrap_or_default();
+    let rx = (pos.x - geo.loc.x as f64) as f32;
+    let ry = (pos.y - geo.loc.y as f64) as f32;
+    let w = geo.size.w as f32;
+    let h = geo.size.h as f32;
+
+    // Top Spaces strip hit test + trailing "+" button (shared constants with render/overlay.rs).
+    let pill_w = crate::render::overlay::OVERVIEW_PILL_W;
+    let pill_h = crate::render::overlay::OVERVIEW_PILL_H;
+    let gap = crate::render::overlay::OVERVIEW_PILL_GAP;
+    let add_w = crate::render::overlay::OVERVIEW_ADD_W;
+    let count = state.workspaces.len().max(1);
+    let total_w = count as f32 * pill_w + count as f32 * gap + add_w;
+    let start_x = ((w - total_w) * 0.5).max(24.0);
+    let bar_y = crate::render::overlay::OVERVIEW_BAR_Y;
+    if ry >= bar_y && ry <= bar_y + pill_h {
+        for i in 0..count {
+            let px = start_x + i as f32 * (pill_w + gap);
+            if rx >= px && rx <= px + pill_w {
+                state.apply_ipc_command(CompositorCommand::SwitchWorkspace(i));
+                return true;
+            }
+        }
+        let add_x = start_x + count as f32 * (pill_w + gap);
+        if rx >= add_x && rx <= add_x + add_w {
+            state.apply_ipc_command(CompositorCommand::CreateWorkspace);
+            return true;
+        }
+    }
+
+    // Spread window tiles hit test (filtered to this monitor, with preview-anchored close "x" badge).
+    let out_ws = state.workspace_for_output(&out_name);
+    let visible: Vec<(u64, f32, f32)> = state
+        .windows
+        .iter()
+        .filter(|win| {
+            win.workspace() == out_ws
+                && !win.is_minimized()
+                && !crate::wm::is_desktop_icons_window(&win.app_id())
+                && win
+                    .meta
+                    .lock()
+                    .map(|m| m.monitor.is_empty() || m.monitor == out_name)
+                    .unwrap_or(true)
+        })
+        .map(|win| {
+            let (ww, wh) = win.current_size();
+            (win.id, ww.max(64) as f32, wh.max(64) as f32)
+        })
+        .collect();
+    if !visible.is_empty() {
+        let total = visible.len();
+        for (idx, &(wid, ww, wh)) in visible.iter().enumerate() {
+            let slot = crate::render::overlay::compute_overview_window_slot(w, h, idx, total, ww, wh);
+            // Close circle hit-test (anchored to actual scaled preview top-right corner).
+            if (rx - slot.close_x).hypot(ry - slot.close_y) <= 15.0 {
+                state.apply_ipc_command(CompositorCommand::CloseWindow(wid));
+                return true;
+            }
+            if rx >= slot.cx && rx <= slot.cx + slot.cw && ry >= slot.cy && ry <= slot.cy + slot.ch + 32.0 {
+                state.overlays.overview_active = false;
+                state.overlays.clear_cache_if_idle();
+                state.animations.set_overview_target(false);
+                state.animations.set_overlay_target(state.overlays.any_active());
+                state.focus_window(wid);
+                return true;
+            }
+        }
+    }
+    // Clicking empty Overview space exits Mission Control cleanly.
+    state.overlays.overview_active = false;
+    state.overlays.clear_cache_if_idle();
+    state.animations.set_overview_target(false);
+    state.animations.set_overlay_target(state.overlays.any_active());
+    state.snapshot_dirty = true;
+    state.needs_redraw = true;
+    true
+}
+
+fn refresh_active_drag_preview(state: &mut RingoState) {
+    let Some(InteractiveGrab::Move { window_id, drag_untiled: true, .. }) = state.interactive_grab else {
+        return;
+    };
+    let pos = state.pointer_location;
+    let Some(ptr_out) = state.active_output() else {
+        return;
+    };
+    let ptr_mon_name = ptr_out.name();
+    let target_mon_name = state
+        .tiling
+        .drag
+        .as_ref()
+        .map(|d| d.monitor_name.clone())
+        .unwrap_or_else(|| ptr_mon_name.clone());
+    let target_out = state.output_by_name(&target_mon_name).unwrap_or(ptr_out);
+    let mon_geo = state.output_geometry_rect(&target_out);
+    let wa = state.output_workarea(&target_out);
+    let top_group = state.top_tile_group_for_monitor(&target_out.name(), Some(window_id));
+    let wrect = state
+        .windows
+        .iter()
+        .find(|w| w.id == window_id)
+        .and_then(|w| w.meta.lock().ok().map(|m| m.last_rect))
+        .unwrap_or_default();
+    let mods = state.current_drag_modifiers();
+    if state.tiling.update_drag(
+        pos.x.round() as i32,
+        pos.y.round() as i32,
+        &ptr_mon_name,
+        mon_geo,
+        wa,
+        wrect,
+        &top_group,
+        mods,
+        Instant::now(),
+    ) {
+        state.sync_tiling_overlays();
+        state.needs_redraw = true;
+    }
+}
+
+const DOCK_EDGE_TRIGGER_PX: f64 = 4.0;
+
+pub(crate) fn dock_edge_monitor_for_pointer(
+    outputs: &[(String, RectI32)],
+    pos: (f64, f64),
+) -> Option<String> {
+    let (px, py) = pos;
+    if !px.is_finite() || !py.is_finite() {
+        return None;
+    }
+    for (name, rect) in outputs {
+        if rect.width <= 0 || rect.height <= 0 {
+            continue;
+        }
+        let x0 = rect.x as f64;
+        let x1 = rect.x2() as f64;
+        let y0 = rect.y as f64;
+        let y1 = rect.y2() as f64;
+        if px >= x0 && px < x1 && py >= (y1 - DOCK_EDGE_TRIGGER_PX).max(y0) && py <= y1 {
+            return Some(name.clone());
+        }
+    }
+    None
+}
+
+fn update_dock_edge_hover(state: &mut RingoState) {
+    let pointer_on_fullscreen = state.outputs.iter().any(|o| {
+        state
+            .space
+            .output_geometry(o)
+            .is_some_and(|g| g.to_f64().contains(state.pointer_location))
+            && output_has_fullscreen_window(state, o)
+    });
+    let next_mon = if state.overlays.locked
+        || state.overlays.overview_active
+        || state.interactive_grab.is_some()
+        || pointer_has_active_lock(state).is_some()
+        || pointer_on_fullscreen
+    {
+        None
+    } else {
+        let outputs: Vec<(String, RectI32)> = state
+            .outputs
+            .iter()
+            .filter_map(|o| {
+                let g = state.space.output_geometry(o)?;
+                Some((o.name(), RectI32::new(g.loc.x, g.loc.y, g.size.w, g.size.h)))
+            })
+            .collect();
+        dock_edge_monitor_for_pointer(&outputs, (state.pointer_location.x, state.pointer_location.y))
+    };
+    if next_mon != state.dock_edge_hovered_monitor {
+        let prev = state.dock_edge_hovered_monitor.take();
+        state.dock_edge_hovered_monitor = next_mon.clone();
+        if let Some(prev_mon) = prev {
+            state.emit_event(CompositorEvent::DockEdgeHover {
+                monitor: prev_mon,
+                active: false,
+            });
+        }
+        if let Some(new_mon) = next_mon {
+            state.emit_event(CompositorEvent::DockEdgeHover {
+                monitor: new_mon,
+                active: true,
+            });
+        }
+    }
+}
+
+pub(crate) fn update_pointer_focus(state: &mut RingoState, time: u32) {
+    update_pointer_focus_with_relative(state, time, None);
+}
+
+fn update_pointer_focus_with_relative(
+    state: &mut RingoState,
+    time: u32,
+    relative: Option<RelativeMotionEvent>,
+) {
+    let pos = state.pointer_location;
+    update_dock_edge_hover(state);
+    if let Some(grab) = state.interactive_grab.clone() {
+        match grab {
+            InteractiveGrab::Move {
+                window_id,
+                start_pointer,
+                start_rect,
+                started_tiled,
+                drag_untiled,
+                origin_tiled_rect,
+                origin_monitor,
+                origin_workspace,
+            } => {
+                let mut cur_start_ptr = start_pointer;
+                let mut cur_start_rect = start_rect;
+                let mut is_untiled = drag_untiled;
+
+                if started_tiled && !is_untiled {
+                    let dist = ((pos.x - start_pointer.x).powi(2) + (pos.y - start_pointer.y).powi(2)).sqrt();
+                    if dist >= UNTAB_DRAG_DEADZONE_PX {
+                        if let Some(restored) = state.untile_window(window_id, false, Some((pos.x, pos.y))) {
+                            cur_start_ptr = pos;
+                            cur_start_rect = restored;
+                            is_untiled = true;
+                            state.interactive_grab = Some(InteractiveGrab::Move {
+                                window_id,
+                                start_pointer: cur_start_ptr,
+                                start_rect: cur_start_rect,
+                                started_tiled: true,
+                                drag_untiled: true,
+                                origin_tiled_rect,
+                                origin_monitor: origin_monitor.clone(),
+                                origin_workspace,
+                            });
+                            if let Some(out) = state.active_output() {
+                                let wa = state.output_workarea(&out);
+                                state.tiling.begin_drag_with_origin(
+                                    window_id,
+                                    out.name(),
+                                    wa,
+                                    (pos.x.round() as i32, pos.y.round() as i32),
+                                    origin_tiled_rect,
+                                    origin_monitor,
+                                );
+                            }
+                        }
+                    } else {
+                        state.needs_redraw = true;
+                        return;
+                    }
+                }
+
+                let dx = (pos.x - cur_start_ptr.x).round() as i32;
+                let dy = (pos.y - cur_start_ptr.y).round() as i32;
+                if let Some(rw) = state.windows.iter().find(|w| w.id == window_id).cloned() {
+                    let nx = cur_start_rect.x + dx;
+                    let ny = cur_start_rect.y + dy;
+                    let moved_rect = RectI32::new(nx, ny, cur_start_rect.width, cur_start_rect.height);
+                    let active_out_name = state.active_output().map(|o| o.name());
+                    let active_out_ws = active_out_name
+                        .as_deref()
+                        .map(|n| state.workspace_for_output(n));
+                    if let Ok(mut m) = rw.meta.lock() {
+                        m.last_rect = moved_rect;
+                        if let Some(name) = active_out_name {
+                            if !m.sticky {
+                                if let Some(ws) = active_out_ws {
+                                    m.workspace = ws;
+                                }
+                            }
+                            m.monitor = name;
+                        }
+                    }
+                    state.place_space_window(&rw, (nx, ny));
+                    if rw.is_x11() {
+                        rw.configure_rect(moved_rect);
+                    }
+                    if is_untiled {
+                        refresh_active_drag_preview(state);
+                    }
+                    state.needs_redraw = true;
+                }
+            }
+            InteractiveGrab::Resize {
+                window_id,
+                start_pointer,
+                start_rect,
+                left_edge,
+                right_edge,
+                top_edge,
+                bottom_edge,
+            } => {
+                let dx = (pos.x - start_pointer.x).round() as i32;
+                let dy = (pos.y - start_pointer.y).round() as i32;
+
+                if let Some(session) = state.tiling.resize_session.clone() {
+                    let (new_logical, partner_updates) = session.compute_step(dx, dy);
+                    let wa = session.workarea;
+                    let settings = state.tiling.settings.clone();
+
+                    let mut apply_one = |wid: u64, logical: RectI32| {
+                        let actual = rect_add_gaps(logical, wa, &settings);
+                        if let Some(rw) = state.windows.iter().find(|w| w.id == wid).cloned() {
+                            if let Ok(mut m) = rw.meta.lock() {
+                                m.tiled_rect = Some(logical);
+                            }
+                            rw.configure_rect(actual);
+                            state.place_space_window(&rw, (actual.x, actual.y));
+                        }
+                    };
+
+                    apply_one(window_id, new_logical);
+                    for (pid, prect) in partner_updates {
+                        apply_one(pid, prect);
+                    }
+                    state.needs_redraw = true;
+                } else if let Some(rw) = state.windows.iter().find(|w| w.id == window_id).cloned() {
+                    let min_h = 120 + rw.ssd_height();
+                    let mut nr = start_rect;
+                    if right_edge {
+                        nr.width = (start_rect.width + dx).max(160);
+                    } else if left_edge {
+                        let new_w = (start_rect.width - dx).max(160);
+                        nr.x = start_rect.x + (start_rect.width - new_w);
+                        nr.width = new_w;
+                    }
+                    if bottom_edge {
+                        nr.height = (start_rect.height + dy).max(min_h);
+                    } else if top_edge {
+                        let new_h = (start_rect.height - dy).max(min_h);
+                        nr.y = start_rect.y + (start_rect.height - new_h);
+                        nr.height = new_h;
+                    }
+                    rw.configure_rect(nr);
+                    state.place_space_window(&rw, (nr.x, nr.y));
+                    state.needs_redraw = true;
+                }
+            }
+        }
+        return;
+    }
+
+    if state.overlays.locked {
+        return;
+    }
+
+    // Hover hit-test for active Snap Assist (Tiling Popup).
+    if state.tiling.popup.is_some() {
+        let px = pos.x.round() as i32;
+        let py = pos.y.round() as i32;
+        let mut changed = false;
+        if let Some(popup) = &mut state.tiling.popup {
+            let geom = compute_tiling_popup_geometry(popup.free_rect, popup.candidates.len());
+            if let Some(idx) = geom.card_rects.iter().position(|r| r.contains_inclusive(px, py)) {
+                if popup.selected_index != idx {
+                    popup.selected_index = idx;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            state.sync_tiling_overlays();
+        }
+        state.needs_redraw = true;
+        return;
+    }
+
+    // Hover hit-test for active `Super+Z` Snap Layouts modal.
+    if state.tiling.snap_layouts_modal.is_some() {
+        let px = pos.x.round() as i32;
+        let py = pos.y.round() as i32;
+        let mut changed = false;
+        if let Some(modal) = &mut state.tiling.snap_layouts_modal {
+            let geom = compute_snap_layout_bar_geometry(modal.workarea, true);
+            if let Some(&(li, zi, _)) = geom.zone_rects.iter().find(|(_, _, r)| r.contains_inclusive(px, py)) {
+                if modal.selected_layout != li || modal.selected_zone != zi {
+                    modal.selected_layout = li;
+                    modal.selected_zone = zi;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            state.sync_tiling_overlays();
+        }
+        state.needs_redraw = true;
+        return;
+    }
+
+    match pointer_target_under(state, pos) {
+        Some(PointerTarget::SsdChrome {
+            window_id,
+            hit,
+            in_cluster,
+        }) => {
+            state.hovered_ssd_cluster = if in_cluster { Some(window_id) } else { None };
+            state.hovered_ssd_button = match hit {
+                SsdHit::Button(b) => Some((window_id, b)),
+                _ => None,
+            };
+            state.was_on_ssd_chrome = true;
+            state.cursor_status = CursorImageStatus::Named(ssd_hit_cursor(hit));
+            if let Some(ptr) = state.seat.get_pointer() {
+                ptr.motion(
+                    state,
+                    None,
+                    &MotionEvent {
+                        location: pos,
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time,
+                    },
+                );
+                ptr.frame(state);
+            }
+            state.needs_redraw = true;
+        }
+        other => {
+            state.hovered_ssd_cluster = None;
+            state.hovered_ssd_button = None;
+            if std::mem::replace(&mut state.was_on_ssd_chrome, false) {
+                state.cursor_status = CursorImageStatus::default_named();
+            }
+            let target = match other {
+                Some(PointerTarget::Surface { surface, loc, .. }) => Some((surface, loc)),
+                _ => None,
+            };
+            if let Some(ptr) = state.seat.get_pointer() {
+                if let Some((surface, loc)) = target {
+                    ptr.motion(
+                        state,
+                        Some((surface.clone(), loc)),
+                        &MotionEvent {
+                            location: pos,
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time,
+                        },
+                    );
+                    if let Some(rel) = relative {
+                        ptr.relative_motion(state, Some((surface.clone(), loc)), &rel);
+                    }
+                    ptr.frame(state);
+                    maybe_activate_pointer_constraint(state, &surface, loc);
+                } else {
+                    ptr.motion(
+                        state,
+                        None,
+                        &MotionEvent {
+                            location: pos,
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time,
+                        },
+                    );
+                    ptr.frame(state);
+                }
+            }
+            state.needs_redraw = true;
+        }
+    }
+}
+
+pub(crate) fn sync_pointer_focus_if_target_changed(state: &mut RingoState) {
+    if state.overlays.locked
+        || state.interactive_grab.is_some()
+        || state.tiling.popup.is_some()
+        || state.tiling.snap_layouts_modal.is_some()
+    {
+        return;
+    }
+    if let Some(locked_surf) = pointer_has_active_lock(state) {
+        if surface_location_and_bounds(state, &locked_surf).is_some() {
+            return;
+        }
+        deactivate_active_pointer_constraint(state);
+    }
+    let pos = state.pointer_location;
+    let next_target = match pointer_target_under(state, pos) {
+        Some(PointerTarget::Surface { surface, loc, .. }) => Some((surface, loc)),
+        _ => None,
+    };
+    let Some(ptr) = state.seat.get_pointer() else {
+        return;
+    };
+    let target_changed = match (&next_target, ptr.current_focus()) {
+        (Some((surf, _)), cur) => cur.as_ref() != Some(surf),
+        (None, Some(_)) => true,
+        (None, None) => false,
+    };
+    if target_changed {
+        let time = state.start_time.elapsed().as_millis() as u32;
+        if let Some((surf, loc)) = next_target {
+            ptr.motion(
+                state,
+                Some((surf.clone(), loc)),
+                &MotionEvent {
+                    location: pos,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            ptr.frame(state);
+            maybe_activate_pointer_constraint(state, &surf, loc);
+        } else {
+            ptr.motion(
+                state,
+                None,
+                &MotionEvent {
+                    location: pos,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            ptr.frame(state);
+        }
+    }
+}
+
+fn handle_pointer_button<B: InputBackend>(state: &mut RingoState, event: B::PointerButtonEvent) {
+    process_pointer_button(state, event.button_code(), event.state(), event.time_msec());
+}
+
+pub(crate) fn process_pointer_button(
+    state: &mut RingoState,
+    button: u32,
+    btn_state: ButtonState,
+    time: u32,
+) {
+    state.super_pressed_alone = false;
+
+    if btn_state == ButtonState::Released {
+        if let Some(grab) = state.interactive_grab.take() {
+            match grab {
+                InteractiveGrab::Move {
+                    window_id,
+                    origin_tiled_rect,
+                    origin_monitor,
+                    origin_workspace,
+                    ..
+                } => {
+                    let moved_across_monitors = state
+                        .windows
+                        .iter()
+                        .find(|w| w.id == window_id)
+                        .and_then(|w| w.meta.lock().ok().map(|m| m.monitor.clone()))
+                        .is_some_and(|cur_mon| !origin_monitor.is_empty() && cur_mon != origin_monitor);
+                    state.finish_window_move_grab(
+                        window_id,
+                        origin_tiled_rect,
+                        origin_monitor,
+                        origin_workspace,
+                    );
+                    if moved_across_monitors {
+                        state.reconcile_workspaces();
+                    }
+                }
+                InteractiveGrab::Resize { .. } => {
+                    state.finish_window_resize_grab();
+                }
+            }
+        }
+    }
+
+    if state.overlays.locked {
+        return;
+    }
+
+    // Click handling for Snap Assist (Tiling Popup).
+    if state.tiling.popup.is_some() {
+        if btn_state == ButtonState::Pressed {
+            let pos = state.pointer_location;
+            let px = pos.x.round() as i32;
+            let py = pos.y.round() as i32;
+            let (free_rect, count) = state
+                .tiling
+                .popup
+                .as_ref()
+                .map(|p| (p.free_rect, p.candidates.len()))
+                .unwrap();
+            let geom = compute_tiling_popup_geometry(free_rect, count);
+            if button == 0x110 {
+                if let Some(idx) = geom.card_rects.iter().position(|r| r.contains_inclusive(px, py)) {
+                    let mods = state
+                        .seat
+                        .get_keyboard()
+                        .map(|k| k.modifier_state())
+                        .unwrap_or_default();
+                    state.confirm_tiling_popup(Some(idx), mods.shift, mods.alt);
+                    return;
+                }
+            }
+            // Clicking outside (or right/middle click) closes the Snap Assist popup cleanly.
+            state.dismiss_tiling_modals();
+        }
+        return;
+    }
+
+    // Click handling for `Super+Z` Snap Layouts modal.
+    if state.tiling.snap_layouts_modal.is_some() {
+        if btn_state == ButtonState::Pressed {
+            let pos = state.pointer_location;
+            let px = pos.x.round() as i32;
+            let py = pos.y.round() as i32;
+            let wa = state.tiling.snap_layouts_modal.as_ref().unwrap().workarea;
+            let geom = compute_snap_layout_bar_geometry(wa, true);
+            if button == 0x110 {
+                if let Some(&(li, zi, _)) = geom.zone_rects.iter().find(|(_, _, r)| r.contains_inclusive(px, py)) {
+                    if let Some(modal) = &mut state.tiling.snap_layouts_modal {
+                        modal.selected_layout = li;
+                        modal.selected_zone = zi;
+                    }
+                    state.confirm_snap_layouts_modal();
+                    return;
+                }
+            }
+            state.dismiss_tiling_modals();
+        }
+        return;
+    }
+
+    if pointer_has_active_lock(state).is_some() {
+        let button_serial = SERIAL_COUNTER.next_serial();
+        if let Some(ptr) = state.seat.get_pointer() {
+            ptr.button(
+                state,
+                &ButtonEvent {
+                    button,
+                    state: btn_state,
+                    serial: button_serial,
+                    time,
+                },
+            );
+            ptr.frame(state);
+        }
+        return;
+    }
+
+    if btn_state == ButtonState::Pressed {
+        let pos = state.pointer_location;
+        if state.overlays.overview_active && button == 0x110 {
+            if handle_overview_click(state, pos) {
+                return;
+            }
+        }
+        let ptarget = pointer_target_under(state, pos);
+        if let Some(PointerTarget::SsdChrome { window_id, hit, .. }) = ptarget {
+            state.dismiss_open_popups(None);
+            if state.has_dismissable_chrome_overlay() {
+                state.emit_event(CompositorEvent::DismissChromeOverlays);
+            }
+            if button == 0x110 {
+                match hit {
+                    SsdHit::Button(SsdButton::Close) => {
+                        state.last_titlebar_click = None;
+                        state.apply_ipc_command(CompositorCommand::CloseWindow(window_id));
+                    }
+                    SsdHit::Button(SsdButton::Minimize) => {
+                        state.last_titlebar_click = None;
+                        state.minimize_window(window_id);
+                    }
+                    SsdHit::Button(SsdButton::Maximize) => {
+                        state.last_titlebar_click = None;
+                        let is_max = state
+                            .windows
+                            .iter()
+                            .find(|w| w.id == window_id)
+                            .and_then(|w| w.meta.lock().ok().map(|m| m.tiled == TiledState::Maximized))
+                            .unwrap_or(false);
+                        let next = if is_max {
+                            TiledState::None
+                        } else {
+                            TiledState::Maximized
+                        };
+                        state.apply_tile_state(window_id, next);
+                    }
+                    SsdHit::Titlebar => {
+                        let now = Instant::now();
+                        let is_double = state
+                            .last_titlebar_click
+                            .is_some_and(|(prev_id, at)| {
+                                prev_id == window_id
+                                    && now.saturating_duration_since(at).as_millis() <= 400
+                            });
+                        if is_double {
+                            state.last_titlebar_click = None;
+                            let is_max = state
+                                .windows
+                                .iter()
+                                .find(|w| w.id == window_id)
+                                .and_then(|w| {
+                                    w.meta.lock().ok().map(|m| m.tiled == TiledState::Maximized)
+                                })
+                                .unwrap_or(false);
+                            let next = if is_max {
+                                TiledState::None
+                            } else {
+                                TiledState::Maximized
+                            };
+                            state.apply_tile_state(window_id, next);
+                        } else {
+                            state.last_titlebar_click = Some((window_id, now));
+                            state.start_window_move_grab(window_id, pos);
+                        }
+                    }
+                    SsdHit::Resize {
+                        left,
+                        right,
+                        top,
+                        bottom,
+                    } => {
+                        state.last_titlebar_click = None;
+                        state.start_window_resize_grab(window_id, pos, left, right, top, bottom);
+                    }
+                }
+            } else if button == 0x111 {
+                let logo_held = state
+                    .seat
+                    .get_keyboard()
+                    .map(|k| k.modifier_state().logo)
+                    .unwrap_or(false);
+                if logo_held && !input_shortcuts_inhibited(state) {
+                    let rect = state
+                        .windows
+                        .iter()
+                        .find(|w| w.id == window_id)
+                        .and_then(|w| w.meta.lock().ok().map(|m| m.last_rect))
+                        .unwrap_or_default();
+                    let left_edge = pos.x < rect.x as f64 + rect.width as f64 * 0.5;
+                    let top_edge = pos.y < rect.y as f64 + rect.height as f64 * 0.5;
+                    state.start_window_resize_grab(
+                        window_id,
+                        pos,
+                        left_edge,
+                        !left_edge,
+                        top_edge,
+                        !top_edge,
+                    );
+                } else {
+                    state.focus_window(window_id);
+                }
+            }
+            return;
+        }
+        state.last_titlebar_click = None;
+        let hit = match ptarget {
+            Some(PointerTarget::Surface {
+                surface,
+                loc,
+                window_id,
+                kb_focusable,
+            }) => Some((surface, loc, window_id, kb_focusable)),
+            _ => None,
+        };
+        let clicked_root = hit.as_ref().map(|(s, _, _, _)| {
+            let mut root = s.clone();
+            while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+                root = parent;
+            }
+            root
+        });
+        state.dismiss_open_popups(clicked_root.as_ref());
+
+        let clicked_top_or_overlay = clicked_root.as_ref().is_some_and(|root| {
+            use smithay::wayland::shell::wlr_layer::Layer;
+            state.popups.find_popup(root).is_some()
+                || state.layer_surfaces.iter().any(|(_, ls, _)| {
+                    ls.wl_surface() == root && matches!(ls.layer(), Layer::Overlay | Layer::Top)
+                })
+        });
+        if !clicked_top_or_overlay && state.has_dismissable_chrome_overlay() {
+            state.emit_event(CompositorEvent::DismissChromeOverlays);
+        }
+
+        let press_target = hit.as_ref().map(|(s, loc, _, _)| (s.clone(), *loc));
+
+        if let Some((surf, _, maybe_win_id, kb_focusable)) = hit {
+            if let Some(id) = maybe_win_id {
+                let logo_held = state
+                    .seat
+                    .get_keyboard()
+                    .map(|k| k.modifier_state().logo)
+                    .unwrap_or(false);
+                if logo_held && !input_shortcuts_inhibited(state) && (button == 0x110 || button == 0x111) {
+                    if button == 0x110 {
+                        state.start_window_move_grab(id, pos);
+                    } else {
+                        // Quadrant-aware Super+RMB resize (left/right + top/bottom edge).
+                        let rect = state
+                            .windows
+                            .iter()
+                            .find(|w| w.id == id)
+                            .and_then(|w| w.meta.lock().ok().map(|m| m.last_rect))
+                            .unwrap_or_default();
+                        let left_edge = pos.x < rect.x as f64 + rect.width as f64 * 0.5;
+                        let top_edge = pos.y < rect.y as f64 + rect.height as f64 * 0.5;
+                        state.start_window_resize_grab(id, pos, left_edge, !left_edge, top_edge, !top_edge);
+                    }
+                    return;
+                }
+                state.focus_window(id);
+            } else if kb_focusable {
+                // Transfer keyboard focus to interactive LayerSurface (Polkit, Notch, Dialogs).
+                if let Some(kb) = state.seat.get_keyboard() {
+                    kb.set_focus(
+                        state,
+                        Some(crate::protocols::KeyboardFocusTarget::Wayland(surf)),
+                        SERIAL_COUNTER.next_serial(),
+                    );
+                }
+            }
+        }
+
+        // Synchronize pointer focus before delivering the button press when a click lands
+        // without prior pointer motion (e.g. stationary click after a window closed or raised).
+        if let Some(ptr) = state.seat.get_pointer() {
+            let need_sync = match (&press_target, ptr.current_focus()) {
+                (Some((surf, _)), cur) => cur.as_ref() != Some(surf),
+                (None, Some(_)) => true,
+                (None, None) => false,
+            };
+            if need_sync {
+                if let Some((surf, loc)) = press_target {
+                    ptr.motion(
+                        state,
+                        Some((surf.clone(), loc)),
+                        &MotionEvent {
+                            location: pos,
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time,
+                        },
+                    );
+                    maybe_activate_pointer_constraint(state, &surf, loc);
+                } else {
+                    ptr.motion(
+                        state,
+                        None,
+                        &MotionEvent {
+                            location: pos,
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    let button_serial = SERIAL_COUNTER.next_serial();
+    if let Some(ptr) = state.seat.get_pointer() {
+        ptr.button(
+            state,
+            &ButtonEvent {
+                button,
+                state: btn_state,
+                serial: button_serial,
+                time,
+            },
+        );
+        ptr.frame(state);
+    }
+}
+
+pub(crate) fn accumulate_workspace_scroll_step(
+    accum_v120: &mut f64,
+    accum_px: &mut f64,
+    last_time: &mut Option<Instant>,
+    now: Instant,
+    is_wheel_v120: bool,
+    is_stop: bool,
+    delta: f64,
+) -> Option<i32> {
+    if is_stop {
+        *accum_v120 = 0.0;
+        *accum_px = 0.0;
+        *last_time = None;
+        return None;
+    }
+    if last_time.is_some_and(|t| now.saturating_duration_since(t) > Duration::from_millis(250)) {
+        *accum_v120 = 0.0;
+        *accum_px = 0.0;
+    }
+    *last_time = Some(now);
+
+    if is_wheel_v120 {
+        *accum_px = 0.0;
+        if (*accum_v120 > 0.0 && delta < 0.0) || (*accum_v120 < 0.0 && delta > 0.0) {
+            *accum_v120 = 0.0;
+        }
+        *accum_v120 += delta;
+        if accum_v120.abs() >= 120.0 {
+            let step = if *accum_v120 > 0.0 { 1 } else { -1 };
+            *accum_v120 = 0.0;
+            return Some(step);
+        }
+    } else {
+        *accum_v120 = 0.0;
+        if (*accum_px > 0.0 && delta < 0.0) || (*accum_px < 0.0 && delta > 0.0) {
+            *accum_px = 0.0;
+        }
+        *accum_px += delta;
+        if accum_px.abs() >= 40.0 {
+            let step = if *accum_px > 0.0 { 1 } else { -1 };
+            *accum_px = 0.0;
+            return Some(step);
+        }
+    }
+    None
+}
+
+fn handle_pointer_axis<B: InputBackend>(state: &mut RingoState, event: B::PointerAxisEvent) {
+    let source = event.source();
+    let h_opt = event.amount(Axis::Horizontal);
+    let v_opt = event.amount(Axis::Vertical);
+    let h120_opt = if source == AxisSource::Wheel {
+        event.amount_v120(Axis::Horizontal)
+    } else {
+        None
+    };
+    let v120_opt = if source == AxisSource::Wheel {
+        event.amount_v120(Axis::Vertical)
+    } else {
+        None
+    };
+
+    // Super + scroll (horizontal or vertical) steps the workspace strip strictly 1 screen per scroll.
+    let logo_held = state
+        .seat
+        .get_keyboard()
+        .map(|k| k.modifier_state().logo)
+        .unwrap_or(false);
+    if logo_held && !input_shortcuts_inhibited(state) {
+        let now = Instant::now();
+        let wheel_delta = match (h120_opt.filter(|&d| d != 0.0), v120_opt.filter(|&d| d != 0.0)) {
+            (Some(h), Some(v)) => Some(if h.abs() > v.abs() { h } else { v }),
+            (Some(h), None) => Some(h),
+            (None, Some(v)) => Some(v),
+            (None, None) => None,
+        };
+        let px_delta = match (h_opt.filter(|&d| d != 0.0), v_opt.filter(|&d| d != 0.0)) {
+            (Some(h), Some(v)) => Some(if h.abs() > v.abs() { h } else { v }),
+            (Some(h), None) => Some(h),
+            (None, Some(v)) => Some(v),
+            (None, None) => None,
+        };
+        let is_stop = source == AxisSource::Finger
+            && wheel_delta.is_none()
+            && px_delta.is_none()
+            && (h_opt == Some(0.0) || v_opt == Some(0.0));
+        let (is_v120, delta) = if let Some(d) = wheel_delta {
+            (true, d)
+        } else if let Some(d) = px_delta {
+            (false, d)
+        } else {
+            (false, 0.0)
+        };
+        if is_stop || delta != 0.0 {
+            if let Some(step) = accumulate_workspace_scroll_step(
+                &mut state.wheel_ws_accum_v120,
+                &mut state.wheel_ws_accum_px,
+                &mut state.wheel_ws_last,
+                now,
+                is_v120,
+                is_stop,
+                delta,
+            ) {
+                state.apply_ipc_command(CompositorCommand::StepWorkspace(step));
+            }
+        }
+        return;
+    }
+
+    let mut frame = AxisFrame::new(event.time_msec()).source(source);
+    if let Some(h) = h_opt {
+        if h != 0.0 {
+            frame = frame.value(Axis::Horizontal, h);
+        } else if source == AxisSource::Finger {
+            frame = frame.stop(Axis::Horizontal);
+        }
+    }
+    if let Some(v) = v_opt {
+        if v != 0.0 {
+            frame = frame.value(Axis::Vertical, v);
+        } else if source == AxisSource::Finger {
+            frame = frame.stop(Axis::Vertical);
+        }
+    }
+    // Smithay libinput emits `amount_v120` for AxisSource::Wheel (NOT Finger).
+    if source == AxisSource::Wheel {
+        if let Some(d) = h120_opt {
+            if d != 0.0 {
+                frame = frame.v120(Axis::Horizontal, d.round() as i32);
+            }
+        }
+        if let Some(d) = v120_opt {
+            if d != 0.0 {
+                frame = frame.v120(Axis::Vertical, d.round() as i32);
+            }
+        }
+    }
+    if let Some(ptr) = state.seat.get_pointer() {
+        ptr.axis(state, frame);
+        ptr.frame(state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_ringo_keybindings() {
+        let mut super_mod = ModifiersState::default();
+        super_mod.logo = true;
+        // Core Omarchy bindings
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_space)), KeyAction::LaunchSpotlight);
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_Return)), KeyAction::LaunchCommand("ringo-terminal".to_string()));
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_k)), KeyAction::ShowKeybindings { tmux_only: false });
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_Escape)), KeyAction::ShowSystemMenu);
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_w)), KeyAction::CloseFocused);
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_q)), KeyAction::CloseFocused);
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_f)), KeyAction::ToggleFullscreenSpace);
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_t)), KeyAction::ToggleFloatingTiling);
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_j)), KeyAction::ToggleWindowSplit);
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_l)), KeyAction::ToggleTilingWindowMode);
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_o)), KeyAction::PopWindowOut);
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_m)), KeyAction::MinimizeFocused);
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_s)), KeyAction::ToggleScratchpad);
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_d)), KeyAction::ToggleShowDesktop);
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_z)), KeyAction::TileAction(TileAction::OpenSnapLayouts));
+        // Arrow focus & workspaces 1..10
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_Left)), KeyAction::FocusDirection(Direction::West));
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_Right)), KeyAction::FocusDirection(Direction::East));
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_Up)), KeyAction::FocusDirection(Direction::North));
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_Down)), KeyAction::FocusDirection(Direction::South));
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_KP_7)), KeyAction::TileAction(TileAction::TopLeft));
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_KP_0)), KeyAction::TileAction(TileAction::Restore));
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_1)), KeyAction::SwitchWorkspace(0));
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_0)), KeyAction::SwitchWorkspace(9));
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_Tab)), KeyAction::StepWorkspace(1));
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_minus)), KeyAction::ResizeFocused(-100, 0));
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_asciicircum)), KeyAction::ResizeFocused(100, 0));
+        assert_eq!(match_keybinding(super_mod, Keysym::new(keysyms::KEY_comma)), KeyAction::NotificationDismissLatest);
+
+        // Super + Shift (applications & swap/snap & move workspace)
+        let mut super_shift = super_mod;
+        super_shift.shift = true;
+        assert_eq!(match_keybinding(super_shift, Keysym::new(keysyms::KEY_b)), KeyAction::LaunchCommand("flatpak run com.google.Chrome".to_string()));
+        assert_eq!(match_keybinding(super_shift, Keysym::new(keysyms::KEY_f)), KeyAction::LaunchCommand("files-rs".to_string()));
+        assert_eq!(match_keybinding(super_shift, Keysym::new(keysyms::KEY_m)), KeyAction::LaunchCommand("cliamp-music".to_string()));
+        assert_eq!(match_keybinding(super_shift, Keysym::new(keysyms::KEY_Left)), KeyAction::SwapOrSnap(Direction::West));
+        assert_eq!(match_keybinding(super_shift, Keysym::new(keysyms::KEY_comma)), KeyAction::NotificationDismissAll);
+        assert_eq!(match_keybinding(super_shift, Keysym::new(keysyms::KEY_BackSpace)), KeyAction::ToggleWindowGaps);
+        // Shift + number with raw_sym (JIS & US parity)
+        assert_eq!(
+            match_keybinding_with_raw(super_shift, Keysym::new(keysyms::KEY_exclam), Some(Keysym::new(keysyms::KEY_1))),
+            KeyAction::MoveFocusedToWorkspace { index: 0, follow: true }
+        );
+        assert_eq!(
+            match_keybinding_with_raw(super_shift, Keysym::new(keysyms::KEY_0), Some(Keysym::new(keysyms::KEY_0))),
+            KeyAction::MoveFocusedToWorkspace { index: 9, follow: true }
+        );
+
+        // Super + Ctrl (system/panels/lock/clipboard)
+        let mut ctrl_super = super_mod;
+        ctrl_super.ctrl = true;
+        assert_eq!(match_keybinding(ctrl_super, Keysym::new(keysyms::KEY_l)), KeyAction::LockScreen);
+        assert_eq!(match_keybinding(ctrl_super, Keysym::new(keysyms::KEY_v)), KeyAction::ShowClipboardManager);
+        assert_eq!(match_keybinding(ctrl_super, Keysym::new(keysyms::KEY_o)), KeyAction::ToggleControlCenter);
+        assert_eq!(match_keybinding(ctrl_super, Keysym::new(keysyms::KEY_f)), KeyAction::ToggleFullscreenSpace);
+        assert_eq!(match_keybinding(ctrl_super, Keysym::new(keysyms::KEY_Tab)), KeyAction::SwitchFormerWorkspace);
+        assert_eq!(match_keybinding(ctrl_super, Keysym::new(keysyms::KEY_s)), KeyAction::LaunchCommand("airdrop".to_string()));
+
+        // Super + Alt (tiling halves, tmux, app grid, force quit, scratchpad)
+        let mut super_alt = super_mod;
+        super_alt.alt = true;
+        assert_eq!(
+            match_keybinding(super_alt, Keysym::new(keysyms::KEY_space)),
+            KeyAction::LaunchCommand("nix-spotlight --all-apps".to_string())
+        );
+        assert_eq!(match_keybinding(super_alt, Keysym::new(keysyms::KEY_Escape)), KeyAction::ShowForceQuit);
+        assert_eq!(match_keybinding(super_alt, Keysym::new(keysyms::KEY_k)), KeyAction::ShowKeybindings { tmux_only: true });
+        assert_eq!(match_keybinding(super_alt, Keysym::new(keysyms::KEY_f)), KeyAction::Tile(TiledState::Maximized));
+        assert_eq!(match_keybinding(super_alt, Keysym::new(keysyms::KEY_Left)), KeyAction::TileAction(TileAction::LeftHalf));
+        assert_eq!(match_keybinding(super_alt, Keysym::new(keysyms::KEY_Right)), KeyAction::TileAction(TileAction::RightHalf));
+        assert_eq!(match_keybinding(super_alt, Keysym::new(keysyms::KEY_Up)), KeyAction::TileAction(TileAction::TopHalf));
+        assert_eq!(match_keybinding(super_alt, Keysym::new(keysyms::KEY_Down)), KeyAction::TileAction(TileAction::BottomHalf));
+        assert_eq!(match_keybinding(super_alt, Keysym::new(keysyms::KEY_s)), KeyAction::MoveFocusedToScratchpad);
+
+        // Super + Shift + Ctrl (move to monitor, appearance toggle)
+        let mut super_shift_ctrl = super_shift;
+        super_shift_ctrl.ctrl = true;
+        assert_eq!(match_keybinding(super_shift_ctrl, Keysym::new(keysyms::KEY_space)), KeyAction::ToggleAppearanceMode);
+        assert_eq!(match_keybinding(super_shift_ctrl, Keysym::new(keysyms::KEY_Right)), KeyAction::MoveFocusedToMonitor(Direction::East));
+
+        // Super + Ctrl + Alt (DND, time OSD, notification center)
+        let mut super_ctrl_alt = ctrl_super;
+        super_ctrl_alt.alt = true;
+        assert_eq!(match_keybinding(super_ctrl_alt, Keysym::new(keysyms::KEY_comma)), KeyAction::ToggleDnd);
+        assert_eq!(match_keybinding(super_ctrl_alt, Keysym::new(keysyms::KEY_t)), KeyAction::ShowTimeOsd);
+        assert_eq!(match_keybinding(super_ctrl_alt, Keysym::new(keysyms::KEY_w)), KeyAction::ToggleNotificationCenter);
+
+        // Ctrl + Alt (VT switch, close all, monitor focus)
+        let mut ctrl_alt = ModifiersState::default();
+        ctrl_alt.ctrl = true;
+        ctrl_alt.alt = true;
+        assert_eq!(match_keybinding(ctrl_alt, Keysym::new(keysyms::KEY_F2)), KeyAction::VtSwitch(2));
+        assert_eq!(match_keybinding(ctrl_alt, Keysym::new(keysyms::KEY_Delete)), KeyAction::CloseAllWindows);
+        assert_eq!(match_keybinding(ctrl_alt, Keysym::new(keysyms::KEY_Tab)), KeyAction::FocusMonitorDelta(1));
+
+        // Alt + Tab window switcher & Alt + F4 close
+        let mut alt_only = ModifiersState::default();
+        alt_only.alt = true;
+        assert_eq!(match_keybinding(alt_only, Keysym::new(keysyms::KEY_Tab)), KeyAction::SwitcherStep(1));
+        assert_eq!(match_keybinding(alt_only, Keysym::new(keysyms::KEY_F4)), KeyAction::CloseFocused);
+    }
+
+    #[test]
+    fn all_builtin_shortcuts_map_to_actions_and_overrides_apply() {
+        for def in BUILTIN_SHORTCUTS {
+            assert!(
+                action_from_builtin_id(def.id, def.default_command).is_some(),
+                "missing KeyAction mapping for builtin id: {}",
+                def.id
+            );
+        }
+
+        let mut cfg = KeybindingsConfig::default();
+        cfg.set_bindings("lock_screen", vec!["<Super><Alt>q".to_string()]);
+        cfg.set_bindings("toggle_scratchpad", vec![]);
+        cfg.set_command("open_terminal", "alacritty".to_string());
+        cfg.add_custom(
+            "Custom Test".to_string(),
+            "notify-send hi".to_string(),
+            vec!["<Super><Alt>r".to_string()],
+        );
+        let rt = KeybindingsRuntime::from_config(cfg);
+
+        let mut super_ctrl = ModifiersState::default();
+        super_ctrl.logo = true;
+        super_ctrl.ctrl = true;
+        assert_eq!(rt.match_key(super_ctrl, Keysym::new(keysyms::KEY_l), None), KeyAction::None);
+
+        let mut super_alt = ModifiersState::default();
+        super_alt.logo = true;
+        super_alt.alt = true;
+        assert_eq!(rt.match_key(super_alt, Keysym::new(keysyms::KEY_q), None), KeyAction::LockScreen);
+        assert_eq!(
+            rt.match_key(super_alt, Keysym::new(keysyms::KEY_r), None),
+            KeyAction::LaunchCommand("notify-send hi".to_string())
+        );
+
+        let mut super_only = ModifiersState::default();
+        super_only.logo = true;
+        assert_eq!(rt.match_key(super_only, Keysym::new(keysyms::KEY_s), None), KeyAction::None);
+        assert_eq!(
+            rt.match_key(super_only, Keysym::new(keysyms::KEY_Return), None),
+            KeyAction::LaunchCommand("alacritty".to_string())
+        );
+    }
+
+    #[test]
+    fn parses_gnome_tiling_accelerators() {
+        let mut settings = TilingSettings::default();
+        settings.key_center_window = vec!["<Control><Super>c".into()];
+        let mut mods = ModifiersState::default();
+        mods.logo = true;
+        mods.ctrl = true;
+        assert_eq!(
+            match_tiling_keybinding(mods, Keysym::new(keysyms::KEY_c), &settings),
+            Some(TileAction::Center)
+        );
+        // Super + Left alone must NOT match default tiling (reserved for Omarchy FocusDirection).
+        let mut super_only = ModifiersState::default();
+        super_only.logo = true;
+        assert_eq!(
+            match_tiling_keybinding(super_only, Keysym::new(keysyms::KEY_Left), &settings),
+            None
+        );
+        // Super + Alt + Left matches default tiling LeftHalf.
+        let mut super_alt = super_only;
+        super_alt.alt = true;
+        assert_eq!(
+            match_tiling_keybinding(super_alt, Keysym::new(keysyms::KEY_Left), &settings),
+            Some(TileAction::LeftHalf)
+        );
+    }
+
+    #[test]
+    fn dock_edge_detection_tracks_dual_and_l_shaped_monitors() {
+        let dual = vec![
+            ("HDMI-A-1".to_string(), RectI32::new(0, 0, 1920, 1080)),
+            ("DP-2".to_string(), RectI32::new(1920, 0, 1920, 1080)),
+        ];
+        assert_eq!(
+            dock_edge_monitor_for_pointer(&dual, (960.0, 1075.9)),
+            None
+        );
+        assert_eq!(
+            dock_edge_monitor_for_pointer(&dual, (960.0, 1076.0)).as_deref(),
+            Some("HDMI-A-1")
+        );
+        assert_eq!(
+            dock_edge_monitor_for_pointer(&dual, (1919.0, 1079.0)).as_deref(),
+            Some("HDMI-A-1")
+        );
+        assert_eq!(
+            dock_edge_monitor_for_pointer(&dual, (1920.0, 1079.0)).as_deref(),
+            Some("DP-2")
+        );
+        assert_eq!(
+            dock_edge_monitor_for_pointer(&dual, (3839.0, 1080.0)).as_deref(),
+            Some("DP-2")
+        );
+
+        let l_shaped = vec![
+            ("LEFT".to_string(), RectI32::new(0, 0, 1080, 1920)),
+            ("RIGHT".to_string(), RectI32::new(1080, 400, 1920, 1080)),
+        ];
+        // Right monitor bottom edge is y = 1480; left monitor has no edge trigger there.
+        assert_eq!(
+            dock_edge_monitor_for_pointer(&l_shaped, (500.0, 1479.0)),
+            None
+        );
+        assert_eq!(
+            dock_edge_monitor_for_pointer(&l_shaped, (2000.0, 1476.0)).as_deref(),
+            Some("RIGHT")
+        );
+        assert_eq!(
+            dock_edge_monitor_for_pointer(&l_shaped, (2000.0, 1480.0)).as_deref(),
+            Some("RIGHT")
+        );
+        // Left monitor bottom edge is y = 1920.
+        assert_eq!(
+            dock_edge_monitor_for_pointer(&l_shaped, (500.0, 1916.0)).as_deref(),
+            Some("LEFT")
+        );
+        assert_eq!(
+            dock_edge_monitor_for_pointer(&l_shaped, (500.0, 1920.0)).as_deref(),
+            Some("LEFT")
+        );
+        assert_eq!(
+            dock_edge_monitor_for_pointer(&l_shaped, (1080.0, 1919.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn workspace_scroll_accumulator_emits_one_step_per_scroll() {
+        let mut v120 = 0.0;
+        let mut px = 0.0;
+        let mut last = None;
+        let t0 = Instant::now();
+
+        // Sub-detent high-res wheel ticks accumulate until 120.
+        assert_eq!(accumulate_workspace_scroll_step(&mut v120, &mut px, &mut last, t0, true, false, 60.0), None);
+        assert_eq!(accumulate_workspace_scroll_step(&mut v120, &mut px, &mut last, t0 + Duration::from_millis(20), true, false, 60.0), Some(1));
+        assert_eq!(v120, 0.0);
+
+        // Single notch >= 120 emits strictly 1 step (no double-step even if > 240).
+        assert_eq!(accumulate_workspace_scroll_step(&mut v120, &mut px, &mut last, t0 + Duration::from_millis(40), true, false, -240.0), Some(-1));
+        assert_eq!(v120, 0.0);
+
+        // Continuous pixel scroll accumulates to 40px and resets on finger stop or timeout.
+        assert_eq!(accumulate_workspace_scroll_step(&mut v120, &mut px, &mut last, t0 + Duration::from_millis(60), false, false, 25.0), None);
+        assert_eq!(accumulate_workspace_scroll_step(&mut v120, &mut px, &mut last, t0 + Duration::from_millis(80), false, true, 0.0), None);
+        assert_eq!(accumulate_workspace_scroll_step(&mut v120, &mut px, &mut last, t0 + Duration::from_millis(100), false, false, 25.0), None);
+        assert_eq!(accumulate_workspace_scroll_step(&mut v120, &mut px, &mut last, t0 + Duration::from_millis(120), false, false, 20.0), Some(1));
+
+        // Direction reversal resets stale accumulator.
+        assert_eq!(accumulate_workspace_scroll_step(&mut v120, &mut px, &mut last, t0 + Duration::from_millis(140), false, false, 30.0), None);
+        assert_eq!(accumulate_workspace_scroll_step(&mut v120, &mut px, &mut last, t0 + Duration::from_millis(150), false, false, -30.0), None);
+        assert_eq!(accumulate_workspace_scroll_step(&mut v120, &mut px, &mut last, t0 + Duration::from_millis(160), false, false, -15.0), Some(-1));
+
+        // Idle timeout (> 250ms) resets stale accumulator.
+        assert_eq!(accumulate_workspace_scroll_step(&mut v120, &mut px, &mut last, t0 + Duration::from_millis(170), false, false, 35.0), None);
+        assert_eq!(accumulate_workspace_scroll_step(&mut v120, &mut px, &mut last, t0 + Duration::from_millis(500), false, false, 15.0), None);
+    }
+}

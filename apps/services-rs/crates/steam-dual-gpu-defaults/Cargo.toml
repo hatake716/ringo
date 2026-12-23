@@ -1,0 +1,13 @@
+[package]
+name = "steam-dual-gpu-defaults"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "steam-dual-gpu-defaults"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"

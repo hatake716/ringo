@@ -1,0 +1,14 @@
+# Nix build result symlinks
+result
+result-*
+
+# Rust build artifacts
+target/
+
+# Backups and editor temporary files
+*.backup
+*.~[0-9]*~
+
+# Python bytecode
+__pycache__/
+*.py[cod]

@@ -1,0 +1,487 @@
+diff --git a/daemon/gamemode-config.c b/daemon/gamemode-config.c
+index a63459c..baf85dc 100644
+--- a/daemon/gamemode-config.c
++++ b/daemon/gamemode-config.c
+@@ -45,6 +45,7 @@ POSSIBILITY OF SUCH DAMAGE.
+ #include <math.h>
+ #include <pthread.h>
+ #include <pwd.h>
++#include <linux/ioprio.h>
+ #include <sys/inotify.h>
+ #include <sys/stat.h>
+ 
+@@ -759,33 +760,20 @@ long config_get_renice_value(GameModeConfig *self)
+ long config_get_ioprio_value(GameModeConfig *self)
+ {
+ 	long value = 0;
+-	char ioprio_value[CONFIG_VALUE_MAX] = { 0 };
+-	memcpy_locked_config(self, ioprio_value, &self->values.ioprio, sizeof(self->values.ioprio));
+-
+-	/* account for special string values */
+-	if (0 == strncmp(ioprio_value, "off", sizeof(self->values.ioprio)))
+-		value = IOPRIO_DONT_SET;
+-	else if (0 == strncmp(ioprio_value, "default", sizeof(self->values.ioprio)))
+-		value = IOPRIO_RESET_DEFAULT;
+-	else
+-		value = atoi(ioprio_value);
+-
+-	/* Validate values */
+-	if (IOPRIO_RESET_DEFAULT == value) {
+-		LOG_ONCE(MSG, "IO priority will be reset to default behavior (based on CPU priority).\n");
+-		value = 0;
+-	} else {
+-		/* maybe clamp the value */
+-		long invalid_ioprio = value;
+-		value = CLAMP(0, 7, value);
+-		if (value != invalid_ioprio)
+-			LOG_ONCE(ERROR,
+-			         "IO priority value %ld invalid, clamping to %ld\n",
+-			         invalid_ioprio,
+-			         value);
+-	}
+-
+-	return value;
++	char configured_priority[CONFIG_VALUE_MAX] = { 0 };
++	memcpy_locked_config(self, configured_priority, &self->values.ioprio, sizeof(self->values.ioprio));
++
++	/* "reset" is documented in gamemode.ini; "default" is its older spelling. */
++	if (!strcmp(configured_priority, "off"))
++		return IOPRIO_DONT_SET;
++	if (!strcmp(configured_priority, "reset") || !strcmp(configured_priority, "default"))
++		return IOPRIO_DEFAULT;
++
++	value = atoi(configured_priority);
++	long level = CLAMP(0, 7, value);
++	if (value != level)
++		LOG_ONCE(ERROR, "IO priority value %ld invalid, clamping to %ld\n", value, level);
++	return IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, level);
+ }
+ 
+ /*
+diff --git a/daemon/gamemode-config.h b/daemon/gamemode-config.h
+index cd5aaa3..a72ed1c 100644
+--- a/daemon/gamemode-config.h
++++ b/daemon/gamemode-config.h
+@@ -42,9 +42,8 @@ POSSIBILITY OF SUCH DAMAGE.
+ /*
+  * Special ioprio values
+  */
+-#define IOPRIO_RESET_DEFAULT -1
+ #define IOPRIO_DONT_SET -2
+-#define IOPRIO_DEFAULT 4
++#define IOPRIO_DEFAULT 0
+ 
+ /*
+  * Opaque config context type
+diff --git a/daemon/gamemode-context.c b/daemon/gamemode-context.c
+index 3b9e281..e9cfb69 100644
+--- a/daemon/gamemode-context.c
++++ b/daemon/gamemode-context.c
+@@ -60,6 +60,7 @@ struct GameModeClient {
+ 	_Atomic int refcount;        /**<Allow outside usage */
+ 	pid_t pid;                   /**< Process ID */
+ 	pid_t requester;             /**< Process ID that requested it */
++	GameModeIOPriority *ioprio;  /**<Thread priorities changed by GameMode */
+ 	struct GameModeClient *next; /**<Next client in the list */
+ 	char executable[PATH_MAX];   /**<Process executable */
+ 	time_t timestamp;            /**<When was the client registered */
+@@ -588,13 +589,14 @@ GameModeClient *game_mode_context_lookup_client(GameModeContext *self, pid_t cli
+ 	return found;
+ }
+ 
+-static int game_mode_apply_client_optimisations(GameModeContext *self, pid_t client)
++static int game_mode_apply_client_optimisations(GameModeContext *self, GameModeClient *cl)
+ {
++	const pid_t client = cl->pid;
+ 	/* Store current renice and apply */
+ 	game_mode_apply_renice(self, client, 0 /* expect zero value to start with */);
+ 
+ 	/* Store current ioprio value and apply  */
+-	game_mode_apply_ioprio(self, client, IOPRIO_DEFAULT);
++	cl->ioprio = game_mode_apply_ioprio(client, (int)config_get_ioprio_value(self->config));
+ 
+ 	/* Apply scheduler policies */
+ 	game_mode_apply_scheduling(self, client);
+@@ -690,7 +692,7 @@ int game_mode_context_register(GameModeContext *self, pid_t client, pid_t reques
+ 		game_mode_context_enter(self);
+ 	}
+ 
+-	game_mode_apply_client_optimisations(self, client);
++	game_mode_apply_client_optimisations(self, cl);
+ 
+ 	/* Unlock now we're done applying optimisations */
+ 	pthread_rwlock_unlock(&self->rwlock);
+@@ -706,10 +708,12 @@ error_cleanup:
+ 	return err;
+ }
+ 
+-static int game_mode_remove_client_optimisations(GameModeContext *self, pid_t client)
++static int game_mode_remove_client_optimisations(GameModeContext *self, GameModeClient *cl)
+ {
+-	/* Restore the ioprio value for the process, expecting it to be the config value  */
+-	game_mode_apply_ioprio(self, client, (int)config_get_ioprio_value(self->config));
++	const pid_t client = cl->pid;
++	game_mode_restore_ioprio(client, cl->ioprio);
++	game_mode_free_ioprio(cl->ioprio);
++	cl->ioprio = NULL;
+ 
+ 	/* Restore the renice value for the process, expecting it to be our config value */
+ 	game_mode_apply_renice(self, client, (int)config_get_renice_value(self->config));
+@@ -770,7 +774,7 @@ int game_mode_context_unregister(GameModeContext *self, pid_t client, pid_t requ
+ 
+ 	LOG_MSG("Removing game: %d [%s]\n", client, (*link)->executable);
+ 	GameModeClient *removed = game_mode_unlink_client(self, link);
+-	game_mode_remove_client_optimisations(self, client);
++	game_mode_remove_client_optimisations(self, removed);
+ 	game_mode_client_unref(removed);
+ 
+ 	/* Unlock now we're done applying optimisations */
+@@ -887,6 +891,7 @@ void game_mode_client_unref(GameModeClient *client)
+ 	if (client->next) {
+ 		game_mode_client_unref(client->next);
+ 	}
++	game_mode_free_ioprio(client->ioprio);
+ 	free(client);
+ }
+ 
+@@ -955,7 +960,7 @@ static void game_mode_reload_config_internal(GameModeContext *self)
+ 	/* Remove current optimisations when we're already active */
+ 	if (game_mode_context_num_clients(self)) {
+ 		for (GameModeClient *cl = self->client; cl; cl = cl->next)
+-			game_mode_remove_client_optimisations(self, cl->pid);
++			game_mode_remove_client_optimisations(self, cl);
+ 
+ 		game_mode_context_leave(self);
+ 	}
+@@ -970,7 +975,7 @@ static void game_mode_reload_config_internal(GameModeContext *self)
+ 		game_mode_context_enter(self);
+ 
+ 		for (GameModeClient *cl = self->client; cl; cl = cl->next)
+-			game_mode_apply_client_optimisations(self, cl->pid);
++			game_mode_apply_client_optimisations(self, cl);
+ 	}
+ 
+ 	pthread_rwlock_unlock(&self->rwlock);
+diff --git a/daemon/gamemode-ioprio.c b/daemon/gamemode-ioprio.c
+index ec6c893..1b107e9 100644
+--- a/daemon/gamemode-ioprio.c
++++ b/daemon/gamemode-ioprio.c
+@@ -32,159 +32,176 @@ POSSIBILITY OF SUCH DAMAGE.
+ #define _GNU_SOURCE
+ 
+ #include "gamemode.h"
+-#include "common-helpers.h"
+ #include "common-logging.h"
+ #include "gamemode-config.h"
+ 
+ #include <dirent.h>
++#include <linux/ioprio.h>
++#include <sys/stat.h>
+ #include <sys/syscall.h>
++#include <unistd.h>
+ 
+-/**
+- * Define the syscall interface in Linux because it is missing from glibc
+- */
+-
+-#ifndef IOPRIO_BITS
+-#define IOPRIO_BITS (16)
+-#endif
+-
+-#ifndef IOPRIO_CLASS_SHIFT
+-#define IOPRIO_CLASS_SHIFT (13)
+-#endif
+-
+-#ifndef IOPRIO_PRIO_MASK
+-#define IOPRIO_PRIO_MASK ((1UL << IOPRIO_CLASS_SHIFT) - 1)
+-#endif
+-
+-#ifndef IOPRIO_PRIO_CLASS
+-#define IOPRIO_PRIO_CLASS(mask) ((mask) >> IOPRIO_CLASS_SHIFT)
+-#endif
+-
+-#ifndef IOPRIO_PRIO_DATA
+-#define IOPRIO_PRIO_DATA(mask) ((mask)&IOPRIO_PRIO_MASK)
+-#endif
+-
+-#ifndef IOPRIO_PRIO_VALUE
+-#define IOPRIO_PRIO_VALUE(class, data) (((class) << IOPRIO_CLASS_SHIFT) | data)
+-#endif
+-
+-enum {
+-	IOPRIO_CLASS_NONE,
+-	IOPRIO_CLASS_RT,
+-	IOPRIO_CLASS_BE,
+-	IOPRIO_CLASS_IDLE,
++/* d_ino identifies a proc task entry if the numeric TID is reused. */
++struct SavedTask {
++	pid_t tid;
++	ino_t inode;
++	int original;
+ };
+ 
+-enum {
+-	IOPRIO_WHO_PROCESS = 1,
+-	IOPRIO_WHO_PGRP,
+-	IOPRIO_WHO_USER,
++struct GameModeIOPriority {
++	ino_t task_dir_inode;
++	int target;
++	bool inherited_default;
++	size_t count;
++	size_t capacity;
++	struct SavedTask *tasks;
+ };
+ 
+-static inline int ioprio_set(int which, int who, int ioprio)
++int game_mode_get_ioprio(pid_t tid)
+ {
+-	return (int)syscall(SYS_ioprio_set, which, who, ioprio);
++	const int raw = (int)syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, tid);
++	if (raw < 0) {
++		if (errno != ESRCH)
++			LOG_ERROR("Reading I/O priority for thread %d: %s\n", tid, strerror(errno));
++		return IOPRIO_DONT_SET;
++	}
++	/* The kernel derives class NONE from CPU priority. Restore it with NONE/0. */
++	return IOPRIO_PRIO_CLASS(raw) == IOPRIO_CLASS_NONE ? IOPRIO_DEFAULT : raw;
+ }
+ 
+-static inline int ioprio_get(int which, int who)
++static bool set_ioprio(pid_t tid, int target)
+ {
+-	return (int)syscall(SYS_ioprio_get, which, who);
++	if (syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, tid, target) == 0)
++		return true;
++	if (errno != ESRCH)
++		LOG_ERROR("Setting I/O priority for thread %d: %s\n", tid, strerror(errno));
++	return false;
+ }
+ 
+-/**
+- * Get the i/o priorities
+- */
+-int game_mode_get_ioprio(const pid_t client)
++static DIR *open_tasks(pid_t client)
+ {
+-	int ret = ioprio_get(IOPRIO_WHO_PROCESS, client);
+-	if (ret == -1) {
+-		LOG_ERROR("Failed to get ioprio value for [%d] with error %s\n", client, strerror(errno));
+-		ret = IOPRIO_DONT_SET;
+-	}
+-	/* We support only IOPRIO_CLASS_BE as IOPRIO_CLASS_RT required CAP_SYS_ADMIN */
+-	return IOPRIO_PRIO_DATA(ret);
++	char path[64];
++	snprintf(path, sizeof(path), "/proc/%d/task", client);
++	DIR *dir = opendir(path);
++	if (!dir && errno != ENOENT && errno != ESRCH)
++		LOG_ERROR("Opening %s for I/O priority: %s\n", path, strerror(errno));
++	return dir;
+ }
+ 
+-/**
+- * Apply io priorities
+- *
+- * This tries to change the io priority of the client to a value specified
+- * and can possibly reduce lags or latency when a game has to load assets
+- * on demand.
+- */
+-void game_mode_apply_ioprio(const GameModeContext *self, const pid_t client, int expected)
++static int compare_tid(const void *left, const void *right)
+ {
+-	if (expected == IOPRIO_DONT_SET)
+-		/* Silently bail if fed a don't set (invalid) */
+-		return;
+-
+-	GameModeConfig *config = game_mode_config_from_context(self);
+-
+-	/* read configuration "ioprio" (0..7) */
+-	int ioprio = (int)config_get_ioprio_value(config);
+-
+-	/* Special value to simply not set the value */
+-	if (ioprio == IOPRIO_DONT_SET)
+-		return;
+-
+-	LOG_MSG("Setting ioprio value...\n");
++	const struct SavedTask *a = left, *b = right;
++	return (a->tid > b->tid) - (a->tid < b->tid);
++}
+ 
+-	/* If fed the default, we'll try and reset the value back */
+-	if (expected != IOPRIO_DEFAULT) {
+-		expected = (int)ioprio;
+-		ioprio = IOPRIO_DEFAULT;
++GameModeIOPriority *game_mode_apply_ioprio(pid_t client, int target)
++{
++	if (target == IOPRIO_DONT_SET)
++		return NULL;
++	DIR *dir = open_tasks(client);
++	if (!dir)
++		return NULL;
++
++	GameModeIOPriority *state = calloc(1, sizeof(*state));
++	if (!state) {
++		LOG_ERROR("Allocating I/O priority state: %s\n", strerror(errno));
++		closedir(dir);
++		return NULL;
+ 	}
+-
+-	/* Open the tasks dir for the client */
+-	char tasks[128];
+-	snprintf(tasks, sizeof(tasks), "/proc/%d/task", client);
+-	DIR *client_task_dir = opendir(tasks);
+-	if (client_task_dir == NULL) {
+-		LOG_ERROR("Could not inspect tasks for client [%d]! Skipping ioprio optimisation.\n",
+-		          client);
+-		return;
++	struct stat info;
++	if (fstat(dirfd(dir), &info) != 0) {
++		LOG_ERROR("Identifying task directory of %d: %s\n", client, strerror(errno));
++		closedir(dir);
++		free(state);
++		return NULL;
+ 	}
+-
+-	/* Iterate for all tasks of client process */
+-	struct dirent *tid_entry;
+-	while ((tid_entry = readdir(client_task_dir)) != NULL) {
+-		/* Skip . and .. */
+-		if (tid_entry->d_name[0] == '.')
++	state->task_dir_inode = info.st_ino;
++	state->target = target;
++	/* New threads normally inherit the boost. In mixed-priority groups the
++	 * original priority of new threads cannot be inferred at unregister. */
++	state->inherited_default = true;
++	for (;;) {
++		errno = 0;
++		struct dirent *entry = readdir(dir);
++		if (!entry) {
++			if (errno) {
++				state->inherited_default = false;
++				if (errno != ENOENT && errno != ESRCH)
++					LOG_ERROR("Reading tasks for %d: %s\n", client, strerror(errno));
++			}
++			break;
++		}
++		if (entry->d_name[0] == '.')
++			continue;
++		pid_t tid = atoi(entry->d_name);
++		int original = game_mode_get_ioprio(tid);
++		if (original != IOPRIO_DEFAULT)
++			state->inherited_default = false;
++		if (original == target ||
++		    (original != IOPRIO_DEFAULT && original != IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 4)))
+ 			continue;
+ 
+-		/* task name is the name of the file */
+-		int tid = atoi(tid_entry->d_name);
+-
+-		int current = game_mode_get_ioprio(tid);
+-		if (current == IOPRIO_DONT_SET) {
+-			/* Couldn't get the ioprio value
+-			 * This could simply mean that the thread exited before fetching the ioprio
+-			 * So we should continue
+-			 */
+-		} else if (current != expected) {
+-			/* Don't try and adjust the ioprio value if the value we got doesn't match default */
+-			LOG_ERROR("Skipping ioprio on client [%d,%d]: ioprio was (%d) but we expected (%d)\n",
+-			          client,
+-			          tid,
+-			          current,
+-			          expected);
+-		} else {
+-			/*
+-			 * For now we only support IOPRIO_CLASS_BE
+-			 * IOPRIO_CLASS_RT requires CAP_SYS_ADMIN but should be possible with a polkit process
+-			 */
+-			int p = ioprio;
+-			ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, ioprio);
+-			if (ioprio_set(IOPRIO_WHO_PROCESS, tid, ioprio) != 0) {
+-				/* This could simply mean the thread is gone now, as above */
+-				LOG_ERROR(
+-				    "Setting client [%d,%d] IO priority to (%d) failed with error %d, ignoring.\n",
+-				    client,
+-				    tid,
+-				    p,
+-				    errno);
++		if (state->count == state->capacity) {
++			size_t capacity = state->capacity ? state->capacity * 2 : 8;
++			struct SavedTask *tasks = reallocarray(state->tasks, capacity, sizeof(*tasks));
++			if (!tasks) {
++				LOG_ERROR("Saving I/O priority: %s\n", strerror(errno));
++				state->inherited_default = false;
++				break;
+ 			}
++			state->tasks = tasks;
++			state->capacity = capacity;
+ 		}
++		if (set_ioprio(tid, target)) {
++			state->tasks[state->count++] = (struct SavedTask){tid, entry->d_ino, original};
++		} else {
++			state->inherited_default = false;
++		}
++	}
++	closedir(dir);
++	if (!state->count) {
++		game_mode_free_ioprio(state);
++		return NULL;
+ 	}
++	qsort(state->tasks, state->count, sizeof(*state->tasks), compare_tid);
++	return state;
++}
+ 
+-	closedir(client_task_dir);
++void game_mode_restore_ioprio(pid_t client, GameModeIOPriority *state)
++{
++	if (!state)
++		return;
++	DIR *dir = open_tasks(client);
++	if (!dir)
++		return;
++	/* The numeric client PID might now refer to another process. */
++	struct stat info;
++	if (fstat(dirfd(dir), &info) || info.st_ino != state->task_dir_inode) {
++		closedir(dir);
++		return;
++	}
++	struct dirent *entry;
++	while ((entry = readdir(dir))) {
++		if (entry->d_name[0] == '.')
++			continue;
++		struct SavedTask key = {.tid = atoi(entry->d_name)};
++		struct SavedTask *saved = bsearch(&key, state->tasks, state->count,
++		                                  sizeof(*state->tasks), compare_tid);
++		int original = IOPRIO_DEFAULT;
++		if (saved && saved->inode == entry->d_ino)
++			original = saved->original;
++		else if (!state->inherited_default)
++			continue;
++		if (game_mode_get_ioprio(key.tid) == state->target)
++			set_ioprio(key.tid, original);
++	}
++	closedir(dir);
++}
++
++void game_mode_free_ioprio(GameModeIOPriority *state)
++{
++	if (state) {
++		free(state->tasks);
++		free(state);
++	}
+ }
+diff --git a/daemon/gamemode.h b/daemon/gamemode.h
+index befcea5..a6ca201 100644
+--- a/daemon/gamemode.h
++++ b/daemon/gamemode.h
+@@ -173,7 +173,10 @@ int game_mode_reload_config(GameModeContext *context);
+  * IO priorities.
+  */
+ int game_mode_get_ioprio(const pid_t client);
+-void game_mode_apply_ioprio(const GameModeContext *self, const pid_t client, int expected);
++typedef struct GameModeIOPriority GameModeIOPriority;
++GameModeIOPriority *game_mode_apply_ioprio(pid_t client, int target);
++void game_mode_restore_ioprio(pid_t client, GameModeIOPriority *state);
++void game_mode_free_ioprio(GameModeIOPriority *state);
+ 
+ /** gamemode-sched.c
+  * Provides internal API functions specific to adjusting process

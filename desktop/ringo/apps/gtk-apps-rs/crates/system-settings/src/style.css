@@ -1,0 +1,1125 @@
+/* システム設定 (org.nixos.SystemSettings) — macOS Tahoe / Liquid Glass 外観
+ *
+ * このシートは STYLE_PROVIDER_PRIORITY_USER + 1 (801) で登録し、
+ * すべての規則を window.macos-system-settings の下に閉じ込める。
+ * 動的ガラス濃度 (glass-tint × Matugen --window-bg-color) は chrome.rs が
+ * 優先度 USER + 2 (802) で .settings-shell / .settings-sidebar に重ねる。
+ */
+
+/* ==================================================================
+ * トークン (Light 既定 / Dark 上書き)
+ * ================================================================== */
+
+window.macos-system-settings {
+  --ss-fg: @liquid_settings_fg;
+  --ss-dim: @liquid_settings_dim;
+  --ss-tertiary: rgba(0, 0, 0, 0.36);
+
+  --ss-shell-bg: rgba(245, 245, 247, 0.96);
+  --ss-shell-rim: rgba(255, 255, 255, 0.80);
+  --ss-shell-border: rgba(0, 0, 0, 0.12);
+
+  --ss-sidebar-bg: rgba(239, 239, 244, 0.88);
+  --ss-sidebar-sheen-top: rgba(0, 0, 0, 0.015);
+  --ss-sidebar-sheen-bottom: rgba(0, 0, 0, 0.032);
+  --ss-sidebar-edge: rgba(0, 0, 0, 0.08);
+  --ss-sidebar-highlight: rgba(255, 255, 255, 0.75);
+  --ss-sidebar-shadow: rgba(0, 0, 0, 0.08);
+
+  --ss-card-bg: color-mix(in srgb, var(--view-bg-color, #ffffff) 92%, transparent);
+  --ss-card-edge: rgba(0, 0, 0, 0.075);
+  --ss-card-highlight: rgba(255, 255, 255, 0.85);
+  --ss-card-shadow: rgba(0, 0, 0, 0.04);
+  --ss-sep: rgba(0, 0, 0, 0.08);
+
+  --ss-hover: rgba(0, 0, 0, 0.05);
+  --ss-active: rgba(0, 0, 0, 0.09);
+  --ss-sel-backdrop: #dcdcdc;
+
+  --ss-capsule-bg: rgba(255, 255, 255, 0.76);
+  --ss-capsule-edge: rgba(0, 0, 0, 0.09);
+  --ss-capsule-highlight: rgba(255, 255, 255, 0.88);
+  --ss-capsule-shadow: rgba(0, 0, 0, 0.08);
+
+  --ss-field-bg: rgba(0, 0, 0, 0.055);
+  --ss-field-edge: rgba(0, 0, 0, 0.09);
+  --ss-field-inset: rgba(0, 0, 0, 0.06);
+
+  --ss-switch-off: rgba(120, 120, 128, 0.22);
+  --ss-switch-edge: rgba(0, 0, 0, 0.06);
+  --ss-scrollbar: rgba(0, 0, 0, 0.24);
+  --ss-scrollbar-hover: rgba(0, 0, 0, 0.40);
+  --ss-traffic-backdrop: #cdcdcd;
+  --ss-traffic-backdrop-edge: rgba(0, 0, 0, 0.14);
+
+  font-size: 13px;
+  color: var(--ss-fg);
+}
+
+@media (prefers-color-scheme: dark) {
+  window.macos-system-settings {
+    --ss-fg: @liquid_settings_fg;
+    --ss-dim: @liquid_settings_dim;
+    --ss-tertiary: rgba(255, 255, 255, 0.36);
+
+    --ss-shell-bg: rgba(30, 32, 37, 0.95);
+    --ss-shell-rim: rgba(255, 255, 255, 0.12);
+    --ss-shell-border: rgba(0, 0, 0, 0.48);
+
+    --ss-sidebar-bg: rgba(44, 46, 54, 0.88);
+    --ss-sidebar-sheen-top: rgba(255, 255, 255, 0.08);
+    --ss-sidebar-sheen-bottom: rgba(255, 255, 255, 0.04);
+    --ss-sidebar-edge: rgba(255, 255, 255, 0.11);
+    --ss-sidebar-highlight: rgba(255, 255, 255, 0.10);
+    --ss-sidebar-shadow: rgba(0, 0, 0, 0.34);
+
+    --ss-card-bg: rgba(255, 255, 255, 0.055);
+    --ss-card-edge: rgba(255, 255, 255, 0.085);
+    --ss-card-highlight: rgba(255, 255, 255, 0.04);
+    --ss-card-shadow: rgba(0, 0, 0, 0.18);
+    --ss-sep: rgba(255, 255, 255, 0.08);
+
+    --ss-hover: rgba(255, 255, 255, 0.065);
+    --ss-active: rgba(255, 255, 255, 0.11);
+    --ss-sel-backdrop: rgba(255, 255, 255, 0.14);
+
+    --ss-capsule-bg: rgba(255, 255, 255, 0.075);
+    --ss-capsule-edge: rgba(255, 255, 255, 0.11);
+    --ss-capsule-highlight: rgba(255, 255, 255, 0.09);
+    --ss-capsule-shadow: rgba(0, 0, 0, 0.24);
+
+    --ss-field-bg: rgba(255, 255, 255, 0.07);
+    --ss-field-edge: rgba(255, 255, 255, 0.10);
+    --ss-field-inset: rgba(0, 0, 0, 0.24);
+
+    --ss-switch-off: rgba(255, 255, 255, 0.16);
+    --ss-switch-edge: rgba(255, 255, 255, 0.08);
+    --ss-scrollbar: rgba(255, 255, 255, 0.24);
+    --ss-scrollbar-hover: rgba(255, 255, 255, 0.40);
+    --ss-traffic-backdrop: rgba(255, 255, 255, 0.22);
+    --ss-traffic-backdrop-edge: rgba(0, 0, 0, 0.24);
+  }
+}
+
+/* ==================================================================
+ * ウィンドウ骨格 & 透明リセット
+ * ================================================================== */
+
+window.macos-system-settings,
+window.macos-system-settings:backdrop,
+window.macos-system-settings > dialog-host,
+window.macos-system-settings dialog-host,
+window.macos-system-settings windowhandle,
+window.macos-system-settings contents,
+window.macos-system-settings scrolledwindow,
+window.macos-system-settings viewport,
+window.macos-system-settings preferencespage,
+window.macos-system-settings stack,
+window.macos-system-settings listview,
+window.macos-system-settings list {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+
+window.macos-system-settings .settings-shell {
+  background-color: var(--ss-shell-bg);
+  background-image: none;
+  border-radius: 20px;
+  box-shadow:
+    inset 0 0 0 1px var(--ss-shell-border),
+    inset 0 1px var(--ss-shell-rim);
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings.maximized .settings-shell,
+window.macos-system-settings.fullscreen .settings-shell {
+  border-radius: 0;
+  box-shadow: none;
+}
+
+window.macos-system-settings .settings-content-pane {
+  background-color: transparent;
+  background-image: none;
+}
+
+/* スクロールバー (macOS 細身ピル) */
+window.macos-system-settings scrollbar,
+window.macos-system-settings scrollbar trough {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+window.macos-system-settings scrollbar > range > trough > slider {
+  min-width: 6px;
+  min-height: 6px;
+  margin: 2px;
+  border-radius: 999px;
+  background-color: var(--ss-scrollbar);
+  border: none;
+  box-shadow: none;
+}
+
+window.macos-system-settings scrollbar > range > trough > slider:hover,
+window.macos-system-settings scrollbar > range > trough > slider:active {
+  background-color: var(--ss-scrollbar-hover);
+}
+
+window.macos-system-settings scrolledwindow > undershoot.top,
+window.macos-system-settings scrolledwindow > undershoot.bottom {
+  background: none;
+  box-shadow: none;
+}
+
+/* ==================================================================
+ * フローティング Liquid Glass サイドバー
+ * ================================================================== */
+
+window.macos-system-settings .settings-sidebar-shell {
+  padding: 8px 0 8px 8px;
+  background-color: transparent;
+  background-image: none;
+}
+
+window.macos-system-settings .settings-sidebar {
+  border-radius: 14px;
+  background-color: var(--ss-sidebar-bg);
+  background-image: linear-gradient(
+    to bottom,
+    var(--ss-sidebar-sheen-top),
+    var(--ss-sidebar-sheen-bottom)
+  );
+  border: 1px solid var(--ss-sidebar-edge);
+  box-shadow:
+    inset 0 1px var(--ss-sidebar-highlight),
+    0 4px 16px var(--ss-sidebar-shadow);
+}
+
+window.macos-system-settings .settings-sidebar-header {
+  min-height: 44px;
+  padding: 0 13px;
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+/* 信号機ボタン (13px Liquid Glass 球面) */
+window.macos-system-settings .settings-traffic-lights {
+  padding: 0;
+  margin: 0;
+}
+
+window.macos-system-settings button.settings-traffic-light {
+  min-width: 13px;
+  min-height: 13px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  border-radius: 999px;
+  background-color: transparent;
+  box-shadow: none;
+  outline: none;
+  transition: filter 120ms ease, opacity 120ms ease;
+}
+
+window.macos-system-settings button.settings-traffic-light.close {
+  background-image:
+    radial-gradient(circle at 50% 30%, rgba(255, 255, 255, 0.42) 0, rgba(255, 255, 255, 0) 3.4px),
+    radial-gradient(circle at 50% 42%, #ff6a62 0, #ff5f57 4.2px, #f0504a 5.9px, #d94741 6.3px, transparent 6.8px);
+}
+
+window.macos-system-settings button.settings-traffic-light.minimize {
+  background-image:
+    radial-gradient(circle at 50% 30%, rgba(255, 255, 255, 0.42) 0, rgba(255, 255, 255, 0) 3.4px),
+    radial-gradient(circle at 50% 42%, #ffc53f 0, #febc2e 4.2px, #f2ad22 5.9px, #d89b24 6.3px, transparent 6.8px);
+}
+
+window.macos-system-settings button.settings-traffic-light.maximize {
+  background-image:
+    radial-gradient(circle at 50% 30%, rgba(255, 255, 255, 0.42) 0, rgba(255, 255, 255, 0) 3.4px),
+    radial-gradient(circle at 50% 42%, #34d34c 0, #28c840 4.2px, #22b537 5.9px, #1fa733 6.3px, transparent 6.8px);
+}
+
+window.macos-system-settings button.settings-traffic-light:hover {
+  filter: brightness(1.06);
+}
+
+window.macos-system-settings button.settings-traffic-light:active {
+  filter: brightness(0.88);
+}
+
+window.macos-system-settings:backdrop button.settings-traffic-light {
+  background-image: radial-gradient(
+    circle at center,
+    var(--ss-traffic-backdrop) 0,
+    var(--ss-traffic-backdrop) 5.8px,
+    var(--ss-traffic-backdrop-edge) 6.3px,
+    transparent 6.8px
+  );
+  background-color: transparent;
+  box-shadow: none;
+}
+
+/* 検索バー (ピル型) */
+window.macos-system-settings entry.settings-search,
+window.macos-system-settings searchentry.settings-search {
+  margin: 2px 8px 8px;
+  min-width: 0;
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: 10px;
+  background-color: var(--ss-field-bg);
+  background-image: none;
+  border: 1px solid var(--ss-field-edge);
+  box-shadow: inset 0 1px 1px var(--ss-field-inset);
+  color: var(--ss-fg);
+  font-size: 12.5px;
+  outline: none;
+}
+
+window.macos-system-settings searchentry.settings-search > text {
+  min-width: 0;
+  background-color: transparent;
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings searchentry.settings-search > image {
+  color: var(--ss-dim);
+  -gtk-icon-size: 13px;
+}
+
+window.macos-system-settings searchentry.settings-search:focus-within {
+  border-color: alpha(var(--accent-bg-color, @liquid_accent), 0.78);
+  box-shadow:
+    inset 0 1px 1px var(--ss-field-inset),
+    0 0 0 2px alpha(var(--accent-bg-color, @liquid_accent), 0.24);
+}
+
+/* ユーザープロフィールカード */
+window.macos-system-settings button.settings-profile-card {
+  margin: 2px 6px 6px;
+  padding: 6px 6px;
+  min-height: 0;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: var(--ss-fg);
+  transition: background-color 120ms ease;
+}
+
+window.macos-system-settings button.settings-profile-card:hover {
+  background-color: var(--ss-hover);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+window.macos-system-settings button.settings-profile-card:active {
+  background-color: var(--ss-active);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+window.macos-system-settings .settings-profile-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings .settings-profile-sub {
+  font-size: 11px;
+  color: var(--ss-dim);
+  opacity: 1;
+}
+
+window.macos-system-settings popover.profile-avatar-popover > contents {
+  padding: 5px;
+  border-radius: 10px;
+}
+
+window.macos-system-settings .profile-avatar-context-menu {
+  padding: 0;
+  min-width: 176px;
+}
+
+window.macos-system-settings .profile-avatar-context-menu button {
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: none;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: var(--ss-fg);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+window.macos-system-settings .profile-avatar-context-menu button:hover {
+  background-color: var(--ss-hover);
+  border: none;
+  box-shadow: none;
+}
+
+window.macos-system-settings .profile-avatar-context-menu button:active {
+  background-color: var(--ss-active);
+  border: none;
+  box-shadow: none;
+}
+
+window.macos-system-settings .profile-avatar-context-menu button.profile-avatar-reset-btn {
+  color: var(--error-color, #e01b24);
+}
+
+/* サイドバー一覧 & グループ区切り線 */
+window.macos-system-settings list.settings-sidebar-list {
+  padding: 2px 0 10px;
+  margin: 0;
+  border: none;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+
+window.macos-system-settings separator.settings-sidebar-sep {
+  min-height: 1px;
+  margin: 6px 12px;
+  background-color: var(--ss-sep);
+  border: none;
+}
+
+window.macos-system-settings list.settings-sidebar-list > row.settings-sidebar-row {
+  min-height: 30px;
+  margin: 1px 6px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: var(--ss-fg);
+  outline-offset: -2px;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+window.macos-system-settings list.settings-sidebar-list > row.settings-sidebar-row:not(:selected):hover {
+  background-color: var(--ss-hover);
+}
+
+window.macos-system-settings list.settings-sidebar-list > row.settings-sidebar-row:not(:selected):active {
+  background-color: var(--ss-active);
+}
+
+window.macos-system-settings list.settings-sidebar-list > row.settings-sidebar-row:selected {
+  background-color: var(--macos-selection-bg-color, var(--accent-bg-color, @liquid_accent));
+  color: var(--macos-selection-fg-color, #ffffff);
+  box-shadow: inset 0 1px rgba(255, 255, 255, 0.16);
+}
+
+window.macos-system-settings list.settings-sidebar-list > row.settings-sidebar-row .settings-sidebar-label {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings list.settings-sidebar-list > row.settings-sidebar-row:selected .settings-sidebar-label {
+  font-weight: 550;
+  color: var(--macos-selection-fg-color, #ffffff);
+}
+
+window.macos-system-settings list.settings-sidebar-list > row.settings-sidebar-row .settings-sidebar-icon {
+  opacity: 1;
+}
+
+window.macos-system-settings:backdrop list.settings-sidebar-list > row.settings-sidebar-row:selected {
+  background-color: var(--ss-sel-backdrop);
+  color: var(--ss-fg);
+  box-shadow: none;
+}
+
+window.macos-system-settings:backdrop list.settings-sidebar-list > row.settings-sidebar-row:selected .settings-sidebar-label {
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings .settings-empty {
+  padding: 18px 14px;
+  font-size: 12px;
+  color: var(--ss-dim);
+}
+
+/* ==================================================================
+ * コンテンツヘッダー & ナビゲーションカプセル
+ * ================================================================== */
+
+window.macos-system-settings .settings-content-header {
+  min-height: 52px;
+  padding: 0 22px 0 18px;
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+window.macos-system-settings .settings-nav-capsule {
+  min-height: 28px;
+  padding: 0;
+  border-radius: 14px;
+  background-color: var(--ss-capsule-bg);
+  background-image: none;
+  border: 1px solid var(--ss-capsule-edge);
+  box-shadow:
+    inset 0 1px var(--ss-capsule-highlight),
+    0 1px 2px var(--ss-capsule-shadow);
+}
+
+window.macos-system-settings button.settings-nav-btn {
+  min-width: 28px;
+  min-height: 26px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: var(--ss-fg);
+  transition: background-color 110ms ease;
+}
+
+window.macos-system-settings button.settings-nav-btn.settings-nav-left {
+  border-radius: 13px 0 0 13px;
+}
+
+window.macos-system-settings button.settings-nav-btn.settings-nav-right {
+  border-radius: 0 13px 13px 0;
+}
+
+window.macos-system-settings button.settings-nav-btn:hover:not(:disabled) {
+  background-color: var(--ss-hover);
+  border: none;
+  box-shadow: none;
+}
+
+window.macos-system-settings button.settings-nav-btn:active:not(:disabled) {
+  background-color: var(--ss-active);
+  border: none;
+  box-shadow: none;
+}
+
+window.macos-system-settings button.settings-nav-btn:disabled {
+  color: var(--ss-fg);
+  opacity: 0.34;
+}
+
+window.macos-system-settings .settings-nav-sep {
+  min-width: 1px;
+  margin: 5px 0;
+  background-color: var(--ss-sep);
+}
+
+window.macos-system-settings .settings-content-title {
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--ss-fg);
+}
+
+/* ==================================================================
+ * 設定ページ・グループカード・各コントロール
+ * ================================================================== */
+
+window.macos-system-settings preferencespage > scrolledwindow > viewport > clamp {
+  margin: 0 20px 20px;
+}
+
+window.macos-system-settings preferencespage > scrolledwindow > viewport > clamp > box {
+  margin-top: 4px;
+}
+
+window.macos-system-settings preferencesgroup {
+  margin-top: 0;
+  margin-bottom: 16px;
+}
+
+window.macos-system-settings preferencesgroup > box > box.header {
+  margin: 0 10px 6px;
+}
+
+window.macos-system-settings preferencesgroup .heading,
+window.macos-system-settings .settings-section-heading {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings preferencesgroup .description {
+  font-size: 11.5px;
+  color: var(--ss-dim);
+  opacity: 1;
+}
+
+/* グループカード (AdwPreferencesGroup & カスタムカード) */
+window.macos-system-settings preferencesgroup list.boxed-list,
+window.macos-system-settings preferencesgroup .boxed-list,
+window.macos-system-settings .settings-card {
+  background-color: var(--ss-card-bg);
+  background-image: none;
+  border: 1px solid var(--ss-card-edge);
+  border-radius: 12px;
+  box-shadow:
+    inset 0 1px var(--ss-card-highlight),
+    0 1px 2px var(--ss-card-shadow);
+}
+
+window.macos-system-settings .settings-card-sep {
+  min-height: 1px;
+  background-color: var(--ss-sep);
+  border: none;
+  margin: 0;
+}
+
+window.macos-system-settings list.boxed-list > row {
+  min-height: 40px;
+  background-color: transparent;
+  background-image: none;
+  border-color: var(--ss-sep);
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings list.boxed-list > row:first-child {
+  border-top-left-radius: 11px;
+  border-top-right-radius: 11px;
+}
+
+window.macos-system-settings list.boxed-list > row:last-child {
+  border-bottom-left-radius: 11px;
+  border-bottom-right-radius: 11px;
+}
+
+window.macos-system-settings list.boxed-list > row.activatable:hover {
+  background-color: var(--ss-hover);
+}
+
+window.macos-system-settings list.boxed-list > row.activatable:active {
+  background-color: var(--ss-active);
+}
+
+window.macos-system-settings list.boxed-list > row:not(.activatable):hover {
+  background-color: transparent;
+}
+
+window.macos-system-settings row > box.header {
+  min-height: 38px;
+  margin-left: 14px;
+  margin-right: 14px;
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+
+window.macos-system-settings row > box.header > box.title > label.title {
+  font-size: 13px;
+  font-weight: 450;
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings row > box.header > box.title > label.subtitle,
+window.macos-system-settings .caption,
+window.macos-system-settings .dimmed,
+window.macos-system-settings .dim-label {
+  font-size: 11.5px;
+  color: var(--ss-dim);
+  opacity: 1;
+}
+
+/* ExpanderRow / EntryRow をカードに調和させる */
+window.macos-system-settings row.expander list.nested {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+window.macos-system-settings row.expander list.nested > row {
+  background-color: transparent;
+  border-top: 1px solid var(--ss-sep);
+  border-color: var(--ss-sep);
+}
+
+window.macos-system-settings row.entry {
+  background-color: transparent;
+  background-image: none;
+  border-color: var(--ss-sep);
+}
+
+window.macos-system-settings row.entry > box.header {
+  min-height: 44px;
+}
+
+window.macos-system-settings .settings-chevron {
+  opacity: 0.45;
+  color: var(--ss-fg);
+}
+
+/* スイッチ (36×20px macOS ピル) */
+window.macos-system-settings switch {
+  min-width: 36px;
+  min-height: 20px;
+  padding: 2px;
+  border-radius: 999px;
+  background-color: var(--ss-switch-off);
+  background-image: none;
+  border: none;
+  box-shadow: inset 0 0 0 1px var(--ss-switch-edge);
+}
+
+window.macos-system-settings switch:checked {
+  background-color: var(--accent-bg-color, @liquid_accent);
+  background-image: none;
+  box-shadow: inset 0 1px rgba(255, 255, 255, 0.20);
+}
+
+window.macos-system-settings switch > slider {
+  min-width: 16px;
+  min-height: 16px;
+  border-radius: 999px;
+  background-color: #ffffff;
+  background-image: none;
+  border: none;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+}
+
+/* スライダー (4px 細身トラック + 16px 白ノブ) */
+window.macos-system-settings scale trough {
+  min-height: 4px;
+  border-radius: 999px;
+  background-color: var(--ss-switch-off);
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+window.macos-system-settings scale highlight {
+  min-height: 4px;
+  border-radius: 999px;
+  background-color: var(--accent-bg-color, @liquid_accent);
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+window.macos-system-settings scale slider {
+  min-width: 16px;
+  min-height: 16px;
+  margin: -6px 0;
+  border-radius: 999px;
+  background-color: #ffffff;
+  background-image: none;
+  border: 1px solid rgba(0, 0, 0, 0.14);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+}
+
+window.macos-system-settings scale slider:hover,
+window.macos-system-settings scale slider:active {
+  border-color: alpha(var(--accent-bg-color, @liquid_accent), 0.72);
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.24),
+    0 0 0 3px alpha(var(--accent-bg-color, @liquid_accent), 0.20);
+}
+
+/* スピンボタン / Range コントロール */
+window.macos-system-settings spinbutton.settings-range-spin {
+  min-height: 26px;
+  min-width: 0;
+  padding: 0 2px;
+  border-radius: 7px;
+  background-color: var(--ss-field-bg);
+  background-image: none;
+  border: 1px solid var(--ss-field-edge);
+  box-shadow: none;
+  font-feature-settings: "tnum";
+  font-size: 12px;
+}
+
+window.macos-system-settings spinbutton.settings-range-spin > text {
+  min-width: 34px;
+  min-height: 24px;
+  padding: 0 4px;
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings spinbutton.settings-range-spin > button {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0;
+  margin: 1px;
+  border-radius: 5px;
+  border: none;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: var(--ss-dim);
+}
+
+window.macos-system-settings spinbutton.settings-range-spin > button:hover {
+  background-color: var(--ss-hover);
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings spinbutton.settings-range-spin > button:active {
+  background-color: var(--ss-active);
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings .settings-range-controls {
+  margin-left: 8px;
+}
+
+window.macos-system-settings .settings-volume-pct {
+  min-width: 38px;
+  font-size: 12px;
+  color: var(--ss-dim);
+  font-feature-settings: "tnum";
+}
+
+window.macos-system-settings .settings-volume-icon {
+  color: var(--ss-dim);
+  opacity: 0.9;
+}
+
+/* ==================================================================
+ * 外観・壁紙ページ
+ * ================================================================== */
+
+window.macos-system-settings .appearance-card {
+  padding: 0;
+}
+
+window.macos-system-settings .appearance-row {
+  padding: 13px 16px;
+}
+
+window.macos-system-settings .appearance-row-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings .appearance-glass-end {
+  font-size: 11.5px;
+  color: var(--ss-dim);
+}
+
+window.macos-system-settings .appearance-glass-note {
+  font-size: 11.5px;
+  color: var(--ss-dim);
+}
+
+window.macos-system-settings .appearance-mode-item {
+  min-width: 0;
+}
+
+/* ドロップダウン (AdwComboRow) の控えめな整形 */
+window.macos-system-settings row.combo .subtitle,
+window.macos-system-settings row.combo dropdown > button {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+window.macos-system-settings button.appearance-mode-card {
+  min-height: 0;
+  padding: 3px;
+  border-radius: 10px;
+  border: 2px solid transparent;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+}
+
+window.macos-system-settings button.appearance-mode-card:hover:not(:checked) {
+  background-color: var(--ss-hover);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+window.macos-system-settings button.appearance-mode-card:checked {
+  background-color: transparent;
+  background-image: none;
+  border-color: var(--accent-bg-color, @liquid_accent);
+  box-shadow: 0 0 0 1px var(--accent-bg-color, @liquid_accent);
+}
+
+window.macos-system-settings .appearance-mode-label {
+  font-size: 11.5px;
+  font-weight: 450;
+  color: var(--ss-dim);
+}
+
+window.macos-system-settings .appearance-mode-label.active {
+  font-weight: 600;
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings button.wallpaper-add-button {
+  min-height: 26px;
+  padding: 0 12px;
+  border-radius: 7px;
+  background-color: var(--ss-capsule-bg);
+  background-image: none;
+  border: 1px solid var(--ss-capsule-edge);
+  box-shadow:
+    inset 0 1px var(--ss-capsule-highlight),
+    0 1px 2px var(--ss-capsule-shadow);
+  color: var(--ss-fg);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window.macos-system-settings button.wallpaper-add-button:hover {
+  background-color: var(--ss-hover);
+}
+
+window.macos-system-settings .wallpaper-summary-card {
+  padding: 14px;
+}
+
+window.macos-system-settings .wallpaper-current-frame {
+  border-radius: 10px;
+  border: 1px solid var(--ss-card-edge);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.16);
+  background-color: var(--ss-field-bg);
+}
+
+window.macos-system-settings .wallpaper-current-frame picture {
+  border-radius: 9px;
+}
+
+window.macos-system-settings .wallpaper-current-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings .wallpaper-current-name,
+window.macos-system-settings .wallpaper-count {
+  font-size: 11.5px;
+  color: var(--ss-dim);
+}
+
+window.macos-system-settings .wallpaper-options-title {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ss-dim);
+}
+
+window.macos-system-settings .wallpaper-grid {
+  padding: 2px 0 8px;
+  background-color: transparent;
+  background-image: none;
+}
+
+window.macos-system-settings button.wallpaper-tile {
+  min-height: 0;
+  padding: 3px;
+  border-radius: 10px;
+  border: 2.5px solid transparent;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+window.macos-system-settings button.wallpaper-tile:hover:not(.selected) {
+  background-color: var(--ss-hover);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+window.macos-system-settings button.wallpaper-tile.selected {
+  background-color: alpha(var(--accent-bg-color, @liquid_accent), 0.10);
+  background-image: none;
+  border-color: var(--accent-bg-color, @liquid_accent);
+  box-shadow: none;
+}
+
+window.macos-system-settings button.wallpaper-tile picture {
+  border-radius: 6px;
+}
+
+window.macos-system-settings .wallpaper-check {
+  min-width: 20px;
+  min-height: 20px;
+  border-radius: 999px;
+  color: var(--accent-fg-color, #ffffff);
+  background-color: var(--accent-bg-color, @liquid_accent);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+}
+
+window.macos-system-settings .wallpaper-context-menu {
+  padding: 4px;
+}
+
+window.macos-system-settings .wallpaper-context-menu button {
+  padding: 6px 14px;
+  border-radius: 6px;
+}
+
+/* キーボードショートカット */
+window.macos-system-settings button.shortcut-key-pill {
+  min-height: 26px;
+  padding: 2px 10px;
+  border-radius: 7px;
+  background-color: var(--ss-capsule-bg);
+  background-image: none;
+  border: 1px solid var(--ss-capsule-edge);
+  color: var(--ss-fg);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: 0 1px 1px var(--ss-capsule-shadow);
+}
+
+window.macos-system-settings button.shortcut-key-pill:hover {
+  background-color: var(--ss-hover);
+}
+
+window.macos-system-settings button.shortcut-key-pill.is-disabled {
+  color: var(--ss-dim);
+  font-weight: 400;
+}
+
+.shortcut-capture-box {
+  padding: 22px 16px;
+  border-radius: 12px;
+  background-color: var(--ss-field-bg);
+  border: 1px solid var(--ss-field-edge);
+}
+
+/* サブページナビゲーションバー（電源の詳細設定など） */
+window.macos-system-settings .settings-subpage-bar {
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--ss-sep);
+  background-color: transparent;
+}
+
+window.macos-system-settings button.settings-subpage-back {
+  min-height: 28px;
+  padding: 0 8px 0 4px;
+  border-radius: 7px;
+  color: var(--accent-bg-color, @liquid_accent);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+window.macos-system-settings button.settings-subpage-back:hover {
+  background-color: var(--ss-hover);
+}
+
+window.macos-system-settings .settings-subpage-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ss-fg);
+  margin-left: 6px;
+}
+
+window.macos-system-settings .power-brightness-scale {
+  min-width: 160px;
+}
+
+window.macos-system-settings progressbar.power-battery-bar trough {
+  min-width: 72px;
+  min-height: 8px;
+  border-radius: 999px;
+  background-color: var(--ss-switch-off);
+  border: none;
+  box-shadow: none;
+}
+
+window.macos-system-settings progressbar.power-battery-bar progress {
+  min-height: 8px;
+  border-radius: 999px;
+  border: none;
+  box-shadow: none;
+  background-color: #30d158;
+}
+
+window.macos-system-settings progressbar.power-battery-bar.level-high progress,
+window.macos-system-settings progressbar.power-battery-bar.is-charging progress {
+  background-color: #30d158;
+}
+
+window.macos-system-settings progressbar.power-battery-bar.level-medium progress {
+  background-color: #ff9f0a;
+}
+
+window.macos-system-settings progressbar.power-battery-bar.level-low progress {
+  background-color: #ff453a;
+}
+
+/* サウンドの詳細設定サブページ */
+window.macos-system-settings .settings-subpage-header {
+  margin: 4px 20px 8px;
+}
+
+window.macos-system-settings button.settings-subpage-back {
+  min-height: 28px;
+  padding: 0 10px 0 6px;
+  border-radius: 8px;
+  background-color: var(--ss-capsule-bg);
+  background-image: none;
+  border: 1px solid var(--ss-capsule-edge);
+  box-shadow:
+    inset 0 1px var(--ss-capsule-highlight),
+    0 1px 2px var(--ss-capsule-shadow);
+  color: var(--ss-fg);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+window.macos-system-settings button.settings-subpage-back:hover {
+  background-color: var(--ss-hover);
+}
+
+window.macos-system-settings button.settings-subpage-back:active {
+  background-color: var(--ss-active);
+}
+
+window.macos-system-settings .settings-subpage-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings button.settings-sound-icon-btn {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  color: var(--ss-dim);
+}
+
+window.macos-system-settings button.settings-sound-icon-btn:hover {
+  background-color: var(--ss-hover);
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings button.settings-sound-icon-btn:active {
+  background-color: var(--ss-active);
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings button.settings-sound-icon-btn:checked {
+  background-color: alpha(var(--accent-bg-color, @liquid_accent), 0.14);
+  color: var(--accent-bg-color, @liquid_accent);
+}

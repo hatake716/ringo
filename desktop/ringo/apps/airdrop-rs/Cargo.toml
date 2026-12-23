@@ -1,0 +1,36 @@
+[workspace]
+members = [".", "crates/nautilus-airdrop"]
+
+[package]
+name = "airdrop-rs"
+version = "1.4.1"
+edition = "2021"
+description = "AirDrop-style file and text sharing via KDE Connect and LocalSend (Rust)"
+license = "MIT"
+
+[[bin]]
+name = "airdrop-rs"
+path = "src/main.rs"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.9", features = ["v4_10"] }
+adw = { package = "libadwaita", version = "0.7", features = ["v1_7"] }
+gio = "0.20"
+glib = "0.20"
+pango = "0.20"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+rcgen = "0.13"
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+url = "2"
+mime_guess = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

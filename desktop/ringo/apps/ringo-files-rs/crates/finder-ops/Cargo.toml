@@ -1,0 +1,16 @@
+[package]
+name = "finder-ops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+finder-model = { path = "../finder-model" }
+gio.workspace = true
+glib.workspace = true
+libc.workspace = true
+percent-encoding.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

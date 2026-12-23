@@ -1,0 +1,952 @@
+{
+  "date": "2026-12-16",
+  "model": "qwen4-35b-a3b-gsq-rco-q4_k_s",
+  "model_format": "Qwen4-35B-A3B GSQ-RCO-Q4_K_S (ISTA-DASLab 4.5 bpw GGUF trunk + in-file blk.40 MTP Q4_K + shared Q8_0 PLE + BF16 mmproj on q4_lite main engine)",
+  "strata": "0.2.32",
+  "control": "0.1.82",
+  "engine": "strata 0.1.81 (q4_lite, HIP gfx1101)",
+  "host": {
+    "cpu": "AMD Ryzen 7 5700X3D (8C/16T, AVX2/FMA/F16C)",
+    "gpus": [
+      "0000:06:00.0: ASUS Radeon RX 7800 XT 16 GiB (display, PCIe 3.0 x4 upstream)",
+      "0000:0b:00.0: ASRock Radeon RX 7800 XT 16 GiB (compute, PCIe 4.0 x16)"
+    ],
+    "ram_gib": 62.7,
+    "unit_memory_high_gib": 42,
+    "unit_memory_max_gib": 44,
+    "unit_swap_max_gib": 0
+  },
+  "adopted": {
+    "route": "main q4_lite engine (q4-lite/strata 0.1.81)",
+    "run_config": "restore/strata/configs/strata-qwen4-35b-a3b-gsq-rco-q4_k_s.json",
+    "context_tokens": 524288,
+    "layer_split": "19 (CUDA0 ASUS 0-18, CUDA1 ASRock 19-39)",
+    "resident_experts": "10240 / 10240 (100%)",
+    "kv": "int8",
+    "kv_resident": 131072,
+    "ple": "Q8_0 (shared Qwen4-35B-A3B-PLE-Q8_0.gguf, --ple-io direct --ple-row-cache 16777216)",
+    "prefill": 4096,
+    "mtp": true,
+    "mtp_source": "in-file blk.40 (mtp-rt-blk40, native Q4_K)",
+    "spec": 4,
+    "spec_min_p": 0.5,
+    "pipeline_windows": 2,
+    "vision": "CPU strata-vision + mmproj-Qwen4-35B-A3B-BF16.gguf (threads=8, max_tokens=300)",
+    "win11_1gpu_fallback": "ASUS 06:00.0 (--kv-grow --vram-reserve-mib 1536 --prefill auto --spec 2)"
+  },
+  "method": {
+    "sampling": "temperature 0, seed 42, reasoning_effort none",
+    "cgroup": "systemd-run --user --scope -p MemoryAccounting=yes -p MemoryHigh=42G -p MemoryMax=44G -p MemorySwapMax=0",
+    "retrieval": "Different codes at 10%, 50%, and 90% of input (2K/10K/140K), plus reverse-order follow-up verifying prefix cache reuse and Vision image prompt."
+  },
+  "runs": [
+    {
+      "case": "s20_kv32k_spec3_cost1",
+      "gpus": [
+        "asus",
+        "asrock"
+      ],
+      "kwargs": {
+        "split": 20,
+        "kv_resident": 32768,
+        "prefill": "4096",
+        "spec": 3,
+        "spec_cost": "1"
+      },
+      "ready_s": 15.545,
+      "rss_gib": 27.922,
+      "hwm_gib": 27.922,
+      "vram_free_mib": [
+        4026,
+        3856
+      ],
+      "expert_residency": "100%",
+      "stat_runs": [
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 533,
+          "prefill_tok_s": 73.2,
+          "generated_tokens": 64,
+          "decode_ms": 729,
+          "decode_tok_s": 87.8,
+          "drafts_accepted": 28,
+          "drafts_offered": 46
+        },
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 182,
+          "prefill_tok_s": 214.3,
+          "generated_tokens": 64,
+          "decode_ms": 866,
+          "decode_tok_s": 73.9,
+          "drafts_accepted": 26,
+          "drafts_offered": 54
+        },
+        {
+          "prompt_tokens": 1654,
+          "reused_tokens": 0,
+          "read_tokens": 1654,
+          "prefill_ms": 2147,
+          "prefill_tok_s": 770.4,
+          "generated_tokens": 22,
+          "decode_ms": 140,
+          "decode_tok_s": 157.1,
+          "drafts_accepted": 14,
+          "drafts_offered": 14
+        },
+        {
+          "prompt_tokens": 6298,
+          "reused_tokens": 0,
+          "read_tokens": 6298,
+          "prefill_ms": 4453,
+          "prefill_tok_s": 1414.3,
+          "generated_tokens": 22,
+          "decode_ms": 166,
+          "decode_tok_s": 132.5,
+          "drafts_accepted": 13,
+          "drafts_offered": 16
+        }
+      ],
+      "recalled_2k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_10k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_long": null,
+      "recalled_followup": null,
+      "vision": null
+    },
+    {
+      "case": "s20_kv32k_spec3_nocost",
+      "gpus": [
+        "asus",
+        "asrock"
+      ],
+      "kwargs": {
+        "split": 20,
+        "kv_resident": 32768,
+        "prefill": "4096",
+        "spec": 3,
+        "spec_cost": null
+      },
+      "ready_s": 14.781,
+      "rss_gib": 27.905,
+      "hwm_gib": 27.905,
+      "vram_free_mib": [
+        4016,
+        3856
+      ],
+      "expert_residency": "100%",
+      "stat_runs": [
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 558,
+          "prefill_tok_s": 69.9,
+          "generated_tokens": 64,
+          "decode_ms": 959,
+          "decode_tok_s": 66.7,
+          "drafts_accepted": 28,
+          "drafts_offered": 46
+        },
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 190,
+          "prefill_tok_s": 205.3,
+          "generated_tokens": 64,
+          "decode_ms": 799,
+          "decode_tok_s": 80.1,
+          "drafts_accepted": 25,
+          "drafts_offered": 51
+        },
+        {
+          "prompt_tokens": 1654,
+          "reused_tokens": 0,
+          "read_tokens": 1654,
+          "prefill_ms": 2944,
+          "prefill_tok_s": 561.8,
+          "generated_tokens": 22,
+          "decode_ms": 140,
+          "decode_tok_s": 157.1,
+          "drafts_accepted": 14,
+          "drafts_offered": 14
+        },
+        {
+          "prompt_tokens": 6298,
+          "reused_tokens": 0,
+          "read_tokens": 6298,
+          "prefill_ms": 4377,
+          "prefill_tok_s": 1438.9,
+          "generated_tokens": 22,
+          "decode_ms": 170,
+          "decode_tok_s": 129.4,
+          "drafts_accepted": 13,
+          "drafts_offered": 16
+        }
+      ],
+      "recalled_2k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_10k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_long": null,
+      "recalled_followup": null,
+      "vision": null
+    },
+    {
+      "case": "s20_kv32k_spec4",
+      "gpus": [
+        "asus",
+        "asrock"
+      ],
+      "kwargs": {
+        "split": 20,
+        "kv_resident": 32768,
+        "prefill": "4096",
+        "spec": 4,
+        "spec_cost": null
+      },
+      "ready_s": 14.029,
+      "rss_gib": 27.942,
+      "hwm_gib": 27.942,
+      "vram_free_mib": [
+        4018,
+        3848
+      ],
+      "expert_residency": "100%",
+      "stat_runs": [
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 588,
+          "prefill_tok_s": 66.3,
+          "generated_tokens": 64,
+          "decode_ms": 785,
+          "decode_tok_s": 81.5,
+          "drafts_accepted": 31,
+          "drafts_offered": 61
+        },
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 176,
+          "prefill_tok_s": 221.6,
+          "generated_tokens": 64,
+          "decode_ms": 845,
+          "decode_tok_s": 75.7,
+          "drafts_accepted": 27,
+          "drafts_offered": 66
+        },
+        {
+          "prompt_tokens": 1654,
+          "reused_tokens": 0,
+          "read_tokens": 1654,
+          "prefill_ms": 2093,
+          "prefill_tok_s": 790.3,
+          "generated_tokens": 22,
+          "decode_ms": 139,
+          "decode_tok_s": 158.3,
+          "drafts_accepted": 15,
+          "drafts_offered": 18
+        },
+        {
+          "prompt_tokens": 6298,
+          "reused_tokens": 0,
+          "read_tokens": 6298,
+          "prefill_ms": 4400,
+          "prefill_tok_s": 1431.4,
+          "generated_tokens": 22,
+          "decode_ms": 151,
+          "decode_tok_s": 145.7,
+          "drafts_accepted": 15,
+          "drafts_offered": 18
+        }
+      ],
+      "recalled_2k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_10k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_long": null,
+      "recalled_followup": null,
+      "vision": null
+    },
+    {
+      "case": "s19_kv32k_spec3",
+      "gpus": [
+        "asus",
+        "asrock"
+      ],
+      "kwargs": {
+        "split": 19,
+        "kv_resident": 32768,
+        "prefill": "4096",
+        "spec": 3,
+        "spec_cost": null
+      },
+      "ready_s": 13.278,
+      "rss_gib": 27.915,
+      "hwm_gib": 27.915,
+      "vram_free_mib": [
+        4638,
+        3246
+      ],
+      "expert_residency": "100%",
+      "stat_runs": [
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 517,
+          "prefill_tok_s": 75.4,
+          "generated_tokens": 64,
+          "decode_ms": 688,
+          "decode_tok_s": 93.0,
+          "drafts_accepted": 31,
+          "drafts_offered": 43
+        },
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 180,
+          "prefill_tok_s": 216.7,
+          "generated_tokens": 64,
+          "decode_ms": 789,
+          "decode_tok_s": 81.1,
+          "drafts_accepted": 27,
+          "drafts_offered": 51
+        },
+        {
+          "prompt_tokens": 1654,
+          "reused_tokens": 0,
+          "read_tokens": 1654,
+          "prefill_ms": 2095,
+          "prefill_tok_s": 789.5,
+          "generated_tokens": 22,
+          "decode_ms": 141,
+          "decode_tok_s": 156.0,
+          "drafts_accepted": 14,
+          "drafts_offered": 14
+        },
+        {
+          "prompt_tokens": 6298,
+          "reused_tokens": 0,
+          "read_tokens": 6298,
+          "prefill_ms": 4501,
+          "prefill_tok_s": 1399.2,
+          "generated_tokens": 22,
+          "decode_ms": 165,
+          "decode_tok_s": 133.3,
+          "drafts_accepted": 13,
+          "drafts_offered": 16
+        }
+      ],
+      "recalled_2k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_10k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_long": null,
+      "recalled_followup": null,
+      "vision": null
+    },
+    {
+      "case": "s20_kv64k_spec3",
+      "gpus": [
+        "asus",
+        "asrock"
+      ],
+      "kwargs": {
+        "split": 20,
+        "kv_resident": 65536,
+        "prefill": "4096",
+        "spec": 3,
+        "spec_cost": null
+      },
+      "ready_s": 13.53,
+      "rss_gib": 27.866,
+      "hwm_gib": 27.866,
+      "vram_free_mib": [
+        3850,
+        3690
+      ],
+      "expert_residency": "100%",
+      "stat_runs": [
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 516,
+          "prefill_tok_s": 75.6,
+          "generated_tokens": 64,
+          "decode_ms": 714,
+          "decode_tok_s": 89.6,
+          "drafts_accepted": 28,
+          "drafts_offered": 46
+        },
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 181,
+          "prefill_tok_s": 215.5,
+          "generated_tokens": 64,
+          "decode_ms": 784,
+          "decode_tok_s": 81.6,
+          "drafts_accepted": 26,
+          "drafts_offered": 50
+        },
+        {
+          "prompt_tokens": 1654,
+          "reused_tokens": 0,
+          "read_tokens": 1654,
+          "prefill_ms": 2099,
+          "prefill_tok_s": 788.0,
+          "generated_tokens": 22,
+          "decode_ms": 140,
+          "decode_tok_s": 157.1,
+          "drafts_accepted": 14,
+          "drafts_offered": 14
+        },
+        {
+          "prompt_tokens": 6298,
+          "reused_tokens": 0,
+          "read_tokens": 6298,
+          "prefill_ms": 4377,
+          "prefill_tok_s": 1438.9,
+          "generated_tokens": 22,
+          "decode_ms": 168,
+          "decode_tok_s": 131.0,
+          "drafts_accepted": 13,
+          "drafts_offered": 16
+        }
+      ],
+      "recalled_2k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_10k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_long": null,
+      "recalled_followup": null,
+      "vision": null
+    },
+    {
+      "case": "s19_kv64k_spec4",
+      "gpus": [
+        "asus",
+        "asrock"
+      ],
+      "kwargs": {
+        "split": 19,
+        "kv_resident": 65536,
+        "prefill": "4096",
+        "spec": 4,
+        "spec_cost": null
+      },
+      "ready_s": 13.543,
+      "rss_gib": 27.944,
+      "hwm_gib": 27.944,
+      "vram_free_mib": [
+        4486,
+        3040
+      ],
+      "expert_residency": "100%",
+      "stat_runs": [
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 539,
+          "prefill_tok_s": 72.4,
+          "generated_tokens": 64,
+          "decode_ms": 657,
+          "decode_tok_s": 97.4,
+          "drafts_accepted": 34,
+          "drafts_offered": 61
+        },
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 177,
+          "prefill_tok_s": 220.3,
+          "generated_tokens": 64,
+          "decode_ms": 843,
+          "decode_tok_s": 75.9,
+          "drafts_accepted": 27,
+          "drafts_offered": 66
+        },
+        {
+          "prompt_tokens": 1654,
+          "reused_tokens": 0,
+          "read_tokens": 1654,
+          "prefill_ms": 2096,
+          "prefill_tok_s": 789.1,
+          "generated_tokens": 22,
+          "decode_ms": 139,
+          "decode_tok_s": 158.3,
+          "drafts_accepted": 15,
+          "drafts_offered": 18
+        },
+        {
+          "prompt_tokens": 6298,
+          "reused_tokens": 0,
+          "read_tokens": 6298,
+          "prefill_ms": 4414,
+          "prefill_tok_s": 1426.8,
+          "generated_tokens": 22,
+          "decode_ms": 152,
+          "decode_tok_s": 144.7,
+          "drafts_accepted": 15,
+          "drafts_offered": 18
+        }
+      ],
+      "recalled_2k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_10k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_long": null,
+      "recalled_followup": null,
+      "vision": null
+    },
+    {
+      "case": "s20_kv64k_spec4",
+      "gpus": [
+        "asus",
+        "asrock"
+      ],
+      "kwargs": {
+        "split": 20,
+        "kv_resident": 65536,
+        "prefill": "4096",
+        "spec": 4,
+        "spec_cost": null
+      },
+      "ready_s": 13.529,
+      "rss_gib": 27.872,
+      "hwm_gib": 27.872,
+      "vram_free_mib": [
+        3852,
+        3682
+      ],
+      "expert_residency": "100%",
+      "stat_runs": [
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 522,
+          "prefill_tok_s": 74.7,
+          "generated_tokens": 64,
+          "decode_ms": 766,
+          "decode_tok_s": 83.6,
+          "drafts_accepted": 31,
+          "drafts_offered": 61
+        },
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 173,
+          "prefill_tok_s": 225.4,
+          "generated_tokens": 64,
+          "decode_ms": 845,
+          "decode_tok_s": 75.7,
+          "drafts_accepted": 27,
+          "drafts_offered": 66
+        },
+        {
+          "prompt_tokens": 1654,
+          "reused_tokens": 0,
+          "read_tokens": 1654,
+          "prefill_ms": 2094,
+          "prefill_tok_s": 789.9,
+          "generated_tokens": 22,
+          "decode_ms": 139,
+          "decode_tok_s": 158.3,
+          "drafts_accepted": 15,
+          "drafts_offered": 18
+        },
+        {
+          "prompt_tokens": 6298,
+          "reused_tokens": 0,
+          "read_tokens": 6298,
+          "prefill_ms": 4503,
+          "prefill_tok_s": 1398.6,
+          "generated_tokens": 22,
+          "decode_ms": 151,
+          "decode_tok_s": 145.7,
+          "drafts_accepted": 15,
+          "drafts_offered": 18
+        }
+      ],
+      "recalled_2k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_10k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_long": null,
+      "recalled_followup": null,
+      "vision": null
+    },
+    {
+      "case": "s19_kv128k_spec4",
+      "gpus": [
+        "asus",
+        "asrock"
+      ],
+      "kwargs": {
+        "split": 19,
+        "kv_resident": 131072,
+        "prefill": "4096",
+        "spec": 4,
+        "spec_cost": null
+      },
+      "ready_s": 13.279,
+      "rss_gib": 27.897,
+      "hwm_gib": 27.897,
+      "vram_free_mib": [
+        4232,
+        2642
+      ],
+      "expert_residency": "100%",
+      "stat_runs": [
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 528,
+          "prefill_tok_s": 73.9,
+          "generated_tokens": 64,
+          "decode_ms": 659,
+          "decode_tok_s": 97.1,
+          "drafts_accepted": 34,
+          "drafts_offered": 61
+        },
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 181,
+          "prefill_tok_s": 215.5,
+          "generated_tokens": 64,
+          "decode_ms": 843,
+          "decode_tok_s": 75.9,
+          "drafts_accepted": 27,
+          "drafts_offered": 66
+        },
+        {
+          "prompt_tokens": 1654,
+          "reused_tokens": 0,
+          "read_tokens": 1654,
+          "prefill_ms": 2100,
+          "prefill_tok_s": 787.6,
+          "generated_tokens": 22,
+          "decode_ms": 140,
+          "decode_tok_s": 157.1,
+          "drafts_accepted": 15,
+          "drafts_offered": 18
+        },
+        {
+          "prompt_tokens": 6298,
+          "reused_tokens": 0,
+          "read_tokens": 6298,
+          "prefill_ms": 4432,
+          "prefill_tok_s": 1421.0,
+          "generated_tokens": 22,
+          "decode_ms": 152,
+          "decode_tok_s": 144.7,
+          "drafts_accepted": 15,
+          "drafts_offered": 18
+        }
+      ],
+      "recalled_2k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_10k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_long": null,
+      "recalled_followup": null,
+      "vision": null
+    },
+    {
+      "case": "asus_1gpu_kvgrow",
+      "gpus": [
+        "asus"
+      ],
+      "kwargs": {
+        "split": null,
+        "kv_resident": null,
+        "prefill": "auto",
+        "spec": 2,
+        "kv_grow": true,
+        "vram_reserve_mib": 1536,
+        "single_gpu_asus": true
+      },
+      "ready_s": 11.776,
+      "rss_gib": 22.614,
+      "hwm_gib": 22.614,
+      "vram_free_mib": [
+        1536
+      ],
+      "expert_residency": "4839/4839 slots",
+      "stat_runs": [
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 381,
+          "prefill_tok_s": 102.4,
+          "generated_tokens": 64,
+          "decode_ms": 1249,
+          "decode_tok_s": 51.2,
+          "drafts_accepted": 25,
+          "drafts_offered": 33
+        },
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 344,
+          "prefill_tok_s": 113.4,
+          "generated_tokens": 64,
+          "decode_ms": 1186,
+          "decode_tok_s": 54.0,
+          "drafts_accepted": 21,
+          "drafts_offered": 33
+        },
+        {
+          "prompt_tokens": 1654,
+          "reused_tokens": 0,
+          "read_tokens": 1654,
+          "prefill_ms": 2913,
+          "prefill_tok_s": 567.8,
+          "generated_tokens": 22,
+          "decode_ms": 415,
+          "decode_tok_s": 53.0,
+          "drafts_accepted": 11,
+          "drafts_offered": 13
+        },
+        {
+          "prompt_tokens": 6298,
+          "reused_tokens": 0,
+          "read_tokens": 6298,
+          "prefill_ms": 5146,
+          "prefill_tok_s": 1223.9,
+          "generated_tokens": 22,
+          "decode_ms": 406,
+          "decode_tok_s": 54.2,
+          "drafts_accepted": 10,
+          "drafts_offered": 12
+        }
+      ],
+      "recalled_2k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_10k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_long": null,
+      "recalled_followup": null,
+      "vision": null
+    },
+    {
+      "case": "s19_kv128k_vision",
+      "gpus": [
+        "asus",
+        "asrock"
+      ],
+      "kwargs": {
+        "split": 19,
+        "kv_resident": 131072,
+        "prefill": "4096",
+        "spec": 4,
+        "spec_cost": null,
+        "vision": true
+      },
+      "ready_s": 14.044,
+      "rss_gib": 29.149,
+      "hwm_gib": 29.209,
+      "vram_free_mib": [
+        4214,
+        2634
+      ],
+      "expert_residency": "100%",
+      "stat_runs": [
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 550,
+          "prefill_tok_s": 70.9,
+          "generated_tokens": 64,
+          "decode_ms": 659,
+          "decode_tok_s": 97.1,
+          "drafts_accepted": 34,
+          "drafts_offered": 61
+        },
+        {
+          "prompt_tokens": 39,
+          "reused_tokens": 0,
+          "read_tokens": 39,
+          "prefill_ms": 180,
+          "prefill_tok_s": 216.7,
+          "generated_tokens": 64,
+          "decode_ms": 843,
+          "decode_tok_s": 75.9,
+          "drafts_accepted": 27,
+          "drafts_offered": 66
+        },
+        {
+          "prompt_tokens": 1654,
+          "reused_tokens": 0,
+          "read_tokens": 1654,
+          "prefill_ms": 2295,
+          "prefill_tok_s": 720.7,
+          "generated_tokens": 22,
+          "decode_ms": 139,
+          "decode_tok_s": 158.3,
+          "drafts_accepted": 15,
+          "drafts_offered": 18
+        },
+        {
+          "prompt_tokens": 6298,
+          "reused_tokens": 0,
+          "read_tokens": 6298,
+          "prefill_ms": 4433,
+          "prefill_tok_s": 1420.7,
+          "generated_tokens": 22,
+          "decode_ms": 153,
+          "decode_tok_s": 143.8,
+          "drafts_accepted": 15,
+          "drafts_offered": 18
+        },
+        {
+          "prompt_tokens": 140272,
+          "reused_tokens": 0,
+          "read_tokens": 140272,
+          "prefill_ms": 52893,
+          "prefill_tok_s": 2652.0,
+          "generated_tokens": 22,
+          "decode_ms": 253,
+          "decode_tok_s": 87.0,
+          "drafts_accepted": 13,
+          "drafts_offered": 24
+        },
+        {
+          "prompt_tokens": 140320,
+          "reused_tokens": 140293,
+          "read_tokens": 27,
+          "prefill_ms": 140,
+          "prefill_tok_s": 192.9,
+          "generated_tokens": 22,
+          "decode_ms": 229,
+          "decode_tok_s": 96.1,
+          "drafts_accepted": 14,
+          "drafts_offered": 23
+        },
+        {
+          "prompt_tokens": 90,
+          "reused_tokens": 0,
+          "read_tokens": 90,
+          "prefill_ms": 1283,
+          "prefill_tok_s": 70.1,
+          "generated_tokens": 18,
+          "decode_ms": 128,
+          "decode_tok_s": 140.6,
+          "drafts_accepted": 12,
+          "drafts_offered": 15
+        }
+      ],
+      "recalled_2k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_10k": [
+        true,
+        true,
+        true
+      ],
+      "recalled_long": [
+        true,
+        true,
+        true
+      ],
+      "recalled_followup": [
+        true,
+        true,
+        true
+      ],
+      "vision": {
+        "reply": "On the left is a red circle, and on the right is a blue square.",
+        "usage": {
+          "prompt_tokens": 90,
+          "completion_tokens": 18,
+          "total_tokens": 108,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0
+          }
+        }
+      }
+    }
+  ]
+}

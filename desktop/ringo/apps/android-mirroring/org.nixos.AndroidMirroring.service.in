@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.nixos.AndroidMirroring
+Exec=@bindir@/android-mirroring --gapplication-service

@@ -1,0 +1,23 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Ringo Terminal
+Name[ja]=ターミナル
+GenericName=Terminal Emulator
+GenericName[ja]=端末エミュレーター
+Comment=Ghostty-compatible pure-Rust terminal optimized for the Ringo desktop
+Comment[ja]=Ringo デスクトップ最適化・純 Rust 実装ターミナル（アクセントカラー同期対応）
+Exec=ringo-terminal
+TryExec=ringo-terminal
+Icon=org.ringo.Terminal
+Terminal=false
+StartupNotify=true
+StartupWMClass=org.ringo.Terminal
+Categories=System;TerminalEmulator;
+Keywords=terminal;console;shell;ghostty;ringo;端末;ターミナル;
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Name[ja]=新しいウィンドウ
+Exec=ringo-terminal

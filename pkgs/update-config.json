@@ -1,0 +1,205 @@
+{
+  "schemaVersion": 1,
+  "excludedRecipes": {
+    "default.nix": "package-set entrypoint",
+    "overlay.nix": "overlay entrypoint"
+  },
+  "packages": {
+    "about-this-computer-rs": {
+      "kind": "local",
+      "note": "このコンピュータについて の Rust 版 (desktop/ringo/apps/gtk-apps-rs/crates/about-this-computer)。"
+    },
+    "agent-memory-manager-rs": {
+      "kind": "local",
+      "note": "AI 共有記憶マネージャー の Rust 版 (desktop/ringo/apps/gtk-apps-rs/crates/agent-memory-manager)。"
+    },
+    "agent-memory-rs": {
+      "kind": "local",
+      "note": "AI 共有記憶 CLI・MCP・フックの Rust 版 (desktop/ringo/apps/gtk-apps-rs/crates/agent-memory-cli と agent-memory-core)。非 GTK バイナリとして提供。"
+    },
+    "airdrop-rs": {
+      "kind": "local",
+      "note": "AirDrop の Rust 版 (desktop/ringo/apps/airdrop-rs)。cargo test とパッケージビルドで確認。"
+    },
+    "android-mirroring-rs": {
+      "kind": "local",
+      "note": "Android ミラーリング の Rust 版 (desktop/ringo/apps/gtk-apps-rs/crates/android-mirroring)。"
+    },
+    "claude-desktop": {
+      "kind": "release",
+      "adapter": "apt",
+      "index": "https://downloads.claude.ai/claude-desktop/apt/stable/dists/stable/main/binary-amd64/Packages",
+      "baseUrl": "https://downloads.claude.ai/claude-desktop/apt/stable/",
+      "package": "claude-desktop",
+      "architecture": "amd64"
+    },
+    "cleanup-temp-rs": {
+      "kind": "local",
+      "note": "一時データ集計・削除ツールの並列 Rust 版 (apps/cleanup-temp-rs)。cargo test と対象パッケージのビルドで確認。既定は集計だけで、削除は clean の確認のあと。要確認の対象は --with で名前を挙げたときだけ。"
+    },
+    "cliamp-daemon-rs": {
+      "kind": "local",
+      "note": "cliamp ヘッドレス音楽デーモンと Soloist ツールの Rust 版 (desktop/ringo/apps/cliamp-daemon-rs)。cargo test とパッケージ installCheck で確認。"
+    },
+    "cliamp-music-rs": {
+      "kind": "local",
+      "note": "ミュージック (cliamp-music) の Rust 版 (desktop/ringo/apps/music-rs)。cargo test・--self-check・対象パッケージのビルドで確認。"
+    },
+    "elecom-mouse-rs": {
+      "kind": "local",
+      "note": "ELECOM マウス設定 の Rust 版 (apps/elecom-mouse)。"
+    },
+    "google-calendar-rs": {
+      "kind": "local",
+      "note": "Google カレンダー Chromium ランチャーの Rust 版 (desktop/ringo/apps/web-launchers-rs/src/bin/google_calendar.rs)。"
+    },
+    "google-maps-rs": {
+      "kind": "local",
+      "note": "Google マップ Chromium ランチャーの Rust 版 (desktop/ringo/apps/web-launchers-rs/src/bin/google_maps.rs)。"
+    },
+    "google-photos-rs": {
+      "kind": "local",
+      "note": "Google フォト Chromium ランチャーの Rust 版 (desktop/ringo/apps/web-launchers-rs/src/bin/google_photos.rs)。"
+    },
+    "googlebook-vm-rs": {
+      "kind": "local",
+      "note": "GooglebookOS の起動、GPU 分離、バックアップ共有を担う Rust 製ホストツール。配備手順は vms/googlebook-os/README.md を参照。"
+    },
+    "gtk-apps-rs": {
+      "kind": "local",
+      "note": "Category 1 GTK4/libadwaita デスクトップアプリ群の Rust ワークスペース (desktop/ringo/apps/gtk-apps-rs)。cargo test --workspace とパッケージビルドで確認。"
+    },
+    "kdeconnect-rs": {
+      "kind": "local",
+      "note": "KDE Connect 常駐デーモン・CLI の非 Qt Rust 実装 (apps/services-rs/crates/kdeconnect-daemon)。--self-check とパッケージビルドで確認。"
+    },
+    "kindle-rs": {
+      "kind": "local",
+      "note": "Web Kindle Chromium ランチャーの Rust 版 (desktop/ringo/apps/web-launchers-rs/src/bin/kindle.rs)。JS 拡張・node test も維持。"
+    },
+    "lsfg-vk-dual-gpu": {
+      "kind": "manual",
+      "note": "公式 lsfg-vk 2.0.0+ master にデュアル GPU (2重バッファリング・非同期Compute転送・GTTホスト可視DMA-BUF+SYNC_FD) および補助プロセス除外パッチを適用したビルド (pkgs/patches/lsfg-vk-dual-gpu.patch)。"
+    },
+    "mcp-nixos-rs": {
+      "kind": "local",
+      "note": "mcp-nixos の Rust 版 (apps/strata-rs/crates/mcp-nixos)。cargo test -p mcp-nixos とパッケージ installCheck で確認。"
+    },
+    "package-update-rs": {
+      "kind": "local",
+      "note": "独自パッケージ更新エンジンの並列非同期 Rust 版 (apps/package-update-rs)。cargo test・tests/test_package_update.py・パッケージビルドで確認。"
+    },
+    "qtscrcpy": {
+      "kind": "manual",
+      "note": "QtScrcpyCore の gitlink と両ヘッダーの serverVersion を確認し、本体・Core・公式 server を組にして更新。"
+    },
+    "ringo-calculator-rs": {
+      "kind": "local",
+      "note": "Ringo 電卓の Rust + GTK4/libadwaita 版 (desktop/ringo/apps/gtk-apps-rs/crates/ringo-calculator)。"
+    },
+    "ringo-files-rs": {
+      "kind": "local",
+      "note": "Ringo デスクトップ構成パッケージ (ringo-files-rs)。pkgs/ringo-files-rs.nix で管理。"
+    },
+    "ringo-image-viewer-rs": {
+      "kind": "local",
+      "note": "Ringo 画像ビューアーの Rust + GTK4/libadwaita 版 (desktop/ringo/apps/gtk-apps-rs/crates/ringo-image-viewer)。"
+    },
+    "ringo-installer-rs": {
+      "kind": "local",
+      "note": "Ringo OS 対話型ターミナルインストーラーの純 Rust 実装 (apps/ringo-installer-rs)。cargo test とパッケージ installCheck で確認。"
+    },
+    "ringo-pdf-viewer-rs": {
+      "kind": "local",
+      "note": "Ringo PDF ビューアーの Rust + GTK4/libadwaita + Poppler 版 (desktop/ringo/apps/gtk-apps-rs/crates/ringo-pdf-viewer)。"
+    },
+    "ringo-schemas": {
+      "kind": "local",
+      "note": "Ringo 向け GSettings スキーマ単体パッケージ (gnome-shell / mutter 非依存)。pkgs/ringo-schemas.nix で管理。"
+    },
+    "ringo-shell-rs": {
+      "kind": "local",
+      "note": "純 Rust (Smithay 0.7 + GTK4 layer-shell) Ringo Shell コンポジタ & デスクトップ UI (desktop/ringo/shell/ringo-shell-rs)。"
+    },
+    "ringo-software-rs": {
+      "kind": "local",
+      "note": "Ringo ソフトウェア / App Store の Rust + GTK4/libadwaita 版 (desktop/ringo/apps/gtk-apps-rs/crates/ringo-software)。"
+    },
+    "ringo-terminal-rs": {
+      "kind": "local",
+      "note": "Ghostty 互換・純 Rust 実装の Ringo 最適化ターミナル (desktop/ringo/apps/ringo-terminal-rs)。アクセントカラー同期・GTK4/GSK 描画・Liquid Glass 対応。"
+    },
+    "ringo-text-editor-rs": {
+      "kind": "local",
+      "note": "Ringo テキストエディターの Rust + GTK4/libadwaita 版 (desktop/ringo/apps/gtk-apps-rs/crates/ringo-text-editor)。"
+    },
+    "ringo-tools-rs": {
+      "kind": "local",
+      "note": "Ringo デスクトップ構成パッケージ (ringo-tools-rs)。pkgs/ringo-tools-rs.nix で管理。"
+    },
+    "services-rs": {
+      "kind": "local",
+      "note": "常駐・定期サービスおよび Windows 11 VM 制御群の Rust 実装 (apps/services-rs: nix-spotlight-mouse / sunshine-tray / tailscale-tray / win11-usb-tray / win11-usb-switch / win11-reboot-watch / win11-gpu / win11-vfio / win11-qemu-hook / win11-gpu-hook-upgrade / win11-looking-glass / win11-release-idle-sd / win11-install-sd-handoff / win11-prepare / fan-studio-daemon / network-access-monitor / outbound-monitor / steam-dual-gpu-defaults / blendfarm-server / kdeconnect-daemon)。cargo test --workspace とパッケージビルドで確認。"
+    },
+    "spotlight-rs": {
+      "kind": "local",
+      "note": "Nix-Spotlight の Rust 版 (desktop/ringo/apps/spotlight-rs)。検索・質問・Music・履歴を提供。cargo test とパッケージビルドで確認。"
+    },
+    "steam-dual-gpu": {
+      "kind": "local",
+      "note": "デュアル GPU Steam 起動ラッパーの単一 Rust バイナリ版 v3.1.0 (apps/steam-dual-gpu-rs: --role auto で PCIe 実効帯域を検出し B550 PCIe 3.0 x4 環境では単体 GPU 最速 FG・広帯域時は display-render を自動選択、display-render / compute-render / single-fg 手動切替、VDF lsfg-vk.dll/Lossless.dll 探索、Vulkan UUID 解決、lsfg-vk 2.0.0+ 全オプション・--doctor・補助プロセス除外・SIGTERM/SIGHUP リース維持)。cargo test・tests/test_steam_lossless_dll.py・tests/steam_gpu_topology.py・パッケージビルドで確認。"
+    },
+    "steam-dual-gpu-defaults": {
+      "kind": "local",
+      "note": "リポジトリ内のソース変更後、対象パッケージをビルド。"
+    },
+    "steel-legend-rgb-rs": {
+      "kind": "local",
+      "note": "Steel Legend ライティング の Rust 版 (apps/steel-legend-rgb)。"
+    },
+    "strata": {
+      "kind": "manual",
+      "note": "ローカル統合処理とサーバー・推論エンジンの各版を区別して検証。アプリ (ネイティブシェル・Control) は廃止済み。"
+    },
+    "strata-agent": {
+      "kind": "local",
+      "note": "リポジトリ内のソース変更後、対象パッケージをビルド。"
+    },
+    "strata-rs": {
+      "kind": "local",
+      "note": "Strata CLI / OpenCode 設定生成 / 診断 / ホスト MCP エージェントの Rust ワークスペース (apps/strata-rs: strata-cli + strata-agent)。cargo test --workspace とパッケージ installCheck で確認。"
+    },
+    "strata-runtime": {
+      "kind": "local",
+      "note": "リポジトリ内のソース変更後、対象パッケージをビルド。"
+    },
+    "strata-src": {
+      "kind": "manual",
+      "note": "端末版の最新タグでリリースコミット・fetch ハッシュ・engineVersion を固定。~/src/Strata-<版>/terminal の Python サーバーを更新し、上流のエンジン配布元タグを照合して UD-IQ4_XS-v31 用の gfx1101 HIP エンジンをビルドする。AppImage と Control は取得しない。"
+    },
+    "strata-tokenizer": {
+      "kind": "local",
+      "note": "UD-IQ4_XS-v31 用の Rust トークナイザー。語彙とトークン ID の互換性を Python 参照実装と比較する。"
+    },
+    "system-manager-rs": {
+      "kind": "local",
+      "note": "システム管理 の Rust 版 (desktop/ringo/apps/gtk-apps-rs/crates/system-manager)。"
+    },
+    "system-settings-rs": {
+      "kind": "local",
+      "note": "システム設定 の Rust 版 (desktop/ringo/apps/gtk-apps-rs/crates/system-settings)。"
+    },
+    "web-launchers-rs": {
+      "kind": "local",
+      "note": "Web アプリ Chromium ランチャー群と YouTube 拡張準備ツールの Rust ワークスペース (desktop/ringo/apps/web-launchers-rs)。cargo test とパッケージビルドで確認。"
+    },
+    "x-viewer-rs": {
+      "kind": "local",
+      "note": "X ビューアーの GTK4 + WebKitGTK 6.0 Rust 版 (apps/x-viewer-rs)。cargo test、--self-check、--smoke-test、パッケージビルドで確認。"
+    },
+    "youtube-desktop-rs": {
+      "kind": "local",
+      "note": "YouTube Desktop Chromium ランチャーと拡張準備ツールの Rust 版 (desktop/ringo/apps/web-launchers-rs)。JS 拡張・node test も維持。"
+    }
+  }
+}

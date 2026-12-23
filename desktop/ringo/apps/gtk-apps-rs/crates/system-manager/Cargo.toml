@@ -1,0 +1,28 @@
+[package]
+name = "system-manager"
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "system-manager-bin"
+path = "src/main.rs"
+
+[[bin]]
+name = "fan-studio-setup-bin"
+path = "src/setup.rs"
+
+[dependencies]
+adw = { workspace = true }
+app-common = { path = "../app-common" }
+cairo = { workspace = true }
+chrono = { workspace = true }
+common-glass = { path = "../common-glass" }
+gio = { workspace = true }
+glib = { workspace = true }
+gtk = { workspace = true }
+libc = { workspace = true }
+pango = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

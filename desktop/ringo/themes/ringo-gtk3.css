@@ -1,0 +1,1225 @@
+/*
+ * macOS traffic-light controls for GTK 3 client-side decorations.
+ *
+ * The traffic lights and the shared GTK 3 geometry below mirror the GTK 4
+ * sheet.  Keeping both generations on the same 8pt rhythm prevents sandboxed
+ * GTK 3 applications from looking roomier than native GTK 4/libadwaita apps.
+ *
+ * ライトとダーク (desktop/APPEARANCE.md、2026-09-27)
+ *
+ * GTK 3.24 は @media を読めず、~/.config/gtk-3.0/gtk.css もプロセスの起動時に
+ * 1 度しか読まない。外観で変えられるのは gtk-theme の名前だけで、それは
+ * macos-desktop 拡張の lib/appearance.js が WhiteSur-Light-macOS /
+ * WhiteSur-Dark-macOS へ差し替える。
+ *
+ * そこでこのファイルはビルド時に 2 つへ分ける (desktop/macos/gtk-palette.py、
+ * desktop/macos/theme-assets.nix の gtk3MacosCss と macosGtkThemes)。
+ *   - @palette-begin から @palette-end まで (色の名前の定義) は、テーマの
+ *     gtk-3.0/gtk.css へ入る。ライトの値を既定にし、ダークのテーマには
+ *     @media (prefers-color-scheme: dark) の中の値で上書きしたものを入れる。
+ *     この @media は GTK には渡らない (分けるときの目印)。
+ *     @media (palette: fallback) の中は代わりのパレットで、キーテーマの
+ *     gtk-keys.css へ入る (下の「名前の無いテーマで描かれるとき」)。
+ *   - 残り (規則) は ~/.config/gtk-3.0/gtk.css になる。規則は @liquid_* の
+ *     名前だけで色を書き、名前はいま使っているテーマから解決される (GTK3 は
+ *     名前を provider の積み重ねの上から順に探す。gtk/gtkstylecascade.c)。
+ *
+ * 規則を丸ごとテーマへ移さないのは、優先度が USER (800) からテーマの
+ * 優先度へ下がり、アプリの CSS (600) や WhiteSur 自身のより詳細な
+ * セレクタに負けてダークの見た目が変わるため。ダークの値は 2026-09-27
+ * より前にこのファイルへ直に書かれていた値そのもので、規則の形も
+ * 変えていない。
+ *
+ * 名前の無いテーマで描かれるとき (代わりのパレット、2026-09-27)
+ *
+ * GTK3 は定義の無い @名前 を黙って透明にする。規則は USER 優先度で
+ * どのテーマの上にも掛かるので、テーマが WhiteSur-*-macOS 以外になると
+ * 窓・ボタン・メニューの地が透明になる。そうなる経路は、ハイコントラスト
+ * (GDK が gtk-theme を無視して組み込みの HighContrast にする。
+ * gdk/wayland/gdkscreen-wayland.c の set_theme_from_entry)、GTK_THEME、
+ * テーマの見えない Flatpak (Adwaita に落ちる)、Tweaks やバックアップの
+ * 流し込みで gtk-theme が別の名前になったとき。
+ *
+ * そこで @media (palette: fallback) の中に、すべての名前をテーマの標準の
+ * 色 (@theme_bg_color など。組み込みの Adwaita・HighContrast と WhiteSur が
+ * 必ず持つもの) への別名として書く。ビルドではこれが別のファイル
+ * (palette-fallback.css) になり、GTK3 のキーテーマ Default / Emacs の
+ * gtk-keys.css (~/.themes/<名前>/gtk-3.0/) に入る。キーテーマの provider は
+ * テーマより低い優先度で積まれる
+ * (GTK 3.24.52 の gtk/gtksettings.c: テーマは PRIORITY_SETTINGS (400)、
+ * キーテーマは settings_update_provider の PRIORITY_THEME (200))。名前は
+ * 上から探すので、WhiteSur-*-macOS のときはテーマの定義が勝ってここは
+ * 使われず (ダークは 1 画素も変わらない)、名前を持たないテーマのときだけ
+ * ここが引かれる。別名の先 (@theme_bg_color など) は、いまのテーマの値で
+ * 解決される。
+ *
+ * 組み込みのテーマと同じ名前のテーマ (HighContrast など) を利用者の
+ * ディレクトリに置く手は効かない。GTK 3.24.52 は名前でテーマを探すとき、
+ * 先に libgtk の中の resource:///org/gtk/libgtk/theme/<名前>/ を見る
+ * (gtk/gtkcssprovider.c の _gtk_css_provider_load_named。2026-09-27 に
+ * Xvfb で確かめた。~/.local/share/themes/HighContrast は読まれない)。
+ *
+ * 信号の色のように外観で変わらないものは、規則に直に書いたままにする。
+ * 別のテーマ (名前の定義が無いテーマ) に切り替えられても、信号だけは
+ * 見える。
+ */
+
+/* @palette-begin */
+/* ライトのグラデーションは、両端を同じ色 (白どうし・黒どうし) にして alpha
+ * だけを変える。白 0.45 → 黒 0.015 のように色の違う端を混ぜると途中が灰色に
+ * 沈む (GTK3 のサイドバーで rgba(242, 242, 246, 0.92) の面が 215 まで暗く
+ * なった。2026-09-27 に Xvfb で実測)。ダークの値は以前のまま。 */
+
+/* 背後の窓の信号。opacity: 0.62 を掛けた上で APPEARANCE.md §5 の #cdcdcd に
+ * 見えるよう逆算した値 (GTK4 のシートの liquid_traffic_backdrop と同じ)。 */
+@define-color liquid_traffic_backdrop #b3b3b5;
+
+/* Content remains opaque: Liquid Glass is the functional/navigation layer,
+ * not a transparency effect applied indiscriminately to every surface. */
+@define-color liquid_window #f5f5f7;
+@define-color liquid_view #ffffff;
+@define-color liquid_chrome rgba(246, 246, 248, 0.80);
+@define-color liquid_sidebar rgba(242, 242, 246, 0.92);
+@define-color liquid_floating rgba(250, 250, 252, 0.96);
+@define-color liquid_fg rgba(0, 0, 0, 0.85);
+
+@define-color liquid_chrome_sheen_top rgba(255, 255, 255, 0.50);
+@define-color liquid_chrome_sheen_bottom rgba(255, 255, 255, 0);
+@define-color liquid_chrome_edge rgba(0, 0, 0, 0.08);
+@define-color liquid_chrome_highlight rgba(255, 255, 255, 0.80);
+@define-color liquid_chrome_lowline rgba(0, 0, 0, 0.10);
+@define-color liquid_chrome_shadow rgba(0, 0, 0, 0.05);
+@define-color liquid_chrome_backdrop rgba(246, 246, 248, 0.90);
+@define-color liquid_chrome_backdrop_sheen_top rgba(255, 255, 255, 0.30);
+@define-color liquid_chrome_backdrop_sheen_bottom rgba(255, 255, 255, 0);
+@define-color liquid_chrome_backdrop_lowline rgba(0, 0, 0, 0.08);
+
+@define-color liquid_sidebar_sheen_top rgba(255, 255, 255, 0.45);
+@define-color liquid_sidebar_sheen_bottom rgba(255, 255, 255, 0);
+@define-color liquid_sidebar_edge rgba(0, 0, 0, 0.08);
+@define-color liquid_sidebar_highlight rgba(255, 255, 255, 0.60);
+@define-color liquid_sidebar_shadow rgba(0, 0, 0, 0.04);
+
+@define-color liquid_floating_sheen_top rgba(255, 255, 255, 0.60);
+@define-color liquid_floating_sheen_bottom rgba(255, 255, 255, 0);
+@define-color liquid_floating_edge rgba(0, 0, 0, 0.12);
+@define-color liquid_floating_highlight rgba(255, 255, 255, 0.80);
+@define-color liquid_floating_lowline rgba(0, 0, 0, 0.05);
+@define-color liquid_floating_shadow rgba(0, 0, 0, 0.16);
+
+/* ツールチップは外観によらず暗いガラス。WhiteSur-Light 自身もツールチップを
+ * 暗い地に #d3d7df の文字で描き (tooltip.background と tooltip *)、文字色は
+ * テーマが持つ。明るい地にすると明るい字が消える。値はダークと同じ。 */
+@define-color liquid_tooltip rgba(42, 45, 56, 0.86);
+@define-color liquid_tooltip_sheen_top rgba(255, 255, 255, 0.15);
+@define-color liquid_tooltip_sheen_bottom rgba(19, 22, 30, 0.32);
+@define-color liquid_tooltip_edge rgba(255, 255, 255, 0.24);
+@define-color liquid_tooltip_highlight rgba(255, 255, 255, 0.22);
+@define-color liquid_tooltip_lowline rgba(0, 0, 0, 0.36);
+@define-color liquid_tooltip_shadow rgba(0, 0, 0, 0.44);
+
+@define-color liquid_row_hover rgba(0, 0, 0, 0.05);
+/* メニューの項目に触れたとき。値はどちらの外観でも liquid_row_hover と同じで、
+ * 名前を分けたのは代わりのパレットのため (下の @media (palette: fallback) の
+ * liquid_menu_hover を参照)。 */
+@define-color liquid_menu_hover rgba(0, 0, 0, 0.05);
+@define-color liquid_selected rgba(0, 99, 225, 0.95);
+
+/* 選択。WhiteSur はライトでも選択を青い地に白い字で描き (.view:selected と
+ * treeview.view:selected。字の色はテーマが持つ)、下の .view の規則が地を
+ * 白で塗りつぶすと選択行の字が消える (2026-09-27 の見直しで確認)。ダークの
+ * 値は .view の地そのもので、以前と同じ見た目 (選択の地を持たない)。
+ * 背後の窓の選択は APPEARANCE.md §5 の #dcdcdc。字の色は下のライトだけの
+ * 規則で本文の色にする。 */
+@define-color liquid_view_selected rgb(0, 99, 225);
+@define-color liquid_view_selected_backdrop #dcdcdc;
+@define-color liquid_selected_backdrop #dcdcdc;
+@define-color liquid_selected_backdrop_fg rgba(0, 0, 0, 0.85);
+
+@define-color liquid_button rgba(255, 255, 255, 0.78);
+@define-color liquid_button_sheen_top rgba(255, 255, 255, 0.35);
+@define-color liquid_button_sheen_bottom rgba(255, 255, 255, 0);
+@define-color liquid_button_edge rgba(0, 0, 0, 0.08);
+@define-color liquid_button_highlight rgba(255, 255, 255, 0.90);
+@define-color liquid_button_shadow rgba(0, 0, 0, 0.10);
+@define-color liquid_button_hover rgba(236, 236, 240, 0.92);
+@define-color liquid_button_hover_edge rgba(0, 0, 0, 0.12);
+@define-color liquid_button_hover_highlight rgba(255, 255, 255, 0.90);
+@define-color liquid_button_hover_shadow rgba(0, 0, 0, 0.12);
+@define-color liquid_button_active rgba(0, 0, 0, 0.09);
+@define-color liquid_button_active_edge rgba(0, 0, 0, 0.14);
+@define-color liquid_button_active_inset rgba(0, 0, 0, 0.12);
+
+/* 押した・入のボタン。WhiteSur-Light は button:active / :checked を青い地
+ * (#0860F2) に白い字で描き、字の色はテーマが持つ。上の白いカプセルのまま
+ * だと白い字が消える (2026-09-27 の見直しで確認)。ライトは選択行の青に
+ * して WhiteSur の白い字を生かす。ヘッダーバー・viewswitcher・表の見出しの
+ * ボタンは WhiteSur が灰色の字 (#575757 / #242424) にしているので、青では
+ * なく薄い灰 (_tint) にする。ダークの値は上の汎用の規則がいま塗っている
+ * 値そのもの (ダークでは押しても入でも地が変わらない、以前の見た目)。 */
+@define-color liquid_button_checked rgb(0, 99, 225);
+@define-color liquid_button_checked_sheen_top rgba(255, 255, 255, 0.10);
+@define-color liquid_button_checked_sheen_bottom rgba(255, 255, 255, 0);
+@define-color liquid_button_checked_tint rgba(0, 0, 0, 0.10);
+@define-color liquid_button_flat_checked rgb(0, 99, 225);
+
+/* 破壊的な操作のボタンに触れたとき・押したとき。汎用の :hover の規則が地を
+ * 明るい灰にすると白い字が消える。WhiteSur-Light 自身の触れたときの色
+ * (#f07674) は白い字と 2.8:1 しかないので、触れたときは WhiteSur-Light の
+ * 押したときの色 (#ea4846、3.8:1)、押したときはそれより 1 段暗くする。
+ * ダークは汎用の規則の値のまま。 */
+@define-color liquid_destructive_hover #ea4846;
+@define-color liquid_destructive_active #d63c39;
+
+/* suggested-action に触れたとき・押したとき。平らでないボタンは上の青の
+ * グラデーションが地を覆うので、見えるのは .flat のときだけ。WhiteSur-Light は
+ * そこで字を白にするので、地を選択行の青にする。ダークは汎用の規則の値。 */
+@define-color liquid_suggested_hover rgb(0, 99, 225);
+@define-color liquid_suggested_active rgb(0, 84, 196);
+
+/* 暗い OSD (.osd の中と button.osd) の上のボタン。WhiteSur はライトでも OSD を
+ * 暗い地 (rgba(42, 42, 42, 0.96)) に明るい字 (#d3d7df) で描くので、ここは
+ * 外観によらずダークのボタンの値 (上の liquid_button* のダークの値の写し)。
+ * @media の中で定義し直さない。 */
+@define-color liquid_dark_button rgba(255, 255, 255, 0.095);
+@define-color liquid_dark_button_sheen_top rgba(255, 255, 255, 0.13);
+@define-color liquid_dark_button_sheen_bottom rgba(255, 255, 255, 0.025);
+@define-color liquid_dark_button_edge rgba(255, 255, 255, 0.15);
+@define-color liquid_dark_button_highlight rgba(255, 255, 255, 0.15);
+@define-color liquid_dark_button_shadow rgba(0, 0, 0, 0.14);
+@define-color liquid_dark_button_hover rgba(255, 255, 255, 0.16);
+@define-color liquid_dark_button_hover_edge rgba(255, 255, 255, 0.24);
+@define-color liquid_dark_button_hover_highlight rgba(255, 255, 255, 0.22);
+@define-color liquid_dark_button_hover_shadow rgba(0, 0, 0, 0.18);
+@define-color liquid_dark_button_active rgba(255, 255, 255, 0.20);
+@define-color liquid_dark_button_active_edge rgba(255, 255, 255, 0.27);
+@define-color liquid_dark_button_active_inset rgba(0, 0, 0, 0.24);
+
+/* button.osd は暗い入れ物の中ではなく画像や動画の上に直に浮くので、上の
+ * 半透明の白では地にならない。ライトは暗いガラス (ツールチップと同じ)、
+ * ダークは汎用の規則がいま塗っている liquid_button のダークの値。 */
+@define-color liquid_osd_button rgba(42, 45, 56, 0.86);
+
+@define-color liquid_accent #0088ff;
+@define-color liquid_accent_fg #ffffff;
+@define-color liquid_accent_sheen_top #1f95ff;
+@define-color liquid_accent_sheen_bottom #007ae6;
+@define-color liquid_accent_edge rgba(0, 0, 0, 0.10);
+@define-color liquid_accent_highlight rgba(255, 255, 255, 0.28);
+@define-color liquid_accent_glow rgba(0, 136, 255, 0.22);
+
+@define-color liquid_field rgba(0, 0, 0, 0.05);
+@define-color liquid_field_sheen_top rgba(0, 0, 0, 0.03);
+@define-color liquid_field_sheen_bottom rgba(0, 0, 0, 0);
+@define-color liquid_field_edge rgba(0, 0, 0, 0.10);
+@define-color liquid_field_inset rgba(0, 0, 0, 0.06);
+@define-color liquid_field_underlight rgba(255, 255, 255, 0.60);
+@define-color liquid_focus_edge rgba(0, 103, 244, 0.70);
+@define-color liquid_focus_inset rgba(0, 103, 244, 0.35);
+@define-color liquid_focus_ring rgba(0, 103, 244, 0.50);
+
+@define-color liquid_switch rgba(120, 120, 128, 0.20);
+@define-color liquid_switch_sheen_top rgba(0, 0, 0, 0);
+@define-color liquid_switch_sheen_bottom rgba(0, 0, 0, 0.03);
+@define-color liquid_switch_edge rgba(0, 0, 0, 0.05);
+@define-color liquid_switch_inset rgba(0, 0, 0, 0.10);
+@define-color liquid_switch_on_top #1a93ff;
+@define-color liquid_switch_on_edge rgba(0, 0, 0, 0.06);
+@define-color liquid_switch_on_highlight rgba(255, 255, 255, 0.24);
+@define-color liquid_switch_on_glow rgba(0, 136, 255, 0.18);
+@define-color liquid_knob_bottom #f2f2f4;
+@define-color liquid_knob_shadow rgba(0, 0, 0, 0.22);
+
+@define-color liquid_tabstrip rgba(0, 0, 0, 0.04);
+@define-color liquid_tabstrip_edge rgba(0, 0, 0, 0.08);
+@define-color liquid_tabstrip_lowline rgba(0, 0, 0, 0.06);
+
+@media (prefers-color-scheme: dark) {
+  /* ここから下は 2026-09-27 以前の値。変えないこと (ダークは利用者の
+   * 今の見た目)。 */
+  @define-color liquid_traffic_backdrop #737373;
+
+  @define-color liquid_window rgb(18, 20, 27);
+  @define-color liquid_view rgb(16, 18, 24);
+  @define-color liquid_chrome rgba(38, 41, 51, 0.66);
+  @define-color liquid_sidebar rgba(42, 45, 56, 0.60);
+  @define-color liquid_floating rgba(42, 45, 56, 0.86);
+  @define-color liquid_fg rgba(255, 255, 255, 0.94);
+
+  @define-color liquid_chrome_sheen_top rgba(255, 255, 255, 0.115);
+  @define-color liquid_chrome_sheen_bottom rgba(20, 23, 31, 0.18);
+  @define-color liquid_chrome_edge rgba(255, 255, 255, 0.11);
+  @define-color liquid_chrome_highlight rgba(255, 255, 255, 0.18);
+  @define-color liquid_chrome_lowline rgba(0, 0, 0, 0.30);
+  @define-color liquid_chrome_shadow rgba(0, 0, 0, 0.14);
+  @define-color liquid_chrome_backdrop rgba(32, 34, 43, 0.76);
+  @define-color liquid_chrome_backdrop_sheen_top rgba(255, 255, 255, 0.05);
+  @define-color liquid_chrome_backdrop_sheen_bottom rgba(18, 20, 27, 0.20);
+  @define-color liquid_chrome_backdrop_lowline rgba(0, 0, 0, 0.28);
+
+  @define-color liquid_sidebar_sheen_top rgba(255, 255, 255, 0.095);
+  @define-color liquid_sidebar_sheen_bottom rgba(22, 25, 34, 0.18);
+  @define-color liquid_sidebar_edge rgba(255, 255, 255, 0.13);
+  @define-color liquid_sidebar_highlight rgba(255, 255, 255, 0.09);
+  @define-color liquid_sidebar_shadow rgba(0, 0, 0, 0.12);
+
+  @define-color liquid_floating_sheen_top rgba(255, 255, 255, 0.15);
+  @define-color liquid_floating_sheen_bottom rgba(19, 22, 30, 0.32);
+  @define-color liquid_floating_edge rgba(255, 255, 255, 0.24);
+  @define-color liquid_floating_highlight rgba(255, 255, 255, 0.22);
+  @define-color liquid_floating_lowline rgba(0, 0, 0, 0.36);
+  @define-color liquid_floating_shadow rgba(0, 0, 0, 0.44);
+
+  @define-color liquid_row_hover rgba(255, 255, 255, 0.09);
+  @define-color liquid_selected rgba(10, 132, 255, 0.88);
+
+  /* 以下 2026-09-27 の見直しで足した名前。値は、同じ場所をいま塗っている
+   * 規則のダークの値の写し (liquid_view・liquid_selected・liquid_button*
+   * と、.navigation-sidebar row:selected の color: white)。 */
+  @define-color liquid_menu_hover rgba(255, 255, 255, 0.09);
+  @define-color liquid_view_selected rgb(16, 18, 24);
+  @define-color liquid_view_selected_backdrop rgb(16, 18, 24);
+  @define-color liquid_selected_backdrop rgba(10, 132, 255, 0.88);
+  @define-color liquid_selected_backdrop_fg #ffffff;
+
+  @define-color liquid_button rgba(255, 255, 255, 0.095);
+  @define-color liquid_button_sheen_top rgba(255, 255, 255, 0.13);
+  @define-color liquid_button_sheen_bottom rgba(255, 255, 255, 0.025);
+  @define-color liquid_button_edge rgba(255, 255, 255, 0.15);
+  @define-color liquid_button_highlight rgba(255, 255, 255, 0.15);
+  @define-color liquid_button_shadow rgba(0, 0, 0, 0.14);
+  @define-color liquid_button_hover rgba(255, 255, 255, 0.16);
+  @define-color liquid_button_hover_edge rgba(255, 255, 255, 0.24);
+  @define-color liquid_button_hover_highlight rgba(255, 255, 255, 0.22);
+  @define-color liquid_button_hover_shadow rgba(0, 0, 0, 0.18);
+  @define-color liquid_button_active rgba(255, 255, 255, 0.20);
+  @define-color liquid_button_active_edge rgba(255, 255, 255, 0.27);
+  @define-color liquid_button_active_inset rgba(0, 0, 0, 0.24);
+
+  @define-color liquid_button_checked rgba(255, 255, 255, 0.095);
+  @define-color liquid_button_checked_sheen_top rgba(255, 255, 255, 0.13);
+  @define-color liquid_button_checked_sheen_bottom rgba(255, 255, 255, 0.025);
+  @define-color liquid_button_checked_tint rgba(255, 255, 255, 0.095);
+  @define-color liquid_button_flat_checked rgba(255, 255, 255, 0.20);
+  @define-color liquid_destructive_hover rgba(255, 255, 255, 0.16);
+  @define-color liquid_destructive_active rgba(255, 255, 255, 0.20);
+  @define-color liquid_suggested_hover rgba(255, 255, 255, 0.16);
+  @define-color liquid_suggested_active rgba(255, 255, 255, 0.20);
+  @define-color liquid_osd_button rgba(255, 255, 255, 0.095);
+
+  @define-color liquid_accent #0a84ff;
+  @define-color liquid_accent_fg #ffffff;
+  @define-color liquid_accent_sheen_top #3198ff;
+  @define-color liquid_accent_sheen_bottom #0878e8;
+  @define-color liquid_accent_edge rgba(255, 255, 255, 0.28);
+  @define-color liquid_accent_glow rgba(10, 132, 255, 0.30);
+
+  @define-color liquid_field rgba(7, 9, 14, 0.42);
+  @define-color liquid_field_sheen_top rgba(0, 0, 0, 0.16);
+  @define-color liquid_field_sheen_bottom rgba(255, 255, 255, 0.035);
+  @define-color liquid_field_edge rgba(255, 255, 255, 0.16);
+  @define-color liquid_field_inset rgba(0, 0, 0, 0.20);
+  @define-color liquid_field_underlight rgba(255, 255, 255, 0.055);
+  @define-color liquid_focus_edge rgba(10, 132, 255, 0.92);
+  @define-color liquid_focus_inset rgba(10, 132, 255, 0.70);
+  @define-color liquid_focus_ring rgba(10, 132, 255, 0.18);
+
+  @define-color liquid_switch rgba(255, 255, 255, 0.13);
+  @define-color liquid_switch_sheen_top rgba(255, 255, 255, 0.08);
+  @define-color liquid_switch_sheen_bottom rgba(0, 0, 0, 0.16);
+  @define-color liquid_switch_edge rgba(255, 255, 255, 0.13);
+  @define-color liquid_switch_inset rgba(0, 0, 0, 0.23);
+  @define-color liquid_switch_on_top #2b97ff;
+  @define-color liquid_switch_on_edge rgba(255, 255, 255, 0.24);
+  @define-color liquid_switch_on_glow rgba(10, 132, 255, 0.24);
+  @define-color liquid_knob_bottom #d8d8dc;
+  @define-color liquid_knob_shadow rgba(0, 0, 0, 0.34);
+
+  @define-color liquid_tabstrip rgba(31, 34, 43, 0.54);
+  @define-color liquid_tabstrip_edge rgba(255, 255, 255, 0.10);
+  @define-color liquid_tabstrip_lowline rgba(0, 0, 0, 0.26);
+}
+
+/* 代わりのパレット (このファイルの冒頭の「名前の無いテーマで描かれるとき」)。
+ * WhiteSur-*-macOS 以外のテーマで描かれるときだけ使われる。上のすべての名前を
+ * ここにも書く (漏れは gtk-palette.py がビルドで落とす)。
+ *
+ * 値はテーマの標準の色への別名か、外観によらない色だけ。別名に使える名前は
+ * gtk-palette.py の FALLBACK_REFERENCES にあるもので、組み込みの Adwaita
+ * (明・暗)・HighContrast・HighContrastInverse と WhiteSur-Light・
+ * WhiteSur-Dark のすべてが定義していることをビルドで確かめる
+ * (ringo-verify gtk-palette)。liquid_* を指すことはできない (テーマの色と
+ * 混ざらないように)。
+ *
+ * 目当ては「どのテーマでも面が透明にならず、テーマの字の色と組が合う」
+ * こと。macOS の見た目の再現ではない。とくにハイコントラストでは、光沢・
+ * 照り返し・影を透明にしてテーマの地と線だけで描く。
+ *
+ * 組み込みのテーマは、メニューの項目に触れたとき・選択・suggested-action・
+ * destructive-action・ツールチップ・OSD で字を白にする (Adwaita・
+ * HighContrast の gtk-contained*.css。2026-09-27 に libgtk-3 3.24.52 から
+ * 取り出して確認)。規則は USER 優先度で地だけを塗り替えるので、そこの地は
+ * 白い字が読める色 (選択の色・error_color・暗いガラス) にする。 */
+@media (palette: fallback) {
+  @define-color liquid_traffic_backdrop mix(@theme_bg_color, @theme_fg_color, 0.35);
+
+  @define-color liquid_window @theme_bg_color;
+  @define-color liquid_view @theme_base_color;
+  @define-color liquid_chrome @theme_bg_color;
+  @define-color liquid_sidebar mix(@theme_bg_color, @theme_base_color, 0.5);
+  @define-color liquid_floating @theme_bg_color;
+  @define-color liquid_fg @theme_fg_color;
+
+  @define-color liquid_chrome_sheen_top rgba(0, 0, 0, 0);
+  @define-color liquid_chrome_sheen_bottom rgba(0, 0, 0, 0);
+  @define-color liquid_chrome_edge @borders;
+  @define-color liquid_chrome_highlight rgba(0, 0, 0, 0);
+  @define-color liquid_chrome_lowline @borders;
+  @define-color liquid_chrome_shadow rgba(0, 0, 0, 0);
+  @define-color liquid_chrome_backdrop @theme_unfocused_bg_color;
+  @define-color liquid_chrome_backdrop_sheen_top rgba(0, 0, 0, 0);
+  @define-color liquid_chrome_backdrop_sheen_bottom rgba(0, 0, 0, 0);
+  @define-color liquid_chrome_backdrop_lowline @unfocused_borders;
+
+  @define-color liquid_sidebar_sheen_top rgba(0, 0, 0, 0);
+  @define-color liquid_sidebar_sheen_bottom rgba(0, 0, 0, 0);
+  @define-color liquid_sidebar_edge @borders;
+  @define-color liquid_sidebar_highlight rgba(0, 0, 0, 0);
+  @define-color liquid_sidebar_shadow rgba(0, 0, 0, 0);
+
+  @define-color liquid_floating_sheen_top rgba(0, 0, 0, 0);
+  @define-color liquid_floating_sheen_bottom rgba(0, 0, 0, 0);
+  @define-color liquid_floating_edge @borders;
+  @define-color liquid_floating_highlight rgba(0, 0, 0, 0);
+  @define-color liquid_floating_lowline rgba(0, 0, 0, 0);
+  @define-color liquid_floating_shadow rgba(0, 0, 0, 0.16);
+
+  /* ツールチップと popover.osd。組み込みのテーマも暗い地に白い字
+   * (tooltip.background は rgba(0, 0, 0, 0.8)) なので、上のパレットの外観に
+   * よらない値のまま。 */
+  @define-color liquid_tooltip rgba(42, 45, 56, 0.86);
+  @define-color liquid_tooltip_sheen_top rgba(255, 255, 255, 0.15);
+  @define-color liquid_tooltip_sheen_bottom rgba(19, 22, 30, 0.32);
+  @define-color liquid_tooltip_edge rgba(255, 255, 255, 0.24);
+  @define-color liquid_tooltip_highlight rgba(255, 255, 255, 0.22);
+  @define-color liquid_tooltip_lowline rgba(0, 0, 0, 0.36);
+  @define-color liquid_tooltip_shadow rgba(0, 0, 0, 0.44);
+
+  /* サイドバーの行はテーマの本文の色のまま (字は暗い) なので薄い影。メニューの
+   * 項目は組み込みのテーマが menu menuitem:hover で字を白にする (Adwaita は
+   * #3584e4 の地に #ffffff) ので、選択の色。 */
+  @define-color liquid_row_hover alpha(@theme_fg_color, 0.08);
+  @define-color liquid_menu_hover @theme_selected_bg_color;
+  @define-color liquid_selected @theme_selected_bg_color;
+
+  @define-color liquid_view_selected @theme_selected_bg_color;
+  @define-color liquid_view_selected_backdrop @theme_selected_bg_color;
+  @define-color liquid_selected_backdrop @theme_selected_bg_color;
+  @define-color liquid_selected_backdrop_fg @theme_selected_fg_color;
+
+  /* ボタンは地と本文の色を混ぜた灰。明るいテーマでも暗いテーマでも地から
+   * 少し浮く。組み込みのテーマの押した・入のボタンは本文の色の字なので、
+   * 入も青にせず濃い灰にする。 */
+  @define-color liquid_button mix(@theme_bg_color, @theme_fg_color, 0.05);
+  @define-color liquid_button_sheen_top rgba(0, 0, 0, 0);
+  @define-color liquid_button_sheen_bottom rgba(0, 0, 0, 0);
+  @define-color liquid_button_edge @borders;
+  @define-color liquid_button_highlight rgba(0, 0, 0, 0);
+  @define-color liquid_button_shadow rgba(0, 0, 0, 0);
+  @define-color liquid_button_hover mix(@theme_bg_color, @theme_fg_color, 0.10);
+  @define-color liquid_button_hover_edge @borders;
+  @define-color liquid_button_hover_highlight rgba(0, 0, 0, 0);
+  @define-color liquid_button_hover_shadow rgba(0, 0, 0, 0);
+  @define-color liquid_button_active mix(@theme_bg_color, @theme_fg_color, 0.18);
+  @define-color liquid_button_active_edge @borders;
+  @define-color liquid_button_active_inset rgba(0, 0, 0, 0);
+
+  @define-color liquid_button_checked mix(@theme_bg_color, @theme_fg_color, 0.18);
+  @define-color liquid_button_checked_sheen_top rgba(0, 0, 0, 0);
+  @define-color liquid_button_checked_sheen_bottom rgba(0, 0, 0, 0);
+  @define-color liquid_button_checked_tint mix(@theme_bg_color, @theme_fg_color, 0.18);
+  @define-color liquid_button_flat_checked mix(@theme_bg_color, @theme_fg_color, 0.18);
+
+  @define-color liquid_destructive_hover @error_color;
+  @define-color liquid_destructive_active shade(@error_color, 0.85);
+  @define-color liquid_suggested_hover @theme_selected_bg_color;
+  @define-color liquid_suggested_active shade(@theme_selected_bg_color, 0.85);
+
+  /* 暗い OSD の上のボタン。組み込みのテーマの .osd も暗い地に明るい字
+   * (button.osd の字は #eeeeec) なので、上のパレットの値のまま。 */
+  @define-color liquid_dark_button rgba(255, 255, 255, 0.095);
+  @define-color liquid_dark_button_sheen_top rgba(255, 255, 255, 0.13);
+  @define-color liquid_dark_button_sheen_bottom rgba(255, 255, 255, 0.025);
+  @define-color liquid_dark_button_edge rgba(255, 255, 255, 0.15);
+  @define-color liquid_dark_button_highlight rgba(255, 255, 255, 0.15);
+  @define-color liquid_dark_button_shadow rgba(0, 0, 0, 0.14);
+  @define-color liquid_dark_button_hover rgba(255, 255, 255, 0.16);
+  @define-color liquid_dark_button_hover_edge rgba(255, 255, 255, 0.24);
+  @define-color liquid_dark_button_hover_highlight rgba(255, 255, 255, 0.22);
+  @define-color liquid_dark_button_hover_shadow rgba(0, 0, 0, 0.18);
+  @define-color liquid_dark_button_active rgba(255, 255, 255, 0.20);
+  @define-color liquid_dark_button_active_edge rgba(255, 255, 255, 0.27);
+  @define-color liquid_dark_button_active_inset rgba(0, 0, 0, 0.24);
+  @define-color liquid_osd_button rgba(42, 45, 56, 0.86);
+
+  @define-color liquid_accent @theme_selected_bg_color;
+  @define-color liquid_accent_fg @theme_selected_fg_color;
+  @define-color liquid_accent_sheen_top @theme_selected_bg_color;
+  @define-color liquid_accent_sheen_bottom @theme_selected_bg_color;
+  @define-color liquid_accent_edge shade(@theme_selected_bg_color, 0.8);
+  @define-color liquid_accent_highlight rgba(0, 0, 0, 0);
+  @define-color liquid_accent_glow rgba(0, 0, 0, 0);
+
+  @define-color liquid_field @theme_base_color;
+  @define-color liquid_field_sheen_top rgba(0, 0, 0, 0);
+  @define-color liquid_field_sheen_bottom rgba(0, 0, 0, 0);
+  @define-color liquid_field_edge @borders;
+  @define-color liquid_field_inset rgba(0, 0, 0, 0);
+  @define-color liquid_field_underlight rgba(0, 0, 0, 0);
+  @define-color liquid_focus_edge @theme_selected_bg_color;
+  @define-color liquid_focus_inset alpha(@theme_selected_bg_color, 0.5);
+  @define-color liquid_focus_ring alpha(@theme_selected_bg_color, 0.35);
+
+  @define-color liquid_switch mix(@theme_bg_color, @theme_fg_color, 0.20);
+  @define-color liquid_switch_sheen_top rgba(0, 0, 0, 0);
+  @define-color liquid_switch_sheen_bottom rgba(0, 0, 0, 0);
+  @define-color liquid_switch_edge @borders;
+  @define-color liquid_switch_inset rgba(0, 0, 0, 0);
+  @define-color liquid_switch_on_top @theme_selected_bg_color;
+  @define-color liquid_switch_on_edge shade(@theme_selected_bg_color, 0.8);
+  @define-color liquid_switch_on_highlight rgba(0, 0, 0, 0);
+  @define-color liquid_switch_on_glow rgba(0, 0, 0, 0);
+  /* つまみは規則が白で塗る (switch slider)。下端と影は外観によらない値。 */
+  @define-color liquid_knob_bottom #f2f2f4;
+  @define-color liquid_knob_shadow rgba(0, 0, 0, 0.22);
+
+  @define-color liquid_tabstrip @theme_bg_color;
+  @define-color liquid_tabstrip_edge @borders;
+  @define-color liquid_tabstrip_lowline @borders;
+}
+
+/* ライトのテーマ (WhiteSur-Light-macOS) の gtk.css にだけ入る規則。優先度は
+ * テーマのもので、WhiteSur-Light の後ろに置かれる。ダークのテーマには何も
+ * 足さない。
+ *
+ * WhiteSur-Light は headerbar button:not(.combo) の文字を #575757 にしており
+ * (詳細度 0,1,2)、button.suggested-action の白 (0,1,1) より強い。下の規則で
+ * 地を systemBlue にするので、青の上に灰色の字が載る (2026-09-27 に Xvfb で
+ * 確認)。WhiteSur-Dark はもともと白いので要らない。無効のときの色は
+ * WhiteSur に任せる。.flat は地が透明で、WhiteSur-Light の
+ * button.suggested-action.flat (0,2,1) が青い字にするので外す (白にすると
+ * 明るいヘッダーバーの上で消える。2026-09-27 の見直しで確認)。 */
+@media (prefers-color-scheme: light) {
+  headerbar button.suggested-action:not(.flat):not(:disabled) {
+    color: @liquid_accent_fg;
+  }
+
+  /* メニューの項目に触れたとき。WhiteSur-Light は menu > menuitem:hover を
+   * 青い地 (#0860F2) に白い字で描くが、下の menuitem:hover の規則が地を
+   * 薄い灰 (liquid_row_hover) にするので白い字が消える (2026-09-27 の見直しで
+   * 確認)。APPEARANCE.md §5 のメニューと同じく、字は本文の色のままにする。
+   * セレクタは WhiteSur と同じ詳細度で、後ろにあるので勝つ。 */
+  menu > menuitem:hover,
+  menu > menuitem:hover > arrow {
+    color: @liquid_fg;
+  }
+
+  /* サイドバーの選択行。WhiteSur-Light は row:selected label /
+   * row.activatable:selected label の字を #242424 にしており (選択の地が
+   * 薄い灰のため)、下の規則の青い地の上に暗い字が載る (約 2.9:1)。行の
+   * 色 (鍵窓は白、背後の窓は liquid_selected_backdrop_fg) を受け継がせる。 */
+  .navigation-sidebar row:selected label {
+    color: inherit;
+  }
+
+  /* 背後の窓の選択 (#dcdcdc) の上の字。WhiteSur-Light の .view:selected /
+   * treeview.view:selected は白い字のまま。 */
+  .view:selected:backdrop,
+  iconview:selected:backdrop,
+  treeview.view:selected:backdrop {
+    color: @liquid_fg;
+  }
+}
+/* @palette-end */
+
+window {
+  font-size: 13px;
+}
+
+headerbar,
+.titlebar {
+  min-height: 38px;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+headerbar button:not(.titlebutton),
+.titlebar button:not(.titlebutton) {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0 8px;
+}
+
+entry {
+  min-height: 22px;
+  padding: 0 8px;
+  border-radius: 8px;
+}
+
+button:not(.titlebutton) {
+  min-height: 22px;
+  padding: 0 10px;
+  border-radius: 6px;
+}
+
+list row {
+  min-height: 31px;
+}
+
+headerbar .titlebutton,
+.titlebar .titlebutton {
+  min-width: 13px;
+  min-height: 13px;
+  padding: 0;
+  margin: 0 3px;
+  border: 0;
+  border-radius: 999px;
+  background-image: none;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.18);
+  color: rgba(45, 45, 45, 0.88);
+  transition: background-color 120ms ease, box-shadow 120ms ease;
+}
+
+/* macOS 27 の Liquid Glass の陰影 (照り返し)。GTK3 は丸を border-radius で
+ * 作っているので、色の上に照り返しの radial-gradient を 1 枚重ねるだけ。 */
+headerbar .titlebutton.close,
+.titlebar .titlebutton.close,
+headerbar .titlebutton.minimize,
+.titlebar .titlebutton.minimize,
+headerbar .titlebutton.maximize,
+headerbar .titlebutton.restore,
+.titlebar .titlebutton.maximize,
+.titlebar .titlebutton.restore {
+  background-image: radial-gradient(circle at 50% 30%,
+    rgba(255, 255, 255, 0.38) 0, rgba(255, 255, 255, 0) 3.4px);
+}
+
+headerbar .titlebutton.close,
+.titlebar .titlebutton.close {
+  background-color: #ff5f57;
+}
+
+headerbar .titlebutton.minimize,
+.titlebar .titlebutton.minimize {
+  background-color: #febc2e;
+}
+
+headerbar .titlebutton.maximize,
+headerbar .titlebutton.restore,
+.titlebar .titlebutton.maximize,
+.titlebar .titlebutton.restore {
+  background-color: #28c840;
+}
+
+headerbar .titlebutton image,
+.titlebar .titlebutton image {
+  min-width: 8px;
+  min-height: 8px;
+  padding: 0;
+  color: rgba(45, 45, 45, 0.88);
+  opacity: 0;
+  -gtk-icon-effect: none;
+  transition: opacity 100ms ease;
+}
+
+headerbar:hover .titlebutton image,
+.titlebar:hover .titlebutton image,
+headerbar .titlebutton:hover image,
+.titlebar .titlebutton:hover image {
+  opacity: 1;
+}
+
+headerbar .titlebutton:hover,
+.titlebar .titlebutton:hover {
+  box-shadow:
+    inset 0 0 0 1px rgba(0, 0, 0, 0.22),
+    0 1px 2px rgba(0, 0, 0, 0.16);
+}
+
+headerbar .titlebutton:active,
+.titlebar .titlebutton:active {
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.34);
+}
+
+headerbar:backdrop .titlebutton,
+.titlebar:backdrop .titlebutton {
+  background-color: @liquid_traffic_backdrop;
+  background-image: none;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.14);
+  opacity: 0.62;
+}
+
+/* ==================================================================
+ * Liquid Glass material layer for GTK 3 applications.
+ *
+ * Older GTK applications do not consume libadwaita's surface variables, so
+ * shape the same hierarchy directly: opaque-enough content, translucent
+ * navigation, reflected top edges and denser floating menus.
+ * ================================================================== */
+
+window,
+.background {
+  background-color: @liquid_window;
+  color: @liquid_fg;
+}
+
+window:backdrop,
+.background:backdrop {
+  background-color: @liquid_window;
+}
+
+/* DING (Desktop Icons NG) draws the full-monitor desktop surface as a
+   GtkWindow with the CSS class "desktopwindow".  The Shell composites the
+   wallpaper behind it, so the window itself must be fully transparent in
+   both focused and backdrop states.  Without this override the generic
+   window/.background rules above paint an opaque fill that hides the
+   wallpaper.  Ordinary application windows and menus remain styled. */
+window.desktopwindow,
+window.desktopwindow:backdrop {
+  background-color: transparent;
+  background-image: none;
+}
+
+headerbar,
+.titlebar,
+toolbar,
+.toolbar,
+searchbar,
+actionbar {
+  background-color: @liquid_chrome;
+  background-image: linear-gradient(to bottom,
+    @liquid_chrome_sheen_top,
+    @liquid_chrome_sheen_bottom);
+  border-color: @liquid_chrome_edge;
+  box-shadow:
+    inset 0 1px @liquid_chrome_highlight,
+    inset 0 -1px @liquid_chrome_lowline,
+    0 3px 12px @liquid_chrome_shadow;
+}
+
+headerbar:backdrop,
+.titlebar:backdrop,
+toolbar:backdrop,
+.toolbar:backdrop {
+  background-color: @liquid_chrome_backdrop;
+  background-image: linear-gradient(to bottom,
+    @liquid_chrome_backdrop_sheen_top,
+    @liquid_chrome_backdrop_sheen_bottom);
+  box-shadow: inset 0 -1px @liquid_chrome_backdrop_lowline;
+}
+
+.sidebar,
+placessidebar,
+.navigation-sidebar {
+  background-color: @liquid_sidebar;
+  background-image: linear-gradient(to bottom right,
+    @liquid_sidebar_sheen_top,
+    @liquid_sidebar_sheen_bottom);
+  border-color: @liquid_sidebar_edge;
+  box-shadow:
+    inset -1px 0 @liquid_sidebar_highlight,
+    5px 0 20px @liquid_sidebar_shadow;
+}
+
+.view,
+textview text,
+treeview,
+iconview {
+  background-color: @liquid_view;
+}
+
+/* 上の規則は USER 優先度なので WhiteSur の選択の地 (.view:selected) にも
+ * 勝つ。選択の地はパレットの liquid_view_selected (ダークは liquid_view と
+ * 同じ値) で塗り直す。 */
+.view:selected,
+iconview:selected,
+treeview.view:selected {
+  background-color: @liquid_view_selected;
+  color: @liquid_accent_fg;
+}
+
+.view:selected label,
+.view:selected image,
+iconview:selected label,
+iconview:selected image,
+treeview.view:selected label,
+treeview.view:selected image {
+  color: @liquid_accent_fg;
+}
+
+.view:selected:backdrop,
+iconview:selected:backdrop {
+  background-color: @liquid_view_selected_backdrop;
+}
+
+/* 2026-09-27 にツールチップを別の規則へ分けた。ダークではどちらも以前の
+ * 1 つの規則と同じ値になる。 */
+popover.background,
+popover > contents,
+menu,
+.menu,
+dialog,
+messagedialog {
+  background-color: @liquid_floating;
+  background-image: linear-gradient(to bottom,
+    @liquid_floating_sheen_top,
+    @liquid_floating_sheen_bottom);
+  border: 1px solid @liquid_floating_edge;
+  border-radius: 16px;
+  box-shadow:
+    inset 0 1px @liquid_floating_highlight,
+    inset 0 -1px @liquid_floating_lowline,
+    0 18px 46px @liquid_floating_shadow;
+}
+
+/* popover.background.osd (OSD の音量などの吹き出し) も、WhiteSur が外観に
+ * よらず明るい字で描くので暗いガラスにする。ダークでは上の規則と同じ値
+ * (liquid_tooltip* は liquid_floating* のダークの値と同じ)。
+ *
+ * GTK3 のツールチップの要素は tooltip.background (クラス background 付き)。
+ * 要素名だけの tooltip (詳細度 0,0,1) では上の window, .background の規則
+ * (0,1,0) と .background:backdrop (0,2,0) に負け、地が窓の色になる。ライト
+ * では明るい地に WhiteSur の明るい字 (#d3d7df) が載って字が消えた
+ * (2026-09-28。GTK の地の色を描いて測る Google Chrome のツールチップも同じ
+ * 色になった)。tooltip.background (0,1,1) と tooltip.background:backdrop
+ * (0,2,1) で勝たせる。ringo-verify gtk-palette の TooltipBackground が確かめる。 */
+tooltip.background,
+tooltip.background:backdrop,
+tooltip,
+.tooltip,
+popover.background.osd {
+  background-color: @liquid_tooltip;
+  background-image: linear-gradient(to bottom,
+    @liquid_tooltip_sheen_top,
+    @liquid_tooltip_sheen_bottom);
+  border: 1px solid @liquid_tooltip_edge;
+  border-radius: 16px;
+  box-shadow:
+    inset 0 1px @liquid_tooltip_highlight,
+    inset 0 -1px @liquid_tooltip_lowline,
+    0 18px 46px @liquid_tooltip_shadow;
+}
+
+/* ツールチップの窓は、ツールチップ自身の影の分の余白を持たない (GTK3 は窓の
+ * 影の余白を decoration の影から決める。gtk/gtkwindow.c の get_shadow_width)。
+ * 上の 0 18px 46px の外側の影は窓の端で四角く切れ、丸いツールチップのまわりに
+ * 灰色の四角が見えた (2026-09-28。ライトでもダークでも)。ツールチップは内側の
+ * 線だけにする。セレクタは上と同じ詳細度で、後ろにあるので勝つ
+ * (popover.background.osd は含めない)。
+ *
+ * 窓の影は WhiteSur の tooltip.csd decoration (0 1px 3px、角 12px) だけが
+ * 付ける (Adwaita・HighContrast は影なし)。GTK3 は外側の影を decoration 自身の
+ * 角丸の外にだけ塗るので、ツールチップ (16px) と角がずれると角に細い隙間が
+ * 残る。角だけを合わせる (半径は影の余白を変えない)。 */
+tooltip.background,
+tooltip.background:backdrop,
+tooltip,
+.tooltip {
+  box-shadow:
+    inset 0 1px @liquid_tooltip_highlight,
+    inset 0 -1px @liquid_tooltip_lowline;
+}
+
+tooltip.csd decoration {
+  border-radius: 16px;
+}
+
+menuitem,
+.menuitem,
+.navigation-sidebar row {
+  border-radius: 8px;
+  transition: background-color 120ms ease;
+}
+
+/* メニューとサイドバーは以前 1 つの規則だった。代わりのパレットで地の色を
+ * 分けるため (liquid_menu_hover の注記)、2026-09-27 に名前ごと分けた。
+ * 詳細度も並びも変えていないので、WhiteSur-*-macOS では同じ値のまま。 */
+menuitem:hover,
+.menuitem:hover {
+  background-color: @liquid_menu_hover;
+}
+
+.navigation-sidebar row:hover {
+  background-color: @liquid_row_hover;
+}
+
+.navigation-sidebar row:selected,
+menuitem:selected,
+.menuitem:selected {
+  background-color: @liquid_selected;
+  color: @liquid_accent_fg;
+}
+
+/* 背後の窓の選択行 (APPEARANCE.md §5 の #dcdcdc と本文の色)。ダークの値は
+ * すぐ上の規則と同じ。 */
+.navigation-sidebar row:selected:backdrop {
+  background-color: @liquid_selected_backdrop;
+  color: @liquid_selected_backdrop_fg;
+}
+
+/* DING のネイティブ・コンテキストメニュー (背景を右クリック / ファイルの
+ * 右クリック / 並び替えのサブメニュー)。desktopIconsUtil.js が Gtk.Menu と
+ * そのポップアップ GtkWindow へ desktopmenu クラスを付ける (実行時で確認)。
+ * 実機のルート CSS 経路は window.background.csd.popup.desktopmenu。
+ *
+ * 上の汎用 window, .background (USER 800) がルートを @liquid_window で不透明に
+ * 塗ると、その内側の角丸メニューのまわりが四角い地で見える。ルート
+ * (window.desktopmenu) とその :backdrop を完全に透明へ。内側の menu だけが
+ * 半透明のガラス面を描く。
+ *
+ * 半径 16px はこのテーマの設計上の選択 (Apple の実測ピクセルではない)。
+ * 参考: https://developer.apple.com/design/human-interface-guidelines/materials
+ *
+ * 外側の影は decoration 側へ置く (GTK は decoration の影の分だけ窓に余白を
+ * 確保する。get_shadow_width)。内側の menu 自体に外側の影を付けると、影が
+ * 窓の端で四角く切れて丸角のまわりに灰色の帯が残る (ツールチップで踏んだ
+ * 罠と同じ)。だから menu からは外側の影を外し、影は decoration だけに持つ。
+ * decoration の角も 16px に揃え、影とガラス面の角をずらさない。
+ *
+ * box-shadow は上書きしない: DING は map 時にのみ desktopmenu クラスを付ける
+ * ため、初回 map で box-shadow を差し替えると CSD の影の余白 (shadow extents)
+ * が変わり、初回のみ巨大な空白付きで描画される (460x580 vs 再表示 284x404)。
+ * 既存の WhiteSur ネイティブ box-shadow をそのまま残すことで extents が安定
+ * し、初回から正しいサイズになる。 */
+window.desktopmenu,
+window.desktopmenu:backdrop {
+  background-color: transparent;
+  background-image: none;
+}
+
+window.desktopmenu.csd decoration,
+window.desktopmenu.csd:backdrop decoration {
+  border-radius: 16px;
+}
+
+menu.desktopmenu {
+  background-color: alpha(@liquid_floating, 0.60);
+  background-image: linear-gradient(to bottom,
+    @liquid_floating_sheen_top,
+    @liquid_floating_sheen_bottom);
+  border: 1px solid @liquid_floating_edge;
+  border-radius: 16px;
+  padding: 6px;
+  /* 内側の光沢 (上 1px ハイライト / 下 1px ローライン) だけ残す。外側の影は
+   * 上の decoration が持つので、ここでは付けない (四角く切れないため)。 */
+  box-shadow:
+    inset 0 1px @liquid_floating_highlight,
+    inset 0 -1px @liquid_floating_lowline;
+}
+
+/* メニュー項目は WhiteSur の明るい字が半透明のガラス面に載ると消える
+ * (ライトで特に)。前景を @liquid_fg に固定し、ホバー / 選択は既存のパレット
+ * のまま読めるようにする。半径は面の 16px より小さく (8px) して内側に収める。 */
+menu.desktopmenu menuitem {
+  border-radius: 8px;
+  padding: 5px 10px;
+  color: @liquid_fg;
+}
+
+menu.desktopmenu menuitem:hover {
+  background-color: @liquid_menu_hover;
+  color: @liquid_fg;
+}
+
+menu.desktopmenu menuitem:disabled,
+menu.desktopmenu menuitem:disabled label {
+  color: alpha(@liquid_fg, 0.40);
+}
+
+menu.desktopmenu menuitem:selected,
+menu.desktopmenu menuitem:hover:selected {
+  background-color: @liquid_selected;
+  color: @liquid_accent_fg;
+}
+
+menu.desktopmenu menuitem:selected label,
+menu.desktopmenu menuitem:hover:selected label {
+  color: @liquid_accent_fg;
+}
+
+button:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action) {
+  background-color: @liquid_button;
+  background-image: linear-gradient(to bottom,
+    @liquid_button_sheen_top,
+    @liquid_button_sheen_bottom);
+  border: 1px solid @liquid_button_edge;
+  border-radius: 7px;
+  box-shadow:
+    inset 0 1px @liquid_button_highlight,
+    0 2px 7px @liquid_button_shadow;
+  transition: background-color 140ms ease, border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+button.flat:not(.titlebutton) {
+  background-color: transparent;
+  background-image: none;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+/* Match the glass base's specificity so filled buttons really react to hover
+ * and press. Keep the light-theme checked colours and dark OSD exceptions
+ * below; their foreground colours depend on those surfaces. */
+button:not(.titlebutton):hover,
+button:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action):hover {
+  background-color: @liquid_button_hover;
+  border-color: @liquid_button_hover_edge;
+  box-shadow:
+    inset 0 1px @liquid_button_hover_highlight,
+    0 4px 12px @liquid_button_hover_shadow;
+}
+
+button:not(.titlebutton):active,
+button:not(.titlebutton):checked,
+button:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action):active,
+button:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action):checked {
+  background-color: @liquid_button_active;
+  border-color: @liquid_button_active_edge;
+  box-shadow: inset 0 1px 3px @liquid_button_active_inset;
+}
+
+/* ここから下のボタンの規則は 2026-09-27 の見直しで足した。どれも上の規則の
+ * どれかより詳細度が高く、ダークでは、いまその状態で勝っている上の規則と
+ * 同じ値に解決される (パレットのダークの値を参照)。ライトでだけ地が変わり、
+ * WhiteSur-Light が持つ字の色と合う。
+ *
+ * 押した・入 (詳細度 0,5,1 は汎用の地の規則 0,4,1 に勝つ)。 */
+button:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action):active,
+button:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action):checked {
+  background-color: @liquid_button_checked;
+  background-image: linear-gradient(to bottom,
+    @liquid_button_checked_sheen_top,
+    @liquid_button_checked_sheen_bottom);
+}
+
+button:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action):active:not(:disabled),
+button:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action):checked:not(:disabled),
+button:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action):active:not(:disabled) label,
+button:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action):checked:not(:disabled) label {
+  color: @liquid_accent_fg;
+}
+
+/* WhiteSur-Light が灰色の字にしている場所は薄い灰の地。.combo は WhiteSur の
+ * ヘッダーバーの規則から外れて白い字になるので、青のまま。button.osd は
+ * 下の OSD の規則に任せる。 */
+headerbar button:not(.titlebutton):not(.flat):not(.combo):not(.osd):not(.suggested-action):not(.destructive-action):active,
+headerbar button:not(.titlebutton):not(.flat):not(.combo):not(.osd):not(.suggested-action):not(.destructive-action):checked,
+viewswitcher button:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action):active,
+viewswitcher button:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action):checked,
+treeview.view > header > button:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action):active {
+  background-color: @liquid_button_checked_tint;
+}
+
+/* 下の .flat の規則と同じ詳細度で、それより前に置く (平らなボタンの
+ * 押した・入はそちらが勝つ。ダークで以前の :active が :hover に勝って
+ * いたのと同じ順)。 */
+button.suggested-action:not(.titlebutton):hover {
+  background-color: @liquid_suggested_hover;
+}
+
+button.suggested-action:not(.titlebutton):active,
+button.suggested-action:not(.titlebutton):checked {
+  background-color: @liquid_suggested_active;
+}
+
+button.flat:not(.titlebutton):active,
+button.flat:not(.titlebutton):checked {
+  background-color: @liquid_button_flat_checked;
+}
+
+/* 暗い OSD の上のボタン (パレットの liquid_dark_button* を参照)。上の汎用の
+ * 規則と同じ形で、.osd の分だけ詳細度が 1 つ高い。 */
+.osd button:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action),
+button.osd:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action) {
+  background-color: @liquid_dark_button;
+  background-image: linear-gradient(to bottom,
+    @liquid_dark_button_sheen_top,
+    @liquid_dark_button_sheen_bottom);
+  border: 1px solid @liquid_dark_button_edge;
+  box-shadow:
+    inset 0 1px @liquid_dark_button_highlight,
+    0 2px 7px @liquid_dark_button_shadow;
+}
+
+/* 同じ詳細度で後ろにあるので、button.osd の地だけ上の規則に勝つ。 */
+button.osd:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action) {
+  background-color: @liquid_osd_button;
+}
+
+.osd button:not(.titlebutton):hover,
+button.osd:not(.titlebutton):hover,
+.osd button:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action):hover,
+button.osd:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action):hover {
+  background-color: @liquid_dark_button_hover;
+  border-color: @liquid_dark_button_hover_edge;
+  box-shadow:
+    inset 0 1px @liquid_dark_button_hover_highlight,
+    0 4px 12px @liquid_dark_button_hover_shadow;
+}
+
+.osd button:not(.titlebutton):active,
+.osd button:not(.titlebutton):checked,
+button.osd:not(.titlebutton):active,
+button.osd:not(.titlebutton):checked,
+.osd button:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action):active,
+.osd button:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action):checked,
+button.osd:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action):active,
+button.osd:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action):checked {
+  background-color: @liquid_dark_button_active;
+  border-color: @liquid_dark_button_active_edge;
+  box-shadow: inset 0 1px 3px @liquid_dark_button_active_inset;
+}
+
+button.destructive-action:not(.titlebutton):hover {
+  background-color: @liquid_destructive_hover;
+}
+
+button.destructive-action:not(.titlebutton):active,
+button.destructive-action:not(.titlebutton):checked {
+  background-color: @liquid_destructive_active;
+}
+
+button.suggested-action {
+  background-color: @liquid_accent;
+  background-image: linear-gradient(to bottom, @liquid_accent_sheen_top, @liquid_accent_sheen_bottom);
+  border-color: @liquid_accent_edge;
+  box-shadow:
+    inset 0 1px @liquid_accent_highlight,
+    0 5px 15px @liquid_accent_glow;
+}
+
+button.suggested-action:not(:disabled),
+button.suggested-action:not(:disabled) label {
+  color: @liquid_accent_fg;
+}
+
+entry,
+spinbutton,
+combobox button {
+  background-color: @liquid_field;
+  background-image: linear-gradient(to bottom,
+    @liquid_field_sheen_top,
+    @liquid_field_sheen_bottom);
+  border: 1px solid @liquid_field_edge;
+  border-radius: 9px;
+  box-shadow:
+    inset 0 1px 2px @liquid_field_inset,
+    0 1px @liquid_field_underlight;
+}
+
+entry:focus,
+spinbutton:focus,
+combobox button:focus {
+  border-color: @liquid_focus_edge;
+  box-shadow:
+    inset 0 0 0 1px @liquid_focus_inset,
+    0 0 0 3px @liquid_focus_ring;
+}
+
+switch {
+  background-color: @liquid_switch;
+  background-image: linear-gradient(to bottom,
+    @liquid_switch_sheen_top,
+    @liquid_switch_sheen_bottom);
+  border: 1px solid @liquid_switch_edge;
+  border-radius: 9999px;
+  box-shadow: inset 0 1px 2px @liquid_switch_inset;
+}
+
+switch:checked {
+  background-color: @liquid_accent;
+  background-image: linear-gradient(to bottom, @liquid_switch_on_top, @liquid_accent_sheen_bottom);
+  border-color: @liquid_switch_on_edge;
+  box-shadow:
+    inset 0 1px @liquid_switch_on_highlight,
+    0 3px 10px @liquid_switch_on_glow;
+}
+
+switch slider {
+  background-color: rgba(255, 255, 255, 0.96);
+  background-image: linear-gradient(to bottom, white, @liquid_knob_bottom);
+  box-shadow:
+    inset 0 1px rgba(255, 255, 255, 0.80),
+    0 2px 5px @liquid_knob_shadow;
+}
+
+notebook > header,
+notebook > stack {
+  border-color: @liquid_tabstrip_edge;
+}
+
+notebook > header {
+  background-color: @liquid_tabstrip;
+  box-shadow: inset 0 -1px @liquid_tabstrip_lowline;
+}
+
+/* Shared glass motion. Animate paint, never geometry: neighbouring controls
+ * must not move when the pointer crosses a toolbar. GtkSettings' animation
+ * preference continues to govern these CSS transitions. */
+headerbar,
+.titlebar,
+.navigation-sidebar,
+entry,
+spinbutton,
+switch,
+switch slider,
+notebook > header tab,
+list row {
+  transition: background-color 180ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    border-color 180ms ease-out, box-shadow 180ms ease-out;
+}
+
+headerbar button:not(.titlebutton):not(.suggested-action):not(.destructive-action),
+.titlebar button:not(.titlebutton):not(.suggested-action):not(.destructive-action) {
+  border-radius: 999px;
+}
+
+/* Sliders share the switches' white glass knob and accent-filled channel. */
+scale trough,
+progressbar trough {
+  background-color: @liquid_field;
+  background-image: none;
+  border: 1px solid @liquid_field_edge;
+  border-radius: 999px;
+  box-shadow: inset 0 1px 2px @liquid_field_inset;
+}
+
+scale highlight,
+progressbar progress {
+  background-color: @liquid_accent;
+  background-image: linear-gradient(to bottom,
+    @liquid_accent_sheen_top, @liquid_accent_sheen_bottom);
+  border-radius: 999px;
+  border-color: @liquid_accent_edge;
+  box-shadow: inset 0 1px @liquid_accent_highlight;
+}
+
+scale slider {
+  min-width: 16px;
+  min-height: 16px;
+  background-color: white;
+  background-image: linear-gradient(to bottom, white, @liquid_knob_bottom);
+  border: 1px solid @liquid_button_edge;
+  border-radius: 999px;
+  box-shadow: inset 0 1px rgba(255, 255, 255, 0.8),
+    0 2px 5px @liquid_knob_shadow;
+  transition: border-color 160ms ease-out, box-shadow 160ms ease-out;
+}
+
+scale slider:hover,
+scale slider:active {
+  border-color: @liquid_focus_edge;
+  box-shadow: inset 0 1px rgba(255, 255, 255, 0.8),
+    0 2px 5px @liquid_knob_shadow, 0 0 0 3px @liquid_accent_glow;
+}

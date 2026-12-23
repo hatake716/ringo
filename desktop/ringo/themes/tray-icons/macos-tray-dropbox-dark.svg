@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Filled facets retain Dropbox recognition while matching menu-bar weight. -->
+  <g fill="#f5f5f7">
+    <path d="m4.38 2.3 3.12 2.03-2.13 1.86-3.12-2.04Z"/>
+    <path d="m11.62 2.3 2.13 1.85-3.12 2.04L8.5 4.33Z"/>
+    <path d="m5.37 6.77 2.13 1.86-3.12 2.04-2.13-1.86Z"/>
+    <path d="m10.63 6.77 3.12 2.04-2.13 1.86L8.5 8.63Z"/>
+    <path d="m5.02 11.33 2.98 1.9 2.98-1.9-1.05-.7L8 11.86l-1.93-1.23Z" opacity=".76"/>
+  </g>
+</svg>

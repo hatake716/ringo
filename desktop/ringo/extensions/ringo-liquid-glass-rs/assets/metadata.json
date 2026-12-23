@@ -1,0 +1,15 @@
+{
+  "name": "リキッドグラス",
+  "description": "デスクトップのガラス効果、透明度、影、アニメーションを調整します。",
+  "uuid": "liquid-glass@ringo.local",
+  "settings-schema": "org.ringo.shell.extensions.liquid-glass",
+  "shell-version": [
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51"
+  ],
+  "url": "https://github.com/ryohsuke1231/liquid-glass"
+}

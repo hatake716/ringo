@@ -1,0 +1,13 @@
+[package]
+name = "outbound-monitor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "outbound-monitor"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"

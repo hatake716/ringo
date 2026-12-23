@@ -1,0 +1,126 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 「このコンピュータについて」の上部に出す機器の絵。自作。
+     細い縁のモニターと、その右奥に置いたミドルタワー。特定の製品の意匠は
+     なぞっていない。暗いガラスの窓の上に置くので、縁には明るい線を入れて
+     背景から浮かせている。
+     ライトの窓では about_this_computer.py の LIGHT_ILLUSTRATION_CSS を
+     librsvg の set_stylesheet で重ね、接地影 (class="ground-core") を薄める。
+     明るい面の上では 0.55 の黒は重すぎる。明るい縁の線は白い地に溶けるだけで
+     害が無いので、そのままにしてある。 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="150" viewBox="0 0 240 150">
+  <defs>
+    <radialGradient id="ground" cx="0.5" cy="0.5" r="0.5">
+      <stop class="ground-core" offset="0" stop-color="#000" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#000" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- タワー -->
+    <linearGradient id="tower-front" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#454a56"/>
+      <stop offset="1" stop-color="#23262e"/>
+    </linearGradient>
+    <linearGradient id="tower-side" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#2a2d35"/>
+      <stop offset="1" stop-color="#16181d"/>
+    </linearGradient>
+    <pattern id="mesh" width="3" height="3" patternUnits="userSpaceOnUse">
+      <rect width="3" height="3" fill="#1b1d23"/>
+      <circle cx="1.5" cy="1.5" r="0.75" fill="#5a606d" fill-opacity="0.55"/>
+    </pattern>
+    <filter id="glow" x="-2" y="-0.2" width="5" height="1.4">
+      <feGaussianBlur stdDeviation="1.6"/>
+    </filter>
+
+    <!-- モニター -->
+    <linearGradient id="bezel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3a3e48"/>
+      <stop offset="1" stop-color="#15171c"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#071a45"/>
+      <stop offset="0.48" stop-color="#0a5ad6"/>
+      <stop offset="1" stop-color="#46c1ff"/>
+    </linearGradient>
+    <radialGradient id="screen-glow" cx="0.78" cy="0.22" r="0.6">
+      <stop offset="0" stop-color="#9fe0ff" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#9fe0ff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="glare" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity="0.16"/>
+      <stop offset="0.5" stop-color="#fff" stop-opacity="0.02"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="metal" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#6d737d"/>
+      <stop offset="0.45" stop-color="#b8bec7"/>
+      <stop offset="1" stop-color="#5f656f"/>
+    </linearGradient>
+    <linearGradient id="base" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#c9ced6"/>
+      <stop offset="1" stop-color="#6f757f"/>
+    </linearGradient>
+    <clipPath id="screen-clip">
+      <rect x="15" y="13" width="166" height="100" rx="3"/>
+    </clipPath>
+  </defs>
+
+  <!-- 接地影 -->
+  <ellipse cx="118" cy="138" rx="104" ry="7" fill="url(#ground)"/>
+
+  <!-- タワー (モニターの右奥) -->
+  <g>
+    <path d="M214 34 L224 28 L224 128 L214 134 Z" fill="url(#tower-side)"/>
+    <path d="M170 34 L180 28 L224 28 L214 34 Z" fill="#4c5260"/>
+    <rect x="170" y="34" width="44" height="100" rx="3" fill="url(#tower-front)"/>
+    <rect x="170.5" y="34.5" width="43" height="99" rx="2.5" fill="none"
+          stroke="#fff" stroke-opacity="0.16"/>
+    <rect x="189" y="44" width="19" height="66" rx="2" fill="url(#mesh)"/>
+    <rect x="189" y="44" width="19" height="66" rx="2" fill="none"
+          stroke="#000" stroke-opacity="0.35"/>
+    <!-- 前面の光る帯。窓のアクセント色 (#0a84ff) と揃える -->
+    <rect x="209.2" y="44" width="1.8" height="66" rx="0.9" fill="#0a84ff" filter="url(#glow)"/>
+    <rect x="209.6" y="44" width="1" height="66" rx="0.5" fill="#7cc2ff"/>
+    <circle cx="198.5" cy="121" r="3.2" fill="#2a2e36" stroke="#fff" stroke-opacity="0.35" stroke-width="0.8"/>
+    <circle cx="198.5" cy="121" r="1.1" fill="#0a84ff"/>
+  </g>
+
+  <!-- スタンド -->
+  <path d="M90 116 L106 116 L109 131 L87 131 Z" fill="url(#metal)"/>
+  <rect x="62" y="130" width="72" height="6" rx="3" fill="url(#base)"/>
+  <rect x="64" y="130.3" width="68" height="1" rx="0.5" fill="#fff" fill-opacity="0.55"/>
+
+  <!-- モニター本体 -->
+  <rect x="10" y="8" width="176" height="110" rx="7" fill="url(#bezel)"/>
+  <rect x="10.5" y="8.5" width="175" height="109" rx="6.5" fill="none"
+        stroke="#fff" stroke-opacity="0.24"/>
+
+  <!-- 画面 -->
+  <g clip-path="url(#screen-clip)">
+    <rect x="15" y="13" width="166" height="100" fill="url(#screen)"/>
+    <rect x="15" y="13" width="166" height="100" fill="url(#screen-glow)"/>
+    <path d="M15 92 C 52 70, 92 104, 132 80 S 172 58, 181 64 L181 113 L15 113 Z"
+          fill="#fff" fill-opacity="0.10"/>
+    <path d="M15 102 C 60 86, 100 114, 142 96 S 175 84, 181 88 L181 113 L15 113 Z"
+          fill="#fff" fill-opacity="0.12"/>
+    <!-- 上端のメニューバーと、下端の Dock -->
+    <rect x="15" y="13" width="166" height="5" fill="#000" fill-opacity="0.28"/>
+    <circle cx="20" cy="15.5" r="1.2" fill="#fff" fill-opacity="0.85"/>
+    <rect x="24" y="14.8" width="10" height="1.4" rx="0.7" fill="#fff" fill-opacity="0.6"/>
+    <rect x="37" y="14.8" width="8" height="1.4" rx="0.7" fill="#fff" fill-opacity="0.45"/>
+    <rect x="160" y="14.8" width="16" height="1.4" rx="0.7" fill="#fff" fill-opacity="0.6"/>
+    <rect x="67" y="102" width="62" height="8" rx="3" fill="#fff" fill-opacity="0.22"
+          stroke="#fff" stroke-opacity="0.35" stroke-width="0.5"/>
+    <rect x="70" y="103.5" width="5" height="5" rx="1.3" fill="#ff9f0a"/>
+    <rect x="77.5" y="103.5" width="5" height="5" rx="1.3" fill="#30d158"/>
+    <rect x="85" y="103.5" width="5" height="5" rx="1.3" fill="#fff"/>
+    <rect x="92.5" y="103.5" width="5" height="5" rx="1.3" fill="#bf5af2"/>
+    <rect x="100" y="103.5" width="5" height="5" rx="1.3" fill="#ff453a"/>
+    <rect x="107.5" y="103.5" width="5" height="5" rx="1.3" fill="#64d2ff"/>
+    <rect x="115" y="103.5" width="5" height="5" rx="1.3" fill="#8e8e93"/>
+    <rect x="122.5" y="103.5" width="4" height="5" rx="1.3" fill="#ffd60a"/>
+    <!-- 画面のガラスの映り込み -->
+    <path d="M15 13 L110 13 L15 78 Z" fill="url(#glare)"/>
+  </g>
+  <rect x="15" y="13" width="166" height="100" rx="3" fill="none"
+        stroke="#000" stroke-opacity="0.5" stroke-width="0.8"/>
+</svg>

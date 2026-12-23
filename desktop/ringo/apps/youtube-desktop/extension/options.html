@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>YouTube 設定</title>
+<link rel="stylesheet" href="options.css">
+</head>
+<body>
+<main>
+<h1>YouTube 設定</h1>
+
+<h2>地域とカテゴリ</h2>
+<label for="region">地域</label>
+<select id="region">
+<option value="JP">日本</option>
+<option value="US">米国</option>
+<option value="GB">英国</option>
+<option value="KR">韓国</option>
+<option value="TW">台湾</option>
+<option value="DE">ドイツ</option>
+<option value="FR">フランス</option>
+<option value="IN">インド</option>
+<option value="BR">ブラジル</option>
+<option value="CA">カナダ</option>
+<option value="AU">オーストラリア</option>
+</select>
+
+<label for="category">カテゴリ</label>
+<select id="category">
+<option value="music">音楽（地域別増加率）</option>
+<option value="gaming">ゲーム（観測増加数）</option>
+<option value="movies">映画（公式急上昇）</option>
+<option value="all">公式人気（API）</option>
+</select>
+
+<h2>自動機能</h2>
+<label for="autoAudio">自動音声選択</label>
+<input type="checkbox" id="autoAudio">
+
+<label for="autoSummary">自動要約</label>
+<input type="checkbox" id="autoSummary">
+
+<h2>API設定</h2>
+<label for="youtubeApiKey">YouTube APIキー</label>
+<input type="password" id="youtubeApiKey" autocomplete="off">
+
+<h2>操作</h2>
+<button type="button" id="save">保存</button>
+<button type="button" id="connect">接続</button>
+<button type="button" id="clearCache">キャッシュ削除</button>
+
+<div id="status" role="status"></div>
+
+<h2>情報</h2>
+<p>通常はGoogleアカウントのWebサインインAPIキーは不要です。接続はこのアプリ専用プロファイル内で開きます。自動要約は現在の公開動画URLとタイトルをGeminiへ送信します。Geminiが必要とするYouTube接続アプリ/アクティビティ保持は人間が手動で有効化してください。アカウント設定は変更しません。</p>
+<p>地域ランキング：音楽はキーなしで最新利用可能日（リアルタイムではない）の毎日のgrowthPercent、ゲームは選択地域候補動画の5分後のグローバルビュー増分、映画は公式順序。DataAPIは全カテゴリ時のみ任意フィールドであり、全ジャンル対応を主張しません。</p>
+<p>APIキーはローカルのみ保存しWebページへ注入しません。空欄保存でキー削除。</p>
+<p>プライバシー：AIは誤る可能性あり、アカウントは専用プロファイル維持、キャッシュ削除は要約のみでクッキーは削除しません。</p>
+
+<a href="https://support.google.com/gemini/answer/16622858?hl=ja">Geminiサポート</a>
+<a href="https://support.google.com/youtube/answer/13339776?hl=ja">YouTubeサポート</a>
+<a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com">APIコンソール</a>
+
+<script src="options.js"></script>
+</main>
+</body>
+</html>

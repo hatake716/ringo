@@ -1,0 +1,53 @@
+[package]
+name = "desktop-tools-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Rust runtime & build tools for macOS appearance sync, tuigreet theme sync, app icon normalization, and Pulsar metadata/schema helpers"
+
+[lib]
+name = "desktop_tools_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ringo-appearance-apply"
+path = "src/bin/macos_appearance_apply.rs"
+
+[[bin]]
+name = "ringo-normalize-app-icons"
+path = "src/bin/macos_normalize_app_icons.rs"
+
+[[bin]]
+name = "ringo-build-tool"
+path = "src/bin/pulsar_build_tool.rs"
+
+[[bin]]
+name = "ringo-apply-helper"
+path = "src/bin/ringo_apply_helper.rs"
+
+[[bin]]
+name = "ringo-verify"
+path = "src/bin/ringo_verify.rs"
+
+[[bin]]
+name = "ringo-tuigreet-theme-sync"
+path = "src/bin/ringo_tuigreet_theme_sync.rs"
+
+[dependencies]
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "webp"] }
+libc = "0.2"
+resvg = "0.45"
+ringo-common = { path = "../ringo-common" }
+roxmltree = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

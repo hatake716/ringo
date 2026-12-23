@@ -1,0 +1,32 @@
+[package]
+name = "agent-memory-manager"
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "agent-memory-manager-bin"
+path = "src/main.rs"
+
+[dependencies]
+adw.workspace = true
+agent-memory-core = { path = "../agent-memory-core" }
+app-common = { path = "../app-common" }
+chrono.workspace = true
+common-glass = { path = "../common-glass" }
+gio.workspace = true
+glib.workspace = true
+gtk.workspace = true
+libc.workspace = true
+pango.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+similar.workspace = true
+toml.workspace = true
+unicode-general-category.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,55 @@
+Android ミラーリング (pkgs/android-mirroring.nix) 用の scrcpy 5.0.1 への修正。
+
+キーボードを物理キーボード (--keyboard=uhid) として端末へ渡すとき、PC 側の
+入力メソッドを使わない。scrcpy は画面を作るときに必ず SDL_StartTextInput を
+呼ぶ。SDL3 は GNOME (Wayland) ではこれで text-input-v3 を有効にし、Mutter は
+その窓のキーを入力メソッド (fcitx5 が IBus の口で受ける) へ回す。日本語入力の
+状態だとキーが変換に吸われ、UHID のキーボードには届かない。物理キーボードの
+ときは文字の組み立ては端末側の入力メソッド (Gboard) が行うので、PC 側は止める。
+
+SDL にはこれを止めるヒントが無い (SDL_waylandvideo.c は text_input_manager を
+無条件に使う) ため、ソースで止める。上流の scrcpy.c が変わって当たらなく
+なったら、ビルドが落ちる。
+
+--- a/app/src/scrcpy.c
++++ b/app/src/scrcpy.c
+@@ -849,2 +849,12 @@
+         screen_initialized = true;
++
++        // NixOS android-mirroring: with a physical (UHID/AOA) keyboard, the
++        // device's own input method composes the text. The screen always
++        // starts SDL text input, which on Wayland enables text-input-v3: the
++        // desktop input method (fcitx5 on GNOME) then consumes the key events
++        // while composing, and the device never receives them.
++        if (options->keyboard_input_mode == SC_KEYBOARD_INPUT_MODE_UHID
++                || options->keyboard_input_mode == SC_KEYBOARD_INPUT_MODE_AOA) {
++            SDL_StopTextInput(s->screen.window);
++        }
+     }
+--- a/app/src/screen.h
++++ b/app/src/screen.h
+@@ -51,2 +51,4 @@
+     struct sc_texture tex;
++    // First successful hardware frame readiness marker already logged
++    bool hw_texture_logged;
+     struct sc_input_manager im;
+--- a/app/src/screen.c
++++ b/app/src/screen.c
+@@ -522,2 +522,3 @@
+     screen->resize_pending = false;
++    screen->hw_texture_logged = false;
+     screen->window_shown = false;
+@@ -987,2 +988,13 @@
+         return false;
++    }
++
++    // Software interop already logs the marker. For hardware, we log it once
++    // after a successful update. A failed import can allocate a texture and
++    // retry; tracking allocation alone would miss the readiness signal on
++    // subsequent successes.
++    if (!screen->hw_texture_logged
++            && sc_texture_get_hw_type(&screen->tex) != AV_HWDEVICE_TYPE_NONE) {
++        LOGI("Texture: %ux%u", (unsigned)new_frame_size.width,
++             (unsigned)new_frame_size.height);
++        screen->hw_texture_logged = true;
+     }

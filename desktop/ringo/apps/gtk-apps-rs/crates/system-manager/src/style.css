@@ -1,0 +1,851 @@
+/*
+ * システム管理 (system-manager) — macOS Tahoe (26/27) Liquid Glass Stylesheet
+ *
+ * 読み込みは STYLE_PROVIDER_PRIORITY_USER + 1 (801)。
+ * ~/.config/gtk-4.0/gtk.css (gtk4-macos.css + matugen-colors.css) が USER (800) で
+ * headerbar / sidebar / button / progressbar 等を塗るため、独自に描画する要素は
+ * background-image / border / box-shadow まで明示して上書きする。
+ *
+ * 外観 (ライト / ダーク) の切り替えは common_glass::bind_color_scheme() が
+ * prefers-color-scheme と matugen-colors.css のライブ監視を束ねる。
+ * すべての規則は .system-manager / .system-manager-dialog の配下に閉じる。
+ */
+
+/* ==========================================================================
+ * トークン (Light 既定 / Dark 上書き)
+ * ========================================================================== */
+
+window.system-manager,
+.system-manager,
+window.system-manager-dialog,
+.system-manager-dialog {
+  --sm-window-bg: var(--window-bg-color, #f5f5f7);
+  --sm-canvas: var(--view-bg-color, #ffffff);
+  --sm-sidebar: var(--sidebar-bg-color, rgba(242, 242, 246, 0.92));
+  --sm-sidebar-over: var(--window-bg-color, #f2f2f6);
+  --sm-sidebar-backdrop: var(--sidebar-backdrop-color, rgba(246, 246, 248, 0.94));
+  --sm-header-bg: var(--sm-canvas);
+  --sm-card: var(--card-bg-color, rgba(0, 0, 0, 0.035));
+  --sm-card-shine: rgba(255, 255, 255, 0.55);
+  --sm-fg: var(--view-fg-color, rgba(0, 0, 0, 0.85));
+  --sm-muted: color-mix(in srgb, var(--sm-fg) 56%, transparent);
+  --sm-tertiary: color-mix(in srgb, var(--sm-fg) 38%, transparent);
+  --sm-border: var(--border-color, rgba(0, 0, 0, 0.10));
+  --sm-border-soft: color-mix(in srgb, var(--sm-fg) 7%, transparent);
+  --sm-pane-edge: rgba(0, 0, 0, 0.09);
+  --sm-hover: color-mix(in srgb, var(--sm-fg) 5%, transparent);
+  --sm-fill: rgba(118, 118, 128, 0.12);
+  --sm-segment-active: #ffffff;
+  --sm-segment-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), 0 0 0 1px rgba(0, 0, 0, 0.04);
+  --sm-accent: var(--accent-bg-color, #0088ff);
+  --sm-accent-text: var(--accent-color, #0068da);
+  --sm-accent-fg: var(--accent-fg-color, #ffffff);
+  --sm-sel-bg: var(--macos-selection-bg-color, var(--accent-bg-color, #0088ff));
+  --sm-sel-fg: var(--macos-selection-fg-color, #ffffff);
+  --sm-sel-backdrop: rgba(0, 0, 0, 0.08);
+  --sm-green: #248a3d;
+  --sm-green-fill: #34c759;
+  --sm-orange: #b35c00;
+  --sm-orange-fill: #ff8d28;
+  --sm-red: #d70015;
+  --sm-red-fill: #ff383c;
+  --sm-blue: #0068da;
+  --sm-blue-fill: #0088ff;
+  --sm-indigo: #5856d6;
+  --sm-indigo-fill: #5856d6;
+  --sm-teal: #007a87;
+  --sm-teal-fill: #30b0c7;
+}
+
+@media (prefers-color-scheme: dark) {
+  window.system-manager,
+  .system-manager,
+  window.system-manager-dialog,
+  .system-manager-dialog {
+    --sm-window-bg: var(--window-bg-color, #181a20);
+    --sm-canvas: var(--view-bg-color, #14161c);
+    --sm-sidebar: var(--sidebar-bg-color, rgba(38, 41, 50, 0.88));
+    --sm-sidebar-over: rgb(38, 41, 50);
+    --sm-sidebar-backdrop: var(--sidebar-backdrop-color, rgba(32, 34, 42, 0.90));
+    --sm-card: var(--card-bg-color, rgba(255, 255, 255, 0.065));
+    --sm-card-shine: rgba(255, 255, 255, 0.07);
+    --sm-fg: var(--view-fg-color, rgba(255, 255, 255, 0.92));
+    --sm-muted: color-mix(in srgb, var(--sm-fg) 60%, transparent);
+    --sm-tertiary: color-mix(in srgb, var(--sm-fg) 42%, transparent);
+    --sm-border: var(--border-color, rgba(255, 255, 255, 0.12));
+    --sm-border-soft: color-mix(in srgb, var(--sm-fg) 9%, transparent);
+    --sm-pane-edge: rgba(255, 255, 255, 0.09);
+    --sm-hover: color-mix(in srgb, var(--sm-fg) 6%, transparent);
+    --sm-fill: rgba(118, 118, 128, 0.24);
+    --sm-segment-active: rgba(255, 255, 255, 0.16);
+    --sm-segment-shadow: 0 1px 2px rgba(0, 0, 0, 0.30), inset 0 1px rgba(255, 255, 255, 0.10);
+    --sm-sel-backdrop: rgba(255, 255, 255, 0.12);
+    --sm-green: #30d158;
+    --sm-green-fill: #30d158;
+    --sm-orange: #ff9f0a;
+    --sm-orange-fill: #ff9f0a;
+    --sm-red: #ff453a;
+    --sm-red-fill: #ff453a;
+    --sm-blue: #0a84ff;
+    --sm-blue-fill: #0a84ff;
+    --sm-indigo: #7d7aff;
+    --sm-indigo-fill: #7d7aff;
+    --sm-teal: #40c8e0;
+    --sm-teal-fill: #40c8e0;
+  }
+}
+
+/* ==========================================================================
+ * ウィンドウと分割骨格
+ * ========================================================================== */
+
+window.system-manager,
+window.system-manager:backdrop,
+window.system-manager-dialog,
+window.system-manager-dialog:backdrop {
+  background-color: var(--sm-window-bg);
+  background-image: none;
+  color: var(--sm-fg);
+  font-family: "Geist", "IBM Plex Sans JP", sans-serif;
+  font-size: 13px;
+}
+
+.system-manager label,
+.system-manager-dialog label {
+  color: var(--sm-fg);
+}
+
+.system-manager overlay-split-view.sm-split,
+.system-manager overlay-split-view.sm-split > border,
+.system-manager overlay-split-view.sm-split > outline {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+
+.system-manager overlay-split-view.sm-split > .sidebar-pane,
+.system-manager overlay-split-view.sm-split > widget.background {
+  background-color: var(--sm-sidebar);
+  background-image: none;
+  border: none;
+  box-shadow: inset -1px 0 var(--sm-pane-edge);
+  color: var(--sm-fg);
+}
+
+.system-manager overlay-split-view.sm-split.collapsed > .sidebar-pane,
+.system-manager overlay-split-view.sm-split.collapsed > widget.background {
+  background-color: var(--sm-sidebar-over);
+  box-shadow: 1px 0 var(--sm-border), 10px 0 24px rgba(0, 0, 0, 0.22);
+}
+
+window.system-manager:backdrop overlay-split-view.sm-split > .sidebar-pane,
+window.system-manager:backdrop overlay-split-view.sm-split > widget.background {
+  background-color: var(--sm-sidebar-backdrop);
+  background-image: none;
+}
+
+.system-manager overlay-split-view.sm-split > .content-pane {
+  background-color: var(--sm-canvas);
+  background-image: none;
+}
+
+.system-manager overlay-split-view.sm-split > dimming {
+  background-color: rgba(0, 0, 0, 0.16);
+}
+
+/* ==========================================================================
+ * サイドバー
+ * ========================================================================== */
+
+.system-manager .sm-sidebar,
+.system-manager .sm-sidebar toolbarview,
+.system-manager .sm-sidebar scrolledwindow,
+.system-manager .sm-sidebar viewport {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+.system-manager .sm-sidebar > .top-bar,
+.system-manager .sm-sidebar headerbar.sm-sidebar-header,
+.system-manager .sm-sidebar headerbar.sm-sidebar-header:backdrop {
+  min-height: 52px;
+  padding: 0 12px;
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+.system-manager .sm-sidebar > .bottom-bar {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+.system-manager list.sm-sidebar-list,
+.system-manager list.sm-sidebar-list:backdrop {
+  padding: 2px 0 10px;
+  margin: 0;
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  color: var(--sm-fg);
+}
+
+.system-manager list.sm-sidebar-list > row.sm-sidebar-section-row,
+.system-manager list.sm-sidebar-list > row.sm-sidebar-section-row:hover,
+.system-manager list.sm-sidebar-list > row.sm-sidebar-section-row:active {
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+
+.system-manager label.sm-sidebar-section {
+  margin: 14px 16px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--sm-tertiary);
+}
+
+.system-manager label.sm-sidebar-section.first {
+  margin-top: 4px;
+}
+
+.system-manager list.sm-sidebar-list > row.sm-sidebar-row {
+  min-height: 30px;
+  margin: 1px 8px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 8px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: var(--sm-fg);
+  outline-offset: -2px;
+  transition: background-color 120ms ease;
+}
+
+.system-manager list.sm-sidebar-list > row.sm-sidebar-row:hover {
+  background-color: var(--sm-hover);
+}
+
+.system-manager list.sm-sidebar-list > row.sm-sidebar-row:selected,
+.system-manager list.sm-sidebar-list > row.sm-sidebar-row:selected:hover,
+.system-manager list.sm-sidebar-list > row.sm-sidebar-row:selected:focus-within {
+  background-color: var(--sm-sel-bg);
+  color: var(--sm-sel-fg);
+  box-shadow: inset 0 1px rgba(255, 255, 255, 0.16);
+}
+
+.system-manager image.sm-sidebar-icon {
+  -gtk-icon-size: 16px;
+  min-width: 18px;
+  color: var(--sm-accent-text);
+}
+
+.system-manager list.sm-sidebar-list > row.sm-sidebar-row:selected image.sm-sidebar-icon {
+  color: var(--sm-sel-fg);
+}
+
+.system-manager label.sm-sidebar-label {
+  font-size: 13px;
+  font-weight: 450;
+  color: var(--sm-fg);
+}
+
+.system-manager list.sm-sidebar-list > row.sm-sidebar-row:selected label.sm-sidebar-label {
+  font-weight: 600;
+  color: var(--sm-sel-fg);
+}
+
+window.system-manager:backdrop list.sm-sidebar-list > row.sm-sidebar-row:selected,
+window.system-manager:backdrop list.sm-sidebar-list > row.sm-sidebar-row:selected:hover {
+  background-color: var(--sm-sel-backdrop);
+  color: var(--sm-fg);
+  box-shadow: none;
+}
+
+window.system-manager:backdrop list.sm-sidebar-list > row.sm-sidebar-row:selected image.sm-sidebar-icon {
+  color: var(--sm-accent-text);
+}
+
+window.system-manager:backdrop list.sm-sidebar-list > row.sm-sidebar-row:selected label.sm-sidebar-label {
+  color: var(--sm-fg);
+}
+
+.system-manager .sm-sidebar-footer {
+  padding: 10px 14px;
+  border-top: 1px solid var(--sm-border-soft);
+}
+
+.system-manager .sm-sidebar-footer label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--sm-muted);
+}
+
+/* ==========================================================================
+ * 統合ヘッダーバー (52px)
+ * ========================================================================== */
+
+.system-manager .sm-content-view > .top-bar,
+.system-manager .sm-content-view > .top-bar:backdrop,
+.system-manager headerbar.sm-content-header,
+.system-manager headerbar.sm-content-header:backdrop {
+  min-height: 52px;
+  padding: 0 12px;
+  background-color: var(--sm-header-bg);
+  background-image: none;
+  border: none;
+  box-shadow: inset 0 -1px var(--sm-pane-edge);
+}
+
+.system-manager .sm-header-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--sm-fg);
+}
+
+.system-manager headerbar.sm-content-header button.flat.sm-toolbar-btn {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 999px;
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  color: var(--sm-fg);
+}
+
+.system-manager headerbar.sm-content-header button.flat.sm-toolbar-btn:hover {
+  background-color: var(--sm-hover);
+}
+
+.system-manager headerbar.sm-content-header button.flat.sm-toolbar-btn:active,
+.system-manager headerbar.sm-content-header button.flat.sm-toolbar-btn:checked {
+  background-color: color-mix(in srgb, var(--sm-accent) 16%, transparent);
+  color: var(--sm-accent-text);
+}
+
+.system-manager headerbar.sm-content-header button.sm-header-action {
+  min-height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.system-manager .sm-toolbar-pill {
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--sm-muted);
+  background-color: var(--sm-fill);
+  font-feature-settings: "tnum";
+}
+
+/* ==========================================================================
+ * ページ余白・タイポグラフィ
+ * ========================================================================== */
+
+.system-manager .sm-page,
+.system-manager-dialog .sm-page {
+  padding: 20px 28px 28px;
+}
+
+.system-manager .sm-page-title {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.3px;
+  color: var(--sm-fg);
+}
+
+.system-manager .sm-page-subtitle {
+  font-size: 12.5px;
+  color: var(--sm-muted);
+}
+
+.system-manager .sm-section-title,
+.system-manager-dialog .sm-section-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--sm-fg);
+}
+
+.system-manager .sm-card-title,
+.system-manager-dialog .sm-card-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--sm-fg);
+}
+
+.system-manager .sm-metric-value {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.3px;
+  color: var(--sm-fg);
+  font-feature-settings: "tnum";
+}
+
+.system-manager .sm-metric-value.blue {
+  color: var(--sm-blue);
+}
+
+.system-manager .sm-metric-value.indigo {
+  color: var(--sm-indigo);
+}
+
+.system-manager .sm-metric-value.warn {
+  color: var(--sm-orange);
+}
+
+.system-manager .sm-detail,
+.system-manager-dialog .sm-detail {
+  font-size: 13px;
+  color: var(--sm-fg);
+  font-feature-settings: "tnum";
+}
+
+.system-manager .sm-detail.semibold,
+.system-manager-dialog .sm-detail.semibold {
+  font-weight: 600;
+}
+
+.system-manager .sm-muted,
+.system-manager-dialog .sm-muted {
+  font-size: 12px;
+  color: var(--sm-muted);
+}
+
+.system-manager .sm-caption,
+.system-manager-dialog .sm-caption {
+  font-size: 11.5px;
+  color: var(--sm-muted);
+  font-feature-settings: "tnum";
+}
+
+.system-manager .sm-legend-rx {
+  color: var(--sm-blue);
+}
+
+.system-manager .sm-legend-tx {
+  color: var(--sm-indigo);
+}
+
+/* ==========================================================================
+ * カード・グループリスト・アイコンバッジ
+ * ========================================================================== */
+
+.system-manager .sm-card,
+.system-manager-dialog .sm-card {
+  background-color: var(--sm-card);
+  background-image: none;
+  color: var(--sm-fg);
+  border: 1px solid var(--sm-border-soft);
+  border-radius: 12px;
+  padding: 16px 18px;
+  box-shadow: inset 0 1px var(--sm-card-shine);
+}
+
+.system-manager .sm-metric-card {
+  padding: 14px 16px;
+}
+
+.system-manager .sm-fan-card {
+  padding: 16px;
+}
+
+.system-manager .sm-icon-badge {
+  min-width: 28px;
+  min-height: 28px;
+  border-radius: 8px;
+}
+
+.system-manager .sm-icon-badge.accent {
+  background-color: color-mix(in srgb, var(--sm-accent) 15%, transparent);
+  color: var(--sm-accent-text);
+}
+
+.system-manager .sm-icon-badge.accent image {
+  color: var(--sm-accent-text);
+}
+
+.system-manager .sm-icon-badge.teal {
+  background-color: color-mix(in srgb, var(--sm-teal-fill) 16%, transparent);
+}
+
+.system-manager .sm-icon-badge.teal image {
+  color: var(--sm-teal);
+}
+
+.system-manager .sm-icon-badge.indigo {
+  background-color: color-mix(in srgb, var(--sm-indigo-fill) 16%, transparent);
+}
+
+.system-manager .sm-icon-badge.indigo image {
+  color: var(--sm-indigo);
+}
+
+.system-manager .sm-icon-badge.blue {
+  background-color: color-mix(in srgb, var(--sm-blue-fill) 15%, transparent);
+}
+
+.system-manager .sm-icon-badge.blue image {
+  color: var(--sm-blue);
+}
+
+.system-manager .sm-icon-badge.green {
+  background-color: color-mix(in srgb, var(--sm-green-fill) 15%, transparent);
+}
+
+.system-manager .sm-icon-badge.green image {
+  color: var(--sm-green);
+}
+
+.system-manager .sm-icon-badge.orange {
+  background-color: color-mix(in srgb, var(--sm-orange-fill) 15%, transparent);
+}
+
+.system-manager .sm-icon-badge.orange image {
+  color: var(--sm-orange);
+}
+
+.system-manager .sm-grouped-list,
+.system-manager-dialog .sm-grouped-list {
+  background-color: var(--sm-card);
+  background-image: none;
+  border: 1px solid var(--sm-border-soft);
+  border-radius: 12px;
+  box-shadow: inset 0 1px var(--sm-card-shine);
+}
+
+.system-manager .sm-grouped-list > .sm-list-row,
+.system-manager list.sm-grouped-list > row,
+.system-manager-dialog .sm-grouped-list > .sm-list-row {
+  border-bottom: 1px solid var(--sm-border-soft);
+  background-color: transparent;
+  background-image: none;
+}
+
+.system-manager .sm-grouped-list > .sm-list-row:last-child,
+.system-manager list.sm-grouped-list > row:last-child,
+.system-manager-dialog .sm-grouped-list > .sm-list-row:last-child {
+  border-bottom: none;
+}
+
+.system-manager .sm-list-row,
+.system-manager-dialog .sm-list-row {
+  padding: 11px 16px;
+}
+
+.system-manager list.sm-conn-list > row {
+  color: var(--sm-fg);
+  padding: 0;
+  transition: background-color 120ms ease;
+}
+
+.system-manager list.sm-conn-list > row:hover {
+  background-color: var(--sm-hover);
+}
+
+.system-manager list.sm-conn-list > row:first-child {
+  border-top-left-radius: 12px;
+  border-top-right-radius: 12px;
+}
+
+.system-manager list.sm-conn-list > row:last-child {
+  border-bottom-left-radius: 12px;
+  border-bottom-right-radius: 12px;
+}
+
+.system-manager .sm-conn-row {
+  padding: 12px 16px;
+}
+
+.system-manager .sm-conn-row > image:first-child {
+  color: var(--sm-accent-text);
+}
+
+.system-manager .sm-chevron {
+  color: var(--sm-tertiary);
+}
+
+.system-manager .sm-storage-row {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--sm-border-soft);
+}
+
+.system-manager .sm-storage-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+/* ==========================================================================
+ * ステータスバナー・エラーバナー・バッジ
+ * ========================================================================== */
+
+.system-manager .sm-status-banner {
+  padding: 14px 18px;
+  border-radius: 12px;
+  border: 1px solid var(--sm-border-soft);
+  background-color: var(--sm-card);
+}
+
+.system-manager .sm-status-banner.ok {
+  background-color: color-mix(in srgb, var(--sm-green-fill) 10%, transparent);
+  border-color: color-mix(in srgb, var(--sm-green-fill) 24%, transparent);
+}
+
+.system-manager .sm-status-banner.ok image {
+  color: var(--sm-green);
+}
+
+.system-manager .sm-status-banner.attention,
+.system-manager .sm-status-banner.warn {
+  background-color: color-mix(in srgb, var(--sm-orange-fill) 11%, transparent);
+  border-color: color-mix(in srgb, var(--sm-orange-fill) 26%, transparent);
+}
+
+.system-manager .sm-status-banner.attention image,
+.system-manager .sm-status-banner.warn image {
+  color: var(--sm-orange);
+}
+
+.system-manager .sm-error-banner,
+.system-manager-dialog .sm-error-banner {
+  padding: 10px 14px;
+  margin: 12px 16px 0;
+  border-radius: 10px;
+  background-color: color-mix(in srgb, var(--sm-red-fill) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--sm-red-fill) 28%, transparent);
+  color: var(--sm-red);
+  font-size: 12.5px;
+}
+
+.system-manager .sm-badge,
+.system-manager-dialog .sm-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+  font-feature-settings: "tnum";
+}
+
+.system-manager .sm-badge.warn {
+  background-color: color-mix(in srgb, var(--sm-orange-fill) 15%, transparent);
+  color: var(--sm-orange);
+}
+
+.system-manager .sm-badge.info {
+  background-color: color-mix(in srgb, var(--sm-blue-fill) 14%, transparent);
+  color: var(--sm-blue);
+}
+
+.system-manager .sm-badge.neutral {
+  background-color: var(--sm-fill);
+  color: var(--sm-muted);
+}
+
+.system-manager .sm-badge.ok {
+  background-color: color-mix(in srgb, var(--sm-green-fill) 14%, transparent);
+  color: var(--sm-green);
+}
+
+.system-manager .sm-badge.error {
+  background-color: color-mix(in srgb, var(--sm-red-fill) 14%, transparent);
+  color: var(--sm-red);
+}
+
+/* ==========================================================================
+ * メーター・プログレスバー・セグメントコントロール
+ * ========================================================================== */
+
+.system-manager progressbar.sm-meter trough {
+  min-height: 6px;
+  border-radius: 999px;
+  background-color: var(--sm-fill);
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+.system-manager progressbar.sm-meter progress {
+  min-height: 6px;
+  border-radius: 999px;
+  background-color: var(--sm-accent);
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+.system-manager progressbar.sm-meter.gpu progress {
+  background-color: var(--sm-indigo-fill);
+}
+
+.system-manager progressbar.sm-meter.ram progress {
+  background-color: var(--sm-teal-fill);
+}
+
+.system-manager progressbar.sm-meter.disk progress {
+  background-color: var(--sm-blue-fill);
+}
+
+.system-manager progressbar.sm-meter.quota progress {
+  background-color: var(--sm-green-fill);
+}
+
+.system-manager progressbar.sm-speed-progress trough {
+  min-height: 6px;
+  border-radius: 999px;
+  background-color: var(--sm-fill);
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+.system-manager progressbar.sm-speed-progress progress {
+  min-height: 6px;
+  border-radius: 999px;
+  background-color: var(--sm-accent);
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+.system-manager progressbar.sm-speed-progress text {
+  font-size: 11.5px;
+  color: var(--sm-muted);
+  margin-bottom: 4px;
+}
+
+.system-manager stackswitcher.sm-segmented {
+  background-color: var(--sm-fill);
+  border-radius: 9px;
+  padding: 3px;
+  border: 1px solid var(--sm-border-soft);
+}
+
+.system-manager stackswitcher.sm-segmented > button {
+  min-height: 24px;
+  padding: 2px 16px;
+  border-radius: 6px;
+  border: none;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--sm-muted);
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.system-manager stackswitcher.sm-segmented > button:hover {
+  background-color: var(--sm-hover);
+  color: var(--sm-fg);
+}
+
+.system-manager stackswitcher.sm-segmented > button:checked {
+  background-color: var(--sm-segment-active);
+  color: var(--sm-fg);
+  font-weight: 600;
+  box-shadow: var(--sm-segment-shadow);
+}
+
+/* ==========================================================================
+ * グラフ・インライン入力・リンクボタン・ダイアログ
+ * ========================================================================== */
+
+.system-manager .sm-accent-canvas,
+.system-manager-dialog .sm-accent-canvas {
+  color: var(--sm-accent);
+}
+
+.system-manager .sm-plot-frame,
+.system-manager-dialog .sm-plot-frame {
+  background-color: color-mix(in srgb, var(--sm-canvas) 70%, var(--sm-card));
+  border: 1px solid var(--sm-border-soft);
+  border-radius: 10px;
+  padding: 6px;
+}
+
+.system-manager entry.sm-inline-entry {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--sm-fg);
+  background-color: transparent;
+  background-image: none;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  box-shadow: none;
+  padding: 2px 6px;
+  margin-left: -6px;
+  min-height: 26px;
+}
+
+.system-manager entry.sm-inline-entry:hover {
+  background-color: var(--sm-hover);
+}
+
+.system-manager entry.sm-inline-entry:focus-within {
+  background-color: var(--sm-canvas);
+  border-color: alpha(var(--sm-accent), 0.7);
+  box-shadow: 0 0 0 3px alpha(var(--sm-accent), 0.25);
+}
+
+.system-manager button.sm-link-btn,
+.system-manager linkbutton.sm-link-btn,
+.system-manager linkbutton.sm-link-btn > button {
+  min-height: 24px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  color: var(--sm-accent-text);
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.system-manager button.sm-link-btn:hover,
+.system-manager linkbutton.sm-link-btn:hover {
+  background-color: color-mix(in srgb, var(--sm-accent) 12%, transparent);
+}
+
+.system-manager button.sm-link-btn label {
+  color: var(--sm-accent-text);
+}
+
+.system-manager-dialog toolbarview > .top-bar,
+.system-manager-dialog toolbarview > .top-bar:backdrop,
+.system-manager-dialog headerbar.sm-dialog-header,
+.system-manager-dialog headerbar.sm-dialog-header:backdrop {
+  min-height: 48px;
+  padding: 0 10px;
+  background-color: var(--sm-window-bg);
+  background-image: none;
+  border: none;
+  box-shadow: inset 0 -1px var(--sm-pane-edge);
+}
+
+.system-manager-dialog button.flat.circular {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0;
+  border-radius: 999px;
+}
+
+.system-manager separator,
+.system-manager-dialog separator {
+  background-color: var(--sm-border-soft);
+}

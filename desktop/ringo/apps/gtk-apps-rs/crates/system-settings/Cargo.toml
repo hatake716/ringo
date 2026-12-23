@@ -1,0 +1,27 @@
+[package]
+name = "system-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "system-settings-bin"
+path = "src/main.rs"
+
+[dependencies]
+adw = { workspace = true }
+cairo = { workspace = true }
+gdk-pixbuf = { workspace = true }
+gio = { workspace = true }
+glib = { workspace = true }
+gtk = { workspace = true }
+libc = { workspace = true }
+pango = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+app-common = { path = "../app-common" }
+common-glass = { path = "../common-glass" }
+ringo-common = { workspace = true }
+
+[build-dependencies]
+pkg-config = "0.3"
