@@ -1035,6 +1035,28 @@ mod tests {
         assert_eq!(magnify.2, 3.0);
         assert_eq!(magnify.3, 0.05);
         assert_eq!(magnify.4, 2);
+
+        let dock_tint = dock
+            .rows
+            .iter()
+            .find_map(|r| match r {
+                RowDef::Range {
+                    schema,
+                    key: "dock-tint-strength",
+                    lo,
+                    hi,
+                    step,
+                    digits,
+                    ..
+                } => Some((*schema, *lo, *hi, *step, *digits)),
+                _ => None,
+            })
+            .expect("dock-tint-strength row");
+        assert_eq!(dock_tint.0, "org.ringo.shell.extensions.liquid-glass");
+        assert_eq!(dock_tint.1, 0.0);
+        assert_eq!(dock_tint.2, 1.0);
+        assert_eq!(dock_tint.3, 0.05);
+        assert_eq!(dock_tint.4, 2);
     }
 
     #[test]

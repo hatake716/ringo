@@ -129,7 +129,7 @@ stdenvNoCC.mkDerivation {
       env HOME="$TMPDIR" XDG_CACHE_HOME="$TMPDIR" GSETTINGS_BACKEND=memory \
       GSETTINGS_SCHEMA_DIR="$out/share/glib-2.0/schemas" \
       RINGO_EXPECT_LIQUID_GLASS=1 \
-      XDG_DATA_DIRS="${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}:${gtk4}/share/gsettings-schemas/${gtk4.name}:$out/share:${ringoSchemas}/share" \
+      XDG_DATA_DIRS="${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}:${gtk4}/share/gsettings-schemas/${gtk4.name}:$out/share:${ringoSchemas}/share:${ringoSchemas}/share/gsettings-schemas/${ringoSchemas.name}" \
       GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none ADW_DISABLE_PORTAL=1 \
       "$out/bin/nixos-system-settings" --self-check
     xvfb-run -a dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- \
@@ -141,7 +141,7 @@ stdenvNoCC.mkDerivation {
     xvfb-run -a dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- \
       env HOME="$TMPDIR" XDG_CACHE_HOME="$TMPDIR" GSETTINGS_BACKEND=memory \
       GSETTINGS_SCHEMA_DIR="$out/share/glib-2.0/schemas" \
-      XDG_DATA_DIRS="${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}:${gtk4}/share/gsettings-schemas/${gtk4.name}:$out/share" \
+      XDG_DATA_DIRS="${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}:${gtk4}/share/gsettings-schemas/${gtk4.name}:$out/share:${ringoSchemas}/share/gsettings-schemas/${ringoSchemas.name}" \
       GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none ADW_DISABLE_PORTAL=1 \
       "$out/bin/nixos-system-settings" --panel desktop --smoke-test
     xvfb-run -a dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- \

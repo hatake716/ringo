@@ -250,6 +250,16 @@ pub const PANELS: &[PanelDef] = &[
                         step: 0.05,
                         digits: 2,
                     },
+                    RowDef::Range {
+                        schema: "org.ringo.shell.extensions.liquid-glass",
+                        key: "dock-tint-strength",
+                        title: "Dock の透明度（色合いの強さ）",
+                        subtitle: Some("0.00 で透明、1.00 で色付き（外観の「透明度」とも連動）"),
+                        lo: 0.0,
+                        hi: 1.0,
+                        step: 0.05,
+                        digits: 2,
+                    },
                 ],
             },
             GroupDef {

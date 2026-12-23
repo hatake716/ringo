@@ -9,7 +9,7 @@ use gio::prelude::*;
 
 pub const SCHEMA: &str = "org.ringo.shell.extensions.desktop";
 pub const KEY: &str = "glass-tint";
-pub const DEFAULT_TINT: f64 = 1.0;
+pub const DEFAULT_TINT: f64 = 0.5;
 pub const SCHEMA_DIR_ENV: &str = "RINGO_DESKTOP_SCHEMA_DIR";
 
 pub fn alpha(tint: f64, dark: bool) -> f64 {

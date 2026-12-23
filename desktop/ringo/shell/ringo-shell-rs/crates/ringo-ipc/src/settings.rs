@@ -249,7 +249,7 @@ pub struct LiquidGlassSettings {
 
 impl Default for LiquidGlassSettings {
     fn default() -> Self {
-        Self::uniform(1.0)
+        Self::uniform(0.5)
     }
 }
 
@@ -527,7 +527,7 @@ impl Default for RingoSettingsSnapshot {
         Self {
             appearance: AppearanceMode::Dark,
             appearance_auto: false,
-            glass_tint: 1.0,
+            glass_tint: 0.5,
             liquid_glass: LiquidGlassSettings::default(),
             wallpaper_uri_light: String::new(),
             wallpaper_uri_dark: String::new(),
@@ -542,7 +542,7 @@ impl Default for RingoSettingsSnapshot {
             dock_autohide: false,
             dock_icon_size: 40,
             dock_magnification: true,
-            dock_magnify: 1.42,
+            dock_magnify: 2.5,
             favorite_apps: Vec::new(),
             enable_animations: true,
             high_contrast: false,
@@ -683,6 +683,48 @@ fn apply_dock_magnification_from_dconf(
         snap.dock_magnification = false;
         snap.dock_magnify = 1.0;
     }
+}
+
+fn apply_liquid_glass_from_dconf(
+    snap: &mut RingoSettingsSnapshot,
+    ringo: &HashMap<String, String>,
+) {
+    // Shared glass-tint: prefer menu-tint-strength (updated by Appearance slider) and
+    // desktop/glass-tint before dock-tint-strength, so adjusting Dock transparency
+    // independently only changes the Dock while Appearance updates all surfaces together.
+    let shared_tint = parse_f64_opt(ringo, "liquid-glass/menu-tint-strength")
+        .or_else(|| parse_f64_opt(ringo, "desktop/glass-tint"))
+        .or_else(|| parse_f64_opt(ringo, "liquid-glass/dock-tint-strength"))
+        .unwrap_or(0.5)
+        .clamp(0.0, 1.0);
+    snap.glass_tint = shared_tint;
+    snap.liquid_glass = LiquidGlassSettings {
+        shared_tint,
+        top_bar_tint: parse_f64_opt(ringo, "liquid-glass/top-bar-tint-strength")
+            .unwrap_or(shared_tint)
+            .clamp(0.0, 1.0),
+        dock_tint: parse_f64_opt(ringo, "liquid-glass/dock-tint-strength")
+            .unwrap_or(shared_tint)
+            .clamp(0.0, 1.0),
+        desktop_widget_tint: parse_f64_opt(ringo, "liquid-glass/desktop-widget-tint-strength")
+            .unwrap_or(shared_tint)
+            .clamp(0.0, 1.0),
+        quick_settings_tint: parse_f64_opt(ringo, "liquid-glass/quick-settings-tint-strength")
+            .unwrap_or(shared_tint)
+            .clamp(0.0, 1.0),
+        notification_tint: parse_f64_opt(ringo, "liquid-glass/notification-tint-strength")
+            .unwrap_or(shared_tint)
+            .clamp(0.0, 1.0),
+        panel_menu_tint: parse_f64_opt(ringo, "liquid-glass/panel-menu-tint-strength")
+            .unwrap_or(shared_tint)
+            .clamp(0.0, 1.0),
+        menu_tint: parse_f64_opt(ringo, "liquid-glass/menu-tint-strength")
+            .unwrap_or(shared_tint)
+            .clamp(0.0, 1.0),
+        osd_tint: parse_f64_opt(ringo, "liquid-glass/osd-tint-strength")
+            .unwrap_or(shared_tint)
+            .clamp(0.0, 1.0),
+    };
 }
 
 fn parse_dconf_dump(text: &str) -> HashMap<String, String> {
@@ -912,41 +954,7 @@ pub fn read_ringo_settings() -> RingoSettingsSnapshot {
             ringo_common::icon_style::normalize(&unquote_gvariant_str(v)).to_string();
     }
 
-    // Shared glass-tint: per APPEARANCE.md, prefer liquid-glass dock-tint-strength when present,
-    // falling back to desktop/glass-tint and liquid-glass/menu-tint-strength.
-    let shared_tint = parse_f64_opt(&ringo, "liquid-glass/dock-tint-strength")
-        .or_else(|| parse_f64_opt(&ringo, "desktop/glass-tint"))
-        .or_else(|| parse_f64_opt(&ringo, "liquid-glass/menu-tint-strength"))
-        .unwrap_or(1.0)
-        .clamp(0.0, 1.0);
-    snap.glass_tint = shared_tint;
-    snap.liquid_glass = LiquidGlassSettings {
-        shared_tint,
-        top_bar_tint: parse_f64_opt(&ringo, "liquid-glass/top-bar-tint-strength")
-            .unwrap_or(shared_tint)
-            .clamp(0.0, 1.0),
-        dock_tint: parse_f64_opt(&ringo, "liquid-glass/dock-tint-strength")
-            .unwrap_or(shared_tint)
-            .clamp(0.0, 1.0),
-        desktop_widget_tint: parse_f64_opt(&ringo, "liquid-glass/desktop-widget-tint-strength")
-            .unwrap_or(shared_tint)
-            .clamp(0.0, 1.0),
-        quick_settings_tint: parse_f64_opt(&ringo, "liquid-glass/quick-settings-tint-strength")
-            .unwrap_or(shared_tint)
-            .clamp(0.0, 1.0),
-        notification_tint: parse_f64_opt(&ringo, "liquid-glass/notification-tint-strength")
-            .unwrap_or(shared_tint)
-            .clamp(0.0, 1.0),
-        panel_menu_tint: parse_f64_opt(&ringo, "liquid-glass/panel-menu-tint-strength")
-            .unwrap_or(shared_tint)
-            .clamp(0.0, 1.0),
-        menu_tint: parse_f64_opt(&ringo, "liquid-glass/menu-tint-strength")
-            .unwrap_or(shared_tint)
-            .clamp(0.0, 1.0),
-        osd_tint: parse_f64_opt(&ringo, "liquid-glass/osd-tint-strength")
-            .unwrap_or(shared_tint)
-            .clamp(0.0, 1.0),
-    };
+    apply_liquid_glass_from_dconf(&mut snap, &ringo);
 
     if let Some(g) = parse_i32_opt(&ringo, "tiling/window-gap") {
         let clamped = g.clamp(0, 64);
@@ -1169,10 +1177,10 @@ mod tests {
 
     #[test]
     fn dock_magnification_syncs_authoritatively_with_system_settings_scale() {
-        // Default matches org.ringo.shell.extensions.desktop schema (1.42).
+        // Default matches org.ringo.shell.extensions.desktop schema (2.5).
         let mut snap = RingoSettingsSnapshot::default();
         assert!(snap.dock_magnification);
-        assert!((snap.effective_dock_magnify() - 1.42).abs() < 1e-9);
+        assert!((snap.effective_dock_magnify() - 2.5).abs() < 1e-9);
 
         // System Settings scale=1.00 must disable magnification even if legacy dock/* keys say true/2.5.
         let mut dconf = HashMap::new();
@@ -1448,11 +1456,42 @@ mod tests {
         let mut def = RingoSettingsSnapshot::default();
         apply_peripheral_settings(&HashMap::new(), &mut def);
         assert_eq!(def.appearance, AppearanceMode::Dark);
-        assert!((def.glass_tint - 1.0).abs() < 1e-6);
-        assert!((def.liquid_glass.dock_tint - 1.0).abs() < 1e-6);
+        assert!((def.glass_tint - 0.5).abs() < 1e-6);
+        assert!((def.liquid_glass.dock_tint - 0.5).abs() < 1e-6);
         assert!(def.touchpad.natural_scroll);
         assert!(def.touchpad.tap_to_click);
         assert!(def.touchpad.two_finger_scrolling_enabled);
         assert!(!def.mouse.natural_scroll);
+    }
+
+    #[test]
+    fn liquid_glass_dock_tint_adjusts_independently_and_in_sync() {
+        // Default when dconf has no overrides is 50% (0.5).
+        let mut snap = RingoSettingsSnapshot::default();
+        apply_liquid_glass_from_dconf(&mut snap, &HashMap::new());
+        assert!((snap.glass_tint - 0.5).abs() < 1e-9);
+        assert!((snap.liquid_glass.dock_tint - 0.5).abs() < 1e-9);
+        assert!((snap.liquid_glass.top_bar_tint - 0.5).abs() < 1e-9);
+
+        // Adjusting dock-tint-strength alone changes only dock_tint when menu/glass-tint are present.
+        let mut dconf = HashMap::new();
+        dconf.insert("desktop/glass-tint".to_string(), "0.5".to_string());
+        dconf.insert("liquid-glass/menu-tint-strength".to_string(), "0.5".to_string());
+        dconf.insert("liquid-glass/dock-tint-strength".to_string(), "0.15".to_string());
+        apply_liquid_glass_from_dconf(&mut snap, &dconf);
+        assert!((snap.glass_tint - 0.5).abs() < 1e-9);
+        assert!((snap.liquid_glass.shared_tint - 0.5).abs() < 1e-9);
+        assert!((snap.liquid_glass.top_bar_tint - 0.5).abs() < 1e-9);
+        assert!((snap.liquid_glass.dock_tint - 0.15).abs() < 1e-9);
+
+        // Updating Appearance slider writes all surfaces together including dock-tint-strength.
+        dconf.insert("desktop/glass-tint".to_string(), "0.85".to_string());
+        dconf.insert("liquid-glass/menu-tint-strength".to_string(), "0.85".to_string());
+        dconf.insert("liquid-glass/dock-tint-strength".to_string(), "0.85".to_string());
+        dconf.insert("liquid-glass/top-bar-tint-strength".to_string(), "0.85".to_string());
+        apply_liquid_glass_from_dconf(&mut snap, &dconf);
+        assert!((snap.glass_tint - 0.85).abs() < 1e-9);
+        assert!((snap.liquid_glass.dock_tint - 0.85).abs() < 1e-9);
+        assert!((snap.liquid_glass.top_bar_tint - 0.85).abs() < 1e-9);
     }
 }

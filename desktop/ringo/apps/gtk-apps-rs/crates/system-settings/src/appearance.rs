@@ -1332,16 +1332,13 @@ fn heading(text: &str, css_class: &str) -> gtk::Label {
 
 fn build_glass_slider() -> Option<gtk::Box> {
     let pulsar = pulsar_glass_settings();
-    let fallback_settings = if pulsar.is_none() {
-        let s = helpers::try_settings(GLASS_SCHEMA)?;
-        let schema = s.settings_schema()?;
-        if !schema.has_key(GLASS_KEY) {
-            return None;
-        }
-        Some(s)
-    } else {
-        None
-    };
+    let desktop_glass = helpers::try_settings(GLASS_SCHEMA).filter(|s| {
+        s.settings_schema()
+            .is_some_and(|schema| schema.has_key(GLASS_KEY))
+    });
+    if pulsar.is_none() && desktop_glass.is_none() {
+        return None;
+    }
 
     let container = app_common::make_box(false, 16, "appearance-row appearance-glass");
 
@@ -1371,9 +1368,9 @@ fn build_glass_slider() -> Option<gtk::Box> {
     container.append(&slider_box);
 
     if let Some((settings, keys)) = pulsar {
-        bind_pulsar_glass(&scale, &note, settings, keys);
-    } else if let Some(glass) = fallback_settings {
-        scale.add_mark(0.6, gtk::PositionType::Bottom, None);
+        bind_pulsar_glass(&scale, &note, settings, keys, desktop_glass);
+    } else if let Some(glass) = desktop_glass {
+        scale.add_mark(0.5, gtk::PositionType::Bottom, None);
         glass.bind(GLASS_KEY, &scale.adjustment(), "value")
             .flags(gio::SettingsBindFlags::DEFAULT)
             .build();
@@ -1385,7 +1382,12 @@ fn build_glass_slider() -> Option<gtk::Box> {
     Some(container)
 }
 
-fn apply_pulsar_glass_value(settings: &gio::Settings, keys: &[String], raw_value: f64) -> bool {
+fn apply_pulsar_glass_value(
+    settings: &gio::Settings,
+    keys: &[String],
+    desktop_glass: Option<&gio::Settings>,
+    raw_value: f64,
+) -> bool {
     let value = (raw_value * 100.0).round() / 100.0;
     let Some(schema) = settings.settings_schema() else {
         return false;
@@ -1399,6 +1401,9 @@ fn apply_pulsar_glass_value(settings: &gio::Settings, keys: &[String], raw_value
         }
     }
     tx.apply();
+    if let Some(desktop) = desktop_glass {
+        let _ = desktop.set_double(GLASS_KEY, value);
+    }
     true
 }
 
@@ -1407,6 +1412,7 @@ fn bind_pulsar_glass(
     note: &gtk::Label,
     settings: gio::Settings,
     keys: Vec<String>,
+    desktop_glass: Option<gio::Settings>,
 ) {
     let updating = Rc::new(Cell::new(false));
     let handlers: Rc<RefCell<Vec<glib::SignalHandlerId>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1426,7 +1432,7 @@ fn bind_pulsar_glass(
                 note.set_text(if mixed {
                     "面ごとに設定が異なります。つまみはメニューの値です。動かすとすべての面に反映します。"
                 } else {
-                    "Ringo Liquid Glass の「色合いの強さ」と同期します。"
+                    "Ringo Liquid Glass の「色合いの強さ」（Dock・メニューバー等）と同期します。"
                 });
             }
             scale.set_sensitive(keys.iter().all(|k| settings.is_writable(k)));
@@ -1437,12 +1443,18 @@ fn bind_pulsar_glass(
     let refresh_write = refresh.clone();
     let settings_write = settings.clone();
     let keys_write = keys.clone();
+    let desktop_write = desktop_glass.clone();
     let updating_write = Rc::clone(&updating);
     scale.connect_value_changed(move |s| {
         if updating_write.get() {
             return;
         }
-        if !apply_pulsar_glass_value(&settings_write, &keys_write, s.value()) {
+        if !apply_pulsar_glass_value(
+            &settings_write,
+            &keys_write,
+            desktop_write.as_ref(),
+            s.value(),
+        ) {
             refresh_write();
         }
     });
@@ -2312,14 +2324,30 @@ pub fn self_check_liquid_glass() -> Result<(), String> {
     if keys.is_empty() {
         return Err("pulsar_glass_settings() returned empty keys".to_string());
     }
+    if !keys.iter().any(|k| k == "dock-tint-strength") {
+        return Err("pulsar_glass_settings() missing dock-tint-strength".to_string());
+    }
+    let desktop_glass = helpers::try_settings(GLASS_SCHEMA).filter(|s| {
+        s.settings_schema()
+            .is_some_and(|schema| schema.has_key(GLASS_KEY))
+    });
+    let orig_desktop = desktop_glass.as_ref().map(|s| s.double(GLASS_KEY));
     let originals: Vec<(String, f64)> = keys.iter().map(|k| (k.clone(), settings.double(k))).collect();
-    if !apply_pulsar_glass_value(&settings, &keys, 0.25) {
+    if !apply_pulsar_glass_value(&settings, &keys, desktop_glass.as_ref(), 0.25) {
         return Err("apply_pulsar_glass_value(0.25) returned false".to_string());
     }
     for key in &keys {
         let got = settings.double(key);
         if (got - 0.25).abs() > 1e-9 {
             return Err(format!("expected {key} == 0.25 after apply, got {got}"));
+        }
+    }
+    if let Some(desktop) = &desktop_glass {
+        let got = desktop.double(GLASS_KEY);
+        if (got - 0.25).abs() > 1e-9 {
+            return Err(format!(
+                "expected desktop glass-tint == 0.25 after apply, got {got}"
+            ));
         }
     }
     let Some(schema) = settings.settings_schema() else {
@@ -2334,6 +2362,9 @@ pub fn self_check_liquid_glass() -> Result<(), String> {
         }
     }
     tx.apply();
+    if let (Some(desktop), Some(orig)) = (&desktop_glass, orig_desktop) {
+        let _ = desktop.set_double(GLASS_KEY, orig);
+    }
     for (key, expected) in &originals {
         let got = settings.double(key);
         if (got - expected).abs() > 1e-9 {

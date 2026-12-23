@@ -101,7 +101,7 @@ fn compute_effective_palette(
 }
 
 fn glass_chrome_css(tint: f64, divider_light: &str, divider_dark: &str) -> String {
-    let t = if tint.is_finite() { tint.clamp(0.0, 1.0) } else { 1.0 };
+    let t = if tint.is_finite() { tint.clamp(0.0, 1.0) } else { 0.5 };
     let light_a = (0.62 + 0.35 * t).clamp(0.55, 0.97);
     let dark_a = (0.72 + 0.25 * t).clamp(0.65, 0.97);
     format!(
@@ -137,7 +137,7 @@ impl ThemeCoordinator {
         let glass_tint = desktop
             .as_ref()
             .map(|s| s.double("glass-tint"))
-            .unwrap_or(1.0);
+            .unwrap_or(0.5);
 
         let bundle = load_active_accent_bundle(&default_state_home(), fallback_accent.as_deref());
 

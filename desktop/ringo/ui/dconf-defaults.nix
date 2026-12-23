@@ -71,24 +71,29 @@ in
     show-battery-percentage = true;
   };
 
-  # Ringo の既定外観 (ダークモード・透明度最低 = 色付き 1.0)。
+  # Ringo の既定外観 (ダークモード・外観の透明度 50% = 0.5・Dock アイコン拡大率 2.5)。
   # システムの dconf 既定層にのみ置くため、設定アプリで変更すれば利用者の値が優先される。
   "org/ringo/shell/extensions/desktop" = {
     appearance-auto = false;
-    glass-tint = 1.0;
+    dock-magnification-scale = 2.5;
+    glass-tint = 0.5;
+  };
+  "org/ringo/shell/extensions/dock" = {
+    dock-magnification = true;
+    magnification-size-factor = 2.5;
   };
   "org/ringo/shell/extensions/liquid-glass" = {
-    dock-tint-strength = 1.0;
-    menu-tint-strength = 1.0;
-    panel-menu-tint-strength = 1.0;
-    notification-tint-strength = 1.0;
-    quick-settings-tint-strength = 1.0;
-    osd-tint-strength = 1.0;
-    application-tint-strength = 1.0;
-    desktop-menu-tint-strength = 1.0;
-    top-bar-tint-strength = 1.0;
-    desktop-widget-tint-strength = 1.0;
-    launcher-tint-strength = 1.0;
+    dock-tint-strength = 0.5;
+    menu-tint-strength = 0.5;
+    panel-menu-tint-strength = 0.5;
+    notification-tint-strength = 0.5;
+    quick-settings-tint-strength = 0.5;
+    osd-tint-strength = 0.5;
+    application-tint-strength = 0.5;
+    desktop-menu-tint-strength = 0.5;
+    top-bar-tint-strength = 0.5;
+    desktop-widget-tint-strength = 0.5;
+    launcher-tint-strength = 0.5;
   };
 
   # DING (デスクトップのアイコン、desktop/ringo/ui/extensions.nix の

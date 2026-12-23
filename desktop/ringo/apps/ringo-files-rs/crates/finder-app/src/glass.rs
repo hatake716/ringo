@@ -21,7 +21,7 @@ const ACCENT_COLOR_KEY: &str = "accent-color";
 const WM_PREFS_SCHEMA: &str = "org.gnome.desktop.wm.preferences";
 const BUTTON_LAYOUT_KEY: &str = "button-layout";
 const SCHEMA_DIR_ENV: &str = "RINGO_DESKTOP_SCHEMA_DIR";
-const DEFAULT_TINT: f64 = 1.0;
+const DEFAULT_TINT: f64 = 0.5;
 const DEFAULT_BUTTON_LAYOUT: &str = "close,minimize,maximize:";
 
 #[derive(Debug, Clone, PartialEq)]

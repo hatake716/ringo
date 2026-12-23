@@ -290,7 +290,7 @@ impl Default for GlassConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            tint_strength: 1.0,
+            tint_strength: 0.5,
             blur_radius: 18.0,
             corner_radius: 12.0,
             appearance: AppearanceMode::Dark,
