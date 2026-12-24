@@ -114,7 +114,7 @@ pub const FEATURE_DEFS: &[FeatureDef] = &[
         id: "hideShellDateMenu",
         label: "上部バーの日付と時計を隠す",
         description: "上部バーにある標準の日付と時計を隠します。",
-        default: false,
+        default: true,
     },
     FeatureDef {
         id: "hidePanel",
@@ -738,6 +738,7 @@ mod tests {
         let td = TestDir::new("follow");
         let store = NotchConfigStore::with_dir(td.0.clone());
         assert!(store.follow_system_accent());
+        assert!(store.is_feature_enabled("hideShellDateMenu"));
 
         let legacy_dir = TestDir::new("legacy");
         fs::write(
@@ -750,11 +751,14 @@ mod tests {
 
         legacy.set_display_monitor("all");
         legacy.set_feature_enabled("hidePanel", true);
+        legacy.set_feature_enabled("hideShellDateMenu", false);
+        assert!(!legacy.is_feature_enabled("hideShellDateMenu"));
         legacy.reset_to_defaults();
         assert!(legacy.follow_system_accent());
         assert_eq!(legacy.accent(), DEFAULT_ACCENT);
         assert_eq!(legacy.display_monitor(), "primary");
         assert!(!legacy.is_feature_enabled("hidePanel"));
+        assert!(legacy.is_feature_enabled("hideShellDateMenu"));
         assert_eq!(legacy.tray_mirror_items().len(), 1);
         assert_eq!(legacy.tray_mirror_items()[0].id, "sni:foo");
     }

@@ -302,6 +302,17 @@ fn ensure_monitor_chrome(
                 }
             }),
         );
+        {
+            let c = notch_config.borrow();
+            panel.apply_notch_panel_config(
+                c.is_feature_enabled("hidePanel"),
+                c.is_feature_enabled("reclaimSpace"),
+                c.is_feature_enabled("hideShellDateMenu"),
+                c.is_feature_enabled("topScroll"),
+                mon_snap,
+                false,
+            );
+        }
         panels.borrow_mut().insert(name.to_string(), panel);
     }
 

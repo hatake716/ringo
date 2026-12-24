@@ -45,7 +45,7 @@ pub const FEATURE_DEFS: &[FeatureDef] = &[
     FeatureDef { id: "notifPeek", label: "Notification peek", description: "Expand the pill into a banner when a notification arrives.", default: true },
     FeatureDef { id: "showPowerButton", label: "Power button", description: "Show a power menu (suspend, log out, restart, power off) in the dashboard header.", default: true },
     FeatureDef { id: "autoHideWithPanel", label: "Hide notch with top bar in spaces mode", description: "Hide notch when top bar is retracted on maximized windows, revealing on top edge hover.", default: true },
-    FeatureDef { id: "hideShellDateMenu", label: "Hide top bar date/clock", description: "Hide the standard GNOME date and clock from the top bar.", default: false },
+    FeatureDef { id: "hideShellDateMenu", label: "Hide top bar date/clock", description: "Hide the standard GNOME date and clock from the top bar.", default: true },
     FeatureDef { id: "hidePanel", label: "Hide top panel", description: "Hide the GNOME top bar and rely on the notch instead.", default: false },
     FeatureDef { id: "reclaimSpace", label: "Reclaim panel space", description: "Let maximized windows use the top strip the panel occupied (only applies when the panel is hidden).", default: false },
     FeatureDef { id: "mirrorTray", label: "Mirror top-bar indicators", description: "Show the top bar’s extension and status icons inside the Tray tab, so you can reach them with the panel hidden.", default: true },
@@ -938,6 +938,7 @@ mod tests {
         let td = tempdir().unwrap();
         let store = ConfigStore::with_dir(td.path().to_path_buf());
         assert!(store.follow_system_accent());
+        assert!(store.is_feature_enabled("hideShellDateMenu"));
 
         // Legacy file with custom accent and followSystemAccent=false must still sync with system accent.
         let legacy_dir = tempdir().unwrap();
@@ -951,11 +952,14 @@ mod tests {
 
         legacy.set_display_monitor("all");
         legacy.set_feature_enabled("hidePanel", true);
+        legacy.set_feature_enabled("hideShellDateMenu", false);
+        assert!(!legacy.is_feature_enabled("hideShellDateMenu"));
         legacy.reset_to_defaults();
         assert!(legacy.follow_system_accent());
         assert_eq!(legacy.accent(), DEFAULT_ACCENT);
         assert_eq!(legacy.display_monitor(), "primary");
         assert!(!legacy.is_feature_enabled("hidePanel"));
+        assert!(legacy.is_feature_enabled("hideShellDateMenu"));
         assert_eq!(legacy.tray_mirror_items().len(), 1);
         assert_eq!(legacy.tray_mirror_items()[0].id, "sni:foo");
 
