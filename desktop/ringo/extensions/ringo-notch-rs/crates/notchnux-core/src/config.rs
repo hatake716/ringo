@@ -23,11 +23,8 @@ pub const TAB_DEFS: &[TabDef] = &[
     TabDef { id: "media",         label: "Music",     icon: "audio-x-generic-symbolic" },
     TabDef { id: "system",        label: "Control",   icon: "emblem-system-symbolic" },
     TabDef { id: "weather",       label: "Weather",   icon: "weather-few-clouds-symbolic" },
-    TabDef { id: "studio",        label: "Studio",    icon: "camera-web-symbolic" },
     TabDef { id: "calendar",      label: "Calendar",  icon: "x-office-calendar-symbolic" },
     TabDef { id: "notifications", label: "Alerts",    icon: "preferences-system-notifications-symbolic" },
-    TabDef { id: "shelf",         label: "Shelf",     icon: "view-list-symbolic" },
-    TabDef { id: "wallpaper",     label: "Wallpaper", icon: "preferences-desktop-wallpaper-symbolic" },
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -47,9 +44,6 @@ pub const FEATURE_DEFS: &[FeatureDef] = &[
     FeatureDef { id: "calendarSync", label: "Calendar sync", description: "Pull events from Google Calendar (via Online Accounts) into the Calendar tab.", default: true },
     FeatureDef { id: "notifPeek", label: "Notification peek", description: "Expand the pill into a banner when a notification arrives.", default: true },
     FeatureDef { id: "showPowerButton", label: "Power button", description: "Show a power menu (suspend, log out, restart, power off) in the dashboard header.", default: true },
-    FeatureDef { id: "stageOnDrag", label: "Drop staging shelf", description: "Drag files to the notch to stage them, then choose files to send with AirDrop.", default: true },
-    FeatureDef { id: "stageOnClipboard", label: "Stage on copy", description: "Auto-stage copied text, files or images into Shelf and preview on notch pill.", default: false },
-    FeatureDef { id: "singleClipboardItem", label: "Single item in shelf", description: "Replace previous items when copying something new to keep Shelf clean.", default: true },
     FeatureDef { id: "autoHideWithPanel", label: "Hide notch with top bar in spaces mode", description: "Hide notch when top bar is retracted on maximized windows, revealing on top edge hover.", default: true },
     FeatureDef { id: "hideShellDateMenu", label: "Hide top bar date/clock", description: "Hide the standard GNOME date and clock from the top bar.", default: false },
     FeatureDef { id: "hidePanel", label: "Hide top panel", description: "Hide the GNOME top bar and rely on the notch instead.", default: false },
@@ -57,14 +51,6 @@ pub const FEATURE_DEFS: &[FeatureDef] = &[
     FeatureDef { id: "mirrorTray", label: "Mirror top-bar indicators", description: "Show the top bar’s extension and status icons inside the Tray tab, so you can reach them with the panel hidden.", default: true },
     FeatureDef { id: "topScroll", label: "Scroll top edge to switch workspaces", description: "Restore top-edge scroll-to-switch-workspace when the panel is hidden — scroll anywhere along the top of the screen to move between workspaces.", default: false },
 ];
-
-pub const ENHANCE_AUTO_SHARPEN: f64 = 0.6;
-pub const ENHANCE_AUTO_CONTRAST: f64 = 1.06;
-pub const ENHANCE_AUTO_SATURATION: f64 = 1.08;
-
-pub const ENHANCE_SHARPEN_RANGE: (f64, f64) = (0.0, 2.0);
-pub const ENHANCE_CONTRAST_RANGE: (f64, f64) = (1.0, 1.5);
-pub const ENHANCE_SATURATION_RANGE: (f64, f64) = (1.0, 1.5);
 
 #[derive(Debug, Clone, Copy)]
 pub struct BlurPreset {
@@ -143,117 +129,6 @@ pub fn blur_preset(id: &str) -> &'static BlurPreset {
         .iter()
         .find(|p| p.id == id)
         .unwrap_or(&BLUR_PRESETS[0])
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WallpaperConfig {
-    #[serde(default)]
-    pub folder: String,
-    #[serde(default = "default_interval_sec")]
-    pub interval_sec: i32,
-    #[serde(default = "default_order")]
-    pub order: String,
-    #[serde(default)]
-    pub rotation_enabled: bool,
-    #[serde(default)]
-    pub auto_landscape: bool,
-    #[serde(default)]
-    pub enhance: bool,
-    #[serde(default = "default_enhance_mode")]
-    pub enhance_mode: String,
-    #[serde(default = "default_sharpen")]
-    pub enhance_sharpen: f64,
-    #[serde(default = "default_contrast")]
-    pub enhance_contrast: f64,
-    #[serde(default = "default_saturation")]
-    pub enhance_saturation: f64,
-    #[serde(default = "default_true")]
-    pub pause_on_battery: bool,
-    #[serde(default = "default_true")]
-    pub pause_on_fullscreen: bool,
-}
-
-fn default_interval_sec() -> i32 {
-    300
-}
-fn default_order() -> String {
-    "sequential".to_string()
-}
-fn default_enhance_mode() -> String {
-    "auto".to_string()
-}
-fn default_sharpen() -> f64 {
-    ENHANCE_AUTO_SHARPEN
-}
-fn default_contrast() -> f64 {
-    ENHANCE_AUTO_CONTRAST
-}
-fn default_saturation() -> f64 {
-    ENHANCE_AUTO_SATURATION
-}
-fn default_true() -> bool {
-    true
-}
-
-impl Default for WallpaperConfig {
-    fn default() -> Self {
-        Self {
-            folder: String::new(),
-            interval_sec: 300,
-            order: "sequential".to_string(),
-            rotation_enabled: false,
-            auto_landscape: false,
-            enhance: false,
-            enhance_mode: "auto".to_string(),
-            enhance_sharpen: ENHANCE_AUTO_SHARPEN,
-            enhance_contrast: ENHANCE_AUTO_CONTRAST,
-            enhance_saturation: ENHANCE_AUTO_SATURATION,
-            pause_on_battery: true,
-            pause_on_fullscreen: true,
-        }
-    }
-}
-
-impl WallpaperConfig {
-    pub fn normalized(mut self) -> Self {
-        self.interval_sec = self.interval_sec.max(5);
-        self.order = if self.order == "random" {
-            "random".to_string()
-        } else {
-            "sequential".to_string()
-        };
-        self.enhance_mode = if self.enhance_mode == "manual" {
-            "manual".to_string()
-        } else {
-            "auto".to_string()
-        };
-        self.enhance_sharpen = clamp_finite(
-            self.enhance_sharpen,
-            ENHANCE_AUTO_SHARPEN,
-            ENHANCE_SHARPEN_RANGE,
-        );
-        self.enhance_contrast = clamp_finite(
-            self.enhance_contrast,
-            ENHANCE_AUTO_CONTRAST,
-            ENHANCE_CONTRAST_RANGE,
-        );
-        self.enhance_saturation = clamp_finite(
-            self.enhance_saturation,
-            ENHANCE_AUTO_SATURATION,
-            ENHANCE_SATURATION_RANGE,
-        );
-        self
-    }
-
-    pub fn key(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
-    }
-}
-
-fn clamp_finite(v: f64, def: f64, (min, max): (f64, f64)) -> f64 {
-    let val = if v.is_finite() { v } else { def };
-    val.clamp(min, max)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -580,10 +455,6 @@ impl ConfigStore {
         m.insert("tabs".into(), Value::Object(Self::default_tabs_map()));
         m.insert("features".into(), Value::Object(Self::default_features_map()));
         m.insert(
-            "wallpaper".into(),
-            serde_json::to_value(WallpaperConfig::default()).unwrap_or(Value::Object(Map::new())),
-        );
-        m.insert(
             "blur".into(),
             serde_json::to_value(BlurConfig::default()).unwrap_or(Value::Object(Map::new())),
         );
@@ -616,30 +487,29 @@ impl ConfigStore {
             data.insert("displayMonitor".into(), Value::String("primary".to_string()));
         }
 
+        let known_tabs: HashSet<&'static str> = TAB_DEFS.iter().map(|t| t.id).collect();
         let mut tabs = Self::default_tabs_map();
         if let Some(Value::Object(ptabs)) = parsed.get("tabs") {
             for (k, v) in ptabs {
-                tabs.insert(k.clone(), v.clone());
+                if known_tabs.contains(k.as_str()) {
+                    tabs.insert(k.clone(), v.clone());
+                }
             }
         }
         data.insert("tabs".into(), Value::Object(tabs));
 
+        let known_features: HashSet<&'static str> = FEATURE_DEFS.iter().map(|f| f.id).collect();
         let mut features = Self::default_features_map();
         if let Some(Value::Object(pfeat)) = parsed.get("features") {
             for (k, v) in pfeat {
-                features.insert(k.clone(), v.clone());
+                if known_features.contains(k.as_str()) {
+                    features.insert(k.clone(), v.clone());
+                }
             }
         }
         data.insert("features".into(), Value::Object(features));
 
-        let wp: WallpaperConfig = parsed
-            .get("wallpaper")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-        data.insert(
-            "wallpaper".into(),
-            serde_json::to_value(wp).unwrap_or_default(),
-        );
+        data.remove("wallpaper");
 
         let blur: BlurConfig = parsed
             .get("blur")
@@ -896,27 +766,6 @@ impl ConfigStore {
         true
     }
 
-    pub fn wallpaper(&self) -> WallpaperConfig {
-        self.raw
-            .get("wallpaper")
-            .and_then(|v| serde_json::from_value::<WallpaperConfig>(v.clone()).ok())
-            .unwrap_or_default()
-            .normalized()
-    }
-
-    pub fn update_wallpaper<F>(&mut self, mut f: F)
-    where
-        F: FnMut(&mut WallpaperConfig),
-    {
-        let mut wp = self.wallpaper();
-        f(&mut wp);
-        let wp = wp.normalized();
-        if let Ok(v) = serde_json::to_value(&wp) {
-            self.raw.insert("wallpaper".into(), v);
-        }
-        self.save();
-    }
-
     pub fn blur(&self) -> BlurConfig {
         self.raw
             .get("blur")
@@ -994,8 +843,10 @@ mod tests {
             &cfg_path,
             r##"{
               "accent": "#22d3ee",
-              "tabOrder": ["weather", "stale_tab", "media"],
-              "tabs": {"shelf": false},
+              "tabOrder": ["weather", "stale_tab", "studio", "shelf", "wallpaper", "media"],
+              "tabs": {"notifications": false, "shelf": false, "studio": false, "wallpaper": false},
+              "features": {"stageOnDrag": true, "stageOnClipboard": true, "singleClipboardItem": true},
+              "wallpaper": {"folder": "/tmp/wp", "rotationEnabled": true},
               "customFutureKey": {"x": 42}
             }"##,
         )
@@ -1007,8 +858,11 @@ mod tests {
         assert_eq!(order[0], "weather");
         assert_eq!(order[1], "media");
         assert!(!order.contains(&"stale_tab".to_string()));
+        assert!(!order.contains(&"studio".to_string()));
+        assert!(!order.contains(&"shelf".to_string()));
+        assert!(!order.contains(&"wallpaper".to_string()));
         assert_eq!(order.len(), TAB_DEFS.len());
-        assert!(!store.is_tab_enabled("shelf"));
+        assert!(!store.is_tab_enabled("notifications"));
         assert!(store.is_tab_enabled("weather"));
 
         store.set_feature_enabled("hidePanel", true);
@@ -1016,6 +870,13 @@ mod tests {
         let parsed: Value = serde_json::from_str(&raw_after).unwrap();
         assert_eq!(parsed["customFutureKey"]["x"], 42);
         assert_eq!(parsed["features"]["hidePanel"], true);
+        assert!(parsed.get("wallpaper").is_none());
+        assert!(parsed["tabs"].get("shelf").is_none());
+        assert!(parsed["tabs"].get("studio").is_none());
+        assert!(parsed["tabs"].get("wallpaper").is_none());
+        assert!(parsed["features"].get("stageOnDrag").is_none());
+        assert!(parsed["features"].get("stageOnClipboard").is_none());
+        assert!(parsed["features"].get("singleClipboardItem").is_none());
     }
 
     #[test]

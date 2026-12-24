@@ -1,9 +1,8 @@
-//! Persistent configuration (`~/.config/notchnux/config.json`) and shelf helpers
+//! Persistent configuration (`~/.config/notchnux/config.json`)
 //! for Notch (`notch@ringo.local`) settings integrated into System Settings.
 
 use std::collections::HashSet;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use gio::prelude::*;
@@ -37,11 +36,6 @@ pub const TAB_DEFS: &[TabDef] = &[
         icon: "weather-few-clouds-symbolic",
     },
     TabDef {
-        id: "studio",
-        label: "スタジオ",
-        icon: "camera-web-symbolic",
-    },
-    TabDef {
         id: "calendar",
         label: "カレンダー",
         icon: "x-office-calendar-symbolic",
@@ -50,16 +44,6 @@ pub const TAB_DEFS: &[TabDef] = &[
         id: "notifications",
         label: "通知",
         icon: "preferences-system-notifications-symbolic",
-    },
-    TabDef {
-        id: "shelf",
-        label: "シェルフ",
-        icon: "view-list-symbolic",
-    },
-    TabDef {
-        id: "wallpaper",
-        label: "壁紙",
-        icon: "preferences-desktop-wallpaper-symbolic",
     },
 ];
 
@@ -121,24 +105,6 @@ pub const FEATURE_DEFS: &[FeatureDef] = &[
         default: true,
     },
     FeatureDef {
-        id: "stageOnDrag",
-        label: "ファイルのドロップ用シェルフ",
-        description: "ファイルをノッチにドラッグするとシェルフに追加されます。送りたいファイルを選んで AirDrop で送信できます。",
-        default: true,
-    },
-    FeatureDef {
-        id: "stageOnClipboard",
-        label: "コピー時にシェルフに追加",
-        description: "コピーしたテキスト、ファイル、画像をシェルフに追加し、ノッチにプレビューします。",
-        default: false,
-    },
-    FeatureDef {
-        id: "singleClipboardItem",
-        label: "シェルフを1件に制限",
-        description: "新しくコピーした項目で前の項目を置き換えます。",
-        default: true,
-    },
-    FeatureDef {
         id: "autoHideWithPanel",
         label: "全画面表示でノッチを上部バーと一緒に隠す",
         description: "ウィンドウを全画面表示して上部バーが隠れたときはノッチも一緒に隠します。",
@@ -175,14 +141,6 @@ pub const FEATURE_DEFS: &[FeatureDef] = &[
         default: false,
     },
 ];
-
-pub const ENHANCE_AUTO_SHARPEN: f64 = 0.6;
-pub const ENHANCE_AUTO_CONTRAST: f64 = 1.06;
-pub const ENHANCE_AUTO_SATURATION: f64 = 1.08;
-
-pub const ENHANCE_SHARPEN_RANGE: (f64, f64) = (0.0, 2.0);
-pub const ENHANCE_CONTRAST_RANGE: (f64, f64) = (1.0, 1.5);
-pub const ENHANCE_SATURATION_RANGE: (f64, f64) = (1.0, 1.5);
 
 #[derive(Debug, Clone, Copy)]
 pub struct BlurPreset {
@@ -231,113 +189,6 @@ pub fn blur_preset(id: &str) -> &'static BlurPreset {
         .iter()
         .find(|p| p.id == id)
         .unwrap_or(&BLUR_PRESETS[0])
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WallpaperConfig {
-    #[serde(default)]
-    pub folder: String,
-    #[serde(default = "default_interval_sec")]
-    pub interval_sec: i32,
-    #[serde(default = "default_order")]
-    pub order: String,
-    #[serde(default)]
-    pub rotation_enabled: bool,
-    #[serde(default)]
-    pub auto_landscape: bool,
-    #[serde(default)]
-    pub enhance: bool,
-    #[serde(default = "default_enhance_mode")]
-    pub enhance_mode: String,
-    #[serde(default = "default_sharpen")]
-    pub enhance_sharpen: f64,
-    #[serde(default = "default_contrast")]
-    pub enhance_contrast: f64,
-    #[serde(default = "default_saturation")]
-    pub enhance_saturation: f64,
-    #[serde(default = "default_true")]
-    pub pause_on_battery: bool,
-    #[serde(default = "default_true")]
-    pub pause_on_fullscreen: bool,
-}
-
-fn default_interval_sec() -> i32 {
-    300
-}
-fn default_order() -> String {
-    "sequential".to_string()
-}
-fn default_enhance_mode() -> String {
-    "auto".to_string()
-}
-fn default_sharpen() -> f64 {
-    ENHANCE_AUTO_SHARPEN
-}
-fn default_contrast() -> f64 {
-    ENHANCE_AUTO_CONTRAST
-}
-fn default_saturation() -> f64 {
-    ENHANCE_AUTO_SATURATION
-}
-fn default_true() -> bool {
-    true
-}
-
-impl Default for WallpaperConfig {
-    fn default() -> Self {
-        Self {
-            folder: String::new(),
-            interval_sec: 300,
-            order: "sequential".to_string(),
-            rotation_enabled: false,
-            auto_landscape: false,
-            enhance: false,
-            enhance_mode: "auto".to_string(),
-            enhance_sharpen: ENHANCE_AUTO_SHARPEN,
-            enhance_contrast: ENHANCE_AUTO_CONTRAST,
-            enhance_saturation: ENHANCE_AUTO_SATURATION,
-            pause_on_battery: true,
-            pause_on_fullscreen: true,
-        }
-    }
-}
-
-impl WallpaperConfig {
-    pub fn normalized(mut self) -> Self {
-        self.interval_sec = self.interval_sec.max(5);
-        self.order = if self.order == "random" {
-            "random".to_string()
-        } else {
-            "sequential".to_string()
-        };
-        self.enhance_mode = if self.enhance_mode == "manual" {
-            "manual".to_string()
-        } else {
-            "auto".to_string()
-        };
-        self.enhance_sharpen = clamp_finite(
-            self.enhance_sharpen,
-            ENHANCE_AUTO_SHARPEN,
-            ENHANCE_SHARPEN_RANGE,
-        );
-        self.enhance_contrast = clamp_finite(
-            self.enhance_contrast,
-            ENHANCE_AUTO_CONTRAST,
-            ENHANCE_CONTRAST_RANGE,
-        );
-        self.enhance_saturation = clamp_finite(
-            self.enhance_saturation,
-            ENHANCE_AUTO_SATURATION,
-            ENHANCE_SATURATION_RANGE,
-        );
-        self
-    }
-}
-
-fn clamp_finite(v: f64, def: f64, (min, max): (f64, f64)) -> f64 {
-    let val = if v.is_finite() { v } else { def };
-    val.clamp(min, max)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -479,10 +330,6 @@ impl NotchConfigStore {
         m.insert("tabs".into(), Value::Object(Self::default_tabs_map()));
         m.insert("features".into(), Value::Object(Self::default_features_map()));
         m.insert(
-            "wallpaper".into(),
-            serde_json::to_value(WallpaperConfig::default()).unwrap_or(Value::Object(Map::new())),
-        );
-        m.insert(
             "blur".into(),
             serde_json::to_value(BlurConfig::default()).unwrap_or(Value::Object(Map::new())),
         );
@@ -515,30 +362,29 @@ impl NotchConfigStore {
             data.insert("displayMonitor".into(), Value::String("primary".to_string()));
         }
 
+        let known_tabs: HashSet<&'static str> = TAB_DEFS.iter().map(|t| t.id).collect();
         let mut tabs = Self::default_tabs_map();
         if let Some(Value::Object(ptabs)) = parsed.get("tabs") {
             for (k, v) in ptabs {
-                tabs.insert(k.clone(), v.clone());
+                if known_tabs.contains(k.as_str()) {
+                    tabs.insert(k.clone(), v.clone());
+                }
             }
         }
         data.insert("tabs".into(), Value::Object(tabs));
 
+        let known_features: HashSet<&'static str> = FEATURE_DEFS.iter().map(|f| f.id).collect();
         let mut features = Self::default_features_map();
         if let Some(Value::Object(pfeat)) = parsed.get("features") {
             for (k, v) in pfeat {
-                features.insert(k.clone(), v.clone());
+                if known_features.contains(k.as_str()) {
+                    features.insert(k.clone(), v.clone());
+                }
             }
         }
         data.insert("features".into(), Value::Object(features));
 
-        let wp: WallpaperConfig = parsed
-            .get("wallpaper")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-        data.insert(
-            "wallpaper".into(),
-            serde_json::to_value(wp).unwrap_or_default(),
-        );
+        data.remove("wallpaper");
 
         let blur: BlurConfig = parsed
             .get("blur")
@@ -760,27 +606,6 @@ impl NotchConfigStore {
             .unwrap_or_default()
     }
 
-    pub fn wallpaper(&self) -> WallpaperConfig {
-        self.raw
-            .get("wallpaper")
-            .and_then(|v| serde_json::from_value::<WallpaperConfig>(v.clone()).ok())
-            .unwrap_or_default()
-            .normalized()
-    }
-
-    pub fn update_wallpaper<F>(&mut self, mut f: F)
-    where
-        F: FnMut(&mut WallpaperConfig),
-    {
-        let mut wp = self.wallpaper();
-        f(&mut wp);
-        let wp = wp.normalized();
-        if let Ok(v) = serde_json::to_value(&wp) {
-            self.raw.insert("wallpaper".into(), v);
-        }
-        self.save();
-    }
-
     pub fn blur(&self) -> BlurConfig {
         self.raw
             .get("blur")
@@ -823,42 +648,6 @@ impl Default for NotchConfigStore {
     }
 }
 
-pub fn shelf_dir() -> PathBuf {
-    glib::user_data_dir().join("notchnux").join("shelf")
-}
-
-fn ensure_shelf_dir(dir: &Path) {
-    if let Err(err) = fs::create_dir_all(dir) {
-        eprintln!("シェルフディレクトリの作成に失敗しました: {err}");
-    } else {
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    }
-}
-
-pub fn open_shelf_dir() {
-    let dir = shelf_dir();
-    ensure_shelf_dir(&dir);
-    let uri = gio::File::for_path(&dir).uri();
-    if let Err(err) = gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE) {
-        eprintln!("シェルフフォルダーを開けませんでした ({}): {err}", dir.display());
-    }
-}
-
-pub fn clear_shelf_dir() {
-    let dir = shelf_dir();
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            let _ = fs::remove_dir_all(&p);
-        } else {
-            let _ = fs::remove_file(&p);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -889,8 +678,8 @@ mod tests {
 
     #[test]
     fn defs_match_notchnux_contract() {
-        assert_eq!(TAB_DEFS.len(), 8);
-        assert_eq!(FEATURE_DEFS.len(), 17);
+        assert_eq!(TAB_DEFS.len(), 5);
+        assert_eq!(FEATURE_DEFS.len(), 14);
         assert_eq!(BLUR_PRESETS.len(), 4);
     }
 
@@ -907,8 +696,10 @@ mod tests {
             r##"{
               "accent": "#22d3ee",
               "displayMonitor": 1,
-              "tabOrder": ["weather", "stale_tab", "media"],
-              "tabs": {"shelf": false},
+              "tabOrder": ["weather", "stale_tab", "studio", "shelf", "wallpaper", "media"],
+              "tabs": {"notifications": false, "shelf": false, "studio": false, "wallpaper": false},
+              "features": {"stageOnDrag": true, "stageOnClipboard": true, "singleClipboardItem": true},
+              "wallpaper": {"folder": "/tmp/wp", "rotationEnabled": true},
               "customFutureKey": {"x": 42}
             }"##,
         )
@@ -921,8 +712,11 @@ mod tests {
         assert_eq!(order[0], "weather");
         assert_eq!(order[1], "media");
         assert!(!order.contains(&"stale_tab".to_string()));
+        assert!(!order.contains(&"studio".to_string()));
+        assert!(!order.contains(&"shelf".to_string()));
+        assert!(!order.contains(&"wallpaper".to_string()));
         assert_eq!(order.len(), TAB_DEFS.len());
-        assert!(!store.is_tab_enabled("shelf"));
+        assert!(!store.is_tab_enabled("notifications"));
         assert!(store.is_tab_enabled("weather"));
 
         store.set_feature_enabled("hidePanel", true);
@@ -930,6 +724,13 @@ mod tests {
         let parsed: Value = serde_json::from_str(&raw_after).unwrap();
         assert_eq!(parsed["customFutureKey"]["x"], 42);
         assert_eq!(parsed["features"]["hidePanel"], true);
+        assert!(parsed.get("wallpaper").is_none());
+        assert!(parsed["tabs"].get("shelf").is_none());
+        assert!(parsed["tabs"].get("studio").is_none());
+        assert!(parsed["tabs"].get("wallpaper").is_none());
+        assert!(parsed["features"].get("stageOnDrag").is_none());
+        assert!(parsed["features"].get("stageOnClipboard").is_none());
+        assert!(parsed["features"].get("singleClipboardItem").is_none());
     }
 
     #[test]
@@ -959,24 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn wallpaper_and_blur_normalization() {
-        let wp = WallpaperConfig {
-            interval_sec: 1,
-            order: "weird".to_string(),
-            enhance_mode: "bogus".to_string(),
-            enhance_sharpen: f64::NAN,
-            enhance_contrast: 9.0,
-            enhance_saturation: -3.0,
-            ..WallpaperConfig::default()
-        }
-        .normalized();
-        assert_eq!(wp.interval_sec, 5);
-        assert_eq!(wp.order, "sequential");
-        assert_eq!(wp.enhance_mode, "auto");
-        assert!((wp.enhance_sharpen - ENHANCE_AUTO_SHARPEN).abs() < f64::EPSILON);
-        assert!((wp.enhance_contrast - ENHANCE_CONTRAST_RANGE.1).abs() < f64::EPSILON);
-        assert!((wp.enhance_saturation - ENHANCE_SATURATION_RANGE.0).abs() < f64::EPSILON);
-
+    fn blur_normalization() {
         let blur = BlurConfig {
             enabled: true,
             preset: "nonexistent".to_string(),

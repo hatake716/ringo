@@ -984,8 +984,11 @@ mod tests {
         assert_eq!(schema::find_panel("menubar").map(|p| p.id), Some("control-center"));
         assert_eq!(schema::find_panel("notch").map(|p| p.id), Some("control-center"));
         let aliases = schema::search_aliases("control-center");
-        for term in ["ノッチ", "notch", "ぼかし", "シェルフ"] {
+        for term in ["ノッチ", "notch", "ぼかし", "ダッシュボード"] {
             assert!(aliases.contains(term), "missing search alias: {term}");
+        }
+        for removed in ["シェルフ", "壁紙", "スタジオ"] {
+            assert!(!aliases.contains(removed), "unexpected removed alias: {removed}");
         }
     }
 

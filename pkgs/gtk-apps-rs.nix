@@ -69,7 +69,6 @@ rustPlatform.buildRustPackage {
       nixos-about-bin \
       agent-memory-bin \
       agent-memory-manager-bin \
-      notchnux-drop-helper-bin \
       android-mirroring-bin \
       system-manager-bin \
       fan-studio-setup-bin \

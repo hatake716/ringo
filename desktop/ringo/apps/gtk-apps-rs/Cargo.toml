@@ -7,7 +7,6 @@ members = [
     "crates/agent-memory-core",
     "crates/agent-memory-cli",
     "crates/agent-memory-manager",
-    "crates/notchnux-drop-helper",
     "crates/android-mirroring",
     "crates/system-manager",
     "crates/system-settings",

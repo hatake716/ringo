@@ -13,9 +13,8 @@ use glib::clone;
 
 use crate::helpers;
 use crate::notch_config::{
-    self, BlurConfig, NotchConfigStore, WallpaperConfig, BLUR_PRESETS, BLUR_RADIUS_MAX,
-    BLUR_RADIUS_MIN, ENHANCE_CONTRAST_RANGE, ENHANCE_SATURATION_RANGE, ENHANCE_SHARPEN_RANGE,
-    FEATURE_DEFS, TAB_DEFS,
+    BlurConfig, NotchConfigStore, BLUR_PRESETS, BLUR_RADIUS_MAX, BLUR_RADIUS_MIN, FEATURE_DEFS,
+    TAB_DEFS,
 };
 
 const INTERFACE_SCHEMA: &str = "org.gnome.desktop.interface";
@@ -430,305 +429,6 @@ fn build_tray_mirror_group(page: &adw::PreferencesPage, config: &Rc<RefCell<Notc
     page.add(&grp);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn add_debounced_range_row_tracked<F: Fn(&mut WallpaperConfig, f64) + 'static>(
-    grp: &adw::PreferencesGroup,
-    title: &str,
-    range: (f64, f64),
-    step: f64,
-    initial: f64,
-    config: &Rc<RefCell<NotchConfigStore>>,
-    slider_slots: &Rc<RefCell<Vec<Rc<RefCell<Option<glib::SourceId>>>>>>,
-    setter: F,
-) {
-    let row = adw::ActionRow::builder().title(markup(title)).build();
-    let range_tip = format!("範囲: {:.2} 〜 {:.2}", range.0, range.1);
-    let adj = gtk::Adjustment::new(initial, range.0, range.1, step, step * 5.0, 0.0);
-
-    let scale = gtk::Scale::new(gtk::Orientation::Horizontal, Some(&adj));
-    helpers::disable_scale_scroll(&scale);
-    scale.set_draw_value(false);
-    scale.set_digits(2);
-    scale.set_hexpand(false);
-    scale.set_size_request(132, -1);
-    scale.set_valign(gtk::Align::Center);
-    scale.set_tooltip_text(Some(&range_tip));
-    scale.add_css_class("settings-range-scale");
-
-    let spin = gtk::SpinButton::new(Some(&adj), step, 2);
-    spin.set_numeric(true);
-    spin.set_width_chars(4);
-    spin.set_max_width_chars(5);
-    spin.set_valign(gtk::Align::Center);
-    spin.set_tooltip_text(Some(&range_tip));
-    spin.add_css_class("settings-range-spin");
-
-    let debounce_slot: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-    slider_slots.borrow_mut().push(debounce_slot.clone());
-    let setter_rc = Rc::new(setter);
-    let cfg = config.clone();
-    adj.connect_value_changed(move |a| {
-        if let Some(id) = debounce_slot.borrow_mut().take() {
-            remove_source_if_present(id);
-        }
-        let val = a.value();
-        let cfg2 = cfg.clone();
-        let set2 = setter_rc.clone();
-        let slot2 = debounce_slot.clone();
-        let id = glib::timeout_add_local_once(Duration::from_millis(350), move || {
-            *slot2.borrow_mut() = None;
-            cfg2.borrow_mut().update_wallpaper(|w| set2(w, val));
-        });
-        *debounce_slot.borrow_mut() = Some(id);
-    });
-
-    let controls = app_common::make_box(false, 8, "settings-range-controls");
-    controls.set_valign(gtk::Align::Center);
-    controls.append(&scale);
-    controls.append(&spin);
-    row.add_suffix(&controls);
-    grp.add(&row);
-}
-
-fn build_wallpaper_group(
-    page: &adw::PreferencesPage,
-    root: &gtk::Box,
-    config: &Rc<RefCell<NotchConfigStore>>,
-    slider_slots: &Rc<RefCell<Vec<Rc<RefCell<Option<glib::SourceId>>>>>>,
-) {
-    let grp = adw::PreferencesGroup::builder()
-        .title("ノッチ：壁紙と画質調整")
-        .description("壁紙の自動切り替えと画質調整を設定します。")
-        .build();
-
-    let wp = config.borrow().wallpaper();
-
-    let folder_row = adw::ActionRow::builder()
-        .title("壁紙フォルダー")
-        .subtitle(markup(&if wp.folder.is_empty() {
-            "未設定".to_string()
-        } else {
-            wp.folder.clone()
-        }))
-        .build();
-    let choose_btn = gtk::Button::builder()
-        .label("選択…")
-        .valign(gtk::Align::Center)
-        .build();
-    {
-        let cfg = config.clone();
-        let fr = folder_row.clone();
-        let root_weak = root.downgrade();
-        choose_btn.connect_clicked(move |_| {
-            let parent = root_weak
-                .upgrade()
-                .and_then(|w| w.root())
-                .and_downcast::<gtk::Window>();
-            let dialog = gtk::FileDialog::builder()
-                .title("壁紙フォルダーを選択")
-                .modal(true)
-                .build();
-            let cfg2 = cfg.clone();
-            let fr2 = fr.clone();
-            dialog.select_folder(parent.as_ref(), gio::Cancellable::NONE, move |res| {
-                if let Ok(file) = res {
-                    if let Some(p) = file.path() {
-                        let ps = p.to_string_lossy().into_owned();
-                        cfg2.borrow_mut().update_wallpaper(|w| w.folder = ps.clone());
-                        fr2.set_subtitle(&markup(&ps));
-                    }
-                }
-            });
-        });
-    }
-    folder_row.add_suffix(&choose_btn);
-    grp.add(&folder_row);
-
-    let rot_sw = adw::SwitchRow::builder()
-        .title("壁紙を自動で切り替える")
-        .active(wp.rotation_enabled)
-        .build();
-    {
-        let cfg = config.clone();
-        rot_sw.connect_active_notify(move |r| {
-            let on = r.is_active();
-            cfg.borrow_mut()
-                .update_wallpaper(|w| w.rotation_enabled = on);
-        });
-    }
-    grp.add(&rot_sw);
-
-    let int_spin = adw::SpinRow::with_range(5.0, 86400.0, 15.0);
-    int_spin.set_title("切り替え間隔（秒）");
-    int_spin.set_digits(0);
-    int_spin.set_value(wp.interval_sec as f64);
-    {
-        let cfg = config.clone();
-        int_spin.connect_value_notify(move |r| {
-            let v = r.value().round() as i32;
-            cfg.borrow_mut().update_wallpaper(|w| w.interval_sec = v);
-        });
-    }
-    grp.add(&int_spin);
-
-    let order_model = gtk::StringList::new(&["順番", "ランダム"]);
-    let order_row = adw::ComboRow::builder()
-        .title("切り替え順")
-        .model(&order_model)
-        .selected(if wp.order == "random" { 1 } else { 0 })
-        .build();
-    {
-        let cfg = config.clone();
-        order_row.connect_selected_notify(move |r| {
-            let ord = if r.selected() == 1 {
-                "random"
-            } else {
-                "sequential"
-            };
-            cfg.borrow_mut()
-                .update_wallpaper(|w| w.order = ord.to_string());
-        });
-    }
-    grp.add(&order_row);
-
-    let auto_land = adw::SwitchRow::builder()
-        .title("縦長の壁紙を横向きに回転")
-        .active(wp.auto_landscape)
-        .build();
-    {
-        let cfg = config.clone();
-        auto_land.connect_active_notify(move |r| {
-            let on = r.is_active();
-            cfg.borrow_mut()
-                .update_wallpaper(|w| w.auto_landscape = on);
-        });
-    }
-    grp.add(&auto_land);
-
-    let pause_bat = adw::SwitchRow::builder()
-        .title("バッテリー使用中は切り替えを一時停止")
-        .active(wp.pause_on_battery)
-        .build();
-    {
-        let cfg = config.clone();
-        pause_bat.connect_active_notify(move |r| {
-            let on = r.is_active();
-            cfg.borrow_mut()
-                .update_wallpaper(|w| w.pause_on_battery = on);
-        });
-    }
-    grp.add(&pause_bat);
-
-    let pause_fs = adw::SwitchRow::builder()
-        .title("全画面表示中は切り替えを一時停止")
-        .active(wp.pause_on_fullscreen)
-        .build();
-    {
-        let cfg = config.clone();
-        pause_fs.connect_active_notify(move |r| {
-            let on = r.is_active();
-            cfg.borrow_mut()
-                .update_wallpaper(|w| w.pause_on_fullscreen = on);
-        });
-    }
-    grp.add(&pause_fs);
-
-    let enh_sw = adw::SwitchRow::builder()
-        .title("画像の鮮明さと色味を調整")
-        .active(wp.enhance)
-        .build();
-    {
-        let cfg = config.clone();
-        enh_sw.connect_active_notify(move |r| {
-            let on = r.is_active();
-            cfg.borrow_mut().update_wallpaper(|w| w.enhance = on);
-        });
-    }
-    grp.add(&enh_sw);
-
-    let enh_mode_model = gtk::StringList::new(&["自動", "手動"]);
-    let enh_mode = adw::ComboRow::builder()
-        .title("画質調整モード")
-        .model(&enh_mode_model)
-        .selected(if wp.enhance_mode == "manual" { 1 } else { 0 })
-        .build();
-    {
-        let cfg = config.clone();
-        enh_mode.connect_selected_notify(move |r| {
-            let mode = if r.selected() == 1 { "manual" } else { "auto" };
-            cfg.borrow_mut()
-                .update_wallpaper(|w| w.enhance_mode = mode.to_string());
-        });
-    }
-    grp.add(&enh_mode);
-
-    add_debounced_range_row_tracked(
-        &grp,
-        "シャープネス",
-        ENHANCE_SHARPEN_RANGE,
-        0.05,
-        wp.enhance_sharpen,
-        config,
-        slider_slots,
-        |w, v| w.enhance_sharpen = v,
-    );
-    add_debounced_range_row_tracked(
-        &grp,
-        "コントラスト",
-        ENHANCE_CONTRAST_RANGE,
-        0.02,
-        wp.enhance_contrast,
-        config,
-        slider_slots,
-        |w, v| w.enhance_contrast = v,
-    );
-    add_debounced_range_row_tracked(
-        &grp,
-        "彩度",
-        ENHANCE_SATURATION_RANGE,
-        0.02,
-        wp.enhance_saturation,
-        config,
-        slider_slots,
-        |w, v| w.enhance_saturation = v,
-    );
-
-    page.add(&grp);
-}
-
-fn build_shelf_group(page: &adw::PreferencesPage) {
-    let dir_str = notch_config::shelf_dir().to_string_lossy().into_owned();
-    let grp = adw::PreferencesGroup::builder()
-        .title("ノッチ：シェルフ")
-        .description(markup(&dir_str))
-        .build();
-
-    let open_row = adw::ActionRow::builder()
-        .title("シェルフのフォルダーを開く")
-        .build();
-    let open_btn = gtk::Button::builder()
-        .label("開く")
-        .valign(gtk::Align::Center)
-        .build();
-    open_btn.connect_clicked(|_| notch_config::open_shelf_dir());
-    open_row.add_suffix(&open_btn);
-    grp.add(&open_row);
-
-    let clear_row = adw::ActionRow::builder()
-        .title("一時保管ファイルをすべて消去")
-        .build();
-    let clear_btn = gtk::Button::builder()
-        .label("消去")
-        .valign(gtk::Align::Center)
-        .build();
-    clear_btn.add_css_class("destructive-action");
-    clear_btn.connect_clicked(|_| notch_config::clear_shelf_dir());
-    clear_row.add_suffix(&clear_btn);
-    grp.add(&clear_row);
-
-    page.add(&grp);
-}
-
 fn build_about_group(
     page: &adw::PreferencesPage,
     config: &Rc<RefCell<NotchConfigStore>>,
@@ -765,21 +465,11 @@ fn build_about_group(
     page.add(&grp);
 }
 
-fn cancel_slider_slots(slots: &Rc<RefCell<Vec<Rc<RefCell<Option<glib::SourceId>>>>>>) {
-    for slot in slots.borrow_mut().drain(..) {
-        if let Some(id) = slot.borrow_mut().take() {
-            remove_source_if_present(id);
-        }
-    }
-}
-
 /// Build the combined Menu Bar & Notch settings page.
 pub fn build_menubar_page() -> gtk::Box {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let page_holder: Rc<RefCell<Option<adw::PreferencesPage>>> = Rc::new(RefCell::new(None));
     let config = Rc::new(RefCell::new(NotchConfigStore::new()));
-    let slider_slots: Rc<RefCell<Vec<Rc<RefCell<Option<glib::SourceId>>>>>> =
-        Rc::new(RefCell::new(Vec::new()));
     let reload_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
 
     let rebuild_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
@@ -787,13 +477,11 @@ pub fn build_menubar_page() -> gtk::Box {
         let root_weak = root.downgrade();
         let page_holder = page_holder.clone();
         let config = config.clone();
-        let slider_slots = slider_slots.clone();
         let rebuild_slot = rebuild_slot.clone();
         Rc::new(move || {
             let Some(root) = root_weak.upgrade() else {
                 return;
             };
-            cancel_slider_slots(&slider_slots);
             if let Some(old) = page_holder.borrow_mut().take() {
                 root.remove(&old);
             }
@@ -813,8 +501,6 @@ pub fn build_menubar_page() -> gtk::Box {
             build_tabs_group(&page, &config);
             build_features_group(&page, &config);
             build_tray_mirror_group(&page, &config);
-            build_wallpaper_group(&page, &root, &config, &slider_slots);
-            build_shelf_group(&page);
 
             let reset_cb: Rc<dyn Fn()> = {
                 let rs = rebuild_slot.clone();
@@ -873,7 +559,6 @@ pub fn build_menubar_page() -> gtk::Box {
     }
 
     let monitor_holder = Rc::new(RefCell::new(monitor));
-    let slider_cleanup = slider_slots;
     let timer_cleanup = reload_timer;
     root.connect_unrealize(clone!(
         #[strong]
@@ -885,7 +570,6 @@ pub fn build_menubar_page() -> gtk::Box {
             if let Some(id) = timer_cleanup.borrow_mut().take() {
                 remove_source_if_present(id);
             }
-            cancel_slider_slots(&slider_cleanup);
         }
     ));
 

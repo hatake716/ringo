@@ -39,7 +39,6 @@ use glass::GlassBackdropCache;
 use ipc_client::IpcClient;
 use notch::NotchWindow;
 use notchnux_core::config::ConfigStore;
-use notchnux_core::wallpaper::WallpaperHelper;
 use overlays::{ControlCenter, NotificationCenter, OsdOverlay, OverlayToggleAction, SystemDialog};
 use panel::PanelWindow;
 use widgets::{load_widget_layout, load_world_zones, WidgetItem, WidgetsWindow};
@@ -208,7 +207,6 @@ fn ensure_monitor_chrome(
     notch_config: &Rc<RefCell<ConfigStore>>,
     notch_blur_collapsed: &GlassBackdropCache,
     notch_blur_expanded: &GlassBackdropCache,
-    wallpaper_helper: &Rc<RefCell<WallpaperHelper>>,
     cc_ref: &Rc<RefCell<Option<ControlCenter>>>,
     nc_ref: &Rc<RefCell<Option<NotificationCenter>>>,
     osd_ref: &Rc<RefCell<Option<OsdOverlay>>>,
@@ -342,7 +340,6 @@ fn ensure_monitor_chrome(
             mon_snap,
             notch_blur_collapsed.clone(),
             notch_blur_expanded.clone(),
-            wallpaper_helper.clone(),
             notch_config.clone(),
             settings.high_contrast,
             ipc.clone(),
@@ -569,7 +566,6 @@ fn main() {
                     // Verify Notch collapsed pill fits authentic NotchNux bounds (<= 52px tall)
                     // and shrinks back cleanly after expand -> collapse.
                     let smoke_cfg = Rc::new(RefCell::new(ConfigStore::new()));
-                    let smoke_wp = Rc::new(RefCell::new(WallpaperHelper::new()));
                     let notch = NotchWindow::new(
                         app,
                         mon,
@@ -577,7 +573,6 @@ fn main() {
                         None,
                         glass_cache.clone(),
                         glass_cache.clone(),
-                        smoke_wp,
                         smoke_cfg,
                         false,
                         noop_ipc.clone(),
@@ -755,11 +750,6 @@ fn main() {
         };
 
         let notch_config: Rc<RefCell<ConfigStore>> = Rc::new(RefCell::new(ConfigStore::new()));
-        let wallpaper_helper: Rc<RefCell<WallpaperHelper>> =
-            Rc::new(RefCell::new(WallpaperHelper::new()));
-        wallpaper_helper
-            .borrow_mut()
-            .configure(notch_config.borrow().wallpaper());
         let notch_blur_collapsed = GlassBackdropCache::new();
         let notch_blur_expanded = GlassBackdropCache::new();
         reload_notch_blur_caches(
@@ -852,7 +842,6 @@ fn main() {
         let notch_cfg_cb = notch_config.clone();
         let notch_bc_cb = notch_blur_collapsed.clone();
         let notch_be_cb = notch_blur_expanded.clone();
-        let wp_helper_cb = wallpaper_helper.clone();
         let wlayout_cb = widget_layout.clone();
         let wzones_cb = world_zones.clone();
         let last_win_cb = last_windows.clone();
@@ -1024,23 +1013,6 @@ fn main() {
                     }
                 }
 
-                // Keep wallpaper rotation paused while any monitor is fullscreen or on battery.
-                let any_fs = monitors.iter().any(|m| m.fullscreen);
-                let on_bat = sysinfo::snapshot()
-                    .batteries
-                    .iter()
-                    .any(|b| b.is_primary && !b.charging);
-                {
-                    let wh_tick = wp_helper_cb.clone();
-                    wp_helper_cb.borrow_mut().set_pause_state(
-                        Some(on_bat),
-                        Some(any_fs),
-                        move || {
-                            let _ = wh_tick.borrow_mut().step(1);
-                        },
-                    );
-                }
-
                 // Order monitors deterministically: primary first, then secondaries.
                 // Monitor index uses GDK `display.monitors()` order to match `notchnux-prefs`.
                 let mut ordered_mons: Vec<&MonitorSnapshot> = monitors.iter().collect();
@@ -1085,7 +1057,6 @@ fn main() {
                                 &notch_cfg_cb,
                                 &notch_bc_cb,
                                 &notch_be_cb,
-                                &wp_helper_cb,
                                 &cc_cb,
                                 &nc_cb,
                                 &osd_cb,
@@ -1318,21 +1289,6 @@ fn main() {
             CompositorEvent::CircleToSearchTrigger => {
                 sysinfo::spawn_detached_app("pulsar-circle-worker", &[]);
             }
-            CompositorEvent::NotchDropFiles { uris } => {
-                let primary_name = last_mon_cb
-                    .borrow()
-                    .iter()
-                    .find(|m| m.primary)
-                    .map(|m| m.name.clone());
-                let notches_guard = notches_cb.borrow();
-                if let Some(n) = primary_name
-                    .as_deref()
-                    .and_then(|k| notches_guard.get(k))
-                    .or_else(|| notches_guard.values().next())
-                {
-                    n.add_dropped_files(&uris);
-                }
-            }
             CompositorEvent::Shutdown => {
                 app_clone.quit();
             }
@@ -1501,7 +1457,6 @@ fn main() {
             let notch_cfg_fb = notch_config.clone();
             let notch_bc_fb = notch_blur_collapsed.clone();
             let notch_be_fb = notch_blur_expanded.clone();
-            let wp_helper_fb = wallpaper_helper.clone();
             let cc_fb = cc_ref.clone();
             let nc_fb = nc_ref.clone();
             let osd_fb = osd_ref.clone();
@@ -1552,7 +1507,6 @@ fn main() {
                                 &notch_cfg_fb,
                                 &notch_bc_fb,
                                 &notch_be_fb,
-                                &wp_helper_fb,
                                 &cc_fb,
                                 &nc_fb,
                                 &osd_fb,
@@ -1564,14 +1518,6 @@ fn main() {
                         }
                     }
                 }
-            });
-        }
-
-        // Sync initial wallpaper rotation timer from `~/.config/notchnux/config.json`.
-        {
-            let wh_init = wallpaper_helper.clone();
-            wallpaper_helper.borrow_mut().sync_timer(move || {
-                let _ = wh_init.borrow_mut().step(1);
             });
         }
 
@@ -1601,7 +1547,6 @@ fn main() {
                 })
         };
         let last_notch_mtime = Rc::new(Cell::new(notch_config_mtime(&notch_config.borrow())));
-        let last_wp_key = Rc::new(RefCell::new(notch_config.borrow().wallpaper().key()));
         let last_matugen_mtime = Rc::new(Cell::new(matugen_mtime()));
         let last_accent_mtime = Rc::new(Cell::new(accent_state_mtime()));
         let dconf_quiet_deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
@@ -1620,7 +1565,6 @@ fn main() {
         let notch_cfg_watch = notch_config.clone();
         let notch_bc_watch = notch_blur_collapsed.clone();
         let notch_be_watch = notch_blur_expanded.clone();
-        let wp_helper_watch = wallpaper_helper.clone();
         let layout_watch = widget_layout.clone();
         let zones_watch = world_zones.clone();
         let last_win_watch = last_windows.clone();
@@ -1747,7 +1691,7 @@ fn main() {
                 luma_watch.get(),
             );
 
-            // Reconcile Notch windows (target monitor), feature flags, panel config & wallpaper timer.
+            // Reconcile Notch windows (target monitor), feature flags, and panel config.
             let mons_snap = last_mon_watch.borrow().clone();
             let wins_snap = last_win_watch.borrow().clone();
             let ov_now = last_ov_watch.get();
@@ -1784,7 +1728,6 @@ fn main() {
                                 &notch_cfg_watch,
                                 &notch_bc_watch,
                                 &notch_be_watch,
-                                &wp_helper_watch,
                                 &cc_watch,
                                 &nc_watch,
                                 &osd_watch,
@@ -1818,29 +1761,6 @@ fn main() {
                 }
                 for n in notches_watch.borrow().values() {
                     n.apply_config(new_settings.high_contrast);
-                }
-                if notch_event {
-                    let new_wp = notch_cfg_watch.borrow().wallpaper();
-                    let new_wp_key = new_wp.key();
-                    if new_wp_key != *last_wp_key.borrow() {
-                        *last_wp_key.borrow_mut() = new_wp_key;
-                        let wh_tick = wp_helper_watch.clone();
-                        let cur_path = {
-                            let mut wh = wp_helper_watch.borrow_mut();
-                            wh.configure(new_wp.clone());
-                            wh.sync_timer(move || {
-                                let _ = wh_tick.borrow_mut().step(1);
-                            });
-                            wh.get_current_path()
-                        };
-                        if !new_wp.folder.is_empty() {
-                            if let Some(p) = cur_path {
-                                if p.starts_with(&new_wp.folder) {
-                                    wp_helper_watch.borrow_mut().set_wallpaper(&p);
-                                }
-                            }
-                        }
-                    }
                 }
             }
 

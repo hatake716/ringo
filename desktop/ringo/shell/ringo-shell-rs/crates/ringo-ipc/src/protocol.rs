@@ -325,7 +325,6 @@ pub enum CompositorEvent {
     EndSessionPrompt(EndSessionRequest),
     EndSessionDismissed,
     CircleToSearchTrigger,
-    NotchDropFiles { uris: Vec<String> },
     ToggleControlCenter,
     ToggleNotificationCenter,
     DismissChromeOverlays,

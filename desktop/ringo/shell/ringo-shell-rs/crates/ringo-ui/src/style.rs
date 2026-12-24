@@ -734,18 +734,6 @@ popover > arrow {{
     min-width: 3px;
 }}
 
-.ringo-notch-shelf-drop {{
-    border: 1px dashed rgba(255, 255, 255, 0.22);
-    border-radius: 12px;
-    padding: 10px;
-    background-color: rgba(255, 255, 255, 0.04);
-}}
-
-.ringo-notch-shelf-drop.drag-hover {{
-    border-color: {notch_accent};
-    background-color: {notch_accent_soft};
-}}
-
 .ringo-notch-island button {{
     background: transparent;
     background-image: none;
@@ -946,18 +934,6 @@ popover > arrow {{
     color: {notch_accent_fg};
     font-weight: 700;
     border-radius: 999px;
-}}
-
-.ringo-notch-wp-thumb {{
-    border: 2px solid transparent;
-    border-radius: 10px;
-    padding: 3px;
-    background-color: rgba(255, 255, 255, 0.04);
-}}
-
-.ringo-notch-wp-thumb.active {{
-    border-color: {notch_accent};
-    background-color: {notch_accent_soft};
 }}
 
 .ringo-notch-cal-event {{

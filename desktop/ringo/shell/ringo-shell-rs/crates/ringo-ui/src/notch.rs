@@ -3,15 +3,13 @@
 //!
 //! Reads `~/.config/notchnux/config.json` via `notchnux_core::config::ConfigStore` and
 //! reflects every preference live (accent, blur preset & radii, target monitor, tab order/
-//! visibility, all 17 feature switches, tray mirroring, wallpaper rotation/tuning, and shelf).
+//! visibility, all 14 feature switches, and tray mirroring).
 
 use chrono::{Datelike, Local, Timelike, Utc};
 use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use notchnux_core::calendar::{format_event_time, CalendarStore};
 use notchnux_core::config::{blur_preset, ConfigStore, TrayMirrorItem};
-use notchnux_core::shelf::ShelfHelper;
-use notchnux_core::wallpaper::WallpaperHelper;
 use ringo_ipc::motion::{ease_out_quad, MENU_FADE_MS};
 use ringo_ipc::{CompositorCommand, MonitorSnapshot, NotificationItem, PowerAction};
 use std::cell::{Cell, RefCell};
@@ -78,9 +76,6 @@ fn tab_meta(id: &str) -> (&'static str, &'static str) {
         "system" => ("コントロール", "emblem-system-symbolic"),
         "notifications" => ("通知", "preferences-system-notifications-symbolic"),
         "calendar" => ("カレンダー", "x-office-calendar-symbolic"),
-        "shelf" => ("シェルフ", "view-list-symbolic"),
-        "studio" => ("スタジオ", "camera-web-symbolic"),
-        "wallpaper" => ("壁紙", "preferences-desktop-wallpaper-symbolic"),
         _ => ("その他", "applications-other-symbolic"),
     }
 }
@@ -244,7 +239,6 @@ pub struct NotchWindow {
     controls: NotchControls,
     clock_lbl: gtk::Label,
     power_btn: gtk::MenuButton,
-    drop_hint: gtk::Label,
     peek_icon: gtk::Image,
     peek_title: gtk::Label,
     peek_body: gtk::Label,
@@ -254,20 +248,14 @@ pub struct NotchWindow {
     last_mon_fullscreen: Cell<bool>,
     last_mon_vm_blocked: Cell<bool>,
     last_overview: Cell<bool>,
-    shelf_helper: Rc<ShelfHelper>,
-    shelf_list: gtk::Box,
-    shelf_monitor: Option<gio::FileMonitor>,
     notif_list: gtk::Box,
     tab_notif_badge: Rc<RefCell<Option<gtk::Label>>>,
-    switch_to_tab: Rc<dyn Fn(&str)>,
     rebuild_tabs: Rc<dyn Fn(&ConfigStore)>,
-    rebuild_wallpaper_tab: Rc<dyn Fn()>,
     rebuild_mirror_tray: Rc<dyn Fn()>,
     sync_calendar_mode: Rc<dyn Fn(bool)>,
     sync_pill_indicators: Rc<dyn Fn()>,
     mirror_popovers: Rc<RefCell<Vec<gtk::Popover>>>,
     calendar_store: Option<CalendarStore>,
-    clipboard_sig: Option<(gdk::Clipboard, glib::SignalHandlerId)>,
 }
 
 impl Drop for NotchWindow {
@@ -275,14 +263,8 @@ impl Drop for NotchWindow {
         for pop in self.mirror_popovers.borrow_mut().drain(..) {
             pop.unparent();
         }
-        if let Some(ref mon) = self.shelf_monitor {
-            mon.cancel();
-        }
         if let Some(ref cal) = self.calendar_store {
             cal.destroy_signals();
-        }
-        if let Some((cb, id)) = self.clipboard_sig.take() {
-            cb.disconnect(id);
         }
     }
 }
@@ -296,14 +278,12 @@ impl NotchWindow {
         mon_snap: Option<&MonitorSnapshot>,
         blur_collapsed: GlassBackdropCache,
         blur_expanded: GlassBackdropCache,
-        wallpaper_helper: Rc<RefCell<WallpaperHelper>>,
         config: Rc<RefCell<ConfigStore>>,
         init_high_contrast: bool,
         ipc: IpcClient,
     ) -> Self {
         let show_date_init = config.borrow().is_feature_enabled("showDateOnPill");
         let show_power_init = config.borrow().is_feature_enabled("showPowerButton");
-        let stage_drag_init = config.borrow().is_feature_enabled("stageOnDrag");
 
         let geo = monitor.geometry();
         let init_w = mon_snap
@@ -565,7 +545,7 @@ impl NotchWindow {
         pill_btn.set_child(Some(&pill_row));
         island.append(&pill_btn);
 
-        // --- Transient Notification / Clipboard Peek banner (430px wide) ---
+        // --- Transient Notification Peek banner (430px wide) ---
         let peek_box = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         peek_box.set_valign(gtk::Align::Center);
         peek_box.set_visible(false);
@@ -1095,235 +1075,10 @@ impl NotchWindow {
         sync_calendar_mode(config.borrow().is_feature_enabled("calendarSync"));
         stack.add_named(&cal_card, Some("calendar"));
 
-        // 6. AirDrop Shelf Tab (`~/.local/share/notchnux/shelf`).
-        let shelf_helper = Rc::new(ShelfHelper::new());
-        let shelf_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        shelf_card.add_css_class("ringo-notch-card");
-        let drop_hint = gtk::Label::new(Some("ここにファイルをドロップして一時保管・AirDrop 送信"));
-        drop_hint.add_css_class("ringo-notch-shelf-drop");
-        drop_hint.add_css_class("ringo-muted");
-        drop_hint.set_visible(stage_drag_init);
-        shelf_card.append(&drop_hint);
-
-        let shelf_scroll = gtk::ScrolledWindow::new();
-        shelf_scroll.set_max_content_height(130);
-        shelf_scroll.set_propagate_natural_height(true);
-        shelf_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        let shelf_list = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        shelf_scroll.set_child(Some(&shelf_list));
-        shelf_card.append(&shelf_scroll);
-
-        let shelf_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let air_btn = gtk::Button::with_label("AirDrop で送信");
-        air_btn.set_has_frame(false);
-        air_btn.add_css_class("ringo-notch-tab");
-        air_btn.connect_clicked(|_| {
-            if !sysinfo::spawn_detached_app("airdrop-rs", &[]) {
-                sysinfo::spawn_detached_app("airdrop", &[]);
-            }
-        });
-        let open_shelf_btn = gtk::Button::with_label("シェルフを開く");
-        open_shelf_btn.set_has_frame(false);
-        open_shelf_btn.add_css_class("ringo-notch-tab");
-        {
-            let sh = Rc::clone(&shelf_helper);
-            open_shelf_btn.connect_clicked(move |_| {
-                let dir = sh.shelf_dir();
-                let dir_str = dir.to_string_lossy();
-                sysinfo::spawn_detached_app("files-rs", &[dir_str.as_ref()]);
-            });
-        }
-        let clear_shelf_btn = gtk::Button::with_label("クリア");
-        clear_shelf_btn.set_has_frame(false);
-        clear_shelf_btn.add_css_class("ringo-notch-tab");
-        {
-            let sh = Rc::clone(&shelf_helper);
-            let sl = shelf_list.clone();
-            clear_shelf_btn.connect_clicked(move |_| {
-                sh.clear_shelf();
-                populate_shelf_list(&sl, &sh);
-            });
-        }
-        shelf_actions.append(&air_btn);
-        shelf_actions.append(&open_shelf_btn);
-        shelf_actions.append(&clear_shelf_btn);
-        shelf_card.append(&shelf_actions);
-        populate_shelf_list(&shelf_list, &shelf_helper);
-        stack.add_named(&shelf_card, Some("shelf"));
-
-        // Monitor shelf directory for external clears/changes (e.g. from Notch Settings).
-        let shelf_monitor = gio::File::for_path(shelf_helper.shelf_dir())
-            .monitor_directory(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
-            .ok();
-        if let Some(ref mon_dir) = shelf_monitor {
-            let sl = shelf_list.clone();
-            let sh = Rc::clone(&shelf_helper);
-            mon_dir.connect_changed(move |_, _, _, ev| {
-                if matches!(
-                    ev,
-                    gio::FileMonitorEvent::Created
-                        | gio::FileMonitorEvent::Deleted
-                        | gio::FileMonitorEvent::Changed
-                        | gio::FileMonitorEvent::ChangesDoneHint
-                        | gio::FileMonitorEvent::MovedIn
-                        | gio::FileMonitorEvent::MovedOut
-                ) {
-                    populate_shelf_list(&sl, &sh);
-                }
-            });
-        }
-
-        // 7. Studio Tab.
-        let studio_card = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        studio_card.add_css_class("ringo-notch-card");
-        let studio_lbl = gtk::Label::new(Some("カメラ・マイク設定"));
-        studio_lbl.add_css_class("ringo-notch-pill-label");
-        studio_lbl.set_hexpand(true);
-        studio_lbl.set_xalign(0.0);
-        let studio_open = gtk::Button::with_label("サウンド設定を開く");
-        studio_open.set_has_frame(false);
-        studio_open.add_css_class("ringo-notch-tab");
-        studio_open.connect_clicked(|_| {
-            sysinfo::spawn_detached_app("nixos-system-settings", &["--panel", "sound"]);
-        });
-        studio_card.append(&studio_lbl);
-        studio_card.append(&studio_open);
-        stack.add_named(&studio_card, Some("studio"));
-
-        // 8. Wallpaper Tab (live filmstrip synced to `config.wallpaper()` via `WallpaperHelper`).
-        let wp_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        wp_card.add_css_class("ringo-notch-card");
-        let wp_hdr = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let wp_title_col = gtk::Box::new(gtk::Orientation::Vertical, 1);
-        wp_title_col.set_hexpand(true);
-        let wp_title_lbl = gtk::Label::new(Some("壁紙"));
-        wp_title_lbl.add_css_class("ringo-notch-pill-label");
-        wp_title_lbl.set_xalign(0.0);
-        let wp_sub_lbl = gtk::Label::new(Some(""));
-        wp_sub_lbl.add_css_class("ringo-muted");
-        wp_sub_lbl.set_xalign(0.0);
-        wp_sub_lbl.set_ellipsize(pango::EllipsizeMode::End);
-        wp_title_col.append(&wp_title_lbl);
-        wp_title_col.append(&wp_sub_lbl);
-
-        let wp_prev_btn = gtk::Button::from_icon_name("go-previous-symbolic");
-        wp_prev_btn.set_has_frame(false);
-        wp_prev_btn.set_tooltip_text(Some("前の壁紙"));
-        let wp_next_btn = gtk::Button::from_icon_name("go-next-symbolic");
-        wp_next_btn.set_has_frame(false);
-        wp_next_btn.set_tooltip_text(Some("次の壁紙"));
-        let wp_prefs_btn = gtk::Button::with_label("フォルダー設定…");
-        wp_prefs_btn.set_has_frame(false);
-        wp_prefs_btn.add_css_class("ringo-notch-tab");
-        wp_prefs_btn.connect_clicked(|_| spawn_notch_prefs());
-        wp_hdr.append(&wp_title_col);
-        wp_hdr.append(&wp_prev_btn);
-        wp_hdr.append(&wp_next_btn);
-        wp_hdr.append(&wp_prefs_btn);
-        wp_card.append(&wp_hdr);
-
-        let wp_scroll = gtk::ScrolledWindow::new();
-        wp_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
-        wp_scroll.set_propagate_natural_height(true);
-        wp_scroll.set_max_content_height(92);
-        let wp_strip = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        wp_scroll.set_child(Some(&wp_strip));
-        wp_card.append(&wp_scroll);
-        stack.add_named(&wp_card, Some("wallpaper"));
-
-        let rebuild_wallpaper_tab: Rc<dyn Fn()> = {
-            let strip = wp_strip.clone();
-            let sub = wp_sub_lbl.clone();
-            let prev_b = wp_prev_btn.clone();
-            let next_b = wp_next_btn.clone();
-            let wp_h = Rc::clone(&wallpaper_helper);
-            let cfg_wp = Rc::clone(&config);
-            let self_weak: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
-            let self_weak_inner = Rc::clone(&self_weak);
-            let f: Rc<dyn Fn()> = Rc::new(move || {
-                while let Some(c) = strip.first_child() {
-                    strip.remove(&c);
-                }
-                let wp_cfg = cfg_wp.borrow().wallpaper();
-                if wp_cfg.folder.is_empty() {
-                    sub.set_text("ノッチの設定で壁紙フォルダーを選択してください");
-                    prev_b.set_sensitive(false);
-                    next_b.set_sensitive(false);
-                    return;
-                }
-                let items = {
-                    let mut wh = wp_h.borrow_mut();
-                    wh.configure(wp_cfg);
-                    wh.get_wallpapers()
-                };
-                if items.is_empty() {
-                    sub.set_text("このフォルダーに画像がありません");
-                    prev_b.set_sensitive(false);
-                    next_b.set_sensitive(false);
-                    return;
-                }
-                prev_b.set_sensitive(items.len() > 1);
-                next_b.set_sensitive(items.len() > 1);
-                let cur_name = items
-                    .iter()
-                    .find(|i| i.current)
-                    .map(|i| i.name.as_str())
-                    .unwrap_or("壁紙を選択");
-                sub.set_text(cur_name);
-
-                for it in items.iter().take(24) {
-                    let btn = gtk::Button::new();
-                    btn.set_has_frame(false);
-                    btn.add_css_class("ringo-notch-wp-thumb");
-                    if it.current {
-                        btn.add_css_class("active");
-                    }
-                    btn.set_tooltip_text(Some(&it.name));
-                    let preview = wp_h.borrow().preview_path_for(&it.path);
-                    let pic = gtk::Picture::for_filename(&preview);
-                    pic.set_size_request(92, 56);
-                    pic.set_content_fit(gtk::ContentFit::Cover);
-                    btn.set_child(Some(&pic));
-
-                    let p = it.path.clone();
-                    let wh_c = Rc::clone(&wp_h);
-                    let cb_c = Rc::clone(&self_weak_inner);
-                    btn.connect_clicked(move |_| {
-                        wh_c.borrow_mut().set_wallpaper(&p);
-                        if let Some(ref rerun) = *cb_c.borrow() {
-                            rerun();
-                        }
-                    });
-                    strip.append(&btn);
-                }
-            });
-            *self_weak.borrow_mut() = Some(Rc::clone(&f));
-            f
-        };
-        {
-            let wh = Rc::clone(&wallpaper_helper);
-            let rw = Rc::clone(&rebuild_wallpaper_tab);
-            wp_prev_btn.connect_clicked(move |_| {
-                wh.borrow_mut().step(-1);
-                rw();
-            });
-        }
-        {
-            let wh = Rc::clone(&wallpaper_helper);
-            let rw = Rc::clone(&rebuild_wallpaper_tab);
-            wp_next_btn.connect_clicked(move |_| {
-                wh.borrow_mut().step(1);
-                rw();
-            });
-        }
-
         let switch_to_tab: Rc<dyn Fn(&str)> = {
             let st_c = stack.clone();
             let btns_c = Rc::clone(&tab_btns);
             let cur_c = Rc::clone(&active_tab_id);
-            let sh_c = Rc::clone(&shelf_helper);
-            let sl_c = shelf_list.clone();
-            let rw_c = Rc::clone(&rebuild_wallpaper_tab);
             let rm_c = Rc::clone(&rebuild_mirror_tray);
             Rc::new(move |target_id: &str| {
                 *cur_c.borrow_mut() = target_id.to_string();
@@ -1335,27 +1090,18 @@ impl NotchWindow {
                         tb.remove_css_class("active");
                     }
                 }
-                match target_id {
-                    "shelf" => populate_shelf_list(&sl_c, &sh_c),
-                    "wallpaper" => rw_c(),
-                    "system" => rm_c(),
-                    _ => {}
+                if target_id == "system" {
+                    rm_c();
                 }
             })
         };
 
         {
-            let sh_e = Rc::clone(&shelf_helper);
-            let sl_e = shelf_list.clone();
-            let rw_e = Rc::clone(&rebuild_wallpaper_tab);
             let rm_e = Rc::clone(&rebuild_mirror_tray);
             let cur_e = Rc::clone(&active_tab_id);
             *on_expand.borrow_mut() = Some(Rc::new(move || {
-                match cur_e.borrow().as_str() {
-                    "shelf" => populate_shelf_list(&sl_e, &sh_e),
-                    "wallpaper" => rw_e(),
-                    "system" => rm_e(),
-                    _ => {}
+                if cur_e.borrow().as_str() == "system" {
+                    rm_e();
                 }
             }));
         }
@@ -1480,134 +1226,6 @@ impl NotchWindow {
             });
             island.add_controller(scroll);
         }
-
-        // GTK DropTarget directly on the island accepts dragged files only when `stageOnDrag` is true.
-        let drop_target = gtk::DropTarget::new(glib::Type::INVALID, gdk::DragAction::COPY);
-        drop_target.set_types(&[gdk::FileList::static_type(), String::static_type()]);
-        {
-            let sh_d = Rc::clone(&shelf_helper);
-            let sl_d = shelf_list.clone();
-            let sw_d = Rc::clone(&switch_to_tab);
-            let ctl_d = controls.clone();
-            let dh_d = drop_hint.clone();
-            let cfg_d = Rc::clone(&config);
-            drop_target.connect_enter(move |_, _, _| {
-                if !cfg_d.borrow().is_feature_enabled("stageOnDrag") {
-                    return gdk::DragAction::empty();
-                }
-                dh_d.add_css_class("drag-hover");
-                gdk::DragAction::COPY
-            });
-            let dh_l = drop_hint.clone();
-            drop_target.connect_leave(move |_| {
-                dh_l.remove_css_class("drag-hover");
-            });
-            let dh_drop = drop_hint.clone();
-            let cfg_drop = Rc::clone(&config);
-            drop_target.connect_drop(move |_, val, _, _| {
-                dh_drop.remove_css_class("drag-hover");
-                if !cfg_drop.borrow().is_feature_enabled("stageOnDrag") {
-                    return false;
-                }
-                let mut added = false;
-                if let Ok(fl) = val.get::<gdk::FileList>() {
-                    for f in fl.files() {
-                        if let Some(p) = f.path() {
-                            added |= sh_d.add_file(&p.display().to_string());
-                        }
-                    }
-                } else if let Ok(s) = val.get::<String>() {
-                    for line in s.lines() {
-                        let t = line.trim();
-                        if !t.is_empty() && !t.starts_with('#') {
-                            added |= sh_d.add_file(t);
-                        }
-                    }
-                }
-                if added {
-                    populate_shelf_list(&sl_d, &sh_d);
-                    sw_d("shelf");
-                    ctl_d.set_expanded(true);
-                }
-                added
-            });
-        }
-        island.add_controller(drop_target);
-
-        // Clipboard auto-staging (`stageOnClipboard` & `singleClipboardItem`) on primary Notch only.
-        let clipboard_sig = if is_primary {
-            gdk::Display::default().map(|display| {
-                let clipboard = display.clipboard();
-                let cfg_cb = Rc::clone(&config);
-                let sh_cb = Rc::clone(&shelf_helper);
-                let sl_cb = shelf_list.clone();
-                let ctl_cb = controls.clone();
-                let pi_cb = peek_icon.clone();
-                let pt_cb = peek_title.clone();
-                let pb_cb = peek_body.clone();
-                let hov_cb = Rc::clone(&peek_hovered);
-                let last_staged: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
-                let id = clipboard.connect_changed(move |cb| {
-                    let (stage_on, single_item) = {
-                        let c = cfg_cb.borrow();
-                        (
-                            c.is_feature_enabled("stageOnClipboard"),
-                            c.is_feature_enabled("singleClipboardItem"),
-                        )
-                    };
-                    if !stage_on {
-                        return;
-                    }
-                    let sh = Rc::clone(&sh_cb);
-                    let sl = sl_cb.clone();
-                    let ctl = ctl_cb.clone();
-                    let pi = pi_cb.clone();
-                    let pt = pt_cb.clone();
-                    let pb = pb_cb.clone();
-                    let hov = Rc::clone(&hov_cb);
-                    let last = Rc::clone(&last_staged);
-                    cb.read_text_async(gio::Cancellable::NONE, move |res| {
-                        let Ok(Some(gtext)) = res else {
-                            return;
-                        };
-                        let text = gtext.trim().to_string();
-                        if text.is_empty() || *last.borrow() == text {
-                            return;
-                        }
-                        *last.borrow_mut() = text.clone();
-                        if single_item {
-                            sh.clear_shelf();
-                        }
-                        let added = if let Some(path_str) = text.strip_prefix("file://") {
-                            let decoded = path_str.trim();
-                            sh.add_file(&format!("file://{decoded}"))
-                        } else {
-                            sh.add_text_snippet(&text)
-                        };
-                        if added {
-                            populate_shelf_list(&sl, &sh);
-                            if !ctl.expanded.get() {
-                                let preview: String = text.chars().take(42).collect();
-                                show_transient_peek(
-                                    &ctl,
-                                    &pi,
-                                    &pt,
-                                    &pb,
-                                    &hov,
-                                    "edit-copy-symbolic",
-                                    "コピーをシェルフに保存しました",
-                                    &preview,
-                                    Duration::from_secs(3),
-                                );
-                            }
-                        }
-                    });
-                });
-                (clipboard, id)
-            })
-        } else {
-            None
-        };
 
         // Escape key collapses expanded Notch smoothly.
         {
@@ -2031,7 +1649,6 @@ impl NotchWindow {
             controls,
             clock_lbl,
             power_btn,
-            drop_hint,
             peek_icon,
             peek_title,
             peek_body,
@@ -2041,30 +1658,23 @@ impl NotchWindow {
             last_mon_fullscreen: Cell::new(mon_snap.is_some_and(|m| m.fullscreen)),
             last_mon_vm_blocked: Cell::new(mon_snap.is_some_and(|m| m.vm_blocked)),
             last_overview: Cell::new(false),
-            shelf_helper,
-            shelf_list,
-            shelf_monitor,
             notif_list,
             tab_notif_badge,
-            switch_to_tab,
             rebuild_tabs,
-            rebuild_wallpaper_tab,
             rebuild_mirror_tray,
             sync_calendar_mode,
             sync_pill_indicators,
             mirror_popovers,
             calendar_store,
-            clipboard_sig,
         }
     }
 
     pub fn apply_config(&self, high_contrast: bool) {
         self.high_contrast.set(high_contrast);
-        let (show_power, stage_drag, notif_peek, cal_sync, show_date) = {
+        let (show_power, notif_peek, cal_sync, show_date) = {
             let cfg = self.controls.config.borrow();
             (
                 cfg.is_feature_enabled("showPowerButton"),
-                cfg.is_feature_enabled("stageOnDrag"),
                 cfg.is_feature_enabled("notifPeek"),
                 cfg.is_feature_enabled("calendarSync"),
                 cfg.is_feature_enabled("showDateOnPill"),
@@ -2072,7 +1682,6 @@ impl NotchWindow {
         };
         (self.rebuild_tabs)(&self.controls.config.borrow());
         self.power_btn.set_visible(show_power);
-        self.drop_hint.set_visible(stage_drag);
         self.clock_lbl
             .set_text(&format_pill_clock(Local::now(), show_date));
         if !notif_peek {
@@ -2081,8 +1690,6 @@ impl NotchWindow {
         (self.sync_pill_indicators)();
         (self.sync_calendar_mode)(cal_sync);
         (self.rebuild_mirror_tray)();
-        (self.rebuild_wallpaper_tab)();
-        populate_shelf_list(&self.shelf_list, &self.shelf_helper);
         self.controls.blur_backdrop.queue_draw();
         self.sync_visibility();
         if !self.controls.expanded.get() {
@@ -2094,21 +1701,6 @@ impl NotchWindow {
 
     pub fn refresh_backdrop(&self) {
         self.controls.blur_backdrop.queue_draw();
-    }
-
-    pub fn add_dropped_files(&self, uris: &[String]) {
-        if !self.controls.config.borrow().is_feature_enabled("stageOnDrag") {
-            return;
-        }
-        let mut added = false;
-        for u in uris {
-            added |= self.shelf_helper.add_file(u);
-        }
-        if added {
-            populate_shelf_list(&self.shelf_list, &self.shelf_helper);
-            (self.switch_to_tab)("shelf");
-            self.controls.set_expanded(true);
-        }
     }
 
     pub fn push_notification(&self, item: NotificationItem, allow_peek: bool) {
@@ -2302,55 +1894,6 @@ fn build_power_popover(ipc: IpcClient, controls: NotchControls) -> gtk::Popover 
 
     pop.set_child(Some(&vbox));
     pop
-}
-
-fn populate_shelf_list(list: &gtk::Box, helper: &Rc<ShelfHelper>) {
-    while let Some(c) = list.first_child() {
-        list.remove(&c);
-    }
-    let files = helper.get_files();
-    if files.is_empty() {
-        let empty = gtk::Label::new(Some("シェルフは空です"));
-        empty.add_css_class("ringo-muted");
-        empty.set_xalign(0.0);
-        list.append(&empty);
-        return;
-    }
-    for f in files.iter().take(12) {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let ic = gtk::Image::from_icon_name(&f.icon_name);
-        ic.set_pixel_size(16);
-        let name = gtk::Label::new(Some(&format!("{} ({})", f.name, f.size_str)));
-        name.set_xalign(0.0);
-        name.set_hexpand(true);
-        name.set_ellipsize(pango::EllipsizeMode::End);
-
-        let open_btn = gtk::Button::from_icon_name("document-open-symbolic");
-        open_btn.set_has_frame(false);
-        open_btn.set_tooltip_text(Some("開く"));
-        let p_open = f.path.clone();
-        open_btn.connect_clicked(move |_| {
-            let p_str = p_open.to_string_lossy();
-            sysinfo::spawn_detached_app("xdg-open", &[p_str.as_ref()]);
-        });
-
-        let rm_btn = gtk::Button::from_icon_name("window-close-symbolic");
-        rm_btn.set_has_frame(false);
-        rm_btn.set_tooltip_text(Some("シェルフから削除"));
-        let p_rm = f.path.clone();
-        let list_c = list.clone();
-        let sh_c = Rc::clone(helper);
-        rm_btn.connect_clicked(move |_| {
-            let _ = std::fs::remove_file(&p_rm);
-            populate_shelf_list(&list_c, &sh_c);
-        });
-
-        row.append(&ic);
-        row.append(&name);
-        row.append(&open_btn);
-        row.append(&rm_btn);
-        list.append(&row);
-    }
 }
 
 fn populate_notch_notifs(

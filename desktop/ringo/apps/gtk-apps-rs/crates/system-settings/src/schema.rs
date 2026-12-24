@@ -116,7 +116,7 @@ pub const SIDEBAR_ORDER: &[&str] = &[
 pub fn search_aliases(panel_id: &str) -> &'static str {
     match panel_id {
         "appearance" => "ダーク ライト 自動 テーマ 壁紙 wallpaper dark light auto 透明度 透過 Liquid Glass アクセントカラー 手動 カラーコード neovim colorscheme アプリアイコン アイコン ピクセルアート ドット絵 16bit icon pixel art キャッシュ 削除 解放 cache clear",
-        "control-center" => "メニューバー 時計 秒 曜日 バッテリー 残量 ノッチ notch ぼかし ガラス blur Liquid Glass モニター タブ ダッシュボード トレイ シェルフ 壁紙 切り替え 画質 シャープネス コントラスト 彩度 リセット clock battery",
+        "control-center" => "メニューバー 時計 秒 曜日 バッテリー 残量 ノッチ notch ぼかし ガラス blur Liquid Glass モニター タブ ダッシュボード トレイ リセット clock battery",
         "desktop" => "ドック 拡大 倍率 アイコン ズーム magnification zoom dock",
         "display" | "displays" => "画面 解像度 拡大 縮小 モニター resolution display",
         "sound" => "音量 入力 出力 マイク スピーカー 詳細 デバイス 構成 プロファイル ポート アプリ 警告音 ベル サウンドテーマ 効果音 volume microphone profile alert bell",

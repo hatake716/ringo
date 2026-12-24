@@ -152,7 +152,6 @@ pub enum DbusToCompEvent {
     ToggleOverview,
     ToggleAppGrid,
     ShowForceQuit,
-    NotchDropFiles { uris: Vec<String> },
     PolkitPrompt(ringo_ipc::PolkitRequest),
     PolkitDismissed(String),
     EndSessionPrompt(ringo_ipc::EndSessionRequest),
@@ -5001,9 +5000,6 @@ impl RingoState {
             DbusToCompEvent::ToggleOverview => self.apply_ipc_command(CompositorCommand::ToggleOverview),
             DbusToCompEvent::ToggleAppGrid => self.apply_ipc_command(CompositorCommand::ToggleAppGrid),
             DbusToCompEvent::ShowForceQuit => self.emit_event(CompositorEvent::ShowForceQuit),
-            DbusToCompEvent::NotchDropFiles { uris } => {
-                self.emit_event(CompositorEvent::NotchDropFiles { uris });
-            }
             DbusToCompEvent::PolkitPrompt(req) => self.emit_event(CompositorEvent::PolkitPrompt(req)),
             DbusToCompEvent::PolkitDismissed(cookie) => {
                 self.emit_event(CompositorEvent::PolkitDismissed(cookie));

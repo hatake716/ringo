@@ -9,12 +9,10 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use notchnux_core::config::{
-    BlurConfig, ConfigStore, BLUR_PRESETS, BLUR_RADIUS_MAX, BLUR_RADIUS_MIN,
-    ENHANCE_CONTRAST_RANGE, ENHANCE_SATURATION_RANGE, ENHANCE_SHARPEN_RANGE, FEATURE_DEFS,
+    BlurConfig, ConfigStore, BLUR_PRESETS, BLUR_RADIUS_MAX, BLUR_RADIUS_MIN, FEATURE_DEFS,
     TAB_DEFS,
 };
 use notchnux_core::i18n::{self, tr};
-use notchnux_core::shelf::ShelfHelper;
 
 /// libadwaita renders group/row titles, subtitles and descriptions as **Pango
 /// markup**, so a bare `&` (e.g. "Wallpaper & Enhancement") makes Pango reject
@@ -116,7 +114,7 @@ pub extern "C" fn notchnux_prefs_fill_window(
 pub fn fill_preferences_window(window: &adw::PreferencesWindow) {
     let config = Rc::new(RefCell::new(ConfigStore::new()));
 
-    // ---- Page 1: General (Blur, Monitor, Tabs, Features, Tray Mirror) ----
+    // ---- General (Blur, Monitor, Tabs, Features, Tray Mirror, About) ----
     let page1 = adw::PreferencesPage::builder()
         .title(tr_markup("General"))
         .icon_name("preferences-system-symbolic")
@@ -127,19 +125,9 @@ pub fn fill_preferences_window(window: &adw::PreferencesWindow) {
     build_tabs_group(&page1, &config);
     build_features_group(&page1, &config);
     build_tray_mirror_group(&page1, &config);
-
-    // ---- Page 2: Wallpaper, Shelf & About ----
-    let page2 = adw::PreferencesPage::builder()
-        .title(tr_markup("Wallpaper & Shelf"))
-        .icon_name("preferences-desktop-wallpaper-symbolic")
-        .build();
-
-    build_wallpaper_group(&page2, window, &config);
-    build_shelf_group(&page2);
-    build_about_group(&page2, window, &config);
+    build_about_group(&page1, window, &config);
 
     window.add(&page1);
-    window.add(&page2);
 }
 
 fn build_blur_group(page: &adw::PreferencesPage, config: &Rc<RefCell<ConfigStore>>) {
@@ -469,271 +457,6 @@ fn build_tray_mirror_group(page: &adw::PreferencesPage, config: &Rc<RefCell<Conf
 }
 
 #[allow(deprecated)]
-fn build_wallpaper_group(
-    page: &adw::PreferencesPage,
-    window: &adw::PreferencesWindow,
-    config: &Rc<RefCell<ConfigStore>>,
-) {
-    let grp = adw::PreferencesGroup::builder()
-        .title(tr_markup("Wallpaper & Enhancement"))
-        .description(tr_markup("Configure automatic wallpaper rotation and image tuning."))
-        .build();
-
-    let wp = config.borrow().wallpaper();
-
-    let folder_row = adw::ActionRow::builder()
-        .title(tr_markup("Wallpaper Folder"))
-        .subtitle(markup(&if wp.folder.is_empty() {
-            tr("Not set")
-        } else {
-            wp.folder.clone()
-        }))
-        .build();
-    let choose_btn = gtk::Button::builder()
-        .label(tr("Choose…"))
-        .valign(gtk::Align::Center)
-        .build();
-    {
-        let cfg = config.clone();
-        let fr = folder_row.clone();
-        let win = window.clone();
-        choose_btn.connect_clicked(move |_| {
-            let dialog = gtk::FileDialog::builder()
-                .title(tr_markup("Select Wallpaper Folder"))
-                .modal(true)
-                .build();
-            let cfg2 = cfg.clone();
-            let fr2 = fr.clone();
-            dialog.select_folder(Some(&win), gio::Cancellable::NONE, move |res| {
-                if let Ok(file) = res {
-                    if let Some(p) = file.path() {
-                        let ps = p.to_string_lossy().into_owned();
-                        cfg2.borrow_mut().update_wallpaper(|w| w.folder = ps.clone());
-                        fr2.set_subtitle(&markup(&ps));
-                    }
-                }
-            });
-        });
-    }
-    folder_row.add_suffix(&choose_btn);
-    grp.add(&folder_row);
-
-    let rot_sw = adw::SwitchRow::builder()
-        .title(tr_markup("Auto-rotate wallpapers"))
-        .active(wp.rotation_enabled)
-        .build();
-    {
-        let cfg = config.clone();
-        rot_sw.connect_active_notify(move |r| {
-            let on = r.is_active();
-            cfg.borrow_mut().update_wallpaper(|w| w.rotation_enabled = on);
-        });
-    }
-    grp.add(&rot_sw);
-
-    let int_spin = adw::SpinRow::with_range(5.0, 86400.0, 15.0);
-    int_spin.set_title(&tr("Rotation Interval (seconds)"));
-    int_spin.set_value(wp.interval_sec as f64);
-    {
-        let cfg = config.clone();
-        int_spin.connect_value_notify(move |r| {
-            let v = r.value().round() as i32;
-            cfg.borrow_mut().update_wallpaper(|w| w.interval_sec = v);
-        });
-    }
-    grp.add(&int_spin);
-
-    let order_model = gtk::StringList::new(&[&tr("Sequential"), &tr("Random")]);
-    let order_row = adw::ComboRow::builder()
-        .title(tr_markup("Rotation Order"))
-        .model(&order_model)
-        .selected(if wp.order == "random" { 1 } else { 0 })
-        .build();
-    {
-        let cfg = config.clone();
-        order_row.connect_selected_notify(move |r| {
-            let ord = if r.selected() == 1 { "random" } else { "sequential" };
-            cfg.borrow_mut().update_wallpaper(|w| w.order = ord.to_string());
-        });
-    }
-    grp.add(&order_row);
-
-    let auto_land = adw::SwitchRow::builder()
-        .title(tr_markup("Rotate portrait wallpapers to landscape"))
-        .active(wp.auto_landscape)
-        .build();
-    {
-        let cfg = config.clone();
-        auto_land.connect_active_notify(move |r| {
-            let on = r.is_active();
-            cfg.borrow_mut().update_wallpaper(|w| w.auto_landscape = on);
-        });
-    }
-    grp.add(&auto_land);
-
-    let pause_bat = adw::SwitchRow::builder()
-        .title(tr_markup("Pause rotation on battery"))
-        .active(wp.pause_on_battery)
-        .build();
-    {
-        let cfg = config.clone();
-        pause_bat.connect_active_notify(move |r| {
-            let on = r.is_active();
-            cfg.borrow_mut().update_wallpaper(|w| w.pause_on_battery = on);
-        });
-    }
-    grp.add(&pause_bat);
-
-    let pause_fs = adw::SwitchRow::builder()
-        .title(tr_markup("Pause rotation in fullscreen"))
-        .active(wp.pause_on_fullscreen)
-        .build();
-    {
-        let cfg = config.clone();
-        pause_fs.connect_active_notify(move |r| {
-            let on = r.is_active();
-            cfg.borrow_mut().update_wallpaper(|w| w.pause_on_fullscreen = on);
-        });
-    }
-    grp.add(&pause_fs);
-
-    let enh_sw = adw::SwitchRow::builder()
-        .title(tr_markup("Enhance image sharpness & color"))
-        .active(wp.enhance)
-        .build();
-    {
-        let cfg = config.clone();
-        enh_sw.connect_active_notify(move |r| {
-            let on = r.is_active();
-            cfg.borrow_mut().update_wallpaper(|w| w.enhance = on);
-        });
-    }
-    grp.add(&enh_sw);
-
-    let enh_mode_model = gtk::StringList::new(&[&tr("Auto"), &tr("Manual")]);
-    let enh_mode = adw::ComboRow::builder()
-        .title(tr_markup("Enhancement Mode"))
-        .model(&enh_mode_model)
-        .selected(if wp.enhance_mode == "manual" { 1 } else { 0 })
-        .build();
-    {
-        let cfg = config.clone();
-        enh_mode.connect_selected_notify(move |r| {
-            let mode = if r.selected() == 1 { "manual" } else { "auto" };
-            cfg.borrow_mut().update_wallpaper(|w| w.enhance_mode = mode.to_string());
-        });
-    }
-    grp.add(&enh_mode);
-
-    add_debounced_slider_row(
-        &grp,
-        &tr("Sharpness"),
-        ENHANCE_SHARPEN_RANGE,
-        0.05,
-        wp.enhance_sharpen,
-        config,
-        |w, v| w.enhance_sharpen = v,
-    );
-    add_debounced_slider_row(
-        &grp,
-        &tr("Contrast"),
-        ENHANCE_CONTRAST_RANGE,
-        0.02,
-        wp.enhance_contrast,
-        config,
-        |w, v| w.enhance_contrast = v,
-    );
-    add_debounced_slider_row(
-        &grp,
-        &tr("Saturation"),
-        ENHANCE_SATURATION_RANGE,
-        0.02,
-        wp.enhance_saturation,
-        config,
-        |w, v| w.enhance_saturation = v,
-    );
-
-    page.add(&grp);
-}
-
-fn add_debounced_slider_row<F: Fn(&mut notchnux_core::config::WallpaperConfig, f64) + 'static>(
-    grp: &adw::PreferencesGroup,
-    title: &str,
-    range: (f64, f64),
-    step: f64,
-    initial: f64,
-    config: &Rc<RefCell<ConfigStore>>,
-    setter: F,
-) {
-    let row = adw::ActionRow::builder().title(markup(title)).build();
-    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, range.0, range.1, step);
-    scale.set_value(initial);
-    scale.set_size_request(180, -1);
-    scale.set_draw_value(true);
-    scale.set_digits(2);
-    scale.set_valign(gtk::Align::Center);
-
-    let debounce_slot: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-    let setter_rc = Rc::new(setter);
-    let cfg = config.clone();
-    scale.connect_value_changed(move |s| {
-        if let Some(id) = debounce_slot.borrow_mut().take() {
-            notchnux_core::remove_source_if_present(id);
-        }
-        let val = s.value();
-        let cfg2 = cfg.clone();
-        let set2 = setter_rc.clone();
-        let slot2 = debounce_slot.clone();
-        let id = glib::timeout_add_local_once(std::time::Duration::from_millis(350), move || {
-            *slot2.borrow_mut() = None;
-            cfg2.borrow_mut().update_wallpaper(|w| set2(w, val));
-        });
-        *debounce_slot.borrow_mut() = Some(id);
-    });
-    row.add_suffix(&scale);
-    grp.add(&row);
-}
-
-fn build_shelf_group(page: &adw::PreferencesPage) {
-    let shelf = ShelfHelper::new();
-    let dir_str = shelf.shelf_dir().to_string_lossy().into_owned();
-    let grp = adw::PreferencesGroup::builder()
-        .title(tr_markup("Shelf"))
-        .description(markup(&dir_str))
-        .build();
-
-    let open_row = adw::ActionRow::builder()
-        .title(tr_markup("Open Shelf Directory"))
-        .build();
-    let open_btn = gtk::Button::builder()
-        .label(tr("Open"))
-        .valign(gtk::Align::Center)
-        .build();
-    {
-        let s = shelf.clone();
-        open_btn.connect_clicked(move |_| {
-            s.open_file(s.shelf_dir());
-        });
-    }
-    open_row.add_suffix(&open_btn);
-    grp.add(&open_row);
-
-    let clear_row = adw::ActionRow::builder()
-        .title(tr_markup("Clear All Staged Files"))
-        .build();
-    let clear_btn = gtk::Button::builder()
-        .label(tr("Clear"))
-        .valign(gtk::Align::Center)
-        .build();
-    clear_btn.add_css_class("destructive-action");
-    clear_btn.connect_clicked(move |_| shelf.clear_shelf());
-    clear_row.add_suffix(&clear_btn);
-    grp.add(&clear_row);
-
-    page.add(&grp);
-}
-
-#[allow(deprecated)]
 fn build_about_group(
     page: &adw::PreferencesPage,
     window: &adw::PreferencesWindow,
@@ -777,8 +500,8 @@ mod tests {
 
     #[test]
     fn presets_and_defs_are_complete() {
-        assert_eq!(TAB_DEFS.len(), 8);
-        assert_eq!(FEATURE_DEFS.len(), 17);
+        assert_eq!(TAB_DEFS.len(), 5);
+        assert_eq!(FEATURE_DEFS.len(), 14);
         assert!(!BLUR_PRESETS.is_empty());
     }
 }

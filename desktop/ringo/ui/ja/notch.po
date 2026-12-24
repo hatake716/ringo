@@ -18,14 +18,6 @@ msgstr "（無線機が1基のため）。"
 msgid "+{0} more…"
 msgstr "ほか {0} 件…"
 
-#: helper/notchnux_drop_helper.py
-msgid "1 file"
-msgstr "ファイル 1 件"
-
-#: metadata.json
-msgid "A dynamic pill-shaped Notch and dashboard panel for media, system monitoring, weather, files shelf, wallpaper rotation, and connected devices."
-msgstr "音楽の操作、システムの状態、天気、ファイルのシェルフ、壁紙、接続デバイスをまとめて表示するノッチです。"
-
 #: prefs.js
 msgid "Accent colour applied across the dashboard. Changes take effect instantly."
 msgstr "ダッシュボード全体のアクセントカラーを選びます。変更はすぐに反映されます。"
@@ -66,14 +58,6 @@ msgstr "デバイスを追加…"
 msgid "Add network…"
 msgstr "ネットワークを追加…"
 
-#: src/helpers/shelf.js
-msgid "Add to shelf"
-msgstr "シェルフに追加"
-
-#: src/notchnux.js
-msgid "AirDrop Shelf"
-msgstr "AirDrop シェルフ"
-
 #: src/helpers/config.js
 msgid "Alerts"
 msgstr "通知"
@@ -109,10 +93,6 @@ msgstr "自動では標準値を使用します。手動では各項目を調整
 #: src/helpers/config.js
 msgid "Auto-refresh weather"
 msgstr "天気を自動更新"
-
-#: src/helpers/config.js
-msgid "Auto-stage copied text, files or images into Shelf and preview on notch pill."
-msgstr "コピーしたテキスト、ファイル、画像をシェルフに追加し、ノッチにプレビューします。"
 
 #: src/helpers/config.js
 msgid "Barely-there glass — mostly the blurred backdrop, faint rim."
@@ -163,10 +143,6 @@ msgid "Choose the city used by the desktop weather widget"
 msgstr "デスクトップの天気ウィジェットに表示する都市を選びます"
 
 #: prefs.js
-msgid "Choose wallpaper folder"
-msgstr "壁紙フォルダーを選択"
-
-#: prefs.js
 msgid "Choose where the notch should appear"
 msgstr "ノッチを表示する画面"
 
@@ -210,10 +186,6 @@ msgstr "接続済み"
 msgid "Connecting…"
 msgstr "接続中…"
 
-#: prefs.js
-msgid "Contrast"
-msgstr "コントラスト"
-
 #: src/helpers/config.js
 msgid "Control"
 msgstr "コントロール"
@@ -233,10 +205,6 @@ msgstr "クリップボードにコピー"
 #: src/notchnux.js
 msgid "Could not connect to {0}"
 msgstr "{0} に接続できませんでした"
-
-#: prefs.js src/notchnux.js
-msgid "Could not open AirDrop"
-msgstr "AirDrop を開けませんでした"
 
 #: src/notchnux.js
 msgid "Could not pair {0}"
@@ -294,25 +262,9 @@ msgstr "表示先"
 msgid "Downloads"
 msgstr "ダウンロード"
 
-#: src/helpers/config.js
-msgid "Drag files to the notch to stage them, then choose files to send with AirDrop."
-msgstr "ファイルをノッチにドラッグするとシェルフに追加されます。送りたいファイルを選んで AirDrop で送信できます。"
-
 #: src/notchnux.js
 msgid "Drag into notch · Click to browse · Paste from clipboard"
 msgstr "ノッチにドラッグ・クリックして選択・クリップボードから貼り付け"
-
-#: helper/notchnux_drop_helper.py
-msgid "Drop files here to add them to the Shelf"
-msgstr "ここにファイルをドロップしてシェルフに追加"
-
-#: src/notchnux.js
-msgid "Drop files here to stage or send"
-msgstr "ファイルをここにドロップして追加または送信"
-
-#: src/helpers/config.js
-msgid "Drop staging shelf"
-msgstr "ファイルのドロップ用シェルフ"
 
 #: prefs.js
 msgid "Edge detail added back (unsharp mask)"
@@ -321,14 +273,6 @@ msgstr "輪郭を強調する強さ（アンシャープマスク）"
 #: prefs.js
 msgid "Enable blur"
 msgstr "背景をぼかす"
-
-#: prefs.js
-msgid "Enhance for crispness"
-msgstr "鮮明に表示"
-
-#: prefs.js
-msgid "Enhancement"
-msgstr "画質調整"
 
 #: src/notchnux.js
 msgid "Events"
@@ -417,10 +361,6 @@ msgstr "上部バーを隠す"
 #: src/notchnux.js
 msgid "Hotspot"
 msgstr "アクセスポイント"
-
-#: prefs.js
-msgid "How long each wallpaper stays before switching"
-msgstr "次の壁紙に切り替わるまでの時間"
 
 #: src/notchnux.js
 msgid "Humidity"
@@ -555,10 +495,6 @@ msgid "No microphone"
 msgstr "マイクなし"
 
 #: src/notchnux.js
-msgid "No wallpaper folder set"
-msgstr "壁紙のフォルダーが設定されていません"
-
-#: src/notchnux.js
 msgid "No wireless devices"
 msgstr "ワイヤレスデバイスはありません"
 
@@ -613,10 +549,6 @@ msgstr "オンラインアカウント"
 #: src/notchnux.js
 msgid "Open"
 msgstr "開く"
-
-#: prefs.js src/notchnux.js
-msgid "Open AirDrop"
-msgstr "AirDrop を開く"
 
 #: prefs.js
 msgid "Open the matching GNOME settings panels."
@@ -718,17 +650,9 @@ msgstr "収録"
 msgid "Recording saved to Music."
 msgstr "「ミュージック」に録音を保存しました。"
 
-#: helper/notchnux_drop_helper.py
-msgid "Release to stage the files"
-msgstr "ドロップしてシェルフに追加"
-
 #: src/notchnux.js
 msgid "Remove"
 msgstr "削除"
-
-#: src/helpers/config.js
-msgid "Replace previous items when copying something new to keep Shelf clean."
-msgstr "新しくコピーした項目で前の項目を置き換えます。"
 
 #: prefs.js
 msgid "Reset glass & blur"
@@ -762,21 +686,9 @@ msgstr "自動で切り替える"
 msgid "Rotate portrait to landscape"
 msgstr "縦長の画像を横向きにする"
 
-#: prefs.js
-msgid "Rotate the desktop wallpaper through a folder of images. Only still images are supported — GNOME on Wayland can’t render video or live wallpapers behind the desktop."
-msgstr "フォルダー内の画像を順に壁紙にします。Wayland 版 GNOME のデスクトップでは静止画を使用できます。"
-
 #: src/notchnux.js
 msgid "SCROLL"
 msgstr "スクロール"
-
-#: src/notchnux.js
-msgid "Send all with AirDrop"
-msgstr "AirDrop ですべて送信"
-
-#: src/notchnux.js
-msgid "Send with AirDrop"
-msgstr "AirDrop で送信"
 
 #: src/notchnux.js
 msgid "SSID: {0}\nPassword: {1}"
@@ -785,14 +697,6 @@ msgstr "SSID：{0}\nパスワード：{1}"
 #: src/notchnux.js
 msgid "SWAP"
 msgstr "スワップ"
-
-#: prefs.js
-msgid "Saturation"
-msgstr "彩度"
-
-#: src/helpers/shelf.js
-msgid "Save a copy"
-msgstr "コピーを保存"
 
 #: src/notchnux.js
 msgid "Save a copy…"
@@ -821,10 +725,6 @@ msgstr "再生中の長い曲名をノッチ上でスクロールします。"
 #: src/notchnux.js
 msgid "Scroll the dates to check another day."
 msgstr "日付をスクロールすると別の日の予定を確認できます。"
-
-#: src/notchnux.js
-msgid "Scroll to pick a wallpaper"
-msgstr "スクロールして壁紙を選択"
 
 #: src/helpers/config.js
 msgid "Scroll top edge to switch workspaces"
@@ -866,18 +766,6 @@ msgstr "順番"
 msgid "Sharing"
 msgstr "共有中"
 
-#: prefs.js
-msgid "Sharpen and boost contrast so wallpapers render crisper and more detailed"
-msgstr "シャープネスとコントラストを上げて壁紙の細部を鮮明にします"
-
-#: prefs.js
-msgid "Sharpness"
-msgstr "シャープネス"
-
-#: src/helpers/config.js
-msgid "Shelf"
-msgstr "シェルフ"
-
 #: src/notchnux.js
 msgid "Shot"
 msgstr "画面撮影"
@@ -906,25 +794,9 @@ msgstr "上部バーの拡張機能と状態アイコンをコントロールタ
 msgid "Show the weekday and date beside the clock on the collapsed pill."
 msgstr "ノッチを閉じたとき、時計の横に曜日と日付を表示します。"
 
-#: src/helpers/config.js
-msgid "Single item in shelf"
-msgstr "シェルフを1件に制限"
-
-#: src/helpers/shelf.js
-msgid "Snippet"
-msgstr "テキストの抜粋"
-
 #: src/notchnux.js
 msgid "Sound"
 msgstr "サウンド"
-
-#: src/helpers/config.js
-msgid "Stage on copy"
-msgstr "コピー時にシェルフに追加"
-
-#: extension.js src/notchnux.js
-msgid "Staged {0} file(s) in Shelf"
-msgstr "ファイル {0} 件をシェルフに追加しました"
 
 #: src/notchnux.js
 msgid "Start something in your player"
@@ -942,10 +814,6 @@ msgstr "ゲームや動画などのアプリが全画面表示の間は切り替
 msgid "Stop rotating while running on battery power"
 msgstr "バッテリーで動作中は壁紙の切り替えを停止します"
 
-#: src/helpers/config.js
-msgid "Studio"
-msgstr "スタジオ"
-
 #: src/notchnux.js
 msgid "Sunrise"
 msgstr "日の出"
@@ -957,10 +825,6 @@ msgstr "日の入り"
 #: src/notchnux.js
 msgid "Suspend"
 msgstr "サスペンド"
-
-#: prefs.js
-msgid "Switch to the next wallpaper on a timer"
-msgstr "一定の間隔で次の壁紙に切り替えます"
 
 #: prefs.js
 msgid "System"
@@ -1050,10 +914,6 @@ msgstr "「ビデオ」に動画を保存しました。"
 msgid "WIFI"
 msgstr "Wi-Fi"
 
-#: prefs.js src/helpers/config.js src/notchnux.js
-msgid "Wallpaper"
-msgstr "壁紙"
-
 #: src/helpers/config.js
 msgid "Weather"
 msgstr "天気"
@@ -1130,10 +990,6 @@ msgstr "{1} GB 中 {0} GB 使用可能"
 msgid "{0} is not in range"
 msgstr "{0} は圏外です"
 
-#: helper/notchnux_drop_helper.py
-msgid "{count} files"
-msgstr "ファイル {count} 件"
-
 #: src/notchnux.js
 msgid "✓ Transfer completed!"
 msgstr "✓ 転送が完了しました"
@@ -1142,10 +998,6 @@ msgstr "✓ 転送が完了しました"
 msgid "✕ Transfer failed: {0}"
 msgstr "✕ 転送に失敗しました：{0}"
 
-#: src/notchnux.js
-msgid "📷 Image Staged"
-msgstr "📷 画像をシェルフに追加しました"
-
 #: notchnux-prefs/src/lib.rs
 msgid "About NotchNux"
 msgstr "ノッチについて"
@@ -1153,10 +1005,6 @@ msgstr "ノッチについて"
 #: notchnux-prefs/src/lib.rs
 msgid "All Monitors"
 msgstr "すべてのモニター"
-
-#: notchnux-prefs/src/lib.rs
-msgid "Auto-rotate wallpapers"
-msgstr "壁紙を自動で切り替える"
 
 #: notchnux-prefs/src/lib.rs
 msgid "Blue"
@@ -1169,14 +1017,6 @@ msgstr "ノッチを表示するモニターを選びます。"
 #: notchnux-prefs/src/lib.rs
 msgid "Choose…"
 msgstr "選択…"
-
-#: notchnux-prefs/src/lib.rs
-msgid "Clear All Staged Files"
-msgstr "一時保管ファイルをすべて消去"
-
-#: notchnux-prefs/src/lib.rs
-msgid "Configure automatic wallpaper rotation and image tuning."
-msgstr "壁紙の自動切り替えと画質調整を設定します。"
 
 #: notchnux-prefs/src/lib.rs
 msgid "Cyan"
@@ -1205,14 +1045,6 @@ msgstr "背景をぼかす"
 #: notchnux-prefs/src/lib.rs
 msgid "Enable or disable individual pill indicators, tray mirroring, and top-bar hiding."
 msgstr "ノッチ上の各種表示やトレイミラー、上部バーの非表示を切り替えます。"
-
-#: notchnux-prefs/src/lib.rs
-msgid "Enhance image sharpness & color"
-msgstr "画像の鮮明さと色味を調整"
-
-#: notchnux-prefs/src/lib.rs
-msgid "Enhancement Mode"
-msgstr "画質調整モード"
 
 #: notchnux-prefs/src/lib.rs
 msgid "Features & Panel Integration"
@@ -1255,20 +1087,8 @@ msgid "Notch Settings"
 msgstr "ノッチの設定"
 
 #: notchnux-prefs/src/lib.rs
-msgid "Open Shelf Directory"
-msgstr "シェルフのフォルダーを開く"
-
-#: notchnux-prefs/src/lib.rs
 msgid "Orange"
 msgstr "オレンジ"
-
-#: notchnux-prefs/src/lib.rs
-msgid "Pause rotation in fullscreen"
-msgstr "全画面表示中は切り替えを一時停止"
-
-#: notchnux-prefs/src/lib.rs
-msgid "Pause rotation on battery"
-msgstr "バッテリー使用中は切り替えを一時停止"
 
 #: notchnux-prefs/src/lib.rs
 msgid "Pill Blur Radius"
@@ -1295,22 +1115,6 @@ msgid "Reset Settings to Defaults"
 msgstr "設定を初期値に戻す"
 
 #: notchnux-prefs/src/lib.rs
-msgid "Rotate portrait wallpapers to landscape"
-msgstr "縦長の壁紙を横向きに回転"
-
-#: notchnux-prefs/src/lib.rs
-msgid "Rotation Interval (seconds)"
-msgstr "切り替え間隔（秒）"
-
-#: notchnux-prefs/src/lib.rs
-msgid "Rotation Order"
-msgstr "切り替え順"
-
-#: notchnux-prefs/src/lib.rs
-msgid "Select Wallpaper Folder"
-msgstr "壁紙フォルダーを選択"
-
-#: notchnux-prefs/src/lib.rs
 msgid "Select which top-bar status items appear inside the System tab mirror."
 msgstr "コントロールタブに表示するトレイアイコンを選びます。"
 
@@ -1333,15 +1137,3 @@ msgstr "バージョン"
 #: notchnux-prefs/src/lib.rs
 msgid "Violet"
 msgstr "バイオレット"
-
-#: notchnux-prefs/src/lib.rs
-msgid "Wallpaper & Enhancement"
-msgstr "壁紙と画質調整"
-
-#: notchnux-prefs/src/lib.rs
-msgid "Wallpaper & Shelf"
-msgstr "壁紙とシェルフ"
-
-#: notchnux-prefs/src/lib.rs
-msgid "Wallpaper Folder"
-msgstr "壁紙フォルダー"

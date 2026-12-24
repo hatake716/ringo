@@ -1,15 +1,12 @@
 //! Core domain logic, persistence, D-Bus clients, and media/image processing
 //! for the Rust NotchNux GNOME Shell extension and its companion tools.
 
-pub mod airdrop;
 pub mod art;
 pub mod calendar;
 pub mod config;
 pub mod i18n;
 pub mod mpris;
-pub mod shelf;
 pub mod system;
-pub mod wallpaper;
 
 /// Safely remove a GLib source only if it is still attached to the default
 /// `MainContext`. Calling `glib::SourceId::remove()` on a one-shot or

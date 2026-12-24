@@ -2,7 +2,6 @@
 //! - `org.gnome.Shell` (`/org/gnome/Shell`)
 //! - `org.gnome.Shell.Introspect` (`/org/gnome/Shell/Introspect`)
 //! - `org.gnome.Shell.Extensions.LiquidGlass` (`/org/gnome/Shell/Extensions/LiquidGlass`)
-//! - `org.gnome.Shell.Extensions.NotchNux` (`/org/gnome/Shell/Extensions/NotchNux`)
 //! - `org.gnome.Shell.Notifications` (`/org/freedesktop/Notifications`)
 //! - `org.gnome.Shell.ScreenShield` (`/org/gnome/ScreenSaver`)
 //! - `org.gnome.Shell.Screenshot` (`/org/gnome/Shell/Screenshot`)
@@ -123,7 +122,6 @@ async fn run_dbus_loop(
             .and_then(|b| b.serve_at("/org/gnome/Shell/Introspect", IntrospectIface { shared: Arc::clone(&shared) }).ok())
             .and_then(|b| b.serve_at("/org/gnome/Shell/Extensions", ShellExtensionsIface::new()).ok())
             .and_then(|b| b.serve_at("/org/gnome/Shell/Extensions/LiquidGlass", LiquidGlassIface { shared: Arc::clone(&shared) }).ok())
-            .and_then(|b| b.serve_at("/org/gnome/Shell/Extensions/NotchNux", NotchNuxIface { tx: tx.clone() }).ok())
             .and_then(|b| b.serve_at("/org/freedesktop/Notifications", NotificationsIface { tx: tx.clone() }).ok())
             .and_then(|b| b.serve_at("/org/gnome/ScreenSaver", ScreenShieldIface { shared: Arc::clone(&shared), tx: tx.clone() }).ok())
             .and_then(|b| b.serve_at("/org/gnome/Shell/Screenshot", ScreenshotIface { tx: tx.clone() }).ok())
@@ -682,20 +680,6 @@ impl LiquidGlassIface {
             })
             .unwrap_or_default();
         serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string())
-    }
-}
-
-// --- org.gnome.Shell.Extensions.NotchNux ---
-struct NotchNuxIface {
-    tx: mpsc::Sender<DbusToCompEvent>,
-}
-
-#[zbus::interface(name = "org.gnome.Shell.Extensions.NotchNux")]
-impl NotchNuxIface {
-    fn add_files(&self, uris: Vec<String>) -> bool {
-        self.tx
-            .send(DbusToCompEvent::NotchDropFiles { uris })
-            .is_ok()
     }
 }
 
