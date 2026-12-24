@@ -450,6 +450,7 @@ pub struct RingoState {
     pub dbus_tx: Option<std::sync::mpsc::Sender<CompositorEvent>>,
     pub dbus_signal_tx: Option<std::sync::mpsc::Sender<crate::dbus::DbusSignal>>,
     pub dbus_rx: Option<std::sync::mpsc::Receiver<DbusToCompEvent>>,
+    pub audio_tx: Option<std::sync::mpsc::Sender<crate::input::AudioControlRequest>>,
     pub output_serials: HashMap<String, String>,
     pub mru_windows: Vec<u64>,
     pub show_desktop_hidden: Vec<u64>,
@@ -642,6 +643,7 @@ impl RingoState {
             dbus_tx: None,
             dbus_signal_tx: None,
             dbus_rx: None,
+            audio_tx: None,
             output_serials: HashMap::new(),
             mru_windows: Vec::new(),
             show_desktop_hidden: Vec::new(),
@@ -1350,6 +1352,43 @@ impl RingoState {
         }
         if let Some(tx) = &self.dbus_tx {
             let _ = tx.send(event);
+        }
+    }
+
+    /// Queues a keyboard volume/mute action on an ordered background worker so `wpctl`
+    /// never blocks the compositor event loop and always emits an OSD event carrying
+    /// the real resulting percentage level and mute state.
+    pub fn request_audio_control(&mut self, req: crate::input::AudioControlRequest) {
+        if let Some(tx) = &self.audio_tx {
+            if tx.send(req).is_ok() {
+                return;
+            }
+            self.audio_tx = None;
+        }
+        let (osd_tx, osd_rx) = smithay::reexports::calloop::channel::channel::<OsdEvent>();
+        if let Err(err) = self.loop_handle.insert_source(osd_rx, |event, _, state| {
+            if let smithay::reexports::calloop::channel::Event::Msg(osd) = event {
+                state.emit_event(CompositorEvent::Osd(osd));
+            }
+        }) {
+            tracing::warn!("failed to register audio OSD calloop channel: {err}");
+            return;
+        }
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<crate::input::AudioControlRequest>();
+        if std::thread::Builder::new()
+            .name("ringo-audio-osd".to_string())
+            .spawn(move || {
+                while let Ok(request) = req_rx.recv() {
+                    let ev = crate::input::execute_audio_control_request(request);
+                    if osd_tx.send(ev).is_err() {
+                        break;
+                    }
+                }
+            })
+            .is_ok()
+        {
+            let _ = req_tx.send(req);
+            self.audio_tx = Some(req_tx);
         }
     }
 

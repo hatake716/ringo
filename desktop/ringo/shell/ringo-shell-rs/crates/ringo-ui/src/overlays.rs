@@ -1566,6 +1566,22 @@ fn build_nc_calendar_card() -> gtk::Box {
     card
 }
 
+/// Computes the OSD progress bar fill fraction (`0.0..=1.0`) and over-amplification flag
+/// for an incoming `OsdEvent`. Returns `(None, false)` when no level bar should be displayed.
+pub fn compute_osd_bar_state(ev: &OsdEvent) -> (Option<f64>, bool) {
+    let Some(lvl) = ev.level else {
+        return (None, false);
+    };
+    let max = ev.max_level.unwrap_or(1.0).max(0.01);
+    let frac = if ev.muted {
+        0.0
+    } else {
+        (lvl / max).clamp(0.0, 1.0)
+    };
+    let overamplified = !ev.muted && lvl > 1.005;
+    (Some(frac), overamplified)
+}
+
 pub struct OsdOverlay {
     pub window: gtk::ApplicationWindow,
     backdrop: gtk::DrawingArea,
@@ -1612,6 +1628,7 @@ impl OsdOverlay {
         bar.add_css_class("ringo-osd-bar");
         bar.set_hexpand(true);
         bar.set_valign(gtk::Align::Center);
+        bar.set_size_request(140, -1);
         bar.set_visible(false);
         let label = gtk::Label::new(Some(""));
         label.add_css_class("ringo-tile-title");
@@ -1684,13 +1701,24 @@ impl OsdOverlay {
         };
         self.icon.set_icon_name(Some(icon_name));
 
-        if let Some(lvl) = ev.level {
-            let max = ev.max_level.unwrap_or(1.0).max(0.01);
-            let frac = if ev.muted { 0.0 } else { (lvl / max).clamp(0.0, 1.0) };
+        let (bar_fraction, overamplified) = compute_osd_bar_state(ev);
+        if let Some(frac) = bar_fraction {
             self.bar.set_fraction(frac);
             self.bar.set_visible(true);
+            if overamplified {
+                self.bar.add_css_class("ringo-osd-overamp");
+            } else {
+                self.bar.remove_css_class("ringo-osd-overamp");
+            }
+            self.label.add_css_class("ringo-osd-value");
+            self.label.set_width_chars(4);
+            self.label.set_xalign(1.0);
         } else {
             self.bar.set_visible(false);
+            self.bar.remove_css_class("ringo-osd-overamp");
+            self.label.remove_css_class("ringo-osd-value");
+            self.label.set_width_chars(-1);
+            self.label.set_xalign(0.0);
         }
 
         let text = if ev.muted && ev.label.is_none() {
@@ -1703,6 +1731,8 @@ impl OsdOverlay {
         };
         self.label.set_text(&text);
         self.label.set_visible(!text.is_empty());
+        self.window.set_default_size(1, 1);
+        self.window.queue_resize();
         self.window.set_visible(true);
         self.backdrop.queue_draw();
 
@@ -2536,5 +2566,44 @@ mod tests {
             plan_overlay_toggle(true, None, "HDMI-A-1"),
             OverlayToggleAction::MoveToMonitor
         );
+    }
+
+    #[test]
+    fn compute_osd_bar_state_maps_volume_and_mute_accurately() {
+        let normal = OsdEvent {
+            kind: OsdKind::Volume,
+            level: Some(0.45),
+            max_level: Some(1.0),
+            muted: false,
+            icon_name: None,
+            label: Some("45%".into()),
+        };
+        assert_eq!(compute_osd_bar_state(&normal), (Some(0.45), false));
+
+        let muted = OsdEvent {
+            muted: true,
+            ..normal.clone()
+        };
+        assert_eq!(compute_osd_bar_state(&muted), (Some(0.0), false));
+
+        let overamp = OsdEvent {
+            level: Some(1.20),
+            max_level: Some(1.5),
+            muted: false,
+            ..normal.clone()
+        };
+        let (overamp_frac, overamp_flag) = compute_osd_bar_state(&overamp);
+        assert!(overamp_flag);
+        assert!((overamp_frac.unwrap() - 0.8).abs() < 1e-9);
+
+        let custom_text = OsdEvent {
+            kind: OsdKind::Custom,
+            level: None,
+            max_level: None,
+            muted: false,
+            icon_name: None,
+            label: Some("トップバー: 表示".into()),
+        };
+        assert_eq!(compute_osd_bar_state(&custom_text), (None, false));
     }
 }

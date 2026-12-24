@@ -514,6 +514,29 @@ pub fn set_source_volume(vol: f64) {
     }
 }
 
+pub fn apply_osd_audio_hint(kind: ringo_ipc::OsdKind, level: Option<f64>, muted: bool) {
+    if let Ok(mut guard) = TELEMETRY.lock() {
+        match kind {
+            ringo_ipc::OsdKind::Volume => {
+                if let Some(vol) = level {
+                    guard.audio_out.volume = vol.clamp(0.0, 1.5);
+                }
+                guard.audio_out.muted = muted;
+                TELEMETRY_REV.fetch_add(1, Ordering::Relaxed);
+            }
+            ringo_ipc::OsdKind::Microphone => {
+                if let Some(vol) = level {
+                    guard.audio_in.volume = vol.clamp(0.0, 1.5);
+                }
+                guard.audio_in.muted = muted;
+                TELEMETRY_REV.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => return,
+        }
+    }
+    refresh_soon();
+}
+
 pub fn toggle_source_mute() {
     let mut cmd = Command::new("wpctl");
     cmd.args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"]);

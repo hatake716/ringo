@@ -29,7 +29,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::render::decorations::{
     hit_test_ssd, is_in_traffic_light_cluster, ssd_hit_cursor, SsdButton, SsdHit,
 };
-use crate::session::{spawn_detached, spawn_detached_scoped};
+use crate::session::spawn_detached_scoped;
 use crate::state::{InteractiveGrab, RingoState};
 use crate::wm::{
     compute_snap_layout_bar_geometry, compute_tiling_popup_geometry, rect_add_gaps, Direction,
@@ -1071,39 +1071,13 @@ fn execute_key_action(state: &mut RingoState, action: KeyAction) {
             state.apply_ipc_command(CompositorCommand::TriggerScreenshot { mode });
         }
         KeyAction::VolumeStep(pct) => {
-            let sign = if pct >= 0 { "+" } else { "-" };
-            let abs = pct.unsigned_abs();
-            spawn_detached(&format!("wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ {abs}%{sign}"), &[]);
-            state.emit_event(CompositorEvent::Osd(OsdEvent {
-                kind: OsdKind::Volume,
-                level: None,
-                max_level: Some(1.0),
-                muted: false,
-                icon_name: Some("audio-volume-medium-symbolic".into()),
-                label: Some(format!("{sign}{abs}%")),
-            }));
+            state.request_audio_control(AudioControlRequest::VolumeStep(pct));
         }
         KeyAction::VolumeMute => {
-            spawn_detached("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle", &[]);
-            state.emit_event(CompositorEvent::Osd(OsdEvent {
-                kind: OsdKind::Volume,
-                level: None,
-                max_level: Some(1.0),
-                muted: true,
-                icon_name: Some("audio-volume-muted-symbolic".into()),
-                label: None,
-            }));
+            state.request_audio_control(AudioControlRequest::VolumeMute);
         }
         KeyAction::MicMute => {
-            spawn_detached("wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle", &[]);
-            state.emit_event(CompositorEvent::Osd(OsdEvent {
-                kind: OsdKind::Microphone,
-                level: None,
-                max_level: Some(1.0),
-                muted: true,
-                icon_name: Some("microphone-sensitivity-muted-symbolic".into()),
-                label: Some("マイク消音切替".into()),
-            }));
+            state.request_audio_control(AudioControlRequest::MicMute);
         }
         KeyAction::MediaAction(cmd) => {
             let method = match cmd {
@@ -1137,6 +1111,148 @@ fn execute_key_action(state: &mut RingoState, action: KeyAction) {
                         .unwrap_or_else(|| format!("{sign}{abs}%")),
                 ),
             }));
+        }
+    }
+}
+
+/// Ordered keyboard audio control request handled by the compositor's background audio worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioControlRequest {
+    VolumeStep(i32),
+    VolumeMute,
+    MicMute,
+}
+
+/// Parses `wpctl get-volume <target>` stdout such as `Volume: 0.45` or `Volume: 0.45 [MUTED]`.
+pub(crate) fn parse_wpctl_volume_output(text: &str) -> Option<(f64, bool)> {
+    let muted = text.contains("[MUTED]");
+    let raw = text.split_whitespace().nth(1)?.parse::<f64>().ok()?;
+    if !raw.is_finite() || raw < 0.0 {
+        return None;
+    }
+    Some((raw.clamp(0.0, 1.5), muted))
+}
+
+fn read_wpctl_volume(target: &str) -> Option<(f64, bool)> {
+    let out = std::process::Command::new("wpctl")
+        .args(["get-volume", target])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_wpctl_volume_output(&text)
+}
+
+fn read_allow_overamplification() -> bool {
+    std::process::Command::new("dconf")
+        .args(["read", "/org/gnome/desktop/sound/allow-volume-above-100-percent"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .is_some_and(|s| s.trim() == "true")
+}
+
+pub(crate) fn build_volume_osd_event(
+    state: Option<(f64, bool)>,
+    max_level: f64,
+    fallback_label: Option<String>,
+    fallback_muted: bool,
+) -> OsdEvent {
+    let max_level = if max_level.is_finite() && max_level >= 1.0 {
+        max_level
+    } else {
+        1.0
+    };
+    if let Some((volume, muted)) = state {
+        OsdEvent {
+            kind: OsdKind::Volume,
+            level: Some(volume),
+            max_level: Some(max_level),
+            muted,
+            icon_name: None,
+            label: Some(if muted {
+                "消音".to_string()
+            } else {
+                format!("{}%", (volume * 100.0).round() as i32)
+            }),
+        }
+    } else {
+        OsdEvent {
+            kind: OsdKind::Volume,
+            level: None,
+            max_level: Some(max_level),
+            muted: fallback_muted,
+            icon_name: None,
+            label: fallback_label,
+        }
+    }
+}
+
+pub(crate) fn build_mic_osd_event(state: Option<(f64, bool)>) -> OsdEvent {
+    if let Some((volume, muted)) = state {
+        OsdEvent {
+            kind: OsdKind::Microphone,
+            level: Some(volume),
+            max_level: Some(1.0),
+            muted,
+            icon_name: None,
+            label: Some(if muted {
+                "マイク消音".to_string()
+            } else {
+                format!("{}%", (volume * 100.0).round() as i32)
+            }),
+        }
+    } else {
+        OsdEvent {
+            kind: OsdKind::Microphone,
+            level: None,
+            max_level: Some(1.0),
+            muted: true,
+            icon_name: Some("microphone-sensitivity-muted-symbolic".into()),
+            label: Some("マイク消音切替".into()),
+        }
+    }
+}
+
+/// Applies a keyboard volume/mute command synchronously via `wpctl` on the audio worker thread
+/// and returns the resulting `OsdEvent` populated with the live percentage bar level.
+pub(crate) fn execute_audio_control_request(req: AudioControlRequest) -> OsdEvent {
+    match req {
+        AudioControlRequest::VolumeStep(pct) => {
+            let max_level = if read_allow_overamplification() { 1.5 } else { 1.0 };
+            let limit_arg = format!("{max_level:.1}");
+            let sign = if pct >= 0 { "+" } else { "-" };
+            let abs = pct.unsigned_abs();
+            let step_arg = format!("{abs}%{sign}");
+            let _ = std::process::Command::new("wpctl")
+                .args(["set-volume", "-l", &limit_arg, "@DEFAULT_AUDIO_SINK@", &step_arg])
+                .status();
+            let mut vol_state = read_wpctl_volume("@DEFAULT_AUDIO_SINK@");
+            if pct > 0 && matches!(vol_state, Some((_, true))) {
+                let _ = std::process::Command::new("wpctl")
+                    .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+                    .status();
+                vol_state = read_wpctl_volume("@DEFAULT_AUDIO_SINK@");
+            }
+            build_volume_osd_event(vol_state, max_level, Some(format!("{sign}{abs}%")), false)
+        }
+        AudioControlRequest::VolumeMute => {
+            let max_level = if read_allow_overamplification() { 1.5 } else { 1.0 };
+            let _ = std::process::Command::new("wpctl")
+                .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+                .status();
+            let vol_state = read_wpctl_volume("@DEFAULT_AUDIO_SINK@");
+            build_volume_osd_event(vol_state, max_level, None, true)
+        }
+        AudioControlRequest::MicMute => {
+            let _ = std::process::Command::new("wpctl")
+                .args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"])
+                .status();
+            let mic_state = read_wpctl_volume("@DEFAULT_AUDIO_SOURCE@");
+            build_mic_osd_event(mic_state)
         }
     }
 }
@@ -3075,5 +3191,43 @@ mod tests {
         // Idle timeout (> 250ms) resets stale accumulator.
         assert_eq!(accumulate_workspace_scroll_step(&mut v120, &mut px, &mut last, t0 + Duration::from_millis(170), false, false, 35.0), None);
         assert_eq!(accumulate_workspace_scroll_step(&mut v120, &mut px, &mut last, t0 + Duration::from_millis(500), false, false, 15.0), None);
+    }
+
+    #[test]
+    fn parses_wpctl_volume_and_builds_volume_bar_osd() {
+        assert_eq!(parse_wpctl_volume_output("Volume: 0.40\n"), Some((0.40, false)));
+        assert_eq!(parse_wpctl_volume_output("Volume: 0.65 [MUTED]\n"), Some((0.65, true)));
+        assert_eq!(parse_wpctl_volume_output("Volume: 1.50\n"), Some((1.50, false)));
+        assert_eq!(parse_wpctl_volume_output("Volume: 2.00\n"), Some((1.50, false)));
+        assert_eq!(parse_wpctl_volume_output("Volume: -0.10\n"), None);
+        assert_eq!(parse_wpctl_volume_output("not-a-volume"), None);
+
+        let ev = build_volume_osd_event(Some((0.45, false)), 1.0, Some("+5%".into()), false);
+        assert_eq!(ev.kind, OsdKind::Volume);
+        assert_eq!(ev.level, Some(0.45));
+        assert_eq!(ev.max_level, Some(1.0));
+        assert!(!ev.muted);
+        assert_eq!(ev.icon_name, None);
+        assert_eq!(ev.label.as_deref(), Some("45%"));
+
+        let muted_ev = build_volume_osd_event(Some((0.45, true)), 1.0, None, true);
+        assert_eq!(muted_ev.level, Some(0.45));
+        assert!(muted_ev.muted);
+        assert_eq!(muted_ev.icon_name, None);
+        assert_eq!(muted_ev.label.as_deref(), Some("消音"));
+
+        let fallback = build_volume_osd_event(None, 1.0, Some("+5%".into()), false);
+        assert_eq!(fallback.level, None);
+        assert_eq!(fallback.label.as_deref(), Some("+5%"));
+
+        let mic_unmuted = build_mic_osd_event(Some((0.80, false)));
+        assert_eq!(mic_unmuted.kind, OsdKind::Microphone);
+        assert_eq!(mic_unmuted.level, Some(0.80));
+        assert!(!mic_unmuted.muted);
+        assert_eq!(mic_unmuted.label.as_deref(), Some("80%"));
+
+        let mic_muted = build_mic_osd_event(Some((0.80, true)));
+        assert!(mic_muted.muted);
+        assert_eq!(mic_muted.label.as_deref(), Some("マイク消音"));
     }
 }

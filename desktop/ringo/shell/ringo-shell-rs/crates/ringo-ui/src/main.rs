@@ -1168,6 +1168,9 @@ fn main() {
                 }
             }
             CompositorEvent::Osd(ev) => {
+                if matches!(ev.kind, ringo_ipc::OsdKind::Volume | ringo_ipc::OsdKind::Microphone) {
+                    sysinfo::apply_osd_audio_hint(ev.kind, ev.level, ev.muted);
+                }
                 if let Some(osd) = osd_cb.borrow().as_ref() {
                     osd.show(&ev);
                 }

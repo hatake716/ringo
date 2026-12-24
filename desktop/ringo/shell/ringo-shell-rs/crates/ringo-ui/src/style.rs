@@ -397,6 +397,11 @@ pub fn build_css_with_notch(
     let nc_bg = rgba(eff_glass, nc_a);
     let menu_bg = rgba(eff_glass, menu_a);
     let osd_bg = rgba(eff_glass, osd_a);
+    let osd_track = if is_light {
+        "rgba(0, 0, 0, 0.16)"
+    } else {
+        "rgba(255, 255, 255, 0.24)"
+    };
     let dialog_bg = rgba(eff_glass, (0.86 + 0.10 * t_shared).clamp(0.86, 0.96));
     let accent_soft = parse_hex_rgb(&accent)
         .map(|rgb| rgba(rgb, if is_light { 0.18 } else { 0.28 }))
@@ -1393,26 +1398,37 @@ scale.ringo-mac-slider slider:active {{
     border-top-color: {rim_top};
     border-bottom-color: {rim_bottom};
     padding: 10px 14px;
-    min-width: 220px;
+    min-width: 244px;
+}}
+
+.ringo-osd-value {{
+    font-size: 13px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
 }}
 
 progressbar.ringo-osd-bar trough {{
-    min-height: 6px;
-    border-radius: 3px;
-    background-color: {slider_track};
+    min-height: 7px;
+    border-radius: 999px;
+    background-color: {osd_track};
     background-image: none;
     border: none;
     box-shadow: none;
 }}
 
 progressbar.ringo-osd-bar progress {{
-    min-height: 6px;
-    border-radius: 3px;
+    min-height: 7px;
+    border-radius: 999px;
     background-color: {fg};
     background-image: none;
     border: none;
     border-color: transparent;
     box-shadow: none;
+}}
+
+progressbar.ringo-osd-bar.ringo-osd-overamp progress {{
+    background-color: {warn_color};
+    background-image: none;
 }}
 
 /* ---- Modal Dialogs (Polkit, EndSession, Force Quit) ---- */
@@ -1973,5 +1989,22 @@ mod tests {
         assert!(hover_purple.contains("rgba(145, 65, 172, 0.300)"));
         assert!(hover_light.contains("rgba(197, 148, 7, 0.700)"));
         assert!(hover_light.contains("rgba(197, 148, 7, 0.220)"));
+    }
+
+    #[test]
+    fn osd_bar_css_defines_trough_progress_overamp_and_tabular_value() {
+        let css = build_css(
+            AppearanceMode::Dark,
+            &LiquidGlassSettings::default(),
+            "#0a84ff",
+            &MatugenSurfaceTokens::default(),
+            0.3,
+            false,
+        );
+        assert!(css.contains(".ringo-osd-value {"));
+        assert!(css.contains("font-variant-numeric: tabular-nums;"));
+        assert!(css.contains("progressbar.ringo-osd-bar trough {"));
+        assert!(css.contains("progressbar.ringo-osd-bar progress {"));
+        assert!(css.contains("progressbar.ringo-osd-bar.ringo-osd-overamp progress {"));
     }
 }
