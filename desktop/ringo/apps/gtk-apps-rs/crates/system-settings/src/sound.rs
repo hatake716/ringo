@@ -1224,6 +1224,7 @@ impl SoundState {
 
             let upper = max_vol.max(stream.volume);
             let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, upper, 0.01);
+            helpers::disable_scale_scroll(&scale);
             scale.set_value(stream.volume);
             scale.set_draw_value(false);
             scale.set_digits(2);
@@ -1598,6 +1599,7 @@ impl SoundState {
         volume_row.set_sensitive(default_index.is_some());
         let max_vol = max_volume_setting().max(active.volume);
         let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, max_vol, 0.01);
+        helpers::disable_scale_scroll(&scale);
         scale.set_value(active.volume);
         scale.set_draw_value(false);
         scale.set_digits(2);

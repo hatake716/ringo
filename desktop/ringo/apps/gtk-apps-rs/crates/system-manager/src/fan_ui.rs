@@ -64,6 +64,7 @@ pub struct FanControls {
     empty_fans_card: gtk::Box,
     empty_fans_detail: gtk::Label,
     sensor_box: gtk::Box,
+    empty_sensors_row: gtk::Box,
 
     worker: RefCell<Option<BackendWorker>>,
 }
@@ -225,6 +226,22 @@ impl FanControls {
         fan_page.append(&empty_fans_card);
 
         let sensor_box = make_box(true, 0, "sm-grouped-list");
+        let empty_sensors_row = make_box(true, 4, "sm-list-row");
+        empty_sensors_row.append(&make_label(
+            "温度・回転数センサーは検出されていません",
+            "sm-section-title",
+            true,
+            false,
+            false,
+        ));
+        empty_sensors_row.append(&make_label(
+            "仮想環境やセンサー未公開の機種では取得できません。実機で hwmon モジュールが未読込の場合は、上部の「初期設定 (管理者認証)」をお試しください。",
+            "sm-muted",
+            true,
+            false,
+            false,
+        ));
+        sensor_box.append(&empty_sensors_row);
         stack.add_titled(&fan_page, Some("fans"), "ファン");
         stack.add_titled(&sensor_box, Some("sensors"), "センサー");
         content.append(&stack);
@@ -275,6 +292,7 @@ impl FanControls {
             empty_fans_card,
             empty_fans_detail,
             sensor_box,
+            empty_sensors_row,
             worker: RefCell::new(None),
         });
 
@@ -760,6 +778,7 @@ impl FanControls {
                     lbl.set_label("—");
                 }
             }
+            self.empty_sensors_row.set_visible(srows.is_empty());
         }
 
         if let Some(ref mut sp) = *self.startup_profile.borrow_mut() {

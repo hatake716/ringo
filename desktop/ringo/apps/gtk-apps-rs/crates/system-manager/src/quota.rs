@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local, TimeZone};
 use serde_json::{json, Value};
 
-use crate::proc_util::{kill_process_group, run_command_timeout, CmdError};
+use crate::proc_util::{kill_process_group, run_command_timeout, run_command_timeout_env, CmdError};
 
 #[derive(Debug, Clone)]
 pub struct QuotaUnavailable(pub String);
@@ -419,19 +419,97 @@ pub fn check_agy_session_bus(runtime: Option<&str>, address: Option<&str>) -> Re
     Ok(())
 }
 
+fn agy_has_local_state() -> bool {
+    let cfg_home = env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
+    if let Some(cfg) = cfg_home {
+        if cfg.join("antigravity").join("credential-user-scope").is_file() {
+            return true;
+        }
+    }
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        if std::path::PathBuf::from(home)
+            .join(".gemini")
+            .join("antigravity")
+            .join("antigravity_state.pbtxt")
+            .is_file()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Create a temporary directory containing a no-op failing `xdg-open` stub so a
+/// background quota probe can never spawn a desktop browser / OAuth popup.
+struct NoBrowserPathGuard {
+    dir: Option<std::path::PathBuf>,
+    path_env: String,
+}
+
+impl NoBrowserPathGuard {
+    fn new() -> Self {
+        let orig_path = env::var("PATH").unwrap_or_default();
+        let dir = env::temp_dir().join(format!("ringo-nobrowser-{}", std::process::id()));
+        if std::fs::create_dir_all(&dir).is_ok() {
+            use std::os::unix::fs::PermissionsExt;
+            let stub = dir.join("xdg-open");
+            if std::fs::write(&stub, b"#!/bin/sh\nexit 1\n").is_ok() {
+                let _ = std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755));
+                let joined = if orig_path.is_empty() {
+                    dir.to_string_lossy().into_owned()
+                } else {
+                    format!("{}:{orig_path}", dir.display())
+                };
+                return Self {
+                    dir: Some(dir),
+                    path_env: joined,
+                };
+            }
+        }
+        Self {
+            dir: None,
+            path_env: orig_path,
+        }
+    }
+}
+
+impl Drop for NoBrowserPathGuard {
+    fn drop(&mut self) {
+        if let Some(ref d) = self.dir {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
 fn read_antigravity() -> Result<Vec<QuotaWindow>, ClientErr> {
     let rt = env::var("XDG_RUNTIME_DIR").ok();
     let addr = env::var("DBUS_SESSION_BUS_ADDRESS").ok();
     check_agy_session_bus(rt.as_deref(), addr.as_deref())
         .map_err(|e| ClientErr::Unavailable(e.0))?;
 
-    let out = run_command_timeout(
+    if !agy_has_local_state() {
+        return Err(ClientErr::Unavailable(
+            "未ログインです。Antigravity CLI でログインすると利用枠を確認できます。".into(),
+        ));
+    }
+
+    let no_browser = NoBrowserPathGuard::new();
+    let out = run_command_timeout_env(
         "agy",
         &["--print", "/usage", "--output-format", "json", "--print-timeout", "15s"],
         None,
         Some(Path::new("/")),
         Duration::from_secs(22),
         1 << 20,
+        &[
+            ("BROWSER", "/bin/false"),
+            ("NO_BROWSER", "1"),
+            ("PATH", no_browser.path_env.as_str()),
+        ],
+        &["DISPLAY", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP"],
     )
     .map_err(|e| match e {
         CmdError::NotFound(_) => ClientErr::NotFound,
@@ -649,5 +727,23 @@ mod tests {
         assert!(claude.detail.contains("CLI が見つかりません"));
         assert!(agy.windows.is_empty());
         assert!(agy.detail.contains("取得できません"));
+    }
+
+    #[test]
+    fn no_browser_path_guard_installs_failing_xdg_open_stub_and_cleans_up() {
+        let dir_path = {
+            let guard = NoBrowserPathGuard::new();
+            let dir = guard.dir.clone().expect("stub dir created");
+            let stub = dir.join("xdg-open");
+            assert!(stub.is_file());
+            let status = Command::new(&stub)
+                .arg("https://example.invalid")
+                .status()
+                .expect("run stub");
+            assert!(!status.success());
+            assert!(guard.path_env.starts_with(&dir.to_string_lossy().into_owned()));
+            dir
+        };
+        assert!(!dir_path.exists(), "stub dir removed on drop");
     }
 }

@@ -68,19 +68,19 @@ window.ringo-tour-window .tour-step-kicker {
 }
 
 window.ringo-tour-window .tour-slide-title {
-  font-size: 22px;
+  font-size: 20px;
   font-weight: 800;
   color: var(--tour-fg);
 }
 
 window.ringo-tour-window .tour-slide-lead {
-  font-size: 13.5px;
-  line-height: 1.5;
+  font-size: 13px;
+  line-height: 1.45;
   color: var(--tour-dim);
 }
 
 window.ringo-tour-window .tour-card {
-  padding: 13px 15px;
+  padding: 10px 13px;
   border-radius: 13px;
   background-color: var(--tour-card-bg);
   border: 1px solid var(--tour-card-edge);
@@ -88,14 +88,14 @@ window.ringo-tour-window .tour-card {
 }
 
 window.ringo-tour-window .tour-card-title {
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 700;
   color: var(--tour-fg);
 }
 
 window.ringo-tour-window .tour-card-body {
-  font-size: 12.5px;
-  line-height: 1.48;
+  font-size: 12px;
+  line-height: 1.44;
   color: var(--tour-dim);
 }
 
@@ -160,8 +160,18 @@ window.ringo-tour-window .tour-code-frame {
 }
 
 window.ringo-tour-window .tour-footer {
-  padding: 10px 18px 14px 18px;
+  padding: 8px 18px 12px 18px;
   border-top: 1px solid var(--tour-card-edge);
+}
+
+window.ringo-tour-window checkbutton,
+window.ringo-tour-window checkbutton label {
+  color: var(--tour-fg);
+}
+
+window.ringo-tour-window button.suggested-action,
+window.ringo-tour-window button.suggested-action label {
+  color: var(--accent-fg-color, #ffffff);
 }
 
 window.ringo-tour-window .tour-page-counter {

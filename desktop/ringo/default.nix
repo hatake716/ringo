@@ -10,12 +10,21 @@
 #   ./ui/           テーマ・アイコン・壁紙・フォント・dconf・適用/移行スクリプト
 #   ./themes/       GTK3/4・Shell・Files(RS)・App Store・fcitx5・KDE・Plymouth 資産
 
-{ lib, pkgs, ringoInstall ? { xkbLayout = "jp"; }, ... }:
+{ config, lib, pkgs, ringoInstall ? { xkbLayout = "jp"; }, ... }:
 
 let
+  sp = config.ringo.spMode or { };
+  gpuCfg = (sp.settings or { }).amdDualGpu or { };
+  pinChromeGpu =
+    ((sp.features or { }).amdDualGpu or false)
+    && (gpuCfg.dualGpuEnable or false)
+    && ((gpuCfg.displayGpuPci or "") != "");
+  chromeRenderNode =
+    if pinChromeGpu then "/dev/dri/by-path/pci-${gpuCfg.displayGpuPci}-render" else null;
+
   apps = import ./ui/apps.nix { inherit pkgs; };
   icons = import ./ui/settings-icons.nix { inherit lib pkgs; };
-  assets = import ./ui/theme-assets.nix { inherit pkgs; };
+  assets = import ./ui/theme-assets.nix { inherit pkgs chromeRenderNode; };
   fontcfg = import ./ui/fontconfig.nix { inherit pkgs; };
 
   desktopSettings = import ./ui/dconf-settings.nix {

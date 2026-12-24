@@ -68,6 +68,20 @@ pub fn run_command_timeout(
     timeout: Duration,
     max_output_bytes: usize,
 ) -> Result<CmdOutput, CmdError> {
+    run_command_timeout_env(program, args, stdin_bytes, cwd, timeout, max_output_bytes, &[], &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_command_timeout_env(
+    program: &str,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    cwd: Option<&Path>,
+    timeout: Duration,
+    max_output_bytes: usize,
+    env_set: &[(&str, &str)],
+    env_remove: &[&str],
+) -> Result<CmdOutput, CmdError> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(if stdin_bytes.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -75,6 +89,12 @@ pub fn run_command_timeout(
         .stderr(Stdio::piped());
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
+    }
+    for k in env_remove {
+        cmd.env_remove(k);
+    }
+    for (k, v) in env_set {
+        cmd.env(k, v);
     }
     unsafe {
         cmd.pre_exec(|| {

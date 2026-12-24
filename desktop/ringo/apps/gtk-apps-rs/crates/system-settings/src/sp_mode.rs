@@ -406,7 +406,7 @@ const ALL_FEATURES: &[FeatureMeta] = &[
         icon: "system-software-install-symbolic",
         title: "クリエイティブ・開発・追加アプリの導入",
         subtitle: "Blender・GIMP・OBS・VSCodium・Discord・Obsidian などの追加アプリから必要なものを選んで導入するよう AI へ依頼（Chromium・Codex・Claude・Antigravity は標準搭載済み）",
-        overview: "3DCG・画像・動画・音声制作（Blender / GIMP / Krita / OBS Studio / Kdenlive / HandBrake / Audacity / FreeCAD / MuseScore / XnConvert）、開発・通話・メモ・ゲーム（VSCodium / Android Studio / Obsidian / Discord / Thunderbird / Spotify / Moonlight / Bottles / Remmina 等）、ビルドツール（rustc / ffmpeg-full / flatpak-builder / GParted）から必要なアプリだけを選んで宣言的に導入します。※ Chromium・Codex・Claude Code・Antigravity（CLI & デスクトップアプリ）は標準搭載済みです。",
+        overview: "3DCG・画像・動画・音声制作（Blender / GIMP / Krita / OBS Studio / Kdenlive / HandBrake / Audacity / FreeCAD / MuseScore / XnConvert）、開発・通話・メモ・ゲーム（VSCodium / Android Studio / Obsidian / Discord / Thunderbird / Spotify / Moonlight / Bottles / Remmina 等）、ビルドツール（rustc / ffmpeg-full / flatpak-builder / GParted）から必要なアプリだけを選んで宣言的に導入します。※ Chromium・Codex・Claude Code・Antigravity（CLI およびデスクトップアプリ）は標準搭載済みです。",
         modules_hint: "/etc/nixos/modules/ringo-profile.nix (`features.heavyFlatpakApps` / `settings.heavyFlatpakApps`), /etc/nixos/modules/flatpak.nix, /etc/nixos/modules/packages.nix",
         inspect_commands: "df -h / && flatpak list --app 2>/dev/null || true",
         confirm_points: "制作系・開発/コミュニケーション系・追加システムツールのカテゴリごとに、どのアプリを導入したいか（または不要か）を一覧で提示して確認してください。",
@@ -756,9 +756,10 @@ fn build_prompt_page(
     page.set_vexpand(true);
 
     // Group 1: Overview + Current status + Intent selector
+    let escaped_overview = glib::markup_escape_text(overview_text);
     let info_group = adw::PreferencesGroup::builder()
         .title("概要と依頼の目的")
-        .description(overview_text)
+        .description(escaped_overview.as_str())
         .build();
 
     let status_row = adw::ActionRow::builder()
@@ -1330,5 +1331,25 @@ mod tests {
         assert!(snap.is_enabled("amdDualGpu"));
         assert!(!snap.is_enabled("steamGaming"));
         assert_eq!(snap.enabled_count(), 2);
+    }
+
+    #[test]
+    fn feature_ui_strings_have_no_unescaped_pango_ampersands() {
+        for meta in ALL_FEATURES {
+            for (field, text) in [
+                ("title", meta.title),
+                ("subtitle", meta.subtitle),
+                ("overview", meta.overview),
+                ("extra_notes", meta.extra_notes),
+            ] {
+                assert!(
+                    !text.contains(" & "),
+                    "unescaped '&' in {}::{} would break Pango markup: {}",
+                    meta.slug,
+                    field,
+                    text
+                );
+            }
+        }
     }
 }

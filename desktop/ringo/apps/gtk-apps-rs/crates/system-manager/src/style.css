@@ -102,7 +102,8 @@ window.system-manager-dialog,
 window.system-manager,
 window.system-manager:backdrop,
 window.system-manager-dialog,
-window.system-manager-dialog:backdrop {
+window.system-manager-dialog:backdrop,
+dialog.system-manager-dialog {
   background-color: var(--sm-window-bg);
   background-image: none;
   color: var(--sm-fg);
@@ -113,6 +114,13 @@ window.system-manager-dialog:backdrop {
 .system-manager label,
 .system-manager-dialog label {
   color: var(--sm-fg);
+}
+
+.system-manager button.suggested-action,
+.system-manager button.suggested-action label,
+.system-manager-dialog button.suggested-action,
+.system-manager-dialog button.suggested-action label {
+  color: var(--sm-accent-fg);
 }
 
 .system-manager overlay-split-view.sm-split,

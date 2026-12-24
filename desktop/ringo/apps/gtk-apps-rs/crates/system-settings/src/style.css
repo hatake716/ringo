@@ -27,6 +27,9 @@ window.macos-system-settings {
   --ss-sidebar-shadow: rgba(0, 0, 0, 0.08);
 
   --ss-card-bg: color-mix(in srgb, var(--view-bg-color, #ffffff) 92%, transparent);
+  --ss-popover-bg: rgba(248, 248, 252, 0.97);
+  --ss-popover-edge: rgba(0, 0, 0, 0.14);
+  --ss-popover-shadow: rgba(0, 0, 0, 0.18);
   --ss-card-edge: rgba(0, 0, 0, 0.075);
   --ss-card-highlight: rgba(255, 255, 255, 0.85);
   --ss-card-shadow: rgba(0, 0, 0, 0.04);
@@ -74,6 +77,9 @@ window.macos-system-settings {
     --ss-sidebar-shadow: rgba(0, 0, 0, 0.34);
 
     --ss-card-bg: rgba(255, 255, 255, 0.055);
+    --ss-popover-bg: rgba(34, 36, 44, 0.97);
+    --ss-popover-edge: rgba(255, 255, 255, 0.16);
+    --ss-popover-shadow: rgba(0, 0, 0, 0.48);
     --ss-card-edge: rgba(255, 255, 255, 0.085);
     --ss-card-highlight: rgba(255, 255, 255, 0.04);
     --ss-card-shadow: rgba(0, 0, 0, 0.18);
@@ -110,7 +116,7 @@ window.macos-system-settings:backdrop,
 window.macos-system-settings > dialog-host,
 window.macos-system-settings dialog-host,
 window.macos-system-settings windowhandle,
-window.macos-system-settings contents,
+window.macos-system-settings > contents,
 window.macos-system-settings scrolledwindow,
 window.macos-system-settings viewport,
 window.macos-system-settings preferencespage,
@@ -120,6 +126,15 @@ window.macos-system-settings list {
   background-color: transparent;
   background-image: none;
   box-shadow: none;
+}
+
+window.macos-system-settings popover > contents {
+  background-color: var(--ss-popover-bg);
+  background-image: none;
+  border: 1px solid var(--ss-popover-edge);
+  border-radius: 12px;
+  box-shadow: 0 8px 24px var(--ss-popover-shadow);
+  color: var(--ss-fg);
 }
 
 window.macos-system-settings .settings-shell {

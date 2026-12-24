@@ -1100,6 +1100,7 @@ where
     row.add_prefix(&icon);
 
     let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, min_pct, 100.0, 1.0);
+    helpers::disable_scale_scroll(&scale);
     scale.set_draw_value(false);
     scale.set_digits(0);
     scale.set_hexpand(false);

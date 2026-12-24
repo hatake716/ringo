@@ -69,6 +69,14 @@ let
           ]
         )}
       ln -s chatgpt "$out/bin/codex-desktop"
+      # ChatGPT デスクトップの MimeType から一般 http/https を除外し、
+      # システム設定「アプリケーション → Web ブラウザ」候補への誤混入を防ぐ。
+      if [ -f "$out/share/applications/chatgpt.desktop" ]; then
+        rm "$out/share/applications/chatgpt.desktop"
+        sed -E 's|x-scheme-handler/https?;||g' \
+          ${pkgs.chatgpt}/share/applications/chatgpt.desktop \
+          > "$out/share/applications/chatgpt.desktop"
+      fi
     '';
     meta = pkgs.chatgpt.meta;
   };

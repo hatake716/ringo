@@ -152,7 +152,11 @@ fn disk_size() -> String {
     let rc = unsafe { libc::statvfs(b"/\0".as_ptr() as *const libc::c_char, &mut st) };
     if rc == 0 {
         let total = (st.f_blocks as f64) * (st.f_frsize as f64);
-        format!("{:.1} TB", total / 1_000_000_000_000.0)
+        if total >= 1_000_000_000_000.0 {
+            format!("{:.1} TB", total / 1_000_000_000_000.0)
+        } else {
+            format!("{:.1} GB", total / 1_000_000_000.0)
+        }
     } else {
         "不明".to_string()
     }

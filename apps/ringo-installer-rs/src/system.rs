@@ -1303,7 +1303,11 @@ pub fn execute_install(
     }
 
     // Step 1: Prepare partitions (either full-disk erase OR safe dual-boot partition/unallocated install)
-    let _ = Command::new("umount").args(["-R", "/mnt"]).status();
+    let _ = Command::new("umount")
+        .args(["-R", "/mnt"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     let (efi_part, format_efi, root_part) = match &answers.install_mode {
         InstallTargetMode::EraseDisk => {
             on_progress(1, total_steps, &format!("Partitioning {} (full erase) ...", disk.path));
@@ -1632,7 +1636,11 @@ pub fn execute_install(
     // Step 7: Sync and unmount cleanly
     on_progress(7, total_steps, "Syncing disks and unmounting /mnt ...");
     let _ = Command::new("sync").status();
-    let _ = Command::new("umount").args(["-R", "/mnt"]).status();
+    let _ = Command::new("umount")
+        .args(["-R", "/mnt"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 
     Ok(PathBuf::from("/mnt/etc/nixos"))
 }

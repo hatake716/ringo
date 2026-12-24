@@ -783,10 +783,16 @@ struct DefaultAppRowSnapshot {
     selected_id: Option<String>,
 }
 
+fn default_app_candidates(probe: &str) -> Vec<gio::AppInfo> {
+    // Use `recommended_for_type` so MIME superclass fallbacks (e.g. `text/plain`
+    // text editors appearing for `text/calendar`) never pollute unrelated categories.
+    gio::AppInfo::recommended_for_type(probe)
+}
+
 fn snapshot_default_apps() -> Vec<DefaultAppRowSnapshot> {
     let mut out = Vec::new();
     for cat in DEFAULT_APPS {
-        let candidates = gio::AppInfo::all_for_type(cat.probe);
+        let candidates = default_app_candidates(cat.probe);
         if candidates.is_empty() {
             continue;
         }
@@ -818,7 +824,7 @@ fn populate_defaults_group(
         group.remove(&old);
     }
     for cat in DEFAULT_APPS {
-        let candidates = gio::AppInfo::all_for_type(cat.probe);
+        let candidates = default_app_candidates(cat.probe);
         if candidates.is_empty() {
             continue;
         }

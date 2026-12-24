@@ -181,25 +181,25 @@ fn main() -> ExitCode {
         }
     }
 
+    let app_flags = if args.smoke_test {
+        gio::ApplicationFlags::NON_UNIQUE
+    } else {
+        gio::ApplicationFlags::FLAGS_NONE
+    };
     let app = adw::Application::builder()
         .application_id(APP_ID)
-        .flags(gio::ApplicationFlags::FLAGS_NONE)
+        .flags(app_flags)
         .build();
 
-    if app.register(None::<&gio::Cancellable>).is_err() {
-        eprintln!("エラー: アプリを登録できません");
-        return ExitCode::from(2);
-    }
-    if app.is_remote() {
-        if args.smoke_test {
-            return ExitCode::SUCCESS;
+    if args.profile.is_some() || args.background {
+        if app.register(None::<&gio::Cancellable>).is_err() {
+            eprintln!("エラー: アプリを登録できません");
+            return ExitCode::from(2);
         }
-        if args.profile.is_some() || args.background {
+        if app.is_remote() {
             eprintln!("エラー: 既存のアプリが稼働中です。先に終了してください。");
             return ExitCode::from(2);
         }
-        app.activate();
-        return ExitCode::SUCCESS;
     }
 
     struct AppState {

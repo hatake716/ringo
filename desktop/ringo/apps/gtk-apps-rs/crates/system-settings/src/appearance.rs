@@ -1355,6 +1355,7 @@ fn build_glass_slider() -> Option<gtk::Box> {
     let tinted = app_common::make_label("色付き", "appearance-glass-end", false, false, false);
 
     let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.05);
+    helpers::disable_scale_scroll(&scale);
     scale.set_draw_value(false);
     scale.set_size_request(156, -1);
     scale.set_valign(gtk::Align::Center);

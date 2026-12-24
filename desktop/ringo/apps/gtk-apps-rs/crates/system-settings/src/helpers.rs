@@ -126,6 +126,23 @@ pub fn dim_value_label(
     label
 }
 
+/// Prevent a `gtk::Scale` inside a `ScrolledWindow` from hijacking scroll-wheel
+/// gestures intended to scroll the surrounding settings page.
+pub fn disable_scale_scroll(scale: &gtk::Scale) {
+    let model = scale.observe_controllers();
+    let mut to_remove = Vec::new();
+    for i in 0..model.n_items() {
+        if let Some(obj) = model.item(i) {
+            if let Ok(ctrl) = obj.downcast::<gtk::EventControllerScroll>() {
+                to_remove.push(ctrl);
+            }
+        }
+    }
+    for ctrl in to_remove {
+        scale.remove_controller(&ctrl);
+    }
+}
+
 /// Build a single-row status/fallback `PreferencesGroup`.
 pub fn status_group(title: &str, subtitle: Option<&str>) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::new();

@@ -285,8 +285,8 @@ fn main() -> ExitCode {
                     .map(|r| {
                         let name = if t.ja() { r.name_ja } else { r.name_en };
                         (
-                            name.to_string(),
-                            format!("Locale: {}  •  NTP: {}", r.locale, r.ntp_servers[0]),
+                            format!("{:<12}  {name}  [{}]", r.locale, r.ntp_servers[0]),
+                            String::new(),
                         )
                     })
                     .collect();

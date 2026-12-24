@@ -769,6 +769,7 @@ impl DisplaysState {
 
         let offset_row = adw::ActionRow::builder().title("上下のずれ").build();
         let scale_widget = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 1.0);
+        helpers::disable_scale_scroll(&scale_widget);
         scale_widget.set_draw_value(false);
         scale_widget.set_digits(0);
         scale_widget.set_hexpand(false);

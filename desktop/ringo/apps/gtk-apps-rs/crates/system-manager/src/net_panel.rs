@@ -985,16 +985,12 @@ impl NetworkPanel {
         let Some(c) = items.get(index as usize) else {
             return;
         };
-        let root_win = self.widget.root().and_then(|r| r.downcast::<gtk::Window>().ok());
-        let dialog = adw::Window::builder()
+        let dialog = adw::Dialog::builder()
             .title("接続の詳細")
-            .modal(true)
-            .default_width(600)
-            .default_height(560)
+            .content_width(600)
+            .content_height(560)
+            .can_close(true)
             .build();
-        if let Some(ref rw) = root_win {
-            dialog.set_transient_for(Some(rw));
-        }
         dialog.add_css_class("system-manager");
         dialog.add_css_class("system-manager-dialog");
 
@@ -1007,7 +1003,9 @@ impl NetworkPanel {
         let close = gtk::Button::with_label("閉じる");
         header.pack_end(&close);
         let dlg_c = dialog.clone();
-        close.connect_clicked(move |_| dlg_c.close());
+        close.connect_clicked(move |_| {
+            let _ = dlg_c.close();
+        });
         toolbar_view.add_top_bar(&header);
 
         let scroll = gtk::ScrolledWindow::builder()
@@ -1081,8 +1079,8 @@ impl NetworkPanel {
         ));
         scroll.set_child(Some(&content));
         toolbar_view.set_content(Some(&scroll));
-        dialog.set_content(Some(&toolbar_view));
-        dialog.present();
+        dialog.set_child(Some(&toolbar_view));
+        dialog.present(Some(&self.widget));
     }
 
     fn update_alerts(&self) {
@@ -1118,7 +1116,7 @@ impl NetworkPanel {
             let card = make_box(true, 8, "sm-card");
             card.append(&make_label("現在の観測範囲で検知はありません", "sm-section-title", false, false, false));
             card.append(&make_label(
-                "情報の取得状態は「概要」から確認できます。短時間で終了した通信や解析対象外の通信は含まれません。",
+                "情報の取得状態は「通信の状況」から確認できます。短時間で終了した通信や解析対象外の通信は含まれません。",
                 "sm-muted",
                 true,
                 false,

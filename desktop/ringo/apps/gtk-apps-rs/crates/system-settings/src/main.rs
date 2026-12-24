@@ -190,6 +190,7 @@ impl RowBuilder {
         let range_tip = format!("範囲: {lo:.p$} 〜 {hi:.p$}");
 
         let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, lo, hi, step);
+        helpers::disable_scale_scroll(&scale);
         scale.set_draw_value(false);
         scale.set_digits(digits as i32);
         scale.set_hexpand(false);
@@ -259,6 +260,7 @@ struct SidebarEntry {
 struct WindowState {
     window: adw::ApplicationWindow,
     list: gtk::ListBox,
+    sidebar_scroller: gtk::ScrolledWindow,
     profile_card: gtk::Button,
     search: gtk::SearchEntry,
     empty_search: gtk::Label,
@@ -329,6 +331,16 @@ impl WindowState {
             panel_id: panel.id,
             search_text,
         }
+    }
+
+    fn scroll_sidebar_to(&self, row: &gtk::ListBoxRow) {
+        let scroller = self.sidebar_scroller.clone();
+        let row_c = row.clone();
+        glib::idle_add_local_once(move || {
+            if let Some(vp) = scroller.child().and_downcast::<gtk::Viewport>() {
+                vp.scroll_to(&row_c, None::<gtk::ScrollInfo>);
+            }
+        });
     }
 
     fn row_for_panel(&self, panel_id: &str) -> Option<gtk::ListBoxRow> {
@@ -610,6 +622,7 @@ fn create_window(app: &adw::Application) -> Rc<WindowState> {
     let state = Rc::new(WindowState {
         window: window.clone(),
         list: list.clone(),
+        sidebar_scroller: scroller.clone(),
         profile_card,
         search: search.clone(),
         empty_search,
@@ -670,6 +683,7 @@ fn create_window(app: &adw::Application) -> Rc<WindowState> {
                 return;
             };
             if let Some(panel_id) = state.panel_for_row(r) {
+                state.scroll_sidebar_to(r);
                 state.show_panel(panel_id);
                 schema::save_last_panel(panel_id);
             }

@@ -40,12 +40,11 @@ impl CurveDialog {
             })
             .unwrap_or_else(|| vec![[30.0, 50.0f64.max(minimum_percent as f64)], [75.0, 100.0]]);
 
-        let win = adw::Window::builder()
+        let win = adw::Dialog::builder()
             .title("温度カーブ")
-            .transient_for(parent)
-            .modal(true)
-            .default_width(780)
-            .default_height(760)
+            .content_width(780)
+            .content_height(720)
+            .can_close(true)
             .build();
         win.add_css_class("system-manager");
         win.add_css_class("system-manager-dialog");
@@ -63,7 +62,9 @@ impl CurveDialog {
         header.pack_start(&cancel_btn);
         {
             let w_c = win.clone();
-            cancel_btn.connect_clicked(move |_| w_c.close());
+            cancel_btn.connect_clicked(move |_| {
+                let _ = w_c.close();
+            });
         }
         toolbar_view.add_top_bar(&header);
 
@@ -321,7 +322,7 @@ impl CurveDialog {
                 match validate_config(&candidate, minimum_percent) {
                     Ok(canonical) => {
                         on_save(canonical.to_value());
-                        win_c.close();
+                        let _ = win_c.close();
                     }
                     Err(e) => {
                         err_c.set_label(&format!("保存できません: {e}"));
@@ -331,7 +332,7 @@ impl CurveDialog {
             });
         }
 
-        win.set_content(Some(&toolbar_view));
-        win.present();
+        win.set_child(Some(&toolbar_view));
+        win.present(Some(parent));
     }
 }

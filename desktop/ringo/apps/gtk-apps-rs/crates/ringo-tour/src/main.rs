@@ -114,12 +114,14 @@ fn install_style(display: Option<&gtk::gdk::Display>) -> Result<(), String> {
         .map_err(|errs| format!("CSS parse error: {}", errs.join("; ")))?;
     if let Some(disp) = display {
         let provider = gtk::CssProvider::new();
+        glass::bind_color_scheme(disp, &provider);
         provider.load_from_string(STYLE_CSS);
         gtk::style_context_add_provider_for_display(
             disp,
             &provider,
             gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
         );
+        std::mem::forget(provider);
         if let Some(glass_style) = glass::install(
             disp,
             glass::find_settings("ringo-tour"),
@@ -272,11 +274,11 @@ fn make_manual_card(mc: &ManualCard) -> gtk::Box {
 
 fn make_slide_shell(index: usize) -> (gtk::ScrolledWindow, gtk::Box) {
     let meta = &SLIDES[index];
-    let inner = app_common::make_box(true, 14, "");
-    inner.set_margin_start(28);
-    inner.set_margin_end(28);
-    inner.set_margin_top(14);
-    inner.set_margin_bottom(22);
+    let inner = app_common::make_box(true, 10, "");
+    inner.set_margin_start(26);
+    inner.set_margin_end(26);
+    inner.set_margin_top(10);
+    inner.set_margin_bottom(14);
 
     // Header text
     let head = app_common::make_box(true, 4, "");

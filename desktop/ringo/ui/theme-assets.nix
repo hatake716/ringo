@@ -3,7 +3,7 @@
 # GNOME Shell テーマ、GTK の仕上げシート、fcitx5 テーマ、Kvantum (Qt)、
 # qt5ct/qt6ct、Chrome の起動フラグなど、「配布される実体」をここで作る。
 # 配布経路 (apply-ringo-desktop) は ./apply.nix。
-{ pkgs }:
+{ pkgs, chromeRenderNode ? null }:
 
 let
   inherit (pkgs) lib;
@@ -509,16 +509,15 @@ EOF
   '';
 
   # Chromium currently selects native Wayland inside the Google Chrome
-  # Flatpak, but GNOME does not present Fcitx's candidate popup through that
-  # route reliably.  The Fcitx project recommends XWayland plus its GTK input
-  # module for Chromium on GNOME.  Cobalt, the Flatpak launcher, reads this
-  # file one argument per line.
-  # Use the monitor-connected ASUS card for video decode as well as display.
-  # Both RX 7800 XTs report the same PCI device ID.
-  chromeFlatpakFlags = pkgs.writeText "chrome-flatpak-flags.conf" ''
-    --ozone-platform=x11
-    --render-node-override=/dev/dri/by-path/pci-0000:06:00.0-render
-  '';
+  # Flatpak, but Fcitx5's candidate popup is more reliable over XWayland.
+  # Cobalt, the Flatpak launcher, reads this file one argument per line.
+  # Only pin `--render-node-override` when dual-GPU SP mode explicitly
+  # configures a primary display PCI address.
+  chromeFlatpakFlags = pkgs.writeText "chrome-flatpak-flags.conf" (
+    "--ozone-platform=x11\n"
+    + lib.optionalString (chromeRenderNode != null && chromeRenderNode != "")
+      "--render-node-override=${chromeRenderNode}\n"
+  );
 
   accentAssets = pkgs.runCommand "ringo-accent-assets" {
     nativeBuildInputs = [ pkgs.glib.dev pkgs.librsvg pkgs.stdenv.cc pkgs.pkg-config pkgs.fcitx5 ];

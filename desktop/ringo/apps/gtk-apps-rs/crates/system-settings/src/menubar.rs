@@ -446,6 +446,7 @@ fn add_debounced_range_row_tracked<F: Fn(&mut WallpaperConfig, f64) + 'static>(
     let adj = gtk::Adjustment::new(initial, range.0, range.1, step, step * 5.0, 0.0);
 
     let scale = gtk::Scale::new(gtk::Orientation::Horizontal, Some(&adj));
+    helpers::disable_scale_scroll(&scale);
     scale.set_draw_value(false);
     scale.set_digits(2);
     scale.set_hexpand(false);
