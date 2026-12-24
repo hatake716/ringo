@@ -5,6 +5,7 @@
 # (~/.config/cliamp/cliamp.sock) を通して操作する。
 {
   lib,
+  stdenvNoCC,
   rustPlatform,
   runCommand,
   pkg-config,
@@ -28,6 +29,7 @@ let
   appId = "org.nixos.Music";
   macosDesktop = localPackages.ringo-schemas;
   glassSchemaDir = "${macosDesktop}/share/gnome-shell/extensions/desktop@ringo.local/schemas";
+  assetsDir = ../desktop/ringo/apps/music-rs/assets;
 
   # gdk-pixbuf の読み込み口の一覧 (GDK_PIXBUF_MODULE_FILE)。
   # wrapGAppsHook4 は librsvg の loaders.cache のみを --set するため、
@@ -38,18 +40,51 @@ let
         ${libjxl}/${gdk-pixbuf.binaryDir}/jxl-loaders.cache > "$out"
     grep -q svg "$out" && grep -q webp "$out"
   '';
+
+  unwrapped = rustPlatform.buildRustPackage {
+    pname = "cliamp-music-rs-unwrapped";
+    version = "0.1.0";
+    src = lib.cleanSourceWith {
+      src = ../desktop/ringo/apps/music-rs;
+      filter = path: type:
+        let
+          base = builtins.baseNameOf path;
+        in
+        base != "target" && lib.cleanSourceFilter path type;
+    };
+
+    cargoLock = {
+      lockFile = ../desktop/ringo/apps/music-rs/Cargo.lock;
+    };
+
+    nativeBuildInputs = [
+      pkg-config
+    ];
+
+    buildInputs = [
+      adwaita-icon-theme
+      gdk-pixbuf
+      glib
+      gtk4
+      hicolor-icon-theme
+      libadwaita
+      librsvg
+    ];
+
+    env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
+
+    doCheck = true;
+    doInstallCheck = false;
+  };
 in
-rustPlatform.buildRustPackage {
+stdenvNoCC.mkDerivation {
   pname = "cliamp-music-rs";
   version = "0.1.0";
-  src = ../desktop/ringo/apps/music-rs;
-
-  cargoLock = {
-    lockFile = ../desktop/ringo/apps/music-rs/Cargo.lock;
-  };
+  dontUnpack = true;
+  dontBuild = true;
+  dontWrapGApps = true;
 
   nativeBuildInputs = [
-    pkg-config
     makeWrapper
     wrapGAppsHook4
     desktop-file-utils
@@ -65,26 +100,22 @@ rustPlatform.buildRustPackage {
     librsvg
   ];
 
-  dontWrapGApps = true;
-
-  env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
-
-  doCheck = true;
-
-  postInstall = ''
-    install -Dm644 assets/data/${appId}.desktop \
+  installPhase = ''
+    runHook preInstall
+    mkdir -p "$out/bin" "$out/share/icons"
+    install -Dm644 ${assetsDir}/data/${appId}.desktop \
       "$out/share/applications/${appId}.desktop"
-    mkdir -p "$out/share/icons"
-    cp -r assets/icons/hicolor "$out/share/icons/"
+    cp -r ${assetsDir}/icons/hicolor "$out/share/icons/"
 
     test -f "$out/share/applications/${appId}.desktop"
     test -f "$out/share/icons/hicolor/scalable/apps/${appId}.svg"
     desktop-file-validate "$out/share/applications/${appId}.desktop"
+    runHook postInstall
   '';
 
   # gappsWrapperArgs の後の --set が勝つ (librsvg だけの一覧を、WebP も読める一覧に替える)
   preFixup = ''
-    makeWrapper "$out/bin/cliamp-music-rs" "$out/bin/cliamp-music" \
+    makeWrapper "${unwrapped}/bin/cliamp-music-rs" "$out/bin/cliamp-music" \
       "''${gappsWrapperArgs[@]}" \
       --set GDK_PIXBUF_MODULE_FILE ${pixbufLoaders} \
       --set RINGO_DESKTOP_SCHEMA_DIR ${glassSchemaDir} \
@@ -107,7 +138,10 @@ rustPlatform.buildRustPackage {
     runHook postInstallCheck
   '';
 
-  passthru = { inherit pixbufLoaders; };
+  passthru = {
+    inherit pixbufLoaders;
+    tests = unwrapped.tests;
+  };
 
   meta = {
     description = "macOS 27 Music-style GTK frontend for cliamp (Rust)";

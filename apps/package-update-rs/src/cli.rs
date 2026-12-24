@@ -13,6 +13,7 @@ pub enum Command {
     },
     Update {
         names: Vec<String>,
+        all: bool,
         jobs: usize,
         version: Option<String>,
         build: bool,
@@ -52,7 +53,7 @@ commands:
   list [--json]                             List custom recipes and update policies (offline)
   validate                                  Validate update metadata (offline)
   check [NAME...] [--jobs N] [--json]       Check upstream candidates in parallel
-  update NAME... [--jobs N] [--version V] [--build]
+  update {NAME...|--all} [--jobs N] [--version V] [--build]
                                             Update source locks and optionally build
   build NAME...                             Build selected packages without activating
   flake-diff OLD_LOCK NEW_LOCK              Show nixpkgs / home-manager revision changes
@@ -164,6 +165,7 @@ pub fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         }
         "update" => {
             let mut names = Vec::new();
+            let mut all = false;
             let mut jobs = 4usize;
             let mut version = None;
             let mut build = false;
@@ -172,6 +174,7 @@ pub fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                 let arg = &sub_args[j];
                 match arg.as_str() {
                     "-h" | "--help" => return Ok(ParseOutcome::Help(HELP_TEXT.to_string())),
+                    "--all" => all = true,
                     "--build" => build = true,
                     "--jobs" => {
                         let v = next_value(sub_args, &mut j, "--jobs")?;
@@ -194,13 +197,20 @@ pub fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                 }
                 j += 1;
             }
-            if names.is_empty() {
-                return Err("the following arguments are required: names".to_string());
+            if all && !names.is_empty() {
+                return Err("--all cannot be combined with explicit package names".to_string());
+            }
+            if all && version.is_some() {
+                return Err("--all cannot be combined with --version".to_string());
+            }
+            if !all && names.is_empty() {
+                return Err("the following arguments are required: names (or --all)".to_string());
             }
             Ok(ParseOutcome::Parsed(ParsedCli {
                 root,
                 command: Command::Update {
                     names,
+                    all,
                     jobs,
                     version,
                     build,

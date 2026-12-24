@@ -17,7 +17,7 @@ use package_update::model::{
 };
 use package_update::repo::{
     build_packages, flake_diff, inventory, load_metadata, package_rows, prefetch, source_status,
-    update_lock, update_sources, CommandRunner,
+    update_all_sources, update_lock, update_sources, CommandRunner,
 };
 
 const SHA256: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -862,4 +862,47 @@ fn cli_parsing_and_flake_diff_work_accurately() {
         diff,
         "  nixpkgs: 0123456789ab → aaaaabbbbbcc\n  home-manager: fedcba987654 → 111112222233"
     );
+}
+
+#[tokio::test]
+async fn update_all_sources_validates_updates_newer_and_skips_older() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let fix = RepoFixture::new();
+    let newer = release_json("2.0", None, false, false, None).to_string();
+    let older = release_json("0.9", None, false, false, None).to_string();
+    let fetcher = MockFetcher::from_texts(vec![Ok(newer), Ok(older)]);
+    let runner = MockRunner::default();
+
+    let (pkg_count, rows, changes, backup) =
+        update_all_sources(&fix.root, 2, fetcher, &runner)
+            .await
+            .unwrap();
+    assert_eq!(pkg_count, 3);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(changes.len(), 1);
+    assert!(backup.is_some());
+    assert_eq!(runner.prefetch_calls.lock().unwrap().len(), 1);
+
+    // Reject conflicting --all flags in CLI parsing.
+    assert!(parse_args(&["update".to_string(), "--all".to_string(), "one".to_string()]).is_err());
+    assert!(parse_args(&[
+        "update".to_string(),
+        "--all".to_string(),
+        "--version".to_string(),
+        "1.0".to_string(),
+    ])
+    .is_err());
+    match parse_args(&["update".to_string(), "--all".to_string()]).unwrap() {
+        ParseOutcome::Parsed(cli) => assert_eq!(
+            cli.command,
+            Command::Update {
+                names: vec![],
+                all: true,
+                jobs: 4,
+                version: None,
+                build: false,
+            }
+        ),
+        _ => panic!("expected parsed update --all"),
+    }
 }

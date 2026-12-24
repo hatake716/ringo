@@ -12,7 +12,7 @@ use package_update::http::{ReqwestFetcher, UpstreamFetcher};
 use package_update::model::UpdateError;
 use package_update::repo::{
     build_packages, flake_diff, inventory, load_metadata, package_rows, selected_packages,
-    source_status, update_sources, CommandRunner, RealCommandRunner,
+    source_status, update_all_sources, update_sources, CommandRunner, RealCommandRunner,
 };
 use package_update::ringo_sync::{
     sync_ringo_packages, GitHubUpstreamTransport, SyncRingoOptions, SyncRingoOutcome,
@@ -183,28 +183,61 @@ async fn run_command(
         }
         Command::Update {
             names,
+            all,
             jobs,
             version,
             build,
         } => {
-            let (changes, backup) =
-                update_sources(root, &names, jobs, version.as_deref(), fetcher, runner).await?;
-            if changes.is_empty() {
-                print_stdout_line("No source-lock changes")?;
+            if all {
+                let (pkg_count, rows, changes, backup) =
+                    update_all_sources(root, jobs, fetcher, runner).await?;
+                print_stdout_line(&format!(
+                    "Validated {pkg_count} packages; {} automatic source locks",
+                    rows.len()
+                ))?;
+                for (name, current, candidate, status) in &rows {
+                    print_stdout_line(&format!(
+                        "{name}: {current} -> {candidate} ({})",
+                        status.as_str()
+                    ))?;
+                }
+                if changes.is_empty() {
+                    print_stdout_line("No source-lock changes")?;
+                } else {
+                    print_stdout_line(&format!("Updated: {}", changes.join(", ")))?;
+                    if let Some(backup_path) = backup {
+                        print_stdout_line(&format!("Backup: {}", backup_path.display()))?;
+                    }
+                    if !build {
+                        print_stdout_line(
+                            "Next: build the selected packages and review the source-lock diff",
+                        )?;
+                    }
+                }
+                if build && !changes.is_empty() {
+                    let _ = io::stdout().flush();
+                    build_packages(root, &changes, &config, runner)?;
+                }
             } else {
-                print_stdout_line(&format!("Updated: {}", changes.join(", ")))?;
-                if let Some(backup_path) = backup {
-                    print_stdout_line(&format!("Backup: {}", backup_path.display()))?;
+                let (changes, backup) =
+                    update_sources(root, &names, jobs, version.as_deref(), fetcher, runner).await?;
+                if changes.is_empty() {
+                    print_stdout_line("No source-lock changes")?;
+                } else {
+                    print_stdout_line(&format!("Updated: {}", changes.join(", ")))?;
+                    if let Some(backup_path) = backup {
+                        print_stdout_line(&format!("Backup: {}", backup_path.display()))?;
+                    }
+                    if !build {
+                        print_stdout_line(
+                            "Next: build the selected packages and review the source-lock diff",
+                        )?;
+                    }
                 }
-                if !build {
-                    print_stdout_line(
-                        "Next: build the selected packages and review the source-lock diff",
-                    )?;
+                if build {
+                    let _ = io::stdout().flush();
+                    build_packages(root, &names, &config, runner)?;
                 }
-            }
-            if build {
-                let _ = io::stdout().flush();
-                build_packages(root, &names, &config, runner)?;
             }
         }
         Command::Build { names } => {

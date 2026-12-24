@@ -10,12 +10,12 @@ use std::io::Write;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tempfile::{Builder as TempFileBuilder, TempDir};
+use tempfile::Builder as TempFileBuilder;
 use url::Url;
 
 use crate::http::ReqwestFetcher;
@@ -257,25 +257,50 @@ impl RingoUpstreamTransport for GitHubUpstreamTransport {
             let rev_sha = validate_commit_sha(rev)?;
 
             if let Some(tarball_url) = github_codeload_tarball_url(&repo_url, rev_sha) {
-                let archive_tmp = TempDir::new()?;
-                let archive_path = archive_tmp.path().join("ringo.tar.gz");
-                self.fetcher
-                    .download_to_file(&tarball_url, &archive_path, MAX_ARCHIVE_BYTES)
-                    .await?;
-
                 fs::create_dir_all(dest_dir)?;
-                let output = Command::new("tar")
+                let mut tar_cmd = tokio::process::Command::new("tar");
+                tar_cmd
                     .args([
                         "--no-same-owner",
                         "--no-same-permissions",
-                        "-xzf",
+                        "--strip-components=1",
+                        "--anchored",
+                        "--wildcards",
+                        "--no-wildcards-match-slash",
+                        "--ignore-failed-read",
+                        "--exclude=.git",
+                        "--exclude=target",
+                        "--exclude=__pycache__",
+                        "-xz",
+                        "-C",
                     ])
-                    .arg(&archive_path)
-                    .arg("-C")
-                    .arg(dest_dir)
-                    .arg("--strip-components=1")
-                    .output()
+                    .arg(dest_dir);
+                for rel in MANAGED_DIRS.iter().chain(MANAGED_FILES.iter()) {
+                    tar_cmd.arg(format!("*/{rel}"));
+                }
+                tar_cmd
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped());
+
+                let mut child = tar_cmd
+                    .spawn()
                     .map_err(|e| UpdateError::new(format!("Failed to execute tar: {e}")))?;
+                let mut stdin = child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| UpdateError::new("Failed to open tar stdin pipe"))?;
+
+                let stream_res = self
+                    .fetcher
+                    .stream_to_writer(&tarball_url, &mut stdin, MAX_ARCHIVE_BYTES)
+                    .await;
+                drop(stdin);
+
+                let output = child
+                    .wait_with_output()
+                    .await
+                    .map_err(|e| UpdateError::new(format!("Failed waiting for tar: {e}")))?;
                 if !output.status.success() {
                     let stderr = String::from_utf8_lossy(&output.stderr);
                     return Err(UpdateError::with_detail(
@@ -283,6 +308,7 @@ impl RingoUpstreamTransport for GitHubUpstreamTransport {
                         stderr,
                     ));
                 }
+                stream_res?;
                 return Ok(());
             }
 
@@ -504,7 +530,17 @@ fn apply_staged_paths_atomically(
         let new_tmp = parent.join(format!(".ringo-sync-new-{base}-{pid}-{stamp}-{idx}"));
         let old_bak = parent.join(format!(".ringo-sync-old-{base}-{pid}-{stamp}-{idx}"));
 
-        if let Err(err) = copy_tree_preserving_mode(&src_dir, &new_tmp) {
+        // Prefer O(1) same-filesystem rename; fall back to copy only on EXDEV.
+        let move_res = match fs::rename(&src_dir, &new_tmp) {
+            Ok(()) => Ok(()),
+            Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
+                copy_tree_preserving_mode(&src_dir, &new_tmp)
+            }
+            Err(err) => Err(UpdateError::new(format!(
+                "Failed to stage updated {rel}: {err}"
+            ))),
+        };
+        if let Err(err) = move_res {
             let _ = fs::remove_dir_all(&new_tmp);
             rollback_swaps(swapped_dirs, swapped_files);
             return Err(err);
@@ -741,7 +777,10 @@ pub async fn sync_ringo_packages(
         })?;
     let _ = fs::remove_file(&probe);
 
-    let stage_tmp = TempDir::new()?;
+    // Stage directly inside `root` (same filesystem) so directory swaps are O(1) renames.
+    let stage_tmp = TempFileBuilder::new()
+        .prefix(".ringo-sync-stage-")
+        .tempdir_in(root)?;
     let staged_dir = stage_tmp.path().join("upstream");
     fs::create_dir_all(&staged_dir)?;
 
@@ -752,6 +791,8 @@ pub async fn sync_ringo_packages(
     validate_staged_snapshot(&staged_dir)?;
     let preserved_locks = preserve_newer_local_source_locks(root, &staged_dir)?;
     let updated_paths = apply_staged_paths_atomically(root, &staged_dir)?;
+    // Remove staging temp dir before running `git add -N` so no transient files remain.
+    drop(stage_tmp);
     let git_staged = stage_new_files_if_git_repo(root, &updated_paths)?;
 
     let new_meta = RingoUpstreamMeta {
@@ -778,6 +819,7 @@ pub async fn sync_ringo_packages(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
 
     const SHA_OLD: &str = "1111111111111111111111111111111111111111";
     const SHA_NEW: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1030,6 +1072,15 @@ mod tests {
             .unwrap();
         assert!(matches!(second, SyncRingoOutcome::AlreadyUpToDate { .. }));
         assert_eq!(transport.fetches.load(Ordering::SeqCst), 1);
+
+        // No transient `.ringo-sync-stage-*` or backup dirs should remain in root.
+        let leftover: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".ringo-sync-"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover sync temp entries: {leftover:?}");
     }
 
     #[tokio::test]

@@ -5,6 +5,7 @@
   lib,
   pkgs,
   stdenv,
+  rustPlatform,
   ...
 }:
 
@@ -16,11 +17,18 @@ let
     pkgs.libpulseaudio
   ];
 in
-pkgs.rustPlatform.buildRustPackage {
+rustPlatform.buildRustPackage {
   pname = "cliamp-daemon-rs";
   version = "2.4.0";
 
-  src = ../desktop/ringo/apps/cliamp-daemon-rs;
+  src = lib.cleanSourceWith {
+    src = ../desktop/ringo/apps/cliamp-daemon-rs;
+    filter = path: type:
+      let
+        base = builtins.baseNameOf path;
+      in
+      base != "target" && lib.cleanSourceFilter path type;
+  };
   cargoLock.lockFile = ../desktop/ringo/apps/cliamp-daemon-rs/Cargo.lock;
 
   SOLOIST_NIX_LD = nixLd;

@@ -119,6 +119,59 @@ impl ReqwestFetcher {
         file.flush()?;
         Ok(written)
     }
+
+    pub async fn stream_to_writer<W: tokio::io::AsyncWrite + Unpin>(
+        &self,
+        url: &str,
+        writer: &mut W,
+        limit: usize,
+    ) -> Result<u64, UpdateError> {
+        use tokio::io::AsyncWriteExt;
+
+        let valid = https_url(url)?;
+        let mut response = self
+            .client
+            .get(valid)
+            .header(USER_AGENT, "nixos-custom-package-update/1")
+            .timeout(Duration::from_secs(300))
+            .send()
+            .await
+            .map_err(|err| UpdateError::new(err.to_string()))?
+            .error_for_status()
+            .map_err(|err| UpdateError::new(err.to_string()))?;
+        https_url(response.url().as_str())?;
+        if let Some(content_len) = response.content_length() {
+            if content_len > limit as u64 {
+                return Err(UpdateError::new(format!(
+                    "Upstream archive exceeds {} MiB limit",
+                    limit / (1024 * 1024)
+                )));
+            }
+        }
+        let mut written: u64 = 0;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| UpdateError::new(err.to_string()))?
+        {
+            written = written.saturating_add(chunk.len() as u64);
+            if written > limit as u64 {
+                return Err(UpdateError::new(format!(
+                    "Upstream archive exceeds {} MiB limit",
+                    limit / (1024 * 1024)
+                )));
+            }
+            writer
+                .write_all(&chunk)
+                .await
+                .map_err(|err| UpdateError::new(err.to_string()))?;
+        }
+        writer
+            .flush()
+            .await
+            .map_err(|err| UpdateError::new(err.to_string()))?;
+        Ok(written)
+    }
 }
 
 impl UpstreamFetcher for ReqwestFetcher {

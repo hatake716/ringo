@@ -19,10 +19,12 @@ in
 
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
 
-  # 8 GB 既定では並列 Rust/LTO ビルドによる OOM を防ぐため直列化 (1 job / 2 cores)。
+  # 8 GB 既定では LTO 廃止により省メモリ化されたため max-jobs = 1 / cores = 4 で
+  # OOM を防ぎつつビルドを高速化する。
   nix.settings.max-jobs = maxJobsParsed;
-  nix.settings.cores = if hiMem then hiCfg.nixCores else 2;
+  nix.settings.cores = if hiMem then hiCfg.nixCores else 4;
   nix.settings.auto-optimise-store = if hiMem then hiCfg.autoOptimiseStore else false;
+  nix.settings.download-buffer-size = if hiMem then 134217728 else 33554432;
 
   systemd.services.nix-daemon.serviceConfig = lib.mkIf (!hiMem) {
     MemoryHigh = "5G";

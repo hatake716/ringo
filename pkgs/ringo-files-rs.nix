@@ -5,6 +5,7 @@
 # Quick Look、情報を見る、アーカイブ圧縮/展開、UDisks2 マウント、AirDrop 連携を提供する。
 {
   lib,
+  stdenvNoCC,
   rustPlatform,
   pkg-config,
   makeWrapper,
@@ -37,26 +38,69 @@ let
   macosDesktop = localPackages.ringo-schemas;
   glassSchemaDir = "${macosDesktop}/share/gnome-shell/extensions/desktop@ringo.local/schemas";
   appId = "org.ringo.FilesRs";
+  assetsDir = ../desktop/ringo/apps/ringo-files-rs/assets;
+
+  unwrapped = rustPlatform.buildRustPackage {
+    pname = "files-rs-unwrapped";
+    version = "0.2.0";
+
+    src = lib.cleanSourceWith {
+      src = ../desktop/ringo/apps/ringo-files-rs;
+      filter = path: type:
+        let
+          base = builtins.baseNameOf path;
+        in
+        base != "target" && lib.cleanSourceFilter path type;
+    };
+
+    cargoLock = {
+      lockFile = ../desktop/ringo/apps/ringo-files-rs/Cargo.lock;
+    };
+
+    nativeBuildInputs = [
+      pkg-config
+    ];
+
+    buildInputs = [
+      adwaita-icon-theme
+      hicolor-icon-theme
+      glib
+      gtk4
+      libadwaita
+      gdk-pixbuf
+      pango
+      cairo
+      librsvg
+      gst_all_1.gstreamer
+      gst_all_1.gst-plugins-base
+      gst_all_1.gst-plugins-good
+      gst_all_1.gst-plugins-bad
+      gst_all_1.gst-libav
+    ];
+
+    nativeCheckInputs = [
+      libarchive
+      ffmpeg
+      poppler-utils
+    ];
+
+    env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
+
+    cargoBuildFlags = [ "--workspace" ];
+    cargoTestFlags = [ "--workspace" ];
+
+    doCheck = true;
+    doInstallCheck = false;
+  };
 in
-rustPlatform.buildRustPackage {
+stdenvNoCC.mkDerivation {
   pname = "files-rs";
   version = "0.2.0";
-
-  src = lib.cleanSourceWith {
-    src = ../desktop/ringo/apps/ringo-files-rs;
-    filter = path: type:
-      let
-        base = builtins.baseNameOf path;
-      in
-      base != "target" && lib.cleanSourceFilter path type;
-  };
-
-  cargoLock = {
-    lockFile = ../desktop/ringo/apps/ringo-files-rs/Cargo.lock;
-  };
+  dontUnpack = true;
+  dontBuild = true;
+  dontWrapGApps = true;
 
   nativeBuildInputs = [
-    pkg-config
     makeWrapper
     wrapGAppsHook4
     desktop-file-utils
@@ -80,32 +124,20 @@ rustPlatform.buildRustPackage {
     gst_all_1.gst-libav
   ];
 
-  nativeCheckInputs = [
-    libarchive
-    ffmpeg
-    poppler-utils
-  ];
+  installPhase = ''
+    runHook preInstall
+    mkdir -p "$out/bin"
 
-  dontWrapGApps = true;
-
-  env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
-
-  cargoBuildFlags = [ "--workspace" ];
-  cargoTestFlags = [ "--workspace" ];
-
-  doCheck = true;
-
-  postInstall = ''
-    install -Dm644 assets/${appId}.desktop \
+    install -Dm644 ${assetsDir}/${appId}.desktop \
       "$out/share/applications/${appId}.desktop"
     desktop-file-validate "$out/share/applications/${appId}.desktop"
 
-    install -Dm644 assets/${appId}.svg \
+    install -Dm644 ${assetsDir}/${appId}.svg \
       "$out/share/icons/hicolor/scalable/apps/${appId}.svg"
 
     for sz in 16 24 32 48 64 128 256 512; do
       mkdir -p "$out/share/icons/hicolor/''${sz}x''${sz}/apps"
-      rsvg-convert -w "$sz" -h "$sz" assets/${appId}.svg \
+      rsvg-convert -w "$sz" -h "$sz" ${assetsDir}/${appId}.svg \
         -o "$out/share/icons/hicolor/''${sz}x''${sz}/apps/${appId}.png"
     done
 
@@ -127,10 +159,11 @@ SVCEOF
 Name=org.freedesktop.FileManager1
 Exec=$out/bin/files-rs --file-manager-dbus
 SVCEOF
+    runHook postInstall
   '';
 
   preFixup = ''
-    wrapProgram "$out/bin/files-rs" \
+    makeWrapper "${unwrapped}/bin/files-rs" "$out/bin/files-rs" \
       --set RINGO_DESKTOP_SCHEMA_DIR ${glassSchemaDir} \
       --set GSK_RENDERER cairo \
       --set GDK_DISABLE "gl,vulkan,dmabuf" \
@@ -403,6 +436,10 @@ FM1TEST
 
     runHook postInstallCheck
   '';
+
+  passthru = {
+    tests = unwrapped.tests;
+  };
 
   meta = {
     description = "Files(RS) file manager in Rust (GTK4 + libadwaita)";

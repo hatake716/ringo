@@ -203,6 +203,19 @@ class PackageUpdateCliTests(unittest.TestCase):
         self.assertEqual(bad_branch.returncode, 1)
         self.assertIn("Invalid upstream branch", bad_branch.stderr)
 
+    def test_update_all_flag_validation(self):
+        help_res = run_cli(self.root, "--help", env=self.env)
+        self.assertEqual(help_res.returncode, 0)
+        self.assertIn("--all", help_res.stdout)
+
+        conflict = run_cli(self.root, "update", "--all", "one", env=self.env)
+        self.assertEqual(conflict.returncode, 2)
+        self.assertIn("--all", conflict.stderr)
+
+        conflict_ver = run_cli(self.root, "update", "--all", "--version", "2.0", env=self.env)
+        self.assertEqual(conflict_ver.returncode, 2)
+        self.assertIn("--version", conflict_ver.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,7 +17,8 @@ use crate::model::{
     decode_sri, entry_str, https_url, is_valid_name, is_valid_tag_or_asset, version_key, Candidate,
     PackageEntry, SourceLock, SourceStatus, UpdateConfig, UpdateError, ADAPTERS,
 };
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub trait CommandRunner: Send + Sync {
     fn prefetch_file(&self, algorithm: &str, url: &str) -> Result<String, UpdateError>;
@@ -499,6 +500,54 @@ fn write_sources(
     Ok(Some(backup))
 }
 
+fn prefetch_many(
+    items: &[(String, Candidate, PackageEntry)],
+    jobs: usize,
+    runner: &dyn CommandRunner,
+) -> Result<Vec<(String, SourceLock)>, UpdateError> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = jobs.clamp(1, 16).min(items.len());
+    if workers <= 1 {
+        let mut out = Vec::with_capacity(items.len());
+        for (name, candidate, entry) in items {
+            out.push((name.clone(), prefetch(candidate, entry, runner)?));
+        }
+        return Ok(out);
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let slots: Mutex<Vec<Option<Result<(String, SourceLock), UpdateError>>>> =
+        Mutex::new(vec![None; items.len()]);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= items.len() {
+                    break;
+                }
+                let (name, candidate, entry) = &items[idx];
+                let res = prefetch(candidate, entry, runner).map(|lock| (name.clone(), lock));
+                if let Ok(mut guard) = slots.lock() {
+                    guard[idx] = Some(res);
+                }
+            });
+        }
+    });
+
+    let results = slots
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::with_capacity(items.len());
+    for slot in results {
+        let res = slot.ok_or_else(|| UpdateError::new("Prefetch worker did not complete"))?;
+        out.push(res?);
+    }
+    Ok(out)
+}
+
 pub async fn update_sources(
     root: &Path,
     names: &[String],
@@ -518,7 +567,7 @@ pub async fn update_sources(
         ));
     }
     let candidates = find_candidates(&selected, &config, jobs, wanted, fetcher).await?;
-    let mut changes = Vec::new();
+    let mut to_prefetch = Vec::new();
     for (name, candidate) in &candidates {
         let current = sources
             .get(name)
@@ -530,10 +579,11 @@ pub async fn update_sources(
             )));
         }
         if status != SourceStatus::Current {
-            let entry = &config.packages[name];
-            changes.push((name.clone(), prefetch(candidate, entry, runner)?));
+            let entry = config.packages[name].clone();
+            to_prefetch.push((name.clone(), candidate.clone(), entry));
         }
     }
+    let changes = prefetch_many(&to_prefetch, jobs, runner)?;
     if fs::read(root.join("pkgs/update-config.json"))? != original_config {
         return Err(UpdateError::new(
             "update-config.json changed during update; no changes were written",
@@ -545,6 +595,59 @@ pub async fn update_sources(
         write_sources(root, &original, &changes)?
     };
     Ok((changes.into_iter().map(|(name, _)| name).collect(), backup))
+}
+
+#[allow(clippy::type_complexity)]
+pub async fn update_all_sources(
+    root: &Path,
+    jobs: usize,
+    fetcher: Arc<dyn UpstreamFetcher>,
+    runner: &dyn CommandRunner,
+) -> Result<(usize, Vec<(String, String, String, SourceStatus)>, Vec<String>, Option<PathBuf>), UpdateError> {
+    let _guard = update_lock(root)?;
+    let original = fs::read(root.join("pkgs/sources.json"))?;
+    let original_config = fs::read(root.join("pkgs/update-config.json"))?;
+    let (config, sources) = load_metadata(root)?;
+    let pkg_count = inventory(root, &config)?.len();
+    let selected = selected_packages(&[], &config, &sources, false)?;
+    let candidates = find_candidates(&selected, &config, jobs, None, fetcher).await?;
+
+    let mut rows = Vec::with_capacity(candidates.len());
+    let mut to_prefetch = Vec::new();
+    for (name, candidate) in &candidates {
+        let current = sources
+            .get(name)
+            .ok_or_else(|| UpdateError::new(format!("Missing source lock for {name}")))?;
+        let status = source_status(current, candidate)?;
+        rows.push((
+            name.clone(),
+            current.version.clone(),
+            candidate.version.clone(),
+            status,
+        ));
+        if status == SourceStatus::Update {
+            let entry = config.packages[name].clone();
+            to_prefetch.push((name.clone(), candidate.clone(), entry));
+        }
+    }
+
+    let changes = prefetch_many(&to_prefetch, jobs, runner)?;
+    if fs::read(root.join("pkgs/update-config.json"))? != original_config {
+        return Err(UpdateError::new(
+            "update-config.json changed during update; no changes were written",
+        ));
+    }
+    let backup = if changes.is_empty() {
+        None
+    } else {
+        write_sources(root, &original, &changes)?
+    };
+    Ok((
+        pkg_count,
+        rows,
+        changes.into_iter().map(|(name, _)| name).collect(),
+        backup,
+    ))
 }
 
 pub fn build_packages(

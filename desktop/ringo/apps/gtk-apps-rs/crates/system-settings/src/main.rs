@@ -841,6 +841,23 @@ fn run_self_check() -> Result<(), String> {
     Ok(())
 }
 
+fn parse_panel_list(raw: &str) -> Result<Vec<&'static str>, String> {
+    let mut ids = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let panel = schema::find_panel(trimmed)
+            .ok_or_else(|| format!("unknown panel id: {trimmed}"))?;
+        ids.push(panel.id);
+    }
+    if ids.is_empty() {
+        return Err("empty panel list".to_string());
+    }
+    Ok(ids)
+}
+
 fn main() -> glib::ExitCode {
     if std::env::args().any(|a| a == "--self-check") {
         match run_self_check() {
@@ -877,13 +894,13 @@ fn main() -> glib::ExitCode {
         None,
     );
 
-    let requested_panel: Rc<RefCell<Option<&'static str>>> = Rc::new(RefCell::new(None));
+    let requested_panels: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
     let smoke_test: Rc<Cell<bool>> = Rc::new(Cell::new(false));
     let window_state: Rc<RefCell<Option<Rc<WindowState>>>> = Rc::new(RefCell::new(None));
 
     app.connect_command_line(clone!(
         #[strong]
-        requested_panel,
+        requested_panels,
         #[strong]
         smoke_test,
         move |app, cli| {
@@ -893,10 +910,10 @@ fn main() -> glib::ExitCode {
             }
             if let Some(val) = options.lookup_value("panel", Some(glib::VariantTy::STRING)) {
                 if let Some(panel_str) = val.str() {
-                    let Some(panel) = schema::find_panel(panel_str) else {
+                    let Ok(parsed) = parse_panel_list(panel_str) else {
                         return 2;
                     };
-                    *requested_panel.borrow_mut() = Some(panel.id);
+                    *requested_panels.borrow_mut() = parsed;
                 }
             }
             app.activate();
@@ -906,7 +923,7 @@ fn main() -> glib::ExitCode {
 
     app.connect_activate(clone!(
         #[strong]
-        requested_panel,
+        requested_panels,
         #[strong]
         smoke_test,
         #[strong]
@@ -918,16 +935,23 @@ fn main() -> glib::ExitCode {
                 Some(existing) => Rc::clone(existing),
                 None => {
                     let created = create_window(app);
-                    created.select_first_panel();
+                    if !smoke_test.get() {
+                        created.select_first_panel();
+                    }
                     *slot = Some(Rc::clone(&created));
                     created
                 }
             };
-            if let Some(panel_id) = requested_panel.borrow_mut().take() {
+            let panels = std::mem::take(&mut *requested_panels.borrow_mut());
+            if !panels.is_empty() {
                 state.search.set_text("");
-                if let Some(row) = state.row_for_panel(panel_id) {
-                    state.list.select_row(Some(&row));
+                for panel_id in panels {
+                    if let Some(row) = state.row_for_panel(panel_id) {
+                        state.list.select_row(Some(&row));
+                    }
                 }
+            } else if smoke_test.get() {
+                state.select_first_panel();
             }
             if smoke_test.get() {
                 let win = state.window.clone();
@@ -975,6 +999,17 @@ mod tests {
         assert_eq!(SIDEBAR_ORDER[display_pos - 1], "desktop");
         assert_eq!(SIDEBAR_ORDER[display_pos + 1], "lock-screen");
         assert!(panel_ids.contains(INITIAL_PANEL));
+    }
+
+    #[test]
+    fn parse_panel_list_handles_single_comma_aliases_and_unknown() {
+        assert_eq!(parse_panel_list("appearance").unwrap(), vec!["appearance"]);
+        assert_eq!(
+            parse_panel_list("appearance, update, menubar").unwrap(),
+            vec!["appearance", "software-update", "control-center"]
+        );
+        assert!(parse_panel_list("appearance,does-not-exist").is_err());
+        assert!(parse_panel_list(" , ").is_err());
     }
 
     #[test]

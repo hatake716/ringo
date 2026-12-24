@@ -128,72 +128,12 @@ stdenvNoCC.mkDerivation {
     xvfb-run -a dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- \
       env HOME="$TMPDIR" XDG_CACHE_HOME="$TMPDIR" GSETTINGS_BACKEND=memory \
       GSETTINGS_SCHEMA_DIR="$out/share/glib-2.0/schemas" \
-      RINGO_EXPECT_LIQUID_GLASS=1 \
       XDG_DATA_DIRS="${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}:${gtk4}/share/gsettings-schemas/${gtk4.name}:$out/share:${ringoSchemas}/share:${ringoSchemas}/share/gsettings-schemas/${ringoSchemas.name}" \
       GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none ADW_DISABLE_PORTAL=1 \
-      "$out/bin/nixos-system-settings" --self-check
-    xvfb-run -a dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- \
-      env HOME="$TMPDIR" XDG_CACHE_HOME="$TMPDIR" GSETTINGS_BACKEND=memory \
-      GSETTINGS_SCHEMA_DIR="$out/share/glib-2.0/schemas" \
-      XDG_DATA_DIRS="${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}:${gtk4}/share/gsettings-schemas/${gtk4.name}:$out/share:${ringoSchemas}/share" \
-      GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none ADW_DISABLE_PORTAL=1 \
-      "$out/bin/nixos-system-settings" --panel appearance --smoke-test
-    xvfb-run -a dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- \
-      env HOME="$TMPDIR" XDG_CACHE_HOME="$TMPDIR" GSETTINGS_BACKEND=memory \
-      GSETTINGS_SCHEMA_DIR="$out/share/glib-2.0/schemas" \
-      XDG_DATA_DIRS="${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}:${gtk4}/share/gsettings-schemas/${gtk4.name}:$out/share:${ringoSchemas}/share/gsettings-schemas/${ringoSchemas.name}" \
-      GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none ADW_DISABLE_PORTAL=1 \
-      "$out/bin/nixos-system-settings" --panel desktop --smoke-test
-    xvfb-run -a dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- \
-      env HOME="$TMPDIR" XDG_CACHE_HOME="$TMPDIR" GSETTINGS_BACKEND=memory \
-      GSETTINGS_SCHEMA_DIR="$out/share/glib-2.0/schemas" \
-      XDG_DATA_DIRS="${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}:${gtk4}/share/gsettings-schemas/${gtk4.name}:$out/share" \
-      GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none ADW_DISABLE_PORTAL=1 \
-      "$out/bin/nixos-system-settings" --panel system --smoke-test
-    xvfb-run -a dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- \
-      env HOME="$TMPDIR" XDG_CACHE_HOME="$TMPDIR" GSETTINGS_BACKEND=memory \
-      GSETTINGS_SCHEMA_DIR="$out/share/glib-2.0/schemas" \
-      XDG_DATA_DIRS="${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}:${gtk4}/share/gsettings-schemas/${gtk4.name}:$out/share" \
-      GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none ADW_DISABLE_PORTAL=1 \
-      "$out/bin/nixos-system-settings" --panel keyboard --smoke-test
-    xvfb-run -a dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- \
-      env HOME="$TMPDIR" XDG_CACHE_HOME="$TMPDIR" GSETTINGS_BACKEND=memory \
-      GSETTINGS_SCHEMA_DIR="$out/share/glib-2.0/schemas" \
-      XDG_DATA_DIRS="${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}:${gtk4}/share/gsettings-schemas/${gtk4.name}:$out/share" \
-      GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none ADW_DISABLE_PORTAL=1 \
-      "$out/bin/nixos-system-settings" --panel sound --smoke-test
-    xvfb-run -a dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- \
-      env HOME="$TMPDIR" XDG_CACHE_HOME="$TMPDIR" GSETTINGS_BACKEND=memory \
-      GSETTINGS_SCHEMA_DIR="$out/share/glib-2.0/schemas" \
-      XDG_DATA_DIRS="${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}:${gtk4}/share/gsettings-schemas/${gtk4.name}:$out/share" \
-      GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none ADW_DISABLE_PORTAL=1 \
-      "$out/bin/nixos-system-settings" --panel control-center --smoke-test
-    xvfb-run -a dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- \
-      env HOME="$TMPDIR" XDG_CACHE_HOME="$TMPDIR" GSETTINGS_BACKEND=memory \
-      GSETTINGS_SCHEMA_DIR="$out/share/glib-2.0/schemas" \
-      XDG_DATA_DIRS="${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}:${gtk4}/share/gsettings-schemas/${gtk4.name}:$out/share" \
-      GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none ADW_DISABLE_PORTAL=1 \
-      "$out/bin/nixos-system-settings" --panel online-accounts --smoke-test
-    xvfb-run -a dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- \
-      env HOME="$TMPDIR" XDG_CACHE_HOME="$TMPDIR" GSETTINGS_BACKEND=memory \
-      GSETTINGS_SCHEMA_DIR="$out/share/glib-2.0/schemas" \
-      XDG_DATA_DIRS="${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}:${gtk4}/share/gsettings-schemas/${gtk4.name}:$out/share:${ringoSchemas}/share/gsettings-schemas/${ringoSchemas.name}" \
-      GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none ADW_DISABLE_PORTAL=1 \
-      "$out/bin/nixos-system-settings" --panel power --smoke-test
-    xvfb-run -a dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- \
-      env HOME="$TMPDIR" XDG_CACHE_HOME="$TMPDIR" GSETTINGS_BACKEND=memory \
-      GSETTINGS_SCHEMA_DIR="$out/share/glib-2.0/schemas" \
-      XDG_DATA_DIRS="${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}:${gtk4}/share/gsettings-schemas/${gtk4.name}:$out/share" \
-      GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none ADW_DISABLE_PORTAL=1 \
-      "$out/bin/nixos-system-settings" --panel printers --smoke-test
-    for panel in applications bluetooth display network software-update; do
-      xvfb-run -a dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- \
-        env HOME="$TMPDIR" XDG_CACHE_HOME="$TMPDIR" GSETTINGS_BACKEND=memory \
-        GSETTINGS_SCHEMA_DIR="$out/share/glib-2.0/schemas" \
-        XDG_DATA_DIRS="${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}:${gtk4}/share/gsettings-schemas/${gtk4.name}:$out/share:${ringoSchemas}/share/gsettings-schemas/${ringoSchemas.name}" \
-        GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none ADW_DISABLE_PORTAL=1 \
-        "$out/bin/nixos-system-settings" --panel "$panel" --smoke-test
-    done
+      sh -eu -c '
+        RINGO_EXPECT_LIQUID_GLASS=1 "$1" --self-check
+        "$1" --panel appearance,desktop,system,keyboard,sound,control-center,online-accounts,power,printers,applications,bluetooth,display,network,software-update --smoke-test
+      ' _ "$out/bin/nixos-system-settings"
     runHook postInstallCheck
   '';
 

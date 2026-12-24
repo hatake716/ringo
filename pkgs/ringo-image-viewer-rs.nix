@@ -92,9 +92,7 @@ pkgs.stdenvNoCC.mkDerivation {
     mkdir -p "$HOME"
     "$out/bin/ringo-image-viewer" --version
     xvfb-run -a env GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none ADW_DISABLE_PORTAL=1 \
-      "$out/bin/ringo-image-viewer" --self-check
-    xvfb-run -a env GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none ADW_DISABLE_PORTAL=1 \
-      "$out/bin/ringo-image-viewer" --smoke-test
+      sh -eu -c '"$1" --self-check; "$1" --smoke-test' _ "$out/bin/ringo-image-viewer"
     runHook postInstallCheck
   '';
 

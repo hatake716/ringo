@@ -20,4 +20,7 @@ gtk = { package = "gtk4", version = "0.9", features = ["v4_10"] }
 adw = { package = "libadwaita", version = "0.7", features = ["v1_3"] }
 
 [profile.release]
-lto = "thin"
+opt-level = 2
+lto = false
+codegen-units = 16
+strip = "symbols"

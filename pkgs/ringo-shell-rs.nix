@@ -1,11 +1,13 @@
 # Pure-Rust Smithay 0.7 Wayland compositor + GTK4 layer-shell desktop chrome for Ringo.
 {
   lib,
+  stdenvNoCC,
   rustPlatform,
   pkg-config,
   gettext,
   wrapGAppsHook4,
   makeWrapper,
+  patchelf,
   wayland,
   wayland-protocols,
   libinput,
@@ -55,42 +57,95 @@ let
     systemd
     udev
   ];
+
+  unwrapped = rustPlatform.buildRustPackage {
+    pname = "ringo-shell-rs-unwrapped";
+    version = "0.1.0";
+
+    src = lib.fileset.toSource {
+      root = ../desktop/ringo;
+      fileset = lib.fileset.difference
+        (lib.fileset.unions [
+          ../desktop/ringo/shell/ringo-shell-rs
+          ../desktop/ringo/shell/ringo-common
+          ../desktop/ringo/extensions/ringo-dock-rs/Cargo.toml
+          ../desktop/ringo/extensions/ringo-dock-rs/crates/dock-core
+          ../desktop/ringo/extensions/ringo-liquid-glass-rs/Cargo.toml
+          ../desktop/ringo/extensions/ringo-liquid-glass-rs/crates/lg-core
+          ../desktop/ringo/extensions/ringo-menu-bar-rs/Cargo.toml
+          ../desktop/ringo/extensions/ringo-menu-bar-rs/crates/menubar-core
+          ../desktop/ringo/extensions/ringo-global-menu-rs/Cargo.toml
+          ../desktop/ringo/extensions/ringo-global-menu-rs/crates/global-menu-core
+          ../desktop/ringo/extensions/ringo-notch-rs/Cargo.toml
+          ../desktop/ringo/extensions/ringo-notch-rs/crates/notchnux-core
+          ../desktop/ringo/extensions/ringo-notch-rs/crates/notchnux-prefs
+        ])
+        (lib.fileset.unions [
+          (lib.fileset.maybeMissing ../desktop/ringo/shell/ringo-shell-rs/target)
+          (lib.fileset.maybeMissing ../desktop/ringo/shell/ringo-common/target)
+        ]);
+    };
+    sourceRoot = "source/shell/ringo-shell-rs";
+
+    cargoLock = {
+      lockFile = ../desktop/ringo/shell/ringo-shell-rs/Cargo.lock;
+    };
+
+    nativeBuildInputs = [
+      pkg-config
+    ];
+
+    buildInputs = [
+      wayland
+      wayland-protocols
+      libinput
+      libxkbcommon
+      seatd
+      systemd
+      libgbm
+      libdrm
+      mesa
+      libGL
+      linux-pam
+      udev
+      glib
+      pango
+      cairo
+      graphene
+      gdk-pixbuf
+      librsvg
+      gtk4
+      libadwaita
+      gtk4-layer-shell
+      libsoup_3
+      fontconfig
+      freetype
+      dbus
+    ];
+
+    env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
+
+    # Integration test runs against the built binary in installCheckPhase.
+    cargoTestFlags = [ "--lib" "--bins" ];
+
+    postFixup = ''
+      oldRpath=$(patchelf --print-rpath "$out/bin/ringo-shell")
+      patchelf --set-rpath "/run/opengl-driver/lib:${lib.makeLibraryPath runtimeLibs}''${oldRpath:+:$oldRpath}" \
+        "$out/bin/ringo-shell"
+    '';
+
+    doCheck = true;
+    doInstallCheck = false;
+  };
 in
-rustPlatform.buildRustPackage {
+stdenvNoCC.mkDerivation {
   pname = "ringo-shell-rs";
   version = "0.1.0";
-
-  src = lib.fileset.toSource {
-    root = ../desktop/ringo;
-    fileset = lib.fileset.difference
-      (lib.fileset.unions [
-        ../desktop/ringo/shell/ringo-shell-rs
-        ../desktop/ringo/shell/ringo-common
-        ../desktop/ringo/extensions/ringo-dock-rs/Cargo.toml
-        ../desktop/ringo/extensions/ringo-dock-rs/crates/dock-core
-        ../desktop/ringo/extensions/ringo-liquid-glass-rs/Cargo.toml
-        ../desktop/ringo/extensions/ringo-liquid-glass-rs/crates/lg-core
-        ../desktop/ringo/extensions/ringo-menu-bar-rs/Cargo.toml
-        ../desktop/ringo/extensions/ringo-menu-bar-rs/crates/menubar-core
-        ../desktop/ringo/extensions/ringo-global-menu-rs/Cargo.toml
-        ../desktop/ringo/extensions/ringo-global-menu-rs/crates/global-menu-core
-        ../desktop/ringo/extensions/ringo-notch-rs/Cargo.toml
-        ../desktop/ringo/extensions/ringo-notch-rs/crates/notchnux-core
-        ../desktop/ringo/extensions/ringo-notch-rs/crates/notchnux-prefs
-      ])
-      (lib.fileset.unions [
-        (lib.fileset.maybeMissing ../desktop/ringo/shell/ringo-shell-rs/target)
-        (lib.fileset.maybeMissing ../desktop/ringo/shell/ringo-common/target)
-      ]);
-  };
-  sourceRoot = "source/shell/ringo-shell-rs";
-
-  cargoLock = {
-    lockFile = ../desktop/ringo/shell/ringo-shell-rs/Cargo.lock;
-  };
+  dontUnpack = true;
+  dontBuild = true;
+  dontWrapGApps = true;
 
   nativeBuildInputs = [
-    pkg-config
     gettext
     wrapGAppsHook4
     makeWrapper
@@ -124,15 +179,9 @@ rustPlatform.buildRustPackage {
     dbus
   ];
 
-  env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
-
-  dontWrapGApps = true;
-
-  # Integration test runs against the built binary in installCheckPhase.
-  cargoTestFlags = [ "--lib" "--bins" ];
-
-  postInstall = ''
-    mkdir -p "$out/lib/systemd/user" "$out/share/locale/ja/LC_MESSAGES" "$out/share/applications" "$out/share/wayland-sessions"
+  installPhase = ''
+    runHook preInstall
+    mkdir -p "$out/bin" "$out/lib/systemd/user" "$out/share/locale/ja/LC_MESSAGES" "$out/share/applications" "$out/share/wayland-sessions"
     msgfmt --check -o "$out/share/locale/ja/LC_MESSAGES/notchnux.mo" \
       ${../desktop/ringo/ui/ja/notch.po}
 
@@ -278,33 +327,29 @@ rustPlatform.buildRustPackage {
     Interfaces=org.freedesktop.impl.portal.Background;
     UseIn=ringo;gnome
     PORTALEOF
+    runHook postInstall
   '';
 
   preFixup = ''
-    wrapGApp "$out/bin/ringo-shell-ui" \
+    makeWrapper "${unwrapped}/bin/ringo-shell-ui" "$out/bin/ringo-shell-ui" \
       --set-default DISABLE_LSFGVK 1 \
       --set-default DISABLE_LSFGVK_DUAL_GPU 1 \
       --set-default MALLOC_ARENA_MAX 2 \
       --set-default RINGO_NOTCH_LOCALE_DIR "$out/share/locale" \
-      --suffix PATH : "${lib.makeBinPath [ glib wireplumber dconf systemd dbus curl zip unzip gnutar ]}"
-    wrapProgram "$out/bin/ringo-shell" \
+      --suffix PATH : "${lib.makeBinPath [ glib wireplumber dconf systemd dbus curl zip unzip gnutar ]}" \
+      "''${gappsWrapperArgs[@]}"
+    makeWrapper "${unwrapped}/bin/ringo-shell" "$out/bin/ringo-shell" \
       --set-default MALLOC_ARENA_MAX 2 \
       --set-default XWAYLAND_BIN "${lib.getExe xwayland}" \
       --set-default RINGO_SHELL_UI_BIN "$out/bin/ringo-shell-ui" \
       --prefix PATH : "${lib.makeBinPath [ systemd dbus wireplumber xwayland polkit dconf ]}"
   '';
 
-  postFixup = ''
-    oldRpath=$(patchelf --print-rpath "$out/bin/.ringo-shell-wrapped")
-    patchelf --set-rpath "/run/opengl-driver/lib:${lib.makeLibraryPath runtimeLibs}''${oldRpath:+:$oldRpath}" \
-      "$out/bin/.ringo-shell-wrapped"
-  '';
-
-  doCheck = true;
   doInstallCheck = true;
+  nativeInstallCheckInputs = [ patchelf ];
   installCheckPhase = ''
     runHook preInstallCheck
-    rpath=$(patchelf --print-rpath "$out/bin/.ringo-shell-wrapped")
+    rpath=$(patchelf --print-rpath "${unwrapped}/bin/ringo-shell")
     echo "$rpath" | grep -q '/run/opengl-driver/lib'
     test -e "${lib.getLib libGL}/lib/libEGL.so.1"
     test -e "${lib.getLib libGL}/lib/libGLESv2.so.2"
@@ -330,7 +375,10 @@ rustPlatform.buildRustPackage {
     runHook postInstallCheck
   '';
 
-  passthru.providedSessions = [ "ringo" ];
+  passthru = {
+    providedSessions = [ "ringo" ];
+    tests = unwrapped.tests;
+  };
 
   meta = {
     description = "Pure-Rust Smithay Wayland compositor and GTK4 layer-shell desktop shell for Ringo";

@@ -676,10 +676,13 @@ impl ProgressTracker {
     fn estimate_package_update(&self, line: &str) -> Option<f64> {
         let lower = line.to_ascii_lowercase();
         if lower.starts_with("validated ") {
-            return Some(0.95);
+            return Some(0.25);
         }
         if lower.starts_with("updated:") || lower.starts_with("no source-lock changes") {
             return Some(0.95);
+        }
+        if lower.ends_with("(current)") || lower.ends_with("(older)") || lower.ends_with("(update)") {
+            return Some((self.phase_sub + 0.25).clamp(0.45, 0.70));
         }
         if lower.contains("prefetch") || lower.contains("downloading") {
             return Some((self.phase_sub + 0.15).min(0.85));
@@ -835,6 +838,16 @@ fn parse_nix_bracket_ratio(line: &str) -> Option<f64> {
     } else {
         None
     }
+}
+
+/// Extract the last `/nix/store/...` output path printed by `nix build --print-out-paths`.
+fn extract_built_store_path(output: &str) -> Option<String> {
+    output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.starts_with("/nix/store/") && !line.contains(char::is_whitespace))
+        .map(str::to_string)
 }
 
 /// Parse `package-update check` stdout lines (`<name>: <cur> -> <cand> (<status>)`)
@@ -1062,7 +1075,7 @@ where
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 25) };
             if rc < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
@@ -1130,7 +1143,7 @@ where
                         let _ = child.kill();
                     }
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(15));
             }
             Err(e) => {
                 child_exited.store(true, Ordering::Release);
@@ -1217,6 +1230,7 @@ struct JobContext {
     active_pid: Arc<Mutex<Option<i32>>>,
     tx: mpsc::Sender<WorkerEvent>,
     tracker: Arc<Mutex<ProgressTracker>>,
+    resolved_pkg_upd: Mutex<Option<(String, bool, bool)>>,
 }
 
 impl JobContext {
@@ -1445,7 +1459,7 @@ impl JobContext {
             "flake.lock の変更差分を確認中…",
         );
         if let Some(ref bp) = backup {
-            if let Some(pkg_upd) = self.resolve_package_update_bin(false)? {
+            if let Some((pkg_upd, _)) = self.resolve_package_update_bin(false)? {
                 let _ = self.run_cmd(
                     &pkg_upd,
                     &[
@@ -1464,28 +1478,53 @@ impl JobContext {
         Ok(backup)
     }
 
-    fn resolve_package_update_bin(&self, require_sync_ringo: bool) -> Result<Option<String>, String> {
-        let supports_sync = |bin: &str| -> bool {
-            let Ok(out) = Command::new(bin)
+    /// Resolve `package-update`, caching `(path, supports_sync_ringo, supports_update_all)`
+    /// so `--help` is spawned at most once per update job.
+    fn resolve_package_update_bin(
+        &self,
+        require_sync_ringo: bool,
+    ) -> Result<Option<(String, bool)>, String> {
+        if let Ok(guard) = self.resolved_pkg_upd.lock() {
+            if let Some((ref bin, has_sync, has_all)) = *guard {
+                if !require_sync_ringo || has_sync {
+                    return Ok(Some((bin.clone(), has_all)));
+                }
+            }
+        }
+
+        let probe = |bin: &str| -> Option<(bool, bool)> {
+            let out = Command::new(bin)
                 .arg("--help")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .output()
-            else {
-                return false;
-            };
+                .ok()?;
             if !out.status.success() {
-                return false;
+                return None;
             }
-            !require_sync_ringo || String::from_utf8_lossy(&out.stdout).contains("sync-ringo")
+            let text = String::from_utf8_lossy(&out.stdout);
+            Some((text.contains("sync-ringo"), text.contains("--all")))
         };
 
-        if Path::new(PACKAGE_UPDATE_BIN).is_file() && supports_sync(PACKAGE_UPDATE_BIN) {
-            return Ok(Some(PACKAGE_UPDATE_BIN.to_string()));
+        let mut cache_and_return = |bin: String, has_sync: bool, has_all: bool| {
+            if let Ok(mut guard) = self.resolved_pkg_upd.lock() {
+                *guard = Some((bin.clone(), has_sync, has_all));
+            }
+            Ok(Some((bin, has_all)))
+        };
+
+        if Path::new(PACKAGE_UPDATE_BIN).is_file() {
+            if let Some((has_sync, has_all)) = probe(PACKAGE_UPDATE_BIN) {
+                if !require_sync_ringo || has_sync {
+                    return cache_and_return(PACKAGE_UPDATE_BIN.to_string(), has_sync, has_all);
+                }
+            }
         }
-        if supports_sync("package-update") {
-            return Ok(Some("package-update".to_string()));
+        if let Some((has_sync, has_all)) = probe("package-update") {
+            if !require_sync_ringo || has_sync {
+                return cache_and_return("package-update".to_string(), has_sync, has_all);
+            }
         }
         // Fallback: build .#package-update-rs from the checkout (matches update.sh)
         let nix = resolve_executable(NIX_BIN, "nix");
@@ -1504,13 +1543,12 @@ impl JobContext {
         if out.exit_code != 0 {
             return Err("package-update-rs のビルドに失敗しました".to_string());
         }
-        let built_dir = out
-            .plain_output
-            .lines()
-            .rev()
-            .find(|l| l.trim().starts_with("/nix/store/"))
-            .map(str::trim);
-        Ok(built_dir.map(|p| format!("{p}/bin/package-update")))
+        let Some(built_dir) = extract_built_store_path(&out.plain_output) else {
+            return Ok(None);
+        };
+        let bin_path = format!("{built_dir}/bin/package-update");
+        let (has_sync, has_all) = probe(&bin_path).unwrap_or((true, false));
+        cache_and_return(bin_path, has_sync, has_all)
     }
 
     fn step_ringo_sync(&self, range: (f64, f64)) -> Result<(), String> {
@@ -1524,7 +1562,7 @@ impl JobContext {
             "\n\x1b[1;34m==> GitHub (hatake716/ringo) から Ringo 独自パッケージを同期\x1b[0m",
         );
 
-        let pkg_upd = self
+        let (pkg_upd, _) = self
             .resolve_package_update_bin(true)?
             .ok_or_else(|| "package-update コマンドが見つかりませんでした".to_string())?;
         let root_str = self.nixos_dir.to_string_lossy().into_owned();
@@ -1552,17 +1590,47 @@ impl JobContext {
 
         self.begin_phase(
             range.0,
-            p1,
+            range.1,
             PhaseKind::PackageUpdate,
-            "Ringo独自パッケージの整合性を検証中…",
+            "Ringo独自パッケージの整合性検証・更新確認中…",
         );
         self.emit_line("\n\x1b[1;34m==> Ringo独自パッケージ（sources.json）を検証・更新\x1b[0m");
 
-        let pkg_upd = self
+        let (pkg_upd, supports_update_all) = self
             .resolve_package_update_bin(false)?
             .ok_or_else(|| "package-update コマンドが見つかりませんでした".to_string())?;
         let root_str = self.nixos_dir.to_string_lossy().into_owned();
 
+        if supports_update_all {
+            let needs_root = !is_dir_writable(&self.nixos_dir.join("pkgs"));
+            let all_res = self.run_cmd(
+                &pkg_upd,
+                &[
+                    "--root".into(),
+                    root_str,
+                    "update".into(),
+                    "--all".into(),
+                ],
+                Some(&self.nixos_dir),
+                needs_root,
+            )?;
+            if all_res.exit_code != 0 {
+                return Err(format!(
+                    "独自パッケージの検証・更新に失敗しました（終了コード: {}）",
+                    all_res.exit_code
+                ));
+            }
+            self.finish_phase("Ringo独自パッケージの更新確認完了");
+            return Ok(());
+        }
+
+        // Legacy fallback when the active package-update binary predates `update --all`.
+        self.begin_phase(
+            range.0,
+            p1,
+            PhaseKind::PackageUpdate,
+            "Ringo独自パッケージの整合性を検証中…",
+        );
         let val_res = self.run_cmd(
             &pkg_upd,
             &["--root".into(), root_str.clone(), "validate".into()],
@@ -1628,28 +1696,78 @@ impl JobContext {
 
     fn step_rebuild_switch(&self, range: (f64, f64)) -> Result<(), String> {
         let flake_ref = format!("{}{}", self.nixos_dir.display(), self.flake_target);
+        let flake_attr = self.flake_target.trim_start_matches('#');
+        let build_target = format!(
+            "{}#nixosConfigurations.{flake_attr}.config.system.build.toplevel",
+            self.nixos_dir.display()
+        );
+        let mid = range.0 + (range.1 - range.0) * 0.85;
+
         self.begin_phase(
             range.0,
-            range.1,
+            mid,
             PhaseKind::NixosRebuild,
-            format!("nixos-rebuild switch ({}) を実行中…", self.flake_target),
+            format!("システム構成 ({}) をビルド中…", self.flake_target),
         );
         self.emit_line(format!(
-            "\n\x1b[1;34m==> nixos-rebuild switch ({flake_ref}) を実行\x1b[0m"
+            "\n\x1b[1;34m==> システム構成をビルド ({flake_ref})\x1b[0m"
+        ));
+
+        let nix = resolve_executable(NIX_BIN, "nix");
+        let build_res = self.run_cmd(
+            &nix,
+            &[
+                "build".into(),
+                "--no-link".into(),
+                "--print-out-paths".into(),
+                "--no-update-lock-file".into(),
+                build_target,
+            ],
+            Some(&self.nixos_dir),
+            false,
+        )?;
+        if build_res.exit_code != 0 {
+            return Err(format!(
+                "nix build に失敗しました（終了コード: {}）",
+                build_res.exit_code
+            ));
+        }
+
+        let built_path = extract_built_store_path(&build_res.plain_output);
+        if let Some(ref store_path) = built_path {
+            let current_sys = std::fs::canonicalize("/run/current-system").ok();
+            let built_canon = std::fs::canonicalize(store_path).ok();
+            if current_sys.is_some() && current_sys == built_canon {
+                self.emit_line(
+                    "\x1b[32m  現在の稼働システムと完全に一致しているため、切替 (switch) をスキップしました（既に最新です）。\x1b[0m",
+                );
+                self.finish_phase("システムは既に最新です");
+                return Ok(());
+            }
+        }
+
+        self.begin_phase(
+            mid,
+            range.1,
+            PhaseKind::NixosRebuild,
+            format!("nixos-rebuild switch ({}) を適用中…", self.flake_target),
+        );
+        self.emit_line(format!(
+            "\n\x1b[1;34m==> nixos-rebuild switch ({flake_ref}) を適用\x1b[0m"
         ));
 
         let rebuild = resolve_executable(NIXOS_REBUILD_BIN, "nixos-rebuild");
-        let res = self.run_cmd(
-            &rebuild,
-            &[
+        let switch_args = if let Some(store_path) = built_path {
+            vec!["switch".into(), "--store-path".into(), store_path]
+        } else {
+            vec![
                 "switch".into(),
                 "--flake".into(),
                 flake_ref,
                 "--no-update-lock-file".into(),
-            ],
-            Some(&self.nixos_dir),
-            true,
-        )?;
+            ]
+        };
+        let res = self.run_cmd(&rebuild, &switch_args, Some(&self.nixos_dir), true)?;
         if res.exit_code != 0 {
             return Err(format!(
                 "nixos-rebuild switch に失敗しました（終了コード: {}）",
@@ -2034,6 +2152,7 @@ impl UpdateUiState {
             active_pid,
             tx,
             tracker: Arc::new(Mutex::new(ProgressTracker::new())),
+            resolved_pkg_upd: Mutex::new(None),
         };
 
         std::thread::spawn(move || {
@@ -2043,28 +2162,44 @@ impl UpdateUiState {
         let ui = Rc::clone(self);
         glib::timeout_add_local(Duration::from_millis(45), move || {
             let mut finished = false;
+            let mut pending_bytes: Vec<u8> = Vec::new();
+            let mut pending_frac: Option<f64> = None;
+
+            let flush_output = |ui: &UpdateUiState, bytes: &mut Vec<u8>, frac: &mut Option<f64>| {
+                if !bytes.is_empty() {
+                    ui.console.append_bytes(bytes);
+                    bytes.clear();
+                }
+                if let Some(f) = frac.take() {
+                    let clamped = f.clamp(0.0, 1.0);
+                    if clamped > ui.progress_bar.fraction() {
+                        ui.progress_bar.set_fraction(clamped);
+                        ui.percent_label
+                            .set_label(&format!("{}%", (clamped * 100.0).round() as u32));
+                    }
+                }
+            };
+
             while let Ok(ev) = rx.try_recv() {
                 match ev {
+                    WorkerEvent::Output { bytes, fraction } => {
+                        pending_bytes.extend_from_slice(&bytes);
+                        pending_frac = Some(pending_frac.map_or(fraction, |prev| prev.max(fraction)));
+                    }
                     WorkerEvent::Phase { label, fraction } => {
+                        flush_output(&ui, &mut pending_bytes, &mut pending_frac);
                         ui.phase_label.set_label(&label);
                         let clamped = fraction.clamp(0.0, 1.0);
                         ui.progress_bar.set_fraction(clamped);
                         ui.percent_label
                             .set_label(&format!("{}%", (clamped * 100.0).round() as u32));
                     }
-                    WorkerEvent::Output { bytes, fraction } => {
-                        ui.console.append_bytes(&bytes);
-                        let clamped = fraction.clamp(0.0, 1.0);
-                        if clamped > ui.progress_bar.fraction() {
-                            ui.progress_bar.set_fraction(clamped);
-                            ui.percent_label
-                                .set_label(&format!("{}%", (clamped * 100.0).round() as u32));
-                        }
-                    }
                     WorkerEvent::Line { text } => {
+                        flush_output(&ui, &mut pending_bytes, &mut pending_frac);
                         ui.console.append_line(&text);
                     }
                     WorkerEvent::Finished { ok, summary } => {
+                        flush_output(&ui, &mut pending_bytes, &mut pending_frac);
                         finished = true;
                         ui.running.set(false);
                         *ui.active_job.borrow_mut() = None;
@@ -2090,6 +2225,7 @@ impl UpdateUiState {
                     }
                 }
             }
+            flush_output(&ui, &mut pending_bytes, &mut pending_frac);
             if finished {
                 glib::ControlFlow::Break
             } else {
@@ -2686,5 +2822,22 @@ bar-app: 0.5.0 -> 0.6.0 (update)
         let s0 = tr.begin_phase(0.0, 0.2, PhaseKind::RingoSync);
         let s1 = tr.feed_line("Ringo 独自パッケージ同期完了 (https://github.com/hatake716/ringo @ main): initial → aa92c5f505a8");
         assert!(s1 > s0 && s1 <= 0.2);
+    }
+
+    #[test]
+    fn extract_built_store_path_and_update_all_progress() {
+        let out = "warning: Git tree '/etc/nixos' is dirty\n/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-ringo-27.05\n/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-extra with space\n";
+        assert_eq!(
+            extract_built_store_path(out).as_deref(),
+            Some("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-ringo-27.05")
+        );
+        assert_eq!(extract_built_store_path("no store path here\n"), None);
+
+        let mut tr = ProgressTracker::new();
+        tr.begin_phase(0.0, 1.0, PhaseKind::PackageUpdate);
+        let p_val = tr.feed_line("Validated 49 packages; 1 automatic source locks");
+        let p_row = tr.feed_line("claude-desktop: 19.56994.1 -> 19.56994.1 (current)");
+        let p_done = tr.feed_line("No source-lock changes");
+        assert!(p_val < p_row && p_row < p_done && p_done <= 0.96);
     }
 }
