@@ -477,30 +477,6 @@ fn format_progress_line(line: &str) -> String {
     }
 }
 
-pub fn build_install_args(app_id: &str, remote: &str, scope: InstallScope) -> Vec<String> {
-    let mut args = vec![
-        "install".to_string(),
-        scope.flag().to_string(),
-        "-y".to_string(),
-        "--noninteractive".to_string(),
-    ];
-    if !remote.is_empty() {
-        args.push(remote.to_string());
-    }
-    args.push(app_id.to_string());
-    args
-}
-
-pub fn build_install_file_args(file_or_uri: &str, scope: InstallScope) -> Vec<String> {
-    vec![
-        "install".to_string(),
-        scope.flag().to_string(),
-        "-y".to_string(),
-        "--noninteractive".to_string(),
-        file_or_uri.to_string(),
-    ]
-}
-
 pub fn build_update_args(app_id: &str, scope: InstallScope) -> Vec<String> {
     vec![
         "update".to_string(),
@@ -520,34 +496,12 @@ pub fn build_update_all_args(scope: InstallScope) -> Vec<String> {
     ]
 }
 
-pub fn build_uninstall_args(app_id: &str, scope: InstallScope) -> Vec<String> {
-    vec![
-        "uninstall".to_string(),
-        scope.flag().to_string(),
-        "-y".to_string(),
-        "--noninteractive".to_string(),
-        app_id.to_string(),
-    ]
-}
-
 pub fn build_refresh_appstream_args(scope: InstallScope) -> Vec<String> {
     vec![
         "update".to_string(),
         scope.flag().to_string(),
         "--appstream".to_string(),
     ]
-}
-
-pub fn add_remote(name: &str, url: &str, scope: InstallScope) -> Result<(), String> {
-    let out = Command::new("flatpak")
-        .args(["remote-add", scope.flag(), "--if-not-exists", name, url])
-        .output()
-        .map_err(|e| format!("リモート追加エラー: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
 }
 
 pub fn set_remote_enabled(name: &str, scope: InstallScope, enabled: bool) -> Result<(), String> {
@@ -563,16 +517,29 @@ pub fn set_remote_enabled(name: &str, scope: InstallScope, enabled: bool) -> Res
     }
 }
 
-pub fn remove_remote(name: &str, scope: InstallScope) -> Result<(), String> {
-    let out = Command::new("flatpak")
-        .args(["remote-delete", scope.flag(), "--force", name])
+pub fn is_app_installed_in_scope(app_id: &str, scope: InstallScope) -> bool {
+    Command::new("flatpak")
+        .args(["info", scope.flag(), app_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub fn has_remote_in_scope(name: &str, scope: InstallScope) -> bool {
+    let Ok(out) = Command::new("flatpak")
+        .args(["remotes", scope.flag(), "--columns=name"])
         .output()
-        .map_err(|e| format!("リモート削除エラー: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
     }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|line| line.trim() == name)
 }
 
 #[derive(Clone, Debug)]
@@ -580,21 +547,31 @@ pub struct FlatpakRefInfo {
     pub app_id: String,
     pub title: String,
     pub url: String,
+    pub suggest_remote_name: Option<String>,
+    pub runtime_repo: Option<String>,
 }
 
-/// Parse a `.flatpakref` file for direct installation preview.
-pub fn parse_flatpakref(path: &Path) -> Option<FlatpakRefInfo> {
-    let raw = fs::read_to_string(path).ok()?;
+/// Parse a `.flatpakref` text body for declarative installation preview.
+pub fn parse_flatpakref_text(raw: &str) -> Option<FlatpakRefInfo> {
     let mut name = String::new();
     let mut title = String::new();
     let mut url = String::new();
+    let mut suggest_remote_name: Option<String> = None;
+    let mut runtime_repo: Option<String> = None;
     for line in raw.lines() {
         let line = line.trim();
         if let Some((k, v)) = line.split_once('=') {
+            let val = v.trim();
             match k.trim() {
-                "Name" => name = v.trim().to_string(),
-                "Title" => title = v.trim().to_string(),
-                "Url" => url = v.trim().to_string(),
+                "Name" => name = val.to_string(),
+                "Title" => title = val.to_string(),
+                "Url" => url = val.to_string(),
+                "SuggestRemoteName" if !val.is_empty() => {
+                    suggest_remote_name = Some(val.to_string());
+                }
+                "RuntimeRepo" if !val.is_empty() => {
+                    runtime_repo = Some(val.to_string());
+                }
                 _ => {}
             }
         }
@@ -609,15 +586,40 @@ pub fn parse_flatpakref(path: &Path) -> Option<FlatpakRefInfo> {
         app_id: name,
         title,
         url,
+        suggest_remote_name,
+        runtime_repo,
     })
 }
 
-/// Parse `/etc/nixos/modules/flatpak.nix` (if readable) to highlight declaratively managed Flatpak IDs.
+/// Parse a local `.flatpakref` file for direct installation preview.
+pub fn parse_flatpakref(path: &Path) -> Option<FlatpakRefInfo> {
+    let raw = fs::read_to_string(path).ok()?;
+    parse_flatpakref_text(&raw)
+}
+
+/// Fetch and parse a `flatpak+https://` or `https://` `.flatpakref` URI.
+pub fn fetch_flatpakref_url(uri: &str) -> Option<FlatpakRefInfo> {
+    let url = uri
+        .strip_prefix("flatpak+")
+        .unwrap_or(uri);
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return None;
+    }
+    let out = Command::new("curl")
+        .args(["-fsSL", "--max-time", "15", url])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_flatpakref_text(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Load declaratively managed Flatpak IDs from `/etc/ringo/flatpak-declared.json`
+/// and `/etc/nixos/flatpak-apps.json` (falling back to parsing `modules/flatpak.nix`).
+#[allow(dead_code)]
 pub fn detect_nixos_declared_apps() -> HashSet<String> {
-    let Ok(text) = fs::read_to_string("/etc/nixos/modules/flatpak.nix") else {
-        return HashSet::new();
-    };
-    parse_nixos_flatpak_ids(&text)
+    crate::declarative::load_declared_state(&crate::declarative::nixos_dir()).declared_ids
 }
 
 pub fn parse_nixos_flatpak_ids(text: &str) -> HashSet<String> {

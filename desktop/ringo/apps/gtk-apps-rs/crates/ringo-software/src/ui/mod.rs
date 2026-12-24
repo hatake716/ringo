@@ -16,6 +16,7 @@ use std::time::Duration;
 use adw::prelude::*;
 
 use crate::appstream;
+use crate::declarative::{self, DeclarativeOp, SecretPassword};
 use crate::flatpak;
 use crate::flathub;
 use crate::model::{
@@ -664,32 +665,123 @@ impl StoreController {
     }
 
     fn prompt_install_local_file(self: &Rc<Self>, path_str: &str) {
+        if path_str.ends_with(".flatpak") {
+            let dlg = adw::AlertDialog::new(
+                Some("ローカルバンドルの宣言的導入について"),
+                Some(&format!(
+                    "「{path_str}」は単体 `.flatpak` バンドルファイルです。\n\nRingo ソフトウェアは NixOS の宣言的管理（/etc/nixos/flatpak-apps.json）でアプリを導入するため、Flathub / リポジトリ経由または `.flatpakref` をご利用ください。\nバンドルを固定導入する場合は `/etc/nixos/modules/flatpak.nix` の `bundle` 宣言に追加してください。"
+                )),
+            );
+            dlg.add_response("ok", "閉じる");
+            dlg.set_default_response(Some("ok"));
+            dlg.present(Some(&self.window));
+            return;
+        }
+
+        if path_str.starts_with("flatpak+https://")
+            || path_str.starts_with("https://")
+            || path_str.starts_with("http://")
+        {
+            self.show_toast("flatpakref 情報を取得中…");
+            let uri = path_str.to_string();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(flatpak::fetch_flatpakref_url(&uri));
+            });
+            let ctrl_c = Rc::clone(self);
+            let uri_fallback = path_str.to_string();
+            glib::timeout_add_local(Duration::from_millis(60), move || match rx.try_recv() {
+                Ok(Some(info)) => {
+                    ctrl_c.present_flatpakref_confirm(info);
+                    glib::ControlFlow::Break
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    app_common::show_error_dialog(
+                        Some(&ctrl_c.window),
+                        "flatpakref を読み込めませんでした",
+                        &format!("URL からアプリ情報を取得できませんでした:\n{uri_fallback}"),
+                    );
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            });
+            return;
+        }
+
         let p = Path::new(path_str);
-        let (title, body) = if let Some(info) = flatpak::parse_flatpakref(p) {
-            (
-                format!("「{}」をインストールしますか？", info.title),
-                format!("アプリ ID: {}\nリポジトリ: {}", info.app_id, info.url),
-            )
+        if let Some(info) = flatpak::parse_flatpakref(p) {
+            self.present_flatpakref_confirm(info);
         } else {
-            (
-                "Flatpak パッケージをインストールしますか？".to_string(),
-                format!("ファイル: {path_str}"),
-            )
+            app_common::show_error_dialog(
+                Some(&self.window),
+                "サポートされていないファイルです",
+                &format!(
+                    "宣言的インストールとして解析できませんでした:\n{path_str}\n\n`.flatpakref` または Flathub カタログからインストールしてください。"
+                ),
+            );
+        }
+    }
+
+    fn present_flatpakref_confirm(self: &Rc<Self>, info: flatpak::FlatpakRefInfo) {
+        let is_flathub_url = info.url.contains("flathub.org");
+        let origin = if is_flathub_url {
+            "flathub".to_string()
+        } else {
+            info.suggest_remote_name
+                .clone()
+                .filter(|s| declarative::is_valid_remote_name(s))
+                .unwrap_or_else(|| "flathub".to_string())
         };
+        let add_remote_url = if origin != "flathub" {
+            info.runtime_repo
+                .clone()
+                .filter(|u| declarative::is_valid_remote_url(u))
+        } else {
+            None
+        };
+        let repo_desc = if let Some(ref rurl) = add_remote_url {
+            format!("{origin} ({rurl})")
+        } else if !info.url.is_empty() {
+            format!("{origin} ({})", info.url)
+        } else {
+            origin.clone()
+        };
+        let title = format!("「{}」を宣言的にインストールしますか？", info.title);
+        let body = format!(
+            "アプリ ID: {}\nリモート: {repo_desc}\n\n/etc/nixos/flatpak-apps.json へ追記し、nixos-rebuild switch で反映します。",
+            info.app_id
+        );
 
         let dlg = adw::AlertDialog::new(Some(&title), Some(&body));
         dlg.add_response("cancel", "キャンセル");
-        dlg.add_response("install", "インストール");
+        dlg.add_response("install", "宣言的にインストール");
         dlg.set_response_appearance("install", adw::ResponseAppearance::Suggested);
         dlg.set_default_response(Some("install"));
 
-        let path_owned = path_str.to_string();
         let ctrl_c = Rc::clone(self);
         dlg.connect_response(None, move |_, resp| {
             if resp == "install" {
                 let scope = ctrl_c.prefs.borrow().default_scope;
-                let args = flatpak::build_install_file_args(&path_owned, scope);
-                ctrl_c.run_task(None, "ローカルパッケージ".to_string(), TaskKind::Install, args);
+                let op = DeclarativeOp::InstallApp {
+                    app_id: info.app_id.clone(),
+                    origin: origin.clone(),
+                    scope,
+                    add_remote_url: add_remote_url.clone(),
+                };
+                let app_id = info.app_id.clone();
+                let app_name = info.title.clone();
+                ctrl_c.prompt_sudo_and_run(
+                    &format!("「{app_name}」を NixOS に宣言追加して反映します"),
+                    move |c, pw| {
+                        c.start_declarative_task(
+                            Some(app_id.clone()),
+                            app_name.clone(),
+                            TaskKind::Install,
+                            op.clone(),
+                            pw,
+                        );
+                    },
+                );
             }
         });
         dlg.present(Some(&self.window));
@@ -723,7 +815,7 @@ impl StoreController {
             let installed = flatpak::list_installed();
             let remotes = flatpak::list_remotes();
             let collections = flathub::load_cached_collections();
-            let nixos_declared = flatpak::detect_nixos_declared_apps();
+            let declared_state = declarative::load_declared_state(&declarative::nixos_dir());
             let _ = tx1.send(CatalogSnapshot {
                 apps,
                 by_id,
@@ -732,7 +824,10 @@ impl StoreController {
                 firmware_updates: Vec::new(),
                 remotes,
                 collections,
-                nixos_declared,
+                nixos_declared: declared_state.declared_ids,
+                declared_sources: declared_state.sources,
+                builtin_remotes: declared_state.builtin_remotes,
+                manifest_counts: declared_state.manifest_counts,
             });
         });
 
@@ -841,6 +936,156 @@ impl StoreController {
         self.toast_overlay.add_toast(toast);
     }
 
+    pub fn prompt_sudo_and_run<F>(self: &Rc<Self>, reason: &str, on_auth: F)
+    where
+        F: Fn(Rc<StoreController>, Option<SecretPassword>) + 'static,
+    {
+        if self.active_task.borrow().is_some() {
+            self.show_toast("別のインストール・更新処理が実行中です");
+            return;
+        }
+        if declarative::check_sudo_nopasswd() {
+            on_auth(Rc::clone(self), None);
+            return;
+        }
+
+        let dlg = adw::Dialog::builder()
+            .title("管理者認証が必要です")
+            .content_width(420)
+            .build();
+
+        let tv = adw::ToolbarView::new();
+        tv.add_top_bar(&adw::HeaderBar::new());
+
+        let outer = app_common::make_box(true, 12, "");
+        outer.set_margin_start(20);
+        outer.set_margin_end(20);
+        outer.set_margin_top(12);
+        outer.set_margin_bottom(20);
+
+        let desc = app_common::make_label(
+            &format!("{reason}\n\n続けるには sudo パスワードを入力してください。"),
+            "app-store-page-subtitle",
+            true,
+            false,
+            false,
+        );
+        outer.append(&desc);
+
+        let pw_entry = gtk::PasswordEntry::new();
+        pw_entry.set_show_peek_icon(true);
+        pw_entry.set_placeholder_text(Some("パスワード"));
+        outer.append(&pw_entry);
+
+        let err_label = gtk::Label::new(None);
+        err_label.set_wrap(true);
+        err_label.set_xalign(0.0);
+        err_label.add_css_class("error");
+        err_label.set_visible(false);
+        outer.append(&err_label);
+
+        let btn_row = app_common::make_box(false, 8, "");
+        btn_row.set_halign(gtk::Align::End);
+        btn_row.set_margin_top(4);
+
+        let cancel_btn = gtk::Button::with_label("キャンセル");
+        let ok_btn = gtk::Button::with_label("認証して反映");
+        ok_btn.add_css_class("app-store-cta-primary");
+        btn_row.append(&cancel_btn);
+        btn_row.append(&ok_btn);
+        outer.append(&btn_row);
+
+        tv.set_content(Some(&outer));
+        dlg.set_child(Some(&tv));
+
+        let dlg_cancel = dlg.clone();
+        cancel_btn.connect_clicked(move |_| {
+            dlg_cancel.close();
+        });
+
+        let on_auth_rc = Rc::new(on_auth);
+        let verifying = Rc::new(Cell::new(false));
+        let submit = {
+            let ctrl_c = Rc::clone(self);
+            let dlg_c = dlg.clone();
+            let pw_c = pw_entry.clone();
+            let err_c = err_label.clone();
+            let ok_c = ok_btn.clone();
+            let can_c = cancel_btn.clone();
+            let ver_c = Rc::clone(&verifying);
+            let cb_c = Rc::clone(&on_auth_rc);
+            Rc::new(move || {
+                if ver_c.get() {
+                    return;
+                }
+                let raw = pw_c.text().to_string();
+                if raw.is_empty() {
+                    err_c.set_label("パスワードを入力してください。");
+                    err_c.set_visible(true);
+                    pw_c.grab_focus();
+                    return;
+                }
+                ver_c.set(true);
+                ok_c.set_sensitive(false);
+                can_c.set_sensitive(false);
+                pw_c.set_sensitive(false);
+                err_c.set_visible(false);
+
+                let (tx, rx) = mpsc::channel::<Result<SecretPassword, String>>();
+                std::thread::spawn(move || {
+                    let secret = SecretPassword::new(raw);
+                    let res = declarative::verify_sudo_password(secret.as_str()).map(|()| secret);
+                    let _ = tx.send(res);
+                });
+
+                let ctrl_cb = Rc::clone(&ctrl_c);
+                let dlg_cb = dlg_c.clone();
+                let pw_cb = pw_c.clone();
+                let err_cb = err_c.clone();
+                let ok_cb = ok_c.clone();
+                let can_cb = can_c.clone();
+                let ver_cb = Rc::clone(&ver_c);
+                let cb_cb = Rc::clone(&cb_c);
+
+                glib::timeout_add_local(Duration::from_millis(30), move || match rx.try_recv() {
+                    Ok(Ok(secret)) => {
+                        ver_cb.set(false);
+                        dlg_cb.close();
+                        cb_cb(Rc::clone(&ctrl_cb), Some(secret));
+                        glib::ControlFlow::Break
+                    }
+                    Ok(Err(msg)) => {
+                        ver_cb.set(false);
+                        ok_cb.set_sensitive(true);
+                        can_cb.set_sensitive(true);
+                        pw_cb.set_sensitive(true);
+                        pw_cb.set_text("");
+                        err_cb.set_label(&msg);
+                        err_cb.set_visible(true);
+                        pw_cb.grab_focus();
+                        glib::ControlFlow::Break
+                    }
+                    Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        ver_cb.set(false);
+                        ok_cb.set_sensitive(true);
+                        can_cb.set_sensitive(true);
+                        pw_cb.set_sensitive(true);
+                        glib::ControlFlow::Break
+                    }
+                });
+            })
+        };
+
+        let submit_btn = Rc::clone(&submit);
+        ok_btn.connect_clicked(move |_| submit_btn());
+        let submit_enter = Rc::clone(&submit);
+        pw_entry.connect_activate(move |_| submit_enter());
+
+        dlg.present(Some(&self.window));
+        pw_entry.grab_focus();
+    }
+
     pub fn start_install(
         self: &Rc<Self>,
         app_id: String,
@@ -848,19 +1093,121 @@ impl StoreController {
         remote: String,
         scope: InstallScope,
     ) {
-        let args = flatpak::build_install_args(&app_id, &remote, scope);
-        self.run_task(Some(app_id), app_name, TaskKind::Install, args);
+        let origin = if remote.trim().is_empty() {
+            "flathub".to_string()
+        } else {
+            remote
+        };
+        let reason = format!(
+            "「{app_name}」を /etc/nixos/flatpak-apps.json（{}）へ宣言追加し、nixos-rebuild switch でインストールします。",
+            scope.label_ja()
+        );
+        self.prompt_sudo_and_run(&reason, move |c, pw| {
+            let op = DeclarativeOp::InstallApp {
+                app_id: app_id.clone(),
+                origin: origin.clone(),
+                scope,
+                add_remote_url: None,
+            };
+            c.start_declarative_task(Some(app_id.clone()), app_name.clone(), TaskKind::Install, op, pw);
+        });
     }
 
     pub fn start_update(self: &Rc<Self>, app_id: String, app_name: String, scope: InstallScope) {
         let args = flatpak::build_update_args(&app_id, scope);
-        self.run_task(Some(app_id), app_name, TaskKind::Update, args);
+        if scope == InstallScope::System {
+            let reason = format!("システムスコープの「{app_name}」をアップデートします。");
+            self.prompt_sudo_and_run(&reason, move |c, pw| {
+                c.run_privileged_flatpak_task(
+                    Some(app_id.clone()),
+                    app_name.clone(),
+                    TaskKind::Update,
+                    args.clone(),
+                    pw,
+                );
+            });
+        } else {
+            self.run_task(Some(app_id), app_name, TaskKind::Update, args);
+        }
     }
 
     pub fn start_update_all(self: &Rc<Self>) {
-        let scope = self.prefs.borrow().default_scope;
-        let args = flatpak::build_update_all_args(scope);
-        self.run_task(None, "すべてのアプリ".to_string(), TaskKind::UpdateAll, args);
+        let (has_user, has_sys) = {
+            let snap = self.catalog.borrow();
+            let u = snap.updates.iter().any(|x| x.scope == InstallScope::User);
+            let s = snap.updates.iter().any(|x| x.scope == InstallScope::System);
+            (u, s)
+        };
+        let (do_user, do_sys) = if !has_user && !has_sys {
+            let def = self.prefs.borrow().default_scope;
+            (def == InstallScope::User, def == InstallScope::System)
+        } else {
+            (has_user, has_sys)
+        };
+
+        if do_sys {
+            self.prompt_sudo_and_run("すべての Flatpak アプリ・ランタイムをアップデートします。", move |c, pw| {
+                c.run_update_all_scopes(do_user, do_sys, pw);
+            });
+        } else {
+            self.run_update_all_scopes(do_user, false, None);
+        }
+    }
+
+    fn run_update_all_scopes(
+        self: &Rc<Self>,
+        do_user: bool,
+        do_sys: bool,
+        password: Option<SecretPassword>,
+    ) {
+        if self.active_task.borrow().is_some() {
+            self.show_toast("別のインストール・更新処理が実行中です");
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.cancel_flag.borrow_mut() = Some(Arc::clone(&cancel));
+        *self.active_task.borrow_mut() = Some(ActiveTask {
+            app_id: None,
+            title: "すべてのアプリ".to_string(),
+            kind: TaskKind::UpdateAll,
+            fraction: 0.05,
+            status_text: "一括更新中".to_string(),
+        });
+        self.task_label.set_label("すべてのアプリ — 一括更新中…");
+        self.task_pill.set_visible(true);
+        self.refresh_current_view();
+
+        let (tx, rx) = mpsc::channel::<TaskMsg>();
+        let cancel_bg = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            let res = (|| -> Result<(), String> {
+                if do_user {
+                    let args = flatpak::build_update_all_args(InstallScope::User);
+                    let tx_u = tx.clone();
+                    flatpak::run_flatpak_streamed(&args, &cancel_bg, |frac, status| {
+                        let scaled = if do_sys { frac * 0.6 } else { frac };
+                        let _ = tx_u.send(TaskMsg::Progress(scaled, format!("ユーザー: {status}")));
+                    })?;
+                }
+                if do_sys {
+                    let args = flatpak::build_update_all_args(InstallScope::System);
+                    let tx_s = tx.clone();
+                    declarative::run_flatpak_streamed_privileged(
+                        &args,
+                        password.as_ref(),
+                        &cancel_bg,
+                        |frac, status| {
+                            let scaled = if do_user { 0.6 + frac * 0.4 } else { frac };
+                            let _ = tx_s.send(TaskMsg::Progress(scaled, format!("システム: {status}")));
+                        },
+                    )?;
+                }
+                Ok(())
+            })();
+            let _ = tx.send(TaskMsg::Done(res));
+        });
+
+        self.poll_task_channel(rx, None, "すべてのアプリ".to_string(), TaskKind::UpdateAll);
     }
 
     pub fn confirm_and_uninstall(
@@ -869,29 +1216,89 @@ impl StoreController {
         app_name: String,
         scope: InstallScope,
     ) {
-        let is_nix = self.catalog.borrow().nixos_declared.contains(&app_id);
-        let body = if is_nix {
-            format!(
-                "「{app_name}」をアンインストールしますか？\n\n※ このアプリは /etc/nixos/modules/flatpak.nix で宣言されています。次回の nixos-rebuild 時に再同期される場合があります。"
-            )
-        } else {
-            format!("「{app_name}」をこのコンピュータから削除しますか？")
+        let source = self.catalog.borrow().declared_sources.get(&app_id).copied();
+        let body = match source {
+            Some(declarative::DeclaredSource::Profile) => format!(
+                "「{app_name}」をアンインストールしますか？\n\n/etc/nixos/flatpak-apps.json の除外リストへ追加し、nixos-rebuild switch で宣言的に削除します（元の modules/flatpak.nix は変更しません）。"
+            ),
+            Some(declarative::DeclaredSource::StoreManifest) => format!(
+                "「{app_name}」をアンインストールしますか？\n\n/etc/nixos/flatpak-apps.json から削除し、nixos-rebuild switch で宣言的にアンインストールします。"
+            ),
+            None => format!(
+                "「{app_name}」をアンインストールしますか？\n\n/etc/nixos/flatpak-apps.json を更新し、nixos-rebuild switch で宣言的に同期・削除します。"
+            ),
         };
 
         let dlg = adw::AlertDialog::new(Some("アプリをアンインストール"), Some(&body));
         dlg.add_response("cancel", "キャンセル");
-        dlg.add_response("remove", "アンインストール");
+        dlg.add_response("remove", "宣言的にアンインストール");
         dlg.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
         dlg.set_default_response(Some("cancel"));
 
         let ctrl_c = Rc::clone(self);
         dlg.connect_response(None, move |_, resp| {
             if resp == "remove" {
-                let args = flatpak::build_uninstall_args(&app_id, scope);
-                ctrl_c.run_task(Some(app_id.clone()), app_name.clone(), TaskKind::Uninstall, args);
+                let id_c = app_id.clone();
+                let name_c = app_name.clone();
+                let reason = format!(
+                    "「{name_c}」を /etc/nixos/flatpak-apps.json から除外・削除し、nixos-rebuild switch でアンインストールします。"
+                );
+                ctrl_c.prompt_sudo_and_run(&reason, move |c, pw| {
+                    let op = DeclarativeOp::UninstallApp {
+                        app_id: id_c.clone(),
+                        scope,
+                    };
+                    c.start_declarative_task(
+                        Some(id_c.clone()),
+                        name_c.clone(),
+                        TaskKind::Uninstall,
+                        op,
+                        pw,
+                    );
+                });
             }
         });
         dlg.present(Some(&self.window));
+    }
+
+    pub fn start_add_remote(
+        self: &Rc<Self>,
+        name: String,
+        url: String,
+        scope: InstallScope,
+    ) {
+        let reason = format!(
+            "Flatpak リモート「{name}」({}) を /etc/nixos/flatpak-apps.json へ宣言追加し、nixos-rebuild switch で反映します。",
+            scope.label_ja()
+        );
+        self.prompt_sudo_and_run(&reason, move |c, pw| {
+            let op = DeclarativeOp::AddRemote {
+                name: name.clone(),
+                url: url.clone(),
+                scope,
+            };
+            c.start_declarative_task(None, format!("リモート {name}"), TaskKind::AddRemote, op, pw);
+        });
+    }
+
+    pub fn start_remove_remote(self: &Rc<Self>, name: String, scope: InstallScope) {
+        let reason = format!(
+            "Flatpak リモート「{name}」({}) を /etc/nixos/flatpak-apps.json から削除し、nixos-rebuild switch で反映します。",
+            scope.label_ja()
+        );
+        self.prompt_sudo_and_run(&reason, move |c, pw| {
+            let op = DeclarativeOp::RemoveRemote {
+                name: name.clone(),
+                scope,
+            };
+            c.start_declarative_task(
+                None,
+                format!("リモート {name}"),
+                TaskKind::RemoveRemote,
+                op,
+                pw,
+            );
+        });
     }
 
     pub fn refresh_catalog_from_network(self: &Rc<Self>) {
@@ -905,6 +1312,93 @@ impl StoreController {
             flag.store(true, Ordering::Relaxed);
             self.show_toast("キャンセルを要求しました…");
         }
+    }
+
+    fn start_declarative_task(
+        self: &Rc<Self>,
+        app_id: Option<String>,
+        title: String,
+        kind: TaskKind,
+        op: DeclarativeOp,
+        password: Option<SecretPassword>,
+    ) {
+        if self.active_task.borrow().is_some() {
+            self.show_toast("別のインストール・更新処理が実行中です");
+            return;
+        }
+        let verb = match kind {
+            TaskKind::Install => "宣言的インストール中",
+            TaskKind::Uninstall => "宣言的削除中",
+            TaskKind::AddRemote => "リモート宣言追加中",
+            TaskKind::RemoveRemote => "リモート宣言削除中",
+            _ => "宣言的反映中",
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.cancel_flag.borrow_mut() = Some(Arc::clone(&cancel));
+        *self.active_task.borrow_mut() = Some(ActiveTask {
+            app_id: app_id.clone(),
+            title: title.clone(),
+            kind: kind.clone(),
+            fraction: 0.05,
+            status_text: verb.to_string(),
+        });
+        self.task_label.set_label(&format!("{title} — {verb}…"));
+        self.task_pill.set_visible(true);
+        self.refresh_current_view();
+
+        let (tx, rx) = mpsc::channel::<TaskMsg>();
+        let cancel_bg = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            let tx_p = tx.clone();
+            let res = declarative::run_declarative_op(op, password.as_ref(), &cancel_bg, move |frac, status| {
+                let _ = tx_p.send(TaskMsg::Progress(frac, status));
+            });
+            let _ = tx.send(TaskMsg::Done(res));
+        });
+
+        self.poll_task_channel(rx, app_id, title, kind);
+    }
+
+    fn run_privileged_flatpak_task(
+        self: &Rc<Self>,
+        app_id: Option<String>,
+        title: String,
+        kind: TaskKind,
+        args: Vec<String>,
+        password: Option<SecretPassword>,
+    ) {
+        if self.active_task.borrow().is_some() {
+            self.show_toast("別のインストール・更新処理が実行中です");
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.cancel_flag.borrow_mut() = Some(Arc::clone(&cancel));
+        *self.active_task.borrow_mut() = Some(ActiveTask {
+            app_id: app_id.clone(),
+            title: title.clone(),
+            kind: kind.clone(),
+            fraction: 0.05,
+            status_text: "更新中".to_string(),
+        });
+        self.task_label.set_label(&format!("{title} — 更新中…"));
+        self.task_pill.set_visible(true);
+        self.refresh_current_view();
+
+        let (tx, rx) = mpsc::channel::<TaskMsg>();
+        let cancel_bg = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            let res = declarative::run_flatpak_streamed_privileged(
+                &args,
+                password.as_ref(),
+                &cancel_bg,
+                |frac, status| {
+                    let _ = tx.send(TaskMsg::Progress(frac, status));
+                },
+            );
+            let _ = tx.send(TaskMsg::Done(res));
+        });
+
+        self.poll_task_channel(rx, app_id, title, kind);
     }
 
     fn run_task(
@@ -925,6 +1419,8 @@ impl StoreController {
             TaskKind::Uninstall => "削除中",
             TaskKind::UpdateAll => "一括更新中",
             TaskKind::RefreshCatalog => "カタログ同期中",
+            TaskKind::AddRemote => "リモート追加中",
+            TaskKind::RemoveRemote => "リモート削除中",
         };
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -940,20 +1436,25 @@ impl StoreController {
         self.task_pill.set_visible(true);
         self.refresh_current_view();
 
-        enum Msg {
-            Progress(f64, String),
-            Done(Result<(), String>),
-        }
-
-        let (tx, rx) = mpsc::channel::<Msg>();
+        let (tx, rx) = mpsc::channel::<TaskMsg>();
         let cancel_bg = Arc::clone(&cancel);
         std::thread::spawn(move || {
             let res = flatpak::run_flatpak_streamed(&args, &cancel_bg, |frac, status| {
-                let _ = tx.send(Msg::Progress(frac, status));
+                let _ = tx.send(TaskMsg::Progress(frac, status));
             });
-            let _ = tx.send(Msg::Done(res));
+            let _ = tx.send(TaskMsg::Done(res));
         });
 
+        self.poll_task_channel(rx, app_id, title, kind);
+    }
+
+    fn poll_task_channel(
+        self: &Rc<Self>,
+        rx: mpsc::Receiver<TaskMsg>,
+        app_id: Option<String>,
+        title: String,
+        kind: TaskKind,
+    ) {
         let ctrl_c = Rc::clone(self);
         let mut last_detail_tick = std::time::Instant::now();
         glib::timeout_add_local(Duration::from_millis(80), move || {
@@ -962,8 +1463,8 @@ impl StoreController {
 
             while let Ok(msg) = rx.try_recv() {
                 match msg {
-                    Msg::Progress(f, s) => latest_prog = Some((f, s)),
-                    Msg::Done(r) => {
+                    TaskMsg::Progress(f, s) => latest_prog = Some((f, s)),
+                    TaskMsg::Done(r) => {
                         finished = Some(r);
                         break;
                     }
@@ -999,11 +1500,23 @@ impl StoreController {
                 match result {
                     Ok(()) => {
                         let done_msg = match kind {
-                            TaskKind::Install => format!("「{title}」をインストールしました"),
+                            TaskKind::Install => {
+                                format!("「{title}」を宣言的にインストールしました")
+                            }
                             TaskKind::Update => format!("「{title}」をアップデートしました"),
-                            TaskKind::Uninstall => format!("「{title}」をアンインストールしました"),
+                            TaskKind::Uninstall => {
+                                format!("「{title}」を宣言的にアンインストールしました")
+                            }
                             TaskKind::UpdateAll => "すべてのアップデートが完了しました".to_string(),
-                            TaskKind::RefreshCatalog => "カタログを最新の状態に更新しました".to_string(),
+                            TaskKind::RefreshCatalog => {
+                                "カタログを最新の状態に更新しました".to_string()
+                            }
+                            TaskKind::AddRemote => {
+                                format!("「{title}」を宣言的に追加しました")
+                            }
+                            TaskKind::RemoveRemote => {
+                                format!("「{title}」を宣言的に削除しました")
+                            }
                         };
                         ctrl_c.show_toast(&done_msg);
                     }
@@ -1015,12 +1528,20 @@ impl StoreController {
                         );
                     }
                 }
-                ctrl_c.reload_state_async(matches!(kind, TaskKind::RefreshCatalog));
+                ctrl_c.reload_state_async(matches!(
+                    kind,
+                    TaskKind::RefreshCatalog | TaskKind::AddRemote
+                ));
                 return glib::ControlFlow::Break;
             }
             glib::ControlFlow::Continue
         });
     }
+}
+
+enum TaskMsg {
+    Progress(f64, String),
+    Done(Result<(), String>),
 }
 
 fn current_user_display_name() -> String {

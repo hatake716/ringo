@@ -429,18 +429,22 @@ pub fn show_repositories_dialog(ctrl: &Rc<StoreController>) {
 
     let list_group = adw::PreferencesGroup::builder()
         .title("設定済みの Flatpak リモート")
-        .description("Ringo App Store は登録された Flatpak リポジトリの AppStream カタログを直接読み込みます。")
+        .description("リモートの追加・削除は /etc/nixos/flatpak-apps.json と nixos-rebuild switch で宣言的に反映されます。")
         .build();
 
-    let remotes: Vec<RemoteInfo> = ctrl.catalog.borrow().remotes.clone();
+    let (remotes, builtin_remotes): (Vec<RemoteInfo>, std::collections::HashSet<String>) = {
+        let snap = ctrl.catalog.borrow();
+        (snap.remotes.clone(), snap.builtin_remotes.clone())
+    };
     if remotes.is_empty() {
         let empty = adw::ActionRow::builder()
             .title("リポジトリが見つかりません")
-            .subtitle("下から Flathub を追加できます")
+            .subtitle("下から Flathub 等を追加できます")
             .build();
         list_group.add(&empty);
     } else {
         for r in remotes {
+            let is_builtin = builtin_remotes.contains(&r.name);
             let row = adw::ActionRow::builder()
                 .title(&r.title)
                 .subtitle(&format!("{} · {} ({})", r.name, r.scope.label_ja(), r.url))
@@ -463,42 +467,38 @@ pub fn show_repositories_dialog(ctrl: &Rc<StoreController>) {
             let del_btn = gtk::Button::from_icon_name("user-trash-symbolic");
             del_btn.add_css_class("flat");
             del_btn.set_valign(gtk::Align::Center);
-            del_btn.set_tooltip_text(Some("リポジトリを削除"));
-            let rname_del = r.name.clone();
-            let rscope_del = r.scope;
-            let ctrl_del = Rc::clone(ctrl);
-            let dlg_del = dlg.clone();
-            del_btn.connect_clicked(move |_| {
-                let confirm = adw::AlertDialog::new(
-                    Some("リポジトリを削除しますか？"),
-                    Some(&format!(
-                        "Flatpak リモート「{rname_del}」({}) を削除します。",
-                        rscope_del.label_ja()
-                    )),
-                );
-                confirm.add_response("cancel", "キャンセル");
-                confirm.add_response("delete", "削除");
-                confirm.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
-                let rn = rname_del.clone();
-                let cc = Rc::clone(&ctrl_del);
-                let dc = dlg_del.clone();
-                confirm.connect_response(None, move |_, resp| {
-                    if resp == "delete" {
-                        match flatpak::remove_remote(&rn, rscope_del) {
-                            Ok(()) => {
-                                dc.close();
-                                cc.reload_state_async(false);
-                            }
-                            Err(e) => app_common::show_error_dialog(
-                                Some(&cc.window),
-                                "リモート削除エラー",
-                                &e,
-                            ),
+            if is_builtin {
+                del_btn.set_sensitive(false);
+                del_btn.set_tooltip_text(Some("既定リモートは NixOS 構成で必須のため削除できません"));
+            } else {
+                del_btn.set_tooltip_text(Some("宣言的にリポジトリを削除"));
+                let rname_del = r.name.clone();
+                let rscope_del = r.scope;
+                let ctrl_del = Rc::clone(ctrl);
+                let dlg_del = dlg.clone();
+                del_btn.connect_clicked(move |_| {
+                    let confirm = adw::AlertDialog::new(
+                        Some("リポジトリを宣言的に削除しますか？"),
+                        Some(&format!(
+                            "Flatpak リモート「{rname_del}」({}) を /etc/nixos/flatpak-apps.json から削除し、nixos-rebuild switch で反映します。",
+                            rscope_del.label_ja()
+                        )),
+                    );
+                    confirm.add_response("cancel", "キャンセル");
+                    confirm.add_response("delete", "宣言的に削除");
+                    confirm.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+                    let rn = rname_del.clone();
+                    let cc = Rc::clone(&ctrl_del);
+                    let dc = dlg_del.clone();
+                    confirm.connect_response(None, move |_, resp| {
+                        if resp == "delete" {
+                            dc.close();
+                            cc.start_remove_remote(rn.clone(), rscope_del);
                         }
-                    }
+                    });
+                    confirm.present(Some(&ctrl_del.window));
                 });
-                confirm.present(Some(&ctrl_del.window));
-            });
+            }
             row.add_suffix(&del_btn);
             list_group.add(&row);
         }
@@ -507,15 +507,22 @@ pub fn show_repositories_dialog(ctrl: &Rc<StoreController>) {
 
     // Add remote section
     let add_group = adw::PreferencesGroup::builder()
-        .title("新しいリポジトリを追加")
-        .description("例: 名前 `flathub` / URL `https://dl.flathub.org/repo/flathub.flatpakrepo`")
+        .title("新しいリポジトリを宣言追加")
+        .description("例: 名前 `flathub-beta` / URL `https://flathub.org/beta-repo/flathub-beta.flatpakrepo`")
         .build();
     let name_row = adw::EntryRow::builder().title("リモート名").build();
     let url_row = adw::EntryRow::builder().title("リポジトリ URL (.flatpakrepo)").build();
+    let remote_scope_model = gtk::StringList::new(&["ユーザー", "システム"]);
+    let remote_scope_row = adw::ComboRow::builder()
+        .title("スコープ")
+        .model(&remote_scope_model)
+        .selected(if ctrl.prefs.borrow().default_scope == InstallScope::User { 0 } else { 1 })
+        .build();
     add_group.add(&name_row);
     add_group.add(&url_row);
+    add_group.add(&remote_scope_row);
 
-    let add_btn = gtk::Button::with_label("ユーザー領域へ追加");
+    let add_btn = gtk::Button::with_label("宣言的に追加");
     add_btn.add_css_class("app-store-cta-primary");
     add_btn.set_halign(gtk::Align::End);
     add_btn.set_margin_top(8);
@@ -533,13 +540,13 @@ pub fn show_repositories_dialog(ctrl: &Rc<StoreController>) {
                 );
                 return;
             }
-            match flatpak::add_remote(&n, &u, InstallScope::User) {
-                Ok(()) => {
-                    dlg_c.close();
-                    ctrl_c.refresh_catalog_from_network();
-                }
-                Err(e) => app_common::show_error_dialog(Some(&ctrl_c.window), "追加エラー", &e),
-            }
+            let scope = if remote_scope_row.selected() == 0 {
+                InstallScope::User
+            } else {
+                InstallScope::System
+            };
+            dlg_c.close();
+            ctrl_c.start_add_remote(n, u, scope);
         });
     }
     content.append(&add_group);
@@ -555,8 +562,8 @@ pub fn show_repositories_dialog(ctrl: &Rc<StoreController>) {
 pub fn show_preferences_dialog(ctrl: &Rc<StoreController>) {
     let dlg = adw::Dialog::builder()
         .title("環境設定")
-        .content_width(500)
-        .content_height(420)
+        .content_width(520)
+        .content_height(540)
         .build();
 
     let tv = adw::ToolbarView::new();
@@ -574,10 +581,10 @@ pub fn show_preferences_dialog(ctrl: &Rc<StoreController>) {
         .title("インストールとカタログ")
         .build();
 
-    let scope_model = gtk::StringList::new(&["ユーザー (推奨・パスワード不要)", "システム全体"]);
+    let scope_model = gtk::StringList::new(&["ユーザー (推奨)", "システム全体"]);
     let scope_row = adw::ComboRow::builder()
         .title("既定のインストール先")
-        .subtitle("新規アプリのインストール時に使用する Flatpak スコープ")
+        .subtitle("新規アプリの宣言先スコープ（反映には管理者認証と nixos-rebuild switch が必要）")
         .model(&scope_model)
         .selected(if prefs.default_scope == InstallScope::User { 0 } else { 1 })
         .build();
@@ -629,6 +636,26 @@ pub fn show_preferences_dialog(ctrl: &Rc<StoreController>) {
     }
     general.add(&rt_row);
     content.append(&general);
+
+    // Declarative NixOS management summary
+    let decl_group = adw::PreferencesGroup::builder()
+        .title("NixOS 宣言的管理")
+        .description("インストール・アンインストール・リモート編集は flatpak-apps.json と nixos-rebuild switch を通して反映されます。")
+        .build();
+    let nix_dir = crate::declarative::nixos_dir();
+    let (_target, profile_label) = crate::declarative::resolve_flake_target(&nix_dir);
+    let (added, excluded, remotes_n) = ctrl.catalog.borrow().manifest_counts;
+    let manifest_row = adw::ActionRow::builder()
+        .title("マニフェストファイル")
+        .subtitle(&format!("{} · {profile_label}", crate::declarative::manifest_path(&nix_dir).display()))
+        .build();
+    decl_group.add(&manifest_row);
+    let counts_row = adw::ActionRow::builder()
+        .title("ストア管理状態")
+        .subtitle(&format!("追加アプリ {added} 件 · 除外アプリ {excluded} 件 · 追加リモート {remotes_n} 件"))
+        .build();
+    decl_group.add(&counts_row);
+    content.append(&decl_group);
 
     // Cache management
     let cache_group = adw::PreferencesGroup::builder()

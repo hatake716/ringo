@@ -653,6 +653,10 @@ button.app-store-cta-danger:hover {
   color: var(--as-blue-text);
 }
 
+.app-store-chip.unmanaged-chip {
+  color: var(--as-caution);
+}
+
 /* ============================================================ Category Cards */
 
 .app-store-cat-card {

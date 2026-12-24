@@ -69,14 +69,21 @@
             else
               null
           );
+          ringo.flatpak.manifestFile = lib.mkDefault (
+            if builtins.pathExists ./flatpak-apps.json then
+              ./flatpak-apps.json
+            else
+              null
+          );
         }
       ];
 
-      # Pure 8 GB reference profile (ignores overridesFile).
+      # Pure 8 GB reference profile (ignores overridesFile / manifestFile).
       standardPureConfig = mkSystem [
         {
           ringo.spMode.enable = false;
           ringo.spMode.overridesFile = null;
+          ringo.flatpak.manifestFile = null;
         }
       ];
 
@@ -87,6 +94,12 @@
           ringo.spMode.overridesFile = lib.mkDefault (
             if builtins.pathExists ./sp-mode-overrides.json then
               ./sp-mode-overrides.json
+            else
+              null
+          );
+          ringo.flatpak.manifestFile = lib.mkDefault (
+            if builtins.pathExists ./flatpak-apps.json then
+              ./flatpak-apps.json
             else
               null
           );
@@ -132,6 +145,7 @@
               };
               ringo.spMode.enable = false;
               ringo.spMode.overridesFile = null;
+              ringo.flatpak.manifestFile = null;
               fileSystems."/" = lib.mkForce { device = "/dev/disk/by-label/RINGO_ROOT"; fsType = "ext4"; };
               fileSystems.${refInstall.efiMountPoint} = lib.mkIf (refInstall.bootMode == "uefi") (lib.mkForce { device = "/dev/disk/by-label/RINGO_EFI"; fsType = "vfat"; });
             }
@@ -249,6 +263,7 @@
             };
             ringo.spMode.enable = lib.mkDefault false;
             ringo.spMode.overridesFile = lib.mkDefault null;
+            ringo.flatpak.manifestFile = lib.mkDefault null;
           };
 
           default = self.nixosModules.ringo;

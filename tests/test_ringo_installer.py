@@ -285,6 +285,7 @@ class RingoInstallerTests(unittest.TestCase):
         # Private/dev-machine files must never leak into the ISO flake-src
         for forbidden in [
             "sp-mode-overrides.json",
+            "flatpak-apps.json",
             "AGENTS.md",
             "CLAUDE.md",
             "nixos-restore.sh",

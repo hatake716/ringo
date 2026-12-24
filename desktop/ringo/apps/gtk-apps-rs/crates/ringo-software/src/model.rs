@@ -380,6 +380,8 @@ pub enum TaskKind {
     Uninstall,
     UpdateAll,
     RefreshCatalog,
+    AddRemote,
+    RemoveRemote,
 }
 
 #[derive(Clone, Debug)]
@@ -401,6 +403,10 @@ pub struct CatalogSnapshot {
     pub remotes: Vec<RemoteInfo>,
     pub collections: FlathubCollections,
     pub nixos_declared: HashSet<String>,
+    pub declared_sources: HashMap<String, crate::declarative::DeclaredSource>,
+    pub builtin_remotes: HashSet<String>,
+    /// `(manifest_added_apps, excluded_profile_apps, custom_remotes)`
+    pub manifest_counts: (usize, usize, usize),
 }
 
 impl CatalogSnapshot {

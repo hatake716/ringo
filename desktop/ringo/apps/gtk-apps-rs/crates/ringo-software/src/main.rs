@@ -1,6 +1,7 @@
 //! Ringo Software (`org.ringo.Software`) — Native Rust macOS App Store-style Flatpak store.
 
 mod appstream;
+mod declarative;
 mod flatpak;
 mod flathub;
 mod model;
@@ -80,6 +81,34 @@ fn run_self_check() -> Result<(), String> {
     }
     if appstream::search_apps(&apps, "セルフ").len() != 1 {
         return Err("AppStream search self-check failed".to_string());
+    }
+    // Verify declarative Flatpak manifest mutation round-trip.
+    let empty = declarative::FlatpakAppsManifest::default();
+    let installed = declarative::apply_op_to_manifest(
+        &empty,
+        None,
+        &declarative::DeclarativeOp::InstallApp {
+            app_id: "org.ringo.SelfCheck".to_string(),
+            origin: "flathub".to_string(),
+            scope: model::InstallScope::User,
+            add_remote_url: None,
+        },
+    )
+    .map_err(|e| format!("Declarative install self-check failed: {e}"))?;
+    if installed.user_apps.len() != 1 || installed.user_apps[0].app_id != "org.ringo.SelfCheck" {
+        return Err("Declarative install manifest state mismatch".to_string());
+    }
+    let removed = declarative::apply_op_to_manifest(
+        &installed,
+        None,
+        &declarative::DeclarativeOp::UninstallApp {
+            app_id: "org.ringo.SelfCheck".to_string(),
+            scope: model::InstallScope::User,
+        },
+    )
+    .map_err(|e| format!("Declarative uninstall self-check failed: {e}"))?;
+    if !removed.user_apps.is_empty() {
+        return Err("Declarative uninstall manifest state mismatch".to_string());
     }
     Ok(())
 }

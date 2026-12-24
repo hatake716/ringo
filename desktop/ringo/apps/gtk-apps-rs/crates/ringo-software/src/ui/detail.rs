@@ -33,6 +33,7 @@ pub fn build_detail_page(app: &AppEntry, ctrl: &Rc<StoreController>) -> gtk::Wid
     let installed = snap.installed.get(&app.id).cloned();
     let pending_update = snap.update_for(&app.id).cloned();
     let is_nixos_declared = snap.nixos_declared.contains(&app.id);
+    let declared_source = snap.declared_sources.get(&app.id).copied();
     drop(snap);
 
     let active_task = ctrl.active_task_for(&app.id);
@@ -78,8 +79,20 @@ pub fn build_detail_page(app: &AppEntry, ctrl: &Rc<StoreController>) -> gtk::Wid
     }
     if is_nixos_declared {
         let nx = app_common::make_label("NixOS 宣言済み", "app-store-chip nixos-chip", false, false, false);
-        nx.set_tooltip_text(Some("/etc/nixos/modules/flatpak.nix で宣言管理されています"));
+        let tip = match declared_source {
+            Some(crate::declarative::DeclaredSource::StoreManifest) => {
+                "/etc/nixos/flatpak-apps.json で宣言管理されています"
+            }
+            _ => "/etc/nixos/modules/flatpak.nix で宣言管理されています",
+        };
+        nx.set_tooltip_text(Some(tip));
         dev_row.append(&nx);
+    } else if installed.is_some() {
+        let um = app_common::make_label("未宣言", "app-store-chip unmanaged-chip", false, false, false);
+        um.set_tooltip_text(Some(
+            "命令的に導入された未宣言アプリです。次回の nixos-rebuild 時に削除されないよう宣言管理へ登録できます。",
+        ));
+        dev_row.append(&um);
     }
     head_meta.append(&dev_row);
 
@@ -140,6 +153,25 @@ pub fn build_detail_page(app: &AppEntry, ctrl: &Rc<StoreController>) -> gtk::Wid
             let ctrl_c = Rc::clone(ctrl);
             open_btn.connect_clicked(move |_| ctrl_c.launch_app(&id, scope));
             actions.append(&open_btn);
+        }
+
+        if !is_nixos_declared {
+            let reg_btn = gtk::Button::with_label("宣言管理へ登録");
+            reg_btn.add_css_class("app-store-get");
+            reg_btn.set_tooltip_text(Some("/etc/nixos/flatpak-apps.json に登録して永続化します"));
+            let id = inst.id.clone();
+            let name = app.name.clone();
+            let origin = if inst.origin.is_empty() {
+                app.remote.clone()
+            } else {
+                inst.origin.clone()
+            };
+            let scope = inst.scope;
+            let ctrl_c = Rc::clone(ctrl);
+            reg_btn.connect_clicked(move |_| {
+                ctrl_c.start_install(id.clone(), name.clone(), origin.clone(), scope);
+            });
+            actions.append(&reg_btn);
         }
 
         let rm_btn = gtk::Button::with_label("アンインストール");

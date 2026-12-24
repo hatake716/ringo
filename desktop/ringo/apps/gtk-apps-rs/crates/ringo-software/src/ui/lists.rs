@@ -221,6 +221,16 @@ fn build_installed_row(
             false,
             false,
         ));
+    } else {
+        let um = app_common::make_label(
+            "未宣言",
+            "app-store-chip unmanaged-chip",
+            false,
+            false,
+            false,
+        );
+        um.set_tooltip_text(Some("詳細ページから NixOS 宣言管理へ登録できます"));
+        title_row.append(&um);
     }
     meta.append(&title_row);
 

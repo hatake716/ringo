@@ -21,7 +21,7 @@ let
     name = appId;
     desktopName = "ソフトウェア";
     genericName = "App Store";
-    comment = "macOS App Store 風の Ringo 標準ソフトウェアストア（Flatpak / Flathub 対応）";
+    comment = "macOS App Store 風の Ringo 標準ソフトウェアストア（NixOS 宣言的 Flatpak 管理対応）";
     exec = "ringo-software %U";
     icon = appId;
     categories = [ "System" "PackageManager" "GTK" ];
@@ -103,6 +103,8 @@ pkgs.stdenvNoCC.mkDerivation {
         pkgs.gzip
         pkgs.fwupd
         pkgs.xdg-utils
+        pkgs.systemd
+        pkgs.git
       ]} \
       "''${gappsWrapperArgs[@]}" \
       --set GDK_PIXBUF_MODULE_FILE ${pixbufLoaders}
