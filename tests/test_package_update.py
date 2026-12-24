@@ -186,6 +186,23 @@ class PackageUpdateCliTests(unittest.TestCase):
         self.assertIn("nixpkgs: 0123456789ab → aaaaabbbbbcc", res.stdout)
         self.assertIn("home-manager: fedcba987654 → 111112222233", res.stdout)
 
+    def test_sync_ringo_cli_skips_dev_repo_and_validates_args(self):
+        # Upstream dev repo (has public-sync/sync.py) must skip overwrite cleanly.
+        (self.root / "public-sync").mkdir(parents=True)
+        (self.root / "public-sync/sync.py").write_text("#!/usr/bin/env python3\n")
+        res = run_cli(self.root, "sync-ringo", env=self.env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("スキップ", res.stdout)
+
+        # Reject non-HTTPS repo URL & invalid branch names.
+        bad_url = run_cli(self.root, "sync-ringo", "--repo", "http://github.com/hatake716/ringo", env=self.env)
+        self.assertEqual(bad_url.returncode, 1)
+        self.assertIn("HTTPS", bad_url.stderr)
+
+        bad_branch = run_cli(self.root, "sync-ringo", "--branch", "../evil", env=self.env)
+        self.assertEqual(bad_branch.returncode, 1)
+        self.assertIn("Invalid upstream branch", bad_branch.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

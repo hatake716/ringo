@@ -12,3 +12,7 @@ target/
 # Python bytecode
 __pycache__/
 *.py[cod]
+
+# Ringo upstream sync metadata & transient staging files
+.ringo-upstream.json
+.ringo-sync-*

@@ -1,4 +1,6 @@
 use std::future::Future;
+use std::io::Write;
+use std::path::Path;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -70,6 +72,52 @@ impl ReqwestFetcher {
             data.extend_from_slice(&chunk);
         }
         Ok(data)
+    }
+
+    pub async fn download_to_file(
+        &self,
+        url: &str,
+        dest: &Path,
+        limit: usize,
+    ) -> Result<u64, UpdateError> {
+        let valid = https_url(url)?;
+        let mut response = self
+            .client
+            .get(valid)
+            .header(USER_AGENT, "nixos-custom-package-update/1")
+            .timeout(Duration::from_secs(300))
+            .send()
+            .await
+            .map_err(|err| UpdateError::new(err.to_string()))?
+            .error_for_status()
+            .map_err(|err| UpdateError::new(err.to_string()))?;
+        https_url(response.url().as_str())?;
+        if let Some(content_len) = response.content_length() {
+            if content_len > limit as u64 {
+                return Err(UpdateError::new(format!(
+                    "Upstream archive exceeds {} MiB limit",
+                    limit / (1024 * 1024)
+                )));
+            }
+        }
+        let mut file = std::fs::File::create(dest)?;
+        let mut written: u64 = 0;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| UpdateError::new(err.to_string()))?
+        {
+            written = written.saturating_add(chunk.len() as u64);
+            if written > limit as u64 {
+                return Err(UpdateError::new(format!(
+                    "Upstream archive exceeds {} MiB limit",
+                    limit / (1024 * 1024)
+                )));
+            }
+            file.write_all(&chunk)?;
+        }
+        file.flush()?;
+        Ok(written)
     }
 }
 

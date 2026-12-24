@@ -23,14 +23,21 @@ rustPlatform.buildRustPackage {
     lockFile = ../apps/package-update-rs/Cargo.lock;
   };
 
+  nativeBuildInputs = [ pkgs.makeWrapper ];
+
   env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
+
+  postInstall = ''
+    wrapProgram "$out/bin/package-update" \
+      --suffix PATH : ${lib.makeBinPath [ pkgs.git pkgs.gnutar pkgs.gzip pkgs.nix ]}
+  '';
 
   doCheck = true;
   doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck
     test -x "$out/bin/package-update"
-    if ${pkgs.glibc.bin}/bin/ldd "$out/bin/package-update" | grep -qiE 'libgtk-4|libpython|libQt6'; then
+    if ${pkgs.glibc.bin}/bin/ldd "$out/bin/.package-update-wrapped" | grep -qiE 'libgtk-4|libpython|libQt6'; then
       echo "package-update must not link libgtk-4, libpython, or libQt6" >&2
       exit 1
     fi

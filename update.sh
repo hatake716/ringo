@@ -38,8 +38,9 @@ case "${1:-system}" in
   -h|--help|help)
     cat <<'EOF'
 使い方:
-  ./update.sh                           OS/HM・Flatpak 更新と全体ビルド
+  ./update.sh                           Ringo 独自パッケージ同期・OS/HM・Flatpak 更新と全体ビルド
   ./update.sh system                    同上 (switch は別途実行)
+  ./update.sh packages sync-ringo       GitHub (hatake716/ringo) から Ringo 独自パッケージ群を同期
   ./update.sh packages list             独自パッケージと更新方法の一覧
   ./update.sh packages check            自動更新対象の候補を並列確認
   ./update.sh packages update NAME...   指定した配布物の版とハッシュを更新
@@ -64,7 +65,11 @@ esac
 
 # Ringo デスクトップ基盤 (desktop/ringo/core/) は nixpkgs から切り離して固定している。
 
-echo "== 1/3  nixpkgs と home-manager を更新 =="
+echo "== 1/4  GitHub (hatake716/ringo) から Ringo 独自パッケージを同期 =="
+run_package_update sync-ringo
+
+echo
+echo "== 2/4  nixpkgs と home-manager を更新 =="
 
 # flake.lock のバックアップを作成
 backup_lock=$(mktemp /tmp/flake.lock.backup.XXXXXX)
@@ -94,7 +99,7 @@ if ! nix flake update nixpkgs home-manager; then
 fi
 
 echo
-echo "== 2/3  Flatpak アプリを更新 =="
+echo "== 3/4  Flatpak アプリを更新 =="
 # Home Manager と NixOS の管理サービスをそれぞれ実行する。毎日の
 # タイマーと同じ実体が、配備済みの宣言に沿って各 scope を同期する。
 # list-unit-files は対象が無くても成功しうるため、LoadState を確認する。
@@ -147,7 +152,7 @@ resolve_flake_target() {
 flake_target=$(resolve_flake_target)
 
 echo
-echo "== 3/3  ビルド確認 (#$flake_target) =="
+echo "== 4/4  ビルド確認 (#$flake_target) =="
 # --no-link: result シンボリックリンクを作らない (git の作業ツリーを汚さない)
 if nix build --no-link --no-update-lock-file ".#nixosConfigurations.${flake_target}.config.system.build.toplevel"; then
   echo "  ビルド成功"

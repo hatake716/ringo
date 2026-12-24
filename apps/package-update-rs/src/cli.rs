@@ -24,6 +24,12 @@ pub enum Command {
         old_lock: PathBuf,
         new_lock: PathBuf,
     },
+    SyncRingo {
+        repo: Option<String>,
+        branch: Option<String>,
+        check: bool,
+        force: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +44,7 @@ pub enum ParseOutcome {
 }
 
 const HELP_TEXT: &str = "\
-usage: package-update [--root DIR] {validate|list|check|update|build|flake-diff} ...
+usage: package-update [--root DIR] {validate|list|check|update|build|flake-diff|sync-ringo} ...
 
 Inspect and update custom package source locks without activating the system.
 
@@ -50,6 +56,8 @@ commands:
                                             Update source locks and optionally build
   build NAME...                             Build selected packages without activating
   flake-diff OLD_LOCK NEW_LOCK              Show nixpkgs / home-manager revision changes
+  sync-ringo [--repo URL] [--branch B] [--check] [--force]
+                                            Sync Ringo custom packages from GitHub (hatake716/ringo)
 ";
 
 fn parse_jobs(raw: &str) -> Result<usize, String> {
@@ -233,6 +241,46 @@ pub fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                 command: Command::FlakeDiff {
                     old_lock: PathBuf::from(&pos[0]),
                     new_lock: PathBuf::from(&pos[1]),
+                },
+            }))
+        }
+        "sync-ringo" => {
+            let mut repo = None;
+            let mut branch = None;
+            let mut check = false;
+            let mut force = false;
+            let mut j = 0;
+            while j < sub_args.len() {
+                let arg = &sub_args[j];
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(ParseOutcome::Help(HELP_TEXT.to_string())),
+                    "--check" => check = true,
+                    "--force" => force = true,
+                    "--repo" => {
+                        let v = next_value(sub_args, &mut j, "--repo")?;
+                        repo = Some(v.to_string());
+                    }
+                    _ if arg.starts_with("--repo=") => {
+                        repo = Some(arg.split_once('=').expect("prefix").1.to_string());
+                    }
+                    "--branch" => {
+                        let v = next_value(sub_args, &mut j, "--branch")?;
+                        branch = Some(v.to_string());
+                    }
+                    _ if arg.starts_with("--branch=") => {
+                        branch = Some(arg.split_once('=').expect("prefix").1.to_string());
+                    }
+                    other => return Err(format!("unrecognized arguments: {other}")),
+                }
+                j += 1;
+            }
+            Ok(ParseOutcome::Parsed(ParsedCli {
+                root,
+                command: Command::SyncRingo {
+                    repo,
+                    branch,
+                    check,
+                    force,
                 },
             }))
         }

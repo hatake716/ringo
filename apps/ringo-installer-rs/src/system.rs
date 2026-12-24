@@ -1273,6 +1273,12 @@ fn create_partition_in_range(
     Ok((new_num, dev_path))
 }
 
+/// Renders initial `.ringo-upstream.json` so installed Ringo machines track
+/// `https://github.com/hatake716/ringo` (`main`) for custom package updates.
+pub fn render_upstream_json() -> String {
+    "{\n  \"schemaVersion\": 1,\n  \"repo\": \"https://github.com/hatake716/ringo\",\n  \"branch\": \"main\",\n  \"rev\": null\n}\n".to_string()
+}
+
 /// Executes installation (or stages generated JSON configs in `/tmp/ringo-installer-dry-run` on dry run).
 pub fn execute_install(
     answers: &InstallAnswers,
@@ -1288,6 +1294,7 @@ pub fn execute_install(
 
     let install_json = render_install_json(answers);
     let sp_json = render_standard_sp_overrides_json();
+    let upstream_json = render_upstream_json();
 
     if dry_run {
         let stage = PathBuf::from("/tmp/ringo-installer-dry-run");
@@ -1298,6 +1305,8 @@ pub fn execute_install(
         on_progress(2, total_steps, "Dry-run: writing sp-mode-overrides.json");
         fs::write(stage.join("sp-mode-overrides.json"), &sp_json)
             .map_err(|e| format!("write sp-mode-overrides.json: {e}"))?;
+        fs::write(stage.join(".ringo-upstream.json"), &upstream_json)
+            .map_err(|e| format!("write .ringo-upstream.json: {e}"))?;
         on_progress(7, total_steps, "Dry-run complete (no disks modified)");
         return Ok(stage);
     }
@@ -1523,6 +1532,8 @@ pub fn execute_install(
         .map_err(|e| format!("write ringo-install.json: {e}"))?;
     fs::write(target_nixos.join("sp-mode-overrides.json"), &sp_json)
         .map_err(|e| format!("write sp-mode-overrides.json: {e}"))?;
+    fs::write(target_nixos.join(".ringo-upstream.json"), &upstream_json)
+        .map_err(|e| format!("write .ringo-upstream.json: {e}"))?;
 
     // Step 5: Build target system offline using ISO's pre-seeded flake inputs & store, then nixos-install --system
     // Always installs `#ringo` (unified AI-ready base closure with clean `/etc/nixos/sp-mode-overrides.json`).
@@ -1689,6 +1700,9 @@ NAME="vda" SIZE="68719476736" MODEL="QEMU HARDDISK" TRAN="virtio" TYPE="disk" RM
     #[test]
     fn install_config_target_uses_unified_ringo_base() {
         assert_eq!(select_install_config_name(), "ringo");
+        let up = render_upstream_json();
+        assert!(up.contains("https://github.com/hatake716/ringo"));
+        assert!(up.contains("\"branch\": \"main\""));
     }
 
     #[test]

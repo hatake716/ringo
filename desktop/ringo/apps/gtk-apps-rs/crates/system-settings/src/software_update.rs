@@ -101,10 +101,10 @@ impl UpdateTarget {
                 "nixpkgs と home-manager（flake.lock）を更新し、nixos-rebuild switch まで実行"
             }
             UpdateTarget::RingoPackages => {
-                "pkgs/ 配下の自動更新対象（sources.json）を更新・検証し、nixos-rebuild switch まで実行"
+                "GitHub (hatake716/ringo) から Ringo 独自パッケージ群と sources.json を最新化し、nixos-rebuild switch まで実行"
             }
             UpdateTarget::All => {
-                "nixpkgs・Ringo独自パッケージ・Flatpak をまとめて更新し、nixos-rebuild switch まで一括完了"
+                "Ringo独自パッケージ（GitHub）・nixpkgs・Flatpak をまとめて更新し、nixos-rebuild switch まで一括完了"
             }
         }
     }
@@ -186,9 +186,19 @@ fn format_unix_date(ts: i64) -> Option<String> {
     dt.format("%Y-%m-%d").ok().map(|s| s.to_string())
 }
 
+fn parse_ringo_upstream_short_rev(raw: Option<&str>) -> Option<String> {
+    let val: Value = serde_json::from_str(raw?).ok()?;
+    let rev = val.get("rev")?.as_str()?.trim();
+    if rev.len() < 7 {
+        return None;
+    }
+    Some(rev.chars().take(7).collect())
+}
+
 fn parse_ringo_packages_summary(
     update_config_raw: Option<&str>,
     sources_raw: Option<&str>,
+    upstream_raw: Option<&str>,
 ) -> String {
     let total_pkgs = update_config_raw
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
@@ -208,11 +218,15 @@ fn parse_ringo_packages_summary(
         })
         .unwrap_or_default();
 
+    let rev_prefix = parse_ringo_upstream_short_rev(upstream_raw)
+        .map(|short| format!("ringo@{short} · "))
+        .unwrap_or_default();
+
     if total_pkgs == 0 && tracked.is_empty() {
         return "情報なし".to_string();
     }
     if tracked.is_empty() {
-        return format!("登録 {total_pkgs} 件（自動更新対象なし）");
+        return format!("{rev_prefix}登録 {total_pkgs} 件（自動更新対象なし）");
     }
     let preview: Vec<String> = tracked
         .iter()
@@ -225,7 +239,7 @@ fn parse_ringo_packages_summary(
         String::new()
     };
     format!(
-        "全 {total_pkgs} 件 / 自動更新 {} 件（{}{suffix}）",
+        "{rev_prefix}全 {total_pkgs} 件 / 自動更新 {} 件（{}{suffix}）",
         tracked.len(),
         preview.join(", ")
     )
@@ -249,8 +263,9 @@ fn collect_system_summary() -> SystemSummary {
 
     let cfg_raw = std::fs::read_to_string(dir.join("pkgs/update-config.json")).ok();
     let src_raw = std::fs::read_to_string(dir.join("pkgs/sources.json")).ok();
+    let upstream_raw = std::fs::read_to_string(dir.join(".ringo-upstream.json")).ok();
     let ringo_packages_label =
-        parse_ringo_packages_summary(cfg_raw.as_deref(), src_raw.as_deref());
+        parse_ringo_packages_summary(cfg_raw.as_deref(), src_raw.as_deref(), upstream_raw.as_deref());
 
     SystemSummary {
         nixos_dir: dir,
@@ -517,6 +532,7 @@ fn strip_ansi(text: &str) -> String {
 enum PhaseKind {
     Flatpak,
     NixFlakeUpdate,
+    RingoSync,
     PackageUpdate,
     NixosRebuild,
 }
@@ -586,6 +602,7 @@ impl ProgressTracker {
         let candidate = match self.phase_kind {
             PhaseKind::Flatpak => self.estimate_flatpak(line),
             PhaseKind::NixFlakeUpdate => self.estimate_flake_update(line),
+            PhaseKind::RingoSync => self.estimate_ringo_sync(line),
             PhaseKind::PackageUpdate => self.estimate_package_update(line),
             PhaseKind::NixosRebuild => self.estimate_nixos_rebuild(line),
         };
@@ -639,6 +656,19 @@ impl ProgressTracker {
         }
         if lower.contains("evaluating") || lower.contains("updating lock file") {
             return Some((self.phase_sub + 0.12).min(0.85));
+        }
+        None
+    }
+
+    fn estimate_ringo_sync(&self, line: &str) -> Option<f64> {
+        if line.contains("同期完了")
+            || line.contains("既に最新です")
+            || line.contains("スキップしました")
+        {
+            return Some(0.96);
+        }
+        if line.contains("更新対象:") || line.contains("git add -N") {
+            return Some(0.85);
         }
         None
     }
@@ -946,6 +976,7 @@ fn run_command_in_pty<F>(
     args: &[String],
     cwd: Option<&Path>,
     stdin_payload: Option<&str>,
+    clear_xdg_state: bool,
     cancel: &Arc<AtomicBool>,
     active_pid: &Arc<Mutex<Option<i32>>>,
     mut on_chunk: F,
@@ -974,6 +1005,10 @@ where
         })
         .env("TERM", "xterm-256color")
         .env("CLICOLOR_FORCE", "1");
+
+    if clear_xdg_state {
+        cmd.env_remove("XDG_STATE_HOME");
+    }
 
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
@@ -1222,7 +1257,9 @@ impl JobContext {
     ) -> Result<CmdRunOutput, String> {
         let (actual_prog, actual_args, stdin_payload) = if as_root {
             let sudo = resolve_executable(SUDO_BIN, "sudo");
-            let mut full_args = Vec::with_capacity(args.len() + 5);
+            let mut full_args = Vec::with_capacity(args.len() + 6);
+            // Always set HOME=/root (-H) so root never writes root-owned state into user $HOME.
+            full_args.push("-H".to_string());
             if self.password.is_some() {
                 // Use `-k` so `sudo` always consumes the password line from stdin
                 // and never forwards it to the child command's stdin.
@@ -1257,6 +1294,7 @@ impl JobContext {
             &actual_args,
             cwd,
             stdin_payload,
+            as_root,
             &self.cancel,
             &self.active_pid,
             move |chunk| {
@@ -1407,7 +1445,7 @@ impl JobContext {
             "flake.lock の変更差分を確認中…",
         );
         if let Some(ref bp) = backup {
-            if let Some(pkg_upd) = self.resolve_package_update_bin()? {
+            if let Some(pkg_upd) = self.resolve_package_update_bin(false)? {
                 let _ = self.run_cmd(
                     &pkg_upd,
                     &[
@@ -1426,22 +1464,30 @@ impl JobContext {
         Ok(backup)
     }
 
-    fn resolve_package_update_bin(&self) -> Result<Option<String>, String> {
-        if Path::new(PACKAGE_UPDATE_BIN).is_file() {
+    fn resolve_package_update_bin(&self, require_sync_ringo: bool) -> Result<Option<String>, String> {
+        let supports_sync = |bin: &str| -> bool {
+            let Ok(out) = Command::new(bin)
+                .arg("--help")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+            else {
+                return false;
+            };
+            if !out.status.success() {
+                return false;
+            }
+            !require_sync_ringo || String::from_utf8_lossy(&out.stdout).contains("sync-ringo")
+        };
+
+        if Path::new(PACKAGE_UPDATE_BIN).is_file() && supports_sync(PACKAGE_UPDATE_BIN) {
             return Ok(Some(PACKAGE_UPDATE_BIN.to_string()));
         }
-        // Fallback: locate in PATH
-        if Command::new("package-update")
-            .arg("--help")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-        {
+        if supports_sync("package-update") {
             return Ok(Some("package-update".to_string()));
         }
-        // Last resort: build .#package-update-rs as update.sh does
+        // Fallback: build .#package-update-rs from the checkout (matches update.sh)
         let nix = resolve_executable(NIX_BIN, "nix");
         let out = self.run_cmd(
             &nix,
@@ -1467,7 +1513,40 @@ impl JobContext {
         Ok(built_dir.map(|p| format!("{p}/bin/package-update")))
     }
 
-    fn step_ringo_packages(&self, range: (f64, f64)) -> Result<(), String> {
+    fn step_ringo_sync(&self, range: (f64, f64)) -> Result<(), String> {
+        self.begin_phase(
+            range.0,
+            range.1,
+            PhaseKind::RingoSync,
+            "GitHub (hatake716/ringo) から Ringo 独自パッケージを同期中…",
+        );
+        self.emit_line(
+            "\n\x1b[1;34m==> GitHub (hatake716/ringo) から Ringo 独自パッケージを同期\x1b[0m",
+        );
+
+        let pkg_upd = self
+            .resolve_package_update_bin(true)?
+            .ok_or_else(|| "package-update コマンドが見つかりませんでした".to_string())?;
+        let root_str = self.nixos_dir.to_string_lossy().into_owned();
+        let needs_root = !is_dir_writable(&self.nixos_dir);
+
+        let sync_res = self.run_cmd(
+            &pkg_upd,
+            &["--root".into(), root_str, "sync-ringo".into()],
+            Some(&self.nixos_dir),
+            needs_root,
+        )?;
+        if sync_res.exit_code != 0 {
+            return Err(format!(
+                "GitHub (hatake716/ringo) からの Ringo 独自パッケージ同期に失敗しました（終了コード: {}）",
+                sync_res.exit_code
+            ));
+        }
+        self.finish_phase("Ringo 独自パッケージの同期完了");
+        Ok(())
+    }
+
+    fn step_ringo_source_locks(&self, range: (f64, f64)) -> Result<(), String> {
         let p1 = range.0 + (range.1 - range.0) * 0.25;
         let p2 = range.0 + (range.1 - range.0) * 0.60;
 
@@ -1477,10 +1556,10 @@ impl JobContext {
             PhaseKind::PackageUpdate,
             "Ringo独自パッケージの整合性を検証中…",
         );
-        self.emit_line("\n\x1b[1;34m==> Ringo独自パッケージを検証・更新\x1b[0m");
+        self.emit_line("\n\x1b[1;34m==> Ringo独自パッケージ（sources.json）を検証・更新\x1b[0m");
 
         let pkg_upd = self
-            .resolve_package_update_bin()?
+            .resolve_package_update_bin(false)?
             .ok_or_else(|| "package-update コマンドが見つかりませんでした".to_string())?;
         let root_str = self.nixos_dir.to_string_lossy().into_owned();
 
@@ -1501,7 +1580,7 @@ impl JobContext {
             p1,
             p2,
             PhaseKind::PackageUpdate,
-            "Ringo独自パッケージの更新候補を確認中…",
+            "Ringo独自パッケージの外部リリース候補を確認中…",
         );
         let check_res = self.run_cmd(
             &pkg_upd,
@@ -1525,7 +1604,7 @@ impl JobContext {
         );
         if upgradable.is_empty() {
             self.emit_line(
-                "\x1b[32m  自動更新対象の独自パッケージは最新です。ローカル独自パッケージを含めて再ビルドへ進みます。\x1b[0m",
+                "\x1b[32m  外部リリース固定対象（sources.json）は最新です。同期済みの独自パッケージを含めて再ビルドへ進みます。\x1b[0m",
             );
         } else {
             self.emit_line(format!(
@@ -1594,15 +1673,17 @@ impl JobContext {
                     self.step_rebuild_switch((0.25, 1.0))
                 }),
             UpdateTarget::RingoPackages => self
-                .step_ringo_packages((0.0, 0.35))
-                .and_then(|()| self.step_rebuild_switch((0.35, 1.0))),
+                .step_ringo_sync((0.0, 0.20))
+                .and_then(|()| self.step_ringo_source_locks((0.20, 0.38)))
+                .and_then(|()| self.step_rebuild_switch((0.38, 1.0))),
             UpdateTarget::All => self
-                .step_nixpkgs((0.0, 0.18))
+                .step_ringo_sync((0.0, 0.14))
+                .and_then(|()| self.step_nixpkgs((0.14, 0.28)))
                 .and_then(|bp| {
                     flake_backup = bp;
-                    self.step_ringo_packages((0.18, 0.32))
+                    self.step_ringo_source_locks((0.28, 0.38))
                 })
-                .and_then(|()| self.step_flatpak((0.32, 0.44), (0.44, 0.54)))
+                .and_then(|()| self.step_flatpak((0.38, 0.47), (0.47, 0.54)))
                 .and_then(|()| self.step_rebuild_switch((0.54, 1.0))),
         };
 
@@ -2541,6 +2622,7 @@ bar-app: 0.5.0 -> 0.6.0 (update)
             ],
             None,
             None,
+            false,
             &cancel,
             &active_pid,
             move |bytes| {
@@ -2578,6 +2660,7 @@ bar-app: 0.5.0 -> 0.6.0 (update)
             ],
             None,
             Some("secret-token"),
+            false,
             &cancel,
             &active_pid,
             |_| {},
@@ -2587,5 +2670,21 @@ bar-app: 0.5.0 -> 0.6.0 (update)
         assert!(started.elapsed() < Duration::from_secs(3));
         assert_eq!(out.exit_code, 7);
         assert!(out.plain_output.contains("got=secret-token"));
+    }
+
+    #[test]
+    fn ringo_upstream_summary_and_sync_progress() {
+        let cfg = r#"{"packages": {"a": {}, "b": {}}}"#;
+        let src = r#"{"claude-desktop": {"version": "19.56994.1"}}"#;
+        let meta = r#"{"schemaVersion": 1, "repo": "https://github.com/hatake716/ringo", "branch": "main", "rev": "aa92c5f505a8d683ab533875c6f8f8cd77edb35a"}"#;
+        let label = parse_ringo_packages_summary(Some(cfg), Some(src), Some(meta));
+        assert!(label.starts_with("ringo@aa92c5f · "));
+        assert!(label.contains("全 2 件"));
+        assert!(label.contains("claude-desktop 19.56994.1"));
+
+        let mut tr = ProgressTracker::new();
+        let s0 = tr.begin_phase(0.0, 0.2, PhaseKind::RingoSync);
+        let s1 = tr.feed_line("Ringo 独自パッケージ同期完了 (https://github.com/hatake716/ringo @ main): initial → aa92c5f505a8");
+        assert!(s1 > s0 && s1 <= 0.2);
     }
 }

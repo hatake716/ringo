@@ -14,6 +14,9 @@ use package_update::repo::{
     build_packages, flake_diff, inventory, load_metadata, package_rows, selected_packages,
     source_status, update_sources, CommandRunner, RealCommandRunner,
 };
+use package_update::ringo_sync::{
+    sync_ringo_packages, GitHubUpstreamTransport, SyncRingoOptions, SyncRingoOutcome,
+};
 
 fn print_stdout_line(line: &str) -> io::Result<()> {
     let mut out = io::stdout().lock();
@@ -33,6 +36,85 @@ async fn run_command(
     if let Command::FlakeDiff { old_lock, new_lock } = command {
         let diff = flake_diff(&old_lock, &new_lock)?;
         print_stdout_line(&diff)?;
+        return Ok(());
+    }
+
+    if let Command::SyncRingo {
+        repo,
+        branch,
+        check,
+        force,
+    } = command
+    {
+        let transport = GitHubUpstreamTransport::new()?;
+        let opts = SyncRingoOptions {
+            repo,
+            branch,
+            check_only: check,
+            force,
+        };
+        let outcome = sync_ringo_packages(root, &opts, &transport).await?;
+        match outcome {
+            SyncRingoOutcome::SkippedDevRepo { repo } => {
+                print_stdout_line(&format!(
+                    "開発元リポジトリ (public-sync 検出) のため、公開リポジトリ ({repo}) からのソース上書き同期をスキップしました（ローカル最新ソースを使用）。"
+                ))?;
+            }
+            SyncRingoOutcome::Checked {
+                repo,
+                branch,
+                current_rev,
+                remote_rev,
+                up_to_date,
+            } => {
+                let cur_short = current_rev
+                    .as_deref()
+                    .map(|s| &s[..s.len().min(12)])
+                    .unwrap_or("untracked");
+                let rem_short = &remote_rev[..remote_rev.len().min(12)];
+                let status = if up_to_date { "current" } else { "update" };
+                print_stdout_line(&format!(
+                    "ringo-upstream ({repo} @ {branch}): {cur_short} -> {rem_short} ({status})"
+                ))?;
+            }
+            SyncRingoOutcome::AlreadyUpToDate { repo, branch, rev } => {
+                let short = &rev[..rev.len().min(12)];
+                print_stdout_line(&format!(
+                    "Ringo リポジトリ ({repo} @ {branch} {short}) は既に最新です。"
+                ))?;
+            }
+            SyncRingoOutcome::Updated {
+                repo,
+                branch,
+                previous_rev,
+                rev,
+                updated_paths,
+                preserved_locks,
+                git_staged,
+            } => {
+                let prev_short = previous_rev
+                    .as_deref()
+                    .map(|s| &s[..s.len().min(12)])
+                    .unwrap_or("initial");
+                let rem_short = &rev[..rev.len().min(12)];
+                print_stdout_line(&format!(
+                    "Ringo 独自パッケージ同期完了 ({repo} @ {branch}): {prev_short} → {rem_short}"
+                ))?;
+                print_stdout_line(&format!(
+                    "  更新対象: {}",
+                    updated_paths.join(", ")
+                ))?;
+                if !preserved_locks.is_empty() {
+                    print_stdout_line(&format!(
+                        "  より新しいローカル版を維持: {}",
+                        preserved_locks.join(", ")
+                    ))?;
+                }
+                if git_staged {
+                    print_stdout_line("  Git リポジトリ上の新規ファイルを Flake 追跡済み (git add -N) にしました。")?;
+                }
+            }
+        }
         return Ok(());
     }
 
@@ -128,7 +210,7 @@ async fn run_command(
         Command::Build { names } => {
             build_packages(root, &names, &config, runner)?;
         }
-        Command::FlakeDiff { .. } => unreachable!(),
+        Command::FlakeDiff { .. } | Command::SyncRingo { .. } => unreachable!(),
     }
     Ok(())
 }
