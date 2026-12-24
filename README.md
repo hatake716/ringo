@@ -4,7 +4,7 @@
 
 # Ringo
 
-**純 Rust 製 Wayland コンポジタ × Liquid Glass UI × 自作 GTK4 アプリ群を備えた NixOS ベースのデスクトップ環境 & OS ディストリビューション**
+**純 Rust 製 Wayland コンポジタ × Liquid Glass UI × 標準搭載 AI エージェント × 自作 GTK4 アプリ群を備えた NixOS ベースのデスクトップ環境 & OS ディストリビューション**
 
 [![NixOS Flake](https://img.shields.io/badge/NixOS-Flake-5277C3?logo=nixos&logoColor=white)](flake.nix)
 [![Rust](https://img.shields.io/badge/Compositor%20%26%20Apps-Pure%20Rust-000000?logo=rust&logoColor=white)](desktop/ringo/shell/ringo-shell-rs/)
@@ -19,10 +19,12 @@
 <p align="center">
   <img src="docs/assets/screenshots/01-desktop-overview.png" alt="Ringo デスクトップ全体" width="100%" />
   <br />
-  <sub>Ringo デスクトップ全体 — かじられていない 20×20 Ringo エンブレム・ノッチ・Liquid Glass ウィジェット・透過 Dock・動的カラー同期</sub>
+  <sub>Ringo デスクトップ全体 — ダークモード既定・透明度 50%・Liquid Glass ノッチ（ぼかしオフ）・初期 5 項目 Dock（拡大率 2.5）・Bento ウィジェット・かじられていない 20×20 Ringo エンブレム</sub>
 </p>
 
 **Ringo** は、`gnome-shell`・`mutter`・`gjs`・`gnome-session`・`gnome-settings-daemon`・`nautilus`・`gnome-control-center`・`gnome-software` などの GNOME ランタイムを一切使わず、**純 systemd ユーザーセッション（`ringo-session`）＋ Smithay 0.7 ベースの純 Rust Wayland コンポジタ（`ringo-shell`）＋ GTK4 layer-shell デスクトップ UI（`ringo-shell-ui`）＋純 Rust / GTK4・libadwaita 製標準アプリ群**で構成されたデスクトップ環境および NixOS ディストリビューションです。
+
+初期インストール直後から **Chromium・Codex・Claude Code・Antigravity（各 CLI およびデスクトップアプリ）** を標準搭載しており、初回起動ツアーガイドとプロンプト駆動の **Ringo SPモード** により、AI エージェントと対話しながらお使いの PC に合わせて安全に環境を成長させられます。
 
 > **Note**: このリポジトリは開発用リポジトリから Ringo 環境・汎用 OS モジュール・独自アプリ群のみを自動抽出・サニタイズして一方向同期している公開リポジトリです。
 
@@ -33,13 +35,26 @@
 ### 1. 純 Rust Wayland コンポジタ & Liquid Glass デスクトップ
 
 - **GNOME ランタイム完全脱依存**: `ringo-session` → `org.ringo.Shell@user.service` → `ringo-session.target` の純 systemd ユーザーセッションで、`ringo-shell`（Smithay 0.7）と `ringo-shell-ui`（GTK4 layer-shell）が直接起動します。
-- **20×20 かじられていない Ringo エンブレム統一 & 5 色アクセント同期**: [`ringo-emblem-grid.txt`](desktop/ringo/shell/ringo-common/assets/ringo-emblem-grid.txt) を単一ソース（SSOT）として、メニューバー左上・`greetd` + `tuigreet` ログイン画面・Plymouth 起動画面・`fastfetch`・「このコンピュータについて」・対話型インストーラーまで統一適用し、5 色アクセントを自動同期します。
-- **Liquid Glass・ノッチ・Dock・ウィジェット**: ライト/ダーク両対応のリアルタイム GLES Liquid Glass シェーダー、カレンダー・メディア連動ノッチ、拡大・ドラッグ＆ドロップ並び替え対応の透過 Dock、時計・カレンダー・天気・世界時計のデスクトップウィジェットを備えます。
+- **20×20 かじられていない Ringo エンブレム統一 & 5 色アクセント同期**: [`ringo-emblem-grid.txt`](desktop/ringo/shell/ringo-common/assets/ringo-emblem-grid.txt) を単一ソース（SSOT）として、メニューバー左上・`greetd` + `tuigreet` ログイン画面・Plymouth 起動画面・`fastfetch`・「このコンピュータについて」・ツアーガイド・ピクセルアート起動画面／対話型インストーラーまで統一適用し、5 色アクセントを自動同期します。
+- **洗練された初期デスクトップ設定**: 新規インストール直後から **ダークモード**・**外観透明度 50%**・**Liquid Glass ノッチ（背景ぼかしオフ）**・**拡大率 2.5 のシンプル 5 項目 Dock**（Spotlight → ターミナル → システム設定 → システム管理 → Files(RS)）・**Wi-Fi 有効**・**トラックパッドのナチュラルスクロール有効**で即座に使い始められます。
 - **省メモリ & 二段 OOM 保護**: GPU ごと単一共有の壁紙キャッシュ（`GpuWallpaperCache`）、GUI アプリの `app.slice` 分離、`systemd.oomd` + `earlyoom` の二段 OOM 保護、ネイティブ `org.freedesktop.impl.portal.Background`（`ringo.portal`）とアプリ別通知制御により、RAM 8 GB ノート PC でも軽快かつ安定して動作します。
 
 ---
 
-### 2. 自動タイリング・Files(RS)・Ringo Terminal
+### 2. 初回起動ツアーガイド & AI エージェント標準搭載
+
+<p align="center">
+  <img src="docs/assets/screenshots/09-welcome-tour.png" alt="Ringo ツアーガイド（初回起動ガイド）" width="100%" />
+  <br />
+  <sub>Ringo ツアーガイド (`ringo-tour-rs`) — 初回ログイン時に自動表示され、Ringo の特徴・初回一括アップデート・AI 保守プロンプト例・手動保守手順を案内</sub>
+</p>
+
+- **初回起動グラフィカルツアーガイド (`ringo-tour-rs`)**: インストール後の初回ログイン時に自動起動し、全 6 ステップで Ringo OS の特徴・基本操作・初回推奨アクション（ソフトウェアアップデートの一括実行）・AI エージェントを活用した日常保守／アプリ導入・手動保守手順をわかりやすく案内します。
+- **AI エージェント & Chromium を初期搭載**: RAM 8 GB ノート PC 向けの標準構成（`#ringo` / `#ringo-8gb`）に、最初から **Chromium・Codex・Claude Code・Antigravity（各 CLI およびデスクトップアプリ）** を同梱しています。ツアーガイド内から具体的な保守・アプリ追加プロンプトをコピーし、各 AI エージェントや設定画面をワンクリックで起動できます。
+
+---
+
+### 3. 自動タイリング・Files(RS)・Ringo Terminal
 
 <p align="center">
   <img src="docs/assets/screenshots/02-terminal-and-files.png" alt="Files(RS) と Ringo Terminal の自動タイリング表示" width="100%" />
@@ -53,7 +68,7 @@
 
 ---
 
-### 3. Ringo ソフトウェア（App Store 風ソフトウェアストア）
+### 4. Ringo ソフトウェア（App Store 風ソフトウェアストア）
 
 <p align="center">
   <img src="docs/assets/screenshots/03-software-store.png" alt="Ringo ソフトウェアストア" width="100%" />
@@ -66,35 +81,52 @@
 
 ---
 
-### 4. システム設定・外観カスタマイズ & 17 機能 Ringo SPモード
+### 5. システム設定・外観カスタマイズ・ソフトウェアアップデート & プロンプト駆動 Ringo SPモード
 
 <p align="center">
   <img src="docs/assets/screenshots/04-system-settings-appearance.png" alt="システム設定（外観・テーマパレット）" width="100%" />
   <br />
-  <sub>システム設定「外観」 — ライト/ダーク/自動・動的アクセント・100 種類のカラーテーマ・Liquid Glass 透過度・デフォルト壁紙 9 枚</sub>
+  <sub>システム設定「外観」 — ダーク既定・動的マルチカラー／手動 100 テーマ・16bit ピクセルアートアイコン切替・Liquid Glass 透明度 50%・デフォルト壁紙 9 枚</sub>
 </p>
 
-- **アプリ内完結の統合システム設定 (`system-settings-rs`)**: 外観・メニューバー・ノッチ・デスクトップと Dock・ディスプレイ・ネットワーク・Bluetooth・サウンド・通知・アプリごとの通知（バックグラウンド実行と双方向同期）・キーボード・オンラインアカウント・プリンター・電源・システム・**ソフトウェアアップデート**（Flatpak / nixpkgs / Ringo独自パッケージ / 一括のワンクリック更新＋`nixos-rebuild switch`、進捗バー＆ライブターミナル表示）を 1 つの GTK4 アプリで統合管理します。
-- **自在な外観とカラー同期**: 壁紙から自動抽出する Matugen 動的配色、固定アクセント、100 種類の人気カラーテーマ（Tokyo Night / Catppuccin / Kanagawa / Flexoki / Gruvbox / Oxocarbon 等）、アプリアイコンスタイル切替（デフォルト / アクセント連動 16bit ピクセルアート）、デフォルト壁紙 9 枚を備え、全自作 GTK4 アプリ・ノッチ・端末・ログイン画面までリアルタイム同期します。
-- **AI エージェント標準搭載 & プロンプト駆動の Ringo SPモード (`modules/ringo-profile.nix`)**:
-  - 既定（`#ringo` / `#ringo-8gb`）は RAM 8 GB ノート PC でも軽快に動く省メモリ構成でありながら、**Chromium・Codex・Claude Code・Antigravity（各 CLI およびデスクトップアプリ）** を最初から搭載しています。
-  - GPU 最適化（Intel / AMD / NVIDIA）・複数マウント & MD RAID (0/1/5/6/10)・GPU 連動 VM 加速（VFIO + Looking Glass / VirGL 3D）・Steam ゲーム環境・ローカル LLM（Strata）・分散レンダー（BlendFarm）・冷却/周辺機器・制作/開発追加アプリなどの全 17 カテゴリは、システム設定「システム → Ringo SPモード」から項目をクリックして表示される **AI エージェント依頼プロンプト** を Codex / Claude Code / Antigravity へ渡すだけで、お使いの PC 実機に合わせた安全な診断・編集・検証まで一貫して構成できます。
+<p align="center">
+  <img src="docs/assets/screenshots/12-software-update.png" alt="システム設定（ソフトウェアアップデート）" width="100%" />
+  <br />
+  <sub>システム設定「ソフトウェアアップデート」 — Flatpak / nixpkgs / Ringo 独自パッケージ / 一括アップデートをワンクリックで更新＆<code>nixos-rebuild switch</code> 反映</sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/screenshots/10-system-settings-sp-mode.png" alt="システム設定（Ringo SPモード 一覧）" width="100%" />
+  <br />
+  <sub>システム設定「システム → Ringo SPモード」 — 標準搭載 AI エージェント起動導線と 17 カテゴリのワークステーション拡張メニュー</sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/screenshots/11-system-settings-sp-mode-prompt.png" alt="システム設定（Ringo SPモード AI 依頼プロンプト）" width="100%" />
+  <br />
+  <sub>Ringo SPモード詳細 — 項目をクリックすると実機調査から構成・検証まで指示済みの AI エージェント依頼プロンプトを表示し、ワンクリックでコピー可能</sub>
+</p>
+
+- **アプリ内完結の統合システム設定 (`system-settings-rs`)**: 全 22 パネル（Wi-Fi・Bluetooth・ネットワーク・通知・アプリごとの通知・サウンド・システム・**ソフトウェアアップデート**・外観・メニューバー／ノッチ・アクセシビリティ・デスクトップと Dock・画面・ロック画面・プライバシー・オンラインアカウント・キーボード・マウス・トラックパッド・プリンター・省エネルギー・アプリケーション）を 1 つの GTK4 アプリで統合管理します。
+- **自在な外観とカラー同期**: 壁紙から自動抽出する Matugen 動的マルチカラー配色、固定アクセント、100 種類の人気カラーテーマ（Tokyo Night / Catppuccin / Kanagawa / Flexoki / Gruvbox / Oxocarbon 等）、アプリアイコンスタイル切替（デフォルト / アクセント連動 16bit ピクセルアート）、Liquid Glass 透明度・Dock 透明度＆拡大率調整、デフォルト壁紙 9 枚を備え、全自作 GTK4 アプリ・ノッチ・端末・ログイン画面までリアルタイム同期します。
+- **プロンプト駆動の Ringo SPモード (`modules/ringo-profile.nix`)**:
+  - GPU 最適化（Intel / AMD / NVIDIA・単体/デュアル）・高メモリビルド最適化・複数マウント & MD RAID (0/1/5/6/10)・GPU 連動 VM 加速（VFIO + Looking Glass / VirGL 3D）・Steam ゲーム環境・ローカル LLM（Strata）・分散レンダー（BlendFarm）・冷却/周辺機器・制作/開発追加アプリなどの全 17 カテゴリは、静的なオン/オフ切替ではなく、**各項目をクリックして表示される AI エージェント依頼プロンプト**を Codex / Claude Code / Antigravity へ渡すだけで、実機ハードウェア診断から宣言的構成・ビルド検証まで一貫して最適化できます。
 
 ---
 
-### 5. Ringo Spotlight（統合検索・AI 質問ランチャー）
+### 6. Ringo Spotlight（統合検索・AI 質問ランチャー）
 
 <p align="center">
   <img src="docs/assets/screenshots/05-spotlight.png" alt="Ringo Spotlight" width="100%" />
   <br />
-  <sub>Ringo Spotlight — アプリ・ローカルファイル・音楽・アクション・設定・Web・AI 質問を単一オーバーレイで検索</sub>
+  <sub>Ringo Spotlight — アプリ・ローカルファイル・音楽・アクション・設定・Web・AI 質問を単一 Liquid Glass オーバーレイで検索</sub>
 </p>
 
 - **Ringo Spotlight (`spotlight-rs` / `nix-spotlight`)**: ネイティブ高速ローカルファイル検索、アプリ起動履歴・利用頻度学習、音楽再生検索、電卓・システムアクション、各種設定へのダイレクトジャンプ、AI エージェントへの質問を Liquid Glass オーバーレイ 1 つで実行できます。
 
 ---
 
-### 6. 標準 Rust/GTK4 アプリ群 & システム管理
+### 7. 標準 Rust/GTK4 アプリ群 & システム管理
 
 <p align="center">
   <img src="docs/assets/screenshots/06-apps-suite.png" alt="Ringo テキストエディターと電卓" width="100%" />
@@ -105,24 +137,30 @@
 <p align="center">
   <img src="docs/assets/screenshots/07-system-manager.png" alt="システム管理（アクティビティモニター）" width="100%" />
   <br />
-  <sub>システム管理 — CPU・メモリ・マルチ GPU・ローカル LLM・ストレージ監視、ファン制御、通信セキュリティを統合</sub>
+  <sub>システム管理 — CPU・メモリ・マルチ GPU・ローカル LLM・ストレージ監視、ファン曲線制御、AI 利用枠、通信セキュリティ・速度測定を統合</sub>
 </p>
 
-- **標準アプリをすべて純 Rust + GTK4/libadwaita で内製**: テキストエディター（マルチタブ・検索置換）、関数電卓、画像ビューアー、Poppler PDF ビューアー、このコンピュータについて、**初回起動ツアーガイド（Ringo ツアーガイド）**、ミュージック（GTK4 UI + ヘッドレス `cliamp-daemon-rs`）、AirDrop（LocalSend / KDE Connect 統合）、Android ミラーリング、AI エージェント共有記憶マネージャー（[`docs/AGENT-MEMORY.md`](docs/AGENT-MEMORY.md)）。
-- **システム管理 (`system-manager-rs`)**: CPU・RAM・マルチ GPU（VRAM / 温度 / 使用率）・ローカル LLM（Strata）・ストレージをリアルタイム監視するアクティビティ画面に加え、汎用 hwmon ファン曲線制御（Fan Studio）・AI 利用枠・送受信パケット監視・不審通信検知・通信速度測定を 1 つのアプリに統合しています。
+- **標準アプリをすべて純 Rust + GTK4/libadwaita で内製**: テキストエディター（マルチタブ・検索置換）、関数電卓、画像ビューアー、Poppler PDF ビューアー、このコンピュータについて、**初回起動ツアーガイド (`ringo-tour-rs`)**、ミュージック（GTK4 UI + ヘッドレス `cliamp-daemon-rs`）、AirDrop（LocalSend / KDE Connect 統合）、Android ミラーリング、AI エージェント共有記憶マネージャー（[`docs/AGENT-MEMORY.md`](docs/AGENT-MEMORY.md)）。
+- **システム管理 (`system-manager-rs`)**: マルチハードウェア移植対応の CPU・RAM・マルチ GPU（VRAM / 温度 / 使用率）・ローカル LLM（Strata）・ストレージリアルタイム監視に加え、汎用 hwmon ファン曲線制御（Fan Studio）・AI サービス利用枠表示・送受信パケット監視（詳細モーダル対応）・不審通信検知・Cloudflare HTTPS 通信速度測定を 1 つのアプリに統合しています。
 
 ---
 
-### 7. ハイブリッド UEFI / Legacy BIOS 対話型インストーラー
+### 8. ピクセルアート起動画面 & ハイブリッド UEFI / Legacy BIOS 対話型インストーラー
 
 <p align="center">
-  <img src="docs/assets/screenshots/08-installer.png" alt="Ringo OS 対話型ターミナルインストーラー" width="100%" />
+  <img src="docs/assets/screenshots/13-installer-boot.png" alt="Ringo OS インストールメディア ピクセルアート GRUB 起動画面" width="100%" />
   <br />
-  <sub>Ringo OS 対話型ターミナルインストーラー（外部クレート 0 の純 Rust 実装・16 GB USB 対応ハイブリッド ISO）</sub>
+  <sub>Ringo OS インストールメディア起動画面 — ピクセルアート Ringo エンブレム＆タイトルの専用 GRUB ブートメニュー</sub>
 </p>
 
-- **オフライン完結対応のハイブリッド ISO (`#installer-iso`)**: 起動すると `cage + foot`（DRM 非対応環境は Linux VT へ自動フォールバック）上で 20×20 Ringo エンブレム＆大型 `Ringo` ロゴ付きの対話型インストーラー（`ringo-installer` v1.3.0）が立ち上がります。
-- 7 ステップの質問（言語・キーボード配列・タイムゾーン・地域・ユーザー/管理者設定・パスワード・ディスク選択）に答えるだけで、Chromium・Codex・Claude Code・Antigravity（CLI & デスクトップ）入りのクリーンな汎用 Ringo Flake を `/etc/nixos` へ **100% オフラインで導入完結**できます。既存データがあるディスクでは**ディスク全消去**または**空きパーティション／未割り当て領域を選んでのデュアルブート導入（GRUB2 + `os-prober`・既存 ESP `/boot/efi` 共有）**を選択でき、起動後は「システム設定 → システム → Ringo SPモード」の AI プロンプトから PC に合わせた拡張を依頼できます。
+<p align="center">
+  <img src="docs/assets/screenshots/08-installer.png" alt="Ringo OS 対話型ターミナルインストーラー v1.3.0" width="100%" />
+  <br />
+  <sub>Ringo OS 対話型ターミナルインストーラー v1.3.0（Step 1〜7・ピクセルアートロゴ＆背景・外部クレート 0 の純 Rust 実装・約 5.5 GiB ハイブリッド ISO）</sub>
+</p>
+
+- **オフライン完結対応のハイブリッド ISO (`#installer-iso`、約 5.5 GiB / 16 GB USB 対応)**: 起動すると Ringo ピクセルアートデザインの GRUB ブートメニューを経て、`cage + foot`（DRM 非対応環境は Linux VT へ自動フォールバック）上で 20×20 Ringo エンブレム＆ピクセルフォント `Ringo` ロゴ付きの対話型インストーラー（`ringo-installer` v1.3.0）が立ち上がります。
+- **7 ステップ質問 & デュアルブート対応**: 言語・キーボード配列・タイムゾーン・地域・ユーザー/管理者設定・パスワード・インストール先ディスクの 7 ステップに答えるだけで、Chromium・Codex・Claude Code・Antigravity（CLI & デスクトップ）入りのクリーンな汎用 Ringo Flake を `/etc/nixos` へ **100% オフラインで導入完結**できます。既存データがあるディスクでは **ディスク全消去** または **空きパーティション／未割り当て領域を選んでのデュアルブート導入（GRUB2 + `os-prober`・既存 ESP `/boot/efi` 共有）** を選択でき、初回ログイン後はツアーガイドと「システム設定 → システム → Ringo SPモード」から AI エージェントへ PC 最適化を依頼できます。
 
 ---
 
@@ -138,8 +176,8 @@
 | `ringo-software-rs` | ソフトウェア — Flatpak AppStream / Flathub 対応の GTK4/libadwaita ソフトウェアストア |
 | `ringo-tour-rs` | Ringo ツアーガイド — 初回起動時に自動表示されるグラフィカルな特徴・使い方・一括アップデート・AI 保守／手動保守ガイド |
 | `spotlight-rs` | Ringo Spotlight — アプリ・ローカルファイル・音楽・計算・AI 質問ランチャー |
-| `system-settings-rs` | システム設定 — 外観・ディスプレイ・ネットワーク・Bluetooth・キーボード・ノッチ・ソフトウェアアップデート・SPモード等を統合管理 |
-| `system-manager-rs` | システム管理 — リソース監視・ファン制御・通信セキュリティ統合アプリ |
+| `system-settings-rs` | システム設定 — 全 22 パネル（外観・ノッチ・Dock・ネットワーク・Bluetooth・ソフトウェアアップデート・プロンプト駆動 SPモード等）を統合管理 |
+| `system-manager-rs` | システム管理 — マルチハードウェア対応のリソース監視・ファン曲線制御・AI 利用枠・通信セキュリティ＆速度測定統合アプリ |
 | `about-this-computer-rs` | このコンピュータについて |
 | `ringo-calculator-rs` | 電卓（GTK4/libadwaita・関数計算対応） |
 | `ringo-text-editor-rs` | テキストエディター（GTK4/libadwaita・マルチタブ） |
@@ -151,11 +189,12 @@
 | `agent-memory-rs` / `agent-memory-manager-rs` | AI エージェント共有記憶 MCP サーバー・CLI・GUI マネージャー（[`docs/AGENT-MEMORY.md`](docs/AGENT-MEMORY.md)） |
 | `google-calendar-rs` / `google-maps-rs` / `google-photos-rs` / `kindle-rs` / `youtube-desktop-rs` | Web アプリ専用 Chromium ランチャー群 |
 
-### スタンドアロン独自アプリ・OS ツール (`apps/`)
+### スタンドアロン独自アプリ・OS ツール (`apps/`・`pkgs/`)
 
 | パッケージ名 | 概要 |
 |---|---|
-| `ringo-installer-rs` | Ringo OS 対話型ターミナルインストーラー（純 Rust・外部クレート 0） |
+| `ringo-installer-rs` | Ringo OS 対話型ターミナルインストーラー v1.3.0（純 Rust・外部クレート 0・デュアルブート＆ピクセルアート対応） |
+| `claude-desktop` | Claude デスクトップアプリ（Ringo 独自パッケージ自動更新対象） |
 | `x-viewer-rs` | X ビューアー（GTK4 + WebKitGTK 6.0、ライト/ダーク両対応） |
 | `elecom-mouse-rs` | ELECOM IST PLUS マウス設定 GUI/CLI |
 | `steel-legend-rgb-rs` | ASRock B550M Steel Legend 照明制御 GUI/CLI |
@@ -196,7 +235,7 @@
 
 > **前提条件・推奨スペック**
 > - 対象アーキテクチャ: **x86_64 (amd64)**
-> - 空きストレージ: **40〜50 GB 以上**（ビルド中間キャッシュ + 出力 ISO 約 8.3 GiB）
+> - 空きストレージ: **40〜50 GB 以上**（ビルド中間キャッシュ + 出力 ISO 約 5.5 GiB）
 > - メモリ: **8 GB 以上（16 GB 推奨）**（Rust 製コンポジタ・GTK4 アプリ群をソースからビルドするため）
 > - 書き込み用 USB メモリ: **16 GB 以上**
 >
@@ -351,15 +390,16 @@ nix build github:hatake716/ringo#installer-iso
 - **Windows**
   - [Rufus](https://rufus.ie/)（書き込み方式の確認画面では **「DD イメージモードで書き込む」** を選択）または [balenaEtcher](https://etcher.balena.io/) で 16 GB 以上の USB メモリへ書き込みます。
 
-書き込んだ USB メモリから PC を起動すると、対話型インストーラーが自動で立ち上がります。
+書き込んだ USB メモリから PC を起動すると、ピクセルアート起動画面から対話型インストーラーが自動で立ち上がります。
 
 ### 3. 独自アプリを個別にビルド・試用する
 
 ```bash
-# 例: Ringo Terminal / Files(RS) / ソフトウェアストア / X ビューアー
+# 例: Ringo Terminal / Files(RS) / ソフトウェアストア / ツアーガイド / X ビューアー
 nix build github:hatake716/ringo#ringo-terminal-rs
 nix build github:hatake716/ringo#ringo-files-rs
 nix build github:hatake716/ringo#ringo-software-rs
+nix build github:hatake716/ringo#ringo-tour-rs
 nix build github:hatake716/ringo#x-viewer-rs
 ```
 
@@ -403,6 +443,6 @@ Copyright © 2026 hatake716
 |---|---|
 | **GPL-3.0-or-later** | `ringo-shell-rs`（コンポジタ・UI・IPC）、`ringo-liquid-glass-rs`、`ringo-menu-bar-rs`、`ringo-global-menu-rs` |
 | **GPL-2.0-or-later** | `ringo-dock-rs`、`apps/steel-legend-rgb`（[`COPYING`](apps/steel-legend-rgb/COPYING)） |
-| **MIT** ([`LICENSES/MIT.txt`](LICENSES/MIT.txt)) | `ringo-common`、`ringo-tools-rs`、`ringo-notch-rs`、`ringo-files-rs`、`ringo-terminal-rs`、`gtk-apps-rs`、`spotlight-rs`、`music-rs`、`web-launchers-rs`、`ringo-installer-rs`、`x-viewer-rs`、`elecom-mouse`、`services-rs`、`cleanup-temp-rs`、`package-update-rs`、`steam-dual-gpu-rs`、`strata-rs` 等 |
+| **MIT** ([`LICENSES/MIT.txt`](LICENSES/MIT.txt)) | `ringo-common`、`ringo-tools-rs`、`ringo-notch-rs`、`ringo-files-rs`、`ringo-terminal-rs`、`gtk-apps-rs`（`system-settings`・`system-manager`・`ringo-software`・`ringo-tour` 等）、`spotlight-rs`、`music-rs`、`web-launchers-rs`、`ringo-installer-rs`、`x-viewer-rs`、`elecom-mouse`、`services-rs`、`cleanup-temp-rs`、`package-update-rs`、`steam-dual-gpu-rs`、`strata-rs` 等 |
 
 ※ `pkgs/` 配下の外部パッケージレシピ・パッチおよびサードパーティ製資産・壁紙・テーマは、各アップストリームのライセンスに従います。
