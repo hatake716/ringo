@@ -1163,7 +1163,7 @@ pub const BUILTIN_SHORTCUTS: &[ShortcutDef] = &[
     ShortcutDef {
         id: "panel_airdrop",
         category: "パネル・設定",
-        label: "AirDrop (共有)",
+        label: "ファイル共有",
         default_bindings: &["<Super><Control>s"],
         default_command: Some("airdrop"),
     },

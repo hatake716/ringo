@@ -61,7 +61,7 @@ pub fn can_send_airdrop(paths: &[PathBuf], in_trash: bool) -> bool {
 pub fn open_airdrop(paths: &[PathBuf]) -> Result<(), OpsError> {
     if !can_send_airdrop(paths, false) {
         return Err(OpsError(
-            "AirDrop requires one or more existing regular files outside Trash.".to_string(),
+            "File Sharing requires one or more existing regular files outside Trash.".to_string(),
         ));
     }
     let mut abs_paths = Vec::with_capacity(paths.len());

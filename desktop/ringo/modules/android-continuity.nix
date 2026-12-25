@@ -4,7 +4,7 @@
 #
 #   iPhone ミラーリング            Android ミラーリング (apps/android-mirroring、scrcpy)
 #   連係カメラ                     端末のカメラを v4l2loopback の仮想カメラへ流す
-#   AirDrop                        AirDrop (apps/airdrop、KDE Connect の共有)
+#   AirDrop                        ファイル共有 (apps/airdrop-rs、KDE Connect の共有)
 #   ユニバーサルクリップボード     KDE Connect のクリップボード同期 (設定不要)
 #   iPhone の通知 / 着信           KDE Connect の通知 + Shell 拡張の表示
 #   iPhone を探す                  KDE Connect の findmyphone
@@ -31,7 +31,7 @@ let
   cameraLabel = acCfg.virtualCameraLabel;
 
   # KDE Connect の実装 (modules/packages.nix が設定する kdeconnect-rs) には
-  # Nautilus 拡張や kdeconnect-app は含まれないため、右クリックの「AirDrop で送信…」
+  # Nautilus 拡張や kdeconnect-app は含まれないため、右クリックの「ファイル共有で送信…」
   # と項目が重複しない。
 
   # v4l2loopback のパッケージには、カーネルツリーの modules.* インデックスファイルと
@@ -62,7 +62,7 @@ lib.mkIf sp.features.androidContinuity {
   # コントロールセンターや通知から呼ぶと、動いていなくても立ち上がる。
   services.dbus.packages = [ androidMirroring ];
 
-  # AirDrop をログイン中のグラフィカルセッションで常駐させ、ウィンドウを
+  # ファイル共有をログイン中のグラフィカルセッションで常駐させ、ウィンドウを
   # 開かなくても LocalSend の受信を待ち受ける (--background)。受信要求が
   # 来ると確認画面のために窓を開く (黙って保存はしない)。
   #
@@ -81,7 +81,7 @@ lib.mkIf sp.features.androidContinuity {
   #   - graphical-session.target および ringo-desktop-settings.service の後に起動し、
   #     画面環境と GTK CSS / アクセントカラー設定が整ってから立ち上げる。
   systemd.user.services.airdrop = lib.mkIf acCfg.airdropBackground {
-    description = "AirDrop LocalSend 受信のバックグラウンド待受け";
+    description = "ファイル共有（LocalSend 受信のバックグラウンド待受け）";
     documentation = [ "man:systemd.service(5)" ];
     partOf = [ "graphical-session.target" ];
     wantedBy = [ "graphical-session.target" ];

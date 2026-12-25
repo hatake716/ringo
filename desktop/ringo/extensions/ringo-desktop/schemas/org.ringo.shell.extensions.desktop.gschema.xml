@@ -55,7 +55,7 @@
         macOS 27 のシステム設定 > 外観 にある Liquid Glass のスライダーに
         あたる。0.0 で最も透明、1.0 で最も色付き (不透明寄り) になる。
         メニューバー、メニュー、コントロールセンター、通知、OSD、Dock の
-        地の色がこの値に従う (換算式は lib/glass.js)。Spotlight・AirDrop・
+        地の色がこの値に従う (換算式は lib/glass.js)。Spotlight・ファイル共有・
         このコンピュータについての面も、各アプリの glass.py が従わせる。
       </description>
     </key>

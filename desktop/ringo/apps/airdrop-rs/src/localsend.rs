@@ -334,7 +334,7 @@ fn load_or_create_identity(
             .map_err(|e| e.to_string())?;
         params
             .distinguished_name
-            .push(rcgen::DnType::CommonName, "AirDrop LocalSend");
+            .push(rcgen::DnType::CommonName, "Ringo File Sharing LocalSend");
         let key_pair = rcgen::KeyPair::generate().map_err(|e| e.to_string())?;
         let cert = params.self_signed(&key_pair).map_err(|e| e.to_string())?;
         install_private_file(&key_file, key_pair.serialize_pem().as_bytes())
@@ -517,9 +517,9 @@ impl LocalSendClient {
         let st = self.inner.state.lock().unwrap();
         let host = hostname_short();
         DeviceInfo {
-            alias: format!("{host} AirDrop"),
+            alias: format!("{host} ファイル共有"),
             version: "2.2".into(),
-            device_model: "Ringo AirDrop".into(),
+            device_model: "Ringo ファイル共有".into(),
             device_type: "desktop".into(),
             fingerprint: st.fingerprint.clone(),
             port: st.port,
@@ -574,7 +574,7 @@ impl LocalSendClient {
             }
         }
         let msg = if enabled {
-            "LocalSend で受信できます（AirDrop が動いている間）"
+            "LocalSend で受信できます（ファイル共有が動いている間）"
         } else {
             "LocalSend の受信はオフです"
         };
@@ -659,7 +659,7 @@ impl LocalSendClient {
 
         let err = self.error_message();
         let status = if err.is_empty() {
-            "LocalSend で受信できます（AirDrop が動いている間）".into()
+            "LocalSend で受信できます（ファイル共有が動いている間）".into()
         } else {
             err
         };
@@ -1613,7 +1613,7 @@ impl LocalSendClient {
                 self.emit(LocalSendEvent::DirectDone {
                     id: req_id,
                     ok: false,
-                    message: "AirDrop が起動していません".into(),
+                    message: "ファイル共有が起動していません".into(),
                 });
                 return;
             }
@@ -1712,7 +1712,7 @@ impl LocalSendClient {
                 return Err("自分自身には接続できません".into());
             }
             if self.inner.stop.load(Ordering::Relaxed) {
-                return Err("AirDrop を終了しました".into());
+                return Err("ファイル共有を終了しました".into());
             }
             st.direct_targets.insert(key.clone(), peer);
         }
@@ -1803,7 +1803,7 @@ fn write_http_request<W: Write>(
             let mut buf = vec![0u8; BLOCK];
             while remaining > 0 {
                 if stop.load(Ordering::Relaxed) {
-                    return Err("AirDrop を終了しました".into());
+                    return Err("ファイル共有を終了しました".into());
                 }
                 let to_read = (remaining as usize).min(BLOCK);
                 let n = file.read(&mut buf[..to_read]).map_err(|e| e.to_string())?;

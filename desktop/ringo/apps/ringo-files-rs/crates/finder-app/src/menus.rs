@@ -750,7 +750,7 @@ pub fn show_context_menu(
         s_open.append(Some(&tr("Open With…")), Some("win.open-with"));
         s_open.append(Some(&tr("Quick Look")), Some("win.quick-look"));
         if can_send_airdrop(&state.selected, state.in_trash) {
-            s_open.append(Some(&tr("AirDrop")), Some("win.airdrop"));
+            s_open.append(Some(&tr("File Sharing")), Some("win.airdrop"));
         }
         menu.append_section(None, &s_open);
 

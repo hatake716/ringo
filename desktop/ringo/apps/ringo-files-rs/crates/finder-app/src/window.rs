@@ -3013,7 +3013,7 @@ impl WindowInner {
         if let Err(e) = open_airdrop(&selected) {
             dialogs::show_error_dialog(
                 Some(self.window.upcast_ref()),
-                &tr("AirDrop"),
+                &tr("File Sharing"),
                 &e.to_string(),
             );
         }

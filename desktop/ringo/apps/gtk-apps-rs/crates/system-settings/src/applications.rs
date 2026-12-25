@@ -104,7 +104,7 @@ const TRACKED_SYSTEMD_BG_APPS: &[TrackedSystemdBgApp] = &[
     TrackedSystemdBgApp {
         unit: "airdrop.service",
         app_id: "org.nixos.AirDrop",
-        fallback_name: "AirDrop",
+        fallback_name: "ファイル共有",
         fallback_icon: "org.nixos.AirDrop",
     },
     TrackedSystemdBgApp {

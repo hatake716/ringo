@@ -213,11 +213,11 @@ impl ControlCenter {
         }
         conn_card.append(&bt_btn);
 
-        // AirDrop row
+        // File Sharing row
         let (air_btn, _, _) = make_live_btn(
             "ringo-cc-group-row",
-            "AirDrop",
             "ファイル共有",
+            "端末と送受信",
             "network-transmit-receive-symbolic",
         );
         {

@@ -190,7 +190,7 @@ mod tests {
     #[test]
     fn metadata_classification_prefers_dir_and_mime_then_extension() {
         assert_eq!(
-            DownloadFileKind::from_file_metadata("AirDrop", Some("inode/directory"), true),
+            DownloadFileKind::from_file_metadata("ファイル共有", Some("inode/directory"), true),
             DownloadFileKind::Directory
         );
         assert_eq!(

@@ -24,7 +24,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 const APP_ID: &str = "org.nixos.AirDrop";
-const APP_NAME: &str = "AirDrop";
+const APP_NAME: &str = "ファイル共有";
 const KDECONNECT_APP_ID: &str = "org.kde.kdeconnect.app.desktop";
 const STYLE_CSS: &str = include_str!("style.css");
 
@@ -77,7 +77,7 @@ fn download_dir_default() -> PathBuf {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
         PathBuf::from(home).join("Downloads")
     });
-    base.join("AirDrop")
+    base.join("ファイル共有")
 }
 
 struct DeviceTile {

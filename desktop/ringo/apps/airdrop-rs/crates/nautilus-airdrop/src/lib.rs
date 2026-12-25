@@ -10,7 +10,7 @@ use gio::prelude::*;
 use glib::translate::*;
 
 pub const MENU_ITEM_NAME: &str = "AirDropExtension::SendFiles";
-pub const MENU_LABEL: &str = "AirDrop で送信…";
+pub const MENU_LABEL: &str = "ファイル共有で送信…";
 
 #[repr(C)]
 pub struct NautilusFileInfo {
@@ -176,7 +176,7 @@ pub fn launch_airdrop(paths: &[PathBuf], command: Option<&Path>) -> bool {
     let cmdline = format!("{} %F", quoted.to_string_lossy());
     if let Ok(info) = gio::AppInfo::create_from_commandline(
         &cmdline,
-        Some("AirDrop"),
+        Some("ファイル共有"),
         gio::AppInfoCreateFlags::SUPPORTS_STARTUP_NOTIFICATION,
     ) {
         let gfiles: Vec<gio::File> = paths.iter().map(gio::File::for_path).collect();

@@ -101,7 +101,7 @@ macos-desktop 拡張が持つ。
 | GTK3 | `lib/appearance.js` | `gtk-theme` を `Ringo-Light` / `Ringo-Dark` へ。規則は `~/.config/gtk-3.0/gtk.css` (USER 優先度) にあり、色は `@liquid_*` の名前だけで書く。名前の値は各テーマの `gtk-3.0/gtk.css` が持つ (desktop/ringo/ui/gtk-palette.py がビルドで分ける)。Flatpak にも見せるため、`apply-ringo-desktop` がテーマを `~/.local/share/themes` へ写し、全体の上書き設定 `xdg-data/themes:ro` で各アプリの `$XDG_DATA_HOME/themes` に重ねる (flatpak 1.16.6 `common/flatpak-context.c:3346-3378`)。テーマが名前を持たないとき (ハイコントラスト・`GTK_THEME`・Tweaks・古いバックアップ) のために、GTK3 のキーテーマ `~/.themes/Default`・`Emacs` に「代わりのパレット」(名前をそのテーマの標準の色へ当てる) を入れ、`~/.themes:ro` で Flatpak にも見せる。キーテーマは優先度が最も低く、WhiteSur-*-macOS が名前を持つときは使われない。`gtk-key-theme` が空の文字列だとキーテーマを読まないので、ログインで空なら既定の `Default` に戻す |
 | アイコン | `lib/appearance.js` | `icon-theme` を `Ringo-Icons-Light` / `Ringo-Icons-Dark` へ |
 | GTK4 / libadwaita | GTK | `~/.config/gtk-4.0/gtk.css` の `@media`。ポータルから外観を受け取れない素の GTK 4 アプリ (X11 など) のために、補助スクリプトがホストの `settings.ini` に `gtk-interface-color-scheme` を書く (下の行) |
-| 自作アプリ | 各アプリ | FORCE_DARK をやめ、自前の GtkCssProvider を `gtk-interface-color-scheme` に束ねて `@media`。Spotlight・AirDrop・このコンピュータについては、面の濃さも `glass-tint` から作る 2 つ目の provider で Liquid Glass のスライダーに従う (5 章) |
+| 自作アプリ | 各アプリ | FORCE_DARK をやめ、自前の GtkCssProvider を `gtk-interface-color-scheme` に束ねて `@media`。Spotlight・ファイル共有・このコンピュータについては、面の濃さも `glass-tint` から作る 2 つ目の provider で Liquid Glass のスライダーに従う (5 章) |
 | Qt (Kvantum / qt5ct / qt6ct)・fcitx5 の候補窓・kdeglobals・GTK3/GTK4 の settings.ini | 補助スクリプト `ringo-appearance-apply light\|dark` | ファイルのキーを書き換える。`lib/appearance.js` が切り替えのたびに、`apply-ringo-desktop` がログインのたびに呼ぶ。ホストの GTK 4 の `settings.ini` にだけ `gtk-interface-color-scheme=light` / `dark` も書く。Flatpak のアプリにも届く: グローバルの上書き `xdg-config/gtk-4.0:ro` により、サンドボックスの中ではホストの `~/.config/gtk-4.0` が私有の `~/.var/app/<ID>/config/gtk-4.0` の上に重なる (flatpak 1.16.6 `common/flatpak-context.c:3346-3377`)。入っている GTK 4 のランタイムは 4.20.4 と 4.22.5 でこのキーを知っており、Wayland ではポータルの値が勝つので害は無い。4.20 より前のランタイムが入ると、そのアプリは起動のたびに `Unknown key` を出す (ホストだけに書いても避けられない)。起動中の Qt アプリは CopyQ (`copyq.service` を起こし直す) を除いて、起動し直すまで前の外観のまま |
 | Kdenlive | 補助スクリプト `ringo-appearance-apply`・`apply-ringo-desktop` | Kdenlive は kdeglobals ではなく自分の設定 (Flatpak では `~/.var/app/org.kde.kdenlive/config/kdenlive-flatpakrc`) の `[UiSettings]` の配色で描く。入っている 26.08 は KF6 の KColorSchemeManager に任せていて `ColorScheme` (配色の ID) だけを読み書きし (メニューの「既定」はキーを消し、そのときは kdeglobals の配色になる)、26.04 は `ColorSchemePath` (ファイル名) だった。BreezeDark のままだとライトでは Kvantum の明るい部品と暗い一覧・白い記号が混ざるので、補助スクリプトが外観に合わせて両方のキーに `RingoLight` / `RingoDark` (`desktop/themes/kde-colors`) を書き、書いた値を印 `MacOSAppearanceColorSchemePath` に残す。書き換えるのは、印が無ければ 2 つのキーが無い・空・初めての起動の既定 (BreezeDark)・この 2 つのときだけ、印があれば `ColorScheme` が印のまま (`ColorSchemePath` は印のままか無い) のときだけ。変わっていれば Kdenlive の「設定 > カラーテーマ」で選んだもの (「既定」も) として、印を `chosen-in-kdenlive` に替えて以後は触らない。印は Kdenlive が初めての起動を終えてから (`[version]` の組がある) 付ける。26.08 は初めての起動のたびに歓迎画面が `ColorScheme=BreezeDark` を書くので (src/dialogs/splash.cpp)、初めての起動のあいだは BreezeDark で、次のログインか外観の切り替えで macOS の配色になる。配色ファイルは `apply-ringo-desktop` が `~/.local/share/color-schemes` へ置き、全体の上書き `xdg-data/color-schemes:ro` で Flatpak に見せる (無いうちは補助スクリプトが名前を書かない)。形は Kvantum (上の行)。窓枠を信号にするため、`apply-ringo-desktop` がアプリ個別の上書きに `sockets=!wayland;x11;` と `QT_QPA_PLATFORM=xcb` を足して XWayland で動かす (Wayland の Qt は窓枠を自分で描き、灰色の丸のボタンになる。X11 の窓枠は mutter-x11-frames が GTK 4 と `~/.config/gtk-4.0/gtk.css` で描く)。XWayland の枠なしの窓 (歓迎画面) は、角丸の効果が Chromium の影の余白と取り違えないよう、窓の持ち主のプロセスで見分ける (`lib/chromium-process.js`)。Wayland へ戻すには `flatpak override --user --socket=wayland --unset-env=QT_QPA_PLATFORM org.kde.kdenlive` (上書きに画面の項目があれば触らない)。起動中の Kdenlive は起こし直さない (次に開いたときから) |
 | fcitx5 本体 (サーバー側の候補窓) | fcitx5 | `Theme=` は外観に合わせて `ringo-appearance-apply` が書く (ライト `ringo-glass-light` / ダーク `ringo-glass`)。`DarkTheme=ringo-glass` と `UseDarkTheme=True` は固定 (fcitx5 はポータルの color-scheme で自分で切り替える) |
@@ -286,7 +286,7 @@ xnulinux の2枚の画像で、同じ壁紙の上に Dock の上端が4pxずれ�
 (白 0.92) より明るいので見えており、変えていない。ビルド中に
 `tests/test-glass.js` が両外観でつまみと量が別の色かを確かめる。
 
-### 自作アプリのガラスの面 (Spotlight・AirDrop・このコンピュータについて)
+### 自作アプリのガラスの面 (Spotlight・ファイル共有・このコンピュータについて)
 
 2026-10-04 から、3 つのアプリの半透明の面も同じスライダーに従う。それまでは
 各アプリの `style.css` の固定の濃さ (ライト 0.96 / 0.94 / 0.94、ダーク
@@ -296,7 +296,7 @@ xnulinux の2枚の画像で、同じ壁紙の上に Dock の上端が4pxずれ�
 | 面 | ライト | ダーク |
 |---|---|---|
 | 不透明度 | `0.62 + 0.35t` (Shell の浮いた面と同じ) | `0.75 + 0.22t` |
-| 地の色 | `rgb(246, 246, 248)` | Spotlight `rgb(32, 35, 43)`・AirDrop `rgb(26, 28, 36)`・このコンピュータについて `rgb(28, 30, 38)` (各アプリの従来の色) |
+| 地の色 | `rgb(246, 246, 248)` | Spotlight `rgb(32, 35, 43)`・ファイル共有 `rgb(26, 28, 36)`・このコンピュータについて `rgb(28, 30, 38)` (各アプリの従来の色) |
 
 ダークの下限を Shell より上げたのは、暗い地は白い窓の上で明るくなり、白い字
 との差がすぐ縮むため。0.62 では純白の字でも比が 4.5〜4.8 しか出ず、艶 (上辺の
@@ -306,7 +306,7 @@ xnulinux の2枚の画像で、同じ壁紙の上に Dock の上端が4pxずれ�
 透明の端を白い窓の上に置くと読みにくいのは従来から (上の「Shell の面」)。
 
 仕組み: 各アプリの `glass.py` (3 つとも同じ中身) が、`style.css` の provider の
-1 段上の優先度 (Spotlight 601、AirDrop・このコンピュータについて 802) に、面の
+1 段上の優先度 (Spotlight 601、ファイル共有・このコンピュータについて 802) に、面の
 `background-color` だけを書いた provider を重ね、`glass-tint` が変わるたびに
 作り直す。外観は `style.css` と同じく `@media` を `gtk-interface-color-scheme`
 に束ねる。拡張のスキーマはシステムの既定の場所に無いので、ラッパー
@@ -346,7 +346,7 @@ macOS 26 以降のメニューバーは透明で、記号の色は外観では�
   候補は `#0088ff` の地に白い字で、GNOME のアクセントに従わない
   (`theme.conf` に `[AccentColorField]` を置かない)。ダークの `ringo-glass`
   は前からアクセントに従う (変えていない)。
-- **AirDrop** (`apps/airdrop/style.css`): 注意の文字は `#763500` (表の橙
+- **ファイル共有** (`apps/airdrop/style.css`): 注意の文字は `#763500` (表の橙
   `#ff8d28` は 11px の文字で 2.3:1)。2026-10-04 に `#b25000` からさらに
   落とした。不透明な色の字は面が透けても一緒に暗くならず、`#b25000` は
   透明の端の黒い窓の上で 1.7:1 だった (`#763500` で 3.1:1)。橙ではなく暗い
@@ -390,7 +390,7 @@ macOS 26 以降のメニューバーは透明で、記号の色は外観では�
   すべてに効く。
 - 表に行の無い値 (android-continuity の `stylesheet-light.css` の中間の
   濃さ、App Store の `app-store.css` の色の組) は、各ファイルが自分で決めて、
-  理由を注記に書いてある。Spotlight・このコンピュータについて・AirDrop の面の
+  理由を注記に書いてある。Spotlight・このコンピュータについて・ファイル共有の面の
   不透明度は、2026-10-04 から 5 章の「自作アプリのガラスの面」の式に従う。
 
 ## 7. ライトモードを足したときにダークで変わったこと

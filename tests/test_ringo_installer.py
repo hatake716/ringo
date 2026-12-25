@@ -355,6 +355,16 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertIn("linux-ringo", boot_nix)
         self.assertIn("ntsync", boot_nix)
 
+        # Confirm AirDrop UI rename to 「ファイル共有」 is baked into ISO flake-src
+        airdrop_desktop = (
+            src_dir / "desktop" / "ringo" / "apps" / "airdrop" / "org.nixos.AirDrop.desktop"
+        ).read_text(encoding="utf-8")
+        self.assertIn("Name=ファイル共有", airdrop_desktop)
+        overlays_rs = (
+            src_dir / "desktop" / "ringo" / "shell" / "ringo-shell-rs" / "crates" / "ringo-ui" / "src" / "overlays.rs"
+        ).read_text(encoding="utf-8")
+        self.assertIn('"ファイル共有"', overlays_rs)
+
         # Confirm ringo-8gb uses dedicated 7.4.0-ringo kernel
         mod_dir_proc = subprocess.run(
             [

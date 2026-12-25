@@ -140,7 +140,7 @@
   <sub>システム管理 — CPU・メモリ・マルチ GPU・ローカル LLM・ストレージ監視、ファン曲線制御、AI 利用枠、通信セキュリティ・速度測定を統合</sub>
 </p>
 
-- **標準アプリをすべて純 Rust + GTK4/libadwaita で内製**: テキストエディター（マルチタブ・検索置換）、関数電卓、画像ビューアー、Poppler PDF ビューアー、このコンピュータについて、**初回起動ツアーガイド (`ringo-tour-rs`)**、ミュージック（GTK4 UI + ヘッドレス `cliamp-daemon-rs`）、AirDrop（LocalSend / KDE Connect 統合）、Android ミラーリング、AI エージェント共有記憶マネージャー（[`docs/AGENT-MEMORY.md`](docs/AGENT-MEMORY.md)）。
+- **標準アプリをすべて純 Rust + GTK4/libadwaita で内製**: テキストエディター（マルチタブ・検索置換）、関数電卓、画像ビューアー、Poppler PDF ビューアー、このコンピュータについて、**初回起動ツアーガイド (`ringo-tour-rs`)**、ミュージック（GTK4 UI + ヘッドレス `cliamp-daemon-rs`）、ファイル共有（LocalSend / KDE Connect 統合）、Android ミラーリング、AI エージェント共有記憶マネージャー（[`docs/AGENT-MEMORY.md`](docs/AGENT-MEMORY.md)）。
 - **システム管理 (`system-manager-rs`)**: マルチハードウェア移植対応の CPU・RAM・マルチ GPU（VRAM / 温度 / 使用率）・ローカル LLM（Strata）・ストレージリアルタイム監視に加え、汎用 hwmon ファン曲線制御（Fan Studio）・AI サービス利用枠表示・送受信パケット監視（詳細モーダル対応）・不審通信検知・Cloudflare HTTPS 通信速度測定を 1 つのアプリに統合しています。
 
 ---
@@ -184,7 +184,7 @@
 | `ringo-image-viewer-rs` | 画像ビューアー（GTK4/libadwaita） |
 | `ringo-pdf-viewer-rs` | PDF ビューアー（GTK4/libadwaita + Poppler） |
 | `cliamp-music-rs` / `cliamp-daemon-rs` | ミュージック GTK4 フロントエンド & ヘッドレス音楽再生デーモン |
-| `airdrop-rs` | AirDrop（LocalSend / KDE Connect 統合） |
+| `airdrop-rs` | ファイル共有（LocalSend / KDE Connect 統合） |
 | `android-mirroring-rs` | Android ミラーリング GUI |
 | `agent-memory-rs` / `agent-memory-manager-rs` | AI エージェント共有記憶 MCP サーバー・CLI・GUI マネージャー（[`docs/AGENT-MEMORY.md`](docs/AGENT-MEMORY.md)） |
 | `google-calendar-rs` / `google-maps-rs` / `google-photos-rs` / `kindle-rs` / `youtube-desktop-rs` | Web アプリ専用 Chromium ランチャー群 |

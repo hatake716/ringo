@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=AirDrop
+Name=ファイル共有
 Comment=KDE Connect と LocalSend で近くの端末とファイルや文字を送受信します
 Comment[en]=Send and receive files and text with nearby devices via KDE Connect and LocalSend
 Exec=airdrop %F
@@ -11,5 +11,5 @@ Terminal=false
 StartupNotify=true
 StartupWMClass=org.nixos.AirDrop
 Categories=Network;FileTransfer;
-Keywords=airdrop;share;send;receive;localsend;kdeconnect;android;phone;送信;受信;共有;スマートフォン;
+Keywords=ファイル共有;file sharing;airdrop;share;send;receive;localsend;kdeconnect;android;phone;送信;受信;共有;スマートフォン;
 X-GNOME-SingleWindow=true
