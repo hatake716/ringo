@@ -72,8 +72,9 @@ in
     pkgs.localPackages.linux-ringo.passthru.linuxPackages
       or (pkgs.linuxPackagesFor pkgs.localPackages.linux-ringo);
 
-  # linux-ringo は CONFIG_FIREWIRE=n / CONFIG_ATA_SFF=n でレガシー FireWire / PATA /
-  # SFF-SATA を排除しているため、initrd の必須モジュール候補からも除外する (ahci / nvme は維持)。
+  # linux-ringo は CONFIG_FIREWIRE=n / CONFIG_ATA_SFF=n / CONFIG_SCSI_HPSA=n / CONFIG_FUSION=n /
+  # CONFIG_MEGARAID_*=n / CONFIG_SCSI_AACRAID=n / CONFIG_SCSI_SMARTPQI=n でレガシー FireWire・PATA・
+  # SFF-SATA およびエンタープライズ RAID/SAS HBA を排除しているため、initrd の必須モジュール候補からも除外する (ahci / nvme は維持)。
   boot.initrd.availableKernelModules = lib.genAttrs [
     "ata_piix"
     "ohci1394"
@@ -114,6 +115,18 @@ in
     "sata_uli"
     "sata_via"
     "sata_vsc"
+    "hpsa"
+    "mptspi"
+    "mptfc"
+    "mptsas"
+    "mptscsih"
+    "mptbase"
+    "megaraid"
+    "megaraid_mbox"
+    "megaraid_mm"
+    "megaraid_sas"
+    "aacraid"
+    "smartpqi"
   ] (_: lib.mkForce false);
 
   # Wine / Proton / Steam から /dev/ntsync へ直接アクセス可能にする。

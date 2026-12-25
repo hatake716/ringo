@@ -479,6 +479,23 @@ class RingoInstallerTests(unittest.TestCase):
             )
             self.assertEqual(offline_eval.stdout.strip(), "7.4.0-ringo")
 
+        # Confirm disabled enterprise RAID/SAS modules are excluded from installer initrd
+        initrd_mods_proc = subprocess.run(
+            [
+                "nix",
+                "eval",
+                "--json",
+                "--no-update-lock-file",
+                f"{REPO_ROOT}#nixosConfigurations.ringo-installer.config.boot.initrd.availableKernelModules",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        initrd_mods = json.loads(initrd_mods_proc.stdout)
+        self.assertNotIn("hpsa", initrd_mods)
+        self.assertNotIn("mptspi", initrd_mods)
+
 
 if __name__ == "__main__":
     unittest.main()
