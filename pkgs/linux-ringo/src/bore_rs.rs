@@ -1,0 +1,842 @@
+// SPDX-License-Identifier: GPL-2.0
+//! Ringo BORE-RS CPU Scheduler — full in-kernel Rust implementation of the
+//! Burst-Oriented Response Enhancer (BORE) scheduler for Linux 7.4.
+//!
+//! All scheduling math, burst accounting, penalty smoothing, slice rescaling,
+//! wakeup credit calculation, slice-protection policy, preemption policy,
+//! burst-cache averaging, and ancestor/group inheritance logic live here in
+//! Rust (`bore_core.rs` + `bore_rs.rs`). The companion C file
+//! `kernel/sched/bore_ffi.c` provides only thin FFI wrappers around private
+//! C macros and inline helpers in `kernel/sched/sched.h`.
+
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use kernel::bindings;
+use kernel::ffi::{c_int, c_ulong};
+use kernel::prelude::*;
+
+include!("bore_core.rs");
+
+/// Log prefix used by `kernel::pr_info!` for this built-in Rust crate.
+const __LOG_PREFIX: &[u8] = b"bore_rs\0";
+
+/// Runtime sysctl toggle for BORE (`0` = disabled, `1` = enabled).
+#[no_mangle]
+pub static sched_bore: AtomicU8 = AtomicU8::new(DEFAULT_SCHED_BORE);
+
+/// Runtime sysctl selecting burst penalty inheritance mode (`0`, `1`, `2`).
+#[no_mangle]
+pub static sched_burst_inherit_type: AtomicU8 = AtomicU8::new(DEFAULT_BURST_INHERIT_TYPE);
+
+/// Runtime sysctl controlling slice protection bypass level (`0..=3`).
+#[no_mangle]
+pub static sched_burst_protect_slice_lv: AtomicU8 = AtomicU8::new(DEFAULT_BURST_PROTECT_SLICE_LV);
+
+/// Runtime sysctl controlling binary smoothing shift for burst restarts (`0..=3`).
+#[no_mangle]
+pub static sched_burst_smoothness: AtomicU8 = AtomicU8::new(DEFAULT_BURST_SMOOTHNESS);
+
+/// Runtime sysctl controlling log2 burst penalty offset (`0..=63`).
+#[no_mangle]
+pub static sched_burst_penalty_offset: AtomicU8 = AtomicU8::new(DEFAULT_BURST_PENALTY_OFFSET);
+
+/// Runtime sysctl controlling fixed-point burst penalty scale (`0..=4095`).
+#[no_mangle]
+pub static sched_burst_penalty_scale: AtomicU32 = AtomicU32::new(DEFAULT_BURST_PENALTY_SCALE);
+
+/// Runtime sysctl controlling burst cache lifetime in nanoseconds.
+#[no_mangle]
+pub static sched_burst_cache_lifetime: AtomicU32 = AtomicU32::new(DEFAULT_BURST_CACHE_LIFETIME_NS);
+
+/// Runtime sysctl capping sleep wakeup credit in microseconds (`0` = disabled).
+#[no_mangle]
+pub static sched_credit_cap_us: AtomicU32 = AtomicU32::new(DEFAULT_CREDIT_CAP_US);
+
+#[inline]
+fn bore_enabled() -> bool {
+    sched_bore.load(Ordering::Relaxed) != 0
+}
+
+#[inline]
+fn read_once_u64(ptr: *const u64) -> u64 {
+    // SAFETY: Caller guarantees `ptr` points to an aligned, valid `u64` field.
+    unsafe { core::ptr::read_volatile(ptr) }
+}
+
+#[inline]
+fn write_once_u64(ptr: *mut u64, val: u64) {
+    // SAFETY: Caller guarantees `ptr` points to an aligned, writable `u64` field.
+    unsafe { core::ptr::write_volatile(ptr, val) }
+}
+
+#[inline]
+fn read_once_u32(ptr: *const u32) -> u32 {
+    // SAFETY: Caller guarantees `ptr` points to an aligned, valid `u32` field.
+    unsafe { core::ptr::read_volatile(ptr) }
+}
+
+#[inline]
+fn set_static_key(key_id: u32, enable: bool) {
+    // SAFETY: `bore_ffi_set_static_key` accepts any `BORE_KEY_*` identifier.
+    unsafe { bindings::bore_ffi_set_static_key(key_id, enable) };
+}
+
+/// SAFETY: Caller must guarantee `p` is a valid non-null `task_struct` pointer.
+#[inline]
+unsafe fn task_bore_prio(p: *mut bindings::task_struct) -> u8 {
+    // SAFETY: `p` is valid per caller contract.
+    let (static_prio, penalty) = unsafe { ((*p).static_prio, (*p).bore.penalty) };
+    calc_effective_prio(
+        static_prio,
+        bindings::bore_consts_BORE_MAX_RT_PRIO as i32,
+        penalty,
+        bore_enabled(),
+    )
+}
+
+/// SAFETY: Caller must hold the appropriate rq lock if `p->se.on_rq != 0`.
+unsafe fn reweight_task_by_prio(p: *mut bindings::task_struct, prio: u8) {
+    // SAFETY: `p` is valid per caller contract.
+    if unsafe { bindings::bore_ffi_task_is_idle_policy(p) } {
+        return;
+    }
+
+    let (weight, inv_weight) = calc_load_weight(i32::from(prio));
+    let mut lw = bindings::load_weight {
+        weight: weight as c_ulong,
+        inv_weight,
+    };
+
+    // SAFETY: `p` is valid per caller contract.
+    if unsafe { (*p).se.on_rq } != 0 {
+        // SAFETY: `stop_update` prevents re-entrant burst updates during
+        // `reweight_task_fair()` -> `update_curr_fair()`.
+        unsafe {
+            (*p).bore.stop_update = true;
+            bindings::bore_ffi_reweight_task_fair(p, core::ptr::addr_of_mut!(lw));
+            (*p).bore.stop_update = false;
+        }
+    } else {
+        // SAFETY: Task is not on a runqueue, so updating its load weight fields directly is safe.
+        unsafe {
+            (*p).se.load.weight = lw.weight;
+            (*p).se.load.inv_weight = lw.inv_weight;
+        }
+    }
+}
+
+/// SAFETY: Caller must guarantee `p` is a valid non-null `task_struct` pointer.
+unsafe fn update_penalty(p: *mut bindings::task_struct) {
+    // SAFETY: `p` is valid per caller contract.
+    let prev_prio = unsafe { task_bore_prio(p) };
+    // SAFETY: `p` is valid per caller contract.
+    let (curr_p, prev_p, flags) =
+        unsafe { ((*p).bore.curr_penalty, (*p).bore.prev_penalty, (*p).flags) };
+    let is_kthread = (flags & bindings::bore_consts_BORE_PF_KTHREAD) != 0;
+
+    // SAFETY: `p` is valid per caller contract.
+    unsafe {
+        (*p).bore.penalty = calc_updated_penalty(curr_p, prev_p, is_kthread);
+    }
+
+    // SAFETY: `p` is valid per caller contract.
+    let new_prio = unsafe { task_bore_prio(p) };
+    if new_prio != prev_prio {
+        // SAFETY: Caller holds task/rq context matching `bore_run`/`bore_sleep`/`bore_yield`/`bore_fork`.
+        unsafe { reweight_task_by_prio(p, new_prio) };
+    }
+}
+
+/// SAFETY: Caller must guarantee `p` is a valid non-null `task_struct` pointer.
+unsafe fn restart_burst(p: *mut bindings::task_struct) {
+    let smoothness = sched_burst_smoothness.load(Ordering::Relaxed);
+    // SAFETY: `p` is valid per caller contract.
+    let (curr_p, prev_p) = unsafe { ((*p).bore.curr_penalty, (*p).bore.prev_penalty) };
+    let smoothed = binary_smooth(u32::from(curr_p), u32::from(prev_p), smoothness) as u16;
+    // SAFETY: `p` is valid per caller contract.
+    unsafe {
+        (*p).bore.prev_penalty = smoothed;
+        (*p).bore.curr_penalty = 0;
+        (*p).bore.burst_time = 0;
+        update_penalty(p);
+    }
+}
+
+/// SAFETY: Caller must guarantee `p` is a valid non-null `task_struct` pointer.
+unsafe fn stop_is_voluntary(p: *mut bindings::task_struct) -> bool {
+    // SAFETY: `p` is valid per caller contract.
+    if unsafe { bindings::bore_ffi_task_in_iowait(p) } {
+        return true;
+    }
+    // SAFETY: `p` is valid per caller contract.
+    let state = read_once_u32(unsafe { core::ptr::addr_of!((*p).__state) });
+    if (state & bindings::bore_consts_BORE_FORCED_STOP_MASK) != 0 {
+        return false;
+    }
+    // SAFETY: `p` is valid per caller contract.
+    !unsafe { bindings::bore_ffi_task_cgroup_frozen(p) }
+}
+
+/// SAFETY: Caller must hold RCU read lock and pass a valid `p`.
+unsafe fn has_more_children(p: *mut bindings::task_struct, limit: u32) -> bool {
+    let mut thread = p;
+    let mut count = 0u32;
+    let mut thread_count = 0u32;
+
+    loop {
+        // SAFETY: RCU read lock is held by caller; `thread` is a valid task.
+        let mut child = unsafe { bindings::bore_ffi_first_child_rcu(thread) };
+        while !child.is_null() {
+            // SAFETY: `child` is RCU-protected and non-null.
+            if unsafe { bindings::bore_ffi_real_parent_access(child) } != thread {
+                break;
+            }
+            count += 1;
+            if count > limit {
+                return true;
+            }
+            // SAFETY: `child` is still RCU-protected and belongs to `thread->children`.
+            child = unsafe { bindings::bore_ffi_next_child_rcu(thread, child) };
+        }
+        // SAFETY: RCU read lock is held; walk thread group ring bounded by `BURST_CACHE_THREAD_LIMIT`.
+        thread = unsafe { bindings::bore_ffi_next_thread(thread) };
+        thread_count += 1;
+        if thread.is_null() || thread == p || thread_count >= BURST_CACHE_THREAD_LIMIT {
+            break;
+        }
+    }
+
+    false
+}
+
+/// SAFETY: Caller must hold RCU read lock; `bc` and `leader` must be valid.
+unsafe fn update_burst_cache(
+    bc: *mut bindings::bore_bc,
+    leader: *mut bindings::task_struct,
+    count: u32,
+    total: u32,
+    now: u64,
+) {
+    // SAFETY: `leader` is valid per caller contract.
+    let leader_penalty = unsafe { (*leader).bore.penalty };
+    let new_val = BoreBc::updated_value(leader_penalty, count, total, now);
+    // SAFETY: `bc` is valid per caller contract.
+    write_once_u64(unsafe { core::ptr::addr_of_mut!((*bc).value) }, new_val);
+}
+
+/// SAFETY: Caller must hold RCU read lock and pass a valid `p`.
+unsafe fn update_subtree_cache(p: *mut bindings::task_struct, use_leaves: bool, now: u64) {
+    // SAFETY: `p` is valid per caller contract.
+    let leader = unsafe { (*p).group_leader };
+    if leader.is_null() {
+        return;
+    }
+
+    let mut thread = p;
+    let mut count = 0u32;
+    let mut total = 0u32;
+    let mut scan_count = 0u32;
+    let mut thread_count = 0u32;
+
+    'outer: loop {
+        // SAFETY: RCU read lock is held by caller.
+        let mut child = unsafe { bindings::bore_ffi_first_child_rcu(thread) };
+        while !child.is_null() {
+            // SAFETY: `child` is RCU-protected and non-null.
+            if unsafe { bindings::bore_ffi_real_parent_access(child) } != thread {
+                break;
+            }
+            if count >= BURST_CACHE_SAMPLE_LIMIT || scan_count >= BURST_CACHE_SCAN_LIMIT {
+                break 'outer;
+            }
+            scan_count += 1;
+
+            let mut sample = child;
+            if use_leaves {
+                let mut depth = 0u32;
+                while depth < BURST_CACHE_SCAN_LIMIT {
+                    // SAFETY: RCU read lock is held; descend child list boundedly.
+                    let next = unsafe { bindings::bore_ffi_first_child_rcu(sample) };
+                    if next.is_null() {
+                        break;
+                    }
+                    sample = next;
+                    depth += 1;
+                }
+            }
+
+            // SAFETY: `sample` is RCU-protected and non-null.
+            if unsafe { bindings::bore_ffi_task_is_fair_eligible(sample) } {
+                count += 1;
+                // SAFETY: `sample` is valid under RCU.
+                total = total.wrapping_add(u32::from(unsafe { (*sample).bore.penalty }));
+            }
+
+            // SAFETY: `child` is valid under RCU.
+            child = unsafe { bindings::bore_ffi_next_child_rcu(thread, child) };
+        }
+
+        // SAFETY: RCU read lock is held.
+        thread = unsafe { bindings::bore_ffi_next_thread(thread) };
+        thread_count += 1;
+        if thread.is_null() || thread == p || thread_count >= BURST_CACHE_THREAD_LIMIT {
+            break;
+        }
+    }
+
+    // SAFETY: `leader` is valid under RCU.
+    unsafe {
+        update_burst_cache(
+            core::ptr::addr_of_mut!((*leader).bore.subtree),
+            leader,
+            count,
+            total,
+            now,
+        );
+    }
+}
+
+/// SAFETY: Caller must hold RCU read lock and pass a valid `parent`.
+unsafe fn inherit_from_parent(
+    mut parent: *mut bindings::task_struct,
+    clone_flags: u64,
+    now: u64,
+) -> u32 {
+    if (clone_flags & u64::from(bindings::bore_consts_BORE_CLONE_PARENT)) != 0 {
+        // SAFETY: RCU read lock is held by caller.
+        parent = unsafe { bindings::bore_ffi_real_parent_rcu(parent) };
+    }
+    if parent.is_null() {
+        return 0;
+    }
+    // SAFETY: `parent` is valid under RCU.
+    let leader = unsafe { (*parent).group_leader };
+    if leader.is_null() {
+        return 0;
+    }
+    let lifetime = sched_burst_cache_lifetime.load(Ordering::Relaxed);
+    // SAFETY: `leader` is valid under RCU.
+    let bc = unsafe { core::ptr::addr_of_mut!((*leader).bore.subtree) };
+    // SAFETY: `bc` points to `leader->bore.subtree`.
+    let raw = read_once_u64(unsafe { core::ptr::addr_of!((*bc).value) });
+    if BoreBc::is_expired(raw, now, lifetime) {
+        // SAFETY: RCU read lock is held; `parent` is valid.
+        unsafe { update_subtree_cache(parent, false, now) };
+    }
+    // SAFETY: `bc` points to `leader->bore.subtree`.
+    u32::from(BoreBc::penalty(read_once_u64(unsafe {
+        core::ptr::addr_of!((*bc).value)
+    })))
+}
+
+/// SAFETY: Caller must hold RCU read lock and pass a valid `parent`.
+unsafe fn inherit_from_ancestor_hub(
+    parent: *mut bindings::task_struct,
+    clone_flags: u64,
+    now: u64,
+) -> u32 {
+    let lifetime = sched_burst_cache_lifetime.load(Ordering::Relaxed);
+    let mut ancestor = parent;
+    let mut known_children = 0u32;
+
+    if (clone_flags & u64::from(bindings::bore_consts_BORE_CLONE_PARENT)) != 0 {
+        // SAFETY: RCU read lock is held.
+        ancestor = unsafe { bindings::bore_ffi_real_parent_rcu(ancestor) };
+        known_children = 1;
+    }
+
+    let mut steps = 0u32;
+    while !ancestor.is_null() && steps < BURST_CACHE_SCAN_LIMIT {
+        // SAFETY: RCU read lock is held; `ancestor` is valid.
+        let next = unsafe { bindings::bore_ffi_real_parent_rcu(ancestor) };
+        if next.is_null() || next == ancestor {
+            break;
+        }
+        // SAFETY: `ancestor` is valid under RCU.
+        let leader = unsafe { (*ancestor).group_leader };
+        if leader.is_null() {
+            break;
+        }
+        // SAFETY: `leader` is valid under RCU.
+        let raw = read_once_u64(unsafe { core::ptr::addr_of!((*leader).bore.subtree.value) });
+        if !BoreBc::is_expired(raw, now, lifetime) {
+            break;
+        }
+        // SAFETY: RCU read lock is held; `ancestor` is valid.
+        if unsafe { has_more_children(ancestor, known_children) } {
+            break;
+        }
+        ancestor = next;
+        known_children = 1;
+        steps += 1;
+    }
+
+    if ancestor.is_null() {
+        return 0;
+    }
+    // SAFETY: `ancestor` is valid under RCU.
+    let leader = unsafe { (*ancestor).group_leader };
+    if leader.is_null() {
+        return 0;
+    }
+    // SAFETY: `leader` is valid under RCU.
+    let bc = unsafe { core::ptr::addr_of_mut!((*leader).bore.subtree) };
+    // SAFETY: `bc` points to `leader->bore.subtree`.
+    let raw = read_once_u64(unsafe { core::ptr::addr_of!((*bc).value) });
+    if BoreBc::is_expired(raw, now, lifetime) {
+        // SAFETY: RCU read lock is held; `ancestor` is valid.
+        unsafe { update_subtree_cache(ancestor, true, now) };
+    }
+    // SAFETY: `bc` points to `leader->bore.subtree`.
+    u32::from(BoreBc::penalty(read_once_u64(unsafe {
+        core::ptr::addr_of!((*bc).value)
+    })))
+}
+
+/// SAFETY: Caller must hold RCU read lock and pass a valid `parent`.
+unsafe fn inherit_from_thread_group(parent: *mut bindings::task_struct, now: u64) -> u32 {
+    // SAFETY: `parent` is valid under RCU.
+    let leader = unsafe { (*parent).group_leader };
+    if leader.is_null() {
+        return 0;
+    }
+    let lifetime = sched_burst_cache_lifetime.load(Ordering::Relaxed);
+    // SAFETY: `leader` is valid under RCU.
+    let bc = unsafe { core::ptr::addr_of_mut!((*leader).bore.group) };
+    // SAFETY: `bc` points to `leader->bore.group`.
+    let raw = read_once_u64(unsafe { core::ptr::addr_of!((*bc).value) });
+
+    if BoreBc::is_expired(raw, now, lifetime) {
+        let mut sibling = leader;
+        let mut count = 0u32;
+        let mut total = 0u32;
+        let mut scan_count = 0u32;
+
+        loop {
+            if count >= BURST_CACHE_SAMPLE_LIMIT || scan_count >= BURST_CACHE_SCAN_LIMIT {
+                break;
+            }
+            scan_count += 1;
+            // SAFETY: `sibling` is valid under RCU.
+            if unsafe { bindings::bore_ffi_task_is_fair_eligible(sibling) } {
+                count += 1;
+                // SAFETY: `sibling` is valid under RCU.
+                total = total.wrapping_add(u32::from(unsafe { (*sibling).bore.penalty }));
+            }
+            // SAFETY: RCU read lock is held.
+            sibling = unsafe { bindings::bore_ffi_next_thread(sibling) };
+            if sibling.is_null() || sibling == leader {
+                break;
+            }
+        }
+
+        // SAFETY: `bc` and `leader` are valid under RCU.
+        unsafe { update_burst_cache(bc, leader, count, total, now) };
+    }
+
+    // SAFETY: `bc` points to `leader->bore.group`.
+    u32::from(BoreBc::penalty(read_once_u64(unsafe {
+        core::ptr::addr_of!((*bc).value)
+    })))
+}
+
+/// SAFETY: Caller must hold RCU read lock and pass a valid `parent`.
+unsafe fn inherited_penalty(
+    parent: *mut bindings::task_struct,
+    clone_flags: u64,
+    now: u64,
+) -> u32 {
+    if (clone_flags & u64::from(bindings::bore_consts_BORE_CLONE_THREAD)) != 0 {
+        // SAFETY: RCU read lock is held; `parent` is valid.
+        return unsafe { inherit_from_thread_group(parent, now) };
+    }
+    match sched_burst_inherit_type.load(Ordering::Relaxed) {
+        // SAFETY: RCU read lock is held; `parent` is valid.
+        1 => unsafe { inherit_from_parent(parent, clone_flags, now) },
+        // SAFETY: RCU read lock is held; `parent` is valid.
+        2 => unsafe { inherit_from_ancestor_hub(parent, clone_flags, now) },
+        _ => 0,
+    }
+}
+
+/// Populates a Linux `struct load_weight` for the given BORE effective priority.
+///
+/// # Safety
+///
+/// `lw` must be a valid writable pointer to `struct load_weight`.
+#[export]
+pub unsafe extern "C" fn bore_load_weight(prio: c_int, lw: *mut bindings::load_weight) {
+    if lw.is_null() {
+        return;
+    }
+    let (weight, inv_weight) = calc_load_weight(prio);
+    // SAFETY: `lw` is non-null and writable per caller contract.
+    unsafe {
+        (*lw).weight = weight as c_ulong;
+        (*lw).inv_weight = inv_weight;
+    }
+}
+
+/// Returns the BORE effective priority index for task `p`.
+///
+/// # Safety
+///
+/// `p` must be a valid pointer to `struct task_struct`.
+#[export]
+pub unsafe extern "C" fn bore_prio(p: *mut bindings::task_struct) -> u8 {
+    if p.is_null() {
+        return 20;
+    }
+    // SAFETY: `p` is non-null and valid per caller contract.
+    unsafe { task_bore_prio(p) }
+}
+
+/// Reweights task `p` according to its current BORE effective priority.
+///
+/// # Safety
+///
+/// Caller must hold `p`'s runqueue lock (or guarantee `p` is not running).
+#[export]
+pub unsafe extern "C" fn bore_reweight_task(p: *mut bindings::task_struct) {
+    if p.is_null() {
+        return;
+    }
+    // SAFETY: `p` is valid and caller holds rq lock per contract.
+    unsafe {
+        let prio = task_bore_prio(p);
+        reweight_task_by_prio(p, prio);
+    }
+}
+
+/// Accounts `delta_exec` nanoseconds of continuous runtime to task `p`.
+///
+/// # Safety
+///
+/// `p` must be a valid `struct task_struct` pointer with its rq lock held.
+#[export]
+pub unsafe extern "C" fn bore_run(p: *mut bindings::task_struct, delta_exec: u64) {
+    if p.is_null() {
+        return;
+    }
+    // SAFETY: `p` is valid per caller contract.
+    if unsafe { (*p).bore.stop_update } {
+        return;
+    }
+    // SAFETY: `p` is valid and exclusively locked by its rq lock.
+    let burst_time = unsafe {
+        let next = (*p).bore.burst_time.wrapping_add(delta_exec);
+        (*p).bore.burst_time = next;
+        next
+    };
+
+    let offset = sched_burst_penalty_offset.load(Ordering::Relaxed);
+    let scale = sched_burst_penalty_scale.load(Ordering::Relaxed);
+    let curr_penalty = calc_burst_penalty(burst_time, offset, scale) as u16;
+
+    // SAFETY: `p` is valid per caller contract.
+    unsafe {
+        (*p).bore.curr_penalty = curr_penalty;
+        if curr_penalty > (*p).bore.prev_penalty {
+            update_penalty(p);
+        }
+    }
+}
+
+/// Records task sleep and restarts the burst window on voluntary stops.
+///
+/// # Safety
+///
+/// `p` must be a valid `struct task_struct` pointer with its rq lock held.
+#[export]
+pub unsafe extern "C" fn bore_sleep(p: *mut bindings::task_struct, bore_flags: u32, now: u64) {
+    if p.is_null() {
+        return;
+    }
+    if (bore_flags & bindings::bore_consts_BORE_SLEEP_FLAG_SLEEP) == 0
+        || (bore_flags & bindings::bore_consts_BORE_SLEEP_FLAG_AWAKE) != 0
+    {
+        return;
+    }
+    // SAFETY: `p` is valid and locked by its rq lock.
+    unsafe {
+        (*p).bore.sleep_start = now;
+        if stop_is_voluntary(p) {
+            restart_burst(p);
+        }
+    }
+}
+
+/// Applies bounded sleep wakeup deadline credit to task `p`.
+///
+/// # Safety
+///
+/// `p` must be a valid `struct task_struct` pointer with its rq lock held.
+#[export]
+pub unsafe extern "C" fn bore_wake(p: *mut bindings::task_struct) {
+    if p.is_null() {
+        return;
+    }
+    // SAFETY: `p` is valid and locked by its rq lock.
+    let sleep_start = unsafe { (*p).bore.sleep_start };
+    if sleep_start == 0 {
+        return;
+    }
+    // SAFETY: Caller holds `p`'s rq lock.
+    let now = unsafe { bindings::bore_ffi_rq_clock(p) };
+    let slept = now.wrapping_sub(sleep_start) as i64;
+    if slept <= 0 {
+        return;
+    }
+    // SAFETY: `p` is valid and locked by its rq lock.
+    unsafe { (*p).bore.sleep_start = 0 };
+
+    let credit = calc_sleep_credit_ns(slept, sched_credit_cap_us.load(Ordering::Relaxed));
+    // SAFETY: `p` is valid and locked by its rq lock.
+    unsafe {
+        if credit != 0 && (*p).se.deadline > credit {
+            (*p).se.deadline -= credit;
+        }
+    }
+}
+
+/// Restarts the burst window of a yielding task and rescales its deadline.
+///
+/// # Safety
+///
+/// `p` must be a valid `struct task_struct` pointer with its rq lock held.
+#[export]
+pub unsafe extern "C" fn bore_yield(p: *mut bindings::task_struct) {
+    if p.is_null() {
+        return;
+    }
+    // SAFETY: `p` is valid and locked by its rq lock.
+    let (vremain, old_prio) = unsafe {
+        let rem = (*p).se.deadline.wrapping_sub((*p).se.vruntime) as i64;
+        (rem, task_bore_prio(p))
+    };
+    // SAFETY: `p` is valid and locked by its rq lock.
+    unsafe { restart_burst(p) };
+    // SAFETY: `p` is valid and locked by its rq lock.
+    let new_prio = unsafe { task_bore_prio(p) };
+
+    if old_prio > new_prio {
+        let abs_rem = vremain.unsigned_abs();
+        let rescaled = rescale_slice(abs_rem, old_prio, new_prio);
+        let vscaled = if vremain < 0 {
+            rescaled.wrapping_neg()
+        } else {
+            rescaled
+        };
+        // SAFETY: `p` is valid and locked by its rq lock.
+        unsafe {
+            (*p).se.deadline = (*p).se.vruntime.wrapping_add(vscaled);
+        }
+    }
+}
+
+/// Re-applies BORE load weighting when a task switches to `fair_sched_class`.
+///
+/// # Safety
+///
+/// `p` must be a valid `struct task_struct` pointer with its rq lock held.
+#[export]
+pub unsafe extern "C" fn bore_switched_to_fair(p: *mut bindings::task_struct) {
+    if p.is_null() {
+        return;
+    }
+    // SAFETY: `p` is valid and caller holds rq lock.
+    unsafe { bindings::bore_ffi_set_load_weight(p, true) };
+}
+
+/// Initializes a forked child task's BORE context with inherited burst penalty.
+///
+/// # Safety
+///
+/// `p` and `parent` must be valid `struct task_struct` pointers.
+#[export]
+pub unsafe extern "C" fn bore_fork(
+    p: *mut bindings::task_struct,
+    parent: *mut bindings::task_struct,
+    clone_flags: u64,
+    now: u64,
+) {
+    if !bore_enabled() || p.is_null() || parent.is_null() {
+        return;
+    }
+    // SAFETY: `p` is valid per caller contract.
+    if !unsafe { bindings::bore_ffi_task_is_fair_eligible(p) } {
+        return;
+    }
+
+    // SAFETY: Protect sibling/parent list traversal with RCU read lock.
+    unsafe { bindings::bore_ffi_rcu_read_lock() };
+    // SAFETY: RCU read lock is held; `parent` is valid.
+    let inherited = unsafe { inherited_penalty(parent, clone_flags, now) };
+    // SAFETY: Balances `bore_ffi_rcu_read_lock()` above.
+    unsafe { bindings::bore_ffi_rcu_read_unlock() };
+    // SAFETY: `p` is a newly forked task not yet visible on any runqueue.
+    unsafe {
+        let prev = u32::from((*p).bore.prev_penalty).max(inherited) as u16;
+        (*p).bore.prev_penalty = prev;
+        (*p).bore.curr_penalty = 0;
+        (*p).bore.burst_time = 0;
+        (*p).bore.sleep_start = 0;
+        (*p).bore.stop_update = false;
+        (*p).bore.futex_waiting = false;
+        (*p).bore.subtree.value = 0;
+        (*p).bore.group.value = 0;
+        update_penalty(p);
+    }
+}
+
+/// Initializes the Ringo BORE-RS scheduler during `sched_init()`.
+///
+/// # Safety
+///
+/// Must be called once during early single-CPU scheduler initialization.
+#[export]
+pub unsafe extern "C" fn bore_init() {
+    pr_info!(
+        "{} {} (pure Rust in-kernel implementation, based on BORE by {})\n",
+        BORE_PROGNAME,
+        BORE_VERSION,
+        BORE_AUTHOR
+    );
+
+    // SAFETY: `init_task` is valid during `sched_init()`.
+    let init = unsafe { bindings::bore_ffi_init_task() };
+    if !init.is_null() {
+        // SAFETY: Single-threaded boot init; zero-initialize `init_task.bore`.
+        unsafe {
+            (*init).bore.burst_time = 0;
+            (*init).bore.sleep_start = 0;
+            (*init).bore.prev_penalty = 0;
+            (*init).bore.curr_penalty = 0;
+            (*init).bore.penalty = 0;
+            (*init).bore.stop_update = false;
+            (*init).bore.futex_waiting = false;
+            (*init).bore.subtree.value = 0;
+            (*init).bore.group.value = 0;
+        }
+    }
+
+    // SAFETY: Static-key helpers are safe during/after `sched_init()`.
+    unsafe {
+        bore_sysctl_apply_inherit_type();
+        bore_sysctl_apply_protect_slice_lv();
+        bore_sysctl_apply_credit_cap();
+    }
+}
+
+/// Computes the BORE base time slice in nanoseconds for a given `hz`.
+///
+/// # Safety
+///
+/// Always safe to call.
+#[export]
+pub unsafe extern "C" fn bore_calc_base_slice(min_base_slice_ns: u32, hz: u32) -> u32 {
+    calc_base_slice_ns(min_base_slice_ns, hz)
+}
+
+/// Evaluates whether EEVDF slice protection remains active for the current entity.
+///
+/// # Safety
+///
+/// Always safe to call.
+#[export]
+pub unsafe extern "C" fn bore_allow_protect_slice(is_task: bool, futex_waiting: bool) -> bool {
+    let (cond, prefer) =
+        compute_protect_slice_key_states(sched_burst_protect_slice_lv.load(Ordering::Relaxed));
+    should_allow_protect_slice(bore_enabled(), cond, prefer, is_task, futex_waiting)
+}
+
+/// Evaluates whether a heavier waking task may preempt current's protected slice.
+///
+/// # Safety
+///
+/// Always safe to call.
+#[export]
+pub unsafe extern "C" fn bore_do_preempt_weight(
+    pse_weight: c_ulong,
+    se_weight: c_ulong,
+    pse_eligible: bool,
+    pse_before_se: bool,
+    se_eligible: bool,
+) -> bool {
+    let (cond, prefer) =
+        compute_protect_slice_key_states(sched_burst_protect_slice_lv.load(Ordering::Relaxed));
+    should_preempt_weight(
+        bore_enabled(),
+        cond,
+        prefer,
+        pse_weight as u64,
+        se_weight as u64,
+        pse_eligible,
+        pse_before_se,
+        se_eligible,
+    )
+}
+
+/// Computes the virtual slice offset used in `place_entity()`.
+///
+/// # Safety
+///
+/// Always safe to call.
+#[export]
+pub unsafe extern "C" fn bore_place_vslice(
+    vslice: u64,
+    is_initial_or_wakeup: bool,
+    futex_waiting: bool,
+) -> u64 {
+    calc_place_vslice(vslice, bore_enabled(), is_initial_or_wakeup, futex_waiting)
+}
+
+/// Applies changes to `kernel.sched_bore` and reweights all eligible tasks.
+///
+/// # Safety
+///
+/// Must be called from process context (sysctl write handler).
+#[export]
+pub unsafe extern "C" fn bore_sysctl_apply_enabled() {
+    set_static_key(bindings::bore_consts_BORE_KEY_BORE, bore_enabled());
+    // SAFETY: Caller is in process context; C helper acquires `tasklist_lock`.
+    unsafe { bindings::bore_ffi_readjust_all_tasks() };
+}
+
+/// Applies changes to `kernel.sched_burst_inherit_type`.
+///
+/// # Safety
+///
+/// Must be called from process context (init or sysctl write handler).
+#[export]
+pub unsafe extern "C" fn bore_sysctl_apply_inherit_type() {
+    let (inherit, ancestor) =
+        compute_inherit_key_states(sched_burst_inherit_type.load(Ordering::Relaxed));
+    set_static_key(bindings::bore_consts_BORE_KEY_INHERIT, inherit);
+    set_static_key(bindings::bore_consts_BORE_KEY_ANCESTOR, ancestor);
+}
+
+/// Applies changes to `kernel.sched_burst_protect_slice_lv`.
+///
+/// # Safety
+///
+/// Must be called from process context (init or sysctl write handler).
+#[export]
+pub unsafe extern "C" fn bore_sysctl_apply_protect_slice_lv() {
+    let (cond, prefer) =
+        compute_protect_slice_key_states(sched_burst_protect_slice_lv.load(Ordering::Relaxed));
+    set_static_key(bindings::bore_consts_BORE_KEY_PROTECT_COND, cond);
+    set_static_key(bindings::bore_consts_BORE_KEY_PROTECT_PREFER, prefer);
+}
+
+/// Applies changes to `kernel.sched_credit_cap_us`.
+///
+/// # Safety
+///
+/// Must be called from process context (init or sysctl write handler).
+#[export]
+pub unsafe extern "C" fn bore_sysctl_apply_credit_cap() {
+    set_static_key(
+        bindings::bore_consts_BORE_KEY_CREDIT,
+        sched_credit_cap_us.load(Ordering::Relaxed) != 0,
+    );
+}

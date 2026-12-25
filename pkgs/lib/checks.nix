@@ -37,8 +37,26 @@ let
       else
         lib.fileset.difference ringoDir (lib.fileset.unions excludedDirs);
   };
+  boreRsSource = pkgs.lib.fileset.toSource {
+    root = ../..;
+    fileset = pkgs.lib.fileset.unions [
+      ../linux-ringo/Cargo.toml
+      ../linux-ringo/src/lib.rs
+      ../linux-ringo/src/core.rs
+    ];
+  };
 in
 {
+  ringo-bore-rs = pkgs.runCommand "ringo-bore-rs-check" {
+    nativeBuildInputs = [ pkgs.cargo pkgs.rustc pkgs.stdenv.cc ];
+  } ''
+    cp -r ${boreRsSource}/pkgs/linux-ringo work
+    chmod -R u+w work
+    cd work
+    cargo test --offline
+    touch "$out"
+  '';
+
   steam-lossless-dll = pkgs.runCommand "steam-lossless-dll-check" {
     nativeBuildInputs = [ pkgs.python3 ];
     STEAM_DUAL_GPU_BIN = "${pkgs.localPackages.steam-dual-gpu}/bin/steam-dual-gpu";

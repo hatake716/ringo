@@ -552,9 +552,18 @@ in
     vendorId = "ringo";
   };
 
-  # インストール先と同一カーネルを共有して squashfs の重複を無くす。
-  # linuxPackages_latest では ZFS モジュールを無効化しないと評価が失敗するため外す。
-  boot.kernelPackages = lib.mkForce pkgs.linuxPackages_latest;
+  # インストール先と同一の Ringo 専用カーネル (linux-ringo) を共有して squashfs の重複を無くす。
+  # ZFS モジュールを無効化しないと最新カーネルで評価が失敗するため外す。
+  boot.kernelPackages = lib.mkForce (pkgs.linuxPackagesFor pkgs.localPackages.linux-ringo);
+  # linux-ringo は CONFIG_ATA_SFF=n でレガシー PATA/IDE/旧 SATA を排除しているため initrd からも除外する。
+  boot.initrd.availableKernelModules = {
+    ata_piix = lib.mkForce false;
+    pata_marvell = lib.mkForce false;
+    sata_nv = lib.mkForce false;
+    sata_sis = lib.mkForce false;
+    sata_uli = lib.mkForce false;
+    sata_via = lib.mkForce false;
+  };
   boot.supportedFilesystems.zfs = lib.mkForce false;
   boot.kernelModules = [ "ext4" "vfat" "btrfs" "xfs" "exfat" "ntfs3" ];
   boot.consoleLogLevel = 3;

@@ -1,0 +1,11 @@
+[package]
+name = "ringo-bore-core"
+version = "7.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "Pure no_std Rust core for Ringo's in-kernel BORE-RS CPU scheduler"
+publish = false
+
+[lib]
+name = "ringo_bore_core"
+path = "src/lib.rs"

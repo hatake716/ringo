@@ -1,0 +1,237 @@
+diff --git a/arch/x86/Kconfig.cpu b/arch/x86/Kconfig.cpu
+--- a/arch/x86/Kconfig.cpu
++++ b/arch/x86/Kconfig.cpu
+@@ -229,6 +229,16 @@
+ 
+ 	  If unsure, say N.
+ 
++config X86_64_WIN11
++	bool "Ringo Windows 11-compatible x86-64-v3 CPU baseline"
++	depends on X86_64 && !X86_NATIVE_CPU
++	default y
++	help
++	  Restricts the kernel to Windows 11-compatible Intel (8th Gen+) and
++	  AMD (Zen+/Zen 2+) processors supporting the x86-64-v3 ISA baseline
++	  (SSE4.2, POPCNT, CX16, LAHF_LM, MOVBE, XSAVE, AVX, F16C, FMA, ABM,
++	  BMI1, AVX2, BMI2). Older hardware compatibility is excluded.
++
+ config X86_GENERIC
+ 	bool "Generic x86 support"
+ 	depends on X86_32
+diff --git a/arch/x86/Makefile b/arch/x86/Makefile
+--- a/arch/x86/Makefile
++++ b/arch/x86/Makefile
+@@ -168,6 +168,12 @@
+ 
+         # generate_rust_target.rs handles Rust APX gating.
+         KBUILD_RUSTFLAGS += -Ctarget-cpu=native
++else ifdef CONFIG_X86_64_WIN11
++        KBUILD_CFLAGS += -march=x86-64-v3 -mtune=generic
++        KBUILD_CFLAGS += $(call cc-option,-mno-apx-features=egpr)
++        KBUILD_CFLAGS += -mno-sse -mno-mmx -mno-sse2 -mno-3dnow -mno-avx -mno-avx2 -mno-fma -mno-f16c -mno-sse4a
++        KBUILD_RUSTFLAGS += -Ctarget-cpu=x86-64-v3
++        KBUILD_RUSTFLAGS += -Ctarget-feature=-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,-fma,-f16c
+ else
+         KBUILD_CFLAGS += -march=x86-64 -mtune=generic
+         KBUILD_RUSTFLAGS += -Ctarget-cpu=x86-64 -Ztune-cpu=generic
+diff --git a/arch/x86/Kconfig.cpufeatures b/arch/x86/Kconfig.cpufeatures
+--- a/arch/x86/Kconfig.cpufeatures
++++ b/arch/x86/Kconfig.cpufeatures
+@@ -53,7 +53,7 @@
+ # generates movbe.
+ config X86_REQUIRED_FEATURE_MOVBE
+ 	def_bool y
+-	depends on MATOM
++	depends on MATOM || X86_64_WIN11
+ 
+ config X86_REQUIRED_FEATURE_SYSFAST32
+ 	def_bool y
+@@ -102,6 +102,67 @@
+ 	def_bool y
+ 	depends on X86_64
+ 
++# Windows 11-compatible x86-64-v3 baseline required features
++config X86_REQUIRED_FEATURE_XMM3
++	def_bool y
++	depends on X86_64_WIN11
++
++config X86_REQUIRED_FEATURE_SSSE3
++	def_bool y
++	depends on X86_64_WIN11
++
++config X86_REQUIRED_FEATURE_XMM4_1
++	def_bool y
++	depends on X86_64_WIN11
++
++config X86_REQUIRED_FEATURE_XMM4_2
++	def_bool y
++	depends on X86_64_WIN11
++
++config X86_REQUIRED_FEATURE_POPCNT
++	def_bool y
++	depends on X86_64_WIN11
++
++config X86_REQUIRED_FEATURE_CX16
++	def_bool y
++	depends on X86_64_WIN11
++
++config X86_REQUIRED_FEATURE_LAHF_LM
++	def_bool y
++	depends on X86_64_WIN11
++
++config X86_REQUIRED_FEATURE_XSAVE
++	def_bool y
++	depends on X86_64_WIN11
++
++config X86_REQUIRED_FEATURE_AVX
++	def_bool y
++	depends on X86_64_WIN11
++
++config X86_REQUIRED_FEATURE_F16C
++	def_bool y
++	depends on X86_64_WIN11
++
++config X86_REQUIRED_FEATURE_FMA
++	def_bool y
++	depends on X86_64_WIN11
++
++config X86_REQUIRED_FEATURE_ABM
++	def_bool y
++	depends on X86_64_WIN11
++
++config X86_REQUIRED_FEATURE_BMI1
++	def_bool y
++	depends on X86_64_WIN11
++
++config X86_REQUIRED_FEATURE_AVX2
++	def_bool y
++	depends on X86_64_WIN11
++
++config X86_REQUIRED_FEATURE_BMI2
++	def_bool y
++	depends on X86_64_WIN11
++
+ config X86_DISABLED_FEATURE_UMIP
+ 	def_bool y
+ 	depends on !X86_UMIP
+diff --git a/arch/x86/boot/cpuflags.c b/arch/x86/boot/cpuflags.c
+--- a/arch/x86/boot/cpuflags.c
++++ b/arch/x86/boot/cpuflags.c
+@@ -94,7 +94,7 @@
+ 		}
+ 
+ 		if (max_intel_level >= 0x00000007) {
+-			cpuid_count(0x00000007, 0, &ignored, &ignored,
++			cpuid_count(0x00000007, 0, &ignored, &cpu.flags[9],
+ 					&cpu.flags[16], &ignored);
+ 		}
+ 
+diff --git a/arch/x86/boot/cpucheck.c b/arch/x86/boot/cpucheck.c
+--- a/arch/x86/boot/cpucheck.c
++++ b/arch/x86/boot/cpucheck.c
+@@ -45,7 +45,7 @@
+ 	REQUIRED_MASK6,
+ 	0, /* REQUIRED_MASK7 not implemented in this file */
+ 	0, /* REQUIRED_MASK8 not implemented in this file */
+-	0, /* REQUIRED_MASK9 not implemented in this file */
++	REQUIRED_MASK9,
+ 	0, /* REQUIRED_MASK10 not implemented in this file */
+ 	0, /* REQUIRED_MASK11 not implemented in this file */
+ 	0, /* REQUIRED_MASK12 not implemented in this file */
+diff --git a/arch/x86/kernel/cpu/common.c b/arch/x86/kernel/cpu/common.c
+--- a/arch/x86/kernel/cpu/common.c
++++ b/arch/x86/kernel/cpu/common.c
+@@ -2159,9 +2159,93 @@
+ }
+ #endif
+ 
++#ifdef CONFIG_X86_64_WIN11
++static bool __init ringo_is_win11_cpu_model(const struct cpuinfo_x86 *c)
++{
++	if (c->x86_vendor == X86_VENDOR_AMD) {
++		/* Zen 3/4/5+ (family 0x19+) or Zen+/Zen 2 (0x17 model >= 0x08, excluding Zen 1 APU 0x11) */
++		if (c->x86 >= 0x19)
++			return true;
++		if (c->x86 == 0x17 && c->x86_model >= 0x08 && c->x86_model != 0x11)
++			return true;
++		return false;
++	}
++
++	if (c->x86_vendor == X86_VENDOR_INTEL) {
++		if (c->x86 > 6)
++			return true;
++		if (c->x86 != 6)
++			return false;
++
++		switch (c->x86_model) {
++		case 0x8E: /* Kaby Lake-R / Whiskey Lake / Amber Lake / Comet Lake-U */
++		case 0x9E: /* Coffee Lake / Coffee Lake-R */
++			return c->x86_stepping >= 0x0A;
++		case 0x55: /* Skylake-X / Cascade Lake (Win11 requires stepping >= 4) */
++			return c->x86_stepping >= 0x04;
++		case 0x66: /* Cannon Lake */
++		case 0x6A: /* Ice Lake-SP */
++		case 0x6C: /* Ice Lake-D */
++		case 0x7D: /* Ice Lake-Y */
++		case 0x7E: /* Ice Lake-U */
++		case 0x8C: /* Tiger Lake-U */
++		case 0x8D: /* Tiger Lake-H */
++		case 0x8F: /* Sapphire Rapids */
++		case 0x97: /* Alder Lake-S */
++		case 0x9A: /* Alder Lake-P/U */
++			return true;
++		default:
++			return c->x86_model >= 0xA0; /* Raptor Lake / Meteor Lake / Arrow Lake / newer */
++		}
++	}
++
++	return false;
++}
++
++static void __init ringo_verify_win11_cpu(struct cpuinfo_x86 *c)
++{
++	bool is_hv = cpu_has(c, X86_FEATURE_HYPERVISOR);
++	bool has_v3 =
++		cpu_has(c, X86_FEATURE_XMM3) &&
++		cpu_has(c, X86_FEATURE_SSSE3) &&
++		cpu_has(c, X86_FEATURE_XMM4_1) &&
++		cpu_has(c, X86_FEATURE_XMM4_2) &&
++		cpu_has(c, X86_FEATURE_POPCNT) &&
++		cpu_has(c, X86_FEATURE_CX16) &&
++		cpu_has(c, X86_FEATURE_LAHF_LM) &&
++		cpu_has(c, X86_FEATURE_MOVBE) &&
++		cpu_has(c, X86_FEATURE_XSAVE) &&
++		cpu_has(c, X86_FEATURE_AVX) &&
++		cpu_has(c, X86_FEATURE_F16C) &&
++		cpu_has(c, X86_FEATURE_FMA) &&
++		cpu_has(c, X86_FEATURE_ABM) &&
++		cpu_has(c, X86_FEATURE_BMI1) &&
++		cpu_has(c, X86_FEATURE_AVX2) &&
++		cpu_has(c, X86_FEATURE_BMI2);
++
++	if (c->x86_vendor != X86_VENDOR_INTEL && c->x86_vendor != X86_VENDOR_AMD)
++		panic("Ringo Kernel: unsupported CPU vendor %u (Windows 11 Intel/AMD x86-64-v3 required)",
++		      c->x86_vendor);
++
++	if (!has_v3)
++		panic("Ringo Kernel: CPU lacks required x86-64-v3 features (Windows 11 baseline)");
++
++	if (!is_hv && !ringo_is_win11_cpu_model(c))
++		panic("Ringo Kernel: unsupported pre-Windows 11 CPU (%s family=0x%x model=0x%x stepping=0x%x)",
++		      c->x86_vendor_id, c->x86, c->x86_model, c->x86_stepping);
++
++	pr_info("Ringo Kernel: verified Windows 11-compatible x86-64-v3 CPU (%s family=0x%x model=0x%x stepping=0x%x%s)\n",
++		c->x86_vendor_id, c->x86, c->x86_model, c->x86_stepping,
++		is_hv ? " [hypervisor]" : "");
++}
++#else
++static inline void __init ringo_verify_win11_cpu(struct cpuinfo_x86 *c) { }
++#endif
++
+ static __init void identify_boot_cpu(void)
+ {
+ 	identify_cpu(&boot_cpu_data);
++	ringo_verify_win11_cpu(&boot_cpu_data);
+ 	if (HAS_KERNEL_IBT && cpu_feature_enabled(X86_FEATURE_IBT))
+ 		pr_info("CET detected: Indirect Branch Tracking enabled\n");
+ 	cpu_detect_tlb(&boot_cpu_data);

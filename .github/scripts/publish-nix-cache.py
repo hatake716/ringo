@@ -143,6 +143,13 @@ let
        else (l.redistributable or true);
 in builtins.mapAttrs (n: p: {{
   storePath = if builtins.isAttrs p && p ? outPath then p.outPath else null;
+  storePaths =
+    if builtins.isAttrs p && p ? outputs then
+      map (o: p.${{o}}.outPath) p.outputs
+    else if builtins.isAttrs p && p ? outPath then
+      [ p.outPath ]
+    else
+      [ ];
   license = if builtins.isAttrs p then licName p else "n/a";
   free = if builtins.isAttrs p then isFree p else true;
   redist = if builtins.isAttrs p then isRedist p else true;
@@ -158,7 +165,7 @@ in builtins.mapAttrs (n: p: {{
 def is_excluded_package(name: str, meta: dict[str, Any]) -> tuple[bool, str]:
     if name in EXPLICIT_EXCLUDED_PACKAGES:
         return True, "explicit denylist"
-    if meta.get("storePath") is None:
+    if not meta.get("storePaths"):
         return True, "not a derivation"
     lic = str(meta.get("license") or "")
     lic_upper = lic.upper()
@@ -342,7 +349,10 @@ def main() -> int:
         missing_pkgs = [
             name
             for name in included_pkgs
-            if f"{store_path_hash(pkg_meta[name]['storePath'])}.narinfo" not in existing_map
+            if any(
+                f"{store_path_hash(sp)}.narinfo" not in existing_map
+                for sp in pkg_meta[name]["storePaths"]
+            )
         ]
         if not missing_pkgs:
             log(
@@ -357,7 +367,7 @@ def main() -> int:
         )
 
     log(f"Building {len(build_pkgs)} package(s) (max-jobs={args.max_jobs}, cores={args.cores}) ...")
-    build_targets = [f"{flake_dir.as_posix()}#packages.x86_64-linux.{p}" for p in build_pkgs]
+    build_targets = [f"{flake_dir.as_posix()}#packages.x86_64-linux.{p}^*" for p in build_pkgs]
     build_res = run_cmd(
         [
             "nix",

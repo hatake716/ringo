@@ -66,8 +66,24 @@ in
   # mount monitor の次の処理を待ち、systemd-binfmt → sysinit が約 1 秒止まる。
   systemd.targets.sysinit.wants = [ "proc-sys-fs-binfmt_misc.mount" ];
 
-  # NixOS 標準の最新メインラインカーネル (nixpkgs の linuxPackages_latest)。
-  boot.kernelPackages = pkgs.linuxPackages_latest;
+  # Ringo 専用 Linux 7.4 カーネル (Win11 x86-64-v3・ゲーム/応答性特化・純 Rust BORE-RS スケジューラ)。
+  boot.kernelPackages = pkgs.linuxPackagesFor pkgs.localPackages.linux-ringo;
+
+  # linux-ringo は CONFIG_ATA_SFF=n でレガシー PATA/IDE/旧 SATA を排除しているため、
+  # 全プロファイルで initrd の必須モジュール一覧からも除外する (ahci / nvme は維持)。
+  boot.initrd.availableKernelModules = {
+    ata_piix = lib.mkForce false;
+    pata_marvell = lib.mkForce false;
+    sata_nv = lib.mkForce false;
+    sata_sis = lib.mkForce false;
+    sata_uli = lib.mkForce false;
+    sata_via = lib.mkForce false;
+  };
+
+  # Wine / Proton / Steam から /dev/ntsync へ直接アクセス可能にする。
+  services.udev.extraRules = ''
+    KERNEL=="ntsync", MODE="0660", TAG+="uaccess"
+  '';
 
   boot.kernelParams = [
     # デスクトップの応答性を優先するフルプリエンプション。

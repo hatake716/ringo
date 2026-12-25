@@ -77,6 +77,10 @@
       "kind": "local",
       "note": "Web Kindle Chromium ランチャーの Rust 版 (desktop/ringo/apps/web-launchers-rs/src/bin/kindle.rs)。JS 拡張・node test も維持。"
     },
+    "linux-ringo": {
+      "kind": "local",
+      "note": "Ringo 専用 Linux 7.4 カーネル (Windows 11 対応 x86-64-v3 CPU 限定・ゲーム/応答性特化・純 Rust BORE-RS スケジューラ内蔵)。pkgs/linux-ringo.nix と pkgs/linux-ringo/ で管理。"
+    },
     "lsfg-vk-dual-gpu": {
       "kind": "manual",
       "note": "公式 lsfg-vk 2.0.0+ master にデュアル GPU (2重バッファリング・非同期Compute転送・GTTホスト可視DMA-BUF+SYNC_FD) および補助プロセス除外パッチを適用したビルド (pkgs/patches/lsfg-vk-dual-gpu.patch)。"
