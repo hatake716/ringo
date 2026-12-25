@@ -4,17 +4,6 @@ on:
   push:
     branches:
       - main
-    paths:
-      - "pkgs/**"
-      - "desktop/**"
-      - "apps/**"
-      - "vms/googlebook-os/graphics/virglrenderer/**"
-      - "restore/fan-studio/profiles.json"
-      - "docs/opencode-migration/files/opencode.template.json"
-      - "flake.nix"
-      - "flake.lock"
-      - ".github/workflows/build-nix-cache.yml"
-      - ".github/scripts/publish-nix-cache.py"
   workflow_dispatch:
     inputs:
       force:
@@ -31,6 +20,42 @@ permissions:
   contents: write
 
 jobs:
+  checks:
+    if: ${{ github.repository == 'hatake716/ringo' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+        with:
+          extra-conf: |
+            extra-substituters = https://github.com/hatake716/ringo/releases/download/nix-cache
+            extra-trusted-public-keys = ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo=
+            fallback = true
+            download-buffer-size = 134217728
+
+      - name: Validate flake evaluation
+        run: nix flake check --no-build --no-update-lock-file
+
+      - name: Run Ringo flake checks
+        run: |
+          nix build --no-link --no-update-lock-file --max-jobs 2 --cores 2 \
+            .#checks.x86_64-linux.ringo-bore-rs \
+            .#checks.x86_64-linux.ringo-contracts \
+            .#checks.x86_64-linux.package-maintenance \
+            .#checks.x86_64-linux.host-schema-compat
+
+      - name: Run host upgrade compatibility tests
+        run: python3 -m unittest tests/test_host_upgrade_compat.py -v
+
   plan:
     if: ${{ github.repository == 'hatake716/ringo' }}
     runs-on: ubuntu-latest
@@ -59,6 +84,8 @@ jobs:
             --flake .
             --repo "$GITHUB_REPOSITORY"
             --tag nix-cache
+            --include-cache-extras
+            --max-assets 900
             --plan-matrix
           )
           if [ "${{ inputs.force }}" = "true" ]; then
@@ -72,42 +99,13 @@ jobs:
             echo "has_missing=false" >> "$GITHUB_OUTPUT"
           fi
 
-  checks:
-    if: ${{ github.repository == 'hatake716/ringo' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Free runner disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          df -h /
-
-      - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
-        with:
-          extra-conf: |
-            extra-substituters = https://github.com/hatake716/ringo/releases/download/nix-cache
-            extra-trusted-public-keys = ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo=
-            fallback = true
-            download-buffer-size = 134217728
-
-      - name: Run Ringo flake checks
-        run: |
-          nix build --no-link --no-update-lock-file --max-jobs 2 --cores 2 \
-            .#checks.x86_64-linux.ringo-bore-rs \
-            .#checks.x86_64-linux.ringo-contracts \
-            .#checks.x86_64-linux.package-maintenance
-
   build:
     if: ${{ github.repository == 'hatake716/ringo' && needs.plan.outputs.has_missing == 'true' }}
     needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     steps:
       - name: Checkout repository
@@ -148,6 +146,8 @@ jobs:
             --repo "$GITHUB_REPOSITORY"
             --tag nix-cache
             --key-file "$RUNNER_TEMP/nix-cache-secret.key"
+            --include-cache-extras
+            --max-assets 900
             --packages "${{ matrix.packages }}"
             --stage-dir "$RUNNER_TEMP/staged-${{ matrix.shard }}"
             --max-jobs 2
@@ -170,7 +170,7 @@ jobs:
           retention-days: 1
 
   publish:
-    if: ${{ always() && github.repository == 'hatake716/ringo' && needs.plan.outputs.has_missing == 'true' }}
+    if: ${{ github.repository == 'hatake716/ringo' && needs.plan.outputs.has_missing == 'true' && needs.build.result == 'success' }}
     needs: [plan, build]
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -212,10 +212,133 @@ jobs:
             exit 1
           fi
           python3 .github/scripts/publish-nix-cache.py \
+            --flake . \
             --repo "$GITHUB_REPOSITORY" \
             --tag nix-cache \
             --key-file "$RUNNER_TEMP/nix-cache-secret.key" \
+            --include-cache-extras \
+            --max-assets 900 \
             --upload-staged "${shards[@]}"
+
+      - name: Clean up signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/nix-cache-secret.key"
+
+  verify-and-promote:
+    needs: [checks, plan, build, publish]
+    if: >-
+      always() && !cancelled()
+      && github.repository == 'hatake716/ringo'
+      && needs.checks.result == 'success'
+      && needs.plan.result == 'success'
+      && (needs.build.result == 'success' || needs.build.result == 'skipped')
+      && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+        with:
+          extra-conf: |
+            extra-substituters = https://github.com/hatake716/ringo/releases/download/nix-cache
+            extra-trusted-public-keys = ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo=
+            fallback = true
+            narinfo-cache-negative-ttl = 0
+            download-buffer-size = 134217728
+
+      - name: Verify core Ringo packages & cacheExtras are 100% served from binary cache
+        run: |
+          nix build --no-link --no-update-lock-file \
+            --option max-jobs 0 \
+            --option builders "" \
+            --option fallback false \
+            --option narinfo-cache-negative-ttl 0 \
+            .#packages.x86_64-linux.linux-ringo \
+            .#packages.x86_64-linux.ringo-shell-rs \
+            .#packages.x86_64-linux.system-settings-rs \
+            .#packages.x86_64-linux.ringo-files-rs \
+            .#packages.x86_64-linux.ringo-terminal-rs \
+            .#packages.x86_64-linux.ringo-software-rs \
+            .#packages.x86_64-linux.package-update-rs \
+            .#legacyPackages.x86_64-linux.cacheExtras.ringo-desktop-artwork \
+            .#legacyPackages.x86_64-linux.cacheExtras.ringo-accent-assets \
+            .#legacyPackages.x86_64-linux.cacheExtras.whitesur-icon-theme \
+            .#legacyPackages.x86_64-linux.cacheExtras.gnustep-base \
+            .#legacyPackages.x86_64-linux.cacheExtras.solaar
+
+      - name: Verify simulated thin-client host has zero heavy local builds
+        run: |
+          HOST_DIR="$RUNNER_TEMP/sim-host"
+          rm -rf "$HOST_DIR"
+          mkdir -p "$HOST_DIR"
+          cp -a tests/fixtures/hosts/v1_3_dualboot_uefi/. "$HOST_DIR/"
+          printf '{\n  inputs.ringo.url = "path:%s";\n  outputs = { ringo, ... }: ringo.lib.mkHost { hostDir = ./.; };\n}\n' "$PWD" > "$HOST_DIR/flake.nix"
+          DRY_OUT="$(nix build --dry-run --no-write-lock-file "path:$HOST_DIR#nixosConfigurations.ringo.config.system.build.toplevel" 2>&1)"
+          printf '%s\n' "$DRY_OUT"
+          DRY_OUT="$DRY_OUT" python3 -c '
+          import os
+          text = os.environ["DRY_OUT"]
+          built_section = []
+          in_built = False
+          for line in text.splitlines():
+              if line.startswith("these ") or line.startswith("this derivation"):
+                  in_built = "will be built" in line
+                  continue
+              if "will be fetched" in line:
+                  in_built = False
+                  continue
+              if in_built:
+                  s = line.strip()
+                  if s.startswith("/nix/store/"):
+                      built_section.append(s)
+          heavy = (
+              "linux-ringo", "ringo-shell-rs", "gtk-apps-rs", "ringo-files-rs",
+              "ringo-terminal-rs", "spotlight-rs", "services-rs", "gnustep-base",
+              "unar", "solaar", "whitesur-icon-theme", "ringo-desktop-artwork",
+              "ringo-accent-assets",
+          )
+          hits = [p for p in built_section if any(h in p for h in heavy)]
+          if hits:
+              raise SystemExit(f"ERROR: Heavy derivations would build locally instead of hitting cache: {hits}")
+          print(f"Thin host dry-run OK ({len(built_section)} tiny host-local drv(s) only, 0 heavy builds).")
+          '
+
+      - name: Promote stable branch
+        run: git push --force origin "${GITHUB_SHA}:refs/heads/stable"
+
+      - name: Configure cache signing key
+        env:
+          SIGNING_KEY: ${{ secrets.RINGO_NIX_CACHE_SECRET_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "ERROR: RINGO_NIX_CACHE_SECRET_KEY secret is not configured." >&2
+            exit 1
+          fi
+          install -m 600 /dev/null "$RUNNER_TEMP/nix-cache-secret.key"
+          printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/nix-cache-secret.key"
+
+      - name: Mark stable channel in cache-manifest and auto-prune obsolete assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/scripts/publish-nix-cache.py \
+            --flake . \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag nix-cache \
+            --key-file "$RUNNER_TEMP/nix-cache-secret.key" \
+            --include-cache-extras \
+            --max-assets 900 \
+            --mark-channel stable
 
       - name: Clean up signing key
         if: always()

@@ -1,12 +1,12 @@
 # lib/install-config.nix — インストールメディアで生成される ringo-install.json の読み込みと既定値。
 #
-# - ringo-install.json が存在しない場合 (既定の開発機 / メイン PC):
-#   既定の ringo / Asia/Tokyo / ja_JP.UTF-8 / jp106 / UEFI の設定を使用する。
+# - ringo-install.json が存在しない場合 (既定値):
+#   既定の ringo (または defaultUserName) / Asia/Tokyo / ja_JP.UTF-8 / jp106 / UEFI の設定を使用する。
 # - ringo-install.json が存在する場合 (Ringo インストールメディアから導入した PC):
 #   ターミナルインストーラーで選択した言語・キーボード・タイムゾーン・地域・ユーザー・
 #   管理者・ブート方式を宣言的に反映する。
 
-{ lib, configPath ? ../ringo-install.json }:
+{ lib, configPath ? ../ringo-install.json, defaultUserName ? "ringo" }:
 
 let
   hasConfig = configPath != null && builtins.pathExists configPath;
@@ -78,7 +78,7 @@ let
     else
       defaultNtpServers;
 
-  userName = getStr "userName" "ringo";
+  userName = getStr "userName" defaultUserName;
   userIsAdmin = getBool "userIsAdmin" true;
   adminName = getNullableStr "adminName" null;
   separateAdminUser =

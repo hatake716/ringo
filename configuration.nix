@@ -13,7 +13,6 @@ let
 in
 {
   imports = [
-    ./hardware-configuration.nix
     ./modules
     ./desktop
   ];

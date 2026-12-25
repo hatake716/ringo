@@ -1061,7 +1061,7 @@ mod tests {
             validate_mac_address("02:AA:BB:CC:DD:EE").unwrap(),
             "02:aa:bb:cc:dd:ee"
         );
-        assert!(validate_mac_address("48:b4:23:7d:d3").is_err());
+        assert!(validate_mac_address("02:aa:bb:cc:dd").is_err());
         assert_eq!(
             source_mac("aa:bb:cc:dd:ee:ff:02:aa:bb:cc:dd:ee:08:00").as_deref(),
             Some("02:aa:bb:cc:dd:ee")

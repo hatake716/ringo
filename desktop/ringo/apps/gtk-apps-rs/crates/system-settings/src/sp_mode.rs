@@ -443,7 +443,7 @@ pub fn build_full_audit_prompt(intent: PromptIntent) -> String {
 
 ## 3. 安全な設定変更と検証
 - 既存ユーザーの個人設定やデータを壊さず、`system.stateVersion = "25.05"` / `home.stateVersion = "25.05"` を維持してください。
-- `/etc/nixos/sp-mode-overrides.json` または該当する `/etc/nixos/modules/*.nix` を宣言的に更新し、新規ファイルがある場合は `git add -N` を行ってください。
+- 変更は `/etc/nixos/sp-mode-overrides.json` または `/etc/nixos/local.nix` へ宣言的に反映し、Ringo OS 本体の共通モジュールは直接書き換えないでください（新規ファイルがある場合は必要に応じ `git add -N` を行ってください）。
 - `nix flake check --no-build --no-update-lock-file /etc/nixos` および `nixos-rebuild build` でビルド成功を検証したうえで、最後に私が実行すべき `sudo nixos-rebuild switch` コマンドを案内してください。"#,
         ),
         PromptIntent::CustomizeExisting => String::from(
@@ -457,7 +457,7 @@ pub fn build_full_audit_prompt(intent: PromptIntent) -> String {
 
 ## 2. 改善案の提示と編集
 - 有効な機能のうち、実機ハードウェアとのミスマッチ・常駐メモリ負荷・失敗しているサービスがあれば報告し、改善案を提示して私の承認を得てください。
-- 承認後に `/etc/nixos` を宣言的に更新し、`nix flake check --no-build --no-update-lock-file /etc/nixos` と `nixos-rebuild build` で検証してから `sudo nixos-rebuild switch` コマンドを案内してください。"#,
+- 承認後に `/etc/nixos/sp-mode-overrides.json` または `/etc/nixos/local.nix` を宣言的に更新し（Ringo OS 本体モジュールは直接書き換えません）、`nix flake check --no-build --no-update-lock-file /etc/nixos` と `nixos-rebuild build` で検証してから `sudo nixos-rebuild switch` コマンドを案内してください。"#,
         ),
         PromptIntent::DisableAndRevert => String::from(
             r#"この PC の Ringo OS（/etc/nixos）について、不要になった Ringo SPモード拡張を安全に無効化し、軽快な標準構成（Chromium・Codex・Claude Code・Antigravity 標準搭載の省メモリ構成）へ整理してください。
@@ -467,7 +467,7 @@ pub fn build_full_audit_prompt(intent: PromptIntent) -> String {
 
 ## 2. 安全な整理と検証
 - 残しておきたい項目（例: 増設ディスクのマウントや特定のアプリ等）が無いか私に確認してから編集してください。
-- ユーザーデータやホームディレクトリは削除せず、`/etc/nixos` の宣言的設定のみ更新してください。
+- ユーザーデータやホームディレクトリは削除せず、`/etc/nixos/sp-mode-overrides.json` と `/etc/nixos/local.nix` の宣言的設定のみ更新してください（Ringo OS 本体モジュールは直接書き換えません）。
 - `nix flake check --no-build --no-update-lock-file /etc/nixos` と `nixos-rebuild build` でエラーが無いことを確認したうえで、`sudo nixos-rebuild switch` コマンドを案内してください。"#,
         ),
     }
@@ -497,7 +497,7 @@ pub fn build_feature_prompt(id: FeatureId, intent: PromptIntent) -> String {
 ## 3. 変更と検証の条件\n\
 - {notes}\n\
 - `system.stateVersion = \"25.05\"` および `home.stateVersion = \"25.05\"` は変更しないでください。\n\
-- 変更は `/etc/nixos/sp-mode-overrides.json` または該当する NixOS モジュールへ宣言的に反映し、新規ファイルを作成した場合は `git add -N` を実行してください。\n\
+- 変更は `/etc/nixos/sp-mode-overrides.json` または `/etc/nixos/local.nix` へ宣言的に反映し、Ringo OS 本体の共通モジュールは直接書き換えないでください（新規ファイルを作成した場合は必要に応じ `git add -N` を実行してください）。\n\
 - 編集後、`nix flake check --no-build --no-update-lock-file /etc/nixos` およびビルド検証を行い、成功を確認してから私が実行する `sudo nixos-rebuild switch` コマンドと反映後の確認手順を案内してください。",
             title = m.title,
             key = m.json_key,
@@ -542,7 +542,7 @@ pub fn build_feature_prompt(id: FeatureId, intent: PromptIntent) -> String {
 \n\
 ## 2. 安全な無効化と検証\n\
 - 私の承認を得たうえで、`{key}` を無効化（または該当設定を標準へ復元）してください。\n\
-- ユーザーデータや個人設定ファイルは削除せず、NixOS の宣言的設定のみを変更してください。\n\
+- ユーザーデータや個人設定ファイルは削除せず、`/etc/nixos/sp-mode-overrides.json` と `/etc/nixos/local.nix` の宣言的設定のみを変更してください（Ringo OS 本体モジュールは直接書き換えません）。\n\
 - `nix flake check --no-build --no-update-lock-file /etc/nixos` およびビルド検証の成功を確認してから、`sudo nixos-rebuild switch` コマンドを案内してください。",
             title = m.title,
             key = m.json_key,

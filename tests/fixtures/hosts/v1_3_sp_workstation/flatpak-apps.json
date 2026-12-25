@@ -1,0 +1,11 @@
+{
+  "excludedSystemApps": [],
+  "excludedUserApps": [],
+  "schemaVersion": 1,
+  "systemApps": [],
+  "systemRemotes": [],
+  "userApps": [
+    "org.gnome.Calculator"
+  ],
+  "userRemotes": []
+}

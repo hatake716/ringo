@@ -23,12 +23,16 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
 
     def test_install_config_nix_defaults_and_overrides(self) -> None:
-        # 1. Missing ringo-install.json uses default ringo / Asia/Tokyo / jp106 / UEFI settings
+        # 1. Missing ringo-install.json defaults to ringo / Asia/Tokyo / jp106 / UEFI,
+        #    while explicit defaultUserName = "takeshi" preserves private dev host default.
         expr_default = f"""
         let
           nixpkgs = builtins.getFlake "{REPO_ROOT}";
           lib = nixpkgs.inputs.nixpkgs.lib;
-        in import {REPO_ROOT}/lib/install-config.nix {{ inherit lib; configPath = null; }}
+        in {{
+          publicDefault = import {REPO_ROOT}/lib/install-config.nix {{ inherit lib; configPath = null; }};
+          devDefault = import {REPO_ROOT}/lib/install-config.nix {{ inherit lib; configPath = null; defaultUserName = "takeshi"; }};
+        }}
         """
         proc = subprocess.run(
             ["nix", "eval", "--impure", "--json", "--expr", expr_default],
@@ -36,7 +40,8 @@ class RingoInstallerTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        cfg = json.loads(proc.stdout)
+        both = json.loads(proc.stdout)
+        cfg = both["publicDefault"]
         self.assertFalse(cfg["isInstalledHost"])
         self.assertEqual(cfg["userName"], "ringo")
         self.assertTrue(cfg["userIsAdmin"])
@@ -48,6 +53,7 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertEqual(cfg["bootMode"], "uefi")
         self.assertFalse(cfg["dualBoot"])
         self.assertEqual(cfg["efiMountPoint"], "/boot")
+        self.assertEqual(both["devDefault"]["userName"], "takeshi")
 
         # 2. Separate admin + English + US keyboard + BIOS GRUB + Dual-Boot
         with tempfile.TemporaryDirectory() as td:
@@ -174,7 +180,7 @@ class RingoInstallerTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertIn("1.3.4", ver_proc.stdout)
+        self.assertIn("1.4.0", ver_proc.stdout)
 
         cpu_proc = subprocess.run(
             [str(bin_path), "--check-cpu"],
@@ -211,11 +217,16 @@ class RingoInstallerTests(unittest.TestCase):
         inst_file = Path("/tmp/ringo-installer-dry-run/ringo-install.json")
         inst = json.loads(inst_file.read_text(encoding="utf-8"))
         self.assertFalse(inst["dualBoot"])
-        upstream_file = Path("/tmp/ringo-installer-dry-run/.ringo-upstream.json")
-        self.assertTrue(upstream_file.is_file())
-        upstream = json.loads(upstream_file.read_text(encoding="utf-8"))
-        self.assertEqual(upstream["repo"], "https://github.com/hatake716/ringo")
-        self.assertEqual(upstream["branch"], "main")
+        self.assertFalse(Path("/tmp/ringo-installer-dry-run/.ringo-upstream.json").exists())
+        thin_flake = Path("/tmp/ringo-installer-dry-run/flake.nix").read_text(encoding="utf-8")
+        self.assertIn('github:hatake716/ringo/stable', thin_flake)
+        self.assertIn('ringo.lib.mkHost', thin_flake)
+        local_nix = Path("/tmp/ringo-installer-dry-run/local.nix").read_text(encoding="utf-8")
+        self.assertIn("{ config, lib, pkgs, ... }:", local_nix)
+        flatpak_json = json.loads(Path("/tmp/ringo-installer-dry-run/flatpak-apps.json").read_text(encoding="utf-8"))
+        self.assertEqual(flatpak_json["schemaVersion"], 1)
+        self.assertEqual(flatpak_json["userApps"], [])
+        self.assertEqual(flatpak_json["systemApps"], [])
 
         # Test existing-data disk #1 (/dev/nvme0n1):
         # (a) Choose 1 (Free partition / Dual-Boot) -> 1 (Unallocated space) -> 1 (Start)
@@ -308,6 +319,7 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertTrue((src_dir / "flake.nix").is_file())
         self.assertTrue((src_dir / "flake.lock").is_file())
         self.assertTrue((src_dir / "configuration.nix").is_file())
+        self.assertTrue((src_dir / "lib" / "mk-host.nix").is_file())
         self.assertTrue((src_dir / "home" / "ringo-user.nix").is_file())
         self.assertTrue((src_dir / "restore" / "fan-studio" / "profiles.json").is_file())
         # Only generic ringo-user.nix should be present under home/
@@ -316,6 +328,7 @@ class RingoInstallerTests(unittest.TestCase):
         # Private/dev-machine files must never leak into the ISO flake-src
         for forbidden in [
             ".github",
+            "local-dev.nix",
             "sp-mode-overrides.json",
             "flatpak-apps.json",
             "AGENTS.md",
@@ -348,7 +361,8 @@ class RingoInstallerTests(unittest.TestCase):
         ]:
             self.assertIn(needle, profile_txt)
         install_cfg_txt = (src_dir / "lib" / "install-config.nix").read_text(encoding="utf-8")
-        self.assertIn('userName = getStr "userName" "ringo";', install_cfg_txt)
+        self.assertIn('defaultUserName ? "ringo"', install_cfg_txt)
+        self.assertIn('userName = getStr "userName" defaultUserName;', install_cfg_txt)
         # Confirm latest ringo-terminal features and linux-ringo kernel are baked into ISO flake-src
         term_nix = (src_dir / "pkgs" / "ringo-terminal-rs.nix").read_text(encoding="utf-8")
         self.assertIn("ringo-terminal.fish", term_nix)
@@ -424,7 +438,8 @@ class RingoInstallerTests(unittest.TestCase):
                 f"missing build-optimization file in ISO flake-src: {opt_rel}",
             )
 
-        # Confirm all 5 flake inputs are pre-seeded in flake-inputs.env and evaluate offline
+        # Confirm RINGO_SRC_PATH and all 5 nested flake inputs are pre-seeded in flake-inputs.env
+        # and cleanly lock + evaluate a thin host Flake completely offline.
         inputs_proc = subprocess.run(
             [
                 "nix",
@@ -438,11 +453,12 @@ class RingoInstallerTests(unittest.TestCase):
         )
         env_text = inputs_proc.stdout
         key_to_input = {
-            "NIXPKGS_PATH": "nixpkgs",
-            "NIXPKGS_KERNEL_PATH": "nixpkgs-kernel",
-            "CRANE_PATH": "crane",
-            "HOME_MANAGER_PATH": "home-manager",
-            "NIX_FLATPAK_PATH": "nix-flatpak",
+            "RINGO_SRC_PATH": "ringo",
+            "NIXPKGS_PATH": "ringo/nixpkgs",
+            "NIXPKGS_KERNEL_PATH": "ringo/nixpkgs-kernel",
+            "CRANE_PATH": "ringo/crane",
+            "HOME_MANAGER_PATH": "ringo/home-manager",
+            "NIX_FLATPAK_PATH": "ringo/nix-flatpak",
         }
         override_args: list[str] = []
         found_keys: set[str] = set()
@@ -459,19 +475,35 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertEqual(found_keys, set(key_to_input.keys()))
 
         with tempfile.TemporaryDirectory() as td:
-            writable_src = Path(td) / "flake-src"
-            shutil.copytree(src_dir, writable_src, symlinks=True)
-            subprocess.run(["chmod", "-R", "u+w", str(writable_src)], check=True)
+            thin_host = Path(td) / "thin-host"
+            shutil.copytree(REPO_ROOT / "tests" / "fixtures" / "hosts" / "v1_3_dualboot_uefi", thin_host)
+            (thin_host / "flake.nix").write_text(
+                '{\n  inputs.ringo.url = "github:hatake716/ringo/stable";\n'
+                '  outputs = { ringo, ... }: ringo.lib.mkHost { hostDir = ./.; };\n}\n',
+                encoding="utf-8",
+            )
+            lock_res = subprocess.run(
+                [
+                    "nix",
+                    "flake",
+                    "lock",
+                    "--offline",
+                    *override_args,
+                ],
+                cwd=thin_host,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(lock_res.returncode, 0, lock_res.stderr + "\n" + lock_res.stdout)
             offline_eval = subprocess.run(
                 [
                     "nix",
                     "eval",
                     "--offline",
                     "--no-update-lock-file",
-                    "--no-write-lock-file",
                     "--raw",
-                    *override_args,
-                    f"{writable_src}#nixosConfigurations.ringo.config.boot.kernelPackages.kernel.modDirVersion",
+                    f"path:{thin_host.as_posix()}#nixosConfigurations.ringo.config.boot.kernelPackages.kernel.modDirVersion",
                 ],
                 capture_output=True,
                 text=True,

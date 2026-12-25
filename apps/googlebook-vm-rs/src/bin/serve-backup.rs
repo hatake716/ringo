@@ -10,7 +10,30 @@ use std::process::{Command, ExitCode, Stdio};
 use googlebook_vm::{asset, exec, report, util_linux};
 
 const SHARE: &str = "/mnt/backup";
-const UUID: &str = "00000000-0000-0000-0000-000000000000";
+const BACKUP_UUID_FILE: &str = "/etc/ringo/backup-uuid";
+
+fn resolve_expected_uuid_from(env_val: Option<&str>, file_path: &Path) -> io::Result<String> {
+    if let Some(raw) = env_val {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(file_path) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    Err(io::Error::other(format!(
+        "backup UUID is not configured (set GOOGLEBOOK_BACKUP_UUID or {BACKUP_UUID_FILE})"
+    )))
+}
+
+fn resolve_expected_uuid() -> io::Result<String> {
+    let env_val = env::var("GOOGLEBOOK_BACKUP_UUID").ok();
+    resolve_expected_uuid_from(env_val.as_deref(), Path::new(BACKUP_UUID_FILE))
+}
 
 fn is_probe(first: Option<&OsString>) -> bool {
     matches!(
@@ -53,12 +76,13 @@ fn pinned_args(args: Vec<OsString>) -> io::Result<Vec<OsString>> {
 }
 
 fn verify_mount() -> io::Result<()> {
+    let expected_uuid = resolve_expected_uuid()?;
     let uuid = Command::new(util_linux("findmnt"))
         .args(["--noheadings", "--mountpoint", SHARE, "--output", "UUID"])
         .stderr(Stdio::inherit())
         .output()?;
-    if uuid.status.success() && uuid.stdout.trim_ascii_end() == UUID.as_bytes() {
-        let block = fs::metadata(Path::new("/dev/disk/by-uuid").join(UUID))?;
+    if uuid.status.success() && uuid.stdout.trim_ascii_end() == expected_uuid.as_bytes() {
+        let block = fs::metadata(Path::new("/dev/disk/by-uuid").join(&expected_uuid))?;
         if block.file_type().is_block_device() && fs::metadata(".")?.dev() == block.rdev() {
             return Ok(());
         }
@@ -133,5 +157,40 @@ mod tests {
         }
         assert!(!is_probe(None));
         assert!(!is_probe(Some(&"--fd=7".into())));
+    }
+
+    #[test]
+    fn resolves_backup_uuid_from_env_or_file_and_fails_closed() {
+        let unique = format!(
+            "ringo-serve-backup-uuid-test-{}",
+            std::process::id()
+        );
+        let dir = env::temp_dir().join(unique);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("backup-uuid");
+
+        // Missing file and no env fails closed.
+        assert!(resolve_expected_uuid_from(None, &file).is_err());
+
+        // Blank file and blank env also fails closed.
+        fs::write(&file, "  \n").unwrap();
+        assert!(resolve_expected_uuid_from(Some("   "), &file).is_err());
+
+        // File fallback succeeds when non-empty.
+        fs::write(&file, "11111111-2222-3333-4444-555555555555\n").unwrap();
+        assert_eq!(
+            resolve_expected_uuid_from(None, &file).unwrap(),
+            "11111111-2222-3333-4444-555555555555"
+        );
+
+        // Env overrides file when provided.
+        assert_eq!(
+            resolve_expected_uuid_from(Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"), &file)
+                .unwrap(),
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

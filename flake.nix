@@ -1,226 +1,118 @@
 {
   description = "Ringo OS — Pure Rust Wayland Desktop Environment, Custom Apps & NixOS Distribution";
 
+  # ホストは nixos-unstable を基準とする。
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
+  # カーネル (linux-ringo) とカーネルモジュールは nixpkgs 更新時の不要な再ビルドを防ぐため独立入力に分離する。
   inputs.nixpkgs-kernel.url = "github:NixOS/nixpkgs/nixos-unstable";
 
+  # ビルド依存キャッシュ (buildDepsOnly) 用の crane。
   inputs.crane.url = "github:ipetkov/crane";
 
+  # ユーザー個人の環境 (ホームディレクトリ) を宣言的に管理する。
+  # nixpkgs unstable と home-manager master のペアリングを維持する。
   inputs.home-manager = {
     url = "github:nix-community/home-manager/master";
     inputs.nixpkgs.follows = "nixpkgs";
   };
 
+  # Flatpak アプリを宣言的に管理する。
   inputs.nix-flatpak.url = "github:gmodena/nix-flatpak";
 
   outputs = { self, nixpkgs, nixpkgs-kernel, home-manager, nix-flatpak, crane }:
     let
       lib = nixpkgs.lib;
-      kernelPkgs = import nixpkgs-kernel {
-        system = "x86_64-linux";
-        config = {
-          allowUnfree = true;
-          problems.handlers = {
-            libguestfs.broken = "warn";
-          };
+      hostBuilder = import ./lib/mk-host.nix {
+        inherit
+          self
+          nixpkgs
+          nixpkgs-kernel
+          crane
+          home-manager
+          nix-flatpak
+          ;
+      };
+
+      devHost =
+        if builtins.pathExists ./local-dev.nix then
+          import ./local-dev.nix
+        else
+          { };
+
+      hostOut = hostBuilder.mkHost ({ hostDir = ./.; } // devHost);
+      spConfig = hostOut.nixosConfigurations.ringo-sp;
+      standardPureConfig = hostOut.nixosConfigurations.ringo-8gb;
+      kernelPkgs = hostBuilder.kernelPkgs;
+      mkOverlay = hostBuilder.mkOverlay;
+      ringoUiAssets = import ./desktop/ringo/ui/assets.nix { pkgs = standardPureConfig.pkgs; };
+      ringoThemeAssets = import ./desktop/ringo/ui/theme-assets.nix { pkgs = standardPureConfig.pkgs; };
+
+      ringo8gbInstalledUefiJp = hostBuilder.mkInstalledRef {
+        overrides = {
+          language = "ja";
+          defaultLocale = "ja_JP.UTF-8";
+          keyboardLayout = "jp";
+          xkbLayout = "jp";
+          xkbModel = "jp106";
+          consoleKeyMap = "jp106";
+          bootMode = "uefi";
+          grubDevice = null;
+          dualBoot = false;
+          efiMountPoint = "/boot";
         };
       };
-      mkOverlay = import ./pkgs/lib/mk-overlay.nix {
-        inherit crane kernelPkgs;
-      };
-      ringoInstall = import ./lib/install-config.nix {
-        inherit lib;
-        configPath = ./ringo-install.json;
-      };
-      primaryUserModule = import ./home/ringo-user.nix {
-        userName = ringoInstall.userName;
-        includeFlatpak = true;
-      };
-      baseModules = [
-        {
-          nixpkgs.hostPlatform = "x86_64-linux";
-          nixpkgs.config = {
-            allowUnfree = true;
-            problems.handlers = {
-              libguestfs.broken = "warn";
-            };
-          };
-        }
-        {
-          nixpkgs.overlays = lib.mkBefore [ mkOverlay ];
-        }
-        nix-flatpak.nixosModules.nix-flatpak
-        home-manager.nixosModules.home-manager
-        ./configuration.nix
-        {
-          home-manager.useGlobalPkgs = true;
-          home-manager.useUserPackages = true;
-          home-manager.backupFileExtension = "backup";
-          home-manager.extraSpecialArgs = { inherit nix-flatpak ringoInstall; };
-          home-manager.users = {
-            ${ringoInstall.userName} = primaryUserModule;
-          } // lib.optionalAttrs ringoInstall.separateAdminUser {
-            ${ringoInstall.adminName} = import ./home/ringo-user.nix {
-              userName = ringoInstall.adminName;
-              includeFlatpak = false;
-            };
-          };
-        }
-      ];
 
-      mkSystem = extraModules: nixpkgs.lib.nixosSystem {
-        specialArgs = { inherit ringoInstall; };
-        modules = baseModules ++ extraModules;
-      };
-
-      # Default Ringo: RAM 8 GB standard profile + optional sp-mode-overrides.json.
-      standardConfig = mkSystem [
-        {
-          ringo.spMode.overridesFile = lib.mkDefault (
-            if builtins.pathExists ./sp-mode-overrides.json then
-              ./sp-mode-overrides.json
-            else
-              null
-          );
-          ringo.flatpak.manifestFile = lib.mkDefault (
-            if builtins.pathExists ./flatpak-apps.json then
-              ./flatpak-apps.json
-            else
-              null
-          );
-        }
-      ];
-
-      # Pure 8 GB reference profile (ignores overridesFile / manifestFile).
-      standardPureConfig = mkSystem [
-        {
-          ringo.spMode.enable = false;
-          ringo.spMode.overridesFile = null;
-          ringo.flatpak.manifestFile = null;
-        }
-      ];
-
-      # Ringo SP Mode: Workstation / Desktop extended profile.
-      spConfig = mkSystem [
-        ./profiles/ringo-sp.nix
-        {
-          ringo.spMode.overridesFile = lib.mkDefault (
-            if builtins.pathExists ./sp-mode-overrides.json then
-              ./sp-mode-overrides.json
-            else
-              null
-          );
-          ringo.flatpak.manifestFile = lib.mkDefault (
-            if builtins.pathExists ./flatpak-apps.json then
-              ./flatpak-apps.json
-            else
-              null
-          );
-        }
-      ];
-
-      # Pre-seeded offline reference systems for the hybrid UEFI / Legacy BIOS installer ISO.
-      mkInstalledRef = overrides:
-        let
-          refInstall = (import ./lib/install-config.nix {
-            inherit lib;
-            configPath = null;
-          }) // {
-            isInstalledHost = true;
-            userName = "ringo";
-            supportedLocales = [ "all" ];
-          } // overrides;
-        in
-        nixpkgs.lib.nixosSystem {
-          specialArgs = { ringoInstall = refInstall; };
-          modules = [
-            {
-              nixpkgs.hostPlatform = "x86_64-linux";
-              nixpkgs.config = {
-                allowUnfree = true;
-                problems.handlers = {
-                  libguestfs.broken = "warn";
-                };
-              };
-              nixpkgs.overlays = lib.mkBefore [ mkOverlay ];
-            }
-            nix-flatpak.nixosModules.nix-flatpak
-            home-manager.nixosModules.home-manager
-            ./configuration.nix
-            {
-              home-manager.useGlobalPkgs = true;
-              home-manager.useUserPackages = true;
-              home-manager.backupFileExtension = "backup";
-              home-manager.extraSpecialArgs = { inherit nix-flatpak; ringoInstall = refInstall; };
-              home-manager.users.${refInstall.userName} = import ./home/ringo-user.nix {
-                userName = refInstall.userName;
-                includeFlatpak = true;
-              };
-              ringo.spMode.enable = false;
-              ringo.spMode.overridesFile = null;
-              ringo.flatpak.manifestFile = null;
-              fileSystems."/" = lib.mkForce { device = "/dev/disk/by-label/RINGO_ROOT"; fsType = "ext4"; };
-              fileSystems.${refInstall.efiMountPoint} = lib.mkIf (refInstall.bootMode == "uefi") (lib.mkForce { device = "/dev/disk/by-label/RINGO_EFI"; fsType = "vfat"; });
-            }
-          ];
+      ringo8gbInstalledUefiDualBoot = hostBuilder.mkInstalledRef {
+        overrides = {
+          language = "ja";
+          defaultLocale = "ja_JP.UTF-8";
+          keyboardLayout = "jp";
+          xkbLayout = "jp";
+          xkbModel = "jp106";
+          consoleKeyMap = "jp106";
+          bootMode = "uefi";
+          grubDevice = null;
+          dualBoot = true;
+          efiMountPoint = "/boot/efi";
         };
-
-      ringo8gbInstalledUefiJp = mkInstalledRef {
-        language = "ja";
-        defaultLocale = "ja_JP.UTF-8";
-        keyboardLayout = "jp";
-        xkbLayout = "jp";
-        xkbModel = "jp106";
-        consoleKeyMap = "jp106";
-        bootMode = "uefi";
-        grubDevice = null;
-        dualBoot = false;
-        efiMountPoint = "/boot";
       };
 
-      ringo8gbInstalledUefiDualBoot = mkInstalledRef {
-        language = "ja";
-        defaultLocale = "ja_JP.UTF-8";
-        keyboardLayout = "jp";
-        xkbLayout = "jp";
-        xkbModel = "jp106";
-        consoleKeyMap = "jp106";
-        bootMode = "uefi";
-        grubDevice = null;
-        dualBoot = true;
-        efiMountPoint = "/boot/efi";
+      ringo8gbInstalledBiosUs = hostBuilder.mkInstalledRef {
+        overrides = {
+          language = "en";
+          defaultLocale = "en_US.UTF-8";
+          keyboardLayout = "us";
+          xkbLayout = "us";
+          xkbModel = "pc105";
+          consoleKeyMap = "us";
+          bootMode = "bios";
+          grubDevice = "/dev/sda";
+          dualBoot = true;
+          efiMountPoint = "/boot";
+        };
       };
 
-      ringo8gbInstalledBiosUs = mkInstalledRef {
-        language = "en";
-        defaultLocale = "en_US.UTF-8";
-        keyboardLayout = "us";
-        xkbLayout = "us";
-        xkbModel = "pc105";
-        consoleKeyMap = "us";
-        bootMode = "bios";
-        grubDevice = "/dev/sda";
-        dualBoot = true;
-        efiMountPoint = "/boot";
-      };
-
-      # Ringo OS hybrid UEFI / Legacy BIOS interactive installer ISO.
-      installerConfig = nixpkgs.lib.nixosSystem {
+      # Ringo OS インストールメディア (16 GB USB 対応・対話型ターミナルインストーラー ISO)。
+      installerConfig = lib.nixosSystem {
         specialArgs = {
-          inherit nixpkgs nixpkgs-kernel crane home-manager nix-flatpak ringo8gbInstalledUefiJp ringo8gbInstalledUefiDualBoot ringo8gbInstalledBiosUs;
+          inherit
+            nixpkgs
+            nixpkgs-kernel
+            crane
+            home-manager
+            nix-flatpak
+            ringo8gbInstalledUefiJp
+            ringo8gbInstalledUefiDualBoot
+            ringo8gbInstalledBiosUs
+            ;
           ringo8gbSystem = standardPureConfig;
           spPkgs = spConfig.pkgs;
         };
         modules = [
           {
             nixpkgs.hostPlatform = "x86_64-linux";
-            nixpkgs.config = {
-              allowUnfree = true;
-              problems.handlers = {
-                libguestfs.broken = "warn";
-              };
-            };
+            nixpkgs.config = hostBuilder.mkPkgsConfig;
             nixpkgs.overlays = lib.mkBefore [ mkOverlay ];
           }
           ./installer/iso.nix
@@ -228,6 +120,10 @@
       };
     in
     {
+      lib = {
+        inherit (hostBuilder) mkHost;
+      };
+
       overlays.default = mkOverlay;
 
       # Reusable NixOS modules for importing Ringo into another NixOS flake.
@@ -281,12 +177,29 @@
           default = self.nixosModules.ringo;
         };
 
+      # ホストの最終 pkgs を使い、個別ビルドもシステムと同じ overlay / runtime にする。
       packages.x86_64-linux = spConfig.pkgs.localPackages // {
         installer-iso = installerConfig.config.system.build.isoImage;
       };
 
+      legacyPackages.x86_64-linux.cacheExtras = {
+        gnustep-base = standardPureConfig.pkgs.gnustep-base;
+        unar = standardPureConfig.pkgs.unar;
+        python3-hid-parser = standardPureConfig.pkgs.python3Packages.hid-parser;
+        solaar = standardPureConfig.pkgs.solaar;
+        python314-doc = standardPureConfig.pkgs.python314.doc;
+        whitesur-icon-theme = standardPureConfig.pkgs.whitesur-icon-theme;
+        librepods = standardPureConfig.pkgs.librepods;
+        ringo-desktop-artwork = ringoUiAssets.artwork;
+        ringo-base-themes = ringoUiAssets.themes;
+        ringo-default-wallpapers = ringoUiAssets.wallpapers;
+        ringo-accent-assets = ringoThemeAssets.accentAssets;
+        ringo-gtk-themes = ringoThemeAssets.ringoGtkThemes;
+      };
+
       checks.x86_64-linux = import ./pkgs/lib/checks.nix {
         pkgs = spConfig.pkgs;
+        inherit (hostBuilder) mkHost;
       };
 
       devShells.x86_64-linux = {
@@ -316,10 +229,7 @@
         };
       };
 
-      nixosConfigurations = {
-        ringo = standardConfig;
-        ringo-sp = spConfig;
-        ringo-8gb = standardPureConfig;
+      nixosConfigurations = hostOut.nixosConfigurations // {
         ringo-installer = installerConfig;
       };
     };

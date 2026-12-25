@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "hostName": "ringo-legacy",
+  "userName": "legacyuser",
+  "bootMode": "uefi"
+}

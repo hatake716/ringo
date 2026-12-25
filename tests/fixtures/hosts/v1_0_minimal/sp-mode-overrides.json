@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "legacyObsoleteKey": true,
+  "spModeEnabled": false,
+  "features": {
+    "legacyRemovedFeature": true,
+    "extraStorage": false
+  },
+  "settings": {
+    "legacyRemovedSection": {
+      "foo": 1
+    },
+    "highMemoryTuning": {
+      "obsoleteSetting": "ignored",
+      "nixCores": 2
+    }
+  }
+}

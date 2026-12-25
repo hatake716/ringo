@@ -434,9 +434,9 @@ in
       };
 
       extraStorage = {
-        steamUuid = strOpt "" "Legacy UUID default for /mnt/steam.";
-        backupUuid = strOpt "" "Legacy UUID default for /mnt/backup.";
-        raidUuid = strOpt "" "Legacy MD RAID1 UUID default for /dev/md/backup.";
+        steamUuid = strOpt "" "Optional UUID for /mnt/steam (legacy override helper).";
+        backupUuid = strOpt "" "Optional UUID for /mnt/backup (legacy override helper).";
+        raidUuid = strOpt "" "Optional MD RAID1 UUID for /dev/md/backup (legacy override helper).";
         deferAhciToStage2 = boolOpt true "Defer ahci/md modules from initrd to Stage-2 udev.";
         enableSmartd = boolOpt false "Enable smartd S.M.A.R.T. disk health monitoring.";
         enableBtrfsScrub = boolOpt false "Enable periodic Btrfs auto-scrub.";

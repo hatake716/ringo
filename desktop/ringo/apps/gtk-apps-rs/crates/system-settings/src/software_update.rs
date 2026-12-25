@@ -68,11 +68,20 @@ impl Drop for SecretPassword {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostMode {
+    DevRepo,
+    ThinClient,
+    LegacyFullCopy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdateTarget {
+    SystemUpdate,
     Flatpak,
     Nixpkgs,
     RingoPackages,
     All,
+    Rollback,
 }
 
 impl UpdateTarget {
@@ -83,19 +92,47 @@ impl UpdateTarget {
         UpdateTarget::All,
     ];
 
+    fn for_mode(mode: HostMode) -> &'static [UpdateTarget] {
+        match mode {
+            HostMode::ThinClient => &[
+                UpdateTarget::SystemUpdate,
+                UpdateTarget::Flatpak,
+                UpdateTarget::Rollback,
+            ],
+            HostMode::DevRepo => &[
+                UpdateTarget::Flatpak,
+                UpdateTarget::Nixpkgs,
+                UpdateTarget::RingoPackages,
+                UpdateTarget::All,
+                UpdateTarget::Rollback,
+            ],
+            HostMode::LegacyFullCopy => &[
+                UpdateTarget::Flatpak,
+                UpdateTarget::RingoPackages,
+                UpdateTarget::All,
+                UpdateTarget::Rollback,
+            ],
+        }
+    }
+
     pub fn title(self) -> &'static str {
         match self {
+            UpdateTarget::SystemUpdate => "システムアップデート（推奨）",
             UpdateTarget::Flatpak => "Flatpak",
             UpdateTarget::Nixpkgs => "nixpkgs",
             UpdateTarget::RingoPackages => "Ringo独自パッケージ",
             UpdateTarget::All => "一括アップデート",
+            UpdateTarget::Rollback => "前の世代へ戻す（ロールバック）",
         }
     }
 
     pub fn subtitle(self) -> &'static str {
         match self {
+            UpdateTarget::SystemUpdate => {
+                "検証済み Ringo (stable) チャネル・Flatpak アプリを一括更新し、ビルド成功後に安全に nixos-rebuild switch まで反映"
+            }
             UpdateTarget::Flatpak => {
-                "user / system の Flatpak アプリを更新し、nixos-rebuild switch まで実行"
+                "user / system の Flatpak アプリを最新へ更新"
             }
             UpdateTarget::Nixpkgs => {
                 "nixpkgs と home-manager（flake.lock）を更新し、nixos-rebuild switch まで実行"
@@ -106,33 +143,45 @@ impl UpdateTarget {
             UpdateTarget::All => {
                 "Ringo独自パッケージ（専用カーネル linux-ringo・GitHub + flake.lock）・Flatpak をまとめて更新し、バイナリキャッシュ優先で nixos-rebuild switch まで一括完了"
             }
+            UpdateTarget::Rollback => {
+                "アップデート後に不具合がある場合は、直前の正常な NixOS システム世代へ即座に戻します"
+            }
         }
     }
 
     pub fn icon_name(self) -> &'static str {
         match self {
+            UpdateTarget::SystemUpdate => "emblem-synchronizing-symbolic",
             UpdateTarget::Flatpak => "system-software-install-symbolic",
             UpdateTarget::Nixpkgs => "software-update-available-symbolic",
             UpdateTarget::RingoPackages => "package-x-generic-symbolic",
             UpdateTarget::All => "emblem-synchronizing-symbolic",
+            UpdateTarget::Rollback => "edit-undo-symbolic",
         }
     }
 
     pub fn button_label(self) -> &'static str {
         match self {
+            UpdateTarget::SystemUpdate => "システムを更新",
             UpdateTarget::All => "一括アップデート",
+            UpdateTarget::Rollback => "ロールバック",
             _ => "アップデート",
         }
     }
 
     pub fn is_primary(self) -> bool {
-        matches!(self, UpdateTarget::All)
+        matches!(self, UpdateTarget::SystemUpdate | UpdateTarget::All)
+    }
+
+    pub fn is_destructive(self) -> bool {
+        matches!(self, UpdateTarget::Rollback)
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SystemSummary {
     nixos_dir: PathBuf,
+    host_mode: HostMode,
     flake_target: String,
     profile_label: String,
     nixpkgs_label: String,
@@ -245,16 +294,185 @@ fn parse_ringo_packages_summary(
     )
 }
 
+fn detect_host_mode(dir: &Path) -> HostMode {
+    if dir.join("public-sync/sync.py").is_file() {
+        return HostMode::DevRepo;
+    }
+    if let Ok(lock_raw) = std::fs::read_to_string(dir.join("flake.lock")) {
+        if let Ok(val) = serde_json::from_str::<Value>(&lock_raw) {
+            if val.get("nodes").and_then(|n| n.get("ringo")).is_some() {
+                return HostMode::ThinClient;
+            }
+        }
+    }
+    if let Ok(flake_raw) = std::fs::read_to_string(dir.join("flake.nix")) {
+        if flake_raw.contains("ringo.lib.mkHost") || flake_raw.contains("inputs.ringo") {
+            return HostMode::ThinClient;
+        }
+    }
+    HostMode::LegacyFullCopy
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ThinClientLockSummary {
+    ringo_label: String,
+    nixpkgs_label: String,
+}
+
+fn parse_thin_client_lock_summary(raw: &str) -> Option<ThinClientLockSummary> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let nodes = val.get("nodes")?.as_object()?;
+    let root_name = val.get("root").and_then(Value::as_str).unwrap_or("root");
+    let ringo_key = nodes
+        .get(root_name)
+        .and_then(|r| r.get("inputs"))
+        .and_then(|i| i.get("ringo"))
+        .and_then(Value::as_str)
+        .unwrap_or("ringo");
+    let ringo_node = nodes.get(ringo_key)?;
+    let channel = ringo_node
+        .get("original")
+        .and_then(|o| o.get("ref"))
+        .and_then(Value::as_str)
+        .unwrap_or("stable");
+
+    let ringo_locked = ringo_node.get("locked");
+    let ringo_type = ringo_locked
+        .and_then(|l| l.get("type"))
+        .and_then(Value::as_str);
+    let ringo_label = if ringo_type == Some("path") {
+        format!("{channel} · ISO 初期版（未更新）")
+    } else if let Some(rev) = ringo_locked.and_then(|l| l.get("rev")).and_then(Value::as_str) {
+        let short: String = rev.chars().take(7).collect();
+        let ts = ringo_locked
+            .and_then(|l| l.get("lastModified"))
+            .and_then(Value::as_i64)
+            .filter(|&t| t > 100_000_000);
+        match ts.and_then(format_unix_date) {
+            Some(date) => format!("{channel} · {date} ({short})"),
+            None => format!("{channel} · {short}"),
+        }
+    } else {
+        channel.to_string()
+    };
+
+    let nixpkgs_key = ringo_node
+        .get("inputs")
+        .and_then(|i| i.get("nixpkgs"))
+        .and_then(Value::as_str)
+        .unwrap_or("nixpkgs");
+    let nixpkgs_locked = nodes.get(nixpkgs_key).and_then(|n| n.get("locked"));
+    let nixpkgs_type = nixpkgs_locked
+        .and_then(|l| l.get("type"))
+        .and_then(Value::as_str);
+    let nixpkgs_label = if nixpkgs_type == Some("path") {
+        "ISO 同梱版（初回アップデートで最新同期）".to_string()
+    } else if let Some(rev) = nixpkgs_locked
+        .and_then(|l| l.get("rev"))
+        .and_then(Value::as_str)
+    {
+        let short: String = rev.chars().take(7).collect();
+        let ts = nixpkgs_locked
+            .and_then(|l| l.get("lastModified"))
+            .and_then(Value::as_i64)
+            .filter(|&t| t > 100_000_000);
+        match ts.and_then(format_unix_date) {
+            Some(date) => format!("{date} ({short})"),
+            None => short,
+        }
+    } else {
+        "不明".to_string()
+    };
+
+    Some(ThinClientLockSummary {
+        ringo_label,
+        nixpkgs_label,
+    })
+}
+
+fn format_flake_lock_diff(old_raw: &str, new_raw: &str) -> Vec<String> {
+    let Ok(old_val) = serde_json::from_str::<Value>(old_raw) else {
+        return Vec::new();
+    };
+    let Ok(new_val) = serde_json::from_str::<Value>(new_raw) else {
+        return Vec::new();
+    };
+
+    let resolve_node_rev = |val: &Value, key: &str| -> Option<String> {
+        let nodes = val.get("nodes")?.as_object()?;
+        let root_name = val.get("root").and_then(Value::as_str).unwrap_or("root");
+        let root_inputs = nodes.get(root_name).and_then(|r| r.get("inputs"));
+        let ringo_key = root_inputs
+            .and_then(|i| i.get("ringo"))
+            .and_then(Value::as_str)
+            .unwrap_or("ringo");
+        let ringo_inputs = nodes.get(ringo_key).and_then(|r| r.get("inputs"));
+
+        let target_key = if key == "ringo" {
+            root_inputs
+                .and_then(|i| i.get("ringo"))
+                .and_then(Value::as_str)
+                .unwrap_or("ringo")
+        } else {
+            ringo_inputs
+                .and_then(|i| i.get(key))
+                .and_then(Value::as_str)
+                .or_else(|| root_inputs.and_then(|i| i.get(key)).and_then(Value::as_str))
+                .unwrap_or(key)
+        };
+
+        let locked = nodes.get(target_key)?.get("locked")?;
+        if locked.get("type").and_then(Value::as_str) == Some("path") {
+            return Some("ISO初期版".to_string());
+        }
+        let rev = locked.get("rev")?.as_str()?;
+        Some(rev.chars().take(12).collect())
+    };
+
+    let mut diffs = Vec::new();
+    for key in ["ringo", "nixpkgs", "nixpkgs-kernel", "home-manager"] {
+        let old_rev = resolve_node_rev(&old_val, key);
+        let new_rev = resolve_node_rev(&new_val, key);
+        if let (Some(o), Some(n)) = (old_rev, new_rev) {
+            if o != n {
+                diffs.push(format!("{key}: {o} → {n}"));
+            }
+        }
+    }
+    diffs
+}
+
 fn collect_system_summary() -> SystemSummary {
     let dir = nixos_dir();
+    let host_mode = detect_host_mode(&dir);
     let overrides_raw = std::fs::read_to_string(dir.join("sp-mode-overrides.json")).ok();
     let active_raw = std::fs::read_to_string(ACTIVE_SP_CONFIG_PATH).ok();
     let (flake_target, profile_label) =
         resolve_flake_target_from_json(overrides_raw.as_deref(), active_raw.as_deref());
 
-    let nixpkgs_label = std::fs::read_to_string(dir.join("flake.lock"))
-        .ok()
-        .and_then(|raw| parse_flake_lock_summary(&raw))
+    let lock_raw = std::fs::read_to_string(dir.join("flake.lock")).ok();
+    if host_mode == HostMode::ThinClient {
+        let thin_sum = lock_raw.as_deref().and_then(parse_thin_client_lock_summary);
+        let nixpkgs_label = thin_sum
+            .as_ref()
+            .map(|s| s.nixpkgs_label.clone())
+            .unwrap_or_else(|| "不明".to_string());
+        let ringo_packages_label = thin_sum
+            .map(|s| s.ringo_label)
+            .unwrap_or_else(|| "stable (inputs.ringo)".to_string());
+        return SystemSummary {
+            nixos_dir: dir,
+            host_mode,
+            flake_target: flake_target.to_string(),
+            profile_label: profile_label.to_string(),
+            nixpkgs_label,
+            ringo_packages_label,
+        };
+    }
+
+    let nixpkgs_label = lock_raw
+        .as_deref()
+        .and_then(parse_flake_lock_summary)
         .map(|(rev, ts)| match ts.and_then(format_unix_date) {
             Some(date) => format!("{date} ({rev})"),
             None => rev,
@@ -269,6 +487,7 @@ fn collect_system_summary() -> SystemSummary {
 
     SystemSummary {
         nixos_dir: dir,
+        host_mode,
         flake_target: flake_target.to_string(),
         profile_label: profile_label.to_string(),
         nixpkgs_label,
@@ -1271,6 +1490,7 @@ enum WorkerEvent {
 
 struct JobContext {
     nixos_dir: PathBuf,
+    host_mode: HostMode,
     flake_target: String,
     password: Option<SecretPassword>,
     cancel: Arc<AtomicBool>,
@@ -1278,6 +1498,160 @@ struct JobContext {
     tx: mpsc::Sender<WorkerEvent>,
     tracker: Arc<Mutex<ProgressTracker>>,
     resolved_pkg_upd: Mutex<Option<(String, bool, bool)>>,
+}
+
+struct StageDirGuard {
+    path: PathBuf,
+}
+
+impl StageDirGuard {
+    fn create(prefix: &str) -> Result<Self, String> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("一時ステージングディレクトリの作成に失敗しました: {e}"))?;
+        Ok(Self { path: dir })
+    }
+}
+
+impl Drop for StageDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn available_disk_bytes(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+    if rc != 0 {
+        return None;
+    }
+    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
+fn format_gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
+fn format_mib(bytes: u64) -> String {
+    format!("{:.0} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn copy_host_flake_for_staging(src: &Path, dst: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("ステージ作成失敗 ({}): {e}", dst.display()))?;
+    let rd = std::fs::read_dir(src)
+        .map_err(|e| format!("ホスト設定ディレクトリを読み取れません ({}): {e}", src.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("ディレクトリ走査エラー: {e}"))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(
+            name_str.as_ref(),
+            ".git" | "target" | "__pycache__" | "result"
+        ) || name_str.starts_with("result-")
+            || name_str.starts_with(".ringo-")
+            || name_str.ends_with(".backup")
+            || name_str.ends_with('~')
+        {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        let meta = std::fs::symlink_metadata(&src_path)
+            .map_err(|e| format!("メタデータ取得失敗 ({}): {e}", src_path.display()))?;
+        let ftype = meta.file_type();
+        if ftype.is_symlink() {
+            if let Ok(target) = std::fs::read_link(&src_path) {
+                let resolved = if target.is_absolute() {
+                    target
+                } else {
+                    src_path.parent().unwrap_or(src).join(target)
+                };
+                if resolved.is_dir() {
+                    copy_host_flake_for_staging(&resolved, &dst_path)?;
+                } else if resolved.is_file() {
+                    std::fs::copy(&resolved, &dst_path)
+                        .map_err(|e| format!("コピー失敗 ({}): {e}", resolved.display()))?;
+                    let _ = std::fs::set_permissions(&dst_path, std::fs::Permissions::from_mode(0o644));
+                }
+            }
+        } else if ftype.is_dir() {
+            copy_host_flake_for_staging(&src_path, &dst_path)?;
+        } else if ftype.is_file() {
+            std::fs::copy(&src_path, &dst_path)
+                .map_err(|e| format!("コピー失敗 ({}): {e}", src_path.display()))?;
+            let mode = (meta.permissions().mode() & 0o777) | 0o600;
+            let _ = std::fs::set_permissions(&dst_path, std::fs::Permissions::from_mode(mode));
+        }
+    }
+    Ok(())
+}
+
+fn detect_heavy_local_builds(dry_run_output: &str) -> Vec<String> {
+    const HEAVY_KEYWORDS: &[&str] = &[
+        "linux-ringo",
+        "ringo-shell-rs",
+        "system-settings-rs",
+        "gtk-apps-rs",
+        "ringo-files-rs",
+        "ringo-terminal-rs",
+        "services-rs",
+        "chromium",
+        "webkitgtk",
+    ];
+    let mut in_builds = false;
+    let mut hits = Vec::new();
+    for raw_line in dry_run_output.lines() {
+        let line = raw_line.trim();
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("will be built:") {
+            in_builds = true;
+            continue;
+        }
+        if in_builds && (line.is_empty() || lower.contains("will be fetched")) {
+            in_builds = false;
+            continue;
+        }
+        if in_builds && line.starts_with("/nix/store/") && line.ends_with(".drv") {
+            let base = Path::new(line)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(line);
+            let pkg_label = base
+                .split_once('-')
+                .map(|(_, rest)| rest.trim_end_matches(".drv"))
+                .unwrap_or(base);
+            if HEAVY_KEYWORDS.iter().any(|kw| pkg_label.contains(kw))
+                && !hits.iter().any(|x| x == pkg_label)
+            {
+                hits.push(pkg_label.to_string());
+            }
+        }
+    }
+    hits
+}
+
+fn is_github_locked_ringo(lock_path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(lock_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    val.get("nodes")
+        .and_then(|n| n.get("ringo"))
+        .and_then(|r| r.get("locked"))
+        .and_then(|l| l.get("type"))
+        .and_then(Value::as_str)
+        == Some("github")
 }
 
 impl JobContext {
@@ -1854,12 +2228,334 @@ impl JobContext {
         Ok(())
     }
 
+    fn check_disk_space_preflight(&self) -> Result<(), String> {
+        const MIN_NIX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+        const WARN_NIX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+        const MIN_BOOT_BYTES: u64 = 64 * 1024 * 1024;
+        const MIN_ESP_BYTES: u64 = 8 * 1024 * 1024;
+
+        let nix_probe = if Path::new("/nix").is_dir() {
+            Path::new("/nix")
+        } else {
+            Path::new("/")
+        };
+        if let Some(avail) = available_disk_bytes(nix_probe) {
+            if avail < MIN_NIX_BYTES {
+                return Err(format!(
+                    "空き容量不足: {} の空き容量が {} です（最低 2.0 GiB 必要）。\n不要な世代を削除するには端末で `sudo nix-collect-garbage -d` を実行してから再試行してください。",
+                    nix_probe.display(),
+                    format_gib(avail)
+                ));
+            }
+            if avail < WARN_NIX_BYTES {
+                self.emit_line(format!(
+                    "\x1b[33m⚠ 注意: {} の空き容量が少なくなっています（残り {}）。必要に応じて `sudo nix-collect-garbage --delete-older-than 14d` をお試しください。\x1b[0m",
+                    nix_probe.display(),
+                    format_gib(avail)
+                ));
+            }
+        }
+
+        if Path::new("/boot").is_dir() {
+            if let Some(avail) = available_disk_bytes(Path::new("/boot")) {
+                if avail < MIN_BOOT_BYTES {
+                    return Err(format!(
+                        "空き容量不足: /boot の空き容量が {} です（最低 64 MiB 必要）。\n古い世代を削除するには `sudo nix-collect-garbage --delete-older-than 7d` を実行してください。",
+                        format_mib(avail)
+                    ));
+                }
+            }
+        }
+
+        if Path::new("/boot/efi").is_dir() {
+            if let Some(avail) = available_disk_bytes(Path::new("/boot/efi")) {
+                if avail < MIN_ESP_BYTES {
+                    return Err(format!(
+                        "空き容量不足: /boot/efi の空き容量が {} です（最低 8 MiB 必要）。",
+                        format_mib(avail)
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_staged_flake_lock(&self, stage_lock: &Path) -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+        let live_lock = self.nixos_dir.join("flake.lock");
+        if is_dir_writable(&self.nixos_dir) {
+            let bytes = std::fs::read(stage_lock)
+                .map_err(|e| format!("ステージ済み flake.lock の読み取りに失敗しました: {e}"))?;
+            let tmp_lock = self.nixos_dir.join(format!(
+                ".flake.lock.tmp-{}",
+                std::process::id()
+            ));
+            let write_res: Result<(), String> = (|| {
+                let mut f = File::create(&tmp_lock)
+                    .map_err(|e| format!("一時 flake.lock の作成に失敗しました: {e}"))?;
+                f.set_permissions(std::fs::Permissions::from_mode(0o644))
+                    .map_err(|e| format!("flake.lock 権限設定に失敗しました: {e}"))?;
+                f.write_all(&bytes)
+                    .map_err(|e| format!("flake.lock 書き込みに失敗しました: {e}"))?;
+                f.sync_all()
+                    .map_err(|e| format!("flake.lock 同期に失敗しました: {e}"))?;
+                std::fs::rename(&tmp_lock, &live_lock)
+                    .map_err(|e| format!("flake.lock の原子的置換に失敗しました: {e}"))?;
+                Ok(())
+            })();
+            if write_res.is_err() {
+                let _ = std::fs::remove_file(&tmp_lock);
+            }
+            return write_res;
+        }
+
+        let res = self.run_cmd(
+            "/bin/sh",
+            &[
+                "-c".into(),
+                "set -eu; tmp=\"$2.tmp.$$\"; trap 'rm -f \"$tmp\"' EXIT; cp \"$1\" \"$tmp\"; sync \"$tmp\"; chmod 0644 \"$tmp\"; mv -f \"$tmp\" \"$2\"; trap - EXIT".into(),
+                "ringo-lock-commit".into(),
+                stage_lock.to_string_lossy().into_owned(),
+                live_lock.to_string_lossy().into_owned(),
+            ],
+            None,
+            true,
+        )?;
+        if res.exit_code != 0 {
+            return Err(format!(
+                "/etc/nixos/flake.lock の更新に失敗しました（終了コード: {}）",
+                res.exit_code
+            ));
+        }
+        Ok(())
+    }
+
+    fn cleanup_iso_seed_if_github(&self, lock_path: &Path) {
+        let seed_dir = Path::new("/nix/var/nix/gcroots/ringo-iso-seed");
+        if !seed_dir.exists() || !is_github_locked_ringo(lock_path) {
+            return;
+        }
+        self.emit_line("  ISO 初期導入シード GC ルートを整理中…");
+        match self.run_cmd(
+            "/bin/rm",
+            &["-rf".into(), seed_dir.to_string_lossy().into_owned()],
+            None,
+            true,
+        ) {
+            Ok(out) if out.exit_code == 0 => {}
+            _ => {
+                self.emit_line(
+                    "\x1b[33m  注: ISO 初期シード GC ルートの削除をスキップしました（動作には影響ありません）。\x1b[0m",
+                );
+            }
+        }
+    }
+
+    fn step_thin_client_system_update(&self) -> Result<(), String> {
+        self.begin_phase(
+            0.0,
+            0.16,
+            PhaseKind::NixFlakeUpdate,
+            "実行前診断と検証済み Ringo (stable) チャネルのロック確認中…",
+        );
+        self.emit_line("\n\x1b[1;34m==> 1/5  事前診断と一時ステージング準備\x1b[0m");
+        self.check_disk_space_preflight()?;
+
+        let stage = StageDirGuard::create("ringo-update-stage")?;
+        copy_host_flake_for_staging(&self.nixos_dir, &stage.path)?;
+        let old_lock_raw = std::fs::read_to_string(stage.path.join("flake.lock")).ok();
+
+        self.emit_line("\n\x1b[1;34m==> 2/5  検証済み Ringo チャネル (inputs.ringo) を取得\x1b[0m");
+        let nix = resolve_executable(NIX_BIN, "nix");
+        let stage_str = stage.path.to_string_lossy().into_owned();
+        let upd_res = self.run_cmd(
+            &nix,
+            &[
+                "flake".into(),
+                "update".into(),
+                "ringo".into(),
+                "--flake".into(),
+                stage_str.clone(),
+            ],
+            Some(&stage.path),
+            false,
+        )?;
+        if upd_res.exit_code != 0 {
+            return Err(format_step_error(
+                format!(
+                    "nix flake update ringo に失敗しました（終了コード: {}）",
+                    upd_res.exit_code
+                ),
+                &upd_res.plain_output,
+            ));
+        }
+
+        if let (Some(old_raw), Ok(new_raw)) = (
+            old_lock_raw.as_deref(),
+            std::fs::read_to_string(stage.path.join("flake.lock")),
+        ) {
+            let diffs = format_flake_lock_diff(old_raw, &new_raw);
+            if diffs.is_empty() {
+                self.emit_line("  inputs.ringo / nixpkgs のリビジョンに変更はありません。");
+            } else {
+                for line in diffs {
+                    self.emit_line(format!("  \x1b[32m{line}\x1b[0m"));
+                }
+            }
+        }
+        self.finish_phase("Ringo チャネルの取得完了");
+
+        let flake_attr = self.flake_target.trim_start_matches('#');
+        let build_target = format!(
+            "{stage_str}#nixosConfigurations.{flake_attr}.config.system.build.toplevel"
+        );
+
+        self.begin_phase(
+            0.16,
+            0.22,
+            PhaseKind::NixosRebuild,
+            "キャッシュ到達状況を確認中…",
+        );
+        if let Ok(dry_res) = self.run_cmd(
+            &nix,
+            &[
+                "build".into(),
+                "--dry-run".into(),
+                "--no-update-lock-file".into(),
+                build_target.clone(),
+            ],
+            Some(&stage.path),
+            false,
+        ) {
+            if dry_res.exit_code == 0 {
+                let heavy = detect_heavy_local_builds(&dry_res.plain_output);
+                if !heavy.is_empty() {
+                    self.emit_line(format!(
+                        "\x1b[33m⚠ 注意: バイナリキャッシュ未一致のため、以下の重量パッケージがローカルビルド対象に含まれています: {}\n  RAM 8 GB 環境ではビルドに時間がかかる場合があります。\x1b[0m",
+                        heavy.join(", ")
+                    ));
+                }
+            }
+        }
+        self.finish_phase("キャッシュ状況の確認完了");
+
+        self.begin_phase(
+            0.22,
+            0.72,
+            PhaseKind::NixosRebuild,
+            format!("新システム構成 ({}) をステージ上で事前ビルド中…", self.flake_target),
+        );
+        self.emit_line(format!(
+            "\n\x1b[1;34m==> 3/5  新システム構成を事前ビルド ({})\x1b[0m",
+            self.flake_target
+        ));
+        let build_res = self.run_cmd(
+            &nix,
+            &[
+                "build".into(),
+                "--no-link".into(),
+                "--print-out-paths".into(),
+                "--no-update-lock-file".into(),
+                build_target,
+            ],
+            Some(&stage.path),
+            false,
+        )?;
+        if build_res.exit_code != 0 {
+            return Err(format_step_error(
+                format!(
+                    "新システム構成の事前ビルドに失敗しました（/etc/nixos は変更されていません・終了コード: {}）",
+                    build_res.exit_code
+                ),
+                &build_res.plain_output,
+            ));
+        }
+
+        let built_path = extract_built_store_path(&build_res.plain_output)
+            .filter(|p| Path::new(p).join("bin/switch-to-configuration").is_file())
+            .ok_or_else(|| {
+                "ビルド完了後のシステムストアパスを特定できませんでした（/etc/nixos は変更されていません）"
+                    .to_string()
+            })?;
+        self.finish_phase("事前ビルド完了");
+
+        self.emit_line("\n\x1b[1;34m==> 4/5  Flatpak アプリを更新\x1b[0m");
+        self.step_flatpak((0.72, 0.80), (0.80, 0.85))?;
+
+        self.begin_phase(
+            0.85,
+            1.0,
+            PhaseKind::NixosRebuild,
+            "flake.lock を確定しシステムへ適用中…",
+        );
+        self.emit_line("\n\x1b[1;34m==> 5/5  flake.lock を原子的更新してシステムを切替\x1b[0m");
+        self.commit_staged_flake_lock(&stage.path.join("flake.lock"))?;
+
+        let current_sys = std::fs::canonicalize("/run/current-system").ok();
+        let built_canon = std::fs::canonicalize(&built_path).ok();
+        if current_sys.is_some() && current_sys == built_canon {
+            self.emit_line(
+                "\x1b[32m  現在の稼働システムと完全に一致しているため、切替 (switch) をスキップしました（既に最新です）。\x1b[0m",
+            );
+        } else {
+            let rebuild = resolve_executable(NIXOS_REBUILD_BIN, "nixos-rebuild");
+            let sw_res = self.run_cmd(
+                &rebuild,
+                &["switch".into(), "--store-path".into(), built_path],
+                Some(&self.nixos_dir),
+                true,
+            )?;
+            if sw_res.exit_code != 0 {
+                return Err(format!(
+                    "nixos-rebuild switch に失敗しました（終了コード: {}）",
+                    sw_res.exit_code
+                ));
+            }
+        }
+
+        self.cleanup_iso_seed_if_github(&self.nixos_dir.join("flake.lock"));
+        self.finish_phase("システムアップデート完了");
+        Ok(())
+    }
+
+    fn step_rollback(&self) -> Result<(), String> {
+        self.begin_phase(
+            0.0,
+            1.0,
+            PhaseKind::NixosRebuild,
+            "直前の NixOS システム世代へロールバック中…",
+        );
+        self.emit_line("\n\x1b[1;34m==> 直前の NixOS 世代へロールバック (nixos-rebuild switch --rollback)\x1b[0m");
+        let rebuild = resolve_executable(NIXOS_REBUILD_BIN, "nixos-rebuild");
+        let res = self.run_cmd(
+            &rebuild,
+            &["switch".into(), "--rollback".into()],
+            None,
+            true,
+        )?;
+        if res.exit_code != 0 {
+            return Err(format!(
+                "ロールバックに失敗しました（終了コード: {}）",
+                res.exit_code
+            ));
+        }
+        self.finish_phase("ロールバック完了");
+        Ok(())
+    }
+
     fn execute(&self, target: UpdateTarget) {
         let mut flake_backup: Option<PathBuf> = None;
         let result: Result<(), String> = match target {
-            UpdateTarget::Flatpak => self
-                .step_flatpak((0.0, 0.30), (0.30, 0.45))
-                .and_then(|()| self.step_rebuild_switch((0.45, 1.0))),
+            UpdateTarget::SystemUpdate => self.step_thin_client_system_update(),
+            UpdateTarget::Rollback => self.step_rollback(),
+            UpdateTarget::Flatpak => {
+                if self.host_mode == HostMode::ThinClient {
+                    self.step_flatpak((0.0, 0.65), (0.65, 1.0))
+                } else {
+                    self.step_flatpak((0.0, 0.30), (0.30, 0.45))
+                        .and_then(|()| self.step_rebuild_switch((0.45, 1.0)))
+                }
+            }
             UpdateTarget::Nixpkgs => self
                 .step_nixpkgs((0.0, 0.25))
                 .and_then(|bp| {
@@ -2232,6 +2928,7 @@ impl UpdateUiState {
         let (tx, rx) = mpsc::channel::<WorkerEvent>();
         let ctx = JobContext {
             nixos_dir: sum.nixos_dir,
+            host_mode: sum.host_mode,
             flake_target: sum.flake_target,
             password,
             cancel,
@@ -2321,6 +3018,34 @@ impl UpdateUiState {
     }
 
     fn request_start(self: &Rc<Self>, target: UpdateTarget) {
+        if self.running.get() {
+            return;
+        }
+        if target == UpdateTarget::Rollback {
+            if let Some(window) = self.root.root().and_downcast::<adw::ApplicationWindow>() {
+                let alert = adw::AlertDialog::builder()
+                    .heading("前の NixOS 世代へロールバックしますか？")
+                    .body("直前に稼働していたシステム世代へ切り替えます（ユーザーデータや /etc/nixos の設定ファイルは保持されます）。")
+                    .build();
+                alert.add_response("cancel", "キャンセル");
+                alert.add_response("rollback", "ロールバックを実行");
+                alert.set_response_appearance("rollback", adw::ResponseAppearance::Destructive);
+                alert.set_default_response(Some("cancel"));
+                alert.set_close_response("cancel");
+                let ui = Rc::clone(self);
+                alert.connect_response(None, move |_, resp| {
+                    if resp == "rollback" {
+                        ui.begin_auth_and_start(UpdateTarget::Rollback);
+                    }
+                });
+                alert.present(Some(&window));
+                return;
+            }
+        }
+        self.begin_auth_and_start(target);
+    }
+
+    fn begin_auth_and_start(self: &Rc<Self>, target: UpdateTarget) {
         if self.running.get() {
             return;
         }
@@ -2524,9 +3249,14 @@ pub fn build_software_update_page() -> gtk::Box {
     nixpkgs_row.add_suffix(&nixpkgs_val);
     status_group.add(&nixpkgs_row);
 
+    let (ringo_title, ringo_subtitle) = if summary.host_mode == HostMode::ThinClient {
+        ("Ringo OS チャネル", "/etc/nixos/flake.lock の inputs.ringo 追従状況")
+    } else {
+        ("Ringo独自パッケージ", "pkgs/ レシピと sources.json の管理状況")
+    };
     let ringo_row = adw::ActionRow::builder()
-        .title("Ringo独自パッケージ")
-        .subtitle("pkgs/ レシピと sources.json の管理状況")
+        .title(ringo_title)
+        .subtitle(ringo_subtitle)
         .build();
     let ringo_val = helpers::dim_value_label(&summary.ringo_packages_label, true, true, Some(36));
     ringo_row.add_suffix(&ringo_val);
@@ -2534,16 +3264,17 @@ pub fn build_software_update_page() -> gtk::Box {
 
     page.add(&status_group);
 
-    // 2. Four one-click update actions
+    // 2. Mode-aware one-click update actions
+    let targets = UpdateTarget::for_mode(summary.host_mode);
     let actions_group = adw::PreferencesGroup::builder()
         .title("ソフトウェアアップデート")
         .description("各項目をクリックすると、更新から nixos-rebuild switch の反映まで自動で完了します")
         .build();
 
-    let mut action_buttons = Vec::with_capacity(UpdateTarget::ALL.len());
+    let mut action_buttons = Vec::with_capacity(targets.len());
     let mut target_buttons: Vec<(UpdateTarget, gtk::Button)> = Vec::new();
 
-    for &target in UpdateTarget::ALL {
+    for &target in targets {
         let row = adw::ActionRow::builder()
             .title(target.title())
             .subtitle(target.subtitle())
@@ -2557,6 +3288,8 @@ pub fn build_software_update_page() -> gtk::Box {
         btn.add_css_class("software-update-action-btn");
         if target.is_primary() {
             btn.add_css_class("suggested-action");
+        } else if target.is_destructive() {
+            btn.add_css_class("destructive-action");
         }
         row.add_suffix(&btn);
         actions_group.add(&row);
@@ -2993,5 +3726,125 @@ bar-app: 0.5.0 -> 0.6.0 (update)
             "error: hash mismatch in fixed-output derivation",
         );
         assert_eq!(other_err, base);
+    }
+
+    #[test]
+    fn host_mode_and_targets_separate_thin_client_from_dev_repo() {
+        let unique = format!("ringo-host-mode-test-{}", std::process::id());
+        let base = std::env::temp_dir().join(unique);
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 1. ThinClient via flake.nix (`ringo.lib.mkHost`)
+        let thin_dir = base.join("thin");
+        std::fs::create_dir_all(&thin_dir).unwrap();
+        std::fs::write(
+            thin_dir.join("flake.nix"),
+            "{ inputs.ringo.url = \"github:hatake716/ringo/stable\"; outputs = { ringo, ... }: ringo.lib.mkHost { hostDir = ./.; }; }\n",
+        )
+        .unwrap();
+        assert_eq!(detect_host_mode(&thin_dir), HostMode::ThinClient);
+        let thin_targets = UpdateTarget::for_mode(HostMode::ThinClient);
+        assert_eq!(
+            thin_targets,
+            &[
+                UpdateTarget::SystemUpdate,
+                UpdateTarget::Flatpak,
+                UpdateTarget::Rollback,
+            ]
+        );
+        assert!(!thin_targets.contains(&UpdateTarget::Nixpkgs));
+        assert!(!thin_targets.contains(&UpdateTarget::RingoPackages));
+
+        // 2. DevRepo via public-sync/sync.py
+        let dev_dir = base.join("dev");
+        std::fs::create_dir_all(dev_dir.join("public-sync")).unwrap();
+        std::fs::write(dev_dir.join("public-sync/sync.py"), "#!/usr/bin/env python3\n").unwrap();
+        assert_eq!(detect_host_mode(&dev_dir), HostMode::DevRepo);
+        assert!(UpdateTarget::for_mode(HostMode::DevRepo).contains(&UpdateTarget::Nixpkgs));
+        assert!(UpdateTarget::for_mode(HostMode::DevRepo).contains(&UpdateTarget::All));
+
+        // 3. LegacyFullCopy fallback
+        let leg_dir = base.join("legacy");
+        std::fs::create_dir_all(&leg_dir).unwrap();
+        std::fs::write(leg_dir.join("flake.nix"), "{ inputs.nixpkgs.url = \"x\"; outputs = {}: {}; }\n").unwrap();
+        assert_eq!(detect_host_mode(&leg_dir), HostMode::LegacyFullCopy);
+        assert!(!UpdateTarget::for_mode(HostMode::LegacyFullCopy).contains(&UpdateTarget::Nixpkgs));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn thin_client_lock_summary_and_diff_handle_iso_seed_and_github() {
+        let iso_lock = r#"{
+            "nodes": {
+                "nixpkgs": { "locked": { "lastModified": 0, "path": "/nix/store/aaa-source", "type": "path" } },
+                "ringo": {
+                    "inputs": { "nixpkgs": "nixpkgs" },
+                    "locked": { "lastModified": 1, "path": "/nix/store/bbb-ringo", "type": "path" },
+                    "original": { "owner": "hatake716", "ref": "stable", "repo": "ringo", "type": "github" }
+                },
+                "root": { "inputs": { "ringo": "ringo" } }
+            },
+            "root": "root"
+        }"#;
+        let sum_iso = parse_thin_client_lock_summary(iso_lock).unwrap();
+        assert!(sum_iso.ringo_label.contains("stable"));
+        assert!(sum_iso.ringo_label.contains("ISO 初期版"));
+        assert!(sum_iso.nixpkgs_label.contains("ISO 同梱版"));
+
+        let gh_lock = r#"{
+            "nodes": {
+                "nixpkgs": { "locked": { "lastModified": 1765843200, "rev": "23bf3288d87fd6d46b0f2ef6e7050b770839f5d6", "type": "github" } },
+                "ringo": {
+                    "inputs": { "nixpkgs": "nixpkgs" },
+                    "locked": { "lastModified": 1766700000, "rev": "abcdef1234567890abcdef1234567890abcdef12", "type": "github" },
+                    "original": { "owner": "hatake716", "ref": "stable", "repo": "ringo", "type": "github" }
+                },
+                "root": { "inputs": { "ringo": "ringo" } }
+            },
+            "root": "root"
+        }"#;
+        let sum_gh = parse_thin_client_lock_summary(gh_lock).unwrap();
+        assert!(sum_gh.ringo_label.starts_with("stable · "));
+        assert!(sum_gh.ringo_label.contains("abcdef1"));
+        assert!(sum_gh.nixpkgs_label.contains("23bf328"));
+
+        let diffs = format_flake_lock_diff(iso_lock, gh_lock);
+        assert!(diffs.iter().any(|d| d.contains("ringo: ISO初期版 → abcdef123456")));
+        assert!(diffs.iter().any(|d| d.contains("nixpkgs: ISO初期版 → 23bf3288d87f")));
+    }
+
+    #[test]
+    fn detects_heavy_builds_and_stages_thin_host_cleanly() {
+        let dry_out = "\
+this derivation will be built:
+  /nix/store/11111111111111111111111111111111-nixos-system-ringo-27.05.drv
+these 3 derivations will be built:
+  /nix/store/22222222222222222222222222222222-etc.drv
+  /nix/store/33333333333333333333333333333333-linux-ringo-7.4.0.drv
+  /nix/store/44444444444444444444444444444444-ringo-shell-rs-0.1.0.drv
+these 2 paths will be fetched:
+  /nix/store/55555555555555555555555555555555-foo
+";
+        let heavy = detect_heavy_local_builds(dry_out);
+        assert_eq!(heavy, vec!["linux-ringo-7.4.0", "ringo-shell-rs-0.1.0"]);
+
+        let unique = format!("ringo-stage-copy-test-{}", std::process::id());
+        let base = std::env::temp_dir().join(unique);
+        let src = base.join("src");
+        let dst = base.join("dst");
+        std::fs::create_dir_all(src.join(".git")).unwrap();
+        std::fs::write(src.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(src.join("flake.nix"), "{}\n").unwrap();
+        std::fs::write(src.join("local.nix"), "{ }: {}\n").unwrap();
+        std::fs::write(src.join("result-old"), "ignored\n").unwrap();
+
+        copy_host_flake_for_staging(&src, &dst).unwrap();
+        assert!(dst.join("flake.nix").is_file());
+        assert!(dst.join("local.nix").is_file());
+        assert!(!dst.join(".git").exists());
+        assert!(!dst.join("result-old").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

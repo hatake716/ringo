@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "hostName": "ringo-bios",
+  "language": "en",
+  "keyboardLayout": "us",
+  "timeZone": "America/New_York",
+  "region": "US",
+  "regionLocale": "en_US.UTF-8",
+  "userName": "alice",
+  "userIsAdmin": false,
+  "adminName": "sysadmin",
+  "bootMode": "bios",
+  "grubDevice": "/dev/vda",
+  "dualBoot": true,
+  "efiMountPoint": null
+}

@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "hostName": "ringo-ws",
+  "language": "ja",
+  "keyboardLayout": "jp",
+  "timeZone": "Asia/Tokyo",
+  "region": "JP",
+  "regionLocale": "ja_JP.UTF-8",
+  "userName": "builder",
+  "userIsAdmin": true,
+  "adminName": null,
+  "bootMode": "uefi",
+  "grubDevice": null,
+  "dualBoot": false,
+  "efiMountPoint": "/boot"
+}

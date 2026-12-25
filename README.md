@@ -94,7 +94,7 @@
 <p align="center">
   <img src="docs/assets/screenshots/12-software-update.png" alt="システム設定（ソフトウェアアップデート）" width="100%" />
   <br />
-  <sub>システム設定「ソフトウェアアップデート」 — Flatpak / nixpkgs / Ringo 独自パッケージ / 一括アップデートをワンクリックで更新＆<code>nixos-rebuild switch</code> 反映</sub>
+  <sub>システム設定「ソフトウェアアップデート」 — 検証済み <code>stable</code> チャネル参照の薄いホスト構成・ステージング事前ビルド・Flatpak 更新・直前世代へのワンクリックロールバックに対応</sub>
 </p>
 
 <p align="center">
@@ -156,13 +156,13 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/screenshots/08-installer.png" alt="Ringo OS 対話型ターミナルインストーラー v1.3.4" width="100%" />
+  <img src="docs/assets/screenshots/08-installer.png" alt="Ringo OS 対話型ターミナルインストーラー v1.4.0" width="100%" />
   <br />
-  <sub>Ringo OS 対話型ターミナルインストーラー v1.3.4（Step 1〜7・ピクセルアートロゴ＆背景・外部クレート 0 の純 Rust 実装・約 5.5 GiB ハイブリッド ISO）</sub>
+  <sub>Ringo OS 対話型ターミナルインストーラー v1.4.0（Step 1〜7・ピクセルアートロゴ＆背景・外部クレート 0 の純 Rust 実装・約 5.5 GiB ハイブリッド ISO）</sub>
 </p>
 
-- **オフライン完結対応のハイブリッド ISO (`#installer-iso`、約 5.5 GiB / 16 GB USB 対応)**: 起動すると Ringo ピクセルアートデザインの GRUB ブートメニューを経て、`cage + foot`（DRM 非対応環境は Linux VT へ自動フォールバック）上で 20×20 Ringo エンブレム＆ピクセルフォント `Ringo` ロゴ付きの対話型インストーラー（`ringo-installer` v1.3.4）が立ち上がります。ライブ環境自体が Ringo 専用 Linux 7.4 カーネル（`linux-ringo`・純 Rust BORE-RS スケジューラ）で起動し、確認画面では Win11 x86-64-v3 CPU 互換性とカーネル構成を表示します。
-- **7 ステップ質問 & デュアルブート対応**: 言語・キーボード配列・タイムゾーン・地域・ユーザー/管理者設定・パスワード・インストール先ディスクの 7 ステップに答えるだけで、Chromium・Codex・Claude Code・Antigravity（CLI & デスクトップ）入りのクリーンな汎用 Ringo Flake を `/etc/nixos` へ **100% オフラインで導入完結**できます。既存データがあるディスクでは **ディスク全消去** または **空きパーティション／未割り当て領域を選んでのデュアルブート導入（GRUB2 + `os-prober`・既存 ESP `/boot/efi` 共有）** を選択でき、初回ログイン後はツアーガイドと「システム設定 → システム → Ringo SPモード」から AI エージェントへ PC 最適化を依頼できます。
+- **オフライン完結対応のハイブリッド ISO (`#installer-iso`、約 5.5 GiB / 16 GB USB 対応)**: 起動すると Ringo ピクセルアートデザインの GRUB ブートメニューを経て、`cage + foot`（DRM 非対応環境は Linux VT へ自動フォールバック）上で 20×20 Ringo エンブレム＆ピクセルフォント `Ringo` ロゴ付きの対話型インストーラー（`ringo-installer` v1.4.0）が立ち上がります。ライブ環境自体が Ringo 専用 Linux 7.4 カーネル（`linux-ringo`・純 Rust BORE-RS スケジューラ）で起動し、確認画面では Win11 x86-64-v3 CPU 互換性とカーネル構成を表示します。
+- **7 ステップ質問・デュアルブート & 薄いホスト Flake (`ringo.lib.mkHost`)**: 言語・キーボード配列・タイムゾーン・地域・ユーザー/管理者設定・パスワード・インストール先ディスクの 7 ステップに答えるだけで、`github:hatake716/ringo/stable` を参照するクリーンな薄い `/etc/nixos/flake.nix` と個別設定ファイル群（`local.nix`・`flatpak-apps.json`・`sp-mode-overrides.json`・`ringo-install.json`）を **100% オフラインで導入完結**できます。OS アップデート時は検証済み `stable` チャネルと自動プルーニング付き署名済みバイナリキャッシュ（`hatake716/ringo@nix-cache`）からステージングで事前ビルドし、ビルド成功後にのみ `/etc/nixos/flake.lock` を原子的更新して `local.nix` 等の固有設定を保持したまま切り替えます。既存データがあるディスクでは **ディスク全消去** または **空きパーティション／未割り当て領域を選んでのデュアルブート導入（GRUB2 + `os-prober`・既存 ESP `/boot/efi` 共有）** を選択でき、初回ログイン後はツアーガイドと「システム設定 → システム → Ringo SPモード」から AI エージェントへ PC 最適化を依頼できます。
 
 ---
 
@@ -196,7 +196,7 @@
 | パッケージ名 | 概要 |
 |---|---|
 | `linux-ringo` | Ringo 専用 Linux 7.4 カーネル（Win11 x86-64-v3 限定・ゲーム/応答性特化・純 Rust BORE-RS スケジューラ・`/dev/ntsync`、`modules/boot.nix` と連携し独自パッケージ更新で自動追従） |
-| `ringo-installer-rs` | Ringo OS 対話型ターミナルインストーラー v1.3.4（純 Rust・外部クレート 0・デュアルブート・Win11 CPU 判定＆ピクセルアート対応） |
+| `ringo-installer-rs` | Ringo OS 対話型ターミナルインストーラー v1.4.0（純 Rust・外部クレート 0・薄いホスト Flake 生成・デュアルブート・Win11 CPU 判定＆ピクセルアート対応） |
 | `claude-desktop` | Claude デスクトップアプリ（Ringo 独自パッケージ自動更新対象） |
 | `x-viewer-rs` | X ビューアー（GTK4 + WebKitGTK 6.0、ライト/ダーク両対応） |
 | `elecom-mouse-rs` | ELECOM IST PLUS マウス設定 GUI/CLI |
@@ -210,13 +210,32 @@
 
 ## クイックスタート
 
-### 1. 既存の NixOS Flake へ Ringo デスクトップ環境を導入する
+### 1. Ringo ベースのホストを薄い Flake で管理する（推奨） / 既存 Flake へ導入する
+
+#### 方法 A: 薄いホスト Flake（`ringo.lib.mkHost` × 検証済み `stable` チャネル・インストーラー標準）
+
+```nix
+{
+  description = "Ringo OS Host Configuration";
+
+  inputs.ringo.url = "github:hatake716/ringo/stable";
+
+  outputs = { ringo, ... }:
+    ringo.lib.mkHost {
+      hostDir = ./.;
+    };
+}
+```
+
+`/etc/nixos/local.nix`（独自追加パッケージ・設定）・`sp-mode-overrides.json`・`flatpak-apps.json`・`ringo-install.json`・`hardware-configuration.nix` をホスト側に保持したまま、OS 本体・デスクトップ・独自パッケージ・ロック済み `nixpkgs` は検証済み `stable` チャネルから追従します。署名付きバイナリキャッシュ（`https://github.com/hatake716/ringo/releases/download/nix-cache`）はリリースゲート CI 通過時のみ `stable` へ昇格し、`cache-manifest.json` により旧世代アセットを自動整理します。
+
+#### 方法 B: 既存の NixOS Flake へ Ringo モジュールのみを導入する
 
 ```nix
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    ringo.url = "github:hatake716/ringo";
+    ringo.url = "github:hatake716/ringo/stable";
   };
 
   outputs = { nixpkgs, ringo, ... }: {
@@ -418,9 +437,11 @@ nix flake check --no-build --no-update-lock-file
 
 ```text
 .
-├── flake.nix / flake.lock      # Flake 定義（nixosModules / overlays / packages / nixosConfigurations / checks）
+├── flake.nix / flake.lock      # Flake 定義（lib.mkHost / nixosModules / overlays / packages / legacyPackages.cacheExtras / checks）
 ├── configuration.nix           # Ringo OS エントリポイント
-├── hardware-configuration.nix  # 汎用プレースホルダー（導入時に nixos-generate-config で置換）
+├── lib/
+│   ├── mk-host.nix             # 薄いホスト & ISO 参照構成ビルダー（ringo.lib.mkHost / mkInstalledRef）
+│   └── install-config.nix      # インストール設定 (ringo-install.json) ローダー
 ├── desktop/ringo/              # Ringo デスクトップ環境本体（core / shell / extensions / apps / modules / ui / themes / wallpapers / docs）
 ├── apps/                       # インストーラー・周辺機器設定・X ビューアー・常駐サービス・OS ツール群
 ├── pkgs/                       # 独自パッケージレシピ・パッチ・検証チェック
@@ -428,7 +449,7 @@ nix flake check --no-build --no-update-lock-file
 ├── profiles/ringo-sp.nix       # Ringo SPモード有効化プロファイル
 ├── installer/iso.nix           # ハイブリッド UEFI / Legacy BIOS インストールメディア定義
 ├── home/ringo-user.nix         # 汎用ユーザー向け Home Manager 設定
-├── lib/install-config.nix      # インストール設定 (ringo-install.json) ローダー
+├── tests/                      # インストーラー・ホスト互換フィクスチャ・単体テスト
 └── docs/                       # ドキュメント・Ringo マーク・スクリーンショット（docs/assets/*, AGENT-MEMORY.md）
 ```
 

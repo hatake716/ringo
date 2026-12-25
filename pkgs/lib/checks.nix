@@ -1,4 +1,4 @@
-{ pkgs }:
+{ pkgs, mkHost ? null }:
 let
   # アプリ本体や大きなサポートファイルをテスト用ソースへコピーしない。
   source = pkgs.lib.fileset.toSource {
@@ -169,4 +169,82 @@ in
 
   ringo-schemas = pkgs.localPackages.ringo-schemas;
   ringo-tools-rs = pkgs.localPackages.ringo-tools-rs;
+} // lib.optionalAttrs (mkHost != null) {
+  host-schema-compat =
+    let
+      hostV10 = (mkHost { hostDir = ../../tests/fixtures/hosts/v1_0_minimal; }).nixosConfigurations.ringo.config;
+      hostDualUefi = (mkHost { hostDir = ../../tests/fixtures/hosts/v1_3_dualboot_uefi; }).nixosConfigurations.ringo.config;
+      hostBiosAdmin = (mkHost { hostDir = ../../tests/fixtures/hosts/v1_3_bios_separate_admin; }).nixosConfigurations.ringo.config;
+      hostSpWs = (mkHost { hostDir = ../../tests/fixtures/hosts/v1_3_sp_workstation; }).nixosConfigurations.ringo-sp.config;
+
+      summarize = name: cfg: {
+        inherit name;
+        toplevelDrv = builtins.unsafeDiscardStringContext cfg.system.build.toplevel.drvPath;
+        failedAssertions = map (a: a.message) (builtins.filter (a: !a.assertion) cfg.assertions);
+        kernelModDirVersion = cfg.boot.kernelPackages.kernel.modDirVersion;
+        systemdBoot = cfg.boot.loader.systemd-boot.enable;
+        grubEnable = cfg.boot.loader.grub.enable;
+        efiSupport = cfg.boot.loader.grub.efiSupport;
+        grubDevice = cfg.boot.loader.grub.device;
+        osProber = cfg.boot.loader.grub.useOSProber;
+        efiSysMountPoint = cfg.boot.loader.efi.efiSysMountPoint or null;
+        defaultLocale = cfg.i18n.defaultLocale;
+        spModeEnabled = cfg.ringo.spMode.enable;
+        normalUsers = builtins.attrNames (lib.filterAttrs (_: u: u.isNormalUser) cfg.users.users);
+        hasHello = builtins.any (p: (p.pname or p.name or "") == "hello") cfg.environment.systemPackages;
+        allowedTCPPorts = cfg.networking.firewall.allowedTCPPorts;
+        hasMountData = cfg.fileSystems ? "/mnt/data";
+      };
+
+      summaryJson = builtins.toJSON {
+        v1_0_minimal = summarize "v1_0_minimal" hostV10;
+        v1_3_dualboot_uefi = summarize "v1_3_dualboot_uefi" hostDualUefi;
+        v1_3_bios_separate_admin = summarize "v1_3_bios_separate_admin" hostBiosAdmin;
+        v1_3_sp_workstation = summarize "v1_3_sp_workstation" hostSpWs;
+      };
+    in
+    pkgs.runCommand "ringo-host-schema-compat-check" {
+      nativeBuildInputs = [ pkgs.python3 ];
+      passAsFile = [ "summaryJson" ];
+      inherit summaryJson;
+    } ''
+      python3 - "$summaryJsonPath" <<'PY'
+      import json
+      import sys
+      from pathlib import Path
+
+      data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+      for name, item in data.items():
+          assert item["failedAssertions"] == [], f"{name}: failed assertions: {item['failedAssertions']}"
+          assert item["kernelModDirVersion"] == "7.4.0-ringo", f"{name}: wrong kernel: {item['kernelModDirVersion']}"
+          assert item["toplevelDrv"].endswith(".drv"), f"{name}: invalid drvPath: {item['toplevelDrv']}"
+
+      v10 = data["v1_0_minimal"]
+      assert "legacyuser" in v10["normalUsers"], v10
+      assert v10["systemdBoot"] is True, v10
+      assert v10["spModeEnabled"] is False, v10
+
+      dual = data["v1_3_dualboot_uefi"]
+      assert "taro" in dual["normalUsers"], dual
+      assert dual["grubEnable"] is True, dual
+      assert dual["efiSupport"] is True, dual
+      assert dual["osProber"] is True, dual
+      assert dual["efiSysMountPoint"] == "/boot/efi", dual
+      assert dual["hasHello"] is True, dual
+
+      bios = data["v1_3_bios_separate_admin"]
+      assert "alice" in bios["normalUsers"] and "sysadmin" in bios["normalUsers"], bios
+      assert bios["grubEnable"] is True, bios
+      assert bios["grubDevice"] == "/dev/vda", bios
+      assert bios["defaultLocale"] == "en_US.UTF-8", bios
+
+      sp = data["v1_3_sp_workstation"]
+      assert "builder" in sp["normalUsers"], sp
+      assert sp["spModeEnabled"] is True, sp
+      assert 8080 in sp["allowedTCPPorts"], sp
+      assert sp["hasMountData"] is True, sp
+      print("host-schema-compat: all 4 host fixtures verified.")
+      PY
+      touch "$out"
+    '';
 }

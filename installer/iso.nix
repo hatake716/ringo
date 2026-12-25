@@ -36,7 +36,7 @@ let
   # ホワイトリスト方式で Ringo OS 汎用ファイルのみ抽出し、開発機固有データや
   # .git / target / result を混入させない。開発リポジトリからのビルド時は
   # 汎用 Flake オーバーレイ (flake.nix / README.md / LICENSE 等) を自動適用する。
-  hasPublicOverlay = builtins.pathExists ../public-sync/overlay/flake.nix;
+  hasPublicOverlay = builtins.pathExists ../public-sync/overlay/README.md;
 
   allowlistedFullDirs = [
     "desktop"
@@ -64,6 +64,7 @@ let
     "profiles/ringo-sp.nix"
     "lib"
     "lib/install-config.nix"
+    "lib/mk-host.nix"
     "home"
     "home/ringo-user.nix"
     "docs"
@@ -90,6 +91,9 @@ let
     "tests/test_steam_lossless_dll.py"
     "tests/steam_gpu_topology.py"
     "tests/test_ringo_installer.py"
+    "tests/test_host_upgrade_compat.py"
+    "tests/fixtures"
+    "tests/fixtures/hosts"
   ];
 
   rawSanitizedFlakeSrc = lib.cleanSourceWith {
@@ -116,6 +120,7 @@ let
           || builtins.elem rel allowlistedTopFiles
           || builtins.elem rel allowlistedExactPaths
           || lib.hasPrefix "docs/assets/" rel
+          || lib.hasPrefix "tests/fixtures/hosts/" rel
           || lib.hasPrefix "vms/googlebook-os/graphics/virglrenderer/" rel;
       in
       notIgnored && isAllowed;
@@ -138,183 +143,13 @@ let
   };
 
   sanitizedFlakeSrc =
-    pkgs.runCommandLocal "ringo-installer-flake-src" {
-      nativeBuildInputs = [ pkgs.python3 ];
-    } (''
+    pkgs.runCommandLocal "ringo-installer-flake-src" { } (''
       mkdir -p "$out"
       cp -a ${rawSanitizedFlakeSrc}/. "$out/"
       chmod -R u+w "$out"
     '' + lib.optionalString hasPublicOverlay ''
       cp -a --no-preserve=ownership ${sanitizedOverlaySrc}/. "$out/"
       chmod -R u+w "$out"
-      python3 - "$out" <<'PYEOF'
-      import re
-      import sys
-      import textwrap
-      from pathlib import Path
-
-      out = Path(sys.argv[1])
-
-      def sub_required(rel: str, pattern: str, repl: str, *, expected: int | None = None, min_count: int = 1, flags: int = 0) -> None:
-          p = out / rel
-          text = p.read_text(encoding="utf-8")
-          new_text, count = re.subn(pattern, repl, text, flags=flags)
-          if expected is not None:
-              assert count == expected, f"{rel}: expected {expected} match(es) for {pattern!r}, got {count}"
-          else:
-              assert count >= min_count, f"{rel}: expected >= {min_count} match(es) for {pattern!r}, got {count}"
-          p.write_text(new_text, encoding="utf-8")
-
-      def replace_exact(rel: str, old: str, new: str) -> None:
-          p = out / rel
-          text = p.read_text(encoding="utf-8")
-          assert old in text, f"{rel}: anchor not found: {old!r}"
-          p.write_text(text.replace(old, new, 1), encoding="utf-8")
-
-      # 1. Strip dev-machine MAC/UUID defaults & unconditional mounts/RAID in modules/ringo-profile.nix
-      sub_required(
-          "modules/ringo-profile.nix",
-          r'blockedMac = strOpt "[^"]*"',
-          'blockedMac = strOpt ""',
-          expected=1,
-      )
-      sub_required(
-          "modules/ringo-profile.nix",
-          r'(steamUuid|backupUuid|raidUuid) = strOpt "[^"]*"',
-          r'\1 = strOpt ""',
-          expected=3,
-      )
-      replace_exact(
-          "modules/ringo-profile.nix",
-          textwrap.indent(textwrap.dedent("""
-            mounts = mkOption {
-              type = types.listOf storageMountSubmodule;
-              default = [
-                {
-                  mountPoint = "/mnt/steam";
-                  device = "UUID=''${cfg.settings.extraStorage.steamUuid}";
-                  fsType = "ext4";
-                  options = "rw,nofail,noatime";
-                  hideInFileManager = false;
-                  shareInVm = true;
-                }
-                {
-                  mountPoint = "/mnt/backup";
-                  device = "UUID=''${cfg.settings.extraStorage.backupUuid}";
-                  fsType = "ext4";
-                  options = "rw,nofail,noatime";
-                  hideInFileManager = true;
-                  shareInVm = true;
-                }
-              ];
-              description = "List of additional storage mounts managed declaratively.";
-            };
-            raidArrays = mkOption {
-              type = types.listOf raidArraySubmodule;
-              default = [
-                {
-                  deviceName = "/dev/md/backup";
-                  level = "raid1";
-                  uuid = cfg.settings.extraStorage.raidUuid;
-                  metadata = "1.2";
-                  arrayName = "nixos:backup";
-                }
-              ];
-              description = "List of software MD RAID arrays (RAID 0/1/5/6/10).";
-            };
-          """).strip("\n"), "        "),
-          textwrap.indent(textwrap.dedent("""
-            mounts = mkOption {
-              type = types.listOf storageMountSubmodule;
-              default =
-                lib.optionals (cfg.settings.extraStorage.steamUuid != "") [
-                  {
-                    mountPoint = "/mnt/steam";
-                    device = "UUID=''${cfg.settings.extraStorage.steamUuid}";
-                    fsType = "ext4";
-                    options = "rw,nofail,noatime";
-                    hideInFileManager = false;
-                    shareInVm = true;
-                  }
-                ]
-                ++ lib.optionals (cfg.settings.extraStorage.backupUuid != "") [
-                  {
-                    mountPoint = "/mnt/backup";
-                    device = "UUID=''${cfg.settings.extraStorage.backupUuid}";
-                    fsType = "ext4";
-                    options = "rw,nofail,noatime";
-                    hideInFileManager = true;
-                    shareInVm = true;
-                  }
-                ];
-              description = "List of additional storage mounts managed declaratively.";
-            };
-            raidArrays = mkOption {
-              type = types.listOf raidArraySubmodule;
-              default = lib.optionals (cfg.settings.extraStorage.raidUuid != "") [
-                {
-                  deviceName = "/dev/md/backup";
-                  level = "raid1";
-                  uuid = cfg.settings.extraStorage.raidUuid;
-                  metadata = "1.2";
-                  arrayName = "ringo:backup";
-                }
-              ];
-              description = "List of software MD RAID arrays (RAID 0/1/5/6/10).";
-            };
-          """).strip("\n"), "        "),
-      )
-
-      # 2. Replace default username fallbacks in lib/install-config.nix
-      sub_required(
-          "lib/install-config.nix",
-          r'userName = getStr "userName" "[^"]*";',
-          'userName = getStr "userName" "ringo";',
-          expected=1,
-      )
-      sub_required(
-          "lib/install-config.nix",
-          r'#   既存の \S+ / Asia/Tokyo',
-          '#   既定の ringo / Asia/Tokyo',
-          expected=1,
-      )
-
-      # 3. Replace default userName fallbacks in desktop modules
-      for mod_rel in [
-          "desktop/ringo/modules/tailscale-tray.nix",
-          "desktop/ringo/modules/win11-usb-tray.nix",
-          "desktop/ringo/core/modules/tuigreet.nix",
-          "desktop/ringo/core/modules/ringo-session.nix",
-      ]:
-          sub_required(
-              mod_rel,
-              r'userName = "[^"]*"',
-              'userName = "ringo"',
-              min_count=1,
-          )
-
-      # 4. Sanitize home/ringo-user.nix comment
-      sub_required(
-          "home/ringo-user.nix",
-          r'# home/\S+\.nix と同じ fish',
-          '# 汎用ユーザー向けに fish',
-          expected=1,
-      )
-
-      # 5. Sanitize tests/test_ringo_installer.py default username expectation
-      sub_required(
-          "tests/test_ringo_installer.py",
-          r'self\.assertEqual\(cfg\["userName"\], "[^"]*"\)',
-          'self.assertEqual(cfg["userName"], "ringo")',
-          expected=1,
-      )
-      sub_required(
-          "tests/test_ringo_installer.py",
-          r'# 1\. Missing ringo-install\.json preserves existing \S+ / Asia/Tokyo',
-          '# 1. Missing ringo-install.json uses default ringo / Asia/Tokyo',
-          expected=1,
-      )
-      PYEOF
     '');
 
   # Ringo ダーク配色 (tuigreet の #0d1a2a + 5 色プリズム) と日本語フォントを備えた foot 設定。
@@ -697,6 +532,7 @@ in
   # ---- クリーン Flake ソース & オフライン入力パス配置 ----------------------
   environment.etc."ringo-installer/flake-src".source = sanitizedFlakeSrc;
   environment.etc."ringo-installer/flake-inputs.env".text = ''
+    RINGO_SRC_PATH=${sanitizedFlakeSrc}
     NIXPKGS_PATH=${nixpkgs.outPath}
     NIXPKGS_KERNEL_PATH=${nixpkgs-kernel.outPath}
     CRANE_PATH=${crane.outPath}

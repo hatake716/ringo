@@ -89,11 +89,10 @@ esac
 
 # Ringo デスクトップ基盤 (desktop/ringo/core/) は nixpkgs から切り離して固定している。
 
-echo "== 1/4  GitHub (hatake716/ringo) から Ringo 独自パッケージを同期 =="
-run_package_update sync-ringo
-
-echo
-echo "== 2/4  nixpkgs と home-manager を更新 =="
+is_thin_client=0
+if [[ ! -f public-sync/sync.py ]] && grep -q 'ringo\.lib\.mkHost' flake.nix 2>/dev/null; then
+  is_thin_client=1
+fi
 
 # flake.lock のバックアップを作成
 backup_lock=$(mktemp /tmp/flake.lock.backup.XXXXXX)
@@ -115,14 +114,31 @@ cleanup_backup() {
 }
 trap cleanup_backup EXIT
 
-# nixpkgs と home-manager を更新 (Ringo クライアント機ではバイナリキャッシュ維持のため既定でスキップ)
-if [[ ! -f public-sync/sync.py && "${UPDATE_NIXPKGS_LATEST:-0}" != "1" ]]; then
-  echo "  上流 Ringo (hatake716/ringo) の flake.lock に追従済みのため、バイナリキャッシュ活用のため nix flake update をスキップします。"
-  echo "  最新の nixpkgs / home-manager を直接更新したい場合は UPDATE_NIXPKGS_LATEST=1 ./update.sh を実行してください。"
-elif ! nix flake update nixpkgs home-manager; then
-  echo "エラー: nix flake update が失敗しました。" >&2
-  echo "バックアップを復元するには: cp '$backup_lock' flake.lock" >&2
-  exit 1
+if [[ "$is_thin_client" -eq 1 ]]; then
+  echo "== 1/4  上流 Ringo (inputs.ringo) を更新 =="
+  if ! nix flake update ringo; then
+    echo "エラー: nix flake update ringo が失敗しました。" >&2
+    exit 1
+  fi
+  echo
+  echo "== 2/4  nixpkgs と home-manager を更新 =="
+  echo "  薄いホスト構成 (inputs.ringo) のため、検証済み Ringo ロックに追従してスキップします。"
+else
+  echo "== 1/4  GitHub (hatake716/ringo) から Ringo 独自パッケージを同期 =="
+  run_package_update sync-ringo
+
+  echo
+  echo "== 2/4  nixpkgs と home-manager を更新 =="
+
+  # nixpkgs と home-manager を更新 (Ringo クライアント機ではバイナリキャッシュ維持のため既定でスキップ)
+  if [[ ! -f public-sync/sync.py && "${UPDATE_NIXPKGS_LATEST:-0}" != "1" ]]; then
+    echo "  上流 Ringo (hatake716/ringo) の flake.lock に追従済みのため、バイナリキャッシュ活用のため nix flake update をスキップします。"
+    echo "  最新の nixpkgs / home-manager を直接更新したい場合は UPDATE_NIXPKGS_LATEST=1 ./update.sh を実行してください。"
+  elif ! nix flake update nixpkgs home-manager; then
+    echo "エラー: nix flake update が失敗しました。" >&2
+    echo "バックアップを復元するには: cp '$backup_lock' flake.lock" >&2
+    exit 1
+  fi
 fi
 
 echo
@@ -198,9 +214,12 @@ fi
 echo
 echo "== 変更内容 =="
 if cmp -s "$backup_lock" flake.lock; then
-  echo "  nixpkgs/home-manager に変更なし (既に最新)"
+  echo "  flake.lock に変更なし (既に最新)"
+elif [[ "$is_thin_client" -eq 1 ]]; then
+  echo "  flake.lock (inputs.ringo / nixpkgs) が更新されました。"
+else
+  run_package_update flake-diff "$backup_lock" flake.lock
 fi
-run_package_update flake-diff "$backup_lock" flake.lock
 
 echo
 echo "Ringo デスクトップ基盤は desktop/ringo/core/ に固定されているため、nixpkgs の GNOME 更新の影響は受けません。"

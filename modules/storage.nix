@@ -81,6 +81,11 @@ lib.mkIf sp.features.extraStorage {
     ++ lib.optionals stCfg.enableBtrfsScrub [ pkgs.btrfs-progs ]
     ++ lib.optionals stCfg.enableNtfsExfatSupport [ pkgs.ntfs3g pkgs.exfatprogs pkgs.dosfstools ];
 
+  environment.etc."ringo/backup-uuid" = lib.mkIf (stCfg.backupUuid != "") {
+    text = "${stCfg.backupUuid}\n";
+    mode = "0644";
+  };
+
   fileSystems = builtins.listToAttrs (map (m: {
     name = m.mountPoint;
     value = {

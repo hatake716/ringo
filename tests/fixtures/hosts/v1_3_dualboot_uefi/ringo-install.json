@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "hostName": "ringo-dual",
+  "language": "ja",
+  "keyboardLayout": "jp",
+  "timeZone": "Asia/Tokyo",
+  "region": "JP",
+  "regionLocale": "ja_JP.UTF-8",
+  "userName": "taro",
+  "userIsAdmin": true,
+  "adminName": null,
+  "bootMode": "uefi",
+  "grubDevice": null,
+  "dualBoot": true,
+  "efiMountPoint": "/boot/efi"
+}

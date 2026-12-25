@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
-"""Build, sign, flatten, and publish Ringo custom package Nix binary cache to GitHub Releases
-(and optional external Nix stores such as Cloudflare R2 / S3 / Attic).
+"""Build, sign, flatten, track, and auto-prune Ringo custom package Nix binary cache
+on GitHub Releases (and optional external Nix stores such as R2 / S3 / Attic).
 
 Designed for hybrid operation between:
-1. GitHub Actions sharded matrix builds on the public repository (`--max-jobs 2 --cores 2`)
+1. GitHub Actions release-gate sharded matrix builds (`--max-jobs 2 --cores 2`)
 2. Local maintainer workstations (`--max-jobs 4 --cores 4`)
 
 Key properties:
-- Fast-skip deduplication: checks existing `<hash>.narinfo` assets on the target release
-  before invoking `nix build`, so packages already uploaded locally are skipped cleanly.
-- Matrix planning (`--plan-matrix`) + shard staging (`--stage-dir`) + merged atomic publish
-  (`--upload-staged`) for parallel CI execution without race conditions.
-- License-safe filtering: excludes `claude-desktop`, `lsfg-vk-dual-gpu`, `installer-iso`,
-  any non-free / non-redistributable / NC / ND derivation, and known unfree transitive
-  closure paths (`antigravity-cli`, `android-sdk-platform-tools`, etc.).
-- Atomic release upload ordering: uploads new `.nar.zst` assets FIRST, `.narinfo` SECOND,
-  and `nix-cache-info` LAST so clients never observe dangling `.narinfo` entries.
+- Curated coverage: exports `packages.x86_64-linux` (license-filtered OSS packages) and,
+  with `--include-cache-extras`, `legacyPackages.x86_64-linux.cacheExtras` (overlay-patched
+  upstream packages & Ringo OSS UI artwork/theme assets), never bloating GitHub Releases with
+  unfiltered `nixosConfigurations.*.toplevel` closures.
+- Upstream fast-skip: skips `cacheExtras` targets already present on `cache.nixos.org`,
+  and skips any closure store path carrying a `cache.nixos.org-1:` signature.
+- `cache-manifest.json` transitive closure tracking: resolves `.narinfo` `References:` links
+  across all active `main` and `stable` packages so already-cached packages' dependencies are
+  never pruned.
+- 2-stage auto-pruning:
+  - Stage 1 (pre-upload cap guard): ensures projected assets stay <= `--max-assets` (900)
+    without touching `main` or `stable` protected closures.
+  - Stage 2 (post-upload & `--mark-channel` cleanup): after uploading new `.nar.zst`,
+    `.narinfo`, `nix-cache-info`, and `cache-manifest.json`, removes unreferenced old
+    generations (deleting `.narinfo` BEFORE `.nar.zst`) so ample asset headroom (<1000 cap)
+    is always maintained.
 """
 
 from __future__ import annotations
@@ -31,14 +38,27 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 DEFAULT_REPO = "hatake716/ringo"
 DEFAULT_TAG = "nix-cache"
 DEFAULT_KEY_FILE = Path.home() / ".config/ringo/nix-cache-secret.key"
-DEFAULT_MAX_ASSETS = 850
+GITHUB_RELEASE_ASSET_LIMIT = 1000
+DEFAULT_MAX_ASSETS = 900
+DEFAULT_HEADROOM_ASSETS = 200
 UPLOAD_BATCH_SIZE = 20
+DELETE_MAX_WORKERS = 4
+NETWORK_MAX_WORKERS = 8
+
+CACHE_INFO_ASSET_NAME = "nix-cache-info"
+MANIFEST_ASSET_NAME = "cache-manifest.json"
+CACHE_INFO_CONTENT = "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 50\n"
+
+EXTRA_PREFIX = "extra:"
 
 EXPLICIT_EXCLUDED_PACKAGES = {
     "claude-desktop",
@@ -48,7 +68,7 @@ EXPLICIT_EXCLUDED_PACKAGES = {
 
 EXCLUDED_CLOSURE_RE = re.compile(
     r"(?:claude-desktop|lsfg-vk-dual-gpu|antigravity-cli|android-sdk-platform-tools|"
-    r"android-sdk|google-chrome|spotify|discord|steam-unwrapped)",
+    r"android-sdk|google-chrome|spotify|discord|steam-unwrapped|chatgpt-primary-runtime)",
     re.IGNORECASE,
 )
 
@@ -97,6 +117,10 @@ SHARD_GROUPS: list[tuple[str, set[str]]] = [
 
 def log(msg: str) -> None:
     print(f"[publish-nix-cache] {msg}", file=sys.stderr, flush=True)
+
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def run_cmd(
@@ -164,12 +188,44 @@ def store_path_hash(store_path: str) -> str:
     return os.path.basename(store_path).split("-", 1)[0]
 
 
-def evaluate_package_licenses(flake_dir: Path) -> dict[str, dict[str, Any]]:
+def target_flake_ref(flake_dir: Path, target_id: str) -> str:
+    if target_id.startswith(EXTRA_PREFIX):
+        attr = target_id[len(EXTRA_PREFIX) :]
+        return f"{flake_dir.as_posix()}#legacyPackages.x86_64-linux.cacheExtras.{attr}^*"
+    return f"{flake_dir.as_posix()}#packages.x86_64-linux.{target_id}^*"
+
+
+def evaluate_package_licenses(
+    flake_dir: Path,
+    include_extras: bool = False,
+) -> dict[str, dict[str, Any]]:
     # IMPORTANT: Do NOT name a JSON attribute `outPath` because builtins.toJSON
     # collapses any attrset containing `outPath` into a plain string.
+    extras_expr = (
+        """
+  hasExtras =
+    includeExtras
+    && fl ? legacyPackages
+    && fl.legacyPackages ? x86_64-linux
+    && fl.legacyPackages.x86_64-linux ? cacheExtras;
+  extrasMap =
+    if hasExtras then
+      builtins.listToAttrs (map (n: {
+        name = "extra:" + n;
+        value = extract "cacheExtras" fl.legacyPackages.x86_64-linux.cacheExtras.${n};
+      }) (builtins.attrNames fl.legacyPackages.x86_64-linux.cacheExtras))
+    else
+      { };
+"""
+        if include_extras
+        else """
+  extrasMap = { };
+"""
+    )
     expr = f"""
 let
   fl = builtins.getFlake "{flake_dir.as_posix()}";
+  includeExtras = {"true" if include_extras else "false"};
   ps = fl.packages.x86_64-linux;
   licName = p:
     let l = p.meta.license or null;
@@ -186,19 +242,23 @@ let
     in if l == null then true
        else if builtins.isList l then builtins.all (x: x.redistributable or true) l
        else (l.redistributable or true);
-in builtins.mapAttrs (n: p: {{
-  storePath = if builtins.isAttrs p && p ? outPath then p.outPath else null;
-  storePaths =
-    if builtins.isAttrs p && p ? outputs then
-      map (o: p.${{o}}.outPath) p.outputs
-    else if builtins.isAttrs p && p ? outPath then
-      [ p.outPath ]
-    else
-      [ ];
-  license = if builtins.isAttrs p then licName p else "n/a";
-  free = if builtins.isAttrs p then isFree p else true;
-  redist = if builtins.isAttrs p then isRedist p else true;
-}}) ps
+  extract = group: p: {{
+    inherit group;
+    storePath = if builtins.isAttrs p && p ? outPath then p.outPath else null;
+    storePaths =
+      if builtins.isAttrs p && p ? outputs then
+        map (o: p.${{o}}.outPath) p.outputs
+      else if builtins.isAttrs p && p ? outPath then
+        [ p.outPath ]
+      else
+        [ ];
+    license = if builtins.isAttrs p then licName p else "n/a";
+    free = if builtins.isAttrs p then isFree p else true;
+    redist = if builtins.isAttrs p then isRedist p else true;
+  }};
+  pkgMap = builtins.mapAttrs (_n: p: extract "packages" p) ps;
+{extras_expr}
+in pkgMap // extrasMap
 """
     raw = run_cmd(
         ["nix", "eval", "--impure", "--json", "--expr", expr],
@@ -208,7 +268,8 @@ in builtins.mapAttrs (n: p: {{
 
 
 def is_excluded_package(name: str, meta: dict[str, Any]) -> tuple[bool, str]:
-    if name in EXPLICIT_EXCLUDED_PACKAGES:
+    bare_name = name[len(EXTRA_PREFIX) :] if name.startswith(EXTRA_PREFIX) else name
+    if name in EXPLICIT_EXCLUDED_PACKAGES or bare_name in EXPLICIT_EXCLUDED_PACKAGES:
         return True, "explicit denylist"
     if not meta.get("storePaths"):
         return True, "not a derivation"
@@ -223,6 +284,19 @@ def is_excluded_package(name: str, meta: dict[str, Any]) -> tuple[bool, str]:
     return False, ""
 
 
+def filter_targets(pkg_meta: dict[str, dict[str, Any]]) -> tuple[list[str], list[str]]:
+    included: list[str] = []
+    excluded: list[str] = []
+    for name in sorted(pkg_meta):
+        skip, reason = is_excluded_package(name, pkg_meta[name])
+        if skip:
+            excluded.append(name)
+            log(f"  EXCLUDE {name}: {reason}")
+        else:
+            included.append(name)
+    return included, excluded
+
+
 def read_nixpkgs_short_rev(flake_lock: Path) -> str:
     try:
         data = json.loads(flake_lock.read_text(encoding="utf-8"))
@@ -230,6 +304,213 @@ def read_nixpkgs_short_rev(flake_lock: Path) -> str:
         return rev[:12]
     except Exception:
         return "unknown"
+
+
+def check_upstream_cache_hashes(hashes: list[str]) -> set[str]:
+    """Return subset of `hashes` present on https://cache.nixos.org."""
+    unique = sorted({h for h in hashes if h})
+    if not unique:
+        return set()
+
+    def probe(h: str) -> str | None:
+        req = urllib.request.Request(
+            f"https://cache.nixos.org/{h}.narinfo",
+            method="HEAD",
+            headers={"User-Agent": "ringo-publish-nix-cache/1"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                if 200 <= getattr(resp, "status", 0) < 300:
+                    return h
+        except Exception:
+            return None
+        return None
+
+    hits: set[str] = set()
+    with ThreadPoolExecutor(max_workers=NETWORK_MAX_WORKERS) as pool:
+        for res in pool.map(probe, unique):
+            if res:
+                hits.add(res)
+    return hits
+
+
+def parse_narinfo_meta(text: str, now_iso: str) -> tuple[str, dict[str, Any]] | None:
+    store_path = ""
+    url = ""
+    refs_raw: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("StorePath:"):
+            store_path = line.split(":", 1)[1].strip()
+        elif line.startswith("URL:"):
+            url = line.split(":", 1)[1].strip()
+        elif line.startswith("References:"):
+            refs_raw = [tok.strip() for tok in line.split(":", 1)[1].split() if tok.strip()]
+    if not store_path.startswith("/nix/store/") or not url:
+        return None
+    h = store_path_hash(store_path)
+    nar_name = os.path.basename(url)
+    ref_hashes: list[str] = []
+    for ref in refs_raw:
+        rh = ref.split("-", 1)[0]
+        if rh and rh != h and rh not in ref_hashes:
+            ref_hashes.append(rh)
+    return h, {
+        "storePath": store_path,
+        "nar": nar_name,
+        "refs": ref_hashes,
+        "updatedAt": now_iso,
+    }
+
+
+def fetch_release_asset_text(meta: dict[str, Any], max_retries: int = 3) -> str | None:
+    url = str(meta.get("url") or "").strip()
+    if not url:
+        return None
+    for attempt in range(1, max_retries + 1):
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "ringo-publish-nix-cache/1"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            if attempt == max_retries:
+                log(f"WARNING: failed downloading {meta.get('name', url)} ({exc})")
+                return None
+        except Exception as exc:
+            if attempt == max_retries:
+                log(f"WARNING: failed downloading {meta.get('name', url)}: {exc}")
+                return None
+        time.sleep(attempt * 2)
+    return None
+
+
+def empty_manifest() -> dict[str, Any]:
+    return {
+        "schemaVersion": 1,
+        "updatedAt": utc_now_iso(),
+        "entries": {},
+        "channels": {},
+    }
+
+
+def load_remote_manifest(existing_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    meta = existing_map.get(MANIFEST_ASSET_NAME)
+    if not meta:
+        return empty_manifest()
+    raw = fetch_release_asset_text(meta)
+    if not raw:
+        return empty_manifest()
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict) or parsed.get("schemaVersion") != 1:
+            return empty_manifest()
+        entries = parsed.get("entries")
+        channels = parsed.get("channels")
+        return {
+            "schemaVersion": 1,
+            "updatedAt": str(parsed.get("updatedAt") or utc_now_iso()),
+            "entries": dict(entries) if isinstance(entries, dict) else {},
+            "channels": dict(channels) if isinstance(channels, dict) else {},
+        }
+    except Exception as exc:
+        log(f"WARNING: could not parse remote {MANIFEST_ASSET_NAME}: {exc}; rebuilding manifest")
+        return empty_manifest()
+
+
+def resolve_manifest_closure(
+    *,
+    root_hashes: set[str],
+    existing_map: dict[str, dict[str, Any]],
+    entries: dict[str, dict[str, Any]],
+    now_iso: str,
+    known_nars: set[str] | None = None,
+) -> set[str]:
+    """Resolve full transitive non-upstream closure starting from `root_hashes`.
+
+    Walks `entries[h]["refs"]`, fetching any missing `.narinfo` assets from `existing_map`
+    on demand, stopping automatically at upstream `cache.nixos.org` hashes (which are
+    absent from both `entries` and `existing_map`).
+    """
+    valid_nars = set(existing_map.keys())
+    if known_nars:
+        valid_nars |= known_nars
+
+    reachable: set[str] = set()
+    frontier = sorted(h for h in root_hashes if h)
+    seen: set[str] = set(frontier)
+    fetched_count = 0
+
+    while frontier:
+        to_fetch = [
+            h
+            for h in frontier
+            if (
+                h not in entries
+                or (
+                    entries[h].get("nar")
+                    and entries[h]["nar"] not in valid_nars
+                    and f"{h}.narinfo" in existing_map
+                )
+            )
+            and f"{h}.narinfo" in existing_map
+        ]
+        if to_fetch:
+
+            def fetch_one(h: str) -> tuple[str, dict[str, Any] | None]:
+                txt = fetch_release_asset_text(existing_map[f"{h}.narinfo"])
+                if not txt:
+                    return h, None
+                parsed = parse_narinfo_meta(txt, now_iso)
+                if not parsed:
+                    return h, None
+                _, info = parsed
+                return h, info
+
+            with ThreadPoolExecutor(max_workers=NETWORK_MAX_WORKERS) as pool:
+                for h, info in pool.map(fetch_one, to_fetch):
+                    if info is not None:
+                        entries[h] = info
+                        fetched_count += 1
+
+        next_frontier: list[str] = []
+        for h in frontier:
+            info = entries.get(h)
+            if not isinstance(info, dict):
+                continue
+            nar_name = str(info.get("nar") or "")
+            if not nar_name or nar_name not in valid_nars:
+                continue
+            reachable.add(h)
+            for ref_h in info.get("refs") or []:
+                if not ref_h or ref_h in seen:
+                    continue
+                if ref_h in entries or f"{ref_h}.narinfo" in existing_map:
+                    seen.add(ref_h)
+                    next_frontier.append(ref_h)
+        frontier = next_frontier
+
+    if fetched_count:
+        log(f"Indexed {fetched_count} existing .narinfo metadata entry/entries into manifest.")
+    return reachable
+
+
+def collect_root_hashes_from_flake(
+    *,
+    pkg_meta: dict[str, dict[str, Any]],
+    included_pkgs: list[str],
+    available_hashes: set[str],
+) -> set[str]:
+    roots: set[str] = set()
+    for name in included_pkgs:
+        for sp in pkg_meta[name]["storePaths"]:
+            h = store_path_hash(sp)
+            if h in available_hashes:
+                roots.add(h)
+    return roots
 
 
 def flatten_and_verify_cache(cache_dir: Path, key_name: str) -> tuple[list[Path], list[Path], Path]:
@@ -267,11 +548,8 @@ def flatten_and_verify_cache(cache_dir: Path, key_name: str) -> tuple[list[Path]
         rewritten = url_re.sub(f"URL: {target_name}", text, count=1)
         nf.write_text(rewritten, encoding="utf-8")
 
-    cache_info = cache_dir / "nix-cache-info"
-    cache_info.write_text(
-        "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 50\n",
-        encoding="utf-8",
-    )
+    cache_info = cache_dir / CACHE_INFO_ASSET_NAME
+    cache_info.write_text(CACHE_INFO_CONTENT, encoding="utf-8")
     return nar_files, narinfo_files, cache_info
 
 
@@ -312,6 +590,38 @@ def upload_phase(repo: str, tag: str, label: str, files: list[Path]) -> None:
         gh_upload_batch(repo, tag, batch)
 
 
+def gh_delete_asset(repo: str, tag: str, name: str, max_retries: int = 3) -> None:
+    cmd = ["gh", "release", "delete-asset", tag, name, "-R", repo, "--yes"]
+    for attempt in range(1, max_retries + 1):
+        res = run_cmd(cmd, capture=True, check=False)
+        if res.returncode == 0:
+            return
+        err = res.stderr.decode("utf-8", errors="replace").strip()
+        err_low = err.lower()
+        if "404" in err_low or "not found" in err_low or "no asset" in err_low:
+            return
+        if attempt == max_retries:
+            raise RuntimeError(f"gh release delete-asset {name} failed:\n{err}")
+        time.sleep(attempt * 3)
+
+
+def delete_assets_ordered(repo: str, tag: str, names: list[str]) -> None:
+    """Delete stale assets safely: remove `.narinfo` pointers FIRST, then `.nar.zst` blobs."""
+    if not names:
+        return
+    narinfos = sorted(n for n in names if n.endswith(".narinfo"))
+    others = sorted(n for n in names if not n.endswith(".narinfo"))
+
+    if narinfos:
+        log(f"Deleting {len(narinfos)} old .narinfo asset(s) first ...")
+        with ThreadPoolExecutor(max_workers=DELETE_MAX_WORKERS) as pool:
+            list(pool.map(lambda n: gh_delete_asset(repo, tag, n), narinfos))
+    if others:
+        log(f"Deleting {len(others)} old NAR/other asset(s) ...")
+        with ThreadPoolExecutor(max_workers=DELETE_MAX_WORKERS) as pool:
+            list(pool.map(lambda n: gh_delete_asset(repo, tag, n), others))
+
+
 def build_release_notes(
     *,
     nixpkgs_rev: str,
@@ -323,17 +633,21 @@ def build_release_notes(
     pubkey: str,
     tag: str,
     repo: str,
+    main_count: int = 0,
+    stable_count: int = 0,
 ) -> str:
     now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     cache_url = f"https://github.com/{repo}/releases/download/{tag}"
+    free_slots = max(0, GITHUB_RELEASE_ASSET_LIMIT - total_assets)
     return (
-        f"Signed Nix binary cache for Ringo OSS custom packages.\n\n"
+        f"Signed Nix binary cache for Ringo OSS custom packages & curated UI/patched extras.\n\n"
         f"- **Updated**: `{now}`\n"
         f"- **nixpkgs rev**: `{nixpkgs_rev}`\n"
-        f"- **Cached top-level packages**: {included_count}\n"
+        f"- **Cached targets (packages + cacheExtras)**: {included_count}\n"
+        f"- **Tracked active closures**: `main` = {main_count} paths, `stable` = {stable_count} paths\n"
         f"- **Uploaded store paths (latest run)**: {uploaded_paths}\n"
         f"- **Latest run compressed NAR size**: {compressed_mib:.1f} MiB (`zstd`)\n"
-        f"- **Total release assets**: {total_assets}\n"
+        f"- **Total release assets**: {total_assets} / {GITHUB_RELEASE_ASSET_LIMIT} ({free_slots} free)\n"
         f"- **Excluded (license / unfree)**: {', '.join(f'`{p}`' for p in sorted(excluded_pkgs))}\n"
         f"- **Substituter URL**: `{cache_url}`\n"
         f"- **Public Key**: `{pubkey}`\n"
@@ -344,11 +658,18 @@ def plan_matrix(missing_pkgs: list[str]) -> dict[str, Any]:
     missing_set = set(missing_pkgs)
     assigned: set[str] = set()
     include: list[dict[str, str]] = []
+
+    extras = sorted(p for p in missing_set if p.startswith(EXTRA_PREFIX))
+    if extras:
+        include.append({"shard": "cache-extras", "packages": ",".join(extras)})
+        assigned.update(extras)
+
     for shard_name, group_pkgs in SHARD_GROUPS:
         matched = sorted(p for p in missing_set if p in group_pkgs)
         if matched:
             include.append({"shard": shard_name, "packages": ",".join(matched)})
             assigned.update(matched)
+
     remainder = sorted(p for p in missing_pkgs if p not in assigned)
     if remainder:
         include.append({"shard": "misc-and-patched", "packages": ",".join(remainder)})
@@ -373,98 +694,359 @@ def copy_to_target_store(
     log(f"External target store sync complete: {target_store}")
 
 
+def compute_protected_plan(
+    *,
+    flake_dir: Path | None,
+    include_extras: bool,
+    partial_upload: bool,
+    existing_map: dict[str, dict[str, Any]],
+    uploaded_entries: dict[str, dict[str, Any]],
+    known_nars: set[str],
+    mark_channel: str,
+    now_iso: str,
+) -> tuple[dict[str, Any], set[str], int, list[str], str]:
+    """Load remote manifest, merge `uploaded_entries`, resolve active closures, and
+    return `(manifest, protected_assets, included_count, excluded_pkgs, nixpkgs_rev)`.
+    """
+    manifest = load_remote_manifest(existing_map)
+    entries: dict[str, dict[str, Any]] = manifest["entries"]
+    for h, info in uploaded_entries.items():
+        entries[h] = info
+
+    channels: dict[str, Any] = manifest["channels"]
+    prev_main_hashes = set((channels.get("main") or {}).get("hashes") or [])
+    prev_stable_hashes = set((channels.get("stable") or {}).get("hashes") or [])
+
+    included_count = 0
+    excluded_pkgs: list[str] = []
+    nixpkgs_rev = "unknown"
+
+    if flake_dir is not None and (flake_dir / "flake.nix").is_file():
+        nixpkgs_rev = read_nixpkgs_short_rev(flake_dir / "flake.lock")
+        pkg_meta = evaluate_package_licenses(flake_dir, include_extras=include_extras)
+        included_pkgs, excluded_pkgs = filter_targets(pkg_meta)
+        included_count = len(included_pkgs)
+        available_hashes = {
+            name[: -len(".narinfo")] for name in existing_map if name.endswith(".narinfo")
+        } | set(uploaded_entries.keys())
+        flake_root_hashes = collect_root_hashes_from_flake(
+            pkg_meta=pkg_meta,
+            included_pkgs=included_pkgs,
+            available_hashes=available_hashes,
+        )
+        resolved_flake_hashes = resolve_manifest_closure(
+            root_hashes=flake_root_hashes,
+            existing_map=existing_map,
+            entries=entries,
+            now_iso=now_iso,
+            known_nars=known_nars,
+        )
+        if partial_upload:
+            prev_main_resolved = resolve_manifest_closure(
+                root_hashes=prev_main_hashes,
+                existing_map=existing_map,
+                entries=entries,
+                now_iso=now_iso,
+                known_nars=known_nars,
+            )
+            main_hashes = prev_main_resolved | resolved_flake_hashes | set(uploaded_entries.keys())
+        else:
+            main_hashes = resolved_flake_hashes
+        main_roots = sorted(flake_root_hashes)
+    else:
+        combined_roots = prev_main_hashes | set(uploaded_entries.keys())
+        main_hashes = resolve_manifest_closure(
+            root_hashes=combined_roots,
+            existing_map=existing_map,
+            entries=entries,
+            now_iso=now_iso,
+            known_nars=known_nars,
+        )
+        main_roots = sorted(combined_roots)
+
+    channels["main"] = {
+        "rev": nixpkgs_rev,
+        "updatedAt": now_iso,
+        "roots": main_roots,
+        "hashes": sorted(main_hashes),
+    }
+
+    if mark_channel:
+        stable_hashes = set(main_hashes)
+        channels[mark_channel] = {
+            "rev": nixpkgs_rev,
+            "updatedAt": now_iso,
+            "roots": main_roots,
+            "hashes": sorted(stable_hashes),
+        }
+    else:
+        stable_hashes = resolve_manifest_closure(
+            root_hashes=prev_stable_hashes,
+            existing_map=existing_map,
+            entries=entries,
+            now_iso=now_iso,
+            known_nars=known_nars,
+        )
+        if prev_stable_hashes:
+            channels["stable"] = {
+                "rev": (channels.get("stable") or {}).get("rev", "unknown"),
+                "updatedAt": (channels.get("stable") or {}).get("updatedAt", now_iso),
+                "roots": sorted(prev_stable_hashes & set((channels.get("stable") or {}).get("roots") or prev_stable_hashes)),
+                "hashes": sorted(stable_hashes),
+            }
+
+    protected_hashes = main_hashes | stable_hashes
+    # Trim manifest entries to protected hashes so cache-manifest.json stays compact.
+    manifest["entries"] = {h: entries[h] for h in sorted(protected_hashes) if h in entries}
+    manifest["updatedAt"] = now_iso
+
+    protected_assets: set[str] = {CACHE_INFO_ASSET_NAME, MANIFEST_ASSET_NAME}
+    for h in protected_hashes:
+        protected_assets.add(f"{h}.narinfo")
+        info = manifest["entries"].get(h)
+        if info and info.get("nar"):
+            protected_assets.add(str(info["nar"]))
+
+    return manifest, protected_assets, included_count, excluded_pkgs, nixpkgs_rev
+
+
+def select_stage1_prune_candidates(
+    *,
+    existing_map: dict[str, dict[str, Any]],
+    protected_assets: set[str],
+    to_remove_count: int,
+) -> list[str]:
+    candidates = sorted(
+        (meta.get("createdAt", ""), name)
+        for name, meta in existing_map.items()
+        if name not in protected_assets
+    )
+    if len(candidates) < to_remove_count:
+        raise RuntimeError(
+            f"Projected assets exceed max_assets even after removing all {len(candidates)} "
+            f"unprotected assets (need to remove {to_remove_count}). Refusing to break protected "
+            "main/stable closures."
+        )
+    return [name for _, name in candidates[:to_remove_count]]
+
+
 def publish_cache_dir_to_release(
     *,
-    cache_dir: Path,
+    cache_dir: Path | None,
     nar_files: list[Path],
     narinfo_files: list[Path],
-    cache_info: Path,
+    cache_info: Path | None,
     existing: dict[str, dict[str, Any]] | None,
     repo: str,
     tag: str,
     max_assets: int,
+    headroom_assets: int,
     nixpkgs_rev: str,
     included_count: int,
     excluded_pkgs: list[str],
     uploaded_paths_count: int,
     pubkey: str,
+    flake_dir: Path | None,
+    include_extras: bool,
+    partial_upload: bool,
+    auto_prune: bool,
+    mark_channel: str,
     dry_run: bool,
 ) -> int:
-    existing_map = existing if existing is not None else {}
+    now_iso = utc_now_iso()
+    existing_map = dict(existing) if existing is not None else {}
+
+    uploaded_entries: dict[str, dict[str, Any]] = {}
+    for nf in narinfo_files:
+        parsed = parse_narinfo_meta(nf.read_text(encoding="utf-8"), now_iso)
+        if parsed:
+            uploaded_entries[parsed[0]] = parsed[1]
+
+    known_nars = {p.name for p in nar_files}
+    manifest, protected_assets, resolved_inc, resolved_exc, resolved_rev = compute_protected_plan(
+        flake_dir=flake_dir,
+        include_extras=include_extras,
+        partial_upload=partial_upload,
+        existing_map=existing_map,
+        uploaded_entries=uploaded_entries,
+        known_nars=known_nars,
+        mark_channel=mark_channel,
+        now_iso=now_iso,
+    )
+    if resolved_inc > included_count:
+        included_count = resolved_inc
+    if resolved_exc and not excluded_pkgs:
+        excluded_pkgs = resolved_exc
+    if nixpkgs_rev == "unknown" and resolved_rev != "unknown":
+        nixpkgs_rev = resolved_rev
+
     compressed_bytes = sum(p.stat().st_size for p in nar_files)
     compressed_mib = compressed_bytes / (1024 * 1024)
     new_nars = [p for p in nar_files if p.name not in existing_map]
-    all_upload_names = {p.name for p in (new_nars + narinfo_files + [cache_info])}
-    projected_names = set(existing_map.keys()) | all_upload_names
-    top_excluded = sorted(p for p in excluded_pkgs if p != "installer-iso")
 
-    notes = build_release_notes(
-        nixpkgs_rev=nixpkgs_rev,
-        included_count=included_count,
-        excluded_pkgs=top_excluded,
-        uploaded_paths=uploaded_paths_count,
-        total_assets=min(len(projected_names), max_assets),
-        compressed_mib=compressed_mib,
-        pubkey=pubkey,
-        tag=tag,
-        repo=repo,
-    )
-
-    if dry_run:
-        log("DRY RUN complete — skipping GitHub Release upload.")
-        log(f"Would upload: {len(new_nars)} new .nar.zst, {len(narinfo_files)} .narinfo, 1 nix-cache-info")
-        print(notes)
-        return 0
-
-    if existing is None:
-        log(f"Creating release {tag} in {repo} ...")
-        run_cmd(
-            [
-                "gh",
-                "release",
-                "create",
-                tag,
-                "-R",
-                repo,
-                "--target",
-                "main",
-                "--latest=false",
-                "--title",
-                "Ringo Nix Binary Cache",
-                "--notes",
-                notes,
-            ]
+    with tempfile.TemporaryDirectory(prefix="ringo-manifest-") as tmp_meta_raw:
+        meta_dir = Path(tmp_meta_raw)
+        if cache_info is None:
+            cache_info = meta_dir / CACHE_INFO_ASSET_NAME
+            cache_info.write_text(CACHE_INFO_CONTENT, encoding="utf-8")
+        manifest_path = (cache_dir if cache_dir is not None else meta_dir) / MANIFEST_ASSET_NAME
+        manifest_path.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
         )
-        existing_map = {}
 
-    current_names = {p.name for p in (nar_files + narinfo_files + [cache_info])}
-    projected_total = len(set(existing_map.keys()) | all_upload_names)
-    if projected_total > max_assets:
-        to_remove_count = projected_total - max_assets
-        candidates = sorted(
-            (meta.get("createdAt", ""), name)
-            for name, meta in existing_map.items()
-            if name not in current_names
+        all_upload_names = {p.name for p in (new_nars + narinfo_files + [cache_info, manifest_path])}
+        projected_names = set(existing_map.keys()) | all_upload_names
+        stage2_stale = sorted(n for n in projected_names if n not in protected_assets)
+        projected_after_prune = (
+            len(projected_names) - len(stage2_stale) if auto_prune else len(projected_names)
         )
-        prune_names = [name for _, name in candidates[:to_remove_count]]
-        log(f"Pruning {len(prune_names)} old unused assets to stay <= {max_assets} ...")
-        for name in prune_names:
-            run_cmd(
-                ["gh", "release", "delete-asset", tag, name, "-R", repo, "--yes"],
-                capture=True,
+        if projected_after_prune > max_assets:
+            raise RuntimeError(
+                f"Active protected assets ({projected_after_prune}) exceed --max-assets={max_assets}"
             )
 
-    # Strict atomic ordering: NAR blobs FIRST, .narinfo SECOND, nix-cache-info LAST.
-    upload_phase(repo, tag, "new .nar.zst", new_nars)
-    upload_phase(repo, tag, ".narinfo", narinfo_files)
-    upload_phase(repo, tag, "nix-cache-info", [cache_info])
+        top_excluded = sorted(
+            p for p in excluded_pkgs if p not in {"installer-iso", f"{EXTRA_PREFIX}installer-iso"}
+        )
+        main_count = len((manifest["channels"].get("main") or {}).get("hashes") or [])
+        stable_count = len((manifest["channels"].get("stable") or {}).get("hashes") or [])
 
-    run_cmd(
-        ["gh", "release", "edit", tag, "-R", repo, "--notes", notes],
-        capture=True,
-    )
-    log(f"Published binary cache to https://github.com/{repo}/releases/tag/{tag}")
-    return 0
+        notes = build_release_notes(
+            nixpkgs_rev=nixpkgs_rev,
+            included_count=included_count,
+            excluded_pkgs=top_excluded,
+            uploaded_paths=uploaded_paths_count,
+            total_assets=projected_after_prune,
+            compressed_mib=compressed_mib,
+            pubkey=pubkey,
+            tag=tag,
+            repo=repo,
+            main_count=main_count,
+            stable_count=stable_count,
+        )
+
+        if dry_run:
+            log("DRY RUN complete — skipping GitHub Release upload/prune.")
+            log(
+                f"Would upload: {len(new_nars)} new .nar.zst, {len(narinfo_files)} .narinfo, "
+                f"1 {CACHE_INFO_ASSET_NAME}, 1 {MANIFEST_ASSET_NAME}"
+            )
+            log(
+                f"Protected closures: main={main_count}, stable={stable_count}, "
+                f"protected_assets={len(protected_assets)}"
+            )
+            if auto_prune:
+                log(
+                    f"Would prune {len(stage2_stale)} stale asset(s) post-upload; "
+                    f"projected final release assets: {projected_after_prune} / "
+                    f"{GITHUB_RELEASE_ASSET_LIMIT} ({GITHUB_RELEASE_ASSET_LIMIT - projected_after_prune} free)"
+                )
+            else:
+                log(
+                    f"Auto-prune disabled; projected release assets: {len(projected_names)} / "
+                    f"{GITHUB_RELEASE_ASSET_LIMIT}"
+                )
+            print(notes)
+            return 0
+
+        if existing is None:
+            log(f"Creating release {tag} in {repo} ...")
+            run_cmd(
+                [
+                    "gh",
+                    "release",
+                    "create",
+                    tag,
+                    "-R",
+                    repo,
+                    "--target",
+                    "main",
+                    "--latest=false",
+                    "--title",
+                    "Ringo Nix Binary Cache",
+                    "--notes",
+                    notes,
+                ]
+            )
+            existing_map = {}
+
+        # Stage 1: pre-upload cap guard — stay <= max_assets while keeping main|stable safe.
+        projected_pre_upload = set(existing_map.keys()) | all_upload_names
+        if len(projected_pre_upload) > max_assets:
+            to_remove_count = len(projected_pre_upload) - max_assets
+            stage1_prune = select_stage1_prune_candidates(
+                existing_map=existing_map,
+                protected_assets=protected_assets,
+                to_remove_count=to_remove_count,
+            )
+            log(
+                f"Stage 1 pre-upload prune: deleting {len(stage1_prune)} old unprotected "
+                f"asset(s) to stay <= {max_assets} ..."
+            )
+            delete_assets_ordered(repo, tag, stage1_prune)
+            for name in stage1_prune:
+                existing_map.pop(name, None)
+
+        # Strict atomic ordering:
+        # 1. new .nar.zst FIRST
+        # 2. .narinfo SECOND
+        # 3. nix-cache-info THIRD
+        # 4. cache-manifest.json FOURTH
+        upload_phase(repo, tag, "new .nar.zst", new_nars)
+        upload_phase(repo, tag, ".narinfo", narinfo_files)
+        if CACHE_INFO_ASSET_NAME not in existing_map or narinfo_files:
+            upload_phase(repo, tag, CACHE_INFO_ASSET_NAME, [cache_info])
+        upload_phase(repo, tag, MANIFEST_ASSET_NAME, [manifest_path])
+
+        # Stage 2: post-upload cleanup of old generations not in main|stable.
+        current_names_after_upload = set(existing_map.keys()) | all_upload_names
+        final_count = len(current_names_after_upload)
+        if auto_prune:
+            post_stale = sorted(n for n in current_names_after_upload if n not in protected_assets)
+            if post_stale:
+                log(
+                    f"Stage 2 auto-prune: deleting {len(post_stale)} stale/orphaned asset(s) "
+                    f"(keeping {len(protected_assets)} active main/stable assets) ..."
+                )
+                delete_assets_ordered(repo, tag, post_stale)
+                current_names_after_upload -= set(post_stale)
+            final_count = len(current_names_after_upload)
+
+        free_slots = GITHUB_RELEASE_ASSET_LIMIT - final_count
+        log(
+            f"Total release assets: {final_count} / {GITHUB_RELEASE_ASSET_LIMIT} "
+            f"({free_slots} free)"
+        )
+        if final_count > max_assets:
+            raise RuntimeError(
+                f"Release asset count {final_count} exceeded --max-assets={max_assets}"
+            )
+        if mark_channel and free_slots < headroom_assets:
+            log(
+                f"WARNING: free asset headroom ({free_slots}) is below target "
+                f"--headroom-assets={headroom_assets}"
+            )
+
+        notes = build_release_notes(
+            nixpkgs_rev=nixpkgs_rev,
+            included_count=included_count,
+            excluded_pkgs=top_excluded,
+            uploaded_paths=uploaded_paths_count,
+            total_assets=final_count,
+            compressed_mib=compressed_mib,
+            pubkey=pubkey,
+            tag=tag,
+            repo=repo,
+            main_count=main_count,
+            stable_count=stable_count,
+        )
+        run_cmd(
+            ["gh", "release", "edit", tag, "-R", repo, "--notes", notes],
+            capture=True,
+        )
+        log(f"Published binary cache to https://github.com/{repo}/releases/tag/{tag}")
+        return 0
 
 
 def merge_and_upload_staged(
@@ -473,7 +1055,12 @@ def merge_and_upload_staged(
     repo: str,
     tag: str,
     key_file: Path,
+    flake_dir: Path | None,
+    include_extras: bool,
     max_assets: int,
+    headroom_assets: int,
+    auto_prune: bool,
+    mark_channel: str,
     dry_run: bool,
 ) -> int:
     pubkey = resolve_public_key(key_file)
@@ -510,9 +1097,37 @@ def merge_and_upload_staged(
                     shutil.copy2(nar, dst)
                 nar_by_name[nar.name] = dst
 
+        has_flake = flake_dir is not None and (flake_dir / "flake.nix").is_file()
         if not narinfo_by_name:
-            log("No new .narinfo files across staged shard directories; nothing to publish.")
-            return 0
+            if not has_flake:
+                log("No new .narinfo files across staged shard directories; nothing to publish.")
+                return 0
+            log(
+                "No new .narinfo files across staged shard directories; reconciling manifest "
+                "and pruning stale assets ..."
+            )
+            return publish_cache_dir_to_release(
+                cache_dir=None,
+                nar_files=[],
+                narinfo_files=[],
+                cache_info=None,
+                existing=existing,
+                repo=repo,
+                tag=tag,
+                max_assets=max_assets,
+                headroom_assets=headroom_assets,
+                nixpkgs_rev=nixpkgs_rev,
+                included_count=included_count,
+                excluded_pkgs=sorted(excluded_pkgs),
+                uploaded_paths_count=0,
+                pubkey=pubkey,
+                flake_dir=flake_dir,
+                include_extras=include_extras,
+                partial_upload=False,
+                auto_prune=auto_prune,
+                mark_channel=mark_channel,
+                dry_run=dry_run,
+            )
 
         url_re = re.compile(r"^URL:\s*([^\s]+)\s*$", re.MULTILINE)
         expected_sig_prefix = f"Sig: {key_name}:"
@@ -527,18 +1142,15 @@ def merge_and_upload_staged(
             if nar_name not in nar_by_name:
                 raise RuntimeError(f"Staged NAR missing for {nf.name}: {nar_name}")
 
-        cache_info = merged_dir / "nix-cache-info"
-        cache_info.write_text(
-            "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 50\n",
-            encoding="utf-8",
-        )
+        cache_info = merged_dir / CACHE_INFO_ASSET_NAME
+        cache_info.write_text(CACHE_INFO_CONTENT, encoding="utf-8")
         run_cmd(["nix", "store", "info", "--store", f"file://{merged_dir.as_posix()}"], capture=True)
 
         nar_files = sorted(nar_by_name.values())
         narinfo_files = sorted(narinfo_by_name.values())
-        if len(nar_files) + len(narinfo_files) + 1 > max_assets:
+        if len(nar_files) + len(narinfo_files) + 2 > max_assets:
             raise RuntimeError(
-                f"Merged upload needs {len(nar_files) + len(narinfo_files) + 1} assets, "
+                f"Merged upload needs {len(nar_files) + len(narinfo_files) + 2} assets, "
                 f"exceeding --max-assets={max_assets}"
             )
 
@@ -551,18 +1163,24 @@ def merge_and_upload_staged(
             repo=repo,
             tag=tag,
             max_assets=max_assets,
+            headroom_assets=headroom_assets,
             nixpkgs_rev=nixpkgs_rev,
             included_count=included_count,
             excluded_pkgs=sorted(excluded_pkgs),
             uploaded_paths_count=len(selected_paths) or len(narinfo_files),
             pubkey=pubkey,
+            flake_dir=flake_dir if has_flake else None,
+            include_extras=include_extras,
+            partial_upload=False,
+            auto_prune=auto_prune,
+            mark_channel=mark_channel,
             dry_run=dry_run,
         )
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Build, sign, and publish Ringo Nix binary cache to GitHub Releases."
+        description="Build, sign, track, and auto-prune Ringo Nix binary cache on GitHub Releases."
     )
     parser.add_argument("--flake", type=Path, default=Path("."))
     parser.add_argument("--repo", default=DEFAULT_REPO)
@@ -575,10 +1193,14 @@ def main() -> int:
     parser.add_argument("--max-jobs", type=int, default=4)
     parser.add_argument("--cores", type=int, default=4)
     parser.add_argument("--max-assets", type=int, default=DEFAULT_MAX_ASSETS)
+    parser.add_argument("--headroom-assets", type=int, default=DEFAULT_HEADROOM_ASSETS)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--forbidden-literals-from", type=Path, default=None)
     parser.add_argument("--plan-matrix", action="store_true")
+    parser.add_argument("--include-cache-extras", action="store_true")
+    parser.add_argument("--mark-channel", default="")
+    parser.add_argument("--no-auto-prune", action="store_true")
     parser.add_argument("--packages", default="", help="Comma-separated package subset to build")
     parser.add_argument("--stage-dir", type=Path, default=None)
     parser.add_argument("--upload-staged", type=Path, nargs="+", default=None)
@@ -590,6 +1212,8 @@ def main() -> int:
     args = parser.parse_args()
 
     key_file = args.key_file.expanduser().resolve()
+    auto_prune = not args.no_auto_prune
+    flake_dir = args.flake.resolve()
 
     if args.upload_staged:
         return merge_and_upload_staged(
@@ -597,25 +1221,52 @@ def main() -> int:
             repo=args.repo,
             tag=args.tag,
             key_file=key_file,
+            flake_dir=flake_dir,
+            include_extras=args.include_cache_extras,
             max_assets=args.max_assets,
+            headroom_assets=args.headroom_assets,
+            auto_prune=auto_prune,
+            mark_channel=args.mark_channel.strip(),
             dry_run=args.dry_run,
         )
 
-    flake_dir = args.flake.resolve()
+    mark_channel = args.mark_channel.strip()
+    if mark_channel:
+        pubkey = resolve_public_key(key_file)
+        existing = get_release_assets(args.repo, args.tag)
+        nixpkgs_rev = read_nixpkgs_short_rev(flake_dir / "flake.lock")
+        log(f"Marking channel '{mark_channel}' and pruning stale assets for {flake_dir} ...")
+        return publish_cache_dir_to_release(
+            cache_dir=None,
+            nar_files=[],
+            narinfo_files=[],
+            cache_info=None,
+            existing=existing,
+            repo=args.repo,
+            tag=args.tag,
+            max_assets=args.max_assets,
+            headroom_assets=args.headroom_assets,
+            nixpkgs_rev=nixpkgs_rev,
+            included_count=0,
+            excluded_pkgs=[],
+            uploaded_paths_count=0,
+            pubkey=pubkey,
+            flake_dir=flake_dir,
+            include_extras=args.include_cache_extras,
+            partial_upload=False,
+            auto_prune=auto_prune,
+            mark_channel=mark_channel,
+            dry_run=args.dry_run,
+        )
+
     forbidden_literals = load_forbidden_literals(args.forbidden_literals_from)
     nixpkgs_rev = read_nixpkgs_short_rev(flake_dir / "flake.lock")
-    log(f"Evaluating licenses for {flake_dir} (nixpkgs rev: {nixpkgs_rev}) ...")
-    pkg_meta = evaluate_package_licenses(flake_dir)
-
-    included_pkgs: list[str] = []
-    excluded_pkgs: list[str] = []
-    for name in sorted(pkg_meta):
-        skip, reason = is_excluded_package(name, pkg_meta[name])
-        if skip:
-            excluded_pkgs.append(name)
-            log(f"  EXCLUDE {name}: {reason}")
-        else:
-            included_pkgs.append(name)
+    log(
+        f"Evaluating licenses for {flake_dir} (nixpkgs rev: {nixpkgs_rev}, "
+        f"include_extras={args.include_cache_extras}) ..."
+    )
+    pkg_meta = evaluate_package_licenses(flake_dir, include_extras=args.include_cache_extras)
+    included_pkgs, excluded_pkgs = filter_targets(pkg_meta)
 
     if not included_pkgs:
         raise RuntimeError("No cacheable packages found after license filtering")
@@ -635,13 +1286,27 @@ def main() -> int:
 
     if args.force:
         build_pkgs = list(candidate_pkgs)
-        log(f"Force mode enabled: building {len(build_pkgs)} cacheable package(s).")
+        log(f"Force mode enabled: building {len(build_pkgs)} cacheable target(s).")
     else:
+        unseen_extra_hashes = [
+            store_path_hash(sp)
+            for name in candidate_pkgs
+            if name.startswith(EXTRA_PREFIX)
+            for sp in pkg_meta[name]["storePaths"]
+            if f"{store_path_hash(sp)}.narinfo" not in existing_map
+        ]
+        upstream_hits = check_upstream_cache_hashes(unseen_extra_hashes)
+        if upstream_hits:
+            log(
+                f"Detected {len(upstream_hits)} cacheExtras output(s) already served by "
+                "cache.nixos.org; skipping them."
+            )
         missing_pkgs = [
             name
             for name in candidate_pkgs
             if any(
                 f"{store_path_hash(sp)}.narinfo" not in existing_map
+                and (not name.startswith(EXTRA_PREFIX) or store_path_hash(sp) not in upstream_hits)
                 for sp in pkg_meta[name]["storePaths"]
             )
         ]
@@ -651,7 +1316,7 @@ def main() -> int:
         matrix = plan_matrix(build_pkgs)
         log(
             f"Planned {len(matrix['include'])} shard(s) covering "
-            f"{len(build_pkgs)}/{len(candidate_pkgs)} package(s)."
+            f"{len(build_pkgs)}/{len(candidate_pkgs)} target(s)."
         )
         print(json.dumps(matrix))
         return 0
@@ -668,7 +1333,11 @@ def main() -> int:
                     {
                         "nixpkgs_rev": nixpkgs_rev,
                         "included_count": len(included_pkgs),
-                        "excluded_pkgs": sorted(p for p in excluded_pkgs if p != "installer-iso"),
+                        "excluded_pkgs": sorted(
+                            p
+                            for p in excluded_pkgs
+                            if p not in {"installer-iso", f"{EXTRA_PREFIX}installer-iso"}
+                        ),
                         "selected_paths": [],
                     },
                     indent=2,
@@ -676,20 +1345,46 @@ def main() -> int:
                 encoding="utf-8",
             )
 
+    def reconcile_if_direct() -> int:
+        if args.stage_dir:
+            write_empty_stage()
+            return 0
+        return publish_cache_dir_to_release(
+            cache_dir=None,
+            nar_files=[],
+            narinfo_files=[],
+            cache_info=None,
+            existing=existing,
+            repo=args.repo,
+            tag=args.tag,
+            max_assets=args.max_assets,
+            headroom_assets=args.headroom_assets,
+            nixpkgs_rev=nixpkgs_rev,
+            included_count=len(included_pkgs),
+            excluded_pkgs=excluded_pkgs,
+            uploaded_paths_count=0,
+            pubkey=pubkey,
+            flake_dir=flake_dir,
+            include_extras=args.include_cache_extras,
+            partial_upload=bool(requested_subset),
+            auto_prune=auto_prune,
+            mark_channel="",
+            dry_run=args.dry_run,
+        )
+
     if not build_pkgs:
         log(
-            f"All {len(candidate_pkgs)} selected cacheable packages are already cached in "
-            f"{args.repo}@{args.tag}; nothing to build or upload."
+            f"All {len(candidate_pkgs)} selected cacheable target(s) are already cached in "
+            f"{args.repo}@{args.tag}."
         )
-        write_empty_stage()
-        return 0
+        return reconcile_if_direct()
 
     log(
-        f"Building {len(build_pkgs)} package(s) "
+        f"Building {len(build_pkgs)} target(s) "
         f"(skipped {len(candidate_pkgs) - len(build_pkgs)} already cached; "
         f"max-jobs={args.max_jobs}, cores={args.cores}): {', '.join(build_pkgs)}"
     )
-    build_targets = [f"{flake_dir.as_posix()}#packages.x86_64-linux.{p}^*" for p in build_pkgs]
+    build_targets = [target_flake_ref(flake_dir, p) for p in build_pkgs]
     build_res = run_cmd(
         [
             "nix",
@@ -758,11 +1453,10 @@ def main() -> int:
 
     if not selected_paths:
         log(
-            f"All non-upstream closure paths for {len(build_pkgs)} package(s) are already cached in "
-            f"{args.repo}@{args.tag}; nothing to upload."
+            f"All non-upstream closure paths for {len(build_pkgs)} target(s) are already cached in "
+            f"{args.repo}@{args.tag}."
         )
-        write_empty_stage()
-        return 0
+        return reconcile_if_direct()
 
     if args.target_store:
         copy_to_target_store(
@@ -772,7 +1466,7 @@ def main() -> int:
             dry_run=args.dry_run,
         )
 
-    asset_count_needed = len(selected_paths) * 2 + 1
+    asset_count_needed = len(selected_paths) * 2 + 2
     if asset_count_needed > args.max_assets:
         raise RuntimeError(
             f"Single upload batch needs {asset_count_needed} release assets, exceeding --max-assets={args.max_assets}"
@@ -832,7 +1526,7 @@ def main() -> int:
         compressed_mib = sum(p.stat().st_size for p in nar_files) / (1024 * 1024)
         log(
             f"Flattened cache verified: {len(nar_files)} .nar.zst ({compressed_mib:.1f} MiB), "
-            f"{len(narinfo_files)} .narinfo, 1 nix-cache-info"
+            f"{len(narinfo_files)} .narinfo, 1 {CACHE_INFO_ASSET_NAME}"
         )
 
         run_cmd(["nix", "store", "info", "--store", f"file://{cache_dir.as_posix()}"], capture=True)
@@ -853,7 +1547,11 @@ def main() -> int:
                 {
                     "nixpkgs_rev": nixpkgs_rev,
                     "included_count": len(included_pkgs),
-                    "excluded_pkgs": sorted(p for p in excluded_pkgs if p != "installer-iso"),
+                    "excluded_pkgs": sorted(
+                        p
+                        for p in excluded_pkgs
+                        if p not in {"installer-iso", f"{EXTRA_PREFIX}installer-iso"}
+                    ),
                     "selected_paths": selected_paths,
                 },
                 indent=2,
@@ -875,11 +1573,17 @@ def main() -> int:
             repo=args.repo,
             tag=args.tag,
             max_assets=args.max_assets,
+            headroom_assets=args.headroom_assets,
             nixpkgs_rev=nixpkgs_rev,
             included_count=len(included_pkgs),
             excluded_pkgs=excluded_pkgs,
             uploaded_paths_count=len(selected_paths),
             pubkey=pubkey,
+            flake_dir=flake_dir,
+            include_extras=args.include_cache_extras,
+            partial_upload=bool(requested_subset),
+            auto_prune=auto_prune,
+            mark_channel="",
             dry_run=args.dry_run,
         )
 

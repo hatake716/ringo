@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "spModeEnabled": true,
+  "features": {
+    "amdDualGpu": false,
+    "androidContinuity": false,
+    "androidDev": false,
+    "dropbox": false,
+    "extraStorage": true,
+    "googleDrive": false,
+    "heavyFlatpakApps": false,
+    "highMemoryTuning": true,
+    "onlineAccounts": false,
+    "peripheralsAndCooling": false,
+    "pipewireEchoCancel": true,
+    "steamGaming": true,
+    "strataAi": false,
+    "sunshine": false,
+    "tailscale": true,
+    "virtualisation": true,
+    "wifiDisabledDesktopNet": false
+  },
+  "settings": {
+    "extraStorage": {
+      "mounts": [
+        {
+          "mountPoint": "/mnt/data",
+          "device": "LABEL=RINGO_DATA",
+          "fsType": "ext4",
+          "options": "rw,nofail,noatime",
+          "hideInFileManager": false,
+          "shareInVm": true
+        }
+      ],
+      "raidArrays": [
+        {
+          "deviceName": "/dev/md/data",
+          "level": "raid1",
+          "uuid": "01234567:89abcdef:01234567:89abcdef",
+          "metadata": "1.2",
+          "arrayName": "ringo:data"
+        }
+      ]
+    },
+    "highMemoryTuning": {
+      "nixCores": 4,
+      "nixMaxJobs": "4"
+    },
+    "wifiDisabledDesktopNet": {
+      "blockedMac": "02:AA:BB:CC:DD:EE"
+    }
+  }
+}

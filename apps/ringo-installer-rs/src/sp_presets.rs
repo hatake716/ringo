@@ -1,8 +1,61 @@
-//! Deterministic JSON serialization for `/etc/nixos/ringo-install.json` and
-//! the initial clean `/etc/nixos/sp-mode-overrides.json` (standard base profile;
-//! post-boot SP Mode extensions are customized via AI agent prompts in System Settings).
+//! Deterministic serialization for `/etc/nixos/ringo-install.json`,
+//! `/etc/nixos/sp-mode-overrides.json`, `/etc/nixos/flake.nix`,
+//! `/etc/nixos/local.nix`, and `/etc/nixos/flatpak-apps.json`.
 
 use crate::model::{BootMode, InstallAnswers};
+
+/// Generates the thin host `/etc/nixos/flake.nix` backed by `inputs.ringo`.
+pub fn render_host_flake_nix(channel: &str) -> String {
+    let ch = channel.trim();
+    let effective_channel = if ch.is_empty() { "stable" } else { ch };
+    format!(
+        r#"{{
+  description = "Ringo OS Host Configuration";
+
+  inputs.ringo.url = "github:hatake716/ringo/{effective_channel}";
+
+  outputs = {{ ringo, ... }}:
+    ringo.lib.mkHost {{
+      hostDir = ./.;
+    }};
+}}
+"#
+    )
+}
+
+/// Generates the initial empty `/etc/nixos/local.nix` host customization module.
+pub fn render_initial_local_nix() -> String {
+    r#"# Host-specific declarative NixOS overrides and extra packages.
+# This file is preserved across Ringo OS updates (`nix flake update ringo`).
+#
+# ホスト固有の追加パッケージや宣言的設定はここに記述してください。
+# OS アップデート時もこのファイルの内容は安全に保持されます。
+{ config, lib, pkgs, ... }:
+
+{
+  # Example:
+  # environment.systemPackages = with pkgs; [
+  #   htop
+  # ];
+}
+"#
+    .to_string()
+}
+
+/// Generates the initial empty declarative Flatpak manifest `/etc/nixos/flatpak-apps.json`.
+pub fn render_initial_flatpak_apps_json() -> String {
+    r#"{
+  "excludedSystemApps": [],
+  "excludedUserApps": [],
+  "schemaVersion": 1,
+  "systemApps": [],
+  "systemRemotes": [],
+  "userApps": [],
+  "userRemotes": []
+}
+"#
+    .to_string()
+}
 
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -405,5 +458,23 @@ mod tests {
         assert!(none.contains("\"nixKeepOutputs\": true"));
         assert!(none.contains("\"nixMaxJobs\": \"4\""));
         assert!(none.contains("\"nixCores\": 4"));
+    }
+
+    #[test]
+    fn host_flake_local_and_flatpak_templates_are_valid() {
+        let flake = render_host_flake_nix("stable");
+        assert!(flake.contains("inputs.ringo.url = \"github:hatake716/ringo/stable\";"));
+        assert!(flake.contains("ringo.lib.mkHost"));
+        assert!(flake.contains("hostDir = ./.;"));
+
+        let flake_default = render_host_flake_nix("");
+        assert!(flake_default.contains("github:hatake716/ringo/stable"));
+
+        let local = render_initial_local_nix();
+        assert!(local.contains("{ config, lib, pkgs, ... }:"));
+
+        let flatpak = render_initial_flatpak_apps_json();
+        assert!(flatpak.contains("\"schemaVersion\": 1"));
+        assert!(flatpak.contains("\"userApps\": []"));
     }
 }

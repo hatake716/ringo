@@ -11,7 +11,10 @@ use crate::model::{
     InstallTargetMode, KeyboardLayout, MIB, MIN_ROOT_BYTES, NEW_ESP_BYTES, PartitionInfo,
     PartitionTable, PartitionTarget,
 };
-use crate::sp_presets::{render_install_json, render_standard_sp_overrides_json};
+use crate::sp_presets::{
+    render_host_flake_nix, render_initial_flatpak_apps_json, render_initial_local_nix,
+    render_install_json, render_standard_sp_overrides_json,
+};
 
 const GPT_ESP_GUID: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
 const GPT_BIOS_GRUB_GUID: &str = "21686148-6449-6e6f-744e-656564454649";
@@ -1481,13 +1484,7 @@ fn create_partition_in_range(
     Ok((new_num, dev_path))
 }
 
-/// Renders initial `.ringo-upstream.json` so installed Ringo machines track
-/// `https://github.com/hatake716/ringo` (`main`) for custom package updates.
-pub fn render_upstream_json() -> String {
-    "{\n  \"schemaVersion\": 1,\n  \"repo\": \"https://github.com/hatake716/ringo\",\n  \"branch\": \"main\",\n  \"rev\": null\n}\n".to_string()
-}
-
-/// Executes installation (or stages generated JSON configs in `/tmp/ringo-installer-dry-run` on dry run).
+/// Executes installation (or stages generated thin host configs in `/tmp/ringo-installer-dry-run` on dry run).
 pub fn execute_install(
     answers: &InstallAnswers,
     flake_src: &Path,
@@ -1500,21 +1497,28 @@ pub fn execute_install(
         .as_ref()
         .ok_or_else(|| "No target disk selected".to_string())?;
 
+    let host_flake_nix = render_host_flake_nix("stable");
+    let local_nix = render_initial_local_nix();
+    let flatpak_json = render_initial_flatpak_apps_json();
     let install_json = render_install_json(answers);
     let sp_json = render_standard_sp_overrides_json();
-    let upstream_json = render_upstream_json();
 
     if dry_run {
         let stage = PathBuf::from("/tmp/ringo-installer-dry-run");
         fs::create_dir_all(&stage).map_err(|e| format!("create dry-run dir: {e}"))?;
-        on_progress(1, total_steps, "Dry-run: writing ringo-install.json");
+        let _ = fs::remove_file(stage.join(".ringo-upstream.json"));
+        on_progress(1, total_steps, "Dry-run: writing flake.nix / local.nix / flatpak-apps.json");
+        fs::write(stage.join("flake.nix"), &host_flake_nix)
+            .map_err(|e| format!("write flake.nix: {e}"))?;
+        fs::write(stage.join("local.nix"), &local_nix)
+            .map_err(|e| format!("write local.nix: {e}"))?;
+        fs::write(stage.join("flatpak-apps.json"), &flatpak_json)
+            .map_err(|e| format!("write flatpak-apps.json: {e}"))?;
         fs::write(stage.join("ringo-install.json"), &install_json)
             .map_err(|e| format!("write ringo-install.json: {e}"))?;
         on_progress(2, total_steps, "Dry-run: writing sp-mode-overrides.json");
         fs::write(stage.join("sp-mode-overrides.json"), &sp_json)
             .map_err(|e| format!("write sp-mode-overrides.json: {e}"))?;
-        fs::write(stage.join(".ringo-upstream.json"), &upstream_json)
-            .map_err(|e| format!("write .ringo-upstream.json: {e}"))?;
         on_progress(7, total_steps, "Dry-run complete (no disks modified)");
         return Ok(stage);
     }
@@ -1703,20 +1707,16 @@ pub fn execute_install(
         run_cmd("mount", &["-t", "vfat", "-o", "umask=0077", efi, &target_efi_dir])?;
     }
 
-    // Step 3: Copy Ringo flake source into /mnt/etc/nixos (preserve +x bits so Nix NAR hashes match ISO store!)
-    on_progress(3, total_steps, "Copying Ringo OS configuration to /mnt/etc/nixos ...");
+    // Step 3: Write thin host flake & initial host config files into /mnt/etc/nixos
+    on_progress(3, total_steps, "Writing thin Ringo host configuration to /mnt/etc/nixos ...");
     let target_nixos = Path::new("/mnt/etc/nixos");
     fs::create_dir_all(target_nixos).map_err(|e| format!("mkdir /mnt/etc/nixos: {e}"))?;
-    run_cmd(
-        "cp",
-        &[
-            "-a",
-            "--no-preserve=ownership",
-            &format!("{}/.", flake_src.display()),
-            "/mnt/etc/nixos",
-        ],
-    )?;
-    run_cmd("chmod", &["-R", "u+w", "/mnt/etc/nixos"])?;
+    fs::write(target_nixos.join("flake.nix"), &host_flake_nix)
+        .map_err(|e| format!("write flake.nix: {e}"))?;
+    fs::write(target_nixos.join("local.nix"), &local_nix)
+        .map_err(|e| format!("write local.nix: {e}"))?;
+    fs::write(target_nixos.join("flatpak-apps.json"), &flatpak_json)
+        .map_err(|e| format!("write flatpak-apps.json: {e}"))?;
 
     // Step 4: Generate hardware-configuration.nix and write installer configs
     on_progress(
@@ -1740,10 +1740,8 @@ pub fn execute_install(
         .map_err(|e| format!("write ringo-install.json: {e}"))?;
     fs::write(target_nixos.join("sp-mode-overrides.json"), &sp_json)
         .map_err(|e| format!("write sp-mode-overrides.json: {e}"))?;
-    fs::write(target_nixos.join(".ringo-upstream.json"), &upstream_json)
-        .map_err(|e| format!("write .ringo-upstream.json: {e}"))?;
 
-    // Step 5: Build target system offline using ISO's pre-seeded flake inputs & store, then nixos-install --system
+    // Step 5: Lock thin host flake offline against ISO pre-seeded inputs, build, install & seed GC roots
     // Always installs `#ringo` (unified AI-ready base closure with clean `/etc/nixos/sp-mode-overrides.json`).
     let config_name = select_install_config_name();
     let offline_mode = true;
@@ -1754,9 +1752,23 @@ pub fn execute_install(
         &format!("Building & installing Ringo OS (#{config_name}) — this may take several minutes ..."),
     );
 
-    let override_args = fs::read_to_string("/etc/ringo-installer/flake-inputs.env")
-        .map(|env_text| parse_flake_input_overrides(&env_text, |p| p.exists()))
-        .unwrap_or_default();
+    let seed_inputs = fs::read_to_string("/etc/ringo-installer/flake-inputs.env")
+        .map(|env_text| parse_flake_input_overrides(&env_text, flake_src, |p| p.exists()))
+        .unwrap_or_else(|_| parse_flake_input_overrides("", flake_src, |p| p.exists()));
+
+    let mut lock_cmd = Command::new("nix");
+    lock_cmd
+        .current_dir(target_nixos)
+        .args(["flake", "lock", "--offline"]);
+    for arg in &seed_inputs.override_args {
+        lock_cmd.arg(arg);
+    }
+    let lock_status = lock_cmd
+        .status()
+        .map_err(|e| format!("Failed to start nix flake lock: {e}"))?;
+    if !lock_status.success() {
+        return Err(format!("nix flake lock failed with status {lock_status}"));
+    }
 
     let mut build_cmd = Command::new("nix");
     build_cmd.args([
@@ -1767,9 +1779,6 @@ pub fn execute_install(
     ]);
     if offline_mode {
         build_cmd.arg("--offline");
-    }
-    for arg in &override_args {
-        build_cmd.arg(arg);
     }
     build_cmd.arg(&target_attr);
     build_cmd.stdout(Stdio::piped());
@@ -1822,6 +1831,42 @@ pub fn execute_install(
         return Err(format!("nixos-install failed with status {status}"));
     }
 
+    // Persist ISO flake inputs into target store and register GC roots so offline local rebuilds
+    // succeed before the user performs their first online update.
+    if !seed_inputs.seed_entries.is_empty() {
+        let mut copy_cmd = Command::new("nix");
+        copy_cmd.args([
+            "copy",
+            "--offline",
+            "--no-check-sigs",
+            "--to",
+            "local?root=/mnt",
+        ]);
+        for (_, store_path) in &seed_inputs.seed_entries {
+            copy_cmd.arg(store_path);
+        }
+        let copy_status = copy_cmd
+            .status()
+            .map_err(|e| format!("Failed to copy ISO seed inputs to /mnt: {e}"))?;
+        if !copy_status.success() {
+            return Err(format!("nix copy ISO seed inputs failed with status {copy_status}"));
+        }
+
+        let gc_seed_dir = Path::new("/mnt/nix/var/nix/gcroots/ringo-iso-seed");
+        fs::create_dir_all(gc_seed_dir)
+            .map_err(|e| format!("mkdir {}: {e}", gc_seed_dir.display()))?;
+        for (link_name, store_path) in &seed_inputs.seed_entries {
+            let link_path = gc_seed_dir.join(link_name);
+            let _ = fs::remove_file(&link_path);
+            std::os::unix::fs::symlink(store_path, &link_path).map_err(|e| {
+                format!(
+                    "symlink {} -> {store_path}: {e}",
+                    link_path.display()
+                )
+            })?;
+        }
+    }
+
     // Step 6: Set user and administrator passwords securely into target /etc/shadow
     on_progress(6, total_steps, "Setting account passwords & network profiles ...");
     copy_live_nm_connections();
@@ -1845,11 +1890,21 @@ pub fn execute_install(
     Ok(PathBuf::from("/mnt/etc/nixos"))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FlakeSeedInputs {
+    override_args: Vec<String>,
+    seed_entries: Vec<(&'static str, String)>,
+}
+
 fn parse_flake_input_overrides(
     env_text: &str,
+    fallback_flake_src: &Path,
     path_exists: impl Fn(&Path) -> bool,
-) -> Vec<String> {
+) -> FlakeSeedInputs {
     let mut override_args = Vec::new();
+    let mut seed_entries = Vec::new();
+    let mut saw_ringo_src = false;
+
     for line in env_text.lines() {
         let Some((k, v)) = line.split_once('=') else {
             continue;
@@ -1858,21 +1913,43 @@ fn parse_flake_input_overrides(
         if path.is_empty() || !path_exists(Path::new(path)) {
             continue;
         }
-        let input_name = match k.trim() {
-            "NIXPKGS_PATH" => Some("nixpkgs"),
-            "NIXPKGS_KERNEL_PATH" => Some("nixpkgs-kernel"),
-            "CRANE_PATH" => Some("crane"),
-            "HOME_MANAGER_PATH" => Some("home-manager"),
-            "NIX_FLATPAK_PATH" => Some("nix-flatpak"),
+        let mapping = match k.trim() {
+            "RINGO_SRC_PATH" => {
+                saw_ringo_src = true;
+                Some(("ringo", "ringo"))
+            }
+            "NIXPKGS_PATH" => Some(("nixpkgs", "ringo/nixpkgs")),
+            "NIXPKGS_KERNEL_PATH" => Some(("nixpkgs-kernel", "ringo/nixpkgs-kernel")),
+            "CRANE_PATH" => Some(("crane", "ringo/crane")),
+            "HOME_MANAGER_PATH" => Some(("home-manager", "ringo/home-manager")),
+            "NIX_FLATPAK_PATH" => Some(("nix-flatpak", "ringo/nix-flatpak")),
             _ => None,
         };
-        if let Some(name) = input_name {
+        if let Some((seed_name, input_name)) = mapping {
             override_args.push("--override-input".to_string());
-            override_args.push(name.to_string());
+            override_args.push(input_name.to_string());
             override_args.push(format!("path:{path}"));
+            seed_entries.push((seed_name, path.to_string()));
         }
     }
-    override_args
+
+    if !saw_ringo_src && path_exists(fallback_flake_src) {
+        let fallback_str = fallback_flake_src.to_string_lossy().into_owned();
+        override_args.splice(
+            0..0,
+            [
+                "--override-input".to_string(),
+                "ringo".to_string(),
+                format!("path:{fallback_str}"),
+            ],
+        );
+        seed_entries.insert(0, ("ringo", fallback_str));
+    }
+
+    FlakeSeedInputs {
+        override_args,
+        seed_entries,
+    }
 }
 
 #[cfg(test)]
@@ -1919,9 +1996,9 @@ NAME="vda" SIZE="68719476736" MODEL="QEMU HARDDISK" TRAN="virtio" TYPE="disk" RM
     #[test]
     fn install_config_target_uses_unified_ringo_base() {
         assert_eq!(select_install_config_name(), "ringo");
-        let up = render_upstream_json();
-        assert!(up.contains("https://github.com/hatake716/ringo"));
-        assert!(up.contains("\"branch\": \"main\""));
+        let flake = render_host_flake_nix("stable");
+        assert!(flake.contains("github:hatake716/ringo/stable"));
+        assert!(flake.contains("ringo.lib.mkHost"));
     }
 
     #[test]
@@ -2085,8 +2162,9 @@ NAME="nvme0n1p5" PATH="/dev/nvme0n1p5" SIZE="1073741824" TYPE="part" FSTYPE="ntf
     }
 
     #[test]
-    fn flake_input_overrides_include_kernel_and_crane() {
+    fn flake_input_overrides_include_ringo_src_kernel_and_crane() {
         let env_text = "\
+RINGO_SRC_PATH=/nix/store/000-ringo-src
 NIXPKGS_PATH=/nix/store/aaa-nixpkgs
 NIXPKGS_KERNEL_PATH=/nix/store/bbb-nixpkgs-kernel
 CRANE_PATH=/nix/store/ccc-crane
@@ -2096,26 +2174,59 @@ MISSING_INPUT=/nix/store/fff-missing
 EMPTY_INPUT=
 UNKNOWN_KEY=/nix/store/ggg-unknown
 ";
-        let args = parse_flake_input_overrides(env_text, |p| !p.ends_with("fff-missing"));
+        let parsed = parse_flake_input_overrides(
+            env_text,
+            Path::new("/etc/ringo-installer/flake-src"),
+            |p| !p.ends_with("fff-missing"),
+        );
         assert_eq!(
-            args,
+            parsed.override_args,
             vec![
                 "--override-input",
-                "nixpkgs",
+                "ringo",
+                "path:/nix/store/000-ringo-src",
+                "--override-input",
+                "ringo/nixpkgs",
                 "path:/nix/store/aaa-nixpkgs",
                 "--override-input",
-                "nixpkgs-kernel",
+                "ringo/nixpkgs-kernel",
                 "path:/nix/store/bbb-nixpkgs-kernel",
                 "--override-input",
-                "crane",
+                "ringo/crane",
                 "path:/nix/store/ccc-crane",
                 "--override-input",
-                "home-manager",
+                "ringo/home-manager",
                 "path:/nix/store/ddd-home-manager",
                 "--override-input",
-                "nix-flatpak",
+                "ringo/nix-flatpak",
                 "path:/nix/store/eee-nix-flatpak",
             ]
         );
+        assert_eq!(
+            parsed.seed_entries,
+            vec![
+                ("ringo", "/nix/store/000-ringo-src".to_string()),
+                ("nixpkgs", "/nix/store/aaa-nixpkgs".to_string()),
+                ("nixpkgs-kernel", "/nix/store/bbb-nixpkgs-kernel".to_string()),
+                ("crane", "/nix/store/ccc-crane".to_string()),
+                ("home-manager", "/nix/store/ddd-home-manager".to_string()),
+                ("nix-flatpak", "/nix/store/eee-nix-flatpak".to_string()),
+            ]
+        );
+
+        let fallback = parse_flake_input_overrides(
+            "NIXPKGS_PATH=/nix/store/aaa-nixpkgs\n",
+            Path::new("/etc/ringo-installer/flake-src"),
+            |_| true,
+        );
+        assert_eq!(fallback.override_args[0..3], [
+            "--override-input",
+            "ringo",
+            "path:/etc/ringo-installer/flake-src",
+        ]);
+        assert_eq!(fallback.seed_entries[0], (
+            "ringo",
+            "/etc/ringo-installer/flake-src".to_string()
+        ));
     }
 }
