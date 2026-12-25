@@ -135,6 +135,7 @@ fn run_self_check() -> Result<(), String> {
     if gtk::init().is_ok() {
         validate_css(STYLE_CSS).map_err(|e| format!("CSS error: {}", e.join("; ")))?;
         crate::surface::self_check_metrics(&cfg)?;
+        crate::split::self_check_splits()?;
     }
     let mut term = ringo_vt::Terminal::new(10, 40, 100);
     term.feed("ringo-terminal 日本語 OK\r\n".as_bytes());

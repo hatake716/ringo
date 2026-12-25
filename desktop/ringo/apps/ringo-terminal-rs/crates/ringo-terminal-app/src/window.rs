@@ -95,18 +95,27 @@ impl TerminalWindow {
 
         let new_tab_btn = gtk::Button::from_icon_name("tab-new-symbolic");
         new_tab_btn.set_tooltip_text(Some("新しいタブ (Ctrl+Shift+T)"));
+        new_tab_btn.set_can_focus(false);
         header.pack_start(&new_tab_btn);
 
         let split_right_btn = gtk::Button::from_icon_name("view-dual-symbolic");
         split_right_btn.set_tooltip_text(Some("左右に分割 (Ctrl+Shift+O)"));
+        split_right_btn.set_can_focus(false);
         header.pack_end(&split_right_btn);
+
+        let split_down_btn = gtk::Button::from_icon_name("view-continuous-symbolic");
+        split_down_btn.set_tooltip_text(Some("上下に分割 (Ctrl+Shift+E)"));
+        split_down_btn.set_can_focus(false);
+        header.pack_end(&split_down_btn);
 
         let search_btn = gtk::Button::from_icon_name("system-search-symbolic");
         search_btn.set_tooltip_text(Some("検索 (Ctrl+Shift+F)"));
+        search_btn.set_can_focus(false);
         header.pack_end(&search_btn);
 
         let palette_btn = gtk::Button::from_icon_name("open-menu-symbolic");
         palette_btn.set_tooltip_text(Some("コマンドパレット (Ctrl+Shift+P)"));
+        palette_btn.set_can_focus(false);
         header.pack_end(&palette_btn);
 
         let tab_view = adw::TabView::new();
@@ -337,6 +346,12 @@ impl TerminalWindow {
             let w = Rc::downgrade(&win);
             split_right_btn.connect_clicked(move |_| {
                 if let Some(w) = w.upgrade() { w.perform_action(&Action::NewSplit(SplitDir::Right)); }
+            });
+        }
+        {
+            let w = Rc::downgrade(&win);
+            split_down_btn.connect_clicked(move |_| {
+                if let Some(w) = w.upgrade() { w.perform_action(&Action::NewSplit(SplitDir::Down)); }
             });
         }
         {
@@ -687,17 +702,17 @@ impl TerminalWindow {
                     break;
                 }
                 Some(true) => {
-                    while let Some(child) = tab.container.first_child() {
-                        tab.container.remove(&child);
-                    }
-                    tab.container.append(&tab.root_split.borrow().widget());
+                    tab.root_split.borrow().set_zoom(None);
+                    tab.zoomed.set(false);
+                    crate::split::sync_container(&tab.container, &tab.root_split.borrow().widget());
                     let mut rem = Vec::new();
                     tab.root_split.borrow().collect_sessions(&mut rem);
                     if let Some(first) = rem.first() {
                         *tab.active_session.borrow_mut() = Rc::clone(first);
                         first.widget.grab_focus();
                     }
-                    tab.zoomed.set(false);
+                    self.refresh_title();
+                    self.sync_sidebar_cwd(false);
                     return;
                 }
                 None => {}
@@ -958,18 +973,20 @@ impl TerminalWindow {
             Action::ToggleTabOverview => self.tab_overview.set_open(!self.tab_overview.is_open()),
             Action::NewSplit(dir) => {
                 let Some(tab) = self.active_tab() else { return };
+                if tab.zoomed.get() {
+                    tab.root_split.borrow().set_zoom(None);
+                    tab.zoomed.set(false);
+                }
                 let target = Rc::clone(&tab.active_session.borrow());
                 let cwd = self.active_cwd();
                 let tab_slot = Rc::new(RefCell::new(Some(Rc::clone(&tab))));
                 let new_s = self.make_session(&tab_slot, cwd, None);
                 if tab.root_split.borrow_mut().split_leaf(&target, *dir, Rc::clone(&new_s)) {
-                    while let Some(c) = tab.container.first_child() {
-                        tab.container.remove(&c);
-                    }
-                    tab.container.append(&tab.root_split.borrow().widget());
+                    crate::split::sync_container(&tab.container, &tab.root_split.borrow().widget());
                     *tab.active_session.borrow_mut() = Rc::clone(&new_s);
-                    tab.zoomed.set(false);
                     new_s.widget.grab_focus();
+                    self.refresh_title();
+                    self.sync_sidebar_cwd(false);
                 }
             }
             Action::GotoSplit(focus) => {
@@ -993,14 +1010,15 @@ impl TerminalWindow {
             }
             Action::ToggleSplitZoom => {
                 let Some(tab) = self.active_tab() else { return };
-                while let Some(c) = tab.container.first_child() {
-                    tab.container.remove(&c);
+                if !tab.root_split.borrow().is_split() {
+                    return;
                 }
                 if tab.zoomed.get() {
-                    tab.container.append(&tab.root_split.borrow().widget());
+                    tab.root_split.borrow().set_zoom(None);
                     tab.zoomed.set(false);
                 } else {
-                    tab.container.append(&tab.active_session.borrow().widget);
+                    let active = Rc::clone(&tab.active_session.borrow());
+                    tab.root_split.borrow().set_zoom(Some(&active));
                     tab.zoomed.set(true);
                 }
                 tab.active_session.borrow().widget.grab_focus();

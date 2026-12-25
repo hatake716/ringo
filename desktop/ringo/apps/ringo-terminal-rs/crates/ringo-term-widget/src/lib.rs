@@ -398,6 +398,14 @@ mod imp {
     }
 
     impl WidgetImpl for RingoTerminalWidgetPriv {
+        fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            match orientation {
+                gtk::Orientation::Horizontal => (48, 320, -1, -1),
+                gtk::Orientation::Vertical => (36, 200, -1, -1),
+                _ => (48, 320, -1, -1),
+            }
+        }
+
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             self.parent_size_allocate(width, height, baseline);
             let Some(st_rc) = self.state.borrow().clone() else {
@@ -1645,6 +1653,43 @@ impl TerminalSession {
                 widget2.queue_draw();
             });
             self.widget.add_controller(fc);
+        }
+
+        // Capture-phase keybinding controller so IM context (e.g. Fcitx5 / GTK emoji Ctrl+Shift+E)
+        // cannot steal configured shortcuts when there is no active IME preedit.
+        {
+            let bind_ctrl = gtk::EventControllerKey::new();
+            bind_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let st_rc = Rc::clone(&self.state);
+            let widget = self.widget.clone();
+            let act_cb = Rc::clone(&on_action);
+            bind_ctrl.connect_key_pressed(move |_, keyval, _keycode, mods| {
+                let (has_preedit, hide_mouse, matched_action) = {
+                    let st = st_rc.borrow();
+                    if !st.preedit_text.is_empty() {
+                        (true, false, None)
+                    } else {
+                        let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+                        let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+                        let alt = mods.contains(gdk::ModifierType::ALT_MASK);
+                        let super_key = mods.contains(gdk::ModifierType::SUPER_MASK);
+                        let act = match_binding(&st.config, keyval, ctrl, shift, alt, super_key);
+                        (false, st.config.mouse_hide_while_typing, act)
+                    }
+                };
+                if has_preedit {
+                    return glib::Propagation::Proceed;
+                }
+                if let Some(action) = matched_action {
+                    if hide_mouse {
+                        widget.set_cursor_from_name(Some("none"));
+                    }
+                    act_cb(&action);
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            self.widget.add_controller(bind_ctrl);
         }
 
         // Keyboard controller
