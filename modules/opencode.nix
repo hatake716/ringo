@@ -8,7 +8,10 @@
 
 let
   sp = config.ringo.spMode;
-  displayNode = "/dev/dri/by-path/pci-${sp.settings.amdDualGpu.displayGpuPci}-render";
+  displayGpuPci = sp.settings.amdDualGpu.displayGpuPci;
+  pinDisplayGpu = sp.features.amdDualGpu && sp.settings.amdDualGpu.dualGpuEnable && displayGpuPci != "";
+  displayNode = "/dev/dri/by-path/pci-${displayGpuPci}-render";
+  displayDriPrime = "pci-${builtins.replaceStrings [ ":" "." ] [ "_" "_" ] displayGpuPci}";
   # sudo 実行時にパスワードと承認を求める GUI ポップアップ（zenity --password）。
   # OpenCode のラッパー由来で混入する LD_LIBRARY_PATH や GTK 変数を外してから起動する。
   opencodeAskpass = pkgs.runCommand "opencode-askpass" {
@@ -43,39 +46,65 @@ let
     '';
     meta = pkgs.opencode.meta;
   };
-  # Windows に渡す ASRock の render node を Electron 親プロセスが開くと、
-  # 同梱 CLI の serve デーモンにも FD が残る。起動時に ASUS を PCI アドレスで選ぶ。
-  # また OpenCode Desktop は初回起動時に同梱の resources/opencode-cli（Nix の makeCWrapper）を
-  # ~/.config/ai.opencode.desktop/cli/<version>-<arch>/opencode-cli にコピーし、以降は存在確認のみで
-  # 再利用する。同版のまま nixpkgs 更新と GC が走ると旧ストアパス参照が切れて exit 255 で起動不能に
-  # なるため、現行の同梱 CLI と一致しないステージング済みバイナリを起動前に掃除して再配置させる。
+  # デュアル GPU 環境で Windows へ渡す ASRock 側の render node に FD が残らないよう、
+  # 起動時に表示用 GPU (displayGpuPci) へ固定する。
+  # - ネイティブ Rust/Rune 版 (2.6.7+, share/opencode/opencode-cli): Mesa Vulkan/EGL 向けに
+  #   DRI_PRIME と MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1 を設定する。
+  # - 旧 Electron 版 (opt/opencode-desktop/resources/opencode-cli): --render-node-override を付与する。
+  # また旧世代のステージング済み opencode-cli が GC 後に壊れたストア参照を残さないよう、
+  # 現行の同梱 CLI と一致しないバイナリを起動前に掃除する。
   opencodeDesktop = pkgs.symlinkJoin {
     name = "opencode-desktop-strata-${pkgs.opencode-desktop.version}";
     paths = [ pkgs.opencode-desktop ];
     nativeBuildInputs = [ pkgs.makeWrapper ];
     postBuild = ''
-      bundled_cli="${pkgs.opencode-desktop}/opt/opencode-desktop/resources/opencode-cli"
-      test -x "$bundled_cli"
       rm "$out/bin/opencode-desktop"
-      makeWrapper ${pkgs.opencode-desktop}/bin/opencode-desktop "$out/bin/opencode-desktop" \
-        --run '
-          bundled_cli="${pkgs.opencode-desktop}/opt/opencode-desktop/resources/opencode-cli"
-          cli_root="''${XDG_CONFIG_HOME:-$HOME/.config}/ai.opencode.desktop/cli"
-          if [ -d "$cli_root" ]; then
-            for staged in "$cli_root"/*/opencode-cli; do
-              if [ -e "$staged" ] || [ -L "$staged" ]; then
-                if ! ${pkgs.diffutils}/bin/cmp -s "$staged" "$bundled_cli"; then
-                  ${pkgs.coreutils}/bin/rm -f "$staged"
-                fi
+      if [ -x "${pkgs.opencode-desktop}/share/opencode/opencode-cli" ]; then
+        makeWrapper ${pkgs.opencode-desktop}/bin/opencode-desktop "$out/bin/opencode-desktop" \
+          --run '
+            bundled_cli="${pkgs.opencode-desktop}/share/opencode/opencode-cli"
+            for cli_root in "''${XDG_CONFIG_HOME:-$HOME/.config}/ai.opencode.desktop/cli" "''${XDG_DATA_HOME:-$HOME/.local/share}/ai.opencode.desktop/cli"; do
+              if [ -d "$cli_root" ]; then
+                for staged in "$cli_root"/*/opencode-cli; do
+                  if [ -e "$staged" ] || [ -L "$staged" ]; then
+                    if ! ${pkgs.diffutils}/bin/cmp -s "$staged" "$bundled_cli"; then
+                      ${pkgs.coreutils}/bin/rm -f "$staged"
+                    fi
+                  fi
+                done
               fi
             done
-          fi
-        ' \
-        --run '
-          if [ -c "${displayNode}" ]; then
-            set -- "--render-node-override=${displayNode}" "$@"
-          fi
-        '
+          '${lib.optionalString pinDisplayGpu '' \
+          --run '
+            if [ -c "${displayNode}" ]; then
+              export DRI_PRIME="${displayDriPrime}"
+              export MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1
+            fi
+          ' ''}
+      elif [ -x "${pkgs.opencode-desktop}/opt/opencode-desktop/resources/opencode-cli" ]; then
+        makeWrapper ${pkgs.opencode-desktop}/bin/opencode-desktop "$out/bin/opencode-desktop" \
+          --run '
+            bundled_cli="${pkgs.opencode-desktop}/opt/opencode-desktop/resources/opencode-cli"
+            cli_root="''${XDG_CONFIG_HOME:-$HOME/.config}/ai.opencode.desktop/cli"
+            if [ -d "$cli_root" ]; then
+              for staged in "$cli_root"/*/opencode-cli; do
+                if [ -e "$staged" ] || [ -L "$staged" ]; then
+                  if ! ${pkgs.diffutils}/bin/cmp -s "$staged" "$bundled_cli"; then
+                    ${pkgs.coreutils}/bin/rm -f "$staged"
+                  fi
+                fi
+              done
+            fi
+          '${lib.optionalString pinDisplayGpu '' \
+          --run '
+            if [ -c "${displayNode}" ]; then
+              set -- "--render-node-override=${displayNode}" "$@"
+            fi
+          ' ''}
+      else
+        echo "opencode-desktop bundled CLI not found in ${pkgs.opencode-desktop}" >&2
+        exit 1
+      fi
     '';
     meta = pkgs.opencode-desktop.meta;
   };

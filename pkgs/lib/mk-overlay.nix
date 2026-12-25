@@ -1,9 +1,86 @@
 { crane ? null, kernelPkgs ? null }:
 final: prev:
+let
+  # nixpkgs (cdaea047fcab) で clangStdenv が Clang 23 へ上がったことにより、
+  # hardware.enableAllFirmware -> facetimehd-calibration -> unrar-wrapper -> unar
+  # 経由で参照される gnustep-base 1.29.0 のビルドが 2 箇所で失敗する:
+  #   1. configure の config.constant-string-class.m が -Wincompatible-pointer-types で失敗
+  #   2. Headers/Foundation/NSBackgroundActivityScheduler.h が ivar に BLOCK_SCOPE (__block) を付与
+  # 上流 nixpkgs が gnustep-base を更新・修正したら自動無効化されるよう版でガードする。
+  # 注意: オーバーレイのトップレベル属性名に `// optionalAttrs` を使うと
+  # fixpoint 解決前に `prev.clangStdenv` が評価され無限再帰するため、値側で遅延評価する。
+  needsGnustepBaseClangFix =
+    prev ? gnustep-base
+    && prev ? clangStdenv
+    && prev.lib.versionAtLeast (prev.clangStdenv.cc.version or "0") "22"
+    && prev.lib.versionOlder (prev.gnustep-base.version or "999") "1.30.0";
+in
 {
   localPackages = import ../default.nix {
     pkgs = final;
     upstreamPkgs = prev;
     inherit crane kernelPkgs;
   };
+
+  gnustep-base =
+    if needsGnustepBaseClangFix then
+      prev.gnustep-base.overrideAttrs (old: {
+        postPatch = (old.postPatch or "") + ''
+          if grep -q 'BLOCK_SCOPE GSScheduledBlock _block;' Headers/Foundation/NSBackgroundActivityScheduler.h; then
+            substituteInPlace Headers/Foundation/NSBackgroundActivityScheduler.h \
+              --replace-fail "BLOCK_SCOPE GSScheduledBlock _block;" "GSScheduledBlock _block;"
+          fi
+        '';
+        env = (old.env or { }) // {
+          NIX_CFLAGS_COMPILE = prev.lib.concatStringsSep " " (
+            prev.lib.filter (s: s != "") [
+              (old.env.NIX_CFLAGS_COMPILE or "")
+              "-Wno-error=incompatible-pointer-types"
+            ]
+          );
+        };
+      })
+    else
+      prev.gnustep-base;
+
+  # nixpkgs (cdaea047fcab) で python3Packages.flit-core が 4.2.0 へ上がった一方、
+  # hardware.logitech.wireless -> solaar -> hid-parser 0.1.0 は pyproject.toml で
+  # flit_core <4 を要求するためビルドが失敗する。flit-core_3 へ差し替えて版でガードする。
+  pythonPackagesExtensions = (prev.pythonPackagesExtensions or [ ]) ++ [
+    (pyFinal: pyPrev: {
+      hid-parser =
+        let
+          needsFlitCore3 =
+            pyPrev ? hid-parser
+            && pyPrev ? flit-core
+            && pyPrev ? flit-core_3
+            && prev.lib.versionAtLeast (pyPrev.flit-core.version or "0") "4"
+            && prev.lib.versionOlder (pyPrev.hid-parser.version or "999") "0.2.0";
+        in
+        if needsFlitCore3 then
+          pyPrev.hid-parser.override { flit-core = pyFinal.flit-core_3; }
+        else
+          pyPrev.hid-parser;
+    })
+  ];
+
+  # nixpkgs (cdaea047fcab) の python314.doc は sphinxHook (sphinxRoot = "Doc") を
+  # ソースルートから実行するため、Doc/conf.py の相対パス tools/static/search_scorer.js が
+  # 解決できず Sphinx 9.2.0 で失敗する。python314 本体の drvPath は変えずに passthru.doc
+  # のみを補正して再ビルドを回避する。
+  python314 =
+    if prev ? python314 && prev.python314 ? doc then
+      prev.python314 // {
+        doc = prev.python314.doc.overrideAttrs (old: {
+          postPatch = (old.postPatch or "") + ''
+            if grep -q 'html_search_scorer = "tools/static/search_scorer.js"' Doc/conf.py; then
+              substituteInPlace Doc/conf.py \
+                --replace-fail 'html_search_scorer = "tools/static/search_scorer.js"' \
+                               'html_search_scorer = "Doc/tools/static/search_scorer.js"'
+            fi
+          '';
+        });
+      }
+    else
+      prev.python314;
 }
