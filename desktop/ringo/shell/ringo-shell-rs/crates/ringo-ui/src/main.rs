@@ -605,21 +605,36 @@ fn main() {
                         notch.header_first_child_is_overview_for_test(),
                         "All-Workspaces overview action must be the leftmost item in the expanded Notch header"
                     );
+                    assert!(
+                        notch.header_apps_precedes_tabs_for_test(),
+                        "Spotlight Apps action must sit immediately to the left of the Notch tabs (Media)"
+                    );
                     let (_emin, enat) = notch.window.preferred_size();
                     assert!(
-                        enat.width() >= 720 && enat.height() > 100,
-                        "Expanded Notch must expand to dashboard (>= 720x100), got {}x{}",
+                        enat.width() >= 760 && enat.height() > 100,
+                        "Expanded Notch must expand to dashboard (>= 760x100), got {}x{}",
                         enat.width(),
                         enat.height()
                     );
                     notch.switch_to_tab_for_test("system");
                     let (_smin, enat_sys) = notch.window.preferred_size();
                     assert!(
-                        enat_sys.width() >= 720 && enat_sys.height() >= 180,
-                        "Graphical Notch Control tab must measure >= 720x180, got {}x{}",
+                        enat_sys.width() >= 760 && enat_sys.height() >= 180,
+                        "Graphical Notch Control tab must measure >= 760x180, got {}x{}",
                         enat_sys.width(),
                         enat_sys.height()
                     );
+                    notch.click_apps_button_for_test();
+                    assert!(
+                        !notch.is_expanded_for_test(),
+                        "Clicking Spotlight Apps action must collapse the expanded Notch"
+                    );
+                    assert_eq!(
+                        notch_rx.try_recv(),
+                        Ok(ringo_ipc::CompositorCommand::ToggleAppGrid),
+                        "Clicking Spotlight Apps action must emit ToggleAppGrid (nix-spotlight --all-apps)"
+                    );
+                    notch.set_expanded_for_test(true);
                     notch.click_overview_button_for_test();
                     assert!(
                         !notch.is_expanded_for_test(),
@@ -2138,12 +2153,56 @@ mod tests {
             notch::overview_action_command(),
             ringo_ipc::CompositorCommand::SetOverviewMode(ringo_ipc::OverviewMode::AllWorkspaces)
         );
+        assert_eq!(
+            notch::apps_action_meta(),
+            (
+                "アプリ",
+                "view-app-grid-symbolic",
+                "Spotlight のアプリ欄を開く",
+            )
+        );
+        assert_eq!(
+            notch::apps_action_command(),
+            ringo_ipc::CompositorCommand::ToggleAppGrid
+        );
 
         let lg = LiquidGlassSettings::uniform(0.55);
         let mat = MatugenSurfaceTokens::default();
         let css = style::build_css(AppearanceMode::Dark, &lg, "#0a84ff", &mat, 0.15, false);
         assert!(css.contains(".ringo-notch-overview-btn"));
-        assert!(css.contains("min-width: 732px;"));
+        assert!(css.contains(".ringo-notch-apps-btn"));
+        assert!(css.contains("min-width: 784px;"));
+    }
+
+    #[test]
+    fn notch_tray_popover_has_high_contrast_dark_surface_in_both_modes() {
+        let lg = LiquidGlassSettings::uniform(0.0);
+        let mat = MatugenSurfaceTokens::default();
+        for mode in [AppearanceMode::Light, AppearanceMode::Dark] {
+            let css = style::build_css(mode, &lg, "#0a84ff", &mat, 0.85, false);
+            let generic_pop = style_extract(&css, "popover.ringo-menu-popover > contents,");
+            assert!(
+                generic_pop.contains("background-image: none;"),
+                "generic menu popover must clear GTK4 light sheen gradient"
+            );
+            let notch_pop = style_extract(
+                &css,
+                ".ringo-notch-island popover.ringo-menu-popover > contents,",
+            );
+            assert!(notch_pop.contains("background-color: rgba(20, 21, 28, 0.96);"));
+            assert!(notch_pop.contains("background-image: none;"));
+            assert!(notch_pop.contains("color: rgba(248, 248, 252, 0.96);"));
+            let notch_item = style_extract(
+                &css,
+                ".ringo-notch-island popover.ringo-menu-popover button.ringo-menu-item,",
+            );
+            assert!(notch_item.contains("color: rgba(248, 248, 252, 0.96);"));
+            let notch_muted = style_extract(
+                &css,
+                ".ringo-notch-island popover.ringo-menu-popover .ringo-muted,",
+            );
+            assert!(notch_muted.contains("color: rgba(255, 255, 255, 0.68);"));
+        }
     }
 
     #[test]

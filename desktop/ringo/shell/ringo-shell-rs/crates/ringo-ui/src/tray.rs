@@ -173,6 +173,7 @@ pub fn build_mirrored_tray_button(
 
     let pop = gtk::Popover::new();
     pop.add_css_class("ringo-menu-popover");
+    pop.add_css_class("ringo-notch-popover");
     pop.set_has_arrow(false);
     pop.set_parent(&btn);
 

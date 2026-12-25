@@ -623,6 +623,7 @@ window.ringo-layer > fixed {{
 popover.ringo-menu-popover > contents,
 popover > contents {{
     background-color: {menu_bg};
+    background-image: none;
     color: {fg};
     border-radius: 14px;
     border: 1px solid {edge};
@@ -635,11 +636,14 @@ popover > contents {{
 popover.ringo-menu-popover > arrow,
 popover > arrow {{
     background-color: transparent;
+    background-image: none;
     border: none;
 }}
 
-.ringo-menu-item {{
+.ringo-menu-item,
+popover.ringo-menu-popover button.ringo-menu-item {{
     background: transparent;
+    background-color: transparent;
     background-image: none;
     border: none;
     border-radius: 8px;
@@ -652,8 +656,10 @@ popover > arrow {{
     transition: background-color 90ms ease, color 90ms ease;
 }}
 
-.ringo-menu-item:hover {{
+.ringo-menu-item:hover,
+popover.ringo-menu-popover button.ringo-menu-item:hover {{
     background-color: {light_accent_pill};
+    background-image: none;
     color: {accent_fg};
 }}
 
@@ -719,7 +725,7 @@ popover > arrow {{
 .ringo-notch-island.expanded {{
     border-radius: 0px 0px 28px 28px;
     padding: 0px 20px 20px 20px;
-    min-width: 732px;
+    min-width: 784px;
     box-shadow: 0px 10px 28px rgba(0, 0, 0, 0.35);
 }}
 
@@ -919,14 +925,16 @@ popover > arrow {{
     border: 1px solid rgba(255, 92, 92, 0.42);
 }}
 
-.ringo-notch-island button.ringo-notch-header-btn.ringo-notch-overview-btn {{
+.ringo-notch-island button.ringo-notch-header-btn.ringo-notch-overview-btn,
+.ringo-notch-island button.ringo-notch-header-btn.ringo-notch-apps-btn {{
     padding: 0 11px;
     font-size: 12.5px;
     font-weight: 700;
     color: rgba(250, 250, 255, 0.88);
 }}
 
-.ringo-notch-island button.ringo-notch-header-btn.ringo-notch-overview-btn:hover {{
+.ringo-notch-island button.ringo-notch-header-btn.ringo-notch-overview-btn:hover,
+.ringo-notch-island button.ringo-notch-header-btn.ringo-notch-apps-btn:hover {{
     color: #ffffff;
     background-color: {notch_accent_soft};
     border: 1px solid {notch_accent};
@@ -967,6 +975,88 @@ popover > arrow {{
 
 .ringo-notch-card .ringo-muted {{
     color: rgba(255, 255, 255, 0.62);
+}}
+
+/* High-contrast obsidian surface for popovers opened from inside the Notch
+ * (mirrored tray indicators & power menu), overriding light GTK4 popover sheen
+ * and `.ringo-notch-island button` rules in both Light and Dark appearance modes. */
+.ringo-notch-island popover.ringo-menu-popover > contents,
+popover.ringo-notch-popover > contents {{
+    background-color: rgba(20, 21, 28, 0.96);
+    background-image: none;
+    color: rgba(248, 248, 252, 0.96);
+    text-shadow: none;
+    border-radius: 14px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-top-color: rgba(255, 255, 255, 0.24);
+    border-bottom-color: rgba(0, 0, 0, 0.48);
+    padding: 6px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.56);
+}}
+
+.ringo-notch-island popover.ringo-menu-popover > arrow,
+popover.ringo-notch-popover > arrow {{
+    background-color: transparent;
+    background-image: none;
+    border: none;
+}}
+
+.ringo-notch-island popover.ringo-menu-popover label,
+popover.ringo-notch-popover label {{
+    color: rgba(248, 248, 252, 0.96);
+    text-shadow: none;
+}}
+
+.ringo-notch-island popover.ringo-menu-popover button.ringo-menu-item,
+popover.ringo-notch-popover button.ringo-menu-item {{
+    background: transparent;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 8px;
+    color: rgba(248, 248, 252, 0.96);
+    padding: 6px 10px;
+    min-height: 26px;
+    font-size: 13px;
+    font-weight: 500;
+    box-shadow: none;
+}}
+
+.ringo-notch-island popover.ringo-menu-popover button.ringo-menu-item label,
+popover.ringo-notch-popover button.ringo-menu-item label {{
+    color: rgba(248, 248, 252, 0.96);
+}}
+
+.ringo-notch-island popover.ringo-menu-popover button.ringo-menu-item:hover,
+popover.ringo-notch-popover button.ringo-menu-item:hover {{
+    background-color: {notch_accent};
+    background-image: none;
+    color: {notch_accent_fg};
+}}
+
+.ringo-notch-island popover.ringo-menu-popover button.ringo-menu-item:hover label,
+popover.ringo-notch-popover button.ringo-menu-item:hover label {{
+    color: {notch_accent_fg};
+}}
+
+.ringo-notch-island popover.ringo-menu-popover button.ringo-menu-item:disabled,
+popover.ringo-notch-popover button.ringo-menu-item:disabled,
+.ringo-notch-island popover.ringo-menu-popover button.ringo-menu-item:disabled label,
+popover.ringo-notch-popover button.ringo-menu-item:disabled label {{
+    color: rgba(255, 255, 255, 0.42);
+}}
+
+.ringo-notch-island popover.ringo-menu-popover .ringo-muted,
+popover.ringo-notch-popover .ringo-muted {{
+    color: rgba(255, 255, 255, 0.68);
+    font-size: 12px;
+}}
+
+.ringo-notch-island popover.ringo-menu-popover separator.ringo-menu-sep,
+popover.ringo-notch-popover separator.ringo-menu-sep {{
+    background-color: rgba(255, 255, 255, 0.14);
+    min-height: 1px;
+    margin: 4px 8px;
 }}
 
 .ringo-notch-metric-card {{

@@ -96,6 +96,21 @@ pub fn overview_action_command() -> CompositorCommand {
     CompositorCommand::SetOverviewMode(OverviewMode::AllWorkspaces)
 }
 
+/// Returns `(label, icon_name, tooltip)` for the expanded-Notch action item placed
+/// immediately to the left of the Media tab that opens Spotlight's Apps view.
+pub fn apps_action_meta() -> (&'static str, &'static str, &'static str) {
+    (
+        "アプリ",
+        "view-app-grid-symbolic",
+        "Spotlight のアプリ欄を開く",
+    )
+}
+
+/// Returns the compositor command sent when activating the Notch Apps item.
+pub fn apps_action_command() -> CompositorCommand {
+    CompositorCommand::ToggleAppGrid
+}
+
 /// Pushes a clamped `[0.0, 1.0]` metric fraction into a bounded sparkline history buffer.
 pub fn push_metric_sample(buf: &mut VecDeque<f64>, fraction: f64) {
     let clamped = if fraction.is_finite() {
@@ -322,6 +337,8 @@ pub struct NotchWindow {
     controls: NotchControls,
     header_wrap: gtk::Box,
     overview_btn: gtk::Button,
+    apps_btn: gtk::Button,
+    tab_scroll: gtk::ScrolledWindow,
     clock_lbl: gtk::Label,
     power_btn: gtk::MenuButton,
     peek_icon: gtk::Image,
@@ -732,6 +749,31 @@ impl NotchWindow {
             });
         }
         header_wrap.append(&overview_btn);
+
+        // Permanent action item immediately to the left of the Media tab: open Spotlight's Apps view.
+        let (apps_label, apps_icon_name, apps_tooltip) = apps_action_meta();
+        let apps_btn = gtk::Button::new();
+        apps_btn.set_has_frame(false);
+        apps_btn.add_css_class("ringo-notch-header-btn");
+        apps_btn.add_css_class("ringo-notch-apps-btn");
+        let apps_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        apps_row.set_valign(gtk::Align::Center);
+        let apps_ic = gtk::Image::from_icon_name(apps_icon_name);
+        apps_ic.set_pixel_size(14);
+        let apps_lbl = gtk::Label::new(Some(apps_label));
+        apps_row.append(&apps_ic);
+        apps_row.append(&apps_lbl);
+        apps_btn.set_child(Some(&apps_row));
+        apps_btn.set_tooltip_text(Some(apps_tooltip));
+        {
+            let ctl = controls.clone();
+            let ipc_apps = ipc.clone();
+            apps_btn.connect_clicked(move |_| {
+                ctl.set_expanded(false);
+                ipc_apps.send(apps_action_command());
+            });
+        }
+        header_wrap.append(&apps_btn);
 
         let tab_scroll = gtk::ScrolledWindow::new();
         tab_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
@@ -1963,6 +2005,8 @@ impl NotchWindow {
             controls,
             header_wrap,
             overview_btn,
+            apps_btn,
+            tab_scroll,
             clock_lbl,
             power_btn,
             peek_icon,
@@ -2111,6 +2155,20 @@ impl NotchWindow {
         self.overview_btn.emit_clicked();
     }
 
+    pub fn header_apps_precedes_tabs_for_test(&self) -> bool {
+        self.overview_btn
+            .next_sibling()
+            .is_some_and(|w| w == *self.apps_btn.upcast_ref::<gtk::Widget>())
+            && self
+                .apps_btn
+                .next_sibling()
+                .is_some_and(|w| w == *self.tab_scroll.upcast_ref::<gtk::Widget>())
+    }
+
+    pub fn click_apps_button_for_test(&self) {
+        self.apps_btn.emit_clicked();
+    }
+
     fn sync_visibility(&self) {
         let auto_hide = self
             .controls
@@ -2191,6 +2249,7 @@ fn show_transient_peek(
 fn build_power_popover(ipc: IpcClient, controls: NotchControls) -> gtk::Popover {
     let pop = gtk::Popover::new();
     pop.add_css_class("ringo-menu-popover");
+    pop.add_css_class("ringo-notch-popover");
     pop.set_has_arrow(false);
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 2);
     vbox.set_size_request(196, -1);
