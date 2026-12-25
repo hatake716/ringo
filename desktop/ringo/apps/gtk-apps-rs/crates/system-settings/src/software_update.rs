@@ -1604,9 +1604,19 @@ fn detect_heavy_local_builds(dry_run_output: &str) -> Vec<String> {
         "ringo-files-rs",
         "ringo-terminal-rs",
         "services-rs",
-        "chromium",
+        "chromium-unwrapped",
         "webkitgtk",
     ];
+    // Synthetic NixOS wrappers, initrd, kernel module closures, and fish completion
+    // derivations are evaluated locally on the host in milliseconds even when their
+    // underlying packages are fetched from the binary cache.
+    const SYNTHETIC_SUFFIXES: &[&str] = &[
+        "_fish-completions",
+        "-fish-completions",
+        "-modules",
+        "-modules-shrunk",
+    ];
+    const SYNTHETIC_PREFIXES: &[&str] = &["initrd-", "unit-"];
     let mut in_builds = false;
     let mut hits = Vec::new();
     for raw_line in dry_run_output.lines() {
@@ -1629,7 +1639,10 @@ fn detect_heavy_local_builds(dry_run_output: &str) -> Vec<String> {
                 .split_once('-')
                 .map(|(_, rest)| rest.trim_end_matches(".drv"))
                 .unwrap_or(base);
-            if HEAVY_KEYWORDS.iter().any(|kw| pkg_label.contains(kw))
+            let is_synthetic = SYNTHETIC_SUFFIXES.iter().any(|s| pkg_label.ends_with(s))
+                || SYNTHETIC_PREFIXES.iter().any(|p| pkg_label.starts_with(p));
+            if !is_synthetic
+                && HEAVY_KEYWORDS.iter().any(|kw| pkg_label.contains(kw))
                 && !hits.iter().any(|x| x == pkg_label)
             {
                 hits.push(pkg_label.to_string());
@@ -3819,15 +3832,30 @@ bar-app: 0.5.0 -> 0.6.0 (update)
         let dry_out = "\
 this derivation will be built:
   /nix/store/11111111111111111111111111111111-nixos-system-ringo-27.05.drv
-these 3 derivations will be built:
+these 11 derivations will be built:
   /nix/store/22222222222222222222222222222222-etc.drv
   /nix/store/33333333333333333333333333333333-linux-ringo-7.4.0.drv
   /nix/store/44444444444444444444444444444444-ringo-shell-rs-0.1.0.drv
+  /nix/store/55555555555555555555555555555555-ringo-shell-rs_fish-completions.drv
+  /nix/store/66666666666666666666666666666666-ringo-shell-rs-fish-completions.drv
+  /nix/store/77777777777777777777777777777777-linux-ringo-7.4.0-modules.drv
+  /nix/store/88888888888888888888888888888888-linux-ringo-7.4.0-modules-shrunk.drv
+  /nix/store/99999999999999999999999999999999-initrd-linux-ringo-7.4.0.drv
+  /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-unit-ringo-shell-rs.service.drv
+  /nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-chromium-159.0.8154.112.drv
+  /nix/store/cccccccccccccccccccccccccccccccc-chromium-unwrapped-159.0.8154.112.drv
 these 2 paths will be fetched:
   /nix/store/55555555555555555555555555555555-foo
 ";
         let heavy = detect_heavy_local_builds(dry_out);
-        assert_eq!(heavy, vec!["linux-ringo-7.4.0", "ringo-shell-rs-0.1.0"]);
+        assert_eq!(
+            heavy,
+            vec![
+                "linux-ringo-7.4.0",
+                "ringo-shell-rs-0.1.0",
+                "chromium-unwrapped-159.0.8154.112",
+            ]
+        );
 
         let unique = format!("ringo-stage-copy-test-{}", std::process::id());
         let base = std::env::temp_dir().join(unique);

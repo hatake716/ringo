@@ -309,7 +309,18 @@ jobs:
               "unar", "solaar", "whitesur-icon-theme", "ringo-desktop-artwork",
               "ringo-accent-assets",
           )
-          hits = [p for p in built_section if any(h in p for h in heavy)]
+          synthetic_suffixes = (
+              "_fish-completions", "-fish-completions", "-modules", "-modules-shrunk",
+          )
+          synthetic_prefixes = ("initrd-", "unit-")
+          hits = []
+          for p in built_section:
+              base = os.path.basename(p).removesuffix(".drv")
+              label = base.split("-", 1)[1] if "-" in base else base
+              if label.endswith(synthetic_suffixes) or label.startswith(synthetic_prefixes):
+                  continue
+              if any(h in label for h in heavy):
+                  hits.append(p)
           if hits:
               raise SystemExit(f"ERROR: Heavy derivations would build locally instead of hitting cache: {hits}")
           print(f"Thin host dry-run OK ({len(built_section)} tiny host-local drv(s) only, 0 heavy builds).")
