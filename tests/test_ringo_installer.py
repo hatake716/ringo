@@ -376,6 +376,14 @@ class RingoInstallerTests(unittest.TestCase):
         comp_input = (shell_crates / "ringo-comp" / "src" / "input.rs").read_text(encoding="utf-8")
         self.assertIn("is_pointer_at_left_edge", comp_input)
 
+        # Confirm Notch All-Workspaces overview action & graphical Control tab are baked into ISO flake-src
+        ui_notch = (shell_crates / "ringo-ui" / "src" / "notch.rs").read_text(encoding="utf-8")
+        self.assertIn("overview_action_meta", ui_notch)
+        self.assertIn("build_metric_gauge_tile", ui_notch)
+        self.assertIn("build_notch_control_tile", ui_notch)
+        ui_style = (shell_crates / "ringo-ui" / "src" / "style.rs").read_text(encoding="utf-8")
+        self.assertIn(".ringo-notch-overview-btn", ui_style)
+
         # Confirm ringo-8gb uses dedicated 7.4.0-ringo kernel
         mod_dir_proc = subprocess.run(
             [

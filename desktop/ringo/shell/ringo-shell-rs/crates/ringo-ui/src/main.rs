@@ -575,8 +575,9 @@ fn main() {
                     panel.window.destroy();
 
                     // Verify Notch collapsed pill fits authentic NotchNux bounds (<= 52px tall)
-                    // and shrinks back cleanly after expand -> collapse.
+                    // and shrinks back cleanly after expand -> overview click collapse.
                     let smoke_cfg = Rc::new(RefCell::new(ConfigStore::new()));
+                    let (notch_ipc, notch_rx) = IpcClient::capturing();
                     let notch = NotchWindow::new(
                         app,
                         mon,
@@ -586,7 +587,7 @@ fn main() {
                         glass_cache.clone(),
                         smoke_cfg,
                         false,
-                        noop_ipc.clone(),
+                        notch_ipc,
                     );
                     let (_nmin, nnat) = notch.window.preferred_size();
                     assert!(
@@ -600,14 +601,37 @@ fn main() {
                         nnat.height()
                     );
                     notch.set_expanded_for_test(true);
+                    assert!(
+                        notch.header_first_child_is_overview_for_test(),
+                        "All-Workspaces overview action must be the leftmost item in the expanded Notch header"
+                    );
                     let (_emin, enat) = notch.window.preferred_size();
                     assert!(
-                        enat.width() >= 620 && enat.height() > 100,
-                        "Expanded Notch must expand to dashboard (>= 620x100), got {}x{}",
+                        enat.width() >= 720 && enat.height() > 100,
+                        "Expanded Notch must expand to dashboard (>= 720x100), got {}x{}",
                         enat.width(),
                         enat.height()
                     );
-                    notch.set_expanded_for_test(false);
+                    notch.switch_to_tab_for_test("system");
+                    let (_smin, enat_sys) = notch.window.preferred_size();
+                    assert!(
+                        enat_sys.width() >= 720 && enat_sys.height() >= 180,
+                        "Graphical Notch Control tab must measure >= 720x180, got {}x{}",
+                        enat_sys.width(),
+                        enat_sys.height()
+                    );
+                    notch.click_overview_button_for_test();
+                    assert!(
+                        !notch.is_expanded_for_test(),
+                        "Clicking All-Workspaces overview action must collapse the expanded Notch"
+                    );
+                    assert_eq!(
+                        notch_rx.try_recv(),
+                        Ok(ringo_ipc::CompositorCommand::SetOverviewMode(
+                            ringo_ipc::OverviewMode::AllWorkspaces,
+                        )),
+                        "Clicking All-Workspaces overview action must emit SetOverviewMode(AllWorkspaces)"
+                    );
                     let (_cmin, cnat) = notch.window.preferred_size();
                     assert!(
                         cnat.width() <= 340 && cnat.height() <= 52,
@@ -2099,4 +2123,98 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn notch_overview_action_targets_all_workspaces_and_styles_button() {
+        assert_eq!(
+            notch::overview_action_meta(),
+            (
+                "全体ビュー",
+                "view-grid-symbolic",
+                "仮想デスクトップ全体ビューを開く (Super×2)",
+            )
+        );
+        assert_eq!(
+            notch::overview_action_command(),
+            ringo_ipc::CompositorCommand::SetOverviewMode(ringo_ipc::OverviewMode::AllWorkspaces)
+        );
+
+        let lg = LiquidGlassSettings::uniform(0.55);
+        let mat = MatugenSurfaceTokens::default();
+        let css = style::build_css(AppearanceMode::Dark, &lg, "#0a84ff", &mat, 0.15, false);
+        assert!(css.contains(".ringo-notch-overview-btn"));
+        assert!(css.contains("min-width: 732px;"));
+    }
+
+    #[test]
+    fn notch_control_metric_helpers_and_thresholds() {
+        let mut hist = std::collections::VecDeque::new();
+        for i in 0..30 {
+            notch::push_metric_sample(&mut hist, i as f64 / 10.0);
+        }
+        assert_eq!(hist.len(), 24);
+        assert_eq!(hist.back(), Some(&1.0));
+        notch::push_metric_sample(&mut hist, f64::NAN);
+        assert_eq!(hist.back(), Some(&0.0));
+
+        let accent = (0.48, 0.64, 1.0);
+        assert_eq!(notch::metric_gauge_rgb(0.45, accent), accent);
+        assert_eq!(notch::metric_gauge_rgb(0.75, accent), (1.0, 0.624, 0.039));
+        assert_eq!(notch::metric_gauge_rgb(0.92, accent), (1.0, 0.36, 0.36));
+
+        let (f1, c1, d1) = notch::format_gpu_gauge(Some(64.0), Some(58.0));
+        assert!((f1 - 0.64).abs() < 1e-6);
+        assert_eq!(c1, "64%");
+        assert_eq!(d1, "58°C");
+        assert_eq!(
+            notch::format_gpu_gauge(Some(50.0), None),
+            (0.5, "50%".to_string(), "アクティブ".to_string())
+        );
+        let (f3, c3, d3) = notch::format_gpu_gauge(None, Some(62.5));
+        assert!((f3 - 0.5).abs() < 1e-6);
+        assert_eq!(c3, "62°C");
+        assert_eq!(d3, "GPU 温度");
+        assert_eq!(
+            notch::format_gpu_gauge(None, None),
+            (0.0, "--".to_string(), "待機中".to_string())
+        );
+
+        assert_eq!(notch::format_cpu_status(12.0), "安定稼働");
+        assert_eq!(notch::format_cpu_status(48.0), "処理中");
+        assert_eq!(notch::format_cpu_status(88.0), "高負荷");
+
+        assert_eq!(notch::volume_icon_name(0.80, true), "audio-volume-muted-symbolic");
+        assert_eq!(notch::volume_icon_name(0.00, false), "audio-volume-muted-symbolic");
+        assert_eq!(notch::volume_icon_name(0.20, false), "audio-volume-low-symbolic");
+        assert_eq!(notch::volume_icon_name(0.50, false), "audio-volume-medium-symbolic");
+        assert_eq!(notch::volume_icon_name(0.90, false), "audio-volume-high-symbolic");
+    }
+
+    #[test]
+    fn notch_control_graphical_css_preserves_dark_theme_in_light_mode() {
+        let lg = LiquidGlassSettings::uniform(0.65);
+        let mat = MatugenSurfaceTokens::default();
+        for mode in [AppearanceMode::Light, AppearanceMode::Dark] {
+            let css = style::build_css(mode, &lg, "#0a84ff", &mat, 0.70, false);
+            assert!(css.contains(".ringo-notch-metric-card {"));
+            assert!(css.contains(".ringo-notch-ctrl-tile {"));
+            assert!(css.contains(".ringo-notch-ctrl-circle {"));
+            assert!(css.contains("scale.ringo-notch-slider trough {"));
+            assert!(css.contains("scale.ringo-notch-slider highlight {"));
+            let metric_title = style_extract(&css, ".ringo-notch-metric-title {");
+            assert!(metric_title.contains("rgba(244, 244, 248, 0.92)"));
+            let slider_hl = style_extract(&css, "scale.ringo-notch-slider highlight {");
+            assert!(slider_hl.contains("background-color: #0a84ff;"));
+        }
+    }
+}
+
+#[cfg(test)]
+fn style_extract<'a>(css: &'a str, header: &str) -> &'a str {
+    let start = css.find(header).unwrap_or_else(|| panic!("missing {header}"));
+    let end = css[start..]
+        .find('}')
+        .map(|i| start + i + 1)
+        .unwrap_or(css.len());
+    &css[start..end]
 }

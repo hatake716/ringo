@@ -51,6 +51,12 @@ impl IpcClient {
         Self { cmd_tx }
     }
 
+    /// Creates an in-memory IPC client + receiver pair for smoke tests that verify emitted commands.
+    pub fn capturing() -> (Self, Receiver<CompositorCommand>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        (Self { cmd_tx }, cmd_rx)
+    }
+
     pub fn connect_async(on_event: impl Fn(CompositorEvent) + 'static) -> Self {
         let (cmd_tx, cmd_rx): (Sender<CompositorCommand>, Receiver<CompositorCommand>) =
             mpsc::channel();

@@ -11,7 +11,7 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use notchnux_core::calendar::{format_event_time, CalendarStore};
 use notchnux_core::config::{blur_preset, ConfigStore, TrayMirrorItem};
 use ringo_ipc::motion::{ease_out_quad, MENU_FADE_MS};
-use ringo_ipc::{CompositorCommand, MonitorSnapshot, NotificationItem, PowerAction};
+use ringo_ipc::{CompositorCommand, MonitorSnapshot, NotificationItem, OverviewMode, PowerAction};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -27,6 +27,7 @@ use crate::tray;
 use crate::widgets::{build_calendar_grid, fetch_tokyo_weather};
 
 const MAX_NOTCH_NOTIFS: usize = 30;
+const MAX_METRIC_HISTORY: usize = 24;
 const MARQUEE_WINDOW_CHARS: usize = 16;
 
 /// Determines whether NotchNux should appear on a given monitor according to
@@ -77,6 +78,88 @@ fn tab_meta(id: &str) -> (&'static str, &'static str) {
         "notifications" => ("通知", "preferences-system-notifications-symbolic"),
         "calendar" => ("カレンダー", "x-office-calendar-symbolic"),
         _ => ("その他", "applications-other-symbolic"),
+    }
+}
+
+/// Returns `(label, icon_name, tooltip)` for the leftmost expanded-Notch action item
+/// that opens the 2D All-Workspaces virtual desktop overview.
+pub fn overview_action_meta() -> (&'static str, &'static str, &'static str) {
+    (
+        "全体ビュー",
+        "view-grid-symbolic",
+        "仮想デスクトップ全体ビューを開く (Super×2)",
+    )
+}
+
+/// Returns the compositor command sent when activating the Notch All-Workspaces item.
+pub fn overview_action_command() -> CompositorCommand {
+    CompositorCommand::SetOverviewMode(OverviewMode::AllWorkspaces)
+}
+
+/// Pushes a clamped `[0.0, 1.0]` metric fraction into a bounded sparkline history buffer.
+pub fn push_metric_sample(buf: &mut VecDeque<f64>, fraction: f64) {
+    let clamped = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    buf.push_back(clamped);
+    while buf.len() > MAX_METRIC_HISTORY {
+        buf.pop_front();
+    }
+}
+
+/// Chooses the Cairo stroke/fill RGB color for a normalized metric gauge fraction.
+pub fn metric_gauge_rgb(frac: f64, accent: (f64, f64, f64)) -> (f64, f64, f64) {
+    if frac >= 0.90 {
+        (1.0, 0.36, 0.36)
+    } else if frac >= 0.75 {
+        (1.0, 0.624, 0.039)
+    } else {
+        accent
+    }
+}
+
+/// Maps optional GPU utilization and temperature telemetry into `(fraction, center_text, detail_text)`.
+pub fn format_gpu_gauge(percent: Option<f64>, temp_c: Option<f64>) -> (f64, String, String) {
+    match (percent, temp_c) {
+        (Some(u), Some(c)) => {
+            let pct = u.clamp(0.0, 100.0);
+            ((pct / 100.0).clamp(0.0, 1.0), format!("{pct:.0}%"), format!("{c:.0}°C"))
+        }
+        (Some(u), None) => {
+            let pct = u.clamp(0.0, 100.0);
+            ((pct / 100.0).clamp(0.0, 1.0), format!("{pct:.0}%"), "アクティブ".to_string())
+        }
+        (None, Some(c)) => {
+            let frac = ((c - 30.0) / 65.0).clamp(0.0, 1.0);
+            (frac, format!("{c:.0}°C"), "GPU 温度".to_string())
+        }
+        (None, None) => (0.0, "--".to_string(), "待機中".to_string()),
+    }
+}
+
+/// Returns a concise Japanese status subtitle for CPU utilization.
+pub fn format_cpu_status(percent: f64) -> &'static str {
+    if percent >= 80.0 {
+        "高負荷"
+    } else if percent >= 35.0 {
+        "処理中"
+    } else {
+        "安定稼働"
+    }
+}
+
+/// Returns the symbolic audio output icon corresponding to normalized volume and mute state.
+pub fn volume_icon_name(volume: f64, muted: bool) -> &'static str {
+    if muted || volume <= 0.01 {
+        "audio-volume-muted-symbolic"
+    } else if volume < 0.35 {
+        "audio-volume-low-symbolic"
+    } else if volume < 0.70 {
+        "audio-volume-medium-symbolic"
+    } else {
+        "audio-volume-high-symbolic"
     }
 }
 
@@ -237,6 +320,8 @@ impl NotchControls {
 pub struct NotchWindow {
     pub window: gtk::ApplicationWindow,
     controls: NotchControls,
+    header_wrap: gtk::Box,
+    overview_btn: gtk::Button,
     clock_lbl: gtk::Label,
     power_btn: gtk::MenuButton,
     peek_icon: gtk::Image,
@@ -250,6 +335,7 @@ pub struct NotchWindow {
     last_overview: Cell<bool>,
     notif_list: gtk::Box,
     tab_notif_badge: Rc<RefCell<Option<gtk::Label>>>,
+    switch_to_tab: Rc<dyn Fn(&str)>,
     rebuild_tabs: Rc<dyn Fn(&ConfigStore)>,
     rebuild_mirror_tray: Rc<dyn Fn()>,
     sync_calendar_mode: Rc<dyn Fn(bool)>,
@@ -597,20 +683,6 @@ impl NotchWindow {
         dash.set_hexpand(true);
         dash.set_visible(false);
 
-        let header_wrap = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        header_wrap.set_hexpand(true);
-        header_wrap.set_valign(gtk::Align::Center);
-
-        let tab_scroll = gtk::ScrolledWindow::new();
-        tab_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
-        tab_scroll.set_hexpand(true);
-        tab_scroll.set_propagate_natural_height(true);
-
-        let tab_strip = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        tab_strip.add_css_class("ringo-notch-tab-strip");
-        tab_scroll.set_child(Some(&tab_strip));
-        header_wrap.append(&tab_scroll);
-
         let notifs: Rc<RefCell<VecDeque<NotificationItem>>> =
             Rc::new(RefCell::new(VecDeque::new()));
         let on_expand: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
@@ -631,6 +703,45 @@ impl NotchWindow {
             config: Rc::clone(&config),
             on_expand: Rc::clone(&on_expand),
         };
+
+        let header_wrap = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        header_wrap.set_hexpand(true);
+        header_wrap.set_valign(gtk::Align::Center);
+
+        // Far-left permanent item: open the 2D All-Workspaces virtual desktop overview.
+        let (ov_label, ov_icon_name, ov_tooltip) = overview_action_meta();
+        let overview_btn = gtk::Button::new();
+        overview_btn.set_has_frame(false);
+        overview_btn.add_css_class("ringo-notch-header-btn");
+        overview_btn.add_css_class("ringo-notch-overview-btn");
+        let ov_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        ov_row.set_valign(gtk::Align::Center);
+        let ov_ic = gtk::Image::from_icon_name(ov_icon_name);
+        ov_ic.set_pixel_size(14);
+        let ov_lbl = gtk::Label::new(Some(ov_label));
+        ov_row.append(&ov_ic);
+        ov_row.append(&ov_lbl);
+        overview_btn.set_child(Some(&ov_row));
+        overview_btn.set_tooltip_text(Some(ov_tooltip));
+        {
+            let ctl = controls.clone();
+            let ipc_ov = ipc.clone();
+            overview_btn.connect_clicked(move |_| {
+                ctl.set_expanded(false);
+                ipc_ov.send(overview_action_command());
+            });
+        }
+        header_wrap.append(&overview_btn);
+
+        let tab_scroll = gtk::ScrolledWindow::new();
+        tab_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
+        tab_scroll.set_hexpand(true);
+        tab_scroll.set_propagate_natural_height(true);
+
+        let tab_strip = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        tab_strip.add_css_class("ringo-notch-tab-strip");
+        tab_scroll.set_child(Some(&tab_strip));
+        header_wrap.append(&tab_scroll);
 
         // Power menu button (respects `showPowerButton`).
         let power_btn = gtk::MenuButton::new();
@@ -804,49 +915,178 @@ impl NotchWindow {
             });
         }
 
-        // 3. System / Control Tab (live CPU / RAM / GPU + Quick Toggles + Mirrored Tray).
-        let sys_card = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        sys_card.add_css_class("ringo-notch-card");
-        let metrics_row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+        // 3. System / Control Tab (Graphical gauges + Bento Quick Toggles + Liquid Glass sliders + Mirrored Tray).
+        let sys_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+
+        // Band 1: 3 graphical resource cards (CPU / RAM / GPU) with arc gauges & live sparklines.
+        let metrics_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         metrics_row.set_homogeneous(true);
-        let cpu_lbl = gtk::Label::new(Some("CPU --%"));
-        cpu_lbl.add_css_class("ringo-notch-pill-label");
-        let mem_lbl = gtk::Label::new(Some("RAM --%"));
-        mem_lbl.add_css_class("ringo-notch-pill-label");
-        let gpu_lbl = gtk::Label::new(Some("GPU --"));
-        gpu_lbl.add_css_class("ringo-notch-pill-label");
-        metrics_row.append(&cpu_lbl);
-        metrics_row.append(&mem_lbl);
-        metrics_row.append(&gpu_lbl);
+        let cpu_gauge = build_metric_gauge_tile("computer-symbolic", "CPU", "安定稼働");
+        let mem_gauge = build_metric_gauge_tile("drive-harddisk-symbolic", "RAM", "-- GB");
+        let gpu_gauge = build_metric_gauge_tile("video-display-symbolic", "GPU", "待機中");
+        metrics_row.append(&cpu_gauge.card);
+        metrics_row.append(&mem_gauge.card);
+        metrics_row.append(&gpu_gauge.card);
         sys_card.append(&metrics_row);
 
+        // Band 2: 4 Bento quick-control tiles (Wi-Fi / Bluetooth / DND / Night Shift).
         let sys_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        sys_actions.set_halign(gtk::Align::Center);
-        let wifi_btn = gtk::Button::with_label("Wi-Fi");
-        wifi_btn.set_has_frame(false);
-        wifi_btn.add_css_class("ringo-notch-tab");
-        wifi_btn.connect_clicked(|_| sysinfo::toggle_wifi());
-        let bt_btn = gtk::Button::with_label("Bluetooth");
-        bt_btn.set_has_frame(false);
-        bt_btn.add_css_class("ringo-notch-tab");
-        bt_btn.connect_clicked(|_| sysinfo::toggle_bluetooth());
-        let dnd_btn = gtk::Button::with_label("おやすみ");
-        dnd_btn.set_has_frame(false);
-        dnd_btn.add_css_class("ringo-notch-tab");
-        dnd_btn.connect_clicked(|_| {
-            sysinfo::toggle_dnd();
-        });
-        let mute_btn = gtk::Button::with_label("消音");
-        mute_btn.set_has_frame(false);
-        mute_btn.add_css_class("ringo-notch-tab");
-        mute_btn.connect_clicked(|_| sysinfo::toggle_sink_mute());
-        sys_actions.append(&wifi_btn);
-        sys_actions.append(&bt_btn);
-        sys_actions.append(&dnd_btn);
-        sys_actions.append(&mute_btn);
+        sys_actions.set_homogeneous(true);
+        let wifi_tile = build_notch_control_tile(
+            "Wi-Fi",
+            "確認中…",
+            "network-wireless-signal-excellent-symbolic",
+        );
+        wifi_tile.btn.connect_clicked(|_| sysinfo::toggle_wifi());
+        {
+            let ctl_w = controls.clone();
+            let rc = gtk::GestureClick::builder().button(3).build();
+            rc.connect_pressed(move |_, _, _, _| {
+                ctl_w.set_expanded(false);
+                sysinfo::spawn_detached_app("nixos-system-settings", &["--panel", "wifi"]);
+            });
+            wifi_tile.btn.add_controller(rc);
+        }
+
+        let bt_tile = build_notch_control_tile("Bluetooth", "確認中…", "bluetooth-active-symbolic");
+        bt_tile.btn.connect_clicked(|_| sysinfo::toggle_bluetooth());
+        {
+            let ctl_b = controls.clone();
+            let rc = gtk::GestureClick::builder().button(3).build();
+            rc.connect_pressed(move |_, _, _, _| {
+                ctl_b.set_expanded(false);
+                sysinfo::spawn_detached_app("nixos-system-settings", &["--panel", "bluetooth"]);
+            });
+            bt_tile.btn.add_controller(rc);
+        }
+
+        let dnd_tile = build_notch_control_tile(
+            "おやすみ",
+            if sysinfo::is_dnd() { "オン" } else { "オフ" },
+            "weather-clear-night-symbolic",
+        );
+        if sysinfo::is_dnd() {
+            dnd_tile.btn.add_css_class("active");
+        }
+        {
+            let weak_dnd_clk = dnd_tile.downgrade();
+            dnd_tile.btn.connect_clicked(move |_| {
+                let on = sysinfo::toggle_dnd();
+                weak_dnd_clk.set_state(
+                    on,
+                    "weather-clear-night-symbolic",
+                    if on { "オン" } else { "オフ" },
+                );
+            });
+        }
+
+        let nl_tile = build_notch_control_tile("Night Shift", "オフ", "night-light-symbolic");
+        nl_tile.btn.connect_clicked(|_| sysinfo::toggle_night_light());
+
+        sys_actions.append(&wifi_tile.btn);
+        sys_actions.append(&bt_tile.btn);
+        sys_actions.append(&dnd_tile.btn);
+        sys_actions.append(&nl_tile.btn);
         sys_card.append(&sys_actions);
 
+        // Band 3: Graphical volume & (auto-shown) brightness slider pills.
+        let init_snap = sysinfo::snapshot();
+        let sliders_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+
+        let vol_pill = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        vol_pill.add_css_class("ringo-notch-slider-pill");
+        vol_pill.set_hexpand(true);
+        let vol_mute_btn = gtk::Button::from_icon_name(volume_icon_name(
+            init_snap.audio_out.volume,
+            init_snap.audio_out.muted,
+        ));
+        vol_mute_btn.set_has_frame(false);
+        vol_mute_btn.add_css_class("ringo-notch-slider-icon-btn");
+        if init_snap.audio_out.muted {
+            vol_mute_btn.add_css_class("muted");
+        }
+        vol_mute_btn.set_tooltip_text(Some("消音を切り替え"));
+        vol_mute_btn.connect_clicked(|_| sysinfo::toggle_sink_mute());
+
+        let vol_val_lbl = gtk::Label::new(Some(&if init_snap.audio_out.muted {
+            "消音".to_string()
+        } else {
+            format!("{}%", (init_snap.audio_out.volume * 100.0).round() as i32)
+        }));
+        vol_val_lbl.add_css_class("ringo-notch-slider-val");
+        vol_val_lbl.set_xalign(1.0);
+
+        let vol_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.5, 0.02);
+        vol_scale.add_css_class("ringo-notch-slider");
+        vol_scale.set_draw_value(false);
+        vol_scale.set_value(init_snap.audio_out.volume);
+        vol_scale.set_hexpand(true);
+        let vol_syncing = Rc::new(Cell::new(false));
+        {
+            let sync_f = Rc::clone(&vol_syncing);
+            let weak_lbl = vol_val_lbl.downgrade();
+            vol_scale.connect_value_changed(move |s| {
+                let v = s.value();
+                if let Some(lbl) = weak_lbl.upgrade() {
+                    lbl.set_text(&format!("{}%", (v * 100.0).round() as i32));
+                }
+                if !sync_f.get() {
+                    sysinfo::set_sink_volume(v);
+                }
+            });
+        }
+        vol_pill.append(&vol_mute_btn);
+        vol_pill.append(&vol_scale);
+        vol_pill.append(&vol_val_lbl);
+        sliders_row.append(&vol_pill);
+
+        let br_pill = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        br_pill.add_css_class("ringo-notch-slider-pill");
+        br_pill.set_hexpand(true);
+        br_pill.set_visible(false);
+        let br_icon_badge = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        br_icon_badge.add_css_class("ringo-notch-slider-icon-badge");
+        br_icon_badge.set_halign(gtk::Align::Center);
+        br_icon_badge.set_valign(gtk::Align::Center);
+        let br_ic = gtk::Image::from_icon_name("display-brightness-symbolic");
+        br_ic.set_pixel_size(15);
+        br_ic.set_hexpand(true);
+        br_ic.set_vexpand(true);
+        br_ic.set_halign(gtk::Align::Center);
+        br_ic.set_valign(gtk::Align::Center);
+        br_icon_badge.append(&br_ic);
+
+        let br_val_lbl = gtk::Label::new(Some("100%"));
+        br_val_lbl.add_css_class("ringo-notch-slider-val");
+        br_val_lbl.set_xalign(1.0);
+
+        let br_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.05, 1.0, 0.02);
+        br_scale.add_css_class("ringo-notch-slider");
+        br_scale.set_draw_value(false);
+        br_scale.set_value(1.0);
+        br_scale.set_hexpand(true);
+        let br_syncing = Rc::new(Cell::new(false));
+        {
+            let sync_f = Rc::clone(&br_syncing);
+            let weak_lbl = br_val_lbl.downgrade();
+            br_scale.connect_value_changed(move |s| {
+                let v = s.value();
+                if let Some(lbl) = weak_lbl.upgrade() {
+                    lbl.set_text(&format!("{}%", (v * 100.0).round() as i32));
+                }
+                if !sync_f.get() {
+                    sysinfo::set_brightness(v);
+                }
+            });
+        }
+        br_pill.append(&br_icon_badge);
+        br_pill.append(&br_scale);
+        br_pill.append(&br_val_lbl);
+        sliders_row.append(&br_pill);
+        sys_card.append(&sliders_row);
+
         let mirror_tray_wrap = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        mirror_tray_wrap.add_css_class("ringo-notch-card");
         mirror_tray_wrap.set_visible(false);
         let mirror_tray_hdr = gtk::Label::new(Some("トレイインジケーター"));
         mirror_tray_hdr.add_css_class("ringo-muted");
@@ -1330,13 +1570,19 @@ impl NotchWindow {
         let weak_play = play_btn.downgrade();
         let weak_art = art_img.downgrade();
         let weak_eq = eq_area.downgrade();
-        let weak_cpu = cpu_lbl.downgrade();
-        let weak_mem = mem_lbl.downgrade();
-        let weak_gpu = gpu_lbl.downgrade();
-        let weak_wifi = wifi_btn.downgrade();
-        let weak_bt = bt_btn.downgrade();
-        let weak_dnd = dnd_btn.downgrade();
-        let weak_mute = mute_btn.downgrade();
+        let weak_cpu_gauge = cpu_gauge.downgrade();
+        let weak_mem_gauge = mem_gauge.downgrade();
+        let weak_gpu_gauge = gpu_gauge.downgrade();
+        let weak_wifi_tile = wifi_tile.downgrade();
+        let weak_bt_tile = bt_tile.downgrade();
+        let weak_dnd_tile = dnd_tile.downgrade();
+        let weak_nl_tile = nl_tile.downgrade();
+        let weak_vol_btn = vol_mute_btn.downgrade();
+        let weak_vol_scale = vol_scale.downgrade();
+        let weak_vol_val = vol_val_lbl.downgrade();
+        let weak_br_pill = br_pill.downgrade();
+        let weak_br_scale = br_scale.downgrade();
+        let weak_br_val = br_val_lbl.downgrade();
         let weak_date = date_lbl.downgrade();
         let weak_clock_big = big_clock.downgrade();
         let weak_world = world_row.downgrade();
@@ -1358,13 +1604,21 @@ impl NotchWindow {
             let weak_artist = weak_artist.clone();
             let weak_play = weak_play.clone();
             let weak_art = weak_art.clone();
-            let weak_cpu = weak_cpu.clone();
-            let weak_mem = weak_mem.clone();
-            let weak_gpu = weak_gpu.clone();
-            let weak_wifi = weak_wifi.clone();
-            let weak_bt = weak_bt.clone();
-            let weak_dnd = weak_dnd.clone();
-            let weak_mute = weak_mute.clone();
+            let weak_cpu_gauge = weak_cpu_gauge.clone();
+            let weak_mem_gauge = weak_mem_gauge.clone();
+            let weak_gpu_gauge = weak_gpu_gauge.clone();
+            let weak_wifi_tile = weak_wifi_tile.clone();
+            let weak_bt_tile = weak_bt_tile.clone();
+            let weak_dnd_tile = weak_dnd_tile.clone();
+            let weak_nl_tile = weak_nl_tile.clone();
+            let weak_vol_btn = weak_vol_btn.clone();
+            let weak_vol_scale = weak_vol_scale.clone();
+            let weak_vol_val = weak_vol_val.clone();
+            let vol_sync_d = Rc::clone(&vol_syncing);
+            let weak_br_pill = weak_br_pill.clone();
+            let weak_br_scale = weak_br_scale.clone();
+            let weak_br_val = weak_br_val.clone();
+            let br_sync_d = Rc::clone(&br_syncing);
             let weak_date = weak_date.clone();
             let weak_clock_big = weak_clock_big.clone();
             let weak_world = weak_world.clone();
@@ -1431,59 +1685,119 @@ impl NotchWindow {
                     }
                 }
 
-                // System metrics + quick toggles.
-                if let Some(cl) = weak_cpu.upgrade() {
-                    let s = format!("CPU {:.0}%", t.cpu_percent);
-                    if cl.text().as_str() != s {
-                        cl.set_text(&s);
-                    }
-                }
-                if let Some(ml) = weak_mem.upgrade() {
-                    let s = format!(
-                        "RAM {:.1}/{:.0} GB ({:.0}%)",
-                        t.mem_used_gb, t.mem_total_gb, t.mem_percent
-                    );
-                    if ml.text().as_str() != s {
-                        ml.set_text(&s);
-                    }
-                }
-                if let Some(gl) = weak_gpu.upgrade() {
-                    let gtxt = match (t.gpu_percent, t.gpu_temp_c) {
-                        (Some(u), Some(c)) => format!("GPU {:.0}% ({:.0}°C)", u, c),
-                        (Some(u), None) => format!("GPU {:.0}%", u),
-                        (None, Some(c)) => format!("GPU {:.0}°C", c),
-                        (None, None) => "GPU 待機中".to_string(),
+                // Graphical system gauges, quick toggles, and audio/brightness sliders.
+                let cpu_pct = t.cpu_percent.clamp(0.0, 100.0);
+                weak_cpu_gauge.update(
+                    (cpu_pct / 100.0).clamp(0.0, 1.0),
+                    &format!("{cpu_pct:.0}%"),
+                    format_cpu_status(t.cpu_percent),
+                );
+                let mem_pct = t.mem_percent.clamp(0.0, 100.0);
+                let mem_detail = if t.mem_total_gb > 0.0 {
+                    format!("{:.1}/{:.0} GB", t.mem_used_gb, t.mem_total_gb)
+                } else {
+                    "-- GB".to_string()
+                };
+                weak_mem_gauge.update(
+                    (mem_pct / 100.0).clamp(0.0, 1.0),
+                    &format!("{mem_pct:.0}%"),
+                    &mem_detail,
+                );
+                let (gpu_frac, gpu_center, gpu_detail) = format_gpu_gauge(t.gpu_percent, t.gpu_temp_c);
+                weak_gpu_gauge.update(gpu_frac, &gpu_center, &gpu_detail);
+
+                if t.wifi.connected {
+                    let sub = if t.wifi.ssid.is_empty() {
+                        "接続済み"
+                    } else {
+                        t.wifi.ssid.as_str()
                     };
-                    if gl.text().as_str() != gtxt {
-                        gl.set_text(&gtxt);
-                    }
-                }
-                if let Some(wb) = weak_wifi.upgrade() {
-                    if t.wifi.enabled && t.wifi.connected {
-                        wb.add_css_class("active");
+                    let icon = if t.wifi.ssid == "有線LAN" {
+                        "network-wired-symbolic"
                     } else {
-                        wb.remove_css_class("active");
-                    }
+                        "network-wireless-signal-excellent-symbolic"
+                    };
+                    weak_wifi_tile.set_state(true, icon, sub);
+                } else if t.wifi.enabled {
+                    weak_wifi_tile.set_state(true, "network-wireless-signal-none-symbolic", "未接続");
+                } else {
+                    weak_wifi_tile.set_state(false, "network-wireless-offline-symbolic", "オフ");
                 }
-                if let Some(bb) = weak_bt.upgrade() {
-                    if t.bluetooth.powered {
-                        bb.add_css_class("active");
-                    } else {
-                        bb.remove_css_class("active");
-                    }
+
+                if t.bluetooth.powered {
+                    let sub = t
+                        .bluetooth
+                        .connected_devices
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or("オン");
+                    weak_bt_tile.set_state(true, "bluetooth-active-symbolic", sub);
+                } else {
+                    weak_bt_tile.set_state(
+                        false,
+                        "bluetooth-disabled-symbolic",
+                        if t.bluetooth.available { "オフ" } else { "利用不可" },
+                    );
                 }
-                if let Some(db) = weak_dnd.upgrade() {
-                    if t.dnd {
-                        db.add_css_class("active");
-                    } else {
-                        db.remove_css_class("active");
+
+                weak_dnd_tile.set_state(
+                    t.dnd,
+                    "weather-clear-night-symbolic",
+                    if t.dnd { "オン" } else { "オフ" },
+                );
+                weak_nl_tile.set_state(
+                    t.night_light,
+                    "night-light-symbolic",
+                    if t.night_light { "オン" } else { "オフ" },
+                );
+
+                if let Some(vb) = weak_vol_btn.upgrade() {
+                    let icon = volume_icon_name(t.audio_out.volume, t.audio_out.muted);
+                    if vb.icon_name().as_deref() != Some(icon) {
+                        vb.set_icon_name(icon);
                     }
-                }
-                if let Some(mb) = weak_mute.upgrade() {
                     if t.audio_out.muted {
-                        mb.add_css_class("active");
+                        vb.add_css_class("muted");
                     } else {
-                        mb.remove_css_class("active");
+                        vb.remove_css_class("muted");
+                    }
+                }
+                if let Some(vs) = weak_vol_scale.upgrade() {
+                    if (vs.value() - t.audio_out.volume).abs() > 0.005 {
+                        vol_sync_d.set(true);
+                        vs.set_value(t.audio_out.volume);
+                        vol_sync_d.set(false);
+                    }
+                }
+                if let Some(vl) = weak_vol_val.upgrade() {
+                    let txt = if t.audio_out.muted {
+                        "消音".to_string()
+                    } else {
+                        format!("{}%", (t.audio_out.volume * 100.0).round() as i32)
+                    };
+                    if vl.text().as_str() != txt {
+                        vl.set_text(&txt);
+                    }
+                }
+
+                if let Some(bp) = weak_br_pill.upgrade() {
+                    if let Some(br) = t.brightness {
+                        bp.set_visible(true);
+                        if let Some(bs) = weak_br_scale.upgrade() {
+                            if (bs.value() - br).abs() > 0.005 {
+                                br_sync_d.set(true);
+                                bs.set_value(br);
+                                br_sync_d.set(false);
+                            }
+                        }
+                        if let Some(bl) = weak_br_val.upgrade() {
+                            let txt = format!("{}%", (br * 100.0).round() as i32);
+                            if bl.text().as_str() != txt {
+                                bl.set_text(&txt);
+                            }
+                        }
+                    } else {
+                        bp.set_visible(false);
                     }
                 }
 
@@ -1647,6 +1961,8 @@ impl NotchWindow {
         Self {
             window,
             controls,
+            header_wrap,
+            overview_btn,
             clock_lbl,
             power_btn,
             peek_icon,
@@ -1660,6 +1976,7 @@ impl NotchWindow {
             last_overview: Cell::new(false),
             notif_list,
             tab_notif_badge,
+            switch_to_tab,
             rebuild_tabs,
             rebuild_mirror_tray,
             sync_calendar_mode,
@@ -1774,6 +2091,24 @@ impl NotchWindow {
 
     pub fn set_expanded_for_test(&self, expanded: bool) {
         self.controls.set_expanded(expanded);
+    }
+
+    pub fn switch_to_tab_for_test(&self, tab_id: &str) {
+        (self.switch_to_tab)(tab_id);
+    }
+
+    pub fn is_expanded_for_test(&self) -> bool {
+        self.controls.expanded.get()
+    }
+
+    pub fn header_first_child_is_overview_for_test(&self) -> bool {
+        self.header_wrap
+            .first_child()
+            .is_some_and(|w| w == *self.overview_btn.upcast_ref::<gtk::Widget>())
+    }
+
+    pub fn click_overview_button_for_test(&self) {
+        self.overview_btn.emit_clicked();
     }
 
     fn sync_visibility(&self) {
@@ -1956,4 +2291,341 @@ fn populate_notch_notifs(
         row.append(&rm);
         list.append(&row);
     }
+}
+
+struct MetricDrawState {
+    fraction: f64,
+    history: VecDeque<f64>,
+}
+
+struct MetricGaugeTile {
+    card: gtk::Box,
+    ring_area: gtk::DrawingArea,
+    spark_area: gtk::DrawingArea,
+    center_lbl: gtk::Label,
+    detail_lbl: gtk::Label,
+    state: Rc<RefCell<MetricDrawState>>,
+}
+
+#[derive(Clone)]
+struct MetricGaugeWeak {
+    ring_area: glib::WeakRef<gtk::DrawingArea>,
+    spark_area: glib::WeakRef<gtk::DrawingArea>,
+    center_lbl: glib::WeakRef<gtk::Label>,
+    detail_lbl: glib::WeakRef<gtk::Label>,
+    state: Rc<RefCell<MetricDrawState>>,
+}
+
+impl MetricGaugeTile {
+    fn downgrade(&self) -> MetricGaugeWeak {
+        MetricGaugeWeak {
+            ring_area: self.ring_area.downgrade(),
+            spark_area: self.spark_area.downgrade(),
+            center_lbl: self.center_lbl.downgrade(),
+            detail_lbl: self.detail_lbl.downgrade(),
+            state: Rc::clone(&self.state),
+        }
+    }
+}
+
+impl MetricGaugeWeak {
+    fn update(&self, frac: f64, center_txt: &str, detail_txt: &str) {
+        let clamped = if frac.is_finite() {
+            frac.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        {
+            let mut st = self.state.borrow_mut();
+            st.fraction = clamped;
+            push_metric_sample(&mut st.history, clamped);
+        }
+        if let Some(cl) = self.center_lbl.upgrade() {
+            if cl.text().as_str() != center_txt {
+                cl.set_text(center_txt);
+            }
+        }
+        if let Some(dl) = self.detail_lbl.upgrade() {
+            if dl.text().as_str() != detail_txt {
+                dl.set_text(detail_txt);
+            }
+        }
+        if let Some(ra) = self.ring_area.upgrade() {
+            ra.queue_draw();
+        }
+        if let Some(sa) = self.spark_area.upgrade() {
+            sa.queue_draw();
+        }
+    }
+}
+
+fn build_metric_gauge_tile(icon_name: &str, title: &str, initial_detail: &str) -> MetricGaugeTile {
+    let state = Rc::new(RefCell::new(MetricDrawState {
+        fraction: 0.0,
+        history: VecDeque::with_capacity(MAX_METRIC_HISTORY),
+    }));
+
+    let card = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    card.add_css_class("ringo-notch-metric-card");
+    card.set_hexpand(true);
+    card.set_valign(gtk::Align::Center);
+
+    let ring_overlay = gtk::Overlay::new();
+    ring_overlay.set_halign(gtk::Align::Start);
+    ring_overlay.set_valign(gtk::Align::Center);
+
+    let ring_area = gtk::DrawingArea::new();
+    ring_area.add_css_class("ringo-notch-accent");
+    ring_area.set_content_width(54);
+    ring_area.set_content_height(54);
+    {
+        let st_r = Rc::clone(&state);
+        ring_area.set_draw_func(move |widget, cr, w, h| {
+            if w <= 0 || h <= 0 {
+                return;
+            }
+            let wf = w as f64;
+            let hf = h as f64;
+            let cx = wf * 0.5;
+            let cy = hf * 0.5;
+            let radius = (wf.min(hf) * 0.5 - 5.0).max(4.0);
+            let pi = std::f64::consts::PI;
+            let start = 0.75 * pi;
+            let sweep = 1.5 * pi;
+
+            cr.set_line_cap(gtk::cairo::LineCap::Round);
+            cr.set_line_width(4.8);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.13);
+            cr.new_sub_path();
+            cr.arc(cx, cy, radius, start, start + sweep);
+            let _ = cr.stroke();
+
+            let frac = st_r.borrow().fraction.clamp(0.0, 1.0);
+            if frac > 0.005 {
+                let color = widget.color();
+                let accent = (color.red() as f64, color.green() as f64, color.blue() as f64);
+                let (r, g, b) = metric_gauge_rgb(frac, accent);
+                let end = start + sweep * frac;
+
+                cr.set_line_width(8.4);
+                cr.set_source_rgba(r, g, b, 0.22);
+                cr.new_sub_path();
+                cr.arc(cx, cy, radius, start, end);
+                let _ = cr.stroke();
+
+                cr.set_line_width(4.8);
+                cr.set_source_rgba(r, g, b, 0.96);
+                cr.new_sub_path();
+                cr.arc(cx, cy, radius, start, end);
+                let _ = cr.stroke();
+            }
+        });
+    }
+
+    let center_lbl = gtk::Label::new(Some("--"));
+    center_lbl.add_css_class("ringo-notch-gauge-val");
+    center_lbl.set_halign(gtk::Align::Center);
+    center_lbl.set_valign(gtk::Align::Center);
+    ring_overlay.set_child(Some(&ring_area));
+    ring_overlay.add_overlay(&center_lbl);
+
+    let info_col = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    info_col.set_hexpand(true);
+    info_col.set_valign(gtk::Align::Center);
+
+    let hdr_row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+    let ic = gtk::Image::from_icon_name(icon_name);
+    ic.set_pixel_size(13);
+    ic.add_css_class("ringo-notch-pill-icon");
+    let title_lbl = gtk::Label::new(Some(title));
+    title_lbl.add_css_class("ringo-notch-metric-title");
+    title_lbl.set_xalign(0.0);
+    title_lbl.set_hexpand(true);
+    let detail_lbl = gtk::Label::new(Some(initial_detail));
+    detail_lbl.add_css_class("ringo-notch-metric-sub");
+    detail_lbl.set_xalign(1.0);
+    detail_lbl.set_ellipsize(pango::EllipsizeMode::End);
+    hdr_row.append(&ic);
+    hdr_row.append(&title_lbl);
+    hdr_row.append(&detail_lbl);
+
+    let spark_area = gtk::DrawingArea::new();
+    spark_area.add_css_class("ringo-notch-accent");
+    spark_area.set_content_height(22);
+    spark_area.set_hexpand(true);
+    {
+        let st_s = Rc::clone(&state);
+        spark_area.set_draw_func(move |widget, cr, w, h| {
+            if w <= 2 || h <= 2 {
+                return;
+            }
+            let wf = w as f64;
+            let hf = h as f64;
+            let x0 = 2.0;
+            let x1 = (wf - 2.0).max(x0 + 1.0);
+            let top = 3.0;
+            let bottom = (hf - 3.0).max(top + 1.0);
+
+            cr.set_line_width(1.0);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.09);
+            cr.move_to(x0, bottom);
+            cr.line_to(x1, bottom);
+            let _ = cr.stroke();
+
+            let st = st_s.borrow();
+            let count = st.history.len();
+            if count == 0 {
+                return;
+            }
+            let color = widget.color();
+            let accent = (color.red() as f64, color.green() as f64, color.blue() as f64);
+            let latest = st.history.back().copied().unwrap_or(st.fraction);
+            let (r, g, b) = metric_gauge_rgb(latest, accent);
+
+            let span = x1 - x0;
+            let y_for = |v: f64| bottom - v.clamp(0.0, 1.0) * (bottom - top);
+            let pts: Vec<(f64, f64)> = if count == 1 {
+                let y = y_for(st.history[0]);
+                vec![(x0, y), (x1, y)]
+            } else {
+                st.history
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let px = x0 + span * (i as f64 / (count - 1) as f64);
+                        (px, y_for(*v))
+                    })
+                    .collect()
+            };
+
+            let grad = gtk::cairo::LinearGradient::new(0.0, top, 0.0, bottom);
+            grad.add_color_stop_rgba(0.0, r, g, b, 0.28);
+            grad.add_color_stop_rgba(1.0, r, g, b, 0.02);
+            cr.move_to(pts[0].0, bottom);
+            for (px, py) in &pts {
+                cr.line_to(*px, *py);
+            }
+            cr.line_to(pts[pts.len() - 1].0, bottom);
+            cr.close_path();
+            let _ = cr.set_source(&grad);
+            let _ = cr.fill();
+
+            cr.set_line_width(1.7);
+            cr.set_line_cap(gtk::cairo::LineCap::Round);
+            cr.set_line_join(gtk::cairo::LineJoin::Round);
+            cr.set_source_rgba(r, g, b, 0.92);
+            cr.move_to(pts[0].0, pts[0].1);
+            for (px, py) in pts.iter().skip(1) {
+                cr.line_to(*px, *py);
+            }
+            let _ = cr.stroke();
+
+            let (lx, ly) = pts[pts.len() - 1];
+            cr.set_source_rgba(r, g, b, 0.98);
+            cr.arc(lx, ly, 2.4, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+        });
+    }
+
+    info_col.append(&hdr_row);
+    info_col.append(&spark_area);
+    card.append(&ring_overlay);
+    card.append(&info_col);
+
+    MetricGaugeTile {
+        card,
+        ring_area,
+        spark_area,
+        center_lbl,
+        detail_lbl,
+        state,
+    }
+}
+
+struct NotchControlTile {
+    btn: gtk::Button,
+    icon: gtk::Image,
+    sub_lbl: gtk::Label,
+}
+
+#[derive(Clone)]
+struct NotchControlTileWeak {
+    btn: glib::WeakRef<gtk::Button>,
+    icon: glib::WeakRef<gtk::Image>,
+    sub_lbl: glib::WeakRef<gtk::Label>,
+}
+
+impl NotchControlTile {
+    fn downgrade(&self) -> NotchControlTileWeak {
+        NotchControlTileWeak {
+            btn: self.btn.downgrade(),
+            icon: self.icon.downgrade(),
+            sub_lbl: self.sub_lbl.downgrade(),
+        }
+    }
+}
+
+impl NotchControlTileWeak {
+    fn set_state(&self, active: bool, icon_name: &str, subtitle: &str) {
+        if let Some(b) = self.btn.upgrade() {
+            if active {
+                b.add_css_class("active");
+            } else {
+                b.remove_css_class("active");
+            }
+        }
+        if let Some(ic) = self.icon.upgrade() {
+            if ic.icon_name().as_deref() != Some(icon_name) {
+                ic.set_icon_name(Some(icon_name));
+            }
+        }
+        if let Some(sl) = self.sub_lbl.upgrade() {
+            if sl.text().as_str() != subtitle {
+                sl.set_text(subtitle);
+            }
+        }
+    }
+}
+
+fn build_notch_control_tile(title: &str, subtitle: &str, icon_name: &str) -> NotchControlTile {
+    let btn = gtk::Button::new();
+    btn.set_has_frame(false);
+    btn.add_css_class("ringo-notch-ctrl-tile");
+    btn.set_hexpand(true);
+
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.set_valign(gtk::Align::Center);
+    row.set_hexpand(true);
+
+    let circle = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    circle.add_css_class("ringo-notch-ctrl-circle");
+    circle.set_halign(gtk::Align::Center);
+    circle.set_valign(gtk::Align::Center);
+    let icon = gtk::Image::from_icon_name(icon_name);
+    icon.set_pixel_size(15);
+    icon.set_hexpand(true);
+    icon.set_vexpand(true);
+    icon.set_halign(gtk::Align::Center);
+    icon.set_valign(gtk::Align::Center);
+    circle.append(&icon);
+
+    let col = gtk::Box::new(gtk::Orientation::Vertical, 1);
+    col.set_valign(gtk::Align::Center);
+    col.set_hexpand(true);
+    let tl = gtk::Label::new(Some(title));
+    tl.add_css_class("ringo-notch-ctrl-title");
+    tl.set_xalign(0.0);
+    tl.set_ellipsize(pango::EllipsizeMode::End);
+    let sub_lbl = gtk::Label::new(Some(subtitle));
+    sub_lbl.add_css_class("ringo-notch-ctrl-sub");
+    sub_lbl.set_xalign(0.0);
+    sub_lbl.set_ellipsize(pango::EllipsizeMode::End);
+    col.append(&tl);
+    col.append(&sub_lbl);
+
+    row.append(&circle);
+    row.append(&col);
+    btn.set_child(Some(&row));
+
+    NotchControlTile { btn, icon, sub_lbl }
 }

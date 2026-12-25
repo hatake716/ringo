@@ -409,6 +409,11 @@ pub fn build_css_with_notch(
     let notch_accent_soft = parse_hex_rgb(&notch_accent)
         .map(|rgb| rgba(rgb, 0.26))
         .unwrap_or_else(|| "rgba(122, 162, 255, 0.26)".to_string());
+    let notch_accent_rgb = parse_hex_rgb(&notch_accent).unwrap_or([122, 162, 255]);
+    let notch_slider_top = rgb_to_hex(mix_rgb(notch_accent_rgb, [255, 255, 255], 0.14));
+    let notch_slider_bottom = rgb_to_hex(mix_rgb(notch_accent_rgb, [0, 0, 0], 0.10));
+    let notch_slider_hover_border = rgba(notch_accent_rgb, 0.82);
+    let notch_slider_hover_glow = rgba(notch_accent_rgb, 0.30);
     let hover_subtle = if is_light { "rgba(0, 0, 0, 0.07)" } else { "rgba(255, 255, 255, 0.10)" };
     let light_accent_pill = parse_hex_rgb(&accent)
         .map(|rgb| rgb_to_hex(mix_rgb(rgb, [255, 255, 255], if is_light && !matugen.active { 0.28 } else { 0.0 })))
@@ -714,7 +719,7 @@ popover > arrow {{
 .ringo-notch-island.expanded {{
     border-radius: 0px 0px 28px 28px;
     padding: 0px 20px 20px 20px;
-    min-width: 620px;
+    min-width: 732px;
     box-shadow: 0px 10px 28px rgba(0, 0, 0, 0.35);
 }}
 
@@ -914,6 +919,19 @@ popover > arrow {{
     border: 1px solid rgba(255, 92, 92, 0.42);
 }}
 
+.ringo-notch-island button.ringo-notch-header-btn.ringo-notch-overview-btn {{
+    padding: 0 11px;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: rgba(250, 250, 255, 0.88);
+}}
+
+.ringo-notch-island button.ringo-notch-header-btn.ringo-notch-overview-btn:hover {{
+    color: #ffffff;
+    background-color: {notch_accent_soft};
+    border: 1px solid {notch_accent};
+}}
+
 .ringo-notch-card {{
     background-color: rgba(255, 255, 255, 0.06);
     border: 1px solid rgba(255, 255, 255, 0.08);
@@ -949,6 +967,168 @@ popover > arrow {{
 
 .ringo-notch-card .ringo-muted {{
     color: rgba(255, 255, 255, 0.62);
+}}
+
+.ringo-notch-metric-card {{
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 14px;
+    padding: 10px 12px;
+}}
+
+.ringo-notch-metric-title {{
+    font-size: 11.5px;
+    font-weight: 700;
+    color: rgba(244, 244, 248, 0.92);
+}}
+
+.ringo-notch-metric-sub {{
+    font-size: 10.5px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+    color: rgba(255, 255, 255, 0.58);
+}}
+
+.ringo-notch-gauge-val {{
+    font-size: 12px;
+    font-weight: 800;
+    font-feature-settings: "tnum";
+    color: #ffffff;
+}}
+
+.ringo-notch-island button.ringo-notch-ctrl-tile {{
+    background-color: rgba(255, 255, 255, 0.06);
+    background-image: none;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 14px;
+    padding: 8px 10px;
+    color: rgba(250, 250, 255, 0.94);
+}}
+
+.ringo-notch-island button.ringo-notch-ctrl-tile:hover {{
+    background-color: rgba(255, 255, 255, 0.11);
+    background-image: none;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+}}
+
+.ringo-notch-island button.ringo-notch-ctrl-tile.active {{
+    background-color: {notch_accent_soft};
+    background-image: none;
+    border: 1px solid {notch_accent};
+}}
+
+.ringo-notch-island button.ringo-notch-ctrl-tile.active:hover {{
+    background-color: {notch_accent_soft};
+    background-image: none;
+    border: 1px solid {notch_accent};
+}}
+
+.ringo-notch-ctrl-circle {{
+    min-width: 32px;
+    min-height: 32px;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.11);
+    color: rgba(255, 255, 255, 0.86);
+    transition: background-color 140ms ease, color 140ms ease;
+}}
+
+.ringo-notch-island button.ringo-notch-ctrl-tile.active .ringo-notch-ctrl-circle {{
+    background-color: {notch_accent};
+    color: {notch_accent_fg};
+}}
+
+.ringo-notch-ctrl-title {{
+    font-size: 12px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.95);
+}}
+
+.ringo-notch-ctrl-sub {{
+    font-size: 10.5px;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.58);
+}}
+
+.ringo-notch-island button.ringo-notch-ctrl-tile.active .ringo-notch-ctrl-sub {{
+    color: rgba(255, 255, 255, 0.84);
+}}
+
+.ringo-notch-slider-pill {{
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 14px;
+    padding: 8px 12px;
+}}
+
+.ringo-notch-island button.ringo-notch-slider-icon-btn,
+.ringo-notch-slider-icon-badge {{
+    min-width: 30px;
+    min-height: 30px;
+    padding: 0;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.10);
+    background-image: none;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    color: rgba(255, 255, 255, 0.90);
+}}
+
+.ringo-notch-island button.ringo-notch-slider-icon-btn:hover {{
+    background-color: {notch_accent_soft};
+    background-image: none;
+    border: 1px solid {notch_accent};
+    color: #ffffff;
+}}
+
+.ringo-notch-island button.ringo-notch-slider-icon-btn.muted {{
+    background-color: rgba(255, 92, 92, 0.24);
+    border: 1px solid rgba(255, 92, 92, 0.48);
+    color: #ffd3d3;
+}}
+
+.ringo-notch-slider-val {{
+    min-width: 40px;
+    font-size: 11.5px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: rgba(255, 255, 255, 0.82);
+}}
+
+scale.ringo-notch-slider trough {{
+    min-height: 18px;
+    border-radius: 9px;
+    background-color: rgba(255, 255, 255, 0.12);
+    background-image: none;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    box-shadow: none;
+}}
+
+scale.ringo-notch-slider highlight {{
+    min-height: 18px;
+    border-radius: 9px;
+    background-color: {notch_accent};
+    background-image: linear-gradient(to bottom, {notch_slider_top}, {notch_slider_bottom});
+    border: none;
+    border-color: transparent;
+    box-shadow: inset 0 1px rgba(255, 255, 255, 0.24);
+}}
+
+scale.ringo-notch-slider slider {{
+    min-width: 18px;
+    min-height: 18px;
+    border-radius: 999px;
+    background-color: #ffffff;
+    background-image: none;
+    border: 1px solid rgba(0, 0, 0, 0.18);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.30);
+    margin: -1px;
+}}
+
+scale.ringo-notch-slider slider:hover,
+scale.ringo-notch-slider slider:active {{
+    background-color: #ffffff;
+    background-image: none;
+    border-color: {notch_slider_hover_border};
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.30), 0 0 0 3px {notch_slider_hover_glow};
 }}
 
 /* ---- macOS Liquid Glass Dock (24px radius, 6px bottom edge, 0px outer bottom pad, synced dock-tint-strength) ---- */
