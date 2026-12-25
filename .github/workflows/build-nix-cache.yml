@@ -270,6 +270,8 @@ jobs:
             .#packages.x86_64-linux.ringo-terminal-rs \
             .#packages.x86_64-linux.ringo-software-rs \
             .#packages.x86_64-linux.package-update-rs \
+            .#packages.x86_64-linux.spotlight-rs \
+            .#packages.x86_64-linux.android-mirroring-rs \
             .#legacyPackages.x86_64-linux.cacheExtras.ringo-desktop-artwork \
             .#legacyPackages.x86_64-linux.cacheExtras.ringo-accent-assets \
             .#legacyPackages.x86_64-linux.cacheExtras.whitesur-icon-theme \

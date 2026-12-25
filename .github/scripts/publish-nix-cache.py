@@ -63,6 +63,7 @@ EXTRA_PREFIX = "extra:"
 EXPLICIT_EXCLUDED_PACKAGES = {
     "claude-desktop",
     "lsfg-vk-dual-gpu",
+    "steam-dual-gpu",
     "installer-iso",
 }
 
@@ -108,7 +109,6 @@ SHARD_GROUPS: list[tuple[str, set[str]]] = [
             "strata-runtime",
             "strata-tokenizer",
             "kdeconnect-rs",
-            "steam-dual-gpu",
             "steam-dual-gpu-defaults",
         },
     ),
@@ -1426,6 +1426,8 @@ def main() -> int:
 
     selected_paths: list[str] = []
     skipped_unfree_closure: list[str] = []
+    excluded_closure_hashes: set[str] = set()
+    non_upstream_meta_by_hash: dict[str, tuple[str, dict[str, Any]]] = {}
     skipped_already_cached = 0
     for entry, meta in sorted(info_map.items()):
         sigs = meta.get("signatures") or []
@@ -1434,12 +1436,15 @@ def main() -> int:
         full_path = entry if entry.startswith("/") else f"{store_dir}/{entry}"
         base = os.path.basename(full_path)
         base_low = base.lower()
+        h = store_path_hash(full_path)
+        non_upstream_meta_by_hash[h] = (full_path, meta)
         if EXCLUDED_CLOSURE_RE.search(base):
             skipped_unfree_closure.append(base)
+            excluded_closure_hashes.add(h)
             continue
         if any(lit in base_low for lit in forbidden_literals):
             raise RuntimeError(f"Refusing to cache store path containing forbidden literal: {base}")
-        if not args.force and f"{store_path_hash(full_path)}.narinfo" in existing_map:
+        if not args.force and f"{h}.narinfo" in existing_map:
             skipped_already_cached += 1
             continue
         selected_paths.append(full_path)
@@ -1450,6 +1455,36 @@ def main() -> int:
             log(f"  - {b}")
     if skipped_already_cached:
         log(f"Skipped {skipped_already_cached} non-upstream closure path(s) already present in release.")
+
+    selected_hashes = {store_path_hash(p) for p in selected_paths}
+    cached_hashes = {
+        name[: -len(".narinfo")] for name in existing_map if name.endswith(".narinfo")
+    }
+    dangling_refs: list[str] = []
+    for full_path in selected_paths:
+        h = store_path_hash(full_path)
+        _, meta = non_upstream_meta_by_hash[h]
+        for ref in meta.get("references") or []:
+            ref_hash = store_path_hash(ref)
+            if ref_hash == h:
+                continue
+            if ref_hash in excluded_closure_hashes:
+                dangling_refs.append(
+                    f"{os.path.basename(full_path)} -> {os.path.basename(ref)} (excluded unfree/NC-ND dep)"
+                )
+            elif (
+                ref_hash in non_upstream_meta_by_hash
+                and ref_hash not in selected_hashes
+                and (args.force or ref_hash not in cached_hashes)
+            ):
+                dangling_refs.append(
+                    f"{os.path.basename(full_path)} -> {os.path.basename(ref)} (uncached non-upstream dep)"
+                )
+    if dangling_refs:
+        raise RuntimeError(
+            "Closure completeness check FAILED — refusing to upload paths with dangling runtime "
+            "references:\n  - " + "\n  - ".join(sorted(set(dangling_refs)))
+        )
 
     if not selected_paths:
         log(

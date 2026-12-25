@@ -12,14 +12,14 @@
   adwaita-icon-theme,
   hicolor-icon-theme,
   scrcpy,
-  androidenv,
+  android-tools,
   xvfb-run,
 }:
 
 let
   macosDesktop = localPackages.ringo-schemas;
   glassSchemaDir = "${macosDesktop}/share/gnome-shell/extensions/desktop@ringo.local/schemas";
-  platformTools = androidenv.androidPkgs.platform-tools;
+  platformTools = android-tools;
   scrcpyMirroring = scrcpy.overrideAttrs (old: {
     patches = (old.patches or [ ]) ++ [ ./patches/scrcpy-uhid-no-desktop-ime.patch ];
   });

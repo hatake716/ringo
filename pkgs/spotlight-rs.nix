@@ -19,7 +19,6 @@
   hicolor-icon-theme,
   curl,
   codex,
-  antigravity-cli,
   localPackages,
   ...
 }:
@@ -92,7 +91,8 @@ stdenvNoCC.mkDerivation {
       --set NIXOS_SYSTEM_SETTINGS ${lib.getExe localPackages.system-settings-rs} \
       --set RINGO_DESKTOP_SCHEMA_DIR ${glassSchemaDir} \
       --set SPOTLIGHT_CODEX_CATALOG "$out/share/org.nixos.Spotlight/codex-ask-models.json" \
-      --prefix PATH : ${lib.makeBinPath [ curl codex antigravity-cli ]} \
+      --prefix PATH : ${lib.makeBinPath [ curl codex ]} \
+      --suffix PATH : /run/current-system/sw/bin \
       "''${gappsWrapperArgs[@]}"
     ln -s nix-spotlight "$out/bin/nix-spotlight-rs"
   '';
