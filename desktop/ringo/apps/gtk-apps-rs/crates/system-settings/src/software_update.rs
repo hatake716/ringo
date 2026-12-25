@@ -510,17 +510,21 @@ impl AnsiStreamParser {
     }
 }
 
+fn push_plain_events(parser: &mut AnsiStreamParser, out: &mut String, text: &str) {
+    for ev in parser.feed(text) {
+        match ev {
+            TerminalEvent::Append { text, .. } => out.push_str(&text),
+            TerminalEvent::Newline | TerminalEvent::CarriageReturn => out.push('\n'),
+            TerminalEvent::ClearCurrentLine => {}
+        }
+    }
+}
+
 /// Strip ANSI escapes and return plain printable text for progress/line parsing.
 fn strip_ansi(text: &str) -> String {
     let mut parser = AnsiStreamParser::new();
     let mut out = String::new();
-    for ev in parser.feed(text) {
-        match ev {
-            TerminalEvent::Append { text, .. } => out.push_str(&text),
-            TerminalEvent::Newline => out.push('\n'),
-            TerminalEvent::CarriageReturn | TerminalEvent::ClearCurrentLine => {}
-        }
-    }
+    push_plain_events(&mut parser, &mut out, text);
     out
 }
 
@@ -843,11 +847,47 @@ fn parse_nix_bracket_ratio(line: &str) -> Option<f64> {
 /// Extract the last `/nix/store/...` output path printed by `nix build --print-out-paths`.
 fn extract_built_store_path(output: &str) -> Option<String> {
     output
-        .lines()
+        .split(['\n', '\r'])
         .rev()
         .map(str::trim)
-        .find(|line| line.starts_with("/nix/store/") && !line.contains(char::is_whitespace))
+        .find(|line| {
+            line.starts_with("/nix/store/")
+                && !line.ends_with(".drv")
+                && !line.contains(char::is_whitespace)
+                && line.len() > "/nix/store/".len() + 33
+        })
         .map(str::to_string)
+}
+
+fn looks_like_network_error(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "could not resolve host",
+        "temporary failure in name resolution",
+        "failed to lookup address",
+        "name or service not known",
+        "network is unreachable",
+        "no route to host",
+        "connection refused",
+        "connection timed out",
+        "error sending request",
+        "dns error",
+        "unable to download",
+        "could not download",
+        "could not connect to server",
+        "failed to connect",
+        "host unreachable",
+        "unable to access 'https://",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+fn format_step_error(base_msg: String, output: &str) -> String {
+    if looks_like_network_error(output) {
+        format!("{base_msg}\nWi-Fi や有線 LAN などのネットワーク接続を確認してから再実行してください。")
+    } else {
+        base_msg
+    }
 }
 
 /// Returns true when `package-update sync-ringo` skipped overwriting because this
@@ -1070,6 +1110,7 @@ where
     let reader_exited = Arc::clone(&child_exited);
     let reader_handle = std::thread::spawn(move || {
         let mut decoder = Utf8StreamDecoder::default();
+        let mut ansi_parser = AnsiStreamParser::new();
         let mut collected = String::new();
         let mut buf = [0u8; 4096];
         let master_fd = master.as_raw_fd();
@@ -1107,7 +1148,7 @@ where
                         let slice = &buf[..n];
                         on_chunk(slice);
                         let decoded = decoder.push(slice);
-                        collected.push_str(&strip_ansi(&decoded));
+                        push_plain_events(&mut ansi_parser, &mut collected, &decoded);
                     }
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(err) if err.raw_os_error() == Some(libc::EIO) => {
@@ -1122,7 +1163,7 @@ where
         }
         let rem = decoder.flush();
         if !rem.is_empty() {
-            collected.push_str(&strip_ansi(&rem));
+            push_plain_events(&mut ansi_parser, &mut collected, &rem);
         }
         collected
     });
@@ -1367,9 +1408,12 @@ impl JobContext {
             false,
         )?;
         if res_user.exit_code != 0 {
-            return Err(format!(
-                "Flatpak（ユーザー）の更新に失敗しました（終了コード: {}）",
-                res_user.exit_code
+            return Err(format_step_error(
+                format!(
+                    "Flatpak（ユーザー）の更新に失敗しました（終了コード: {}）",
+                    res_user.exit_code
+                ),
+                &res_user.plain_output,
             ));
         }
         self.finish_phase("Flatpak（ユーザー）の更新完了");
@@ -1392,9 +1436,12 @@ impl JobContext {
             true,
         )?;
         if res_sys.exit_code != 0 {
-            return Err(format!(
-                "Flatpak（システム）の更新に失敗しました（終了コード: {}）",
-                res_sys.exit_code
+            return Err(format_step_error(
+                format!(
+                    "Flatpak（システム）の更新に失敗しました（終了コード: {}）",
+                    res_sys.exit_code
+                ),
+                &res_sys.plain_output,
             ));
         }
         self.finish_phase("Flatpak（システム）の更新完了");
@@ -1452,9 +1499,12 @@ impl JobContext {
                     bp.display()
                 ));
             }
-            return Err(format!(
-                "nix flake update に失敗しました（終了コード: {}）",
-                res.exit_code
+            return Err(format_step_error(
+                format!(
+                    "nix flake update に失敗しました（終了コード: {}）",
+                    res.exit_code
+                ),
+                &res.plain_output,
             ));
         }
 
@@ -1581,9 +1631,12 @@ impl JobContext {
             needs_root,
         )?;
         if sync_res.exit_code != 0 {
-            return Err(format!(
-                "GitHub (hatake716/ringo) からの Ringo 独自パッケージ同期に失敗しました（終了コード: {}）",
-                sync_res.exit_code
+            return Err(format_step_error(
+                format!(
+                    "GitHub (hatake716/ringo) からの Ringo 独自パッケージ同期に失敗しました（終了コード: {}）",
+                    sync_res.exit_code
+                ),
+                &sync_res.plain_output,
             ));
         }
         let synced_upstream = !sync_ringo_skipped_dev_repo(&sync_res.plain_output);
@@ -1622,9 +1675,12 @@ impl JobContext {
                 needs_root,
             )?;
             if all_res.exit_code != 0 {
-                return Err(format!(
-                    "独自パッケージの検証・更新に失敗しました（終了コード: {}）",
-                    all_res.exit_code
+                return Err(format_step_error(
+                    format!(
+                        "独自パッケージの検証・更新に失敗しました（終了コード: {}）",
+                        all_res.exit_code
+                    ),
+                    &all_res.plain_output,
                 ));
             }
             self.finish_phase("Ringo独自パッケージの更新確認完了");
@@ -1645,9 +1701,12 @@ impl JobContext {
             false,
         )?;
         if val_res.exit_code != 0 {
-            return Err(format!(
-                "独自パッケージ台帳の検証に失敗しました（終了コード: {}）",
-                val_res.exit_code
+            return Err(format_step_error(
+                format!(
+                    "独自パッケージ台帳の検証に失敗しました（終了コード: {}）",
+                    val_res.exit_code
+                ),
+                &val_res.plain_output,
             ));
         }
 
@@ -1664,9 +1723,12 @@ impl JobContext {
             false,
         )?;
         if check_res.exit_code != 0 {
-            return Err(format!(
-                "独自パッケージの更新確認に失敗しました（終了コード: {}）",
-                check_res.exit_code
+            return Err(format_step_error(
+                format!(
+                    "独自パッケージの更新確認に失敗しました（終了コード: {}）",
+                    check_res.exit_code
+                ),
+                &check_res.plain_output,
             ));
         }
 
@@ -1691,9 +1753,12 @@ impl JobContext {
             args.extend(upgradable);
             let upd_res = self.run_cmd(&pkg_upd, &args, Some(&self.nixos_dir), needs_root)?;
             if upd_res.exit_code != 0 {
-                return Err(format!(
-                    "独自パッケージの更新に失敗しました（終了コード: {}）",
-                    upd_res.exit_code
+                return Err(format_step_error(
+                    format!(
+                        "独自パッケージの更新に失敗しました（終了コード: {}）",
+                        upd_res.exit_code
+                    ),
+                    &upd_res.plain_output,
                 ));
             }
         }
@@ -1734,13 +1799,17 @@ impl JobContext {
             false,
         )?;
         if build_res.exit_code != 0 {
-            return Err(format!(
-                "nix build に失敗しました（終了コード: {}）",
-                build_res.exit_code
+            return Err(format_step_error(
+                format!(
+                    "nix build に失敗しました（終了コード: {}）",
+                    build_res.exit_code
+                ),
+                &build_res.plain_output,
             ));
         }
 
-        let built_path = extract_built_store_path(&build_res.plain_output);
+        let built_path = extract_built_store_path(&build_res.plain_output)
+            .filter(|p| Path::new(p).join("bin/switch-to-configuration").is_file());
         if let Some(ref store_path) = built_path {
             let current_sys = std::fs::canonicalize("/run/current-system").ok();
             let built_canon = std::fs::canonicalize(store_path).ok();
@@ -2869,5 +2938,60 @@ bar-app: 0.5.0 -> 0.6.0 (update)
         assert!(!sync_ringo_skipped_dev_repo(
             "Ringo リポジトリ (https://github.com/hatake716/ringo @ main aa92c5f505a8) は既に最新です。\n"
         ));
+    }
+
+    #[test]
+    fn pty_progress_bar_and_drv_lines_extract_real_store_path() {
+        let raw = concat!(
+            "\x1b[?25lbuilding \x1b[1m/nix/store/11111111111111111111111111111111-nixos-system-ringo-27.05.drv\x1b[0m",
+            "\x1b[K\r\x1b[K",
+            "building \x1b[1mnixos-system-ringo-27.05.20261216.23bf328\x1b[0m\x1b[0m\x1b[K\r\x1b[K\x1b[?25h",
+            "/nix/store/s929i9n19737r4z7vzap71kq1sbhb2hw-nixos-system-ringo-27.05.20261216.23bf328\r\n",
+            "building \x1b[1m/nix/store/22222222222222222222222222222222-other.drv\x1b[0m\r\n",
+        );
+        let plain = strip_ansi(raw);
+        assert_eq!(
+            extract_built_store_path(&plain).as_deref(),
+            Some("/nix/store/s929i9n19737r4z7vzap71kq1sbhb2hw-nixos-system-ringo-27.05.20261216.23bf328")
+        );
+
+        let mut parser = AnsiStreamParser::new();
+        let mut streamed = String::new();
+        let split_at = raw.find("\x1b[?25h").unwrap() + 3;
+        push_plain_events(&mut parser, &mut streamed, &raw[..split_at]);
+        push_plain_events(&mut parser, &mut streamed, &raw[split_at..]);
+        assert_eq!(
+            extract_built_store_path(&streamed).as_deref(),
+            Some("/nix/store/s929i9n19737r4z7vzap71kq1sbhb2hw-nixos-system-ringo-27.05.20261216.23bf328")
+        );
+
+        assert_eq!(
+            extract_built_store_path(
+                "/nix/store/11111111111111111111111111111111-foo.drv\n/nix/store/11111111111111111111111111111111\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn offline_network_error_hint_triggers_only_on_network_failures() {
+        let base = "同期に失敗しました（終了コード: 1）".to_string();
+        let dns_err = format_step_error(
+            base.clone(),
+            "error: error sending request for url (https://codeload.github.com/hatake716/ringo/tar.gz/main): client error (Connect): dns error: failed to lookup address information: Temporary failure in name resolution",
+        );
+        assert!(dns_err.contains("ネットワーク接続を確認"));
+
+        let curl_err = format_step_error(
+            base.clone(),
+            "fatal: unable to access 'https://github.com/NixOS/nixpkgs/': Could not resolve host: github.com",
+        );
+        assert!(curl_err.contains("ネットワーク接続を確認"));
+
+        let other_err = format_step_error(
+            base.clone(),
+            "error: hash mismatch in fixed-output derivation",
+        );
+        assert_eq!(other_err, base);
     }
 }

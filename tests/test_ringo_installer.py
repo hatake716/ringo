@@ -311,6 +311,22 @@ class RingoInstallerTests(unittest.TestCase):
             "ringo-flatpak-apply",
             (src_dir / "modules" / "flatpak.nix").read_text(encoding="utf-8"),
         )
+        # Confirm personal MAC/UUID/username defaults are sanitized in ISO flake-src
+        profile_txt = (src_dir / "modules" / "ringo-profile.nix").read_text(encoding="utf-8")
+        for needle in [
+            'blockedMac = strOpt ""',
+            'steamUuid = strOpt ""',
+            'backupUuid = strOpt ""',
+            'raidUuid = strOpt ""',
+            'arrayName = "ringo:backup"',
+        ]:
+            self.assertIn(needle, profile_txt)
+        install_cfg_txt = (src_dir / "lib" / "install-config.nix").read_text(encoding="utf-8")
+        self.assertIn('userName = getStr "userName" "ringo";', install_cfg_txt)
+        # Confirm latest ringo-terminal features are baked into ISO flake-src
+        term_nix = (src_dir / "pkgs" / "ringo-terminal-rs.nix").read_text(encoding="utf-8")
+        self.assertIn("ringo-terminal.fish", term_nix)
+        self.assertIn("toggle_sidebar", term_nix)
 
 
 if __name__ == "__main__":
