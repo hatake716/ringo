@@ -2,7 +2,7 @@
 #
 # 起動画面の見た目（Plymouth・静音起動）は ../desktop/ringo/modules/boot-splash.nix が持つ。
 
-{ config, lib, pkgs, ringoInstall, ... }:
+{ config, lib, pkgs, ringoInstall ? { }, ... }:
 
 let
   sp = config.ringo.spMode;
@@ -25,9 +25,10 @@ let
         && (vCfg.passthroughGpuPci != "" || gpuCfg.computeGpuPci != "")
       )
     );
-  isBios = ringoInstall.bootMode == "bios";
+  isBios = (ringoInstall.bootMode or "uefi") == "bios";
   isDualBoot = ringoInstall.dualBoot or false;
   efiMountPoint = ringoInstall.efiMountPoint or (if isDualBoot then "/boot/efi" else "/boot");
+  grubDev = ringoInstall.grubDevice or null;
   useGrub = isBios || isDualBoot;
 in
 {
@@ -49,7 +50,7 @@ in
     efiSupport = !isBios;
     device =
       if !isBios then "nodev"
-      else if ringoInstall.grubDevice != null then ringoInstall.grubDevice
+      else if grubDev != null then grubDev
       else "/dev/sda";
     useOSProber = isDualBoot;
     configurationLimit = 10;
@@ -69,16 +70,49 @@ in
   # Ringo 専用 Linux 7.4 カーネル (Win11 x86-64-v3・ゲーム/応答性特化・純 Rust BORE-RS スケジューラ)。
   boot.kernelPackages = pkgs.linuxPackagesFor pkgs.localPackages.linux-ringo;
 
-  # linux-ringo は CONFIG_ATA_SFF=n でレガシー PATA/IDE/旧 SATA を排除しているため、
-  # 全プロファイルで initrd の必須モジュール一覧からも除外する (ahci / nvme は維持)。
-  boot.initrd.availableKernelModules = {
-    ata_piix = lib.mkForce false;
-    pata_marvell = lib.mkForce false;
-    sata_nv = lib.mkForce false;
-    sata_sis = lib.mkForce false;
-    sata_uli = lib.mkForce false;
-    sata_via = lib.mkForce false;
-  };
+  # linux-ringo は CONFIG_FIREWIRE=n / CONFIG_ATA_SFF=n でレガシー FireWire / PATA /
+  # SFF-SATA を排除しているため、initrd の必須モジュール候補からも除外する (ahci / nvme は維持)。
+  boot.initrd.availableKernelModules = lib.genAttrs [
+    "ata_piix"
+    "ohci1394"
+    "sbp2"
+    "pata_ali"
+    "pata_amd"
+    "pata_artop"
+    "pata_atiixp"
+    "pata_efar"
+    "pata_hpt366"
+    "pata_hpt37x"
+    "pata_hpt3x2n"
+    "pata_hpt3x3"
+    "pata_it8213"
+    "pata_it821x"
+    "pata_jmicron"
+    "pata_marvell"
+    "pata_mpiix"
+    "pata_netcell"
+    "pata_ns87410"
+    "pata_oldpiix"
+    "pata_pcmcia"
+    "pata_pdc2027x"
+    "pata_rz1000"
+    "pata_serverworks"
+    "pata_sil680"
+    "pata_sis"
+    "pata_sl82c105"
+    "pata_triflex"
+    "pata_via"
+    "sata_nv"
+    "sata_promise"
+    "sata_qstor"
+    "sata_sil"
+    "sata_sis"
+    "sata_svw"
+    "sata_sx4"
+    "sata_uli"
+    "sata_via"
+    "sata_vsc"
+  ] (_: lib.mkForce false);
 
   # Wine / Proton / Steam から /dev/ntsync へ直接アクセス可能にする。
   services.udev.extraRules = ''

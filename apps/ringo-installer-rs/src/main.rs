@@ -20,7 +20,7 @@ use model::{
     default_region_for_timezone, validate_admin_name, validate_username,
 };
 use system::{
-    apply_console_keymap, detect_boot_mode, discover_all_esps, discover_disks,
+    apply_console_keymap, check_host_cpu, detect_boot_mode, discover_all_esps, discover_disks,
     eligible_free_targets, execute_install, inspect_disk_layout, list_all_timezones,
 };
 use term::{PromptOutcome, Screen, terminal_width};
@@ -35,6 +35,7 @@ const TOTAL_QA_STEPS: usize = 7;
 struct CliArgs {
     dry_run: bool,
     preview_banner: bool,
+    check_cpu: bool,
     flake_src: PathBuf,
     state_file: PathBuf,
     live_xkb_layout: Option<String>,
@@ -43,6 +44,7 @@ struct CliArgs {
 fn parse_args() -> Result<CliArgs, ExitCode> {
     let mut dry_run = false;
     let mut preview_banner = false;
+    let mut check_cpu = false;
     let mut flake_src = PathBuf::from("/etc/ringo-installer/flake-src");
     let mut state_file = PathBuf::from("/run/ringo-installer/state.env");
     let live_xkb_layout = env::var("RINGO_LIVE_XKB_LAYOUT").ok();
@@ -52,7 +54,7 @@ fn parse_args() -> Result<CliArgs, ExitCode> {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "ringo-installer {}\n\nUsage: ringo-installer [OPTIONS]\n  --dry-run             Run interactive Q&A without touching disks\n  --preview-banner      Print the top Ringo banner and exit\n  --flake-src <PATH>    Path to Ringo flake source directory\n  --state-file <PATH>   Path to resume state file for live keymap switching\n  --version             Show version",
+                    "ringo-installer {}\n\nUsage: ringo-installer [OPTIONS]\n  --dry-run             Run interactive Q&A without touching disks\n  --preview-banner      Print the top Ringo banner and exit\n  --check-cpu           Verify host CPU against linux-ringo Win11 x86-64-v3 baseline\n  --flake-src <PATH>    Path to Ringo flake source directory\n  --state-file <PATH>   Path to resume state file for live keymap switching\n  --version             Show version",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Err(ExitCode::SUCCESS);
@@ -63,6 +65,7 @@ fn parse_args() -> Result<CliArgs, ExitCode> {
             }
             "--dry-run" => dry_run = true,
             "--preview-banner" => preview_banner = true,
+            "--check-cpu" => check_cpu = true,
             "--flake-src" => {
                 let p = args.next().ok_or_else(|| {
                     eprintln!("--flake-src requires a path");
@@ -87,6 +90,7 @@ fn parse_args() -> Result<CliArgs, ExitCode> {
     Ok(CliArgs {
         dry_run,
         preview_banner,
+        check_cpu,
         flake_src,
         state_file,
         live_xkb_layout,
@@ -111,6 +115,26 @@ fn main() -> ExitCode {
             )
         );
         return ExitCode::SUCCESS;
+    }
+
+    if cli.check_cpu {
+        let res = check_host_cpu();
+        println!(
+            "CPU: {}\nVendor/Family/Model/Stepping: {} (0x{:x}/0x{:x}/0x{:x}){}\nStatus: {} ({})",
+            if res.model_name.is_empty() { "unknown" } else { res.model_name.as_str() },
+            if res.vendor.is_empty() { "unknown" } else { res.vendor.as_str() },
+            res.family,
+            res.model,
+            res.stepping,
+            if res.is_hypervisor { " [hypervisor]" } else { "" },
+            if res.supported { "SUPPORTED" } else { "UNSUPPORTED" },
+            res.reason_en,
+        );
+        return if res.supported {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
     }
 
     // Signal session wrapper that ringo-installer launched cleanly inside cage/terminal
@@ -1181,9 +1205,10 @@ fn format_summary(a: &InstallAnswers, t: Text, dry_run: bool) -> String {
             (m, b)
         }
     };
+    let cpu_line = check_host_cpu().summary_label(t.ja());
     if t.ja() {
         format!(
-            "  言語           : {} ({})\n  キーボード配列 : {}\n  タイムゾーン   : {}\n  地域           : {} ({})\n  ユーザー名     : {}\n  管理者         : {}\n  パスワード     : 設定済み\n  SPモード       : {}\n  初期アプリ     : {}\n  対象ディスク   : {}\n  導入方式       : {}\n  ブート構成     : {}{}",
+            "  言語           : {} ({})\n  キーボード配列 : {}\n  タイムゾーン   : {}\n  地域           : {} ({})\n  ユーザー名     : {}\n  管理者         : {}\n  パスワード     : 設定済み\n  SPモード       : {}\n  初期アプリ     : {}\n  カーネル       : {}\n  対象 CPU       : {}\n  対象ディスク   : {}\n  導入方式       : {}\n  ブート構成     : {}{}",
             match a.language { Language::Japanese => "日本語", Language::English => "English" },
             a.language.locale(),
             t.kb_label(a.keyboard),
@@ -1194,6 +1219,8 @@ fn format_summary(a: &InstallAnswers, t: Text, dry_run: bool) -> String {
             admin_line,
             t.sp_mode_summary(),
             t.initial_apps_summary(),
+            t.kernel_summary(),
+            cpu_line,
             disk_line,
             mode_line,
             boot_line,
@@ -1201,7 +1228,7 @@ fn format_summary(a: &InstallAnswers, t: Text, dry_run: bool) -> String {
         )
     } else {
         format!(
-            "  Language       : {} ({})\n  Keyboard       : {}\n  Timezone       : {}\n  Region         : {} ({})\n  Username       : {}\n  Administrator  : {}\n  Passwords      : Configured\n  SP Mode        : {}\n  Initial Apps   : {}\n  Target Disk    : {}\n  Install Mode   : {}\n  Bootloader     : {}{}",
+            "  Language       : {} ({})\n  Keyboard       : {}\n  Timezone       : {}\n  Region         : {} ({})\n  Username       : {}\n  Administrator  : {}\n  Passwords      : Configured\n  SP Mode        : {}\n  Initial Apps   : {}\n  Kernel         : {}\n  Host CPU       : {}\n  Target Disk    : {}\n  Install Mode   : {}\n  Bootloader     : {}{}",
             match a.language { Language::Japanese => "Japanese", Language::English => "English" },
             a.language.locale(),
             t.kb_label(a.keyboard),
@@ -1212,6 +1239,8 @@ fn format_summary(a: &InstallAnswers, t: Text, dry_run: bool) -> String {
             admin_line,
             t.sp_mode_summary(),
             t.initial_apps_summary(),
+            t.kernel_summary(),
+            cpu_line,
             disk_line,
             mode_line,
             boot_line,

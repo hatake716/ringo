@@ -26,6 +26,214 @@ pub fn detect_boot_mode() -> BootMode {
     }
 }
 
+const REQUIRED_WIN11_X86_64_V3_FLAGS: &[&str] = &[
+    "pni", "ssse3", "sse4_1", "sse4_2", "popcnt", "cx16", "lahf_lm", "movbe",
+    "xsave", "avx", "f16c", "fma", "abm", "bmi1", "avx2", "bmi2",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpuCheckResult {
+    pub supported: bool,
+    pub is_hypervisor: bool,
+    pub vendor: String,
+    pub model_name: String,
+    pub family: u32,
+    pub model: u32,
+    pub stepping: u32,
+    pub missing_flags: Vec<&'static str>,
+    pub reason_ja: String,
+    pub reason_en: String,
+}
+
+impl CpuCheckResult {
+    pub fn summary_label(&self, ja: bool) -> String {
+        let name = if !self.model_name.is_empty() {
+            self.model_name.as_str()
+        } else if !self.vendor.is_empty() {
+            self.vendor.as_str()
+        } else {
+            "x86_64 CPU"
+        };
+        if self.supported {
+            if self.is_hypervisor {
+                if ja {
+                    format!("{name} [VM] (✓ Windows 11 / x86-64-v3 対応)")
+                } else {
+                    format!("{name} [VM] (✓ Windows 11 / x86-64-v3 supported)")
+                }
+            } else if ja {
+                format!("{name} (✓ Windows 11 / x86-64-v3 対応)")
+            } else {
+                format!("{name} (✓ Windows 11 / x86-64-v3 supported)")
+            }
+        } else if ja {
+            format!("{name} (⚠ {})", self.reason_ja)
+        } else {
+            format!("{name} (⚠ {})", self.reason_en)
+        }
+    }
+}
+
+fn is_win11_cpu_model(vendor: &str, family: u32, model: u32, stepping: u32) -> bool {
+    match vendor {
+        "AuthenticAMD" => {
+            if family >= 0x19 {
+                true
+            } else {
+                family == 0x17 && model >= 0x08 && model != 0x11
+            }
+        }
+        "GenuineIntel" => {
+            if family > 6 {
+                return true;
+            }
+            if family != 6 {
+                return false;
+            }
+            match model {
+                0x8E | 0x9E => stepping >= 0x0A,
+                0x55 => stepping >= 0x04,
+                0x66 | 0x6A | 0x6C | 0x7D | 0x7E | 0x8C | 0x8D | 0x8F | 0x97 | 0x9A => true,
+                _ => model >= 0xA0,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Evaluates whether parsed `/proc/cpuinfo` satisfies `linux-ringo` (Win11 x86-64-v3 baseline).
+pub fn parse_cpuinfo_text(text: &str) -> CpuCheckResult {
+    let mut vendor = String::new();
+    let mut model_name = String::new();
+    let mut family: u32 = 0;
+    let mut model: u32 = 0;
+    let mut stepping: u32 = 0;
+    let mut flags: BTreeSet<String> = BTreeSet::new();
+    let mut saw_fields = false;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            if saw_fields {
+                break;
+            }
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key == "processor" && saw_fields {
+            break;
+        }
+        saw_fields = true;
+        match key {
+            "vendor_id" => vendor = val.to_string(),
+            "model name" => model_name = val.to_string(),
+            "cpu family" => family = val.parse::<u32>().unwrap_or(0),
+            "model" => model = val.parse::<u32>().unwrap_or(0),
+            "stepping" => stepping = val.parse::<u32>().unwrap_or(0),
+            "flags" => {
+                for tok in val.split_whitespace() {
+                    flags.insert(tok.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let is_hypervisor = flags.contains("hypervisor");
+    let missing_flags: Vec<&'static str> = REQUIRED_WIN11_X86_64_V3_FLAGS
+        .iter()
+        .copied()
+        .filter(|f| !flags.contains(*f))
+        .collect();
+
+    if vendor != "GenuineIntel" && vendor != "AuthenticAMD" {
+        let shown = if vendor.is_empty() { "unknown" } else { vendor.as_str() };
+        return CpuCheckResult {
+            supported: false,
+            is_hypervisor,
+            vendor: vendor.clone(),
+            model_name,
+            family,
+            model,
+            stepping,
+            missing_flags,
+            reason_ja: format!("未対応 CPU ベンダー ({shown}: Intel/AMD の Win11 対応 CPU が必須)"),
+            reason_en: format!("unsupported CPU vendor ({shown}: Win11 Intel/AMD required)"),
+        };
+    }
+
+    if !missing_flags.is_empty() {
+        let joined = missing_flags.join(", ");
+        return CpuCheckResult {
+            supported: false,
+            is_hypervisor,
+            vendor,
+            model_name,
+            family,
+            model,
+            stepping,
+            missing_flags,
+            reason_ja: format!("x86-64-v3 命令拡張不足 ({joined})"),
+            reason_en: format!("missing required x86-64-v3 flags ({joined})"),
+        };
+    }
+
+    if !is_hypervisor && !is_win11_cpu_model(&vendor, family, model, stepping) {
+        return CpuCheckResult {
+            supported: false,
+            is_hypervisor,
+            vendor: vendor.clone(),
+            model_name,
+            family,
+            model,
+            stepping,
+            missing_flags,
+            reason_ja: format!(
+                "Win11 非対応の旧世代 CPU (family=0x{family:x}, model=0x{model:x}, stepping=0x{stepping:x})"
+            ),
+            reason_en: format!(
+                "pre-Win11 CPU unsupported (family=0x{family:x}, model=0x{model:x}, stepping=0x{stepping:x})"
+            ),
+        };
+    }
+
+    CpuCheckResult {
+        supported: true,
+        is_hypervisor,
+        vendor,
+        model_name,
+        family,
+        model,
+        stepping,
+        missing_flags,
+        reason_ja: "Windows 11 対応 x86-64-v3 CPU を確認済み".to_string(),
+        reason_en: "verified Windows 11-compatible x86-64-v3 CPU".to_string(),
+    }
+}
+
+/// Checks `/proc/cpuinfo` against `linux-ringo`'s Windows 11 x86-64-v3 requirements.
+pub fn check_host_cpu() -> CpuCheckResult {
+    match fs::read_to_string("/proc/cpuinfo") {
+        Ok(text) => parse_cpuinfo_text(&text),
+        Err(err) => CpuCheckResult {
+            supported: false,
+            is_hypervisor: false,
+            vendor: String::new(),
+            model_name: String::new(),
+            family: 0,
+            model: 0,
+            stepping: 0,
+            missing_flags: Vec::new(),
+            reason_ja: format!("/proc/cpuinfo 読み取り失敗: {err}"),
+            reason_en: format!("failed to read /proc/cpuinfo: {err}"),
+        },
+    }
+}
+
 /// Detects the primary PCI display controller vendor (kept available for diagnostics).
 #[allow(dead_code)]
 pub fn detect_gpu_hint() -> Option<String> {
@@ -1810,5 +2018,58 @@ NAME="nvme0n1p5" PATH="/dev/nvme0n1p5" SIZE="1073741824" TYPE="part" FSTYPE="ntf
         assert!(!layout.has_existing_data);
         assert_eq!(layout.table, PartitionTable::None);
         assert!(layout.partitions.is_empty());
+    }
+
+    #[test]
+    fn win11_x86_64_v3_cpu_verification_matches_kernel_policy() {
+        let v3_flags = "fpu sse sse2 pni ssse3 sse4_1 sse4_2 popcnt cx16 lahf_lm movbe xsave avx f16c fma abm bmi1 avx2 bmi2";
+
+        // 1. AMD Ryzen 7 5700X3D (Zen 3, family 0x19) -> supported
+        let amd_zen3 = format!(
+            "processor\t: 0\nvendor_id\t: AuthenticAMD\ncpu family\t: 25\nmodel\t\t: 33\nmodel name\t: AMD Ryzen 7 5700X3D 8-Core Processor\nstepping\t: 2\nflags\t\t: {v3_flags}\n"
+        );
+        let res_amd = parse_cpuinfo_text(&amd_zen3);
+        assert!(res_amd.supported, "{res_amd:?}");
+        assert!(!res_amd.is_hypervisor);
+
+        // 2. Intel 8th Gen Coffee Lake (model 0x9E, stepping 10) -> supported
+        let intel_cfl = format!(
+            "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 158\nmodel name\t: Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz\nstepping\t: 10\nflags\t\t: {v3_flags}\n"
+        );
+        assert!(parse_cpuinfo_text(&intel_cfl).supported);
+
+        // 3. Intel 6th Gen Skylake (model 0x5E, pre-Win11 bare metal despite v3 flags) -> rejected
+        let intel_skl = format!(
+            "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 94\nmodel name\t: Intel(R) Core(TM) i7-6700K\nstepping\t: 3\nflags\t\t: {v3_flags}\n"
+        );
+        let res_skl = parse_cpuinfo_text(&intel_skl);
+        assert!(!res_skl.supported);
+        assert!(res_skl.missing_flags.is_empty());
+
+        // 4. AMD Zen 1 (family 0x17, model 1) -> rejected on bare metal
+        let amd_zen1 = format!(
+            "processor\t: 0\nvendor_id\t: AuthenticAMD\ncpu family\t: 23\nmodel\t\t: 1\nmodel name\t: AMD Ryzen 7 1700\nstepping\t: 1\nflags\t\t: {v3_flags}\n"
+        );
+        assert!(!parse_cpuinfo_text(&amd_zen1).supported);
+
+        // 5. KVM guest with x86-64-v3 + hypervisor flag -> supported regardless of model ID
+        let kvm_v3 = format!(
+            "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 60\nmodel name\t: QEMU Virtual CPU\nstepping\t: 1\nflags\t\t: {v3_flags} hypervisor\n"
+        );
+        let res_kvm = parse_cpuinfo_text(&kvm_v3);
+        assert!(res_kvm.supported);
+        assert!(res_kvm.is_hypervisor);
+
+        // 6. Missing avx2/bmi2 -> rejected
+        let missing_avx2 = "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 158\nstepping\t: 10\nflags\t\t: fpu sse sse2 pni ssse3 sse4_1 sse4_2 popcnt cx16 lahf_lm movbe xsave avx f16c fma abm bmi1\n";
+        let res_miss = parse_cpuinfo_text(missing_avx2);
+        assert!(!res_miss.supported);
+        assert_eq!(res_miss.missing_flags, vec!["avx2", "bmi2"]);
+
+        // 7. Unsupported vendor -> rejected
+        let other_vendor = format!(
+            "processor\t: 0\nvendor_id\t: CentaurHauls\ncpu family\t: 7\nmodel\t\t: 59\nstepping\t: 0\nflags\t\t: {v3_flags}\n"
+        );
+        assert!(!parse_cpuinfo_text(&other_vendor).supported);
     }
 }

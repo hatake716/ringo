@@ -7,7 +7,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "ringo-installer-rs";
-  version = "1.3.2";
+  version = "1.3.3";
 
   src = lib.cleanSourceWith {
     src = ../apps/ringo-installer-rs;
@@ -33,8 +33,8 @@ rustPlatform.buildRustPackage {
   installCheckPhase = ''
     runHook preInstallCheck
     test -x "$out/bin/ringo-installer"
-    "$out/bin/ringo-installer" --help > /dev/null
-    "$out/bin/ringo-installer" --version | grep -q "ringo-installer"
+    "$out/bin/ringo-installer" --help | grep -q -- --check-cpu
+    "$out/bin/ringo-installer" --version | grep -q "1.3.3"
     "$out/bin/ringo-installer" --preview-banner | grep -q "Ringo OS Installer"
     runHook postInstallCheck
   '';

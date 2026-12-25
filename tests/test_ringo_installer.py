@@ -167,14 +167,33 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertTrue(bin_path.is_file())
 
         # Empty disk #2 (/dev/sda): single-OS erase install with clean standard sp-mode-overrides.json
+        ver_proc = subprocess.run(
+            [str(bin_path), "--version"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("1.3.3", ver_proc.stdout)
+
+        cpu_proc = subprocess.run(
+            [str(bin_path), "--check-cpu"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertIn(cpu_proc.returncode, (0, 1))
+        self.assertIn("Status:", cpu_proc.stdout)
+
         stdin_empty = "1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n2\n1\n\n"
-        subprocess.run(
+        res_empty = subprocess.run(
             [str(bin_path), "--dry-run"],
             input=stdin_empty,
             capture_output=True,
             text=True,
             check=True,
         )
+        self.assertIn("linux-ringo", res_empty.stdout)
+        self.assertIn("BORE-RS", res_empty.stdout)
         sp_file = Path("/tmp/ringo-installer-dry-run/sp-mode-overrides.json")
         data = json.loads(sp_file.read_text(encoding="utf-8"))
         self.assertFalse(data["spModeEnabled"])
@@ -323,10 +342,32 @@ class RingoInstallerTests(unittest.TestCase):
             self.assertIn(needle, profile_txt)
         install_cfg_txt = (src_dir / "lib" / "install-config.nix").read_text(encoding="utf-8")
         self.assertIn('userName = getStr "userName" "ringo";', install_cfg_txt)
-        # Confirm latest ringo-terminal features are baked into ISO flake-src
+        # Confirm latest ringo-terminal features and linux-ringo kernel are baked into ISO flake-src
         term_nix = (src_dir / "pkgs" / "ringo-terminal-rs.nix").read_text(encoding="utf-8")
         self.assertIn("ringo-terminal.fish", term_nix)
         self.assertIn("toggle_sidebar", term_nix)
+
+        self.assertTrue((src_dir / "pkgs" / "linux-ringo.nix").is_file())
+        self.assertTrue((src_dir / "pkgs" / "linux-ringo" / "src" / "bore_rs.rs").is_file())
+        self.assertTrue((src_dir / "pkgs" / "linux-ringo" / "src" / "core.rs").is_file())
+        self.assertTrue((src_dir / "pkgs" / "linux-ringo" / "patches" / "0001-ringo-win11-x86-64-v3-cpu.patch").is_file())
+        boot_nix = (src_dir / "modules" / "boot.nix").read_text(encoding="utf-8")
+        self.assertIn("linux-ringo", boot_nix)
+        self.assertIn("ntsync", boot_nix)
+
+        # Confirm ringo-8gb uses dedicated 7.4.0-ringo kernel
+        mod_dir_proc = subprocess.run(
+            [
+                "nix",
+                "eval",
+                "--raw",
+                f"{REPO_ROOT}#nixosConfigurations.ringo-8gb.config.boot.kernelPackages.kernel.modDirVersion",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(mod_dir_proc.stdout.strip(), "7.4.0-ringo")
 
 
 if __name__ == "__main__":

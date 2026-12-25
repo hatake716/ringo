@@ -101,10 +101,10 @@ impl UpdateTarget {
                 "nixpkgs と home-manager（flake.lock）を更新し、nixos-rebuild switch まで実行"
             }
             UpdateTarget::RingoPackages => {
-                "GitHub (hatake716/ringo) から Ringo 独自パッケージ群・flake.lock・sources.json を同期し、バイナリキャッシュ優先で nixos-rebuild switch まで実行"
+                "GitHub (hatake716/ringo) から Ringo 独自パッケージ群・専用カーネル (linux-ringo / modules/boot.nix)・flake.lock・sources.json を同期し、バイナリキャッシュ優先で nixos-rebuild switch まで実行"
             }
             UpdateTarget::All => {
-                "Ringo独自パッケージ（GitHub + flake.lock）・Flatpak をまとめて更新し、バイナリキャッシュ優先で nixos-rebuild switch まで一括完了"
+                "Ringo独自パッケージ（専用カーネル linux-ringo・GitHub + flake.lock）・Flatpak をまとめて更新し、バイナリキャッシュ優先で nixos-rebuild switch まで一括完了"
             }
         }
     }

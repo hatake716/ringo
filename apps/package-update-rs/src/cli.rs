@@ -59,7 +59,7 @@ commands:
   build NAME...                             Build selected packages without activating
   flake-diff OLD_LOCK NEW_LOCK              Show nixpkgs / home-manager revision changes
   sync-ringo [--repo URL] [--branch B] [--check] [--force] [--keep-flake-lock]
-                                            Sync Ringo custom packages and upstream flake.lock from GitHub (hatake716/ringo)
+                                            Sync Ringo custom packages, custom kernel boot config (modules/boot.nix), and upstream flake.lock from GitHub (hatake716/ringo)
 ";
 
 fn parse_jobs(raw: &str) -> Result<usize, String> {

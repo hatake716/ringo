@@ -285,6 +285,10 @@ impl Text {
         }
     }
 
+    pub fn kernel_summary(&self) -> &'static str {
+        "Ringo Linux 7.4 (linux-ringo / Rust BORE-RS / Win11 x86-64-v3 / NTSYNC)"
+    }
+
     pub fn initial_apps_summary(&self) -> &'static str {
         if self.ja() {
             "Ringo 標準アプリ + Chromium・Codex・Claude Code・Antigravity (CLI & デスクトップ) + 基本 Flatpak 7 種"

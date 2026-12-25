@@ -1,7 +1,9 @@
 //! Synchronize Ringo custom packages (`pkgs/`, `desktop/`, `apps/` and direct recipe assets)
-//! from the public upstream GitHub repository (`https://github.com/hatake716/ringo`) while
-//! preserving machine-specific NixOS configuration (`hardware-configuration.nix`,
-//! `ringo-install.json`, `sp-mode-overrides.json`, `modules/`, `flake.nix`, `flake.lock`, etc.).
+//! together with the Ringo custom kernel boot module (`modules/boot.nix`, parameterized via
+//! `ringo-install.json` and `sp-mode-overrides.json`) from the public upstream GitHub repository
+//! (`https://github.com/hatake716/ringo`) while preserving machine-specific NixOS configuration
+//! (`hardware-configuration.nix`, `ringo-install.json`, `sp-mode-overrides.json`, user-edited
+//! `modules/*.nix`, `configuration.nix`, `flake.nix`, etc.).
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -25,12 +27,14 @@ use crate::repo::{flake_diff, inventory, load_metadata, update_lock};
 pub const DEFAULT_RINGO_REPO: &str = "https://github.com/hatake716/ringo";
 pub const DEFAULT_RINGO_BRANCH: &str = "main";
 pub const UPSTREAM_META_FILE: &str = ".ringo-upstream.json";
+pub const MANAGED_LAYOUT_VERSION: u32 = 2;
 pub const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Top-level or nested directories owned by Ringo custom packages & desktop environment.
 /// Mirrored cleanly from upstream (including upstream deletions/renames) without ever
-/// touching user-edited NixOS configuration (`modules/`, `hardware-configuration.nix`,
-/// `ringo-install.json`, `sp-mode-overrides.json`, `configuration.nix`, `flake.nix`, `flake.lock`).
+/// touching user-edited NixOS configuration (`modules/*.nix` except `modules/boot.nix`,
+/// `hardware-configuration.nix`, `ringo-install.json`, `sp-mode-overrides.json`,
+/// `configuration.nix`, `flake.nix`).
 pub const MANAGED_DIRS: &[&str] = &[
     "pkgs",
     "desktop",
@@ -38,8 +42,11 @@ pub const MANAGED_DIRS: &[&str] = &[
     "vms/googlebook-os/graphics/virglrenderer",
 ];
 
-/// Individual support files directly referenced by `pkgs/` or `desktop/` Nix recipes.
+/// Individual files owned by Ringo custom packages or the Ringo custom kernel boot setup.
+/// `modules/boot.nix` keeps existing Ringo installs upgraded to the latest `linux-ringo`
+/// kernel, `/dev/ntsync` udev rules, and initrd exclusions while honoring `ringo-install.json`.
 pub const MANAGED_FILES: &[&str] = &[
+    "modules/boot.nix",
     "restore/fan-studio/profiles.json",
     "docs/opencode-migration/files/opencode.template.json",
 ];
@@ -52,6 +59,7 @@ const REQUIRED_UPSTREAM_SENTINELS: &[&str] = &[
     "pkgs/sources.json",
     "desktop/ringo/default.nix",
     "apps/package-update-rs/Cargo.toml",
+    "modules/boot.nix",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +72,8 @@ pub struct RingoUpstreamMeta {
     pub rev: Option<String>,
     #[serde(rename = "syncedAt", skip_serializing_if = "Option::is_none", default)]
     pub synced_at: Option<String>,
+    #[serde(rename = "managedLayoutVersion", skip_serializing_if = "Option::is_none", default)]
+    pub managed_layout_version: Option<u32>,
 }
 
 fn default_schema_version() -> u32 {
@@ -825,11 +835,19 @@ pub async fn sync_ringo_packages(
     let remote_rev = transport.resolve_head_rev(&repo, &branch).await?;
     validate_commit_sha(&remote_rev)?;
 
+    let current_layout_version = existing_meta
+        .as_ref()
+        .and_then(|m| m.managed_layout_version)
+        .unwrap_or(0);
     let managed_present = MANAGED_DIRS
         .iter()
         .take(3)
         .all(|rel| root.join(rel).is_dir());
-    let up_to_date = current_rev.as_deref() == Some(remote_rev.as_str()) && managed_present;
+    let managed_files_present = MANAGED_FILES.iter().all(|rel| root.join(rel).is_file());
+    let up_to_date = current_rev.as_deref() == Some(remote_rev.as_str())
+        && managed_present
+        && managed_files_present
+        && current_layout_version >= MANAGED_LAYOUT_VERSION;
 
     if options.check_only {
         return Ok(SyncRingoOutcome::Checked {
@@ -891,6 +909,7 @@ pub async fn sync_ringo_packages(
         branch: branch.clone(),
         rev: Some(remote_rev.clone()),
         synced_at: Some(Utc::now().to_rfc3339()),
+        managed_layout_version: Some(MANAGED_LAYOUT_VERSION),
     };
     write_upstream_meta(root, &new_meta)?;
 
@@ -961,6 +980,7 @@ mod tests {
         fs::create_dir_all(dir.join("pkgs")).unwrap();
         fs::create_dir_all(dir.join("desktop/ringo")).unwrap();
         fs::create_dir_all(dir.join("apps/package-update-rs")).unwrap();
+        fs::create_dir_all(dir.join("modules")).unwrap();
         fs::create_dir_all(dir.join("restore/fan-studio")).unwrap();
         fs::create_dir_all(dir.join("docs/opencode-migration/files")).unwrap();
         fs::create_dir_all(dir.join("vms/googlebook-os/graphics/virglrenderer")).unwrap();
@@ -1012,6 +1032,7 @@ mod tests {
         )
         .unwrap();
         fs::write(dir.join("desktop/ringo/default.nix"), desktop_marker).unwrap();
+        fs::write(dir.join("modules/boot.nix"), format!("# boot: {desktop_marker}")).unwrap();
         fs::write(
             dir.join("apps/package-update-rs/Cargo.toml"),
             "[package]\nname = \"package-update-rs\"\n",
@@ -1124,10 +1145,14 @@ mod tests {
             other => panic!("expected Updated, got {other:?}"),
         }
 
-        // Managed Ringo paths updated & stale obsolete-pkg removed
+        // Managed Ringo paths & kernel boot module updated; stale obsolete-pkg removed
         assert_eq!(
             fs::read_to_string(root.join("desktop/ringo/default.nix")).unwrap(),
             "# new desktop\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("modules/boot.nix")).unwrap(),
+            "# boot: # new desktop\n"
         );
         assert!(root.join("pkgs/ringo-tour-rs.nix").is_file());
         assert!(!root.join("pkgs/obsolete-pkg.nix").exists());
@@ -1285,7 +1310,7 @@ mod tests {
             "# new\n"
         );
 
-        // Case 2: invalid JSON upstream flake.lock must roll back both desktop and flake.lock.
+        // Case 2: invalid JSON upstream flake.lock must roll back desktop, modules/boot.nix, and flake.lock.
         write_minimal_ringo_tree(&upstream_bad, "19.56994.1", None, "# broken\n");
         fs::write(upstream_bad.join("flake.lock"), "{not valid json").unwrap();
 
@@ -1299,6 +1324,71 @@ mod tests {
             fs::read_to_string(root.join("desktop/ringo/default.nix")).unwrap(),
             "# new\n"
         );
+        assert_eq!(
+            fs::read_to_string(root.join("modules/boot.nix")).unwrap(),
+            "# boot: # new\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn upgrades_legacy_meta_without_layout_version_and_syncs_linux_ringo_boot_module() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        std::env::set_var("XDG_STATE_HOME", &state_dir);
+
+        let root = tmp.path().join("legacy-client");
+        let upstream = tmp.path().join("upstream-kernel");
+
+        write_minimal_ringo_tree(&root, "19.56994.1", None, "# desktop v1\n");
+        fs::write(root.join("modules/boot.nix"), "# legacy nixpkgs kernel\n").unwrap();
+        fs::write(root.join("modules/packages.nix"), "# user custom packages\n").unwrap();
+        // Legacy `.ringo-upstream.json` matches SHA_NEW but predates `managedLayoutVersion`.
+        fs::write(
+            root.join(UPSTREAM_META_FILE),
+            format!(
+                "{{\"schemaVersion\":1,\"repo\":\"{DEFAULT_RINGO_REPO}\",\"branch\":\"main\",\"rev\":\"{SHA_NEW}\"}}\n"
+            ),
+        )
+        .unwrap();
+
+        write_minimal_ringo_tree(&upstream, "19.56994.1", None, "# desktop v1\n");
+        fs::write(
+            upstream.join("modules/boot.nix"),
+            "boot.kernelPackages = pkgs.linuxPackagesFor pkgs.localPackages.linux-ringo;\n",
+        )
+        .unwrap();
+        fs::write(upstream.join("modules/packages.nix"), "# upstream default\n").unwrap();
+
+        let transport = MockTransport::new(SHA_NEW, upstream);
+        let outcome = sync_ringo_packages(&root, &SyncRingoOptions::default(), &transport)
+            .await
+            .unwrap();
+        match outcome {
+            SyncRingoOutcome::Updated { updated_paths, .. } => {
+                assert!(updated_paths.contains(&"modules/boot.nix".to_string()));
+            }
+            other => panic!("expected Updated on legacy layout metadata, got {other:?}"),
+        }
+
+        assert!(
+            fs::read_to_string(root.join("modules/boot.nix"))
+                .unwrap()
+                .contains("pkgs.localPackages.linux-ringo")
+        );
+        // User-owned modules remain untouched.
+        assert_eq!(
+            fs::read_to_string(root.join("modules/packages.nix")).unwrap(),
+            "# user custom packages\n"
+        );
+        let saved = read_upstream_meta(&root).unwrap();
+        assert_eq!(saved.managed_layout_version, Some(MANAGED_LAYOUT_VERSION));
+
+        // Subsequent sync with same SHA and current layout version skips cleanly.
+        let second = sync_ringo_packages(&root, &SyncRingoOptions::default(), &transport)
+            .await
+            .unwrap();
+        assert!(matches!(second, SyncRingoOutcome::AlreadyUpToDate { .. }));
+        assert_eq!(transport.fetches.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
