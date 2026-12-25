@@ -13,7 +13,7 @@
 
 use chrono::{Datelike, Weekday};
 use cosmic_text::{Attrs, Buffer, Color as TextColor, FontSystem, Metrics, Shaping, SwashCache};
-use ringo_ipc::{AppearanceMode, RectI32, WindowSnapshot, WorkspaceSnapshot};
+use ringo_ipc::{AppearanceMode, OverviewMode, RectI32, WindowSnapshot, WorkspaceSnapshot};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
@@ -32,6 +32,13 @@ pub const OVERVIEW_PILL_H: f32 = 84.0;
 pub const OVERVIEW_PILL_GAP: f32 = 16.0;
 pub const OVERVIEW_ADD_W: f32 = 56.0;
 pub const OVERVIEW_DRAG_THRESHOLD_PX: f64 = 8.0;
+
+/// Left-edge vertical row strip constants for Standard Mission Control Overview.
+pub const OVERVIEW_VSTRIP_X: f32 = 24.0;
+pub const OVERVIEW_VSTRIP_W: f32 = 132.0;
+pub const OVERVIEW_VSTRIP_PILL_H: f32 = 72.0;
+pub const OVERVIEW_VSTRIP_GAP: f32 = 14.0;
+pub const OVERVIEW_VSTRIP_ADD_H: f32 = 42.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverviewStripHit {
@@ -90,18 +97,33 @@ impl OverviewSpacesStripGeometry {
         }
         None
     }
+
+    pub fn contains_scroll_area(&self, rx: f32, ry: f32) -> bool {
+        let right = self.add_x + self.add_w + 16.0;
+        rx >= (self.start_x - 16.0).max(0.0)
+            && rx <= right
+            && ry >= self.bar_y - 8.0
+            && ry <= self.bar_y + self.pill_h + 28.0
+    }
 }
 
 pub fn compute_overview_spaces_strip(
     out_w: f32,
     workspace_count: usize,
 ) -> OverviewSpacesStripGeometry {
-    let pill_w = OVERVIEW_PILL_W;
+    let mut pill_w = OVERVIEW_PILL_W;
     let pill_h = OVERVIEW_PILL_H;
-    let gap = OVERVIEW_PILL_GAP;
+    let mut gap = OVERVIEW_PILL_GAP;
     let add_w = OVERVIEW_ADD_W;
     let count = workspace_count.max(1);
-    let total_w = count as f32 * pill_w + count as f32 * gap + add_w;
+    let max_w = (out_w - 48.0).max(200.0);
+    let mut total_w = count as f32 * pill_w + count as f32 * gap + add_w;
+    if total_w > max_w {
+        gap = 10.0;
+        let avail = (max_w - add_w - count as f32 * gap).max(count as f32 * 72.0);
+        pill_w = (avail / count as f32).clamp(72.0, OVERVIEW_PILL_W);
+        total_w = count as f32 * pill_w + count as f32 * gap + add_w;
+    }
     let start_x = ((out_w - total_w) * 0.5).max(24.0);
     let bar_y = OVERVIEW_BAR_Y;
     let add_x = start_x + count as f32 * (pill_w + gap);
@@ -117,6 +139,119 @@ pub fn compute_overview_spaces_strip(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverviewVerticalStripHit {
+    Row(usize),
+    CloseRow(usize),
+    AddRow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverviewVerticalStripGeometry {
+    pub x: f32,
+    pub start_y: f32,
+    pub pill_w: f32,
+    pub pill_h: f32,
+    pub gap: f32,
+    pub add_y: f32,
+    pub add_h: f32,
+    pub count: usize,
+}
+
+impl OverviewVerticalStripGeometry {
+    pub fn pill_rect(&self, row: usize) -> (f32, f32, f32, f32) {
+        let py = self.start_y + row as f32 * (self.pill_h + self.gap);
+        (self.x, py, self.pill_w, self.pill_h)
+    }
+
+    pub fn close_center(&self, row: usize) -> (f32, f32) {
+        let (px, py, pw, _) = self.pill_rect(row);
+        (px + pw - 10.0, py + 10.0)
+    }
+
+    pub fn add_rect(&self) -> (f32, f32, f32, f32) {
+        (self.x, self.add_y, self.pill_w, self.add_h)
+    }
+
+    pub fn hit_test_click(&self, rx: f32, ry: f32, row_can_close: &[bool]) -> Option<OverviewVerticalStripHit> {
+        for r in 0..self.count {
+            if row_can_close.get(r).copied().unwrap_or(false) {
+                let (cx, cy) = self.close_center(r);
+                if (rx - cx).hypot(ry - cy) <= 10.0 {
+                    return Some(OverviewVerticalStripHit::CloseRow(r));
+                }
+            }
+            let (px, py, pw, ph) = self.pill_rect(r);
+            if rx >= px && rx <= px + pw && ry >= py && ry <= py + ph {
+                return Some(OverviewVerticalStripHit::Row(r));
+            }
+        }
+        let (ax, ay, aw, ah) = self.add_rect();
+        if rx >= ax && rx <= ax + aw && ry >= ay && ry <= ay + ah {
+            return Some(OverviewVerticalStripHit::AddRow);
+        }
+        None
+    }
+
+    pub fn hit_test_drop(&self, rx: f32, ry: f32) -> Option<OverviewVerticalStripHit> {
+        if rx < self.x - 10.0 || rx > self.x + self.pill_w + 18.0 {
+            return None;
+        }
+        for r in 0..self.count {
+            let (_, py, _, ph) = self.pill_rect(r);
+            if ry >= py - 5.0 && ry <= py + ph + 5.0 {
+                return Some(OverviewVerticalStripHit::Row(r));
+            }
+        }
+        let (_, ay, _, ah) = self.add_rect();
+        if ry >= ay - 5.0 && ry <= ay + ah + 8.0 {
+            return Some(OverviewVerticalStripHit::AddRow);
+        }
+        None
+    }
+
+    pub fn contains_scroll_area(&self, rx: f32, ry: f32) -> bool {
+        rx >= 0.0
+            && rx <= self.x + self.pill_w + 20.0
+            && ry >= self.start_y - 16.0
+            && ry <= self.add_y + self.add_h + 24.0
+    }
+}
+
+pub fn compute_overview_vertical_strip(
+    out_h: f32,
+    row_count: usize,
+) -> OverviewVerticalStripGeometry {
+    let min_y = OVERVIEW_BAR_Y + OVERVIEW_PILL_H + 44.0;
+    let max_bottom = (out_h - 44.0).max(min_y + 140.0);
+    let avail_h = (max_bottom - min_y).max(140.0);
+    let count = row_count.max(1);
+
+    let mut pill_h = OVERVIEW_VSTRIP_PILL_H;
+    let mut gap = OVERVIEW_VSTRIP_GAP;
+    let mut add_h = OVERVIEW_VSTRIP_ADD_H;
+    let mut total_h = count as f32 * pill_h + count as f32 * gap + add_h;
+    if total_h > avail_h {
+        gap = (OVERVIEW_VSTRIP_GAP * 0.6).max(6.0);
+        add_h = 34.0_f32.min(avail_h * 0.16).max(26.0);
+        pill_h = ((avail_h - add_h - count as f32 * gap) / count as f32).clamp(36.0, OVERVIEW_VSTRIP_PILL_H);
+        total_h = count as f32 * pill_h + count as f32 * gap + add_h;
+    }
+
+    let start_y = min_y + ((avail_h - total_h) * 0.5).max(0.0);
+    let add_y = start_y + count as f32 * (pill_h + gap);
+    OverviewVerticalStripGeometry {
+        x: OVERVIEW_VSTRIP_X,
+        start_y,
+        pill_w: OVERVIEW_VSTRIP_W,
+        pill_h,
+        gap,
+        add_y,
+        add_h,
+        count,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverviewDropTarget {
     Workspace {
@@ -126,10 +261,202 @@ pub enum OverviewDropTarget {
     NewWorkspace {
         output_name: String,
     },
+    NewWorkspaceInRow {
+        output_name: String,
+        row: usize,
+    },
+    NewWorkspaceRow {
+        output_name: String,
+    },
     MonitorWorkspace {
         output_name: String,
         workspace: usize,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AllWorkspacesCell {
+    pub row: usize,
+    pub col: usize,
+    pub flat_index: usize,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllWorkspacesHit {
+    Cell(usize),
+    AddInRow(usize),
+    AddRow,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AllWorkspacesGridGeometry {
+    pub cells: Vec<AllWorkspacesCell>,
+    pub row_add_buttons: Vec<(usize, f32, f32, f32, f32)>,
+    pub row_labels: Vec<(usize, f32, f32)>,
+    pub add_row_button: (f32, f32, f32, f32),
+    pub card_w: f32,
+    pub card_h: f32,
+}
+
+impl AllWorkspacesGridGeometry {
+    pub fn cell_for_workspace(&self, flat_index: usize) -> Option<&AllWorkspacesCell> {
+        self.cells.iter().find(|c| c.flat_index == flat_index)
+    }
+
+    pub fn hit_test_click(&self, rx: f32, ry: f32) -> Option<AllWorkspacesHit> {
+        for cell in &self.cells {
+            if rx >= cell.x && rx <= cell.x + cell.w && ry >= cell.y && ry <= cell.y + cell.h {
+                return Some(AllWorkspacesHit::Cell(cell.flat_index));
+            }
+        }
+        for &(row, ax, ay, aw, ah) in &self.row_add_buttons {
+            if rx >= ax && rx <= ax + aw && ry >= ay && ry <= ay + ah {
+                return Some(AllWorkspacesHit::AddInRow(row));
+            }
+        }
+        let (bx, by, bw, bh) = self.add_row_button;
+        if rx >= bx && rx <= bx + bw && ry >= by && ry <= by + bh {
+            return Some(AllWorkspacesHit::AddRow);
+        }
+        None
+    }
+
+    pub fn hit_test_drop(&self, rx: f32, ry: f32) -> Option<AllWorkspacesHit> {
+        for cell in &self.cells {
+            if rx >= cell.x - 6.0
+                && rx <= cell.x + cell.w + 6.0
+                && ry >= cell.y - 6.0
+                && ry <= cell.y + cell.h + 24.0
+            {
+                return Some(AllWorkspacesHit::Cell(cell.flat_index));
+            }
+        }
+        for &(row, ax, ay, aw, ah) in &self.row_add_buttons {
+            if rx >= ax - 6.0 && rx <= ax + aw + 6.0 && ry >= ay - 6.0 && ry <= ay + ah + 6.0 {
+                return Some(AllWorkspacesHit::AddInRow(row));
+            }
+        }
+        let (bx, by, bw, bh) = self.add_row_button;
+        if rx >= bx - 8.0 && rx <= bx + bw + 8.0 && ry >= by - 6.0 && ry <= by + bh + 8.0 {
+            return Some(AllWorkspacesHit::AddRow);
+        }
+        None
+    }
+}
+
+pub fn compute_all_workspaces_grid(
+    out_w: f32,
+    out_h: f32,
+    workspaces: &[WorkspaceSnapshot],
+) -> AllWorkspacesGridGeometry {
+    let row_count = workspaces.iter().map(|w| w.row + 1).max().unwrap_or(1);
+    let mut rows: Vec<Vec<&WorkspaceSnapshot>> = vec![Vec::new(); row_count];
+    for ws in workspaces {
+        if ws.row < rows.len() {
+            rows[ws.row].push(ws);
+        }
+    }
+    for row in &mut rows {
+        row.sort_by_key(|w| w.col);
+    }
+    let max_cols = rows.iter().map(|r| r.len().max(1)).max().unwrap_or(1);
+
+    let header_bottom = 84.0_f32;
+    let bottom_pad = 24.0_f32;
+    let add_row_h = 40.0_f32;
+    let add_row_gap = 18.0_f32;
+    let label_col_w = 64.0_f32;
+    let left_pad = 28.0_f32;
+    let right_pad = 28.0_f32;
+    let row_add_w = 48.0_f32;
+    let col_gap = 20.0_f32;
+    let row_gap = 34.0_f32;
+
+    let avail_w = (out_w - left_pad - label_col_w - col_gap - row_add_w - right_pad).max(160.0);
+    let avail_h = (out_h - header_bottom - add_row_gap - add_row_h - bottom_pad).max(120.0);
+
+    let max_cw = ((avail_w - max_cols.saturating_sub(1) as f32 * col_gap) / max_cols as f32).max(40.0);
+    let max_ch =
+        ((avail_h - row_count.saturating_sub(1) as f32 * row_gap - 24.0) / row_count as f32).max(32.0);
+    let scale = (max_cw / out_w.max(1.0))
+        .min(max_ch / out_h.max(1.0))
+        .min(0.56)
+        .max(0.06);
+    let card_w = out_w.max(1.0) * scale;
+    let card_h = out_h.max(1.0) * scale;
+
+    let cards_span_w = max_cols as f32 * card_w + max_cols.saturating_sub(1) as f32 * col_gap;
+    let block_w = label_col_w + cards_span_w + col_gap + row_add_w;
+    let block_x = left_pad + (((out_w - left_pad - right_pad) - block_w) * 0.5).max(0.0);
+    let cards_start_x = block_x + label_col_w;
+
+    let matrix_h = row_count as f32 * card_h + row_count.saturating_sub(1) as f32 * row_gap + 24.0;
+    let total_v = matrix_h + add_row_gap + add_row_h;
+    let avail_v = (out_h - header_bottom - bottom_pad).max(total_v);
+    let start_y = header_bottom + ((avail_v - total_v) * 0.5).max(0.0);
+
+    let mut cells = Vec::with_capacity(workspaces.len());
+    let mut row_add_buttons = Vec::with_capacity(row_count);
+    let mut row_labels = Vec::with_capacity(row_count);
+
+    for (r, row) in rows.iter().enumerate() {
+        let ry = start_y + r as f32 * (card_h + row_gap);
+        row_labels.push((r, block_x, ry + card_h * 0.5 - 8.0));
+        for (c, ws) in row.iter().enumerate() {
+            let cx = cards_start_x + c as f32 * (card_w + col_gap);
+            cells.push(AllWorkspacesCell {
+                row: r,
+                col: ws.col,
+                flat_index: ws.index,
+                x: cx,
+                y: ry,
+                w: card_w,
+                h: card_h,
+            });
+        }
+        let add_x = cards_start_x + row.len() as f32 * (card_w + col_gap);
+        row_add_buttons.push((r, add_x, ry, row_add_w, card_h));
+    }
+
+    let add_row_y = start_y + matrix_h + add_row_gap;
+    let add_row_w = cards_span_w.clamp(180.0, 320.0);
+    let add_row_x = cards_start_x + ((cards_span_w - add_row_w) * 0.5).max(0.0);
+
+    AllWorkspacesGridGeometry {
+        cells,
+        row_add_buttons,
+        row_labels,
+        add_row_button: (add_row_x, add_row_y, add_row_w, add_row_h),
+        card_w,
+        card_h,
+    }
+}
+
+pub fn compute_window_rect_in_cell(
+    cell: &AllWorkspacesCell,
+    win_rect_abs: RectI32,
+    win_mon_geo: RectI32,
+) -> (f32, f32, f32, f32, f32) {
+    let inner_pad = 3.0_f32;
+    let inner_x = cell.x + inner_pad;
+    let inner_y = cell.y + inner_pad;
+    let inner_w = (cell.w - inner_pad * 2.0).max(8.0);
+    let inner_h = (cell.h - inner_pad * 2.0).max(8.0);
+    let mon_w = win_mon_geo.width.max(1) as f32;
+    let mon_h = win_mon_geo.height.max(1) as f32;
+    let scale = (inner_w / mon_w).min(inner_h / mon_h).clamp(0.02, 0.75);
+
+    let rel_x = (win_rect_abs.x - win_mon_geo.x) as f32;
+    let rel_y = (win_rect_abs.y - win_mon_geo.y) as f32;
+    let win_w = (win_rect_abs.width.max(32) as f32 * scale).min(inner_w);
+    let win_h = (win_rect_abs.height.max(32) as f32 * scale).min(inner_h);
+    let px = (inner_x + rel_x * scale).clamp(inner_x, (inner_x + inner_w - win_w).max(inner_x));
+    let py = (inner_y + rel_y * scale).clamp(inner_y, (inner_y + inner_h - win_h).max(inner_y));
+    (px, py, win_w, win_h, scale)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -200,14 +527,15 @@ pub fn compute_overview_window_slot(
     let count = total.max(1);
     let cols = (count as f32).sqrt().ceil() as usize;
     let rows = (count + cols - 1) / cols;
+    let left_margin = OVERVIEW_VSTRIP_X + OVERVIEW_VSTRIP_W + 36.0;
     let area_y = OVERVIEW_BAR_Y + OVERVIEW_PILL_H + 52.0;
     let area_h = (out_h - area_y - 72.0).max(160.0);
-    let area_w = (out_w - 120.0).max(200.0);
+    let area_w = (out_w - left_margin - 60.0).max(200.0);
     let cell_w = area_w / cols as f32;
     let cell_h = area_h / rows as f32;
     let col = idx % cols;
     let row = idx / cols;
-    let cx = 60.0 + col as f32 * cell_w + 18.0;
+    let cx = left_margin + col as f32 * cell_w + 18.0;
     let cy = area_y + row as f32 * cell_h + 18.0;
     let cw = (cell_w - 36.0).max(80.0);
     let ch = (cell_h - 48.0).max(60.0);
@@ -296,6 +624,8 @@ pub struct FocusHintOverlay {
 #[derive(Debug, Default)]
 pub struct OverlayState {
     pub overview_active: bool,
+    pub overview_mode: OverviewMode,
+    pub render_overview_mode: OverviewMode,
     pub overview_drag: Option<OverviewDragState>,
     pub app_grid_active: bool,
     pub app_grid_page: usize,
@@ -327,6 +657,38 @@ impl OverlayState {
             drag.dragging
         } else {
             false
+        }
+    }
+
+    pub fn set_overview_mode(&mut self, mode: OverviewMode) -> bool {
+        self.overview_mode = mode;
+        self.overview_active = mode != OverviewMode::Closed;
+        if mode != OverviewMode::Closed {
+            self.render_overview_mode = mode;
+        }
+        let cleared_drag = if !self.overview_active {
+            self.clear_overview_drag()
+        } else {
+            if let Some(d) = self.overview_drag.as_mut() {
+                d.hovered_target = None;
+            }
+            false
+        };
+        self.bump();
+        cleared_drag
+    }
+
+    pub fn effective_overview_mode(&self) -> OverviewMode {
+        if self.overview_active {
+            match self.overview_mode {
+                OverviewMode::Closed => OverviewMode::Standard,
+                other => other,
+            }
+        } else {
+            match self.render_overview_mode {
+                OverviewMode::Closed => OverviewMode::Standard,
+                other => other,
+            }
         }
     }
 
@@ -403,6 +765,7 @@ impl OverlayState {
     pub fn begin_lock(&mut self) {
         self.locked = true;
         self.overview_active = false;
+        self.overview_mode = OverviewMode::Closed;
         self.overview_drag = None;
         self.app_grid_active = false;
         self.switcher_active = false;
@@ -492,24 +855,35 @@ impl OverlayState {
         } else {
             String::new()
         };
+        let effective_ov_mode = self.effective_overview_mode();
+        let active_row = workspaces
+            .iter()
+            .find(|w| w.index == active_ws)
+            .map(|w| w.row)
+            .unwrap_or(0);
         let ov_key = if self.overview_active {
-            let mut s = format!("|ows={active_ws}|ws=[");
+            let mut s = format!("|ovm={effective_ov_mode:?}|orow={active_row}|ows={active_ws}|ws=[");
             for ws in workspaces {
                 s.push_str(&format!(
-                    "{}:{}:{}:{},",
-                    ws.index, ws.name, ws.is_fullscreen_space as u8, ws.window_count
+                    "{}:{}:{}:{}:{}:{},",
+                    ws.index, ws.row, ws.col, ws.name, ws.is_fullscreen_space as u8, ws.window_count
                 ));
             }
             s.push_str("]|win=[");
             for win in windows {
-                if win.workspace == active_ws
-                    && !win.minimized
-                    && !crate::wm::is_desktop_icons_window(&win.app_id)
-                    && (win.monitor.is_empty() || win.monitor == output_name)
-                {
+                let include = if effective_ov_mode == OverviewMode::AllWorkspaces {
+                    !win.minimized && !crate::wm::is_desktop_icons_window(&win.app_id)
+                } else {
+                    win.workspace == active_ws
+                        && !win.minimized
+                        && !crate::wm::is_desktop_icons_window(&win.app_id)
+                        && (win.monitor.is_empty() || win.monitor == output_name)
+                };
+                if include {
                     s.push_str(&format!(
-                        "{}:{}:{}x{}:{},",
+                        "{}:{}:{}:{}x{}:{},",
                         win.id,
+                        win.workspace,
                         win.focused as u8,
                         win.rect.width,
                         win.rect.height,
@@ -561,17 +935,31 @@ impl OverlayState {
         if self.locked {
             draw_lock_screen(&mut pixmap, self, accent, font_sys, swash);
         } else if self.overview_active {
-            draw_overview(
-                &mut pixmap,
-                output_name,
-                workspaces,
-                active_ws,
-                windows,
-                self.overview_drag.as_ref(),
-                accent,
-                font_sys,
-                swash,
-            );
+            if effective_ov_mode == OverviewMode::AllWorkspaces {
+                draw_all_workspaces_overview(
+                    &mut pixmap,
+                    output_name,
+                    workspaces,
+                    active_ws,
+                    windows,
+                    self.overview_drag.as_ref(),
+                    accent,
+                    font_sys,
+                    swash,
+                );
+            } else {
+                draw_overview(
+                    &mut pixmap,
+                    output_name,
+                    workspaces,
+                    active_ws,
+                    windows,
+                    self.overview_drag.as_ref(),
+                    accent,
+                    font_sys,
+                    swash,
+                );
+            }
         } else if self.app_grid_active {
             draw_app_grid(&mut pixmap, self.app_grid_page, accent, font_sys, swash);
         } else if self.switcher_active {
@@ -1319,17 +1707,29 @@ fn draw_overview(
     pixmap.fill(Color::from_rgba8(12, 14, 20, 140));
 
     let active_drag = overview_drag.filter(|d| d.dragging);
+    let active_row = workspaces
+        .iter()
+        .find(|ws| ws.index == active_ws)
+        .map(|ws| ws.row)
+        .unwrap_or(0);
+    let row_count = workspaces.iter().map(|ws| ws.row + 1).max().unwrap_or(1);
+    let mut row_spaces: Vec<&WorkspaceSnapshot> = workspaces
+        .iter()
+        .filter(|ws| ws.row == active_row)
+        .collect();
+    row_spaces.sort_by_key(|ws| ws.col);
 
-    // Top Spaces bar (macOS Mission Control style, positioned cleanly below 32px Menu Bar) + trailing "+" New Space button.
-    let strip = compute_overview_spaces_strip(w, workspaces.len());
+    // Top Spaces bar (active row horizontal desktops) + trailing "+" New Space button.
+    let strip = compute_overview_spaces_strip(w, row_spaces.len());
     let pill_w = strip.pill_w;
     let pill_h = strip.pill_h;
     let add_w = strip.add_w;
     let bar_y = strip.bar_y;
 
-    for (i, ws) in workspaces.iter().enumerate() {
-        let (px, _, _, _) = strip.pill_rect(i);
-        let active = i == active_ws;
+    for (col_idx, ws) in row_spaces.iter().enumerate() {
+        let (px, _, _, _) = strip.pill_rect(col_idx);
+        let flat_i = ws.index;
+        let active = flat_i == active_ws;
         let is_drop_target = active_drag.is_some_and(|d| {
             matches!(
                 &d.hovered_target,
@@ -1339,10 +1739,11 @@ fn draw_overview(
                 }) | Some(OverviewDropTarget::MonitorWorkspace {
                     output_name: o,
                     workspace
-                }) if o == output_name && *workspace == i
+                }) if o == output_name && *workspace == flat_i
             )
         });
-        let is_valid_target = active_drag.is_some_and(|d| !ws.is_fullscreen_space && d.source_workspace != i);
+        let is_valid_target =
+            active_drag.is_some_and(|d| !ws.is_fullscreen_space && d.source_workspace != flat_i);
         let (fill, stroke) = if is_drop_target {
             (
                 Color::from_rgba8(38, 41, 50, 232),
@@ -1390,7 +1791,7 @@ fn draw_overview(
         // Subtle mini window-count pills inside each Space thumbnail.
         let win_count = windows
             .iter()
-            .filter(|win| win.workspace == i && !win.minimized)
+            .filter(|win| win.workspace == flat_i && !win.minimized)
             .count();
         if win_count > 0 {
             let badge = format!("{win_count}");
@@ -1475,19 +1876,224 @@ fn draw_overview(
         swash,
     );
 
-    // Multi-monitor Overview area drop zone highlight.
+    // Left-edge vertical row strip (shows all rows vertically + downward "+" button).
+    let vstrip = compute_overview_vertical_strip(h, row_count);
+    for r in 0..row_count {
+        let (vx, vy, vw, vh) = vstrip.pill_rect(r);
+        let mut r_spaces: Vec<&WorkspaceSnapshot> =
+            workspaces.iter().filter(|ws| ws.row == r).collect();
+        r_spaces.sort_by_key(|ws| ws.col);
+        let row_win_count: usize = r_spaces
+            .iter()
+            .map(|rs| {
+                windows
+                    .iter()
+                    .filter(|win| win.workspace == rs.index && !win.minimized)
+                    .count()
+                    .max(rs.window_count)
+            })
+            .sum();
+        let active_r = r == active_row;
+        let is_row_drop_target = !active_r
+            && active_drag.is_some_and(|d| {
+                matches!(
+                    &d.hovered_target,
+                    Some(OverviewDropTarget::Workspace {
+                        output_name: o,
+                        workspace
+                    }) if o == output_name && r_spaces.iter().any(|rs| rs.index == *workspace)
+                )
+            });
+        let (r_fill, r_stroke) = if is_row_drop_target {
+            (
+                Color::from_rgba8(38, 41, 50, 236),
+                Some((Color::from_rgba8(accent[0], accent[1], accent[2], 255), 3.0)),
+            )
+        } else if active_r {
+            (
+                Color::from_rgba8(38, 41, 50, 228),
+                Some((Color::from_rgba8(accent[0], accent[1], accent[2], 255), 2.8)),
+            )
+        } else if active_drag.is_some() {
+            (
+                Color::from_rgba8(34, 37, 46, 214),
+                Some((Color::from_rgba8(255, 255, 255, 135), 1.4)),
+            )
+        } else {
+            (
+                Color::from_rgba8(32, 35, 44, 212),
+                Some((Color::from_rgba8(255, 255, 255, 80), 1.0)),
+            )
+        };
+        draw_rounded_rect(pixmap, vx, vy, vw, vh, 10.0, r_fill, r_stroke);
+
+        let row_lbl = format!("段 {}", r + 1);
+        draw_text(
+            pixmap,
+            &row_lbl,
+            vx + 10.0,
+            vy + 7.0,
+            11.5,
+            [245, 245, 248, 238],
+            font_sys,
+            swash,
+        );
+
+        let can_close = row_count > 1 && row_win_count == 0;
+        if can_close {
+            let (cx, cy) = vstrip.close_center(r);
+            draw_rounded_rect(
+                pixmap,
+                cx - 7.5,
+                cy - 7.5,
+                15.0,
+                15.0,
+                7.5,
+                Color::from_rgba8(255, 255, 255, 36),
+                None,
+            );
+            draw_text_centered(
+                pixmap,
+                "×",
+                cx,
+                cy - 6.0,
+                10.5,
+                [245, 245, 250, 235],
+                font_sys,
+                swash,
+            );
+        } else if row_win_count > 0 {
+            let badge = format!("{row_win_count}");
+            draw_rounded_rect(
+                pixmap,
+                vx + vw - 26.0,
+                vy + 5.0,
+                18.0,
+                16.0,
+                8.0,
+                Color::from_rgba8(255, 255, 255, 36),
+                None,
+            );
+            draw_text_centered(
+                pixmap,
+                &badge,
+                vx + vw - 17.0,
+                vy + 6.5,
+                10.0,
+                [245, 245, 248, 230],
+                font_sys,
+                swash,
+            );
+        }
+
+        // Miniature horizontal column bars showing the spaces belonging to row `r`.
+        let bar_area_y = vy + (vh * 0.44).max(24.0);
+        let bar_area_h = (vh - (bar_area_y - vy) - 8.0).clamp(10.0, 24.0);
+        let mini_count = r_spaces.len().max(1).min(5);
+        let mini_gap = 4.0_f32;
+        let mini_w = ((vw - 20.0 - (mini_count.saturating_sub(1)) as f32 * mini_gap)
+            / mini_count as f32)
+            .clamp(8.0, 26.0);
+        for (mi, rs) in r_spaces.iter().take(5).enumerate() {
+            let mx = vx + 10.0 + mi as f32 * (mini_w + mini_gap);
+            let is_col_active = active_r && rs.index == active_ws;
+            let mf = if is_col_active {
+                Color::from_rgba8(accent[0], accent[1], accent[2], 215)
+            } else if rs.window_count > 0 {
+                Color::from_rgba8(255, 255, 255, 110)
+            } else {
+                Color::from_rgba8(255, 255, 255, 42)
+            };
+            draw_rounded_rect(pixmap, mx, bar_area_y, mini_w, bar_area_h, 3.5, mf, None);
+        }
+
+        if is_row_drop_target {
+            draw_rounded_rect(
+                pixmap,
+                vx,
+                vy,
+                vw,
+                vh,
+                10.0,
+                Color::from_rgba8(accent[0], accent[1], accent[2], 92),
+                None,
+            );
+            draw_text_centered(
+                pixmap,
+                "移動",
+                vx + vw * 0.5,
+                vy + vh * 0.5 - 6.0,
+                12.0,
+                [255, 255, 255, 250],
+                font_sys,
+                swash,
+            );
+        }
+    }
+
+    // Downward "+" button below the last row card.
+    let (vax, vay, vaw, vah) = vstrip.add_rect();
+    let is_vadd_drop = active_drag.is_some_and(|d| {
+        matches!(
+            &d.hovered_target,
+            Some(OverviewDropTarget::NewWorkspaceRow { output_name: o }) if o == output_name
+        )
+    });
+    let vadd_stroke = if is_vadd_drop {
+        Some((Color::from_rgba8(accent[0], accent[1], accent[2], 255), 3.0))
+    } else if active_drag.is_some() {
+        Some((Color::from_rgba8(255, 255, 255, 140), 1.4))
+    } else {
+        Some((Color::from_rgba8(255, 255, 255, 85), 1.0))
+    };
+    draw_rounded_rect(
+        pixmap,
+        vax,
+        vay,
+        vaw,
+        vah,
+        10.0,
+        Color::from_rgba8(42, 46, 56, 200),
+        vadd_stroke,
+    );
+    if is_vadd_drop {
+        draw_rounded_rect(
+            pixmap,
+            vax,
+            vay,
+            vaw,
+            vah,
+            10.0,
+            Color::from_rgba8(accent[0], accent[1], accent[2], 108),
+            None,
+        );
+    }
+    draw_text_centered(
+        pixmap,
+        "+",
+        vax + vaw * 0.5,
+        vay + (vah - 24.0) * 0.5 - 2.0,
+        24.0,
+        [248, 248, 252, 235],
+        font_sys,
+        swash,
+    );
+
+    // Multi-monitor Overview area drop zone highlight (clears left vertical strip).
+    let left_margin = OVERVIEW_VSTRIP_X + OVERVIEW_VSTRIP_W + 36.0;
     if active_drag.is_some_and(|d| {
         matches!(
             &d.hovered_target,
             Some(OverviewDropTarget::MonitorWorkspace { output_name: o, .. }) if o == output_name
         )
     }) {
+        let drop_x = OVERVIEW_VSTRIP_X + OVERVIEW_VSTRIP_W + 24.0;
         let drop_y = OVERVIEW_BAR_Y + OVERVIEW_PILL_H + 40.0;
-        let drop_w = (w - 72.0).max(80.0);
+        let drop_w = (w - drop_x - 36.0).max(80.0);
         let drop_h = (h - drop_y - 36.0).max(80.0);
         draw_rounded_rect(
             pixmap,
-            36.0,
+            drop_x,
             drop_y,
             drop_w,
             drop_h,
@@ -1508,10 +2114,11 @@ fn draw_overview(
         })
         .collect();
     if visible.is_empty() {
+        let center_x = left_margin + (w - left_margin - 60.0).max(160.0) * 0.5;
         draw_text_centered(
             pixmap,
             "開いているウィンドウはありません",
-            w * 0.5,
+            center_x,
             h * 0.5,
             18.0,
             [230, 230, 235, 200],
@@ -1620,6 +2227,305 @@ fn draw_overview(
             swash,
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_all_workspaces_overview(
+    pixmap: &mut Pixmap,
+    output_name: &str,
+    workspaces: &[WorkspaceSnapshot],
+    active_ws: usize,
+    windows: &[WindowSnapshot],
+    overview_drag: Option<&OverviewDragState>,
+    accent: [u8; 3],
+    font_sys: &mut FontSystem,
+    swash: &mut SwashCache,
+) {
+    let w = pixmap.width() as f32;
+    let h = pixmap.height() as f32;
+    // niri-inspired zoomed-out backdrop scrim.
+    pixmap.fill(Color::from_rgba8(14, 16, 24, 212));
+
+    draw_text_centered(
+        pixmap,
+        "仮想デスクトップ全体ビュー",
+        w * 0.5,
+        42.0,
+        16.0,
+        [244, 246, 252, 242],
+        font_sys,
+        swash,
+    );
+    draw_text_centered(
+        pixmap,
+        "クリックで切替  •  ドラッグでウィンドウ移動  •  矢印キー移動  •  Super / Esc で閉じる",
+        w * 0.5,
+        64.0,
+        11.5,
+        [204, 210, 224, 185],
+        font_sys,
+        swash,
+    );
+
+    let active_drag = overview_drag.filter(|d| d.dragging);
+    let grid = compute_all_workspaces_grid(w, h, workspaces);
+
+    for &(row, lx, ly) in &grid.row_labels {
+        let lbl = format!("段 {}", row + 1);
+        draw_text(
+            pixmap,
+            &lbl,
+            lx + 8.0,
+            ly,
+            13.5,
+            [232, 236, 246, 225],
+            font_sys,
+            swash,
+        );
+    }
+
+    for cell in &grid.cells {
+        let ws_opt = workspaces.iter().find(|ws| ws.index == cell.flat_index);
+        let is_fs = ws_opt.is_some_and(|ws| ws.is_fullscreen_space);
+        let ws_name = ws_opt.map(|ws| ws.name.as_str()).unwrap_or("Desktop");
+        let active = cell.flat_index == active_ws;
+        let is_drop_target = active_drag.is_some_and(|d| {
+            matches!(
+                &d.hovered_target,
+                Some(OverviewDropTarget::Workspace {
+                    output_name: o,
+                    workspace
+                }) if o == output_name && *workspace == cell.flat_index
+            )
+        });
+        let is_valid_target =
+            active_drag.is_some_and(|d| !is_fs && d.source_workspace != cell.flat_index);
+
+        // Soft workspace drop shadow (niri `workspace-shadow` aesthetic).
+        draw_rounded_rect(
+            pixmap,
+            cell.x - 2.0,
+            cell.y + 4.0,
+            cell.w + 4.0,
+            cell.h + 4.0,
+            14.0,
+            Color::from_rgba8(0, 0, 0, 110),
+            None,
+        );
+
+        // Clear transparent interior aperture so the real wallpaper and live scaled windows show through!
+        clear_transparent_rect(
+            pixmap,
+            cell.x + 2.0,
+            cell.y + 2.0,
+            (cell.w - 4.0).max(4.0),
+            (cell.h - 4.0).max(4.0),
+        );
+
+        let stroke = if is_drop_target {
+            (Color::from_rgba8(accent[0], accent[1], accent[2], 255), 3.5)
+        } else if active {
+            (Color::from_rgba8(accent[0], accent[1], accent[2], 255), 3.0)
+        } else if is_valid_target {
+            (Color::from_rgba8(255, 255, 255, 165), 1.6)
+        } else {
+            (Color::from_rgba8(255, 255, 255, 88), 1.1)
+        };
+        draw_rounded_rect(
+            pixmap,
+            cell.x,
+            cell.y,
+            cell.w,
+            cell.h,
+            12.0,
+            Color::from_rgba8(0, 0, 0, 0),
+            Some(stroke),
+        );
+
+        // Placeholder if the user is dragging a window belonging to this workspace.
+        if let Some(drag) = active_drag.filter(|d| d.source_workspace == cell.flat_index) {
+            if let Some(win) = windows.iter().find(|w| w.id == drag.window_id) {
+                let mon_geo = RectI32::new(0, 0, w.round() as i32, h.round() as i32);
+                let (px, py, pw, ph, _) = compute_window_rect_in_cell(cell, win.rect, mon_geo);
+                draw_rounded_rect(
+                    pixmap,
+                    px,
+                    py,
+                    pw,
+                    ph,
+                    5.0,
+                    Color::from_rgba8(255, 255, 255, 28),
+                    Some((Color::from_rgba8(255, 255, 255, 110), 1.2)),
+                );
+            }
+        }
+
+        if is_drop_target {
+            draw_rounded_rect(
+                pixmap,
+                cell.x,
+                cell.y,
+                cell.w,
+                cell.h,
+                12.0,
+                Color::from_rgba8(accent[0], accent[1], accent[2], 84),
+                None,
+            );
+            draw_text_centered(
+                pixmap,
+                "移動",
+                cell.x + cell.w * 0.5,
+                cell.y + cell.h * 0.5 - 7.0,
+                13.5,
+                [255, 255, 255, 250],
+                font_sys,
+                swash,
+            );
+        }
+
+        let win_count = windows
+            .iter()
+            .filter(|win| {
+                win.workspace == cell.flat_index
+                    && !win.minimized
+                    && !crate::wm::is_desktop_icons_window(&win.app_id)
+            })
+            .count();
+        if win_count > 0 {
+            let badge = format!("{win_count}");
+            draw_rounded_rect(
+                pixmap,
+                cell.x + cell.w - 28.0,
+                cell.y + 8.0,
+                20.0,
+                18.0,
+                9.0,
+                Color::from_rgba8(20, 22, 30, 195),
+                Some((Color::from_rgba8(255, 255, 255, 80), 0.8)),
+            );
+            draw_text_centered(
+                pixmap,
+                &badge,
+                cell.x + cell.w - 18.0,
+                cell.y + 9.5,
+                10.5,
+                [248, 248, 252, 240],
+                font_sys,
+                swash,
+            );
+        }
+
+        draw_text_centered(
+            pixmap,
+            ws_name,
+            cell.x + cell.w * 0.5,
+            cell.y + cell.h + 6.0,
+            12.0,
+            [240, 244, 252, 232],
+            font_sys,
+            swash,
+        );
+    }
+
+    // Per-row right "+" buttons.
+    for &(row, ax, ay, aw, ah) in &grid.row_add_buttons {
+        let is_hover = active_drag.is_some_and(|d| {
+            matches!(
+                &d.hovered_target,
+                Some(OverviewDropTarget::NewWorkspaceInRow {
+                    output_name: o,
+                    row: r
+                }) if o == output_name && *r == row
+            )
+        });
+        let stroke = if is_hover {
+            Some((Color::from_rgba8(accent[0], accent[1], accent[2], 255), 3.0))
+        } else if active_drag.is_some() {
+            Some((Color::from_rgba8(255, 255, 255, 145), 1.4))
+        } else {
+            Some((Color::from_rgba8(255, 255, 255, 85), 1.0))
+        };
+        draw_rounded_rect(
+            pixmap,
+            ax,
+            ay,
+            aw,
+            ah,
+            12.0,
+            Color::from_rgba8(42, 46, 56, 200),
+            stroke,
+        );
+        if is_hover {
+            draw_rounded_rect(
+                pixmap,
+                ax,
+                ay,
+                aw,
+                ah,
+                12.0,
+                Color::from_rgba8(accent[0], accent[1], accent[2], 102),
+                None,
+            );
+        }
+        draw_text_centered(
+            pixmap,
+            "+",
+            ax + aw * 0.5,
+            ay + (ah - 26.0) * 0.5 - 2.0,
+            24.0,
+            [248, 248, 252, 235],
+            font_sys,
+            swash,
+        );
+    }
+
+    // Bottom downward "+" row button.
+    let (bx, by, bw, bh) = grid.add_row_button;
+    let is_add_row_hover = active_drag.is_some_and(|d| {
+        matches!(
+            &d.hovered_target,
+            Some(OverviewDropTarget::NewWorkspaceRow { output_name: o }) if o == output_name
+        )
+    });
+    let add_row_stroke = if is_add_row_hover {
+        Some((Color::from_rgba8(accent[0], accent[1], accent[2], 255), 3.0))
+    } else if active_drag.is_some() {
+        Some((Color::from_rgba8(255, 255, 255, 145), 1.4))
+    } else {
+        Some((Color::from_rgba8(255, 255, 255, 90), 1.0))
+    };
+    draw_rounded_rect(
+        pixmap,
+        bx,
+        by,
+        bw,
+        bh,
+        12.0,
+        Color::from_rgba8(42, 46, 56, 210),
+        add_row_stroke,
+    );
+    if is_add_row_hover {
+        draw_rounded_rect(
+            pixmap,
+            bx,
+            by,
+            bw,
+            bh,
+            12.0,
+            Color::from_rgba8(accent[0], accent[1], accent[2], 102),
+            None,
+        );
+    }
+    draw_text_centered(
+        pixmap,
+        "+ 下に新しい段を追加",
+        bx + bw * 0.5,
+        by + (bh - 14.0) * 0.5 - 1.0,
+        13.0,
+        [248, 248, 252, 238],
+        font_sys,
+        swash,
+    );
 }
 
 fn draw_app_grid(
@@ -2194,12 +3100,16 @@ mod tests {
         let workspaces = vec![
             WorkspaceSnapshot {
                 index: 0,
+                row: 0,
+                col: 0,
                 name: "Desktop 1".into(),
                 is_fullscreen_space: false,
                 window_count: 1,
             },
             WorkspaceSnapshot {
                 index: 1,
+                row: 0,
+                col: 1,
                 name: "Desktop 2".into(),
                 is_fullscreen_space: false,
                 window_count: 0,
@@ -2346,5 +3256,119 @@ mod tests {
         // Password pill at bottom center (y ~= 0.72 * 1080 + 88 = 865) should have brighter pill pixels than scrim.
         let pill_idx = ((880 * 1920 + 960) * 4) as usize;
         assert!(surf.rgba[pill_idx] > 14);
+    }
+
+    #[test]
+    fn overview_vertical_strip_clears_top_bar_and_hits_rows_close_and_add() {
+        let vstrip = compute_overview_vertical_strip(1080.0, 2);
+        assert!(vstrip.start_y >= OVERVIEW_BAR_Y + OVERVIEW_PILL_H + 40.0);
+        let (r0x, r0y, r0w, r0h) = vstrip.pill_rect(0);
+        let (r1x, r1y, r1w, r1h) = vstrip.pill_rect(1);
+        let (ax, ay, aw, ah) = vstrip.add_rect();
+
+        assert_eq!(
+            vstrip.hit_test_click(r0x + r0w * 0.5, r0y + r0h * 0.5, &[false, true]),
+            Some(OverviewVerticalStripHit::Row(0))
+        );
+        let (cx, cy) = vstrip.close_center(1);
+        assert_eq!(
+            vstrip.hit_test_click(cx, cy, &[false, true]),
+            Some(OverviewVerticalStripHit::CloseRow(1))
+        );
+        assert_eq!(
+            vstrip.hit_test_click(r1x + r1w * 0.4, r1y + r1h * 0.5, &[false, true]),
+            Some(OverviewVerticalStripHit::Row(1))
+        );
+        assert_eq!(
+            vstrip.hit_test_click(ax + aw * 0.5, ay + ah * 0.5, &[false, true]),
+            Some(OverviewVerticalStripHit::AddRow)
+        );
+        assert_eq!(
+            vstrip.hit_test_drop(r1x + r1w * 0.5, r1y + r1h * 0.5),
+            Some(OverviewVerticalStripHit::Row(1))
+        );
+        assert_eq!(
+            vstrip.hit_test_drop(ax + aw * 0.5, ay + ah * 0.5),
+            Some(OverviewVerticalStripHit::AddRow)
+        );
+    }
+
+    #[test]
+    fn all_workspaces_grid_positions_rows_columns_and_punches_transparent_apertures() {
+        let workspaces = vec![
+            WorkspaceSnapshot {
+                index: 0,
+                row: 0,
+                col: 0,
+                name: "Desktop 1-1".into(),
+                is_fullscreen_space: false,
+                window_count: 1,
+            },
+            WorkspaceSnapshot {
+                index: 1,
+                row: 0,
+                col: 1,
+                name: "Desktop 1-2".into(),
+                is_fullscreen_space: false,
+                window_count: 0,
+            },
+            WorkspaceSnapshot {
+                index: 2,
+                row: 1,
+                col: 0,
+                name: "Desktop 2-1".into(),
+                is_fullscreen_space: false,
+                window_count: 0,
+            },
+        ];
+        let grid = compute_all_workspaces_grid(1920.0, 1080.0, &workspaces);
+        assert_eq!(grid.cells.len(), 3);
+        assert_eq!(grid.row_add_buttons.len(), 2);
+        let c0 = grid.cell_for_workspace(0).unwrap();
+        let c1 = grid.cell_for_workspace(1).unwrap();
+        let c2 = grid.cell_for_workspace(2).unwrap();
+        assert!(c1.x > c0.x && (c1.y - c0.y).abs() < 0.5);
+        assert!(c2.y > c0.y && (c2.x - c0.x).abs() < 0.5);
+
+        assert_eq!(
+            grid.hit_test_click(c2.x + c2.w * 0.5, c2.y + c2.h * 0.5),
+            Some(AllWorkspacesHit::Cell(2))
+        );
+        let (_, ax, ay, aw, ah) = grid.row_add_buttons[1];
+        assert_eq!(
+            grid.hit_test_click(ax + aw * 0.5, ay + ah * 0.5),
+            Some(AllWorkspacesHit::AddInRow(1))
+        );
+        let (bx, by, bw, bh) = grid.add_row_button;
+        assert_eq!(
+            grid.hit_test_click(bx + bw * 0.5, by + bh * 0.5),
+            Some(AllWorkspacesHit::AddRow)
+        );
+
+        let mut ov = OverlayState::default();
+        ov.set_overview_mode(OverviewMode::AllWorkspaces);
+        let mut font_sys = FontSystem::new();
+        let mut swash = SwashCache::new();
+        let surf = ov
+            .ensure_rasterized(
+                "DP-2",
+                RectI32::new(0, 0, 1920, 1080),
+                AppearanceMode::Dark,
+                &workspaces,
+                0,
+                &[],
+                "#0a84ff",
+                &mut font_sys,
+                &mut swash,
+            )
+            .expect("all workspaces surface");
+        let cx = (c2.x + c2.w * 0.5) as u32;
+        let cy = (c2.y + c2.h * 0.5) as u32;
+        let center_idx = ((cy * surf.width + cx) * 4) as usize;
+        assert_eq!(
+            surf.rgba[center_idx + 3],
+            0,
+            "AllWorkspaces card interior must punch transparent aperture for wallpaper & live GPU windows"
+        );
     }
 }

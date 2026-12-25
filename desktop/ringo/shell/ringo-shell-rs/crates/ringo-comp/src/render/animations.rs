@@ -681,10 +681,17 @@ impl ClosingLayerAnim {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceSlideAxis {
+    Horizontal,
+    Vertical { dir_y: i8 },
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkspaceTransition {
     pub from: usize,
     pub to: usize,
+    pub axis: WorkspaceSlideAxis,
     pub started: Instant,
     pub duration: Duration,
 }
@@ -1013,23 +1020,74 @@ impl AnimationManager {
     }
 
     pub fn start_workspace_switch(&mut self, from: usize, to: usize) {
+        self.start_workspace_switch_2d(from, 0, to, 0);
+    }
+
+    pub fn start_workspace_switch_2d(
+        &mut self,
+        from: usize,
+        from_row: usize,
+        to: usize,
+        to_row: usize,
+    ) {
         if !self.enabled || from == to {
             self.workspace_transition = None;
             return;
         }
+        let axis = if from_row != to_row {
+            WorkspaceSlideAxis::Vertical {
+                dir_y: if to_row > from_row { 1 } else { -1 },
+            }
+        } else {
+            WorkspaceSlideAxis::Horizontal
+        };
         self.workspace_transition = Some(WorkspaceTransition {
             from,
             to,
+            axis,
             started: Instant::now(),
             duration: SPACES_SWITCH_DURATION,
         });
     }
 
     pub fn workspace_progress(&self, now: Instant) -> Option<(usize, usize, f32)> {
+        let (from, to, _, p) = self.workspace_progress_2d(now)?;
+        Some((from, to, p))
+    }
+
+    pub fn workspace_progress_2d(
+        &self,
+        now: Instant,
+    ) -> Option<(usize, usize, WorkspaceSlideAxis, f32)> {
         let tr = self.workspace_transition.as_ref()?;
         let elapsed = now.saturating_duration_since(tr.started).as_secs_f32();
         let total = tr.duration.as_secs_f32().max(0.001);
-        Some((tr.from, tr.to, ease_out_quint((elapsed / total).clamp(0.0, 1.0))))
+        Some((
+            tr.from,
+            tr.to,
+            tr.axis,
+            ease_out_quint((elapsed / total).clamp(0.0, 1.0)),
+        ))
+    }
+
+    pub fn remap_workspaces(&mut self, remap: &crate::wm::WorkspaceRemap) {
+        if remap.is_identity() {
+            return;
+        }
+        for cw in self.closing_windows.values_mut() {
+            cw.workspace = remap.map_opt(cw.workspace).unwrap_or(usize::MAX);
+        }
+        if let Some(tr) = &mut self.workspace_transition {
+            match (remap.map_opt(tr.from), remap.map_opt(tr.to)) {
+                (Some(new_from), Some(new_to)) if new_from != new_to => {
+                    tr.from = new_from;
+                    tr.to = new_to;
+                }
+                _ => {
+                    self.workspace_transition = None;
+                }
+            }
+        }
     }
 
     pub fn set_overview_target(&mut self, active: bool) {
@@ -1306,5 +1364,26 @@ mod tests {
         let c1 = cw.sample_transform(cw.started + HYPR_WINDOW_CLOSE_DURATION);
         assert!((c0.scale_x - 1.0).abs() < 1e-4 && (c0.alpha - 1.0).abs() < 1e-4);
         assert!((c1.scale_x - HYPR_WINDOW_CLOSE_SCALE).abs() < 1e-4 && c1.alpha.abs() < 1e-4);
+    }
+
+    #[test]
+    fn workspace_transition_2d_selects_horizontal_or_vertical_and_prunes() {
+        let mut mgr = AnimationManager::new(true);
+        mgr.start_workspace_switch_2d(0, 0, 1, 0);
+        let (_, _, axis_h, _) = mgr.workspace_progress_2d(Instant::now()).unwrap();
+        assert_eq!(axis_h, WorkspaceSlideAxis::Horizontal);
+
+        mgr.start_workspace_switch_2d(0, 0, 2, 1);
+        let (_, _, axis_down, _) = mgr.workspace_progress_2d(Instant::now()).unwrap();
+        assert_eq!(axis_down, WorkspaceSlideAxis::Vertical { dir_y: 1 });
+
+        mgr.start_workspace_switch_2d(2, 1, 0, 0);
+        let (_, _, axis_up, _) = mgr.workspace_progress_2d(Instant::now()).unwrap();
+        assert_eq!(axis_up, WorkspaceSlideAxis::Vertical { dir_y: -1 });
+
+        let done = Instant::now() + WORKSPACE_DURATION + Duration::from_millis(20);
+        mgr.tick(done);
+        assert!(mgr.workspace_progress_2d(done).is_none());
+        assert!(!mgr.is_animating());
     }
 }

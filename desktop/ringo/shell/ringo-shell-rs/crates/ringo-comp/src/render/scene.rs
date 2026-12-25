@@ -795,21 +795,30 @@ pub fn compose_output_elements(
                     outer_w,
                     outer_h,
                 );
-                let over_strip = matches!(
-                    drag.hovered_target,
-                    Some(
-                        crate::render::overlay::OverviewDropTarget::Workspace { .. }
-                            | crate::render::overlay::OverviewDropTarget::NewWorkspace { .. }
-                    )
-                ) || state
-                    .active_output()
-                    .and_then(|o| state.space.output_geometry(&o))
-                    .is_some_and(|g| {
-                        (drag.current_pointer.1 - g.loc.y as f64) as f32
-                            <= crate::render::overlay::OVERVIEW_BAR_Y
+                let in_all_workspaces = state.overlays.effective_overview_mode()
+                    == ringo_ipc::OverviewMode::AllWorkspaces;
+                let over_strip = !in_all_workspaces
+                    && (matches!(
+                        drag.hovered_target,
+                        Some(
+                            crate::render::overlay::OverviewDropTarget::Workspace { .. }
+                                | crate::render::overlay::OverviewDropTarget::NewWorkspace { .. }
+                                | crate::render::overlay::OverviewDropTarget::NewWorkspaceInRow { .. }
+                                | crate::render::overlay::OverviewDropTarget::NewWorkspaceRow { .. }
+                        )
+                    ) || state
+                        .active_output()
+                        .and_then(|o| state.space.output_geometry(&o))
+                        .is_some_and(|g| {
+                            let rx = (drag.current_pointer.0 - g.loc.x as f64) as f32;
+                            let ry = (drag.current_pointer.1 - g.loc.y as f64) as f32;
+                            ry <= crate::render::overlay::OVERVIEW_BAR_Y
                                 + crate::render::overlay::OVERVIEW_PILL_H
                                 + 34.0
-                    });
+                                || rx <= crate::render::overlay::OVERVIEW_VSTRIP_X
+                                    + crate::render::overlay::OVERVIEW_VSTRIP_W
+                                    + 24.0
+                        }));
                 let (center_local_x, center_local_y, eff_scale, alpha) =
                     crate::render::overlay::compute_overview_drag_transform(
                         drag,
@@ -931,7 +940,7 @@ pub fn compose_output_elements(
     }
 
     // 6c. Active-viewport (and Spaces-transitioning) windows (topmost -> bottommost).
-    let ws_transition = state.animations.workspace_progress(now);
+    let ws_transition = state.animations.workspace_progress_2d(now);
     let output_rects = state.ordered_output_rects();
     let ov_p = if state.animations.enabled {
         ringo_ipc::motion::ease_out_quint(state.animations.overview_progress())
@@ -940,9 +949,30 @@ pub fn compose_output_elements(
     } else {
         0.0
     };
+    let in_all_workspaces = ov_p > 0.001
+        && state.overlays.effective_overview_mode() == ringo_ipc::OverviewMode::AllWorkspaces;
+
+    let all_ws_layout = if in_all_workspaces {
+        let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let ws_snaps = state.workspaces.snapshots(&win_ws);
+        let grid = crate::render::overlay::compute_all_workspaces_grid(
+            out_w as f32,
+            out_h as f32,
+            &ws_snaps,
+        );
+        let mut mon_geos: HashMap<String, RectI32> = HashMap::new();
+        for o in &state.outputs {
+            if let Some(g) = state.space.output_geometry(o) {
+                mon_geos.insert(o.name(), RectI32::new(g.loc.x, g.loc.y, g.size.w, g.size.h));
+            }
+        }
+        Some((grid, mon_geos))
+    } else {
+        None
+    };
 
     // Compute Mission Control grid targets for live windows on THIS output (matching overlay.rs & input.rs).
-    let ov_window_ids: Vec<u64> = if ov_p > 0.001 {
+    let ov_window_ids: Vec<u64> = if ov_p > 0.001 && !in_all_workspaces {
         state
             .windows
             .iter()
@@ -977,25 +1007,54 @@ pub fn compose_output_elements(
             let rw = state
                 .ringo_window_for_space_elem(space_win)
                 .filter(|rw| rw.wl_surface().is_some())?;
-            let (minimized, ws, sticky, last_rect, tiled_state) = rw
+            let (minimized, ws, sticky, mon, last_rect, tiled_state) = rw
                 .meta
                 .lock()
-                .map(|m| (m.minimized, m.workspace, m.sticky, m.last_rect, m.tiled))
-                .unwrap_or((false, out_ws, false, RectI32::default(), ringo_ipc::TiledState::None));
+                .map(|m| {
+                    (
+                        m.minimized,
+                        m.workspace,
+                        m.sticky,
+                        m.monitor.clone(),
+                        m.last_rect,
+                        m.tiled,
+                    )
+                })
+                .unwrap_or((
+                    false,
+                    out_ws,
+                    false,
+                    String::new(),
+                    RectI32::default(),
+                    ringo_ipc::TiledState::None,
+                ));
             let is_minimizing = state.animations.is_window_minimizing(rw.id);
             if minimized && !is_minimizing {
                 return None;
             }
-            let ws_offset_x = if sticky {
-                0.0_f32
-            } else if let Some((from_ws, to_ws, p)) = ws_transition {
-                compute_workspace_slide_offset_x(ws, from_ws, to_ws, p, &output_rects)?
+            let app_id = rw.app_id();
+            let (ws_offset_x, ws_offset_y) = if in_all_workspaces {
+                if crate::wm::is_desktop_icons_window(&app_id) {
+                    return None;
+                }
+                (0.0_f32, 0.0_f32)
+            } else if sticky {
+                (0.0_f32, 0.0_f32)
+            } else if let Some((from_ws, to_ws, axis, p)) = ws_transition {
+                compute_workspace_slide_offset_2d(
+                    ws,
+                    from_ws,
+                    to_ws,
+                    axis,
+                    p,
+                    &output_rects,
+                    out_h as f32,
+                )?
             } else if state.is_workspace_visible(ws) {
-                0.0_f32
+                (0.0_f32, 0.0_f32)
             } else {
                 return None;
             };
-            let app_id = rw.app_id();
             let title = rw.title();
             let is_fs = rw.is_fullscreen();
             let ssd_h = rw.ssd_height();
@@ -1004,6 +1063,8 @@ pub fn compose_output_elements(
             Some((
                 space_win.clone(),
                 rw.id,
+                ws,
+                mon,
                 app_id,
                 title,
                 is_fs,
@@ -1011,11 +1072,26 @@ pub fn compose_output_elements(
                 is_maximized_flush,
                 last_rect,
                 ws_offset_x,
+                ws_offset_y,
             ))
         })
         .collect();
 
-    for (space_win, win_id, app_id, title, is_fs, ssd_h, is_maximized_flush, last_rect, ws_offset_x) in win_list {
+    for (
+        space_win,
+        win_id,
+        win_ws,
+        win_mon,
+        app_id,
+        title,
+        is_fs,
+        ssd_h,
+        is_maximized_flush,
+        last_rect,
+        ws_offset_x,
+        ws_offset_y,
+    ) in win_list
+    {
         let Some(elem_loc) = state.space.element_location(&space_win) else {
             continue;
         };
@@ -1064,11 +1140,17 @@ pub fn compose_output_elements(
 
         let win_anim = state.animations.get_window(win_id).cloned();
 
-        // Cull windows wholly outside this output's horizontal span (keeps cross-bezel drag/slide intact).
+        // Cull windows wholly outside this output's span (keeps cross-bezel drag/slide intact).
         if ov_p <= 0.001 && win_anim.is_none() {
             let vis_left = outer_rect_rel.x as f32 + ws_offset_x;
             let vis_right = vis_left + outer_w as f32;
-            if vis_right < -64.0 || vis_left > out_w as f32 + 64.0 {
+            let vis_top = outer_rect_rel.y as f32 + ws_offset_y;
+            let vis_bottom = vis_top + outer_h as f32;
+            if vis_right < -64.0
+                || vis_left > out_w as f32 + 64.0
+                || vis_bottom < -64.0
+                || vis_top > out_h as f32 + 64.0
+            {
                 continue;
             }
         }
@@ -1112,13 +1194,46 @@ pub fn compose_output_elements(
             }
         }
 
-        // Compose Map / Spotlight / Geometry + Spaces slide + live Mission Control spread.
+        // Compose Map / Spotlight / Geometry + 2D Spaces slide + live Mission Control / AllWorkspaces spread.
         let mut tf = win_anim
             .as_ref()
             .map(|a| a.sample_transform(now, outer_rect_abs))
             .unwrap_or(SurfaceTransform::IDENTITY);
         tf.translate.0 += ws_offset_x;
-        if ov_p > 0.001 {
+        tf.translate.1 += ws_offset_y;
+        if let Some((ref grid, ref mon_geos)) = all_ws_layout {
+            let Some(cell) = grid.cell_for_workspace(win_ws) else {
+                continue;
+            };
+            let win_mon_geo = if !win_mon.is_empty() {
+                mon_geos.get(&win_mon).copied().unwrap_or(out_geo_rect)
+            } else {
+                out_geo_rect
+            };
+            let (px, py, pw, ph, card_scale) =
+                crate::render::overlay::compute_window_rect_in_cell(cell, outer_rect_abs, win_mon_geo);
+            let target_cx = px + pw * 0.5;
+            let target_cy = py + ph * 0.5;
+            let cur_cx = outer_rect_rel.x as f32 + outer_w as f32 * 0.5;
+            let cur_cy = outer_rect_rel.y as f32 + outer_h as f32 * 0.5;
+            let on_this_output_now =
+                win_ws == out_ws && (win_mon.is_empty() || win_mon == out_name);
+            tf.pivot = (0.5, 0.5);
+            if on_this_output_now {
+                let s = ringo_ipc::motion::lerp(1.0, card_scale, ov_p);
+                tf.scale_x *= s;
+                tf.scale_y *= s;
+                tf.translate.0 += (target_cx - cur_cx) * ov_p;
+                tf.translate.1 += (target_cy - cur_cy) * ov_p;
+            } else {
+                let s = ringo_ipc::motion::lerp((card_scale * 0.92).max(0.02), card_scale, ov_p);
+                tf.scale_x *= s;
+                tf.scale_y *= s;
+                tf.translate.0 += target_cx - cur_cx;
+                tf.translate.1 += target_cy - cur_cy;
+                tf.alpha *= ov_p.clamp(0.0, 1.0);
+            }
+        } else if ov_p > 0.001 {
             if let Some(ov_idx) = ov_window_ids.iter().position(|&id| id == win_id) {
                 let slot = crate::render::overlay::compute_overview_window_slot(
                     out_w as f32,
@@ -1139,6 +1254,9 @@ pub fn compose_output_elements(
                 tf.translate.0 += (target_cx - cur_cx) * ov_p;
                 tf.translate.1 += (target_cy - cur_cy) * ov_p;
             }
+        }
+        if tf.alpha <= 0.002 {
+            continue;
         }
 
         let raw_els: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
@@ -1676,6 +1794,36 @@ fn push_rounded_window_element(
 /// Windows remaining visible have already been logically re-homed from `old_slot` to `new_slot`,
 /// so this offsets them from their previous monitor back to their new monitor smoothly to `0.0`
 /// with zero jump when the animation completes.
+pub(crate) fn compute_workspace_slide_offset_2d(
+    ws: usize,
+    from_vp: usize,
+    to_vp: usize,
+    axis: crate::render::animations::WorkspaceSlideAxis,
+    p: f32,
+    output_rects: &[RectI32],
+    out_h: f32,
+) -> Option<(f32, f32)> {
+    match axis {
+        crate::render::animations::WorkspaceSlideAxis::Horizontal => {
+            compute_workspace_slide_offset_x(ws, from_vp, to_vp, p, output_rects).map(|dx| (dx, 0.0))
+        }
+        crate::render::animations::WorkspaceSlideAxis::Vertical { dir_y } => {
+            let m = output_rects.len().max(1);
+            let span = out_h.max(1.0) + 48.0;
+            let dir = if dir_y >= 0 { 1.0_f32 } else { -1.0_f32 };
+            let from_vis = ws >= from_vp && ws < from_vp + m;
+            let to_vis = ws >= to_vp && ws < to_vp + m;
+            if from_vis {
+                Some((0.0, -dir * span * p))
+            } else if to_vis {
+                Some((0.0, dir * span * (1.0 - p)))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 pub(crate) fn compute_workspace_slide_offset_x(
     ws: usize,
     from_vp: usize,
@@ -1827,5 +1975,79 @@ mod tests {
         let single = [RectI32::new(0, 0, 1920, 1080)];
         assert_eq!(compute_workspace_slide_offset_x(0, 0, 1, 1.0, &single), Some(-1968.0));
         assert_eq!(compute_workspace_slide_offset_x(1, 0, 1, 0.0, &single), Some(1968.0));
+    }
+
+    #[test]
+    fn vertical_2d_workspace_slide_handles_single_and_dual_monitors() {
+        use crate::render::animations::WorkspaceSlideAxis;
+
+        let single = [RectI32::new(0, 0, 1920, 1080)];
+        // Downward transition Row 0 -> Row 1: old slides up (negative Y), new slides up from bottom (positive Y -> 0).
+        assert_eq!(
+            compute_workspace_slide_offset_2d(
+                0,
+                0,
+                1,
+                WorkspaceSlideAxis::Vertical { dir_y: 1 },
+                0.5,
+                &single,
+                1080.0
+            ),
+            Some((0.0, -564.0))
+        );
+        assert_eq!(
+            compute_workspace_slide_offset_2d(
+                1,
+                0,
+                1,
+                WorkspaceSlideAxis::Vertical { dir_y: 1 },
+                0.0,
+                &single,
+                1080.0
+            ),
+            Some((0.0, 1128.0))
+        );
+        assert_eq!(
+            compute_workspace_slide_offset_2d(
+                1,
+                0,
+                1,
+                WorkspaceSlideAxis::Vertical { dir_y: 1 },
+                1.0,
+                &single,
+                1080.0
+            ),
+            Some((0.0, 0.0))
+        );
+
+        // Dual monitor vertical transition Row 1 (spaces 2, 3) -> Row 0 (spaces 0, 1).
+        let dual = [
+            RectI32::new(0, 0, 1920, 1080),
+            RectI32::new(1920, 0, 1920, 1080),
+        ];
+        assert_eq!(
+            compute_workspace_slide_offset_2d(
+                3,
+                2,
+                0,
+                WorkspaceSlideAxis::Vertical { dir_y: -1 },
+                1.0,
+                &dual,
+                1080.0
+            ),
+            Some((0.0, 1128.0))
+        );
+        assert_eq!(
+            compute_workspace_slide_offset_2d(
+                1,
+                2,
+                0,
+                WorkspaceSlideAxis::Vertical { dir_y: -1 },
+                0.0,
+                &dual,
+                1080.0
+            ),
+            Some((0.0, -1128.0))
+        );
     }
 }

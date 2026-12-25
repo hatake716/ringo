@@ -406,6 +406,7 @@ pub struct RingoState {
     pub cursor_status: CursorImageStatus,
     pub dnd_icon: Option<WlSurface>,
     pub super_pressed_alone: bool,
+    pub last_super_tap: Option<Instant>,
     pub interactive_grab: Option<InteractiveGrab>,
     pub hovered_ssd_cluster: Option<u64>,
     pub hovered_ssd_button: Option<(u64, SsdButton)>,
@@ -416,6 +417,9 @@ pub struct RingoState {
     pub wheel_ws_accum_v120: f64,
     pub wheel_ws_accum_px: f64,
     pub wheel_ws_last: Option<Instant>,
+    pub left_edge_ws_accum_v120: f64,
+    pub left_edge_ws_accum_px: f64,
+    pub left_edge_ws_last: Option<Instant>,
     pub vt_switch_request: Option<i32>,
     pub pending_screenshots: Vec<PendingScreenshot>,
     pub pending_screencopies: Vec<crate::protocols::screencopy::PendingScreencopy>,
@@ -605,6 +609,7 @@ impl RingoState {
             cursor_status: CursorImageStatus::default_named(),
             dnd_icon: None,
             super_pressed_alone: false,
+            last_super_tap: None,
             interactive_grab: None,
             hovered_ssd_cluster: None,
             hovered_ssd_button: None,
@@ -615,6 +620,9 @@ impl RingoState {
             wheel_ws_accum_v120: 0.0,
             wheel_ws_accum_px: 0.0,
             wheel_ws_last: None,
+            left_edge_ws_accum_v120: 0.0,
+            left_edge_ws_accum_px: 0.0,
+            left_edge_ws_last: None,
             vt_switch_request: None,
             pending_screenshots: Vec::new(),
             pending_screencopies: Vec::new(),
@@ -1047,20 +1055,20 @@ impl RingoState {
     }
 
     pub fn workspace_for_output(&self, output_name: &str) -> usize {
-        self.workspaces.active() + self.output_slot_index(output_name).unwrap_or(0)
+        self.workspaces
+            .flat_for_visible_slot(self.output_slot_index(output_name).unwrap_or(0))
     }
 
     pub fn output_for_workspace(&self, ws: usize) -> Option<Output> {
-        let active = self.workspaces.active();
-        if ws < active {
-            return None;
-        }
-        self.ordered_outputs().into_iter().nth(ws - active)
+        let slot = self
+            .workspaces
+            .visible_slot_of(ws, self.visible_monitor_count())?;
+        self.ordered_outputs().into_iter().nth(slot)
     }
 
     pub fn is_workspace_visible(&self, ws: usize) -> bool {
-        let active = self.workspaces.active();
-        ws >= active && ws < active + self.visible_monitor_count()
+        self.workspaces
+            .is_in_active_viewport(ws, self.visible_monitor_count())
     }
 
     pub fn has_visible_normal_window(&self) -> bool {
@@ -1846,7 +1854,9 @@ impl RingoState {
                     }
                 }
             }
-            let _ = self.workspaces.remove_fullscreen_space(id);
+            if let Some((_, remap)) = self.workspaces.remove_fullscreen_space_remapped(id) {
+                self.apply_workspace_remap(&remap);
+            }
             if self
                 .overlays
                 .overview_drag
@@ -1893,15 +1903,18 @@ impl RingoState {
         let is_sticky = rw.meta.lock().map(|m| m.sticky).unwrap_or(false);
         if !self.is_workspace_visible(target_ws) && !is_sticky {
             let from = self.workspaces.active();
+            let from_row = self.workspaces.active_row();
             let vis = self.visible_monitor_count();
-            let desired_vp = if target_ws < from {
-                target_ws
-            } else {
-                target_ws.saturating_sub(vis.saturating_sub(1))
-            };
-            if self.workspaces.switch_to_for_monitors(desired_vp, vis) {
-                self.sync_windows_to_viewport();
-                self.animations.start_workspace_switch(from, self.workspaces.active());
+            if let Some(desired_vp) = self.workspaces.viewport_for_workspace(target_ws, vis) {
+                if self.workspaces.switch_to_for_monitors(desired_vp, vis) {
+                    self.sync_windows_to_viewport();
+                    self.animations.start_workspace_switch_2d(
+                        from,
+                        from_row,
+                        self.workspaces.active(),
+                        self.workspaces.active_row(),
+                    );
+                }
             }
         }
         let mut unminimized = false;
@@ -3168,12 +3181,12 @@ impl RingoState {
     /// Switches to the previously active workspace (`Super+Ctrl+Tab`).
     pub fn switch_former_workspace(&mut self) {
         let from = self.workspaces.active();
-        if self.workspaces.switch_to_former_for_monitors(self.visible_monitor_count()) {
-            self.sync_windows_to_viewport();
-            self.animations.start_workspace_switch(from, self.workspaces.active());
-            self.update_focus_after_viewport_change();
-            self.snapshot_dirty = true;
-            self.needs_redraw = true;
+        let from_row = self.workspaces.active_row();
+        if self
+            .workspaces
+            .switch_to_former_for_monitors(self.visible_monitor_count())
+        {
+            self.finish_workspace_switch(from, from_row, true);
         }
     }
 
@@ -4348,7 +4361,8 @@ impl RingoState {
         let currently_fs = rw.meta.lock().map(|m| m.fullscreen_space).unwrap_or(None);
         if currently_fs.is_some() {
             let from_ws = self.workspaces.active();
-            let return_ws = rw
+            let from_row = self.workspaces.active_row();
+            let mut return_ws = rw
                 .meta
                 .lock()
                 .ok()
@@ -4358,23 +4372,25 @@ impl RingoState {
                     m.return_workspace.take()
                 })
                 .unwrap_or(0);
-            let _ = self.workspaces.remove_fullscreen_space(id);
+            if let Some((_, remap)) = self.workspaces.remove_fullscreen_space_remapped(id) {
+                self.apply_workspace_remap(&remap);
+                return_ws = remap.map_index(return_ws, 0);
+            }
             rw.set_fullscreen(false);
             let target_ws = return_ws.min(self.workspaces.len().saturating_sub(1));
             if let Ok(mut m) = rw.meta.lock() {
                 m.workspace = target_ws;
             }
             let vis = self.visible_monitor_count();
-            let desired_vp = if target_ws < from_ws {
-                target_ws
-            } else {
-                target_ws.saturating_sub(vis.saturating_sub(1))
-            };
-            self.workspaces.switch_to_for_monitors(desired_vp, vis);
+            if let Some(desired_vp) = self.workspaces.viewport_for_workspace(target_ws, vis) {
+                self.workspaces.switch_to_for_monitors(desired_vp, vis);
+            }
             self.sync_windows_to_viewport();
             let to_vp = self.workspaces.active();
+            let to_row = self.workspaces.active_row();
             if from_ws != to_vp {
-                self.animations.start_workspace_switch(from_ws, to_vp);
+                self.animations
+                    .start_workspace_switch_2d(from_ws, from_row, to_vp, to_row);
             }
             if self.tiling.settings.tiling_window_mode {
                 self.auto_tile_on_window_open(id, true);
@@ -4384,16 +4400,27 @@ impl RingoState {
         } else {
             let old_ws = rw.workspace();
             let old_vp = self.workspaces.active();
+            let old_row = self.workspaces.active_row();
             let was_candidate = self.is_auto_tile_candidate(&rw);
             let old_tiled_rect = rw.meta.lock().ok().and_then(|m| m.tiled_rect);
             let title = rw.title();
-            let fs_idx = self.workspaces.create_fullscreen_space(id, &title);
+            let (fs_idx, remap) = self.workspaces.create_fullscreen_space_remapped(id, &title);
+            self.apply_workspace_remap(&remap);
+            let old_ws = remap.map_index(old_ws, fs_idx);
+            let old_vp = remap.map_index(old_vp, fs_idx);
             let monitor_name = rw.meta.lock().map(|m| m.monitor.clone()).unwrap_or_default();
             let vis = self.visible_monitor_count();
             let slot = self.output_slot_index(&monitor_name).unwrap_or(0);
-            let desired_vp = fs_idx.saturating_sub(slot);
+            let (fs_row, fs_col) = self
+                .workspaces
+                .coords_of(fs_idx)
+                .unwrap_or((self.workspaces.active_row(), 0));
+            let desired_vp = self
+                .workspaces
+                .flat_index_clamped(fs_row, fs_col.saturating_sub(slot));
             self.workspaces.switch_to_for_monitors(desired_vp, vis);
             let new_vp = self.workspaces.active();
+            let new_row = self.workspaces.active_row();
             let geo = self
                 .output_for_workspace(fs_idx)
                 .or_else(|| self.outputs.iter().find(|o| o.name() == monitor_name).cloned())
@@ -4426,7 +4453,8 @@ impl RingoState {
             }
             self.focus_window_internal(id, false);
             if old_vp != new_vp {
-                self.animations.start_workspace_switch(old_vp, new_vp);
+                self.animations
+                    .start_workspace_switch_2d(old_vp, old_row, new_vp, new_row);
             }
             if prev_rect.width > 0 && prev_rect.height > 0 {
                 self.animations.start_window(
@@ -4579,26 +4607,118 @@ impl RingoState {
         false
     }
 
-    pub fn reconcile_workspaces(&mut self) {
-        let win_ws: Vec<usize> = self.windows.iter().map(|w| w.workspace()).collect();
-        let removed = self
-            .workspaces
-            .reconcile_for_monitors(&win_ws, self.visible_monitor_count());
-        for rem in removed {
-            for w in &self.windows {
-                if let Ok(mut m) = w.meta.lock() {
-                    if m.workspace > rem {
-                        m.workspace -= 1;
-                    }
-                    if let Some(fs) = m.fullscreen_space.as_mut() {
-                        if *fs > rem {
-                            *fs -= 1;
-                        }
-                    }
+    pub const SUPER_DOUBLE_TAP_WINDOW_MS: u64 = 380;
+
+    pub fn apply_workspace_remap(&mut self, remap: &crate::wm::WorkspaceRemap) {
+        if remap.is_identity() {
+            return;
+        }
+        let fallback = self.workspaces.active();
+        for w in &self.windows {
+            if let Ok(mut m) = w.meta.lock() {
+                m.workspace = remap.map_index(m.workspace, fallback);
+                if let Some(fs) = m.fullscreen_space.as_mut() {
+                    *fs = remap.map_index(*fs, fallback);
+                }
+                if let Some(rw) = m.return_workspace.as_mut() {
+                    *rw = remap.map_index(*rw, fallback);
                 }
             }
         }
+        self.animations.remap_workspaces(remap);
+        if let Some(drag) = self.overlays.overview_drag.as_mut() {
+            drag.source_workspace = remap.map_index(drag.source_workspace, fallback);
+            if let Some(
+                crate::render::overlay::OverviewDropTarget::Workspace { workspace, .. }
+                | crate::render::overlay::OverviewDropTarget::MonitorWorkspace { workspace, .. },
+            ) = &mut drag.hovered_target
+            {
+                if let Some(mapped) = remap.map_opt(*workspace) {
+                    *workspace = mapped;
+                } else {
+                    drag.hovered_target = None;
+                }
+            }
+        }
+        if let Some(InteractiveGrab::Move { origin_workspace, .. }) = self.interactive_grab.as_mut() {
+            *origin_workspace = remap.map_index(*origin_workspace, fallback);
+        }
+    }
+
+    pub fn reconcile_workspaces(&mut self) {
+        let win_ws: Vec<usize> = self.windows.iter().map(|w| w.workspace()).collect();
+        let remap = self
+            .workspaces
+            .reconcile_for_monitors_remapped(&win_ws, self.visible_monitor_count());
+        self.apply_workspace_remap(&remap);
         self.sync_windows_to_viewport();
+    }
+
+    pub fn set_overview_mode(&mut self, mode: ringo_ipc::OverviewMode) {
+        self.tiling.popup = None;
+        self.tiling.snap_layouts_modal = None;
+        if mode != ringo_ipc::OverviewMode::Closed {
+            crate::input::deactivate_active_pointer_constraint(self);
+            self.overlays.app_grid_active = false;
+        }
+        if self.overlays.set_overview_mode(mode) {
+            self.cursor_status = CursorImageStatus::default_named();
+        }
+        if mode == ringo_ipc::OverviewMode::Closed {
+            self.overlays.clear_cache_if_idle();
+        }
+        self.sync_tiling_overlays();
+        self.animations.set_overview_target(self.overlays.overview_active);
+        self.snapshot_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    pub fn handle_super_tap_at(&mut self, now: Instant) {
+        match self.overlays.overview_mode {
+            ringo_ipc::OverviewMode::Closed => {
+                self.last_super_tap = Some(now);
+                self.set_overview_mode(ringo_ipc::OverviewMode::Standard);
+            }
+            ringo_ipc::OverviewMode::Standard => {
+                let is_double = self.last_super_tap.is_some_and(|t| {
+                    now.saturating_duration_since(t)
+                        <= std::time::Duration::from_millis(Self::SUPER_DOUBLE_TAP_WINDOW_MS)
+                });
+                self.last_super_tap = None;
+                if is_double {
+                    self.set_overview_mode(ringo_ipc::OverviewMode::AllWorkspaces);
+                } else {
+                    self.set_overview_mode(ringo_ipc::OverviewMode::Closed);
+                }
+            }
+            ringo_ipc::OverviewMode::AllWorkspaces => {
+                self.last_super_tap = None;
+                self.set_overview_mode(ringo_ipc::OverviewMode::Closed);
+            }
+        }
+    }
+
+    fn finish_workspace_switch(
+        &mut self,
+        from: usize,
+        from_row: usize,
+        reconcile_row_leave: bool,
+    ) {
+        let to_row_initial = self.workspaces.active_row();
+        if reconcile_row_leave && from_row != to_row_initial {
+            self.reconcile_workspaces();
+        }
+        self.sync_windows_to_viewport();
+        let to = self.workspaces.active();
+        let to_row = self.workspaces.active_row();
+        self.animations
+            .start_workspace_switch_2d(from, from_row, to, to_row);
+        self.update_focus_after_viewport_change();
+        if self.overlays.overview_active {
+            self.overlays.bump();
+        }
+        self.snapshot_dirty = true;
+        self.needs_redraw = true;
     }
 
     /// Re-centers newly launched regular Wayland windows inside the monitor workarea once their
@@ -4731,26 +4851,96 @@ impl RingoState {
             }
             CompositorCommand::SwitchWorkspace(idx) => {
                 let from = self.workspaces.active();
-                if self.workspaces.switch_to_for_monitors(idx, self.visible_monitor_count()) {
-                    self.sync_windows_to_viewport();
-                    self.animations.start_workspace_switch(from, self.workspaces.active());
-                    self.update_focus_after_viewport_change();
-                    if self.overlays.overview_active {
-                        self.overlays.bump();
-                    }
-                    self.snapshot_dirty = true;
-                    self.needs_redraw = true;
+                let from_row = self.workspaces.active_row();
+                if self
+                    .workspaces
+                    .switch_to_for_monitors(idx, self.visible_monitor_count())
+                {
+                    self.finish_workspace_switch(from, from_row, true);
                 }
             }
             CompositorCommand::StepWorkspace(delta) => {
                 let from = self.workspaces.active();
+                let from_row = self.workspaces.active_row();
                 let has_vis = self.has_visible_normal_window();
+                let (changed, remap) = self.workspaces.step_for_monitors_remapped(
+                    delta,
+                    self.visible_monitor_count(),
+                    has_vis,
+                );
+                if !remap.is_identity() {
+                    self.apply_workspace_remap(&remap);
+                }
+                if changed {
+                    let from = remap.map_index(from, self.workspaces.active());
+                    self.finish_workspace_switch(from, from_row, false);
+                }
+            }
+            CompositorCommand::CreateWorkspace => {
+                let from = self.workspaces.active();
+                let from_row = self.workspaces.active_row();
+                let (idx, remap) = self
+                    .workspaces
+                    .create_desktop_space_in_row(self.workspaces.active_row());
+                self.apply_workspace_remap(&remap);
+                let from = remap.map_index(from, idx);
+                let vis = self.visible_monitor_count();
+                if let Some(target_vp) = self.workspaces.viewport_for_workspace(idx, vis) {
+                    self.workspaces.switch_to_for_monitors(target_vp, vis);
+                }
+                self.finish_workspace_switch(from, from_row, false);
+            }
+            CompositorCommand::SwitchWorkspaceRow(row) => {
+                let from = self.workspaces.active();
+                let from_row = self.workspaces.active_row();
                 if self
                     .workspaces
-                    .step_for_monitors(delta, self.visible_monitor_count(), has_vis)
+                    .switch_to_row(row, self.visible_monitor_count())
                 {
+                    self.finish_workspace_switch(from, from_row, true);
+                }
+            }
+            CompositorCommand::StepWorkspaceRow(delta) => {
+                let from = self.workspaces.active();
+                let from_row = self.workspaces.active_row();
+                if self.workspaces.step_row(delta, self.visible_monitor_count()) {
+                    self.finish_workspace_switch(from, from_row, true);
+                }
+            }
+            CompositorCommand::CreateWorkspaceRow => {
+                let from = self.workspaces.active();
+                let from_row = self.workspaces.active_row();
+                let vis = self.visible_monitor_count();
+                let (_, first_flat, remap) = self.workspaces.create_row_below(vis);
+                self.apply_workspace_remap(&remap);
+                self.workspaces.switch_to_for_monitors(first_flat, vis);
+                self.finish_workspace_switch(from, from_row, true);
+            }
+            CompositorCommand::CreateWorkspaceInRow(row) => {
+                let from = self.workspaces.active();
+                let from_row = self.workspaces.active_row();
+                let (idx, remap) = self.workspaces.create_desktop_space_in_row(row);
+                self.apply_workspace_remap(&remap);
+                let from = remap.map_index(from, idx);
+                let vis = self.visible_monitor_count();
+                if let Some(target_vp) = self.workspaces.viewport_for_workspace(idx, vis) {
+                    self.workspaces.switch_to_for_monitors(target_vp, vis);
+                }
+                self.finish_workspace_switch(from, from_row, false);
+            }
+            CompositorCommand::RemoveWorkspaceRow(row) => {
+                let from = self.workspaces.active();
+                let from_row = self.workspaces.active_row();
+                let win_ws: Vec<usize> = self.windows.iter().map(|w| w.workspace()).collect();
+                if let Some(remap) = self.workspaces.remove_empty_row(row, &win_ws) {
+                    self.apply_workspace_remap(&remap);
                     self.sync_windows_to_viewport();
-                    self.animations.start_workspace_switch(from, self.workspaces.active());
+                    let to = self.workspaces.active();
+                    let to_row = self.workspaces.active_row();
+                    if let Some(mapped_from) = remap.map_opt(from) {
+                        self.animations
+                            .start_workspace_switch_2d(mapped_from, from_row, to, to_row);
+                    }
                     self.update_focus_after_viewport_change();
                     if self.overlays.overview_active {
                         self.overlays.bump();
@@ -4758,21 +4948,6 @@ impl RingoState {
                     self.snapshot_dirty = true;
                     self.needs_redraw = true;
                 }
-            }
-            CompositorCommand::CreateWorkspace => {
-                let idx = self.workspaces.create_desktop_space();
-                let from = self.workspaces.active();
-                let vis = self.visible_monitor_count();
-                let target_vp = idx.saturating_sub(vis.saturating_sub(1));
-                self.workspaces.switch_to_for_monitors(target_vp, vis);
-                self.sync_windows_to_viewport();
-                self.animations.start_workspace_switch(from, self.workspaces.active());
-                self.update_focus_after_viewport_change();
-                if self.overlays.overview_active {
-                    self.overlays.bump();
-                }
-                self.snapshot_dirty = true;
-                self.needs_redraw = true;
             }
             CompositorCommand::MoveWindowToWorkspace { window_id, workspace } => {
                 let move_info = self.windows.iter().find(|w| w.id == window_id).and_then(|w| {
@@ -4825,32 +5000,21 @@ impl RingoState {
                 }
             }
             CompositorCommand::ToggleOverview => {
-                self.tiling.popup = None;
-                self.tiling.snap_layouts_modal = None;
-                self.overlays.overview_active = !self.overlays.overview_active;
-                if self.overlays.overview_active {
-                    crate::input::deactivate_active_pointer_constraint(self);
-                    self.overlays.app_grid_active = false;
-                } else if self.overlays.clear_overview_drag() {
-                    self.cursor_status = CursorImageStatus::default_named();
-                }
-                self.sync_tiling_overlays();
-                self.animations.set_overview_target(self.overlays.overview_active);
-                self.snapshot_dirty = true;
-                self.needs_redraw = true;
+                let next_mode = if self.overlays.overview_active {
+                    ringo_ipc::OverviewMode::Closed
+                } else {
+                    ringo_ipc::OverviewMode::Standard
+                };
+                self.last_super_tap = None;
+                self.set_overview_mode(next_mode);
+            }
+            CompositorCommand::SetOverviewMode(mode) => {
+                self.last_super_tap = None;
+                self.set_overview_mode(mode);
             }
             CompositorCommand::ToggleAppGrid => {
-                crate::input::deactivate_active_pointer_constraint(self);
-                self.tiling.popup = None;
-                self.tiling.snap_layouts_modal = None;
-                self.overlays.overview_active = false;
-                if self.overlays.clear_overview_drag() {
-                    self.cursor_status = CursorImageStatus::default_named();
-                }
-                self.overlays.app_grid_active = false;
-                self.sync_tiling_overlays();
-                self.snapshot_dirty = true;
-                self.needs_redraw = true;
+                self.last_super_tap = None;
+                self.set_overview_mode(ringo_ipc::OverviewMode::Closed);
                 crate::session::spawn_detached_scoped(
                     "nix-spotlight",
                     "nix-spotlight --all-apps",
@@ -4881,6 +5045,7 @@ impl RingoState {
             }
             CompositorCommand::LockScreen => {
                 crate::input::deactivate_active_pointer_constraint(self);
+                self.last_super_tap = None;
                 if self.overlays.clear_overview_drag() {
                     self.cursor_status = CursorImageStatus::default_named();
                 }
@@ -4892,6 +5057,7 @@ impl RingoState {
             CompositorCommand::PowerAction(action) => match action {
                 PowerAction::Lock => {
                     crate::input::deactivate_active_pointer_constraint(self);
+                    self.last_super_tap = None;
                     if self.overlays.clear_overview_drag() {
                         self.cursor_status = CursorImageStatus::default_named();
                     }
@@ -5015,6 +5181,7 @@ impl RingoState {
             DbusToCompEvent::Osd(osd) => self.emit_event(CompositorEvent::Osd(osd)),
             DbusToCompEvent::LockScreen | DbusToCompEvent::SetScreenLockActive(true) => {
                 crate::input::deactivate_active_pointer_constraint(self);
+                self.last_super_tap = None;
                 self.overlays.begin_lock();
                 self.notify_screen_lock_changed(true);
                 self.snapshot_dirty = true;

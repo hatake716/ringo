@@ -19,4 +19,4 @@ pub use tiling::{
     TilingPopupCandidate, TilingPopupState, SNAP_LAYOUTS, UNTAB_DRAG_DEADZONE_PX,
 };
 pub use window::{RingoWindow, WindowMeta};
-pub use workspace::{SpaceState, WorkspaceManager};
+pub use workspace::{SpaceState, WorkspaceManager, WorkspaceRemap, WorkspaceRow};

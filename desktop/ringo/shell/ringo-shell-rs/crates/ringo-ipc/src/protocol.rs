@@ -208,9 +208,22 @@ pub struct MonitorSnapshot {
     pub wallpaper_luma: f64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverviewMode {
+    #[default]
+    Closed,
+    Standard,
+    AllWorkspaces,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSnapshot {
     pub index: usize,
+    #[serde(default)]
+    pub row: usize,
+    #[serde(default)]
+    pub col: usize,
     pub name: String,
     pub is_fullscreen_space: bool,
     pub window_count: usize,
@@ -358,11 +371,17 @@ pub enum CompositorCommand {
     SwitchWorkspace(usize),
     StepWorkspace(i32),
     CreateWorkspace,
+    SwitchWorkspaceRow(usize),
+    StepWorkspaceRow(i32),
+    CreateWorkspaceRow,
+    CreateWorkspaceInRow(usize),
+    RemoveWorkspaceRow(usize),
     MoveWindowToWorkspace {
         window_id: u64,
         workspace: usize,
     },
     ToggleOverview,
+    SetOverviewMode(OverviewMode),
     ToggleAppGrid,
     TileWindow {
         window_id: u64,
@@ -491,6 +510,8 @@ mod tests {
             }],
             workspaces: vec![WorkspaceSnapshot {
                 index: 0,
+                row: 0,
+                col: 0,
                 name: "Desktop 1".into(),
                 is_fullscreen_space: false,
                 window_count: 1,
@@ -556,6 +577,23 @@ mod tests {
             .unwrap();
         let tm_dec: CompositorCommand = serde_json::from_str(&tm_line).unwrap();
         assert_eq!(tm_dec, tm_cmd);
+
+        for extra_cmd in [
+            CompositorCommand::SwitchWorkspaceRow(1),
+            CompositorCommand::StepWorkspaceRow(-1),
+            CompositorCommand::CreateWorkspaceRow,
+            CompositorCommand::CreateWorkspaceInRow(2),
+            CompositorCommand::RemoveWorkspaceRow(1),
+            CompositorCommand::SetOverviewMode(OverviewMode::AllWorkspaces),
+        ] {
+            buf.clear();
+            write_json_line(&mut buf, &extra_cmd).unwrap();
+            let line = read_capped_line(&mut Cursor::new(&buf), IPC_MAX_LINE_BYTES)
+                .unwrap()
+                .unwrap();
+            let dec: CompositorCommand = serde_json::from_str(&line).unwrap();
+            assert_eq!(dec, extra_cmd);
+        }
     }
 
     #[test]

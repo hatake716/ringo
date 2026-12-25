@@ -365,6 +365,17 @@ class RingoInstallerTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn('"ファイル共有"', overlays_rs)
 
+        # Confirm niri-inspired 2D virtual desktops & All-Workspaces overview are baked into ISO flake-src
+        shell_crates = src_dir / "desktop" / "ringo" / "shell" / "ringo-shell-rs" / "crates"
+        ipc_proto = (shell_crates / "ringo-ipc" / "src" / "protocol.rs").read_text(encoding="utf-8")
+        self.assertIn("AllWorkspaces", ipc_proto)
+        self.assertIn("CreateWorkspaceRow", ipc_proto)
+        comp_overlay = (shell_crates / "ringo-comp" / "src" / "render" / "overlay.rs").read_text(encoding="utf-8")
+        self.assertIn("compute_overview_vertical_strip", comp_overlay)
+        self.assertIn("draw_all_workspaces_overview", comp_overlay)
+        comp_input = (shell_crates / "ringo-comp" / "src" / "input.rs").read_text(encoding="utf-8")
+        self.assertIn("is_pointer_at_left_edge", comp_input)
+
         # Confirm ringo-8gb uses dedicated 7.4.0-ringo kernel
         mod_dir_proc = subprocess.run(
             [

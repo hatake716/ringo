@@ -63,6 +63,7 @@
 </p>
 
 - **Tile Assistant & タイリングウィンドウモード**: ウィンドウ 1 枚なら自動最大化、複数枚なら重なりなく自動分割するタイリングモードと Snap Assist / 連動リサイズをコンポジタにネイティブ実装しています。
+- **2 次元仮想デスクトップ & 全体ビュー**: `Super` キーのオーバービューから下方向へ仮想デスクトップの段を追加でき、左端の縦サムネイルと上部の横サムネイルが連動します（各段で右方向へ仮想デスクトップを追加可能）。`Super` 2 回連続押下で開いている全仮想デスクトップの 2 次元全体ビューを表示し、画面左端でのマウスホイール回転で縦方向に切り替えられます。
 - **Files(RS) (`ringo-files-rs`)**: GTK4 + libadwaita 製の既定ファイルマネージャー。`files-rs.portal`（ファイル選択ポータル）と `org.freedesktop.FileManager1` D-Bus、`Space` キー Quick Look、zstd / 7z 圧縮・スマート展開、左ドラッグ矩形複数選択、クラウド連携、D&D、「端末で開く」に対応します。
 - **Ringo Terminal (`ringo-terminal-rs`)**: Ghostty 互換の純 Rust 実装（4 クレート: `ringo-vt` / `ringo-pty` / `ringo-term-config` / `ringo-terminal-app`、Zig / libvte 非依存）。GTK4/GSK 描画、Liquid Glass、Ringo アクセントカラー自動同期、ルート〜CWD ディレクトリツリーサイドバー（`Ctrl+Shift+B`）、タブ・水平/垂直スプリット、fish / bash / zsh シェル統合（OSC 7 / 133）、Kitty グラフィックプロトコルに対応します。
 

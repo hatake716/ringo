@@ -17,8 +17,8 @@ pub use monitors_xml::{
 pub use protocol::{
     read_capped_line, write_json_line, AppearanceMode, CompositorCommand, CompositorEvent,
     EndSessionAction, EndSessionRequest, GlassConfig, MonitorSnapshot, NotificationItem, OsdEvent,
-    OsdKind, PolkitRequest, PowerAction, RectI32, ScreenshotMode, TiledState, WindowSnapshot,
-    WorkspaceSnapshot, IPC_MAX_LINE_BYTES,
+    OsdKind, OverviewMode, PolkitRequest, PowerAction, RectI32, ScreenshotMode, TiledState,
+    WindowSnapshot, WorkspaceSnapshot, IPC_MAX_LINE_BYTES,
 };
 pub use settings::{
     appearance_key, is_dynamic_accent_active, is_manual_active, is_multicolor_active,
