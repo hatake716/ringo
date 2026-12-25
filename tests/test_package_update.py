@@ -187,12 +187,20 @@ class PackageUpdateCliTests(unittest.TestCase):
         self.assertIn("home-manager: fedcba987654 → 111112222233", res.stdout)
 
     def test_sync_ringo_cli_skips_dev_repo_and_validates_args(self):
+        help_res = run_cli(self.root, "--help", env=self.env)
+        self.assertEqual(help_res.returncode, 0)
+        self.assertIn("--keep-flake-lock", help_res.stdout)
+
         # Upstream dev repo (has public-sync/sync.py) must skip overwrite cleanly.
         (self.root / "public-sync").mkdir(parents=True)
         (self.root / "public-sync/sync.py").write_text("#!/usr/bin/env python3\n")
         res = run_cli(self.root, "sync-ringo", env=self.env)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("スキップ", res.stdout)
+
+        res_keep = run_cli(self.root, "sync-ringo", "--keep-flake-lock", env=self.env)
+        self.assertEqual(res_keep.returncode, 0, res_keep.stderr)
+        self.assertIn("スキップ", res_keep.stdout)
 
         # Reject non-HTTPS repo URL & invalid branch names.
         bad_url = run_cli(self.root, "sync-ringo", "--repo", "http://github.com/hatake716/ringo", env=self.env)

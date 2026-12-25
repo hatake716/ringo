@@ -44,6 +44,7 @@ async fn run_command(
         branch,
         check,
         force,
+        keep_flake_lock,
     } = command
     {
         let transport = GitHubUpstreamTransport::new()?;
@@ -52,6 +53,7 @@ async fn run_command(
             branch,
             check_only: check,
             force,
+            keep_flake_lock,
         };
         let outcome = sync_ringo_packages(root, &opts, &transport).await?;
         match outcome {
@@ -90,6 +92,8 @@ async fn run_command(
                 rev,
                 updated_paths,
                 preserved_locks,
+                flake_lock_synced,
+                flake_lock_diff,
                 git_staged,
             } => {
                 let prev_short = previous_rev
@@ -104,6 +108,14 @@ async fn run_command(
                     "  更新対象: {}",
                     updated_paths.join(", ")
                 ))?;
+                if flake_lock_synced {
+                    print_stdout_line("  上流 flake.lock に追従しました（バイナリキャッシュ最適化）。")?;
+                    if let Some(diff) = flake_lock_diff.filter(|d| !d.trim().is_empty()) {
+                        for line in diff.lines() {
+                            print_stdout_line(&format!("    {line}"))?;
+                        }
+                    }
+                }
                 if !preserved_locks.is_empty() {
                     print_stdout_line(&format!(
                         "  より新しいローカル版を維持: {}",

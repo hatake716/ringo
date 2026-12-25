@@ -35,6 +35,14 @@ case "${1:-system}" in
     run_package_update "$@"
     exit $?
     ;;
+  publish-cache)
+    shift
+    if [[ ! -f public-sync/publish-nix-cache.py ]]; then
+      echo "publish-cache は開発元リポジトリ専用です。" >&2
+      exit 1
+    fi
+    exec python3 public-sync/publish-nix-cache.py "$@"
+    ;;
   -h|--help|help)
     cat <<'EOF'
 使い方:
@@ -46,6 +54,7 @@ case "${1:-system}" in
   ./update.sh packages update NAME...   指定した配布物の版とハッシュを更新
   ./update.sh packages build NAME...    指定したパッケージだけをビルド
   ./update.sh packages validate         台帳・ロック情報の整合性を確認
+  ./update.sh publish-cache             (開発元専用) 独自パッケージの Nix キャッシュを署名して GitHub Releases へ公開
 詳細: pkgs/README.md
 EOF
     exit 0
@@ -91,8 +100,11 @@ cleanup_backup() {
 }
 trap cleanup_backup EXIT
 
-# nixpkgs と home-manager を更新
-if ! nix flake update nixpkgs home-manager; then
+# nixpkgs と home-manager を更新 (Ringo クライアント機ではバイナリキャッシュ維持のため既定でスキップ)
+if [[ ! -f public-sync/sync.py && "${UPDATE_NIXPKGS_LATEST:-0}" != "1" ]]; then
+  echo "  上流 Ringo (hatake716/ringo) の flake.lock に追従済みのため、バイナリキャッシュ活用のため nix flake update をスキップします。"
+  echo "  最新の nixpkgs / home-manager を直接更新したい場合は UPDATE_NIXPKGS_LATEST=1 ./update.sh を実行してください。"
+elif ! nix flake update nixpkgs home-manager; then
   echo "エラー: nix flake update が失敗しました。" >&2
   echo "バックアップを復元するには: cp '$backup_lock' flake.lock" >&2
   exit 1

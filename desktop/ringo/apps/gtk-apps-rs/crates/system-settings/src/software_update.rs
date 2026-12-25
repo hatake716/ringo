@@ -101,10 +101,10 @@ impl UpdateTarget {
                 "nixpkgs と home-manager（flake.lock）を更新し、nixos-rebuild switch まで実行"
             }
             UpdateTarget::RingoPackages => {
-                "GitHub (hatake716/ringo) から Ringo 独自パッケージ群と sources.json を最新化し、nixos-rebuild switch まで実行"
+                "GitHub (hatake716/ringo) から Ringo 独自パッケージ群・flake.lock・sources.json を同期し、バイナリキャッシュ優先で nixos-rebuild switch まで実行"
             }
             UpdateTarget::All => {
-                "Ringo独自パッケージ（GitHub）・nixpkgs・Flatpak をまとめて更新し、nixos-rebuild switch まで一括完了"
+                "Ringo独自パッケージ（GitHub + flake.lock）・Flatpak をまとめて更新し、バイナリキャッシュ優先で nixos-rebuild switch まで一括完了"
             }
         }
     }
@@ -850,6 +850,12 @@ fn extract_built_store_path(output: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Returns true when `package-update sync-ringo` skipped overwriting because this
+/// checkout is the upstream development repository (`public-sync/` detected).
+fn sync_ringo_skipped_dev_repo(output: &str) -> bool {
+    output.contains("開発元リポジトリ")
+}
+
 /// Parse `package-update check` stdout lines (`<name>: <cur> -> <cand> (<status>)`)
 /// and return package names whose status is `"update"`.
 fn parse_package_update_check_output(output: &str) -> Vec<String> {
@@ -1551,7 +1557,7 @@ impl JobContext {
         cache_and_return(bin_path, has_sync, has_all)
     }
 
-    fn step_ringo_sync(&self, range: (f64, f64)) -> Result<(), String> {
+    fn step_ringo_sync(&self, range: (f64, f64)) -> Result<bool, String> {
         self.begin_phase(
             range.0,
             range.1,
@@ -1580,8 +1586,9 @@ impl JobContext {
                 sync_res.exit_code
             ));
         }
+        let synced_upstream = !sync_ringo_skipped_dev_repo(&sync_res.plain_output);
         self.finish_phase("Ringo 独自パッケージの同期完了");
-        Ok(())
+        Ok(synced_upstream)
     }
 
     fn step_ringo_source_locks(&self, range: (f64, f64)) -> Result<(), String> {
@@ -1792,11 +1799,21 @@ impl JobContext {
                 }),
             UpdateTarget::RingoPackages => self
                 .step_ringo_sync((0.0, 0.20))
+                .map(|_| ())
                 .and_then(|()| self.step_ringo_source_locks((0.20, 0.38)))
                 .and_then(|()| self.step_rebuild_switch((0.38, 1.0))),
             UpdateTarget::All => self
                 .step_ringo_sync((0.0, 0.14))
-                .and_then(|()| self.step_nixpkgs((0.14, 0.28)))
+                .and_then(|synced_upstream| {
+                    if synced_upstream {
+                        self.emit_line(
+                            "\x1b[32m上流 Ringo (hatake716/ringo) の flake.lock に追従済みのため、バイナリキャッシュ活用のため nix flake update をスキップします（最新の nixpkgs 単体更新は「nixpkgs」から実行できます）。\x1b[0m",
+                        );
+                        Ok(None)
+                    } else {
+                        self.step_nixpkgs((0.14, 0.28))
+                    }
+                })
                 .and_then(|bp| {
                     flake_backup = bp;
                     self.step_ringo_source_locks((0.28, 0.38))
@@ -2839,5 +2856,18 @@ bar-app: 0.5.0 -> 0.6.0 (update)
         let p_row = tr.feed_line("claude-desktop: 19.56994.1 -> 19.56994.1 (current)");
         let p_done = tr.feed_line("No source-lock changes");
         assert!(p_val < p_row && p_row < p_done && p_done <= 0.96);
+    }
+
+    #[test]
+    fn detects_sync_ringo_dev_repo_skip_output() {
+        assert!(sync_ringo_skipped_dev_repo(
+            "開発元リポジトリ (public-sync 検出) のため、公開リポジトリ (https://github.com/hatake716/ringo) からのソース上書き同期をスキップしました。\n"
+        ));
+        assert!(!sync_ringo_skipped_dev_repo(
+            "Ringo 独自パッケージ同期完了 (https://github.com/hatake716/ringo @ main): initial → aa92c5f505a8\n"
+        ));
+        assert!(!sync_ringo_skipped_dev_repo(
+            "Ringo リポジトリ (https://github.com/hatake716/ringo @ main aa92c5f505a8) は既に最新です。\n"
+        ));
     }
 }

@@ -30,6 +30,7 @@ pub enum Command {
         branch: Option<String>,
         check: bool,
         force: bool,
+        keep_flake_lock: bool,
     },
 }
 
@@ -57,8 +58,8 @@ commands:
                                             Update source locks and optionally build
   build NAME...                             Build selected packages without activating
   flake-diff OLD_LOCK NEW_LOCK              Show nixpkgs / home-manager revision changes
-  sync-ringo [--repo URL] [--branch B] [--check] [--force]
-                                            Sync Ringo custom packages from GitHub (hatake716/ringo)
+  sync-ringo [--repo URL] [--branch B] [--check] [--force] [--keep-flake-lock]
+                                            Sync Ringo custom packages and upstream flake.lock from GitHub (hatake716/ringo)
 ";
 
 fn parse_jobs(raw: &str) -> Result<usize, String> {
@@ -259,6 +260,7 @@ pub fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
             let mut branch = None;
             let mut check = false;
             let mut force = false;
+            let mut keep_flake_lock = false;
             let mut j = 0;
             while j < sub_args.len() {
                 let arg = &sub_args[j];
@@ -266,6 +268,7 @@ pub fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                     "-h" | "--help" => return Ok(ParseOutcome::Help(HELP_TEXT.to_string())),
                     "--check" => check = true,
                     "--force" => force = true,
+                    "--keep-flake-lock" => keep_flake_lock = true,
                     "--repo" => {
                         let v = next_value(sub_args, &mut j, "--repo")?;
                         repo = Some(v.to_string());
@@ -291,6 +294,7 @@ pub fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                     branch,
                     check,
                     force,
+                    keep_flake_lock,
                 },
             }))
         }

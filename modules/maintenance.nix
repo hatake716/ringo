@@ -26,6 +26,18 @@ in
   nix.settings.auto-optimise-store = if hiMem then hiCfg.autoOptimiseStore else false;
   nix.settings.download-buffer-size = if hiMem then 134217728 else 33554432;
 
+  # Ringo 独自パッケージの公開バイナリキャッシュ (GitHub Releases)。
+  # Priority: 50 (cache.nixos.org の 40 より低い) により、上流 nixpkgs は
+  # cache.nixos.org から取得し、独自パッケージのみ GitHub Releases を参照する。
+  # キャッシュミスや到達不能時は fallback = true でローカルビルドへ自動移行する。
+  nix.settings.extra-substituters = [
+    "https://github.com/hatake716/ringo/releases/download/nix-cache"
+  ];
+  nix.settings.extra-trusted-public-keys = [
+    "ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo="
+  ];
+  nix.settings.fallback = true;
+
   systemd.services.nix-daemon.serviceConfig = lib.mkIf (!hiMem) {
     MemoryHigh = "5G";
     OOMScoreAdjust = 500;

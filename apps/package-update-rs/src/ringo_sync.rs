@@ -20,7 +20,7 @@ use url::Url;
 
 use crate::http::ReqwestFetcher;
 use crate::model::{https_url, version_key, UpdateError};
-use crate::repo::{inventory, load_metadata, update_lock};
+use crate::repo::{flake_diff, inventory, load_metadata, update_lock};
 
 pub const DEFAULT_RINGO_REPO: &str = "https://github.com/hatake716/ringo";
 pub const DEFAULT_RINGO_BRANCH: &str = "main";
@@ -76,6 +76,7 @@ pub struct SyncRingoOptions {
     pub branch: Option<String>,
     pub check_only: bool,
     pub force: bool,
+    pub keep_flake_lock: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +103,8 @@ pub enum SyncRingoOutcome {
         rev: String,
         updated_paths: Vec<String>,
         preserved_locks: Vec<String>,
+        flake_lock_synced: bool,
+        flake_lock_diff: Option<String>,
         git_staged: bool,
     },
 }
@@ -278,6 +281,7 @@ impl RingoUpstreamTransport for GitHubUpstreamTransport {
                 for rel in MANAGED_DIRS.iter().chain(MANAGED_FILES.iter()) {
                     tar_cmd.arg(format!("*/{rel}"));
                 }
+                tar_cmd.arg("*/flake.lock");
                 tar_cmd
                     .stdin(Stdio::piped())
                     .stdout(Stdio::null())
@@ -501,15 +505,46 @@ fn rollback_swaps(dirs: Vec<SwappedDir>, files: Vec<SwappedFile>) {
     }
 }
 
+fn validate_flake_lock_file(path: &Path) -> Result<(), UpdateError> {
+    let raw = fs::read_to_string(path).map_err(|e| {
+        UpdateError::new(format!(
+            "Failed to read upstream flake.lock {}: {e}",
+            path.display()
+        ))
+    })?;
+    let val: Value = serde_json::from_str(&raw).map_err(|e| {
+        UpdateError::new(format!(
+            "Upstream flake.lock is not valid JSON: {e}"
+        ))
+    })?;
+    let obj = val.as_object().ok_or_else(|| {
+        UpdateError::new("Upstream flake.lock must be a JSON object")
+    })?;
+    if !obj.get("nodes").is_some_and(Value::is_object) {
+        return Err(UpdateError::new(
+            "Upstream flake.lock is missing required object field \"nodes\"",
+        ));
+    }
+    if !obj.get("root").is_some_and(Value::is_string) {
+        return Err(UpdateError::new(
+            "Upstream flake.lock is missing required string field \"root\"",
+        ));
+    }
+    Ok(())
+}
+
 fn apply_staged_paths_atomically(
     root: &Path,
     staged: &Path,
-) -> Result<Vec<String>, UpdateError> {
+    sync_flake_lock: bool,
+) -> Result<(Vec<String>, bool, Option<String>), UpdateError> {
     let pid = std::process::id();
     let stamp = Utc::now().format("%Y%m%d%H%M%S%6f");
     let mut swapped_dirs: Vec<SwappedDir> = Vec::new();
     let mut swapped_files: Vec<SwappedFile> = Vec::new();
     let mut updated_paths: Vec<String> = Vec::new();
+    let mut flake_lock_synced = false;
+    let mut flake_lock_diff: Option<String> = None;
 
     // 1. Stage and swap managed directories on the same filesystem so renames are atomic.
     for (idx, rel) in MANAGED_DIRS.iter().enumerate() {
@@ -640,6 +675,60 @@ fn apply_staged_paths_atomically(
         updated_paths.push((*rel).to_string());
     }
 
+    // 2b. Optionally synchronize upstream flake.lock so binary caches stay aligned.
+    if sync_flake_lock {
+        let staged_lock = staged.join("flake.lock");
+        if staged_lock.is_file() {
+            if let Err(err) = validate_flake_lock_file(&staged_lock) {
+                rollback_swaps(swapped_dirs, swapped_files);
+                return Err(err);
+            }
+            let live_lock = root.join("flake.lock");
+            let old_bak = root.join(format!(".ringo-sync-old-flake.lock-{pid}-{stamp}"));
+            let had_live = live_lock.is_file();
+            if had_live {
+                flake_lock_diff = flake_diff(&live_lock, &staged_lock).ok();
+                if let Err(err) = fs::copy(&live_lock, &old_bak) {
+                    rollback_swaps(swapped_dirs, swapped_files);
+                    return Err(UpdateError::new(format!(
+                        "Failed to back up flake.lock: {err}"
+                    )));
+                }
+            }
+            let bytes = match fs::read(&staged_lock) {
+                Ok(b) => b,
+                Err(err) => {
+                    let _ = fs::remove_file(&old_bak);
+                    rollback_swaps(swapped_dirs, swapped_files);
+                    return Err(UpdateError::from(err));
+                }
+            };
+            let write_res: Result<(), UpdateError> = (|| {
+                let mut temp = TempFileBuilder::new()
+                    .prefix(".ringo-sync-file-")
+                    .tempfile_in(root)?;
+                temp.as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o644))?;
+                temp.as_file_mut().write_all(&bytes)?;
+                temp.as_file().sync_all()?;
+                temp.persist(&live_lock)
+                    .map_err(|err| UpdateError::from(err.error))?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = fs::remove_file(&old_bak);
+                rollback_swaps(swapped_dirs, swapped_files);
+                return Err(err);
+            }
+            swapped_files.push(SwappedFile {
+                live: live_lock,
+                backup: if had_live { Some(old_bak) } else { None },
+            });
+            updated_paths.push("flake.lock".to_string());
+            flake_lock_synced = true;
+        }
+    }
+
     // 3. Final post-swap validation: if live metadata fails, roll back completely.
     if let Err(err) = load_metadata(root) {
         rollback_swaps(swapped_dirs, swapped_files);
@@ -661,7 +750,7 @@ fn apply_staged_paths_atomically(
         }
     }
 
-    Ok(updated_paths)
+    Ok((updated_paths, flake_lock_synced, flake_lock_diff))
 }
 
 /// If `root` is a Git repository, mark newly added upstream files inside managed paths
@@ -790,7 +879,8 @@ pub async fn sync_ringo_packages(
 
     validate_staged_snapshot(&staged_dir)?;
     let preserved_locks = preserve_newer_local_source_locks(root, &staged_dir)?;
-    let updated_paths = apply_staged_paths_atomically(root, &staged_dir)?;
+    let (updated_paths, flake_lock_synced, flake_lock_diff) =
+        apply_staged_paths_atomically(root, &staged_dir, !options.keep_flake_lock)?;
     // Remove staging temp dir before running `git add -N` so no transient files remain.
     drop(stage_tmp);
     let git_staged = stage_new_files_if_git_repo(root, &updated_paths)?;
@@ -811,6 +901,8 @@ pub async fn sync_ringo_packages(
         rev: remote_rev,
         updated_paths,
         preserved_locks,
+        flake_lock_synced,
+        flake_lock_diff,
         git_staged,
     })
 }
@@ -1148,6 +1240,110 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&ls.stdout).trim(),
             "pkgs/ringo-brand-new.nix"
+        );
+    }
+
+    #[tokio::test]
+    async fn syncs_upstream_flake_lock_by_default_and_rolls_back_on_invalid_json() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        std::env::set_var("XDG_STATE_HOME", &state_dir);
+
+        let root = tmp.path().join("client-root");
+        let upstream_ok = tmp.path().join("upstream-ok");
+        let upstream_bad = tmp.path().join("upstream-bad");
+
+        let old_lock = r#"{"root":"root","nodes":{"nixpkgs":{"locked":{"rev":"1111111111111111"}},"home-manager":{"locked":{"rev":"aaaaaaaaaaaaaaaa"}}}}"#;
+        let new_lock = r#"{"root":"root","nodes":{"nixpkgs":{"locked":{"rev":"2222222222222222"}},"home-manager":{"locked":{"rev":"bbbbbbbbbbbbbbbb"}}}}"#;
+
+        write_minimal_ringo_tree(&root, "19.56994.1", None, "# old\n");
+        fs::write(root.join("flake.lock"), old_lock).unwrap();
+
+        write_minimal_ringo_tree(&upstream_ok, "19.56994.1", None, "# new\n");
+        fs::write(upstream_ok.join("flake.lock"), new_lock).unwrap();
+
+        let ok_transport = MockTransport::new(SHA_OLD, upstream_ok);
+        let outcome = sync_ringo_packages(&root, &SyncRingoOptions::default(), &ok_transport)
+            .await
+            .unwrap();
+        match outcome {
+            SyncRingoOutcome::Updated {
+                flake_lock_synced,
+                flake_lock_diff,
+                ..
+            } => {
+                assert!(flake_lock_synced);
+                assert!(flake_lock_diff
+                    .as_deref()
+                    .is_some_and(|d| d.contains("111111111111") && d.contains("222222222222")));
+            }
+            other => panic!("expected Updated, got {other:?}"),
+        }
+        assert_eq!(fs::read_to_string(root.join("flake.lock")).unwrap(), new_lock);
+        assert_eq!(
+            fs::read_to_string(root.join("desktop/ringo/default.nix")).unwrap(),
+            "# new\n"
+        );
+
+        // Case 2: invalid JSON upstream flake.lock must roll back both desktop and flake.lock.
+        write_minimal_ringo_tree(&upstream_bad, "19.56994.1", None, "# broken\n");
+        fs::write(upstream_bad.join("flake.lock"), "{not valid json").unwrap();
+
+        let bad_transport = MockTransport::new(SHA_NEW, upstream_bad);
+        let err = sync_ringo_packages(&root, &SyncRingoOptions::default(), &bad_transport)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("flake.lock"));
+        assert_eq!(fs::read_to_string(root.join("flake.lock")).unwrap(), new_lock);
+        assert_eq!(
+            fs::read_to_string(root.join("desktop/ringo/default.nix")).unwrap(),
+            "# new\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn preserves_local_flake_lock_when_keep_flake_lock_is_set() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        std::env::set_var("XDG_STATE_HOME", &state_dir);
+
+        let root = tmp.path().join("client-keep");
+        let upstream = tmp.path().join("upstream-keep");
+        let local_lock = r#"{"root":"root","nodes":{"nixpkgs":{"locked":{"rev":"aaaaaaaaaaaaaaaa"}}}}"#;
+        let up_lock = r#"{"root":"root","nodes":{"nixpkgs":{"locked":{"rev":"bbbbbbbbbbbbbbbb"}}}}"#;
+
+        write_minimal_ringo_tree(&root, "19.56994.1", None, "# v1\n");
+        fs::write(root.join("flake.lock"), local_lock).unwrap();
+
+        write_minimal_ringo_tree(&upstream, "19.56994.1", None, "# v2\n");
+        fs::write(upstream.join("flake.lock"), up_lock).unwrap();
+
+        let transport = MockTransport::new(SHA_NEW, upstream);
+        let opts = SyncRingoOptions {
+            keep_flake_lock: true,
+            ..Default::default()
+        };
+        let outcome = sync_ringo_packages(&root, &opts, &transport)
+            .await
+            .unwrap();
+        match outcome {
+            SyncRingoOutcome::Updated {
+                flake_lock_synced,
+                flake_lock_diff,
+                ..
+            } => {
+                assert!(!flake_lock_synced);
+                assert!(flake_lock_diff.is_none());
+            }
+            other => panic!("expected Updated, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("flake.lock")).unwrap(),
+            local_lock
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("desktop/ringo/default.nix")).unwrap(),
+            "# v2\n"
         );
     }
 }
