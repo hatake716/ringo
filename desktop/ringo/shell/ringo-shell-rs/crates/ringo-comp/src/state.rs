@@ -1847,6 +1847,18 @@ impl RingoState {
                 }
             }
             let _ = self.workspaces.remove_fullscreen_space(id);
+            if self
+                .overlays
+                .overview_drag
+                .as_ref()
+                .is_some_and(|d| d.window_id == id)
+            {
+                if self.overlays.clear_overview_drag() {
+                    self.cursor_status = CursorImageStatus::default_named();
+                }
+            } else if self.overlays.overview_active {
+                self.overlays.bump();
+            }
             self.reconcile_workspaces();
             self.emit_event(CompositorEvent::WindowRemoved(id));
             self.snapshot_dirty = true;
@@ -3679,6 +3691,9 @@ impl RingoState {
         }
 
         self.overlays.overview_active = false;
+        if self.overlays.clear_overview_drag() {
+            self.cursor_status = CursorImageStatus::default_named();
+        }
         self.overlays.app_grid_active = false;
         self.overlays.switcher_active = false;
         self.tiling.snap_layouts_modal = None;
@@ -3735,6 +3750,9 @@ impl RingoState {
         };
         let wa = self.output_workarea(&output);
         self.overlays.overview_active = false;
+        if self.overlays.clear_overview_drag() {
+            self.cursor_status = CursorImageStatus::default_named();
+        }
         self.overlays.app_grid_active = false;
         self.overlays.switcher_active = false;
         self.tiling.popup = None;
@@ -4717,6 +4735,9 @@ impl RingoState {
                     self.sync_windows_to_viewport();
                     self.animations.start_workspace_switch(from, self.workspaces.active());
                     self.update_focus_after_viewport_change();
+                    if self.overlays.overview_active {
+                        self.overlays.bump();
+                    }
                     self.snapshot_dirty = true;
                     self.needs_redraw = true;
                 }
@@ -4731,6 +4752,9 @@ impl RingoState {
                     self.sync_windows_to_viewport();
                     self.animations.start_workspace_switch(from, self.workspaces.active());
                     self.update_focus_after_viewport_change();
+                    if self.overlays.overview_active {
+                        self.overlays.bump();
+                    }
                     self.snapshot_dirty = true;
                     self.needs_redraw = true;
                 }
@@ -4744,6 +4768,9 @@ impl RingoState {
                 self.sync_windows_to_viewport();
                 self.animations.start_workspace_switch(from, self.workspaces.active());
                 self.update_focus_after_viewport_change();
+                if self.overlays.overview_active {
+                    self.overlays.bump();
+                }
                 self.snapshot_dirty = true;
                 self.needs_redraw = true;
             }
@@ -4787,6 +4814,12 @@ impl RingoState {
                         self.auto_tile_on_window_open(window_id, true);
                     }
                     self.reconcile_workspaces();
+                    if old_ws != workspace {
+                        self.update_focus_after_viewport_change();
+                    }
+                    if self.overlays.overview_active {
+                        self.overlays.bump();
+                    }
                     self.snapshot_dirty = true;
                     self.needs_redraw = true;
                 }
@@ -4798,6 +4831,8 @@ impl RingoState {
                 if self.overlays.overview_active {
                     crate::input::deactivate_active_pointer_constraint(self);
                     self.overlays.app_grid_active = false;
+                } else if self.overlays.clear_overview_drag() {
+                    self.cursor_status = CursorImageStatus::default_named();
                 }
                 self.sync_tiling_overlays();
                 self.animations.set_overview_target(self.overlays.overview_active);
@@ -4809,6 +4844,9 @@ impl RingoState {
                 self.tiling.popup = None;
                 self.tiling.snap_layouts_modal = None;
                 self.overlays.overview_active = false;
+                if self.overlays.clear_overview_drag() {
+                    self.cursor_status = CursorImageStatus::default_named();
+                }
                 self.overlays.app_grid_active = false;
                 self.sync_tiling_overlays();
                 self.snapshot_dirty = true;
@@ -4843,6 +4881,9 @@ impl RingoState {
             }
             CompositorCommand::LockScreen => {
                 crate::input::deactivate_active_pointer_constraint(self);
+                if self.overlays.clear_overview_drag() {
+                    self.cursor_status = CursorImageStatus::default_named();
+                }
                 self.overlays.begin_lock();
                 self.notify_screen_lock_changed(true);
                 self.snapshot_dirty = true;
@@ -4851,6 +4892,9 @@ impl RingoState {
             CompositorCommand::PowerAction(action) => match action {
                 PowerAction::Lock => {
                     crate::input::deactivate_active_pointer_constraint(self);
+                    if self.overlays.clear_overview_drag() {
+                        self.cursor_status = CursorImageStatus::default_named();
+                    }
                     self.overlays.begin_lock();
                     self.notify_screen_lock_changed(true);
                     self.snapshot_dirty = true;

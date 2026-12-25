@@ -33,6 +33,10 @@ use crate::menus::{
 };
 use crate::quicklook::QuickLookWindow;
 use crate::sidebar::{Sidebar, SidebarCallbacks};
+use crate::terminal_pane::{
+    clamp_terminal_height, EmbeddedTerminalPane, LogFilter, LogSource, TerminalPaneCallbacks,
+    TerminalPaneMode, MIN_FILES_HEIGHT, MIN_TERMINAL_HEIGHT,
+};
 use crate::views::{FinderViewContainer, ViewHostCallbacks};
 
 struct TabState {
@@ -92,6 +96,13 @@ struct WindowInner {
     sidebar: Rc<Sidebar>,
     chrome: Rc<FinderChrome>,
     view: Rc<FinderViewContainer>,
+    content_paned: gtk::Paned,
+    terminal_pane: Rc<EmbeddedTerminalPane>,
+    terminal_visible: Cell<bool>,
+    terminal_height: Cell<i32>,
+    terminal_pos_guard: Cell<bool>,
+    last_terminal_cwd: RefCell<Option<PathBuf>>,
+    next_op_id: Cell<u64>,
     actions: RefCell<Option<MenuActions>>,
     quicklook: RefCell<Option<Rc<QuickLookWindow>>>,
     show_tab_bar: Cell<bool>,
@@ -146,6 +157,7 @@ fn is_text_input_focused(window: &adw::ApplicationWindow) -> bool {
         || focus.is::<gtk::TextView>()
         || focus.is::<gtk::Entry>()
         || focus.is::<gtk::SearchEntry>()
+        || focus.is::<ringo_term_widget::RingoTerminalWidget>()
 }
 
 fn is_button_focused(window: &adw::ApplicationWindow) -> bool {
@@ -632,6 +644,14 @@ impl FinderWindow {
                         }
                     }
                 }),
+                on_toggle_terminal: Rc::new({
+                    let slot = Rc::clone(&slot);
+                    move || {
+                        if let Some(ref w) = *slot.borrow() {
+                            w.toggle_terminal();
+                        }
+                    }
+                }),
                 on_picker_cancel: Rc::new({
                     let slot = Rc::clone(&slot);
                     move || {
@@ -732,6 +752,107 @@ impl FinderWindow {
         view.set_sort_indicator(prefs_val.sort_key, prefs_val.sort_order);
         view.set_preview_pane_visible(prefs_val.show_preview_pane);
 
+        let terminal_cbs = {
+            let slot = Rc::clone(&inner_slot);
+            TerminalPaneCallbacks {
+                on_cwd_changed: Rc::new({
+                    let slot = Rc::clone(&slot);
+                    move |dir| {
+                        if let Some(ref w) = *slot.borrow() {
+                            w.handle_terminal_cwd_changed(dir);
+                        }
+                    }
+                }),
+                on_command_finished: Rc::new({
+                    let slot = Rc::clone(&slot);
+                    move || {
+                        if let Some(ref w) = *slot.borrow() {
+                            w.load_active_tab(true);
+                        }
+                    }
+                }),
+                on_close_requested: Rc::new({
+                    let slot = Rc::clone(&slot);
+                    move || {
+                        if let Some(ref w) = *slot.borrow() {
+                            w.set_terminal_visible(false);
+                        }
+                    }
+                }),
+                on_open_external: Rc::new({
+                    let slot = Rc::clone(&slot);
+                    move || {
+                        if let Some(ref w) = *slot.borrow() {
+                            w.cmd_open_in_terminal();
+                        }
+                    }
+                }),
+                on_request_selected_paths: Rc::new({
+                    let slot = Rc::clone(&slot);
+                    move || {
+                        slot.borrow()
+                            .as_ref()
+                            .map(|w| w.view.selected_paths())
+                            .unwrap_or_default()
+                    }
+                }),
+                on_sync_cwd_toggled: Rc::new({
+                    let slot = Rc::clone(&slot);
+                    move |enabled| {
+                        if let Some(ref w) = *slot.borrow() {
+                            w.prefs.borrow_mut().terminal_sync_cwd = enabled;
+                            w.save_prefs();
+                        }
+                    }
+                }),
+                on_drag_resize_delta: Rc::new({
+                    let slot = Rc::clone(&slot);
+                    move |dy| {
+                        if let Some(ref w) = *slot.borrow() {
+                            w.adjust_terminal_height_by_drag(dy);
+                        }
+                    }
+                }),
+                on_reveal_path: Rc::new({
+                    let slot = Rc::clone(&slot);
+                    move |path| {
+                        if let Some(ref w) = *slot.borrow() {
+                            w.reveal_path_from_log(path);
+                        }
+                    }
+                }),
+                on_mode_changed: Rc::new({
+                    let slot = Rc::clone(&slot);
+                    move |mode| {
+                        if let Some(ref w) = *slot.borrow() {
+                            if !w.is_smoke_test {
+                                w.prefs.borrow_mut().terminal_mode = mode.as_pref().to_string();
+                                w.save_prefs();
+                            }
+                        }
+                    }
+                }),
+                on_split_percent_changed: Rc::new({
+                    let slot = Rc::clone(&slot);
+                    move |pct| {
+                        if let Some(ref w) = *slot.borrow() {
+                            if !w.is_smoke_test {
+                                w.prefs.borrow_mut().terminal_split_percent = pct;
+                                w.save_prefs();
+                            }
+                        }
+                    }
+                }),
+            }
+        };
+        let terminal_pane = Rc::new(EmbeddedTerminalPane::new(
+            prefs_val.terminal_sync_cwd,
+            TerminalPaneMode::from_pref(&prefs_val.terminal_mode),
+            prefs_val.terminal_split_percent,
+            terminal_cbs,
+        ));
+        terminal_pane.widget().set_visible(false);
+
         // Assemble main layout
         let right_vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
         right_vbox.add_css_class("finder-view-canvas");
@@ -743,7 +864,19 @@ impl FinderWindow {
         let view_widget = view.widget();
         view_widget.set_vexpand(true);
         view_widget.set_hexpand(true);
-        right_vbox.append(view_widget);
+
+        let content_paned = gtk::Paned::new(gtk::Orientation::Vertical);
+        content_paned.add_css_class("finder-terminal-paned");
+        content_paned.set_hexpand(true);
+        content_paned.set_vexpand(true);
+        content_paned.set_wide_handle(true);
+        content_paned.set_start_child(Some(view_widget));
+        content_paned.set_end_child(Some(terminal_pane.widget()));
+        content_paned.set_resize_start_child(true);
+        content_paned.set_shrink_start_child(false);
+        content_paned.set_resize_end_child(false);
+        content_paned.set_shrink_end_child(false);
+        right_vbox.append(&content_paned);
         right_vbox.append(&chrome.pathbar_box);
         right_vbox.append(&chrome.statusbar_box);
         right_vbox.append(&chrome.pickerbar_box);
@@ -777,6 +910,13 @@ impl FinderWindow {
             sidebar,
             chrome,
             view,
+            content_paned: content_paned.clone(),
+            terminal_pane,
+            terminal_visible: Cell::new(false),
+            terminal_height: Cell::new(prefs_val.terminal_height.max(MIN_TERMINAL_HEIGHT)),
+            terminal_pos_guard: Cell::new(false),
+            last_terminal_cwd: RefCell::new(None),
+            next_op_id: Cell::new(1),
             actions: RefCell::new(None),
             quicklook: RefCell::new(None),
             show_tab_bar: Cell::new(false),
@@ -833,6 +973,45 @@ impl FinderWindow {
             inner.view.widget().add_controller(scroll_ctrl);
         }
 
+        // Track user drags on the vertical paned divider so terminal height persists.
+        {
+            let iw = Rc::downgrade(&inner);
+            content_paned.connect_position_notify(move |p| {
+                let Some(inner) = iw.upgrade() else {
+                    return;
+                };
+                if !inner.terminal_visible.get() || inner.terminal_pos_guard.get() {
+                    return;
+                }
+                let total_h = p.height();
+                if total_h >= MIN_TERMINAL_HEIGHT + MIN_FILES_HEIGHT {
+                    let h = clamp_terminal_height(total_h - p.position(), total_h);
+                    inner.terminal_height.set(h);
+                    inner.prefs.borrow_mut().terminal_height = h;
+                }
+            });
+        }
+
+        // Capture-phase Ctrl+` shortcut toggles the embedded terminal even when focused.
+        {
+            let cap = gtk::EventControllerKey::new();
+            cap.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let iw = Rc::downgrade(&inner);
+            cap.connect_key_pressed(move |_, key, _, mods| {
+                let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+                let alt = mods.contains(gdk::ModifierType::ALT_MASK);
+                let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+                if ctrl && !alt && !shift && key == gdk::Key::grave {
+                    if let Some(i) = iw.upgrade() {
+                        i.toggle_terminal();
+                        return glib::Propagation::Stop;
+                    }
+                }
+                glib::Propagation::Proceed
+            });
+            window.add_controller(cap);
+        }
+
         // Keyboard controller for window-level keys not suited for global accels
         inner.attach_key_controller();
 
@@ -852,6 +1031,8 @@ impl FinderWindow {
                         let mut p = inner.prefs.borrow_mut();
                         p.window_width = width;
                         p.window_height = height;
+                        p.show_terminal = inner.terminal_visible.get();
+                        p.terminal_height = inner.terminal_height.get().max(MIN_TERMINAL_HEIGHT);
                         let _ = p.save();
                     }
                 }
@@ -859,6 +1040,7 @@ impl FinderWindow {
                     inner.picker_exit_code.set(1);
                     inner.picker_finished.set(true);
                 }
+                inner.terminal_pane.terminate();
                 *inner.active_watcher.borrow_mut() = None;
                 glib::Propagation::Proceed
             });
@@ -868,6 +1050,15 @@ impl FinderWindow {
         inner.apply_prefs_to_ui();
         inner.refresh_chrome_for_active_tab();
         inner.load_active_tab(false);
+
+        if prefs_val.show_terminal && opts.picker_mode == PickerMode::None && !opts.smoke_test {
+            let iw = Rc::downgrade(&inner);
+            glib::idle_add_local_once(move || {
+                if let Some(i) = iw.upgrade() {
+                    i.set_terminal_visible(true);
+                }
+            });
+        }
 
         if let Some(ref prop) = opts.properties_path {
             let prop_path = prop.clone();
@@ -1005,6 +1196,7 @@ impl WindowInner {
                 i.refresh_tabbar();
                 i.sync_menu_states();
             }),
+            on_toggle_terminal: w(|i| i.toggle_terminal()),
             on_view_options: w(|i| i.cmd_view_options()),
             on_preferences: w(|i| i.cmd_preferences()),
             on_refresh: w(|i| i.load_active_tab(true)),
@@ -1092,6 +1284,10 @@ impl WindowInner {
             }
 
             match key {
+                gdk::Key::F4 if !ctrl && !alt && !shift => {
+                    i.toggle_terminal();
+                    glib::Propagation::Stop
+                }
                 gdk::Key::space if !ctrl && !alt && !shift && !is_button_focused(&i.window) => {
                     i.cmd_toggle_quicklook();
                     glib::Propagation::Stop
@@ -1452,6 +1648,14 @@ impl WindowInner {
     }
 
     fn load_active_tab(self: &Rc<Self>, preserve_scroll: bool) {
+        self.load_active_tab_inner(preserve_scroll, false);
+    }
+
+    fn load_active_tab_from_watcher(self: &Rc<Self>) {
+        self.load_active_tab_inner(true, true);
+    }
+
+    fn load_active_tab_inner(self: &Rc<Self>, preserve_scroll: bool, from_watcher: bool) {
         let (tab_id, gen, location, search_active, search_query, search_contents) = {
             let mut tabs = self.tabs.borrow_mut();
             let idx = self.active_tab_idx.get().min(tabs.len().saturating_sub(1));
@@ -1508,7 +1712,7 @@ impl WindowInner {
                 Err(err) => (Vec::new(), None, Some(err.to_string())),
             };
 
-            let is_active = {
+            let (is_active, prev_paths) = {
                 let mut tabs = inner.tabs.borrow_mut();
                 let Some(pos) = tabs.iter().position(|t| t.id == tab_id) else {
                     return;
@@ -1516,12 +1720,27 @@ impl WindowInner {
                 if tabs[pos].load_gen != gen || tabs[pos].search_active {
                     return;
                 }
+                let prev: BTreeSet<PathBuf> = if from_watcher && tabs[pos].location == location {
+                    tabs[pos].entries.iter().map(|e| e.path.clone()).collect()
+                } else {
+                    BTreeSet::new()
+                };
+                let had_prev = from_watcher && tabs[pos].location == location && !tabs[pos].entries.is_empty();
                 tabs[pos].entries = entries.clone();
                 tabs[pos].free_bytes = free_bytes;
-                pos == inner.active_tab_idx.get()
+                (pos == inner.active_tab_idx.get(), had_prev.then_some(prev))
             };
 
             if is_active {
+                if let Some(old_set) = prev_paths {
+                    let new_set: BTreeSet<PathBuf> =
+                        entries.iter().map(|e| e.path.clone()).collect();
+                    let created: Vec<PathBuf> = new_set.difference(&old_set).cloned().collect();
+                    let removed: Vec<PathBuf> = old_set.difference(&new_set).cloned().collect();
+                    if !created.is_empty() || !removed.is_empty() {
+                        inner.terminal_pane.log_fs_change(&created, &removed);
+                    }
+                }
                 inner.view.set_entries(&location, entries, preserve_scroll);
                 let pending = {
                     let mut tabs = inner.tabs.borrow_mut();
@@ -1730,7 +1949,7 @@ impl WindowInner {
         if !self.watcher_timer_running.get() {
             self.watcher_timer_running.set(true);
             let iw = Rc::downgrade(self);
-            glib::timeout_add_local(Duration::from_millis(250), move || {
+            glib::timeout_add_local(Duration::from_millis(120), move || {
                 let Some(inner) = iw.upgrade() else {
                     return glib::ControlFlow::Break;
                 };
@@ -1744,7 +1963,7 @@ impl WindowInner {
                     return glib::ControlFlow::Break;
                 }
                 if changed && !inner.op_running.get() {
-                    inner.load_active_tab(true);
+                    inner.load_active_tab_from_watcher();
                 }
                 glib::ControlFlow::Continue
             });
@@ -1800,6 +2019,7 @@ impl WindowInner {
             tab.sidebar_row_id = matched;
         }
         self.sync_menu_states();
+        self.sync_terminal_cwd_to_active_tab();
     }
 
     fn update_pathbar(&self) {
@@ -1971,6 +2191,9 @@ impl WindowInner {
         self.view.set_sort_options(sort_options_from_prefs(&prefs));
         self.view.set_sort_indicator(prefs.sort_key, prefs.sort_order);
         self.view.set_preview_pane_visible(prefs.show_preview_pane);
+        self.terminal_pane
+            .set_sync_cwd_enabled(prefs.terminal_sync_cwd);
+        self.chrome.set_terminal_active(self.terminal_visible.get());
         self.update_pathbar();
         self.update_contextual_toolbar_buttons();
         self.update_statusbar();
@@ -2071,6 +2294,10 @@ impl WindowInner {
             .set_state(&prefs.show_status_bar.to_variant());
         acts.toggle_tabbar
             .set_state(&self.show_tab_bar.get().to_variant());
+        acts.toggle_terminal
+            .set_state(&self.terminal_visible.get().to_variant());
+        acts.toggle_terminal
+            .set_enabled(self.picker_mode == PickerMode::None);
 
         if self.picker_mode != PickerMode::None {
             let can_confirm = match self.picker_mode {
@@ -2151,10 +2378,26 @@ impl WindowInner {
         }
 
         if let Err(err) = open_path_default(&path) {
+            let err_msg = err.to_string();
+            self.terminal_pane.log_instant_op(
+                "open",
+                &[path.to_string_lossy().into_owned()],
+                Some(path),
+                false,
+                Some(&err_msg),
+            );
             dialogs::show_error_dialog(
                 Some(self.window.upcast_ref()),
                 &tr("Cannot open"),
-                &err.to_string(),
+                &err_msg,
+            );
+        } else {
+            self.terminal_pane.log_instant_op(
+                "open",
+                &[path.to_string_lossy().into_owned()],
+                Some(path),
+                true,
+                None,
             );
         }
     }
@@ -2427,6 +2670,154 @@ impl WindowInner {
         self.sync_menu_states();
     }
 
+    fn alloc_op_id(&self) -> u64 {
+        let id = self.next_op_id.get();
+        self.next_op_id.set(id.wrapping_add(1).max(1));
+        id
+    }
+
+    fn apply_terminal_paned_position(&self) {
+        let total_h = self.content_paned.height();
+        if total_h < MIN_TERMINAL_HEIGHT + MIN_FILES_HEIGHT {
+            return;
+        }
+        let target_term_h = clamp_terminal_height(self.terminal_height.get(), total_h);
+        let pos = (total_h - target_term_h).max(MIN_FILES_HEIGHT);
+        self.terminal_pos_guard.set(true);
+        self.content_paned.set_position(pos);
+        self.terminal_pos_guard.set(false);
+    }
+
+    fn adjust_terminal_height_by_drag(&self, dy: f64) {
+        if !self.terminal_visible.get() {
+            return;
+        }
+        let total_h = self.content_paned.height();
+        if total_h < MIN_TERMINAL_HEIGHT + MIN_FILES_HEIGHT {
+            return;
+        }
+        let new_pos = (self.content_paned.position() + dy.round() as i32)
+            .clamp(MIN_FILES_HEIGHT, total_h - MIN_TERMINAL_HEIGHT);
+        let new_term_h = clamp_terminal_height(total_h - new_pos, total_h);
+        self.terminal_height.set(new_term_h);
+        self.prefs.borrow_mut().terminal_height = new_term_h;
+        self.terminal_pos_guard.set(true);
+        self.content_paned.set_position(new_pos);
+        self.terminal_pos_guard.set(false);
+    }
+
+    fn toggle_terminal(self: &Rc<Self>) {
+        let next = !self.terminal_visible.get();
+        self.set_terminal_visible(next);
+    }
+
+    fn set_terminal_visible(self: &Rc<Self>, visible: bool) {
+        if self.picker_mode != PickerMode::None {
+            return;
+        }
+        self.terminal_visible.set(visible);
+        if visible {
+            self.content_paned.add_css_class("terminal-open");
+            self.terminal_pane.widget().set_visible(true);
+            let start_dir = self.active_operation_dir();
+            let dir = if !is_virtual_path(&start_dir) && start_dir.is_dir() {
+                start_dir
+            } else {
+                user_dirs().home
+            };
+            self.terminal_pane.ensure_started(&dir);
+            if self.content_paned.height() >= MIN_TERMINAL_HEIGHT + MIN_FILES_HEIGHT {
+                self.apply_terminal_paned_position();
+            } else {
+                let iw = Rc::downgrade(self);
+                glib::idle_add_local_once(move || {
+                    if let Some(i) = iw.upgrade() {
+                        if i.terminal_visible.get() {
+                            i.apply_terminal_paned_position();
+                        }
+                    }
+                });
+            }
+            if !self.is_smoke_test {
+                self.terminal_pane.focus_terminal();
+            }
+        } else {
+            self.content_paned.remove_css_class("terminal-open");
+            self.terminal_pane.widget().set_visible(false);
+            if !self.is_smoke_test {
+                self.view.focus_active();
+            }
+        }
+        self.chrome.set_terminal_active(visible);
+        if !self.is_smoke_test {
+            let mut p = self.prefs.borrow_mut();
+            p.show_terminal = visible;
+            p.terminal_height = self.terminal_height.get().max(MIN_TERMINAL_HEIGHT);
+            drop(p);
+            self.save_prefs();
+        }
+        self.sync_menu_states();
+    }
+
+    fn sync_terminal_cwd_to_active_tab(&self) {
+        let loc = self.active_operation_dir();
+        if is_virtual_path(&loc) || !loc.is_dir() {
+            return;
+        }
+        let same_as_last = self
+            .last_terminal_cwd
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| p == &loc);
+        if same_as_last {
+            return;
+        }
+        *self.last_terminal_cwd.borrow_mut() = Some(loc.clone());
+        self.terminal_pane.log_nav_op(&loc, LogSource::Gui);
+        self.terminal_pane.sync_cwd_from_finder(&loc);
+    }
+
+    fn reveal_path_from_log(self: &Rc<Self>, path: PathBuf) {
+        if path.is_dir() {
+            self.navigate_to(path, None, true);
+            return;
+        }
+        if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+            let cur_idx = self.active_tab_idx.get();
+            if let Some(tab) = self.tabs.borrow_mut().get_mut(cur_idx) {
+                if tab.location == parent {
+                    tab.selected_paths = vec![path.clone()];
+                    drop(tab);
+                    self.view.set_selected_paths(&[path]);
+                    return;
+                }
+                tab.history_back
+                    .push((tab.location.clone(), tab.sidebar_row_id.clone()));
+                tab.history_forward.clear();
+                tab.location = parent.to_path_buf();
+                tab.sidebar_row_id = None;
+                tab.pending_select_paths = vec![path];
+                tab.selected_paths.clear();
+                tab.search_query.clear();
+                tab.search_active = false;
+            }
+            self.chrome.set_search_open(false, false);
+            self.refresh_chrome_for_active_tab();
+            self.load_active_tab(false);
+        }
+    }
+
+    fn handle_terminal_cwd_changed(self: &Rc<Self>, dir: PathBuf) {
+        if !dir.is_dir() || is_virtual_path(&dir) {
+            return;
+        }
+        *self.last_terminal_cwd.borrow_mut() = Some(dir.clone());
+        let cur = self.active_tab_location();
+        if cur != dir {
+            self.navigate_to(dir, None, true);
+        }
+    }
+
     fn adjust_icon_size(self: &Rc<Self>, delta: i32) {
         let px = {
             let mut p = self.prefs.borrow_mut();
@@ -2478,6 +2869,13 @@ impl WindowInner {
                 let Some(inner) = iw.upgrade() else {
                     return;
                 };
+                inner.terminal_pane.log_instant_op(
+                    "mkdir",
+                    &[created.to_string_lossy().into_owned()],
+                    Some(created.clone()),
+                    true,
+                    None,
+                );
                 inner.undo_stack.borrow_mut().push(UndoAction::CreatedFolder(created.clone()));
                 let cur_idx = inner.active_tab_idx.get();
                 if let Some(tab) = inner.tabs.borrow_mut().get_mut(cur_idx) {
@@ -2691,6 +3089,15 @@ impl WindowInner {
             .set_op_progress(Some(&prog), self.prefs.borrow().show_status_bar);
         self.start_op_pulse(&done, &current_prog);
 
+        let op_id = self.alloc_op_id();
+        let mut op_args: Vec<String> = sources
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        op_args.push(archive_dest.to_string_lossy().into_owned());
+        self.terminal_pane
+            .begin_streaming_op(op_id, "compress", &op_args, Some(archive_dest.clone()));
+
         let iw = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let dest_bg = archive_dest.clone();
@@ -2704,18 +3111,40 @@ impl WindowInner {
                 .set_op_progress(None, inner.prefs.borrow().show_status_bar);
             match res {
                 Ok(Ok(created)) => {
+                    inner.terminal_pane.finish_streaming_op(
+                        op_id,
+                        &created.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| tr("Completed").into_owned()),
+                        &[],
+                        false,
+                    );
                     let cur_idx = inner.active_tab_idx.get();
                     if let Some(tab) = inner.tabs.borrow_mut().get_mut(cur_idx) {
                         tab.pending_select_paths = vec![created];
                     }
                     inner.load_active_tab(true);
                 }
-                Ok(Err(e)) => dialogs::show_error_dialog(
-                    Some(inner.window.upcast_ref()),
-                    &tr("Failed to compress:"),
-                    &e.to_string(),
-                ),
-                Err(_) => {}
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    inner.terminal_pane.finish_streaming_op(
+                        op_id,
+                        &tr("Failed to compress:"),
+                        &[msg.clone()],
+                        false,
+                    );
+                    dialogs::show_error_dialog(
+                        Some(inner.window.upcast_ref()),
+                        &tr("Failed to compress:"),
+                        &msg,
+                    );
+                }
+                Err(_) => {
+                    inner.terminal_pane.finish_streaming_op(
+                        op_id,
+                        &tr("Failed to compress:"),
+                        &["background task failed".to_string()],
+                        false,
+                    );
+                }
             }
         });
     }
@@ -2804,6 +3233,22 @@ impl WindowInner {
             .set_op_progress(Some(&initial_prog), self.prefs.borrow().show_status_bar);
         self.start_op_pulse(&done, &current_prog);
 
+        let op_id = self.alloc_op_id();
+        let mut op_args: Vec<String> = archives
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        if let Some(ref dest) = dest_dir {
+            op_args.push("-C".to_string());
+            op_args.push(dest.to_string_lossy().into_owned());
+        }
+        self.terminal_pane.begin_streaming_op(
+            op_id,
+            "extract",
+            &op_args,
+            dest_dir.clone().or_else(|| archives.first().and_then(|p| p.parent().map(Path::to_path_buf))),
+        );
+
         let iw = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let mut extracted = Vec::new();
@@ -2827,6 +3272,9 @@ impl WindowInner {
                     inner
                         .chrome
                         .set_op_progress(Some(&step_prog), inner.prefs.borrow().show_status_bar);
+                    inner
+                        .terminal_pane
+                        .update_streaming_op(op_id, &step_prog);
                 }
                 let dest_arg = dest_dir.clone();
                 let res = gio::spawn_blocking(move || {
@@ -2847,6 +3295,10 @@ impl WindowInner {
             inner
                 .chrome
                 .set_op_progress(None, inner.prefs.borrow().show_status_bar);
+            let summary = format!("{} ({})", tr("Completed"), extracted.len());
+            inner
+                .terminal_pane
+                .finish_streaming_op(op_id, &summary, &errors, false);
 
             if !extracted.is_empty() {
                 let cur_loc = inner.active_tab_location();
@@ -2879,6 +3331,16 @@ impl WindowInner {
         if selected.is_empty() || self.active_tab_in_trash() {
             return;
         }
+        let op_cmd = if mode == ClipboardMode::Copy {
+            "copy"
+        } else {
+            "cut"
+        };
+        let op_args: Vec<String> = selected
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let target_path = selected.first().cloned();
         let payload = ClipboardPayload {
             mode,
             paths: selected,
@@ -2902,6 +3364,13 @@ impl WindowInner {
         let p3 = gdk::ContentProvider::for_bytes("text/plain;charset=utf-8", &text_bytes);
         let union = gdk::ContentProvider::new_union(&[p1, p2, p3]);
         let _ = self.clipboard().set_content(Some(&union));
+        self.terminal_pane.log_instant_op(
+            op_cmd,
+            &op_args,
+            target_path,
+            true,
+            Some(&tr("Clipboard")),
+        );
         self.sync_menu_states();
     }
 
@@ -2985,6 +3454,10 @@ impl WindowInner {
         if selected.is_empty() || self.active_tab_in_trash() {
             return;
         }
+        let dup_args: Vec<String> = selected
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         let iw = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let res = gio::spawn_blocking(move || duplicate_paths(&selected)).await;
@@ -2993,6 +3466,14 @@ impl WindowInner {
             };
             match res {
                 Ok(Ok((created, undo))) => {
+                    let msg = format!("{} items", created.len());
+                    inner.terminal_pane.log_instant_op(
+                        "cp -a",
+                        &dup_args,
+                        created.first().cloned(),
+                        true,
+                        Some(&msg),
+                    );
                     inner.undo_stack.borrow_mut().push(undo);
                     let cur_idx = inner.active_tab_idx.get();
                     if let Some(tab) = inner.tabs.borrow_mut().get_mut(cur_idx) {
@@ -3000,11 +3481,17 @@ impl WindowInner {
                     }
                     inner.load_active_tab(true);
                 }
-                Ok(Err(e)) => dialogs::show_error_dialog(
-                    Some(inner.window.upcast_ref()),
-                    &tr("Cannot copy files"),
-                    &e.to_string(),
-                ),
+                Ok(Err(e)) => {
+                    let err_msg = e.to_string();
+                    inner
+                        .terminal_pane
+                        .log_instant_op("cp -a", &dup_args, None, false, Some(&err_msg));
+                    dialogs::show_error_dialog(
+                        Some(inner.window.upcast_ref()),
+                        &tr("Cannot copy files"),
+                        &err_msg,
+                    );
+                }
                 Err(_) => {}
             }
         });
@@ -3035,8 +3522,16 @@ impl WindowInner {
     }
 
     fn perform_rename(self: &Rc<Self>, old_path: PathBuf, new_name: String) {
+        let old_arg = old_path.to_string_lossy().into_owned();
         match rename_path(&old_path, &new_name) {
             Ok((new_path, undo)) => {
+                self.terminal_pane.log_instant_op(
+                    "mv",
+                    &[old_arg, new_path.to_string_lossy().into_owned()],
+                    Some(new_path.clone()),
+                    true,
+                    None,
+                );
                 {
                     let mut mgr = self.tags.borrow_mut();
                     let existing_tags = mgr.tags_for(&old_path);
@@ -3054,11 +3549,21 @@ impl WindowInner {
                 }
                 self.load_active_tab(true);
             }
-            Err(e) => dialogs::show_error_dialog(
-                Some(self.window.upcast_ref()),
-                &tr("Failed to rename:"),
-                &e.to_string(),
-            ),
+            Err(e) => {
+                let err_msg = e.to_string();
+                self.terminal_pane.log_instant_op(
+                    "mv",
+                    &[old_arg, new_name],
+                    Some(old_path),
+                    false,
+                    Some(&err_msg),
+                );
+                dialogs::show_error_dialog(
+                    Some(self.window.upcast_ref()),
+                    &tr("Failed to rename:"),
+                    &err_msg,
+                );
+            }
         }
     }
 
@@ -3078,6 +3583,10 @@ impl WindowInner {
         if paths.is_empty() {
             return;
         }
+        let op_args: Vec<String> = paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         let iw = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let res = gio::spawn_blocking(move || move_to_trash(&paths)).await;
@@ -3085,16 +3594,30 @@ impl WindowInner {
                 return;
             };
             match res {
-                Ok(Ok((_items, undo))) => {
+                Ok(Ok((items, undo))) => {
+                    let msg = format!("{} items", items.len());
+                    inner.terminal_pane.log_instant_op(
+                        "trash",
+                        &op_args,
+                        Some(user_trash_files_dir()),
+                        true,
+                        Some(&msg),
+                    );
                     inner.undo_stack.borrow_mut().push(undo);
                     inner.sidebar.refresh_sync_places();
                     inner.load_active_tab(true);
                 }
-                Ok(Err(e)) => dialogs::show_error_dialog(
-                    Some(inner.window.upcast_ref()),
-                    &tr("Failed to move to Trash:"),
-                    &e.to_string(),
-                ),
+                Ok(Err(e)) => {
+                    let err_msg = e.to_string();
+                    inner
+                        .terminal_pane
+                        .log_instant_op("trash", &op_args, None, false, Some(&err_msg));
+                    dialogs::show_error_dialog(
+                        Some(inner.window.upcast_ref()),
+                        &tr("Failed to move to Trash:"),
+                        &err_msg,
+                    );
+                }
                 Err(_) => {}
             }
         });
@@ -3108,6 +3631,10 @@ impl WindowInner {
         let run_delete = {
             let iw = Rc::downgrade(self);
             move |paths: Vec<PathBuf>| {
+                let op_args: Vec<String> = paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
                 glib::spawn_future_local(async move {
                     let res = gio::spawn_blocking(move || delete_permanently(&paths)).await;
                     let Some(inner) = iw.upgrade() else {
@@ -3115,14 +3642,27 @@ impl WindowInner {
                     };
                     match res {
                         Ok(Ok(_)) => {
+                            inner
+                                .terminal_pane
+                                .log_instant_op("rm -rf", &op_args, None, true, None);
                             inner.sidebar.refresh_sync_places();
                             inner.load_active_tab(true);
                         }
-                        Ok(Err(e)) => dialogs::show_error_dialog(
-                            Some(inner.window.upcast_ref()),
-                            &tr("Failed to delete:"),
-                            &e.to_string(),
-                        ),
+                        Ok(Err(e)) => {
+                            let err_msg = e.to_string();
+                            inner.terminal_pane.log_instant_op(
+                                "rm -rf",
+                                &op_args,
+                                None,
+                                false,
+                                Some(&err_msg),
+                            );
+                            dialogs::show_error_dialog(
+                                Some(inner.window.upcast_ref()),
+                                &tr("Failed to delete:"),
+                                &err_msg,
+                            );
+                        }
                         Err(_) => {}
                     }
                 });
@@ -3150,6 +3690,10 @@ impl WindowInner {
         if selected.is_empty() || !self.active_tab_in_trash() {
             return;
         }
+        let op_args: Vec<String> = selected
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         let iw = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let res = gio::spawn_blocking(move || restore_from_trash(&selected)).await;
@@ -3158,14 +3702,23 @@ impl WindowInner {
             };
             match res {
                 Ok(Ok(_)) => {
+                    inner
+                        .terminal_pane
+                        .log_instant_op("restore", &op_args, None, true, None);
                     inner.sidebar.refresh_sync_places();
                     inner.load_active_tab(true);
                 }
-                Ok(Err(e)) => dialogs::show_error_dialog(
-                    Some(inner.window.upcast_ref()),
-                    &tr("Failed to restore:"),
-                    &e.to_string(),
-                ),
+                Ok(Err(e)) => {
+                    let err_msg = e.to_string();
+                    inner
+                        .terminal_pane
+                        .log_instant_op("restore", &op_args, None, false, Some(&err_msg));
+                    dialogs::show_error_dialog(
+                        Some(inner.window.upcast_ref()),
+                        &tr("Failed to restore:"),
+                        &err_msg,
+                    );
+                }
                 Err(_) => {}
             }
         });
@@ -3182,16 +3735,29 @@ impl WindowInner {
                     };
                     match res {
                         Ok(Ok(_)) => {
+                            inner
+                                .terminal_pane
+                                .log_instant_op("trash-empty", &[], Some(user_trash_files_dir()), true, None);
                             inner.sidebar.refresh_sync_places();
                             if inner.active_tab_in_trash() {
                                 inner.load_active_tab(false);
                             }
                         }
-                        Ok(Err(e)) => dialogs::show_error_dialog(
-                            Some(inner.window.upcast_ref()),
-                            &tr("Failed to delete:"),
-                            &e.to_string(),
-                        ),
+                        Ok(Err(e)) => {
+                            let err_msg = e.to_string();
+                            inner.terminal_pane.log_instant_op(
+                                "trash-empty",
+                                &[],
+                                Some(user_trash_files_dir()),
+                                false,
+                                Some(&err_msg),
+                            );
+                            dialogs::show_error_dialog(
+                                Some(inner.window.upcast_ref()),
+                                &tr("Failed to delete:"),
+                                &err_msg,
+                            );
+                        }
                         Err(_) => {}
                     }
                 });
@@ -3315,16 +3881,23 @@ impl WindowInner {
     fn cmd_undo(self: &Rc<Self>) {
         let res = self.undo_stack.borrow_mut().undo();
         match res {
-            Ok(Some(_desc)) => {
+            Ok(Some(desc)) => {
+                self.terminal_pane
+                    .log_instant_op("undo", &[], None, true, Some(&desc));
                 self.sidebar.refresh_sync_places();
                 self.load_active_tab(true);
             }
             Ok(None) => {}
-            Err(e) => dialogs::show_error_dialog(
-                Some(self.window.upcast_ref()),
-                &tr("Failed to undo:"),
-                &e.to_string(),
-            ),
+            Err(e) => {
+                let err_msg = e.to_string();
+                self.terminal_pane
+                    .log_instant_op("undo", &[], None, false, Some(&err_msg));
+                dialogs::show_error_dialog(
+                    Some(self.window.upcast_ref()),
+                    &tr("Failed to undo:"),
+                    &err_msg,
+                );
+            }
         }
         self.sync_menu_states();
     }
@@ -3332,16 +3905,23 @@ impl WindowInner {
     fn cmd_redo(self: &Rc<Self>) {
         let res = self.undo_stack.borrow_mut().redo();
         match res {
-            Ok(Some(_desc)) => {
+            Ok(Some(desc)) => {
+                self.terminal_pane
+                    .log_instant_op("redo", &[], None, true, Some(&desc));
                 self.sidebar.refresh_sync_places();
                 self.load_active_tab(true);
             }
             Ok(None) => {}
-            Err(e) => dialogs::show_error_dialog(
-                Some(self.window.upcast_ref()),
-                &tr("Failed to undo:"),
-                &e.to_string(),
-            ),
+            Err(e) => {
+                let err_msg = e.to_string();
+                self.terminal_pane
+                    .log_instant_op("redo", &[], None, false, Some(&err_msg));
+                dialogs::show_error_dialog(
+                    Some(self.window.upcast_ref()),
+                    &tr("Failed to undo:"),
+                    &err_msg,
+                );
+            }
         }
         self.sync_menu_states();
     }
@@ -3463,7 +4043,7 @@ impl WindowInner {
         if selected.is_empty() || self.active_tab_in_trash() {
             return;
         }
-        {
+        let action_desc = {
             let mut mgr = self.tags.borrow_mut();
             let all_have = selected.iter().all(|p| mgr.has_tag(p, tag_name));
             for p in &selected {
@@ -3474,7 +4054,21 @@ impl WindowInner {
                 }
             }
             mgr.save();
-        }
+            if all_have {
+                format!("-{tag_name}")
+            } else {
+                format!("+{tag_name}")
+            }
+        };
+        let mut tag_args = vec![action_desc];
+        tag_args.extend(selected.iter().map(|p| p.to_string_lossy().into_owned()));
+        self.terminal_pane.log_instant_op(
+            "tag",
+            &tag_args,
+            selected.first().cloned(),
+            true,
+            None,
+        );
         self.view.refresh_tags();
         self.load_active_tab(true);
     }
@@ -3491,6 +4085,15 @@ impl WindowInner {
             }
             mgr.save();
         }
+        let mut tag_args = vec!["--clear".to_string()];
+        tag_args.extend(selected.iter().map(|p| p.to_string_lossy().into_owned()));
+        self.terminal_pane.log_instant_op(
+            "tag",
+            &tag_args,
+            selected.first().cloned(),
+            true,
+            None,
+        );
         self.view.refresh_tags();
         self.load_active_tab(true);
     }
@@ -3629,6 +4232,16 @@ impl WindowInner {
         } else {
             FileOpKind::Move
         };
+        let op_id = self.alloc_op_id();
+        let op_cmd = if is_copy { "cp -r" } else { "mv" };
+        let mut op_args: Vec<String> = sources
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        op_args.push(dest_dir.to_string_lossy().into_owned());
+        self.terminal_pane
+            .begin_streaming_op(op_id, op_cmd, &op_args, Some(dest_dir.clone()));
+
         let initial_prog = OpProgress {
             kind,
             current_item: tr("Preparing…").into_owned(),
@@ -3762,6 +4375,7 @@ impl WindowInner {
                         inner
                             .chrome
                             .set_op_progress(Some(&p), inner.prefs.borrow().show_status_bar);
+                        inner.terminal_pane.update_streaming_op(op_id, &p);
                     }
                     OpThreadMsg::NeedConflict { src, dst, reply } => {
                         dialogs::show_conflict_dialog(
@@ -3785,6 +4399,10 @@ impl WindowInner {
                         inner
                             .chrome
                             .set_op_progress(None, inner.prefs.borrow().show_status_bar);
+                        let summary = format!("{} ({})", tr("Completed"), created_or_moved.len());
+                        inner
+                            .terminal_pane
+                            .finish_streaming_op(op_id, &summary, &errors, cancelled);
 
                         if let Some(act) = undo {
                             inner.undo_stack.borrow_mut().push(act);
@@ -4310,18 +4928,112 @@ pub fn run_smoke_test(app: &adw::Application, exit_code: Rc<Cell<u8>>) {
                     if !renamed_dst.is_file() || moved_dst.exists() {
                         return fail("perform_rename did not rename file on disk".to_string());
                     }
-                    done_ref.set(true);
-                    exit_ref.set(0);
-                    win_ref.window.close();
-                    let _ = std::fs::remove_dir_all(&temp_cleanup);
-                    app_ref.quit();
-                    return glib::ControlFlow::Break;
+                    // 5. Verify embedded terminal drawer open, op log capture, drag resize, expand invariants
+                    if inner.terminal_pane.op_log_count() == 0 {
+                        return fail("terminal op log recorded 0 entries after file operations".to_string());
+                    }
+                    if inner.terminal_pane.header_computes_vexpand() {
+                        return fail("terminal header must not compute vexpand=true".to_string());
+                    }
+                    if !inner.terminal_pane.body_computes_vexpand() {
+                        return fail("terminal body must compute vexpand=true".to_string());
+                    }
+                    inner.set_terminal_visible(true);
+                    if !inner.terminal_pane.widget().is_visible() {
+                        return fail("embedded terminal pane did not become visible".to_string());
+                    }
+                    inner.adjust_terminal_height_by_drag(-120.0);
+                    wait_ticks.set(0);
+                    stage.set(16);
                 } else {
                     let ticks = wait_ticks.get().saturating_add(1);
                     wait_ticks.set(ticks);
                     if ticks > 120 {
                         return fail("timed out waiting for move op".to_string());
                     }
+                }
+            }
+            16 => {
+                let ticks = wait_ticks.get().saturating_add(1);
+                wait_ticks.set(ticks);
+                if ticks >= 2 {
+                    let header_h = inner.terminal_pane.header_height();
+                    let body_h = inner.terminal_pane.body_height();
+                    if header_h <= 0 || header_h > 48 {
+                        return fail(format!(
+                            "terminal header expanded unexpectedly after drag resize: header_h={header_h}, body_h={body_h}"
+                        ));
+                    }
+                    if body_h <= header_h * 2 {
+                        return fail(format!(
+                            "terminal body did not receive dragged height: header_h={header_h}, body_h={body_h}"
+                        ));
+                    }
+                    // Switch to Activity Log mode and verify rows + filtering
+                    inner.terminal_pane.set_mode(TerminalPaneMode::Log);
+                    wait_ticks.set(0);
+                    stage.set(17);
+                }
+            }
+            17 => {
+                let ticks = wait_ticks.get().saturating_add(1);
+                wait_ticks.set(ticks);
+                if ticks >= 2 {
+                    if inner.terminal_pane.is_shell_visible() || !inner.terminal_pane.is_log_visible() {
+                        return fail("Activity Log mode visibility mismatch".to_string());
+                    }
+                    if inner.terminal_pane.log_width() <= 200 {
+                        return fail(format!(
+                            "Activity Log pane width too small: {}",
+                            inner.terminal_pane.log_width()
+                        ));
+                    }
+                    if inner.terminal_pane.visible_log_row_count() == 0 {
+                        return fail("Activity Log mode showed 0 rows".to_string());
+                    }
+                    inner.terminal_pane.set_log_filter(LogFilter::FileOp);
+                    if inner.terminal_pane.visible_log_row_count() == 0 {
+                        return fail("Activity Log FileOp filter showed 0 rows".to_string());
+                    }
+                    inner.terminal_pane.set_log_filter(LogFilter::All);
+                    // Switch to Split mode and verify both panes allocate real widths
+                    inner.terminal_pane.set_mode(TerminalPaneMode::Split);
+                    wait_ticks.set(0);
+                    stage.set(18);
+                }
+            }
+            18 => {
+                let ticks = wait_ticks.get().saturating_add(1);
+                wait_ticks.set(ticks);
+                if ticks >= 2 {
+                    if !inner.terminal_pane.is_shell_visible()
+                        || !inner.terminal_pane.is_log_visible()
+                        || !inner.terminal_pane.has_split_open_class()
+                    {
+                        return fail("Split mode visibility/css mismatch".to_string());
+                    }
+                    let sw = inner.terminal_pane.shell_width();
+                    let lw = inner.terminal_pane.log_width();
+                    if sw < 150 || lw < 150 {
+                        return fail(format!(
+                            "Split mode panes too narrow: shell_w={sw}, log_w={lw}"
+                        ));
+                    }
+                    inner.terminal_pane.set_mode(TerminalPaneMode::Shell);
+                    if !inner.terminal_pane.is_shell_visible() || inner.terminal_pane.is_log_visible() {
+                        return fail("Shell mode did not hide Activity Log".to_string());
+                    }
+                    inner.set_terminal_visible(false);
+                    if inner.terminal_pane.widget().is_visible() {
+                        return fail("embedded terminal pane did not hide on toggle".to_string());
+                    }
+                    inner.terminal_pane.terminate();
+                    done_ref.set(true);
+                    exit_ref.set(0);
+                    win_ref.window.close();
+                    let _ = std::fs::remove_dir_all(&temp_cleanup);
+                    app_ref.quit();
+                    return glib::ControlFlow::Break;
                 }
             }
             _ => {}

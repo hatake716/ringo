@@ -711,6 +711,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ringo-term-widget"
+version = "0.1.0"
+dependencies = [
+ "gdk4",
+ "gio",
+ "glib",
+ "graphene-rs",
+ "gsk4",
+ "gtk4",
+ "libc",
+ "pango",
+ "ringo-pty",
+ "ringo-term-config",
+ "ringo-vt",
+]
+
+[[package]]
 name = "ringo-terminal-app"
 version = "0.1.0"
 dependencies = [
@@ -726,6 +743,7 @@ dependencies = [
  "ringo-common",
  "ringo-pty",
  "ringo-term-config",
+ "ringo-term-widget",
  "ringo-vt",
 ]
 

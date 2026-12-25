@@ -15,6 +15,7 @@
   libadwaita,
   glib,
   gdk-pixbuf,
+  graphene,
   pango,
   cairo,
   librsvg,
@@ -44,14 +45,21 @@ let
     pname = "files-rs-unwrapped";
     version = "0.2.0";
 
-    src = lib.cleanSourceWith {
-      src = ../desktop/ringo/apps/ringo-files-rs;
-      filter = path: type:
-        let
-          base = builtins.baseNameOf path;
-        in
-        base != "target" && lib.cleanSourceFilter path type;
+    src = lib.fileset.toSource {
+      root = ../desktop/ringo;
+      fileset = lib.fileset.difference
+        (lib.fileset.unions [
+          ../desktop/ringo/apps/ringo-files-rs
+          ../desktop/ringo/apps/ringo-terminal-rs
+          ../desktop/ringo/shell/ringo-common
+        ])
+        (lib.fileset.unions [
+          (lib.fileset.maybeMissing ../desktop/ringo/apps/ringo-files-rs/target)
+          (lib.fileset.maybeMissing ../desktop/ringo/apps/ringo-terminal-rs/target)
+          (lib.fileset.maybeMissing ../desktop/ringo/shell/ringo-common/target)
+        ]);
     };
+    sourceRoot = "source/apps/ringo-files-rs";
 
     cargoLock = {
       lockFile = ../desktop/ringo/apps/ringo-files-rs/Cargo.lock;
@@ -68,6 +76,7 @@ let
       gtk4
       libadwaita
       gdk-pixbuf
+      graphene
       pango
       cairo
       librsvg
@@ -114,6 +123,7 @@ stdenvNoCC.mkDerivation {
     gtk4
     libadwaita
     gdk-pixbuf
+    graphene
     pango
     cairo
     librsvg

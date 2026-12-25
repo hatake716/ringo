@@ -15,12 +15,14 @@ license = "MIT"
 authors = ["takeshi"]
 
 [workspace.dependencies]
-gtk = { package = "gtk4", version = "0.9", features = ["v4_10"] }
+gtk = { package = "gtk4", version = "0.9", features = ["v4_14"] }
 adw = { package = "libadwaita", version = "0.7", features = ["v1_5"] }
-gdk = { package = "gdk4", version = "0.9", features = ["v4_10"] }
+gdk = { package = "gdk4", version = "0.9", features = ["v4_14"] }
 gdk-pixbuf = "0.20"
 gio = "0.20"
 glib = "0.20"
+graphene = { package = "graphene-rs", version = "0.20" }
+gsk = { package = "gsk4", version = "0.9", features = ["v4_14"] }
 pango = "0.20"
 cairo = { package = "cairo-rs", version = "0.20" }
 chrono = { version = "0.4", features = ["clock"] }

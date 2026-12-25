@@ -63,6 +63,7 @@ pub struct LlmMetrics {
 #[derive(Debug, Clone)]
 pub struct SystemSample {
     pub cpu: CpuMetrics,
+    #[allow(dead_code)]
     pub memory: MemoryMetrics,
     pub storage: Vec<StorageMetrics>,
     pub gpus: Vec<GpuMetrics>,

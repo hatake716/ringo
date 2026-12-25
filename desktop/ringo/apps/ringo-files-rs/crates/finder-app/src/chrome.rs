@@ -40,6 +40,7 @@ pub struct ChromeCallbacks {
     pub on_eject_current: Rc<dyn Fn()>,
     pub on_icon_size_changed: Rc<dyn Fn(u32)>,
     pub on_cancel_op: Rc<dyn Fn()>,
+    pub on_toggle_terminal: Rc<dyn Fn()>,
     pub on_picker_cancel: Rc<dyn Fn()>,
     pub on_picker_confirm: Rc<dyn Fn(Option<String>)>,
 }
@@ -94,6 +95,10 @@ struct ChromeInner {
     last_pathbar: RefCell<Option<PathbarSnapshot>>,
     statusbar_box: gtk::CenterBox,
     status_label: gtk::Label,
+    terminal_btn: gtk::ToggleButton,
+    terminal_icon_box: gtk::Box,
+    terminal_sync_guard: Cell<bool>,
+    last_statusbar_pref: Cell<bool>,
     op_box: gtk::Box,
     op_label: gtk::Label,
     op_progress: gtk::ProgressBar,
@@ -203,6 +208,7 @@ fn build_toolbar_action_menu() -> gio::Menu {
     s4.append(Some(&tr("View Options…")), Some("win.view-options"));
     s4.append(Some(&tr("Show Preview Pane")), Some("win.toggle-preview"));
     s4.append(Some(&tr("Show Sidebar")), Some("win.toggle-sidebar"));
+    s4.append(Some(&tr("Show Terminal")), Some("win.toggle-terminal"));
     s4.append(Some(&tr("Show Hidden Files")), Some("win.toggle-hidden"));
     menu.append_section(None, &s4);
 
@@ -580,7 +586,27 @@ impl FinderChrome {
         icon_size_scale.set_value(64.0);
         icon_size_scale.set_visible(false);
 
-        statusbar_box.set_start_widget(Some(&op_box));
+        let start_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        start_box.set_valign(gtk::Align::Center);
+
+        let terminal_btn = gtk::ToggleButton::new();
+        terminal_btn.add_css_class("finder-terminal-toggle");
+        terminal_btn.set_valign(gtk::Align::Center);
+        terminal_btn.set_tooltip_text(Some(&tr("Toggle Terminal (Ctrl+`)")));
+        terminal_btn.set_visible(picker_mode == PickerMode::None);
+        let term_btn_content = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        term_btn_content.set_valign(gtk::Align::Center);
+        let terminal_icon_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        terminal_icon_box.set_valign(gtk::Align::Center);
+        let term_lbl = gtk::Label::new(Some(&tr("Terminal")));
+        term_btn_content.append(&terminal_icon_box);
+        term_btn_content.append(&term_lbl);
+        terminal_btn.set_child(Some(&term_btn_content));
+
+        start_box.append(&terminal_btn);
+        start_box.append(&op_box);
+
+        statusbar_box.set_start_widget(Some(&start_box));
         statusbar_box.set_center_widget(Some(&status_label));
         statusbar_box.set_end_widget(Some(&icon_size_scale));
 
@@ -652,6 +678,10 @@ impl FinderChrome {
             last_pathbar: RefCell::new(None),
             statusbar_box: statusbar_box.clone(),
             status_label,
+            terminal_btn: terminal_btn.clone(),
+            terminal_icon_box,
+            terminal_sync_guard: Cell::new(false),
+            last_statusbar_pref: Cell::new(true),
             op_box,
             op_label,
             op_progress,
@@ -740,6 +770,16 @@ impl FinderChrome {
             op_cancel_btn.connect_clicked(move |_| {
                 if let Some(i) = iw.upgrade() {
                     (i.callbacks.on_cancel_op)();
+                }
+            });
+        }
+        {
+            let iw = Rc::downgrade(&inner);
+            terminal_btn.connect_toggled(move |_| {
+                if let Some(i) = iw.upgrade() {
+                    if !i.terminal_sync_guard.get() {
+                        (i.callbacks.on_toggle_terminal)();
+                    }
                 }
             });
         }
@@ -1047,16 +1087,28 @@ impl FinderChrome {
         self.inner.render_pathbar(&snapshot);
     }
 
+    pub fn set_terminal_active(&self, active: bool) {
+        self.inner.terminal_sync_guard.set(true);
+        self.inner.terminal_btn.set_active(active);
+        self.inner.terminal_sync_guard.set(false);
+    }
+
     pub fn set_statusbar_text(&self, text: &str, statusbar_pref: bool) {
+        self.inner.last_statusbar_pref.set(statusbar_pref);
         self.inner.status_label.set_text(text);
         let op_active = self.inner.op_box.is_visible();
-        self.inner.status_label.set_visible(!op_active);
+        self.inner
+            .status_label
+            .set_visible(statusbar_pref && !op_active);
+        let keep_for_terminal = self.inner.picker_mode == PickerMode::None;
         self.inner
             .statusbar_box
-            .set_visible(statusbar_pref || op_active);
+            .set_visible(statusbar_pref || op_active || keep_for_terminal);
     }
 
     pub fn set_op_progress(&self, progress: Option<&OpProgress>, statusbar_pref: bool) {
+        self.inner.last_statusbar_pref.set(statusbar_pref);
+        let keep_for_terminal = self.inner.picker_mode == PickerMode::None;
         match progress {
             Some(p) => {
                 let label = if p.total_files > 0 {
@@ -1082,8 +1134,10 @@ impl FinderChrome {
             }
             None => {
                 self.inner.op_box.set_visible(false);
-                self.inner.status_label.set_visible(true);
-                self.inner.statusbar_box.set_visible(statusbar_pref);
+                self.inner.status_label.set_visible(statusbar_pref);
+                self.inner
+                    .statusbar_box
+                    .set_visible(statusbar_pref || keep_for_terminal);
             }
         }
     }
@@ -1174,6 +1228,16 @@ impl ChromeInner {
             scale,
         ));
         self.action_menu_btn.set_child(Some(&action_box));
+
+        while let Some(c) = self.terminal_icon_box.first_child() {
+            self.terminal_icon_box.remove(&c);
+        }
+        self.terminal_icon_box.append(&glass::vector_icon_picture(
+            VectorIcon::Terminal,
+            ink,
+            13,
+            scale,
+        ));
     }
 
     fn rerender_last_pathbar(&self) {

@@ -49,6 +49,7 @@ pub struct MenuActions {
     pub toggle_pathbar: gio::SimpleAction,
     pub toggle_statusbar: gio::SimpleAction,
     pub toggle_tabbar: gio::SimpleAction,
+    pub toggle_terminal: gio::SimpleAction,
     pub toggle_tag: gio::SimpleAction,
     pub clear_tags: gio::SimpleAction,
     pub select_all: gio::SimpleAction,
@@ -98,6 +99,7 @@ pub struct WindowActionHandlers {
     pub on_toggle_pathbar: Rc<dyn Fn()>,
     pub on_toggle_statusbar: Rc<dyn Fn()>,
     pub on_toggle_tabbar: Rc<dyn Fn()>,
+    pub on_toggle_terminal: Rc<dyn Fn()>,
     pub on_view_options: Rc<dyn Fn()>,
     pub on_preferences: Rc<dyn Fn()>,
     pub on_refresh: Rc<dyn Fn()>,
@@ -217,6 +219,7 @@ pub fn build_app_menubar() -> gio::Menu {
     v2.append(Some(&tr("Show Path Bar")), Some("win.toggle-pathbar"));
     v2.append(Some(&tr("Show Status Bar")), Some("win.toggle-statusbar"));
     v2.append(Some(&tr("Show Tab Bar")), Some("win.toggle-tabbar"));
+    v2.append(Some(&tr("Show Terminal")), Some("win.toggle-terminal"));
     view_menu.append_section(None, &v2);
 
     let v3 = gio::Menu::new();
@@ -285,6 +288,7 @@ pub fn install_app_accels(app: &adw::Application) {
     app.set_accels_for_action("win.refresh", &["F5", "<Ctrl>r"]);
     app.set_accels_for_action("win.rename", &["F2"]);
     app.set_accels_for_action("win.empty-trash", &["<Ctrl><Shift>Delete"]);
+    app.set_accels_for_action("win.toggle-terminal", &["<Ctrl>grave"]);
 }
 
 pub fn build_sort_menu() -> gio::Menu {
@@ -350,6 +354,7 @@ pub fn build_action_menu() -> gio::Menu {
     s4.append(Some(&tr("Show Path Bar")), Some("win.toggle-pathbar"));
     s4.append(Some(&tr("Show Status Bar")), Some("win.toggle-statusbar"));
     s4.append(Some(&tr("Show Tab Bar")), Some("win.toggle-tabbar"));
+    s4.append(Some(&tr("Show Terminal")), Some("win.toggle-terminal"));
     s4.append(Some(&tr("View Options…")), Some("win.view-options"));
     s4.append(Some(&tr("Preferences…")), Some("win.preferences"));
     menu.append_section(None, &s4);
@@ -472,6 +477,7 @@ pub fn register_window_actions(
     let toggle_pathbar = toggle_act(win, "toggle-pathbar", true, h.on_toggle_pathbar);
     let toggle_statusbar = toggle_act(win, "toggle-statusbar", true, h.on_toggle_statusbar);
     let toggle_tabbar = toggle_act(win, "toggle-tabbar", false, h.on_toggle_tabbar);
+    let toggle_terminal = toggle_act(win, "toggle-terminal", false, h.on_toggle_terminal);
 
     let _view_options = simple_act(win, "view-options", h.on_view_options);
     let _preferences = simple_act(win, "preferences", h.on_preferences);
@@ -556,6 +562,7 @@ pub fn register_window_actions(
         toggle_pathbar,
         toggle_statusbar,
         toggle_tabbar,
+        toggle_terminal,
         toggle_tag,
         clear_tags,
         select_all,

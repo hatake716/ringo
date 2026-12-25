@@ -127,7 +127,7 @@ pub fn reserve_file(dirpath: &Path, mut make_name: impl FnMut(&str) -> String) -
     ))
 }
 
-fn stamped_file(dirpath: &Path, stem: &str) -> Result<PathBuf, AppError> {
+pub fn stamped_file(dirpath: &Path, stem: &str) -> Result<PathBuf, AppError> {
     ensure_private_dir(dirpath)?;
     let moment = file_stamp_now();
     let pid = std::process::id();

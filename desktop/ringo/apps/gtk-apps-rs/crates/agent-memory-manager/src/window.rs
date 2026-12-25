@@ -21,6 +21,7 @@ use crate::store::{
     ClaudeFileItem, CodexFileItem, DocDetail, HistoryItem, MemoryStore, OverviewStats,
     SharedNoteItem, TrashItem,
 };
+use crate::transfer::{ConflictPolicy, ExportOptions, ImportOptions};
 
 pub const APP_ID: &str = "io.github.hatake716.AgentMemoryManager";
 pub const STYLE_CSS: &str = include_str!("style.css");
@@ -70,7 +71,7 @@ fn page_meta(page_id: &str) -> (&'static str, &'static str) {
         "codex" => ("Codex", "memories_v2 / memories / state_*.sqlite"),
         "opencode" => ("OpenCode", "opencode.db（閲覧専用）"),
         "antigravity" => ("Antigravity", "conversation_summaries.db / brain / knowledge"),
-        "config" => ("除外設定・バックアップ", "config.json と backups/ の管理"),
+        "config" => ("除外設定・バックアップ", "config.json・エクスポート/インポート・backups/ の管理"),
         "index" => ("索引・自動想起ログ", "index.sqlite・接続診断・recall.log"),
         _ => ("AI 共有記憶", "Claude Code・Codex・OpenCode・Antigravity"),
     }
@@ -274,6 +275,9 @@ struct ConfigWidgets {
     reset_btn: gtk::Button,
     source_switches: Vec<(&'static str, gtk::Switch)>,
     projects_tv: gtk::TextView,
+    export_summary_label: gtk::Label,
+    export_btn: gtk::Button,
+    import_btn: gtk::Button,
     backup_listbox: gtk::ListBox,
     backup_title: gtk::Label,
     backup_meta: gtk::Label,
@@ -1346,6 +1350,17 @@ impl AppState {
         }
         set_textview_text(&self.config.projects_tv, &cfg.exclude_projects.join("\n"));
 
+        let exp_counts = self.store.get_export_counts();
+        let cfg_text = if exp_counts.config_exists {
+            "あり"
+        } else {
+            "なし"
+        };
+        self.config.export_summary_label.set_text(&format!(
+            "共有ノート {} 件・変更履歴 {} 件・ゴミ箱 {} 件・除外設定 {} を JSON ファイルへ書き出します",
+            exp_counts.notes, exp_counts.history, exp_counts.trash, cfg_text
+        ));
+
         let backups = self.store.list_backups();
         clear_listbox(&self.config.backup_listbox);
         *self.config.selected_backup.borrow_mut() = None;
@@ -1570,6 +1585,296 @@ impl AppState {
             }
         }
     }
+
+    // ---- Export / Import Dialogs ----
+    fn open_export_dialog(self: &Rc<Self>) {
+        let counts = self.store.get_export_counts();
+        let dlg = adw::AlertDialog::new(
+            Some("共有記憶をエクスポート"),
+            Some("書き出すデータを選択してください。出力ファイルは権限 0600 の JSON として保存されます。"),
+        );
+        let bx = make_box(true, 8, "");
+
+        let chk_notes = gtk::CheckButton::with_label(&format!("共有ノート ({} 件)", counts.notes));
+        chk_notes.set_active(counts.notes > 0);
+        let chk_hist = gtk::CheckButton::with_label(&format!("変更履歴 ({} 件)", counts.history));
+        chk_hist.set_active(counts.history > 0);
+        let chk_trash = gtk::CheckButton::with_label(&format!("ゴミ箱 ({} 件)", counts.trash));
+        chk_trash.set_active(counts.trash > 0);
+        let cfg_label = if counts.config_exists {
+            "除外設定 (config.json)"
+        } else {
+            "除外設定 (config.json — 未作成)"
+        };
+        let chk_cfg = gtk::CheckButton::with_label(cfg_label);
+        chk_cfg.set_active(counts.config_exists);
+        chk_cfg.set_sensitive(counts.config_exists);
+
+        bx.append(&chk_notes);
+        bx.append(&chk_hist);
+        bx.append(&chk_trash);
+        bx.append(&chk_cfg);
+        dlg.set_extra_child(Some(&bx));
+
+        dlg.add_response("cancel", "キャンセル");
+        dlg.add_response("export", "保存先を選択…");
+        dlg.set_response_appearance("export", adw::ResponseAppearance::Suggested);
+        dlg.set_default_response(Some("export"));
+
+        let s = self.clone();
+        dlg.connect_response(None, move |_, resp| {
+            if resp != "export" {
+                return;
+            }
+            let opts = ExportOptions {
+                include_notes: chk_notes.is_active(),
+                include_history: chk_hist.is_active(),
+                include_trash: chk_trash.is_active(),
+                include_config: chk_cfg.is_active() && chk_cfg.is_sensitive(),
+                note_names: Vec::new(),
+                project_prefix: None,
+            };
+            if !opts.include_notes
+                && !opts.include_history
+                && !opts.include_trash
+                && !opts.include_config
+            {
+                s.toast("エクスポート対象を 1 つ以上選択してください");
+                return;
+            }
+            let (filters, json_filter) = make_export_file_filters();
+            let initial_name = format!(
+                "agent-memory-export-{}.json",
+                chrono::Local::now().format("%Y%m%d-%H%M%S")
+            );
+            let chooser = gtk::FileDialog::builder()
+                .title("共有記憶をエクスポート")
+                .initial_name(&initial_name)
+                .filters(&filters)
+                .default_filter(&json_filter)
+                .build();
+            let s2 = s.clone();
+            chooser.save(
+                Some(&s.window),
+                None::<&gtk::gio::Cancellable>,
+                move |res| {
+                    let Ok(file) = res else {
+                        return;
+                    };
+                    let Some(path) = file.path() else {
+                        s2.show_error(
+                            "エクスポートエラー",
+                            "ローカルの保存先ファイルを選択してください。",
+                        );
+                        return;
+                    };
+                    match s2.store.export_memory_bundle(&path, &opts) {
+                        Ok(rep) => {
+                            let fname = path
+                                .file_name()
+                                .and_then(|x| x.to_str())
+                                .unwrap_or("export.json");
+                            s2.toast(&format!(
+                                "エクスポートしました: {fname} (ノート {} / 履歴 {} / ゴミ箱 {})",
+                                rep.notes, rep.history, rep.trash
+                            ));
+                        }
+                        Err(e) => s2.show_error("エクスポートエラー", &e.to_string()),
+                    }
+                },
+            );
+        });
+        dlg.present(Some(&self.window));
+    }
+
+    fn open_import_dialog(self: &Rc<Self>) {
+        let (filters, json_filter) = make_export_file_filters();
+        let chooser = gtk::FileDialog::builder()
+            .title("エクスポートした記憶データを選択")
+            .filters(&filters)
+            .default_filter(&json_filter)
+            .build();
+        let s = self.clone();
+        chooser.open(
+            Some(&self.window),
+            None::<&gtk::gio::Cancellable>,
+            move |res| {
+                let Ok(file) = res else {
+                    return;
+                };
+                let Some(path) = file.path() else {
+                    s.show_error(
+                        "インポートエラー",
+                        "ローカルの JSON ファイルを選択してください。",
+                    );
+                    return;
+                };
+                let (bundle, preview) = match s.store.inspect_import_bundle(&path) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        s.show_error("インポートファイルエラー", &e.to_string());
+                        return;
+                    }
+                };
+                let fname = path
+                    .file_name()
+                    .and_then(|x| x.to_str())
+                    .unwrap_or("import.json")
+                    .to_string();
+                let cfg_summary = if preview.has_config {
+                    if preview.local_config_exists {
+                        "あり（既存あり）"
+                    } else {
+                        "あり（新規）"
+                    }
+                } else {
+                    "なし"
+                };
+                let body = format!(
+                    "ファイル: {fname}\n書き出し日時: {}\n\n\
+                     共有ノート 計 {} 件（新規 {} / 競合 {} / 同一 {}）\n\
+                     変更履歴 計 {} 件（新規 {} / 競合 {}）\n\
+                     ゴミ箱 計 {} 件（新規 {} / 競合 {}）\n\
+                     除外設定: {cfg_summary}",
+                    preview.exported_at,
+                    preview.total_notes,
+                    preview.notes_new,
+                    preview.notes_conflict,
+                    preview.notes_unchanged,
+                    preview.total_history,
+                    preview.history_new,
+                    preview.history_conflict,
+                    preview.total_trash,
+                    preview.trash_new,
+                    preview.trash_conflict,
+                );
+
+                let dlg = adw::AlertDialog::new(Some("記憶データをインポートしますか？"), Some(&body));
+                let bx = make_box(true, 8, "");
+
+                let chk_notes =
+                    gtk::CheckButton::with_label(&format!("共有ノート ({} 件)", preview.total_notes));
+                chk_notes.set_active(preview.total_notes > 0);
+                chk_notes.set_sensitive(preview.total_notes > 0);
+
+                let chk_hist =
+                    gtk::CheckButton::with_label(&format!("変更履歴 ({} 件)", preview.total_history));
+                chk_hist.set_active(preview.total_history > 0);
+                chk_hist.set_sensitive(preview.total_history > 0);
+
+                let chk_trash =
+                    gtk::CheckButton::with_label(&format!("ゴミ箱 ({} 件)", preview.total_trash));
+                chk_trash.set_active(preview.total_trash > 0);
+                chk_trash.set_sensitive(preview.total_trash > 0);
+
+                let chk_cfg = gtk::CheckButton::with_label(if preview.has_config {
+                    if preview.local_config_exists {
+                        "除外設定 (config.json — 既存設定あり)"
+                    } else {
+                        "除外設定 (config.json)"
+                    }
+                } else {
+                    "除外設定 (config.json — ファイルに含まれません)"
+                });
+                chk_cfg.set_active(preview.has_config && !preview.local_config_exists);
+                chk_cfg.set_sensitive(preview.has_config);
+
+                let conflict_lbl = make_label("重複時の処理:", "mm-field-label", false, false, false);
+                conflict_lbl.set_xalign(0.0);
+                let conflict_dd = gtk::DropDown::from_strings(&[
+                    "既存のノートをスキップ（安全・既定）",
+                    "既存のノートを上書き（旧版を履歴へ退避）",
+                    "別名で追加（-imported を付与）",
+                ]);
+                conflict_dd.add_css_class("mm-filter-dd");
+
+                bx.append(&chk_notes);
+                bx.append(&chk_hist);
+                bx.append(&chk_trash);
+                bx.append(&chk_cfg);
+                bx.append(&conflict_lbl);
+                bx.append(&conflict_dd);
+                dlg.set_extra_child(Some(&bx));
+
+                dlg.add_response("cancel", "キャンセル");
+                dlg.add_response("import", "インポート");
+                dlg.set_response_appearance("import", adw::ResponseAppearance::Suggested);
+                dlg.set_default_response(Some("import"));
+
+                let s2 = s.clone();
+                dlg.connect_response(None, move |_, resp| {
+                    if resp != "import" {
+                        return;
+                    }
+                    let conflict = match conflict_dd.selected() {
+                        1 => ConflictPolicy::Overwrite,
+                        2 => ConflictPolicy::Rename,
+                        _ => ConflictPolicy::Skip,
+                    };
+                    let opts = ImportOptions {
+                        include_notes: chk_notes.is_active() && chk_notes.is_sensitive(),
+                        include_history: chk_hist.is_active() && chk_hist.is_sensitive(),
+                        include_trash: chk_trash.is_active() && chk_trash.is_sensitive(),
+                        include_config: chk_cfg.is_active() && chk_cfg.is_sensitive(),
+                        conflict,
+                        dry_run: false,
+                        reindex: true,
+                    };
+                    if !opts.include_notes
+                        && !opts.include_history
+                        && !opts.include_trash
+                        && !opts.include_config
+                    {
+                        s2.toast("インポート対象を 1 つ以上選択してください");
+                        return;
+                    }
+                    match s2.store.import_memory_bundle(&bundle, &opts) {
+                        Ok(rep) => {
+                            let idx_part = rep
+                                .indexed_total
+                                .map(|n| format!("・索引 {n} 件"))
+                                .unwrap_or_default();
+                            s2.toast(&format!(
+                                "インポート完了: ノート 追加{} / 上書き{} / 別名{} / 同一{} / スキップ{}{idx_part}",
+                                rep.notes.added,
+                                rep.notes.overwritten,
+                                rep.notes.renamed,
+                                rep.notes.unchanged,
+                                rep.notes.skipped
+                            ));
+                            let cur = s2
+                                .stack
+                                .visible_child_name()
+                                .map(|g| g.to_string())
+                                .unwrap_or_else(|| "search".into());
+                            s2.activate_page(&cur);
+                            if let Ok(stats) = s2.store.get_overview_stats(false) {
+                                s2.update_sidebar_counts(&stats);
+                            }
+                        }
+                        Err(e) => s2.show_error("インポートエラー", &e.to_string()),
+                    }
+                });
+                dlg.present(Some(&s.window));
+            },
+        );
+    }
+}
+
+fn make_export_file_filters() -> (gtk::gio::ListStore, gtk::FileFilter) {
+    let json_filter = gtk::FileFilter::new();
+    json_filter.set_name(Some("AI 共有記憶エクスポート (*.json)"));
+    json_filter.add_suffix("json");
+    json_filter.add_mime_type("application/json");
+
+    let all_filter = gtk::FileFilter::new();
+    all_filter.set_name(Some("すべてのファイル"));
+    all_filter.add_pattern("*");
+
+    let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&json_filter);
+    filters.append(&all_filter);
+    (filters, json_filter)
 }
 
 // ---- Shared Layout Helpers ----
@@ -1872,6 +2177,26 @@ pub fn build_and_run(smoke_test: bool) -> i32 {
             .build();
         header.pack_start(&sidebar_toggle);
 
+        let export_toolbar_btn = gtk::Button::builder()
+            .icon_name("document-save-symbolic")
+            .tooltip_text("共有記憶をエクスポート (Ctrl+Shift+E)")
+            .build();
+        export_toolbar_btn.add_css_class("mm-toolbar-capsule-btn");
+        export_toolbar_btn.add_css_class("left");
+        let io_sep = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        io_sep.add_css_class("mm-toolbar-capsule-sep");
+        let import_toolbar_btn = gtk::Button::builder()
+            .icon_name("document-open-symbolic")
+            .tooltip_text("エクスポートした記憶データをインポート (Ctrl+Shift+I)")
+            .build();
+        import_toolbar_btn.add_css_class("mm-toolbar-capsule-btn");
+        import_toolbar_btn.add_css_class("right");
+        let io_capsule = make_box(false, 0, "mm-toolbar-capsule");
+        io_capsule.set_valign(gtk::Align::Center);
+        io_capsule.append(&export_toolbar_btn);
+        io_capsule.append(&io_sep);
+        io_capsule.append(&import_toolbar_btn);
+
         let capsule = make_box(false, 0, "mm-toolbar-capsule");
         capsule.set_valign(gtk::Align::Center);
         let refresh_btn = gtk::Button::builder()
@@ -1892,6 +2217,7 @@ pub fn build_and_run(smoke_test: bool) -> i32 {
         capsule.append(&sep);
         capsule.append(&new_note_btn);
         header.pack_end(&capsule);
+        header.pack_end(&io_capsule);
 
         main_view.add_top_bar(&header);
 
@@ -1955,7 +2281,13 @@ pub fn build_and_run(smoke_test: bool) -> i32 {
             index: index_w,
         });
 
-        connect_all_signals(&st, &new_note_btn, &refresh_btn);
+        connect_all_signals(
+            &st,
+            &new_note_btn,
+            &refresh_btn,
+            &export_toolbar_btn,
+            &import_toolbar_btn,
+        );
         register_shortcuts(app_ref, &st);
 
         st.switch_to_page("search");
@@ -2053,6 +2385,26 @@ fn register_shortcuts(app: &adw::Application, st: &Rc<AppState>) {
     }
     win.add_action(&act_sidebar);
     app.set_accels_for_action("win.toggle-sidebar", &["<Primary>backslash", "F9"]);
+
+    let act_export = gtk::gio::SimpleAction::new("export-memory", None);
+    {
+        let s = st.clone();
+        act_export.connect_activate(move |_, _| {
+            s.open_export_dialog();
+        });
+    }
+    win.add_action(&act_export);
+    app.set_accels_for_action("win.export-memory", &["<Primary><Shift>e"]);
+
+    let act_import = gtk::gio::SimpleAction::new("import-memory", None);
+    {
+        let s = st.clone();
+        act_import.connect_activate(move |_, _| {
+            s.open_import_dialog();
+        });
+    }
+    win.add_action(&act_import);
+    app.set_accels_for_action("win.import-memory", &["<Primary><Shift>i"]);
 }
 
 // ---- Page Builders ----
@@ -2751,6 +3103,74 @@ fn build_config_page(store: &MemoryStore) -> (gtk::Widget, ConfigWidgets) {
     sec2.append(&proj_sc);
     page.append(&sec2);
 
+    // Section 2.5: エクスポート / インポート
+    let sec_io = make_box(true, 8, "");
+    sec_io.append(&make_settings_section_header(
+        "記憶データのエクスポート / インポート",
+    ));
+    let io_grp = make_box(true, 0, "mm-settings-group");
+
+    let exp_row = make_box(false, 12, "mm-settings-row");
+    let exp_left = make_box(true, 2, "");
+    exp_left.set_hexpand(true);
+    exp_left.set_valign(gtk::Align::Center);
+    exp_left.append(&make_label(
+        "共有記憶をファイルへエクスポート",
+        "mm-settings-row-title",
+        false,
+        false,
+        false,
+    ));
+    let export_summary_label = make_label(
+        "共有ノート・変更履歴・ゴミ箱・除外設定を JSON ファイルへ書き出します",
+        "mm-muted",
+        true,
+        false,
+        false,
+    );
+    exp_left.append(&export_summary_label);
+    exp_row.append(&exp_left);
+    let export_btn = gtk::Button::with_label("エクスポート…");
+    export_btn.add_css_class("mm-primary");
+    export_btn.set_valign(gtk::Align::Center);
+    exp_row.append(&export_btn);
+    io_grp.append(&exp_row);
+
+    let imp_row = make_box(false, 12, "mm-settings-row");
+    let imp_left = make_box(true, 2, "");
+    imp_left.set_hexpand(true);
+    imp_left.set_valign(gtk::Align::Center);
+    imp_left.append(&make_label(
+        "エクスポートした記憶データをインポート",
+        "mm-settings-row-title",
+        false,
+        false,
+        false,
+    ));
+    imp_left.append(&make_label(
+        "エクスポート JSON を読み込み、共有ノート・変更履歴・ゴミ箱・除外設定を取り込みます（重複処理を選択可能）",
+        "mm-muted",
+        true,
+        false,
+        false,
+    ));
+    imp_row.append(&imp_left);
+    let import_btn = gtk::Button::with_label("インポート…");
+    import_btn.add_css_class("mm-action");
+    import_btn.set_valign(gtk::Align::Center);
+    imp_row.append(&import_btn);
+    io_grp.append(&imp_row);
+
+    sec_io.append(&io_grp);
+    sec_io.append(&make_label(
+        "共有記憶（~/.local/share/agent-memory/）のみを対象とし、出力ファイルは権限 0600 で保存されます。インポート時は秘密情報・整合性を検証したうえで検索索引を自動更新します。",
+        "mm-settings-caption",
+        true,
+        false,
+        false,
+    ));
+    page.append(&sec_io);
+
     // Section 3: バックアップ
     let sec3 = make_box(true, 8, "");
     sec3.set_vexpand(true);
@@ -2816,6 +3236,9 @@ fn build_config_page(store: &MemoryStore) -> (gtk::Widget, ConfigWidgets) {
             reset_btn,
             source_switches,
             projects_tv,
+            export_summary_label,
+            export_btn,
+            import_btn,
             backup_listbox,
             backup_title,
             backup_meta,
@@ -2951,7 +3374,13 @@ fn build_index_page(store: &MemoryStore) -> (gtk::Widget, IndexWidgets) {
 
 // ---- Signal Wiring ----
 
-fn connect_all_signals(st: &Rc<AppState>, new_note_btn: &gtk::Button, refresh_btn: &gtk::Button) {
+fn connect_all_signals(
+    st: &Rc<AppState>,
+    new_note_btn: &gtk::Button,
+    refresh_btn: &gtk::Button,
+    export_toolbar_btn: &gtk::Button,
+    import_toolbar_btn: &gtk::Button,
+) {
     // Sidebar navigation
     {
         let s = st.clone();
@@ -2996,6 +3425,18 @@ fn connect_all_signals(st: &Rc<AppState>, new_note_btn: &gtk::Button, refresh_bt
                 .map(|g| g.to_string())
                 .unwrap_or_else(|| "search".into());
             s.activate_page(&cur);
+        });
+    }
+    {
+        let s = st.clone();
+        export_toolbar_btn.connect_clicked(move |_| {
+            s.open_export_dialog();
+        });
+    }
+    {
+        let s = st.clone();
+        import_toolbar_btn.connect_clicked(move |_| {
+            s.open_import_dialog();
         });
     }
 
@@ -3840,6 +4281,18 @@ fn connect_all_signals(st: &Rc<AppState>, new_note_btn: &gtk::Button, refresh_bt
                 }
                 Err(e) => s.show_error("エラー", &e.to_string()),
             });
+    }
+    {
+        let s = st.clone();
+        st.config.export_btn.connect_clicked(move |_| {
+            s.open_export_dialog();
+        });
+    }
+    {
+        let s = st.clone();
+        st.config.import_btn.connect_clicked(move |_| {
+            s.open_import_dialog();
+        });
     }
     {
         let s = st.clone();

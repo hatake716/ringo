@@ -857,3 +857,245 @@ window.system-manager:backdrop list.sm-sidebar-list > row.sm-sidebar-row:selecte
 .system-manager-dialog separator {
   background-color: var(--sm-border-soft);
 }
+
+/* ==========================================================================
+ * 統合 htop アクティビティ・プロセス管理
+ * ========================================================================== */
+
+.system-manager .sm-mono,
+.system-manager-dialog .sm-mono {
+  font-family: "Fira Mono", "Noto Sans Mono CJK JP", monospace;
+  font-feature-settings: "tnum";
+}
+
+.system-manager .sm-summary-strip {
+  padding: 12px 18px;
+}
+
+.system-manager .sm-legend-dot {
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 999px;
+}
+
+.system-manager .sm-legend-dot.user { background-color: var(--sm-green-fill); }
+.system-manager .sm-legend-dot.sys { background-color: var(--sm-red-fill); }
+.system-manager .sm-legend-dot.nice { background-color: var(--sm-blue-fill); }
+.system-manager .sm-legend-dot.io { background-color: var(--sm-orange-fill); }
+.system-manager .sm-legend-dot.irq { background-color: var(--sm-indigo-fill); }
+.system-manager .sm-legend-dot.mem-used { background-color: var(--sm-teal-fill); }
+.system-manager .sm-legend-dot.mem-buf { background-color: var(--sm-blue-fill); }
+.system-manager .sm-legend-dot.mem-shared { background-color: var(--sm-indigo-fill); }
+.system-manager .sm-legend-dot.mem-cache { background-color: var(--sm-orange-fill); }
+
+.system-manager .sm-top-proc-row {
+  padding: 7px 0;
+  border-bottom: 1px solid var(--sm-border-soft);
+}
+
+.system-manager .sm-top-proc-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.system-manager .sm-proc-page {
+  padding: 14px 18px 14px;
+}
+
+.system-manager .sm-htop-header {
+  padding: 12px 16px;
+}
+
+.system-manager dropdown.sm-interval-drop > button {
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-feature-settings: "tnum";
+}
+
+.system-manager button.sm-toggle-pill,
+.system-manager-dialog button.sm-toggle-pill {
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background-color: var(--sm-fill);
+  background-image: none;
+  border: 1px solid var(--sm-border-soft);
+  box-shadow: none;
+  color: var(--sm-fg);
+}
+
+.system-manager button.sm-toggle-pill:hover,
+.system-manager-dialog button.sm-toggle-pill:hover {
+  background-color: var(--sm-hover);
+}
+
+.system-manager button.sm-toggle-pill:checked {
+  background-color: color-mix(in srgb, var(--sm-accent) 18%, transparent);
+  border-color: color-mix(in srgb, var(--sm-accent) 42%, transparent);
+  color: var(--sm-accent-text);
+  font-weight: 600;
+}
+
+.system-manager scrolledwindow.sm-proc-frame {
+  background-color: var(--sm-card);
+  border: 1px solid var(--sm-border-soft);
+  border-radius: 12px;
+}
+
+.system-manager columnview.sm-proc-view {
+  background-color: transparent;
+  background-image: none;
+  color: var(--sm-fg);
+  font-size: 12px;
+}
+
+.system-manager columnview.sm-proc-view > header > button {
+  min-height: 28px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--sm-muted);
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  border-bottom: 1px solid var(--sm-border-soft);
+  box-shadow: none;
+}
+
+.system-manager columnview.sm-proc-view > header > button:hover {
+  background-color: var(--sm-hover);
+  color: var(--sm-fg);
+}
+
+.system-manager columnview.sm-proc-view > listview > row {
+  min-height: 26px;
+  padding: 0 4px;
+  background-color: transparent;
+  background-image: none;
+  color: var(--sm-fg);
+}
+
+.system-manager columnview.sm-proc-view > listview > row:hover {
+  background-color: var(--sm-hover);
+}
+
+.system-manager columnview.sm-proc-view > listview > row:selected {
+  background-color: color-mix(in srgb, var(--sm-accent) 20%, transparent);
+  color: var(--sm-fg);
+}
+
+.system-manager .sm-proc-cell {
+  padding: 2px 6px;
+  font-size: 12px;
+}
+
+.system-manager label.sm-tree-prefix {
+  color: var(--sm-tertiary);
+}
+
+.system-manager button.sm-tree-toggle {
+  min-width: 16px;
+  min-height: 16px;
+  padding: 0 2px;
+  border-radius: 4px;
+  font-size: 11px;
+  color: var(--sm-muted);
+}
+
+.system-manager button.sm-tree-toggle:hover {
+  background-color: var(--sm-hover);
+  color: var(--sm-fg);
+}
+
+.system-manager label.sm-state-r {
+  color: var(--sm-green);
+  font-weight: 700;
+}
+
+.system-manager label.sm-state-s {
+  color: var(--sm-muted);
+}
+
+.system-manager label.sm-state-d {
+  color: var(--sm-orange);
+  font-weight: 700;
+}
+
+.system-manager label.sm-state-z {
+  color: var(--sm-red);
+  font-weight: 700;
+}
+
+.system-manager label.sm-state-t {
+  color: var(--sm-indigo);
+  font-weight: 700;
+}
+
+.system-manager label.sm-state-other {
+  color: var(--sm-tertiary);
+}
+
+.system-manager progressbar.sm-mini-bar trough {
+  min-height: 4px;
+  border-radius: 999px;
+  background-color: var(--sm-fill);
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+.system-manager progressbar.sm-mini-bar progress {
+  min-height: 4px;
+  border-radius: 999px;
+  background-color: var(--sm-green-fill);
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+.system-manager progressbar.sm-mini-bar.warm progress {
+  background-color: var(--sm-orange-fill);
+}
+
+.system-manager progressbar.sm-mini-bar.hot progress {
+  background-color: var(--sm-red-fill);
+}
+
+.system-manager progressbar.sm-mini-bar.mem progress {
+  background-color: var(--sm-teal-fill);
+}
+
+.system-manager .sm-proc-action-bar {
+  padding: 8px 12px;
+}
+
+.system-manager .sm-proc-action-bar button {
+  min-height: 28px;
+  padding: 0 11px;
+  border-radius: 7px;
+  font-size: 12px;
+}
+
+.system-manager .sm-ctx-menu {
+  padding: 4px;
+  min-width: 190px;
+}
+
+.system-manager button.sm-ctx-item {
+  min-height: 26px;
+  padding: 2px 10px;
+  border-radius: 6px;
+  font-size: 12.5px;
+}
+
+.system-manager button.sm-ctx-item:hover {
+  background-color: var(--sm-hover);
+}
+
+.system-manager button.sm-ctx-destructive label {
+  color: var(--sm-red);
+}

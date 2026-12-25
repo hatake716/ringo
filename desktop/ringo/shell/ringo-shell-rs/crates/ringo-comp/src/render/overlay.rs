@@ -31,6 +31,146 @@ pub const OVERVIEW_PILL_W: f32 = 152.0;
 pub const OVERVIEW_PILL_H: f32 = 84.0;
 pub const OVERVIEW_PILL_GAP: f32 = 16.0;
 pub const OVERVIEW_ADD_W: f32 = 56.0;
+pub const OVERVIEW_DRAG_THRESHOLD_PX: f64 = 8.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverviewStripHit {
+    Space(usize),
+    AddSpace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverviewSpacesStripGeometry {
+    pub start_x: f32,
+    pub bar_y: f32,
+    pub pill_w: f32,
+    pub pill_h: f32,
+    pub gap: f32,
+    pub add_x: f32,
+    pub add_w: f32,
+    pub count: usize,
+}
+
+impl OverviewSpacesStripGeometry {
+    pub fn pill_rect(&self, index: usize) -> (f32, f32, f32, f32) {
+        let px = self.start_x + index as f32 * (self.pill_w + self.gap);
+        (px, self.bar_y, self.pill_w, self.pill_h)
+    }
+
+    pub fn add_rect(&self) -> (f32, f32, f32, f32) {
+        (self.add_x, self.bar_y, self.add_w, self.pill_h)
+    }
+
+    pub fn hit_test_click(&self, rx: f32, ry: f32) -> Option<OverviewStripHit> {
+        if ry >= self.bar_y && ry <= self.bar_y + self.pill_h {
+            for i in 0..self.count {
+                let (px, _, pw, _) = self.pill_rect(i);
+                if rx >= px && rx <= px + pw {
+                    return Some(OverviewStripHit::Space(i));
+                }
+            }
+            if rx >= self.add_x && rx <= self.add_x + self.add_w {
+                return Some(OverviewStripHit::AddSpace);
+            }
+        }
+        None
+    }
+
+    pub fn hit_test_drop(&self, rx: f32, ry: f32) -> Option<OverviewStripHit> {
+        if ry >= self.bar_y - 8.0 && ry <= self.bar_y + self.pill_h + 26.0 {
+            for i in 0..self.count {
+                let (px, _, pw, _) = self.pill_rect(i);
+                if rx >= px - 6.0 && rx <= px + pw + 6.0 {
+                    return Some(OverviewStripHit::Space(i));
+                }
+            }
+            if rx >= self.add_x - 6.0 && rx <= self.add_x + self.add_w + 6.0 {
+                return Some(OverviewStripHit::AddSpace);
+            }
+        }
+        None
+    }
+}
+
+pub fn compute_overview_spaces_strip(
+    out_w: f32,
+    workspace_count: usize,
+) -> OverviewSpacesStripGeometry {
+    let pill_w = OVERVIEW_PILL_W;
+    let pill_h = OVERVIEW_PILL_H;
+    let gap = OVERVIEW_PILL_GAP;
+    let add_w = OVERVIEW_ADD_W;
+    let count = workspace_count.max(1);
+    let total_w = count as f32 * pill_w + count as f32 * gap + add_w;
+    let start_x = ((out_w - total_w) * 0.5).max(24.0);
+    let bar_y = OVERVIEW_BAR_Y;
+    let add_x = start_x + count as f32 * (pill_w + gap);
+    OverviewSpacesStripGeometry {
+        start_x,
+        bar_y,
+        pill_w,
+        pill_h,
+        gap,
+        add_x,
+        add_w,
+        count,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverviewDropTarget {
+    Workspace {
+        output_name: String,
+        workspace: usize,
+    },
+    NewWorkspace {
+        output_name: String,
+    },
+    MonitorWorkspace {
+        output_name: String,
+        workspace: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverviewDragState {
+    pub window_id: u64,
+    pub source_output: String,
+    pub source_workspace: usize,
+    pub start_pointer: (f64, f64),
+    pub current_pointer: (f64, f64),
+    pub grab_offset: (f64, f64),
+    pub base_scale: f32,
+    pub dragging: bool,
+    pub hovered_target: Option<OverviewDropTarget>,
+}
+
+/// Computes `(center_local_x, center_local_y, eff_scale, alpha)` for an actively dragged
+/// window in Mission Control Overview.
+pub fn compute_overview_drag_transform(
+    drag: &OverviewDragState,
+    out_geo: RectI32,
+    outer_w: f32,
+    outer_h: f32,
+    over_strip: bool,
+) -> (f32, f32, f32, f32) {
+    let normal_scale = (drag.base_scale * 0.92).clamp(0.10, 0.85);
+    let strip_scale = ((OVERVIEW_PILL_W * 0.88) / outer_w.max(64.0))
+        .min((OVERVIEW_PILL_H * 0.88) / outer_h.max(64.0))
+        .clamp(0.06, normal_scale);
+    let eff_scale = if over_strip {
+        strip_scale
+    } else {
+        normal_scale
+    };
+    let offset_ratio = (eff_scale / drag.base_scale.max(0.01)).clamp(0.0, 1.0);
+    let center_global_x = drag.current_pointer.0 + drag.grab_offset.0 * offset_ratio as f64;
+    let center_global_y = drag.current_pointer.1 + drag.grab_offset.1 * offset_ratio as f64;
+    let center_local_x = center_global_x as f32 - out_geo.x as f32;
+    let center_local_y = center_global_y as f32 - out_geo.y as f32;
+    let alpha = if over_strip { 0.82 } else { 0.90 };
+    (center_local_x, center_local_y, eff_scale, alpha)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct OverviewWindowSlot {
@@ -156,6 +296,7 @@ pub struct FocusHintOverlay {
 #[derive(Debug, Default)]
 pub struct OverlayState {
     pub overview_active: bool,
+    pub overview_drag: Option<OverviewDragState>,
     pub app_grid_active: bool,
     pub app_grid_page: usize,
     pub switcher_active: bool,
@@ -178,6 +319,15 @@ pub struct OverlayState {
 impl OverlayState {
     pub fn bump(&mut self) {
         self.version = self.version.wrapping_add(1);
+    }
+
+    pub fn clear_overview_drag(&mut self) -> bool {
+        if let Some(drag) = self.overview_drag.take() {
+            self.bump();
+            drag.dragging
+        } else {
+            false
+        }
     }
 
     pub fn any_active(&self) -> bool {
@@ -253,6 +403,7 @@ impl OverlayState {
     pub fn begin_lock(&mut self) {
         self.locked = true;
         self.overview_active = false;
+        self.overview_drag = None;
         self.app_grid_active = false;
         self.switcher_active = false;
         self.tile_preview_overlay = None;
@@ -341,8 +492,43 @@ impl OverlayState {
         } else {
             String::new()
         };
+        let ov_key = if self.overview_active {
+            let mut s = format!("|ows={active_ws}|ws=[");
+            for ws in workspaces {
+                s.push_str(&format!(
+                    "{}:{}:{}:{},",
+                    ws.index, ws.name, ws.is_fullscreen_space as u8, ws.window_count
+                ));
+            }
+            s.push_str("]|win=[");
+            for win in windows {
+                if win.workspace == active_ws
+                    && !win.minimized
+                    && !crate::wm::is_desktop_icons_window(&win.app_id)
+                    && (win.monitor.is_empty() || win.monitor == output_name)
+                {
+                    s.push_str(&format!(
+                        "{}:{}:{}x{}:{},",
+                        win.id,
+                        win.focused as u8,
+                        win.rect.width,
+                        win.rect.height,
+                        win.title.len()
+                    ));
+                }
+            }
+            s.push_str("]|drag=");
+            if let Some(d) = self.overview_drag.as_ref().filter(|d| d.dragging) {
+                s.push_str(&format!("{}:{:?}", d.window_id, d.hovered_target));
+            } else {
+                s.push_str("none");
+            }
+            s
+        } else {
+            String::new()
+        };
         let key = format!(
-            "{}:{}x{}@{},{}:v{}:{:?}:{}:lock={}:{}:ov={}:ag={}:sw={}:si={}:err={:?}:pw={}",
+            "{}:{}x{}@{},{}:v{}:{:?}:{}:lock={}:{}:ov={}:ag={}:sw={}:si={}:err={:?}:pw={}{}",
             output_name,
             output_w,
             output_h,
@@ -358,7 +544,8 @@ impl OverlayState {
             self.switcher_active,
             self.switcher_index,
             self.lock_error,
-            self.lock_password.len()
+            self.lock_password.len(),
+            ov_key
         );
         if self
             .cached_surfaces
@@ -374,7 +561,17 @@ impl OverlayState {
         if self.locked {
             draw_lock_screen(&mut pixmap, self, accent, font_sys, swash);
         } else if self.overview_active {
-            draw_overview(&mut pixmap, output_name, workspaces, active_ws, windows, accent, font_sys, swash);
+            draw_overview(
+                &mut pixmap,
+                output_name,
+                workspaces,
+                active_ws,
+                windows,
+                self.overview_drag.as_ref(),
+                accent,
+                font_sys,
+                swash,
+            );
         } else if self.app_grid_active {
             draw_app_grid(&mut pixmap, self.app_grid_page, accent, font_sys, swash);
         } else if self.switcher_active {
@@ -1104,12 +1301,14 @@ fn clear_transparent_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_overview(
     pixmap: &mut Pixmap,
     output_name: &str,
     workspaces: &[WorkspaceSnapshot],
     active_ws: usize,
     windows: &[WindowSnapshot],
+    overview_drag: Option<&OverviewDragState>,
     accent: [u8; 3],
     font_sys: &mut FontSystem,
     swash: &mut SwashCache,
@@ -1119,34 +1318,75 @@ fn draw_overview(
     // Translucent dark scrim around Spaces bar & margins; live windows punch cleanly through cutouts!
     pixmap.fill(Color::from_rgba8(12, 14, 20, 140));
 
+    let active_drag = overview_drag.filter(|d| d.dragging);
+
     // Top Spaces bar (macOS Mission Control style, positioned cleanly below 32px Menu Bar) + trailing "+" New Space button.
-    let pill_w = OVERVIEW_PILL_W;
-    let pill_h = OVERVIEW_PILL_H;
-    let gap = OVERVIEW_PILL_GAP;
-    let add_w = OVERVIEW_ADD_W;
-    let count = workspaces.len().max(1);
-    let total_w = count as f32 * pill_w + count as f32 * gap + add_w;
-    let start_x = ((w - total_w) * 0.5).max(24.0);
-    let bar_y = OVERVIEW_BAR_Y;
+    let strip = compute_overview_spaces_strip(w, workspaces.len());
+    let pill_w = strip.pill_w;
+    let pill_h = strip.pill_h;
+    let add_w = strip.add_w;
+    let bar_y = strip.bar_y;
 
     for (i, ws) in workspaces.iter().enumerate() {
-        let px = start_x + i as f32 * (pill_w + gap);
+        let (px, _, _, _) = strip.pill_rect(i);
         let active = i == active_ws;
-        let stroke = if active {
-            Some((Color::from_rgba8(accent[0], accent[1], accent[2], 255), 3.0))
+        let is_drop_target = active_drag.is_some_and(|d| {
+            matches!(
+                &d.hovered_target,
+                Some(OverviewDropTarget::Workspace {
+                    output_name: o,
+                    workspace
+                }) | Some(OverviewDropTarget::MonitorWorkspace {
+                    output_name: o,
+                    workspace
+                }) if o == output_name && *workspace == i
+            )
+        });
+        let is_valid_target = active_drag.is_some_and(|d| !ws.is_fullscreen_space && d.source_workspace != i);
+        let (fill, stroke) = if is_drop_target {
+            (
+                Color::from_rgba8(38, 41, 50, 232),
+                Some((Color::from_rgba8(accent[0], accent[1], accent[2], 255), 3.5)),
+            )
+        } else if active {
+            (
+                Color::from_rgba8(38, 41, 50, 224),
+                Some((Color::from_rgba8(accent[0], accent[1], accent[2], 255), 3.0)),
+            )
+        } else if is_valid_target {
+            (
+                Color::from_rgba8(38, 41, 50, 224),
+                Some((Color::from_rgba8(255, 255, 255, 145), 1.5)),
+            )
         } else {
-            Some((Color::from_rgba8(255, 255, 255, 85), 1.0))
+            (
+                Color::from_rgba8(38, 41, 50, 224),
+                Some((Color::from_rgba8(255, 255, 255, 85), 1.0)),
+            )
         };
-        draw_rounded_rect(
-            pixmap,
-            px,
-            bar_y,
-            pill_w,
-            pill_h,
-            10.0,
-            Color::from_rgba8(38, 41, 50, 224),
-            stroke,
-        );
+        draw_rounded_rect(pixmap, px, bar_y, pill_w, pill_h, 10.0, fill, stroke);
+        if is_drop_target {
+            draw_rounded_rect(
+                pixmap,
+                px,
+                bar_y,
+                pill_w,
+                pill_h,
+                10.0,
+                Color::from_rgba8(accent[0], accent[1], accent[2], 96),
+                None,
+            );
+            draw_text_centered(
+                pixmap,
+                "移動",
+                px + pill_w * 0.5,
+                bar_y + pill_h * 0.5 - 7.0,
+                13.0,
+                [255, 255, 255, 248],
+                font_sys,
+                swash,
+            );
+        }
         // Subtle mini window-count pills inside each Space thumbnail.
         let win_count = windows
             .iter()
@@ -1188,7 +1428,20 @@ fn draw_overview(
     }
 
     // Trailing "+" Add Space pill.
-    let add_x = start_x + count as f32 * (pill_w + gap);
+    let (add_x, _, _, _) = strip.add_rect();
+    let is_add_drop_target = active_drag.is_some_and(|d| {
+        matches!(
+            &d.hovered_target,
+            Some(OverviewDropTarget::NewWorkspace { output_name: o }) if o == output_name
+        )
+    });
+    let add_stroke = if is_add_drop_target {
+        Some((Color::from_rgba8(accent[0], accent[1], accent[2], 255), 3.5))
+    } else if active_drag.is_some() {
+        Some((Color::from_rgba8(255, 255, 255, 145), 1.5))
+    } else {
+        Some((Color::from_rgba8(255, 255, 255, 90), 1.0))
+    };
     draw_rounded_rect(
         pixmap,
         add_x,
@@ -1197,8 +1450,20 @@ fn draw_overview(
         pill_h,
         10.0,
         Color::from_rgba8(42, 46, 56, 200),
-        Some((Color::from_rgba8(255, 255, 255, 90), 1.0)),
+        add_stroke,
     );
+    if is_add_drop_target {
+        draw_rounded_rect(
+            pixmap,
+            add_x,
+            bar_y,
+            add_w,
+            pill_h,
+            10.0,
+            Color::from_rgba8(accent[0], accent[1], accent[2], 108),
+            None,
+        );
+    }
     draw_text_centered(
         pixmap,
         "+",
@@ -1209,6 +1474,28 @@ fn draw_overview(
         font_sys,
         swash,
     );
+
+    // Multi-monitor Overview area drop zone highlight.
+    if active_drag.is_some_and(|d| {
+        matches!(
+            &d.hovered_target,
+            Some(OverviewDropTarget::MonitorWorkspace { output_name: o, .. }) if o == output_name
+        )
+    }) {
+        let drop_y = OVERVIEW_BAR_Y + OVERVIEW_PILL_H + 40.0;
+        let drop_w = (w - 72.0).max(80.0);
+        let drop_h = (h - drop_y - 36.0).max(80.0);
+        draw_rounded_rect(
+            pixmap,
+            36.0,
+            drop_y,
+            drop_w,
+            drop_h,
+            18.0,
+            Color::from_rgba8(accent[0], accent[1], accent[2], 22),
+            Some((Color::from_rgba8(accent[0], accent[1], accent[2], 210), 2.5)),
+        );
+    }
 
     // Per-monitor spread window tiles for active workspace (cutout exposes real live windows behind).
     let visible: Vec<&WindowSnapshot> = windows
@@ -1244,6 +1531,21 @@ fn draw_overview(
             win.rect.width.max(64) as f32,
             win.rect.height.max(64) as f32,
         );
+
+        if active_drag.is_some_and(|d| d.window_id == win.id) {
+            // Keep slot reserved with a muted placeholder while the live preview floats above the overlay.
+            draw_rounded_rect(
+                pixmap,
+                slot.px,
+                slot.py,
+                slot.pw,
+                slot.ph,
+                10.0,
+                Color::from_rgba8(255, 255, 255, 16),
+                Some((Color::from_rgba8(255, 255, 255, 78), 1.5)),
+            );
+            continue;
+        }
 
         // Clear transparent window aperture so the real GPU window renders cleanly underneath.
         clear_transparent_rect(pixmap, slot.px, slot.py, slot.pw, slot.ph);
@@ -1840,6 +2142,184 @@ mod tests {
         assert!(slot.py >= slot.cy && slot.py + slot.ph <= slot.cy + slot.ch + 0.5);
         assert!((slot.close_x - (slot.px + slot.pw - 2.0)).abs() <= 1.0);
         assert!((slot.close_y - (slot.py + 2.0)).abs() <= 1.0);
+    }
+
+    #[test]
+    fn overview_spaces_strip_hit_testing_covers_pills_labels_and_add_button() {
+        let strip = compute_overview_spaces_strip(1920.0, 2);
+        let (p0x, p0y, p0w, p0h) = strip.pill_rect(0);
+        let (p1x, p1y, p1w, p1h) = strip.pill_rect(1);
+        let (ax, ay, aw, ah) = strip.add_rect();
+
+        // Click hits exact pills and "+" button.
+        assert_eq!(
+            strip.hit_test_click(p0x + p0w * 0.5, p0y + p0h * 0.5),
+            Some(OverviewStripHit::Space(0))
+        );
+        assert_eq!(
+            strip.hit_test_click(p1x + p1w * 0.5, p1y + p1h * 0.5),
+            Some(OverviewStripHit::Space(1))
+        );
+        assert_eq!(
+            strip.hit_test_click(ax + aw * 0.5, ay + ah * 0.5),
+            Some(OverviewStripHit::AddSpace)
+        );
+        // Click below the pill label is a miss.
+        assert_eq!(strip.hit_test_click(p0x + p0w * 0.5, p0y + p0h + 16.0), None);
+
+        // Drop hit-testing forgives the label area below the pill and small horizontal margins.
+        assert_eq!(
+            strip.hit_test_drop(p0x + p0w * 0.5, p0y + p0h + 16.0),
+            Some(OverviewStripHit::Space(0))
+        );
+        assert_eq!(
+            strip.hit_test_drop(p1x - 4.0, p1y + p1h * 0.5),
+            Some(OverviewStripHit::Space(1))
+        );
+        assert_eq!(
+            strip.hit_test_drop(ax + aw + 4.0, ay + ah * 0.5),
+            Some(OverviewStripHit::AddSpace)
+        );
+        assert_eq!(
+            strip.hit_test_drop(p0x + p0w + 8.0, p0y + p0h * 0.5),
+            None
+        );
+    }
+
+    #[test]
+    fn overview_drag_cache_invalidates_only_on_visual_state_changes() {
+        let mut ov = OverlayState::default();
+        ov.overview_active = true;
+        let out_geo = RectI32::new(0, 0, 1920, 1080);
+        let workspaces = vec![
+            WorkspaceSnapshot {
+                index: 0,
+                name: "Desktop 1".into(),
+                is_fullscreen_space: false,
+                window_count: 1,
+            },
+            WorkspaceSnapshot {
+                index: 1,
+                name: "Desktop 2".into(),
+                is_fullscreen_space: false,
+                window_count: 0,
+            },
+        ];
+        let win = WindowSnapshot {
+            id: 42,
+            app_id: "org.ringo.Terminal".into(),
+            title: "Terminal".into(),
+            wm_class: String::new(),
+            wm_class_instance: String::new(),
+            pid: None,
+            workspace: 0,
+            monitor: "DP-2".into(),
+            rect: RectI32::new(100, 100, 1000, 700),
+            focused: true,
+            minimized: false,
+            fullscreen: false,
+            tiled: ringo_ipc::TiledState::None,
+            is_x11: false,
+            is_steam_game: false,
+            is_vm: false,
+            gtk_application_id: None,
+            gtk_app_menu_object_path: None,
+            gtk_menubar_object_path: None,
+            gtk_window_object_path: None,
+            gtk_unique_bus_name: None,
+        };
+        let mut font_sys = FontSystem::new();
+        let mut swash = SwashCache::new();
+
+        // Baseline (not dragging): preview slot cutout must be transparent.
+        let slot = compute_overview_window_slot(1920.0, 1080.0, 0, 1, 1000.0, 700.0);
+        let cx = (slot.px + slot.pw * 0.5) as u32;
+        let cy = (slot.py + slot.ph * 0.5) as u32;
+        let s0 = ov
+            .ensure_rasterized(
+                "DP-2",
+                out_geo,
+                AppearanceMode::Dark,
+                &workspaces,
+                0,
+                std::slice::from_ref(&win),
+                "#0a84ff",
+                &mut font_sys,
+                &mut swash,
+            )
+            .expect("baseline overview surface");
+        let v0 = s0.version;
+        let center_idx = ((cy * s0.width + cx) * 4) as usize;
+        assert_eq!(s0.rgba[center_idx + 3], 0, "idle overview slot must punch transparent cutout");
+
+        // Actively dragging with pointer moving (no target change) must re-rasterize once, then HIT cache.
+        ov.overview_drag = Some(OverviewDragState {
+            window_id: 42,
+            source_output: "DP-2".into(),
+            source_workspace: 0,
+            start_pointer: (500.0, 500.0),
+            current_pointer: (520.0, 520.0),
+            grab_offset: (0.0, 0.0),
+            base_scale: slot.scale,
+            dragging: true,
+            hovered_target: None,
+        });
+        let s1 = ov
+            .ensure_rasterized(
+                "DP-2",
+                out_geo,
+                AppearanceMode::Dark,
+                &workspaces,
+                0,
+                std::slice::from_ref(&win),
+                "#0a84ff",
+                &mut font_sys,
+                &mut swash,
+            )
+            .expect("dragging overview surface");
+        let v1 = s1.version;
+        assert_ne!(v1, v0);
+        assert!(
+            s1.rgba[center_idx + 3] > 0,
+            "dragged window slot must render placeholder instead of transparent cutout"
+        );
+
+        ov.overview_drag.as_mut().unwrap().current_pointer = (640.0, 380.0);
+        let s2 = ov
+            .ensure_rasterized(
+                "DP-2",
+                out_geo,
+                AppearanceMode::Dark,
+                &workspaces,
+                0,
+                std::slice::from_ref(&win),
+                "#0a84ff",
+                &mut font_sys,
+                &mut swash,
+            )
+            .expect("cached dragging overview surface");
+        assert_eq!(s2.version, v1, "pointer-only motion must hit overlay raster cache");
+
+        // Changing hovered drop target must invalidate cache and highlight target pill.
+        ov.overview_drag.as_mut().unwrap().hovered_target =
+            Some(OverviewDropTarget::Workspace {
+                output_name: "DP-2".into(),
+                workspace: 1,
+            });
+        let s3 = ov
+            .ensure_rasterized(
+                "DP-2",
+                out_geo,
+                AppearanceMode::Dark,
+                &workspaces,
+                0,
+                std::slice::from_ref(&win),
+                "#0a84ff",
+                &mut font_sys,
+                &mut swash,
+            )
+            .expect("highlighted drop target surface");
+        assert_ne!(s3.version, v1);
     }
 
     #[test]

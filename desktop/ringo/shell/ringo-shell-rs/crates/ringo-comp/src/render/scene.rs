@@ -726,6 +726,173 @@ pub fn compose_output_elements(
         );
     }
 
+    let mut seen_windows: HashSet<u64> = HashSet::new();
+    let scale_int = output.current_scale().integer_scale().max(1);
+    let maximize_with_gap = state.tiling.settings.maximize_with_gap;
+    let active_overview_drag = if state.overlays.overview_active {
+        state
+            .overlays
+            .overview_drag
+            .as_ref()
+            .filter(|d| d.dragging)
+            .cloned()
+    } else {
+        None
+    };
+
+    // 5a. Actively dragged Mission Control Overview window renders ABOVE the Overview scrim &
+    //     Spaces strip (still BELOW the Top Menu Bar and Dock/Overlay chrome) so it never clips.
+    if let Some(ref drag) = active_overview_drag {
+        let dragged_entry = state
+            .space
+            .elements()
+            .find_map(|space_win| {
+                let rw = state
+                    .ringo_window_for_space_elem(space_win)
+                    .filter(|rw| rw.id == drag.window_id && rw.wl_surface().is_some())?;
+                let (last_rect, tiled_state) = rw
+                    .meta
+                    .lock()
+                    .map(|m| (m.last_rect, m.tiled))
+                    .unwrap_or((RectI32::default(), ringo_ipc::TiledState::None));
+                let title = rw.title();
+                let ssd_h = rw.ssd_height();
+                let is_maximized_flush =
+                    tiled_state == ringo_ipc::TiledState::Maximized && !maximize_with_gap;
+                Some((
+                    space_win.clone(),
+                    title,
+                    ssd_h,
+                    is_maximized_flush,
+                    last_rect,
+                ))
+            });
+        if let Some((space_win, title, ssd_h, is_maximized_flush, last_rect)) = dragged_entry {
+            seen_windows.insert(drag.window_id);
+            if let Some(elem_loc) = state.space.element_location(&space_win) {
+                let win_geo = space_win.geometry();
+                let rel_log = Point::<f64, Logical>::from((
+                    (elem_loc.x - win_geo.loc.x - out_geo.loc.x) as f64,
+                    (elem_loc.y - win_geo.loc.y - out_geo.loc.y) as f64,
+                ));
+                let rel_phys = rel_log.to_physical_precise_round(scale);
+                let win_geo_size = win_geo.size;
+                let content_w = if win_geo_size.w > 0 {
+                    win_geo_size.w
+                } else {
+                    last_rect.width.max(64)
+                };
+                let content_h = if win_geo_size.h > 0 {
+                    win_geo_size.h
+                } else {
+                    (last_rect.height - ssd_h).max(64)
+                };
+                let outer_w = content_w;
+                let outer_h = content_h + ssd_h;
+                let outer_rect_rel = RectI32::new(
+                    elem_loc.x - out_geo.loc.x,
+                    elem_loc.y - ssd_h - out_geo.loc.y,
+                    outer_w,
+                    outer_h,
+                );
+                let over_strip = matches!(
+                    drag.hovered_target,
+                    Some(
+                        crate::render::overlay::OverviewDropTarget::Workspace { .. }
+                            | crate::render::overlay::OverviewDropTarget::NewWorkspace { .. }
+                    )
+                ) || state
+                    .active_output()
+                    .and_then(|o| state.space.output_geometry(&o))
+                    .is_some_and(|g| {
+                        (drag.current_pointer.1 - g.loc.y as f64) as f32
+                            <= crate::render::overlay::OVERVIEW_BAR_Y
+                                + crate::render::overlay::OVERVIEW_PILL_H
+                                + 34.0
+                    });
+                let (center_local_x, center_local_y, eff_scale, alpha) =
+                    crate::render::overlay::compute_overview_drag_transform(
+                        drag,
+                        out_geo_rect,
+                        outer_w as f32,
+                        outer_h as f32,
+                        over_strip,
+                    );
+                let half_w = outer_w as f32 * eff_scale * 0.5;
+                let half_h = outer_h as f32 * eff_scale * 0.5;
+                if center_local_x + half_w >= -16.0
+                    && center_local_x - half_w <= out_w as f32 + 16.0
+                    && center_local_y + half_h >= -16.0
+                    && center_local_y - half_h <= out_h as f32 + 16.0
+                {
+                    let cur_cx = outer_rect_rel.x as f32 + outer_w as f32 * 0.5;
+                    let cur_cy = outer_rect_rel.y as f32 + outer_h as f32 * 0.5;
+                    let tf = SurfaceTransform {
+                        scale_x: eff_scale,
+                        scale_y: eff_scale,
+                        pivot: (0.5, 0.5),
+                        translate: (center_local_x - cur_cx, center_local_y - cur_cy),
+                        alpha,
+                    };
+                    let raw_els: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+                        space_win.render_elements(renderer, rel_phys, scale, alpha);
+                    let ssd_titlebar_el = if ssd_h > 0 {
+                        let key = TitlebarKey {
+                            width: outer_w.max(64),
+                            scale_int,
+                            title,
+                            focused: state.focused_window_id == Some(drag.window_id),
+                            appearance: state.glass_config.appearance,
+                            cluster_hovered: false,
+                            hovered_button: None,
+                            square_top: is_maximized_flush,
+                        };
+                        let buf = cache.decorations.get_or_rasterize(
+                            drag.window_id,
+                            key,
+                            &mut state.font_system,
+                            &mut state.swash_cache,
+                        );
+                        let tb_loc_phys = Point::<f64, Logical>::from((
+                            outer_rect_rel.x as f64,
+                            outer_rect_rel.y as f64,
+                        ))
+                        .to_physical(scale);
+                        let tb_size_log: Size<i32, Logical> = (outer_w.max(64), ssd_h).into();
+                        MemoryRenderBufferRenderElement::from_buffer(
+                            renderer,
+                            tb_loc_phys,
+                            buf,
+                            Some(alpha),
+                            None,
+                            Some(tb_size_log),
+                            Kind::Unspecified,
+                        )
+                        .ok()
+                    } else {
+                        None
+                    };
+                    push_transformed_surface_elements(
+                        raw_els,
+                        outer_rect_rel,
+                        tf,
+                        scale,
+                        &mut elements,
+                    );
+                    if let Some(tb_el) = ssd_titlebar_el {
+                        push_transformed_memory_element(
+                            tb_el,
+                            outer_rect_rel,
+                            tf,
+                            scale,
+                            &mut elements,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // 5b. Below-chrome compositor overlays (Mission Control Overview scrim + window cutouts, App Grid,
     //     Tile Drag Preview, Tiling Popup) render in front of client windows and behind the Menu Bar.
     if should_draw_overlay && !overlay_above_chrome {
@@ -802,9 +969,6 @@ pub fn compose_output_elements(
         && closing_win_list.is_empty()
         && elements.len() == cursor_el_count;
 
-    let mut seen_windows: HashSet<u64> = HashSet::new();
-    let scale_int = output.current_scale().integer_scale().max(1);
-    let maximize_with_gap = state.tiling.settings.maximize_with_gap;
     let win_list: Vec<_> = state
         .space
         .elements()
@@ -856,6 +1020,12 @@ pub fn compose_output_elements(
             continue;
         };
         seen_windows.insert(win_id);
+        if active_overview_drag
+            .as_ref()
+            .is_some_and(|d| d.window_id == win_id)
+        {
+            continue;
+        }
         // Subtract CSD window geometry offset (drop-shadow margin) matching Smithay's
         // `Space::render_location() = elem_loc - win.geometry().loc`, so visible window frames
         // align pixel-accurately with tiled/maximized/workarea bounds and hit-testing.

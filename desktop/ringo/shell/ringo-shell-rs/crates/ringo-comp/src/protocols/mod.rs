@@ -4122,4 +4122,288 @@ mod tests {
             "Super tap must not open Overview while shortcuts are inhibited"
         );
     }
+
+    fn move_pointer_to(state: &mut RingoState, target: (f64, f64), time: u32) {
+        let delta = smithay::utils::Point::from((
+            target.0 - state.pointer_location.x,
+            target.1 - state.pointer_location.y,
+        ));
+        crate::input::process_pointer_motion(state, delta, delta, time, time as u64 * 1000);
+    }
+
+    #[test]
+    fn overview_click_without_drag_focuses_window_and_exits_overview() {
+        use smithay::backend::input::ButtonState;
+
+        let (mut display, _el, mut state) = init_test_compositor();
+        let mut client = TestWaylandClient::connect(&mut display, &mut state);
+        let dp2 = state.output_by_name("DP-2").unwrap();
+        let geo = state.space.output_geometry(&dp2).unwrap();
+        let (win_a, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
+        let (_win_b, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
+
+        state.apply_ipc_command(ringo_ipc::CompositorCommand::ToggleOverview);
+        assert!(state.overlays.overview_active);
+
+        let slot = crate::render::overlay::compute_overview_window_slot(
+            geo.size.w as f32,
+            geo.size.h as f32,
+            0,
+            2,
+            900.0,
+            700.0,
+        );
+        let start = (
+            geo.loc.x as f64 + (slot.px + slot.pw * 0.5) as f64,
+            geo.loc.y as f64 + (slot.py + slot.ph * 0.5) as f64,
+        );
+        state.pointer_location = start.into();
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 10);
+        assert!(state.overlays.overview_active, "press alone must wait for click/drag");
+        assert!(state.overlays.overview_drag.as_ref().is_some_and(|d| !d.dragging));
+
+        // Tiny jitter (< 8px) still counts as click.
+        move_pointer_to(&mut state, (start.0 + 3.0, start.1 + 2.0), 15);
+        assert!(state.overlays.overview_drag.as_ref().is_some_and(|d| !d.dragging));
+
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 20);
+        assert!(!state.overlays.overview_active);
+        assert!(state.overlays.overview_drag.is_none());
+        assert_eq!(state.focused_window_id, Some(win_a));
+    }
+
+    #[test]
+    fn overview_drag_window_to_workspace_pill_moves_window_and_keeps_overview_open() {
+        use smithay::backend::input::ButtonState;
+
+        let (mut display, _el, mut state) = init_test_compositor();
+        let mut client = TestWaylandClient::connect(&mut display, &mut state);
+        let dp2 = state.output_by_name("DP-2").unwrap();
+        let geo = state.space.output_geometry(&dp2).unwrap();
+        let (win_a, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
+        let (win_b, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
+        state.focus_window(win_a);
+        assert!(state.workspaces.len() >= 2, "trailing empty Desktop 2 should exist");
+
+        state.apply_ipc_command(ringo_ipc::CompositorCommand::ToggleOverview);
+        assert!(state.overlays.overview_active);
+
+        let slot = crate::render::overlay::compute_overview_window_slot(
+            geo.size.w as f32,
+            geo.size.h as f32,
+            0,
+            2,
+            900.0,
+            700.0,
+        );
+        let start = (
+            geo.loc.x as f64 + (slot.px + slot.pw * 0.5) as f64,
+            geo.loc.y as f64 + (slot.py + slot.ph * 0.5) as f64,
+        );
+        let strip = crate::render::overlay::compute_overview_spaces_strip(
+            geo.size.w as f32,
+            state.workspaces.len(),
+        );
+        let (p1x, p1y, p1w, p1h) = strip.pill_rect(1);
+        let drop_pos = (
+            geo.loc.x as f64 + (p1x + p1w * 0.5) as f64,
+            geo.loc.y as f64 + (p1y + p1h * 0.5) as f64,
+        );
+
+        state.pointer_location = start.into();
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 10);
+        move_pointer_to(&mut state, drop_pos, 20);
+        assert!(state.overlays.overview_drag.as_ref().is_some_and(|d| {
+            d.dragging
+                && d.hovered_target
+                    == Some(crate::render::overlay::OverviewDropTarget::Workspace {
+                        output_name: "DP-2".into(),
+                        workspace: 1,
+                    })
+        }));
+
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 30);
+        assert!(state.overlays.overview_active, "dropping onto workspace pill keeps Overview open");
+        assert!(state.overlays.overview_drag.is_none());
+        let ws_a = state.windows.iter().find(|w| w.id == win_a).unwrap().workspace();
+        let ws_b = state.windows.iter().find(|w| w.id == win_b).unwrap().workspace();
+        assert_eq!(ws_a, 1);
+        assert_eq!(ws_b, 0);
+        assert_eq!(state.focused_window_id, Some(win_b));
+        assert!(matches!(
+            state.cursor_status,
+            smithay::input::pointer::CursorImageStatus::Named(
+                smithay::input::pointer::CursorIcon::Default
+            )
+        ));
+    }
+
+    #[test]
+    fn overview_drag_window_to_add_space_pill_creates_workspace_and_moves_window() {
+        use smithay::backend::input::ButtonState;
+
+        let (mut display, _el, mut state) = init_test_compositor();
+        let mut client = TestWaylandClient::connect(&mut display, &mut state);
+        let dp2 = state.output_by_name("DP-2").unwrap();
+        let geo = state.space.output_geometry(&dp2).unwrap();
+        let (win_a, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
+        let initial_ws_len = state.workspaces.len();
+
+        state.apply_ipc_command(ringo_ipc::CompositorCommand::ToggleOverview);
+        let slot = crate::render::overlay::compute_overview_window_slot(
+            geo.size.w as f32,
+            geo.size.h as f32,
+            0,
+            1,
+            900.0,
+            700.0,
+        );
+        let start = (
+            geo.loc.x as f64 + (slot.px + slot.pw * 0.5) as f64,
+            geo.loc.y as f64 + (slot.py + slot.ph * 0.5) as f64,
+        );
+        let strip = crate::render::overlay::compute_overview_spaces_strip(
+            geo.size.w as f32,
+            initial_ws_len,
+        );
+        let (ax, ay, aw, ah) = strip.add_rect();
+        let drop_pos = (
+            geo.loc.x as f64 + (ax + aw * 0.5) as f64,
+            geo.loc.y as f64 + (ay + ah * 0.5) as f64,
+        );
+
+        state.pointer_location = start.into();
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 10);
+        move_pointer_to(&mut state, drop_pos, 20);
+        assert!(state.overlays.overview_drag.as_ref().is_some_and(|d| {
+            d.dragging
+                && d.hovered_target
+                    == Some(crate::render::overlay::OverviewDropTarget::NewWorkspace {
+                        output_name: "DP-2".into(),
+                    })
+        }));
+
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 30);
+        assert!(state.overlays.overview_active);
+        let ws_a = state.windows.iter().find(|w| w.id == win_a).unwrap().workspace();
+        assert_ne!(ws_a, 0, "window should have moved out of Desktop 1 into a new space");
+        assert!(ws_a < state.workspaces.len());
+    }
+
+    #[test]
+    fn overview_drag_cancel_on_same_workspace_and_escape_keeps_window_in_place() {
+        use smithay::backend::input::{ButtonState, KeyState};
+        use smithay::input::keyboard::Keycode;
+
+        let (mut display, _el, mut state) = init_test_compositor();
+        let mut client = TestWaylandClient::connect(&mut display, &mut state);
+        let dp2 = state.output_by_name("DP-2").unwrap();
+        let geo = state.space.output_geometry(&dp2).unwrap();
+        let (win_a, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
+
+        state.apply_ipc_command(ringo_ipc::CompositorCommand::ToggleOverview);
+        let slot = crate::render::overlay::compute_overview_window_slot(
+            geo.size.w as f32,
+            geo.size.h as f32,
+            0,
+            1,
+            900.0,
+            700.0,
+        );
+        let start = (
+            geo.loc.x as f64 + (slot.px + slot.pw * 0.5) as f64,
+            geo.loc.y as f64 + (slot.py + slot.ph * 0.5) as f64,
+        );
+
+        // Dragging onto empty space and releasing keeps window on workspace 0.
+        state.pointer_location = start.into();
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 10);
+        move_pointer_to(&mut state, (start.0 + 120.0, start.1 + 40.0), 20);
+        assert!(state.overlays.overview_drag.as_ref().is_some_and(|d| d.dragging));
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 30);
+        assert!(state.overlays.overview_active);
+        assert_eq!(state.windows.iter().find(|w| w.id == win_a).unwrap().workspace(), 0);
+
+        // Pressing Escape while actively dragging cancels only the drag, keeping Overview open.
+        let strip = crate::render::overlay::compute_overview_spaces_strip(
+            geo.size.w as f32,
+            state.workspaces.len(),
+        );
+        let (p1x, p1y, p1w, p1h) = strip.pill_rect(1);
+        let pill1 = (
+            geo.loc.x as f64 + (p1x + p1w * 0.5) as f64,
+            geo.loc.y as f64 + (p1y + p1h * 0.5) as f64,
+        );
+        state.pointer_location = start.into();
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 40);
+        move_pointer_to(&mut state, pill1, 50);
+        assert!(state.overlays.overview_drag.as_ref().is_some_and(|d| d.dragging));
+
+        // Escape (evdev 1 -> xkb keycode 9).
+        crate::input::process_keyboard_key(&mut state, Keycode::new(9), KeyState::Pressed, 60);
+        assert!(state.overlays.overview_active, "first Escape should cancel drag only");
+        assert!(state.overlays.overview_drag.is_none());
+        assert_eq!(state.windows.iter().find(|w| w.id == win_a).unwrap().workspace(), 0);
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 70);
+
+        // Second Escape exits Overview.
+        crate::input::process_keyboard_key(&mut state, Keycode::new(9), KeyState::Pressed, 80);
+        assert!(!state.overlays.overview_active);
+    }
+
+    #[test]
+    fn overview_drag_window_across_dual_monitors_moves_to_target_monitor_workspace() {
+        use smithay::backend::input::ButtonState;
+
+        let (mut display, _el, mut state) = init_dual_monitor_test_compositor();
+        let mut client = TestWaylandClient::connect(&mut display, &mut state);
+        let dp2 = state.output_by_name("DP-2").unwrap();
+        let dp3 = state.output_by_name("DP-3").unwrap();
+        let geo2 = state.space.output_geometry(&dp2).unwrap();
+        let geo3 = state.space.output_geometry(&dp3).unwrap();
+        let ws_dp2 = state.workspace_for_output("DP-2");
+        let ws_dp3 = state.workspace_for_output("DP-3");
+        assert_ne!(ws_dp2, ws_dp3);
+
+        state.pointer_location = (400.0, 300.0).into();
+        let (win_a, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
+        assert_eq!(state.windows.iter().find(|w| w.id == win_a).unwrap().workspace(), ws_dp2);
+
+        state.apply_ipc_command(ringo_ipc::CompositorCommand::ToggleOverview);
+        let slot = crate::render::overlay::compute_overview_window_slot(
+            geo2.size.w as f32,
+            geo2.size.h as f32,
+            0,
+            1,
+            900.0,
+            700.0,
+        );
+        let start = (
+            geo2.loc.x as f64 + (slot.px + slot.pw * 0.5) as f64,
+            geo2.loc.y as f64 + (slot.py + slot.ph * 0.5) as f64,
+        );
+        let drop_on_dp3 = (
+            geo3.loc.x as f64 + geo3.size.w as f64 * 0.5,
+            geo3.loc.y as f64 + geo3.size.h as f64 * 0.55,
+        );
+
+        state.pointer_location = start.into();
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 10);
+        move_pointer_to(&mut state, drop_on_dp3, 20);
+        assert!(state.overlays.overview_drag.as_ref().is_some_and(|d| {
+            d.dragging
+                && d.hovered_target
+                    == Some(crate::render::overlay::OverviewDropTarget::MonitorWorkspace {
+                        output_name: "DP-3".into(),
+                        workspace: ws_dp3,
+                    })
+        }));
+
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 30);
+        assert!(state.overlays.overview_active);
+        let rw = state.windows.iter().find(|w| w.id == win_a).unwrap();
+        assert_eq!(rw.workspace(), ws_dp3);
+        let mon = rw.meta.lock().unwrap().monitor.clone();
+        assert_eq!(mon, "DP-3");
+    }
 }

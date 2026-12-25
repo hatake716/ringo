@@ -1008,3 +1008,373 @@ window.finder-quicklook {
   border-color: @finder_selection;
   font-weight: 650;
 }
+
+/* Embedded Terminal Drawer & Draggable Split Handle */
+paned.finder-terminal-paned:not(.terminal-open) > separator {
+  min-height: 0;
+  background: transparent;
+  border: none;
+}
+
+paned.finder-terminal-paned.terminal-open > separator {
+  min-height: 6px;
+  background-color: @finder_separator;
+  border-top: 1px solid alpha(@finder_separator, 0.9);
+  border-bottom: 1px solid alpha(@finder_separator, 0.5);
+  transition: background-color 120ms ease;
+}
+
+paned.finder-terminal-paned.terminal-open > separator:hover,
+paned.finder-terminal-paned.terminal-open > separator:active {
+  background-color: alpha(@finder_accent, 0.72);
+}
+
+button.finder-terminal-toggle,
+.finder-terminal-toggle {
+  min-height: 20px;
+  padding: 0 9px;
+  margin: 2px 0;
+  border-radius: 6px;
+  border: 1px solid @finder_capsule_edge;
+  background-color: @finder_capsule;
+  background-image: none;
+  box-shadow: none;
+  color: @finder_ink;
+  font-size: 11.5px;
+  font-weight: 500;
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+button.finder-terminal-toggle:hover,
+.finder-terminal-toggle:hover {
+  background-color: @finder_capsule_hover;
+  border-color: @finder_capsule_hover_edge;
+}
+
+button.finder-terminal-toggle:checked,
+.finder-terminal-toggle:checked {
+  background-color: alpha(@finder_accent, 0.18);
+  border-color: alpha(@finder_accent, 0.65);
+  color: @finder_accent;
+}
+
+.finder-terminal-pane {
+  background-color: @finder_content_bg;
+  border-top: 1px solid @finder_separator;
+}
+
+.finder-terminal-header {
+  min-height: 30px;
+  padding: 2px 8px;
+  background-color: @finder_chrome_bg;
+  border-bottom: 1px solid @finder_separator;
+}
+
+.finder-terminal-grip {
+  padding: 2px 6px 2px 2px;
+  border-radius: 5px;
+}
+
+.finder-terminal-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: @finder_ink;
+}
+
+.finder-terminal-mode-seg {
+  min-height: 22px;
+  padding: 1px;
+  border-radius: 6px;
+  background-color: @finder_capsule;
+  border: 1px solid @finder_capsule_edge;
+}
+
+button.finder-terminal-mode-btn,
+.finder-terminal-mode-btn {
+  min-height: 18px;
+  padding: 0 7px;
+  margin: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  background-image: none;
+  box-shadow: none;
+  font-size: 11px;
+  font-weight: 500;
+  color: @finder_muted;
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+button.finder-terminal-mode-btn:hover:not(:checked),
+.finder-terminal-mode-btn:hover:not(:checked) {
+  color: @finder_ink;
+  background-color: @finder_hover;
+}
+
+button.finder-terminal-mode-btn:checked,
+.finder-terminal-mode-btn:checked {
+  background-color: alpha(@finder_accent, 0.18);
+  border-color: alpha(@finder_accent, 0.62);
+  color: @finder_ink;
+  font-weight: 600;
+}
+
+.finder-terminal-cwd {
+  font-size: 11px;
+  color: @finder_muted;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background-color: @finder_capsule;
+}
+
+.finder-terminal-op-badge {
+  font-size: 11px;
+  font-weight: 500;
+  color: @finder_accent;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background-color: alpha(@finder_accent, 0.14);
+  border: 1px solid alpha(@finder_accent, 0.35);
+}
+
+button.finder-terminal-header-btn,
+.finder-terminal-header-btn {
+  min-height: 20px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid @finder_capsule_edge;
+  background-color: @finder_capsule;
+  background-image: none;
+  box-shadow: none;
+  font-size: 11px;
+  font-weight: 500;
+  color: @finder_ink;
+}
+
+button.finder-terminal-header-btn:hover,
+.finder-terminal-header-btn:hover {
+  background-color: @finder_capsule_hover;
+}
+
+button.finder-terminal-header-btn:checked,
+.finder-terminal-header-btn:checked {
+  background-color: alpha(@finder_accent, 0.16);
+  border-color: alpha(@finder_accent, 0.55);
+  color: @finder_accent;
+}
+
+button.finder-terminal-icon-btn {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0;
+  border-radius: 5px;
+}
+
+button.finder-terminal-icon-btn:hover {
+  background-color: @finder_hover;
+}
+
+/* Draggable Horizontal Split Paned (Terminal | Activity Log) */
+paned.finder-terminal-split-paned:not(.split-open) > separator {
+  min-width: 0;
+  background: transparent;
+  border: none;
+}
+
+paned.finder-terminal-split-paned.split-open > separator {
+  min-width: 6px;
+  background-color: @finder_separator;
+  border-left: 1px solid alpha(@finder_separator, 0.9);
+  border-right: 1px solid alpha(@finder_separator, 0.5);
+  transition: background-color 120ms ease;
+}
+
+paned.finder-terminal-split-paned.split-open > separator:hover,
+paned.finder-terminal-split-paned.split-open > separator:active {
+  background-color: alpha(@finder_accent, 0.72);
+}
+
+.finder-terminal-divider {
+  min-width: 1px;
+  background-color: @finder_separator;
+}
+
+/* Structured Activity Log Console */
+.finder-terminal-log-pane {
+  background-color: @finder_content_bg;
+}
+
+.finder-log-subbar {
+  min-height: 28px;
+  padding: 2px 8px;
+  background-color: @finder_chrome_bg;
+  border-bottom: 1px solid @finder_separator;
+}
+
+.finder-log-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: @finder_ink;
+}
+
+.finder-log-count {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: @finder_muted;
+  padding: 0 6px;
+  border-radius: 999px;
+  background-color: @finder_capsule;
+  font-feature-settings: "tnum";
+}
+
+button.finder-log-filter-btn,
+.finder-log-filter-btn {
+  min-height: 18px;
+  padding: 0 7px;
+  margin: 0;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  background-image: none;
+  box-shadow: none;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: @finder_muted;
+  transition: background-color 100ms ease, border-color 100ms ease, color 100ms ease;
+}
+
+button.finder-log-filter-btn:hover:not(:checked),
+.finder-log-filter-btn:hover:not(:checked) {
+  background-color: @finder_hover;
+  color: @finder_ink;
+}
+
+button.finder-log-filter-btn:checked,
+.finder-log-filter-btn:checked {
+  background-color: alpha(@finder_accent, 0.16);
+  border-color: alpha(@finder_accent, 0.55);
+  color: @finder_accent;
+  font-weight: 600;
+}
+
+.finder-log-list {
+  background-color: @finder_content_bg;
+  padding: 2px 0;
+}
+
+.finder-log-row,
+list.finder-log-list > row {
+  padding: 3px 8px;
+  margin: 0;
+  background: transparent;
+  border-bottom: 1px solid alpha(@finder_separator, 0.45);
+  font-family: monospace;
+  font-size: 11px;
+}
+
+.finder-log-row:hover,
+list.finder-log-list > row:hover {
+  background-color: @finder_hover;
+}
+
+.finder-log-ts {
+  color: @finder_muted;
+  font-size: 10.5px;
+  font-feature-settings: "tnum";
+}
+
+.finder-log-badge-gui,
+.finder-log-badge-cli,
+.finder-log-badge-fs {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 0 5px;
+  border-radius: 4px;
+  letter-spacing: 0.2px;
+}
+
+.finder-log-badge-gui {
+  background-color: alpha(@finder_accent, 0.16);
+  color: @finder_accent;
+}
+
+.finder-log-badge-cli {
+  background-color: rgba(48, 209, 88, 0.18);
+  color: #30d158;
+}
+
+.finder-log-badge-fs {
+  background-color: rgba(255, 159, 10, 0.18);
+  color: #d97706;
+}
+
+.finder-log-cmd {
+  color: @finder_accent;
+  font-weight: 700;
+}
+
+.finder-log-args {
+  color: @finder_ink;
+}
+
+.finder-log-status-ok {
+  color: #1f9d4c;
+  font-weight: 600;
+  font-size: 10.5px;
+}
+
+.finder-log-status-err {
+  color: #e03e36;
+  font-weight: 600;
+  font-size: 10.5px;
+}
+
+.finder-log-status-run {
+  color: #c27803;
+  font-weight: 600;
+  font-size: 10.5px;
+}
+
+button.finder-log-row-btn {
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: @finder_muted;
+}
+
+button.finder-log-row-btn:hover {
+  background-color: @finder_capsule_hover;
+  color: @finder_ink;
+}
+
+.finder-log-empty-box {
+  padding: 20px;
+  background-color: @finder_content_bg;
+}
+
+.finder-log-empty-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: @finder_ink;
+}
+
+.finder-log-empty-sub {
+  font-size: 11px;
+  color: @finder_muted;
+}
+
+textview.finder-terminal-log-view,
+textview.finder-terminal-log-view text {
+  background-color: @finder_content_bg;
+  color: @finder_ink;
+  font-size: 11.5px;
+}
+
+.finder-terminal-exited-bar {
+  padding: 12px;
+}

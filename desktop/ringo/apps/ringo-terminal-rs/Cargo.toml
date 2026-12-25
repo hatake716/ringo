@@ -4,6 +4,7 @@ members = [
     "crates/ringo-vt",
     "crates/ringo-pty",
     "crates/ringo-term-config",
+    "crates/ringo-term-widget",
     "crates/ringo-terminal-app",
 ]
 

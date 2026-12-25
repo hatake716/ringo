@@ -9,6 +9,9 @@ mod fan_dialogs;
 mod fan_hw;
 mod fan_ui;
 mod fan_widgets;
+mod htop_core;
+mod htop_view;
+mod htop_widgets;
 mod metrics;
 mod net_core;
 mod net_panel;
@@ -346,13 +349,12 @@ fn main() -> ExitCode {
             main.set_content(Some(&pages));
             split.set_content(Some(&main));
 
-            let activity = ActivityPage::new();
+            let activity = ActivityPage::new(win.clone(), overlay.clone());
             let quotas = QuotasPage::new();
             pages.add_named(&activity.widget, Some("activity"));
             pages.add_named(&quotas.widget, Some("quotas"));
 
-            let activity_pill = make_label("● 毎秒更新", "sm-toolbar-pill", false, false, false);
-            header_actions.add_named(&activity_pill, Some("activity"));
+            header_actions.add_named(&activity.toolbar, Some("activity"));
 
             let quotas_refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
             quotas_refresh.add_css_class("flat");
@@ -530,10 +532,10 @@ fn main() -> ExitCode {
                 let p_c = pages.clone();
                 let act_c = activity.clone();
                 let q_c = quotas.clone();
-                let tid = glib::timeout_add_seconds_local(1, move || {
+                let tid = glib::timeout_add_local(Duration::from_millis(250), move || {
                     if w_c.is_visible() {
                         match p_c.visible_child_name().as_deref() {
-                            Some("activity") => act_c.refresh(),
+                            Some("activity") => act_c.tick(),
                             Some("quotas") => q_c.refresh(false),
                             _ => {}
                         }

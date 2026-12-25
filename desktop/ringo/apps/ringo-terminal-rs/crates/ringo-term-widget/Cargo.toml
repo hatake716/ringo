@@ -1,0 +1,18 @@
+[package]
+name = "ringo-term-widget"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gdk.workspace = true
+gio.workspace = true
+glib.workspace = true
+graphene.workspace = true
+gsk.workspace = true
+gtk.workspace = true
+libc.workspace = true
+pango.workspace = true
+ringo-pty = { path = "../ringo-pty" }
+ringo-term-config = { path = "../ringo-term-config" }
+ringo-vt = { path = "../ringo-vt" }

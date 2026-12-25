@@ -21,10 +21,17 @@ gdk.workspace = true
 gdk-pixbuf.workspace = true
 gio.workspace = true
 glib.workspace = true
+graphene.workspace = true
+gsk.workspace = true
 gtk.workspace = true
 libc.workspace = true
 pango.workspace = true
 percent-encoding.workspace = true
+ringo-common = { path = "../../../../shell/ringo-common" }
+ringo-pty = { path = "../../../ringo-terminal-rs/crates/ringo-pty" }
+ringo-term-config = { path = "../../../ringo-terminal-rs/crates/ringo-term-config" }
+ringo-term-widget = { path = "../../../ringo-terminal-rs/crates/ringo-term-widget" }
+ringo-vt = { path = "../../../ringo-terminal-rs/crates/ringo-vt" }
 serde.workspace = true
 serde_json.workspace = true
 

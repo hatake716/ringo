@@ -21,4 +21,5 @@ pango.workspace = true
 ringo-common.workspace = true
 ringo-pty = { path = "../ringo-pty" }
 ringo-term-config = { path = "../ringo-term-config" }
+ringo-term-widget = { path = "../ringo-term-widget" }
 ringo-vt = { path = "../ringo-vt" }

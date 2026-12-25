@@ -1108,6 +1108,7 @@ impl MemoryStore {
             ("antigravity", "AGENTS.md") => h.join(".gemini/config/AGENTS.md"),
             ("antigravity", "mcp_config.json") => h.join(".gemini/config/mcp_config.json"),
             ("antigravity", "hooks.json") => h.join(".gemini/config/hooks.json"),
+            ("config", "config.json") => self.paths.config(),
             _ => return None,
         })
     }
@@ -1340,6 +1341,35 @@ impl MemoryStore {
         for name in ["recall.log", "recall.log.1"] {
             let _ = fs::remove_file(self.paths.state().join(name));
         }
+    }
+
+    pub fn get_export_counts(&self) -> crate::transfer::ExportCounts {
+        crate::transfer::count_exportable(&self.paths)
+    }
+
+    pub fn export_memory_bundle(
+        &self,
+        dest: &Path,
+        opts: &crate::transfer::ExportOptions,
+    ) -> Result<crate::transfer::ExportReport, AppError> {
+        crate::transfer::export_to_file(&self.paths, dest, opts)
+    }
+
+    pub fn inspect_import_bundle(
+        &self,
+        src: &Path,
+    ) -> Result<(crate::transfer::ExportBundle, crate::transfer::ImportPreview), AppError> {
+        let bundle = crate::transfer::read_bundle_file(src)?;
+        let preview = crate::transfer::preview_import(&self.paths, &bundle)?;
+        Ok((bundle, preview))
+    }
+
+    pub fn import_memory_bundle(
+        &self,
+        bundle: &crate::transfer::ExportBundle,
+        opts: &crate::transfer::ImportOptions,
+    ) -> Result<crate::transfer::ImportReport, AppError> {
+        crate::transfer::import_bundle(&self.paths, bundle, opts)
     }
 
     fn allowed_md_roots(&self) -> Vec<PathBuf> {
@@ -2311,5 +2341,71 @@ mod tests {
         let agy_full = store.get_full_session_transcript("antigravity:conv-123");
         assert!(agy_full.contains("記憶アプリのテスト"));
         assert!(agy_full.contains("テストを実行しました。"));
+    }
+
+    #[test]
+    fn export_import_store_methods_and_config_backup_restore() {
+        let (_t1, src) = make_store();
+        let (_t2, dst) = make_store();
+        let (tmp_out, _) = make_store();
+
+        src.save_shared_note(
+            "gui-note",
+            "GUI エクスポート確認",
+            "エクスポートとインポートの検証本文。",
+            "project",
+            "/etc/nixos",
+            "user",
+            &[],
+            None,
+        )
+        .unwrap();
+        src.save_config(&["opencode".into()], &["/tmp/excluded".into()])
+            .unwrap();
+
+        let counts = src.get_export_counts();
+        assert_eq!(counts.notes, 1);
+        assert!(counts.config_exists);
+
+        let bundle_path = tmp_out.path().join("gui-export.json");
+        let exp = src
+            .export_memory_bundle(&bundle_path, &crate::transfer::ExportOptions::default())
+            .unwrap();
+        assert_eq!(exp.notes, 1);
+        assert!(exp.config_included);
+
+        // dst に既存 config.json を作成し、上書きインポート後に backups から復元できることを確認
+        dst.save_config(&[], &["/tmp/local-only".into()]).unwrap();
+        let (bundle, preview) = dst.inspect_import_bundle(&bundle_path).unwrap();
+        assert_eq!(preview.total_notes, 1);
+        assert_eq!(preview.notes_new, 1);
+        assert!(preview.has_config);
+        assert!(preview.local_config_exists);
+
+        let rep = dst
+            .import_memory_bundle(
+                &bundle,
+                &crate::transfer::ImportOptions {
+                    conflict: crate::transfer::ConflictPolicy::Overwrite,
+                    ..crate::transfer::ImportOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(rep.notes.added, 1);
+        assert_eq!(rep.config, crate::transfer::ConfigImportStatus::Imported);
+        assert_eq!(dst.get_config().exclude_sources, vec!["opencode"]);
+
+        let backups = dst.list_backups();
+        let cfg_bkp = backups
+            .iter()
+            .find(|b| b.agent == "config" && b.original_name == "config.json")
+            .expect("config backup should be listed");
+        assert!(!cfg_bkp.live_path.is_empty());
+        assert!(cfg_bkp.live_exists);
+
+        dst.restore_backup(Path::new(&cfg_bkp.path)).unwrap();
+        let restored = dst.get_config();
+        assert!(restored.exclude_sources.is_empty());
+        assert_eq!(restored.exclude_projects, vec!["/tmp/local-only"]);
     }
 }

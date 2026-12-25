@@ -44,7 +44,7 @@ agent-memory doctor
 
 ## 人が使うとき
 
-アプリ一覧の **「AI 共有記憶」**（または端末から `agent-memory-manager` / `agent-memory-gui`）を起動すると、共有ノート（`notes/`・`history/`・`trash/`・`backups/`・`config.json`）、検索索引（`index.sqlite`）、自動想起ログ（`recall.log`）、および Claude Code・Codex・OpenCode・Antigravity の各記憶を GUI で直接閲覧・編集・復元できます（本体は [agent-memory-manager](../desktop/ringo/apps/gtk-apps-rs/crates/agent-memory-manager/)、パッケージは [`pkgs/agent-memory-manager-rs.nix`](../pkgs/agent-memory-manager-rs.nix)）。
+アプリ一覧の **「AI 共有記憶」**（または端末から `agent-memory-manager` / `agent-memory-gui`）を起動すると、共有ノート（`notes/`・`history/`・`trash/`・`backups/`・`config.json`）、検索索引（`index.sqlite`）、自動想起ログ（`recall.log`）、および Claude Code・Codex・OpenCode・Antigravity の各記憶を GUI で直接閲覧・編集・復元できます（本体は [agent-memory-manager](../desktop/ringo/apps/gtk-apps-rs/crates/agent-memory-manager/)、パッケージは [`pkgs/agent-memory-manager-rs.nix`](../pkgs/agent-memory-manager-rs.nix)）。ツールバーまたは「除外設定・バックアップ」画面から共有記憶の JSON エクスポート／インポート（`Ctrl+Shift+E` / `Ctrl+Shift+I`）も行えます。
 
 CLI から使う場合:
 
@@ -53,6 +53,15 @@ agent-memory search ポンプ 下限      # 4 ツールの記憶を横断検索
 agent-memory show claude:-etc-nixos/fan-pump-stalls-below-35pct
 agent-memory list --source shared    # 最近の共有ノート
 agent-memory stats                   # ツールごとの件数
+
+# エクスポート / インポート (共有記憶 JSON バンドル, 権限 0600)
+agent-memory export backup.json                         # 全共有記憶 (notes/history/trash/config) を保存
+agent-memory export --notes-only --project /etc/nixos backup.json  # 絞り込み保存
+agent-memory export - > backup.json                     # 標準出力へ書き出し
+agent-memory import --dry-run backup.json               # 事前確認 (書き込みなし)
+agent-memory import backup.json                         # 重複はスキップして取り込み
+agent-memory import --on-conflict overwrite backup.json # 既存を上書き (旧版は history/ へ退避)
+agent-memory import --on-conflict rename backup.json    # 既存と競合したら -imported を付与して追加
 ```
 
 ## データの置き場所

@@ -18,7 +18,7 @@ let
     exec = "system-manager";
     icon = appId;
     categories = [ "System" "Monitor" ];
-    keywords = [ "Hardware" "Fan" "Network" "Security" "GPU" "LLM" "ファンコントロール" "通信セキュリティ" ];
+    keywords = [ "Hardware" "Fan" "Network" "Security" "GPU" "LLM" "htop" "Process" "プロセス" "ファンコントロール" "通信セキュリティ" ];
     terminal = false;
     startupNotify = true;
     startupWMClass = appId;
@@ -116,7 +116,7 @@ pkgs.stdenvNoCC.mkDerivation {
       --set-default SYSTEM_MANAGER_AMDGPU_IDS "${pkgs.libdrm}/share/libdrm/amdgpu.ids" \
       --set-default SYSTEM_MANAGER_PCI_IDS "${pkgs.hwdata}/share/hwdata/pci.ids" \
       --set RINGO_DESKTOP_SCHEMA_DIR ${glassSchemaDir} \
-      --prefix PATH : ${lib.makeBinPath [ pkgs.coreutils pkgs.iproute2 pkgs.systemd ]} \
+      --prefix PATH : ${lib.makeBinPath [ pkgs.coreutils pkgs.iproute2 pkgs.systemd pkgs.util-linux ]} \
       "''${gappsWrapperArgs[@]}"
   '';
 

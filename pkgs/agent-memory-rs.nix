@@ -39,6 +39,24 @@ pkgs.stdenvNoCC.mkDerivation {
       --body "Verification note for agent-memory Rust CLI"
     "$out/bin/agent-memory" search "Verification" | grep -q "shared:nix-build-smoke"
     "$out/bin/agent-memory" show shared:nix-build-smoke | grep -q "Verification note"
+    "$out/bin/agent-memory" export "$TMPDIR/export.json"
+    test -f "$TMPDIR/export.json"
+    grep -q '"agent-memory-export"' "$TMPDIR/export.json"
+    AGENT_MEMORY_HOME="$TMPDIR/import-data" AGENT_MEMORY_CACHE="$TMPDIR/import-cache" \
+      "$out/bin/agent-memory" import --dry-run "$TMPDIR/export.json"
+    test ! -d "$TMPDIR/import-data/notes"
+    AGENT_MEMORY_HOME="$TMPDIR/import-data" AGENT_MEMORY_CACHE="$TMPDIR/import-cache" \
+      "$out/bin/agent-memory" import "$TMPDIR/export.json"
+    AGENT_MEMORY_HOME="$TMPDIR/import-data" AGENT_MEMORY_CACHE="$TMPDIR/import-cache" \
+      "$out/bin/agent-memory" search "Verification" | grep -q "shared:nix-build-smoke"
+    # 再インポートの冪等性と --on-conflict rename を確認
+    AGENT_MEMORY_HOME="$TMPDIR/import-data" AGENT_MEMORY_CACHE="$TMPDIR/import-cache" \
+      "$out/bin/agent-memory" import "$TMPDIR/export.json" | grep -q "同一 1"
+    AGENT_MEMORY_HOME="$TMPDIR/import-data" AGENT_MEMORY_CACHE="$TMPDIR/import-cache" \
+      "$out/bin/agent-memory" save --name nix-build-smoke --description "Modified" --body "Different body"
+    AGENT_MEMORY_HOME="$TMPDIR/import-data" AGENT_MEMORY_CACHE="$TMPDIR/import-cache" \
+      "$out/bin/agent-memory" import --on-conflict rename "$TMPDIR/export.json" | grep -q "別名 1"
+    test -f "$TMPDIR/import-data/notes/nix-build-smoke-imported.md"
     "$out/bin/agent-memory" forget nix-build-smoke --reason "smoke cleanup" --agent build-check
     printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
       | "$out/bin/agent-memory" mcp --agent build-check | grep -q memory_search

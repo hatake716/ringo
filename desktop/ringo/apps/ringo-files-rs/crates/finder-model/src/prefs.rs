@@ -27,6 +27,11 @@ pub struct FinderPrefs {
     pub confirm_empty_trash: bool,
     pub confirm_delete_permanently: bool,
     pub search_contents_default: bool,
+    pub show_terminal: bool,
+    pub terminal_height: i32,
+    pub terminal_sync_cwd: bool,
+    pub terminal_mode: String,
+    pub terminal_split_percent: i32,
 }
 
 impl Default for FinderPrefs {
@@ -49,6 +54,11 @@ impl Default for FinderPrefs {
             confirm_empty_trash: true,
             confirm_delete_permanently: true,
             search_contents_default: false,
+            show_terminal: false,
+            terminal_height: 240,
+            terminal_sync_cwd: true,
+            terminal_mode: "shell".to_string(),
+            terminal_split_percent: 56,
         }
     }
 }
@@ -114,6 +124,11 @@ mod tests {
         prefs.show_hidden = true;
         prefs.icon_size = 96;
         prefs.default_folder = Some(PathBuf::from("/tmp/work"));
+        prefs.show_terminal = true;
+        prefs.terminal_height = 310;
+        prefs.terminal_sync_cwd = false;
+        prefs.terminal_mode = "split".to_string();
+        prefs.terminal_split_percent = 62;
         prefs.save_to(&path).unwrap();
 
         let loaded = FinderPrefs::load_from(&path);
@@ -127,6 +142,11 @@ mod tests {
         assert!(loaded_partial.show_preview_pane);
         assert_eq!(loaded_partial.icon_size, 64);
         assert!(loaded_partial.folders_first);
+        assert!(!loaded_partial.show_terminal);
+        assert_eq!(loaded_partial.terminal_height, 240);
+        assert!(loaded_partial.terminal_sync_cwd);
+        assert_eq!(loaded_partial.terminal_mode, "shell");
+        assert_eq!(loaded_partial.terminal_split_percent, 56);
 
         // Missing or corrupt file gracefully yields Default.
         assert_eq!(

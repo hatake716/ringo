@@ -21,6 +21,7 @@ agent-memory-manager --self-check  # 画面を開かずに CSS・アイコン・
 - `/home/takeshi/.local/share/agent-memory/trash/`: 取り消したノートの理由・日時・本文確認・元の共有ノートへの復元・完全削除
 - `/home/takeshi/.local/share/agent-memory/backups/`: `install` が書き換えた各ツール設定や Markdown 直接編集前の写しの閲覧・Diff 比較・復元
 - `/home/takeshi/.local/share/agent-memory/config.json`: 除外ソース (`exclude_sources`) と除外プロジェクト (`exclude_projects`) の編集・リセット
+- 共有記憶のエクスポート / インポート: ツールバー（`Ctrl+Shift+E` / `Ctrl+Shift+I`）または「除外設定・バックアップ」画面から、`notes/`・`history/`・`trash/`・`config.json` を `agent-memory-export` v1 JSON（権限 `0600`）として書き出し、事前プレビュー・重複処理（スキップ／上書き／別名追加）・秘密情報・SHA-1 整合性チェック付きで取り込み可能
 - `/home/takeshi/.cache/agent-memory/index.sqlite`: 統計の確認・差分更新・強制再構築・削除再生成、および 4 ツールの接続診断 (`doctor` / `install`)
 - `/home/takeshi/.cache/agent-memory/state/recall.log`: 自動想起ログの閲覧・注入された記憶 ID へのジャンプ・ログのクリア
 

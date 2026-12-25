@@ -8,5 +8,6 @@ pub mod menus;
 pub mod portal;
 pub mod quicklook;
 pub mod sidebar;
+pub mod terminal_pane;
 pub mod views;
 pub mod window;
