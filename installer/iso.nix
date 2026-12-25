@@ -16,6 +16,8 @@
   pkgs,
   modulesPath,
   nixpkgs,
+  nixpkgs-kernel,
+  crane,
   home-manager,
   nix-flatpak,
   ringo8gbSystem,
@@ -462,6 +464,8 @@ let
 
     # 2. ロック済み Flake 入力 (オフライン評価に必須)
     nixpkgs.outPath
+    nixpkgs-kernel.outPath
+    crane.outPath
     home-manager.outPath
     nix-flatpak.outPath
 
@@ -554,7 +558,10 @@ in
 
   # インストール先と同一の Ringo 専用カーネル (linux-ringo) を共有して squashfs の重複を無くす。
   # ZFS モジュールを無効化しないと最新カーネルで評価が失敗するため外す。
-  boot.kernelPackages = lib.mkForce (pkgs.linuxPackagesFor pkgs.localPackages.linux-ringo);
+  boot.kernelPackages = lib.mkForce (
+    pkgs.localPackages.linux-ringo.passthru.linuxPackages
+      or (pkgs.linuxPackagesFor pkgs.localPackages.linux-ringo)
+  );
   # linux-ringo は CONFIG_FIREWIRE=n / CONFIG_ATA_SFF=n でレガシー FireWire / PATA /
   # SFF-SATA を排除しているため initrd からも除外する (ahci / nvme は維持)。
   boot.initrd.availableKernelModules = lib.genAttrs [
@@ -678,6 +685,8 @@ in
   environment.etc."ringo-installer/flake-src".source = sanitizedFlakeSrc;
   environment.etc."ringo-installer/flake-inputs.env".text = ''
     NIXPKGS_PATH=${nixpkgs.outPath}
+    NIXPKGS_KERNEL_PATH=${nixpkgs-kernel.outPath}
+    CRANE_PATH=${crane.outPath}
     HOME_MANAGER_PATH=${home-manager.outPath}
     NIX_FLATPAK_PATH=${nix-flatpak.outPath}
   '';

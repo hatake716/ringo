@@ -1,43 +1,34 @@
 # Native Rust CLI and MCP host agent binaries for Strata (`apps/strata-rs`).
 {
   lib,
-  rustPlatform,
+  fastCrane,
   ...
 }:
 
-rustPlatform.buildRustPackage {
+let
+  srcDir = ../apps/strata-rs;
+  pkgFlags = "--locked -p strata-cli -p strata-agent -p mcp-nixos";
+in
+fastCrane.mkFastPackage {
   pname = "strata-rs";
   version = "0.2.37";
 
-  src = lib.cleanSourceWith {
-    src = ../apps/strata-rs;
+  depsSrc = lib.cleanSourceWith {
+    src = srcDir;
+    name = "source";
     filter = path: type:
-      let
-        base = builtins.baseNameOf path;
-      in
-      base != "target" && lib.cleanSourceFilter path type;
+      builtins.baseNameOf path != "target" && lib.cleanSourceFilter path type;
+  };
+  src = lib.fileset.toSource {
+    root = srcDir;
+    fileset = lib.fileset.difference srcDir (lib.fileset.maybeMissing (srcDir + "/target"));
   };
 
-  cargoLock = {
-    lockFile = ../apps/strata-rs/Cargo.lock;
-  };
+  cargoLock = ../apps/strata-rs/Cargo.lock;
 
-  cargoBuildFlags = [
-    "-p"
-    "strata-cli"
-    "-p"
-    "strata-agent"
-  ];
-  cargoTestFlags = [
-    "-p"
-    "strata-cli"
-    "-p"
-    "strata-agent"
-  ];
+  cargoExtraArgs = pkgFlags;
+  cargoTestExtraArgs = pkgFlags;
 
-  env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
-
-  doCheck = true;
   doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck
@@ -52,7 +43,8 @@ rustPlatform.buildRustPackage {
       opencode-askpass \
       strata-agent-mcp \
       strata-agent-workspace \
-      strata-agent-askpass
+      strata-agent-askpass \
+      mcp-nixos
     do
       test -x "$out/bin/$bin"
       if ldd "$out/bin/$bin" | grep -qE 'libgtk-4|libpython'; then

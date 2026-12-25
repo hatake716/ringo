@@ -4,29 +4,30 @@
 # がこの出力のバイナリをラップして配布する。
 {
   lib,
-  rustPlatform,
+  fastCrane,
   ...
 }:
 
-rustPlatform.buildRustPackage {
+let
+  srcDir = ../desktop/ringo/apps/web-launchers-rs;
+in
+fastCrane.mkFastPackage {
   pname = "web-launchers-rs";
   version = "0.1.0";
-  src = lib.cleanSourceWith {
-    src = ../desktop/ringo/apps/web-launchers-rs;
+  depsSrc = lib.cleanSourceWith {
+    src = srcDir;
+    name = "source";
     filter = path: type:
-      let
-        base = builtins.baseNameOf path;
-      in
-      base != "target" && lib.cleanSourceFilter path type;
+      builtins.baseNameOf path != "target" && lib.cleanSourceFilter path type;
+  };
+  src = lib.fileset.toSource {
+    root = srcDir;
+    fileset = lib.fileset.difference srcDir (lib.fileset.maybeMissing (srcDir + "/target"));
   };
 
-  cargoLock = {
-    lockFile = ../desktop/ringo/apps/web-launchers-rs/Cargo.lock;
-  };
-
-  env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
-
-  doCheck = true;
+  cargoLock = ../desktop/ringo/apps/web-launchers-rs/Cargo.lock;
+  cargoExtraArgs = "--locked --workspace";
+  cargoTestExtraArgs = "--locked --workspace";
 
   doInstallCheck = true;
   installCheckPhase = ''

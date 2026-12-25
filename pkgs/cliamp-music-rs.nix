@@ -6,9 +6,8 @@
 {
   lib,
   stdenvNoCC,
-  rustPlatform,
+  gtkWorkspaces,
   runCommand,
-  pkg-config,
   makeWrapper,
   wrapGAppsHook4,
   desktop-file-utils,
@@ -41,40 +40,18 @@ let
     grep -q svg "$out" && grep -q webp "$out"
   '';
 
-  unwrapped = rustPlatform.buildRustPackage {
+  unwrapped = gtkWorkspaces.mkDesktopGtkPackage {
     pname = "cliamp-music-rs-unwrapped";
     version = "0.1.0";
-    src = lib.cleanSourceWith {
-      src = ../desktop/ringo/apps/music-rs;
-      filter = path: type:
-        let
-          base = builtins.baseNameOf path;
-        in
-        base != "target" && lib.cleanSourceFilter path type;
-    };
 
-    cargoLock = {
-      lockFile = ../desktop/ringo/apps/music-rs/Cargo.lock;
-    };
-
-    nativeBuildInputs = [
-      pkg-config
+    overlaySubdirs = [
+      "apps/music-rs"
+    ];
+    fileset = [
+      ../desktop/ringo/apps/music-rs
     ];
 
-    buildInputs = [
-      adwaita-icon-theme
-      gdk-pixbuf
-      glib
-      gtk4
-      hicolor-icon-theme
-      libadwaita
-      librsvg
-    ];
-
-    env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
-
-    doCheck = true;
-    doInstallCheck = false;
+    cargoExtraArgs = "-p cliamp-music-rs";
   };
 in
 stdenvNoCC.mkDerivation {

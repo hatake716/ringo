@@ -1,6 +1,6 @@
 {
   lib,
-  rustPlatform,
+  fastCrane,
   callPackage,
   coreutils,
   libvirt,
@@ -11,15 +11,21 @@
 
 let
   renderer = callPackage ../vms/googlebook-os/graphics/virglrenderer { };
+  srcDir = ../apps/googlebook-vm-rs;
 in
-rustPlatform.buildRustPackage {
+fastCrane.mkFastPackage {
   pname = "googlebook-vm-rs";
   version = "0.1.0";
-  src = lib.cleanSourceWith {
-    src = ../apps/googlebook-vm-rs;
+  depsSrc = lib.cleanSourceWith {
+    src = srcDir;
+    name = "source";
     filter = path: type: builtins.baseNameOf path != "target" && lib.cleanSourceFilter path type;
   };
-  cargoLock.lockFile = ../apps/googlebook-vm-rs/Cargo.lock;
+  src = lib.fileset.toSource {
+    root = srcDir;
+    fileset = lib.fileset.difference srcDir (lib.fileset.maybeMissing (srcDir + "/target"));
+  };
+  cargoLock = ../apps/googlebook-vm-rs/Cargo.lock;
 
   env = {
     GOOGLEBOOK_ENV = "${lib.getBin coreutils}/bin/env";

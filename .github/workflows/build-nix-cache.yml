@@ -31,10 +31,84 @@ permissions:
   contents: write
 
 jobs:
-  build-and-publish:
+  plan:
     if: ${{ github.repository == 'hatake716/ringo' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has_missing: ${{ steps.plan.outputs.has_missing }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+        with:
+          extra-conf: |
+            extra-substituters = https://github.com/hatake716/ringo/releases/download/nix-cache
+            extra-trusted-public-keys = ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo=
+            fallback = true
+            download-buffer-size = 134217728
+
+      - name: Plan uncached build matrix
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          args=(
+            --flake .
+            --repo "$GITHUB_REPOSITORY"
+            --tag nix-cache
+            --plan-matrix
+          )
+          if [ "${{ inputs.force }}" = "true" ]; then
+            args+=(--force)
+          fi
+          matrix_json="$(python3 .github/scripts/publish-nix-cache.py "${args[@]}")"
+          echo "matrix=${matrix_json}" >> "$GITHUB_OUTPUT"
+          if echo "$matrix_json" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["include"] else 1)'; then
+            echo "has_missing=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_missing=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  checks:
+    if: ${{ github.repository == 'hatake716/ringo' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+        with:
+          extra-conf: |
+            extra-substituters = https://github.com/hatake716/ringo/releases/download/nix-cache
+            extra-trusted-public-keys = ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo=
+            fallback = true
+            download-buffer-size = 134217728
+
+      - name: Run Ringo flake checks
+        run: |
+          nix build --no-link --no-update-lock-file --max-jobs 2 --cores 2 \
+            .#checks.x86_64-linux.ringo-bore-rs \
+            .#checks.x86_64-linux.ringo-contracts \
+            .#checks.x86_64-linux.package-maintenance
+
+  build:
+    if: ${{ github.repository == 'hatake716/ringo' && needs.plan.outputs.has_missing == 'true' }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -64,15 +138,18 @@ jobs:
           install -m 600 /dev/null "$RUNNER_TEMP/nix-cache-secret.key"
           printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/nix-cache-secret.key"
 
-      - name: Build and publish missing packages to GitHub Releases
+      - name: Build and stage shard (${{ matrix.shard }})
         env:
           GH_TOKEN: ${{ github.token }}
+          RINGO_NIX_CACHE_TARGET_STORE: ${{ secrets.RINGO_NIX_CACHE_TARGET_STORE }}
         run: |
           args=(
             --flake .
             --repo "$GITHUB_REPOSITORY"
             --tag nix-cache
             --key-file "$RUNNER_TEMP/nix-cache-secret.key"
+            --packages "${{ matrix.packages }}"
+            --stage-dir "$RUNNER_TEMP/staged-${{ matrix.shard }}"
             --max-jobs 2
             --cores 2
           )
@@ -80,6 +157,65 @@ jobs:
             args+=(--force)
           fi
           python3 .github/scripts/publish-nix-cache.py "${args[@]}"
+
+      - name: Clean up signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/nix-cache-secret.key"
+
+      - name: Upload staged cache shard
+        uses: actions/upload-artifact@v4
+        with:
+          name: nix-cache-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/staged-${{ matrix.shard }}
+          retention-days: 1
+
+  publish:
+    if: ${{ always() && github.repository == 'hatake716/ringo' && needs.plan.outputs.has_missing == 'true' }}
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+        with:
+          extra-conf: |
+            download-buffer-size = 134217728
+
+      - name: Download staged shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: nix-cache-shard-*
+          path: staged-shards
+
+      - name: Configure cache signing key
+        env:
+          SIGNING_KEY: ${{ secrets.RINGO_NIX_CACHE_SECRET_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "ERROR: RINGO_NIX_CACHE_SECRET_KEY secret is not configured." >&2
+            exit 1
+          fi
+          install -m 600 /dev/null "$RUNNER_TEMP/nix-cache-secret.key"
+          printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/nix-cache-secret.key"
+
+      - name: Merge and publish binary cache to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          shards=(staged-shards/nix-cache-shard-*)
+          if [ "${#shards[@]}" -eq 0 ]; then
+            echo "No built cache shards available to publish." >&2
+            exit 1
+          fi
+          python3 .github/scripts/publish-nix-cache.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag nix-cache \
+            --key-file "$RUNNER_TEMP/nix-cache-secret.key" \
+            --upload-staged "${shards[@]}"
 
       - name: Clean up signing key
         if: always()

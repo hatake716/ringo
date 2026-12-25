@@ -6,8 +6,7 @@
 {
   lib,
   stdenvNoCC,
-  rustPlatform,
-  pkg-config,
+  gtkWorkspaces,
   makeWrapper,
   wrapGAppsHook4,
   desktop-file-utils,
@@ -41,65 +40,29 @@ let
   appId = "org.ringo.FilesRs";
   assetsDir = ../desktop/ringo/apps/ringo-files-rs/assets;
 
-  unwrapped = rustPlatform.buildRustPackage {
+  unwrapped = gtkWorkspaces.mkDesktopGtkPackage {
     pname = "files-rs-unwrapped";
     version = "0.2.0";
 
-    src = lib.fileset.toSource {
-      root = ../desktop/ringo;
-      fileset = lib.fileset.difference
-        (lib.fileset.unions [
-          ../desktop/ringo/apps/ringo-files-rs
-          ../desktop/ringo/apps/ringo-terminal-rs
-          ../desktop/ringo/shell/ringo-common
-        ])
-        (lib.fileset.unions [
-          (lib.fileset.maybeMissing ../desktop/ringo/apps/ringo-files-rs/target)
-          (lib.fileset.maybeMissing ../desktop/ringo/apps/ringo-terminal-rs/target)
-          (lib.fileset.maybeMissing ../desktop/ringo/shell/ringo-common/target)
-        ]);
-    };
-    sourceRoot = "source/apps/ringo-files-rs";
-
-    cargoLock = {
-      lockFile = ../desktop/ringo/apps/ringo-files-rs/Cargo.lock;
-    };
-
-    nativeBuildInputs = [
-      pkg-config
+    overlaySubdirs = [
+      "apps/ringo-files-rs"
+      "apps/ringo-terminal-rs/crates/ringo-vt"
+      "apps/ringo-terminal-rs/crates/ringo-pty"
+      "apps/ringo-terminal-rs/crates/ringo-term-config"
+      "apps/ringo-terminal-rs/crates/ringo-term-widget"
+      "shell/ringo-common"
+    ];
+    fileset = [
+      ../desktop/ringo/apps/ringo-files-rs
+      ../desktop/ringo/apps/ringo-terminal-rs/crates/ringo-vt
+      ../desktop/ringo/apps/ringo-terminal-rs/crates/ringo-pty
+      ../desktop/ringo/apps/ringo-terminal-rs/crates/ringo-term-config
+      ../desktop/ringo/apps/ringo-terminal-rs/crates/ringo-term-widget
+      ../desktop/ringo/shell/ringo-common
     ];
 
-    buildInputs = [
-      adwaita-icon-theme
-      hicolor-icon-theme
-      glib
-      gtk4
-      libadwaita
-      gdk-pixbuf
-      graphene
-      pango
-      cairo
-      librsvg
-      gst_all_1.gstreamer
-      gst_all_1.gst-plugins-base
-      gst_all_1.gst-plugins-good
-      gst_all_1.gst-plugins-bad
-      gst_all_1.gst-libav
-    ];
-
-    nativeCheckInputs = [
-      libarchive
-      ffmpeg
-      poppler-utils
-    ];
-
-    env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
-
-    cargoBuildFlags = [ "--workspace" ];
-    cargoTestFlags = [ "--workspace" ];
-
-    doCheck = true;
-    doInstallCheck = false;
+    cargoExtraArgs = "-p finder-app";
+    cargoTestExtraArgs = "-p finder-model -p finder-ops -p finder-volumes -p finder-preview -p finder-app";
   };
 in
 stdenvNoCC.mkDerivation {

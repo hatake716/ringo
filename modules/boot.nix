@@ -68,7 +68,9 @@ in
   systemd.targets.sysinit.wants = [ "proc-sys-fs-binfmt_misc.mount" ];
 
   # Ringo 専用 Linux 7.4 カーネル (Win11 x86-64-v3・ゲーム/応答性特化・純 Rust BORE-RS スケジューラ)。
-  boot.kernelPackages = pkgs.linuxPackagesFor pkgs.localPackages.linux-ringo;
+  boot.kernelPackages =
+    pkgs.localPackages.linux-ringo.passthru.linuxPackages
+      or (pkgs.linuxPackagesFor pkgs.localPackages.linux-ringo);
 
   # linux-ringo は CONFIG_FIREWIRE=n / CONFIG_ATA_SFF=n でレガシー FireWire / PATA /
   # SFF-SATA を排除しているため、initrd の必須モジュール候補からも除外する (ahci / nvme は維持)。

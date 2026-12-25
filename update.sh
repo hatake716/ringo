@@ -43,11 +43,26 @@ case "${1:-system}" in
     fi
     exec python3 public-sync/publish-nix-cache.py "$@"
     ;;
+  update-kernel)
+    shift
+    if [[ $# -ne 0 ]]; then
+      echo "update-kernel は引数を取りません。" >&2
+      exit 2
+    fi
+    echo "== カーネル専用 nixpkgs-kernel 入力を更新 =="
+    nix flake update nixpkgs-kernel
+    echo "== linux-ringo & v4l2loopback-ringo ビルド確認 =="
+    nix build --no-link --no-update-lock-file \
+      .#packages.x86_64-linux.linux-ringo^* \
+      .#packages.x86_64-linux.v4l2loopback-ringo
+    exit 0
+    ;;
   -h|--help|help)
     cat <<'EOF'
 使い方:
   ./update.sh                           Ringo 独自パッケージ同期・OS/HM・Flatpak 更新と全体ビルド
   ./update.sh system                    同上 (switch は別途実行)
+  ./update.sh update-kernel             カーネル用 nixpkgs-kernel を更新し linux-ringo をビルド確認
   ./update.sh packages sync-ringo       GitHub (hatake716/ringo) から Ringo 独自パッケージ群を同期
   ./update.sh packages list             独自パッケージと更新方法の一覧
   ./update.sh packages check            自動更新対象の候補を並列確認
@@ -172,6 +187,12 @@ else
   echo "ビルドに失敗した。flake.lock を元に戻すには:" >&2
   echo "  cp '$backup_lock' flake.lock" >&2
   exit 1
+fi
+
+if [[ "${AUTO_PUBLISH_CACHE:-0}" == "1" && -f public-sync/publish-nix-cache.py ]]; then
+  echo
+  echo "== AUTO_PUBLISH_CACHE=1: Ringo バイナリキャッシュを自動公開 =="
+  python3 public-sync/publish-nix-cache.py
 fi
 
 echo

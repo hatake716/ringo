@@ -7,9 +7,7 @@
 {
   lib,
   stdenvNoCC,
-  rustPlatform,
-  pkg-config,
-  binutils,
+  gtkWorkspaces,
   makeWrapper,
   wrapGAppsHook4,
   desktop-file-utils,
@@ -29,52 +27,25 @@ let
   macosDesktop = localPackages.ringo-schemas;
   glassSchemaDir = "${macosDesktop}/share/gnome-shell/extensions/desktop@ringo.local/schemas";
 
-  unwrapped = rustPlatform.buildRustPackage {
+  unwrapped = gtkWorkspaces.mkDesktopGtkPackage {
     pname = "nixos-airdrop-rs-unwrapped";
     version = "1.4.1";
-    src = lib.cleanSourceWith {
-      src = ../desktop/ringo/apps/airdrop-rs;
-      filter = path: type:
-        let
-          base = builtins.baseNameOf path;
-        in
-        base != "target" && lib.cleanSourceFilter path type;
-    };
 
-    cargoLock = {
-      lockFile = ../desktop/ringo/apps/airdrop-rs/Cargo.lock;
-    };
-
-    nativeBuildInputs = [
-      pkg-config
-      binutils
+    overlaySubdirs = [
+      "apps/airdrop-rs"
+      "apps/airdrop/style.css"
     ];
-
-    buildInputs = [
-      adwaita-icon-theme
-      glib
-      gtk4
-      hicolor-icon-theme
-      libadwaita
-      gdk-pixbuf
-      pango
-      librsvg
+    fileset = [
+      ../desktop/ringo/apps/airdrop-rs
+      ../desktop/ringo/apps/airdrop/style.css
     ];
 
     postPatch = ''
-      rm -f src/style.css
-      cp ${../desktop/ringo/apps/airdrop/style.css} src/style.css
+      rm -f airdrop-rs/src/style.css
+      cp ${../desktop/ringo/apps/airdrop/style.css} airdrop-rs/src/style.css
     '';
 
-    env = {
-      CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
-    };
-
-    cargoBuildFlags = [ "-p" "airdrop-rs" ];
-    cargoTestFlags = [ "-p" "airdrop-rs" ];
-
-    doCheck = true;
-    doInstallCheck = false;
+    cargoExtraArgs = "-p airdrop-rs";
   };
 in
 stdenvNoCC.mkDerivation {

@@ -100,6 +100,7 @@ let
       "thpMode" "zramMemoryPercent" "tmpUseZram" "minFreeKbytes"
       "watermarkScaleFactor" "swappiness" "vfsCachePressure" "unlimitedMemlock"
       "ananicyEnable" "nixMaxJobs" "nixCores" "autoOptimiseStore"
+      "nixKeepOutputs" "autoPrebuildEnable"
       "journalRuntimeMaxUse" "journalSystemMaxUse"
     ];
     amdDualGpu = [
@@ -304,9 +305,11 @@ in
         vfsCachePressure = intOpt 50 "vm.vfs_cache_pressure value.";
         unlimitedMemlock = boolOpt true "Set systemd DefaultLimitMEMLOCK=infinity.";
         ananicyEnable = boolOpt true "Enable ananicy-cpp with CachyOS rules.";
-        nixMaxJobs = strOpt "auto" "nix.settings.max-jobs value (auto or integer string).";
-        nixCores = intOpt 0 "nix.settings.cores value (0 = all).";
-        autoOptimiseStore = boolOpt true "Enable nix.settings.auto-optimise-store.";
+        nixMaxJobs = strOpt "4" "nix.settings.max-jobs value (auto or integer string).";
+        nixCores = intOpt 4 "nix.settings.cores value (0 = all).";
+        autoOptimiseStore = boolOpt false "Enable nix.settings.auto-optimise-store.";
+        nixKeepOutputs = boolOpt true "Keep intermediate build outputs (crane cargoArtifacts, kernel dev headers) across GC on high-memory machines.";
+        autoPrebuildEnable = boolOpt false "Enable weekly non-destructive pre-update & cache build timer (opt-in workstation automation).";
         journalRuntimeMaxUse = strOpt "256M" "journald RuntimeMaxUse.";
         journalSystemMaxUse = strOpt "5G" "journald SystemMaxUse.";
       };

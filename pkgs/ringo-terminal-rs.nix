@@ -3,8 +3,7 @@
 {
   lib,
   stdenvNoCC,
-  rustPlatform,
-  pkg-config,
+  gtkWorkspaces,
   makeWrapper,
   wrapGAppsHook4,
   desktop-file-utils,
@@ -39,52 +38,21 @@ let
     ];
   };
 
-  unwrapped = rustPlatform.buildRustPackage {
+  unwrapped = gtkWorkspaces.mkDesktopGtkPackage {
     pname = "ringo-terminal-rs-unwrapped";
     version = "0.1.0";
 
-    src = lib.fileset.toSource {
-      root = ../desktop/ringo;
-      fileset = lib.fileset.difference
-        (lib.fileset.unions [
-          ../desktop/ringo/apps/ringo-terminal-rs
-          ../desktop/ringo/shell/ringo-common
-        ])
-        (lib.fileset.unions [
-          (lib.fileset.maybeMissing ../desktop/ringo/apps/ringo-terminal-rs/target)
-          (lib.fileset.maybeMissing ../desktop/ringo/shell/ringo-common/target)
-        ]);
-    };
-    sourceRoot = "source/apps/ringo-terminal-rs";
-
-    cargoLock = {
-      lockFile = ../desktop/ringo/apps/ringo-terminal-rs/Cargo.lock;
-    };
-
-    nativeBuildInputs = [
-      pkg-config
+    overlaySubdirs = [
+      "apps/ringo-terminal-rs"
+      "shell/ringo-common"
+    ];
+    fileset = [
+      ../desktop/ringo/apps/ringo-terminal-rs
+      ../desktop/ringo/shell/ringo-common
     ];
 
-    buildInputs = [
-      adwaita-icon-theme
-      hicolor-icon-theme
-      glib
-      gtk4
-      libadwaita
-      gdk-pixbuf
-      pango
-      cairo
-      graphene
-      librsvg
-    ];
-
-    env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
-
-    cargoBuildFlags = [ "--workspace" ];
-    cargoTestFlags = [ "--workspace" ];
-
-    doCheck = true;
-    doInstallCheck = false;
+    cargoExtraArgs = "-p ringo-terminal-app";
+    cargoTestExtraArgs = "-p ringo-vt -p ringo-pty -p ringo-term-config -p ringo-term-widget -p ringo-terminal-app";
   };
 in
 stdenvNoCC.mkDerivation {

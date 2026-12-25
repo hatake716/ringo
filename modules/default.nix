@@ -20,5 +20,6 @@
     ./opencode.nix
     ./android-dev.nix
     ./maintenance.nix
+    ./auto-prebuild.nix
   ];
 }

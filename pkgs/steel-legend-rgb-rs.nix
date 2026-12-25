@@ -2,7 +2,7 @@
 {
   pkgs,
   lib,
-  rustPlatform,
+  gtkWorkspaces,
   ...
 }:
 
@@ -19,25 +19,26 @@ let
     startupNotify = true;
     startupWMClass = appId;
   };
+
+  unwrapped = gtkWorkspaces.mkAppsGtkPackage {
+    pname = "steel-legend-rgb-rs-unwrapped";
+    version = "0.1.0";
+    memberDir = "steel-legend-rgb";
+    memberPackage = "steel-legend-rgb";
+    fileset = [
+      ../apps/steel-legend-rgb/Cargo.toml
+      ../apps/steel-legend-rgb/src
+    ];
+  };
 in
-rustPlatform.buildRustPackage {
+pkgs.stdenvNoCC.mkDerivation {
   pname = "steel-legend-rgb-rs";
   version = "0.1.0";
-  src = lib.cleanSourceWith {
-    src = ../apps/steel-legend-rgb;
-    filter = path: type:
-      let
-        base = builtins.baseNameOf path;
-      in
-      base != "target" && lib.cleanSourceFilter path type;
-  };
-
-  cargoLock = {
-    lockFile = ../apps/steel-legend-rgb/Cargo.lock;
-  };
+  dontUnpack = true;
+  dontBuild = true;
+  dontWrapGApps = true;
 
   nativeBuildInputs = [
-    pkgs.pkg-config
     pkgs.wrapGAppsHook4
     pkgs.makeWrapper
     pkgs.desktop-file-utils
@@ -50,13 +51,9 @@ rustPlatform.buildRustPackage {
     pkgs.libadwaita
   ];
 
-  env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
-
-  dontWrapGApps = true;
-  doCheck = true;
-
-  postInstall = ''
-    mkdir -p "$out/lib/udev/rules.d"
+  installPhase = ''
+    runHook preInstall
+    mkdir -p "$out/bin" "$out/lib/udev/rules.d"
     install -Dm644 ${../apps/steel-legend-rgb/icon.svg} \
       "$out/share/icons/hicolor/scalable/apps/${appId}.svg"
     install -Dm644 ${desktop}/share/applications/${appId}.desktop \
@@ -65,14 +62,15 @@ rustPlatform.buildRustPackage {
     cat > "$out/lib/udev/rules.d/70-steel-legend-rgb.rules" <<'EOF'
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="26ce", ATTRS{idProduct}=="01a2", TAG+="uaccess", MODE="0660"
 EOF
+    runHook postInstall
   '';
 
   preFixup = ''
-    makeWrapper "$out/bin/steel-legend-rgb-bin" "$out/bin/steel-legend-rgb" \
+    makeWrapper "${unwrapped}/bin/steel-legend-rgb-bin" "$out/bin/steel-legend-rgb" \
       --set-default DISABLE_LSFGVK 1 \
       --set-default DISABLE_LSFGVK_DUAL_GPU 1 \
       "''${gappsWrapperArgs[@]}"
-    mv "$out/bin/steel-legend-rgb-cli-bin" "$out/bin/steel-legend-rgb-cli"
+    ln -s "${unwrapped}/bin/steel-legend-rgb-cli-bin" "$out/bin/steel-legend-rgb-cli"
   '';
 
   doInstallCheck = true;
@@ -85,6 +83,10 @@ EOF
     test -f "$out/lib/udev/rules.d/70-steel-legend-rgb.rules"
     runHook postInstallCheck
   '';
+
+  passthru = {
+    tests = unwrapped.tests;
+  };
 
   meta = {
     license = lib.licenses.gpl2Plus;

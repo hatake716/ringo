@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Build, sign, flatten, and publish Ringo custom package Nix binary cache to GitHub Releases.
+"""Build, sign, flatten, and publish Ringo custom package Nix binary cache to GitHub Releases
+(and optional external Nix stores such as Cloudflare R2 / S3 / Attic).
 
 Designed for hybrid operation between:
-1. GitHub Actions on the public repository (`--max-jobs 2 --cores 2`)
+1. GitHub Actions sharded matrix builds on the public repository (`--max-jobs 2 --cores 2`)
 2. Local maintainer workstations (`--max-jobs 4 --cores 4`)
 
 Key properties:
 - Fast-skip deduplication: checks existing `<hash>.narinfo` assets on the target release
   before invoking `nix build`, so packages already uploaded locally are skipped cleanly.
+- Matrix planning (`--plan-matrix`) + shard staging (`--stage-dir`) + merged atomic publish
+  (`--upload-staged`) for parallel CI execution without race conditions.
 - License-safe filtering: excludes `claude-desktop`, `lsfg-vk-dual-gpu`, `installer-iso`,
   any non-free / non-redistributable / NC / ND derivation, and known unfree transitive
   closure paths (`antigravity-cli`, `android-sdk-platform-tools`, etc.).
@@ -49,9 +52,51 @@ EXCLUDED_CLOSURE_RE = re.compile(
     re.IGNORECASE,
 )
 
+SHARD_GROUPS: list[tuple[str, set[str]]] = [
+    ("linux-ringo", {"linux-ringo", "v4l2loopback-ringo"}),
+    ("ringo-shell-rs", {"ringo-shell-rs"}),
+    (
+        "desktop-gtk-suite",
+        {
+            "gtk-apps-rs",
+            "ringo-files-rs",
+            "ringo-terminal-rs",
+            "spotlight-rs",
+            "cliamp-music-rs",
+            "airdrop-rs",
+            "about-this-computer-rs",
+            "agent-memory-manager-rs",
+            "agent-memory-rs",
+            "android-mirroring-rs",
+            "ringo-calculator-rs",
+            "ringo-image-viewer-rs",
+            "ringo-pdf-viewer-rs",
+            "ringo-software-rs",
+            "ringo-text-editor-rs",
+            "ringo-tour-rs",
+            "system-manager-rs",
+            "system-settings-rs",
+        },
+    ),
+    (
+        "services-and-strata",
+        {
+            "services-rs",
+            "strata-rs",
+            "mcp-nixos-rs",
+            "strata-agent",
+            "strata-runtime",
+            "strata-tokenizer",
+            "kdeconnect-rs",
+            "steam-dual-gpu",
+            "steam-dual-gpu-defaults",
+        },
+    ),
+]
+
 
 def log(msg: str) -> None:
-    print(f"[publish-nix-cache] {msg}", flush=True)
+    print(f"[publish-nix-cache] {msg}", file=sys.stderr, flush=True)
 
 
 def run_cmd(
@@ -295,9 +340,229 @@ def build_release_notes(
     )
 
 
+def plan_matrix(missing_pkgs: list[str]) -> dict[str, Any]:
+    missing_set = set(missing_pkgs)
+    assigned: set[str] = set()
+    include: list[dict[str, str]] = []
+    for shard_name, group_pkgs in SHARD_GROUPS:
+        matched = sorted(p for p in missing_set if p in group_pkgs)
+        if matched:
+            include.append({"shard": shard_name, "packages": ",".join(matched)})
+            assigned.update(matched)
+    remainder = sorted(p for p in missing_pkgs if p not in assigned)
+    if remainder:
+        include.append({"shard": "misc-and-patched", "packages": ",".join(remainder)})
+    return {"include": include}
+
+
+def copy_to_target_store(
+    *,
+    target_store: str,
+    key_file: Path,
+    selected_paths: list[str],
+    dry_run: bool,
+) -> None:
+    if not target_store or not selected_paths:
+        return
+    if dry_run:
+        log(f"DRY RUN: would sign & copy {len(selected_paths)} path(s) to {target_store}")
+        return
+    log(f"Signing {len(selected_paths)} path(s) and copying to external target store {target_store} ...")
+    run_cmd(["nix", "store", "sign", "--key-file", str(key_file)] + selected_paths)
+    run_cmd(["nix", "copy", "--to", target_store] + selected_paths)
+    log(f"External target store sync complete: {target_store}")
+
+
+def publish_cache_dir_to_release(
+    *,
+    cache_dir: Path,
+    nar_files: list[Path],
+    narinfo_files: list[Path],
+    cache_info: Path,
+    existing: dict[str, dict[str, Any]] | None,
+    repo: str,
+    tag: str,
+    max_assets: int,
+    nixpkgs_rev: str,
+    included_count: int,
+    excluded_pkgs: list[str],
+    uploaded_paths_count: int,
+    pubkey: str,
+    dry_run: bool,
+) -> int:
+    existing_map = existing if existing is not None else {}
+    compressed_bytes = sum(p.stat().st_size for p in nar_files)
+    compressed_mib = compressed_bytes / (1024 * 1024)
+    new_nars = [p for p in nar_files if p.name not in existing_map]
+    all_upload_names = {p.name for p in (new_nars + narinfo_files + [cache_info])}
+    projected_names = set(existing_map.keys()) | all_upload_names
+    top_excluded = sorted(p for p in excluded_pkgs if p != "installer-iso")
+
+    notes = build_release_notes(
+        nixpkgs_rev=nixpkgs_rev,
+        included_count=included_count,
+        excluded_pkgs=top_excluded,
+        uploaded_paths=uploaded_paths_count,
+        total_assets=min(len(projected_names), max_assets),
+        compressed_mib=compressed_mib,
+        pubkey=pubkey,
+        tag=tag,
+        repo=repo,
+    )
+
+    if dry_run:
+        log("DRY RUN complete — skipping GitHub Release upload.")
+        log(f"Would upload: {len(new_nars)} new .nar.zst, {len(narinfo_files)} .narinfo, 1 nix-cache-info")
+        print(notes)
+        return 0
+
+    if existing is None:
+        log(f"Creating release {tag} in {repo} ...")
+        run_cmd(
+            [
+                "gh",
+                "release",
+                "create",
+                tag,
+                "-R",
+                repo,
+                "--target",
+                "main",
+                "--latest=false",
+                "--title",
+                "Ringo Nix Binary Cache",
+                "--notes",
+                notes,
+            ]
+        )
+        existing_map = {}
+
+    current_names = {p.name for p in (nar_files + narinfo_files + [cache_info])}
+    projected_total = len(set(existing_map.keys()) | all_upload_names)
+    if projected_total > max_assets:
+        to_remove_count = projected_total - max_assets
+        candidates = sorted(
+            (meta.get("createdAt", ""), name)
+            for name, meta in existing_map.items()
+            if name not in current_names
+        )
+        prune_names = [name for _, name in candidates[:to_remove_count]]
+        log(f"Pruning {len(prune_names)} old unused assets to stay <= {max_assets} ...")
+        for name in prune_names:
+            run_cmd(
+                ["gh", "release", "delete-asset", tag, name, "-R", repo, "--yes"],
+                capture=True,
+            )
+
+    # Strict atomic ordering: NAR blobs FIRST, .narinfo SECOND, nix-cache-info LAST.
+    upload_phase(repo, tag, "new .nar.zst", new_nars)
+    upload_phase(repo, tag, ".narinfo", narinfo_files)
+    upload_phase(repo, tag, "nix-cache-info", [cache_info])
+
+    run_cmd(
+        ["gh", "release", "edit", tag, "-R", repo, "--notes", notes],
+        capture=True,
+    )
+    log(f"Published binary cache to https://github.com/{repo}/releases/tag/{tag}")
+    return 0
+
+
+def merge_and_upload_staged(
+    *,
+    staged_dirs: list[Path],
+    repo: str,
+    tag: str,
+    key_file: Path,
+    max_assets: int,
+    dry_run: bool,
+) -> int:
+    pubkey = resolve_public_key(key_file)
+    key_name = pubkey.split(":", 1)[0]
+    existing = get_release_assets(repo, tag)
+
+    with tempfile.TemporaryDirectory(prefix="ringo-nix-cache-merge-") as tmp_raw:
+        merged_dir = Path(tmp_raw) / "merged"
+        merged_dir.mkdir(parents=True, exist_ok=True)
+        nar_by_name: dict[str, Path] = {}
+        narinfo_by_name: dict[str, Path] = {}
+        selected_paths: set[str] = set()
+        excluded_pkgs: set[str] = set()
+        nixpkgs_rev = "unknown"
+        included_count = 0
+
+        for sdir in staged_dirs:
+            if not sdir.is_dir():
+                raise RuntimeError(f"Staged directory not found: {sdir}")
+            meta_file = sdir / "meta.json"
+            if meta_file.is_file():
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                nixpkgs_rev = meta.get("nixpkgs_rev") or nixpkgs_rev
+                included_count = max(included_count, int(meta.get("included_count", 0)))
+                excluded_pkgs.update(meta.get("excluded_pkgs") or [])
+                selected_paths.update(meta.get("selected_paths") or [])
+            for nf in sorted(sdir.glob("*.narinfo")):
+                dst = merged_dir / nf.name
+                shutil.copy2(nf, dst)
+                narinfo_by_name[nf.name] = dst
+            for nar in sorted(sdir.glob("*.nar.zst")):
+                dst = merged_dir / nar.name
+                if not dst.exists():
+                    shutil.copy2(nar, dst)
+                nar_by_name[nar.name] = dst
+
+        if not narinfo_by_name:
+            log("No new .narinfo files across staged shard directories; nothing to publish.")
+            return 0
+
+        url_re = re.compile(r"^URL:\s*([^\s]+)\s*$", re.MULTILINE)
+        expected_sig_prefix = f"Sig: {key_name}:"
+        for nf in narinfo_by_name.values():
+            text = nf.read_text(encoding="utf-8")
+            if expected_sig_prefix not in text:
+                raise RuntimeError(f"Missing signature ({expected_sig_prefix}...) in {nf.name}")
+            m = url_re.search(text)
+            if not m:
+                raise RuntimeError(f"Expected 'URL: ...' line missing in {nf.name}")
+            nar_name = os.path.basename(m.group(1))
+            if nar_name not in nar_by_name:
+                raise RuntimeError(f"Staged NAR missing for {nf.name}: {nar_name}")
+
+        cache_info = merged_dir / "nix-cache-info"
+        cache_info.write_text(
+            "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 50\n",
+            encoding="utf-8",
+        )
+        run_cmd(["nix", "store", "info", "--store", f"file://{merged_dir.as_posix()}"], capture=True)
+
+        nar_files = sorted(nar_by_name.values())
+        narinfo_files = sorted(narinfo_by_name.values())
+        if len(nar_files) + len(narinfo_files) + 1 > max_assets:
+            raise RuntimeError(
+                f"Merged upload needs {len(nar_files) + len(narinfo_files) + 1} assets, "
+                f"exceeding --max-assets={max_assets}"
+            )
+
+        return publish_cache_dir_to_release(
+            cache_dir=merged_dir,
+            nar_files=nar_files,
+            narinfo_files=narinfo_files,
+            cache_info=cache_info,
+            existing=existing,
+            repo=repo,
+            tag=tag,
+            max_assets=max_assets,
+            nixpkgs_rev=nixpkgs_rev,
+            included_count=included_count,
+            excluded_pkgs=sorted(excluded_pkgs),
+            uploaded_paths_count=len(selected_paths) or len(narinfo_files),
+            pubkey=pubkey,
+            dry_run=dry_run,
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Build, sign, and upload Ringo Nix binary cache to GitHub Releases."
+        description="Build, sign, and publish Ringo Nix binary cache to GitHub Releases."
     )
     parser.add_argument("--flake", type=Path, default=Path("."))
     parser.add_argument("--repo", default=DEFAULT_REPO)
@@ -313,15 +578,31 @@ def main() -> int:
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--forbidden-literals-from", type=Path, default=None)
+    parser.add_argument("--plan-matrix", action="store_true")
+    parser.add_argument("--packages", default="", help="Comma-separated package subset to build")
+    parser.add_argument("--stage-dir", type=Path, default=None)
+    parser.add_argument("--upload-staged", type=Path, nargs="+", default=None)
+    parser.add_argument(
+        "--target-store",
+        default=os.environ.get("RINGO_NIX_CACHE_TARGET_STORE") or "",
+        help="Optional additional Nix store URL (e.g. s3://bucket?endpoint=...)",
+    )
     args = parser.parse_args()
 
-    flake_dir = args.flake.resolve()
     key_file = args.key_file.expanduser().resolve()
-    pubkey = resolve_public_key(key_file)
-    key_name = pubkey.split(":", 1)[0]
-    forbidden_literals = load_forbidden_literals(args.forbidden_literals_from)
-    log(f"Using signing key identity: {pubkey}")
 
+    if args.upload_staged:
+        return merge_and_upload_staged(
+            staged_dirs=[p.resolve() for p in args.upload_staged],
+            repo=args.repo,
+            tag=args.tag,
+            key_file=key_file,
+            max_assets=args.max_assets,
+            dry_run=args.dry_run,
+        )
+
+    flake_dir = args.flake.resolve()
+    forbidden_literals = load_forbidden_literals(args.forbidden_literals_from)
     nixpkgs_rev = read_nixpkgs_short_rev(flake_dir / "flake.lock")
     log(f"Evaluating licenses for {flake_dir} (nixpkgs rev: {nixpkgs_rev}) ...")
     pkg_meta = evaluate_package_licenses(flake_dir)
@@ -339,34 +620,75 @@ def main() -> int:
     if not included_pkgs:
         raise RuntimeError("No cacheable packages found after license filtering")
 
+    requested_subset: list[str] = []
+    if args.packages.strip():
+        requested_subset = [p.strip() for p in args.packages.split(",") if p.strip()]
+        unknown = [p for p in requested_subset if p not in pkg_meta]
+        if unknown:
+            raise RuntimeError(f"Unknown package(s) in --packages: {', '.join(unknown)}")
+        candidate_pkgs = [p for p in included_pkgs if p in set(requested_subset)]
+    else:
+        candidate_pkgs = list(included_pkgs)
+
     existing = get_release_assets(args.repo, args.tag)
     existing_map = existing if existing is not None else {}
 
     if args.force:
-        build_pkgs = list(included_pkgs)
-        log(f"Force mode enabled: building all {len(build_pkgs)} cacheable packages.")
+        build_pkgs = list(candidate_pkgs)
+        log(f"Force mode enabled: building {len(build_pkgs)} cacheable package(s).")
     else:
         missing_pkgs = [
             name
-            for name in included_pkgs
+            for name in candidate_pkgs
             if any(
                 f"{store_path_hash(sp)}.narinfo" not in existing_map
                 for sp in pkg_meta[name]["storePaths"]
             )
         ]
-        if not missing_pkgs:
-            log(
-                f"All {len(included_pkgs)} cacheable packages are already cached in "
-                f"{args.repo}@{args.tag}; nothing to build or upload."
-            )
-            return 0
         build_pkgs = missing_pkgs
-        log(
-            f"Fast-skip: {len(included_pkgs) - len(build_pkgs)} package(s) already cached; "
-            f"building {len(build_pkgs)} missing package(s): {', '.join(build_pkgs)}"
-        )
 
-    log(f"Building {len(build_pkgs)} package(s) (max-jobs={args.max_jobs}, cores={args.cores}) ...")
+    if args.plan_matrix:
+        matrix = plan_matrix(build_pkgs)
+        log(
+            f"Planned {len(matrix['include'])} shard(s) covering "
+            f"{len(build_pkgs)}/{len(candidate_pkgs)} package(s)."
+        )
+        print(json.dumps(matrix))
+        return 0
+
+    pubkey = resolve_public_key(key_file)
+    key_name = pubkey.split(":", 1)[0]
+    log(f"Using signing key identity: {pubkey}")
+
+    def write_empty_stage() -> None:
+        if args.stage_dir:
+            args.stage_dir.mkdir(parents=True, exist_ok=True)
+            (args.stage_dir / "meta.json").write_text(
+                json.dumps(
+                    {
+                        "nixpkgs_rev": nixpkgs_rev,
+                        "included_count": len(included_pkgs),
+                        "excluded_pkgs": sorted(p for p in excluded_pkgs if p != "installer-iso"),
+                        "selected_paths": [],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+    if not build_pkgs:
+        log(
+            f"All {len(candidate_pkgs)} selected cacheable packages are already cached in "
+            f"{args.repo}@{args.tag}; nothing to build or upload."
+        )
+        write_empty_stage()
+        return 0
+
+    log(
+        f"Building {len(build_pkgs)} package(s) "
+        f"(skipped {len(candidate_pkgs) - len(build_pkgs)} already cached; "
+        f"max-jobs={args.max_jobs}, cores={args.cores}): {', '.join(build_pkgs)}"
+    )
     build_targets = [f"{flake_dir.as_posix()}#packages.x86_64-linux.{p}^*" for p in build_pkgs]
     build_res = run_cmd(
         [
@@ -439,7 +761,16 @@ def main() -> int:
             f"All non-upstream closure paths for {len(build_pkgs)} package(s) are already cached in "
             f"{args.repo}@{args.tag}; nothing to upload."
         )
+        write_empty_stage()
         return 0
+
+    if args.target_store:
+        copy_to_target_store(
+            target_store=args.target_store,
+            key_file=key_file,
+            selected_paths=selected_paths,
+            dry_run=args.dry_run,
+        )
 
     asset_count_needed = len(selected_paths) * 2 + 1
     if asset_count_needed > args.max_assets:
@@ -447,10 +778,8 @@ def main() -> int:
             f"Single upload batch needs {asset_count_needed} release assets, exceeding --max-assets={args.max_assets}"
         )
 
-    with tempfile.TemporaryDirectory(prefix="ringo-nix-cache-stage-") as tmp_raw:
-        cache_dir = Path(tmp_raw) / "cache"
+    def prepare_cache_dir(cache_dir: Path) -> tuple[list[Path], list[Path], Path]:
         cache_dir.mkdir(parents=True, exist_ok=True)
-
         log(f"Signing and exporting {len(selected_paths)} store path(s) (zstd, parallel) ...")
         store_url = (
             f"file://{cache_dir.as_posix()}"
@@ -500,14 +829,12 @@ def main() -> int:
         )
 
         nar_files, narinfo_files, cache_info = flatten_and_verify_cache(cache_dir, key_name)
-        compressed_bytes = sum(p.stat().st_size for p in nar_files)
-        compressed_mib = compressed_bytes / (1024 * 1024)
+        compressed_mib = sum(p.stat().st_size for p in nar_files) / (1024 * 1024)
         log(
             f"Flattened cache verified: {len(nar_files)} .nar.zst ({compressed_mib:.1f} MiB), "
             f"{len(narinfo_files)} .narinfo, 1 nix-cache-info"
         )
 
-        # Local self-check against flattened file:// store
         run_cmd(["nix", "store", "info", "--store", f"file://{cache_dir.as_posix()}"], capture=True)
         sigs_out = run_cmd(
             ["nix", "path-info", "--store", f"file://{cache_dir.as_posix()}", "--sigs", selected_paths[0]],
@@ -516,82 +843,45 @@ def main() -> int:
         if f"{key_name}:" not in sigs_out:
             raise RuntimeError(f"Self-check failed: missing {key_name}: signature on {selected_paths[0]}")
         log("Local cache self-check passed.")
+        return nar_files, narinfo_files, cache_info
 
-        new_nars = [p for p in nar_files if p.name not in existing_map]
-        all_upload_names = {p.name for p in (new_nars + narinfo_files + [cache_info])}
-        projected_names = set(existing_map.keys()) | all_upload_names
-        top_excluded = sorted(p for p in excluded_pkgs if p != "installer-iso")
+    if args.stage_dir:
+        stage_dir = args.stage_dir.resolve()
+        prepare_cache_dir(stage_dir)
+        (stage_dir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "nixpkgs_rev": nixpkgs_rev,
+                    "included_count": len(included_pkgs),
+                    "excluded_pkgs": sorted(p for p in excluded_pkgs if p != "installer-iso"),
+                    "selected_paths": selected_paths,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        log(f"Staged cache shard into {stage_dir}")
+        return 0
 
-        notes = build_release_notes(
+    with tempfile.TemporaryDirectory(prefix="ringo-nix-cache-stage-") as tmp_raw:
+        cache_dir = Path(tmp_raw) / "cache"
+        nar_files, narinfo_files, cache_info = prepare_cache_dir(cache_dir)
+        return publish_cache_dir_to_release(
+            cache_dir=cache_dir,
+            nar_files=nar_files,
+            narinfo_files=narinfo_files,
+            cache_info=cache_info,
+            existing=existing,
+            repo=args.repo,
+            tag=args.tag,
+            max_assets=args.max_assets,
             nixpkgs_rev=nixpkgs_rev,
             included_count=len(included_pkgs),
-            excluded_pkgs=top_excluded,
-            uploaded_paths=len(selected_paths),
-            total_assets=min(len(projected_names), args.max_assets),
-            compressed_mib=compressed_mib,
+            excluded_pkgs=excluded_pkgs,
+            uploaded_paths_count=len(selected_paths),
             pubkey=pubkey,
-            tag=args.tag,
-            repo=args.repo,
+            dry_run=args.dry_run,
         )
-
-        if args.dry_run:
-            log("DRY RUN complete — skipping GitHub Release upload.")
-            log(f"Would upload: {len(new_nars)} new .nar.zst, {len(narinfo_files)} .narinfo, 1 nix-cache-info")
-            log(f"Sample store path: {selected_paths[0]}")
-            print(notes)
-            return 0
-
-        if existing is None:
-            log(f"Creating release {args.tag} in {args.repo} ...")
-            run_cmd(
-                [
-                    "gh",
-                    "release",
-                    "create",
-                    args.tag,
-                    "-R",
-                    args.repo,
-                    "--target",
-                    "main",
-                    "--latest=false",
-                    "--title",
-                    "Ringo Nix Binary Cache",
-                    "--notes",
-                    notes,
-                ]
-            )
-            existing_map = {}
-
-        # Prune oldest unused assets if projected count would exceed --max-assets.
-        current_names = {p.name for p in (nar_files + narinfo_files + [cache_info])}
-        projected_total = len(set(existing_map.keys()) | all_upload_names)
-        if projected_total > args.max_assets:
-            to_remove_count = projected_total - args.max_assets
-            candidates = sorted(
-                (meta.get("createdAt", ""), name)
-                for name, meta in existing_map.items()
-                if name not in current_names
-            )
-            prune_names = [name for _, name in candidates[:to_remove_count]]
-            log(f"Pruning {len(prune_names)} old unused assets to stay <= {args.max_assets} ...")
-            for name in prune_names:
-                run_cmd(
-                    ["gh", "release", "delete-asset", args.tag, name, "-R", args.repo, "--yes"],
-                    capture=True,
-                )
-
-        # Strict atomic ordering: NAR blobs FIRST, .narinfo SECOND, nix-cache-info LAST.
-        upload_phase(args.repo, args.tag, "new .nar.zst", new_nars)
-        upload_phase(args.repo, args.tag, ".narinfo", narinfo_files)
-        upload_phase(args.repo, args.tag, "nix-cache-info", [cache_info])
-
-        run_cmd(
-            ["gh", "release", "edit", args.tag, "-R", args.repo, "--notes", notes],
-            capture=True,
-        )
-        log(f"Published binary cache to https://github.com/{args.repo}/releases/tag/{args.tag}")
-        log(f"Sample store path: {selected_paths[0]}")
-        return 0
 
 
 if __name__ == "__main__":

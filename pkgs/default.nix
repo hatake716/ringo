@@ -2,7 +2,13 @@
 # から発見する。必須引数を持つ builder / overlay の例外は更新ツールと共有する。
 # localPackages を callPackage のスコープへ展開しないこと:
 # qtscrcpy 等の上流属性と衝突させないため。
-{ pkgs, extraPackages ? { } }:
+{
+  pkgs,
+  upstreamPkgs ? pkgs,
+  extraPackages ? { },
+  crane ? null,
+  kernelPkgs ? null,
+}:
 
 let
   policy = builtins.fromJSON (builtins.readFile ./update-config.json);
@@ -52,11 +58,39 @@ let
       baseFastRustPlatform.buildRustPackage (mkAttrs false);
   };
 
-  callRecipe = pkgs.lib.callPackageWith (pkgs // { rustPlatform = fastRustPlatform; });
+  effectiveKernelPkgs = if kernelPkgs != null then kernelPkgs else pkgs;
+  linuxRingoDrv = effectiveKernelPkgs.callPackage ./linux-ringo.nix { };
+  linuxRingo = linuxRingoDrv // {
+    passthru = (linuxRingoDrv.passthru or { }) // {
+      linuxPackages = effectiveKernelPkgs.linuxPackagesFor linuxRingoDrv;
+    };
+  };
+
+  fastCrane = import ./lib/crane-helpers.nix {
+    inherit pkgs crane;
+    rustPlatform = fastRustPlatform;
+  };
+  gtkWorkspaces = import ./lib/gtk-workspaces.nix {
+    inherit pkgs;
+    inherit (pkgs) lib;
+    inherit fastCrane;
+    rustPlatform = fastRustPlatform;
+  };
+
+  callRecipe = pkgs.lib.callPackageWith (
+    pkgs // {
+      rustPlatform = fastRustPlatform;
+      inherit upstreamPkgs crane fastCrane gtkWorkspaces;
+    }
+  );
 in
 pkgs.lib.mapAttrs'
-  (file: _: pkgs.lib.nameValuePair
-    (pkgs.lib.removeSuffix ".nix" file)
-    (callRecipe (./. + "/${file}") { }))
+  (file: _:
+    let
+      name = pkgs.lib.removeSuffix ".nix" file;
+    in
+    pkgs.lib.nameValuePair
+      name
+      (if file == "linux-ringo.nix" then linuxRingo else callRecipe (./. + "/${file}") { }))
   recipes
 // extraPackages

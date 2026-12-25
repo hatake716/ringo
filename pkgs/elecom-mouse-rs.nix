@@ -2,7 +2,7 @@
 {
   pkgs,
   lib,
-  rustPlatform,
+  gtkWorkspaces,
   ...
 }:
 
@@ -19,25 +19,26 @@ let
     startupNotify = true;
     startupWMClass = appId;
   };
+
+  unwrapped = gtkWorkspaces.mkAppsGtkPackage {
+    pname = "elecom-mouse-rs-unwrapped";
+    version = "0.1.0";
+    memberDir = "elecom-mouse";
+    memberPackage = "elecom-mouse";
+    fileset = [
+      ../apps/elecom-mouse/Cargo.toml
+      ../apps/elecom-mouse/src
+    ];
+  };
 in
-rustPlatform.buildRustPackage {
+pkgs.stdenvNoCC.mkDerivation {
   pname = "elecom-mouse-rs";
   version = "0.1.0";
-  src = lib.cleanSourceWith {
-    src = ../apps/elecom-mouse;
-    filter = path: type:
-      let
-        base = builtins.baseNameOf path;
-      in
-      base != "target" && lib.cleanSourceFilter path type;
-  };
-
-  cargoLock = {
-    lockFile = ../apps/elecom-mouse/Cargo.lock;
-  };
+  dontUnpack = true;
+  dontBuild = true;
+  dontWrapGApps = true;
 
   nativeBuildInputs = [
-    pkgs.pkg-config
     pkgs.wrapGAppsHook4
     pkgs.makeWrapper
     pkgs.desktop-file-utils
@@ -50,13 +51,9 @@ rustPlatform.buildRustPackage {
     pkgs.libadwaita
   ];
 
-  env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
-
-  dontWrapGApps = true;
-  doCheck = true;
-
-  postInstall = ''
-    mkdir -p "$out/lib/udev/rules.d"
+  installPhase = ''
+    runHook preInstall
+    mkdir -p "$out/bin" "$out/lib/udev/rules.d"
     install -Dm644 ${../apps/elecom-mouse/icon.svg} \
       "$out/share/icons/hicolor/scalable/apps/${appId}.svg"
     install -Dm644 ${desktop}/share/applications/${appId}.desktop \
@@ -66,14 +63,15 @@ rustPlatform.buildRustPackage {
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="056e", ATTRS{idProduct}=="10ff", ENV{ELECOM_MOUSE_RECEIVER}="1"
 SUBSYSTEM=="hidraw", ENV{ELECOM_MOUSE_RECEIVER}=="1", ATTRS{bInterfaceNumber}=="03", TAG+="uaccess", MODE="0660"
 EOF
+    runHook postInstall
   '';
 
   preFixup = ''
-    makeWrapper "$out/bin/elecom-mouse-bin" "$out/bin/elecom-mouse" \
+    makeWrapper "${unwrapped}/bin/elecom-mouse-bin" "$out/bin/elecom-mouse" \
       --set-default DISABLE_LSFGVK 1 \
       --set-default DISABLE_LSFGVK_DUAL_GPU 1 \
       "''${gappsWrapperArgs[@]}"
-    mv "$out/bin/elecom-mouse-cli-bin" "$out/bin/elecom-mouse-cli"
+    ln -s "${unwrapped}/bin/elecom-mouse-cli-bin" "$out/bin/elecom-mouse-cli"
   '';
 
   doInstallCheck = true;
@@ -87,8 +85,13 @@ EOF
     runHook postInstallCheck
   '';
 
+  passthru = {
+    tests = unwrapped.tests;
+  };
+
   meta = {
     description = "ELECOM IST PLUS のマウス設定 (Rust)";
+    license = lib.licenses.mit;
     platforms = lib.platforms.linux;
     mainProgram = "elecom-mouse";
   };

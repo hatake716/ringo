@@ -5,62 +5,46 @@
 # system-settings-rs) がこの出力のバイナリをラップして配布する。
 {
   lib,
-  rustPlatform,
-  pkg-config,
-  glib,
-  gtk4,
-  libadwaita,
-  gdk-pixbuf,
-  pango,
-  librsvg,
-  cairo,
-  poppler,
-  sqlite,
-  gnome-online-accounts,
+  gtkWorkspaces,
   ...
 }:
 
-rustPlatform.buildRustPackage {
+let
+  appPackages = [
+    "-p about-this-computer"
+    "-p agent-memory-cli"
+    "-p agent-memory-manager"
+    "-p android-mirroring"
+    "-p system-manager"
+    "-p system-settings"
+    "-p ringo-calculator"
+    "-p ringo-text-editor"
+    "-p ringo-image-viewer"
+    "-p ringo-pdf-viewer"
+    "-p ringo-software"
+    "-p ringo-tour"
+  ];
+  libPackages = [
+    "-p app-common"
+    "-p common-glass"
+    "-p agent-memory-core"
+  ];
+in
+gtkWorkspaces.mkDesktopGtkPackage {
   pname = "gtk-apps-rs";
   version = "0.1.0";
-  src = lib.fileset.toSource {
-    root = ../desktop/ringo;
-    fileset = lib.fileset.difference
-      (lib.fileset.unions [
-        ../desktop/ringo/apps/gtk-apps-rs
-        ../desktop/ringo/shell/ringo-common
-      ])
-      (lib.fileset.unions [
-        (lib.fileset.maybeMissing ../desktop/ringo/apps/gtk-apps-rs/target)
-        (lib.fileset.maybeMissing ../desktop/ringo/shell/ringo-common/target)
-      ]);
-  };
-  sourceRoot = "source/apps/gtk-apps-rs";
 
-  cargoLock = {
-    lockFile = ../desktop/ringo/apps/gtk-apps-rs/Cargo.lock;
-  };
-
-  nativeBuildInputs = [
-    pkg-config
+  overlaySubdirs = [
+    "apps/gtk-apps-rs"
+    "shell/ringo-common"
+  ];
+  fileset = [
+    ../desktop/ringo/apps/gtk-apps-rs
+    ../desktop/ringo/shell/ringo-common
   ];
 
-  buildInputs = [
-    glib
-    gtk4
-    libadwaita
-    gdk-pixbuf
-    pango
-    librsvg
-    cairo
-    poppler
-    sqlite
-    gnome-online-accounts
-  ];
-
-  env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
-
-  doCheck = true;
+  cargoExtraArgs = lib.concatStringsSep " " appPackages;
+  cargoTestExtraArgs = lib.concatStringsSep " " (appPackages ++ libPackages);
 
   doInstallCheck = true;
   installCheckPhase = ''

@@ -5,7 +5,7 @@
   lib,
   pkgs,
   stdenv,
-  rustPlatform,
+  fastCrane,
   ...
 }:
 
@@ -16,24 +16,29 @@ let
     pkgs.pipewire
     pkgs.libpulseaudio
   ];
+  srcDir = ../desktop/ringo/apps/cliamp-daemon-rs;
 in
-rustPlatform.buildRustPackage {
+fastCrane.mkFastPackage {
   pname = "cliamp-daemon-rs";
   version = "2.4.0";
 
-  src = lib.cleanSourceWith {
-    src = ../desktop/ringo/apps/cliamp-daemon-rs;
+  depsSrc = lib.cleanSourceWith {
+    src = srcDir;
+    name = "source";
     filter = path: type:
-      let
-        base = builtins.baseNameOf path;
-      in
-      base != "target" && lib.cleanSourceFilter path type;
+      builtins.baseNameOf path != "target" && lib.cleanSourceFilter path type;
   };
-  cargoLock.lockFile = ../desktop/ringo/apps/cliamp-daemon-rs/Cargo.lock;
+  src = lib.fileset.toSource {
+    root = srcDir;
+    fileset = lib.fileset.difference srcDir (lib.fileset.maybeMissing (srcDir + "/target"));
+  };
+  cargoLock = ../desktop/ringo/apps/cliamp-daemon-rs/Cargo.lock;
 
-  SOLOIST_NIX_LD = nixLd;
-  SOLOIST_NIX_LD_LIBRARY_PATH = soloistLibPath;
-  SOLOIST_SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+  env = {
+    SOLOIST_NIX_LD = nixLd;
+    SOLOIST_NIX_LD_LIBRARY_PATH = soloistLibPath;
+    SOLOIST_SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+  };
 
   nativeBuildInputs = [ pkgs.makeWrapper ];
   nativeInstallCheckInputs = [ pkgs.python3 pkgs.gnutar pkgs.gzip ];

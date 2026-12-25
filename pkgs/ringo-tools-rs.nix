@@ -3,14 +3,34 @@
 # ringo-build-tool、ringo-apply-helper、ringo-verify、ringo-tuigreet-theme-sync を提供する。
 {
   lib,
-  rustPlatform,
+  fastCrane,
   dconf,
   ...
 }:
 
-rustPlatform.buildRustPackage {
+let
+  depsSrc = lib.cleanSourceWith {
+    src = ../desktop/ringo/shell;
+    name = "source";
+    filter = path: type:
+      let
+        base = builtins.baseNameOf path;
+        rel = lib.removePrefix (toString ../desktop/ringo/shell + "/") (toString path);
+      in
+      base != "target"
+      && lib.cleanSourceFilter path type
+      && (
+        rel == "ringo-tools-rs"
+        || lib.hasPrefix "ringo-tools-rs/" rel
+        || rel == "ringo-common"
+        || lib.hasPrefix "ringo-common/" rel
+      );
+  };
+in
+fastCrane.mkFastPackage {
   pname = "ringo-tools-rs";
   version = "0.2.0";
+  inherit depsSrc;
   src = lib.fileset.toSource {
     root = ../desktop/ringo/shell;
     fileset = lib.fileset.difference
@@ -25,17 +45,11 @@ rustPlatform.buildRustPackage {
   };
   sourceRoot = "source/ringo-tools-rs";
 
-  cargoLock = {
-    lockFile = ../desktop/ringo/shell/ringo-tools-rs/Cargo.lock;
-  };
+  cargoLock = ../desktop/ringo/shell/ringo-tools-rs/Cargo.lock;
 
   nativeBuildInputs = [
     dconf
   ];
-
-  env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
-
-  doCheck = true;
 
   doInstallCheck = true;
   installCheckPhase = ''

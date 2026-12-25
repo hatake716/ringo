@@ -8,8 +8,7 @@
 {
   lib,
   stdenvNoCC,
-  rustPlatform,
-  pkg-config,
+  gtkWorkspaces,
   makeWrapper,
   wrapGAppsHook4,
   gtk4,
@@ -29,48 +28,25 @@ let
   macosDesktop = localPackages.ringo-schemas;
   glassSchemaDir = "${macosDesktop}/share/gnome-shell/extensions/desktop@ringo.local/schemas";
 
-  unwrapped = rustPlatform.buildRustPackage {
+  unwrapped = gtkWorkspaces.mkDesktopGtkPackage {
     pname = "nix-spotlight-rs-unwrapped";
     version = "0.1.0";
-    src = lib.cleanSourceWith {
-      src = ../desktop/ringo/apps/spotlight-rs;
-      filter = path: type:
-        let
-          base = builtins.baseNameOf path;
-        in
-        base != "target" && lib.cleanSourceFilter path type;
-    };
 
-    # desktop/ringo/apps/spotlight-rs/Cargo.lock はリポジトリにコミット済み。
-    cargoLock = {
-      lockFile = ../desktop/ringo/apps/spotlight-rs/Cargo.lock;
-    };
-
-    nativeBuildInputs = [
-      pkg-config
+    overlaySubdirs = [
+      "apps/spotlight-rs"
+      "apps/spotlight/style.css"
     ];
-
-    buildInputs = [
-      adwaita-icon-theme
-      glib
-      gtk4
-      hicolor-icon-theme
-      libadwaita
-      gdk-pixbuf
+    fileset = [
+      ../desktop/ringo/apps/spotlight-rs
+      ../desktop/ringo/apps/spotlight/style.css
     ];
 
     postPatch = ''
-      rm src/style.css
-      cp ${../desktop/ringo/apps/spotlight/style.css} src/style.css
+      rm -f spotlight-rs/src/style.css
+      cp ${../desktop/ringo/apps/spotlight/style.css} spotlight-rs/src/style.css
     '';
 
-    # クラッシュ時に abort ではなく終了コードを返す (GNOME 上でコアダンプ
-    # ダイアログを出さない)。
-    env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
-
-    # 検索のスコアリング・.ini 読み込み・区分の並び順・glass 式などの検査。
-    doCheck = true;
-    doInstallCheck = false;
+    cargoExtraArgs = "-p spotlight-rs";
   };
 in
 stdenvNoCC.mkDerivation {

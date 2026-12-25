@@ -226,12 +226,14 @@ pub fn render_standard_sp_overrides_json() -> String {
     }},
     "highMemoryTuning": {{
       "ananicyEnable": true,
-      "autoOptimiseStore": true,
+      "autoOptimiseStore": false,
+      "autoPrebuildEnable": false,
       "journalRuntimeMaxUse": "256M",
       "journalSystemMaxUse": "5G",
       "minFreeKbytes": 262144,
-      "nixCores": 0,
-      "nixMaxJobs": "auto",
+      "nixCores": 4,
+      "nixKeepOutputs": true,
+      "nixMaxJobs": "4",
       "swappiness": 100,
       "thpMode": "always",
       "tmpUseZram": true,
@@ -398,5 +400,10 @@ mod tests {
         assert!(none.contains("\"gpuVendor\": \"auto\""));
         assert!(none.contains("\"extraStorage\": false"));
         assert!(none.contains("\"wifiDisabledDesktopNet\": false"));
+        assert!(none.contains("\"autoOptimiseStore\": false"));
+        assert!(none.contains("\"autoPrebuildEnable\": false"));
+        assert!(none.contains("\"nixKeepOutputs\": true"));
+        assert!(none.contains("\"nixMaxJobs\": \"4\""));
+        assert!(none.contains("\"nixCores\": 4"));
     }
 }

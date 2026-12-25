@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -173,7 +174,7 @@ class RingoInstallerTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertIn("1.3.3", ver_proc.stdout)
+        self.assertIn("1.3.4", ver_proc.stdout)
 
         cpu_proc = subprocess.run(
             [str(bin_path), "--check-cpu"],
@@ -201,6 +202,12 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertFalse(data["features"]["heavyFlatpakApps"])
         self.assertFalse(data["features"]["extraStorage"])
         self.assertFalse(data["features"]["wifiDisabledDesktopNet"])
+        hi_mem = data["settings"]["highMemoryTuning"]
+        self.assertFalse(hi_mem["autoOptimiseStore"])
+        self.assertFalse(hi_mem["autoPrebuildEnable"])
+        self.assertTrue(hi_mem["nixKeepOutputs"])
+        self.assertEqual(hi_mem["nixCores"], 4)
+        self.assertEqual(hi_mem["nixMaxJobs"], "4")
         inst_file = Path("/tmp/ringo-installer-dry-run/ringo-install.json")
         inst = json.loads(inst_file.read_text(encoding="utf-8"))
         self.assertFalse(inst["dualBoot"])
@@ -402,6 +409,75 @@ class RingoInstallerTests(unittest.TestCase):
             check=True,
         )
         self.assertEqual(mod_dir_proc.stdout.strip(), "7.4.0-ringo")
+
+        # Confirm new build-optimization files are present in sanitized ISO flake-src
+        for opt_rel in [
+            "pkgs/lib/crane-helpers.nix",
+            "pkgs/lib/gtk-workspaces.nix",
+            "pkgs/lib/mk-overlay.nix",
+            "modules/auto-prebuild.nix",
+            "desktop/ringo/apps/Cargo.toml",
+            "apps/Cargo.toml",
+        ]:
+            self.assertTrue(
+                (src_dir / opt_rel).is_file(),
+                f"missing build-optimization file in ISO flake-src: {opt_rel}",
+            )
+
+        # Confirm all 5 flake inputs are pre-seeded in flake-inputs.env and evaluate offline
+        inputs_proc = subprocess.run(
+            [
+                "nix",
+                "eval",
+                "--raw",
+                f'{REPO_ROOT}#nixosConfigurations.ringo-installer.config.environment.etc."ringo-installer/flake-inputs.env".text',
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        env_text = inputs_proc.stdout
+        key_to_input = {
+            "NIXPKGS_PATH": "nixpkgs",
+            "NIXPKGS_KERNEL_PATH": "nixpkgs-kernel",
+            "CRANE_PATH": "crane",
+            "HOME_MANAGER_PATH": "home-manager",
+            "NIX_FLATPAK_PATH": "nix-flatpak",
+        }
+        override_args: list[str] = []
+        found_keys: set[str] = set()
+        for line in env_text.splitlines():
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k in key_to_input:
+                found_keys.add(k)
+                self.assertTrue(Path(v).exists(), f"Pre-seeded flake input path missing for {k}: {v}")
+                override_args.extend(["--override-input", key_to_input[k], f"path:{v}"])
+        self.assertEqual(found_keys, set(key_to_input.keys()))
+
+        with tempfile.TemporaryDirectory() as td:
+            writable_src = Path(td) / "flake-src"
+            shutil.copytree(src_dir, writable_src, symlinks=True)
+            subprocess.run(["chmod", "-R", "u+w", str(writable_src)], check=True)
+            offline_eval = subprocess.run(
+                [
+                    "nix",
+                    "eval",
+                    "--offline",
+                    "--no-update-lock-file",
+                    "--no-write-lock-file",
+                    "--raw",
+                    *override_args,
+                    f"{writable_src}#nixosConfigurations.ringo.config.boot.kernelPackages.kernel.modDirVersion",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(offline_eval.stdout.strip(), "7.4.0-ringo")
 
 
 if __name__ == "__main__":

@@ -1,28 +1,31 @@
 # 一時データの並列集計と一括削除 (cleanup-temp の Rust 版: apps/cleanup-temp-rs)。
 {
   lib,
-  rustPlatform,
+  fastCrane,
   pkg-config,
   sqlite,
   git,
   ...
 }:
 
-rustPlatform.buildRustPackage {
+let
+  srcDir = ../apps/cleanup-temp-rs;
+in
+fastCrane.mkFastPackage {
   pname = "cleanup-temp-rs";
   version = "1.0.0";
-  src = lib.cleanSourceWith {
-    src = ../apps/cleanup-temp-rs;
+  depsSrc = lib.cleanSourceWith {
+    src = srcDir;
+    name = "source";
     filter = path: type:
-      let
-        base = builtins.baseNameOf path;
-      in
-      base != "target" && lib.cleanSourceFilter path type;
+      builtins.baseNameOf path != "target" && lib.cleanSourceFilter path type;
+  };
+  src = lib.fileset.toSource {
+    root = srcDir;
+    fileset = lib.fileset.difference srcDir (lib.fileset.maybeMissing (srcDir + "/target"));
   };
 
-  cargoLock = {
-    lockFile = ../apps/cleanup-temp-rs/Cargo.lock;
-  };
+  cargoLock = ../apps/cleanup-temp-rs/Cargo.lock;
 
   nativeBuildInputs = [
     pkg-config
@@ -35,10 +38,6 @@ rustPlatform.buildRustPackage {
   nativeCheckInputs = [
     git
   ];
-
-  env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
-
-  doCheck = true;
 
   doInstallCheck = true;
   installCheckPhase = ''

@@ -687,5 +687,18 @@ pub fn flake_diff(old_lock: &Path, new_lock: &Path) -> Result<String, UpdateErro
         let new_short: String = new_rev.chars().take(12).collect();
         lines.push(format!("  {name}: {old_short} → {new_short}"));
     }
+    for name in ["nixpkgs-kernel", "crane"] {
+        let old_rev = old_val
+            .pointer(&format!("/nodes/{name}/locked/rev"))
+            .and_then(Value::as_str);
+        let new_rev = new_val
+            .pointer(&format!("/nodes/{name}/locked/rev"))
+            .and_then(Value::as_str);
+        if old_rev != new_rev {
+            let old_short: String = old_rev.map(|s| s.chars().take(12).collect()).unwrap_or_else(|| "none".to_string());
+            let new_short: String = new_rev.map(|s| s.chars().take(12).collect()).unwrap_or_else(|| "none".to_string());
+            lines.push(format!("  {name}: {old_short} → {new_short}"));
+        }
+    }
     Ok(lines.join("\n"))
 }

@@ -1,8 +1,8 @@
 # X ビューアー (GTK4 + libadwaita + WebKitGTK 6.0 Rust 版: apps/x-viewer-rs)。
 {
   lib,
-  rustPlatform,
-  pkg-config,
+  stdenvNoCC,
+  gtkWorkspaces,
   makeWrapper,
   wrapGAppsHook4,
   makeDesktopItem,
@@ -35,25 +35,27 @@ let
     startupWMClass = "org.nixos.XViewer";
     startupNotify = true;
   };
+
+  unwrapped = gtkWorkspaces.mkAppsGtkPackage {
+    pname = "x-viewer-rs-unwrapped";
+    version = "1.0.6";
+    memberDir = "x-viewer-rs";
+    memberPackage = "x-viewer-rs";
+    fileset = [
+      ../apps/x-viewer-rs/Cargo.toml
+      ../apps/x-viewer-rs/src
+      ../apps/x-viewer-rs/assets
+    ];
+  };
 in
-rustPlatform.buildRustPackage {
+stdenvNoCC.mkDerivation {
   pname = "x-viewer-rs";
   version = "1.0.6";
-  src = lib.cleanSourceWith {
-    src = ../apps/x-viewer-rs;
-    filter = path: type:
-      let
-        base = builtins.baseNameOf path;
-      in
-      base != "target" && lib.cleanSourceFilter path type;
-  };
-
-  cargoLock = {
-    lockFile = ../apps/x-viewer-rs/Cargo.lock;
-  };
+  dontUnpack = true;
+  dontBuild = true;
+  dontWrapGApps = true;
 
   nativeBuildInputs = [
-    pkg-config
     makeWrapper
     wrapGAppsHook4
     desktop-file-utils
@@ -78,12 +80,9 @@ rustPlatform.buildRustPackage {
     gst_all_1.gst-plugins-bad
   ];
 
-  env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
-
-  dontWrapGApps = true;
-  doCheck = true;
-
-  postInstall = ''
+  installPhase = ''
+    runHook preInstall
+    mkdir -p "$out/bin"
     install -Dm644 "${desktopItem}/share/applications/org.nixos.XViewer.desktop" \
       "$out/share/applications/org.nixos.XViewer.desktop"
 
@@ -93,10 +92,11 @@ rustPlatform.buildRustPackage {
       > "$out/share/icons/hicolor/512x512/apps/org.nixos.XViewer.png"
 
     desktop-file-validate "$out/share/applications/org.nixos.XViewer.desktop"
+    runHook postInstall
   '';
 
   preFixup = ''
-    makeWrapper "$out/bin/x-viewer-bin" "$out/bin/x-viewer" \
+    makeWrapper "${unwrapped}/bin/x-viewer-bin" "$out/bin/x-viewer" \
       --set-default GSK_RENDERER cairo \
       --set-default GDK_DISABLE "gl,vulkan,dmabuf" \
       --set-default WEBKIT_DISABLE_DMABUF_RENDERER 1 \
@@ -110,6 +110,10 @@ rustPlatform.buildRustPackage {
     "$out/bin/x-viewer" --self-check | grep -q '"ok":true'
     runHook postInstallCheck
   '';
+
+  passthru = {
+    tests = unwrapped.tests;
+  };
 
   meta = {
     mainProgram = "x-viewer";

@@ -4,7 +4,7 @@
 # Steam 起動オプション: steam-dual-gpu %command%
 {
   lib,
-  rustPlatform,
+  fastCrane,
   localPackages,
   gamemode,
   runCommandLocal,
@@ -22,33 +22,31 @@ let
                      'GAMEMODEAUTO_NAME="libgamemodeauto.so.0:libgamemode.so.0"'
     chmod +x "$out"
   '';
+  srcDir = ../apps/steam-dual-gpu-rs;
 in
-rustPlatform.buildRustPackage {
+fastCrane.mkFastPackage {
   pname = "steam-dual-gpu";
   version = "3.1.0";
 
-  src = lib.cleanSourceWith {
-    src = ../apps/steam-dual-gpu-rs;
+  depsSrc = lib.cleanSourceWith {
+    src = srcDir;
+    name = "source";
     filter = path: type:
-      let
-        base = builtins.baseNameOf path;
-      in
-      base != "target" && lib.cleanSourceFilter path type;
+      builtins.baseNameOf path != "target" && lib.cleanSourceFilter path type;
+  };
+  src = lib.fileset.toSource {
+    root = srcDir;
+    fileset = lib.fileset.difference srcDir (lib.fileset.maybeMissing (srcDir + "/target"));
   };
 
-  cargoLock = {
-    lockFile = ../apps/steam-dual-gpu-rs/Cargo.lock;
-  };
+  cargoLock = ../apps/steam-dual-gpu-rs/Cargo.lock;
 
   env = {
-    CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
     STEAM_DUAL_GPU_LAYER_DIR = "${localPackages.lsfg-vk-dual-gpu}/share/lsfg-vk-dual-gpu/implicit_layer.d";
     STEAM_DUAL_GPU_CLI = "${localPackages.lsfg-vk-dual-gpu}/bin/lsfg-vk-cli";
     STEAM_DUAL_GPU_GAMEMODERUN = "${steamGamemoderun}";
     STEAM_DUAL_GPU_VULKAN_LIB_DIR = "${lib.getLib vulkan-loader}/lib";
   };
-
-  doCheck = true;
 
   nativeInstallCheckInputs = [ file ];
   doInstallCheck = true;

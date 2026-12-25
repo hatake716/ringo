@@ -24,6 +24,8 @@ in
   nix.settings.max-jobs = maxJobsParsed;
   nix.settings.cores = if hiMem then hiCfg.nixCores else 4;
   nix.settings.auto-optimise-store = if hiMem then hiCfg.autoOptimiseStore else false;
+  nix.settings.keep-outputs = if hiMem then hiCfg.nixKeepOutputs else false;
+  nix.settings.keep-derivations = true;
   nix.settings.download-buffer-size = if hiMem then 134217728 else 33554432;
 
   # Ringo 独自パッケージの公開バイナリキャッシュ (GitHub Releases)。

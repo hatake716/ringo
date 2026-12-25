@@ -3,6 +3,10 @@
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
+  inputs.nixpkgs-kernel.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+  inputs.crane.url = "github:ipetkov/crane";
+
   inputs.home-manager = {
     url = "github:nix-community/home-manager/master";
     inputs.nixpkgs.follows = "nixpkgs";
@@ -10,9 +14,21 @@
 
   inputs.nix-flatpak.url = "github:gmodena/nix-flatpak";
 
-  outputs = { self, nixpkgs, home-manager, nix-flatpak }:
+  outputs = { self, nixpkgs, nixpkgs-kernel, home-manager, nix-flatpak, crane }:
     let
       lib = nixpkgs.lib;
+      kernelPkgs = import nixpkgs-kernel {
+        system = "x86_64-linux";
+        config = {
+          allowUnfree = true;
+          problems.handlers = {
+            libguestfs.broken = "warn";
+          };
+        };
+      };
+      mkOverlay = import ./pkgs/lib/mk-overlay.nix {
+        inherit crane kernelPkgs;
+      };
       ringoInstall = import ./lib/install-config.nix {
         inherit lib;
         configPath = ./ringo-install.json;
@@ -32,9 +48,7 @@
           };
         }
         {
-          nixpkgs.overlays = [
-            (import ./pkgs/overlay.nix)
-          ];
+          nixpkgs.overlays = lib.mkBefore [ mkOverlay ];
         }
         nix-flatpak.nixosModules.nix-flatpak
         home-manager.nixosModules.home-manager
@@ -129,7 +143,7 @@
                   libguestfs.broken = "warn";
                 };
               };
-              nixpkgs.overlays = [ (import ./pkgs/overlay.nix) ];
+              nixpkgs.overlays = lib.mkBefore [ mkOverlay ];
             }
             nix-flatpak.nixosModules.nix-flatpak
             home-manager.nixosModules.home-manager
@@ -194,7 +208,7 @@
       # Ringo OS hybrid UEFI / Legacy BIOS interactive installer ISO.
       installerConfig = nixpkgs.lib.nixosSystem {
         specialArgs = {
-          inherit nixpkgs home-manager nix-flatpak ringo8gbInstalledUefiJp ringo8gbInstalledUefiDualBoot ringo8gbInstalledBiosUs;
+          inherit nixpkgs nixpkgs-kernel crane home-manager nix-flatpak ringo8gbInstalledUefiJp ringo8gbInstalledUefiDualBoot ringo8gbInstalledBiosUs;
           ringo8gbSystem = standardPureConfig;
           spPkgs = spConfig.pkgs;
         };
@@ -207,16 +221,14 @@
                 libguestfs.broken = "warn";
               };
             };
-            nixpkgs.overlays = [
-              (import ./pkgs/overlay.nix)
-            ];
+            nixpkgs.overlays = lib.mkBefore [ mkOverlay ];
           }
           ./installer/iso.nix
         ];
       };
     in
     {
-      overlays.default = import ./pkgs/overlay.nix;
+      overlays.default = mkOverlay;
 
       # Reusable NixOS modules for importing Ringo into another NixOS flake.
       nixosModules =
@@ -234,7 +246,7 @@
               ./desktop
             ];
             _module.args.ringoInstall = lib.mkDefault defaultRingoInstall;
-            nixpkgs.overlays = [ (import ./pkgs/overlay.nix) ];
+            nixpkgs.overlays = lib.mkBefore [ mkOverlay ];
             ringo.spMode.enable = lib.mkDefault false;
             ringo.spMode.overridesFile = lib.mkDefault null;
           };
@@ -248,7 +260,7 @@
               ./desktop
             ];
             _module.args.ringoInstall = lib.mkDefault defaultRingoInstall;
-            nixpkgs.overlays = [ (import ./pkgs/overlay.nix) ];
+            nixpkgs.overlays = lib.mkBefore [ mkOverlay ];
             users.users.${defaultRingoInstall.userName}.isNormalUser = lib.mkDefault true;
             home-manager.useGlobalPkgs = lib.mkDefault true;
             home-manager.useUserPackages = lib.mkDefault true;
@@ -275,6 +287,33 @@
 
       checks.x86_64-linux = import ./pkgs/lib/checks.nix {
         pkgs = spConfig.pkgs;
+      };
+
+      devShells.x86_64-linux = {
+        default = spConfig.pkgs.mkShell {
+          packages = with spConfig.pkgs; [
+            cargo
+            rustc
+            rust-analyzer
+            clippy
+            pkg-config
+            mold
+            sccache
+            nix-fast-build
+          ];
+          shellHook = ''
+            export RUSTC_WRAPPER="${spConfig.pkgs.sccache}/bin/sccache"
+          '';
+        };
+        kernel = kernelPkgs.mkShell {
+          nativeBuildInputs =
+            (spConfig.pkgs.localPackages.linux-ringo.nativeBuildInputs or [ ])
+            ++ [
+              kernelPkgs.ccache
+              kernelPkgs.zstd
+              kernelPkgs.pahole
+            ];
+        };
       };
 
       nixosConfigurations = {

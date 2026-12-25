@@ -1,40 +1,40 @@
 # Ringo OS 対話型ターミナルインストーラー (apps/ringo-installer-rs)。
 {
   lib,
-  rustPlatform,
+  fastCrane,
   ...
 }:
 
-rustPlatform.buildRustPackage {
+let
+  srcDir = ../apps/ringo-installer-rs;
+in
+fastCrane.mkFastPackage {
   pname = "ringo-installer-rs";
-  version = "1.3.3";
+  version = "1.3.4";
 
-  src = lib.cleanSourceWith {
-    src = ../apps/ringo-installer-rs;
+  depsSrc = lib.cleanSourceWith {
+    src = srcDir;
+    name = "source";
     filter = path: type:
-      let
-        base = builtins.baseNameOf path;
-      in
-      base != "target" && lib.cleanSourceFilter path type;
+      builtins.baseNameOf path != "target" && lib.cleanSourceFilter path type;
+  };
+  src = lib.fileset.toSource {
+    root = srcDir;
+    fileset = lib.fileset.difference srcDir (lib.fileset.maybeMissing (srcDir + "/target"));
   };
 
-  cargoLock = {
-    lockFile = ../apps/ringo-installer-rs/Cargo.lock;
-  };
+  cargoLock = ../apps/ringo-installer-rs/Cargo.lock;
 
   env = {
-    CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
     RINGO_EMBLEM_GRID_PATH = "${../desktop/ringo/shell/ringo-common/assets/ringo-emblem-grid.txt}";
   };
-
-  doCheck = true;
 
   doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck
     test -x "$out/bin/ringo-installer"
     "$out/bin/ringo-installer" --help | grep -q -- --check-cpu
-    "$out/bin/ringo-installer" --version | grep -q "1.3.3"
+    "$out/bin/ringo-installer" --version | grep -q "1.3.4"
     "$out/bin/ringo-installer" --preview-banner | grep -q "Ringo OS Installer"
     runHook postInstallCheck
   '';

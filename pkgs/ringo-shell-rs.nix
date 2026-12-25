@@ -2,7 +2,7 @@
 {
   lib,
   stdenvNoCC,
-  rustPlatform,
+  fastCrane,
   pkg-config,
   gettext,
   wrapGAppsHook4,
@@ -58,10 +58,34 @@ let
     udev
   ];
 
-  unwrapped = rustPlatform.buildRustPackage {
+  shellDepsSrc = lib.cleanSourceWith {
+    src = ../desktop/ringo;
+    name = "source";
+    filter = path: type:
+      let
+        base = builtins.baseNameOf path;
+        rel = lib.removePrefix (toString ../desktop/ringo + "/") (toString path);
+      in
+      base != "target"
+      && lib.cleanSourceFilter path type
+      && (
+        rel == "shell"
+        || rel == "extensions"
+        || lib.hasPrefix "shell/ringo-shell-rs" rel
+        || lib.hasPrefix "shell/ringo-common" rel
+        || lib.hasPrefix "extensions/ringo-dock-rs" rel
+        || lib.hasPrefix "extensions/ringo-liquid-glass-rs" rel
+        || lib.hasPrefix "extensions/ringo-menu-bar-rs" rel
+        || lib.hasPrefix "extensions/ringo-global-menu-rs" rel
+        || lib.hasPrefix "extensions/ringo-notch-rs" rel
+      );
+  };
+
+  unwrapped = fastCrane.mkFastPackage {
     pname = "ringo-shell-rs-unwrapped";
     version = "0.1.0";
 
+    depsSrc = shellDepsSrc;
     src = lib.fileset.toSource {
       root = ../desktop/ringo;
       fileset = lib.fileset.difference
@@ -87,9 +111,7 @@ let
     };
     sourceRoot = "source/shell/ringo-shell-rs";
 
-    cargoLock = {
-      lockFile = ../desktop/ringo/shell/ringo-shell-rs/Cargo.lock;
-    };
+    cargoLock = ../desktop/ringo/shell/ringo-shell-rs/Cargo.lock;
 
     nativeBuildInputs = [
       pkg-config
@@ -123,10 +145,8 @@ let
       dbus
     ];
 
-    env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
-
-    # Integration test runs against the built binary in installCheckPhase.
-    cargoTestFlags = [ "--lib" "--bins" ];
+    cargoExtraArgs = "--locked --workspace";
+    cargoTestExtraArgs = "--locked --lib --bins";
 
     postFixup = ''
       oldRpath=$(patchelf --print-rpath "$out/bin/ringo-shell")
@@ -134,7 +154,6 @@ let
         "$out/bin/ringo-shell"
     '';
 
-    doCheck = true;
     doInstallCheck = false;
   };
 in

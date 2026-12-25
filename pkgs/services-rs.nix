@@ -22,34 +22,36 @@
 {
   pkgs,
   lib,
-  rustPlatform,
+  fastCrane,
   libvirt,
   ...
 }:
 
-rustPlatform.buildRustPackage {
+let
+  srcDir = ../apps/services-rs;
+in
+fastCrane.mkFastPackage {
   pname = "services-rs";
   version = "0.1.0";
-  src = lib.cleanSourceWith {
-    src = ../apps/services-rs;
+
+  depsSrc = lib.cleanSourceWith {
+    src = srcDir;
+    name = "source";
     filter = path: type:
-      let
-        base = builtins.baseNameOf path;
-      in
-      base != "target" && lib.cleanSourceFilter path type;
+      builtins.baseNameOf path != "target" && lib.cleanSourceFilter path type;
+  };
+  src = lib.fileset.toSource {
+    root = srcDir;
+    fileset = lib.fileset.difference srcDir (lib.fileset.maybeMissing (srcDir + "/target"));
   };
 
-  cargoLock = {
-    lockFile = ../apps/services-rs/Cargo.lock;
-  };
+  cargoLock = ../apps/services-rs/Cargo.lock;
+  cargoExtraArgs = "--locked --workspace";
+  cargoTestExtraArgs = "--locked --workspace";
 
   buildInputs = [
     libvirt
   ];
-
-  env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
-
-  doCheck = true;
 
   doInstallCheck = true;
   installCheckPhase = ''

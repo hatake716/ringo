@@ -49,6 +49,10 @@
       "kind": "local",
       "note": "ELECOM マウス設定 の Rust 版 (apps/elecom-mouse)。"
     },
+    "gamemode-ringo": {
+      "kind": "local",
+      "note": "Ringo パッチ済み GameMode (pkgs/patches/gamemode-*.patch)。"
+    },
     "google-calendar-rs": {
       "kind": "local",
       "note": "Google カレンダー Chromium ランチャーの Rust 版 (desktop/ringo/apps/web-launchers-rs/src/bin/google_calendar.rs)。"
@@ -80,6 +84,10 @@
     "linux-ringo": {
       "kind": "local",
       "note": "Ringo 専用 Linux 7.4 カーネル (Windows 11 対応 x86-64-v3 CPU 限定・ゲーム/応答性特化・純 Rust BORE-RS スケジューラ内蔵)。pkgs/linux-ringo.nix と pkgs/linux-ringo/ で管理。"
+    },
+    "looking-glass-client-ringo": {
+      "kind": "local",
+      "note": "Ringo パッチ済み Looking Glass クライアント (Ctrl+Shift エスケープ・.desktop 競合抑止)。"
     },
     "lsfg-vk-dual-gpu": {
       "kind": "manual",
@@ -189,6 +197,10 @@
       "kind": "local",
       "note": "UD-IQ4_XS-v31 用の Rust トークナイザー。語彙とトークン ID の互換性を Python 参照実装と比較する。"
     },
+    "sunshine-ringo": {
+      "kind": "local",
+      "note": "Ringo パッチ済み Sunshine ストリーミングサーバー (重複クライアント証明書修復)。"
+    },
     "system-manager-rs": {
       "kind": "local",
       "note": "システム管理 の Rust 版 (desktop/ringo/apps/gtk-apps-rs/crates/system-manager)。"
@@ -196,6 +208,10 @@
     "system-settings-rs": {
       "kind": "local",
       "note": "システム設定 の Rust 版 (desktop/ringo/apps/gtk-apps-rs/crates/system-settings)。"
+    },
+    "v4l2loopback-ringo": {
+      "kind": "local",
+      "note": "linux-ringo 向け depmod 競合除去済み v4l2loopback カーネルモジュール。"
     },
     "web-launchers-rs": {
       "kind": "local",

@@ -1,13 +1,21 @@
-{ lib, rustPlatform }:
+{ lib, fastCrane }:
 
-rustPlatform.buildRustPackage {
+let
+  srcDir = ../apps/strata-tokenizer-rs;
+in
+fastCrane.mkFastPackage {
   pname = "strata-tokenizer";
   version = "0.1.0";
-  src = lib.cleanSourceWith {
-    src = ../apps/strata-tokenizer-rs;
+  depsSrc = lib.cleanSourceWith {
+    src = srcDir;
+    name = "source";
     filter = path: type: builtins.baseNameOf path != "target" && lib.cleanSourceFilter path type;
   };
-  cargoLock.lockFile = ../apps/strata-tokenizer-rs/Cargo.lock;
+  src = lib.fileset.toSource {
+    root = srcDir;
+    fileset = lib.fileset.difference srcDir (lib.fileset.maybeMissing (srcDir + "/target"));
+  };
+  cargoLock = ../apps/strata-tokenizer-rs/Cargo.lock;
   doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck

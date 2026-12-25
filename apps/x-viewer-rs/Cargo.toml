@@ -13,9 +13,9 @@ path = "src/main.rs"
 webkit6 = { version = "0.4", features = ["v2_46"] }
 soup = { package = "soup3", version = "0.7" }
 javascriptcore = { package = "javascriptcore6", version = "0.4" }
-gtk = { package = "gtk4", version = "0.9", features = ["v4_10"] }
+gtk = { package = "gtk4", version = "0.9", features = ["v4_14"] }
 adw = { package = "libadwaita", version = "0.7", features = ["v1_7"] }
-gdk = { package = "gdk4", version = "0.9", features = ["v4_10"] }
+gdk = { package = "gdk4", version = "0.9", features = ["v4_14"] }
 gio = "0.20"
 glib = "0.20"
 libc = "0.2"
@@ -25,9 +25,3 @@ url = "2"
 
 [dev-dependencies]
 tempfile = "3"
-
-[profile.release]
-opt-level = 2
-lto = false
-codegen-units = 16
-strip = "symbols"

@@ -1754,28 +1754,9 @@ pub fn execute_install(
         &format!("Building & installing Ringo OS (#{config_name}) — this may take several minutes ..."),
     );
 
-    let mut override_args: Vec<String> = Vec::new();
-    if let Ok(env_text) = fs::read_to_string("/etc/ringo-installer/flake-inputs.env") {
-        for line in env_text.lines() {
-            if let Some((k, v)) = line.split_once('=') {
-                let path = v.trim();
-                if path.is_empty() || !Path::new(path).exists() {
-                    continue;
-                }
-                let input_name = match k.trim() {
-                    "NIXPKGS_PATH" => Some("nixpkgs"),
-                    "HOME_MANAGER_PATH" => Some("home-manager"),
-                    "NIX_FLATPAK_PATH" => Some("nix-flatpak"),
-                    _ => None,
-                };
-                if let Some(name) = input_name {
-                    override_args.push("--override-input".to_string());
-                    override_args.push(name.to_string());
-                    override_args.push(format!("path:{path}"));
-                }
-            }
-        }
-    }
+    let override_args = fs::read_to_string("/etc/ringo-installer/flake-inputs.env")
+        .map(|env_text| parse_flake_input_overrides(&env_text, |p| p.exists()))
+        .unwrap_or_default();
 
     let mut build_cmd = Command::new("nix");
     build_cmd.args([
@@ -1862,6 +1843,36 @@ pub fn execute_install(
         .status();
 
     Ok(PathBuf::from("/mnt/etc/nixos"))
+}
+
+fn parse_flake_input_overrides(
+    env_text: &str,
+    path_exists: impl Fn(&Path) -> bool,
+) -> Vec<String> {
+    let mut override_args = Vec::new();
+    for line in env_text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let path = v.trim();
+        if path.is_empty() || !path_exists(Path::new(path)) {
+            continue;
+        }
+        let input_name = match k.trim() {
+            "NIXPKGS_PATH" => Some("nixpkgs"),
+            "NIXPKGS_KERNEL_PATH" => Some("nixpkgs-kernel"),
+            "CRANE_PATH" => Some("crane"),
+            "HOME_MANAGER_PATH" => Some("home-manager"),
+            "NIX_FLATPAK_PATH" => Some("nix-flatpak"),
+            _ => None,
+        };
+        if let Some(name) = input_name {
+            override_args.push("--override-input".to_string());
+            override_args.push(name.to_string());
+            override_args.push(format!("path:{path}"));
+        }
+    }
+    override_args
 }
 
 #[cfg(test)]
@@ -2071,5 +2082,40 @@ NAME="nvme0n1p5" PATH="/dev/nvme0n1p5" SIZE="1073741824" TYPE="part" FSTYPE="ntf
             "processor\t: 0\nvendor_id\t: CentaurHauls\ncpu family\t: 7\nmodel\t\t: 59\nstepping\t: 0\nflags\t\t: {v3_flags}\n"
         );
         assert!(!parse_cpuinfo_text(&other_vendor).supported);
+    }
+
+    #[test]
+    fn flake_input_overrides_include_kernel_and_crane() {
+        let env_text = "\
+NIXPKGS_PATH=/nix/store/aaa-nixpkgs
+NIXPKGS_KERNEL_PATH=/nix/store/bbb-nixpkgs-kernel
+CRANE_PATH=/nix/store/ccc-crane
+HOME_MANAGER_PATH=/nix/store/ddd-home-manager
+NIX_FLATPAK_PATH=/nix/store/eee-nix-flatpak
+MISSING_INPUT=/nix/store/fff-missing
+EMPTY_INPUT=
+UNKNOWN_KEY=/nix/store/ggg-unknown
+";
+        let args = parse_flake_input_overrides(env_text, |p| !p.ends_with("fff-missing"));
+        assert_eq!(
+            args,
+            vec![
+                "--override-input",
+                "nixpkgs",
+                "path:/nix/store/aaa-nixpkgs",
+                "--override-input",
+                "nixpkgs-kernel",
+                "path:/nix/store/bbb-nixpkgs-kernel",
+                "--override-input",
+                "crane",
+                "path:/nix/store/ccc-crane",
+                "--override-input",
+                "home-manager",
+                "path:/nix/store/ddd-home-manager",
+                "--override-input",
+                "nix-flatpak",
+                "path:/nix/store/eee-nix-flatpak",
+            ]
+        );
     }
 }

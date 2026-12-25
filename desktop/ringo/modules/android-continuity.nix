@@ -34,21 +34,7 @@ let
   # Nautilus 拡張や kdeconnect-app は含まれないため、右クリックの「ファイル共有で送信…」
   # と項目が重複しない。
 
-  # v4l2loopback のパッケージには、カーネルツリーの modules.* インデックスファイルと
-  # 衝突する同名のメタデータが含まれる。NixOS の aggregate は後で depmod を再実行して
-  # 正しいインデックスを生成するため、ビルド環境のマージ段階でこれらのファイルを
-  # 除去する必要がある。
-  v4l2loopbackFixed = pkgs.symlinkJoin {
-    name = "v4l2loopback-fixed-${config.boot.kernelPackages.v4l2loopback.version}";
-    paths = [ config.boot.kernelPackages.v4l2loopback ];
-    postBuild = ''
-      module_dir="$out/lib/modules/${config.boot.kernelPackages.kernel.modDirVersion}"
-      test -d "$module_dir"
-      rm -f "$module_dir"/modules.*
-      test -f "$module_dir/updates/v4l2loopback.ko.xz"
-      test -f "$module_dir/updates/v4l2loopback.ko.cer"
-    '';
-  };
+  v4l2loopbackFixed = pkgs.localPackages.v4l2loopback-ringo;
 in
 lib.mkIf sp.features.androidContinuity {
   # 連係カメラ: 端末のカメラ映像を scrcpy が流し込む仮想カメラ。

@@ -2,37 +2,37 @@
 {
   pkgs,
   lib,
-  rustPlatform,
+  fastCrane,
   ...
 }:
 
-rustPlatform.buildRustPackage {
+let
+  srcDir = ../apps/package-update-rs;
+in
+fastCrane.mkFastPackage {
   pname = "package-update-rs";
   version = "0.1.0";
 
-  src = lib.cleanSourceWith {
-    src = ../apps/package-update-rs;
+  depsSrc = lib.cleanSourceWith {
+    src = srcDir;
+    name = "source";
     filter = path: type:
-      let
-        base = builtins.baseNameOf path;
-      in
-      base != "target" && lib.cleanSourceFilter path type;
+      builtins.baseNameOf path != "target" && lib.cleanSourceFilter path type;
+  };
+  src = lib.fileset.toSource {
+    root = srcDir;
+    fileset = lib.fileset.difference srcDir (lib.fileset.maybeMissing (srcDir + "/target"));
   };
 
-  cargoLock = {
-    lockFile = ../apps/package-update-rs/Cargo.lock;
-  };
+  cargoLock = ../apps/package-update-rs/Cargo.lock;
 
   nativeBuildInputs = [ pkgs.makeWrapper ];
-
-  env.CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0";
 
   postInstall = ''
     wrapProgram "$out/bin/package-update" \
       --suffix PATH : ${lib.makeBinPath [ pkgs.git pkgs.gnutar pkgs.gzip pkgs.nix ]}
   '';
 
-  doCheck = true;
   doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck

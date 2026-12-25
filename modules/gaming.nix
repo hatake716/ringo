@@ -61,14 +61,9 @@ lib.mkMerge [
     hardware.steam-hardware.enable = true;
     environment.systemPackages = lib.optionals isDualGpu [ steamDualGpu steamDualGpuDefaults ];
 
-    nixpkgs.overlays = [
+    nixpkgs.overlays = lib.mkAfter [
       (_final: prev: {
-        gamemode = prev.gamemode.overrideAttrs (old: {
-          patches = (old.patches or []) ++ [
-            ../pkgs/patches/gamemode-client-lifecycle.patch
-            ../pkgs/patches/gamemode-ioprio.patch
-          ];
-        });
+        gamemode = prev.localPackages.gamemode-ringo;
       })
     ];
 
@@ -112,9 +107,7 @@ lib.mkMerge [
     services.sunshine.autoStart = false;
     services.sunshine.capSysAdmin = true;
     services.sunshine.settings.port = sunshinePort;
-    services.sunshine.package = pkgs.sunshine.overrideAttrs (old: {
-      patches = (old.patches or []) ++ [ ../pkgs/patches/sunshine-repair-duplicate-client-certificates.patch ];
-    });
+    services.sunshine.package = pkgs.localPackages.sunshine-ringo;
     services.sunshine.openFirewall = false;
     networking.firewall.allowedTCPPorts = map (offset: sunshinePort + offset) [ (-5) 0 21 ];
     networking.firewall.allowedUDPPorts = map (offset: sunshinePort + offset) [ 9 10 11 13 21 ];

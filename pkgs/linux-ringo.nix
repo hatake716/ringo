@@ -250,6 +250,140 @@ buildLinux (
       MEDIA_RADIO_SUPPORT = lib.mkForce no;
       MEDIA_SDR_SUPPORT = lib.mkForce no;
       MEDIA_ATTACH = lib.mkForce (option no);
+      MEDIA_PCI_SUPPORT = lib.mkForce no;
+      MEDIA_PLATFORM_SUPPORT = lib.mkForce no;
+      V4L_PLATFORM_DRIVERS = lib.mkForce (option no);
+      V4L_MEM2MEM_DRIVERS = lib.mkForce (option no);
+      MEDIA_SUBDRV_AUTOSELECT = lib.mkForce no;
+      USB_VIDEO_CLASS = lib.mkForce module;
+      VIDEO_DEV = lib.mkForce module;
+
+      ## ---- ビルド高速化・モジュールスリム化 --------------------------------
+      # XZ より高速な ZSTD モジュール圧縮へ切り替え、不要な DWARF/BTF 生成を削減
+      MODULE_COMPRESS_XZ = lib.mkForce no;
+      MODULE_COMPRESS_ZSTD = lib.mkForce yes;
+
+      DEBUG_INFO_NONE = lib.mkForce yes;
+      DEBUG_INFO = lib.mkForce (option no);
+      DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT = lib.mkForce (option no);
+      DEBUG_INFO_REDUCED = lib.mkForce (option no);
+      DEBUG_INFO_BTF = lib.mkForce (option no);
+      DEBUG_INFO_BTF_MODULES = lib.mkForce (option no);
+      DEBUG_INFO_BTF_INLINE = lib.mkForce (option no);
+      GDB_SCRIPTS = lib.mkForce (option no);
+      NET_SCH_BPF = lib.mkForce (option no);
+      SCHED_CLASS_EXT = lib.mkForce (option no);
+
+      # 組込み/産業向けサブシステム (PC の USB HID / Audio / GPU / hwmon は維持)
+      MTD = lib.mkForce no;
+      MTD_COMPLEX_MAPPINGS = lib.mkForce (option no);
+      MTD_TESTS = lib.mkForce (option no);
+      USB_GADGET = lib.mkForce no;
+      USB_DWC2_DUAL_ROLE = lib.mkForce (option no);
+      USB_DWC3_DUAL_ROLE = lib.mkForce (option no);
+      U_SERIAL_CONSOLE = lib.mkForce (option no);
+      IIO = lib.mkForce no;
+      INPUT_TOUCHSCREEN = lib.mkForce no;
+      HID_MULTITOUCH = lib.mkForce module;
+
+      # エンタープライズ RAID / FC / SAS HBA 排除 (NVMe / AHCI / mdraid は維持)
+      MEGARAID_NEWGEN = lib.mkForce no;
+      MEGARAID_LEGACY = lib.mkForce (option no);
+      MEGARAID_SAS = lib.mkForce (option no);
+      FUSION = lib.mkForce no;
+      SCSI_SAS_ATA = lib.mkForce (option no);
+      SCSI_FC_ATTRS = lib.mkForce (option no);
+      SCSI_SAS_ATTRS = lib.mkForce (option no);
+      SCSI_MPT3SAS = lib.mkForce (option no);
+      SCSI_AACRAID = lib.mkForce (option no);
+      SCSI_HPSA = lib.mkForce (option no);
+      SCSI_SMARTPQI = lib.mkForce (option no);
+
+      # クラスタ・旧式ファイルシステム排除 (ext4/btrfs/xfs/f2fs/vfat/exfat/ntfs3/fuse/overlay/squashfs/cifs/nfs/9p/hfsplus は維持)
+      CEPH_FS = lib.mkForce no;
+      CEPH_FSCACHE = lib.mkForce (option no);
+      CEPH_FS_POSIX_ACL = lib.mkForce (option no);
+      OCFS2_FS = lib.mkForce no;
+      GFS2_FS = lib.mkForce no;
+      JFS_FS = lib.mkForce no;
+      JFS_POSIX_ACL = lib.mkForce (option no);
+      JFS_SECURITY = lib.mkForce (option no);
+      NILFS2_FS = lib.mkForce no;
+      MINIX_FS = lib.mkForce no;
+      AFS_FS = lib.mkForce no;
+      BCACHEFS_FS = lib.mkForce (option no);
+      HFS_FS = lib.mkForce (option no);
+      UFS_FS = lib.mkForce (option no);
+      SYSV_FS = lib.mkForce (option no);
+      ROMFS_FS = lib.mkForce (option no);
+      CRAMFS = lib.mkForce (option no);
+
+      # レガシー / データセンター向け NIC ベンダー排除
+      # (Intel / Realtek / Aquantia / Marvell / Broadcom / Atheros / AMD / ASIX / Qualcomm / Microsoft / MediaTek は維持)
+      NET_VENDOR_3COM = lib.mkForce (option no);
+      NET_VENDOR_8390 = lib.mkForce (option no);
+      NET_VENDOR_ADAPTEC = lib.mkForce (option no);
+      NET_VENDOR_ADI = lib.mkForce (option no);
+      NET_VENDOR_AGERE = lib.mkForce (option no);
+      NET_VENDOR_ALACRITECH = lib.mkForce (option no);
+      NET_VENDOR_ALIBABA = lib.mkForce (option no);
+      NET_VENDOR_AMAZON = lib.mkForce (option no);
+      NET_VENDOR_ARC = lib.mkForce (option no);
+      NET_VENDOR_BROCADE = lib.mkForce (option no);
+      NET_VENDOR_CADENCE = lib.mkForce (option no);
+      NET_VENDOR_CAVIUM = lib.mkForce (option no);
+      NET_VENDOR_CHELSIO = lib.mkForce (option no);
+      NET_VENDOR_CISCO = lib.mkForce (option no);
+      NET_VENDOR_CORTINA = lib.mkForce (option no);
+      NET_VENDOR_DAVICOM = lib.mkForce (option no);
+      NET_VENDOR_DEC = lib.mkForce (option no);
+      NET_VENDOR_DLINK = lib.mkForce (option no);
+      NET_VENDOR_EMULEX = lib.mkForce (option no);
+      NET_VENDOR_ENGLEDER = lib.mkForce (option no);
+      NET_VENDOR_EZCHIP = lib.mkForce (option no);
+      NET_VENDOR_FUNGIBLE = lib.mkForce (option no);
+      NET_VENDOR_GOOGLE = lib.mkForce (option no);
+      NET_VENDOR_HISILICON = lib.mkForce (option no);
+      NET_VENDOR_HUAWEI = lib.mkForce (option no);
+      NET_VENDOR_I825XX = lib.mkForce (option no);
+      NET_VENDOR_LITEX = lib.mkForce (option no);
+      NET_VENDOR_MELLANOX = lib.mkForce (option no);
+      NET_VENDOR_META = lib.mkForce (option no);
+      NET_VENDOR_MICREL = lib.mkForce (option no);
+      NET_VENDOR_MICROCHIP = lib.mkForce (option no);
+      NET_VENDOR_MICROSEMI = lib.mkForce (option no);
+      NET_VENDOR_MUCSE = lib.mkForce (option no);
+      NET_VENDOR_MYRI = lib.mkForce (option no);
+      NET_VENDOR_NATSEMI = lib.mkForce (option no);
+      NET_VENDOR_NEBULA_MATRIX = lib.mkForce (option no);
+      NET_VENDOR_NETRONOME = lib.mkForce (option no);
+      NET_VENDOR_NI = lib.mkForce (option no);
+      NET_VENDOR_NVIDIA = lib.mkForce (option no);
+      NET_VENDOR_OKI = lib.mkForce (option no);
+      NET_VENDOR_PENSANDO = lib.mkForce (option no);
+      NET_VENDOR_QLOGIC = lib.mkForce (option no);
+      NET_VENDOR_RDC = lib.mkForce (option no);
+      NET_VENDOR_RENESAS = lib.mkForce (option no);
+      NET_VENDOR_ROCKER = lib.mkForce (option no);
+      NET_VENDOR_SAMSUNG = lib.mkForce (option no);
+      NET_VENDOR_SEEQ = lib.mkForce (option no);
+      NET_VENDOR_SILAN = lib.mkForce (option no);
+      NET_VENDOR_SIS = lib.mkForce (option no);
+      NET_VENDOR_SMSC = lib.mkForce (option no);
+      NET_VENDOR_SOCIONEXT = lib.mkForce (option no);
+      NET_VENDOR_SOLARFLARE = lib.mkForce (option no);
+      NET_VENDOR_STMICRO = lib.mkForce (option no);
+      NET_VENDOR_SUN = lib.mkForce (option no);
+      NET_VENDOR_SYNOPSYS = lib.mkForce (option no);
+      NET_VENDOR_TEHUTI = lib.mkForce (option no);
+      NET_VENDOR_TI = lib.mkForce (option no);
+      NET_VENDOR_VERTEXCOM = lib.mkForce (option no);
+      NET_VENDOR_VIA = lib.mkForce (option no);
+      NET_VENDOR_WANGXUN = lib.mkForce (option no);
+      NET_VENDOR_WIZNET = lib.mkForce (option no);
+      NET_VENDOR_XILINX = lib.mkForce (option no);
+      NET_VENDOR_ZTE = lib.mkForce (option no);
+      DINGHAI = lib.mkForce (option no);
     };
 
     extraMeta = {
