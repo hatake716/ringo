@@ -3,12 +3,16 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 use adw::prelude::*;
 use ringo_term_config::config::{default_config_home, main_config_path, SubtitleMode, TitlebarStyle};
 use ringo_term_config::{Action, Config, SplitDir, SplitFocus, TerminalPalette};
+use ringo_term_widget::TerminalSessionOptions;
+use ringo_vt::PromptMarkKind;
 
+use crate::sidebar::{DirectorySidebar, SidebarCallbacks, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH};
 use crate::split::SplitNode;
 use crate::surface::TerminalSession;
 use crate::theme::ThemeCoordinator;
@@ -35,6 +39,13 @@ pub struct TerminalWindow {
     search_regex: gtk::ToggleButton,
     inspector_revealer: gtk::Revealer,
     inspector_body: gtk::Box,
+    sidebar: Rc<DirectorySidebar>,
+    sidebar_paned: gtk::Paned,
+    sidebar_toggle_btn: gtk::ToggleButton,
+    sidebar_visible: Cell<bool>,
+    sidebar_width: Cell<i32>,
+    sidebar_btn_guard: Cell<bool>,
+    last_observed_cwd: RefCell<Option<PathBuf>>,
     tabs: RefCell<Vec<Rc<TabEntry>>>,
 }
 
@@ -47,10 +58,17 @@ impl TerminalWindow {
     ) -> Rc<Self> {
         let cfg = theme.config.borrow().clone();
 
+        let base_w = cfg.window_width as i32 * 9;
+        let total_w = if cfg.ringo_sidebar {
+            base_w + cfg.ringo_sidebar_width
+        } else {
+            base_w
+        };
+
         let window = adw::ApplicationWindow::builder()
             .application(app)
             .title("ターミナル")
-            .default_width((cfg.window_width as i32 * 9).clamp(640, 1440))
+            .default_width(total_w.clamp(640, 1600))
             .default_height((cfg.window_height as i32 * 20).clamp(400, 960))
             .decorated(cfg.window_decoration)
             .build();
@@ -67,6 +85,13 @@ impl TerminalWindow {
         let header = adw::HeaderBar::new();
         header.add_css_class("ringo-term-header");
         header.set_title_widget(Some(&title_widget));
+
+        let sidebar_toggle_btn = gtk::ToggleButton::new();
+        sidebar_toggle_btn.set_icon_name("sidebar-show-symbolic");
+        sidebar_toggle_btn.set_active(cfg.ringo_sidebar);
+        sidebar_toggle_btn.set_can_focus(false);
+        sidebar_toggle_btn.set_tooltip_text(Some("ディレクトリツリーを表示/非表示 (Ctrl+Shift+B)"));
+        header.pack_start(&sidebar_toggle_btn);
 
         let new_tab_btn = gtk::Button::from_icon_name("tab-new-symbolic");
         new_tab_btn.set_tooltip_text(Some("新しいタブ (Ctrl+Shift+T)"));
@@ -141,14 +166,107 @@ impl TerminalWindow {
         inspector_scroll.set_child(Some(&inspector_body));
         inspector_revealer.set_child(Some(&inspector_scroll));
 
+        let start_cwd = initial_cwd
+            .clone()
+            .or_else(|| cfg.working_directory.as_ref().map(PathBuf::from))
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| PathBuf::from("/"));
+
+        let win_slot: Rc<RefCell<Option<Weak<TerminalWindow>>>> = Rc::new(RefCell::new(None));
+        let sidebar_cbs = SidebarCallbacks {
+            on_cd: {
+                let slot = Rc::clone(&win_slot);
+                Rc::new(move |path| {
+                    let Some(w) = slot.borrow().as_ref().and_then(Weak::upgrade) else {
+                        return;
+                    };
+                    if let Some(s) = w.active_session() {
+                        s.send_cd(&path);
+                        s.widget.grab_focus();
+                    }
+                    let w_poll = Rc::downgrade(&w);
+                    glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                        if let Some(w) = w_poll.upgrade() {
+                            w.poll_active_cwd();
+                        }
+                    });
+                })
+            },
+            on_insert_path: {
+                let slot = Rc::clone(&win_slot);
+                Rc::new(move |path| {
+                    if let Some(w) = slot.borrow().as_ref().and_then(Weak::upgrade) {
+                        if let Some(s) = w.active_session() {
+                            s.insert_paths(&[path]);
+                        }
+                    }
+                })
+            },
+            on_open_new_tab: {
+                let slot = Rc::clone(&win_slot);
+                Rc::new(move |path| {
+                    if let Some(w) = slot.borrow().as_ref().and_then(Weak::upgrade) {
+                        w.add_tab(Some(path), None);
+                    }
+                })
+            },
+            on_copy_path: {
+                let slot = Rc::clone(&win_slot);
+                Rc::new(move |path| {
+                    if let Some(w) = slot.borrow().as_ref().and_then(Weak::upgrade) {
+                        w.window.clipboard().set_text(&path.to_string_lossy());
+                        if let Some(s) = w.active_session() {
+                            s.widget.grab_focus();
+                        }
+                    }
+                })
+            },
+            on_open_in_files: Rc::new(move |path| {
+                let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+            }),
+            on_refocus_terminal: {
+                let slot = Rc::clone(&win_slot);
+                Rc::new(move || {
+                    if let Some(w) = slot.borrow().as_ref().and_then(Weak::upgrade) {
+                        if let Some(s) = w.active_session() {
+                            s.widget.grab_focus();
+                        }
+                    }
+                })
+            },
+        };
+
+        let init_pal = theme.effective_palette();
+        let sidebar = DirectorySidebar::new(
+            &start_cwd,
+            cfg.ringo_sidebar_show_siblings,
+            init_pal.accent_bg,
+            theme.dark.get(),
+            sidebar_cbs,
+        );
+        sidebar.widget().set_visible(cfg.ringo_sidebar);
+
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(&tab_view));
         overlay.add_overlay(&search_revealer);
 
+        let sidebar_paned = gtk::Paned::new(gtk::Orientation::Horizontal);
+        sidebar_paned.set_hexpand(true);
+        sidebar_paned.set_vexpand(true);
+        sidebar_paned.set_wide_handle(false);
+        sidebar_paned.set_start_child(Some(sidebar.widget()));
+        sidebar_paned.set_end_child(Some(&overlay));
+        sidebar_paned.set_resize_start_child(false);
+        sidebar_paned.set_shrink_start_child(false);
+        sidebar_paned.set_resize_end_child(true);
+        sidebar_paned.set_shrink_end_child(false);
+        sidebar_paned.set_position(cfg.ringo_sidebar_width);
+
         let content_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         content_row.set_hexpand(true);
         content_row.set_vexpand(true);
-        content_row.append(&overlay);
+        content_row.append(&sidebar_paned);
         content_row.append(&inspector_revealer);
 
         let toolbar_view = adw::ToolbarView::new();
@@ -174,8 +292,39 @@ impl TerminalWindow {
             search_regex: search_regex.clone(),
             inspector_revealer: inspector_revealer.clone(),
             inspector_body,
+            sidebar,
+            sidebar_paned: sidebar_paned.clone(),
+            sidebar_toggle_btn: sidebar_toggle_btn.clone(),
+            sidebar_visible: Cell::new(cfg.ringo_sidebar),
+            sidebar_width: Cell::new(cfg.ringo_sidebar_width),
+            sidebar_btn_guard: Cell::new(false),
+            last_observed_cwd: RefCell::new(Some(start_cwd)),
             tabs: RefCell::new(Vec::new()),
         });
+        *win_slot.borrow_mut() = Some(Rc::downgrade(&win));
+
+        // Wire sidebar toggle and resize tracking
+        {
+            let w = Rc::downgrade(&win);
+            sidebar_toggle_btn.connect_toggled(move |b| {
+                if let Some(w) = w.upgrade() {
+                    if !w.sidebar_btn_guard.get() {
+                        w.set_sidebar_visible(b.is_active());
+                    }
+                }
+            });
+        }
+        {
+            let w = Rc::downgrade(&win);
+            sidebar_paned.connect_position_notify(move |p| {
+                if let Some(w) = w.upgrade() {
+                    if w.sidebar_visible.get() {
+                        w.sidebar_width
+                            .set(p.position().clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH));
+                    }
+                }
+            });
+        }
 
         // Wire buttons
         {
@@ -248,6 +397,7 @@ impl TerminalWindow {
             tab_view.connect_selected_page_notify(move |_| {
                 if let Some(w) = w.upgrade() {
                     w.refresh_title();
+                    w.sync_sidebar_cwd(false);
                     if let Some(tab) = w.active_tab() {
                         tab.active_session.borrow().widget.grab_focus();
                     }
@@ -281,7 +431,72 @@ impl TerminalWindow {
         }
 
         win.add_tab(initial_cwd, initial_cmd);
+
+        // Periodic CWD poller for non-OSC7 shells / subshells
+        {
+            let w_poll = Rc::downgrade(&win);
+            glib::timeout_add_local(Duration::from_millis(350), move || {
+                let Some(w) = w_poll.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                w.poll_active_cwd();
+                glib::ControlFlow::Continue
+            });
+        }
+
         win
+    }
+
+    fn set_sidebar_visible(&self, show: bool) {
+        self.sidebar_visible.set(show);
+        self.sidebar.widget().set_visible(show);
+        if self.sidebar_toggle_btn.is_active() != show {
+            self.sidebar_btn_guard.set(true);
+            self.sidebar_toggle_btn.set_active(show);
+            self.sidebar_btn_guard.set(false);
+        }
+        if show {
+            self.sidebar_paned.set_position(self.sidebar_width.get());
+            self.sync_sidebar_cwd(true);
+        }
+        if let Some(s) = self.active_session() {
+            s.widget.grab_focus();
+        }
+    }
+
+    fn poll_active_cwd(&self) {
+        let Some(dir) = self.active_session().and_then(|s| s.state.borrow().current_cwd()) else {
+            return;
+        };
+        let changed = self
+            .last_observed_cwd
+            .borrow()
+            .as_ref()
+            .map(|prev| prev != &dir)
+            .unwrap_or(true);
+        if changed {
+            *self.last_observed_cwd.borrow_mut() = Some(dir.clone());
+            self.refresh_title();
+            self.sidebar.set_cwd(&dir);
+        }
+    }
+
+    fn sync_sidebar_cwd(&self, refresh_existing: bool) {
+        let Some(dir) = self.active_session().and_then(|s| s.state.borrow().current_cwd()) else {
+            return;
+        };
+        let changed = self
+            .last_observed_cwd
+            .borrow()
+            .as_ref()
+            .map(|prev| prev != &dir)
+            .unwrap_or(true);
+        if changed {
+            *self.last_observed_cwd.borrow_mut() = Some(dir.clone());
+            self.sidebar.set_cwd(&dir);
+        } else if refresh_existing {
+            self.sidebar.refresh(false);
+        }
     }
 
     fn apply_live_theme(&self, pal: &TerminalPalette, cfg: &Config, tint: f64) {
@@ -298,6 +513,8 @@ impl TerminalWindow {
                 s.recompute_font();
             }
         }
+        self.sidebar
+            .set_theme_colors(pal.accent_bg, self.theme.dark.get());
         if self.inspector_revealer.reveals_child() {
             self.refresh_inspector();
         }
@@ -380,6 +597,7 @@ impl TerminalWindow {
             }
             if let Some(w) = w_focus.upgrade() {
                 w.refresh_title();
+                w.sync_sidebar_cwd(false);
                 if w.inspector_revealer.reveals_child() {
                     w.refresh_inspector();
                 }
@@ -397,8 +615,19 @@ impl TerminalWindow {
         let on_cwd = Box::new(move |_c: &str| {
             if let Some(w) = w_cwd.upgrade() {
                 w.refresh_title();
+                w.sync_sidebar_cwd(false);
             }
         });
+
+        let w_prompt = Rc::downgrade(self);
+        let on_prompt_mark: Box<dyn Fn(PromptMarkKind, Option<i32>)> =
+            Box::new(move |kind, _exit_code| {
+                if matches!(kind, PromptMarkKind::CommandEnd) {
+                    if let Some(w) = w_prompt.upgrade() {
+                        w.sync_sidebar_cwd(true);
+                    }
+                }
+            });
 
         let w_exit = Rc::downgrade(self);
         let holder_exit = Rc::clone(&holder);
@@ -408,7 +637,14 @@ impl TerminalWindow {
             }
         });
 
-        let session = TerminalSession::new(cfg, pal, tint, cwd, cmd, on_action, on_focus, on_title, on_cwd, on_exit);
+        let opts = TerminalSessionOptions {
+            extra_env: Vec::new(),
+            on_prompt_mark: Some(on_prompt_mark),
+            show_split_menu_items: true,
+        };
+        let session = TerminalSession::new_with_options(
+            cfg, pal, tint, cwd, cmd, opts, on_action, on_focus, on_title, on_cwd, on_exit,
+        );
         *holder.borrow_mut() = Some(Rc::clone(&session));
         session
     }
@@ -437,6 +673,7 @@ impl TerminalWindow {
         self.tab_view.set_selected_page(&page);
         session.widget.grab_focus();
         self.refresh_title();
+        self.sync_sidebar_cwd(false);
         page
     }
 
@@ -602,6 +839,7 @@ impl TerminalWindow {
             ("フォントサイズをリセット", "Ctrl+0", Action::ResetFontSize),
             ("全画面切替", "Ctrl+Enter", Action::ToggleFullscreen),
             ("透過切替", "", Action::ToggleBackgroundOpacity),
+            ("ディレクトリツリー（サイドバー）", "Ctrl+Shift+B", Action::ToggleSidebar),
             ("ターミナルインスペクター", "Ctrl+Shift+I", Action::ToggleInspector),
             ("設定ファイルを開く", "Ctrl+,", Action::OpenConfig),
             ("設定・アクセントを再読込", "Ctrl+Shift+,", Action::ReloadConfig),
@@ -817,6 +1055,9 @@ impl TerminalWindow {
                 let show = !self.inspector_revealer.reveals_child();
                 self.inspector_revealer.set_reveal_child(show);
                 if show { self.refresh_inspector(); }
+            }
+            Action::ToggleSidebar => {
+                self.set_sidebar_visible(!self.sidebar_visible.get());
             }
             Action::ToggleBackgroundOpacity => if let Some(s) = self.active_session() {
                 let mut st = s.state.borrow_mut();

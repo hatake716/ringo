@@ -104,11 +104,16 @@ fn glass_chrome_css(tint: f64, divider_light: &str, divider_dark: &str) -> Strin
     let t = if tint.is_finite() { tint.clamp(0.0, 1.0) } else { 0.5 };
     let light_a = (0.62 + 0.35 * t).clamp(0.55, 0.97);
     let dark_a = (0.72 + 0.25 * t).clamp(0.65, 0.97);
+    let sidebar_light_a = (0.68 + 0.28 * t).clamp(0.60, 0.96);
+    let sidebar_dark_a = (0.70 + 0.26 * t).clamp(0.62, 0.96);
     format!(
         "/* Liquid Glass chrome tint */\n\
          .ringo-term-header,\n\
          tabbar.ringo-term-tabbar {{\n\
            background-color: rgba(246, 246, 248, {light_a:.3});\n\
+         }}\n\
+         .ringo-term-sidebar {{\n\
+           background-color: rgba(242, 242, 246, {sidebar_light_a:.3});\n\
          }}\n\
          paned > separator {{\n\
            background-color: {divider_light};\n\
@@ -117,6 +122,9 @@ fn glass_chrome_css(tint: f64, divider_light: &str, divider_dark: &str) -> Strin
            .ringo-term-header,\n\
            tabbar.ringo-term-tabbar {{\n\
              background-color: rgba(30, 32, 42, {dark_a:.3});\n\
+           }}\n\
+           .ringo-term-sidebar {{\n\
+             background-color: rgba(26, 28, 38, {sidebar_dark_a:.3});\n\
            }}\n\
            paned > separator {{\n\
              background-color: {divider_dark};\n\

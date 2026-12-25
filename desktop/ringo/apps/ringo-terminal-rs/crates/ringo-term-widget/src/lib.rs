@@ -224,16 +224,28 @@ impl SurfaceState {
     }
 
     pub fn current_cwd(&self) -> Option<PathBuf> {
-        if let Some(ref c) = self.terminal.cwd {
-            let p = PathBuf::from(c);
-            if p.is_dir() {
-                return Some(p);
+        let proc_cwd = self
+            .pty
+            .as_ref()
+            .and_then(|pty| foreground_cwd(pty.master_fd(), pty.child_pid()));
+        let osc_cwd = self
+            .terminal
+            .cwd
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+        match (osc_cwd, proc_cwd) {
+            (Some(osc), Some(proc_p)) => {
+                if paths_equal(&osc, &proc_p) {
+                    Some(osc)
+                } else {
+                    Some(proc_p)
+                }
             }
+            (None, Some(proc_p)) => Some(proc_p),
+            (Some(osc), None) => Some(osc),
+            (None, None) => None,
         }
-        if let Some(ref pty) = self.pty {
-            return foreground_cwd(pty.master_fd(), pty.child_pid());
-        }
-        None
     }
 
     pub fn apply_palette(&mut self, pal: &TerminalPalette) {
@@ -2048,6 +2060,7 @@ fn show_context_menu(
         ("左右に分割", Action::NewSplit(ringo_term_config::SplitDir::Right)),
         ("上下に分割", Action::NewSplit(ringo_term_config::SplitDir::Down)),
         ("コマンドパレット...", Action::ToggleCommandPalette),
+        ("ディレクトリツリー", Action::ToggleSidebar),
         ("インスペクター", Action::ToggleInspector),
         ("設定を開く", Action::OpenConfig),
         ("画面をクリア", Action::ClearScreen),

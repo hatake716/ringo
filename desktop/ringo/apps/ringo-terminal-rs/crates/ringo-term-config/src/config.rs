@@ -126,6 +126,9 @@ pub struct Config {
     pub gtk_custom_css: Vec<String>,
     pub ringo_accent_sync: bool,
     pub ringo_glass_tint_sync: bool,
+    pub ringo_sidebar: bool,
+    pub ringo_sidebar_width: i32,
+    pub ringo_sidebar_show_siblings: bool,
     pub keybinds: Vec<KeyBinding>,
     pub config_warnings: Vec<String>,
     pub loaded_files: Vec<PathBuf>,
@@ -181,6 +184,9 @@ impl Default for Config {
             gtk_custom_css: Vec::new(),
             ringo_accent_sync: true,
             ringo_glass_tint_sync: true,
+            ringo_sidebar: true,
+            ringo_sidebar_width: 240,
+            ringo_sidebar_show_siblings: false,
             keybinds: default_keybindings(),
             config_warnings: Vec::new(),
             loaded_files: Vec::new(),
@@ -490,6 +496,15 @@ impl Config {
             }
             "ringo-accent-sync" => self.ringo_accent_sync = parse_bool(val, true),
             "ringo-glass-tint-sync" => self.ringo_glass_tint_sync = parse_bool(val, true),
+            "ringo-sidebar" => self.ringo_sidebar = parse_bool(val, true),
+            "ringo-sidebar-width" => {
+                if let Ok(n) = val.parse::<i32>() {
+                    self.ringo_sidebar_width = n.clamp(170, 480);
+                }
+            }
+            "ringo-sidebar-show-siblings" => {
+                self.ringo_sidebar_show_siblings = parse_bool(val, false);
+            }
             "keybind" => {
                 if val.is_empty() || val == "clear" {
                     self.keybinds.clear();
@@ -567,6 +582,15 @@ impl Config {
         out.push_str(&format!(
             "ringo-glass-tint-sync = {}\n",
             self.ringo_glass_tint_sync
+        ));
+        out.push_str(&format!("ringo-sidebar = {}\n", self.ringo_sidebar));
+        out.push_str(&format!(
+            "ringo-sidebar-width = {}\n",
+            self.ringo_sidebar_width
+        ));
+        out.push_str(&format!(
+            "ringo-sidebar-show-siblings = {}\n",
+            self.ringo_sidebar_show_siblings
         ));
         if let Some(ref t) = self.theme {
             out.push_str(&format!("theme = {t}\n"));
@@ -668,5 +692,30 @@ mod tests {
         assert!(text.contains("font-family = Migu 1M"));
         assert!(text.contains("macos-titlebar-style = tabs"));
         assert!(text.contains("ringo-accent-sync = true"));
+    }
+
+    #[test]
+    fn sidebar_config_defaults_and_parsing() {
+        let defaults = Config::default();
+        assert!(defaults.ringo_sidebar);
+        assert_eq!(defaults.ringo_sidebar_width, 240);
+        assert!(!defaults.ringo_sidebar_show_siblings);
+
+        let parsed = Config::parse_str(
+            "ringo-sidebar = false\nringo-sidebar-width = 320\nringo-sidebar-show-siblings = true\n",
+        );
+        assert!(!parsed.ringo_sidebar);
+        assert_eq!(parsed.ringo_sidebar_width, 320);
+        assert!(parsed.ringo_sidebar_show_siblings);
+
+        let clamped_low = Config::parse_str("ringo-sidebar-width = 50\n");
+        assert_eq!(clamped_low.ringo_sidebar_width, 170);
+        let clamped_high = Config::parse_str("ringo-sidebar-width = 999\n");
+        assert_eq!(clamped_high.ringo_sidebar_width, 480);
+
+        let shown = parsed.format_show_config();
+        assert!(shown.contains("ringo-sidebar = false\n"));
+        assert!(shown.contains("ringo-sidebar-width = 320\n"));
+        assert!(shown.contains("ringo-sidebar-show-siblings = true\n"));
     }
 }

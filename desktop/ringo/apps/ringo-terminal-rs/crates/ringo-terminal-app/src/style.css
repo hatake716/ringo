@@ -37,6 +37,86 @@ tabbar.ringo-term-tabbar tab:checked {
   padding: 12px;
 }
 
+.ringo-term-sidebar {
+  background-color: rgba(242, 242, 246, 0.82);
+  border-right: 1px solid rgba(0, 0, 0, 0.09);
+}
+
+.ringo-term-sidebar-header {
+  padding: 6px 8px 4px 10px;
+}
+
+.ringo-term-sidebar-title {
+  font-size: 0.82rem;
+  font-weight: 600;
+  opacity: 0.85;
+}
+
+.ringo-term-sidebar-path {
+  padding: 0 10px 6px 10px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.07);
+  opacity: 0.72;
+}
+
+button.ringo-term-sidebar-btn {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 2px;
+  border-radius: 6px;
+}
+
+button.ringo-term-sidebar-btn:checked {
+  background-color: alpha(@accent_bg_color, 0.18);
+  color: @accent_color;
+}
+
+list.ringo-term-tree-list {
+  background-color: transparent;
+  padding: 4px 0;
+}
+
+list.ringo-term-tree-list > row.ringo-term-tree-row {
+  padding: 0;
+  margin: 0;
+  min-height: 24px;
+  background-color: transparent;
+}
+
+button.ringo-term-tree-expander {
+  min-width: 18px;
+  min-height: 22px;
+  padding: 0;
+  margin: 0;
+  border-radius: 4px;
+}
+
+button.ringo-term-tree-item {
+  min-height: 24px;
+  padding: 2px 8px 2px 4px;
+  margin: 1px 6px 1px 0;
+  border-radius: 6px;
+  font-weight: 400;
+}
+
+button.ringo-term-tree-item.is-ancestor {
+  font-weight: 500;
+}
+
+button.ringo-term-tree-item.is-current {
+  background-color: alpha(@accent_bg_color, 0.18);
+  color: @accent_color;
+  font-weight: 600;
+}
+
+button.ringo-term-tree-item.is-hidden {
+  opacity: 0.65;
+}
+
+.ringo-term-tree-truncated {
+  padding: 2px 8px;
+  opacity: 0.6;
+}
+
 .ringo-term-swatch {
   border-radius: 4px;
   min-width: 18px;
@@ -85,6 +165,25 @@ paned > separator {
   .ringo-term-inspector {
     background-color: rgba(28, 30, 40, 0.90);
     border-left: 1px solid rgba(255, 255, 255, 0.10);
+  }
+
+  .ringo-term-sidebar {
+    background-color: rgba(26, 28, 38, 0.82);
+    border-right: 1px solid rgba(255, 255, 255, 0.09);
+  }
+
+  .ringo-term-sidebar-path {
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  }
+
+  button.ringo-term-sidebar-btn:checked {
+    background-color: alpha(@accent_bg_color, 0.26);
+    color: @accent_color;
+  }
+
+  button.ringo-term-tree-item.is-current {
+    background-color: alpha(@accent_bg_color, 0.26);
+    color: @accent_color;
   }
 
   .ringo-term-swatch {

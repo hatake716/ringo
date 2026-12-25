@@ -119,13 +119,29 @@ let
       notIgnored && isAllowed;
   };
 
+  sanitizedOverlaySrc = lib.cleanSourceWith {
+    src = ../public-sync/overlay;
+    filter = path: type:
+      let
+        rootPrefix = toString ../public-sync/overlay + "/";
+        rel = lib.removePrefix rootPrefix (toString path);
+        base = builtins.baseNameOf path;
+        topDir = builtins.head (lib.splitString "/" rel);
+      in
+      topDir != ".github"
+      && !(builtins.elem base [ ".git" "__pycache__" ])
+      && !(lib.hasSuffix ".pyc" base)
+      && !(lib.hasSuffix ".pyo" base)
+      && lib.cleanSourceFilter path type;
+  };
+
   sanitizedFlakeSrc =
     pkgs.runCommandLocal "ringo-installer-flake-src" { } (''
       mkdir -p "$out"
       cp -a ${rawSanitizedFlakeSrc}/. "$out/"
       chmod -R u+w "$out"
     '' + lib.optionalString hasPublicOverlay ''
-      cp -a --no-preserve=ownership ${lib.cleanSource ../public-sync/overlay}/. "$out/"
+      cp -a --no-preserve=ownership ${sanitizedOverlaySrc}/. "$out/"
       chmod -R u+w "$out"
     '');
 

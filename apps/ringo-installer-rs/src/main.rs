@@ -1235,7 +1235,8 @@ fn show_complete(
     };
     let mut desc = if dry_run {
         format!(
-            "Dry-run JSON files written to:\n  {}/ringo-install.json\n  {}/sp-mode-overrides.json",
+            "Dry-run JSON files written to:\n  {}/ringo-install.json\n  {}/sp-mode-overrides.json\n  {}/.ringo-upstream.json",
+            out_dir.display(),
             out_dir.display(),
             out_dir.display()
         )

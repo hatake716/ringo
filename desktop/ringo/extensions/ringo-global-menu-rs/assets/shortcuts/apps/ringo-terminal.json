@@ -45,6 +45,7 @@
         {"label": "Reset Font Size", "shortcut": "<Ctrl>0"},
         {"label": "Toggle Fullscreen", "shortcut": "<Ctrl>Return"},
         {"label": "Toggle Command Palette", "shortcut": "<Ctrl><Shift>P"},
+        {"label": "Toggle Directory Sidebar", "shortcut": "<Ctrl><Shift>B"},
         {"label": "Toggle Terminal Inspector", "shortcut": "<Ctrl><Shift>I"},
         {"label": "Reload Config", "shortcut": "<Ctrl><Shift>,"}
       ]

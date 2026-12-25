@@ -61,6 +61,7 @@ pub enum Action {
     ToggleMaximize,
     ToggleCommandPalette,
     ToggleInspector,
+    ToggleSidebar,
     OpenConfig,
     ReloadConfig,
     ToggleBackgroundOpacity,
@@ -116,6 +117,7 @@ impl Action {
             "toggle_fullscreen",
             "toggle_command_palette",
             "toggle_inspector",
+            "toggle_sidebar",
             "toggle_background_opacity",
             "open_config",
             "reload_config",
@@ -209,6 +211,7 @@ impl Action {
             "toggle_maximize" => Some(Self::ToggleMaximize),
             "toggle_command_palette" => Some(Self::ToggleCommandPalette),
             "toggle_inspector" => Some(Self::ToggleInspector),
+            "toggle_sidebar" => Some(Self::ToggleSidebar),
             "toggle_background_opacity" => Some(Self::ToggleBackgroundOpacity),
             "open_config" => Some(Self::OpenConfig),
             "reload_config" => Some(Self::ReloadConfig),
@@ -352,6 +355,7 @@ pub fn default_keybindings() -> Vec<KeyBinding> {
         "ctrl+shift+comma=reload_config",
         "ctrl+shift+p=toggle_command_palette",
         "ctrl+shift+i=toggle_inspector",
+        "ctrl+shift+b=toggle_sidebar",
         "ctrl+plus=increase_font_size:1",
         "ctrl+equal=increase_font_size:1",
         "ctrl+minus=decrease_font_size:1",
@@ -391,4 +395,18 @@ pub fn default_keybindings() -> Vec<KeyBinding> {
         .iter()
         .filter_map(|e| KeyBinding::parse(e))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_sidebar_action_and_default_keybind() {
+        assert_eq!(Action::parse("toggle_sidebar"), Some(Action::ToggleSidebar));
+        assert!(Action::all_names().contains(&"toggle_sidebar"));
+        assert!(default_keybindings().iter().any(|kb| {
+            kb.raw == "ctrl+shift+b=toggle_sidebar" && kb.action == Action::ToggleSidebar
+        }));
+    }
 }

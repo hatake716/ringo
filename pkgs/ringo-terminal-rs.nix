@@ -147,6 +147,22 @@ if status is-interactive
     __ringo_osc7
 end
 FISHEOF
+    mkdir -p "$out/share/fish/vendor_conf.d"
+    cat > "$out/share/fish/vendor_conf.d/ringo-terminal.fish" <<'FISHEOF'
+if status is-interactive; and test "$TERM_PROGRAM" = "ringo-terminal"; and not set -q RINGO_FILES_TERMINAL
+    function __ringo_osc7 --on-variable PWD
+        printf '\033]7;file://%s%s\007' (hostname) (string escape --style=url -- "$PWD")
+    end
+    function __ringo_prompt_start --on-event fish_prompt
+        set -l last_status $status
+        printf '\033]133;D;%d\007\033]133;A\007' $last_status
+    end
+    function __ringo_preexec --on-event fish_preexec
+        printf '\033]133;C\007'
+    end
+    __ringo_osc7
+end
+FISHEOF
     runHook postInstall
   '';
 
@@ -171,6 +187,7 @@ FISHEOF
     "$out/bin/ringo-terminal" --version
     "$out/bin/ringo-terminal" +version
     "$out/bin/ringo-terminal" +list-actions | grep -q 'copy_to_clipboard'
+    "$out/bin/ringo-terminal" +list-actions | grep -q 'toggle_sidebar'
     "$out/bin/ringo-terminal" +list-themes | grep -q 'TokyoNight'
     "$out/bin/ringo-terminal" +validate-config
     xvfb-run -a env LANG=ja_JP.UTF-8 GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none ADW_DISABLE_PORTAL=1 \

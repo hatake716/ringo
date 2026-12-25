@@ -1,5 +1,6 @@
 //! `ringo-terminal` — Pure-Rust Ghostty-compatible terminal emulator optimized for Ringo.
 
+mod sidebar;
 mod split;
 mod surface;
 mod theme;

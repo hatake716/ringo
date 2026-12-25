@@ -154,12 +154,12 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/screenshots/08-installer.png" alt="Ringo OS 対話型ターミナルインストーラー v1.3.0" width="100%" />
+  <img src="docs/assets/screenshots/08-installer.png" alt="Ringo OS 対話型ターミナルインストーラー v1.3.1" width="100%" />
   <br />
-  <sub>Ringo OS 対話型ターミナルインストーラー v1.3.0（Step 1〜7・ピクセルアートロゴ＆背景・外部クレート 0 の純 Rust 実装・約 5.5 GiB ハイブリッド ISO）</sub>
+  <sub>Ringo OS 対話型ターミナルインストーラー v1.3.1（Step 1〜7・ピクセルアートロゴ＆背景・外部クレート 0 の純 Rust 実装・約 5.5 GiB ハイブリッド ISO）</sub>
 </p>
 
-- **オフライン完結対応のハイブリッド ISO (`#installer-iso`、約 5.5 GiB / 16 GB USB 対応)**: 起動すると Ringo ピクセルアートデザインの GRUB ブートメニューを経て、`cage + foot`（DRM 非対応環境は Linux VT へ自動フォールバック）上で 20×20 Ringo エンブレム＆ピクセルフォント `Ringo` ロゴ付きの対話型インストーラー（`ringo-installer` v1.3.0）が立ち上がります。
+- **オフライン完結対応のハイブリッド ISO (`#installer-iso`、約 5.5 GiB / 16 GB USB 対応)**: 起動すると Ringo ピクセルアートデザインの GRUB ブートメニューを経て、`cage + foot`（DRM 非対応環境は Linux VT へ自動フォールバック）上で 20×20 Ringo エンブレム＆ピクセルフォント `Ringo` ロゴ付きの対話型インストーラー（`ringo-installer` v1.3.1）が立ち上がります。
 - **7 ステップ質問 & デュアルブート対応**: 言語・キーボード配列・タイムゾーン・地域・ユーザー/管理者設定・パスワード・インストール先ディスクの 7 ステップに答えるだけで、Chromium・Codex・Claude Code・Antigravity（CLI & デスクトップ）入りのクリーンな汎用 Ringo Flake を `/etc/nixos` へ **100% オフラインで導入完結**できます。既存データがあるディスクでは **ディスク全消去** または **空きパーティション／未割り当て領域を選んでのデュアルブート導入（GRUB2 + `os-prober`・既存 ESP `/boot/efi` 共有）** を選択でき、初回ログイン後はツアーガイドと「システム設定 → システム → Ringo SPモード」から AI エージェントへ PC 最適化を依頼できます。
 
 ---
@@ -193,7 +193,7 @@
 
 | パッケージ名 | 概要 |
 |---|---|
-| `ringo-installer-rs` | Ringo OS 対話型ターミナルインストーラー v1.3.0（純 Rust・外部クレート 0・デュアルブート＆ピクセルアート対応） |
+| `ringo-installer-rs` | Ringo OS 対話型ターミナルインストーラー v1.3.1（純 Rust・外部クレート 0・デュアルブート＆ピクセルアート対応） |
 | `claude-desktop` | Claude デスクトップアプリ（Ringo 独自パッケージ自動更新対象） |
 | `x-viewer-rs` | X ビューアー（GTK4 + WebKitGTK 6.0、ライト/ダーク両対応） |
 | `elecom-mouse-rs` | ELECOM IST PLUS マウス設定 GUI/CLI |

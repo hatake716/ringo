@@ -185,6 +185,11 @@ class RingoInstallerTests(unittest.TestCase):
         inst_file = Path("/tmp/ringo-installer-dry-run/ringo-install.json")
         inst = json.loads(inst_file.read_text(encoding="utf-8"))
         self.assertFalse(inst["dualBoot"])
+        upstream_file = Path("/tmp/ringo-installer-dry-run/.ringo-upstream.json")
+        self.assertTrue(upstream_file.is_file())
+        upstream = json.loads(upstream_file.read_text(encoding="utf-8"))
+        self.assertEqual(upstream["repo"], "https://github.com/hatake716/ringo")
+        self.assertEqual(upstream["branch"], "main")
 
         # Test existing-data disk #1 (/dev/nvme0n1):
         # (a) Choose 1 (Free partition / Dual-Boot) -> 1 (Unallocated space) -> 1 (Start)
@@ -284,6 +289,7 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertEqual(home_entries, ["ringo-user.nix"])
         # Private/dev-machine files must never leak into the ISO flake-src
         for forbidden in [
+            ".github",
             "sp-mode-overrides.json",
             "flatpak-apps.json",
             "AGENTS.md",
@@ -296,6 +302,15 @@ class RingoInstallerTests(unittest.TestCase):
             "docs/BOOT-PERFORMANCE.md",
         ]:
             self.assertFalse((src_dir / forbidden).exists(), f"unexpected path in ISO flake-src: {forbidden}")
+        # Confirm latest binary cache and declarative Flatpak wiring are included
+        self.assertIn(
+            "https://github.com/hatake716/ringo/releases/download/nix-cache",
+            (src_dir / "modules" / "maintenance.nix").read_text(encoding="utf-8"),
+        )
+        self.assertIn(
+            "ringo-flatpak-apply",
+            (src_dir / "modules" / "flatpak.nix").read_text(encoding="utf-8"),
+        )
 
 
 if __name__ == "__main__":
