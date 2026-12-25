@@ -1,5 +1,5 @@
---- a/src/app.c
-+++ b/src/app.c
+--- a/client/src/app.c
++++ b/client/src/app.c
 @@ -27,6 +27,7 @@
  #include "render_queue.h"
  
@@ -109,8 +109,8 @@
    {
      if (g_state.escapeAction == -1)
      {
---- a/src/main.h
-+++ b/src/main.h
+--- a/client/src/main.h
++++ b/client/src/main.h
 @@ -190,6 +190,7 @@
    bool                 grabKeyboard;
    bool                 grabKeyboardOnFocus;
@@ -119,8 +119,8 @@
    bool                 ignoreWindowsKeys;
    bool                 releaseKeysOnFocusLoss;
    bool                 showAlerts;
---- a/src/config.c
-+++ b/src/config.c
+--- a/client/src/config.c
++++ b/client/src/config.c
 @@ -356,6 +356,13 @@
      .module         = "input",
      .name           = "ignoreWindowsKeys",
@@ -153,8 +153,8 @@
  
    if (g_params.jitRender && !g_params.mouseRedraw)
    {
---- a/src/overlay/help.c
-+++ b/src/overlay/help.c
+--- a/client/src/overlay/help.c
++++ b/client/src/overlay/help.c
 @@ -57,9 +57,10 @@
    if (igBeginTable("Help", 2, 0, (ImVec2) { 0.0f, 0.0f }, 0.0f))
    {
