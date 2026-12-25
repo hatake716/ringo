@@ -1,0 +1,86 @@
+name: Build & Publish Ringo Nix Binary Cache
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "pkgs/**"
+      - "desktop/**"
+      - "apps/**"
+      - "vms/googlebook-os/graphics/virglrenderer/**"
+      - "restore/fan-studio/profiles.json"
+      - "docs/opencode-migration/files/opencode.template.json"
+      - "flake.nix"
+      - "flake.lock"
+      - ".github/workflows/build-nix-cache.yml"
+      - ".github/scripts/publish-nix-cache.py"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force rebuild and re-upload even if already cached"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: build-nix-cache
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    if: ${{ github.repository == 'hatake716/ringo' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+        with:
+          extra-conf: |
+            extra-substituters = https://github.com/hatake716/ringo/releases/download/nix-cache
+            extra-trusted-public-keys = ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo=
+            fallback = true
+            download-buffer-size = 134217728
+
+      - name: Configure cache signing key
+        env:
+          SIGNING_KEY: ${{ secrets.RINGO_NIX_CACHE_SECRET_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "ERROR: RINGO_NIX_CACHE_SECRET_KEY secret is not configured." >&2
+            exit 1
+          fi
+          install -m 600 /dev/null "$RUNNER_TEMP/nix-cache-secret.key"
+          printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/nix-cache-secret.key"
+
+      - name: Build and publish missing packages to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          args=(
+            --flake .
+            --repo "$GITHUB_REPOSITORY"
+            --tag nix-cache
+            --key-file "$RUNNER_TEMP/nix-cache-secret.key"
+            --max-jobs 2
+            --cores 2
+          )
+          if [ "${{ inputs.force }}" = "true" ]; then
+            args+=(--force)
+          fi
+          python3 .github/scripts/publish-nix-cache.py "${args[@]}"
+
+      - name: Clean up signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/nix-cache-secret.key"
