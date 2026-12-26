@@ -26,24 +26,24 @@ pub const TAB_DEFS: &[TabDef] = &[
         icon: "audio-x-generic-symbolic",
     },
     TabDef {
-        id: "system",
-        label: "コントロール",
-        icon: "emblem-system-symbolic",
-    },
-    TabDef {
         id: "weather",
         label: "天気",
         icon: "weather-few-clouds-symbolic",
     },
     TabDef {
-        id: "calendar",
-        label: "カレンダー",
-        icon: "x-office-calendar-symbolic",
+        id: "system",
+        label: "コントロール",
+        icon: "emblem-system-symbolic",
     },
     TabDef {
         id: "notifications",
         label: "通知",
         icon: "preferences-system-notifications-symbolic",
+    },
+    TabDef {
+        id: "calendar",
+        label: "カレンダー",
+        icon: "x-office-calendar-symbolic",
     },
 ];
 
@@ -66,13 +66,13 @@ pub const FEATURE_DEFS: &[FeatureDef] = &[
         id: "showBattery",
         label: "ノッチにバッテリーを表示",
         description: "閉じたノッチにバッテリーの状態を表示します。",
-        default: true,
+        default: false,
     },
     FeatureDef {
         id: "showPrivacy",
         label: "プライバシーインジケーター",
         description: "マイクやカメラの使用中に、閉じたノッチに点を表示します。",
-        default: true,
+        default: false,
     },
     FeatureDef {
         id: "pillMarquee",
@@ -84,7 +84,7 @@ pub const FEATURE_DEFS: &[FeatureDef] = &[
         id: "weatherAutoRefresh",
         label: "天気を自動更新",
         description: "バックグラウンドで天気を定期的に更新します。",
-        default: false,
+        default: true,
     },
     FeatureDef {
         id: "calendarSync",
@@ -138,7 +138,7 @@ pub const FEATURE_DEFS: &[FeatureDef] = &[
         id: "topScroll",
         label: "画面上端のスクロールでワークスペースを切り替える",
         description: "上部バーを隠したとき、画面上端のスクロールでワークスペースを移動できます。",
-        default: false,
+        default: true,
     },
 ];
 
@@ -179,15 +179,16 @@ pub const BLUR_PRESETS: &[BlurPreset] = &[
 
 pub const BLUR_RADIUS_MIN: i32 = 0;
 pub const BLUR_RADIUS_MAX: i32 = 64;
-pub const BLUR_DEFAULT_ENABLED: bool = false;
-pub const BLUR_DEFAULT_PRESET: &str = "liquid";
-pub const BLUR_DEFAULT_COLLAPSED: i32 = 18;
-pub const BLUR_DEFAULT_EXPANDED: i32 = 36;
+pub const BLUR_DEFAULT_ENABLED: bool = true;
+pub const BLUR_DEFAULT_PRESET: &str = "frosted";
+pub const BLUR_DEFAULT_COLLAPSED: i32 = 22;
+pub const BLUR_DEFAULT_EXPANDED: i32 = 44;
 
 pub fn blur_preset(id: &str) -> &'static BlurPreset {
     BLUR_PRESETS
         .iter()
         .find(|p| p.id == id)
+        .or_else(|| BLUR_PRESETS.iter().find(|p| p.id == BLUR_DEFAULT_PRESET))
         .unwrap_or(&BLUR_PRESETS[0])
 }
 
@@ -326,7 +327,7 @@ impl NotchConfigStore {
                     .collect(),
             ),
         );
-        m.insert("displayMonitor".into(), Value::String("primary".to_string()));
+        m.insert("displayMonitor".into(), Value::String("all".to_string()));
         m.insert("tabs".into(), Value::Object(Self::default_tabs_map()));
         m.insert("features".into(), Value::Object(Self::default_features_map()));
         m.insert(
@@ -355,11 +356,11 @@ impl NotchConfigStore {
             let s = match dm {
                 Value::String(s) => s.clone(),
                 Value::Number(n) => n.to_string(),
-                _ => "primary".to_string(),
+                _ => "all".to_string(),
             };
             data.insert("displayMonitor".into(), Value::String(s));
         } else {
-            data.insert("displayMonitor".into(), Value::String("primary".to_string()));
+            data.insert("displayMonitor".into(), Value::String("all".to_string()));
         }
 
         let known_tabs: HashSet<&'static str> = TAB_DEFS.iter().map(|t| t.id).collect();
@@ -632,7 +633,7 @@ impl NotchConfigStore {
             .get("displayMonitor")
             .and_then(|v| v.as_str())
             .map(str::to_string)
-            .unwrap_or_else(|| "primary".to_string())
+            .unwrap_or_else(|| "all".to_string())
     }
 
     pub fn set_display_monitor(&mut self, value: &str) {
@@ -749,16 +750,24 @@ mod tests {
         let mut legacy = NotchConfigStore::with_dir(legacy_dir.0.clone());
         assert!(legacy.follow_system_accent());
 
-        legacy.set_display_monitor("all");
+        legacy.set_display_monitor("primary");
         legacy.set_feature_enabled("hidePanel", true);
         legacy.set_feature_enabled("hideShellDateMenu", false);
         assert!(!legacy.is_feature_enabled("hideShellDateMenu"));
         legacy.reset_to_defaults();
         assert!(legacy.follow_system_accent());
         assert_eq!(legacy.accent(), DEFAULT_ACCENT);
-        assert_eq!(legacy.display_monitor(), "primary");
+        assert_eq!(legacy.display_monitor(), "all");
         assert!(!legacy.is_feature_enabled("hidePanel"));
         assert!(legacy.is_feature_enabled("hideShellDateMenu"));
+        assert!(!legacy.is_feature_enabled("showBattery"));
+        assert!(!legacy.is_feature_enabled("showPrivacy"));
+        assert!(legacy.is_feature_enabled("weatherAutoRefresh"));
+        assert!(legacy.is_feature_enabled("topScroll"));
+        assert_eq!(
+            legacy.tab_order(),
+            vec!["media", "weather", "system", "notifications", "calendar"]
+        );
         assert_eq!(legacy.tray_mirror_items().len(), 1);
         assert_eq!(legacy.tray_mirror_items()[0].id, "sni:foo");
     }
@@ -777,9 +786,9 @@ mod tests {
         assert_eq!(blur.expanded_radius, BLUR_RADIUS_MAX);
 
         let def_blur = BlurConfig::default();
-        assert!(!def_blur.enabled);
-        assert_eq!(def_blur.preset, "liquid");
-        assert_eq!(def_blur.collapsed_radius, 18);
-        assert_eq!(def_blur.expanded_radius, 36);
+        assert!(def_blur.enabled);
+        assert_eq!(def_blur.preset, "frosted");
+        assert_eq!(def_blur.collapsed_radius, 22);
+        assert_eq!(def_blur.expanded_radius, 44);
     }
 }

@@ -25,7 +25,7 @@
     </key>
 
     <key name="dock-autohide" type="b">
-      <default>true</default>
+      <default>false</default>
       <summary>Dock を自動的に表示/非表示</summary>
       <description>
         true のとき、使用していない Dock を画面下へ隠す。ポインタを画面下端の
@@ -49,7 +49,7 @@
 
     <key name="glass-tint" type="d">
       <range min="0.0" max="1.0"/>
-      <default>0.5</default>
+      <default>0.73</default>
       <summary>Liquid Glass の濃さ</summary>
       <description>
         macOS 27 のシステム設定 > 外観 にある Liquid Glass のスライダーに
@@ -120,7 +120,7 @@
     </key>
 
     <key name="tiling-window-mode" type="b">
-      <default>false</default>
+      <default>true</default>
       <summary>タイリングウィンドウモード</summary>
       <description>
         true のとき、開いたウィンドウをタイリングアシスタントに強制的に従って重なりなく自動配置する。
@@ -133,7 +133,7 @@
         <choice value="default"/>
         <choice value="pixel-art"/>
       </choices>
-      <default>'default'</default>
+      <default>'pixel-art'</default>
       <summary>アプリアイコンのスタイル</summary>
       <description>
         システム設定の外観にある「アプリアイコン」の選択。default は現在の

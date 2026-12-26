@@ -332,6 +332,8 @@ pub enum LayerAnimPreset {
     Dialog,
     DesktopMenu,
     TopPanel,
+    LeftBar,
+    CornerFillet,
     Dock,
 }
 
@@ -351,6 +353,8 @@ impl LayerAnimPreset {
             | "ringo-desktop-info" => Self::Dialog,
             "ringo-desktop-menu" => Self::DesktopMenu,
             "ringo-glass-panel" => Self::TopPanel,
+            "ringo-glass-left-bar" => Self::LeftBar,
+            "ringo-glass-corner" => Self::CornerFillet,
             "ringo-glass-dock" => Self::Dock,
             _ => Self::None,
         }
@@ -364,7 +368,7 @@ impl LayerAnimPreset {
             Self::NotificationCenter | Self::NotificationBanner => SLIDE_IN_DURATION,
             Self::Osd => OSD_OPEN_DURATION,
             Self::Dialog => DIALOG_OPEN_DURATION,
-            Self::TopPanel => PANEL_SHOW_DURATION,
+            Self::TopPanel | Self::LeftBar | Self::CornerFillet => PANEL_SHOW_DURATION,
             Self::Dock => DOCK_SHOW_DURATION,
             Self::None => Duration::ZERO,
         }
@@ -379,7 +383,7 @@ impl LayerAnimPreset {
             Self::NotificationCenter | Self::NotificationBanner => SLIDE_OUT_DURATION,
             Self::Osd => OSD_CLOSE_DURATION,
             Self::Dialog => DIALOG_CLOSE_DURATION,
-            Self::TopPanel => PANEL_HIDE_DURATION,
+            Self::TopPanel | Self::LeftBar | Self::CornerFillet => PANEL_HIDE_DURATION,
             Self::Dock => DOCK_HIDE_DURATION,
             Self::None => Duration::ZERO,
         }
@@ -506,6 +510,27 @@ impl LayerAnimPreset {
                     alpha: p.clamp(0.0, 1.0),
                 }
             }
+            Self::LeftBar => {
+                let p = ease_out_quint(raw);
+                let w = geo.width.max(28) as f32;
+                SurfaceTransform {
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    pivot: (0.0, 0.5),
+                    translate: (-w * (1.0 - p), 0.0),
+                    alpha: p.clamp(0.0, 1.0),
+                }
+            }
+            Self::CornerFillet => {
+                let p = ease_out_quint(raw);
+                SurfaceTransform {
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    pivot: (0.0, 0.0),
+                    translate: (0.0, 0.0),
+                    alpha: p.clamp(0.0, 1.0),
+                }
+            }
             Self::Dock => {
                 let p = ease_out_quint(raw);
                 let h = geo.height.max(56) as f32 + 12.0;
@@ -621,6 +646,27 @@ impl LayerAnimPreset {
                     scale_y: 1.0,
                     pivot: (0.5, 0.0),
                     translate: (0.0, -h * p),
+                    alpha: (1.0 - p).clamp(0.0, 1.0),
+                }
+            }
+            Self::LeftBar => {
+                let p = ease_in_cubic(raw);
+                let w = geo.width.max(28) as f32;
+                SurfaceTransform {
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    pivot: (0.0, 0.5),
+                    translate: (-w * p, 0.0),
+                    alpha: (1.0 - p).clamp(0.0, 1.0),
+                }
+            }
+            Self::CornerFillet => {
+                let p = ease_in_cubic(raw);
+                SurfaceTransform {
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    pivot: (0.0, 0.0),
+                    translate: (0.0, 0.0),
                     alpha: (1.0 - p).clamp(0.0, 1.0),
                 }
             }
@@ -1385,5 +1431,20 @@ mod tests {
         mgr.tick(done);
         assert!(mgr.workspace_progress_2d(done).is_none());
         assert!(!mgr.is_animating());
+    }
+
+    #[test]
+    fn left_bar_preset_matches_top_panel_timing() {
+        let preset = LayerAnimPreset::from_namespace("ringo-glass-left-bar");
+        assert_eq!(preset, LayerAnimPreset::LeftBar);
+        assert_eq!(preset.open_duration(), PANEL_SHOW_DURATION);
+        assert_eq!(preset.close_duration(), PANEL_HIDE_DURATION);
+
+        let corner = LayerAnimPreset::from_namespace("ringo-glass-corner");
+        assert_eq!(corner, LayerAnimPreset::CornerFillet);
+        assert_eq!(corner.open_duration(), PANEL_SHOW_DURATION);
+        assert_eq!(corner.close_duration(), PANEL_HIDE_DURATION);
+        let t = corner.sample_open(PANEL_SHOW_DURATION / 2, RectI32::new(31, 31, 21, 21));
+        assert_eq!(t.translate, (0.0, 0.0));
     }
 }

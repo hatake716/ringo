@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use crate::desktop::DesktopManager;
 use crate::glass::{make_glass_backdrop, GlassBackdropCache};
-use crate::panel::PANEL_HEIGHT;
+use crate::panel::{LEFT_BAR_WIDTH, PANEL_HEIGHT};
 use crate::sysinfo;
 
 const GAP: f64 = 16.0;
@@ -233,15 +233,16 @@ pub fn compute_widget_geometry(
     mon_h: f64,
     dock_fixed: bool,
 ) -> (f64, f64, f64, f64) {
+    let area_x = LEFT_BAR_WIDTH as f64;
     let area_y = PANEL_HEIGHT as f64;
     let dock_reserve = if dock_fixed { DOCK_RESERVE_FIXED } else { 0.0 };
-    let area_w = mon_w.max(320.0);
+    let area_w = (mon_w - area_x).max(320.0);
     let area_h = (mon_h - area_y - dock_reserve).max(200.0);
 
     let base_w = if item.size == "medium" { MEDIUM_W } else { SMALL_W };
     let width = base_w.min(area_w - 2.0 * GAP).max(1.0);
     let height = CARD_H.min(area_h - 2.0 * GAP).max(1.0);
-    let left = GAP;
+    let left = area_x + GAP;
     let top = area_y + GAP;
     let travel_x = (area_w - width - 2.0 * GAP).max(0.0);
     let travel_y = (area_h - height - 2.0 * GAP).max(0.0);
@@ -1315,9 +1316,9 @@ mod tests {
         let g1 = compute_widget_geometry(&clock, 1920.0, 1080.0, true);
         let g2 = compute_widget_geometry(&cal, 1920.0, 1080.0, true);
         let g3 = compute_widget_geometry(&weather, 1920.0, 1080.0, true);
-        assert_eq!(g0, (16.0, 48.0, 352.0, 168.0));
-        assert_eq!(g1, (16.0, 232.0, 168.0, 168.0));
-        assert_eq!(g2, (16.0, 416.0, 168.0, 168.0));
-        assert_eq!(g3, (16.0, 600.0, 168.0, 168.0));
+        assert_eq!(g0, (48.0, 48.0, 352.0, 168.0));
+        assert_eq!(g1, (48.0, 232.0, 168.0, 168.0));
+        assert_eq!(g2, (48.0, 416.0, 168.0, 168.0));
+        assert_eq!(g3, (48.0, 600.0, 168.0, 168.0));
     }
 }

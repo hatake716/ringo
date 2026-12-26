@@ -46,7 +46,7 @@ fn run_self_check() -> Result<(), String> {
     let _settings = ringo_ipc::read_ringo_settings();
     let mut wm = wm::WorkspaceManager::new();
     wm.reconcile(&[0]);
-    if wm.len() != 2 {
+    if wm.row_count() != 2 || wm.row_len(0) != 2 || wm.row_len(1) != 1 || wm.len() != 3 {
         return Err("workspace manager invariant failed".into());
     }
     let wa = ringo_ipc::RectI32::new(1920, 28, 1920, 972);

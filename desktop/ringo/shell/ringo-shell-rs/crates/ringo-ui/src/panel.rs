@@ -17,11 +17,16 @@ use std::sync::OnceLock;
 use crate::glass::{make_dynamic_glass_backdrop, GlassBackdropCache};
 use crate::global_menu::GlobalMenuBar;
 use crate::ipc_client::IpcClient;
-use crate::style::bar_alpha;
+use crate::style::{bar_alpha, PanelCornerStyle};
 use crate::sysinfo;
 use crate::tray::TrayManager;
 
 pub const PANEL_HEIGHT: i32 = 32;
+pub const LEFT_BAR_WIDTH: i32 = PANEL_HEIGHT;
+/// Matches macOS 27 window corner radius (`ringo-gtk4.css:1318`, `scene.rs:1335`).
+pub const INNER_CORNER_RADIUS: i32 = 20;
+/// Matches compositor window squircle SDF smoothing (`scene.rs:1779`, `n = mix(2, 4, 0.55) = 3.1`).
+pub const INNER_CORNER_SQUIRCLE_SMOOTHING: f64 = 0.55;
 
 static IME_ACTIVE: AtomicBool = AtomicBool::new(false);
 static IME_POLLER_STARTED: AtomicBool = AtomicBool::new(false);
@@ -171,13 +176,25 @@ pub struct PanelWindow {
     global_menu: GlobalMenuBar,
     _tray: TrayManager,
     top_scroll_strip: gtk::ApplicationWindow,
+    left_bar: gtk::ApplicationWindow,
+    left_bar_overlay: gtk::Overlay,
+    left_bar_backdrop: gtk::DrawingArea,
+    left_bar_box: gtk::Box,
+    left_bar_rows_box: gtk::Box,
+    left_bar_top_offset: Rc<Cell<f64>>,
+    left_bar_rows_state: Cell<(usize, usize)>,
+    left_bar_row_buttons: Rc<std::cell::RefCell<Vec<gtk::Button>>>,
+    left_bar_ipc: IpcClient,
+    corner_win: gtk::ApplicationWindow,
+    corner_area: gtk::DrawingArea,
+    corner_style: Rc<Cell<PanelCornerStyle>>,
     hide_panel: Cell<bool>,
     reclaim_space: Cell<bool>,
     user_hidden: Cell<bool>,
     top_scroll: Cell<bool>,
     last_mon_vis: Cell<bool>,
     last_overview: Cell<bool>,
-    last_vis_state: Cell<Option<(bool, bool, bool, bool, bool, i32, bool)>>,
+    last_vis_state: Cell<Option<(bool, bool, bool, bool, bool, i32, i32, bool, bool, bool)>>,
     last_hide_date_menu: Cell<Option<bool>>,
     last_dark_glyph: Cell<Option<bool>>,
 }
@@ -186,6 +203,10 @@ impl Drop for PanelWindow {
     fn drop(&mut self) {
         self.top_scroll_strip.set_visible(false);
         self.top_scroll_strip.destroy();
+        self.corner_win.set_visible(false);
+        self.corner_win.destroy();
+        self.left_bar.set_visible(false);
+        self.left_bar.destroy();
     }
 }
 
@@ -227,6 +248,8 @@ impl PanelWindow {
         let mon_dims = Rc::new(Cell::new((init_w, init_h)));
         window.set_default_size(init_w as i32, PANEL_HEIGHT);
 
+        let left_glass_cache = glass_cache.clone();
+        let corner_glass_cache = glass_cache.clone();
         let dims_bg = Rc::clone(&mon_dims);
         let backdrop = make_dynamic_glass_backdrop(glass_cache, 0.0, move |_w, _h| {
             let (mw, mh) = dims_bg.get();
@@ -238,6 +261,7 @@ impl PanelWindow {
 
         let bar = gtk::CenterBox::new();
         bar.add_css_class("ringo-panel");
+        bar.add_css_class("has-left-bar");
         bar.set_size_request(-1, PANEL_HEIGHT);
         bar.set_hexpand(true);
 
@@ -476,6 +500,122 @@ impl PanelWindow {
         top_scroll_strip.set_child(Some(&strip_box));
         top_scroll_strip.set_visible(false);
 
+        // Left-edge vertical workspace scroll bar matching the top menu bar's 32px width.
+        let left_bar = gtk::ApplicationWindow::builder()
+            .application(app)
+            .decorated(false)
+            .resizable(true)
+            .css_classes(["ringo-layer"])
+            .build();
+        left_bar.init_layer_shell();
+        left_bar.set_layer(Layer::Top);
+        left_bar.set_namespace(Some("ringo-glass-left-bar"));
+        left_bar.set_monitor(Some(monitor));
+        left_bar.set_anchor(Edge::Left, true);
+        left_bar.set_anchor(Edge::Top, true);
+        left_bar.set_anchor(Edge::Bottom, true);
+        left_bar.set_exclusive_zone(LEFT_BAR_WIDTH);
+        left_bar.set_keyboard_mode(KeyboardMode::None);
+        let left_init_h = (init_h as i32 - PANEL_HEIGHT).max(1);
+        left_bar.set_default_size(LEFT_BAR_WIDTH, left_init_h);
+
+        let left_bar_top_offset = Rc::new(Cell::new(PANEL_HEIGHT as f64));
+        let dims_left = Rc::clone(&mon_dims);
+        let top_off_left = Rc::clone(&left_bar_top_offset);
+        let left_bar_backdrop = make_dynamic_glass_backdrop(left_glass_cache, 0.0, move |_w, _h| {
+            let (mw, mh) = dims_left.get();
+            (0.0, top_off_left.get(), mw, mh)
+        });
+        left_bar_backdrop.set_size_request(LEFT_BAR_WIDTH, -1);
+        left_bar_backdrop.set_hexpand(false);
+        left_bar_backdrop.set_vexpand(true);
+
+        let left_bar_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        left_bar_box.add_css_class("ringo-left-bar");
+        left_bar_box.add_css_class("has-top-bar");
+        left_bar_box.set_size_request(LEFT_BAR_WIDTH, -1);
+        left_bar_box.set_hexpand(false);
+        left_bar_box.set_vexpand(true);
+
+        // Vertical scroll wheel on the 32px left bar steps vertical workspace rows by 1.
+        let lb_scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        let ipc_lb_scroll = ipc.clone();
+        let lb_scroll_acc = Rc::new(Cell::new(0.0_f64));
+        lb_scroll.connect_scroll(move |_, _dx, dy| {
+            let next = lb_scroll_acc.get() + dy;
+            if next >= 0.85 {
+                lb_scroll_acc.set(0.0);
+                ipc_lb_scroll.send(CompositorCommand::StepWorkspaceRow(1));
+            } else if next <= -0.85 {
+                lb_scroll_acc.set(0.0);
+                ipc_lb_scroll.send(CompositorCommand::StepWorkspaceRow(-1));
+            } else {
+                lb_scroll_acc.set(next);
+            }
+            glib::Propagation::Stop
+        });
+        left_bar_box.add_controller(lb_scroll);
+
+        let left_bar_rows_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        left_bar_rows_box.add_css_class("ringo-left-bar-rows");
+        left_bar_rows_box.set_halign(gtk::Align::Center);
+        left_bar_rows_box.set_valign(gtk::Align::Center);
+        left_bar_rows_box.set_vexpand(true);
+        left_bar_box.append(&left_bar_rows_box);
+
+        let left_bar_row_buttons = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let left_bar_ipc = ipc.clone();
+        rebuild_left_bar_pills(&left_bar_rows_box, &left_bar_row_buttons, &left_bar_ipc, 2, 0);
+
+        let left_bar_overlay = gtk::Overlay::new();
+        left_bar_overlay.add_css_class("ringo-left-bar-wrap");
+        left_bar_overlay.set_child(Some(&left_bar_backdrop));
+        left_bar_overlay.add_overlay(&left_bar_box);
+        left_bar_overlay.set_measure_overlay(&left_bar_box, true);
+        left_bar.set_child(Some(&left_bar_overlay));
+        left_bar.present();
+
+        // Click-through 21x21 concave macOS 27 squircle fillet joining top menu bar and left bar.
+        let corner_size = INNER_CORNER_RADIUS + 1;
+        let corner_win = gtk::ApplicationWindow::builder()
+            .application(app)
+            .decorated(false)
+            .resizable(false)
+            .css_classes(["ringo-layer"])
+            .build();
+        corner_win.init_layer_shell();
+        corner_win.set_layer(Layer::Top);
+        corner_win.set_namespace(Some("ringo-glass-corner"));
+        corner_win.set_monitor(Some(monitor));
+        corner_win.set_anchor(Edge::Top, true);
+        corner_win.set_anchor(Edge::Left, true);
+        corner_win.set_exclusive_zone(-1);
+        corner_win.set_margin(Edge::Left, LEFT_BAR_WIDTH - 1);
+        corner_win.set_margin(Edge::Top, PANEL_HEIGHT - 1);
+        corner_win.set_keyboard_mode(KeyboardMode::None);
+        corner_win.set_default_size(corner_size, corner_size);
+        corner_win.set_can_target(false);
+
+        let corner_style = Rc::new(Cell::new(PanelCornerStyle::default()));
+        let corner_area = gtk::DrawingArea::new();
+        corner_area.set_content_width(corner_size);
+        corner_area.set_content_height(corner_size);
+        corner_area.set_can_target(false);
+        let dims_corner = Rc::clone(&mon_dims);
+        let style_corner = Rc::clone(&corner_style);
+        corner_area.set_draw_func(move |_da, cr, _w, _h| {
+            let (mw, mh) = dims_corner.get();
+            draw_inner_corner_fillet(cr, &corner_glass_cache, mw, mh, style_corner.get());
+        });
+        corner_win.connect_map(|w| {
+            if let Some(surface) = w.surface() {
+                let empty = cairo::Region::create();
+                surface.set_input_region(&empty);
+            }
+        });
+        corner_win.set_child(Some(&corner_area));
+        corner_win.present();
+
         // Update Japanese clock, IME badge & live telemetry icons via weak refs (zero leaks on monitor unplug).
         let weak_label = clock_label.downgrade();
         let weak_ime = ime_lbl.downgrade();
@@ -645,6 +785,18 @@ impl PanelWindow {
             global_menu,
             _tray: tray,
             top_scroll_strip,
+            left_bar,
+            left_bar_overlay,
+            left_bar_backdrop,
+            left_bar_box,
+            left_bar_rows_box,
+            left_bar_top_offset,
+            left_bar_rows_state: Cell::new((2, 0)),
+            left_bar_row_buttons,
+            left_bar_ipc,
+            corner_win,
+            corner_area,
+            corner_style,
             hide_panel: Cell::new(false),
             reclaim_space: Cell::new(false),
             user_hidden: Cell::new(false),
@@ -671,9 +823,24 @@ impl PanelWindow {
         let reclaim = (self.hide_panel.get() && self.reclaim_space.get()) || user_hidden;
         let top_scroll = self.top_scroll.get();
         let overview = self.last_overview.get();
-        let mw_i32 = self.mon_dims.get().0.ceil().max(1.0) as i32;
+        let (mw_f, mh_f) = self.mon_dims.get();
+        let mw_i32 = mw_f.ceil().max(1.0) as i32;
+        let mh_i32 = mh_f.ceil().max(1.0) as i32;
         let has_surface = self.window.surface().is_some();
-        let state = (mon_vis, hide, reclaim, top_scroll, overview, mw_i32, has_surface);
+        let left_has_surface = self.left_bar.surface().is_some();
+        let corner_has_surface = self.corner_win.surface().is_some();
+        let state = (
+            mon_vis,
+            hide,
+            reclaim,
+            top_scroll,
+            overview,
+            mw_i32,
+            mh_i32,
+            has_surface,
+            left_has_surface,
+            corner_has_surface,
+        );
         if self.last_vis_state.get() == Some(state) {
             return;
         }
@@ -702,6 +869,54 @@ impl PanelWindow {
             }
             self.window.set_visible(mon_vis);
             self.top_scroll_strip.set_visible(top_scroll && mon_vis && !overview);
+        }
+
+        // Left workspace bar sits below top menu bar (or extends to y=0 when top bar is reclaimed),
+        // hides on fullscreen/VM-blocked, and turns transparent/click-through during Overview without
+        // collapsing its exclusive zone so tiled windows do not reflow on Overview toggles.
+        // The concave squircle corner fillet is active only while both bars are visible.
+        let show_corner = mon_vis && !overview && !hide;
+        if show_corner {
+            self.bar.add_css_class("has-left-bar");
+            self.left_bar_box.add_css_class("has-top-bar");
+        } else {
+            self.bar.remove_css_class("has-left-bar");
+            self.left_bar_box.remove_css_class("has-top-bar");
+        }
+        self.corner_win.set_visible(show_corner);
+        if show_corner {
+            if let Some(surface) = self.corner_win.surface() {
+                let empty = cairo::Region::create();
+                surface.set_input_region(&empty);
+            }
+        }
+        let left_top = if hide && reclaim { 0 } else { PANEL_HEIGHT };
+        let left_h = (mh_i32 - left_top).max(1);
+        if (self.left_bar_top_offset.get() - left_top as f64).abs() > 0.5 {
+            self.left_bar_top_offset.set(left_top as f64);
+            self.left_bar_backdrop.queue_draw();
+        }
+        self.left_bar.set_default_size(LEFT_BAR_WIDTH, left_h);
+        if !mon_vis {
+            self.left_bar.set_exclusive_zone(0);
+            self.left_bar.set_visible(false);
+        } else if overview {
+            self.left_bar.set_exclusive_zone(LEFT_BAR_WIDTH);
+            self.left_bar_overlay.set_opacity(0.0);
+            if let Some(surface) = self.left_bar.surface() {
+                let empty = cairo::Region::create();
+                surface.set_input_region(&empty);
+            }
+            self.left_bar.set_visible(true);
+        } else {
+            self.left_bar.set_exclusive_zone(LEFT_BAR_WIDTH);
+            self.left_bar_overlay.set_opacity(1.0);
+            if let Some(surface) = self.left_bar.surface() {
+                let rect = cairo::RectangleInt::new(0, 0, LEFT_BAR_WIDTH, left_h);
+                let region = cairo::Region::create_rectangle(&rect);
+                surface.set_input_region(&region);
+            }
+            self.left_bar.set_visible(true);
         }
     }
 
@@ -741,7 +956,16 @@ impl PanelWindow {
             self.mon_dims.set(new_dims);
             self.window.set_default_size(mon.width.max(1), PANEL_HEIGHT);
             self.top_scroll_strip.set_default_size(mon.width.max(1), 4);
+            let left_top = if self.reclaim_space.get() || self.user_hidden.get() {
+                0
+            } else {
+                PANEL_HEIGHT
+            };
+            self.left_bar
+                .set_default_size(LEFT_BAR_WIDTH, (mon.height.max(1) - left_top).max(1));
             self.backdrop.queue_draw();
+            self.left_bar_backdrop.queue_draw();
+            self.corner_area.queue_draw();
         }
         self.sync_panel_visibility();
         // Per-monitor adaptive menu-bar glyph contrast (`menu-bar.js` formula).
@@ -754,9 +978,13 @@ impl PanelWindow {
             if dark_glyph {
                 self.bar.add_css_class("macos-panel-dark");
                 self.bar.remove_css_class("macos-panel-light");
+                self.left_bar_box.add_css_class("macos-panel-dark");
+                self.left_bar_box.remove_css_class("macos-panel-light");
             } else {
                 self.bar.add_css_class("macos-panel-light");
                 self.bar.remove_css_class("macos-panel-dark");
+                self.left_bar_box.add_css_class("macos-panel-light");
+                self.left_bar_box.remove_css_class("macos-panel-dark");
             }
             self.logo_glyph.queue_draw();
             self.cc_glyph.queue_draw();
@@ -764,10 +992,169 @@ impl PanelWindow {
         self.global_menu.update_focused(focused);
     }
 
+    pub fn update_workspace_rows(&self, row_count: usize, active_row: usize) {
+        let count = row_count.max(1);
+        let active = active_row.min(count - 1);
+        let state = (count, active);
+        if self.left_bar_rows_state.get() == state {
+            return;
+        }
+        self.left_bar_rows_state.set(state);
+        rebuild_left_bar_pills(
+            &self.left_bar_rows_box,
+            &self.left_bar_row_buttons,
+            &self.left_bar_ipc,
+            count,
+            active,
+        );
+    }
+
+    pub fn left_bar_preferred_width_for_test(&self) -> i32 {
+        self.left_bar.preferred_size().1.width()
+    }
+
+    pub fn corner_fillet_visible_for_test(&self) -> bool {
+        self.corner_win.is_visible()
+    }
+
+    pub fn corner_fillet_size_for_test(&self) -> (i32, i32) {
+        let nat = self.corner_win.preferred_size().1;
+        (nat.width(), nat.height())
+    }
+
+    pub fn set_corner_style(&self, style: PanelCornerStyle) {
+        if self.corner_style.get() != style {
+            self.corner_style.set(style);
+            self.corner_area.queue_draw();
+        }
+    }
+
+    pub fn panel_has_left_bar_class_for_test(&self) -> bool {
+        self.bar.has_css_class("has-left-bar")
+    }
+
+    pub fn left_bar_row_count_for_test(&self) -> usize {
+        self.left_bar_row_buttons.borrow().len()
+    }
+
+    pub fn click_left_bar_row_for_test(&self, row: usize) -> bool {
+        if let Some(btn) = self.left_bar_row_buttons.borrow().get(row).cloned() {
+            btn.emit_clicked();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn refresh_backdrop(&self) {
         self.backdrop.queue_draw();
+        self.left_bar_backdrop.queue_draw();
+        self.corner_area.queue_draw();
         self.logo_glyph.queue_draw();
         self.cc_glyph.queue_draw();
+    }
+}
+
+/// Renders the 21×21 concave macOS 27 squircle corner fillet at screen `(31, 31)`:
+/// - Fills only the spandrel inside `lx >= 1.0 && ly >= 1.0` (screen `x >= 32, y >= 32`)
+///   outside the `R = 20.0, n = 3.1` superellipse curve so there is zero double-blending
+///   over the top menu bar or left workspace bar.
+/// - Strokes a continuous 1px rim along `R = 20.5` connecting `.ringo-panel.has-left-bar`
+///   at `(21.0, 0.5)` (= screen `(52.0, 31.5)`) to `.ringo-left-bar.has-top-bar` at
+///   `(0.5, 21.0)` (= screen `(31.5, 52.0)`).
+fn draw_inner_corner_fillet(
+    cr: &cairo::Context,
+    glass_cache: &GlassBackdropCache,
+    mon_w: f64,
+    mon_h: f64,
+    style: PanelCornerStyle,
+) {
+    const SAMPLES: usize = 32;
+    let n = 2.0 + 2.0 * INNER_CORNER_SQUIRCLE_SMOOTHING;
+    let exp = 2.0 / n;
+    let r = INNER_CORNER_RADIUS as f64;
+    let c = r + 1.0;
+
+    let _ = cr.save();
+    cr.new_path();
+    cr.move_to(1.0, 1.0);
+    cr.line_to(c, 1.0);
+    for i in 1..=SAMPLES {
+        let t = (std::f64::consts::FRAC_PI_2) * (1.0 - i as f64 / SAMPLES as f64);
+        let x = c - r * t.cos().max(0.0).powf(exp);
+        let y = c - r * t.sin().max(0.0).powf(exp);
+        cr.line_to(x, y);
+    }
+    cr.close_path();
+    cr.clip();
+
+    glass_cache.paint_region(
+        cr,
+        c,
+        c,
+        (LEFT_BAR_WIDTH - 1) as f64,
+        (PANEL_HEIGHT - 1) as f64,
+        mon_w,
+        mon_h,
+        0.0,
+    );
+    cr.set_source_rgba(style.bg[0], style.bg[1], style.bg[2], style.bg[3]);
+    let _ = cr.paint();
+    let _ = cr.restore();
+
+    let r_rim = r + 0.5;
+    let _ = cr.save();
+    cr.new_path();
+    cr.move_to(c, 0.5);
+    for i in 1..=SAMPLES {
+        let t = (std::f64::consts::FRAC_PI_2) * (1.0 - i as f64 / SAMPLES as f64);
+        let x = c - r_rim * t.cos().max(0.0).powf(exp);
+        let y = c - r_rim * t.sin().max(0.0).powf(exp);
+        cr.line_to(x, y);
+    }
+    cr.set_source_rgba(style.rim[0], style.rim[1], style.rim[2], style.rim[3]);
+    cr.set_line_width(1.0);
+    cr.set_line_cap(cairo::LineCap::Butt);
+    let _ = cr.stroke();
+    let _ = cr.restore();
+}
+
+fn rebuild_left_bar_pills(
+    rows_box: &gtk::Box,
+    buttons: &Rc<std::cell::RefCell<Vec<gtk::Button>>>,
+    ipc: &IpcClient,
+    row_count: usize,
+    active_row: usize,
+) {
+    let count = row_count.max(1);
+    let active = active_row.min(count - 1);
+    while let Some(child) = rows_box.first_child() {
+        rows_box.remove(&child);
+    }
+    let mut btns = buttons.borrow_mut();
+    btns.clear();
+    for r in 0..count {
+        let btn = gtk::Button::new();
+        btn.add_css_class("ringo-left-bar-row-btn");
+        btn.set_has_frame(false);
+        btn.set_halign(gtk::Align::Center);
+        btn.set_valign(gtk::Align::Center);
+        btn.set_tooltip_text(Some(&format!("段 {} へ切り替え", r + 1)));
+
+        let pill = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        pill.add_css_class("ringo-left-bar-pill");
+        if r == active {
+            btn.add_css_class("active");
+            pill.add_css_class("active");
+        }
+        btn.set_child(Some(&pill));
+
+        let ipc_btn = ipc.clone();
+        btn.connect_clicked(move |_| {
+            ipc_btn.send(CompositorCommand::SwitchWorkspaceRow(r));
+        });
+        rows_box.append(&btn);
+        btns.push(btn);
     }
 }
 
@@ -944,5 +1331,38 @@ mod tests {
             assert_eq!(center[0], eb, "blue channel");
             assert!((center[3] as i32 - ea as i32).abs() <= 1, "alpha channel {}", center[3]);
         }
+    }
+
+    #[test]
+    fn draw_inner_corner_fillet_matches_macos_squircle_geometry() {
+        let size = INNER_CORNER_RADIUS + 1;
+        let mut surface =
+            cairo::ImageSurface::create(cairo::Format::ARgb32, size, size).expect("surface");
+        let cache = GlassBackdropCache::new();
+        let style = PanelCornerStyle {
+            bg: [0.1, 0.2, 0.3, 1.0],
+            rim: [1.0, 1.0, 1.0, 0.5],
+        };
+        {
+            let cr = cairo::Context::new(&surface).expect("context");
+            draw_inner_corner_fillet(&cr, &cache, 1920.0, 1080.0, style);
+        }
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().expect("surface data");
+        let alpha_at = |x: usize, y: usize| data[y * stride + x * 4 + 3];
+
+        // Spandrel corner at screen (32, 32) is filled; (33, 33) too.
+        assert_eq!(alpha_at(1, 1), 255, "spandrel corner must be filled");
+        assert_eq!(alpha_at(2, 2), 255, "squircle diagonal inside spandrel must be filled");
+        // (6, 6) stays transparent for n=3.1 squircle (whereas a circular arc n=2.0 would fill it).
+        assert_eq!(alpha_at(6, 6), 0, "macOS squircle must stay transparent at (6, 6)");
+        assert_eq!(alpha_at(10, 10), 0, "curve interior must stay transparent");
+        assert_eq!(alpha_at(20, 20), 0, "window corner region must stay transparent");
+        // Top/left bar overlap margin stays unfilled at (0, 0).
+        assert_eq!(alpha_at(0, 0), 0, "overlap corner (0, 0) must stay transparent");
+        // 1px rim meets top hairline at (20, 0) and left hairline at (0, 20).
+        assert!(alpha_at(20, 0) > 0, "top rim endpoint must connect at (20, 0)");
+        assert!(alpha_at(0, 20) > 0, "left rim endpoint must connect at (0, 20)");
     }
 }

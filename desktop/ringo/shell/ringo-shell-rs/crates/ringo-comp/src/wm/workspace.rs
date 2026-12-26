@@ -71,22 +71,36 @@ impl Default for WorkspaceManager {
     }
 }
 
+pub const INITIAL_ROW_COUNT: usize = 2;
+
 impl WorkspaceManager {
     pub fn new() -> Self {
         Self {
-            rows: vec![WorkspaceRow {
-                spaces: vec![SpaceState {
-                    uid: 1,
-                    name: "Desktop 1".to_string(),
-                    is_fullscreen_space: false,
-                    owner_window_id: None,
-                }],
-                active_col: 0,
-                keep_while_empty: true,
-            }],
+            rows: vec![
+                WorkspaceRow {
+                    spaces: vec![SpaceState {
+                        uid: 1,
+                        name: "Desktop 1-1".to_string(),
+                        is_fullscreen_space: false,
+                        owner_window_id: None,
+                    }],
+                    active_col: 0,
+                    keep_while_empty: true,
+                },
+                WorkspaceRow {
+                    spaces: vec![SpaceState {
+                        uid: 2,
+                        name: "Desktop 2-1".to_string(),
+                        is_fullscreen_space: false,
+                        owner_window_id: None,
+                    }],
+                    active_col: 0,
+                    keep_while_empty: true,
+                },
+            ],
             active_row: 0,
             previous_active: None,
-            next_uid: 2,
+            next_uid: 3,
         }
     }
 
@@ -780,10 +794,11 @@ impl WorkspaceManager {
             }
         }
 
-        // Auto-prune non-active empty rows that have already been populated once (`!keep_while_empty`).
+        // Auto-prune non-active empty rows that have already been populated once (`!keep_while_empty`),
+        // always keeping at least the initial startup rows (`INITIAL_ROW_COUNT`).
         let mut r_idx = 0usize;
         while r_idx < self.rows.len() {
-            if self.rows.len() <= 1 {
+            if self.rows.len() <= INITIAL_ROW_COUNT {
                 break;
             }
             let row_has_windows = self.rows[r_idx]
@@ -842,25 +857,36 @@ mod tests {
     #[test]
     fn dynamic_spaces_maintain_trailing_empty_desktop() {
         let mut wm = WorkspaceManager::new();
-        assert_eq!(wm.len(), 1);
-        wm.reconcile(&[0]);
+        assert_eq!(wm.row_count(), INITIAL_ROW_COUNT);
         assert_eq!(wm.len(), 2);
-        assert_eq!(wm.get(0).unwrap().name, "Desktop 1");
-        assert_eq!(wm.get(1).unwrap().name, "Desktop 2");
+        assert_eq!(wm.get(0).unwrap().name, "Desktop 1-1");
+        assert_eq!(wm.get(1).unwrap().name, "Desktop 2-1");
 
-        // Emptying space 0 collapses trailing empty space 1 back to 1 space.
+        wm.reconcile(&[0]);
+        assert_eq!(wm.row_len(0), 2);
+        assert_eq!(wm.row_len(1), 1);
+        assert_eq!(wm.len(), 3);
+        assert_eq!(wm.get(0).unwrap().name, "Desktop 1-1");
+        assert_eq!(wm.get(1).unwrap().name, "Desktop 1-2");
+        assert_eq!(wm.get(2).unwrap().name, "Desktop 2-1");
+
+        // Emptying space 0 collapses trailing empty space 1 back to 1 space in Row 0 while keeping Row 1.
         let removed = wm.reconcile(&[]);
         assert_eq!(removed, vec![1]);
-        assert_eq!(wm.len(), 1);
-
-        // If active is space 1 when both spaces are empty, space 0 is removed instead.
-        wm.reconcile(&[0]);
+        assert_eq!(wm.row_len(0), 1);
+        assert_eq!(wm.row_len(1), 1);
         assert_eq!(wm.len(), 2);
+
+        // If active is space 1 when both spaces in Row 0 are empty, space 0 is removed instead.
+        wm.reconcile(&[0]);
+        assert_eq!(wm.len(), 3);
         assert!(wm.switch_to(1));
         let removed = wm.reconcile(&[]);
         assert_eq!(removed, vec![0]);
         assert_eq!(wm.active(), 0);
-        assert_eq!(wm.len(), 1);
+        assert_eq!(wm.row_len(0), 1);
+        assert_eq!(wm.row_count(), INITIAL_ROW_COUNT);
+        assert_eq!(wm.len(), 2);
     }
 
     #[test]
@@ -874,7 +900,9 @@ mod tests {
         let removed = wm.remove_fullscreen_space(42);
         assert_eq!(removed, Some(1));
         assert_eq!(wm.active(), 0);
-        assert_eq!(wm.len(), 1);
+        assert_eq!(wm.row_len(0), 1);
+        assert_eq!(wm.row_count(), INITIAL_ROW_COUNT);
+        assert_eq!(wm.len(), 2);
     }
 
     #[test]
@@ -900,33 +928,34 @@ mod tests {
     #[test]
     fn dual_monitor_sliding_viewport_keeps_right_space_on_left_and_steps_one_screen() {
         let mut wm = WorkspaceManager::new();
-        // Startup guarantees 2 spaces for a 2-monitor viewport.
+        // Startup guarantees 2 spaces in Row 0 for a 2-monitor viewport, plus Row 1.
         wm.reconcile_for_monitors(&[], 2);
-        assert_eq!(wm.len(), 2);
+        assert_eq!(wm.row_count(), INITIAL_ROW_COUNT);
+        assert_eq!(wm.row_len(0), 2);
         assert_eq!(wm.active(), 0);
-        assert_eq!(wm.get(0).unwrap().name, "Desktop 1");
-        assert_eq!(wm.get(1).unwrap().name, "Desktop 2");
+        assert_eq!(wm.get(0).unwrap().name, "Desktop 1-1");
+        assert_eq!(wm.get(1).unwrap().name, "Desktop 1-2");
 
-        // Opening a window on space 1 (right/primary monitor) appends Desktop 3 without removing Desktop 1.
+        // Opening a window on space 1 (right/primary monitor) appends Desktop 1-3 without removing Desktop 1-1.
         let removed = wm.reconcile_for_monitors(&[1], 2);
         assert!(removed.is_empty());
-        assert_eq!(wm.len(), 3);
+        assert_eq!(wm.row_len(0), 3);
         assert_eq!(wm.active(), 0);
 
         // Step +1: viewport shifts 0 -> 1 (space 1 is now on left slot, space 2 on right slot).
         assert!(wm.step_for_monitors(1, 2, true));
         assert_eq!(wm.active(), 1);
-        assert_eq!(wm.len(), 3);
+        assert_eq!(wm.row_len(0), 3);
 
-        // Step +1 again while space 1 is still visible on the left slot: appends Desktop 4 and shifts 1 -> 2.
+        // Step +1 again while space 1 is still visible on the left slot: appends Desktop 1-4 and shifts 1 -> 2.
         assert!(wm.step_for_monitors(1, 2, true));
         assert_eq!(wm.active(), 2);
-        assert_eq!(wm.len(), 4);
+        assert_eq!(wm.row_len(0), 4);
 
         // Step +1 on empty pair (2, 3) returns false (does not grow endlessly).
         assert!(!wm.step_for_monitors(1, 2, false));
         assert_eq!(wm.active(), 2);
-        assert_eq!(wm.len(), 4);
+        assert_eq!(wm.row_len(0), 4);
 
         // Step -1 shifts smoothly back to 1 then 0.
         assert!(wm.step_for_monitors(-1, 2, false));
@@ -939,16 +968,14 @@ mod tests {
     #[test]
     fn two_dimensional_rows_preserve_active_cols_and_remap_indices() {
         let mut wm = WorkspaceManager::new();
+        assert_eq!(wm.row_count(), INITIAL_ROW_COUNT);
         // Row 0: [Col 0, Col 1] with active_col = 1.
         wm.create_desktop_space_in_row(0);
         assert!(wm.switch_to(1));
         assert_eq!(wm.active_row(), 0);
         assert_eq!(wm.active_col(), 1);
 
-        // Create Row 1 below and add horizontal spaces in Row 1 -> active_col moves independently.
-        let (r1, r1_flat, _) = wm.create_row_below(1);
-        assert_eq!(r1, 1);
-        assert_eq!(r1_flat, 2);
+        // Switch to startup Row 1 and add horizontal spaces in Row 1 -> active_col moves independently.
         assert!(wm.switch_to_row(1, 1));
         assert_eq!(wm.active(), 2);
         let (r1_c1, _) = wm.create_desktop_space_in_row(1);
@@ -983,56 +1010,67 @@ mod tests {
         assert_eq!(snaps[5].name, "Desktop 2-3");
         assert_eq!(snaps[5].row, 1);
         assert_eq!(snaps[5].col, 2);
+
+        // Creating an additional row below appends Row 2.
+        let (r2, r2_flat, _) = wm.create_row_below(1);
+        assert_eq!(r2, 2);
+        assert_eq!(r2_flat, 6);
+        assert_eq!(wm.row_count(), 3);
     }
 
     #[test]
     fn empty_row_persists_until_populated_then_auto_prunes_when_emptied() {
         let mut wm = WorkspaceManager::new();
-        let (r1, r1_flat, _) = wm.create_row_below(1);
-        assert_eq!(r1, 1);
+        assert_eq!(wm.row_count(), INITIAL_ROW_COUNT);
+        let (r2, r2_flat, _) = wm.create_row_below(1);
+        assert_eq!(r2, 2);
 
-        // Row 1 is keep_while_empty=true, so reconciling while on Row 0 keeps Row 1.
+        // Startup Row 1 and added Row 2 are keep_while_empty=true, so reconciling while on Row 0 keeps all 3 rows.
         let remap1 = wm.reconcile_for_monitors_remapped(&[0], 1);
-        assert_eq!(wm.row_count(), 2);
-        let r1_new = remap1.map_opt(r1_flat).unwrap();
+        assert_eq!(wm.row_count(), 3);
+        let r2_new = remap1.map_opt(r2_flat).unwrap();
 
-        // Populate Row 1 -> keep_while_empty clears, trailing empty space added in Row 1.
-        let remap2 = wm.reconcile_for_monitors_remapped(&[0, r1_new], 1);
-        assert_eq!(wm.row_count(), 2);
-        assert_eq!(wm.row_len(1), 2);
-        assert!(!wm.rows[1].keep_while_empty);
+        // Populate Row 2 -> keep_while_empty clears, trailing empty space added in Row 2.
+        let remap2 = wm.reconcile_for_monitors_remapped(&[0, r2_new], 1);
+        assert_eq!(wm.row_count(), 3);
+        assert_eq!(wm.row_len(2), 2);
+        assert!(!wm.rows[2].keep_while_empty);
         let _ = remap2;
 
-        // While Row 1 is active and emptied, Row 1 remains visible.
-        assert!(wm.switch_to_row(1, 1));
+        // While Row 2 is active and emptied, Row 2 remains visible.
+        assert!(wm.switch_to_row(2, 1));
         wm.reconcile_for_monitors_remapped(&[0], 1);
-        assert_eq!(wm.row_count(), 2);
+        assert_eq!(wm.row_count(), 3);
 
-        // Once user switches back to Row 0, emptied Row 1 auto-prunes cleanly.
+        // Once user switches back to Row 0, emptied Row 2 auto-prunes cleanly back down to INITIAL_ROW_COUNT (2).
         assert!(wm.switch_to_row(0, 1));
         let remap3 = wm.reconcile_for_monitors_remapped(&[0], 1);
-        assert_eq!(wm.row_count(), 1);
+        assert_eq!(wm.row_count(), 2);
+        assert_eq!(wm.row_len(0), 2);
+        assert_eq!(wm.row_len(1), 1);
         assert!(!remap3.removed_old.is_empty());
-        assert_eq!(wm.get(0).unwrap().name, "Desktop 1");
+        assert_eq!(wm.get(0).unwrap().name, "Desktop 1-1");
+        assert_eq!(wm.get(1).unwrap().name, "Desktop 1-2");
+        assert_eq!(wm.get(2).unwrap().name, "Desktop 2-1");
     }
 
     #[test]
     fn dual_monitor_viewport_stays_strictly_within_target_row() {
         let mut wm = WorkspaceManager::new();
         wm.reconcile_for_monitors_remapped(&[], 2);
-        let (_, r1_start, _) = wm.create_row_below(2);
-        assert_eq!(r1_start, 2);
+        let (r2, r2_start, _) = wm.create_row_below(2);
+        assert_eq!(r2, 2);
         assert_eq!(wm.row_len(0), 2);
-        assert_eq!(wm.row_len(1), 2);
+        assert_eq!(wm.row_len(2), 2);
 
-        // viewport_for_workspace(r1_start, 2) must stay at Row 1 Col 0 (flat 2), never Row 0 Col 1!
-        assert_eq!(wm.viewport_for_workspace(r1_start, 2), Some(2));
-        assert_eq!(wm.viewport_for_workspace(r1_start + 1, 2), Some(2));
+        // viewport_for_workspace(r2_start, 2) must stay at Row 2 Col 0, never earlier row!
+        assert_eq!(wm.viewport_for_workspace(r2_start, 2), Some(r2_start));
+        assert_eq!(wm.viewport_for_workspace(r2_start + 1, 2), Some(r2_start));
 
-        // Even while Row 0 is active at flat 0, spaces 2 and 3 in Row 1 are NOT visible on Row 0's monitors.
+        // Even while Row 0 is active at flat 0, spaces in Row 2 are NOT visible on Row 0's monitors.
         assert!(wm.is_in_active_viewport(0, 2));
         assert!(wm.is_in_active_viewport(1, 2));
-        assert!(!wm.is_in_active_viewport(2, 2));
-        assert!(!wm.is_in_active_viewport(3, 2));
+        assert!(!wm.is_in_active_viewport(r2_start, 2));
+        assert!(!wm.is_in_active_viewport(r2_start + 1, 2));
     }
 }

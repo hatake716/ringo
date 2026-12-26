@@ -18,6 +18,7 @@ in
     sources = [ (gv.mkTuple [ "xkb" xkbLayout ]) ];
   };
   "org/gnome/desktop/background" = {
+    picture-options = "zoom";
     picture-uri = "file:///run/current-system/sw/share/backgrounds/ringo-wallpapers/lofi-boy-landscape-3840x2160-15195.jpg";
     picture-uri-dark = "file:///run/current-system/sw/share/backgrounds/ringo-wallpapers/lofi-boy-landscape-3840x2160-15195.jpg";
   };
@@ -48,52 +49,62 @@ in
     show-desktop = [ "<Super>d" ];
   };
 
-  # 外観で変わる名前 (desktop/ringo/docs/APPEARANCE.md §4)。既定はダークの名前にして
-  # おく。2026-09-27 以前はダーク固定で、利用者の今の見た目がダークのため。
-  # 実行中は macos-desktop 拡張の lib/appearance.js が color-scheme に合わせて
-  # 書き換える (ライトは Ringo-Light / Ringo-Icons-Light)。
+  # 外観で変わる名前 (desktop/ringo/docs/APPEARANCE.md §4)。既定は現在の初期設定
+  # (ライトモード・動的マルチカラー紫系・時刻24h・メニューバー側時計の秒/曜日オフ・
+  # バッテリー残量数値オフ) にしておく。実行中は ringo-shell-ui / ringo-appearance-apply が
+  # color-scheme やアクセントに合わせて書き換える。
   #
   # 2026-09-27 まで desktopSettings が毎回書いていた gtk-theme='WhiteSur-Dark'
   # は利用者のデータベースに残っているので、apply-ringo-desktop (./apply.nix)
   # がその値のときだけ消し、ここの既定値が効くようにする。
   "org/gnome/desktop/interface" = {
-    color-scheme = "prefer-dark";
-    gtk-theme = "Ringo-Dark";
-    icon-theme = "Ringo-Icons-Dark";
-
-    # バッテリー (UPS を含む) があるとき、メニューバーの電池の記号の横に
-    # 残量を数字で出す (2026-09-30 の依頼)。GNOME の既定は false。
-    # バッテリーが無い機体では Shell が電池の代わりに電源の記号を出し、
-    # 数字は出さない (gnome-shell 50.4 js/ui/status/system.js の
-    # Indicator._sync) ので、この機体 (デスクトップ) の見た目は変わらない。
-    # 設定アプリの「バッテリー残量を数字で表示」(schema.rs) が同じキーを
-    # 書くので desktopSettings には置かない (./apply.nix の衝突の検査)。
-    show-battery-percentage = true;
+    accent-color = "purple";
+    clock-format = "24h";
+    clock-show-seconds = false;
+    clock-show-weekday = false;
+    color-scheme = "prefer-light";
+    gtk-theme = "Ringo-Light";
+    icon-theme = "Ringo-Icons-Light";
+    show-battery-percentage = false;
   };
 
-  # Ringo の既定外観 (ダークモード・外観の透明度 50% = 0.5・Dock アイコン拡大率 2.5)。
+  "org/gnome/mutter" = {
+    edge-tiling = false;
+  };
+
+  # Ringo の既定外観 (ライトモード・マルチカラー・16bit ピクセルアイコン・外観の透明度 73% = 0.73・
+  # Dock 常時表示・Dock アイコン拡大率 2.5・自動タイリング有効)。
+  # multicolor-native-accent は初回起動時の Matugen / ピクセルアイコン自動生成を
+  # 確実に走らせるため意図的に未設定とする。
   # システムの dconf 既定層にのみ置くため、設定アプリで変更すれば利用者の値が優先される。
   "org/ringo/shell/extensions/desktop" = {
+    accent-color-choice = "multicolor";
+    app-icon-style = "pixel-art";
     appearance-auto = false;
+    dock-autohide = false;
     dock-magnification-scale = 2.5;
-    glass-tint = 0.5;
+    dock-visible = true;
+    glass-tint = 0.73;
+    tiling-window-mode = true;
   };
   "org/ringo/shell/extensions/dock" = {
+    dock-fixed = true;
     dock-magnification = true;
     magnification-size-factor = 2.5;
+    show-icons-notifications-counter = false;
   };
   "org/ringo/shell/extensions/liquid-glass" = {
-    dock-tint-strength = 0.5;
-    menu-tint-strength = 0.5;
-    panel-menu-tint-strength = 0.5;
-    notification-tint-strength = 0.5;
-    quick-settings-tint-strength = 0.5;
-    osd-tint-strength = 0.5;
-    application-tint-strength = 0.5;
-    desktop-menu-tint-strength = 0.5;
-    top-bar-tint-strength = 0.5;
-    desktop-widget-tint-strength = 0.5;
-    launcher-tint-strength = 0.5;
+    dock-tint-strength = 0.73;
+    menu-tint-strength = 0.73;
+    panel-menu-tint-strength = 0.73;
+    notification-tint-strength = 0.73;
+    quick-settings-tint-strength = 0.73;
+    osd-tint-strength = 0.73;
+    application-tint-strength = 0.73;
+    desktop-menu-tint-strength = 0.73;
+    top-bar-tint-strength = 0.73;
+    desktop-widget-tint-strength = 0.73;
+    launcher-tint-strength = 0.73;
   };
 
   # DING (デスクトップのアイコン、desktop/ringo/ui/extensions.nix の

@@ -366,7 +366,7 @@ let
   # ダークは DarkTheme= が持つ (fcitx5 が自分で切り替える組。下の注記)。
   kvantumConfig = pkgs.writeText "kvantum-ringo.kvconfig" ''
     [General]
-    theme=RingoDark
+    theme=RingoLight
   '';
 
   # qt5ct / qt6ct 共通の設定。style を明示するのは、qt6 が
@@ -386,7 +386,7 @@ let
   qtctConfig = pkgs.writeText "qtct-ringo.conf" ''
     [Appearance]
     style=kvantum
-    icon_theme=Ringo-Icons-Dark
+    icon_theme=Ringo-Icons-Light
     standard_dialogs=xdgdesktopportal
   '';
 
@@ -411,6 +411,13 @@ let
     PerScreenDPI=False
     ForceWaylandDPI=0
     EnableFractionalScale=True
+  '';
+
+  fcitxNotificationsConfig = pkgs.writeText "fcitx5-notifications-ringo.conf" ''
+    [HiddenNotifications]
+    0=wayland-diagnose-kde
+    1=wayland-diagnose-other
+    2=wayland-diagnose-gnome
   '';
 
   # 補助スクリプト ringo-appearance-apply (desktop/ringo/docs/APPEARANCE.md §3・§4)。
@@ -586,6 +593,6 @@ in
   inherit gtk3RingoCss gtk4RingoCss ringoGtkThemes gtk3KeyThemes appearanceApply normalizeAppIcons;
   inherit fcitxRingoTheme;
   inherit kvantumRingo kvantumConfig qtctConfig kdeColorSchemes;
-  inherit fcitxClassicUiConfig chromeFlatpakFlags;
+  inherit fcitxClassicUiConfig fcitxNotificationsConfig chromeFlatpakFlags;
   inherit accentAssets;
 }

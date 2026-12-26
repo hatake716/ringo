@@ -157,11 +157,65 @@ pub struct NotchStyleConfig {
 impl Default for NotchStyleConfig {
     fn default() -> Self {
         Self {
-            blur: notchnux_core::config::BlurConfig {
-                enabled: false,
-                ..notchnux_core::config::BlurConfig::default()
-            },
+            blur: notchnux_core::config::BlurConfig::default(),
         }
+    }
+}
+
+/// Shared Cairo fill and rim colors for the top menu bar, left bar, and concave corner fillet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PanelCornerStyle {
+    pub bg: [f64; 4],
+    pub rim: [f64; 4],
+}
+
+impl Default for PanelCornerStyle {
+    fn default() -> Self {
+        Self {
+            bg: [0.0, 0.0, 0.0, 0.0],
+            rim: [1.0, 1.0, 1.0, 0.08],
+        }
+    }
+}
+
+fn compute_panel_bar_rgba(
+    mode: AppearanceMode,
+    lg: &LiquidGlassSettings,
+    matugen: &MatugenSurfaceTokens,
+    high_contrast: bool,
+) -> ([u8; 3], f64, [u8; 3]) {
+    let is_light = mode == AppearanceMode::Light;
+    let base_bar = if is_light { BAR_RGB_LIGHT } else { BAR_RGB_DARK };
+    let eff_bar = if matugen.active {
+        matugen
+            .surface
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .map(|s| mix_rgb(base_bar, s, if is_light { 0.18 } else { 0.20 }))
+            .unwrap_or(base_bar)
+    } else {
+        base_bar
+    };
+    let top_bar_a = if high_contrast {
+        1.0
+    } else {
+        bar_alpha(lg.top_bar_tint, mode)
+    };
+    let edge_rgb = if is_light { [0u8, 0, 0] } else { [255u8, 255, 255] };
+    (eff_bar, top_bar_a, edge_rgb)
+}
+
+pub fn compute_panel_corner_style(
+    mode: AppearanceMode,
+    lg: &LiquidGlassSettings,
+    matugen: &MatugenSurfaceTokens,
+    high_contrast: bool,
+) -> PanelCornerStyle {
+    let (eff_bar, top_bar_a, edge_rgb) =
+        compute_panel_bar_rgba(mode, lg, matugen, high_contrast);
+    PanelCornerStyle {
+        bg: rgba01(eff_bar, top_bar_a),
+        rim: rgba01(edge_rgb, 0.08),
     }
 }
 
@@ -195,7 +249,6 @@ pub fn build_css_with_notch(
 ) -> String {
     let is_light = mode == AppearanceMode::Light;
     let base_glass = if is_light { GLASS_RGB_LIGHT } else { GLASS_RGB_DARK };
-    let base_bar = if is_light { BAR_RGB_LIGHT } else { BAR_RGB_DARK };
     let base_dock = if is_light { DOCK_RGB_LIGHT } else { DOCK_RGB_DARK };
 
     // Apply Matugen wallpaper surface tinting identically to `glass/palette.js::matugenSurfaceOverrides`.
@@ -209,16 +262,8 @@ pub fn build_css_with_notch(
     } else {
         base_glass
     };
-    let eff_bar = if matugen.active {
-        matugen
-            .surface
-            .as_deref()
-            .and_then(parse_hex_rgb)
-            .map(|s| mix_rgb(base_bar, s, if is_light { 0.18 } else { 0.20 }))
-            .unwrap_or(base_bar)
-    } else {
-        base_bar
-    };
+    let (eff_bar, top_bar_a, edge_rgb) =
+        compute_panel_bar_rgba(mode, lg, matugen, high_contrast);
 
     // Dock tint mixes neutral frosted glass [166,158,162] -> DOCK_COLORS[v].rgb by dock_tint.
     let t_dock = lg.dock_tint.clamp(0.0, 1.0);
@@ -274,7 +319,6 @@ pub fn build_css_with_notch(
     } else {
         0.30 - 0.12 * t_shared
     };
-    let edge_rgb = if is_light { [0u8, 0, 0] } else { [255u8, 255, 255] };
     let edge = rgba(edge_rgb, edge_alpha);
 
     // Directional macOS Liquid Glass rim (`glassRim` in palette.js).
@@ -290,7 +334,6 @@ pub fn build_css_with_notch(
     };
 
     // Per-surface synced alpha values (High Contrast forces opaque 1.0 surfaces per APPEARANCE.md).
-    let top_bar_a = if high_contrast { 1.0 } else { bar_alpha(lg.top_bar_tint, mode) };
     let dock_a = if high_contrast { 1.0 } else { glass_surface_alpha(lg.dock_tint, 0.14, 0.90) };
     let widget_a = if high_contrast { 1.0 } else { glass_surface_alpha(lg.desktop_widget_tint, 0.18, 0.92) };
     let cc_a = if high_contrast { 1.0 } else { glass_surface_alpha(lg.quick_settings_tint, 0.22, 0.94) };
@@ -463,8 +506,9 @@ window.ringo-layer > fixed {{
     outline: none;
 }}
 
-/* ---- Top Menu Bar (32px, GNOME Shell #panel parity) ---- */
-.ringo-panel-wrap {{
+/* ---- Top Menu Bar & Left Workspace Bar (32px seamless L-bar) ---- */
+.ringo-panel-wrap,
+.ringo-left-bar-wrap {{
     background: transparent;
     background-color: transparent;
     border-radius: 0;
@@ -472,6 +516,9 @@ window.ringo-layer > fixed {{
 
 .ringo-panel {{
     background-color: {panel_bg};
+    background-image: none;
+    border: none;
+    border-radius: 0;
     color: {panel_fg};
     padding: 0 10px;
     min-height: 32px;
@@ -479,6 +526,30 @@ window.ringo-layer > fixed {{
     font-size: 13px;
     font-weight: 500;
     box-shadow: inset 0 -1px 0 rgba({er}, {eg}, {eb}, 0.08);
+}}
+
+/* When joined to the 32px left workspace bar and 20px macOS squircle inner corner fillet,
+   start the horizontal hairline at x=52px (32 + 20) using the same background-image pipeline
+   as .ringo-left-bar.has-top-bar so the rim meets the fillet seamlessly. */
+.ringo-panel.has-left-bar {{
+    padding: 0 10px 0 0;
+    box-shadow: none;
+    background-image: linear-gradient(
+        to right,
+        transparent 0px,
+        transparent 52px,
+        rgba({er}, {eg}, {eb}, 0.08) 52px,
+        rgba({er}, {eg}, {eb}, 0.08) 100%
+    );
+    background-size: 100% 1px;
+    background-position: left bottom;
+    background-repeat: no-repeat;
+}}
+
+.ringo-panel.has-left-bar menubutton.ringo-panel-logo-btn > button {{
+    min-width: 28px;
+    padding: 0;
+    margin: 3px 2px;
 }}
 
 .ringo-panel label {{
@@ -587,6 +658,98 @@ window.ringo-layer > fixed {{
     background-image: none;
     border: none;
     box-shadow: none;
+}}
+
+/* ---- Left-edge Vertical Workspace Scroll Bar (32px wide, matching top menu bar) ---- */
+.ringo-left-bar {{
+    background-color: {panel_bg};
+    background-image: linear-gradient(
+        to bottom,
+        rgba({er}, {eg}, {eb}, 0.08),
+        rgba({er}, {eg}, {eb}, 0.08)
+    );
+    background-size: 1px 100%;
+    background-position: right top;
+    background-repeat: no-repeat;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    min-width: 32px;
+    padding: 8px 0;
+}}
+
+.ringo-left-bar.has-top-bar {{
+    background-image: linear-gradient(
+        to bottom,
+        transparent 0px,
+        transparent 20px,
+        rgba({er}, {eg}, {eb}, 0.08) 20px,
+        rgba({er}, {eg}, {eb}, 0.08) 100%
+    );
+    background-size: 1px 100%;
+    background-position: right top;
+    background-repeat: no-repeat;
+}}
+
+.ringo-left-bar-rows {{
+    padding: 4px 0;
+}}
+
+button.ringo-left-bar-row-btn {{
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 10px;
+    box-shadow: none;
+    outline: none;
+    min-width: 24px;
+    min-height: 20px;
+    padding: 3px 0;
+}}
+
+button.ringo-left-bar-row-btn:focus,
+button.ringo-left-bar-row-btn:focus-visible {{
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+}}
+
+.ringo-left-bar-pill {{
+    min-width: 6px;
+    min-height: 12px;
+    border-radius: 999px;
+    background-color: rgba(128, 128, 136, 0.45);
+    transition: all 140ms ease-out;
+}}
+
+button.ringo-left-bar-row-btn:hover .ringo-left-bar-pill {{
+    min-width: 8px;
+    min-height: 16px;
+    background-color: rgba(128, 128, 136, 0.72);
+}}
+
+button.ringo-left-bar-row-btn.active .ringo-left-bar-pill,
+.ringo-left-bar-pill.active {{
+    min-width: 8px;
+    min-height: 22px;
+    background-color: {accent};
+}}
+
+.ringo-left-bar.macos-panel-light .ringo-left-bar-pill {{
+    background-color: rgba(255, 255, 255, 0.42);
+}}
+
+.ringo-left-bar.macos-panel-light button.ringo-left-bar-row-btn:hover .ringo-left-bar-pill {{
+    background-color: rgba(255, 255, 255, 0.78);
+}}
+
+.ringo-left-bar.macos-panel-dark .ringo-left-bar-pill {{
+    background-color: rgba(0, 0, 0, 0.32);
+}}
+
+.ringo-left-bar.macos-panel-dark button.ringo-left-bar-row-btn:hover .ringo-left-bar-pill {{
+    background-color: rgba(0, 0, 0, 0.62);
 }}
 
 .ringo-panel-warn {{

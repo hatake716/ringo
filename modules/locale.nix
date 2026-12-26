@@ -55,6 +55,15 @@ in
     '';
   };
 
+  # Wayland + GTK_IM_MODULE / QT_IM_MODULE 併用時の Fcitx5 自己診断通知
+  # (wayland-diagnose-*) を初回ログイン時から非表示にする。
+  environment.etc."xdg/fcitx5/conf/notifications.conf".text = ''
+    [HiddenNotifications]
+    0=wayland-diagnose-kde
+    1=wayland-diagnose-other
+    2=wayland-diagnose-gnome
+  '';
+
   ## ---- 日本語入力 (Fcitx5 + Mozc) ----------------------------------------
 
   i18n.inputMethod = {

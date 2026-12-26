@@ -640,9 +640,13 @@ EOF
       # user-editable file once; preserve it after the user changes anything.
       fcitx_conf_dir="$config_home/fcitx5/conf"
       fcitx_ui_conf="$fcitx_conf_dir/classicui.conf"
+      fcitx_notif_conf="$fcitx_conf_dir/notifications.conf"
       mkdir -p "$fcitx_conf_dir"
       if [[ ! -e "$fcitx_ui_conf" ]]; then
         install -m 0644 ${assets.fcitxClassicUiConfig} "$fcitx_ui_conf"
+      fi
+      if [[ ! -e "$fcitx_notif_conf" ]]; then
+        install -m 0644 ${assets.fcitxNotificationsConfig} "$fcitx_notif_conf"
       fi
 
       # Qt アプリの外観 (所有者は ./qt-theme.nix)。ホストと Flatpak の私有

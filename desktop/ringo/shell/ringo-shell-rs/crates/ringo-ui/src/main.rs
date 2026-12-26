@@ -302,6 +302,13 @@ fn ensure_monitor_chrome(
                 }
             }),
         );
+        let panel_corner_style = style::compute_panel_corner_style(
+            settings.appearance,
+            &settings.liquid_glass,
+            &settings.matugen,
+            settings.high_contrast,
+        );
+        panel.set_corner_style(panel_corner_style);
         {
             let c = notch_config.borrow();
             panel.apply_notch_panel_config(
@@ -440,8 +447,24 @@ fn main() {
                     light.contains(".ringo-ctx-menu") && light.contains(".ringo-desktop-icon"),
                     "desktop context menu and icon CSS must be generated"
                 );
+                let unblurred = style::NotchStyleConfig {
+                    blur: notchnux_core::config::BlurConfig {
+                        enabled: false,
+                        ..notchnux_core::config::BlurConfig::default()
+                    },
+                };
+                let light_unblurred = style::build_css_with_notch(
+                    AppearanceMode::Light,
+                    &lg,
+                    "#0a84ff",
+                    &mat,
+                    0.80,
+                    false,
+                    &unblurred,
+                );
                 assert!(
-                    light.contains("rgba(13, 13, 16, 0.934)"),
+                    light.contains("rgba(18,18,22, 0.550)")
+                        && light_unblurred.contains("rgba(13, 13, 16, 0.934)"),
                     "notch must stay obsidian dark and sync with Liquid Glass tint in light mode"
                 );
                 assert!(
@@ -548,8 +571,9 @@ fn main() {
                     );
                     desktop_mgr.run_gtk_smoke_check(mon);
 
-                    // Verify Menu Bar measures 32px tall (never 200x200 fallback).
+                    // Verify Menu Bar measures 32px tall and Left Workspace Bar measures 32px wide.
                     let noop_ipc = IpcClient::noop();
+                    let (panel_ipc, panel_rx) = IpcClient::capturing();
                     let panel = PanelWindow::new(
                         app,
                         mon,
@@ -557,7 +581,7 @@ fn main() {
                         false,
                         None,
                         glass_cache.clone(),
-                        noop_ipc.clone(),
+                        panel_ipc,
                         Rc::new(|| {}),
                         Rc::new(|| {}),
                         Rc::new(|| {}),
@@ -571,6 +595,63 @@ fn main() {
                         panel::PANEL_HEIGHT,
                         pnat.height()
                     );
+                    let left_w = panel.left_bar_preferred_width_for_test();
+                    assert_eq!(
+                        left_w,
+                        panel::LEFT_BAR_WIDTH,
+                        "Left workspace bar natural width must match menu bar ({}px), got {}px",
+                        panel::LEFT_BAR_WIDTH,
+                        left_w
+                    );
+                    assert!(
+                        panel.panel_has_left_bar_class_for_test(),
+                        "Top menu bar should start joined with .has-left-bar"
+                    );
+                    assert!(
+                        panel.corner_fillet_visible_for_test(),
+                        "Inner squircle corner fillet should be visible initially"
+                    );
+                    assert_eq!(
+                        panel.corner_fillet_size_for_test(),
+                        (panel::INNER_CORNER_RADIUS + 1, panel::INNER_CORNER_RADIUS + 1),
+                        "Inner squircle corner fillet must measure 21x21"
+                    );
+                    panel.apply_notch_panel_config(false, false, false, false, None, true);
+                    assert!(
+                        !panel.panel_has_left_bar_class_for_test(),
+                        "Top menu bar should drop .has-left-bar during Overview"
+                    );
+                    assert!(
+                        !panel.corner_fillet_visible_for_test(),
+                        "Inner squircle corner fillet should hide during Overview"
+                    );
+                    panel.apply_notch_panel_config(true, false, false, false, None, false);
+                    assert!(
+                        !panel.corner_fillet_visible_for_test(),
+                        "Inner squircle corner fillet should hide when top bar is hidden"
+                    );
+                    panel.apply_notch_panel_config(false, false, false, false, None, false);
+                    assert!(
+                        panel.panel_has_left_bar_class_for_test(),
+                        "Top menu bar should restore .has-left-bar after Overview"
+                    );
+                    assert!(
+                        panel.corner_fillet_visible_for_test(),
+                        "Inner squircle corner fillet should restore when bars are visible"
+                    );
+                    assert_eq!(
+                        panel.left_bar_row_count_for_test(),
+                        2,
+                        "Startup workspace rows should render 2 row pills in the left bar"
+                    );
+                    assert!(panel.click_left_bar_row_for_test(1));
+                    assert_eq!(
+                        panel_rx.try_recv().ok(),
+                        Some(ringo_ipc::CompositorCommand::SwitchWorkspaceRow(1)),
+                        "Clicking left bar row 2 pill should emit SwitchWorkspaceRow(1)"
+                    );
+                    panel.update_workspace_rows(3, 2);
+                    assert_eq!(panel.left_bar_row_count_for_test(), 3);
                     panel.window.set_visible(false);
                     panel.window.destroy();
 
@@ -925,6 +1006,8 @@ fn main() {
         let ipc = IpcClient::connect_async(move |event| match event {
             CompositorEvent::Snapshot {
                 monitors,
+                workspaces,
+                active_workspace,
                 windows,
                 focused_window,
                 overview_active,
@@ -966,16 +1049,25 @@ fn main() {
                     for n in notches_cb.borrow().values() {
                         n.refresh_backdrop();
                     }
-                    let cur_pill_style = {
+                    let (cur_pill_style, cur_corner_style) = {
                         let st = settings_cb.borrow();
-                        style::compute_dock_pill_style(
-                            st.appearance,
-                            &st.liquid_glass,
-                            &st.accent_hex,
-                            st.high_contrast,
+                        (
+                            style::compute_dock_pill_style(
+                                st.appearance,
+                                &st.liquid_glass,
+                                &st.accent_hex,
+                                st.high_contrast,
+                            ),
+                            style::compute_panel_corner_style(
+                                st.appearance,
+                                &st.liquid_glass,
+                                &st.matugen,
+                                st.high_contrast,
+                            ),
                         )
                     };
                     for p in panels_cb.borrow().values() {
+                        p.set_corner_style(cur_corner_style);
                         p.refresh_backdrop();
                     }
                     for d in docks_cb.borrow().values() {
@@ -1063,6 +1155,18 @@ fn main() {
                     }
                 }
 
+                let row_count = workspaces
+                    .iter()
+                    .map(|w| w.row + 1)
+                    .max()
+                    .unwrap_or(2)
+                    .max(1);
+                let active_row = workspaces
+                    .iter()
+                    .find(|w| w.index == active_workspace)
+                    .map(|w| w.row)
+                    .unwrap_or(0);
+
                 // Order monitors deterministically: primary first, then secondaries.
                 // Monitor index uses GDK `display.monitors()` order to match `notchnux-prefs`.
                 let mut ordered_mons: Vec<&MonitorSnapshot> = monitors.iter().collect();
@@ -1125,6 +1229,7 @@ fn main() {
                                 Some(mon),
                                 overview_active,
                             );
+                            p.update_workspace_rows(row_count, active_row);
                             p.update(
                                 mon,
                                 focused,
@@ -1420,7 +1525,14 @@ fn main() {
                 &updated.accent_hex,
                 updated.high_contrast,
             );
+            let panel_corner_style = style::compute_panel_corner_style(
+                updated.appearance,
+                &updated.liquid_glass,
+                &updated.matugen,
+                updated.high_contrast,
+            );
             for p in panels_app.borrow().values() {
+                p.set_corner_style(panel_corner_style);
                 p.refresh_backdrop();
             }
             for d in docks_app.borrow().values() {
@@ -1814,7 +1926,14 @@ fn main() {
                 }
             }
 
+            let panel_corner_style = style::compute_panel_corner_style(
+                new_settings.appearance,
+                &new_settings.liquid_glass,
+                &new_settings.matugen,
+                new_settings.high_contrast,
+            );
             for p in panels_watch.borrow().values() {
+                p.set_corner_style(panel_corner_style);
                 p.refresh_backdrop();
             }
             if let Some(cc) = cc_watch.borrow().as_ref() {
@@ -1951,7 +2070,16 @@ mod tests {
         let lg = LiquidGlassSettings::uniform(0.55);
         let mat = MatugenSurfaceTokens::default();
         let light = style::build_css(AppearanceMode::Light, &lg, "#ff5500", &mat, 0.85, false);
-        assert!(light.contains("rgba(13, 13, 16, 0.881)"));
+        assert!(light.contains("rgba(18,18,22, 0.550)"));
+        let unblurred = style::NotchStyleConfig {
+            blur: notchnux_core::config::BlurConfig {
+                enabled: false,
+                ..notchnux_core::config::BlurConfig::default()
+            },
+        };
+        let light_unblurred =
+            style::build_css_with_notch(AppearanceMode::Light, &lg, "#ff5500", &mat, 0.85, false, &unblurred);
+        assert!(light_unblurred.contains("rgba(13, 13, 16, 0.881)"));
         assert!(light.contains("#ff5500"));
         assert!(light.contains("rgba(0, 0, 0, 0.85)"));
         assert!(light.contains("#e5e5ea"));
@@ -2264,6 +2392,30 @@ mod tests {
             assert!(metric_title.contains("rgba(244, 244, 248, 0.92)"));
             let slider_hl = style_extract(&css, "scale.ringo-notch-slider highlight {");
             assert!(slider_hl.contains("background-color: #0a84ff;"));
+        }
+    }
+
+    #[test]
+    fn left_workspace_bar_css_matches_menu_bar_width_and_row_pills() {
+        assert_eq!(panel::LEFT_BAR_WIDTH, panel::PANEL_HEIGHT);
+        assert_eq!(panel::LEFT_BAR_WIDTH, 32);
+        let lg = LiquidGlassSettings::uniform(0.65);
+        let mat = MatugenSurfaceTokens::default();
+        for mode in [AppearanceMode::Light, AppearanceMode::Dark] {
+            let css = style::build_css(mode, &lg, "#0a84ff", &mat, 0.70, false);
+            let joined_rule = style_extract(&css, ".ringo-panel.has-left-bar {");
+            assert!(joined_rule.contains("box-shadow: none;"));
+            assert!(joined_rule.contains("transparent 52px,"));
+            assert!(joined_rule.contains("background-size: 100% 1px;"));
+            let bar_rule = style_extract(&css, ".ringo-left-bar {");
+            assert!(bar_rule.contains("box-shadow: none;"));
+            assert!(bar_rule.contains("background-size: 1px 100%;"));
+            assert!(bar_rule.contains("min-width: 32px;"));
+            let left_joined_rule = style_extract(&css, ".ringo-left-bar.has-top-bar {");
+            assert!(left_joined_rule.contains("transparent 20px,"));
+            assert!(left_joined_rule.contains("background-size: 1px 100%;"));
+            assert!(css.contains(".ringo-left-bar-pill {"));
+            assert!(css.contains(".ringo-left-bar-pill.active {"));
         }
     }
 }

@@ -1482,11 +1482,13 @@ fn append_layer_elements(
     }
 
     let map = layer_map_for_output(output);
+    // Pass 1: render ALL attached xdg_popups across this layer band first (front-to-back),
+    // so menus anchored to `ringo-glass-panel` always draw above `ringo-glass-corner` and
+    // `ringo-glass-left-bar` regardless of layer surface order.
     for ls in map.layers_on(layer).rev() {
         let Some(geo) = map.layer_geometry(ls) else {
             continue;
         };
-
         // Render attached xdg_popups in leaf-to-root (child-before-parent) order in the
         // front-to-back render list so nested submenus always draw ON TOP of parent menus.
         let popups_vec: Vec<_> = PopupManager::popups_for_surface(ls.wl_surface()).collect();
@@ -1521,8 +1523,13 @@ fn append_layer_elements(
             }
             push_transformed_surface_elements(pop_els, pop_bounds, pop_tf, scale, out);
         }
+    }
 
-        // Render the layer surface itself with its macOS namespace animation preset.
+    // Pass 2: render each layer surface itself with its macOS namespace animation preset.
+    for ls in map.layers_on(layer).rev() {
+        let Some(geo) = map.layer_geometry(ls) else {
+            continue;
+        };
         let ns = ls.namespace();
         let layer_key = AnimationManager::layer_key(out_name, ns);
         seen_layers.insert(layer_key.clone());

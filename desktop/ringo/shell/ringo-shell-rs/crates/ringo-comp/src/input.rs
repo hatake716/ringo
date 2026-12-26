@@ -3311,8 +3311,8 @@ pub(crate) fn accumulate_workspace_scroll_step(
     None
 }
 
-pub(crate) const LEFT_EDGE_OUTER_TRIGGER_PX: f64 = 8.0;
-pub(crate) const LEFT_EDGE_INNER_TRIGGER_PX: f64 = 4.0;
+pub(crate) const LEFT_EDGE_OUTER_TRIGGER_PX: f64 = 32.0;
+pub(crate) const LEFT_EDGE_INNER_TRIGGER_PX: f64 = 32.0;
 pub(crate) const LEFT_EDGE_TOP_EXCLUSION_PX: f64 = 32.0;
 
 pub(crate) fn is_pointer_at_left_edge(outputs: &[RectI32], pos: (f64, f64)) -> bool {
@@ -3512,10 +3512,30 @@ pub(crate) fn process_pointer_axis_values(
         }
 
         let output_rects = state.ordered_output_rects();
-        if is_pointer_at_left_edge(
-            &output_rects,
-            (state.pointer_location.x, state.pointer_location.y),
-        ) {
+        // When the GTK4 left workspace scroll bar ("ringo-glass-left-bar") is actively mapped
+        // on the pointer's non-fullscreen output, it handles axis events itself via IPC;
+        // skip the compositor fallback here so scrolling does not double-step rows.
+        let left_bar_active_on_ptr = !state.overlays.overview_active
+            && state.outputs.iter().any(|out| {
+                state
+                    .space
+                    .output_geometry(out)
+                    .is_some_and(|geo| geo.to_f64().contains(state.pointer_location))
+                    && !output_has_fullscreen_window(state, out)
+                    && state.layer_surfaces.iter().any(|(o, ls, ns)| {
+                        o == out
+                            && ns == "ringo-glass-left-bar"
+                            && state
+                                .layer_has_buffer
+                                .contains(&crate::render::wl_surface_key(ls.wl_surface()))
+                    })
+            });
+        if !left_bar_active_on_ptr
+            && is_pointer_at_left_edge(
+                &output_rects,
+                (state.pointer_location.x, state.pointer_location.y),
+            )
+        {
             let (is_v120, is_stop, delta) =
                 extract_axis_scroll_input(source, v_opt, None, v120_opt, None, false);
             if is_stop || delta != 0.0 {
@@ -3886,20 +3906,20 @@ mod tests {
     fn left_edge_trigger_handles_outer_inner_and_menu_bar_exclusion() {
         let single = [RectI32::new(0, 0, 1920, 1080)];
         assert!(is_pointer_at_left_edge(&single, (0.0, 400.0)));
-        assert!(is_pointer_at_left_edge(&single, (7.9, 400.0)));
-        assert!(!is_pointer_at_left_edge(&single, (8.0, 400.0)));
+        assert!(is_pointer_at_left_edge(&single, (31.9, 400.0)));
+        assert!(!is_pointer_at_left_edge(&single, (32.0, 400.0)));
         assert!(!is_pointer_at_left_edge(&single, (500.0, 400.0)));
         // Top 32px menu bar excluded.
         assert!(!is_pointer_at_left_edge(&single, (2.0, 16.0)));
         assert!(is_pointer_at_left_edge(&single, (2.0, 32.0)));
 
-        // Dual monitors: outer left has 8px trigger, inner left bezel of monitor 2 has 4px trigger.
+        // Dual monitors: both outer left and inner left bezel match menu bar 32px trigger width.
         let dual = [
             RectI32::new(0, 0, 1920, 1080),
             RectI32::new(1920, 0, 1920, 1080),
         ];
-        assert!(is_pointer_at_left_edge(&dual, (7.5, 500.0)));
-        assert!(is_pointer_at_left_edge(&dual, (1923.5, 500.0)));
-        assert!(!is_pointer_at_left_edge(&dual, (1924.5, 500.0)));
+        assert!(is_pointer_at_left_edge(&dual, (31.5, 500.0)));
+        assert!(is_pointer_at_left_edge(&dual, (1951.5, 500.0)));
+        assert!(!is_pointer_at_left_edge(&dual, (1952.5, 500.0)));
     }
 }

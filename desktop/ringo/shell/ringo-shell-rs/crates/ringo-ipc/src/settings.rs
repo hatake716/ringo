@@ -249,7 +249,7 @@ pub struct LiquidGlassSettings {
 
 impl Default for LiquidGlassSettings {
     fn default() -> Self {
-        Self::uniform(0.5)
+        Self::uniform(0.73)
     }
 }
 
@@ -525,9 +525,9 @@ pub struct RingoSettingsSnapshot {
 impl Default for RingoSettingsSnapshot {
     fn default() -> Self {
         Self {
-            appearance: AppearanceMode::Dark,
+            appearance: AppearanceMode::Light,
             appearance_auto: false,
-            glass_tint: 0.5,
+            glass_tint: 0.73,
             liquid_glass: LiquidGlassSettings::default(),
             wallpaper_uri_light: String::new(),
             wallpaper_uri_dark: String::new(),
@@ -549,13 +549,13 @@ impl Default for RingoSettingsSnapshot {
             widgets_subdue_when_focused: true,
             blur_overview: true,
             blur_sigma: 42,
-            accent_native: "blue".to_string(),
+            accent_native: "purple".to_string(),
             multicolor_native: String::new(),
             gtk_theme: String::new(),
             icon_theme: String::new(),
-            app_icon_style: ringo_common::icon_style::DEFAULT.to_string(),
-            accent_hex: native_accent_hex("blue").to_string(),
-            accent_choice: "blue".to_string(),
+            app_icon_style: ringo_common::icon_style::PIXEL_ART.to_string(),
+            accent_hex: native_accent_hex("purple").to_string(),
+            accent_choice: "multicolor".to_string(),
             manual_palette: String::new(),
             matugen: MatugenSurfaceTokens::default(),
             touchpad: TouchpadSettings::default(),
@@ -695,7 +695,7 @@ fn apply_liquid_glass_from_dconf(
     let shared_tint = parse_f64_opt(ringo, "liquid-glass/menu-tint-strength")
         .or_else(|| parse_f64_opt(ringo, "desktop/glass-tint"))
         .or_else(|| parse_f64_opt(ringo, "liquid-glass/dock-tint-strength"))
-        .unwrap_or(0.5)
+        .unwrap_or(0.73)
         .clamp(0.0, 1.0);
     snap.glass_tint = shared_tint;
     snap.liquid_glass = LiquidGlassSettings {
@@ -1350,6 +1350,7 @@ mod tests {
             appearance: AppearanceMode::Light,
             accent_choice: "blue".to_string(),
             accent_native: "blue".to_string(),
+            app_icon_style: "default".to_string(),
             ..Default::default()
         };
         assert_eq!(s.appearance_key(), "light:blue");
@@ -1455,9 +1456,9 @@ mod tests {
         // Verify defaults when keys are omitted (matches gsettings-desktop-schemas & Ringo defaults).
         let mut def = RingoSettingsSnapshot::default();
         apply_peripheral_settings(&HashMap::new(), &mut def);
-        assert_eq!(def.appearance, AppearanceMode::Dark);
-        assert!((def.glass_tint - 0.5).abs() < 1e-6);
-        assert!((def.liquid_glass.dock_tint - 0.5).abs() < 1e-6);
+        assert_eq!(def.appearance, AppearanceMode::Light);
+        assert!((def.glass_tint - 0.73).abs() < 1e-6);
+        assert!((def.liquid_glass.dock_tint - 0.73).abs() < 1e-6);
         assert!(def.touchpad.natural_scroll);
         assert!(def.touchpad.tap_to_click);
         assert!(def.touchpad.two_finger_scrolling_enabled);
@@ -1466,12 +1467,12 @@ mod tests {
 
     #[test]
     fn liquid_glass_dock_tint_adjusts_independently_and_in_sync() {
-        // Default when dconf has no overrides is 50% (0.5).
+        // Default when dconf has no overrides is 73% (0.73).
         let mut snap = RingoSettingsSnapshot::default();
         apply_liquid_glass_from_dconf(&mut snap, &HashMap::new());
-        assert!((snap.glass_tint - 0.5).abs() < 1e-9);
-        assert!((snap.liquid_glass.dock_tint - 0.5).abs() < 1e-9);
-        assert!((snap.liquid_glass.top_bar_tint - 0.5).abs() < 1e-9);
+        assert!((snap.glass_tint - 0.73).abs() < 1e-9);
+        assert!((snap.liquid_glass.dock_tint - 0.73).abs() < 1e-9);
+        assert!((snap.liquid_glass.top_bar_tint - 0.73).abs() < 1e-9);
 
         // Adjusting dock-tint-strength alone changes only dock_tint when menu/glass-tint are present.
         let mut dconf = HashMap::new();

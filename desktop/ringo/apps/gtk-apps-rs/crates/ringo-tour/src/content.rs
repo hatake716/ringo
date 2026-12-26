@@ -112,7 +112,7 @@ pub const DESKTOP_USAGE_CARDS: &[FeatureCard] = &[
     FeatureCard {
         icon: "preferences-desktop-appearance-symbolic",
         title: "外観・透明度・テーマのリアルタイム同期",
-        body: "「システム設定 → 外観」でライト/ダーク・100 種のカラーテーマ・全体の透明度（初期 50%）を調整でき、「デスクトップと Dock」では Dock 拡大率や Dock 個別の透明度も調整できます。",
+        body: "「システム設定 → 外観」でライト/ダーク・100 種のカラーテーマ・16bit ピクセルアートアイコン・全体の透明度（初期ライトモード・73%）を調整でき、「デスクトップと Dock」では Dock 拡大率や Dock 個別の透明度も調整できます。",
     },
     FeatureCard {
         icon: "preferences-system-symbolic",

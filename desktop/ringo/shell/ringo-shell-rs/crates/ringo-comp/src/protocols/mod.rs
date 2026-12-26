@@ -1231,9 +1231,42 @@ impl WlrLayerShellHandler for RingoState {
         };
         let layer_surf = LayerSurface::new(surface, namespace.clone());
         let mut map = layer_map_for_output(&out);
-        let _ = map.map_layer(&layer_surf);
+        let mut reordered: Vec<LayerSurface> = Vec::new();
+        if namespace == "ringo-glass-panel" || namespace == "ringo-glass-left-bar" {
+            // Keep canonical Layer::Top order on each output:
+            //   1. "ringo-glass-panel" (owns full top width 0..W, 0..32)
+            //   2. "ringo-glass-left-bar" (sits flush below top panel at 0..32, 32..H)
+            //   3. "ringo-glass-corner" (topmost concave fillet at 31..52, 31..52)
+            let include_left = namespace == "ringo-glass-panel";
+            if include_left {
+                reordered.extend(
+                    self.layer_surfaces
+                        .iter()
+                        .filter(|(o, _, ns)| o == &out && ns == "ringo-glass-left-bar")
+                        .map(|(_, ls, _)| ls.clone()),
+                );
+            }
+            reordered.extend(
+                self.layer_surfaces
+                    .iter()
+                    .filter(|(o, _, ns)| o == &out && ns == "ringo-glass-corner")
+                    .map(|(_, ls, _)| ls.clone()),
+            );
+            for ls in &reordered {
+                map.unmap_layer(ls);
+            }
+            let _ = map.map_layer(&layer_surf);
+            for ls in &reordered {
+                let _ = map.map_layer(ls);
+            }
+        } else {
+            let _ = map.map_layer(&layer_surf);
+        }
         map.arrange();
         drop(map);
+        for ls in &reordered {
+            ls.layer_surface().send_pending_configure();
+        }
         tracing::debug!("mapped layer surface {namespace} on output {}", out.name());
         self.layer_surfaces.push((out, layer_surf, namespace));
         self.workarea_dirty = true;
@@ -2381,6 +2414,57 @@ mod tests {
             height: i32,
             namespace: &str,
         ) -> u32 {
+            self.create_mapped_layer_surface_with_exclusive_zone(
+                display,
+                state,
+                layer,
+                anchor,
+                width,
+                height,
+                height,
+                namespace,
+            )
+            .0
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn create_mapped_layer_surface_with_exclusive_zone(
+            &mut self,
+            display: &mut smithay::reexports::wayland_server::Display<RingoState>,
+            state: &mut RingoState,
+            layer: u32,
+            anchor: u32,
+            width: i32,
+            height: i32,
+            exclusive_zone: i32,
+            namespace: &str,
+        ) -> (u32, u32, u32, Vec<(u32, u16, Vec<u8>)>) {
+            self.create_mapped_layer_surface_with_exclusive_zone_and_margin(
+                display,
+                state,
+                layer,
+                anchor,
+                width,
+                height,
+                exclusive_zone,
+                (0, 0, 0, 0),
+                namespace,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn create_mapped_layer_surface_with_exclusive_zone_and_margin(
+            &mut self,
+            display: &mut smithay::reexports::wayland_server::Display<RingoState>,
+            state: &mut RingoState,
+            layer: u32,
+            anchor: u32,
+            width: i32,
+            height: i32,
+            exclusive_zone: i32,
+            margin_trbl: (i32, i32, i32, i32),
+            namespace: &str,
+        ) -> (u32, u32, u32, Vec<(u32, u16, Vec<u8>)>) {
             let ls_mgr = self.bind_global(display, state, "zwlr_layer_shell_v1", 4);
             let _ = self.drain_raw_events();
 
@@ -2411,21 +2495,39 @@ mod tests {
 
             Self::push_msg(&mut wire, ls_id, 0, &[width as u32, height as u32]); // set_size
             Self::push_msg(&mut wire, ls_id, 1, &[anchor]); // set_anchor
-            Self::push_msg(&mut wire, ls_id, 2, &[height as u32]); // set_exclusive_zone
+            Self::push_msg(&mut wire, ls_id, 2, &[exclusive_zone as u32]); // set_exclusive_zone
+            if margin_trbl != (0, 0, 0, 0) {
+                Self::push_msg(
+                    &mut wire,
+                    ls_id,
+                    3,
+                    &[
+                        margin_trbl.0 as u32,
+                        margin_trbl.1 as u32,
+                        margin_trbl.2 as u32,
+                        margin_trbl.3 as u32,
+                    ],
+                ); // set_margin(top, right, bottom, left)
+            }
             Self::push_msg(&mut wire, surf_id, 6, &[]); // initial commit
             self.send_words(display, state, &wire);
 
-            let events = self.drain_raw_events();
-            let serial = events
+            let mut all_events = self.drain_raw_events();
+            let (serial, cfg_w, cfg_h) = all_events
                 .iter()
                 .find_map(|(obj, op, payload)| {
-                    if *obj == ls_id && *op == 0 && payload.len() >= 4 {
-                        Some(u32::from_ne_bytes(payload[0..4].try_into().unwrap()))
+                    if *obj == ls_id && *op == 0 && payload.len() >= 12 {
+                        let serial = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+                        let w = u32::from_ne_bytes(payload[4..8].try_into().unwrap()) as i32;
+                        let h = u32::from_ne_bytes(payload[8..12].try_into().unwrap()) as i32;
+                        Some((serial, w, h))
                     } else {
                         None
                     }
                 })
                 .expect("zwlr_layer_surface_v1.configure serial");
+            let buf_w = if width > 0 { width } else { cfg_w.max(1) };
+            let buf_h = if height > 0 { height } else { cfg_h.max(1) };
 
             let buf_id = self.next_id;
             let vp_id = self.next_id + 1;
@@ -2439,11 +2541,45 @@ mod tests {
                 &[buf_id, u32::MAX, u32::MAX, u32::MAX, u32::MAX],
             );
             Self::push_msg(&mut commit_wire, self.viewporter_id, 1, &[vp_id, surf_id]);
-            Self::push_msg(&mut commit_wire, vp_id, 2, &[width as u32, height as u32]);
+            Self::push_msg(&mut commit_wire, vp_id, 2, &[buf_w as u32, buf_h as u32]);
             Self::push_msg(&mut commit_wire, surf_id, 1, &[buf_id, 0, 0]);
             Self::push_msg(&mut commit_wire, surf_id, 6, &[]);
             self.send_words(display, state, &commit_wire);
-            surf_id
+            all_events.extend(self.drain_raw_events());
+            (surf_id, ls_id, vp_id, all_events)
+        }
+
+        fn ack_layer_surface_reconfigure(
+            &mut self,
+            display: &mut smithay::reexports::wayland_server::Display<RingoState>,
+            state: &mut RingoState,
+            surf_id: u32,
+            ls_id: u32,
+            vp_id: u32,
+            prior_events: &[(u32, u16, Vec<u8>)],
+        ) -> (i32, i32) {
+            let extra_events = self.drain_raw_events();
+            let (serial, cfg_w, cfg_h) = prior_events
+                .iter()
+                .chain(extra_events.iter())
+                .rev()
+                .find_map(|(obj, op, payload)| {
+                    if *obj == ls_id && *op == 0 && payload.len() >= 12 {
+                        let serial = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+                        let w = u32::from_ne_bytes(payload[4..8].try_into().unwrap()) as i32;
+                        let h = u32::from_ne_bytes(payload[8..12].try_into().unwrap()) as i32;
+                        Some((serial, w, h))
+                    } else {
+                        None
+                    }
+                })
+                .expect("expected zwlr_layer_surface_v1 reconfigure event");
+            let mut wire = Vec::new();
+            Self::push_msg(&mut wire, ls_id, 6, &[serial]); // ack_configure
+            Self::push_msg(&mut wire, vp_id, 2, &[cfg_w as u32, cfg_h as u32]); // set_destination
+            Self::push_msg(&mut wire, surf_id, 6, &[]); // commit
+            self.send_words(display, state, &wire);
+            (cfg_w, cfg_h)
         }
 
         fn seat(&self, dh: &smithay::reexports::wayland_server::DisplayHandle) -> WlSeat {
@@ -4202,7 +4338,7 @@ mod tests {
         );
         let strip = crate::render::overlay::compute_overview_spaces_strip(
             geo.size.w as f32,
-            state.workspaces.len(),
+            state.workspaces.active_row_len(),
         );
         let (p1x, p1y, p1w, p1h) = strip.pill_rect(1);
         let drop_pos = (
@@ -4247,7 +4383,7 @@ mod tests {
         let dp2 = state.output_by_name("DP-2").unwrap();
         let geo = state.space.output_geometry(&dp2).unwrap();
         let (win_a, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
-        let initial_ws_len = state.workspaces.len();
+        let initial_ws_len = state.workspaces.active_row_len();
 
         state.apply_ipc_command(ringo_ipc::CompositorCommand::ToggleOverview);
         let slot = crate::render::overlay::compute_overview_window_slot(
@@ -4327,7 +4463,7 @@ mod tests {
         // Pressing Escape while actively dragging cancels only the drag, keeping Overview open.
         let strip = crate::render::overlay::compute_overview_spaces_strip(
             geo.size.w as f32,
-            state.workspaces.len(),
+            state.workspaces.active_row_len(),
         );
         let (p1x, p1y, p1w, p1h) = strip.pill_rect(1);
         let pill1 = (
@@ -4416,13 +4552,13 @@ mod tests {
         let dp2 = state.output_by_name("DP-2").unwrap();
         let geo = state.space.output_geometry(&dp2).unwrap();
         let (_win_a, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
-        assert_eq!(state.workspaces.row_count(), 1);
+        assert_eq!(state.workspaces.row_count(), 2);
         let initial_r0_len = state.workspaces.row_len(0);
 
         state.apply_ipc_command(ringo_ipc::CompositorCommand::ToggleOverview);
         assert_eq!(state.overlays.overview_mode, ringo_ipc::OverviewMode::Standard);
 
-        // Click downward "+" in left vertical strip to add Row 2.
+        // Click downward "+" in left vertical strip to add Row 3 (after startup Rows 1 and 2).
         let vstrip = crate::render::overlay::compute_overview_vertical_strip(
             geo.size.h as f32,
             state.workspaces.row_count(),
@@ -4436,11 +4572,11 @@ mod tests {
         crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 10);
         crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 12);
 
-        assert_eq!(state.workspaces.row_count(), 2);
-        assert_eq!(state.workspaces.active_row(), 1);
-        assert_eq!(state.workspaces.row_len(1), 1);
+        assert_eq!(state.workspaces.row_count(), 3);
+        assert_eq!(state.workspaces.active_row(), 2);
+        assert_eq!(state.workspaces.row_len(2), 1);
 
-        // Click right "+" in top horizontal strip -> adds horizontal space inside Row 2 only!
+        // Click right "+" in top horizontal strip -> adds horizontal space inside Row 3 only!
         let strip = crate::render::overlay::compute_overview_spaces_strip(
             geo.size.w as f32,
             state.workspaces.active_row_len(),
@@ -4454,9 +4590,9 @@ mod tests {
         crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 20);
         crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 22);
 
-        assert_eq!(state.workspaces.active_row(), 1);
+        assert_eq!(state.workspaces.active_row(), 2);
         assert_eq!(state.workspaces.active_col(), 1);
-        assert_eq!(state.workspaces.row_len(1), 2);
+        assert_eq!(state.workspaces.row_len(2), 2);
         assert_eq!(state.workspaces.row_len(0), initial_r0_len);
     }
 
@@ -4476,8 +4612,8 @@ mod tests {
         assert_eq!(state.workspaces.active_col(), 1);
         assert_eq!(state.workspaces.row_len(0), 2);
 
-        // Row 1: windows on Col 0 and Col 1 create 3 spaces -> switch to Col 2 (3 spaces, active_col = 2).
-        state.apply_ipc_command(ringo_ipc::CompositorCommand::CreateWorkspaceRow);
+        // Row 1 (startup row 2): windows on Col 0 and Col 1 create 3 spaces -> switch to Col 2 (3 spaces, active_col = 2).
+        state.apply_ipc_command(ringo_ipc::CompositorCommand::SwitchWorkspaceRow(1));
         let (_w1, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
         state.apply_ipc_command(ringo_ipc::CompositorCommand::StepWorkspace(1));
         let (_w2, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
@@ -4548,7 +4684,7 @@ mod tests {
 
         state.apply_ipc_command(ringo_ipc::CompositorCommand::ToggleOverview);
 
-        // Drag win_a onto left strip's downward "+" button -> creates Row 1 and moves win_a there.
+        // Drag win_a onto left strip's downward "+" button -> creates Row 2 (3rd row) and moves win_a there.
         let slot_a = crate::render::overlay::compute_overview_window_slot(
             geo.size.w as f32,
             geo.size.h as f32,
@@ -4561,7 +4697,10 @@ mod tests {
             geo.loc.x as f64 + (slot_a.px + slot_a.pw * 0.5) as f64,
             geo.loc.y as f64 + (slot_a.py + slot_a.ph * 0.5) as f64,
         );
-        let vstrip1 = crate::render::overlay::compute_overview_vertical_strip(geo.size.h as f32, 1);
+        let vstrip1 = crate::render::overlay::compute_overview_vertical_strip(
+            geo.size.h as f32,
+            state.workspaces.row_count(),
+        );
         let (ax, ay, aw, ah) = vstrip1.add_rect();
         let drop_add_row = (
             geo.loc.x as f64 + (ax + aw * 0.5) as f64,
@@ -4581,11 +4720,11 @@ mod tests {
         crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 30);
 
         assert!(state.overlays.overview_active);
-        assert_eq!(state.workspaces.row_count(), 2);
+        assert_eq!(state.workspaces.row_count(), 3);
         let ws_a = state.windows.iter().find(|w| w.id == win_a).unwrap().workspace();
-        assert_eq!(state.workspaces.coords_of(ws_a).map(|(r, _)| r), Some(1));
+        assert_eq!(state.workspaces.coords_of(ws_a).map(|(r, _)| r), Some(2));
 
-        // Now drag win_b (the sole remaining window on Row 0) onto Row 1's card in left strip.
+        // Now drag win_b (the sole remaining window on Row 0) onto Row 2's card in left strip.
         let slot_b = crate::render::overlay::compute_overview_window_slot(
             geo.size.w as f32,
             geo.size.h as f32,
@@ -4598,19 +4737,19 @@ mod tests {
             geo.loc.x as f64 + (slot_b.px + slot_b.pw * 0.5) as f64,
             geo.loc.y as f64 + (slot_b.py + slot_b.ph * 0.5) as f64,
         );
-        let vstrip2 = crate::render::overlay::compute_overview_vertical_strip(geo.size.h as f32, 2);
-        let (r1x, r1y, r1w, r1h) = vstrip2.pill_rect(1);
-        let drop_row1 = (
-            geo.loc.x as f64 + (r1x + r1w * 0.5) as f64,
-            geo.loc.y as f64 + (r1y + r1h * 0.5) as f64,
+        let vstrip2 = crate::render::overlay::compute_overview_vertical_strip(geo.size.h as f32, 3);
+        let (r2x, r2y, r2w, r2h) = vstrip2.pill_rect(2);
+        let drop_row2 = (
+            geo.loc.x as f64 + (r2x + r2w * 0.5) as f64,
+            geo.loc.y as f64 + (r2y + r2h * 0.5) as f64,
         );
         state.pointer_location = start_b.into();
         crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 40);
-        move_pointer_to(&mut state, drop_row1, 50);
+        move_pointer_to(&mut state, drop_row2, 50);
         crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 60);
 
         let ws_b = state.windows.iter().find(|w| w.id == win_b).unwrap().workspace();
-        assert_eq!(state.workspaces.coords_of(ws_b).map(|(r, _)| r), Some(1));
+        assert_eq!(state.workspaces.coords_of(ws_b).map(|(r, _)| r), Some(2));
     }
 
     #[test]
@@ -4623,7 +4762,7 @@ mod tests {
         let dp2 = state.output_by_name("DP-2").unwrap();
         let geo = state.space.output_geometry(&dp2).unwrap();
         let (win_a, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
-        state.apply_ipc_command(ringo_ipc::CompositorCommand::CreateWorkspaceRow);
+        state.apply_ipc_command(ringo_ipc::CompositorCommand::SwitchWorkspaceRow(1));
         let (win_b, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
         state.apply_ipc_command(ringo_ipc::CompositorCommand::SwitchWorkspaceRow(0));
         assert_eq!(state.workspaces.row_count(), 2);
@@ -4715,13 +4854,11 @@ mod tests {
         let (mut display, _el, mut state) = init_test_compositor();
         let mut client = TestWaylandClient::connect(&mut display, &mut state);
         let (_win_a, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
-        state.apply_ipc_command(ringo_ipc::CompositorCommand::CreateWorkspaceRow);
-        state.apply_ipc_command(ringo_ipc::CompositorCommand::SwitchWorkspaceRow(0));
         assert_eq!(state.workspaces.row_count(), 2);
         assert_eq!(state.workspaces.active_row(), 0);
 
-        // Scroll down (+120) at left edge below menu bar -> Row 0 -> Row 1 with vertical transition.
-        state.pointer_location = (2.0, 400.0).into();
+        // Scroll down (+120) inside the 32px left bar zone below menu bar -> Row 0 -> Row 1 with vertical transition.
+        state.pointer_location = (20.0, 400.0).into();
         crate::input::process_pointer_axis_values(
             &mut state,
             AxisSource::Wheel,
@@ -4753,8 +4890,8 @@ mod tests {
         );
         assert_eq!(state.workspaces.active_row(), 0);
 
-        // Scrolling away from left edge or inside top 32px menu bar must not switch rows.
-        state.pointer_location = (500.0, 400.0).into();
+        // Scrolling right of the 32px left bar or inside top 32px menu bar must not switch rows.
+        state.pointer_location = (32.0, 400.0).into();
         crate::input::process_pointer_axis_values(
             &mut state,
             AxisSource::Wheel,
@@ -4777,5 +4914,123 @@ mod tests {
             Some(120.0),
         );
         assert_eq!(state.workspaces.active_row(), 0);
+    }
+
+    #[test]
+    fn panel_and_left_bar_layer_surfaces_join_flush_without_gap_or_overlap() {
+        for left_first in [false, true] {
+            let (mut display, _el, mut state) = init_test_compositor();
+            let mut client = TestWaylandClient::connect(&mut display, &mut state);
+            let dp2 = state.output_by_name("DP-2").unwrap();
+
+            // Layer::Top = 2; Top|Left|Right = 1|4|8 = 13; Top|Bottom|Left = 1|2|4 = 7.
+            if left_first {
+                let (left_surf, left_ls_id, left_vp_id, _) = client
+                    .create_mapped_layer_surface_with_exclusive_zone(
+                        &mut display,
+                        &mut state,
+                        2,
+                        7,
+                        32,
+                        0,
+                        32,
+                        "ringo-glass-left-bar",
+                    );
+                let (_, _, _, panel_events) = client
+                    .create_mapped_layer_surface_with_exclusive_zone(
+                        &mut display,
+                        &mut state,
+                        2,
+                        13,
+                        0,
+                        32,
+                        32,
+                        "ringo-glass-panel",
+                    );
+                let resized = client.ack_layer_surface_reconfigure(
+                    &mut display,
+                    &mut state,
+                    left_surf,
+                    left_ls_id,
+                    left_vp_id,
+                    &panel_events,
+                );
+                assert_eq!(resized, (32, 1048));
+            } else {
+                client.create_mapped_layer_surface_with_exclusive_zone(
+                    &mut display,
+                    &mut state,
+                    2,
+                    13,
+                    0,
+                    32,
+                    32,
+                    "ringo-glass-panel",
+                );
+                client.create_mapped_layer_surface_with_exclusive_zone(
+                    &mut display,
+                    &mut state,
+                    2,
+                    7,
+                    32,
+                    0,
+                    32,
+                    "ringo-glass-left-bar",
+                );
+            }
+
+            let surf_corner = client.create_mapped_layer_surface_with_exclusive_zone_and_margin(
+                &mut display,
+                &mut state,
+                2,
+                5, // Top | Left = 1 | 4
+                21,
+                21,
+                -1,
+                (31, 0, 0, 31),
+                "ringo-glass-corner",
+            );
+            let _ = surf_corner;
+
+            let map = layer_map_for_output(&dp2);
+            let panel_ls = map
+                .layers_on(Layer::Top)
+                .find(|ls| ls.namespace() == "ringo-glass-panel")
+                .expect("panel layer surface");
+            let left_ls = map
+                .layers_on(Layer::Top)
+                .find(|ls| ls.namespace() == "ringo-glass-left-bar")
+                .expect("left bar layer surface");
+            let corner_ls = map
+                .layers_on(Layer::Top)
+                .find(|ls| ls.namespace() == "ringo-glass-corner")
+                .expect("corner fillet layer surface");
+            let panel_geo = map.layer_geometry(panel_ls).expect("panel geo");
+            let left_geo = map.layer_geometry(left_ls).expect("left geo");
+            let corner_geo = map.layer_geometry(corner_ls).expect("corner geo");
+            drop(map);
+
+            assert_eq!(
+                panel_geo,
+                smithay::utils::Rectangle::new((0, 0).into(), (1920, 32).into()),
+                "left_first={left_first}: top panel must span full width at y=0"
+            );
+            assert_eq!(
+                left_geo,
+                smithay::utils::Rectangle::new((0, 32).into(), (32, 1048).into()),
+                "left_first={left_first}: left bar must sit flush below top panel"
+            );
+            assert_eq!(
+                corner_geo,
+                smithay::utils::Rectangle::new((31, 31).into(), (21, 21).into()),
+                "left_first={left_first}: corner fillet must sit at (31, 31, 21, 21)"
+            );
+            assert_eq!(panel_geo.loc.y + panel_geo.size.h, left_geo.loc.y);
+            assert_eq!(
+                state.output_workarea(&dp2),
+                ringo_ipc::RectI32::new(32, 32, 1888, 1048),
+                "left_first={left_first}: workarea must exclude exact 32px top and left bars"
+            );
+        }
     }
 }

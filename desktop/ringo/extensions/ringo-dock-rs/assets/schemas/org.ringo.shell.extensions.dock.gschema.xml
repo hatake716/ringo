@@ -162,7 +162,7 @@
       <description>Show dock when urgent notifications are received.</description>
     </key>
     <key type="b" name="dock-fixed">
-      <default>false</default>
+      <default>true</default>
       <summary>Dock always visible</summary>
       <description>Dock is always visible</description>
     </key>
@@ -631,7 +631,7 @@
       <description>Show application icons emblems such as notification counters an progress bars.</description>
     </key>
     <key name="show-icons-notifications-counter" type="b">
-      <default>true</default>
+      <default>false</default>
       <summary>Show the number of unread notifications in icons</summary>
       <description>Show application icons emblems such as notification</description>
     </key>

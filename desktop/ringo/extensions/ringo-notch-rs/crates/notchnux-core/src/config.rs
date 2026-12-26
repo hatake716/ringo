@@ -21,10 +21,10 @@ pub struct TabDef {
 
 pub const TAB_DEFS: &[TabDef] = &[
     TabDef { id: "media",         label: "Music",     icon: "audio-x-generic-symbolic" },
-    TabDef { id: "system",        label: "Control",   icon: "emblem-system-symbolic" },
     TabDef { id: "weather",       label: "Weather",   icon: "weather-few-clouds-symbolic" },
-    TabDef { id: "calendar",      label: "Calendar",  icon: "x-office-calendar-symbolic" },
+    TabDef { id: "system",        label: "Control",   icon: "emblem-system-symbolic" },
     TabDef { id: "notifications", label: "Alerts",    icon: "preferences-system-notifications-symbolic" },
+    TabDef { id: "calendar",      label: "Calendar",  icon: "x-office-calendar-symbolic" },
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -37,10 +37,10 @@ pub struct FeatureDef {
 
 pub const FEATURE_DEFS: &[FeatureDef] = &[
     FeatureDef { id: "showDateOnPill", label: "Show date on notch", description: "Show the weekday and date beside the clock on the collapsed pill.", default: true },
-    FeatureDef { id: "showBattery", label: "Battery on pill", description: "Show the battery indicator on the collapsed pill.", default: true },
-    FeatureDef { id: "showPrivacy", label: "Privacy indicators", description: "Show mic/camera in-use dots on the collapsed pill.", default: true },
+    FeatureDef { id: "showBattery", label: "Battery on pill", description: "Show the battery indicator on the collapsed pill.", default: false },
+    FeatureDef { id: "showPrivacy", label: "Privacy indicators", description: "Show mic/camera in-use dots on the collapsed pill.", default: false },
     FeatureDef { id: "pillMarquee", label: "Scrolling track title", description: "Scroll long track titles across the pill while playing.", default: true },
-    FeatureDef { id: "weatherAutoRefresh", label: "Auto-refresh weather", description: "Periodically refresh weather in the background.", default: false },
+    FeatureDef { id: "weatherAutoRefresh", label: "Auto-refresh weather", description: "Periodically refresh weather in the background.", default: true },
     FeatureDef { id: "calendarSync", label: "Calendar sync", description: "Pull events from Google Calendar (via Online Accounts) into the Calendar tab.", default: true },
     FeatureDef { id: "notifPeek", label: "Notification peek", description: "Expand the pill into a banner when a notification arrives.", default: true },
     FeatureDef { id: "showPowerButton", label: "Power button", description: "Show a power menu (suspend, log out, restart, power off) in the dashboard header.", default: true },
@@ -49,7 +49,7 @@ pub const FEATURE_DEFS: &[FeatureDef] = &[
     FeatureDef { id: "hidePanel", label: "Hide top panel", description: "Hide the GNOME top bar and rely on the notch instead.", default: false },
     FeatureDef { id: "reclaimSpace", label: "Reclaim panel space", description: "Let maximized windows use the top strip the panel occupied (only applies when the panel is hidden).", default: false },
     FeatureDef { id: "mirrorTray", label: "Mirror top-bar indicators", description: "Show the top bar’s extension and status icons inside the Tray tab, so you can reach them with the panel hidden.", default: true },
-    FeatureDef { id: "topScroll", label: "Scroll top edge to switch workspaces", description: "Restore top-edge scroll-to-switch-workspace when the panel is hidden — scroll anywhere along the top of the screen to move between workspaces.", default: false },
+    FeatureDef { id: "topScroll", label: "Scroll top edge to switch workspaces", description: "Restore top-edge scroll-to-switch-workspace when the panel is hidden — scroll anywhere along the top of the screen to move between workspaces.", default: true },
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -119,15 +119,16 @@ pub const BLUR_PRESETS: &[BlurPreset] = &[
 
 pub const BLUR_RADIUS_MIN: i32 = 0;
 pub const BLUR_RADIUS_MAX: i32 = 64;
-pub const BLUR_DEFAULT_ENABLED: bool = false;
-pub const BLUR_DEFAULT_PRESET: &str = "liquid";
-pub const BLUR_DEFAULT_COLLAPSED: i32 = 18;
-pub const BLUR_DEFAULT_EXPANDED: i32 = 36;
+pub const BLUR_DEFAULT_ENABLED: bool = true;
+pub const BLUR_DEFAULT_PRESET: &str = "frosted";
+pub const BLUR_DEFAULT_COLLAPSED: i32 = 22;
+pub const BLUR_DEFAULT_EXPANDED: i32 = 44;
 
 pub fn blur_preset(id: &str) -> &'static BlurPreset {
     BLUR_PRESETS
         .iter()
         .find(|p| p.id == id)
+        .or_else(|| BLUR_PRESETS.iter().find(|p| p.id == BLUR_DEFAULT_PRESET))
         .unwrap_or(&BLUR_PRESETS[0])
 }
 
@@ -451,7 +452,7 @@ impl ConfigStore {
                     .collect(),
             ),
         );
-        m.insert("displayMonitor".into(), Value::String("primary".to_string()));
+        m.insert("displayMonitor".into(), Value::String("all".to_string()));
         m.insert("tabs".into(), Value::Object(Self::default_tabs_map()));
         m.insert("features".into(), Value::Object(Self::default_features_map()));
         m.insert(
@@ -480,11 +481,11 @@ impl ConfigStore {
             let s = match dm {
                 Value::String(s) => s.clone(),
                 Value::Number(n) => n.to_string(),
-                _ => "primary".to_string(),
+                _ => "all".to_string(),
             };
             data.insert("displayMonitor".into(), Value::String(s));
         } else {
-            data.insert("displayMonitor".into(), Value::String("primary".to_string()));
+            data.insert("displayMonitor".into(), Value::String("all".to_string()));
         }
 
         let known_tabs: HashSet<&'static str> = TAB_DEFS.iter().map(|t| t.id).collect();
@@ -792,7 +793,7 @@ impl ConfigStore {
             .get("displayMonitor")
             .and_then(|v| v.as_str())
             .map(str::to_string)
-            .unwrap_or_else(|| "primary".to_string())
+            .unwrap_or_else(|| "all".to_string())
     }
 
     pub fn set_display_monitor(&mut self, value: &str) {
@@ -950,23 +951,31 @@ mod tests {
         let mut legacy = ConfigStore::with_dir(legacy_dir.path().to_path_buf());
         assert!(legacy.follow_system_accent());
 
-        legacy.set_display_monitor("all");
+        legacy.set_display_monitor("primary");
         legacy.set_feature_enabled("hidePanel", true);
         legacy.set_feature_enabled("hideShellDateMenu", false);
         assert!(!legacy.is_feature_enabled("hideShellDateMenu"));
         legacy.reset_to_defaults();
         assert!(legacy.follow_system_accent());
         assert_eq!(legacy.accent(), DEFAULT_ACCENT);
-        assert_eq!(legacy.display_monitor(), "primary");
+        assert_eq!(legacy.display_monitor(), "all");
         assert!(!legacy.is_feature_enabled("hidePanel"));
         assert!(legacy.is_feature_enabled("hideShellDateMenu"));
+        assert!(!legacy.is_feature_enabled("showBattery"));
+        assert!(!legacy.is_feature_enabled("showPrivacy"));
+        assert!(legacy.is_feature_enabled("weatherAutoRefresh"));
+        assert!(legacy.is_feature_enabled("topScroll"));
+        assert_eq!(
+            legacy.tab_order(),
+            vec!["media", "weather", "system", "notifications", "calendar"]
+        );
         assert_eq!(legacy.tray_mirror_items().len(), 1);
         assert_eq!(legacy.tray_mirror_items()[0].id, "sni:foo");
 
         let blur = legacy.blur();
-        assert!(!blur.enabled);
-        assert_eq!(blur.preset, "liquid");
-        assert_eq!(blur.collapsed_radius, 18);
-        assert_eq!(blur.expanded_radius, 36);
+        assert!(blur.enabled);
+        assert_eq!(blur.preset, "frosted");
+        assert_eq!(blur.collapsed_radius, 22);
+        assert_eq!(blur.expanded_radius, 44);
     }
 }

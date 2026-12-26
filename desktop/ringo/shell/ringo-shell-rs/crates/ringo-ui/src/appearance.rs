@@ -827,6 +827,7 @@ mod tests {
             accent_choice: "purple".into(),
             accent_native: "purple".into(),
             gtk_theme: "Ringo-Dark-purple".into(),
+            app_icon_style: "default".into(),
             ..Default::default()
         };
         assert!(!needs_initial_apply_with(&fixed, &cfg, &st, |_| true));
@@ -871,6 +872,7 @@ mod tests {
             accent_native: "red".into(),
             multicolor_native: "red".into(),
             gtk_theme: "Ringo-Light-matugen-abcdef01".into(),
+            app_icon_style: "default".into(),
             ..Default::default()
         };
         assert!(!needs_initial_apply_with(&mc, &cfg, &st, |_| true));

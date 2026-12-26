@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::panel::PANEL_HEIGHT;
+use crate::panel::{LEFT_BAR_WIDTH, PANEL_HEIGHT};
 use crate::widgets::{compute_widget_geometry, WidgetItem};
 
 const DOCK_RESERVE_FIXED: f64 = 86.0;
@@ -461,7 +461,8 @@ pub struct DesktopGridMetrics {
 
 impl DesktopGridMetrics {
     pub fn compute(mon_w: f64, mon_h: f64, dock_fixed: bool, settings: &DesktopViewSettings) -> Self {
-        // Unified 16px macOS outer margin matching Desktop Widgets (`GAP = 16.0`, top = `PANEL_HEIGHT + 16.0`).
+        // Unified 16px macOS outer margin matching Desktop Widgets (`GAP = 16.0`, left = `LEFT_BAR_WIDTH + 16.0`, top = `PANEL_HEIGHT + 16.0`).
+        let left_reserve = LEFT_BAR_WIDTH as f64;
         let margin_x = 16.0;
         let top = PANEL_HEIGHT as f64 + 16.0;
         let bottom = if dock_fixed {
@@ -469,9 +470,9 @@ impl DesktopGridMetrics {
         } else {
             DOCK_RESERVE_FLOAT
         };
-        let area_x = margin_x;
+        let area_x = left_reserve + margin_x;
         let area_y = top;
-        let area_w = (mon_w - 2.0 * margin_x).max(200.0);
+        let area_w = (mon_w - area_x - margin_x).max(200.0);
         let area_h = (mon_h - top - bottom).max(160.0);
 
         let spacing_factor = (settings.grid_spacing as f64 - 52.0) * 0.45;
@@ -1810,7 +1811,7 @@ mod tests {
     fn grid_layout_starts_top_right_and_avoids_widgets() {
         let settings = DesktopViewSettings::default();
         let metrics = DesktopGridMetrics::compute(1920.0, 1080.0, true, &settings);
-        let widget_rects = vec![(16.0, 48.0, 352.0, 168.0)];
+        let widget_rects = vec![(48.0, 48.0, 352.0, 168.0)];
         let node = DesktopDisplayNode::Single(DesktopItem {
             id: "file:test".into(),
             path: Some(PathBuf::from("/tmp/test")),
@@ -1845,7 +1846,7 @@ mod tests {
         let mut left_settings = DesktopViewSettings::default();
         left_settings.start_corner = StartCorner::TopLeft;
         let left_metrics = DesktopGridMetrics::compute(1920.0, 1080.0, true, &left_settings);
-        assert_eq!(left_metrics.cell_origin(0, 0), (16.0, 48.0));
+        assert_eq!(left_metrics.cell_origin(0, 0), (48.0, 48.0));
     }
 
     #[test]
