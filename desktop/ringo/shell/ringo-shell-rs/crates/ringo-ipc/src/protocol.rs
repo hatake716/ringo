@@ -375,6 +375,7 @@ pub enum CompositorCommand {
     StepWorkspaceRow(i32),
     CreateWorkspaceRow,
     CreateWorkspaceInRow(usize),
+    RemoveWorkspace(usize),
     RemoveWorkspaceRow(usize),
     MoveWindowToWorkspace {
         window_id: u64,
@@ -583,6 +584,7 @@ mod tests {
             CompositorCommand::StepWorkspaceRow(-1),
             CompositorCommand::CreateWorkspaceRow,
             CompositorCommand::CreateWorkspaceInRow(2),
+            CompositorCommand::RemoveWorkspace(2),
             CompositorCommand::RemoveWorkspaceRow(1),
             CompositorCommand::SetOverviewMode(OverviewMode::AllWorkspaces),
         ] {

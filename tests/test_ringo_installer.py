@@ -391,11 +391,17 @@ class RingoInstallerTests(unittest.TestCase):
         ipc_proto = (shell_crates / "ringo-ipc" / "src" / "protocol.rs").read_text(encoding="utf-8")
         self.assertIn("AllWorkspaces", ipc_proto)
         self.assertIn("CreateWorkspaceRow", ipc_proto)
+        self.assertIn("RemoveWorkspace", ipc_proto)
+        ipc_motion = (shell_crates / "ringo-ipc" / "src" / "motion.rs").read_text(encoding="utf-8")
+        self.assertIn("ALL_WORKSPACES_OPEN_MS", ipc_motion)
         comp_overlay = (shell_crates / "ringo-comp" / "src" / "render" / "overlay.rs").read_text(encoding="utf-8")
         self.assertIn("compute_overview_vertical_strip", comp_overlay)
         self.assertIn("draw_all_workspaces_overview", comp_overlay)
+        self.assertIn("CloseOverview", comp_overlay)
+        self.assertIn("CloseWorkspace", comp_overlay)
         comp_input = (shell_crates / "ringo-comp" / "src" / "input.rs").read_text(encoding="utf-8")
         self.assertIn("is_pointer_at_left_edge", comp_input)
+        self.assertIn("RemoveWorkspace", comp_input)
 
         # Confirm Notch All-Workspaces overview action, Spotlight Apps button, high-contrast tray popover & graphical Control tab are baked into ISO flake-src
         ui_notch = (shell_crates / "ringo-ui" / "src" / "notch.rs").read_text(encoding="utf-8")

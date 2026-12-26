@@ -5033,4 +5033,102 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn all_workspaces_close_overview_close_desktop_and_evacuate_without_slide() {
+        use smithay::backend::input::ButtonState;
+
+        let (mut display, _el, mut state) = init_test_compositor();
+        let mut client = TestWaylandClient::connect(&mut display, &mut state);
+        let dp2 = state.output_by_name("DP-2").unwrap();
+        let geo = state.space.output_geometry(&dp2).unwrap();
+        let (win_a, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
+        // Row 0 now has [0 (win_a), 1 (trailing empty)]; Row 1 has [2 (empty)].
+        assert_eq!(state.workspaces.row_count(), 2);
+        assert_eq!(state.workspaces.len(), 3);
+
+        state.set_overview_mode(ringo_ipc::OverviewMode::AllWorkspaces);
+        assert_eq!(state.overlays.overview_mode, ringo_ipc::OverviewMode::AllWorkspaces);
+
+        // 1. Clicking top-right "× 閉じる" button closes AllWorkspaces cleanly.
+        let win_ws0: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let snaps0 = state.workspaces.snapshots(&win_ws0);
+        let grid0 = crate::render::overlay::compute_all_workspaces_grid(
+            geo.size.w as f32,
+            geo.size.h as f32,
+            &snaps0,
+        );
+        let (cbx, cby, cbw, cbh) = grid0.close_button;
+        state.pointer_location = (
+            geo.loc.x as f64 + (cbx + cbw * 0.5) as f64,
+            geo.loc.y as f64 + (cby + cbh * 0.5) as f64,
+        )
+            .into();
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 10);
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 15);
+        assert_eq!(state.overlays.overview_mode, ringo_ipc::OverviewMode::Closed);
+
+        // 2. Re-open AllWorkspaces and click card 0's close "×" badge -> evacuates win_a to space 1 (now 0).
+        state.set_overview_mode(ringo_ipc::OverviewMode::AllWorkspaces);
+        let c0 = grid0.cell_for_workspace(0).unwrap();
+        let (c0x, c0y) = c0.close_center();
+        state.pointer_location = (geo.loc.x as f64 + c0x as f64, geo.loc.y as f64 + c0y as f64).into();
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 20);
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 25);
+
+        assert_eq!(state.overlays.overview_mode, ringo_ipc::OverviewMode::AllWorkspaces);
+        assert_eq!(state.workspaces.len(), 2);
+        assert_eq!(state.windows.iter().filter(|w| w.id == win_a).count(), 1);
+        assert_eq!(state.windows.iter().find(|w| w.id == win_a).unwrap().workspace(), 0);
+
+        // 3. Create an extra space in Row 1 (making Row 1 empty with 2 spaces) and close Row 1 via row_close_buttons.
+        state.apply_ipc_command(ringo_ipc::CompositorCommand::CreateWorkspaceInRow(1));
+        assert_eq!(state.workspaces.row_len(1), 2);
+        let win_ws1: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let snaps1 = state.workspaces.snapshots(&win_ws1);
+        let grid1 = crate::render::overlay::compute_all_workspaces_grid(
+            geo.size.w as f32,
+            geo.size.h as f32,
+            &snaps1,
+        );
+        let (_, rcx, rcy, _) = grid1.row_close_buttons[1];
+        state.pointer_location = (geo.loc.x as f64 + rcx as f64, geo.loc.y as f64 + rcy as f64).into();
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 30);
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 35);
+        assert_eq!(state.workspaces.row_count(), 1);
+        assert_eq!(state.workspaces.len(), 1);
+
+        // 4. Last desktop cannot be closed.
+        state.apply_ipc_command(ringo_ipc::CompositorCommand::RemoveWorkspace(0));
+        assert_eq!(state.workspaces.len(), 1);
+
+        // 5. Add a second desktop, click it inside AllWorkspaces -> closes cleanly with ZERO slide transition.
+        state.apply_ipc_command(ringo_ipc::CompositorCommand::CreateWorkspace);
+        state.apply_ipc_command(ringo_ipc::CompositorCommand::SwitchWorkspace(0));
+        assert_eq!(state.workspaces.len(), 2);
+        let win_ws2: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let snaps2 = state.workspaces.snapshots(&win_ws2);
+        let grid2 = crate::render::overlay::compute_all_workspaces_grid(
+            geo.size.w as f32,
+            geo.size.h as f32,
+            &snaps2,
+        );
+        let cell1 = grid2.cell_for_workspace(1).unwrap();
+        state.pointer_location = (
+            geo.loc.x as f64 + (cell1.x + cell1.w * 0.5) as f64,
+            geo.loc.y as f64 + (cell1.y + cell1.h * 0.5) as f64,
+        )
+            .into();
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 40);
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 45);
+        assert_eq!(state.overlays.overview_mode, ringo_ipc::OverviewMode::Closed);
+        assert_eq!(state.workspaces.active(), 1);
+        assert!(
+            state
+                .animations
+                .workspace_progress_2d(std::time::Instant::now())
+                .is_none(),
+            "Selecting a card in AllWorkspaces must zoom directly without sideways/vertical slide"
+        );
+    }
 }

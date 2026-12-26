@@ -644,12 +644,65 @@ pub fn compose_output_elements(
             );
             elements.append(&mut lock_els);
         } else {
-            append_overlay_element(state, renderer, &out_name, out_geo_rect, scale, 1.0, cache, &mut elements);
+            append_overlay_element(state, renderer, &out_name, out_geo_rect, scale, 1.0, None, cache, &mut elements);
         }
         append_wallpaper_element(state, renderer, out_w, out_h, scale, gpu_wallpaper, &mut elements);
         apply_output_brightness(state, &out_name, out_geo, scale, cache, &mut elements);
         return elements;
     }
+
+    // Determine active workspace & Mission Control spatial zoom parameters for this output.
+    let out_ws = state.workspace_for_output(&out_name);
+    let ov_p = if state.animations.enabled {
+        state.animations.overview_eased()
+    } else if state.overlays.overview_active {
+        1.0
+    } else {
+        0.0
+    };
+    let effective_ov_mode = state.overlays.effective_overview_mode();
+    let mode_t = if state.animations.enabled {
+        state.animations.overview_mode_eased()
+    } else if effective_ov_mode == ringo_ipc::OverviewMode::AllWorkspaces {
+        1.0
+    } else {
+        0.0
+    };
+    let in_all_workspaces_render =
+        ov_p > 0.001 && effective_ov_mode == ringo_ipc::OverviewMode::AllWorkspaces;
+    let in_all_workspaces = ov_p > 0.001
+        && (effective_ov_mode == ringo_ipc::OverviewMode::AllWorkspaces || mode_t > 0.001);
+
+    let all_ws_layout = if in_all_workspaces {
+        let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let ws_snaps = state.workspaces.snapshots(&win_ws);
+        let grid = crate::render::overlay::compute_all_workspaces_grid(
+            out_w as f32,
+            out_h as f32,
+            &ws_snaps,
+        );
+        let (pivot_x, pivot_y) = grid
+            .cell_for_workspace(out_ws)
+            .map(|c| (c.x + c.w * 0.5, c.y + c.h * 0.5))
+            .unwrap_or((out_w as f32 * 0.5, out_h as f32 * 0.5));
+        let mut mon_geos: HashMap<String, RectI32> = HashMap::new();
+        for o in &state.outputs {
+            if let Some(g) = state.space.output_geometry(o) {
+                mon_geos.insert(o.name(), RectI32::new(g.loc.x, g.loc.y, g.size.w, g.size.h));
+            }
+        }
+        Some((grid, mon_geos, (pivot_x, pivot_y)))
+    } else {
+        None
+    };
+    let all_ws_zoom_override = if in_all_workspaces_render {
+        all_ws_layout.as_ref().map(|(_, _, (px, py))| {
+            let z = ringo_ipc::motion::lerp(1.08, 1.0, (ov_p * mode_t).clamp(0.0, 1.0));
+            (*px, *py, z)
+        })
+    } else {
+        None
+    };
 
     // 3. Determine active/fading compositor overlay Z-band:
     //    - Modal Switcher & Snap Layouts draw ABOVE chrome (`Layer::Overlay` / `Layer::Top`).
@@ -657,16 +710,26 @@ pub fn compose_output_elements(
     //      Top Menu Bar so the macOS Menu Bar stays crisp and interactive at top!
     let active_here = state.overlays.has_active_for_output(&out_name);
     let instant_here = state.overlays.is_instant_overlay_for_output(&out_name);
+    let is_overview_overlay = state.overlays.overview_active
+        || (!state.overlays.any_active() && state.animations.overview_progress() > 0.001);
     let ov_alpha = if instant_here {
         1.0
     } else if active_here {
         if state.animations.enabled {
-            state.animations.overlay_eased().max(0.02)
+            if is_overview_overlay {
+                ringo_ipc::motion::ease_out_quad(state.animations.overview_progress()).max(0.02)
+            } else {
+                state.animations.overlay_eased().max(0.02)
+            }
         } else {
             1.0
         }
     } else if state.animations.enabled {
-        state.animations.overlay_eased()
+        if is_overview_overlay {
+            ringo_ipc::motion::ease_out_quad(state.animations.overview_progress())
+        } else {
+            state.animations.overlay_eased()
+        }
     } else {
         0.0
     };
@@ -675,13 +738,12 @@ pub fn compose_output_elements(
         state.overlays.switcher_active || state.overlays.snap_layout_modal.is_some();
 
     if should_draw_overlay && overlay_above_chrome {
-        append_overlay_element(state, renderer, &out_name, out_geo_rect, scale, ov_alpha, cache, &mut elements);
+        append_overlay_element(state, renderer, &out_name, out_geo_rect, scale, ov_alpha, None, cache, &mut elements);
     } else if !should_draw_overlay {
         cache.clear_overlay();
     }
 
     // Determine if this output currently shows a fullscreen or VM window.
-    let out_ws = state.workspace_for_output(&out_name);
     let monitor_fullscreen = state.windows.iter().any(|w| {
         let on_active = w
             .meta
@@ -905,7 +967,17 @@ pub fn compose_output_elements(
     // 5b. Below-chrome compositor overlays (Mission Control Overview scrim + window cutouts, App Grid,
     //     Tile Drag Preview, Tiling Popup) render in front of client windows and behind the Menu Bar.
     if should_draw_overlay && !overlay_above_chrome {
-        append_overlay_element(state, renderer, &out_name, out_geo_rect, scale, ov_alpha, cache, &mut elements);
+        append_overlay_element(
+            state,
+            renderer,
+            &out_name,
+            out_geo_rect,
+            scale,
+            ov_alpha,
+            all_ws_zoom_override,
+            cache,
+            &mut elements,
+        );
     }
 
     // 6a. Override-redirect X11 popups/tooltips/IME candidates.
@@ -942,37 +1014,9 @@ pub fn compose_output_elements(
     // 6c. Active-viewport (and Spaces-transitioning) windows (topmost -> bottommost).
     let ws_transition = state.animations.workspace_progress_2d(now);
     let output_rects = state.ordered_output_rects();
-    let ov_p = if state.animations.enabled {
-        ringo_ipc::motion::ease_out_quint(state.animations.overview_progress())
-    } else if state.overlays.overview_active {
-        1.0
-    } else {
-        0.0
-    };
-    let in_all_workspaces = ov_p > 0.001
-        && state.overlays.effective_overview_mode() == ringo_ipc::OverviewMode::AllWorkspaces;
-
-    let all_ws_layout = if in_all_workspaces {
-        let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
-        let ws_snaps = state.workspaces.snapshots(&win_ws);
-        let grid = crate::render::overlay::compute_all_workspaces_grid(
-            out_w as f32,
-            out_h as f32,
-            &ws_snaps,
-        );
-        let mut mon_geos: HashMap<String, RectI32> = HashMap::new();
-        for o in &state.outputs {
-            if let Some(g) = state.space.output_geometry(o) {
-                mon_geos.insert(o.name(), RectI32::new(g.loc.x, g.loc.y, g.size.w, g.size.h));
-            }
-        }
-        Some((grid, mon_geos))
-    } else {
-        None
-    };
 
     // Compute Mission Control grid targets for live windows on THIS output (matching overlay.rs & input.rs).
-    let ov_window_ids: Vec<u64> = if ov_p > 0.001 && !in_all_workspaces {
+    let ov_window_ids: Vec<u64> = if ov_p > 0.001 && (!in_all_workspaces || mode_t < 0.999) {
         state
             .windows
             .iter()
@@ -1201,7 +1245,7 @@ pub fn compose_output_elements(
             .unwrap_or(SurfaceTransform::IDENTITY);
         tf.translate.0 += ws_offset_x;
         tf.translate.1 += ws_offset_y;
-        if let Some((ref grid, ref mon_geos)) = all_ws_layout {
+        if let Some((ref grid, ref mon_geos, (pivot_x, pivot_y))) = all_ws_layout {
             let Some(cell) = grid.cell_for_workspace(win_ws) else {
                 continue;
             };
@@ -1220,18 +1264,44 @@ pub fn compose_output_elements(
                 win_ws == out_ws && (win_mon.is_empty() || win_mon == out_name);
             tf.pivot = (0.5, 0.5);
             if on_this_output_now {
-                let s = ringo_ipc::motion::lerp(1.0, card_scale, ov_p);
+                let (dst_cx, dst_cy, dst_scale) = if mode_t < 0.999 {
+                    if let Some(ov_idx) = ov_window_ids.iter().position(|&id| id == win_id) {
+                        let slot = crate::render::overlay::compute_overview_window_slot(
+                            out_w as f32,
+                            out_h as f32,
+                            ov_idx,
+                            ov_window_ids.len(),
+                            outer_w as f32,
+                            outer_h as f32,
+                        );
+                        let slot_cx = slot.px + slot.pw * 0.5;
+                        let slot_cy = slot.py + slot.ph * 0.5;
+                        (
+                            ringo_ipc::motion::lerp(slot_cx, target_cx, mode_t),
+                            ringo_ipc::motion::lerp(slot_cy, target_cy, mode_t),
+                            ringo_ipc::motion::lerp(slot.scale, card_scale, mode_t),
+                        )
+                    } else {
+                        (target_cx, target_cy, card_scale)
+                    }
+                } else {
+                    (target_cx, target_cy, card_scale)
+                };
+                let s = ringo_ipc::motion::lerp(1.0, dst_scale, ov_p);
                 tf.scale_x *= s;
                 tf.scale_y *= s;
-                tf.translate.0 += (target_cx - cur_cx) * ov_p;
-                tf.translate.1 += (target_cy - cur_cy) * ov_p;
+                tf.translate.0 += (dst_cx - cur_cx) * ov_p;
+                tf.translate.1 += (dst_cy - cur_cy) * ov_p;
             } else {
-                let s = ringo_ipc::motion::lerp((card_scale * 0.92).max(0.02), card_scale, ov_p);
+                let z = ringo_ipc::motion::lerp(1.08, 1.0, (ov_p * mode_t).clamp(0.0, 1.0));
+                let wx = pivot_x + (target_cx - pivot_x) * z;
+                let wy = pivot_y + (target_cy - pivot_y) * z;
+                let s = (card_scale * z).max(0.02);
                 tf.scale_x *= s;
                 tf.scale_y *= s;
-                tf.translate.0 += target_cx - cur_cx;
-                tf.translate.1 += target_cy - cur_cy;
-                tf.alpha *= ov_p.clamp(0.0, 1.0);
+                tf.translate.0 += wx - cur_cx;
+                tf.translate.1 += wy - cur_cy;
+                tf.alpha *= (ov_p * mode_t).clamp(0.0, 1.0);
             }
         } else if ov_p > 0.001 {
             if let Some(ov_idx) = ov_window_ids.iter().position(|&id| id == win_id) {
@@ -1565,6 +1635,7 @@ fn append_overlay_element(
     out_geo: RectI32,
     scale: Scale<f64>,
     overlay_alpha: f32,
+    zoom_override: Option<(f32, f32, f32)>,
     cache: &mut SceneBufferCache,
     out: &mut Vec<RingoRenderElement>,
 ) {
@@ -1633,13 +1704,18 @@ fn append_overlay_element(
             None,
             Kind::Unspecified,
         ) {
-            let s = ringo_ipc::motion::lerp(0.985, 1.0, alpha) as f64;
-            if (s - 1.0).abs() > 1e-4 {
-                let center_phys: Point<i32, Physical> = Point::<f64, Logical>::from((
+            let (px, py, s) = if let Some((zx, zy, zs)) = zoom_override {
+                (zx as f64, zy as f64, zs.max(0.05) as f64)
+            } else {
+                (
                     out_w as f64 * 0.5,
                     out_h as f64 * 0.5,
-                ))
-                .to_physical_precise_round(scale);
+                    ringo_ipc::motion::lerp(0.985, 1.0, alpha) as f64,
+                )
+            };
+            if (s - 1.0).abs() > 1e-4 {
+                let center_phys: Point<i32, Physical> = Point::<f64, Logical>::from((px, py))
+                    .to_physical_precise_round(scale);
                 out.push(RescaleRenderElement::from_element(elem, center_phys, Scale::from(s)).into());
             } else {
                 out.push(elem.into());

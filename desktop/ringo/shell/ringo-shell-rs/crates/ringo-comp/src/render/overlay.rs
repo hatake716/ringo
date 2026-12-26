@@ -18,7 +18,10 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::mpsc::{self, Receiver, Sender};
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{
+    BlendMode, Color, FillRule, GradientStop, LineCap, LinearGradient, Paint, PathBuilder,
+    Pixmap, Point, Rect, SpreadMode, Stroke, Transform,
+};
 
 use crate::wm::{
     compute_snap_layout_bar_geometry, compute_tiling_popup_geometry, TilingPopupCandidate,
@@ -46,6 +49,7 @@ pub const OVERVIEW_VSTRIP_ADD_H: f32 = 42.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverviewStripHit {
     Space(usize),
+    CloseSpace(usize),
     AddSpace,
 }
 
@@ -67,11 +71,33 @@ impl OverviewSpacesStripGeometry {
         (px, self.bar_y, self.pill_w, self.pill_h)
     }
 
+    pub fn close_center(&self, index: usize) -> (f32, f32) {
+        let (px, py, _, _) = self.pill_rect(index);
+        (px + 2.0, py + 2.0)
+    }
+
     pub fn add_rect(&self) -> (f32, f32, f32, f32) {
         (self.add_x, self.bar_y, self.add_w, self.pill_h)
     }
 
     pub fn hit_test_click(&self, rx: f32, ry: f32) -> Option<OverviewStripHit> {
+        self.hit_test_click_with_close(rx, ry, &[])
+    }
+
+    pub fn hit_test_click_with_close(
+        &self,
+        rx: f32,
+        ry: f32,
+        col_can_close: &[bool],
+    ) -> Option<OverviewStripHit> {
+        for i in 0..self.count {
+            if col_can_close.get(i).copied().unwrap_or(false) {
+                let (cx, cy) = self.close_center(i);
+                if (rx - cx).hypot(ry - cy) <= 12.0 {
+                    return Some(OverviewStripHit::CloseSpace(i));
+                }
+            }
+        }
         if ry >= self.bar_y && ry <= self.bar_y + self.pill_h {
             for i in 0..self.count {
                 let (px, _, pw, _) = self.pill_rect(i);
@@ -279,6 +305,22 @@ pub enum OverviewDropTarget {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverviewHoverTarget {
+    AllCloseOverview,
+    AllCell(usize),
+    AllCloseWorkspace(usize),
+    AllCloseRow(usize),
+    AllAddInRow(usize),
+    AllAddRow,
+    StripSpace(usize),
+    StripCloseSpace(usize),
+    StripAddSpace,
+    VStripRow(usize),
+    VStripCloseRow(usize),
+    VStripAddRow,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AllWorkspacesCell {
     pub row: usize,
@@ -290,8 +332,17 @@ pub struct AllWorkspacesCell {
     pub h: f32,
 }
 
+impl AllWorkspacesCell {
+    pub fn close_center(&self) -> (f32, f32) {
+        (self.x + 2.0, self.y + 2.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AllWorkspacesHit {
+    CloseOverview,
+    CloseWorkspace(usize),
+    CloseRow(usize),
     Cell(usize),
     AddInRow(usize),
     AddRow,
@@ -302,6 +353,8 @@ pub struct AllWorkspacesGridGeometry {
     pub cells: Vec<AllWorkspacesCell>,
     pub row_add_buttons: Vec<(usize, f32, f32, f32, f32)>,
     pub row_labels: Vec<(usize, f32, f32)>,
+    pub row_close_buttons: Vec<(usize, f32, f32, f32)>,
+    pub close_button: (f32, f32, f32, f32),
     pub add_row_button: (f32, f32, f32, f32),
     pub card_w: f32,
     pub card_h: f32,
@@ -312,7 +365,30 @@ impl AllWorkspacesGridGeometry {
         self.cells.iter().find(|c| c.flat_index == flat_index)
     }
 
-    pub fn hit_test_click(&self, rx: f32, ry: f32) -> Option<AllWorkspacesHit> {
+    pub fn hit_test_click(
+        &self,
+        rx: f32,
+        ry: f32,
+        closable_workspaces: &[usize],
+        closable_rows: &[usize],
+    ) -> Option<AllWorkspacesHit> {
+        let (cx, cy, cw, ch) = self.close_button;
+        if rx >= cx && rx <= cx + cw && ry >= cy && ry <= cy + ch {
+            return Some(AllWorkspacesHit::CloseOverview);
+        }
+        for cell in &self.cells {
+            if closable_workspaces.contains(&cell.flat_index) {
+                let (bx, by) = cell.close_center();
+                if (rx - bx).hypot(ry - by) <= 15.0 {
+                    return Some(AllWorkspacesHit::CloseWorkspace(cell.flat_index));
+                }
+            }
+        }
+        for &(row, rcx, rcy, rr) in &self.row_close_buttons {
+            if closable_rows.contains(&row) && (rx - rcx).hypot(ry - rcy) <= rr + 4.0 {
+                return Some(AllWorkspacesHit::CloseRow(row));
+            }
+        }
         for cell in &self.cells {
             if rx >= cell.x && rx <= cell.x + cell.w && ry >= cell.y && ry <= cell.y + cell.h {
                 return Some(AllWorkspacesHit::Cell(cell.flat_index));
@@ -370,11 +446,11 @@ pub fn compute_all_workspaces_grid(
     }
     let max_cols = rows.iter().map(|r| r.len().max(1)).max().unwrap_or(1);
 
-    let header_bottom = 84.0_f32;
+    let header_bottom = 92.0_f32;
     let bottom_pad = 24.0_f32;
     let add_row_h = 40.0_f32;
     let add_row_gap = 18.0_f32;
-    let label_col_w = 64.0_f32;
+    let label_col_w = 78.0_f32;
     let left_pad = OVERVIEW_LEFT_BAR_W + 28.0_f32;
     let right_pad = 28.0_f32;
     let row_add_w = 48.0_f32;
@@ -386,7 +462,7 @@ pub fn compute_all_workspaces_grid(
 
     let max_cw = ((avail_w - max_cols.saturating_sub(1) as f32 * col_gap) / max_cols as f32).max(40.0);
     let max_ch =
-        ((avail_h - row_count.saturating_sub(1) as f32 * row_gap - 24.0) / row_count as f32).max(32.0);
+        ((avail_h - row_count.saturating_sub(1) as f32 * row_gap - 28.0) / row_count as f32).max(32.0);
     let scale = (max_cw / out_w.max(1.0))
         .min(max_ch / out_h.max(1.0))
         .min(0.56)
@@ -399,7 +475,7 @@ pub fn compute_all_workspaces_grid(
     let block_x = left_pad + (((out_w - left_pad - right_pad) - block_w) * 0.5).max(0.0);
     let cards_start_x = block_x + label_col_w;
 
-    let matrix_h = row_count as f32 * card_h + row_count.saturating_sub(1) as f32 * row_gap + 24.0;
+    let matrix_h = row_count as f32 * card_h + row_count.saturating_sub(1) as f32 * row_gap + 28.0;
     let total_v = matrix_h + add_row_gap + add_row_h;
     let avail_v = (out_h - header_bottom - bottom_pad).max(total_v);
     let start_y = header_bottom + ((avail_v - total_v) * 0.5).max(0.0);
@@ -407,10 +483,13 @@ pub fn compute_all_workspaces_grid(
     let mut cells = Vec::with_capacity(workspaces.len());
     let mut row_add_buttons = Vec::with_capacity(row_count);
     let mut row_labels = Vec::with_capacity(row_count);
+    let mut row_close_buttons = Vec::with_capacity(row_count);
 
     for (r, row) in rows.iter().enumerate() {
         let ry = start_y + r as f32 * (card_h + row_gap);
-        row_labels.push((r, block_x, ry + card_h * 0.5 - 8.0));
+        let ly = ry + card_h * 0.5 - 12.0;
+        row_labels.push((r, block_x, ly));
+        row_close_buttons.push((r, block_x + 29.0, (ly + 40.0).min(ry + card_h - 10.0), 10.0));
         for (c, ws) in row.iter().enumerate() {
             let cx = cards_start_x + c as f32 * (card_w + col_gap);
             cells.push(AllWorkspacesCell {
@@ -428,13 +507,20 @@ pub fn compute_all_workspaces_grid(
     }
 
     let add_row_y = start_y + matrix_h + add_row_gap;
-    let add_row_w = cards_span_w.clamp(180.0, 320.0);
+    let add_row_w = cards_span_w.clamp(190.0, 320.0);
     let add_row_x = cards_start_x + ((cards_span_w - add_row_w) * 0.5).max(0.0);
+
+    let close_w = 94.0_f32;
+    let close_h = 30.0_f32;
+    let close_x = (out_w - right_pad - close_w).max(OVERVIEW_LEFT_BAR_W + 24.0);
+    let close_y = 44.0_f32;
 
     AllWorkspacesGridGeometry {
         cells,
         row_add_buttons,
         row_labels,
+        row_close_buttons,
+        close_button: (close_x, close_y, close_w, close_h),
         add_row_button: (add_row_x, add_row_y, add_row_w, add_row_h),
         card_w,
         card_h,
@@ -632,6 +718,7 @@ pub struct OverlayState {
     pub overview_mode: OverviewMode,
     pub render_overview_mode: OverviewMode,
     pub overview_drag: Option<OverviewDragState>,
+    pub overview_hover: Option<OverviewHoverTarget>,
     pub app_grid_active: bool,
     pub app_grid_page: usize,
     pub switcher_active: bool,
@@ -665,13 +752,28 @@ impl OverlayState {
         }
     }
 
+    pub fn set_overview_hover(&mut self, next: Option<OverviewHoverTarget>) -> bool {
+        if self.overview_hover != next {
+            self.overview_hover = next;
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn set_overview_mode(&mut self, mode: OverviewMode) -> bool {
+        let prev_mode = self.overview_mode;
         self.overview_mode = mode;
         self.overview_active = mode != OverviewMode::Closed;
         if mode != OverviewMode::Closed {
             self.render_overview_mode = mode;
         }
+        if prev_mode != mode {
+            self.overview_hover = None;
+        }
         let cleared_drag = if !self.overview_active {
+            self.overview_hover = None;
             self.clear_overview_drag()
         } else {
             if let Some(d) = self.overview_drag.as_mut() {
@@ -772,6 +874,7 @@ impl OverlayState {
         self.overview_active = false;
         self.overview_mode = OverviewMode::Closed;
         self.overview_drag = None;
+        self.overview_hover = None;
         self.app_grid_active = false;
         self.switcher_active = false;
         self.tile_preview_overlay = None;
@@ -902,6 +1005,7 @@ impl OverlayState {
             } else {
                 s.push_str("none");
             }
+            s.push_str(&format!("|hov={:?}", self.overview_hover));
             s
         } else {
             String::new()
@@ -948,6 +1052,8 @@ impl OverlayState {
                     active_ws,
                     windows,
                     self.overview_drag.as_ref(),
+                    self.overview_hover,
+                    appearance,
                     accent,
                     font_sys,
                     swash,
@@ -960,6 +1066,7 @@ impl OverlayState {
                     active_ws,
                     windows,
                     self.overview_drag.as_ref(),
+                    self.overview_hover,
                     accent,
                     font_sys,
                     swash,
@@ -1565,18 +1672,9 @@ fn app_badge_color(app_id: &str, fallback: [u8; 3]) -> [u8; 3] {
     palette[hash % palette.len()]
 }
 
-fn draw_rounded_rect(
-    pixmap: &mut Pixmap,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    r: f32,
-    fill: Color,
-    stroke: Option<(Color, f32)>,
-) {
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
     if w <= 0.0 || h <= 0.0 {
-        return;
+        return None;
     }
     let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
     let mut pb = PathBuilder::new();
@@ -1591,7 +1689,20 @@ fn draw_rounded_rect(
     pb.line_to(x, y + r);
     pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
     pb.close();
-    if let Some(path) = pb.finish() {
+    pb.finish()
+}
+
+fn draw_rounded_rect(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    fill: Color,
+    stroke: Option<(Color, f32)>,
+) {
+    if let Some(path) = rounded_rect_path(x, y, w, h, r) {
         let mut paint = Paint::default();
         paint.anti_alias = true;
         if fill.alpha() > 0.0 {
@@ -1605,6 +1716,176 @@ fn draw_rounded_rect(
             pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
         }
     }
+}
+
+fn clear_transparent_rounded_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    if let Some(path) = rounded_rect_path(x, y, w, h, r) {
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        paint.blend_mode = BlendMode::Clear;
+        paint.set_color(Color::from_rgba8(0, 0, 0, 0));
+        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+fn draw_soft_shadow(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    accent_glow: Option<[u8; 3]>,
+) {
+    for &(spread, dy, alpha) in &[(10.0_f32, 6.0_f32, 26_u8), (5.0, 3.0, 44), (2.0, 1.5, 64)] {
+        draw_rounded_rect(
+            pixmap,
+            x - spread,
+            y - spread + dy,
+            w + spread * 2.0,
+            h + spread * 2.0,
+            r + spread * 0.65,
+            Color::from_rgba8(0, 0, 0, alpha),
+            None,
+        );
+    }
+    if let Some(ac) = accent_glow {
+        for &(spread, alpha) in &[(6.0_f32, 36_u8), (2.5, 76)] {
+            draw_rounded_rect(
+                pixmap,
+                x - spread,
+                y - spread,
+                w + spread * 2.0,
+                h + spread * 2.0,
+                r + spread * 0.65,
+                Color::from_rgba8(ac[0], ac[1], ac[2], alpha),
+                None,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_glass_surface(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    fill: Color,
+    border: Option<(Color, f32)>,
+    specular_alpha: u8,
+) {
+    draw_rounded_rect(pixmap, x, y, w, h, r, fill, border);
+    if specular_alpha > 0 && w > 18.0 && h > 6.0 {
+        let inset = r.clamp(6.0, w * 0.35);
+        let mut pb = PathBuilder::new();
+        pb.move_to(x + inset, y + 1.0);
+        pb.line_to(x + w - inset, y + 1.0);
+        if let Some(path) = pb.finish() {
+            let mut paint = Paint::default();
+            paint.anti_alias = true;
+            paint.set_color(Color::from_rgba8(255, 255, 255, specular_alpha));
+            let mut st = Stroke::default();
+            st.width = 1.0;
+            st.line_cap = LineCap::Round;
+            pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
+        }
+    }
+}
+
+fn draw_vector_close_icon(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    half: f32,
+    stroke_w: f32,
+    color: Color,
+) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - half, cy - half);
+    pb.line_to(cx + half, cy + half);
+    pb.move_to(cx + half, cy - half);
+    pb.line_to(cx - half, cy + half);
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        paint.set_color(color);
+        let mut st = Stroke::default();
+        st.width = stroke_w;
+        st.line_cap = LineCap::Round;
+        pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
+    }
+}
+
+fn draw_vector_plus_icon(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    half: f32,
+    stroke_w: f32,
+    color: Color,
+) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - half, cy);
+    pb.line_to(cx + half, cy);
+    pb.move_to(cx, cy - half);
+    pb.line_to(cx, cy + half);
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        paint.set_color(color);
+        let mut st = Stroke::default();
+        st.width = stroke_w;
+        st.line_cap = LineCap::Round;
+        pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
+    }
+}
+
+fn draw_close_badge(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    hovered: bool,
+    parent_hovered: bool,
+) {
+    draw_rounded_rect(
+        pixmap,
+        cx - radius - 1.0,
+        cy - radius + 0.5,
+        (radius + 1.0) * 2.0,
+        (radius + 1.0) * 2.0,
+        radius + 1.0,
+        Color::from_rgba8(0, 0, 0, 92),
+        None,
+    );
+    let (fill, border_alpha) = if hovered {
+        (Color::from_rgba8(255, 69, 58, 246), 220_u8)
+    } else if parent_hovered {
+        (Color::from_rgba8(44, 48, 60, 244), 196_u8)
+    } else {
+        (Color::from_rgba8(30, 34, 44, 224), 148_u8)
+    };
+    draw_rounded_rect(
+        pixmap,
+        cx - radius,
+        cy - radius,
+        radius * 2.0,
+        radius * 2.0,
+        radius,
+        fill,
+        Some((Color::from_rgba8(255, 255, 255, border_alpha), 1.15)),
+    );
+    draw_vector_close_icon(
+        pixmap,
+        cx,
+        cy,
+        radius * 0.36,
+        (radius * 0.16).clamp(1.4, 2.0),
+        Color::from_rgba8(255, 255, 255, 248),
+    );
 }
 
 fn measure_text_width(text: &str, font_size: f32, font_sys: &mut FontSystem) -> f32 {
@@ -1677,23 +1958,6 @@ fn draw_text(
     });
 }
 
-fn clear_transparent_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32) {
-    let pw = pixmap.width() as i32;
-    let ph = pixmap.height() as i32;
-    let x0 = (x.floor() as i32).clamp(0, pw);
-    let y0 = (y.floor() as i32).clamp(0, ph);
-    let x1 = ((x + w).ceil() as i32).clamp(0, pw);
-    let y1 = ((y + h).ceil() as i32).clamp(0, ph);
-    let data = pixmap.data_mut();
-    for py in y0..y1 {
-        let row_start = (py * pw + x0) as usize * 4;
-        let row_end = (py * pw + x1) as usize * 4;
-        if row_end <= data.len() {
-            data[row_start..row_end].fill(0);
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn draw_overview(
     pixmap: &mut Pixmap,
@@ -1702,6 +1966,7 @@ fn draw_overview(
     active_ws: usize,
     windows: &[WindowSnapshot],
     overview_drag: Option<&OverviewDragState>,
+    overview_hover: Option<OverviewHoverTarget>,
     accent: [u8; 3],
     font_sys: &mut FontSystem,
     swash: &mut SwashCache,
@@ -1709,7 +1974,7 @@ fn draw_overview(
     let w = pixmap.width() as f32;
     let h = pixmap.height() as f32;
     // Translucent dark scrim around Spaces bar & margins; live windows punch cleanly through cutouts!
-    pixmap.fill(Color::from_rgba8(12, 14, 20, 140));
+    pixmap.fill(Color::from_rgba8(12, 14, 20, 142));
 
     let active_drag = overview_drag.filter(|d| d.dragging);
     let active_row = workspaces
@@ -1718,6 +1983,7 @@ fn draw_overview(
         .map(|ws| ws.row)
         .unwrap_or(0);
     let row_count = workspaces.iter().map(|ws| ws.row + 1).max().unwrap_or(1);
+    let non_fs_total = workspaces.iter().filter(|ws| !ws.is_fullscreen_space).count();
     let mut row_spaces: Vec<&WorkspaceSnapshot> = workspaces
         .iter()
         .filter(|ws| ws.row == active_row)
@@ -1735,6 +2001,8 @@ fn draw_overview(
         let (px, _, _, _) = strip.pill_rect(col_idx);
         let flat_i = ws.index;
         let active = flat_i == active_ws;
+        let pill_hov = overview_hover == Some(OverviewHoverTarget::StripSpace(col_idx));
+        let close_hov = overview_hover == Some(OverviewHoverTarget::StripCloseSpace(col_idx));
         let is_drop_target = active_drag.is_some_and(|d| {
             matches!(
                 &d.hovered_target,
@@ -1751,13 +2019,18 @@ fn draw_overview(
             active_drag.is_some_and(|d| !ws.is_fullscreen_space && d.source_workspace != flat_i);
         let (fill, stroke) = if is_drop_target {
             (
-                Color::from_rgba8(38, 41, 50, 232),
+                Color::from_rgba8(38, 42, 54, 232),
                 Some((Color::from_rgba8(accent[0], accent[1], accent[2], 255), 3.5)),
             )
         } else if active {
             (
-                Color::from_rgba8(38, 41, 50, 224),
-                Some((Color::from_rgba8(accent[0], accent[1], accent[2], 255), 3.0)),
+                Color::from_rgba8(40, 44, 56, 226),
+                Some((Color::from_rgba8(accent[0], accent[1], accent[2], 255), 2.8)),
+            )
+        } else if pill_hov || close_hov {
+            (
+                Color::from_rgba8(48, 52, 66, 228),
+                Some((Color::from_rgba8(255, 255, 255, 195), 1.6)),
             )
         } else if is_valid_target {
             (
@@ -1766,11 +2039,11 @@ fn draw_overview(
             )
         } else {
             (
-                Color::from_rgba8(38, 41, 50, 224),
-                Some((Color::from_rgba8(255, 255, 255, 85), 1.0)),
+                Color::from_rgba8(36, 40, 50, 214),
+                Some((Color::from_rgba8(255, 255, 255, 92), 1.0)),
             )
         };
-        draw_rounded_rect(pixmap, px, bar_y, pill_w, pill_h, 10.0, fill, stroke);
+        draw_glass_surface(pixmap, px, bar_y, pill_w, pill_h, 11.0, fill, stroke, 46);
         if is_drop_target {
             draw_rounded_rect(
                 pixmap,
@@ -1778,7 +2051,7 @@ fn draw_overview(
                 bar_y,
                 pill_w,
                 pill_h,
-                10.0,
+                11.0,
                 Color::from_rgba8(accent[0], accent[1], accent[2], 96),
                 None,
             );
@@ -1821,6 +2094,10 @@ fn draw_overview(
                 swash,
             );
         }
+        if !ws.is_fullscreen_space && non_fs_total > 1 {
+            let (ccx, ccy) = strip.close_center(col_idx);
+            draw_close_badge(pixmap, ccx, ccy, 9.5, close_hov, pill_hov);
+        }
         draw_text_centered(
             pixmap,
             &ws.name,
@@ -1835,29 +2112,28 @@ fn draw_overview(
 
     // Trailing "+" Add Space pill.
     let (add_x, _, _, _) = strip.add_rect();
+    let is_add_hov = overview_hover == Some(OverviewHoverTarget::StripAddSpace);
     let is_add_drop_target = active_drag.is_some_and(|d| {
         matches!(
             &d.hovered_target,
             Some(OverviewDropTarget::NewWorkspace { output_name: o }) if o == output_name
         )
     });
+    let add_fill = if is_add_hov {
+        Color::from_rgba8(58, 63, 76, 224)
+    } else {
+        Color::from_rgba8(42, 46, 56, 200)
+    };
     let add_stroke = if is_add_drop_target {
         Some((Color::from_rgba8(accent[0], accent[1], accent[2], 255), 3.5))
+    } else if is_add_hov {
+        Some((Color::from_rgba8(255, 255, 255, 195), 1.5))
     } else if active_drag.is_some() {
         Some((Color::from_rgba8(255, 255, 255, 145), 1.5))
     } else {
         Some((Color::from_rgba8(255, 255, 255, 90), 1.0))
     };
-    draw_rounded_rect(
-        pixmap,
-        add_x,
-        bar_y,
-        add_w,
-        pill_h,
-        10.0,
-        Color::from_rgba8(42, 46, 56, 200),
-        add_stroke,
-    );
+    draw_glass_surface(pixmap, add_x, bar_y, add_w, pill_h, 11.0, add_fill, add_stroke, 42);
     if is_add_drop_target {
         draw_rounded_rect(
             pixmap,
@@ -1865,20 +2141,18 @@ fn draw_overview(
             bar_y,
             add_w,
             pill_h,
-            10.0,
+            11.0,
             Color::from_rgba8(accent[0], accent[1], accent[2], 108),
             None,
         );
     }
-    draw_text_centered(
+    draw_vector_plus_icon(
         pixmap,
-        "+",
         add_x + add_w * 0.5,
-        bar_y + 24.0,
-        28.0,
-        [248, 248, 252, 235],
-        font_sys,
-        swash,
+        bar_y + pill_h * 0.5,
+        8.5,
+        2.0,
+        Color::from_rgba8(248, 250, 255, 238),
     );
 
     // Left-edge vertical row strip (shows all rows vertically + downward "+" button).
@@ -1899,6 +2173,8 @@ fn draw_overview(
             })
             .sum();
         let active_r = r == active_row;
+        let v_hov = overview_hover == Some(OverviewHoverTarget::VStripRow(r));
+        let v_close_hov = overview_hover == Some(OverviewHoverTarget::VStripCloseRow(r));
         let is_row_drop_target = !active_r
             && active_drag.is_some_and(|d| {
                 matches!(
@@ -1916,8 +2192,13 @@ fn draw_overview(
             )
         } else if active_r {
             (
-                Color::from_rgba8(38, 41, 50, 228),
+                Color::from_rgba8(40, 44, 56, 228),
                 Some((Color::from_rgba8(accent[0], accent[1], accent[2], 255), 2.8)),
+            )
+        } else if v_hov || v_close_hov {
+            (
+                Color::from_rgba8(46, 50, 64, 228),
+                Some((Color::from_rgba8(255, 255, 255, 190), 1.5)),
             )
         } else if active_drag.is_some() {
             (
@@ -1927,10 +2208,10 @@ fn draw_overview(
         } else {
             (
                 Color::from_rgba8(32, 35, 44, 212),
-                Some((Color::from_rgba8(255, 255, 255, 80), 1.0)),
+                Some((Color::from_rgba8(255, 255, 255, 84), 1.0)),
             )
         };
-        draw_rounded_rect(pixmap, vx, vy, vw, vh, 10.0, r_fill, r_stroke);
+        draw_glass_surface(pixmap, vx, vy, vw, vh, 11.0, r_fill, r_stroke, 40);
 
         let row_lbl = format!("段 {}", r + 1);
         draw_text(
@@ -1947,26 +2228,7 @@ fn draw_overview(
         let can_close = row_count > 1 && row_win_count == 0;
         if can_close {
             let (cx, cy) = vstrip.close_center(r);
-            draw_rounded_rect(
-                pixmap,
-                cx - 7.5,
-                cy - 7.5,
-                15.0,
-                15.0,
-                7.5,
-                Color::from_rgba8(255, 255, 255, 36),
-                None,
-            );
-            draw_text_centered(
-                pixmap,
-                "×",
-                cx,
-                cy - 6.0,
-                10.5,
-                [245, 245, 250, 235],
-                font_sys,
-                swash,
-            );
+            draw_close_badge(pixmap, cx, cy, 8.0, v_close_hov, v_hov);
         } else if row_win_count > 0 {
             let badge = format!("{row_win_count}");
             draw_rounded_rect(
@@ -2019,7 +2281,7 @@ fn draw_overview(
                 vy,
                 vw,
                 vh,
-                10.0,
+                11.0,
                 Color::from_rgba8(accent[0], accent[1], accent[2], 92),
                 None,
             );
@@ -2038,29 +2300,28 @@ fn draw_overview(
 
     // Downward "+" button below the last row card.
     let (vax, vay, vaw, vah) = vstrip.add_rect();
+    let is_vadd_hov = overview_hover == Some(OverviewHoverTarget::VStripAddRow);
     let is_vadd_drop = active_drag.is_some_and(|d| {
         matches!(
             &d.hovered_target,
             Some(OverviewDropTarget::NewWorkspaceRow { output_name: o }) if o == output_name
         )
     });
+    let vadd_fill = if is_vadd_hov {
+        Color::from_rgba8(58, 63, 76, 224)
+    } else {
+        Color::from_rgba8(42, 46, 56, 200)
+    };
     let vadd_stroke = if is_vadd_drop {
         Some((Color::from_rgba8(accent[0], accent[1], accent[2], 255), 3.0))
+    } else if is_vadd_hov {
+        Some((Color::from_rgba8(255, 255, 255, 195), 1.4))
     } else if active_drag.is_some() {
         Some((Color::from_rgba8(255, 255, 255, 140), 1.4))
     } else {
         Some((Color::from_rgba8(255, 255, 255, 85), 1.0))
     };
-    draw_rounded_rect(
-        pixmap,
-        vax,
-        vay,
-        vaw,
-        vah,
-        10.0,
-        Color::from_rgba8(42, 46, 56, 200),
-        vadd_stroke,
-    );
+    draw_glass_surface(pixmap, vax, vay, vaw, vah, 11.0, vadd_fill, vadd_stroke, 42);
     if is_vadd_drop {
         draw_rounded_rect(
             pixmap,
@@ -2068,20 +2329,18 @@ fn draw_overview(
             vay,
             vaw,
             vah,
-            10.0,
+            11.0,
             Color::from_rgba8(accent[0], accent[1], accent[2], 108),
             None,
         );
     }
-    draw_text_centered(
+    draw_vector_plus_icon(
         pixmap,
-        "+",
         vax + vaw * 0.5,
-        vay + (vah - 24.0) * 0.5 - 2.0,
-        24.0,
-        [248, 248, 252, 235],
-        font_sys,
-        swash,
+        vay + vah * 0.5,
+        7.0,
+        1.9,
+        Color::from_rgba8(248, 250, 255, 238),
     );
 
     // Multi-monitor Overview area drop zone highlight (clears left vertical strip).
@@ -2159,8 +2418,8 @@ fn draw_overview(
             continue;
         }
 
-        // Clear transparent window aperture so the real GPU window renders cleanly underneath.
-        clear_transparent_rect(pixmap, slot.px, slot.py, slot.pw, slot.ph);
+        // Clear rounded window aperture so the real GPU window renders cleanly underneath.
+        clear_transparent_rounded_rect(pixmap, slot.px + 1.0, slot.py + 1.0, (slot.pw - 2.0).max(2.0), (slot.ph - 2.0).max(2.0), 10.0);
 
         let border = if win.focused {
             (Color::from_rgba8(accent[0], accent[1], accent[2], 245), 2.5)
@@ -2173,32 +2432,13 @@ fn draw_overview(
             slot.py,
             slot.pw,
             slot.ph,
-            10.0,
+            10.5,
             Color::from_rgba8(0, 0, 0, 0),
             Some(border),
         );
 
         // Close circle badge anchored directly to the top-right corner of the scaled window preview.
-        draw_rounded_rect(
-            pixmap,
-            slot.close_x - 12.0,
-            slot.close_y - 12.0,
-            24.0,
-            24.0,
-            12.0,
-            Color::from_rgba8(32, 34, 42, 236),
-            Some((Color::from_rgba8(255, 255, 255, 130), 1.0)),
-        );
-        draw_text_centered(
-            pixmap,
-            "×",
-            slot.close_x,
-            slot.close_y - 9.0,
-            14.0,
-            [248, 248, 252, 245],
-            font_sys,
-            swash,
-        );
+        draw_close_badge(pixmap, slot.close_x, slot.close_y, 12.0, false, false);
 
         // Caption pill centered directly beneath the scaled live preview.
         let label = if win.title.is_empty() {
@@ -2242,33 +2482,90 @@ fn draw_all_workspaces_overview(
     active_ws: usize,
     windows: &[WindowSnapshot],
     overview_drag: Option<&OverviewDragState>,
+    overview_hover: Option<OverviewHoverTarget>,
+    appearance: AppearanceMode,
     accent: [u8; 3],
     font_sys: &mut FontSystem,
     swash: &mut SwashCache,
 ) {
     let w = pixmap.width() as f32;
     let h = pixmap.height() as f32;
-    // niri-inspired zoomed-out backdrop scrim.
-    pixmap.fill(Color::from_rgba8(14, 16, 24, 212));
+
+    // macOS Mission Control / macOS 26 Liquid Glass vertical gradient backdrop scrim.
+    let (top_scrim, bot_scrim) = match appearance {
+        AppearanceMode::Light => (
+            Color::from_rgba8(26, 30, 42, 142),
+            Color::from_rgba8(16, 20, 30, 168),
+        ),
+        AppearanceMode::Dark => (
+            Color::from_rgba8(16, 19, 28, 178),
+            Color::from_rgba8(10, 12, 19, 206),
+        ),
+    };
+    if let (Some(full_rect), Some(grad)) = (
+        Rect::from_xywh(0.0, 0.0, w, h),
+        LinearGradient::new(
+            Point::from_xy(0.0, 0.0),
+            Point::from_xy(0.0, h),
+            vec![
+                GradientStop::new(0.0, top_scrim),
+                GradientStop::new(1.0, bot_scrim),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ),
+    ) {
+        let mut paint = Paint::default();
+        paint.shader = grad;
+        pixmap.fill_rect(full_rect, &paint, Transform::identity(), None);
+    } else {
+        pixmap.fill(bot_scrim);
+    }
+
+    // Subtle Liquid Glass header shelf right beneath the 32px Menu Bar.
+    let shelf_tint = match appearance {
+        AppearanceMode::Light => Color::from_rgba8(255, 255, 255, 16),
+        AppearanceMode::Dark => Color::from_rgba8(18, 21, 30, 110),
+    };
+    if let Some(shelf_rect) = Rect::from_xywh(
+        OVERVIEW_LEFT_BAR_W,
+        32.0,
+        (w - OVERVIEW_LEFT_BAR_W).max(1.0),
+        56.0,
+    ) {
+        let mut paint = Paint::default();
+        paint.set_color(shelf_tint);
+        pixmap.fill_rect(shelf_rect, &paint, Transform::identity(), None);
+    }
+    if let Some(hairline) = Rect::from_xywh(
+        OVERVIEW_LEFT_BAR_W,
+        88.0,
+        (w - OVERVIEW_LEFT_BAR_W).max(1.0),
+        1.0,
+    ) {
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(255, 255, 255, 34));
+        pixmap.fill_rect(hairline, &paint, Transform::identity(), None);
+    }
 
     let header_center_x = OVERVIEW_LEFT_BAR_W + (w - OVERVIEW_LEFT_BAR_W) * 0.5;
     draw_text_centered(
         pixmap,
-        "仮想デスクトップ全体ビュー",
+        "仮想デスクトップ",
         header_center_x,
-        42.0,
-        16.0,
-        [244, 246, 252, 242],
+        39.0,
+        15.5,
+        [248, 250, 255, 246],
         font_sys,
         swash,
     );
     draw_text_centered(
         pixmap,
-        "クリックで切替  •  ドラッグでウィンドウ移動  •  矢印キー移動  •  Super / Esc で閉じる",
+        "クリックで切替  •  ドラッグでウィンドウ移動  •  × で閉じる  •  Esc で終了",
         header_center_x,
-        64.0,
+        62.0,
         11.5,
-        [204, 210, 224, 185],
+        [216, 222, 236, 192],
         font_sys,
         swash,
     );
@@ -2276,18 +2573,115 @@ fn draw_all_workspaces_overview(
     let active_drag = overview_drag.filter(|d| d.dragging);
     let grid = compute_all_workspaces_grid(w, h, workspaces);
 
+    // Top-right macOS Liquid Glass "× 閉じる" capsule button.
+    let (cbx, cby, cbw, cbh) = grid.close_button;
+    let close_ov_hov = overview_hover == Some(OverviewHoverTarget::AllCloseOverview);
+    let cb_fill = if close_ov_hov {
+        Color::from_rgba8(255, 255, 255, 68)
+    } else {
+        Color::from_rgba8(255, 255, 255, 36)
+    };
+    let cb_border = if close_ov_hov {
+        Some((Color::from_rgba8(255, 255, 255, 196), 1.3))
+    } else {
+        Some((Color::from_rgba8(255, 255, 255, 108), 1.0))
+    };
+    draw_glass_surface(
+        pixmap,
+        cbx,
+        cby,
+        cbw,
+        cbh,
+        cbh * 0.5,
+        cb_fill,
+        cb_border,
+        if close_ov_hov { 112 } else { 72 },
+    );
+    draw_vector_close_icon(
+        pixmap,
+        cbx + 21.0,
+        cby + cbh * 0.5,
+        4.3,
+        1.7,
+        Color::from_rgba8(250, 252, 255, 245),
+    );
+    draw_text(
+        pixmap,
+        "閉じる",
+        cbx + 34.0,
+        cby + 7.5,
+        12.5,
+        [250, 252, 255, 246],
+        font_sys,
+        swash,
+    );
+
+    let row_count = workspaces.iter().map(|ws| ws.row + 1).max().unwrap_or(1);
+    let active_row = workspaces
+        .iter()
+        .find(|ws| ws.index == active_ws)
+        .map(|ws| ws.row)
+        .unwrap_or(0);
+    let non_fs_total = workspaces.iter().filter(|ws| !ws.is_fullscreen_space).count();
+
     for &(row, lx, ly) in &grid.row_labels {
+        let is_active_row = row == active_row;
+        let pill_w = 58.0_f32;
+        let pill_h = 26.0_f32;
+        let row_fill = if is_active_row {
+            Color::from_rgba8(255, 255, 255, 44)
+        } else {
+            Color::from_rgba8(255, 255, 255, 22)
+        };
+        let row_border = if is_active_row {
+            Some((Color::from_rgba8(accent[0], accent[1], accent[2], 210), 1.2))
+        } else {
+            Some((Color::from_rgba8(255, 255, 255, 74), 1.0))
+        };
+        draw_glass_surface(pixmap, lx, ly, pill_w, pill_h, 13.0, row_fill, row_border, 62);
+        if is_active_row {
+            draw_rounded_rect(
+                pixmap,
+                lx + 6.0,
+                ly + 7.0,
+                3.0,
+                12.0,
+                1.5,
+                Color::from_rgba8(accent[0], accent[1], accent[2], 255),
+                None,
+            );
+        }
         let lbl = format!("段 {}", row + 1);
         draw_text(
             pixmap,
             &lbl,
-            lx + 8.0,
-            ly,
-            13.5,
-            [232, 236, 246, 225],
+            lx + 15.0,
+            ly + 5.5,
+            12.5,
+            [244, 247, 255, if is_active_row { 248 } else { 216 }],
             font_sys,
             swash,
         );
+    }
+
+    // Empty multi-space row close button below the row pill (single-space rows close via cell "×").
+    for &(row, rcx, rcy, rr) in &grid.row_close_buttons {
+        let row_spaces: Vec<&WorkspaceSnapshot> =
+            workspaces.iter().filter(|ws| ws.row == row).collect();
+        let row_win_count: usize = row_spaces
+            .iter()
+            .map(|rs| {
+                windows
+                    .iter()
+                    .filter(|win| win.workspace == rs.index && !win.minimized)
+                    .count()
+                    .max(rs.window_count)
+            })
+            .sum();
+        if row_count > 1 && row_spaces.len() >= 2 && row_win_count == 0 {
+            let r_hov = overview_hover == Some(OverviewHoverTarget::AllCloseRow(row));
+            draw_close_badge(pixmap, rcx, rcy, rr, r_hov, false);
+        }
     }
 
     for cell in &grid.cells {
@@ -2295,6 +2689,9 @@ fn draw_all_workspaces_overview(
         let is_fs = ws_opt.is_some_and(|ws| ws.is_fullscreen_space);
         let ws_name = ws_opt.map(|ws| ws.name.as_str()).unwrap_or("Desktop");
         let active = cell.flat_index == active_ws;
+        let cell_hov = overview_hover == Some(OverviewHoverTarget::AllCell(cell.flat_index));
+        let close_hov =
+            overview_hover == Some(OverviewHoverTarget::AllCloseWorkspace(cell.flat_index));
         let is_drop_target = active_drag.is_some_and(|d| {
             matches!(
                 &d.hovered_target,
@@ -2307,35 +2704,37 @@ fn draw_all_workspaces_overview(
         let is_valid_target =
             active_drag.is_some_and(|d| !is_fs && d.source_workspace != cell.flat_index);
 
-        // Soft workspace drop shadow (niri `workspace-shadow` aesthetic).
-        draw_rounded_rect(
+        // Multi-layer macOS soft drop shadow + optional accent glow.
+        draw_soft_shadow(
             pixmap,
-            cell.x - 2.0,
-            cell.y + 4.0,
-            cell.w + 4.0,
-            cell.h + 4.0,
-            14.0,
-            Color::from_rgba8(0, 0, 0, 110),
-            None,
+            cell.x,
+            cell.y,
+            cell.w,
+            cell.h,
+            13.5,
+            (active || is_drop_target).then_some(accent),
         );
 
-        // Clear transparent interior aperture so the real wallpaper and live scaled windows show through!
-        clear_transparent_rect(
+        // Anti-aliased rounded cutout so wallpaper & live scaled windows render cleanly inside the frame.
+        clear_transparent_rounded_rect(
             pixmap,
-            cell.x + 2.0,
-            cell.y + 2.0,
-            (cell.w - 4.0).max(4.0),
-            (cell.h - 4.0).max(4.0),
+            cell.x + 1.5,
+            cell.y + 1.5,
+            (cell.w - 3.0).max(4.0),
+            (cell.h - 3.0).max(4.0),
+            12.5,
         );
 
         let stroke = if is_drop_target {
-            (Color::from_rgba8(accent[0], accent[1], accent[2], 255), 3.5)
+            (Color::from_rgba8(accent[0], accent[1], accent[2], 255), 3.2)
         } else if active {
-            (Color::from_rgba8(accent[0], accent[1], accent[2], 255), 3.0)
+            (Color::from_rgba8(accent[0], accent[1], accent[2], 255), 2.6)
+        } else if cell_hov || close_hov {
+            (Color::from_rgba8(255, 255, 255, 208), 1.8)
         } else if is_valid_target {
             (Color::from_rgba8(255, 255, 255, 165), 1.6)
         } else {
-            (Color::from_rgba8(255, 255, 255, 88), 1.1)
+            (Color::from_rgba8(255, 255, 255, 96), 1.2)
         };
         draw_rounded_rect(
             pixmap,
@@ -2343,10 +2742,22 @@ fn draw_all_workspaces_overview(
             cell.y,
             cell.w,
             cell.h,
-            12.0,
+            13.5,
             Color::from_rgba8(0, 0, 0, 0),
             Some(stroke),
         );
+        if active && !is_drop_target && cell.w > 16.0 && cell.h > 16.0 {
+            draw_rounded_rect(
+                pixmap,
+                cell.x + 2.5,
+                cell.y + 2.5,
+                cell.w - 5.0,
+                cell.h - 5.0,
+                11.5,
+                Color::from_rgba8(0, 0, 0, 0),
+                Some((Color::from_rgba8(255, 255, 255, 92), 1.0)),
+            );
+        }
 
         // Placeholder if the user is dragging a window belonging to this workspace.
         if let Some(drag) = active_drag.filter(|d| d.source_workspace == cell.flat_index) {
@@ -2373,20 +2784,37 @@ fn draw_all_workspaces_overview(
                 cell.y,
                 cell.w,
                 cell.h,
-                12.0,
-                Color::from_rgba8(accent[0], accent[1], accent[2], 84),
+                13.5,
+                Color::from_rgba8(accent[0], accent[1], accent[2], 78),
                 None,
+            );
+            draw_glass_surface(
+                pixmap,
+                cell.x + cell.w * 0.5 - 32.0,
+                cell.y + cell.h * 0.5 - 14.0,
+                64.0,
+                28.0,
+                14.0,
+                Color::from_rgba8(22, 26, 36, 210),
+                Some((Color::from_rgba8(255, 255, 255, 140), 1.0)),
+                80,
             );
             draw_text_centered(
                 pixmap,
                 "移動",
                 cell.x + cell.w * 0.5,
                 cell.y + cell.h * 0.5 - 7.0,
-                13.5,
+                13.0,
                 [255, 255, 255, 250],
                 font_sys,
                 swash,
             );
+        }
+
+        // macOS Mission Control close badge on top-left corner of each closable desktop card.
+        if !is_fs && non_fs_total > 1 {
+            let (ccx, ccy) = cell.close_center();
+            draw_close_badge(pixmap, ccx, ccy, 11.0, close_hov, cell_hov);
         }
 
         let win_count = windows
@@ -2401,41 +2829,69 @@ fn draw_all_workspaces_overview(
             let badge = format!("{win_count}");
             draw_rounded_rect(
                 pixmap,
-                cell.x + cell.w - 28.0,
+                cell.x + cell.w - 30.0,
                 cell.y + 8.0,
-                20.0,
-                18.0,
-                9.0,
-                Color::from_rgba8(20, 22, 30, 195),
-                Some((Color::from_rgba8(255, 255, 255, 80), 0.8)),
+                22.0,
+                19.0,
+                9.5,
+                Color::from_rgba8(20, 24, 34, 206),
+                Some((Color::from_rgba8(255, 255, 255, 96), 0.9)),
             );
             draw_text_centered(
                 pixmap,
                 &badge,
-                cell.x + cell.w - 18.0,
-                cell.y + 9.5,
+                cell.x + cell.w - 19.0,
+                cell.y + 10.0,
                 10.5,
-                [248, 248, 252, 240],
+                [248, 250, 255, 242],
                 font_sys,
                 swash,
             );
         }
 
-        draw_text_centered(
-            pixmap,
-            ws_name,
-            cell.x + cell.w * 0.5,
-            cell.y + cell.h + 6.0,
-            12.0,
-            [240, 244, 252, 232],
-            font_sys,
-            swash,
-        );
+        if active {
+            let tw = measure_text_width(ws_name, 12.0, font_sys);
+            let lw = (tw + 22.0).clamp(64.0, cell.w);
+            let lx0 = cell.x + (cell.w - lw) * 0.5;
+            let ly0 = cell.y + cell.h + 5.0;
+            draw_glass_surface(
+                pixmap,
+                lx0,
+                ly0,
+                lw,
+                22.0,
+                11.0,
+                Color::from_rgba8(accent[0], accent[1], accent[2], 125),
+                Some((Color::from_rgba8(255, 255, 255, 148), 1.0)),
+                84,
+            );
+            draw_text_centered(
+                pixmap,
+                ws_name,
+                cell.x + cell.w * 0.5,
+                ly0 + 4.0,
+                12.0,
+                [255, 255, 255, 250],
+                font_sys,
+                swash,
+            );
+        } else {
+            draw_text_centered(
+                pixmap,
+                ws_name,
+                cell.x + cell.w * 0.5,
+                cell.y + cell.h + 8.0,
+                12.0,
+                [238, 242, 252, if cell_hov { 248 } else { 222 }],
+                font_sys,
+                swash,
+            );
+        }
     }
 
-    // Per-row right "+" buttons.
+    // Per-row right "+" buttons (Liquid Glass capsule card).
     for &(row, ax, ay, aw, ah) in &grid.row_add_buttons {
-        let is_hover = active_drag.is_some_and(|d| {
+        let is_drag_hover = active_drag.is_some_and(|d| {
             matches!(
                 &d.hovered_target,
                 Some(OverviewDropTarget::NewWorkspaceInRow {
@@ -2444,91 +2900,119 @@ fn draw_all_workspaces_overview(
                 }) if o == output_name && *r == row
             )
         });
-        let stroke = if is_hover {
+        let is_hov = overview_hover == Some(OverviewHoverTarget::AllAddInRow(row));
+        let fill = if is_hov {
+            Color::from_rgba8(255, 255, 255, 52)
+        } else {
+            Color::from_rgba8(255, 255, 255, 26)
+        };
+        let stroke = if is_drag_hover {
             Some((Color::from_rgba8(accent[0], accent[1], accent[2], 255), 3.0))
+        } else if is_hov {
+            Some((Color::from_rgba8(255, 255, 255, 196), 1.5))
         } else if active_drag.is_some() {
             Some((Color::from_rgba8(255, 255, 255, 145), 1.4))
         } else {
-            Some((Color::from_rgba8(255, 255, 255, 85), 1.0))
+            Some((Color::from_rgba8(255, 255, 255, 92), 1.0))
         };
-        draw_rounded_rect(
+        draw_glass_surface(
             pixmap,
             ax,
             ay,
             aw,
             ah,
-            12.0,
-            Color::from_rgba8(42, 46, 56, 200),
+            13.5,
+            fill,
             stroke,
+            if is_hov { 96 } else { 54 },
         );
-        if is_hover {
+        if is_drag_hover {
             draw_rounded_rect(
                 pixmap,
                 ax,
                 ay,
                 aw,
                 ah,
-                12.0,
-                Color::from_rgba8(accent[0], accent[1], accent[2], 102),
+                13.5,
+                Color::from_rgba8(accent[0], accent[1], accent[2], 96),
                 None,
             );
         }
-        draw_text_centered(
+        draw_vector_plus_icon(
             pixmap,
-            "+",
             ax + aw * 0.5,
-            ay + (ah - 26.0) * 0.5 - 2.0,
-            24.0,
-            [248, 248, 252, 235],
-            font_sys,
-            swash,
+            ay + ah * 0.5,
+            8.5,
+            2.1,
+            Color::from_rgba8(248, 250, 255, 240),
         );
     }
 
-    // Bottom downward "+" row button.
+    // Bottom downward "+" row button (Liquid Glass pill).
     let (bx, by, bw, bh) = grid.add_row_button;
-    let is_add_row_hover = active_drag.is_some_and(|d| {
+    let is_add_row_drag = active_drag.is_some_and(|d| {
         matches!(
             &d.hovered_target,
             Some(OverviewDropTarget::NewWorkspaceRow { output_name: o }) if o == output_name
         )
     });
-    let add_row_stroke = if is_add_row_hover {
+    let is_add_row_hov = overview_hover == Some(OverviewHoverTarget::AllAddRow);
+    let add_row_fill = if is_add_row_hov {
+        Color::from_rgba8(255, 255, 255, 56)
+    } else {
+        Color::from_rgba8(255, 255, 255, 30)
+    };
+    let add_row_stroke = if is_add_row_drag {
         Some((Color::from_rgba8(accent[0], accent[1], accent[2], 255), 3.0))
+    } else if is_add_row_hov {
+        Some((Color::from_rgba8(255, 255, 255, 196), 1.4))
     } else if active_drag.is_some() {
         Some((Color::from_rgba8(255, 255, 255, 145), 1.4))
     } else {
-        Some((Color::from_rgba8(255, 255, 255, 90), 1.0))
+        Some((Color::from_rgba8(255, 255, 255, 96), 1.0))
     };
-    draw_rounded_rect(
+    draw_glass_surface(
         pixmap,
         bx,
         by,
         bw,
         bh,
-        12.0,
-        Color::from_rgba8(42, 46, 56, 210),
+        14.0,
+        add_row_fill,
         add_row_stroke,
+        if is_add_row_hov { 104 } else { 64 },
     );
-    if is_add_row_hover {
+    if is_add_row_drag {
         draw_rounded_rect(
             pixmap,
             bx,
             by,
             bw,
             bh,
-            12.0,
-            Color::from_rgba8(accent[0], accent[1], accent[2], 102),
+            14.0,
+            Color::from_rgba8(accent[0], accent[1], accent[2], 96),
             None,
         );
     }
-    draw_text_centered(
+    let add_row_lbl = "下に新しい段を追加";
+    let lbl_w = measure_text_width(add_row_lbl, 13.0, font_sys);
+    let total_inner_w = 18.0 + lbl_w;
+    let inner_x0 = bx + (bw - total_inner_w) * 0.5;
+    draw_vector_plus_icon(
         pixmap,
-        "+ 下に新しい段を追加",
-        bx + bw * 0.5,
-        by + (bh - 14.0) * 0.5 - 1.0,
+        inner_x0 + 5.5,
+        by + bh * 0.5,
+        5.0,
+        1.8,
+        Color::from_rgba8(248, 250, 255, 242),
+    );
+    draw_text(
+        pixmap,
+        add_row_lbl,
+        inner_x0 + 18.0,
+        by + (bh - 15.0) * 0.5 - 1.0,
         13.0,
-        [248, 248, 252, 238],
+        [248, 250, 255, 242],
         font_sys,
         swash,
     );
@@ -3366,17 +3850,33 @@ mod tests {
         assert!(c2.y > c0.y && (c2.x - c0.x).abs() < 0.5);
 
         assert_eq!(
-            grid.hit_test_click(c2.x + c2.w * 0.5, c2.y + c2.h * 0.5),
+            grid.hit_test_click(c2.x + c2.w * 0.5, c2.y + c2.h * 0.5, &[0, 1, 2], &[]),
             Some(AllWorkspacesHit::Cell(2))
+        );
+        let (cbx, cby, cbw, cbh) = grid.close_button;
+        assert_eq!(
+            grid.hit_test_click(cbx + cbw * 0.5, cby + cbh * 0.5, &[0, 1, 2], &[]),
+            Some(AllWorkspacesHit::CloseOverview)
+        );
+        let (c1x, c1y) = c1.close_center();
+        assert_eq!(
+            grid.hit_test_click(c1x, c1y, &[0, 1, 2], &[]),
+            Some(AllWorkspacesHit::CloseWorkspace(1))
+        );
+        let (rc_row, rcx, rcy, _) = grid.row_close_buttons[0];
+        assert_eq!(rc_row, 0);
+        assert_eq!(
+            grid.hit_test_click(rcx, rcy, &[0, 1, 2], &[0]),
+            Some(AllWorkspacesHit::CloseRow(0))
         );
         let (_, ax, ay, aw, ah) = grid.row_add_buttons[1];
         assert_eq!(
-            grid.hit_test_click(ax + aw * 0.5, ay + ah * 0.5),
+            grid.hit_test_click(ax + aw * 0.5, ay + ah * 0.5, &[0, 1, 2], &[]),
             Some(AllWorkspacesHit::AddInRow(1))
         );
         let (bx, by, bw, bh) = grid.add_row_button;
         assert_eq!(
-            grid.hit_test_click(bx + bw * 0.5, by + bh * 0.5),
+            grid.hit_test_click(bx + bw * 0.5, by + bh * 0.5, &[0, 1, 2], &[]),
             Some(AllWorkspacesHit::AddRow)
         );
 
@@ -3397,6 +3897,7 @@ mod tests {
                 &mut swash,
             )
             .expect("all workspaces surface");
+        let base_version = surf.version;
         let cx = (c2.x + c2.w * 0.5) as u32;
         let cy = (c2.y + c2.h * 0.5) as u32;
         let center_idx = ((cy * surf.width + cx) * 4) as usize;
@@ -3405,5 +3906,21 @@ mod tests {
             0,
             "AllWorkspaces card interior must punch transparent aperture for wallpaper & live GPU windows"
         );
+        // Hovering close button updates cache cleanly and paints red close badge.
+        assert!(ov.set_overview_hover(Some(OverviewHoverTarget::AllCloseWorkspace(1))));
+        let surf_hov = ov
+            .ensure_rasterized(
+                "DP-2",
+                RectI32::new(0, 0, 1920, 1080),
+                AppearanceMode::Dark,
+                &workspaces,
+                0,
+                &[],
+                "#0a84ff",
+                &mut font_sys,
+                &mut swash,
+            )
+            .expect("hovered all workspaces surface");
+        assert_ne!(surf_hov.version, base_version);
     }
 }

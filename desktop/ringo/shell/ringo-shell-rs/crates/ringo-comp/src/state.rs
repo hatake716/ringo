@@ -4610,10 +4610,18 @@ impl RingoState {
     pub const SUPER_DOUBLE_TAP_WINDOW_MS: u64 = 380;
 
     pub fn apply_workspace_remap(&mut self, remap: &crate::wm::WorkspaceRemap) {
+        let fallback = self.workspaces.active();
+        self.apply_workspace_remap_with_fallback(remap, fallback);
+    }
+
+    pub fn apply_workspace_remap_with_fallback(
+        &mut self,
+        remap: &crate::wm::WorkspaceRemap,
+        fallback: usize,
+    ) {
         if remap.is_identity() {
             return;
         }
-        let fallback = self.workspaces.active();
         for w in &self.windows {
             if let Ok(mut m) = w.meta.lock() {
                 m.workspace = remap.map_index(m.workspace, fallback);
@@ -4655,20 +4663,21 @@ impl RingoState {
     }
 
     pub fn set_overview_mode(&mut self, mode: ringo_ipc::OverviewMode) {
+        let prev_mode = self.overlays.overview_mode;
         self.tiling.popup = None;
         self.tiling.snap_layouts_modal = None;
         if mode != ringo_ipc::OverviewMode::Closed {
             crate::input::deactivate_active_pointer_constraint(self);
             self.overlays.app_grid_active = false;
         }
-        if self.overlays.set_overview_mode(mode) {
+        if self.overlays.set_overview_mode(mode) || mode == ringo_ipc::OverviewMode::Closed {
             self.cursor_status = CursorImageStatus::default_named();
         }
         if mode == ringo_ipc::OverviewMode::Closed {
             self.overlays.clear_cache_if_idle();
         }
         self.sync_tiling_overlays();
-        self.animations.set_overview_target(self.overlays.overview_active);
+        self.animations.set_overview_state(mode, prev_mode);
         self.snapshot_dirty = true;
         self.needs_redraw = true;
     }
@@ -4711,8 +4720,14 @@ impl RingoState {
         self.sync_windows_to_viewport();
         let to = self.workspaces.active();
         let to_row = self.workspaces.active_row();
-        self.animations
-            .start_workspace_switch_2d(from, from_row, to, to_row);
+        if self.overlays.overview_active
+            && self.overlays.effective_overview_mode() == ringo_ipc::OverviewMode::AllWorkspaces
+        {
+            self.animations.clear_workspace_transition();
+        } else {
+            self.animations
+                .start_workspace_switch_2d(from, from_row, to, to_row);
+        }
         self.update_focus_after_viewport_change();
         if self.overlays.overview_active {
             self.overlays.bump();
@@ -4928,6 +4943,73 @@ impl RingoState {
                 }
                 self.finish_workspace_switch(from, from_row, false);
             }
+            CompositorCommand::RemoveWorkspace(flat_idx) => {
+                let from = self.workspaces.active();
+                let from_row = self.workspaces.active_row();
+                let evacuated_ids: Vec<u64> = self
+                    .windows
+                    .iter()
+                    .filter(|w| w.workspace() == flat_idx)
+                    .map(|w| w.id)
+                    .collect();
+                let vis = self.visible_monitor_count();
+                if let Some((target_new_flat, remap)) =
+                    self.workspaces.remove_workspace(flat_idx, vis)
+                {
+                    self.apply_workspace_remap_with_fallback(&remap, target_new_flat);
+                    if self.tiling.settings.tiling_window_mode && !evacuated_ids.is_empty() {
+                        for w in &self.windows {
+                            if evacuated_ids.contains(&w.id) && self.is_auto_tile_candidate(w) {
+                                if let Ok(mut m) = w.meta.lock() {
+                                    m.tiled_rect = None;
+                                    m.is_tiled = false;
+                                    m.tiled = TiledState::None;
+                                }
+                                self.tiling.clear_window(w.id);
+                            }
+                        }
+                    }
+                    self.sync_windows_to_viewport();
+                    if self.tiling.settings.tiling_window_mode && !evacuated_ids.is_empty() {
+                        let mut mons: Vec<String> = self
+                            .windows
+                            .iter()
+                            .filter(|w| w.workspace() == target_new_flat)
+                            .filter_map(|w| w.meta.lock().ok().map(|m| m.monitor.clone()))
+                            .filter(|m| !m.is_empty())
+                            .collect();
+                        mons.sort();
+                        mons.dedup();
+                        if mons.is_empty() {
+                            if let Some(out) = self.output_for_workspace(target_new_flat) {
+                                mons.push(out.name());
+                            } else if let Some(out) = self.active_output() {
+                                mons.push(out.name());
+                            }
+                        }
+                        for mon in mons {
+                            self.retile_workspace_monitor(target_new_flat, &mon);
+                        }
+                    }
+                    let to = self.workspaces.active();
+                    let to_row = self.workspaces.active_row();
+                    if self.overlays.overview_active
+                        && self.overlays.effective_overview_mode()
+                            == ringo_ipc::OverviewMode::AllWorkspaces
+                    {
+                        self.animations.clear_workspace_transition();
+                    } else if let Some(mapped_from) = remap.map_opt(from) {
+                        self.animations
+                            .start_workspace_switch_2d(mapped_from, from_row, to, to_row);
+                    }
+                    self.update_focus_after_viewport_change();
+                    if self.overlays.overview_active {
+                        self.overlays.bump();
+                    }
+                    self.snapshot_dirty = true;
+                    self.needs_redraw = true;
+                }
+            }
             CompositorCommand::RemoveWorkspaceRow(row) => {
                 let from = self.workspaces.active();
                 let from_row = self.workspaces.active_row();
@@ -4937,7 +5019,12 @@ impl RingoState {
                     self.sync_windows_to_viewport();
                     let to = self.workspaces.active();
                     let to_row = self.workspaces.active_row();
-                    if let Some(mapped_from) = remap.map_opt(from) {
+                    if self.overlays.overview_active
+                        && self.overlays.effective_overview_mode()
+                            == ringo_ipc::OverviewMode::AllWorkspaces
+                    {
+                        self.animations.clear_workspace_transition();
+                    } else if let Some(mapped_from) = remap.map_opt(from) {
                         self.animations
                             .start_workspace_switch_2d(mapped_from, from_row, to, to_row);
                     }

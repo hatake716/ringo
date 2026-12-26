@@ -487,6 +487,104 @@ impl WorkspaceManager {
         (new_row, first_flat, remap)
     }
 
+    /// Returns `true` if `flat_index` is a non-fullscreen desktop space and at least
+    /// one other non-fullscreen desktop space remains across all rows.
+    pub fn can_remove_workspace(&self, flat_index: usize) -> bool {
+        let Some(sp) = self.get(flat_index) else {
+            return false;
+        };
+        if sp.is_fullscreen_space {
+            return false;
+        }
+        let non_fs_total = self
+            .rows
+            .iter()
+            .flat_map(|r| r.spaces.iter())
+            .filter(|s| !s.is_fullscreen_space)
+            .count();
+        non_fs_total > 1
+    }
+
+    /// Removes the virtual desktop at `flat_index` (evacuating windows to an adjacent
+    /// non-fullscreen desktop without closing them), removing the row itself if it
+    /// becomes empty. Returns `(evacuation_target_new_flat, WorkspaceRemap)`.
+    pub fn remove_workspace(
+        &mut self,
+        flat_index: usize,
+        visible_count: usize,
+    ) -> Option<(usize, WorkspaceRemap)> {
+        if !self.can_remove_workspace(flat_index) {
+            return None;
+        }
+        let (r, c) = self.coords_of(flat_index)?;
+        let old_uids = self.all_uids();
+        let prev_uid = self
+            .previous_active
+            .and_then(|(pr, pc)| self.get_rc(pr, pc))
+            .map(|s| s.uid);
+
+        let same_row_target = (0..c)
+            .rev()
+            .chain((c + 1)..self.rows[r].spaces.len())
+            .find(|&col| !self.rows[r].spaces[col].is_fullscreen_space)
+            .map(|col| self.rows[r].spaces[col].uid);
+
+        let target_uid = same_row_target.or_else(|| {
+            let preferred = if r > 0 { r - 1 } else { r + 1 };
+            std::iter::once(preferred)
+                .chain((0..self.rows.len()).filter(|&rr| rr != r && rr != preferred))
+                .find_map(|rr| {
+                    let row = self.rows.get(rr)?;
+                    row.spaces
+                        .get(row.active_col)
+                        .filter(|s| !s.is_fullscreen_space)
+                        .or_else(|| row.spaces.iter().find(|s| !s.is_fullscreen_space))
+                        .map(|s| s.uid)
+                })
+        })?;
+
+        self.rows[r].spaces.remove(c);
+        if self.rows[r].spaces.is_empty() {
+            self.rows.remove(r);
+            if self.active_row == r {
+                self.active_row = r.saturating_sub(1).min(self.rows.len().saturating_sub(1));
+            } else if self.active_row > r {
+                self.active_row -= 1;
+            }
+        } else {
+            let len = self.rows[r].spaces.len();
+            if self.rows[r].active_col == c {
+                self.rows[r].active_col = self.rows[r]
+                    .spaces
+                    .iter()
+                    .position(|s| s.uid == target_uid)
+                    .unwrap_or_else(|| c.min(len - 1));
+            } else if self.rows[r].active_col > c {
+                self.rows[r].active_col -= 1;
+            } else if self.rows[r].active_col >= len {
+                self.rows[r].active_col = len - 1;
+            }
+            let max_vp = len.saturating_sub(visible_count.max(1));
+            self.rows[r].active_col = self.rows[r].active_col.min(max_vp);
+        }
+
+        self.renumber_names();
+        let active_uid = self.get(self.active()).map(|s| s.uid);
+        self.previous_active = prev_uid.and_then(|u| {
+            if Some(u) == active_uid {
+                None
+            } else {
+                self.coords_by_uid(u)
+            }
+        });
+        let remap = self.build_remap(&old_uids);
+        let target_new_flat = self
+            .coords_by_uid(target_uid)
+            .and_then(|(tr, tc)| self.flat_index(tr, tc))
+            .unwrap_or_else(|| self.active());
+        Some((target_new_flat, remap))
+    }
+
     /// Removes `row` if `rows.len() > 1` and no window resides on `row`.
     pub fn remove_empty_row(
         &mut self,
@@ -1072,5 +1170,49 @@ mod tests {
         assert!(wm.is_in_active_viewport(1, 2));
         assert!(!wm.is_in_active_viewport(r2_start, 2));
         assert!(!wm.is_in_active_viewport(r2_start + 1, 2));
+    }
+
+    #[test]
+    fn remove_workspace_evacuates_safely_renumbers_and_protects_last_and_fullscreen() {
+        let mut wm = WorkspaceManager::new();
+        // Row 0: [Desktop 1-1, Desktop 1-2, Desktop 1-3], Row 1: [Desktop 2-1]
+        wm.create_desktop_space_in_row(0);
+        wm.create_desktop_space_in_row(0);
+        assert_eq!(wm.len(), 4);
+        assert!(wm.can_remove_workspace(1));
+        assert!(wm.switch_to(1));
+
+        // Remove middle active space (1 -> Desktop 1-2): evacuates to previous space (0 -> Desktop 1-1).
+        let (target, remap) = wm.remove_workspace(1, 1).expect("remove middle space");
+        assert_eq!(target, 0);
+        assert_eq!(remap.map_opt(0), Some(0));
+        assert_eq!(remap.map_opt(1), None);
+        assert_eq!(remap.map_opt(2), Some(1));
+        assert_eq!(remap.map_opt(3), Some(2));
+        assert_eq!(wm.active(), 0);
+        assert_eq!(wm.get(1).unwrap().name, "Desktop 1-2");
+        assert_eq!(wm.get(2).unwrap().name, "Desktop 2-1");
+
+        // Fullscreen space cannot be closed via remove_workspace.
+        let fs_idx = wm.create_fullscreen_space(99, "Viewer");
+        assert!(!wm.can_remove_workspace(fs_idx));
+        assert!(wm.remove_workspace(fs_idx, 1).is_none());
+        wm.remove_fullscreen_space(99);
+        assert!(wm.switch_to(0));
+
+        // Removing the sole space in Row 1 removes Row 1 and reverts Row 0 names to single-row `Desktop N`.
+        let r1_idx = wm.flat_index(1, 0).unwrap();
+        let (target_r1, _) = wm.remove_workspace(r1_idx, 1).expect("remove sole space in row 1");
+        assert_eq!(wm.row_count(), 1);
+        assert_eq!(target_r1, 0);
+        assert_eq!(wm.get(0).unwrap().name, "Desktop 1");
+        assert_eq!(wm.get(1).unwrap().name, "Desktop 2");
+
+        // Remove Desktop 2 -> only Desktop 1 remains; last desktop cannot be removed.
+        let (target_last, _) = wm.remove_workspace(1, 1).expect("remove Desktop 2");
+        assert_eq!(target_last, 0);
+        assert_eq!(wm.len(), 1);
+        assert!(!wm.can_remove_workspace(0));
+        assert!(wm.remove_workspace(0, 1).is_none());
     }
 }

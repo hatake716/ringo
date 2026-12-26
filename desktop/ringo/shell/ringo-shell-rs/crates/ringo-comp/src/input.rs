@@ -855,13 +855,16 @@ pub(crate) fn process_keyboard_key(
                         return FilterResult::Intercept(KeyAction::None);
                     }
                     if st.overlays.overview_active || st.overlays.app_grid_active || st.overlays.switcher_active {
+                        let prev_ov = st.overlays.overview_mode;
                         st.last_super_tap = None;
                         st.overlays.set_overview_mode(ringo_ipc::OverviewMode::Closed);
                         st.overlays.app_grid_active = false;
                         st.overlays.switcher_active = false;
                         st.overlays.bump();
                         st.overlays.clear_cache_if_idle();
-                        st.animations.set_overview_target(false);
+                        st.cursor_status = CursorImageStatus::default_named();
+                        st.animations
+                            .set_overview_state(ringo_ipc::OverviewMode::Closed, prev_ov);
                         st.animations.set_overlay_target(st.overlays.any_active());
                         st.snapshot_dirty = true;
                         st.needs_redraw = true;
@@ -885,10 +888,13 @@ pub(crate) fn process_keyboard_key(
                         keysyms::KEY_Up => return FilterResult::Intercept(KeyAction::StepWorkspaceRow(-1)),
                         keysyms::KEY_Down => return FilterResult::Intercept(KeyAction::StepWorkspaceRow(1)),
                         keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
+                            let prev_ov = st.overlays.overview_mode;
                             st.last_super_tap = None;
                             st.overlays.set_overview_mode(ringo_ipc::OverviewMode::Closed);
                             st.overlays.clear_cache_if_idle();
-                            st.animations.set_overview_target(false);
+                            st.cursor_status = CursorImageStatus::default_named();
+                            st.animations
+                                .set_overview_state(ringo_ipc::OverviewMode::Closed, prev_ov);
                             st.animations.set_overlay_target(st.overlays.any_active());
                             st.snapshot_dirty = true;
                             st.needs_redraw = true;
@@ -1991,6 +1997,29 @@ pub(crate) fn surface_under_pointer(
     }
 }
 
+fn closable_all_workspaces_targets(state: &RingoState) -> (Vec<usize>, Vec<usize>) {
+    let closable_ws: Vec<usize> = (0..state.workspaces.len())
+        .filter(|&idx| state.workspaces.can_remove_workspace(idx))
+        .collect();
+    let row_count = state.workspaces.row_count();
+    let closable_rows: Vec<usize> = if row_count > 1 {
+        (0..row_count)
+            .filter(|&r| {
+                state.workspaces.row_len(r) >= 2
+                    && !state.windows.iter().any(|win| {
+                        state
+                            .workspaces
+                            .coords_of(win.workspace())
+                            .is_some_and(|(wr, _)| wr == r)
+                    })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (closable_ws, closable_rows)
+}
+
 fn handle_overview_press(
     state: &mut RingoState,
     pos: smithay::utils::Point<f64, smithay::utils::Logical>,
@@ -2010,7 +2039,20 @@ fn handle_overview_press(
         let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
         let ws_snaps = state.workspaces.snapshots(&win_ws);
         let grid = crate::render::overlay::compute_all_workspaces_grid(w, h, &ws_snaps);
-        match grid.hit_test_click(rx, ry) {
+        let (closable_ws, closable_rows) = closable_all_workspaces_targets(state);
+        match grid.hit_test_click(rx, ry, &closable_ws, &closable_rows) {
+            Some(crate::render::overlay::AllWorkspacesHit::CloseOverview) => {
+                state.set_overview_mode(ringo_ipc::OverviewMode::Closed);
+                return true;
+            }
+            Some(crate::render::overlay::AllWorkspacesHit::CloseWorkspace(flat_idx)) => {
+                state.apply_ipc_command(CompositorCommand::RemoveWorkspace(flat_idx));
+                return true;
+            }
+            Some(crate::render::overlay::AllWorkspacesHit::CloseRow(row)) => {
+                state.apply_ipc_command(CompositorCommand::RemoveWorkspaceRow(row));
+                return true;
+            }
             Some(crate::render::overlay::AllWorkspacesHit::AddInRow(row)) => {
                 state.apply_ipc_command(CompositorCommand::CreateWorkspaceInRow(row));
                 return true;
@@ -2070,6 +2112,7 @@ fn handle_overview_press(
                         if is_fs_space {
                             state.set_overview_mode(ringo_ipc::OverviewMode::Closed);
                             state.focus_window(wid);
+                            state.animations.clear_workspace_transition();
                             return true;
                         }
                         let center_global_x = geo.loc.x as f64 + (px + pw * 0.5) as f64;
@@ -2092,6 +2135,7 @@ fn handle_overview_press(
                 if let Some(vp) = state.workspaces.viewport_for_workspace(flat_idx, vis) {
                     state.apply_ipc_command(CompositorCommand::SwitchWorkspace(vp));
                 }
+                state.animations.clear_workspace_transition();
                 state.set_overview_mode(ringo_ipc::OverviewMode::Closed);
                 return true;
             }
@@ -2102,13 +2146,25 @@ fn handle_overview_press(
         }
     }
 
-    // Top Spaces strip hit test for active row + trailing "+" button.
+    // Top Spaces strip hit test for active row + close "×" + trailing "+" button.
     let active_row = state.workspaces.active_row();
-    let strip = crate::render::overlay::compute_overview_spaces_strip(
-        w,
-        state.workspaces.row_len(active_row),
-    );
-    match strip.hit_test_click(rx, ry) {
+    let row_len = state.workspaces.row_len(active_row);
+    let strip = crate::render::overlay::compute_overview_spaces_strip(w, row_len);
+    let col_can_close: Vec<bool> = (0..row_len)
+        .map(|c| {
+            state
+                .workspaces
+                .flat_index(active_row, c)
+                .is_some_and(|flat_i| state.workspaces.can_remove_workspace(flat_i))
+        })
+        .collect();
+    match strip.hit_test_click_with_close(rx, ry, &col_can_close) {
+        Some(crate::render::overlay::OverviewStripHit::CloseSpace(col_i)) => {
+            if let Some(flat_i) = state.workspaces.flat_index(active_row, col_i) {
+                state.apply_ipc_command(CompositorCommand::RemoveWorkspace(flat_i));
+            }
+            return true;
+        }
         Some(crate::render::overlay::OverviewStripHit::Space(col_i)) => {
             if let Some(flat_i) = state.workspaces.flat_index(active_row, col_i) {
                 state.apply_ipc_command(CompositorCommand::SwitchWorkspace(flat_i));
@@ -2262,7 +2318,12 @@ fn compute_overview_drop_target(
                     output_name: out_name,
                 })
             }
-            None => None,
+            Some(
+                crate::render::overlay::AllWorkspacesHit::CloseOverview
+                | crate::render::overlay::AllWorkspacesHit::CloseWorkspace(_)
+                | crate::render::overlay::AllWorkspacesHit::CloseRow(_),
+            )
+            | None => None,
         };
     }
 
@@ -2292,7 +2353,7 @@ fn compute_overview_drop_target(
                 output_name: out_name,
             });
         }
-        None => {}
+        Some(crate::render::overlay::OverviewStripHit::CloseSpace(_)) | None => {}
     }
 
     let vstrip = crate::render::overlay::compute_overview_vertical_strip(
@@ -2479,8 +2540,107 @@ fn finish_overview_drag(
         state.snapshot_dirty = true;
         state.needs_redraw = true;
     } else if state.overlays.overview_active {
+        let was_all_ws =
+            state.overlays.effective_overview_mode() == ringo_ipc::OverviewMode::AllWorkspaces;
         state.set_overview_mode(ringo_ipc::OverviewMode::Closed);
         state.focus_window(drag.window_id);
+        if was_all_ws {
+            state.animations.clear_workspace_transition();
+        }
+    }
+}
+
+fn update_overview_hover(
+    state: &mut RingoState,
+    pos: smithay::utils::Point<f64, smithay::utils::Logical>,
+) {
+    use crate::render::overlay::{
+        AllWorkspacesHit, OverviewHoverTarget, OverviewStripHit, OverviewVerticalStripHit,
+    };
+    let Some(out) = state.active_output() else {
+        if state.overlays.set_overview_hover(None) {
+            state.cursor_status = CursorImageStatus::default_named();
+            state.needs_redraw = true;
+        }
+        return;
+    };
+    let geo = state.space.output_geometry(&out).unwrap_or_default();
+    let rx = (pos.x - geo.loc.x as f64) as f32;
+    let ry = (pos.y - geo.loc.y as f64) as f32;
+    let w = geo.size.w as f32;
+    let h = geo.size.h as f32;
+
+    let next_hover = if state.overlays.effective_overview_mode()
+        == ringo_ipc::OverviewMode::AllWorkspaces
+    {
+        let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let ws_snaps = state.workspaces.snapshots(&win_ws);
+        let grid = crate::render::overlay::compute_all_workspaces_grid(w, h, &ws_snaps);
+        let (closable_ws, closable_rows) = closable_all_workspaces_targets(state);
+        match grid.hit_test_click(rx, ry, &closable_ws, &closable_rows) {
+            Some(AllWorkspacesHit::CloseOverview) => Some(OverviewHoverTarget::AllCloseOverview),
+            Some(AllWorkspacesHit::CloseWorkspace(idx)) => {
+                Some(OverviewHoverTarget::AllCloseWorkspace(idx))
+            }
+            Some(AllWorkspacesHit::CloseRow(r)) => Some(OverviewHoverTarget::AllCloseRow(r)),
+            Some(AllWorkspacesHit::Cell(idx)) => Some(OverviewHoverTarget::AllCell(idx)),
+            Some(AllWorkspacesHit::AddInRow(r)) => Some(OverviewHoverTarget::AllAddInRow(r)),
+            Some(AllWorkspacesHit::AddRow) => Some(OverviewHoverTarget::AllAddRow),
+            None => None,
+        }
+    } else {
+        let active_row = state.workspaces.active_row();
+        let row_len = state.workspaces.row_len(active_row);
+        let strip = crate::render::overlay::compute_overview_spaces_strip(w, row_len);
+        let col_can_close: Vec<bool> = (0..row_len)
+            .map(|c| {
+                state
+                    .workspaces
+                    .flat_index(active_row, c)
+                    .is_some_and(|flat_i| state.workspaces.can_remove_workspace(flat_i))
+            })
+            .collect();
+        if let Some(hit) = strip.hit_test_click_with_close(rx, ry, &col_can_close) {
+            match hit {
+                OverviewStripHit::CloseSpace(c) => Some(OverviewHoverTarget::StripCloseSpace(c)),
+                OverviewStripHit::Space(c) => Some(OverviewHoverTarget::StripSpace(c)),
+                OverviewStripHit::AddSpace => Some(OverviewHoverTarget::StripAddSpace),
+            }
+        } else {
+            let row_count = state.workspaces.row_count();
+            let vstrip = crate::render::overlay::compute_overview_vertical_strip(h, row_count);
+            let row_can_close: Vec<bool> = (0..row_count)
+                .map(|r| {
+                    row_count > 1
+                        && !state.windows.iter().any(|win| {
+                            state
+                                .workspaces
+                                .coords_of(win.workspace())
+                                .is_some_and(|(wr, _)| wr == r)
+                        })
+                })
+                .collect();
+            match vstrip.hit_test_click(rx, ry, &row_can_close) {
+                Some(OverviewVerticalStripHit::CloseRow(r)) => {
+                    Some(OverviewHoverTarget::VStripCloseRow(r))
+                }
+                Some(OverviewVerticalStripHit::Row(r)) => Some(OverviewHoverTarget::VStripRow(r)),
+                Some(OverviewVerticalStripHit::AddRow) => Some(OverviewHoverTarget::VStripAddRow),
+                None => None,
+            }
+        }
+    };
+
+    let want_icon = if next_hover.is_some() {
+        CursorIcon::Pointer
+    } else {
+        CursorIcon::Default
+    };
+    let cursor_changed =
+        !matches!(&state.cursor_status, CursorImageStatus::Named(c) if *c == want_icon);
+    state.cursor_status = CursorImageStatus::Named(want_icon);
+    if state.overlays.set_overview_hover(next_hover) || cursor_changed {
+        state.needs_redraw = true;
     }
 }
 
@@ -2755,6 +2915,27 @@ fn update_pointer_focus_with_relative(
         if update_overview_drag_motion(state, pos, time) {
             return;
         }
+        if !pointer_over_chrome_layer(state, pos) {
+            update_overview_hover(state, pos);
+            if let Some(ptr) = state.seat.get_pointer() {
+                if ptr.current_focus().is_some() {
+                    ptr.motion(
+                        state,
+                        None,
+                        &MotionEvent {
+                            location: pos,
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time,
+                        },
+                    );
+                    ptr.frame(state);
+                }
+            }
+            return;
+        }
+        if state.overlays.set_overview_hover(None) {
+            state.needs_redraw = true;
+        }
     } else if state.overlays.overview_drag.is_some() {
         if state.overlays.clear_overview_drag() {
             state.cursor_status = CursorImageStatus::default_named();
@@ -2892,9 +3073,13 @@ pub(crate) fn sync_pointer_focus_if_target_changed(state: &mut RingoState) {
         deactivate_active_pointer_constraint(state);
     }
     let pos = state.pointer_location;
-    let next_target = match pointer_target_under(state, pos) {
-        Some(PointerTarget::Surface { surface, loc, .. }) => Some((surface, loc)),
-        _ => None,
+    let next_target = if state.overlays.overview_active && !pointer_over_chrome_layer(state, pos) {
+        None
+    } else {
+        match pointer_target_under(state, pos) {
+            Some(PointerTarget::Surface { surface, loc, .. }) => Some((surface, loc)),
+            _ => None,
+        }
     };
     let Some(ptr) = state.seat.get_pointer() else {
         return;
