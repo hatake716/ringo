@@ -15,6 +15,7 @@
   makeWrapper,
   bubblewrap,
   busybox-sandbox-shell,
+  cacert,
   coreutils,
   git,
   ...
@@ -107,7 +108,9 @@ rustPlatform.buildRustPackage {
           git
         ]
       } \
-      --set-default SNIX_BUILD_SANDBOX_SHELL "${busybox-sandbox-shell}/bin/busybox"
+      --set-default SNIX_BUILD_SANDBOX_SHELL "${busybox-sandbox-shell}/bin/busybox" \
+      --set-default SSL_CERT_FILE "${cacert}/etc/ssl/certs/ca-bundle.crt" \
+      --set-default NIX_SSL_CERT_FILE "${cacert}/etc/ssl/certs/ca-bundle.crt"
 
     for cmd in ${lib.concatStringsSep " " nixCompatAliases}; do
       ln -sfn rnix "$out/bin/$cmd"

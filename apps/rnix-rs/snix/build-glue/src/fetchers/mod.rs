@@ -206,6 +206,12 @@ impl<BE, DS, PS, NS> Fetcher<BE, DS, PS, NS> {
             http_client: reqwest::Client::builder()
                 .user_agent(crate::USER_AGENT)
                 .build()
+                .or_else(|_| {
+                    reqwest::Client::builder()
+                        .user_agent(crate::USER_AGENT)
+                        .tls_certs_only(std::iter::empty())
+                        .build()
+                })
                 .expect("Client::new()"),
             blob_engine,
             directory_service,
