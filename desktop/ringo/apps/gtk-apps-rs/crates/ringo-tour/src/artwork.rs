@@ -9,6 +9,7 @@ use gtk::prelude::*;
 pub enum HeroScene {
     Welcome,
     DesktopLayout,
+    InstallApps,
     FirstBootUpdate,
     AiMaintenance,
     ManualMaintenance,
@@ -249,12 +250,36 @@ fn draw_scene(cr: &cairo::Context, w: f64, h: f64, scene: HeroScene, dark: bool)
                 draw_text_centered(cr, cx, dock_y + 12.0, label, 9.5, true);
             }
         }
+        HeroScene::InstallApps => {
+            draw_backdrop(cr, w, h, dark, (0.04, 0.52, 1.0));
+            let pillars = [
+                ("Ringo ソフトウェア", "flatpak-apps.json 自動宣言", (0.08, 0.62, 1.00)),
+                ("AI エージェント", "local.nix / Flatpak を最適判断", (0.42, 0.46, 1.00)),
+                ("手動 Flake 編集", "check → build → switch", (0.20, 0.82, 0.52)),
+            ];
+            let margin = w * 0.06;
+            let gap = w * 0.05;
+            let cw = (w - margin * 2.0 - gap * 2.0) / 3.0;
+            let ch = h * 0.62;
+            let y = (h - ch) * 0.5;
+            for (i, (title, sub, (r, g, b))) in pillars.iter().enumerate() {
+                let x = margin + i as f64 * (cw + gap);
+                draw_glass_card(cr, x, y, cw, ch, 12.0, dark);
+                rounded_rect(cr, x + 12.0, y + 12.0, cw - 24.0, 6.0, 3.0);
+                cr.set_source_rgb(*r, *g, *b);
+                let _ = cr.fill();
+                cr.set_source_rgb(fg.0, fg.1, fg.2);
+                draw_text_centered(cr, x + cw * 0.5, y + ch * 0.44, title, 11.5, true);
+                cr.set_source_rgb(dim.0, dim.1, dim.2);
+                draw_text_centered(cr, x + cw * 0.5, y + ch * 0.68, sub, 9.5, false);
+            }
+        }
         HeroScene::FirstBootUpdate => {
             draw_backdrop(cr, w, h, dark, (0.16, 0.80, 0.45));
             let cards = [
-                ("Flatpak アプリ", 0.20, 0.72, 0.96),
-                ("nixpkgs / Flake", 0.34, 0.52, 0.98),
-                ("Ringo 独自パッケージ", 0.58, 0.42, 0.98),
+                ("検証済み stable", 0.20, 0.72, 0.96),
+                ("署名付きキャッシュ", 0.34, 0.52, 0.98),
+                ("Flatpak 同時更新", 0.58, 0.42, 0.98),
             ];
             let lx = w * 0.08;
             let cw = w * 0.30;
@@ -294,7 +319,7 @@ fn draw_scene(cr: &cairo::Context, w: f64, h: f64, scene: HeroScene, dark: bool)
             let _ = cr.stroke();
 
             cr.set_source_rgb(fg.0, fg.1, fg.2);
-            draw_text_centered(cr, target_x, target_y + radius + 16.0, "すべて一括アップデート", 11.0, true);
+            draw_text_centered(cr, target_x, target_y + radius + 16.0, "システムアップデート（推奨）", 11.0, true);
         }
         HeroScene::AiMaintenance => {
             draw_backdrop(cr, w, h, dark, (0.42, 0.44, 1.0));
@@ -348,11 +373,11 @@ fn draw_scene(cr: &cairo::Context, w: f64, h: f64, scene: HeroScene, dark: bool)
             let th = h * 0.72;
             draw_glass_card(cr, tx, ty, tw, th, 12.0, dark);
             let lines = [
-                "/etc/nixos/",
-                "  ├── modules/packages.nix   (Nix パッケージ)",
-                "  ├── modules/flatpak.nix    (Flatpak アプリ)",
-                "  ├── nix flake check        (構文・評価検証)",
-                "  └── nixos-rebuild switch / --rollback",
+                "/etc/nixos/ (薄いホスト構成)",
+                "  ├── flake.nix              (ringo/stable 参照)",
+                "  ├── local.nix              (Nix パッケージ・設定)",
+                "  ├── flatpak-apps.json      (Flatpak 宣言管理)",
+                "  └── nix flake check → nixos-rebuild switch / --rollback",
             ];
             cr.select_font_face("Fira Mono", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
             cr.set_font_size(10.5);

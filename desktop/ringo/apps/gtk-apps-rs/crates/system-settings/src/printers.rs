@@ -4,8 +4,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -20,6 +21,8 @@ use crate::helpers;
 const CUPS_PK_DEST: &str = "org.opensuse.CupsPkHelper.Mechanism";
 const CUPS_PK_PATH: &str = "/";
 const CUPS_PK_IFACE: &str = "org.opensuse.CupsPkHelper.Mechanism";
+const CUPS_DEFAULT_SOCKET: &str = "/run/cups/cups.sock";
+const CUPS_SOCKET_TIMEOUT: Duration = Duration::from_secs(3);
 
 const DRIVER_LIST_LIMIT: usize = 60;
 const D_BUS_DEVICES_TIMEOUT_MS: i32 = 20_000;
@@ -73,6 +76,7 @@ pub struct DiscoveredDevice {
 pub struct DriverModel {
     pub ppd_name: String,
     pub description: String,
+    pub search_key: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,7 +196,7 @@ where
         let _ = tx.send(work());
     });
     let mut callback = Some(on_done);
-    glib::timeout_add_local(Duration::from_millis(50), move || match rx.try_recv() {
+    glib::timeout_add_local(Duration::from_millis(16), move || match rx.try_recv() {
         Ok(result) => {
             if let Some(cb) = callback.take() {
                 cb(result);
@@ -516,16 +520,19 @@ pub fn parse_lpinfo_models(output: &str) -> Vec<DriverModel> {
         } else {
             desc.trim().to_string()
         };
+        let ppd_trimmed = ppd_name.trim().to_string();
+        let search_key = helpers::normalize_search(&format!("{description} {ppd_trimmed}"));
         models.push(DriverModel {
-            ppd_name: ppd_name.trim().to_string(),
+            ppd_name: ppd_trimmed,
             description,
+            search_key,
         });
     }
     models.sort_by(|a, b| {
         let a_ev = a.ppd_name == "everywhere";
         let b_ev = b.ppd_name == "everywhere";
         b_ev.cmp(&a_ev)
-            .then_with(|| a.description.to_lowercase().cmp(&b.description.to_lowercase()))
+            .then_with(|| a.search_key.cmp(&b.search_key))
             .then_with(|| a.ppd_name.cmp(&b.ppd_name))
     });
     models
@@ -905,10 +912,325 @@ fn call_cups_pk_status(method: &str, params: &glib::Variant) -> Result<(), Strin
     }
 }
 
+fn encode_ipp_attr(buf: &mut Vec<u8>, tag: u8, name: &str, val: &[u8]) {
+    buf.push(tag);
+    buf.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    buf.extend_from_slice(name.as_bytes());
+    buf.extend_from_slice(&(val.len() as u16).to_be_bytes());
+    buf.extend_from_slice(val);
+}
+
+pub fn encode_ipp_request(op_id: u16, requested_attrs: &[&str]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(128);
+    // IPP 2.0, operation-id, request-id = 1, operation-attributes-tag (0x01)
+    buf.extend_from_slice(&[0x02, 0x00]);
+    buf.extend_from_slice(&op_id.to_be_bytes());
+    buf.extend_from_slice(&1u32.to_be_bytes());
+    buf.push(0x01);
+
+    encode_ipp_attr(&mut buf, 0x47, "attributes-charset", b"utf-8");
+    encode_ipp_attr(&mut buf, 0x48, "attributes-natural-language", b"en");
+    if let Some((first, rest)) = requested_attrs.split_first() {
+        encode_ipp_attr(&mut buf, 0x44, "requested-attributes", first.as_bytes());
+        for attr in rest {
+            encode_ipp_attr(&mut buf, 0x44, "", attr.as_bytes());
+        }
+    }
+    buf.push(0x03); // end-of-attributes-tag
+    buf
+}
+
+pub fn decode_http_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let header_str = std::str::from_utf8(&raw[..hdr_end]).ok()?;
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines.next()?;
+    let status_code = status_line.split_whitespace().nth(1)?;
+    if status_code != "200" {
+        return None;
+    }
+
+    let mut chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+        }
+    }
+
+    let body = &raw[hdr_end + 4..];
+    if !chunked {
+        return Some(body.to_vec());
+    }
+
+    let mut decoded = Vec::new();
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let rel_end = body[pos..].windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&body[pos..pos + rel_end]).ok()?;
+        let hex_part = size_line.split(';').next()?.trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16).ok()?;
+        pos += rel_end + 2;
+        if chunk_len == 0 {
+            return Some(decoded);
+        }
+        if pos + chunk_len > body.len() {
+            return None;
+        }
+        decoded.extend_from_slice(&body[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if body.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    Some(decoded)
+}
+
+fn read_ipp_u16(buf: &[u8], pos: &mut usize) -> Option<u16> {
+    let end = pos.checked_add(2)?;
+    let slice = buf.get(*pos..end)?;
+    *pos = end;
+    Some(u16::from_be_bytes([slice[0], slice[1]]))
+}
+
+#[derive(Default)]
+struct IppPrinterAccum {
+    name: String,
+    state: String,
+    uri: String,
+}
+
+fn ipp_state_to_str(val: &[u8]) -> String {
+    if val.len() == 4 {
+        let code = i32::from_be_bytes([val[0], val[1], val[2], val[3]]);
+        match code {
+            3 => "idle".to_string(),
+            4 => "printing".to_string(),
+            5 => "stopped".to_string(),
+            _ => "unknown".to_string(),
+        }
+    } else {
+        "unknown".to_string()
+    }
+}
+
+pub fn parse_ipp_printers(ipp: &[u8], default_name: &str) -> Option<Vec<PrinterInfo>> {
+    if ipp.len() < 8 {
+        return None;
+    }
+    let status = u16::from_be_bytes([ipp[2], ipp[3]]);
+    if status == 0x0406 {
+        // client-error-not-found ("No destinations added.")
+        return Some(Vec::new());
+    }
+    if status >= 0x0400 {
+        return None;
+    }
+
+    let mut pos = 8usize;
+    let mut in_printer_group = false;
+    let mut current: Option<IppPrinterAccum> = None;
+    let mut last_name = String::new();
+    let mut result = Vec::new();
+
+    let flush_current = |cur: &mut Option<IppPrinterAccum>, out: &mut Vec<PrinterInfo>| {
+        if let Some(p) = cur.take() {
+            if !p.name.is_empty() {
+                let state = if p.state.is_empty() {
+                    "idle".to_string()
+                } else {
+                    p.state
+                };
+                let is_default = !default_name.is_empty() && p.name == default_name;
+                out.push(PrinterInfo {
+                    name: p.name,
+                    state,
+                    uri: p.uri,
+                    default: is_default,
+                });
+            }
+        }
+    };
+
+    while pos < ipp.len() {
+        let tag = ipp[pos];
+        pos += 1;
+        if tag == 0x03 {
+            flush_current(&mut current, &mut result);
+            break;
+        }
+        if tag < 0x10 {
+            flush_current(&mut current, &mut result);
+            in_printer_group = tag == 0x04;
+            if in_printer_group {
+                current = Some(IppPrinterAccum::default());
+            }
+            last_name.clear();
+            continue;
+        }
+
+        let name_len = read_ipp_u16(ipp, &mut pos)? as usize;
+        let name_end = pos.checked_add(name_len)?;
+        let name_bytes = ipp.get(pos..name_end)?;
+        pos = name_end;
+
+        let val_len = read_ipp_u16(ipp, &mut pos)? as usize;
+        let val_end = pos.checked_add(val_len)?;
+        let val_bytes = ipp.get(pos..val_end)?;
+        pos = val_end;
+
+        if name_len > 0 {
+            last_name = String::from_utf8_lossy(name_bytes).into_owned();
+        }
+        if !in_printer_group {
+            continue;
+        }
+        if let Some(ref mut acc) = current {
+            match last_name.as_str() {
+                "printer-name" if acc.name.is_empty() => {
+                    acc.name = String::from_utf8_lossy(val_bytes).into_owned();
+                }
+                "device-uri" if acc.uri.is_empty() => {
+                    acc.uri = String::from_utf8_lossy(val_bytes).into_owned();
+                }
+                "printer-state" if (tag == 0x21 || tag == 0x23) && acc.state.is_empty() => {
+                    acc.state = ipp_state_to_str(val_bytes);
+                }
+                _ => {}
+            }
+        }
+    }
+    flush_current(&mut current, &mut result);
+    Some(result)
+}
+
+pub fn parse_ipp_default_printer(ipp: &[u8]) -> Option<Option<String>> {
+    if ipp.len() < 8 {
+        return None;
+    }
+    let status = u16::from_be_bytes([ipp[2], ipp[3]]);
+    if status == 0x0406 {
+        return Some(None);
+    }
+    if status >= 0x0400 {
+        return None;
+    }
+
+    let mut pos = 8usize;
+    let mut in_printer_group = false;
+    let mut last_name = String::new();
+
+    while pos < ipp.len() {
+        let tag = ipp[pos];
+        pos += 1;
+        if tag == 0x03 {
+            break;
+        }
+        if tag < 0x10 {
+            in_printer_group = tag == 0x04;
+            last_name.clear();
+            continue;
+        }
+
+        let name_len = read_ipp_u16(ipp, &mut pos)? as usize;
+        let name_end = pos.checked_add(name_len)?;
+        let name_bytes = ipp.get(pos..name_end)?;
+        pos = name_end;
+
+        let val_len = read_ipp_u16(ipp, &mut pos)? as usize;
+        let val_end = pos.checked_add(val_len)?;
+        let val_bytes = ipp.get(pos..val_end)?;
+        pos = val_end;
+
+        if name_len > 0 {
+            last_name = String::from_utf8_lossy(name_bytes).into_owned();
+        }
+        if in_printer_group && last_name == "printer-name" {
+            let name = String::from_utf8_lossy(val_bytes).into_owned();
+            if !name.is_empty() {
+                return Some(Some(name));
+            }
+        }
+    }
+    Some(None)
+}
+
+fn ipp_request_unix_socket(socket_path: &Path, payload: &[u8]) -> Option<Vec<u8>> {
+    let mut stream = UnixStream::connect(socket_path).ok()?;
+    let _ = stream.set_read_timeout(Some(CUPS_SOCKET_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CUPS_SOCKET_TIMEOUT));
+
+    let header = format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/ipp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(header.as_bytes()).ok()?;
+    stream.write_all(payload).ok()?;
+    stream.flush().ok()?;
+
+    let mut resp = Vec::with_capacity(4096);
+    stream.read_to_end(&mut resp).ok()?;
+    decode_http_body(&resp)
+}
+
+fn list_printers_via_ipp() -> Option<Vec<PrinterInfo>> {
+    let socket_path = match std::env::var("CUPS_SERVER") {
+        Ok(srv) if !srv.trim().is_empty() => {
+            let trimmed = srv.trim();
+            if !trimmed.starts_with('/') {
+                return None;
+            }
+            Path::new(trimmed).to_path_buf()
+        }
+        _ => Path::new(CUPS_DEFAULT_SOCKET).to_path_buf(),
+    };
+    if !socket_path.exists() {
+        return None;
+    }
+
+    let printers_req = encode_ipp_request(
+        0x4002, // CUPS-Get-Printers
+        &["printer-name", "printer-state", "device-uri"],
+    );
+    let printers_resp = ipp_request_unix_socket(&socket_path, &printers_req)?;
+    let initial = parse_ipp_printers(&printers_resp, "")?;
+    if initial.is_empty() {
+        return Some(initial);
+    }
+
+    let default_req = encode_ipp_request(0x4001, &["printer-name"]); // CUPS-Get-Default
+    let default_name = ipp_request_unix_socket(&socket_path, &default_req)
+        .and_then(|resp| parse_ipp_default_printer(&resp))
+        .flatten()
+        .unwrap_or_default();
+
+    if default_name.is_empty() {
+        return Some(initial);
+    }
+    Some(
+        initial
+            .into_iter()
+            .map(|mut p| {
+                p.default = p.name == default_name;
+                p
+            })
+            .collect(),
+    )
+}
+
 fn list_printers() -> Vec<PrinterInfo> {
+    if let Some(items) = list_printers_via_ipp() {
+        return items;
+    }
     let Some(lpstat_p) = run_cups("lpstat", &["-p"]) else {
         return Vec::new();
     };
+    if !lpstat_p.lines().any(|l| l.trim_start().starts_with("printer ")) {
+        return Vec::new();
+    }
     let lpstat_v = run_cups("lpstat", &["-v"]).unwrap_or_default();
     let lpstat_d = run_cups("lpstat", &["-d"]).unwrap_or_default();
     parse_printers(&lpstat_p, &lpstat_v, &lpstat_d)
@@ -1250,6 +1572,7 @@ struct PrintersState {
     content_holder: RefCell<Option<gtk::Widget>>,
     view: RefCell<PrinterView>,
     driver_cache: Rc<RefCell<Option<Vec<DriverModel>>>>,
+    list_load_gen: Cell<u64>,
 }
 
 impl PrintersState {
@@ -1356,42 +1679,76 @@ impl PrintersState {
         let page = adw::PreferencesPage::new();
         page.set_vexpand(true);
 
-        if !command_exists("lpstat") {
+        let has_backend = Path::new(CUPS_DEFAULT_SOCKET).exists() || command_exists("lpstat");
+        if !has_backend {
             page.add(&helpers::status_group(
                 "プリンターの情報を読めない",
-                Some("lpstat が見つからない"),
+                Some("CUPS ソケットおよび lpstat が見つからない"),
             ));
         } else {
-            let items = list_printers();
             let group = adw::PreferencesGroup::builder()
                 .title("プリンター")
-                .description(if items.is_empty() {
-                    "登録済み 0 台".to_string()
-                } else {
-                    format!("{} 台", items.len())
-                })
+                .description("読み込み中…")
                 .build();
 
             let refresh_btn = gtk::Button::from_icon_name("view-refresh-symbolic");
             refresh_btn.add_css_class("flat");
             refresh_btn.set_valign(gtk::Align::Center);
             refresh_btn.set_tooltip_text(Some("プリンター一覧を更新"));
+            refresh_btn.set_sensitive(false);
             let st_ref = Rc::clone(self);
             refresh_btn.connect_clicked(move |_| st_ref.show_list());
             group.set_header_suffix(Some(&refresh_btn));
 
-            if items.is_empty() {
-                let empty_row = adw::ActionRow::builder()
-                    .title("プリンターがまだない")
-                    .subtitle("下の「プリンターを追加・設定」から機種を検出して登録できます")
-                    .build();
-                group.add(&empty_row);
-            } else {
-                for item in items {
-                    group.add(&self.build_printer_row(item));
-                }
-            }
+            let loading_row = adw::ActionRow::builder()
+                .title("プリンター一覧を確認中…")
+                .build();
+            let spinner = gtk::Spinner::new();
+            spinner.set_spinning(true);
+            spinner.set_valign(gtk::Align::Center);
+            loading_row.add_suffix(&spinner);
+            group.add(&loading_row);
             page.add(&group);
+
+            let gen = self.list_load_gen.get().wrapping_add(1);
+            self.list_load_gen.set(gen);
+
+            let st_done = Rc::clone(self);
+            let group_weak = group.downgrade();
+            let loading_weak = loading_row.downgrade();
+            let refresh_weak = refresh_btn.downgrade();
+            run_async(list_printers, move |items| {
+                if st_done.list_load_gen.get() != gen
+                    || !matches!(*st_done.view.borrow(), PrinterView::List)
+                {
+                    return;
+                }
+                let (Some(grp), Some(load_row), Some(ref_btn)) = (
+                    group_weak.upgrade(),
+                    loading_weak.upgrade(),
+                    refresh_weak.upgrade(),
+                ) else {
+                    return;
+                };
+                grp.remove(&load_row);
+                ref_btn.set_sensitive(true);
+                grp.set_description(Some(&if items.is_empty() {
+                    "登録済み 0 台".to_string()
+                } else {
+                    format!("{} 台", items.len())
+                }));
+                if items.is_empty() {
+                    let empty_row = adw::ActionRow::builder()
+                        .title("プリンターがまだない")
+                        .subtitle("下の「プリンターを追加・設定」から機種を検出して登録できます")
+                        .build();
+                    grp.add(&empty_row);
+                } else {
+                    for item in items {
+                        grp.add(&st_done.build_printer_row(item));
+                    }
+                }
+            });
         }
 
         let manage_group = adw::PreferencesGroup::new();
@@ -1682,11 +2039,7 @@ impl PrintersState {
                         if terms.is_empty() {
                             return true;
                         }
-                        let hay = helpers::normalize_search(&format!(
-                            "{} {}",
-                            m.description, m.ppd_name
-                        ));
-                        terms.iter().all(|t| hay.contains(t))
+                        terms.iter().all(|t| m.search_key.contains(t))
                     })
                     .collect();
 
@@ -2592,6 +2945,7 @@ pub fn build_printers_page() -> gtk::Box {
         content_holder: RefCell::new(None),
         view: RefCell::new(PrinterView::List),
         driver_cache: Rc::new(RefCell::new(None)),
+        list_load_gen: Cell::new(0),
     });
     state.show_list();
     root

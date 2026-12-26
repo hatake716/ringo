@@ -1892,4 +1892,108 @@ InputSlot/Media Source: *Auto Tray1
             "このアカウントの接続情報をこの PC から削除します。サービス側のデータ自体は消えません。"
         );
     }
+
+    #[test]
+    fn privacy_panel_excludes_diagnostics_group() {
+        let panel = schema::find_panel("privacy").expect("privacy panel must exist");
+        match panel.content {
+            PanelContent::Groups(groups) => {
+                let titles: Vec<&str> = groups.iter().map(|g| g.title).collect();
+                assert_eq!(titles, vec!["デバイス", "履歴"]);
+                assert!(!titles.contains(&"診断"));
+                for group in groups {
+                    for row in group.rows {
+                        let key = match row {
+                            RowDef::Bool { key, .. }
+                            | RowDef::Enum { key, .. }
+                            | RowDef::Range { key, .. }
+                            | RowDef::Int { key, .. } => *key,
+                        };
+                        assert_ne!(key, "report-technical-problems");
+                    }
+                }
+            }
+            PanelContent::Custom(_) => panic!("privacy panel must use Groups"),
+        }
+    }
+
+    fn build_ipp_printer_group(name: &str, state: i32, uri: &str) -> Vec<u8> {
+        let mut g = vec![0x04u8];
+        let push_str = |buf: &mut Vec<u8>, tag: u8, k: &str, v: &str| {
+            buf.push(tag);
+            buf.extend_from_slice(&(k.len() as u16).to_be_bytes());
+            buf.extend_from_slice(k.as_bytes());
+            buf.extend_from_slice(&(v.len() as u16).to_be_bytes());
+            buf.extend_from_slice(v.as_bytes());
+        };
+        push_str(&mut g, 0x42, "printer-name", name);
+        g.push(0x23);
+        g.extend_from_slice(&(13u16).to_be_bytes());
+        g.extend_from_slice(b"printer-state");
+        g.extend_from_slice(&4u16.to_be_bytes());
+        g.extend_from_slice(&state.to_be_bytes());
+        push_str(&mut g, 0x45, "device-uri", uri);
+        g
+    }
+
+    #[test]
+    fn printers_ipp_parser_handles_empty_and_multiple_printers() {
+        // 0x0406 client-error-not-found -> empty list / None default
+        let empty_ipp = [0x02, 0x00, 0x04, 0x06, 0x00, 0x00, 0x00, 0x01, 0x03];
+        assert_eq!(printers::parse_ipp_printers(&empty_ipp, ""), Some(Vec::new()));
+        assert_eq!(printers::parse_ipp_default_printer(&empty_ipp), Some(None));
+
+        // Multiple printer-attributes-tag groups + default matching
+        let mut resp = vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01];
+        resp.extend_from_slice(&build_ipp_printer_group(
+            "Brother_HL",
+            3,
+            "ipp://printer.local/ipp/print",
+        ));
+        resp.extend_from_slice(&build_ipp_printer_group("Epson_EP", 4, "usb://EPSON/EP-880AW"));
+        resp.extend_from_slice(&build_ipp_printer_group("Paused_Printer", 5, "lpd://10.0.0.2/q"));
+        resp.push(0x03);
+
+        let parsed = printers::parse_ipp_printers(&resp, "Epson_EP").unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].name, "Brother_HL");
+        assert_eq!(parsed[0].state, "idle");
+        assert_eq!(parsed[0].uri, "ipp://printer.local/ipp/print");
+        assert!(!parsed[0].default);
+
+        assert_eq!(parsed[1].name, "Epson_EP");
+        assert_eq!(parsed[1].state, "printing");
+        assert!(parsed[1].default);
+
+        assert_eq!(parsed[2].name, "Paused_Printer");
+        assert_eq!(parsed[2].state, "stopped");
+        assert!(!parsed[2].default);
+
+        let mut def_resp = vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x04];
+        def_resp.push(0x42);
+        def_resp.extend_from_slice(&(12u16).to_be_bytes());
+        def_resp.extend_from_slice(b"printer-name");
+        def_resp.extend_from_slice(&(8u16).to_be_bytes());
+        def_resp.extend_from_slice(b"Epson_EP");
+        def_resp.push(0x03);
+        assert_eq!(
+            printers::parse_ipp_default_printer(&def_resp),
+            Some(Some("Epson_EP".to_string()))
+        );
+    }
+
+    #[test]
+    fn printers_decode_http_body_handles_plain_and_chunked() {
+        let plain = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nABCD";
+        assert_eq!(printers::decode_http_body(plain).as_deref(), Some(b"ABCD".as_slice()));
+
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nAB\r\n3\r\nCDE\r\n0\r\n\r\n";
+        assert_eq!(
+            printers::decode_http_body(chunked).as_deref(),
+            Some(b"ABCDE".as_slice())
+        );
+
+        let err = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(printers::decode_http_body(err), None);
+    }
 }

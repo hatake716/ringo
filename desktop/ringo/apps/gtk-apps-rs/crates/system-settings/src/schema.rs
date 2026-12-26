@@ -487,16 +487,6 @@ pub const PANELS: &[PanelDef] = &[
                     },
                 ],
             },
-            GroupDef {
-                title: "診断",
-                description: None,
-                rows: &[RowDef::Bool {
-                    schema: "org.gnome.desktop.privacy",
-                    key: "report-technical-problems",
-                    title: "問題を自動で報告する",
-                    subtitle: Some("Ringo 環境では自動クラッシュ送信サービスは動作していない"),
-                }],
-            },
         ]),
     },
     PanelDef {

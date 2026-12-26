@@ -37,6 +37,7 @@ pkgs.stdenvNoCC.mkDerivation {
 
   buildInputs = [
     pkgs.adwaita-icon-theme
+    pkgs.gdk-pixbuf
     pkgs.glib
     pkgs.gtk4
     pkgs.hicolor-icon-theme
@@ -49,7 +50,8 @@ pkgs.stdenvNoCC.mkDerivation {
 
   installPhase = ''
     runHook preInstall
-    mkdir -p "$out/bin"
+    mkdir -p "$out/bin" "$out/share/ringo-tour"
+    cp -r ${../desktop/ringo/apps/ringo-tour/screenshots} "$out/share/ringo-tour/screenshots"
     ${localPackages.ringo-tools-rs}/bin/ringo-tuigreet-theme-sync \
       --render-default-plymouth-logo "$out/share/icons/hicolor/512x512/apps/${appId}.png"
     install -Dm644 ${desktop}/share/applications/${appId}.desktop \
@@ -63,6 +65,7 @@ pkgs.stdenvNoCC.mkDerivation {
       --set-default DISABLE_LSFGVK 1 \
       --set-default DISABLE_LSFGVK_DUAL_GPU 1 \
       --set RINGO_DESKTOP_SCHEMA_DIR ${glassSchemaDir} \
+      --set RINGO_TOUR_ASSETS_DIR "$out/share/ringo-tour/screenshots" \
       "''${gappsWrapperArgs[@]}"
   '';
 

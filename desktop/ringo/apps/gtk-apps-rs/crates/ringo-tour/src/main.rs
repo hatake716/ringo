@@ -8,6 +8,7 @@ mod artwork;
 mod content;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -16,13 +17,15 @@ use std::rc::Rc;
 use adw::prelude::*;
 use common_glass as glass;
 
-use crate::artwork::build_hero_canvas;
+use crate::artwork::{HeroScene, build_hero_canvas};
 use crate::content::{
-    AI_PROMPT_EXAMPLES, DESKTOP_USAGE_CARDS, FIRST_BOOT_STEPS, FeatureCard,
-    MANUAL_MAINTENANCE_CARDS, ManualCard, PromptExample, RINGO_FEATURES, SLIDES,
+    AI_PROMPT_EXAMPLES, DESKTOP_SHORTCUTS, DESKTOP_USAGE_CARDS, FIRST_BOOT_STEPS, FeatureCard,
+    INSTALL_APP_PROMPT, MANUAL_INSTALL_CARD, MANUAL_MAINTENANCE_CARDS, ManualCard, PromptExample,
+    RINGO_FEATURES, SLIDES, ScreenshotSpec, SlideHeader,
 };
 
 const APP_ID: &str = "org.ringo.Tour";
+const ASSETS_DIR_ENV: &str = "RINGO_TOUR_ASSETS_DIR";
 const STYLE_CSS: &str = include_str!("style.css");
 const GLASS_SELECTORS: &[&str] = &["window.ringo-tour-window"];
 const GLASS_LIGHT_RGB: (u8, u8, u8) = (246, 246, 248);
@@ -30,6 +33,7 @@ const GLASS_DARK_RGB: (u8, u8, u8) = (26, 29, 38);
 
 const SETTINGS_BIN: &str = "/run/current-system/sw/bin/nixos-system-settings";
 const SOFTWARE_BIN: &str = "/run/current-system/sw/bin/ringo-software";
+const MANAGER_BIN: &str = "/run/current-system/sw/bin/system-manager";
 const TERMINAL_BIN: &str = "/run/current-system/sw/bin/ringo-terminal";
 const CLAUDE_BIN: &str = "/run/current-system/sw/bin/claude-desktop";
 const CODEX_BIN: &str = "/run/current-system/sw/bin/chatgpt";
@@ -39,6 +43,7 @@ const ANTIGRAVITY_BIN: &str = "/run/current-system/sw/bin/antigravity";
 struct LaunchOptions {
     first_boot: bool,
     smoke_test: bool,
+    initial_slide: usize,
 }
 
 fn state_marker_path() -> PathBuf {
@@ -65,6 +70,27 @@ fn mark_tour_completed() {
 fn clear_tour_completed() {
     let p = state_marker_path();
     let _ = fs::remove_file(p);
+}
+
+fn resolve_assets_dir() -> Option<PathBuf> {
+    if let Some(env_dir) = std::env::var_os(ASSETS_DIR_ENV).filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(env_dir);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let candidates = [
+        "/run/current-system/sw/share/ringo-tour/screenshots",
+        "desktop/ringo/apps/ringo-tour/screenshots",
+        "../ringo-tour/screenshots",
+    ];
+    for c in candidates {
+        let p = PathBuf::from(c);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    None
 }
 
 fn resolve_bin(preferred: &str, fallback: &str) -> String {
@@ -174,6 +200,38 @@ fn make_two_col_grid(cards: &[FeatureCard]) -> gtk::Grid {
     grid
 }
 
+fn make_shortcut_quickref_card() -> gtk::Box {
+    let card = app_common::make_box(true, 8, "tour-card");
+    card.append(&app_common::make_label(
+        "主要キーボードショートカット早見表（Super + K で全項目を検索できます）",
+        "tour-card-title",
+        true,
+        false,
+        false,
+    ));
+
+    let grid = gtk::Grid::new();
+    grid.set_column_homogeneous(true);
+    grid.set_column_spacing(10);
+    grid.set_row_spacing(6);
+    for (idx, item) in DESKTOP_SHORTCUTS.iter().enumerate() {
+        let cell = app_common::make_box(false, 8, "tour-shortcut-cell");
+        let kbd = gtk::Label::new(Some(item.keys));
+        kbd.add_css_class("tour-kbd");
+        kbd.set_valign(gtk::Align::Center);
+        cell.append(&kbd);
+
+        let act = app_common::make_label(item.action, "tour-card-body", true, false, false);
+        act.set_hexpand(true);
+        act.set_valign(gtk::Align::Center);
+        cell.append(&act);
+
+        grid.attach(&cell, (idx % 2) as i32, (idx / 2) as i32, 1, 1);
+    }
+    card.append(&grid);
+    card
+}
+
 fn make_code_block(text: &str) -> gtk::Box {
     let frame = app_common::make_box(true, 0, "tour-code-frame");
     let tv = gtk::TextView::new();
@@ -272,11 +330,216 @@ fn make_manual_card(mc: &ManualCard) -> gtk::Box {
     card
 }
 
-fn make_slide_shell(index: usize) -> (gtk::ScrolledWindow, gtk::Box) {
+fn open_screenshot_lightbox(
+    parent: &adw::ApplicationWindow,
+    title: &str,
+    caption: &str,
+    texture: &gtk::gdk::Texture,
+) {
+    let dlg = adw::Dialog::builder()
+        .title(title)
+        .content_width(980)
+        .content_height(640)
+        .build();
+
+    let tv = adw::ToolbarView::new();
+    let hb = adw::HeaderBar::new();
+    tv.add_top_bar(&hb);
+
+    let body = app_common::make_box(true, 10, "");
+    body.set_margin_start(16);
+    body.set_margin_end(16);
+    body.set_margin_top(8);
+    body.set_margin_bottom(16);
+
+    let frame = app_common::make_box(true, 0, "tour-screenshot-frame");
+    frame.set_vexpand(true);
+    frame.set_hexpand(true);
+
+    let pic = gtk::Picture::for_paintable(texture);
+    pic.set_content_fit(gtk::ContentFit::Contain);
+    pic.set_can_shrink(true);
+    pic.set_hexpand(true);
+    pic.set_vexpand(true);
+    frame.append(&pic);
+    body.append(&frame);
+
+    let cap_lbl = app_common::make_label(caption, "tour-screenshot-caption", true, false, false);
+    cap_lbl.set_halign(gtk::Align::Center);
+    body.append(&cap_lbl);
+
+    tv.set_content(Some(&body));
+    dlg.set_child(Some(&tv));
+    dlg.present(Some(parent));
+}
+
+struct LoadedScreenshot {
+    spec: &'static ScreenshotSpec,
+    texture: gtk::gdk::Texture,
+}
+
+fn load_slide_screenshots(
+    specs: &'static [ScreenshotSpec],
+    assets_dir: Option<&Path>,
+) -> Vec<LoadedScreenshot> {
+    let Some(dir) = assets_dir else {
+        return Vec::new();
+    };
+    let mut loaded = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let path = dir.join(spec.filename);
+        let file = gtk::gio::File::for_path(&path);
+        match gtk::gdk::Texture::from_file(&file) {
+            Ok(texture) => loaded.push(LoadedScreenshot { spec, texture }),
+            Err(_) => return Vec::new(),
+        }
+    }
+    loaded
+}
+
+fn build_screenshot_gallery(
+    win: &adw::ApplicationWindow,
+    meta: &SlideHeader,
+    assets_dir: Option<&Path>,
+) -> gtk::Widget {
+    if meta.screenshots.is_empty() {
+        return build_hero_canvas(meta.scene).upcast();
+    }
+    let items = load_slide_screenshots(meta.screenshots, assets_dir);
+    if items.is_empty() {
+        return build_hero_canvas(meta.scene).upcast();
+    }
+
+    let items_rc = Rc::new(items);
+    let selected_idx = Rc::new(Cell::new(0usize));
+
+    let card = app_common::make_box(true, 8, "tour-screenshot-card");
+
+    // Top row: screenshot title (or gallery tabs when >1) + Expand button
+    let top_row = app_common::make_box(false, 8, "");
+    let title_lbl = app_common::make_label(
+        items_rc[0].spec.title,
+        "tour-card-title",
+        true,
+        false,
+        false,
+    );
+    title_lbl.set_hexpand(true);
+    title_lbl.set_valign(gtk::Align::Center);
+
+    let mut tab_buttons: Vec<gtk::Button> = Vec::new();
+    if items_rc.len() > 1 {
+        let tabs_box = app_common::make_box(false, 6, "");
+        tabs_box.set_hexpand(true);
+        tabs_box.set_valign(gtk::Align::Center);
+        for (i, item) in items_rc.iter().enumerate() {
+            let b = gtk::Button::with_label(item.spec.tab_label);
+            b.add_css_class("tour-gallery-tab");
+            if i == 0 {
+                b.add_css_class("is-active");
+            }
+            tabs_box.append(&b);
+            tab_buttons.push(b);
+        }
+        top_row.append(&tabs_box);
+    } else {
+        top_row.append(&title_lbl);
+    }
+
+    let zoom_btn = gtk::Button::new();
+    let zoom_inner = app_common::make_box(false, 4, "");
+    let zoom_icon = gtk::Image::from_icon_name("view-fullscreen-symbolic");
+    zoom_icon.set_pixel_size(14);
+    zoom_inner.append(&zoom_icon);
+    zoom_inner.append(&gtk::Label::new(Some("拡大表示")));
+    zoom_btn.set_child(Some(&zoom_inner));
+    zoom_btn.set_valign(gtk::Align::Center);
+    zoom_btn.set_tooltip_text(Some("スクリーンショットを大きいサイズで表示"));
+    top_row.append(&zoom_btn);
+    card.append(&top_row);
+
+    if items_rc.len() > 1 {
+        card.append(&title_lbl);
+    }
+
+    // Main screenshot preview
+    let frame = app_common::make_box(true, 0, "tour-screenshot-frame");
+    frame.set_halign(gtk::Align::Center);
+    let picture = gtk::Picture::for_paintable(&items_rc[0].texture);
+    picture.set_content_fit(gtk::ContentFit::Contain);
+    picture.set_can_shrink(true);
+    picture.set_hexpand(false);
+    picture.set_size_request(560, 315);
+    frame.append(&picture);
+    card.append(&frame);
+
+    let caption_lbl = app_common::make_label(
+        items_rc[0].spec.caption,
+        "tour-screenshot-caption",
+        true,
+        false,
+        false,
+    );
+    card.append(&caption_lbl);
+
+    let tab_buttons_rc = Rc::new(tab_buttons);
+    for (i, btn) in tab_buttons_rc.iter().enumerate() {
+        let items_c = Rc::clone(&items_rc);
+        let tabs_c = Rc::clone(&tab_buttons_rc);
+        let sel_c = Rc::clone(&selected_idx);
+        let pic_c = picture.clone();
+        let ttl_c = title_lbl.clone();
+        let cap_c = caption_lbl.clone();
+        btn.connect_clicked(move |_| {
+            sel_c.set(i);
+            for (j, tb) in tabs_c.iter().enumerate() {
+                if j == i {
+                    tb.add_css_class("is-active");
+                } else {
+                    tb.remove_css_class("is-active");
+                }
+            }
+            let item = &items_c[i];
+            pic_c.set_paintable(Some(&item.texture));
+            ttl_c.set_label(item.spec.title);
+            cap_c.set_label(item.spec.caption);
+        });
+    }
+
+    // Lightbox trigger from button and image click
+    {
+        let items_c = Rc::clone(&items_rc);
+        let sel_c = Rc::clone(&selected_idx);
+        let w = win.clone();
+        zoom_btn.connect_clicked(move |_| {
+            let item = &items_c[sel_c.get()];
+            open_screenshot_lightbox(&w, item.spec.title, item.spec.caption, &item.texture);
+        });
+    }
+    {
+        let click = gtk::GestureClick::new();
+        let items_c = Rc::clone(&items_rc);
+        let sel_c = Rc::clone(&selected_idx);
+        let w = win.clone();
+        click.connect_released(move |_, _, _, _| {
+            let item = &items_c[sel_c.get()];
+            open_screenshot_lightbox(&w, item.spec.title, item.spec.caption, &item.texture);
+        });
+        frame.add_controller(click);
+    }
+
+    card.upcast()
+}
+
+fn make_slide_shell(
+    win: &adw::ApplicationWindow,
+    index: usize,
+    assets_dir: Option<&Path>,
+) -> (gtk::ScrolledWindow, gtk::Box) {
     let meta = &SLIDES[index];
     let inner = app_common::make_box(true, 10, "");
-    inner.set_margin_start(26);
-    inner.set_margin_end(26);
+    inner.set_margin_start(24);
+    inner.set_margin_end(24);
     inner.set_margin_top(10);
     inner.set_margin_bottom(14);
 
@@ -305,8 +568,8 @@ fn make_slide_shell(index: usize) -> (gtk::ScrolledWindow, gtk::Box) {
     ));
     inner.append(&head);
 
-    // Graphical Cairo Hero Canvas
-    inner.append(&build_hero_canvas(meta.scene));
+    // Screenshot gallery (or Cairo fallback when assets are absent)
+    inner.append(&build_screenshot_gallery(win, meta, assets_dir));
 
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -350,59 +613,167 @@ fn build_agent_launcher_row(win: &adw::ApplicationWindow) -> gtk::Box {
 }
 
 fn build_all_slides(win: &adw::ApplicationWindow) -> Vec<gtk::Widget> {
+    let assets_dir = resolve_assets_dir();
+    let assets_ref = assets_dir.as_deref();
     let mut pages = Vec::with_capacity(SLIDES.len());
 
     // Slide 0: Welcome & Features
     {
-        let (scroll, body) = make_slide_shell(0);
+        let (scroll, body) = make_slide_shell(win, 0, assets_ref);
         body.append(&make_two_col_grid(RINGO_FEATURES));
         pages.push(scroll.upcast());
     }
 
-    // Slide 1: Basic Desktop Usage
+    // Slide 1: Desktop Usage Guide
     {
-        let (scroll, body) = make_slide_shell(1);
+        let (scroll, body) = make_slide_shell(win, 1, assets_ref);
         body.append(&make_two_col_grid(DESKTOP_USAGE_CARDS));
-        let actions = app_common::make_box(false, 8, "");
-        let open_settings = gtk::Button::with_label("システム設定を開く");
-        open_settings.add_css_class("suggested-action");
-        let w1 = win.clone();
-        open_settings.connect_clicked(move |_| {
-            spawn_detached(&w1, "システム設定", SETTINGS_BIN, "nixos-system-settings", &[], None);
-        });
-        actions.append(&open_settings);
+        body.append(&make_shortcut_quickref_card());
 
-        let open_sp = gtk::Button::with_label("Ringo SPモード（AI 拡張）を開く");
+        let actions = app_common::make_box(false, 8, "");
+        let open_app = gtk::Button::with_label("外観・テーマを開く");
+        open_app.add_css_class("suggested-action");
+        let w1 = win.clone();
+        open_app.connect_clicked(move |_| {
+            spawn_detached(
+                &w1,
+                "外観設定",
+                SETTINGS_BIN,
+                "nixos-system-settings",
+                &["--panel", "appearance"],
+                None,
+            );
+        });
+        actions.append(&open_app);
+
+        let open_dock = gtk::Button::with_label("デスクトップと Dock");
         let w2 = win.clone();
-        open_sp.connect_clicked(move |_| {
+        open_dock.connect_clicked(move |_| {
             spawn_detached(
                 &w2,
-                "システム設定 (システム)",
+                "デスクトップと Dock",
+                SETTINGS_BIN,
+                "nixos-system-settings",
+                &["--panel", "desktop"],
+                None,
+            );
+        });
+        actions.append(&open_dock);
+
+        let open_disp = gtk::Button::with_label("画面配置（最大 4 台対応）");
+        let w3 = win.clone();
+        open_disp.connect_clicked(move |_| {
+            spawn_detached(
+                &w3,
+                "画面配置設定",
+                SETTINGS_BIN,
+                "nixos-system-settings",
+                &["--panel", "display"],
+                None,
+            );
+        });
+        actions.append(&open_disp);
+
+        body.append(&actions);
+        pages.push(scroll.upcast());
+    }
+
+    // Slide 2: How to Install Applications Declaratively
+    {
+        let (scroll, body) = make_slide_shell(win, 2, assets_ref);
+
+        let warn = app_common::make_box(true, 4, "tour-callout-warn");
+        warn.append(&app_common::make_label(
+            "注意：命令的コマンド（nix-env -i や素の flatpak install）は使わないでください",
+            "tour-callout-warn-title",
+            true,
+            false,
+            false,
+        ));
+        warn.append(&app_common::make_label(
+            "NixOS 再構築時に設定と食い違いが起きたり消えたりします。必ず以下の 3 つの宣言的方法のいずれかをお使いください。",
+            "tour-card-body",
+            true,
+            false,
+            false,
+        ));
+        body.append(&warn);
+
+        // Method 1: GUI Ringo Software
+        let gui_card = app_common::make_box(true, 8, "tour-card");
+        let gui_top = app_common::make_box(false, 8, "");
+        let gui_badge = gtk::Label::new(Some("方法 1（GUI・最も手軽）"));
+        gui_badge.add_css_class("tour-badge");
+        gui_badge.set_valign(gtk::Align::Center);
+        gui_top.append(&gui_badge);
+        let gui_title = app_common::make_label(
+            "「Ringo ソフトウェア」ストアからワンクリック導入",
+            "tour-card-title",
+            true,
+            false,
+            false,
+        );
+        gui_title.set_hexpand(true);
+        gui_title.set_valign(gtk::Align::Center);
+        gui_top.append(&gui_title);
+        let sw_btn = gtk::Button::with_label("Ringo ソフトウェアを開く");
+        sw_btn.add_css_class("suggested-action");
+        let w_sw = win.clone();
+        sw_btn.connect_clicked(move |_| {
+            spawn_detached(&w_sw, "Ringo ソフトウェア", SOFTWARE_BIN, "ringo-software", &[], None);
+        });
+        gui_top.append(&sw_btn);
+        gui_card.append(&gui_top);
+        gui_card.append(&app_common::make_label(
+            "1. Spotlight (Super+Space) またはアプリ一覧から「ソフトウェア」を開き、初回は「カタログを取得」をクリックします。\n\
+2. Firefox・Slack・Discord・Obsidian・Blender などを検索して「入手」をクリックし、管理者パスワードを入力します。\n\
+3. 内部で `/etc/nixos/flatpak-apps.json` へ自動宣言追記 → `nix build` → `nixos-rebuild switch` まで自動完了します（中止・失敗時は自動ロールバック）。",
+            "tour-card-body",
+            true,
+            false,
+            false,
+        ));
+        body.append(&gui_card);
+
+        // Method 2: AI Agent (CLI / system integration / SP mode)
+        body.append(&make_prompt_card(&INSTALL_APP_PROMPT));
+
+        let sp_bar = app_common::make_box(false, 8, "");
+        let open_sp = gtk::Button::with_label("Ringo SPモード（拡張機能一括導入）を開く");
+        let w_sp = win.clone();
+        open_sp.connect_clicked(move |_| {
+            spawn_detached(
+                &w_sp,
+                "Ringo SPモード",
                 SETTINGS_BIN,
                 "nixos-system-settings",
                 &["--panel", "system"],
                 None,
             );
         });
-        actions.append(&open_sp);
-        body.append(&actions);
+        sp_bar.append(&open_sp);
+        body.append(&sp_bar);
+
+        // Method 3: Manual editing
+        body.append(&make_manual_card(&MANUAL_INSTALL_CARD));
+
         pages.push(scroll.upcast());
     }
 
-    // Slide 2: First-Boot Recommendation — Bulk Software Update
+    // Slide 3: First-Boot Recommendation — Software Update
     {
-        let (scroll, body) = make_slide_shell(2);
+        let (scroll, body) = make_slide_shell(win, 3, assets_ref);
 
         let callout = app_common::make_box(true, 4, "tour-callout-ok");
         callout.append(&app_common::make_label(
-            "初回起動時の最優先おすすめ操作：ソフトウェアアップデートの一括実行",
+            "初回起動時の最優先おすすめ操作：システムアップデート（推奨）の実行",
             "tour-callout-ok-title",
             true,
             false,
             false,
         ));
         callout.append(&app_common::make_label(
-            "OS 本体・Flatpak アプリ・Ringo 独自アプリをまとめて最新化しておくと、以降の作業やアプリ追加がもっとも安定します。ネットワーク接続後、下のボタンからすぐ実行できます。",
+            "OS 本体・専用カーネル・Ringo 自作アプリ・Flatpak アプリを検証済み stable チャネルの最新状態へまとめて更新すると、以降の作業がもっとも安定します。",
             "tour-card-body",
             true,
             false,
@@ -448,20 +819,20 @@ fn build_all_slides(win: &adw::ApplicationWindow) -> Vec<gtk::Widget> {
         pages.push(scroll.upcast());
     }
 
-    // Slide 3: Daily Maintenance & Installing New Apps (AI Agent Recommended)
+    // Slide 4: Daily Maintenance & Ringo SP Mode (AI Agent Recommended)
     {
-        let (scroll, body) = make_slide_shell(3);
+        let (scroll, body) = make_slide_shell(win, 4, assets_ref);
 
         let callout = app_common::make_box(true, 4, "tour-callout-ok");
         callout.append(&app_common::make_label(
-            "推奨：日常の保守作業もアプリの新規インストールも AI エージェントへ任せましょう",
+            "推奨：日常の保守作業・トラブル解決・SPモード拡張は AI エージェントへ",
             "tour-callout-ok-title",
             true,
             false,
             false,
         ));
         callout.append(&app_common::make_label(
-            "Claude Code・Codex・Antigravity は /etc/nixos の構成ルールを理解し、最適なパッケージ方式の選定・宣言ファイル編集・ビルド事前検証・反映コマンド案内まで安全に行ってくれます。下のプロンプト例をコピーしてそのままお使いください。",
+            "Claude Code・Codex・Antigravity は /etc/nixos の薄いホスト構成を理解し、現状診断・宣言ファイル編集・事前ビルド検証・反映コマンド案内まで安全に行ってくれます。",
             "tour-card-body",
             true,
             false,
@@ -475,39 +846,62 @@ fn build_all_slides(win: &adw::ApplicationWindow) -> Vec<gtk::Widget> {
 
         let launch_card = app_common::make_box(true, 8, "tour-card");
         launch_card.append(&app_common::make_label(
-            "コピーしたプロンプトの貼り付け先（標準搭載 AI エージェント）",
+            "コピーしたプロンプトの貼り付け先 & 関連ツール",
             "tour-card-title",
             true,
             false,
             false,
         ));
         launch_card.append(&app_common::make_label(
-            "デスクトップアプリまたは /etc/nixos で開いた端末（`claude` / `codex` / `agy`）に貼り付けて送信してください。GPU や VM などの本格的な機能追加は「Ringo SPモード」に専用プロンプト集があります。",
+            "下のアプリまたは /etc/nixos で開いた端末（`claude` / `codex` / `agy`）に貼り付けて送信してください。",
             "tour-card-body",
             true,
             false,
             false,
         ));
         launch_card.append(&build_agent_launcher_row(win));
-        body.append(&launch_card);
 
+        let tools_row = app_common::make_box(false, 8, "");
+        let b_sp = gtk::Button::with_label("Ringo SPモードを開く");
+        let w_sp = win.clone();
+        b_sp.connect_clicked(move |_| {
+            spawn_detached(
+                &w_sp,
+                "Ringo SPモード",
+                SETTINGS_BIN,
+                "nixos-system-settings",
+                &["--panel", "system"],
+                None,
+            );
+        });
+        tools_row.append(&b_sp);
+
+        let b_mgr = gtk::Button::with_label("システム管理を開く");
+        let w_mgr = win.clone();
+        b_mgr.connect_clicked(move |_| {
+            spawn_detached(&w_mgr, "システム管理", MANAGER_BIN, "system-manager", &[], None);
+        });
+        tools_row.append(&b_mgr);
+        launch_card.append(&tools_row);
+
+        body.append(&launch_card);
         pages.push(scroll.upcast());
     }
 
-    // Slide 4: Manual Maintenance Guide (Not Recommended / Advanced)
+    // Slide 5: Manual Maintenance Guide (Advanced)
     {
-        let (scroll, body) = make_slide_shell(4);
+        let (scroll, body) = make_slide_shell(win, 5, assets_ref);
 
         let warn = app_common::make_box(true, 4, "tour-callout-warn");
         warn.append(&app_common::make_label(
-            "⚠ 手動保守は非推奨です（通常は前ページの AI エージェントをご利用ください）",
+            "⚠ 手動保守は上級者向けです（通常は前ページの AI エージェントをご利用ください）",
             "tour-callout-warn-title",
             true,
             false,
             false,
         ));
         warn.append(&app_common::make_label(
-            "NixOS では宣言ファイル（/etc/nixos）の構文ミス・重複宣言・新規ファイルの `git add -N` 漏れ・命令的コマンド（`nix-env -i` 等）による不整合で更新に失敗する落とし穴があります。以下は手動で管理・復旧したい上級者向けの詳細リファレンスです。",
+            "NixOS では構文ミス・重複宣言・Git 管理時の `git add -N` 漏れ・命令的コマンドによる不整合で更新に失敗する落とし穴があります。以下は手動で保守・復旧したい場合のリファレンスです。",
             "tour-card-body",
             true,
             false,
@@ -522,9 +916,9 @@ fn build_all_slides(win: &adw::ApplicationWindow) -> Vec<gtk::Widget> {
         pages.push(scroll.upcast());
     }
 
-    // Slide 5: Ready to Start + Quick Actions
+    // Slide 6: Ready to Start + Quick Actions
     {
-        let (scroll, body) = make_slide_shell(5);
+        let (scroll, body) = make_slide_shell(win, 6, assets_ref);
 
         let checklist = app_common::make_box(true, 8, "tour-card");
         checklist.append(&app_common::make_label(
@@ -535,9 +929,10 @@ fn build_all_slides(win: &adw::ApplicationWindow) -> Vec<gtk::Widget> {
             false,
         ));
         checklist.append(&app_common::make_label(
-            "• まず「ソフトウェアアップデート」でシステムとアプリを一括最新化\n\
-• 日常の保守やアプリ追加は Claude・Codex・Antigravity へ依頼（GUI で Flatpak を探す場合は「Ringo ソフトウェア」も利用可能）\n\
-• ハードウェア最適化や開発・ゲーム環境拡張は「システム設定 → システム → Ringo SPモード」の専用プロンプトを活用\n\
+            "• まず「ソフトウェアアップデート」から「システムを更新」を実行して最新化\n\
+• 毎日の操作は Super（2D 全体ビュー）・Super+Space（Spotlight）・Super+K（ショートカット一覧）を活用\n\
+• アプリ追加は GUI「Ringo ソフトウェア」または標準搭載 AI エージェント（Claude / Codex / Antigravity）へ依頼\n\
+• ハードウェア最適化や開発・仮想化・ゲーム拡張は「システム設定 → システム → Ringo SPモード」の専用プロンプトを活用\n\
 • このツアーガイドは、いつでも Spotlight やアプリ一覧の「Ringo ツアーガイド」から開き直せます",
             "tour-card-body",
             true,
@@ -556,7 +951,7 @@ fn build_all_slides(win: &adw::ApplicationWindow) -> Vec<gtk::Widget> {
         ));
 
         let row1 = app_common::make_box(false, 8, "");
-        let b_upd = gtk::Button::with_label("ソフトウェアアップデートを開く");
+        let b_upd = gtk::Button::with_label("ソフトウェアアップデート");
         b_upd.add_css_class("suggested-action");
         let w1 = win.clone();
         b_upd.connect_clicked(move |_| {
@@ -571,11 +966,18 @@ fn build_all_slides(win: &adw::ApplicationWindow) -> Vec<gtk::Widget> {
         });
         row1.append(&b_upd);
 
-        let b_sp = gtk::Button::with_label("Ringo SPモードを開く");
+        let b_sw = gtk::Button::with_label("Ringo ソフトウェア");
         let w2 = win.clone();
+        b_sw.connect_clicked(move |_| {
+            spawn_detached(&w2, "Ringo ソフトウェア", SOFTWARE_BIN, "ringo-software", &[], None);
+        });
+        row1.append(&b_sw);
+
+        let b_sp = gtk::Button::with_label("Ringo SPモード");
+        let w3 = win.clone();
         b_sp.connect_clicked(move |_| {
             spawn_detached(
-                &w2,
+                &w3,
                 "Ringo SPモード",
                 SETTINGS_BIN,
                 "nixos-system-settings",
@@ -586,10 +988,10 @@ fn build_all_slides(win: &adw::ApplicationWindow) -> Vec<gtk::Widget> {
         row1.append(&b_sp);
 
         let b_app = gtk::Button::with_label("外観をカスタマイズ");
-        let w3 = win.clone();
+        let w4 = win.clone();
         b_app.connect_clicked(move |_| {
             spawn_detached(
-                &w3,
+                &w4,
                 "外観設定",
                 SETTINGS_BIN,
                 "nixos-system-settings",
@@ -599,12 +1001,12 @@ fn build_all_slides(win: &adw::ApplicationWindow) -> Vec<gtk::Widget> {
         });
         row1.append(&b_app);
 
-        let b_sw = gtk::Button::with_label("Ringo ソフトウェア");
-        let w4 = win.clone();
-        b_sw.connect_clicked(move |_| {
-            spawn_detached(&w4, "Ringo ソフトウェア", SOFTWARE_BIN, "ringo-software", &[], None);
+        let b_mgr = gtk::Button::with_label("システム管理");
+        let w5 = win.clone();
+        b_mgr.connect_clicked(move |_| {
+            spawn_detached(&w5, "システム管理", MANAGER_BIN, "system-manager", &[], None);
         });
-        row1.append(&b_sw);
+        row1.append(&b_mgr);
 
         quick_card.append(&row1);
         quick_card.append(&build_agent_launcher_row(win));
@@ -628,8 +1030,8 @@ fn build_window(app: &adw::Application, opts: LaunchOptions) -> TourUi {
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Ringo ツアーガイド")
-        .default_width(900)
-        .default_height(680)
+        .default_width(980)
+        .default_height(740)
         .build();
     window.add_css_class("ringo-tour-window");
 
@@ -644,7 +1046,7 @@ fn build_window(app: &adw::Application, opts: LaunchOptions) -> TourUi {
     for (idx, meta) in SLIDES.iter().enumerate() {
         let btn = gtk::Button::with_label(&format!("{}. {}", idx + 1, meta.nav_short));
         btn.add_css_class("tour-step-tab");
-        if idx == 0 {
+        if idx == opts.initial_slide {
             btn.add_css_class("is-current");
         }
         tabs_box.append(&btn);
@@ -653,7 +1055,7 @@ fn build_window(app: &adw::Application, opts: LaunchOptions) -> TourUi {
     header.set_title_widget(Some(&tabs_box));
     root.append(&header);
 
-    // Carousel of all 6 graphical slides
+    // Carousel of all 7 graphical slides
     let carousel = adw::Carousel::new();
     carousel.set_hexpand(true);
     carousel.set_vexpand(true);
@@ -673,20 +1075,25 @@ fn build_window(app: &adw::Application, opts: LaunchOptions) -> TourUi {
     dont_show_again.set_visible(opts.first_boot || !is_tour_completed());
     footer.append(&dont_show_again);
 
-    let center_box = app_common::make_box(false, 10, "");
+    let center_box = app_common::make_box(false, 16, "");
     center_box.set_hexpand(true);
     center_box.set_halign(gtk::Align::Center);
     let dots = adw::CarouselIndicatorDots::new();
     dots.set_carousel(Some(&carousel));
     center_box.append(&dots);
-    let counter_lbl = gtk::Label::new(Some(&format!("1 / {}", SLIDES.len())));
+    let counter_lbl = gtk::Label::new(Some(&format!(
+        "{} / {}",
+        opts.initial_slide + 1,
+        SLIDES.len()
+    )));
     counter_lbl.add_css_class("tour-page-counter");
+    counter_lbl.set_margin_start(12);
     center_box.append(&counter_lbl);
     footer.append(&center_box);
 
     let nav_box = app_common::make_box(false, 8, "");
     let prev_btn = gtk::Button::with_label("戻る");
-    prev_btn.set_sensitive(false);
+    prev_btn.set_sensitive(opts.initial_slide > 0);
     let next_btn = gtk::Button::with_label("次へ");
     next_btn.add_css_class("suggested-action");
     nav_box.append(&prev_btn);
@@ -696,10 +1103,11 @@ fn build_window(app: &adw::Application, opts: LaunchOptions) -> TourUi {
 
     window.set_content(Some(&root));
 
-    let current_idx = Rc::new(Cell::new(0usize));
+    let total = SLIDES.len();
+    let initial = opts.initial_slide.min(total.saturating_sub(1));
+    let current_idx = Rc::new(Cell::new(initial));
     let pages_rc = Rc::new(pages.clone());
     let tabs_rc = Rc::new(tab_buttons);
-    let total = SLIDES.len();
 
     let sync_ui: Rc<dyn Fn(usize)> = {
         let tabs = Rc::clone(&tabs_rc);
@@ -723,6 +1131,11 @@ fn build_window(app: &adw::Application, opts: LaunchOptions) -> TourUi {
             counter.set_label(&format!("{} / {total}", idx + 1));
         })
     };
+
+    if initial > 0 && initial < pages_rc.len() {
+        carousel.scroll_to(&pages_rc[initial], false);
+    }
+    sync_ui(initial);
 
     let go_to: Rc<dyn Fn(usize)> = {
         let car = carousel.clone();
@@ -853,24 +1266,79 @@ fn build_window(app: &adw::Application, opts: LaunchOptions) -> TourUi {
 }
 
 fn validate_tour_content() -> Result<(), String> {
-    if SLIDES.len() != 6 {
-        return Err(format!("expected 6 slides, got {}", SLIDES.len()));
+    if SLIDES.len() != 7 {
+        return Err(format!("expected 7 slides, got {}", SLIDES.len()));
     }
-    if RINGO_FEATURES.len() < 4 || DESKTOP_USAGE_CARDS.len() < 4 || FIRST_BOOT_STEPS.len() < 3 {
-        return Err("missing expected tour feature/usage cards".to_string());
+    if RINGO_FEATURES.len() < 4
+        || DESKTOP_USAGE_CARDS.len() < 4
+        || DESKTOP_SHORTCUTS.len() < 8
+        || FIRST_BOOT_STEPS.len() < 3
+        || AI_PROMPT_EXAMPLES.len() < 3
+        || MANUAL_MAINTENANCE_CARDS.len() < 3
+    {
+        return Err("missing expected tour feature/usage/shortcut/manual cards".to_string());
     }
-    if AI_PROMPT_EXAMPLES.len() < 3 {
-        return Err("missing AI prompt examples".to_string());
+
+    let mut seen_shots: HashSet<&str> = HashSet::new();
+    for (idx, slide) in SLIDES.iter().enumerate() {
+        if slide.scene != HeroScene::ManualMaintenance && slide.screenshots.is_empty() {
+            return Err(format!("slide {idx} missing screenshots"));
+        }
+        for s in slide.screenshots {
+            if !seen_shots.insert(s.filename) {
+                return Err(format!("duplicate screenshot filename {}", s.filename));
+            }
+        }
     }
+    if seen_shots.len() != 11 {
+        return Err(format!("expected 11 unique tour screenshots, got {}", seen_shots.len()));
+    }
+
+    let usage_joined = format!(
+        "{}\n{}",
+        DESKTOP_USAGE_CARDS
+            .iter()
+            .map(|c| format!("{}\n{}", c.title, c.body))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        DESKTOP_SHORTCUTS
+            .iter()
+            .map(|s| format!("{}\n{}", s.keys, s.action))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    for required in ["Super", "Super + K", "ホイール"] {
+        if !usage_joined.contains(required) {
+            return Err(format!("desktop usage guide missing '{required}'"));
+        }
+    }
+
+    let install_joined = format!(
+        "{}\n{}\n{}",
+        INSTALL_APP_PROMPT.prompt, MANUAL_INSTALL_CARD.explanation, MANUAL_INSTALL_CARD.commands
+    );
+    for required in ["local.nix", "flatpak-apps.json", "nixos-rebuild switch"] {
+        if !install_joined.contains(required) {
+            return Err(format!("app installation guide missing '{required}'"));
+        }
+    }
+    if !SLIDES[2]
+        .screenshots
+        .iter()
+        .any(|s| s.title.contains("Ringo ソフトウェア"))
+    {
+        return Err("install apps slide missing Ringo ソフトウェア screenshot".to_string());
+    }
+
     let has_daily = AI_PROMPT_EXAMPLES
         .iter()
         .any(|p| p.prompt.contains("保守") && p.prompt.contains("nix-collect-garbage"));
-    let has_install = AI_PROMPT_EXAMPLES
-        .iter()
-        .any(|p| p.prompt.contains("modules/packages.nix") && p.prompt.contains("modules/flatpak.nix"));
+    let has_install = INSTALL_APP_PROMPT.prompt.contains("local.nix")
+        && INSTALL_APP_PROMPT.prompt.contains("flatpak-apps.json");
     if !has_daily || !has_install {
-        return Err("AI prompt examples must cover daily maintenance and new app installation".to_string());
+        return Err("AI prompt examples must cover daily maintenance and app installation".to_string());
     }
+
     let manual_joined: String = MANUAL_MAINTENANCE_CARDS
         .iter()
         .map(|m| format!("{}\n{}", m.explanation, m.commands))
@@ -882,6 +1350,8 @@ fn validate_tour_content() -> Result<(), String> {
         "--rollback",
         "git -C /etc/nixos add -N",
         "nix-collect-garbage",
+        "local.nix",
+        "flatpak-apps.json",
     ] {
         if !manual_joined.contains(required) {
             return Err(format!("manual maintenance guide missing '{required}'"));
@@ -892,10 +1362,35 @@ fn validate_tour_content() -> Result<(), String> {
 
 fn run_self_check() -> Result<(), String> {
     validate_tour_content()?;
+    let assets_dir = resolve_assets_dir();
+    if std::env::var_os(ASSETS_DIR_ENV)
+        .filter(|v| !v.is_empty())
+        .is_some()
+        && assets_dir.is_none()
+    {
+        return Err(format!("{ASSETS_DIR_ENV} does not point to an existing directory"));
+    }
+
     if gtk::init().is_ok() {
         let _ = adw::init();
         app_common::validate_css(STYLE_CSS)
             .map_err(|errs| format!("CSS error: {}", errs.join("; ")))?;
+
+        if let Some(dir) = assets_dir.as_deref() {
+            for slide in SLIDES {
+                for spec in slide.screenshots {
+                    let p = dir.join(spec.filename);
+                    if !p.is_file() {
+                        return Err(format!("missing screenshot asset: {}", p.display()));
+                    }
+                    let file = gtk::gio::File::for_path(&p);
+                    gtk::gdk::Texture::from_file(&file).map_err(|e| {
+                        format!("failed to decode screenshot {}: {e}", p.display())
+                    })?;
+                }
+            }
+        }
+
         let app = adw::Application::builder()
             .application_id(APP_ID)
             .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -905,6 +1400,7 @@ fn run_self_check() -> Result<(), String> {
             LaunchOptions {
                 first_boot: true,
                 smoke_test: true,
+                initial_slide: 0,
             },
         );
         if ui.pages.len() != SLIDES.len() {
@@ -918,22 +1414,63 @@ fn run_self_check() -> Result<(), String> {
     Ok(())
 }
 
+fn parse_slide_arg(raw: &str) -> Result<usize, String> {
+    let n: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid slide number: {raw}"))?;
+    if !(1..=SLIDES.len()).contains(&n) {
+        return Err(format!(
+            "slide number {n} out of range (expected 1..={})",
+            SLIDES.len()
+        ));
+    }
+    Ok(n - 1)
+}
+
 fn main() -> ExitCode {
     let mut opts = LaunchOptions {
         first_boot: false,
         smoke_test: false,
+        initial_slide: 0,
     };
-    for arg in std::env::args().skip(1) {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--version" => {
                 println!("ringo-tour {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
             "--help" | "-h" => {
-                println!("ringo-tour [--first-boot] [--reset-state] [--self-check] [--smoke-test] [--version]");
+                println!(
+                    "ringo-tour [--first-boot] [--slide 1..={}] [--reset-state] [--self-check] [--smoke-test] [--version]",
+                    SLIDES.len()
+                );
                 return ExitCode::SUCCESS;
             }
             "--first-boot" => opts.first_boot = true,
+            "--slide" => {
+                let Some(val) = args.next() else {
+                    eprintln!("ringo-tour: --slide requires a number (1..={})", SLIDES.len());
+                    return ExitCode::from(2);
+                };
+                match parse_slide_arg(&val) {
+                    Ok(idx) => opts.initial_slide = idx,
+                    Err(msg) => {
+                        eprintln!("ringo-tour: {msg}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            s if s.starts_with("--slide=") => {
+                let val = &s["--slide=".len()..];
+                match parse_slide_arg(val) {
+                    Ok(idx) => opts.initial_slide = idx,
+                    Err(msg) => {
+                        eprintln!("ringo-tour: {msg}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--reset-state" => {
                 clear_tour_completed();
                 println!("ringo-tour: first-boot marker reset");
@@ -1001,6 +1538,15 @@ mod tests {
     #[test]
     fn tour_content_covers_all_required_topics() {
         validate_tour_content().expect("tour content validation failed");
+    }
+
+    #[test]
+    fn parse_slide_arg_validates_bounds() {
+        assert_eq!(parse_slide_arg("1"), Ok(0));
+        assert_eq!(parse_slide_arg("7"), Ok(6));
+        assert!(parse_slide_arg("0").is_err());
+        assert!(parse_slide_arg("8").is_err());
+        assert!(parse_slide_arg("abc").is_err());
     }
 
     #[test]

@@ -62,7 +62,7 @@
 <p align="center">
   <img src="docs/assets/screenshots/09-welcome-tour.png" alt="Ringo ツアーガイド（初回起動ガイド）" width="100%" />
   <br />
-  <sub>初回ログイン時に自動起動する Ringo ツアーガイド (<code>ringo-tour-rs</code>) — 全 6 ステップで特徴・基本操作・初回アップデート・AI 保守プロンプト例・手動保守手順を案内</sub>
+  <sub>初回ログイン時に自動起動する Ringo ツアーガイド (<code>ringo-tour-rs</code>) — 全 7 ステップで特徴・実機スクリーンショット付きデスクトップ操作方法・宣言的アプリ導入手順・初回アップデート・AI 保守プロンプト例・手動保守手順を案内</sub>
 </p>
 
 - **AI エージェント & Chromium & 基本 Flatpak 7 種を初期搭載**: 標準構成（`#ringo` / `#ringo-8gb`）に、最初から **Chromium・Codex・Claude Code・Antigravity（各 CLI およびデスクトップアプリ）** および **Google Chrome・LibreOffice・VLC・Ark・PDF Arranger・Xournal++・Screenshot** を同梱しています。
@@ -177,7 +177,7 @@ Ringo の標準デスクトップアプリ群は、すべて **純 Rust + GTK4 /
 <p align="center">
   <img src="docs/assets/screenshots/05-spotlight.png" alt="Ringo Spotlight（統合検索・全アプリ一覧・AI 質問）" width="100%" />
   <br />
-  <sub>Ringo Spotlight — 初期搭載の 45 アプリ一覧（AI 共有記憶・Antigravity・ChatGPT・Chromium・Claude・Files(RS) 等）・ファイル検索・音楽再生・アクション・設定ジャンプ・AI 質問を単一オーバーレイに統合</sub>
+  <sub>Ringo Spotlight — 初期搭載の 36 アプリ一覧（合計 41 項目・AI 共有記憶・Antigravity・ChatGPT・Chromium・Claude・Files(RS) 等）・ファイル検索・音楽再生・アクション・設定ジャンプ・AI 質問を単一オーバーレイに統合</sub>
 </p>
 
 - **1 つの検索バーで OS 全体を横断操作**: アプリ起動（利用頻度・履歴学習付き）、高速ローカルファイル検索、ミュージック再生・曲検索、数式計算、システムアクション（再起動・ロック等）、システム設定パネルへのダイレクトジャンプ、Web 検索を瞬時に実行します。
@@ -249,7 +249,7 @@ Ringo の標準デスクトップアプリ群は、すべて **純 Rust + GTK4 /
 <p align="center">
   <img src="docs/assets/screenshots/06-apps-suite.png" alt="標準 Rust/GTK4 アプリ群（テキストエディター・関数電卓）" width="100%" />
   <br />
-  <sub>純 Rust + GTK4/libadwaita 製の標準アプリ群 — マルチタブ対応「テキストエディター」（左）と関数モード搭載「電卓」（右）</sub>
+  <sub>純 Rust + GTK4/libadwaita 製の標準アプリ群 — マルチタブ対応「テキストエディター」（上）と関数モード搭載「電卓」（下）</sub>
 </p>
 
 - **テキストエディター（`ringo-text-editor-rs`）**: マルチタブ編集、検索・一括置換バー、行番号・文字数/行数/エンコーディング表示、Liquid Glass ヘッダーを備えた軽快な日常エディター。
@@ -263,7 +263,7 @@ Ringo の標準デスクトップアプリ群は、すべて **純 Rust + GTK4 /
 <p align="center">
   <img src="docs/assets/screenshots/17-custom-apps-continuity.png" alt="独自アプリ群（ミュージック & AI 共有記憶マネージャー）" width="100%" />
   <br />
-  <sub>ヘッドレス音楽デーモン連携の「ミュージック」（上）と、AI エージェント間の記憶を管理する「AI 共有記憶」（下）</sub>
+  <sub>ヘッドレス音楽デーモン連携の「ミュージック」（上）と、4 つの AI エージェント間の知識のつながりを可視化する「AI 共有記憶（グラフビュー）」（下）</sub>
 </p>
 
 - **ミュージック（`cliamp-music-rs` / `cliamp-daemon-rs`）**: GTK4 フロントエンド＋ヘッドレス Rust 音楽デーモンの分離構成。ローカル楽曲ライブラリ・YouTube Music・Spotify プレイリストインポート・トップチャート・ラジオ・歌詞パネル・再生キュー・プリセット付きイコライザー/DSP・ミニプレイヤー／フルスクリーン表示に対応し、MPRIS2 経由でノッチおよび Spotlight とも連動します。
@@ -692,7 +692,7 @@ nix flake check --no-build --no-update-lock-file
 ├── installer/iso.nix           # ハイブリッド UEFI / Legacy BIOS インストールメディア定義
 ├── home/ringo-user.nix         # 汎用ユーザー向け Home Manager 設定
 ├── tests/                      # インストーラー・ホスト互換フィクスチャ・単体テスト
-└── docs/                       # ドキュメント・Ringo マーク・実機スクリーンショット 20 枚（docs/assets/*, AGENT-MEMORY.md）
+└── docs/                       # ドキュメント・Ringo マーク・実機スクリーンショット 19 枚（docs/assets/*, AGENT-MEMORY.md）
 ```
 
 ---

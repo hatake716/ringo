@@ -28,6 +28,7 @@ let
   excludedDirs =
     targetDirs
     ++ lib.optional (builtins.pathExists (ringoDir + "/apps/target")) (ringoDir + "/apps/target")
+    ++ lib.optional (builtins.pathExists (ringoDir + "/apps/ringo-tour/screenshots")) (ringoDir + "/apps/ringo-tour/screenshots")
     ++ lib.optional (builtins.pathExists (ringoDir + "/wallpapers")) (ringoDir + "/wallpapers");
 
   contractsSource = lib.fileset.toSource {

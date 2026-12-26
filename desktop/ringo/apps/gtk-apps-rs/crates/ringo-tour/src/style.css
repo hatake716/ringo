@@ -2,10 +2,10 @@
 
 window.ringo-tour-window {
   --tour-fg: #1c1c1e;
-  --tour-dim: rgba(28, 28, 30, 0.66);
-  --tour-card-bg: rgba(255, 255, 255, 0.78);
-  --tour-card-edge: rgba(0, 0, 0, 0.08);
-  --tour-card-shadow: rgba(0, 0, 0, 0.05);
+  --tour-dim: rgba(28, 28, 30, 0.68);
+  --tour-card-bg: rgba(255, 255, 255, 0.80);
+  --tour-card-edge: rgba(0, 0, 0, 0.085);
+  --tour-card-shadow: rgba(0, 0, 0, 0.055);
   --tour-code-bg: rgba(16, 20, 30, 0.06);
   --tour-warn-bg: rgba(245, 158, 11, 0.14);
   --tour-warn-edge: rgba(217, 119, 6, 0.42);
@@ -39,7 +39,7 @@ window.ringo-tour-window .tour-header {
 
 window.ringo-tour-window button.tour-step-tab {
   min-height: 28px;
-  padding: 3px 10px;
+  padding: 3px 9px;
   border-radius: 999px;
   font-size: 11.5px;
   font-weight: 600;
@@ -79,12 +79,49 @@ window.ringo-tour-window .tour-slide-lead {
   color: var(--tour-dim);
 }
 
-window.ringo-tour-window .tour-card {
+window.ringo-tour-window .tour-card,
+window.ringo-tour-window .tour-screenshot-card {
   padding: 10px 13px;
   border-radius: 13px;
   background-color: var(--tour-card-bg);
   border: 1px solid var(--tour-card-edge);
   box-shadow: 0 2px 8px var(--tour-card-shadow);
+}
+
+window.ringo-tour-window .tour-screenshot-frame {
+  border-radius: 10px;
+  background-color: var(--tour-code-bg);
+  border: 1px solid var(--tour-card-edge);
+  padding: 4px;
+}
+
+window.ringo-tour-window button.tour-gallery-tab {
+  min-height: 24px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--tour-dim);
+  background-color: var(--tour-code-bg);
+  border: 1px solid transparent;
+  transition: all 140ms ease;
+}
+
+window.ringo-tour-window button.tour-gallery-tab:hover {
+  color: var(--tour-fg);
+  border-color: var(--tour-card-edge);
+}
+
+window.ringo-tour-window button.tour-gallery-tab.is-active {
+  background-color: alpha(var(--accent-bg-color, #0a84ff), 0.16);
+  border-color: alpha(var(--accent-bg-color, #0a84ff), 0.42);
+  color: var(--accent-bg-color, #0a84ff);
+}
+
+window.ringo-tour-window .tour-screenshot-caption {
+  font-size: 11.5px;
+  line-height: 1.42;
+  color: var(--tour-dim);
 }
 
 window.ringo-tour-window .tour-card-title {
@@ -97,6 +134,23 @@ window.ringo-tour-window .tour-card-body {
   font-size: 12px;
   line-height: 1.44;
   color: var(--tour-dim);
+}
+
+window.ringo-tour-window .tour-kbd {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background-color: var(--tour-code-bg);
+  border: 1px solid var(--tour-card-edge);
+  font-family: "Fira Mono", "Noto Sans Mono CJK JP", "JetBrains Mono", monospace;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--tour-fg);
+}
+
+window.ringo-tour-window .tour-shortcut-cell {
+  padding: 6px 8px;
+  border-radius: 8px;
+  background-color: var(--tour-code-bg);
 }
 
 window.ringo-tour-window .tour-callout-ok {
