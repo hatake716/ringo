@@ -7,7 +7,11 @@
   pkg-config,
   protobuf,
   cmake,
+  aws-lc,
   sqlite,
+  zstd,
+  xz,
+  zlib,
   makeWrapper,
   bubblewrap,
   busybox-sandbox-shell,
@@ -48,11 +52,6 @@ rustPlatform.buildRustPackage {
 
   cargoLock = {
     lockFile = ../apps/rnix-rs/snix/Cargo.lock;
-    outputHashes = {
-      "hyper-1.10.1" = "sha256-5Jwxx+cafnawCBV+6VS461uL2TGht8k6xPBf2tAhcO0=";
-      "tonic-0.14.6" = "sha256-tl2Zqbt26+PfNE5TO/7ITH3VXhf3KUpr26rgennfhj4=";
-      "wu-manber-0.1.0" = "sha256-7YIttaQLfFC/32utojh2DyOHVsZiw8ul/z0lvOhAE/4=";
-    };
   };
 
   cargoBuildFlags = [
@@ -72,7 +71,11 @@ rustPlatform.buildRustPackage {
   ];
 
   buildInputs = [
+    aws-lc
     sqlite
+    zstd
+    xz
+    zlib
   ];
 
   dontUseCmakeConfigure = true;

@@ -196,8 +196,8 @@ vmm-sys-util = "=0.15.0"
 vu128 = "1.1.0"
 walkdir = "2.5.0"
 which = "^8.0.0"
-# https://github.com/jneem/wu-manber/pull/1
-wu-manber = { git = "https://github.com/tvlfyi/wu-manber.git" }
+# https://github.com/jneem/wu-manber/pull/1 (vendored locally to avoid GitHub fetchgit rate limits)
+wu-manber = { path = "third_party/wu-manber" }
 xattr = "1.3.1"
 zstd = "0.13.2"
 
@@ -207,13 +207,3 @@ zstd = "0.13.2"
 [profile.release-with-debug]
 inherits = "release"
 debug = true
-
-[patch.crates-io]
-# Hyper 1.10.1 plus GOAWAY fixes
-hyper = { git = "https://github.com/flokli/hyper.git", rev = "554050c2ac5057110dc76a71022d7f6a7a8c9e2e" }
-# Tonic 0.14.6 plus GOAWAY fixes
-tonic = { git = "https://github.com/flokli/grpc-rust.git", rev = "292ed1a6aa8011208f685e9e116ea205d3156256" }
-tonic-health = { git = "https://github.com/flokli/grpc-rust.git", rev = "292ed1a6aa8011208f685e9e116ea205d3156256" }
-tonic-reflection = { git = "https://github.com/flokli/grpc-rust.git", rev = "292ed1a6aa8011208f685e9e116ea205d3156256" }
-tonic-prost = { git = "https://github.com/flokli/grpc-rust.git", rev = "292ed1a6aa8011208f685e9e116ea205d3156256" }
-tonic-prost-build = { git = "https://github.com/flokli/grpc-rust.git", rev = "292ed1a6aa8011208f685e9e116ea205d3156256" }
