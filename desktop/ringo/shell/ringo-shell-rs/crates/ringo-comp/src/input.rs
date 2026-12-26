@@ -1751,6 +1751,76 @@ pub(crate) enum PointerTarget {
     },
 }
 
+/// Returns the top interactive `Layer::Overlay` / `Layer::Top` target under `pos` (popups first),
+/// ignoring click-through layer surfaces such as the concave corner fillet whose input region is empty.
+fn chrome_layer_surface_under(
+    state: &RingoState,
+    pos: smithay::utils::Point<f64, smithay::utils::Logical>,
+) -> Option<PointerTarget> {
+    use smithay::desktop::{layer_map_for_output, WindowSurfaceType};
+    use smithay::wayland::shell::wlr_layer::Layer;
+
+    let out = state.outputs.iter().find(|o| {
+        state
+            .space
+            .output_geometry(o)
+            .is_some_and(|g| g.to_f64().contains(pos))
+    })?;
+    let out_geo = state.space.output_geometry(out).unwrap();
+    let rel = smithay::utils::Point::from((pos.x - out_geo.loc.x as f64, pos.y - out_geo.loc.y as f64));
+    let map = layer_map_for_output(out);
+    let monitor_fullscreen = output_has_fullscreen_window(state, out);
+    let layers: &[Layer] = if monitor_fullscreen {
+        &[Layer::Overlay]
+    } else {
+        &[Layer::Overlay, Layer::Top]
+    };
+    // Check popups anchored to Overlay/Top layer surfaces first (Apple Menu, Dock context menus),
+    // because popups extend outside the parent LayerSurface's own bounding box.
+    for &layer in layers {
+        for ls in map.layers_on(layer).rev() {
+            if let Some(geo) = map.layer_geometry(ls) {
+                let local = rel - geo.loc.to_f64();
+                if let Some((surf, s_loc)) = ls.surface_under(local, WindowSurfaceType::POPUP) {
+                    let abs_loc = (geo.loc + out_geo.loc + s_loc).to_f64();
+                    return Some(PointerTarget::Surface {
+                        surface: surf,
+                        loc: abs_loc,
+                        window_id: None,
+                        kb_focusable: true,
+                    });
+                }
+            }
+        }
+    }
+    for &layer in layers {
+        for ls in map.layers_on(layer).rev() {
+            if let Some(geo) = map.layer_geometry(ls) {
+                if geo.to_f64().contains(rel) {
+                    let local = rel - geo.loc.to_f64();
+                    if let Some((surf, s_loc)) = ls.surface_under(local, WindowSurfaceType::ALL) {
+                        let abs_loc = (geo.loc + out_geo.loc + s_loc).to_f64();
+                        return Some(PointerTarget::Surface {
+                            surface: surf,
+                            loc: abs_loc,
+                            window_id: None,
+                            kb_focusable: ls.can_receive_keyboard_focus(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pointer_over_chrome_layer(
+    state: &RingoState,
+    pos: smithay::utils::Point<f64, smithay::utils::Logical>,
+) -> bool {
+    chrome_layer_surface_under(state, pos).is_some()
+}
+
 /// Full Z-order pointer hit-test across the active output:
 /// 1. `Layer::Overlay` & `Layer::Top` popups and surfaces
 /// 2. Override-redirect X11 surfaces
@@ -1763,60 +1833,16 @@ pub(crate) fn pointer_target_under(
     use smithay::desktop::{layer_map_for_output, WindowSurfaceType};
     use smithay::wayland::shell::wlr_layer::Layer;
 
+    if let Some(hit) = chrome_layer_surface_under(state, pos) {
+        return Some(hit);
+    }
+
     let active_out = state.outputs.iter().find(|o| {
         state
             .space
             .output_geometry(o)
             .is_some_and(|g| g.to_f64().contains(pos))
     });
-
-    if let Some(out) = active_out {
-        let out_geo = state.space.output_geometry(out).unwrap();
-        let rel = smithay::utils::Point::from((pos.x - out_geo.loc.x as f64, pos.y - out_geo.loc.y as f64));
-        let map = layer_map_for_output(out);
-        let monitor_fullscreen = output_has_fullscreen_window(state, out);
-        let layers: &[Layer] = if monitor_fullscreen {
-            &[Layer::Overlay]
-        } else {
-            &[Layer::Overlay, Layer::Top]
-        };
-        // Check popups anchored to Overlay/Top layer surfaces first (Apple Menu, Dock context menus),
-        // because popups extend outside the parent LayerSurface's own bounding box.
-        for &layer in layers {
-            for ls in map.layers_on(layer).rev() {
-                if let Some(geo) = map.layer_geometry(ls) {
-                    let local = rel - geo.loc.to_f64();
-                    if let Some((surf, s_loc)) = ls.surface_under(local, WindowSurfaceType::POPUP) {
-                        let abs_loc = (geo.loc + out_geo.loc + s_loc).to_f64();
-                        return Some(PointerTarget::Surface {
-                            surface: surf,
-                            loc: abs_loc,
-                            window_id: None,
-                            kb_focusable: true,
-                        });
-                    }
-                }
-            }
-        }
-        for &layer in layers {
-            for ls in map.layers_on(layer).rev() {
-                if let Some(geo) = map.layer_geometry(ls) {
-                    if geo.to_f64().contains(rel) {
-                        let local = rel - geo.loc.to_f64();
-                        if let Some((surf, s_loc)) = ls.surface_under(local, WindowSurfaceType::ALL) {
-                            let abs_loc = (geo.loc + out_geo.loc + s_loc).to_f64();
-                            return Some(PointerTarget::Surface {
-                                surface: surf,
-                                loc: abs_loc,
-                                window_id: None,
-                                kb_focusable: ls.can_receive_keyboard_focus(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     // Check override-redirect X11 surfaces (X11 menus/tooltips/IME popups) above regular windows.
     for or_x11 in state.override_redirect_x11.iter().rev() {
@@ -3035,7 +3061,7 @@ pub(crate) fn process_pointer_button(
         let pos = state.pointer_location;
         if state.overlays.overview_active {
             if button == 0x110 {
-                if handle_overview_press(state, pos) {
+                if !pointer_over_chrome_layer(state, pos) && handle_overview_press(state, pos) {
                     return;
                 }
             } else if state.overlays.overview_drag.is_some() {
@@ -3515,8 +3541,7 @@ pub(crate) fn process_pointer_axis_values(
         // When the GTK4 left workspace scroll bar ("ringo-glass-left-bar") is actively mapped
         // on the pointer's non-fullscreen output, it handles axis events itself via IPC;
         // skip the compositor fallback here so scrolling does not double-step rows.
-        let left_bar_active_on_ptr = !state.overlays.overview_active
-            && state.outputs.iter().any(|out| {
+        let left_bar_active_on_ptr = state.outputs.iter().any(|out| {
                 state
                     .space
                     .output_geometry(out)

@@ -618,12 +618,12 @@ fn main() {
                     );
                     panel.apply_notch_panel_config(false, false, false, false, None, true);
                     assert!(
-                        !panel.panel_has_left_bar_class_for_test(),
-                        "Top menu bar should drop .has-left-bar during Overview"
+                        panel.panel_has_left_bar_class_for_test(),
+                        "Top menu bar should keep .has-left-bar during Overview"
                     );
                     assert!(
-                        !panel.corner_fillet_visible_for_test(),
-                        "Inner squircle corner fillet should hide during Overview"
+                        panel.corner_fillet_visible_for_test(),
+                        "Inner squircle corner fillet should remain visible during Overview"
                     );
                     panel.apply_notch_panel_config(true, false, false, false, None, false);
                     assert!(

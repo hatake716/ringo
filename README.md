@@ -77,9 +77,15 @@ Ringo デスクトップ（`ringo-shell` + `ringo-shell-ui`）には、macOS の
 ### 1. 2 次元仮想デスクトップ & 全体ビュー（niri 着想 2D グリッド）
 
 <p align="center">
+  <img src="docs/assets/screenshots/20-single-row-overview.png" alt="単段ワークスペースオーバービュー" width="100%" />
+  <br />
+  <sub>単段オーバービュー（<code>Super</code> 単押し）— 現在の段のウィンドウ展開に加え、左端 32px 縦型ワークスペースバーと重ならない位置に配置された左側の段サムネイル（<code>段 1</code> / <code>段 2</code>）と上部の列サムネイルを表示し、左上の 20px 凹コーナーで上部バーと左バーを一体化</sub>
+</p>
+
+<p align="center">
   <img src="docs/assets/screenshots/15-workspaces-overview.png" alt="2次元仮想デスクトップ全体ビュー" width="100%" />
   <br />
-  <sub>2 次元仮想デスクトップ全体ビュー（<code>Super</code> 2 回連続押下またはノッチ左端「全体ビュー」ボタン）— 起動時から 2 段（<code>段 1</code> / <code>段 2</code>）構成 × 列の 2D グリッドと左端 32px 縦型ワークスペースバーを備え、ウィンドウをライブドラッグ移動可能</sub>
+  <sub>2 次元仮想デスクトップ全体ビュー（<code>Super</code> 2 回連続押下またはノッチ左端「全体ビュー」ボタン）— 起動時から 2 段（<code>段 1</code> / <code>段 2</code>）構成 × 列の 2D グリッドと一体化された上部バー・左端 32px 縦型ワークスペースバー（左上 20px 凹コーナー付き）を備え、ウィンドウをライブドラッグ移動可能</sub>
 </p>
 
 - **単段オーバービュー（`Super` キー単押し）**: 現在の段のウィンドウと上部（横）・左端（縦）のサムネイルストリップを同時表示します。ウィンドウを別ワークスペースのサムネイルへそのままドラッグ＆ドロップで移動でき、下方向へ新しい段を追加することも可能です。
@@ -693,7 +699,7 @@ nix flake check --no-build --no-update-lock-file
 ├── installer/iso.nix           # ハイブリッド UEFI / Legacy BIOS インストールメディア定義
 ├── home/ringo-user.nix         # 汎用ユーザー向け Home Manager 設定
 ├── tests/                      # インストーラー・ホスト互換フィクスチャ・単体テスト
-└── docs/                       # ドキュメント・Ringo マーク・実機スクリーンショット 19 枚（docs/assets/*, AGENT-MEMORY.md）
+└── docs/                       # ドキュメント・Ringo マーク・実機スクリーンショット 20 枚（docs/assets/*, AGENT-MEMORY.md）
 ```
 
 ---

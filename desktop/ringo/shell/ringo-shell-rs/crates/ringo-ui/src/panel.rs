@@ -872,10 +872,9 @@ impl PanelWindow {
         }
 
         // Left workspace bar sits below top menu bar (or extends to y=0 when top bar is reclaimed),
-        // hides on fullscreen/VM-blocked, and turns transparent/click-through during Overview without
-        // collapsing its exclusive zone so tiled windows do not reflow on Overview toggles.
-        // The concave squircle corner fillet is active only while both bars are visible.
-        let show_corner = mon_vis && !overview && !hide;
+        // hides only on fullscreen/VM-blocked, and stays visible and interactive alongside the
+        // 20px concave squircle corner during Overview so the top bar and left bar stay unified.
+        let show_corner = mon_vis && !hide;
         if show_corner {
             self.bar.add_css_class("has-left-bar");
             self.left_bar_box.add_css_class("has-top-bar");
@@ -900,14 +899,6 @@ impl PanelWindow {
         if !mon_vis {
             self.left_bar.set_exclusive_zone(0);
             self.left_bar.set_visible(false);
-        } else if overview {
-            self.left_bar.set_exclusive_zone(LEFT_BAR_WIDTH);
-            self.left_bar_overlay.set_opacity(0.0);
-            if let Some(surface) = self.left_bar.surface() {
-                let empty = cairo::Region::create();
-                surface.set_input_region(&empty);
-            }
-            self.left_bar.set_visible(true);
         } else {
             self.left_bar.set_exclusive_zone(LEFT_BAR_WIDTH);
             self.left_bar_overlay.set_opacity(1.0);

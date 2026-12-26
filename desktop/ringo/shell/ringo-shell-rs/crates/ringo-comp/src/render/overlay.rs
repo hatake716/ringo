@@ -33,8 +33,11 @@ pub const OVERVIEW_PILL_GAP: f32 = 16.0;
 pub const OVERVIEW_ADD_W: f32 = 56.0;
 pub const OVERVIEW_DRAG_THRESHOLD_PX: f64 = 8.0;
 
+/// Permanent 32px left workspace bar reserved width (matches `ringo-ui::panel::LEFT_BAR_WIDTH`).
+pub const OVERVIEW_LEFT_BAR_W: f32 = 32.0;
+
 /// Left-edge vertical row strip constants for Standard Mission Control Overview.
-pub const OVERVIEW_VSTRIP_X: f32 = 24.0;
+pub const OVERVIEW_VSTRIP_X: f32 = OVERVIEW_LEFT_BAR_W + 24.0;
 pub const OVERVIEW_VSTRIP_W: f32 = 132.0;
 pub const OVERVIEW_VSTRIP_PILL_H: f32 = 72.0;
 pub const OVERVIEW_VSTRIP_GAP: f32 = 14.0;
@@ -100,7 +103,7 @@ impl OverviewSpacesStripGeometry {
 
     pub fn contains_scroll_area(&self, rx: f32, ry: f32) -> bool {
         let right = self.add_x + self.add_w + 16.0;
-        rx >= (self.start_x - 16.0).max(0.0)
+        rx >= (self.start_x - 16.0).max(OVERVIEW_LEFT_BAR_W)
             && rx <= right
             && ry >= self.bar_y - 8.0
             && ry <= self.bar_y + self.pill_h + 28.0
@@ -116,7 +119,9 @@ pub fn compute_overview_spaces_strip(
     let mut gap = OVERVIEW_PILL_GAP;
     let add_w = OVERVIEW_ADD_W;
     let count = workspace_count.max(1);
-    let max_w = (out_w - 48.0).max(200.0);
+    let left_edge = OVERVIEW_LEFT_BAR_W;
+    let usable_w = (out_w - left_edge).max(248.0);
+    let max_w = (usable_w - 48.0).max(200.0);
     let mut total_w = count as f32 * pill_w + count as f32 * gap + add_w;
     if total_w > max_w {
         gap = 10.0;
@@ -124,7 +129,7 @@ pub fn compute_overview_spaces_strip(
         pill_w = (avail / count as f32).clamp(72.0, OVERVIEW_PILL_W);
         total_w = count as f32 * pill_w + count as f32 * gap + add_w;
     }
-    let start_x = ((out_w - total_w) * 0.5).max(24.0);
+    let start_x = left_edge + ((usable_w - total_w) * 0.5).max(24.0);
     let bar_y = OVERVIEW_BAR_Y;
     let add_x = start_x + count as f32 * (pill_w + gap);
     OverviewSpacesStripGeometry {
@@ -211,7 +216,7 @@ impl OverviewVerticalStripGeometry {
     }
 
     pub fn contains_scroll_area(&self, rx: f32, ry: f32) -> bool {
-        rx >= 0.0
+        rx >= (self.x - 16.0).max(OVERVIEW_LEFT_BAR_W)
             && rx <= self.x + self.pill_w + 20.0
             && ry >= self.start_y - 16.0
             && ry <= self.add_y + self.add_h + 24.0
@@ -370,7 +375,7 @@ pub fn compute_all_workspaces_grid(
     let add_row_h = 40.0_f32;
     let add_row_gap = 18.0_f32;
     let label_col_w = 64.0_f32;
-    let left_pad = 28.0_f32;
+    let left_pad = OVERVIEW_LEFT_BAR_W + 28.0_f32;
     let right_pad = 28.0_f32;
     let row_add_w = 48.0_f32;
     let col_gap = 20.0_f32;
@@ -2246,10 +2251,11 @@ fn draw_all_workspaces_overview(
     // niri-inspired zoomed-out backdrop scrim.
     pixmap.fill(Color::from_rgba8(14, 16, 24, 212));
 
+    let header_center_x = OVERVIEW_LEFT_BAR_W + (w - OVERVIEW_LEFT_BAR_W) * 0.5;
     draw_text_centered(
         pixmap,
         "仮想デスクトップ全体ビュー",
-        w * 0.5,
+        header_center_x,
         42.0,
         16.0,
         [244, 246, 252, 242],
@@ -2259,7 +2265,7 @@ fn draw_all_workspaces_overview(
     draw_text_centered(
         pixmap,
         "クリックで切替  •  ドラッグでウィンドウ移動  •  矢印キー移動  •  Super / Esc で閉じる",
-        w * 0.5,
+        header_center_x,
         64.0,
         11.5,
         [204, 210, 224, 185],
@@ -3090,6 +3096,13 @@ mod tests {
             strip.hit_test_drop(p0x + p0w + 8.0, p0y + p0h * 0.5),
             None
         );
+
+        let crowded = compute_overview_spaces_strip(1024.0, 12);
+        assert!(
+            crowded.start_x >= OVERVIEW_LEFT_BAR_W + 24.0,
+            "Crowded top Spaces strip ({}) must clear 32px left bar and 20px corner fillet",
+            crowded.start_x
+        );
     }
 
     #[test]
@@ -3261,6 +3274,15 @@ mod tests {
     #[test]
     fn overview_vertical_strip_clears_top_bar_and_hits_rows_close_and_add() {
         let vstrip = compute_overview_vertical_strip(1080.0, 2);
+        assert!(
+            vstrip.x >= OVERVIEW_LEFT_BAR_W + 24.0,
+            "Vertical row strip (x={}) must clear 32px left bar and 20px corner fillet",
+            vstrip.x
+        );
+        assert!(
+            !vstrip.contains_scroll_area(16.0, vstrip.start_y + 20.0),
+            "Left bar region (x < 32) must stay excluded from vstrip wheel scroll area"
+        );
         assert!(vstrip.start_y >= OVERVIEW_BAR_Y + OVERVIEW_PILL_H + 40.0);
         let (r0x, r0y, r0w, r0h) = vstrip.pill_rect(0);
         let (r1x, r1y, r1w, r1h) = vstrip.pill_rect(1);
@@ -3324,6 +3346,19 @@ mod tests {
         let grid = compute_all_workspaces_grid(1920.0, 1080.0, &workspaces);
         assert_eq!(grid.cells.len(), 3);
         assert_eq!(grid.row_add_buttons.len(), 2);
+        for &(_, lx, _) in &grid.row_labels {
+            assert!(
+                lx >= OVERVIEW_LEFT_BAR_W + 24.0,
+                "AllWorkspaces row label (lx={lx}) must clear 32px left bar"
+            );
+        }
+        for cell in &grid.cells {
+            assert!(
+                cell.x >= OVERVIEW_LEFT_BAR_W + 24.0,
+                "AllWorkspaces cell (x={}) must clear 32px left bar",
+                cell.x
+            );
+        }
         let c0 = grid.cell_for_workspace(0).unwrap();
         let c1 = grid.cell_for_workspace(1).unwrap();
         let c2 = grid.cell_for_workspace(2).unwrap();
