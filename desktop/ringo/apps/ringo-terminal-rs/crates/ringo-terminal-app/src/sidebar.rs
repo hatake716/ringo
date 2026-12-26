@@ -392,6 +392,7 @@ pub struct SidebarCallbacks {
     pub on_copy_path: Rc<dyn Fn(PathBuf)>,
     pub on_open_in_files: Rc<dyn Fn(PathBuf)>,
     pub on_refocus_terminal: Rc<dyn Fn()>,
+    pub on_prefs_changed: Rc<dyn Fn(bool, bool)>,
 }
 
 pub struct DirectorySidebar {
@@ -415,6 +416,8 @@ impl DirectorySidebar {
     pub fn new(
         initial_cwd: &Path,
         initial_show_siblings: bool,
+        initial_show_hidden: bool,
+        initial_visible: bool,
         accent: Rgb,
         dark: bool,
         callbacks: SidebarCallbacks,
@@ -451,7 +454,7 @@ impl DirectorySidebar {
         hidden_btn.add_css_class("flat");
         hidden_btn.add_css_class("ringo-term-sidebar-btn");
         hidden_btn.set_can_focus(false);
-        hidden_btn.set_active(false);
+        hidden_btn.set_active(initial_show_hidden);
         hidden_btn.set_tooltip_text(Some("隠しディレクトリを表示"));
 
         let refresh_btn = gtk::Button::from_icon_name("view-refresh-symbolic");
@@ -500,7 +503,7 @@ impl DirectorySidebar {
             user_expanded: RefCell::new(HashSet::new()),
             user_collapsed: RefCell::new(HashSet::new()),
             show_siblings: Cell::new(initial_show_siblings),
-            show_hidden: Cell::new(false),
+            show_hidden: Cell::new(initial_show_hidden),
             accent: Cell::new(accent),
             dark: Cell::new(dark),
             rendered_rows: RefCell::new(Vec::new()),
@@ -513,6 +516,7 @@ impl DirectorySidebar {
             siblings_btn.connect_toggled(move |b| {
                 if let Some(s) = weak.upgrade() {
                     s.show_siblings.set(b.is_active());
+                    (s.callbacks.on_prefs_changed)(s.show_siblings.get(), s.show_hidden.get());
                     s.refresh(true);
                     (s.callbacks.on_refocus_terminal)();
                 }
@@ -523,6 +527,7 @@ impl DirectorySidebar {
             hidden_btn.connect_toggled(move |b| {
                 if let Some(s) = weak.upgrade() {
                     s.show_hidden.set(b.is_active());
+                    (s.callbacks.on_prefs_changed)(s.show_siblings.get(), s.show_hidden.get());
                     s.refresh(false);
                     (s.callbacks.on_refocus_terminal)();
                 }
@@ -541,12 +546,22 @@ impl DirectorySidebar {
             });
         }
 
-        this.refresh(true);
+        if initial_visible {
+            this.refresh(true);
+        }
         this
     }
 
     pub fn widget(&self) -> &gtk::Widget {
         self.root.upcast_ref()
+    }
+
+    pub fn show_siblings(&self) -> bool {
+        self.show_siblings.get()
+    }
+
+    pub fn show_hidden(&self) -> bool {
+        self.show_hidden.get()
     }
 
     pub fn set_cwd(self: &Rc<Self>, cwd: &Path) {

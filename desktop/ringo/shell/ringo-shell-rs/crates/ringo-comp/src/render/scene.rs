@@ -19,9 +19,7 @@
 
 use ringo_ipc::RectI32;
 use smithay::backend::allocator::Fourcc;
-use smithay::backend::renderer::element::memory::{
-    MemoryRenderBuffer, MemoryRenderBufferRenderElement,
-};
+use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
 use smithay::backend::renderer::element::surface::{
     render_elements_from_surface_tree, WaylandSurfaceRenderElement, WaylandSurfaceTexture,
@@ -62,6 +60,7 @@ render_elements! {
     RescaledTexture=RescaleRenderElement<TextureRenderElement<GlesTexture>>,
     TransformedTexture=RelocateRenderElement<RescaleRenderElement<TextureRenderElement<GlesTexture>>>,
     Shader=TextureShaderElement,
+    RescaledShader=RescaleRenderElement<TextureShaderElement>,
     Solid=SolidColorRenderElement,
     Memory=MemoryRenderBufferRenderElement<GlesRenderer>,
     RescaledMemory=RescaleRenderElement<MemoryRenderBufferRenderElement<GlesRenderer>>,
@@ -127,12 +126,16 @@ impl GpuWallpaperCache {
     }
 }
 
-/// Strictly bounded cache of CPU-backed `MemoryRenderBuffer`s (cursor cache, 1 overlay)
-/// plus short-lived zero-copy GPU texture handles for closing animations.
+/// Strictly bounded cache of CPU-backed `MemoryRenderBuffer`s (cursor cache, SSD titlebars)
+/// plus zero-copy GPU texture handles for closing animations and GPU-resident overlays.
 pub struct SceneBufferCache {
     cursor_cache: CursorCache,
     decorations: DecorationCache,
-    overlay_buf: Option<(u64, MemoryRenderBuffer)>,
+    overlay_tex: Option<UploadedOverlay>,
+    overview_header_tex: Option<UploadedOverlay>,
+    overview_scrim_buffers: HashMap<String, SolidColorBuffer>,
+    overview_card_ids: Vec<Id>,
+    overview_card_fallback_buffers: Vec<SolidColorBuffer>,
     output_geo_cache: HashMap<String, (u32, u32)>,
     dim_buffers: HashMap<String, SolidColorBuffer>,
     live_windows: HashMap<u64, CachedSurfaceSnapshot>,
@@ -141,6 +144,21 @@ pub struct SceneBufferCache {
     closing_popups: HashMap<u64, CachedSurfaceSnapshot>,
     live_layers: HashMap<String, CachedSurfaceSnapshot>,
     closing_layers: HashMap<String, CachedSurfaceSnapshot>,
+}
+
+struct UploadedOverlay {
+    version: u64,
+    id: Id,
+    context_id: ContextId<GlesTexture>,
+    texture: GlesTexture,
+    width: u32,
+    height: u32,
+}
+
+impl UploadedOverlay {
+    fn matches(&self, version: u64, ctx: &ContextId<GlesTexture>) -> bool {
+        self.version == version && &self.context_id == ctx
+    }
 }
 
 impl Default for SceneBufferCache {
@@ -154,7 +172,11 @@ impl SceneBufferCache {
         Self {
             cursor_cache: CursorCache::new(),
             decorations: DecorationCache::new(),
-            overlay_buf: None,
+            overlay_tex: None,
+            overview_header_tex: None,
+            overview_scrim_buffers: HashMap::new(),
+            overview_card_ids: Vec::new(),
+            overview_card_fallback_buffers: Vec::new(),
             output_geo_cache: HashMap::new(),
             dim_buffers: HashMap::new(),
             live_windows: HashMap::new(),
@@ -167,17 +189,29 @@ impl SceneBufferCache {
     }
 
     pub fn clear_overlay(&mut self) {
-        self.overlay_buf = None;
+        self.overlay_tex = None;
+        self.overview_header_tex = None;
+        self.overview_card_fallback_buffers.clear();
+    }
+
+    pub fn clear_overview_gpu_state(&mut self, out_name: &str) {
+        self.overview_header_tex = None;
+        self.overview_scrim_buffers.remove(out_name);
+        self.overview_card_fallback_buffers.clear();
     }
 
     pub fn retain_outputs(&mut self, names: &[String]) {
         self.output_geo_cache.retain(|k, _| names.iter().any(|n| n == k));
         self.dim_buffers.retain(|k, _| names.iter().any(|n| n == k));
+        self.overview_scrim_buffers.retain(|k, _| names.iter().any(|n| n == k));
     }
 
     pub fn entry_count(&self) -> u64 {
         let mut n = self.cursor_cache.entry_count().max(1);
-        if self.overlay_buf.is_some() {
+        if self.overlay_tex.is_some() {
+            n += 1;
+        }
+        if self.overview_header_tex.is_some() {
             n += 1;
         }
         n
@@ -644,14 +678,14 @@ pub fn compose_output_elements(
             );
             elements.append(&mut lock_els);
         } else {
-            append_overlay_element(state, renderer, &out_name, out_geo_rect, scale, 1.0, None, cache, &mut elements);
+            append_overlay_element(state, renderer, &out_name, out_geo_rect, scale, 1.0, cache, &mut elements);
         }
         append_wallpaper_element(state, renderer, out_w, out_h, scale, gpu_wallpaper, &mut elements);
         apply_output_brightness(state, &out_name, out_geo, scale, cache, &mut elements);
         return elements;
     }
 
-    // Determine active workspace & Mission Control spatial zoom parameters for this output.
+    // Determine active workspace & unified 全体ビュー (AllWorkspaces) spatial camera homothety.
     let out_ws = state.workspace_for_output(&out_name);
     let ov_p = if state.animations.enabled {
         state.animations.overview_eased()
@@ -660,20 +694,10 @@ pub fn compose_output_elements(
     } else {
         0.0
     };
-    let effective_ov_mode = state.overlays.effective_overview_mode();
-    let mode_t = if state.animations.enabled {
-        state.animations.overview_mode_eased()
-    } else if effective_ov_mode == ringo_ipc::OverviewMode::AllWorkspaces {
-        1.0
-    } else {
-        0.0
-    };
-    let in_all_workspaces_render =
-        ov_p > 0.001 && effective_ov_mode == ringo_ipc::OverviewMode::AllWorkspaces;
-    let in_all_workspaces = ov_p > 0.001
-        && (effective_ov_mode == ringo_ipc::OverviewMode::AllWorkspaces || mode_t > 0.001);
+    let in_overview = state.overlays.overview_active
+        || (!state.overlays.any_active() && ov_p > 0.001);
 
-    let all_ws_layout = if in_all_workspaces {
+    let all_ws_layout = if in_overview {
         let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
         let ws_snaps = state.workspaces.snapshots(&win_ws);
         let grid = crate::render::overlay::compute_all_workspaces_grid(
@@ -681,64 +705,53 @@ pub fn compose_output_elements(
             out_h as f32,
             &ws_snaps,
         );
-        let (pivot_x, pivot_y) = grid
-            .cell_for_workspace(out_ws)
-            .map(|c| (c.x + c.w * 0.5, c.y + c.h * 0.5))
-            .unwrap_or((out_w as f32 * 0.5, out_h as f32 * 0.5));
+        let camera = compute_all_workspaces_camera(
+            out_w as f32,
+            out_h as f32,
+            grid.cell_for_workspace(out_ws),
+            ov_p,
+        );
         let mut mon_geos: HashMap<String, RectI32> = HashMap::new();
         for o in &state.outputs {
             if let Some(g) = state.space.output_geometry(o) {
                 mon_geos.insert(o.name(), RectI32::new(g.loc.x, g.loc.y, g.size.w, g.size.h));
             }
         }
-        Some((grid, mon_geos, (pivot_x, pivot_y)))
+        Some((grid, mon_geos, camera))
     } else {
-        None
-    };
-    let all_ws_zoom_override = if in_all_workspaces_render {
-        all_ws_layout.as_ref().map(|(_, _, (px, py))| {
-            let z = ringo_ipc::motion::lerp(1.08, 1.0, (ov_p * mode_t).clamp(0.0, 1.0));
-            (*px, *py, z)
-        })
-    } else {
+        cache.clear_overview_gpu_state(&out_name);
         None
     };
 
     // 3. Determine active/fading compositor overlay Z-band:
     //    - Modal Switcher & Snap Layouts draw ABOVE chrome (`Layer::Overlay` / `Layer::Top`).
-    //    - Mission Control Overview, App Grid, Tile Drag Preview & Snap Assist draw BELOW the
-    //      Top Menu Bar so the macOS Menu Bar stays crisp and interactive at top!
+    //    - 全体ビュー, App Grid, Tile Drag Preview & Snap Assist draw BELOW the Top Menu Bar so
+    //      the macOS Menu Bar & Left Workspace Bar stay crisp and interactive.
     let active_here = state.overlays.has_active_for_output(&out_name);
     let instant_here = state.overlays.is_instant_overlay_for_output(&out_name);
-    let is_overview_overlay = state.overlays.overview_active
-        || (!state.overlays.any_active() && state.animations.overview_progress() > 0.001);
-    let ov_alpha = if instant_here {
+    let ov_alpha = if in_overview {
+        ringo_ipc::motion::ease_out_quad((ov_p / 0.55).clamp(0.0, 1.0))
+    } else if instant_here {
         1.0
     } else if active_here {
         if state.animations.enabled {
-            if is_overview_overlay {
-                ringo_ipc::motion::ease_out_quad(state.animations.overview_progress()).max(0.02)
-            } else {
-                state.animations.overlay_eased().max(0.02)
-            }
+            state.animations.overlay_eased().max(0.02)
         } else {
             1.0
         }
     } else if state.animations.enabled {
-        if is_overview_overlay {
-            ringo_ipc::motion::ease_out_quad(state.animations.overview_progress())
-        } else {
-            state.animations.overlay_eased()
-        }
+        state.animations.overlay_eased()
     } else {
         0.0
     };
-    let should_draw_overlay = active_here || (ov_alpha > 0.005 && cache.overlay_buf.is_some());
+    let should_draw_overlay = in_overview
+        || active_here
+        || (ov_alpha > 0.005 && cache.overlay_tex.is_some());
     let overlay_above_chrome =
         state.overlays.switcher_active || state.overlays.snap_layout_modal.is_some();
 
     if should_draw_overlay && overlay_above_chrome {
-        append_overlay_element(state, renderer, &out_name, out_geo_rect, scale, ov_alpha, None, cache, &mut elements);
+        append_overlay_element(state, renderer, &out_name, out_geo_rect, scale, ov_alpha, cache, &mut elements);
     } else if !should_draw_overlay {
         cache.clear_overlay();
     }
@@ -765,13 +778,14 @@ pub fn compose_output_elements(
         Layer::Overlay,
         scale,
         now,
+        None,
         cache,
         &mut seen_popups,
         &mut seen_layers,
         &mut elements,
     );
 
-    // 5. Layer::Top (Top menu bar panel — stays crisp above Mission Control & hidden on fullscreen) + popups.
+    // 5. Layer::Top (Top menu bar panel — stays crisp above 全体ビュー & hidden on fullscreen) + popups.
     if !monitor_fullscreen {
         append_layer_elements(
             state,
@@ -781,6 +795,7 @@ pub fn compose_output_elements(
             Layer::Top,
             scale,
             now,
+            None,
             cache,
             &mut seen_popups,
             &mut seen_layers,
@@ -857,38 +872,8 @@ pub fn compose_output_elements(
                     outer_w,
                     outer_h,
                 );
-                let in_all_workspaces = state.overlays.effective_overview_mode()
-                    == ringo_ipc::OverviewMode::AllWorkspaces;
-                let over_strip = !in_all_workspaces
-                    && (matches!(
-                        drag.hovered_target,
-                        Some(
-                            crate::render::overlay::OverviewDropTarget::Workspace { .. }
-                                | crate::render::overlay::OverviewDropTarget::NewWorkspace { .. }
-                                | crate::render::overlay::OverviewDropTarget::NewWorkspaceInRow { .. }
-                                | crate::render::overlay::OverviewDropTarget::NewWorkspaceRow { .. }
-                        )
-                    ) || state
-                        .active_output()
-                        .and_then(|o| state.space.output_geometry(&o))
-                        .is_some_and(|g| {
-                            let rx = (drag.current_pointer.0 - g.loc.x as f64) as f32;
-                            let ry = (drag.current_pointer.1 - g.loc.y as f64) as f32;
-                            ry <= crate::render::overlay::OVERVIEW_BAR_Y
-                                + crate::render::overlay::OVERVIEW_PILL_H
-                                + 34.0
-                                || rx <= crate::render::overlay::OVERVIEW_VSTRIP_X
-                                    + crate::render::overlay::OVERVIEW_VSTRIP_W
-                                    + 24.0
-                        }));
                 let (center_local_x, center_local_y, eff_scale, alpha) =
-                    crate::render::overlay::compute_overview_drag_transform(
-                        drag,
-                        out_geo_rect,
-                        outer_w as f32,
-                        outer_h as f32,
-                        over_strip,
-                    );
+                    crate::render::overlay::compute_overview_drag_transform(drag, out_geo_rect);
                 let half_w = outer_w as f32 * eff_scale * 0.5;
                 let half_h = outer_h as f32 * eff_scale * 0.5;
                 if center_local_x + half_w >= -16.0
@@ -964,9 +949,23 @@ pub fn compose_output_elements(
         }
     }
 
-    // 5b. Below-chrome compositor overlays (Mission Control Overview scrim + window cutouts, App Grid,
-    //     Tile Drag Preview, Tiling Popup) render in front of client windows and behind the Menu Bar.
-    if should_draw_overlay && !overlay_above_chrome {
+    // 5b. Below-chrome compositor overlays:
+    //     - In 全体ビュー: Screen-space Header HUD (slides smoothly from under 32px Menu Bar),
+    //       then World-space Grid Chrome zoomed in lockstep with the camera homothety.
+    //     - Outside 全体ビュー: App Grid, Tile Drag Preview, Snap Assist.
+    if let Some((_, _, ref camera)) = all_ws_layout {
+        append_all_workspaces_chrome_elements(
+            state,
+            renderer,
+            &out_name,
+            out_geo_rect,
+            scale,
+            ov_p,
+            *camera,
+            cache,
+            &mut elements,
+        );
+    } else if should_draw_overlay && !overlay_above_chrome {
         append_overlay_element(
             state,
             renderer,
@@ -974,7 +973,6 @@ pub fn compose_output_elements(
             out_geo_rect,
             scale,
             ov_alpha,
-            all_ws_zoom_override,
             cache,
             &mut elements,
         );
@@ -1014,27 +1012,6 @@ pub fn compose_output_elements(
     // 6c. Active-viewport (and Spaces-transitioning) windows (topmost -> bottommost).
     let ws_transition = state.animations.workspace_progress_2d(now);
     let output_rects = state.ordered_output_rects();
-
-    // Compute Mission Control grid targets for live windows on THIS output (matching overlay.rs & input.rs).
-    let ov_window_ids: Vec<u64> = if ov_p > 0.001 && (!in_all_workspaces || mode_t < 0.999) {
-        state
-            .windows
-            .iter()
-            .filter(|win| {
-                win.workspace() == out_ws
-                    && !win.is_minimized()
-                    && !crate::wm::is_desktop_icons_window(&win.app_id())
-                    && win
-                        .meta
-                        .lock()
-                        .map(|m| m.monitor.is_empty() || m.monitor == out_name)
-                        .unwrap_or(true)
-            })
-            .map(|w| w.id)
-            .collect()
-    } else {
-        Vec::new()
-    };
 
     let pure_fullscreen_candidate = monitor_fullscreen
         && !should_draw_overlay
@@ -1077,7 +1054,7 @@ pub fn compose_output_elements(
                 return None;
             }
             let app_id = rw.app_id();
-            let (ws_offset_x, ws_offset_y) = if in_all_workspaces {
+            let (ws_offset_x, ws_offset_y) = if in_overview {
                 if crate::wm::is_desktop_icons_window(&app_id) {
                     return None;
                 }
@@ -1238,14 +1215,14 @@ pub fn compose_output_elements(
             }
         }
 
-        // Compose Map / Spotlight / Geometry + 2D Spaces slide + live Mission Control / AllWorkspaces spread.
+        // Compose Map / Spotlight / Geometry + 2D Spaces slide + unified 全体ビュー camera zoom.
         let mut tf = win_anim
             .as_ref()
             .map(|a| a.sample_transform(now, outer_rect_abs))
             .unwrap_or(SurfaceTransform::IDENTITY);
         tf.translate.0 += ws_offset_x;
         tf.translate.1 += ws_offset_y;
-        if let Some((ref grid, ref mon_geos, (pivot_x, pivot_y))) = all_ws_layout {
+        if let Some((ref grid, ref mon_geos, camera)) = all_ws_layout {
             let Some(cell) = grid.cell_for_workspace(win_ws) else {
                 continue;
             };
@@ -1264,65 +1241,29 @@ pub fn compose_output_elements(
                 win_ws == out_ws && (win_mon.is_empty() || win_mon == out_name);
             tf.pivot = (0.5, 0.5);
             if on_this_output_now {
-                let (dst_cx, dst_cy, dst_scale) = if mode_t < 0.999 {
-                    if let Some(ov_idx) = ov_window_ids.iter().position(|&id| id == win_id) {
-                        let slot = crate::render::overlay::compute_overview_window_slot(
-                            out_w as f32,
-                            out_h as f32,
-                            ov_idx,
-                            ov_window_ids.len(),
-                            outer_w as f32,
-                            outer_h as f32,
-                        );
-                        let slot_cx = slot.px + slot.pw * 0.5;
-                        let slot_cy = slot.py + slot.ph * 0.5;
-                        (
-                            ringo_ipc::motion::lerp(slot_cx, target_cx, mode_t),
-                            ringo_ipc::motion::lerp(slot_cy, target_cy, mode_t),
-                            ringo_ipc::motion::lerp(slot.scale, card_scale, mode_t),
-                        )
-                    } else {
-                        (target_cx, target_cy, card_scale)
-                    }
-                } else {
-                    (target_cx, target_cy, card_scale)
-                };
-                let s = ringo_ipc::motion::lerp(1.0, dst_scale, ov_p);
-                tf.scale_x *= s;
-                tf.scale_y *= s;
-                tf.translate.0 += (dst_cx - cur_cx) * ov_p;
-                tf.translate.1 += (dst_cy - cur_cy) * ov_p;
-            } else {
-                let z = ringo_ipc::motion::lerp(1.08, 1.0, (ov_p * mode_t).clamp(0.0, 1.0));
-                let wx = pivot_x + (target_cx - pivot_x) * z;
-                let wy = pivot_y + (target_cy - pivot_y) * z;
-                let s = (card_scale * z).max(0.02);
-                tf.scale_x *= s;
-                tf.scale_y *= s;
-                tf.translate.0 += wx - cur_cx;
-                tf.translate.1 += wy - cur_cy;
-                tf.alpha *= (ov_p * mode_t).clamp(0.0, 1.0);
-            }
-        } else if ov_p > 0.001 {
-            if let Some(ov_idx) = ov_window_ids.iter().position(|&id| id == win_id) {
-                let slot = crate::render::overlay::compute_overview_window_slot(
-                    out_w as f32,
-                    out_h as f32,
-                    ov_idx,
-                    ov_window_ids.len(),
-                    outer_w as f32,
-                    outer_h as f32,
-                );
-                let target_cx = slot.px + slot.pw * 0.5;
-                let target_cy = slot.py + slot.ph * 0.5;
-                let cur_cx = outer_rect_rel.x as f32 + outer_w as f32 * 0.5;
-                let cur_cy = outer_rect_rel.y as f32 + outer_h as f32 * 0.5;
-                let s = ringo_ipc::motion::lerp(1.0, slot.scale, ov_p);
-                tf.pivot = (0.5, 0.5);
+                let s = ringo_ipc::motion::lerp(1.0, card_scale, ov_p);
                 tf.scale_x *= s;
                 tf.scale_y *= s;
                 tf.translate.0 += (target_cx - cur_cx) * ov_p;
                 tf.translate.1 += (target_cy - cur_cy) * ov_p;
+            } else {
+                let wx = camera.pivot_x + (target_cx - camera.pivot_x) * camera.zoom;
+                let wy = camera.pivot_y + (target_cy - camera.pivot_y) * camera.zoom;
+                let s = (card_scale * camera.zoom).max(0.02);
+                let hw = outer_w as f32 * s * 0.5;
+                let hh = outer_h as f32 * s * 0.5;
+                if wx + hw < -32.0
+                    || wx - hw > out_w as f32 + 32.0
+                    || wy + hh < -32.0
+                    || wy - hh > out_h as f32 + 32.0
+                {
+                    continue;
+                }
+                tf.scale_x *= s;
+                tf.scale_y *= s;
+                tf.translate.0 += wx - cur_cx;
+                tf.translate.1 += wy - cur_cy;
+                tf.alpha *= ringo_ipc::motion::ease_out_quad((ov_p / 0.45).clamp(0.0, 1.0));
             }
         }
         if tf.alpha <= 0.002 {
@@ -1443,7 +1384,11 @@ pub fn compose_output_elements(
         }
     }
 
-    // 7. Layer::Bottom & Layer::Background (desktop icons, widgets).
+    // 7. Layer::Bottom & Layer::Background (desktop icons, widgets — transformed into active 全体ビュー card).
+    let desktop_overview_cam = all_ws_layout
+        .as_ref()
+        .filter(|_| ov_p > 0.001)
+        .map(|(_, _, cam)| (*cam, ov_p));
     append_layer_elements(
         state,
         renderer,
@@ -1452,6 +1397,7 @@ pub fn compose_output_elements(
         Layer::Bottom,
         scale,
         now,
+        desktop_overview_cam,
         cache,
         &mut seen_popups,
         &mut seen_layers,
@@ -1465,11 +1411,33 @@ pub fn compose_output_elements(
         Layer::Background,
         scale,
         now,
+        desktop_overview_cam,
         cache,
         &mut seen_popups,
         &mut seen_layers,
         &mut elements,
     );
+
+    // 7b & 7c. Ensure wallpaper GPU texture is ready, then push GPU per-card rounded miniature
+    //          wallpapers and GPU backdrop scrim for 全体ビュー (drawn above full-screen wallpaper).
+    ensure_wallpaper_uploaded(state, renderer, gpu_wallpaper);
+    if let Some((ref grid, _, camera)) = all_ws_layout {
+        append_all_workspaces_card_wallpapers_and_scrim(
+            state,
+            renderer,
+            shaders,
+            &out_name,
+            out_geo_rect,
+            out_ws,
+            ov_p,
+            grid,
+            camera,
+            scale,
+            cache,
+            gpu_wallpaper,
+            &mut elements,
+        );
+    }
 
     // Prune stale live snapshots and cached SSD titlebars for surfaces no longer on this output.
     cache.live_windows.retain(|id, _| seen_windows.contains(id));
@@ -1521,6 +1489,7 @@ fn append_layer_elements(
     layer: Layer,
     scale: Scale<f64>,
     now: Instant,
+    desktop_overview_cam: Option<(AllWorkspacesCamera, f32)>,
     cache: &mut SceneBufferCache,
     seen_popups: &mut HashSet<u64>,
     seen_layers: &mut HashSet<String>,
@@ -1604,11 +1573,27 @@ fn append_layer_elements(
         let layer_key = AnimationManager::layer_key(out_name, ns);
         seen_layers.insert(layer_key.clone());
         let layer_bounds = RectI32::new(geo.loc.x, geo.loc.y, geo.size.w.max(1), geo.size.h.max(1));
-        let layer_tf = state
+        let mut layer_tf = state
             .animations
             .get_layer_open(out_name, ns)
             .map(|a| a.sample_transform(now, layer_bounds))
             .unwrap_or(SurfaceTransform::IDENTITY);
+        if matches!(layer, Layer::Bottom | Layer::Background) {
+            if let Some((cam, ov_p)) = desktop_overview_cam {
+                let s_desk = ringo_ipc::motion::lerp(1.0, cam.grid_scale, ov_p);
+                let lx = layer_bounds.x as f32;
+                let ly = layer_bounds.y as f32;
+                layer_tf.pivot = (0.0, 0.0);
+                layer_tf.scale_x *= s_desk;
+                layer_tf.scale_y *= s_desk;
+                layer_tf.translate.0 = layer_tf.translate.0 * s_desk
+                    + cam.active_cell_x * ov_p
+                    + lx * (s_desk - 1.0);
+                layer_tf.translate.1 = layer_tf.translate.1 * s_desk
+                    + cam.active_cell_y * ov_p
+                    + ly * (s_desk - 1.0);
+            }
+        }
 
         let loc = geo.loc.to_f64().to_physical_precise_round(scale);
         let ls_els: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
@@ -1627,6 +1612,402 @@ fn append_layer_elements(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AllWorkspacesCamera {
+    pub pivot_x: f32,
+    pub pivot_y: f32,
+    pub zoom: f32,
+    pub grid_scale: f32,
+    pub active_cell_x: f32,
+    pub active_cell_y: f32,
+}
+
+pub(crate) fn compute_all_workspaces_camera(
+    out_w: f32,
+    out_h: f32,
+    active_cell: Option<&crate::render::overlay::AllWorkspacesCell>,
+    ov_p: f32,
+) -> AllWorkspacesCamera {
+    if let Some(c) = active_cell {
+        let g = (c.w / out_w.max(1.0)).clamp(0.06, 0.90);
+        let inv_one_minus_g = 1.0 / (1.0 - g).max(0.05);
+        let pivot_x = c.x * inv_one_minus_g;
+        let pivot_y = c.y * inv_one_minus_g;
+        let card_ratio = ringo_ipc::motion::lerp(1.0, g, ov_p);
+        let zoom = (card_ratio / g).max(0.5);
+        AllWorkspacesCamera {
+            pivot_x,
+            pivot_y,
+            zoom,
+            grid_scale: g,
+            active_cell_x: c.x,
+            active_cell_y: c.y,
+        }
+    } else {
+        AllWorkspacesCamera {
+            pivot_x: out_w * 0.5,
+            pivot_y: out_h * 0.5,
+            zoom: ringo_ipc::motion::lerp(1.25, 1.0, ov_p).max(0.5),
+            grid_scale: 0.5,
+            active_cell_x: 0.0,
+            active_cell_y: 0.0,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_all_workspaces_chrome_elements(
+    state: &mut RingoState,
+    renderer: &mut GlesRenderer,
+    out_name: &str,
+    out_geo: RectI32,
+    scale: Scale<f64>,
+    ov_p: f32,
+    camera: AllWorkspacesCamera,
+    cache: &mut SceneBufferCache,
+    out: &mut Vec<RingoRenderElement>,
+) {
+    let out_w = out_geo.width.max(1) as u32;
+    let ctx_id = renderer.context_id();
+    let mut uploaded_first_frame = false;
+
+    if state.overlays.overview_active {
+        let out_ws = state.workspace_for_output(out_name);
+        let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let ws_snaps = state.workspaces.snapshots(&win_ws);
+        let win_snaps: Vec<_> = state
+            .windows
+            .iter()
+            .map(|w| w.snapshot(state.focused_window_id, None))
+            .collect();
+        let accent = state.glass_config.accent_hex.clone();
+        let appearance = state.glass_config.appearance;
+
+        if let Some(hdr) = state.overlays.ensure_overview_header_rasterized(
+            out_name,
+            out_w,
+            appearance,
+            &accent,
+            &mut state.font_system,
+            &mut state.swash_cache,
+        ) {
+            let need_upload = cache
+                .overview_header_tex
+                .as_ref()
+                .is_none_or(|t| !t.matches(hdr.version, &ctx_id));
+            if need_upload {
+                let size = Size::<i32, BufferCoord>::from((hdr.width as i32, hdr.height as i32));
+                match renderer.import_memory(&hdr.rgba, Fourcc::Abgr8888, size, false) {
+                    Ok(texture) => {
+                        cache.overview_header_tex = Some(UploadedOverlay {
+                            version: hdr.version,
+                            id: Id::new(),
+                            context_id: ctx_id.clone(),
+                            texture,
+                            width: hdr.width,
+                            height: hdr.height,
+                        });
+                        uploaded_first_frame = true;
+                    }
+                    Err(err) => {
+                        tracing::warn!("failed to upload overview header texture: {err}");
+                    }
+                }
+            }
+        }
+
+        if let Some(surf) = state.overlays.ensure_rasterized(
+            out_name,
+            out_geo,
+            appearance,
+            &ws_snaps,
+            out_ws,
+            &win_snaps,
+            &accent,
+            &mut state.font_system,
+            &mut state.swash_cache,
+        ) {
+            let need_upload = cache
+                .overlay_tex
+                .as_ref()
+                .is_none_or(|t| !t.matches(surf.version, &ctx_id));
+            if need_upload {
+                let size = Size::<i32, BufferCoord>::from((surf.width as i32, surf.height as i32));
+                match renderer.import_memory(&surf.rgba, Fourcc::Abgr8888, size, false) {
+                    Ok(texture) => {
+                        cache.overlay_tex = Some(UploadedOverlay {
+                            version: surf.version,
+                            id: Id::new(),
+                            context_id: ctx_id.clone(),
+                            texture,
+                            width: surf.width,
+                            height: surf.height,
+                        });
+                        uploaded_first_frame = true;
+                    }
+                    Err(err) => {
+                        tracing::warn!("failed to upload overview grid texture: {err}");
+                    }
+                }
+            }
+        }
+    }
+
+    if uploaded_first_frame {
+        state
+            .animations
+            .mark_overview_first_frame_ready(Instant::now());
+    }
+
+    let hdr_alpha = ringo_ipc::motion::ease_out_quad(ov_p.clamp(0.0, 1.0));
+    if hdr_alpha > 0.002 {
+        if let Some(hdr_tex) = &cache.overview_header_tex {
+            if hdr_tex.context_id == ctx_id {
+                let hdr_y = crate::render::overlay::OVERVIEW_HEADER_Y
+                    + ringo_ipc::motion::lerp(-14.0, 0.0, ov_p);
+                let loc_phys = Point::<f64, Logical>::from((0.0, hdr_y as f64)).to_physical(scale);
+                let dst_sz: Size<i32, Logical> =
+                    (hdr_tex.width as i32, hdr_tex.height as i32).into();
+                let elem = TextureRenderElement::from_static_texture(
+                    hdr_tex.id.clone(),
+                    ctx_id.clone(),
+                    loc_phys,
+                    hdr_tex.texture.clone(),
+                    1,
+                    Transform::Normal,
+                    Some(hdr_alpha),
+                    None,
+                    Some(dst_sz),
+                    None,
+                    Kind::Unspecified,
+                );
+                out.push(elem.into());
+            }
+        }
+    }
+
+    let grid_alpha = ringo_ipc::motion::ease_out_quad((ov_p / 0.55).clamp(0.0, 1.0));
+    if grid_alpha > 0.002 {
+        if let Some(grid_tex) = &cache.overlay_tex {
+            if grid_tex.context_id == ctx_id {
+                let dst_sz: Size<i32, Logical> =
+                    (grid_tex.width as i32, grid_tex.height as i32).into();
+                let elem = TextureRenderElement::from_static_texture(
+                    grid_tex.id.clone(),
+                    ctx_id,
+                    (0.0, 0.0),
+                    grid_tex.texture.clone(),
+                    1,
+                    Transform::Normal,
+                    Some(grid_alpha),
+                    None,
+                    Some(dst_sz),
+                    None,
+                    Kind::Unspecified,
+                );
+                if (camera.zoom - 1.0).abs() > 1e-4 {
+                    let origin_phys: Point<i32, Physical> = Point::<f64, Logical>::from((
+                        camera.pivot_x as f64,
+                        camera.pivot_y as f64,
+                    ))
+                    .to_physical_precise_round(scale);
+                    out.push(
+                        RescaleRenderElement::from_element(
+                            elem,
+                            origin_phys,
+                            Scale::from(camera.zoom as f64),
+                        )
+                        .into(),
+                    );
+                } else {
+                    out.push(elem.into());
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_all_workspaces_card_wallpapers_and_scrim(
+    state: &RingoState,
+    renderer: &GlesRenderer,
+    shaders: &RingoShaders,
+    out_name: &str,
+    out_geo: RectI32,
+    out_ws: usize,
+    ov_p: f32,
+    grid: &crate::render::overlay::AllWorkspacesGridGeometry,
+    camera: AllWorkspacesCamera,
+    scale: Scale<f64>,
+    cache: &mut SceneBufferCache,
+    gpu_wallpaper: &GpuWallpaperCache,
+    out: &mut Vec<RingoRenderElement>,
+) {
+    let out_w = out_geo.width.max(1) as f32;
+    let out_h = out_geo.height.max(1) as f32;
+    let ctx_id = renderer.context_id();
+    let origin_phys: Point<i32, Physical> =
+        Point::<f64, Logical>::from((camera.pivot_x as f64, camera.pivot_y as f64))
+            .to_physical_precise_round(scale);
+    let accent = ringo_common::color::parse_hex_rgb(&state.glass_config.accent_hex)
+        .unwrap_or([10, 132, 255]);
+    let ac_r = accent[0] as f32 / 255.0;
+    let ac_g = accent[1] as f32 / 255.0;
+    let ac_b = accent[2] as f32 / 255.0;
+    let inactive_alpha = ringo_ipc::motion::ease_out_quad((ov_p / 0.45).clamp(0.0, 1.0));
+    let p_clamped = ov_p.clamp(0.0, 1.0);
+
+    while cache.overview_card_ids.len() < grid.cells.len() {
+        cache.overview_card_ids.push(Id::new());
+    }
+
+    // Step 7b: GPU per-card rounded miniature wallpapers (front-to-back above backdrop scrim).
+    if let Some(wp) = &gpu_wallpaper.entry {
+        cache.overview_card_fallback_buffers.clear();
+        let iw = wp.width.max(1) as f64;
+        let ih = wp.height.max(1) as f64;
+        let out_aspect = out_w as f64 / out_h as f64;
+        let img_aspect = iw / ih;
+        let src = if img_aspect > out_aspect {
+            let crop_w = ih * out_aspect;
+            Rectangle::new(((iw - crop_w) * 0.5, 0.0).into(), (crop_w, ih).into())
+        } else {
+            let crop_h = iw / out_aspect;
+            Rectangle::new((0.0, (ih - crop_h) * 0.5).into(), (iw, crop_h).into())
+        };
+        let uv_rect = [
+            (src.loc.x / iw) as f32,
+            (src.loc.y / ih) as f32,
+            (src.size.w / iw) as f32,
+            (src.size.h / ih) as f32,
+        ];
+        let y_sign = if wp.texture.is_y_inverted() { -1.0_f32 } else { 1.0_f32 };
+        let use_zoom = (camera.zoom - 1.0).abs() > 1e-4;
+
+        for (idx, cell) in grid.cells.iter().enumerate() {
+            let sx = camera.pivot_x + (cell.x - camera.pivot_x) * camera.zoom;
+            let sy = camera.pivot_y + (cell.y - camera.pivot_y) * camera.zoom;
+            let sw = cell.w * camera.zoom;
+            let sh = cell.h * camera.zoom;
+            if sx + sw < -16.0 || sx > out_w + 16.0 || sy + sh < -16.0 || sy > out_h + 16.0 {
+                continue;
+            }
+            let is_active = cell.flat_index == out_ws;
+            let card_alpha = if is_active { 1.0 } else { inactive_alpha };
+            if card_alpha <= 0.002 {
+                continue;
+            }
+
+            let card_loc_phys =
+                Point::<f64, Logical>::from((cell.x as f64, cell.y as f64)).to_physical(scale);
+            let card_w_i = cell.w.round().max(1.0) as i32;
+            let card_h_i = cell.h.round().max(1.0) as i32;
+            let dst_size: Size<i32, Logical> = (card_w_i, card_h_i).into();
+
+            let tex_el = TextureRenderElement::from_static_texture(
+                cache.overview_card_ids[idx].clone(),
+                ctx_id.clone(),
+                card_loc_phys,
+                wp.texture.clone(),
+                1,
+                Transform::Normal,
+                Some(card_alpha),
+                Some(src),
+                Some(dst_size),
+                None,
+                Kind::Unspecified,
+            );
+            let border_color = if is_active {
+                [ac_r, ac_g, ac_b, 0.55 * p_clamped]
+            } else {
+                [1.0, 1.0, 1.0, 0.22 * p_clamped]
+            };
+            let border_width = if is_active { 1.5 } else { 1.0 } / camera.zoom.max(1.0);
+            let corner_radius = (13.5 * p_clamped) / camera.zoom.max(1.0);
+            let shader_el = TextureShaderElement::new(
+                tex_el,
+                shaders.rounded_corner.clone(),
+                vec![
+                    Uniform::new("geo_size", [card_w_i as f32, card_h_i as f32]),
+                    Uniform::new("corner_radius", corner_radius),
+                    Uniform::new("border_color", border_color),
+                    Uniform::new("border_width", border_width),
+                    Uniform::new("smoothing", 0.55_f32),
+                    Uniform::new("uv_rect", uv_rect),
+                    Uniform::new("y_sign", y_sign),
+                    Uniform::new("ssd_attached", 0.0_f32),
+                ],
+            );
+            if use_zoom {
+                out.push(
+                    RescaleRenderElement::from_element(
+                        shader_el,
+                        origin_phys,
+                        Scale::from(camera.zoom as f64),
+                    )
+                    .into(),
+                );
+            } else {
+                out.push(shader_el.into());
+            }
+        }
+    } else {
+        cache
+            .overview_card_fallback_buffers
+            .resize_with(grid.cells.len(), || {
+                SolidColorBuffer::new((16, 16), [0.12, 0.14, 0.18, 1.0])
+            });
+        for (idx, cell) in grid.cells.iter().enumerate() {
+            let sx = camera.pivot_x + (cell.x - camera.pivot_x) * camera.zoom;
+            let sy = camera.pivot_y + (cell.y - camera.pivot_y) * camera.zoom;
+            let sw = cell.w * camera.zoom;
+            let sh = cell.h * camera.zoom;
+            if sx + sw < -16.0 || sx > out_w + 16.0 || sy + sh < -16.0 || sy > out_h + 16.0 {
+                continue;
+            }
+            let is_active = cell.flat_index == out_ws;
+            let card_alpha = if is_active { 1.0 } else { inactive_alpha };
+            if card_alpha <= 0.002 {
+                continue;
+            }
+            let buf = &mut cache.overview_card_fallback_buffers[idx];
+            let sz: Size<i32, Logical> =
+                (sw.round().max(1.0) as i32, sh.round().max(1.0) as i32).into();
+            buf.update(
+                sz,
+                [0.12 * card_alpha, 0.14 * card_alpha, 0.18 * card_alpha, card_alpha],
+            );
+            let loc =
+                Point::<f64, Logical>::from((sx as f64, sy as f64)).to_physical_precise_round(scale);
+            out.push(
+                SolidColorRenderElement::from_buffer(buf, loc, scale, 1.0, Kind::Unspecified).into(),
+            );
+        }
+    }
+
+    // Step 7c: GPU backdrop scrim between card wallpapers (above) and full-screen wallpaper (below).
+    let scrim_alpha = match state.glass_config.appearance {
+        ringo_ipc::AppearanceMode::Dark => 0.78,
+        ringo_ipc::AppearanceMode::Light => 0.62,
+    } * ringo_ipc::motion::ease_out_quad(p_clamped);
+    if scrim_alpha > 0.002 {
+        let (sr, sg, sb) = match state.glass_config.appearance {
+            ringo_ipc::AppearanceMode::Dark => (11.0 / 255.0, 13.0 / 255.0, 20.0 / 255.0),
+            ringo_ipc::AppearanceMode::Light => (20.0 / 255.0, 24.0 / 255.0, 34.0 / 255.0),
+        };
+        let scrim_color = [sr * scrim_alpha, sg * scrim_alpha, sb * scrim_alpha, scrim_alpha];
+        let scrim_size: Size<i32, Logical> = (out_geo.width.max(1), out_geo.height.max(1)).into();
+        let buf = cache
+            .overview_scrim_buffers
+            .entry(out_name.to_string())
+            .or_insert_with(|| SolidColorBuffer::new(scrim_size, scrim_color));
+        buf.update(scrim_size, scrim_color);
+        out.push(
+            SolidColorRenderElement::from_buffer(buf, (0, 0), scale, 1.0, Kind::Unspecified).into(),
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_overlay_element(
     state: &mut RingoState,
@@ -1635,12 +2016,12 @@ fn append_overlay_element(
     out_geo: RectI32,
     scale: Scale<f64>,
     overlay_alpha: f32,
-    zoom_override: Option<(f32, f32, f32)>,
     cache: &mut SceneBufferCache,
     out: &mut Vec<RingoRenderElement>,
 ) {
     let out_w = out_geo.width.max(1) as u32;
     let out_h = out_geo.height.max(1) as u32;
+    let ctx_id = renderer.context_id();
     if state.overlays.has_active_for_output(out_name) {
         let out_ws = state.workspace_for_output(out_name);
         let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
@@ -1673,65 +2054,68 @@ fn append_overlay_element(
             &mut state.swash_cache,
         ) {
             let need_upload = cache
-                .overlay_buf
+                .overlay_tex
                 .as_ref()
-                .is_none_or(|(ver, _)| *ver != surf.version);
+                .is_none_or(|t| !t.matches(surf.version, &ctx_id));
             if need_upload {
-                let buf = MemoryRenderBuffer::from_slice(
-                    &surf.rgba,
-                    Fourcc::Abgr8888,
-                    (surf.width as i32, surf.height as i32),
-                    1,
-                    Transform::Normal,
-                    None,
-                );
-                cache.overlay_buf = Some((surf.version, buf));
+                let size = Size::<i32, BufferCoord>::from((surf.width as i32, surf.height as i32));
+                match renderer.import_memory(&surf.rgba, Fourcc::Abgr8888, size, false) {
+                    Ok(texture) => {
+                        cache.overlay_tex = Some(UploadedOverlay {
+                            version: surf.version,
+                            id: Id::new(),
+                            context_id: ctx_id.clone(),
+                            texture,
+                            width: surf.width,
+                            height: surf.height,
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!("failed to upload overlay texture to GPU: {err}");
+                    }
+                }
             }
         }
     }
 
-    if let Some((_, buf)) = &cache.overlay_buf {
+    if let Some(tex) = &cache.overlay_tex {
+        if tex.context_id != ctx_id {
+            return;
+        }
         let alpha = overlay_alpha.clamp(0.0, 1.0);
         if alpha <= 0.002 {
             return;
         }
-        if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-            renderer,
+        let dst_sz: Size<i32, Logical> = (tex.width as i32, tex.height as i32).into();
+        let elem = TextureRenderElement::from_static_texture(
+            tex.id.clone(),
+            ctx_id,
             (0.0, 0.0),
-            buf,
+            tex.texture.clone(),
+            1,
+            Transform::Normal,
             Some(alpha),
             None,
+            Some(dst_sz),
             None,
             Kind::Unspecified,
-        ) {
-            let (px, py, s) = if let Some((zx, zy, zs)) = zoom_override {
-                (zx as f64, zy as f64, zs.max(0.05) as f64)
-            } else {
-                (
-                    out_w as f64 * 0.5,
-                    out_h as f64 * 0.5,
-                    ringo_ipc::motion::lerp(0.985, 1.0, alpha) as f64,
-                )
-            };
-            if (s - 1.0).abs() > 1e-4 {
-                let center_phys: Point<i32, Physical> = Point::<f64, Logical>::from((px, py))
+        );
+        let s = ringo_ipc::motion::lerp(0.985, 1.0, alpha) as f64;
+        if (s - 1.0).abs() > 1e-4 {
+            let center_phys: Point<i32, Physical> =
+                Point::<f64, Logical>::from((out_w as f64 * 0.5, out_h as f64 * 0.5))
                     .to_physical_precise_round(scale);
-                out.push(RescaleRenderElement::from_element(elem, center_phys, Scale::from(s)).into());
-            } else {
-                out.push(elem.into());
-            }
+            out.push(RescaleRenderElement::from_element(elem, center_phys, Scale::from(s)).into());
+        } else {
+            out.push(elem.into());
         }
     }
 }
 
-fn append_wallpaper_element(
+fn ensure_wallpaper_uploaded(
     state: &mut RingoState,
     renderer: &mut GlesRenderer,
-    out_w: u32,
-    out_h: u32,
-    scale: Scale<f64>,
     gpu_wallpaper: &mut GpuWallpaperCache,
-    out: &mut Vec<RingoRenderElement>,
 ) {
     if !state.wallpaper.has_wallpaper() {
         gpu_wallpaper.clear();
@@ -1750,7 +2134,7 @@ fn append_wallpaper_element(
                     gpu_wallpaper.entry = Some(UploadedWallpaper {
                         generation: gen,
                         id: Id::new(),
-                        context_id: ctx_id.clone(),
+                        context_id: ctx_id,
                         texture,
                         width: w,
                         height: h,
@@ -1762,6 +2146,19 @@ fn append_wallpaper_element(
             }
         }
     }
+}
+
+fn append_wallpaper_element(
+    state: &mut RingoState,
+    renderer: &mut GlesRenderer,
+    out_w: u32,
+    out_h: u32,
+    scale: Scale<f64>,
+    gpu_wallpaper: &mut GpuWallpaperCache,
+    out: &mut Vec<RingoRenderElement>,
+) {
+    ensure_wallpaper_uploaded(state, renderer, gpu_wallpaper);
+    let ctx_id = renderer.context_id();
     if let Some(wp) = &gpu_wallpaper.entry {
         let iw = wp.width.max(1) as f64;
         let ih = wp.height.max(1) as f64;
@@ -2132,5 +2529,66 @@ mod tests {
             ),
             Some((0.0, -1128.0))
         );
+    }
+
+    #[test]
+    fn all_workspaces_camera_homothety_matches_full_screen_and_grid_endpoints() {
+        use crate::render::overlay::AllWorkspacesCell;
+
+        let out_w = 1920.0_f32;
+        let out_h = 1080.0_f32;
+        let c0 = AllWorkspacesCell {
+            row: 0,
+            col: 0,
+            flat_index: 0,
+            x: 240.0,
+            y: 180.0,
+            w: 640.0,
+            h: 360.0,
+        };
+        let c1 = AllWorkspacesCell {
+            row: 0,
+            col: 1,
+            flat_index: 1,
+            x: c0.x + c0.w + 20.0,
+            y: c0.y,
+            w: c0.w,
+            h: c0.h,
+        };
+
+        let xform = |cam: AllWorkspacesCamera, x: f32, y: f32| -> (f32, f32) {
+            (
+                cam.pivot_x + (x - cam.pivot_x) * cam.zoom,
+                cam.pivot_y + (y - cam.pivot_y) * cam.zoom,
+            )
+        };
+
+        // At ov_p = 0.0, active cell c0 fills exact [0..1920, 0..1080].
+        let cam0 = compute_all_workspaces_camera(out_w, out_h, Some(&c0), 0.0);
+        let (x0, y0) = xform(cam0, c0.x, c0.y);
+        let (x0_end, y0_end) = xform(cam0, c0.x + c0.w, c0.y + c0.h);
+        assert!(x0.abs() < 1e-3 && y0.abs() < 1e-3, "got ({x0}, {y0})");
+        assert!(
+            (x0_end - out_w).abs() < 1e-2 && (y0_end - out_h).abs() < 1e-2,
+            "got ({x0_end}, {y0_end})"
+        );
+
+        // At ov_p = 0.5, active cell is smoothly intermediate and adjacent card stays separated.
+        let cam_mid = compute_all_workspaces_camera(out_w, out_h, Some(&c0), 0.5);
+        let (xm, _) = xform(cam_mid, c0.x, c0.y);
+        let (xm_end, _) = xform(cam_mid, c0.x + c0.w, c0.y + c0.h);
+        let (x1m, _) = xform(cam_mid, c1.x, c1.y);
+        let wm = xm_end - xm;
+        assert!(wm > c0.w && wm < out_w, "mid width={wm}");
+        assert!(
+            (x1m - xm_end - 20.0 * cam_mid.zoom).abs() < 1e-2,
+            "gap must scale rigidly with camera zoom"
+        );
+
+        // At ov_p = 1.0, camera zoom == 1.0 and coordinates match exact grid layout.
+        let cam1 = compute_all_workspaces_camera(out_w, out_h, Some(&c0), 1.0);
+        assert!((cam1.zoom - 1.0).abs() < 1e-5);
+        let (x1, y1) = xform(cam1, c0.x, c0.y);
+        assert!((x1 - c0.x).abs() < 1e-4 && (y1 - c0.y).abs() < 1e-4);
     }
 }

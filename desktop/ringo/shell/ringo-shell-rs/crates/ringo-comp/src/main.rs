@@ -183,7 +183,7 @@ fn main() {
         || std::env::var_os("RINGO_FORCE_DBUS").is_some()
         || std::env::var_os("RINGO_HEADLESS_DBUS").is_some()
     {
-        let dh = DbusHandle::start();
+        let dh = DbusHandle::start(kind == BackendKind::Udev);
         state.dbus_tx = Some(dh.event_tx);
         state.dbus_signal_tx = Some(dh.signal_tx);
         state.dbus_rx = Some(dh.rx);

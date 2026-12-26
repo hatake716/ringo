@@ -4,7 +4,8 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -72,6 +73,72 @@ pub fn retire_legacy_extension(app_root: &Path) {
     let _ = fs::rename(&old, &target);
 }
 
+/// Atomically installs a Chromium Native Messaging host manifest inside `<profile>/NativeMessagingHosts`.
+pub fn install_native_messaging_host(
+    profile: &Path,
+    host_name: &str,
+    description: &str,
+    binary_path: &str,
+    allowed_origin: &str,
+    refuse_symlinks: bool,
+) -> Result<(), String> {
+    if host_name.is_empty()
+        || host_name.contains('/')
+        || host_name.contains('\\')
+        || host_name.contains("..")
+    {
+        return Err("Invalid native messaging host name.".to_string());
+    }
+    if binary_path.is_empty() || !Path::new(binary_path).is_absolute() {
+        return Err("Native messaging host binary path must be absolute.".to_string());
+    }
+    if allowed_origin.is_empty() {
+        return Err("Allowed origin must not be empty.".to_string());
+    }
+
+    let hosts_dir = profile.join("NativeMessagingHosts");
+    ensure_private_dir(&hosts_dir, refuse_symlinks)?;
+
+    let target = hosts_dir.join(format!("{host_name}.json"));
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if refuse_symlinks && meta.file_type().is_symlink() {
+            return Err(format!(
+                "Path {} is a symlink. Refusing to overwrite.",
+                target.display()
+            ));
+        }
+        if meta.is_dir() {
+            return Err(format!("Path {} is a directory.", target.display()));
+        }
+    }
+
+    let manifest = serde_json::json!({
+        "name": host_name,
+        "description": description,
+        "path": binary_path,
+        "type": "stdio",
+        "allowed_origins": [allowed_origin],
+    });
+    let encoded = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())? + "\n";
+
+    let tmp = hosts_dir.join(format!(".{host_name}.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
+    file.write_all(encoded.as_bytes())
+        .map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    drop(file);
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub fn exec_command(command: &[String]) -> i32 {
     if command.is_empty() {
         return 1;
@@ -113,6 +180,17 @@ pub fn build_standard_command(spec: &StandardAppSpec, chromium: &str, profile: &
 }
 
 pub fn run_standard_app(spec: StandardAppSpec, argv: &[OsString]) -> ExitCode {
+    run_standard_app_with_prepare(spec, argv, |_| Ok(()))
+}
+
+pub fn run_standard_app_with_prepare<F>(
+    spec: StandardAppSpec,
+    argv: &[OsString],
+    on_profile: F,
+) -> ExitCode
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
     let mut show_version = false;
     let mut print_command = false;
 
@@ -153,6 +231,10 @@ pub fn run_standard_app(spec: StandardAppSpec, argv: &[OsString]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if let Err(err) = on_profile(&profile) {
+        eprintln!("起動準備に失敗しました: {err}");
+        return ExitCode::from(1);
+    }
     if spec.retire_legacy_ext {
         retire_legacy_extension(&app_root);
     }
@@ -246,5 +328,99 @@ mod tests {
         retire_legacy_extension(&app_root2);
         assert!(fs::symlink_metadata(&sym).unwrap().file_type().is_symlink());
         assert!(!app_root2.join("extension.disabled").exists());
+    }
+
+    #[test]
+    fn install_native_messaging_host_creates_manifest_and_refuses_symlinks() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let profile = td.path().join("profile");
+        fs::create_dir_all(&profile).unwrap();
+
+        install_native_messaging_host(
+            &profile,
+            "org.ringo.youtube_theme",
+            "Theme host",
+            "/nix/store/demo/bin/youtube-theme-host",
+            "chrome-extension://khlcddhgakjekeiknonhjibaipkikdjg/",
+            true,
+        )
+        .expect("install");
+
+        let hosts_dir = profile.join("NativeMessagingHosts");
+        let manifest_path = hosts_dir.join("org.ringo.youtube_theme.json");
+        assert_eq!(
+            fs::metadata(&hosts_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&manifest_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(parsed["name"], "org.ringo.youtube_theme");
+        assert_eq!(parsed["path"], "/nix/store/demo/bin/youtube-theme-host");
+        assert_eq!(parsed["type"], "stdio");
+        assert_eq!(
+            parsed["allowed_origins"][0],
+            "chrome-extension://khlcddhgakjekeiknonhjibaipkikdjg/"
+        );
+
+        // Idempotent update overwrites cleanly.
+        install_native_messaging_host(
+            &profile,
+            "org.ringo.youtube_theme",
+            "Theme host",
+            "/nix/store/demo2/bin/youtube-theme-host",
+            "chrome-extension://khlcddhgakjekeiknonhjibaipkikdjg/",
+            true,
+        )
+        .expect("update");
+        let parsed2: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(parsed2["path"], "/nix/store/demo2/bin/youtube-theme-host");
+
+        // Relative binary path rejected.
+        assert!(install_native_messaging_host(
+            &profile,
+            "org.ringo.youtube_theme",
+            "Theme host",
+            "relative/bin",
+            "chrome-extension://khlcddhgakjekeiknonhjibaipkikdjg/",
+            true,
+        )
+        .is_err());
+
+        // Symlink target manifest rejected.
+        fs::remove_file(&manifest_path).unwrap();
+        let outside = td.path().join("outside.json");
+        fs::write(&outside, "{}").unwrap();
+        symlink(&outside, &manifest_path).unwrap();
+        assert!(install_native_messaging_host(
+            &profile,
+            "org.ringo.youtube_theme",
+            "Theme host",
+            "/nix/store/demo/bin/youtube-theme-host",
+            "chrome-extension://khlcddhgakjekeiknonhjibaipkikdjg/",
+            true,
+        )
+        .is_err());
+
+        // Symlink NativeMessagingHosts directory rejected.
+        let profile2 = td.path().join("profile2");
+        fs::create_dir_all(&profile2).unwrap();
+        let real_dir = td.path().join("real-hosts");
+        fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, profile2.join("NativeMessagingHosts")).unwrap();
+        assert!(install_native_messaging_host(
+            &profile2,
+            "org.ringo.youtube_theme",
+            "Theme host",
+            "/nix/store/demo/bin/youtube-theme-host",
+            "chrome-extension://khlcddhgakjekeiknonhjibaipkikdjg/",
+            true,
+        )
+        .is_err());
     }
 }

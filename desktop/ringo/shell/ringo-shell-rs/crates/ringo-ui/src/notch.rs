@@ -87,7 +87,7 @@ pub fn overview_action_meta() -> (&'static str, &'static str, &'static str) {
     (
         "全体ビュー",
         "view-grid-symbolic",
-        "仮想デスクトップ全体ビューを開く (Super×2)",
+        "仮想デスクトップ全体ビューを開く (Super)",
     )
 }
 

@@ -1,9 +1,15 @@
 //! Chromium app-mode launcher for YouTube Desktop (`org.nixos.YouTubeDesktop`).
 
 use std::ffi::OsString;
+use std::path::Path;
 use std::process::ExitCode;
 
-use web_launchers_rs::{StandardAppSpec, run_standard_app};
+use web_launchers_rs::{
+    StandardAppSpec, install_native_messaging_host, run_standard_app_with_prepare,
+};
+
+const YOUTUBE_EXT_ORIGIN: &str = "chrome-extension://khlcddhgakjekeiknonhjibaipkikdjg/";
+const YOUTUBE_THEME_HOST_NAME: &str = "org.ringo.youtube_theme";
 
 fn main() -> ExitCode {
     let ext = std::env::var("YOUTUBE_EXTENSION_DIR")
@@ -14,13 +20,16 @@ fn main() -> ExitCode {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "@ambient@".to_string());
+    let theme_host = std::env::var("YOUTUBE_THEME_HOST_BIN")
+        .ok()
+        .filter(|s| !s.is_empty());
     let ext_list = format!("{ext},{ambient}");
 
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    run_standard_app(
+    run_standard_app_with_prepare(
         StandardAppSpec {
             prog: "youtube-desktop",
-            version: "1.0.15",
+            version: "1.0.16",
             app_name: "nixos-youtube-desktop",
             app_class: "org.nixos.YouTubeDesktop",
             app_url: "https://www.youtube.com/?hl=ja&gl=JP",
@@ -37,6 +46,21 @@ fn main() -> ExitCode {
             refuse_symlinks: true,
         },
         &args,
+        move |profile| {
+            if let Some(host_bin) = theme_host.as_deref() {
+                if Path::new(host_bin).is_absolute() && host_bin != "@theme-host@" {
+                    install_native_messaging_host(
+                        profile,
+                        YOUTUBE_THEME_HOST_NAME,
+                        "Ringo desktop appearance & Liquid Glass theme bridge for YouTube",
+                        host_bin,
+                        YOUTUBE_EXT_ORIGIN,
+                        true,
+                    )?;
+                }
+            }
+            Ok(())
+        },
     )
 }
 
@@ -50,7 +74,7 @@ mod tests {
         let ext_list = "/ext,/ambient";
         let spec = StandardAppSpec {
             prog: "youtube-desktop",
-            version: "1.0.15",
+            version: "1.0.16",
             app_name: "nixos-youtube-desktop",
             app_class: "org.nixos.YouTubeDesktop",
             app_url: "https://www.youtube.com/?hl=ja&gl=JP",

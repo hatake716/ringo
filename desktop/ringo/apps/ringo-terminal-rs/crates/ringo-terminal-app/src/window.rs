@@ -8,13 +8,16 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use ringo_term_config::config::{default_config_home, main_config_path, SubtitleMode, TitlebarStyle};
-use ringo_term_config::{Action, Config, SplitDir, SplitFocus, TerminalPalette};
+use ringo_term_config::{
+    resolve_sidebar_prefs, Action, Config, SplitDir, SplitFocus, TerminalPalette, UiState,
+};
 use ringo_term_widget::TerminalSessionOptions;
 use ringo_vt::PromptMarkKind;
 
 use crate::sidebar::{DirectorySidebar, SidebarCallbacks, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH};
 use crate::split::SplitNode;
 use crate::surface::TerminalSession;
+use crate::tabbar::{TabBarCallbacks, TerminalTabBar};
 use crate::theme::ThemeCoordinator;
 
 struct TabEntry {
@@ -25,11 +28,29 @@ struct TabEntry {
     zoomed: Cell<bool>,
 }
 
+fn terminate_session_safe(session: &TerminalSession) {
+    if let Ok(mut st) = session.state.try_borrow_mut() {
+        st.exit_cb = None;
+        if let Some(ref mut pty) = st.pty {
+            pty.terminate();
+        }
+    }
+}
+
+fn terminate_tab_sessions(tab: &TabEntry) {
+    let mut sessions = Vec::new();
+    tab.root_split.borrow().collect_sessions(&mut sessions);
+    for s in sessions {
+        terminate_session_safe(&s);
+    }
+}
+
 pub struct TerminalWindow {
     pub window: adw::ApplicationWindow,
     app: adw::Application,
     theme: Rc<ThemeCoordinator>,
     tab_view: adw::TabView,
+    tab_bar: Rc<TerminalTabBar>,
     tab_overview: adw::TabOverview,
     title_widget: adw::WindowTitle,
     search_revealer: gtk::Revealer,
@@ -45,6 +66,10 @@ pub struct TerminalWindow {
     sidebar_visible: Cell<bool>,
     sidebar_width: Cell<i32>,
     sidebar_btn_guard: Cell<bool>,
+    persist_state: bool,
+    sidebar_cli_overridden: bool,
+    sidebar_toggled_by_user: Cell<bool>,
+    state_save_timer: RefCell<Option<glib::SourceId>>,
     last_observed_cwd: RefCell<Option<PathBuf>>,
     tabs: RefCell<Vec<Rc<TabEntry>>>,
 }
@@ -55,12 +80,19 @@ impl TerminalWindow {
         theme: Rc<ThemeCoordinator>,
         initial_cwd: Option<PathBuf>,
         initial_cmd: Option<Vec<String>>,
+        persist_state: bool,
     ) -> Rc<Self> {
         let cfg = theme.config.borrow().clone();
+        let saved_state = if persist_state {
+            UiState::load_default()
+        } else {
+            UiState::default()
+        };
+        let sidebar_prefs = resolve_sidebar_prefs(&cfg, &saved_state);
 
         let base_w = cfg.window_width as i32 * 9;
-        let total_w = if cfg.ringo_sidebar {
-            base_w + cfg.ringo_sidebar_width
+        let total_w = if sidebar_prefs.visible {
+            base_w + sidebar_prefs.width
         } else {
             base_w
         };
@@ -88,7 +120,7 @@ impl TerminalWindow {
 
         let sidebar_toggle_btn = gtk::ToggleButton::new();
         sidebar_toggle_btn.set_icon_name("sidebar-show-symbolic");
-        sidebar_toggle_btn.set_active(cfg.ringo_sidebar);
+        sidebar_toggle_btn.set_active(sidebar_prefs.visible);
         sidebar_toggle_btn.set_can_focus(false);
         sidebar_toggle_btn.set_tooltip_text(Some("ディレクトリツリーを表示/非表示 (Ctrl+Shift+B)"));
         header.pack_start(&sidebar_toggle_btn);
@@ -122,10 +154,39 @@ impl TerminalWindow {
         tab_view.set_hexpand(true);
         tab_view.set_vexpand(true);
 
-        let tab_bar = adw::TabBar::new();
-        tab_bar.set_view(Some(&tab_view));
-        tab_bar.add_css_class("ringo-term-tabbar");
-        tab_bar.set_autohide(cfg.titlebar_style != TitlebarStyle::Tabs);
+        let win_slot: Rc<RefCell<Option<Weak<TerminalWindow>>>> = Rc::new(RefCell::new(None));
+        let tab_bar = TerminalTabBar::new(
+            &tab_view,
+            cfg.titlebar_style != TitlebarStyle::Tabs,
+            TabBarCallbacks {
+                on_select_page: {
+                    let tv = tab_view.clone();
+                    Rc::new(move |page| {
+                        tv.set_selected_page(&page);
+                    })
+                },
+                on_close_page: {
+                    let tv = tab_view.clone();
+                    Rc::new(move |page| {
+                        tv.close_page(&page);
+                    })
+                },
+                on_close_other_pages: {
+                    let tv = tab_view.clone();
+                    Rc::new(move |page| {
+                        tv.close_other_pages(&page);
+                    })
+                },
+                on_new_tab: {
+                    let slot = Rc::clone(&win_slot);
+                    Rc::new(move || {
+                        if let Some(w) = slot.borrow().as_ref().and_then(Weak::upgrade) {
+                            w.perform_action(&Action::NewTab);
+                        }
+                    })
+                },
+            },
+        );
 
         let tab_overview = adw::TabOverview::new();
         tab_overview.set_view(Some(&tab_view));
@@ -182,7 +243,6 @@ impl TerminalWindow {
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| PathBuf::from("/"));
 
-        let win_slot: Rc<RefCell<Option<Weak<TerminalWindow>>>> = Rc::new(RefCell::new(None));
         let sidebar_cbs = SidebarCallbacks {
             on_cd: {
                 let slot = Rc::clone(&win_slot);
@@ -244,17 +304,27 @@ impl TerminalWindow {
                     }
                 })
             },
+            on_prefs_changed: {
+                let slot = Rc::clone(&win_slot);
+                Rc::new(move |_, _| {
+                    if let Some(w) = slot.borrow().as_ref().and_then(Weak::upgrade) {
+                        w.save_ui_state(false);
+                    }
+                })
+            },
         };
 
         let init_pal = theme.effective_palette();
         let sidebar = DirectorySidebar::new(
             &start_cwd,
-            cfg.ringo_sidebar_show_siblings,
+            sidebar_prefs.show_siblings,
+            sidebar_prefs.show_hidden,
+            sidebar_prefs.visible,
             init_pal.accent_bg,
             theme.dark.get(),
             sidebar_cbs,
         );
-        sidebar.widget().set_visible(cfg.ringo_sidebar);
+        sidebar.widget().set_visible(sidebar_prefs.visible);
 
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(&tab_view));
@@ -270,7 +340,7 @@ impl TerminalWindow {
         sidebar_paned.set_shrink_start_child(false);
         sidebar_paned.set_resize_end_child(true);
         sidebar_paned.set_shrink_end_child(false);
-        sidebar_paned.set_position(cfg.ringo_sidebar_width);
+        sidebar_paned.set_position(sidebar_prefs.width);
 
         let content_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         content_row.set_hexpand(true);
@@ -281,7 +351,7 @@ impl TerminalWindow {
         let toolbar_view = adw::ToolbarView::new();
         if cfg.gtk_titlebar && cfg.titlebar_style != TitlebarStyle::Hidden {
             toolbar_view.add_top_bar(&header);
-            toolbar_view.add_top_bar(&tab_bar);
+            toolbar_view.add_top_bar(tab_bar.widget());
         }
         toolbar_view.set_content(Some(&content_row));
         tab_overview.set_child(Some(&toolbar_view));
@@ -292,6 +362,7 @@ impl TerminalWindow {
             app: app.clone(),
             theme: Rc::clone(&theme),
             tab_view: tab_view.clone(),
+            tab_bar,
             tab_overview: tab_overview.clone(),
             title_widget,
             search_revealer: search_revealer.clone(),
@@ -304,9 +375,13 @@ impl TerminalWindow {
             sidebar,
             sidebar_paned: sidebar_paned.clone(),
             sidebar_toggle_btn: sidebar_toggle_btn.clone(),
-            sidebar_visible: Cell::new(cfg.ringo_sidebar),
-            sidebar_width: Cell::new(cfg.ringo_sidebar_width),
+            sidebar_visible: Cell::new(sidebar_prefs.visible),
+            sidebar_width: Cell::new(sidebar_prefs.width),
             sidebar_btn_guard: Cell::new(false),
+            persist_state,
+            sidebar_cli_overridden: cfg.cli_sidebar_override.is_some(),
+            sidebar_toggled_by_user: Cell::new(false),
+            state_save_timer: RefCell::new(None),
             last_observed_cwd: RefCell::new(Some(start_cwd)),
             tabs: RefCell::new(Vec::new()),
         });
@@ -327,9 +402,12 @@ impl TerminalWindow {
             let w = Rc::downgrade(&win);
             sidebar_paned.connect_position_notify(move |p| {
                 if let Some(w) = w.upgrade() {
-                    if w.sidebar_visible.get() {
-                        w.sidebar_width
-                            .set(p.position().clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH));
+                    if w.sidebar_visible.get() && w.sidebar.widget().is_mapped() {
+                        let clamped = p.position().clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+                        if clamped != w.sidebar_width.get() {
+                            w.sidebar_width.set(clamped);
+                            w.schedule_save_ui_state();
+                        }
                     }
                 }
             });
@@ -426,9 +504,33 @@ impl TerminalWindow {
             let w = Rc::downgrade(&win);
             tab_view.connect_close_page(move |_, page| {
                 if let Some(w) = w.upgrade() {
-                    w.tabs.borrow_mut().retain(|t| t.page != *page);
+                    let removed = {
+                        let mut tabs = w.tabs.borrow_mut();
+                        tabs.iter()
+                            .position(|t| t.page == *page)
+                            .map(|idx| tabs.remove(idx))
+                    };
+                    if let Some(tab) = removed {
+                        terminate_tab_sessions(&tab);
+                    }
                     if w.tabs.borrow().is_empty() {
+                        w.save_ui_state(false);
                         w.window.close();
+                    } else if let Some(tab) = w.active_tab() {
+                        tab.active_session.borrow().widget.grab_focus();
+                    }
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        {
+            let w = Rc::downgrade(&win);
+            window.connect_close_request(move |_| {
+                if let Some(w) = w.upgrade() {
+                    w.save_ui_state(false);
+                    let drained: Vec<Rc<TabEntry>> = w.tabs.borrow_mut().drain(..).collect();
+                    for tab in drained {
+                        terminate_tab_sessions(&tab);
                     }
                 }
                 glib::Propagation::Proceed
@@ -462,7 +564,48 @@ impl TerminalWindow {
         win
     }
 
+    fn cancel_state_save_timer(&self) {
+        if let Some(src) = self.state_save_timer.borrow_mut().take() {
+            src.remove();
+        }
+    }
+
+    fn save_ui_state(&self, force_visible: bool) {
+        self.cancel_state_save_timer();
+        if !self.persist_state {
+            return;
+        }
+        let mut state = UiState::load_default();
+        if force_visible || !self.sidebar_cli_overridden || self.sidebar_toggled_by_user.get() {
+            state.sidebar_visible = Some(self.sidebar_visible.get());
+        }
+        state.sidebar_width = Some(
+            self.sidebar_width
+                .get()
+                .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH),
+        );
+        state.sidebar_show_siblings = Some(self.sidebar.show_siblings());
+        state.sidebar_show_hidden = Some(self.sidebar.show_hidden());
+        let _ = state.save_default();
+    }
+
+    fn schedule_save_ui_state(self: &Rc<Self>) {
+        if !self.persist_state {
+            return;
+        }
+        self.cancel_state_save_timer();
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_millis(250), move || {
+            if let Some(w) = weak.upgrade() {
+                *w.state_save_timer.borrow_mut() = None;
+                w.save_ui_state(false);
+            }
+        });
+        *self.state_save_timer.borrow_mut() = Some(id);
+    }
+
     fn set_sidebar_visible(&self, show: bool) {
+        self.sidebar_toggled_by_user.set(true);
         self.sidebar_visible.set(show);
         self.sidebar.widget().set_visible(show);
         if self.sidebar_toggle_btn.is_active() != show {
@@ -472,8 +615,16 @@ impl TerminalWindow {
         }
         if show {
             self.sidebar_paned.set_position(self.sidebar_width.get());
-            self.sync_sidebar_cwd(true);
+            if let Some(dir) = self
+                .active_session()
+                .and_then(|s| s.state.borrow().current_cwd())
+            {
+                *self.last_observed_cwd.borrow_mut() = Some(dir.clone());
+                self.sidebar.set_cwd(&dir);
+            }
+            self.sidebar.refresh(true);
         }
+        self.save_ui_state(true);
         if let Some(s) = self.active_session() {
             s.widget.grab_focus();
         }
@@ -492,11 +643,16 @@ impl TerminalWindow {
         if changed {
             *self.last_observed_cwd.borrow_mut() = Some(dir.clone());
             self.refresh_title();
-            self.sidebar.set_cwd(&dir);
+            if self.sidebar_visible.get() {
+                self.sidebar.set_cwd(&dir);
+            }
         }
     }
 
     fn sync_sidebar_cwd(&self, refresh_existing: bool) {
+        if !self.sidebar_visible.get() {
+            return;
+        }
         let Some(dir) = self.active_session().and_then(|s| s.state.borrow().current_cwd()) else {
             return;
         };
@@ -528,6 +684,8 @@ impl TerminalWindow {
                 s.recompute_font();
             }
         }
+        self.tab_bar
+            .set_autohide(cfg.titlebar_style != TitlebarStyle::Tabs);
         self.sidebar
             .set_theme_colors(pal.accent_bg, self.theme.dark.get());
         if self.inspector_revealer.reveals_child() {
@@ -564,9 +722,10 @@ impl TerminalWindow {
             st.terminal.title.clone()
         };
         self.title_widget.set_title(&title);
+        let cwd_opt = st.current_cwd();
         if st.config.window_subtitle == SubtitleMode::WorkingDirectory {
-            let cwd_str = st
-                .current_cwd()
+            let cwd_str = cwd_opt
+                .as_ref()
                 .map(|p| shorten_home(&p.to_string_lossy()))
                 .unwrap_or_default();
             self.title_widget.set_subtitle(&cwd_str);
@@ -574,20 +733,27 @@ impl TerminalWindow {
             self.title_widget.set_subtitle("");
         }
         if let Some(tab) = self.active_tab() {
-            let tab_label = if let Some(cwd) = st.current_cwd() {
+            let tab_label = if let Some(ref cwd) = cwd_opt {
                 cwd.file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| title.clone())
             } else {
-                title
+                title.clone()
             };
+            let tooltip_str = cwd_opt
+                .as_ref()
+                .map(|p| shorten_home(&p.to_string_lossy()))
+                .unwrap_or(title);
             tab.page.set_title(&tab_label);
+            tab.page.set_tooltip(&tooltip_str);
         }
+        drop(st);
+        self.tab_bar.sync_state();
     }
 
     fn make_session(
         self: &Rc<Self>,
-        tab_ref: &Rc<RefCell<Option<Rc<TabEntry>>>>,
+        tab_ref: &Rc<RefCell<Weak<TabEntry>>>,
         cwd: Option<PathBuf>,
         cmd: Option<Vec<String>>,
     ) -> Rc<TerminalSession> {
@@ -604,11 +770,14 @@ impl TerminalWindow {
 
         let tab_focus = Rc::clone(tab_ref);
         let w_focus = Rc::downgrade(self);
-        let holder: Rc<RefCell<Option<Rc<TerminalSession>>>> = Rc::new(RefCell::new(None));
+        let holder: Rc<RefCell<Weak<TerminalSession>>> = Rc::new(RefCell::new(Weak::new()));
         let holder_focus = Rc::clone(&holder);
         let on_focus: Rc<dyn Fn()> = Rc::new(move || {
-            if let (Some(tab), Some(s)) = (tab_focus.borrow().as_ref(), holder_focus.borrow().as_ref()) {
-                *tab.active_session.borrow_mut() = Rc::clone(s);
+            if let (Some(tab), Some(s)) = (
+                tab_focus.borrow().upgrade(),
+                holder_focus.borrow().upgrade(),
+            ) {
+                *tab.active_session.borrow_mut() = s;
             }
             if let Some(w) = w_focus.upgrade() {
                 w.refresh_title();
@@ -647,8 +816,8 @@ impl TerminalWindow {
         let w_exit = Rc::downgrade(self);
         let holder_exit = Rc::clone(&holder);
         let on_exit = Box::new(move |_code: Option<i32>| {
-            if let (Some(w), Some(s)) = (w_exit.upgrade(), holder_exit.borrow().as_ref()) {
-                w.close_session(s);
+            if let (Some(w), Some(s)) = (w_exit.upgrade(), holder_exit.borrow().upgrade()) {
+                w.close_session(&s, false);
             }
         });
 
@@ -660,7 +829,7 @@ impl TerminalWindow {
         let session = TerminalSession::new_with_options(
             cfg, pal, tint, cwd, cmd, opts, on_action, on_focus, on_title, on_cwd, on_exit,
         );
-        *holder.borrow_mut() = Some(Rc::clone(&session));
+        *holder.borrow_mut() = Rc::downgrade(&session);
         session
     }
 
@@ -669,7 +838,7 @@ impl TerminalWindow {
         container.set_hexpand(true);
         container.set_vexpand(true);
 
-        let tab_slot: Rc<RefCell<Option<Rc<TabEntry>>>> = Rc::new(RefCell::new(None));
+        let tab_slot: Rc<RefCell<Weak<TabEntry>>> = Rc::new(RefCell::new(Weak::new()));
         let session = self.make_session(&tab_slot, cwd, cmd);
         container.append(&session.widget);
 
@@ -683,7 +852,7 @@ impl TerminalWindow {
             active_session: RefCell::new(Rc::clone(&session)),
             zoomed: Cell::new(false),
         });
-        *tab_slot.borrow_mut() = Some(Rc::clone(&entry));
+        *tab_slot.borrow_mut() = Rc::downgrade(&entry);
         self.tabs.borrow_mut().push(entry);
         self.tab_view.set_selected_page(&page);
         session.widget.grab_focus();
@@ -692,7 +861,10 @@ impl TerminalWindow {
         page
     }
 
-    fn close_session(&self, target: &Rc<TerminalSession>) {
+    fn close_session(&self, target: &Rc<TerminalSession>, terminate_pty: bool) {
+        if terminate_pty {
+            terminate_session_safe(target);
+        }
         let mut drop_page = None;
         for tab in self.tabs.borrow().iter() {
             let removed = tab.root_split.borrow_mut().remove_leaf(target);
@@ -842,9 +1014,11 @@ impl TerminalWindow {
 
         let entries: Vec<(&str, &str, Action)> = vec![
             ("新しいタブ", "Ctrl+Shift+T", Action::NewTab),
+            ("タブを閉じる", "Ctrl+Shift+W", Action::CloseTab),
             ("新しいウィンドウ", "Ctrl+Shift+N", Action::NewWindow),
             ("左右に分割", "Ctrl+Shift+O", Action::NewSplit(SplitDir::Right)),
             ("上下に分割", "Ctrl+Shift+E", Action::NewSplit(SplitDir::Down)),
+            ("現在のペインを閉じる", "Ctrl+Shift+W", Action::CloseSurface),
             ("分割ズーム切替", "Ctrl+Shift+Enter", Action::ToggleSplitZoom),
             ("分割サイズを均等化", "", Action::EqualizeSplits),
             ("検索", "Ctrl+Shift+F", Action::StartSearch),
@@ -938,12 +1112,18 @@ impl TerminalWindow {
             Action::DecreaseFontSize(n) => if let Some(s) = self.active_session() { s.adjust_font_size(-(*n as f64)); },
             Action::ResetFontSize => if let Some(s) = self.active_session() { s.reset_font_size(); },
             Action::NewWindow => {
-                let w = TerminalWindow::new(&self.app, Rc::clone(&self.theme), self.active_cwd(), None);
+                let w = TerminalWindow::new(
+                    &self.app,
+                    Rc::clone(&self.theme),
+                    self.active_cwd(),
+                    None,
+                    self.persist_state,
+                );
                 w.window.present();
                 std::mem::forget(w);
             }
             Action::NewTab => { self.add_tab(self.active_cwd(), None); },
-            Action::CloseSurface => if let Some(s) = self.active_session() { self.close_session(&s); },
+            Action::CloseSurface => if let Some(s) = self.active_session() { self.close_session(&s, true); },
             Action::CloseTab => if let Some(p) = self.tab_view.selected_page() { self.tab_view.close_page(&p); },
             Action::CloseWindow => self.window.close(),
             Action::Quit => self.app.quit(),
@@ -979,7 +1159,7 @@ impl TerminalWindow {
                 }
                 let target = Rc::clone(&tab.active_session.borrow());
                 let cwd = self.active_cwd();
-                let tab_slot = Rc::new(RefCell::new(Some(Rc::clone(&tab))));
+                let tab_slot = Rc::new(RefCell::new(Rc::downgrade(&tab)));
                 let new_s = self.make_session(&tab_slot, cwd, None);
                 if tab.root_split.borrow_mut().split_leaf(&target, *dir, Rc::clone(&new_s)) {
                     crate::split::sync_container(&tab.container, &tab.root_split.borrow().widget());

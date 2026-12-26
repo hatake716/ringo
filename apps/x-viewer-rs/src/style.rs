@@ -1,6 +1,6 @@
-//! Adaptive light/dark CSS, embedded app icon, and 28px native window titlebar
-//! for X Viewer (`org.nixos.XViewer`), keeping the reference dark palette under
-//! `@media (prefers-color-scheme: dark)` and a bright theme in light mode.
+//! Ringo-aligned adaptive light/dark CSS, Liquid Glass tint live sync,
+//! Matugen dynamic palette live reload, and embedded app icon for X Viewer
+//! (`org.nixos.XViewer`).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -12,217 +12,220 @@ use gtk::prelude::*;
 
 const ICON_SVG: &[u8] = include_bytes!("../assets/icon.svg");
 
-// Kept at APPLICATION priority so Ringo's USER-priority 13px Liquid Glass
-// traffic-light windowcontrols rules stay intact when present.
-pub const WINDOW_CONTROLS_FALLBACK_CSS: &str = r#"
-.window-titlebar windowcontrols {
-  margin: 0;
-  padding: 0;
-}
+pub const GLASS_SCHEMA: &str = "org.ringo.shell.extensions.desktop";
+pub const GLASS_KEY: &str = "glass-tint";
+pub const DEFAULT_GLASS_TINT: f64 = 0.5;
+pub const GLASS_SCHEMA_DIR_ENV: &str = "RINGO_DESKTOP_SCHEMA_DIR";
 
-.window-titlebar windowcontrols button {
-  min-width: 14px;
-  min-height: 14px;
-  padding: 2px;
-  margin: 0 2px;
-}
-"#;
+const GLASS_LIGHT_RGB: (u8, u8, u8) = (246, 246, 248);
+const GLASS_DARK_RGB: (u8, u8, u8) = (38, 41, 49);
+const GLASS_LIGHT_ALPHA: (f64, f64) = (0.62, 0.35);
+const GLASS_DARK_ALPHA: (f64, f64) = (0.75, 0.22);
 
 pub const BASE_CSS: &str = r#"
 window.xviewer-root,
 window.compose-root {
-  --xviewer-window-bg: var(--window-bg-color, #f5f6f8);
-  --xviewer-compose-bg: var(--window-bg-color, #f7f8fa);
-  --xviewer-bar-bg: var(--headerbar-bg-color, #f7f8fa);
-  --xviewer-col-heading-bg: var(--view-bg-color, #ffffff);
+  --xviewer-window-bg: var(--window-bg-color, #f5f5f7);
+  --xviewer-compose-bg: var(--window-bg-color, #f5f5f7);
+  --xviewer-bar-bg: var(--headerbar-bg-color, rgba(246, 246, 248, 0.80));
+  --xviewer-col-heading-bg: color-mix(in srgb, var(--view-bg-color, #ffffff) 92%, var(--window-bg-color, #f5f5f7));
   --xviewer-canvas-bg: var(--view-bg-color, #ffffff);
-  --xviewer-border: color-mix(in srgb, var(--window-fg-color, #111418) 12%, transparent);
-  --xviewer-border-strong: color-mix(in srgb, var(--window-fg-color, #111418) 18%, transparent);
-  --xviewer-fg: var(--window-fg-color, #111418);
-  --xviewer-fg-sub: color-mix(in srgb, var(--window-fg-color, #111418) 80%, transparent);
-  --xviewer-fg-muted: color-mix(in srgb, var(--window-fg-color, #111418) 62%, transparent);
-  --xviewer-fg-label: color-mix(in srgb, var(--window-fg-color, #111418) 68%, transparent);
-  --xviewer-fg-notice: color-mix(in srgb, var(--window-fg-color, #111418) 60%, transparent);
-  --xviewer-fg-status: color-mix(in srgb, var(--window-fg-color, #111418) 54%, transparent);
-  --xviewer-fg-placeholder: color-mix(in srgb, var(--window-fg-color, #111418) 50%, transparent);
-  --xviewer-error: var(--error-bg-color, #c62828);
-  --xviewer-btn-bg: var(--view-bg-color, #ffffff);
-  --xviewer-btn-fg: var(--window-fg-color, #111418);
-  --xviewer-btn-hover-bg: color-mix(in srgb, var(--window-fg-color, #111418) 8%, var(--view-bg-color, #ffffff));
-  --xviewer-btn-hover-fg: var(--window-fg-color, #111418);
-  --xviewer-btn-active-bg: var(--window-fg-color, #15181c);
-  --xviewer-btn-active-fg: var(--view-bg-color, #ffffff);
-  --xviewer-entry-bg: var(--view-bg-color, #ffffff);
-  --xviewer-entry-fg: var(--window-fg-color, #111418);
-  --xviewer-icon-fg: color-mix(in srgb, var(--window-fg-color, #111418) 76%, transparent);
-  --xviewer-icon-hover-bg: color-mix(in srgb, var(--window-fg-color, #111418) 9%, transparent);
-  --xviewer-icon-hover-fg: var(--window-fg-color, #111418);
-  --xviewer-dot-blue: #0d8bf0;
-  --xviewer-dot-green: #1f9d5c;
-  --xviewer-dot-purple: #7c52e6;
+  --xviewer-border: color-mix(in srgb, var(--window-fg-color, rgba(0, 0, 0, 0.85)) 10%, transparent);
+  --xviewer-border-strong: color-mix(in srgb, var(--window-fg-color, rgba(0, 0, 0, 0.85)) 16%, transparent);
+  --xviewer-fg: var(--window-fg-color, rgba(0, 0, 0, 0.85));
+  --xviewer-fg-muted: color-mix(in srgb, var(--window-fg-color, rgba(0, 0, 0, 0.85)) 58%, transparent);
+  --xviewer-fg-status: color-mix(in srgb, var(--window-fg-color, rgba(0, 0, 0, 0.85)) 52%, transparent);
+  --xviewer-fg-placeholder: color-mix(in srgb, var(--window-fg-color, rgba(0, 0, 0, 0.85)) 50%, transparent);
+  --xviewer-error: var(--error-bg-color, #ff383c);
+  --xviewer-accent: var(--accent-bg-color, #0088ff);
+  --xviewer-accent-fg: var(--accent-fg-color, #ffffff);
+  --xviewer-seg-bg: color-mix(in srgb, var(--window-fg-color, rgba(0, 0, 0, 0.85)) 6%, transparent);
+  --xviewer-seg-hover: color-mix(in srgb, var(--window-fg-color, rgba(0, 0, 0, 0.85)) 10%, transparent);
+  --xviewer-entry-bg: color-mix(in srgb, var(--view-bg-color, #ffffff) 88%, var(--window-bg-color, #f5f5f7));
+  --xviewer-entry-fg: var(--window-fg-color, rgba(0, 0, 0, 0.85));
+  --xviewer-icon-fg: color-mix(in srgb, var(--window-fg-color, rgba(0, 0, 0, 0.85)) 78%, transparent);
+  --xviewer-icon-hover-bg: color-mix(in srgb, var(--window-fg-color, rgba(0, 0, 0, 0.85)) 9%, transparent);
+  --xviewer-icon-hover-fg: var(--window-fg-color, rgba(0, 0, 0, 0.85));
+  --xviewer-card-bg: var(--card-bg-color, rgba(250, 250, 252, 0.94));
+  --xviewer-dot-blue: #0088ff;
+  --xviewer-dot-green: #34c759;
+  --xviewer-dot-purple: #af52de;
 }
 
 @media (prefers-color-scheme: dark) {
   window.xviewer-root,
   window.compose-root {
-    --xviewer-window-bg: #08090b;
-    --xviewer-compose-bg: #0e1014;
-    --xviewer-bar-bg: #0e1014;
-    --xviewer-col-heading-bg: #101216;
-    --xviewer-canvas-bg: #000000;
-    --xviewer-border: #252831;
-    --xviewer-border-strong: #2a2e35;
-    --xviewer-fg: #f2f4f7;
-    --xviewer-fg-sub: #d0d5dd;
-    --xviewer-fg-muted: #929baa;
-    --xviewer-fg-label: #a3adbc;
-    --xviewer-fg-notice: #95a0af;
-    --xviewer-fg-status: #83909f;
-    --xviewer-fg-placeholder: #737e8c;
-    --xviewer-error: #ff9999;
-    --xviewer-btn-bg: #14171c;
-    --xviewer-btn-fg: #dbe1e9;
-    --xviewer-btn-hover-bg: #252a33;
-    --xviewer-btn-hover-fg: #ffffff;
-    --xviewer-btn-active-bg: #e7ebf0;
-    --xviewer-btn-active-fg: #111318;
-    --xviewer-entry-bg: #14171c;
-    --xviewer-entry-fg: #f4f7fa;
-    --xviewer-icon-fg: #dbe1e9;
-    --xviewer-icon-hover-bg: #252a33;
+    --xviewer-window-bg: var(--window-bg-color, rgb(18, 20, 27));
+    --xviewer-compose-bg: var(--window-bg-color, rgb(18, 20, 27));
+    --xviewer-bar-bg: var(--headerbar-bg-color, rgba(38, 41, 49, 0.78));
+    --xviewer-col-heading-bg: color-mix(in srgb, var(--view-bg-color, rgb(16, 18, 24)) 82%, var(--window-bg-color, rgb(26, 29, 37)));
+    --xviewer-canvas-bg: var(--view-bg-color, rgb(16, 18, 24));
+    --xviewer-border: color-mix(in srgb, var(--window-fg-color, #ffffff) 10%, transparent);
+    --xviewer-border-strong: color-mix(in srgb, var(--window-fg-color, #ffffff) 16%, transparent);
+    --xviewer-fg: var(--window-fg-color, rgba(255, 255, 255, 0.92));
+    --xviewer-fg-muted: color-mix(in srgb, var(--window-fg-color, #ffffff) 60%, transparent);
+    --xviewer-fg-status: color-mix(in srgb, var(--window-fg-color, #ffffff) 52%, transparent);
+    --xviewer-fg-placeholder: color-mix(in srgb, var(--window-fg-color, #ffffff) 48%, transparent);
+    --xviewer-error: var(--error-bg-color, #ff453a);
+    --xviewer-accent: var(--accent-bg-color, #0a84ff);
+    --xviewer-accent-fg: var(--accent-fg-color, #ffffff);
+    --xviewer-seg-bg: color-mix(in srgb, var(--window-fg-color, #ffffff) 8%, transparent);
+    --xviewer-seg-hover: color-mix(in srgb, var(--window-fg-color, #ffffff) 13%, transparent);
+    --xviewer-entry-bg: color-mix(in srgb, var(--view-bg-color, rgb(16, 18, 24)) 78%, rgb(42, 45, 56));
+    --xviewer-entry-fg: var(--window-fg-color, #ffffff);
+    --xviewer-icon-fg: color-mix(in srgb, var(--window-fg-color, #ffffff) 82%, transparent);
+    --xviewer-icon-hover-bg: color-mix(in srgb, var(--window-fg-color, #ffffff) 11%, transparent);
     --xviewer-icon-hover-fg: #ffffff;
-    --xviewer-dot-blue: #53b2ff;
-    --xviewer-dot-green: #70dba4;
-    --xviewer-dot-purple: #bb9cff;
+    --xviewer-card-bg: var(--card-bg-color, rgba(38, 41, 49, 0.92));
+    --xviewer-dot-blue: #0a84ff;
+    --xviewer-dot-green: #30d158;
+    --xviewer-dot-purple: #bf5af2;
   }
 }
 
 window.xviewer-root,
 window.xviewer-root:backdrop {
-  font-family: "Geist", "Noto Sans CJK JP", sans-serif;
   background-color: var(--xviewer-window-bg);
   color: var(--xviewer-fg);
 }
 
 window.compose-root,
 window.compose-root:backdrop {
-  font-family: "Geist", "Noto Sans CJK JP", sans-serif;
   background-color: var(--xviewer-compose-bg);
   color: var(--xviewer-fg);
 }
 
-.window-titlebar {
-  min-height: 28px;
-  padding: 0 10px;
-  background-color: var(--xviewer-bar-bg);
-  border-bottom: 1px solid var(--xviewer-border);
+window.xviewer-root toolbarview > .top-bar,
+window.xviewer-root toolbarview > .bottom-bar,
+window.compose-root toolbarview > .top-bar,
+window.compose-root toolbarview > .bottom-bar {
+  background: transparent;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  border: none;
 }
 
-.window-title {
-  padding: 0 4px;
-  color: var(--xviewer-fg-muted);
-  font-size: 11px;
-}
-
-.xviewer-toolbar {
-  min-height: 36px;
+headerbar.xviewer-headerbar,
+headerbar.xviewer-compose-header {
+  min-height: 46px;
   padding: 0 12px;
   background-color: var(--xviewer-bar-bg);
   border-bottom: 1px solid var(--xviewer-border);
+  box-shadow: none;
 }
 
-.xviewer-brand-x {
-  font-size: 14px;
+.xviewer-brand-icon {
+  border-radius: 5px;
+}
+
+.xviewer-brand-title {
+  font-size: 13px;
   font-weight: 700;
-  letter-spacing: 0.02em;
   color: var(--xviewer-fg);
 }
 
-.xviewer-brand-sub {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--xviewer-fg-sub);
+.xviewer-segment {
+  background-color: var(--xviewer-seg-bg);
+  border: 1px solid var(--xviewer-border);
+  border-radius: 999px;
+  padding: 2px;
 }
 
-.xviewer-picker-label {
-  color: var(--xviewer-fg-muted);
+button.xviewer-seg-btn {
+  border: none;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  border-radius: 999px;
+  min-height: 24px;
+  min-width: 44px;
+  padding: 2px 12px;
   font-size: 12px;
-  margin-right: 4px;
+  font-weight: 500;
+  color: var(--xviewer-fg-muted);
+}
+
+button.xviewer-seg-btn:hover {
+  background-color: var(--xviewer-seg-hover);
+  background-image: none;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--xviewer-fg);
+}
+
+button.xviewer-seg-btn.xviewer-btn-active,
+button.xviewer-seg-btn.xviewer-btn-active:hover,
+button.xviewer-seg-btn.xviewer-btn-active:active {
+  background-color: var(--xviewer-accent);
+  background-image: none;
+  border-color: transparent;
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--xviewer-accent) 28%, transparent);
+  color: var(--xviewer-accent-fg);
+  font-weight: 600;
+}
+
+button.xviewer-compose-btn {
+  min-height: 28px;
+  padding: 0 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--xviewer-accent-fg);
 }
 
 button.xviewer-btn {
-  color: var(--xviewer-btn-fg);
-  border: 1px solid var(--xviewer-border-strong);
-  background-color: var(--xviewer-btn-bg);
-  background-image: none;
-  box-shadow: none;
-  border-radius: 8px;
-  padding: 3px 12px;
+  border-radius: 999px;
+  min-height: 28px;
+  padding: 0 14px;
   font-size: 12px;
-  min-height: 24px;
-}
-
-button.xviewer-btn:hover,
-button.xviewer-btn:active {
-  background-color: var(--xviewer-btn-hover-bg);
-  background-image: none;
-  border-color: var(--xviewer-border-strong);
-  box-shadow: none;
-  color: var(--xviewer-btn-hover-fg);
-}
-
-button.xviewer-btn-active {
-  background-color: var(--xviewer-btn-active-bg);
-  background-image: none;
-  border-color: var(--xviewer-btn-active-bg);
-  box-shadow: none;
-  color: var(--xviewer-btn-active-fg);
-}
-
-button.xviewer-btn-active:hover,
-button.xviewer-btn-active:active {
-  background-color: var(--xviewer-btn-active-bg);
-  background-image: none;
-  border-color: var(--xviewer-btn-active-bg);
-  box-shadow: none;
-  color: var(--xviewer-btn-active-fg);
+  font-weight: 600;
 }
 
 .xviewer-custom-row {
-  min-height: 48px;
-  padding: 6px 20px;
-  background-color: var(--xviewer-window-bg);
+  min-height: 44px;
+  padding: 6px 14px;
+  background-color: var(--xviewer-bar-bg);
+  border-bottom: 1px solid var(--xviewer-border);
 }
 
 .xviewer-custom-label {
   font-size: 12px;
   font-weight: 600;
-  color: var(--xviewer-fg-label);
+  color: var(--xviewer-fg-muted);
 }
 
-entry.xviewer-entry,
-entry.xviewer-entry:focus-within {
+entry.xviewer-entry {
   background-color: var(--xviewer-entry-bg);
   background-image: none;
   box-shadow: none;
   color: var(--xviewer-entry-fg);
   border: 1px solid var(--xviewer-border-strong);
-  border-radius: 8px;
-  min-height: 32px;
+  border-radius: 10px;
+  min-height: 30px;
   padding: 0 12px;
   font-size: 12px;
 }
 
+entry.xviewer-entry:focus-within {
+  border-color: alpha(var(--xviewer-accent), 0.72);
+  box-shadow: 0 0 0 3px alpha(var(--xviewer-accent), 0.24);
+}
+
+.xviewer-statusbar {
+  min-height: 26px;
+  padding: 2px 14px;
+  background-color: var(--xviewer-bar-bg);
+  border-top: 1px solid var(--xviewer-border);
+}
+
 .xviewer-notice {
-  min-height: 24px;
-  padding: 0 20px;
-  font-size: 10px;
-  color: var(--xviewer-fg-notice);
-  background-color: var(--xviewer-window-bg);
+  font-size: 11px;
+  color: var(--xviewer-fg-muted);
 }
 
 .xviewer-notice-error {
   color: var(--xviewer-error);
+  font-weight: 600;
 }
 
 .xviewer-columns {
@@ -231,32 +234,35 @@ entry.xviewer-entry:focus-within {
 
 .xviewer-column {
   background-color: var(--xviewer-canvas-bg);
-  border-right: 1px solid var(--xviewer-border-strong);
+  border-right: 1px solid var(--xviewer-border);
+}
+
+.xviewer-column:last-child {
+  border-right: none;
 }
 
 .xviewer-col-heading {
-  min-height: 48px;
+  min-height: 44px;
   padding: 5px 12px;
   background-color: var(--xviewer-col-heading-bg);
-  border-top: 1px solid var(--xviewer-border);
   border-bottom: 1px solid var(--xviewer-border);
 }
 
 .xviewer-col-title {
   font-size: 13px;
-  font-weight: 700;
+  font-weight: 600;
   color: var(--xviewer-fg);
 }
 
 .xviewer-col-status {
-  font-size: 9px;
+  font-size: 11px;
   color: var(--xviewer-fg-status);
 }
 
 .xviewer-dot {
-  min-width: 6px;
-  min-height: 6px;
-  border-radius: 3px;
+  min-width: 7px;
+  min-height: 7px;
+  border-radius: 999px;
 }
 
 .dot-blue { background-color: var(--xviewer-dot-blue); }
@@ -269,11 +275,10 @@ button.xviewer-icon-btn {
   background-image: none;
   box-shadow: none;
   color: var(--xviewer-icon-fg);
-  border-radius: 8px;
-  min-width: 26px;
-  min-height: 26px;
-  padding: 3px 5px;
-  font-size: 17px;
+  border-radius: 999px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
 }
 
 button.xviewer-icon-btn:hover,
@@ -289,6 +294,24 @@ button.xviewer-icon-btn:disabled {
   opacity: 0.30;
 }
 
+progressbar.xviewer-progress,
+progressbar.xviewer-progress trough,
+progressbar.xviewer-progress progress {
+  min-height: 2px;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  background-image: none;
+}
+
+progressbar.xviewer-progress trough {
+  background-color: transparent;
+}
+
+progressbar.xviewer-progress progress {
+  background-color: var(--xviewer-accent);
+}
+
 .xviewer-placeholder-box {
   background-color: var(--xviewer-canvas-bg);
 }
@@ -296,31 +319,94 @@ button.xviewer-icon-btn:disabled {
 .xviewer-placeholder {
   color: var(--xviewer-fg-placeholder);
   font-size: 13px;
-  padding-top: 80px;
 }
 
-.xviewer-compose-bar {
-  background-color: var(--xviewer-bar-bg);
-  border-bottom: 1px solid var(--xviewer-border);
-  padding: 0 12px;
-  min-height: 36px;
+.xviewer-recovery-backdrop {
+  background-color: color-mix(in srgb, var(--xviewer-canvas-bg) 82%, transparent);
 }
 
-.xviewer-compose-title {
-  font-size: 13px;
-  font-weight: 700;
+.xviewer-recovery-card {
+  background-color: var(--xviewer-card-bg);
+  border: 1px solid var(--xviewer-border-strong);
+  border-radius: 16px;
+  padding: 20px 24px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+}
+
+.xviewer-recovery-title {
+  font-size: 14px;
+  font-weight: 600;
   color: var(--xviewer-fg);
 }
 
-.xviewer-compose-status {
-  font-size: 11px;
-  color: var(--xviewer-fg-notice);
+.xviewer-recovery-sub {
+  font-size: 12px;
+  color: var(--xviewer-fg-muted);
+}
+
+.xviewer-compose-error-bar {
+  padding: 6px 14px;
+  background-color: color-mix(in srgb, var(--xviewer-error) 12%, var(--xviewer-bar-bg));
+  border-bottom: 1px solid color-mix(in srgb, var(--xviewer-error) 30%, transparent);
 }
 
 .xviewer-compose-cover {
-  background-color: var(--xviewer-compose-bg);
+  background-color: var(--xviewer-canvas-bg);
 }
 "#;
+
+pub fn glass_alpha(tint: f64, dark: bool) -> f64 {
+    let t = if tint.is_finite() {
+        tint.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_GLASS_TINT
+    };
+    let (clear, span) = if dark {
+        GLASS_DARK_ALPHA
+    } else {
+        GLASS_LIGHT_ALPHA
+    };
+    ((clear + span * t) * 1000.0).round() / 1000.0
+}
+
+pub fn build_glass_css(tint: f64) -> String {
+    let a_light = glass_alpha(tint, false);
+    let a_dark = glass_alpha(tint, true);
+    format!(
+        "/* Liquid Glass tint sync from org.ringo.shell.extensions.desktop::glass-tint */\n\
+headerbar.xviewer-headerbar,\n\
+.xviewer-statusbar,\n\
+headerbar.xviewer-compose-header {{\n\
+  background-color: rgba({}, {}, {}, {a_light:.3});\n\
+}}\n\
+@media (prefers-color-scheme: dark) {{\n\
+  headerbar.xviewer-headerbar,\n\
+  .xviewer-statusbar,\n\
+  headerbar.xviewer-compose-header {{\n\
+    background-color: rgba({}, {}, {}, {a_dark:.3});\n\
+  }}\n\
+}}\n",
+        GLASS_LIGHT_RGB.0,
+        GLASS_LIGHT_RGB.1,
+        GLASS_LIGHT_RGB.2,
+        GLASS_DARK_RGB.0,
+        GLASS_DARK_RGB.1,
+        GLASS_DARK_RGB.2,
+    )
+}
+
+pub fn strip_maximize_from_layout(layout: &str) -> String {
+    layout
+        .split(':')
+        .map(|side| {
+            side.split(',')
+                .filter(|tok| *tok != "maximize")
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect::<Vec<_>>()
+        .join(":")
+}
 
 fn bind_color_scheme(display: &gdk::Display, provider: &gtk::CssProvider) {
     let settings = gtk::Settings::for_display(display);
@@ -342,8 +428,14 @@ struct MatugenWatcher {
     _interface: Option<gio::Settings>,
 }
 
+struct GlassWatcher {
+    _provider: gtk::CssProvider,
+    _settings: gio::Settings,
+}
+
 thread_local! {
     static MATUGEN_WATCHERS: RefCell<HashMap<usize, MatugenWatcher>> = RefCell::new(HashMap::new());
+    static GLASS_WATCHERS: RefCell<HashMap<usize, GlassWatcher>> = RefCell::new(HashMap::new());
 }
 
 fn config_home_dir() -> PathBuf {
@@ -461,10 +553,10 @@ pub fn build_fixed_accent_reset_css(native: &str, base_css: Option<&str>) -> Str
   @define-color headerbar_backdrop_color rgba(32, 34, 43, 0.72);\n\
   @define-color sidebar_bg_color rgba(42, 45, 56, 0.58);\n\
   @define-color sidebar_fg_color #ffffff;\n\
-  @define-color sidebar_backdrop-color rgba(34, 37, 46, 0.70);\n\
+  @define-color sidebar_backdrop_color rgba(34, 37, 46, 0.70);\n\
   @define-color secondary_sidebar_bg_color rgba(34, 37, 47, 0.64);\n\
   @define-color secondary_sidebar_fg_color #ffffff;\n\
-  @define-color secondary_sidebar_backdrop-color rgba(30, 32, 40, 0.74);\n\
+  @define-color secondary_sidebar_backdrop_color rgba(30, 32, 40, 0.74);\n\
   @define-color card_bg_color rgba(255, 255, 255, 0.075);\n\
   @define-color card_fg_color #ffffff;\n\
   @define-color dialog_bg_color rgba(42, 45, 56, 0.86);\n\
@@ -627,15 +719,80 @@ fn ensure_matugen_live_reload(display: &gdk::Display) {
     });
 }
 
-pub fn install_styles(display: &gdk::Display) {
-    let fallback = gtk::CssProvider::new();
-    fallback.load_from_data(WINDOW_CONTROLS_FALLBACK_CSS);
+fn find_glass_settings() -> Option<gio::Settings> {
+    let default = gio::SettingsSchemaSource::default();
+    let mut source = default.clone();
+    let directory = std::env::var(GLASS_SCHEMA_DIR_ENV).unwrap_or_default();
+    if !directory.is_empty() {
+        if let Ok(custom) =
+            gio::SettingsSchemaSource::from_directory(&directory, default.as_ref(), false)
+        {
+            source = Some(custom);
+        }
+    }
+    let schema = source.as_ref().and_then(|s| s.lookup(GLASS_SCHEMA, true))?;
+    if !schema.has_key(GLASS_KEY) {
+        return None;
+    }
+    Some(gio::Settings::new_full(
+        &schema,
+        None::<&gio::SettingsBackend>,
+        None,
+    ))
+}
+
+fn ensure_glass_tint_live_reload(display: &gdk::Display) {
+    let key = display.as_ptr() as usize;
+    let already = GLASS_WATCHERS.with(|m| m.borrow().contains_key(&key));
+    if already {
+        return;
+    }
+    let Some(settings) = find_glass_settings() else {
+        return;
+    };
+
+    let provider = gtk::CssProvider::new();
+    let last_css: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    bind_color_scheme(display, &provider);
+
+    let reload_fn = {
+        let prov = provider.clone();
+        let last = Rc::clone(&last_css);
+        move |s: &gio::Settings| {
+            let next = build_glass_css(s.double(GLASS_KEY));
+            let mut guard = last.borrow_mut();
+            if guard.as_deref() == Some(next.as_str()) {
+                return;
+            }
+            prov.load_from_data(&next);
+            *guard = Some(next);
+        }
+    };
+
+    reload_fn(&settings);
+    let reload_cb = reload_fn.clone();
+    settings.connect_changed(Some(GLASS_KEY), move |s, _| {
+        reload_cb(s);
+    });
+
     gtk::style_context_add_provider_for_display(
         display,
-        &fallback,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_USER + 2,
     );
 
+    GLASS_WATCHERS.with(|m| {
+        m.borrow_mut().insert(
+            key,
+            GlassWatcher {
+                _provider: provider,
+                _settings: settings,
+            },
+        );
+    });
+}
+
+pub fn install_styles(display: &gdk::Display) {
     ensure_matugen_live_reload(display);
 
     let base = gtk::CssProvider::new();
@@ -646,59 +803,8 @@ pub fn install_styles(display: &gdk::Display) {
         &base,
         gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
     );
-}
 
-fn filter_decoration_layout(layout: &str, allow_maximize: bool) -> String {
-    if allow_maximize {
-        return layout.to_string();
-    }
-    layout
-        .split(':')
-        .map(|side| {
-            side.split(',')
-                .filter(|tok| *tok != "maximize")
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .collect::<Vec<_>>()
-        .join(":")
-}
-
-fn configure_controls(controls: &gtk::WindowControls, allow_maximize: bool) {
-    if !allow_maximize {
-        let base = controls
-            .decoration_layout()
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "close,minimize,maximize:".to_string());
-        controls.set_decoration_layout(Some(&filter_decoration_layout(&base, false)));
-    }
-    controls.set_valign(gtk::Align::Center);
-    controls.set_visible(!controls.is_empty());
-    controls.connect_empty_notify(|c| c.set_visible(!c.is_empty()));
-}
-
-pub fn build_titlebar(title_text: &str, allow_maximize: bool) -> gtk::WindowHandle {
-    let handle = gtk::WindowHandle::new();
-    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    bar.add_css_class("window-titlebar");
-
-    let start_controls = gtk::WindowControls::new(gtk::PackType::Start);
-    configure_controls(&start_controls, allow_maximize);
-    bar.append(&start_controls);
-
-    let title = gtk::Label::new(Some(title_text));
-    title.set_xalign(0.0);
-    title.set_hexpand(true);
-    title.set_valign(gtk::Align::Center);
-    title.add_css_class("window-title");
-    bar.append(&title);
-
-    let end_controls = gtk::WindowControls::new(gtk::PackType::End);
-    configure_controls(&end_controls, allow_maximize);
-    bar.append(&end_controls);
-
-    handle.set_child(Some(&bar));
-    handle
+    ensure_glass_tint_live_reload(display);
 }
 
 pub fn build_brand_icon() -> gtk::Widget {
@@ -706,8 +812,9 @@ pub fn build_brand_icon() -> gtk::Widget {
         Ok(tex) => gtk::Image::from_paintable(Some(&tex)),
         Err(_) => gtk::Image::from_icon_name("org.nixos.XViewer"),
     };
-    image.set_pixel_size(24);
+    image.set_pixel_size(20);
     image.set_valign(gtk::Align::Center);
+    image.add_css_class("xviewer-brand-icon");
     image.upcast()
 }
 
@@ -716,21 +823,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn css_and_icon_match_reference_palette() {
-        assert!(BASE_CSS.contains("#08090b"));
-        assert!(BASE_CSS.contains("#0e1014"));
-        assert!(BASE_CSS.contains("#101216"));
-        assert!(BASE_CSS.contains("#53b2ff"));
-        assert!(BASE_CSS.contains("#70dba4"));
-        assert!(BASE_CSS.contains("#bb9cff"));
+    fn css_matches_ringo_tokens_and_avoids_windowcontrols_override() {
+        assert!(!BASE_CSS.contains("windowcontrols"));
+        assert!(!BASE_CSS.contains("font-family"));
+        assert!(BASE_CSS.contains("--accent-bg-color"));
+        assert!(BASE_CSS.contains("--window-bg-color"));
+        assert!(BASE_CSS.contains("--view-bg-color"));
+        assert!(BASE_CSS.contains("--headerbar-bg-color"));
+        assert!(BASE_CSS.contains("progressbar.xviewer-progress"));
         assert!(std::str::from_utf8(ICON_SVG).unwrap().contains("<svg"));
     }
 
     #[test]
-    fn light_and_dark_theme_tokens_and_windowcontrols_are_separated() {
-        assert!(!BASE_CSS.contains("windowcontrols"));
-        assert!(WINDOW_CONTROLS_FALLBACK_CSS.contains(".window-titlebar windowcontrols"));
-
+    fn light_and_dark_theme_tokens_match_between_modes() {
         let (light_part, dark_part) = BASE_CSS
             .split_once("@media (prefers-color-scheme: dark)")
             .expect("dark media query missing");
@@ -759,23 +864,43 @@ mod tests {
         let dark_vars = extract_vars(dark_vars_section);
         assert!(light_vars.contains("--xviewer-bar-bg"));
         assert!(light_vars.contains("--xviewer-window-bg"));
+        assert!(light_vars.contains("--xviewer-accent"));
         assert_eq!(light_vars, dark_vars);
     }
 
     #[test]
-    fn filter_decoration_layout_removes_only_maximize_when_disallowed() {
+    fn glass_alpha_and_css_match_ringo_common_glass_spec() {
+        for step in 0..=10 {
+            let t = step as f64 / 10.0;
+            let expected_light = ((0.62 + 0.35 * t) * 1000.0).round() / 1000.0;
+            let expected_dark = ((0.75 + 0.22 * t) * 1000.0).round() / 1000.0;
+            assert_eq!(glass_alpha(t, false), expected_light);
+            assert_eq!(glass_alpha(t, true), expected_dark);
+        }
+        assert_eq!(glass_alpha(-1.0, false), 0.62);
+        assert_eq!(glass_alpha(2.0, true), 0.97);
+        assert_eq!(glass_alpha(f64::NAN, false), glass_alpha(DEFAULT_GLASS_TINT, false));
+
+        let css = build_glass_css(0.6);
+        assert!(css.contains("rgba(246, 246, 248, 0.830)"));
+        assert!(css.contains("@media (prefers-color-scheme: dark)"));
+        assert!(css.contains("rgba(38, 41, 49, 0.882)"));
+        assert!(css.contains("headerbar.xviewer-headerbar"));
+        assert!(css.contains(".xviewer-statusbar"));
+        assert!(css.contains("headerbar.xviewer-compose-header"));
+    }
+
+    #[test]
+    fn strip_maximize_from_layout_removes_only_maximize() {
         assert_eq!(
-            filter_decoration_layout("close,minimize,maximize:", false),
+            strip_maximize_from_layout("close,minimize,maximize:"),
             "close,minimize:"
         );
         assert_eq!(
-            filter_decoration_layout(":minimize,maximize,close", false),
+            strip_maximize_from_layout(":minimize,maximize,close"),
             ":minimize,close"
         );
-        assert_eq!(
-            filter_decoration_layout("close,minimize,maximize:", true),
-            "close,minimize,maximize:"
-        );
+        assert_eq!(strip_maximize_from_layout("close:"), "close:");
     }
 
     #[test]

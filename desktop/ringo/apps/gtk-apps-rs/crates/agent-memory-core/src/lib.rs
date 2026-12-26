@@ -2,6 +2,7 @@
 
 pub mod adapters;
 pub mod frontmatter;
+pub mod graph;
 pub mod index;
 pub mod install;
 pub mod notes;

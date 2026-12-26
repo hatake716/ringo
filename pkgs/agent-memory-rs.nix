@@ -39,6 +39,7 @@ pkgs.stdenvNoCC.mkDerivation {
       --body "Verification note for agent-memory Rust CLI"
     "$out/bin/agent-memory" search "Verification" | grep -q "shared:nix-build-smoke"
     "$out/bin/agent-memory" show shared:nix-build-smoke | grep -q "Verification note"
+    "$out/bin/agent-memory" graph --json | grep -q '"nodes"'
     "$out/bin/agent-memory" export "$TMPDIR/export.json"
     test -f "$TMPDIR/export.json"
     grep -q '"agent-memory-export"' "$TMPDIR/export.json"

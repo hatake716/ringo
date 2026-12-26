@@ -33,7 +33,7 @@ pub fn build_category_page(cat: StoreCategory, ctrl: &Rc<StoreController>) -> gt
     let root = app_common::make_box(true, 10, "");
     root.set_margin_start(28);
     root.set_margin_end(28);
-    root.set_margin_top(10);
+    root.set_margin_top(2);
     root.set_margin_bottom(36);
 
     // Collect apps belonging to this category and rank popular/trending first.
@@ -104,6 +104,7 @@ pub fn build_category_page(cat: StoreCategory, ctrl: &Rc<StoreController>) -> gt
             hero,
             &format!("{}の注目アプリ", cat.title()),
             palette_idx,
+            false,
             ctrl,
         );
         root.append(&banner);
@@ -117,6 +118,9 @@ pub fn build_category_page(cat: StoreCategory, ctrl: &Rc<StoreController>) -> gt
     sub_scroll.set_margin_bottom(4);
 
     let pill_box = app_common::make_box(false, 8, "");
+    sub_scroll.set_child(Some(&pill_box));
+    root.append(&sub_scroll);
+
     let subcats = cat.subcategories();
     let active_sub: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
     let sort_mode: Rc<Cell<SortMode>> = Rc::new(Cell::new(SortMode::Featured));
@@ -255,10 +259,6 @@ pub fn build_category_page(cat: StoreCategory, ctrl: &Rc<StoreController>) -> gt
             render();
         });
     }
-
-    sub_scroll.set_child(Some(&pill_box));
-    // Insert subcategory pills right above section header
-    root.insert_child_after(&sub_scroll, root.first_child().and_then(|w| w.next_sibling()).as_ref());
 
     {
         let sort_mode = Rc::clone(&sort_mode);

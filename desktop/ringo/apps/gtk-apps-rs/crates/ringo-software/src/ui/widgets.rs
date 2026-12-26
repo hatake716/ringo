@@ -192,13 +192,17 @@ pub fn make_action_button(
     btn
 }
 
-/// Create a compact macOS App Store lockup tile (56px icon + title/summary + Get/Open capsule).
+/// Create a compact macOS App Store lockup tile (50px icon + title/summary + Get/Open capsule + hairline separator).
 pub fn make_app_lockup(app: &AppEntry, ctrl: &Rc<StoreController>) -> gtk::Box {
+    let wrap = app_common::make_box(true, 0, "app-store-lockup-wrap");
+    wrap.set_hexpand(true);
+    wrap.set_size_request(236, -1);
+
     let row = app_common::make_box(false, 12, "app-store-lockup");
     row.set_hexpand(true);
     row.set_valign(gtk::Align::Center);
 
-    let icon = make_app_icon(app, 52);
+    let icon = make_app_icon(app, 50);
     icon.set_valign(gtk::Align::Center);
     row.append(&icon);
 
@@ -207,8 +211,10 @@ pub fn make_app_lockup(app: &AppEntry, ctrl: &Rc<StoreController>) -> gtk::Box {
     meta.set_valign(gtk::Align::Center);
 
     let title_row = app_common::make_box(false, 4, "");
+    title_row.set_valign(gtk::Align::Center);
     let title = app_common::make_label(&app.name, "app-store-lockup-title", false, false, true);
-    title.set_max_width_chars(24);
+    title.set_hexpand(true);
+    title.set_max_width_chars(1);
     title_row.append(&title);
     if app.verified {
         let badge = gtk::Image::from_icon_name("emblem-ok-symbolic");
@@ -226,7 +232,8 @@ pub fn make_app_lockup(app: &AppEntry, ctrl: &Rc<StoreController>) -> gtk::Box {
         app.primary_category().title()
     };
     let sub = app_common::make_label(sub_text, "app-store-lockup-sub", false, false, true);
-    sub.set_max_width_chars(30);
+    sub.set_hexpand(true);
+    sub.set_max_width_chars(1);
     meta.append(&sub);
 
     row.append(&meta);
@@ -251,17 +258,36 @@ pub fn make_app_lockup(app: &AppEntry, ctrl: &Rc<StoreController>) -> gtk::Box {
     });
     icon.add_controller(icon_click);
 
-    row
+    wrap.append(&row);
+    let sep = app_common::make_box(false, 0, "app-store-lockup-sep");
+    wrap.append(&sep);
+    wrap
 }
 
 /// Create a graphical visual showcase card (16:9 screenshot banner on top + lockup footer).
 pub fn make_visual_preview_card(app: &AppEntry, ctrl: &Rc<StoreController>) -> gtk::Box {
+    make_visual_preview_card_with_width(app, ctrl, 296, false)
+}
+
+/// Create a responsive graphical visual showcase card for FlowBox grids.
+pub fn make_visual_preview_card_responsive(app: &AppEntry, ctrl: &Rc<StoreController>) -> gtk::Box {
+    make_visual_preview_card_with_width(app, ctrl, 236, true)
+}
+
+fn make_visual_preview_card_with_width(
+    app: &AppEntry,
+    ctrl: &Rc<StoreController>,
+    min_width: i32,
+    hexpand: bool,
+) -> gtk::Box {
     let card = app_common::make_box(true, 0, "app-store-visual-card");
-    card.set_size_request(296, 242);
+    card.set_size_request(min_width, 242);
+    card.set_hexpand(hexpand);
     card.set_overflow(gtk::Overflow::Hidden);
 
     let thumb_url = app.primary_screenshot_thumb().map(str::to_string);
-    let media = make_async_picture(thumb_url, 296, 166, true, "app-store-visual-media");
+    let media = make_async_picture(thumb_url, min_width, 166, true, "app-store-visual-media");
+    media.set_hexpand(true);
     card.append(&media);
 
     let footer = app_common::make_box(false, 10, "");
@@ -280,7 +306,8 @@ pub fn make_visual_preview_card(app: &AppEntry, ctrl: &Rc<StoreController>) -> g
 
     let title_row = app_common::make_box(false, 4, "");
     let title = app_common::make_label(&app.name, "app-store-lockup-title", false, false, true);
-    title.set_max_width_chars(18);
+    title.set_hexpand(true);
+    title.set_max_width_chars(1);
     title_row.append(&title);
     if app.verified {
         let v = gtk::Image::from_icon_name("emblem-ok-symbolic");
@@ -290,7 +317,8 @@ pub fn make_visual_preview_card(app: &AppEntry, ctrl: &Rc<StoreController>) -> g
     text.append(&title_row);
 
     let sub = app_common::make_label(&app.summary, "app-store-lockup-sub", false, false, true);
-    sub.set_max_width_chars(24);
+    sub.set_hexpand(true);
+    sub.set_max_width_chars(1);
     text.append(&sub);
     footer.append(&text);
 
@@ -376,8 +404,8 @@ pub fn open_screenshot_lightbox(
 
     let pic_box = make_async_picture(
         Some(url.to_string()),
-        880,
-        520,
+        -1,
+        -1,
         false,
         "app-store-screenshot-frame",
     );
@@ -569,6 +597,10 @@ pub fn show_preferences_dialog(ctrl: &Rc<StoreController>) {
     let tv = adw::ToolbarView::new();
     tv.add_top_bar(&adw::HeaderBar::new());
 
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_vexpand(true);
+    scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
+
     let content = app_common::make_box(true, 16, "");
     content.set_margin_start(20);
     content.set_margin_end(20);
@@ -681,7 +713,8 @@ pub fn show_preferences_dialog(ctrl: &Rc<StoreController>) {
     cache_group.add(&cache_row);
     content.append(&cache_group);
 
-    tv.set_content(Some(&content));
+    scroll.set_child(Some(&content));
+    tv.set_content(Some(&scroll));
     dlg.set_child(Some(&tv));
     dlg.present(Some(&ctrl.window));
 }

@@ -1063,3 +1063,138 @@ window.memory-manager scrollbar slider {
 window.memory-manager scrollbar slider:hover {
   background-color: var(--mm-scrollbar-hover);
 }
+
+/* ------------------------------------------------------------------
+ * Obsidian 風グラフビュー (Liquid Glass HUD + インスペクター)
+ * ------------------------------------------------------------------ */
+
+window.memory-manager .mm-graph-page {
+  background-color: var(--mm-canvas);
+}
+
+window.memory-manager .mm-graph-hud {
+  background-color: var(--mm-chrome);
+  border: 1px solid var(--mm-control-edge);
+  border-radius: 12px;
+  box-shadow: 0 4px 16px var(--mm-float-shadow);
+  color: var(--mm-fg);
+}
+
+window.memory-manager .mm-graph-local-banner {
+  padding: 5px 10px;
+}
+
+window.memory-manager .mm-graph-local-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--mm-fg);
+}
+
+window.memory-manager button.mm-graph-mini-btn,
+window.memory-manager togglebutton.mm-graph-mini-btn {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+}
+
+window.memory-manager togglebutton.mm-graph-hud-btn {
+  min-height: 30px;
+  border-radius: 15px;
+  background-color: var(--mm-chrome);
+  border: 1px solid var(--mm-control-edge);
+  box-shadow: 0 2px 10px var(--mm-float-shadow);
+}
+
+window.memory-manager togglebutton.mm-graph-hud-btn:checked {
+  background-color: color-mix(in srgb, var(--mm-accent) 20%, var(--mm-chrome));
+  border-color: color-mix(in srgb, var(--mm-accent) 50%, transparent);
+  color: var(--mm-accent-text);
+}
+
+window.memory-manager .mm-graph-status-pill {
+  padding: 6px 12px;
+  border-radius: 999px;
+}
+
+window.memory-manager .mm-graph-hud-capsule {
+  background-color: var(--mm-chrome);
+  box-shadow: 0 3px 12px var(--mm-float-shadow);
+}
+
+window.memory-manager scrolledwindow.mm-graph-panel {
+  background-color: var(--mm-chrome);
+  border: 1px solid var(--mm-separator-strong);
+  border-radius: 14px;
+  box-shadow: 0 10px 30px var(--mm-float-shadow);
+}
+
+window.memory-manager scrolledwindow.mm-graph-panel > viewport {
+  background-color: transparent;
+}
+
+window.memory-manager .mm-graph-panel-inner {
+  padding: 12px;
+}
+
+window.memory-manager expander.mm-graph-expander > title {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--mm-fg);
+  padding: 4px 2px;
+  border-radius: 6px;
+}
+
+window.memory-manager .mm-graph-group-row {
+  padding: 2px 4px;
+  border-radius: 6px;
+  background-color: var(--mm-card);
+}
+
+window.memory-manager .mm-dot.unresolved { background-color: #8e8e93; }
+window.memory-manager .mm-dot.project { background-color: #ff3b30; }
+window.memory-manager .mm-dot.swatch-pink { background-color: #ff375f; }
+window.memory-manager .mm-dot.swatch-orange { background-color: #ff9500; }
+window.memory-manager .mm-dot.swatch-yellow { background-color: #ffcc00; }
+window.memory-manager .mm-dot.swatch-green { background-color: #34c759; }
+window.memory-manager .mm-dot.swatch-blue { background-color: #007aff; }
+window.memory-manager .mm-dot.swatch-purple { background-color: #af52de; }
+
+window.memory-manager .mm-badge.unresolved {
+  background-color: rgba(142, 142, 147, 0.16);
+  color: var(--mm-secondary);
+}
+
+window.memory-manager .mm-badge.project {
+  background-color: rgba(255, 59, 48, 0.14);
+  color: var(--mm-danger-text);
+}
+
+window.memory-manager .mm-graph-inspector {
+  border-left: 1px solid var(--mm-separator-strong);
+  background-color: var(--mm-canvas);
+}
+
+window.memory-manager .mm-graph-insp-body {
+  padding: 12px 16px 18px;
+}
+
+window.memory-manager button.mm-graph-link-btn {
+  padding: 6px 8px;
+  border-radius: 8px;
+  background-color: var(--mm-card);
+  background-image: none;
+  border: 1px solid transparent;
+  box-shadow: none;
+  color: var(--mm-fg);
+  transition: background-color 110ms ease, border-color 110ms ease;
+}
+
+window.memory-manager button.mm-graph-link-btn:hover {
+  background-color: var(--mm-hover);
+  border-color: var(--mm-separator);
+}
+
+window.memory-manager button.mm-graph-link-btn:active {
+  background-color: var(--mm-active);
+}

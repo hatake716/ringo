@@ -45,13 +45,21 @@ impl AppMode {
 struct PaneUi {
     container: gtk::Box,
     body_overlay: gtk::Overlay,
+    progress_bar: gtk::ProgressBar,
     placeholder_box: gtk::Box,
+    placeholder_spinner: gtk::Spinner,
+    recovery_box: gtk::Box,
+    recovery_label: gtk::Label,
     status_label: gtk::Label,
     back_btn: gtk::Button,
     view: RefCell<Option<webkit6::WebView>>,
     epoch: Rc<Cell<u64>>,
     failed: Rc<Cell<bool>>,
     tab_timer: Rc<RefCell<Option<glib::SourceId>>>,
+    unresponsive_timer: Rc<RefCell<Option<glib::SourceId>>>,
+    recover_timer: Rc<RefCell<Option<glib::SourceId>>>,
+    crash_times: Rc<RefCell<Vec<Instant>>>,
+    last_x_uri: Rc<RefCell<Option<String>>>,
     tab_initialized: Rc<Cell<bool>>,
 }
 
@@ -109,12 +117,67 @@ impl AppState {
             .and_then(|pane| pane.view.borrow().clone())
     }
 
+    fn cancel_pane_timers(pane: &PaneUi) {
+        if let Some(id) = pane.tab_timer.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(id) = pane.unresponsive_timer.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(id) = pane.recover_timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    fn show_recovery(pane: &PaneUi, msg: &str) {
+        pane.recovery_label.set_text(msg);
+        pane.recovery_box.set_visible(true);
+    }
+
+    fn hide_recovery(pane: &PaneUi) {
+        pane.recovery_box.set_visible(false);
+    }
+
     fn load_pane(&self, index: usize, value: &str) {
         if !is_x_url(value) {
             return;
         }
         if let Some(view) = self.pane_view(index) {
             view.load_uri(value);
+        }
+    }
+
+    fn reload_pane(self: &Rc<Self>, index: usize, reset_tab: bool, force_restart: bool) {
+        let Some(pane) = self.panes.get(index) else {
+            return;
+        };
+        Self::cancel_pane_timers(pane);
+        Self::hide_recovery(pane);
+        pane.failed.set(false);
+        if reset_tab {
+            pane.tab_initialized.set(false);
+        }
+        let Some(view) = self.pane_view(index) else {
+            self.ensure_pane_view(index);
+            return;
+        };
+        let uri = if reset_tab {
+            self.target_url(index)
+        } else if let Some(cur) = view.uri().map(|g| g.to_string()).filter(|u| is_x_url(u)) {
+            cur
+        } else if let Some(last) = pane.last_x_uri.borrow().clone().filter(|u| is_x_url(u)) {
+            last
+        } else {
+            self.target_url(index)
+        };
+        self.set_pane_status(index, "読み込み中…");
+        if force_restart || !view.is_web_process_responsive() {
+            view.terminate_web_process();
+            view.load_uri(&uri);
+        } else if reset_tab {
+            view.load_uri(&uri);
+        } else {
+            view.reload();
         }
     }
 
@@ -125,8 +188,12 @@ impl AppState {
         if pane.view.borrow().is_some() {
             return;
         }
+        Self::cancel_pane_timers(pane);
+        Self::hide_recovery(pane);
         pane.failed.set(false);
         pane.back_btn.set_sensitive(false);
+        pane.progress_bar.set_visible(false);
+        pane.placeholder_spinner.set_spinning(true);
         pane.placeholder_box.set_visible(true);
         self.set_pane_status(index, "読み込み中…");
 
@@ -157,15 +224,24 @@ impl AppState {
             match event {
                 webkit6::LoadEvent::Started => {
                     p.failed.set(false);
+                    Self::hide_recovery(p);
+                    p.progress_bar.set_fraction(0.1);
+                    p.progress_bar.set_visible(true);
                     st_load.set_pane_status(index, "読み込み中…");
                 }
                 webkit6::LoadEvent::Committed => {
+                    p.placeholder_spinner.set_spinning(false);
                     p.placeholder_box.set_visible(false);
+                    if let Some(u) = wv.uri().map(|g| g.to_string()).filter(|u| is_x_url(u)) {
+                        *p.last_x_uri.borrow_mut() = Some(u);
+                    }
                     st_load.apply_presentation(index);
                     st_load.schedule_tab(index);
                 }
                 webkit6::LoadEvent::Finished => {
+                    p.progress_bar.set_visible(false);
                     if !p.failed.get() {
+                        p.placeholder_spinner.set_spinning(false);
                         p.placeholder_box.set_visible(false);
                         st_load.set_pane_status(index, "Xのページを表示中");
                         st_load.apply_presentation(index);
@@ -180,9 +256,68 @@ impl AppState {
         view.connect_uri_notify(move |wv| {
             if let Some(p) = st_uri.panes.get(index) {
                 p.back_btn.set_sensitive(wv.can_go_back());
+                if let Some(u) = wv.uri().map(|g| g.to_string()).filter(|u| is_x_url(u)) {
+                    *p.last_x_uri.borrow_mut() = Some(u);
+                }
             }
             st_uri.apply_presentation(index);
             st_uri.schedule_tab(index);
+        });
+
+        let st_prog = Rc::clone(self);
+        view.connect_estimated_load_progress_notify(move |wv| {
+            let Some(p) = st_prog.panes.get(index) else {
+                return;
+            };
+            let frac = wv.estimated_load_progress();
+            if wv.is_loading() && frac < 1.0 {
+                p.progress_bar.set_fraction(frac.clamp(0.05, 0.99));
+                p.progress_bar.set_visible(true);
+            } else {
+                p.progress_bar.set_visible(false);
+            }
+        });
+
+        let st_resp = Rc::clone(self);
+        view.connect_is_web_process_responsive_notify(move |wv| {
+            let Some(p) = st_resp.panes.get(index) else {
+                return;
+            };
+            if let Some(id) = p.unresponsive_timer.borrow_mut().take() {
+                id.remove();
+            }
+            if wv.is_web_process_responsive() {
+                if !p.failed.get() {
+                    Self::hide_recovery(p);
+                    st_resp.set_pane_status(index, "Xのページを表示中");
+                }
+            } else {
+                st_resp.set_pane_status(index, "応答がありません…");
+                let weak = Rc::downgrade(&st_resp);
+                let epoch = p.epoch.get();
+                let sid = glib::timeout_add_local_once(Duration::from_secs(8), move || {
+                    let Some(st) = weak.upgrade() else {
+                        return;
+                    };
+                    let Some(pane) = st.panes.get(index) else {
+                        return;
+                    };
+                    *pane.unresponsive_timer.borrow_mut() = None;
+                    if st.closing.get() || pane.epoch.get() != epoch {
+                        return;
+                    }
+                    if let Some(v) = st.pane_view(index) {
+                        if !v.is_web_process_responsive() {
+                            st.set_pane_status(index, "ページが応答していません");
+                            Self::show_recovery(
+                                pane,
+                                "この列の応答が停止しました。再読み込みで復帰できます。",
+                            );
+                        }
+                    }
+                });
+                *p.unresponsive_timer.borrow_mut() = Some(sid);
+            }
         });
 
         let st_fail = Rc::clone(self);
@@ -192,14 +327,79 @@ impl AppState {
             }
             if let Some(p) = st_fail.panes.get(index) {
                 p.failed.set(true);
+                p.progress_bar.set_visible(false);
+                p.placeholder_spinner.set_spinning(false);
+                p.placeholder_box.set_visible(false);
+                Self::show_recovery(
+                    p,
+                    "ページを読み込めませんでした。「再読み込み」で再試行できます。",
+                );
             }
             st_fail.set_pane_status(index, "接続できません。↻で再試行してください");
             true
         });
 
         let st_gone = Rc::clone(self);
-        view.connect_web_process_terminated(move |_, _| {
-            st_gone.set_pane_status(index, "ページが停止しました。↻で再読み込みしてください");
+        view.connect_web_process_terminated(move |_, reason| {
+            if reason == webkit6::WebProcessTerminationReason::TerminatedByApi {
+                return;
+            }
+            let Some(p) = st_gone.panes.get(index) else {
+                return;
+            };
+            p.tab_initialized.set(false);
+            p.progress_bar.set_visible(false);
+            p.placeholder_spinner.set_spinning(false);
+            p.placeholder_box.set_visible(false);
+            if let Some(id) = p.unresponsive_timer.borrow_mut().take() {
+                id.remove();
+            }
+            if let Some(id) = p.tab_timer.borrow_mut().take() {
+                id.remove();
+            }
+            if let Some(id) = p.recover_timer.borrow_mut().take() {
+                id.remove();
+            }
+
+            let now = Instant::now();
+            let recent_crashes = {
+                let mut times = p.crash_times.borrow_mut();
+                times.retain(|t| now.saturating_duration_since(*t) < Duration::from_secs(30));
+                times.push(now);
+                times.len()
+            };
+
+            if recent_crashes <= 2 && !st_gone.closing.get() {
+                st_gone.set_pane_status(index, "ページが停止したため再読み込み中…");
+                let weak = Rc::downgrade(&st_gone);
+                let epoch = p.epoch.get();
+                let sid = glib::timeout_add_local_once(Duration::from_millis(600), move || {
+                    let Some(st) = weak.upgrade() else {
+                        return;
+                    };
+                    let Some(pane) = st.panes.get(index) else {
+                        return;
+                    };
+                    *pane.recover_timer.borrow_mut() = None;
+                    if st.closing.get() || pane.epoch.get() != epoch {
+                        return;
+                    }
+                    let uri = pane
+                        .last_x_uri
+                        .borrow()
+                        .clone()
+                        .filter(|u| is_x_url(u))
+                        .unwrap_or_else(|| st.target_url(index));
+                    st.load_pane(index, &uri);
+                });
+                *p.recover_timer.borrow_mut() = Some(sid);
+            } else {
+                st_gone.set_pane_status(index, "ページが停止しました");
+                Self::show_recovery(
+                    p,
+                    "この列の表示が繰り返し停止しました。「再読み込み」で再開してください。",
+                );
+            }
         });
 
         if self.mode != AppMode::SmokeTest {
@@ -211,14 +411,16 @@ impl AppState {
         let Some(pane) = self.panes.get(index) else {
             return;
         };
-        if let Some(id) = pane.tab_timer.borrow_mut().take() {
-            id.remove();
-        }
+        Self::cancel_pane_timers(pane);
+        Self::hide_recovery(pane);
         pane.epoch.set(pane.epoch.get().wrapping_add(1));
         pane.failed.set(false);
+        pane.tab_initialized.set(false);
         pane.back_btn.set_sensitive(false);
+        pane.progress_bar.set_visible(false);
         pane.body_overlay.set_child(gtk::Widget::NONE);
         *pane.view.borrow_mut() = None;
+        pane.placeholder_spinner.set_spinning(true);
         pane.placeholder_box.set_visible(true);
         pane.container.set_visible(false);
     }
@@ -258,6 +460,7 @@ impl AppState {
                 if cur_cols < 3 {
                     self.set_columns(3);
                 }
+                self.custom_row.set_visible(false);
                 self.save();
                 if self.mode != AppMode::SmokeTest {
                     self.load_pane(2, &url);
@@ -327,6 +530,9 @@ impl AppState {
             let Some(view) = st.pane_view(index) else {
                 return;
             };
+            if !view.is_web_process_responsive() {
+                return;
+            }
             let Some(uri_g) = view.uri() else {
                 return;
             };
@@ -414,6 +620,16 @@ struct PaneButtons {
     home_btn: gtk::Button,
     reload_btn: gtk::Button,
     ext_btn: gtk::Button,
+    recovery_btn: gtk::Button,
+}
+
+fn make_pane_icon_btn(icon_name: &str, tooltip: &str) -> gtk::Button {
+    let btn = gtk::Button::from_icon_name(icon_name);
+    btn.add_css_class("flat");
+    btn.add_css_class("circular");
+    btn.add_css_class("xviewer-icon-btn");
+    btn.set_tooltip_text(Some(tooltip));
+    btn
 }
 
 fn build_pane_widget(index: usize) -> (PaneUi, PaneButtons) {
@@ -451,28 +667,20 @@ fn build_pane_widget(index: usize) -> (PaneUi, PaneButtons) {
     status_label.add_css_class("xviewer-col-status");
     heading.attach(&status_label, 1, 1, 1, 1);
 
-    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     actions.set_valign(gtk::Align::Center);
 
-    let back_btn = gtk::Button::with_label("←");
-    back_btn.add_css_class("xviewer-icon-btn");
-    back_btn.set_tooltip_text(Some("戻る"));
+    let back_btn = make_pane_icon_btn("go-previous-symbolic", "戻る (Alt+←)");
     back_btn.set_sensitive(false);
     actions.append(&back_btn);
 
-    let home_btn = gtk::Button::with_label("⌂");
-    home_btn.add_css_class("xviewer-icon-btn");
-    home_btn.set_tooltip_text(Some(home_tip));
+    let home_btn = make_pane_icon_btn("go-home-symbolic", home_tip);
     actions.append(&home_btn);
 
-    let reload_btn = gtk::Button::with_label("↻");
-    reload_btn.add_css_class("xviewer-icon-btn");
-    reload_btn.set_tooltip_text(Some("再読み込み"));
+    let reload_btn = make_pane_icon_btn("view-refresh-symbolic", "再読み込み (Ctrl+R)");
     actions.append(&reload_btn);
 
-    let ext_btn = gtk::Button::with_label("↗");
-    ext_btn.add_css_class("xviewer-icon-btn");
-    ext_btn.set_tooltip_text(Some("ブラウザーで開く"));
+    let ext_btn = make_pane_icon_btn("adw-external-link-symbolic", "ブラウザーで開く");
     actions.append(&ext_btn);
 
     heading.attach(&actions, 2, 0, 1, 2);
@@ -482,30 +690,94 @@ fn build_pane_widget(index: usize) -> (PaneUi, PaneButtons) {
     body_overlay.set_hexpand(true);
     body_overlay.set_vexpand(true);
 
-    let placeholder_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let progress_bar = gtk::ProgressBar::new();
+    progress_bar.add_css_class("xviewer-progress");
+    progress_bar.set_hexpand(true);
+    progress_bar.set_valign(gtk::Align::Start);
+    progress_bar.set_can_target(false);
+    progress_bar.set_visible(false);
+    body_overlay.add_overlay(&progress_bar);
+
+    let placeholder_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
     placeholder_box.set_hexpand(true);
     placeholder_box.set_vexpand(true);
     placeholder_box.set_can_target(false);
     placeholder_box.add_css_class("xviewer-placeholder-box");
+
+    let placeholder_inner = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    placeholder_inner.set_halign(gtk::Align::Center);
+    placeholder_inner.set_valign(gtk::Align::Center);
+    placeholder_inner.set_vexpand(true);
+
+    let placeholder_spinner = gtk::Spinner::new();
+    placeholder_spinner.set_size_request(28, 28);
+    placeholder_spinner.set_spinning(true);
+    placeholder_inner.append(&placeholder_spinner);
+
     let placeholder_lbl = gtk::Label::new(Some("Xを読み込み中…"));
     placeholder_lbl.set_halign(gtk::Align::Center);
-    placeholder_lbl.set_valign(gtk::Align::Start);
     placeholder_lbl.add_css_class("xviewer-placeholder");
-    placeholder_box.append(&placeholder_lbl);
+    placeholder_inner.append(&placeholder_lbl);
+    placeholder_box.append(&placeholder_inner);
     body_overlay.add_overlay(&placeholder_box);
+
+    let recovery_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    recovery_box.set_hexpand(true);
+    recovery_box.set_vexpand(true);
+    recovery_box.set_visible(false);
+    recovery_box.add_css_class("xviewer-recovery-backdrop");
+
+    let recovery_card = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    recovery_card.set_halign(gtk::Align::Center);
+    recovery_card.set_valign(gtk::Align::Center);
+    recovery_card.set_vexpand(true);
+    recovery_card.add_css_class("xviewer-recovery-card");
+
+    let recovery_icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
+    recovery_icon.set_pixel_size(32);
+    recovery_card.append(&recovery_icon);
+
+    let recovery_title = gtk::Label::new(Some("ページを表示できません"));
+    recovery_title.add_css_class("xviewer-recovery-title");
+    recovery_card.append(&recovery_title);
+
+    let recovery_label = gtk::Label::new(Some("再読み込みで再開できます。"));
+    recovery_label.set_wrap(true);
+    recovery_label.set_max_width_chars(34);
+    recovery_label.set_justify(gtk::Justification::Center);
+    recovery_label.add_css_class("xviewer-recovery-sub");
+    recovery_card.append(&recovery_label);
+
+    let recovery_btn = gtk::Button::with_label("再読み込み");
+    recovery_btn.add_css_class("suggested-action");
+    recovery_btn.add_css_class("pill");
+    recovery_btn.add_css_class("xviewer-btn");
+    recovery_btn.set_halign(gtk::Align::Center);
+    recovery_card.append(&recovery_btn);
+
+    recovery_box.append(&recovery_card);
+    body_overlay.add_overlay(&recovery_box);
 
     container.append(&body_overlay);
 
     let pane = PaneUi {
         container,
         body_overlay,
+        progress_bar,
         placeholder_box,
+        placeholder_spinner,
+        recovery_box,
+        recovery_label,
         status_label,
         back_btn: back_btn.clone(),
         view: RefCell::new(None),
         epoch: Rc::new(Cell::new(0)),
         failed: Rc::new(Cell::new(false)),
         tab_timer: Rc::new(RefCell::new(None)),
+        unresponsive_timer: Rc::new(RefCell::new(None)),
+        recover_timer: Rc::new(RefCell::new(None)),
+        crash_times: Rc::new(RefCell::new(Vec::new())),
+        last_x_uri: Rc::new(RefCell::new(None)),
         tab_initialized: Rc::new(Cell::new(false)),
     };
     let btns = PaneButtons {
@@ -513,6 +785,7 @@ fn build_pane_widget(index: usize) -> (PaneUi, PaneButtons) {
         home_btn,
         reload_btn,
         ext_btn,
+        recovery_btn,
     };
     (pane, btns)
 }
@@ -691,61 +964,62 @@ fn wire_ui(app: &adw::Application, mode: AppMode, test_ok: Rc<Cell<bool>>) {
         .default_height(settings.height)
         .build();
     window.set_size_request(800, 600);
-    window.set_decorated(false);
     window.add_css_class("xviewer-root");
 
     let display = WidgetExt::display(&window);
     style::install_styles(&display);
 
-    let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    outer.append(&style::build_titlebar("X ビューアー", true));
+    let header = adw::HeaderBar::new();
+    header.add_css_class("xviewer-headerbar");
 
-    let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    toolbar.add_css_class("xviewer-toolbar");
-
-    let brand_box = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+    let brand_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     brand_box.set_valign(gtk::Align::Center);
     brand_box.append(&style::build_brand_icon());
-    let brand_text = gtk::Box::new(gtk::Orientation::Horizontal, 3);
-    brand_text.set_valign(gtk::Align::Center);
-    let brand_x = gtk::Label::new(Some("X"));
-    brand_x.add_css_class("xviewer-brand-x");
-    let brand_sub = gtk::Label::new(Some("ビューアー"));
-    brand_sub.add_css_class("xviewer-brand-sub");
-    brand_text.append(&brand_x);
-    brand_text.append(&brand_sub);
-    brand_box.append(&brand_text);
-    toolbar.append(&brand_box);
+    let brand_title = gtk::Label::new(Some("X ビューアー"));
+    brand_title.add_css_class("xviewer-brand-title");
+    brand_box.append(&brand_title);
+    header.pack_start(&brand_box);
 
-    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
-    toolbar.append(&spacer);
-
-    let layout_picker = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-    layout_picker.set_valign(gtk::Align::Center);
-
-    let picker_label = gtk::Label::new(Some("表示"));
-    picker_label.add_css_class("xviewer-picker-label");
-    layout_picker.append(&picker_label);
+    let segment_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    segment_box.set_valign(gtk::Align::Center);
+    segment_box.add_css_class("linked");
+    segment_box.add_css_class("xviewer-segment");
 
     let mut col_buttons = Vec::new();
     for count in [1usize, 2, 3] {
         let btn = gtk::Button::with_label(&format!("{count}列"));
-        btn.add_css_class("xviewer-btn");
-        layout_picker.append(&btn);
+        btn.add_css_class("xviewer-seg-btn");
+        btn.set_tooltip_text(Some(&format!("{count}列表示に切り替え (Ctrl+{count})")));
+        segment_box.append(&btn);
         col_buttons.push((count, btn));
     }
+    header.set_title_widget(Some(&segment_box));
 
-    let post_btn = gtk::Button::with_label("投稿");
-    post_btn.add_css_class("xviewer-btn");
-    layout_picker.append(&post_btn);
-    toolbar.append(&layout_picker);
-    outer.append(&toolbar);
+    let post_content = adw::ButtonContent::builder()
+        .icon_name("document-edit-symbolic")
+        .label("投稿")
+        .build();
+    let post_btn = gtk::Button::builder().child(&post_content).build();
+    post_btn.add_css_class("suggested-action");
+    post_btn.add_css_class("pill");
+    post_btn.add_css_class("xviewer-compose-btn");
+    post_btn.set_tooltip_text(Some("新しいポストを作成 (Ctrl+Enter)"));
+    header.pack_end(&post_btn);
 
-    // Kept hidden in v1.0.4+ matching `index.html` `#custom-form[hidden]`.
-    let custom_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let reload_all_btn = gtk::Button::from_icon_name("view-refresh-symbolic");
+    reload_all_btn.add_css_class("flat");
+    reload_all_btn.set_tooltip_text(Some("すべての列を再読み込み"));
+    header.pack_end(&reload_all_btn);
+
+    let custom_toggle_btn = gtk::Button::from_icon_name("system-search-symbolic");
+    custom_toggle_btn.add_css_class("flat");
+    custom_toggle_btn.set_tooltip_text(Some("3列目のURL・検索を指定"));
+    header.pack_end(&custom_toggle_btn);
+
+    let custom_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     custom_row.add_css_class("xviewer-custom-row");
     custom_row.set_visible(false);
+
     let custom_lbl = gtk::Label::new(Some("3列目"));
     custom_lbl.add_css_class("xviewer-custom-label");
     custom_row.append(&custom_lbl);
@@ -758,17 +1032,11 @@ fn wire_ui(app: &adw::Application, mode: AppMode, test_ok: Rc<Cell<bool>>) {
     custom_entry.add_css_class("xviewer-entry");
     custom_row.append(&custom_entry);
 
-    let open_btn = gtk::Button::with_label("開く ↗");
+    let open_btn = gtk::Button::with_label("開く");
+    open_btn.add_css_class("suggested-action");
+    open_btn.add_css_class("pill");
     open_btn.add_css_class("xviewer-btn");
     custom_row.append(&open_btn);
-    outer.append(&custom_row);
-
-    let notice_label = gtk::Label::new(Some(DEFAULT_NOTICE));
-    notice_label.set_xalign(0.0);
-    notice_label.set_valign(gtk::Align::Center);
-    notice_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    notice_label.add_css_class("xviewer-notice");
-    outer.append(&notice_label);
 
     let columns_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     columns_box.set_homogeneous(true);
@@ -785,8 +1053,26 @@ fn wire_ui(app: &adw::Application, mode: AppMode, test_ok: Rc<Cell<bool>>) {
         panes.push(pane);
         pane_buttons.push(btns);
     }
-    outer.append(&columns_box);
-    window.set_content(Some(&outer));
+
+    let status_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    status_bar.add_css_class("xviewer-statusbar");
+    let notice_label = gtk::Label::new(Some(DEFAULT_NOTICE));
+    notice_label.set_xalign(0.0);
+    notice_label.set_hexpand(true);
+    notice_label.set_valign(gtk::Align::Center);
+    notice_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    notice_label.add_css_class("xviewer-notice");
+    status_bar.append(&notice_label);
+
+    let toolbar_view = adw::ToolbarView::builder()
+        .top_bar_style(adw::ToolbarStyle::Flat)
+        .bottom_bar_style(adw::ToolbarStyle::Flat)
+        .build();
+    toolbar_view.add_top_bar(&header);
+    toolbar_view.add_top_bar(&custom_row);
+    toolbar_view.set_content(Some(&columns_box));
+    toolbar_view.add_bottom_bar(&status_bar);
+    window.set_content(Some(&toolbar_view));
 
     let ext_calls = Rc::new(Cell::new(0usize));
     let notice_for_ext = notice_label.clone();
@@ -842,15 +1128,13 @@ fn wire_ui(app: &adw::Application, mode: AppMode, test_ok: Rc<Cell<bool>>) {
         {
             let st = Rc::clone(&state);
             btns.home_btn.connect_clicked(move |_| {
-                st.load_pane(index, &st.target_url(index));
+                st.reload_pane(index, true, false);
             });
         }
         {
             let st = Rc::clone(&state);
             btns.reload_btn.connect_clicked(move |_| {
-                if let Some(v) = st.pane_view(index) {
-                    v.reload();
-                }
+                st.reload_pane(index, false, false);
             });
         }
         {
@@ -863,11 +1147,41 @@ fn wire_ui(app: &adw::Application, mode: AppMode, test_ok: Rc<Cell<bool>>) {
                 }
             });
         }
+        {
+            let st = Rc::clone(&state);
+            btns.recovery_btn.connect_clicked(move |_| {
+                if let Some(pane) = st.panes.get(index) {
+                    pane.crash_times.borrow_mut().clear();
+                }
+                st.reload_pane(index, false, true);
+            });
+        }
     }
 
     for &(count, ref btn) in &state.col_buttons {
         let st = Rc::clone(&state);
         btn.connect_clicked(move |_| st.set_columns(count));
+    }
+
+    {
+        let st = Rc::clone(&state);
+        custom_toggle_btn.connect_clicked(move |_| {
+            let next = !st.custom_row.is_visible();
+            st.custom_row.set_visible(next);
+            if next {
+                st.custom_entry.grab_focus();
+            }
+        });
+    }
+
+    {
+        let st = Rc::clone(&state);
+        reload_all_btn.connect_clicked(move |_| {
+            let count = st.settings.borrow().columns;
+            for idx in 0..count {
+                st.reload_pane(idx, false, false);
+            }
+        });
     }
 
     {
@@ -925,9 +1239,7 @@ fn wire_ui(app: &adw::Application, mode: AppMode, test_ok: Rc<Cell<bool>>) {
                     }
                     gtk::gdk::Key::r | gtk::gdk::Key::R => {
                         let idx = st.focused_pane.get().min(st.settings.borrow().columns - 1);
-                        if let Some(v) = st.pane_view(idx) {
-                            v.reload();
-                        }
+                        st.reload_pane(idx, false, false);
                         return glib::Propagation::Stop;
                     }
                     _ => {}
@@ -954,6 +1266,9 @@ fn wire_ui(app: &adw::Application, mode: AppMode, test_ok: Rc<Cell<bool>>) {
             move || {
                 let count = st.settings.borrow().columns;
                 for idx in 1..count {
+                    if let Some(pane) = st.panes.get(idx) {
+                        pane.tab_initialized.set(false);
+                    }
                     st.load_pane(idx, &st.target_url(idx));
                 }
                 st.compose.reload_for_auth_change();
@@ -976,9 +1291,7 @@ fn wire_ui(app: &adw::Application, mode: AppMode, test_ok: Rc<Cell<bool>>) {
         move |win| {
             st.closing.set(true);
             for pane in &st.panes {
-                if let Some(id) = pane.tab_timer.borrow_mut().take() {
-                    id.remove();
-                }
+                AppState::cancel_pane_timers(pane);
             }
             if !win.is_maximized() {
                 let (w, h) = (win.width(), win.height());

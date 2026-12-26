@@ -10,6 +10,68 @@ let settingsRevision = 0;
 const AUTO_DELAY_MS = 350;
 const RETRY_DELAY_MS = 1500;
 
+const ICONS = {
+  sparkle: [
+    'M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z',
+    'M19 3l.6 1.8L21.4 5.4l-1.8.6L19 7.8l-.6-1.8-1.8-.6 1.8-.6z'
+  ],
+  trending: [
+    'M3 17l6-6 4 4 8-8',
+    'M15 7h6v6'
+  ],
+  connect: [
+    'M10 14a3.5 3.5 0 0 0 5 0l3.5-3.5a3.5 3.5 0 0 0-5-5L12 7',
+    'M14 10a3.5 3.5 0 0 0-5 0l-3.5 3.5a3.5 3.5 0 0 0 5 5L12 17'
+  ],
+  retry: [
+    'M21 12a9 9 0 1 1-2.64-6.36',
+    'M21 3v6h-6'
+  ],
+  settings: [
+    'M4 7h9',
+    'M17 7h3',
+    'M4 17h3',
+    'M11 17h9'
+  ]
+};
+
+function makeSvgIcon(paths, size = 16, className = 'yd-icon', circles = []) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.85');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  if (className) svg.setAttribute('class', className);
+  for (const d of paths) {
+    const p = document.createElementNS(ns, 'path');
+    p.setAttribute('d', d);
+    svg.appendChild(p);
+  }
+  for (const [cx, cy, r] of circles) {
+    const c = document.createElementNS(ns, 'circle');
+    c.setAttribute('cx', String(cx));
+    c.setAttribute('cy', String(cy));
+    c.setAttribute('r', String(r));
+    svg.appendChild(c);
+  }
+  return svg;
+}
+
+function makeButtonContent(button, iconKey, labelText, size = 15, iconClass = 'yd-icon', labelClass = 'yd-btn-label') {
+  const circles = iconKey === 'settings' ? [[15, 7, 2], [9, 17, 2]] : [];
+  button.appendChild(makeSvgIcon(ICONS[iconKey], size, iconClass, circles));
+  const span = document.createElement('span');
+  span.className = labelClass;
+  span.textContent = labelText;
+  button.appendChild(span);
+}
+
 function sendMsg(type,payload){return chrome.runtime.sendMessage(Object.assign({type},payload||{}));}
 
 async function runButtonAction(button, type, openingText) {
@@ -72,21 +134,28 @@ function ensurePanel(){
     panel.id='yd-summary';
     panel.className='yd-panel';
     panel.dataset.vid=vid;
+    const headerRow=document.createElement('div');headerRow.className='yd-panel-header';
+    const titleGroup=document.createElement('div');titleGroup.className='yd-title-group';
     const header=document.createElement('h2');header.textContent='Gemini の動画要約';
+    titleGroup.append(makeSvgIcon(ICONS.sparkle,18,'yd-title-icon'),header);
     const status=document.createElement('div');status.className='yd-status';status.textContent='読み込み中...';
+    headerRow.append(titleGroup,status);
     const body=document.createElement('div');body.className='yd-summary-body yd-body';
     body.addEventListener('click',e=>{const chip=e.target.closest&&e.target.closest('.yd-ts');if(chip&&body.contains(chip)){YDSummaryFormat.seek(document,Number(chip.getAttribute('data-seconds')));if(e.detail)chip.blur();}});
     const audio=document.createElement('div');audio.className='yd-audio';
     const actions=document.createElement('div');actions.className='yd-actions';
-    const b1=document.createElement('button');b1.type='button';b1.className='yd-button';b1.textContent='Gemini に接続';
+    const b1=document.createElement('button');b1.type='button';b1.className='yd-button yd-connect';
+    makeButtonContent(b1,'connect','Gemini に接続',15);
     b1.addEventListener('click',()=>runButtonAction(b1,'yd:connect','Gemini を開いています…'));
-    const b2=document.createElement('button');b2.type='button';b2.className='yd-button yd-retry';b2.textContent='再試行';
+    const b2=document.createElement('button');b2.type='button';b2.className='yd-button yd-retry';
+    makeButtonContent(b2,'retry','再試行',15);
     b2.addEventListener('click',()=>requestSummary(currentVideoId(),currentTitle(),true));
-    const b3=document.createElement('button');b3.type='button';b3.className='yd-button';b3.textContent='設定';
+    const b3=document.createElement('button');b3.type='button';b3.className='yd-button';
+    makeButtonContent(b3,'settings','設定',15);
     b3.addEventListener('click',()=>runButtonAction(b3,'yd:open-settings','設定を開いています…'));
     actions.appendChild(b1);actions.appendChild(b2);actions.appendChild(b3);
     const footer=document.createElement('div');footer.className='yd-footer';footer.textContent='AI要約には誤りが含まれる場合があります';
-    panel.appendChild(header);panel.appendChild(status);panel.appendChild(body);panel.appendChild(audio);panel.appendChild(actions);panel.appendChild(footer);
+    panel.appendChild(headerRow);panel.appendChild(body);panel.appendChild(audio);panel.appendChild(actions);panel.appendChild(footer);
     secondary.insertBefore(panel,secondary.firstChild);
 
   }
@@ -137,7 +206,12 @@ function paintView(panel) {
   const retry=panel.querySelector('.yd-retry');
   if (retry) {
     retry.disabled=(target.status==='running');
-    retry.textContent=target.status==='running'?'要約中…':'再試行';
+    const lbl=retry.querySelector('.yd-btn-label');
+    (lbl||retry).textContent=target.status==='running'?'要約中…':'再試行';
+  }
+  const connectBtn=panel.querySelector('.yd-connect');
+  if (connectBtn) {
+    connectBtn.classList.toggle('yd-button-primary', target.status==='error' && target.held && target.held.status==='login');
   }
   if (panel.__ydView===target && panel.__ydRevision===target.revision) return;
   panel.__ydView=target; panel.__ydRevision=target.revision;
@@ -145,6 +219,7 @@ function paintView(panel) {
   const statusEl=panel.querySelector('.yd-status');
   const old=panel.querySelector('#yd-gemini-link');
   if(!body||!statusEl)return;
+  statusEl.dataset.state=target.status;
   if (target.status==='done' && target.held && target.held.status==='ok') {
     renderSummary(panel,target.held.text,target.held.url);
   } else if (target.status==='error') {
@@ -336,15 +411,18 @@ function buildGuide(){
   const sections=document.querySelector('ytd-guide-renderer #sections');
   if(sections&&!document.getElementById('yd-guide-tools')){
     const sec=document.createElement('div');sec.id='yd-guide-tools';sec.className='yd-guide-section';
-    const label=document.createElement('span');label.textContent='YouTube';label.className='yd-label';
+    const label=document.createElement('span');label.textContent='Ringo ツール';label.className='yd-label';
     sec.appendChild(label);
-    const b1=document.createElement('button');b1.type='button';b1.className='yd-button yd-guide-button';b1.textContent='急上昇';
+    const b1=document.createElement('button');b1.type='button';b1.className='yd-guide-button';
+    makeButtonContent(b1,'trending','急上昇',18,'yd-guide-icon','yd-guide-text');
     b1.addEventListener('click',()=>document.dispatchEvent(new CustomEvent('yd:open-rankings')));
     sec.appendChild(b1);
-    const b2=document.createElement('button');b2.type='button';b2.className='yd-button yd-guide-button';b2.textContent='Gemini に接続';
+    const b2=document.createElement('button');b2.type='button';b2.className='yd-guide-button';
+    makeButtonContent(b2,'sparkle','Gemini に接続',18,'yd-guide-icon','yd-guide-text');
     b2.addEventListener('click',()=>runButtonAction(b2,'yd:connect','Gemini を開いています…'));
     sec.appendChild(b2);
-    const b3=document.createElement('button');b3.type='button';b3.className='yd-button yd-guide-button';b3.textContent='設定';
+    const b3=document.createElement('button');b3.type='button';b3.className='yd-guide-button';
+    makeButtonContent(b3,'settings','設定',18,'yd-guide-icon','yd-guide-text');
     b3.addEventListener('click',()=>runButtonAction(b3,'yd:open-settings','設定を開いています…'));
     sec.appendChild(b3);
     const first=sections.firstElementChild;if(first&&first.nextSibling){sections.insertBefore(sec,first.nextSibling);}else{sections.appendChild(sec);}
@@ -353,10 +431,12 @@ function buildGuide(){
   const items=document.querySelector('ytd-mini-guide-renderer #items');
   if(items&&!document.getElementById('yd-mini-tools')){
     const mini=document.createElement('div');mini.id='yd-mini-tools';mini.className='yd-mini-section';
-    const mb1=document.createElement('button');mb1.type='button';mb1.className='yd-button yd-guide-button';mb1.textContent='急上昇';
+    const mb1=document.createElement('button');mb1.type='button';mb1.className='yd-guide-button';
+    makeButtonContent(mb1,'trending','急上昇',20,'yd-guide-icon','yd-guide-text');
     mb1.addEventListener('click',()=>document.dispatchEvent(new CustomEvent('yd:open-rankings')));
     mini.appendChild(mb1);
-    const mb2=document.createElement('button');mb2.type='button';mb2.className='yd-button yd-guide-button';mb2.textContent='設定';
+    const mb2=document.createElement('button');mb2.type='button';mb2.className='yd-guide-button';
+    makeButtonContent(mb2,'settings','設定',20,'yd-guide-icon','yd-guide-text');
     mb2.addEventListener('click',()=>runButtonAction(mb2,'yd:open-settings','設定を開いています…'));
     mini.appendChild(mb2);
     items.appendChild(mini);

@@ -8,7 +8,7 @@ use adw::prelude::*;
 use crate::appstream;
 use crate::model::{AppEntry, InstallScope, InstalledApp};
 use crate::ui::widgets::{
-    make_action_button, make_app_icon, make_section_header, make_visual_preview_card,
+    make_action_button, make_app_icon, make_section_header, make_visual_preview_card_responsive,
 };
 use crate::ui::StoreController;
 
@@ -37,7 +37,7 @@ pub fn build_installed_page(ctrl: &Rc<StoreController>) -> gtk::Widget {
     let root = app_common::make_box(true, 12, "");
     root.set_margin_start(28);
     root.set_margin_end(28);
-    root.set_margin_top(10);
+    root.set_margin_top(2);
     root.set_margin_bottom(36);
 
     let snap = ctrl.catalog.borrow();
@@ -115,7 +115,11 @@ pub fn build_installed_page(ctrl: &Rc<StoreController>) -> gtk::Widget {
                 return;
             }
 
-            for inst in filtered {
+            let card = app_common::make_box(true, 0, "app-store-list-card");
+            for (idx, inst) in filtered.into_iter().enumerate() {
+                if idx > 0 {
+                    card.append(&app_common::make_box(false, 0, "app-store-list-sep"));
+                }
                 let entry = snap.get(&inst.id).cloned().unwrap_or_else(|| AppEntry {
                     id: inst.id.clone(),
                     name: if inst.name.is_empty() {
@@ -130,8 +134,9 @@ pub fn build_installed_page(ctrl: &Rc<StoreController>) -> gtk::Widget {
                 });
                 let is_nix = snap.nixos_declared.contains(&inst.id);
                 let row = build_installed_row(&entry, inst, is_nix, &ctrl_c);
-                list_box.append(&row);
+                card.append(&row);
             }
+            list_box.append(&card);
         })
     };
 
@@ -194,13 +199,16 @@ fn build_installed_row(
     meta.set_valign(gtk::Align::Center);
 
     let title_row = app_common::make_box(false, 6, "");
-    title_row.append(&app_common::make_label(
+    title_row.set_valign(gtk::Align::Center);
+    let name_lbl = app_common::make_label(
         &entry.name,
         "app-store-lockup-title",
         false,
         false,
         true,
-    ));
+    );
+    name_lbl.set_width_chars(6);
+    title_row.append(&name_lbl);
     if entry.verified {
         let v = gtk::Image::from_icon_name("emblem-ok-symbolic");
         v.add_css_class("app-store-verified-icon");
@@ -268,6 +276,7 @@ fn build_installed_row(
     let busy = ctrl.is_app_busy(&inst.id);
     let open_btn = gtk::Button::with_label(if busy { "処理中…" } else { "開く" });
     open_btn.add_css_class("app-store-get");
+    open_btn.set_valign(gtk::Align::Center);
     open_btn.set_sensitive(!busy);
     {
         let id = inst.id.clone();
@@ -279,6 +288,7 @@ fn build_installed_row(
 
     let rm_btn = gtk::Button::from_icon_name("user-trash-symbolic");
     rm_btn.add_css_class("app-store-glass-btn");
+    rm_btn.set_valign(gtk::Align::Center);
     rm_btn.set_tooltip_text(Some("アンインストール"));
     rm_btn.set_sensitive(!busy);
     {
@@ -310,7 +320,7 @@ pub fn build_updates_page(ctrl: &Rc<StoreController>) -> gtk::Widget {
     let root = app_common::make_box(true, 14, "");
     root.set_margin_start(28);
     root.set_margin_end(28);
-    root.set_margin_top(10);
+    root.set_margin_top(2);
     root.set_margin_bottom(36);
 
     let snap = ctrl.catalog.borrow();
@@ -402,7 +412,11 @@ pub fn build_updates_page(ctrl: &Rc<StoreController>) -> gtk::Widget {
                 None,
             ));
             let snap = ctrl.catalog.borrow();
-            for u in &app_updates {
+            let card = app_common::make_box(true, 0, "app-store-list-card");
+            for (idx, u) in app_updates.iter().enumerate() {
+                if idx > 0 {
+                    card.append(&app_common::make_box(false, 0, "app-store-list-sep"));
+                }
                 let entry = snap.get(&u.id).cloned().unwrap_or_else(|| AppEntry {
                     id: u.id.clone(),
                     name: if u.name.is_empty() { u.id.clone() } else { u.name.clone() },
@@ -423,6 +437,7 @@ pub fn build_updates_page(ctrl: &Rc<StoreController>) -> gtk::Widget {
 
                 let meta = app_common::make_box(true, 3, "");
                 meta.set_hexpand(true);
+                meta.set_valign(gtk::Align::Center);
                 meta.append(&app_common::make_label(
                     &entry.name,
                     "app-store-lockup-title",
@@ -452,6 +467,7 @@ pub fn build_updates_page(ctrl: &Rc<StoreController>) -> gtk::Widget {
                 let busy = ctrl.is_app_busy(&u.id);
                 let btn = gtk::Button::with_label(if busy { "更新中…" } else { "更新" });
                 btn.add_css_class("app-store-get");
+                btn.set_valign(gtk::Align::Center);
                 btn.set_sensitive(!busy);
                 let id = u.id.clone();
                 let name = entry.name.clone();
@@ -459,8 +475,9 @@ pub fn build_updates_page(ctrl: &Rc<StoreController>) -> gtk::Widget {
                 let ctrl_c = Rc::clone(ctrl);
                 btn.connect_clicked(move |_| ctrl_c.start_update(id.clone(), name.clone(), scope));
                 row.append(&btn);
-                root.append(&row);
+                card.append(&row);
             }
+            root.append(&card);
             drop(snap);
         }
 
@@ -471,14 +488,19 @@ pub fn build_updates_page(ctrl: &Rc<StoreController>) -> gtk::Widget {
             )));
             exp.set_expanded(ctrl.prefs.borrow().show_runtime_updates);
             exp.set_margin_top(10);
-            let rt_box = app_common::make_box(true, 2, "");
-            for u in &rt_updates {
+            let rt_box = app_common::make_box(true, 0, "app-store-list-card");
+            for (idx, u) in rt_updates.iter().enumerate() {
+                if idx > 0 {
+                    rt_box.append(&app_common::make_box(false, 0, "app-store-list-sep"));
+                }
                 let row = app_common::make_box(false, 12, "app-store-list-row");
+                row.set_valign(gtk::Align::Center);
                 let icon = gtk::Image::from_icon_name("package-x-generic-symbolic");
                 icon.set_pixel_size(28);
                 row.append(&icon);
                 let meta = app_common::make_box(true, 2, "");
                 meta.set_hexpand(true);
+                meta.set_valign(gtk::Align::Center);
                 meta.append(&app_common::make_label(
                     if u.name.is_empty() { &u.id } else { &u.name },
                     "app-store-lockup-title",
@@ -496,6 +518,7 @@ pub fn build_updates_page(ctrl: &Rc<StoreController>) -> gtk::Widget {
                 row.append(&meta);
                 let btn = gtk::Button::with_label("更新");
                 btn.add_css_class("app-store-get");
+                btn.set_valign(gtk::Align::Center);
                 let id = u.id.clone();
                 let name = if u.name.is_empty() { u.id.clone() } else { u.name.clone() };
                 let scope = u.scope;
@@ -514,13 +537,19 @@ pub fn build_updates_page(ctrl: &Rc<StoreController>) -> gtk::Widget {
                 Some("端末で `fwupdmgr update` を実行して適用できます"),
                 None,
             ));
-            for fw in &fw_updates {
+            let fw_card = app_common::make_box(true, 0, "app-store-list-card");
+            for (idx, fw) in fw_updates.iter().enumerate() {
+                if idx > 0 {
+                    fw_card.append(&app_common::make_box(false, 0, "app-store-list-sep"));
+                }
                 let row = app_common::make_box(false, 12, "app-store-list-row");
+                row.set_valign(gtk::Align::Center);
                 let icon = gtk::Image::from_icon_name("computer-symbolic");
                 icon.set_pixel_size(32);
                 row.append(&icon);
                 let meta = app_common::make_box(true, 2, "");
                 meta.set_hexpand(true);
+                meta.set_valign(gtk::Align::Center);
                 meta.append(&app_common::make_label(
                     &fw.device_name,
                     "app-store-lockup-title",
@@ -536,8 +565,9 @@ pub fn build_updates_page(ctrl: &Rc<StoreController>) -> gtk::Widget {
                     false,
                 ));
                 row.append(&meta);
-                root.append(&row);
+                fw_card.append(&row);
             }
+            root.append(&fw_card);
         }
     }
 
@@ -570,7 +600,7 @@ pub fn build_search_page(query: &str, ctrl: &Rc<StoreController>) -> gtk::Widget
     let root = app_common::make_box(true, 12, "");
     root.set_margin_start(28);
     root.set_margin_end(28);
-    root.set_margin_top(10);
+    root.set_margin_top(2);
     root.set_margin_bottom(36);
 
     let snap = ctrl.catalog.borrow();
@@ -641,7 +671,7 @@ pub fn build_search_page(query: &str, ctrl: &Rc<StoreController>) -> gtk::Widget
                 return;
             }
 
-            // Visual showcase cards for top 3 hits with screenshots
+            // Visual showcase cards for top 3 hits with screenshots (responsive FlowBox)
             let visual_top: Vec<&AppEntry> = filtered
                 .iter()
                 .copied()
@@ -649,19 +679,27 @@ pub fn build_search_page(query: &str, ctrl: &Rc<StoreController>) -> gtk::Widget
                 .take(3)
                 .collect();
             if !visual_top.is_empty() {
-                let hbox = app_common::make_box(false, 14, "");
+                let flow = gtk::FlowBox::new();
+                flow.set_selection_mode(gtk::SelectionMode::None);
+                flow.set_homogeneous(true);
+                flow.set_min_children_per_line(1);
+                flow.set_max_children_per_line(3);
+                flow.set_column_spacing(14);
+                flow.set_row_spacing(14);
                 for app in &visual_top {
-                    let card = make_visual_preview_card(app, &ctrl_c);
-                    card.set_hexpand(true);
-                    hbox.append(&card);
+                    let card = make_visual_preview_card_responsive(app, &ctrl_c);
+                    flow.insert(&card, -1);
                 }
-                results_holder.append(&hbox);
+                results_holder.append(&flow);
             }
 
-            // Clean list rows for all matches
-            let list = app_common::make_box(true, 2, "");
-            list.set_margin_top(6);
-            for app in filtered.iter().take(60) {
+            // Clean grouped list card for all matches
+            let list_card = app_common::make_box(true, 0, "app-store-list-card");
+            list_card.set_margin_top(6);
+            for (idx, app) in filtered.iter().take(60).enumerate() {
+                if idx > 0 {
+                    list_card.append(&app_common::make_box(false, 0, "app-store-list-sep"));
+                }
                 let row = app_common::make_box(false, 14, "app-store-list-row");
                 row.set_valign(gtk::Align::Center);
                 let icon = make_app_icon(app, 48);
@@ -669,14 +707,18 @@ pub fn build_search_page(query: &str, ctrl: &Rc<StoreController>) -> gtk::Widget
 
                 let meta = app_common::make_box(true, 2, "");
                 meta.set_hexpand(true);
+                meta.set_valign(gtk::Align::Center);
                 let tr = app_common::make_box(false, 5, "");
-                tr.append(&app_common::make_label(
+                tr.set_valign(gtk::Align::Center);
+                let name_lbl = app_common::make_label(
                     &app.name,
                     "app-store-lockup-title",
                     false,
                     false,
                     true,
-                ));
+                );
+                name_lbl.set_width_chars(6);
+                tr.append(&name_lbl);
                 if app.verified {
                     let v = gtk::Image::from_icon_name("emblem-ok-symbolic");
                     v.add_css_class("app-store-verified-icon");
@@ -707,9 +749,9 @@ pub fn build_search_page(query: &str, ctrl: &Rc<StoreController>) -> gtk::Widget
                 }
                 row.append(&meta);
                 row.append(&make_action_button(app, &ctrl_c, "app-store-get"));
-                list.append(&row);
+                list_card.append(&row);
             }
-            results_holder.append(&list);
+            results_holder.append(&list_card);
         })
     };
 

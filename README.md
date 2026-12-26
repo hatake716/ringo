@@ -77,19 +77,12 @@ Ringo デスクトップ（`ringo-shell` + `ringo-shell-ui`）には、macOS の
 ### 1. 2 次元仮想デスクトップ & 全体ビュー（niri 着想 2D グリッド）
 
 <p align="center">
-  <img src="docs/assets/screenshots/20-single-row-overview.png" alt="単段ワークスペースオーバービュー" width="100%" />
-  <br />
-  <sub>単段オーバービュー（<code>Super</code> 単押し）— 現在の段のウィンドウ展開に加え、左端 32px 縦型ワークスペースバーと重ならない位置に配置された左側の段サムネイル（<code>段 1</code> / <code>段 2</code>）と上部の列サムネイルを表示し、左上の 20px 凹コーナーで上部バーと左バーを一体化</sub>
-</p>
-
-<p align="center">
   <img src="docs/assets/screenshots/15-workspaces-overview.png" alt="2次元仮想デスクトップ全体ビュー" width="100%" />
   <br />
-  <sub>2 次元仮想デスクトップ全体ビュー（<code>Super</code> 2 回連続押下またはノッチ左端「全体ビュー」ボタン）— macOS Mission Control / Liquid Glass 風の 2D グリッド UI（多層シャドウ・角丸くり抜き・アクティブカード空間ズーム）に加え、右上の「<code>× 閉じる</code>」ボタンと各カード／空段の <code>×</code> 削除ボタンを備え、ウィンドウを自動退避しながら安全に閉じられます</sub>
+  <sub>2 次元仮想デスクトップ全体ビュー（<code>Super</code> 単押しまたはノッチ左端「全体ビュー」ボタン）— macOS Mission Control / Liquid Glass 風の 2D グリッド UI（臨界減衰スプリングによる空間カメラズーム・GPU 角丸ミニチュア壁紙・多層シャドウ）に加え、右上の「<code>× 閉じる</code>」ボタンと各カード／空段の <code>×</code> 削除ボタンを備え、ウィンドウを自動退避しながら安全に閉じられます</sub>
 </p>
 
-- **単段オーバービュー（`Super` キー単押し）**: 現在の段のウィンドウと上部（横）・左端（縦）のサムネイルストリップを同時表示します。ウィンドウを別ワークスペースのサムネイルへそのままドラッグ＆ドロップで移動でき、上部・左端の `×` で仮想デスクトップや空の段を閉じることや、`+` で右・下方向へ新しく追加することも可能です。
-- **2 次元全体ビュー（`Super` キー 2 回連続押下 / ノッチ左端「全体ビュー」ボタン）**: 初期状態から **縦 2 段（`段 1`, `段 2`）** と列（`Desktop 1-1`, `Desktop 1-2`, ...）の 2D グリッドを macOS 26 Liquid Glass スタイルと空間ズームアニメーションで表示し、一覧から各段・列をクリックで即座に切り替えられます。各仮想デスクトップカード左上の `×` で個別スペースを安全に閉じられ（開いていたウィンドウは閉じずに隣接デスクトップへ自動退避、行の最後なら段ごと整理）、空の複数スペース段の `×` 削除にも対応します。右上の **`× 閉じる`** ボタン・空き背景クリック・`Super`・`Esc` で閉じられ、各段右端 `+` で列追加、下端の **`+ 下に新しい段を追加`** で段追加、ドラッグで段・列をまたいだウィンドウ移動が可能です。
+- **2 次元全体ビュー（`Super` キー単押し / ノッチ左端「全体ビュー」ボタン）**: 初期状態から **縦 2 段（`段 1`, `段 2`）** と列（`Desktop 1-1`, `Desktop 1-2`, ...）の 2D グリッドを macOS 26 Liquid Glass スタイルと臨界減衰スプリングによる空間ズームアニメーションで表示し、一覧から各段・列をクリックで即座に切り替えられます。各仮想デスクトップカード左上の `×` で個別スペースを安全に閉じられ（開いていたウィンドウは閉じずに隣接デスクトップへ自動退避、行の最後なら段ごと整理）、空の複数スペース段の `×` 削除にも対応します。右上の **`× 閉じる`** ボタン・空き背景クリック・`Super`・`Esc` で閉じられ、各段右端 `+` で列追加、下端の **`+ 下に新しい段を追加`** で段追加、ドラッグで段・列をまたいだウィンドウ移動が可能です。
 - **左端 32px 縦型ワークスペースバー & ホイール上下切替**: 画面左端にはトップバーと滑らかな凹コーナー（`20px`）で接続された **幅 32px の常設ワークスペースバー**（段インジケーター付き）を配置しており、バー付近や画面左端でマウスホイールを上下に回すだけでキーボードを使わず上下の段（ワークスペース行）を直感的に切り替えられます（トップバーの左・右スクロールによる横切替も初期有効）。
 - **高速スペース移動**: `Super + スクロール`、`Super + Tab` / `Super + Shift + Tab`、`Super + 1〜0`（指定スペースへ切替）、`Super + Shift + 1〜0`（ウィンドウを移動＆追従）、`Super + Shift + Alt + 1〜0`（ウィンドウのみ静かに移動）に対応します。
 
@@ -132,7 +125,7 @@ Ringo デスクトップ（`ringo-shell` + `ringo-shell-ui`）には、macOS の
 
 - **ライブ進捗バー OSD**: キーボードの音量・ミュート・輝度キーを押すと、メニューバー直下右上に Liquid Glass スタイルの進捗バーと現在パーセントが即座に表示されます（`Super + Ctrl + Alt + T` で現在時刻 OSD も表示可能）。
 - **常時表示・拡大 Dock・トップバー Ringo メニュー・グローバルメニュー**: 画面下部の透過 Dock は **常時表示**（自動非表示オフ・通知バッジオフ）かつ初期 5 項目（**Spotlight → ターミナル → システム設定 → システム管理 → Files(RS)**）＋ゴミ箱で構成され、初期 16bit ピクセルアートアイコン・ホバー拡大率 2.5 倍・ドラッグ並び替え・個別透明度調整に対応します。画面左上には 20×20 Ringo エンブレムメニュー（「このコンピュータについて」・ショートカット一覧・電源操作等）とアクティブアプリのグローバルメニューを備えます。
-- **Bento デスクトップウィジェット**: デスクトップ左側にアナログ時計・月間カレンダー・ライブ天気の Liquid Glass Bento ウィジェットを配置し、`Super + D` でいつでもデスクトップを一望できます。
+- **Bento デスクトップウィジェット**: デスクトップ左側にアナログ時計・月間カレンダー・ライブ天気の Liquid Glass Bento ウィジェットを配置し、`Super + D` でいつでもデスクトップを一望できます。ウィジェットは直接ドラッグ＆ドロップでの自由配置（整列ガイド線表示付き）、単発の「自動整列」、および継続的な「グリッドに自動整列」に対応します。
 
 ### 5. Ringo Spotlight・検索対応キーボードショートカット一覧 & キャプチャ / OCR
 
@@ -147,7 +140,7 @@ Ringo デスクトップ（`ringo-shell` + `ringo-shell-ui`）には、macOS の
 
 | カテゴリ | ショートカット | 動作 |
 |---|---|---|
-| **コア・検索** | `Super`（単押し / 2 回連続） | ワークスペースオーバービュー / 2 次元全体ビュー |
+| **コア・検索** | `Super`（単押し） | 2 次元仮想デスクトップ全体ビュー |
 | | `Super + Space` / `Super + Alt + Space` | Ringo Spotlight 統合検索 / 全アプリ一覧 |
 | | `Super + Return` / `Super + Shift + F` | Ringo Terminal を開く / Files(RS) を開く |
 | | `Super + K` / `Super + Alt + K` | キーボードショートカット一覧 / Tmux 一覧 |
@@ -200,7 +193,7 @@ Ringo の標準デスクトップアプリ群は、すべて **純 Rust + GTK4 /
 
 - **Ghostty 互換の純 Rust 既定端末**: `ringo-vt` / `ringo-pty` / `ringo-term-config` / `ringo-term-widget` / `ringo-terminal-app` で構成され、Zig や libvte に一切依存しません。GTK4 / GSK による滑らかな描画と Liquid Glass 透過・Ringo アクセントカラー自動同期を備えます。
 - **ルート〜CWD ディレクトリツリーサイドバー（`Ctrl + Shift + B`）**: シェル統合（fish / bash / zsh の OSC 7・OSC 133）と連動し、`/` から現在の作業ディレクトリまでの階層を左サイドバーへリアルタイム表示。ディレクトリ移動や構成確認を視覚的に行えます。
-- **ペイン分割・タブ・検索・コマンドパレット・画像表示**: タブ追加（`Ctrl + Shift + T`）、左右分割（`Ctrl + Shift + O`）、上下分割（`Ctrl + Shift + E`）、ペインズーム、端末内検索（`Ctrl + Shift + F`）、コマンドパレット（`Ctrl + Shift + P`）、および Kitty グラフィックプロトコルに対応します。
+- **ペイン分割・タブ・検索・コマンドパレット・画像表示**: 常時閉じるボタン付きの統合タブバー（`Ctrl + Shift + T` で追加）、左右分割（`Ctrl + Shift + O`）、上下分割（`Ctrl + Shift + E`）、ペインズーム、端末内検索（`Ctrl + Shift + F`）、コマンドパレット（`Ctrl + Shift + P`）、およびディレクトリツリーサイドバー開閉状態の永続化・Kitty グラフィックプロトコルに対応します。
 
 ### 4. Ringo ソフトウェア（`ringo-software-rs`）
 
@@ -233,7 +226,7 @@ Ringo の標準デスクトップアプリ群は、すべて **純 Rust + GTK4 /
   <sub>Ringo SPモード詳細 — 各カテゴリをクリックすると、実機調査から宣言的構成・ビルド検証まで指示済みの AI エージェント依頼プロンプトを表示し、目的別（導入／見直し／無効化）に自動切替＆ワンクリックコピー可能</sub>
 </p>
 
-- **全 22 パネルを単一 GTK4 アプリへ統合**: Wi-Fi・Bluetooth・ネットワーク・通知・アプリごとの通知・サウンド・システム・**ソフトウェアアップデート**・外観・メニューバー／ノッチ・アクセシビリティ・デスクトップと Dock・画面・ロック画面・プライバシー・オンラインアカウント・キーボード・マウス・トラックパッド・プリンター・省エネルギー・アプリケーションを 1 つの画面から検索・設定できます。
+- **全 22 パネルを単一 GTK4 アプリへ統合**: Wi-Fi・Bluetooth・ネットワーク・通知・アプリごとの通知・サウンド・システム・**ソフトウェアアップデート**・外観・メニューバー／ノッチ・アクセシビリティ・デスクトップと Dock・画面（最大 4 台モニターのドラッグ＆ドロップ配置＆ライブ適用対応）・ロック画面・プライバシー・オンラインアカウント・キーボード・マウス・トラックパッド・プリンター・省エネルギー・アプリケーションを 1 つの画面から検索・設定できます。
 - **自在な外観カスタマイズ**: 壁紙から自動抽出する Matugen 動的マルチカラー配色、固定アクセント、**100 種類の人気カラーテーマ**（Tokyo Night / Catppuccin / Kanagawa / Flexoki / Gruvbox / Oxocarbon 等）、アプリアイコンスタイル切替（デフォルト / アクセント連動 16bit ピクセルアート）、Liquid Glass 透明度・Dock 拡大率＆個別透明度調整、厳選デフォルト壁紙 9 枚を備え、全自作アプリ・ノッチ・端末・ログイン画面まで一斉同期します。
 - **プロンプト駆動 Ringo SPモード（17 カテゴリ）**: GPU 最適化（Intel / AMD / NVIDIA・単体/デュアル）・高メモリ高速ビルド・増設ディスク＆MD RAID (0/1/5/6/10)・周辺機器/冷却制御/BlendFarm・有線 LAN/SSH/通信監視・Tailscale・Dropbox / Google Drive・オンラインアカウント・仮想化（Docker / KVM / VFIO + Looking Glass / VirGL）・ローカル LLM（Strata / OpenCode）・Steam ゲーム・Sunshine・Android 連係・PipeWire エコーキャンセル・Android 開発・制作/開発/ゲーム追加アプリ群の全 17 項目について、実機診断付きプロンプトをワンクリックコピーして AI エージェントへ渡すだけで安全に導入・最適化できます。
 
@@ -274,10 +267,10 @@ Ringo の標準デスクトップアプリ群は、すべて **純 Rust + GTK4 /
 </p>
 
 - **ミュージック（`cliamp-music-rs` / `cliamp-daemon-rs`）**: GTK4 フロントエンド＋ヘッドレス Rust 音楽デーモンの分離構成。ローカル楽曲ライブラリ・YouTube Music・Spotify プレイリストインポート・トップチャート・ラジオ・歌詞パネル・再生キュー・プリセット付きイコライザー/DSP・ミニプレイヤー／フルスクリーン表示に対応し、MPRIS2 経由でノッチおよび Spotlight とも連動します。
-- **AI 共有記憶（`agent-memory-rs` / `agent-memory-manager-rs`）**: 本 PC に搭載された **Claude Code・Codex・OpenCode・Antigravity** の 4 つの AI エージェントが互いの記憶を横断検索し、共有ノートへ知識を蓄積できる MCP サーバー・CLI・GUI マネージャー（詳細: [`docs/AGENT-MEMORY.md`](docs/AGENT-MEMORY.md)）。GUI から全ツールの記憶検索・訂正ノート作成・履歴/ゴミ箱復元・秘密情報スクラブ・**JSON エクスポート／インポート（`Ctrl + Shift + E` / `Ctrl + Shift + I`）** を行えます。
+- **AI 共有記憶（`agent-memory-rs` / `agent-memory-manager-rs`）**: 本 PC に搭載された **Claude Code・Codex・OpenCode・Antigravity** の 4 つの AI エージェントが互いの記憶を横断検索し、共有ノートへ知識を蓄積できる MCP サーバー・CLI・GUI マネージャー（詳細: [`docs/AGENT-MEMORY.md`](docs/AGENT-MEMORY.md)）。GUI から全ツールの記憶検索・訂正ノート作成・履歴/ゴミ箱復元・秘密情報スクラブ・**Obsidian 風の全体／ローカルグラフビュー（`Ctrl + G`・タイムラプス再生・バックリンク対応）**・**JSON エクスポート／インポート（`Ctrl + Shift + E` / `Ctrl + Shift + I`）** を行えます。
 - **ファイル共有（`airdrop-rs`）**: 旧 AirDrop 機能から分かりやすく改称。LAN 内の **LocalSend** および **KDE Connect** 端末を単一ウィンドウへ一覧表示し、ファイルを端末アイコンへドラッグ＆ドロップするだけでスマートフォンや他 PC と即座にファイル送受信できます（`Super + Ctrl + S`）。
 - **Android ミラーリング（`android-mirroring-rs`）**: OSS `android-tools`（ADB）＋ `scrcpy` をベースに、Android 端末の画面ミラーリング・仮想カメラ（連係カメラ）化・Tailscale 経由の自動接続を GUI で簡単に制御します。
-- **Web アプリ専用ランチャー群**: `google-calendar-rs`・`google-maps-rs`・`google-photos-rs`・`kindle-rs`・`youtube-desktop-rs` により、主要 Web サービスを独立アプリウィンドウ＆ショートカットから軽快に起動できます。
+- **Web アプリ専用ランチャー群**: `google-calendar-rs`・`google-maps-rs`・`google-photos-rs`・`kindle-rs`・`youtube-desktop-rs`（Ringo Liquid Glass UI・動的アクセントカラーライブ同期対応）により、主要 Web サービスを独立アプリウィンドウ＆ショートカットから軽快に起動できます。
 
 ### 9. その他のスタンドアロン独自アプリ & OS 保守ツール（`apps/`・`pkgs/`）
 
@@ -285,7 +278,7 @@ Ringo の標準デスクトップアプリ群は、すべて **純 Rust + GTK4 /
 |---|---|
 | `linux-ringo` | Ringo 専用 Linux 7.4 カーネル（Win11 x86-64-v3 限定・純 Rust BORE-RS スケジューラ・`/dev/ntsync`・不要ドライバ削減によるスリム構成） |
 | `ringo-installer-rs` | 対話型ターミナルインストーラー v1.4.0（外部クレート 0 の純 Rust・7 ステップ対話・デュアルブート対応・Win11 CPU 判定・薄いホスト Flake 生成） |
-| `x-viewer-rs` | GTK4 + WebKitGTK 6.0 製マルチカラム X ビューアー（投稿コンポーザー・ライト/ダーク両対応・`Super + Shift + X`） |
+| `x-viewer-rs` | GTK4 + WebKitGTK 6.0 製マルチカラム X ビューアー（Ringo Liquid Glass UI 統合・投稿コンポーザー・ライト/ダーク両対応・`Super + Shift + X`） |
 | `cleanup-temp-rs` | 一時ファイル・キャッシュを並列集計し安全に整理する高速 CLI（`cleanup-temp`） |
 | `package-update-rs` | 独自パッケージの台帳検証・並列更新チェック・ハッシュ更新・GitHub 同期エンジン（`package-update`） |
 | `elecom-mouse-rs` / `steel-legend-rgb-rs` | ELECOM IST PLUS マウス設定 GUI/CLI・ASRock B550M Steel Legend 照明制御 GUI/CLI |

@@ -17,6 +17,13 @@ pub fn create_sessions(user_data: &Path) -> Vec<webkit6::NetworkSession> {
         ctx.set_preferred_languages(&["ja", "en-US", "en"]);
         ctx.set_spell_checking_enabled(false);
     }
+    let mut mps = webkit6::MemoryPressureSettings::new();
+    mps.set_memory_limit(512);
+    mps.set_kill_threshold(0.0);
+    mps.set_strict_threshold(0.75);
+    mps.set_conservative_threshold(0.5);
+    mps.set_poll_interval(30.0);
+    webkit6::NetworkSession::set_memory_pressure_settings(&mut mps);
     let partitions_root = user_data.join("partitions");
     (0..3)
         .map(|index| {
@@ -61,15 +68,29 @@ fn cookie_domain(cookie: &mut webkit6::soup::Cookie) -> String {
     cookie.domain().map(|s| s.to_string()).unwrap_or_default()
 }
 
+pub fn cookie_value_signature(
+    domain: &str,
+    path: &str,
+    name: &str,
+    value: &str,
+    secure: bool,
+    http_only: bool,
+) -> String {
+    format!("{domain}|{path}|{name}={value}|s={secure}|h={http_only}")
+}
+
+pub fn auth_token_signature(domain: &str, path: &str, value: &str) -> String {
+    format!("{domain}|{path}={value}")
+}
+
 fn cookie_signature(cookie: &mut webkit6::soup::Cookie) -> String {
-    cookie
-        .to_set_cookie_header()
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| {
-            let key = cookie_key(cookie);
-            let val = cookie.value().map(|s| s.to_string()).unwrap_or_default();
-            format!("{key}={val}")
-        })
+    let domain = cookie.domain().map(|s| s.to_string()).unwrap_or_default();
+    let path = cookie.path().map(|s| s.to_string()).unwrap_or_default();
+    let name = cookie.name().map(|s| s.to_string()).unwrap_or_default();
+    let value = cookie.value().map(|s| s.to_string()).unwrap_or_default();
+    let secure = cookie.is_secure();
+    let http_only = cookie.is_http_only();
+    cookie_value_signature(&domain, &path, &name, &value, secure, http_only)
 }
 
 async fn mirror_once(
@@ -90,7 +111,9 @@ async fn mirror_once(
         let key = cookie_key(&mut cookie);
         let sig = cookie_signature(&mut cookie);
         if cookie.name().as_deref() == Some("auth_token") {
-            auth_sigs.push(sig.clone());
+            let path = cookie.path().map(|s| s.to_string()).unwrap_or_default();
+            let val = cookie.value().map(|s| s.to_string()).unwrap_or_default();
+            auth_sigs.push(auth_token_signature(&dom, &path, &val));
         }
         primary.push((key, sig, cookie));
     }
@@ -131,6 +154,7 @@ async fn mirror_once(
 pub struct CookieSyncHandle {
     stopped: Rc<Cell<bool>>,
     debounce_source: Rc<RefCell<Option<glib::SourceId>>>,
+    sync_debounce_source: Rc<RefCell<Option<glib::SourceId>>>,
     signal_id: Option<(webkit6::CookieManager, glib::SignalHandlerId)>,
 }
 
@@ -138,6 +162,9 @@ impl CookieSyncHandle {
     pub fn stop(&mut self) {
         self.stopped.set(true);
         if let Some(src) = self.debounce_source.borrow_mut().take() {
+            src.remove();
+        }
+        if let Some(src) = self.sync_debounce_source.borrow_mut().take() {
             src.remove();
         }
         if let Some((cm, id)) = self.signal_id.take() {
@@ -161,6 +188,7 @@ where
     let pending_initial = Rc::new(Cell::new(true));
     let last_auth_sig: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let debounce_source: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let sync_debounce_source: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
 
     let on_auth_rc: Rc<dyn Fn()> = Rc::new(on_auth_change);
     let on_err_rc: Rc<dyn Fn(&str)> = Rc::new(on_error);
@@ -245,8 +273,25 @@ where
 
     let signal_id = sessions[0].cookie_manager().map(|cm| {
         let trigger = Rc::clone(&trigger_sync);
+        let stopped_c = Rc::clone(&stopped);
+        let sds = Rc::clone(&sync_debounce_source);
         let id = cm.connect_changed(move |_| {
-            trigger(false);
+            if stopped_c.get() {
+                return;
+            }
+            if let Some(old) = sds.borrow_mut().take() {
+                old.remove();
+            }
+            let trigger_t = Rc::clone(&trigger);
+            let stopped_t = Rc::clone(&stopped_c);
+            let sds_t = Rc::clone(&sds);
+            let sid = glib::timeout_add_local_once(Duration::from_millis(450), move || {
+                *sds_t.borrow_mut() = None;
+                if !stopped_t.get() {
+                    trigger_t(false);
+                }
+            });
+            *sds.borrow_mut() = Some(sid);
         });
         (cm, id)
     });
@@ -254,6 +299,7 @@ where
     CookieSyncHandle {
         stopped,
         debounce_source,
+        sync_debounce_source,
         signal_id,
     }
 }
@@ -266,5 +312,29 @@ mod tests {
     fn cookie_key_parts_preserve_domain_path_and_name() {
         assert_eq!(cookie_key_parts(".x.com", "/", "auth_token"), ".x.com|/|auth_token");
         assert_eq!(cookie_key_parts("x.com", "/home", "ct0"), "x.com|/home|ct0");
+    }
+
+    #[test]
+    fn cookie_value_and_auth_signatures_ignore_expiry_and_track_changes() {
+        let s1 = cookie_value_signature(".x.com", "/", "ct0", "abc", true, false);
+        let s2 = cookie_value_signature(".x.com", "/", "ct0", "abc", true, false);
+        assert_eq!(s1, s2);
+        assert_ne!(
+            s1,
+            cookie_value_signature(".x.com", "/", "ct0", "def", true, false)
+        );
+        assert_ne!(
+            s1,
+            cookie_value_signature(".x.com", "/", "ct0", "abc", false, false)
+        );
+        assert_ne!(
+            s1,
+            cookie_value_signature(".x.com", "/", "ct0", "abc", true, true)
+        );
+
+        let a1 = auth_token_signature(".x.com", "/", "tok1");
+        assert_eq!(a1, auth_token_signature(".x.com", "/", "tok1"));
+        assert_ne!(a1, auth_token_signature(".x.com", "/", "tok2"));
+        assert_ne!(a1, auth_token_signature("x.com", "/", "tok1"));
     }
 }

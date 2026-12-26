@@ -4,6 +4,7 @@ pub mod accent;
 pub mod cli;
 pub mod config;
 pub mod keybind;
+pub mod state;
 pub mod themes;
 
 pub use accent::{
@@ -17,4 +18,8 @@ pub use config::{
     TitlebarStyle, DEFAULT_RINGO_TERMINAL_CONFIG,
 };
 pub use keybind::{Action, KeyBinding, KeyModsCfg, KeySpec, SplitDir, SplitFocus};
+pub use state::{
+    default_ui_state_path, resolve_sidebar_prefs, ui_state_path, ResolvedSidebarPrefs, UiState,
+    MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH,
+};
 pub use themes::{builtin_theme_names, resolve_theme};

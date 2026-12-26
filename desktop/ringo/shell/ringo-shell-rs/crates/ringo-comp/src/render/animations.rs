@@ -3,19 +3,19 @@
 
 use ringo_ipc::motion::{
     ease_in_cubic, ease_in_out_cubic, ease_in_quad, ease_out_back, ease_out_expo, ease_out_quad,
-    ease_out_quint, hypr_ease_close, hypr_ease_move, hypr_ease_open, lerp, AnchorEdge,
-    ALL_WORKSPACES_CLOSE_DURATION, ALL_WORKSPACES_OPEN_DURATION, DIALOG_CLOSE_DURATION,
-    DIALOG_CLOSE_SCALE, DIALOG_OPEN_DURATION, DIALOG_OPEN_SCALE, DOCK_HIDE_DURATION,
-    DOCK_SHOW_DURATION, HYPR_WINDOW_CLOSE_DURATION, HYPR_WINDOW_CLOSE_SCALE,
-    HYPR_WINDOW_MOVE_DURATION, HYPR_WINDOW_OPEN_DURATION, HYPR_WINDOW_OPEN_FADE_MS,
-    HYPR_WINDOW_OPEN_SCALE, MENU_CLOSE_DURATION, MENU_CLOSE_SCALE, MENU_FADE_MS,
-    MENU_OPEN_DURATION, MENU_OPEN_OFFSET_PX, MENU_OPEN_SCALE, OSD_CLOSE_DURATION, OSD_CLOSE_SCALE,
-    OSD_OPEN_DURATION, OSD_OPEN_OFFSET_Y, OSD_OPEN_SCALE, OVERVIEW_CLOSE_DURATION,
-    OVERVIEW_MODE_SWITCH_DURATION, OVERVIEW_OPEN_DURATION, PANEL_HIDE_DURATION,
-    PANEL_SHOW_DURATION, SLIDE_IN_DURATION, SLIDE_MARGIN_PX, SLIDE_OUT_DURATION,
-    SPACES_SWITCH_DURATION, SPOTLIGHT_CLOSE_DURATION, SPOTLIGHT_OPEN_DURATION,
-    SPOTLIGHT_OPEN_OFFSET_Y, SPOTLIGHT_OPEN_SCALE, WINDOW_CLOSE_DURATION, WINDOW_CLOSE_SCALE,
-    WINDOW_GEOMETRY_DURATION, WINDOW_MINIMIZE_DURATION, WINDOW_OPEN_DURATION, WINDOW_OPEN_SCALE,
+    ease_out_quint, hypr_ease_close, hypr_ease_move, hypr_ease_open, lerp,
+    step_critically_damped_spring, AnchorEdge, ALL_WORKSPACES_CLOSE_OMEGA,
+    ALL_WORKSPACES_OPEN_OMEGA, DIALOG_CLOSE_DURATION, DIALOG_CLOSE_SCALE, DIALOG_OPEN_DURATION,
+    DIALOG_OPEN_SCALE, DOCK_HIDE_DURATION, DOCK_SHOW_DURATION, HYPR_WINDOW_CLOSE_DURATION,
+    HYPR_WINDOW_CLOSE_SCALE, HYPR_WINDOW_MOVE_DURATION, HYPR_WINDOW_OPEN_DURATION,
+    HYPR_WINDOW_OPEN_FADE_MS, HYPR_WINDOW_OPEN_SCALE, MENU_CLOSE_DURATION, MENU_CLOSE_SCALE,
+    MENU_FADE_MS, MENU_OPEN_DURATION, MENU_OPEN_OFFSET_PX, MENU_OPEN_SCALE, OSD_CLOSE_DURATION,
+    OSD_CLOSE_SCALE, OSD_OPEN_DURATION, OSD_OPEN_OFFSET_Y, OSD_OPEN_SCALE,
+    OVERVIEW_CLOSE_DURATION, OVERVIEW_OPEN_DURATION, PANEL_HIDE_DURATION, PANEL_SHOW_DURATION,
+    SLIDE_IN_DURATION, SLIDE_MARGIN_PX, SLIDE_OUT_DURATION, SPACES_SWITCH_DURATION,
+    SPOTLIGHT_CLOSE_DURATION, SPOTLIGHT_OPEN_DURATION, SPOTLIGHT_OPEN_OFFSET_Y,
+    SPOTLIGHT_OPEN_SCALE, WINDOW_CLOSE_DURATION, WINDOW_CLOSE_SCALE, WINDOW_GEOMETRY_DURATION,
+    WINDOW_MINIMIZE_DURATION, WINDOW_OPEN_DURATION, WINDOW_OPEN_SCALE,
 };
 use ringo_ipc::RectI32;
 use std::collections::HashMap;
@@ -754,12 +754,10 @@ pub struct AnimationManager {
     closing_layers: HashMap<String, ClosingLayerAnim>,
     workspace_transition: Option<WorkspaceTransition>,
     overview_progress: f32,
+    overview_velocity: f32,
     overview_target: f32,
     overview_last_tick: Option<Instant>,
-    overview_all_workspaces_mode: bool,
-    overview_mode_progress: f32,
-    overview_mode_target: f32,
-    overview_mode_last_tick: Option<Instant>,
+    overview_awaiting_first_frame: bool,
     overlay_progress: f32,
     overlay_target: f32,
     overlay_last_tick: Option<Instant>,
@@ -777,12 +775,10 @@ impl AnimationManager {
             closing_layers: HashMap::new(),
             workspace_transition: None,
             overview_progress: 0.0,
+            overview_velocity: 0.0,
             overview_target: 0.0,
             overview_last_tick: None,
-            overview_all_workspaces_mode: false,
-            overview_mode_progress: 0.0,
-            overview_mode_target: 0.0,
-            overview_mode_last_tick: None,
+            overview_awaiting_first_frame: false,
             overlay_progress: 0.0,
             overlay_target: 0.0,
             overlay_last_tick: None,
@@ -1149,79 +1145,53 @@ impl AnimationManager {
         self.workspace_transition = None;
     }
 
-    pub fn set_overview_state(
-        &mut self,
-        mode: ringo_ipc::OverviewMode,
-        prev_mode: ringo_ipc::OverviewMode,
-    ) {
-        match mode {
-            ringo_ipc::OverviewMode::Closed => {
-                self.set_overview_target(false);
-            }
-            ringo_ipc::OverviewMode::Standard => {
-                self.overview_all_workspaces_mode = false;
-                self.overview_mode_target = 0.0;
-                if prev_mode == ringo_ipc::OverviewMode::AllWorkspaces && self.enabled {
-                    self.overview_mode_last_tick = Some(Instant::now());
-                } else {
-                    self.overview_mode_progress = 0.0;
-                    self.overview_mode_last_tick = None;
-                }
-                self.set_overview_target(true);
-            }
-            ringo_ipc::OverviewMode::AllWorkspaces => {
-                self.overview_all_workspaces_mode = true;
-                self.overview_mode_target = 1.0;
-                if prev_mode == ringo_ipc::OverviewMode::Standard && self.enabled {
-                    self.overview_mode_last_tick = Some(Instant::now());
-                } else {
-                    self.overview_mode_progress = 1.0;
-                    self.overview_mode_last_tick = None;
-                }
-                self.set_overview_target(true);
-            }
-        }
+    pub fn set_overview_state(&mut self, mode: ringo_ipc::OverviewMode) {
+        self.set_overview_target(mode != ringo_ipc::OverviewMode::Closed);
     }
 
     pub fn set_overview_target(&mut self, active: bool) {
         self.overview_target = if active { 1.0 } else { 0.0 };
         if !self.enabled {
             self.overview_progress = self.overview_target;
+            self.overview_velocity = 0.0;
             self.overview_last_tick = None;
-        } else if (self.overview_progress - self.overview_target).abs() < 0.001 {
+            self.overview_awaiting_first_frame = false;
+        } else if (self.overview_progress - self.overview_target).abs() < 0.0025
+            && self.overview_velocity.abs() < 0.05
+        {
             self.overview_progress = self.overview_target;
+            self.overview_velocity = 0.0;
             self.overview_last_tick = None;
+            self.overview_awaiting_first_frame = false;
         } else {
+            self.overview_awaiting_first_frame =
+                active && self.overview_progress <= 0.002 && self.overview_last_tick.is_none();
             self.overview_last_tick = Some(Instant::now());
         }
-        self.set_overlay_target(active);
     }
 
     pub fn overview_progress(&self) -> f32 {
         self.overview_progress
     }
 
-    /// Eased Mission Control progress (`ease_out_quint` opening, mirrored `1 - ease_out_quint(1 - p)`
-    /// closing so dismissing lands back on the desktop with silky deceleration).
+    /// Current critically-damped spring position in `[0.0, 1.0]` for 全体ビュー spatial zoom.
     pub fn overview_eased(&self) -> f32 {
-        if self.overview_target > 0.5 {
-            ease_out_quint(self.overview_progress)
-        } else {
-            1.0 - ease_out_quint(1.0 - self.overview_progress)
-        }
+        self.overview_progress
     }
 
-    /// Eased `Standard (0.0) <-> AllWorkspaces (1.0)` morph factor.
-    pub fn overview_mode_eased(&self) -> f32 {
-        if self.overview_mode_target > 0.5 {
-            ease_out_quint(self.overview_mode_progress)
-        } else {
-            1.0 - ease_out_quint(1.0 - self.overview_mode_progress)
-        }
+    pub fn is_overview_animating(&self) -> bool {
+        self.overview_last_tick.is_some()
     }
 
-    pub fn overview_all_workspaces(&self) -> bool {
-        self.overview_all_workspaces_mode
+    /// Aligns the spring start timestamp right after Frame 0 rasterization & GPU upload
+    /// so initial CPU upload time is not deducted from Frame 1.
+    pub fn mark_overview_first_frame_ready(&mut self, now: Instant) {
+        if self.overview_awaiting_first_frame {
+            self.overview_awaiting_first_frame = false;
+            if self.overview_last_tick.is_some() && self.overview_progress < 0.05 {
+                self.overview_last_tick = Some(now);
+            }
+        }
     }
 
     pub fn set_overlay_target(&mut self, active: bool) {
@@ -1274,64 +1244,37 @@ impl AnimationManager {
             }
         }
 
-        let use_all_ws_dur = self.overview_all_workspaces_mode
-            && (self.overview_last_tick.is_some() || self.overview_progress > 0.001);
-
         if let Some(last) = self.overview_last_tick {
             let dt = now.saturating_duration_since(last).as_secs_f32();
-            let dur = if self.overview_all_workspaces_mode {
-                if self.overview_target > 0.5 {
-                    ALL_WORKSPACES_OPEN_DURATION.as_secs_f32()
-                } else {
-                    ALL_WORKSPACES_CLOSE_DURATION.as_secs_f32()
-                }
-            } else if self.overview_target > 0.5 {
-                OVERVIEW_OPEN_DURATION.as_secs_f32()
+            let omega = if self.overview_target > 0.5 {
+                ALL_WORKSPACES_OPEN_OMEGA
             } else {
-                OVERVIEW_CLOSE_DURATION.as_secs_f32()
+                ALL_WORKSPACES_CLOSE_OMEGA
             };
-            let step = dt / dur.max(0.001);
-            if self.overview_progress < self.overview_target {
-                self.overview_progress = (self.overview_progress + step).min(self.overview_target);
-            } else if self.overview_progress > self.overview_target {
-                self.overview_progress = (self.overview_progress - step).max(self.overview_target);
-            }
-            if (self.overview_progress - self.overview_target).abs() < 0.001 {
+            let (next_pos, next_vel) = step_critically_damped_spring(
+                self.overview_progress,
+                self.overview_velocity,
+                self.overview_target,
+                omega,
+                dt,
+            );
+            self.overview_progress = next_pos;
+            self.overview_velocity = next_vel;
+            if (self.overview_progress - self.overview_target).abs() < 0.0025
+                && self.overview_velocity.abs() < 0.05
+            {
                 self.overview_progress = self.overview_target;
+                self.overview_velocity = 0.0;
                 self.overview_last_tick = None;
+                self.overview_awaiting_first_frame = false;
             } else {
                 self.overview_last_tick = Some(now);
             }
         }
 
-        if let Some(last) = self.overview_mode_last_tick {
-            let dt = now.saturating_duration_since(last).as_secs_f32();
-            let dur = OVERVIEW_MODE_SWITCH_DURATION.as_secs_f32();
-            let step = dt / dur.max(0.001);
-            if self.overview_mode_progress < self.overview_mode_target {
-                self.overview_mode_progress =
-                    (self.overview_mode_progress + step).min(self.overview_mode_target);
-            } else if self.overview_mode_progress > self.overview_mode_target {
-                self.overview_mode_progress =
-                    (self.overview_mode_progress - step).max(self.overview_mode_target);
-            }
-            if (self.overview_mode_progress - self.overview_mode_target).abs() < 0.001 {
-                self.overview_mode_progress = self.overview_mode_target;
-                self.overview_mode_last_tick = None;
-            } else {
-                self.overview_mode_last_tick = Some(now);
-            }
-        }
-
         if let Some(last) = self.overlay_last_tick {
             let dt = now.saturating_duration_since(last).as_secs_f32();
-            let dur = if use_all_ws_dur {
-                if self.overlay_target > 0.5 {
-                    ALL_WORKSPACES_OPEN_DURATION.as_secs_f32()
-                } else {
-                    ALL_WORKSPACES_CLOSE_DURATION.as_secs_f32()
-                }
-            } else if self.overlay_target > 0.5 {
+            let dur = if self.overlay_target > 0.5 {
                 OVERVIEW_OPEN_DURATION.as_secs_f32()
             } else {
                 OVERVIEW_CLOSE_DURATION.as_secs_f32()
@@ -1350,10 +1293,6 @@ impl AnimationManager {
             }
         }
 
-        if self.overview_progress <= 0.001 && self.overview_target < 0.5 && self.overview_last_tick.is_none() {
-            self.overview_all_workspaces_mode = false;
-        }
-
         finished
     }
 
@@ -1366,7 +1305,6 @@ impl AnimationManager {
             || !self.closing_layers.is_empty()
             || self.workspace_transition.is_some()
             || self.overview_last_tick.is_some()
-            || self.overview_mode_last_tick.is_some()
             || self.overlay_last_tick.is_some()
     }
 
@@ -1381,9 +1319,6 @@ impl AnimationManager {
             n += 1;
         }
         if self.overview_last_tick.is_some() {
-            n += 1;
-        }
-        if self.overview_mode_last_tick.is_some() {
             n += 1;
         }
         if self.overlay_last_tick.is_some() {
@@ -1567,54 +1502,70 @@ mod tests {
     }
 
     #[test]
-    fn all_workspaces_open_close_and_mode_switch_animate_smoothly_and_clean_up() {
+    fn all_workspaces_spring_animates_smoothly_retargets_c1_and_cleans_up() {
+        use ringo_ipc::motion::{ALL_WORKSPACES_CLOSE_DURATION, ALL_WORKSPACES_OPEN_DURATION};
         use ringo_ipc::OverviewMode;
 
         let mut mgr = AnimationManager::new(true);
-        mgr.set_overview_state(OverviewMode::AllWorkspaces, OverviewMode::Closed);
-        assert!(mgr.overview_all_workspaces());
+        mgr.set_overview_state(OverviewMode::AllWorkspaces);
+        assert!(mgr.is_overview_animating());
         assert!(mgr.is_animating());
 
-        // Mid-open (~80ms) eases quickly above linear 0.25 with ease_out_quint.
+        // Mid-open (~80ms) progresses smoothly along the critically damped spring (no harsh snap).
         let t0 = mgr.overview_last_tick.unwrap();
         mgr.tick(t0 + Duration::from_millis(80));
         let e_open = mgr.overview_eased();
-        assert!(e_open > 0.5 && e_open < 1.0, "e_open={e_open}");
+        assert!(e_open > 0.35 && e_open < 0.60, "e_open={e_open}");
 
-        // Complete open -> zero active animations.
+        // Complete open -> settles cleanly to 1.0 with zero active animations.
         mgr.tick(t0 + ALL_WORKSPACES_OPEN_DURATION + Duration::from_millis(20));
         assert!((mgr.overview_eased() - 1.0).abs() < 1e-4);
+        assert!(!mgr.is_overview_animating());
         assert!(!mgr.is_animating());
         assert_eq!(mgr.live_count(), 0);
 
-        // Close AllWorkspaces -> fast initial snap out of grid, silky deceleration at 0.0.
-        mgr.set_overview_state(OverviewMode::Closed, OverviewMode::AllWorkspaces);
-        assert!(mgr.is_animating());
+        // Close AllWorkspaces -> smooth spring retraction to 0.0.
+        mgr.set_overview_state(OverviewMode::Closed);
+        assert!(mgr.is_overview_animating());
         let t1 = mgr.overview_last_tick.unwrap();
         mgr.tick(t1 + Duration::from_millis(60));
         let e_close = mgr.overview_eased();
-        assert!(e_close > 0.0 && e_close < 0.70, "e_close={e_close}");
+        assert!(e_close > 0.45 && e_close < 0.80, "e_close={e_close}");
         mgr.tick(t1 + ALL_WORKSPACES_CLOSE_DURATION + Duration::from_millis(20));
         assert!(mgr.overview_eased().abs() < 1e-4);
+        assert!(!mgr.is_overview_animating());
         assert!(!mgr.is_animating());
         assert_eq!(mgr.live_count(), 0);
-        assert!(!mgr.overview_all_workspaces());
 
-        // Standard -> AllWorkspaces mode morph 0.0 -> 1.0 and cleanup.
-        mgr.set_overview_state(OverviewMode::Standard, OverviewMode::Closed);
-        let ts = mgr.overview_last_tick.unwrap();
-        mgr.tick(ts + OVERVIEW_OPEN_DURATION + Duration::from_millis(20));
-        assert!(!mgr.is_animating());
+        // Mid-flight reversal preserves C^1 position & velocity (zero teleport).
+        mgr.set_overview_state(OverviewMode::AllWorkspaces);
+        let t2 = mgr.overview_last_tick.unwrap();
+        mgr.tick(t2 + Duration::from_millis(80));
+        let p_mid = mgr.overview_eased();
+        mgr.set_overview_state(OverviewMode::Closed);
+        assert!(
+            (mgr.overview_eased() - p_mid).abs() < 1e-5,
+            "reversal jumped from {p_mid} to {}",
+            mgr.overview_eased()
+        );
+        let t_rev = mgr.overview_last_tick.unwrap();
+        mgr.tick(t_rev + ALL_WORKSPACES_CLOSE_DURATION + Duration::from_millis(60));
+        assert!(mgr.overview_eased().abs() < 1e-4);
+        assert_eq!(mgr.live_count(), 0);
 
-        mgr.set_overview_state(OverviewMode::AllWorkspaces, OverviewMode::Standard);
-        assert!(mgr.is_animating());
-        let tm = mgr.overview_mode_last_tick.unwrap();
-        mgr.tick(tm + Duration::from_millis(80));
-        let em = mgr.overview_mode_eased();
-        assert!(em > 0.4 && em < 1.0, "em={em}");
-        mgr.tick(tm + OVERVIEW_MODE_SWITCH_DURATION + Duration::from_millis(20));
-        assert!((mgr.overview_mode_eased() - 1.0).abs() < 1e-4);
-        assert!(!mgr.is_animating());
+        // First-frame clock alignment resets start timestamp when Frame 0 CPU upload took time.
+        mgr.set_overview_state(OverviewMode::AllWorkspaces);
+        let t3 = mgr.overview_last_tick.unwrap();
+        let ready_at = t3 + Duration::from_millis(30);
+        mgr.mark_overview_first_frame_ready(ready_at);
+        mgr.tick(ready_at + Duration::from_millis(80));
+        let p_aligned = mgr.overview_eased();
+        assert!(
+            p_aligned > 0.35 && p_aligned < 0.60,
+            "aligned 80ms step={p_aligned}"
+        );
+        mgr.tick(ready_at + ALL_WORKSPACES_OPEN_DURATION + Duration::from_millis(20));
+        assert!((mgr.overview_eased() - 1.0).abs() < 1e-4);
         assert_eq!(mgr.live_count(), 0);
     }
 }

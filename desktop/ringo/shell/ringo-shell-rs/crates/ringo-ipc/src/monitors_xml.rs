@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -386,6 +387,88 @@ pub fn match_monitors_config<'a>(
     None
 }
 
+/// Resolves the path to `monitors.xml`:
+/// `RINGO_MONITORS_XML_PATH` (if non-empty) -> `$XDG_CONFIG_HOME/monitors.xml` -> `$HOME/.config/monitors.xml`.
+pub fn monitors_xml_path() -> Option<PathBuf> {
+    if let Some(override_path) = std::env::var_os("RINGO_MONITORS_XML_PATH").filter(|v| !v.is_empty())
+    {
+        return Some(PathBuf::from(override_path));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("monitors.xml"));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".config/monitors.xml"))
+}
+
+fn specs_match_1to1(a: &[&MonitorSpec], b: &[&MonitorSpec]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut used = HashSet::new();
+    a.iter().all(|sa| {
+        let sa_conn = normalize_connector_name(&sa.connector);
+        b.iter().enumerate().any(|(idx, sb)| {
+            !used.contains(&idx)
+                && normalize_connector_name(&sb.connector) == sa_conn
+                && (sa.vendor.is_empty() || sb.vendor.is_empty() || sa.vendor == sb.vendor)
+                && (sa.product.is_empty() || sb.product.is_empty() || sa.product == sb.product)
+                && (sa.serial.is_empty() || sb.serial.is_empty() || sa.serial == sb.serial)
+                && {
+                    used.insert(idx);
+                    true
+                }
+        })
+    })
+}
+
+/// Inserts `new_cfg` at the front while removing any existing entry whose monitor set
+/// matches `new_cfg` 1-to-1 by normalized connector name and EDID, preserving other setups.
+pub fn upsert_monitors_config(
+    existing: &[MonitorConfig],
+    new_cfg: MonitorConfig,
+) -> Vec<MonitorConfig> {
+    let new_specs: Vec<&MonitorSpec> = new_cfg
+        .logical_monitors
+        .iter()
+        .flat_map(|lm| lm.monitors.iter().map(|(s, _)| s))
+        .collect();
+
+    let mut out = Vec::with_capacity(existing.len() + 1);
+    out.push(new_cfg.clone());
+    for cfg in existing {
+        let cfg_specs: Vec<&MonitorSpec> = cfg
+            .logical_monitors
+            .iter()
+            .flat_map(|lm| lm.monitors.iter().map(|(s, _)| s))
+            .collect();
+        if !specs_match_1to1(&cfg_specs, &new_specs) {
+            out.push(cfg.clone());
+        }
+    }
+    out
+}
+
+/// Atomically writes `configs` to `path` via a sibling temporary file and `rename`.
+pub fn save_monitors_xml(path: &Path, configs: &[MonitorConfig]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    let xml = serialize_monitors_xml(configs);
+    let tmp_path = parent.join(format!(".monitors.xml.tmp.{}", std::process::id()));
+    std::fs::write(&tmp_path, xml.as_bytes())
+        .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to rename {} to {}: {err}", tmp_path.display(), path.display()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,5 +620,89 @@ mod tests {
             let cfgs = parse_monitors_xml(&raw).unwrap();
             assert!(!cfgs.is_empty(), "expected at least one saved monitor configuration");
         }
+    }
+
+    #[test]
+    fn four_monitor_grid_round_trip_match_upsert_and_atomic_save() {
+        let make_lm = |x: i32,
+                       y: i32,
+                       scale: f64,
+                       primary: bool,
+                       transform: MonitorTransform,
+                       conn: &str,
+                       product: &str,
+                       serial: &str| LogicalMonitorConfig {
+            x,
+            y,
+            scale,
+            primary,
+            transform,
+            monitors: vec![(
+                MonitorSpec {
+                    connector: conn.into(),
+                    vendor: "RGO".into(),
+                    product: product.into(),
+                    serial: serial.into(),
+                },
+                MonitorModeSpec {
+                    width: 1920,
+                    height: 1080,
+                    rate: 144.0,
+                },
+            )],
+        };
+
+        let quad_cfg = MonitorConfig {
+            layout_mode: "logical".into(),
+            logical_monitors: vec![
+                make_lm(0, 0, 1.0, true, MonitorTransform::Normal, "DP-1", "M1", "001"),
+                make_lm(1920, 0, 1.25, false, MonitorTransform::Rotate90, "DP-2", "M2", "002"),
+                make_lm(0, 1080, 1.0, false, MonitorTransform::Rotate180, "HDMI-1", "M3", "003"),
+                make_lm(1920, 1536, 1.5, false, MonitorTransform::Rotate270, "HDMI-2", "M4", "004"),
+            ],
+        };
+        let dual_cfg = MonitorConfig {
+            layout_mode: "logical".into(),
+            logical_monitors: vec![
+                make_lm(0, 0, 1.0, true, MonitorTransform::Normal, "DP-1", "M1", "001"),
+                make_lm(1920, 0, 1.0, false, MonitorTransform::Normal, "DP-2", "M2", "002"),
+            ],
+        };
+
+        let combined = upsert_monitors_config(&[dual_cfg.clone()], quad_cfg.clone());
+        assert_eq!(combined.len(), 2, "2-monitor and 4-monitor configs should coexist");
+
+        let updated_quad = MonitorConfig {
+            layout_mode: "logical".into(),
+            logical_monitors: vec![
+                make_lm(1080, 0, 1.0, true, MonitorTransform::Normal, "DP-1", "M1", "001"),
+                make_lm(0, 0, 1.0, false, MonitorTransform::Rotate90, "DP-2", "M2", "002"),
+                make_lm(1080, 1080, 1.0, false, MonitorTransform::Rotate180, "HDMI-A-1", "M3", "003"),
+                make_lm(3000, 0, 1.5, false, MonitorTransform::Rotate270, "HDMI-A-2", "M4", "004"),
+            ],
+        };
+        let upserted = upsert_monitors_config(&combined, updated_quad.clone());
+        assert_eq!(upserted.len(), 2, "matching 4-monitor setup should replace old 4-monitor setup");
+        assert_eq!(upserted[0], updated_quad);
+        assert_eq!(upserted[1], dual_cfg);
+
+        let dir = std::env::temp_dir().join(format!("ringo-ipc-mon-test-{}", std::process::id()));
+        let path = dir.join("monitors.xml");
+        save_monitors_xml(&path, &upserted).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let reparsed = parse_monitors_xml(&raw).unwrap();
+        assert_eq!(reparsed, upserted);
+
+        let connected = vec![
+            ConnectedMonitorInfo { connector: "DP-1".into(), vendor: "RGO".into(), product: "M1".into(), serial: "001".into() },
+            ConnectedMonitorInfo { connector: "DP-2".into(), vendor: "RGO".into(), product: "M2".into(), serial: "002".into() },
+            ConnectedMonitorInfo { connector: "HDMI-A-1".into(), vendor: "RGO".into(), product: "M3".into(), serial: "003".into() },
+            ConnectedMonitorInfo { connector: "HDMI-A-2".into(), vendor: "RGO".into(), product: "M4".into(), serial: "004".into() },
+        ];
+        let matched = match_monitors_config(&reparsed, &connected).unwrap();
+        assert_eq!(matched.logical_monitors.len(), 4);
+        assert_eq!(matched.logical_monitors[0].x, 1080);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

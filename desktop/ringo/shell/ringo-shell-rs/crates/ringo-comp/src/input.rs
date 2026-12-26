@@ -70,6 +70,7 @@ pub enum KeyAction {
     ToggleShowDesktop,
     ShowForceQuit,
     ShowSystemMenu,
+    PowerButton,
     ShowKeybindings { tmux_only: bool },
     ShowClipboardManager,
     ToggleControlCenter,
@@ -484,6 +485,10 @@ impl KeybindingsRuntime {
     }
 }
 
+fn is_power_button_sym(raw: u32) -> bool {
+    matches!(raw, keysyms::KEY_XF86PowerOff | keysyms::KEY_XF86PowerDown)
+}
+
 /// Hardware media/search/power/display/VT keys that bypass user keybinding overrides.
 fn match_hardware_or_vt(mods: ModifiersState, sym: Keysym) -> KeyAction {
     let mod_raw = sym.raw();
@@ -502,7 +507,7 @@ fn match_hardware_or_vt(mods: ModifiersState, sym: Keysym) -> KeyAction {
     match mod_raw {
         keysyms::KEY_XF86Search => KeyAction::LaunchSpotlight,
         keysyms::KEY_XF86Calculator => KeyAction::LaunchCommand("ringo-calculator".to_string()),
-        keysyms::KEY_XF86PowerOff => KeyAction::ShowSystemMenu,
+        raw if is_power_button_sym(raw) => KeyAction::PowerButton,
         keysyms::KEY_XF86Display => KeyAction::ToggleTilingWindowMode,
         0x1008_ffb3 /* XKB_KEY_XF86Keyboard */ => {
             KeyAction::LaunchCommand("fcitx5-remote -t".to_string())
@@ -596,6 +601,7 @@ enum ModalKeyOutcome {
     ConfirmPopup { shift: bool, alt: bool },
     ConfirmSnapLayout,
     Dismiss,
+    PowerButton,
     Consumed,
 }
 
@@ -614,40 +620,59 @@ pub(crate) fn process_keyboard_key(
         return;
     };
 
-    // Route all keys to compositor lock screen while locked.
+    // Route all keys to compositor lock screen while locked (except hardware power button).
     if state.overlays.locked {
-        let _ = keyboard.input::<(), _>(state, keycode, key_state, serial, time, |st, _mods, handle| {
-            if key_state == KeyState::Pressed {
+        let action = keyboard.input::<KeyAction, _>(
+            state,
+            keycode,
+            key_state,
+            serial,
+            time,
+            |st, _mods, handle| {
                 let sym = handle.modified_sym();
-                match sym.raw() {
-                    keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
-                        st.overlays.submit_lock_password();
-                        st.needs_redraw = true;
-                    }
-                    keysyms::KEY_BackSpace => {
-                        st.overlays.lock_password.pop();
-                        st.overlays.bump();
-                        st.needs_redraw = true;
-                    }
-                    keysyms::KEY_Escape => {
-                        st.overlays.lock_password.clear();
-                        st.overlays.bump();
-                        st.needs_redraw = true;
-                    }
-                    _ => {
-                        let ch = sym.key_char();
-                        if let Some(c) = ch {
-                            if !c.is_control() {
-                                st.overlays.lock_password.push(c);
-                                st.overlays.bump();
-                                st.needs_redraw = true;
+                if is_power_button_sym(sym.raw()) {
+                    return FilterResult::Intercept(if key_state == KeyState::Pressed {
+                        KeyAction::PowerButton
+                    } else {
+                        KeyAction::None
+                    });
+                }
+                if key_state == KeyState::Pressed {
+                    match sym.raw() {
+                        keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
+                            st.overlays.submit_lock_password();
+                            st.needs_redraw = true;
+                        }
+                        keysyms::KEY_BackSpace => {
+                            st.overlays.lock_password.pop();
+                            st.overlays.bump();
+                            st.needs_redraw = true;
+                        }
+                        keysyms::KEY_Escape => {
+                            st.overlays.lock_password.clear();
+                            st.overlays.bump();
+                            st.needs_redraw = true;
+                        }
+                        _ => {
+                            let ch = sym.key_char();
+                            if let Some(c) = ch {
+                                if !c.is_control() {
+                                    st.overlays.lock_password.push(c);
+                                    st.overlays.bump();
+                                    st.needs_redraw = true;
+                                }
                             }
                         }
                     }
                 }
+                FilterResult::Intercept(KeyAction::None)
+            },
+        );
+        if let Some(act) = action {
+            if act != KeyAction::None {
+                execute_key_action(state, act);
             }
-            FilterResult::Intercept(())
-        });
+        }
         return;
     }
 
@@ -662,6 +687,14 @@ pub(crate) fn process_keyboard_key(
             |st, mods, handle| {
                 let sym = handle.modified_sym();
                 let raw = sym.raw();
+
+                if is_power_button_sym(raw) {
+                    return FilterResult::Intercept(if key_state == KeyState::Pressed {
+                        ModalKeyOutcome::PowerButton
+                    } else {
+                        ModalKeyOutcome::Consumed
+                    });
+                }
 
                 if st.tiling.popup.is_some() {
                     let mut changed = false;
@@ -815,6 +848,9 @@ pub(crate) fn process_keyboard_key(
             Some(ModalKeyOutcome::Dismiss) => {
                 state.dismiss_tiling_modals();
             }
+            Some(ModalKeyOutcome::PowerButton) => {
+                execute_key_action(state, KeyAction::PowerButton);
+            }
             _ => {}
         }
         return;
@@ -843,7 +879,6 @@ pub(crate) fn process_keyboard_key(
                     st.super_pressed_alone = true;
                 } else {
                     st.super_pressed_alone = false;
-                    st.last_super_tap = None;
                 }
 
                 // Close overlays or open xdg_popups on Escape.
@@ -855,8 +890,6 @@ pub(crate) fn process_keyboard_key(
                         return FilterResult::Intercept(KeyAction::None);
                     }
                     if st.overlays.overview_active || st.overlays.app_grid_active || st.overlays.switcher_active {
-                        let prev_ov = st.overlays.overview_mode;
-                        st.last_super_tap = None;
                         st.overlays.set_overview_mode(ringo_ipc::OverviewMode::Closed);
                         st.overlays.app_grid_active = false;
                         st.overlays.switcher_active = false;
@@ -864,7 +897,7 @@ pub(crate) fn process_keyboard_key(
                         st.overlays.clear_cache_if_idle();
                         st.cursor_status = CursorImageStatus::default_named();
                         st.animations
-                            .set_overview_state(ringo_ipc::OverviewMode::Closed, prev_ov);
+                            .set_overview_state(ringo_ipc::OverviewMode::Closed);
                         st.animations.set_overlay_target(st.overlays.any_active());
                         st.snapshot_dirty = true;
                         st.needs_redraw = true;
@@ -888,13 +921,11 @@ pub(crate) fn process_keyboard_key(
                         keysyms::KEY_Up => return FilterResult::Intercept(KeyAction::StepWorkspaceRow(-1)),
                         keysyms::KEY_Down => return FilterResult::Intercept(KeyAction::StepWorkspaceRow(1)),
                         keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
-                            let prev_ov = st.overlays.overview_mode;
-                            st.last_super_tap = None;
                             st.overlays.set_overview_mode(ringo_ipc::OverviewMode::Closed);
                             st.overlays.clear_cache_if_idle();
                             st.cursor_status = CursorImageStatus::default_named();
                             st.animations
-                                .set_overview_state(ringo_ipc::OverviewMode::Closed, prev_ov);
+                                .set_overview_state(ringo_ipc::OverviewMode::Closed);
                             st.animations.set_overlay_target(st.overlays.any_active());
                             st.snapshot_dirty = true;
                             st.needs_redraw = true;
@@ -907,7 +938,7 @@ pub(crate) fn process_keyboard_key(
                 st.reload_keybindings_if_changed();
                 let raw_sym = handle.raw_syms().first().copied();
                 let mut matched = st.keybindings.match_key(*mods, sym, raw_sym);
-                if matches!(matched, KeyAction::VtSwitch(_)) {
+                if matches!(matched, KeyAction::VtSwitch(_) | KeyAction::PowerButton) {
                     return FilterResult::Intercept(matched);
                 }
                 if !shortcuts_inhibited {
@@ -935,6 +966,9 @@ pub(crate) fn process_keyboard_key(
                     if let Some(w) = mru.get(idx % mru.len().max(1)).cloned() {
                         st.focus_window(w.id);
                     }
+                    return FilterResult::Intercept(KeyAction::None);
+                }
+                if is_power_button_sym(raw) {
                     return FilterResult::Intercept(KeyAction::None);
                 }
             }
@@ -1088,6 +1122,12 @@ fn execute_key_action(state: &mut RingoState, action: KeyAction) {
         }
         KeyAction::ShowSystemMenu => {
             state.emit_event(CompositorEvent::ShowSystemMenu);
+        }
+        KeyAction::PowerButton => {
+            let action = ringo_ipc::read_power_button_action()
+                .unwrap_or(state.settings.power_button_action);
+            state.settings.power_button_action = action;
+            state.execute_power_button(action, Instant::now());
         }
         KeyAction::ShowKeybindings { tmux_only } => {
             state.emit_event(CompositorEvent::ShowKeybindings { tmux_only });
@@ -1427,25 +1467,52 @@ fn step_backlight_percent(delta_pct: i32) -> Option<f64> {
     None
 }
 
-pub(crate) fn clamp_pointer(state: &mut RingoState) {
-    if state.outputs.is_empty() {
-        return;
+pub(crate) fn clamp_pointer_to_rects(rects: &[RectI32], pos: (f64, f64)) -> Option<(f64, f64)> {
+    if rects.is_empty() {
+        return None;
     }
-    let mut min_x = f64::MAX;
-    let mut min_y = f64::MAX;
-    let mut max_x = f64::MIN;
-    let mut max_y = f64::MIN;
-    for o in &state.outputs {
-        if let Some(g) = state.space.output_geometry(o) {
-            min_x = min_x.min(g.loc.x as f64);
-            min_y = min_y.min(g.loc.y as f64);
-            max_x = max_x.max((g.loc.x + g.size.w) as f64 - 1.0);
-            max_y = max_y.max((g.loc.y + g.size.h) as f64 - 1.0);
+    let (px, py) = pos;
+    let mut best: Option<(f64, f64, f64)> = None;
+    for r in rects {
+        if r.width <= 0 || r.height <= 0 {
+            continue;
+        }
+        let min_x = r.x as f64;
+        let min_y = r.y as f64;
+        let max_x = ((r.x + r.width) as f64 - 1.0).max(min_x);
+        let max_y = ((r.y + r.height) as f64 - 1.0).max(min_y);
+        if px >= min_x && px <= max_x && py >= min_y && py <= max_y {
+            return Some((px, py));
+        }
+        let cx = px.clamp(min_x, max_x);
+        let cy = py.clamp(min_y, max_y);
+        let dx = px - cx;
+        let dy = py - cy;
+        let dist2 = dx * dx + dy * dy;
+        if best.map_or(true, |(_, _, bd)| dist2 < bd) {
+            best = Some((cx, cy, dist2));
         }
     }
-    if min_x < max_x {
-        state.pointer_location.x = state.pointer_location.x.clamp(min_x, max_x);
-        state.pointer_location.y = state.pointer_location.y.clamp(min_y, max_y);
+    best.map(|(x, y, _)| (x, y))
+}
+
+pub(crate) fn clamp_pointer(state: &mut RingoState) {
+    let rects: Vec<RectI32> = state
+        .outputs
+        .iter()
+        .filter_map(|o| {
+            state
+                .space
+                .output_geometry(o)
+                .map(|g| RectI32::new(g.loc.x, g.loc.y, g.size.w, g.size.h))
+        })
+        .collect();
+    if let Some((x, y)) = clamp_pointer_to_rects(
+        &rects,
+        (state.pointer_location.x, state.pointer_location.y),
+    ) {
+        state.pointer_location.x = x;
+        state.pointer_location.y = y;
     }
 }
 
@@ -2027,7 +2094,6 @@ fn handle_overview_press(
     let Some(out) = state.active_output() else {
         return false;
     };
-    let out_name = out.name();
     let geo = state.space.output_geometry(&out).unwrap_or_default();
     let rx = (pos.x - geo.loc.x as f64) as f32;
     let ry = (pos.y - geo.loc.y as f64) as f32;
@@ -2035,246 +2101,119 @@ fn handle_overview_press(
     let h = geo.size.h as f32;
     let geo_rect = RectI32::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
 
-    if state.overlays.effective_overview_mode() == ringo_ipc::OverviewMode::AllWorkspaces {
-        let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
-        let ws_snaps = state.workspaces.snapshots(&win_ws);
-        let grid = crate::render::overlay::compute_all_workspaces_grid(w, h, &ws_snaps);
-        let (closable_ws, closable_rows) = closable_all_workspaces_targets(state);
-        match grid.hit_test_click(rx, ry, &closable_ws, &closable_rows) {
-            Some(crate::render::overlay::AllWorkspacesHit::CloseOverview) => {
-                state.set_overview_mode(ringo_ipc::OverviewMode::Closed);
-                return true;
-            }
-            Some(crate::render::overlay::AllWorkspacesHit::CloseWorkspace(flat_idx)) => {
-                state.apply_ipc_command(CompositorCommand::RemoveWorkspace(flat_idx));
-                return true;
-            }
-            Some(crate::render::overlay::AllWorkspacesHit::CloseRow(row)) => {
-                state.apply_ipc_command(CompositorCommand::RemoveWorkspaceRow(row));
-                return true;
-            }
-            Some(crate::render::overlay::AllWorkspacesHit::AddInRow(row)) => {
-                state.apply_ipc_command(CompositorCommand::CreateWorkspaceInRow(row));
-                return true;
-            }
-            Some(crate::render::overlay::AllWorkspacesHit::AddRow) => {
-                state.apply_ipc_command(CompositorCommand::CreateWorkspaceRow);
-                return true;
-            }
-            Some(crate::render::overlay::AllWorkspacesHit::Cell(flat_idx)) => {
-                if let Some(cell) = grid.cell_for_workspace(flat_idx) {
-                    let hit_win = state.space.elements().rev().find_map(|space_win| {
-                        let rw = state.ringo_window_for_space_elem(space_win)?;
-                        if rw.is_minimized()
-                            || crate::wm::is_desktop_icons_window(&rw.app_id())
-                            || rw.workspace() != flat_idx
-                        {
-                            return None;
-                        }
-                        let (mon_name, last_rect, is_fs_space) = rw
-                            .meta
-                            .lock()
-                            .ok()
-                            .map(|m| (m.monitor.clone(), m.last_rect, m.fullscreen_space.is_some()))
-                            .unwrap_or((String::new(), RectI32::default(), false));
-                        let win_mon_geo = if !mon_name.is_empty() {
-                            state
-                                .output_by_name(&mon_name)
-                                .and_then(|o| state.space.output_geometry(&o))
-                                .map(|g| RectI32::new(g.loc.x, g.loc.y, g.size.w, g.size.h))
-                                .unwrap_or(geo_rect)
-                        } else {
-                            geo_rect
-                        };
-                        let ssd_h = rw.ssd_height();
-                        let win_geo = space_win.geometry();
-                        let (ww, wh) = rw.current_size();
-                        let outer_rect_abs = if let Some(loc) = state.space.element_location(space_win) {
-                            let cw = if win_geo.size.w > 0 { win_geo.size.w } else { ww };
-                            let ch = if win_geo.size.h > 0 { win_geo.size.h } else { wh };
-                            RectI32::new(loc.x, loc.y - ssd_h, cw.max(64), (ch + ssd_h).max(64))
-                        } else {
-                            last_rect
-                        };
-                        let (px, py, pw, ph, win_scale) =
-                            crate::render::overlay::compute_window_rect_in_cell(
-                                cell,
-                                outer_rect_abs,
-                                win_mon_geo,
-                            );
-                        if rx >= px && rx <= px + pw && ry >= py && ry <= py + ph {
-                            Some((rw.id, is_fs_space, px, py, pw, ph, win_scale))
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some((wid, is_fs_space, px, py, pw, ph, win_scale)) = hit_win {
-                        if is_fs_space {
-                            state.set_overview_mode(ringo_ipc::OverviewMode::Closed);
-                            state.focus_window(wid);
-                            state.animations.clear_workspace_transition();
-                            return true;
-                        }
-                        let center_global_x = geo.loc.x as f64 + (px + pw * 0.5) as f64;
-                        let center_global_y = geo.loc.y as f64 + (py + ph * 0.5) as f64;
-                        state.overlays.overview_drag = Some(crate::render::overlay::OverviewDragState {
-                            window_id: wid,
-                            source_output: out_name,
-                            source_workspace: flat_idx,
-                            start_pointer: (pos.x, pos.y),
-                            current_pointer: (pos.x, pos.y),
-                            grab_offset: (center_global_x - pos.x, center_global_y - pos.y),
-                            base_scale: win_scale,
-                            dragging: false,
-                            hovered_target: None,
-                        });
+    let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+    let ws_snaps = state.workspaces.snapshots(&win_ws);
+    let grid = crate::render::overlay::compute_all_workspaces_grid(w, h, &ws_snaps);
+    let (closable_ws, closable_rows) = closable_all_workspaces_targets(state);
+    match grid.hit_test_click(rx, ry, &closable_ws, &closable_rows) {
+        Some(crate::render::overlay::AllWorkspacesHit::CloseOverview) => {
+            state.set_overview_mode(ringo_ipc::OverviewMode::Closed);
+            true
+        }
+        Some(crate::render::overlay::AllWorkspacesHit::CloseWorkspace(flat_idx)) => {
+            state.apply_ipc_command(CompositorCommand::RemoveWorkspace(flat_idx));
+            true
+        }
+        Some(crate::render::overlay::AllWorkspacesHit::CloseRow(row)) => {
+            state.apply_ipc_command(CompositorCommand::RemoveWorkspaceRow(row));
+            true
+        }
+        Some(crate::render::overlay::AllWorkspacesHit::AddInRow(row)) => {
+            state.apply_ipc_command(CompositorCommand::CreateWorkspaceInRow(row));
+            true
+        }
+        Some(crate::render::overlay::AllWorkspacesHit::AddRow) => {
+            state.apply_ipc_command(CompositorCommand::CreateWorkspaceRow);
+            true
+        }
+        Some(crate::render::overlay::AllWorkspacesHit::Cell(flat_idx)) => {
+            if let Some(cell) = grid.cell_for_workspace(flat_idx) {
+                let hit_win = state.space.elements().rev().find_map(|space_win| {
+                    let rw = state.ringo_window_for_space_elem(space_win)?;
+                    if rw.is_minimized()
+                        || crate::wm::is_desktop_icons_window(&rw.app_id())
+                        || rw.workspace() != flat_idx
+                    {
+                        return None;
+                    }
+                    let (mon_name, last_rect, is_fs_space) = rw
+                        .meta
+                        .lock()
+                        .ok()
+                        .map(|m| (m.monitor.clone(), m.last_rect, m.fullscreen_space.is_some()))
+                        .unwrap_or((String::new(), RectI32::default(), false));
+                    let win_mon_geo = if !mon_name.is_empty() {
+                        state
+                            .output_by_name(&mon_name)
+                            .and_then(|o| state.space.output_geometry(&o))
+                            .map(|g| RectI32::new(g.loc.x, g.loc.y, g.size.w, g.size.h))
+                            .unwrap_or(geo_rect)
+                    } else {
+                        geo_rect
+                    };
+                    let ssd_h = rw.ssd_height();
+                    let win_geo = space_win.geometry();
+                    let (ww, wh) = rw.current_size();
+                    let outer_rect_abs = if let Some(loc) = state.space.element_location(space_win) {
+                        let cw = if win_geo.size.w > 0 { win_geo.size.w } else { ww };
+                        let ch = if win_geo.size.h > 0 { win_geo.size.h } else { wh };
+                        RectI32::new(loc.x, loc.y - ssd_h, cw.max(64), (ch + ssd_h).max(64))
+                    } else {
+                        last_rect
+                    };
+                    let (px, py, pw, ph, win_scale) =
+                        crate::render::overlay::compute_window_rect_in_cell(
+                            cell,
+                            outer_rect_abs,
+                            win_mon_geo,
+                        );
+                    if rx >= px && rx <= px + pw && ry >= py && ry <= py + ph {
+                        Some((rw.id, is_fs_space, px, py, pw, ph, win_scale))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((wid, is_fs_space, px, py, pw, ph, win_scale)) = hit_win {
+                    if is_fs_space {
+                        state.set_overview_mode(ringo_ipc::OverviewMode::Closed);
+                        state.focus_window(wid);
+                        state.animations.clear_workspace_transition();
                         return true;
                     }
-                }
-                let vis = state.visible_monitor_count();
-                if let Some(vp) = state.workspaces.viewport_for_workspace(flat_idx, vis) {
-                    state.apply_ipc_command(CompositorCommand::SwitchWorkspace(vp));
-                }
-                state.animations.clear_workspace_transition();
-                state.set_overview_mode(ringo_ipc::OverviewMode::Closed);
-                return true;
-            }
-            None => {
-                state.set_overview_mode(ringo_ipc::OverviewMode::Closed);
-                return true;
-            }
-        }
-    }
-
-    // Top Spaces strip hit test for active row + close "×" + trailing "+" button.
-    let active_row = state.workspaces.active_row();
-    let row_len = state.workspaces.row_len(active_row);
-    let strip = crate::render::overlay::compute_overview_spaces_strip(w, row_len);
-    let col_can_close: Vec<bool> = (0..row_len)
-        .map(|c| {
-            state
-                .workspaces
-                .flat_index(active_row, c)
-                .is_some_and(|flat_i| state.workspaces.can_remove_workspace(flat_i))
-        })
-        .collect();
-    match strip.hit_test_click_with_close(rx, ry, &col_can_close) {
-        Some(crate::render::overlay::OverviewStripHit::CloseSpace(col_i)) => {
-            if let Some(flat_i) = state.workspaces.flat_index(active_row, col_i) {
-                state.apply_ipc_command(CompositorCommand::RemoveWorkspace(flat_i));
-            }
-            return true;
-        }
-        Some(crate::render::overlay::OverviewStripHit::Space(col_i)) => {
-            if let Some(flat_i) = state.workspaces.flat_index(active_row, col_i) {
-                state.apply_ipc_command(CompositorCommand::SwitchWorkspace(flat_i));
-            }
-            return true;
-        }
-        Some(crate::render::overlay::OverviewStripHit::AddSpace) => {
-            state.apply_ipc_command(CompositorCommand::CreateWorkspace);
-            return true;
-        }
-        None => {}
-    }
-
-    // Left vertical row strip hit test (switch row, close empty row, or add new row below).
-    let row_count = state.workspaces.row_count();
-    let vstrip = crate::render::overlay::compute_overview_vertical_strip(h, row_count);
-    let row_can_close: Vec<bool> = (0..row_count)
-        .map(|r| {
-            row_count > 1
-                && !state.windows.iter().any(|win| {
-                    state
-                        .workspaces
-                        .coords_of(win.workspace())
-                        .is_some_and(|(wr, _)| wr == r)
-                })
-        })
-        .collect();
-    match vstrip.hit_test_click(rx, ry, &row_can_close) {
-        Some(crate::render::overlay::OverviewVerticalStripHit::CloseRow(r)) => {
-            state.apply_ipc_command(CompositorCommand::RemoveWorkspaceRow(r));
-            return true;
-        }
-        Some(crate::render::overlay::OverviewVerticalStripHit::Row(r)) => {
-            state.apply_ipc_command(CompositorCommand::SwitchWorkspaceRow(r));
-            return true;
-        }
-        Some(crate::render::overlay::OverviewVerticalStripHit::AddRow) => {
-            state.apply_ipc_command(CompositorCommand::CreateWorkspaceRow);
-            return true;
-        }
-        None => {}
-    }
-
-    // Spread window tiles hit test (filtered to this monitor, with preview-anchored close "x" badge).
-    let out_ws = state.workspace_for_output(&out_name);
-    let visible: Vec<(u64, f32, f32, bool)> = state
-        .windows
-        .iter()
-        .filter(|win| {
-            win.workspace() == out_ws
-                && !win.is_minimized()
-                && !crate::wm::is_desktop_icons_window(&win.app_id())
-                && win
-                    .meta
-                    .lock()
-                    .map(|m| m.monitor.is_empty() || m.monitor == out_name)
-                    .unwrap_or(true)
-        })
-        .map(|win| {
-            let (ww, wh) = win.current_size();
-            let is_fs_space = win
-                .meta
-                .lock()
-                .map(|m| m.fullscreen_space.is_some())
-                .unwrap_or(false);
-            (win.id, ww.max(64) as f32, wh.max(64) as f32, is_fs_space)
-        })
-        .collect();
-    if !visible.is_empty() {
-        let total = visible.len();
-        for (idx, &(wid, ww, wh, is_fs_space)) in visible.iter().enumerate() {
-            let slot = crate::render::overlay::compute_overview_window_slot(w, h, idx, total, ww, wh);
-            // Close circle hit-test (anchored to actual scaled preview top-right corner).
-            if (rx - slot.close_x).hypot(ry - slot.close_y) <= 15.0 {
-                state.apply_ipc_command(CompositorCommand::CloseWindow(wid));
-                return true;
-            }
-            if rx >= slot.cx && rx <= slot.cx + slot.cw && ry >= slot.cy && ry <= slot.cy + slot.ch + 32.0 {
-                if is_fs_space {
-                    state.set_overview_mode(ringo_ipc::OverviewMode::Closed);
-                    state.focus_window(wid);
+                    let center_global_x = geo.loc.x as f64 + (px + pw * 0.5) as f64;
+                    let center_global_y = geo.loc.y as f64 + (py + ph * 0.5) as f64;
+                    state.overlays.overview_drag = Some(crate::render::overlay::OverviewDragState {
+                        window_id: wid,
+                        source_workspace: flat_idx,
+                        start_pointer: (pos.x, pos.y),
+                        current_pointer: (pos.x, pos.y),
+                        grab_offset: (center_global_x - pos.x, center_global_y - pos.y),
+                        base_scale: win_scale,
+                        dragging: false,
+                        hovered_target: None,
+                    });
                     return true;
                 }
-                let center_global_x = geo.loc.x as f64 + (slot.px + slot.pw * 0.5) as f64;
-                let center_global_y = geo.loc.y as f64 + (slot.py + slot.ph * 0.5) as f64;
-                state.overlays.overview_drag = Some(crate::render::overlay::OverviewDragState {
-                    window_id: wid,
-                    source_output: out_name,
-                    source_workspace: out_ws,
-                    start_pointer: (pos.x, pos.y),
-                    current_pointer: (pos.x, pos.y),
-                    grab_offset: (center_global_x - pos.x, center_global_y - pos.y),
-                    base_scale: slot.scale,
-                    dragging: false,
-                    hovered_target: None,
-                });
-                return true;
             }
+            let vis = state.visible_monitor_count();
+            if let Some(vp) = state.workspaces.viewport_for_workspace(flat_idx, vis) {
+                state.apply_ipc_command(CompositorCommand::SwitchWorkspace(vp));
+            }
+            state.animations.clear_workspace_transition();
+            state.set_overview_mode(ringo_ipc::OverviewMode::Closed);
+            true
+        }
+        None => {
+            state.set_overview_mode(ringo_ipc::OverviewMode::Closed);
+            true
         }
     }
-    // Clicking empty Overview space exits Mission Control cleanly.
-    state.set_overview_mode(ringo_ipc::OverviewMode::Closed);
-    true
 }
 
 fn compute_overview_drop_target(
     state: &RingoState,
     pos: smithay::utils::Point<f64, smithay::utils::Logical>,
     source_workspace: usize,
-    source_output: &str,
 ) -> Option<crate::render::overlay::OverviewDropTarget> {
     let out = state.active_output()?;
     let out_name = out.name();
@@ -2282,143 +2221,48 @@ fn compute_overview_drop_target(
     let rx = (pos.x - geo.loc.x as f64) as f32;
     let ry = (pos.y - geo.loc.y as f64) as f32;
 
-    if state.overlays.effective_overview_mode() == ringo_ipc::OverviewMode::AllWorkspaces {
-        let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
-        let ws_snaps = state.workspaces.snapshots(&win_ws);
-        let grid = crate::render::overlay::compute_all_workspaces_grid(
-            geo.size.w as f32,
-            geo.size.h as f32,
-            &ws_snaps,
-        );
-        return match grid.hit_test_drop(rx, ry) {
-            Some(crate::render::overlay::AllWorkspacesHit::Cell(flat_idx)) => {
-                if flat_idx < state.workspaces.len()
-                    && flat_idx != source_workspace
-                    && !state
-                        .workspaces
-                        .get(flat_idx)
-                        .is_some_and(|s| s.is_fullscreen_space)
-                {
-                    Some(crate::render::overlay::OverviewDropTarget::Workspace {
-                        output_name: out_name,
-                        workspace: flat_idx,
-                    })
-                } else {
-                    None
-                }
-            }
-            Some(crate::render::overlay::AllWorkspacesHit::AddInRow(row)) => {
-                Some(crate::render::overlay::OverviewDropTarget::NewWorkspaceInRow {
-                    output_name: out_name,
-                    row,
-                })
-            }
-            Some(crate::render::overlay::AllWorkspacesHit::AddRow) => {
-                Some(crate::render::overlay::OverviewDropTarget::NewWorkspaceRow {
-                    output_name: out_name,
-                })
-            }
-            Some(
-                crate::render::overlay::AllWorkspacesHit::CloseOverview
-                | crate::render::overlay::AllWorkspacesHit::CloseWorkspace(_)
-                | crate::render::overlay::AllWorkspacesHit::CloseRow(_),
-            )
-            | None => None,
-        };
-    }
-
-    let active_row = state.workspaces.active_row();
-    let strip = crate::render::overlay::compute_overview_spaces_strip(
+    let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+    let ws_snaps = state.workspaces.snapshots(&win_ws);
+    let grid = crate::render::overlay::compute_all_workspaces_grid(
         geo.size.w as f32,
-        state.workspaces.row_len(active_row),
+        geo.size.h as f32,
+        &ws_snaps,
     );
-    match strip.hit_test_drop(rx, ry) {
-        Some(crate::render::overlay::OverviewStripHit::Space(col_idx)) => {
-            let flat_idx = state.workspaces.flat_index(active_row, col_idx)?;
-            if flat_idx != source_workspace
+    match grid.hit_test_drop(rx, ry) {
+        Some(crate::render::overlay::AllWorkspacesHit::Cell(flat_idx)) => {
+            if flat_idx < state.workspaces.len()
+                && flat_idx != source_workspace
                 && !state
                     .workspaces
                     .get(flat_idx)
                     .is_some_and(|s| s.is_fullscreen_space)
             {
-                return Some(crate::render::overlay::OverviewDropTarget::Workspace {
+                Some(crate::render::overlay::OverviewDropTarget::Workspace {
                     output_name: out_name,
                     workspace: flat_idx,
-                });
+                })
+            } else {
+                None
             }
-            return None;
         }
-        Some(crate::render::overlay::OverviewStripHit::AddSpace) => {
-            return Some(crate::render::overlay::OverviewDropTarget::NewWorkspace {
+        Some(crate::render::overlay::AllWorkspacesHit::AddInRow(row)) => {
+            Some(crate::render::overlay::OverviewDropTarget::NewWorkspaceInRow {
                 output_name: out_name,
-            });
+                row,
+            })
         }
-        Some(crate::render::overlay::OverviewStripHit::CloseSpace(_)) | None => {}
-    }
-
-    let vstrip = crate::render::overlay::compute_overview_vertical_strip(
-        geo.size.h as f32,
-        state.workspaces.row_count(),
-    );
-    match vstrip.hit_test_drop(rx, ry) {
-        Some(crate::render::overlay::OverviewVerticalStripHit::Row(r)) => {
-            let source_row = state
-                .workspaces
-                .coords_of(source_workspace)
-                .map(|(sr, _)| sr)
-                .unwrap_or(active_row);
-            if r != source_row {
-                let mut target_ws = state.workspaces.row_active_flat(r);
-                if state
-                    .workspaces
-                    .get(target_ws)
-                    .is_some_and(|s| s.is_fullscreen_space)
-                {
-                    if let Some(first_non_fs) = (0..state.workspaces.row_len(r))
-                        .filter_map(|c| state.workspaces.flat_index(r, c))
-                        .find(|&f| !state.workspaces.get(f).is_some_and(|s| s.is_fullscreen_space))
-                    {
-                        target_ws = first_non_fs;
-                    } else {
-                        return None;
-                    }
-                }
-                return Some(crate::render::overlay::OverviewDropTarget::Workspace {
-                    output_name: out_name,
-                    workspace: target_ws,
-                });
-            }
-            return None;
-        }
-        Some(crate::render::overlay::OverviewVerticalStripHit::AddRow) => {
-            return Some(crate::render::overlay::OverviewDropTarget::NewWorkspaceRow {
+        Some(crate::render::overlay::AllWorkspacesHit::AddRow) => {
+            Some(crate::render::overlay::OverviewDropTarget::NewWorkspaceRow {
                 output_name: out_name,
-            });
+            })
         }
-        Some(crate::render::overlay::OverviewVerticalStripHit::CloseRow(_)) | None => {}
+        Some(
+            crate::render::overlay::AllWorkspacesHit::CloseOverview
+            | crate::render::overlay::AllWorkspacesHit::CloseWorkspace(_)
+            | crate::render::overlay::AllWorkspacesHit::CloseRow(_),
+        )
+        | None => None,
     }
-
-    if out_name != source_output
-        && ry > strip.bar_y + strip.pill_h + 26.0
-        && rx > vstrip.x + vstrip.pill_w + 18.0
-    {
-        let target_ws = state.workspace_for_output(&out_name);
-        if target_ws != source_workspace
-            && target_ws < state.workspaces.len()
-            && !state
-                .workspaces
-                .get(target_ws)
-                .is_some_and(|s| s.is_fullscreen_space)
-        {
-            return Some(
-                crate::render::overlay::OverviewDropTarget::MonitorWorkspace {
-                    output_name: out_name,
-                    workspace: target_ws,
-                },
-            );
-        }
-    }
-    None
 }
 
 fn update_overview_drag_motion(
@@ -2426,22 +2270,17 @@ fn update_overview_drag_motion(
     pos: smithay::utils::Point<f64, smithay::utils::Logical>,
     time: u32,
 ) -> bool {
-    let (was_dragging, start_ptr, source_ws, source_out) = {
+    let (was_dragging, start_ptr, source_ws) = {
         let Some(drag) = state.overlays.overview_drag.as_mut() else {
             return false;
         };
         drag.current_pointer = (pos.x, pos.y);
-        (
-            drag.dragging,
-            drag.start_pointer,
-            drag.source_workspace,
-            drag.source_output.clone(),
-        )
+        (drag.dragging, drag.start_pointer, drag.source_workspace)
     };
     if !was_dragging {
         let dist = (pos.x - start_ptr.0).hypot(pos.y - start_ptr.1);
         if dist >= crate::render::overlay::OVERVIEW_DRAG_THRESHOLD_PX {
-            let next_target = compute_overview_drop_target(state, pos, source_ws, &source_out);
+            let next_target = compute_overview_drop_target(state, pos, source_ws);
             if let Some(drag) = state.overlays.overview_drag.as_mut() {
                 drag.dragging = true;
                 drag.hovered_target = next_target;
@@ -2462,7 +2301,7 @@ fn update_overview_drag_motion(
             state.overlays.bump();
         }
     } else {
-        let next_target = compute_overview_drop_target(state, pos, source_ws, &source_out);
+        let next_target = compute_overview_drop_target(state, pos, source_ws);
         let changed = if let Some(drag) = state.overlays.overview_drag.as_mut() {
             if drag.hovered_target != next_target {
                 drag.hovered_target = next_target;
@@ -2491,29 +2330,12 @@ fn finish_overview_drag(
     if drag.dragging {
         state.cursor_status = CursorImageStatus::default_named();
         if state.overlays.overview_active && state.windows.iter().any(|w| w.id == drag.window_id) {
-            let target = compute_overview_drop_target(
-                state,
-                pos,
-                drag.source_workspace,
-                &drag.source_output,
-            );
+            let target = compute_overview_drop_target(state, pos, drag.source_workspace);
             match target {
-                Some(
-                    crate::render::overlay::OverviewDropTarget::Workspace { workspace, .. }
-                    | crate::render::overlay::OverviewDropTarget::MonitorWorkspace { workspace, .. },
-                ) => {
+                Some(crate::render::overlay::OverviewDropTarget::Workspace { workspace, .. }) => {
                     state.apply_ipc_command(CompositorCommand::MoveWindowToWorkspace {
                         window_id: drag.window_id,
                         workspace,
-                    });
-                }
-                Some(crate::render::overlay::OverviewDropTarget::NewWorkspace { .. }) => {
-                    let active_row = state.workspaces.active_row();
-                    let (new_ws, remap) = state.workspaces.create_desktop_space_in_row(active_row);
-                    state.apply_workspace_remap(&remap);
-                    state.apply_ipc_command(CompositorCommand::MoveWindowToWorkspace {
-                        window_id: drag.window_id,
-                        workspace: new_ws,
                     });
                 }
                 Some(crate::render::overlay::OverviewDropTarget::NewWorkspaceInRow { row, .. }) => {
@@ -2540,13 +2362,9 @@ fn finish_overview_drag(
         state.snapshot_dirty = true;
         state.needs_redraw = true;
     } else if state.overlays.overview_active {
-        let was_all_ws =
-            state.overlays.effective_overview_mode() == ringo_ipc::OverviewMode::AllWorkspaces;
         state.set_overview_mode(ringo_ipc::OverviewMode::Closed);
         state.focus_window(drag.window_id);
-        if was_all_ws {
-            state.animations.clear_workspace_transition();
-        }
+        state.animations.clear_workspace_transition();
     }
 }
 
@@ -2554,9 +2372,7 @@ fn update_overview_hover(
     state: &mut RingoState,
     pos: smithay::utils::Point<f64, smithay::utils::Logical>,
 ) {
-    use crate::render::overlay::{
-        AllWorkspacesHit, OverviewHoverTarget, OverviewStripHit, OverviewVerticalStripHit,
-    };
+    use crate::render::overlay::{AllWorkspacesHit, OverviewHoverTarget};
     let Some(out) = state.active_output() else {
         if state.overlays.set_overview_hover(None) {
             state.cursor_status = CursorImageStatus::default_named();
@@ -2570,65 +2386,20 @@ fn update_overview_hover(
     let w = geo.size.w as f32;
     let h = geo.size.h as f32;
 
-    let next_hover = if state.overlays.effective_overview_mode()
-        == ringo_ipc::OverviewMode::AllWorkspaces
-    {
-        let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
-        let ws_snaps = state.workspaces.snapshots(&win_ws);
-        let grid = crate::render::overlay::compute_all_workspaces_grid(w, h, &ws_snaps);
-        let (closable_ws, closable_rows) = closable_all_workspaces_targets(state);
-        match grid.hit_test_click(rx, ry, &closable_ws, &closable_rows) {
-            Some(AllWorkspacesHit::CloseOverview) => Some(OverviewHoverTarget::AllCloseOverview),
-            Some(AllWorkspacesHit::CloseWorkspace(idx)) => {
-                Some(OverviewHoverTarget::AllCloseWorkspace(idx))
-            }
-            Some(AllWorkspacesHit::CloseRow(r)) => Some(OverviewHoverTarget::AllCloseRow(r)),
-            Some(AllWorkspacesHit::Cell(idx)) => Some(OverviewHoverTarget::AllCell(idx)),
-            Some(AllWorkspacesHit::AddInRow(r)) => Some(OverviewHoverTarget::AllAddInRow(r)),
-            Some(AllWorkspacesHit::AddRow) => Some(OverviewHoverTarget::AllAddRow),
-            None => None,
+    let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+    let ws_snaps = state.workspaces.snapshots(&win_ws);
+    let grid = crate::render::overlay::compute_all_workspaces_grid(w, h, &ws_snaps);
+    let (closable_ws, closable_rows) = closable_all_workspaces_targets(state);
+    let next_hover = match grid.hit_test_click(rx, ry, &closable_ws, &closable_rows) {
+        Some(AllWorkspacesHit::CloseOverview) => Some(OverviewHoverTarget::AllCloseOverview),
+        Some(AllWorkspacesHit::CloseWorkspace(idx)) => {
+            Some(OverviewHoverTarget::AllCloseWorkspace(idx))
         }
-    } else {
-        let active_row = state.workspaces.active_row();
-        let row_len = state.workspaces.row_len(active_row);
-        let strip = crate::render::overlay::compute_overview_spaces_strip(w, row_len);
-        let col_can_close: Vec<bool> = (0..row_len)
-            .map(|c| {
-                state
-                    .workspaces
-                    .flat_index(active_row, c)
-                    .is_some_and(|flat_i| state.workspaces.can_remove_workspace(flat_i))
-            })
-            .collect();
-        if let Some(hit) = strip.hit_test_click_with_close(rx, ry, &col_can_close) {
-            match hit {
-                OverviewStripHit::CloseSpace(c) => Some(OverviewHoverTarget::StripCloseSpace(c)),
-                OverviewStripHit::Space(c) => Some(OverviewHoverTarget::StripSpace(c)),
-                OverviewStripHit::AddSpace => Some(OverviewHoverTarget::StripAddSpace),
-            }
-        } else {
-            let row_count = state.workspaces.row_count();
-            let vstrip = crate::render::overlay::compute_overview_vertical_strip(h, row_count);
-            let row_can_close: Vec<bool> = (0..row_count)
-                .map(|r| {
-                    row_count > 1
-                        && !state.windows.iter().any(|win| {
-                            state
-                                .workspaces
-                                .coords_of(win.workspace())
-                                .is_some_and(|(wr, _)| wr == r)
-                        })
-                })
-                .collect();
-            match vstrip.hit_test_click(rx, ry, &row_can_close) {
-                Some(OverviewVerticalStripHit::CloseRow(r)) => {
-                    Some(OverviewHoverTarget::VStripCloseRow(r))
-                }
-                Some(OverviewVerticalStripHit::Row(r)) => Some(OverviewHoverTarget::VStripRow(r)),
-                Some(OverviewVerticalStripHit::AddRow) => Some(OverviewHoverTarget::VStripAddRow),
-                None => None,
-            }
-        }
+        Some(AllWorkspacesHit::CloseRow(r)) => Some(OverviewHoverTarget::AllCloseRow(r)),
+        Some(AllWorkspacesHit::Cell(idx)) => Some(OverviewHoverTarget::AllCell(idx)),
+        Some(AllWorkspacesHit::AddInRow(r)) => Some(OverviewHoverTarget::AllAddInRow(r)),
+        Some(AllWorkspacesHit::AddRow) => Some(OverviewHoverTarget::AllAddRow),
+        None => None,
     };
 
     let want_icon = if next_hover.is_some() {
@@ -2916,7 +2687,9 @@ fn update_pointer_focus_with_relative(
             return;
         }
         if !pointer_over_chrome_layer(state, pos) {
-            update_overview_hover(state, pos);
+            if !state.animations.is_overview_animating() {
+                update_overview_hover(state, pos);
+            }
             if let Some(ptr) = state.seat.get_pointer() {
                 if ptr.current_focus().is_some() {
                     ptr.motion(
@@ -2933,7 +2706,7 @@ fn update_pointer_focus_with_relative(
             }
             return;
         }
-        if state.overlays.set_overview_hover(None) {
+        if !state.animations.is_overview_animating() && state.overlays.set_overview_hover(None) {
             state.needs_redraw = true;
         }
     } else if state.overlays.overview_drag.is_some() {
@@ -3129,7 +2902,6 @@ pub(crate) fn process_pointer_button(
     time: u32,
 ) {
     state.super_pressed_alone = false;
-    state.last_super_tap = None;
 
     if btn_state == ButtonState::Released {
         if button == 0x110 && state.overlays.overview_drag.is_some() {
@@ -3642,7 +3414,6 @@ pub(crate) fn process_pointer_axis_values(
         .unwrap_or(false);
     if logo_held && !input_shortcuts_inhibited(state) {
         state.super_pressed_alone = false;
-        state.last_super_tap = None;
         let now = Instant::now();
         let (is_v120, is_stop, delta) =
             extract_axis_scroll_input(source, h_opt, v_opt, h120_opt, v120_opt, true);
@@ -3667,61 +3438,6 @@ pub(crate) fn process_pointer_axis_values(
         && state.interactive_grab.is_none()
     {
         let now = Instant::now();
-        if state.overlays.effective_overview_mode() == ringo_ipc::OverviewMode::Standard
-            && state.overlays.overview_active
-        {
-            if let Some(out) = state.active_output() {
-                if let Some(geo) = state.space.output_geometry(&out) {
-                    let rx = (state.pointer_location.x - geo.loc.x as f64) as f32;
-                    let ry = (state.pointer_location.y - geo.loc.y as f64) as f32;
-                    let vstrip = crate::render::overlay::compute_overview_vertical_strip(
-                        geo.size.h as f32,
-                        state.workspaces.row_count(),
-                    );
-                    if vstrip.contains_scroll_area(rx, ry) {
-                        let (is_v120, is_stop, delta) =
-                            extract_axis_scroll_input(source, v_opt, None, v120_opt, None, false);
-                        if is_stop || delta != 0.0 {
-                            if let Some(step) = accumulate_workspace_scroll_step(
-                                &mut state.left_edge_ws_accum_v120,
-                                &mut state.left_edge_ws_accum_px,
-                                &mut state.left_edge_ws_last,
-                                now,
-                                is_v120,
-                                is_stop,
-                                delta,
-                            ) {
-                                state.apply_ipc_command(CompositorCommand::StepWorkspaceRow(step));
-                            }
-                        }
-                        return;
-                    }
-                    let strip = crate::render::overlay::compute_overview_spaces_strip(
-                        geo.size.w as f32,
-                        state.workspaces.active_row_len(),
-                    );
-                    if strip.contains_scroll_area(rx, ry) {
-                        let (is_v120, is_stop, delta) =
-                            extract_axis_scroll_input(source, h_opt, v_opt, h120_opt, v120_opt, true);
-                        if is_stop || delta != 0.0 {
-                            if let Some(step) = accumulate_workspace_scroll_step(
-                                &mut state.wheel_ws_accum_v120,
-                                &mut state.wheel_ws_accum_px,
-                                &mut state.wheel_ws_last,
-                                now,
-                                is_v120,
-                                is_stop,
-                                delta,
-                            ) {
-                                state.apply_ipc_command(CompositorCommand::StepWorkspace(step));
-                            }
-                        }
-                        return;
-                    }
-                }
-            }
-        }
-
         let output_rects = state.ordered_output_rects();
         // When the GTK4 left workspace scroll bar ("ringo-glass-left-bar") is actively mapped
         // on the pointer's non-fullscreen output, it handles axis events itself via IPC;
@@ -4131,5 +3847,130 @@ mod tests {
         assert!(is_pointer_at_left_edge(&dual, (31.5, 500.0)));
         assert!(is_pointer_at_left_edge(&dual, (1951.5, 500.0)));
         assert!(!is_pointer_at_left_edge(&dual, (1952.5, 500.0)));
+    }
+
+    #[test]
+    fn power_button_keysym_matches_power_button_while_super_escape_keeps_system_menu() {
+        let none_mod = ModifiersState::default();
+        assert_eq!(
+            match_keybinding(none_mod, Keysym::new(keysyms::KEY_XF86PowerOff)),
+            KeyAction::PowerButton
+        );
+        assert_eq!(
+            match_keybinding(none_mod, Keysym::new(keysyms::KEY_XF86PowerDown)),
+            KeyAction::PowerButton
+        );
+
+        let mut super_mod = ModifiersState::default();
+        super_mod.logo = true;
+        assert_eq!(
+            match_keybinding(super_mod, Keysym::new(keysyms::KEY_Escape)),
+            KeyAction::ShowSystemMenu
+        );
+        assert_eq!(
+            match_keybinding(super_mod, Keysym::new(keysyms::KEY_XF86PowerOff)),
+            KeyAction::PowerButton
+        );
+    }
+
+    #[test]
+    fn power_button_dispatch_honors_action_lock_debounce_and_resume_grace() {
+        use crate::state::{PowerButtonDispatch, POWER_BUTTON_DEBOUNCE, POWER_BUTTON_RESUME_GRACE};
+        use ringo_ipc::PowerButtonAction;
+        use smithay::reexports::calloop::EventLoop;
+        use smithay::reexports::wayland_server::Display;
+
+        let display: Display<RingoState> = Display::new().expect("display init");
+        let event_loop: EventLoop<'static, RingoState> =
+            EventLoop::try_new().expect("event loop init");
+        let mut state = RingoState::new(
+            display.handle(),
+            event_loop.handle(),
+            event_loop.get_signal(),
+            "ringo-power-test".into(),
+            None,
+        );
+
+        let t0 = Instant::now();
+        assert_eq!(
+            state.decide_power_button(PowerButtonAction::Interactive, t0),
+            PowerButtonDispatch::ShowSystemMenu
+        );
+
+        // < 500ms debounce ignores duplicate ACPI / switch bounce events.
+        let t_bounce = t0 + POWER_BUTTON_DEBOUNCE - Duration::from_millis(1);
+        assert_eq!(
+            state.decide_power_button(PowerButtonAction::Suspend, t_bounce),
+            PowerButtonDispatch::Ignored
+        );
+
+        // >= 500ms while locked: Interactive is ignored safely, Suspend/Hibernate work.
+        state.overlays.locked = true;
+        let t1 = t0 + POWER_BUTTON_DEBOUNCE;
+        assert_eq!(
+            state.decide_power_button(PowerButtonAction::Interactive, t1),
+            PowerButtonDispatch::Ignored
+        );
+
+        let t2 = t1 + POWER_BUTTON_DEBOUNCE;
+        assert_eq!(
+            state.decide_power_button(PowerButtonAction::Suspend, t2),
+            PowerButtonDispatch::Suspend
+        );
+
+        let t3 = t2 + POWER_BUTTON_DEBOUNCE;
+        assert_eq!(
+            state.decide_power_button(PowerButtonAction::Hibernate, t3),
+            PowerButtonDispatch::Hibernate
+        );
+
+        // Unlocked Nothing / Suspend / Hibernate.
+        state.overlays.locked = false;
+        let t4 = t3 + POWER_BUTTON_DEBOUNCE;
+        assert_eq!(
+            state.decide_power_button(PowerButtonAction::Nothing, t4),
+            PowerButtonDispatch::Ignored
+        );
+        let t5 = t4 + POWER_BUTTON_DEBOUNCE;
+        assert_eq!(
+            state.decide_power_button(PowerButtonAction::Suspend, t5),
+            PowerButtonDispatch::Suspend
+        );
+        let t6 = t5 + POWER_BUTTON_DEBOUNCE;
+        assert_eq!(
+            state.decide_power_button(PowerButtonAction::Hibernate, t6),
+            PowerButtonDispatch::Hibernate
+        );
+
+        // Wake-from-sleep grace window (< 1500ms) suppresses power-button wakeup bounce.
+        let t_sleep = t6 + Duration::from_secs(5);
+        state.last_sleep_or_resume_at = Some(t_sleep);
+        assert_eq!(
+            state.decide_power_button(
+                PowerButtonAction::Interactive,
+                t_sleep + POWER_BUTTON_RESUME_GRACE - Duration::from_millis(1)
+            ),
+            PowerButtonDispatch::Ignored
+        );
+        assert_eq!(
+            state.decide_power_button(
+                PowerButtonAction::Interactive,
+                t_sleep + POWER_BUTTON_RESUME_GRACE
+            ),
+            PowerButtonDispatch::ShowSystemMenu
+        );
+    }
+
+    #[test]
+    fn clamp_pointer_to_rects_avoids_dead_zones_in_four_monitor_l_layout() {
+        let quad = [
+            RectI32::new(0, 0, 1920, 1080),
+            RectI32::new(1920, 0, 1920, 1080),
+            RectI32::new(0, 1080, 1920, 1080),
+            RectI32::new(3840, 0, 1080, 1920),
+        ];
+        assert_eq!(clamp_pointer_to_rects(&quad, (500.0, 1500.0)), Some((500.0, 1500.0)));
+        assert_eq!(clamp_pointer_to_rects(&quad, (2500.0, 1200.0)), Some((2500.0, 1079.0)));
+        assert_eq!(clamp_pointer_to_rects(&quad, (3700.0, 1500.0)), Some((3840.0, 1500.0)));
     }
 }

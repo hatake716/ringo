@@ -16,14 +16,18 @@ use crate::desktop::dialogs::{GetInfoDialog, RenameDialog, ViewOptionsPanel, Wid
 use crate::desktop::menu::{ContextMenuOverlay, MenuEntry};
 use crate::desktop::state::{
     build_display_nodes, compress_paths, create_new_folder, create_unique_file, duplicate_item,
-    extract_archive, format_gnome_copied_files, format_uri_list, is_archive_path, layout_nodes,
-    parse_clipboard_file_uris, paste_paths, resolve_desktop_dir, save_widget_layout,
-    scan_desktop_items, send_desktop_notification, sort_items, trash_paths, DesktopDisplayNode,
-    DesktopGridMetrics, DesktopItem, DesktopViewSettings, LabelPosition, PlacedNode, SortMode,
-    SpecialItemKind, StackGroupBy,
+    extract_archive, find_free_widget_slot, format_gnome_copied_files, format_uri_list,
+    is_archive_path, layout_nodes, parse_clipboard_file_uris, paste_paths, resolve_desktop_dir,
+    save_widget_auto_align, save_widget_layout, scan_desktop_items, send_desktop_notification,
+    sort_items, trash_paths, DesktopDisplayNode, DesktopGridMetrics, DesktopItem,
+    DesktopViewSettings, LabelPosition, PlacedNode, SortMode, SpecialItemKind, StackGroupBy,
 };
 use crate::glass::GlassBackdropCache;
-use crate::widgets::{load_widget_layout, load_world_zones, WidgetItem};
+use crate::widgets::{
+    auto_arrange_monitor_widgets, load_widget_auto_align, load_widget_layout, load_world_zones,
+    move_widget_freely, resize_widget_in_layout, snap_all_monitor_widgets_to_grid, snap_widget_drop,
+    WidgetItem,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClipboardPasteKind {
@@ -79,6 +83,7 @@ struct DesktopManagerInner {
     rename_dialog: RenameDialog,
     get_info_dialog: GetInfoDialog,
     on_widgets_updated: Rc<dyn Fn(Vec<WidgetItem>, Vec<String>)>,
+    widget_auto_align: Rc<Cell<bool>>,
     reload_queued: Cell<bool>,
     accent_rgb: Cell<[f64; 3]>,
     _dir_monitor: RefCell<Option<gio::FileMonitor>>,
@@ -99,8 +104,27 @@ impl DesktopManager {
         };
         let settings = Rc::new(RefCell::new(DesktopViewSettings::load()));
         let menu_overlay = ContextMenuOverlay::new(app, glass_cache.clone());
-        let widget_editor =
-            WidgetEditorOverlay::new(app, glass_cache.clone(), on_widgets_updated.clone());
+        let widget_auto_align = Rc::new(Cell::new(load_widget_auto_align()));
+        let align_now_slot: Rc<RefCell<Option<Rc<dyn Fn(usize)>>>> = Rc::new(RefCell::new(None));
+        let align_now_cb = align_now_slot.clone();
+        let toggle_auto_slot: Rc<RefCell<Option<Rc<dyn Fn(bool)>>>> = Rc::new(RefCell::new(None));
+        let toggle_auto_cb = toggle_auto_slot.clone();
+        let widget_editor = WidgetEditorOverlay::new(
+            app,
+            glass_cache.clone(),
+            on_widgets_updated.clone(),
+            widget_auto_align.clone(),
+            Rc::new(move |mon_idx| {
+                if let Some(cb) = align_now_cb.borrow().as_ref() {
+                    cb(mon_idx);
+                }
+            }),
+            Rc::new(move |enabled| {
+                if let Some(cb) = toggle_auto_cb.borrow().as_ref() {
+                    cb(enabled);
+                }
+            }),
+        );
         let rename_dialog = RenameDialog::new(app);
         let get_info_dialog = GetInfoDialog::new(app);
 
@@ -131,6 +155,7 @@ impl DesktopManager {
             rename_dialog,
             get_info_dialog,
             on_widgets_updated,
+            widget_auto_align,
             reload_queued: Cell::new(false),
             accent_rgb: Cell::new([0.12, 0.52, 0.98]),
             _dir_monitor: RefCell::new(None),
@@ -141,6 +166,18 @@ impl DesktopManager {
             let m = mgr.clone();
             *refresh_slot.borrow_mut() = Some(Rc::new(move || {
                 m.reload_and_render();
+            }));
+        }
+        {
+            let m = mgr.clone();
+            *align_now_slot.borrow_mut() = Some(Rc::new(move |mon_idx| {
+                m.align_widgets_on_monitor_index(mon_idx);
+            }));
+        }
+        {
+            let m = mgr.clone();
+            *toggle_auto_slot.borrow_mut() = Some(Rc::new(move |enabled| {
+                m.set_widget_auto_align(enabled);
             }));
         }
         mgr.start_file_monitor();
@@ -315,6 +352,127 @@ impl DesktopManager {
                 pump();
             }
         }
+    }
+
+    pub fn accent_rgb(&self) -> [f64; 3] {
+        self.inner.accent_rgb.get()
+    }
+
+    pub fn widget_auto_align(&self) -> bool {
+        self.inner.widget_auto_align.get()
+    }
+
+    pub fn sync_widget_auto_align(&self, enabled: bool) {
+        if self.inner.widget_auto_align.get() != enabled {
+            self.inner.widget_auto_align.set(enabled);
+            self.inner.widget_editor.refresh_if_visible();
+        }
+    }
+
+    pub fn set_widget_auto_align(&self, enabled: bool) {
+        self.inner.widget_auto_align.set(enabled);
+        let _ = save_widget_auto_align(enabled);
+        if enabled {
+            let mut layout = load_widget_layout();
+            let zones = load_world_zones();
+            let hosts: Vec<(usize, f64, f64, bool)> = self
+                .inner
+                .hosts
+                .borrow()
+                .values()
+                .map(|h| (h.monitor_index, h.mon_w.get(), h.mon_h.get(), h.dock_fixed.get()))
+                .collect();
+            let mut changed = false;
+            for (mon_idx, mw, mh, dock_fixed) in hosts {
+                if snap_all_monitor_widgets_to_grid(&mut layout, mon_idx, mw, mh, dock_fixed, None)
+                {
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = save_widget_layout(&layout);
+                (self.inner.on_widgets_updated)(layout, zones);
+            }
+        }
+        self.inner.widget_editor.refresh_if_visible();
+    }
+
+    pub fn align_widgets_on_monitor(&self, monitor_name: &str) {
+        let host = self.inner.hosts.borrow().get(monitor_name).cloned();
+        if let Some(h) = host {
+            self.align_widgets_for_host(&h);
+        }
+    }
+
+    pub fn align_widgets_on_monitor_index(&self, monitor_index: usize) {
+        let host = {
+            let hosts = self.inner.hosts.borrow();
+            hosts
+                .values()
+                .find(|h| h.monitor_index == monitor_index)
+                .cloned()
+        };
+        if let Some(h) = host {
+            self.align_widgets_for_host(&h);
+        } else {
+            let mut layout = load_widget_layout();
+            let zones = load_world_zones();
+            if auto_arrange_monitor_widgets(&mut layout, monitor_index, 1920.0, 1080.0, true) {
+                let _ = save_widget_layout(&layout);
+                (self.inner.on_widgets_updated)(layout, zones);
+                self.inner.widget_editor.refresh_if_visible();
+            }
+        }
+    }
+
+    fn align_widgets_for_host(&self, host: &Rc<MonitorHost>) {
+        let mut layout = load_widget_layout();
+        let zones = load_world_zones();
+        if auto_arrange_monitor_widgets(
+            &mut layout,
+            host.monitor_index,
+            host.mon_w.get(),
+            host.mon_h.get(),
+            host.dock_fixed.get(),
+        ) {
+            let _ = save_widget_layout(&layout);
+            (self.inner.on_widgets_updated)(layout, zones);
+            self.inner.widget_editor.refresh_if_visible();
+        }
+    }
+
+    pub fn handle_widget_drag_finished(
+        &self,
+        monitor_name: &str,
+        widget_id: &str,
+        target_px: f64,
+        target_py: f64,
+        force_snap: bool,
+    ) {
+        let Some(host) = self.inner.hosts.borrow().get(monitor_name).cloned() else {
+            return;
+        };
+        let mon_idx = host.monitor_index;
+        let mw = host.mon_w.get();
+        let mh = host.mon_h.get();
+        let dock_fixed = host.dock_fixed.get();
+        let mut layout = load_widget_layout();
+        let zones = load_world_zones();
+        let use_snap = force_snap || self.widget_auto_align();
+        let changed = if use_snap {
+            snap_widget_drop(&mut layout, mon_idx, widget_id, target_px, target_py, mw, mh, dock_fixed)
+        } else {
+            move_widget_freely(&mut layout, mon_idx, widget_id, target_px, target_py, mw, mh, dock_fixed)
+        };
+        if !changed {
+            return;
+        }
+        let _ = save_widget_layout(&layout);
+        let me = self.clone();
+        glib::idle_add_local_once(move || {
+            (me.inner.on_widgets_updated)(layout, zones);
+            me.inner.widget_editor.refresh_if_visible();
+        });
     }
 
     pub fn set_accent_hex(&self, hex: &str) {
@@ -545,27 +703,34 @@ impl DesktopManager {
         let is_small = current_size != "medium";
 
         let set_size = |new_size: &'static str| {
+            let me = self.clone();
             let wid = widget_id.clone();
-            let on_upd = self.inner.on_widgets_updated.clone();
+            let mw = host.mon_w.get();
+            let mh = host.mon_h.get();
+            let dock_fixed = host.dock_fixed.get();
             move || {
                 let mut layout = load_widget_layout();
                 let zones = load_world_zones();
-                for item in &mut layout {
-                    if item.id == wid {
-                        item.size = new_size.to_string();
-                    }
+                let auto_align = me.widget_auto_align();
+                if resize_widget_in_layout(&mut layout, &wid, new_size, auto_align, mw, mh, dock_fixed)
+                {
+                    let _ = save_widget_layout(&layout);
+                    (me.inner.on_widgets_updated)(layout, zones);
+                    me.inner.widget_editor.refresh_if_visible();
                 }
-                let _ = save_widget_layout(&layout);
-                on_upd(layout, zones);
             }
         };
 
         let me_edit = self.clone();
         let h_edit = host.clone();
+        let me_align = self.clone();
+        let mon_align = monitor_name.to_string();
+        let auto_align_checked = self.widget_auto_align();
+        let me_tog = self.clone();
+        let me_rm = self.clone();
         let wid_rm = widget_id.clone();
-        let on_upd_rm = self.inner.on_widgets_updated.clone();
 
-        let entries = vec![
+        let mut entries = vec![
             MenuEntry::action_with_opts("小", None, is_small, true, false, set_size("small")),
             MenuEntry::action_with_opts("中", None, !is_small, true, false, set_size("medium")),
             MenuEntry::Separator,
@@ -578,15 +743,88 @@ impl DesktopManager {
                     h_edit.dock_fixed.get(),
                 );
             }),
-            MenuEntry::Separator,
-            MenuEntry::action_with_opts("ウィジェットを削除", None, false, true, true, move || {
+            MenuEntry::action("ウィジェットを自動整列", move || {
+                me_align.align_widgets_on_monitor(&mon_align);
+            }),
+            MenuEntry::action_with_opts(
+                "グリッドに自動整列",
+                None,
+                auto_align_checked,
+                true,
+                false,
+                move || {
+                    me_tog.set_widget_auto_align(!auto_align_checked);
+                },
+            ),
+        ];
+
+        let mut other_monitors: Vec<(usize, f64, f64, bool)> = self
+            .inner
+            .hosts
+            .borrow()
+            .values()
+            .filter(|h| h.monitor_index != host.monitor_index)
+            .map(|h| (h.monitor_index, h.mon_w.get(), h.mon_h.get(), h.dock_fixed.get()))
+            .collect();
+        other_monitors.sort_by_key(|&(idx, _, _, _)| idx);
+        if !other_monitors.is_empty() {
+            let move_entries: Vec<MenuEntry> = other_monitors
+                .into_iter()
+                .map(|(target_idx, target_w, target_h, target_dock)| {
+                    let me_mv = self.clone();
+                    let wid_mv = widget_id.clone();
+                    MenuEntry::action(format!("ディスプレイ {}", target_idx + 1), move || {
+                        let mut layout = load_widget_layout();
+                        let zones = load_world_zones();
+                        if let Some(pos) = layout.iter().position(|w| w.id == wid_mv) {
+                            let size = layout[pos].size.clone();
+                            let (nx, ny) = find_free_widget_slot(
+                                &layout,
+                                target_idx,
+                                &size,
+                                target_w,
+                                target_h,
+                                target_dock,
+                            );
+                            layout[pos].monitor = target_idx;
+                            layout[pos].x = nx;
+                            layout[pos].y = ny;
+                            if me_mv.widget_auto_align() {
+                                snap_all_monitor_widgets_to_grid(
+                                    &mut layout,
+                                    target_idx,
+                                    target_w,
+                                    target_h,
+                                    target_dock,
+                                    Some(&wid_mv),
+                                );
+                            }
+                            let _ = save_widget_layout(&layout);
+                            (me_mv.inner.on_widgets_updated)(layout, zones);
+                            me_mv.inner.widget_editor.refresh_if_visible();
+                        }
+                    })
+                })
+                .collect();
+            entries.push(MenuEntry::submenu("別のディスプレイへ移動", true, move_entries));
+        }
+
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::action_with_opts(
+            "ウィジェットを削除",
+            None,
+            false,
+            true,
+            true,
+            move || {
                 let mut layout = load_widget_layout();
                 let zones = load_world_zones();
                 layout.retain(|w| w.id != wid_rm);
                 let _ = save_widget_layout(&layout);
-                on_upd_rm(layout, zones);
-            }),
-        ];
+                (me_rm.inner.on_widgets_updated)(layout, zones);
+                me_rm.inner.widget_editor.refresh_if_visible();
+            },
+        ));
 
         let me_reopen = self.clone();
         let h_reopen = host.clone();
@@ -704,6 +942,47 @@ impl DesktopManager {
                     h.dock_fixed.get(),
                 );
             }));
+        }
+
+        // 4b. ウィジェットを自動整列 (Auto-Arrange Widgets)
+        {
+            let me = self.clone();
+            let mon_name = self
+                .inner
+                .hosts
+                .borrow()
+                .iter()
+                .find(|(_, h)| Rc::ptr_eq(h, host))
+                .map(|(k, _)| k.clone());
+            let has_widgets = !host.widget_meta.borrow().is_empty();
+            entries.push(MenuEntry::action_with_opts(
+                "ウィジェットを自動整列",
+                None,
+                false,
+                has_widgets && mon_name.is_some(),
+                false,
+                move || {
+                    if let Some(ref mname) = mon_name {
+                        me.align_widgets_on_monitor(mname);
+                    }
+                },
+            ));
+        }
+
+        // 4c. ウィジェットをグリッドに自動整列 (Auto-Align Widgets to Grid)
+        {
+            let me = self.clone();
+            let checked = self.widget_auto_align();
+            entries.push(MenuEntry::action_with_opts(
+                "ウィジェットをグリッドに自動整列",
+                None,
+                checked,
+                true,
+                false,
+                move || {
+                    me.set_widget_auto_align(!checked);
+                },
+            ));
         }
 
         entries.push(MenuEntry::Separator);

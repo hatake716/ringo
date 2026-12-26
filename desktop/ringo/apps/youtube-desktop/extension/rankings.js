@@ -1,10 +1,24 @@
 (function(){
   const REGION_LABELS = {JP:'日本',US:'米国',GB:'英国',KR:'韓国',TW:'台湾',DE:'ドイツ',FR:'フランス',IN:'インド',BR:'ブラジル',AU:'豪州',CA:'カナダ'};
   const CAT_LABELS = {music:'音楽',gaming:'ゲーム',movies:'映画',all:'公式人気（API）'};
+  const CAT_TAB_LABELS = {music:'音楽',gaming:'ゲーム',movies:'映画',all:'公式人気'};
   const MODE_LABELS = {'regional-growth':'地域別再生数の日次増加率順','velocity':'観測期間の再生増加数順','warming':'初回計測中','official':'YouTube の公開急上昇順'};
 
   let dialog=null, gen=0, settings={region:'JP',category:'music'}, invoker=null;
   let statusEl, listEl, retryBtn;
+
+  function makeTrendingIcon(){
+    const ns='http://www.w3.org/2000/svg';
+    const svg=document.createElementNS(ns,'svg');
+    svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('width','20');svg.setAttribute('height','20');
+    svg.setAttribute('fill','none');svg.setAttribute('stroke','currentColor');
+    svg.setAttribute('stroke-width','1.9');svg.setAttribute('stroke-linecap','round');svg.setAttribute('stroke-linejoin','round');
+    svg.setAttribute('aria-hidden','true');svg.setAttribute('class','yd-rank-title-icon');
+    for(const d of ['M3 17l6-6 4 4 8-8','M15 7h6v6']){
+      const p=document.createElementNS(ns,'path');p.setAttribute('d',d);svg.appendChild(p);
+    }
+    return svg;
+  }
 
   function fmt(n){return n==null||typeof n!=='number'||!Number.isFinite(n)?'—':n.toLocaleString('ja-JP');}
   function pct(v){if(v==null||typeof v!=='number'||!Number.isFinite(v))return '—';const s=v>=0?'+':'';return s+v.toFixed(2)+'%';}
@@ -18,25 +32,44 @@
     invoker=document.activeElement;
     dialog=document.createElement('dialog');
     dialog.id='yd-ranking-dialog';
+    const header=document.createElement('div');header.className='yd-rank-header';
+    const titleGroup=document.createElement('div');titleGroup.className='yd-rank-title-group';
     const h=document.createElement('h2');h.textContent='地域別の急上昇';
-    const closeBtn=document.createElement('button');closeBtn.className='yd-button';closeBtn.textContent='閉じる';closeBtn.onclick=()=>dialog.close();
-    const settingsBtn=document.createElement('button');settingsBtn.className='yd-button';settingsBtn.textContent='設定';settingsBtn.onclick=()=>{chrome.runtime.sendMessage({type:'yd:open-settings'}).catch(()=>{});};
+    titleGroup.append(makeTrendingIcon(),h);
+    const settingsBtn=document.createElement('button');settingsBtn.type='button';settingsBtn.className='yd-button';settingsBtn.textContent='設定';settingsBtn.onclick=()=>{chrome.runtime.sendMessage({type:'yd:open-settings'}).catch(()=>{});};
+    const closeBtn=document.createElement('button');closeBtn.type='button';closeBtn.className='yd-rank-close';closeBtn.setAttribute('aria-label','閉じる');closeBtn.textContent='×';closeBtn.onclick=()=>dialog.close();
+    const topbar=document.createElement('div');topbar.className='yd-rank-topbar';topbar.append(settingsBtn,closeBtn);
+    header.append(titleGroup,topbar);
+
+    const catSeg=document.createElement('div');catSeg.className='yd-cat-segmented';catSeg.setAttribute('role','group');catSeg.setAttribute('aria-label','カテゴリ選択');
+    const catTabs=[];
+    for(const c in CAT_LABELS){
+      const tab=document.createElement('button');
+      tab.type='button';tab.className='yd-cat-tab';tab.dataset.cat=c;
+      tab.textContent=CAT_TAB_LABELS[c]||CAT_LABELS[c];
+      tab.setAttribute('aria-pressed',String(settings.category===c));
+      tab.onclick=()=>{
+        if(settings.category===c)return;
+        settings.category=c;
+        for(const b of catTabs)b.setAttribute('aria-pressed',String(b.dataset.cat===c));
+        persist();gen++;load();
+      };
+      catTabs.push(tab);
+      catSeg.appendChild(tab);
+    }
+
     const regionSel=document.createElement('select');regionSel.className='yd-region-select';regionSel.setAttribute('aria-label','地域選択');
     for(const r in REGION_LABELS){const o=document.createElement('option');o.value=r;o.textContent=r+' '+REGION_LABELS[r];regionSel.appendChild(o);}
-    const catSel=document.createElement('select');catSel.className='yd-cat-select';catSel.setAttribute('aria-label','カテゴリ選択');
-    for(const c in CAT_LABELS){const o=document.createElement('option');o.value=c;o.textContent=CAT_LABELS[c];catSel.appendChild(o);}
     const controls=document.createElement('div');controls.className='yd-rank-controls';
-    controls.append(regionSel,catSel);
+    controls.append(catSeg,regionSel);
     statusEl=document.createElement('div');statusEl.className='yd-status';
     listEl=document.createElement('div');listEl.className='yd-rank-list';
-    retryBtn=document.createElement('button');retryBtn.className='yd-button';retryBtn.textContent='再試行';retryBtn.style.display='none';
-    const topbar=document.createElement('div');topbar.className='yd-rank-topbar';topbar.append(closeBtn,settingsBtn);
-    dialog.append(topbar,h,controls,statusEl,retryBtn,listEl);
+    retryBtn=document.createElement('button');retryBtn.type='button';retryBtn.className='yd-button';retryBtn.textContent='再試行';retryBtn.style.display='none';
+    dialog.append(header,controls,statusEl,retryBtn,listEl);
     document.body.appendChild(dialog);
 
-    regionSel.value=settings.region;catSel.value=settings.category;
+    regionSel.value=settings.region;
     regionSel.onchange=()=>{settings.region=regionSel.value;persist();gen++;load();};
-    catSel.onchange=()=>{settings.category=catSel.value;persist();gen++;load();};
 
     dialog.addEventListener('close',()=>{gen++;if(invoker)invoker.focus();dialog.remove();dialog=null;statusEl=null;listEl=null;retryBtn=null;});
     dialog.addEventListener('cancel',e=>{});
@@ -73,7 +106,7 @@
 
     items.forEach((it,i)=>{
       const card=document.createElement('div');card.className='yd-rank-card';
-      const num=document.createElement('span');num.className='yd-rank-number';num.textContent=i+1;
+      const num=document.createElement('span');num.className='yd-rank-number';num.dataset.rank=String(i+1);num.textContent=i+1;
       if(typeof it.rank==='number'&&Number.isFinite(it.rank)&&it.rank!==i+1){const orig=document.createElement('small');orig.className='yd-rank-orig';orig.textContent='(元:'+it.rank+')';num.append(orig);}
 
       if(!safeWatch(it.videoId))return;
@@ -84,16 +117,18 @@
       meta.appendChild(titleEl);
       const ch=document.createElement('span');ch.className='yd-rank-channel';ch.textContent=it.channel||'';meta.appendChild(ch);
 
+      const metrics=document.createElement('div');metrics.className='yd-rank-metrics';
       if(resp.mode==='regional-growth'){
         let viewVal=null;
         if(typeof it.periodViews==='number'&&Number.isFinite(it.periodViews)){viewVal=it.periodViews;}
         else if(typeof it.viewCount==='number'&&Number.isFinite(it.viewCount)){viewVal=it.viewCount;}
-        if(viewVal!==null){const pv=document.createElement('div');pv.className='yd-rank-views';pv.textContent='地域内再生数 '+fmt(viewVal);meta.appendChild(pv);}
-        if(typeof it.growthPercent==='number'&&Number.isFinite(it.growthPercent)){const gp=document.createElement('div');gp.className='yd-rank-growth';gp.textContent='日次増加率 '+pct(it.growthPercent);meta.appendChild(gp);}
+        if(viewVal!==null){const pv=document.createElement('div');pv.className='yd-rank-views';pv.textContent='地域内再生数 '+fmt(viewVal);metrics.appendChild(pv);}
+        if(typeof it.growthPercent==='number'&&Number.isFinite(it.growthPercent)){const gp=document.createElement('div');gp.className='yd-rank-growth';gp.textContent='日次増加率 '+pct(it.growthPercent);metrics.appendChild(gp);}
       }else if(resp.mode==='velocity'){
-        if(typeof it.viewCount==='number'&&Number.isFinite(it.viewCount)){const vc=document.createElement('div');vc.className='yd-rank-views';vc.textContent='再生数 '+fmt(it.viewCount);meta.appendChild(vc);}
-        if(typeof it.growthPerHour==='number'&&Number.isFinite(it.growthPerHour)){const g=document.createElement('div');g.className='yd-rank-growth';g.textContent='増加 '+fmt(it.growthPerHour)+'再生/時（全世界）';meta.appendChild(g);}
+        if(typeof it.viewCount==='number'&&Number.isFinite(it.viewCount)){const vc=document.createElement('div');vc.className='yd-rank-views';vc.textContent='再生数 '+fmt(it.viewCount);metrics.appendChild(vc);}
+        if(typeof it.growthPerHour==='number'&&Number.isFinite(it.growthPerHour)){const g=document.createElement('div');g.className='yd-rank-growth';g.textContent='増加 '+fmt(it.growthPerHour)+'再生/時（全世界）';metrics.appendChild(g);}
       }
+      if(metrics.childElementCount>0)meta.appendChild(metrics);
 
       card.append(num,thumbImg,meta);listEl.appendChild(card);
     });

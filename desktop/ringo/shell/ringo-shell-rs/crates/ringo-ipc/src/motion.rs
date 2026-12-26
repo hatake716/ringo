@@ -41,9 +41,10 @@ pub const SPOTLIGHT_OPEN_OFFSET_Y: f32 = -8.0;
 pub const SPACES_SWITCH_MS: u64 = 420;
 pub const OVERVIEW_OPEN_MS: u64 = 260;
 pub const OVERVIEW_CLOSE_MS: u64 = 180;
-pub const ALL_WORKSPACES_OPEN_MS: u64 = 320;
-pub const ALL_WORKSPACES_CLOSE_MS: u64 = 240;
-pub const OVERVIEW_MODE_SWITCH_MS: u64 = 260;
+pub const ALL_WORKSPACES_OPEN_MS: u64 = 420;
+pub const ALL_WORKSPACES_CLOSE_MS: u64 = 360;
+pub const ALL_WORKSPACES_OPEN_OMEGA: f32 = 20.0;
+pub const ALL_WORKSPACES_CLOSE_OMEGA: f32 = 23.0;
 pub const APP_GRID_OPEN_MS: u64 = 240;
 pub const APP_GRID_CLOSE_MS: u64 = 160;
 pub const SWITCHER_OPEN_MS: u64 = 160;
@@ -94,7 +95,6 @@ pub const OVERVIEW_OPEN_DURATION: Duration = Duration::from_millis(OVERVIEW_OPEN
 pub const OVERVIEW_CLOSE_DURATION: Duration = Duration::from_millis(OVERVIEW_CLOSE_MS);
 pub const ALL_WORKSPACES_OPEN_DURATION: Duration = Duration::from_millis(ALL_WORKSPACES_OPEN_MS);
 pub const ALL_WORKSPACES_CLOSE_DURATION: Duration = Duration::from_millis(ALL_WORKSPACES_CLOSE_MS);
-pub const OVERVIEW_MODE_SWITCH_DURATION: Duration = Duration::from_millis(OVERVIEW_MODE_SWITCH_MS);
 pub const MENU_OPEN_DURATION: Duration = Duration::from_millis(MENU_OPEN_MS);
 pub const MENU_FADE_DURATION: Duration = Duration::from_millis(MENU_FADE_MS);
 pub const MENU_CLOSE_DURATION: Duration = Duration::from_millis(MENU_CLOSE_MS);
@@ -309,6 +309,28 @@ pub fn smooth_damp_alpha(dt_s: f64, tau_s: f64) -> f64 {
     (1.0 - (-dt_s / tau_s).exp()).clamp(0.0, 1.0)
 }
 
+/// Advances a critically damped spring (`zeta = 1.0`, natural angular frequency `omega` rad/s)
+/// analytically over `dt_s` seconds, preserving C^1 position & velocity across mid-flight retargeting.
+#[inline]
+pub fn step_critically_damped_spring(
+    pos: f32,
+    vel: f32,
+    target: f32,
+    omega: f32,
+    dt_s: f32,
+) -> (f32, f32) {
+    if dt_s <= 0.0 || !dt_s.is_finite() {
+        return (pos, vel);
+    }
+    let w = omega.max(0.001);
+    let offset = pos - target;
+    let decay = (-w * dt_s).exp();
+    let c2 = vel + w * offset;
+    let next_pos = target + (offset + c2 * dt_s) * decay;
+    let next_vel = (vel - w * c2 * dt_s) * decay;
+    (next_pos, next_vel)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,5 +398,47 @@ mod tests {
             let v = hypr_ease_close(i as f32 / 100.0);
             assert!((0.0..=1.0).contains(&v), "close curve out of bounds: {v}");
         }
+    }
+
+    #[test]
+    fn critically_damped_spring_is_monotonic_framerate_invariant_and_c1_continuous() {
+        // 1. Monotonic [0, 1] convergence with zero overshoot.
+        let mut pos = 0.0_f32;
+        let mut vel = 0.0_f32;
+        for step in 0..40 {
+            let (np, nv) =
+                step_critically_damped_spring(pos, vel, 1.0, ALL_WORKSPACES_OPEN_OMEGA, 0.016);
+            assert!(
+                np >= pos - 1e-6 && np <= 1.0 + 1e-6,
+                "step {step} overshot or regressed: {pos} -> {np}"
+            );
+            pos = np;
+            vel = nv;
+        }
+        assert!((pos - 1.0).abs() < 0.001, "final pos={pos}");
+
+        // 2. Frame-rate invariance: 8 x 16ms == 1 x 128ms.
+        let mut p_fine = 0.0_f32;
+        let mut v_fine = 0.0_f32;
+        for _ in 0..8 {
+            (p_fine, v_fine) =
+                step_critically_damped_spring(p_fine, v_fine, 1.0, ALL_WORKSPACES_OPEN_OMEGA, 0.016);
+        }
+        let (p_coarse, v_coarse) =
+            step_critically_damped_spring(0.0, 0.0, 1.0, ALL_WORKSPACES_OPEN_OMEGA, 0.128);
+        assert!(
+            (p_fine - p_coarse).abs() < 1e-4 && (v_fine - v_coarse).abs() < 1e-4,
+            "fine=({p_fine}, {v_fine}) vs coarse=({p_coarse}, {v_coarse})"
+        );
+
+        // 3. Mid-flight reversal preserves position and velocity continuity (C^1).
+        let (p_rev, v_rev) =
+            step_critically_damped_spring(0.0, 0.0, 1.0, ALL_WORKSPACES_OPEN_OMEGA, 0.080);
+        let (p_zero_dt, v_zero_dt) =
+            step_critically_damped_spring(p_rev, v_rev, 0.0, ALL_WORKSPACES_CLOSE_OMEGA, 0.0);
+        assert!((p_zero_dt - p_rev).abs() < 1e-6 && (v_zero_dt - v_rev).abs() < 1e-6);
+        let (p_next, _) =
+            step_critically_damped_spring(p_rev, v_rev, 0.0, ALL_WORKSPACES_CLOSE_OMEGA, 0.016);
+        assert!(p_next < 1.0 && p_next >= 0.0, "reversal frame {p_next}");
     }
 }

@@ -44,7 +44,7 @@ agent-memory doctor
 
 ## 人が使うとき
 
-アプリ一覧の **「AI 共有記憶」**（または端末から `agent-memory-manager` / `agent-memory-gui`）を起動すると、共有ノート（`notes/`・`history/`・`trash/`・`backups/`・`config.json`）、検索索引（`index.sqlite`）、自動想起ログ（`recall.log`）、および Claude Code・Codex・OpenCode・Antigravity の各記憶を GUI で直接閲覧・編集・復元できます（本体は [agent-memory-manager](../desktop/ringo/apps/gtk-apps-rs/crates/agent-memory-manager/)、パッケージは [`pkgs/agent-memory-manager-rs.nix`](../pkgs/agent-memory-manager-rs.nix)）。ツールバーまたは「除外設定・バックアップ」画面から共有記憶の JSON エクスポート／インポート（`Ctrl+Shift+E` / `Ctrl+Shift+I`）も行えます。
+アプリ一覧の **「AI 共有記憶」**（または端末から `agent-memory-manager` / `agent-memory-gui`）を起動すると、共有ノート（`notes/`・`history/`・`trash/`・`backups/`・`config.json`）、検索索引（`index.sqlite`）、自動想起ログ（`recall.log`）、および Claude Code・Codex・OpenCode・Antigravity の各記憶を GUI で直接閲覧・編集・復元できます（本体は [agent-memory-manager](../desktop/ringo/apps/gtk-apps-rs/crates/agent-memory-manager/)、パッケージは [`pkgs/agent-memory-manager-rs.nix`](../pkgs/agent-memory-manager-rs.nix)）。また、サイドバーの「グラフビュー」（`Ctrl+G`）からは Obsidian 風の全体・ローカルグラフ（`[[wikilink]]`・ID 参照・訂正関係・TF-IDF 関連性・タイムラプス・バックリンク）で記憶のつながりを探索でき、ツールバーまたは「除外設定・バックアップ」画面から共有記憶の JSON エクスポート／インポート（`Ctrl+Shift+E` / `Ctrl+Shift+I`）も行えます。
 
 CLI から使う場合:
 
@@ -53,6 +53,8 @@ agent-memory search ポンプ 下限      # 4 ツールの記憶を横断検索
 agent-memory show claude:-etc-nixos/fan-pump-stalls-below-35pct
 agent-memory list --source shared    # 最近の共有ノート
 agent-memory stats                   # ツールごとの件数
+agent-memory graph                   # 記憶間の関連グラフ・ハブ上位を表示
+agent-memory graph --center shared:agent-memory-manager-app --depth 2 --json
 
 # エクスポート / インポート (共有記憶 JSON バンドル, 権限 0600)
 agent-memory export backup.json                         # 全共有記憶 (notes/history/trash/config) を保存

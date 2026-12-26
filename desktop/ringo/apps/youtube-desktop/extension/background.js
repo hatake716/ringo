@@ -4,6 +4,43 @@ const REGIONS=['JP','US','GB','KR','TW','DE','FR','IN','BR','CA','AU'];
 const CATEGORIES=['music','gaming','movies','all'];
 const VID_RE=/^[a-zA-Z0-9_-]{11}$/;
 const alarmName='yd-refresh';
+const THEME_HOST_NAME='org.ringo.youtube_theme';
+const THEME_CACHE_MS=1500;
+let cachedTheme=null;
+let cachedThemeAt=0;
+let themeInflight=null;
+
+function isValidThemePayload(v){
+  return Boolean(v&&typeof v==='object'&&v.version===1&&v.light&&typeof v.light==='object'&&v.dark&&typeof v.dark==='object');
+}
+
+async function getRingoTheme(force){
+  if(!force&&cachedTheme&&Date.now()-cachedThemeAt<THEME_CACHE_MS)return cachedTheme;
+  if(!force&&themeInflight)return themeInflight;
+  const run=(async()=>{
+    try{
+      if(typeof chrome.runtime.sendNativeMessage==='function'){
+        const res=await chrome.runtime.sendNativeMessage(THEME_HOST_NAME,{type:'get-theme'});
+        if(isValidThemePayload(res)){
+          cachedTheme=res;
+          cachedThemeAt=Date.now();
+          await chrome.storage.local.set({ringoTheme:res}).catch(()=>{});
+          return res;
+        }
+      }
+    }catch(e){}
+    try{
+      const stored=await chrome.storage.local.get(['ringoTheme']);
+      if(isValidThemePayload(stored&&stored.ringoTheme)){
+        cachedTheme=stored.ringoTheme;
+        return cachedTheme;
+      }
+    }catch(e){}
+    return cachedTheme||null;
+  })();
+  if(!force)themeInflight=run;
+  try{return await run;}finally{if(themeInflight===run)themeInflight=null;}
+}
 
 function isOptions(sender){
   if(sender.id!==chrome.runtime.id)return false;
@@ -159,6 +196,9 @@ chrome.runtime.onMessage.addListener((m,sender,sendResponse)=>{
     if(!sender.tab){sendResponse({ok:false});return false;}
     const tabId=sender.tab.id;
     promise=Promise.resolve({ok:YDGemini.isManagedTab(tabId)});
+  }else if(type==='yd:get-theme'){
+    if(!isYoutube(sender)&&!isOptions(sender)&&!isGemini(sender)){sendResponse({status:'error',message:'sender not allowed'});return false;}
+    promise=getRingoTheme(m&&m.force===true).then(theme=>({ok:!!theme,theme:theme||null}));
   }else{
     sendResponse({status:'error',message:'unknown type'});
     return false;
@@ -172,11 +212,17 @@ chrome.alarms.onAlarm.addListener(async a=>{
   if(a.name!==alarmName)return;
   const s=await getSettings();
   try{await YDRanking.get(s.region,s.category);}catch(e){console.log('ranking refresh failed');}
+  getRingoTheme(true).catch(()=>{});
 });
 
 chrome.runtime.onInstalled.addListener(async()=>{
   const s=await getSettings();
   await chrome.storage.local.set({settings:s});
+  getRingoTheme(true).catch(()=>{});
 });
+
+if(chrome.runtime.onStartup){
+  chrome.runtime.onStartup.addListener(()=>{getRingoTheme(true).catch(()=>{});});
+}
 
 if(typeof module!=='undefined')module.exports={normalizeSettings,publicSettings,validateSummaryReq};

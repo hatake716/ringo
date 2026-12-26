@@ -1,5 +1,5 @@
-# YouTube デスクトップランチャー (Rust 版: desktop/ringo/apps/web-launchers-rs/src/bin/youtube_desktop.rs
-# および youtube-prepare-extension-bin)。Chromium 拡張の JS とテストはそのまま維持する。
+# YouTube デスクトップランチャー (Rust 版: desktop/ringo/apps/web-launchers-rs/src/bin/youtube_desktop.rs、
+# youtube-prepare-extension-bin、youtube-theme-host-bin)。Chromium 拡張の JS とテストも維持する。
 {
   lib,
   stdenvNoCC,
@@ -10,6 +10,8 @@
   unzip,
   nodejs,
   fetchurl,
+  glib,
+  gsettings-desktop-schemas,
   localPackages,
   ...
 }:
@@ -44,7 +46,7 @@ let
 in
 stdenvNoCC.mkDerivation {
   pname = "nixos-youtube-desktop-rs";
-  version = "1.0.15";
+  version = "1.0.16";
 
   src = ../desktop/ringo/apps/youtube-desktop;
 
@@ -102,10 +104,16 @@ stdenvNoCC.mkDerivation {
     "${localPackages.web-launchers-rs}/bin/youtube-prepare-extension-bin" \
       --set-manifest-key "$out/share/nixos-youtube-desktop/ambient/manifest.json" "${ambientKey}"
 
+    makeWrapper "${localPackages.web-launchers-rs}/bin/youtube-theme-host-bin" "$out/bin/youtube-theme-host" \
+      --prefix PATH : "${lib.makeBinPath [ glib ]}" \
+      --prefix XDG_DATA_DIRS : "${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}:${localPackages.ringo-schemas}/share/gsettings-schemas/${localPackages.ringo-schemas.name}" \
+      --set RINGO_DESKTOP_SCHEMA_DIR "${localPackages.ringo-schemas}/share/gnome-shell/extensions/desktop@ringo.local/schemas"
+
     makeWrapper "${localPackages.web-launchers-rs}/bin/youtube-desktop-bin" "$out/bin/youtube-desktop" \
       --set CHROMIUM_BIN "${chromium}/bin/chromium" \
       --set YOUTUBE_EXTENSION_DIR "$out/share/nixos-youtube-desktop/extension" \
-      --set YOUTUBE_AMBIENT_DIR "$out/share/nixos-youtube-desktop/ambient"
+      --set YOUTUBE_AMBIENT_DIR "$out/share/nixos-youtube-desktop/ambient" \
+      --set YOUTUBE_THEME_HOST_BIN "$out/bin/youtube-theme-host"
 
     mkdir -p "$out/share/applications"
     cp "${desktopItem}/share/applications/org.nixos.YouTubeDesktop.desktop" "$out/share/applications/"
@@ -126,10 +134,18 @@ stdenvNoCC.mkDerivation {
     mkdir -p "$HOME" "$XDG_DATA_HOME"
     test -f "$out/share/nixos-youtube-desktop/extension/build-info.json"
     grep -q '"key"' "$out/share/nixos-youtube-desktop/ambient/manifest.json"
+    "$out/bin/youtube-theme-host" --dump > theme.json
+    grep -q '"version": 1' theme.json
+    grep -q '"light"' theme.json
+    grep -q '"dark"' theme.json
     "$out/bin/youtube-desktop" --print-command > cmd.json
     grep -q -- '--app=https://www.youtube.com/?hl=ja&gl=JP' cmd.json
     grep -q -- "$out/share/nixos-youtube-desktop/extension" cmd.json
     grep -q -- "$out/share/nixos-youtube-desktop/ambient" cmd.json
+    host_manifest="$XDG_DATA_HOME/nixos-youtube-desktop/profile/NativeMessagingHosts/org.ringo.youtube_theme.json"
+    test -f "$host_manifest"
+    grep -q -- "$out/bin/youtube-theme-host" "$host_manifest"
+    grep -q -- "chrome-extension://khlcddhgakjekeiknonhjibaipkikdjg/" "$host_manifest"
     runHook postInstallCheck
   '';
 

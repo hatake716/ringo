@@ -395,7 +395,7 @@ class RingoInstallerTests(unittest.TestCase):
         ipc_motion = (shell_crates / "ringo-ipc" / "src" / "motion.rs").read_text(encoding="utf-8")
         self.assertIn("ALL_WORKSPACES_OPEN_MS", ipc_motion)
         comp_overlay = (shell_crates / "ringo-comp" / "src" / "render" / "overlay.rs").read_text(encoding="utf-8")
-        self.assertIn("compute_overview_vertical_strip", comp_overlay)
+        self.assertIn("compute_all_workspaces_grid", comp_overlay)
         self.assertIn("draw_all_workspaces_overview", comp_overlay)
         self.assertIn("CloseOverview", comp_overlay)
         self.assertIn("CloseWorkspace", comp_overlay)
@@ -415,6 +415,34 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertIn(".ringo-notch-overview-btn", ui_style)
         self.assertIn(".ringo-notch-apps-btn", ui_style)
         self.assertIn("popover.ringo-notch-popover > contents", ui_style)
+
+        # Confirm widgets D&D/auto-align, 4-monitor DisplayConfig, graph view, software UI, terminal tabbar/state, youtube-theme, and x-viewer Liquid Glass are baked into ISO flake-src
+        widgets_schema = (
+            src_dir / "desktop" / "ringo" / "extensions" / "ringo-desktop" / "schemas"
+            / "org.ringo.shell.extensions.desktop.widgets.gschema.xml"
+        ).read_text(encoding="utf-8")
+        self.assertIn("auto-align", widgets_schema)
+        ui_widgets = (shell_crates / "ringo-ui" / "src" / "widgets.rs").read_text(encoding="utf-8")
+        self.assertIn("auto_arrange_monitor_widgets", ui_widgets)
+        displays_rs = (
+            src_dir / "desktop" / "ringo" / "apps" / "gtk-apps-rs" / "crates"
+            / "system-settings" / "src" / "displays.rs"
+        ).read_text(encoding="utf-8")
+        self.assertIn("MAX_SUPPORTED_MONITORS", displays_rs)
+        comp_dbus = (shell_crates / "ringo-comp" / "src" / "dbus" / "mod.rs").read_text(encoding="utf-8")
+        self.assertIn("apply_monitors_config", comp_dbus)
+        gtk_crates = src_dir / "desktop" / "ringo" / "apps" / "gtk-apps-rs" / "crates"
+        self.assertTrue((gtk_crates / "agent-memory-core" / "src" / "graph.rs").is_file())
+        self.assertTrue((gtk_crates / "agent-memory-manager" / "src" / "graph_view.rs").is_file())
+        software_css = (gtk_crates / "ringo-software" / "src" / "style.css").read_text(encoding="utf-8")
+        self.assertIn("app-store-sidebar-shell", software_css)
+        term_crates = src_dir / "desktop" / "ringo" / "apps" / "ringo-terminal-rs" / "crates"
+        self.assertTrue((term_crates / "ringo-terminal-app" / "src" / "tabbar.rs").is_file())
+        self.assertTrue((term_crates / "ringo-term-config" / "src" / "state.rs").is_file())
+        self.assertTrue((src_dir / "desktop" / "ringo" / "apps" / "youtube-desktop" / "extension" / "ringo-theme.js").is_file())
+        self.assertTrue((src_dir / "desktop" / "ringo" / "apps" / "web-launchers-rs" / "src" / "bin" / "youtube_theme_host.rs").is_file())
+        xviewer_nix = (src_dir / "pkgs" / "x-viewer-rs.nix").read_text(encoding="utf-8")
+        self.assertIn("RINGO_DESKTOP_SCHEMA_DIR", xviewer_nix)
 
         # Confirm ringo-8gb uses dedicated 7.4.0-ringo kernel
         mod_dir_proc = subprocess.run(

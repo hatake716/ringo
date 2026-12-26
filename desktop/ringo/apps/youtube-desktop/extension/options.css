@@ -1,20 +1,454 @@
-:root{--bg:#0f0f0f;--panel:#202020;--text:#e8e8e8;--muted:#9a9a9a;--accent:#ff3d43;--border:#333;--radius:10px}
-@media (prefers-color-scheme:light){:root{--bg:#f5f5f5;--panel:#fff;--text:#1a1a1a;--muted:#666;--accent:#d32f2f;--border:#ccc}}
-*{box-sizing:border-box}
-html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:15px;line-height:1.6}
-main{max-width:760px;margin:0 auto;padding:32px}
-h1{font-size:24px;margin:0 0 16px}
-h2{font-size:18px;margin:24px 0 12px;border-bottom:1px solid var(--border);padding-bottom:8px}
-section{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:20px;margin-bottom:20px}
-label{display:block;margin-bottom:12px;font-weight:600}
-label.checkbox{display:flex;align-items:center;gap:8px;font-weight:400}
-input[type=password],input[type=text],select{display:block;width:100%;padding:10px;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg);color:var(--text);font-size:15px}
-input[type=checkbox]{width:auto;margin:0}
-button{display:inline-block;padding:10px 16px;border:1px solid var(--accent);border-radius:var(--radius);background:var(--accent);color:#fff;font-size:15px;cursor:pointer;margin:4px 8px 4px 0}
-button:hover{opacity:.9}
-#status{margin:12px 0;padding:10px;border-radius:var(--radius);background:var(--panel);border:1px solid var(--border);font-size:14px}
-footer{margin-top:24px;padding-top:16px;border-top:1px solid var(--border);font-size:14px;color:var(--muted)}
-a{color:var(--accent);text-decoration:none}
-a:hover{text-decoration:underline}
-:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-@media (max-width:640px){main{padding:16px}button{margin:4px 0 4px 0}}
+/*
+ * YouTube Settings — Ringo System Settings / Liquid Glass Aesthetic
+ * Live `--ringo-*` tokens are injected by `ringo-theme.js`.
+ */
+
+:root {
+  --ringo-font: "Geist", "IBM Plex Sans JP", "Noto Sans CJK JP", "Noto Sans JP", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+
+  --accent: var(--ringo-light-accent, #0088ff);
+  --on-accent: var(--ringo-light-on-accent, #ffffff);
+  --accent-text: var(--ringo-light-accent-text, #0068da);
+  --accent-soft: var(--ringo-light-accent-soft, rgba(0, 136, 255, 0.13));
+
+  --bg: var(--ringo-light-window-bg, #f5f5f7);
+  --card: var(--ringo-light-card-bg, rgba(255, 255, 255, 0.88));
+  --fg: var(--ringo-light-fg, rgba(0, 0, 0, 0.86));
+  --muted: var(--ringo-light-fg-muted, rgba(0, 0, 0, 0.54));
+  --border: var(--ringo-light-border, rgba(0, 0, 0, 0.09));
+  --border-strong: var(--ringo-light-border-strong, rgba(0, 0, 0, 0.16));
+  --sep: var(--ringo-light-sep, rgba(0, 0, 0, 0.08));
+  --hover: var(--ringo-light-hover, rgba(0, 0, 0, 0.045));
+  --active: var(--ringo-light-active, rgba(0, 0, 0, 0.085));
+  --capsule: var(--ringo-light-capsule-bg, rgba(255, 255, 255, 0.78));
+  --capsule-hover: var(--ringo-light-capsule-hover, rgba(242, 242, 245, 0.94));
+  --field: var(--ringo-light-field-bg, rgba(0, 0, 0, 0.055));
+  --highlight: var(--ringo-light-highlight, rgba(255, 255, 255, 0.84));
+  --error: var(--ringo-light-error, #e62d42);
+  --success: var(--ringo-light-success, #28a745);
+
+  --switch-off: rgba(120, 120, 128, 0.24);
+  --card-shadow: 0 2px 10px rgba(0, 0, 0, 0.04), 0 1px 2px rgba(0, 0, 0, 0.03);
+  --scrollbar: rgba(0, 0, 0, 0.24);
+  --scrollbar-hover: rgba(0, 0, 0, 0.42);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --accent: var(--ringo-dark-accent, #0a84ff);
+    --on-accent: var(--ringo-dark-on-accent, #ffffff);
+    --accent-text: var(--ringo-dark-accent-text, #64b5ff);
+    --accent-soft: var(--ringo-dark-accent-soft, rgba(10, 132, 255, 0.20));
+
+    --bg: var(--ringo-dark-window-bg, #12141b);
+    --card: var(--ringo-dark-card-bg, rgba(38, 41, 49, 0.86));
+    --fg: var(--ringo-dark-fg, rgba(255, 255, 255, 0.92));
+    --muted: var(--ringo-dark-fg-muted, rgba(235, 235, 245, 0.62));
+    --border: var(--ringo-dark-border, rgba(255, 255, 255, 0.12));
+    --border-strong: var(--ringo-dark-border-strong, rgba(255, 255, 255, 0.20));
+    --sep: var(--ringo-dark-sep, rgba(255, 255, 255, 0.09));
+    --hover: var(--ringo-dark-hover, rgba(255, 255, 255, 0.065));
+    --active: var(--ringo-dark-active, rgba(255, 255, 255, 0.11));
+    --capsule: var(--ringo-dark-capsule-bg, rgba(255, 255, 255, 0.085));
+    --capsule-hover: var(--ringo-dark-capsule-hover, rgba(255, 255, 255, 0.145));
+    --field: var(--ringo-dark-field-bg, rgba(255, 255, 255, 0.08));
+    --highlight: var(--ringo-dark-highlight, rgba(255, 255, 255, 0.10));
+    --error: var(--ringo-dark-error, #ff453a);
+    --success: var(--ringo-dark-success, #30d158);
+
+    --switch-off: rgba(255, 255, 255, 0.18);
+    --card-shadow: 0 6px 20px rgba(0, 0, 0, 0.28), 0 1px 3px rgba(0, 0, 0, 0.20);
+    --scrollbar: rgba(255, 255, 255, 0.24);
+    --scrollbar-hover: rgba(255, 255, 255, 0.42);
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--ringo-font);
+  font-size: 13.5px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-hover);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+main.ringo-settings-shell {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 28px 24px 42px;
+}
+
+.ringo-header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 24px;
+}
+
+.ringo-app-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.14);
+  flex-shrink: 0;
+}
+
+.ringo-app-badge svg {
+  display: block;
+}
+
+.ringo-header-text h1 {
+  margin: 0;
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+
+.ringo-header-text p {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.ringo-section {
+  margin-bottom: 18px;
+}
+
+.ringo-section h2 {
+  margin: 0 0 7px 6px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+}
+
+.ringo-card {
+  background: var(--card);
+  backdrop-filter: blur(22px) saturate(165%);
+  -webkit-backdrop-filter: blur(22px) saturate(165%);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: inset 0 1px 0 var(--highlight), var(--card-shadow);
+  overflow: hidden;
+}
+
+.ringo-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 13px 16px;
+  min-height: 54px;
+}
+
+.ringo-row + .ringo-row {
+  border-top: 1px solid var(--sep);
+}
+
+.ringo-row-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.ringo-toggle-row {
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.ringo-toggle-row:hover {
+  background: var(--hover);
+}
+
+.ringo-row-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ringo-row-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.ringo-row-desc {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.ringo-control {
+  flex-shrink: 0;
+}
+
+select,
+input[type="password"],
+input[type="text"] {
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--fg);
+  background: var(--field);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  min-height: 34px;
+  padding: 6px 12px;
+  transition: border-color 130ms ease, box-shadow 130ms ease;
+}
+
+select {
+  min-width: 196px;
+  cursor: pointer;
+}
+
+select option {
+  background: var(--bg);
+  color: var(--fg);
+}
+
+input[type="password"],
+input[type="text"] {
+  width: 100%;
+}
+
+select:focus-visible,
+input[type="password"]:focus-visible,
+input[type="text"]:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* Ringo / macOS Pill Switch */
+input.ringo-switch {
+  -webkit-appearance: none;
+  appearance: none;
+  position: relative;
+  width: 42px;
+  height: 24px;
+  margin: 0;
+  border-radius: 999px;
+  background: var(--switch-off);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 160ms ease, border-color 160ms ease;
+}
+
+input.ringo-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24);
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+input.ringo-switch:checked {
+  background: var(--accent);
+  border-color: transparent;
+}
+
+input.ringo-switch:checked::after {
+  transform: translateX(18px);
+}
+
+.ringo-actions-card {
+  padding: 14px 16px;
+}
+
+.ringo-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+button {
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  min-height: 34px;
+  padding: 6px 16px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background-color 130ms ease, opacity 130ms ease, border-color 130ms ease;
+}
+
+button.ringo-btn-primary {
+  background: var(--accent);
+  color: var(--on-accent);
+  border: 1px solid transparent;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+
+button.ringo-btn-primary:hover {
+  opacity: 0.92;
+}
+
+button.ringo-btn-glass {
+  background: var(--capsule);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  box-shadow: inset 0 1px 0 var(--highlight), 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+button.ringo-btn-glass:hover {
+  background: var(--capsule-hover);
+  border-color: var(--border-strong);
+}
+
+button.ringo-btn-subtle-danger {
+  background: transparent;
+  color: var(--error);
+  border: 1px solid var(--border);
+  margin-left: auto;
+}
+
+button.ringo-btn-subtle-danger:hover {
+  background: var(--hover);
+  border-color: var(--error);
+}
+
+button:active {
+  opacity: 0.85;
+}
+
+#status {
+  margin-top: 12px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--field);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--fg);
+}
+
+#status:empty {
+  display: none;
+}
+
+#status.ok {
+  color: var(--success);
+}
+
+#status.error {
+  color: var(--error);
+}
+
+.ringo-info-card {
+  padding: 14px 16px;
+}
+
+.ringo-info-card p {
+  margin: 0 0 10px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.ringo-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 12px;
+  margin-top: 12px;
+  border-top: 1px solid var(--sep);
+}
+
+.ringo-links a {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--field);
+  border: 1px solid var(--border);
+  color: var(--accent-text);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.ringo-links a:hover {
+  background: var(--accent-soft);
+  border-color: transparent;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (max-width: 640px) {
+  main.ringo-settings-shell {
+    padding: 18px 14px 28px;
+  }
+  .ringo-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .ringo-toggle-row {
+    flex-direction: row;
+    align-items: center;
+  }
+  select {
+    width: 100%;
+  }
+  button.ringo-btn-subtle-danger {
+    margin-left: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+  }
+}

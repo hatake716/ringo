@@ -28,6 +28,10 @@ path = "src/bin/youtube_desktop.rs"
 name = "youtube-prepare-extension-bin"
 path = "src/bin/youtube_prepare_extension.rs"
 
+[[bin]]
+name = "youtube-theme-host-bin"
+path = "src/bin/youtube_theme_host.rs"
+
 [dependencies]
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

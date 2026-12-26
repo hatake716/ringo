@@ -26,7 +26,7 @@ pub fn build_detail_page(app: &AppEntry, ctrl: &Rc<StoreController>) -> gtk::Wid
     let root = app_common::make_box(true, 14, "");
     root.set_margin_start(30);
     root.set_margin_end(30);
-    root.set_margin_top(14);
+    root.set_margin_top(4);
     root.set_margin_bottom(40);
 
     let snap = ctrl.catalog.borrow();
@@ -231,16 +231,15 @@ pub fn build_detail_page(app: &AppEntry, ctrl: &Rc<StoreController>) -> gtk::Wid
     more_menu_btn.set_tooltip_text(Some("その他の操作"));
 
     let pop = gtk::Popover::new();
-    let pop_box = app_common::make_box(true, 4, "");
-    pop_box.set_margin_start(6);
-    pop_box.set_margin_end(6);
-    pop_box.set_margin_top(6);
-    pop_box.set_margin_bottom(6);
+    let pop_box = app_common::make_box(true, 2, "app-store-popover-menu");
 
     let add_pop_item = |label: &str, cb: Box<dyn Fn()>| {
-        let b = gtk::Button::with_label(label);
+        let b = gtk::Button::new();
         b.add_css_class("flat");
         b.set_halign(gtk::Align::Fill);
+        let lbl = app_common::make_label(label, "", false, false, true);
+        lbl.set_halign(gtk::Align::Fill);
+        b.set_child(Some(&lbl));
         let p_c = pop.clone();
         b.connect_clicked(move |_| {
             p_c.popdown();
@@ -546,12 +545,13 @@ fn build_info_strip(app: &AppEntry, installed: Option<&crate::model::InstalledAp
         };
         let cell = app_common::make_box(true, 3, cls);
         cell.set_halign(gtk::Align::Fill);
+        cell.set_size_request(116, -1);
 
         let h = app_common::make_label(heading, "app-store-strip-heading", false, false, true);
         h.set_halign(gtk::Align::Center);
         let v = app_common::make_label(&val, "app-store-strip-value", false, false, true);
         v.set_halign(gtk::Align::Center);
-        v.set_max_width_chars(16);
+        v.set_max_width_chars(18);
         let c = app_common::make_label(&cap, "app-store-strip-caption", false, false, true);
         c.set_halign(gtk::Align::Center);
         c.set_max_width_chars(18);
@@ -582,14 +582,16 @@ fn build_screenshot_carousel(
     for sc in screenshots {
         let slide = app_common::make_box(true, 6, "");
         slide.set_halign(gtk::Align::Fill);
+        slide.set_hexpand(true);
 
         let frame = make_async_picture(
             Some(sc.thumb_url.clone()),
-            760,
-            430,
+            -1,
+            380,
             false,
             "app-store-screenshot-frame",
         );
+        frame.set_hexpand(true);
         frame.set_tooltip_text(Some("クリックして拡大表示"));
 
         let click = gtk::GestureClick::new();

@@ -59,6 +59,7 @@ struct OutputRenderState {
     output: Output,
     output_name: String,
     compositor: RingoDrmCompositor,
+    available_drm_modes: Vec<smithay::reexports::drm::control::Mode>,
     dmabuf_feedback: Option<DmabufFeedback>,
     vrr_supported: bool,
     vrr_active: bool,
@@ -95,11 +96,7 @@ fn map_transform(t: MonitorTransform) -> Transform {
 }
 
 fn load_saved_monitor_configs() -> Vec<MonitorConfig> {
-    let path = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
-        .map(|p| p.join("monitors.xml"));
-    let Some(path) = path else {
+    let Some(path) = ringo_ipc::monitors_xml_path() else {
         return Vec::new();
     };
     std::fs::read_to_string(path)
@@ -462,12 +459,13 @@ pub fn run_udev(
                                 continue;
                             }
                             tracing::info!("GPU hot-added: {} ({node})", path.display());
+                            let latest_configs = load_saved_monitor_configs();
                             if let Ok((n, mut gpu)) = open_gpu(
                                 &mut session,
                                 &path,
                                 false,
                                 state,
-                                &saved_configs,
+                                &latest_configs,
                                 &handle,
                                 &drm_tx,
                             ) {
@@ -480,7 +478,8 @@ pub fn run_udev(
                 UdevEvent::Changed { device_id } => {
                     if let Ok(node) = DrmNode::from_dev_id(device_id) {
                         if let Some(gpu) = gpus.get_mut(&node) {
-                            scan_connectors(gpu, state, &saved_configs);
+                            let latest_configs = load_saved_monitor_configs();
+                            scan_connectors(gpu, state, &latest_configs);
                             render_gpu_outputs(gpu, state, true);
                         }
                     }
@@ -506,6 +505,49 @@ pub fn run_udev(
         if let Some(ipc) = &mut state.ipc {
             for cmd in ipc.poll_io() {
                 state.apply_ipc_command(cmd);
+            }
+        }
+        for (out_name, target_mode) in std::mem::take(&mut state.pending_drm_mode_changes) {
+            let target_hz = target_mode.refresh;
+            let mut applied = false;
+            for gpu in gpus.values_mut() {
+                for ors in gpu.crtcs.values_mut() {
+                    if ors.output_name == out_name {
+                        if let Some(drm_mode) = ors
+                            .available_drm_modes
+                            .iter()
+                            .filter(|m| WlMode::from(**m).size == target_mode.size)
+                            .min_by_key(|m| WlMode::from(**m).refresh.abs_diff(target_hz))
+                            .copied()
+                        {
+                            match ors.compositor.use_mode(drm_mode) {
+                                Ok(()) => {
+                                    ors.pending_redraw = true;
+                                    applied = true;
+                                    tracing::info!(
+                                        "applied DRM mode {}x{}@{:.3} on {out_name}",
+                                        target_mode.size.w,
+                                        target_mode.size.h,
+                                        target_hz as f64 / 1000.0
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!("DrmCompositor::use_mode failed on {out_name}: {err}");
+                                }
+                            }
+                        } else {
+                            tracing::warn!(
+                                "no matching DRM mode {}x{}@{:.3} found on {out_name}",
+                                target_mode.size.w,
+                                target_mode.size.h,
+                                target_hz as f64 / 1000.0
+                            );
+                        }
+                    }
+                }
+            }
+            if !applied {
+                state.needs_redraw = true;
             }
         }
 
@@ -753,9 +795,22 @@ fn scan_connectors(
         }
     }
 
-    // Match against ALL currently connected monitors (not only the hotplug delta),
+    // Match against ALL currently connected monitors across all active GPUs (up to 4+ monitors),
     // and start fallback_x past existing outputs so hotplugged screens never overlap at (0, 0).
-    let connected_infos: Vec<ConnectedMonitorInfo> = gpu.connected_edids.values().cloned().collect();
+    let mut connected_infos: Vec<ConnectedMonitorInfo> =
+        gpu.connected_edids.values().cloned().collect();
+    for out in &state.outputs {
+        let out_name = out.name();
+        if !connected_infos.iter().any(|c| c.connector == out_name) {
+            let props = out.physical_properties();
+            connected_infos.push(ConnectedMonitorInfo {
+                connector: out_name.clone(),
+                vendor: props.make,
+                product: props.model,
+                serial: state.output_serials.get(&out_name).cloned().unwrap_or_default(),
+            });
+        }
+    }
     let matched = match_monitors_config(saved_configs, &connected_infos);
     let mut fallback_x: i32 = state
         .outputs
@@ -842,8 +897,11 @@ fn scan_connectors(
                 model,
             },
         );
+        for m in conn.modes() {
+            output.add_mode(WlMode::from(*m));
+        }
         output.change_current_state(Some(wl_mode), Some(transform), scale_opt, Some(loc));
-        output.set_preferred(wl_mode);
+        output.set_preferred(WlMode::from(first_mode));
 
         // Create real KMS DrmSurface + GbmAllocator + DrmCompositor using render-target formats.
         let surface = match gpu.drm.create_surface(crtc_h, drm_mode, &[conn.handle()]) {
@@ -926,6 +984,7 @@ fn scan_connectors(
                 output: output.clone(),
                 output_name: name.clone(),
                 compositor,
+                available_drm_modes: conn.modes().to_vec(),
                 dmabuf_feedback,
                 vrr_supported,
                 vrr_active: false,

@@ -1,8 +1,10 @@
 //! AI 共有記憶管理 (`agent-memory-manager`) のエントリポイント。
 
 pub use agent_memory_core::{
-    adapters, frontmatter, index, install, notes, paths, query, scrub, transfer,
+    adapters, frontmatter, graph, index, install, notes, paths, query, scrub, transfer,
 };
+mod graph_sim;
+mod graph_view;
 mod store;
 mod window;
 

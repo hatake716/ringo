@@ -2153,6 +2153,11 @@ impl SystemDialog {
         self.window.set_visible(true);
         self.window.present();
         self.backdrop.queue_draw();
+
+        let focus_cancel = cancel.clone();
+        glib::idle_add_local_once(move || {
+            focus_cancel.grab_focus();
+        });
     }
 
     pub fn show_keybindings(&self, tmux_only: bool) {

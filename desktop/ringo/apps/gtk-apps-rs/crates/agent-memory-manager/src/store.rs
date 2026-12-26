@@ -16,6 +16,7 @@ use crate::adapters::{
     parse_time, project_key, read_lossy, user_request_re, SOURCE_ORDER,
 };
 use crate::frontmatter::{dump, parse as parse_frontmatter, FmValue};
+use crate::graph::{GraphBuildOptions, GraphData};
 use crate::index::{escape_like, load_config, parse_meta, Hit, Index, RefreshResult};
 use crate::install::{AgentStatus, Wiring, AGENTS};
 use crate::notes::{
@@ -272,6 +273,7 @@ pub struct AgyMdItem {
     pub raw_text: String,
 }
 
+#[derive(Clone)]
 pub struct MemoryStore {
     pub paths: Paths,
 }
@@ -299,6 +301,11 @@ impl MemoryStore {
             let _ = fs::remove_file(format!("{base_s}{suf}"));
         }
         self.refresh_index(true)
+    }
+
+    pub fn build_graph(&self, opts: &GraphBuildOptions) -> Result<GraphData, AppError> {
+        let idx = Index::open(&self.paths)?;
+        GraphData::build_from_index(&idx, opts)
     }
 
     pub fn get_overview_stats(&self, refresh: bool) -> Result<OverviewStats, AppError> {

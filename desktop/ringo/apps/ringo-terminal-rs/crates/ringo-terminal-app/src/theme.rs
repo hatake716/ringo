@@ -109,8 +109,40 @@ fn glass_chrome_css(tint: f64, divider_light: &str, divider_dark: &str) -> Strin
     format!(
         "/* Liquid Glass chrome tint */\n\
          .ringo-term-header,\n\
-         tabbar.ringo-term-tabbar {{\n\
+         .ringo-term-tabbar {{\n\
            background-color: rgba(246, 246, 248, {light_a:.3});\n\
+         }}\n\
+         button.ringo-term-tab-btn,\n\
+         button.ringo-term-tab-btn:hover,\n\
+         button.ringo-term-tab-btn:active {{\n\
+           background-color: transparent;\n\
+           background-image: none;\n\
+           border-color: transparent;\n\
+           box-shadow: none;\n\
+           padding: 0 4px;\n\
+           min-height: 22px;\n\
+         }}\n\
+         button.ringo-term-tab-close {{\n\
+           min-width: 20px;\n\
+           min-height: 20px;\n\
+           padding: 0;\n\
+           border-radius: 9999px;\n\
+           background-color: transparent;\n\
+           background-image: none;\n\
+           border-color: transparent;\n\
+           box-shadow: none;\n\
+         }}\n\
+         button.ringo-term-tab-close:hover {{\n\
+           background-color: rgba(0, 0, 0, 0.12);\n\
+           background-image: none;\n\
+           border-color: transparent;\n\
+           box-shadow: none;\n\
+         }}\n\
+         button.ringo-term-tab-close:active {{\n\
+           background-color: rgba(0, 0, 0, 0.20);\n\
+           background-image: none;\n\
+           border-color: transparent;\n\
+           box-shadow: none;\n\
          }}\n\
          .ringo-term-sidebar {{\n\
            background-color: rgba(242, 242, 246, {sidebar_light_a:.3});\n\
@@ -120,8 +152,14 @@ fn glass_chrome_css(tint: f64, divider_light: &str, divider_dark: &str) -> Strin
          }}\n\
          @media (prefers-color-scheme: dark) {{\n\
            .ringo-term-header,\n\
-           tabbar.ringo-term-tabbar {{\n\
+           .ringo-term-tabbar {{\n\
              background-color: rgba(30, 32, 42, {dark_a:.3});\n\
+           }}\n\
+           button.ringo-term-tab-close:hover {{\n\
+             background-color: rgba(255, 255, 255, 0.16);\n\
+           }}\n\
+           button.ringo-term-tab-close:active {{\n\
+             background-color: rgba(255, 255, 255, 0.24);\n\
            }}\n\
            .ringo-term-sidebar {{\n\
              background-color: rgba(26, 28, 38, {sidebar_dark_a:.3});\n\
@@ -131,6 +169,10 @@ fn glass_chrome_css(tint: f64, divider_light: &str, divider_dark: &str) -> Strin
            }}\n\
          }}\n"
     )
+}
+
+pub fn sample_glass_css() -> String {
+    glass_chrome_css(0.5, "#336699", "#6699cc")
 }
 
 impl ThemeCoordinator {

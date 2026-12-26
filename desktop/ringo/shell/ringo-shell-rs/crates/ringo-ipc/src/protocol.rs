@@ -213,7 +213,7 @@ pub struct MonitorSnapshot {
 pub enum OverviewMode {
     #[default]
     Closed,
-    Standard,
+    #[serde(alias = "standard")]
     AllWorkspaces,
 }
 
@@ -596,6 +596,17 @@ mod tests {
             let dec: CompositorCommand = serde_json::from_str(&line).unwrap();
             assert_eq!(dec, extra_cmd);
         }
+
+        let legacy_std: OverviewMode = serde_json::from_str("\"standard\"").unwrap();
+        assert_eq!(legacy_std, OverviewMode::AllWorkspaces);
+        assert_eq!(
+            serde_json::from_str::<OverviewMode>("\"closed\"").unwrap(),
+            OverviewMode::Closed
+        );
+        assert_eq!(
+            serde_json::from_str::<OverviewMode>("\"all_workspaces\"").unwrap(),
+            OverviewMode::AllWorkspaces
+        );
     }
 
     #[test]

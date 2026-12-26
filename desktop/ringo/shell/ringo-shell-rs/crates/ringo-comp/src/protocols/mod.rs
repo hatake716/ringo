@@ -4268,7 +4268,38 @@ mod tests {
     }
 
     #[test]
-    fn overview_click_without_drag_focuses_window_and_exits_overview() {
+    fn super_single_tap_and_toggle_open_all_workspaces_and_second_tap_closes_immediately() {
+        use std::time::{Duration, Instant};
+
+        let (mut display, _el, mut state) = init_test_compositor();
+        let mut client = TestWaylandClient::connect(&mut display, &mut state);
+        let (_win_a, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
+
+        let t0 = Instant::now();
+        state.handle_super_tap_at(t0);
+        assert!(state.overlays.overview_active);
+        assert_eq!(state.overlays.overview_mode, ringo_ipc::OverviewMode::AllWorkspaces);
+
+        // Even a rapid second tap (< 160ms) closes 全体ビュー directly (no double-tap mode).
+        state.handle_super_tap_at(t0 + Duration::from_millis(120));
+        assert!(!state.overlays.overview_active);
+        assert_eq!(state.overlays.overview_mode, ringo_ipc::OverviewMode::Closed);
+
+        // ToggleOverview toggles Closed <-> AllWorkspaces.
+        state.apply_ipc_command(ringo_ipc::CompositorCommand::ToggleOverview);
+        assert_eq!(state.overlays.overview_mode, ringo_ipc::OverviewMode::AllWorkspaces);
+        state.apply_ipc_command(ringo_ipc::CompositorCommand::ToggleOverview);
+        assert_eq!(state.overlays.overview_mode, ringo_ipc::OverviewMode::Closed);
+
+        // Legacy wire payload "standard" maps seamlessly to AllWorkspaces.
+        let legacy_cmd: ringo_ipc::CompositorCommand =
+            serde_json::from_str(r#"{"type":"set_overview_mode","payload":"standard"}"#).unwrap();
+        state.apply_ipc_command(legacy_cmd);
+        assert_eq!(state.overlays.overview_mode, ringo_ipc::OverviewMode::AllWorkspaces);
+    }
+
+    #[test]
+    fn all_workspaces_click_window_without_drag_focuses_and_exits_without_slide() {
         use smithay::backend::input::ButtonState;
 
         let (mut display, _el, mut state) = init_test_compositor();
@@ -4276,22 +4307,36 @@ mod tests {
         let dp2 = state.output_by_name("DP-2").unwrap();
         let geo = state.space.output_geometry(&dp2).unwrap();
         let (win_a, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
-        let (_win_b, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
+        let (win_b, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
+        state.apply_ipc_command(ringo_ipc::CompositorCommand::MoveWindowToWorkspace {
+            window_id: win_a,
+            workspace: 1,
+        });
+        assert_eq!(state.focused_window_id, Some(win_b));
+        assert_eq!(state.workspaces.active(), 0);
 
         state.apply_ipc_command(ringo_ipc::CompositorCommand::ToggleOverview);
-        assert!(state.overlays.overview_active);
+        assert_eq!(state.overlays.overview_mode, ringo_ipc::OverviewMode::AllWorkspaces);
 
-        let slot = crate::render::overlay::compute_overview_window_slot(
+        let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let snaps = state.workspaces.snapshots(&win_ws);
+        let grid = crate::render::overlay::compute_all_workspaces_grid(
             geo.size.w as f32,
             geo.size.h as f32,
-            0,
-            2,
-            900.0,
-            700.0,
+            &snaps,
+        );
+        let rw_a = state.windows.iter().find(|w| w.id == win_a).unwrap();
+        let ws_a = rw_a.workspace();
+        let rect_a = rw_a.meta.lock().unwrap().last_rect;
+        let cell_a = grid.cell_for_workspace(ws_a).unwrap();
+        let (ax, ay, aw, ah, _) = crate::render::overlay::compute_window_rect_in_cell(
+            cell_a,
+            rect_a,
+            ringo_ipc::RectI32::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h),
         );
         let start = (
-            geo.loc.x as f64 + (slot.px + slot.pw * 0.5) as f64,
-            geo.loc.y as f64 + (slot.py + slot.ph * 0.5) as f64,
+            geo.loc.x as f64 + (ax + aw * 0.5) as f64,
+            geo.loc.y as f64 + (ay + ah * 0.5) as f64,
         );
         state.pointer_location = start.into();
         crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 10);
@@ -4306,10 +4351,18 @@ mod tests {
         assert!(!state.overlays.overview_active);
         assert!(state.overlays.overview_drag.is_none());
         assert_eq!(state.focused_window_id, Some(win_a));
+        assert_eq!(state.workspaces.active(), 1);
+        assert!(
+            state
+                .animations
+                .workspace_progress_2d(std::time::Instant::now())
+                .is_none(),
+            "Clicking a window in 全体ビュー must zoom directly without workspace slide"
+        );
     }
 
     #[test]
-    fn overview_drag_window_to_workspace_pill_moves_window_and_keeps_overview_open() {
+    fn all_workspaces_drag_window_to_card_add_in_row_and_add_row_keeps_overview_open() {
         use smithay::backend::input::ButtonState;
 
         let (mut display, _el, mut state) = init_test_compositor();
@@ -4319,36 +4372,41 @@ mod tests {
         let (win_a, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
         let (win_b, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
         state.focus_window(win_a);
-        assert!(state.workspaces.len() >= 2, "trailing empty Desktop 2 should exist");
+        assert!(state.workspaces.len() >= 2);
 
         state.apply_ipc_command(ringo_ipc::CompositorCommand::ToggleOverview);
-        assert!(state.overlays.overview_active);
+        assert_eq!(state.overlays.overview_mode, ringo_ipc::OverviewMode::AllWorkspaces);
 
-        let slot = crate::render::overlay::compute_overview_window_slot(
+        // 1. Drag win_a onto Card 1 (empty trailing space in Row 0).
+        let win_ws0: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let snaps0 = state.workspaces.snapshots(&win_ws0);
+        let grid0 = crate::render::overlay::compute_all_workspaces_grid(
             geo.size.w as f32,
             geo.size.h as f32,
-            0,
-            2,
-            900.0,
-            700.0,
+            &snaps0,
         );
-        let start = (
-            geo.loc.x as f64 + (slot.px + slot.pw * 0.5) as f64,
-            geo.loc.y as f64 + (slot.py + slot.ph * 0.5) as f64,
+        let rect_a0 = state.windows.iter().find(|w| w.id == win_a).unwrap().meta.lock().unwrap().last_rect;
+        let cell0 = grid0.cell_for_workspace(0).unwrap();
+        let (ax0, ay0, aw0, ah0, _) = crate::render::overlay::compute_window_rect_in_cell(
+            cell0,
+            rect_a0,
+            ringo_ipc::RectI32::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h),
         );
-        let strip = crate::render::overlay::compute_overview_spaces_strip(
-            geo.size.w as f32,
-            state.workspaces.active_row_len(),
-        );
-        let (p1x, p1y, p1w, p1h) = strip.pill_rect(1);
-        let drop_pos = (
-            geo.loc.x as f64 + (p1x + p1w * 0.5) as f64,
-            geo.loc.y as f64 + (p1y + p1h * 0.5) as f64,
-        );
-
-        state.pointer_location = start.into();
+        let cell1 = grid0.cell_for_workspace(1).unwrap();
+        state.pointer_location = (
+            geo.loc.x as f64 + (ax0 + aw0 * 0.5) as f64,
+            geo.loc.y as f64 + (ay0 + ah0 * 0.5) as f64,
+        )
+            .into();
         crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 10);
-        move_pointer_to(&mut state, drop_pos, 20);
+        move_pointer_to(
+            &mut state,
+            (
+                geo.loc.x as f64 + (cell1.x + cell1.w * 0.5) as f64,
+                geo.loc.y as f64 + (cell1.y + cell1.h * 0.5) as f64,
+            ),
+            20,
+        );
         assert!(state.overlays.overview_drag.as_ref().is_some_and(|d| {
             d.dragging
                 && d.hovered_target
@@ -4357,14 +4415,11 @@ mod tests {
                         workspace: 1,
                     })
         }));
-
         crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 30);
-        assert!(state.overlays.overview_active, "dropping onto workspace pill keeps Overview open");
+        assert!(state.overlays.overview_active);
         assert!(state.overlays.overview_drag.is_none());
-        let ws_a = state.windows.iter().find(|w| w.id == win_a).unwrap().workspace();
-        let ws_b = state.windows.iter().find(|w| w.id == win_b).unwrap().workspace();
-        assert_eq!(ws_a, 1);
-        assert_eq!(ws_b, 0);
+        assert_eq!(state.windows.iter().find(|w| w.id == win_a).unwrap().workspace(), 1);
+        assert_eq!(state.windows.iter().find(|w| w.id == win_b).unwrap().workspace(), 0);
         assert_eq!(state.focused_window_id, Some(win_b));
         assert!(matches!(
             state.cursor_status,
@@ -4372,62 +4427,102 @@ mod tests {
                 smithay::input::pointer::CursorIcon::Default
             )
         ));
-    }
 
-    #[test]
-    fn overview_drag_window_to_add_space_pill_creates_workspace_and_moves_window() {
-        use smithay::backend::input::ButtonState;
-
-        let (mut display, _el, mut state) = init_test_compositor();
-        let mut client = TestWaylandClient::connect(&mut display, &mut state);
-        let dp2 = state.output_by_name("DP-2").unwrap();
-        let geo = state.space.output_geometry(&dp2).unwrap();
-        let (win_a, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
-        let initial_ws_len = state.workspaces.active_row_len();
-
-        state.apply_ipc_command(ringo_ipc::CompositorCommand::ToggleOverview);
-        let slot = crate::render::overlay::compute_overview_window_slot(
+        // 2. Drag win_a onto Row 1's right "+" button -> creates new space in Row 1 and moves win_a there.
+        let win_ws1: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let snaps1 = state.workspaces.snapshots(&win_ws1);
+        let grid1 = crate::render::overlay::compute_all_workspaces_grid(
             geo.size.w as f32,
             geo.size.h as f32,
-            0,
-            1,
-            900.0,
-            700.0,
+            &snaps1,
         );
-        let start = (
-            geo.loc.x as f64 + (slot.px + slot.pw * 0.5) as f64,
-            geo.loc.y as f64 + (slot.py + slot.ph * 0.5) as f64,
+        let rw_a1 = state.windows.iter().find(|w| w.id == win_a).unwrap();
+        let ws_a1 = rw_a1.workspace();
+        let rect_a1 = rw_a1.meta.lock().unwrap().last_rect;
+        let cell_a1 = grid1.cell_for_workspace(ws_a1).unwrap();
+        let (ax1, ay1, aw1, ah1, _) = crate::render::overlay::compute_window_rect_in_cell(
+            cell_a1,
+            rect_a1,
+            ringo_ipc::RectI32::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h),
         );
-        let strip = crate::render::overlay::compute_overview_spaces_strip(
-            geo.size.w as f32,
-            initial_ws_len,
+        let (_, r1_add_x, r1_add_y, r1_add_w, r1_add_h) = grid1.row_add_buttons[1];
+        state.pointer_location = (
+            geo.loc.x as f64 + (ax1 + aw1 * 0.5) as f64,
+            geo.loc.y as f64 + (ay1 + ah1 * 0.5) as f64,
+        )
+            .into();
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 40);
+        move_pointer_to(
+            &mut state,
+            (
+                geo.loc.x as f64 + (r1_add_x + r1_add_w * 0.5) as f64,
+                geo.loc.y as f64 + (r1_add_y + r1_add_h * 0.5) as f64,
+            ),
+            50,
         );
-        let (ax, ay, aw, ah) = strip.add_rect();
-        let drop_pos = (
-            geo.loc.x as f64 + (ax + aw * 0.5) as f64,
-            geo.loc.y as f64 + (ay + ah * 0.5) as f64,
-        );
-
-        state.pointer_location = start.into();
-        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 10);
-        move_pointer_to(&mut state, drop_pos, 20);
         assert!(state.overlays.overview_drag.as_ref().is_some_and(|d| {
             d.dragging
                 && d.hovered_target
-                    == Some(crate::render::overlay::OverviewDropTarget::NewWorkspace {
+                    == Some(crate::render::overlay::OverviewDropTarget::NewWorkspaceInRow {
+                        output_name: "DP-2".into(),
+                        row: 1,
+                    })
+        }));
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 60);
+        assert!(state.overlays.overview_active);
+        let ws_a2 = state.windows.iter().find(|w| w.id == win_a).unwrap().workspace();
+        assert_eq!(state.workspaces.coords_of(ws_a2).map(|(r, _)| r), Some(1));
+
+        // 3. Drag win_b (Row 0, active_row) onto bottom "+ 下に新しい段を追加" -> keeps Row 1 occupied and creates Row 2.
+        let win_ws2: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let snaps2 = state.workspaces.snapshots(&win_ws2);
+        let grid2 = crate::render::overlay::compute_all_workspaces_grid(
+            geo.size.w as f32,
+            geo.size.h as f32,
+            &snaps2,
+        );
+        let rw_b2 = state.windows.iter().find(|w| w.id == win_b).unwrap();
+        let ws_b2 = rw_b2.workspace();
+        let rect_b2 = rw_b2.meta.lock().unwrap().last_rect;
+        let cell_b2 = grid2.cell_for_workspace(ws_b2).unwrap();
+        let (bx2, by2, bw2, bh2, _) = crate::render::overlay::compute_window_rect_in_cell(
+            cell_b2,
+            rect_b2,
+            ringo_ipc::RectI32::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h),
+        );
+        let (arx, ary, arw, arh) = grid2.add_row_button;
+        state.pointer_location = (
+            geo.loc.x as f64 + (bx2 + bw2 * 0.5) as f64,
+            geo.loc.y as f64 + (by2 + bh2 * 0.5) as f64,
+        )
+            .into();
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 70);
+        move_pointer_to(
+            &mut state,
+            (
+                geo.loc.x as f64 + (arx + arw * 0.5) as f64,
+                geo.loc.y as f64 + (ary + arh * 0.5) as f64,
+            ),
+            80,
+        );
+        assert!(state.overlays.overview_drag.as_ref().is_some_and(|d| {
+            d.dragging
+                && d.hovered_target
+                    == Some(crate::render::overlay::OverviewDropTarget::NewWorkspaceRow {
                         output_name: "DP-2".into(),
                     })
         }));
-
-        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 30);
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 90);
         assert!(state.overlays.overview_active);
-        let ws_a = state.windows.iter().find(|w| w.id == win_a).unwrap().workspace();
-        assert_ne!(ws_a, 0, "window should have moved out of Desktop 1 into a new space");
-        assert!(ws_a < state.workspaces.len());
+        assert_eq!(state.workspaces.row_count(), 3);
+        let ws_a3 = state.windows.iter().find(|w| w.id == win_a).unwrap().workspace();
+        let ws_b3 = state.windows.iter().find(|w| w.id == win_b).unwrap().workspace();
+        assert_eq!(state.workspaces.coords_of(ws_a3).map(|(r, _)| r), Some(1));
+        assert_eq!(state.workspaces.coords_of(ws_b3).map(|(r, _)| r), Some(2));
     }
 
     #[test]
-    fn overview_drag_cancel_on_same_workspace_and_escape_keeps_window_in_place() {
+    fn all_workspaces_drag_cancel_on_empty_space_and_escape_keeps_window_in_place() {
         use smithay::backend::input::{ButtonState, KeyState};
         use smithay::input::keyboard::Keycode;
 
@@ -4438,41 +4533,50 @@ mod tests {
         let (win_a, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
 
         state.apply_ipc_command(ringo_ipc::CompositorCommand::ToggleOverview);
-        let slot = crate::render::overlay::compute_overview_window_slot(
+        let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let snaps = state.workspaces.snapshots(&win_ws);
+        let grid = crate::render::overlay::compute_all_workspaces_grid(
             geo.size.w as f32,
             geo.size.h as f32,
-            0,
-            1,
-            900.0,
-            700.0,
+            &snaps,
+        );
+        let rect_a = state.windows.iter().find(|w| w.id == win_a).unwrap().meta.lock().unwrap().last_rect;
+        let cell0 = grid.cell_for_workspace(0).unwrap();
+        let (ax, ay, aw, ah, _) = crate::render::overlay::compute_window_rect_in_cell(
+            cell0,
+            rect_a,
+            ringo_ipc::RectI32::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h),
         );
         let start = (
-            geo.loc.x as f64 + (slot.px + slot.pw * 0.5) as f64,
-            geo.loc.y as f64 + (slot.py + slot.ph * 0.5) as f64,
+            geo.loc.x as f64 + (ax + aw * 0.5) as f64,
+            geo.loc.y as f64 + (ay + ah * 0.5) as f64,
         );
 
-        // Dragging onto empty space and releasing keeps window on workspace 0.
+        // Dragging onto empty margin outside any cell and releasing keeps window on workspace 0.
         state.pointer_location = start.into();
         crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 10);
-        move_pointer_to(&mut state, (start.0 + 120.0, start.1 + 40.0), 20);
+        move_pointer_to(
+            &mut state,
+            (geo.loc.x as f64 + 68.0, geo.loc.y as f64 + geo.size.h as f64 - 16.0),
+            20,
+        );
         assert!(state.overlays.overview_drag.as_ref().is_some_and(|d| d.dragging));
         crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 30);
         assert!(state.overlays.overview_active);
         assert_eq!(state.windows.iter().find(|w| w.id == win_a).unwrap().workspace(), 0);
 
-        // Pressing Escape while actively dragging cancels only the drag, keeping Overview open.
-        let strip = crate::render::overlay::compute_overview_spaces_strip(
-            geo.size.w as f32,
-            state.workspaces.active_row_len(),
-        );
-        let (p1x, p1y, p1w, p1h) = strip.pill_rect(1);
-        let pill1 = (
-            geo.loc.x as f64 + (p1x + p1w * 0.5) as f64,
-            geo.loc.y as f64 + (p1y + p1h * 0.5) as f64,
-        );
+        // Pressing Escape while actively dragging cancels only the drag, keeping 全体ビュー open.
+        let cell1 = grid.cell_for_workspace(1).unwrap();
         state.pointer_location = start.into();
         crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 40);
-        move_pointer_to(&mut state, pill1, 50);
+        move_pointer_to(
+            &mut state,
+            (
+                geo.loc.x as f64 + (cell1.x + cell1.w * 0.5) as f64,
+                geo.loc.y as f64 + (cell1.y + cell1.h * 0.5) as f64,
+            ),
+            50,
+        );
         assert!(state.overlays.overview_drag.as_ref().is_some_and(|d| d.dragging));
 
         // Escape (evdev 1 -> xkb keycode 9).
@@ -4482,21 +4586,19 @@ mod tests {
         assert_eq!(state.windows.iter().find(|w| w.id == win_a).unwrap().workspace(), 0);
         crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 70);
 
-        // Second Escape exits Overview.
+        // Second Escape exits 全体ビュー.
         crate::input::process_keyboard_key(&mut state, Keycode::new(9), KeyState::Pressed, 80);
         assert!(!state.overlays.overview_active);
     }
 
     #[test]
-    fn overview_drag_window_across_dual_monitors_moves_to_target_monitor_workspace() {
+    fn all_workspaces_drag_window_across_dual_monitors_moves_to_target_monitor_workspace() {
         use smithay::backend::input::ButtonState;
 
         let (mut display, _el, mut state) = init_dual_monitor_test_compositor();
         let mut client = TestWaylandClient::connect(&mut display, &mut state);
         let dp2 = state.output_by_name("DP-2").unwrap();
-        let dp3 = state.output_by_name("DP-3").unwrap();
         let geo2 = state.space.output_geometry(&dp2).unwrap();
-        let geo3 = state.space.output_geometry(&dp3).unwrap();
         let ws_dp2 = state.workspace_for_output("DP-2");
         let ws_dp3 = state.workspace_for_output("DP-3");
         assert_ne!(ws_dp2, ws_dp3);
@@ -4506,31 +4608,41 @@ mod tests {
         assert_eq!(state.windows.iter().find(|w| w.id == win_a).unwrap().workspace(), ws_dp2);
 
         state.apply_ipc_command(ringo_ipc::CompositorCommand::ToggleOverview);
-        let slot = crate::render::overlay::compute_overview_window_slot(
+        let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let snaps = state.workspaces.snapshots(&win_ws);
+        let grid = crate::render::overlay::compute_all_workspaces_grid(
             geo2.size.w as f32,
             geo2.size.h as f32,
-            0,
-            1,
-            900.0,
-            700.0,
+            &snaps,
         );
-        let start = (
-            geo2.loc.x as f64 + (slot.px + slot.pw * 0.5) as f64,
-            geo2.loc.y as f64 + (slot.py + slot.ph * 0.5) as f64,
+        let rect_a = state.windows.iter().find(|w| w.id == win_a).unwrap().meta.lock().unwrap().last_rect;
+        let cell_src = grid.cell_for_workspace(ws_dp2).unwrap();
+        let (ax, ay, aw, ah, _) = crate::render::overlay::compute_window_rect_in_cell(
+            cell_src,
+            rect_a,
+            ringo_ipc::RectI32::new(geo2.loc.x, geo2.loc.y, geo2.size.w, geo2.size.h),
         );
-        let drop_on_dp3 = (
-            geo3.loc.x as f64 + geo3.size.w as f64 * 0.5,
-            geo3.loc.y as f64 + geo3.size.h as f64 * 0.55,
-        );
+        let cell_dst = grid.cell_for_workspace(ws_dp3).unwrap();
 
-        state.pointer_location = start.into();
+        state.pointer_location = (
+            geo2.loc.x as f64 + (ax + aw * 0.5) as f64,
+            geo2.loc.y as f64 + (ay + ah * 0.5) as f64,
+        )
+            .into();
         crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 10);
-        move_pointer_to(&mut state, drop_on_dp3, 20);
+        move_pointer_to(
+            &mut state,
+            (
+                geo2.loc.x as f64 + (cell_dst.x + cell_dst.w * 0.5) as f64,
+                geo2.loc.y as f64 + (cell_dst.y + cell_dst.h * 0.5) as f64,
+            ),
+            20,
+        );
         assert!(state.overlays.overview_drag.as_ref().is_some_and(|d| {
             d.dragging
                 && d.hovered_target
-                    == Some(crate::render::overlay::OverviewDropTarget::MonitorWorkspace {
-                        output_name: "DP-3".into(),
+                    == Some(crate::render::overlay::OverviewDropTarget::Workspace {
+                        output_name: "DP-2".into(),
                         workspace: ws_dp3,
                     })
         }));
@@ -4544,7 +4656,7 @@ mod tests {
     }
 
     #[test]
-    fn overview_add_row_downward_and_add_horizontal_spaces_in_new_row() {
+    fn all_workspaces_click_add_in_row_add_row_and_select_card_buttons() {
         use smithay::backend::input::ButtonState;
 
         let (mut display, _el, mut state) = init_test_compositor();
@@ -4556,17 +4668,20 @@ mod tests {
         let initial_r0_len = state.workspaces.row_len(0);
 
         state.apply_ipc_command(ringo_ipc::CompositorCommand::ToggleOverview);
-        assert_eq!(state.overlays.overview_mode, ringo_ipc::OverviewMode::Standard);
+        assert_eq!(state.overlays.overview_mode, ringo_ipc::OverviewMode::AllWorkspaces);
 
-        // Click downward "+" in left vertical strip to add Row 3 (after startup Rows 1 and 2).
-        let vstrip = crate::render::overlay::compute_overview_vertical_strip(
+        // 1. Click bottom "+ 下に新しい段を追加" -> adds Row 2 (3rd row) and switches to it.
+        let win_ws0: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let snaps0 = state.workspaces.snapshots(&win_ws0);
+        let grid0 = crate::render::overlay::compute_all_workspaces_grid(
+            geo.size.w as f32,
             geo.size.h as f32,
-            state.workspaces.row_count(),
+            &snaps0,
         );
-        let (ax, ay, aw, ah) = vstrip.add_rect();
+        let (arx, ary, arw, arh) = grid0.add_row_button;
         state.pointer_location = (
-            geo.loc.x as f64 + (ax + aw * 0.5) as f64,
-            geo.loc.y as f64 + (ay + ah * 0.5) as f64,
+            geo.loc.x as f64 + (arx + arw * 0.5) as f64,
+            geo.loc.y as f64 + (ary + arh * 0.5) as f64,
         )
             .into();
         crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 10);
@@ -4576,15 +4691,18 @@ mod tests {
         assert_eq!(state.workspaces.active_row(), 2);
         assert_eq!(state.workspaces.row_len(2), 1);
 
-        // Click right "+" in top horizontal strip -> adds horizontal space inside Row 3 only!
-        let strip = crate::render::overlay::compute_overview_spaces_strip(
+        // 2. Click Row 2's right "+" button -> adds horizontal space inside Row 2 only.
+        let win_ws1: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let snaps1 = state.workspaces.snapshots(&win_ws1);
+        let grid1 = crate::render::overlay::compute_all_workspaces_grid(
             geo.size.w as f32,
-            state.workspaces.active_row_len(),
+            geo.size.h as f32,
+            &snaps1,
         );
-        let (hx, hy, hw, hh) = strip.add_rect();
+        let (_, r2_add_x, r2_add_y, r2_add_w, r2_add_h) = grid1.row_add_buttons[2];
         state.pointer_location = (
-            geo.loc.x as f64 + (hx + hw * 0.5) as f64,
-            geo.loc.y as f64 + (hy + hh * 0.5) as f64,
+            geo.loc.x as f64 + (r2_add_x + r2_add_w * 0.5) as f64,
+            geo.loc.y as f64 + (r2_add_y + r2_add_h * 0.5) as f64,
         )
             .into();
         crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 20);
@@ -4594,239 +4712,8 @@ mod tests {
         assert_eq!(state.workspaces.active_col(), 1);
         assert_eq!(state.workspaces.row_len(2), 2);
         assert_eq!(state.workspaces.row_len(0), initial_r0_len);
-    }
 
-    #[test]
-    fn overview_left_strip_row_switch_syncs_top_horizontal_strip() {
-        use smithay::backend::input::ButtonState;
-
-        let (mut display, _el, mut state) = init_test_compositor();
-        let mut client = TestWaylandClient::connect(&mut display, &mut state);
-        let dp2 = state.output_by_name("DP-2").unwrap();
-        let geo = state.space.output_geometry(&dp2).unwrap();
-
-        // Row 0: window on Col 0 creates trailing Col 1 -> switch to Col 1 (2 spaces, active_col = 1).
-        let (_w0, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
-        state.apply_ipc_command(ringo_ipc::CompositorCommand::StepWorkspace(1));
-        assert_eq!(state.workspaces.active_row(), 0);
-        assert_eq!(state.workspaces.active_col(), 1);
-        assert_eq!(state.workspaces.row_len(0), 2);
-
-        // Row 1 (startup row 2): windows on Col 0 and Col 1 create 3 spaces -> switch to Col 2 (3 spaces, active_col = 2).
-        state.apply_ipc_command(ringo_ipc::CompositorCommand::SwitchWorkspaceRow(1));
-        let (_w1, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
-        state.apply_ipc_command(ringo_ipc::CompositorCommand::StepWorkspace(1));
-        let (_w2, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
-        state.apply_ipc_command(ringo_ipc::CompositorCommand::StepWorkspace(1));
-        assert_eq!(state.workspaces.active_row(), 1);
-        assert_eq!(state.workspaces.active_col(), 2);
-        assert_eq!(state.workspaces.row_len(1), 3);
-
-        state.apply_ipc_command(ringo_ipc::CompositorCommand::ToggleOverview);
-        let vstrip = crate::render::overlay::compute_overview_vertical_strip(
-            geo.size.h as f32,
-            state.workspaces.row_count(),
-        );
-
-        // Click Row 0 card in left strip -> syncs top strip to Row 0 (2 spaces, active_col = 1).
-        let (r0x, r0y, r0w, r0h) = vstrip.pill_rect(0);
-        state.pointer_location = (
-            geo.loc.x as f64 + (r0x + r0w * 0.5) as f64,
-            geo.loc.y as f64 + (r0y + r0h * 0.5) as f64,
-        )
-            .into();
-        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 10);
-        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 12);
-        assert_eq!(state.workspaces.active_row(), 0);
-        assert_eq!(state.workspaces.active_col(), 1);
-        assert_eq!(state.workspaces.active_row_len(), 2);
-
-        // Click Col 0 in top strip -> updates Row 0's active_col to 0.
-        let top_r0 = crate::render::overlay::compute_overview_spaces_strip(
-            geo.size.w as f32,
-            state.workspaces.active_row_len(),
-        );
-        let (p0x, p0y, p0w, p0h) = top_r0.pill_rect(0);
-        state.pointer_location = (
-            geo.loc.x as f64 + (p0x + p0w * 0.5) as f64,
-            geo.loc.y as f64 + (p0y + p0h * 0.5) as f64,
-        )
-            .into();
-        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 20);
-        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 22);
-        assert_eq!(state.workspaces.active_row(), 0);
-        assert_eq!(state.workspaces.active_col(), 0);
-
-        // Click Row 1 card in left strip -> syncs back to Row 1 (3 spaces, remembered active_col = 2).
-        let (r1x, r1y, r1w, r1h) = vstrip.pill_rect(1);
-        state.pointer_location = (
-            geo.loc.x as f64 + (r1x + r1w * 0.5) as f64,
-            geo.loc.y as f64 + (r1y + r1h * 0.5) as f64,
-        )
-            .into();
-        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 30);
-        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 32);
-        assert_eq!(state.workspaces.active_row(), 1);
-        assert_eq!(state.workspaces.active_col(), 2);
-        assert_eq!(state.workspaces.active_row_len(), 3);
-    }
-
-    #[test]
-    fn overview_drag_window_to_left_strip_add_row_and_row_card() {
-        use smithay::backend::input::ButtonState;
-
-        let (mut display, _el, mut state) = init_test_compositor();
-        let mut client = TestWaylandClient::connect(&mut display, &mut state);
-        let dp2 = state.output_by_name("DP-2").unwrap();
-        let geo = state.space.output_geometry(&dp2).unwrap();
-        let (win_a, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
-        let (win_b, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
-
-        state.apply_ipc_command(ringo_ipc::CompositorCommand::ToggleOverview);
-
-        // Drag win_a onto left strip's downward "+" button -> creates Row 2 (3rd row) and moves win_a there.
-        let slot_a = crate::render::overlay::compute_overview_window_slot(
-            geo.size.w as f32,
-            geo.size.h as f32,
-            0,
-            2,
-            900.0,
-            700.0,
-        );
-        let start_a = (
-            geo.loc.x as f64 + (slot_a.px + slot_a.pw * 0.5) as f64,
-            geo.loc.y as f64 + (slot_a.py + slot_a.ph * 0.5) as f64,
-        );
-        let vstrip1 = crate::render::overlay::compute_overview_vertical_strip(
-            geo.size.h as f32,
-            state.workspaces.row_count(),
-        );
-        let (ax, ay, aw, ah) = vstrip1.add_rect();
-        let drop_add_row = (
-            geo.loc.x as f64 + (ax + aw * 0.5) as f64,
-            geo.loc.y as f64 + (ay + ah * 0.5) as f64,
-        );
-
-        state.pointer_location = start_a.into();
-        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 10);
-        move_pointer_to(&mut state, drop_add_row, 20);
-        assert!(state.overlays.overview_drag.as_ref().is_some_and(|d| {
-            d.dragging
-                && d.hovered_target
-                    == Some(crate::render::overlay::OverviewDropTarget::NewWorkspaceRow {
-                        output_name: "DP-2".into(),
-                    })
-        }));
-        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 30);
-
-        assert!(state.overlays.overview_active);
-        assert_eq!(state.workspaces.row_count(), 3);
-        let ws_a = state.windows.iter().find(|w| w.id == win_a).unwrap().workspace();
-        assert_eq!(state.workspaces.coords_of(ws_a).map(|(r, _)| r), Some(2));
-
-        // Now drag win_b (the sole remaining window on Row 0) onto Row 2's card in left strip.
-        let slot_b = crate::render::overlay::compute_overview_window_slot(
-            geo.size.w as f32,
-            geo.size.h as f32,
-            0,
-            1,
-            900.0,
-            700.0,
-        );
-        let start_b = (
-            geo.loc.x as f64 + (slot_b.px + slot_b.pw * 0.5) as f64,
-            geo.loc.y as f64 + (slot_b.py + slot_b.ph * 0.5) as f64,
-        );
-        let vstrip2 = crate::render::overlay::compute_overview_vertical_strip(geo.size.h as f32, 3);
-        let (r2x, r2y, r2w, r2h) = vstrip2.pill_rect(2);
-        let drop_row2 = (
-            geo.loc.x as f64 + (r2x + r2w * 0.5) as f64,
-            geo.loc.y as f64 + (r2y + r2h * 0.5) as f64,
-        );
-        state.pointer_location = start_b.into();
-        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 40);
-        move_pointer_to(&mut state, drop_row2, 50);
-        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 60);
-
-        let ws_b = state.windows.iter().find(|w| w.id == win_b).unwrap().workspace();
-        assert_eq!(state.workspaces.coords_of(ws_b).map(|(r, _)| r), Some(2));
-    }
-
-    #[test]
-    fn super_double_tap_opens_all_workspaces_view_and_supports_select_and_drag() {
-        use smithay::backend::input::ButtonState;
-        use std::time::{Duration, Instant};
-
-        let (mut display, _el, mut state) = init_test_compositor();
-        let mut client = TestWaylandClient::connect(&mut display, &mut state);
-        let dp2 = state.output_by_name("DP-2").unwrap();
-        let geo = state.space.output_geometry(&dp2).unwrap();
-        let (win_a, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
-        state.apply_ipc_command(ringo_ipc::CompositorCommand::SwitchWorkspaceRow(1));
-        let (win_b, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 700);
-        state.apply_ipc_command(ringo_ipc::CompositorCommand::SwitchWorkspaceRow(0));
-        assert_eq!(state.workspaces.row_count(), 2);
-
-        // Slow second tap (> 380ms) closes Standard instead of opening AllWorkspaces.
-        let t0 = Instant::now();
-        state.handle_super_tap_at(t0);
-        assert_eq!(state.overlays.overview_mode, ringo_ipc::OverviewMode::Standard);
-        state.handle_super_tap_at(t0 + Duration::from_millis(500));
-        assert_eq!(state.overlays.overview_mode, ringo_ipc::OverviewMode::Closed);
-
-        // Rapid double tap (<= 380ms) promotes Standard -> AllWorkspaces!
-        let t1 = t0 + Duration::from_millis(600);
-        state.handle_super_tap_at(t1);
-        assert_eq!(state.overlays.overview_mode, ringo_ipc::OverviewMode::Standard);
-        state.handle_super_tap_at(t1 + Duration::from_millis(160));
-        assert_eq!(state.overlays.overview_mode, ringo_ipc::OverviewMode::AllWorkspaces);
-
-        // Drag win_a from its Row 0 cell onto Row 1's trailing empty cell in AllWorkspaces.
-        let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
-        let snaps = state.workspaces.snapshots(&win_ws);
-        let grid = crate::render::overlay::compute_all_workspaces_grid(
-            geo.size.w as f32,
-            geo.size.h as f32,
-            &snaps,
-        );
-        let rw_a = state.windows.iter().find(|w| w.id == win_a).unwrap();
-        let ws_a0 = rw_a.workspace();
-        let rect_a = rw_a.meta.lock().unwrap().last_rect;
-        let cell_a = grid.cell_for_workspace(ws_a0).unwrap();
-        let (ax, ay, aw, ah, _) = crate::render::overlay::compute_window_rect_in_cell(
-            cell_a,
-            rect_a,
-            ringo_ipc::RectI32::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h),
-        );
-        let ws_b = state.windows.iter().find(|w| w.id == win_b).unwrap().workspace();
-        let target_r1_empty = state
-            .workspaces
-            .flat_index(1, 1)
-            .filter(|&idx| idx != ws_b)
-            .unwrap_or_else(|| state.workspaces.flat_index(1, 0).unwrap());
-        let target_cell = grid.cell_for_workspace(target_r1_empty).unwrap();
-
-        state.pointer_location = (
-            geo.loc.x as f64 + (ax + aw * 0.5) as f64,
-            geo.loc.y as f64 + (ay + ah * 0.5) as f64,
-        )
-            .into();
-        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 10);
-        move_pointer_to(
-            &mut state,
-            (
-                geo.loc.x as f64 + (target_cell.x + target_cell.w * 0.5) as f64,
-                geo.loc.y as f64 + (target_cell.y + target_cell.h * 0.5) as f64,
-            ),
-            20,
-        );
-        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 30);
-
-        assert_eq!(state.overlays.overview_mode, ringo_ipc::OverviewMode::AllWorkspaces);
-        let ws_a1 = state.windows.iter().find(|w| w.id == win_a).unwrap().workspace();
-        assert_eq!(state.workspaces.coords_of(ws_a1).map(|(r, _)| r), Some(1));
-
-        // Clicking an empty card switches to it and closes AllWorkspaces.
+        // 3. Clicking Row 0 Col 1 empty card switches to it and closes 全体ビュー without slide.
         let win_ws2: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
         let snaps2 = state.workspaces.snapshots(&win_ws2);
         let grid2 = crate::render::overlay::compute_all_workspaces_grid(
@@ -4834,17 +4721,25 @@ mod tests {
             geo.size.h as f32,
             &snaps2,
         );
-        let r0_cell = grid2.cell_for_workspace(0).unwrap();
+        let target_ws = state.workspaces.flat_index(0, 1).unwrap();
+        let target_cell = grid2.cell_for_workspace(target_ws).unwrap();
         state.pointer_location = (
-            geo.loc.x as f64 + (r0_cell.x + r0_cell.w * 0.5) as f64,
-            geo.loc.y as f64 + (r0_cell.y + r0_cell.h * 0.5) as f64,
+            geo.loc.x as f64 + (target_cell.x + target_cell.w * 0.5) as f64,
+            geo.loc.y as f64 + (target_cell.y + target_cell.h * 0.5) as f64,
         )
             .into();
-        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 40);
-        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 42);
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 30);
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 32);
 
         assert_eq!(state.overlays.overview_mode, ringo_ipc::OverviewMode::Closed);
         assert_eq!(state.workspaces.active_row(), 0);
+        assert_eq!(state.workspaces.active_col(), 1);
+        assert!(
+            state
+                .animations
+                .workspace_progress_2d(std::time::Instant::now())
+                .is_none()
+        );
     }
 
     #[test]

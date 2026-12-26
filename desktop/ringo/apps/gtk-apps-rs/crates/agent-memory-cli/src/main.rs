@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use agent_memory_core::adapters::{self, project_key, SOURCE_ORDER};
+use agent_memory_core::graph::{GraphBuildOptions, GraphData, GraphEdge, GraphNode};
 use agent_memory_core::index::{load_config, Index};
 use agent_memory_core::install::{Wiring, AGENTS};
 use agent_memory_core::notes;
@@ -17,7 +18,7 @@ use agent_memory_core::transfer::{self, ConflictPolicy, ExportOptions, ImportOpt
 
 fn print_help() {
     println!(
-        "usage: agent-memory [-h] [--version] {{search,show,list,save,forget,export,import,stats,reindex,mcp,hook,recall,install,uninstall,doctor}} ...\n\n\
+        "usage: agent-memory [-h] [--version] {{search,show,list,save,forget,export,import,graph,stats,reindex,mcp,hook,recall,install,uninstall,doctor}} ...\n\n\
          このPCのエージェント間で記憶を共有する道具\n\n\
          commands:\n\
            search      記憶を検索する\n\
@@ -27,6 +28,7 @@ fn print_help() {
            forget      共有ノートを取り消す\n\
            export      共有記憶を JSON ファイルへエクスポートする\n\
            import      エクスポートした記憶データをインポートする\n\
+           graph       記憶の関連グラフを表示・出力する\n\
            stats       索引の統計を表示する\n\
            reindex     索引を更新する\n\
            mcp         MCP サーバーを起動する\n\
@@ -483,6 +485,140 @@ fn cmd_import(args: &[String], paths: &Paths) -> Result<i32, AppError> {
     Ok(0)
 }
 
+fn cmd_graph(args: &[String], paths: &Paths) -> Result<i32, AppError> {
+    let mut opts = GraphBuildOptions::default();
+    let mut as_json = false;
+    let mut center: Option<String> = None;
+    let mut depth: usize = 2;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            "--no-related" => opts.include_related = false,
+            "--include-unresolved" => opts.include_unresolved = true,
+            "--include-projects" => opts.include_projects = true,
+            "--center" => {
+                center = Some(require_val(args, &mut i, "--center").map_err(AppError::Note)?);
+            }
+            "--depth" => {
+                let v = require_val(args, &mut i, "--depth").map_err(AppError::Note)?;
+                depth = v
+                    .parse::<usize>()
+                    .map_err(|_| AppError::Note(format!("--depth が不正です: {v}")))?
+                    .clamp(1, 8);
+            }
+            "-h" | "--help" => {
+                println!(
+                    "usage: agent-memory graph [--json] [--no-related] [--include-unresolved] [--include-projects] [--center ID] [--depth N]"
+                );
+                return Ok(0);
+            }
+            other => return Err(AppError::Note(format!("未知の引数です: {other}"))),
+        }
+        i += 1;
+    }
+
+    let idx = Index::open(paths)?;
+    idx.refresh(false, true)?;
+    let graph = GraphData::build_from_index(&idx, &opts)?;
+
+    if let Some(cid) = center {
+        let Some(cidx) = graph.index_of(&cid) else {
+            return Err(AppError::Note(format!("ノードが見つかりません: {cid}")));
+        };
+        let sub = graph.local_subgraph(cidx, depth, true, true, |_| true);
+        if as_json {
+            let mut old_to_new = std::collections::HashMap::new();
+            let mut nodes: Vec<GraphNode> = Vec::new();
+            for (old_i, n) in graph.nodes.iter().enumerate() {
+                if sub.contains(&old_i) {
+                    old_to_new.insert(old_i, nodes.len());
+                    nodes.push(n.clone());
+                }
+            }
+            let edges: Vec<GraphEdge> = graph
+                .edges
+                .iter()
+                .filter_map(|e| {
+                    let s = *old_to_new.get(&e.source)?;
+                    let t = *old_to_new.get(&e.target)?;
+                    Some(GraphEdge {
+                        source: s,
+                        target: t,
+                        kind: e.kind,
+                        weight: e.weight,
+                    })
+                })
+                .collect();
+            let sub_graph = GraphData { nodes, edges };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&sub_graph).unwrap_or_else(|_| "{}".into())
+            );
+        } else {
+            let cnode = &graph.nodes[cidx];
+            let (out_links, in_links) = graph.neighbors(cidx);
+            println!(
+                "中心: {} ({})  [深さ {} / 部分グラフ {} ノード]",
+                cnode.id,
+                cnode.title,
+                depth,
+                sub.len()
+            );
+            println!("  発リンク ({}):", out_links.len());
+            for (ti, kind, w) in out_links {
+                let tn = &graph.nodes[ti];
+                println!(
+                    "    -> [{}] {} ({}) w={:.2}",
+                    kind.as_str(),
+                    tn.id,
+                    tn.title,
+                    w
+                );
+            }
+            println!("  被リンク ({}):", in_links.len());
+            for (si, kind, w) in in_links {
+                let sn = &graph.nodes[si];
+                println!(
+                    "    <- [{}] {} ({}) w={:.2}",
+                    kind.as_str(),
+                    sn.id,
+                    sn.title,
+                    w
+                );
+            }
+        }
+        return Ok(0);
+    }
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&graph).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        let st = graph.stats();
+        println!(
+            "ノード: {} 件 / リンク: {} 件 / 孤立: {} 件 / 連結成分: {}",
+            st.total_nodes, st.total_edges, st.isolated_nodes, st.connected_components
+        );
+        if !st.edges_by_kind.is_empty() {
+            println!("リンク内訳:");
+            for (k, v) in &st.edges_by_kind {
+                println!("  {k}: {v}");
+            }
+        }
+        if !st.top_hubs.is_empty() {
+            println!("ハブ上位:");
+            for (id, title, deg) in &st.top_hubs {
+                println!("  {deg:>3}  {id} ({title})");
+            }
+        }
+    }
+    Ok(0)
+}
+
 fn cmd_stats(args: &[String], paths: &Paths) -> Result<i32, AppError> {
     let as_json = args.iter().any(|a| a == "--json");
     let idx = Index::open(paths)?;
@@ -814,6 +950,7 @@ fn run(args: &[String]) -> i32 {
                 "forget" => cmd_forget(rest, &paths),
                 "export" => cmd_export(rest, &paths),
                 "import" => cmd_import(rest, &paths),
+                "graph" => cmd_graph(rest, &paths),
                 "stats" => cmd_stats(rest, &paths),
                 "reindex" => cmd_reindex(rest, &paths),
                 "recall" => cmd_recall(rest, &paths),
@@ -933,5 +1070,50 @@ mod tests {
         .unwrap();
         assert_eq!(rc, 0);
         assert!(dst.notes().join("cli-note-imported.md").is_file());
+    }
+
+    #[test]
+    fn cli_graph_builds_summary_json_and_center() {
+        let (_t, paths) = make_paths();
+        notes::save_note(
+            &paths,
+            "node-a",
+            "Node A",
+            "References [[node-b]]",
+            "project",
+            "/etc/nixos",
+            "user",
+            &[],
+        )
+        .unwrap();
+        notes::save_note(
+            &paths,
+            "node-b",
+            "Node B",
+            "Target body",
+            "project",
+            "/etc/nixos",
+            "user",
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(cmd_graph(&[], &paths).unwrap(), 0);
+        assert_eq!(cmd_graph(&["--json".into()], &paths).unwrap(), 0);
+        assert_eq!(
+            cmd_graph(
+                &[
+                    "--center".into(),
+                    "shared:node-a".into(),
+                    "--depth".into(),
+                    "1".into(),
+                    "--json".into(),
+                ],
+                &paths,
+            )
+            .unwrap(),
+            0
+        );
+        assert!(cmd_graph(&["--unknown-flag".into()], &paths).is_err());
     }
 }

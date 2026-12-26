@@ -13,7 +13,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::panel::{LEFT_BAR_WIDTH, PANEL_HEIGHT};
-use crate::widgets::{compute_widget_geometry, WidgetItem};
+use crate::widgets::{WidgetItem, WidgetWorkArea, CELL_STRIDE};
 
 const DOCK_RESERVE_FIXED: f64 = 86.0;
 const DOCK_RESERVE_FLOAT: f64 = 16.0;
@@ -1292,6 +1292,23 @@ pub fn save_widget_layout(items: &[WidgetItem]) -> Result<(), String> {
     Ok(())
 }
 
+/// Persists `/org/ringo/shell/extensions/desktop/widgets/auto-align` as a bare GVariant boolean.
+pub fn save_widget_auto_align(enabled: bool) -> Result<(), String> {
+    let val = if enabled { "true" } else { "false" };
+    let status = Command::new("dconf")
+        .args([
+            "write",
+            "/org/ringo/shell/extensions/desktop/widgets/auto-align",
+            val,
+        ])
+        .status()
+        .map_err(|e| format!("dconf write の起動に失敗しました: {e}"))?;
+    if !status.success() {
+        return Err("ウィジェットの自動整列設定の保存に失敗しました".to_string());
+    }
+    Ok(())
+}
+
 /// Persists updated world-clock zones to `/org/ringo/shell/extensions/desktop/widgets/world-zones`.
 pub fn save_world_zones(zones: &[String]) -> Result<(), String> {
     let inner = zones
@@ -1323,41 +1340,34 @@ pub fn find_free_widget_slot(
     mon_h: f64,
     dock_fixed: bool,
 ) -> (f64, f64) {
+    let area = WidgetWorkArea::compute(mon_w, mon_h, dock_fixed);
     let existing_rects: Vec<(f64, f64, f64, f64)> = existing
         .iter()
         .filter(|w| w.monitor == monitor_idx)
-        .map(|w| compute_widget_geometry(w, mon_w, mon_h, dock_fixed))
+        .map(|w| area.normalized_to_pixel(&w.size, w.x, w.y))
         .collect();
 
-    let area_y = PANEL_HEIGHT as f64;
-    let dock_reserve = if dock_fixed { 69.0 } else { 0.0 };
-    let area_w = mon_w.max(320.0);
-    let area_h = (mon_h - area_y - dock_reserve).max(200.0);
-    let card_w = if size == "medium" { 352.0 } else { 168.0 };
-    let card_h = 168.0;
-    let gap = 16.0;
-    let travel_x = (area_w - card_w - 2.0 * gap).max(1.0);
-    let travel_y = (area_h - card_h - 2.0 * gap).max(1.0);
+    let (card_w, card_h) = area.card_dims(size);
+    let span = area.col_span(size);
+    let max_col = (area.grid_cols - span).max(0);
 
-    let step_x = 184.0;
-    let step_y = 184.0;
-    let max_cols = ((area_w - gap) / step_x).floor().max(1.0) as i32;
-    let max_rows = ((area_h - gap) / step_y).floor().max(1.0) as i32;
-
-    for col in 0..max_cols {
-        for row in 0..max_rows {
-            let px = gap + col as f64 * step_x;
-            let py = area_y + gap + row as f64 * step_y;
-            if px + card_w > area_w - gap + 1.0 || py + card_h > area_y + area_h - gap + 1.0 {
+    for col in 0..=max_col {
+        for row in 0..area.grid_rows {
+            let px = area.left + col as f64 * CELL_STRIDE;
+            let py = area.top + row as f64 * CELL_STRIDE;
+            if px + card_w > area.left + area.usable_w + 1.0
+                || py + card_h > area.top + area.usable_h + 1.0
+            {
                 continue;
             }
             let collides = existing_rects.iter().any(|&(ex, ey, ew, eh)| {
-                px < ex + ew + 4.0 && px + card_w + 4.0 > ex && py < ey + eh + 4.0 && py + card_h + 4.0 > ey
+                px < ex + ew + 4.0
+                    && px + card_w + 4.0 > ex
+                    && py < ey + eh + 4.0
+                    && py + card_h + 4.0 > ey
             });
             if !collides {
-                let nx = ((px - gap) / travel_x).clamp(0.0, 1.0);
-                let ny = ((py - (area_y + gap)) / travel_y).clamp(0.0, 1.0);
-                return (nx, ny);
+                return area.pixel_to_normalized(size, px, py);
             }
         }
     }
@@ -1949,5 +1959,13 @@ mod tests {
         }];
         let (nx, ny) = find_free_widget_slot(&existing, 0, "small", 1920.0, 1080.0, true);
         assert!(nx > 0.0 || ny > 0.1, "new widget must not overlap (0,0)");
+        let area = WidgetWorkArea::compute(1920.0, 1080.0, true);
+        let (px, py, cw, ch) = area.normalized_to_pixel("small", nx, ny);
+        let (ex, ey, ew, eh) = area.normalized_to_pixel("small", 0.0, 0.0);
+        assert!(px >= 48.0 && py >= 48.0);
+        assert!(
+            px + cw <= ex || px >= ex + ew || py + ch <= ey || py >= ey + eh,
+            "returned slot ({px}, {py}) overlaps first card ({ex}, {ey})"
+        );
     }
 }

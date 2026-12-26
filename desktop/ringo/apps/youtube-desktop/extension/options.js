@@ -17,7 +17,7 @@
     const s = el('status');
     if(s){
       s.textContent = text;
-      s.className = isError ? 'error' : '';
+      s.className = isError ? 'error' : (text ? 'ok' : '');
     }
   }
 

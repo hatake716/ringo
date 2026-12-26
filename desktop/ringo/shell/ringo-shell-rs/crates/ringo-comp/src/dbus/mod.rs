@@ -23,16 +23,44 @@ use zbus::zvariant::OwnedValue;
 
 use crate::state::DbusToCompEvent;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputModeInfo {
+    pub width: i32,
+    pub height: i32,
+    pub refresh_mhz: i32,
+    pub is_current: bool,
+    pub is_preferred: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApplyLogicalMonitorRequest {
+    pub x: i32,
+    pub y: i32,
+    pub scale: f64,
+    pub transform: u32,
+    pub primary: bool,
+    pub monitors: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApplyMonitorsRequest {
+    pub serial: u32,
+    pub method: u32,
+    pub logical_monitors: Vec<ApplyLogicalMonitorRequest>,
+}
+
 #[derive(Clone)]
 pub struct SharedShellState {
     pub monitors: Vec<MonitorSnapshot>,
     pub monitor_transforms: HashMap<String, u32>,
+    pub monitor_modes: HashMap<String, Vec<OutputModeInfo>>,
     pub windows: Vec<WindowSnapshot>,
     pub overview_active: bool,
     pub locked: bool,
     pub lock_started: Option<std::time::Instant>,
     pub last_activity: std::time::Instant,
     pub serial: u32,
+    pub display_config_serial: u32,
     pub global_brightness: f64,
     pub output_brightness: HashMap<String, f64>,
 }
@@ -43,12 +71,14 @@ impl Default for SharedShellState {
         Self {
             monitors: Vec::new(),
             monitor_transforms: HashMap::new(),
+            monitor_modes: HashMap::new(),
             windows: Vec::new(),
             overview_active: false,
             locked: false,
             lock_started: None,
             last_activity: std::time::Instant::now(),
             serial: 0,
+            display_config_serial: 1,
             global_brightness: br.global,
             output_brightness: br.outputs,
         }
@@ -63,6 +93,8 @@ pub enum DbusSignal {
     ScreenSaverActiveChanged(bool),
     UserActivity,
     UpdateMonitorTransforms(HashMap<String, u32>),
+    UpdateMonitorModes(HashMap<String, Vec<OutputModeInfo>>),
+    MonitorsChanged,
     UpdateBrightness { global: f64, outputs: HashMap<String, f64> },
     BrightnessChanged { output: String, value: f64 },
 }
@@ -77,7 +109,7 @@ pub struct DbusHandle {
 }
 
 impl DbusHandle {
-    pub fn start() -> Self {
+    pub fn start(inhibit_power_key: bool) -> Self {
         let shared = Arc::new(RwLock::new(SharedShellState::default()));
         let (to_comp_tx, to_comp_rx) = mpsc::channel::<DbusToCompEvent>();
         let (from_comp_tx, from_comp_rx) = mpsc::channel::<CompositorEvent>();
@@ -95,7 +127,14 @@ impl DbusHandle {
                     return;
                 };
                 rt.block_on(async move {
-                    run_dbus_loop(shared_thread, to_comp_tx, from_comp_rx, signal_rx).await;
+                    run_dbus_loop(
+                        shared_thread,
+                        to_comp_tx,
+                        from_comp_rx,
+                        signal_rx,
+                        inhibit_power_key,
+                    )
+                    .await;
                 });
             })
             .ok();
@@ -109,11 +148,104 @@ impl DbusHandle {
     }
 }
 
+async fn next_dbus_message(stream: &mut zbus::MessageStream) -> Option<zbus::Result<zbus::Message>> {
+    use zbus::export::futures_core::Stream;
+    std::future::poll_fn(|cx| std::pin::Pin::new(&mut *stream).poll_next(cx)).await
+}
+
+async fn acquire_logind_power_key_inhibitor(
+    sys_conn: &zbus::Connection,
+) -> zbus::Result<zbus::zvariant::OwnedFd> {
+    let proxy = zbus::Proxy::new(
+        sys_conn,
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+    )
+    .await?;
+    proxy
+        .call(
+            "Inhibit",
+            &(
+                "handle-power-key",
+                "Ringo Shell",
+                "Ringo Shell handles power button action according to user settings",
+                "block",
+            ),
+        )
+        .await
+}
+
+fn spawn_logind_sleep_watcher(
+    sys_conn: zbus::Connection,
+    tx: mpsc::Sender<DbusToCompEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if let Ok(dbus_proxy) = zbus::fdo::DBusProxy::new(&sys_conn).await {
+            if let Ok(b) = zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .sender("org.freedesktop.login1")
+                .and_then(|b| b.interface("org.freedesktop.login1.Manager"))
+                .and_then(|b| b.member("PrepareForSleep"))
+            {
+                let _ = dbus_proxy.add_match_rule(b.build()).await;
+            }
+        }
+        let mut stream = zbus::MessageStream::from(&sys_conn);
+        while let Some(Ok(msg)) = next_dbus_message(&mut stream).await {
+            let hdr = msg.header();
+            if hdr.interface().map(|i| i.as_str()) == Some("org.freedesktop.login1.Manager")
+                && hdr.member().map(|m| m.as_str()) == Some("PrepareForSleep")
+            {
+                if let Ok(starting) = msg.body().deserialize::<bool>() {
+                    let _ = tx.send(DbusToCompEvent::PrepareForSleep(starting));
+                }
+            }
+        }
+    })
+}
+
+async fn try_setup_logind_power_management(
+    sys_conn: &mut Option<zbus::Connection>,
+    power_key_inhibit: &mut Option<zbus::zvariant::OwnedFd>,
+    sleep_watcher: &mut Option<tokio::task::JoinHandle<()>>,
+    next_logind_attempt: &mut std::time::Instant,
+    tx: &mpsc::Sender<DbusToCompEvent>,
+) {
+    if sys_conn.is_none() {
+        match zbus::Connection::system().await {
+            Ok(c) => *sys_conn = Some(c),
+            Err(err) => {
+                tracing::warn!("failed to connect to system D-Bus for logind inhibit: {err}");
+                *next_logind_attempt = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                return;
+            }
+        }
+    }
+    let Some(sc) = sys_conn.as_ref() else {
+        return;
+    };
+    if sleep_watcher.is_none() {
+        *sleep_watcher = Some(spawn_logind_sleep_watcher(sc.clone(), tx.clone()));
+    }
+    match acquire_logind_power_key_inhibitor(sc).await {
+        Ok(fd) => {
+            tracing::info!("acquired systemd-logind handle-power-key block inhibitor");
+            *power_key_inhibit = Some(fd);
+        }
+        Err(err) => {
+            tracing::warn!("failed to acquire logind handle-power-key inhibitor: {err}");
+            *next_logind_attempt = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        }
+    }
+}
+
 async fn run_dbus_loop(
     shared: Arc<RwLock<SharedShellState>>,
     tx: mpsc::Sender<DbusToCompEvent>,
     rx: mpsc::Receiver<CompositorEvent>,
     signal_rx: mpsc::Receiver<DbusSignal>,
+    inhibit_power_key: bool,
 ) {
     let conn = match zbus::connection::Builder::session() {
         Ok(b) => match b
@@ -125,7 +257,7 @@ async fn run_dbus_loop(
             .and_then(|b| b.serve_at("/org/freedesktop/Notifications", NotificationsIface { tx: tx.clone() }).ok())
             .and_then(|b| b.serve_at("/org/gnome/ScreenSaver", ScreenShieldIface { shared: Arc::clone(&shared), tx: tx.clone() }).ok())
             .and_then(|b| b.serve_at("/org/gnome/Shell/Screenshot", ScreenshotIface { tx: tx.clone() }).ok())
-            .and_then(|b| b.serve_at("/org/gnome/Mutter/DisplayConfig", DisplayConfigIface { shared: Arc::clone(&shared) }).ok())
+            .and_then(|b| b.serve_at("/org/gnome/Mutter/DisplayConfig", DisplayConfigIface { shared: Arc::clone(&shared), tx: tx.clone() }).ok())
             .and_then(|b| b.serve_at("/org/gnome/Mutter/IdleMonitor", zbus::fdo::ObjectManager).ok())
             .and_then(|b| b.serve_at("/org/gnome/Mutter/IdleMonitor/Core", IdleMonitorIface { shared: Arc::clone(&shared) }).ok())
             .and_then(|b| b.serve_at("/org/gnome/SessionManager/EndSessionDialog", EndSessionDialogIface { tx: tx.clone() }).ok())
@@ -177,7 +309,34 @@ async fn run_dbus_loop(
 
     // Drain state snapshots and outbound D-Bus signals from compositor thread.
     let mut last_portal_app_states: HashMap<String, u32> = HashMap::new();
+    let mut sys_conn: Option<zbus::Connection> = None;
+    let mut power_key_inhibit: Option<zbus::zvariant::OwnedFd> = None;
+    let mut sleep_watcher: Option<tokio::task::JoinHandle<()>> = None;
+    let mut next_logind_attempt = std::time::Instant::now();
+    if inhibit_power_key {
+        try_setup_logind_power_management(
+            &mut sys_conn,
+            &mut power_key_inhibit,
+            &mut sleep_watcher,
+            &mut next_logind_attempt,
+            &tx,
+        )
+        .await;
+    }
     loop {
+        if inhibit_power_key
+            && power_key_inhibit.is_none()
+            && std::time::Instant::now() >= next_logind_attempt
+        {
+            try_setup_logind_power_management(
+                &mut sys_conn,
+                &mut power_key_inhibit,
+                &mut sleep_watcher,
+                &mut next_logind_attempt,
+                &tx,
+            )
+            .await;
+        }
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 CompositorEvent::Snapshot {
@@ -230,7 +389,13 @@ async fn run_dbus_loop(
                         }
                     }
                 }
-                CompositorEvent::Shutdown => return,
+                CompositorEvent::Shutdown => {
+                    if let Some(handle) = sleep_watcher.take() {
+                        handle.abort();
+                    }
+                    drop(power_key_inhibit);
+                    return;
+                }
                 _ => {}
             }
         }
@@ -281,6 +446,23 @@ async fn run_dbus_loop(
                 DbusSignal::UpdateMonitorTransforms(map) => {
                     if let Ok(mut s) = shared.write() {
                         s.monitor_transforms = map;
+                    }
+                }
+                DbusSignal::UpdateMonitorModes(map) => {
+                    if let Ok(mut s) = shared.write() {
+                        s.monitor_modes = map;
+                    }
+                }
+                DbusSignal::MonitorsChanged => {
+                    if let Ok(mut s) = shared.write() {
+                        s.display_config_serial = s.display_config_serial.wrapping_add(1).max(1);
+                    }
+                    if let Ok(iface) = conn
+                        .object_server()
+                        .interface::<_, DisplayConfigIface>("/org/gnome/Mutter/DisplayConfig")
+                        .await
+                    {
+                        let _ = DisplayConfigIface::monitors_changed(iface.signal_emitter()).await;
                     }
                 }
                 DbusSignal::UpdateBrightness { global, outputs } => {
@@ -870,6 +1052,7 @@ impl ScreenshotIface {
 // --- org.gnome.Mutter.DisplayConfig ---
 struct DisplayConfigIface {
     shared: Arc<RwLock<SharedShellState>>,
+    tx: mpsc::Sender<DbusToCompEvent>,
 }
 
 #[zbus::interface(name = "org.gnome.Mutter.DisplayConfig")]
@@ -891,30 +1074,101 @@ impl DisplayConfigIface {
         Vec<(i32, i32, f64, u32, bool, Vec<(String, String, String, String)>, HashMap<String, OwnedValue>)>,
         HashMap<String, OwnedValue>,
     ) {
-        let (serial, monitors, transforms) = self
+        let (serial, monitors, transforms, modes_map) = self
             .shared
             .read()
-            .map(|s| (s.serial, s.monitors.clone(), s.monitor_transforms.clone()))
-            .unwrap_or_default();
+            .map(|s| {
+                (
+                    s.display_config_serial,
+                    s.monitors.clone(),
+                    s.monitor_transforms.clone(),
+                    s.monitor_modes.clone(),
+                )
+            })
+            .unwrap_or_else(|_| (1, Vec::new(), HashMap::new(), HashMap::new()));
 
         let mut phys = Vec::new();
         let mut logical = Vec::new();
         for m in monitors {
-            let hz = m.refresh_mhz as f64 / 1000.0;
-            let mode_id = format!("{}x{}@{hz:.3}", m.width, m.height);
-            let mut mode_props = HashMap::new();
-            mode_props.insert("is-current".into(), OwnedValue::from(true));
-            mode_props.insert("is-preferred".into(), OwnedValue::from(true));
             let transform = transforms.get(&m.name).copied().unwrap_or(0);
+            let mut supported_scales = vec![1.0, 1.25, 1.5, 2.0];
+            if m.scale.is_finite()
+                && m.scale > 0.0
+                && !supported_scales.iter().any(|&sc| (sc - m.scale).abs() < 1e-3)
+            {
+                supported_scales.push(m.scale);
+                supported_scales.sort_by(|a, b| a.total_cmp(b));
+            }
+            let cur_scale = if m.scale.is_finite() && m.scale > 0.0 {
+                m.scale
+            } else {
+                1.0
+            };
+
+            let modes_vec = if let Some(list) = modes_map.get(&m.name).filter(|l| !l.is_empty()) {
+                list.iter()
+                    .map(|mode| {
+                        let hz = mode.refresh_mhz as f64 / 1000.0;
+                        let mode_id = format!("{}x{}@{hz:.3}", mode.width, mode.height);
+                        let mut mode_props = HashMap::new();
+                        if mode.is_current {
+                            mode_props.insert("is-current".into(), OwnedValue::from(true));
+                        }
+                        if mode.is_preferred {
+                            mode_props.insert("is-preferred".into(), OwnedValue::from(true));
+                        }
+                        (
+                            mode_id,
+                            mode.width,
+                            mode.height,
+                            hz,
+                            cur_scale,
+                            supported_scales.clone(),
+                            mode_props,
+                        )
+                    })
+                    .collect()
+            } else {
+                let hz = m.refresh_mhz as f64 / 1000.0;
+                let swapped = matches!(transform, 1 | 3 | 5 | 7);
+                let (lw, lh) = if swapped {
+                    (m.height, m.width)
+                } else {
+                    (m.width, m.height)
+                };
+                let pw = ((lw as f64) * cur_scale).round().max(1.0) as i32;
+                let ph = ((lh as f64) * cur_scale).round().max(1.0) as i32;
+                let mode_id = format!("{pw}x{ph}@{hz:.3}");
+                let mut mode_props = HashMap::new();
+                mode_props.insert("is-current".into(), OwnedValue::from(true));
+                mode_props.insert("is-preferred".into(), OwnedValue::from(true));
+                vec![(
+                    mode_id,
+                    pw,
+                    ph,
+                    hz,
+                    cur_scale,
+                    supported_scales.clone(),
+                    mode_props,
+                )]
+            };
+
+            let mut mon_props = HashMap::new();
+            if !m.model.trim().is_empty() && m.model != "Unknown" {
+                mon_props.insert(
+                    "display-name".into(),
+                    OwnedValue::from(zbus::zvariant::Str::from(m.model.clone())),
+                );
+            }
             phys.push((
                 (m.name.clone(), m.make.clone(), m.model.clone(), m.serial.clone()),
-                vec![(mode_id, m.width, m.height, hz, 1.0, vec![1.0, 1.25, 1.5, 2.0], mode_props)],
-                HashMap::new(),
+                modes_vec,
+                mon_props,
             ));
             logical.push((
                 m.x,
                 m.y,
-                m.scale,
+                cur_scale,
                 transform,
                 m.primary,
                 vec![(m.name, m.make, m.model, m.serial)],
@@ -923,6 +1177,59 @@ impl DisplayConfigIface {
         }
         (serial, phys, logical, HashMap::new())
     }
+
+    async fn apply_monitors_config(
+        &self,
+        serial: u32,
+        method: u32,
+        logical_monitors: Vec<(
+            i32,
+            i32,
+            f64,
+            u32,
+            bool,
+            Vec<(String, String, HashMap<String, OwnedValue>)>,
+        )>,
+        _properties: HashMap<String, OwnedValue>,
+    ) -> zbus::fdo::Result<()> {
+        if let Ok(s) = self.shared.read() {
+            if serial != 0 && serial != s.display_config_serial {
+                return Err(zbus::fdo::Error::InvalidArgs(format!(
+                    "Config serial {serial} does not match current serial {}",
+                    s.display_config_serial
+                )));
+            }
+        }
+        let req = ApplyMonitorsRequest {
+            serial,
+            method,
+            logical_monitors: logical_monitors
+                .into_iter()
+                .map(|(x, y, scale, transform, primary, mons)| ApplyLogicalMonitorRequest {
+                    x,
+                    y,
+                    scale,
+                    transform,
+                    primary,
+                    monitors: mons.into_iter().map(|(c, m, _)| (c, m)).collect(),
+                })
+                .collect(),
+        };
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let reply = Arc::new(std::sync::Mutex::new(Some(reply_tx)));
+        self.tx
+            .send(DbusToCompEvent::ApplyMonitorsConfig { req, reply })
+            .map_err(|_| zbus::fdo::Error::Failed("Compositor event channel closed".into()))?;
+        match tokio::time::timeout(std::time::Duration::from_secs(3), reply_rx).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(msg))) => Err(zbus::fdo::Error::InvalidArgs(msg)),
+            Ok(Err(_)) => Err(zbus::fdo::Error::Failed("Compositor dropped reply".into())),
+            Err(_) => Err(zbus::fdo::Error::Failed("Timed out applying monitor config".into())),
+        }
+    }
+
+    #[zbus(signal)]
+    async fn monitors_changed(ctx: &SignalEmitter<'_>) -> zbus::Result<()>;
 }
 
 // --- org.gnome.Mutter.IdleMonitor ---

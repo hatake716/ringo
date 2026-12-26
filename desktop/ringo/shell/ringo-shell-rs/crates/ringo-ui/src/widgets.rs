@@ -17,7 +17,8 @@ use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use ringo_ipc::MonitorSnapshot;
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::f64::consts::PI;
 use std::fs;
 use std::path::PathBuf;
@@ -27,16 +28,17 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::desktop::DesktopManager;
-use crate::glass::{make_glass_backdrop, GlassBackdropCache};
+use crate::glass::{make_dynamic_glass_backdrop, GlassBackdropCache};
 use crate::panel::{LEFT_BAR_WIDTH, PANEL_HEIGHT};
 use crate::sysinfo;
 
-const GAP: f64 = 16.0;
-const SMALL_W: f64 = 168.0;
-const MEDIUM_W: f64 = 352.0;
-const CARD_H: f64 = 168.0;
-const CARD_RADIUS: f64 = 24.0;
-const DOCK_RESERVE_FIXED: f64 = 69.0;
+pub(crate) const GAP: f64 = 16.0;
+pub(crate) const SMALL_W: f64 = 168.0;
+pub(crate) const MEDIUM_W: f64 = 352.0;
+pub(crate) const CARD_H: f64 = 168.0;
+pub(crate) const CARD_RADIUS: f64 = 24.0;
+pub(crate) const DOCK_RESERVE_FIXED: f64 = 69.0;
+pub(crate) const CELL_STRIDE: f64 = SMALL_W + GAP;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WidgetItem {
@@ -72,17 +74,51 @@ struct StockQuote {
     series: Vec<f64>,
 }
 
+struct PlacedWidgetCard {
+    id: String,
+    kind: String,
+    size: String,
+    frame: gtk::Overlay,
+    card_box: gtk::Box,
+    backdrop: gtk::DrawingArea,
+    pos: Rc<Cell<(f64, f64)>>,
+    width: f64,
+    height: f64,
+}
+
+#[derive(Default)]
+struct DragGuideState {
+    snap_rect: Option<(f64, f64, f64, f64)>,
+    v_lines: Vec<f64>,
+    h_lines: Vec<f64>,
+}
+
+struct ActiveWidgetDrag {
+    id: String,
+    size: String,
+    frame: gtk::Overlay,
+    card_box: gtk::Box,
+    backdrop: gtk::DrawingArea,
+    pos: Rc<Cell<(f64, f64)>>,
+    orig_px: f64,
+    orig_py: f64,
+    sibling_rects: Vec<(f64, f64, f64, f64)>,
+    active: bool,
+}
+
 pub struct WidgetsWindow {
     pub monitor_name: String,
     pub monitor_index: usize,
     pub window: gtk::ApplicationWindow,
     canvas: gtk::Fixed,
-    widget_cards: Vec<gtk::Widget>,
-    card_boxes: Vec<gtk::Box>,
-    backdrops: Vec<gtk::DrawingArea>,
+    cards: Rc<RefCell<Vec<PlacedWidgetCard>>>,
     desktop: DesktopManager,
-    last_dims: (i32, i32, bool),
+    dims: Rc<Cell<(i32, i32, bool)>>,
+    last_zones: Vec<String>,
     subdued: bool,
+    guide_state: Rc<RefCell<DragGuideState>>,
+    guide_area: gtk::DrawingArea,
+    drag_state: Rc<RefCell<Option<ActiveWidgetDrag>>>,
 }
 
 fn dconf_read_str(path: &str) -> Option<String> {
@@ -144,6 +180,11 @@ pub fn load_widget_layout() -> Vec<WidgetItem> {
             y: 0.472,
         },
     ]
+}
+
+pub fn load_widget_auto_align() -> bool {
+    dconf_read_str("/org/ringo/shell/extensions/desktop/widgets/auto-align")
+        .is_some_and(|raw| raw.trim() == "true")
 }
 
 pub fn load_world_zones() -> Vec<String> {
@@ -226,6 +267,120 @@ fn save_reminders(items: &[ReminderEntry]) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WidgetWorkArea {
+    pub area_x: f64,
+    pub area_y: f64,
+    pub area_w: f64,
+    pub area_h: f64,
+    pub left: f64,
+    pub top: f64,
+    pub usable_w: f64,
+    pub usable_h: f64,
+    pub grid_cols: i32,
+    pub grid_rows: i32,
+}
+
+impl WidgetWorkArea {
+    /// Computes the usable widget placement region and 184px grid dimensions for a monitor.
+    pub fn compute(mon_w: f64, mon_h: f64, dock_fixed: bool) -> Self {
+        let area_x = LEFT_BAR_WIDTH as f64;
+        let area_y = PANEL_HEIGHT as f64;
+        let dock_reserve = if dock_fixed { DOCK_RESERVE_FIXED } else { 0.0 };
+        let area_w = (mon_w - area_x).max(320.0);
+        let area_h = (mon_h - area_y - dock_reserve).max(200.0);
+        let left = area_x + GAP;
+        let top = area_y + GAP;
+        let usable_w = (area_w - 2.0 * GAP).max(1.0);
+        let usable_h = (area_h - 2.0 * GAP).max(1.0);
+        let grid_cols = (((usable_w + GAP) / CELL_STRIDE).floor() as i32).max(1);
+        let grid_rows = (((usable_h + GAP) / CELL_STRIDE).floor() as i32).max(1);
+        Self {
+            area_x,
+            area_y,
+            area_w,
+            area_h,
+            left,
+            top,
+            usable_w,
+            usable_h,
+            grid_cols,
+            grid_rows,
+        }
+    }
+
+    pub fn card_dims(&self, size: &str) -> (f64, f64) {
+        let base_w = if size == "medium" { MEDIUM_W } else { SMALL_W };
+        (base_w.min(self.usable_w).max(1.0), CARD_H.min(self.usable_h).max(1.0))
+    }
+
+    pub fn col_span(&self, size: &str) -> i32 {
+        (if size == "medium" { 2 } else { 1 }).min(self.grid_cols).max(1)
+    }
+
+    pub fn travel(&self, size: &str) -> (f64, f64) {
+        let (w, h) = self.card_dims(size);
+        ((self.usable_w - w).max(0.0), (self.usable_h - h).max(0.0))
+    }
+
+    pub fn normalized_to_pixel(&self, size: &str, nx: f64, ny: f64) -> (f64, f64, f64, f64) {
+        let (w, h) = self.card_dims(size);
+        let (tx, ty) = self.travel(size);
+        let px = (self.left + nx.clamp(0.0, 1.0) * tx).round();
+        let py = (self.top + ny.clamp(0.0, 1.0) * ty).round();
+        (px, py, w.round(), h.round())
+    }
+
+    pub fn clamp_pixel(&self, size: &str, px: f64, py: f64) -> (f64, f64) {
+        let (tx, ty) = self.travel(size);
+        let x = px.clamp(self.left, self.left + tx).round();
+        let y = py.clamp(self.top, self.top + ty).round();
+        (x, y)
+    }
+
+    pub fn pixel_to_normalized(&self, size: &str, px: f64, py: f64) -> (f64, f64) {
+        let (cx, cy) = self.clamp_pixel(size, px, py);
+        let (tx, ty) = self.travel(size);
+        let nx = if tx > 0.5 {
+            ((cx - self.left) / tx).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ny = if ty > 0.5 {
+            ((cy - self.top) / ty).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (nx, ny)
+    }
+
+    pub fn cell_to_pixel(&self, col: i32, row: i32, size: &str) -> (f64, f64) {
+        let span = self.col_span(size);
+        let c = col.clamp(0, (self.grid_cols - span).max(0));
+        let r = row.clamp(0, (self.grid_rows - 1).max(0));
+        let px = self.left + (c as f64) * CELL_STRIDE;
+        let py = self.top + (r as f64) * CELL_STRIDE;
+        self.clamp_pixel(size, px, py)
+    }
+
+    pub fn pixel_to_nearest_cell(&self, px: f64, py: f64, size: &str) -> (i32, i32) {
+        let (cx, cy) = self.clamp_pixel(size, px, py);
+        let span = self.col_span(size);
+        let max_col = (self.grid_cols - span).max(0);
+        let max_row = (self.grid_rows - 1).max(0);
+        let col = (((cx - self.left) / CELL_STRIDE).round() as i32).clamp(0, max_col);
+        let row = (((cy - self.top) / CELL_STRIDE).round() as i32).clamp(0, max_row);
+        (col, row)
+    }
+
+    pub fn snap_pixel_rect(&self, px: f64, py: f64, size: &str) -> (f64, f64, f64, f64) {
+        let (col, row) = self.pixel_to_nearest_cell(px, py, size);
+        let (sx, sy) = self.cell_to_pixel(col, row, size);
+        let (w, h) = self.card_dims(size);
+        (sx, sy, w.round(), h.round())
+    }
+}
+
 /// Exact coordinate math mirrored from `apps/ringo-shell-hotpath-rs/crates/hotpath-core/src/widgets_stocks.rs`.
 pub fn compute_widget_geometry(
     item: &WidgetItem,
@@ -233,23 +388,392 @@ pub fn compute_widget_geometry(
     mon_h: f64,
     dock_fixed: bool,
 ) -> (f64, f64, f64, f64) {
-    let area_x = LEFT_BAR_WIDTH as f64;
-    let area_y = PANEL_HEIGHT as f64;
-    let dock_reserve = if dock_fixed { DOCK_RESERVE_FIXED } else { 0.0 };
-    let area_w = (mon_w - area_x).max(320.0);
-    let area_h = (mon_h - area_y - dock_reserve).max(200.0);
+    WidgetWorkArea::compute(mon_w, mon_h, dock_fixed).normalized_to_pixel(&item.size, item.x, item.y)
+}
 
-    let base_w = if item.size == "medium" { MEDIUM_W } else { SMALL_W };
-    let width = base_w.min(area_w - 2.0 * GAP).max(1.0);
-    let height = CARD_H.min(area_h - 2.0 * GAP).max(1.0);
-    let left = area_x + GAP;
-    let top = area_y + GAP;
-    let travel_x = (area_w - width - 2.0 * GAP).max(0.0);
-    let travel_y = (area_h - height - 2.0 * GAP).max(0.0);
+fn fits_at(
+    occupied: &HashSet<(i32, i32)>,
+    col: i32,
+    row: i32,
+    span: i32,
+    grid_cols: i32,
+    grid_rows: i32,
+) -> bool {
+    if col < 0 || row < 0 || row >= grid_rows || col + span > grid_cols {
+        return false;
+    }
+    (0..span).all(|dc| !occupied.contains(&(col + dc, row)))
+}
 
-    let px = (left + item.x.clamp(0.0, 1.0) * travel_x).round();
-    let py = (top + item.y.clamp(0.0, 1.0) * travel_y).round();
-    (px, py, width.round(), height.round())
+fn mark_cells(occupied: &mut HashSet<(i32, i32)>, col: i32, row: i32, span: i32) {
+    for dc in 0..span {
+        occupied.insert((col + dc, row));
+    }
+}
+
+fn find_nearest_free_cell(
+    occupied: &HashSet<(i32, i32)>,
+    target_col: i32,
+    target_row: i32,
+    span: i32,
+    grid_cols: i32,
+    grid_rows: i32,
+) -> Option<(i32, i32)> {
+    let max_col = (grid_cols - span).max(0);
+    let mut best: Option<(i32, i32, i32)> = None;
+    for col in 0..=max_col {
+        for row in 0..grid_rows {
+            if !fits_at(occupied, col, row, span, grid_cols, grid_rows) {
+                continue;
+            }
+            let dc = col - target_col;
+            let dr = row - target_row;
+            let cand = (dc * dc + dr * dr, col, row);
+            if best.is_none_or(|b| cand < b) {
+                best = Some(cand);
+            }
+        }
+    }
+    best.map(|(_, c, r)| (c, r))
+}
+
+fn find_first_packed_cell(
+    occupied: &HashSet<(i32, i32)>,
+    span: i32,
+    grid_cols: i32,
+    grid_rows: i32,
+) -> Option<(i32, i32)> {
+    let max_col = (grid_cols - span).max(0);
+    for col in 0..=max_col {
+        for row in 0..grid_rows {
+            if fits_at(occupied, col, row, span, grid_cols, grid_rows) {
+                return Some((col, row));
+            }
+        }
+    }
+    None
+}
+
+fn spans_collide(c1: i32, r1: i32, s1: i32, c2: i32, r2: i32, s2: i32) -> bool {
+    r1 == r2 && c1 < c2 + s2 && c2 < c1 + s1
+}
+
+/// Moves a widget freely to clamped pixel coordinates `(target_px, target_py)` without grid snapping.
+#[allow(clippy::too_many_arguments)]
+pub fn move_widget_freely(
+    items: &mut [WidgetItem],
+    monitor_idx: usize,
+    widget_id: &str,
+    target_px: f64,
+    target_py: f64,
+    mon_w: f64,
+    mon_h: f64,
+    dock_fixed: bool,
+) -> bool {
+    let Some(idx) = items
+        .iter()
+        .position(|w| w.id == widget_id && w.monitor == monitor_idx)
+        .or_else(|| items.iter().position(|w| w.id == widget_id))
+    else {
+        return false;
+    };
+    let area = WidgetWorkArea::compute(mon_w, mon_h, dock_fixed);
+    let (nx, ny) = area.pixel_to_normalized(&items[idx].size, target_px, target_py);
+    items[idx].x = nx;
+    items[idx].y = ny;
+    true
+}
+
+/// Drops a widget onto its nearest grid cell with 1-to-1 swap or nearest-free-cell collision resolution.
+#[allow(clippy::too_many_arguments)]
+pub fn snap_widget_drop(
+    items: &mut [WidgetItem],
+    monitor_idx: usize,
+    widget_id: &str,
+    target_px: f64,
+    target_py: f64,
+    mon_w: f64,
+    mon_h: f64,
+    dock_fixed: bool,
+) -> bool {
+    let Some(drag_idx) = items
+        .iter()
+        .position(|w| w.id == widget_id && w.monitor == monitor_idx)
+        .or_else(|| items.iter().position(|w| w.id == widget_id))
+    else {
+        return false;
+    };
+
+    let area = WidgetWorkArea::compute(mon_w, mon_h, dock_fixed);
+    let drag_size = items[drag_idx].size.clone();
+    let drag_span = area.col_span(&drag_size);
+    let (orig_px, orig_py, _, _) =
+        area.normalized_to_pixel(&drag_size, items[drag_idx].x, items[drag_idx].y);
+    let orig_cell = area.pixel_to_nearest_cell(orig_px, orig_py, &drag_size);
+    let target_cell = area.pixel_to_nearest_cell(target_px, target_py, &drag_size);
+
+    let mut other_sorted: Vec<(usize, i32, i32, i32)> = items
+        .iter()
+        .enumerate()
+        .filter(|&(i, w)| i != drag_idx && w.monitor == monitor_idx)
+        .map(|(i, w)| {
+            let (px, py, _, _) = area.normalized_to_pixel(&w.size, w.x, w.y);
+            (i, px.round() as i32, py.round() as i32, i as i32)
+        })
+        .collect();
+    other_sorted.sort_by_key(|&(_, px, py, idx)| (px, py, idx));
+
+    let mut base_occ = HashSet::<(i32, i32)>::new();
+    let mut other_cells: Vec<(usize, i32, i32, i32)> = Vec::with_capacity(other_sorted.len());
+    for (i, _, _, _) in other_sorted {
+        let span = area.col_span(&items[i].size);
+        let (px, py, _, _) = area.normalized_to_pixel(&items[i].size, items[i].x, items[i].y);
+        let desired = area.pixel_to_nearest_cell(px, py, &items[i].size);
+        let cell = find_nearest_free_cell(
+            &base_occ,
+            desired.0,
+            desired.1,
+            span,
+            area.grid_cols,
+            area.grid_rows,
+        )
+        .or_else(|| find_first_packed_cell(&base_occ, span, area.grid_cols, area.grid_rows))
+        .unwrap_or(desired);
+        mark_cells(&mut base_occ, cell.0, cell.1, span);
+        other_cells.push((i, cell.0, cell.1, span));
+    }
+
+    let colliding: Vec<usize> = other_cells
+        .iter()
+        .enumerate()
+        .filter(|&(_, &(_, c, r, s))| {
+            spans_collide(target_cell.0, target_cell.1, drag_span, c, r, s)
+        })
+        .map(|(pos, _)| pos)
+        .collect();
+
+    if colliding.len() == 1 {
+        let ci = colliding[0];
+        let other_span = other_cells[ci].3;
+        let mut occ = HashSet::<(i32, i32)>::new();
+        mark_cells(&mut occ, target_cell.0, target_cell.1, drag_span);
+        for (pos, &(_, c, r, s)) in other_cells.iter().enumerate() {
+            if pos != ci {
+                mark_cells(&mut occ, c, r, s);
+            }
+        }
+        if fits_at(&occ, orig_cell.0, orig_cell.1, other_span, area.grid_cols, area.grid_rows) {
+            other_cells[ci].1 = orig_cell.0;
+            other_cells[ci].2 = orig_cell.1;
+        } else {
+            let reloc = find_nearest_free_cell(
+                &occ,
+                other_cells[ci].1,
+                other_cells[ci].2,
+                other_span,
+                area.grid_cols,
+                area.grid_rows,
+            )
+            .or_else(|| find_first_packed_cell(&occ, other_span, area.grid_cols, area.grid_rows))
+            .unwrap_or((0, 0));
+            other_cells[ci].1 = reloc.0;
+            other_cells[ci].2 = reloc.1;
+        }
+    } else if !colliding.is_empty() {
+        let mut occ = HashSet::<(i32, i32)>::new();
+        mark_cells(&mut occ, target_cell.0, target_cell.1, drag_span);
+        for (pos, &(_, c, r, s)) in other_cells.iter().enumerate() {
+            if !colliding.contains(&pos) {
+                mark_cells(&mut occ, c, r, s);
+            }
+        }
+        for ci in colliding {
+            let (_, cc, cr, cspan) = other_cells[ci];
+            let reloc = find_nearest_free_cell(
+                &occ,
+                cc,
+                cr,
+                cspan,
+                area.grid_cols,
+                area.grid_rows,
+            )
+            .or_else(|| find_first_packed_cell(&occ, cspan, area.grid_cols, area.grid_rows))
+            .unwrap_or((0, 0));
+            mark_cells(&mut occ, reloc.0, reloc.1, cspan);
+            other_cells[ci].1 = reloc.0;
+            other_cells[ci].2 = reloc.1;
+        }
+    }
+
+    let (dpx, dpy) = area.cell_to_pixel(target_cell.0, target_cell.1, &drag_size);
+    let (dnx, dny) = area.pixel_to_normalized(&drag_size, dpx, dpy);
+    items[drag_idx].x = dnx;
+    items[drag_idx].y = dny;
+
+    for (idx, col, row, _) in other_cells {
+        let (px, py) = area.cell_to_pixel(col, row, &items[idx].size);
+        let (nx, ny) = area.pixel_to_normalized(&items[idx].size, px, py);
+        items[idx].x = nx;
+        items[idx].y = ny;
+    }
+    true
+}
+
+/// Packs and aligns all widgets on `monitor_idx` cleanly onto the grid in reading order.
+pub fn auto_arrange_monitor_widgets(
+    items: &mut [WidgetItem],
+    monitor_idx: usize,
+    mon_w: f64,
+    mon_h: f64,
+    dock_fixed: bool,
+) -> bool {
+    let area = WidgetWorkArea::compute(mon_w, mon_h, dock_fixed);
+    let mut entries: Vec<(usize, i32, i32, i32, i32)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.monitor == monitor_idx)
+        .map(|(i, w)| {
+            let (px, py, _, _) = area.normalized_to_pixel(&w.size, w.x, w.y);
+            let (col, row) = area.pixel_to_nearest_cell(px, py, &w.size);
+            (i, col, row, px.round() as i32, py.round() as i32)
+        })
+        .collect();
+    if entries.is_empty() {
+        return false;
+    }
+    entries.sort_by_key(|&(i, col, row, px, py)| (col, row, px, py, i));
+
+    let mut occupied = HashSet::<(i32, i32)>::new();
+    for (idx, _, _, _, _) in entries {
+        let span = area.col_span(&items[idx].size);
+        let (col, row) =
+            find_first_packed_cell(&occupied, span, area.grid_cols, area.grid_rows).unwrap_or((0, 0));
+        mark_cells(&mut occupied, col, row, span);
+        let (px, py) = area.cell_to_pixel(col, row, &items[idx].size);
+        let (nx, ny) = area.pixel_to_normalized(&items[idx].size, px, py);
+        items[idx].x = nx;
+        items[idx].y = ny;
+    }
+    true
+}
+
+/// Snaps all widgets on `monitor_idx` to their nearest non-overlapping grid cells.
+pub fn snap_all_monitor_widgets_to_grid(
+    items: &mut [WidgetItem],
+    monitor_idx: usize,
+    mon_w: f64,
+    mon_h: f64,
+    dock_fixed: bool,
+    anchor_id: Option<&str>,
+) -> bool {
+    let area = WidgetWorkArea::compute(mon_w, mon_h, dock_fixed);
+    let mut entries: Vec<(usize, bool, i32, i32)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.monitor == monitor_idx)
+        .map(|(i, w)| {
+            let (px, py, _, _) = area.normalized_to_pixel(&w.size, w.x, w.y);
+            let is_anchor = anchor_id.is_some_and(|aid| aid == w.id);
+            (i, is_anchor, px.round() as i32, py.round() as i32)
+        })
+        .collect();
+    if entries.is_empty() {
+        return false;
+    }
+    entries.sort_by_key(|&(i, is_anchor, px, py)| (!is_anchor, px, py, i));
+
+    let mut occupied = HashSet::<(i32, i32)>::new();
+    for (idx, _, _, _) in entries {
+        let span = area.col_span(&items[idx].size);
+        let (px, py, _, _) = area.normalized_to_pixel(&items[idx].size, items[idx].x, items[idx].y);
+        let desired = area.pixel_to_nearest_cell(px, py, &items[idx].size);
+        let (col, row) = find_nearest_free_cell(
+            &occupied,
+            desired.0,
+            desired.1,
+            span,
+            area.grid_cols,
+            area.grid_rows,
+        )
+        .or_else(|| find_first_packed_cell(&occupied, span, area.grid_cols, area.grid_rows))
+        .unwrap_or((0, 0));
+        mark_cells(&mut occupied, col, row, span);
+        let (spx, spy) = area.cell_to_pixel(col, row, &items[idx].size);
+        let (nx, ny) = area.pixel_to_normalized(&items[idx].size, spx, spy);
+        items[idx].x = nx;
+        items[idx].y = ny;
+    }
+    true
+}
+
+/// Resizes a widget while keeping its pixel origin clamped and resolving overlaps if `auto_align` is active.
+pub fn resize_widget_in_layout(
+    items: &mut [WidgetItem],
+    widget_id: &str,
+    new_size: &str,
+    auto_align: bool,
+    mon_w: f64,
+    mon_h: f64,
+    dock_fixed: bool,
+) -> bool {
+    let Some(idx) = items.iter().position(|w| w.id == widget_id) else {
+        return false;
+    };
+    let area = WidgetWorkArea::compute(mon_w, mon_h, dock_fixed);
+    let mon_idx = items[idx].monitor;
+    let (cur_px, cur_py, _, _) =
+        area.normalized_to_pixel(&items[idx].size, items[idx].x, items[idx].y);
+    items[idx].size = new_size.to_string();
+    let (nx, ny) = area.pixel_to_normalized(new_size, cur_px, cur_py);
+    items[idx].x = nx;
+    items[idx].y = ny;
+    if auto_align {
+        snap_all_monitor_widgets_to_grid(items, mon_idx, mon_w, mon_h, dock_fixed, Some(widget_id));
+    }
+    true
+}
+
+/// Computes visual-only alignment guide coordinates when dragging a widget near sibling edges/workarea bounds.
+pub fn compute_free_drag_guides(
+    drag_rect: (f64, f64, f64, f64),
+    sibling_rects: &[(f64, f64, f64, f64)],
+    area: &WidgetWorkArea,
+) -> (Vec<f64>, Vec<f64>) {
+    const THRESHOLD: f64 = 2.5;
+    let (dx, dy, dw, dh) = drag_rect;
+    let drag_xs = [dx, dx + dw * 0.5, dx + dw];
+    let drag_ys = [dy, dy + dh * 0.5, dy + dh];
+
+    let mut targets_x = vec![area.left, area.left + area.usable_w];
+    let mut targets_y = vec![area.top, area.top + area.usable_h];
+    for &(sx, sy, sw, sh) in sibling_rects {
+        targets_x.push(sx);
+        targets_x.push(sx + sw * 0.5);
+        targets_x.push(sx + sw);
+        targets_y.push(sy);
+        targets_y.push(sy + sh * 0.5);
+        targets_y.push(sy + sh);
+    }
+
+    let mut v_lines: Vec<f64> = Vec::new();
+    for &tx in &targets_x {
+        if drag_xs.iter().any(|&x| (x - tx).abs() <= THRESHOLD)
+            && !v_lines.iter().any(|&ex| (ex - tx).abs() <= 1.0)
+        {
+            v_lines.push(tx.round());
+        }
+    }
+
+    let mut h_lines: Vec<f64> = Vec::new();
+    for &ty in &targets_y {
+        if drag_ys.iter().any(|&y| (y - ty).abs() <= THRESHOLD)
+            && !h_lines.iter().any(|&ey| (ey - ty).abs() <= 1.0)
+        {
+            h_lines.push(ty.round());
+        }
+    }
+
+    (v_lines, h_lines)
 }
 
 fn weekday_ja_long(w: Weekday) -> &'static str {
@@ -376,18 +900,22 @@ pub(crate) fn build_calendar_grid(year: i32, month: u32, today: u32) -> gtk::Gri
     grid
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_widget_card(
     item: &WidgetItem,
     zones: &[String],
-    px: f64,
-    py: f64,
+    pos: Rc<Cell<(f64, f64)>>,
     w: i32,
     h: i32,
     mon_w: f64,
     mon_h: f64,
     glass_cache: GlassBackdropCache,
 ) -> (gtk::Overlay, gtk::Box, gtk::DrawingArea) {
-    let backdrop = make_glass_backdrop(glass_cache, px, py, mon_w, mon_h, CARD_RADIUS);
+    let pos_bg = Rc::clone(&pos);
+    let backdrop = make_dynamic_glass_backdrop(glass_cache, CARD_RADIUS, move |_w, _h| {
+        let (cx, cy) = pos_bg.get();
+        (cx, cy, mon_w, mon_h)
+    });
 
     let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
     card.add_css_class("ringo-widget-card");
@@ -538,6 +1066,7 @@ fn build_widget_card(
             header.add_css_class("ringo-widget-cal-title");
             header.set_has_frame(false);
             header.set_halign(gtk::Align::Start);
+            header.set_cursor_from_name(Some("pointer"));
             header.connect_clicked(|_| {
                 if !crate::sysinfo::spawn_detached_app("google-calendar", &[]) {
                     crate::sysinfo::spawn_detached_app("gtk-launch", &["org.nixos.GoogleCalendar"]);
@@ -841,6 +1370,7 @@ fn build_widget_card(
     frame.add_css_class("ringo-widget-frame");
     frame.set_overflow(gtk::Overflow::Hidden);
     frame.set_size_request(w, h);
+    frame.set_cursor_from_name(Some("grab"));
     frame.set_child(Some(&backdrop));
     frame.add_overlay(&card);
     frame.set_measure_overlay(&card, true);
@@ -1090,6 +1620,42 @@ pub(crate) fn fetch_tokyo_weather() -> Option<(String, String, String)> {
     Some((format!("{:.0}°", temp.round()), desc.to_string(), icon.to_string()))
 }
 
+fn is_interactive_descendant(picked: &gtk::Widget, root: &gtk::Widget) -> bool {
+    let mut cur = Some(picked.clone());
+    while let Some(w) = cur {
+        if w == *root {
+            return false;
+        }
+        if w.is::<gtk::Entry>()
+            || w.is::<gtk::Text>()
+            || w.is::<gtk::CheckButton>()
+            || w.is::<gtk::Button>()
+            || w.is::<gtk::Scrollbar>()
+            || w.is::<gtk::Switch>()
+            || w.is::<gtk::Scale>()
+            || w.is::<gtk::Editable>()
+        {
+            return true;
+        }
+        cur = w.parent();
+    }
+    false
+}
+
+fn find_card_index_for_picked(cards: &[PlacedWidgetCard], picked: &gtk::Widget) -> Option<usize> {
+    let mut cur = Some(picked.clone());
+    while let Some(w) = cur {
+        if let Some(idx) = cards
+            .iter()
+            .position(|c| *c.frame.upcast_ref::<gtk::Widget>() == w)
+        {
+            return Some(idx);
+        }
+        cur = w.parent();
+    }
+    None
+}
+
 impl WidgetsWindow {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1136,22 +1702,244 @@ impl WidgetsWindow {
         rubberband_area.set_hexpand(true);
         rubberband_area.set_vexpand(true);
 
+        let guide_area = gtk::DrawingArea::new();
+        guide_area.set_can_target(false);
+        guide_area.set_hexpand(true);
+        guide_area.set_vexpand(true);
+
+        let guide_state = Rc::new(RefCell::new(DragGuideState::default()));
+        {
+            let gs_draw = Rc::clone(&guide_state);
+            let desk_draw = desktop.clone();
+            guide_area.set_draw_func(move |_, cr, w, h| {
+                let st = gs_draw.borrow();
+                if st.snap_rect.is_none() && st.v_lines.is_empty() && st.h_lines.is_empty() {
+                    return;
+                }
+                let [r, g, b] = desk_draw.accent_rgb();
+                if let Some((sx, sy, sw, sh)) = st.snap_rect {
+                    crate::glass::rounded_rect_path(
+                        cr,
+                        sx + 1.0,
+                        sy + 1.0,
+                        (sw - 2.0).max(1.0),
+                        (sh - 2.0).max(1.0),
+                        CARD_RADIUS,
+                    );
+                    cr.set_source_rgba(r, g, b, 0.14);
+                    let _ = cr.fill_preserve();
+                    cr.set_line_width(2.0);
+                    cr.set_source_rgba(r, g, b, 0.85);
+                    let _ = cr.stroke();
+                }
+                if !st.v_lines.is_empty() || !st.h_lines.is_empty() {
+                    cr.set_line_width(1.0);
+                    cr.set_source_rgba(r, g, b, 0.55);
+                    for &vx in &st.v_lines {
+                        cr.move_to(vx + 0.5, 0.0);
+                        cr.line_to(vx + 0.5, h as f64);
+                        let _ = cr.stroke();
+                    }
+                    for &hy in &st.h_lines {
+                        cr.move_to(0.0, hy + 0.5);
+                        cr.line_to(w as f64, hy + 0.5);
+                        let _ = cr.stroke();
+                    }
+                }
+            });
+        }
+
         let root_overlay = gtk::Overlay::new();
         root_overlay.set_child(Some(&canvas));
         root_overlay.add_overlay(&rubberband_area);
+        root_overlay.add_overlay(&guide_area);
         window.set_child(Some(&root_overlay));
+
+        let cards: Rc<RefCell<Vec<PlacedWidgetCard>>> = Rc::new(RefCell::new(Vec::new()));
+        let dims = Rc::new(Cell::new((0, 0, dock_fixed)));
+        let drag_state: Rc<RefCell<Option<ActiveWidgetDrag>>> = Rc::new(RefCell::new(None));
+
+        // Attach widget drag controller on the stationary `canvas` (never on moving `frame`)
+        // so moving `frame` never shifts the gesture's local coordinate origin mid-drag.
+        let widget_drag = gtk::GestureDrag::builder().button(1).build();
+        {
+            let canvas_b = canvas.clone();
+            let cards_b = Rc::clone(&cards);
+            let drag_b = Rc::clone(&drag_state);
+            widget_drag.connect_drag_begin(move |gesture, sx, sy| {
+                let Some(picked) = canvas_b.pick(sx, sy, gtk::PickFlags::DEFAULT) else {
+                    gesture.set_state(gtk::EventSequenceState::Denied);
+                    return;
+                };
+                let cards_ref = cards_b.borrow();
+                let Some(card_idx) = find_card_index_for_picked(&cards_ref, &picked) else {
+                    gesture.set_state(gtk::EventSequenceState::Denied);
+                    return;
+                };
+                let card = &cards_ref[card_idx];
+                if is_interactive_descendant(&picked, card.frame.upcast_ref()) {
+                    gesture.set_state(gtk::EventSequenceState::Denied);
+                    return;
+                }
+                let (orig_px, orig_py) = card.pos.get();
+                let sibling_rects: Vec<(f64, f64, f64, f64)> = cards_ref
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| i != card_idx)
+                    .map(|(_, c)| {
+                        let (cx, cy) = c.pos.get();
+                        (cx, cy, c.width, c.height)
+                    })
+                    .collect();
+                *drag_b.borrow_mut() = Some(ActiveWidgetDrag {
+                    id: card.id.clone(),
+                    size: card.size.clone(),
+                    frame: card.frame.clone(),
+                    card_box: card.card_box.clone(),
+                    backdrop: card.backdrop.clone(),
+                    pos: Rc::clone(&card.pos),
+                    orig_px,
+                    orig_py,
+                    sibling_rects,
+                    active: false,
+                });
+            });
+        }
+        {
+            let canvas_u = canvas.clone();
+            let drag_u = Rc::clone(&drag_state);
+            let dims_u = Rc::clone(&dims);
+            let desk_u = desktop.clone();
+            let guide_u = Rc::clone(&guide_state);
+            let guide_area_u = guide_area.clone();
+            widget_drag.connect_drag_update(move |gesture, dx, dy| {
+                let mut guard = drag_u.borrow_mut();
+                let Some(st) = guard.as_mut() else {
+                    return;
+                };
+                if !st.active {
+                    if dx.hypot(dy) < 6.0 {
+                        return;
+                    }
+                    st.active = true;
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    desk_u.close_menu();
+                    if let Some(last) = canvas_u.last_child() {
+                        if last != *st.frame.upcast_ref::<gtk::Widget>() {
+                            st.frame.insert_after(&canvas_u, Some(&last));
+                        }
+                    }
+                    st.frame.add_css_class("dragging");
+                    st.card_box.add_css_class("dragging");
+                    st.frame.set_cursor_from_name(Some("grabbing"));
+                }
+                let (mw, mh, dock_fixed) = dims_u.get();
+                let area = WidgetWorkArea::compute(mw.max(1) as f64, mh.max(1) as f64, dock_fixed);
+                let (nx, ny) = area.clamp_pixel(&st.size, st.orig_px + dx, st.orig_py + dy);
+                st.pos.set((nx, ny));
+                canvas_u.move_(&st.frame, nx, ny);
+                st.backdrop.queue_draw();
+
+                let shift = gesture
+                    .current_event_state()
+                    .contains(gdk::ModifierType::SHIFT_MASK);
+                let snap_active = shift || desk_u.widget_auto_align();
+                let mut gs = guide_u.borrow_mut();
+                if snap_active {
+                    gs.snap_rect = Some(area.snap_pixel_rect(nx, ny, &st.size));
+                    gs.v_lines.clear();
+                    gs.h_lines.clear();
+                } else {
+                    let (cw, ch) = area.card_dims(&st.size);
+                    let (vl, hl) = compute_free_drag_guides(
+                        (nx, ny, cw.round(), ch.round()),
+                        &st.sibling_rects,
+                        &area,
+                    );
+                    gs.snap_rect = None;
+                    gs.v_lines = vl;
+                    gs.h_lines = hl;
+                }
+                drop(gs);
+                guide_area_u.queue_draw();
+            });
+        }
+        {
+            let drag_e = Rc::clone(&drag_state);
+            let dims_e = Rc::clone(&dims);
+            let desk_e = desktop.clone();
+            let mon_e = monitor_name.clone();
+            let guide_e = Rc::clone(&guide_state);
+            let guide_area_e = guide_area.clone();
+            widget_drag.connect_drag_end(move |gesture, dx, dy| {
+                {
+                    let mut gs = guide_e.borrow_mut();
+                    gs.snap_rect = None;
+                    gs.v_lines.clear();
+                    gs.h_lines.clear();
+                }
+                guide_area_e.queue_draw();
+
+                let Some(st) = drag_e.borrow_mut().take() else {
+                    return;
+                };
+                st.frame.remove_css_class("dragging");
+                st.card_box.remove_css_class("dragging");
+                st.frame.set_cursor_from_name(Some("grab"));
+                if !st.active {
+                    return;
+                }
+                let (mw, mh, dock_fixed) = dims_e.get();
+                let area = WidgetWorkArea::compute(mw.max(1) as f64, mh.max(1) as f64, dock_fixed);
+                let (fx, fy) = area.clamp_pixel(&st.size, st.orig_px + dx, st.orig_py + dy);
+                let shift = gesture
+                    .current_event_state()
+                    .contains(gdk::ModifierType::SHIFT_MASK);
+                desk_e.handle_widget_drag_finished(&mon_e, &st.id, fx, fy, shift);
+            });
+        }
+        {
+            let canvas_c = canvas.clone();
+            let drag_c = Rc::clone(&drag_state);
+            let guide_c = Rc::clone(&guide_state);
+            let guide_area_c = guide_area.clone();
+            widget_drag.connect_cancel(move |_, _| {
+                {
+                    let mut gs = guide_c.borrow_mut();
+                    gs.snap_rect = None;
+                    gs.v_lines.clear();
+                    gs.h_lines.clear();
+                }
+                guide_area_c.queue_draw();
+
+                let Some(st) = drag_c.borrow_mut().take() else {
+                    return;
+                };
+                st.frame.remove_css_class("dragging");
+                st.card_box.remove_css_class("dragging");
+                st.frame.set_cursor_from_name(Some("grab"));
+                if st.active {
+                    st.pos.set((st.orig_px, st.orig_py));
+                    canvas_c.move_(&st.frame, st.orig_px, st.orig_py);
+                    st.backdrop.queue_draw();
+                }
+            });
+        }
+        canvas.add_controller(widget_drag);
 
         let mut this = Self {
             monitor_name: monitor_name.clone(),
             monitor_index,
             window: window.clone(),
             canvas: canvas.clone(),
-            widget_cards: Vec::new(),
-            card_boxes: Vec::new(),
-            backdrops: Vec::new(),
+            cards,
             desktop: desktop.clone(),
-            last_dims: (0, 0, dock_fixed),
+            dims,
+            last_zones: Vec::new(),
             subdued: false,
+            guide_state,
+            guide_area,
+            drag_state,
         };
         let (widget_rects, widget_meta) =
             this.populate_inner(mon_w, mon_h, dock_fixed, layout, zones, glass_cache);
@@ -1177,6 +1965,11 @@ impl WidgetsWindow {
         );
         this.window.present();
         this
+    }
+
+    pub fn last_dims(&self) -> (i32, i32) {
+        let (w, h, _) = self.dims.get();
+        (w.max(1280), h.max(720))
     }
 
     pub fn populate(
@@ -1208,24 +2001,77 @@ impl WidgetsWindow {
         zones: &[String],
         glass_cache: GlassBackdropCache,
     ) -> (Vec<(f64, f64, f64, f64)>, Vec<(String, String, f64, f64, f64, f64)>) {
-        self.last_dims = (mon_w, mon_h, dock_fixed);
-        self.backdrops.clear();
-        self.card_boxes.clear();
-        for old in self.widget_cards.drain(..) {
-            if old.parent().is_some() {
-                self.canvas.remove(&old);
+        let mon_items: Vec<&WidgetItem> = layout
+            .iter()
+            .filter(|w| w.monitor == self.monitor_index)
+            .collect();
+
+        let unique_ids = {
+            let mut seen = HashSet::with_capacity(mon_items.len());
+            mon_items.iter().all(|w| seen.insert(w.id.as_str()))
+        };
+
+        let can_reuse_in_place = unique_ids
+            && self.dims.get() == (mon_w, mon_h, dock_fixed)
+            && self.last_zones == zones
+            && {
+                let cards = self.cards.borrow();
+                cards.len() == mon_items.len()
+                    && cards
+                        .iter()
+                        .zip(mon_items.iter())
+                        .all(|(c, item)| c.id == item.id && c.kind == item.kind && c.size == item.size)
+            };
+
+        if can_reuse_in_place {
+            let mut rects = Vec::with_capacity(mon_items.len());
+            let mut meta = Vec::with_capacity(mon_items.len());
+            for (card, item) in self.cards.borrow_mut().iter_mut().zip(mon_items.iter()) {
+                let (px, py, cw, ch) =
+                    compute_widget_geometry(item, mon_w as f64, mon_h as f64, dock_fixed);
+                let (cur_x, cur_y) = card.pos.get();
+                if (cur_x - px).abs() > 0.5 || (cur_y - py).abs() > 0.5 {
+                    self.canvas.move_(&card.frame, px, py);
+                    card.pos.set((px, py));
+                    card.backdrop.queue_draw();
+                }
+                card.width = cw;
+                card.height = ch;
+                rects.push((px, py, cw, ch));
+                meta.push((item.id.clone(), item.size.clone(), px, py, cw, ch));
+            }
+            return (rects, meta);
+        }
+
+        // Full rebuild path when monitor size, world zones, or widget membership/sizes change.
+        *self.drag_state.borrow_mut() = None;
+        {
+            let mut gs = self.guide_state.borrow_mut();
+            gs.snap_rect = None;
+            gs.v_lines.clear();
+            gs.h_lines.clear();
+        }
+        self.guide_area.queue_draw();
+
+        self.dims.set((mon_w, mon_h, dock_fixed));
+        self.last_zones = zones.to_vec();
+        for old in self.cards.borrow_mut().drain(..) {
+            if old.frame.parent().is_some() {
+                self.canvas.remove(&old.frame);
             }
         }
 
-        let mut rects = Vec::new();
-        let mut meta = Vec::new();
-        for item in layout.iter().filter(|w| w.monitor == self.monitor_index) {
-            let (px, py, cw, ch) = compute_widget_geometry(item, mon_w as f64, mon_h as f64, dock_fixed);
+        let mut rects = Vec::with_capacity(mon_items.len());
+        let mut meta = Vec::with_capacity(mon_items.len());
+        let mut new_cards = Vec::with_capacity(mon_items.len());
+        for item in mon_items {
+            let (px, py, cw, ch) =
+                compute_widget_geometry(item, mon_w as f64, mon_h as f64, dock_fixed);
+            let pos = Rc::new(Cell::new((px, py)));
             let (frame, card_box, bg) = build_widget_card(
                 item,
                 zones,
-                px,
-                py,
+                Rc::clone(&pos),
                 cw as i32,
                 ch as i32,
                 mon_w as f64,
@@ -1240,19 +2086,30 @@ impl WidgetsWindow {
             let mon_name = self.monitor_name.clone();
             let wid = item.id.clone();
             let wsz = item.size.clone();
+            let pos_rc = Rc::clone(&pos);
             rclick.connect_pressed(move |gesture, _, lx, ly| {
                 gesture.set_state(gtk::EventSequenceState::Claimed);
-                desk.open_widget_context_menu(&mon_name, wid.clone(), wsz.clone(), px + lx, py + ly);
+                let (cx, cy) = pos_rc.get();
+                desk.open_widget_context_menu(&mon_name, wid.clone(), wsz.clone(), cx + lx, cy + ly);
             });
             frame.add_controller(rclick);
 
             self.canvas.put(&frame, px, py);
-            self.widget_cards.push(frame.upcast());
-            self.card_boxes.push(card_box);
-            self.backdrops.push(bg);
+            new_cards.push(PlacedWidgetCard {
+                id: item.id.clone(),
+                kind: item.kind.clone(),
+                size: item.size.clone(),
+                frame,
+                card_box,
+                backdrop: bg,
+                pos,
+                width: cw,
+                height: ch,
+            });
             rects.push((px, py, cw, ch));
             meta.push((item.id.clone(), item.size.clone(), px, py, cw, ch));
         }
+        *self.cards.borrow_mut() = new_cards;
         (rects, meta)
     }
 
@@ -1261,11 +2118,11 @@ impl WidgetsWindow {
             return;
         }
         self.subdued = subdued;
-        for c in &self.card_boxes {
+        for c in self.cards.borrow().iter() {
             if subdued {
-                c.add_css_class("subdued");
+                c.card_box.add_css_class("subdued");
             } else {
-                c.remove_css_class("subdued");
+                c.card_box.remove_css_class("subdued");
             }
         }
     }
@@ -1279,15 +2136,15 @@ impl WidgetsWindow {
         glass_cache: GlassBackdropCache,
     ) {
         let dims = (mon.width, mon.height, dock_fixed);
-        if self.last_dims != dims {
+        if self.dims.get() != dims {
             self.window.set_default_size(mon.width.max(1), mon.height.max(1));
             self.populate(mon.width, mon.height, dock_fixed, layout, zones, glass_cache);
         }
     }
 
     pub fn refresh_backdrop(&self) {
-        for bg in &self.backdrops {
-            bg.queue_draw();
+        for c in self.cards.borrow().iter() {
+            c.backdrop.queue_draw();
         }
     }
 }
@@ -1320,5 +2177,164 @@ mod tests {
         assert_eq!(g1, (48.0, 232.0, 168.0, 168.0));
         assert_eq!(g2, (48.0, 416.0, 168.0, 168.0));
         assert_eq!(g3, (48.0, 600.0, 168.0, 168.0));
+    }
+
+    fn rects_overlap(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
+        a.0 < b.0 + b.2 && a.0 + a.2 > b.0 && a.1 < b.1 + b.3 && a.1 + a.3 > b.1
+    }
+
+    fn assert_no_overlaps(items: &[WidgetItem], mon: usize, mw: f64, mh: f64, dock_fixed: bool) {
+        let rects: Vec<(f64, f64, f64, f64)> = items
+            .iter()
+            .filter(|w| w.monitor == mon)
+            .map(|w| compute_widget_geometry(w, mw, mh, dock_fixed))
+            .collect();
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                assert!(
+                    !rects_overlap(rects[i], rects[j]),
+                    "widgets {i} ({:?}) and {j} ({:?}) overlap",
+                    rects[i],
+                    rects[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn workarea_roundtrip_and_clamping() {
+        for dock_fixed in [true, false] {
+            let area = WidgetWorkArea::compute(1920.0, 1080.0, dock_fixed);
+            for size in ["small", "medium"] {
+                let (nx, ny) = area.pixel_to_normalized(size, 317.0, 293.0);
+                let (px, py, w, h) = area.normalized_to_pixel(size, nx, ny);
+                assert!((px - 317.0).abs() <= 1.0);
+                assert!((py - 293.0).abs() <= 1.0);
+                assert_eq!(w, if size == "medium" { MEDIUM_W } else { SMALL_W });
+                assert_eq!(h, CARD_H);
+
+                let (cmin_x, cmin_y) = area.clamp_pixel(size, -100.0, -50.0);
+                assert_eq!((cmin_x, cmin_y), (48.0, 48.0));
+
+                let (cmax_x, cmax_y) = area.clamp_pixel(size, 5000.0, 5000.0);
+                assert!(cmax_x + w <= 1920.0 - GAP + 1.0);
+                assert!(cmax_y + h <= 1080.0 - (if dock_fixed { DOCK_RESERVE_FIXED } else { 0.0 }) - GAP + 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn move_widget_freely_places_arbitrary_pixels_and_clamps() {
+        let mut items = vec![
+            WidgetItem { id: "a".into(), kind: "clock".into(), size: "small".into(), monitor: 0, x: 0.0, y: 0.0 },
+            WidgetItem { id: "b".into(), kind: "weather".into(), size: "small".into(), monitor: 1, x: 0.0, y: 0.0 },
+        ];
+        assert!(move_widget_freely(&mut items, 0, "a", 312.0, 275.0, 1920.0, 1080.0, true));
+        let ga = compute_widget_geometry(&items[0], 1920.0, 1080.0, true);
+        assert!((ga.0 - 312.0).abs() <= 1.0);
+        assert!((ga.1 - 275.0).abs() <= 1.0);
+        assert_eq!((items[1].x, items[1].y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn snap_widget_drop_handles_empty_swap_multi_collision_and_right_edge() {
+        let area = WidgetWorkArea::compute(1920.0, 1080.0, true);
+        let (c2x, c2y) = area.cell_to_pixel(2, 1, "small");
+        let (c1x, c1y) = area.cell_to_pixel(1, 0, "small");
+        let (n1x, n1y) = area.pixel_to_normalized("small", c1x, c1y);
+        let mut items = vec![
+            WidgetItem { id: "a".into(), kind: "clock".into(), size: "small".into(), monitor: 0, x: 0.0, y: 0.0 },
+            WidgetItem { id: "b".into(), kind: "calendar".into(), size: "small".into(), monitor: 0, x: n1x, y: n1y },
+        ];
+        // Drop "a" onto empty cell (2, 1).
+        assert!(snap_widget_drop(&mut items, 0, "a", c2x + 12.0, c2y - 10.0, 1920.0, 1080.0, true));
+        assert_eq!(compute_widget_geometry(&items[0], 1920.0, 1080.0, true), (c2x, c2y, SMALL_W, CARD_H));
+
+        // Drop "a" onto "b" at (1, 0) -> 1-to-1 swap puts "b" into (2, 1).
+        assert!(snap_widget_drop(&mut items, 0, "a", c1x, c1y, 1920.0, 1080.0, true));
+        assert_eq!(compute_widget_geometry(&items[0], 1920.0, 1080.0, true), (c1x, c1y, SMALL_W, CARD_H));
+        assert_eq!(compute_widget_geometry(&items[1], 1920.0, 1080.0, true), (c2x, c2y, SMALL_W, CARD_H));
+
+        // Drop medium "m" onto two smalls at (0, 0) and (1, 0) -> relocates both smalls with zero overlaps.
+        let (s0x, s0y) = area.cell_to_pixel(0, 0, "small");
+        let (s1x, s1y) = area.cell_to_pixel(1, 0, "small");
+        let (s0nx, s0ny) = area.pixel_to_normalized("small", s0x, s0y);
+        let (s1nx, s1ny) = area.pixel_to_normalized("small", s1x, s1y);
+        let (m0x, m0y) = area.cell_to_pixel(0, 2, "medium");
+        let (m0nx, m0ny) = area.pixel_to_normalized("medium", m0x, m0y);
+        let mut multi = vec![
+            WidgetItem { id: "s0".into(), kind: "clock".into(), size: "small".into(), monitor: 0, x: s0nx, y: s0ny },
+            WidgetItem { id: "s1".into(), kind: "calendar".into(), size: "small".into(), monitor: 0, x: s1nx, y: s1ny },
+            WidgetItem { id: "m".into(), kind: "world-clock".into(), size: "medium".into(), monitor: 0, x: m0nx, y: m0ny },
+        ];
+        assert!(snap_widget_drop(&mut multi, 0, "m", s0x, s0y, 1920.0, 1080.0, true));
+        assert_eq!(compute_widget_geometry(&multi[2], 1920.0, 1080.0, true), (s0x, s0y, MEDIUM_W, CARD_H));
+        assert_no_overlaps(&multi, 0, 1920.0, 1080.0, true);
+
+        // Right-edge drop clamps medium span cleanly inside grid_cols - 2.
+        assert!(snap_widget_drop(&mut multi, 0, "m", 1900.0, 48.0, 1920.0, 1080.0, true));
+        let gm = compute_widget_geometry(&multi[2], 1920.0, 1080.0, true);
+        let expected_rx = area.cell_to_pixel(area.grid_cols - 2, 0, "medium");
+        assert_eq!((gm.0, gm.1), expected_rx);
+    }
+
+    #[test]
+    fn auto_arrange_packs_without_overlap_preserves_order_and_is_idempotent() {
+        let mut items = vec![
+            WidgetItem { id: "w_bot".into(), kind: "weather".into(), size: "small".into(), monitor: 0, x: 0.02, y: 0.45 },
+            WidgetItem { id: "w_top".into(), kind: "clock".into(), size: "small".into(), monitor: 0, x: 0.01, y: 0.03 },
+            WidgetItem { id: "w_mid".into(), kind: "world-clock".into(), size: "medium".into(), monitor: 0, x: 0.03, y: 0.22 },
+            WidgetItem { id: "other_mon".into(), kind: "calendar".into(), size: "small".into(), monitor: 1, x: 0.5, y: 0.5 },
+        ];
+        assert!(!auto_arrange_monitor_widgets(&mut items, 2, 1920.0, 1080.0, true));
+        assert!(auto_arrange_monitor_widgets(&mut items, 0, 1920.0, 1080.0, true));
+        assert_no_overlaps(&items, 0, 1920.0, 1080.0, true);
+        // Monitor 1 must be untouched.
+        assert_eq!((items[3].x, items[3].y), (0.5, 0.5));
+        // Top widget stays at row 0 before mid and bot.
+        let g_top = compute_widget_geometry(&items[1], 1920.0, 1080.0, true);
+        let g_mid = compute_widget_geometry(&items[2], 1920.0, 1080.0, true);
+        let g_bot = compute_widget_geometry(&items[0], 1920.0, 1080.0, true);
+        assert_eq!((g_top.0, g_top.1), (48.0, 48.0));
+        assert_eq!((g_mid.0, g_mid.1), (48.0, 232.0));
+        assert_eq!((g_bot.0, g_bot.1), (48.0, 416.0));
+
+        // Idempotent on second run.
+        let snapshot = items.clone();
+        assert!(auto_arrange_monitor_widgets(&mut items, 0, 1920.0, 1080.0, true));
+        assert_eq!(items, snapshot);
+    }
+
+    #[test]
+    fn snap_all_and_resize_resolve_overlaps() {
+        let area = WidgetWorkArea::compute(1920.0, 1080.0, true);
+        let (c1x, c1y) = area.cell_to_pixel(1, 0, "small");
+        let (n1x, n1y) = area.pixel_to_normalized("small", c1x, c1y);
+        let mut items = vec![
+            WidgetItem { id: "a".into(), kind: "clock".into(), size: "small".into(), monitor: 0, x: 0.01, y: 0.01 },
+            WidgetItem { id: "b".into(), kind: "calendar".into(), size: "small".into(), monitor: 0, x: n1x, y: n1y },
+        ];
+        assert!(snap_all_monitor_widgets_to_grid(&mut items, 0, 1920.0, 1080.0, true, None));
+        assert_no_overlaps(&items, 0, 1920.0, 1080.0, true);
+
+        // Resizing "a" from small -> medium in auto-align mode pushes "b" out cleanly.
+        assert!(resize_widget_in_layout(&mut items, "a", "medium", true, 1920.0, 1080.0, true));
+        assert_eq!(items[0].size, "medium");
+        assert_no_overlaps(&items, 0, 1920.0, 1080.0, true);
+
+        // Free mode preserves pixel origin (clamped).
+        assert!(move_widget_freely(&mut items, 0, "b", 420.0, 310.0, 1920.0, 1080.0, true));
+        assert!(resize_widget_in_layout(&mut items, "b", "medium", false, 1920.0, 1080.0, true));
+        let gb = compute_widget_geometry(&items[1], 1920.0, 1080.0, true);
+        assert!((gb.0 - 420.0).abs() <= 1.0 && (gb.1 - 310.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn compute_free_drag_guides_detects_aligned_edges() {
+        let area = WidgetWorkArea::compute(1920.0, 1080.0, true);
+        let siblings = vec![(48.0, 48.0, 168.0, 168.0)];
+        let (vl, hl) = compute_free_drag_guides((49.0, 260.0, 168.0, 168.0), &siblings, &area);
+        assert!(vl.contains(&48.0), "left edge should align with 48.0: {vl:?}");
+        assert!(hl.is_empty(), "y=260 should not trigger horizontal guide: {hl:?}");
     }
 }

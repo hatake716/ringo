@@ -90,25 +90,41 @@ impl StoreController {
         ));
 
         let split_view = adw::OverlaySplitView::new();
-        split_view.set_min_sidebar_width(226.0);
-        split_view.set_max_sidebar_width(256.0);
-        split_view.set_sidebar_width_fraction(0.21);
+        split_view.add_css_class("app-store-split");
+        split_view.set_min_sidebar_width(232.0);
+        split_view.set_max_sidebar_width(248.0);
+        split_view.set_sidebar_width_fraction(0.20);
         bp.add_setter(&split_view, "collapsed", Some(&true.to_value()));
         window.add_breakpoint(bp);
 
         // ------------------------------------------------------------ Sidebar
+        let sidebar_shell = app_common::make_box(true, 0, "app-store-sidebar-shell");
         let sidebar_tv = adw::ToolbarView::new();
         sidebar_tv.add_css_class("app-store-sidebar");
+        sidebar_tv.set_vexpand(true);
+        sidebar_tv.set_hexpand(true);
+        sidebar_tv.set_overflow(gtk::Overflow::Hidden);
 
         let sb_header = adw::HeaderBar::new();
         sb_header.set_show_title(false);
         sb_header.set_show_end_title_buttons(false);
+        sb_header.add_css_class("app-store-sidebar-header");
+        split_view
+            .bind_property("collapsed", &sb_header, "show-start-title-buttons")
+            .transform_to(|_, collapsed: bool| Some((!collapsed).to_value()))
+            .sync_create()
+            .build();
         sidebar_tv.add_top_bar(&sb_header);
 
         let sb_body = app_common::make_box(true, 0, "");
 
         let search_entry = gtk::SearchEntry::new();
         search_entry.set_placeholder_text(Some("検索"));
+        search_entry.set_tooltip_text(Some("アプリを検索 (Ctrl+F)"));
+        search_entry.set_hexpand(true);
+        search_entry.set_halign(gtk::Align::Fill);
+        search_entry.set_width_chars(1);
+        search_entry.set_max_width_chars(1);
         search_entry.add_css_class("app-store-search");
         sb_body.append(&search_entry);
 
@@ -128,6 +144,7 @@ impl StoreController {
             row_box.append(&icon);
             let lbl = app_common::make_label(title, "app-store-nav-label", false, false, true);
             lbl.set_hexpand(true);
+            lbl.set_max_width_chars(1);
             row_box.append(&lbl);
             if let Some(b) = badge {
                 row_box.append(b);
@@ -155,8 +172,11 @@ impl StoreController {
         let sep_row = gtk::ListBoxRow::new();
         sep_row.set_selectable(false);
         sep_row.set_activatable(false);
+        sep_row.add_css_class("app-store-nav-sep-row");
         let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
         sep.add_css_class("app-store-nav-sep");
+        sep.set_valign(gtk::Align::Center);
+        sep.set_vexpand(false);
         sep_row.set_child(Some(&sep));
         nav_list.append(&sep_row);
 
@@ -195,26 +215,33 @@ impl StoreController {
         acc_box.append(&avatar);
         let acc_text = app_common::make_box(true, 0, "");
         acc_text.set_hexpand(true);
-        acc_text.append(&app_common::make_label(
+        let acc_name_lbl = app_common::make_label(
             &user_name,
             "app-store-nav-label",
             false,
             false,
             true,
-        ));
-        acc_text.append(&app_common::make_label(
+        );
+        acc_name_lbl.set_max_width_chars(1);
+        acc_text.append(&acc_name_lbl);
+        let acc_sub_lbl = app_common::make_label(
             "Ringo App Store",
             "app-store-lockup-sub",
             false,
             false,
             true,
-        ));
+        );
+        acc_sub_lbl.set_max_width_chars(1);
+        acc_text.append(&acc_sub_lbl);
         acc_box.append(&acc_text);
         account_btn.set_child(Some(&acc_box));
-        sidebar_tv.add_bottom_bar(&account_btn);
+        let account_footer = app_common::make_box(true, 0, "app-store-account-footer");
+        account_footer.append(&account_btn);
+        sidebar_tv.add_bottom_bar(&account_footer);
 
         sidebar_tv.set_content(Some(&sb_body));
-        split_view.set_sidebar(Some(&sidebar_tv));
+        sidebar_shell.append(&sidebar_tv);
+        split_view.set_sidebar(Some(&sidebar_shell));
 
         // ------------------------------------------------------------ Main Content
         let nav_view = adw::NavigationView::new();
@@ -222,8 +249,11 @@ impl StoreController {
 
         let content_header = adw::HeaderBar::new();
         content_header.set_show_title(false);
-        content_header.set_show_start_title_buttons(false);
         content_header.add_css_class("app-store-content-header");
+        split_view
+            .bind_property("collapsed", &content_header, "show-start-title-buttons")
+            .sync_create()
+            .build();
 
         // Sidebar reveal toggle button (when collapsed)
         let toggle_sb = gtk::ToggleButton::new();
@@ -305,16 +335,15 @@ impl StoreController {
 
         // Wire account popover menu
         let acc_pop = gtk::Popover::new();
-        let acc_menu_box = app_common::make_box(true, 4, "");
-        acc_menu_box.set_margin_start(6);
-        acc_menu_box.set_margin_end(6);
-        acc_menu_box.set_margin_top(6);
-        acc_menu_box.set_margin_bottom(6);
+        let acc_menu_box = app_common::make_box(true, 2, "app-store-popover-menu");
 
         let add_menu_btn = |label: &str, cb: Box<dyn Fn()>| {
-            let b = gtk::Button::with_label(label);
+            let b = gtk::Button::new();
             b.add_css_class("flat");
             b.set_halign(gtk::Align::Fill);
+            let lbl = app_common::make_label(label, "", false, false, true);
+            lbl.set_halign(gtk::Align::Fill);
+            b.set_child(Some(&lbl));
             let p_c = acc_pop.clone();
             b.connect_clicked(move |_| {
                 p_c.popdown();
@@ -618,7 +647,12 @@ impl StoreController {
 
         let tv = adw::ToolbarView::new();
         let hb = adw::HeaderBar::new();
+        hb.set_show_title(false);
         hb.add_css_class("app-store-content-header");
+        self.split_view
+            .bind_property("collapsed", &hb, "show-start-title-buttons")
+            .sync_create()
+            .build();
         tv.add_top_bar(&hb);
 
         let body = detail::build_detail_page(&app, self);

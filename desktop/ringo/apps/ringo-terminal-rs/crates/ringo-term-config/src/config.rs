@@ -129,6 +129,9 @@ pub struct Config {
     pub ringo_sidebar: bool,
     pub ringo_sidebar_width: i32,
     pub ringo_sidebar_show_siblings: bool,
+    pub cli_sidebar_override: Option<bool>,
+    pub cli_sidebar_width_override: Option<i32>,
+    pub cli_sidebar_show_siblings_override: Option<bool>,
     pub keybinds: Vec<KeyBinding>,
     pub config_warnings: Vec<String>,
     pub loaded_files: Vec<PathBuf>,
@@ -187,6 +190,9 @@ impl Default for Config {
             ringo_sidebar: true,
             ringo_sidebar_width: 240,
             ringo_sidebar_show_siblings: false,
+            cli_sidebar_override: None,
+            cli_sidebar_width_override: None,
+            cli_sidebar_show_siblings_override: None,
             keybinds: default_keybindings(),
             config_warnings: Vec::new(),
             loaded_files: Vec::new(),
@@ -259,6 +265,14 @@ impl Config {
 
         for (k, v) in cli_overrides {
             cfg.apply_kv(k, v, None, &mut visited, &mut font_overridden);
+            match k.as_str() {
+                "ringo-sidebar" => cfg.cli_sidebar_override = Some(cfg.ringo_sidebar),
+                "ringo-sidebar-width" => cfg.cli_sidebar_width_override = Some(cfg.ringo_sidebar_width),
+                "ringo-sidebar-show-siblings" => {
+                    cfg.cli_sidebar_show_siblings_override = Some(cfg.ringo_sidebar_show_siblings)
+                }
+                _ => {}
+            }
         }
         cfg
     }
@@ -717,5 +731,33 @@ mod tests {
         assert!(shown.contains("ringo-sidebar = false\n"));
         assert!(shown.contains("ringo-sidebar-width = 320\n"));
         assert!(shown.contains("ringo-sidebar-show-siblings = true\n"));
+    }
+
+    #[test]
+    fn cli_sidebar_overrides_are_tracked_separately() {
+        let td = tempfile::tempdir().unwrap();
+        let dir = td.path().join("ringo-terminal");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config"), "ringo-sidebar = false\n").unwrap();
+
+        let from_file = Config::load_from_home(td.path(), &[]);
+        assert!(!from_file.ringo_sidebar);
+        assert_eq!(from_file.cli_sidebar_override, None);
+        assert_eq!(from_file.cli_sidebar_width_override, None);
+        assert_eq!(from_file.cli_sidebar_show_siblings_override, None);
+
+        let overrides = vec![
+            ("ringo-sidebar".to_string(), "true".to_string()),
+            ("ringo-sidebar-width".to_string(), "300".to_string()),
+            ("ringo-sidebar-show-siblings".to_string(), "true".to_string()),
+        ];
+        let with_cli = Config::load_from_home(td.path(), &overrides);
+        assert_eq!(with_cli.cli_sidebar_override, Some(true));
+        assert_eq!(with_cli.cli_sidebar_width_override, Some(300));
+        assert_eq!(with_cli.cli_sidebar_show_siblings_override, Some(true));
+
+        let overrides_false = vec![("ringo-sidebar".to_string(), "false".to_string())];
+        let with_cli_false = Config::load_from_home(td.path(), &overrides_false);
+        assert_eq!(with_cli_false.cli_sidebar_override, Some(false));
     }
 }

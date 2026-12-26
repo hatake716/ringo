@@ -41,7 +41,7 @@ use notch::NotchWindow;
 use notchnux_core::config::ConfigStore;
 use overlays::{ControlCenter, NotificationCenter, OsdOverlay, OverlayToggleAction, SystemDialog};
 use panel::PanelWindow;
-use widgets::{load_widget_layout, load_world_zones, WidgetItem, WidgetsWindow};
+use widgets::{load_widget_auto_align, load_widget_layout, load_world_zones, WidgetItem, WidgetsWindow};
 
 fn build_notch_style_config(cfg: &ConfigStore) -> style::NotchStyleConfig {
     style::NotchStyleConfig { blur: cfg.blur() }
@@ -152,6 +152,7 @@ fn spawn_dconf_watcher() -> mpsc::Receiver<()> {
                     || line.starts_with("/org/gnome/desktop/a11y/interface/")
                     || line.starts_with("/org/gnome/desktop/input-sources/")
                     || line.starts_with("/org/gnome/desktop/peripherals/")
+                    || line.starts_with("/org/gnome/settings-daemon/plugins/power/")
                     || line.starts_with("/org/gnome/shell/favorite-apps");
                 if relevant && tx.send(()).is_err() {
                     break;
@@ -926,6 +927,7 @@ fn main() {
         let widgets_map: Rc<RefCell<HashMap<String, WidgetsWindow>>> = Rc::new(RefCell::new(HashMap::new()));
         let notches: Rc<RefCell<HashMap<String, NotchWindow>>> = Rc::new(RefCell::new(HashMap::new()));
         let widget_layout: Rc<RefCell<Vec<WidgetItem>>> = Rc::new(RefCell::new(load_widget_layout()));
+        let widget_auto_align: Rc<Cell<bool>> = Rc::new(Cell::new(load_widget_auto_align()));
         let world_zones: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(load_world_zones()));
         let last_windows: Rc<RefCell<Vec<WindowSnapshot>>> = Rc::new(RefCell::new(Vec::new()));
         let last_monitors: Rc<RefCell<Vec<MonitorSnapshot>>> = Rc::new(RefCell::new(Vec::new()));
@@ -954,7 +956,7 @@ fn main() {
                             .iter()
                             .find(|m| &m.name == name)
                             .map(|m| (m.width, m.height))
-                            .unwrap_or((1920, 1080));
+                            .unwrap_or_else(|| w.last_dims());
                         w.populate(mw, mh, dock_fixed, &new_layout, &new_zones, gc_upd.clone());
                     }
                 }),
@@ -1728,6 +1730,7 @@ fn main() {
         let notch_bc_watch = notch_blur_collapsed.clone();
         let notch_be_watch = notch_blur_expanded.clone();
         let layout_watch = widget_layout.clone();
+        let walign_watch = widget_auto_align.clone();
         let zones_watch = world_zones.clone();
         let last_win_watch = last_windows.clone();
         let last_mon_watch = last_monitors.clone();
@@ -1799,10 +1802,13 @@ fn main() {
             let new_settings = read_ringo_settings();
             let old_layout = layout_watch.borrow().clone();
             let new_layout = load_widget_layout();
+            let old_auto_align = walign_watch.get();
+            let new_auto_align = load_widget_auto_align();
             let old_zones = zones_watch.borrow().clone();
             let new_zones = load_world_zones();
 
             let settings_changed = new_settings != old_settings;
+            let auto_align_changed = new_auto_align != old_auto_align;
             let widgets_changed = new_layout != old_layout
                 || new_zones != old_zones
                 || new_settings.dock_fixed != old_settings.dock_fixed;
@@ -1814,7 +1820,12 @@ fn main() {
                 }
             }
 
-            if !settings_changed && !widgets_changed && !notch_event && !appearance_applied {
+            if !settings_changed
+                && !widgets_changed
+                && !auto_align_changed
+                && !notch_event
+                && !appearance_applied
+            {
                 return glib::ControlFlow::Continue;
             }
 
@@ -1833,7 +1844,11 @@ fn main() {
 
             *settings_watch.borrow_mut() = new_settings.clone();
             *layout_watch.borrow_mut() = new_layout.clone();
+            walign_watch.set(new_auto_align);
             *zones_watch.borrow_mut() = new_zones.clone();
+            if auto_align_changed {
+                desktop_watch.sync_widget_auto_align(new_auto_align);
+            }
 
             let wp_changed = glass_watch
                 .ensure_loaded(new_settings.active_wallpaper_uri(), new_settings.blur_sigma);
@@ -1997,7 +2012,7 @@ fn main() {
                         .iter()
                         .find(|m| &m.name == name)
                         .map(|m| (m.width, m.height))
-                        .unwrap_or((1920, 1080));
+                        .unwrap_or_else(|| w.last_dims());
                     w.populate(
                         mw,
                         mh,
@@ -2025,6 +2040,7 @@ fn main() {
                 || new_settings.xkb_model != old_settings.xkb_model
                 || new_settings.touchpad != old_settings.touchpad
                 || new_settings.mouse != old_settings.mouse
+                || new_settings.power_button_action != old_settings.power_button_action
             {
                 ipc_watch.send(CompositorCommand::UpdateGlassConfig(GlassConfig {
                     enabled: !new_settings.high_contrast,
@@ -2274,7 +2290,7 @@ mod tests {
             (
                 "全体ビュー",
                 "view-grid-symbolic",
-                "仮想デスクトップ全体ビューを開く (Super×2)",
+                "仮想デスクトップ全体ビューを開く (Super)",
             )
         );
         assert_eq!(
@@ -2416,6 +2432,17 @@ mod tests {
             assert!(left_joined_rule.contains("background-size: 1px 100%;"));
             assert!(css.contains(".ringo-left-bar-pill {"));
             assert!(css.contains(".ringo-left-bar-pill.active {"));
+        }
+    }
+
+    #[test]
+    fn widget_dragging_css_rules_present() {
+        let lg = LiquidGlassSettings::uniform(0.65);
+        let mat = MatugenSurfaceTokens::default();
+        for mode in [AppearanceMode::Light, AppearanceMode::Dark] {
+            let css = style::build_css(mode, &lg, "#0a84ff", &mat, 0.50, false);
+            assert!(css.contains(".ringo-widget-frame.dragging {"));
+            assert!(css.contains(".ringo-widget-card.dragging,"));
         }
     }
 }

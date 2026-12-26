@@ -2,12 +2,14 @@
 {
   lib,
   stdenvNoCC,
+  localPackages,
   gtkWorkspaces,
   makeWrapper,
   wrapGAppsHook4,
   makeDesktopItem,
   desktop-file-utils,
   librsvg,
+  xvfb-run,
   webkitgtk_6_0,
   libsoup_3,
   glib-networking,
@@ -23,6 +25,9 @@
 }:
 
 let
+  ringoSchemas = localPackages.ringo-schemas;
+  glassSchemaDir = "${ringoSchemas}/share/gnome-shell/extensions/desktop@ringo.local/schemas";
+
   desktopItem = makeDesktopItem {
     name = "org.nixos.XViewer";
     desktopName = "X ビューアー";
@@ -97,17 +102,23 @@ stdenvNoCC.mkDerivation {
 
   preFixup = ''
     makeWrapper "${unwrapped}/bin/x-viewer-bin" "$out/bin/x-viewer" \
-      --set-default GSK_RENDERER cairo \
-      --set-default GDK_DISABLE "gl,vulkan,dmabuf" \
-      --set-default WEBKIT_DISABLE_DMABUF_RENDERER 1 \
+      --set-default DISABLE_LSFGVK 1 \
+      --set-default DISABLE_LSFGVK_DUAL_GPU 1 \
+      --set RINGO_DESKTOP_SCHEMA_DIR "${glassSchemaDir}" \
       "''${gappsWrapperArgs[@]}"
   '';
 
   doInstallCheck = true;
+  nativeInstallCheckInputs = [ xvfb-run ];
   installCheckPhase = ''
     runHook preInstallCheck
     test -x "$out/bin/x-viewer"
     "$out/bin/x-viewer" --self-check | grep -q '"ok":true'
+    export HOME="$TMPDIR/home"
+    export X_VIEWER_TEST_DIR="$TMPDIR/xviewer-test"
+    mkdir -p "$HOME" "$X_VIEWER_TEST_DIR"
+    xvfb-run -a env GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none ADW_DISABLE_PORTAL=1 \
+      "$out/bin/x-viewer" --smoke-test
     runHook postInstallCheck
   '';
 

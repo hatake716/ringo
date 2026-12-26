@@ -23,7 +23,10 @@ use crate::desktop::state::{
 };
 use crate::glass::{make_dynamic_glass_backdrop, GlassBackdropCache};
 use crate::panel::PANEL_HEIGHT;
-use crate::widgets::{load_widget_layout, load_world_zones, WidgetItem};
+use crate::widgets::{
+    load_widget_layout, load_world_zones, move_widget_freely, resize_widget_in_layout,
+    snap_widget_drop, WidgetItem, WidgetWorkArea, CELL_STRIDE,
+};
 
 const PANEL_RADIUS: f64 = 20.0;
 
@@ -490,7 +493,10 @@ pub struct WidgetEditorOverlay {
     bottom_inset: Rc<Cell<f64>>,
     active_monitor_idx: Rc<Cell<usize>>,
     dock_fixed: Rc<Cell<bool>>,
+    auto_align: Rc<Cell<bool>>,
     on_widgets_updated: Rc<dyn Fn(Vec<WidgetItem>, Vec<String>)>,
+    on_align_now: Rc<dyn Fn(usize)>,
+    on_toggle_auto_align: Rc<dyn Fn(bool)>,
 }
 
 struct WidgetCatalogEntry {
@@ -565,6 +571,9 @@ impl WidgetEditorOverlay {
         app: &gtk::Application,
         glass_cache: GlassBackdropCache,
         on_widgets_updated: Rc<dyn Fn(Vec<WidgetItem>, Vec<String>)>,
+        auto_align: Rc<Cell<bool>>,
+        on_align_now: Rc<dyn Fn(usize)>,
+        on_toggle_auto_align: Rc<dyn Fn(bool)>,
     ) -> Self {
         let window = gtk::ApplicationWindow::builder()
             .application(app)
@@ -626,7 +635,17 @@ impl WidgetEditorOverlay {
             bottom_inset,
             active_monitor_idx: Rc::new(Cell::new(0)),
             dock_fixed: Rc::new(Cell::new(true)),
+            auto_align,
             on_widgets_updated,
+            on_align_now,
+            on_toggle_auto_align,
+        }
+    }
+
+    pub fn refresh_if_visible(&self) {
+        if self.window.is_visible() {
+            self.rebuild();
+            self.backdrop.queue_draw();
         }
     }
 
@@ -673,8 +692,11 @@ impl WidgetEditorOverlay {
         let layout = load_widget_layout();
         let zones = load_world_zones();
         let mon_idx = self.active_monitor_idx.get();
-        let (mw, mh) = self.mon_dims.get();
-        let dock_fixed = self.dock_fixed.get();
+        let on_mon: Vec<WidgetItem> = layout
+            .iter()
+            .filter(|w| w.monitor == mon_idx)
+            .cloned()
+            .collect();
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
         root.add_css_class("ringo-desktop-panel");
@@ -690,12 +712,22 @@ impl WidgetEditorOverlay {
         title.set_xalign(0.0);
         title.set_hexpand(true);
 
+        let align_btn = gtk::Button::with_label("自動整列");
+        align_btn.add_css_class("ringo-nc-clear-btn");
+        align_btn.set_has_frame(false);
+        align_btn.set_sensitive(!on_mon.is_empty());
+        {
+            let on_al = self.on_align_now.clone();
+            align_btn.connect_clicked(move |_| on_al(mon_idx));
+        }
+
         let done_btn = gtk::Button::with_label("完了");
         done_btn.add_css_class("ringo-accent-btn");
         done_btn.set_has_frame(false);
         let win_d = self.window.clone();
         done_btn.connect_clicked(move |_| win_d.set_visible(false));
         hdr.append(&title);
+        hdr.append(&align_btn);
         hdr.append(&done_btn);
         root.append(&hdr);
 
@@ -712,17 +744,27 @@ impl WidgetEditorOverlay {
         left_hdr.set_xalign(0.0);
         left_col.append(&left_hdr);
 
+        let auto_align_row = make_switch_row("グリッドに自動整列", self.auto_align.get(), {
+            let on_tog = self.on_toggle_auto_align.clone();
+            move |active| {
+                let on_tog_idle = on_tog.clone();
+                glib::idle_add_local_once(move || on_tog_idle(active));
+            }
+        });
+        left_col.append(&auto_align_row);
+
+        let drag_hint = gtk::Label::new(Some(
+            "デスクトップ上で直接ドラッグ＆ドロップして自由に移動できます（Shift でグリッド吸着）",
+        ));
+        drag_hint.add_css_class("ringo-tile-sub");
+        drag_hint.set_wrap(true);
+        drag_hint.set_xalign(0.0);
+        left_col.append(&drag_hint);
+
         let placed_scroll = gtk::ScrolledWindow::new();
         placed_scroll.set_vexpand(true);
         placed_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         let placed_list = gtk::Box::new(gtk::Orientation::Vertical, 6);
-
-        let on_mon: Vec<(usize, WidgetItem)> = layout
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| w.monitor == mon_idx)
-            .map(|(i, w)| (i, w.clone()))
-            .collect();
 
         if on_mon.is_empty() {
             let empty = gtk::Label::new(Some("このディスプレイにはウィジェットがありません"));
@@ -731,7 +773,7 @@ impl WidgetEditorOverlay {
             empty.set_xalign(0.0);
             placed_list.append(&empty);
         } else {
-            for (orig_idx, item) in on_mon {
+            for item in on_mon {
                 let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
                 row.add_css_class("ringo-tile");
 
@@ -753,37 +795,87 @@ impl WidgetEditorOverlay {
                 sz_btn.set_has_frame(false);
                 {
                     let ed = self.clone();
-                    let lay = layout.clone();
-                    let zn = zones.clone();
+                    let wid = item.id.clone();
                     sz_btn.connect_clicked(move |_| {
-                        let mut next = lay.clone();
-                        if let Some(target) = next.get_mut(orig_idx) {
-                            target.size = if target.size == "medium" {
-                                "small".to_string()
-                            } else {
-                                "medium".to_string()
-                            };
+                        let mut next = load_widget_layout();
+                        let zn = load_world_zones();
+                        let Some(cur) = next.iter().find(|w| w.id == wid) else {
+                            return;
+                        };
+                        let new_size = if cur.size == "medium" {
+                            "small"
+                        } else {
+                            "medium"
+                        };
+                        let (cur_mw, cur_mh) = ed.mon_dims.get();
+                        let cur_dock = ed.dock_fixed.get();
+                        if resize_widget_in_layout(
+                            &mut next,
+                            &wid,
+                            new_size,
+                            ed.auto_align.get(),
+                            cur_mw,
+                            cur_mh,
+                            cur_dock,
+                        ) {
+                            ed.commit_layout(next, zn);
                         }
-                        ed.commit_layout(next, zn.clone());
                     });
                 }
                 row.append(&sz_btn);
 
-                // Move up / down / left / right on the grid.
-                for (sym, dx, dy) in [("←", -0.12_f64, 0.0), ("→", 0.12, 0.0), ("↑", 0.0, -0.236), ("↓", 0.0, 0.236)] {
+                // Move up / down / left / right (grid step when auto-aligned, 32px step when free).
+                for (sym, dir_x, dir_y) in [
+                    ("←", -1.0_f64, 0.0),
+                    ("→", 1.0, 0.0),
+                    ("↑", 0.0, -1.0),
+                    ("↓", 0.0, 1.0),
+                ] {
                     let mv = gtk::Button::with_label(sym);
                     mv.add_css_class("ringo-desktop-nudge-btn");
                     mv.set_has_frame(false);
                     let ed = self.clone();
-                    let lay = layout.clone();
-                    let zn = zones.clone();
+                    let wid = item.id.clone();
                     mv.connect_clicked(move |_| {
-                        let mut next = lay.clone();
-                        if let Some(target) = next.get_mut(orig_idx) {
-                            target.x = (target.x + dx).clamp(0.0, 1.0);
-                            target.y = (target.y + dy).clamp(0.0, 1.0);
+                        let mut next = load_widget_layout();
+                        let zn = load_world_zones();
+                        let Some(cur) = next.iter().find(|w| w.id == wid).cloned() else {
+                            return;
+                        };
+                        let (cur_mw, cur_mh) = ed.mon_dims.get();
+                        let cur_dock = ed.dock_fixed.get();
+                        let area = WidgetWorkArea::compute(cur_mw, cur_mh, cur_dock);
+                        let (px, py, _, _) = area.normalized_to_pixel(&cur.size, cur.x, cur.y);
+                        let auto_align = ed.auto_align.get();
+                        let step = if auto_align { CELL_STRIDE } else { 32.0 };
+                        let target_px = px + dir_x * step;
+                        let target_py = py + dir_y * step;
+                        let changed = if auto_align {
+                            snap_widget_drop(
+                                &mut next,
+                                cur.monitor,
+                                &wid,
+                                target_px,
+                                target_py,
+                                cur_mw,
+                                cur_mh,
+                                cur_dock,
+                            )
+                        } else {
+                            move_widget_freely(
+                                &mut next,
+                                cur.monitor,
+                                &wid,
+                                target_px,
+                                target_py,
+                                cur_mw,
+                                cur_mh,
+                                cur_dock,
+                            )
+                        };
+                        if changed {
+                            ed.commit_layout(next, zn);
                         }
-                        ed.commit_layout(next, zn.clone());
                     });
                     row.append(&mv);
                 }
@@ -795,14 +887,12 @@ impl WidgetEditorOverlay {
                 rm_btn.set_tooltip_text(Some("ウィジェットを削除"));
                 {
                     let ed = self.clone();
-                    let lay = layout.clone();
-                    let zn = zones.clone();
+                    let wid = item.id.clone();
                     rm_btn.connect_clicked(move |_| {
-                        let mut next = lay.clone();
-                        if orig_idx < next.len() {
-                            next.remove(orig_idx);
-                        }
-                        ed.commit_layout(next, zn.clone());
+                        let mut next = load_widget_layout();
+                        let zn = load_world_zones();
+                        next.retain(|w| w.id != wid);
+                        ed.commit_layout(next, zn);
                     });
                 }
                 row.append(&rm_btn);
@@ -837,11 +927,10 @@ impl WidgetEditorOverlay {
             }
             chip.set_has_frame(false);
             let ed = self.clone();
-            let lay = layout.clone();
-            let cur_zones = zones.clone();
             let tz_s = tz.to_string();
             chip.connect_clicked(move |_| {
-                let mut next = cur_zones.clone();
+                let lay = load_widget_layout();
+                let mut next = load_world_zones();
                 if let Some(pos) = next.iter().position(|z| z == &tz_s) {
                     if next.len() > 1 {
                         next.remove(pos);
@@ -852,7 +941,7 @@ impl WidgetEditorOverlay {
                     }
                     next.push(tz_s.clone());
                 }
-                ed.commit_layout(lay.clone(), next);
+                ed.commit_layout(lay, next);
             });
             wc_wrap.insert(&chip, -1);
         }
@@ -904,28 +993,26 @@ impl WidgetEditorOverlay {
                 add_btn.add_css_class("ringo-nc-clear-btn");
                 add_btn.set_has_frame(false);
                 let ed = self.clone();
-                let lay = layout.clone();
-                let zn = zones.clone();
                 let kind = entry.kind.to_string();
                 let size_s = size_id.to_string();
                 add_btn.connect_clicked(move |_| {
-                    let mut next = lay.clone();
-                    let (nx, ny) = find_free_widget_slot(&next, mon_idx, &size_s, mw, mh, dock_fixed);
-                    let id = format!(
-                        "{}-{}-{}",
-                        kind,
-                        mon_idx,
-                        glib::monotonic_time()
-                    );
+                    let mut next = load_widget_layout();
+                    let zn = load_world_zones();
+                    let cur_mon = ed.active_monitor_idx.get();
+                    let (cur_mw, cur_mh) = ed.mon_dims.get();
+                    let cur_dock = ed.dock_fixed.get();
+                    let (nx, ny) =
+                        find_free_widget_slot(&next, cur_mon, &size_s, cur_mw, cur_mh, cur_dock);
+                    let id = format!("{}-{}-{}", kind, cur_mon, glib::monotonic_time());
                     next.push(WidgetItem {
                         id,
                         kind: kind.clone(),
                         size: size_s.clone(),
-                        monitor: mon_idx,
+                        monitor: cur_mon,
                         x: nx,
                         y: ny,
                     });
-                    ed.commit_layout(next, zn.clone());
+                    ed.commit_layout(next, zn);
                 });
                 btns.append(&add_btn);
             }

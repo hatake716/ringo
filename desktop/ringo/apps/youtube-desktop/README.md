@@ -1,8 +1,12 @@
 # YouTube
 
-Version 1.0.15
+Version 1.0.16
 
-NixOS PC用の専用アプリ。公式YouTube Web UIを、URLバーや戻るボタンがないChromium専用ウィンドウで表示します。HomeやShortsなどネイティブなナビゲーションを維持します。
+Ringo OS / NixOS 向けの専用アプリ。公式YouTube Web UIを、URLバーや戻るボタンがないChromium専用ウィンドウで表示します。HomeやShortsなどネイティブなナビゲーションを維持しつつ、Ringo の外観（ライト/ダーク・Liquid Glass・動的 Matugen / 手動 / 固定アクセントカラー・フォント）にリアルタイムで調和します。
+
+## Ringo 外観同期 (`youtube-theme-host`)
+
+起動時にプロファイルの `NativeMessagingHosts/org.ringo.youtube_theme.json` へネイティブメッセージングホスト（`youtube-theme-host`）を登録し、システム設定の外観・アクセントカラー（Matugen マルチカラー / 手動パレット / 固定 9 色）・Liquid Glass 濃度を YouTube 側の拡張 UI・設定画面・Gemini 接続カードへ同期します。`youtube-ambilight` 有効時は動画周辺の発光と背景制御を優先し、拡張パネルのみ Ringo Liquid Glass で描画します。
 
 ## 起動と操作
 
@@ -56,7 +60,7 @@ Ambient ID: `mpdonjckjipgidcfclphmecpfcikjpeh`
 
 リリースバージョンの更新（manifest、package、launcherの同時インクリメント、READMEおよびテストとの整合性）と、ビルド指紋付きワーカーエントリファイルの更新の両方が更新に必要です。Nixパスの再ビルドや指紋のみの変更では同一バージョンのホットリプレースはサポートされません。同一バージョンの更新はサポートされていません。適切な再起動後、実行中のワーカーとパッケージ化されたバイトを比較して検証してください。指紋のみでは更新を保証しません。
 
-`apps/web-launchers-rs/src/bin/youtube_desktop.rs`, `extension/`, `pkgs/youtube-desktop-rs.nix`, `desktop/apps.nix`
+`desktop/ringo/apps/web-launchers-rs/src/bin/youtube_desktop.rs`, `desktop/ringo/apps/web-launchers-rs/src/bin/youtube_theme_host.rs`, `extension/`, `pkgs/youtube-desktop-rs.nix`, `desktop/ringo/modules/apps.nix`
 
 ## 検証
 

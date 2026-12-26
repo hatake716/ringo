@@ -259,6 +259,61 @@ mod tests {
     }
 
     #[test]
+    fn stylesheet_prevents_sidebar_and_chrome_regressions() {
+        assert!(STYLE_CSS.contains("searchentry.app-store-search {"));
+        assert!(STYLE_CSS.contains("searchentry.app-store-search > text {"));
+        let search_block = STYLE_CSS
+            .split("searchentry.app-store-search {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("searchentry.app-store-search rule block missing");
+        assert!(
+            search_block.contains("min-width: 0;"),
+            "searchentry.app-store-search must set min-width: 0 to stay inside the sidebar"
+        );
+        let search_text_block = STYLE_CSS
+            .split("searchentry.app-store-search > text {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("searchentry.app-store-search > text rule block missing");
+        assert!(
+            search_text_block.contains("min-width: 0;"),
+            "searchentry.app-store-search > text must set min-width: 0"
+        );
+
+        let sep_row_block = STYLE_CSS
+            .split(".app-store-nav-sep-row:hover {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect(".app-store-nav-sep-row rule block missing");
+        assert!(
+            sep_row_block.contains("min-height: 0;"),
+            "sidebar separator row must override row min-height to 0"
+        );
+
+        assert!(
+            STYLE_CSS.contains("toolbarview > .top-bar")
+                && STYLE_CSS.contains("background-color: transparent;"),
+            "stylesheet must reset global toolbarview > .top-bar glass chrome"
+        );
+
+        for unsupported in [
+            "backdrop-filter:",
+            "gap:",
+            "object-fit:",
+            "user-select:",
+            "white-space:",
+            "text-overflow:",
+            "z-index:",
+        ] {
+            assert!(
+                !STYLE_CSS.contains(unsupported),
+                "unsupported web CSS property found in GTK4 stylesheet: {unsupported}"
+            );
+        }
+    }
+
+    #[test]
     fn parses_appstream_and_flatpak_uris() {
         assert!(matches!(
             parse_uri_or_path("appstream://org.blender.Blender.desktop"),

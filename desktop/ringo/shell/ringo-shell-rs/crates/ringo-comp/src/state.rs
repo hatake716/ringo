@@ -156,12 +156,29 @@ pub enum DbusToCompEvent {
     PolkitDismissed(String),
     EndSessionPrompt(ringo_ipc::EndSessionRequest),
     EndSessionDismissed,
+    PrepareForSleep(bool),
     ScreenshotRequest { path: String, mode: ScreenshotMode },
     SetBrightness { output: Option<String>, value: f64 },
     ResetBrightness,
+    ApplyMonitorsConfig {
+        req: crate::dbus::ApplyMonitorsRequest,
+        reply: std::sync::Arc<
+            std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>,
+        >,
+    },
 }
 
 pub const MIN_BRIGHTNESS: f64 = 0.10;
+pub const POWER_BUTTON_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(500);
+pub const POWER_BUTTON_RESUME_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerButtonDispatch {
+    Ignored,
+    ShowSystemMenu,
+    Suspend,
+    Hibernate,
+}
 
 pub fn clamp_brightness(v: f64) -> f64 {
     if v.is_finite() {
@@ -406,7 +423,6 @@ pub struct RingoState {
     pub cursor_status: CursorImageStatus,
     pub dnd_icon: Option<WlSurface>,
     pub super_pressed_alone: bool,
-    pub last_super_tap: Option<Instant>,
     pub interactive_grab: Option<InteractiveGrab>,
     pub hovered_ssd_cluster: Option<u64>,
     pub hovered_ssd_button: Option<(u64, SsdButton)>,
@@ -455,6 +471,7 @@ pub struct RingoState {
     pub dbus_rx: Option<std::sync::mpsc::Receiver<DbusToCompEvent>>,
     pub audio_tx: Option<std::sync::mpsc::Sender<crate::input::AudioControlRequest>>,
     pub output_serials: HashMap<String, String>,
+    pub pending_drm_mode_changes: Vec<(String, smithay::output::Mode)>,
     pub mru_windows: Vec<u64>,
     pub show_desktop_hidden: Vec<u64>,
     pub scratchpad_windows: Vec<u64>,
@@ -464,6 +481,8 @@ pub struct RingoState {
     pub is_nested_or_headless: bool,
     pub global_brightness: f64,
     pub output_brightness: HashMap<String, f64>,
+    pub last_power_button_at: Option<Instant>,
+    pub last_sleep_or_resume_at: Option<Instant>,
     pub snapshot_dirty: bool,
     pub workarea_dirty: bool,
     pub needs_redraw: bool,
@@ -609,7 +628,6 @@ impl RingoState {
             cursor_status: CursorImageStatus::default_named(),
             dnd_icon: None,
             super_pressed_alone: false,
-            last_super_tap: None,
             interactive_grab: None,
             hovered_ssd_cluster: None,
             hovered_ssd_button: None,
@@ -652,6 +670,7 @@ impl RingoState {
             dbus_rx: None,
             audio_tx: None,
             output_serials: HashMap::new(),
+            pending_drm_mode_changes: Vec::new(),
             mru_windows: Vec::new(),
             show_desktop_hidden: Vec::new(),
             scratchpad_windows: Vec::new(),
@@ -661,6 +680,8 @@ impl RingoState {
             is_nested_or_headless: false,
             global_brightness: brightness_cfg.global,
             output_brightness: brightness_cfg.outputs,
+            last_power_button_at: None,
+            last_sleep_or_resume_at: None,
             snapshot_dirty: true,
             workarea_dirty: true,
             needs_redraw: true,
@@ -729,6 +750,405 @@ impl RingoState {
             }
             let _ = tx.send(crate::dbus::DbusSignal::UpdateMonitorTransforms(map));
         }
+    }
+
+    fn sync_dbus_monitor_modes(&self) {
+        let Some(tx) = &self.dbus_signal_tx else {
+            return;
+        };
+        let mut map: HashMap<String, Vec<crate::dbus::OutputModeInfo>> = HashMap::new();
+        for out in &self.outputs {
+            let cur = out.current_mode();
+            let pref = out.preferred_mode();
+            let mut modes = out.modes();
+            if let Some(c) = cur {
+                if !modes.iter().any(|m| *m == c) {
+                    modes.push(c);
+                }
+            }
+            modes.sort_by(|a, b| {
+                let area_a = i64::from(a.size.w) * i64::from(a.size.h);
+                let area_b = i64::from(b.size.w) * i64::from(b.size.h);
+                area_b
+                    .cmp(&area_a)
+                    .then_with(|| b.size.w.cmp(&a.size.w))
+                    .then_with(|| b.refresh.cmp(&a.refresh))
+            });
+            let mut dedup: Vec<crate::dbus::OutputModeInfo> = Vec::new();
+            for m in modes {
+                let is_cur = cur.is_some_and(|c| c == m);
+                let is_pref = pref.is_some_and(|p| p == m);
+                let key_hz = (m.refresh + 5) / 10;
+                if let Some(existing) = dedup.iter_mut().find(|e| {
+                    e.width == m.size.w
+                        && e.height == m.size.h
+                        && ((e.refresh_mhz + 5) / 10) == key_hz
+                }) {
+                    if is_cur {
+                        existing.refresh_mhz = m.refresh;
+                        existing.is_current = true;
+                    }
+                    existing.is_preferred |= is_pref;
+                } else {
+                    dedup.push(crate::dbus::OutputModeInfo {
+                        width: m.size.w,
+                        height: m.size.h,
+                        refresh_mhz: m.refresh,
+                        is_current: is_cur,
+                        is_preferred: is_pref,
+                    });
+                }
+            }
+            map.insert(out.name(), dedup);
+        }
+        let _ = tx.send(crate::dbus::DbusSignal::UpdateMonitorModes(map));
+    }
+
+    fn notify_monitors_changed(&self) {
+        if let Some(tx) = &self.dbus_signal_tx {
+            let _ = tx.send(crate::dbus::DbusSignal::MonitorsChanged);
+        }
+    }
+
+    pub fn apply_monitors_config(&mut self, req: crate::dbus::ApplyMonitorsRequest) -> Result<(), String> {
+        if req.logical_monitors.is_empty() {
+            return Err("少なくとも 1 台のモニター構成が必要です".into());
+        }
+
+        fn parse_mode_id(mode_id: &str) -> Option<(i32, i32, i32)> {
+            let (w_s, rest) = mode_id.trim().split_once('x')?;
+            let (h_s, r_s) = rest.split_once('@')?;
+            let w: i32 = w_s.parse().ok()?;
+            let h: i32 = h_s.parse().ok()?;
+            let rate: f64 = r_s.parse().ok()?;
+            if w <= 0 || h <= 0 || !rate.is_finite() || rate <= 0.0 {
+                return None;
+            }
+            Some((w, h, (rate * 1000.0).round() as i32))
+        }
+
+        fn u32_to_smithay_transform(t: u32) -> Result<smithay::utils::Transform, String> {
+            match t {
+                0 => Ok(smithay::utils::Transform::Normal),
+                1 => Ok(smithay::utils::Transform::_90),
+                2 => Ok(smithay::utils::Transform::_180),
+                3 => Ok(smithay::utils::Transform::_270),
+                4 => Ok(smithay::utils::Transform::Flipped),
+                5 => Ok(smithay::utils::Transform::Flipped90),
+                6 => Ok(smithay::utils::Transform::Flipped180),
+                7 => Ok(smithay::utils::Transform::Flipped270),
+                _ => Err(format!("無効な向き指定です: {t}")),
+            }
+        }
+
+        fn u32_to_ipc_transform(t: u32) -> ringo_ipc::MonitorTransform {
+            match t {
+                1 => ringo_ipc::MonitorTransform::Rotate90,
+                2 => ringo_ipc::MonitorTransform::Rotate180,
+                3 => ringo_ipc::MonitorTransform::Rotate270,
+                4 => ringo_ipc::MonitorTransform::Flipped,
+                5 => ringo_ipc::MonitorTransform::Flipped90,
+                6 => ringo_ipc::MonitorTransform::Flipped180,
+                7 => ringo_ipc::MonitorTransform::Flipped270,
+                _ => ringo_ipc::MonitorTransform::Normal,
+            }
+        }
+
+        fn resolve_output_mode(out: &Output, mode_id: &str) -> Result<smithay::output::Mode, String> {
+            if mode_id.trim().is_empty() {
+                return out
+                    .current_mode()
+                    .ok_or_else(|| format!("出力 {} の現在モードを取得できません", out.name()));
+            }
+            let Some((tw, th, tmhz)) = parse_mode_id(mode_id) else {
+                return Err(format!("無効なモード ID です: {mode_id}"));
+            };
+            let mut candidates = out.modes();
+            if let Some(cur) = out.current_mode() {
+                if !candidates.iter().any(|m| *m == cur) {
+                    candidates.push(cur);
+                }
+            }
+            candidates
+                .into_iter()
+                .filter(|m| m.size.w == tw && m.size.h == th)
+                .min_by_key(|m| m.refresh.abs_diff(tmhz))
+                .ok_or_else(|| format!("出力 {} にモード {mode_id} が見つかりません", out.name()))
+        }
+
+        struct ResolvedLogicalEntry {
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            scale: f64,
+            transform_u32: u32,
+            transform: smithay::utils::Transform,
+            primary: bool,
+            outputs: Vec<(Output, smithay::output::Mode)>,
+        }
+
+        let mut seen_connectors: HashSet<String> = HashSet::new();
+        let mut entries: Vec<ResolvedLogicalEntry> = Vec::with_capacity(req.logical_monitors.len());
+        let mut primary_count = 0usize;
+
+        for lm in &req.logical_monitors {
+            if !lm.scale.is_finite() || !(0.5..=4.0).contains(&lm.scale) {
+                return Err(format!("無効な拡大率です: {}", lm.scale));
+            }
+            if lm.monitors.is_empty() {
+                return Err("論理モニターに出力が含まれていません".into());
+            }
+            if lm.primary {
+                primary_count += 1;
+            }
+            let transform = u32_to_smithay_transform(lm.transform)?;
+            let mut resolved_outputs: Vec<(Output, smithay::output::Mode)> =
+                Vec::with_capacity(lm.monitors.len());
+            for (conn, mode_id) in &lm.monitors {
+                let norm = ringo_ipc::normalize_connector_name(conn);
+                let out = self
+                    .outputs
+                    .iter()
+                    .find(|o| o.name() == *conn)
+                    .or_else(|| {
+                        self.outputs
+                            .iter()
+                            .find(|o| ringo_ipc::normalize_connector_name(&o.name()) == norm)
+                    })
+                    .cloned()
+                    .ok_or_else(|| format!("不明な出力コネクタです: {conn}"))?;
+                if !seen_connectors.insert(out.name()) {
+                    return Err(format!("出力コネクタが重複しています: {}", out.name()));
+                }
+                let mode = resolve_output_mode(&out, mode_id)?;
+                resolved_outputs.push((out, mode));
+            }
+            let first_mode = resolved_outputs[0].1;
+            let rot_size = transform.transform_size(first_mode.size);
+            let lw = ((rot_size.w as f64) / lm.scale).ceil().max(1.0) as i32;
+            let lh = ((rot_size.h as f64) / lm.scale).ceil().max(1.0) as i32;
+            entries.push(ResolvedLogicalEntry {
+                x: lm.x,
+                y: lm.y,
+                w: lw,
+                h: lh,
+                scale: lm.scale,
+                transform_u32: lm.transform,
+                transform,
+                primary: lm.primary,
+                outputs: resolved_outputs,
+            });
+        }
+
+        if primary_count > 1 {
+            return Err("プライマリ画面を複数指定できません".into());
+        }
+
+        for i in 0..entries.len() {
+            for j in (i + 1)..entries.len() {
+                let a = &entries[i];
+                let b = &entries[j];
+                let overlaps = a.x < b.x + b.w
+                    && a.x + a.w > b.x
+                    && a.y < b.y + b.h
+                    && a.y + a.h > b.y;
+                if overlaps {
+                    return Err("モニター配置が重なっています".into());
+                }
+            }
+        }
+
+        let min_x = entries.iter().map(|e| e.x).min().unwrap_or(0);
+        let min_y = entries.iter().map(|e| e.y).min().unwrap_or(0);
+        for e in &mut entries {
+            e.x -= min_x;
+            e.y -= min_y;
+        }
+
+        // method == 0 is VERIFY in Mutter DisplayConfig.
+        if req.method == 0 {
+            return Ok(());
+        }
+
+        let old_geos: HashMap<String, Rectangle<i32, Logical>> = self
+            .outputs
+            .iter()
+            .filter_map(|o| self.space.output_geometry(o).map(|g| (o.name(), g)))
+            .collect();
+
+        let mut next_primary: Option<String> = None;
+        for entry in &entries {
+            let rounded = entry.scale.round();
+            let out_scale = if (entry.scale - rounded).abs() < 1e-3 && rounded >= 1.0 {
+                smithay::output::Scale::Integer(rounded as i32)
+            } else {
+                smithay::output::Scale::Fractional(entry.scale)
+            };
+            for (out, mode) in &entry.outputs {
+                let out_name = out.name();
+                if entry.primary && next_primary.is_none() {
+                    next_primary = Some(out_name.clone());
+                }
+                let prev_mode = out.current_mode();
+                let mode_changed = prev_mode.is_none_or(|pm| pm != *mode);
+                if mode_changed {
+                    self.pending_drm_mode_changes.push((out_name.clone(), *mode));
+                }
+                out.change_current_state(
+                    Some(*mode),
+                    Some(entry.transform),
+                    Some(out_scale),
+                    Some((entry.x, entry.y).into()),
+                );
+                self.space.map_output(out, (entry.x, entry.y));
+                self.fbo_pool.ensure_output(
+                    &out_name,
+                    mode.size.w.max(1) as u32,
+                    mode.size.h.max(1) as u32,
+                );
+            }
+        }
+
+        if let Some(prim) = next_primary {
+            self.primary_output_name = Some(prim);
+        } else if self
+            .primary_output_name
+            .as_deref()
+            .is_none_or(|cur| !self.outputs.iter().any(|o| o.name() == cur))
+        {
+            self.primary_output_name = entries
+                .first()
+                .and_then(|e| e.outputs.first())
+                .map(|(o, _)| o.name());
+        }
+
+        let (mw, mh) = self.max_output_physical_size();
+        self.wallpaper.set_max_output_size(mw, mh);
+
+        let new_geos: HashMap<String, Rectangle<i32, Logical>> = self
+            .outputs
+            .iter()
+            .filter_map(|o| self.space.output_geometry(o).map(|g| (o.name(), g)))
+            .collect();
+
+        let wins = self.windows.clone();
+        for rw in wins {
+            let mon_name = rw.meta.lock().map(|m| m.monitor.clone()).unwrap_or_default();
+            let (Some(old_g), Some(new_g)) = (old_geos.get(&mon_name), new_geos.get(&mon_name))
+            else {
+                continue;
+            };
+            let dx = new_g.loc.x - old_g.loc.x;
+            let dy = new_g.loc.y - old_g.loc.y;
+            let is_fs = rw.is_fullscreen()
+                || rw.meta.lock().map(|m| m.fullscreen_space.is_some()).unwrap_or(false);
+            if is_fs && (dx != 0 || dy != 0 || old_g.size != new_g.size) {
+                let new_rect = RectI32::new(new_g.loc.x, new_g.loc.y, new_g.size.w, new_g.size.h);
+                if let Ok(mut m) = rw.meta.lock() {
+                    m.last_rect = new_rect;
+                }
+                if old_g.size != new_g.size || rw.is_x11() {
+                    rw.configure_rect(new_rect);
+                }
+                self.place_space_window(&rw, (new_rect.x, new_rect.y));
+            } else if dx != 0 || dy != 0 {
+                let new_pos = if let Ok(mut m) = rw.meta.lock() {
+                    m.last_rect.x += dx;
+                    m.last_rect.y += dy;
+                    if let Some(tr) = m.tiled_rect.as_mut() {
+                        tr.x += dx;
+                        tr.y += dy;
+                    }
+                    if let Some(tw) = m.tile_workarea.as_mut() {
+                        tw.x += dx;
+                        tw.y += dy;
+                    }
+                    if let Some(sr) = m.saved_floating_rect.as_mut() {
+                        sr.x += dx;
+                        sr.y += dy;
+                    }
+                    Some(m.last_rect)
+                } else {
+                    None
+                };
+                if let Some(nl) = new_pos {
+                    self.place_space_window(&rw, (nl.x, nl.y));
+                    if rw.is_x11() {
+                        rw.configure_rect(nl);
+                    }
+                }
+            }
+        }
+
+        crate::input::clamp_pointer(self);
+        self.reconcile_workspaces();
+        self.sync_dbus_monitor_transforms();
+        self.sync_dbus_monitor_modes();
+        self.workarea_dirty = true;
+        self.needs_redraw = true;
+        let snap = self.build_snapshot();
+        self.emit_event(snap);
+        self.snapshot_dirty = false;
+        self.notify_monitors_changed();
+
+        let should_persist = req.method == 2
+            && (!self.is_nested_or_headless
+                || std::env::var_os("RINGO_MONITORS_XML_PATH")
+                    .is_some_and(|v| !v.is_empty()));
+        if should_persist {
+            if let Some(path) = ringo_ipc::monitors_xml_path() {
+                let cfg = ringo_ipc::MonitorConfig {
+                    layout_mode: "logical".to_string(),
+                    logical_monitors: entries
+                        .iter()
+                        .map(|e| ringo_ipc::LogicalMonitorConfig {
+                            x: e.x,
+                            y: e.y,
+                            scale: e.scale,
+                            primary: e.primary,
+                            transform: u32_to_ipc_transform(e.transform_u32),
+                            monitors: e
+                                .outputs
+                                .iter()
+                                .map(|(out, mode)| {
+                                    let out_name = out.name();
+                                    let props = out.physical_properties();
+                                    let serial = self
+                                        .output_serials
+                                        .get(&out_name)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    (
+                                        ringo_ipc::MonitorSpec {
+                                            connector: out_name,
+                                            vendor: props.make,
+                                            product: props.model,
+                                            serial,
+                                        },
+                                        ringo_ipc::MonitorModeSpec {
+                                            width: mode.size.w,
+                                            height: mode.size.h,
+                                            rate: mode.refresh as f64 / 1000.0,
+                                        },
+                                    )
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                };
+                let existing = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|raw| ringo_ipc::parse_monitors_xml(&raw).ok())
+                    .unwrap_or_default();
+                let updated = ringo_ipc::upsert_monitors_config(&existing, cfg);
+                if let Err(err) = ringo_ipc::save_monitors_xml(&path, &updated) {
+                    tracing::warn!("failed to save monitors.xml at {}: {err}", path.display());
+                }
+            }
+        }
+
+        Ok(())
     }
 
     pub fn emit_screenshot_notification(&mut self, saved: &std::path::Path) {
@@ -977,10 +1397,12 @@ impl RingoState {
         let (mw, mh) = self.max_output_physical_size();
         self.wallpaper.set_max_output_size(mw, mh);
         self.sync_dbus_monitor_transforms();
+        self.sync_dbus_monitor_modes();
         self.reconcile_workspaces();
         self.workarea_dirty = true;
         self.snapshot_dirty = true;
         self.needs_redraw = true;
+        self.notify_monitors_changed();
         tracing::info!("output added: {name} {}x{} @ ({},{}) primary={primary}", size.0, size.1, location.x, location.y);
     }
 
@@ -996,6 +1418,8 @@ impl RingoState {
             self.output_serials.remove(name);
             self.layer_surfaces.retain(|(o, _, _)| o.name() != name);
             self.sync_dbus_monitor_transforms();
+            self.sync_dbus_monitor_modes();
+            self.notify_monitors_changed();
             if self.primary_output_name.as_deref() == Some(name) {
                 self.primary_output_name = self.outputs.first().map(|o| o.name());
             }
@@ -3703,7 +4127,10 @@ impl RingoState {
             return;
         }
 
-        self.overlays.overview_active = false;
+        if self.overlays.overview_active {
+            self.overlays.set_overview_mode(ringo_ipc::OverviewMode::Closed);
+            self.animations.set_overview_state(ringo_ipc::OverviewMode::Closed);
+        }
         if self.overlays.clear_overview_drag() {
             self.cursor_status = CursorImageStatus::default_named();
         }
@@ -3762,7 +4189,10 @@ impl RingoState {
             return;
         };
         let wa = self.output_workarea(&output);
-        self.overlays.overview_active = false;
+        if self.overlays.overview_active {
+            self.overlays.set_overview_mode(ringo_ipc::OverviewMode::Closed);
+            self.animations.set_overview_state(ringo_ipc::OverviewMode::Closed);
+        }
         if self.overlays.clear_overview_drag() {
             self.cursor_status = CursorImageStatus::default_named();
         }
@@ -3833,6 +4263,83 @@ impl RingoState {
         self.tiling.snap_layouts_modal = None;
         self.sync_tiling_overlays();
         self.needs_redraw = true;
+    }
+
+    /// Decides which action a hardware power button press should trigger at `now`,
+    /// enforcing debounce and sleep/resume grace periods.
+    pub fn decide_power_button(
+        &mut self,
+        action: ringo_ipc::PowerButtonAction,
+        now: Instant,
+    ) -> PowerButtonDispatch {
+        if self
+            .last_power_button_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) < POWER_BUTTON_DEBOUNCE)
+        {
+            return PowerButtonDispatch::Ignored;
+        }
+        if self
+            .last_sleep_or_resume_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) < POWER_BUTTON_RESUME_GRACE)
+        {
+            return PowerButtonDispatch::Ignored;
+        }
+        self.last_power_button_at = Some(now);
+        match action {
+            ringo_ipc::PowerButtonAction::Nothing => PowerButtonDispatch::Ignored,
+            ringo_ipc::PowerButtonAction::Suspend => PowerButtonDispatch::Suspend,
+            ringo_ipc::PowerButtonAction::Hibernate => PowerButtonDispatch::Hibernate,
+            ringo_ipc::PowerButtonAction::Interactive => {
+                if self.overlays.locked {
+                    PowerButtonDispatch::Ignored
+                } else {
+                    PowerButtonDispatch::ShowSystemMenu
+                }
+            }
+        }
+    }
+
+    /// Dispatches a hardware power button press according to `action`.
+    pub fn execute_power_button(
+        &mut self,
+        action: ringo_ipc::PowerButtonAction,
+        now: Instant,
+    ) -> PowerButtonDispatch {
+        let dispatch = self.decide_power_button(action, now);
+        tracing::info!(?action, ?dispatch, locked = self.overlays.locked, "power button event");
+        match dispatch {
+            PowerButtonDispatch::Ignored => {}
+            PowerButtonDispatch::ShowSystemMenu => {
+                self.dismiss_tiling_modals();
+                self.overlays.clear_overview_drag();
+                if self.overlays.overview_active
+                    || self.overlays.app_grid_active
+                    || self.overlays.switcher_active
+                {
+                    self.overlays.set_overview_mode(ringo_ipc::OverviewMode::Closed);
+                    self.overlays.app_grid_active = false;
+                    self.overlays.switcher_active = false;
+                    self.overlays.bump();
+                    self.overlays.clear_cache_if_idle();
+                    self.cursor_status = CursorImageStatus::default_named();
+                    self.animations
+                        .set_overview_state(ringo_ipc::OverviewMode::Closed);
+                    self.animations.set_overlay_target(self.overlays.any_active());
+                    self.snapshot_dirty = true;
+                    self.needs_redraw = true;
+                }
+                self.emit_event(CompositorEvent::ShowSystemMenu);
+            }
+            PowerButtonDispatch::Suspend => {
+                self.last_sleep_or_resume_at = Some(now);
+                spawn_detached("systemctl suspend", &[]);
+            }
+            PowerButtonDispatch::Hibernate => {
+                self.last_sleep_or_resume_at = Some(now);
+                spawn_detached("systemctl hibernate", &[]);
+            }
+        }
+        dispatch
     }
 
     pub fn start_window_move_grab(&mut self, window_id: u64, pointer: Point<f64, Logical>) {
@@ -4607,8 +5114,6 @@ impl RingoState {
         false
     }
 
-    pub const SUPER_DOUBLE_TAP_WINDOW_MS: u64 = 380;
-
     pub fn apply_workspace_remap(&mut self, remap: &crate::wm::WorkspaceRemap) {
         let fallback = self.workspaces.active();
         self.apply_workspace_remap_with_fallback(remap, fallback);
@@ -4636,10 +5141,8 @@ impl RingoState {
         self.animations.remap_workspaces(remap);
         if let Some(drag) = self.overlays.overview_drag.as_mut() {
             drag.source_workspace = remap.map_index(drag.source_workspace, fallback);
-            if let Some(
-                crate::render::overlay::OverviewDropTarget::Workspace { workspace, .. }
-                | crate::render::overlay::OverviewDropTarget::MonitorWorkspace { workspace, .. },
-            ) = &mut drag.hovered_target
+            if let Some(crate::render::overlay::OverviewDropTarget::Workspace { workspace, .. }) =
+                &mut drag.hovered_target
             {
                 if let Some(mapped) = remap.map_opt(*workspace) {
                     *workspace = mapped;
@@ -4663,7 +5166,6 @@ impl RingoState {
     }
 
     pub fn set_overview_mode(&mut self, mode: ringo_ipc::OverviewMode) {
-        let prev_mode = self.overlays.overview_mode;
         self.tiling.popup = None;
         self.tiling.snap_layouts_modal = None;
         if mode != ringo_ipc::OverviewMode::Closed {
@@ -4677,34 +5179,18 @@ impl RingoState {
             self.overlays.clear_cache_if_idle();
         }
         self.sync_tiling_overlays();
-        self.animations.set_overview_state(mode, prev_mode);
+        self.animations.set_overview_state(mode);
         self.snapshot_dirty = true;
         self.needs_redraw = true;
     }
 
-    pub fn handle_super_tap_at(&mut self, now: Instant) {
-        match self.overlays.overview_mode {
-            ringo_ipc::OverviewMode::Closed => {
-                self.last_super_tap = Some(now);
-                self.set_overview_mode(ringo_ipc::OverviewMode::Standard);
-            }
-            ringo_ipc::OverviewMode::Standard => {
-                let is_double = self.last_super_tap.is_some_and(|t| {
-                    now.saturating_duration_since(t)
-                        <= std::time::Duration::from_millis(Self::SUPER_DOUBLE_TAP_WINDOW_MS)
-                });
-                self.last_super_tap = None;
-                if is_double {
-                    self.set_overview_mode(ringo_ipc::OverviewMode::AllWorkspaces);
-                } else {
-                    self.set_overview_mode(ringo_ipc::OverviewMode::Closed);
-                }
-            }
-            ringo_ipc::OverviewMode::AllWorkspaces => {
-                self.last_super_tap = None;
-                self.set_overview_mode(ringo_ipc::OverviewMode::Closed);
-            }
-        }
+    pub fn handle_super_tap_at(&mut self, _now: Instant) {
+        let next = if self.overlays.overview_active {
+            ringo_ipc::OverviewMode::Closed
+        } else {
+            ringo_ipc::OverviewMode::AllWorkspaces
+        };
+        self.set_overview_mode(next);
     }
 
     fn finish_workspace_switch(
@@ -4720,9 +5206,7 @@ impl RingoState {
         self.sync_windows_to_viewport();
         let to = self.workspaces.active();
         let to_row = self.workspaces.active_row();
-        if self.overlays.overview_active
-            && self.overlays.effective_overview_mode() == ringo_ipc::OverviewMode::AllWorkspaces
-        {
+        if self.overlays.overview_active {
             self.animations.clear_workspace_transition();
         } else {
             self.animations
@@ -4993,10 +5477,7 @@ impl RingoState {
                     }
                     let to = self.workspaces.active();
                     let to_row = self.workspaces.active_row();
-                    if self.overlays.overview_active
-                        && self.overlays.effective_overview_mode()
-                            == ringo_ipc::OverviewMode::AllWorkspaces
-                    {
+                    if self.overlays.overview_active {
                         self.animations.clear_workspace_transition();
                     } else if let Some(mapped_from) = remap.map_opt(from) {
                         self.animations
@@ -5019,10 +5500,7 @@ impl RingoState {
                     self.sync_windows_to_viewport();
                     let to = self.workspaces.active();
                     let to_row = self.workspaces.active_row();
-                    if self.overlays.overview_active
-                        && self.overlays.effective_overview_mode()
-                            == ringo_ipc::OverviewMode::AllWorkspaces
-                    {
+                    if self.overlays.overview_active {
                         self.animations.clear_workspace_transition();
                     } else if let Some(mapped_from) = remap.map_opt(from) {
                         self.animations
@@ -5090,17 +5568,14 @@ impl RingoState {
                 let next_mode = if self.overlays.overview_active {
                     ringo_ipc::OverviewMode::Closed
                 } else {
-                    ringo_ipc::OverviewMode::Standard
+                    ringo_ipc::OverviewMode::AllWorkspaces
                 };
-                self.last_super_tap = None;
                 self.set_overview_mode(next_mode);
             }
             CompositorCommand::SetOverviewMode(mode) => {
-                self.last_super_tap = None;
                 self.set_overview_mode(mode);
             }
             CompositorCommand::ToggleAppGrid => {
-                self.last_super_tap = None;
                 self.set_overview_mode(ringo_ipc::OverviewMode::Closed);
                 crate::session::spawn_detached_scoped(
                     "nix-spotlight",
@@ -5132,7 +5607,8 @@ impl RingoState {
             }
             CompositorCommand::LockScreen => {
                 crate::input::deactivate_active_pointer_constraint(self);
-                self.last_super_tap = None;
+                self.animations
+                    .set_overview_state(ringo_ipc::OverviewMode::Closed);
                 if self.overlays.clear_overview_drag() {
                     self.cursor_status = CursorImageStatus::default_named();
                 }
@@ -5144,7 +5620,8 @@ impl RingoState {
             CompositorCommand::PowerAction(action) => match action {
                 PowerAction::Lock => {
                     crate::input::deactivate_active_pointer_constraint(self);
-                    self.last_super_tap = None;
+                    self.animations
+                        .set_overview_state(ringo_ipc::OverviewMode::Closed);
                     if self.overlays.clear_overview_drag() {
                         self.cursor_status = CursorImageStatus::default_named();
                     }
@@ -5153,7 +5630,10 @@ impl RingoState {
                     self.snapshot_dirty = true;
                     self.needs_redraw = true;
                 }
-                PowerAction::Sleep => spawn_detached("systemctl suspend", &[]),
+                PowerAction::Sleep => {
+                    self.last_sleep_or_resume_at = Some(Instant::now());
+                    spawn_detached("systemctl suspend", &[]);
+                }
                 PowerAction::Restart => spawn_detached("systemctl reboot", &[]),
                 PowerAction::PowerOff => spawn_detached("systemctl poweroff", &[]),
                 PowerAction::Logout => {
@@ -5250,7 +5730,10 @@ impl RingoState {
                         }
                         ringo_ipc::EndSessionAction::Reboot => spawn_detached("systemctl reboot", &[]),
                         ringo_ipc::EndSessionAction::Shutdown => spawn_detached("systemctl poweroff", &[]),
-                        ringo_ipc::EndSessionAction::Hibernate => spawn_detached("systemctl hibernate", &[]),
+                        ringo_ipc::EndSessionAction::Hibernate => {
+                            self.last_sleep_or_resume_at = Some(Instant::now());
+                            spawn_detached("systemctl hibernate", &[]);
+                        }
                     }
                 }
             }
@@ -5268,7 +5751,8 @@ impl RingoState {
             DbusToCompEvent::Osd(osd) => self.emit_event(CompositorEvent::Osd(osd)),
             DbusToCompEvent::LockScreen | DbusToCompEvent::SetScreenLockActive(true) => {
                 crate::input::deactivate_active_pointer_constraint(self);
-                self.last_super_tap = None;
+                self.animations
+                    .set_overview_state(ringo_ipc::OverviewMode::Closed);
                 self.overlays.begin_lock();
                 self.notify_screen_lock_changed(true);
                 self.snapshot_dirty = true;
@@ -5308,6 +5792,9 @@ impl RingoState {
             DbusToCompEvent::EndSessionDismissed => {
                 self.emit_event(CompositorEvent::EndSessionDismissed);
             }
+            DbusToCompEvent::PrepareForSleep(_starting) => {
+                self.last_sleep_or_resume_at = Some(Instant::now());
+            }
             DbusToCompEvent::ScreenshotRequest { path, mode } => {
                 self.pending_screenshots.push(PendingScreenshot {
                     mode,
@@ -5320,6 +5807,14 @@ impl RingoState {
             }
             DbusToCompEvent::ResetBrightness => {
                 self.reset_brightness();
+            }
+            DbusToCompEvent::ApplyMonitorsConfig { req, reply } => {
+                let res = self.apply_monitors_config(req);
+                if let Ok(mut slot) = reply.lock() {
+                    if let Some(tx) = slot.take() {
+                        let _ = tx.send(res);
+                    }
+                }
             }
         }
     }
@@ -5398,8 +5893,9 @@ impl RingoState {
         if self.overlays.locked {
             self.needs_redraw = true;
         }
+        let was_animating = self.animations.is_animating();
         let finished = self.animations.tick(Instant::now());
-        if !finished.is_empty() || self.animations.is_animating() {
+        if was_animating || !finished.is_empty() || self.animations.is_animating() {
             self.needs_redraw = true;
         }
         // Tick Tile Assistant timers (600ms top-edge hold, 150ms monitor-switch grace, focus hint).
@@ -5524,5 +6020,142 @@ mod brightness_tests {
             b"/usr/bin/firefox\0--new-window\0"
         ));
         assert!(!RingoState::cmdline_matches_wine_line(b""));
+    }
+
+    #[test]
+    fn apply_monitors_config_supports_four_monitors_and_persists_xml() {
+        use crate::dbus::{ApplyLogicalMonitorRequest, ApplyMonitorsRequest};
+        use smithay::output::{Mode as WlMode, PhysicalProperties, Subpixel};
+        use smithay::reexports::calloop::EventLoop;
+        use smithay::reexports::wayland_server::Display;
+
+        let display: Display<RingoState> = Display::new().expect("display init");
+        let event_loop: EventLoop<'static, RingoState> =
+            EventLoop::try_new().expect("event loop init");
+        let mut state = RingoState::new(
+            display.handle(),
+            event_loop.handle(),
+            event_loop.get_signal(),
+            "ringo-mon-test".into(),
+            None,
+        );
+        state.is_nested_or_headless = true;
+
+        let mode_fhd = WlMode {
+            size: (1920, 1080).into(),
+            refresh: 144_000,
+        };
+        let mode_qhd = WlMode {
+            size: (2560, 1440).into(),
+            refresh: 60_000,
+        };
+        for (idx, name) in ["DP-1", "DP-2", "HDMI-A-1", "HDMI-A-2"].iter().enumerate() {
+            let out = Output::new(
+                (*name).to_string(),
+                PhysicalProperties {
+                    size: (600, 340).into(),
+                    subpixel: Subpixel::HorizontalRgb,
+                    make: "RGO".to_string(),
+                    model: format!("MON-{}", idx + 1),
+                },
+            );
+            out.add_mode(mode_fhd);
+            out.add_mode(mode_qhd);
+            out.change_current_state(Some(mode_fhd), None, None, Some(((idx as i32) * 1920, 0).into()));
+            out.set_preferred(mode_fhd);
+            state.set_output_serial(name, format!("SN00{}", idx + 1));
+            state.add_output(out, ((idx as i32) * 1920, 0).into(), idx == 0);
+        }
+
+        // Reject overlapping configs.
+        let overlap_req = ApplyMonitorsRequest {
+            serial: 1,
+            method: 2,
+            logical_monitors: vec![
+                ApplyLogicalMonitorRequest {
+                    x: 0,
+                    y: 0,
+                    scale: 1.0,
+                    transform: 0,
+                    primary: true,
+                    monitors: vec![("DP-1".into(), "1920x1080@144.000".into())],
+                },
+                ApplyLogicalMonitorRequest {
+                    x: 1000,
+                    y: 0,
+                    scale: 1.0,
+                    transform: 0,
+                    primary: false,
+                    monitors: vec![("DP-2".into(), "1920x1080@144.000".into())],
+                },
+            ],
+        };
+        assert!(state.apply_monitors_config(overlap_req).is_err());
+
+        // Apply 2x2 grid with negative base offset, 90deg rotation on DP-2, 1.25 scale on HDMI-A-2.
+        let dir = std::env::temp_dir().join(format!("ringo-state-mon-test-{}", std::process::id()));
+        let xml_path = dir.join("monitors.xml");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("RINGO_MONITORS_XML_PATH", &xml_path);
+
+        let quad_req = ApplyMonitorsRequest {
+            serial: 1,
+            method: 2,
+            logical_monitors: vec![
+                ApplyLogicalMonitorRequest {
+                    x: -100,
+                    y: -50,
+                    scale: 1.0,
+                    transform: 0,
+                    primary: false,
+                    monitors: vec![("DP-1".into(), "1920x1080@144.000".into())],
+                },
+                ApplyLogicalMonitorRequest {
+                    x: 1820,
+                    y: -50,
+                    scale: 1.0,
+                    transform: 1, // 90 deg -> 1080x1920
+                    primary: true,
+                    monitors: vec![("DP-2".into(), "1920x1080@144.000".into())],
+                },
+                ApplyLogicalMonitorRequest {
+                    x: -100,
+                    y: 1030,
+                    scale: 1.0,
+                    transform: 0,
+                    primary: false,
+                    monitors: vec![("HDMI-1".into(), "1920x1080@144.000".into())],
+                },
+                ApplyLogicalMonitorRequest {
+                    x: 1820,
+                    y: 1870,
+                    scale: 1.25, // 2560x1440 / 1.25 = 2048x1152
+                    transform: 0,
+                    primary: false,
+                    monitors: vec![("HDMI-A-2".into(), "2560x1440@60.000".into())],
+                },
+            ],
+        };
+        state.apply_monitors_config(quad_req).expect("4-monitor config should succeed");
+        std::env::remove_var("RINGO_MONITORS_XML_PATH");
+
+        assert_eq!(state.primary_output_name.as_deref(), Some("DP-2"));
+        let g1 = state.space.output_geometry(&state.output_by_name("DP-1").unwrap()).unwrap();
+        let g2 = state.space.output_geometry(&state.output_by_name("DP-2").unwrap()).unwrap();
+        let g3 = state.space.output_geometry(&state.output_by_name("HDMI-A-1").unwrap()).unwrap();
+        let g4 = state.space.output_geometry(&state.output_by_name("HDMI-A-2").unwrap()).unwrap();
+        assert_eq!((g1.loc.x, g1.loc.y, g1.size.w, g1.size.h), (0, 0, 1920, 1080));
+        assert_eq!((g2.loc.x, g2.loc.y, g2.size.w, g2.size.h), (1920, 0, 1080, 1920));
+        assert_eq!((g3.loc.x, g3.loc.y, g3.size.w, g3.size.h), (0, 1080, 1920, 1080));
+        assert_eq!((g4.loc.x, g4.loc.y, g4.size.w, g4.size.h), (1920, 1920, 2048, 1152));
+
+        let saved_raw = std::fs::read_to_string(&xml_path).unwrap();
+        let saved = ringo_ipc::parse_monitors_xml(&saved_raw).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].logical_monitors.len(), 4);
+        assert!(saved[0].logical_monitors[1].primary);
+        assert_eq!(saved[0].logical_monitors[1].transform, ringo_ipc::MonitorTransform::Rotate90);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

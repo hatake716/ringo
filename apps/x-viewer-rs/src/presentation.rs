@@ -6,7 +6,12 @@ pub const PRESENTATION_CSS: &str = r#"
     [data-x-viewer-inline-composer] { display: none !important; }
     html[data-x-viewer-mode="timeline"] [data-testid="SideNav_NewTweet_Button"] { display: none !important; }
     html[data-x-viewer-mode="compose-window"], html[data-x-viewer-mode="compose-window"] body {
-      margin: 0 !important; background: #000 !important; overflow: hidden !important;
+      margin: 0 !important; background: #ffffff !important; overflow: hidden !important;
+    }
+    @media (prefers-color-scheme: dark) {
+      html[data-x-viewer-mode="compose-window"], html[data-x-viewer-mode="compose-window"] body {
+        background: #000000 !important;
+      }
     }
     /* fail closed: 投稿ダイアログと補助オーバーレイ以外は文書全体を隠します。
        body自体がpathに標識されるため、body直下の子はpathの例外規則だけで扱います。 */
@@ -50,70 +55,104 @@ const INSTALL_PRESENTATION_FN: &str = r#"(function installPresentation(mode) {
     const firstTweet = document.querySelector('[data-testid="tweet"], article');
     if (firstTweet && (firstTweet.compareDocumentPosition(editor) & Node.DOCUMENT_POSITION_FOLLOWING)) return true;
     const scope = candidate || editor;
-    const text = scope.innerText || scope.textContent || '';
+    const text = scope.textContent || '';
     if (/返信先:|Replying to|返信をポスト|Post your reply/.test(text) &&
         (!firstTweet || !(firstTweet.compareDocumentPosition(scope) & Node.DOCUMENT_POSITION_FOLLOWING))) return true;
     return false;
   }
+  let timer = null;
+  let observed = false;
+  const observer = new MutationObserver(() => {
+    if (timer !== null) return;
+    timer = setTimeout(() => { timer = null; refresh(); }, 120);
+  });
+  function ensureObserved() {
+    if (!observed && document.body) {
+      observed = true;
+      observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-testid', 'role', 'contenteditable'] });
+    }
+  }
   function refresh() {
-    if (mode === 'timeline') {
-      document.querySelectorAll('[data-x-viewer-inline-composer]').forEach(node => node.removeAttribute('data-x-viewer-inline-composer'));
-      const detail = /\/status\/\d+(?:\/|$)/.test(location.pathname);
-      document.documentElement.toggleAttribute('data-x-viewer-detail', detail);
-      if (detail) return 'page';
-      for (const editor of document.querySelectorAll(editorSelector)) {
-        const boundary = editor.closest('[data-testid="primaryColumn"], main') || document.body;
-        let root = editor.parentElement;
-        let candidate;
-        while (root && root !== boundary && !containsFeed(root)) {
-          if (root.querySelector(submitSelector)) { candidate = root; break; }
-          root = root.parentElement;
+    ensureObserved();
+    try {
+      if (mode === 'timeline') {
+        const nextHidden = new Set();
+        const detail = /\/status\/\d+(?:\/|$)/.test(location.pathname);
+        if (document.documentElement.hasAttribute('data-x-viewer-detail') !== detail) {
+          document.documentElement.toggleAttribute('data-x-viewer-detail', detail);
         }
-        if (!candidate || isReplyOrDetail(editor, candidate)) continue;
-        while (candidate.parentElement && candidate.parentElement !== boundary && !containsFeed(candidate.parentElement)) {
-          if ([...candidate.parentElement.querySelectorAll('[role="tablist"] [role="tab"]')].some(tab => !candidate.contains(tab)
-            && ['おすすめ', 'フォロー中', 'for you', 'following'].includes(tab.textContent.trim().toLowerCase()))) break;
-          candidate = candidate.parentElement;
+        if (!detail) {
+          for (const editor of document.querySelectorAll(editorSelector)) {
+            const boundary = editor.closest('[data-testid="primaryColumn"], main') || document.body;
+            let root = editor.parentElement;
+            let candidate;
+            while (root && root !== boundary && !containsFeed(root)) {
+              if (root.querySelector(submitSelector)) { candidate = root; break; }
+              root = root.parentElement;
+            }
+            if (!candidate || isReplyOrDetail(editor, candidate)) continue;
+            while (candidate.parentElement && candidate.parentElement !== boundary && !containsFeed(candidate.parentElement)) {
+              if ([...candidate.parentElement.querySelectorAll('[role="tablist"] [role="tab"]')].some(tab => !candidate.contains(tab)
+                && ['おすすめ', 'フォロー中', 'for you', 'following'].includes(tab.textContent.trim().toLowerCase()))) break;
+              candidate = candidate.parentElement;
+            }
+            nextHidden.add(candidate);
+          }
         }
-        candidate.setAttribute('data-x-viewer-inline-composer', '');
+        document.querySelectorAll('[data-x-viewer-inline-composer]').forEach(node => {
+          if (!nextHidden.has(node)) node.removeAttribute('data-x-viewer-inline-composer');
+        });
+        nextHidden.forEach(node => {
+          if (!node.hasAttribute('data-x-viewer-inline-composer')) node.setAttribute('data-x-viewer-inline-composer', '');
+        });
+        return 'page';
       }
+      const root = document.documentElement;
+      if (location.pathname === '/' || /login|flow|onboarding/.test(location.pathname)) {
+        document.querySelectorAll('[data-x-viewer-window-dialog]').forEach(node => node.removeAttribute('data-x-viewer-window-dialog'));
+        document.querySelectorAll('[data-x-viewer-window-path]').forEach(node => node.removeAttribute('data-x-viewer-window-path'));
+        root.removeAttribute('data-x-viewer-window-ready');
+        return 'login';
+      }
+      const editors = [...document.querySelectorAll(editorSelector)];
+      const onComposeRoute = /^\/compose\/(?:post|tweet)\/?$/.test(location.pathname);
+      const editor = editors.find(node => node.closest('[role="dialog"]'))
+        || (onComposeRoute ? editors[0] : null);
+      const dialog = editor?.closest('[role="dialog"]')
+        || (onComposeRoute ? editor?.closest('[data-testid="sheetDialog"], [data-testid="primaryColumn"], main') : null);
+      if (!dialog) {
+        document.querySelectorAll('[data-x-viewer-window-dialog]').forEach(node => node.removeAttribute('data-x-viewer-window-dialog'));
+        document.querySelectorAll('[data-x-viewer-window-path]').forEach(node => node.removeAttribute('data-x-viewer-window-path'));
+        root.removeAttribute('data-x-viewer-window-ready');
+        const aux = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="alert"]')]
+          .filter(node => node !== document.body && node.checkVisibility());
+        if (onComposeRoute && root.hasAttribute('data-x-viewer-window-editing')) return 'editing';
+        if (aux.length) return 'editing';
+        root.removeAttribute('data-x-viewer-window-editing');
+        return onComposeRoute ? 'waiting' : 'closed';
+      }
+      const nextPath = new Set();
+      for (let parent = dialog.parentElement; parent; parent = parent.parentElement) nextPath.add(parent);
+      document.querySelectorAll('[data-x-viewer-window-dialog]').forEach(node => {
+        if (node !== dialog) node.removeAttribute('data-x-viewer-window-dialog');
+      });
+      if (!dialog.hasAttribute('data-x-viewer-window-dialog')) dialog.setAttribute('data-x-viewer-window-dialog', '');
+      document.querySelectorAll('[data-x-viewer-window-path]').forEach(node => {
+        if (!nextPath.has(node)) node.removeAttribute('data-x-viewer-window-path');
+      });
+      nextPath.forEach(node => {
+        if (!node.hasAttribute('data-x-viewer-window-path')) node.setAttribute('data-x-viewer-window-path', '');
+      });
+      if (!root.hasAttribute('data-x-viewer-window-ready')) root.setAttribute('data-x-viewer-window-ready', '');
+      if (!root.hasAttribute('data-x-viewer-window-editing')) root.setAttribute('data-x-viewer-window-editing', '');
+      return 'ready';
+    } catch (_) {
       return 'page';
     }
-    document.querySelectorAll('[data-x-viewer-window-dialog], [data-x-viewer-window-path]').forEach(node => {
-      node.removeAttribute('data-x-viewer-window-dialog');
-      node.removeAttribute('data-x-viewer-window-path');
-    });
-    const root = document.documentElement;
-    root.removeAttribute('data-x-viewer-window-ready');
-    if (location.pathname === '/' || /login|flow|onboarding/.test(location.pathname)) return 'login';
-    const editors = [...document.querySelectorAll(editorSelector)];
-    const editor = editors.find(node => node.closest('[role="dialog"]'))
-      || (/^\/compose\/(?:post|tweet)\/?$/.test(location.pathname) ? editors[0] : null);
-    const onComposeRoute = /^\/compose\/(?:post|tweet)\/?$/.test(location.pathname);
-    const dialog = editor?.closest('[role="dialog"]')
-      || (onComposeRoute ? editor?.closest('[data-testid="sheetDialog"], [data-testid="primaryColumn"], main') : null);
-    if (!dialog) {
-      const aux = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="alert"]')]
-        .filter(node => node !== document.body && node.checkVisibility());
-      if (onComposeRoute && root.hasAttribute('data-x-viewer-window-editing')) return 'editing';
-      if (aux.length) return 'editing';
-      root.removeAttribute('data-x-viewer-window-editing');
-      return onComposeRoute ? 'waiting' : 'closed';
-    }
-    dialog.setAttribute('data-x-viewer-window-dialog', '');
-    for (let parent = dialog.parentElement; parent; parent = parent.parentElement) parent.setAttribute('data-x-viewer-window-path', '');
-    root.setAttribute('data-x-viewer-window-ready', '');
-    root.setAttribute('data-x-viewer-window-editing', '');
-    return 'ready';
   }
-  let pending = false;
-  const observer = new MutationObserver(() => {
-    if (pending) return;
-    pending = true;
-    queueMicrotask(() => { pending = false; refresh(); });
-  });
-  if (document.body) {
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-testid', 'role', 'contenteditable'] });
+  ensureObserved();
+  if (!observed) {
+    document.addEventListener('DOMContentLoaded', () => { ensureObserved(); refresh(); }, { once: true });
   }
   window.__xViewerPresentation = refresh;
   return refresh();
@@ -149,11 +188,17 @@ mod tests {
         assert!(PRESENTATION_CSS.contains("[data-x-viewer-inline-composer]"));
         assert!(PRESENTATION_CSS.contains("[data-x-viewer-window-ready]"));
         assert!(PRESENTATION_CSS.contains("SideNav_NewTweet_Button"));
+        assert!(PRESENTATION_CSS.contains("@media (prefers-color-scheme: dark)"));
 
         let timeline = install_presentation_script("timeline");
         assert!(timeline.ends_with("(\"timeline\")"));
         assert!(timeline.contains("tweetTextarea_"));
         assert!(timeline.contains("Replying to"));
+        assert!(!timeline.contains("queueMicrotask"));
+        assert!(!timeline.contains(".innerText"));
+        assert!(timeline.contains("setTimeout"));
+        assert!(timeline.contains("nextHidden"));
+        assert!(timeline.contains("ensureObserved"));
 
         let compose = install_presentation_script("compose-window");
         assert!(compose.ends_with("(\"compose-window\")"));

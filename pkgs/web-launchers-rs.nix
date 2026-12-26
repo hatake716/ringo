@@ -38,7 +38,8 @@ fastCrane.mkFastPackage {
       google-photos-bin \
       kindle-bin \
       youtube-desktop-bin \
-      youtube-prepare-extension-bin
+      youtube-prepare-extension-bin \
+      youtube-theme-host-bin
     do
       test -x "$out/bin/$bin"
       "$out/bin/$bin" --help > /dev/null

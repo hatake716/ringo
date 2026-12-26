@@ -2104,6 +2104,8 @@ fn show_context_menu(
         ("検索...", Action::StartSearch),
         ("左右に分割", Action::NewSplit(ringo_term_config::SplitDir::Right)),
         ("上下に分割", Action::NewSplit(ringo_term_config::SplitDir::Down)),
+        ("現在のペインを閉じる", Action::CloseSurface),
+        ("タブを閉じる", Action::CloseTab),
         ("コマンドパレット...", Action::ToggleCommandPalette),
         ("ディレクトリツリー", Action::ToggleSidebar),
         ("インスペクター", Action::ToggleInspector),

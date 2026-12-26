@@ -483,6 +483,49 @@ impl Default for MouseSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerButtonAction {
+    Nothing,
+    #[default]
+    Suspend,
+    Hibernate,
+    Interactive,
+}
+
+impl PowerButtonAction {
+    /// Parses a GSettings/dconf `org.gnome.settings-daemon.GsdPowerButtonActionType` value.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match unquote_gvariant_str(raw).trim().to_ascii_lowercase().as_str() {
+            "nothing" => Some(Self::Nothing),
+            "suspend" => Some(Self::Suspend),
+            "hibernate" => Some(Self::Hibernate),
+            "interactive" => Some(Self::Interactive),
+            _ => None,
+        }
+    }
+}
+
+/// Reads `/org/gnome/settings-daemon/plugins/power/power-button-action` directly from `dconf`.
+///
+/// Returns `Some(PowerButtonAction::default())` (`Suspend`, matching `org.gnome.settings-daemon.plugins.power`)
+/// when the key is unset, and `None` when `dconf` fails or the stored value is unrecognized.
+pub fn read_power_button_action() -> Option<PowerButtonAction> {
+    let out = Command::new("dconf")
+        .args(["read", "/org/gnome/settings-daemon/plugins/power/power-button-action"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Some(PowerButtonAction::default());
+    }
+    PowerButtonAction::parse(trimmed)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RingoSettingsSnapshot {
     pub appearance: AppearanceMode,
@@ -520,6 +563,7 @@ pub struct RingoSettingsSnapshot {
     pub matugen: MatugenSurfaceTokens,
     pub touchpad: TouchpadSettings,
     pub mouse: MouseSettings,
+    pub power_button_action: PowerButtonAction,
 }
 
 impl Default for RingoSettingsSnapshot {
@@ -560,6 +604,7 @@ impl Default for RingoSettingsSnapshot {
             matugen: MatugenSurfaceTokens::default(),
             touchpad: TouchpadSettings::default(),
             mouse: MouseSettings::default(),
+            power_button_action: PowerButtonAction::default(),
         }
     }
 }
@@ -883,6 +928,14 @@ fn apply_peripheral_settings(gnome: &HashMap<String, String>, snap: &mut RingoSe
     }
 }
 
+fn apply_power_settings(gnome: &HashMap<String, String>, snap: &mut RingoSettingsSnapshot) {
+    if let Some(v) = gnome.get("settings-daemon/plugins/power/power-button-action") {
+        if let Some(action) = PowerButtonAction::parse(v) {
+            snap.power_button_action = action;
+        }
+    }
+}
+
 /// Loads the current Ringo configuration snapshot from `dconf` and `~/.local/state/ringo-appearance-apply/`.
 pub fn read_ringo_settings() -> RingoSettingsSnapshot {
     let mut snap = RingoSettingsSnapshot::default();
@@ -936,6 +989,8 @@ pub fn read_ringo_settings() -> RingoSettingsSnapshot {
 
     // Touchpad & Mouse libinput settings (`org.gnome.desktop.peripherals.{touchpad,mouse}`).
     apply_peripheral_settings(&gnome, &mut snap);
+    // Power settings (`org.gnome.settings-daemon.plugins.power`).
+    apply_power_settings(&gnome, &mut snap);
 
     if let Some(b) = parse_bool_opt(&ringo, "desktop/appearance-auto") {
         snap.appearance_auto = b;
@@ -1494,5 +1549,33 @@ mod tests {
         assert!((snap.glass_tint - 0.85).abs() < 1e-9);
         assert!((snap.liquid_glass.dock_tint - 0.85).abs() < 1e-9);
         assert!((snap.liquid_glass.top_bar_tint - 0.85).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parses_power_button_action_settings() {
+        assert_eq!(PowerButtonAction::default(), PowerButtonAction::Suspend);
+        assert_eq!(PowerButtonAction::parse("'nothing'"), Some(PowerButtonAction::Nothing));
+        assert_eq!(PowerButtonAction::parse("suspend"), Some(PowerButtonAction::Suspend));
+        assert_eq!(PowerButtonAction::parse("'HIBERNATE'"), Some(PowerButtonAction::Hibernate));
+        assert_eq!(
+            PowerButtonAction::parse("'interactive'"),
+            Some(PowerButtonAction::Interactive)
+        );
+        assert_eq!(PowerButtonAction::parse("'unknown'"), None);
+        assert_eq!(PowerButtonAction::parse(""), None);
+
+        let gnome = parse_dconf_dump(
+            "[settings-daemon/plugins/power]\n\
+             idle-dim=false\n\
+             power-button-action='interactive'\n",
+        );
+        let mut snap = RingoSettingsSnapshot::default();
+        assert_eq!(snap.power_button_action, PowerButtonAction::Suspend);
+        apply_power_settings(&gnome, &mut snap);
+        assert_eq!(snap.power_button_action, PowerButtonAction::Interactive);
+
+        let mut unchanged = RingoSettingsSnapshot::default();
+        apply_power_settings(&HashMap::new(), &mut unchanged);
+        assert_eq!(unchanged.power_button_action, PowerButtonAction::Suspend);
     }
 }

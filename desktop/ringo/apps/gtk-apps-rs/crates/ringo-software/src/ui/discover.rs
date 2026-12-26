@@ -25,7 +25,7 @@ pub fn build_discover_page(ctrl: &Rc<StoreController>) -> gtk::Widget {
     let root = app_common::make_box(true, 10, "");
     root.set_margin_start(28);
     root.set_margin_end(28);
-    root.set_margin_top(10);
+    root.set_margin_top(2);
     root.set_margin_bottom(36);
 
     // Large macOS App Store title
@@ -281,26 +281,29 @@ fn build_hero_carousel(apps: &[AppEntry], ctrl: &Rc<StoreController>) -> gtk::Bo
         "おすすめピックアップ",
     ];
 
+    let has_arrows = apps.len() > 1;
     for (idx, app) in apps.iter().enumerate() {
         let kicker = kickers[idx % kickers.len()];
-        let card = build_hero_banner_card(app, kicker, idx, ctrl);
+        let card = build_hero_banner_card(app, kicker, idx, has_arrows, ctrl);
         carousel.append(&card);
     }
 
     overlay.set_child(Some(&carousel));
 
-    if apps.len() > 1 {
+    if has_arrows {
         let prev = gtk::Button::from_icon_name("go-previous-symbolic");
         prev.add_css_class("app-store-carousel-arrow");
         prev.set_halign(gtk::Align::Start);
         prev.set_valign(gtk::Align::Center);
-        prev.set_margin_start(14);
+        prev.set_margin_start(12);
+        prev.set_margin_bottom(58);
 
         let next = gtk::Button::from_icon_name("go-next-symbolic");
         next.add_css_class("app-store-carousel-arrow");
         next.set_halign(gtk::Align::End);
         next.set_valign(gtk::Align::Center);
-        next.set_margin_end(14);
+        next.set_margin_end(12);
+        next.set_margin_bottom(58);
 
         let c_prev = carousel.clone();
         prev.connect_clicked(move |_| {
@@ -344,13 +347,13 @@ pub fn build_hero_banner_card(
     app: &AppEntry,
     kicker: &str,
     palette_idx: usize,
+    inset_for_arrows: bool,
     ctrl: &Rc<StoreController>,
-) -> gtk::Overlay {
-    let card = gtk::Overlay::new();
-    card.set_size_request(-1, 312);
+) -> gtk::Box {
+    let card = app_common::make_box(true, 0, "app-store-hero-card");
+    card.set_size_request(-1, 316);
     card.set_hexpand(true);
     card.set_overflow(gtk::Overflow::Hidden);
-    card.add_css_class("app-store-hero-card");
     card.add_css_class(&format!("hero-palette-{}", palette_idx % 6));
 
     // Dynamic custom branding gradient if AppStream provides primary colors
@@ -358,24 +361,61 @@ pub fn build_hero_banner_card(
         let light_hex = app.brand_light.as_deref().unwrap_or(dark_hex);
         let provider = gtk::CssProvider::new();
         let css = format!(
-            ".app-store-hero-card {{ background-image: linear-gradient(135deg, {dark_hex} 0%, color-mix(in srgb, {light_hex} 40%, {dark_hex}) 55%, #12141d 100%); }}"
+            ".app-store-hero-card {{ background-image: linear-gradient(135deg, color-mix(in srgb, {dark_hex} 72%, #0e1220) 0%, color-mix(in srgb, {light_hex} 28%, {dark_hex}) 56%, #111524 100%); }}"
         );
         provider.load_from_string(&css);
         #[allow(deprecated)]
         card.style_context()
-            .add_provider(&provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 10);
+            .add_provider(&provider, gtk::STYLE_PROVIDER_PRIORITY_USER + 3);
     }
 
-    // Background screenshot artwork layer (loaded asynchronously)
-    let bg_pic = gtk::Picture::new();
-    bg_pic.set_hexpand(true);
-    bg_pic.set_vexpand(true);
-    bg_pic.set_can_shrink(true);
-    bg_pic.set_content_fit(gtk::ContentFit::Cover);
-    card.set_child(Some(&bg_pic));
+    // Two-column editorial stage (left: eyebrow + title + summary, right: contained artwork)
+    let stage = app_common::make_box(false, 28, "app-store-hero-stage");
+    stage.set_vexpand(true);
+    stage.set_hexpand(true);
+    let side_pad = if inset_for_arrows { 62 } else { 30 };
+    stage.set_margin_start(side_pad);
+    stage.set_margin_end(side_pad);
+    stage.set_margin_top(22);
+    stage.set_margin_bottom(18);
+
+    let text_col = app_common::make_box(true, 8, "");
+    text_col.set_hexpand(true);
+    text_col.set_valign(gtk::Align::Center);
+
+    let kicker_lbl = app_common::make_label(kicker, "app-store-hero-kicker", false, false, false);
+    kicker_lbl.set_halign(gtk::Align::Start);
+    text_col.append(&kicker_lbl);
+
+    let title_lbl = app_common::make_label(&app.name, "app-store-hero-title", true, false, true);
+    title_lbl.set_lines(2);
+    title_lbl.set_width_chars(8);
+    text_col.append(&title_lbl);
+
+    if !app.summary.is_empty() {
+        let sum_lbl =
+            app_common::make_label(&app.summary, "app-store-hero-summary", true, false, true);
+        sum_lbl.set_lines(3);
+        sum_lbl.set_width_chars(10);
+        text_col.append(&sum_lbl);
+    }
+    stage.append(&text_col);
 
     if let Some(url) = app.primary_screenshot_thumb() {
-        let weak = bg_pic.downgrade();
+        let media_frame = app_common::make_box(true, 0, "app-store-hero-media");
+        media_frame.set_size_request(320, 192);
+        media_frame.set_valign(gtk::Align::Center);
+        media_frame.set_halign(gtk::Align::End);
+        media_frame.set_overflow(gtk::Overflow::Hidden);
+
+        let pic = gtk::Picture::new();
+        pic.set_hexpand(true);
+        pic.set_vexpand(true);
+        pic.set_can_shrink(true);
+        pic.set_content_fit(gtk::ContentFit::Contain);
+        media_frame.append(&pic);
+
+        let weak = pic.downgrade();
         spawn_image_fetch(url.to_string(), move |path| {
             let Some(pic) = weak.upgrade() else {
                 return;
@@ -384,51 +424,24 @@ pub fn build_hero_banner_card(
                 pic.set_paintable(Some(&tex));
             }
         });
+        stage.append(&media_frame);
     }
 
-    // Scrim + editorial foreground overlay
-    let fg = app_common::make_box(true, 0, "app-store-hero-scrim");
-    fg.set_hexpand(true);
-    fg.set_vexpand(true);
-
-    let top_content = app_common::make_box(true, 6, "");
-    top_content.set_margin_start(28);
-    top_content.set_margin_end(28);
-    top_content.set_margin_top(24);
-    top_content.set_margin_bottom(16);
-    top_content.set_vexpand(true);
-    top_content.set_valign(gtk::Align::End);
-
-    let kicker_lbl = app_common::make_label(kicker, "app-store-hero-kicker", false, false, false);
-    kicker_lbl.set_halign(gtk::Align::Start);
-    top_content.append(&kicker_lbl);
-
-    let title_lbl = app_common::make_label(&app.name, "app-store-hero-title", true, false, true);
-    title_lbl.set_lines(1);
-    top_content.append(&title_lbl);
-
-    if !app.summary.is_empty() {
-        let sum_lbl =
-            app_common::make_label(&app.summary, "app-store-hero-summary", true, false, true);
-        sum_lbl.set_lines(2);
-        top_content.append(&sum_lbl);
-    }
-
-    // Clicking the hero body opens product detail page
+    // Clicking the hero stage opens product detail page
     let click = gtk::GestureClick::new();
     let app_id = app.id.clone();
     let ctrl_c = Rc::clone(ctrl);
     click.connect_released(move |_, _, _, _| {
         ctrl_c.open_app_detail(&app_id);
     });
-    top_content.add_controller(click);
-    fg.append(&top_content);
+    stage.add_controller(click);
+    card.append(&stage);
 
     // Frosted bottom lockup bar
     let footer = app_common::make_box(false, 12, "app-store-hero-footer");
     footer.set_valign(gtk::Align::Center);
 
-    let icon = make_app_icon(app, 46);
+    let icon = make_app_icon(app, 44);
     footer.append(&icon);
 
     let meta = app_common::make_box(true, 2, "");
@@ -436,16 +449,18 @@ pub fn build_hero_banner_card(
     meta.set_valign(gtk::Align::Center);
 
     let fn_row = app_common::make_box(false, 5, "");
-    fn_row.append(&app_common::make_label(
+    let fname = app_common::make_label(
         &app.name,
         "app-store-hero-footer-name",
         false,
         false,
         true,
-    ));
+    );
+    fname.set_width_chars(6);
+    fn_row.append(&fname);
     if app.verified {
         let v = gtk::Image::from_icon_name("emblem-ok-symbolic");
-        v.add_css_class("app-store-verified-icon");
+        v.add_css_class("app-store-hero-verified");
         fn_row.append(&v);
     }
     meta.append(&fn_row);
@@ -455,13 +470,16 @@ pub fn build_hero_banner_card(
     } else {
         app.primary_category().title().to_string()
     };
-    meta.append(&app_common::make_label(
+    let dev_lbl = app_common::make_label(
         &dev,
         "app-store-hero-footer-dev",
         false,
         false,
         true,
-    ));
+    );
+    dev_lbl.set_hexpand(true);
+    dev_lbl.set_max_width_chars(1);
+    meta.append(&dev_lbl);
 
     let fclick = gtk::GestureClick::new();
     let app_id2 = app.id.clone();
@@ -475,8 +493,7 @@ pub fn build_hero_banner_card(
     let cta = make_action_button(app, ctrl, "app-store-hero-cta");
     footer.append(&cta);
 
-    fg.append(&footer);
-    card.add_overlay(&fg);
+    card.append(&footer);
     card
 }
 
@@ -486,8 +503,8 @@ pub fn build_lockup_grid(apps: &[AppEntry], ctrl: &Rc<StoreController>) -> gtk::
     flow.set_homogeneous(true);
     flow.set_min_children_per_line(1);
     flow.set_max_children_per_line(3);
-    flow.set_column_spacing(18);
-    flow.set_row_spacing(4);
+    flow.set_column_spacing(16);
+    flow.set_row_spacing(2);
 
     for app in apps {
         flow.insert(&make_app_lockup(app, ctrl), -1);
@@ -495,24 +512,79 @@ pub fn build_lockup_grid(apps: &[AppEntry], ctrl: &Rc<StoreController>) -> gtk::
     flow
 }
 
-fn build_visual_shelf(apps: &[AppEntry], ctrl: &Rc<StoreController>) -> gtk::ScrolledWindow {
+fn build_visual_shelf(apps: &[AppEntry], ctrl: &Rc<StoreController>) -> gtk::Overlay {
+    let overlay = gtk::Overlay::new();
     let hscroll = gtk::ScrolledWindow::new();
     hscroll.set_vscrollbar_policy(gtk::PolicyType::Never);
     hscroll.set_hscrollbar_policy(gtk::PolicyType::Automatic);
-    hscroll.set_min_content_height(262);
+    hscroll.set_min_content_height(268);
 
     let row = app_common::make_box(false, 16, "");
-    row.set_margin_top(4);
-    row.set_margin_bottom(10);
-    row.set_margin_start(2);
-    row.set_margin_end(2);
+    row.set_margin_top(6);
+    row.set_margin_bottom(14);
+    row.set_margin_start(4);
+    row.set_margin_end(4);
 
     for app in apps {
         row.append(&make_visual_preview_card(app, ctrl));
     }
 
     hscroll.set_child(Some(&row));
-    hscroll
+    overlay.set_child(Some(&hscroll));
+
+    if apps.len() > 2 {
+        let prev = gtk::Button::from_icon_name("go-previous-symbolic");
+        prev.add_css_class("app-store-shelf-arrow");
+        prev.set_halign(gtk::Align::Start);
+        prev.set_valign(gtk::Align::Center);
+        prev.set_margin_start(6);
+        prev.set_margin_bottom(8);
+        prev.set_visible(false);
+
+        let next = gtk::Button::from_icon_name("go-next-symbolic");
+        next.add_css_class("app-store-shelf-arrow");
+        next.set_halign(gtk::Align::End);
+        next.set_valign(gtk::Align::Center);
+        next.set_margin_end(6);
+        next.set_margin_bottom(8);
+
+        let hadj = hscroll.hadjustment();
+        let sync_arrows = {
+            let prev_w = prev.downgrade();
+            let next_w = next.downgrade();
+            move |adj: &gtk::Adjustment| {
+                let val = adj.value();
+                let max = (adj.upper() - adj.page_size()).max(0.0);
+                if let Some(p) = prev_w.upgrade() {
+                    p.set_visible(val > 4.0);
+                }
+                if let Some(n) = next_w.upgrade() {
+                    n.set_visible(val + 4.0 < max);
+                }
+            }
+        };
+        let sync_c1 = sync_arrows.clone();
+        hadj.connect_value_changed(move |adj| sync_c1(adj));
+        let sync_c2 = sync_arrows.clone();
+        hadj.connect_changed(move |adj| sync_c2(adj));
+
+        let hadj_prev = hadj.clone();
+        prev.connect_clicked(move |_| {
+            let target = (hadj_prev.value() - 312.0).max(hadj_prev.lower());
+            hadj_prev.set_value(target);
+        });
+        let hadj_next = hadj.clone();
+        next.connect_clicked(move |_| {
+            let max = (hadj_next.upper() - hadj_next.page_size()).max(0.0);
+            let target = (hadj_next.value() + 312.0).min(max);
+            hadj_next.set_value(target);
+        });
+
+        overlay.add_overlay(&prev);
+        overlay.add_overlay(&next);
+    }
+
+    overlay
 }
 
 fn build_category_grid(snap: &CatalogSnapshot, ctrl: &Rc<StoreController>) -> gtk::FlowBox {
@@ -520,7 +592,7 @@ fn build_category_grid(snap: &CatalogSnapshot, ctrl: &Rc<StoreController>) -> gt
     flow.set_selection_mode(gtk::SelectionMode::None);
     flow.set_homogeneous(true);
     flow.set_min_children_per_line(2);
-    flow.set_max_children_per_line(3);
+    flow.set_max_children_per_line(4);
     flow.set_column_spacing(14);
     flow.set_row_spacing(14);
 
@@ -548,20 +620,24 @@ fn build_category_grid(snap: &CatalogSnapshot, ctrl: &Rc<StoreController>) -> gt
         let text = app_common::make_box(true, 2, "");
         text.set_hexpand(true);
         text.set_valign(gtk::Align::Center);
-        text.append(&app_common::make_label(
+        let cat_title = app_common::make_label(
             cat.title(),
             "app-store-lockup-title",
             false,
             false,
             true,
-        ));
-        text.append(&app_common::make_label(
+        );
+        cat_title.set_width_chars(6);
+        text.append(&cat_title);
+        let cat_count = app_common::make_label(
             &format!("{count} 件のアプリ"),
             "app-store-lockup-sub",
             false,
             false,
             true,
-        ));
+        );
+        cat_count.set_width_chars(6);
+        text.append(&cat_count);
         card.append(&text);
 
         let click = gtk::GestureClick::new();

@@ -11,15 +11,73 @@ window.ringo-terminal-window {
   min-height: 36px;
 }
 
-.ringo-term-header tabbar.inline-tabs,
-tabbar.ringo-term-tabbar {
+.ringo-term-tabbar {
   background-color: rgba(246, 246, 248, 0.72);
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+  padding: 4px 8px;
+  min-height: 32px;
 }
 
-.ringo-term-header tabbar.inline-tabs tab:checked,
-tabbar.ringo-term-tabbar tab:checked {
+.ringo-term-tabstrip {
+  background-color: transparent;
+}
+
+.ringo-term-tab {
+  background-color: rgba(0, 0, 0, 0.04);
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 2px 4px 2px 8px;
+  min-height: 26px;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.ringo-term-tab:hover {
+  background-color: rgba(0, 0, 0, 0.08);
+}
+
+.ringo-term-tab.is-active {
   background-color: alpha(@accent_bg_color, 0.16);
+  border-color: alpha(@accent_bg_color, 0.34);
   color: @accent_color;
+}
+
+button.ringo-term-tab-btn,
+button.ringo-term-tab-btn:hover,
+button.ringo-term-tab-btn:active {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  min-height: 22px;
+  padding: 0 4px;
+}
+
+.ringo-term-tab.is-active button.ringo-term-tab-btn label {
+  color: @accent_color;
+  font-weight: 600;
+}
+
+button.ringo-term-tab-close {
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+  margin: 0;
+  border-radius: 9999px;
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  opacity: 0.72;
+}
+
+button.ringo-term-tab-close:hover {
+  background-color: rgba(0, 0, 0, 0.12);
+  opacity: 1.0;
+}
+
+button.ringo-term-tab-close:active {
+  background-color: rgba(0, 0, 0, 0.20);
+  opacity: 1.0;
 }
 
 .ringo-term-searchbar {
@@ -145,15 +203,31 @@ paned > separator {
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   }
 
-  .ringo-term-header tabbar.inline-tabs,
-  tabbar.ringo-term-tabbar {
+  .ringo-term-tabbar {
     background-color: rgba(30, 32, 42, 0.72);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   }
 
-  .ringo-term-header tabbar.inline-tabs tab:checked,
-  tabbar.ringo-term-tabbar tab:checked {
+  .ringo-term-tab {
+    background-color: rgba(255, 255, 255, 0.05);
+  }
+
+  .ringo-term-tab:hover {
+    background-color: rgba(255, 255, 255, 0.10);
+  }
+
+  .ringo-term-tab.is-active {
     background-color: alpha(@accent_bg_color, 0.24);
+    border-color: alpha(@accent_bg_color, 0.42);
     color: @accent_color;
+  }
+
+  button.ringo-term-tab-close:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+  }
+
+  button.ringo-term-tab-close:active {
+    background-color: rgba(255, 255, 255, 0.24);
   }
 
   .ringo-term-searchbar {

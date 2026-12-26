@@ -1886,6 +1886,16 @@ progressbar.ringo-osd-bar.ringo-osd-overamp progress {{
     opacity: 0.44;
 }}
 
+.ringo-widget-frame.dragging {{
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.36);
+}}
+
+.ringo-widget-card.dragging,
+.ringo-widget-card.subdued.dragging {{
+    opacity: 1.0;
+    border-color: {light_accent_pill};
+}}
+
 .ringo-widget-check {{
     font-size: 12px;
     color: {fg};

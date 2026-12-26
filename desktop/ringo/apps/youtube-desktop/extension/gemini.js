@@ -21,11 +21,65 @@
 
     const style = document.createElement('style');
     style.textContent = `
-      aside { position: fixed; top: 88px; right: 16px; z-index: 2147483000; max-width: min(300px, calc(100vw - 32px)); background: white; color: #202124; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.15); padding: 12px; font-family: system-ui, sans-serif; font-size: 13px; }
-      @media (prefers-color-scheme: dark) { aside { background: #292a2d; color: #eee; box-shadow: 0 4px 12px rgba(255,255,255,0.1); } }
-      button { display: block; width: 100%; min-height: 36px; margin-bottom: 8px; background: #1a73e8; color: white; border: none; border-radius: 4px; cursor: pointer; font-weight: bold; }
+      aside {
+        position: fixed;
+        top: 84px;
+        right: 16px;
+        z-index: 2147483000;
+        max-width: min(312px, calc(100vw - 32px));
+        background: var(--ringo-light-dialog-bg, rgba(250, 250, 252, 0.90));
+        backdrop-filter: blur(24px) saturate(180%);
+        -webkit-backdrop-filter: blur(24px) saturate(180%);
+        color: var(--ringo-light-fg, rgba(0, 0, 0, 0.86));
+        border: 1px solid var(--ringo-light-border, rgba(0, 0, 0, 0.10));
+        border-radius: 16px;
+        box-shadow: inset 0 1px 0 var(--ringo-light-highlight, rgba(255, 255, 255, 0.82)), 0 12px 32px rgba(0, 0, 0, 0.16);
+        padding: 14px;
+        font-family: "Geist", "IBM Plex Sans JP", "Noto Sans CJK JP", "Noto Sans JP", system-ui, sans-serif;
+        font-size: 13px;
+      }
+      @media (prefers-color-scheme: dark) {
+        aside {
+          background: var(--ringo-dark-dialog-bg, rgba(42, 45, 56, 0.90));
+          color: var(--ringo-dark-fg, rgba(255, 255, 255, 0.92));
+          border-color: var(--ringo-dark-border, rgba(255, 255, 255, 0.14));
+          box-shadow: inset 0 1px 0 var(--ringo-dark-highlight, rgba(255, 255, 255, 0.11)), 0 16px 40px rgba(0, 0, 0, 0.45);
+        }
+      }
+      button {
+        display: block;
+        width: 100%;
+        min-height: 36px;
+        margin-bottom: 8px;
+        background: var(--ringo-light-accent, #0088ff);
+        color: var(--ringo-light-on-accent, #ffffff);
+        border: none;
+        border-radius: 999px;
+        cursor: pointer;
+        font-family: inherit;
+        font-size: 13px;
+        font-weight: 600;
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 1px 3px rgba(0, 0, 0, 0.14);
+        transition: opacity 120ms ease;
+      }
+      @media (prefers-color-scheme: dark) {
+        button {
+          background: var(--ringo-dark-accent, #0a84ff);
+          color: var(--ringo-dark-on-accent, #ffffff);
+        }
+      }
+      button:hover:not(:disabled) { opacity: 0.92; }
       button:disabled { opacity: 0.5; cursor: not-allowed; }
-      .note { margin-top: 4px; line-height: 1.4; }
+      button:focus-visible { outline: 2px solid var(--ringo-light-accent, #0088ff); outline-offset: 2px; }
+      .note {
+        margin-top: 2px;
+        line-height: 1.45;
+        font-size: 12px;
+        color: var(--ringo-light-fg-muted, rgba(0, 0, 0, 0.54));
+      }
+      @media (prefers-color-scheme: dark) {
+        .note { color: var(--ringo-dark-fg-muted, rgba(235, 235, 245, 0.62)); }
+      }
     `;
 
     const aside = document.createElement('aside');
@@ -41,6 +95,9 @@
     shadow.appendChild(style);
     shadow.appendChild(aside);
     document.body.appendChild(host);
+    if (globalThis.YDRingoTheme && typeof globalThis.YDRingoTheme.syncShadowHost === 'function') {
+      globalThis.YDRingoTheme.syncShadowHost(host);
+    }
 
     btn.addEventListener('click', async () => {
       btn.disabled = true;

@@ -7,62 +7,127 @@
 <link rel="stylesheet" href="options.css">
 </head>
 <body>
-<main>
-<h1>YouTube 設定</h1>
+<main class="ringo-settings-shell">
+  <header class="ringo-header">
+    <div class="ringo-app-badge" aria-hidden="true">
+      <svg viewBox="0 0 512 512" width="44" height="44">
+        <rect x="32" y="32" width="448" height="448" rx="104" fill="#FFFFFF"/>
+        <g transform="translate(256 256) scale(0.9333333) translate(-256 -256)">
+          <rect x="76.8" y="136" width="358.4" height="240" rx="56" fill="#FF0000"/>
+          <polygon points="222.6667,196 222.6667,316 322.6667,256" fill="#FFFFFF"/>
+        </g>
+      </svg>
+    </div>
+    <div class="ringo-header-text">
+      <h1>YouTube 設定</h1>
+      <p>Ringo デスクトップ連携・Gemini 要約・地域ランキング</p>
+    </div>
+  </header>
 
-<h2>地域とカテゴリ</h2>
-<label for="region">地域</label>
-<select id="region">
-<option value="JP">日本</option>
-<option value="US">米国</option>
-<option value="GB">英国</option>
-<option value="KR">韓国</option>
-<option value="TW">台湾</option>
-<option value="DE">ドイツ</option>
-<option value="FR">フランス</option>
-<option value="IN">インド</option>
-<option value="BR">ブラジル</option>
-<option value="CA">カナダ</option>
-<option value="AU">オーストラリア</option>
-</select>
+  <section class="ringo-section" aria-labelledby="sec-ranking">
+    <h2 id="sec-ranking">地域とカテゴリ</h2>
+    <div class="ringo-card">
+      <div class="ringo-row">
+        <div class="ringo-row-meta">
+          <label class="ringo-row-title" for="region">地域</label>
+          <span class="ringo-row-desc">急上昇ランキングの対象地域を選択します</span>
+        </div>
+        <div class="ringo-control">
+          <select id="region">
+            <option value="JP">日本</option>
+            <option value="US">米国</option>
+            <option value="GB">英国</option>
+            <option value="KR">韓国</option>
+            <option value="TW">台湾</option>
+            <option value="DE">ドイツ</option>
+            <option value="FR">フランス</option>
+            <option value="IN">インド</option>
+            <option value="BR">ブラジル</option>
+            <option value="CA">カナダ</option>
+            <option value="AU">オーストラリア</option>
+          </select>
+        </div>
+      </div>
 
-<label for="category">カテゴリ</label>
-<select id="category">
-<option value="music">音楽（地域別増加率）</option>
-<option value="gaming">ゲーム（観測増加数）</option>
-<option value="movies">映画（公式急上昇）</option>
-<option value="all">公式人気（API）</option>
-</select>
+      <div class="ringo-row">
+        <div class="ringo-row-meta">
+          <label class="ringo-row-title" for="category">カテゴリ</label>
+          <span class="ringo-row-desc">急上昇データの集計方式を切り替えます</span>
+        </div>
+        <div class="ringo-control">
+          <select id="category">
+            <option value="music">音楽（地域別増加率）</option>
+            <option value="gaming">ゲーム（観測増加数）</option>
+            <option value="movies">映画（公式急上昇）</option>
+            <option value="all">公式人気（API）</option>
+          </select>
+        </div>
+      </div>
+    </div>
+  </section>
 
-<h2>自動機能</h2>
-<label for="autoAudio">自動音声選択</label>
-<input type="checkbox" id="autoAudio">
+  <section class="ringo-section" aria-labelledby="sec-auto">
+    <h2 id="sec-auto">自動機能</h2>
+    <div class="ringo-card">
+      <label class="ringo-row ringo-toggle-row" for="autoAudio">
+        <span class="ringo-row-meta">
+          <span class="ringo-row-title">自動音声選択</span>
+          <span class="ringo-row-desc">公式の日本語音声・吹き替えトラックがあれば自動で選択します</span>
+        </span>
+        <input type="checkbox" class="ringo-switch" id="autoAudio">
+      </label>
 
-<label for="autoSummary">自動要約</label>
-<input type="checkbox" id="autoSummary">
+      <label class="ringo-row ringo-toggle-row" for="autoSummary">
+        <span class="ringo-row-meta">
+          <span class="ringo-row-title">自動要約</span>
+          <span class="ringo-row-desc">通常動画を開いたときに右ペインで Gemini 要約を自動開始します</span>
+        </span>
+        <input type="checkbox" class="ringo-switch" id="autoSummary">
+      </label>
+    </div>
+  </section>
 
-<h2>API設定</h2>
-<label for="youtubeApiKey">YouTube APIキー</label>
-<input type="password" id="youtubeApiKey" autocomplete="off">
+  <section class="ringo-section" aria-labelledby="sec-api">
+    <h2 id="sec-api">API 設定</h2>
+    <div class="ringo-card">
+      <div class="ringo-row ringo-row-stack">
+        <div class="ringo-row-meta">
+          <label class="ringo-row-title" for="youtubeApiKey">YouTube APIキー</label>
+          <span class="ringo-row-desc">「公式人気（API）」カテゴリのみ使用します。空欄で保存するとキーを削除します</span>
+        </div>
+        <input type="password" id="youtubeApiKey" autocomplete="off" placeholder="任意 (AIza...)">
+      </div>
+    </div>
+  </section>
 
-<h2>操作</h2>
-<button type="button" id="save">保存</button>
-<button type="button" id="connect">接続</button>
-<button type="button" id="clearCache">キャッシュ削除</button>
+  <section class="ringo-section" aria-labelledby="sec-actions">
+    <h2 id="sec-actions">操作</h2>
+    <div class="ringo-card ringo-actions-card">
+      <div class="ringo-actions">
+        <button type="button" id="save" class="ringo-btn-primary">保存</button>
+        <button type="button" id="connect" class="ringo-btn-glass">Gemini に接続</button>
+        <button type="button" id="clearCache" class="ringo-btn-subtle-danger">要約キャッシュを削除</button>
+      </div>
+      <div id="status" role="status"></div>
+    </div>
+  </section>
 
-<div id="status" role="status"></div>
-
-<h2>情報</h2>
-<p>通常はGoogleアカウントのWebサインインAPIキーは不要です。接続はこのアプリ専用プロファイル内で開きます。自動要約は現在の公開動画URLとタイトルをGeminiへ送信します。Geminiが必要とするYouTube接続アプリ/アクティビティ保持は人間が手動で有効化してください。アカウント設定は変更しません。</p>
-<p>地域ランキング：音楽はキーなしで最新利用可能日（リアルタイムではない）の毎日のgrowthPercent、ゲームは選択地域候補動画の5分後のグローバルビュー増分、映画は公式順序。DataAPIは全カテゴリ時のみ任意フィールドであり、全ジャンル対応を主張しません。</p>
-<p>APIキーはローカルのみ保存しWebページへ注入しません。空欄保存でキー削除。</p>
-<p>プライバシー：AIは誤る可能性あり、アカウントは専用プロファイル維持、キャッシュ削除は要約のみでクッキーは削除しません。</p>
-
-<a href="https://support.google.com/gemini/answer/16622858?hl=ja">Geminiサポート</a>
-<a href="https://support.google.com/youtube/answer/13339776?hl=ja">YouTubeサポート</a>
-<a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com">APIコンソール</a>
-
-<script src="options.js"></script>
+  <section class="ringo-section" aria-labelledby="sec-info">
+    <h2 id="sec-info">情報</h2>
+    <div class="ringo-card ringo-info-card">
+      <p>通常はGoogleアカウントのWebサインインで動作し、APIキーは不要です。接続はこのアプリ専用プロファイル内で開きます。自動要約は現在の公開動画URLとタイトルをGeminiへ送信します。Geminiが必要とするYouTube接続アプリ/アクティビティ保持は手動で有効化してください。アカウント設定は変更しません。</p>
+      <p>地域ランキング：音楽はキーなしで最新利用可能日（リアルタイムではない）の毎日のgrowthPercent、ゲームは選択地域候補動画の5分後のグローバルビュー増分、映画は公式順序です。Data APIキーは全カテゴリ時のみ任意フィールドであり、全ジャンル対応を主張しません。</p>
+      <p>APIキーはローカルのみに保存しWebページへ注入しません。プライバシー：AI要約には誤りが含まれる場合があり、キャッシュ削除は要約のみでクッキーは削除しません。</p>
+      <div class="ringo-links">
+        <a href="https://support.google.com/gemini/answer/16622858?hl=ja" target="_blank" rel="noopener noreferrer">Gemini サポート ↗</a>
+        <a href="https://support.google.com/youtube/answer/13339776?hl=ja" target="_blank" rel="noopener noreferrer">YouTube サポート ↗</a>
+        <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank" rel="noopener noreferrer">API コンソール ↗</a>
+      </div>
+    </div>
+  </section>
 </main>
+
+<script src="ringo-theme.js"></script>
+<script src="options.js"></script>
 </body>
 </html>

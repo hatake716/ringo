@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use adw::prelude::*;
@@ -14,6 +14,7 @@ use app_common::{
 use common_glass as glass;
 
 use crate::adapters::SOURCE_ORDER;
+use crate::graph_view::{build_graph_page, GraphWidgets};
 use crate::index::Hit;
 use crate::notes::TYPES as NOTE_TYPES;
 use crate::store::{
@@ -38,6 +39,7 @@ const SECTIONS: &[(&str, &[(&str, &str, &str)])] = &[
         "共有記憶",
         &[
             ("search", "system-search-symbolic", "横断検索"),
+            ("graph", "network-workgroup-symbolic", "グラフビュー"),
             ("shared", "document-edit-symbolic", "共有ノート"),
             ("history", "document-open-recent-symbolic", "変更履歴"),
             ("trash", "user-trash-symbolic", "ゴミ箱"),
@@ -64,6 +66,7 @@ const SECTIONS: &[(&str, &[(&str, &str, &str)])] = &[
 fn page_meta(page_id: &str) -> (&'static str, &'static str) {
     match page_id {
         "search" => ("横断検索", "4 つの AI と共有ノートを検索"),
+        "graph" => ("グラフビュー", "記憶のつながりをインタラクティブに探索"),
         "shared" => ("共有ノート", "notes/*.md — 上書き時は history/ に自動退避"),
         "history" => ("変更履歴", "history/ — 過去版の差分確認・復元"),
         "trash" => ("ゴミ箱", "trash/ — 取り消した共有ノートの確認・復元"),
@@ -151,6 +154,7 @@ struct SearchWidgets {
     open_shared_btn: gtk::Button,
     save_md_btn: gtk::Button,
     full_session_btn: gtk::Button,
+    graph_btn: gtk::Button,
     correct_btn: gtk::Button,
     row_ids: RefCell<Vec<String>>,
     current_doc: RefCell<Option<DocDetail>>,
@@ -171,6 +175,7 @@ struct SharedWidgets {
     corrects_entry: gtk::Entry,
     body_tv: gtk::TextView,
     meta_label: gtk::Label,
+    graph_btn: gtk::Button,
     forget_btn: gtk::Button,
     view_hist_btn: gtk::Button,
     items: RefCell<Vec<SharedNoteItem>>,
@@ -325,6 +330,7 @@ struct AppState {
     toolbar_subtitle: gtk::Label,
     last_stats: RefCell<Option<OverviewStats>>,
     search: SearchWidgets,
+    graph: Rc<GraphWidgets>,
     shared: SharedWidgets,
     history: HistoryWidgets,
     trash: TrashWidgets,
@@ -465,6 +471,7 @@ impl AppState {
         }
         match page_id {
             "search" => self.load_search_results(false),
+            "graph" => self.load_graph_page(false),
             "shared" => self.load_shared_notes(),
             "history" => self.load_history_list(),
             "trash" => self.load_trash_list(),
@@ -478,6 +485,79 @@ impl AppState {
         }
     }
 
+    fn load_graph_page(&self, force: bool) {
+        if !force && !self.graph.dirty.get() && self.graph.loaded.get() {
+            return;
+        }
+        let opts = self.graph.canvas.build_options();
+        let data = self.store.build_graph(&opts).unwrap_or_default();
+        let sel = self.graph.selected_id.borrow().clone();
+        self.graph.canvas.set_graph(data, sel.as_deref());
+        self.graph.dirty.set(false);
+        self.graph.loaded.set(true);
+    }
+
+    fn open_doc_in_graph(self: &Rc<Self>, doc_id: &str) {
+        self.switch_to_page("graph");
+        self.load_graph_page(false);
+        self.graph
+            .canvas
+            .set_local_graph(Some(doc_id.to_string()), Some(2));
+    }
+
+    fn open_doc_in_native_view(self: &Rc<Self>, doc_id: &str) {
+        if let Some(stem) = doc_id.strip_prefix("shared:") {
+            self.switch_to_page("shared");
+            if !self.shared.filter_entry.text().is_empty() {
+                self.shared.filter_entry.set_text("");
+            }
+            self.select_shared_note_by_stem(stem);
+        } else if let Some(name) = doc_id.strip_prefix("unresolved:") {
+            self.open_new_shared_note(
+                "",
+                "/etc/nixos",
+                name,
+                &format!("{name} に関する共有ノート"),
+                "",
+            );
+        } else if !doc_id.starts_with("project:") {
+            self.switch_to_page("search");
+            self.search.source_dd.set_selected(0);
+            self.search.kind_dd.set_selected(0);
+            self.search.entry.set_text(doc_id);
+            self.load_search_results(false);
+            let pos = self
+                .search
+                .row_ids
+                .borrow()
+                .iter()
+                .position(|id| id == doc_id);
+            if let Some(idx) = pos {
+                if let Some(row) = self.search.listbox.row_at_index(idx as i32) {
+                    self.search.listbox.select_row(Some(&row));
+                }
+            }
+        }
+    }
+
+    fn open_correction_for_doc(self: &Rc<Self>, d: &DocDetail) {
+        let last_seg = d.id.rsplit('/').next().unwrap_or(&d.id);
+        let short_seg: String = last_seg.chars().take(30).collect();
+        let proj = if d.project.is_empty() {
+            "/etc/nixos"
+        } else {
+            &d.project
+        };
+        let title = if d.title.is_empty() { &d.id } else { &d.title };
+        self.open_new_shared_note(
+            &d.id,
+            proj,
+            &format!("note-on-{short_seg}"),
+            &format!("{title} に関する補足・訂正"),
+            &format!("対象記憶: `{}` ({})\n\n## 訂正・補足内容\n\n", d.id, d.title),
+        );
+    }
+
     fn focus_current_search(self: &Rc<Self>) {
         let cur = self
             .stack
@@ -487,6 +567,11 @@ impl AppState {
         match cur.as_str() {
             "search" => {
                 self.search.entry.grab_focus();
+            }
+            "graph" => {
+                self.graph.settings_toggle.set_active(true);
+                self.graph.settings_revealer.set_reveal_child(true);
+                self.graph.filter_entry.grab_focus();
             }
             "shared" => {
                 self.shared.filter_entry.grab_focus();
@@ -690,6 +775,7 @@ impl AppState {
         self.search
             .full_session_btn
             .set_visible(doc.kind == "session");
+        self.search.graph_btn.set_sensitive(true);
         self.search.correct_btn.set_sensitive(true);
 
         let can_edit = doc.is_editable_md && !doc.is_shared_note;
@@ -750,6 +836,7 @@ impl AppState {
         self.shared.meta_label.set_text(
             "新規作成モード — 保存すると ~/.local/share/agent-memory/notes/ に書き込まれます。",
         );
+        self.shared.graph_btn.set_sensitive(false);
         self.shared.forget_btn.set_sensitive(false);
         self.shared.view_hist_btn.set_sensitive(false);
     }
@@ -842,6 +929,7 @@ impl AppState {
             format_bytes(item.size),
             item.path
         ));
+        self.shared.graph_btn.set_sensitive(true);
         self.shared.forget_btn.set_sensitive(true);
         self.shared.view_hist_btn.set_sensitive(true);
     }
@@ -1847,6 +1935,7 @@ impl AppState {
                                 .visible_child_name()
                                 .map(|g| g.to_string())
                                 .unwrap_or_else(|| "search".into());
+                            s2.graph.dirty.set(true);
                             s2.activate_page(&cur);
                             if let Ok(stats) = s2.store.get_overview_stats(false) {
                                 s2.update_sidebar_counts(&stats);
@@ -2229,8 +2318,31 @@ pub fn build_and_run(smoke_test: bool) -> i32 {
         split.set_content(Some(&main_view));
 
         let store = MemoryStore::from_env();
+        let st_weak: Rc<RefCell<Option<Weak<AppState>>>> = Rc::new(RefCell::new(None));
 
         let (search_page, search_w) = build_search_page();
+        let (graph_page, graph_w) = {
+            let store_for_build = store.clone();
+            let store_for_fetch = store.clone();
+            let weak_for_open = st_weak.clone();
+            let weak_for_corr = st_weak.clone();
+            build_graph_page(
+                Rc::new(move |opts| store_for_build.build_graph(&opts).unwrap_or_default()),
+                Rc::new(move |doc_id| store_for_fetch.get_doc(doc_id).ok().flatten()),
+                Rc::new(move |doc_id| {
+                    if let Some(st) = weak_for_open.borrow().as_ref().and_then(Weak::upgrade) {
+                        st.open_doc_in_native_view(doc_id);
+                    }
+                }),
+                Rc::new(move |doc_id| {
+                    if let Some(st) = weak_for_corr.borrow().as_ref().and_then(Weak::upgrade) {
+                        if let Ok(Some(d)) = st.store.get_doc(doc_id) {
+                            st.open_correction_for_doc(&d);
+                        }
+                    }
+                }),
+            )
+        };
         let (shared_page, shared_w) = build_shared_page();
         let (history_page, history_w) = build_history_page();
         let (trash_page, trash_w) = build_trash_page();
@@ -2242,6 +2354,7 @@ pub fn build_and_run(smoke_test: bool) -> i32 {
         let (index_page, index_w) = build_index_page(&store);
 
         stack.add_named(&search_page, Some("search"));
+        stack.add_named(&graph_page, Some("graph"));
         stack.add_named(&shared_page, Some("shared"));
         stack.add_named(&history_page, Some("history"));
         stack.add_named(&trash_page, Some("trash"));
@@ -2270,6 +2383,7 @@ pub fn build_and_run(smoke_test: bool) -> i32 {
             toolbar_subtitle,
             last_stats: RefCell::new(None),
             search: search_w,
+            graph: graph_w,
             shared: shared_w,
             history: history_w,
             trash: trash_w,
@@ -2280,6 +2394,7 @@ pub fn build_and_run(smoke_test: bool) -> i32 {
             config: config_w,
             index: index_w,
         });
+        *st_weak.borrow_mut() = Some(Rc::downgrade(&st));
 
         connect_all_signals(
             &st,
@@ -2299,6 +2414,7 @@ pub fn build_and_run(smoke_test: bool) -> i32 {
             let app_quit = app_ref.clone();
             glib::timeout_add_local_once(Duration::from_millis(180), move || {
                 for pid in [
+                    "graph",
                     "shared",
                     "history",
                     "trash",
@@ -2349,11 +2465,22 @@ fn register_shortcuts(app: &adw::Application, st: &Rc<AppState>) {
                 .visible_child_name()
                 .map(|g| g.to_string())
                 .unwrap_or_else(|| "search".into());
+            s.graph.dirty.set(true);
             s.activate_page(&cur);
         });
     }
     win.add_action(&act_refresh);
     app.set_accels_for_action("win.refresh-index", &["<Primary>r", "F5"]);
+
+    let act_graph = gtk::gio::SimpleAction::new("open-graph", None);
+    {
+        let s = st.clone();
+        act_graph.connect_activate(move |_, _| {
+            s.switch_to_page("graph");
+        });
+    }
+    win.add_action(&act_graph);
+    app.set_accels_for_action("win.open-graph", &["<Primary>g"]);
 
     let act_search = gtk::gio::SimpleAction::new("focus-search", None);
     {
@@ -2472,6 +2599,12 @@ fn build_search_page() -> (gtk::Widget, SearchWidgets) {
     full_session_btn.set_visible(false);
     dbar.append(&full_session_btn);
 
+    let graph_btn = gtk::Button::with_label("グラフ");
+    graph_btn.set_tooltip_text(Some("この記憶を中心にローカルグラフを開く"));
+    graph_btn.add_css_class("mm-action");
+    graph_btn.set_sensitive(false);
+    dbar.append(&graph_btn);
+
     let correct_btn = gtk::Button::with_label("訂正ノート作成");
     correct_btn.set_tooltip_text(Some("この記憶に対する訂正・補足ノートを作成"));
     correct_btn.add_css_class("mm-action");
@@ -2503,6 +2636,7 @@ fn build_search_page() -> (gtk::Widget, SearchWidgets) {
             open_shared_btn,
             save_md_btn,
             full_session_btn,
+            graph_btn,
             correct_btn,
             row_ids: RefCell::new(Vec::new()),
             current_doc: RefCell::new(None),
@@ -2545,6 +2679,12 @@ fn build_shared_page() -> (gtk::Widget, SharedWidgets) {
     view_hist_btn.add_css_class("mm-action");
     view_hist_btn.set_sensitive(false);
     ab.append(&view_hist_btn);
+
+    let graph_btn = gtk::Button::with_label("グラフ");
+    graph_btn.set_tooltip_text(Some("この共有ノートを中心にローカルグラフを開く"));
+    graph_btn.add_css_class("mm-action");
+    graph_btn.set_sensitive(false);
+    ab.append(&graph_btn);
 
     let sp = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     sp.set_hexpand(true);
@@ -2613,6 +2753,7 @@ fn build_shared_page() -> (gtk::Widget, SharedWidgets) {
             corrects_entry,
             body_tv,
             meta_label,
+            graph_btn,
             forget_btn,
             view_hist_btn,
             items: RefCell::new(Vec::new()),
@@ -3424,6 +3565,7 @@ fn connect_all_signals(
                 .visible_child_name()
                 .map(|g| g.to_string())
                 .unwrap_or_else(|| "search".into());
+            s.graph.dirty.set(true);
             s.activate_page(&cur);
         });
     }
@@ -3475,6 +3617,7 @@ fn connect_all_signals(
                 Ok(p) => {
                     let fname = p.file_name().and_then(|x| x.to_str()).unwrap_or("");
                     s.toast(&format!("保存しました: {fname}"));
+                    s.graph.dirty.set(true);
                     s.load_search_results(false);
                 }
                 Err(e) => s.show_error("保存エラー", &e.to_string()),
@@ -3503,24 +3646,18 @@ fn connect_all_signals(
     }
     {
         let s = st.clone();
+        st.search.graph_btn.connect_clicked(move |_| {
+            let doc = s.search.current_doc.borrow().clone();
+            let Some(d) = doc else { return };
+            s.open_doc_in_graph(&d.id);
+        });
+    }
+    {
+        let s = st.clone();
         st.search.correct_btn.connect_clicked(move |_| {
             let doc = s.search.current_doc.borrow().clone();
             let Some(d) = doc else { return };
-            let last_seg = d.id.rsplit('/').next().unwrap_or(&d.id);
-            let short_seg: String = last_seg.chars().take(30).collect();
-            let proj = if d.project.is_empty() {
-                "/etc/nixos"
-            } else {
-                &d.project
-            };
-            let title = if d.title.is_empty() { &d.id } else { &d.title };
-            s.open_new_shared_note(
-                &d.id,
-                proj,
-                &format!("note-on-{short_seg}"),
-                &format!("{title} に関する補足・訂正"),
-                &format!("対象記憶: `{}` ({})\n\n## 訂正・補足内容\n\n", d.id, d.title),
-            );
+            s.open_correction_for_doc(&d);
         });
     }
 
@@ -3571,6 +3708,7 @@ fn connect_all_signals(
             match res {
                 Ok(saved) => {
                     *s.shared.selected_stem.borrow_mut() = Some(saved.name.clone());
+                    s.graph.dirty.set(true);
                     s.load_shared_notes();
                     s.select_shared_note_by_stem(&saved.name);
                     let word = if saved.created {
@@ -3622,6 +3760,14 @@ fn connect_all_signals(
     }
     {
         let s = st.clone();
+        st.shared.graph_btn.connect_clicked(move |_| {
+            if let Some(stem) = s.shared.selected_stem.borrow().clone() {
+                s.open_doc_in_graph(&format!("shared:{stem}"));
+            }
+        });
+    }
+    {
+        let s = st.clone();
         st.shared.forget_btn.connect_clicked(move |_| {
             let Some(stem) = s.shared.selected_stem.borrow().clone() else {
                 return;
@@ -3650,6 +3796,7 @@ fn connect_all_signals(
                     match s2.store.forget_shared_note(&stem2, reason, "user") {
                         Ok(_) => {
                             s2.toast(&format!("ゴミ箱へ移動しました: shared:{stem2}"));
+                            s2.graph.dirty.set(true);
                             s2.reset_shared_editor("", "/etc/nixos", "", "", "");
                             s2.load_shared_notes();
                         }
@@ -3710,6 +3857,7 @@ fn connect_all_signals(
             match s.store.restore_from_history(Path::new(&it.path)) {
                 Ok(res) => {
                     s.toast(&format!("履歴から復元しました: {}", res.id));
+                    s.graph.dirty.set(true);
                     s.load_history_list();
                 }
                 Err(e) => s.show_error("復元エラー", &e.to_string()),
@@ -3778,6 +3926,7 @@ fn connect_all_signals(
             match s.store.restore_from_trash(Path::new(&it.path)) {
                 Ok(res) => {
                     s.toast(&format!("ゴミ箱から復元しました: {}", res.id));
+                    s.graph.dirty.set(true);
                     s.load_trash_list();
                 }
                 Err(e) => s.show_error("復元エラー", &e.to_string()),
@@ -3847,6 +3996,7 @@ fn connect_all_signals(
             match s.store.save_markdown_file(Path::new(&it.path), &txt) {
                 Ok(_) => {
                     s.toast(&format!("保存しました: {}", it.filename));
+                    s.graph.dirty.set(true);
                     s.load_claude_files(false);
                 }
                 Err(e) => s.show_error("Claude 記憶保存エラー", &e.to_string()),
@@ -3878,6 +4028,7 @@ fn connect_all_signals(
             match s.store.delete_markdown_file(Path::new(&it.path)) {
                 Ok(()) => {
                     s.toast(&format!("削除しました（backups/ へ退避）: {}", it.filename));
+                    s.graph.dirty.set(true);
                     s.load_claude_files(false);
                 }
                 Err(e) => s.show_error("削除エラー", &e.to_string()),
@@ -3927,6 +4078,7 @@ fn connect_all_signals(
                         Ok(p) => {
                             let fnm = p.file_name().and_then(|x| x.to_str()).unwrap_or("");
                             s2.toast(&format!("作成しました: {fnm}"));
+                            s2.graph.dirty.set(true);
                             s2.load_claude_files(true);
                         }
                         Err(e) => s2.show_error("Claude 記憶作成エラー", &e.to_string()),
@@ -3997,6 +4149,7 @@ fn connect_all_signals(
                 match s.store.save_markdown_file(Path::new(&f.path), &txt) {
                     Ok(_) => {
                         s.toast(&format!("保存しました: {}", f.filename));
+                        s.graph.dirty.set(true);
                         s.load_codex_view();
                     }
                     Err(e) => s.show_error("Codex 保存エラー", &e.to_string()),
@@ -4062,6 +4215,7 @@ fn connect_all_signals(
                         Ok(p) => {
                             let fnm = p.file_name().and_then(|x| x.to_str()).unwrap_or("");
                             s2.toast(&format!("Codex 指示メモを作成しました: {fnm}"));
+                            s2.graph.dirty.set(true);
                             s2.load_codex_view();
                         }
                         Err(e) => s2.show_error("Codex メモ作成エラー", &e.to_string()),
@@ -4208,6 +4362,7 @@ fn connect_all_signals(
                 match s.store.save_markdown_file(Path::new(&m.path), &txt) {
                     Ok(_) => {
                         s.toast(&format!("保存しました: {}", m.filename));
+                        s.graph.dirty.set(true);
                         s.load_antigravity_view();
                     }
                     Err(e) => s.show_error("Antigravity 保存エラー", &e.to_string()),
@@ -4264,6 +4419,7 @@ fn connect_all_signals(
             match s.store.save_config(&excl_src, &excl_proj) {
                 Ok(_) => {
                     s.toast("除外設定を保存し、索引を更新しました");
+                    s.graph.dirty.set(true);
                     s.load_config_and_backups();
                 }
                 Err(e) => s.show_error("除外設定エラー", &e.to_string()),
@@ -4277,6 +4433,7 @@ fn connect_all_signals(
             .connect_clicked(move |_| match s.store.reset_config() {
                 Ok(_) => {
                     s.toast("config.json を削除し、すべて共有に戻しました");
+                    s.graph.dirty.set(true);
                     s.load_config_and_backups();
                 }
                 Err(e) => s.show_error("エラー", &e.to_string()),
@@ -4357,6 +4514,7 @@ fn connect_all_signals(
                 )),
                 Err(e) => s.show_error("索引エラー", &e.to_string()),
             }
+            s.graph.dirty.set(true);
             s.load_index_and_recall();
         });
     }
@@ -4367,6 +4525,7 @@ fn connect_all_signals(
                 Ok((_, total)) => s.toast(&format!("全件再構築が完了しました（合計 {total} 件）")),
                 Err(e) => s.show_error("索引エラー", &e.to_string()),
             }
+            s.graph.dirty.set(true);
             s.load_index_and_recall();
         });
     }
@@ -4377,6 +4536,7 @@ fn connect_all_signals(
                 Ok((_, total)) => s.toast(&format!("index.sqlite を再生成しました（合計 {total} 件）")),
                 Err(e) => s.show_error("再生成エラー", &e.to_string()),
             }
+            s.graph.dirty.set(true);
             s.load_index_and_recall();
         });
     }
@@ -4449,7 +4609,7 @@ mod tests {
                 assert_ne!(title, "AI 共有記憶", "missing page_meta entry for {pid}");
             }
         }
-        assert_eq!(seen.len(), 10);
+        assert_eq!(seen.len(), 11);
     }
 
     #[test]
