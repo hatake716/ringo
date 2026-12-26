@@ -1,0 +1,726 @@
+//! End-to-end integration tests exercising the compiled `rnix` multi-call binary
+//! across all drop-in Nix classic, Nix 2.x Flakes, NixOS (`nixos-rebuild`/`nixos-version`),
+//! binary cache signing/substitution, and live Unix-socket `nix-daemon` workflows.
+
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
+
+use serde_json::Value as JsonValue;
+
+fn rnix_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_rnix"))
+}
+
+fn host_system() -> &'static str {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("x86_64", "linux") => "x86_64-linux",
+        ("aarch64", "linux") => "aarch64-linux",
+        ("x86_64", "macos") => "x86_64-darwin",
+        ("aarch64", "macos") => "aarch64-darwin",
+        _ => "x86_64-linux",
+    }
+}
+
+fn run_cmd(exe: &Path, args: &[&str], cwd: &Path, envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(exe);
+    cmd.args(args).current_dir(cwd);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("failed to spawn command");
+    if !out.status.success() {
+        panic!(
+            "command failed: {} {:?}\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
+            exe.display(),
+            args,
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+    out
+}
+
+fn install_all_symlinks(bin_dir: &Path) {
+    let out = run_cmd(
+        &rnix_bin(),
+        &["install-symlinks", bin_dir.to_str().unwrap()],
+        bin_dir,
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("15 RNIX drop-in symlinks"), "stdout: {stdout}");
+    for applet in [
+        "nix",
+        "nix-build",
+        "nix-instantiate",
+        "nix-store",
+        "nix-hash",
+        "nix-env",
+        "nix-shell",
+        "nix-prefetch-url",
+        "nix-copy-closure",
+        "nix-collect-garbage",
+        "nix-channel",
+        "nix-daemon",
+        "nixos-rebuild",
+        "nixos-option",
+        "nixos-version",
+    ] {
+        assert!(
+            bin_dir.join(applet).symlink_metadata().is_ok(),
+            "missing symlink {applet}"
+        );
+    }
+}
+
+#[test]
+fn test_e2e_classic_eval_instantiate_build_and_store_queries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let store_root = tmp.path().join("root");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    install_all_symlinks(&bin_dir);
+
+    let store_str = store_root.to_str().unwrap();
+
+    // 1. nix-instantiate --eval --strict with --arg, --argstr, RFC 148 pipes, and builtins.convertHash
+    let eval_file = work.join("autoargs.nix");
+    std::fs::write(
+        &eval_file,
+        r#"{ greeting ? "hi", n, who }:
+let
+  msg = "${greeting}, ${who}! (${toString (n |> (x: x * 2))})";
+  sri = builtins.convertHash {
+    hash = "0000000000000000000000000000000000000000000000000000000000000000";
+    hashAlgo = "sha256";
+    toHashFormat = "sri";
+  };
+in { inherit msg sri; ver = builtins.nixVersion; }
+"#,
+    )
+    .unwrap();
+
+    let eval_out = run_cmd(
+        &bin_dir.join("nix-instantiate"),
+        &[
+            "--store",
+            store_str,
+            "--eval",
+            "--strict",
+            "--json",
+            "--arg",
+            "n",
+            "21",
+            "--argstr",
+            "who",
+            "RNIX",
+            eval_file.to_str().unwrap(),
+        ],
+        &work,
+        &[],
+    );
+    let parsed: JsonValue = serde_json::from_slice(&eval_out.stdout).unwrap();
+    assert_eq!(parsed["msg"], "hi, RNIX! (42)");
+    assert_eq!(
+        parsed["sri"],
+        "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    );
+    assert_eq!(parsed["ver"], "2.28.0-rnix");
+
+    // 2. Real chained derivation via nix-instantiate + nix-store -r + nix-store -q
+    let sys = host_system();
+    let drv_nix = work.join("default.nix");
+    std::fs::write(
+        &drv_nix,
+        format!(
+            r#"let
+  base = derivation {{
+    name = "base-part";
+    system = "{sys}";
+    builder = "/bin/sh";
+    args = [ "-c" "echo 'BASE_DATA' > $out" ];
+  }};
+in derivation {{
+  name = "top-pkg";
+  system = "{sys}";
+  builder = "/bin/sh";
+  args = [ "-c" "mkdir -p $out/bin; cat ${{base}} > $out/data.txt; printf '#!/bin/sh\necho TOP_OK\n' > $out/bin/top; chmod +x $out/bin/top" ];
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    let inst_out = run_cmd(
+        &bin_dir.join("nix-instantiate"),
+        &["--store", store_str, drv_nix.to_str().unwrap()],
+        &work,
+        &[],
+    );
+    let drv_path = String::from_utf8_lossy(&inst_out.stdout).trim().to_string();
+    assert!(drv_path.ends_with("-top-pkg.drv"), "got drv: {drv_path}");
+
+    // nix derivation show
+    let drv_show = run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", store_str, "derivation", "show", &drv_path],
+        &work,
+        &[],
+    );
+    let drv_json: JsonValue = serde_json::from_slice(&drv_show.stdout).unwrap();
+    assert_eq!(drv_json[&drv_path]["name"], "top-pkg");
+    assert_eq!(drv_json[&drv_path]["system"], sys);
+
+    // Realize via nix-store -r
+    let real_out = run_cmd(
+        &bin_dir.join("nix-store"),
+        &["--store", store_str, "-r", &drv_path],
+        &work,
+        &[],
+    );
+    let out_path = String::from_utf8_lossy(&real_out.stdout).trim().to_string();
+    assert!(out_path.ends_with("-top-pkg"), "got out: {out_path}");
+
+    // Verify materialized file contents on disk inside diverted store
+    let real_on_disk = store_root.join(out_path.trim_start_matches('/'));
+    assert_eq!(
+        std::fs::read_to_string(real_on_disk.join("data.txt")).unwrap(),
+        "BASE_DATA\n"
+    );
+
+    // nix-build creating ./result GC root symlink
+    let build_out = run_cmd(
+        &bin_dir.join("nix-build"),
+        &["--store", store_str, drv_nix.to_str().unwrap()],
+        &work,
+        &[],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&build_out.stdout).trim(),
+        out_path
+    );
+    assert!(work.join("result").symlink_metadata().is_ok());
+
+    // nix-store queries (--outputs, --hash, --size, --deriver, --roots)
+    let q_outs = run_cmd(
+        &bin_dir.join("nix-store"),
+        &["--store", store_str, "-q", "--outputs", &drv_path],
+        &work,
+        &[],
+    );
+    assert_eq!(String::from_utf8_lossy(&q_outs.stdout).trim(), out_path);
+
+    let q_hash = run_cmd(
+        &bin_dir.join("nix-store"),
+        &["--store", store_str, "-q", "--hash", &out_path],
+        &work,
+        &[],
+    );
+    assert!(String::from_utf8_lossy(&q_hash.stdout).starts_with("sha256:"));
+
+    let q_roots = run_cmd(
+        &bin_dir.join("nix-store"),
+        &["--store", store_str, "-q", "--roots"],
+        &work,
+        &[],
+    );
+    assert!(
+        String::from_utf8_lossy(&q_roots.stdout).contains(&out_path),
+        "roots: {}",
+        String::from_utf8_lossy(&q_roots.stdout)
+    );
+
+    // nix path-info --json -S
+    let pi_out = run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", store_str, "path-info", "--json", "-S", &out_path],
+        &work,
+        &[],
+    );
+    let pi_json: JsonValue = serde_json::from_slice(&pi_out.stdout).unwrap();
+    assert!(pi_json[&out_path]["narSize"].as_u64().unwrap() > 0);
+    assert!(pi_json[&out_path]["closureSize"].as_u64().unwrap() > 0);
+    assert!(
+        pi_json[&out_path]["narHash"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256-")
+    );
+
+    // nix store verify, optimise, gc
+    run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", store_str, "store", "verify", "--all"],
+        &work,
+        &[],
+    );
+    run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", store_str, "store", "optimise"],
+        &work,
+        &[],
+    );
+    run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", store_str, "store", "gc"],
+        &work,
+        &[],
+    );
+
+    // nix hash path + nix hash convert
+    let h_sri = run_cmd(
+        &bin_dir.join("nix"),
+        &["hash", "path", real_on_disk.to_str().unwrap()],
+        &work,
+        &[],
+    );
+    let h_sri_str = String::from_utf8_lossy(&h_sri.stdout).trim().to_string();
+    assert_eq!(h_sri_str, pi_json[&out_path]["narHash"].as_str().unwrap());
+
+    let h_b32 = run_cmd(
+        &bin_dir.join("nix"),
+        &["hash", "convert", "--to", "base32", &h_sri_str],
+        &work,
+        &[],
+    );
+    let h_b32_str = String::from_utf8_lossy(&h_b32.stdout).trim().to_string();
+    assert_eq!(
+        format!("sha256:{h_b32_str}"),
+        String::from_utf8_lossy(&q_hash.stdout).trim()
+    );
+}
+
+#[test]
+fn test_e2e_flakes_lock_show_eval_build_and_signed_binary_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let store1 = tmp.path().join("store1");
+    let store2 = tmp.path().join("store2");
+    let cache_dir = tmp.path().join("cache");
+    let lib_dir = tmp.path().join("lib-flake");
+    let app_dir = tmp.path().join("app-flake");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    std::fs::create_dir_all(&app_dir).unwrap();
+    install_all_symlinks(&bin_dir);
+
+    let sys = host_system();
+    std::fs::write(
+        lib_dir.join("flake.nix"),
+        r#"{
+  description = "RNIX test library flake";
+  outputs = { self }: {
+    lib.banner = name: "Welcome to ${name}!";
+  };
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        app_dir.join("flake.nix"),
+        format!(
+            r#"{{
+  description = "RNIX test application flake";
+  inputs.mylib.url = "path:{}";
+  outputs = {{ self, mylib }}: {{
+    greeting = mylib.lib.banner "RNIX-Flakes";
+    packages.{sys}.default = derivation {{
+      name = "rnix-flake-app";
+      system = "{sys}";
+      builder = "/bin/sh";
+      args = [ "-c" "mkdir -p $out/bin; printf '#!/bin/sh\necho \"%s\"\n' '${{mylib.lib.banner "RNIX-Flakes"}}' > $out/bin/hello; chmod +x $out/bin/hello" ];
+    }};
+    checks.{sys}.smoke = derivation {{
+      name = "rnix-smoke-check";
+      system = "{sys}";
+      builder = "/bin/sh";
+      args = [ "-c" "echo CHECK_PASSED > $out" ];
+    }};
+  }};
+}}
+"#,
+            lib_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let s1 = store1.to_str().unwrap();
+
+    // 1. nix flake lock -> writes flake.lock v7
+    run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", s1, "flake", "lock"],
+        &app_dir,
+        &[],
+    );
+    let lock_json: JsonValue =
+        serde_json::from_str(&std::fs::read_to_string(app_dir.join("flake.lock")).unwrap())
+            .unwrap();
+    assert_eq!(lock_json["version"], 7);
+    assert!(lock_json["nodes"]["mylib"]["locked"]["narHash"].is_string());
+
+    // 2. nix flake metadata --json & nix flake show --json
+    let meta = run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", s1, "flake", "metadata", "--json"],
+        &app_dir,
+        &[],
+    );
+    let meta_json: JsonValue = serde_json::from_slice(&meta.stdout).unwrap();
+    assert_eq!(meta_json["description"], "RNIX test application flake");
+
+    let show = run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", s1, "flake", "show", "--json"],
+        &app_dir,
+        &[],
+    );
+    let show_json: JsonValue = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(show_json["packages"][sys]["default"]["type"], "derivation");
+
+    // 3. nix eval .#greeting --raw
+    let ev = run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", s1, "eval", ".#greeting", "--raw"],
+        &app_dir,
+        &[],
+    );
+    assert_eq!(String::from_utf8_lossy(&ev.stdout), "Welcome to RNIX-Flakes!");
+
+    // 4. nix build .#default --json
+    let bld = run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", s1, "build", ".#default", "--json"],
+        &app_dir,
+        &[],
+    );
+    let bld_json: JsonValue = serde_json::from_slice(&bld.stdout).unwrap();
+    let built_out = bld_json[0]["outputs"]["out"].as_str().unwrap().to_string();
+    assert!(built_out.ends_with("-rnix-flake-app"));
+
+    // 5. nix run .#default
+    let run_out = run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", s1, "run", ".#default"],
+        &app_dir,
+        &[],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_out.stdout).trim(),
+        "Welcome to RNIX-Flakes!"
+    );
+
+    // 6. nix flake check
+    run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", s1, "flake", "check"],
+        &app_dir,
+        &[],
+    );
+
+    // 7. Generate Ed25519 cache keypair, sign built_out, export closure via `nix copy --to file://...`,
+    //    and substitute into fresh empty store2 with `require-sigs = true`!
+    let sec_key = tmp.path().join("cache.sec");
+    let pub_key = tmp.path().join("cache.pub");
+    run_cmd(
+        &bin_dir.join("nix-store"),
+        &[
+            "--generate-binary-cache-key",
+            "rnix-cache-1",
+            sec_key.to_str().unwrap(),
+            pub_key.to_str().unwrap(),
+        ],
+        tmp.path(),
+        &[],
+    );
+    let pub_key_str = std::fs::read_to_string(&pub_key).unwrap().trim().to_string();
+
+    run_cmd(
+        &bin_dir.join("nix"),
+        &[
+            "--store",
+            s1,
+            "store",
+            "sign",
+            "-k",
+            sec_key.to_str().unwrap(),
+            &built_out,
+        ],
+        &app_dir,
+        &[],
+    );
+
+    let cache_uri = format!("file://{}", cache_dir.display());
+    run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", s1, "copy", "--to", &cache_uri, &built_out],
+        &app_dir,
+        &[],
+    );
+    assert!(cache_dir.join("nix-cache-info").exists());
+
+    // Pull into brand new store2 using signature verification!
+    let s2 = store2.to_str().unwrap();
+    run_cmd(
+        &bin_dir.join("nix"),
+        &[
+            "--store",
+            s2,
+            "--option",
+            "substituters",
+            &cache_uri,
+            "--option",
+            "trusted-public-keys",
+            &pub_key_str,
+            "--option",
+            "require-sigs",
+            "true",
+            "copy",
+            "--from",
+            &cache_uri,
+            &built_out,
+        ],
+        &app_dir,
+        &[],
+    );
+
+    let copied_bin = store2.join(built_out.trim_start_matches('/')).join("bin/hello");
+    assert!(copied_bin.exists(), "substituted binary missing at {}", copied_bin.display());
+    let exec_copied = run_cmd(&copied_bin, &[], tmp.path(), &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&exec_copied.stdout).trim(),
+        "Welcome to RNIX-Flakes!"
+    );
+}
+
+#[test]
+fn test_e2e_nixos_rebuild_flake_classic_generations_rollback_and_daemon() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let store_root = tmp.path().join("root");
+    let flake_dir = tmp.path().join("nixos-flake");
+    let fake_nixpkgs = tmp.path().join("nixpkgs");
+    let log_file = tmp.path().join("activation.log");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&flake_dir).unwrap();
+    std::fs::create_dir_all(fake_nixpkgs.join("nixos")).unwrap();
+    install_all_symlinks(&bin_dir);
+
+    let sys = host_system();
+    let store_str = store_root.to_str().unwrap();
+
+    let write_nixos_flake = |rev: &str, ver: &str| {
+        std::fs::write(
+            flake_dir.join("flake.nix"),
+            format!(
+                r#"{{
+  description = "RNIX NixOS host configuration";
+  outputs = {{ self }}: {{
+    nixosConfigurations.rnix-box = {{
+      config.system.build.toplevel = derivation {{
+        name = "nixos-system-rnix-box-{ver}";
+        system = "{sys}";
+        builder = "/bin/sh";
+        args = [ "-c" ''
+          mkdir -p $out/bin $out/kernel-modules/lib/modules/6.12.10 $out/specialisation/rescue/bin
+          echo "{ver}" > $out/nixos-version
+          echo "{rev}" > $out/configuration-revision
+          cat > $out/bin/switch-to-configuration << 'EOF'
+#!/bin/sh
+echo "main:{rev}:$1:boot=''${{NIXOS_INSTALL_BOOTLOADER:-0}}" >> {log}
+EOF
+          chmod +x $out/bin/switch-to-configuration
+          cat > $out/specialisation/rescue/bin/switch-to-configuration << 'EOF'
+#!/bin/sh
+echo "rescue:{rev}:$1" >> {log}
+EOF
+          chmod +x $out/specialisation/rescue/bin/switch-to-configuration
+        '' ];
+      }};
+    }};
+  }};
+}}
+"#,
+                log = log_file.display()
+            ),
+        )
+        .unwrap();
+    };
+
+    // 1. Flake generation 1: nixos-rebuild build + switch --install-bootloader
+    write_nixos_flake("rev1", "26.05.rnix-gen1");
+    let flake_spec = format!("{}#rnix-box", flake_dir.display());
+
+    let build_res = run_cmd(
+        &bin_dir.join("nixos-rebuild"),
+        &["--store", store_str, "build", "--flake", &flake_spec],
+        tmp.path(),
+        &[],
+    );
+    let gen1_path = String::from_utf8_lossy(&build_res.stdout).trim().to_string();
+    assert!(gen1_path.contains("nixos-system-rnix-box-26.05.rnix-gen1"));
+    assert!(tmp.path().join("result").symlink_metadata().is_ok());
+
+    run_cmd(
+        &bin_dir.join("nixos-rebuild"),
+        &[
+            "--store",
+            store_str,
+            "switch",
+            "--flake",
+            &flake_spec,
+            "--install-bootloader",
+        ],
+        tmp.path(),
+        &[],
+    );
+
+    // 2. Flake generation 2: update config -> switch
+    write_nixos_flake("rev2", "26.05.rnix-gen2");
+    run_cmd(
+        &bin_dir.join("nixos-rebuild"),
+        &["--store", store_str, "switch", "--flake", &flake_spec],
+        tmp.path(),
+        &[],
+    );
+
+    // 3. nixos-rebuild list-generations --json
+    let gens_out = run_cmd(
+        &bin_dir.join("nixos-rebuild"),
+        &["--store", store_str, "list-generations", "--json"],
+        tmp.path(),
+        &[],
+    );
+    let gens_json: JsonValue = serde_json::from_slice(&gens_out.stdout).unwrap();
+    let arr = gens_json.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["generation"], 2);
+    assert_eq!(arr[0]["current"], true);
+    assert_eq!(arr[0]["nixosVersion"], "26.05.rnix-gen2");
+    assert_eq!(arr[0]["kernelVersion"], "6.12.10");
+    assert_eq!(arr[0]["configurationRevision"], "rev2");
+    assert_eq!(arr[0]["specialisations"], serde_json::json!(["rescue"]));
+    assert_eq!(arr[1]["generation"], 1);
+    assert_eq!(arr[1]["current"], false);
+
+    // 4. nixos-version --json
+    let ver_out = run_cmd(
+        &bin_dir.join("nixos-version"),
+        &["--store", store_str, "--json"],
+        tmp.path(),
+        &[],
+    );
+    let ver_json: JsonValue = serde_json::from_slice(&ver_out.stdout).unwrap();
+    assert_eq!(ver_json["nixosVersion"], "26.05.rnix-gen2");
+    assert_eq!(ver_json["configurationRevision"], "rev2");
+
+    // 5. nixos-rebuild switch --rollback -> back to gen 1!
+    run_cmd(
+        &bin_dir.join("nixos-rebuild"),
+        &["--store", store_str, "switch", "--rollback"],
+        tmp.path(),
+        &[],
+    );
+
+    // 6. nixos-rebuild dry-activate --specialisation rescue
+    run_cmd(
+        &bin_dir.join("nixos-rebuild"),
+        &[
+            "--store",
+            store_str,
+            "dry-activate",
+            "--flake",
+            &flake_spec,
+            "--specialisation",
+            "rescue",
+        ],
+        tmp.path(),
+        &[],
+    );
+
+    let act_log = std::fs::read_to_string(&log_file).unwrap();
+    let lines: Vec<&str> = act_log.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "main:rev1:switch:boot=1",
+            "main:rev2:switch:boot=0",
+            "main:rev1:switch:boot=0",
+            "rescue:rev2:dry-activate",
+        ]
+    );
+
+    // 7. Classic mode `nixos-rebuild build --no-flake -I nixpkgs=...`
+    std::fs::write(
+        fake_nixpkgs.join("nixos/default.nix"),
+        format!(
+            r#"{{ configuration ? null }}: {{
+  config.system.build.toplevel = derivation {{
+    name = "nixos-system-classic-26.05";
+    system = "{sys}";
+    builder = "/bin/sh";
+    args = [ "-c" "mkdir -p $out; echo classic-ok > $out/nixos-version" ];
+  }};
+}}
+"#
+        ),
+    )
+    .unwrap();
+    let nixpkgs_inc = format!("nixpkgs={}", fake_nixpkgs.display());
+    let classic_out = run_cmd(
+        &bin_dir.join("nixos-rebuild"),
+        &[
+            "--store",
+            store_str,
+            "build",
+            "--no-flake",
+            "-I",
+            &nixpkgs_inc,
+            "--no-link",
+        ],
+        tmp.path(),
+        &[],
+    );
+    assert!(
+        String::from_utf8_lossy(&classic_out.stdout).contains("nixos-system-classic-26.05")
+    );
+
+    // 8. Live Unix-socket `nix-daemon --listen <sock>` protocol 1.37 handshake check
+    let sock_path = tmp.path().join("daemon.sock");
+    let mut daemon_child = Command::new(bin_dir.join("nix-daemon"))
+        .args(["--store", store_str, "--listen", sock_path.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn nix-daemon");
+
+    let mut connected = None;
+    for _ in 0..50 {
+        if let Ok(s) = UnixStream::connect(&sock_path) {
+            connected = Some(s);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut stream = connected.expect("failed to connect to live rnix-daemon Unix socket");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    use std::io::{Read, Write};
+    // Send WORKER_MAGIC_1 (`0x6e697863` = "nixc")
+    stream.write_all(&0x6e697863u64.to_le_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut buf = [0u8; 16];
+    stream.read_exact(&mut buf).unwrap();
+    let magic2 = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+    let proto_ver = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+    assert_eq!(magic2, 0x6478696f, "expected WORKER_MAGIC_2 ('dxio')");
+    assert_eq!(proto_ver, (1u64 << 8) | 37u64, "expected protocol 1.37");
+
+    let _ = daemon_child.kill();
+    let _ = daemon_child.wait();
+}

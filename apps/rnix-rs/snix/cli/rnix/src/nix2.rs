@@ -1,0 +1,2530 @@
+//! Modern Nix 2.x CLI (`nix <subcommand> ...`) drop-in implementation.
+//!
+//! Supports `eval`, `build`, `derivation`, `path-info`, `hash`, `store`, `flake`,
+//! `copy`, `develop`, `shell`, `run`, `profile`, `repl`, `daemon`, and `config show` / `show-config`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use nix_compat::derivation::{OutputHashMode, OutputName, UnverifiedDerivation};
+use nix_compat::nixbase32;
+use nix_compat::nixhash::{HashAlgo, NixHash};
+use nix_compat::store_path::{StorePath, StorePathNameBuf};
+use rnix_local_store::gc::GcAction;
+use rnix_local_store::profiles;
+use serde_json::{Value as JsonValue, json};
+use snix_build_glue::fetchers::Fetch;
+use snix_build_glue::scheduler::SchedulerConfig;
+use snix_glue::flakes::installable::{FlakeInstallable, InstallableKind};
+use snix_glue::flakes::{
+    FlakeEvalOptions, ResolvedFlake, flake_ref_attrs_to_string as flake_ref_to_string,
+    resolve_flake_graph,
+};
+use tokio::io::{AsyncRead, AsyncWrite};
+use url::Url;
+
+use crate::classic::{
+    add_path_to_local_store, compute_path_hash, export_closure_to_binary_cache, format_nix_hash,
+    numbered_link,
+};
+use crate::runtime::{
+    CommonOpts, EvalOutputMode, RnixRuntime, format_attr_selector, format_eval_errors,
+    sign_nix_fingerprint, try_parse_common_flag, value_as_string,
+};
+
+pub const RNIX_VERSION: &str = "nix (RNIX) 2.28.0-rnix";
+
+/// Entry point for the modern `nix` command.
+pub fn run_nix2(args: &[String]) -> io::Result<()> {
+    // Strip leading global flags that may appear before the subcommand
+    let mut pre_opts = CommonOpts::default();
+    let mut idx = 0;
+    while idx < args.len() {
+        let a = args[idx].as_str();
+        if a == "--version" {
+            println!("{RNIX_VERSION}");
+            return Ok(());
+        }
+        if a == "-h" || a == "--help" {
+            print_nix2_help();
+            return Ok(());
+        }
+        if a.starts_with('-') && try_parse_common_flag(args, &mut idx, &mut pre_opts)? {
+            continue;
+        }
+        break;
+    }
+
+    if idx >= args.len() {
+        print_nix2_help();
+        return Ok(());
+    }
+
+    let subcmd = args[idx].as_str();
+    let rest = &args[idx + 1..];
+
+    match subcmd {
+        "eval" => cmd_eval(pre_opts, rest),
+        "build" => cmd_build(pre_opts, rest),
+        "derivation" => cmd_derivation(pre_opts, rest),
+        "path-info" => cmd_path_info(pre_opts, rest),
+        "hash" => cmd_hash(pre_opts, rest),
+        "store" => cmd_store(pre_opts, rest),
+        "flake" => cmd_flake(pre_opts, rest),
+        "copy" => cmd_copy(pre_opts, rest),
+        "develop" => cmd_develop(pre_opts, rest),
+        "shell" => cmd_shell(pre_opts, rest),
+        "run" => cmd_run(pre_opts, rest),
+        "profile" => cmd_profile(pre_opts, rest),
+        "repl" => cmd_repl(pre_opts, rest),
+        "daemon" => run_nix_daemon(pre_opts, rest),
+        "show-config" => cmd_show_config(pre_opts, rest),
+        "config" => {
+            if rest.first().map(|s| s.as_str()) == Some("show") {
+                cmd_show_config(pre_opts, &rest[1..])
+            } else {
+                cmd_show_config(pre_opts, rest)
+            }
+        }
+        "help" => {
+            print_nix2_help();
+            Ok(())
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("nix: unknown subcommand '{other}'. Run 'nix --help' for usage."),
+        )),
+    }
+}
+
+fn print_nix2_help() {
+    println!(
+        "{RNIX_VERSION}
+Usage: nix <COMMAND> [FLAGS...] [ARGS...]
+
+Commands:
+  eval         Evaluate a Nix expression or flake installable
+  build        Build a derivation or fetch a store path
+  derivation   Inspect or add derivations (show, add)
+  path-info    Query information about store paths
+  hash         Compute and convert cryptographic hashes
+  store        Manipulate a Nix store (add-file, add-path, gc, optimise, verify, sign, ping, ...)
+  flake        Manage Nix flakes (metadata, show, lock, update, check, init, new)
+  copy         Copy paths between Nix stores / binary caches
+  develop      Run a bash shell with a derivation's build environment
+  shell        Run a shell with specified packages on PATH
+  run          Run a Nix application
+  profile      Manage Nix profiles (list, install, remove, history, rollback, wipe-history)
+  repl         Start an interactive Nix expression evaluator
+  daemon       Start the Nix daemon (Unix socket or --stdio)
+  show-config  Show merged nix.conf configuration"
+    );
+}
+
+/// Helper: build a Nix expression probing candidate attr paths on `flake` in exact C++ Nix precedence order.
+pub fn build_flake_candidate_selector(
+    inst: &FlakeInstallable,
+    kind: InstallableKind,
+    system: &str,
+) -> String {
+    let candidates = inst.candidate_attr_paths(kind, system);
+    if candidates.len() == 1 {
+        let path = &candidates[0];
+        if path.is_empty() {
+            return "flake".to_string();
+        }
+        let mut expr = "flake".to_string();
+        for seg in path {
+            expr.push('.');
+            expr.push_str(&serde_json::to_string(seg).unwrap());
+        }
+        return expr;
+    }
+
+    let mut expr = String::new();
+    for (i, cand) in candidates.iter().enumerate() {
+        let mut has_checks = Vec::new();
+        let mut cur = "flake".to_string();
+        for seg in cand {
+            let q = serde_json::to_string(seg).unwrap();
+            has_checks.push(format!("(builtins.isAttrs ({cur}) && ({cur}) ? {q})"));
+            cur = format!("({cur}).{q}");
+        }
+        let cond = if has_checks.is_empty() {
+            "true".to_string()
+        } else {
+            has_checks.join(" && ")
+        };
+        if i + 1 == candidates.len() {
+            // Last fallback: try direct access or produce clear error
+            let tried: Vec<String> = candidates.iter().map(|c| c.join(".")).collect();
+            expr.push_str(&format!(
+                "if {cond} then {cur} else throw {}",
+                serde_json::to_string(&format!(
+                    "flake '{}' does not provide any of: {}",
+                    inst.flake_ref,
+                    tried.join(", ")
+                ))
+                .unwrap()
+            ));
+        } else {
+            expr.push_str(&format!("if {cond} then {cur} else "));
+        }
+    }
+    expr
+}
+
+/// Helper: build [`FlakeEvalOptions`] from [`CommonOpts`].
+pub fn flake_opts_from_common(
+    opts: &CommonOpts,
+    write_lock_file: bool,
+    recreate_lock_file: bool,
+) -> FlakeEvalOptions {
+    FlakeEvalOptions {
+        write_lock_file: write_lock_file && !opts.no_write_lock_file,
+        recreate_lock_file,
+        update_inputs: opts.update_inputs.clone(),
+        override_inputs: opts.override_inputs.clone(),
+        impure: opts.impure,
+        registry: None,
+    }
+}
+
+/// Evaluate a flake installable expression inside `rt` (also persisting all instantiated derivations).
+pub fn resolve_and_eval_flake_expr(
+    rt: &RnixRuntime,
+    flake_ref: &str,
+    selector_expr: &str,
+    opts: &CommonOpts,
+    write_lock_file: bool,
+    strict: bool,
+    output_mode: EvalOutputMode,
+) -> io::Result<(ResolvedFlake, snix_eval::EvaluationResult)> {
+    let fopts = flake_opts_from_common(opts, write_lock_file, false);
+    let resolved = resolve_flake_graph(Rc::clone(&rt.store_io), flake_ref, &fopts)?;
+    let combined = format!(
+        "let flake = (\n{}\n); in (\n{}\n)",
+        resolved.eval_expr, selector_expr
+    );
+    let res = rt.evaluate_expression(
+        &combined,
+        Some(resolved.flake_nix_path.clone()),
+        None,
+        opts,
+        strict,
+        output_mode,
+    )?;
+    Ok((resolved, res))
+}
+
+// === `nix eval` ===
+
+fn cmd_eval(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
+    let mut json_out = false;
+    let mut raw_out = false;
+    let mut expr: Option<String> = None;
+    let mut file: Option<PathBuf> = None;
+    let mut apply_fn: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        if try_parse_common_flag(args, &mut i, &mut opts)? {
+            continue;
+        }
+        match args[i].as_str() {
+            "--json" => json_out = true,
+            "--raw" => raw_out = true,
+            "--expr" | "-E" => {
+                i += 1;
+                expr = Some(
+                    args.get(i)
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--expr requires an expression"))?
+                        .clone(),
+                );
+            }
+            "-f" | "--file" => {
+                i += 1;
+                file = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--file requires a path"))?,
+                ));
+            }
+            "--apply" => {
+                i += 1;
+                apply_fn = Some(
+                    args.get(i)
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--apply requires a function"))?
+                        .clone(),
+                );
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: nix eval [--expr EXPR | --file FILE | INSTALLABLE] [--json | --raw] [--apply FN] [--impure]"
+                );
+                return Ok(());
+            }
+            other => positionals.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let rt = RnixRuntime::new(&opts)?;
+    let mode = if json_out {
+        EvalOutputMode::Json
+    } else if raw_out {
+        EvalOutputMode::Raw
+    } else {
+        EvalOutputMode::NixValue
+    };
+    let strict = json_out || raw_out;
+
+    let res = if let Some(raw_expr) = expr {
+        let attr = positionals.first().map(|s| s.as_str());
+        let final_expr = if let Some(ref f) = apply_fn {
+            format!("({f}) ({raw_expr})")
+        } else {
+            raw_expr
+        };
+        rt.evaluate_expression(&final_expr, None, attr, &opts, strict, mode)?
+    } else if let Some(ref fp) = file {
+        let code = std::fs::read_to_string(fp)?;
+        let attr = positionals.first().map(|s| s.as_str());
+        let target = if let Some(ap) = attr {
+            format_attr_selector(&code, ap)
+        } else {
+            code
+        };
+        let final_expr = if let Some(ref f) = apply_fn {
+            format!("({f}) ({target})")
+        } else {
+            target
+        };
+        rt.evaluate_expression(&final_expr, Some(fp.clone()), None, &opts, strict, mode)?
+    } else {
+        let inst_str = positionals.first().map(|s| s.as_str()).unwrap_or(".");
+        let inst = FlakeInstallable::parse(inst_str);
+        let mut selector =
+            build_flake_candidate_selector(&inst, InstallableKind::Eval, &rt.config.system);
+        if let Some(ref f) = apply_fn {
+            selector = format!("({f}) ({selector})");
+        }
+        let (_resolved, res) = resolve_and_eval_flake_expr(
+            &rt,
+            &inst.flake_ref,
+            &selector,
+            &opts,
+            true,
+            strict,
+            mode,
+        )?;
+        res
+    };
+
+    if !res.errors.is_empty() {
+        return Err(format_eval_errors(&res));
+    }
+    let val = res.value.ok_or_else(|| io::Error::other("no value produced"))?;
+    if json_out {
+        println!("{}", value_as_string(&val)?);
+    } else if raw_out {
+        print!("{}", value_as_string(&val)?);
+    } else {
+        println!("{val}");
+    }
+    Ok(())
+}
+
+// === `nix build` ===
+
+fn cmd_build(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
+    let mut out_link: Option<PathBuf> = Some(PathBuf::from("result"));
+    let mut print_out_paths = false;
+    let mut json_out = false;
+    let mut dry_run = false;
+    let mut rebuild = false;
+    let mut expr: Option<String> = None;
+    let mut file: Option<PathBuf> = None;
+    let mut positionals: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        if try_parse_common_flag(args, &mut i, &mut opts)? {
+            continue;
+        }
+        match args[i].as_str() {
+            "--no-link" => out_link = None,
+            "-o" | "--out-link" => {
+                i += 1;
+                out_link = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "-o requires a path"))?,
+                ));
+            }
+            "--print-out-paths" => print_out_paths = true,
+            "--json" => json_out = true,
+            "--dry-run" => dry_run = true,
+            "--rebuild" | "--check" => rebuild = true,
+            "--expr" | "-E" => {
+                i += 1;
+                expr = Some(
+                    args.get(i)
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--expr requires an expression"))?
+                        .clone(),
+                );
+            }
+            "-f" | "--file" => {
+                i += 1;
+                file = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--file requires a path"))?,
+                ));
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: nix build [INSTALLABLES...] [-o LINK | --no-link] [--print-out-paths] [--json] [--dry-run] [--rebuild] [--impure]"
+                );
+                return Ok(());
+            }
+            other => positionals.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let rt = RnixRuntime::new(&opts)?;
+    let mut targets: Vec<(StorePath, Option<Vec<OutputName>>)> = Vec::new();
+
+    if let Some(ref raw_expr) = expr {
+        let attr = positionals.first().map(|s| s.as_str());
+        let res = rt.evaluate_expression(
+            raw_expr,
+            None,
+            attr,
+            &opts,
+            true,
+            EvalOutputMode::ExtractDrvPaths,
+        )?;
+        if !res.errors.is_empty() {
+            return Err(format_eval_errors(&res));
+        }
+        let paths: Vec<String> = serde_json::from_str(&value_as_string(res.value.as_ref().unwrap())?)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        for p in paths {
+            let sp = StorePath::from_absolute_path(p.as_bytes())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            targets.push((sp, None));
+        }
+    } else if let Some(ref fp) = file {
+        let code = std::fs::read_to_string(fp)?;
+        let attrs: Vec<Option<&str>> = if positionals.is_empty() {
+            vec![None]
+        } else {
+            positionals.iter().map(|s| Some(s.as_str())).collect()
+        };
+        for ap in attrs {
+            let res = rt.evaluate_expression(
+                &code,
+                Some(fp.clone()),
+                ap,
+                &opts,
+                true,
+                EvalOutputMode::ExtractDrvPaths,
+            )?;
+            if !res.errors.is_empty() {
+                return Err(format_eval_errors(&res));
+            }
+            let paths: Vec<String> =
+                serde_json::from_str(&value_as_string(res.value.as_ref().unwrap())?)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            for p in paths {
+                let sp = StorePath::from_absolute_path(p.as_bytes())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                targets.push((sp, None));
+            }
+        }
+    } else {
+        let inst_list: Vec<String> = if positionals.is_empty() {
+            vec![".".to_string()]
+        } else {
+            positionals
+        };
+        for inst_str in &inst_list {
+            // Direct `.drv` store path?
+            let (base_p, caret) = inst_str.rsplit_once('^').unwrap_or((inst_str.as_str(), ""));
+            if base_p.ends_with(".drv") && !base_p.contains('#') {
+                let sp = rt.parse_store_path_arg(base_p)?;
+                let req_outs = parse_caret_outputs(caret)?;
+                targets.push((sp, req_outs));
+                continue;
+            }
+            let inst = FlakeInstallable::parse(inst_str);
+            let req_outs = parse_installable_outputs(&inst)?;
+            let selector =
+                build_flake_candidate_selector(&inst, InstallableKind::Build, &rt.config.system);
+            let (_resolved, res) = resolve_and_eval_flake_expr(
+                &rt,
+                &inst.flake_ref,
+                &selector,
+                &opts,
+                true,
+                true,
+                EvalOutputMode::ExtractDrvPaths,
+            )?;
+            if !res.errors.is_empty() {
+                return Err(format_eval_errors(&res));
+            }
+            let json_str = value_as_string(
+                res.value
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("no drv produced"))?,
+            )?;
+            let paths: Vec<String> = serde_json::from_str(&json_str)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            for p in paths {
+                let sp = StorePath::from_absolute_path(p.as_bytes())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                targets.push((sp, req_outs.clone()));
+            }
+        }
+    }
+
+    if dry_run {
+        let drv_only: Vec<StorePath> = targets.iter().map(|(s, _)| s.clone()).collect();
+        let summary = rt
+            .tokio_rt
+            .block_on(rt.store_io.scheduler.query_missing_for_derivations(&drv_only))?;
+        if !summary.will_build.is_empty() {
+            eprintln!("these {} derivations will be built:", summary.will_build.len());
+            for d in &summary.will_build {
+                eprintln!("  {}", d.to_absolute_path());
+            }
+        }
+        return Ok(());
+    }
+
+    let mut json_entries = Vec::new();
+    let mut link_idx = 0usize;
+    for (drv_sp, req_outs) in &targets {
+        let outputs = rt.realize_drv(drv_sp, req_outs.as_deref(), rebuild)?;
+        let mut out_map = serde_json::Map::new();
+        for (out_name, out_sp) in &outputs {
+            out_map.insert(
+                out_name.as_str().to_string(),
+                JsonValue::String(out_sp.to_absolute_path()),
+            );
+            if let Some(ref base) = out_link {
+                let link = if out_name.as_str() == "out" {
+                    numbered_link(base, link_idx)
+                } else {
+                    let suffixed = PathBuf::from(format!("{}-{}", base.display(), out_name));
+                    numbered_link(&suffixed, link_idx)
+                };
+                rt.local_store.add_perm_root(out_sp, &link)?;
+            }
+            if print_out_paths && !json_out {
+                println!("{}", out_sp.to_absolute_path());
+            }
+            if out_name.as_str() == "out" {
+                link_idx += 1;
+            }
+        }
+        json_entries.push(json!({
+            "drvPath": drv_sp.to_absolute_path(),
+            "outputs": out_map,
+        }));
+    }
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&json_entries).unwrap());
+    }
+    Ok(())
+}
+
+fn parse_caret_outputs(caret: &str) -> io::Result<Option<Vec<OutputName>>> {
+    if caret.is_empty() || caret == "*" {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    for s in caret.split(',') {
+        out.push(
+            s.parse::<OutputName>()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?,
+        );
+    }
+    Ok(Some(out))
+}
+
+fn parse_installable_outputs(inst: &FlakeInstallable) -> io::Result<Option<Vec<OutputName>>> {
+    match &inst.outputs {
+        None => Ok(None),
+        Some(v) if v.iter().any(|s| s == "*") => Ok(None),
+        Some(v) => {
+            let mut out = Vec::new();
+            for s in v {
+                out.push(
+                    s.parse::<OutputName>()
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?,
+                );
+            }
+            Ok(Some(out))
+        }
+    }
+}
+
+// === `nix derivation show|add` ===
+
+fn cmd_derivation(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("show");
+    let rest = if args.is_empty() { &[] } else { &args[1..] };
+
+    let mut positionals = Vec::new();
+    let mut recursive = false;
+    let mut i = 0;
+    while i < rest.len() {
+        if try_parse_common_flag(rest, &mut i, &mut opts)? {
+            continue;
+        }
+        match rest[i].as_str() {
+            "-r" | "--recursive" => recursive = true,
+            other => positionals.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let rt = RnixRuntime::new(&opts)?;
+
+    match sub {
+        "show" => {
+            let mut drv_paths = Vec::new();
+            let list = if positionals.is_empty() {
+                vec![".".to_string()]
+            } else {
+                positionals
+            };
+            for item in &list {
+                if item.ends_with(".drv") && !item.contains('#') {
+                    drv_paths.push(rt.parse_store_path_arg(item)?);
+                } else {
+                    let inst = FlakeInstallable::parse(item);
+                    let sel = build_flake_candidate_selector(
+                        &inst,
+                        InstallableKind::Build,
+                        &rt.config.system,
+                    );
+                    let (_resolved, res) = resolve_and_eval_flake_expr(
+                        &rt,
+                        &inst.flake_ref,
+                        &sel,
+                        &opts,
+                        true,
+                        true,
+                        EvalOutputMode::ExtractDrvPaths,
+                    )?;
+                    if !res.errors.is_empty() {
+                        return Err(format_eval_errors(&res));
+                    }
+                    let paths: Vec<String> =
+                        serde_json::from_str(&value_as_string(res.value.as_ref().unwrap())?)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    for p in paths {
+                        let sp = StorePath::from_absolute_path(p.as_bytes())
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                        drv_paths.push(sp);
+                    }
+                }
+            }
+
+            let mut to_visit: std::collections::VecDeque<StorePath> = drv_paths.into();
+            let mut visited = BTreeSet::new();
+            let mut result_obj = serde_json::Map::new();
+
+            while let Some(sp) = to_visit.pop_front() {
+                if !visited.insert(sp.clone()) {
+                    continue;
+                }
+                let drv = rt
+                    .tokio_rt
+                    .block_on(rt.store_io.scheduler.load_derivation(&sp))?;
+
+                let mut outputs_obj = serde_json::Map::new();
+                let fixed_hash = drv.outputs().as_fixed_output_hash();
+                for (name, out_sp) in drv.outputs().iter() {
+                    let mut entry = serde_json::Map::new();
+                    entry.insert("path".into(), JsonValue::String(out_sp.to_absolute_path()));
+                    if let Some(foh) = fixed_hash {
+                        let mode = match foh.mode {
+                            OutputHashMode::Flat => "flat",
+                            OutputHashMode::Recursive => "recursive",
+                        };
+                        entry.insert("method".into(), JsonValue::String(mode.into()));
+                        entry.insert(
+                            "hashAlgo".into(),
+                            JsonValue::String(foh.hash.algo().to_string()),
+                        );
+                        entry.insert(
+                            "hash".into(),
+                            JsonValue::String(
+                                data_encoding::HEXLOWER.encode(foh.hash.digest_as_bytes()),
+                            ),
+                        );
+                    }
+                    outputs_obj.insert(name.as_str().to_string(), JsonValue::Object(entry));
+                }
+
+                let mut input_drvs_obj = serde_json::Map::new();
+                for (in_drv, in_outs) in drv.input_derivations() {
+                    let outs_arr: Vec<JsonValue> = in_outs
+                        .iter()
+                        .map(|o| JsonValue::String(o.as_str().to_string()))
+                        .collect();
+                    input_drvs_obj.insert(
+                        in_drv.to_absolute_path(),
+                        json!({ "dynamicOutputs": {}, "outputs": outs_arr }),
+                    );
+                    if recursive {
+                        to_visit.push_back(in_drv.clone());
+                    }
+                }
+
+                let input_srcs: Vec<JsonValue> = drv
+                    .input_sources()
+                    .iter()
+                    .map(|s| JsonValue::String(s.to_absolute_path()))
+                    .collect();
+
+                let mut env_obj = serde_json::Map::new();
+                for (k, v) in drv.environment() {
+                    env_obj.insert(
+                        k.clone(),
+                        JsonValue::String(String::from_utf8_lossy(v).into_owned()),
+                    );
+                }
+
+                let name = sp
+                    .name()
+                    .as_str()
+                    .strip_suffix(".drv")
+                    .unwrap_or(sp.name().as_str())
+                    .to_string();
+
+                result_obj.insert(
+                    sp.to_absolute_path(),
+                    json!({
+                        "args": drv.arguments(),
+                        "builder": drv.command(),
+                        "env": env_obj,
+                        "inputDrvs": input_drvs_obj,
+                        "inputSrcs": input_srcs,
+                        "name": name,
+                        "outputs": outputs_obj,
+                        "system": drv.system(),
+                    }),
+                );
+            }
+
+            println!("{}", serde_json::to_string_pretty(&result_obj).unwrap());
+            Ok(())
+        }
+        "add" => {
+            let mut buf = String::new();
+            io::stdin().read_to_string(&mut buf)?;
+            let parsed: JsonValue = serde_json::from_str(&buf)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let drv: UnverifiedDerivation = serde_json::from_value(parsed)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid drv json: {e}")))?;
+            let drv_name = drv
+                .environment()
+                .get("name")
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_else(|| "derivation".to_string());
+            let sp_name = nix_compat::store_path::StorePathName::from_str(&drv_name)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?;
+            let sp = drv
+                .calculate_derivation_path(sp_name)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?;
+            let aterm = drv.to_aterm_bytes();
+            let mut refs: Vec<StorePath> = drv.input_sources().iter().cloned().collect();
+            refs.extend(drv.input_derivations().keys().cloned());
+            let outs: BTreeMap<String, StorePath> = drv
+                .outputs()
+                .iter()
+                .map(|(n, p)| (n.as_str().to_string(), p.clone()))
+                .collect();
+            rt.tokio_rt
+                .block_on(rt.local_store.write_derivation(&sp, &aterm, refs, &outs))?;
+            println!("{}", sp.to_absolute_path());
+            Ok(())
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("nix derivation: unknown subcommand '{other}'"),
+        )),
+    }
+}
+
+// === `nix path-info` ===
+
+fn cmd_path_info(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
+    let mut json_out = false;
+    let mut show_size = false;
+    let mut show_closure_size = false;
+    let mut show_sigs = false;
+    let mut recursive = false;
+    let mut all = false;
+    let mut positionals = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        if try_parse_common_flag(args, &mut i, &mut opts)? {
+            continue;
+        }
+        match args[i].as_str() {
+            "--json" => json_out = true,
+            "-s" | "--size" => show_size = true,
+            "-S" | "--closure-size" => show_closure_size = true,
+            "--sigs" => show_sigs = true,
+            "-r" | "--recursive" => recursive = true,
+            "--all" => all = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: nix path-info [--json] [-s|--size] [-S|--closure-size] [--sigs] [-r|--recursive] [--all] [PATHS...]"
+                );
+                return Ok(());
+            }
+            other => positionals.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let rt = RnixRuntime::new(&opts)?;
+    let initial: Vec<StorePath> = if all {
+        rt.local_store.db.query_all_valid_paths()?
+    } else {
+        positionals
+            .iter()
+            .map(|p| rt.parse_store_path_arg(p))
+            .collect::<io::Result<_>>()?
+    };
+
+    let paths: Vec<StorePath> = if recursive {
+        rt.local_store
+            .db
+            .query_requisites(&initial)?
+            .into_iter()
+            .collect()
+    } else {
+        initial
+    };
+
+    if json_out {
+        let mut map = serde_json::Map::new();
+        for sp in &paths {
+            let Some(rec) = rt.local_store.db.query_path_info(sp)? else {
+                map.insert(sp.to_absolute_path(), JsonValue::Null);
+                continue;
+            };
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "narHash".into(),
+                JsonValue::String(NixHash::Sha256(rec.nar_sha256).to_sri_string()),
+            );
+            obj.insert("narSize".into(), json!(rec.nar_size));
+            obj.insert("registrationTime".into(), json!(rec.registration_time));
+            obj.insert("ultimate".into(), json!(rec.ultimate));
+            obj.insert(
+                "deriver".into(),
+                rec.deriver
+                    .as_ref()
+                    .map(|d| JsonValue::String(d.to_absolute_path()))
+                    .unwrap_or(JsonValue::Null),
+            );
+            obj.insert(
+                "references".into(),
+                JsonValue::Array(
+                    rec.references
+                        .iter()
+                        .map(|r| JsonValue::String(r.to_absolute_path()))
+                        .collect(),
+                ),
+            );
+            obj.insert(
+                "signatures".into(),
+                JsonValue::Array(
+                    rec.signatures
+                        .iter()
+                        .map(|s| JsonValue::String(s.to_string()))
+                        .collect(),
+                ),
+            );
+            obj.insert(
+                "ca".into(),
+                rec.ca
+                    .as_ref()
+                    .map(|c| JsonValue::String(c.to_string()))
+                    .unwrap_or(JsonValue::Null),
+            );
+            if show_closure_size {
+                let reqs = rt.local_store.db.query_requisites(std::slice::from_ref(sp))?;
+                let mut csize = 0u64;
+                for r in reqs {
+                    if let Some(ri) = rt.local_store.db.query_path_info(&r)? {
+                        csize += ri.nar_size;
+                    }
+                }
+                obj.insert("closureSize".into(), json!(csize));
+            }
+            map.insert(sp.to_absolute_path(), JsonValue::Object(obj));
+        }
+        println!("{}", serde_json::to_string_pretty(&map).unwrap());
+    } else {
+        for sp in &paths {
+            let Some(rec) = rt.local_store.db.query_path_info(sp)? else {
+                eprintln!("warning: path '{}' is not valid", sp.to_absolute_path());
+                continue;
+            };
+            let mut cols = vec![sp.to_absolute_path()];
+            if show_size {
+                cols.push(format!("{:>10}", rec.nar_size));
+            }
+            if show_closure_size {
+                let reqs = rt.local_store.db.query_requisites(std::slice::from_ref(sp))?;
+                let mut csize = 0u64;
+                for r in reqs {
+                    if let Some(ri) = rt.local_store.db.query_path_info(&r)? {
+                        csize += ri.nar_size;
+                    }
+                }
+                cols.push(format!("{:>10}", csize));
+            }
+            if show_sigs {
+                let sigs: Vec<String> = rec.signatures.iter().map(|s| s.to_string()).collect();
+                cols.push(sigs.join(" "));
+            }
+            println!("{}", cols.join("\t"));
+        }
+    }
+    Ok(())
+}
+
+// === `nix hash` ===
+
+fn cmd_hash(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("--help");
+    let rest = if args.is_empty() { &[] } else { &args[1..] };
+
+    let mut algo = HashAlgo::Sha256;
+    let mut fmt = "sri".to_string();
+    let mut positionals = Vec::new();
+
+    let mut i = 0;
+    while i < rest.len() {
+        if try_parse_common_flag(rest, &mut i, &mut opts)? {
+            continue;
+        }
+        match rest[i].as_str() {
+            "--type" | "--algo" | "--hash-algo" => {
+                i += 1;
+                if let Some(t) = rest.get(i) {
+                    algo = t.parse().map_err(|e| {
+                        io::Error::new(io::ErrorKind::InvalidInput, format!("invalid algo '{t}': {e}"))
+                    })?;
+                }
+            }
+            "--to" => {
+                i += 1;
+                if let Some(f) = rest.get(i) {
+                    fmt = f.clone();
+                }
+            }
+            "--from" => {
+                i += 1; // NixHash::from_str auto-detects base16/nix32/base64/sri
+            }
+            "--sri" => fmt = "sri".into(),
+            "--base32" | "--nix32" => fmt = "base32".into(),
+            "--base16" => fmt = "base16".into(),
+            "--base64" => fmt = "base64".into(),
+            other => positionals.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    match sub {
+        "file" | "path" => {
+            let flat = sub == "file";
+            for p in &positionals {
+                let h = compute_path_hash(Path::new(p), flat, algo)?;
+                println!("{}", format_nix_hash(&h, &fmt, false));
+            }
+            Ok(())
+        }
+        "convert" => {
+            for h_str in &positionals {
+                let h = NixHash::from_str(h_str, Some(algo))
+                    .or_else(|_| NixHash::from_sri(h_str))
+                    .map_err(|e| {
+                        io::Error::new(io::ErrorKind::InvalidInput, format!("invalid hash '{h_str}': {e}"))
+                    })?;
+                println!("{}", format_nix_hash(&h, &fmt, false));
+            }
+            Ok(())
+        }
+        "to-sri" | "to-base32" | "to-base16" | "to-base64" => {
+            let target_fmt = sub.strip_prefix("to-").unwrap();
+            for h_str in &positionals {
+                let h = NixHash::from_str(h_str, Some(algo))
+                    .or_else(|_| NixHash::from_sri(h_str))
+                    .map_err(|e| {
+                        io::Error::new(io::ErrorKind::InvalidInput, format!("invalid hash '{h_str}': {e}"))
+                    })?;
+                println!("{}", format_nix_hash(&h, target_fmt, false));
+            }
+            Ok(())
+        }
+        _ => {
+            println!("Usage: nix hash <file|path|convert|to-sri|to-base32|to-base16|to-base64> [FLAGS] [ARGS...]");
+            Ok(())
+        }
+    }
+}
+
+// === `nix store` ===
+
+fn cmd_store(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("--help");
+    let rest = if args.is_empty() { &[] } else { &args[1..] };
+
+    let mut json_out = false;
+    let mut name_override: Option<String> = None;
+    let mut hash_algo = HashAlgo::Sha256;
+    let mut mode_flat = false;
+    let mut unpack = false;
+    let mut key_file: Option<PathBuf> = None;
+    let mut verify_all = false;
+    let mut check_contents = true;
+    let mut max_freed: u64 = 0;
+    let mut positionals = Vec::new();
+
+    let mut i = 0;
+    while i < rest.len() {
+        if try_parse_common_flag(rest, &mut i, &mut opts)? {
+            continue;
+        }
+        match rest[i].as_str() {
+            "--json" => json_out = true,
+            "--name" | "-n" => {
+                i += 1;
+                name_override = rest.get(i).cloned();
+            }
+            "--hash-algo" | "--hash-type" => {
+                i += 1;
+                if let Some(a) = rest.get(i) {
+                    hash_algo = a.parse().map_err(|e| {
+                        io::Error::new(io::ErrorKind::InvalidInput, format!("{e}"))
+                    })?;
+                }
+            }
+            "--mode" => {
+                i += 1;
+                if let Some(m) = rest.get(i) {
+                    mode_flat = m == "flat";
+                }
+            }
+            "--unpack" => unpack = true,
+            "-k" | "--key-file" => {
+                i += 1;
+                key_file = rest.get(i).map(PathBuf::from);
+            }
+            "--all" => verify_all = true,
+            "--no-contents" => check_contents = false,
+            "--no-trust" => {}
+            "--max" => {
+                i += 1;
+                if let Some(m) = rest.get(i) {
+                    max_freed = parse_size_bytes(m)?;
+                }
+            }
+            other => positionals.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let rt = RnixRuntime::new(&opts)?;
+
+    match sub {
+        "ping" | "info" => {
+            if json_out {
+                println!(
+                    "{}",
+                    json!({
+                        "url": rt.config.store_uri,
+                        "storeDir": rt.local_store.store_dir().to_string_lossy(),
+                        "version": "2.28.0-rnix",
+                        "trusted": 1,
+                    })
+                );
+            } else {
+                println!("Store URL: {}", rt.config.store_uri);
+                println!("Version: 2.28.0-rnix");
+                println!("Trusted: 1");
+            }
+            Ok(())
+        }
+        "add-file" | "add-path" | "add" => {
+            let recursive = match sub {
+                "add-file" => false,
+                "add-path" => true,
+                _ => !mode_flat,
+            };
+            for p in &positionals {
+                let sp = add_path_to_local_store(
+                    &rt,
+                    Path::new(p),
+                    name_override.as_deref(),
+                    recursive,
+                    hash_algo,
+                )?;
+                println!("{}", sp.to_absolute_path());
+            }
+            Ok(())
+        }
+        "dump-path" => {
+            let p = positionals.first().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "nix store dump-path requires a store path")
+            })?;
+            let sp = rt.parse_store_path_arg(p)?;
+            let real = rt.local_store.real_path(&sp);
+            rt.tokio_rt.block_on(async {
+                let node = snix_castore::import::fs::ingest_path::<_, _, _, &[u8]>(
+                    rt.local_store.blob_engine.clone(),
+                    rt.local_store.directory_service.clone(),
+                    &real,
+                    None,
+                )
+                .await
+                .map_err(|e| io::Error::other(e.to_string()))?;
+                let mut reader = snix_store::nar::Reader::new(
+                    &node,
+                    rt.local_store.blob_engine.clone(),
+                    rt.local_store.directory_service.clone(),
+                )
+                .await
+                .map_err(io::Error::other)?;
+                let mut stdout = tokio::io::stdout();
+                tokio::io::copy(&mut reader, &mut stdout).await?;
+                Ok::<_, io::Error>(())
+            })
+        }
+        "cat" => {
+            let p = positionals.first().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "nix store cat requires a path")
+            })?;
+            let mut real = PathBuf::from(p);
+            if !real.exists()
+                && let Ok((sp, sub_p)) = StorePath::from_absolute_path_full(p)
+            {
+                real = rt.local_store.real_path(&sp);
+                if !sub_p.as_os_str().is_empty() {
+                    real = real.join(sub_p);
+                }
+            }
+            let mut f = std::fs::File::open(&real)?;
+            io::copy(&mut f, &mut io::stdout())?;
+            Ok(())
+        }
+        "ls" => {
+            let p = positionals.first().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "nix store ls requires a path")
+            })?;
+            let mut real = PathBuf::from(p);
+            if !real.exists()
+                && let Ok((sp, sub_p)) = StorePath::from_absolute_path_full(p)
+            {
+                real = rt.local_store.real_path(&sp);
+                if !sub_p.as_os_str().is_empty() {
+                    real = real.join(sub_p);
+                }
+            }
+            let mut entries: Vec<String> = Vec::new();
+            for e in std::fs::read_dir(&real)? {
+                entries.push(e?.file_name().to_string_lossy().into_owned());
+            }
+            entries.sort();
+            for e in entries {
+                println!("{e}");
+            }
+            Ok(())
+        }
+        "gc" => {
+            let res = rt
+                .local_store
+                .collect_garbage(GcAction::DeleteDead, &[], max_freed)?;
+            for p in &res.paths {
+                println!("{}", p.to_absolute_path());
+            }
+            eprintln!(
+                "{} store paths deleted, {:.2} MiB freed",
+                res.paths.len(),
+                res.bytes_freed as f64 / (1024.0 * 1024.0)
+            );
+            Ok(())
+        }
+        "delete" => {
+            let targets: Vec<StorePath> = positionals
+                .iter()
+                .map(|p| rt.parse_store_path_arg(p))
+                .collect::<io::Result<_>>()?;
+            let res = rt
+                .local_store
+                .collect_garbage(GcAction::DeleteSpecific, &targets, 0)?;
+            for p in &res.paths {
+                println!("{}", p.to_absolute_path());
+            }
+            Ok(())
+        }
+        "optimise" | "optimize" => {
+            let res = rt.local_store.optimise_store()?;
+            eprintln!(
+                "{:.2} MiB freed by hard-linking {} files",
+                res.bytes_saved as f64 / (1024.0 * 1024.0),
+                res.files_deduplicated
+            );
+            Ok(())
+        }
+        "verify" => {
+            let _ = verify_all;
+            let res = rt
+                .tokio_rt
+                .block_on(rt.local_store.verify_store(check_contents))?;
+            for p in &res.missing_paths {
+                eprintln!("path '{}' disappeared", p.to_absolute_path());
+            }
+            for p in &res.corrupted_paths {
+                eprintln!("path '{}' was modified!", p.to_absolute_path());
+            }
+            if !res.missing_paths.is_empty() || !res.corrupted_paths.is_empty() {
+                return Err(io::Error::other("store verification failed"));
+            }
+            Ok(())
+        }
+        "sign" => {
+            let kf = key_file.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "nix store sign requires -k <key-file>")
+            })?;
+            let key_text = std::fs::read_to_string(&kf)?;
+            for p in &positionals {
+                let sp = rt.parse_store_path_arg(p)?;
+                let rec = rt.local_store.db.query_path_info(&sp)?.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, format!("path '{sp}' is not valid"))
+                })?;
+                let fp = format!(
+                    "1;{};sha256:{};{};{}",
+                    rec.store_path.to_absolute_path(),
+                    nixbase32::encode(&rec.nar_sha256),
+                    rec.nar_size,
+                    rec.references
+                        .iter()
+                        .map(|r| r.to_absolute_path())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+                let owned_sig = sign_nix_fingerprint(&key_text, fp.as_bytes())?;
+                rt.local_store.db.add_signatures(&sp, &[owned_sig])?;
+            }
+            Ok(())
+        }
+        "prefetch-file" => {
+            let url_str = positionals.first().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "nix store prefetch-file requires a URL")
+            })?;
+            let url = Url::parse(url_str)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?;
+            let name_s = name_override
+                .or_else(|| {
+                    url.path_segments()
+                        .and_then(|mut s| s.next_back())
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| "source".to_string());
+            let sp_name: StorePathNameBuf = name_s
+                .parse()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?;
+            let fetch = if unpack {
+                Fetch::Tarball {
+                    url,
+                    exp_nar_sha256: None,
+                }
+            } else {
+                Fetch::URL {
+                    url,
+                    exp_hash: None,
+                }
+            };
+            let (sp, pi) = rt
+                .tokio_rt
+                .block_on(
+                    rt.store_io
+                        .scheduler
+                        .fetcher
+                        .ingest_and_persist(sp_name.as_name(), fetch),
+                )
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let hash_sri = NixHash::Sha256(pi.nar_sha256).to_sri_string();
+            if json_out {
+                println!(
+                    "{}",
+                    json!({
+                        "hash": hash_sri,
+                        "storePath": sp.to_absolute_path(),
+                    })
+                );
+            } else {
+                eprintln!(
+                    "Downloaded '{}' to '{}'\nHash: {}",
+                    url_str,
+                    sp.to_absolute_path(),
+                    hash_sri
+                );
+            }
+            Ok(())
+        }
+        _ => {
+            println!(
+                "Usage: nix store <ping|info|add-file|add-path|dump-path|cat|ls|gc|delete|optimise|verify|sign|prefetch-file> [ARGS...]"
+            );
+            Ok(())
+        }
+    }
+}
+
+// === `nix flake` ===
+
+fn cmd_flake(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("--help");
+    let rest = if args.is_empty() { &[] } else { &args[1..] };
+
+    let mut json_out = false;
+    let mut no_build = false;
+    let mut commit_lock_file = false;
+    let mut flake_flag: Option<String> = None;
+    let mut positionals = Vec::new();
+
+    let mut i = 0;
+    while i < rest.len() {
+        if try_parse_common_flag(rest, &mut i, &mut opts)? {
+            continue;
+        }
+        match rest[i].as_str() {
+            "--json" => json_out = true,
+            "--no-build" => no_build = true,
+            "--commit-lock-file" => commit_lock_file = true,
+            "--all-systems" => {}
+            "--flake" => {
+                i += 1;
+                flake_flag = rest.get(i).cloned();
+            }
+            other => {
+                if let Some(v) = other.strip_prefix("--flake=") {
+                    flake_flag = Some(v.to_string());
+                } else {
+                    positionals.push(other.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    if let Some(f) = flake_flag {
+        positionals.insert(0, f);
+    }
+
+    match sub {
+        "init" | "new" => {
+            let target_dir = if sub == "new" {
+                let d = PathBuf::from(positionals.first().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "nix flake new requires a directory")
+                })?);
+                std::fs::create_dir_all(&d)?;
+                d
+            } else {
+                PathBuf::from(".")
+            };
+            let flake_nix = target_dir.join("flake.nix");
+            if flake_nix.exists() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} already exists", flake_nix.display()),
+                ));
+            }
+            std::fs::write(
+                &flake_nix,
+                r#"{
+  description = "A very basic flake";
+
+  inputs = {
+    nixpkgs.url = "github:nixos/nixpkgs?ref=nixos-unstable";
+  };
+
+  outputs = { self, nixpkgs }: {
+    packages.x86_64-linux.default = derivation {
+      name = "hello-rnix";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ "-c" "echo 'Hello from RNIX!' > $out" ];
+    };
+  };
+}
+"#,
+            )?;
+            println!("wrote: {}", flake_nix.display());
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let rt = RnixRuntime::new(&opts)?;
+
+    match sub {
+        "metadata" | "info" => {
+            let flake_ref = positionals.first().map(|s| s.as_str()).unwrap_or(".");
+            let fopts = flake_opts_from_common(&opts, true, false);
+            let resolved = resolve_flake_graph(Rc::clone(&rt.store_io), flake_ref, &fopts)?;
+            let resolved_url = flake_ref_to_string(&resolved.source_info.locked_attrs)
+                .unwrap_or_else(|_| flake_ref.to_string());
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "description": resolved.description,
+                        "lastModified": resolved.source_info.last_modified,
+                        "locked": resolved.source_info.locked_attrs,
+                        "locks": resolved.lock_file,
+                        "path": resolved.source_info.out_path.to_absolute_path(),
+                        "resolvedUrl": resolved_url,
+                        "url": flake_ref,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!("Resolved URL:  {resolved_url}");
+                if let Some(ref desc) = resolved.description {
+                    println!("Description:   {desc}");
+                }
+                println!("Path:          {}", resolved.source_info.out_path.to_absolute_path());
+                if let Some(ref rev) = resolved.source_info.rev {
+                    println!("Revision:      {rev}");
+                }
+                println!("Last modified: {}", resolved.source_info.last_modified_date);
+                if let Some(root_node) = resolved.lock_file.nodes.get(&resolved.lock_file.root)
+                    && !root_node.inputs.is_empty()
+                {
+                    println!("Inputs:");
+                    for (in_name, _) in &root_node.inputs {
+                        if let Ok(target) = resolved
+                            .lock_file
+                            .resolve_input(&resolved.lock_file.root, in_name)
+                            && let Some(node) = resolved.lock_file.nodes.get(&target)
+                            && let Some(ref locked) = node.locked
+                        {
+                            let locked_s = flake_ref_to_string(locked)
+                                .unwrap_or_else(|_| target.clone());
+                            println!("├───{in_name}: {locked_s}");
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        "lock" => {
+            let flake_ref = positionals.first().map(|s| s.as_str()).unwrap_or(".");
+            let fopts = flake_opts_from_common(&opts, true, false);
+            let resolved = resolve_flake_graph(Rc::clone(&rt.store_io), flake_ref, &fopts)?;
+            if let Some(ref dir) = resolved.local_dir {
+                let lock_path = dir.join("flake.lock");
+                resolved.lock_file.write_to_file(&lock_path)?;
+                eprintln!("wrote lock file '{}'", lock_path.display());
+                if commit_lock_file {
+                    let _ = Command::new("git")
+                        .args(["add", "flake.lock"])
+                        .current_dir(dir)
+                        .status();
+                    let _ = Command::new("git")
+                        .args(["commit", "-m", "flake.lock: Update", "flake.lock"])
+                        .current_dir(dir)
+                        .status();
+                }
+            }
+            Ok(())
+        }
+        "update" => {
+            // `nix flake update [input1 input2 ...]`
+            let (flake_ref, inputs_to_update) = if let Some(first) = positionals.first()
+                && (first == "." || first.starts_with("./") || first.starts_with('/') || first.contains(':'))
+            {
+                (first.as_str(), positionals[1..].to_vec())
+            } else {
+                (".", positionals.clone())
+            };
+            let recreate = inputs_to_update.is_empty() && opts.update_inputs.is_empty();
+            opts.update_inputs.extend(inputs_to_update);
+            let fopts = flake_opts_from_common(&opts, true, recreate);
+            let resolved = resolve_flake_graph(Rc::clone(&rt.store_io), flake_ref, &fopts)?;
+            if let Some(ref dir) = resolved.local_dir {
+                let lock_path = dir.join("flake.lock");
+                resolved.lock_file.write_to_file(&lock_path)?;
+                eprintln!("updated lock file '{}'", lock_path.display());
+                if commit_lock_file {
+                    let _ = Command::new("git")
+                        .args(["add", "flake.lock"])
+                        .current_dir(dir)
+                        .status();
+                    let _ = Command::new("git")
+                        .args(["commit", "-m", "flake.lock: Update", "flake.lock"])
+                        .current_dir(dir)
+                        .status();
+                }
+            }
+            Ok(())
+        }
+        "show" => {
+            let flake_ref = positionals.first().map(|s| s.as_str()).unwrap_or(".");
+            let show_expr = r#"
+let
+  outs = flake.outputs;
+  inspectDrv = v:
+    let t = builtins.tryEval (builtins.isAttrs v && (v.type or null) == "derivation");
+    in if t.success && t.value then {
+      type = "derivation";
+      name = (builtins.tryEval (v.name or "unknown")).value;
+    } else {
+      type = builtins.typeOf v;
+    };
+  inspectPerSystem = attrSet:
+    builtins.mapAttrs (_sys: pkgs:
+      if builtins.isAttrs pkgs then
+        builtins.mapAttrs (_name: v: inspectDrv v) pkgs
+      else { type = builtins.typeOf pkgs; }
+    ) attrSet;
+  inspectKey = k: v:
+    if builtins.elem k [ "packages" "devShells" "checks" "apps" ] && builtins.isAttrs v then
+      inspectPerSystem v
+    else if k == "nixosConfigurations" && builtins.isAttrs v then
+      builtins.mapAttrs (_host: _: { type = "nixos-configuration"; }) v
+    else if builtins.elem k [ "nixosModules" "overlays" "templates" ] && builtins.isAttrs v then
+      builtins.mapAttrs (_n: _: { type = k; }) v
+    else { type = builtins.typeOf v; };
+in builtins.mapAttrs inspectKey outs
+"#;
+            let (resolved, res) = resolve_and_eval_flake_expr(
+                &rt,
+                flake_ref,
+                show_expr,
+                &opts,
+                true,
+                true,
+                EvalOutputMode::Json,
+            )?;
+            if !res.errors.is_empty() {
+                return Err(format_eval_errors(&res));
+            }
+            let json_str = value_as_string(res.value.as_ref().unwrap())?;
+            if json_out {
+                println!("{json_str}");
+            } else {
+                let parsed: JsonValue = serde_json::from_str(&json_str)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                let resolved_url = flake_ref_to_string(&resolved.source_info.locked_attrs)
+                    .unwrap_or_else(|_| flake_ref.to_string());
+                println!("{resolved_url}");
+                print_flake_show_tree(&parsed, "");
+            }
+            Ok(())
+        }
+        "check" => {
+            let flake_ref = positionals.first().map(|s| s.as_str()).unwrap_or(".");
+            let sys = rt.config.system.clone();
+            let check_expr = format!(
+                r#"
+let
+  outs = flake.outputs;
+  sys = {sys_q};
+  collectDrvs = set:
+    if builtins.isAttrs set then
+      builtins.concatLists (map (k:
+        let v = set.${{k}}; in
+        if builtins.isAttrs v && (v.type or null) == "derivation" && (v ? drvPath) then
+          [ (builtins.unsafeDiscardStringContext v.drvPath) ]
+        else []
+      ) (builtins.attrNames set))
+    else [];
+  checksDrvs = collectDrvs (outs.checks.${{sys}} or {{}});
+  pkgsDrvs = collectDrvs (outs.packages.${{sys}} or {{}});
+in {{ checks = checksDrvs; packages = pkgsDrvs; }}
+"#,
+                sys_q = serde_json::to_string(&sys).unwrap()
+            );
+            let (_resolved, res) = resolve_and_eval_flake_expr(
+                &rt,
+                flake_ref,
+                &check_expr,
+                &opts,
+                true,
+                true,
+                EvalOutputMode::Json,
+            )?;
+            if !res.errors.is_empty() {
+                return Err(format_eval_errors(&res));
+            }
+            let parsed: JsonValue =
+                serde_json::from_str(&value_as_string(res.value.as_ref().unwrap())?)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+            if !no_build {
+                if let Some(arr) = parsed.get("checks").and_then(|v| v.as_array()) {
+                    for d in arr {
+                        if let Some(s) = d.as_str() {
+                            let sp = StorePath::from_absolute_path(s.as_bytes())
+                                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                            eprintln!("checking derivation '{}'", sp.to_absolute_path());
+                            rt.realize_drv(&sp, None, false)?;
+                        }
+                    }
+                }
+            }
+            eprintln!("flake check succeeded");
+            Ok(())
+        }
+        _ => {
+            println!("Usage: nix flake <metadata|show|lock|update|check|init|new> [FLAGS] [ARGS...]");
+            Ok(())
+        }
+    }
+}
+
+fn print_flake_show_tree(v: &JsonValue, prefix: &str) {
+    if let Some(obj) = v.as_object() {
+        let len = obj.len();
+        for (idx, (k, val)) in obj.iter().enumerate() {
+            let last = idx + 1 == len;
+            let branch = if last { "└───" } else { "├───" };
+            let next_prefix = format!("{prefix}{}", if last { "    " } else { "│   " });
+            if let Some(inner) = val.as_object() {
+                if let Some(t) = inner.get("type").and_then(|x| x.as_str()) {
+                    if t == "derivation" {
+                        let name = inner.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                        println!("{prefix}{branch}{k}: package '{name}'");
+                    } else {
+                        println!("{prefix}{branch}{k}: {t}");
+                    }
+                } else {
+                    println!("{prefix}{branch}{k}");
+                    print_flake_show_tree(val, &next_prefix);
+                }
+            } else {
+                println!("{prefix}{branch}{k}: {val}");
+            }
+        }
+    }
+}
+
+// === `nix copy` ===
+
+fn cmd_copy(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
+    let mut from_uri: Option<String> = None;
+    let mut to_uri: Option<String> = None;
+    let mut positionals = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        if try_parse_common_flag(args, &mut i, &mut opts)? {
+            continue;
+        }
+        match args[i].as_str() {
+            "--from" => {
+                i += 1;
+                from_uri = args.get(i).cloned();
+            }
+            "--to" => {
+                i += 1;
+                to_uri = args.get(i).cloned();
+            }
+            "--no-check-sigs" => {
+                opts.options.push(("require-sigs".into(), "false".into()));
+            }
+            other => positionals.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    if let Some(ref from) = from_uri {
+        // Pull from binary cache / store into current store
+        opts.options.push(("extra-substituters".into(), from.clone()));
+        let rt = RnixRuntime::new(&opts)?;
+        for p in &positionals {
+            let sp = rt.parse_store_path_arg(p)?;
+            let got = rt
+                .tokio_rt
+                .block_on(rt.store_io.scheduler.realize_store_path(&sp.as_ref()))?;
+            if got.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("could not copy '{sp}' from '{from}'"),
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    let to = to_uri.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "nix copy requires --to <store> or --from <store>")
+    })?;
+
+    let rt = RnixRuntime::new(&opts)?;
+    if let Some(dir) = to.strip_prefix("file://") {
+        export_closure_to_binary_cache(&rt, Path::new(dir), &positionals)?;
+        Ok(())
+    } else if to.starts_with("local?") || to.starts_with('/') {
+        let mut dest_cfg = rt.config.clone();
+        crate::runtime::apply_store_uri_to_config(&to, &mut dest_cfg);
+        let dest_store = rnix_local_store::LocalNixStore::open(
+            dest_cfg.store_dir,
+            dest_cfg.state_dir,
+            rt.local_store.blob_engine.clone(),
+            rt.local_store.directory_service.clone(),
+            rt.local_store.nar_calculation_service.clone(),
+        )?;
+        let roots: Vec<StorePath> = positionals
+            .iter()
+            .map(|p| rt.parse_store_path_arg(p))
+            .collect::<io::Result<_>>()?;
+        let closure = rt.local_store.db.query_requisites(&roots)?;
+        // Order closure topologically (references before referrers) for SQLite Refs FK integrity
+        let mut ordered = Vec::with_capacity(closure.len());
+        let mut visited = BTreeSet::new();
+        fn visit_closure(
+            sp: &StorePath,
+            db: &rnix_local_store::db::NixDb,
+            closure: &BTreeSet<StorePath>,
+            visited: &mut BTreeSet<StorePath>,
+            ordered: &mut Vec<StorePath>,
+        ) -> io::Result<()> {
+            if !visited.insert(sp.clone()) {
+                return Ok(());
+            }
+            if let Some(rec) = db.query_path_info(sp)? {
+                for r in &rec.references {
+                    if r != sp && closure.contains(r) {
+                        visit_closure(r, db, closure, visited, ordered)?;
+                    }
+                }
+            }
+            ordered.push(sp.clone());
+            Ok(())
+        }
+        for sp in &closure {
+            visit_closure(sp, &rt.local_store.db, &closure, &mut visited, &mut ordered)?;
+        }
+
+        use snix_store::pathinfoservice::PathInfoService;
+        rt.tokio_rt.block_on(async {
+            for sp in ordered {
+                if dest_store.has(*sp.digest()).await.unwrap_or(false) {
+                    continue;
+                }
+                if let Some(pi) = rt
+                    .local_store
+                    .get(*sp.digest())
+                    .await
+                    .map_err(io::Error::other)?
+                {
+                    dest_store.put(pi).await.map_err(io::Error::other)?;
+                }
+            }
+            Ok::<_, io::Error>(())
+        })
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("nix copy --to '{to}' currently supports file:// binary caches and local?root=<dir> stores"),
+        ))
+    }
+}
+
+// === `nix develop` / `nix shell` / `nix run` ===
+
+fn cmd_develop(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
+    let mut cmd_exec: Option<Vec<String>> = None;
+    let mut positionals = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        if try_parse_common_flag(args, &mut i, &mut opts)? {
+            continue;
+        }
+        match args[i].as_str() {
+            "-c" | "--command" => {
+                cmd_exec = Some(args[i + 1..].to_vec());
+                break;
+            }
+            other => positionals.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let rt = RnixRuntime::new(&opts)?;
+    let inst_str = positionals.first().map(|s| s.as_str()).unwrap_or(".");
+    let inst = FlakeInstallable::parse(inst_str);
+    let sel = build_flake_candidate_selector(&inst, InstallableKind::DevShell, &rt.config.system);
+    let (_resolved, res) = resolve_and_eval_flake_expr(
+        &rt,
+        &inst.flake_ref,
+        &sel,
+        &opts,
+        true,
+        true,
+        EvalOutputMode::ExtractDrvPaths,
+    )?;
+    if !res.errors.is_empty() {
+        return Err(format_eval_errors(&res));
+    }
+    let paths: Vec<String> = serde_json::from_str(&value_as_string(res.value.as_ref().unwrap())?)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let drv_sp = StorePath::from_absolute_path(
+        paths
+            .first()
+            .ok_or_else(|| io::Error::other("devShell produced no derivation"))?
+            .as_bytes(),
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    let drv = rt
+        .tokio_rt
+        .block_on(rt.store_io.scheduler.load_derivation(&drv_sp))?;
+
+    // Build all input derivations of the devShell
+    let mut bin_paths = Vec::new();
+    for in_drv in drv.input_derivations().keys() {
+        let outs = rt.realize_drv(in_drv, None, false)?;
+        for (_, sp) in outs {
+            let b = rt.local_store.real_path(&sp).join("bin");
+            if b.exists() {
+                bin_paths.push(b.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    let mut path_env = bin_paths.join(":");
+    if let Ok(cur) = std::env::var("PATH")
+        && !cur.is_empty()
+    {
+        if !path_env.is_empty() {
+            path_env.push(':');
+        }
+        path_env.push_str(&cur);
+    }
+
+    let mut command = if let Some(ref c) = cmd_exec {
+        if c.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "-c requires a command"));
+        }
+        let mut cmd = Command::new(&c[0]);
+        cmd.args(&c[1..]);
+        cmd
+    } else {
+        Command::new(std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()))
+    };
+    for (k, v) in drv.environment() {
+        if matches!(k.as_str(), "out" | "builder" | "args" | "PATH") {
+            continue;
+        }
+        command.env(k, String::from_utf8_lossy(v).as_ref());
+    }
+    command.env("PATH", &path_env);
+    command.env("IN_NIX_SHELL", "impure");
+
+    let status = command.status()?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+fn cmd_shell(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
+    let mut cmd_exec: Option<Vec<String>> = None;
+    let mut positionals = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        if try_parse_common_flag(args, &mut i, &mut opts)? {
+            continue;
+        }
+        match args[i].as_str() {
+            "-c" | "--command" => {
+                cmd_exec = Some(args[i + 1..].to_vec());
+                break;
+            }
+            other => positionals.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let rt = RnixRuntime::new(&opts)?;
+    let mut bin_paths = Vec::new();
+
+    for inst_str in &positionals {
+        let inst = FlakeInstallable::parse(inst_str);
+        let sel = build_flake_candidate_selector(&inst, InstallableKind::Build, &rt.config.system);
+        let (_resolved, res) = resolve_and_eval_flake_expr(
+            &rt,
+            &inst.flake_ref,
+            &sel,
+            &opts,
+            true,
+            true,
+            EvalOutputMode::ExtractDrvPaths,
+        )?;
+        if !res.errors.is_empty() {
+            return Err(format_eval_errors(&res));
+        }
+        let paths: Vec<String> = serde_json::from_str(&value_as_string(res.value.as_ref().unwrap())?)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        for p in paths {
+            let drv_sp = StorePath::from_absolute_path(p.as_bytes())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            for (_, out_sp) in rt.realize_drv(&drv_sp, None, false)? {
+                let b = rt.local_store.real_path(&out_sp).join("bin");
+                if b.exists() {
+                    bin_paths.push(b.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+
+    let mut path_env = bin_paths.join(":");
+    if let Ok(cur) = std::env::var("PATH")
+        && !cur.is_empty()
+    {
+        if !path_env.is_empty() {
+            path_env.push(':');
+        }
+        path_env.push_str(&cur);
+    }
+
+    let mut command = if let Some(ref c) = cmd_exec {
+        if c.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "-c requires a command"));
+        }
+        let mut cmd = Command::new(&c[0]);
+        cmd.args(&c[1..]);
+        cmd
+    } else {
+        Command::new(std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()))
+    };
+    command.env("PATH", &path_env);
+
+    let status = command.status()?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+fn cmd_run(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
+    let mut positionals = Vec::new();
+    let mut forwarded = Vec::new();
+    let mut after_sep = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        if after_sep {
+            forwarded.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        if args[i] == "--" {
+            after_sep = true;
+            i += 1;
+            continue;
+        }
+        if try_parse_common_flag(args, &mut i, &mut opts)? {
+            continue;
+        }
+        positionals.push(args[i].clone());
+        i += 1;
+    }
+
+    let inst_str = positionals.first().map(|s| s.as_str()).unwrap_or(".");
+    let rt = RnixRuntime::new(&opts)?;
+    let inst = FlakeInstallable::parse(inst_str);
+    let sel = build_flake_candidate_selector(&inst, InstallableKind::App, &rt.config.system);
+
+    let inspect = format!(
+        r#"let v = ({sel}); in
+if builtins.isAttrs v && (v.type or null) == "app" && (v ? program) then
+  {{ kind = "app"; program = builtins.unsafeDiscardStringContext (toString v.program); }}
+else if builtins.isAttrs v && (v.type or null) == "derivation" && (v ? drvPath) then
+  {{ kind = "drv"; drvPath = builtins.unsafeDiscardStringContext v.drvPath; mainProgram = v.meta.mainProgram or v.pname or null; }}
+else
+  throw "installable is neither an app nor a derivation""#
+    );
+
+    let (_resolved, res) = resolve_and_eval_flake_expr(
+        &rt,
+        &inst.flake_ref,
+        &inspect,
+        &opts,
+        true,
+        true,
+        EvalOutputMode::Json,
+    )?;
+    if !res.errors.is_empty() {
+        return Err(format_eval_errors(&res));
+    }
+    let info: JsonValue = serde_json::from_str(&value_as_string(res.value.as_ref().unwrap())?)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    let program_path: PathBuf = if info.get("kind").and_then(|v| v.as_str()) == Some("app") {
+        let prog_str = info
+            .get("program")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| io::Error::other("app missing program"))?;
+        // Realize store path of program if it is inside the store
+        if let Ok((sp, sub)) = StorePath::from_absolute_path_full(prog_str) {
+            rt.tokio_rt
+                .block_on(rt.store_io.scheduler.realize_store_path(&sp.as_ref()))?;
+            let real = rt.local_store.real_path(&sp);
+            if sub.as_os_str().is_empty() {
+                real
+            } else {
+                real.join(sub)
+            }
+        } else {
+            PathBuf::from(prog_str)
+        }
+    } else {
+        let drv_str = info
+            .get("drvPath")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| io::Error::other("missing drvPath"))?;
+        let drv_sp = StorePath::from_absolute_path(drv_str.as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let outs = rt.realize_drv(&drv_sp, None, false)?;
+        let (_, out_sp) = outs
+            .into_iter()
+            .next()
+            .ok_or_else(|| io::Error::other("derivation produced no outputs"))?;
+        let out_real = rt.local_store.real_path(&out_sp);
+        if out_real.is_file() {
+            out_real
+        } else {
+            let bin_dir = out_real.join("bin");
+            if let Some(mp) = info.get("mainProgram").and_then(|v| v.as_str())
+                && bin_dir.join(mp).exists()
+            {
+                bin_dir.join(mp)
+            } else {
+                let mut bins = Vec::new();
+                if let Ok(rd) = std::fs::read_dir(&bin_dir) {
+                    for e in rd.flatten() {
+                        bins.push(e.path());
+                    }
+                }
+                bins.sort();
+                bins.into_iter().next().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("no executable found in '{}'", bin_dir.display()),
+                    )
+                })?
+            }
+        }
+    };
+
+    let status = Command::new(&program_path).args(&forwarded).status()?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+// === `nix profile` ===
+
+fn cmd_profile(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("--help");
+    let rest = if args.is_empty() { &[] } else { &args[1..] };
+
+    let mut profile_override: Option<PathBuf> = None;
+    let mut json_out = false;
+    let mut positionals = Vec::new();
+
+    let mut i = 0;
+    while i < rest.len() {
+        if try_parse_common_flag(rest, &mut i, &mut opts)? {
+            continue;
+        }
+        match rest[i].as_str() {
+            "--profile" => {
+                i += 1;
+                profile_override = rest.get(i).map(PathBuf::from);
+            }
+            "--json" => json_out = true,
+            other => positionals.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let rt = RnixRuntime::new(&opts)?;
+    let profile = profile_override.unwrap_or_else(|| {
+        rt.local_store.state_dir().join("profiles/profile")
+    });
+
+    match sub {
+        "list" => {
+            let gens = profiles::list_generations(&profile)?;
+            if json_out {
+                let cur = gens.iter().find(|g| g.current);
+                println!(
+                    "{}",
+                    json!({
+                        "version": 3,
+                        "current": cur.map(|g| g.target.to_string_lossy().into_owned()),
+                    })
+                );
+            } else if let Some(cur) = gens.iter().find(|g| g.current) {
+                println!("Generation {}: {}", cur.number, cur.target.display());
+            } else {
+                println!("(profile is empty)");
+            }
+            Ok(())
+        }
+        "history" => {
+            for g in profiles::list_generations(&profile)? {
+                let mark = if g.current { " (current)" } else { "" };
+                println!("Version {}{}: {}", g.number, mark, g.target.display());
+            }
+            Ok(())
+        }
+        "rollback" => {
+            let g = profiles::rollback(&profile)?;
+            eprintln!("rolled back to generation {} -> {}", g.number, g.target.display());
+            Ok(())
+        }
+        "wipe-history" => {
+            let deleted = profiles::delete_generations(&profile, &["old".to_string()])?;
+            eprintln!("removed {} old generations", deleted.len());
+            Ok(())
+        }
+        "install" => {
+            for inst_str in &positionals {
+                let inst = FlakeInstallable::parse(inst_str);
+                let sel =
+                    build_flake_candidate_selector(&inst, InstallableKind::Build, &rt.config.system);
+                let (_resolved, res) = resolve_and_eval_flake_expr(
+                    &rt,
+                    &inst.flake_ref,
+                    &sel,
+                    &opts,
+                    true,
+                    true,
+                    EvalOutputMode::ExtractDrvPaths,
+                )?;
+                if !res.errors.is_empty() {
+                    return Err(format_eval_errors(&res));
+                }
+                let paths: Vec<String> =
+                    serde_json::from_str(&value_as_string(res.value.as_ref().unwrap())?)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                for p in paths {
+                    let drv_sp = StorePath::from_absolute_path(p.as_bytes())
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    let outs = rt.realize_drv(&drv_sp, None, false)?;
+                    if let Some((_, out_sp)) = outs.first() {
+                        let g = profiles::create_generation(
+                            &profile,
+                            &rt.local_store.real_path(out_sp),
+                        )?;
+                        eprintln!(
+                            "installed {} -> generation {}",
+                            out_sp.to_absolute_path(),
+                            g.number
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        "remove" => {
+            let deleted = profiles::delete_generations(&profile, &positionals)?;
+            eprintln!("removed generations: {:?}", deleted);
+            Ok(())
+        }
+        _ => {
+            println!("Usage: nix profile <list|install|remove|history|rollback|wipe-history>");
+            Ok(())
+        }
+    }
+}
+
+// === `nix repl` ===
+
+fn cmd_repl(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
+    let mut i = 0;
+    let mut preload = Vec::new();
+    while i < args.len() {
+        if try_parse_common_flag(args, &mut i, &mut opts)? {
+            continue;
+        }
+        preload.push(args[i].clone());
+        i += 1;
+    }
+
+    let rt = RnixRuntime::new(&opts)?;
+    let mut bindings: BTreeMap<String, String> = BTreeMap::new();
+    let mut scopes: Vec<String> = Vec::new();
+
+    for p in &preload {
+        let abs = std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+        scopes.push(format!("import {}", abs.display()));
+    }
+
+    println!("Welcome to {RNIX_VERSION}. Type :? for help.");
+
+    let mut rl = rustyline::DefaultEditor::new().map_err(io::Error::other)?;
+    loop {
+        let line = match rl.readline("nix-repl> ") {
+            Ok(l) => l,
+            Err(rustyline::error::ReadlineError::Eof | rustyline::error::ReadlineError::Interrupted) => {
+                break;
+            }
+            Err(e) => return Err(io::Error::other(e)),
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let _ = rl.add_history_entry(trimmed);
+
+        if trimmed == ":q" || trimmed == ":quit" {
+            break;
+        }
+        if trimmed == ":?" || trimmed == ":help" {
+            println!("Commands:\n  :l <path>    Load Nix file into scope\n  :lf <flake>  Load flake into scope\n  :p <expr>    Evaluate and print strictly\n  :b <expr>    Build derivation\n  :t <expr>    Show type of expression\n  :q           Exit REPL");
+            continue;
+        }
+        if let Some(path_s) = trimmed.strip_prefix(":l ") {
+            let abs = std::fs::canonicalize(path_s.trim())
+                .unwrap_or_else(|_| PathBuf::from(path_s.trim()));
+            scopes.push(format!("import {}", abs.display()));
+            println!("Loaded {}", abs.display());
+            continue;
+        }
+        if let Some(flake_s) = trimmed.strip_prefix(":lf ") {
+            let fopts = flake_opts_from_common(&opts, true, false);
+            match resolve_flake_graph(Rc::clone(&rt.store_io), flake_s.trim(), &fopts) {
+                Ok(resolved) => {
+                    scopes.push(format!("({})", resolved.eval_expr));
+                    println!("Loaded flake {}", flake_s.trim());
+                }
+                Err(e) => eprintln!("error: {e}"),
+            }
+            continue;
+        }
+
+        // Assignment `ident = expr`
+        if let Some((lhs, rhs)) = trimmed.split_once('=')
+            && !rhs.starts_with('=')
+            && !lhs.contains(' ')
+            && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            && !lhs.is_empty()
+        {
+            bindings.insert(lhs.trim().to_string(), rhs.trim().to_string());
+            continue;
+        }
+
+        let (strict, build_mode, expr_body) = if let Some(rest) = trimmed.strip_prefix(":p ") {
+            (true, false, rest.to_string())
+        } else if let Some(rest) = trimmed.strip_prefix(":b ") {
+            (true, true, rest.to_string())
+        } else if let Some(rest) = trimmed.strip_prefix(":t ") {
+            (true, false, format!("builtins.typeOf ({rest})"))
+        } else {
+            (false, false, trimmed.to_string())
+        };
+
+        let mut full_expr = String::new();
+        for s in &scopes {
+            full_expr.push_str(&format!("with ({s});\n"));
+        }
+        if !bindings.is_empty() {
+            full_expr.push_str("let\n");
+            for (k, v) in &bindings {
+                full_expr.push_str(&format!("  {k} = ({v});\n"));
+            }
+            full_expr.push_str("in\n");
+        }
+        full_expr.push_str(&expr_body);
+
+        let mode = if build_mode {
+            EvalOutputMode::ExtractDrvPaths
+        } else {
+            EvalOutputMode::NixValue
+        };
+        match rt.evaluate_expression(&full_expr, None, None, &opts, strict, mode) {
+            Ok(res) if res.errors.is_empty() => {
+                if let Some(val) = res.value {
+                    if build_mode {
+                        if let Ok(js) = value_as_string(&val)
+                            && let Ok(paths) = serde_json::from_str::<Vec<String>>(&js)
+                        {
+                            for p in paths {
+                                if let Ok(sp) = StorePath::from_absolute_path(p.as_bytes()) {
+                                    match rt.realize_drv(&sp, None, false) {
+                                        Ok(outs) => {
+                                            for (n, o) in outs {
+                                                println!("  {n} -> {}", o.to_absolute_path());
+                                            }
+                                        }
+                                        Err(e) => eprintln!("build error: {e}"),
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        println!("{val}");
+                    }
+                }
+            }
+            Ok(res) => eprintln!("{}", format_eval_errors(&res)),
+            Err(e) => eprintln!("error: {e}"),
+        }
+    }
+    Ok(())
+}
+
+// === `nix daemon` / `nix-daemon` ===
+
+struct StdioStream {
+    stdin: tokio::io::Stdin,
+    stdout: tokio::io::Stdout,
+}
+
+impl AsyncRead for StdioStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.stdin).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for StdioStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stdout).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.stdout).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.stdout).poll_shutdown(cx)
+    }
+}
+
+/// Start the RNIX Nix daemon (Unix socket or `--stdio`), speaking full protocol 1.37!
+pub fn run_nix_daemon(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
+    let mut stdio_mode = false;
+    let mut socket_override: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        if try_parse_common_flag(args, &mut i, &mut opts)? {
+            continue;
+        }
+        match args[i].as_str() {
+            "--stdio" => stdio_mode = true,
+            "--listen" | "--socket" => {
+                i += 1;
+                socket_override = args.get(i).map(PathBuf::from);
+            }
+            "--daemon" => {}
+            "-h" | "--help" => {
+                println!(
+                    "Usage: nix-daemon [--stdio | --listen <unix-socket>] [--store <store>]"
+                );
+                return Ok(());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let rt = RnixRuntime::new(&opts)?;
+    let substituters: Vec<Url> = rt
+        .config
+        .substituters
+        .iter()
+        .filter_map(|s| Url::parse(s).ok())
+        .collect();
+    let sched_cfg = SchedulerConfig {
+        substituters,
+        trusted_public_keys: rt.config.trusted_public_keys.clone(),
+        require_sigs: rt.config.require_sigs,
+        build_cores: (rt.config.cores > 0).then_some(rt.config.cores),
+        print_build_logs: opts.print_build_logs,
+    };
+    let daemon_io = Arc::new(nix_daemon::SnixDaemon::with_local_store(
+        rt.local_store.clone(),
+        rt.build_service.clone(),
+        vec![],
+        sched_cfg,
+    ));
+
+    if stdio_mode {
+        rt.tokio_rt.block_on(async move {
+            let stream = StdioStream {
+                stdin: tokio::io::stdin(),
+                stdout: tokio::io::stdout(),
+            };
+            let mut handler =
+                nix_compat::nix_daemon::handler::NixDaemon::initialize(daemon_io, stream).await?;
+            match handler.handle_client().await {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
+                Err(e) => Err(e),
+            }
+        })
+    } else {
+        rt.tokio_rt.block_on(async move {
+            let listener = if socket_override.is_none()
+                && let Some(std_listener) = try_systemd_listen_socket()?
+            {
+                eprintln!("rnix-daemon inherited systemd socket-activated listener (fd 3)");
+                tokio::net::UnixListener::from_std(std_listener)?
+            } else {
+                let sock_path = socket_override
+                    .unwrap_or_else(|| rt.local_store.state_dir().join("daemon-socket/socket"));
+                if let Some(parent) = sock_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if sock_path.exists() {
+                    let _ = std::fs::remove_file(&sock_path);
+                }
+                let l = tokio::net::UnixListener::bind(&sock_path)?;
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o666));
+                eprintln!("rnix-daemon listening on {}", sock_path.display());
+                l
+            };
+            loop {
+                let (stream, _) = listener.accept().await?;
+                let io_clone = daemon_io.clone();
+                tokio::spawn(async move {
+                    match nix_compat::nix_daemon::handler::NixDaemon::initialize(io_clone, stream)
+                        .await
+                    {
+                        Ok(mut handler) => {
+                            let _ = handler.handle_client().await;
+                        }
+                        Err(e) => {
+                            tracing::debug!(err = %e, "client handshake ended");
+                        }
+                    }
+                });
+            }
+        })
+    }
+}
+
+/// Check for systemd socket activation (`LISTEN_PID` + `LISTEN_FDS` >= 1, fd 3).
+fn try_systemd_listen_socket() -> io::Result<Option<std::os::unix::net::UnixListener>> {
+    let listen_pid = std::env::var("LISTEN_PID")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok());
+    let listen_fds = std::env::var("LISTEN_FDS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok());
+    if listen_pid == Some(std::process::id()) && listen_fds.unwrap_or(0) >= 1 {
+        use std::os::fd::FromRawFd;
+        // Safety: systemd passes SD_LISTEN_FDS_START (fd 3) as an open listening Unix socket
+        // when LISTEN_PID matches our PID and LISTEN_FDS >= 1.
+        let std_listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(3) };
+        std_listener.set_nonblocking(true)?;
+        return Ok(Some(std_listener));
+    }
+    Ok(None)
+}
+
+// === `nix show-config` ===
+
+fn cmd_show_config(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
+    let mut i = 0;
+    while i < args.len() {
+        if try_parse_common_flag(args, &mut i, &mut opts)? {
+            continue;
+        }
+        i += 1;
+    }
+    let cfg = opts.build_config()?;
+    println!("auto-optimise-store = {}", cfg.auto_optimise_store);
+    println!("cores = {}", cfg.cores);
+    println!("experimental-features = {}", cfg.experimental_features.join(" "));
+    println!("keep-derivations = {}", cfg.keep_derivations);
+    println!("keep-failed = {}", cfg.keep_failed);
+    println!("keep-outputs = {}", cfg.keep_outputs);
+    println!("max-jobs = {}", cfg.max_jobs);
+    println!("require-sigs = {}", cfg.require_sigs);
+    println!("sandbox = {:?}", cfg.sandbox);
+    println!("store = {}", cfg.store_uri);
+    println!("substituters = {}", cfg.substituters.join(" "));
+    println!("system = {}", cfg.system);
+    println!("system-features = {}", cfg.system_features.join(" "));
+    println!(
+        "trusted-public-keys = {}",
+        cfg.trusted_public_keys
+            .iter()
+            .map(|k| k.to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    println!("trusted-users = {}", cfg.trusted_users.join(" "));
+    Ok(())
+}
+
+fn parse_size_bytes(s: &str) -> io::Result<u64> {
+    let s = s.trim();
+    if let Some(n) = s.strip_suffix('G').or_else(|| s.strip_suffix("GiB")) {
+        return n
+            .parse::<u64>()
+            .map(|v| v * 1024 * 1024 * 1024)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid size '{s}'")));
+    }
+    if let Some(n) = s.strip_suffix('M').or_else(|| s.strip_suffix("MiB")) {
+        return n
+            .parse::<u64>()
+            .map(|v| v * 1024 * 1024)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid size '{s}'")));
+    }
+    if let Some(n) = s.strip_suffix('K').or_else(|| s.strip_suffix("KiB")) {
+        return n
+            .parse::<u64>()
+            .map(|v| v * 1024)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid size '{s}'")));
+    }
+    s.parse::<u64>()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid size '{s}'")))
+}

@@ -20,7 +20,7 @@ let
       pkgs.gnutar
       pkgs.gzip
       pkgs.jq
-      pkgs.nix
+      config.nix.package
       pkgs.python3
       pkgs.gh
       pkgs.openssh

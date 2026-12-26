@@ -30,7 +30,7 @@ fastCrane.mkFastPackage {
 
   postInstall = ''
     wrapProgram "$out/bin/package-update" \
-      --suffix PATH : ${lib.makeBinPath [ pkgs.git pkgs.gnutar pkgs.gzip pkgs.nix ]}
+      --suffix PATH : ${lib.makeBinPath [ pkgs.git pkgs.gnutar pkgs.gzip pkgs.localPackages.rnix ]}
   '';
 
   doInstallCheck = true;

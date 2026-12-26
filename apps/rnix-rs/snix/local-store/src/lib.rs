@@ -1,0 +1,382 @@
+//! C++ Nix-compatible local store (`rnix-local-store`) implementing Snix's `PathInfoService`,
+//! backed by real `/nix/store` (or diverted `--store <root>`) materialization and
+//! `/nix/var/nix/db/db.sqlite` (schema version 10).
+
+pub mod config;
+pub mod db;
+pub mod gc;
+pub mod materializer;
+pub mod profiles;
+
+use std::collections::BTreeSet;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use futures::stream::{self, BoxStream, StreamExt};
+use nix_compat::store_path::StorePath;
+use parking_lot::RwLock;
+use snix_castore::{Node, blob_engine::BlobEngine, directoryservice::DirectoryService};
+use snix_store::nar::NarCalculationService;
+use snix_store::path_info::PathInfo;
+use snix_store::pathinfoservice::{Error as PathInfoError, PathInfoService};
+use tonic::async_trait;
+
+use crate::db::{DbPathRecord, NixDb};
+use crate::materializer::materialize_node_to_disk;
+
+/// Local Nix store managing a real store directory (`<root>/nix/store`),
+/// C++ Nix SQLite database (`<root>/nix/var/nix/db/db.sqlite`),
+/// GC roots, and seamless castore integration.
+pub struct LocalNixStore {
+    store_dir: PathBuf,
+    state_dir: PathBuf,
+    pub db: Arc<NixDb>,
+    pub blob_engine: Arc<dyn BlobEngine>,
+    pub directory_service: Arc<dyn DirectoryService>,
+    pub nar_calculation_service: Arc<dyn NarCalculationService>,
+    /// In-memory cache of castore root nodes keyed by store path digest.
+    node_cache: RwLock<std::collections::HashMap<[u8; 20], Node>>,
+    /// Per-session temporary GC roots.
+    pub(crate) temp_roots: RwLock<BTreeSet<StorePath>>,
+}
+
+impl LocalNixStore {
+    /// Open or create a local Nix store with explicit `store_dir` and `state_dir`.
+    /// For standard NixOS, `store_dir = "/nix/store"` and `state_dir = "/nix/var/nix"`.
+    /// For diverted/unprivileged testing, pass `<tmp>/nix/store` and `<tmp>/nix/var/nix`.
+    pub fn open(
+        store_dir: PathBuf,
+        state_dir: PathBuf,
+        blob_engine: Arc<dyn BlobEngine>,
+        directory_service: Arc<dyn DirectoryService>,
+        nar_calculation_service: Arc<dyn NarCalculationService>,
+    ) -> io::Result<Self> {
+        for dir in [
+            store_dir.clone(),
+            state_dir.clone(),
+            state_dir.join("gcroots/auto"),
+            state_dir.join("profiles"),
+        ] {
+            if let Err(e) = std::fs::create_dir_all(&dir)
+                && !matches!(
+                    e.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                )
+            {
+                return Err(e);
+            }
+        }
+        let db = Arc::new(NixDb::open(&state_dir.join("db"))?);
+
+        Ok(Self {
+            store_dir,
+            state_dir,
+            db,
+            blob_engine,
+            directory_service,
+            nar_calculation_service,
+            node_cache: RwLock::new(std::collections::HashMap::new()),
+            temp_roots: RwLock::new(BTreeSet::new()),
+        })
+    }
+
+    /// Open a local store rooted under `root_dir` (creating `<root_dir>/nix/store` and `<root_dir>/nix/var/nix`).
+    pub fn open_rooted(
+        root_dir: &Path,
+        blob_engine: Arc<dyn BlobEngine>,
+        directory_service: Arc<dyn DirectoryService>,
+        nar_calculation_service: Arc<dyn NarCalculationService>,
+    ) -> io::Result<Self> {
+        Self::open(
+            root_dir.join("nix/store"),
+            root_dir.join("nix/var/nix"),
+            blob_engine,
+            directory_service,
+            nar_calculation_service,
+        )
+    }
+
+    pub fn store_dir(&self) -> &Path {
+        &self.store_dir
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// Map a logical `StorePath` to its physical filesystem path inside `self.store_dir`.
+    pub fn real_path(&self, store_path: &StorePath) -> PathBuf {
+        self.store_dir.join(store_path.to_string())
+    }
+
+    /// Ensure the castore `Node` for a registered `DbPathRecord` is available (re-ingesting from disk if needed).
+    async fn load_or_ingest_node(&self, rec: &DbPathRecord) -> io::Result<Node> {
+        if let Some(node) = self.node_cache.read().get(rec.store_path.digest()).cloned() {
+            return Ok(node);
+        }
+
+        let disk_path = self.real_path(&rec.store_path);
+        if !disk_path.exists() && !disk_path.is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "registered store path {} is missing on disk at {}",
+                    rec.store_path,
+                    disk_path.display()
+                ),
+            ));
+        }
+
+        let node = snix_castore::import::fs::ingest_path::<_, _, _, &[u8]>(
+            self.blob_engine.clone(),
+            self.directory_service.clone(),
+            &disk_path,
+            None,
+        )
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))?;
+
+        self.node_cache
+            .write()
+            .insert(*rec.store_path.digest(), node.clone());
+        Ok(node)
+    }
+
+    /// Register a `.drv` file's ATerm bytes directly in the local store and SQLite DB.
+    pub async fn write_derivation(
+        &self,
+        drv_path: &StorePath,
+        aterm_bytes: &[u8],
+        input_drvs_and_srcs: Vec<StorePath>,
+        outputs: &std::collections::BTreeMap<String, StorePath>,
+    ) -> io::Result<PathInfo> {
+        let mut blob_writer = self.blob_engine.open_write().await;
+        tokio::io::AsyncWriteExt::write_all(&mut blob_writer, aterm_bytes).await?;
+        let blob_digest = blob_writer.close().await.map_err(io::Error::other)?;
+
+        let node = Node::File {
+            digest: blob_digest,
+            size: aterm_bytes.len() as u64,
+            executable: false,
+        };
+        let (nar_size, nar_sha256) = self
+            .nar_calculation_service
+            .calculate_nar(&node)
+            .await
+            .map_err(io::Error::other)?;
+
+        let mut references = input_drvs_and_srcs;
+        references.sort();
+        references.dedup();
+
+        let path_info = PathInfo {
+            store_path: drv_path.clone(),
+            node,
+            references,
+            nar_size,
+            nar_sha256,
+            signatures: vec![],
+            deriver: None,
+            ca: None,
+        };
+
+        self.put(path_info.clone())
+            .await
+            .map_err(io::Error::other)?;
+        self.db.register_derivation_outputs(drv_path, outputs)?;
+        Ok(path_info)
+    }
+}
+
+#[async_trait]
+impl PathInfoService for LocalNixStore {
+    async fn get(&self, digest: [u8; 20]) -> Result<Option<PathInfo>, PathInfoError> {
+        let Some(rec) = self.db.query_path_from_hash_part(&digest)? else {
+            return Ok(None);
+        };
+        let node = self.load_or_ingest_node(&rec).await?;
+        Ok(Some(PathInfo {
+            store_path: rec.store_path,
+            node,
+            references: rec.references,
+            nar_size: rec.nar_size,
+            nar_sha256: rec.nar_sha256,
+            signatures: rec.signatures,
+            deriver: rec.deriver,
+            ca: rec.ca,
+        }))
+    }
+
+    async fn has(&self, digest: [u8; 20]) -> Result<bool, PathInfoError> {
+        Ok(self.db.query_path_from_hash_part(&digest)?.is_some())
+    }
+
+    async fn put(&self, path_info: PathInfo) -> Result<PathInfo, PathInfoError> {
+        let dest = self.real_path(&path_info.store_path);
+        materialize_node_to_disk(
+            &self.blob_engine,
+            &self.directory_service,
+            &path_info.node,
+            &dest,
+        )
+        .await?;
+
+        self.node_cache
+            .write()
+            .insert(*path_info.store_path.digest(), path_info.node.clone());
+
+        let normalized_deriver = path_info.deriver.as_ref().map(|d| {
+            if d.name().is_drv() {
+                d.clone()
+            } else {
+                let drv_name = format!("{}.drv", d.name());
+                nix_compat::store_path::StorePathName::from_str(&drv_name)
+                    .map(|n| StorePath::from_name_and_digest_fixed(n, *d.digest()))
+                    .unwrap_or_else(|_| d.clone())
+            }
+        });
+
+        self.db.register_valid_path(&DbPathRecord {
+            store_path: path_info.store_path.clone(),
+            nar_sha256: path_info.nar_sha256,
+            nar_size: path_info.nar_size,
+            registration_time: 0,
+            deriver: normalized_deriver,
+            ultimate: true,
+            signatures: path_info.signatures.clone(),
+            ca: path_info.ca.clone(),
+            references: path_info.references.clone(),
+        })?;
+
+        Ok(path_info)
+    }
+
+    fn list(&self) -> BoxStream<'static, Result<PathInfo, PathInfoError>> {
+        let all = match self.db.query_all_valid_paths() {
+            Ok(v) => v,
+            Err(e) => {
+                return stream::once(async move { Err(Box::new(e) as PathInfoError) }).boxed();
+            }
+        };
+        let db = self.db.clone();
+        let blob_engine = self.blob_engine.clone();
+        let directory_service = self.directory_service.clone();
+        let store_dir = self.store_dir.clone();
+
+        stream::iter(all)
+            .then(move |sp| {
+                let db = db.clone();
+                let blob_engine = blob_engine.clone();
+                let directory_service = directory_service.clone();
+                let store_dir = store_dir.clone();
+                async move {
+                    let rec = db
+                        .query_path_info(&sp)?
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "path disappeared"))?;
+                    let disk_path = store_dir.join(rec.store_path.to_string());
+                    let node = snix_castore::import::fs::ingest_path::<_, _, _, &[u8]>(
+                        blob_engine,
+                        directory_service,
+                        &disk_path,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+
+                    Ok(PathInfo {
+                        store_path: rec.store_path,
+                        node,
+                        references: rec.references,
+                        nar_size: rec.nar_size,
+                        nar_sha256: rec.nar_sha256,
+                        signatures: rec.signatures,
+                        deriver: rec.deriver,
+                        ca: rec.ca,
+                    })
+                }
+            })
+            .boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gc::GcAction;
+
+    #[tokio::test]
+    async fn test_local_nix_store_put_get_gc_and_optimise() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blob_engine = snix_castore::utils::gen_test_blob_engine();
+        let dir_svc = Arc::new(snix_castore::utils::gen_test_directory_service());
+        let nar_svc: Arc<dyn NarCalculationService> = Arc::new(snix_store::nar::Renderer::new(
+            blob_engine.clone(),
+            dir_svc.clone(),
+        ));
+
+        let store = LocalNixStore::open_rooted(
+            tmp.path(),
+            blob_engine.clone(),
+            dir_svc.clone(),
+            nar_svc.clone(),
+        )
+        .unwrap();
+
+        // Put two identical files under different store paths to test materialization + optimise + GC
+        let payload = b"hello rnix local store!\n";
+        let mut bw = blob_engine.open_write().await;
+        tokio::io::AsyncWriteExt::write_all(&mut bw, payload).await.unwrap();
+        let digest = bw.close().await.unwrap();
+        let node = Node::File {
+            digest,
+            size: payload.len() as u64,
+            executable: false,
+        };
+        let (nar_size, nar_sha256) = nar_svc.calculate_nar(&node).await.unwrap();
+
+        let sp1 = StorePath::from_bytes(b"00000000000000000000000000000001-live").unwrap();
+        let sp2 = StorePath::from_bytes(b"00000000000000000000000000000002-dead").unwrap();
+
+        for sp in [&sp1, &sp2] {
+            store
+                .put(PathInfo {
+                    store_path: sp.clone(),
+                    node: node.clone(),
+                    references: vec![],
+                    nar_size,
+                    nar_sha256,
+                    signatures: vec![],
+                    deriver: None,
+                    ca: None,
+                })
+                .await
+                .unwrap();
+            assert!(store.real_path(sp).exists());
+            assert_eq!(std::fs::read(store.real_path(sp)).unwrap(), payload);
+        }
+
+        // Verify store integrity
+        let vres = store.verify_store(true).await.unwrap();
+        assert_eq!(vres.checked_paths, 2);
+        assert!(vres.missing_paths.is_empty());
+        assert!(vres.corrupted_paths.is_empty());
+
+        // Optimise store should hardlink the duplicate file
+        let ores = store.optimise_store().unwrap();
+        assert_eq!(ores.files_deduplicated, 1);
+        assert_eq!(ores.bytes_saved, payload.len() as u64);
+
+        // Protect sp1 with a permanent GC root
+        let out_link = tmp.path().join("result");
+        store.add_perm_root(&sp1, &out_link).unwrap();
+
+        // Collect garbage -> sp2 deleted, sp1 survives!
+        let gc = store.collect_garbage(GcAction::DeleteDead, &[], 0).unwrap();
+        assert_eq!(gc.paths, vec![sp2.clone()]);
+        assert!(store.real_path(&sp1).exists());
+        assert!(!store.real_path(&sp2).exists());
+        assert!(store.has(*sp1.digest()).await.unwrap());
+        assert!(!store.has(*sp2.digest()).await.unwrap());
+    }
+}

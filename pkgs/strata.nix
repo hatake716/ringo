@@ -99,7 +99,7 @@ let
     mkdir -p "$out/bin"
     makeWrapper ${strataRs}/bin/strata-setup "$out/bin/strata-setup" \
       --set STRATA_RUNTIME_BIN "${runtime}/bin/strata-runtime" \
-      --prefix PATH : "${lib.makeBinPath [ pkgs.bash pkgs.coreutils pkgs.nix ]}"
+      --prefix PATH : "${lib.makeBinPath [ pkgs.bash pkgs.coreutils pkgs.localPackages.rnix ]}"
   '';
   command = pkgs.runCommand "strata" {
     nativeBuildInputs = [ pkgs.makeWrapper ];

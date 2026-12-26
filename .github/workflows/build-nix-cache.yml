@@ -266,6 +266,7 @@ jobs:
             --option fallback false \
             --option narinfo-cache-negative-ttl 0 \
             .#packages.x86_64-linux.linux-ringo \
+            .#packages.x86_64-linux.rnix \
             .#packages.x86_64-linux.ringo-shell-rs \
             .#packages.x86_64-linux.system-settings-rs \
             .#packages.x86_64-linux.ringo-files-rs \
@@ -309,7 +310,7 @@ jobs:
                   if s.startswith("/nix/store/"):
                       built_section.append(s)
           heavy = (
-              "linux-ringo", "ringo-shell-rs", "gtk-apps-rs", "ringo-files-rs",
+              "linux-ringo", "rnix", "ringo-shell-rs", "gtk-apps-rs", "ringo-files-rs",
               "ringo-terminal-rs", "spotlight-rs", "services-rs", "gnustep-base",
               "unar", "solaar", "whitesur-icon-theme", "ringo-desktop-artwork",
               "ringo-accent-assets",

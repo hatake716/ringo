@@ -75,6 +75,7 @@ EXCLUDED_CLOSURE_RE = re.compile(
 
 SHARD_GROUPS: list[tuple[str, set[str]]] = [
     ("linux-ringo", {"linux-ringo", "v4l2loopback-ringo"}),
+    ("rnix", {"rnix"}),
     ("ringo-shell-rs", {"ringo-shell-rs"}),
     (
         "desktop-gtk-suite",

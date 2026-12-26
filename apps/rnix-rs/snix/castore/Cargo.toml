@@ -1,0 +1,138 @@
+[package]
+name = "snix-castore"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+
+[dependencies]
+async-compression = { workspace = true, features = ["tokio", "zstd"] }
+async-stream.workspace = true
+auto_impl.workspace = true
+aws-config = { workspace = true, features = ["behavior-version-latest"] }
+aws-credential-types.workspace = true
+bigtable_rs = { workspace = true, optional = true }
+blake3 = { workspace = true, features = ["rayon", "std", "traits-preview"] }
+bstr.workspace = true
+bytes.workspace = true
+clap = { workspace = true, features = ["derive", "env"] }
+data-encoding.workspace = true
+digest.workspace = true
+erased-serde.workspace = true
+fastcdc = { workspace = true, features = ["tokio"] }
+fuse-backend-rs = { workspace = true, optional = true }
+futures.workspace = true
+googleapis-tonic-google-bigtable-v2 = { workspace = true, optional = true }
+hashbrown = { workspace = true, features = ["serde"] }
+hyper-util.workspace = true
+libc = { workspace = true, optional = true }
+mockall = { workspace = true, optional = true }
+object_store = { workspace = true, features = ["http"] }
+parking_lot.workspace = true
+petgraph.workspace = true
+prost.workspace = true
+pin-project-lite.workspace = true
+redb = { workspace = true, features = ["logging"] }
+serde = { workspace = true, features = ["derive"] }
+serde_qs.workspace = true
+serde_tagged.workspace = true
+serde_with.workspace = true
+snix-tracing = { path = "../tracing", features = ["clap", "tonic"] }
+smol_str = { workspace = true, features = ["serde"] }
+thiserror.workspace = true
+threadpool = { workspace = true, optional = true }
+tokio = { workspace = true, features = [
+  "fs",
+  "macros",
+  "net",
+  "rt",
+  "rt-multi-thread",
+  "signal",
+] }
+tokio-stream = { workspace = true, features = ["fs", "net"] }
+tokio-tar.workspace = true
+tokio-util = { workspace = true, features = ["io", "io-util", "codec"] }
+toml = { version = "0.8.19", optional = true }
+tonic.workspace = true
+tonic-prost.workspace = true
+tower = { workspace = true, features = ["util"] }
+tracing.workspace = true
+tracing-indicatif.workspace = true
+typed-builder.workspace = true
+url = { workspace = true, features = ["serde"] }
+vhost = { workspace = true, optional = true }
+vhost-user-backend = { workspace = true, optional = true }
+virtio-bindings = { workspace = true, optional = true }
+virtio-queue = { workspace = true, optional = true }
+vm-memory = { workspace = true, optional = true }
+vmm-sys-util = { workspace = true, optional = true }
+walkdir.workspace = true
+wu-manber.workspace = true
+zstd.workspace = true
+
+[build-dependencies]
+tonic-prost-build.workspace = true
+
+[dev-dependencies]
+async-process.workspace = true
+hex-literal.workspace = true
+mockall = { workspace = true }
+pretty_assertions = { workspace = true, features = ["unstable"] }
+proptest.workspace = true
+rstest.workspace = true
+rstest_reuse.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio-retry.workspace = true
+tokio-test.workspace = true
+tracing-test.workspace = true
+xattr.workspace = true
+
+[features]
+default = ["cloud", "compat-accept-bigger-sizes"]
+# Whether to be tolerant to bigger sizes, as calculated between cl/12216 and and cl/31479.
+# Should only be enabled while migrating existing datasets to the smaller sizes, will disappear in the future.
+compat-accept-bigger-sizes = []
+cloud = [
+  "dep:bigtable_rs",
+  "dep:googleapis-tonic-google-bigtable-v2",
+  "object_store/aws",
+  "object_store/azure",
+  "object_store/gcp",
+]
+fs = ["dep:fuse-backend-rs", "dep:threadpool", "dep:libc"]
+virtiofs = [
+  "fs",
+  "dep:vhost",
+  "dep:vhost-user-backend",
+  "dep:virtio-queue",
+  "dep:vm-memory",
+  "dep:vmm-sys-util",
+  "dep:virtio-bindings",
+  "fuse-backend-rs?/virtiofs",
+]
+fuse = ["fs", "fuse-backend-rs?/fusedev"]
+# exposes Mock*Service structs.
+mocks = ["dep:mockall"]
+serde = []
+xp-composition-cli = ["toml", "xp-composition-url-refs"]
+# This feature enables anonymous url syntax which might inherently expose
+# arbitrary composition possibilities to the user.
+xp-composition-url-refs = []
+# Whether to run the integration tests.
+# Requires the following packages in $PATH:
+# cbtemulator, google-cloud-bigtable-tool
+integration = []
+
+[package.metadata.docs.rs]
+# Everything but virtiofs since that doesn't build on MacOS
+features = [
+  "cloud",
+  "fs",
+  "fuse",
+  "mocks",
+  "xp-composition-cli",
+  "xp-composition-url-refs",
+]
+
+[package.metadata.cargo-machete]
+ignored = ["tonic-prost"]

@@ -1,0 +1,562 @@
+//! This module provides an implementation of EvalIO talking to snix-store.
+use nix_compat::store_path::StorePathRef;
+use snix_build::buildservice::BuildService;
+use snix_build_glue::scheduler::BuildScheduler;
+use snix_castore::directoryservice::traversal::descend_to;
+use snix_eval::{EvalIO, FileType, StdIO};
+use snix_store::nar::NarCalculationService;
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    io,
+    sync::Arc,
+};
+use tokio_util::io::SyncIoBridge;
+use tracing::{Level, error, instrument};
+use url::Url;
+
+use snix_castore::{Node, blob_engine::BlobEngine, directoryservice::DirectoryService};
+use snix_store::pathinfoservice::{PathInfo, PathInfoService};
+
+/// Implements [EvalIO], asking given [PathInfoService], [DirectoryService]
+/// and [BlobEngine].
+///
+/// In case the given path does not exist in these stores, we ask StdIO.
+/// This is to both cover cases of syntactically valid store paths, that exist
+/// on the filesystem (still managed by Nix), as well as being able to read
+/// files outside store paths.
+///
+/// This structure is also directly used by the derivation builtins
+/// and tightly coupled to it.
+///
+/// In the future, we may revisit that coupling and figure out how to generalize this interface and
+/// hide this implementation detail of the glue itself so that glue can be used with more than one
+/// implementation of "Snix Store IO" which does not necessarily bring the concept of blob service,
+/// directory service or path info service.
+pub struct SnixStoreIO {
+    pub scheduler: Arc<BuildScheduler>,
+
+    std_io: StdIO,
+    pub(crate) tokio_handle: tokio::runtime::Handle,
+}
+
+impl SnixStoreIO {
+    pub fn new(
+        blob_engine: Arc<dyn BlobEngine>,
+        directory_service: Arc<dyn DirectoryService>,
+        path_info_service: Arc<dyn PathInfoService>,
+        nar_calculation_service: Arc<dyn NarCalculationService>,
+        build_service: Arc<dyn BuildService>,
+        tokio_handle: tokio::runtime::Handle,
+        hashed_mirrors: Vec<Url>,
+    ) -> Self {
+        // TODO: make configurable
+        let max_concurrent_jobs = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let max_concurrent_fetches = max_concurrent_jobs;
+        Self {
+            scheduler: Arc::new(BuildScheduler::new(
+                blob_engine,
+                directory_service,
+                path_info_service,
+                nar_calculation_service,
+                build_service,
+                hashed_mirrors,
+                max_concurrent_jobs,
+                max_concurrent_fetches,
+            )),
+            std_io: StdIO {},
+            tokio_handle,
+        }
+    }
+
+    /// for a given [StorePath] and additional [snix_castore::Path] inside the store path,
+    /// look up the [PathInfo], and if it exists, and then uses
+    /// [descend_to] to return the [Node] specified by `sub_path`.
+    ///
+    /// In case there is no PathInfo yet, we ask [BuildScheduler] to realize it.
+    ///
+    /// [StorePath]: nix_compat::store_path::StorePath
+    /// [descend_to]: snix_castore::directoryservice::traversal::descend_to
+    async fn store_path_to_path_info(
+        &self,
+        store_path: &StorePathRef<'_>,
+        sub_path: &snix_castore::Path,
+    ) -> io::Result<Option<PathInfo>> {
+        let mut path_info = match self.scheduler.realize_store_path(store_path).await? {
+            Some(pi) => pi,
+            None => return Ok(None),
+        };
+
+        Ok(descend_to(
+            &self.scheduler.directory_service,
+            path_info.node.clone(),
+            sub_path,
+        )
+        .await
+        .map_err(io::Error::other)?
+        .map(|node| {
+            path_info.node = node;
+            path_info
+        }))
+    }
+    /// Resolve a store path + sub_path, walking components one by one so intermediate directory
+    /// symlinks are followed (like POSIX `stat`/`lstat`) up to 40 hops (`SYMLOOP_MAX`).
+    /// When `follow_final` is true, a symlink at the final component is also resolved.
+    async fn resolve_with_symlinks(
+        &self,
+        initial_path: &std::path::Path,
+        follow_final: bool,
+    ) -> io::Result<Option<PathInfo>> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::PathBuf;
+
+        let mut cur_path: PathBuf = normalize_path(initial_path);
+        let mut hops = 0usize;
+
+        'restart: loop {
+            if hops >= 40 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("too many levels of symbolic links while resolving {initial_path:?}"),
+                ));
+            }
+            let Ok((store_path, sub_path)) = parse_store_and_sub_path(&cur_path) else {
+                return Ok(None);
+            };
+            let Some(mut root_info) = self
+                .store_path_to_path_info(&store_path, snix_castore::Path::ROOT)
+                .await?
+            else {
+                return Ok(None);
+            };
+
+            let comps: Vec<snix_castore::PathComponent> = sub_path.components().collect();
+            let mut cur_node = root_info.node.clone();
+            let mut walked_path = PathBuf::from(store_path.to_absolute_path());
+
+            for (idx, comp) in comps.iter().enumerate() {
+                let is_last = idx + 1 == comps.len();
+                let single_rel = snix_castore::Path::from_bytes(comp.as_ref())
+                    .ok_or_else(|| io::Error::other("invalid path component"))?;
+                let Some(next_node) = descend_to(
+                    &self.scheduler.directory_service,
+                    cur_node,
+                    single_rel,
+                )
+                .await
+                .map_err(io::Error::other)?
+                else {
+                    return Ok(None);
+                };
+
+                walked_path.push(OsStr::from_bytes(comp.as_ref()));
+
+                if let Node::Symlink { ref target } = next_node
+                    && (!is_last || follow_final)
+                {
+                    hops += 1;
+                    let target_os = OsStr::from_bytes(target.as_ref());
+                    let target_path = std::path::Path::new(target_os);
+                    let mut next_full = if target_path.is_absolute() {
+                        target_path.to_path_buf()
+                    } else {
+                        let parent = walked_path
+                            .parent()
+                            .unwrap_or_else(|| std::path::Path::new("/"));
+                        parent.join(target_path)
+                    };
+                    for rem in &comps[idx + 1..] {
+                        next_full.push(OsStr::from_bytes(rem.as_ref()));
+                    }
+                    cur_path = normalize_path(&next_full);
+                    continue 'restart;
+                }
+
+                cur_node = next_node;
+            }
+
+            // Handle case where store path root itself is a symlink
+            if comps.is_empty()
+                && follow_final
+                && let Node::Symlink { ref target } = cur_node
+            {
+                hops += 1;
+                let target_os = OsStr::from_bytes(target.as_ref());
+                let target_path = std::path::Path::new(target_os);
+                cur_path = if target_path.is_absolute() {
+                    normalize_path(target_path)
+                } else {
+                    let parent = walked_path
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new("/"));
+                    normalize_path(&parent.join(target_path))
+                };
+                continue 'restart;
+            }
+
+            root_info.node = cur_node;
+            return Ok(Some(root_info));
+        }
+    }
+
+    async fn resolve_following_symlinks(
+        &self,
+        initial_path: &std::path::Path,
+    ) -> io::Result<Option<PathInfo>> {
+        self.resolve_with_symlinks(initial_path, true).await
+    }
+}
+
+/// Lexically normalize `.` and `..` components without touching the filesystem.
+fn normalize_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Helper function peeking at a [snix_castore::Node] and returning its [FileType]
+fn node_get_type(node: &Node) -> FileType {
+    match node {
+        Node::Directory { .. } => FileType::Directory,
+        Node::File { .. } => FileType::Regular,
+        Node::Symlink { .. } => FileType::Symlink,
+    }
+}
+
+// Helper function converting a [std::path::Path] to a [StorePath] and [snix_castore::Path].
+#[cfg(unix)]
+fn parse_store_and_sub_path<'a>(
+    path: &'a std::path::Path,
+) -> io::Result<(StorePathRef<'a>, &'a snix_castore::Path)> {
+    let (store_path, rest) =
+        StorePathRef::from_absolute_path_full(path).map_err(std::io::Error::other)?;
+
+    use std::os::unix::ffi::OsStrExt;
+    let sub_path = snix_castore::Path::from_bytes(rest.as_os_str().as_bytes())
+        .ok_or_else(|| std::io::Error::other("sub_path is no valid path"))?;
+
+    Ok((store_path, sub_path))
+}
+
+impl EvalIO for SnixStoreIO {
+    #[instrument(skip(self), ret(level = Level::TRACE), err)]
+    fn path_exists(&self, path: &std::path::Path) -> io::Result<bool> {
+        if parse_store_and_sub_path(path).is_ok() {
+            if self
+                .tokio_handle
+                .block_on(self.resolve_with_symlinks(path, true))?
+                .is_some()
+            {
+                Ok(true)
+            } else {
+                // As snix-store doesn't manage /nix/store on the filesystem,
+                // we still need to also ask self.std_io here.
+                self.std_io.path_exists(path)
+            }
+        } else {
+            // The store path is no store path, so do regular StdIO.
+            self.std_io.path_exists(path)
+        }
+    }
+
+    #[instrument(skip(self), err)]
+    fn open(&self, path: &std::path::Path) -> io::Result<Box<dyn io::Read>> {
+        if parse_store_and_sub_path(path).is_ok() {
+            self.tokio_handle.block_on(async {
+                if let Some(path_info) = self.resolve_following_symlinks(path).await? {
+                    // depending on the node type, treat open differently
+                    match path_info.node {
+                        Node::Directory { .. } => Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!("tried to open directory at {path:?}"),
+                        )),
+                        Node::File { digest, size, .. } => {
+                            if let Some(blob_reader) = self
+                                .scheduler
+                                .blob_engine
+                                .open_read(&digest, Some(size))
+                                .await
+                                .map_err(std::io::Error::other)?
+                            {
+                                Ok(Box::new(SyncIoBridge::new(blob_reader)) as Box<dyn io::Read>)
+                            } else {
+                                error!(
+                                    blob.digest = %digest,
+                                    "blob not found",
+                                );
+                                Err(io::Error::new(
+                                    io::ErrorKind::NotFound,
+                                    format!("blob {} not found", digest),
+                                ))
+                            }
+                        }
+                        Node::Symlink { .. } => {
+                            unreachable!("resolve_following_symlinks never returns Symlink")
+                        }
+                    }
+                } else {
+                    // As snix-store doesn't manage /nix/store on the filesystem,
+                    // we still need to also ask self.std_io here.
+                    self.std_io.open(path)
+                }
+            })
+        } else {
+            // The store path is no store path, so do regular StdIO.
+            self.std_io.open(path)
+        }
+    }
+
+    #[instrument(skip(self), ret(level = Level::TRACE), err)]
+    fn file_type(&self, path: &std::path::Path) -> io::Result<FileType> {
+        if parse_store_and_sub_path(path).is_ok() {
+            if let Some(path_info) = self
+                .tokio_handle
+                .block_on(async { self.resolve_with_symlinks(path, false).await })?
+            {
+                Ok(node_get_type(&path_info.node))
+            } else {
+                self.std_io.file_type(path)
+            }
+        } else {
+            self.std_io.file_type(path)
+        }
+    }
+
+    #[instrument(skip(self), ret(level = Level::TRACE), err)]
+    fn read_dir(&self, path: &std::path::Path) -> io::Result<Vec<(bytes::Bytes, FileType)>> {
+        if parse_store_and_sub_path(path).is_ok() {
+            self.tokio_handle.block_on(async {
+                if let Some(path_info) = self.resolve_following_symlinks(path).await? {
+                    match path_info.node {
+                        Node::Directory { digest, .. } => {
+                            // fetch the Directory itself.
+                            let directory = self
+                                .scheduler
+                                .directory_service
+                                .as_ref()
+                                .get(&digest)
+                                .await
+                                .map_err(std::io::Error::other)?
+                                .ok_or_else(|| {
+                                    error!(
+                                        directory.digest = %digest,
+                                        path = ?path,
+                                        "directory not found",
+                                    );
+                                    io::Error::new(
+                                        io::ErrorKind::NotFound,
+                                        format!("directory {digest} does not exist"),
+                                    )
+                                })?;
+
+                            // construct children from nodes
+                            Ok(directory
+                                .into_nodes()
+                                .map(|(name, node)| (name.into(), node_get_type(&node)))
+                                .collect())
+                        }
+                        Node::File { .. } => Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!("tried to readdir path {path:?}, which is a file"),
+                        )),
+                        Node::Symlink { .. } => {
+                            unreachable!("resolve_following_symlinks never returns Symlink")
+                        }
+                    }
+                } else {
+                    self.std_io.read_dir(path)
+                }
+            })
+        } else {
+            self.std_io.read_dir(path)
+        }
+    }
+
+    #[instrument(skip(self), ret(level = Level::TRACE), err)]
+    fn import_path(&self, path: &std::path::Path) -> io::Result<std::path::PathBuf> {
+        let file_name = path.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidFilename,
+                "path without basename encountered",
+            )
+        })?;
+        let name = nix_compat::store_path::StorePathName::from_os_str(file_name)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let path_info = self.tokio_handle.block_on({
+            snix_store::import::import_path_as_nar_ca(
+                path,
+                name,
+                &self.scheduler.blob_engine,
+                &self.scheduler.directory_service,
+                &self.scheduler.path_info_service,
+                &self.scheduler.nar_calculation_service,
+            )
+        })?;
+
+        // From the returned PathInfo, extract the store path and return it.
+        Ok(path_info.store_path.to_absolute_path().into())
+    }
+
+    #[instrument(skip(self), ret(level = Level::TRACE))]
+    fn store_dir(&self) -> Option<String> {
+        Some("/nix/store".to_string())
+    }
+
+    fn get_env(&self, key: &OsStr) -> Option<OsString> {
+        env::var_os(key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::Path, rc::Rc, sync::Arc};
+
+    use bstr::ByteSlice;
+    use clap::Parser;
+    use snix_build::buildservice::DummyBuildService;
+
+    use snix_eval::{EvalIO, EvaluationResult};
+    use snix_store::utils::{ServiceUrlsMemory, construct_services};
+    use tempfile::TempDir;
+
+    use super::SnixStoreIO;
+    use crate::builtins::{add_derivation_builtins, add_fetcher_builtins, add_import_builtins};
+
+    /// evaluates a given nix expression and returns the result.
+    /// Takes care of setting up the evaluator so it knows about the
+    // `derivation` builtin.
+    fn eval(str: &str) -> EvaluationResult {
+        let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
+        let (
+            _blob_store,
+            _chunk_store,
+            blob_engine,
+            directory_service,
+            path_info_service,
+            nar_calculation_service,
+        ) = tokio_runtime
+            .block_on(async {
+                construct_services(ServiceUrlsMemory::parse_from(std::iter::empty::<&str>())).await
+            })
+            .unwrap();
+
+        let io = Rc::new(SnixStoreIO::new(
+            blob_engine,
+            directory_service,
+            path_info_service,
+            nar_calculation_service,
+            Arc::<DummyBuildService>::default(),
+            tokio_runtime.handle().clone(),
+            Vec::new(),
+        ));
+
+        let mut eval_builder =
+            snix_eval::Evaluation::builder(io.clone() as Rc<dyn EvalIO>).enable_import();
+        eval_builder = add_derivation_builtins(eval_builder, Rc::clone(&io));
+        eval_builder = add_fetcher_builtins(eval_builder, Rc::clone(&io));
+        eval_builder = add_import_builtins(eval_builder, io);
+        let eval = eval_builder.build();
+
+        // run the evaluation itself.
+        eval.evaluate(str, None)
+    }
+
+    /// Helper function that takes a &Path, and invokes a snix evaluator coercing that path to a string
+    /// (via "${/this/path}"). The path can be both absolute or not.
+    /// It returns Option<String>, depending on whether the evaluation succeeded or not.
+    fn import_path_and_compare<P: AsRef<Path>>(p: P) -> Option<String> {
+        // Try to import the path using "${/tmp/path/to/test}".
+        // The format string looks funny, the {} passed to Nix needs to be
+        // escaped.
+        let code = format!(r#""${{{}}}""#, p.as_ref().display());
+        let result = eval(&code);
+
+        if !result.errors.is_empty() {
+            return None;
+        }
+
+        let value = result.value.expect("must be some");
+        match value {
+            snix_eval::Value::String(s) => Some(s.to_str_lossy().into_owned()),
+            _ => panic!("unexpected value type: {value:?}"),
+        }
+    }
+
+    /// Import a directory with a zero-sized ".keep" regular file.
+    /// Ensure it matches the (pre-recorded) store path that Nix would produce.
+    #[test]
+    fn import_directory() {
+        let tmpdir = TempDir::new().unwrap();
+
+        // create a directory named "test"
+        let src_path = tmpdir.path().join("test");
+        std::fs::create_dir(&src_path).unwrap();
+
+        // write a regular file `.keep`.
+        std::fs::write(src_path.join(".keep"), vec![]).unwrap();
+
+        // importing the path with .../test at the end.
+        assert_eq!(
+            Some("/nix/store/gq3xcv4xrj4yr64dflyr38acbibv3rm9-test".to_string()),
+            import_path_and_compare(&src_path)
+        );
+
+        // importing the path with .../test/. at the end.
+        assert_eq!(
+            Some("/nix/store/gq3xcv4xrj4yr64dflyr38acbibv3rm9-test".to_string()),
+            import_path_and_compare(src_path.join("."))
+        );
+    }
+
+    /// Import a file into the store. Nix uses the "recursive"/NAR-based hashing
+    /// scheme for these.
+    #[test]
+    fn import_file() {
+        let tmpdir = TempDir::new().unwrap();
+
+        // write a regular file `empty`.
+        std::fs::write(tmpdir.path().join("empty"), vec![]).unwrap();
+
+        assert_eq!(
+            Some("/nix/store/lx5i78a4izwk2qj1nq8rdc07y8zrwy90-empty".to_string()),
+            import_path_and_compare(tmpdir.path().join("empty"))
+        );
+
+        // write a regular file `hello.txt`.
+        std::fs::write(tmpdir.path().join("hello.txt"), b"Hello World!").unwrap();
+
+        assert_eq!(
+            Some("/nix/store/925f1jb1ajrypjbyq7rylwryqwizvhp0-hello.txt".to_string()),
+            import_path_and_compare(tmpdir.path().join("hello.txt"))
+        );
+    }
+
+    /// Invoke toString on a nonexisting file, and access the .file attribute.
+    /// This should not cause an error, because it shouldn't trigger an import,
+    /// and leave the path as-is.
+    #[test]
+    fn nonexisting_path_without_import() {
+        let result = eval("toString ({ line = 42; col = 42; file = /deep/thought; }.file)");
+
+        assert!(result.errors.is_empty(), "expect evaluation to succeed");
+        let value = result.value.expect("must be some");
+
+        match value {
+            snix_eval::Value::String(s) => {
+                assert_eq!(*s, "/deep/thought");
+            }
+            _ => panic!("unexpected value type: {value:?}"),
+        }
+    }
+}

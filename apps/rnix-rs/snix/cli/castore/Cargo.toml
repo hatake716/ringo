@@ -1,0 +1,35 @@
+[package]
+name = "snix-cli-castore"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+
+[[bin]]
+name = "snix-castore"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true, features = ["derive", "env"] }
+snix-castore.path = "../../castore"
+snix-cli = { path = "../base", features = ["listener"] }
+snix-tracing = { path = "../../tracing", features = ["clap", "tonic"] }
+tokio.workspace = true
+tokio-listener = { workspace = true, features = [
+  "clap",
+  "multi-listener",
+  "sd_listen",
+  "tonic014",
+] }
+tonic.workspace = true
+tonic-health.workspace = true
+tonic-reflection = { workspace = true, optional = true }
+tonic-tracing-opentelemetry = { workspace = true, optional = true }
+tracing.workspace = true
+
+[features]
+default = ["otlp"]
+virtiofs = ["snix-castore/virtiofs"]
+fuse = ["snix-castore/fuse"]
+tonic-reflection = ["dep:tonic-reflection"]
+otlp = ["snix-tracing/otlp", "dep:tonic-tracing-opentelemetry"]
+xp-store-composition-cli = ["snix-castore/xp-composition-cli"]

@@ -1,0 +1,708 @@
+//! Exact C++ Nix SQLite store database (`/nix/var/nix/db/db.sqlite`, schema version 10).
+//!
+//! Tables match `NixOS/nix/src/libstore/schema.sql` 1:1 so stores created or mutated by RNIX
+//! and C++ Nix / NixOS are fully interoperable.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use nix_compat::narinfo::Signature;
+use nix_compat::nixbase32;
+use nix_compat::nixhash::CAHash;
+use nix_compat::store_path::StorePath;
+use parking_lot::Mutex;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+
+pub const NIX_DB_SCHEMA_VERSION: u32 = 10;
+
+const SCHEMA_SQL: &str = r#"
+create table if not exists ValidPaths (
+    id               integer primary key autoincrement not null,
+    path             text unique not null,
+    hash             text not null,
+    registrationTime integer not null,
+    deriver          text,
+    narSize          integer,
+    ultimate         integer,
+    sigs             text,
+    ca               text
+);
+
+create table if not exists Refs (
+    referrer  integer not null,
+    reference integer not null,
+    primary key (referrer, reference),
+    foreign key (referrer) references ValidPaths(id) on delete cascade,
+    foreign key (reference) references ValidPaths(id) on delete restrict
+);
+
+create index if not exists IndexReferrer on Refs(referrer);
+create index if not exists IndexReference on Refs(reference);
+
+create table if not exists DerivationOutputs (
+    drv  integer not null,
+    id   text not null,
+    path text not null,
+    primary key (drv, id),
+    foreign key (drv) references ValidPaths(id) on delete cascade
+);
+
+create index if not exists IndexDerivationOutputs on DerivationOutputs(path);
+
+create table if not exists Realisations (
+    id integer primary key autoincrement not null,
+    drvPath text not null,
+    outputName text not null,
+    outputPath integer not null,
+    signatures text,
+    foreign key (outputPath) references ValidPaths(id) on delete cascade
+);
+
+create index if not exists IndexRealisations on Realisations(drvPath, outputName);
+"#;
+
+/// Row metadata for a registered valid path in `db.sqlite`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DbPathRecord {
+    pub store_path: StorePath,
+    pub nar_sha256: [u8; 32],
+    pub nar_size: u64,
+    pub registration_time: u64,
+    pub deriver: Option<StorePath>,
+    pub ultimate: bool,
+    pub signatures: Vec<Signature<String>>,
+    pub ca: Option<CAHash>,
+    pub references: Vec<StorePath>,
+}
+
+/// Realisation record for CA derivations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DbRealisation {
+    pub drv_hash_str: String,
+    pub output_name: String,
+    pub out_path: StorePath,
+    pub signatures: Vec<String>,
+}
+
+/// Thread-safe handle to the C++ Nix SQLite store database.
+pub struct NixDb {
+    conn: Mutex<Connection>,
+}
+
+impl NixDb {
+    /// Open or initialize `<db_dir>/db.sqlite` and `<db_dir>/schema`.
+    ///
+    /// When `<db_dir>` is read-only (for example when an unprivileged user on NixOS runs
+    /// `nix eval` or `nix-store -q`), falls back to read-only SQLite access on an existing
+    /// `db.sqlite` (using `?immutable=1` if the directory cannot hold WAL/SHM files) or an
+    /// in-memory SQLite database when no store database exists yet (e.g. inside a build sandbox).
+    pub fn open(db_dir: &Path) -> io::Result<Self> {
+        let db_path = db_dir.join("db.sqlite");
+        let schema_file = db_dir.join("schema");
+
+        if std::fs::create_dir_all(db_dir).is_ok()
+            && let Ok(conn) = Connection::open(&db_path)
+            && conn
+                .execute_batch(
+                    "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
+                )
+                .is_ok()
+            && conn.execute_batch(SCHEMA_SQL).is_ok()
+        {
+            if !schema_file.exists() {
+                let _ = std::fs::write(&schema_file, format!("{NIX_DB_SCHEMA_VERSION}"));
+            }
+            return Ok(Self {
+                conn: Mutex::new(conn),
+            });
+        }
+
+        if db_path.exists() {
+            let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            if let Ok(conn) = Connection::open_with_flags(&db_path, ro_flags)
+                && conn.query_row("SELECT 1 FROM ValidPaths LIMIT 1", [], |_| Ok(())).optional().is_ok()
+            {
+                return Ok(Self {
+                    conn: Mutex::new(conn),
+                });
+            }
+            let uri = format!("file:{}?immutable=1", db_path.display());
+            if let Ok(conn) =
+                Connection::open_with_flags(&uri, ro_flags | OpenFlags::SQLITE_OPEN_URI)
+            {
+                return Ok(Self {
+                    conn: Mutex::new(conn),
+                });
+            }
+        }
+
+        let conn = Connection::open_in_memory().map_err(sqlite_err)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .map_err(sqlite_err)?;
+        conn.execute_batch(SCHEMA_SQL).map_err(sqlite_err)?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Register (or update) a valid store path and its references atomically.
+    pub fn register_valid_path(&self, record: &DbPathRecord) -> io::Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(sqlite_err)?;
+
+        let path_str = record.store_path.to_absolute_path();
+        let hash_str = format!("sha256:{}", data_encoding::HEXLOWER.encode(&record.nar_sha256));
+        let reg_time = if record.registration_time == 0 {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        } else {
+            record.registration_time
+        };
+        let deriver_str = record.deriver.as_ref().map(|d| d.to_absolute_path());
+        let sigs_str = if record.signatures.is_empty() {
+            None
+        } else {
+            Some(
+                record
+                    .signatures
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        };
+        let ca_str = record.ca.as_ref().map(|c| c.to_string());
+
+        let existing_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM ValidPaths WHERE path = ?1",
+                params![&path_str],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+
+        let path_id = if let Some(id) = existing_id {
+            tx.execute(
+                "UPDATE ValidPaths SET hash = ?1, deriver = ?2, narSize = ?3, ultimate = ?4, sigs = ?5, ca = ?6 WHERE id = ?7",
+                params![
+                    &hash_str,
+                    &deriver_str,
+                    record.nar_size as i64,
+                    if record.ultimate { 1i64 } else { 0i64 },
+                    &sigs_str,
+                    &ca_str,
+                    id,
+                ],
+            )
+            .map_err(sqlite_err)?;
+            tx.execute("DELETE FROM Refs WHERE referrer = ?1", params![id])
+                .map_err(sqlite_err)?;
+            id
+        } else {
+            tx.execute(
+                "INSERT INTO ValidPaths (path, hash, registrationTime, deriver, narSize, ultimate, sigs, ca) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    &path_str,
+                    &hash_str,
+                    reg_time as i64,
+                    &deriver_str,
+                    record.nar_size as i64,
+                    if record.ultimate { 1i64 } else { 0i64 },
+                    &sigs_str,
+                    &ca_str,
+                ],
+            )
+            .map_err(sqlite_err)?;
+            tx.last_insert_rowid()
+        };
+
+        for r in &record.references {
+            let ref_path_str = r.to_absolute_path();
+            let ref_id: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM ValidPaths WHERE path = ?1",
+                    params![&ref_path_str],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            if let Some(ref_id) = ref_id {
+                tx.execute(
+                    "INSERT OR IGNORE INTO Refs (referrer, reference) VALUES (?1, ?2)",
+                    params![path_id, ref_id],
+                )
+                .map_err(sqlite_err)?;
+            }
+        }
+
+        tx.commit().map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    /// Record output mappings for a `.drv` store path in `DerivationOutputs`.
+    pub fn register_derivation_outputs(
+        &self,
+        drv_path: &StorePath,
+        outputs: &BTreeMap<String, StorePath>,
+    ) -> io::Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let drv_str = drv_path.to_absolute_path();
+        let Some(drv_id): Option<i64> = tx
+            .query_row(
+                "SELECT id FROM ValidPaths WHERE path = ?1",
+                params![&drv_str],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?
+        else {
+            return Ok(());
+        };
+        for (out_name, out_path) in outputs {
+            tx.execute(
+                "INSERT OR REPLACE INTO DerivationOutputs (drv, id, path) VALUES (?1, ?2, ?3)",
+                params![drv_id, out_name, out_path.to_absolute_path()],
+            )
+            .map_err(sqlite_err)?;
+        }
+        tx.commit().map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    /// Query output mappings (`outputName -> StorePath`) for a `.drv` store path from `DerivationOutputs`.
+    pub fn query_derivation_output_map(
+        &self,
+        drv_path: &StorePath,
+    ) -> io::Result<BTreeMap<String, StorePath>> {
+        let conn = self.conn.lock();
+        let drv_str = drv_path.to_absolute_path();
+        let mut stmt = conn
+            .prepare(
+                "SELECT d.id, d.path FROM DerivationOutputs d JOIN ValidPaths vp ON vp.id = d.drv WHERE vp.path = ?1 ORDER BY d.id",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![&drv_str], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(sqlite_err)?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (id, path_s) = row.map_err(sqlite_err)?;
+            if let Ok(sp) = StorePath::from_absolute_path(path_s.as_bytes()) {
+                out.insert(id, sp);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Query a valid path record by exact store path.
+    pub fn query_path_info(&self, path: &StorePath) -> io::Result<Option<DbPathRecord>> {
+        let conn = self.conn.lock();
+        let path_str = path.to_absolute_path();
+        Self::query_by_where(&conn, "WHERE path = ?1", params![&path_str])
+    }
+
+    /// Query a valid path record by its 20-byte store path digest.
+    pub fn query_path_from_hash_part(&self, digest: &[u8; 20]) -> io::Result<Option<DbPathRecord>> {
+        let conn = self.conn.lock();
+        let prefix = format!(
+            "{}/{}-%",
+            nix_compat::store_path::STORE_DIR,
+            nixbase32::encode(digest)
+        );
+        Self::query_by_where(&conn, "WHERE path LIKE ?1", params![&prefix])
+    }
+
+    fn query_by_where<P: rusqlite::Params>(
+        conn: &Connection,
+        where_clause: &str,
+        params: P,
+    ) -> io::Result<Option<DbPathRecord>> {
+        let sql = format!(
+            "SELECT id, path, hash, registrationTime, deriver, narSize, ultimate, sigs, ca FROM ValidPaths {where_clause} LIMIT 1"
+        );
+        let row_opt = conn
+            .query_row(&sql, params, |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                ))
+            })
+            .optional()
+            .map_err(sqlite_err)?;
+
+        let Some((id, path_s, hash_s, reg_time, deriver_s, nar_size, ultimate, sigs_s, ca_s)) =
+            row_opt
+        else {
+            return Ok(None);
+        };
+
+        let store_path = StorePath::from_absolute_path(path_s.as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+        let nar_sha256 = parse_db_sha256(&hash_s)?;
+        let deriver = deriver_s
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| StorePath::from_absolute_path(s.as_bytes()))
+            .transpose()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+        let signatures = sigs_s
+            .as_deref()
+            .unwrap_or("")
+            .split_whitespace()
+            .filter_map(|s| Signature::<String>::parse(s).ok())
+            .collect();
+
+        let ca = ca_s
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|s| CAHash::from_nix_hex_str(s));
+
+        let mut stmt = conn
+            .prepare("SELECT vp.path FROM Refs r JOIN ValidPaths vp ON vp.id = r.reference WHERE r.referrer = ?1 ORDER BY vp.path")
+            .map_err(sqlite_err)?;
+        let refs_iter = stmt
+            .query_map(params![id], |row| row.get::<_, String>(0))
+            .map_err(sqlite_err)?;
+        let mut references = Vec::new();
+        for rp in refs_iter {
+            let rp = rp.map_err(sqlite_err)?;
+            if let Ok(sp) = StorePath::from_absolute_path(rp.as_bytes()) {
+                references.push(sp);
+            }
+        }
+
+        Ok(Some(DbPathRecord {
+            store_path,
+            nar_sha256,
+            nar_size: nar_size.unwrap_or(0).max(0) as u64,
+            registration_time: reg_time.max(0) as u64,
+            deriver,
+            ultimate: ultimate.unwrap_or(0) != 0,
+            signatures,
+            ca,
+            references,
+        }))
+    }
+
+    /// Return all registered valid paths in `ValidPaths`.
+    pub fn query_all_valid_paths(&self) -> io::Result<Vec<StorePath>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT path FROM ValidPaths ORDER BY path")
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sqlite_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let s = row.map_err(sqlite_err)?;
+            if let Ok(sp) = StorePath::from_absolute_path(s.as_bytes()) {
+                out.push(sp);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Query direct referrers of `path` (paths whose `Refs` point to `path`).
+    pub fn query_referrers(&self, path: &StorePath) -> io::Result<Vec<StorePath>> {
+        let conn = self.conn.lock();
+        let path_str = path.to_absolute_path();
+        let mut stmt = conn
+            .prepare(
+                "SELECT vp_from.path FROM Refs r \
+                 JOIN ValidPaths vp_to ON vp_to.id = r.reference \
+                 JOIN ValidPaths vp_from ON vp_from.id = r.referrer \
+                 WHERE vp_to.path = ?1 ORDER BY vp_from.path",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![&path_str], |row| row.get::<_, String>(0))
+            .map_err(sqlite_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let s = row.map_err(sqlite_err)?;
+            if let Ok(sp) = StorePath::from_absolute_path(s.as_bytes()) {
+                out.push(sp);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Query the full transitive closure (requisites) of `roots`.
+    pub fn query_requisites(&self, roots: &[StorePath]) -> io::Result<BTreeSet<StorePath>> {
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        for r in roots {
+            if visited.insert(r.clone()) {
+                queue.push_back(r.clone());
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            if let Some(info) = self.query_path_info(&cur)? {
+                for next in info.references {
+                    if visited.insert(next.clone()) {
+                        queue.push_back(next);
+                    }
+                }
+            }
+        }
+        Ok(visited)
+    }
+
+    /// Query the full transitive referrers closure of `root`.
+    pub fn query_referrers_closure(&self, root: &StorePath) -> io::Result<BTreeSet<StorePath>> {
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        visited.insert(root.clone());
+        queue.push_back(root.clone());
+        while let Some(cur) = queue.pop_front() {
+            for r in self.query_referrers(&cur)? {
+                if visited.insert(r.clone()) {
+                    queue.push_back(r);
+                }
+            }
+        }
+        Ok(visited)
+    }
+
+    /// Query valid derivers for an output store path from `DerivationOutputs` + `ValidPaths.deriver`.
+    pub fn query_valid_derivers(&self, path: &StorePath) -> io::Result<Vec<StorePath>> {
+        let conn = self.conn.lock();
+        let path_str = path.to_absolute_path();
+        let mut derivers = BTreeSet::new();
+
+        // Check ValidPaths.deriver
+        if let Some(Some(d)) = conn
+            .query_row(
+                "SELECT deriver FROM ValidPaths WHERE path = ?1",
+                params![&path_str],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?
+            && let Ok(sp) = StorePath::from_absolute_path(d.as_bytes())
+        {
+            derivers.insert(sp);
+        }
+
+        // Check DerivationOutputs
+        let mut stmt = conn
+            .prepare(
+                "SELECT vp.path FROM DerivationOutputs d JOIN ValidPaths vp ON vp.id = d.drv WHERE d.path = ?1",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![&path_str], |row| row.get::<_, String>(0))
+            .map_err(sqlite_err)?;
+        for r in rows {
+            let s = r.map_err(sqlite_err)?;
+            if let Ok(sp) = StorePath::from_absolute_path(s.as_bytes()) {
+                derivers.insert(sp);
+            }
+        }
+        Ok(derivers.into_iter().collect())
+    }
+
+    /// Append signatures to an existing valid path.
+    pub fn add_signatures(
+        &self,
+        path: &StorePath,
+        new_sigs: &[Signature<String>],
+    ) -> io::Result<()> {
+        let mut rec = self.query_path_info(path)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("path {path} is not valid in store db"),
+            )
+        })?;
+        for sig in new_sigs {
+            if !rec.signatures.iter().any(|s| s.to_string() == sig.to_string()) {
+                rec.signatures.push(sig.clone());
+            }
+        }
+        self.register_valid_path(&rec)
+    }
+
+    /// Register a CA derivation output realisation.
+    pub fn register_realisation(&self, real: &DbRealisation) -> io::Result<()> {
+        let conn = self.conn.lock();
+        let out_str = real.out_path.to_absolute_path();
+        let out_id: i64 = conn
+            .query_row(
+                "SELECT id FROM ValidPaths WHERE path = ?1",
+                params![&out_str],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_err)?;
+        let sigs = if real.signatures.is_empty() {
+            None
+        } else {
+            Some(real.signatures.join(" "))
+        };
+        conn.execute(
+            "INSERT OR REPLACE INTO Realisations (drvPath, outputName, outputPath, signatures) VALUES (?1, ?2, ?3, ?4)",
+            params![&real.drv_hash_str, &real.output_name, out_id, &sigs],
+        )
+        .map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    /// Query a CA derivation output realisation.
+    pub fn query_realisation(
+        &self,
+        drv_hash_str: &str,
+        output_name: &str,
+    ) -> io::Result<Option<DbRealisation>> {
+        let conn = self.conn.lock();
+        let row_opt = conn
+            .query_row(
+                "SELECT vp.path, r.signatures FROM Realisations r JOIN ValidPaths vp ON vp.id = r.outputPath WHERE r.drvPath = ?1 AND r.outputName = ?2 LIMIT 1",
+                params![drv_hash_str, output_name],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+
+        let Some((out_path_s, sigs_s)) = row_opt else {
+            return Ok(None);
+        };
+        let out_path = StorePath::from_absolute_path(out_path_s.as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let signatures = sigs_s
+            .as_deref()
+            .unwrap_or("")
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        Ok(Some(DbRealisation {
+            drv_hash_str: drv_hash_str.to_string(),
+            output_name: output_name.to_string(),
+            out_path,
+            signatures,
+        }))
+    }
+
+    /// Delete a valid path from `ValidPaths` (fails if other paths still reference it).
+    pub fn delete_valid_path(&self, path: &StorePath) -> io::Result<bool> {
+        let conn = self.conn.lock();
+        let path_str = path.to_absolute_path();
+        // Delete self-reference first so foreign key `ON DELETE RESTRICT` doesn't block deleting self-referential paths.
+        if let Some(id) = conn
+            .query_row(
+                "SELECT id FROM ValidPaths WHERE path = ?1",
+                params![&path_str],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?
+        {
+            conn.execute(
+                "DELETE FROM Refs WHERE referrer = ?1 AND reference = ?1",
+                params![id],
+            )
+            .map_err(sqlite_err)?;
+            let changed = conn
+                .execute("DELETE FROM ValidPaths WHERE id = ?1", params![id])
+                .map_err(sqlite_err)?;
+            Ok(changed > 0)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+fn parse_db_sha256(hash_s: &str) -> io::Result<[u8; 32]> {
+    let hex_part = hash_s.strip_prefix("sha256:").unwrap_or(hash_s);
+    if hex_part.len() == 64 {
+        let bytes = data_encoding::HEXLOWER_PERMISSIVE
+            .decode(hex_part.as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        bytes
+            .try_into()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid sha256 length"))
+    } else if let Ok(nix_compat::nixhash::NixHash::Sha256(d)) =
+        nix_compat::nixhash::NixHash::from_str(hash_s, Some(nix_compat::nixhash::HashAlgo::Sha256))
+    {
+        Ok(d)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unrecognized db hash '{hash_s}'"),
+        ))
+    }
+}
+
+fn sqlite_err(e: rusqlite::Error) -> io::Error {
+    io::Error::other(format!("nix sqlite db error: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_db_valid_paths_refs_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = NixDb::open(dir.path()).unwrap();
+
+        let sp_a = StorePath::from_bytes(b"00000000000000000000000000000000-a").unwrap();
+        let sp_b = StorePath::from_bytes(b"11111111111111111111111111111111-b").unwrap();
+
+        db.register_valid_path(&DbPathRecord {
+            store_path: sp_a.clone(),
+            nar_sha256: [1u8; 32],
+            nar_size: 128,
+            registration_time: 1700000000,
+            deriver: None,
+            ultimate: true,
+            signatures: vec![],
+            ca: None,
+            references: vec![sp_a.clone()],
+        })
+        .unwrap();
+
+        db.register_valid_path(&DbPathRecord {
+            store_path: sp_b.clone(),
+            nar_sha256: [2u8; 32],
+            nar_size: 256,
+            registration_time: 1700000001,
+            deriver: None,
+            ultimate: false,
+            signatures: vec![],
+            ca: None,
+            references: vec![sp_a.clone()],
+        })
+        .unwrap();
+
+        assert_eq!(db.query_all_valid_paths().unwrap(), vec![sp_a.clone(), sp_b.clone()]);
+        assert_eq!(db.query_referrers(&sp_a).unwrap(), vec![sp_a.clone(), sp_b.clone()]);
+        let reqs = db.query_requisites(std::slice::from_ref(&sp_b)).unwrap();
+        assert!(reqs.contains(&sp_a));
+        assert!(reqs.contains(&sp_b));
+
+        // Cannot delete sp_a while sp_b references it
+        assert!(db.delete_valid_path(&sp_a).is_err());
+        // Deleting sp_b first then sp_a succeeds (even though sp_a is self-referential!)
+        assert!(db.delete_valid_path(&sp_b).unwrap());
+        assert!(db.delete_valid_path(&sp_a).unwrap());
+        assert!(db.query_all_valid_paths().unwrap().is_empty());
+    }
+}

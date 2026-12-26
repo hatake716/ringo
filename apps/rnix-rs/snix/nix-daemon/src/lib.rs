@@ -1,0 +1,946 @@
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{Error, ErrorKind, Result},
+    path::Path,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use bytes::Bytes;
+use futures::TryStreamExt;
+use nix_compat::{
+    derivation::{OutputName, UnverifiedDerivation},
+    derived_path::{DerivedPath, OutputSpec},
+    narinfo::Signature,
+    nix_daemon::{
+        NixDaemonIO,
+        types::{
+            BuildMode, BuildResult, BuildStatus, CollectGarbageRequest, CollectGarbageResponse,
+            IgnoredZero, KeyedBuildResult, NarHash, QueryMissingResult, UnkeyedValidPathInfo,
+            ValidPathInfo,
+        },
+    },
+    nixbase32,
+    nixhash::{CAHash, CAHashMode, NixHash},
+    store_path::{StorePath, StorePathName, build_ca_path, build_text_path},
+};
+use parking_lot::RwLock;
+use rnix_local_store::{LocalNixStore, db::DbRealisation, gc::GcAction};
+use sha2::{Digest, Sha256};
+use snix_build::buildservice::BuildService;
+use snix_build_glue::scheduler::{BuildScheduler, SchedulerConfig};
+use snix_castore::{Node, blob_engine::BlobEngine, directoryservice::DirectoryService};
+use snix_store::{
+    nar::{NarCalculationService, ingest_nar_and_hash},
+    path_info::PathInfo,
+    pathinfoservice::PathInfoService,
+};
+use tracing::{debug, instrument, warn};
+use url::Url;
+
+pub struct SnixDaemon {
+    pub build_scheduler: Arc<BuildScheduler>,
+    local_store: Option<Arc<LocalNixStore>>,
+    failed_paths: RwLock<BTreeSet<StorePath>>,
+    fallback_temp_roots: RwLock<BTreeSet<StorePath>>,
+    build_logs: RwLock<BTreeMap<StorePath, Vec<u8>>>,
+}
+
+impl SnixDaemon {
+    pub fn new(
+        blob_engine: Arc<dyn BlobEngine>,
+        directory_service: Arc<dyn DirectoryService>,
+        path_info_service: Arc<dyn PathInfoService>,
+        nar_calculation_service: Arc<dyn NarCalculationService>,
+        build_service: Arc<dyn BuildService>,
+        hashed_mirrors: Vec<Url>,
+    ) -> Self {
+        let max_concurrent_jobs = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let max_concurrent_fetches = max_concurrent_jobs;
+        let build_scheduler = Arc::new(BuildScheduler::new(
+            blob_engine,
+            directory_service,
+            path_info_service,
+            nar_calculation_service,
+            build_service,
+            hashed_mirrors,
+            max_concurrent_jobs,
+            max_concurrent_fetches,
+        ));
+        Self {
+            build_scheduler,
+            local_store: None,
+            failed_paths: RwLock::new(BTreeSet::new()),
+            fallback_temp_roots: RwLock::new(BTreeSet::new()),
+            build_logs: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    /// Construct a full-featured daemon backed by a [`LocalNixStore`] (real `/nix/store`,
+    /// SQLite v10 DB, GC roots, `--optimise`, `--verify`, realisations, and sandbox builds).
+    pub fn with_local_store(
+        local_store: Arc<LocalNixStore>,
+        build_service: Arc<dyn BuildService>,
+        hashed_mirrors: Vec<Url>,
+        scheduler_config: SchedulerConfig,
+    ) -> Self {
+        let max_concurrent_jobs = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let build_scheduler = Arc::new(BuildScheduler::new(
+            local_store.blob_engine.clone(),
+            local_store.directory_service.clone(),
+            local_store.clone() as Arc<dyn PathInfoService>,
+            local_store.nar_calculation_service.clone(),
+            build_service,
+            hashed_mirrors,
+            max_concurrent_jobs,
+            max_concurrent_jobs,
+        ));
+        build_scheduler.set_config(scheduler_config);
+        Self {
+            build_scheduler,
+            local_store: Some(local_store),
+            failed_paths: RwLock::new(BTreeSet::new()),
+            fallback_temp_roots: RwLock::new(BTreeSet::new()),
+            build_logs: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    fn ok_build_result(status: BuildStatus, start_time: u64, times_built: u32) -> BuildResult {
+        BuildResult {
+            status,
+            error_msg: Bytes::new(),
+            times_built,
+            is_non_deterministic: false,
+            start_time,
+            stop_time: Self::now_secs(),
+            cpu_user: None,
+            cpu_system: None,
+            built_outputs: BTreeMap::new(),
+        }
+    }
+
+    fn err_build_result(status: BuildStatus, msg: String, start_time: u64) -> BuildResult {
+        BuildResult {
+            status,
+            error_msg: Bytes::from(msg),
+            times_built: 0,
+            is_non_deterministic: status == BuildStatus::NotDeterministic,
+            start_time,
+            stop_time: Self::now_secs(),
+            cpu_user: None,
+            cpu_system: None,
+            built_outputs: BTreeMap::new(),
+        }
+    }
+}
+
+/// Implements [NixDaemonIO] backed by RNIX / Snix store and build services.
+impl NixDaemonIO for SnixDaemon {
+    #[instrument(skip_all, fields(path), level = "debug", ret(Debug))]
+    async fn query_path_info(&self, path: &StorePath) -> Result<Option<UnkeyedValidPathInfo>> {
+        if let Some(ref local) = self.local_store {
+            if let Some(rec) = local.db.query_path_info(path)? {
+                return Ok(Some(UnkeyedValidPathInfo {
+                    deriver: rec.deriver,
+                    nar_hash: NarHash::from_digest(rec.nar_sha256),
+                    references: rec.references,
+                    registration_time: rec.registration_time,
+                    nar_size: rec.nar_size,
+                    ultimate: rec.ultimate,
+                    signatures: rec.signatures,
+                    ca: rec.ca,
+                }));
+            }
+            return Ok(None);
+        }
+
+        let path_info_service = self.build_scheduler.path_info_service.clone();
+        if let Some(path_info) = path_info_service
+            .get(*path.digest())
+            .await
+            .map_err(std::io::Error::other)?
+            && path_info.store_path.name() == path.name()
+        {
+            return Ok(Some(into_unkeyed_path_info(path_info)));
+        }
+        Ok(None)
+    }
+
+    #[instrument(skip_all, fields(hash=nix_compat::nixbase32::encode(hash)), level = "debug", ret(Debug))]
+    async fn query_path_from_hash_part(&self, hash: &[u8]) -> Result<Option<UnkeyedValidPathInfo>> {
+        let digest: [u8; 20] = hash
+            .try_into()
+            .map_err(|_| Error::other("invalid digest length"))?;
+        if let Some(ref local) = self.local_store {
+            if let Some(rec) = local.db.query_path_from_hash_part(&digest)? {
+                return Ok(Some(UnkeyedValidPathInfo {
+                    deriver: rec.deriver,
+                    nar_hash: NarHash::from_digest(rec.nar_sha256),
+                    references: rec.references,
+                    registration_time: rec.registration_time,
+                    nar_size: rec.nar_size,
+                    ultimate: rec.ultimate,
+                    signatures: rec.signatures,
+                    ca: rec.ca,
+                }));
+            }
+            return Ok(None);
+        }
+        match self
+            .build_scheduler
+            .path_info_service
+            .get(digest)
+            .await
+            .map_err(std::io::Error::other)?
+        {
+            Some(path_info) => Ok(Some(into_unkeyed_path_info(path_info))),
+            None => Ok(None),
+        }
+    }
+
+    async fn query_all_valid_paths(&self) -> Result<Vec<StorePath>> {
+        if let Some(ref local) = self.local_store {
+            return local.db.query_all_valid_paths();
+        }
+        let mut paths = Vec::new();
+        let mut stream = self.build_scheduler.path_info_service.list();
+        while let Some(pi) = stream.try_next().await.map_err(Error::other)? {
+            paths.push(pi.store_path);
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
+    async fn query_referrers(&self, path: &StorePath) -> Result<Vec<StorePath>> {
+        if let Some(ref local) = self.local_store {
+            return local.db.query_referrers(path);
+        }
+        let mut referrers = Vec::new();
+        let mut stream = self.build_scheduler.path_info_service.list();
+        while let Some(pi) = stream.try_next().await.map_err(Error::other)? {
+            if pi.references.contains(path) {
+                referrers.push(pi.store_path);
+            }
+        }
+        referrers.sort();
+        Ok(referrers)
+    }
+
+    async fn query_valid_derivers(&self, path: &StorePath) -> Result<Vec<StorePath>> {
+        if let Some(ref local) = self.local_store {
+            let derivers = local.db.query_valid_derivers(path)?;
+            if !derivers.is_empty() {
+                return Ok(derivers);
+            }
+        }
+        let info = self.query_path_info(path).await?;
+        Ok(info.into_iter().filter_map(|i| i.deriver).collect())
+    }
+
+    #[instrument(skip_all, fields(request), level = "debug", ret(Debug))]
+    async fn add_to_store_nar<R>(
+        &self,
+        info: ValidPathInfo,
+        reader: &mut R,
+        _repair: bool,
+        _dont_check_sigs: bool,
+    ) -> Result<()>
+    where
+        R: tokio::io::AsyncRead + Send + Unpin,
+    {
+        let (root_node, nar_sha256, nar_size) = ingest_nar_and_hash(
+            self.build_scheduler.blob_engine.clone(),
+            &self.build_scheduler.directory_service,
+            reader,
+            &info.info.ca,
+        )
+        .await
+        .map_err(|e| Error::other(e.to_string()))?;
+
+        if nar_size != info.info.nar_size || nar_sha256 != *info.info.nar_hash {
+            warn!(
+                nar_hash.expected = nixbase32::encode(&*info.info.nar_hash),
+                nar_hash.actual = nixbase32::encode(&nar_sha256),
+                "nar hash mismatch"
+            );
+            return Err(Error::other(
+                "ingested nar ended up different from what was specified in the request",
+            ));
+        }
+
+        if let Some(cahash) = &info.info.ca {
+            let actual_path = build_ca_path(
+                info.path.name(),
+                cahash.mode() == CAHashMode::Nar,
+                &cahash.hash(),
+                info.info.references.iter().map(|p| p.as_ref()),
+                false,
+            );
+
+            if actual_path != info.path.as_ref() {
+                return Err(Error::other("path mismatch"));
+            }
+        }
+
+        let path_info = PathInfo {
+            store_path: info.path,
+            node: root_node,
+            references: info.info.references,
+            nar_size,
+            nar_sha256,
+            signatures: info.info.signatures,
+            deriver: info.info.deriver,
+            ca: info.info.ca,
+        };
+        self.build_scheduler
+            .path_info_service
+            .put(path_info)
+            .await
+            .map_err(|e| Error::other(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn add_to_store<R>(
+        &self,
+        name: &str,
+        cam_str: &str,
+        refs: Vec<StorePath>,
+        _repair: bool,
+        reader: &mut R,
+    ) -> Result<ValidPathInfo>
+    where
+        R: tokio::io::AsyncRead + Send + Unpin,
+    {
+        let (root_node, nar_sha256, nar_size) = ingest_nar_and_hash(
+            self.build_scheduler.blob_engine.clone(),
+            &self.build_scheduler.directory_service,
+            reader,
+            &None,
+        )
+        .await
+        .map_err(|e| Error::other(e.to_string()))?;
+
+        let sp_name = StorePathName::from_str(name)
+            .map_err(|e| Error::new(ErrorKind::InvalidInput, format!("invalid store path name '{name}': {e}")))?;
+
+        let is_text = cam_str.starts_with("text:");
+        let is_flat = cam_str.starts_with("fixed:") && !cam_str.starts_with("fixed:r:");
+
+        let (store_path, ca) = if is_text {
+            // Read file bytes to compute SHA-256 text digest
+            let Node::File { digest, size, .. } = &root_node else {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "AddToStore text mode requires a regular file",
+                ));
+            };
+            let mut r = self
+                .build_scheduler
+                .blob_engine
+                .open_read(digest, Some(*size))
+                .await
+                .map_err(Error::other)?
+                .ok_or_else(|| Error::new(ErrorKind::NotFound, "ingested text blob missing"))?;
+            let mut buf = Vec::with_capacity(*size as usize);
+            tokio::io::AsyncReadExt::read_to_end(&mut r, &mut buf).await?;
+            let sha: [u8; 32] = Sha256::digest(&buf).into();
+            let sp = build_text_path(sp_name, &sha, refs.iter().map(|r| r.as_ref())).to_owned();
+            (sp, CAHash::Text(sha))
+        } else if is_flat {
+            let Node::File { digest, size, .. } = &root_node else {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "AddToStore flat mode requires a regular file",
+                ));
+            };
+            let mut r = self
+                .build_scheduler
+                .blob_engine
+                .open_read(digest, Some(*size))
+                .await
+                .map_err(Error::other)?
+                .ok_or_else(|| Error::new(ErrorKind::NotFound, "ingested flat blob missing"))?;
+            let mut buf = Vec::with_capacity(*size as usize);
+            tokio::io::AsyncReadExt::read_to_end(&mut r, &mut buf).await?;
+            let sha: [u8; 32] = Sha256::digest(&buf).into();
+            let h = NixHash::Sha256(sha);
+            let sp = build_ca_path(sp_name, false, &h, refs.iter().map(|r| r.as_ref()), false).to_owned();
+            (sp, CAHash::Flat(h))
+        } else {
+            let h = NixHash::Sha256(nar_sha256);
+            let sp = build_ca_path(sp_name, true, &h, refs.iter().map(|r| r.as_ref()), false).to_owned();
+            (sp, CAHash::Nar(h))
+        };
+
+        let mut references = refs;
+        references.sort();
+        references.dedup();
+
+        let path_info = PathInfo {
+            store_path: store_path.clone(),
+            node: root_node,
+            references: references.clone(),
+            nar_size,
+            nar_sha256,
+            signatures: vec![],
+            deriver: None,
+            ca: Some(ca.clone()),
+        };
+
+        self.build_scheduler
+            .path_info_service
+            .put(path_info)
+            .await
+            .map_err(Error::other)?;
+
+        Ok(ValidPathInfo {
+            path: store_path,
+            info: UnkeyedValidPathInfo {
+                deriver: None,
+                nar_hash: NarHash::from_digest(nar_sha256),
+                references,
+                registration_time: Self::now_secs(),
+                nar_size,
+                ultimate: true,
+                signatures: vec![],
+                ca: Some(ca),
+            },
+        })
+    }
+
+    async fn add_text_to_store(
+        &self,
+        suffix: &str,
+        text: &[u8],
+        refs: Vec<StorePath>,
+        _repair: bool,
+    ) -> Result<StorePath> {
+        let sp_name = StorePathName::from_str(suffix)
+            .map_err(|e| Error::new(ErrorKind::InvalidInput, format!("invalid suffix '{suffix}': {e}")))?;
+
+        let sha: [u8; 32] = Sha256::digest(text).into();
+        let store_path = build_text_path(sp_name, text, refs.iter().map(|r| r.as_ref())).to_owned();
+
+        let mut bw = self.build_scheduler.blob_engine.open_write().await;
+        tokio::io::AsyncWriteExt::write_all(&mut bw, text).await?;
+        let digest = bw.close().await.map_err(Error::other)?;
+
+        let node = Node::File {
+            digest,
+            size: text.len() as u64,
+            executable: false,
+        };
+        let (nar_size, nar_sha256) = self
+            .build_scheduler
+            .nar_calculation_service
+            .calculate_nar(&node)
+            .await
+            .map_err(Error::other)?;
+
+        let mut references = refs;
+        references.sort();
+        references.dedup();
+
+        self.build_scheduler
+            .path_info_service
+            .put(PathInfo {
+                store_path: store_path.clone(),
+                node,
+                references,
+                nar_size,
+                nar_sha256,
+                signatures: vec![],
+                deriver: None,
+                ca: Some(CAHash::Text(sha)),
+            })
+            .await
+            .map_err(Error::other)?;
+
+        // If this is a `.drv`, also record its outputs in LocalNixStore DB if present
+        if suffix.ends_with(".drv")
+            && let Some(ref local) = self.local_store
+            && let Ok(drv) = UnverifiedDerivation::from_aterm_bytes(text)
+        {
+            let outs: BTreeMap<String, StorePath> = drv
+                .outputs()
+                .iter()
+                .map(|(n, p)| (n.as_str().to_string(), p.clone()))
+                .collect();
+            let _ = local.db.register_derivation_outputs(&store_path, &outs);
+        }
+
+        Ok(store_path)
+    }
+
+    async fn add_signatures(&self, path: &StorePath, sigs: Vec<String>) -> Result<()> {
+        let parsed: Vec<Signature<String>> = sigs
+            .iter()
+            .map(|s| {
+                Signature::<String>::parse(s).map_err(|e| {
+                    Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("invalid signature '{s}': {e}"),
+                    )
+                })
+            })
+            .collect::<Result<_>>()?;
+
+        if let Some(ref local) = self.local_store {
+            return local.db.add_signatures(path, &parsed);
+        }
+        if let Some(mut pi) = self
+            .build_scheduler
+            .path_info_service
+            .get(*path.digest())
+            .await
+            .map_err(Error::other)?
+        {
+            for sig in parsed {
+                if !pi.signatures.contains(&sig) {
+                    pi.signatures.push(sig);
+                }
+            }
+            self.build_scheduler
+                .path_info_service
+                .put(pi)
+                .await
+                .map_err(Error::other)?;
+        }
+        Ok(())
+    }
+
+    async fn nar_from_path(
+        &self,
+        path: &StorePath,
+    ) -> std::io::Result<Box<dyn tokio::io::AsyncBufRead + Unpin + Send>> {
+        let path_info = self
+            .build_scheduler
+            .path_info_service
+            .get(*path.digest())
+            .await
+            .map_err(std::io::Error::other)?
+            .ok_or_else(|| std::io::Error::other("unknown store path"))?;
+
+        let blob_engine = self.build_scheduler.blob_engine.clone();
+        let directory_service = self.build_scheduler.directory_service.clone();
+
+        Ok(Box::new(
+            snix_store::nar::Reader::new(&path_info.node, blob_engine, directory_service)
+                .await
+                .map_err(std::io::Error::other)?,
+        ))
+    }
+
+    async fn build_paths(&self, derived_paths: Vec<DerivedPath>, mode: BuildMode) -> Result<()> {
+        let results = self.build_paths_with_results(derived_paths, mode).await?;
+        for kr in results {
+            match kr.result.status {
+                BuildStatus::Built
+                | BuildStatus::Substituted
+                | BuildStatus::AlreadyValid
+                | BuildStatus::ResolvesToAlreadyValid => {}
+                other => {
+                    let msg = String::from_utf8_lossy(&kr.result.error_msg);
+                    return Err(Error::other(format!(
+                        "build of '{}' failed ({other:?}): {msg}",
+                        kr.path
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn build_paths_with_results(
+        &self,
+        derived_paths: Vec<DerivedPath>,
+        mode: BuildMode,
+    ) -> Result<Vec<KeyedBuildResult>> {
+        let check_mode = mode == BuildMode::Check;
+        let mut results = Vec::with_capacity(derived_paths.len());
+
+        for dp in derived_paths {
+            let start = Self::now_secs();
+            let build_res = match &dp {
+                DerivedPath::Opaque(sp) => {
+                    if self.is_valid_path(sp).await? {
+                        Self::ok_build_result(BuildStatus::AlreadyValid, start, 0)
+                    } else {
+                        match self.build_scheduler.realize_store_path(&sp.as_ref()).await {
+                            Ok(Some(_)) => Self::ok_build_result(BuildStatus::Substituted, start, 0),
+                            Ok(None) => Self::err_build_result(
+                                BuildStatus::PermanentFailure,
+                                format!("path '{sp}' is not valid and has no substituter or deriver"),
+                                start,
+                            ),
+                            Err(e) => {
+                                self.failed_paths.write().insert(sp.clone());
+                                Self::err_build_result(
+                                    BuildStatus::PermanentFailure,
+                                    e.to_string(),
+                                    start,
+                                )
+                            }
+                        }
+                    }
+                }
+                DerivedPath::Built { drv_path, outputs } => {
+                    // Check if all requested outputs are already valid when not in check mode
+                    let already_valid = if !check_mode {
+                        if let Ok(drv) = self.build_scheduler.load_derivation(drv_path).await {
+                            let target_sps: Vec<StorePath> = match outputs {
+                                OutputSpec::All => drv.outputs().store_paths().cloned().collect(),
+                                OutputSpec::Named(names) => names
+                                    .iter()
+                                    .filter_map(|n| drv.outputs().get(n).cloned())
+                                    .collect(),
+                            };
+                            let mut all_ok = !target_sps.is_empty();
+                            for sp in &target_sps {
+                                if !self.is_valid_path(sp).await? {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            all_ok
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+
+                    if already_valid {
+                        Self::ok_build_result(BuildStatus::AlreadyValid, start, 0)
+                    } else {
+                        match self
+                            .build_scheduler
+                            .realize_derivation_outputs(drv_path, check_mode)
+                            .await
+                        {
+                            Ok(_) => Self::ok_build_result(BuildStatus::Built, start, 1),
+                            Err(e) => {
+                                let msg = e.to_string();
+                                let status = if msg.contains("may not be deterministic") {
+                                    BuildStatus::NotDeterministic
+                                } else {
+                                    self.failed_paths.write().insert(drv_path.clone());
+                                    BuildStatus::PermanentFailure
+                                };
+                                Self::err_build_result(status, msg, start)
+                            }
+                        }
+                    }
+                }
+            };
+
+            results.push(KeyedBuildResult {
+                path: dp,
+                result: build_res,
+            });
+        }
+
+        Ok(results)
+    }
+
+    async fn build_derivation(
+        &self,
+        drv_path: StorePath,
+        derivation: UnverifiedDerivation,
+        mode: BuildMode,
+    ) -> std::io::Result<BuildResult> {
+        let start = Self::now_secs();
+        let check_mode = mode == BuildMode::Check;
+
+        if !check_mode {
+            let mut all_valid = derivation.outputs().len() > 0;
+            for sp in derivation.outputs().store_paths() {
+                if !self.is_valid_path(sp).await? {
+                    all_valid = false;
+                    break;
+                }
+            }
+            if all_valid {
+                return Ok(Self::ok_build_result(BuildStatus::AlreadyValid, start, 0));
+            }
+        }
+
+        match self
+            .build_scheduler
+            .execute_unverified_derivation(&drv_path, derivation, check_mode)
+            .await
+        {
+            Ok(_) => Ok(Self::ok_build_result(BuildStatus::Built, start, 1)),
+            Err(e) => {
+                let msg = e.to_string();
+                let status = if msg.contains("may not be deterministic") {
+                    BuildStatus::NotDeterministic
+                } else {
+                    self.failed_paths.write().insert(drv_path);
+                    BuildStatus::PermanentFailure
+                };
+                Ok(Self::err_build_result(status, msg, start))
+            }
+        }
+    }
+
+    async fn query_missing(&self, derived_paths: Vec<DerivedPath>) -> Result<QueryMissingResult> {
+        let mut drv_paths = Vec::new();
+        let mut unknown = Vec::new();
+
+        for dp in derived_paths {
+            match dp {
+                DerivedPath::Opaque(sp) => {
+                    if !self.is_valid_path(&sp).await? {
+                        unknown.push(sp);
+                    }
+                }
+                DerivedPath::Built { drv_path, .. } => {
+                    drv_paths.push(drv_path);
+                }
+            }
+        }
+
+        let summary = self
+            .build_scheduler
+            .query_missing_for_derivations(&drv_paths)
+            .await?;
+
+        unknown.extend(summary.unknown);
+
+        Ok(QueryMissingResult {
+            will_build: summary.will_build,
+            will_substitute: summary.will_substitute,
+            unknown,
+            download_size: summary.download_size,
+            nar_size: summary.nar_size,
+        })
+    }
+
+    async fn query_derivation_output_map(
+        &self,
+        drv_path: &StorePath,
+    ) -> Result<BTreeMap<OutputName, Option<StorePath>>> {
+        if let Ok(drv) = self.build_scheduler.load_derivation(drv_path).await {
+            return Ok(drv
+                .outputs()
+                .iter()
+                .map(|(n, p)| (n.clone(), Some(p.clone())))
+                .collect());
+        }
+        if let Some(ref local) = self.local_store {
+            let db_map = local.db.query_derivation_output_map(drv_path)?;
+            if !db_map.is_empty() {
+                let mut out = BTreeMap::new();
+                for (k, v) in db_map {
+                    if let Ok(name) = k.parse::<OutputName>() {
+                        out.insert(name, Some(v));
+                    }
+                }
+                return Ok(out);
+            }
+        }
+        Err(Error::new(
+            ErrorKind::NotFound,
+            format!("derivation '{drv_path}' not found"),
+        ))
+    }
+
+    async fn add_temp_root(&self, path: &StorePath) -> std::io::Result<()> {
+        if let Some(ref local) = self.local_store {
+            local.add_temp_root(path);
+        } else {
+            self.fallback_temp_roots.write().insert(path.clone());
+        }
+        Ok(())
+    }
+
+    async fn add_indirect_root(&self, path: &str) -> std::io::Result<()> {
+        if let Some(ref local) = self.local_store {
+            local.add_indirect_root(Path::new(path))?;
+        } else {
+            debug!(path, "add_indirect_root ignored (no LocalNixStore attached)");
+        }
+        Ok(())
+    }
+
+    async fn add_perm_root(&self, path: &StorePath, gc_root: &str) -> Result<String> {
+        if let Some(ref local) = self.local_store {
+            let p = local.add_perm_root(path, Path::new(gc_root))?;
+            Ok(p.to_string_lossy().into_owned())
+        } else {
+            Ok(gc_root.to_string())
+        }
+    }
+
+    async fn find_roots(&self) -> Result<BTreeMap<String, StorePath>> {
+        if let Some(ref local) = self.local_store {
+            let roots = local.find_roots()?;
+            return Ok(roots
+                .into_iter()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v))
+                .collect());
+        }
+        Ok(self
+            .fallback_temp_roots
+            .read()
+            .iter()
+            .enumerate()
+            .map(|(i, sp)| (format!("{{temp:{i}}}"), sp.clone()))
+            .collect())
+    }
+
+    async fn sync_with_gc(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn collect_garbage(&self, req: CollectGarbageRequest) -> Result<CollectGarbageResponse> {
+        let Some(ref local) = self.local_store else {
+            return Ok(CollectGarbageResponse {
+                paths_deleted: vec![],
+                bytes_freed: 0,
+                reserved: IgnoredZero,
+            });
+        };
+        let action = match req.action {
+            0 => GcAction::ReturnLive,
+            1 => GcAction::ReturnDead,
+            2 => GcAction::DeleteDead,
+            3 => GcAction::DeleteSpecific,
+            other => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("unknown GC action {other}"),
+                ));
+            }
+        };
+        let gc = local.collect_garbage(action, &req.paths_to_delete, req.max_freed)?;
+        Ok(CollectGarbageResponse {
+            paths_deleted: gc.paths,
+            bytes_freed: gc.bytes_freed,
+            reserved: IgnoredZero,
+        })
+    }
+
+    async fn optimise_store(&self) -> Result<()> {
+        if let Some(ref local) = self.local_store {
+            let _ = local.optimise_store()?;
+        }
+        Ok(())
+    }
+
+    async fn verify_store(&self, check_contents: bool, _repair: bool) -> Result<bool> {
+        if let Some(ref local) = self.local_store {
+            let res = local.verify_store(check_contents).await?;
+            return Ok(!res.missing_paths.is_empty() || !res.corrupted_paths.is_empty());
+        }
+        Ok(false)
+    }
+
+    async fn register_drv_output(&self, realisation_json: &str) -> Result<()> {
+        let Some(ref local) = self.local_store else {
+            return Ok(());
+        };
+        let val: serde_json::Value = serde_json::from_str(realisation_json)
+            .map_err(|e| Error::new(ErrorKind::InvalidData, format!("invalid realisation JSON: {e}")))?;
+        let id = val
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "missing id in realisation"))?;
+        let (drv_hash_str, output_name) = id
+            .split_once('!')
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "invalid realisation id"))?;
+        let out_path_s = val
+            .get("outPath")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "missing outPath"))?;
+        let out_path = StorePath::from_bytes(out_path_s.as_bytes())
+            .or_else(|_| StorePath::from_absolute_path(out_path_s.as_bytes()))
+            .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        let signatures: Vec<String> = val
+            .get("signatures")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        local.db.register_realisation(&DbRealisation {
+            drv_hash_str: drv_hash_str.to_string(),
+            output_name: output_name.to_string(),
+            out_path,
+            signatures,
+        })
+    }
+
+    async fn query_realisation(&self, drv_output: &str) -> Result<Vec<String>> {
+        let Some(ref local) = self.local_store else {
+            return Ok(vec![]);
+        };
+        let Some((drv_hash, out_name)) = drv_output.split_once('!') else {
+            return Ok(vec![]);
+        };
+        let Some(real) = local.db.query_realisation(drv_hash, out_name)? else {
+            return Ok(vec![]);
+        };
+        let json = serde_json::json!({
+            "id": format!("{}!{}", real.drv_hash_str, real.output_name),
+            "outPath": real.out_path.to_string(),
+            "signatures": real.signatures,
+            "dependentRealisations": {},
+        });
+        Ok(vec![json.to_string()])
+    }
+
+    async fn add_build_log(&self, drv_path: &StorePath, log_bytes: Vec<u8>) -> Result<()> {
+        self.build_logs.write().insert(drv_path.clone(), log_bytes);
+        Ok(())
+    }
+
+    async fn query_failed_paths(&self) -> Result<Vec<StorePath>> {
+        Ok(self.failed_paths.read().iter().cloned().collect())
+    }
+
+    async fn clear_failed_paths(&self, paths: Vec<StorePath>) -> Result<()> {
+        let mut failed = self.failed_paths.write();
+        if paths.is_empty() {
+            failed.clear();
+        } else {
+            for p in paths {
+                failed.remove(&p);
+            }
+        }
+        Ok(())
+    }
+}
+
+// PathInfo lives in the snix-store crate, but does not depend on nix-compat's wire feature,
+// while UnkeyedValidPathInfo is only available if that feature is enabled. To avoid complexity
+// we manually convert as opposed to creating a From<PathInfo>.
+fn into_unkeyed_path_info(info: PathInfo) -> UnkeyedValidPathInfo {
+    UnkeyedValidPathInfo {
+        deriver: info.deriver,
+        nar_hash: NarHash::from_digest(info.nar_sha256),
+        references: info.references,
+        registration_time: 0,
+        nar_size: info.nar_size,
+        ultimate: false,
+        signatures: info.signatures,
+        ca: info.ca,
+    }
+}

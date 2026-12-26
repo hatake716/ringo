@@ -1,0 +1,28 @@
+{ depot, lib, ... }:
+
+(depot.snix.crates.workspaceMembers.snix-cli-nar-bridge.build.override {
+  runTests = true;
+}).overrideAttrs
+  (old: rec {
+    meta.ci.targets = lib.filter (x: lib.hasPrefix "with-features" x || x == "no-features") (
+      lib.attrNames passthru
+    );
+    passthru =
+      old.passthru
+      // (depot.snix.utils.mkFeaturePowerset {
+        inherit (old) crateName;
+        features = [
+          "xp-store-composition-cli"
+        ];
+        override =
+          old:
+          old
+          // {
+            features = old.features ++ [
+              "otlp"
+              "tracing-chrome"
+              "tracing-tracy"
+            ];
+          };
+      });
+  })

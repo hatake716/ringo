@@ -183,6 +183,7 @@ in
         toplevelDrv = builtins.unsafeDiscardStringContext cfg.system.build.toplevel.drvPath;
         failedAssertions = map (a: a.message) (builtins.filter (a: !a.assertion) cfg.assertions);
         kernelModDirVersion = cfg.boot.kernelPackages.kernel.modDirVersion;
+        nixPackageName = cfg.nix.package.pname or cfg.nix.package.name;
         systemdBoot = cfg.boot.loader.systemd-boot.enable;
         grubEnable = cfg.boot.loader.grub.enable;
         efiSupport = cfg.boot.loader.grub.efiSupport;
@@ -218,6 +219,7 @@ in
       for name, item in data.items():
           assert item["failedAssertions"] == [], f"{name}: failed assertions: {item['failedAssertions']}"
           assert item["kernelModDirVersion"] == "7.4.0-ringo", f"{name}: wrong kernel: {item['kernelModDirVersion']}"
+          assert item["nixPackageName"] == "rnix", f"{name}: wrong nix.package: {item['nixPackageName']}"
           assert item["toplevelDrv"].endswith(".drv"), f"{name}: invalid drvPath: {item['toplevelDrv']}"
 
       v10 = data["v1_0_minimal"]

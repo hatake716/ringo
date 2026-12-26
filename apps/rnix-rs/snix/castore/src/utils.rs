@@ -1,0 +1,276 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use url::Url;
+
+use crate::blob_engine::{self, BlobEngine};
+use crate::blobstore::BlobStore;
+use crate::chunkstore::ChunkStore;
+use crate::composition::{
+    Composition, DeserializeWithRegistry, InstanceName, REG, ServiceBuilder, with_registry,
+};
+use crate::directoryservice::DirectoryService;
+
+#[derive(serde::Deserialize, Default)]
+pub struct CompositionConfigs {
+    pub blob_stores: HashMap<
+        InstanceName,
+        DeserializeWithRegistry<Box<dyn ServiceBuilder<Output = dyn BlobStore>>>,
+    >,
+    pub chunk_stores: HashMap<
+        InstanceName,
+        DeserializeWithRegistry<Box<dyn ServiceBuilder<Output = dyn ChunkStore>>>,
+    >,
+    pub directoryservices: HashMap<
+        InstanceName,
+        DeserializeWithRegistry<Box<dyn ServiceBuilder<Output = dyn DirectoryService>>>,
+    >,
+}
+
+/// Provides a set of clap arguments to configure snix-castore services.
+///
+/// This particular variant has defaults tailored for usecases accessing data
+/// directly locally, like the `snix store daemon` command.
+#[derive(clap::Parser, Clone)]
+#[group(id = "CastoreServiceUrls")]
+pub struct ServiceUrls {
+    #[arg(
+        long,
+        env,
+        default_value = "objectstore+file:/var/lib/snix-castore/blobs"
+    )]
+    pub blob_store_addr: Url,
+
+    #[arg(
+        long,
+        env,
+        default_value = "objectstore+file:/var/lib/snix-castore/blobs"
+    )]
+    pub chunk_store_addr: Url,
+
+    #[arg(
+        long,
+        env,
+        default_value = "redb:/var/lib/snix-castore/directories.redb"
+    )]
+    pub directory_service_addr: Url,
+
+    /// Path to a TOML file describing the way the services should be composed
+    /// Experimental because the format is not final.
+    /// If specified, the other service addrs are ignored.
+    #[cfg(feature = "xp-composition-cli")]
+    #[arg(long, env)]
+    pub experimental_store_composition: Option<String>,
+}
+
+/// Provides a set of clap arguments to configure snix-castore services.
+///
+/// This particular variant has defaults tailored for usecases accessing data
+/// from another running snix daemon, via gRPC.
+#[derive(clap::Parser, Clone)]
+#[group(id = "CastoreServiceUrlsGrpc")]
+pub struct ServiceUrlsGrpc {
+    #[arg(long, env, default_value = "grpc+http://[::1]:8000")]
+    blob_store_addr: Url,
+
+    #[arg(long, env, default_value = "grpc+http://[::1]:8000")]
+    chunk_store_addr: Url,
+
+    #[arg(long, env, default_value = "grpc+http://[::1]:8000")]
+    directory_service_addr: Url,
+
+    #[cfg(feature = "xp-composition-cli")]
+    #[arg(long, env)]
+    experimental_store_composition: Option<String>,
+}
+
+/// Provides a set of clap arguments to configure snix-castore services.
+///
+/// This particular variant has defaults tailored for usecases keeping all data
+/// in memory.
+/// It's currently used in snix-cli, as we don't really care about persistency
+/// there yet, and using something else here might make some perf output harder
+/// to interpret.
+#[derive(clap::Parser, Clone)]
+#[group(id = "CastoreServiceUrlsMemory")]
+pub struct ServiceUrlsMemory {
+    #[arg(long, env, default_value = "memory:")]
+    blob_store_addr: Url,
+
+    #[arg(long, env, default_value = "memory:")]
+    chunk_store_addr: Url,
+
+    #[arg(long, env, default_value = "redb+memory:")]
+    directory_service_addr: Url,
+
+    #[cfg(feature = "xp-composition-cli")]
+    #[arg(long, env)]
+    experimental_store_composition: Option<String>,
+}
+
+impl From<ServiceUrlsGrpc> for ServiceUrls {
+    fn from(
+        ServiceUrlsGrpc {
+            blob_store_addr,
+            chunk_store_addr,
+            directory_service_addr,
+            #[cfg(feature = "xp-composition-cli")]
+            experimental_store_composition,
+        }: ServiceUrlsGrpc,
+    ) -> ServiceUrls {
+        ServiceUrls {
+            blob_store_addr,
+            chunk_store_addr,
+            directory_service_addr,
+            #[cfg(feature = "xp-composition-cli")]
+            experimental_store_composition,
+        }
+    }
+}
+
+impl From<ServiceUrlsMemory> for ServiceUrls {
+    fn from(
+        ServiceUrlsMemory {
+            blob_store_addr,
+            chunk_store_addr,
+            directory_service_addr,
+            #[cfg(feature = "xp-composition-cli")]
+            experimental_store_composition,
+        }: ServiceUrlsMemory,
+    ) -> ServiceUrls {
+        ServiceUrls {
+            blob_store_addr,
+            chunk_store_addr,
+            directory_service_addr,
+            #[cfg(feature = "xp-composition-cli")]
+            experimental_store_composition,
+        }
+    }
+}
+
+/// Deserializes service addresses into composition config, configuring each
+/// service as the single "root".
+/// If the `xp-composition-cli` feature is enabled, and a file specified in the
+/// `--experimental-store-composition` parameter, this is used instead.
+pub async fn addrs_to_configs(
+    urls: impl Into<ServiceUrls>,
+) -> Result<CompositionConfigs, Box<dyn std::error::Error + Send + Sync>> {
+    let ServiceUrls {
+        blob_store_addr,
+        chunk_store_addr,
+        directory_service_addr,
+        #[cfg(feature = "xp-composition-cli")]
+        experimental_store_composition,
+    } = urls.into();
+
+    #[cfg(feature = "xp-composition-cli")]
+    if let Some(conf_path) = experimental_store_composition {
+        let conf_text = tokio::fs::read_to_string(conf_path).await?;
+        return Ok(with_registry(&REG, || toml::from_str(&conf_text))?);
+    }
+
+    let mut configs: CompositionConfigs = Default::default();
+
+    configs.blob_stores.insert(
+        InstanceName::ROOT,
+        with_registry(&REG, || blob_store_addr.try_into())?,
+    );
+    configs.chunk_stores.insert(
+        InstanceName::ROOT,
+        with_registry(&REG, || chunk_store_addr.try_into())?,
+    );
+    configs.directoryservices.insert(
+        InstanceName::ROOT,
+        with_registry(&REG, || directory_service_addr.try_into())?,
+    );
+    Ok(configs)
+}
+
+/// Construct the castore handles from their addrs.
+pub async fn construct_services(
+    urls: impl Into<ServiceUrls>,
+) -> Result<
+    (
+        Arc<dyn BlobStore>,
+        Arc<dyn ChunkStore>,
+        Arc<dyn BlobEngine>,
+        Arc<dyn DirectoryService>,
+    ),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    let configs = addrs_to_configs(urls).await?;
+    construct_services_from_configs(configs).await
+}
+
+/// Construct the castore handles from their addrs.
+pub async fn construct_services_from_configs(
+    configs: CompositionConfigs,
+) -> Result<
+    (
+        Arc<dyn BlobStore>,
+        Arc<dyn ChunkStore>,
+        Arc<dyn BlobEngine>,
+        Arc<dyn DirectoryService>,
+    ),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    let mut comp = Composition::new(&REG);
+
+    comp.extend(configs.blob_stores);
+    comp.extend(configs.chunk_stores);
+    comp.extend(configs.directoryservices);
+
+    let blob_store: Arc<dyn BlobStore> = comp.build(InstanceName::ROOT).await?;
+    let chunk_store: Arc<dyn ChunkStore> = comp.build(InstanceName::ROOT).await?;
+    let blob_engine: Arc<dyn BlobEngine> = Arc::new(
+        blob_engine::ChunkingBlobEngine::builder()
+            .blob_store(blob_store.clone())
+            .chunk_store(chunk_store.clone())
+            .build(),
+    );
+    let directory_service: Arc<dyn DirectoryService> = comp.build(InstanceName::ROOT).await?;
+
+    Ok((blob_store, chunk_store, blob_engine, directory_service))
+}
+
+/// Returns a new [DirectoryService]. Should only be used for tests.
+#[cfg(any(test, feature = "mocks"))]
+pub fn gen_test_directory_service() -> impl DirectoryService + Clone {
+    crate::directoryservice::RedbDirectoryService::new_temporary(InstanceName::UUT)
+}
+
+/// Returns a new in-memory [BlobStore]. Should only be used for tests.
+#[cfg(any(test, feature = "mocks"))]
+pub fn gen_test_blob_store() -> impl BlobStore + Clone {
+    crate::blobstore::memory::MemoryBlobStore::new(InstanceName::UUT)
+}
+
+/// Returns a new in-memory [ChunkStore]. Should only be used for tests.
+#[cfg(any(test, feature = "mocks"))]
+pub fn gen_test_chunk_store() -> impl ChunkStore + Clone {
+    crate::chunkstore::memory::MemoryChunkStore::new(InstanceName::UUT)
+}
+
+/// Returns a new [BlobEngine]. Should only be used for tests.
+///
+/// We wrap the underlying stores into Arc to match the signature of
+/// [construct_services_from_configs], so the downcast in SnixStoreFs works.
+///
+/// [BlobEngine]: crate::blob_engine::BlobEngine
+/// [construct_services_from_configs]: snix_castore::utils::construct_services_from_configs]
+#[cfg(any(test, feature = "mocks"))]
+pub fn gen_test_blob_engine()
+-> Arc<crate::blob_engine::ChunkingBlobEngine<Arc<dyn BlobStore>, Arc<dyn ChunkStore>>> {
+    use crate::blob_engine::ChunkingBlobEngine;
+
+    let blob_store = Arc::new(gen_test_blob_store()) as Arc<dyn BlobStore>;
+    let chunk_store = Arc::new(gen_test_chunk_store()) as Arc<dyn ChunkStore>;
+
+    let blob_engine = ChunkingBlobEngine::builder()
+        .blob_store(blob_store)
+        .chunk_store(chunk_store)
+        // very small on purpose here, for tests.
+        .avg_chunk_size(512)
+        .build();
+
+    Arc::new(blob_engine)
+}

@@ -213,6 +213,7 @@
             mold
             sccache
             nix-fast-build
+            localPackages.rnix
           ];
           shellHook = ''
             export RUSTC_WRAPPER="${spConfig.pkgs.sccache}/bin/sccache"

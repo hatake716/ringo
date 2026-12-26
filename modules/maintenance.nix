@@ -1,6 +1,6 @@
 # modules/maintenance.nix — Nix ストアの手入れと、ログ・ダンプの上限管理。
 
-{ config, lib, ... }:
+{ config, lib, pkgs, ... }:
 
 let
   sp = config.ringo.spMode;
@@ -15,7 +15,15 @@ let
       lib.toInt hiCfg.nixMaxJobs;
 in
 {
-  ## ---- Nix そのものの設定 --------------------------------------------------
+  ## ---- Nix そのものの設定 (RNIX 純 Rust 実装) ------------------------------
+
+  # C++ Nix の完全ドロップイン代替として純 Rust 製 RNIX を既定採用する。
+  # nixos-rebuild / nixos-option / nixos-version も RNIX 実装に統一し、
+  # 上流ラッパーとのバイナリ重複を排除する。
+  nix.package = lib.mkDefault pkgs.localPackages.rnix;
+  system.tools.nixos-rebuild.enable = lib.mkDefault false;
+  system.tools.nixos-option.enable = lib.mkDefault false;
+  system.tools.nixos-version.enable = lib.mkDefault false;
 
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
 

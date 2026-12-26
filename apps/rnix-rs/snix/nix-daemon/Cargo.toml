@@ -1,0 +1,29 @@
+[package]
+name = "nix-daemon"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+
+[dependencies]
+bytes.workspace = true
+futures.workspace = true
+nix-compat = { path = "../nix-compat", features = ["daemon", "serde"] }
+parking_lot.workspace = true
+rnix-local-store.path = "../local-store"
+serde_json.workspace = true
+sha2.workspace = true
+snix-castore.path = "../castore"
+snix-store.path = "../store"
+snix-build-glue.path = "../build-glue"
+snix-build.path = "../build"
+tokio = { workspace = true }
+url.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+bstr.workspace = true
+snix-castore = { path = "../castore", features = ["mocks"] }
+tempfile.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

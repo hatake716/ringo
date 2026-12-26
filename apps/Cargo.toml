@@ -10,6 +10,7 @@ exclude = [
     "googlebook-vm-rs",
     "package-update-rs",
     "ringo-installer-rs",
+    "rnix-rs",
     "services-rs",
     "steam-dual-gpu-rs",
     "strata-rs",

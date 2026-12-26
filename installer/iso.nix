@@ -304,8 +304,9 @@ let
     home-manager.outPath
     nix-flatpak.outPath
 
-    # 3. インストーラー本体とクリーン Flake ソース
+    # 3. インストーラー本体・RNIX・クリーン Flake ソース
     installerPkg
+    pkgs.localPackages.rnix
     sanitizedFlakeSrc
 
     # 4. オフライン nix build で新規ホストの軽量 drv (etc/initrd/home-manager/GRUB/Plymouth) を
@@ -526,8 +527,12 @@ in
     ];
   };
 
-  # ---- Nix 設定 (Flakes 有効) ----------------------------------------------
+  # ---- Nix 設定 (RNIX 純 Rust 実装 + Flakes 有効) --------------------------
+  nix.package = lib.mkForce pkgs.localPackages.rnix;
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
+  system.tools.nixos-rebuild.enable = lib.mkForce false;
+  system.tools.nixos-option.enable = lib.mkForce false;
+  system.tools.nixos-version.enable = lib.mkForce false;
 
   # ---- クリーン Flake ソース & オフライン入力パス配置 ----------------------
   environment.etc."ringo-installer/flake-src".source = sanitizedFlakeSrc;

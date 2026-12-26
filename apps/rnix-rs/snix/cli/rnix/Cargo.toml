@@ -1,0 +1,37 @@
+[package]
+name = "rnix-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+
+[[bin]]
+name = "rnix"
+path = "src/main.rs"
+
+[dependencies]
+bstr.workspace = true
+bytes.workspace = true
+clap.workspace = true
+data-encoding.workspace = true
+ed25519-dalek.workspace = true
+futures.workspace = true
+mimalloc.workspace = true
+nix-compat = { path = "../../nix-compat", features = ["daemon", "flakeref", "serde"] }
+nix-daemon = { path = "../../nix-daemon" }
+rnix-local-store = { path = "../../local-store" }
+rustyline.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snix-build = { path = "../../build" }
+snix-build-glue = { path = "../../build-glue" }
+snix-castore = { path = "../../castore" }
+snix-eval = { path = "../../eval" }
+snix-glue = { path = "../../glue" }
+snix-store = { path = "../../store", default-features = false, features = [] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+url.workspace = true
+walkdir.workspace = true

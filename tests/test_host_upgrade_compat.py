@@ -35,6 +35,7 @@ def eval_thin_host_summary(host_dir: Path, ringo_path: Path, config_name: str = 
     in {
       failedAssertions = map (a: a.message) (builtins.filter (a: !a.assertion) cfg.assertions);
       kernelModDirVersion = cfg.boot.kernelPackages.kernel.modDirVersion;
+      nixPackageName = cfg.nix.package.pname or cfg.nix.package.name;
       systemdBoot = cfg.boot.loader.systemd-boot.enable;
       grubEnable = cfg.boot.loader.grub.enable;
       efiSupport = cfg.boot.loader.grub.efiSupport;
@@ -74,6 +75,7 @@ class HostUpgradeCompatTests(unittest.TestCase):
             s10 = eval_thin_host_summary(d10, REPO_ROOT, "ringo")
             self.assertEqual(s10["failedAssertions"], [])
             self.assertEqual(s10["kernelModDirVersion"], "7.4.0-ringo")
+            self.assertEqual(s10["nixPackageName"], "rnix")
             self.assertEqual(s10["normalUsers"], ["legacyuser"])
             self.assertTrue(s10["systemdBoot"])
             self.assertFalse(s10["spModeEnabled"])
@@ -101,6 +103,7 @@ class HostUpgradeCompatTests(unittest.TestCase):
             s_dual = eval_thin_host_summary(d_dual, REPO_ROOT, "ringo", locked_offline=True)
             self.assertEqual(s_dual["failedAssertions"], [])
             self.assertEqual(s_dual["kernelModDirVersion"], "7.4.0-ringo")
+            self.assertEqual(s_dual["nixPackageName"], "rnix")
             self.assertEqual(s_dual["normalUsers"], ["taro"])
             self.assertNotIn("takeshi", s_dual["normalUsers"])
             self.assertTrue(s_dual["grubEnable"])
@@ -116,6 +119,7 @@ class HostUpgradeCompatTests(unittest.TestCase):
             s_bios = eval_thin_host_summary(d_bios, REPO_ROOT, "ringo")
             self.assertEqual(s_bios["failedAssertions"], [])
             self.assertEqual(s_bios["kernelModDirVersion"], "7.4.0-ringo")
+            self.assertEqual(s_bios["nixPackageName"], "rnix")
             self.assertEqual(sorted(s_bios["normalUsers"]), ["alice", "sysadmin"])
             self.assertTrue(s_bios["grubEnable"])
             self.assertEqual(s_bios["grubDevice"], "/dev/vda")
@@ -128,6 +132,7 @@ class HostUpgradeCompatTests(unittest.TestCase):
             s_sp = eval_thin_host_summary(d_sp, REPO_ROOT, "ringo-sp")
             self.assertEqual(s_sp["failedAssertions"], [])
             self.assertEqual(s_sp["kernelModDirVersion"], "7.4.0-ringo")
+            self.assertEqual(s_sp["nixPackageName"], "rnix")
             self.assertEqual(s_sp["normalUsers"], ["builder"])
             self.assertTrue(s_sp["spModeEnabled"])
             self.assertIn(8080, s_sp["allowedTCPPorts"])
@@ -162,6 +167,7 @@ class HostUpgradeCompatTests(unittest.TestCase):
             s = eval_thin_host_summary(thin_default, export_dir, "ringo")
             self.assertEqual(s["failedAssertions"], [])
             self.assertEqual(s["kernelModDirVersion"], "7.4.0-ringo")
+            self.assertEqual(s["nixPackageName"], "rnix")
             self.assertEqual(s["normalUsers"], ["ringo"])
 
 

@@ -1,0 +1,175 @@
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+
+use anyhow::Context;
+use futures::stream::BoxStream;
+use snix_castore::{
+    blob_engine::BlobEngine, directoryservice::DirectoryService, fs::fuse::FuseDaemon,
+};
+use tokio::process::{Child, Command};
+use tracing::{Span, debug, instrument};
+use uuid::Uuid;
+
+use super::{BuildFailure, BuildService, BuildUpdate};
+use crate::sandbox::event::{SandboxEvent, stream_process};
+use crate::{buildservice::BuildRequest, oci::OciOutputs};
+use crate::{
+    buildservice::streaming::run_build_streaming,
+    oci::{make_bundle, make_spec},
+};
+
+fn resolve_sandbox_shell() -> String {
+    if let Ok(p) = std::env::var("SNIX_BUILD_SANDBOX_SHELL") {
+        return p;
+    }
+    if let Some(p) = option_env!("SNIX_BUILD_SANDBOX_SHELL") {
+        return p.to_string();
+    }
+    for candidate in ["/bin/busybox", "/usr/bin/busybox", "/bin/sh"] {
+        if Path::new(candidate).exists() {
+            return candidate.to_string();
+        }
+    }
+    "/bin/sh".to_string()
+}
+const MAX_CONCURRENT_BUILDS: usize = 2; // TODO: make configurable
+
+pub struct OCIBuildService<BE, DS> {
+    /// Root path in which all bundles are created in
+    bundle_root: PathBuf,
+
+    /// Handle to a [BlobEngine], used by filesystems spawned during builds.
+    blob_engine: BE,
+    /// Handle to a [DirectoryService], used by filesystems spawned during builds.
+    directory_service: DS,
+
+    // semaphore to track number of concurrently running builds.
+    // this is necessary, as otherwise we very quickly run out of open file handles.
+    concurrent_builds: tokio::sync::Semaphore,
+}
+
+impl<BE, DS> OCIBuildService<BE, DS> {
+    pub fn new(bundle_root: PathBuf, blob_engine: BE, directory_service: DS) -> Self {
+        // We map root inside the container to the uid/gid this is running at,
+        // and allocate one for uid 1000 into the container from the range we
+        // got in /etc/sub{u,g}id.
+        // FUTUREWORK: use different uids?
+        Self {
+            bundle_root,
+            blob_engine,
+            directory_service,
+            concurrent_builds: tokio::sync::Semaphore::new(MAX_CONCURRENT_BUILDS),
+        }
+    }
+}
+
+impl<BE, DS> OCIBuildService<BE, DS>
+where
+    BE: BlobEngine + Clone + 'static,
+    DS: DirectoryService + Clone + 'static,
+{
+    /// Assembles an OCI container environment and prepares its execution
+    ///
+    /// Returns a stream which emits events as the build progresses and a SandboxOutputs handle
+    /// which can be used by callers to access build output paths relative to the logical root of
+    /// the sandbox. SandboxOutputs.find_paths are only guaranteed to succeed after the build has
+    /// finished, in other words the stream has ended.
+    async fn spawn_bundle_process(
+        &self,
+        request: &BuildRequest,
+        bundle_path: &Path,
+        build_name: &str,
+    ) -> Result<(BoxStream<'static, SandboxEvent>, OciOutputs), BuildFailure> {
+        let outputs = OciOutputs::new(bundle_path, &request.scratch_paths)?;
+        let sandbox_shell = resolve_sandbox_shell();
+        let mut runtime_spec =
+            make_spec(request, true, &sandbox_shell).context("failed to create spec")?;
+
+        let linux = runtime_spec.linux().clone().unwrap();
+        runtime_spec.set_linux(Some(linux));
+
+        make_bundle(request, &runtime_spec, bundle_path).context("failed to produce bundle")?;
+
+        let blob_engine = self.blob_engine.clone();
+        let directory_service = self.directory_service.clone();
+        let dest = bundle_path.join("inputs");
+        let root_nodes = Box::new(request.inputs.clone());
+
+        let fuse_daemon = tokio::task::spawn_blocking(move || {
+            let fs = snix_castore::fs::SnixStoreFs::new(
+                blob_engine,
+                directory_service,
+                root_nodes,
+                snix_castore::fs::FSSettings {
+                    list_root: true,
+                    uid_gid_override: None,
+                    show_xattr: false,
+                },
+                tokio::runtime::Handle::current(),
+            );
+            FuseDaemon::new(fs, dest, 4, true).context("failed to start fuse daemon")
+        })
+        .await
+        .map_err(|e| BuildFailure::Other {
+            message: e.to_string(),
+        })??;
+
+        debug!(bundle.path=?bundle_path, "about to spawn bundle");
+
+        let child = spawn_bundle(bundle_path, build_name)?;
+        let stream = stream_process(child, fuse_daemon)?;
+        Ok((stream, outputs))
+    }
+}
+
+impl<BE, DS> BuildService for OCIBuildService<BE, DS>
+where
+    BE: BlobEngine + Clone + 'static,
+    DS: DirectoryService + Clone + 'static,
+{
+    #[instrument(skip_all, fields(build.name=tracing::field::Empty))]
+    fn do_build(&self, request: BuildRequest) -> BoxStream<'_, BuildUpdate> {
+        let span = Span::current();
+        let build_name = Uuid::new_v4();
+        let bundle_path = self.bundle_root.join(build_name.to_string());
+        span.record("build.name", build_name.to_string());
+
+        run_build_streaming(
+            &self.concurrent_builds,
+            self.blob_engine.clone(),
+            self.directory_service.clone(),
+            request.outputs.clone(),
+            move || async move {
+                self.spawn_bundle_process(&request, &bundle_path, &build_name.to_string())
+                    .await
+            },
+        )
+    }
+}
+
+/// Spawns runc with the bundle at bundle_path.
+/// On success, returns the child.
+#[instrument(err)]
+fn spawn_bundle(
+    bundle_path: impl AsRef<OsStr> + std::fmt::Debug,
+    bundle_name: &str,
+) -> std::io::Result<Child> {
+    let mut command = Command::new("runc");
+
+    command
+        .args(&[
+            "run".into(),
+            "--bundle".into(),
+            bundle_path.as_ref().to_os_string(),
+            bundle_name.into(),
+        ])
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+
+    command.spawn()
+}
