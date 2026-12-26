@@ -254,6 +254,8 @@ jobs:
             extra-trusted-public-keys = ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo=
             fallback = true
             narinfo-cache-negative-ttl = 0
+            connect-timeout = 30
+            http-connections = 10
             download-buffer-size = 134217728
 
       - name: Verify core Ringo packages & cacheExtras are 100% served from binary cache
@@ -285,11 +287,14 @@ jobs:
           mkdir -p "$HOST_DIR"
           cp -a tests/fixtures/hosts/v1_3_dualboot_uefi/. "$HOST_DIR/"
           printf '{\n  inputs.ringo.url = "path:%s";\n  outputs = { ringo, ... }: ringo.lib.mkHost { hostDir = ./.; };\n}\n' "$PWD" > "$HOST_DIR/flake.nix"
-          DRY_OUT="$(nix build --dry-run --no-write-lock-file "path:$HOST_DIR#nixosConfigurations.ringo.config.system.build.toplevel" 2>&1)"
-          printf '%s\n' "$DRY_OUT"
-          DRY_OUT="$DRY_OUT" python3 -c '
+          DRY_LOG="$RUNNER_TEMP/thin-host-dry-run.log"
+          nix build --dry-run --no-write-lock-file "path:$HOST_DIR#nixosConfigurations.ringo.config.system.build.toplevel" > "$DRY_LOG" 2>&1
+          cat "$DRY_LOG"
+          python3 - "$DRY_LOG" <<'PY'
           import os
-          text = os.environ["DRY_OUT"]
+          import sys
+          from pathlib import Path
+          text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
           built_section = []
           in_built = False
           for line in text.splitlines():
@@ -324,7 +329,7 @@ jobs:
           if hits:
               raise SystemExit(f"ERROR: Heavy derivations would build locally instead of hitting cache: {hits}")
           print(f"Thin host dry-run OK ({len(built_section)} tiny host-local drv(s) only, 0 heavy builds).")
-          '
+          PY
 
       - name: Promote stable branch
         run: git push --force origin "${GITHUB_SHA}:refs/heads/stable"
