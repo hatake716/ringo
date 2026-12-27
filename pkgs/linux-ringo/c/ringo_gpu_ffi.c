@@ -180,32 +180,14 @@ bool ringo_gpu_nouveau_allow(u16 pci_bdf, u16 pci_device,
 }
 EXPORT_SYMBOL_GPL(ringo_gpu_nouveau_allow);
 
-s64 ringo_gpu_sched_save_vruntime(s64 vruntime_ns, s64 min_vruntime_ns)
+u8 ringo_gpu_vram_bo_priority(bool is_kernel_bo, bool is_discardable,
+			      bool is_vram_domain, u64 size_bytes,
+			      u8 bore_score)
 {
-	return ringo_gpu_rs_sched_save_vruntime(vruntime_ns, min_vruntime_ns);
+	return ringo_gpu_rs_vram_priority(is_kernel_bo, is_discardable,
+					  is_vram_domain, size_bytes, bore_score);
 }
-EXPORT_SYMBOL_GPL(ringo_gpu_sched_save_vruntime);
-
-s64 ringo_gpu_sched_restore_vruntime(s64 saved_vruntime_ns, s64 min_vruntime_ns,
-				     int prio, int rq_prio,
-				     u64 avg_us, u64 sched_avg_us,
-				     u8 bore_score)
-{
-	return ringo_gpu_rs_sched_restore_vruntime(saved_vruntime_ns, min_vruntime_ns,
-						   prio, rq_prio,
-						   avg_us, sched_avg_us, bore_score);
-}
-EXPORT_SYMBOL_GPL(ringo_gpu_sched_restore_vruntime);
-
-s64 ringo_gpu_sched_update_vruntime(s64 cur_vruntime_ns, s64 delta_ns,
-				    int prio, u64 avg_us, u64 sched_avg_us,
-				    u8 bore_score)
-{
-	return ringo_gpu_rs_sched_update_vruntime(cur_vruntime_ns, delta_ns,
-						  prio, avg_us, sched_avg_us,
-						  bore_score);
-}
-EXPORT_SYMBOL_GPL(ringo_gpu_sched_update_vruntime);
+EXPORT_SYMBOL_GPL(ringo_gpu_vram_bo_priority);
 
 /* ---- Sysctls (`kernel.ringo_gpu_*`) ------------------------------------- */
 
@@ -288,6 +270,15 @@ static struct ctl_table ringo_gpu_sysctls[] = {
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= SYSCTL_THREE,
 	},
+	{
+		.procname	= "ringo_gpu_vram_policy",
+		.data		= &ringo_gpu_vram_policy,
+		.maxlen		= sizeof(u8),
+		.mode		= 0644,
+		.proc_handler	= proc_dou8vec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
 };
 
 static int __init ringo_gpu_sysctl_init(void)
@@ -334,10 +325,12 @@ static int ringo_gpu_proc_show(struct seq_file *m, void *v)
 		   READ_ONCE(ringo_gpu_intel_arc_xe),
 		   ringo_gpu_rs_nvidia_mode_name(nv_mode));
 	seq_printf(m,
-		   "# stats jobs=%llu interactive_boosts=%llu heavy_dampens=%llu probes_tier1=%llu probes_compat=%llu probes_yielded=%llu probes_rejected=%llu\n",
+		   "# stats jobs=%llu interactive_boosts=%llu heavy_dampens=%llu vram_boosts=%llu vram_bulk_demotes=%llu probes_tier1=%llu probes_compat=%llu probes_yielded=%llu probes_rejected=%llu\n",
 		   stats.jobs_scheduled,
 		   stats.interactive_boosts,
 		   stats.heavy_dampens,
+		   stats.vram_boosts,
+		   stats.vram_bulk_demotes,
 		   stats.probes_accepted_tier1,
 		   stats.probes_accepted_compat,
 		   stats.probes_yielded,

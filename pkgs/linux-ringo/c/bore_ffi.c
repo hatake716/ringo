@@ -2,10 +2,11 @@
 /*
  * Minimal C FFI bridge for the Ringo BORE-RS Rust CPU scheduler.
  *
- * Contains NO scheduling algorithm or policy logic: every scheduling decision,
- * burst calculation, penalty smoothing, cache average, and inheritance walk
- * executes in kernel/sched/bore_rs.rs. This file only wraps private kernel
- * macros/inline helpers, static keys, sysctl plumbing, and /proc/bore output.
+ * Hot-path task checks, RCU child/thread-group traversals, static-key checks,
+ * burst accounting, penalty smoothing, cache averaging, LLC locality bias, and
+ * inheritance walks all execute directly in kernel/sched/bore_rs.rs. This file
+ * holds only static-key definitions, cold reweight helpers, sysctl plumbing,
+ * and /proc/bore output.
  */
 #include <linux/cpuset.h>
 #include <linux/idr.h>
@@ -65,26 +66,6 @@ void bore_ffi_set_static_key(u32 key_id, bool enable)
 	}
 }
 
-bool bore_ffi_task_is_idle_policy(struct task_struct *p)
-{
-	return task_has_idle_policy(p);
-}
-
-bool bore_ffi_task_is_fair_eligible(struct task_struct *p)
-{
-	return p && p->sched_class == &fair_sched_class && !p->exit_state;
-}
-
-bool bore_ffi_task_in_iowait(struct task_struct *p)
-{
-	return p->in_iowait;
-}
-
-bool bore_ffi_task_cgroup_frozen(struct task_struct *p)
-{
-	return cgroup_task_frozen(p);
-}
-
 void bore_ffi_reweight_task_fair(struct task_struct *p, struct load_weight *lw)
 {
 	reweight_task_fair(task_rq(p), p, lw);
@@ -95,54 +76,14 @@ void bore_ffi_set_load_weight(struct task_struct *p, bool update_load)
 	set_load_weight(p, update_load);
 }
 
-u64 bore_ffi_rq_clock(struct task_struct *p)
-{
-	return rq_clock(task_rq(p));
-}
-
-void bore_ffi_rcu_read_lock(void)
-{
-	rcu_read_lock();
-}
-
-void bore_ffi_rcu_read_unlock(void)
-{
-	rcu_read_unlock();
-}
-
-struct task_struct *bore_ffi_real_parent_rcu(struct task_struct *p)
-{
-	return rcu_dereference(p->real_parent);
-}
-
-struct task_struct *bore_ffi_real_parent_access(struct task_struct *p)
-{
-	return rcu_access_pointer(p->real_parent);
-}
-
-struct task_struct *bore_ffi_first_child_rcu(struct task_struct *p)
-{
-	return list_first_or_null_rcu(&p->children, struct task_struct, sibling);
-}
-
-struct task_struct *bore_ffi_next_child_rcu(struct task_struct *parent,
-					    struct task_struct *child)
-{
-	struct list_head *next = rcu_dereference(child->sibling.next);
-
-	if (next == &parent->children)
-		return NULL;
-	return list_entry(next, struct task_struct, sibling);
-}
-
-struct task_struct *bore_ffi_next_thread(struct task_struct *p)
-{
-	return next_thread(p);
-}
-
 struct task_struct *bore_ffi_init_task(void)
 {
 	return &init_task;
+}
+
+static inline bool bore_task_is_fair_eligible(struct task_struct *p)
+{
+	return p && p->sched_class == &fair_sched_class && !p->exit_state;
 }
 
 void bore_ffi_readjust_all_tasks(void)
@@ -153,7 +94,7 @@ void bore_ffi_readjust_all_tasks(void)
 
 	scoped_guard(write_lock_irq, &tasklist_lock)
 	for_each_process_thread(process, task) {
-		if (!bore_ffi_task_is_fair_eligible(task))
+		if (!bore_task_is_fair_eligible(task))
 			continue;
 		rq = task_rq_lock(task, &rf);
 		update_rq_clock(rq);
@@ -282,6 +223,15 @@ static struct ctl_table sched_bore_sysctls[] = {
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= &bore_maxval_1_million,
 	},
+	{
+		.procname	= "sched_bore_cache_bias",
+		.data		= &sched_bore_cache_bias,
+		.maxlen		= sizeof(u8),
+		.mode		= 0644,
+		.proc_handler	= proc_dou8vec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
 };
 
 static int __init sched_bore_sysctl_init(void)
@@ -348,11 +298,12 @@ static int bore_seq_show(struct seq_file *m, void *v)
 	pid_t nr;
 
 	if (v == SEQ_START_TOKEN) {
-		seq_printf(m, "# bore-rs %s enabled=%u offset=%u scale=%u smoothness=%u\n",
+		seq_printf(m, "# bore-rs %s enabled=%u offset=%u scale=%u smoothness=%u cache_bias=%u\n",
 			   SCHED_BORE_VERSION, READ_ONCE(sched_bore),
 			   READ_ONCE(sched_burst_penalty_offset),
 			   READ_ONCE(sched_burst_penalty_scale),
-			   READ_ONCE(sched_burst_smoothness));
+			   READ_ONCE(sched_burst_smoothness),
+			   READ_ONCE(sched_bore_cache_bias));
 		seq_puts(m, "pid cpu state policy nice score burst_ns prev comm\n");
 		return 0;
 	}

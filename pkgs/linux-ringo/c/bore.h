@@ -8,10 +8,11 @@
 #include <uapi/linux/sched.h>
 
 struct rq;
+struct sched_class;
 
 #define SCHED_BORE_AUTHOR   "Masahito Suzuki"
 #define SCHED_BORE_PROGNAME "Ringo BORE-RS CPU Scheduler"
-#define SCHED_BORE_VERSION  "7.1.0-ringo"
+#define SCHED_BORE_VERSION  "7.1.0-ringo2"
 
 /*
  * Constants exposed cleanly to Rust via bindgen (macros with casts/shifts
@@ -21,6 +22,7 @@ enum bore_consts {
 	BORE_PF_KTHREAD		= PF_KTHREAD,
 	BORE_MAX_RT_PRIO	= 100,
 	BORE_NICE_WIDTH		= 40,
+	BORE_SCHED_IDLE		= SCHED_IDLE,
 	BORE_CLONE_THREAD	= CLONE_THREAD,
 	BORE_CLONE_PARENT	= CLONE_PARENT,
 	BORE_FORCED_STOP_MASK	= TASK_UNINTERRUPTIBLE | TASK_RTLOCK_WAIT |
@@ -47,6 +49,7 @@ extern u8   sched_burst_penalty_offset;
 extern u32  sched_burst_penalty_scale;
 extern u32  sched_burst_cache_lifetime;
 extern u32  sched_credit_cap_us;
+extern u8   sched_bore_cache_bias;
 
 /* Static keys defined in kernel/sched/bore_ffi.c for zero-cost hot-path gating. */
 DECLARE_STATIC_KEY_TRUE(sched_bore_key);
@@ -55,6 +58,9 @@ DECLARE_STATIC_KEY_TRUE(sched_burst_ancestor_key);
 DECLARE_STATIC_KEY_TRUE(sched_burst_protect_slice_cond_key);
 DECLARE_STATIC_KEY_FALSE(sched_burst_protect_slice_prefer_key);
 DECLARE_STATIC_KEY_FALSE(sched_credit_key);
+
+/* Address-only symbol exposed so Rust can compare `p->sched_class` without FFI. */
+extern const struct sched_class fair_sched_class;
 
 #ifdef CONFIG_SCHED_BORE
 static inline u8 bore_score(struct task_struct *p)
@@ -79,7 +85,7 @@ extern u8   bore_prio(struct task_struct *p);
 extern void bore_reweight_task(struct task_struct *p);
 extern void bore_run(struct task_struct *p, u64 delta_exec);
 extern void bore_sleep(struct task_struct *p, u32 bore_flags, u64 now);
-extern void bore_wake(struct task_struct *p);
+extern void bore_wake(struct task_struct *p, u64 now);
 extern void bore_yield(struct task_struct *p);
 extern void bore_switched_to_fair(struct task_struct *p);
 extern void bore_fork(struct task_struct *p, struct task_struct *parent,
@@ -94,29 +100,17 @@ extern bool bore_do_preempt_weight(unsigned long pse_weight,
 				   bool se_eligible);
 extern u64  bore_place_vslice(u64 vslice, bool is_initial_or_wakeup,
 			      bool futex_waiting);
+extern bool bore_prefer_prev_llc(struct task_struct *p);
 extern void bore_sysctl_apply_enabled(void);
 extern void bore_sysctl_apply_inherit_type(void);
 extern void bore_sysctl_apply_protect_slice_lv(void);
 extern void bore_sysctl_apply_credit_cap(void);
 
-/* Minimal C FFI primitives (implemented in kernel/sched/bore_ffi.c). */
+/* Minimal C FFI primitives (cold/reweight paths only; hot checks run in Rust). */
 extern void bore_ffi_set_static_key(u32 key_id, bool enable);
-extern bool bore_ffi_task_is_idle_policy(struct task_struct *p);
-extern bool bore_ffi_task_is_fair_eligible(struct task_struct *p);
-extern bool bore_ffi_task_in_iowait(struct task_struct *p);
-extern bool bore_ffi_task_cgroup_frozen(struct task_struct *p);
 extern void bore_ffi_reweight_task_fair(struct task_struct *p,
 					struct load_weight *lw);
 extern void bore_ffi_set_load_weight(struct task_struct *p, bool update_load);
-extern u64  bore_ffi_rq_clock(struct task_struct *p);
-extern void bore_ffi_rcu_read_lock(void);
-extern void bore_ffi_rcu_read_unlock(void);
-extern struct task_struct *bore_ffi_real_parent_rcu(struct task_struct *p);
-extern struct task_struct *bore_ffi_real_parent_access(struct task_struct *p);
-extern struct task_struct *bore_ffi_first_child_rcu(struct task_struct *p);
-extern struct task_struct *bore_ffi_next_child_rcu(struct task_struct *parent,
-						   struct task_struct *child);
-extern struct task_struct *bore_ffi_next_thread(struct task_struct *p);
 extern struct task_struct *bore_ffi_init_task(void);
 extern void bore_ffi_readjust_all_tasks(void);
 

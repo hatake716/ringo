@@ -68,6 +68,27 @@ pub const DEFAULT_BURST_CACHE_LIFETIME_NS: u32 = 75_000_000;
 /// Default `sched_credit_cap_us` in microseconds (16 ms).
 pub const DEFAULT_CREDIT_CAP_US: u32 = 16_000;
 
+/// Default `sched_bore_cache_bias` (1 = keep interactive tasks on previous idle LLC CPU).
+pub const DEFAULT_BORE_CACHE_BIAS: u8 = 1;
+
+/// Default maximum BORE integer score considered interactive for cache/power hints.
+pub const DEFAULT_BORE_INTERACTIVE_SCORE_MAX: u8 = 12;
+
+/// Returns `true` when `select_idle_sibling()` should prefer the task's previous
+/// idle CPU within the same LLC/3D V-Cache domain to preserve hot cache lines.
+#[inline]
+pub const fn should_prefer_prev_llc(
+    bore_score: u8,
+    futex_waiting: bool,
+    bias_enabled: bool,
+    interactive_max: u8,
+) -> bool {
+    if !bias_enabled {
+        return false;
+    }
+    futex_waiting || bore_score <= interactive_max
+}
+
 /// Linux 7.4 `sched_prio_to_weight[40]` table (`kernel/sched/core.c`).
 pub const SCHED_PRIO_TO_WEIGHT: [u32; NICE_WIDTH] = [
     /* -20 */ 88_761, 71_755, 56_483, 46_273, 36_291,

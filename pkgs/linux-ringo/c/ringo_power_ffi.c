@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Ringo POWER-RS governor bridge (`ringo_teo`, rating=25 > vanilla `teo`=19),
+ * cross-subsystem notification entry points, sysctls, and `/proc/ringo_power`.
+ */
+#include <linux/cpuidle.h>
+#include <linux/export.h>
+#include <linux/init.h>
+#include <linux/ktime.h>
+#include <linux/proc_fs.h>
+#include <linux/ringo_power.h>
+#include <linux/sched/clock.h>
+#include <linux/seq_file.h>
+#include <linux/smp.h>
+#include <linux/sysctl.h>
+#include <linux/tick.h>
+
+#include "gov.h"
+
+#ifdef CONFIG_RINGO_POWER_RS
+
+void ringo_power_notify_cpu_interactive_now(void)
+{
+	ringo_power_rs_notify_cpu_interactive(raw_smp_processor_id(),
+					      ktime_get_mono_fast_ns());
+}
+EXPORT_SYMBOL_GPL(ringo_power_notify_cpu_interactive_now);
+
+void ringo_power_notify_gpu_interactive_now(void)
+{
+	ringo_power_rs_notify_gpu_interactive(ktime_get_mono_fast_ns());
+}
+EXPORT_SYMBOL_GPL(ringo_power_notify_gpu_interactive_now);
+
+void ringo_power_adjust_perf(u32 cpu, u8 *min_perf, u8 *des_perf,
+			     u8 max_perf, u8 min_limit, u8 cap_perf)
+{
+	ringo_power_rs_adjust_perf(cpu, min_perf, des_perf, max_perf,
+				   min_limit, cap_perf,
+				   ktime_get_mono_fast_ns());
+}
+EXPORT_SYMBOL_GPL(ringo_power_adjust_perf);
+
+/*
+ * `ringo_teo` cpuidle governor: selects the deepest enabled idle state whose
+ * exit latency stays within the BORE-RS/GPU-RS dynamically clamped budget.
+ */
+static int ringo_teo_select(struct cpuidle_driver *drv,
+			    struct cpuidle_device *dev,
+			    bool *stop_tick)
+{
+	s64 latency_req = cpuidle_governor_latency_req(dev->cpu);
+	ktime_t delta_tick = TICK_NSEC / 2;
+	s64 eff_lat_req;
+	s64 predicted_ns;
+	int i, idx = -1;
+
+	eff_lat_req = ringo_power_rs_clamp_latency(dev->cpu, latency_req,
+						   ktime_get_mono_fast_ns());
+
+	/* Fast shallow idle state selection when interactive window is hot. */
+	if (eff_lat_req < latency_req) {
+		for (i = 0; i < drv->state_count; i++) {
+			if (dev->states_usage[i].disable)
+				continue;
+			if (drv->states[i].exit_latency_ns > eff_lat_req)
+				continue;
+			idx = i;
+		}
+		if (idx < 0)
+			idx = 0;
+		*stop_tick = false;
+		return idx;
+	}
+
+	/* Standard timer-event-oriented selection when idle/background. */
+	predicted_ns = tick_nohz_get_sleep_length(&delta_tick);
+	for (i = 0; i < drv->state_count; i++) {
+		struct cpuidle_state *s = &drv->states[i];
+
+		if (dev->states_usage[i].disable)
+			continue;
+		if (s->exit_latency_ns > eff_lat_req)
+			continue;
+		if (s->target_residency_ns > predicted_ns)
+			break;
+		idx = i;
+	}
+
+	if (idx < 0)
+		idx = 0;
+
+	if (drv->states[idx].flags & CPUIDLE_FLAG_POLLING)
+		*stop_tick = false;
+	else if (drv->states[idx].target_residency_ns < TICK_NSEC)
+		*stop_tick = false;
+
+	return idx;
+}
+
+static struct cpuidle_governor ringo_teo_governor = {
+	.name	= "ringo_teo",
+	.rating	= 25,
+	.select	= ringo_teo_select,
+};
+
+static int __init ringo_teo_init(void)
+{
+	return cpuidle_register_governor(&ringo_teo_governor);
+}
+postcore_initcall(ringo_teo_init);
+
+#ifdef CONFIG_SYSCTL
+static int ringo_power_max_hold_us = 100000;
+static int ringo_power_max_lat_us = 1000;
+static int ringo_power_max_pct = 100;
+
+static struct ctl_table ringo_power_sysctls[] = {
+	{
+		.procname	= "ringo_power_enable",
+		.data		= &ringo_power_enable,
+		.maxlen		= sizeof(u8),
+		.mode		= 0644,
+		.proc_handler	= proc_dou8vec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
+	{
+		.procname	= "ringo_power_hold_us",
+		.data		= &ringo_power_hold_us,
+		.maxlen		= sizeof(u32),
+		.mode		= 0644,
+		.proc_handler	= proc_douintvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= &ringo_power_max_hold_us,
+	},
+	{
+		.procname	= "ringo_power_cstate_lat_us",
+		.data		= &ringo_power_cstate_lat_us,
+		.maxlen		= sizeof(u32),
+		.mode		= 0644,
+		.proc_handler	= proc_douintvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= &ringo_power_max_lat_us,
+	},
+	{
+		.procname	= "ringo_power_pstate_boost_pct",
+		.data		= &ringo_power_pstate_boost_pct,
+		.maxlen		= sizeof(u8),
+		.mode		= 0644,
+		.proc_handler	= proc_dou8vec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= &ringo_power_max_pct,
+	},
+};
+
+static int __init ringo_power_sysctl_init(void)
+{
+	register_sysctl_init("kernel", ringo_power_sysctls);
+	return 0;
+}
+late_initcall(ringo_power_sysctl_init);
+#endif
+
+#ifdef CONFIG_PROC_FS
+static int ringo_power_proc_show(struct seq_file *m, void *v)
+{
+	struct ringo_power_stats s;
+
+	ringo_power_rs_get_stats(&s);
+	seq_printf(m,
+		   "# ringo-power-rs %s enable=%u hold_us=%u cstate_lat_us=%u pstate_boost_pct=%u\n"
+		   "cstate_clamps=%llu pstate_boosts=%llu interactive_events=%llu gpu_interactive_events=%llu\n",
+		   RINGO_POWER_VERSION,
+		   READ_ONCE(ringo_power_enable),
+		   READ_ONCE(ringo_power_hold_us),
+		   READ_ONCE(ringo_power_cstate_lat_us),
+		   READ_ONCE(ringo_power_pstate_boost_pct),
+		   s.cstate_clamps, s.pstate_boosts,
+		   s.interactive_events, s.gpu_interactive_events);
+	return 0;
+}
+
+static int __init ringo_power_proc_init(void)
+{
+	return proc_create_single("ringo_power", 0444, NULL, ringo_power_proc_show) ? 0 : -ENOMEM;
+}
+fs_initcall(ringo_power_proc_init);
+#endif
+
+#endif /* CONFIG_RINGO_POWER_RS */

@@ -200,6 +200,11 @@ lib.mkMerge [
 
     fileSystems."/".options = [ "noatime" ];
 
+    # NVMe ドライブへ純 Rust BORE-IO (5 ドメイン + lzcnt p99 制御) を自動適用。
+    services.udev.extraRules = ''
+      ACTION=="add|change", KERNEL=="nvme[0-9]n[0-9]", ATTR{queue/scheduler}="bore-io"
+    '';
+
     environment.sessionVariables.MESA_SHADER_CACHE_MAX_SIZE =
       if gpuOn then gpuCfg.mesaShaderCacheMaxSize else "2G";
 

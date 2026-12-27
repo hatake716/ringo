@@ -155,10 +155,11 @@ diff --git a/kernel/futex/waitwake.c b/kernel/futex/waitwake.c
 diff --git a/kernel/sched/Makefile b/kernel/sched/Makefile
 --- a/kernel/sched/Makefile
 +++ b/kernel/sched/Makefile
-@@ -40,3 +40,4 @@
+@@ -40,3 +40,5 @@
  obj-y += fair.o
  obj-y += build_policy.o
  obj-y += build_utility.o
++RINGO_CROSS_LTO_bore_rs := y
 +obj-$(CONFIG_SCHED_BORE) += bore_ffi.o bore_rs.o
 diff --git a/kernel/sched/build_utility.c b/kernel/sched/build_utility.c
 --- a/kernel/sched/build_utility.c
@@ -395,14 +396,15 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
  	u64 vprot = se->deadline;
  
  	if (sched_feat(RUN_TO_PARITY))
-@@ -1156,8 +1182,15 @@
+@@ -1156,8 +1182,16 @@
  	if (curr && (!curr->on_rq || !entity_eligible(cfs_rq, curr)))
  		curr = NULL;
  
 -	if (curr && protect && protect_slice(curr))
 +	if (curr && protect && protect_slice(curr)) {
 +#ifdef CONFIG_SCHED_BORE
-+		if (bore_allow_protect_slice(entity_is_task(curr),
++		if (!static_branch_likely(&sched_bore_key) ||
++		    bore_allow_protect_slice(entity_is_task(curr),
 +					     entity_is_task(curr) && bore_futex_waiting(task_of(curr))))
 +			return curr;
 +#else /* !CONFIG_SCHED_BORE */
@@ -412,7 +414,7 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
  
  	/* Pick the leftmost entity if it's eligible */
  	if (se && entity_eligible(cfs_rq, se)) {
-@@ -1213,6 +1246,7 @@
+@@ -1213,6 +1247,7 @@
  /**************************************************************
   * Scheduling class statistics methods:
   */
@@ -420,7 +422,7 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
  int sched_update_scaling(void)
  {
  	unsigned int factor = get_update_sysctl_factor();
-@@ -1224,6 +1258,7 @@
+@@ -1224,6 +1259,7 @@
  
  	return 0;
  }
@@ -428,19 +430,19 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
  
  static void clear_buddies(struct cfs_rq *cfs_rq, struct sched_entity *se);
  
-@@ -2200,6 +2235,11 @@
+@@ -2200,6 +2236,11 @@
  
  	curr->vruntime += calc_delta_fair(delta_exec, curr);
  	resched = update_deadline(cfs_rq, curr);
 +
 +#ifdef CONFIG_SCHED_BORE
-+	if (entity_is_task(curr))
++	if (static_branch_likely(&sched_bore_key) && entity_is_task(curr))
 +		bore_run(task_of(curr), delta_exec);
 +#endif /* CONFIG_SCHED_BORE */
  
  	/*
  	 * If the fair_server is active, we need to account for the
-@@ -4954,8 +4994,13 @@
+@@ -4954,8 +4995,13 @@
  	return max(weight, MIN_SHARES);
  }
  
@@ -454,22 +456,23 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
  {
  	struct sched_entity *se = &p->se;
  	unsigned long weight = NICE_0_LOAD;
-@@ -6467,6 +6512,14 @@
+@@ -6467,6 +6513,15 @@
  		return;
  	}
  
 +#ifdef CONFIG_SCHED_BORE
-+	vslice = bore_place_vslice(vslice,
-+				   !!(flags & (ENQUEUE_INITIAL | ENQUEUE_WAKEUP)),
-+				   entity_is_task(se) && bore_futex_waiting(task_of(se)));
-+	if (!static_branch_likely(&sched_bore_key) &&
-+	    sched_feat(PLACE_DEADLINE_INITIAL) && (flags & ENQUEUE_INITIAL))
++	if (static_branch_likely(&sched_bore_key)) {
++		vslice = bore_place_vslice(vslice,
++					   !!(flags & (ENQUEUE_INITIAL | ENQUEUE_WAKEUP)),
++					   entity_is_task(se) && bore_futex_waiting(task_of(se)));
++	} else if (sched_feat(PLACE_DEADLINE_INITIAL) && (flags & ENQUEUE_INITIAL)) {
 +		vslice /= 2;
++	}
 +#else /* !CONFIG_SCHED_BORE */
  	/*
  	 * When joining the competition; the existing tasks will be,
  	 * on average, halfway through their slice, as such start tasks
-@@ -6474,11 +6527,21 @@
+@@ -6474,11 +6529,21 @@
  	 */
  	if (sched_feat(PLACE_DEADLINE_INITIAL) && (flags & ENQUEUE_INITIAL))
  		vslice /= 2;
@@ -485,13 +488,13 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
 +	    static_branch_unlikely(&sched_credit_key) &&
 +	    entity_is_task(se) && (flags & ENQUEUE_WAKEUP) &&
 +	    !se->sched_delayed) {
-+		bore_wake(task_of(se));
++		bore_wake(task_of(se), rq_clock(rq_of(cfs_rq)));
 +	}
 +#endif /* CONFIG_SCHED_BORE */
  }
  
  static void check_enqueue_throttle(struct cfs_rq *cfs_rq);
-@@ -8073,7 +8136,7 @@
+@@ -8073,7 +8138,7 @@
  }
  
  static void
@@ -500,7 +503,7 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
  {
  	/*
  	 * se->sched_delayed should imply: se->on_rq == 1.
-@@ -8087,7 +8150,13 @@
+@@ -8087,7 +8152,13 @@
  		cfs_rq->h_nr_queued--;
  		if (se != cfs_rq->curr)
  			__dequeue_entity(cfs_rq, se);
@@ -515,7 +518,7 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
  		if (se != cfs_rq->curr)
  			__enqueue_entity(cfs_rq, se);
  		cfs_rq->h_nr_queued++;
-@@ -8178,7 +8247,7 @@
+@@ -8178,7 +8249,7 @@
  	update_curr_eevdf(cfs_rq);
  
  	if (flags & ENQUEUE_DELAYED) {
@@ -524,13 +527,13 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
  		return;
  	}
  
-@@ -8372,6 +8441,25 @@
+@@ -8372,6 +8443,25 @@
  
  	if (!p->se.sched_delayed)
  		util_est_dequeue(&rq->cfs, p);
 +
 +#ifdef CONFIG_SCHED_BORE
-+	{
++	if (static_branch_likely(&sched_bore_key)) {
 +		u32 bore_flags = 0;
 +
 +		if (rq->cfs.curr == &p->se)
@@ -550,12 +553,34 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
  
  	if (!__dequeue_task(rq, p, flags))
  		return false;
-@@ -10212,6 +10300,16 @@
+@@ -9170,6 +9260,19 @@
+ 	 * per-cpu select_rq_mask usage
+ 	 */
+ 	lockdep_assert_irqs_disabled();
++
++#ifdef CONFIG_SCHED_BORE
++	if (static_branch_likely(&sched_bore_key) &&
++	    prev != target && cpus_share_cache(prev, target) &&
++	    bore_prefer_prev_llc(p) &&
++	    choose_idle_cpu(prev, p) &&
++	    asym_fits_cpu(task_util, util_min, util_max, prev) &&
++	    (!static_branch_unlikely(&sched_cluster_active) ||
++	     cpus_share_resources(prev, target))) {
++		target = prev;
++		goto select_smt_priority;
++	}
++#endif /* CONFIG_SCHED_BORE */
+ 
+ 	if (choose_idle_cpu(target, p) &&
+ 	    asym_fits_cpu(task_util, util_min, util_max, target))
+@@ -10212,6 +10315,18 @@
  		goto pick;
  	}
  
 +#ifdef CONFIG_SCHED_BORE
-+	if (bore_do_preempt_weight(pse->load.weight, se->load.weight,
++	if (static_branch_likely(&sched_bore_key) &&
++	    static_branch_likely(&sched_burst_protect_slice_cond_key) &&
++	    bore_do_preempt_weight(pse->load.weight, se->load.weight,
 +				   entity_eligible(cfs_rq, pse),
 +				   entity_before(pse, se),
 +				   entity_eligible(cfs_rq, se))) {
@@ -567,7 +592,7 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
  	/*
  	 * Ignore wakee preemption on WF_FORK as it is less likely that
  	 * there is shared data as exec often follow fork.
-@@ -10381,16 +10479,25 @@
+@@ -10381,16 +10496,26 @@
  	/*
  	 * Are we the only task in the tree?
  	 */
@@ -584,7 +609,8 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
  	 */
  	update_curr_eevdf(cfs_rq);
 +#ifdef CONFIG_SCHED_BORE
-+	bore_yield(curr);
++	if (static_branch_likely(&sched_bore_key))
++		bore_yield(curr);
 +	if (unlikely(rq->nr_running == 1))
 +		return;
 +
@@ -593,7 +619,7 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
  	/*
  	 * Tell update_rq_clock() that we've just updated,
  	 * so we don't do microscopic update in schedule()
-@@ -15512,6 +15619,9 @@
+@@ -15512,6 +15637,9 @@
  	WARN_ON_ONCE(p->se.sched_delayed);
  
  	attach_task_cfs_rq(p);

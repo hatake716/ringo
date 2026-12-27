@@ -1,8 +1,7 @@
 diff --git a/drivers/gpu/Kconfig b/drivers/gpu/Kconfig
-index 3bcf08260..b5ed20d59 100644
 --- a/drivers/gpu/Kconfig
 +++ b/drivers/gpu/Kconfig
-@@ -12,3 +12,14 @@ config GPU_BUDDY_KUNIT_TEST
+@@ -12,3 +12,15 @@
         default KUNIT_ALL_TESTS
         help
           KUnit tests for the GPU buddy allocator.
@@ -10,6 +9,7 @@ index 3bcf08260..b5ed20d59 100644
 +config RINGO_GPU_RS
 +	bool "Ringo GPU-RS Rust GPU arbiter and BORE-GPU scheduler"
 +	depends on RUST && DRM
++	select DRM_SCHED
 +	default y
 +	help
 +	  Enables Ringo Kernel v2's in-kernel Rust GPU generation arbiter,
@@ -18,19 +18,18 @@ index 3bcf08260..b5ed20d59 100644
 +	  and Intel Arc full-lineup unified on Xe), and pure Rust BORE-GPU
 +	  burst-aware fair DRM scheduler coupled with BORE-RS.
 diff --git a/drivers/gpu/Makefile b/drivers/gpu/Makefile
-index e372fc021..86f846b6a 100644
 --- a/drivers/gpu/Makefile
 +++ b/drivers/gpu/Makefile
-@@ -4,6 +4,7 @@
+@@ -4,6 +4,8 @@
  # to ensure this currently.
  # Similarly, buddy must come first since it is used by other drivers.
  obj-$(CONFIG_GPU_BUDDY)	+= buddy.o
++RINGO_CROSS_LTO_ringo_gpu_rs := y
 +obj-$(CONFIG_RINGO_GPU_RS)	+= ringo_gpu_ffi.o ringo_gpu_rs.o
  obj-y			+= host1x/ drm/ vga/ tests/
  obj-$(CONFIG_IMX_IPUV3_CORE)	+= ipu-v3/
  obj-$(CONFIG_TRACE_GPU_MEM)		+= trace/
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_discovery.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_discovery.c
-index 22cec7ac5..c5ce9bd04 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_discovery.c
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_discovery.c
 @@ -23,6 +23,7 @@
@@ -41,7 +40,7 @@ index 22cec7ac5..c5ce9bd04 100644
  
  #include "amdgpu.h"
  #include "amdgpu_discovery.h"
-@@ -3802,6 +3803,12 @@ int amdgpu_discovery_set_ip_blocks(struct amdgpu_device *adev)
+@@ -3802,6 +3803,12 @@
  		break;
  	}
  
@@ -55,7 +54,6 @@ index 22cec7ac5..c5ce9bd04 100644
  	switch (amdgpu_ip_version(adev, NBIO_HWIP, 0)) {
  	case IP_VERSION(6, 1, 0):
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
-index 5bd34ee27..88b218f6b 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
 @@ -37,6 +37,7 @@
@@ -66,7 +64,7 @@ index 5bd34ee27..88b218f6b 100644
  #include <linux/suspend.h>
  #include <linux/vga_switcheroo.h>
  
-@@ -2475,6 +2476,10 @@ static int amdgpu_pci_probe(struct pci_dev *pdev,
+@@ -2475,6 +2476,10 @@
  	if (!amdgpu_support_enabled(&pdev->dev, flags & AMD_ASIC_MASK))
  		return -ENODEV;
  
@@ -77,8 +75,87 @@ index 5bd34ee27..88b218f6b 100644
  	adev = devm_drm_dev_alloc(&pdev->dev, &amdgpu_kms_driver, typeof(*adev), ddev);
  	if (IS_ERR(adev))
  		return PTR_ERR(adev);
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c
+@@ -33,6 +33,10 @@
+ #include <linux/slab.h>
+ #include <linux/dma-buf.h>
+ #include <linux/export.h>
++#include <linux/ringo_gpu.h>
++#ifdef CONFIG_SCHED_BORE
++#include <linux/sched/bore.h>
++#endif
+ 
+ #include <drm/drm_drv.h>
+ #include <drm/amdgpu_drm.h>
+@@ -705,10 +709,24 @@
+ 		amdgpu_bo_placement_from_domain(bo, AMDGPU_GEM_DOMAIN_CPU);
+ 	else
+ 		amdgpu_bo_placement_from_domain(bo, bp->domain);
++#ifdef CONFIG_RINGO_GPU_RS
++	bo->tbo.priority = ringo_gpu_vram_bo_priority(
++		bp->type == ttm_bo_type_kernel,
++		!!(bp->flags & AMDGPU_GEM_CREATE_DISCARDABLE),
++		!!(bp->domain & AMDGPU_GEM_DOMAIN_VRAM),
++		size,
++#ifdef CONFIG_SCHED_BORE
++		bore_score(current)
++#else
++		0
++#endif
++	);
++#else
+ 	if (bp->type == ttm_bo_type_kernel)
+ 		bo->tbo.priority = 2;
+ 	else if (!(bp->flags & AMDGPU_GEM_CREATE_DISCARDABLE))
+ 		bo->tbo.priority = 1;
++#endif
+ 
+ 	if (!bp->destroy)
+ 		bp->destroy = &amdgpu_bo_destroy;
+diff --git a/drivers/gpu/drm/drm_syncobj.c b/drivers/gpu/drm/drm_syncobj.c
+--- a/drivers/gpu/drm/drm_syncobj.c
++++ b/drivers/gpu/drm/drm_syncobj.c
+@@ -202,6 +202,9 @@
+ #include <linux/sizes.h>
+ #include <linux/sync_file.h>
+ #include <linux/uaccess.h>
++#ifdef CONFIG_SCHED_BORE
++#include <linux/sched/bore.h>
++#endif
+ 
+ #include <drm/drm.h>
+ #include <drm/drm_drv.h>
+@@ -514,7 +517,13 @@
+ 			break;
+ 		}
+ 
++#ifdef CONFIG_SCHED_BORE
++		bore_futex_wait(true);
+                 timeout = schedule_timeout(timeout);
++		bore_futex_wait(false);
++#else
++                timeout = schedule_timeout(timeout);
++#endif
+ 	} while (1);
+ 
+ 	__set_current_state(TASK_RUNNING);
+@@ -1182,7 +1191,13 @@
+ 			goto done_waiting;
+ 		}
+ 
++#ifdef CONFIG_SCHED_BORE
++		bore_futex_wait(true);
+ 		timeout = schedule_timeout(timeout);
++		bore_futex_wait(false);
++#else
++		timeout = schedule_timeout(timeout);
++#endif
+ 	} while (1);
+ 
+ done_waiting:
 diff --git a/drivers/gpu/drm/i915/i915_pci.c b/drivers/gpu/drm/i915/i915_pci.c
-index 84a7dc6ab..176b1257d 100644
 --- a/drivers/gpu/drm/i915/i915_pci.c
 +++ b/drivers/gpu/drm/i915/i915_pci.c
 @@ -23,6 +23,7 @@
@@ -89,7 +166,7 @@ index 84a7dc6ab..176b1257d 100644
  
  #include <drm/drm_color_mgmt.h>
  #include <drm/drm_drv.h>
-@@ -979,6 +980,10 @@ static int i915_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
+@@ -979,6 +980,10 @@
  		return -ENODEV;
  	}
  
@@ -101,7 +178,6 @@ index 84a7dc6ab..176b1257d 100644
  		dev_info(&pdev->dev, "Force probing unsupported Device ID %04x, tainting kernel\n",
  			 pdev->device);
 diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
-index 303116886..e6725b7bb 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_drm.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
 @@ -27,6 +27,7 @@
@@ -112,7 +188,7 @@ index 303116886..e6725b7bb 100644
  #include <linux/vga_switcheroo.h>
  #include <linux/mmu_notifier.h>
  #include <linux/dynamic_debug.h>
-@@ -890,6 +891,12 @@ static int nouveau_drm_probe(struct pci_dev *pdev,
+@@ -890,6 +891,12 @@
  	if (ret)
  		return ret;
  
@@ -126,7 +202,6 @@ index 303116886..e6725b7bb 100644
  	ret = aperture_remove_conflicting_pci_devices(pdev, DRIVER_NAME);
  	if (ret)
 diff --git a/drivers/gpu/drm/scheduler/sched_entity.c b/drivers/gpu/drm/scheduler/sched_entity.c
-index 03e68b410..93b1fd534 100644
 --- a/drivers/gpu/drm/scheduler/sched_entity.c
 +++ b/drivers/gpu/drm/scheduler/sched_entity.c
 @@ -24,6 +24,9 @@
@@ -139,7 +214,7 @@ index 03e68b410..93b1fd534 100644
  
  #include <drm/drm_print.h>
  #include <drm/gpu_scheduler.h>
-@@ -633,6 +636,15 @@ void drm_sched_entity_push_job(struct drm_sched_job *sched_job)
+@@ -633,6 +636,15 @@
  	}
  	atomic_inc(entity->rq->sched->score);
  	WRITE_ONCE(entity->last_user, current->group_leader);
@@ -156,10 +231,9 @@ index 03e68b410..93b1fd534 100644
  	/*
  	 * After the sched_job is pushed into the entity queue, it may be
 diff --git a/drivers/gpu/drm/scheduler/sched_internal.h b/drivers/gpu/drm/scheduler/sched_internal.h
-index 32d3ddb82..978f346cd 100644
 --- a/drivers/gpu/drm/scheduler/sched_internal.h
 +++ b/drivers/gpu/drm/scheduler/sched_internal.h
-@@ -29,6 +29,9 @@ struct drm_sched_entity_stats {
+@@ -29,6 +29,9 @@
  	ktime_t		vruntime;
  
  	struct ewma_drm_sched_avgtime   avg_job_us;
@@ -170,7 +244,6 @@ index 32d3ddb82..978f346cd 100644
  
  /* Used to choose between FIFO and RR job-scheduling */
 diff --git a/drivers/gpu/drm/scheduler/sched_main.c b/drivers/gpu/drm/scheduler/sched_main.c
-index 1a40a3549..afa53b0b7 100644
 --- a/drivers/gpu/drm/scheduler/sched_main.c
 +++ b/drivers/gpu/drm/scheduler/sched_main.c
 @@ -83,7 +83,11 @@
@@ -186,7 +259,6 @@ index 1a40a3549..afa53b0b7 100644
  /**
   * DOC: sched_policy (int)
 diff --git a/drivers/gpu/drm/scheduler/sched_rq.c b/drivers/gpu/drm/scheduler/sched_rq.c
-index 6f67a146d..37140b353 100644
 --- a/drivers/gpu/drm/scheduler/sched_rq.c
 +++ b/drivers/gpu/drm/scheduler/sched_rq.c
 @@ -3,6 +3,7 @@
@@ -197,7 +269,7 @@ index 6f67a146d..37140b353 100644
  
  #include <drm/drm_print.h>
  #include <drm/gpu_scheduler.h>
-@@ -113,12 +114,14 @@ void drm_sched_rq_init(struct drm_gpu_scheduler *sched,
+@@ -113,12 +114,14 @@
   *  - High gets ~4x relative to normal.
   *  - Normal gets ~8x relative to low.
   */
@@ -212,13 +284,31 @@ index 6f67a146d..37140b353 100644
  
  static ktime_t
  drm_sched_rq_get_min_vruntime(struct drm_sched_rq *rq)
-@@ -151,10 +154,15 @@ drm_sched_entity_save_vruntime(struct drm_sched_entity *entity,
+@@ -132,8 +135,15 @@
+ 	if (rb) {
+ 		struct drm_sched_entity *entity =
+ 			rb_entry(rb, typeof(*entity), rb_tree_node);
+-		struct drm_sched_entity_stats *stats = entity->stats;
+-
++		struct drm_sched_entity_stats *stats;
++
++#ifdef CONFIG_RINGO_GPU_RS
++		if (drm_sched_policy == DRM_SCHED_POLICY_FAIR) {
++			/* Read cached rb-tree key directly under rq->lock without nesting stats->lock. */
++			return READ_ONCE(entity->oldest_job_waiting);
++		}
++#endif
++		stats = entity->stats;
+ 		spin_lock(&stats->lock);
+ 		vruntime = stats->vruntime;
+ 		spin_unlock(&stats->lock);
+@@ -151,10 +161,15 @@
  
  	spin_lock(&stats->lock);
  	vruntime = stats->vruntime;
 +#ifdef CONFIG_RINGO_GPU_RS
-+	vruntime = ns_to_ktime(ringo_gpu_sched_save_vruntime(ktime_to_ns(vruntime),
-+							     ktime_to_ns(min_vruntime)));
++	vruntime = ns_to_ktime(ringo_gpu_rs_sched_save_vruntime(ktime_to_ns(vruntime),
++								ktime_to_ns(min_vruntime)));
 +#else
  	if (min_vruntime && vruntime > min_vruntime)
  		vruntime = ktime_sub(vruntime, min_vruntime);
@@ -228,12 +318,12 @@ index 6f67a146d..37140b353 100644
  	stats->vruntime = vruntime;
  	spin_unlock(&stats->lock);
  }
-@@ -181,6 +189,13 @@ drm_sched_entity_restore_vruntime(struct drm_sched_entity *entity,
+@@ -181,6 +196,13 @@
  	 */
  	sched_avg_us = ewma_drm_sched_avgtime_read(&sched->avg_job_us);
  
 +#ifdef CONFIG_RINGO_GPU_RS
-+	vruntime = ns_to_ktime(ringo_gpu_sched_restore_vruntime(
++	vruntime = ns_to_ktime(ringo_gpu_rs_sched_restore_vruntime(
 +		ktime_to_ns(vruntime), ktime_to_ns(min_vruntime),
 +		(int)prio, (int)rq_prio,
 +		(u64)avg_us, (u64)sched_avg_us,
@@ -242,7 +332,7 @@ index 6f67a146d..37140b353 100644
  	/*
  	 * Special handling for entities which were picked from the top of the
  	 * queue and are now re-joining the top with another one already there.
-@@ -214,6 +229,7 @@ drm_sched_entity_restore_vruntime(struct drm_sched_entity *entity,
+@@ -214,6 +236,7 @@
  	 * Restore saved relative position in the queue.
  	 */
  	vruntime = ktime_add(min_vruntime, vruntime);
@@ -250,12 +340,12 @@ index 6f67a146d..37140b353 100644
  
  	stats->vruntime = vruntime;
  	spin_unlock(&stats->lock);
-@@ -230,9 +246,19 @@ static ktime_t drm_sched_entity_update_vruntime(struct drm_sched_entity *entity)
+@@ -230,9 +253,19 @@
  	prev = stats->prev_runtime;
  	runtime = stats->runtime;
  	stats->prev_runtime = runtime;
 +#ifdef CONFIG_RINGO_GPU_RS
-+	runtime = ns_to_ktime(ringo_gpu_sched_update_vruntime(
++	runtime = ns_to_ktime(ringo_gpu_rs_sched_update_vruntime(
 +		ktime_to_ns(stats->vruntime),
 +		ktime_to_ns(ktime_sub(runtime, prev)),
 +		(int)entity->priority,
@@ -271,7 +361,6 @@ index 6f67a146d..37140b353 100644
  	spin_unlock(&stats->lock);
  
 diff --git a/drivers/gpu/drm/xe/xe_pci.c b/drivers/gpu/drm/xe/xe_pci.c
-index 18af9163e..93c8eed27 100644
 --- a/drivers/gpu/drm/xe/xe_pci.c
 +++ b/drivers/gpu/drm/xe/xe_pci.c
 @@ -10,6 +10,7 @@
@@ -282,7 +371,7 @@ index 18af9163e..93c8eed27 100644
  
  #include <drm/drm_color_mgmt.h>
  #include <drm/drm_drv.h>
-@@ -1161,6 +1162,17 @@ static int xe_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
+@@ -1161,6 +1162,17 @@
  
  	xe_configfs_check_device(pdev);
  
@@ -300,7 +389,7 @@ index 18af9163e..93c8eed27 100644
  	if (desc->require_force_probe && !id_forced(pdev->device)) {
  		dev_info(&pdev->dev,
  			 "Your graphics device %04x is not officially supported\n"
-@@ -1178,6 +1190,7 @@ static int xe_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
+@@ -1178,6 +1190,7 @@
  			    pdev->device);
  		return -ENODEV;
  	}
@@ -309,10 +398,9 @@ index 18af9163e..93c8eed27 100644
  	if (xe_display_driver_probe_defer(pdev))
  		return -EPROBE_DEFER;
 diff --git a/drivers/gpu/nova-core/driver.rs b/drivers/gpu/nova-core/driver.rs
-index 560a70c4f..e0ffbcf60 100644
 --- a/drivers/gpu/nova-core/driver.rs
 +++ b/drivers/gpu/nova-core/driver.rs
-@@ -104,6 +104,16 @@ fn probe<'bound>(
+@@ -104,6 +104,16 @@
  
          try_pin_init!(NovaCore {
              _: {
@@ -330,10 +418,9 @@ index 560a70c4f..e0ffbcf60 100644
                  pdev.set_master();
              },
 diff --git a/drivers/gpu/nova-core/gpu.rs b/drivers/gpu/nova-core/gpu.rs
-index 4e59072ca..4078c3119 100644
 --- a/drivers/gpu/nova-core/gpu.rs
 +++ b/drivers/gpu/nova-core/gpu.rs
-@@ -457,6 +457,26 @@ pub(crate) fn new<'a>(
+@@ -457,6 +457,26 @@
                  dev_info!(dev,"NVIDIA ({})\n", spec);
              })?,
  
@@ -361,10 +448,9 @@ index 4e59072ca..4078c3119 100644
  
              // SAFETY: `tree` is initialized above, is pinned at a stable address, and is dropped
 diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
-index 4b8bcf89d..66169cd89 100644
 --- a/rust/bindings/bindings_helper.h
 +++ b/rust/bindings/bindings_helper.h
-@@ -175,3 +175,7 @@ const unsigned long RUST_CONST_HELPER_GPU_BUDDY_TRIM_DISABLE = GPU_BUDDY_TRIM_DI
+@@ -175,3 +175,7 @@
  #if defined(CONFIG_SCHED_BORE)
  #include <linux/sched/bore.h>
  #endif

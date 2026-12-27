@@ -60,10 +60,39 @@ pub static ringo_gpu_intel_arc_xe: AtomicU8 = AtomicU8::new(DEFAULT_GPU_INTEL_AR
 #[no_mangle]
 pub static ringo_gpu_nvidia_backend: AtomicU8 = AtomicU8::new(DEFAULT_GPU_NVIDIA_BACKEND);
 
-/// Lock-free atomic telemetry counters exposed in `/proc/ringo_gpu`.
-static STAT_JOBS_SCHEDULED: AtomicU64 = AtomicU64::new(0);
-static STAT_INTERACTIVE_BOOSTS: AtomicU64 = AtomicU64::new(0);
-static STAT_HEAVY_DAMPENS: AtomicU64 = AtomicU64::new(0);
+/// Runtime sysctl: enable BORE-aware TTM VRAM eviction priority (`0` = off, `1` = on).
+#[no_mangle]
+pub static ringo_gpu_vram_policy: AtomicU8 = AtomicU8::new(DEFAULT_GPU_VRAM_POLICY);
+
+/// Number of cache-line-aligned per-CPU slots (power of two).
+const PERCPU_SLOTS: usize = 256;
+
+/// Cache-line-aligned per-CPU hot telemetry bucket eliminating cross-CPU false sharing.
+#[repr(align(64))]
+struct PerCpuGpuStats {
+    jobs: AtomicU64,
+    interactive: AtomicU64,
+    heavy: AtomicU64,
+    vram_boosts: AtomicU64,
+    vram_bulk_demotes: AtomicU64,
+}
+
+impl PerCpuGpuStats {
+    const fn new() -> Self {
+        Self {
+            jobs: AtomicU64::new(0),
+            interactive: AtomicU64::new(0),
+            heavy: AtomicU64::new(0),
+            vram_boosts: AtomicU64::new(0),
+            vram_bulk_demotes: AtomicU64::new(0),
+        }
+    }
+}
+
+static PERCPU_GPU_STATS: [PerCpuGpuStats; PERCPU_SLOTS] =
+    [const { PerCpuGpuStats::new() }; PERCPU_SLOTS];
+
+/// Cold-path probe telemetry counters (boot/hotplug only).
 static STAT_PROBES_TIER1: AtomicU64 = AtomicU64::new(0);
 static STAT_PROBES_COMPAT: AtomicU64 = AtomicU64::new(0);
 static STAT_PROBES_YIELDED: AtomicU64 = AtomicU64::new(0);
@@ -123,16 +152,53 @@ fn record_probe_stat(decision: ProbeDecision) {
 }
 
 #[inline]
+fn current_cpu_slot() -> &'static PerCpuGpuStats {
+    let idx = (kernel::cpu::CpuId::current().as_u32() as usize) & (PERCPU_SLOTS - 1);
+    &PERCPU_GPU_STATS[idx]
+}
+
+#[inline]
+fn notify_power_gpu_interactive() {
+    #[cfg(CONFIG_RINGO_POWER_RS)]
+    // SAFETY: Pure lock-free timestamp update.
+    unsafe {
+        bindings::ringo_power_notify_gpu_interactive_now();
+    }
+}
+
+/// Called under `stats->lock` (preemption disabled): uses plain relaxed
+/// load+add+store on the CPU-private cache line to avoid `lock xadd` and
+/// cross-CPU cache-line bouncing.
+#[inline]
 fn record_sched_class(class: GpuSchedClass) {
-    STAT_JOBS_SCHEDULED.fetch_add(1, Ordering::Relaxed);
+    let slot = current_cpu_slot();
+    let jobs = slot.jobs.load(Ordering::Relaxed);
+    slot.jobs.store(jobs.wrapping_add(1), Ordering::Relaxed);
     match class {
         GpuSchedClass::InteractiveBoost => {
-            STAT_INTERACTIVE_BOOSTS.fetch_add(1, Ordering::Relaxed);
+            let v = slot.interactive.load(Ordering::Relaxed);
+            slot.interactive.store(v.wrapping_add(1), Ordering::Relaxed);
+            notify_power_gpu_interactive();
         }
         GpuSchedClass::HeavyDampened => {
-            STAT_HEAVY_DAMPENS.fetch_add(1, Ordering::Relaxed);
+            let v = slot.heavy.load(Ordering::Relaxed);
+            slot.heavy.store(v.wrapping_add(1), Ordering::Relaxed);
         }
         GpuSchedClass::Normal => {}
+    }
+}
+
+#[inline]
+fn record_vram_class(class: GpuVramClass) {
+    let slot = current_cpu_slot();
+    match class {
+        GpuVramClass::InteractiveProtected => {
+            slot.vram_boosts.fetch_add(1, Ordering::Relaxed);
+        }
+        GpuVramClass::BulkDemoted => {
+            slot.vram_bulk_demotes.fetch_add(1, Ordering::Relaxed);
+        }
+        GpuVramClass::Normal => {}
     }
 }
 
@@ -524,6 +590,34 @@ pub unsafe extern "C" fn ringo_gpu_rs_sched_update_vruntime(
     vruntime
 }
 
+/// Computes BORE-aware TTM VRAM eviction priority for `amdgpu_bo_create()`.
+///
+/// # Safety
+///
+/// Always safe to call (pure lock-free arithmetic + relaxed per-CPU counters).
+#[export]
+pub unsafe extern "C" fn ringo_gpu_rs_vram_priority(
+    is_kernel_bo: bool,
+    is_discardable: bool,
+    is_vram_domain: bool,
+    size_bytes: u64,
+    bore_score: u8,
+) -> u8 {
+    let enabled = ringo_gpu_vram_policy.load(Ordering::Relaxed) != 0;
+    let inter_max = ringo_gpu_interactive_bore_max.load(Ordering::Relaxed);
+    let (prio, class) = calc_vram_bo_priority(
+        is_kernel_bo,
+        is_discardable,
+        is_vram_domain,
+        size_bytes,
+        bore_score,
+        enabled,
+        inter_max,
+    );
+    record_vram_class(class);
+    prio
+}
+
 /// Returns the number of tracked GPUs in the registry.
 ///
 /// # Safety
@@ -578,11 +672,26 @@ pub unsafe extern "C" fn ringo_gpu_rs_get_stats(out: *mut bindings::ringo_gpu_st
     if out.is_null() {
         return;
     }
+    let mut jobs = 0u64;
+    let mut interactive = 0u64;
+    let mut heavy = 0u64;
+    let mut vram_boosts = 0u64;
+    let mut vram_bulk_demotes = 0u64;
+    for slot in &PERCPU_GPU_STATS {
+        jobs = jobs.wrapping_add(slot.jobs.load(Ordering::Relaxed));
+        interactive = interactive.wrapping_add(slot.interactive.load(Ordering::Relaxed));
+        heavy = heavy.wrapping_add(slot.heavy.load(Ordering::Relaxed));
+        vram_boosts = vram_boosts.wrapping_add(slot.vram_boosts.load(Ordering::Relaxed));
+        vram_bulk_demotes =
+            vram_bulk_demotes.wrapping_add(slot.vram_bulk_demotes.load(Ordering::Relaxed));
+    }
     // SAFETY: `out` is non-null and writable per caller contract.
     unsafe {
-        (*out).jobs_scheduled = STAT_JOBS_SCHEDULED.load(Ordering::Relaxed);
-        (*out).interactive_boosts = STAT_INTERACTIVE_BOOSTS.load(Ordering::Relaxed);
-        (*out).heavy_dampens = STAT_HEAVY_DAMPENS.load(Ordering::Relaxed);
+        (*out).jobs_scheduled = jobs;
+        (*out).interactive_boosts = interactive;
+        (*out).heavy_dampens = heavy;
+        (*out).vram_boosts = vram_boosts;
+        (*out).vram_bulk_demotes = vram_bulk_demotes;
         (*out).probes_accepted_tier1 = STAT_PROBES_TIER1.load(Ordering::Relaxed);
         (*out).probes_accepted_compat = STAT_PROBES_COMPAT.load(Ordering::Relaxed);
         (*out).probes_yielded = STAT_PROBES_YIELDED.load(Ordering::Relaxed);

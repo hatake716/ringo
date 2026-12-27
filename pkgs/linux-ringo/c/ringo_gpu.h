@@ -4,7 +4,7 @@
 
 #include <linux/types.h>
 
-#define RINGO_GPU_VERSION	"2.0.0-ringo2"
+#define RINGO_GPU_VERSION	"2.1.0-ringo2"
 #define RINGO_GPU_PROGNAME	"Ringo GPU-RS Hybrid Driver & BORE-GPU Scheduler"
 
 /*
@@ -44,6 +44,8 @@ struct ringo_gpu_stats {
 	u64 jobs_scheduled;
 	u64 interactive_boosts;
 	u64 heavy_dampens;
+	u64 vram_boosts;
+	u64 vram_bulk_demotes;
 	u64 probes_accepted_tier1;
 	u64 probes_accepted_compat;
 	u64 probes_yielded;
@@ -64,10 +66,13 @@ extern u8  ringo_gpu_interactive_bore_max;
 extern u8  ringo_gpu_strict_gen;
 extern u8  ringo_gpu_intel_arc_xe;
 extern u8  ringo_gpu_nvidia_backend;
+extern u8  ringo_gpu_vram_policy;
 
 /*
  * Internal built-in Rust entry points (implemented in drivers/gpu/ringo_gpu_rs.rs,
  * ABI-checked via #[export] against this header).
+ * `gpu-sched` is built-in when CONFIG_RINGO_GPU_RS=y (`select DRM_SCHED`), so it
+ * invokes `ringo_gpu_rs_sched_*` directly with zero forwarding shim overhead.
  */
 extern void ringo_gpu_rs_init(void);
 extern u8   ringo_gpu_rs_amd_pre_discovery(u16 pci_bdf, u16 pci_device, u32 asic_type);
@@ -91,6 +96,9 @@ extern s64  ringo_gpu_rs_sched_update_vruntime(s64 cur_vruntime_ns,
 					       s64 delta_ns, int prio,
 					       u64 avg_us, u64 sched_avg_us,
 					       u8 bore_score);
+extern u8   ringo_gpu_rs_vram_priority(bool is_kernel_bo, bool is_discardable,
+				       bool is_vram_domain, u64 size_bytes,
+				       u8 bore_score);
 extern u32  ringo_gpu_rs_registry_len(void);
 extern bool ringo_gpu_rs_registry_get(u32 idx, struct ringo_gpu_slot_info *out);
 extern void ringo_gpu_rs_get_stats(struct ringo_gpu_stats *out);
@@ -102,7 +110,7 @@ extern const char *ringo_gpu_rs_nvidia_mode_name(u8 mode);
 
 /*
  * Public EXPORT_SYMBOL_GPL API for loadable GPU modules
- * (`amdgpu`, `xe`, `i915`, `nouveau`, `nova-core`, `gpu-sched`),
+ * (`amdgpu`, `xe`, `i915`, `nouveau`, `nova-core`),
  * implemented as thin locking/export forwarders in drivers/gpu/ringo_gpu_ffi.c.
  */
 extern bool ringo_gpu_amd_pre_discovery_allow(u16 pci_bdf, u16 pci_device, u32 asic_type);
@@ -117,16 +125,9 @@ extern bool ringo_gpu_nova_verify_chipset(u16 pci_device, u16 pci_bdf,
 					  u32 chipset, u32 arch);
 extern bool ringo_gpu_nouveau_allow(u16 pci_bdf, u16 pci_device,
 				    u32 card_type, u32 chipset);
-extern s64  ringo_gpu_sched_save_vruntime(s64 vruntime_ns, s64 min_vruntime_ns);
-extern s64  ringo_gpu_sched_restore_vruntime(s64 saved_vruntime_ns,
-					     s64 min_vruntime_ns,
-					     int prio, int rq_prio,
-					     u64 avg_us, u64 sched_avg_us,
-					     u8 bore_score);
-extern s64  ringo_gpu_sched_update_vruntime(s64 cur_vruntime_ns,
-					    s64 delta_ns, int prio,
-					    u64 avg_us, u64 sched_avg_us,
-					    u8 bore_score);
+extern u8   ringo_gpu_vram_bo_priority(bool is_kernel_bo, bool is_discardable,
+				       bool is_vram_domain, u64 size_bytes,
+				       u8 bore_score);
 
 #else /* !CONFIG_RINGO_GPU_RS */
 
@@ -168,6 +169,15 @@ static inline bool ringo_gpu_nouveau_allow(u16 pci_bdf, u16 pci_device,
 					   u32 card_type, u32 chipset)
 {
 	return true;
+}
+
+static inline u8 ringo_gpu_vram_bo_priority(bool is_kernel_bo, bool is_discardable,
+					    bool is_vram_domain, u64 size_bytes,
+					    u8 bore_score)
+{
+	if (is_kernel_bo)
+		return 2;
+	return is_discardable ? 0 : 1;
 }
 
 #endif /* CONFIG_RINGO_GPU_RS */

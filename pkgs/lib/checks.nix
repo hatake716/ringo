@@ -46,6 +46,11 @@ let
       ../linux-ringo/src/lib.rs
       ../linux-ringo/src/core.rs
       ../linux-ringo/src/gpu_core.rs
+      ../linux-ringo/src/ntsync_core.rs
+      ../linux-ringo/src/zram_core.rs
+      ../linux-ringo/src/power_core.rs
+      ../linux-ringo/src/io_core.rs
+      ../linux-ringo/src/net_core.rs
     ];
   };
 in

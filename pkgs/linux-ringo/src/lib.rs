@@ -10,6 +10,31 @@ pub mod gpu {
     include!("gpu_core.rs");
 }
 
+/// Pure `no_std` Ringo NTSYNC-RS core (`drivers/misc/ntsync_core.rs`).
+pub mod ntsync {
+    include!("ntsync_core.rs");
+}
+
+/// Pure `no_std` Ringo ZRAM-RS core (`drivers/block/zram_core.rs`).
+pub mod zram {
+    include!("zram_core.rs");
+}
+
+/// Pure `no_std` Ringo POWER-RS core (`drivers/cpuidle/governors/power_core.rs`).
+pub mod power {
+    include!("power_core.rs");
+}
+
+/// Pure `no_std` Ringo BORE-IO core (`block/io_core.rs`).
+pub mod io {
+    include!("io_core.rs");
+}
+
+/// Pure `no_std` Ringo NET-RS BORE-FQ core (`net/sched/net_core.rs`).
+pub mod net {
+    include!("net_core.rs");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,5 +553,238 @@ mod gpu_tests {
             ..GpuDeviceRecord::empty()
         };
         assert_eq!(reg.upsert(overflow), None);
+    }
+
+    #[test]
+    fn vram_eviction_priority_policy() {
+        // Kernel BO always stays protected at 2
+        assert_eq!(
+            calc_vram_bo_priority(true, false, true, 512 * 1024 * 1024, 39, true, 12),
+            (2, GpuVramClass::Normal)
+        );
+        // Discardable BO always demoted to 0
+        assert_eq!(
+            calc_vram_bo_priority(false, true, true, 4096, 0, true, 12),
+            (0, GpuVramClass::BulkDemoted)
+        );
+        // Interactive compositor/game texture gets boosted to 2
+        assert_eq!(
+            calc_vram_bo_priority(false, false, true, 16 * 1024 * 1024, 4, true, 12),
+            (2, GpuVramClass::InteractiveProtected)
+        );
+        // Heavy bulk LLM allocation (>= 64 MiB, high BORE score) spills first (0)
+        assert_eq!(
+            calc_vram_bo_priority(false, false, true, 128 * 1024 * 1024, 25, true, 12),
+            (0, GpuVramClass::BulkDemoted)
+        );
+        // Mid-burst or disabled falls back to vanilla 1
+        assert_eq!(
+            calc_vram_bo_priority(false, false, true, 16 * 1024 * 1024, 15, true, 12),
+            (1, GpuVramClass::Normal)
+        );
+        assert_eq!(
+            calc_vram_bo_priority(false, false, true, 16 * 1024 * 1024, 0, false, 12),
+            (1, GpuVramClass::Normal)
+        );
+    }
+}
+
+#[cfg(test)]
+mod suite_tests {
+    use super::*;
+
+    #[test]
+    fn bore_cache_locality_bias() {
+        assert!(should_prefer_prev_llc(0, false, true, 12));
+        assert!(should_prefer_prev_llc(12, false, true, 12));
+        assert!(!should_prefer_prev_llc(13, false, true, 12));
+        assert!(should_prefer_prev_llc(30, true, true, 12));
+        assert!(!should_prefer_prev_llc(0, true, false, 12));
+    }
+
+    #[test]
+    fn ntsync_state_machine_and_lock_ordering() {
+        use ntsync::*;
+
+        let mut sem = NtsyncObjState::Semaphore { count: 1, max: 2 };
+        assert!(sem.is_signaled(1));
+        assert_eq!(sem.try_acquire(1), Some(false));
+        assert!(!sem.is_signaled(1));
+        assert_eq!(sem.try_acquire(1), None);
+        assert_eq!(sem.sem_release(2), Ok(0));
+        assert_eq!(sem.sem_release(1), Err(NTSYNC_EOVERFLOW));
+        assert_eq!(sem.sem_release(u32::MAX), Err(NTSYNC_EOVERFLOW));
+
+        let mut mtx = NtsyncObjState::Mutex {
+            count: 0,
+            owner: 0,
+            ownerdead: false,
+        };
+        assert_eq!(mtx.try_acquire(10), Some(false));
+        assert_eq!(mtx.try_acquire(10), Some(false)); // recursive
+        assert!(!mtx.is_signaled(20));
+        assert_eq!(mtx.mutex_unlock(20), Err(NTSYNC_EPERM));
+        assert_eq!(mtx.mutex_kill(10), Ok(()));
+        assert_eq!(mtx.try_acquire(20), Some(true)); // reports ownerdead once
+        assert_eq!(mtx.try_acquire(20), Some(false));
+        assert_eq!(mtx.mutex_unlock(20), Ok(2));
+        assert_eq!(mtx.mutex_unlock(20), Ok(1));
+
+        let mut ev = NtsyncObjState::Event {
+            manual: false,
+            signaled: false,
+        };
+        assert_eq!(ev.event_set(false), 0);
+        assert_eq!(ev.try_acquire(1), Some(false));
+        assert!(!ev.is_signaled(1));
+        assert_eq!(ev.event_set(true), 0);
+        assert!(!ev.is_signaled(1)); // pulse clears immediately
+
+        let mut addrs = [40usize, 10, 30, 20];
+        assert!(sort_unique_addrs(&mut addrs));
+        assert_eq!(addrs, [10, 20, 30, 40]);
+
+        let mut dup = [30usize, 10, 30];
+        assert!(!sort_unique_addrs(&mut dup));
+        let mut adj_dup = [10usize, 20, 20];
+        assert!(!sort_unique_addrs(&mut adj_dup));
+    }
+
+    #[test]
+    fn zram_same_page_entropy_and_tier_selection() {
+        use zram::*;
+
+        let zeros = [0u64; PAGE_U64_WORDS];
+        assert_eq!(page_same_filled_u64(&zeros), Some(0));
+
+        let pattern = [0xdead_beef_cafe_babeu64; PAGE_U64_WORDS];
+        assert_eq!(page_same_filled_u64(&pattern), Some(0xdead_beef_cafe_babeu64));
+
+        let mut head_diff = zeros;
+        head_diff[3] = 1;
+        assert_eq!(page_same_filled_u64(&head_diff), None);
+
+        let mut tail_diff = zeros;
+        tail_diff[511] = 1;
+        assert_eq!(page_same_filled_u64(&tail_diff), None);
+
+        let compressible = [b'A'; PAGE_BYTES];
+        assert!(!probe_incompressible(&compressible));
+
+        // Deterministic xorshift high-entropy page
+        let mut prng = [0u8; PAGE_BYTES];
+        let mut x = 0x1234_5678_9abc_def0u64;
+        for b in &mut prng {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x as u8;
+        }
+        assert!(probe_incompressible(&prng));
+
+        assert_eq!(
+            select_zram_tier(true, true, 12, true, 1, 0, 0, false),
+            ZramTierDecision::BypassIncompressible
+        );
+        assert_eq!(
+            select_zram_tier(true, true, 12, false, 1, 0, 5, false),
+            ZramTierDecision::Fast(1)
+        );
+        assert_eq!(
+            select_zram_tier(true, true, 12, false, 1, 0, 25, false),
+            ZramTierDecision::Dense(0)
+        );
+        assert_eq!(
+            select_zram_tier(true, true, 12, false, 1, 0, 0, true),
+            ZramTierDecision::Dense(0)
+        );
+    }
+
+    #[test]
+    fn power_idle_clamp_and_pstate_floor() {
+        use power::*;
+
+        assert!(is_interactive_window_active(5_000_000, 2_000_000, 0, 4_000, 8_000));
+        assert!(is_interactive_window_active(10_000_000, 0, 4_000_000, 4_000, 8_000));
+        assert!(!is_interactive_window_active(20_000_000, 1_000_000, 2_000_000, 4_000, 8_000));
+
+        assert_eq!(calc_effective_cstate_latency_ns(200_000, true, true, 20), (20_000, true));
+        assert_eq!(calc_effective_cstate_latency_ns(10_000, true, true, 20), (10_000, false));
+        assert_eq!(calc_effective_cstate_latency_ns(200_000, false, true, 20), (200_000, false));
+
+        assert_eq!(
+            calc_pstate_interactive_perf(10, 20, 200, 10, 160, true, true, 25),
+            (40, 40, true)
+        );
+        assert_eq!(
+            calc_pstate_interactive_perf(50, 80, 200, 10, 160, true, true, 25),
+            (50, 80, false)
+        );
+        assert_eq!(
+            calc_pstate_interactive_perf(10, 20, 30, 10, 160, true, true, 25),
+            (30, 30, true)
+        );
+    }
+
+    #[test]
+    fn bore_io_domains_lzcnt_and_dispatch() {
+        use io::*;
+
+        assert_eq!(classify_io_domain(IO_OP_READ, true, 4, 12), DOMAIN_INTERACTIVE_READ);
+        assert_eq!(classify_io_domain(IO_OP_READ, true, 20, 12), DOMAIN_NORMAL_READ);
+        assert_eq!(classify_io_domain(IO_OP_READ, false, 0, 12), DOMAIN_NORMAL_READ);
+        assert_eq!(classify_io_domain(IO_OP_WRITE, true, 0, 12), DOMAIN_SYNC_WRITE);
+        assert_eq!(classify_io_domain(IO_OP_WRITE, false, 0, 12), DOMAIN_ASYNC_WRITE);
+        assert_eq!(classify_io_domain(IO_OP_DISCARD_OR_OTHER, false, 0, 12), DOMAIN_DISCARD_OTHER);
+
+        assert_eq!(latency_bucket_lzcnt(100_000, 1_000_000), 0);
+        assert_eq!(latency_bucket_lzcnt(400_000, 1_000_000), 1);
+        assert_eq!(latency_bucket_lzcnt(700_000, 1_000_000), 2);
+        assert_eq!(latency_bucket_lzcnt(1_000_000, 1_000_000), 3);
+        assert!(latency_bucket_lzcnt(2_500_000, 1_000_000) >= 4);
+        assert_eq!(latency_bucket_lzcnt(u64::MAX, 1_000_000), 7);
+
+        let mut hist = [0u32; BORE_IO_LATENCY_BUCKETS];
+        hist[1] = 98;
+        hist[5] = 2;
+        assert_eq!(calc_p99_bucket(&hist), Some(5));
+
+        assert_eq!(calc_adjusted_depth(DOMAIN_ASYNC_WRITE, 64, 2, true), 32);
+        assert_eq!(calc_adjusted_depth(DOMAIN_NORMAL_READ, 4, 2, true), 3);
+        assert_eq!(calc_adjusted_depth(DOMAIN_NORMAL_READ, 1, 2, true), 2); // floor
+
+        // InteractiveRead preempts after NormalRead finishes batch
+        assert_eq!(
+            pick_dispatch_domain(DOMAIN_NORMAL_READ, 8, (1 << 0) | (1 << 1)),
+            Some((DOMAIN_INTERACTIVE_READ, true))
+        );
+        // After InteractiveRead finishes batch, another pending domain runs (no starvation)
+        assert_eq!(
+            pick_dispatch_domain(DOMAIN_INTERACTIVE_READ, 16, (1 << 0) | (1 << 3)),
+            Some((DOMAIN_ASYNC_WRITE, true))
+        );
+        assert_eq!(pick_dispatch_domain(0, 0, 0), None);
+    }
+
+    #[test]
+    fn net_bore_fq_packet_classification() {
+        use net::*;
+        let cfg = NetClassifierConfig::default_config();
+
+        // DSCP EF / CS6 -> band 0; CS1 / LE -> band 2
+        assert_eq!(classify_fq_band(1, 1400, false, true, 46, 30, true, &cfg), 0);
+        assert_eq!(classify_fq_band(1, 200, true, false, 8, 0, true, &cfg), 2);
+        // Respect non-default SO_PRIORITY
+        assert_eq!(classify_fq_band(0, 1400, false, true, 0, 30, true, &cfg), 0);
+        assert_eq!(classify_fq_band(2, 100, true, false, 0, 0, true, &cfg), 2);
+        // Pure TCP ACK -> band 0 even in softirq
+        assert_eq!(classify_fq_band(1, 66, false, true, 0, 30, false, &cfg), 0);
+        // Interactive game UDP packet -> band 0
+        assert_eq!(classify_fq_band(1, 1100, true, false, 0, 4, true, &cfg), 0);
+        // Heavy-burst large MTU segment -> band 2
+        assert_eq!(classify_fq_band(1, 1460, false, true, 0, 28, true, &cfg), 2);
+        // Disabled returns base band
+        let off = NetClassifierConfig { enabled: false, ..cfg };
+        assert_eq!(classify_fq_band(1, 66, false, true, 46, 0, true, &off), 1);
     }
 }

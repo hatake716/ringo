@@ -1,0 +1,64 @@
+diff --git a/net/sched/Kconfig b/net/sched/Kconfig
+--- a/net/sched/Kconfig
++++ b/net/sched/Kconfig
+@@ -309,6 +309,14 @@
+ 	  will be called sch_fq.
+ 
+ 	  If unsure, say N.
++
++config RINGO_NET_RS
++	bool "Ringo NET-RS BORE-FQ Rust packet classifier"
++	depends on RUST && NET_SCH_FQ=y
++	default y
++	help
++	  Enables zero-copy BORE-aware packet band classification inside sch_fq
++	  to keep interactive gaming/streaming/ACK traffic in band 0.
+ 
+ config NET_SCH_HHF
+ 	tristate "Heavy-Hitter Filter (HHF)"
+diff --git a/net/sched/Makefile b/net/sched/Makefile
+--- a/net/sched/Makefile
++++ b/net/sched/Makefile
+@@ -56,6 +56,8 @@
+ obj-$(CONFIG_NET_SCH_FQ_CODEL)	+= sch_fq_codel.o
+ obj-$(CONFIG_NET_SCH_CAKE)	+= sch_cake.o
+ obj-$(CONFIG_NET_SCH_FQ)	+= sch_fq.o
++RINGO_CROSS_LTO_ringo_net_rs	:= y
++obj-$(CONFIG_RINGO_NET_RS)	+= ringo_net_ffi.o ringo_net_rs.o
+ obj-$(CONFIG_NET_SCH_HHF)	+= sch_hhf.o
+ obj-$(CONFIG_NET_SCH_PIE)	+= sch_pie.o
+ obj-$(CONFIG_NET_SCH_FQ_PIE)	+= sch_fq_pie.o
+diff --git a/net/sched/sch_fq.c b/net/sched/sch_fq.c
+--- a/net/sched/sch_fq.c
++++ b/net/sched/sch_fq.c
+@@ -43,6 +43,9 @@
+ #include <linux/rbtree.h>
+ #include <linux/hash.h>
+ #include <linux/prefetch.h>
++#ifdef CONFIG_RINGO_NET_RS
++#include <linux/ringo_net.h>
++#endif
+ #include <linux/vmalloc.h>
+ #include <net/netlink.h>
+ #include <net/pkt_sched.h>
+@@ -629,6 +632,9 @@
+ 	u8 band;
+ 
+ 	band = fq_prio2band(q->prio2band, skb->priority & TC_PRIO_MAX);
++#ifdef CONFIG_RINGO_NET_RS
++	band = ringo_net_fq_classify_band(skb, band);
++#endif
+ 	if (unlikely(q->band_pkt_count[band] >= sch->limit)) {
+ 		q->stat_band_drops[band]++;
+ 		return qdisc_drop_reason(skb, sch, to_free, QDISC_DROP_BAND_LIMIT);
+diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
+--- a/rust/bindings/bindings_helper.h
++++ b/rust/bindings/bindings_helper.h
+@@ -195,3 +195,7 @@
+ #if defined(CONFIG_IOSCHED_BORE_RS)
+ #include <linux/ringo_io.h>
+ #endif
++
++#if defined(CONFIG_RINGO_NET_RS)
++#include <linux/ringo_net.h>
++#endif

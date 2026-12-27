@@ -59,7 +59,17 @@ let
   };
 
   effectiveKernelPkgs = if kernelPkgs != null then kernelPkgs else pkgs;
-  linuxRingoDrv = effectiveKernelPkgs.callPackage ./linux-ringo.nix { };
+  llvmKernelPackages = effectiveKernelPkgs.llvmPackages;
+  llvmKernelStdenv = effectiveKernelPkgs.stdenvAdapters.overrideCC effectiveKernelPkgs.stdenv (
+    effectiveKernelPkgs.wrapCCWith {
+      cc = llvmKernelPackages.clang-unwrapped;
+      bintools = llvmKernelPackages.bintools;
+    }
+  );
+  linuxRingoDrv = effectiveKernelPkgs.callPackage ./linux-ringo.nix {
+    stdenv = llvmKernelStdenv;
+    llvmPackages = llvmKernelPackages;
+  };
   linuxRingo = linuxRingoDrv // {
     passthru = (linuxRingoDrv.passthru or { }) // {
       linuxPackages = effectiveKernelPkgs.linuxPackagesFor linuxRingoDrv;

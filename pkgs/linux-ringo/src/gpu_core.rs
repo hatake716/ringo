@@ -66,6 +66,57 @@ pub const DEFAULT_GPU_STRICT_GEN: u8 = 0;
 pub const DEFAULT_GPU_INTEL_ARC_XE: u8 = 1;
 /// Default sysctl: NVIDIA backend arbitration (`0` = auto, `1` = nova, `2` = nouveau, `3` = proprietary).
 pub const DEFAULT_GPU_NVIDIA_BACKEND: u8 = 0;
+/// Default sysctl: enable BORE-aware TTM VRAM eviction priority (`1` = enabled).
+pub const DEFAULT_GPU_VRAM_POLICY: u8 = 1;
+/// Size threshold above which heavy compute BOs (e.g. LLM weights) spill first (`64 MiB`).
+pub const VRAM_BULK_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+/// Upper bound for protected interactive VRAM buffers (`256 MiB`).
+pub const VRAM_INTERACTIVE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// TTM VRAM eviction priority classification for telemetry.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GpuVramClass {
+    /// Standard vanilla priority.
+    Normal = 0,
+    /// Interactive compositor/game texture protected from eviction.
+    InteractiveProtected = 1,
+    /// Bulk compute / discardable BO demoted to evict first.
+    BulkDemoted = 2,
+}
+
+/// Computes TTM buffer-object eviction priority (`0..=2`, higher = evicted later).
+///
+/// Protects `ringo-shell` framebuffers and active game textures while demoting
+/// large compute/LLM allocations (`>= 64 MiB` from high-burst threads) so they
+/// spill gracefully to GTT under `amdgpu.no_system_mem_limit=1`.
+#[inline]
+pub const fn calc_vram_bo_priority(
+    is_kernel_bo: bool,
+    is_discardable: bool,
+    is_vram_domain: bool,
+    size_bytes: u64,
+    bore_score: u8,
+    cfg_enabled: bool,
+    interactive_bore_max: u8,
+) -> (u8, GpuVramClass) {
+    if is_kernel_bo {
+        return (2, GpuVramClass::Normal);
+    }
+    if is_discardable {
+        return (0, GpuVramClass::BulkDemoted);
+    }
+    if !cfg_enabled || !is_vram_domain {
+        return (1, GpuVramClass::Normal);
+    }
+    if bore_score <= interactive_bore_max && size_bytes < VRAM_INTERACTIVE_MAX_BYTES {
+        return (2, GpuVramClass::InteractiveProtected);
+    }
+    if size_bytes >= VRAM_BULK_THRESHOLD_BYTES && bore_score >= 20 {
+        return (0, GpuVramClass::BulkDemoted);
+    }
+    (1, GpuVramClass::Normal)
+}
 
 /// Maximum number of probed GPU devices tracked in `/proc/ringo_gpu`.
 pub const MAX_TRACKED_GPUS: usize = 16;

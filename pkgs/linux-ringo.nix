@@ -20,6 +20,7 @@
   buildLinux,
   runCommand,
   python3,
+  llvmPackages,
   ...
 }@args:
 
@@ -34,7 +35,8 @@ let
     hash = "sha256-WeSkSScQEgwru7QwiiMBN9QOXDrd/aZW70QxU/AsXbY=";
   };
 
-  # BORE-RS (4 ファイル) と Ringo GPU-RS (4 ファイル) のソース計 8 ファイルを、
+  # Ringo v2 Rust カーネルコンポーネント群 (BORE-RS / GPU-RS / NTSYNC-RS /
+  # ZRAM-RS / POWER-RS / BORE-IO / NET-RS) のソース計 28 ファイルを、
   # configfile / kernel の双方へ同一内容で注入する決定的 unified diff パッチとして生成する。
   ringoRsFilesPatch = runCommand "ringo-rs-files.patch" {
     nativeBuildInputs = [ python3 ];
@@ -51,6 +53,26 @@ let
         ("drivers/gpu/ringo_gpu_ffi.c", "${./linux-ringo/c/ringo_gpu_ffi.c}"),
         ("drivers/gpu/ringo_gpu_core.rs", "${./linux-ringo/src/gpu_core.rs}"),
         ("drivers/gpu/ringo_gpu_rs.rs", "${./linux-ringo/src/gpu_rs.rs}"),
+        ("include/linux/ringo_ntsync.h", "${./linux-ringo/c/ringo_ntsync.h}"),
+        ("drivers/misc/ntsync_ringo_ffi.c", "${./linux-ringo/c/ntsync_ringo_ffi.c}"),
+        ("drivers/misc/ntsync_core.rs", "${./linux-ringo/src/ntsync_core.rs}"),
+        ("drivers/misc/ntsync_rs.rs", "${./linux-ringo/src/ntsync_rs.rs}"),
+        ("include/linux/ringo_zram.h", "${./linux-ringo/c/ringo_zram.h}"),
+        ("drivers/block/ringo_zram_ffi.c", "${./linux-ringo/c/ringo_zram_ffi.c}"),
+        ("drivers/block/zram_core.rs", "${./linux-ringo/src/zram_core.rs}"),
+        ("drivers/block/ringo_zram_rs.rs", "${./linux-ringo/src/zram_rs.rs}"),
+        ("include/linux/ringo_power.h", "${./linux-ringo/c/ringo_power.h}"),
+        ("drivers/cpuidle/governors/ringo_power_ffi.c", "${./linux-ringo/c/ringo_power_ffi.c}"),
+        ("drivers/cpuidle/governors/power_core.rs", "${./linux-ringo/src/power_core.rs}"),
+        ("drivers/cpuidle/governors/ringo_power_rs.rs", "${./linux-ringo/src/power_rs.rs}"),
+        ("include/linux/ringo_io.h", "${./linux-ringo/c/ringo_io.h}"),
+        ("block/bore_io_ffi.c", "${./linux-ringo/c/bore_io_ffi.c}"),
+        ("block/io_core.rs", "${./linux-ringo/src/io_core.rs}"),
+        ("block/bore_io_rs.rs", "${./linux-ringo/src/io_rs.rs}"),
+        ("include/linux/ringo_net.h", "${./linux-ringo/c/ringo_net.h}"),
+        ("net/sched/ringo_net_ffi.c", "${./linux-ringo/c/ringo_net_ffi.c}"),
+        ("net/sched/net_core.rs", "${./linux-ringo/src/net_core.rs}"),
+        ("net/sched/ringo_net_rs.rs", "${./linux-ringo/src/net_rs.rs}"),
     ]
 
     for dst_rel, src_path in files:
@@ -74,12 +96,17 @@ buildLinux (
     "python3"
     "fetchurl"
     "buildLinux"
+    "llvmPackages"
   ])
   // {
     pname = "linux-ringo";
     inherit version modDirVersion src;
     enableCommonConfig = true;
     ignoreConfigErrors = false;
+    extraMakeFlags = [
+      "LLVM_IAS=1"
+      "LLVM_LINK=${llvmPackages.llvm}/bin/llvm-link"
+    ];
 
     kernelPatches = [
       {
@@ -98,6 +125,30 @@ buildLinux (
         name = "ringo-gpu-rs-drivers";
         patch = ./linux-ringo/patches/0003-ringo-gpu-rs-drivers.patch;
       }
+      {
+        name = "ringo-cross-lto-rust";
+        patch = ./linux-ringo/patches/0004-ringo-cross-lto-rust.patch;
+      }
+      {
+        name = "ringo-ntsync-rs";
+        patch = ./linux-ringo/patches/0005-ringo-ntsync-rs.patch;
+      }
+      {
+        name = "ringo-zram-rs";
+        patch = ./linux-ringo/patches/0006-ringo-zram-rs.patch;
+      }
+      {
+        name = "ringo-power-rs";
+        patch = ./linux-ringo/patches/0007-ringo-power-rs.patch;
+      }
+      {
+        name = "ringo-bore-io-rs";
+        patch = ./linux-ringo/patches/0008-ringo-bore-io-rs.patch;
+      }
+      {
+        name = "ringo-net-rs";
+        patch = ./linux-ringo/patches/0009-ringo-net-rs.patch;
+      }
     ];
 
     structuredExtraConfig = with lib.kernel; {
@@ -105,12 +156,28 @@ buildLinux (
       LOCALVERSION = lib.mkForce (freeform localVersion);
       LOCALVERSION_AUTO = lib.mkForce no;
 
+      ## ---- Clang + LLD ThinLTO & Rust inline helpers (v2) ------------------
+      LTO_NONE = lib.mkForce no;
+      LTO_CLANG_THIN = lib.mkForce yes;
+      RUST_INLINE_HELPERS = lib.mkForce yes;
+      GCC_PLUGINS = lib.mkForce (option no);
+
       ## ---- Rust サポート・BORE-RS スケジューラ & Ringo GPU-RS (v2) ----------
       RUST = lib.mkForce yes;
       SCHED_BORE = lib.mkForce yes;
       MIN_BASE_SLICE_NS = lib.mkForce (freeform "2000000");
       DRM = lib.mkForce yes;
       RINGO_GPU_RS = lib.mkForce yes;
+      NTSYNC_RINGO_RS = lib.mkForce yes;
+      ZRAM = lib.mkForce module;
+      ZRAM_BACKEND_LZ4 = lib.mkForce yes;
+      ZRAM_BACKEND_ZSTD = lib.mkForce yes;
+      ZRAM_MULTI_COMP = lib.mkForce yes;
+      ZRAM_TRACK_ENTRY_ACTIME = lib.mkForce yes;
+      RINGO_ZRAM_RS = lib.mkForce yes;
+      RINGO_POWER_RS = lib.mkForce yes;
+      IOSCHED_BORE_RS = lib.mkForce yes;
+      RINGO_NET_RS = lib.mkForce yes;
 
       ## ---- ゲームプレイ・低レイテンシ応答性 --------------------------------
       PREEMPT = lib.mkForce yes;
