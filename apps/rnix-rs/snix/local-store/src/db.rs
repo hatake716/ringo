@@ -157,6 +157,27 @@ impl NixDb {
         Ok(())
     }
 
+    /// Atomically register (or update) many valid store paths and their `Refs` in a two-pass
+    /// transaction (Pass 1 upserts all `ValidPaths` rows, Pass 2 links all `Refs`), guaranteeing
+    /// foreign-key integrity even across mutually cyclic multi-output references.
+    pub fn register_valid_paths_batch(&self, records: &[DbPathRecord]) -> io::Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let mut inserted: Vec<(&DbPathRecord, i64)> = Vec::with_capacity(records.len());
+        for record in records {
+            let path_id = Self::upsert_valid_path_row_in_tx(&tx, record)?;
+            inserted.push((record, path_id));
+        }
+        for (record, path_id) in inserted {
+            Self::insert_refs_in_tx(&tx, path_id, &record.references)?;
+        }
+        tx.commit().map_err(sqlite_err)?;
+        Ok(())
+    }
+
     /// Register a `.drv` valid path, its references, and its `DerivationOutputs` in a single transaction.
     pub fn register_valid_path_with_outputs(
         &self,
@@ -181,7 +202,7 @@ impl NixDb {
         Ok(())
     }
 
-    fn register_valid_path_in_tx(
+    fn upsert_valid_path_row_in_tx(
         tx: &rusqlite::Transaction<'_>,
         record: &DbPathRecord,
     ) -> io::Result<i64> {
@@ -266,27 +287,44 @@ impl NixDb {
             tx.last_insert_rowid()
         };
 
-        if !record.references.is_empty() {
-            let mut lookup_ref = tx
-                .prepare_cached("SELECT id FROM ValidPaths WHERE path = ?1")
+        Ok(path_id)
+    }
+
+    fn insert_refs_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        path_id: i64,
+        references: &[StorePath],
+    ) -> io::Result<()> {
+        if references.is_empty() {
+            return Ok(());
+        }
+        let mut lookup_ref = tx
+            .prepare_cached("SELECT id FROM ValidPaths WHERE path = ?1")
+            .map_err(sqlite_err)?;
+        let mut insert_ref = tx
+            .prepare_cached("INSERT OR IGNORE INTO Refs (referrer, reference) VALUES (?1, ?2)")
+            .map_err(sqlite_err)?;
+        for r in references {
+            let ref_path_str = r.to_absolute_path();
+            let ref_id: Option<i64> = lookup_ref
+                .query_row(params![&ref_path_str], |row| row.get(0))
+                .optional()
                 .map_err(sqlite_err)?;
-            let mut insert_ref = tx
-                .prepare_cached("INSERT OR IGNORE INTO Refs (referrer, reference) VALUES (?1, ?2)")
-                .map_err(sqlite_err)?;
-            for r in &record.references {
-                let ref_path_str = r.to_absolute_path();
-                let ref_id: Option<i64> = lookup_ref
-                    .query_row(params![&ref_path_str], |row| row.get(0))
-                    .optional()
+            if let Some(ref_id) = ref_id {
+                insert_ref
+                    .execute(params![path_id, ref_id])
                     .map_err(sqlite_err)?;
-                if let Some(ref_id) = ref_id {
-                    insert_ref
-                        .execute(params![path_id, ref_id])
-                        .map_err(sqlite_err)?;
-                }
             }
         }
+        Ok(())
+    }
 
+    fn register_valid_path_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        record: &DbPathRecord,
+    ) -> io::Result<i64> {
+        let path_id = Self::upsert_valid_path_row_in_tx(tx, record)?;
+        Self::insert_refs_in_tx(tx, path_id, &record.references)?;
         Ok(path_id)
     }
 
@@ -891,5 +929,47 @@ mod tests {
         let joined = details.join(" | ");
         assert!(joined.contains("SEARCH"), "expected B-Tree SEARCH plan, got: {joined}");
         assert!(!joined.contains("SCAN"), "unexpected SCAN in query plan: {joined}");
+    }
+
+    #[test]
+    fn test_register_valid_paths_batch_supports_cyclic_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = NixDb::open(dir.path()).unwrap();
+
+        let sp_a = StorePath::from_bytes(b"0000000000000000000000000000000a-cyc-a").unwrap();
+        let sp_b = StorePath::from_bytes(b"0000000000000000000000000000000b-cyc-b").unwrap();
+
+        db.register_valid_paths_batch(&[
+            DbPathRecord {
+                store_path: sp_a.clone(),
+                nar_sha256: [1u8; 32],
+                nar_size: 111,
+                registration_time: 1700000000,
+                deriver: None,
+                ultimate: true,
+                signatures: vec![],
+                ca: None,
+                references: vec![sp_a.clone(), sp_b.clone()],
+            },
+            DbPathRecord {
+                store_path: sp_b.clone(),
+                nar_sha256: [2u8; 32],
+                nar_size: 222,
+                registration_time: 1700000001,
+                deriver: None,
+                ultimate: true,
+                signatures: vec![],
+                ca: None,
+                references: vec![sp_a.clone()],
+            },
+        ])
+        .unwrap();
+
+        let info_a = db.query_path_info(&sp_a).unwrap().unwrap();
+        let info_b = db.query_path_info(&sp_b).unwrap().unwrap();
+        assert_eq!(info_a.references, vec![sp_a.clone(), sp_b.clone()]);
+        assert_eq!(info_b.references, vec![sp_a.clone()]);
+        let reqs = db.query_requisites(std::slice::from_ref(&sp_b)).unwrap();
+        assert!(reqs.contains(&sp_a) && reqs.contains(&sp_b));
     }
 }

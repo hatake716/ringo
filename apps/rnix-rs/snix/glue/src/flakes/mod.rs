@@ -665,15 +665,22 @@ pub async fn fetch_tree_spec(
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path ref missing 'path'"))?;
             let path = PathBuf::from(path_str);
             let name = StorePathNameBuf::default(); // "source"
-            let path_info = snix_store::import::import_path_as_nar_ca_metadata(
-                &path,
-                name.as_name(),
-                &io.scheduler.blob_engine,
-                &io.scheduler.directory_service,
-                &io.scheduler.path_info_service,
-                &io.scheduler.nar_calculation_service,
-            )
-            .await?;
+            let path_info = if let Ok(sp) = StorePath::from_absolute_path(path_str.as_bytes())
+                && let Ok(Some(meta)) = io.scheduler.path_info_service.get_metadata(*sp.digest()).await
+                && sp == build_ca_path(name.as_name(), true, &NixHash::Sha256(meta.nar_sha256), [], false).to_owned()
+            {
+                meta
+            } else {
+                snix_store::import::import_path_as_nar_ca_metadata(
+                    &path,
+                    name.as_name(),
+                    &io.scheduler.blob_engine,
+                    &io.scheduler.directory_service,
+                    &io.scheduler.path_info_service,
+                    &io.scheduler.nar_calculation_service,
+                )
+                .await?
+            };
 
             if let Some(exp) = exp_nar_sha256
                 && exp != path_info.nar_sha256
@@ -1199,12 +1206,37 @@ pub fn resolve_flake_graph(
     // allocating updated node names so canonical node keys (`ringo`, `nixpkgs`, ...) are reused.
     let mut forced_inputs: HashSet<String> = HashSet::new();
     for (input_name, decl) in &declared_inputs {
+        let nested_prefix = format!("{input_name}/");
         if decl.follows.is_none()
             && (options.recreate_lock_file
                 || options.update_inputs.iter().any(|u| u == input_name)
-                || options.override_inputs.contains_key(input_name))
+                || options.override_inputs.contains_key(input_name)
+                || options
+                    .override_inputs
+                    .keys()
+                    .any(|k| k.starts_with(&nested_prefix)))
         {
             forced_inputs.insert(input_name.clone());
+        }
+    }
+    let mut preserved_specs: HashMap<
+        String,
+        (BTreeMap<String, JsonValue>, Option<BTreeMap<String, JsonValue>>),
+    > = HashMap::new();
+    if !options.recreate_lock_file {
+        for input_name in &forced_inputs {
+            let direct_update = options.update_inputs.iter().any(|u| u == input_name)
+                || options.override_inputs.contains_key(input_name);
+            if !direct_update
+                && let Ok(old_key) = lock_file.resolve_input(&lock_file.root, input_name)
+                && let Some(old_node) = lock_file.nodes.get(&old_key)
+                && let Some(ref locked) = old_node.locked
+            {
+                preserved_specs.insert(
+                    input_name.clone(),
+                    (locked.clone(), old_node.original.clone()),
+                );
+            }
         }
     }
     if let Some(root_node) = lock_file.nodes.get_mut(&lock_file.root) {
@@ -1257,23 +1289,33 @@ pub fn resolve_flake_graph(
                 .block_on(fetch_tree_spec(&io, locked_spec, &registry))?;
             (key.clone(), info)
         } else {
-            let orig_spec = if let Some(override_ref) = options.override_inputs.get(input_name) {
-                parse_flake_ref_to_attrs(override_ref, local_dir.as_deref())?
-            } else if let Some(ref url) = decl.url {
-                parse_flake_ref_to_attrs(url, local_dir.as_deref())?
-            } else if let Some(ref explicit) = decl.attrs {
-                explicit.clone()
-            } else {
-                // Default to indirect registry lookup by input name (e.g. `inputs.nixpkgs = {};`)
-                let mut m = BTreeMap::new();
-                m.insert("type".into(), JsonValue::String("indirect".into()));
-                m.insert("id".into(), JsonValue::String(input_name.clone()));
-                m
-            };
+            let (orig_spec, preserved_locked) =
+                if let Some(override_ref) = options.override_inputs.get(input_name) {
+                    (
+                        parse_flake_ref_to_attrs(override_ref, local_dir.as_deref())?,
+                        None,
+                    )
+                } else if let Some((locked_spec, orig_opt)) = preserved_specs.get(input_name) {
+                    (
+                        orig_opt.clone().unwrap_or_else(|| locked_spec.clone()),
+                        Some(locked_spec),
+                    )
+                } else if let Some(ref url) = decl.url {
+                    (parse_flake_ref_to_attrs(url, local_dir.as_deref())?, None)
+                } else if let Some(ref explicit) = decl.attrs {
+                    (explicit.clone(), None)
+                } else {
+                    // Default to indirect registry lookup by input name (e.g. `inputs.nixpkgs = {};`)
+                    let mut m = BTreeMap::new();
+                    m.insert("type".into(), JsonValue::String("indirect".into()));
+                    m.insert("id".into(), JsonValue::String(input_name.clone()));
+                    (m, None)
+                };
 
+            let fetch_spec = preserved_locked.unwrap_or(&orig_spec);
             let info = io
                 .tokio_handle
-                .block_on(fetch_tree_spec(&io, &orig_spec, &registry))?;
+                .block_on(fetch_tree_spec(&io, fetch_spec, &registry))?;
 
             let node_key = lock_file.allocate_node_name(input_name);
             let mut node = LockNode {
@@ -1305,6 +1347,8 @@ pub fn resolve_flake_graph(
                     &info,
                     &edge_path,
                     &decl.nested_follows,
+                    &options.override_inputs,
+                    local_dir.as_deref(),
                     &mut fetched_nodes,
                     &mut recursion_guard,
                 )?;
@@ -1381,7 +1425,8 @@ pub fn resolve_flake_graph(
 }
 
 /// Recursively lock a child flake node's inputs by adopting its bundled `flake.lock`
-/// (with `follows` path rebasing) and/or locking any declared inputs not yet locked.
+/// (with `follows` path rebasing and nested `--override-input` support) and/or locking any
+/// declared inputs not yet locked.
 #[allow(clippy::too_many_arguments)]
 fn lock_child_flake(
     io: Rc<SnixStoreIO>,
@@ -1392,6 +1437,8 @@ fn lock_child_flake(
     child_source: &FlakeSourceInfo,
     edge_path_from_root: &[String],
     nested_follows: &BTreeMap<String, Vec<String>>,
+    override_inputs: &BTreeMap<String, String>,
+    root_local_dir: Option<&Path>,
     fetched_nodes: &mut BTreeMap<String, (FlakeSourceInfo, bool)>,
     recursion_guard: &mut HashSet<String>,
 ) -> io::Result<()> {
@@ -1405,11 +1452,21 @@ fn lock_child_flake(
         .ok()
         .and_then(|txt| LockFile::from_json_str(&txt).ok());
 
+    let edge_prefix = edge_path_from_root.join("/");
     let mut adopted_inputs: HashSet<String> = HashSet::new();
     if let Some(ref child_lock) = child_lock_opt {
         let mut key_map: HashMap<String, String> = HashMap::new();
         if let Some(child_root) = child_lock.nodes.get(&child_lock.root) {
             for (sub_name, sub_spec) in &child_root.inputs {
+                let full_input_path = format!("{edge_prefix}/{sub_name}");
+                let nested_sub_prefix = format!("{full_input_path}/");
+                let has_override = override_inputs.contains_key(&full_input_path)
+                    || override_inputs
+                        .keys()
+                        .any(|k| k.starts_with(&nested_sub_prefix));
+                if has_override {
+                    continue;
+                }
                 adopted_inputs.insert(sub_name.clone());
                 // Explicit `inputs.<parent>.inputs.<sub_name>.follows` overrides child's lock entry
                 if nested_follows.contains_key(sub_name) {
@@ -1441,16 +1498,22 @@ fn lock_child_flake(
     }
 
     // Also inspect child flake's `flake.nix` to lock any inputs not covered by `child_lock`
-    // (e.g. a child flake without a `flake.lock`).
+    // or overridden via `--override-input <parent>/<child> ...`.
     let child_store_str = child_source.out_path.to_absolute_path();
     let child_declared = parse_declared_inputs(Rc::clone(&io), &child_flake_nix, impure).ok();
     if let Some((_desc, declared)) = child_declared {
         let child_base_dir = child_flake_nix.parent().map(Path::to_path_buf);
         for (sub_name, decl) in declared {
-            if nested_follows.contains_key(&sub_name) || adopted_inputs.contains(&sub_name) {
+            let full_input_path = format!("{edge_prefix}/{sub_name}");
+            let override_ref = override_inputs.get(&full_input_path);
+            if adopted_inputs.contains(&sub_name)
+                || (override_ref.is_none() && nested_follows.contains_key(&sub_name))
+            {
                 continue;
             }
-            if let Some(ref fpath) = decl.follows {
+            if override_ref.is_none()
+                && let Some(ref fpath) = decl.follows
+            {
                 let mut rebased = edge_path_from_root.to_vec();
                 rebased.extend(fpath.iter().cloned());
                 if let Some(pnode) = parent_lock.nodes.get_mut(parent_node_key) {
@@ -1459,7 +1522,9 @@ fn lock_child_flake(
                 continue;
             }
 
-            let orig_spec = if let Some(ref url) = decl.url {
+            let orig_spec = if let Some(ov) = override_ref {
+                parse_flake_ref_to_attrs(ov, root_local_dir)?
+            } else if let Some(ref url) = decl.url {
                 parse_flake_ref_to_attrs(url, child_base_dir.as_deref())?
             } else if let Some(ref explicit) = decl.attrs {
                 explicit.clone()
@@ -1506,6 +1571,8 @@ fn lock_child_flake(
                     &sub_info,
                     &sub_edge_path,
                     &decl.nested_follows,
+                    override_inputs,
+                    root_local_dir,
                     fetched_nodes,
                     recursion_guard,
                 )?;

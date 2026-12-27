@@ -3624,62 +3624,18 @@ fn cmd_copy(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
     } else if to.starts_with("local?") || to.starts_with('/') {
         let mut dest_cfg = rt.config.clone();
         crate::runtime::apply_store_uri_to_config(&to, &mut dest_cfg);
-        let dest_store = rnix_local_store::LocalNixStore::open(
-            dest_cfg.store_dir,
-            dest_cfg.state_dir,
-            rt.local_store.blob_engine.clone(),
-            rt.local_store.directory_service.clone(),
-            rt.local_store.nar_calculation_service.clone(),
-        )?;
         let roots: Vec<StorePath> = positionals
             .iter()
             .map(|p| rt.parse_store_path_arg(p))
             .collect::<io::Result<_>>()?;
-        let closure = rt.local_store.db.query_requisites(&roots)?;
-        // Order closure topologically (references before referrers) for SQLite Refs FK integrity
-        let mut ordered = Vec::with_capacity(closure.len());
-        let mut visited = BTreeSet::new();
-        fn visit_closure(
-            sp: &StorePath,
-            db: &rnix_local_store::db::NixDb,
-            closure: &BTreeSet<StorePath>,
-            visited: &mut BTreeSet<StorePath>,
-            ordered: &mut Vec<StorePath>,
-        ) -> io::Result<()> {
-            if !visited.insert(sp.clone()) {
-                return Ok(());
-            }
-            if let Some(rec) = db.query_path_info(sp)? {
-                for r in &rec.references {
-                    if r != sp && closure.contains(r) {
-                        visit_closure(r, db, closure, visited, ordered)?;
-                    }
-                }
-            }
-            ordered.push(sp.clone());
-            Ok(())
-        }
-        for sp in &closure {
-            visit_closure(sp, &rt.local_store.db, &closure, &mut visited, &mut ordered)?;
-        }
-
-        use snix_store::pathinfoservice::PathInfoService;
-        rt.tokio_rt.block_on(async {
-            for sp in ordered {
-                if dest_store.has(*sp.digest()).await.unwrap_or(false) {
-                    continue;
-                }
-                if let Some(pi) = rt
-                    .local_store
-                    .get(*sp.digest())
-                    .await
-                    .map_err(io::Error::other)?
-                {
-                    dest_store.put(pi).await.map_err(io::Error::other)?;
-                }
-            }
-            Ok::<_, io::Error>(())
-        })
+        rnix_local_store::copy_closure_between_stores(
+            rt.local_store.store_dir(),
+            rt.local_store.state_dir(),
+            &dest_cfg.store_dir,
+            &dest_cfg.state_dir,
+            &roots,
+        )?;
+        Ok(())
     } else {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,

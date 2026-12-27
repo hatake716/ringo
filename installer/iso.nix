@@ -107,6 +107,8 @@ let
         notIgnored =
           !(builtins.elem base [
             ".git"
+            ".claude"
+            ".codex"
             "target"
             "__pycache__"
           ])
@@ -529,6 +531,8 @@ in
 
   # ---- Nix 設定 (RNIX 純 Rust 実装 + Flakes 有効) --------------------------
   nix.package = lib.mkForce pkgs.localPackages.rnix;
+  nix.channel.enable = lib.mkForce false;
+  system.installer.channel.enable = lib.mkForce false;
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
   system.tools.nixos-rebuild.enable = lib.mkForce false;
   system.tools.nixos-option.enable = lib.mkForce false;

@@ -1,10 +1,10 @@
 //! Software Update (`ソフトウェアアップデート`) panel for Ringo System Settings.
 //!
-//! Provides one-click update -> `nixos-rebuild switch` workflows for:
-//! 1. Flatpak (user & system apps)
-//! 2. nixpkgs (nixpkgs + home-manager flake inputs)
-//! 3. Ringo custom packages (`package-update` validate/check/update)
-//! 4. All-in-one batch update (nixpkgs + Ringo custom packages + Flatpak + rebuild switch)
+//! Provides a unified 3-item UI across all host modes (`ThinClient`, `DevRepo`,
+//! `LegacyFullCopy`):
+//! 1. System Update (recommended): mode-aware OS + Flatpak update -> `nixos-rebuild switch`
+//! 2. Flatpak (user & system apps)
+//! 3. Rollback (`nixos-rebuild switch --rollback`)
 //!
 //! While running, displays a determinate progress seek bar (0%..100%) and a live
 //! terminal console view streaming the raw command output via a Linux PTY.
@@ -78,71 +78,42 @@ enum HostMode {
 pub enum UpdateTarget {
     SystemUpdate,
     Flatpak,
-    Nixpkgs,
-    RingoPackages,
-    All,
     Rollback,
 }
 
 impl UpdateTarget {
     pub const ALL: &'static [UpdateTarget] = &[
+        UpdateTarget::SystemUpdate,
         UpdateTarget::Flatpak,
-        UpdateTarget::Nixpkgs,
-        UpdateTarget::RingoPackages,
-        UpdateTarget::All,
+        UpdateTarget::Rollback,
     ];
 
-    fn for_mode(mode: HostMode) -> &'static [UpdateTarget] {
-        match mode {
-            HostMode::ThinClient => &[
-                UpdateTarget::SystemUpdate,
-                UpdateTarget::Flatpak,
-                UpdateTarget::Rollback,
-            ],
-            HostMode::DevRepo => &[
-                UpdateTarget::Flatpak,
-                UpdateTarget::Nixpkgs,
-                UpdateTarget::RingoPackages,
-                UpdateTarget::All,
-                UpdateTarget::Rollback,
-            ],
-            HostMode::LegacyFullCopy => &[
-                UpdateTarget::Flatpak,
-                UpdateTarget::RingoPackages,
-                UpdateTarget::All,
-                UpdateTarget::Rollback,
-            ],
-        }
+    fn for_mode(_mode: HostMode) -> &'static [UpdateTarget] {
+        Self::ALL
     }
 
     pub fn title(self) -> &'static str {
         match self {
             UpdateTarget::SystemUpdate => "システムアップデート（推奨）",
             UpdateTarget::Flatpak => "Flatpak",
-            UpdateTarget::Nixpkgs => "nixpkgs",
-            UpdateTarget::RingoPackages => "Ringo独自パッケージ",
-            UpdateTarget::All => "一括アップデート",
             UpdateTarget::Rollback => "前の世代へ戻す（ロールバック）",
         }
     }
 
-    pub fn subtitle(self) -> &'static str {
+    fn subtitle_for_mode(self, mode: HostMode) -> &'static str {
         match self {
-            UpdateTarget::SystemUpdate => {
-                "検証済み Ringo (stable) チャネル・Flatpak アプリを一括更新し、ビルド成功後に安全に nixos-rebuild switch まで反映"
-            }
-            UpdateTarget::Flatpak => {
-                "user / system の Flatpak アプリを最新へ更新"
-            }
-            UpdateTarget::Nixpkgs => {
-                "nixpkgs と home-manager（flake.lock）を更新し、nixos-rebuild switch まで実行"
-            }
-            UpdateTarget::RingoPackages => {
-                "GitHub (hatake716/ringo) から Ringo 独自パッケージ群・専用カーネル (linux-ringo / modules/boot.nix)・flake.lock・sources.json を同期し、バイナリキャッシュ優先で nixos-rebuild switch まで実行"
-            }
-            UpdateTarget::All => {
-                "Ringo独自パッケージ（専用カーネル linux-ringo・GitHub + flake.lock）・Flatpak をまとめて更新し、バイナリキャッシュ優先で nixos-rebuild switch まで一括完了"
-            }
+            UpdateTarget::SystemUpdate => match mode {
+                HostMode::ThinClient => {
+                    "検証済み Ringo (stable) チャネル・Flatpak アプリを一括更新し、ビルド成功後に安全に nixos-rebuild switch まで反映"
+                }
+                HostMode::DevRepo => {
+                    "nixpkgs・home-manager・Ringo独自パッケージ・Flatpak アプリを一括更新し、ビルド成功後に安全に nixos-rebuild switch まで反映"
+                }
+                HostMode::LegacyFullCopy => {
+                    "GitHub (hatake716/ringo) の最新構成・Ringo独自パッケージ・Flatpak アプリを一括更新し、ビルド成功後に安全に nixos-rebuild switch まで反映"
+                }
+            },
+            UpdateTarget::Flatpak => "user / system の Flatpak アプリを最新へ更新",
             UpdateTarget::Rollback => {
                 "アップデート後に不具合がある場合は、直前の正常な NixOS システム世代へ即座に戻します"
             }
@@ -153,9 +124,6 @@ impl UpdateTarget {
         match self {
             UpdateTarget::SystemUpdate => "emblem-synchronizing-symbolic",
             UpdateTarget::Flatpak => "system-software-install-symbolic",
-            UpdateTarget::Nixpkgs => "software-update-available-symbolic",
-            UpdateTarget::RingoPackages => "package-x-generic-symbolic",
-            UpdateTarget::All => "emblem-synchronizing-symbolic",
             UpdateTarget::Rollback => "edit-undo-symbolic",
         }
     }
@@ -163,14 +131,13 @@ impl UpdateTarget {
     pub fn button_label(self) -> &'static str {
         match self {
             UpdateTarget::SystemUpdate => "システムを更新",
-            UpdateTarget::All => "一括アップデート",
+            UpdateTarget::Flatpak => "アップデート",
             UpdateTarget::Rollback => "ロールバック",
-            _ => "アップデート",
         }
     }
 
     pub fn is_primary(self) -> bool {
-        matches!(self, UpdateTarget::SystemUpdate | UpdateTarget::All)
+        matches!(self, UpdateTarget::SystemUpdate)
     }
 
     pub fn is_destructive(self) -> bool {
@@ -292,6 +259,20 @@ fn parse_ringo_packages_summary(
         tracked.len(),
         preview.join(", ")
     )
+}
+
+fn format_non_thin_channel_label(
+    host_mode: HostMode,
+    update_config_raw: Option<&str>,
+    sources_raw: Option<&str>,
+    upstream_raw: Option<&str>,
+) -> String {
+    let base = parse_ringo_packages_summary(update_config_raw, sources_raw, upstream_raw);
+    if host_mode == HostMode::DevRepo && base != "情報なし" && !base.starts_with("ringo@") {
+        format!("開発元 · {base}")
+    } else {
+        base
+    }
 }
 
 fn detect_host_mode(dir: &Path) -> HostMode {
@@ -482,8 +463,12 @@ fn collect_system_summary() -> SystemSummary {
     let cfg_raw = std::fs::read_to_string(dir.join("pkgs/update-config.json")).ok();
     let src_raw = std::fs::read_to_string(dir.join("pkgs/sources.json")).ok();
     let upstream_raw = std::fs::read_to_string(dir.join(".ringo-upstream.json")).ok();
-    let ringo_packages_label =
-        parse_ringo_packages_summary(cfg_raw.as_deref(), src_raw.as_deref(), upstream_raw.as_deref());
+    let ringo_packages_label = format_non_thin_channel_label(
+        host_mode,
+        cfg_raw.as_deref(),
+        src_raw.as_deref(),
+        upstream_raw.as_deref(),
+    );
 
     SystemSummary {
         nixos_dir: dir,
@@ -2153,23 +2138,22 @@ impl JobContext {
         Ok(())
     }
 
-    fn step_rebuild_switch(&self, range: (f64, f64)) -> Result<(), String> {
+    fn step_build_toplevel(&self, range: (f64, f64)) -> Result<Option<String>, String> {
         let flake_ref = format!("{}{}", self.nixos_dir.display(), self.flake_target);
         let flake_attr = self.flake_target.trim_start_matches('#');
         let build_target = format!(
             "{}#nixosConfigurations.{flake_attr}.config.system.build.toplevel",
             self.nixos_dir.display()
         );
-        let mid = range.0 + (range.1 - range.0) * 0.85;
 
         self.begin_phase(
             range.0,
-            mid,
+            range.1,
             PhaseKind::NixosRebuild,
-            format!("システム構成 ({}) をビルド中…", self.flake_target),
+            format!("システム構成 ({}) を事前ビルド中…", self.flake_target),
         );
         self.emit_line(format!(
-            "\n\x1b[1;34m==> システム構成をビルド ({flake_ref})\x1b[0m"
+            "\n\x1b[1;34m==> システム構成を事前ビルド ({flake_ref})\x1b[0m"
         ));
 
         let nix = resolve_executable(NIX_BIN, "nix");
@@ -2197,10 +2181,26 @@ impl JobContext {
 
         let built_path = extract_built_store_path(&build_res.plain_output)
             .filter(|p| Path::new(p).join("bin/switch-to-configuration").is_file());
+        self.finish_phase("システム構成の事前ビルド完了");
+        Ok(built_path)
+    }
+
+    fn step_switch_built_system(
+        &self,
+        range: (f64, f64),
+        built_path: Option<String>,
+    ) -> Result<(), String> {
+        let flake_ref = format!("{}{}", self.nixos_dir.display(), self.flake_target);
         if let Some(ref store_path) = built_path {
             let current_sys = std::fs::canonicalize("/run/current-system").ok();
             let built_canon = std::fs::canonicalize(store_path).ok();
             if current_sys.is_some() && current_sys == built_canon {
+                self.begin_phase(
+                    range.0,
+                    range.1,
+                    PhaseKind::NixosRebuild,
+                    "稼働システムとの差分を確認中…",
+                );
                 self.emit_line(
                     "\x1b[32m  現在の稼働システムと完全に一致しているため、切替 (switch) をスキップしました（既に最新です）。\x1b[0m",
                 );
@@ -2210,7 +2210,7 @@ impl JobContext {
         }
 
         self.begin_phase(
-            mid,
+            range.0,
             range.1,
             PhaseKind::NixosRebuild,
             format!("nixos-rebuild switch ({}) を適用中…", self.flake_target),
@@ -2531,6 +2531,71 @@ impl JobContext {
         Ok(())
     }
 
+    fn step_dev_repo_system_update(
+        &self,
+        flake_backup: &mut Option<PathBuf>,
+    ) -> Result<(), String> {
+        self.begin_phase(
+            0.0,
+            0.04,
+            PhaseKind::NixFlakeUpdate,
+            "実行前の空き容量を診断中…",
+        );
+        self.emit_line("\n\x1b[1;34m==> 1/5  事前診断\x1b[0m");
+        self.check_disk_space_preflight()?;
+        self.finish_phase("事前診断完了");
+
+        self.emit_line("\n\x1b[1;34m==> 2/5  nixpkgs と home-manager（flake.lock）を更新\x1b[0m");
+        *flake_backup = self.step_nixpkgs((0.04, 0.20))?;
+
+        self.emit_line("\n\x1b[1;34m==> 3/5  Ringo独自パッケージ（sources.json）を検証・更新\x1b[0m");
+        self.step_ringo_source_locks((0.20, 0.30))?;
+
+        self.emit_line("\n\x1b[1;34m==> 4/5  新システム構成の事前ビルドと Flatpak 更新\x1b[0m");
+        let built_path = self.step_build_toplevel((0.30, 0.76))?;
+        self.step_flatpak((0.76, 0.83), (0.83, 0.88))?;
+
+        self.emit_line("\n\x1b[1;34m==> 5/5  システムを切替 (nixos-rebuild switch)\x1b[0m");
+        self.step_switch_built_system((0.88, 1.00), built_path)?;
+        Ok(())
+    }
+
+    fn step_legacy_system_update(
+        &self,
+        flake_backup: &mut Option<PathBuf>,
+    ) -> Result<(), String> {
+        self.begin_phase(
+            0.0,
+            0.03,
+            PhaseKind::NixFlakeUpdate,
+            "実行前の空き容量を診断中…",
+        );
+        self.emit_line("\n\x1b[1;34m==> 1/5  事前診断\x1b[0m");
+        self.check_disk_space_preflight()?;
+        self.finish_phase("事前診断完了");
+
+        self.emit_line("\n\x1b[1;34m==> 2/5  GitHub (hatake716/ringo) とチャネルを同期\x1b[0m");
+        let synced_upstream = self.step_ringo_sync((0.03, 0.16))?;
+        if synced_upstream {
+            self.emit_line(
+                "\x1b[32m上流 Ringo (hatake716/ringo) の flake.lock に追従済みのため、バイナリキャッシュ活用のため nix flake update をスキップします。\x1b[0m",
+            );
+        } else {
+            *flake_backup = self.step_nixpkgs((0.16, 0.26))?;
+        }
+
+        self.emit_line("\n\x1b[1;34m==> 3/5  Ringo独自パッケージ（sources.json）を検証・更新\x1b[0m");
+        self.step_ringo_source_locks((0.26, 0.34))?;
+
+        self.emit_line("\n\x1b[1;34m==> 4/5  新システム構成の事前ビルドと Flatpak 更新\x1b[0m");
+        let built_path = self.step_build_toplevel((0.34, 0.76))?;
+        self.step_flatpak((0.76, 0.83), (0.83, 0.88))?;
+
+        self.emit_line("\n\x1b[1;34m==> 5/5  システムを切替 (nixos-rebuild switch)\x1b[0m");
+        self.step_switch_built_system((0.88, 1.00), built_path)?;
+        Ok(())
+    }
+
     fn step_rollback(&self) -> Result<(), String> {
         self.begin_phase(
             0.0,
@@ -2559,45 +2624,13 @@ impl JobContext {
     fn execute(&self, target: UpdateTarget) {
         let mut flake_backup: Option<PathBuf> = None;
         let result: Result<(), String> = match target {
-            UpdateTarget::SystemUpdate => self.step_thin_client_system_update(),
+            UpdateTarget::SystemUpdate => match self.host_mode {
+                HostMode::ThinClient => self.step_thin_client_system_update(),
+                HostMode::DevRepo => self.step_dev_repo_system_update(&mut flake_backup),
+                HostMode::LegacyFullCopy => self.step_legacy_system_update(&mut flake_backup),
+            },
+            UpdateTarget::Flatpak => self.step_flatpak((0.0, 0.65), (0.65, 1.0)),
             UpdateTarget::Rollback => self.step_rollback(),
-            UpdateTarget::Flatpak => {
-                if self.host_mode == HostMode::ThinClient {
-                    self.step_flatpak((0.0, 0.65), (0.65, 1.0))
-                } else {
-                    self.step_flatpak((0.0, 0.30), (0.30, 0.45))
-                        .and_then(|()| self.step_rebuild_switch((0.45, 1.0)))
-                }
-            }
-            UpdateTarget::Nixpkgs => self
-                .step_nixpkgs((0.0, 0.25))
-                .and_then(|bp| {
-                    flake_backup = bp;
-                    self.step_rebuild_switch((0.25, 1.0))
-                }),
-            UpdateTarget::RingoPackages => self
-                .step_ringo_sync((0.0, 0.20))
-                .map(|_| ())
-                .and_then(|()| self.step_ringo_source_locks((0.20, 0.38)))
-                .and_then(|()| self.step_rebuild_switch((0.38, 1.0))),
-            UpdateTarget::All => self
-                .step_ringo_sync((0.0, 0.14))
-                .and_then(|synced_upstream| {
-                    if synced_upstream {
-                        self.emit_line(
-                            "\x1b[32m上流 Ringo (hatake716/ringo) の flake.lock に追従済みのため、バイナリキャッシュ活用のため nix flake update をスキップします（最新の nixpkgs 単体更新は「nixpkgs」から実行できます）。\x1b[0m",
-                        );
-                        Ok(None)
-                    } else {
-                        self.step_nixpkgs((0.14, 0.28))
-                    }
-                })
-                .and_then(|bp| {
-                    flake_backup = bp;
-                    self.step_ringo_source_locks((0.28, 0.38))
-                })
-                .and_then(|()| self.step_flatpak((0.38, 0.47), (0.47, 0.54)))
-                .and_then(|()| self.step_rebuild_switch((0.54, 1.0))),
         };
 
         match result {
@@ -2608,10 +2641,20 @@ impl JobContext {
                 if let Ok(mut tr) = self.tracker.lock() {
                     tr.complete();
                 }
-                self.emit_line(format!(
-                    "\n\x1b[1;32m✔ {} と nixos-rebuild switch が正常に完了しました。\x1b[0m",
-                    target.title()
-                ));
+                let completion_msg = match target {
+                    UpdateTarget::SystemUpdate => format!(
+                        "\n\x1b[1;32m✔ {} と nixos-rebuild switch が正常に完了しました。\x1b[0m",
+                        target.title()
+                    ),
+                    UpdateTarget::Flatpak => {
+                        "\n\x1b[1;32m✔ Flatpak の更新が正常に完了しました。\x1b[0m".to_string()
+                    }
+                    UpdateTarget::Rollback => {
+                        "\n\x1b[1;32m✔ 直前の NixOS 世代へのロールバックが正常に完了しました。\x1b[0m"
+                            .to_string()
+                    }
+                };
+                self.emit_line(completion_msg);
                 let _ = self.tx.send(WorkerEvent::Finished {
                     ok: true,
                     summary: format!("{} が完了しました", target.title()),
@@ -3109,10 +3152,21 @@ impl UpdateUiState {
         heading.set_xalign(0.0);
         outer.append(&heading);
 
-        let body = gtk::Label::new(Some(&format!(
-            "「{}」のアップデートと nixos-rebuild switch を実行するため、管理者パスワードを入力してください。",
-            target.title()
-        )));
+        let prompt_body = match target {
+            UpdateTarget::SystemUpdate => format!(
+                "「{}」と nixos-rebuild switch を実行するため、管理者パスワードを入力してください。",
+                target.title()
+            ),
+            UpdateTarget::Flatpak => {
+                "Flatpak（システム）アプリのアップデートを実行するため、管理者パスワードを入力してください。"
+                    .to_string()
+            }
+            UpdateTarget::Rollback => {
+                "直前の NixOS システム世代へロールバックするため、管理者パスワードを入力してください。"
+                    .to_string()
+            }
+        };
+        let body = gtk::Label::new(Some(&prompt_body));
         body.set_wrap(true);
         body.set_xalign(0.0);
         body.add_css_class("dimmed");
@@ -3262,13 +3316,13 @@ pub fn build_software_update_page() -> gtk::Box {
     nixpkgs_row.add_suffix(&nixpkgs_val);
     status_group.add(&nixpkgs_row);
 
-    let (ringo_title, ringo_subtitle) = if summary.host_mode == HostMode::ThinClient {
-        ("Ringo OS チャネル", "/etc/nixos/flake.lock の inputs.ringo 追従状況")
-    } else {
-        ("Ringo独自パッケージ", "pkgs/ レシピと sources.json の管理状況")
+    let ringo_subtitle = match summary.host_mode {
+        HostMode::ThinClient => "/etc/nixos/flake.lock の inputs.ringo 追従状況",
+        HostMode::DevRepo => "/etc/nixos 開発リポジトリ（pkgs/・sources.json）の管理状況",
+        HostMode::LegacyFullCopy => "pkgs/ レシピと sources.json の管理状況",
     };
     let ringo_row = adw::ActionRow::builder()
-        .title(ringo_title)
+        .title("Ringo OS チャネル")
         .subtitle(ringo_subtitle)
         .build();
     let ringo_val = helpers::dim_value_label(&summary.ringo_packages_label, true, true, Some(36));
@@ -3290,7 +3344,7 @@ pub fn build_software_update_page() -> gtk::Box {
     for &target in targets {
         let row = adw::ActionRow::builder()
             .title(target.title())
-            .subtitle(target.subtitle())
+            .subtitle(target.subtitle_for_mode(summary.host_mode))
             .build();
         let icon = gtk::Image::from_icon_name(target.icon_name());
         icon.set_pixel_size(18);
@@ -3566,11 +3620,15 @@ bar-app: 0.5.0 -> 0.6.0 (update)
     }
 
     #[test]
-    fn update_target_list_contains_all_four_items() {
+    fn update_target_list_contains_all_three_items() {
         let titles: Vec<&str> = UpdateTarget::ALL.iter().map(|t| t.title()).collect();
         assert_eq!(
             titles,
-            vec!["Flatpak", "nixpkgs", "Ringo独自パッケージ", "一括アップデート"]
+            vec![
+                "システムアップデート（推奨）",
+                "Flatpak",
+                "前の世代へ戻す（ロールバック）",
+            ]
         );
     }
 
@@ -3742,10 +3800,16 @@ bar-app: 0.5.0 -> 0.6.0 (update)
     }
 
     #[test]
-    fn host_mode_and_targets_separate_thin_client_from_dev_repo() {
+    fn host_mode_detection_and_unified_targets() {
         let unique = format!("ringo-host-mode-test-{}", std::process::id());
         let base = std::env::temp_dir().join(unique);
         let _ = std::fs::remove_dir_all(&base);
+
+        let expected = &[
+            UpdateTarget::SystemUpdate,
+            UpdateTarget::Flatpak,
+            UpdateTarget::Rollback,
+        ];
 
         // 1. ThinClient via flake.nix (`ringo.lib.mkHost`)
         let thin_dir = base.join("thin");
@@ -3756,32 +3820,42 @@ bar-app: 0.5.0 -> 0.6.0 (update)
         )
         .unwrap();
         assert_eq!(detect_host_mode(&thin_dir), HostMode::ThinClient);
-        let thin_targets = UpdateTarget::for_mode(HostMode::ThinClient);
-        assert_eq!(
-            thin_targets,
-            &[
-                UpdateTarget::SystemUpdate,
-                UpdateTarget::Flatpak,
-                UpdateTarget::Rollback,
-            ]
-        );
-        assert!(!thin_targets.contains(&UpdateTarget::Nixpkgs));
-        assert!(!thin_targets.contains(&UpdateTarget::RingoPackages));
+        assert_eq!(UpdateTarget::for_mode(HostMode::ThinClient), expected);
+        assert!(UpdateTarget::SystemUpdate
+            .subtitle_for_mode(HostMode::ThinClient)
+            .contains("stable"));
 
         // 2. DevRepo via public-sync/sync.py
         let dev_dir = base.join("dev");
         std::fs::create_dir_all(dev_dir.join("public-sync")).unwrap();
         std::fs::write(dev_dir.join("public-sync/sync.py"), "#!/usr/bin/env python3\n").unwrap();
         assert_eq!(detect_host_mode(&dev_dir), HostMode::DevRepo);
-        assert!(UpdateTarget::for_mode(HostMode::DevRepo).contains(&UpdateTarget::Nixpkgs));
-        assert!(UpdateTarget::for_mode(HostMode::DevRepo).contains(&UpdateTarget::All));
+        assert_eq!(UpdateTarget::for_mode(HostMode::DevRepo), expected);
+        assert!(UpdateTarget::SystemUpdate
+            .subtitle_for_mode(HostMode::DevRepo)
+            .contains("nixpkgs"));
+        assert!(UpdateTarget::SystemUpdate
+            .subtitle_for_mode(HostMode::DevRepo)
+            .contains("Ringo独自パッケージ"));
 
         // 3. LegacyFullCopy fallback
         let leg_dir = base.join("legacy");
         std::fs::create_dir_all(&leg_dir).unwrap();
         std::fs::write(leg_dir.join("flake.nix"), "{ inputs.nixpkgs.url = \"x\"; outputs = {}: {}; }\n").unwrap();
         assert_eq!(detect_host_mode(&leg_dir), HostMode::LegacyFullCopy);
-        assert!(!UpdateTarget::for_mode(HostMode::LegacyFullCopy).contains(&UpdateTarget::Nixpkgs));
+        assert_eq!(UpdateTarget::for_mode(HostMode::LegacyFullCopy), expected);
+        assert!(UpdateTarget::SystemUpdate
+            .subtitle_for_mode(HostMode::LegacyFullCopy)
+            .contains("hatake716/ringo"));
+
+        // 4. Channel label formatting for DevRepo vs LegacyFullCopy
+        let cfg = r#"{"packages": {"a": {}, "b": {}}}"#;
+        let src = r#"{"claude-desktop": {"version": "20.3155.1"}}"#;
+        let dev_label = format_non_thin_channel_label(HostMode::DevRepo, Some(cfg), Some(src), None);
+        assert!(dev_label.starts_with("開発元 · "), "got: {dev_label}");
+        let leg_label =
+            format_non_thin_channel_label(HostMode::LegacyFullCopy, Some(cfg), Some(src), None);
+        assert!(!leg_label.starts_with("開発元 · "), "got: {leg_label}");
 
         let _ = std::fs::remove_dir_all(&base);
     }

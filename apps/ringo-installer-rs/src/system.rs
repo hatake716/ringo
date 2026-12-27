@@ -1778,7 +1778,7 @@ pub fn execute_install(
         "--print-out-paths",
     ]);
     if offline_mode {
-        build_cmd.arg("--offline");
+        build_cmd.args(["--offline", "--option", "substituters", ""]);
     }
     build_cmd.arg(&target_attr);
     build_cmd.stdout(Stdio::piped());
@@ -1817,6 +1817,7 @@ pub fn execute_install(
         "--root",
         "/mnt",
         "--no-root-passwd",
+        "--no-channel-copy",
         "--system",
         &built_system,
     ]);

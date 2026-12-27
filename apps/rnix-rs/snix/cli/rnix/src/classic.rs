@@ -965,6 +965,68 @@ pub fn run_nix_env(args: &[String]) -> io::Result<()> {
             let target = positionals.first().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "nix-env --set requires a path")
             })?;
+            if opts.store_override.is_some()
+                && let Ok(target_sp) = StorePath::from_absolute_path(target.as_bytes())
+            {
+                let default_cfg = rnix_local_store::config::FullNixConfig::load_default();
+                let target_entry = target_sp.to_string();
+                let mut copied_from_local = false;
+
+                if default_cfg.store_dir != cfg.store_dir
+                    && default_cfg.store_dir.join(&target_entry).symlink_metadata().is_ok()
+                {
+                    rnix_local_store::copy_closure_between_stores(
+                        &default_cfg.store_dir,
+                        &default_cfg.state_dir,
+                        &cfg.store_dir,
+                        &cfg.state_dir,
+                        std::slice::from_ref(&target_sp),
+                    )?;
+                    copied_from_local = true;
+                } else {
+                    for sub in &cfg.substituters {
+                        let (cand_store, cand_state) = if sub == "auto" || sub.starts_with("auto?")
+                        {
+                            (default_cfg.store_dir.clone(), default_cfg.state_dir.clone())
+                        } else if sub.starts_with("local?")
+                            || sub.starts_with('/')
+                            || sub.starts_with("file://")
+                        {
+                            let mut src_cfg = cfg.clone();
+                            crate::runtime::apply_store_uri_to_config(sub, &mut src_cfg);
+                            (src_cfg.store_dir, src_cfg.state_dir)
+                        } else {
+                            continue;
+                        };
+                        if cand_store != cfg.store_dir
+                            && cand_store.join(&target_entry).symlink_metadata().is_ok()
+                        {
+                            rnix_local_store::copy_closure_between_stores(
+                                &cand_store,
+                                &cand_state,
+                                &cfg.store_dir,
+                                &cfg.state_dir,
+                                std::slice::from_ref(&target_sp),
+                            )?;
+                            copied_from_local = true;
+                            break;
+                        }
+                    }
+                }
+
+                if !copied_from_local
+                    && cfg.store_dir.join(&target_entry).symlink_metadata().is_err()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "store path '{}' not found in destination store '{}' or local source store",
+                            target_sp.to_absolute_path(),
+                            cfg.store_dir.display()
+                        ),
+                    ));
+                }
+            }
             let generation = profiles::create_generation(&profile_path, Path::new(target))?;
             eprintln!(
                 "created generation {} -> {}",

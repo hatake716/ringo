@@ -180,7 +180,7 @@ class RingoInstallerTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertIn("1.4.0", ver_proc.stdout)
+        self.assertIn("1.4.1", ver_proc.stdout)
 
         cpu_proc = subprocess.run(
             [str(bin_path), "--check-cpu"],
@@ -511,6 +511,15 @@ class RingoInstallerTests(unittest.TestCase):
                 override_args.extend(["--override-input", key_to_input[k], f"path:{v}"])
         self.assertEqual(found_keys, set(key_to_input.keys()))
 
+        # Build updated RNIX binary to verify nested --override-input and offline locking
+        rnix_build = subprocess.run(
+            ["nix", "build", "--no-link", "--no-update-lock-file", "--print-out-paths", f"{REPO_ROOT}#rnix"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        rnix_nix = str(Path(rnix_build.stdout.strip()) / "bin" / "nix")
+
         with tempfile.TemporaryDirectory() as td:
             thin_host = Path(td) / "thin-host"
             shutil.copytree(REPO_ROOT / "tests" / "fixtures" / "hosts" / "v1_3_dualboot_uefi", thin_host)
@@ -521,7 +530,7 @@ class RingoInstallerTests(unittest.TestCase):
             )
             lock_res = subprocess.run(
                 [
-                    "nix",
+                    rnix_nix,
                     "flake",
                     "lock",
                     "--offline",
@@ -533,9 +542,12 @@ class RingoInstallerTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(lock_res.returncode, 0, lock_res.stderr + "\n" + lock_res.stdout)
+            lock_data = json.loads((thin_host / "flake.lock").read_text(encoding="utf-8"))
+            self.assertEqual(lock_data["nodes"]["ringo"]["locked"]["type"], "path")
+            self.assertEqual(lock_data["nodes"]["nixpkgs"]["locked"]["type"], "path")
             offline_eval = subprocess.run(
                 [
-                    "nix",
+                    rnix_nix,
                     "eval",
                     "--offline",
                     "--no-update-lock-file",
@@ -547,6 +559,27 @@ class RingoInstallerTests(unittest.TestCase):
                 check=True,
             )
             self.assertEqual(offline_eval.stdout.strip(), "7.4.0-ringo2")
+
+        # Confirm installer uses RNIX, disables legacy channels, and passes --no-channel-copy
+        installer_meta = subprocess.run(
+            [
+                "nix",
+                "eval",
+                "--json",
+                "--no-update-lock-file",
+                "--apply",
+                "c: { nixPkg = c.nix.package.pname or c.nix.package.name; channelEnable = c.nix.channel.enable; }",
+                f"{REPO_ROOT}#nixosConfigurations.ringo-installer.config",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        imeta = json.loads(installer_meta.stdout)
+        self.assertEqual(imeta["nixPkg"], "rnix")
+        self.assertFalse(imeta["channelEnable"])
+        system_rs = (INSTALLER_CRATE / "src" / "system.rs").read_text(encoding="utf-8")
+        self.assertIn('"--no-channel-copy"', system_rs)
 
         # Confirm disabled enterprise RAID/SAS modules are excluded from installer initrd
         initrd_mods_proc = subprocess.run(

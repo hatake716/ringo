@@ -1503,3 +1503,246 @@ fn test_e2e_flake_check_full_schema_keep_going_cache_and_worker_recycle() {
     assert!(err_kg.contains("lacks attribute 'path'"), "stderr:\n{err_kg}");
     assert!(err_kg.contains("expected a string for 'program'"), "stderr:\n{err_kg}");
 }
+
+#[test]
+fn test_e2e_offline_local_copy_nix_env_set_and_nested_override_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let src_root = tmp.path().join("src-root");
+    let dest_root = tmp.path().join("dest-root");
+    let env_dest_root = tmp.path().join("env-dest-root");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    install_all_symlinks(&bin_dir);
+
+    let sys = host_system();
+    let src_str = src_root.to_str().unwrap();
+    let dest_str = dest_root.to_str().unwrap();
+    let env_dest_str = env_dest_root.to_str().unwrap();
+
+    // Build a two-step derivation closure in src_root
+    let drv_expr = format!(
+        r#"let
+  dep = derivation {{
+    name = "iso-dep";
+    system = "{sys}";
+    builder = "/bin/sh";
+    args = [ "-c" "mkdir -p $out/share; echo dep-data > $out/share/info.txt" ];
+  }};
+in derivation {{
+  name = "iso-system";
+  system = "{sys}";
+  builder = "/bin/sh";
+  args = [ "-c" "mkdir -p $out/bin; echo ${{dep}} > $out/dep-ref; echo '#!/bin/sh\necho ok' > $out/bin/activate; chmod +x $out/bin/activate" ];
+}}"#
+    );
+    let bld = run_cmd(
+        &bin_dir.join("nix-build"),
+        &["--store", src_str, "-E", &drv_expr, "--no-out-link"],
+        tmp.path(),
+        &[],
+    );
+    let built_sp = String::from_utf8_lossy(&bld.stdout).trim().to_string();
+    assert!(built_sp.ends_with("-iso-system"), "unexpected build output: {built_sp}");
+
+    // 1. Verify `nix copy --offline --no-check-sigs --to local?root=<dest>`
+    let copy_to = format!("local?root={dest_str}");
+    run_cmd(
+        &bin_dir.join("nix"),
+        &[
+            "--store",
+            src_str,
+            "copy",
+            "--offline",
+            "--no-check-sigs",
+            "--to",
+            &copy_to,
+            &built_sp,
+        ],
+        tmp.path(),
+        &[],
+    );
+    let qr_copy = run_cmd(
+        &bin_dir.join("nix-store"),
+        &["--store", dest_str, "-q", "--requisites", &built_sp],
+        tmp.path(),
+        &[],
+    );
+    let copy_reqs: Vec<&str> = std::str::from_utf8(&qr_copy.stdout)
+        .unwrap()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert!(copy_reqs.iter().any(|p| p.ends_with("-iso-system")));
+    assert!(copy_reqs.iter().any(|p| p.ends_with("-iso-dep")));
+    assert!(
+        dest_root
+            .join(built_sp.trim_start_matches('/'))
+            .join("bin/activate")
+            .exists()
+    );
+
+    // 2. Verify `nix-env --store <dest> --option substituters "" --extra-substituters local?root=<src> -p <dest>/nix/var/nix/profiles/system --set <store_path>`
+    let env_sub = format!("local?root={src_str}");
+    let env_profile = env_dest_root.join("nix/var/nix/profiles/system");
+    run_cmd(
+        &bin_dir.join("nix-env"),
+        &[
+            "--store",
+            env_dest_str,
+            "--option",
+            "substituters",
+            "",
+            "--extra-substituters",
+            &env_sub,
+            "-p",
+            env_profile.to_str().unwrap(),
+            "--set",
+            &built_sp,
+        ],
+        tmp.path(),
+        &[],
+    );
+    let gen1_link = env_dest_root.join("nix/var/nix/profiles/system-1-link");
+    assert!(gen1_link.symlink_metadata().is_ok());
+    assert_eq!(
+        std::fs::read_link(&gen1_link).unwrap(),
+        std::path::Path::new(&built_sp)
+    );
+    assert!(
+        env_dest_root
+            .join(built_sp.trim_start_matches('/'))
+            .join("bin/activate")
+            .exists()
+    );
+    let qr_env = run_cmd(
+        &bin_dir.join("nix-store"),
+        &["--store", env_dest_str, "-q", "--requisites", &built_sp],
+        tmp.path(),
+        &[],
+    );
+    let env_reqs = String::from_utf8_lossy(&qr_env.stdout);
+    assert!(env_reqs.contains("-iso-dep"), "missing dep in nix-env closure: {env_reqs}");
+
+    // 3. Verify `nix flake lock --offline --override-input parent path:... --override-input parent/child path:...`
+    let child_orig = tmp.path().join("child-orig");
+    let child_override = tmp.path().join("child-override");
+    let parent_dir = tmp.path().join("parent-flake");
+    let host_dir = tmp.path().join("thin-host");
+    std::fs::create_dir_all(&child_orig).unwrap();
+    std::fs::create_dir_all(&child_override).unwrap();
+    std::fs::create_dir_all(&parent_dir).unwrap();
+    std::fs::create_dir_all(&host_dir).unwrap();
+
+    std::fs::write(child_orig.join("flake.nix"), "{ outputs = { self }: { val = 1; }; }").unwrap();
+    std::fs::write(child_override.join("flake.nix"), "{ outputs = { self }: { val = 99; }; }").unwrap();
+    std::fs::write(
+        parent_dir.join("flake.nix"),
+        r#"{
+  inputs.child.url = "github:invalid/nonexistent-offline";
+  inputs.hm = {
+    url = "github:invalid/hm-offline";
+    inputs.child.follows = "child";
+  };
+  outputs = { self, child, hm }: { answer = child.val + hm.val; };
+}"#,
+    )
+    .unwrap();
+    // Pre-bake a stale lock in parent_dir pointing child to child_orig
+    std::fs::write(
+        parent_dir.join("flake.lock"),
+        format!(
+            r#"{{
+  "nodes": {{
+    "child": {{
+      "locked": {{ "lastModified": 1, "narHash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "path": "{}", "type": "path" }},
+      "original": {{ "path": "{}", "type": "path" }}
+    }},
+    "hm": {{
+      "inputs": {{ "child": [ "child" ] }},
+      "locked": {{ "lastModified": 1, "narHash": "sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=", "path": "{}", "type": "path" }},
+      "original": {{ "path": "{}", "type": "path" }}
+    }},
+    "root": {{ "inputs": {{ "child": "child", "hm": "hm" }} }}
+  }},
+  "root": "root",
+  "version": 7
+}}"#,
+            child_orig.display(),
+            child_orig.display(),
+            child_orig.display(),
+            child_orig.display(),
+        ),
+    )
+    .unwrap();
+
+    let hm_override = tmp.path().join("hm-override");
+    std::fs::create_dir_all(&hm_override).unwrap();
+    std::fs::write(
+        hm_override.join("flake.nix"),
+        r#"{
+  inputs.child.url = "github:invalid/hm-child-should-be-followed";
+  outputs = { self, child }: { val = child.val * 2; };
+}"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        host_dir.join("flake.nix"),
+        r#"{
+  inputs.parent.url = "github:invalid/parent-offline";
+  outputs = { self, parent }: { result = parent.answer; };
+}"#,
+    )
+    .unwrap();
+
+    run_cmd(
+        &bin_dir.join("nix"),
+        &[
+            "--store",
+            src_str,
+            "flake",
+            "lock",
+            "--offline",
+            "--override-input",
+            "parent",
+            &format!("path:{}", parent_dir.display()),
+            "--override-input",
+            "parent/child",
+            &format!("path:{}", child_override.display()),
+            "--override-input",
+            "parent/hm",
+            &format!("path:{}", hm_override.display()),
+        ],
+        &host_dir,
+        &[],
+    );
+
+    let lock_json: JsonValue = serde_json::from_str(
+        &std::fs::read_to_string(host_dir.join("flake.lock")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(lock_json["nodes"]["child"]["locked"]["type"], "path");
+    assert_eq!(
+        lock_json["nodes"]["child"]["locked"]["path"],
+        child_override.to_str().unwrap()
+    );
+    assert_eq!(lock_json["nodes"]["hm"]["locked"]["type"], "path");
+    assert_eq!(lock_json["nodes"]["hm"]["inputs"]["child"], serde_json::json!(["parent", "child"]));
+
+    let eval_out = run_cmd(
+        &bin_dir.join("nix"),
+        &[
+            "--store",
+            src_str,
+            "eval",
+            "--offline",
+            "--no-update-lock-file",
+            "--json",
+            &format!("path:{}#result", host_dir.display()),
+        ],
+        tmp.path(),
+        &[],
+    );
+    assert_eq!(String::from_utf8_lossy(&eval_out.stdout).trim(), "297");
+}

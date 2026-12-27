@@ -58,6 +58,7 @@ pub struct CommonOpts {
     pub no_warn_dirty: bool,
     pub no_eval_cache: bool,
     pub refresh: bool,
+    pub offline: bool,
 }
 
 impl CommonOpts {
@@ -66,6 +67,9 @@ impl CommonOpts {
         let mut cfg = FullNixConfig::load_default();
         for (k, v) in &self.options {
             cfg.set_option(k, v)?;
+        }
+        if self.offline {
+            cfg.substituters.clear();
         }
         if let Some(j) = self.max_jobs {
             cfg.max_jobs = j;
@@ -1212,9 +1216,14 @@ pub fn try_parse_common_flag(
             *idx += 1;
             Ok(true)
         }
+        "--offline" | "--no-net" => {
+            opts.offline = true;
+            *idx += 1;
+            Ok(true)
+        }
         // Silently accept common cosmetic / compatibility flags so drop-in scripts never break
-        "-v" | "--verbose" | "-Q" | "--quiet" | "--fallback" | "--offline" | "--no-net"
-        | "--accept-flake-config" | "--recreate-lock-file" => {
+        "-v" | "--verbose" | "-Q" | "--quiet" | "--fallback" | "--accept-flake-config"
+        | "--recreate-lock-file" => {
             *idx += 1;
             Ok(true)
         }

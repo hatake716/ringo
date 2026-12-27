@@ -26,7 +26,7 @@
 
 **Ringo** は、`gnome-shell`・`mutter`・`gjs`・`gnome-session`・`gnome-settings-daemon`・`nautilus`・`gnome-control-center`・`gnome-software` などの GNOME ランタイムを一切使わず、**純 systemd ユーザーセッション（`ringo-session`）＋ Smithay 0.7 ベースの純 Rust Wayland コンポジタ（`ringo-shell`）＋ GTK4 layer-shell デスクトップ UI（`ringo-shell-ui`）＋ Snix ベースの純 Rust Nix/NixOS ビルドシステム（`RNIX`）＋ Ringo 専用 Linux 7.4 カーネル v2（`linux-ringo`）＋ 純 Rust / GTK4・libadwaita 製独自アプリ群**で構成されたデスクトップ環境および NixOS ディストリビューションです。
 
-最新インストーラー（v1.4.0）によるオフライン完結インストール直後から **Chromium・Codex・Claude Code・Antigravity（各 CLI およびデスクトップアプリ）＋ 基本 Flatpak 7 種** を標準搭載しており、初回起動ツアーガイド・検証済み `stable` チャネルによる安全なソフトウェアアップデート・プロンプト駆動の **Ringo SPモード** によって、AI エージェントと対話しながらお使いの PC に合わせて環境を育てられます。
+最新インストーラー（v1.4.1）によるオフライン完結インストール直後から **Chromium・Codex・Claude Code・Antigravity（各 CLI およびデスクトップアプリ）＋ 基本 Flatpak 7 種** を標準搭載しており、初回起動ツアーガイド・検証済み `stable` チャネルによる安全なソフトウェアアップデート・プロンプト駆動の **Ringo SPモード** によって、AI エージェントと対話しながらお使いの PC に合わせて環境を育てられます。
 
 > **Note**: このリポジトリは開発用リポジトリから Ringo 環境・汎用 OS モジュール・独自アプリ群のみを自動抽出・サニタイズして一方向同期している公開リポジトリです。本ページのスクリーンショットはすべて、最新インストーラー ISO から仮想マシン（UEFI / OVMF）へクリーンインストールした実環境で撮影しています。
 
@@ -279,7 +279,7 @@ Ringo の標準デスクトップアプリ群は、すべて **純 Rust + GTK4 /
 | パッケージ名 | 特徴・役割 |
 |---|---|
 | `linux-ringo` | Ringo 専用 Linux 7.4 カーネル v2 (`7.4.0-ringo2`・Win11 x86-64-v3 限定・純 Rust BORE-RS スケジューラ・純 Rust Ringo GPU-RS [Radeon RX 7000+ / GeForce RTX 3000+ Nova Rust / Intel Arc Xe・BORE-GPU Fair スケジューラ]・`/dev/ntsync`) |
-| `ringo-installer-rs` | 対話型ターミナルインストーラー v1.4.0（外部クレート 0 の純 Rust・7 ステップ対話・デュアルブート対応・Win11 CPU 判定・薄いホスト Flake 生成） |
+| `ringo-installer-rs` | 対話型ターミナルインストーラー v1.4.1（外部クレート 0 の純 Rust・7 ステップ対話・デュアルブート対応・Win11 CPU 判定・薄いホスト Flake 生成） |
 | `x-viewer-rs` | GTK4 + WebKitGTK 6.0 製マルチカラム X ビューアー（Ringo Liquid Glass UI 統合・投稿コンポーザー・ライト/ダーク両対応・`Super + Shift + X`） |
 | `cleanup-temp-rs` | 一時ファイル・キャッシュを並列集計し安全に整理する高速 CLI（`cleanup-temp`） |
 | `package-update-rs` | 独自パッケージの台帳検証・並列更新チェック・ハッシュ更新・GitHub 同期エンジン（`package-update`） |
@@ -386,7 +386,7 @@ Ringo OS は NixOS ベースの **宣言的システム** です。導入した�
 | **Flatpak** | OS 再構築を行わず、user / system 両スコープの Flatpak アプリのみを最新へ更新します。 |
 | **前の世代へ戻す（ロールバック）** | 万一アップデート後に不具合が発生した場合、ワンクリックで直前の正常な NixOS システム世代へ即座に復元します（PC 起動時のブートメニューからも過去の正常世代を選んで起動可能です）。 |
 
-> **Note**: リポジトリ全体を複製した開発環境（`DevRepo` モード）では、自動的に `Flatpak` / `nixpkgs` / `Ringo独自パッケージ` / `一括アップデート` / `ロールバック` の開発者向けメニューへ切り替わります。
+> **Note**: リポジトリ全体を複製した開発環境（`DevRepo` モード）でも画面上の操作項目は統一されており、「システムアップデート（推奨）」から `nixpkgs`・`home-manager`・`Ringo独自パッケージ`・`Flatpak`・`nixos-rebuild switch` を一括実行します。
 
 ### 3. 日常の定期保守（AI エージェント依頼 & CLI リファレンス）
 
@@ -446,7 +446,7 @@ sudo nixos-rebuild switch --rollback
   <sub>Ringo OS 対話型ターミナルインストーラー v1.4.0（確認画面）— <code>linux-ringo 7.4</code> カーネル・Win11 x86-64-v3 CPU 自動判定・標準搭載 AI エージェント＋基本 Flatpak 7 種・UEFI / Legacy BIOS 対応</sub>
 </p>
 
-- **オフライン完結のハイブリッド ISO (`#installer-iso`、約 5.5 GiB / 16 GB USB 対応)**: USB メモリから起動すると専用ピクセルアート GRUB メニューを経て、`cage + foot`（DRM 非対応環境は Linux VT へ自動フォールバック）上で外部クレート 0 の純 Rust 対話型インストーラー（`ringo-installer` v1.4.0）が立ち上がります。ライブ環境自体が `linux-ringo 7.4` で動作し、確認画面では Win11 x86-64-v3 CPU 互換性と導入内容を明示します。
+- **オフライン完結のハイブリッド ISO (`#installer-iso`、約 5.5 GiB / 16 GB USB 対応)**: USB メモリから起動すると専用ピクセルアート GRUB メニューを経て、`cage + foot`（DRM 非対応環境は Linux VT へ自動フォールバック）上で外部クレート 0 の純 Rust 対話型インストーラー（`ringo-installer` v1.4.1）が立ち上がります。ライブ環境自体が `linux-ringo 7.4` で動作し、確認画面では Win11 x86-64-v3 CPU 互換性と導入内容を明示します。
 - **7 ステップ対話 & デュアルブート対応**: 言語・キーボード配列・タイムゾーン・地域・ユーザー名・管理者設定・パスワード・インストール先ディスクの 7 ステップに答えるだけで、**100% オフライン**で導入が完了します。既存データがあるディスクでは **ディスク全消去（単独インストール）** または **空きパーティション／未割り当て領域を選んでのデュアルブート導入（GRUB2 + `os-prober`・既存 ESP `/boot/efi` 共有）** を選択できます。
 
 ---
