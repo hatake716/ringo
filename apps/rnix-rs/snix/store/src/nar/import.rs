@@ -90,8 +90,13 @@ where
             let mut r = tokio::io::BufReader::new(&mut r);
             let root_node = ingest_nar(blob_engine.clone(), directory_service, &mut r).await?;
 
-            // The resulting root node must be Node::File, else CAHash::Flat is not applicable
-            if let Node::File { digest, size, .. } = &root_node {
+            // The resulting root node must be a non-executable Node::File, else CAHash::Flat is not applicable
+            if let Node::File {
+                digest,
+                size,
+                executable: false,
+            } = &root_node
+            {
                 if let Some(mut blob_reader) = blob_engine.open_read(digest, Some(*size)).await? {
                     let (_, actual_hash) = copy_hashed(
                         &mut blob_reader,

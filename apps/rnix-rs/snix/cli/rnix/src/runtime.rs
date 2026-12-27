@@ -109,34 +109,57 @@ pub fn apply_store_uri_to_config(uri: &str, cfg: &mut FullNixConfig) {
         return;
     }
     if let Some(rest) = uri.strip_prefix("local?") {
+        let mut root_opt: Option<&str> = None;
+        let mut store_opt: Option<&str> = None;
+        let mut state_opt: Option<&str> = None;
+        let mut log_opt: Option<&str> = None;
         for pair in rest.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
                 match k {
-                    "root" => {
-                        let r = PathBuf::from(v);
-                        cfg.store_dir = r.join("nix/store");
-                        cfg.state_dir = r.join("nix/var/nix");
-                        cfg.log_dir = r.join("nix/var/log/nix");
-                    }
-                    "store" => cfg.store_dir = PathBuf::from(v),
-                    "state" => cfg.state_dir = PathBuf::from(v),
-                    "log" => cfg.log_dir = PathBuf::from(v),
+                    "root" => root_opt = Some(v),
+                    "store" => store_opt = Some(v),
+                    "state" => state_opt = Some(v),
+                    "log" => log_opt = Some(v),
                     _ => {}
                 }
+            }
+        }
+        if let Some(s) = store_opt {
+            cfg.logical_store_dir = nix_compat::store_path::normalize_store_dir(s);
+        }
+        if let Some(r_str) = root_opt {
+            let r = PathBuf::from(r_str);
+            // C++ Nix `local?root=<R>&store=<S>` keeps physical files under `<R>/nix/store`.
+            cfg.store_dir = r.join("nix/store");
+            cfg.state_dir = state_opt
+                .map(PathBuf::from)
+                .unwrap_or_else(|| r.join("nix/var/nix"));
+            cfg.log_dir = log_opt
+                .map(PathBuf::from)
+                .unwrap_or_else(|| r.join("nix/var/log/nix"));
+        } else {
+            if store_opt.is_some() {
+                cfg.store_dir = PathBuf::from(&cfg.logical_store_dir);
+            }
+            if let Some(st) = state_opt {
+                cfg.state_dir = PathBuf::from(st);
+            }
+            if let Some(lg) = log_opt {
+                cfg.log_dir = PathBuf::from(lg);
             }
         }
         return;
     }
     if let Some(path) = uri.strip_prefix("file://") {
         let r = PathBuf::from(path);
-        cfg.store_dir = r.join("nix/store");
+        cfg.store_dir = r.join(cfg.logical_store_dir.trim_start_matches('/'));
         cfg.state_dir = r.join("nix/var/nix");
         cfg.log_dir = r.join("nix/var/log/nix");
         return;
     }
     if uri.starts_with('/') || uri.starts_with('.') {
         let r = PathBuf::from(uri);
-        cfg.store_dir = r.join("nix/store");
+        cfg.store_dir = r.join(cfg.logical_store_dir.trim_start_matches('/'));
         cfg.state_dir = r.join("nix/var/nix");
         cfg.log_dir = r.join("nix/var/log/nix");
     }
@@ -167,6 +190,7 @@ impl RnixRuntime {
 
     fn new_with_mode(opts: &CommonOpts, allow_daemon: bool) -> io::Result<Self> {
         let config = opts.build_config()?;
+        nix_compat::store_path::set_global_store_dir(&config.logical_store_dir);
 
         let custom_unix_sock = config
             .store_uri
@@ -299,6 +323,7 @@ impl RnixRuntime {
             max_jobs,
             max_jobs.max(8),
         )
+        .with_logical_store_dir(config.logical_store_dir.clone())
         .with_direct_store_dir(config.store_dir.clone());
 
         if let Some(ref daemon) = daemon_client {
@@ -547,7 +572,6 @@ impl RnixRuntime {
         requested_outputs: Option<&[OutputName]>,
         check_mode: bool,
     ) -> io::Result<Vec<(OutputName, StorePath)>> {
-        let local_store_exists = self.local_store.store_dir().exists();
         if let Some(ref daemon) = self.daemon_client {
             return self.tokio_rt.block_on(async {
                 let out_spec = match requested_outputs {
@@ -617,23 +641,12 @@ impl RnixRuntime {
                             ),
                         ));
                     }
-                    if local_store_exists
-                        && self.local_store.real_path(sp).symlink_metadata().is_err()
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!(
-                                "realized output '{}' is missing on disk at '{}'",
-                                sp.to_absolute_path(),
-                                self.local_store.real_path(sp).display()
-                            ),
-                        ));
-                    }
                 }
                 Ok(result)
             });
         }
 
+        let local_store_exists = self.local_store.store_dir().exists();
         self.tokio_rt.block_on(async {
             let drv = self.store_io.scheduler.load_derivation(drv_path).await?;
             let req_set: Option<BTreeSet<OutputName>> = requested_outputs

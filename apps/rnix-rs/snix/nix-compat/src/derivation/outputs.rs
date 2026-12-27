@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::{
-    derivation::{OutputHash, OutputName},
+    derivation::{OutputHash, OutputHashMode, OutputName},
+    nixhash::HashAlgo,
     store_path::{self, StorePath},
 };
 
@@ -91,6 +92,48 @@ impl Outputs {
         }
     }
 
+    /// Create `Outputs` with floating content-addressed outputs.
+    pub fn floating_ca(mode: OutputHashMode, algo: HashAlgo, names: BTreeSet<OutputName>) -> Self {
+        Outputs(OutputsInner::FloatingCa { mode, algo, names })
+    }
+
+    /// Create `Outputs` with impure outputs.
+    pub fn impure(mode: OutputHashMode, algo: HashAlgo, names: BTreeSet<OutputName>) -> Self {
+        Outputs(OutputsInner::Impure { mode, algo, names })
+    }
+
+    /// Create `Outputs` with deferred input-addressed outputs (depending on CA/impure derivations).
+    pub fn deferred(names: BTreeSet<OutputName>) -> Self {
+        Outputs(OutputsInner::Deferred(names))
+    }
+
+    /// Return `(mode, algo, is_impure)` if this `Outputs` is floating CA or impure.
+    pub fn ca_spec(&self) -> Option<(OutputHashMode, HashAlgo, bool)> {
+        match &self.0 {
+            OutputsInner::FloatingCa { mode, algo, .. } => Some((*mode, *algo, false)),
+            OutputsInner::Impure { mode, algo, .. } => Some((*mode, *algo, true)),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this is a floating content-addressed derivation outputs set.
+    #[must_use]
+    pub fn is_floating_ca(&self) -> bool {
+        self.0.is_floating_ca()
+    }
+
+    /// Returns `true` if this is an impure derivation outputs set.
+    #[must_use]
+    pub fn is_impure(&self) -> bool {
+        self.0.is_impure()
+    }
+
+    /// Returns `true` if this is a deferred input-addressed derivation outputs set.
+    #[must_use]
+    pub fn is_deferred(&self) -> bool {
+        self.0.is_deferred()
+    }
+
     /// Convert this `Outputs` into an `OutputsBuilder` with the same type and output names.
     pub fn into_builder(self) -> OutputsBuilder {
         match self.0 {
@@ -99,6 +142,13 @@ impl Outputs {
                 let output_names = outputs.into_keys().collect();
                 OutputsBuilder::InputAddressed(output_names)
             }
+            OutputsInner::FloatingCa { mode, algo, names } => {
+                OutputsBuilder::FloatingCa { mode, algo, names }
+            }
+            OutputsInner::Impure { mode, algo, names } => {
+                OutputsBuilder::Impure { mode, algo, names }
+            }
+            OutputsInner::Deferred(names) => OutputsBuilder::Deferred(names),
         }
     }
 
@@ -314,41 +364,106 @@ impl<'de> serde::Deserialize<'de> for Outputs {
                 use serde::de::Error;
                 #[derive(serde::Deserialize)]
                 struct Output<'o> {
-                    path: StorePath,
+                    #[serde(default)]
+                    path: Option<&'o str>,
                     #[serde(rename = "hashAlgo")]
                     #[serde(default)]
                     hash_algo: &'o str,
                     #[serde(default)]
                     hash: &'o str,
+                    #[serde(default)]
+                    method: &'o str,
+                    #[serde(default)]
+                    impure: bool,
                 }
-                fn extract<'o, E: serde::de::Error>(
-                    output: Output<'o>,
-                ) -> Result<(StorePath, Option<OutputHash>), E> {
-                    if output.hash.is_empty() && output.hash_algo.is_empty() {
-                        Ok((output.path, None))
+                #[derive(Clone)]
+                enum ParsedOut {
+                    Fixed(StorePath, OutputHash),
+                    InputAddressed(StorePath),
+                    FloatingCa(OutputHashMode, HashAlgo),
+                    Impure(OutputHashMode, HashAlgo),
+                    Deferred,
+                }
+                fn extract<'o, E: serde::de::Error>(output: Output<'o>) -> Result<ParsedOut, E> {
+                    let path_str = output.path.unwrap_or("");
+                    let mode_and_algo_storage;
+                    let mode_and_algo = if !output.method.is_empty() && !output.hash_algo.is_empty()
+                    {
+                        if output.hash_algo.contains(':') {
+                            output.hash_algo
+                        } else {
+                            let mode: OutputHashMode =
+                                output.method.parse().map_err(E::custom)?;
+                            mode_and_algo_storage = format!(
+                                "{}{}",
+                                mode.as_mode_prefix(),
+                                output.hash_algo
+                            );
+                            &mode_and_algo_storage
+                        }
+                    } else {
+                        output.hash_algo
+                    };
+
+                    if path_str.is_empty() {
+                        if mode_and_algo.is_empty() && output.hash.is_empty() && !output.impure {
+                            return Ok(ParsedOut::Deferred);
+                        }
+                        if output.impure || output.hash == "impure" {
+                            let (mode, algo) = OutputHash::parse_mode_and_algo(mode_and_algo)
+                                .map_err(E::custom)?;
+                            return Ok(ParsedOut::Impure(mode, algo));
+                        }
+                        if output.hash.is_empty() {
+                            let (mode, algo) = OutputHash::parse_mode_and_algo(mode_and_algo)
+                                .map_err(E::custom)?;
+                            return Ok(ParsedOut::FloatingCa(mode, algo));
+                        }
+                        return Err(E::custom("missing output path for fixed output"));
+                    }
+
+                    let store_path =
+                        StorePath::from_absolute_path(path_str.as_bytes()).map_err(E::custom)?;
+                    if output.hash.is_empty() && mode_and_algo.is_empty() {
+                        Ok(ParsedOut::InputAddressed(store_path))
                     } else {
                         let digest = HEXLOWER.decode(output.hash.as_bytes()).map_err(E::custom)?;
                         let output_hash =
-                            OutputHash::from_mode_algo_and_digest(output.hash_algo, digest)
+                            OutputHash::from_mode_algo_and_digest(mode_and_algo, digest)
                                 .map_err(E::custom)?;
-                        Ok((output.path, Some(output_hash)))
+                        Ok(ParsedOut::Fixed(store_path, output_hash))
                     }
                 }
 
-                let Some((output_name, output)) = map.next_entry::<OutputName, Output>()? else {
-                    return Err(A::Error::invalid_length(0, &"non-empty derivation outputs"));
-                };
-                let (store_path, output_hash) = extract(output)?;
                 let mut builder = UnverifiedOutputsBuilder::new();
-                builder
-                    .try_insert(output_name, store_path, output_hash)
-                    .map_err(A::Error::custom)?;
-
                 while let Some((output_name, output)) = map.next_entry::<OutputName, Output>()? {
-                    let (store_path, output_hash) = extract(output)?;
-                    builder
-                        .try_insert(output_name, store_path, output_hash)
-                        .map_err(A::Error::custom)?;
+                    match extract(output)? {
+                        ParsedOut::Fixed(sp, oh) => {
+                            builder
+                                .try_insert(output_name, sp, Some(oh))
+                                .map_err(A::Error::custom)?;
+                        }
+                        ParsedOut::InputAddressed(sp) => {
+                            builder
+                                .try_insert(output_name, sp, None)
+                                .map_err(A::Error::custom)?;
+                        }
+                        ParsedOut::FloatingCa(mode, algo) => {
+                            builder
+                                .try_insert_floating_ca(output_name, mode, algo)
+                                .map_err(A::Error::custom)?;
+                        }
+                        ParsedOut::Impure(mode, algo) => {
+                            builder
+                                .try_insert_impure(output_name, mode, algo)
+                                .map_err(A::Error::custom)?;
+                        }
+                        ParsedOut::Deferred => {
+                            builder
+                                .try_insert_deferred(output_name)
+                                .map_err(A::Error::custom)?;
+                        }
+                    }
                 }
 
                 builder.try_build().map_err(A::Error::custom)
@@ -368,37 +483,87 @@ impl serde::Serialize for Outputs {
         use serde::ser::SerializeMap as _;
         #[derive(serde::Serialize)]
         struct OutputRef<'b> {
-            path: &'b StorePath,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            path: Option<&'b StorePath>,
             #[serde(rename = "hashAlgo")]
             #[serde(skip_serializing_if = "str::is_empty")]
             hash_algo: &'b str,
             #[serde(skip_serializing_if = "String::is_empty")]
             hash: String,
+            #[serde(skip_serializing_if = "core::ops::Not::not")]
+            impure: bool,
         }
         let mut map = serializer.serialize_map(Some(self.len()))?;
-        if let Some(output_hash) = self.as_fixed_output_hash() {
-            use data_encoding::HEXLOWER;
-            let digest = HEXLOWER.encode(output_hash.hash.digest_as_bytes());
-            for (output_name, path) in self {
+        match &self.0 {
+            OutputsInner::Fixed {
+                output_hash,
+                store_path,
+            } => {
+                use data_encoding::HEXLOWER;
+                let digest = HEXLOWER.encode(output_hash.hash.digest_as_bytes());
                 map.serialize_entry(
-                    output_name,
+                    &OutputName::out(),
                     &OutputRef {
-                        path,
+                        path: Some(store_path),
                         hash_algo: output_hash.as_mode_and_algo_str(),
-                        hash: digest.clone(),
+                        hash: digest,
+                        impure: false,
                     },
                 )?;
             }
-        } else {
-            for (output_name, path) in self {
-                map.serialize_entry(
-                    output_name,
-                    &OutputRef {
-                        path,
-                        hash_algo: "",
-                        hash: String::new(),
-                    },
-                )?;
+            OutputsInner::InputAddressed(outputs) => {
+                for (output_name, path) in outputs {
+                    map.serialize_entry(
+                        output_name,
+                        &OutputRef {
+                            path: Some(path),
+                            hash_algo: "",
+                            hash: String::new(),
+                            impure: false,
+                        },
+                    )?;
+                }
+            }
+            OutputsInner::FloatingCa { mode, algo, names } => {
+                let hash_algo = mode.mode_and_algo_str(*algo);
+                for output_name in names {
+                    map.serialize_entry(
+                        output_name,
+                        &OutputRef {
+                            path: None,
+                            hash_algo,
+                            hash: String::new(),
+                            impure: false,
+                        },
+                    )?;
+                }
+            }
+            OutputsInner::Impure { mode, algo, names } => {
+                let hash_algo = mode.mode_and_algo_str(*algo);
+                for output_name in names {
+                    map.serialize_entry(
+                        output_name,
+                        &OutputRef {
+                            path: None,
+                            hash_algo,
+                            hash: String::new(),
+                            impure: true,
+                        },
+                    )?;
+                }
+            }
+            OutputsInner::Deferred(names) => {
+                for output_name in names {
+                    map.serialize_entry(
+                        output_name,
+                        &OutputRef {
+                            path: None,
+                            hash_algo: "",
+                            hash: String::new(),
+                            impure: false,
+                        },
+                    )?;
+                }
             }
         }
         map.end()
@@ -630,7 +795,10 @@ impl UnverifiedOutputsBuilder {
         }
 
         match std::mem::take(&mut self.0) {
-            OutputsInner::Fixed { .. } => {
+            OutputsInner::Fixed { .. }
+            | OutputsInner::FloatingCa { .. }
+            | OutputsInner::Impure { .. }
+            | OutputsInner::Deferred(_) => {
                 return Err(OutputsError::MoreThanOneOutputButFixed());
             }
             OutputsInner::InputAddressed(mut outputs) => {
@@ -643,13 +811,90 @@ impl UnverifiedOutputsBuilder {
         Ok(())
     }
 
+    /// Try to insert a floating CA output.
+    pub fn try_insert_floating_ca(
+        &mut self,
+        output_name: OutputName,
+        mode: OutputHashMode,
+        algo: HashAlgo,
+    ) -> Result<(), OutputsError> {
+        if self.is_empty() {
+            self.0 = OutputsInner::FloatingCa {
+                mode,
+                algo,
+                names: BTreeSet::from([output_name]),
+            };
+            return Ok(());
+        }
+        match &mut self.0 {
+            OutputsInner::FloatingCa {
+                mode: m,
+                algo: a,
+                names,
+            } if *m == mode && *a == algo => {
+                if !names.insert(output_name.clone()) {
+                    return Err(OutputsError::DuplicateOutputName(output_name));
+                }
+                Ok(())
+            }
+            _ => Err(OutputsError::VerificationError()),
+        }
+    }
+
+    /// Try to insert an impure output.
+    pub fn try_insert_impure(
+        &mut self,
+        output_name: OutputName,
+        mode: OutputHashMode,
+        algo: HashAlgo,
+    ) -> Result<(), OutputsError> {
+        if self.is_empty() {
+            self.0 = OutputsInner::Impure {
+                mode,
+                algo,
+                names: BTreeSet::from([output_name]),
+            };
+            return Ok(());
+        }
+        match &mut self.0 {
+            OutputsInner::Impure {
+                mode: m,
+                algo: a,
+                names,
+            } if *m == mode && *a == algo => {
+                if !names.insert(output_name.clone()) {
+                    return Err(OutputsError::DuplicateOutputName(output_name));
+                }
+                Ok(())
+            }
+            _ => Err(OutputsError::VerificationError()),
+        }
+    }
+
+    /// Try to insert a deferred input-addressed output.
+    pub fn try_insert_deferred(&mut self, output_name: OutputName) -> Result<(), OutputsError> {
+        if self.is_empty() {
+            self.0 = OutputsInner::Deferred(BTreeSet::from([output_name]));
+            return Ok(());
+        }
+        match &mut self.0 {
+            OutputsInner::Deferred(names) => {
+                if !names.insert(output_name.clone()) {
+                    return Err(OutputsError::DuplicateOutputName(output_name));
+                }
+                Ok(())
+            }
+            _ => Err(OutputsError::VerificationError()),
+        }
+    }
+
     /// Consume this builder and return the built [`Outputs`] or an error if not possible.
     pub fn try_build(self) -> Result<Outputs, OutputsError> {
         if self.is_empty() {
             return Err(OutputsError::NoOutputs());
         }
 
-        if self.len() == 1 && !self.is_single() {
+        if self.is_fixed() && !self.contains_key(&OutputName::out()) {
             return Err(OutputsError::InvalidOutputName(
                 self.names().next().unwrap().to_string(),
             ));
@@ -692,6 +937,17 @@ enum OutputsInner {
         store_path: StorePath,
     },
     InputAddressed(BTreeMap<OutputName, StorePath>),
+    FloatingCa {
+        mode: OutputHashMode,
+        algo: HashAlgo,
+        names: BTreeSet<OutputName>,
+    },
+    Impure {
+        mode: OutputHashMode,
+        algo: HashAlgo,
+        names: BTreeSet<OutputName>,
+    },
+    Deferred(BTreeSet<OutputName>),
 }
 
 impl OutputsInner {
@@ -703,6 +959,9 @@ impl OutputsInner {
         match self {
             OutputsInner::Fixed { .. } => 1,
             OutputsInner::InputAddressed(outputs) => outputs.len(),
+            OutputsInner::FloatingCa { names, .. }
+            | OutputsInner::Impure { names, .. }
+            | OutputsInner::Deferred(names) => names.len(),
         }
     }
 
@@ -714,6 +973,18 @@ impl OutputsInner {
         matches!(self, OutputsInner::InputAddressed(outputs) if !outputs.is_empty())
     }
 
+    pub fn is_floating_ca(&self) -> bool {
+        matches!(self, OutputsInner::FloatingCa { .. })
+    }
+
+    pub fn is_impure(&self) -> bool {
+        matches!(self, OutputsInner::Impure { .. })
+    }
+
+    pub fn is_deferred(&self) -> bool {
+        matches!(self, OutputsInner::Deferred(_))
+    }
+
     pub fn is_single(&self) -> bool {
         self.len() == 1
     }
@@ -722,6 +993,9 @@ impl OutputsInner {
         match self {
             OutputsInner::Fixed { .. } => *name == OutputName::out(),
             OutputsInner::InputAddressed(outputs) => outputs.contains_key(name),
+            OutputsInner::FloatingCa { names, .. }
+            | OutputsInner::Impure { names, .. }
+            | OutputsInner::Deferred(names) => names.contains(name),
         }
     }
 
@@ -731,7 +1005,10 @@ impl OutputsInner {
                 Some(store_path)
             }
             OutputsInner::InputAddressed(outputs) => outputs.get(name),
-            _ => None,
+            OutputsInner::Fixed { .. }
+            | OutputsInner::FloatingCa { .. }
+            | OutputsInner::Impure { .. }
+            | OutputsInner::Deferred(_) => None,
         }
     }
 
@@ -744,6 +1021,9 @@ impl OutputsInner {
             OutputsInner::InputAddressed(outputs) => {
                 OutputNames(OutputNameInner::BTreeMap(outputs.keys()))
             }
+            OutputsInner::FloatingCa { names, .. }
+            | OutputsInner::Impure { names, .. }
+            | OutputsInner::Deferred(names) => OutputNames(OutputNameInner::BTreeSet(names.iter())),
         }
     }
 
@@ -754,6 +1034,11 @@ impl OutputsInner {
             )),
             OutputsInner::InputAddressed(outputs) => {
                 IntoOutputNames(IntoOutputNameInner::BTreeMap(outputs.into_keys()))
+            }
+            OutputsInner::FloatingCa { names, .. }
+            | OutputsInner::Impure { names, .. }
+            | OutputsInner::Deferred(names) => {
+                IntoOutputNames(IntoOutputNameInner::BTreeSet(names.into_iter()))
             }
         }
     }
@@ -766,6 +1051,9 @@ impl OutputsInner {
                 Iter(IterI::Fixed(std::iter::once((OUT, store_path))))
             }
             OutputsInner::InputAddressed(outputs) => Iter(IterI::InputAddressed(outputs.iter())),
+            OutputsInner::FloatingCa { .. }
+            | OutputsInner::Impure { .. }
+            | OutputsInner::Deferred(_) => Iter(IterI::Empty),
         }
     }
 
@@ -777,6 +1065,9 @@ impl OutputsInner {
             OutputsInner::InputAddressed(outputs) => {
                 IntoIter(IntoIterI::InputAddressed(outputs.into_iter()))
             }
+            OutputsInner::FloatingCa { .. }
+            | OutputsInner::Impure { .. }
+            | OutputsInner::Deferred(_) => IntoIter(IntoIterI::Empty),
         }
     }
 }
@@ -791,10 +1082,30 @@ impl Default for OutputsInner {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(from = "Outputs"))]
 pub enum OutputsBuilder {
-    /// A fixed ouput
+    /// A fixed output
     Fixed(OutputHash),
     /// Input addressed outputs
     InputAddressed(BTreeSet<OutputName>),
+    /// Floating content-addressed outputs
+    FloatingCa {
+        /// Hash mode
+        mode: OutputHashMode,
+        /// Hash algorithm
+        algo: HashAlgo,
+        /// Output names
+        names: BTreeSet<OutputName>,
+    },
+    /// Impure outputs
+    Impure {
+        /// Hash mode
+        mode: OutputHashMode,
+        /// Hash algorithm
+        algo: HashAlgo,
+        /// Output names
+        names: BTreeSet<OutputName>,
+    },
+    /// Deferred input-addressed outputs
+    Deferred(BTreeSet<OutputName>),
 }
 
 impl OutputsBuilder {
@@ -803,7 +1114,10 @@ impl OutputsBuilder {
         const OUT: &OutputName = &OutputName::out();
         match self {
             OutputsBuilder::Fixed(_) => OutputNames(OutputNameInner::Single(std::iter::once(OUT))),
-            OutputsBuilder::InputAddressed(outputs) => {
+            OutputsBuilder::InputAddressed(outputs)
+            | OutputsBuilder::FloatingCa { names: outputs, .. }
+            | OutputsBuilder::Impure { names: outputs, .. }
+            | OutputsBuilder::Deferred(outputs) => {
                 OutputNames(OutputNameInner::BTreeSet(outputs.iter()))
             }
         }
@@ -815,7 +1129,10 @@ impl OutputsBuilder {
             OutputsBuilder::Fixed(_) => IntoOutputNames(IntoOutputNameInner::Single(
                 std::iter::once(OutputName::out()),
             )),
-            OutputsBuilder::InputAddressed(outputs) => {
+            OutputsBuilder::InputAddressed(outputs)
+            | OutputsBuilder::FloatingCa { names: outputs, .. }
+            | OutputsBuilder::Impure { names: outputs, .. }
+            | OutputsBuilder::Deferred(outputs) => {
                 IntoOutputNames(IntoOutputNameInner::BTreeSet(outputs.into_iter()))
             }
         }
@@ -825,7 +1142,10 @@ impl OutputsBuilder {
     pub fn len(&self) -> usize {
         match self {
             OutputsBuilder::Fixed(_) => 1,
-            OutputsBuilder::InputAddressed(outputs) => outputs.len(),
+            OutputsBuilder::InputAddressed(outputs)
+            | OutputsBuilder::FloatingCa { names: outputs, .. }
+            | OutputsBuilder::Impure { names: outputs, .. }
+            | OutputsBuilder::Deferred(outputs) => outputs.len(),
         }
     }
 
@@ -848,7 +1168,16 @@ impl OutputsBuilder {
     pub fn contains(&self, name: &OutputName) -> bool {
         match self {
             OutputsBuilder::Fixed(_) => *name == OutputName::out(),
-            OutputsBuilder::InputAddressed(output_names) => output_names.contains(name),
+            OutputsBuilder::InputAddressed(output_names)
+            | OutputsBuilder::FloatingCa {
+                names: output_names,
+                ..
+            }
+            | OutputsBuilder::Impure {
+                names: output_names,
+                ..
+            }
+            | OutputsBuilder::Deferred(output_names) => output_names.contains(name),
         }
     }
 }
@@ -861,13 +1190,35 @@ impl Default for OutputsBuilder {
 
 impl PartialEq<Outputs> for OutputsBuilder {
     fn eq(&self, other: &Outputs) -> bool {
-        self.is_fixed() == other.is_fixed() && self.names().eq(other.names())
+        let same_kind = match (self, &other.0) {
+            (OutputsBuilder::Fixed(a), OutputsInner::Fixed { output_hash: b, .. }) => a == b,
+            (OutputsBuilder::InputAddressed(_), OutputsInner::InputAddressed(_)) => true,
+            (
+                OutputsBuilder::FloatingCa {
+                    mode: m1, algo: a1, ..
+                },
+                OutputsInner::FloatingCa {
+                    mode: m2, algo: a2, ..
+                },
+            ) => m1 == m2 && a1 == a2,
+            (
+                OutputsBuilder::Impure {
+                    mode: m1, algo: a1, ..
+                },
+                OutputsInner::Impure {
+                    mode: m2, algo: a2, ..
+                },
+            ) => m1 == m2 && a1 == a2,
+            (OutputsBuilder::Deferred(_), OutputsInner::Deferred(_)) => true,
+            _ => false,
+        };
+        same_kind && self.names().eq(other.names())
     }
 }
 
 impl PartialEq<OutputsBuilder> for Outputs {
     fn eq(&self, other: &OutputsBuilder) -> bool {
-        self.is_fixed() == other.is_fixed() && self.names().eq(other.names())
+        other.eq(self)
     }
 }
 
@@ -933,6 +1284,7 @@ impl fmt::Debug for Iter<'_> {
 enum IterI<'a> {
     Fixed(std::iter::Once<(&'a OutputName, &'a StorePath)>),
     InputAddressed(std::collections::btree_map::Iter<'a, OutputName, StorePath>),
+    Empty,
 }
 
 impl<'a> Iterator for Iter<'a> {
@@ -942,12 +1294,14 @@ impl<'a> Iterator for Iter<'a> {
         match &mut self.0 {
             IterI::Fixed(it) => it.next(),
             IterI::InputAddressed(it) => it.next(),
+            IterI::Empty => None,
         }
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         match &self.0 {
             IterI::Fixed(it) => it.size_hint(),
             IterI::InputAddressed(it) => it.size_hint(),
+            IterI::Empty => (0, Some(0)),
         }
     }
 }
@@ -971,6 +1325,7 @@ impl fmt::Debug for IntoIter {
 enum IntoIterI {
     Fixed(std::iter::Once<(OutputName, StorePath)>),
     InputAddressed(std::collections::btree_map::IntoIter<OutputName, StorePath>),
+    Empty,
 }
 
 impl Iterator for IntoIter {
@@ -980,12 +1335,14 @@ impl Iterator for IntoIter {
         match &mut self.0 {
             IntoIterI::Fixed(it) => it.next(),
             IntoIterI::InputAddressed(it) => it.next(),
+            IntoIterI::Empty => None,
         }
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         match &self.0 {
             IntoIterI::Fixed(it) => it.size_hint(),
             IntoIterI::InputAddressed(it) => it.size_hint(),
+            IntoIterI::Empty => (0, Some(0)),
         }
     }
 }

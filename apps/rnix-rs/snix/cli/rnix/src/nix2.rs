@@ -18,7 +18,6 @@ use nix_compat::store_path::{StorePath, StorePathNameBuf};
 use rnix_local_store::gc::GcAction;
 use rnix_local_store::profiles;
 use serde_json::{Value as JsonValue, json};
-use snix_build_glue::fetchers::Fetch;
 use snix_build_glue::scheduler::SchedulerConfig;
 use snix_glue::builtins::FlakeCheckHooks;
 use snix_glue::flakes::installable::{FlakeInstallable, InstallableKind};
@@ -26,12 +25,13 @@ use snix_glue::flakes::{
     FlakeEvalOptions, ResolvedFlake, flake_ref_attrs_to_string as flake_ref_to_string,
     resolve_flake_graph,
 };
+use snix_store::nar::FsHashMode;
 use tokio::io::{AsyncRead, AsyncWrite};
 use url::Url;
 
 use crate::classic::{
-    add_path_to_local_store, compute_path_hash, export_closure_to_binary_cache_with_options,
-    format_nix_hash, numbered_link,
+    add_path_to_local_store_with_mode, compute_path_hash_with_mode,
+    export_closure_to_binary_cache_with_options, format_nix_hash, numbered_link,
 };
 use crate::runtime::{
     CommonOpts, EvalOutputMode, RnixRuntime, format_attr_selector, format_eval_errors,
@@ -849,28 +849,53 @@ fn cmd_derivation(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
                     .block_on(rt.store_io.scheduler.load_derivation(&sp))?;
 
                 let mut outputs_obj = serde_json::Map::new();
-                let fixed_hash = drv.outputs().as_fixed_output_hash();
-                for (name, out_sp) in drv.outputs().iter() {
-                    let mut entry = serde_json::Map::new();
-                    entry.insert("path".into(), JsonValue::String(out_sp.to_absolute_path()));
-                    if let Some(foh) = fixed_hash {
-                        let mode = match foh.mode {
-                            OutputHashMode::Flat => "flat",
-                            OutputHashMode::Recursive => "recursive",
-                        };
-                        entry.insert("method".into(), JsonValue::String(mode.into()));
-                        entry.insert(
-                            "hashAlgo".into(),
-                            JsonValue::String(foh.hash.algo().to_string()),
-                        );
-                        entry.insert(
-                            "hash".into(),
-                            JsonValue::String(
-                                data_encoding::HEXLOWER.encode(foh.hash.digest_as_bytes()),
-                            ),
-                        );
+                if let Some((mode, algo, is_impure)) = drv.outputs().ca_spec() {
+                    let mode_s = match mode {
+                        OutputHashMode::Flat => "flat",
+                        OutputHashMode::Recursive => "recursive",
+                        OutputHashMode::Text => "text",
+                        OutputHashMode::Git => "git",
+                    };
+                    for name in drv.outputs().names() {
+                        let mut entry = serde_json::Map::new();
+                        entry.insert("method".into(), JsonValue::String(mode_s.into()));
+                        entry.insert("hashAlgo".into(), JsonValue::String(algo.to_string()));
+                        if is_impure {
+                            entry.insert("impure".into(), JsonValue::Bool(true));
+                        }
+                        outputs_obj.insert(name.as_str().to_string(), JsonValue::Object(entry));
                     }
-                    outputs_obj.insert(name.as_str().to_string(), JsonValue::Object(entry));
+                } else if drv.outputs().is_deferred() {
+                    for name in drv.outputs().names() {
+                        outputs_obj
+                            .insert(name.as_str().to_string(), JsonValue::Object(Default::default()));
+                    }
+                } else {
+                    let fixed_hash = drv.outputs().as_fixed_output_hash();
+                    for (name, out_sp) in drv.outputs().iter() {
+                        let mut entry = serde_json::Map::new();
+                        entry.insert("path".into(), JsonValue::String(out_sp.to_absolute_path()));
+                        if let Some(foh) = fixed_hash {
+                            let mode = match foh.mode {
+                                OutputHashMode::Flat => "flat",
+                                OutputHashMode::Recursive => "recursive",
+                                OutputHashMode::Text => "text",
+                                OutputHashMode::Git => "git",
+                            };
+                            entry.insert("method".into(), JsonValue::String(mode.into()));
+                            entry.insert(
+                                "hashAlgo".into(),
+                                JsonValue::String(foh.hash.algo().to_string()),
+                            );
+                            entry.insert(
+                                "hash".into(),
+                                JsonValue::String(
+                                    data_encoding::HEXLOWER.encode(foh.hash.digest_as_bytes()),
+                                ),
+                            );
+                        }
+                        outputs_obj.insert(name.as_str().to_string(), JsonValue::Object(entry));
+                    }
                 }
 
                 let mut input_drvs_obj = serde_json::Map::new();
@@ -930,14 +955,35 @@ fn cmd_derivation(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
         "add" => {
             let mut buf = String::new();
             io::stdin().read_to_string(&mut buf)?;
-            let parsed: JsonValue = serde_json::from_str(&buf)
+            let mut parsed: JsonValue = serde_json::from_str(&buf)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            let drv: UnverifiedDerivation = serde_json::from_value(parsed)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid drv json: {e}")))?;
-            let drv_name = drv
-                .environment()
+            if let Some(obj) = parsed.as_object_mut()
+                && let Some(sa) = obj.remove("structuredAttrs")
+            {
+                let env_obj = obj
+                    .entry("env")
+                    .or_insert_with(|| JsonValue::Object(Default::default()));
+                if let Some(env_map) = env_obj.as_object_mut()
+                    && !env_map.contains_key("__json")
+                {
+                    env_map.insert("__json".into(), JsonValue::String(sa.to_string()));
+                }
+            }
+            let top_name = parsed
                 .get("name")
-                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let normalized_json = serde_json::to_string(&parsed).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("invalid drv json: {e}"))
+            })?;
+            let drv: UnverifiedDerivation = serde_json::from_str(&normalized_json)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid drv json: {e}")))?;
+            let drv_name = top_name
+                .or_else(|| {
+                    drv.environment()
+                        .get("name")
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                })
                 .unwrap_or_else(|| "derivation".to_string());
             let sp_name = nix_compat::store_path::StorePathName::from_str(&drv_name)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?;
@@ -1079,7 +1125,8 @@ fn cmd_path_info(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
     }
 
     let file_cache_dir = parse_file_cache_dir(opts.store_override.as_deref());
-    let (paths, views, closure_sizes): (
+    let (store_dir_str, paths, views, closure_sizes): (
+        String,
         Vec<StorePath>,
         BTreeMap<StorePath, PathInfoView>,
         BTreeMap<StorePath, u64>,
@@ -1090,6 +1137,10 @@ fn cmd_path_info(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
                 "nix path-info --all is not supported for file:// binary caches",
             ));
         }
+        let store_dir_str = opts
+            .build_config()
+            .map(|c| c.logical_store_dir)
+            .unwrap_or_else(|_| "/nix/store".to_string());
         let mut initial = Vec::with_capacity(positionals.len());
         for p in &positionals {
             let trimmed = p.trim();
@@ -1107,7 +1158,7 @@ fn cmd_path_info(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
                 views.insert(sp.clone(), v);
             }
         }
-        (initial, views, BTreeMap::new())
+        (store_dir_str, initial, views, BTreeMap::new())
     } else {
         let rt = RnixRuntime::new(&opts)?;
         let initial: Vec<StorePath> = if all {
@@ -1160,7 +1211,7 @@ fn cmd_path_info(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
                 },
             );
         }
-        (paths, views, c_sizes)
+        (rt.config.logical_store_dir.clone(), paths, views, c_sizes)
     };
 
     if json_out {
@@ -1188,7 +1239,7 @@ fn cmd_path_info(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
                         let s = if json_format == 2 {
                             d.clone()
                         } else {
-                            format!("/nix/store/{d}")
+                            format!("{store_dir_str}/{d}")
                         };
                         JsonValue::String(s)
                     })
@@ -1227,7 +1278,7 @@ fn cmd_path_info(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
                     .unwrap_or(JsonValue::Null),
             );
             if json_format == 2 {
-                obj.insert("storeDir".into(), json!("/nix/store"));
+                obj.insert("storeDir".into(), json!(store_dir_str));
                 obj.insert("version".into(), json!(2));
             }
             if let Some(csize) = closure_sizes.get(sp) {
@@ -1238,7 +1289,7 @@ fn cmd_path_info(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
         if json_format == 2 {
             let root = json!({
                 "info": map,
-                "storeDir": "/nix/store",
+                "storeDir": store_dir_str,
                 "version": 2,
             });
             println!("{}", serde_json::to_string_pretty(&root).unwrap());
@@ -1273,7 +1324,9 @@ fn cmd_hash(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("--help");
     let rest = if args.is_empty() { &[] } else { &args[1..] };
 
-    let mut algo = HashAlgo::Sha256;
+    let mut algo: Option<HashAlgo> = None;
+    let mut from_fmt: Option<String> = None;
+    let mut mode: Option<FsHashMode> = None;
     let mut fmt = "sri".to_string();
     let mut positionals = Vec::new();
 
@@ -1286,19 +1339,39 @@ fn cmd_hash(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
             "--type" | "--algo" | "--hash-algo" => {
                 i += 1;
                 if let Some(t) = rest.get(i) {
-                    algo = t.parse().map_err(|e| {
+                    let parsed = t.parse::<HashAlgo>().map_err(|e| {
                         io::Error::new(io::ErrorKind::InvalidInput, format!("invalid algo '{t}': {e}"))
                     })?;
+                    algo = Some(parsed);
                 }
             }
-            "--to" => {
+            "--to" | "--format" => {
                 i += 1;
                 if let Some(f) = rest.get(i) {
                     fmt = f.clone();
                 }
             }
             "--from" => {
-                i += 1; // NixHash::from_str auto-detects base16/nix32/base64/sri
+                i += 1;
+                if let Some(f) = rest.get(i) {
+                    from_fmt = Some(f.clone());
+                }
+            }
+            "--mode" => {
+                i += 1;
+                if let Some(m) = rest.get(i) {
+                    mode = Some(match m.as_str() {
+                        "flat" => FsHashMode::Flat,
+                        "nar" | "recursive" => FsHashMode::Recursive,
+                        "git" => FsHashMode::Git,
+                        other => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("invalid --mode '{other}' (expected flat|nar|recursive|git)"),
+                            ));
+                        }
+                    });
+                }
             }
             "--sri" => fmt = "sri".into(),
             "--base32" | "--nix32" => fmt = "base32".into(),
@@ -1311,17 +1384,21 @@ fn cmd_hash(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
 
     match sub {
         "file" | "path" => {
-            let flat = sub == "file";
+            let effective_mode = mode.unwrap_or(if sub == "file" {
+                FsHashMode::Flat
+            } else {
+                FsHashMode::Recursive
+            });
+            let effective_algo = algo.unwrap_or(HashAlgo::Sha256);
             for p in &positionals {
-                let h = compute_path_hash(Path::new(p), flat, algo)?;
+                let h = compute_path_hash_with_mode(Path::new(p), effective_mode, effective_algo)?;
                 println!("{}", format_nix_hash(&h, &fmt, false));
             }
             Ok(())
         }
         "convert" => {
             for h_str in &positionals {
-                let h = NixHash::from_str(h_str, Some(algo))
-                    .or_else(|_| NixHash::from_sri(h_str))
+                let h = NixHash::from_str_with_format(h_str, algo, from_fmt.as_deref())
                     .map_err(|e| {
                         io::Error::new(io::ErrorKind::InvalidInput, format!("invalid hash '{h_str}': {e}"))
                     })?;
@@ -1332,8 +1409,7 @@ fn cmd_hash(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
         "to-sri" | "to-base32" | "to-base16" | "to-base64" => {
             let target_fmt = sub.strip_prefix("to-").unwrap();
             for h_str in &positionals {
-                let h = NixHash::from_str(h_str, Some(algo))
-                    .or_else(|_| NixHash::from_sri(h_str))
+                let h = NixHash::from_str_with_format(h_str, algo, from_fmt.as_deref())
                     .map_err(|e| {
                         io::Error::new(io::ErrorKind::InvalidInput, format!("invalid hash '{h_str}': {e}"))
                     })?;
@@ -1503,8 +1579,9 @@ fn cmd_store(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
     let mut json_out = false;
     let mut name_override: Option<String> = None;
     let mut hash_algo = HashAlgo::Sha256;
-    let mut mode_flat = false;
+    let mut mode_override: Option<FsHashMode> = None;
     let mut unpack = false;
+    let mut executable = false;
     let mut key_file: Option<PathBuf> = None;
     let mut verify_all = false;
     let mut check_contents = true;
@@ -1522,7 +1599,7 @@ fn cmd_store(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
                 i += 1;
                 name_override = rest.get(i).cloned();
             }
-            "--hash-algo" | "--hash-type" => {
+            "--hash-algo" | "--hash-type" | "--type" => {
                 i += 1;
                 if let Some(a) = rest.get(i) {
                     hash_algo = a.parse().map_err(|e| {
@@ -1533,10 +1610,21 @@ fn cmd_store(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
             "--mode" => {
                 i += 1;
                 if let Some(m) = rest.get(i) {
-                    mode_flat = m == "flat";
+                    mode_override = Some(match m.as_str() {
+                        "flat" => FsHashMode::Flat,
+                        "nar" | "recursive" => FsHashMode::Recursive,
+                        "git" => FsHashMode::Git,
+                        other => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("invalid --mode '{other}' (expected flat|nar|recursive|git)"),
+                            ));
+                        }
+                    });
                 }
             }
             "--unpack" => unpack = true,
+            "--executable" => executable = true,
             "-k" | "--key-file" => {
                 i += 1;
                 key_file = rest.get(i).map(PathBuf::from);
@@ -1566,12 +1654,16 @@ fn cmd_store(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
             ));
         }
         let store_url = format!("file://{}", cache_dir.display());
+        let store_dir_str = opts
+            .build_config()
+            .map(|c| c.logical_store_dir)
+            .unwrap_or_else(|_| "/nix/store".to_string());
         if json_out {
             println!(
                 "{}",
                 json!({
                     "url": store_url,
-                    "storeDir": "/nix/store",
+                    "storeDir": store_dir_str,
                     "version": "2.28.0-rnix",
                     "trusted": 1,
                 })
@@ -1607,7 +1699,7 @@ fn cmd_store(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
                     "{}",
                     json!({
                         "url": store_url,
-                        "storeDir": rt.local_store.store_dir().to_string_lossy(),
+                        "storeDir": rt.config.logical_store_dir,
                         "version": version,
                         "trusted": trusted,
                     })
@@ -1620,17 +1712,17 @@ fn cmd_store(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
             Ok(())
         }
         "add-file" | "add-path" | "add" => {
-            let recursive = match sub {
-                "add-file" => false,
-                "add-path" => true,
-                _ => !mode_flat,
+            let mode = match sub {
+                "add-file" => FsHashMode::Flat,
+                "add-path" => mode_override.unwrap_or(FsHashMode::Recursive),
+                _ => mode_override.unwrap_or(FsHashMode::Recursive),
             };
             for p in &positionals {
-                let sp = add_path_to_local_store(
+                let sp = add_path_to_local_store_with_mode(
                     &rt,
                     Path::new(p),
                     name_override.as_deref(),
-                    recursive,
+                    mode,
                     hash_algo,
                 )?;
                 println!("{}", sp.to_absolute_path());
@@ -1772,27 +1864,25 @@ fn cmd_store(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
             let sp_name: StorePathNameBuf = name_s
                 .parse()
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?;
-            let fetch = if unpack {
-                Fetch::Tarball {
-                    url,
-                    exp_nar_sha256: None,
-                }
-            } else {
-                Fetch::URL {
-                    url,
-                    exp_hash: None,
-                }
-            };
-            let (sp, pi) = rt
+            let (sp, _meta, actual_hash) = rt
                 .tokio_rt
-                .block_on(
-                    rt.store_io
-                        .scheduler
-                        .fetcher
-                        .ingest_and_persist_metadata(sp_name.as_name(), fetch),
-                )
+                .block_on(async {
+                    if unpack {
+                        rt.store_io
+                            .scheduler
+                            .fetcher
+                            .ingest_tarball_with_algo(sp_name.as_name(), url, hash_algo)
+                            .await
+                    } else {
+                        rt.store_io
+                            .scheduler
+                            .fetcher
+                            .ingest_url_with_algo(sp_name.as_name(), url, hash_algo, executable)
+                            .await
+                    }
+                })
                 .map_err(|e| io::Error::other(e.to_string()))?;
-            let hash_sri = NixHash::Sha256(pi.nar_sha256).to_sri_string();
+            let hash_sri = actual_hash.to_sri_string();
             if json_out {
                 println!(
                     "{}",

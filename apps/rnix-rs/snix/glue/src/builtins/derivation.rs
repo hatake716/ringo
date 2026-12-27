@@ -10,20 +10,44 @@ use snix_eval::generators::{self, GenCo, emit_warning_kind};
 use snix_eval::{
     AddContext, ErrorKind, NixAttrs, NixContext, NixContextElement, Value, WarningKind,
 };
-use std::collections::{BTreeSet, btree_map};
+use std::collections::{BTreeSet, VecDeque, btree_map};
 use std::rc::Rc;
 
 // Constants used for strangely named fields in derivation inputs.
 const IGNORE_NULLS: &str = "__ignoreNulls";
 pub const STRUCTURED_ATTRS_ENABLE_KEY: &str = "__structuredAttrs";
 
+/// Ensure a derivation (and its transitive `input_derivations`) is registered in `known_paths`,
+/// loading any previously-built `.drv` files from the store if necessary.
+fn ensure_drv_loaded(
+    drv_path: &StorePath,
+    known_paths: &mut KnownPaths,
+    state: &SnixStoreIO,
+) -> std::io::Result<()> {
+    if known_paths.get_drv_by_drvpath(&drv_path.as_ref()).is_some() {
+        return Ok(());
+    }
+    let unverified = state
+        .tokio_handle
+        .block_on(state.scheduler.load_derivation(drv_path))?;
+    let deps: Vec<StorePath> = unverified.input_derivations().keys().cloned().collect();
+    for dep in deps {
+        ensure_drv_loaded(&dep, known_paths, state)?;
+    }
+    known_paths
+        .insert_loaded_derivation(unverified, drv_path.name().strip_drv_ext().unwrap_or(drv_path.name()))
+        .map_err(std::io::Error::other)?;
+    Ok(())
+}
+
 /// Populate the inputs of a derivation from the build references
 /// found when scanning the derivation's parameters and extracting their contexts.
 fn populate_inputs(
     drv: &mut DerivationBuilder,
     full_context: NixContext,
-    known_paths: &KnownPaths,
-) {
+    known_paths: &mut KnownPaths,
+    state: &SnixStoreIO,
+) -> std::io::Result<()> {
     for element in full_context.iter() {
         match element {
             NixContextElement::Plain(source) => {
@@ -37,9 +61,6 @@ fn populate_inputs(
                 name,
                 derivation: derivation_str,
             } => {
-                // TODO: b/264
-                // We assume derivations to be passed validated, so ignoring rest
-                // and expecting parsing is ok.
                 let (derivation, _rest) =
                     StorePath::from_absolute_path_full(derivation_str).expect("valid store path");
 
@@ -48,6 +69,8 @@ fn populate_inputs(
                     _rest.iter().next().is_none(),
                     "Extra path not empty for {derivation_str}"
                 );
+
+                let _ = ensure_drv_loaded(&derivation, known_paths, state);
 
                 let name: OutputName = name
                     .parse()
@@ -65,7 +88,7 @@ fn populate_inputs(
             }
 
             NixContextElement::Derivation(drv_path) => {
-                let (derivation, _rest) =
+                let (root_drv, _rest) =
                     StorePath::from_absolute_path_full(drv_path).expect("valid store path");
 
                 #[cfg(debug_assertions)]
@@ -74,29 +97,64 @@ fn populate_inputs(
                     "Extra path not empty for {drv_path}"
                 );
 
-                // We need to know all the outputs *names* of that derivation.
-                let output_names = known_paths
-                    .get_drv_by_drvpath(&derivation.as_ref())
-                    .expect("no known derivation associated to that derivation path")
-                    .outputs()
-                    .names();
-
-                // FUTUREWORK(performance): ideally, we should be able to clone
-                // cheaply those outputs rather than duplicate them all around.
-                match drv.input_derivations.entry(derivation.clone()) {
-                    btree_map::Entry::Vacant(entry) => {
-                        entry.insert(output_names.cloned().collect());
-                    }
-
-                    btree_map::Entry::Occupied(mut entry) => {
-                        entry.get_mut().extend(output_names.cloned());
-                    }
+                // Match C++ Nix DrvDeep (`computeFSClosure(d.drvPath, refs)`):
+                // expand the full transitive closure of the derivation path across both
+                // `.drv` files (input_derivations + input_sources) and store path references.
+                let mut visited = BTreeSet::new();
+                let mut queue = VecDeque::new();
+                if visited.insert(root_drv.clone()) {
+                    queue.push_back(root_drv);
                 }
 
-                drv.input_sources.insert(derivation);
+                while let Some(sp) = queue.pop_front() {
+                    drv.input_sources.insert(sp.clone());
+
+                    if sp.name().is_drv() {
+                        ensure_drv_loaded(&sp, known_paths, state)?;
+                        let dep_drv = known_paths
+                            .get_drv_by_drvpath(&sp.as_ref())
+                            .expect("derivation loaded into KnownPaths");
+                        let output_names: Vec<OutputName> =
+                            dep_drv.outputs().names().cloned().collect();
+                        let next_drvs: Vec<StorePath> =
+                            dep_drv.input_derivations().keys().cloned().collect();
+                        let next_srcs: Vec<StorePath> =
+                            dep_drv.input_sources().iter().cloned().collect();
+
+                        match drv.input_derivations.entry(sp.clone()) {
+                            btree_map::Entry::Vacant(entry) => {
+                                entry.insert(output_names.into_iter().collect());
+                            }
+                            btree_map::Entry::Occupied(mut entry) => {
+                                entry.get_mut().extend(output_names);
+                            }
+                        }
+
+                        for child_drv in next_drvs {
+                            if visited.insert(child_drv.clone()) {
+                                queue.push_back(child_drv);
+                            }
+                        }
+                        for child_src in next_srcs {
+                            if visited.insert(child_src.clone()) {
+                                queue.push_back(child_src);
+                            }
+                        }
+                    } else if let Ok(Some(meta)) = state
+                        .tokio_handle
+                        .block_on(state.scheduler.path_info_service.get_metadata(*sp.digest()))
+                    {
+                        for reference in meta.references {
+                            if visited.insert(reference.clone()) {
+                                queue.push_back(reference);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
+    Ok(())
 }
 
 #[builtins(state = "Rc<SnixStoreIO>")]
@@ -106,14 +164,14 @@ pub(crate) mod derivation_builtins {
 
     use bstr::ByteSlice;
 
-    use nix_compat::derivation::OutputsBuilder;
+    use nix_compat::derivation::{OutputHashMode, OutputsBuilder};
     use nix_compat::nixhash::{HashAlgo, NixHash};
-    use nix_compat::store_path::{StorePathName, hash_placeholder};
+    use nix_compat::store_path::{StorePathName, downstream_placeholder, hash_placeholder};
     use snix_build_glue::builder;
     use snix_eval::generators::Gen;
     use snix_eval::{NixContext, NixContextElement, NixString, try_cek_to_value};
 
-    use crate::builtins::utils::{select_string, strong_importing_coerce_to_string};
+    use crate::builtins::utils::strong_importing_coerce_to_string;
 
     use super::*;
 
@@ -199,6 +257,12 @@ pub(crate) mod derivation_builtins {
                 None => None,
             };
 
+        let mut output_hash: Option<String> = None;
+        let mut output_hash_algo: Option<String> = None;
+        let mut output_hash_mode: Option<String> = None;
+        let mut content_addressed = false;
+        let mut impure = false;
+
         // Look at the arguments passed to builtins.derivationStrict.
         // Some set special fields in the Derivation struct, some change
         // behaviour of other functionality.
@@ -226,48 +290,92 @@ pub(crate) mod derivation_builtins {
 
                 // If outputs is set, populate drv.outputs with them.
                 "outputs" => {
-                    let outputs = value
-                        .to_list()
-                        .context("looking at the `outputs` parameter of the derivation")?;
-
-                    let mut output_names = Vec::with_capacity(outputs.len());
-
-                    for output in outputs {
-                        let output_name = generators::request_force(&co, output)
-                            .await
-                            .to_str()
-                            .context("determining output name")?;
-
-                        input_context.mimic(&output_name);
-
-                        let output_name: OutputName = output_name
-                            .to_str()?
-                            .parse()
-                            .map_err(|err| ErrorKind::SnixError(Arc::new(err)))?;
-
-                        output_names.push(output_name);
-                    }
-                    let mut outputs_set: BTreeSet<_> = output_names.iter().cloned().collect();
-                    if outputs_set.len() != output_names.len() {
-                        for output_name in output_names {
-                            if !outputs_set.remove(&output_name) {
-                                return Err(DerivationError::DuplicateOutput(output_name).into());
+                    if let Some(structured_attrs) = structured_attrs.as_mut() {
+                        let outputs = value
+                            .to_list()
+                            .context("looking at the `outputs` parameter of the derivation")?;
+                        let mut output_names = Vec::with_capacity(outputs.len());
+                        for output in outputs {
+                            let output_name = generators::request_force(&co, output)
+                                .await
+                                .to_str()
+                                .context("determining output name")?;
+                            input_context.mimic(&output_name);
+                            let output_name: OutputName = output_name
+                                .to_str()?
+                                .parse()
+                                .map_err(|err| ErrorKind::SnixError(Arc::new(err)))?;
+                            output_names.push(output_name);
+                        }
+                        let mut outputs_set: BTreeSet<_> = output_names.iter().cloned().collect();
+                        if outputs_set.len() != output_names.len() {
+                            for output_name in output_names {
+                                if !outputs_set.remove(&output_name) {
+                                    return Err(DerivationError::DuplicateOutput(output_name).into());
+                                }
                             }
+                            unreachable!("should have found the duplicate output name");
                         }
-                        unreachable!("should have found the duplicate output name");
-                    }
-                    drv.outputs = OutputsBuilder::InputAddressed(outputs_set);
+                        drv.outputs = OutputsBuilder::InputAddressed(outputs_set);
+                        let names = output_names.iter().map(ToString::to_string).collect();
+                        structured_attrs.insert(arg_name, names);
+                    } else if matches!(value, Value::String(_)) {
+                        let val_str = try_cek_to_value!(
+                            strong_importing_coerce_to_string(&co, value).await
+                        );
+                        input_context.mimic(&val_str);
+                        let raw_str = val_str.to_str()?;
+                        let mut output_names = Vec::new();
+                        for tok in raw_str.split_whitespace() {
+                            let output_name: OutputName = tok
+                                .parse()
+                                .map_err(|err| ErrorKind::SnixError(Arc::new(err)))?;
+                            output_names.push(output_name);
+                        }
+                        let mut outputs_set: BTreeSet<_> = output_names.iter().cloned().collect();
+                        if outputs_set.len() != output_names.len() {
+                            for output_name in output_names {
+                                if !outputs_set.remove(&output_name) {
+                                    return Err(DerivationError::DuplicateOutput(output_name).into());
+                                }
+                            }
+                            unreachable!("should have found the duplicate output name");
+                        }
+                        drv.outputs = OutputsBuilder::InputAddressed(outputs_set);
+                        insert_env(&mut drv, arg_name, val_str.as_bytes().into())?;
+                    } else {
+                        let outputs = value
+                            .to_list()
+                            .context("looking at the `outputs` parameter of the derivation")?;
 
-                    match structured_attrs.as_mut() {
-                        // add outputs to the json itself (as a list of strings)
-                        Some(structured_attrs) => {
-                            let names = output_names.iter().map(ToString::to_string).collect();
-                            structured_attrs.insert(arg_name, names);
+                        let mut output_names = Vec::with_capacity(outputs.len());
+
+                        for output in outputs {
+                            let output_name = generators::request_force(&co, output)
+                                .await
+                                .to_str()
+                                .context("determining output name")?;
+
+                            input_context.mimic(&output_name);
+
+                            let output_name: OutputName = output_name
+                                .to_str()?
+                                .parse()
+                                .map_err(|err| ErrorKind::SnixError(Arc::new(err)))?;
+
+                            output_names.push(output_name);
                         }
-                        // add drv.environment["outputs"] as a space-separated list
-                        None => {
-                            insert_env(&mut drv, arg_name, output_names.join(" ").into())?;
+                        let mut outputs_set: BTreeSet<_> = output_names.iter().cloned().collect();
+                        if outputs_set.len() != output_names.len() {
+                            for output_name in output_names {
+                                if !outputs_set.remove(&output_name) {
+                                    return Err(DerivationError::DuplicateOutput(output_name).into());
+                                }
+                            }
+                            unreachable!("should have found the duplicate output name");
                         }
+                        drv.outputs = OutputsBuilder::InputAddressed(outputs_set);
+                        insert_env(&mut drv, arg_name, output_names.join(" ").into())?;
                     }
                     // drv.environment[$output_name] is added after the loop,
                     // with whatever is in drv.outputs[$output_name].
@@ -300,6 +408,42 @@ pub(crate) mod derivation_builtins {
                 // IGNORE_NULLS is always skipped, even if it's not set to true.
                 IGNORE_NULLS => continue,
 
+                "__contentAddressed" => {
+                    if value.as_bool()? {
+                        content_addressed = true;
+                        continue;
+                    }
+                    if let Some(ref mut structured_attrs) = structured_attrs {
+                        let (val_json, context) = value.into_contextful_json(&co).await?;
+                        input_context.extend(context);
+                        structured_attrs.insert(arg_name, val_json);
+                    } else {
+                        let val_str = try_cek_to_value!(
+                            strong_importing_coerce_to_string(&co, value).await
+                        );
+                        input_context.mimic(&val_str);
+                        insert_env(&mut drv, arg_name, val_str.as_bytes().into())?;
+                    }
+                }
+
+                "__impure" => {
+                    if value.as_bool()? {
+                        impure = true;
+                        continue;
+                    }
+                    if let Some(ref mut structured_attrs) = structured_attrs {
+                        let (val_json, context) = value.into_contextful_json(&co).await?;
+                        input_context.extend(context);
+                        structured_attrs.insert(arg_name, val_json);
+                    } else {
+                        let val_str = try_cek_to_value!(
+                            strong_importing_coerce_to_string(&co, value).await
+                        );
+                        input_context.mimic(&val_str);
+                        insert_env(&mut drv, arg_name, val_str.as_bytes().into())?;
+                    }
+                }
+
                 // all other args.
                 _ => {
                     if arg_name == builder::attrs::STRUCTURED_ATTRS_JSON_KEY {
@@ -312,6 +456,21 @@ pub(crate) mod derivation_builtins {
                             let val = generators::request_force(&co, value).await;
                             if val.is_catchable() {
                                 return Ok(val);
+                            }
+                            if matches!(
+                                arg_name,
+                                "outputHash" | "outputHashAlgo" | "outputHashMode"
+                            ) {
+                                let s = try_cek_to_value!(
+                                    strong_importing_coerce_to_string(&co, val.clone()).await
+                                );
+                                let s_str = s.to_str()?.to_owned();
+                                match arg_name {
+                                    "outputHash" => output_hash = Some(s_str),
+                                    "outputHashAlgo" => output_hash_algo = Some(s_str),
+                                    "outputHashMode" => output_hash_mode = Some(s_str),
+                                    _ => {}
+                                }
                             }
 
                             let (val_json, context) = val.into_contextful_json(&co).await?;
@@ -327,6 +486,19 @@ pub(crate) mod derivation_builtins {
                             );
                             input_context.mimic(&val_str);
 
+                            if matches!(
+                                arg_name,
+                                "outputHash" | "outputHashAlgo" | "outputHashMode"
+                            ) {
+                                let s_str = val_str.to_str()?.to_owned();
+                                match arg_name {
+                                    "outputHash" => output_hash = Some(s_str),
+                                    "outputHashAlgo" => output_hash_algo = Some(s_str),
+                                    "outputHashMode" => output_hash_mode = Some(s_str),
+                                    _ => {}
+                                }
+                            }
+
                             insert_env(&mut drv, arg_name, val_str.as_bytes().into())?;
                         }
                     }
@@ -335,53 +507,52 @@ pub(crate) mod derivation_builtins {
         }
         // end of per-argument loop
 
-        // Set the out output, dealing with FOD fields if required.
+        // Set the outputs, dealing with FOD / floating CA / impure fields if required.
         {
-            // Unset or set but empty string are treated the same.
-            let hash_str = try_cek_to_value!(
-                select_string(&co, &input, "outputHash")
-                    .await
-                    .context("evaluating the `outputHash` parameter")?
-            )
-            .filter(|s| !s.is_empty());
-
-            let hash_algo = try_cek_to_value!(
-                select_string(&co, &input, "outputHashAlgo")
-                    .await
-                    .context("evaluating the `outputHashAlgo` parameter")?
-            )
-            .filter(|s| !s.is_empty());
-
-            let hash_mode = try_cek_to_value!(
-                select_string(&co, &input, "outputHashMode")
-                    .await
-                    .context("evaluating the `outputHashMode` parameter")?
-            )
-            .filter(|s| !s.is_empty());
-
-            // FOD case.
-            if let Some(hash_str) = hash_str {
-                if !drv.outputs.is_single() && !drv.outputs.contains(&OutputName::out()) {
+            if let Some(hash_str) = output_hash {
+                if content_addressed || impure {
+                    return Err(ErrorKind::SnixError(Arc::new(
+                        DerivationError::ConflictingOutputTypes,
+                    )));
+                }
+                if !drv.outputs.is_single() || !drv.outputs.contains(&OutputName::out()) {
                     return Err(ErrorKind::SnixError(Arc::new(
                         DerivationError::ConflictingOutputTypes,
                     )));
                 }
 
                 // parse outputHashMode.
-                let mode = hash_mode
+                let mode = output_hash_mode
+                    .filter(|s| !s.is_empty())
                     .map(|s| s.parse().map_err(|err| ErrorKind::SnixError(Arc::new(err))))
                     .transpose()?
-                    .unwrap_or_default();
+                    .unwrap_or(OutputHashMode::Flat);
 
                 // parse outputHashAlgo
-                let want_algo: Option<HashAlgo> = hash_algo
+                let want_algo: Option<HashAlgo> = output_hash_algo
+                    .filter(|s| !s.is_empty())
                     .map(|s| s.parse())
                     .transpose()
                     .map_err(|err| ErrorKind::SnixError(Arc::new(err)))?;
 
-                // construct a NixHash
-                let hash = NixHash::from_str(&hash_str, want_algo)
-                    .map_err(|err| ErrorKind::SnixError(Arc::new(err)))?;
+                // construct a NixHash (empty string means dummy all-zero digest when algo is set)
+                let hash = if hash_str.is_empty() {
+                    let algo = want_algo.ok_or_else(|| {
+                        ErrorKind::InvalidHash(
+                            "empty outputHash requires outputHashAlgo".to_string(),
+                        )
+                    })?;
+                    NixHash::zero(algo)
+                } else {
+                    NixHash::from_str(&hash_str, want_algo)
+                        .map_err(|err| ErrorKind::SnixError(Arc::new(err)))?
+                };
+
+                if mode == OutputHashMode::Text && hash.algo() != HashAlgo::Sha256 {
+                    return Err(ErrorKind::InvalidHash(
+                        "text outputHashMode only supports sha256".to_string(),
+                    ));
+                }
 
                 // Emit a warning if the hash was SRI, but with wrong padding.
                 if let Some(rest) = hash_str.strip_prefix(hash.algo().sri_prefix())
@@ -390,6 +561,29 @@ pub(crate) mod derivation_builtins {
                     emit_warning_kind(&co, WarningKind::SRIHashWrongPadding).await;
                 }
                 drv.outputs = OutputsBuilder::Fixed(OutputHash { mode, hash });
+            } else if impure || content_addressed {
+                let mode = output_hash_mode
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.parse().map_err(|err| ErrorKind::SnixError(Arc::new(err))))
+                    .transpose()?
+                    .unwrap_or(OutputHashMode::Recursive);
+                let algo = output_hash_algo
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.parse())
+                    .transpose()
+                    .map_err(|err| ErrorKind::SnixError(Arc::new(err)))?
+                    .unwrap_or(HashAlgo::Sha256);
+                if mode == OutputHashMode::Text && algo != HashAlgo::Sha256 {
+                    return Err(ErrorKind::InvalidHash(
+                        "text outputHashMode only supports sha256".to_string(),
+                    ));
+                }
+                let names: BTreeSet<OutputName> = drv.outputs.names().cloned().collect();
+                drv.outputs = if impure {
+                    OutputsBuilder::Impure { mode, algo, names }
+                } else {
+                    OutputsBuilder::FloatingCa { mode, algo, names }
+                };
             }
         }
 
@@ -404,15 +598,20 @@ pub(crate) mod derivation_builtins {
         }
 
         if let Some(structured_attrs) = structured_attrs {
-            // configure __json
+            // configure __json using nlohmann/C++ Nix compatible float formatting
             drv.environment.insert(
                 builder::attrs::STRUCTURED_ATTRS_JSON_KEY.to_string(),
-                BString::from(serde_json::to_string(&structured_attrs)?),
+                BString::from(snix_eval::to_nix_json_string(&structured_attrs)?),
             );
         }
 
         let mut known_paths = state.as_ref().scheduler.known_paths.write();
-        populate_inputs(&mut drv, input_context, &known_paths);
+        populate_inputs(&mut drv, input_context, &mut known_paths, state.as_ref()).map_err(
+            |e| ErrorKind::IO {
+                path: None,
+                error: Rc::new(e),
+            },
+        )?;
 
         // Register the Derivation in known_paths, getting back a verified variant.
         let drv = known_paths
@@ -422,8 +621,13 @@ pub(crate) mod derivation_builtins {
         // Assemble the attrset to return from this builtin.
         Ok(Value::Attrs(NixAttrs::from_iter(
             drv.outputs()
-                .iter()
-                .map(|(output_name, path)| {
+                .names()
+                .map(|output_name| {
+                    let out_str = drv
+                        .outputs()
+                        .get(output_name)
+                        .map(|path| path.to_absolute_path())
+                        .unwrap_or_else(|| downstream_placeholder(drv.drv_path(), output_name));
                     (
                         output_name.into(),
                         NixString::new_context_from(
@@ -432,7 +636,7 @@ pub(crate) mod derivation_builtins {
                                 derivation: drv.drv_path().to_absolute_path(),
                             }
                             .into(),
-                            path.to_absolute_path(),
+                            out_str,
                         ),
                     )
                 })

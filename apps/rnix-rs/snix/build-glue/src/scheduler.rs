@@ -14,7 +14,7 @@ use nix_compat::{
     derivation::{OutputHash, OutputHashMode, OutputName, UnverifiedDerivation},
     narinfo::VerifyingKey,
     nixhash::{CAHash, HashAlgo, NixHash, NixHashDigester},
-    store_path::{STORE_DIR_WITH_SLASH, StorePath, StorePathNameBuf, StorePathRef},
+    store_path::{StorePath, StorePathNameBuf, StorePathRef, current_store_dir},
 };
 use parking_lot::RwLock;
 use snix_build::buildservice::{BuildService, BuildUpdate};
@@ -882,13 +882,14 @@ impl BuildScheduler {
         // Assemble a list of all outputs, as well as a mapping table from output path to
         // possible reference paths.
         // We need this to understand the response later.
+        let store_prefix = format!("{}/", current_store_dir().trim_start_matches('/'));
         let output_paths: Vec<StorePath> = build_request
             .outputs
             .iter()
             .map(|o| {
                 StorePath::from_bytes(
                     o.path
-                        .strip_prefix(&STORE_DIR_WITH_SLASH[1..])
+                        .strip_prefix(&store_prefix)
                         .expect("output doesn't have expected store_dir prefix")
                         .as_bytes(),
                 )
@@ -939,8 +940,11 @@ impl BuildScheduler {
 
         let extra_hash_req = match &fod_expected {
             Some(exp) => match exp.mode {
-                OutputHashMode::Flat => DiskExtraHash::Flat(exp.hash.algo()),
+                OutputHashMode::Flat | OutputHashMode::Text => {
+                    DiskExtraHash::FlatFod(exp.hash.algo())
+                }
                 OutputHashMode::Recursive => DiskExtraHash::Recursive(exp.hash.algo()),
+                OutputHashMode::Git => DiskExtraHash::Git(exp.hash.algo()),
             },
             None => DiskExtraHash::None,
         };
@@ -1266,7 +1270,7 @@ impl BuildScheduler {
         nar_sha256: [u8; 32],
     ) -> io::Result<()> {
         let actual_hash = match expected.mode {
-            OutputHashMode::Flat => match node {
+            OutputHashMode::Flat | OutputHashMode::Text => match node {
                 Node::File {
                     digest,
                     size,
@@ -1325,6 +1329,26 @@ impl BuildScheduler {
                     }
                     digester.finalize()
                 }
+            }
+            OutputHashMode::Git => {
+                let mut nar_reader = snix_store::nar::Reader::new(
+                    node,
+                    self.blob_engine.clone(),
+                    self.directory_service.clone(),
+                )
+                .await
+                .map_err(io::Error::other)?;
+                let tmp = tempfile::tempdir()?;
+                let out_path = tmp.path().join("out");
+                snix_store::nar::extract_nar_to_disk_and_hash(&mut nar_reader, &out_path, &None)
+                    .await
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                let algo = expected.hash.algo();
+                tokio::task::spawn_blocking(move || {
+                    snix_store::nar::git_hash_path(&out_path, algo)
+                })
+                .await
+                .map_err(io::Error::other)??
             }
         };
 

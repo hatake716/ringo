@@ -26,12 +26,33 @@ use crate::nar::NarIngestionError;
 
 const IO_BUF_SIZE: usize = 64 * 1024;
 
+/// POSIX user-execute bit (`S_IXUSR`), matching C++ Nix `PosixSourceAccessor::maybeLstat`.
+pub const NIX_EXEC_BIT_MASK: u32 = 0o100;
+
+/// Returns `true` if a POSIX file mode marks the file as Nix-executable (`S_IXUSR`).
+#[inline]
+pub const fn is_nix_executable(mode: u32) -> bool {
+    (mode & NIX_EXEC_BIT_MASK) != 0
+}
+
+/// Filesystem hashing mode shared across CLI, store, and FOD verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsHashMode {
+    Flat,
+    Recursive,
+    Git,
+}
+
 /// Optional extra hash to compute while streaming a disk tree to NAR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskExtraHash {
     None,
+    /// Flat hashing for `nix store add-file` / `nix-store --add-fixed` (ignores exec bit).
     Flat(HashAlgo),
+    /// Strict FOD flat hashing (rejects executable files and non-regular root nodes).
+    FlatFod(HashAlgo),
     Recursive(HashAlgo),
+    Git(HashAlgo),
 }
 
 /// Result of streaming a disk path through NAR serialization + reference scanning.
@@ -115,6 +136,154 @@ impl<'a> ScanState<'a> {
     }
 }
 
+struct DigesterWriter(NixHashDigester);
+
+impl Write for DigesterWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Stream a filesystem path (file, symlink, or directory) in NAR format into `writer`.
+pub fn write_fs_to_nar<W: Write>(path: &Path, mut writer: W) -> io::Result<()> {
+    let mut bw = BufWriter::with_capacity(IO_BUF_SIZE, &mut writer);
+    let mut io_buf = vec![0u8; IO_BUF_SIZE];
+    let nar_node = nar_writer::open(&mut bw)?;
+    write_fs_to_nar_node(path, nar_node, true, false, &mut None, &mut None, &mut io_buf)?;
+    bw.flush()?;
+    Ok(())
+}
+
+/// Compute a Git object hash (`blob` or recursive `tree`) for `path` matching C++ Nix `--mode git`.
+pub fn git_hash_path(path: &Path, algo: HashAlgo) -> io::Result<NixHash> {
+    fn hash_object(algo: HashAlgo, kind: &str, size: u64, body: &[u8]) -> NixHash {
+        let mut d = NixHashDigester::new(algo);
+        d.update(format!("{kind} {size}\0").as_bytes());
+        d.update(body);
+        d.finalize()
+    }
+
+    fn hash_node(path: &Path, algo: HashAlgo, io_buf: &mut [u8]) -> io::Result<(NixHash, bool)> {
+        let meta = fs::symlink_metadata(path)?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            let target = fs::read_link(path)?;
+            let bytes = target.as_os_str().as_bytes();
+            return Ok((hash_object(algo, "blob", bytes.len() as u64, bytes), false));
+        }
+        if ft.is_file() {
+            let size = meta.size();
+            let mut d = NixHashDigester::new(algo);
+            d.update(format!("blob {size}\0").as_bytes());
+            let mut f = fs::File::open(path)?;
+            let mut remaining = size;
+            while remaining > 0 {
+                let max_read = io_buf.len().min(remaining as usize);
+                let n = f.read(&mut io_buf[..max_read])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("file '{}' truncated while reading", path.display()),
+                    ));
+                }
+                d.update(&io_buf[..n]);
+                remaining -= n as u64;
+            }
+            return Ok((d.finalize(), false));
+        }
+        if ft.is_dir() {
+            struct TreeItem {
+                sort_key: Vec<u8>,
+                mode: &'static str,
+                name: Vec<u8>,
+                digest: Vec<u8>,
+            }
+            let mut items = Vec::new();
+            for entry_res in fs::read_dir(path)? {
+                let entry = entry_res?;
+                let name = entry.file_name().as_bytes().to_vec();
+                let child_path = entry.path();
+                let child_meta = fs::symlink_metadata(&child_path)?;
+                let child_ft = child_meta.file_type();
+                let (mode, is_dir) = if child_ft.is_dir() {
+                    ("40000", true)
+                } else if child_ft.is_symlink() {
+                    ("120000", false)
+                } else if child_ft.is_file() {
+                    if is_nix_executable(child_meta.permissions().mode()) {
+                        ("100755", false)
+                    } else {
+                        ("100644", false)
+                    }
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("unsupported file type at '{}'", child_path.display()),
+                    ));
+                };
+                let (child_hash, _) = hash_node(&child_path, algo, io_buf)?;
+                let mut sort_key = name.clone();
+                if is_dir {
+                    sort_key.push(b'/');
+                }
+                items.push(TreeItem {
+                    sort_key,
+                    mode,
+                    name,
+                    digest: child_hash.digest_as_bytes().to_vec(),
+                });
+            }
+            items.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+            let mut body = Vec::new();
+            for item in items {
+                body.extend_from_slice(item.mode.as_bytes());
+                body.push(b' ');
+                body.extend_from_slice(&item.name);
+                body.push(0);
+                body.extend_from_slice(&item.digest);
+            }
+            return Ok((hash_object(algo, "tree", body.len() as u64, &body), true));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported file type at '{}'", path.display()),
+        ))
+    }
+
+    let mut io_buf = vec![0u8; IO_BUF_SIZE];
+    Ok(hash_node(path, algo, &mut io_buf)?.0)
+}
+
+/// Compute a Flat, Recursive (NAR), or Git hash of `path` using the single canonical implementation.
+pub fn compute_fs_hash(path: &Path, mode: FsHashMode, algo: HashAlgo) -> io::Result<NixHash> {
+    match mode {
+        FsHashMode::Flat => {
+            let mut f = fs::File::open(path)?;
+            let mut d = NixHashDigester::new(algo);
+            let mut buf = vec![0u8; IO_BUF_SIZE];
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                d.update(&buf[..n]);
+            }
+            Ok(d.finalize())
+        }
+        FsHashMode::Recursive => {
+            let mut dw = DigesterWriter(NixHashDigester::new(algo));
+            write_fs_to_nar(path, &mut dw)?;
+            Ok(dw.0.finalize())
+        }
+        FsHashMode::Git => git_hash_path(path, algo),
+    }
+}
+
 /// Synchronously stream `path` on disk into NAR hashing + optional reference scanning + optional
 /// extra FOD hash verification without materializing blobs into `BlobEngine`.
 pub fn scan_and_hash_path_sync(
@@ -127,9 +296,10 @@ pub fn scan_and_hash_path_sync(
         _ => None,
     };
 
-    let mut flat_digester = match extra_hash {
-        DiskExtraHash::Flat(algo) => Some(NixHashDigester::new(algo)),
-        _ => None,
+    let (mut flat_digester, reject_executable_flat) = match extra_hash {
+        DiskExtraHash::Flat(algo) => (Some(NixHashDigester::new(algo)), false),
+        DiskExtraHash::FlatFod(algo) => (Some(NixHashDigester::new(algo)), true),
+        _ => (None, false),
     };
 
     let scanner = (!refscan_needles.is_empty())
@@ -145,6 +315,7 @@ pub fn scan_and_hash_path_sync(
             path,
             nar_node,
             true,
+            reject_executable_flat,
             &mut scan_state,
             &mut flat_digester,
             &mut io_buf,
@@ -157,9 +328,12 @@ pub fn scan_and_hash_path_sync(
 
     let extra_hash_val = match extra_hash {
         DiskExtraHash::None => None,
-        DiskExtraHash::Flat(_) => flat_digester.map(NixHashDigester::finalize),
+        DiskExtraHash::Flat(_) | DiskExtraHash::FlatFod(_) => {
+            flat_digester.map(NixHashDigester::finalize)
+        }
         DiskExtraHash::Recursive(HashAlgo::Sha256) => Some(NixHash::Sha256(nar_sha256)),
         DiskExtraHash::Recursive(_) => hasher.extra_recursive.map(NixHashDigester::finalize),
+        DiskExtraHash::Git(algo) => Some(git_hash_path(path, algo)?),
     };
 
     let matched_needles = scanner
@@ -195,6 +369,7 @@ fn write_fs_to_nar_node<W: Write>(
     path: &Path,
     nar_node: nar_writer::Node<'_, W>,
     is_root: bool,
+    reject_executable_flat: bool,
     scan_state: &mut Option<ScanState<'_>>,
     flat_digester: &mut Option<NixHashDigester>,
     io_buf: &mut [u8],
@@ -219,8 +394,8 @@ fn write_fs_to_nar_node<W: Write>(
     }
 
     if ft.is_file() {
-        let executable = (meta.permissions().mode() & 0o100) != 0;
-        if is_root && flat_digester.is_some() && executable {
+        let executable = is_nix_executable(meta.permissions().mode());
+        if is_root && flat_digester.is_some() && reject_executable_flat && executable {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "fixed-output derivation with flat outputHashMode produced a non-regular or executable output",
@@ -281,6 +456,7 @@ fn write_fs_to_nar_node<W: Write>(
                 &child_path,
                 child_node,
                 false,
+                reject_executable_flat,
                 scan_state,
                 flat_digester,
                 io_buf,
@@ -337,6 +513,7 @@ where
 
     let mut flat_digester = match expected_cahash {
         Some(CAHash::Flat(h)) => Some(NixHashDigester::new(h.algo())),
+        Some(CAHash::Text(_)) => Some(NixHashDigester::new(HashAlgo::Sha256)),
         _ => None,
     };
 
@@ -392,7 +569,36 @@ where
                 });
             }
         }
-        _ => {}
+        Some(CAHash::Text(expected)) => {
+            let Some(d) = flat_digester else {
+                remove_tree_best_effort(dest);
+                return Err(NarIngestionError::TypeMismatch);
+            };
+            let actual = d.finalize();
+            let expected_hash = NixHash::Sha256(*expected);
+            if actual != expected_hash {
+                remove_tree_best_effort(dest);
+                return Err(NarIngestionError::HashMismatch {
+                    expected: expected_hash,
+                    actual,
+                });
+            }
+        }
+        Some(CAHash::Git(expected)) => {
+            let dest_owned = dest.to_path_buf();
+            let algo = expected.algo();
+            let actual = tokio::task::spawn_blocking(move || git_hash_path(&dest_owned, algo))
+                .await
+                .map_err(io::Error::other)??;
+            if actual != *expected {
+                remove_tree_best_effort(dest);
+                return Err(NarIngestionError::HashMismatch {
+                    expected: expected.clone(),
+                    actual,
+                });
+            }
+        }
+        None => {}
     }
 
     Ok((nar_sha256, nar_size))
@@ -421,6 +627,9 @@ fn extract_nar_node<'a, 'r>(
                 executable,
                 mut reader,
             } => {
+                if is_root && flat_digester.is_some() && executable {
+                    return Err(NarIngestionError::TypeMismatch);
+                }
                 let mut file = tokio::fs::File::create(dest).await?;
                 let mut buf = vec![0u8; IO_BUF_SIZE];
                 loop {
@@ -517,7 +726,15 @@ pub fn stream_disk_path_as_nar(
         let mut io_buf = vec![0u8; IO_BUF_SIZE];
         let res = (|| -> io::Result<()> {
             let nar_node = nar_writer::open(&mut writer)?;
-            write_fs_to_nar_node(&path, nar_node, true, &mut None, &mut None, &mut io_buf)?;
+            write_fs_to_nar_node(
+                &path,
+                nar_node,
+                true,
+                false,
+                &mut None,
+                &mut None,
+                &mut io_buf,
+            )?;
             writer.flush()?;
             Ok(())
         })();
@@ -613,12 +830,20 @@ mod tests {
             Some(HashAlgo::Sha512.digest_bytes(&nar))
         );
 
-        // Executable regular file must be rejected in Flat mode
+        // Executable regular file must be rejected in FlatFod mode, but allowed in Flat mode (add-file)
         fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
-        let err = scan_and_hash_path(f, vec![], DiskExtraHash::Flat(HashAlgo::Sha256))
+        let err = scan_and_hash_path(f.clone(), vec![], DiskExtraHash::FlatFod(HashAlgo::Sha256))
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let add_file_flat = scan_and_hash_path(f, vec![], DiskExtraHash::Flat(HashAlgo::Sha256))
+            .await
+            .unwrap();
+        assert_eq!(
+            add_file_flat.extra_hash,
+            Some(HashAlgo::Sha256.digest_bytes(payload))
+        );
     }
 
     #[tokio::test]

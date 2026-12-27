@@ -13,6 +13,7 @@ pub enum CAHash {
     Flat(NixHash),  // "fixed flat"
     Nar(NixHash),   // "fixed recursive"
     Text([u8; 32]), // "text", only supports sha256
+    Git(NixHash),   // "fixed git"
 }
 
 /// Representation for the supported hash modes.
@@ -21,6 +22,7 @@ pub enum HashMode {
     Flat,
     Nar,
     Text,
+    Git,
 }
 
 impl CAHash {
@@ -29,6 +31,7 @@ impl CAHash {
             CAHash::Flat(ref digest) => Cow::Borrowed(digest),
             CAHash::Nar(ref digest) => Cow::Borrowed(digest),
             CAHash::Text(digest) => Cow::Owned(NixHash::Sha256(digest)),
+            CAHash::Git(ref digest) => Cow::Borrowed(digest),
         }
     }
 
@@ -37,13 +40,15 @@ impl CAHash {
             CAHash::Flat(_) => HashMode::Flat,
             CAHash::Nar(_) => HashMode::Nar,
             CAHash::Text(_) => HashMode::Text,
+            CAHash::Git(_) => HashMode::Git,
         }
     }
 
     /// Constructs a [CAHash] from the textual representation,
-    /// which is one of the three:
+    /// which is one of:
     /// - `text:sha256:$nixbase32sha256digest`
     /// - `fixed:r:$algo:$nixbase32digest`
+    /// - `fixed:git:$algo:$nixbase32digest`
     /// - `fixed:$algo:$nixbase32digest`
     ///
     /// These formats are used in NARInfo, for example.
@@ -59,6 +64,8 @@ impl CAHash {
             "fixed" => {
                 if let Some(s) = s.strip_prefix("r:") {
                     NixHash::from_nix_nixbase32(s).map(CAHash::Nar)
+                } else if let Some(s) = s.strip_prefix("git:") {
+                    NixHash::from_nix_nixbase32(s).map(CAHash::Git)
                 } else {
                     NixHash::from_nix_nixbase32(s).map(CAHash::Flat)
                 }
@@ -86,6 +93,12 @@ impl std::fmt::Display for CAHash {
                 NixHash::Sha512(h) => ("fixed:r:sha512", &h[..]),
             },
             CAHash::Text(h) => ("text:sha256", &h[..]),
+            CAHash::Git(h) => match h {
+                NixHash::Md5(h) => ("fixed:git:md5", &h[..]),
+                NixHash::Sha1(h) => ("fixed:git:sha1", &h[..]),
+                NixHash::Sha256(h) => ("fixed:git:sha256", &h[..]),
+                NixHash::Sha512(h) => ("fixed:git:sha512", &h[..]),
+            },
         };
 
         write!(f, "{}:{}", algo, nixbase32::encode(hash))

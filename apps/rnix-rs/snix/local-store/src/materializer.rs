@@ -136,7 +136,7 @@ pub fn make_readonly_recursive(path: &Path) -> io::Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555))?;
     } else if meta.is_file() {
         let mode = meta.permissions().mode();
-        let ro_mode = if mode & 0o111 != 0 { 0o555 } else { 0o444 };
+        let ro_mode = if mode & 0o100 != 0 { 0o555 } else { 0o444 };
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(ro_mode))?;
     }
     Ok(())

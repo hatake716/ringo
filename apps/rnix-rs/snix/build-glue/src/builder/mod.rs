@@ -123,7 +123,9 @@ pub(crate) fn derivation_into_build_request_from_metadata<D: Into<UnverifiedDeri
         environment_vars,
         inputs: build_inputs,
         local_input_names,
-        inputs_dir: nix_compat::store_path::STORE_DIR[1..].into(),
+        inputs_dir: nix_compat::store_path::current_store_dir()
+            .trim_start_matches('/')
+            .into(),
         constraints,
         working_dir: "build".into(),
         scratch_paths: vec![
@@ -133,7 +135,9 @@ pub(crate) fn derivation_into_build_request_from_metadata<D: Into<UnverifiedDeri
             // (throwing away the /nix/store/aaaa post-build),
             // not because it's a sane thing to do.
             // FUTUREWORK: check if nothing exploits this.
-            "nix/store".into(),
+            nix_compat::store_path::current_store_dir()
+                .trim_start_matches('/')
+                .into(),
         ],
         additional_files,
     };

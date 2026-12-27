@@ -26,6 +26,86 @@ pub fn value_to_xml<W: Write>(mut writer: W, value: &Value) -> Result<NixContext
     Ok(emitter.into_context())
 }
 
+fn format_xml_float(f: f64) -> String {
+    if f == 0.0 {
+        return if f.is_sign_negative() {
+            "-0".to_string()
+        } else {
+            "0".to_string()
+        };
+    }
+    if f.is_nan() {
+        return "nan".to_string();
+    }
+    if f.is_infinite() {
+        return if f.is_sign_negative() {
+            "-inf".to_string()
+        } else {
+            "inf".to_string()
+        };
+    }
+
+    let mut out = String::new();
+    if f.is_sign_negative() {
+        out.push('-');
+    }
+
+    let sci = format!("{:.5e}", f.abs());
+    let (mantissa, exp_str) = sci
+        .split_once('e')
+        .expect("scientific float formatting contains 'e'");
+    let exp10: i32 = exp_str.parse().expect("valid exponent");
+    let mut digits = String::with_capacity(mantissa.len());
+    for ch in mantissa.chars() {
+        if ch != '.' {
+            digits.push(ch);
+        }
+    }
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
+    }
+
+    if !(-4..6).contains(&exp10) {
+        out.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        if exp10 >= 0 {
+            out.push('+');
+        } else {
+            out.push('-');
+        }
+        let abs_exp = exp10.unsigned_abs();
+        if abs_exp < 10 {
+            out.push('0');
+        }
+        out.push_str(&abs_exp.to_string());
+    } else {
+        let k = digits.len() as i32;
+        let n = exp10 + 1;
+        if n <= 0 {
+            out.push_str("0.");
+            for _ in 0..(-n) {
+                out.push('0');
+            }
+            out.push_str(&digits);
+        } else if n >= k {
+            out.push_str(&digits);
+            for _ in 0..(n - k) {
+                out.push('0');
+            }
+        } else {
+            let split = n as usize;
+            out.push_str(&digits[..split]);
+            out.push('.');
+            out.push_str(&digits[split..]);
+        }
+    }
+    out
+}
+
 fn write_typed_value<W: Write, V: ToString>(
     w: &mut XmlEmitter<W>,
     name_unescaped: &str,
@@ -86,7 +166,7 @@ fn value_variant_to_xml<W: Write>(w: &mut XmlEmitter<W>, value: &Value) -> Resul
 
         Value::Bool(b) => return write_typed_value(w, "bool", b),
         Value::Integer(i) => return write_typed_value(w, "int", i),
-        Value::Float(f) => return write_typed_value(w, "float", f),
+        Value::Float(f) => return write_typed_value(w, "float", format_xml_float(*f)),
         Value::String(s) => {
             if let Some(context) = s.context() {
                 w.extend_context(context.iter().cloned());
@@ -391,5 +471,37 @@ mod tests {
             xml_output.contains("<function>"),
             "XML should contain a function element"
         );
+    }
+
+    #[test]
+    fn xml_float_formatting_matches_cpp_nix() {
+        let cases = [
+            (0.0, "0"),
+            (-0.0, "-0"),
+            (1.0, "1"),
+            (1.5, "1.5"),
+            (0.1, "0.1"),
+            (1.0e-4, "0.0001"),
+            (1.0e-5, "1e-05"),
+            (1.0e-6, "1e-06"),
+            (1.0e5, "100000"),
+            (1.0e6, "1e+06"),
+            (1.0e15, "1e+15"),
+            (1.0e20, "1e+20"),
+            (0.123456789, "0.123457"),
+            (-0.123456789, "-0.123457"),
+            (123456.789, "123457"),
+            (1234567.89, "1.23457e+06"),
+            (0.0001234567, "0.000123457"),
+            (9.999999e-5, "0.0001"),
+            (999999.0, "999999"),
+            (1000000.0, "1e+06"),
+            (0.00009999999, "0.0001"),
+            (-0.00001, "-1e-05"),
+            (-1.0e6, "-1e+06"),
+        ];
+        for (val, expected) in cases {
+            assert_eq!(super::format_xml_float(val), expected, "for float {val:?}");
+        }
     }
 }

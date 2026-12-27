@@ -159,11 +159,11 @@ pub fn convert_hash(
 
     match to_format {
         "base16" => Ok(HEXLOWER.encode(&digest)),
-        "nix32" => Ok(nixbase32_encode(&digest)),
+        "nix32" | "base32" => Ok(nixbase32_encode(&digest)),
         "base64" => Ok(data_encoding::BASE64.encode(&digest)),
         "sri" => Ok(format!("{algo}-{}", data_encoding::BASE64.encode(&digest))),
         other => Err(ErrorKind::InvalidHash(format!(
-            "invalid hash format '{other}', expected one of: base16, nix32, base64, sri"
+            "invalid hash format '{other}', expected one of: base16, base32, nix32, base64, sri"
         ))),
     }
 }

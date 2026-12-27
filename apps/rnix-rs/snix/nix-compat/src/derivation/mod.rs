@@ -106,7 +106,7 @@ mod tests;
 pub use crate::nixhash::{CAHash, NixHash};
 pub use builder::DerivationBuilder;
 pub use errors::DerivationError;
-pub use hdm_lookup::{HashDerivationModuloLookup, lookup_fn};
+pub use hdm_lookup::{HashDerivationModuloLookup, HdmLookup, lookup_fn};
 pub use output::{OutputHash, OutputHashMode};
 pub use output_name::{OutputName, ParseOutputNameError};
 #[doc(inline)]
@@ -320,13 +320,21 @@ impl UnverifiedDerivation {
         .to_owned())
     }
 
+    /// Returns `true` if this derivation's outputs do not have a static HDM
+    /// (floating CA, impure, or deferred).
+    pub fn is_deferred_hdm(&self) -> bool {
+        self.outputs.is_floating_ca() || self.outputs.is_impure() || self.outputs.is_deferred()
+    }
+
     /// Returns the FOD digest, if the derivation is fixed-output, or None if
     /// it's not.
     pub fn fod_digest(&self) -> Option<Sha256> {
         let (out_output_hash, out_output_path) = self.outputs.as_fixed_output()?;
+        let store_dir = store_path::current_store_dir();
 
-        Some(store_path::fod_digest(
-            out_output_hash.mode == OutputHashMode::Recursive,
+        Some(store_path::fod_digest_in(
+            &store_dir,
+            out_output_hash.mode,
             &out_output_hash.hash,
             Some(out_output_path.as_ref()),
         ))

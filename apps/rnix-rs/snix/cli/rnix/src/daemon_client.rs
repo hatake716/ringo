@@ -23,7 +23,7 @@ use nix_compat::nix_daemon::types::{
 use nix_compat::nix_daemon::worker_protocol::{
     ClientSettings, Operation, STDERR_LAST,
 };
-use nix_compat::nixhash::{CAHash, NixHash};
+use nix_compat::nixhash::CAHash;
 use nix_compat::store_path::StorePath;
 use nix_compat::wire::ProtocolVersion;
 use nix_compat::wire::de::{NixRead, NixReader};
@@ -585,6 +585,32 @@ impl DaemonClient {
         c.read_stderr_until_last().await?;
         c.reader.read_value::<bool>().await
     }
+
+    pub async fn ingest_nar_from_path(
+        &self,
+        path: &StorePath,
+        nar_size: u64,
+        blob_engine: Arc<dyn BlobEngine>,
+        directory_service: Arc<dyn DirectoryService>,
+    ) -> io::Result<(Node, [u8; 32], u64)> {
+        let mut c = self.conn.lock().await;
+        c.writer.write_value(&Operation::NarFromPath).await?;
+        c.writer.write_value(path).await?;
+        c.writer.flush().await?;
+        c.read_stderr_until_last().await?;
+        let mut limited = (&mut c.reader).take(nar_size);
+        let (node, sha256, read_size) = snix_store::nar::ingest_nar_and_hash(
+            blob_engine,
+            directory_service,
+            &mut limited,
+            &None,
+        )
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))?;
+        let mut drain = tokio::io::sink();
+        tokio::io::copy(&mut limited, &mut drain).await?;
+        Ok((node, sha256, read_size))
+    }
 }
 
 const MAX_DAEMON_PATH_INFO_CACHE: usize = 64;
@@ -707,17 +733,37 @@ impl DaemonPathInfoService {
             return Ok(None);
         };
         let disk_path = self.local_store.real_path(&sp);
-        if !disk_path.exists() && !disk_path.is_symlink() {
-            return Ok(None);
-        }
-        let node = snix_castore::import::fs::ingest_path::<_, _, _, &[u8]>(
-            self.blob_engine.clone(),
-            self.directory_service.clone(),
-            &disk_path,
-            None,
-        )
-        .await
-        .map_err(|e| io::Error::other(e.to_string()))?;
+        let node = if disk_path.exists() || disk_path.is_symlink() {
+            snix_castore::import::fs::ingest_path::<_, _, _, &[u8]>(
+                self.blob_engine.clone(),
+                self.directory_service.clone(),
+                &disk_path,
+                None,
+            )
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?
+        } else {
+            let (node, nar_sha256, nar_size) = self
+                .daemon
+                .ingest_nar_from_path(
+                    &sp,
+                    info.nar_size,
+                    self.blob_engine.clone(),
+                    self.directory_service.clone(),
+                )
+                .await
+                .map_err(PathInfoError::from)?;
+            if nar_size != info.nar_size || nar_sha256 != *info.nar_hash {
+                return Err(PathInfoError::from(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "NarFromPath hash/size mismatch for '{}'",
+                        sp.to_absolute_path()
+                    ),
+                )));
+            }
+            node
+        };
 
         let pi = PathInfo {
             store_path: sp,
@@ -747,13 +793,7 @@ impl PathInfoService for DaemonPathInfoService {
     }
 
     async fn get_metadata(&self, digest: [u8; 20]) -> Result<Option<PathMetadata>, PathInfoError> {
-        if let Some(cached) = self.meta_cache.read().get(&digest).cloned()
-            && self
-                .local_store
-                .real_path(&cached.store_path)
-                .symlink_metadata()
-                .is_ok()
-        {
+        if let Some(cached) = self.meta_cache.read().get(&digest).cloned() {
             return Ok(Some(cached));
         }
         if let Some(cached) = self.cache.read().get(&digest).cloned() {
@@ -770,10 +810,6 @@ impl PathInfoService for DaemonPathInfoService {
         else {
             return Ok(None);
         };
-        let disk_path = self.local_store.real_path(&sp);
-        if disk_path.symlink_metadata().is_err() {
-            return Ok(None);
-        }
         let meta = PathMetadata {
             store_path: sp,
             references: info.references,
@@ -833,20 +869,34 @@ impl PathInfoService for DaemonPathInfoService {
                 .add_text_to_store(name, &bytes, &meta.references)
                 .await
                 .map_err(PathInfoError::from)?;
-        } else if matches!(meta.ca, Some(CAHash::Flat(NixHash::Sha256(_)))) {
+        } else if let Some(CAHash::Flat(h)) = &meta.ca {
+            let cam_str = format!("fixed:{}", h.algo());
             let mut file = tokio::fs::File::open(&src_path).await?;
             self.daemon
-                .add_to_store_framed(name, "fixed:sha256", &meta.references, &mut file)
+                .add_to_store_framed(name, &cam_str, &meta.references, &mut file)
                 .await
                 .map_err(PathInfoError::from)?;
         } else {
             let mut nar_reader = stream_disk_path_as_nar(src_path)?;
             match &meta.ca {
-                Some(CAHash::Nar(NixHash::Sha256(_))) => {
+                Some(CAHash::Nar(h)) => {
+                    let cam_str = format!("fixed:r:{}", h.algo());
                     self.daemon
                         .add_to_store_framed(
                             name,
-                            "fixed:r:sha256",
+                            &cam_str,
+                            &meta.references,
+                            &mut nar_reader,
+                        )
+                        .await
+                        .map_err(PathInfoError::from)?;
+                }
+                Some(CAHash::Git(h)) => {
+                    let cam_str = format!("fixed:git:{}", h.algo());
+                    self.daemon
+                        .add_to_store_framed(
+                            name,
+                            &cam_str,
                             &meta.references,
                             &mut nar_reader,
                         )
@@ -905,7 +955,8 @@ impl PathInfoService for DaemonPathInfoService {
                 .add_text_to_store(name, &bytes, &path_info.references)
                 .await
                 .map_err(PathInfoError::from)?;
-        } else if matches!(path_info.ca, Some(CAHash::Flat(NixHash::Sha256(_)))) {
+        } else if let Some(CAHash::Flat(h)) = &path_info.ca {
+            let cam_str = format!("fixed:{}", h.algo());
             let bytes = self
                 .read_regular_file_bytes(&path_info.node, "flat")
                 .await?;
@@ -914,7 +965,7 @@ impl PathInfoService for DaemonPathInfoService {
             self.daemon
                 .add_to_store_framed(
                     name,
-                    "fixed:sha256",
+                    &cam_str,
                     &path_info.references,
                     &mut cursor,
                 )
@@ -930,12 +981,26 @@ impl PathInfoService for DaemonPathInfoService {
             .map_err(|e| io::Error::other(e.to_string()))?;
 
             match &path_info.ca {
-                Some(CAHash::Nar(NixHash::Sha256(_))) => {
+                Some(CAHash::Nar(h)) => {
+                    let cam_str = format!("fixed:r:{}", h.algo());
                     let name: &str = path_info.store_path.name().as_ref();
                     self.daemon
                         .add_to_store_framed(
                             name,
-                            "fixed:r:sha256",
+                            &cam_str,
+                            &path_info.references,
+                            &mut nar_reader,
+                        )
+                        .await
+                        .map_err(PathInfoError::from)?;
+                }
+                Some(CAHash::Git(h)) => {
+                    let cam_str = format!("fixed:git:{}", h.algo());
+                    let name: &str = path_info.store_path.name().as_ref();
+                    self.daemon
+                        .add_to_store_framed(
+                            name,
+                            &cam_str,
                             &path_info.references,
                             &mut nar_reader,
                         )

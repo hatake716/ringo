@@ -61,6 +61,7 @@ pub use builtin_macros;
 use smol_str::SmolStr;
 
 pub use crate::value::{Builtin, CoercionKind, NixAttrs, NixList, NixString, Value};
+pub use crate::value::json::to_nix_json_string;
 
 pub(crate) const REPL_LOCATION: &str = "[code]";
 

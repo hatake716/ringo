@@ -55,6 +55,10 @@ pub fn fetchurl_derivation_to_fetch(drv: &UnverifiedDerivation) -> Result<Option
             url,
             hash: hash.to_owned(),
         },
+        OutputHash {
+            mode: OutputHashMode::Text | OutputHashMode::Git,
+            ..
+        } => return Err(Error::NoFOD),
     }))
 }
 

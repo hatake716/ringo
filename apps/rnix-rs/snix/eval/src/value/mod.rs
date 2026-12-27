@@ -17,7 +17,7 @@ mod arbitrary;
 mod attrs;
 mod builtin;
 mod function;
-mod json;
+pub mod json;
 mod list;
 mod path;
 mod string;

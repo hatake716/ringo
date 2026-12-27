@@ -23,11 +23,11 @@ use nix_compat::{
         },
     },
     nixbase32,
-    nixhash::{CAHash, CAHashMode, NixHash},
+    nixhash::{CAHash, HashAlgo, NixHash, NixHashDigester},
     realisation::{DrvOutput, Realisation},
     store_path::{
-        StorePath, StorePathName, build_ca_path, build_text_path,
-        build_text_path_from_content_digest,
+        StorePath, StorePathName, build_ca_path, build_git_ca_path, build_text_path,
+        build_text_path_from_content_digest, current_store_dir, verify_ca_path_in,
     },
 };
 use parking_lot::RwLock;
@@ -38,8 +38,9 @@ use snix_build_glue::scheduler::{BuildScheduler, SchedulerConfig};
 use snix_castore::{Node, blob_engine::BlobEngine, directoryservice::DirectoryService};
 use snix_store::{
     nar::{
-        DiskExtraHash, NarCalculationService, NarIngestionError, extract_nar_to_disk_and_hash,
-        ingest_nar_and_hash, scan_and_hash_path, stream_disk_path_as_nar,
+        DiskExtraHash, FsHashMode, NarCalculationService, NarIngestionError, compute_fs_hash,
+        extract_nar_to_disk_and_hash, git_hash_path, ingest_nar, ingest_nar_and_hash,
+        scan_and_hash_path, stream_disk_path_as_nar,
     },
     path_info::{DiskTransferMode, PathInfo, PathMetadata},
     pathinfoservice::PathInfoService,
@@ -295,37 +296,83 @@ async fn read_prefix_up_to<R: tokio::io::AsyncRead + Unpin>(
     Ok(filled)
 }
 
-async fn sha256_regular_file(path: &Path) -> Result<[u8; 32]> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CamMode {
+    Text,
+    Flat,
+    Recursive,
+    Git,
+}
+
+fn parse_cam_str(cam_str: &str) -> Result<(CamMode, HashAlgo)> {
+    if cam_str == "text:sha256" {
+        return Ok((CamMode::Text, HashAlgo::Sha256));
+    }
+    if let Some(rest) = cam_str.strip_prefix("fixed:r:") {
+        let algo = rest.parse::<HashAlgo>().map_err(|e| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                format!("invalid cam_str '{cam_str}': {e}"),
+            )
+        })?;
+        return Ok((CamMode::Recursive, algo));
+    }
+    if let Some(rest) = cam_str.strip_prefix("fixed:git:") {
+        let algo = rest.parse::<HashAlgo>().map_err(|e| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                format!("invalid cam_str '{cam_str}': {e}"),
+            )
+        })?;
+        return Ok((CamMode::Git, algo));
+    }
+    if let Some(rest) = cam_str.strip_prefix("fixed:") {
+        let algo = rest.parse::<HashAlgo>().map_err(|e| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                format!("invalid cam_str '{cam_str}': {e}"),
+            )
+        })?;
+        return Ok((CamMode::Flat, algo));
+    }
+    Err(Error::new(
+        ErrorKind::InvalidInput,
+        format!("unsupported content-address method '{cam_str}'"),
+    ))
+}
+
+async fn hash_regular_file(path: &Path, algo: HashAlgo) -> Result<NixHash> {
     let mut f = tokio::fs::File::open(path).await?;
-    let mut hasher = Sha256::new();
+    let mut digester = NixHashDigester::new(algo);
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = f.read(&mut buf).await?;
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
+        digester.update(&buf[..n]);
     }
-    Ok(hasher.finalize().into())
+    Ok(digester.finalize())
 }
 
-async fn stream_to_file_and_sha256<R: tokio::io::AsyncRead + Unpin>(
+async fn stream_to_file_and_hash<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     out_path: &Path,
-) -> Result<[u8; 32]> {
+    algo: HashAlgo,
+) -> Result<NixHash> {
     let mut f = tokio::fs::File::create(out_path).await?;
-    let mut hasher = Sha256::new();
+    let mut digester = NixHashDigester::new(algo);
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = reader.read(&mut buf).await?;
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
+        digester.update(&buf[..n]);
         f.write_all(&buf[..n]).await?;
     }
     f.flush().await?;
-    Ok(hasher.finalize().into())
+    Ok(digester.finalize())
 }
 
 async fn read_regular_node_bytes(
@@ -485,22 +532,20 @@ impl NixDaemonIO for SnixDaemon {
                 ));
             }
 
+            let mut references = info.info.references;
+            references.sort();
+            references.dedup();
+
             if let Some(cahash) = &info.info.ca {
-                let actual_path = build_ca_path(
-                    info.path.name(),
-                    cahash.mode() == CAHashMode::Nar,
-                    &cahash.hash(),
-                    info.info.references.iter().map(|p| p.as_ref()),
-                    false,
-                );
-                if actual_path != info.path.as_ref() {
+                let store_dir = current_store_dir();
+                if !verify_ca_path_in(&store_dir, info.path.as_ref(), cahash, &references) {
                     return Err(Error::other("path mismatch"));
                 }
             }
 
             let meta = PathMetadata {
                 store_path: info.path.clone(),
-                references: info.info.references,
+                references,
                 nar_size,
                 nar_sha256,
                 signatures: info.info.signatures,
@@ -539,16 +584,13 @@ impl NixDaemonIO for SnixDaemon {
             ));
         }
 
-        if let Some(cahash) = &info.info.ca {
-            let actual_path = build_ca_path(
-                info.path.name(),
-                cahash.mode() == CAHashMode::Nar,
-                &cahash.hash(),
-                info.info.references.iter().map(|p| p.as_ref()),
-                false,
-            );
+        let mut references = info.info.references;
+        references.sort();
+        references.dedup();
 
-            if actual_path != info.path.as_ref() {
+        if let Some(cahash) = &info.info.ca {
+            let store_dir = current_store_dir();
+            if !verify_ca_path_in(&store_dir, info.path.as_ref(), cahash, &references) {
                 return Err(Error::other("path mismatch"));
             }
         }
@@ -556,7 +598,7 @@ impl NixDaemonIO for SnixDaemon {
         let path_info = PathInfo {
             store_path: info.path,
             node: root_node,
-            references: info.info.references,
+            references,
             nar_size,
             nar_sha256,
             signatures: info.info.signatures,
@@ -587,86 +629,120 @@ impl NixDaemonIO for SnixDaemon {
         let sp_name = StorePathName::from_str(name)
             .map_err(|e| Error::new(ErrorKind::InvalidInput, format!("invalid store path name '{name}': {e}")))?;
 
-        let is_text = cam_str.starts_with("text:");
-        let is_flat = cam_str.starts_with("fixed:") && !cam_str.starts_with("fixed:r:");
+        let (cam_mode, algo) = parse_cam_str(cam_str)?;
+        let mut references = refs;
+        references.sort();
+        references.dedup();
+        let is_text = cam_mode == CamMode::Text;
 
         if let Some(ref local) = self.local_store {
             let staging = DaemonStagingDir::new(local.store_dir())?;
             let out_path = staging.path().join("out");
 
-            let (nar_sha256, nar_size, store_path, ca) = if is_text || is_flat {
-                let mut prefix = [0u8; 24];
-                let n = read_prefix_up_to(reader, &mut prefix).await?;
-                let mut chained = std::io::Cursor::new(prefix[..n].to_vec()).chain(reader);
+            let (nar_sha256, nar_size, store_path, ca) = match cam_mode {
+                CamMode::Text | CamMode::Flat => {
+                    let mut prefix = [0u8; 24];
+                    let n = read_prefix_up_to(reader, &mut prefix).await?;
+                    let mut chained = std::io::Cursor::new(prefix[..n].to_vec()).chain(reader);
 
-                let (nar_sha256, nar_size, flat_sha) = if n == 24 && &prefix == NAR_MAGIC {
+                    let (nar_sha256, nar_size, flat_hash) = if n == 24 && &prefix == NAR_MAGIC {
+                        let (nar_sha256, nar_size) =
+                            extract_nar_to_disk_and_hash(&mut chained, &out_path, &None)
+                                .await
+                                .map_err(|e| match e {
+                                    NarIngestionError::Io(io_err) => io_err,
+                                    other => Error::other(other.to_string()),
+                                })?;
+                        let meta = tokio::fs::symlink_metadata(&out_path).await?;
+                        if !meta.is_file() {
+                            let mode_label = if is_text { "text" } else { "flat" };
+                            return Err(Error::new(
+                                ErrorKind::InvalidInput,
+                                format!("AddToStore {mode_label} mode requires a regular file"),
+                            ));
+                        }
+                        let flat_hash = hash_regular_file(&out_path, algo).await?;
+                        (nar_sha256, nar_size, flat_hash)
+                    } else {
+                        let flat_hash =
+                            stream_to_file_and_hash(&mut chained, &out_path, algo).await?;
+                        let scan =
+                            scan_and_hash_path(out_path.clone(), vec![], DiskExtraHash::None)
+                                .await?;
+                        (scan.nar_sha256, scan.nar_size, flat_hash)
+                    };
+
+                    let (store_path, ca) = if is_text {
+                        let NixHash::Sha256(flat_sha) = flat_hash else {
+                            return Err(Error::new(
+                                ErrorKind::InvalidInput,
+                                "text hashing only supports sha256",
+                            ));
+                        };
+                        let sp = build_text_path_from_content_digest(
+                            sp_name,
+                            flat_sha,
+                            references.iter().map(|r| r.as_ref()),
+                        )
+                        .to_owned();
+                        (sp, CAHash::Text(flat_sha))
+                    } else {
+                        let sp = build_ca_path(
+                            sp_name,
+                            false,
+                            &flat_hash,
+                            references.iter().map(|r| r.as_ref()),
+                            false,
+                        )
+                        .to_owned();
+                        (sp, CAHash::Flat(flat_hash))
+                    };
+                    (nar_sha256, nar_size, store_path, ca)
+                }
+                CamMode::Recursive => {
                     let (nar_sha256, nar_size) =
-                        extract_nar_to_disk_and_hash(&mut chained, &out_path, &None)
+                        extract_nar_to_disk_and_hash(reader, &out_path, &None)
                             .await
                             .map_err(|e| match e {
                                 NarIngestionError::Io(io_err) => io_err,
                                 other => Error::other(other.to_string()),
                             })?;
-                    let meta = tokio::fs::symlink_metadata(&out_path).await?;
-                    if !meta.is_file() {
-                        let mode_label = if is_text { "text" } else { "flat" };
-                        return Err(Error::new(
-                            ErrorKind::InvalidInput,
-                            format!("AddToStore {mode_label} mode requires a regular file"),
-                        ));
-                    }
-                    let flat_sha = sha256_regular_file(&out_path).await?;
-                    (nar_sha256, nar_size, flat_sha)
-                } else {
-                    let flat_sha = stream_to_file_and_sha256(&mut chained, &out_path).await?;
-                    let scan =
-                        scan_and_hash_path(out_path.clone(), vec![], DiskExtraHash::None).await?;
-                    (scan.nar_sha256, scan.nar_size, flat_sha)
-                };
-
-                let (store_path, ca) = if is_text {
-                    let sp = build_text_path_from_content_digest(
-                        sp_name,
-                        flat_sha,
-                        refs.iter().map(|r| r.as_ref()),
-                    )
-                    .to_owned();
-                    (sp, CAHash::Text(flat_sha))
-                } else {
-                    let h = NixHash::Sha256(flat_sha);
+                    let h = if algo == HashAlgo::Sha256 {
+                        NixHash::Sha256(nar_sha256)
+                    } else {
+                        let p_clone = out_path.clone();
+                        tokio::task::spawn_blocking(move || {
+                            compute_fs_hash(&p_clone, FsHashMode::Recursive, algo)
+                        })
+                        .await
+                        .map_err(Error::other)??
+                    };
                     let sp = build_ca_path(
                         sp_name,
-                        false,
+                        true,
                         &h,
-                        refs.iter().map(|r| r.as_ref()),
+                        references.iter().map(|r| r.as_ref()),
                         false,
                     )
                     .to_owned();
-                    (sp, CAHash::Flat(h))
-                };
-                (nar_sha256, nar_size, store_path, ca)
-            } else {
-                let (nar_sha256, nar_size) = extract_nar_to_disk_and_hash(reader, &out_path, &None)
-                    .await
-                    .map_err(|e| match e {
-                        NarIngestionError::Io(io_err) => io_err,
-                        other => Error::other(other.to_string()),
-                    })?;
-                let h = NixHash::Sha256(nar_sha256);
-                let sp = build_ca_path(
-                    sp_name,
-                    true,
-                    &h,
-                    refs.iter().map(|r| r.as_ref()),
-                    false,
-                )
-                .to_owned();
-                (nar_sha256, nar_size, sp, CAHash::Nar(h))
+                    (nar_sha256, nar_size, sp, CAHash::Nar(h))
+                }
+                CamMode::Git => {
+                    let (nar_sha256, nar_size) =
+                        extract_nar_to_disk_and_hash(reader, &out_path, &None)
+                            .await
+                            .map_err(|e| match e {
+                                NarIngestionError::Io(io_err) => io_err,
+                                other => Error::other(other.to_string()),
+                            })?;
+                    let p_clone = out_path.clone();
+                    let h = tokio::task::spawn_blocking(move || git_hash_path(&p_clone, algo))
+                        .await
+                        .map_err(Error::other)??;
+                    let sp = build_git_ca_path(sp_name, &h).to_owned();
+                    (nar_sha256, nar_size, sp, CAHash::Git(h))
+                }
             };
-
-            let mut references = refs;
-            references.sort();
-            references.dedup();
 
             let meta = PathMetadata {
                 store_path: store_path.clone(),
@@ -704,81 +780,146 @@ impl NixDaemonIO for SnixDaemon {
             });
         }
 
-        let (root_node, nar_sha256, nar_size, raw_file_bytes) = if is_text || is_flat {
-            let mut payload = Vec::new();
-            tokio::io::AsyncReadExt::read_to_end(reader, &mut payload).await?;
-            if payload.starts_with(NAR_MAGIC) {
-                let mut cursor = std::io::Cursor::new(&payload);
+        let (root_node, nar_sha256, nar_size, raw_file_bytes, git_hash) = match cam_mode {
+            CamMode::Text | CamMode::Flat => {
+                let mut payload = Vec::new();
+                tokio::io::AsyncReadExt::read_to_end(reader, &mut payload).await?;
+                if payload.starts_with(NAR_MAGIC) {
+                    let mut cursor = std::io::Cursor::new(&payload);
+                    let (node, nar_sha256, nar_size) = ingest_nar_and_hash(
+                        self.build_scheduler.blob_engine.clone(),
+                        &self.build_scheduler.directory_service,
+                        &mut cursor,
+                        &None,
+                    )
+                    .await
+                    .map_err(|e| Error::other(e.to_string()))?;
+                    let raw = read_regular_node_bytes(
+                        &self.build_scheduler.blob_engine,
+                        &node,
+                        if is_text { "text" } else { "flat" },
+                    )
+                    .await?;
+                    (node, nar_sha256, nar_size, Some(raw), None)
+                } else {
+                    // C++ Nix sends raw un-NAR'd bytes when ingestion method is flat/text.
+                    let mut bw = self.build_scheduler.blob_engine.open_write().await;
+                    tokio::io::AsyncWriteExt::write_all(&mut bw, &payload).await?;
+                    let digest = bw.close().await.map_err(Error::other)?;
+                    let node = Node::File {
+                        digest,
+                        size: payload.len() as u64,
+                        executable: false,
+                    };
+                    let (nar_size, nar_sha256) = self
+                        .build_scheduler
+                        .nar_calculation_service
+                        .calculate_nar(&node)
+                        .await
+                        .map_err(Error::other)?;
+                    (node, nar_sha256, nar_size, Some(payload), None)
+                }
+            }
+            CamMode::Recursive => {
                 let (node, nar_sha256, nar_size) = ingest_nar_and_hash(
                     self.build_scheduler.blob_engine.clone(),
                     &self.build_scheduler.directory_service,
-                    &mut cursor,
+                    reader,
                     &None,
                 )
                 .await
                 .map_err(|e| Error::other(e.to_string()))?;
-                let raw = read_regular_node_bytes(
-                    &self.build_scheduler.blob_engine,
-                    &node,
-                    if is_text { "text" } else { "flat" },
-                )
-                .await?;
-                (node, nar_sha256, nar_size, Some(raw))
-            } else {
-                // C++ Nix sends raw un-NAR'd bytes when ingestion method is flat/text.
-                let mut bw = self.build_scheduler.blob_engine.open_write().await;
-                tokio::io::AsyncWriteExt::write_all(&mut bw, &payload).await?;
-                let digest = bw.close().await.map_err(Error::other)?;
-                let node = Node::File {
-                    digest,
-                    size: payload.len() as u64,
-                    executable: false,
-                };
-                let (nar_size, nar_sha256) = self
-                    .build_scheduler
-                    .nar_calculation_service
-                    .calculate_nar(&node)
-                    .await
-                    .map_err(Error::other)?;
-                (node, nar_sha256, nar_size, Some(payload))
+                (node, nar_sha256, nar_size, None, None)
             }
-        } else {
-            let (node, nar_sha256, nar_size) = ingest_nar_and_hash(
-                self.build_scheduler.blob_engine.clone(),
-                &self.build_scheduler.directory_service,
-                reader,
-                &None,
-            )
-            .await
-            .map_err(|e| Error::other(e.to_string()))?;
-            (node, nar_sha256, nar_size, None)
+            CamMode::Git => {
+                let staging = DaemonStagingDir::new(&std::env::temp_dir())?;
+                let out_path = staging.path().join("out");
+                let (nar_sha256, nar_size) =
+                    extract_nar_to_disk_and_hash(reader, &out_path, &None)
+                        .await
+                        .map_err(|e| match e {
+                            NarIngestionError::Io(io_err) => io_err,
+                            other => Error::other(other.to_string()),
+                        })?;
+                let p_clone = out_path.clone();
+                let gh = tokio::task::spawn_blocking(move || git_hash_path(&p_clone, algo))
+                    .await
+                    .map_err(Error::other)??;
+                let mut nar_reader = tokio::io::BufReader::new(stream_disk_path_as_nar(out_path)?);
+                let node = ingest_nar(
+                    self.build_scheduler.blob_engine.clone(),
+                    &self.build_scheduler.directory_service,
+                    &mut nar_reader,
+                )
+                .await
+                .map_err(|e| Error::other(e.to_string()))?;
+                (node, nar_sha256, nar_size, None, Some(gh))
+            }
         };
 
-        let (store_path, ca) = if is_text {
-            let raw = raw_file_bytes.as_deref().unwrap_or(&[]);
-            let sha: [u8; 32] = Sha256::digest(raw).into();
-            let sp = build_text_path_from_content_digest(
-                sp_name,
-                sha,
-                refs.iter().map(|r| r.as_ref()),
-            )
-            .to_owned();
-            (sp, CAHash::Text(sha))
-        } else if is_flat {
-            let raw = raw_file_bytes.as_deref().unwrap_or(&[]);
-            let sha: [u8; 32] = Sha256::digest(raw).into();
-            let h = NixHash::Sha256(sha);
-            let sp = build_ca_path(sp_name, false, &h, refs.iter().map(|r| r.as_ref()), false).to_owned();
-            (sp, CAHash::Flat(h))
-        } else {
-            let h = NixHash::Sha256(nar_sha256);
-            let sp = build_ca_path(sp_name, true, &h, refs.iter().map(|r| r.as_ref()), false).to_owned();
-            (sp, CAHash::Nar(h))
+        let (store_path, ca) = match cam_mode {
+            CamMode::Text => {
+                let raw = raw_file_bytes.as_deref().unwrap_or(&[]);
+                let sha: [u8; 32] = Sha256::digest(raw).into();
+                let sp = build_text_path_from_content_digest(
+                    sp_name,
+                    sha,
+                    references.iter().map(|r| r.as_ref()),
+                )
+                .to_owned();
+                (sp, CAHash::Text(sha))
+            }
+            CamMode::Flat => {
+                let raw = raw_file_bytes.as_deref().unwrap_or(&[]);
+                let h = algo.digest_bytes(raw);
+                let sp = build_ca_path(
+                    sp_name,
+                    false,
+                    &h,
+                    references.iter().map(|r| r.as_ref()),
+                    false,
+                )
+                .to_owned();
+                (sp, CAHash::Flat(h))
+            }
+            CamMode::Recursive => {
+                let h = if algo == HashAlgo::Sha256 {
+                    NixHash::Sha256(nar_sha256)
+                } else {
+                    let mut digester = NixHashDigester::new(algo);
+                    let mut nar_reader = snix_store::nar::Reader::new(
+                        &root_node,
+                        self.build_scheduler.blob_engine.clone(),
+                        self.build_scheduler.directory_service.clone(),
+                    )
+                    .await
+                    .map_err(|e| Error::other(e.to_string()))?;
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        let n = AsyncReadExt::read(&mut nar_reader, &mut buf).await?;
+                        if n == 0 {
+                            break;
+                        }
+                        digester.update(&buf[..n]);
+                    }
+                    digester.finalize()
+                };
+                let sp = build_ca_path(
+                    sp_name,
+                    true,
+                    &h,
+                    references.iter().map(|r| r.as_ref()),
+                    false,
+                )
+                .to_owned();
+                (sp, CAHash::Nar(h))
+            }
+            CamMode::Git => {
+                let h = git_hash.ok_or_else(|| Error::other("missing git hash"))?;
+                let sp = build_git_ca_path(sp_name, &h).to_owned();
+                (sp, CAHash::Git(h))
+            }
         };
-
-        let mut references = refs;
-        references.sort();
-        references.dedup();
 
         let path_info = PathInfo {
             store_path: store_path.clone(),
@@ -826,12 +967,13 @@ impl NixDaemonIO for SnixDaemon {
         let sp_name = StorePathName::from_str(suffix)
             .map_err(|e| Error::new(ErrorKind::InvalidInput, format!("invalid suffix '{suffix}': {e}")))?;
 
-        let sha: [u8; 32] = Sha256::digest(text).into();
-        let store_path = build_text_path(sp_name, text, refs.iter().map(|r| r.as_ref())).to_owned();
-
         let mut references = refs;
         references.sort();
         references.dedup();
+
+        let sha: [u8; 32] = Sha256::digest(text).into();
+        let store_path =
+            build_text_path(sp_name, text, references.iter().map(|r| r.as_ref())).to_owned();
 
         if let Some(ref local) = self.local_store {
             let staging = DaemonStagingDir::new(local.store_dir())?;
@@ -1438,5 +1580,323 @@ impl NixDaemonIO for SnixDaemon {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix_compat::nix_daemon::NixDaemonIO;
+    use nix_compat::nixhash::HashAlgo;
+    use nix_compat::store_path::current_store_dir;
+    use snix_build::buildservice::{LocalBwrapBuildService, LocalBwrapConfig};
+    use snix_castore::utils::{gen_test_blob_engine, gen_test_directory_service};
+    use snix_store::nar::Renderer;
+
+    async fn make_local_and_castore_daemons(
+        tmp: &Path,
+    ) -> (SnixDaemon, SnixDaemon, Arc<LocalNixStore>) {
+        let blob1 = gen_test_blob_engine();
+        let dir1 = Arc::new(gen_test_directory_service());
+        let nar1: Arc<dyn NarCalculationService> = Arc::new(Renderer::new(blob1.clone(), dir1.clone()));
+        let local_store = Arc::new(
+            LocalNixStore::open_rooted(tmp, blob1.clone(), dir1.clone(), nar1).unwrap(),
+        );
+        let build1 = Arc::new(
+            LocalBwrapBuildService::new(
+                tmp.join("bwrap-local"),
+                blob1,
+                dir1,
+                LocalBwrapConfig::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let local_daemon = SnixDaemon::with_local_store(
+            Arc::clone(&local_store),
+            build1,
+            vec![],
+            SchedulerConfig::default(),
+        );
+
+        let blob2 = gen_test_blob_engine();
+        let dir2 = Arc::new(gen_test_directory_service());
+        let nar2: Arc<dyn NarCalculationService> = Arc::new(Renderer::new(blob2.clone(), dir2.clone()));
+        let redb: Arc<dyn PathInfoService> =
+            snix_store::pathinfoservice::from_addr("redb+memory:", None)
+                .await
+                .unwrap();
+        let build2 = Arc::new(
+            LocalBwrapBuildService::new(
+                tmp.join("bwrap-castore"),
+                blob2.clone(),
+                dir2.clone(),
+                LocalBwrapConfig::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let castore_daemon = SnixDaemon::new(blob2, dir2, redb, nar2, build2, vec![]);
+        (local_daemon, castore_daemon, local_store)
+    }
+
+    fn make_nar_bytes_for_file(executable: bool, data: &[u8]) -> Vec<u8> {
+        let mut nar = Vec::new();
+        let root = nix_compat::nar::writer::sync::open(&mut nar).unwrap();
+        let mut cursor = std::io::Cursor::new(data);
+        root.file(executable, data.len() as u64, &mut cursor).unwrap();
+        nar
+    }
+
+    #[tokio::test]
+    async fn daemon_add_text_and_add_to_store_sorts_refs_and_handles_algos_and_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (local_daemon, castore_daemon, _) = make_local_and_castore_daemons(tmp.path()).await;
+
+        let sp_a = StorePath::from_bytes(b"00000000000000000000000000000010-alpha").unwrap();
+        let sp_b = StorePath::from_bytes(b"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-omega").unwrap();
+        let sorted_refs = vec![sp_a.clone(), sp_b.clone()];
+        let unsorted_dup_refs = vec![sp_b.clone(), sp_a.clone(), sp_b.clone()];
+
+        let payload = b"hello-daemon-compat";
+        let nar_exec = make_nar_bytes_for_file(true, payload);
+
+        let sample_dir = tmp.path().join("git-sample");
+        std::fs::create_dir_all(&sample_dir).unwrap();
+        std::fs::write(sample_dir.join("a.txt"), b"git-compat\n").unwrap();
+        let expected_git = git_hash_path(&sample_dir, HashAlgo::Sha256).unwrap();
+        let mut git_nar = Vec::new();
+        let mut git_reader = stream_disk_path_as_nar(sample_dir).unwrap();
+        AsyncReadExt::read_to_end(&mut git_reader, &mut git_nar)
+            .await
+            .unwrap();
+
+        for (label, daemon) in [("local", &local_daemon), ("castore", &castore_daemon)] {
+            // Seed referenced paths so SQLite Refs foreign keys are satisfied in local_store.
+            if label == "local" {
+                daemon
+                    .add_text_to_store("alpha", b"a", vec![], false)
+                    .await
+                    .ok();
+            }
+
+            // Use real text paths as references so Refs foreign key constraints succeed on local_store too.
+            let real_a = daemon
+                .add_text_to_store("alpha", b"alpha-body", vec![], false)
+                .await
+                .unwrap();
+            let real_b = daemon
+                .add_text_to_store("omega", b"omega-body", vec![], false)
+                .await
+                .unwrap();
+            let (first, second) = if real_a < real_b {
+                (real_a.clone(), real_b.clone())
+            } else {
+                (real_b.clone(), real_a.clone())
+            };
+            let real_sorted = vec![first.clone(), second.clone()];
+            let real_unsorted = vec![second.clone(), first.clone(), second.clone()];
+
+            let text_sp = daemon
+                .add_text_to_store("txt", payload, real_unsorted.clone(), false)
+                .await
+                .unwrap();
+            let expected_text = build_text_path(
+                StorePathName::from_str("txt").unwrap(),
+                payload,
+                real_sorted.iter().map(|p| p.as_ref()),
+            )
+            .to_owned();
+            assert_eq!(text_sp, expected_text, "{label} add_text_to_store");
+            let qi = daemon.query_path_info(&text_sp).await.unwrap().unwrap();
+            assert_eq!(qi.references, real_sorted, "{label} add_text refs sorted");
+
+            let vpi_text = daemon
+                .add_to_store(
+                    "txt",
+                    "text:sha256",
+                    real_unsorted.clone(),
+                    false,
+                    &mut std::io::Cursor::new(payload),
+                )
+                .await
+                .unwrap();
+            assert_eq!(vpi_text.path, expected_text, "{label} add_to_store text:sha256");
+
+            let expected_sha512 = HashAlgo::Sha512.digest_bytes(payload);
+            let expected_flat512_sp = build_ca_path(
+                StorePathName::from_str("flat512").unwrap(),
+                false,
+                &expected_sha512,
+                real_sorted.iter().map(|p| p.as_ref()),
+                false,
+            )
+            .to_owned();
+            let vpi_flat512 = daemon
+                .add_to_store(
+                    "flat512",
+                    "fixed:sha512",
+                    real_unsorted.clone(),
+                    false,
+                    &mut std::io::Cursor::new(payload),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                vpi_flat512.path, expected_flat512_sp,
+                "{label} fixed:sha512 store path"
+            );
+            assert_eq!(
+                vpi_flat512.info.ca,
+                Some(CAHash::Flat(expected_sha512)),
+                "{label} fixed:sha512 ca"
+            );
+
+            let expected_rec_sha1 = HashAlgo::Sha1.digest_bytes(&nar_exec);
+            let expected_rec1_sp = build_ca_path(
+                StorePathName::from_str("rec1").unwrap(),
+                true,
+                &expected_rec_sha1,
+                real_sorted.iter().map(|p| p.as_ref()),
+                false,
+            )
+            .to_owned();
+            let vpi_rec1 = daemon
+                .add_to_store(
+                    "rec1",
+                    "fixed:r:sha1",
+                    real_unsorted.clone(),
+                    false,
+                    &mut std::io::Cursor::new(&nar_exec),
+                )
+                .await
+                .unwrap();
+            assert_eq!(vpi_rec1.path, expected_rec1_sp, "{label} fixed:r:sha1 path");
+            assert_eq!(vpi_rec1.info.ca, Some(CAHash::Nar(expected_rec_sha1)));
+            assert_eq!(vpi_rec1.info.references, real_sorted);
+
+            let expected_git_sp = build_git_ca_path(
+                StorePathName::from_str("gitsrc").unwrap(),
+                &expected_git,
+            )
+            .to_owned();
+            let vpi_git = daemon
+                .add_to_store(
+                    "gitsrc",
+                    "fixed:git:sha256",
+                    vec![],
+                    false,
+                    &mut std::io::Cursor::new(&git_nar),
+                )
+                .await
+                .unwrap();
+            assert_eq!(vpi_git.path, expected_git_sp, "{label} fixed:git:sha256 path");
+            assert_eq!(vpi_git.info.ca, Some(CAHash::Git(expected_git.clone())));
+        }
+        let _ = (sorted_refs, unsorted_dup_refs);
+    }
+
+    #[tokio::test]
+    async fn daemon_add_to_store_nar_validates_text_and_self_ref() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (local_daemon, castore_daemon, _) = make_local_and_castore_daemons(tmp.path()).await;
+
+        let payload = b"self-ref-and-text-nar";
+        let nar = make_nar_bytes_for_file(false, payload);
+        let nar_sha: [u8; 32] = Sha256::digest(&nar).into();
+        let text_sha: [u8; 32] = Sha256::digest(payload).into();
+
+        for (label, daemon) in [("local", &local_daemon), ("castore", &castore_daemon)] {
+            let ref_other = daemon
+                .add_text_to_store("dep", b"dep-body", vec![], false)
+                .await
+                .unwrap();
+
+            // 1. CAHash::Text via add_to_store_nar must verify against text fingerprint (not output:out).
+            let txt_sp = build_text_path_from_content_digest(
+                StorePathName::from_str("nar-txt").unwrap(),
+                text_sha,
+                std::iter::once(ref_other.as_ref()),
+            )
+            .to_owned();
+            let valid_txt = ValidPathInfo {
+                path: txt_sp.clone(),
+                info: UnkeyedValidPathInfo {
+                    deriver: None,
+                    nar_hash: NarHash::from_digest(nar_sha),
+                    references: vec![ref_other.clone()],
+                    registration_time: 0,
+                    nar_size: nar.len() as u64,
+                    ultimate: true,
+                    signatures: vec![],
+                    ca: Some(CAHash::Text(text_sha)),
+                },
+            };
+            daemon
+                .add_to_store_nar(valid_txt, &mut std::io::Cursor::new(&nar), false, false)
+                .await
+                .unwrap_or_else(|e| panic!("{label} CAHash::Text failed: {e}"));
+
+            // Wrong CAHash::Text digest must be rejected with path mismatch.
+            let bad_txt = ValidPathInfo {
+                path: txt_sp,
+                info: UnkeyedValidPathInfo {
+                    deriver: None,
+                    nar_hash: NarHash::from_digest(nar_sha),
+                    references: vec![ref_other.clone()],
+                    registration_time: 0,
+                    nar_size: nar.len() as u64,
+                    ultimate: true,
+                    signatures: vec![],
+                    ca: Some(CAHash::Text([0x11; 32])),
+                },
+            };
+            assert!(
+                daemon
+                    .add_to_store_nar(bad_txt, &mut std::io::Cursor::new(&nar), false, false)
+                    .await
+                    .is_err(),
+                "{label} must reject mismatched CAHash::Text"
+            );
+
+            // 2. Self-referencing CAHash::Nar (:self in fingerprint) with unsorted references.
+            let ca = CAHash::Nar(NixHash::Sha256(nar_sha));
+            let sp_name = StorePathName::from_str("self-ca").unwrap();
+            let self_sp = build_ca_path(
+                sp_name,
+                true,
+                &ca.hash(),
+                std::iter::once(ref_other.as_ref()),
+                true,
+            )
+            .to_owned();
+            assert!(verify_ca_path_in(
+                &current_store_dir(),
+                self_sp.as_ref(),
+                &ca,
+                &[self_sp.clone(), ref_other.clone()],
+            ));
+            let self_vpi = ValidPathInfo {
+                path: self_sp.clone(),
+                info: UnkeyedValidPathInfo {
+                    deriver: None,
+                    nar_hash: NarHash::from_digest(nar_sha),
+                    references: vec![self_sp.clone(), ref_other.clone(), self_sp.clone()],
+                    registration_time: 0,
+                    nar_size: nar.len() as u64,
+                    ultimate: true,
+                    signatures: vec![],
+                    ca: Some(ca),
+                },
+            };
+            daemon
+                .add_to_store_nar(self_vpi, &mut std::io::Cursor::new(&nar), false, false)
+                .await
+                .unwrap_or_else(|e| panic!("{label} self-ref add_to_store_nar failed: {e}"));
+            let got = daemon.query_path_info(&self_sp).await.unwrap().unwrap();
+            let mut expected_refs = vec![ref_other, self_sp];
+            expected_refs.sort();
+            assert_eq!(got.references, expected_refs, "{label} self-ref refs sorted & deduped");
+        }
     }
 }

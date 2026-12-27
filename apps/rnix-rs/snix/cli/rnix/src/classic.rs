@@ -16,11 +16,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use nix_compat::nixbase32;
-use nix_compat::nixhash::{CAHash, HashAlgo, NixHash, NixHashDigester};
-use nix_compat::store_path::{StorePath, StorePathName, build_ca_path};
+use nix_compat::nixhash::{CAHash, HashAlgo, NixHash};
+use nix_compat::store_path::{
+    StorePath, StorePathName, build_ca_path, build_git_ca_path, compress_hash,
+};
 use rnix_local_store::gc::GcAction;
 use rnix_local_store::profiles::{self, atomic_symlink};
 use snix_build_glue::fetchers::{Fetch, format_nix_timestamp};
+use snix_store::nar::{FsHashMode, compute_fs_hash};
 use snix_store::path_info::PathInfo;
 use snix_store::pathinfoservice::PathInfoService;
 use url::Url;
@@ -839,7 +842,7 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
 
 /// `nix-hash` drop-in CLI.
 pub fn run_nix_hash(args: &[String]) -> io::Result<()> {
-    let mut algo = HashAlgo::Md5;
+    let mut explicit_algo: Option<HashAlgo> = None;
     let mut flat = false;
     let mut fmt = "base16";
     let mut convert_to: Option<&str> = None;
@@ -854,9 +857,10 @@ pub fn run_nix_hash(args: &[String]) -> io::Result<()> {
                 let t = args.get(i).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "--type requires md5|sha1|sha256|sha512")
                 })?;
-                algo = t
-                    .parse()
+                let parsed = t
+                    .parse::<HashAlgo>()
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?;
+                explicit_algo = Some(parsed);
             }
             "--flat" => flat = true,
             "--base32" => fmt = "base32",
@@ -881,14 +885,14 @@ pub fn run_nix_hash(args: &[String]) -> io::Result<()> {
 
     if let Some(target_fmt) = convert_to {
         for h_str in &positionals {
-            let hash = NixHash::from_str(h_str, Some(algo))
-                .or_else(|_| NixHash::from_str(h_str, None))
+            let hash = NixHash::from_str(h_str, explicit_algo)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid hash '{h_str}': {e}")))?;
             println!("{}", format_nix_hash(&hash, target_fmt, truncate));
         }
         return Ok(());
     }
 
+    let algo = explicit_algo.unwrap_or(HashAlgo::Md5);
     for p_str in &positionals {
         let hash = compute_path_hash(Path::new(p_str), flat, algo)?;
         println!("{}", format_nix_hash(&hash, fmt, truncate));
@@ -1266,7 +1270,9 @@ pub fn run_nix_shell(args: &[String]) -> io::Result<()> {
 pub fn run_nix_prefetch_url(args: &[String]) -> io::Result<()> {
     let mut opts = CommonOpts::default();
     let mut unpack = false;
+    let mut executable = false;
     let mut print_path = false;
+    let mut hash_algo = HashAlgo::Sha256;
     let mut name: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
 
@@ -1277,6 +1283,7 @@ pub fn run_nix_prefetch_url(args: &[String]) -> io::Result<()> {
         }
         match args[i].as_str() {
             "--unpack" => unpack = true,
+            "--executable" => executable = true,
             "--print-path" => print_path = true,
             "--name" => {
                 i += 1;
@@ -1286,6 +1293,15 @@ pub fn run_nix_prefetch_url(args: &[String]) -> io::Result<()> {
             }
             "--type" => {
                 i += 1;
+                let t = args.get(i).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--type requires md5|sha1|sha256|sha512",
+                    )
+                })?;
+                hash_algo = t
+                    .parse()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?;
             }
             other => positionals.push(other.to_string()),
         }
@@ -1293,7 +1309,10 @@ pub fn run_nix_prefetch_url(args: &[String]) -> io::Result<()> {
     }
 
     let url_str = positionals.first().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "usage: nix-prefetch-url [--unpack] [--print-path] <url>")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usage: nix-prefetch-url [--unpack] [--executable] [--print-path] [--type ALGO] <url>",
+        )
     })?;
     let url = Url::parse(url_str)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid url '{url_str}': {e}")))?;
@@ -1310,29 +1329,26 @@ pub fn run_nix_prefetch_url(args: &[String]) -> io::Result<()> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?;
 
     let rt = RnixRuntime::new(&opts)?;
-    let fetch = if unpack {
-        Fetch::Tarball {
-            url,
-            exp_nar_sha256: None,
-        }
-    } else {
-        Fetch::URL {
-            url,
-            exp_hash: None,
-        }
-    };
-
-    let (sp, pi) = rt
+    let (sp, _meta, actual_hash) = rt
         .tokio_rt
-        .block_on(
-            rt.store_io
-                .scheduler
-                .fetcher
-                .ingest_and_persist_metadata(sp_name_buf.as_name(), fetch),
-        )
+        .block_on(async {
+            if unpack {
+                rt.store_io
+                    .scheduler
+                    .fetcher
+                    .ingest_tarball_with_algo(sp_name_buf.as_name(), url, hash_algo)
+                    .await
+            } else {
+                rt.store_io
+                    .scheduler
+                    .fetcher
+                    .ingest_url_with_algo(sp_name_buf.as_name(), url, hash_algo, executable)
+                    .await
+            }
+        })
         .map_err(|e| io::Error::other(e.to_string()))?;
 
-    println!("{}", nixbase32::encode(&pi.nar_sha256));
+    println!("{}", nixbase32::encode(actual_hash.digest_as_bytes()));
     if print_path {
         println!("{}", sp.to_absolute_path());
     }
@@ -1567,6 +1583,21 @@ pub fn add_path_to_local_store(
     recursive: bool,
     algo: HashAlgo,
 ) -> io::Result<StorePath> {
+    let mode = if recursive {
+        FsHashMode::Recursive
+    } else {
+        FsHashMode::Flat
+    };
+    add_path_to_local_store_with_mode(rt, src, name_override, mode, algo)
+}
+
+pub fn add_path_to_local_store_with_mode(
+    rt: &RnixRuntime,
+    src: &Path,
+    name_override: Option<&str>,
+    mode: FsHashMode,
+    algo: HashAlgo,
+) -> io::Result<StorePath> {
     let file_name = name_override
         .map(String::from)
         .or_else(|| src.file_name().and_then(|s| s.to_str()).map(String::from))
@@ -1575,35 +1606,53 @@ pub fn add_path_to_local_store(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid name '{file_name}': {e}")))?;
 
     rt.tokio_rt.block_on(async {
-        let extra_req = if recursive && algo != HashAlgo::Sha256 {
-            snix_store::nar::DiskExtraHash::Recursive(algo)
-        } else if !recursive {
-            snix_store::nar::DiskExtraHash::Flat(algo)
-        } else {
-            snix_store::nar::DiskExtraHash::None
+        let extra_req = match mode {
+            FsHashMode::Flat => snix_store::nar::DiskExtraHash::Flat(algo),
+            FsHashMode::Recursive if algo != HashAlgo::Sha256 => {
+                snix_store::nar::DiskExtraHash::Recursive(algo)
+            }
+            FsHashMode::Recursive => snix_store::nar::DiskExtraHash::None,
+            FsHashMode::Git => snix_store::nar::DiskExtraHash::Git(algo),
         };
         let scan = snix_store::nar::scan_and_hash_path(src.to_path_buf(), vec![], extra_req).await?;
         let nar_size = scan.nar_size;
         let nar_sha256 = scan.nar_sha256;
 
-        let ca_hash = if recursive {
-            let h = scan.extra_hash.unwrap_or(NixHash::Sha256(nar_sha256));
-            CAHash::Nar(h)
-        } else {
-            let h = scan.extra_hash.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "flat hash requires a regular file")
-            })?;
-            CAHash::Flat(h)
+        let (ca_hash, store_path) = match mode {
+            FsHashMode::Recursive => {
+                let h = scan.extra_hash.unwrap_or(NixHash::Sha256(nar_sha256));
+                let sp = build_ca_path(
+                    sp_name,
+                    true,
+                    &h,
+                    std::iter::empty::<nix_compat::store_path::StorePathRef<'_>>(),
+                    false,
+                )
+                .to_owned();
+                (CAHash::Nar(h), sp)
+            }
+            FsHashMode::Flat => {
+                let h = scan.extra_hash.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "flat hash requires a regular file")
+                })?;
+                let sp = build_ca_path(
+                    sp_name,
+                    false,
+                    &h,
+                    std::iter::empty::<nix_compat::store_path::StorePathRef<'_>>(),
+                    false,
+                )
+                .to_owned();
+                (CAHash::Flat(h), sp)
+            }
+            FsHashMode::Git => {
+                let h = scan.extra_hash.ok_or_else(|| {
+                    io::Error::other("git hash computation returned no digest")
+                })?;
+                let sp = build_git_ca_path(sp_name, &h).to_owned();
+                (CAHash::Git(h), sp)
+            }
         };
-
-        let store_path = build_ca_path(
-            sp_name,
-            recursive,
-            &ca_hash.hash(),
-            std::iter::empty::<nix_compat::store_path::StorePathRef<'_>>(),
-            false,
-        )
-        .to_owned();
 
         let meta = snix_store::path_info::PathMetadata {
             store_path: store_path.clone(),
@@ -1654,86 +1703,34 @@ pub fn add_path_to_local_store(
     })
 }
 
-struct DigesterWriter(NixHashDigester);
-
-impl Write for DigesterWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.update(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn write_fs_node_to_nar<W: Write>(
-    node: nix_compat::nar::writer::sync::Node<'_, W>,
-    path: &Path,
-) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
-
-    let meta = std::fs::symlink_metadata(path)?;
-    let ft = meta.file_type();
-    if ft.is_symlink() {
-        let target = std::fs::read_link(path)?;
-        node.symlink(target.as_os_str().as_bytes())
-    } else if ft.is_file() {
-        let executable = (meta.permissions().mode() & 0o111) != 0;
-        let f = std::fs::File::open(path)?;
-        let mut reader = io::BufReader::new(f);
-        node.file(executable, meta.len(), &mut reader)
-    } else if ft.is_dir() {
-        let mut entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
-        for entry in std::fs::read_dir(path)? {
-            let entry = entry?;
-            entries.push((entry.file_name().as_bytes().to_vec(), entry.path()));
-        }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut dir = node.directory()?;
-        for (name_bytes, child_path) in entries {
-            let child_node = dir.entry(&name_bytes)?;
-            write_fs_node_to_nar(child_node, &child_path)?;
-        }
-        dir.close()
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("unsupported file type at '{}'", path.display()),
-        ))
-    }
-}
-
 pub fn compute_path_hash(path: &Path, flat: bool, algo: HashAlgo) -> io::Result<NixHash> {
-    if flat {
-        let mut f = std::fs::File::open(path)?;
-        let mut d = NixHashDigester::new(algo);
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            d.update(&buf[..n]);
-        }
-        Ok(d.finalize())
+    let mode = if flat {
+        FsHashMode::Flat
     } else {
-        let mut dw = DigesterWriter(NixHashDigester::new(algo));
-        let nar = nix_compat::nar::writer::sync::open(&mut dw)?;
-        write_fs_node_to_nar(nar, path)?;
-        Ok(dw.0.finalize())
-    }
+        FsHashMode::Recursive
+    };
+    compute_path_hash_with_mode(path, mode, algo)
+}
+
+pub fn compute_path_hash_with_mode(
+    path: &Path,
+    mode: FsHashMode,
+    algo: HashAlgo,
+) -> io::Result<NixHash> {
+    compute_fs_hash(path, mode, algo)
 }
 
 pub fn format_nix_hash(hash: &NixHash, fmt: &str, truncate: bool) -> String {
     let raw = hash.digest_as_bytes();
+    let compressed;
     let slice = if truncate && raw.len() > 20 {
-        &raw[..20]
+        compressed = compress_hash::<20>(raw);
+        &compressed[..]
     } else {
         raw
     };
     match fmt {
-        "sri" => hash.to_sri_string(),
+        "sri" => format!("{}-{}", hash.algo(), data_encoding::BASE64.encode(slice)),
         "base32" | "nix32" => nixbase32::encode(slice),
         "base64" => data_encoding::BASE64.encode(slice),
         _ => data_encoding::HEXLOWER.encode(slice),

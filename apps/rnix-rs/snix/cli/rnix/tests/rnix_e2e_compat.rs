@@ -1080,10 +1080,7 @@ fn test_e2e_transitive_flake_lock_and_daemon_client_roundtrip() {
     }
     assert!(ready, "rnix nix-daemon socket did not become ready");
 
-    let envs = [
-        ("NIX_STATE_DIR", daemon_state.to_str().unwrap()),
-        ("NIX_STORE_DIR", daemon_store.to_str().unwrap()),
-    ];
+    let envs = [("NIX_STATE_DIR", daemon_state.to_str().unwrap())];
 
     let sample_file = tmp.path().join("daemon-input.txt");
     std::fs::write(&sample_file, "daemon-roundtrip\n").unwrap();

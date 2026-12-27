@@ -65,7 +65,7 @@ pub fn format_nix_timestamp(unix_secs: i64) -> String {
     format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}")
 }
 
-async fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<String, FetcherError> {
+async fn run_git_bytes(cwd: Option<&Path>, args: &[&str]) -> Result<Vec<u8>, FetcherError> {
     let mut cmd = Command::new("git");
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
@@ -84,7 +84,51 @@ async fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<String, FetcherErr
         ))));
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(output.stdout)
+}
+
+async fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<String, FetcherError> {
+    let bytes = run_git_bytes(cwd, args).await?;
+    Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+}
+
+async fn collect_export_ignored_paths(
+    repo_dir: &Path,
+    rel_paths: &[&[u8]],
+) -> Result<std::collections::HashSet<Vec<u8>>, FetcherError> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let mut ignored = std::collections::HashSet::new();
+    if rel_paths.is_empty() {
+        return Ok(ignored);
+    }
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["check-attr", "-z", "export-ignore", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(FetcherError::Io)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        for rel in rel_paths {
+            stdin.write_all(rel).await.map_err(FetcherError::Io)?;
+            stdin.write_all(&[0]).await.map_err(FetcherError::Io)?;
+        }
+        stdin.flush().await.map_err(FetcherError::Io)?;
+    }
+    let output = child.wait_with_output().await.map_err(FetcherError::Io)?;
+    if !output.status.success() {
+        return Ok(ignored);
+    }
+    let parts: Vec<&[u8]> = output.stdout.split(|&b| b == 0).collect();
+    for chunk in parts.chunks_exact(3) {
+        if chunk[2] == b"set" {
+            ignored.insert(chunk[0].to_vec());
+        }
+    }
+    Ok(ignored)
 }
 
 fn resolve_local_path(url: &str) -> Option<PathBuf> {
@@ -138,18 +182,39 @@ async fn prepare_git_checkout(
         dirty = !status.is_empty();
 
         if dirty {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
             // Export all git-tracked files (including uncommitted modifications) matching C++ Nix fetchGit.
-            let tracked = run_git(Some(local), &["ls-files", "-z"]).await?;
-            for rel in tracked.split('\0').filter(|s| !s.is_empty()) {
+            let ls_args: &[&str] = if args.submodules {
+                &["ls-files", "-z", "--recurse-submodules"]
+            } else {
+                &["ls-files", "-z"]
+            };
+            let tracked = run_git_bytes(Some(local), ls_args).await?;
+            let rel_entries: Vec<&[u8]> = tracked.split(|&b| b == 0).filter(|s| !s.is_empty()).collect();
+            let ignored = if args.export_ignore {
+                collect_export_ignored_paths(local, &rel_entries).await?
+            } else {
+                std::collections::HashSet::new()
+            };
+            for rel_bytes in rel_entries {
+                if ignored.contains(rel_bytes) {
+                    continue;
+                }
+                let rel = Path::new(OsStr::from_bytes(rel_bytes));
                 let src = local.join(rel);
                 if !src.exists() && !src.is_symlink() {
+                    continue;
+                }
+                let meta = std::fs::symlink_metadata(&src).map_err(FetcherError::Io)?;
+                if meta.is_dir() {
+                    // Submodule gitlink directories are traversed via --recurse-submodules.
                     continue;
                 }
                 let dst = export_dir.join(rel);
                 if let Some(parent) = dst.parent() {
                     std::fs::create_dir_all(parent).map_err(FetcherError::Io)?;
                 }
-                let meta = std::fs::symlink_metadata(&src).map_err(FetcherError::Io)?;
                 if let Ok(mtime) = meta.modified()
                     && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
                 {

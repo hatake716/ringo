@@ -512,7 +512,7 @@ mod pure_builtins {
             Err(ErrorKind::CatchableError(catchable)) => Ok(Value::Catchable(Box::new(catchable))),
             Err(err) => Err(err),
             Ok((json, context)) => {
-                let json_str = serde_json::to_string(&json)
+                let json_str = crate::to_nix_json_string(&json)
                     .map_err(|err| ErrorKind::JsonError(err.to_string()))?;
                 Ok(Value::String(NixString::new_context_from(
                     context, json_str,
@@ -787,6 +787,7 @@ mod pure_builtins {
 
         let added_context = added_context.to_attrs()?;
         for (context_key, context_element) in added_context.into_iter() {
+            let key_str = context_key.to_str()?;
             // Invariant checks:
             // - TODO: context_key must be a syntactically valid store path.
             // - Perform a deep force `context_element`.
@@ -794,14 +795,14 @@ mod pure_builtins {
             if let Some(path) = context_element.select("path")
                 && path.as_bool()?
             {
-                ctx_elements.insert(NixContextElement::Plain(context_key.to_string()));
+                ctx_elements.insert(NixContextElement::Plain(key_str.to_string()));
             }
             if let Some(all_outputs) = context_element.select("allOutputs")
                 && all_outputs.as_bool()?
             {
                 // TODO: check if `context_key` is a derivation path.
                 // This may require realization.
-                ctx_elements.insert(NixContextElement::Derivation(context_key.to_string()));
+                ctx_elements.insert(NixContextElement::Derivation(key_str.to_string()));
             }
             if let Some(some_outputs) = context_element.select("outputs") {
                 let some_outputs = some_outputs.to_list()?;
@@ -810,16 +811,20 @@ mod pure_builtins {
                 for output in some_outputs.into_iter() {
                     let output = output.to_str()?;
                     ctx_elements.insert(NixContextElement::Single {
-                        derivation: context_key.to_string(),
+                        derivation: key_str.to_string(),
                         name: output.to_string(),
                     });
                 }
             }
         }
 
-        if let Some(origin_ctx) = origin.context_mut() {
-            origin_ctx.extend(ctx_elements)
-            // TODO: didn't we forget cases where origin had no context?
+        if !ctx_elements.is_empty() {
+            let mut new_ctx = origin
+                .context()
+                .cloned()
+                .unwrap_or_else(NixContext::new);
+            new_ctx.extend(ctx_elements);
+            origin = NixString::new_context_from(new_ctx, origin.as_bytes());
         }
 
         Ok(origin.into())
@@ -827,7 +832,8 @@ mod pure_builtins {
 
     #[builtin("hashString")]
     async fn builtin_hash_string(co: GenCo, algo: Value, s: Value) -> Result<Value, ErrorKind> {
-        hash_nix_string(algo.to_str()?, std::io::Cursor::new(s.to_str()?)).map(Value::from)
+        let s = s.to_contextful_str()?;
+        hash_nix_string(algo.to_str()?, std::io::Cursor::new(s.as_bytes())).map(Value::from)
     }
 
     #[builtin("head")]

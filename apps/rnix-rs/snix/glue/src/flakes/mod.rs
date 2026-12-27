@@ -930,23 +930,26 @@ pub async fn fetch_tree_spec(
             let url = Url::parse(url_str)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             let name = StorePathNameBuf::default();
-            let fetch = if ref_type == "tarball" {
-                Fetch::Tarball {
-                    url: url.clone(),
-                    exp_nar_sha256,
-                }
+            let (sp, pi) = if ref_type == "tarball" {
+                io.scheduler
+                    .fetcher
+                    .ingest_and_persist_metadata(
+                        name.as_name(),
+                        Fetch::Tarball {
+                            url: url.clone(),
+                            exp_nar_sha256,
+                        },
+                    )
+                    .await
+                    .map(|(sp, pi)| (sp.to_owned(), pi))
+                    .map_err(|e| io::Error::other(e.to_string()))?
             } else {
-                Fetch::URL {
-                    url: url.clone(),
-                    exp_hash: exp_nar_sha256.map(NixHash::Sha256),
-                }
+                io.scheduler
+                    .fetcher
+                    .ingest_file_as_nar(name.as_name(), url.clone(), exp_nar_sha256)
+                    .await
+                    .map_err(|e| io::Error::other(e.to_string()))?
             };
-            let (sp, pi) = io
-                .scheduler
-                .fetcher
-                .ingest_and_persist_metadata(name.as_name(), fetch)
-                .await
-                .map_err(|e| io::Error::other(e.to_string()))?;
             let nar_hash_sri = NixHash::Sha256(pi.nar_sha256).to_sri_string();
             let last_modified = spec
                 .get("lastModified")

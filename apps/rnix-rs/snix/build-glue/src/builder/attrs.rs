@@ -154,6 +154,12 @@ impl DerivationAttrs {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_owned().into()))
             .collect();
+        environment_vars.insert(
+            "NIX_STORE".to_string(),
+            nix_compat::store_path::current_store_dir()
+                .into_owned()
+                .into_bytes(),
+        );
         if let Some(cores) = config.build_cores {
             environment_vars.insert("NIX_BUILD_CORES".to_string(), cores.to_string().into_bytes());
         }

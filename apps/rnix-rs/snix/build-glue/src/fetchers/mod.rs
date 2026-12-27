@@ -667,7 +667,7 @@ where
                     executable: true,
                 };
 
-                Ok((root_node, CAHash::Nar(actual_hash), file_size))
+                Ok((root_node, CAHash::Nar(actual_hash), nar_size))
             }
             Fetch::Git(args) => {
                 let (node, ca_hash, nar_size, _meta) = git::fetch_git_node(
@@ -1443,13 +1443,16 @@ pub async fn fetch_closure_verified_metadata(
         let (node, ca_hash, size) = self.ingest(fetch).await?;
 
         // Calculate the store path to return, by calculating from ca_hash.
-        let store_path = build_ca_path(
-            name,
-            ca_hash.mode() == CAHashMode::Nar,
-            &ca_hash.hash(),
-            [],
-            false,
-        );
+        let store_path = match &ca_hash {
+            CAHash::Git(h) => nix_compat::store_path::build_git_ca_path(name, h),
+            _ => build_ca_path(
+                name,
+                ca_hash.mode() == CAHashMode::Nar,
+                &ca_hash.hash(),
+                [],
+                false,
+            ),
+        };
 
         // If the resulting hash is not a CAHash::Nar, we also need to invoke
         // `calculate_nar` to calculate this representation, as it's required in
@@ -1458,7 +1461,7 @@ pub async fn fetch_closure_verified_metadata(
         // nar_calculation_service too?
         let (nar_size, nar_sha256) = match &ca_hash {
             CAHash::Nar(NixHash::Sha256(nar_sha256)) => (size, *nar_sha256),
-            CAHash::Nar(_) | CAHash::Flat(_) => self
+            CAHash::Nar(_) | CAHash::Flat(_) | CAHash::Git(_) => self
                 .nar_calculation_service
                 .calculate_nar(&node)
                 .await
@@ -1484,6 +1487,372 @@ pub async fn fetch_closure_verified_metadata(
             .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?;
 
         Ok((store_path, path_info))
+    }
+
+    /// Download a single file URL without an upfront expected hash, computing the requested
+    /// `HashAlgo` digest in Flat (`!executable`) or NAR (`executable`) mode and persisting it.
+    pub async fn ingest_url_with_algo(
+        &self,
+        name: &StorePathName,
+        url: Url,
+        algo: HashAlgo,
+        executable: bool,
+    ) -> Result<(StorePath, PathMetadata, NixHash), FetcherError> {
+        if let Some(store_dir) = self.path_info_service.local_store_dir() {
+            let staging = TempStagingDir::new(&store_dir).map_err(FetcherError::Io)?;
+            let out_file = staging.path().join("out");
+            let mut r = self.download(url.clone(), None).await?;
+
+            if !executable {
+                let mut file = tokio::fs::File::create(&out_file).await?;
+                let (_blob_size, actual_hash) = copy_buf_hashed(&mut r, &mut file, algo).await?;
+                file.flush().await?;
+                drop(file);
+
+                let store_path = build_ca_path(name, false, &actual_hash, [], false);
+                if let Some(existing) = self
+                    .path_info_service
+                    .get_metadata(*store_path.digest())
+                    .await
+                    .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
+                {
+                    return Ok((store_path.to_owned(), existing, actual_hash));
+                }
+
+                let scan = scan_and_hash_path(out_file.clone(), vec![], DiskExtraHash::None)
+                    .await
+                    .map_err(FetcherError::Io)?;
+                let meta = PathMetadata {
+                    store_path: store_path.to_owned(),
+                    references: vec![],
+                    nar_size: scan.nar_size,
+                    nar_sha256: scan.nar_sha256,
+                    signatures: vec![],
+                    deriver: None,
+                    ca: Some(CAHash::Flat(actual_hash.clone())),
+                };
+                if let Some(reg) = self
+                    .path_info_service
+                    .put_from_disk(meta, out_file, DiskTransferMode::Move)
+                    .await
+                    .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
+                {
+                    return Ok((store_path.to_owned(), reg, actual_hash));
+                }
+            } else {
+                use std::os::unix::fs::PermissionsExt;
+                let mut file = tokio::fs::File::create(&out_file).await?;
+                tokio::io::copy(&mut r, &mut file).await?;
+                file.flush().await?;
+                drop(file);
+                tokio::fs::set_permissions(&out_file, std::fs::Permissions::from_mode(0o755))
+                    .await?;
+
+                let extra_req = if algo == HashAlgo::Sha256 {
+                    DiskExtraHash::None
+                } else {
+                    DiskExtraHash::Recursive(algo)
+                };
+                let scan = scan_and_hash_path(out_file.clone(), vec![], extra_req)
+                    .await
+                    .map_err(FetcherError::Io)?;
+                let actual_hash = scan
+                    .extra_hash
+                    .unwrap_or(NixHash::Sha256(scan.nar_sha256));
+                let store_path = build_ca_path(name, true, &actual_hash, [], false);
+                if let Some(existing) = self
+                    .path_info_service
+                    .get_metadata(*store_path.digest())
+                    .await
+                    .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
+                {
+                    return Ok((store_path.to_owned(), existing, actual_hash));
+                }
+
+                let meta = PathMetadata {
+                    store_path: store_path.to_owned(),
+                    references: vec![],
+                    nar_size: scan.nar_size,
+                    nar_sha256: scan.nar_sha256,
+                    signatures: vec![],
+                    deriver: None,
+                    ca: Some(CAHash::Nar(actual_hash.clone())),
+                };
+                if let Some(reg) = self
+                    .path_info_service
+                    .put_from_disk(meta, out_file, DiskTransferMode::Move)
+                    .await
+                    .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
+                {
+                    return Ok((store_path.to_owned(), reg, actual_hash));
+                }
+            }
+        }
+
+        let mut r = self.download(url, None).await?;
+        let mut blob_writer = self.blob_engine.open_write().await;
+        let (node, ca_hash, actual_hash, nar_size, nar_sha256) = if !executable {
+            let (blob_size, actual_hash) = copy_buf_hashed(&mut r, &mut blob_writer, algo).await?;
+            let node = Node::File {
+                digest: blob_writer.close().await?,
+                size: blob_size,
+                executable: false,
+            };
+            let (nar_size, nar_sha256) = self
+                .nar_calculation_service
+                .calculate_nar(&node)
+                .await
+                .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?;
+            (
+                node,
+                CAHash::Flat(actual_hash.clone()),
+                actual_hash,
+                nar_size,
+                nar_sha256,
+            )
+        } else {
+            let blob_size = tokio::io::copy(&mut r, &mut blob_writer).await?;
+            let digest = blob_writer.close().await?;
+            let node = Node::File {
+                digest,
+                size: blob_size,
+                executable: true,
+            };
+            let (nar_size, nar_sha256) = self
+                .nar_calculation_service
+                .calculate_nar(&node)
+                .await
+                .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?;
+            let actual_hash = if algo == HashAlgo::Sha256 {
+                NixHash::Sha256(nar_sha256)
+            } else {
+                let mut digester = NixHashDigester::new(algo);
+                let mut nar_reader = snix_store::nar::Reader::new(
+                    &node,
+                    self.blob_engine.clone(),
+                    self.directory_service.clone(),
+                )
+                .await
+                .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?;
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = tokio::io::AsyncReadExt::read(&mut nar_reader, &mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    digester.update(&buf[..n]);
+                }
+                digester.finalize()
+            };
+            (
+                node,
+                CAHash::Nar(actual_hash.clone()),
+                actual_hash,
+                nar_size,
+                nar_sha256,
+            )
+        };
+
+        let store_path = build_ca_path(name, executable, &actual_hash, [], false).to_owned();
+        let path_info = PathInfo {
+            store_path: store_path.clone(),
+            node,
+            references: vec![],
+            nar_size,
+            nar_sha256,
+            signatures: vec![],
+            deriver: None,
+            ca: Some(ca_hash),
+        };
+        let persisted = self
+            .path_info_service
+            .put(path_info)
+            .await
+            .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?;
+        Ok((store_path, persisted.into_metadata(), actual_hash))
+    }
+
+    /// Download and unpack an archive URL, computing its NAR digest under the requested `HashAlgo`
+    /// and persisting it as a recursive content-addressed store path.
+    pub async fn ingest_tarball_with_algo(
+        &self,
+        name: &StorePathName,
+        url: Url,
+        algo: HashAlgo,
+    ) -> Result<(StorePath, PathMetadata, NixHash), FetcherError> {
+        let r = self.download(url, None).await?;
+        let r = DecompressedReader::new(r).await?;
+        let node = snix_castore::import::archive::ingest_archive(
+            self.blob_engine.clone(),
+            self.directory_service.clone(),
+            r,
+        )
+        .await?;
+
+        let (nar_size, nar_sha256) = self
+            .nar_calculation_service
+            .calculate_nar(&node)
+            .await
+            .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?;
+
+        let actual_hash = if algo == HashAlgo::Sha256 {
+            NixHash::Sha256(nar_sha256)
+        } else {
+            let mut digester = NixHashDigester::new(algo);
+            let mut nar_reader = snix_store::nar::Reader::new(
+                &node,
+                self.blob_engine.clone(),
+                self.directory_service.clone(),
+            )
+            .await
+            .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = tokio::io::AsyncReadExt::read(&mut nar_reader, &mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                digester.update(&buf[..n]);
+            }
+            digester.finalize()
+        };
+
+        let store_path = build_ca_path(name, true, &actual_hash, [], false).to_owned();
+        let path_info = PathInfo {
+            store_path: store_path.clone(),
+            node,
+            references: vec![],
+            nar_size,
+            nar_sha256,
+            signatures: vec![],
+            deriver: None,
+            ca: Some(CAHash::Nar(actual_hash.clone())),
+        };
+        let persisted = self
+            .path_info_service
+            .put(path_info)
+            .await
+            .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?;
+        Ok((store_path, persisted.into_metadata(), actual_hash))
+    }
+
+    /// Download a file URL and register it as a recursive NAR-addressed store path (`CAHash::Nar`),
+    /// matching C++ Nix `builtins.fetchTree { type = "file"; ... }` / `downloadFile`.
+    pub async fn ingest_file_as_nar(
+        &self,
+        name: &StorePathName,
+        url: Url,
+        exp_nar_sha256: Option<[u8; 32]>,
+    ) -> Result<(StorePath, PathMetadata), FetcherError> {
+        if let Some(exp) = exp_nar_sha256 {
+            let expected_sp =
+                build_ca_path(name, true, &NixHash::Sha256(exp), [], false).to_owned();
+            if let Some(existing) = self
+                .path_info_service
+                .get_metadata(*expected_sp.digest())
+                .await
+                .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
+            {
+                return Ok((expected_sp, existing));
+            }
+        }
+
+        if let Some(store_dir) = self.path_info_service.local_store_dir() {
+            use std::os::unix::fs::PermissionsExt;
+            let staging = TempStagingDir::new(&store_dir).map_err(FetcherError::Io)?;
+            let out_file = staging.path().join("out");
+            let mut r = self.download(url.clone(), None).await?;
+            let mut file = tokio::fs::File::create(&out_file).await?;
+            tokio::io::copy(&mut r, &mut file).await?;
+            file.flush().await?;
+            drop(file);
+            tokio::fs::set_permissions(&out_file, std::fs::Permissions::from_mode(0o644)).await?;
+
+            let scan = scan_and_hash_path(out_file.clone(), vec![], DiskExtraHash::None)
+                .await
+                .map_err(FetcherError::Io)?;
+            if let Some(exp) = exp_nar_sha256
+                && exp != scan.nar_sha256
+            {
+                return Err(FetcherError::hash_mismatch(
+                    url,
+                    NixHash::Sha256(exp),
+                    NixHash::Sha256(scan.nar_sha256),
+                ));
+            }
+
+            let nar_hash = NixHash::Sha256(scan.nar_sha256);
+            let store_path = build_ca_path(name, true, &nar_hash, [], false).to_owned();
+            if let Some(existing) = self
+                .path_info_service
+                .get_metadata(*store_path.digest())
+                .await
+                .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
+            {
+                return Ok((store_path, existing));
+            }
+
+            let meta = PathMetadata {
+                store_path: store_path.clone(),
+                references: vec![],
+                nar_size: scan.nar_size,
+                nar_sha256: scan.nar_sha256,
+                signatures: vec![],
+                deriver: None,
+                ca: Some(CAHash::Nar(nar_hash)),
+            };
+            if let Some(reg) = self
+                .path_info_service
+                .put_from_disk(meta, out_file, DiskTransferMode::Move)
+                .await
+                .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
+            {
+                return Ok((store_path, reg));
+            }
+        }
+
+        let mut r = self.download(url.clone(), None).await?;
+        let mut blob_writer = self.blob_engine.open_write().await;
+        let blob_size = tokio::io::copy(&mut r, &mut blob_writer).await?;
+        let node = Node::File {
+            digest: blob_writer.close().await?,
+            size: blob_size,
+            executable: false,
+        };
+        let (nar_size, nar_sha256) = self
+            .nar_calculation_service
+            .calculate_nar(&node)
+            .await
+            .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?;
+
+        if let Some(exp) = exp_nar_sha256
+            && exp != nar_sha256
+        {
+            return Err(FetcherError::hash_mismatch(
+                url,
+                NixHash::Sha256(exp),
+                NixHash::Sha256(nar_sha256),
+            ));
+        }
+
+        let nar_hash = NixHash::Sha256(nar_sha256);
+        let store_path = build_ca_path(name, true, &nar_hash, [], false).to_owned();
+        let path_info = PathInfo {
+            store_path: store_path.clone(),
+            node,
+            references: vec![],
+            nar_size,
+            nar_sha256,
+            signatures: vec![],
+            deriver: None,
+            ca: Some(CAHash::Nar(nar_hash)),
+        };
+        let persisted = self
+            .path_info_service
+            .put(path_info)
+            .await
+            .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?;
+        Ok((store_path, persisted.into_metadata()))
     }
 }
 

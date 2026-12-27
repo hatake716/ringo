@@ -98,7 +98,8 @@ impl AtermWriteable for OutputsBuilder {
 
                 write_char(writer, PAREN_CLOSE)?;
             }
-            OutputsBuilder::InputAddressed(output_names) => {
+            OutputsBuilder::InputAddressed(output_names)
+            | OutputsBuilder::Deferred(output_names) => {
                 for (ii, output_name) in output_names.iter().enumerate() {
                     if ii > 0 {
                         write_char(writer, COMMA)?;
@@ -106,6 +107,31 @@ impl AtermWriteable for OutputsBuilder {
 
                     write_char(writer, PAREN_OPEN)?;
                     write_array_elements(writer, [output_name.as_str(), "", "", ""])?;
+                    write_char(writer, PAREN_CLOSE)?;
+                }
+            }
+            OutputsBuilder::FloatingCa { mode, algo, names } => {
+                let mode_and_algo = mode.mode_and_algo_str(*algo);
+                for (ii, output_name) in names.iter().enumerate() {
+                    if ii > 0 {
+                        write_char(writer, COMMA)?;
+                    }
+                    write_char(writer, PAREN_OPEN)?;
+                    write_array_elements(writer, [output_name.as_str(), "", mode_and_algo, ""])?;
+                    write_char(writer, PAREN_CLOSE)?;
+                }
+            }
+            OutputsBuilder::Impure { mode, algo, names } => {
+                let mode_and_algo = mode.mode_and_algo_str(*algo);
+                for (ii, output_name) in names.iter().enumerate() {
+                    if ii > 0 {
+                        write_char(writer, COMMA)?;
+                    }
+                    write_char(writer, PAREN_OPEN)?;
+                    write_array_elements(
+                        writer,
+                        [output_name.as_str(), "", mode_and_algo, "impure"],
+                    )?;
                     write_char(writer, PAREN_CLOSE)?;
                 }
             }
@@ -133,6 +159,29 @@ impl AtermWriteable for Outputs {
                 ],
             )?;
             write_char(writer, PAREN_CLOSE)?;
+        } else if let Some((mode, algo, is_impure)) = self.ca_spec() {
+            let mode_and_algo = mode.mode_and_algo_str(algo);
+            let hash_tag = if is_impure { "impure" } else { "" };
+            for (ii, output_name) in self.names().enumerate() {
+                if ii > 0 {
+                    write_char(writer, COMMA)?;
+                }
+                write_char(writer, PAREN_OPEN)?;
+                write_array_elements(
+                    writer,
+                    [output_name.as_str(), "", mode_and_algo, hash_tag],
+                )?;
+                write_char(writer, PAREN_CLOSE)?;
+            }
+        } else if self.is_deferred() {
+            for (ii, output_name) in self.names().enumerate() {
+                if ii > 0 {
+                    write_char(writer, COMMA)?;
+                }
+                write_char(writer, PAREN_OPEN)?;
+                write_array_elements(writer, [output_name.as_str(), "", "", ""])?;
+                write_char(writer, PAREN_CLOSE)?;
+            }
         } else {
             for (ii, (output_name, store_path)) in self.iter().enumerate() {
                 let path_str = store_path.to_absolute_path();
@@ -292,7 +341,7 @@ fn write_input_sources(
 }
 
 fn write_system(writer: &mut impl Write, platform: &str) -> Result<(), Error> {
-    write_field(writer, platform, true)?;
+    write_field(writer, platform, false)?;
     Ok(())
 }
 
@@ -323,7 +372,7 @@ where
         }
 
         write_char(writer, PAREN_OPEN)?;
-        write_field(writer, k, false)?;
+        write_field(writer, k, true)?;
         write_char(writer, COMMA)?;
         write_field(writer, v, true)?;
         write_char(writer, PAREN_CLOSE)?;

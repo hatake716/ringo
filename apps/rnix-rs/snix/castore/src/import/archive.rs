@@ -72,8 +72,11 @@ where
     // buffer all of the directory metadata so we can reorder directory
     // contents and entries to meet the requires of the castore.
 
-    // In the first phase, collect up all the regular files and symlinks.
+    // In the first phase, collect up all the regular files, symlinks, dirs, and deferred hardlinks.
     let mut nodes = IngestionEntryGraph::new();
+    let mut regular_files: HashMap<crate::path::PathBuf, (u64, bool, crate::B3Digest)> =
+        HashMap::new();
+    let mut deferred_links: Vec<(crate::path::PathBuf, crate::path::PathBuf)> = Vec::new();
 
     let mut blob_uploader = concurrent_uploads::ConcurrentBlobUploader::new(blob_engine);
 
@@ -106,11 +109,32 @@ where
                     & 64
                     != 0;
 
+                regular_files.insert(path.clone(), (size, executable, digest));
                 IngestionEntry::Regular {
                     path,
                     size,
                     executable,
                     digest,
+                }
+            }
+            tokio_tar::EntryType::Link => {
+                let link_target = entry
+                    .link_name()
+                    .map_err(|e| Error::LinkName(tar_path.clone(), e))?
+                    .ok_or_else(|| Error::MissingSymlinkTarget(tar_path.clone()))?;
+                let target_path = crate::path::PathBuf::from_host_path(link_target.as_ref(), true)
+                    .map_err(|e| Error::PathConvert(link_target.into_owned().into(), e))?;
+                if let Some(&(size, executable, digest)) = regular_files.get(&target_path) {
+                    regular_files.insert(path.clone(), (size, executable, digest));
+                    IngestionEntry::Regular {
+                        path,
+                        size,
+                        executable,
+                        digest,
+                    }
+                } else {
+                    deferred_links.push((path, target_path));
+                    continue;
                 }
             }
             tokio_tar::EntryType::Symlink => IngestionEntry::Symlink {
@@ -138,6 +162,21 @@ where
 
     blob_uploader.join().await.map_err(Error::BlobUploadError)?;
 
+    for (link_path, target_path) in deferred_links {
+        let Some(&(size, executable, digest)) = regular_files.get(&target_path) else {
+            return Err(Error::MissingSymlinkTarget(
+                std::path::PathBuf::from(link_path.to_string()).into(),
+            )
+            .into());
+        };
+        nodes.add(IngestionEntry::Regular {
+            path: link_path,
+            size,
+            executable,
+            digest,
+        })?;
+    }
+
     let root_node = ingest_entries(
         directory_service,
         futures::stream::iter(nodes.finalize()?.into_iter().map(Ok)),
@@ -164,7 +203,7 @@ where
 struct IngestionEntryGraph {
     graph: DiGraph<IngestionEntry, ()>,
     path_to_index: HashMap<crate::path::PathBuf, NodeIndex>,
-    root_node: Option<NodeIndex>,
+    top_level_nodes: Vec<NodeIndex>,
 }
 
 impl Default for IngestionEntryGraph {
@@ -179,7 +218,7 @@ impl IngestionEntryGraph {
         IngestionEntryGraph {
             graph: DiGraph::new(),
             path_to_index: HashMap::new(),
-            root_node: None,
+            top_level_nodes: Vec::new(),
         }
     }
 
@@ -203,25 +242,21 @@ impl IngestionEntryGraph {
             None => self.graph.add_node(entry),
         };
 
-        // for archives, a path with 1 component is the root node
+        // for archives, a path with 1 component is a top-level node
         if path.components().count() == 1 {
-            // We expect archives to contain a single root node, if there is another root node
-            // entry with a different path name, this is unsupported.
-            if let Some(root_node) = self.root_node
-                && self.get_node(root_node).path() != path.as_ref()
-            {
-                return Err(Error::UnexpectedNumberOfTopLevelEntries);
+            if !self.top_level_nodes.contains(&index) {
+                self.top_level_nodes.push(index);
             }
-
-            self.root_node = Some(index)
         } else if let Some(parent_path) = path.parent() {
-            // Recursively add the parent node until it hits the root node.
+            // Recursively add the parent node until it hits a top-level node.
             let parent_index = self.add(IngestionEntry::Dir {
                 path: parent_path.to_owned(),
             })?;
 
             // Insert an edge from the parent directory to the child entry.
-            self.graph.add_edge(parent_index, index, ());
+            if self.graph.find_edge(parent_index, index).is_none() {
+                self.graph.add_edge(parent_index, index, ());
+            }
         }
 
         self.path_to_index.insert(path, index);
@@ -231,23 +266,64 @@ impl IngestionEntryGraph {
 
     /// Traverses the graph in DFS post order and collects the entries into a [`Vec<IngestionEntry>`].
     ///
-    /// Unreachable parts of the graph are not included in the result.
+    /// When there is a single top-level directory, that directory is unwrapped (matching Nix
+    /// tarball semantics). Otherwise, a synthetic root directory wraps all top-level entries.
     pub fn finalize(self) -> Result<Vec<IngestionEntry>, Error> {
-        // There must be a root node.
-        let Some(root_node_index) = self.root_node else {
-            return Err(Error::UnexpectedNumberOfTopLevelEntries);
-        };
-
-        // The root node must be a directory.
-        if !self.get_node(root_node_index).is_dir() {
+        if self.top_level_nodes.is_empty() {
             return Err(Error::UnexpectedNumberOfTopLevelEntries);
         }
 
-        let mut traversal = DfsPostOrder::new(&self.graph, root_node_index);
-        let mut nodes = Vec::with_capacity(self.graph.node_count());
-        while let Some(node_index) = traversal.next(&self.graph) {
-            nodes.push(self.get_node(node_index).clone());
+        if self.top_level_nodes.len() == 1 {
+            let root_node_index = self.top_level_nodes[0];
+            if self.get_node(root_node_index).is_dir() {
+                let mut traversal = DfsPostOrder::new(&self.graph, root_node_index);
+                let mut nodes = Vec::with_capacity(self.graph.node_count());
+                while let Some(node_index) = traversal.next(&self.graph) {
+                    nodes.push(self.get_node(node_index).clone());
+                }
+                return Ok(nodes);
+            }
         }
+
+        // Multiple top-level entries or a single top-level non-directory entry:
+        // wrap under a synthetic "root" directory (matching C++ Nix fetchTarball).
+        let synth_prefix: crate::path::PathBuf = "root".parse().unwrap();
+        let mut nodes = Vec::with_capacity(self.graph.node_count() + 1);
+        for &top_idx in &self.top_level_nodes {
+            let mut traversal = DfsPostOrder::new(&self.graph, top_idx);
+            while let Some(node_index) = traversal.next(&self.graph) {
+                let orig = self.get_node(node_index);
+                let mut prefixed = synth_prefix.clone();
+                for comp in orig.path().components_bytes() {
+                    prefixed.try_push(comp).map_err(|e| {
+                        Error::PathConvert(
+                            std::path::PathBuf::from(orig.path().to_string()).into(),
+                            e,
+                        )
+                    })?;
+                }
+                let wrapped = match orig {
+                    IngestionEntry::Regular {
+                        size,
+                        executable,
+                        digest,
+                        ..
+                    } => IngestionEntry::Regular {
+                        path: prefixed,
+                        size: *size,
+                        executable: *executable,
+                        digest: *digest,
+                    },
+                    IngestionEntry::Symlink { target, .. } => IngestionEntry::Symlink {
+                        path: prefixed,
+                        target: target.clone(),
+                    },
+                    IngestionEntry::Dir { .. } => IngestionEntry::Dir { path: prefixed },
+                };
+                nodes.push(wrapped);
+            }
+        }
+        nodes.push(IngestionEntry::Dir { path: synth_prefix });
 
         Ok(nodes)
     }
@@ -354,8 +430,6 @@ mod test {
 
     #[rstest]
     #[case::no_top_level_entries(&[], Error::UnexpectedNumberOfTopLevelEntries)]
-    #[case::multiple_top_level_dirs(&[&*DIR_A, &*DIR_B], Error::UnexpectedNumberOfTopLevelEntries)]
-    #[case::top_level_file_entry(&[&*FILE_A], Error::UnexpectedNumberOfTopLevelEntries)]
     fn node_ingestion_error(#[case] in_entries: &[&IngestionEntry], #[case] exp_error: Error) {
         let mut nodes = IngestionEntryGraph::new();
 
@@ -368,5 +442,43 @@ mod test {
 
         let error = result.expect_err("expected error");
         assert_eq!(error.to_string(), exp_error.to_string());
+    }
+
+    #[test]
+    fn multiple_top_level_and_single_file_wrap_under_root() {
+        let mut nodes = IngestionEntryGraph::new();
+        nodes.add((*DIR_A).clone()).unwrap();
+        nodes.add((*DIR_B).clone()).unwrap();
+        let finalized = nodes.finalize().unwrap();
+        assert_eq!(
+            finalized.last().unwrap(),
+            &IngestionEntry::Dir {
+                path: "root".parse().unwrap()
+            }
+        );
+        assert!(finalized.contains(&IngestionEntry::Dir {
+            path: "root/a".parse().unwrap()
+        }));
+        assert!(finalized.contains(&IngestionEntry::Dir {
+            path: "root/b".parse().unwrap()
+        }));
+
+        let mut single_file = IngestionEntryGraph::new();
+        single_file.add((*FILE_A).clone()).unwrap();
+        let finalized_file = single_file.finalize().unwrap();
+        assert_eq!(
+            finalized_file,
+            vec![
+                IngestionEntry::Regular {
+                    path: "root/a".parse().unwrap(),
+                    size: 0,
+                    executable: false,
+                    digest: *EMPTY_DIGEST,
+                },
+                IngestionEntry::Dir {
+                    path: "root".parse().unwrap(),
+                },
+            ]
+        );
     }
 }

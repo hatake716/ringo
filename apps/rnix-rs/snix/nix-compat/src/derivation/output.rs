@@ -19,23 +19,54 @@ pub struct OutputHash {
     pub hash: NixHash,
 }
 
-/// Whether the FOD describes the hash of the raw contents (only possible if it's a single file),
-/// or a digest over the NAR representation of the contents.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Whether the FOD or CA derivation describes the hash of raw contents,
+/// a NAR representation, plain text, or a Git tree.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum OutputHashMode {
-    ///The output uses flat hashing mode.
+    /// The output uses flat hashing mode.
     #[default]
     Flat,
-    ///The output uses recursive hashing mode. This is also called NAR hashing mode.
+    /// The output uses recursive hashing mode (NAR).
     Recursive,
+    /// The output uses text hashing mode (plain file content sha256).
+    Text,
+    /// The output uses git object hashing mode.
+    Git,
 }
 
 impl OutputHashMode {
-    /// Return the prefix for this `OutputMode` as used in ATerm representation.
+    /// Return the prefix for this `OutputHashMode` as used in ATerm representation.
     pub const fn as_mode_prefix(&self) -> &'static str {
         match self {
             OutputHashMode::Flat => "",
             OutputHashMode::Recursive => "r:",
+            OutputHashMode::Text => "text:",
+            OutputHashMode::Git => "git:",
+        }
+    }
+
+    /// Return the combined mode + algo string (e.g. `"sha256"`, `"r:sha256"`, `"text:sha256"`, `"git:sha1"`).
+    pub const fn mode_and_algo_str(self, algo: HashAlgo) -> &'static str {
+        match self {
+            OutputHashMode::Flat => algo.as_str(),
+            OutputHashMode::Recursive => match algo {
+                HashAlgo::Md5 => "r:md5",
+                HashAlgo::Sha1 => "r:sha1",
+                HashAlgo::Sha256 => "r:sha256",
+                HashAlgo::Sha512 => "r:sha512",
+            },
+            OutputHashMode::Text => match algo {
+                HashAlgo::Md5 => "text:md5",
+                HashAlgo::Sha1 => "text:sha1",
+                HashAlgo::Sha256 => "text:sha256",
+                HashAlgo::Sha512 => "text:sha512",
+            },
+            OutputHashMode::Git => match algo {
+                HashAlgo::Md5 => "git:md5",
+                HashAlgo::Sha1 => "git:sha1",
+                HashAlgo::Sha256 => "git:sha256",
+                HashAlgo::Sha512 => "git:sha512",
+            },
         }
     }
 }
@@ -47,24 +78,41 @@ impl FromStr for OutputHashMode {
         match s {
             "" | "flat" => Ok(Self::Flat),
             "recursive" => Ok(Self::Recursive),
+            "text" => Ok(Self::Text),
+            "git" => Ok(Self::Git),
             _ => Err(ParseOutputHashModeError::InvalidHashMode(s.to_owned())),
         }
     }
 }
 
 impl OutputHash {
-    /// Construct from a string containing the algo (with an optional `r:` prefix), and a digest.
-    pub fn from_mode_algo_and_digest(
-        mode_and_algo: &str,
-        digest: impl AsRef<[u8]>,
-    ) -> Result<Self, nixhash::Error> {
+    /// Parse `(OutputHashMode, HashAlgo)` from an ATerm mode+algo field such as `"sha256"`,
+    /// `"r:sha256"`, `"text:sha256"`, or `"git:sha1"`.
+    pub fn parse_mode_and_algo(mode_and_algo: &str) -> Result<(OutputHashMode, HashAlgo), nixhash::Error> {
         let (hash_mode, algo_str) = if let Some(algo_str) = mode_and_algo.strip_prefix("r:") {
             (OutputHashMode::Recursive, algo_str)
+        } else if let Some(algo_str) = mode_and_algo.strip_prefix("text:") {
+            (OutputHashMode::Text, algo_str)
+        } else if let Some(algo_str) = mode_and_algo.strip_prefix("git:") {
+            (OutputHashMode::Git, algo_str)
         } else {
             (OutputHashMode::Flat, mode_and_algo)
         };
 
-        let algo = algo_str.parse()?;
+        let algo: HashAlgo = algo_str.parse()?;
+        if hash_mode == OutputHashMode::Text && algo != HashAlgo::Sha256 {
+            return Err(nixhash::Error::InvalidAlgo(mode_and_algo.to_string()));
+        }
+
+        Ok((hash_mode, algo))
+    }
+
+    /// Construct from a string containing the algo (with an optional mode prefix), and a digest.
+    pub fn from_mode_algo_and_digest(
+        mode_and_algo: &str,
+        digest: impl AsRef<[u8]>,
+    ) -> Result<Self, nixhash::Error> {
+        let (hash_mode, algo) = Self::parse_mode_and_algo(mode_and_algo)?;
 
         Ok(OutputHash {
             mode: hash_mode,
@@ -75,15 +123,7 @@ impl OutputHash {
     /// Returns the OutputHashMode prefix str and the algo, concatenated.
     /// This is used in the ATerm representation.
     pub const fn as_mode_and_algo_str(&self) -> &'static str {
-        match self.mode {
-            OutputHashMode::Flat => self.hash.algo().as_str(),
-            OutputHashMode::Recursive => match self.hash.algo() {
-                HashAlgo::Md5 => "r:md5",
-                HashAlgo::Sha1 => "r:sha1",
-                HashAlgo::Sha256 => "r:sha256",
-                HashAlgo::Sha512 => "r:sha512",
-            },
-        }
+        self.mode.mode_and_algo_str(self.hash.algo())
     }
 }
 

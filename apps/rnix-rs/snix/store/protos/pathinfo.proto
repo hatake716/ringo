@@ -118,7 +118,11 @@ message NARInfo {
       FLAT_SHA256 = 7;
       FLAT_SHA512 = 8;
 
-      // TODO: what happens in Rust if we introduce a new enum kind here?
+      // Produced when using fixed-output derivations / CA paths with git hashing.
+      GIT_SHA1 = 9;
+      GIT_SHA256 = 10;
+      GIT_SHA512 = 11;
+      GIT_MD5 = 12;
     }
 
     // The hashing type used.

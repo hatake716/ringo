@@ -1,5 +1,16 @@
 use crate::{nixhash::Sha256, store_path::StorePathRef};
 
+/// Lookup state for an input derivation's [hash derivation modulo].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HdmLookup {
+    /// Known static HDM digest (input-addressed or fixed-output).
+    Found(Sha256),
+    /// Derivation is floating CA, impure, or deferred (output paths unresolved at eval time).
+    Deferred,
+    /// Derivation was not found in the lookup table.
+    Missing,
+}
+
 /// Lookup hash derivation modulo for a derivation.
 ///
 /// The [hash derivation modulo] is recursive. And so to calculate the HDM of a
@@ -16,6 +27,14 @@ pub trait HashDerivationModuloLookup {
     ///
     /// [hash derivation module]: nix_compat::derivation#hash-derivation-module
     fn lookup_hdm(&self, drv_path: &StorePathRef<'_>) -> Option<Sha256>;
+
+    /// Lookup whether the derivation has a known HDM, is deferred (floating CA / impure), or is missing.
+    fn lookup_hdm_state(&self, drv_path: &StorePathRef<'_>) -> HdmLookup {
+        match self.lookup_hdm(drv_path) {
+            Some(h) => HdmLookup::Found(h),
+            None => HdmLookup::Missing,
+        }
+    }
 }
 
 /// Implement [`HashDerivationModuloLookup`] using the provided closure.

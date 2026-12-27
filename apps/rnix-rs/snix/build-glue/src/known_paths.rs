@@ -10,7 +10,7 @@
 
 use hashbrown::{HashMap, hash_map::Entry};
 use nix_compat::{
-    derivation::{Derivation, DerivationBuilder, DerivationError, HashDerivationModuloLookup},
+    derivation::{Derivation, DerivationBuilder, DerivationError, HashDerivationModuloLookup, HdmLookup},
     nixhash::Sha256,
     store_path::{StorePath, StorePathName, StorePathNameBuf, StorePathRef},
 };
@@ -27,9 +27,9 @@ use crate::{
 pub struct KnownPaths {
     /// All known derivation or FOD hashes.
     ///
-    /// Keys are derivation paths, values are a tuple of the "hash derivation
-    /// modulo" and the Derivation struct itself.
-    derivations: HashMap<StorePath, (Sha256, Derivation)>,
+    /// Keys are derivation paths, values are a tuple of the optional "hash derivation
+    /// modulo" (`None` for floating CA / impure / deferred derivations) and the Derivation struct itself.
+    derivations: HashMap<StorePath, (Option<Sha256>, Derivation)>,
 
     /// A map from output path to (one) drv path.
     /// Note that in the case of FODs, multiple drvs can produce the same output
@@ -45,7 +45,7 @@ impl KnownPaths {
     pub fn get_hash_derivation_modulo(&self, drv_path: &StorePathRef) -> Option<&Sha256> {
         self.derivations
             .get(drv_path)
-            .map(|(hash_derivation_modulo, _derivation)| hash_derivation_modulo)
+            .and_then(|(hash_derivation_modulo, _derivation)| hash_derivation_modulo.as_ref())
     }
 
     /// Return a reference to the Derivation for a given drv path.
@@ -92,8 +92,12 @@ impl KnownPaths {
             }
         }
 
-        // compute the hash derivation modulo
-        let hash_derivation_modulo = drv.hash_derivation_modulo(&*self)?;
+        // compute the hash derivation modulo (unless floating CA / impure / deferred)
+        let hash_derivation_modulo = if drv.is_deferred_hdm() {
+            None
+        } else {
+            Some(drv.hash_derivation_modulo(&*self)?)
+        };
 
         // For all output paths, update our lookup table.
         // We only write into the lookup table once.
@@ -116,6 +120,31 @@ impl KnownPaths {
                 Ok(&old.into_mut().1)
             }
             Entry::Vacant(entry) => Ok(&entry.insert((hash_derivation_modulo, drv)).1),
+        }
+    }
+
+    /// Register a derivation loaded from the store (after its dependencies were verified/loaded)
+    /// without altering its verified derivation path.
+    pub fn insert_loaded_derivation(
+        &mut self,
+        unverified: nix_compat::derivation::UnverifiedDerivation,
+        name: &StorePathName,
+    ) -> Result<&Derivation, Error> {
+        let drv = unverified.verify(name, &*self)?;
+        let hdm = if drv.is_deferred_hdm() {
+            None
+        } else {
+            Some(drv.hash_derivation_modulo(&*self)?)
+        };
+        for output_path in drv.outputs().store_paths() {
+            self.outputs_to_drvpath
+                .entry(output_path.clone())
+                .or_insert(drv.drv_path().to_owned());
+        }
+        let entry = self.derivations.entry(drv.drv_path().to_owned());
+        match entry {
+            Entry::Occupied(old) => Ok(&old.into_mut().1),
+            Entry::Vacant(entry) => Ok(&entry.insert((hdm, drv)).1),
         }
     }
 
@@ -165,6 +194,14 @@ impl KnownPaths {
 impl HashDerivationModuloLookup for &KnownPaths {
     fn lookup_hdm(&self, drv_path: &StorePathRef<'_>) -> Option<Sha256> {
         self.get_hash_derivation_modulo(drv_path).copied()
+    }
+
+    fn lookup_hdm_state(&self, drv_path: &StorePathRef<'_>) -> HdmLookup {
+        match self.derivations.get(drv_path) {
+            Some((Some(hdm), _)) => HdmLookup::Found(*hdm),
+            Some((None, _)) => HdmLookup::Deferred,
+            None => HdmLookup::Missing,
+        }
     }
 }
 

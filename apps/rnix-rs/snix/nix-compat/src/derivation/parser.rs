@@ -14,11 +14,14 @@ use thiserror;
 
 use crate::derivation::parse_error::{ErrorKind, NomError, NomResult, into_nomerror};
 use crate::derivation::{
-    DerivationBuilder, OutputHash, OutputName, Outputs, UnverifiedDerivation,
+    DerivationBuilder, OutputHash, OutputHashMode, OutputName, Outputs, UnverifiedDerivation,
     UnverifiedOutputsBuilder, write,
 };
 use crate::store_path::{self, StorePath};
-use crate::{aterm, nixhash};
+use crate::{
+    aterm,
+    nixhash::{self, HashAlgo},
+};
 
 #[derive(Debug, thiserror::Error)]
 /// The error type for derivation parsing errors
@@ -79,10 +82,16 @@ pub fn parse_streaming(i: &[u8]) -> (Result<UnverifiedDerivation, Error<&[u8]>>,
     }
 }
 
-/// Parse one output in ATerm. This is 4 string fields inside parans:
+enum ParsedOutputEntry {
+    Known(OutputName, StorePath, Option<OutputHash>),
+    FloatingCa(OutputName, OutputHashMode, HashAlgo),
+    Impure(OutputName, OutputHashMode, HashAlgo),
+    Deferred(OutputName),
+}
+
+/// Parse one output in ATerm. This is 4 string fields inside parens:
 /// output name, output path, algo (and mode), digest.
-/// Returns the [`OutputName`], output [`StorePath`] and possible FOD [`OutputHash`].
-fn parse_output(i: &[u8]) -> NomResult<&[u8], (OutputName, StorePath, Option<OutputHash>)> {
+fn parse_output_entry(i: &[u8]) -> NomResult<&[u8], ParsedOutputEntry> {
     delimited(
         nomchar('('),
         map_res(
@@ -104,8 +113,28 @@ fn parse_output(i: &[u8]) -> NomResult<&[u8], (OutputName, StorePath, Option<Out
                     })
                 })?;
 
-                // This can't be an empty string in ATerms written to disk.
-                // This being an empty string can only occur during output path calculation.
+                if output_path_str.is_empty() {
+                    if algo_and_mode.is_empty() && encoded_digest.is_empty() {
+                        return Ok(ParsedOutputEntry::Deferred(output_name));
+                    }
+                    let (mode, algo) = OutputHash::parse_mode_and_algo(&algo_and_mode).map_err(|err| {
+                        nom::Err::Failure(NomError {
+                            input: i,
+                            code: ErrorKind::NixHashError(err),
+                        })
+                    })?;
+                    if encoded_digest == b"impure" {
+                        return Ok(ParsedOutputEntry::Impure(output_name, mode, algo));
+                    }
+                    if encoded_digest.is_empty() {
+                        return Ok(ParsedOutputEntry::FloatingCa(output_name, mode, algo));
+                    }
+                    return Err(nom::Err::Failure(NomError {
+                        input: i,
+                        code: crate::store_path::ParseStorePathError::Length.into(),
+                    }));
+                }
+
                 let path = string_to_store_path(i, &output_path_str)?;
 
                 let output_hash = if algo_and_mode.is_empty() && encoded_digest.is_empty() {
@@ -118,7 +147,6 @@ fn parse_output(i: &[u8]) -> NomResult<&[u8], (OutputName, StorePath, Option<Out
                                 nom::Err::Failure(NomError {
                                     input: i,
                                     code: ErrorKind::NixHashError(
-                                        // TODO: do we still need the outer error?
                                         nixhash::Error::InvalidBase16Encoding(err),
                                     ),
                                 })
@@ -134,7 +162,7 @@ fn parse_output(i: &[u8]) -> NomResult<&[u8], (OutputName, StorePath, Option<Out
                             })?,
                     )
                 };
-                Ok((output_name, path, output_hash))
+                Ok(ParsedOutputEntry::Known(output_name, path, output_hash))
             },
         ),
         nomchar(')'),
@@ -142,15 +170,24 @@ fn parse_output(i: &[u8]) -> NomResult<&[u8], (OutputName, StorePath, Option<Out
     .parse(i)
 }
 
-/// Parse multiple outputs in ATerm. This is a list of things acccepted by
-/// parse_output, and takes care of turning the (String, Output) returned from
-/// it to a BTreeMap.
-/// We don't use parse_kv here, as it's dealing with 2-tuples, and these are
-/// 4-tuples.
+#[cfg(test)]
+fn parse_output(i: &[u8]) -> NomResult<&[u8], (OutputName, StorePath, Option<OutputHash>)> {
+    let (rest, entry) = parse_output_entry(i)?;
+    match entry {
+        ParsedOutputEntry::Known(name, path, hash) => Ok((rest, (name, path, hash))),
+        _ => Err(nom::Err::Failure(NomError {
+            input: i,
+            code: crate::store_path::ParseStorePathError::Length.into(),
+        })),
+    }
+}
+
+/// Parse multiple outputs in ATerm. This is a list of things accepted by
+/// parse_output_entry, and builds [`Outputs`].
 fn parse_outputs(i: &[u8]) -> NomResult<&[u8], Outputs> {
     let res = delimited(
         nomchar('['),
-        separated_list1(tag(","), parse_output),
+        separated_list1(tag(","), parse_output_entry),
         nomchar(']'),
     )
     .parse(i);
@@ -158,15 +195,27 @@ fn parse_outputs(i: &[u8]) -> NomResult<&[u8], Outputs> {
     match res {
         Ok((rst, outputs_lst)) => {
             let mut builder = UnverifiedOutputsBuilder::default();
-            for (output_name, store_path, output_hash) in outputs_lst {
-                builder
-                    .try_insert(output_name, store_path, output_hash)
-                    .map_err(|err| {
-                        nom::Err::Failure(NomError {
-                            input: i,
-                            code: ErrorKind::InvalidOutputs(err),
-                        })
-                    })?;
+            for entry in outputs_lst {
+                let res = match entry {
+                    ParsedOutputEntry::Known(output_name, store_path, output_hash) => {
+                        builder.try_insert(output_name, store_path, output_hash)
+                    }
+                    ParsedOutputEntry::FloatingCa(output_name, mode, algo) => {
+                        builder.try_insert_floating_ca(output_name, mode, algo)
+                    }
+                    ParsedOutputEntry::Impure(output_name, mode, algo) => {
+                        builder.try_insert_impure(output_name, mode, algo)
+                    }
+                    ParsedOutputEntry::Deferred(output_name) => {
+                        builder.try_insert_deferred(output_name)
+                    }
+                };
+                res.map_err(|err| {
+                    nom::Err::Failure(NomError {
+                        input: i,
+                        code: ErrorKind::InvalidOutputs(err),
+                    })
+                })?;
             }
             let outputs = builder.try_build().map_err(|err| {
                 nom::Err::Failure(NomError {

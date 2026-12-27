@@ -42,6 +42,7 @@ pub struct SnixStoreIO {
     std_io: StdIO,
     pub(crate) tokio_handle: tokio::runtime::Handle,
     direct_store_dir: Option<std::path::PathBuf>,
+    logical_store_dir: String,
     path_validator: Option<StorePathValidator>,
     verified_on_disk: std::sync::RwLock<std::collections::HashSet<[u8; 20]>>,
 }
@@ -98,9 +99,16 @@ impl SnixStoreIO {
             std_io: StdIO {},
             tokio_handle,
             direct_store_dir: None,
+            logical_store_dir: nix_compat::store_path::current_store_dir().into_owned(),
             path_validator: None,
             verified_on_disk: std::sync::RwLock::new(std::collections::HashSet::new()),
         }
+    }
+
+    /// Configure the logical store directory returned by `builtins.storeDir` (e.g. `"/nix/store"`).
+    pub fn with_logical_store_dir(mut self, dir: String) -> Self {
+        self.logical_store_dir = nix_compat::store_path::normalize_store_dir(&dir);
+        self
     }
 
     /// Enable direct POSIX filesystem reads when `dir == "/nix/store"` and the store path
@@ -117,9 +125,10 @@ impl SnixStoreIO {
         self
     }
 
-    /// Check whether `store_path` is materialized under `/nix/store` and valid in the store.
+    /// Check whether `store_path` is materialized under `logical_store_dir` and valid in the store.
     fn is_valid_on_disk(&self, store_path: &StorePathRef<'_>) -> bool {
-        if self.direct_store_dir.as_deref() != Some(std::path::Path::new("/nix/store")) {
+        let logical = std::path::Path::new(&self.logical_store_dir);
+        if self.direct_store_dir.as_deref() != Some(logical) {
             return false;
         }
         if self
@@ -130,7 +139,7 @@ impl SnixStoreIO {
         {
             return true;
         }
-        let disk_path = std::path::Path::new("/nix/store").join(store_path.to_string());
+        let disk_path = logical.join(store_path.to_string());
         if disk_path.symlink_metadata().is_err() {
             return false;
         }
@@ -149,10 +158,11 @@ impl SnixStoreIO {
         valid
     }
 
-    /// Ensure a store path is realized when `direct_store_dir == "/nix/store"`, returning
+    /// Ensure a store path is realized when `direct_store_dir == logical_store_dir`, returning
     /// `Ok(true)` if the path is now valid on disk and can be read directly via `StdIO`.
     fn try_realize_valid_on_disk(&self, store_path: &StorePathRef<'_>) -> io::Result<bool> {
-        if self.direct_store_dir.as_deref() != Some(std::path::Path::new("/nix/store")) {
+        let logical = std::path::Path::new(&self.logical_store_dir);
+        if self.direct_store_dir.as_deref() != Some(logical) {
             return Ok(false);
         }
         if self.is_valid_on_disk(store_path) {
@@ -174,7 +184,8 @@ impl SnixStoreIO {
         &self,
         store_path: &nix_compat::store_path::StorePath,
     ) -> bool {
-        if self.direct_store_dir.as_deref() == Some(std::path::Path::new("/nix/store")) {
+        let logical = std::path::Path::new(&self.logical_store_dir);
+        if self.direct_store_dir.as_deref() == Some(logical) {
             if self
                 .verified_on_disk
                 .read()
@@ -191,8 +202,8 @@ impl SnixStoreIO {
             .await
             .unwrap_or(false)
         {
-            if self.direct_store_dir.as_deref() == Some(std::path::Path::new("/nix/store")) {
-                let disk_path = std::path::Path::new("/nix/store").join(store_path.to_string());
+            if self.direct_store_dir.as_deref() == Some(logical) {
+                let disk_path = logical.join(store_path.to_string());
                 if disk_path.symlink_metadata().is_ok() {
                     self.verified_on_disk
                         .write()
@@ -572,7 +583,7 @@ impl EvalIO for SnixStoreIO {
 
     #[instrument(skip(self), ret(level = Level::TRACE))]
     fn store_dir(&self) -> Option<String> {
-        Some("/nix/store".to_string())
+        Some(self.logical_store_dir.clone())
     }
 
     fn get_env(&self, key: &OsStr) -> Option<OsString> {

@@ -386,13 +386,14 @@ impl NixDb {
         Ok(out)
     }
 
-    /// Return the ASCII range `[lower, upper)` matching `/nix/store/<hash32>-*` for B-Tree seek.
+    /// Return the ASCII range `[lower, upper)` matching `<storeDir>/<hash32>-*` for B-Tree seek.
     fn hash_part_bounds(digest: &[u8; 20]) -> (String, String) {
         let b32 = nixbase32::encode(digest);
+        let store_dir = nix_compat::store_path::current_store_dir();
         (
-            format!("{}/{}-", nix_compat::store_path::STORE_DIR, b32),
+            format!("{store_dir}/{b32}-"),
             // '.' (ASCII 46) immediately follows '-' (ASCII 45) under SQLite BINARY collation.
-            format!("{}/{}.", nix_compat::store_path::STORE_DIR, b32),
+            format!("{store_dir}/{b32}."),
         )
     }
 

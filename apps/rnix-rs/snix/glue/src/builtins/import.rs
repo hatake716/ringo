@@ -124,13 +124,14 @@ fn hash_bytes_as_nar(bytes: &[u8]) -> std::io::Result<(u64, [u8; 32])> {
 fn hash_regular_reader_nar_and_flat(
     mut reader: Box<dyn Read>,
     size: u64,
+    executable: bool,
     need_flat: bool,
 ) -> std::io::Result<(u64, [u8; 32], Option<[u8; 32]>)> {
     let mut nar_writer = NarSha256Writer::new();
     let mut flat_hasher = need_flat.then(sha2::Sha256::new);
     {
         let nar_node = nix_compat::nar::writer::open(&mut nar_writer)?;
-        let (writer, manual) = nar_node.file_manual_write(false, size)?;
+        let (writer, manual) = nar_node.file_manual_write(executable, size)?;
         let mut buf = [0u8; 64 * 1024];
         let mut remaining = size;
         while remaining > 0 {
@@ -471,17 +472,27 @@ mod import_builtins {
                     .to_owned()
             }
         };
+        let resolved_path = std::fs::canonicalize(&path).map_err(|e| ErrorKind::IO {
+            path: Some(path.clone()),
+            error: Rc::new(e),
+        })?;
         // Fast zero-BlobEngine path: hash directly on disk, short-circuit if `has()` is true,
         // and materialize via `put_from_disk` when a local store is available.
-        let file_meta = std::fs::metadata(&path)?;
-        let (nar_size, nar_sha256, ca, store_path, staged_entries) = match file_meta
+        let file_meta = std::fs::metadata(&resolved_path)?;
+        let (nar_size, nar_sha256, ca, store_path, staged_entries, is_exec) = match file_meta
             .file_type()
             .into()
         {
             FileType::Regular => {
-                let reader = state.open(&path)?;
-                let (nar_size, nar_sha256, flat_sha256) =
-                    hash_regular_reader_nar_and_flat(reader, file_meta.len(), !recursive_ingestion)?;
+                let executable =
+                    recursive_ingestion && snix_store::nar::is_nix_executable(file_meta.permissions().mode());
+                let reader = state.open(&resolved_path)?;
+                let (nar_size, nar_sha256, flat_sha256) = hash_regular_reader_nar_and_flat(
+                    reader,
+                    file_meta.len(),
+                    executable,
+                    !recursive_ingestion,
+                )?;
                 let ca = if recursive_ingestion {
                     if let Some(expected_nar_sha256) = expected_sha256
                         && expected_nar_sha256 != nar_sha256
@@ -510,15 +521,16 @@ mod import_builtins {
                 };
                 let store_path =
                     build_ca_path(&name, recursive_ingestion, &ca.hash(), [], false).to_owned();
-                (nar_size, nar_sha256, ca, store_path, None)
+                (nar_size, nar_sha256, ca, store_path, None, executable)
             }
             FileType::Directory if !recursive_ingestion => {
                 return Err(ImportError::FlatImportOfNonFile(path))?;
             }
             FileType::Directory => {
                 let entries =
-                    collect_filtered_entries(Rc::clone(&state), &co, path.as_ref(), filter).await?;
-                let (nar_size, nar_sha256) = hash_filtered_entries_nar(&path, &entries)?;
+                    collect_filtered_entries(Rc::clone(&state), &co, resolved_path.as_ref(), filter)
+                        .await?;
+                let (nar_size, nar_sha256) = hash_filtered_entries_nar(&resolved_path, &entries)?;
                 if let Some(expected_nar_sha256) = expected_sha256
                     && expected_nar_sha256 != nar_sha256
                 {
@@ -531,7 +543,7 @@ mod import_builtins {
                 }
                 let ca = CAHash::Nar(NixHash::Sha256(nar_sha256));
                 let store_path = build_ca_path(&name, true, &ca.hash(), [], false).to_owned();
-                (nar_size, nar_sha256, ca, store_path, Some(entries))
+                (nar_size, nar_sha256, ca, store_path, Some(entries), false)
             }
             FileType::Symlink => {
                 return Err(snix_eval::ErrorKind::IO {
@@ -583,13 +595,15 @@ mod import_builtins {
             let (staged_src, xfer_mode) = match staged_entries.as_deref() {
                 Some(entries) => {
                     let root_out = staging.path().join("out");
-                    stage_filtered_entries_to_dir(&path, entries, &root_out)?;
+                    stage_filtered_entries_to_dir(&resolved_path, entries, &root_out)?;
                     (root_out, DiskTransferMode::Move)
                 }
                 None => {
-                    if (file_meta.permissions().mode() & 0o100) != 0 {
+                    if !recursive_ingestion
+                        && snix_store::nar::is_nix_executable(file_meta.permissions().mode())
+                    {
                         let root_out = staging.path().join("out");
-                        let mut src_f = state.open(&path)?;
+                        let mut src_f = state.open(&resolved_path)?;
                         let mut dst_f = std::fs::File::create(&root_out)?;
                         std::io::copy(&mut src_f, &mut dst_f)?;
                         dst_f.flush()?;
@@ -597,7 +611,7 @@ mod import_builtins {
                         std::fs::set_permissions(&root_out, std::fs::Permissions::from_mode(0o644))?;
                         (root_out, DiskTransferMode::Move)
                     } else {
-                        (path.clone(), DiskTransferMode::Copy)
+                        (resolved_path.clone(), DiskTransferMode::Copy)
                     }
                 }
             };
@@ -625,9 +639,11 @@ mod import_builtins {
 
         // Non-local fallback (e.g., pure in-memory castore TestEnv).
         let root_node = match staged_entries {
-            Some(entries) => ingest_filtered_entries_to_castore(Rc::clone(&state), &path, entries).await?,
+            Some(entries) => {
+                ingest_filtered_entries_to_castore(Rc::clone(&state), &resolved_path, entries).await?
+            }
             None => {
-                let mut file = state.open(&path)?;
+                let mut file = state.open(&resolved_path)?;
                 let (blob_digest, blob_size) = copy_to_blob_engine(
                     state.tokio_handle.clone(),
                     &state.scheduler.blob_engine,
@@ -637,7 +653,7 @@ mod import_builtins {
                 Node::File {
                     digest: blob_digest,
                     size: blob_size,
-                    executable: false,
+                    executable: is_exec,
                 }
             }
         };
@@ -696,24 +712,36 @@ mod import_builtins {
         let filter = args.select("filter");
 
         // Construct a sha256 hasher, which is needed for flat ingestion.
-        let recursive_ingestion = args
-            .select("recursive")
-            .map(|r| r.as_bool())
-            .transpose()?
-            .unwrap_or(true); // Yes, yes, Nix, by default, puts `recursive = true;`.
+        let recursive_ingestion = match args.select("recursive") {
+            Some(r) => {
+                let forced = generators::request_force(&co, r.clone()).await;
+                if forced.is_catchable() {
+                    return Ok(forced);
+                }
+                forced.as_bool()?
+            }
+            None => true, // Yes, yes, Nix, by default, puts `recursive = true;`.
+        };
 
-        let expected_sha256 = args
-            .select("sha256")
-            .map(|h| {
-                h.to_str().and_then(|expected| {
+        let expected_sha256 = match args.select("sha256") {
+            Some(h) => {
+                let forced = generators::request_force(&co, h.clone()).await;
+                if forced.is_catchable() {
+                    return Ok(forced);
+                }
+                if matches!(forced, Value::Null) {
+                    None
+                } else {
+                    let expected = forced.to_str()?;
                     match NixHash::from_str(expected.to_str()?, Some(HashAlgo::Sha256)) {
-                        Ok(NixHash::Sha256(digest)) => Ok(digest),
+                        Ok(NixHash::Sha256(digest)) => Some(digest),
                         Ok(_) => unreachable!(),
-                        Err(e) => Err(ErrorKind::InvalidHash(e.to_string())),
+                        Err(e) => return Err(ErrorKind::InvalidHash(e.to_string())),
                     }
-                })
-            })
-            .transpose()?;
+                }
+            }
+            None => None,
+        };
 
         import_helper(
             state,
@@ -815,7 +843,7 @@ mod import_builtins {
 
         let content_bytes: &[u8] = content.as_bytes();
         let content_digest: [u8; 32] = sha2::Sha256::digest(content_bytes).into();
-        let references: Vec<StorePath> = content
+        let references_set: std::collections::BTreeSet<StorePath> = content
             .iter_ctx_plain()
             .map(|elem| StorePath::from_absolute_path(elem.as_bytes()))
             .collect::<Result<_, _>>()
@@ -824,9 +852,10 @@ mod import_builtins {
         let store_path = build_text_path_from_content_digest(
             name,
             content_digest,
-            references.iter().map(StorePath::as_ref),
+            references_set.iter().map(StorePath::as_ref),
         )
         .to_owned();
+        let references: Vec<StorePath> = references_set.into_iter().collect();
 
         // Short-circuit immediately when already present in the store (zero BlobEngine/IO).
         if state

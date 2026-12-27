@@ -1,6 +1,6 @@
 use crate::nixbase32;
 use bstr::ByteSlice;
-use data_encoding::{BASE64, BASE64_NOPAD, HEXLOWER};
+use data_encoding::{BASE64, BASE64_NOPAD, HEXLOWER, HEXLOWER_PERMISSIVE};
 use std::cmp::Ordering;
 use std::fmt::Display;
 use thiserror;
@@ -74,7 +74,15 @@ pub enum NixHash {
 /// and thus affects the calculated output hash.
 impl Ord for NixHash {
     fn cmp(&self, other: &NixHash) -> Ordering {
-        self.digest_as_bytes().cmp(other.digest_as_bytes())
+        self.algo()
+            .as_str()
+            .cmp(other.algo().as_str())
+            .then_with(|| {
+                self.digest_as_bytes()
+                    .iter()
+                    .rev()
+                    .cmp(other.digest_as_bytes().iter().rev())
+            })
     }
 }
 
@@ -112,6 +120,16 @@ impl NixHash {
             NixHash::Sha1(digest) => digest,
             NixHash::Sha256(digest) => digest,
             NixHash::Sha512(digest) => digest.as_ref(),
+        }
+    }
+
+    /// Returns an all-zero [`NixHash`] for the given [`HashAlgo`].
+    pub fn zero(algo: HashAlgo) -> NixHash {
+        match algo {
+            HashAlgo::Md5 => NixHash::Md5([0u8; 16]),
+            HashAlgo::Sha1 => NixHash::Sha1([0u8; 20]),
+            HashAlgo::Sha256 => NixHash::Sha256([0u8; 32]),
+            HashAlgo::Sha512 => NixHash::Sha512(Box::new([0u8; 64])),
         }
     }
 
@@ -274,6 +292,53 @@ impl NixHash {
         let algo = want_algo.ok_or_else(|| Error::MissingInlineHashAlgo(s.to_string()))?;
         decode_digest(s.as_bytes(), algo)
     }
+
+    /// Parses a hash string constraining decoding to a specific input format when `format` is `Some`.
+    pub fn from_str_with_format(
+        s: &str,
+        want_algo: Option<HashAlgo>,
+        format: Option<&str>,
+    ) -> Result<NixHash, Error> {
+        let Some(fmt) = format else {
+            return Self::from_str(s, want_algo);
+        };
+        if fmt == "sri" {
+            let parsed = Self::from_sri(s)?;
+            if let Some(algo) = want_algo
+                && algo != parsed.algo()
+            {
+                return Err(Error::ConflictingHashAlgos(algo, parsed.algo()));
+            }
+            return Ok(parsed);
+        }
+
+        let algo = want_algo.ok_or_else(|| Error::MissingInlineHashAlgo(s.to_string()))?;
+        let raw = s.as_bytes();
+        let digest = match fmt {
+            "base16" => {
+                if raw.len() != HEXLOWER.encode_len(algo.digest_length()) {
+                    return Err(Error::InvalidDigestLength(algo));
+                }
+                HEXLOWER_PERMISSIVE
+                    .decode(raw)
+                    .map_err(Error::InvalidBase16Encoding)?
+            }
+            "nix32" | "base32" => {
+                if raw.len() != nixbase32::encode_len(algo.digest_length()) {
+                    return Err(Error::InvalidDigestLength(algo));
+                }
+                nixbase32::decode(raw).map_err(Error::InvalidBase32Encoding)?
+            }
+            "base64" => {
+                if raw.len() != BASE64.encode_len(algo.digest_length()) {
+                    return Err(Error::InvalidDigestLength(algo));
+                }
+                BASE64.decode(raw).map_err(Error::InvalidBase64Encoding)?
+            }
+            other => return Err(Error::InvalidFormat(other.to_string())),
+        };
+        Self::from_algo_and_digest(algo, &digest)
+    }
 }
 
 /// Errors related to NixHash construction.
@@ -293,18 +358,20 @@ pub enum Error {
     InvalidBase64Encoding(data_encoding::DecodeError),
     #[error("conflicting hash algo: {0} (hash_algo) vs {1} (inline)")]
     ConflictingHashAlgos(HashAlgo, HashAlgo),
+    #[error("invalid hash format: '{0}'")]
+    InvalidFormat(String),
     #[error("missing inline hash algo, but no externally-specified algo: {0:?}")]
     MissingInlineHashAlgo(String),
 }
 
 /// Decode a plain digest depending on the hash algo specified externally.
-/// hexlower, nixbase32 and base64 encodings are supported - the encoding is
+/// hex (case-insensitive), nixbase32 and base64 encodings are supported - the encoding is
 /// inferred from the input length.
 fn decode_digest(s: &[u8], algo: HashAlgo) -> Result<NixHash, Error> {
     // for the chosen hash algo, calculate the expected (decoded) digest length
     // (as bytes)
     let digest = if s.len() == HEXLOWER.encode_len(algo.digest_length()) {
-        HEXLOWER
+        HEXLOWER_PERMISSIVE
             .decode(s.as_ref())
             .map_err(Error::InvalidBase16Encoding)?
     } else if s.len() == nixbase32::encode_len(algo.digest_length()) {
@@ -562,5 +629,44 @@ mod tests {
         let deserialized: NixHash =
             serde_json::from_str(nixhash_str_json).expect("must deserialize");
         assert_eq!(&nixhash_actual, &deserialized);
+    }
+
+    #[test]
+    fn uppercase_hex_and_format_constraint() {
+        let upper = "sha256:A5CE9C155ED09397614646C9717FC7CD94B1023D7B76B618D409E4FEFD6E9D39";
+        let upper_bare = "A5CE9C155ED09397614646C9717FC7CD94B1023D7B76B618D409E4FEFD6E9D39";
+        assert_eq!(NIXHASH_SHA256, NixHash::from_str(upper, None).unwrap());
+        assert_eq!(
+            NIXHASH_SHA256,
+            NixHash::from_str_with_format(upper_bare, Some(HashAlgo::Sha256), Some("base16"))
+                .unwrap()
+        );
+        assert!(NixHash::from_str_with_format(upper, Some(HashAlgo::Sha256), Some("base16")).is_err());
+        assert!(NixHash::from_str_with_format(upper, None, Some("nix32")).is_err());
+        assert!(NixHash::from_str_with_format(upper, None, Some("sri")).is_err());
+        assert_eq!(
+            NIXHASH_SHA1,
+            NixHash::from_str_with_format(
+                "sha1-YBZ3eZfDCrAkE89QlWIs15JCg6w=",
+                None,
+                Some("sri"),
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn ord_matches_nixbase32_order() {
+        let h1 = NixHash::Sha256(hex!(
+            "00000000000000000000000000000000000000000000000000000000000000ff"
+        ));
+        let h2 = NixHash::Sha256(hex!(
+            "ff00000000000000000000000000000000000000000000000000000000000000"
+        ));
+        assert_eq!(
+            h1.cmp(&h2),
+            crate::nixbase32::encode(h1.digest_as_bytes())
+                .cmp(&crate::nixbase32::encode(h2.digest_as_bytes()))
+        );
     }
 }

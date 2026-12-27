@@ -22,6 +22,75 @@ pub const ENCODED_DIGEST_SIZE: usize = nixbase32::encode_len(DIGEST_SIZE);
 pub const STORE_DIR: &str = "/nix/store";
 pub const STORE_DIR_WITH_SLASH: &str = "/nix/store/";
 
+static GLOBAL_STORE_DIR: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+std::thread_local! {
+    static THREAD_STORE_DIR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Normalize a logical store directory path (stripping trailing slashes except `"/"`).
+pub fn normalize_store_dir(dir: &str) -> String {
+    let trimmed = dir.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Format `{store_dir}/` safely without doubling slashes when `store_dir == "/"`.
+pub(crate) fn store_dir_with_slash(store_dir: &str) -> std::borrow::Cow<'_, str> {
+    let norm = normalize_store_dir(store_dir);
+    if norm == "/" {
+        std::borrow::Cow::Borrowed("/")
+    } else {
+        std::borrow::Cow::Owned(format!("{norm}/"))
+    }
+}
+
+/// Return the effective logical store directory for the current thread or process.
+pub fn current_store_dir() -> std::borrow::Cow<'static, str> {
+    if let Some(local) = THREAD_STORE_DIR.with(|cell| cell.borrow().clone()) {
+        return std::borrow::Cow::Owned(local);
+    }
+    if let Ok(guard) = GLOBAL_STORE_DIR.read()
+        && let Some(ref global) = *guard
+    {
+        return std::borrow::Cow::Owned(global.clone());
+    }
+    std::borrow::Cow::Borrowed(STORE_DIR)
+}
+
+/// Set the process-wide logical store directory (e.g. from `NIX_STORE_DIR` or `--store ...?store=...`).
+pub fn set_global_store_dir(dir: &str) {
+    let norm = normalize_store_dir(dir);
+    if let Ok(mut guard) = GLOBAL_STORE_DIR.write() {
+        *guard = if norm == STORE_DIR { None } else { Some(norm) };
+    }
+}
+
+/// RAII guard overriding the logical store directory on the current thread (useful in tests).
+#[derive(Debug)]
+pub struct StoreDirGuard {
+    prev: Option<String>,
+}
+
+impl Drop for StoreDirGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        THREAD_STORE_DIR.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Override the logical store directory on the current thread until the returned guard is dropped.
+pub fn with_store_dir_guard(dir: &str) -> StoreDirGuard {
+    let norm = normalize_store_dir(dir);
+    let prev = THREAD_STORE_DIR.with(|cell| cell.borrow_mut().replace(norm));
+    StoreDirGuard { prev }
+}
+
 impl From<ParseStorePathNameError> for ParseStorePathError {
     fn from(value: ParseStorePathNameError) -> Self {
         match value {
@@ -93,11 +162,28 @@ impl StorePath {
         StorePathRef::from_name_and_digest_fixed(name, digest).to_owned()
     }
 
+    /// Construct a [StorePathRef] from an absolute store path string using `store_dir`.
+    pub fn from_absolute_path_in(s: &[u8], store_dir: &str) -> Result<Self, ParseStorePathError> {
+        Ok(StorePathRef::from_absolute_path_in(s, store_dir)?.to_owned())
+    }
+
     /// Construct a [StorePathRef] from an absolute store path string.
     /// This is equivalent to calling [StorePathRef::from_bytes], but stripping
-    /// the [STORE_DIR_WITH_SLASH] prefix before.
+    /// the logical store dir prefix before.
     pub fn from_absolute_path(s: &[u8]) -> Result<Self, ParseStorePathError> {
         Ok(StorePathRef::from_absolute_path(s)?.to_owned())
+    }
+
+    /// Decompose a string into a [StorePath] and a [std::path::Path] using `store_dir`.
+    pub fn from_absolute_path_full_in<'p, P>(
+        path: &'p P,
+        store_dir: &str,
+    ) -> Result<(Self, &'p std::path::Path), ParseStorePathError>
+    where
+        P: AsRef<std::path::Path> + ?Sized,
+    {
+        let (store_path_ref, path) = StorePathRef::from_absolute_path_full_in(path, store_dir)?;
+        Ok((store_path_ref.to_owned(), path))
     }
 
     /// Decompose a string into a [StorePathRef] and a [std::path::Path]
@@ -113,7 +199,12 @@ impl StorePath {
         Ok((store_path_ref.to_owned(), path))
     }
 
-    /// Returns as an absolute store path (prefixed with [STORE_DIR_WITH_SLASH]).
+    /// Returns as an absolute store path prefixed with the given `store_dir`.
+    pub fn to_absolute_path_in(&self, store_dir: &str) -> String {
+        self.as_ref().to_absolute_path_in(store_dir)
+    }
+
+    /// Returns as an absolute store path (prefixed with the current logical store dir).
     pub fn to_absolute_path(&self) -> String {
         self.as_absolute_path_fmt().to_string()
     }

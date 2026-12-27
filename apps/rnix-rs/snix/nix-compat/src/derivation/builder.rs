@@ -7,11 +7,11 @@ use crate::derivation::outputs::OutputsBuilder;
 use crate::derivation::write::{AtermWriteable, shadow};
 use crate::derivation::{Derivation, UnverifiedDerivation};
 use crate::derivation::{
-    DerivationError, HashDerivationModuloLookup, OutputHashMode, OutputName, Outputs,
+    DerivationError, HashDerivationModuloLookup, HdmLookup, OutputHashMode, OutputName, Outputs,
     outputs::OutputsError,
 };
-use crate::nixhash::{Sha256, Sha256Digester};
-use crate::store_path::{self, StorePath, StorePathName};
+use crate::nixhash::{NixHash, Sha256, Sha256Digester};
+use crate::store_path::{self, StorePath, StorePathName, current_store_dir, hash_placeholder};
 
 /// Builder for [`Derivation`] and [`UnverifiedDerivation`].
 ///
@@ -159,25 +159,82 @@ impl DerivationBuilder {
     {
         match &self.outputs {
             OutputsBuilder::Fixed(output_hash) => {
-                // For fixed output derivation we use [build_ca_path], otherwise we
-                // use [build_output_path] with [hash_derivation_modulo].
-                let store_path = store_path::build_ca_path(
-                    name,
-                    output_hash.mode == OutputHashMode::Recursive,
-                    &output_hash.hash,
-                    [],
-                    false,
-                );
+                let store_dir = current_store_dir();
+                let store_path = match output_hash.mode {
+                    OutputHashMode::Text => {
+                        let NixHash::Sha256(digest) = output_hash.hash else {
+                            return Err(OutputsError::InvalidOutputNameForFixed(
+                                "text mode only supports sha256".to_string(),
+                            )
+                            .into());
+                        };
+                        store_path::build_text_path_from_content_digest_in(
+                            &store_dir,
+                            name,
+                            digest,
+                            [],
+                        )
+                    }
+                    OutputHashMode::Git => {
+                        store_path::build_git_ca_path_in(&store_dir, name, &output_hash.hash)
+                    }
+                    OutputHashMode::Flat | OutputHashMode::Recursive => {
+                        store_path::build_ca_path_in(
+                            &store_dir,
+                            name,
+                            output_hash.mode == OutputHashMode::Recursive,
+                            &output_hash.hash,
+                            [],
+                            false,
+                        )
+                    }
+                };
                 Ok(Outputs::fixed_output(
                     output_hash.clone(),
                     store_path.to_owned(),
                 ))
             }
+            OutputsBuilder::FloatingCa { mode, algo, names } => {
+                if names.is_empty() {
+                    return Err(OutputsError::NoOutputs().into());
+                }
+                Ok(Outputs::floating_ca(*mode, *algo, names.clone()))
+            }
+            OutputsBuilder::Impure { mode, algo, names } => {
+                if names.is_empty() {
+                    return Err(OutputsError::NoOutputs().into());
+                }
+                Ok(Outputs::impure(*mode, *algo, names.clone()))
+            }
+            OutputsBuilder::Deferred(names) => {
+                if names.is_empty() {
+                    return Err(OutputsError::NoOutputs().into());
+                }
+                Ok(Outputs::deferred(names.clone()))
+            }
             OutputsBuilder::InputAddressed(output_names) if output_names.is_empty() => {
                 Err(OutputsError::NoOutputs().into())
             }
             OutputsBuilder::InputAddressed(output_names) => {
+                let mut has_deferred = false;
+                for drv_path in self.input_derivations.keys() {
+                    match lookup.lookup_hdm_state(&drv_path.as_ref()) {
+                        HdmLookup::Found(_) => {}
+                        HdmLookup::Deferred => {
+                            has_deferred = true;
+                            break;
+                        }
+                        HdmLookup::Missing => {
+                            return Err(DerivationError::MissingInputDerivation(drv_path.clone()));
+                        }
+                    }
+                }
+                if has_deferred {
+                    return Ok(Outputs::deferred(output_names.clone()));
+                }
+
                 let hash_derivation_modulo = self.hash_derivation_modulo(lookup)?;
+                let store_dir = current_store_dir();
                 let mut outputs = BTreeMap::new();
                 for output_name in output_names.iter() {
                     // Assemble the name, which is either the drv-name suffixed `-{output_name}`,
@@ -186,9 +243,13 @@ impl DerivationBuilder {
                         OutputsError::InvalidOutputDerivationPath(name.to_string(), e.into())
                     })?;
 
-                    // use [build_output_path] with [hash_derivation_modulo].
-                    let store_path =
-                        store_path::build_output_path(&name, &hash_derivation_modulo, output_name);
+                    // use [build_output_path_in] with [hash_derivation_modulo].
+                    let store_path = store_path::build_output_path_in(
+                        &store_dir,
+                        &name,
+                        &hash_derivation_modulo,
+                        output_name,
+                    );
                     if outputs
                         .insert(output_name.clone(), store_path.to_owned())
                         .is_some()
@@ -228,17 +289,32 @@ impl DerivationBuilder {
         mut self,
         outputs: Outputs,
     ) -> Result<UnverifiedDerivation, DerivationError> {
-        // Set environment variables corresponding to outputs to the store path of the outputs.
-        for (output_name, store_path) in outputs.iter() {
-            if self
-                .environment
-                .insert(
+        // Set environment variables corresponding to outputs to the store path of the outputs,
+        // placeholders for floating CA / impure outputs, or empty string for deferred outputs.
+        if outputs.is_floating_ca() || outputs.is_impure() {
+            for output_name in outputs.names() {
+                self.environment.insert(
                     output_name.to_string(),
-                    store_path.to_absolute_path().into(),
-                )
-                .is_some()
-            {
-                warn!(output.name = %output_name, "this derivation's environment shadows the output name {output_name}");
+                    hash_placeholder(output_name.as_str()).into(),
+                );
+            }
+        } else if outputs.is_deferred() {
+            for output_name in outputs.names() {
+                self.environment
+                    .insert(output_name.to_string(), BString::default());
+            }
+        } else {
+            for (output_name, store_path) in outputs.iter() {
+                if self
+                    .environment
+                    .insert(
+                        output_name.to_string(),
+                        store_path.to_absolute_path().into(),
+                    )
+                    .is_some()
+                {
+                    warn!(output.name = %output_name, "this derivation's environment shadows the output name {output_name}");
+                }
             }
         }
         self.validate()?;

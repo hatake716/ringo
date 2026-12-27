@@ -180,6 +180,12 @@ async fn execute_builtin_fetchurl(
                 url: url.clone(),
                 hash: output_hash.hash.clone(),
             },
+            OutputHashMode::Text | OutputHashMode::Git => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "builtin:fetchurl does not support text/git outputHashMode",
+                ));
+            }
         };
 
         match fetcher.ingest_and_persist_metadata(name.as_name(), fetch).await {

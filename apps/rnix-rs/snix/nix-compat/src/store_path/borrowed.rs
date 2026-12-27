@@ -3,13 +3,13 @@ use std::fmt;
 use crate::{
     nixbase32,
     store_path::{
-        DIGEST_SIZE, ENCODED_DIGEST_SIZE, ParseStorePathError, STORE_DIR_WITH_SLASH, StorePath,
-        StorePathName,
+        DIGEST_SIZE, ENCODED_DIGEST_SIZE, ParseStorePathError, StorePath, StorePathName,
+        current_store_dir, store_dir_with_slash,
     },
 };
 
 /// Like [StorePath], but with a `&StorePathName` for the name.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct StorePathRef<'a> {
     digest: [u8; DIGEST_SIZE],
     name: &'a StorePathName,
@@ -71,29 +71,36 @@ impl<'a> StorePathRef<'a> {
         Self { name, digest }
     }
 
-    /// Construct from an absolute store path string.
-    /// This is equivalent to calling [StorePathRef::from_bytes], but stripping
-    /// the [STORE_DIR_WITH_SLASH] prefix before.
-    pub fn from_absolute_path(s: &'a [u8]) -> Result<Self, ParseStorePathError> {
-        match s.strip_prefix(STORE_DIR_WITH_SLASH.as_bytes()) {
+    /// Construct from an absolute store path string under `store_dir`.
+    pub fn from_absolute_path_in(s: &'a [u8], store_dir: &str) -> Result<Self, ParseStorePathError> {
+        let prefix = store_dir_with_slash(store_dir);
+        match s.strip_prefix(prefix.as_bytes()) {
             Some(s_stripped) => Self::from_bytes(s_stripped),
             None => Err(ParseStorePathError::MissingStoreDir),
         }
     }
 
-    /// Decompose a string into a [StorePathRef] and a [std::path::Path]
-    /// containing the rest of the path, or an error.
-    pub fn from_absolute_path_full<'p, P>(
+    /// Construct from an absolute store path string.
+    /// This is equivalent to calling [StorePathRef::from_bytes], but stripping
+    /// the logical store dir prefix before.
+    pub fn from_absolute_path(s: &'a [u8]) -> Result<Self, ParseStorePathError> {
+        let store_dir = current_store_dir();
+        Self::from_absolute_path_in(s, &store_dir)
+    }
+
+    /// Decompose a string into a [StorePathRef] and a [std::path::Path] under `store_dir`.
+    pub fn from_absolute_path_full_in<'p, P>(
         path: &'p P,
+        store_dir: &str,
     ) -> Result<(Self, &'p std::path::Path), ParseStorePathError>
     where
         P: AsRef<std::path::Path> + 'p + ?Sized,
         'p: 'a,
     {
-        // strip [STORE_DIR_WITH_SLASH] from path
+        let prefix = store_dir_with_slash(store_dir);
         let p = path
             .as_ref()
-            .strip_prefix(STORE_DIR_WITH_SLASH)
+            .strip_prefix(prefix.as_ref())
             .map_err(|_| ParseStorePathError::MissingStoreDir)?;
 
         let mut components = p.components();
@@ -117,18 +124,37 @@ impl<'a> StorePathRef<'a> {
         Ok((store_path, components.as_path()))
     }
 
-    /// Returns as an absolute store path (prefixed with [STORE_DIR_WITH_SLASH]).
+    /// Decompose a string into a [StorePathRef] and a [std::path::Path]
+    /// containing the rest of the path, or an error.
+    pub fn from_absolute_path_full<'p, P>(
+        path: &'p P,
+    ) -> Result<(Self, &'p std::path::Path), ParseStorePathError>
+    where
+        P: AsRef<std::path::Path> + 'p + ?Sized,
+        'p: 'a,
+    {
+        let store_dir = current_store_dir();
+        Self::from_absolute_path_full_in(path, &store_dir)
+    }
+
+    /// Returns as an absolute store path prefixed with the given `store_dir`.
+    pub fn to_absolute_path_in(&self, store_dir: &str) -> String {
+        format!("{}{}", store_dir_with_slash(store_dir), self)
+    }
+
+    /// Returns as an absolute store path (prefixed with the logical store dir).
     pub fn to_absolute_path(&self) -> String {
         self.as_absolute_path_fmt().to_string()
     }
 
-    /// Returns a formatter writing an absolute store path (prefixed with [STORE_DIR_WITH_SLASH]).
+    /// Returns a formatter writing an absolute store path (prefixed with the logical store dir).
     pub fn as_absolute_path_fmt(&'a self) -> impl std::fmt::Display + 'a {
         struct WithAbsolutePath<'a>(&'a StorePathRef<'a>);
 
         impl std::fmt::Display for WithAbsolutePath<'_> {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "{STORE_DIR_WITH_SLASH}{}", self.0)
+                let store_dir = current_store_dir();
+                write!(f, "{}{}", store_dir_with_slash(&store_dir), self.0)
             }
         }
         WithAbsolutePath(self)
@@ -192,7 +218,9 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for StorePathRef<'a> {
         D: serde::Deserializer<'de>,
     {
         let string: &'de str = serde::Deserialize::deserialize(deserializer)?;
-        let stripped: Option<&str> = string.strip_prefix(STORE_DIR_WITH_SLASH);
+        let store_dir = current_store_dir();
+        let prefix = store_dir_with_slash(&store_dir);
+        let stripped: Option<&str> = string.strip_prefix(prefix.as_ref());
         let stripped: &str = stripped.ok_or_else(|| {
             serde::de::Error::invalid_value(
                 serde::de::Unexpected::Str(string),

@@ -13,6 +13,7 @@ use nix_compat::nixcpp::conf::SandboxSetting;
 #[derive(Clone, Debug)]
 pub struct FullNixConfig {
     pub store_uri: String,
+    pub logical_store_dir: String,
     pub store_dir: PathBuf,
     pub state_dir: PathBuf,
     pub log_dir: PathBuf,
@@ -71,6 +72,7 @@ impl Default for FullNixConfig {
 
         Self {
             store_uri: "auto".to_string(),
+            logical_store_dir: "/nix/store".to_string(),
             store_dir: PathBuf::from("/nix/store"),
             state_dir: PathBuf::from("/nix/var/nix"),
             log_dir: PathBuf::from("/nix/var/log/nix"),
@@ -143,7 +145,8 @@ impl FullNixConfig {
         if let Ok(sd) = std::env::var("NIX_STORE_DIR")
             && !sd.is_empty()
         {
-            cfg.store_dir = PathBuf::from(sd);
+            cfg.logical_store_dir = nix_compat::store_path::normalize_store_dir(&sd);
+            cfg.store_dir = PathBuf::from(&cfg.logical_store_dir);
         }
         if let Ok(st) = std::env::var("NIX_STATE_DIR")
             && !st.is_empty()
@@ -205,6 +208,10 @@ impl FullNixConfig {
 
         match key {
             "store" => self.store_uri = val.to_string(),
+            "store-dir" => {
+                self.logical_store_dir = nix_compat::store_path::normalize_store_dir(val);
+                self.store_dir = PathBuf::from(&self.logical_store_dir);
+            }
             "system" => self.system = val.to_string(),
             "extra-platforms" => self.extra_platforms = tokens(),
             "system-features" => self.system_features = tokens(),
