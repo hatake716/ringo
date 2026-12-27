@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Error, ErrorKind, Result},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -36,10 +36,14 @@ use snix_build::buildservice::BuildService;
 use snix_build_glue::scheduler::{BuildScheduler, SchedulerConfig};
 use snix_castore::{Node, blob_engine::BlobEngine, directoryservice::DirectoryService};
 use snix_store::{
-    nar::{NarCalculationService, ingest_nar_and_hash},
-    path_info::PathInfo,
+    nar::{
+        DiskExtraHash, NarCalculationService, NarIngestionError, extract_nar_to_disk_and_hash,
+        ingest_nar_and_hash, scan_and_hash_path, stream_disk_path_as_nar,
+    },
+    path_info::{DiskTransferMode, PathInfo, PathMetadata},
     pathinfoservice::PathInfoService,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, instrument, warn};
 use url::Url;
 
@@ -164,6 +168,109 @@ impl SnixDaemon {
     }
 }
 
+struct DaemonStagingDir {
+    path: PathBuf,
+}
+
+impl DaemonStagingDir {
+    fn new(preferred_parent: &Path) -> Result<Self> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = preferred_parent.join(format!(".rnix-daemon-stage-{pid}-{nanos}-{seq}"));
+        if std::fs::create_dir_all(&candidate).is_ok() {
+            return Ok(Self { path: candidate });
+        }
+        let fallback =
+            std::env::temp_dir().join(format!(".rnix-daemon-stage-{pid}-{nanos}-{seq}"));
+        std::fs::create_dir_all(&fallback)?;
+        Ok(Self { path: fallback })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for DaemonStagingDir {
+    fn drop(&mut self) {
+        remove_staging_recursive(&self.path);
+    }
+}
+
+fn remove_staging_recursive(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || meta.is_file() {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    if meta.is_dir() {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+        if let Ok(rd) = std::fs::read_dir(path) {
+            for entry in rd.flatten() {
+                remove_staging_recursive(&entry.path());
+            }
+        }
+        let _ = std::fs::remove_dir(path);
+    }
+}
+
+async fn read_prefix_up_to<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+) -> Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = reader.read(&mut buf[filled..]).await?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
+async fn sha256_regular_file(path: &Path) -> Result<[u8; 32]> {
+    let mut f = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+async fn stream_to_file_and_sha256<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    out_path: &Path,
+) -> Result<[u8; 32]> {
+    let mut f = tokio::fs::File::create(out_path).await?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        f.write_all(&buf[..n]).await?;
+    }
+    f.flush().await?;
+    Ok(hasher.finalize().into())
+}
+
 async fn read_regular_node_bytes(
     blob_engine: &Arc<dyn BlobEngine>,
     node: &Node,
@@ -190,7 +297,9 @@ impl NixDaemonIO for SnixDaemon {
     #[instrument(skip_all, fields(path), level = "debug", ret(Debug))]
     async fn query_path_info(&self, path: &StorePath) -> Result<Option<UnkeyedValidPathInfo>> {
         if let Some(ref local) = self.local_store {
-            if let Some(rec) = local.db.query_path_info(path)? {
+            if let Some(rec) = local.db.query_path_info(path)?
+                && local.real_path(&rec.store_path).symlink_metadata().is_ok()
+            {
                 return Ok(Some(UnkeyedValidPathInfo {
                     deriver: rec.deriver,
                     nar_hash: NarHash::from_digest(rec.nar_sha256),
@@ -206,13 +315,22 @@ impl NixDaemonIO for SnixDaemon {
         }
 
         let path_info_service = self.build_scheduler.path_info_service.clone();
-        if let Some(path_info) = path_info_service
-            .get(*path.digest())
+        if let Some(meta) = path_info_service
+            .get_metadata(*path.digest())
             .await
             .map_err(std::io::Error::other)?
-            && path_info.store_path.name() == path.name()
+            && meta.store_path.name() == path.name()
         {
-            return Ok(Some(into_unkeyed_path_info(path_info)));
+            return Ok(Some(UnkeyedValidPathInfo {
+                deriver: meta.deriver,
+                nar_hash: NarHash::from_digest(meta.nar_sha256),
+                references: meta.references,
+                registration_time: 0,
+                nar_size: meta.nar_size,
+                ultimate: false,
+                signatures: meta.signatures,
+                ca: meta.ca,
+            }));
         }
         Ok(None)
     }
@@ -226,15 +344,16 @@ impl NixDaemonIO for SnixDaemon {
             return Ok(local
                 .db
                 .query_path_from_hash_part(&digest)?
+                .filter(|rec| local.real_path(&rec.store_path).symlink_metadata().is_ok())
                 .map(|rec| rec.store_path));
         }
         Ok(self
             .build_scheduler
             .path_info_service
-            .get(digest)
+            .get_metadata(digest)
             .await
             .map_err(std::io::Error::other)?
-            .map(|path_info| path_info.store_path))
+            .map(|meta| meta.store_path))
     }
 
     async fn query_all_valid_paths(&self) -> Result<Vec<StorePath>> {
@@ -287,6 +406,62 @@ impl NixDaemonIO for SnixDaemon {
     where
         R: tokio::io::AsyncRead + Send + Unpin,
     {
+        if let Some(ref local) = self.local_store {
+            let staging = DaemonStagingDir::new(local.store_dir())?;
+            let out_path = staging.path().join("out");
+            let (nar_sha256, nar_size) =
+                extract_nar_to_disk_and_hash(reader, &out_path, &info.info.ca)
+                    .await
+                    .map_err(|e| match e {
+                        NarIngestionError::Io(io_err) => io_err,
+                        other => Error::other(other.to_string()),
+                    })?;
+
+            if nar_size != info.info.nar_size || nar_sha256 != *info.info.nar_hash {
+                warn!(
+                    nar_hash.expected = nixbase32::encode(&*info.info.nar_hash),
+                    nar_hash.actual = nixbase32::encode(&nar_sha256),
+                    "nar hash mismatch"
+                );
+                return Err(Error::other(
+                    "ingested nar ended up different from what was specified in the request",
+                ));
+            }
+
+            if let Some(cahash) = &info.info.ca {
+                let actual_path = build_ca_path(
+                    info.path.name(),
+                    cahash.mode() == CAHashMode::Nar,
+                    &cahash.hash(),
+                    info.info.references.iter().map(|p| p.as_ref()),
+                    false,
+                );
+                if actual_path != info.path.as_ref() {
+                    return Err(Error::other("path mismatch"));
+                }
+            }
+
+            let meta = PathMetadata {
+                store_path: info.path.clone(),
+                references: info.info.references,
+                nar_size,
+                nar_sha256,
+                signatures: info.info.signatures,
+                deriver: info.info.deriver,
+                ca: info.info.ca,
+            };
+            let _ = local
+                .put_from_disk(meta, out_path, DiskTransferMode::Move)
+                .await
+                .map_err(Error::other)?;
+            if info.path.name().is_drv()
+                && let Ok(raw) = tokio::fs::read(local.real_path(&info.path)).await
+            {
+                self.register_drv_outputs_if_drv(info.path.name().as_ref(), &info.path, &raw);
+            }
+            return Ok(());
+        }
+
         let (root_node, nar_sha256, nar_size) = ingest_nar_and_hash(
             self.build_scheduler.blob_engine.clone(),
             &self.build_scheduler.directory_service,
@@ -357,6 +532,120 @@ impl NixDaemonIO for SnixDaemon {
 
         let is_text = cam_str.starts_with("text:");
         let is_flat = cam_str.starts_with("fixed:") && !cam_str.starts_with("fixed:r:");
+
+        if let Some(ref local) = self.local_store {
+            let staging = DaemonStagingDir::new(local.store_dir())?;
+            let out_path = staging.path().join("out");
+
+            let (nar_sha256, nar_size, store_path, ca) = if is_text || is_flat {
+                let mut prefix = [0u8; 24];
+                let n = read_prefix_up_to(reader, &mut prefix).await?;
+                let mut chained = std::io::Cursor::new(prefix[..n].to_vec()).chain(reader);
+
+                let (nar_sha256, nar_size, flat_sha) = if n == 24 && &prefix == NAR_MAGIC {
+                    let (nar_sha256, nar_size) =
+                        extract_nar_to_disk_and_hash(&mut chained, &out_path, &None)
+                            .await
+                            .map_err(|e| match e {
+                                NarIngestionError::Io(io_err) => io_err,
+                                other => Error::other(other.to_string()),
+                            })?;
+                    let meta = tokio::fs::symlink_metadata(&out_path).await?;
+                    if !meta.is_file() {
+                        let mode_label = if is_text { "text" } else { "flat" };
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            format!("AddToStore {mode_label} mode requires a regular file"),
+                        ));
+                    }
+                    let flat_sha = sha256_regular_file(&out_path).await?;
+                    (nar_sha256, nar_size, flat_sha)
+                } else {
+                    let flat_sha = stream_to_file_and_sha256(&mut chained, &out_path).await?;
+                    let scan =
+                        scan_and_hash_path(out_path.clone(), vec![], DiskExtraHash::None).await?;
+                    (scan.nar_sha256, scan.nar_size, flat_sha)
+                };
+
+                let (store_path, ca) = if is_text {
+                    let sp = build_text_path_from_content_digest(
+                        sp_name,
+                        flat_sha,
+                        refs.iter().map(|r| r.as_ref()),
+                    )
+                    .to_owned();
+                    (sp, CAHash::Text(flat_sha))
+                } else {
+                    let h = NixHash::Sha256(flat_sha);
+                    let sp = build_ca_path(
+                        sp_name,
+                        false,
+                        &h,
+                        refs.iter().map(|r| r.as_ref()),
+                        false,
+                    )
+                    .to_owned();
+                    (sp, CAHash::Flat(h))
+                };
+                (nar_sha256, nar_size, store_path, ca)
+            } else {
+                let (nar_sha256, nar_size) = extract_nar_to_disk_and_hash(reader, &out_path, &None)
+                    .await
+                    .map_err(|e| match e {
+                        NarIngestionError::Io(io_err) => io_err,
+                        other => Error::other(other.to_string()),
+                    })?;
+                let h = NixHash::Sha256(nar_sha256);
+                let sp = build_ca_path(
+                    sp_name,
+                    true,
+                    &h,
+                    refs.iter().map(|r| r.as_ref()),
+                    false,
+                )
+                .to_owned();
+                (nar_sha256, nar_size, sp, CAHash::Nar(h))
+            };
+
+            let mut references = refs;
+            references.sort();
+            references.dedup();
+
+            let meta = PathMetadata {
+                store_path: store_path.clone(),
+                references: references.clone(),
+                nar_size,
+                nar_sha256,
+                signatures: vec![],
+                deriver: None,
+                ca: Some(ca.clone()),
+            };
+            let _ = local
+                .put_from_disk(meta, out_path, DiskTransferMode::Move)
+                .await
+                .map_err(Error::other)?;
+
+            if is_text
+                && name.ends_with(".drv")
+                && let Ok(raw) = tokio::fs::read(local.real_path(&store_path)).await
+            {
+                self.register_drv_outputs_if_drv(name, &store_path, &raw);
+            }
+
+            return Ok(ValidPathInfo {
+                path: store_path,
+                info: UnkeyedValidPathInfo {
+                    deriver: None,
+                    nar_hash: NarHash::from_digest(nar_sha256),
+                    references,
+                    registration_time: Self::now_secs(),
+                    nar_size,
+                    ultimate: true,
+                    signatures: vec![],
+                    ca: Some(ca),
+                },
+            });
+        }
 
         let (root_node, nar_sha256, nar_size, raw_file_bytes) = if is_text || is_flat {
             let mut payload = Vec::new();
@@ -483,6 +772,32 @@ impl NixDaemonIO for SnixDaemon {
         let sha: [u8; 32] = Sha256::digest(text).into();
         let store_path = build_text_path(sp_name, text, refs.iter().map(|r| r.as_ref())).to_owned();
 
+        let mut references = refs;
+        references.sort();
+        references.dedup();
+
+        if let Some(ref local) = self.local_store {
+            let staging = DaemonStagingDir::new(local.store_dir())?;
+            let out_path = staging.path().join("out");
+            tokio::fs::write(&out_path, text).await?;
+            let scan = scan_and_hash_path(out_path.clone(), vec![], DiskExtraHash::None).await?;
+            let meta = PathMetadata {
+                store_path: store_path.clone(),
+                references,
+                nar_size: scan.nar_size,
+                nar_sha256: scan.nar_sha256,
+                signatures: vec![],
+                deriver: None,
+                ca: Some(CAHash::Text(sha)),
+            };
+            let _ = local
+                .put_from_disk(meta, out_path, DiskTransferMode::Move)
+                .await
+                .map_err(Error::other)?;
+            self.register_drv_outputs_if_drv(suffix, &store_path, text);
+            return Ok(store_path);
+        }
+
         let mut bw = self.build_scheduler.blob_engine.open_write().await;
         tokio::io::AsyncWriteExt::write_all(&mut bw, text).await?;
         let digest = bw.close().await.map_err(Error::other)?;
@@ -498,10 +813,6 @@ impl NixDaemonIO for SnixDaemon {
             .calculate_nar(&node)
             .await
             .map_err(Error::other)?;
-
-        let mut references = refs;
-        references.sort();
-        references.dedup();
 
         self.build_scheduler
             .path_info_service
@@ -564,6 +875,17 @@ impl NixDaemonIO for SnixDaemon {
         &self,
         path: &StorePath,
     ) -> std::io::Result<Box<dyn tokio::io::AsyncBufRead + Unpin + Send>> {
+        if let Some(ref local) = self.local_store {
+            if local.db.query_path_info(path)?.is_none() {
+                return Err(Error::new(ErrorKind::NotFound, "unknown store path"));
+            }
+            let disk_path = local.real_path(path);
+            if disk_path.symlink_metadata().is_err() {
+                return Err(Error::new(ErrorKind::NotFound, "store path missing on disk"));
+            }
+            return stream_disk_path_as_nar(disk_path);
+        }
+
         let path_info = self
             .build_scheduler
             .path_info_service
@@ -617,7 +939,11 @@ impl NixDaemonIO for SnixDaemon {
                     if self.is_valid_path(sp).await? {
                         Self::ok_build_result(BuildStatus::AlreadyValid, start, 0)
                     } else {
-                        match self.build_scheduler.realize_store_path(&sp.as_ref()).await {
+                        match self
+                            .build_scheduler
+                            .realize_store_path_metadata(&sp.as_ref())
+                            .await
+                        {
                             Ok(Some(_)) => Self::ok_build_result(BuildStatus::Substituted, start, 0),
                             Ok(None) => Self::err_build_result(
                                 BuildStatus::PermanentFailure,
@@ -636,27 +962,32 @@ impl NixDaemonIO for SnixDaemon {
                     }
                 }
                 DerivedPath::Built { drv_path, outputs } => {
-                    // Check if all requested outputs are already valid when not in check mode
-                    let already_valid = if !check_mode {
+                    let target_sps: Option<Vec<StorePath>> =
                         if let Ok(drv) = self.build_scheduler.load_derivation(drv_path).await {
-                            let target_sps: Vec<StorePath> = match outputs {
+                            Some(match outputs {
                                 OutputSpec::All => drv.outputs().store_paths().cloned().collect(),
                                 OutputSpec::Named(names) => names
                                     .iter()
                                     .filter_map(|n| drv.outputs().get(n).cloned())
                                     .collect(),
-                            };
-                            let mut all_ok = !target_sps.is_empty();
-                            for sp in &target_sps {
-                                if !self.is_valid_path(sp).await? {
-                                    all_ok = false;
-                                    break;
-                                }
-                            }
-                            all_ok
+                            })
                         } else {
-                            false
+                            None
+                        };
+
+                    // Check if all requested outputs are already valid when not in check mode
+                    let already_valid = if !check_mode
+                        && let Some(ref sps) = target_sps
+                        && !sps.is_empty()
+                    {
+                        let mut all_ok = true;
+                        for sp in sps {
+                            if !self.is_valid_path(sp).await? {
+                                all_ok = false;
+                                break;
+                            }
                         }
+                        all_ok
                     } else {
                         false
                     };
@@ -666,10 +997,36 @@ impl NixDaemonIO for SnixDaemon {
                     } else {
                         match self
                             .build_scheduler
-                            .realize_derivation_outputs(drv_path, check_mode)
+                            .realize_derivation_outputs_metadata(drv_path, check_mode)
                             .await
                         {
-                            Ok(_) => Self::ok_build_result(BuildStatus::Built, start, 1),
+                            Ok(built_map) => {
+                                let verify_list: Vec<StorePath> = target_sps
+                                    .unwrap_or_else(|| built_map.keys().cloned().collect());
+                                let mut missing: Option<StorePath> = None;
+                                if verify_list.is_empty() {
+                                    missing = Some(drv_path.clone());
+                                } else {
+                                    for sp in &verify_list {
+                                        if !self.is_valid_path(sp).await? {
+                                            missing = Some(sp.clone());
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(missing_sp) = missing {
+                                    self.failed_paths.write().insert(drv_path.clone());
+                                    Self::err_build_result(
+                                        BuildStatus::PermanentFailure,
+                                        format!(
+                                            "derivation '{drv_path}' finished without producing valid output '{missing_sp}'"
+                                        ),
+                                        start,
+                                    )
+                                } else {
+                                    Self::ok_build_result(BuildStatus::Built, start, 1)
+                                }
+                            }
                             Err(e) => {
                                 let msg = e.to_string();
                                 let status = if msg.contains("may not be deterministic") {
@@ -716,12 +1073,28 @@ impl NixDaemonIO for SnixDaemon {
             }
         }
 
+        let expected_outputs: Vec<StorePath> =
+            derivation.outputs().store_paths().cloned().collect();
         match self
             .build_scheduler
-            .execute_unverified_derivation(&drv_path, derivation, check_mode)
+            .execute_unverified_derivation_metadata(&drv_path, derivation, check_mode)
             .await
         {
-            Ok(_) => Ok(Self::ok_build_result(BuildStatus::Built, start, 1)),
+            Ok(_) => {
+                for sp in &expected_outputs {
+                    if !self.is_valid_path(sp).await? {
+                        self.failed_paths.write().insert(drv_path.clone());
+                        return Ok(Self::err_build_result(
+                            BuildStatus::PermanentFailure,
+                            format!(
+                                "derivation '{drv_path}' finished without producing valid output '{sp}'"
+                            ),
+                            start,
+                        ));
+                    }
+                }
+                Ok(Self::ok_build_result(BuildStatus::Built, start, 1))
+            }
             Err(e) => {
                 let msg = e.to_string();
                 let status = if msg.contains("may not be deterministic") {
@@ -946,7 +1319,11 @@ impl NixDaemonIO for SnixDaemon {
     }
 
     async fn add_build_log(&self, drv_path: &StorePath, log_bytes: Vec<u8>) -> Result<()> {
-        self.build_logs.write().insert(drv_path.clone(), log_bytes);
+        let mut logs = self.build_logs.write();
+        if logs.len() >= 64 {
+            logs.clear();
+        }
+        logs.insert(drv_path.clone(), log_bytes);
         Ok(())
     }
 
@@ -964,21 +1341,5 @@ impl NixDaemonIO for SnixDaemon {
             }
         }
         Ok(())
-    }
-}
-
-// PathInfo lives in the snix-store crate, but does not depend on nix-compat's wire feature,
-// while UnkeyedValidPathInfo is only available if that feature is enabled. To avoid complexity
-// we manually convert as opposed to creating a From<PathInfo>.
-fn into_unkeyed_path_info(info: PathInfo) -> UnkeyedValidPathInfo {
-    UnkeyedValidPathInfo {
-        deriver: info.deriver,
-        nar_hash: NarHash::from_digest(info.nar_sha256),
-        references: info.references,
-        registration_time: 0,
-        nar_size: info.nar_size,
-        ultimate: false,
-        signatures: info.signatures,
-        ca: info.ca,
     }
 }

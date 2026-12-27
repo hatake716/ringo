@@ -35,6 +35,20 @@ pub enum BuildUpdate {
         refscan_needles: std::collections::BTreeSet<u64>,
     },
 
+    /// A locally built output left directly on disk inside the sandbox scratch directory
+    /// so the caller can refscan, NAR-hash, and `rename()` it into the local store without
+    /// buffering into `BlobEngine`.
+    ProducedLocalOutput {
+        /// Host path of the produced output inside the sandbox scratch directory.
+        host_path: std::path::PathBuf,
+
+        /// Specifies which output is being sent, indexing into [BuildRequest::outputs].
+        idx: u64,
+
+        /// Keeps the temporary sandbox directory alive until the caller finishes consuming `host_path`.
+        _sandbox_guard: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    },
+
     // The build produced output on stdout.
     ProducedStdout(Vec<u8>),
 
@@ -105,4 +119,9 @@ impl<E: std::fmt::Display> From<snix_castore::import::IngestionError<E>> for Bui
 pub trait BuildService: Send + Sync {
     // TODO: document
     fn do_build(&self, request: BuildRequest) -> BoxStream<'_, BuildUpdate>;
+
+    /// Return the local store directory mounted directly by this build service (if any).
+    fn local_store_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }

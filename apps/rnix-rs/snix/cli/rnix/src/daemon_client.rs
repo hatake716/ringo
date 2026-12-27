@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -16,8 +16,8 @@ use nix_compat::derivation::OutputName;
 use nix_compat::derived_path::DerivedPath;
 use nix_compat::log::VerbosityLevel;
 use nix_compat::nix_daemon::types::{
-    BuildMode, CollectGarbageRequest, CollectGarbageResponse, IgnoredZero, NarHash,
-    QueryMissingResult, QueryValidPaths, UnkeyedValidPathInfo, ValidPathInfo,
+    BuildMode, CollectGarbageRequest, CollectGarbageResponse, IgnoredZero, KeyedBuildResult,
+    NarHash, QueryMissingResult, QueryValidPaths, UnkeyedValidPathInfo, ValidPathInfo,
 };
 use nix_compat::nix_daemon::worker_protocol::{
     ClientSettings, Operation, STDERR_LAST,
@@ -33,7 +33,8 @@ use rnix_local_store::config::FullNixConfig;
 use snix_castore::Node;
 use snix_castore::blob_engine::BlobEngine;
 use snix_castore::directoryservice::DirectoryService;
-use snix_store::path_info::PathInfo;
+use snix_store::nar::stream_disk_path_as_nar;
+use snix_store::path_info::{DiskTransferMode, PathInfo, PathMetadata};
 use snix_store::pathinfoservice::{Error as PathInfoError, PathInfoService};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::UnixStream;
@@ -455,8 +456,29 @@ impl DaemonClient {
         c.writer.write_value(&mode).await?;
         c.writer.flush().await?;
         c.read_stderr_until_last().await?;
-        let _ok = c.reader.read_number().await?;
+        let ok = c.reader.read_number().await?;
+        if ok == 0 {
+            return Err(io::Error::other("nix-daemon BuildPaths failed (status 0)"));
+        }
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub async fn build_paths_with_results(
+        &self,
+        paths: &[DerivedPath],
+        mode: BuildMode,
+    ) -> io::Result<Vec<KeyedBuildResult>> {
+        let mut c = self.conn.lock().await;
+        let paths_vec: Vec<DerivedPath> = paths.to_vec();
+        c.writer
+            .write_value(&Operation::BuildPathsWithResults)
+            .await?;
+        c.writer.write_value(&paths_vec).await?;
+        c.writer.write_value(&mode).await?;
+        c.writer.flush().await?;
+        c.read_stderr_until_last().await?;
+        c.reader.read_value::<Vec<KeyedBuildResult>>().await
     }
 
     pub async fn ensure_path(&self, path: &StorePath) -> io::Result<()> {
@@ -549,6 +571,9 @@ impl DaemonClient {
     }
 }
 
+const MAX_DAEMON_PATH_INFO_CACHE: usize = 64;
+const MAX_DAEMON_META_CACHE: usize = 4096;
+
 /// [`PathInfoService`] delegating reads and store writes through a live [`DaemonClient`]
 /// while lazily falling back to scanning `store_dir` when SQLite `?immutable=1` misses
 /// uncheckpointed WAL entries.
@@ -558,6 +583,7 @@ pub struct DaemonPathInfoService {
     blob_engine: Arc<dyn BlobEngine>,
     directory_service: Arc<dyn DirectoryService>,
     cache: RwLock<HashMap<[u8; 20], PathInfo>>,
+    meta_cache: RwLock<HashMap<[u8; 20], PathMetadata>>,
     disk_index: RwLock<Option<HashMap<[u8; 20], StorePath>>>,
 }
 
@@ -574,8 +600,26 @@ impl DaemonPathInfoService {
             blob_engine,
             directory_service,
             cache: RwLock::new(HashMap::new()),
+            meta_cache: RwLock::new(HashMap::new()),
             disk_index: RwLock::new(None),
         }
+    }
+
+    fn insert_cache(&self, pi: PathInfo) {
+        self.insert_meta_cache(pi.metadata());
+        let mut cache = self.cache.write();
+        if cache.len() >= MAX_DAEMON_PATH_INFO_CACHE {
+            cache.clear();
+        }
+        cache.insert(*pi.store_path.digest(), pi);
+    }
+
+    fn insert_meta_cache(&self, meta: PathMetadata) {
+        let mut mc = self.meta_cache.write();
+        if mc.len() >= MAX_DAEMON_META_CACHE {
+            mc.clear();
+        }
+        mc.insert(*meta.store_path.digest(), meta);
     }
 
     fn resolve_store_path_from_disk_index(&self, digest: &[u8; 20], force_rescan: bool) -> Option<StorePath> {
@@ -669,7 +713,7 @@ impl DaemonPathInfoService {
             deriver: info.deriver,
             ca: info.ca,
         };
-        self.cache.write().insert(*pi.store_path.digest(), pi.clone());
+        self.insert_cache(pi.clone());
         Ok(Some(pi))
     }
 }
@@ -686,8 +730,49 @@ impl PathInfoService for DaemonPathInfoService {
         self.build_path_info_from_daemon(sp).await
     }
 
+    async fn get_metadata(&self, digest: [u8; 20]) -> Result<Option<PathMetadata>, PathInfoError> {
+        if let Some(cached) = self.meta_cache.read().get(&digest).cloned()
+            && self
+                .local_store
+                .real_path(&cached.store_path)
+                .symlink_metadata()
+                .is_ok()
+        {
+            return Ok(Some(cached));
+        }
+        if let Some(cached) = self.cache.read().get(&digest).cloned() {
+            return Ok(Some(cached.metadata()));
+        }
+        let Some(sp) = self.resolve_candidate_store_path(digest).await? else {
+            return Ok(None);
+        };
+        let Some(info) = self
+            .daemon
+            .query_path_info(&sp)
+            .await
+            .map_err(PathInfoError::from)?
+        else {
+            return Ok(None);
+        };
+        let disk_path = self.local_store.real_path(&sp);
+        if disk_path.symlink_metadata().is_err() {
+            return Ok(None);
+        }
+        let meta = PathMetadata {
+            store_path: sp,
+            references: info.references,
+            nar_size: info.nar_size,
+            nar_sha256: *info.nar_hash,
+            signatures: info.signatures,
+            deriver: info.deriver,
+            ca: info.ca,
+        };
+        self.insert_meta_cache(meta.clone());
+        Ok(Some(meta))
+    }
+
     async fn has(&self, digest: [u8; 20]) -> Result<bool, PathInfoError> {
-        if self.cache.read().contains_key(&digest) {
+        if self.meta_cache.read().contains_key(&digest) || self.cache.read().contains_key(&digest) {
             return Ok(true);
         }
         if let Ok(opt) = self.daemon.query_path_from_hash_part(&digest).await {
@@ -702,6 +787,86 @@ impl PathInfoService for DaemonPathInfoService {
             .map_err(PathInfoError::from)
     }
 
+    fn local_store_dir(&self) -> Option<PathBuf> {
+        Some(self.local_store.store_dir().to_path_buf())
+    }
+
+    async fn put_from_disk(
+        &self,
+        meta: PathMetadata,
+        src_path: PathBuf,
+        _mode: DiskTransferMode,
+    ) -> Result<Option<PathMetadata>, PathInfoError> {
+        if self
+            .daemon
+            .is_valid_path(&meta.store_path)
+            .await
+            .map_err(PathInfoError::from)?
+        {
+            self.insert_meta_cache(meta.clone());
+            if let Some(ref mut map) = *self.disk_index.write() {
+                map.insert(*meta.store_path.digest(), meta.store_path.clone());
+            }
+            return Ok(Some(meta));
+        }
+
+        let name: &str = meta.store_path.name().as_ref();
+        if meta.store_path.name().is_drv() || matches!(meta.ca, Some(CAHash::Text(_))) {
+            let bytes = tokio::fs::read(&src_path).await?;
+            self.daemon
+                .add_text_to_store(name, &bytes, &meta.references)
+                .await
+                .map_err(PathInfoError::from)?;
+        } else if matches!(meta.ca, Some(CAHash::Flat(NixHash::Sha256(_)))) {
+            let mut file = tokio::fs::File::open(&src_path).await?;
+            self.daemon
+                .add_to_store_framed(name, "fixed:sha256", &meta.references, &mut file)
+                .await
+                .map_err(PathInfoError::from)?;
+        } else {
+            let mut nar_reader = stream_disk_path_as_nar(src_path)?;
+            match &meta.ca {
+                Some(CAHash::Nar(NixHash::Sha256(_))) => {
+                    self.daemon
+                        .add_to_store_framed(
+                            name,
+                            "fixed:r:sha256",
+                            &meta.references,
+                            &mut nar_reader,
+                        )
+                        .await
+                        .map_err(PathInfoError::from)?;
+                }
+                _ => {
+                    let vpi = ValidPathInfo {
+                        path: meta.store_path.clone(),
+                        info: UnkeyedValidPathInfo {
+                            deriver: meta.deriver.clone(),
+                            nar_hash: NarHash::from_digest(meta.nar_sha256),
+                            references: meta.references.clone(),
+                            registration_time: 0,
+                            nar_size: meta.nar_size,
+                            ultimate: true,
+                            signatures: meta.signatures.clone(),
+                            ca: meta.ca.clone(),
+                        },
+                    };
+                    self.daemon
+                        .add_to_store_nar(&vpi, &mut nar_reader)
+                        .await
+                        .map_err(PathInfoError::from)?;
+                }
+            }
+        }
+
+        let sp = meta.store_path.clone();
+        self.insert_meta_cache(meta.clone());
+        if let Some(ref mut map) = *self.disk_index.write() {
+            map.insert(*sp.digest(), sp);
+        }
+        Ok(Some(meta))
+    }
+
     async fn put(&self, path_info: PathInfo) -> Result<PathInfo, PathInfoError> {
         if self
             .daemon
@@ -709,9 +874,7 @@ impl PathInfoService for DaemonPathInfoService {
             .await
             .map_err(PathInfoError::from)?
         {
-            self.cache
-                .write()
-                .insert(*path_info.store_path.digest(), path_info.clone());
+            self.insert_cache(path_info.clone());
             return Ok(path_info);
         }
 
@@ -786,7 +949,7 @@ impl PathInfoService for DaemonPathInfoService {
         }
 
         let sp = path_info.store_path.clone();
-        self.cache.write().insert(*sp.digest(), path_info.clone());
+        self.insert_cache(path_info.clone());
         if let Some(ref mut map) = *self.disk_index.write() {
             map.insert(*sp.digest(), sp);
         }

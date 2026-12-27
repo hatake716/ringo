@@ -21,10 +21,8 @@ use nix_compat::store_path::{StorePath, StorePathName, build_ca_path};
 use rnix_local_store::gc::GcAction;
 use rnix_local_store::profiles::{self, atomic_symlink};
 use snix_build_glue::fetchers::{Fetch, format_nix_timestamp};
-use snix_castore::Node;
 use snix_store::path_info::PathInfo;
 use snix_store::pathinfoservice::PathInfoService;
-use tokio::io::AsyncReadExt;
 use url::Url;
 
 use crate::runtime::{
@@ -460,21 +458,7 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
         })?;
         let rt = RnixRuntime::new(&opts)?;
         rt.tokio_rt.block_on(async {
-            let node = snix_castore::import::fs::ingest_path::<_, _, _, &[u8]>(
-                rt.local_store.blob_engine.clone(),
-                rt.local_store.directory_service.clone(),
-                Path::new(target),
-                None,
-            )
-            .await
-            .map_err(|e| io::Error::other(e.to_string()))?;
-            let mut nar_reader = snix_store::nar::Reader::new(
-                &node,
-                rt.local_store.blob_engine.clone(),
-                rt.local_store.directory_service.clone(),
-            )
-            .await
-            .map_err(io::Error::other)?;
+            let mut nar_reader = snix_store::nar::stream_disk_path_as_nar(PathBuf::from(target))?;
             let mut stdout = tokio::io::stdout();
             tokio::io::copy(&mut nar_reader, &mut stdout).await?;
             tokio::io::AsyncWriteExt::flush(&mut stdout).await?;
@@ -490,21 +474,14 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
         let rt = RnixRuntime::new(&opts)?;
         rt.tokio_rt.block_on(async {
             let mut stdin = tokio::io::stdin();
-            let (node, _, _) = snix_store::nar::ingest_nar_and_hash(
-                rt.local_store.blob_engine.clone(),
-                &rt.local_store.directory_service,
+            let _ = snix_store::nar::extract_nar_to_disk_and_hash(
                 &mut stdin,
+                Path::new(target),
                 &None,
             )
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
-            rnix_local_store::materializer::materialize_node_to_disk(
-                &rt.local_store.blob_engine,
-                &rt.local_store.directory_service,
-                &node,
-                Path::new(target),
-            )
-            .await
+            Ok::<_, io::Error>(())
         })?;
         return Ok(());
     }
@@ -1270,7 +1247,7 @@ pub fn run_nix_prefetch_url(args: &[String]) -> io::Result<()> {
             rt.store_io
                 .scheduler
                 .fetcher
-                .ingest_and_persist(sp_name_buf.as_name(), fetch),
+                .ingest_and_persist_metadata(sp_name_buf.as_name(), fetch),
         )
         .map_err(|e| io::Error::other(e.to_string()))?;
 
@@ -1361,7 +1338,7 @@ pub fn run_nix_copy_closure(args: &[String]) -> io::Result<()> {
         for p in &positionals {
             let sp = rt.parse_store_path_arg(p)?;
             rt.tokio_rt
-                .block_on(rt.store_io.scheduler.fetcher.fetch_closure(&url, &sp))
+                .block_on(rt.store_io.scheduler.fetcher.fetch_closure_metadata(&url, &sp))
                 .map_err(|e| io::Error::other(e.to_string()))?;
             println!("{}", sp.to_absolute_path());
         }
@@ -1438,7 +1415,7 @@ pub fn run_nix_channel(args: &[String]) -> io::Result<()> {
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?;
                 let (sp, _) = rt
                     .tokio_rt
-                    .block_on(rt.store_io.scheduler.fetcher.ingest_and_persist(
+                    .block_on(rt.store_io.scheduler.fetcher.ingest_and_persist_metadata(
                         sp_name.as_name(),
                         Fetch::Tarball {
                             url,
@@ -1517,34 +1494,25 @@ pub fn add_path_to_local_store(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid name '{file_name}': {e}")))?;
 
     rt.tokio_rt.block_on(async {
-        let node = snix_castore::import::fs::ingest_path::<_, _, _, &[u8]>(
-            rt.local_store.blob_engine.clone(),
-            rt.local_store.directory_service.clone(),
-            src,
-            None,
-        )
-        .await
-        .map_err(|e| io::Error::other(e.to_string()))?;
-
-        let (nar_size, nar_sha256) = rt
-            .local_store
-            .nar_calculation_service
-            .calculate_nar(&node)
-            .await
-            .map_err(io::Error::other)?;
+        let extra_req = if recursive && algo != HashAlgo::Sha256 {
+            snix_store::nar::DiskExtraHash::Recursive(algo)
+        } else if !recursive {
+            snix_store::nar::DiskExtraHash::Flat(algo)
+        } else {
+            snix_store::nar::DiskExtraHash::None
+        };
+        let scan = snix_store::nar::scan_and_hash_path(src.to_path_buf(), vec![], extra_req).await?;
+        let nar_size = scan.nar_size;
+        let nar_sha256 = scan.nar_sha256;
 
         let ca_hash = if recursive {
-            let h = if algo == HashAlgo::Sha256 {
-                NixHash::Sha256(nar_sha256)
-            } else {
-                compute_nar_hash_async(rt, &node, algo).await?
-            };
+            let h = scan.extra_hash.unwrap_or(NixHash::Sha256(nar_sha256));
             CAHash::Nar(h)
         } else {
-            let bytes = std::fs::read(src)?;
-            let mut d = NixHashDigester::new(algo);
-            d.update(&bytes);
-            CAHash::Flat(d.finalize())
+            let h = scan.extra_hash.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "flat hash requires a regular file")
+            })?;
+            CAHash::Flat(h)
         };
 
         let store_path = build_ca_path(
@@ -1556,19 +1524,50 @@ pub fn add_path_to_local_store(
         )
         .to_owned();
 
-        rt.path_info_service
-            .put(PathInfo {
-                store_path: store_path.clone(),
-                node,
-                references: vec![],
-                nar_size,
-                nar_sha256,
-                signatures: vec![],
-                deriver: None,
-                ca: Some(ca_hash),
-            })
+        let meta = snix_store::path_info::PathMetadata {
+            store_path: store_path.clone(),
+            references: vec![],
+            nar_size,
+            nar_sha256,
+            signatures: vec![],
+            deriver: None,
+            ca: Some(ca_hash.clone()),
+        };
+
+        if rt
+            .path_info_service
+            .put_from_disk(
+                meta,
+                src.to_path_buf(),
+                snix_store::path_info::DiskTransferMode::Copy,
+            )
             .await
-            .map_err(io::Error::other)?;
+            .map_err(io::Error::other)?
+            .is_none()
+        {
+            let node = snix_castore::import::fs::ingest_path::<_, _, _, &[u8]>(
+                rt.local_store.blob_engine.clone(),
+                rt.local_store.directory_service.clone(),
+                src,
+                None,
+            )
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?;
+
+            rt.path_info_service
+                .put(PathInfo {
+                    store_path: store_path.clone(),
+                    node,
+                    references: vec![],
+                    nar_size,
+                    nar_sha256,
+                    signatures: vec![],
+                    deriver: None,
+                    ca: Some(ca_hash),
+                })
+                .await
+                .map_err(io::Error::other)?;
+        }
 
         Ok(store_path)
     })
@@ -1645,30 +1644,6 @@ pub fn compute_path_hash(path: &Path, flat: bool, algo: HashAlgo) -> io::Result<
     }
 }
 
-async fn compute_nar_hash_async(
-    rt: &RnixRuntime,
-    node: &Node,
-    algo: HashAlgo,
-) -> io::Result<NixHash> {
-    let mut reader = snix_store::nar::Reader::new(
-        node,
-        rt.local_store.blob_engine.clone(),
-        rt.local_store.directory_service.clone(),
-    )
-    .await
-    .map_err(io::Error::other)?;
-    let mut d = NixHashDigester::new(algo);
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        d.update(&buf[..n]);
-    }
-    Ok(d.finalize())
-}
-
 pub fn format_nix_hash(hash: &NixHash, fmt: &str, truncate: bool) -> String {
     let raw = hash.digest_as_bytes();
     let slice = if truncate && raw.len() > 20 {
@@ -1703,20 +1678,15 @@ pub fn export_closure_to_binary_cache(
 
     rt.tokio_rt.block_on(async {
         for sp in closure {
-            let Some(pi) = rt.local_store.get(*sp.digest()).await.map_err(io::Error::other)? else {
+            let Some(pi) = rt.local_store.get_metadata(*sp.digest()).await.map_err(io::Error::other)? else {
                 continue;
             };
             let nar_b32 = nixbase32::encode(&pi.nar_sha256);
             let nar_rel = format!("nar/{nar_b32}.nar");
             let nar_path = dest_dir.join(&nar_rel);
             if !nar_path.exists() {
-                let mut reader = snix_store::nar::Reader::new(
-                    &pi.node,
-                    rt.local_store.blob_engine.clone(),
-                    rt.local_store.directory_service.clone(),
-                )
-                .await
-                .map_err(io::Error::other)?;
+                let mut reader =
+                    snix_store::nar::stream_disk_path_as_nar(rt.local_store.real_path(&sp))?;
                 let mut file = tokio::fs::File::create(&nar_path).await?;
                 tokio::io::copy(&mut reader, &mut file).await?;
             }

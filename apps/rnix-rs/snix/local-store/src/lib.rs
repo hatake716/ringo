@@ -18,12 +18,44 @@ use nix_compat::store_path::StorePath;
 use parking_lot::RwLock;
 use snix_castore::{Node, blob_engine::BlobEngine, directoryservice::DirectoryService};
 use snix_store::nar::NarCalculationService;
-use snix_store::path_info::PathInfo;
+use snix_store::path_info::{DiskTransferMode, PathInfo, PathMetadata};
 use snix_store::pathinfoservice::{Error as PathInfoError, PathInfoService};
 use tonic::async_trait;
 
 use crate::db::{DbPathRecord, NixDb};
-use crate::materializer::materialize_node_to_disk;
+use crate::materializer::{commit_path_to_store, materialize_node_to_disk};
+
+const MAX_NODE_CACHE_ENTRIES: usize = 128;
+
+fn normalize_deriver_path(deriver: Option<&StorePath>) -> Option<StorePath> {
+    deriver.map(|d| {
+        if d.name().is_drv() {
+            d.clone()
+        } else {
+            let drv_name = format!("{}.drv", d.name());
+            nix_compat::store_path::StorePathName::from_str(&drv_name)
+                .map(|n| StorePath::from_name_and_digest_fixed(n, *d.digest()))
+                .unwrap_or_else(|_| d.clone())
+        }
+    })
+}
+
+struct NarSliceHasher {
+    digester: nix_compat::nixhash::Sha256Digester,
+    len: u64,
+}
+
+impl io::Write for NarSliceHasher {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.len += buf.len() as u64;
+        self.digester.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Local Nix store managing a real store directory (`<root>/nix/store`),
 /// C++ Nix SQLite database (`<root>/nix/var/nix/db/db.sqlite`),
@@ -137,43 +169,63 @@ impl LocalNixStore {
         .await
         .map_err(|e| io::Error::other(e.to_string()))?;
 
-        self.node_cache
-            .write()
-            .insert(*rec.store_path.digest(), node.clone());
+        let mut cache = self.node_cache.write();
+        if cache.len() >= MAX_NODE_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(*rec.store_path.digest(), node.clone());
         Ok(node)
     }
 
-    /// Register a `.drv` file's ATerm bytes directly in the local store and SQLite DB.
+    /// Register a `.drv` file's ATerm bytes directly in the local store and SQLite DB without
+    /// writing into `BlobEngine`.
     pub async fn write_derivation(
         &self,
         drv_path: &StorePath,
         aterm_bytes: &[u8],
         input_drvs_and_srcs: Vec<StorePath>,
         outputs: &std::collections::BTreeMap<String, StorePath>,
-    ) -> io::Result<PathInfo> {
-        let mut blob_writer = self.blob_engine.open_write().await;
-        tokio::io::AsyncWriteExt::write_all(&mut blob_writer, aterm_bytes).await?;
-        let blob_digest = blob_writer.close().await.map_err(io::Error::other)?;
-
-        let node = Node::File {
-            digest: blob_digest,
-            size: aterm_bytes.len() as u64,
-            executable: false,
+    ) -> io::Result<PathMetadata> {
+        let mut nar_hasher = NarSliceHasher {
+            digester: nix_compat::nixhash::Sha256Digester::new(),
+            len: 0,
         };
-        let (nar_size, nar_sha256) = self
-            .nar_calculation_service
-            .calculate_nar(&node)
-            .await
-            .map_err(io::Error::other)?;
+        {
+            let nar_node = nix_compat::nar::writer::open(&mut nar_hasher)?;
+            let mut cursor = io::BufReader::new(aterm_bytes);
+            nar_node.file(false, aterm_bytes.len() as u64, &mut cursor)?;
+        }
+        let nar_sha256: [u8; 32] = nar_hasher.digester.finalize().into();
+        let nar_size = nar_hasher.len;
 
         let mut references = input_drvs_and_srcs;
         references.sort();
         references.dedup();
 
-        let path_info = PathInfo {
+        let dest = self.real_path(drv_path);
+        if dest.symlink_metadata().is_err() {
+            std::fs::create_dir_all(&self.store_dir)?;
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp_path = self.store_dir.join(format!(
+                ".{}.rnix-drv-tmp-{}-{}",
+                drv_path.to_string(),
+                pid,
+                nanos
+            ));
+            if let Err(e) = std::fs::write(&tmp_path, aterm_bytes) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+            commit_path_to_store(&tmp_path, &dest, DiskTransferMode::Move)?;
+        }
+
+        let meta = PathMetadata {
             store_path: drv_path.clone(),
-            node,
-            references,
+            references: references.clone(),
             nar_size,
             nar_sha256,
             signatures: vec![],
@@ -181,11 +233,19 @@ impl LocalNixStore {
             ca: None,
         };
 
-        self.put(path_info.clone())
-            .await
-            .map_err(io::Error::other)?;
+        self.db.register_valid_path(&DbPathRecord {
+            store_path: drv_path.clone(),
+            nar_sha256,
+            nar_size,
+            registration_time: 0,
+            deriver: None,
+            ultimate: true,
+            signatures: vec![],
+            ca: None,
+            references,
+        })?;
         self.db.register_derivation_outputs(drv_path, outputs)?;
-        Ok(path_info)
+        Ok(meta)
     }
 }
 
@@ -324,8 +384,61 @@ impl PathInfoService for LocalNixStore {
         }))
     }
 
+    async fn get_metadata(&self, digest: [u8; 20]) -> Result<Option<PathMetadata>, PathInfoError> {
+        let Some(rec) = self.db.query_path_from_hash_part(&digest)? else {
+            return Ok(None);
+        };
+        if self.real_path(&rec.store_path).symlink_metadata().is_err() {
+            return Ok(None);
+        }
+        Ok(Some(PathMetadata {
+            store_path: rec.store_path,
+            references: rec.references,
+            nar_size: rec.nar_size,
+            nar_sha256: rec.nar_sha256,
+            signatures: rec.signatures,
+            deriver: rec.deriver,
+            ca: rec.ca,
+        }))
+    }
+
+    fn local_store_dir(&self) -> Option<PathBuf> {
+        Some(self.store_dir.clone())
+    }
+
+    async fn put_from_disk(
+        &self,
+        metadata: PathMetadata,
+        src_path: PathBuf,
+        mode: DiskTransferMode,
+    ) -> Result<Option<PathMetadata>, PathInfoError> {
+        let dest = self.real_path(&metadata.store_path);
+        tokio::task::spawn_blocking(move || commit_path_to_store(&src_path, &dest, mode))
+            .await
+            .map_err(io::Error::other)??;
+
+        let normalized_deriver = normalize_deriver_path(metadata.deriver.as_ref());
+
+        self.db.register_valid_path(&DbPathRecord {
+            store_path: metadata.store_path.clone(),
+            nar_sha256: metadata.nar_sha256,
+            nar_size: metadata.nar_size,
+            registration_time: 0,
+            deriver: normalized_deriver,
+            ultimate: true,
+            signatures: metadata.signatures.clone(),
+            ca: metadata.ca.clone(),
+            references: metadata.references.clone(),
+        })?;
+
+        Ok(Some(metadata))
+    }
+
     async fn has(&self, digest: [u8; 20]) -> Result<bool, PathInfoError> {
-        Ok(self.db.query_path_from_hash_part(&digest)?.is_some())
+        let Some(rec) = self.db.query_path_from_hash_part(&digest)? else {
+            return Ok(false);
+        };
+        Ok(self.real_path(&rec.store_path).symlink_metadata().is_ok())
     }
 
     async fn put(&self, path_info: PathInfo) -> Result<PathInfo, PathInfoError> {
@@ -338,20 +451,15 @@ impl PathInfoService for LocalNixStore {
         )
         .await?;
 
-        self.node_cache
-            .write()
-            .insert(*path_info.store_path.digest(), path_info.node.clone());
-
-        let normalized_deriver = path_info.deriver.as_ref().map(|d| {
-            if d.name().is_drv() {
-                d.clone()
-            } else {
-                let drv_name = format!("{}.drv", d.name());
-                nix_compat::store_path::StorePathName::from_str(&drv_name)
-                    .map(|n| StorePath::from_name_and_digest_fixed(n, *d.digest()))
-                    .unwrap_or_else(|_| d.clone())
+        {
+            let mut cache = self.node_cache.write();
+            if cache.len() >= MAX_NODE_CACHE_ENTRIES {
+                cache.clear();
             }
-        });
+            cache.insert(*path_info.store_path.digest(), path_info.node.clone());
+        }
+
+        let normalized_deriver = normalize_deriver_path(path_info.deriver.as_ref());
 
         self.db.register_valid_path(&DbPathRecord {
             store_path: path_info.store_path.clone(),

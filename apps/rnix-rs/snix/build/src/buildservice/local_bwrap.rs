@@ -7,11 +7,13 @@
 //! and bubblewrap overlayfs for `/nix/store`.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     io,
     os::unix::ffi::OsStrExt,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use futures::stream::BoxStream;
@@ -23,7 +25,8 @@ use uuid::Uuid;
 
 use super::{
     BuildConstraints, BuildFailure, BuildRequest, BuildService, BuildUpdate,
-    bwrap::resolve_sandbox_shell, streaming::run_build_streaming,
+    bwrap::resolve_sandbox_shell,
+    streaming::{run_build_streaming, run_build_streaming_local},
 };
 use crate::{
     bwrap::{Bwrap, BwrapOutputs},
@@ -41,32 +44,42 @@ pub struct LocalBwrapConfig {
     /// Whether to mount `/dev/kvm` into the build sandbox.
     #[serde(default)]
     pub mount_kvm: bool,
-    /// Optional local `/nix/store` directory on disk to hardlink/copy inputs from
+    /// Optional local `/nix/store` directory on disk to mount read-only directly
     /// when already materialized (falls back to castore materialization otherwise).
     #[serde(default)]
     pub local_store_dir: Option<PathBuf>,
     /// Keep failed sandbox directories for debugging (`--keep-failed`).
     #[serde(default)]
     pub keep_failed: bool,
+    /// When `true`, emit [`BuildUpdate::ProducedLocalOutput`] pointing at the scratch output
+    /// directory instead of ingesting outputs into `BlobEngine` / `DirectoryService`.
+    #[serde(default)]
+    pub direct_local_outputs: bool,
 }
 
 /// RAII wrapper around [`BwrapOutputs`] that cleans up the sandbox host working directory
-/// once output ingestion completes.
+/// once output consumption/ingestion completes.
 struct CleanupOutputs {
     inner: BwrapOutputs,
     sandbox_dir: PathBuf,
     keep: bool,
+    succeeded: AtomicBool,
 }
 
 impl SandboxOutputs for CleanupOutputs {
     async fn find_path(&self, path: impl AsRef<Path> + Send) -> Option<PathBuf> {
         self.inner.find_path(path).await
     }
+
+    fn mark_succeeded(&self) {
+        self.succeeded.store(true, Ordering::Release);
+    }
 }
 
 impl Drop for CleanupOutputs {
     fn drop(&mut self) {
-        if !self.keep && self.sandbox_dir.exists() {
+        let keep_on_fail = self.keep && !self.succeeded.load(Ordering::Acquire);
+        if !keep_on_fail && self.sandbox_dir.exists() {
             let _ = make_writable_and_remove(&self.sandbox_dir);
         }
     }
@@ -227,6 +240,10 @@ where
     BE: BlobEngine + Clone + 'static,
     DS: DirectoryService + Clone + 'static,
 {
+    fn local_store_dir(&self) -> Option<PathBuf> {
+        self.config.local_store_dir.clone()
+    }
+
     #[instrument(skip_all, fields(build.name=tracing::field::Empty))]
     fn do_build(&self, request: BuildRequest) -> BoxStream<'_, BuildUpdate> {
         let span = Span::current();
@@ -235,11 +252,67 @@ where
         span.record("build.name", build_name.to_string());
 
         let outputs = request.outputs.clone();
-        let inputs = request.inputs.clone();
         let blob_engine = self.blob_engine.clone();
         let directory_service = self.directory_service.clone();
         let mount_kvm = self.config.mount_kvm;
         let keep_failed = self.config.keep_failed;
+        let direct_local_outputs = self.config.direct_local_outputs;
+
+        let guest_base = Path::new("/").join(&request.inputs_dir);
+        let mut additional_mounts = Vec::new();
+        if mount_kvm {
+            additional_mounts.push(Mount::Device("/dev/kvm".into()));
+        }
+
+        let mut mounted_names: BTreeSet<PathComponent> = BTreeSet::new();
+        let mut missing_local_err: Option<io::Error> = None;
+
+        for name in &request.local_input_names {
+            let name_os = OsStr::from_bytes(name.as_ref());
+            if let Some(ref store_dir) = self.config.local_store_dir {
+                let host_src = store_dir.join(name_os);
+                if host_src.symlink_metadata().is_ok() {
+                    additional_mounts.push(Mount::ReadOnlyInput {
+                        host_src,
+                        guest_dest: guest_base.join(name_os),
+                    });
+                    mounted_names.insert(name.clone());
+                } else if missing_local_err.is_none() {
+                    missing_local_err = Some(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "local build input '{}' is missing on disk at '{}'",
+                            name_os.to_string_lossy(),
+                            host_src.display()
+                        ),
+                    ));
+                }
+            } else if missing_local_err.is_none() {
+                missing_local_err = Some(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "BuildRequest specified local_input_names without local_store_dir configured",
+                ));
+            }
+        }
+
+        let mut fallback_inputs: BTreeMap<PathComponent, Node> = BTreeMap::new();
+        for (name, node) in request.inputs {
+            if mounted_names.contains(&name) {
+                continue;
+            }
+            if let Some(ref store_dir) = self.config.local_store_dir {
+                let name_os = OsStr::from_bytes(name.as_ref());
+                let host_src = store_dir.join(name_os);
+                if host_src.symlink_metadata().is_ok() {
+                    additional_mounts.push(Mount::ReadOnlyInput {
+                        host_src,
+                        guest_dest: guest_base.join(name_os),
+                    });
+                    continue;
+                }
+            }
+            fallback_inputs.insert(name, node);
+        }
 
         let spec = SandboxSpec::builder()
             .host_workdir(sandbox_path.clone())
@@ -248,11 +321,7 @@ where
             .command(request.command_args)
             .env_vars(request.environment_vars)
             .additional_files(request.additional_files)
-            .additional_mounts(if mount_kvm {
-                vec![Mount::Device("/dev/kvm".into())]
-            } else {
-                vec![]
-            })
+            .additional_mounts(additional_mounts)
             .with_inputs(request.inputs_dir, |_path| Ok(()))
             .allow_network(
                 request
@@ -267,17 +336,23 @@ where
             )
             .build();
 
-        run_build_streaming(
-            &self.concurrent_builds,
-            self.blob_engine.clone(),
-            self.directory_service.clone(),
-            outputs,
-            move || async move {
-                info!(sandbox = ?sandbox_path, "Starting local-bwrap sandbox build");
-                let host_inputs_dir = sandbox_path.join("host_inputs_dir");
-                materialize_inputs(&blob_engine, &directory_service, &inputs, &host_inputs_dir)
+        if direct_local_outputs {
+            run_build_streaming_local(&self.concurrent_builds, outputs, move || async move {
+                if let Some(err) = missing_local_err {
+                    return Err(BuildFailure::from(err));
+                }
+                info!(sandbox = ?sandbox_path, "Starting local-bwrap sandbox build (direct local outputs)");
+                if !fallback_inputs.is_empty() {
+                    let host_inputs_dir = sandbox_path.join("host_inputs_dir");
+                    materialize_inputs(
+                        &blob_engine,
+                        &directory_service,
+                        &fallback_inputs,
+                        &host_inputs_dir,
+                    )
                     .await
                     .map_err(BuildFailure::from)?;
+                }
 
                 let (stream, inner) = Bwrap::initialize(spec)?.run()?;
                 Ok((
@@ -286,9 +361,216 @@ where
                         inner,
                         sandbox_dir: sandbox_path,
                         keep: keep_failed,
+                        succeeded: AtomicBool::new(false),
                     },
                 ))
+            })
+        } else {
+            run_build_streaming(
+                &self.concurrent_builds,
+                self.blob_engine.clone(),
+                self.directory_service.clone(),
+                outputs,
+                move || async move {
+                    if let Some(err) = missing_local_err {
+                        return Err(BuildFailure::from(err));
+                    }
+                    info!(sandbox = ?sandbox_path, "Starting local-bwrap sandbox build");
+                    if !fallback_inputs.is_empty() {
+                        let host_inputs_dir = sandbox_path.join("host_inputs_dir");
+                        materialize_inputs(
+                            &blob_engine,
+                            &directory_service,
+                            &fallback_inputs,
+                            &host_inputs_dir,
+                        )
+                        .await
+                        .map_err(BuildFailure::from)?;
+                    }
+
+                    let (stream, inner) = Bwrap::initialize(spec)?.run()?;
+                    Ok((
+                        stream,
+                        CleanupOutputs {
+                            inner,
+                            sandbox_dir: sandbox_path,
+                            keep: keep_failed,
+                            succeeded: AtomicBool::new(false),
+                        },
+                    ))
+                },
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use futures::StreamExt;
+    use snix_castore::blob_engine::MockBlobEngine;
+    use snix_castore::directoryservice::MockDirectoryService;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn local_store_dir_zero_copy_inputs_and_direct_outputs() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("store");
+        let work_dir = tmp.path().join("work");
+        std::fs::create_dir_all(&store_dir).unwrap();
+
+        let file_name = "00000000000000000000000000000011-file";
+        let dir_name = "00000000000000000000000000000022-dir";
+        let link_name = "00000000000000000000000000000033-link";
+        let out_name = "00000000000000000000000000000044-out";
+
+        std::fs::write(store_dir.join(file_name), b"hello-file\n").unwrap();
+        std::fs::create_dir_all(store_dir.join(dir_name).join("sub")).unwrap();
+        std::fs::write(store_dir.join(dir_name).join("sub/data.txt"), b"hello-dir\n").unwrap();
+        std::os::unix::fs::symlink(
+            format!("/nix/store/{file_name}"),
+            store_dir.join(link_name),
+        )
+        .unwrap();
+
+        // Zero expectations: any call to BlobEngine or DirectoryService will panic.
+        let blob_engine = Arc::new(MockBlobEngine::new());
+        let directory_service = Arc::new(MockDirectoryService::new());
+
+        let svc = LocalBwrapBuildService::new(
+            work_dir,
+            blob_engine,
+            directory_service,
+            LocalBwrapConfig {
+                concurrent_builds: 2,
+                mount_kvm: false,
+                local_store_dir: Some(store_dir.clone()),
+                keep_failed: false,
+                direct_local_outputs: true,
             },
         )
+        .await
+        .unwrap();
+
+        let script = format!(
+            "IFS= read -r a < /nix/store/{file_name}; \
+             IFS= read -r b < /nix/store/{dir_name}/sub/data.txt; \
+             IFS= read -r c < /nix/store/{link_name}; \
+             printf '%s|%s|%s' \"$a\" \"$b\" \"$c\" > /nix/store/{out_name}"
+        );
+        let req = BuildRequest {
+            command_args: vec!["/bin/sh".into(), "-c".into(), script],
+            outputs: vec![crate::buildservice::Output {
+                path: format!("nix/store/{out_name}").into(),
+                refscan_needles: vec![],
+            }],
+            environment_vars: vec![],
+            inputs: BTreeMap::new(),
+            local_input_names: BTreeSet::from([
+                file_name.try_into().unwrap(),
+                dir_name.try_into().unwrap(),
+                link_name.try_into().unwrap(),
+            ]),
+            inputs_dir: "nix/store".into(),
+            constraints: [BuildConstraints::ProvideBinSh].into_iter().collect(),
+            working_dir: "build".into(),
+            scratch_paths: vec!["build".into(), "nix/store".into()],
+            additional_files: vec![],
+        };
+
+        let updates: Vec<_> = svc.do_build(req).collect().await;
+        let local_out = updates.into_iter().find_map(|u| match u {
+            BuildUpdate::ProducedLocalOutput {
+                host_path,
+                idx,
+                _sandbox_guard,
+            } => Some((idx, host_path, _sandbox_guard)),
+            BuildUpdate::BuildFailure(e) => panic!("build failed unexpectedly: {e}"),
+            _ => panic!("unexpected update in direct_local_outputs mode"),
+        });
+        let (idx, host_path, sandbox_guard) = local_out.expect("expected ProducedLocalOutput");
+        assert_eq!(idx, 0);
+        assert_eq!(
+            std::fs::read_to_string(&host_path).unwrap(),
+            "hello-file|hello-dir|hello-file"
+        );
+        drop(sandbox_guard);
+        assert!(!host_path.exists(), "sandbox should clean up once guard drops");
+    }
+
+    #[tokio::test]
+    async fn local_store_dir_large_closure_uses_args_fd_without_e2big() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("store");
+        let work_dir = tmp.path().join("work");
+        std::fs::create_dir_all(&store_dir).unwrap();
+
+        let count = 2600usize;
+        let mut local_input_names = BTreeSet::new();
+        for i in 0..count {
+            let name = format!("{i:032}-in");
+            std::fs::write(store_dir.join(&name), format!("val-{i}\n")).unwrap();
+            local_input_names.insert(name.as_str().try_into().unwrap());
+        }
+
+        let out_name = "00000000000000000000000000009999-out";
+        let first_name = format!("{:032}-in", 0);
+        let last_name = format!("{:032}-in", count - 1);
+
+        let svc = LocalBwrapBuildService::new(
+            work_dir,
+            Arc::new(MockBlobEngine::new()),
+            Arc::new(MockDirectoryService::new()),
+            LocalBwrapConfig {
+                concurrent_builds: 1,
+                mount_kvm: false,
+                local_store_dir: Some(store_dir),
+                keep_failed: false,
+                direct_local_outputs: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let script = format!(
+            "IFS= read -r first < /nix/store/{first_name}; \
+             IFS= read -r last < /nix/store/{last_name}; \
+             printf '%s|%s' \"$first\" \"$last\" > /nix/store/{out_name}"
+        );
+        let req = BuildRequest {
+            command_args: vec!["/bin/sh".into(), "-c".into(), script],
+            outputs: vec![crate::buildservice::Output {
+                path: format!("nix/store/{out_name}").into(),
+                refscan_needles: vec![],
+            }],
+            environment_vars: vec![],
+            inputs: BTreeMap::new(),
+            local_input_names,
+            inputs_dir: "nix/store".into(),
+            constraints: [BuildConstraints::ProvideBinSh].into_iter().collect(),
+            working_dir: "build".into(),
+            scratch_paths: vec!["build".into(), "nix/store".into()],
+            additional_files: vec![],
+        };
+
+        let updates: Vec<_> = svc.do_build(req).collect().await;
+        let (host_path, sandbox_guard) = updates
+            .into_iter()
+            .find_map(|u| match u {
+                BuildUpdate::ProducedLocalOutput {
+                    host_path,
+                    _sandbox_guard,
+                    ..
+                } => Some((host_path, _sandbox_guard)),
+                BuildUpdate::BuildFailure(e) => panic!("large closure build failed: {e}"),
+                _ => None,
+            })
+            .expect("expected ProducedLocalOutput");
+        assert_eq!(
+            std::fs::read_to_string(&host_path).unwrap(),
+            "val-0|val-2599"
+        );
+        drop(sandbox_guard);
     }
 }

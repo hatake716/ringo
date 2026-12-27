@@ -31,7 +31,7 @@ use nix_compat::store_path::{StorePath, hash_placeholder};
 use nix_compat::structured_attrs::write_attrs_sh_file;
 use serde::Deserialize;
 use snix_build::buildservice::{AdditionalFile, EnvVar};
-use snix_store::path_info::PathInfo;
+use snix_store::path_info::PathMetadata;
 
 use crate::builder::opts::DerivationOptions;
 
@@ -73,7 +73,7 @@ pub struct BuilderConfig {
 /// [`DerivationOptions`].
 pub(super) fn build_env_and_options(
     derivation: &UnverifiedDerivation,
-    inputs: &BTreeMap<StorePath, PathInfo>,
+    inputs: &BTreeMap<StorePath, PathMetadata>,
     config: &BuilderConfig,
 ) -> io::Result<(Vec<EnvVar>, Vec<AdditionalFile>, DerivationOptions)> {
     let attrs = DerivationAttrs::from_derivation(derivation)?;
@@ -145,7 +145,7 @@ impl DerivationAttrs {
     /// and `additional_files`(sorted) including default Nix sandbox environment vars.
     fn into_build_env(
         self,
-        inputs: &BTreeMap<StorePath, PathInfo>,
+        inputs: &BTreeMap<StorePath, PathMetadata>,
         drv_opts: &DerivationOptions,
         is_fixed: bool,
         config: &BuilderConfig,
@@ -239,7 +239,7 @@ impl DerivationAttrs {
     /// each entry into its sorted [`ExportedPathInfo`] closure.
     fn resolve_export_references_graphs<'a>(
         &self,
-        inputs: &'a BTreeMap<StorePath, PathInfo>,
+        inputs: &'a BTreeMap<StorePath, PathMetadata>,
     ) -> io::Result<Vec<(String, BTreeSet<ExportedPathInfo<'a>>)>> {
         let graphs: BTreeMap<String, Vec<StorePath>> = match self {
             Self::Structured(map) => match map.get("exportReferencesGraph") {
@@ -334,9 +334,9 @@ fn parse_export_store_path(key: &str, path_str: &str) -> io::Result<StorePath> {
 /// ordered by [`StorePath`].
 fn compute_closure<'a, 'b>(
     roots: impl IntoIterator<Item = &'b StorePath>,
-    inputs: &'a BTreeMap<StorePath, PathInfo>,
-) -> io::Result<BTreeMap<&'a StorePath, &'a PathInfo>> {
-    let mut closure: BTreeMap<&'a StorePath, &'a PathInfo> = BTreeMap::new();
+    inputs: &'a BTreeMap<StorePath, PathMetadata>,
+) -> io::Result<BTreeMap<&'a StorePath, &'a PathMetadata>> {
+    let mut closure: BTreeMap<&'a StorePath, &'a PathMetadata> = BTreeMap::new();
     let mut queue: VecDeque<&'a StorePath> = VecDeque::new();
 
     for root in roots {

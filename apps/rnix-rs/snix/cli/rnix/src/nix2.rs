@@ -36,6 +36,10 @@ use crate::runtime::{
     sign_nix_fingerprint, try_parse_common_flag, value_as_string,
 };
 
+unsafe extern "C" {
+    fn mi_collect(force: bool);
+}
+
 pub const RNIX_VERSION: &str = "nix (RNIX) 2.28.0-rnix";
 
 /// Entry point for the modern `nix` command.
@@ -491,6 +495,8 @@ fn cmd_build(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
             }
         }
     }
+
+    rt.release_eval_memory();
 
     if dry_run {
         let drv_only: Vec<StorePath> = targets.iter().map(|(s, _)| s.clone()).collect();
@@ -1110,23 +1116,11 @@ fn cmd_store(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
             let sp = rt.parse_store_path_arg(p)?;
             let real = rt.local_store.real_path(&sp);
             rt.tokio_rt.block_on(async {
-                let node = snix_castore::import::fs::ingest_path::<_, _, _, &[u8]>(
-                    rt.local_store.blob_engine.clone(),
-                    rt.local_store.directory_service.clone(),
-                    &real,
-                    None,
-                )
-                .await
-                .map_err(|e| io::Error::other(e.to_string()))?;
-                let mut reader = snix_store::nar::Reader::new(
-                    &node,
-                    rt.local_store.blob_engine.clone(),
-                    rt.local_store.directory_service.clone(),
-                )
-                .await
-                .map_err(io::Error::other)?;
+                use tokio::io::AsyncWriteExt;
+                let mut reader = snix_store::nar::stream_disk_path_as_nar(real)?;
                 let mut stdout = tokio::io::stdout();
                 tokio::io::copy(&mut reader, &mut stdout).await?;
+                stdout.flush().await?;
                 Ok::<_, io::Error>(())
             })
         }
@@ -1267,7 +1261,7 @@ fn cmd_store(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
                     rt.store_io
                         .scheduler
                         .fetcher
-                        .ingest_and_persist(sp_name.as_name(), fetch),
+                        .ingest_and_persist_metadata(sp_name.as_name(), fetch),
                 )
                 .map_err(|e| io::Error::other(e.to_string()))?;
             let hash_sri = NixHash::Sha256(pi.nar_sha256).to_sri_string();
@@ -2420,13 +2414,27 @@ pub fn run_nix_daemon(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
             };
             loop {
                 let (stream, _) = listener.accept().await?;
+                let peer_fd = dup_nonblocking_cloexec(&stream);
                 let io_clone = daemon_io.clone();
                 tokio::spawn(async move {
                     match nix_compat::nix_daemon::handler::NixDaemon::initialize(io_clone, stream)
                         .await
                     {
                         Ok(mut handler) => {
-                            if let Err(e) = handler.handle_client().await
+                            if let Some(fd) = peer_fd {
+                                tokio::select! {
+                                    res = handler.handle_client() => {
+                                        if let Err(e) = res
+                                            && e.kind() != io::ErrorKind::UnexpectedEof
+                                        {
+                                            tracing::debug!(err = %e, "client session ended");
+                                        }
+                                    }
+                                    _ = wait_unix_peer_disconnect(fd) => {
+                                        tracing::debug!("client disconnected; cancelling active daemon request");
+                                    }
+                                }
+                            } else if let Err(e) = handler.handle_client().await
                                 && e.kind() != io::ErrorKind::UnexpectedEof
                             {
                                 tracing::debug!(err = %e, "client session ended");
@@ -2436,9 +2444,67 @@ pub fn run_nix_daemon(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
                             tracing::debug!(err = %e, "client handshake ended");
                         }
                     }
+                    unsafe { mi_collect(false); }
                 });
             }
         })
+    }
+}
+
+fn dup_nonblocking_cloexec(stream: &tokio::net::UnixStream) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let dup_raw = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_raw < 0 {
+        return None;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(dup_raw) };
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return None;
+    }
+    Some(fd)
+}
+
+/// Completes when the peer closes its end of the Unix socket (`EPOLLHUP` / `EPOLLERR`),
+/// leaving half-closed writers (`Shutdown::Write`) undisturbed until full disconnect.
+pub(crate) async fn wait_unix_peer_disconnect(fd: std::os::fd::OwnedFd) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use tokio::io::Interest;
+    use tokio::io::unix::AsyncFd;
+
+    let ep_raw = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    if ep_raw < 0 {
+        futures::future::pending::<()>().await;
+        return;
+    }
+    let ep_fd = unsafe { OwnedFd::from_raw_fd(ep_raw) };
+    let mut ev = libc::epoll_event { events: 0, u64: 0 };
+    if unsafe { libc::epoll_ctl(ep_fd.as_raw_fd(), libc::EPOLL_CTL_ADD, fd.as_raw_fd(), &mut ev) } < 0 {
+        futures::future::pending::<()>().await;
+        return;
+    }
+
+    let Ok(async_ep) = AsyncFd::with_interest(ep_fd, Interest::READABLE) else {
+        futures::future::pending::<()>().await;
+        return;
+    };
+    let _keep_peer = fd;
+    loop {
+        let Ok(mut guard) = async_ep.readable().await else {
+            return;
+        };
+        let mut out = libc::epoll_event { events: 0, u64: 0 };
+        let rc = unsafe { libc::epoll_wait(async_ep.get_ref().as_raw_fd(), &mut out, 1, 0) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        if rc > 0 && (out.events & (libc::EPOLLHUP as u32 | libc::EPOLLERR as u32)) != 0 {
+            return;
+        }
+        guard.clear_ready();
     }
 }
 
@@ -2519,4 +2585,109 @@ fn parse_size_bytes(s: &str) -> io::Result<u64> {
     }
     s.parse::<u64>()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid size '{s}'")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use nix_compat::derived_path::DerivedPath;
+    use nix_compat::nix_daemon::types::BuildMode;
+    use nix_compat::nix_daemon::worker_protocol::{ClientSettings, Operation, STDERR_LAST};
+    use nix_compat::store_path::StorePath;
+    use nix_compat::wire::ProtocolVersion;
+    use nix_compat::wire::de::{NixRead, NixReader};
+    use nix_compat::wire::ser::{NixWrite, NixWriterBuilder};
+    use rnix_local_store::config::FullNixConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn wait_unix_peer_disconnect_ignores_half_close_and_cancels_on_close() {
+        let (server, mut client) = tokio::net::UnixStream::pair().unwrap();
+        let peer_fd = dup_nonblocking_cloexec(&server).expect("dup_nonblocking_cloexec");
+
+        let mut task = tokio::spawn(async move {
+            tokio::select! {
+                _ = futures::future::pending::<()>() => "pending",
+                _ = wait_unix_peer_disconnect(peer_fd) => "disconnected",
+            }
+        });
+
+        // Half-close write end of client: server sees EPOLLIN/EOF if reading,
+        // wait_unix_peer_disconnect must NOT treat SHUT_WR as full client disconnect.
+        client.shutdown().await.unwrap();
+        let early = tokio::time::timeout(Duration::from_millis(120), &mut task).await;
+        assert!(
+            early.is_err(),
+            "wait_unix_peer_disconnect should not trigger on SHUT_WR half-close"
+        );
+
+        // Full close on client side must cancel pending() promptly.
+        drop(client);
+        let outcome = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("peer close must cancel task within timeout")
+            .unwrap();
+        assert_eq!(outcome, "disconnected");
+    }
+
+    #[tokio::test]
+    async fn daemon_client_build_paths_rejects_zero_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("mock-daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let magic1 = stream.read_u64_le().await.unwrap();
+            assert_eq!(magic1, 0x6e69_7863);
+            stream.write_u64_le(0x6478_696f).await.unwrap();
+            let proto = ProtocolVersion::from_parts(1, 37);
+            stream.write_u64_le(u64::from(proto)).await.unwrap();
+            stream.flush().await.unwrap();
+
+            let _client_proto = stream.read_u64_le().await.unwrap();
+            let _cpu_affinity = stream.read_u64_le().await.unwrap();
+            let _reserve_space = stream.read_u64_le().await.unwrap();
+
+            let (rh, wh) = tokio::io::split(stream);
+            let mut reader = NixReader::builder().set_version(proto).build(rh);
+            let mut writer = NixWriterBuilder::default().set_version(proto).build(wh);
+
+            writer.write_value(&"2.28.0-rnix").await.unwrap();
+            writer.write_number(1).await.unwrap();
+            writer.write_number(STDERR_LAST).await.unwrap();
+            writer.flush().await.unwrap();
+
+            let op: Operation = reader.read_value().await.unwrap();
+            assert_eq!(op, Operation::SetOptions);
+            let _settings: ClientSettings = reader.read_value().await.unwrap();
+            writer.write_number(STDERR_LAST).await.unwrap();
+            writer.flush().await.unwrap();
+
+            let op: Operation = reader.read_value().await.unwrap();
+            assert_eq!(op, Operation::BuildPaths);
+            let _paths: Vec<DerivedPath> = reader.read_value().await.unwrap();
+            let _mode: BuildMode = reader.read_value().await.unwrap();
+            writer.write_number(STDERR_LAST).await.unwrap();
+            writer.write_number(0).await.unwrap(); // status 0 = failure
+            writer.flush().await.unwrap();
+        });
+
+        let client = crate::daemon_client::DaemonClient::connect(
+            &sock_path,
+            &FullNixConfig::default(),
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+        let sp = StorePath::from_bytes(b"00000000000000000000000000000000-test").unwrap();
+        let err = client
+            .build_paths(&[DerivedPath::Opaque(sp)], BuildMode::Normal)
+            .await
+            .expect_err("BuildPaths returning status 0 must fail");
+        assert!(err.to_string().contains("status 0"), "err: {err}");
+        server_task.await.unwrap();
+    }
 }

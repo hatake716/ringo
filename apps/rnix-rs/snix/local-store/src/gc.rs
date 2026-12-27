@@ -312,22 +312,14 @@ impl LocalNixStore {
             if check_contents
                 && let Some(rec) = self.db.query_path_info(&sp)?
             {
-                let node = snix_castore::import::fs::ingest_path::<_, _, _, &[u8]>(
-                    self.blob_engine.clone(),
-                    self.directory_service.clone(),
-                    &disk_path,
-                    None,
+                let scan = snix_store::nar::scan_and_hash_path(
+                    disk_path,
+                    vec![],
+                    snix_store::nar::DiskExtraHash::None,
                 )
-                .await
-                .map_err(|e| io::Error::other(e.to_string()))?;
+                .await?;
 
-                let (actual_size, actual_sha256) = self
-                    .nar_calculation_service
-                    .calculate_nar(&node)
-                    .await
-                    .map_err(io::Error::other)?;
-
-                if actual_size != rec.nar_size || actual_sha256 != rec.nar_sha256 {
+                if scan.nar_size != rec.nar_size || scan.nar_sha256 != rec.nar_sha256 {
                     res.corrupted_paths.push(sp);
                 }
             }

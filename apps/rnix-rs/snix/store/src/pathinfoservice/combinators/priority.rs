@@ -8,7 +8,7 @@ use tracing::instrument;
 
 use crate::{
     nar::NarCalculationService,
-    path_info::PathInfo,
+    path_info::{PathInfo, PathMetadata},
     pathinfoservice::{self, PathInfoService},
 };
 
@@ -51,6 +51,23 @@ where
             }
         }
 
+        Ok(None)
+    }
+
+    #[instrument(skip_all, err, fields(path_info.digest = nixbase32::encode(&digest), instance_name = %self.instance_name))]
+    async fn get_metadata(
+        &self,
+        digest: [u8; 20],
+    ) -> Result<Option<PathMetadata>, pathinfoservice::Error> {
+        for (idx, service) in self.services.iter().enumerate() {
+            if let Some(meta) = service
+                .get_metadata(digest)
+                .await
+                .map_err(|err| Error::Backend(idx, err))?
+            {
+                return Ok(Some(meta));
+            }
+        }
         Ok(None)
     }
 

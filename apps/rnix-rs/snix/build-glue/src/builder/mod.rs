@@ -1,13 +1,14 @@
 //! This module contains glue code translating from
 //! [nix_compat::derivation::Derivation] to [snix_build::buildservice::BuildRequest].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use nix_compat::derivation::{OutputName, UnverifiedDerivation};
 use nix_compat::store_path::hash_placeholder;
 use nix_compat::{nixbase32, store_path::StorePath};
 use snix_build::buildservice::{BuildConstraints, BuildRequest, Output};
-use snix_store::path_info::PathInfo;
+use snix_castore::Node;
+use snix_store::path_info::{PathInfo, PathMetadata};
 
 pub mod attrs;
 pub mod opts;
@@ -22,15 +23,29 @@ pub fn derivation_into_build_request<D: Into<UnverifiedDerivation>>(
     derivation: D,
     inputs: &BTreeMap<StorePath, PathInfo>,
 ) -> std::io::Result<BuildRequest> {
-    let (req, _opts) =
-        derivation_into_build_request_with_opts(derivation, inputs, &attrs::BuilderConfig::default())?;
+    let meta_inputs: BTreeMap<StorePath, PathMetadata> = inputs
+        .iter()
+        .map(|(sp, pi)| (sp.clone(), pi.metadata()))
+        .collect();
+    let node_inputs: BTreeMap<StorePath, Node> = inputs
+        .iter()
+        .map(|(sp, pi)| (sp.clone(), pi.node.clone()))
+        .collect();
+    let (req, _opts) = derivation_into_build_request_from_metadata(
+        derivation,
+        &meta_inputs,
+        Some(&node_inputs),
+        &attrs::BuilderConfig::default(),
+    )?;
     Ok(req)
 }
 
-/// Converts a derivation into a [`BuildRequest`] together with its parsed [`opts::DerivationOptions`].
-pub(crate) fn derivation_into_build_request_with_opts<D: Into<UnverifiedDerivation>>(
+/// Converts a derivation into a [`BuildRequest`] together with its parsed [`opts::DerivationOptions`],
+/// using lightweight [`PathMetadata`] (and optional castore `Node`s when not using a local store).
+pub(crate) fn derivation_into_build_request_from_metadata<D: Into<UnverifiedDerivation>>(
     derivation: D,
-    inputs: &BTreeMap<StorePath, PathInfo>,
+    inputs: &BTreeMap<StorePath, PathMetadata>,
+    input_nodes: Option<&BTreeMap<StorePath, Node>>,
     config: &attrs::BuilderConfig,
 ) -> std::io::Result<(BuildRequest, opts::DerivationOptions)> {
     let derivation = derivation.into();
@@ -54,6 +69,33 @@ pub(crate) fn derivation_into_build_request_with_opts<D: Into<UnverifiedDerivati
     if derivation.outputs().is_fixed() {
         constraints.insert(BuildConstraints::NetworkAccess);
     }
+
+    let (build_inputs, local_input_names) = if let Some(nodes) = input_nodes {
+        let map = nodes
+            .iter()
+            .map(|(path, node)| {
+                (
+                    path.to_string()
+                        .as_str()
+                        .try_into()
+                        .expect("Snix bug: unable to convert store path basename to PathComponent"),
+                    node.clone(),
+                )
+            })
+            .collect();
+        (map, BTreeSet::new())
+    } else {
+        let local_names = inputs
+            .keys()
+            .map(|path| {
+                path.to_string()
+                    .as_str()
+                    .try_into()
+                    .expect("Snix bug: unable to convert store path basename to PathComponent")
+            })
+            .collect();
+        (BTreeMap::new(), local_names)
+    };
 
     let req = BuildRequest {
         command_args,
@@ -79,18 +121,8 @@ pub(crate) fn derivation_into_build_request_with_opts<D: Into<UnverifiedDerivati
             .collect(),
 
         environment_vars,
-        inputs: inputs
-            .iter()
-            .map(|(path, info)| {
-                (
-                    path.to_string()
-                        .as_str()
-                        .try_into()
-                        .expect("Snix bug: unable to convert store path basename to PathComponent"),
-                    info.node.clone(),
-                )
-            })
-            .collect(),
+        inputs: build_inputs,
+        local_input_names,
         inputs_dir: nix_compat::store_path::STORE_DIR[1..].into(),
         constraints,
         working_dir: "build".into(),
@@ -132,7 +164,7 @@ mod test {
     use snix_castore::fixtures::DUMMY_DIGEST;
     use snix_castore::{Node, PathComponent};
     use snix_store::path_info::PathInfo;
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::sync::LazyLock;
 
     use snix_build::buildservice::{
@@ -229,6 +261,7 @@ mod test {
                     PathComponent::try_from(INPUT_NODE_FOO_NAME.clone()).unwrap(),
                     INPUT_NODE_FOO.clone()
                 )]),
+                local_input_names: BTreeSet::new(),
                 inputs_dir: "nix/store".into(),
                 constraints: HashSet::from([
                     BuildConstraints::System(derivation1.system().to_owned()),
@@ -290,6 +323,7 @@ mod test {
                 },
             )),
             inputs: BTreeMap::new(),
+            local_input_names: BTreeSet::new(),
             inputs_dir: "nix/store".into(),
             constraints: HashSet::from([
                 BuildConstraints::System(derivation.system().to_owned()),
@@ -341,6 +375,7 @@ mod test {
                 },
             )),
             inputs: BTreeMap::new(),
+            local_input_names: BTreeSet::new(),
             inputs_dir: "nix/store".into(),
             constraints: HashSet::from([
                 BuildConstraints::System(derivation.system().to_owned()),
@@ -399,6 +434,7 @@ mod test {
                 },
             )),
             inputs: BTreeMap::new(),
+            local_input_names: BTreeSet::new(),
             inputs_dir: "nix/store".into(),
             constraints: HashSet::from([
                 BuildConstraints::System(derivation.system().to_owned()),
@@ -475,6 +511,7 @@ mod test {
                     }
                 )),
                 inputs: BTreeMap::new(),
+                local_input_names: BTreeSet::new(),
                 inputs_dir: "nix/store".into(),
                 constraints: HashSet::from([
                 BuildConstraints::System(derivation.system().to_owned()),
@@ -567,6 +604,7 @@ declare system='x86_64-linux'
                     }
                 )),
                 inputs: BTreeMap::new(),
+                local_input_names: BTreeSet::new(),
                 inputs_dir: "nix/store".into(),
                 constraints: HashSet::from([
                 BuildConstraints::System(derivation.system().to_owned()),

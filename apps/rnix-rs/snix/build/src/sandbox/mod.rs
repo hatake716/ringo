@@ -9,6 +9,11 @@ pub mod event;
 #[derive(Debug)]
 pub enum Mount {
     Device(PathBuf),
+    /// Read-only input path (or symlink) from a local store mounted directly at `guest_dest`.
+    ReadOnlyInput {
+        host_src: PathBuf,
+        guest_dest: PathBuf,
+    },
     // TODO: other types of mounts
 }
 
@@ -22,6 +27,9 @@ pub(crate) trait SandboxOutputs {
         &self,
         path: impl AsRef<Path> + Send,
     ) -> impl Future<Output = Option<PathBuf>> + Send;
+
+    /// Marks the build as succeeded so `--keep-failed` does not retain successful build dirs.
+    fn mark_succeeded(&self) {}
 }
 
 /// A sandbox builder.

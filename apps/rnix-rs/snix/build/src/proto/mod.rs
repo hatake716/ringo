@@ -254,6 +254,7 @@ impl TryFrom<BuildRequest> for crate::buildservice::BuildRequest {
 
         Ok(Self {
             inputs,
+            local_input_names: BTreeSet::new(),
             command_args: value.command_args,
             working_dir: value.working_dir,
             scratch_paths: value.scratch_paths,
@@ -395,6 +396,13 @@ impl From<buildservice::BuildUpdate> for BuildUpdate {
                     idx,
                     needles: refscan_needles.into_iter().collect(),
                 }),
+                buildservice::BuildUpdate::ProducedLocalOutput { .. } => {
+                    build_update::Kind::BuildFailure(build_update::BuildFailure {
+                        kind: Some(build_failure::Kind::Other(build_failure::Other {
+                            message: "ProducedLocalOutput cannot be serialized over gRPC".into(),
+                        })),
+                    })
+                }
                 buildservice::BuildUpdate::ProducedStdout(items) => {
                     build_update::Kind::ProducedStdout(build_update::StdioChunk {
                         chunk: items.into(),

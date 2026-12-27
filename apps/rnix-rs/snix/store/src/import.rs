@@ -9,7 +9,8 @@ use nix_compat::{
 };
 
 use crate::{
-    nar::NarCalculationService,
+    nar::{DiskExtraHash, NarCalculationService, scan_and_hash_path},
+    path_info::{DiskTransferMode, PathMetadata},
     pathinfoservice::{PathInfo, PathInfoService},
     proto::nar_info,
 };
@@ -78,4 +79,63 @@ where
         })
         .await
         .map_err(std::io::Error::other)
+}
+
+/// Zero-RAM variant of [`import_path_as_nar_ca`] that streams `path` on disk to calculate its NAR
+/// hash and registers it via [`PathInfoService::put_from_disk`] when a local store is available.
+#[instrument(skip_all, fields(name=%name.as_ref(), path=?path.as_ref()), err)]
+pub async fn import_path_as_nar_ca_metadata<BE, DS, PS, NS, P>(
+    path: P,
+    name: impl AsRef<store_path::StorePathName>,
+    blob_engine: BE,
+    directory_service: DS,
+    path_info_service: PS,
+    nar_calculation_service: NS,
+) -> Result<PathMetadata, std::io::Error>
+where
+    P: AsRef<std::path::Path>,
+    BE: BlobEngine + Clone,
+    DS: DirectoryService,
+    PS: AsRef<dyn PathInfoService>,
+    NS: NarCalculationService,
+{
+    let path_ref = path.as_ref();
+    let pis = path_info_service.as_ref();
+    if pis.local_store_dir().is_some() {
+        let scan = scan_and_hash_path(path_ref.to_path_buf(), vec![], DiskExtraHash::None).await?;
+        let hash = NixHash::Sha256(scan.nar_sha256);
+        let output_path = store_path::build_ca_path(name.as_ref(), true, &hash, [], false).to_owned();
+        let meta = PathMetadata {
+            store_path: output_path.clone(),
+            references: vec![],
+            nar_size: scan.nar_size,
+            nar_sha256: scan.nar_sha256,
+            signatures: vec![],
+            deriver: None,
+            ca: Some(CAHash::Nar(hash)),
+        };
+
+        if pis.has(*output_path.digest()).await.map_err(std::io::Error::other)? {
+            return Ok(meta);
+        }
+
+        if let Some(registered) = pis
+            .put_from_disk(meta, path_ref.to_path_buf(), DiskTransferMode::Copy)
+            .await
+            .map_err(std::io::Error::other)?
+        {
+            return Ok(registered);
+        }
+    }
+
+    Ok(import_path_as_nar_ca(
+        path_ref,
+        name,
+        blob_engine,
+        directory_service,
+        path_info_service,
+        nar_calculation_service,
+    )
+    .await?
+    .into_metadata())
 }

@@ -17,7 +17,7 @@ use snix_castore::composition::{Registry, ServiceBuilder};
 use tonic::async_trait;
 
 use crate::nar::NarCalculationService;
-pub use crate::path_info::PathInfo;
+pub use crate::path_info::{DiskTransferMode, PathInfo, PathMetadata};
 
 pub use self::from_addr::from_addr;
 pub use self::grpc::{GRPCPathInfoService, GRPCPathInfoServiceConfig};
@@ -45,6 +45,29 @@ pub type Error = Box<dyn std::error::Error + Send + Sync + 'static>;
 pub trait PathInfoService: Send + Sync {
     /// Retrieve a PathInfo by the output digest.
     async fn get(&self, digest: [u8; 20]) -> Result<Option<PathInfo>, Error>;
+
+    /// Retrieve lightweight store path metadata without ingesting or fetching castore nodes.
+    async fn get_metadata(&self, digest: [u8; 20]) -> Result<Option<PathMetadata>, Error> {
+        Ok(self.get(digest).await?.map(PathInfo::into_metadata))
+    }
+
+    /// Return the local filesystem store directory (e.g. `/nix/store`) if store paths can be
+    /// inspected and registered directly from disk without loading contents into castore memory.
+    fn local_store_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// Register a store path directly from `src_path` on disk without loading it into castore
+    /// memory. Returns `Ok(Some(metadata))` if handled directly, or `Ok(None)` if the caller
+    /// should fall back to castore `ingest_path` + `put`.
+    async fn put_from_disk(
+        &self,
+        _metadata: PathMetadata,
+        _src_path: std::path::PathBuf,
+        _mode: DiskTransferMode,
+    ) -> Result<Option<PathMetadata>, Error> {
+        Ok(None)
+    }
 
     /// Check if a PathInfo exists.
     /// Has a naïve default impl, but store implementations may decide to

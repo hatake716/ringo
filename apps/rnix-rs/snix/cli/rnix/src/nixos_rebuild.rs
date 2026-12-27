@@ -348,6 +348,8 @@ pub fn run_nixos_rebuild(args: &[String]) -> io::Result<()> {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
     };
 
+    rt.release_eval_memory();
+
     if action == "dry-build" {
         let summary = rt.query_missing_derivations(std::slice::from_ref(&drv_sp))?;
         if !summary.will_build.is_empty() {
@@ -367,6 +369,16 @@ pub fn run_nixos_rebuild(args: &[String]) -> io::Result<()> {
         .first()
         .ok_or_else(|| io::Error::other("system derivation produced no outputs"))?;
     let real_toplevel = rt.local_store.real_path(toplevel_sp);
+    if real_toplevel.symlink_metadata().is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "realized NixOS system path '{}' is missing at '{}'",
+                toplevel_sp.to_absolute_path(),
+                real_toplevel.display(),
+            ),
+        ));
+    }
 
     match action.as_str() {
         "build" | "build-vm" | "build-vm-with-bootloader" | "build-image" => {

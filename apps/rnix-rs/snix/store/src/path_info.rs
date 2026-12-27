@@ -4,6 +4,38 @@ use nix_compat::{
     store_path::StorePath,
 };
 
+/// How [`PathInfoService::put_from_disk`](crate::pathinfoservice::PathInfoService::put_from_disk)
+/// should transfer `src_path` into a local store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskTransferMode {
+    /// `src_path` is a disposable staging tree (build scratch / temp NAR extract) that
+    /// may be canonicalized in-place and atomically `rename()`d into the store.
+    Move,
+    /// `src_path` is a live source path (e.g. `/etc/nixos`) that MUST NOT be mutated or moved;
+    /// stream-copy into a temporary staging path in the store, canonicalize, and `rename()`.
+    Copy,
+}
+
+/// Lightweight metadata for a store path without loading its castore `Node` graph into memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathMetadata {
+    /// The store path this is about.
+    pub store_path: StorePath,
+    /// A list of references.
+    pub references: Vec<StorePath>,
+    /// The size of the NAR representation of the contents, in bytes.
+    pub nar_size: u64,
+    /// The sha256 digest of the NAR representation of the contents.
+    pub nar_sha256: [u8; 32],
+    /// The signatures, usually shown in a .narinfo file.
+    pub signatures: Vec<Signature<String>>,
+    /// The StorePath of the .drv file producing this output.
+    /// The .drv suffix is omitted in its `name` field.
+    pub deriver: Option<StorePath>,
+    /// The CA field in the .narinfo.
+    pub ca: Option<CAHash>,
+}
+
 /// Holds metadata about a store path, but not its contents.
 ///
 /// This is somewhat equivalent to the information Nix holds in its SQLite
@@ -51,6 +83,32 @@ pub struct PathInfo {
 }
 
 impl PathInfo {
+    /// Convert this `PathInfo` into lightweight [`PathMetadata`], dropping its castore `Node`.
+    pub fn into_metadata(self) -> PathMetadata {
+        PathMetadata {
+            store_path: self.store_path,
+            references: self.references,
+            nar_size: self.nar_size,
+            nar_sha256: self.nar_sha256,
+            signatures: self.signatures,
+            deriver: self.deriver,
+            ca: self.ca,
+        }
+    }
+
+    /// Borrow-clone the lightweight [`PathMetadata`] without cloning the castore `Node`.
+    pub fn metadata(&self) -> PathMetadata {
+        PathMetadata {
+            store_path: self.store_path.clone(),
+            references: self.references.clone(),
+            nar_size: self.nar_size,
+            nar_sha256: self.nar_sha256,
+            signatures: self.signatures.clone(),
+            deriver: self.deriver.clone(),
+            ca: self.ca.clone(),
+        }
+    }
+
     /// Reconstructs a [nix_compat::narinfo::NarInfo<'_>].
     ///
     /// It does very little allocation (a Vec each for `signatures` and

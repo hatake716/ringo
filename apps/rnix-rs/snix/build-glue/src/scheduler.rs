@@ -18,10 +18,15 @@ use nix_compat::{
 };
 use parking_lot::RwLock;
 use snix_build::buildservice::{BuildService, BuildUpdate};
-use snix_castore::{Node, blob_engine::BlobEngine, directoryservice::DirectoryService};
-use snix_store::{
-    nar::NarCalculationService, path_info::PathInfo, pathinfoservice::PathInfoService,
+use snix_castore::{
+    Node, blob_engine::BlobEngine, directoryservice::DirectoryService, import::fs::ingest_path,
 };
+use snix_store::{
+    nar::{DiskExtraHash, NarCalculationService, scan_and_hash_path},
+    path_info::{DiskTransferMode, PathMetadata},
+    pathinfoservice::PathInfoService,
+};
+use snix_store::path_info::PathInfo;
 use tokio::{io::AsyncReadExt, sync::Semaphore};
 use tracing::{Level, Span, debug, instrument, warn};
 use tracing_indicatif::span_ext::IndicatifSpanExt;
@@ -42,9 +47,9 @@ type DynamicFetcher = Fetcher<
     Arc<dyn NarCalculationService>,
 >;
 
-type FetchSingleFlight = SingleFlight<StorePath, Result<PathInfo, Arc<io::Error>>>;
+type FetchSingleFlight = SingleFlight<StorePath, Result<PathMetadata, Arc<io::Error>>>;
 type DerivationSingleFlight =
-    SingleFlight<StorePath, Result<Arc<HashMap<StorePath, PathInfo>>, Arc<io::Error>>>;
+    SingleFlight<StorePath, Result<Arc<HashMap<StorePath, PathMetadata>>, Arc<io::Error>>>;
 
 /// Runtime configuration for [`BuildScheduler`] (binary caches, signature verification, build cores).
 #[derive(Debug, Clone, Default)]
@@ -136,11 +141,29 @@ impl BuildScheduler {
         self.config.read().clone()
     }
 
-    /// Try to substitute a store path (and its transitive closure) from configured binary caches.
-    pub async fn try_substitute_store_path(
+    async fn resolve_metadata_map_to_path_info(
+        &self,
+        map: HashMap<StorePath, PathMetadata>,
+    ) -> io::Result<HashMap<StorePath, PathInfo>> {
+        let mut out = HashMap::with_capacity(map.len());
+        for (sp, _) in map {
+            let pi = self
+                .path_info_service
+                .get(*sp.digest())
+                .await
+                .map_err(io::Error::other)?
+                .ok_or_else(|| io::Error::other(format!("path info missing for '{sp}'")))?;
+            out.insert(sp, pi);
+        }
+        Ok(out)
+    }
+
+    /// Try to substitute a store path (and its transitive closure) from configured binary caches,
+    /// returning lightweight [`PathMetadata`] without ingesting into castore memory.
+    pub async fn try_substitute_store_path_metadata(
         &self,
         store_path: &StorePath,
-    ) -> io::Result<Option<PathInfo>> {
+    ) -> io::Result<Option<PathMetadata>> {
         let cfg = self.config();
         if cfg.substituters.is_empty() {
             return Ok(None);
@@ -148,7 +171,7 @@ impl BuildScheduler {
 
         match self
             .fetcher
-            .fetch_closure_from_substituters(
+            .fetch_closure_from_substituters_metadata(
                 &cfg.substituters,
                 store_path,
                 &cfg.trusted_public_keys,
@@ -156,9 +179,9 @@ impl BuildScheduler {
             )
             .await
         {
-            Ok(pi) => {
+            Ok(meta) => {
                 debug!(%store_path, "substituted store path from binary cache");
-                Ok(Some(pi))
+                Ok(Some(meta))
             }
             Err(e) => {
                 debug!(%store_path, error = %e, "substituter miss");
@@ -167,23 +190,34 @@ impl BuildScheduler {
         }
     }
 
-    /// Realizes a given [StorePath] by substituting, fetching, or building it.
-    ///
-    /// If the path is already present in [PathInfoService], it returns immediately.
-    /// If the path is in KnownPaths, a fetch or build is triggered, by calling realize_{fetch,derivation} respectively.
-    /// If it is unknown to both [PathInfoService] and [KnownPaths], attempts binary cache substitution before returning Ok(None).
+    /// Try to substitute a store path (and its transitive closure) from configured binary caches.
+    pub async fn try_substitute_store_path(
+        &self,
+        store_path: &StorePath,
+    ) -> io::Result<Option<PathInfo>> {
+        let Some(meta) = self.try_substitute_store_path_metadata(store_path).await? else {
+            return Ok(None);
+        };
+        self.path_info_service
+            .get(*meta.store_path.digest())
+            .await
+            .map_err(io::Error::other)
+    }
+
+    /// Realizes a given [StorePath] by substituting, fetching, or building it, returning
+    /// lightweight [`PathMetadata`] without ingesting local store contents into castore memory.
     #[instrument(skip_all, fields(%store_path), ret(level = Level::TRACE), err(level = Level::TRACE))]
-    pub async fn realize_store_path(
+    pub async fn realize_store_path_metadata(
         self: &Arc<Self>,
         store_path: &StorePathRef<'_>,
-    ) -> io::Result<Option<PathInfo>> {
-        if let Some(path_info) = self
+    ) -> io::Result<Option<PathMetadata>> {
+        if let Some(meta) = self
             .path_info_service
-            .get(*store_path.digest())
+            .get_metadata(*store_path.digest())
             .await
             .map_err(io::Error::other)?
         {
-            return Ok(Some(path_info));
+            return Ok(Some(meta));
         }
 
         // We must ensure we drop the borrow before any await points, hence the scope and a tuple.
@@ -203,9 +237,34 @@ impl BuildScheduler {
                 .realize_fetch(store_path.to_owned(), name, fetch)
                 .await
                 .map(Some),
-            (_, Some(drv)) => self.realize_derivation(store_path, drv).await.map(Some),
-            (_, _) => self.try_substitute_store_path(&store_path.to_owned()).await,
+            (_, Some(drv)) => self
+                .realize_derivation_metadata(store_path, drv)
+                .await
+                .map(Some),
+            (_, _) => {
+                self.try_substitute_store_path_metadata(&store_path.to_owned())
+                    .await
+            }
         }
+    }
+
+    /// Realizes a given [StorePath] by substituting, fetching, or building it.
+    ///
+    /// If the path is already present in [PathInfoService], it returns immediately.
+    /// If the path is in KnownPaths, a fetch or build is triggered, by calling realize_{fetch,derivation} respectively.
+    /// If it is unknown to both [PathInfoService] and [KnownPaths], attempts binary cache substitution before returning Ok(None).
+    #[instrument(skip_all, fields(%store_path), ret(level = Level::TRACE), err(level = Level::TRACE))]
+    pub async fn realize_store_path(
+        self: &Arc<Self>,
+        store_path: &StorePathRef<'_>,
+    ) -> io::Result<Option<PathInfo>> {
+        let Some(meta) = self.realize_store_path_metadata(store_path).await? else {
+            return Ok(None);
+        };
+        self.path_info_service
+            .get(*meta.store_path.digest())
+            .await
+            .map_err(io::Error::other)
     }
 
     async fn realize_fetch(
@@ -213,7 +272,7 @@ impl BuildScheduler {
         store_path: StorePath,
         name: StorePathNameBuf,
         fetch: Fetch,
-    ) -> io::Result<PathInfo> {
+    ) -> io::Result<PathMetadata> {
         let this = Arc::clone(self);
         self.in_flight_fetches
             .execute(&store_path.clone(), move || async move {
@@ -232,15 +291,15 @@ impl BuildScheduler {
         store_path: &StorePath,
         name: StorePathNameBuf,
         fetch: Fetch,
-    ) -> io::Result<PathInfo> {
+    ) -> io::Result<PathMetadata> {
         // Check again if the fetch is already present and immediately return if so.
-        if let Some(pi) = self
+        if let Some(meta) = self
             .path_info_service
-            .get(*store_path.digest())
+            .get_metadata(*store_path.digest())
             .await
             .map_err(io::Error::other)?
         {
-            return Ok(pi);
+            return Ok(meta);
         }
 
         let _permit = self
@@ -249,9 +308,9 @@ impl BuildScheduler {
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
 
-        let (sp, path_info) = self
+        let (sp, meta) = self
             .fetcher
-            .ingest_and_persist(&name, fetch)
+            .ingest_and_persist_metadata(&name, fetch)
             .await
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
@@ -261,14 +320,14 @@ impl BuildScheduler {
             "store path returned from fetcher must match store path in known paths"
         );
 
-        Ok(path_info)
+        Ok(meta)
     }
 
-    fn realize_derivation<'a>(
+    fn realize_derivation_metadata<'a>(
         self: &'a Arc<Self>,
         target_store_path: &'a StorePathRef<'_>,
         drv_path: StorePath,
-    ) -> BoxFuture<'a, io::Result<PathInfo>> {
+    ) -> BoxFuture<'a, io::Result<PathMetadata>> {
         async move {
             let outputs_map = self
                 .in_flight_derivations
@@ -291,12 +350,12 @@ impl BuildScheduler {
         .boxed()
     }
 
-    /// Realize all (or selected) outputs of a derivation registered in `known_paths` (or stored as a `.drv` in `path_info_service`).
-    pub async fn realize_derivation_outputs(
+    /// Zero-RAM variant of [`Self::realize_derivation_outputs`] returning [`PathMetadata`].
+    pub async fn realize_derivation_outputs_metadata(
         self: &Arc<Self>,
         drv_path: &StorePath,
         check_mode: bool,
-    ) -> io::Result<HashMap<StorePath, PathInfo>> {
+    ) -> io::Result<HashMap<StorePath, PathMetadata>> {
         if check_mode {
             let (drv, direct_inputs) = self.collect_direct_inputs_any(drv_path).await?;
             return self
@@ -306,13 +365,25 @@ impl BuildScheduler {
         self.execute_derivation(drv_path).await
     }
 
-    /// Execute an [`UnverifiedDerivation`] directly (used by daemon `BuildDerivation` and `nix-store -r`).
-    pub async fn execute_unverified_derivation(
+    /// Realize all (or selected) outputs of a derivation registered in `known_paths` (or stored as a `.drv` in `path_info_service`).
+    pub async fn realize_derivation_outputs(
+        self: &Arc<Self>,
+        drv_path: &StorePath,
+        check_mode: bool,
+    ) -> io::Result<HashMap<StorePath, PathInfo>> {
+        let meta_map = self
+            .realize_derivation_outputs_metadata(drv_path, check_mode)
+            .await?;
+        self.resolve_metadata_map_to_path_info(meta_map).await
+    }
+
+    /// Zero-RAM variant of [`Self::execute_unverified_derivation`] returning [`PathMetadata`].
+    pub async fn execute_unverified_derivation_metadata(
         self: &Arc<Self>,
         drv_path: &StorePath,
         drv: UnverifiedDerivation,
         check_mode: bool,
-    ) -> io::Result<HashMap<StorePath, PathInfo>> {
+    ) -> io::Result<HashMap<StorePath, PathMetadata>> {
         let mut direct_inputs: Vec<StorePath> = drv.input_sources().iter().cloned().collect();
         for (input_drv_path, outs) in drv.input_derivations() {
             let input_drv = self.load_derivation(input_drv_path).await?;
@@ -329,10 +400,35 @@ impl BuildScheduler {
             .await
     }
 
-    /// Load a derivation either from `known_paths` or by reading its ATerm `.drv` file from `path_info_service` + `blob_engine`.
+    /// Execute an [`UnverifiedDerivation`] directly (used by daemon `BuildDerivation` and `nix-store -r`).
+    pub async fn execute_unverified_derivation(
+        self: &Arc<Self>,
+        drv_path: &StorePath,
+        drv: UnverifiedDerivation,
+        check_mode: bool,
+    ) -> io::Result<HashMap<StorePath, PathInfo>> {
+        let meta_map = self
+            .execute_unverified_derivation_metadata(drv_path, drv, check_mode)
+            .await?;
+        self.resolve_metadata_map_to_path_info(meta_map).await
+    }
+
+    /// Load a derivation either from `known_paths`, directly from the local `/nix/store/<drv>` file,
+    /// or by reading its ATerm `.drv` file from `path_info_service` + `blob_engine`.
     pub async fn load_derivation(&self, drv_path: &StorePath) -> io::Result<UnverifiedDerivation> {
         if let Some(drv) = self.known_paths.read().get_drv_by_drvpath(&drv_path.as_ref()) {
             return Ok(drv.as_unverified().clone());
+        }
+        if let Some(store_dir) = self.path_info_service.local_store_dir() {
+            let disk_path = store_dir.join(drv_path.to_string());
+            if let Ok(bytes) = tokio::fs::read(&disk_path).await {
+                return UnverifiedDerivation::from_aterm_bytes(&bytes).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("failed to parse derivation {drv_path}: {e:?}"),
+                    )
+                });
+            }
         }
         let pi = self
             .path_info_service
@@ -387,12 +483,11 @@ impl BuildScheduler {
 
             let mut all_valid = true;
             for out_sp in drv.outputs().store_paths() {
-                if self
+                if !self
                     .path_info_service
-                    .get(*out_sp.digest())
+                    .has(*out_sp.digest())
                     .await
                     .map_err(io::Error::other)?
-                    .is_none()
                 {
                     all_valid = false;
                 }
@@ -467,7 +562,7 @@ impl BuildScheduler {
     async fn execute_derivation(
         self: &Arc<Self>,
         drv_path: &StorePath,
-    ) -> io::Result<HashMap<StorePath, PathInfo>> {
+    ) -> io::Result<HashMap<StorePath, PathMetadata>> {
         let (drv, direct_inputs) = self.collect_direct_inputs_any(drv_path).await?;
         self.execute_unverified_derivation_with_inputs(drv_path, drv, direct_inputs, false)
             .await
@@ -479,17 +574,17 @@ impl BuildScheduler {
         drv: UnverifiedDerivation,
         direct_inputs: Vec<StorePath>,
         check_mode: bool,
-    ) -> io::Result<HashMap<StorePath, PathInfo>> {
-        // Check whether all outputs already exist in PathInfoService
+    ) -> io::Result<HashMap<StorePath, PathMetadata>> {
+        // Check whether all outputs already exist in PathInfoService (metadata only)
         let mut existing_outputs = HashMap::new();
         for output_path in drv.outputs().store_paths() {
-            if let Some(path_info) = self
+            if let Some(meta) = self
                 .path_info_service
-                .get(*output_path.digest())
+                .get_metadata(*output_path.digest())
                 .await
                 .map_err(io::Error::other)?
             {
-                existing_outputs.insert(output_path.clone(), path_info);
+                existing_outputs.insert(output_path.clone(), meta);
             }
         }
 
@@ -517,8 +612,8 @@ impl BuildScheduler {
                 if substituted.contains_key(output_path) {
                     continue;
                 }
-                if let Some(pi) = self.try_substitute_store_path(output_path).await? {
-                    substituted.insert(output_path.clone(), pi);
+                if let Some(meta) = self.try_substitute_store_path_metadata(output_path).await? {
+                    substituted.insert(output_path.clone(), meta);
                 } else {
                     all_subbed = false;
                     break;
@@ -548,8 +643,8 @@ impl BuildScheduler {
 
         let mut inputs_stream = stream::iter(direct_inputs.iter().cloned())
             .map(|sp| async move {
-                let pi = Box::pin(self.realize_store_path(&sp.as_ref())).await?;
-                pi.ok_or_else(|| {
+                let meta = Box::pin(self.realize_store_path_metadata(&sp.as_ref())).await?;
+                meta.ok_or_else(|| {
                     io::Error::other(format!(
                         "failed to realize direct input {sp} for {drv_path}"
                     ))
@@ -561,7 +656,7 @@ impl BuildScheduler {
             res?;
         }
 
-        let resolved_inputs = self.collect_input_closure(&direct_inputs).await?;
+        let resolved_inputs = self.collect_input_closure_metadata(&direct_inputs).await?;
 
         // Dispatch native Nix builtin builders (`builtin:fetchurl`, `builtin:unpack-channel`, `builtin:buildenv`)
         if let Some(builtin_outputs) = maybe_execute_builtin_builder(
@@ -591,8 +686,32 @@ impl BuildScheduler {
             .map(|(n, p)| (n.clone(), p.clone()))
             .collect();
 
-        let (build_request, drv_opts) =
-            builder::derivation_into_build_request_with_opts(drv, &resolved_inputs, &builder_cfg)?;
+        let use_local_inputs = self.build_service.local_store_dir().is_some()
+            && self.path_info_service.local_store_dir().is_some();
+        let input_nodes: Option<BTreeMap<StorePath, Node>> = if use_local_inputs {
+            None
+        } else {
+            let mut nodes = BTreeMap::new();
+            for sp in resolved_inputs.keys() {
+                let pi = self
+                    .path_info_service
+                    .get(*sp.digest())
+                    .await
+                    .map_err(io::Error::other)?
+                    .ok_or_else(|| {
+                        io::Error::other(format!("path info missing in store for input {sp}"))
+                    })?;
+                nodes.insert(sp.clone(), pi.node);
+            }
+            Some(nodes)
+        };
+
+        let (build_request, drv_opts) = builder::derivation_into_build_request_from_metadata(
+            drv,
+            &resolved_inputs,
+            input_nodes.as_ref(),
+            &builder_cfg,
+        )?;
 
         // Assemble a list of all outputs, as well as a mapping table from output path to
         // possible reference paths.
@@ -609,6 +728,11 @@ impl BuildScheduler {
                 )
                 .expect("Snix bug: cannot parse output as StorePath")
             })
+            .collect();
+        let output_needles: Vec<Vec<String>> = build_request
+            .outputs
+            .iter()
+            .map(|o| o.refscan_needles.clone())
             .collect();
         let refs_per_path: BTreeMap<&StorePath, Vec<&StorePath>> = output_paths
             .iter()
@@ -628,15 +752,32 @@ impl BuildScheduler {
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
 
+        enum OutputPayload {
+            Castore(Node),
+            LocalDisk {
+                host_path: std::path::PathBuf,
+                extra_hash: Option<NixHash>,
+                _sandbox_guard: Arc<dyn std::any::Any + Send + Sync>,
+            },
+        }
+
         // Create a build, await its completion and return a list of output data.
         struct ProducedOutput {
             output_name: OutputName,
             output_path: StorePath,
-            node: Node,
+            payload: OutputPayload,
             references: Vec<StorePath>,
             nar_size: u64,
             nar_sha256: [u8; 32],
         }
+
+        let extra_hash_req = match &fod_expected {
+            Some(exp) => match exp.mode {
+                OutputHashMode::Flat => DiskExtraHash::Flat(exp.hash.algo()),
+                OutputHashMode::Recursive => DiskExtraHash::Recursive(exp.hash.algo()),
+            },
+            None => DiskExtraHash::None,
+        };
 
         let mut produced_outputs: Vec<ProducedOutput> = Vec::with_capacity(output_paths.len());
         let mut build_updates = self.build_service.do_build(build_request);
@@ -688,10 +829,61 @@ impl BuildScheduler {
                     produced_outputs.push(ProducedOutput {
                         output_name,
                         output_path: output_path.clone(),
-                        node,
+                        payload: OutputPayload::Castore(node),
                         references,
                         nar_size,
                         nar_sha256,
+                    });
+                }
+                BuildUpdate::ProducedLocalOutput {
+                    host_path,
+                    idx,
+                    _sandbox_guard,
+                } => {
+                    let i = usize::try_from(idx)
+                        .map_err(|_| io::Error::other("invalid idx"))?;
+                    let output_path = output_paths
+                        .get(i)
+                        .ok_or_else(|| std::io::Error::other("invalid idx"))?;
+                    let output_name = output_entries
+                        .get(i)
+                        .map(|(n, _)| n.clone())
+                        .unwrap_or_else(OutputName::out);
+
+                    if produced_outputs
+                        .iter()
+                        .any(|e| e.output_path == *output_path)
+                    {
+                        return Err(io::Error::other("received output multiple times"));
+                    }
+
+                    let needles = output_needles.get(i).cloned().unwrap_or_default();
+                    let scan =
+                        scan_and_hash_path(host_path.clone(), needles, extra_hash_req).await?;
+
+                    let mut references = Vec::with_capacity(scan.refscan_needles.len());
+                    for needle_idx in scan.refscan_needles {
+                        let ref_sp = *refs_per_path
+                            .get(output_path)
+                            .ok_or(std::io::Error::other("invalid output"))?
+                            .get(needle_idx as usize)
+                            .ok_or(std::io::Error::other("invalid needle_idx"))?;
+                        references.push(ref_sp.to_owned());
+                    }
+                    references.sort();
+                    references.dedup();
+
+                    produced_outputs.push(ProducedOutput {
+                        output_name,
+                        output_path: output_path.clone(),
+                        payload: OutputPayload::LocalDisk {
+                            host_path,
+                            extra_hash: scan.extra_hash,
+                            _sandbox_guard,
+                        },
+                        references,
+                        nar_size: scan.nar_size,
+                        nar_sha256: scan.nar_sha256,
                     });
                 }
                 BuildUpdate::ProducedStdout(stdout) | BuildUpdate::ProducedStderr(stdout) => {
@@ -716,8 +908,27 @@ impl BuildScheduler {
         // 1. Fixed-Output Derivation (FOD) hash verification (flat file vs recursive NAR)
         if let Some(expected) = &fod_expected {
             let out = &produced_outputs[0];
-            self.verify_fod_output(drv_path, expected, &out.node, out.nar_sha256)
-                .await?;
+            match &out.payload {
+                OutputPayload::Castore(node) => {
+                    self.verify_fod_output(drv_path, expected, node, out.nar_sha256)
+                        .await?;
+                }
+                OutputPayload::LocalDisk { extra_hash, .. } => {
+                    let actual_hash = extra_hash.as_ref().ok_or_else(|| {
+                        io::Error::other("missing computed FOD hash for local output")
+                    })?;
+                    if actual_hash != &expected.hash {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "hash mismatch in fixed-output derivation '{drv_path}':\n  specified: {}\n        got: {}",
+                                expected.hash.to_sri_string(),
+                                actual_hash.to_sri_string(),
+                            ),
+                        ));
+                    }
+                }
+            }
             // FODs may not reference other store paths (only self-reference allowed in Nix).
             if let Some(bad_ref) = out.references.iter().find(|r| *r != &out.output_path) {
                 return Err(io::Error::new(
@@ -799,16 +1010,15 @@ impl BuildScheduler {
         for idx in ordered_indices {
             let ProducedOutput {
                 output_path,
-                node,
+                payload,
                 references,
                 nar_size,
                 nar_sha256,
                 ..
             } = slots[idx].take().expect("valid topo index");
 
-            let path_info = PathInfo {
+            let meta = PathMetadata {
                 store_path: output_path.clone(),
-                node,
                 references,
                 nar_size,
                 nar_sha256,
@@ -817,12 +1027,65 @@ impl BuildScheduler {
                 ca: ca.clone(),
             };
 
-            self.path_info_service
-                .put(path_info.clone())
-                .await
-                .map_err(io::Error::other)?;
-
-            outputs_map.insert(output_path, path_info);
+            match payload {
+                OutputPayload::LocalDisk {
+                    host_path,
+                    _sandbox_guard,
+                    ..
+                } => {
+                    if let Some(registered) = self
+                        .path_info_service
+                        .put_from_disk(meta.clone(), host_path.clone(), DiskTransferMode::Move)
+                        .await
+                        .map_err(io::Error::other)?
+                    {
+                        outputs_map.insert(output_path, registered);
+                    } else {
+                        let node = ingest_path::<_, _, _, &[u8]>(
+                            &self.blob_engine,
+                            &self.directory_service,
+                            &host_path,
+                            None,
+                        )
+                        .await
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                        let path_info = snix_store::path_info::PathInfo {
+                            store_path: meta.store_path,
+                            node,
+                            references: meta.references,
+                            nar_size: meta.nar_size,
+                            nar_sha256: meta.nar_sha256,
+                            signatures: meta.signatures,
+                            deriver: meta.deriver,
+                            ca: meta.ca,
+                        };
+                        let pi = self
+                            .path_info_service
+                            .put(path_info)
+                            .await
+                            .map_err(io::Error::other)?;
+                        outputs_map.insert(output_path, pi.into_metadata());
+                    }
+                }
+                OutputPayload::Castore(node) => {
+                    let path_info = snix_store::path_info::PathInfo {
+                        store_path: meta.store_path,
+                        node,
+                        references: meta.references,
+                        nar_size: meta.nar_size,
+                        nar_sha256: meta.nar_sha256,
+                        signatures: meta.signatures,
+                        deriver: meta.deriver,
+                        ca: meta.ca,
+                    };
+                    let pi = self
+                        .path_info_service
+                        .put(path_info)
+                        .await
+                        .map_err(io::Error::other)?;
+                    outputs_map.insert(output_path, pi.into_metadata());
+                }
+            }
         }
 
         Ok(outputs_map)
@@ -912,8 +1175,46 @@ impl BuildScheduler {
         Ok(())
     }
 
+    /// Get a transitive input closure using lightweight [`PathMetadata`] (no `ingest_path`).
+    pub async fn collect_input_closure_metadata(
+        &self,
+        direct_inputs: &[StorePath],
+    ) -> io::Result<BTreeMap<StorePath, PathMetadata>> {
+        let mut resolved_inputs = BTreeMap::new();
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+
+        for sp in direct_inputs.iter().cloned() {
+            if visited.insert(sp.clone()) {
+                queue.push_back(sp);
+            }
+        }
+
+        while let Some(sp) = queue.pop_front() {
+            let meta = self
+                .path_info_service
+                .get_metadata(*sp.digest())
+                .await
+                .map_err(io::Error::other)?
+                .ok_or_else(|| {
+                    io::Error::other(format!("path info missing in store for input {sp}"))
+                })?;
+
+            for reference in &meta.references {
+                if visited.insert(reference.clone()) {
+                    queue.push_back(reference.clone());
+                }
+            }
+
+            resolved_inputs.insert(meta.store_path.clone(), meta);
+        }
+
+        Ok(resolved_inputs)
+    }
+
     /// Get a transitive input closure for a derivation.
     /// It's used for input propagation into the build and refscanning of store path digests (nixbase32-encoded).
+    #[cfg(test)]
     async fn collect_input_closure(
         &self,
         direct_inputs: &[StorePath],
@@ -977,7 +1278,7 @@ fn validate_output_check(
     check: &builder::opts::OutputCheck,
     name_to_sp: &BTreeMap<&str, &StorePath>,
     sibling_meta: &BTreeMap<&StorePath, (u64, &[StorePath])>,
-    resolved_inputs: &BTreeMap<StorePath, PathInfo>,
+    resolved_inputs: &BTreeMap<StorePath, PathMetadata>,
 ) -> io::Result<()> {
     if let Some(max_size) = check.max_size
         && nar_size > max_size
@@ -1528,5 +1829,96 @@ mod tests {
         assert!(closure.contains_key(&path_a));
         assert!(closure.contains_key(&path_b));
         assert!(closure.contains_key(&path_c));
+    }
+
+    #[tokio::test]
+    async fn query_missing_for_derivations_uses_has_and_direct_drv_without_get() {
+        use nix_compat::derivation::DerivationBuilder;
+        use nix_compat::store_path::StorePathName;
+        use snix_store::pathinfoservice::MockPathInfoService;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store_dir = tmp.path().join("nix/store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+
+        let make_drv = |name: &str| {
+            let mut kp = KnownPaths::default();
+            let mut b = DerivationBuilder::default();
+            b.command = ":".into();
+            b.system = "x86_64-linux".into();
+            b.environment.insert("name".into(), name.into());
+            b.environment.insert("builder".into(), ":".into());
+            b.environment.insert("system".into(), "x86_64-linux".into());
+            kp.add_derivation(StorePathName::from_str(name).unwrap(), b)
+                .unwrap()
+                .clone()
+        };
+
+        let present_drv = make_drv("present-pkg");
+        let missing_drv = make_drv("missing-pkg");
+
+        // Write `.drv` ATerm directly to store_dir without populating `known_paths`.
+        std::fs::write(
+            store_dir.join(present_drv.drv_path().to_string()),
+            present_drv.as_unverified().to_aterm_bytes(),
+        )
+        .unwrap();
+        std::fs::write(
+            store_dir.join(missing_drv.drv_path().to_string()),
+            missing_drv.as_unverified().to_aterm_bytes(),
+        )
+        .unwrap();
+
+        let present_out_digest = *present_drv
+            .outputs()
+            .get(&OutputName::out())
+            .unwrap()
+            .digest();
+        let missing_out_digest = *missing_drv
+            .outputs()
+            .get(&OutputName::out())
+            .unwrap()
+            .digest();
+
+        let mut mock_pi = MockPathInfoService::new();
+        // Calling `get()` anywhere during `query_missing_for_derivations` must fail the test.
+        mock_pi.expect_get().times(0);
+        let dir_clone = store_dir.clone();
+        mock_pi
+            .expect_local_store_dir()
+            .returning(move || Some(dir_clone.clone()));
+        mock_pi
+            .expect_has()
+            .withf(move |d| *d == present_out_digest || *d == missing_out_digest)
+            .returning(move |d| Ok(d == present_out_digest));
+
+        let blob_engine = snix_castore::utils::gen_test_blob_engine();
+        let directory_service = Arc::new(snix_castore::utils::gen_test_directory_service());
+        let nar_calculation_service: Arc<dyn NarCalculationService> = Arc::new(
+            snix_store::nar::Renderer::new(blob_engine.clone(), directory_service.clone()),
+        );
+        let scheduler = BuildScheduler::new(
+            blob_engine,
+            directory_service,
+            Arc::new(mock_pi) as Arc<dyn PathInfoService>,
+            nar_calculation_service,
+            Arc::new(MockBuildService::new()),
+            vec![],
+            2,
+            2,
+        );
+
+        let summary = scheduler
+            .query_missing_for_derivations(&[
+                present_drv.drv_path().to_owned(),
+                missing_drv.drv_path().to_owned(),
+            ])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            summary.will_build,
+            vec![missing_drv.drv_path().to_owned()]
+        );
     }
 }

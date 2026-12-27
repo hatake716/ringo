@@ -131,7 +131,7 @@ pub(crate) mod fetcher_builtins {
                         state
                             .scheduler
                             .fetcher
-                            .ingest_and_persist(&name, fetch)
+                            .ingest_and_persist_metadata(&name, fetch)
                             .await
                     })
                     .map_err(|e| ErrorKind::SnixError(Arc::from(e)))?;
@@ -441,7 +441,7 @@ pub(crate) mod fetcher_builtins {
 
         let info = state
             .tokio_handle
-            .block_on(state.scheduler.fetcher.fetch_closure(&from_store, &root_path))
+            .block_on(state.scheduler.fetcher.fetch_closure_metadata(&from_store, &root_path))
             .map_err(|e| ErrorKind::SnixError(Arc::from(e)))?;
 
         let out = info.store_path.to_absolute_path();

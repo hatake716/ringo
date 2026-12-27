@@ -1,6 +1,9 @@
 use std::{
     ffi::OsString,
     fs,
+    io::Write,
+    os::fd::AsRawFd,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -169,16 +172,43 @@ impl Bwrap {
             }
         }
 
-        self.args.extend(self.command);
+        // Pass all bwrap options via `--args <fd>` (NUL-separated) to prevent `E2BIG` on large closures.
+        let args_file_path = self.host_workdir.join("bwrap.args");
+        {
+            let mut f = fs::File::create(&args_file_path)?;
+            for arg in &self.args {
+                f.write_all(arg.as_bytes())?;
+                f.write_all(b"\0")?;
+            }
+            f.flush()?;
+        }
+        let args_file = fs::File::open(&args_file_path)?;
+        let raw_fd = args_file.as_raw_fd();
 
-        let child = Command::new("bwrap")
-            .args(self.args)
+        let mut cmd = Command::new("bwrap");
+        cmd.arg("--args")
+            .arg(raw_fd.to_string())
+            .arg("--")
+            .args(&self.command)
             // Make sure we've closed stdin otherwise builds can hang forever blocked on std io.
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        unsafe {
+            cmd.pre_exec(move || {
+                let flags = libc::fcntl(raw_fd, libc::F_GETFD);
+                if flags < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::fcntl(raw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn()?;
+        drop(args_file);
 
         let stream = stream_process(child, guard)?;
 
@@ -211,13 +241,25 @@ impl Bwrap {
         let inputs_dir = spec.inputs_provider().inputs_dir().to_path_buf();
         let mut overlap_inputs_dir = None;
         let has_overlap = spec.scratches().into_iter().any(|s| s == &inputs_dir);
+        let has_readonly_inputs = spec
+            .additional_mounts()
+            .into_iter()
+            .any(|m| matches!(m, Mount::ReadOnlyInput { .. }));
 
         if !has_overlap && !inputs_dir.as_os_str().is_empty() {
-            args.extend([
-                "--ro-bind".into(),
-                Path::new("/").join(&host_inputs_dir).into(),
-                Path::new("/").join(&inputs_dir).into(),
-            ]);
+            if has_readonly_inputs {
+                args.extend([
+                    "--dir".into(),
+                    Path::new("/").join(&inputs_dir).into(),
+                ]);
+                overlap_inputs_dir = Some(inputs_dir.clone());
+            } else {
+                args.extend([
+                    "--ro-bind".into(),
+                    Path::new("/").join(&host_inputs_dir).into(),
+                    Path::new("/").join(&inputs_dir).into(),
+                ]);
+            }
         }
 
         for scratch in spec.scratches() {
@@ -335,6 +377,28 @@ impl Bwrap {
                         )));
                     }
                     args.extend(["--dev-bind".into(), path.into(), path.into()]);
+                }
+                Mount::ReadOnlyInput {
+                    host_src,
+                    guest_dest,
+                } => {
+                    if let Ok(meta) = fs::symlink_metadata(host_src)
+                        && meta.file_type().is_symlink()
+                    {
+                        if let Ok(target) = fs::read_link(host_src) {
+                            args.extend([
+                                "--symlink".into(),
+                                target.into_os_string(),
+                                guest_dest.clone().into_os_string(),
+                            ]);
+                        }
+                    } else {
+                        args.extend([
+                            "--ro-bind".into(),
+                            host_src.clone().into_os_string(),
+                            guest_dest.clone().into_os_string(),
+                        ]);
+                    }
                 }
             }
         }

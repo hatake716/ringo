@@ -29,6 +29,10 @@ use url::Url;
 
 use crate::daemon_client::{DaemonClient, DaemonPathInfoService};
 
+unsafe extern "C" {
+    fn mi_collect(force: bool);
+}
+
 /// Common CLI evaluation / store options shared across classic and modern Nix commands.
 #[derive(Clone, Debug, Default)]
 pub struct CommonOpts {
@@ -226,6 +230,7 @@ impl RnixRuntime {
                     mount_kvm: false,
                     local_store_dir: Some(config.store_dir.clone()),
                     keep_failed: config.keep_failed,
+                    direct_local_outputs: !use_daemon,
                 },
             )
             .await?;
@@ -351,45 +356,52 @@ impl RnixRuntime {
         Ok(res)
     }
 
+    /// Release cached evaluation derivations and ask mimalloc to return unused heap pages.
+    pub fn release_eval_memory(&self) {
+        self.store_io.scheduler.known_paths.write().clear_derivations();
+        // Safety: mimalloc is linked as the global allocator in `main.rs`.
+        unsafe { mi_collect(true); }
+    }
+
     /// Persist every known derivation in `store_io.scheduler.known_paths` into `LocalNixStore`
     /// in dependency order so `.drv` files exist on disk and in `db.sqlite`.
     pub fn persist_known_derivations(&self) -> io::Result<()> {
-        let drvs: Vec<(StorePath, nix_compat::derivation::Derivation)> = {
+        let ordered: Vec<StorePath> = {
             let kp = self.store_io.scheduler.known_paths.read();
-            kp.get_derivations()
-                .map(|(sp, drv)| (sp.to_owned(), drv.clone()))
-                .collect()
-        };
-        if drvs.is_empty() {
-            return Ok(());
-        }
-
-        // Order derivations so referenced input derivations are registered before dependents
-        let drv_map: BTreeMap<StorePath, nix_compat::derivation::Derivation> =
-            drvs.into_iter().collect();
-        let mut visited = BTreeSet::new();
-        let mut ordered = Vec::with_capacity(drv_map.len());
-        fn visit(
-            sp: &StorePath,
-            map: &BTreeMap<StorePath, nix_compat::derivation::Derivation>,
-            visited: &mut BTreeSet<StorePath>,
-            ordered: &mut Vec<StorePath>,
-        ) {
-            if !visited.insert(sp.clone()) {
-                return;
+            let all_drvs: Vec<StorePath> = kp
+                .get_derivations()
+                .map(|(sp, _)| sp.to_owned())
+                .collect();
+            if all_drvs.is_empty() {
+                return Ok(());
             }
-            if let Some(drv) = map.get(sp) {
-                for dep in drv.input_derivations().keys() {
-                    if map.contains_key(dep) {
-                        visit(dep, map, visited, ordered);
-                    }
+            let drv_set: BTreeSet<StorePath> = all_drvs.iter().cloned().collect();
+            let mut visited = BTreeSet::new();
+            let mut ordered = Vec::with_capacity(all_drvs.len());
+            fn visit(
+                sp: &StorePath,
+                kp: &snix_build_glue::known_paths::KnownPaths,
+                drv_set: &BTreeSet<StorePath>,
+                visited: &mut BTreeSet<StorePath>,
+                ordered: &mut Vec<StorePath>,
+            ) {
+                if !visited.insert(sp.clone()) {
+                    return;
                 }
-                ordered.push(sp.clone());
+                if let Some(drv) = kp.get_drv_by_drvpath(&sp.as_ref()) {
+                    for dep in drv.input_derivations().keys() {
+                        if drv_set.contains(dep) {
+                            visit(dep, kp, drv_set, visited, ordered);
+                        }
+                    }
+                    ordered.push(sp.clone());
+                }
             }
-        }
-        for sp in drv_map.keys() {
-            visit(sp, &drv_map, &mut visited, &mut ordered);
-        }
+            for sp in &all_drvs {
+                visit(sp, &kp, &drv_set, &mut visited, &mut ordered);
+            }
+            ordered
+        };
 
         self.tokio_rt.block_on(async {
             let mut daemon_valid = BTreeSet::new();
@@ -406,30 +418,46 @@ impl RnixRuntime {
                     if daemon_valid.contains(&sp) {
                         continue;
                     }
-                    let drv = &drv_map[&sp];
-                    let aterm = drv.as_unverified().to_aterm_bytes();
-                    let mut refs: Vec<StorePath> = drv.input_sources().iter().cloned().collect();
-                    refs.extend(drv.input_derivations().keys().cloned());
-                    refs.sort();
-                    refs.dedup();
-                    let name: &str = sp.name().as_ref();
-                    daemon.add_text_to_store(name, &aterm, &refs).await?;
+                    let encoded = {
+                        let kp = self.store_io.scheduler.known_paths.read();
+                        kp.get_drv_by_drvpath(&sp.as_ref()).map(|drv| {
+                            let aterm = drv.as_unverified().to_aterm_bytes();
+                            let mut refs: Vec<StorePath> =
+                                drv.input_sources().iter().cloned().collect();
+                            refs.extend(drv.input_derivations().keys().cloned());
+                            refs.sort();
+                            refs.dedup();
+                            (aterm, refs)
+                        })
+                    };
+                    if let Some((aterm, refs)) = encoded {
+                        let name: &str = sp.name().as_ref();
+                        daemon.add_text_to_store(name, &aterm, &refs).await?;
+                    }
                 } else {
                     if self.local_store.has(*sp.digest()).await.unwrap_or(false) {
                         continue;
                     }
-                    let drv = &drv_map[&sp];
-                    let aterm = drv.as_unverified().to_aterm_bytes();
-                    let mut refs: Vec<StorePath> = drv.input_sources().iter().cloned().collect();
-                    refs.extend(drv.input_derivations().keys().cloned());
-                    let outs: BTreeMap<String, StorePath> = drv
-                        .outputs()
-                        .iter()
-                        .map(|(n, p)| (n.as_str().to_string(), p.clone()))
-                        .collect();
-                    self.local_store
-                        .write_derivation(&sp, &aterm, refs, &outs)
-                        .await?;
+                    let encoded = {
+                        let kp = self.store_io.scheduler.known_paths.read();
+                        kp.get_drv_by_drvpath(&sp.as_ref()).map(|drv| {
+                            let aterm = drv.as_unverified().to_aterm_bytes();
+                            let mut refs: Vec<StorePath> =
+                                drv.input_sources().iter().cloned().collect();
+                            refs.extend(drv.input_derivations().keys().cloned());
+                            let outs: BTreeMap<String, StorePath> = drv
+                                .outputs()
+                                .iter()
+                                .map(|(n, p)| (n.as_str().to_string(), p.clone()))
+                                .collect();
+                            (aterm, refs, outs)
+                        })
+                    };
+                    if let Some((aterm, refs, outs)) = encoded {
+                        self.local_store
+                            .write_derivation(&sp, &aterm, refs, &outs)
+                            .await?;
+                    }
                 }
             }
             Ok::<_, io::Error>(())
@@ -443,6 +471,7 @@ impl RnixRuntime {
         requested_outputs: Option<&[OutputName]>,
         check_mode: bool,
     ) -> io::Result<Vec<(OutputName, StorePath)>> {
+        let local_store_exists = self.local_store.store_dir().exists();
         if let Some(ref daemon) = self.daemon_client {
             return self.tokio_rt.block_on(async {
                 let out_spec = match requested_outputs {
@@ -496,6 +525,35 @@ impl RnixRuntime {
                         }
                     }
                 }
+                if result.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("derivation '{drv_path}' produced no outputs"),
+                    ));
+                }
+                for (_, sp) in &result {
+                    if !daemon.is_valid_path(sp).await? {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!(
+                                "realized output '{}' is not valid in nix-daemon",
+                                sp.to_absolute_path()
+                            ),
+                        ));
+                    }
+                    if local_store_exists
+                        && self.local_store.real_path(sp).symlink_metadata().is_err()
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!(
+                                "realized output '{}' is missing on disk at '{}'",
+                                sp.to_absolute_path(),
+                                self.local_store.real_path(sp).display()
+                            ),
+                        ));
+                    }
+                }
                 Ok(result)
             });
         }
@@ -505,7 +563,7 @@ impl RnixRuntime {
             let _built = self
                 .store_io
                 .scheduler
-                .realize_derivation_outputs(drv_path, check_mode)
+                .realize_derivation_outputs_metadata(drv_path, check_mode)
                 .await?;
             let mut result = Vec::new();
             match requested_outputs {
@@ -526,6 +584,26 @@ impl RnixRuntime {
                     }
                 }
             }
+            if result.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("derivation '{drv_path}' produced no outputs"),
+                ));
+            }
+            if local_store_exists {
+                for (_, sp) in &result {
+                    if self.local_store.real_path(sp).symlink_metadata().is_err() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!(
+                                "realized output '{}' is missing on disk at '{}'",
+                                sp.to_absolute_path(),
+                                self.local_store.real_path(sp).display()
+                            ),
+                        ));
+                    }
+                }
+            }
             Ok(result)
         })
     }
@@ -535,10 +613,12 @@ impl RnixRuntime {
         if let Some(ref daemon) = self.daemon_client {
             return self.tokio_rt.block_on(daemon.ensure_path(store_path));
         }
-        let got = self
-            .tokio_rt
-            .block_on(self.store_io.scheduler.realize_store_path(&store_path.as_ref()))?;
-        if got.is_none() && !self.local_store.real_path(store_path).exists() {
+        let got = self.tokio_rt.block_on(
+            self.store_io
+                .scheduler
+                .realize_store_path_metadata(&store_path.as_ref()),
+        )?;
+        if got.is_none() && self.local_store.real_path(store_path).symlink_metadata().is_err() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("path '{}' is not valid and cannot be substituted", store_path.to_absolute_path()),

@@ -6,7 +6,7 @@ use snix_castore::composition::{CompositionContext, InstanceName, ServiceBuilder
 use tonic::async_trait;
 use tracing::{debug, instrument, warn};
 
-use crate::pathinfoservice::{self, PathInfo, PathInfoService};
+use crate::pathinfoservice::{self, PathInfo, PathInfoService, PathMetadata};
 
 /// Asks near first, if not found, asks far.
 /// If found in there, returns it, and *inserts* it into
@@ -57,6 +57,17 @@ where
                 }
             }
         }
+    }
+
+    #[instrument(level = "trace", skip_all, err, fields(path_info.digest = nixbase32::encode(&digest), instance_name = %self.instance_name))]
+    async fn get_metadata(
+        &self,
+        digest: [u8; 20],
+    ) -> Result<Option<PathMetadata>, pathinfoservice::Error> {
+        if let Some(meta) = self.near.get_metadata(digest).await.map_err(Error::NearGet)? {
+            return Ok(Some(meta));
+        }
+        Ok(self.far.get_metadata(digest).await.map_err(Error::FarGet)?)
     }
 
     #[instrument(level = "trace", skip_all, err, fields(path_info.digest = nixbase32::encode(&digest), instance_name = %self.instance_name))]

@@ -6,7 +6,11 @@ use tokio::process::Command;
 use nix_compat::nixhash::{CAHash, CAHashMode, NixHash};
 use nix_compat::store_path::{StorePath, StorePathName, build_ca_path};
 use snix_castore::{Node, blob_engine::BlobEngine, directoryservice::DirectoryService};
-use snix_store::{nar::NarCalculationService, path_info::PathInfo, pathinfoservice::PathInfoService};
+use snix_store::{
+    nar::{DiskExtraHash, NarCalculationService, scan_and_hash_path},
+    path_info::{DiskTransferMode, PathInfo, PathMetadata},
+    pathinfoservice::PathInfoService,
+};
 use url::Url;
 
 use super::FetcherError;
@@ -28,7 +32,7 @@ pub struct GitFetchArgs {
 #[derive(Clone, Debug)]
 pub struct GitFetchResult {
     pub store_path: StorePath,
-    pub path_info: PathInfo,
+    pub path_info: PathMetadata,
     pub rev: String,
     pub short_rev: String,
     pub rev_count: i64,
@@ -112,18 +116,10 @@ fn strip_git_dirs(root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Export a clean directory from a git checkout and compute its Nix metadata.
-pub(crate) async fn fetch_git_node<BE, DS, NS>(
-    blob_engine: BE,
-    directory_service: DS,
-    nar_calculation_service: &NS,
+/// Export a clean directory from a git checkout into a temporary staging directory.
+async fn prepare_git_checkout(
     args: &GitFetchArgs,
-) -> Result<(Node, CAHash, u64, GitMetaOnly), FetcherError>
-where
-    BE: BlobEngine + Clone + 'static,
-    DS: DirectoryService + Clone,
-    NS: NarCalculationService,
-{
+) -> Result<(tempfile::TempDir, PathBuf, GitCheckoutMeta), FetcherError> {
     let tmp = tempfile::tempdir().map_err(FetcherError::Io)?;
     let export_dir = tmp.path().join("export");
     std::fs::create_dir_all(&export_dir).map_err(FetcherError::Io)?;
@@ -298,6 +294,42 @@ where
         checkout_dir
     };
 
+    let meta = GitCheckoutMeta {
+        rev,
+        short_rev,
+        rev_count,
+        last_modified,
+        last_modified_date: format_nix_timestamp(last_modified),
+        submodules: args.submodules,
+        dirty,
+    };
+    Ok((tmp, ingest_target, meta))
+}
+
+struct GitCheckoutMeta {
+    rev: String,
+    short_rev: String,
+    rev_count: i64,
+    last_modified: i64,
+    last_modified_date: String,
+    submodules: bool,
+    dirty: bool,
+}
+
+/// Export a clean directory from a git checkout and compute its Nix metadata (castore path).
+pub(crate) async fn fetch_git_node<BE, DS, NS>(
+    blob_engine: BE,
+    directory_service: DS,
+    nar_calculation_service: &NS,
+    args: &GitFetchArgs,
+) -> Result<(Node, CAHash, u64, GitMetaOnly), FetcherError>
+where
+    BE: BlobEngine + Clone + 'static,
+    DS: DirectoryService + Clone,
+    NS: NarCalculationService,
+{
+    let (_tmp, ingest_target, checkout_meta) = prepare_git_checkout(args).await?;
+
     let node = snix_castore::import::fs::ingest_path::<_, _, _, &[u8]>(
         blob_engine,
         directory_service,
@@ -325,13 +357,13 @@ where
     }
 
     let meta = GitMetaOnly {
-        rev,
-        short_rev,
-        rev_count,
-        last_modified,
-        last_modified_date: format_nix_timestamp(last_modified),
-        submodules: args.submodules,
-        dirty,
+        rev: checkout_meta.rev,
+        short_rev: checkout_meta.short_rev,
+        rev_count: checkout_meta.rev_count,
+        last_modified: checkout_meta.last_modified,
+        last_modified_date: checkout_meta.last_modified_date,
+        submodules: checkout_meta.submodules,
+        dirty: checkout_meta.dirty,
         nar_sha256: actual_nar_sha256,
     };
 
@@ -369,6 +401,117 @@ where
     PS: PathInfoService,
     NS: NarCalculationService,
 {
+    if path_info_service.local_store_dir().is_some() {
+        let (_tmp, ingest_target, checkout_meta) = prepare_git_checkout(args).await?;
+        let scan = scan_and_hash_path(ingest_target.clone(), vec![], DiskExtraHash::None)
+            .await
+            .map_err(FetcherError::Io)?;
+
+        if let Some(exp_nar_sha256) = args.exp_nar_sha256
+            && exp_nar_sha256 != scan.nar_sha256
+        {
+            let fallback_url =
+                Url::parse(&args.url).unwrap_or_else(|_| Url::parse("file:///git").unwrap());
+            return Err(FetcherError::hash_mismatch(
+                fallback_url,
+                NixHash::Sha256(exp_nar_sha256),
+                NixHash::Sha256(scan.nar_sha256),
+            ));
+        }
+
+        let ca_hash = CAHash::Nar(NixHash::Sha256(scan.nar_sha256));
+        let store_path = build_ca_path(
+            name,
+            true,
+            &ca_hash.hash(),
+            [],
+            false,
+        )
+        .to_owned();
+
+        let path_meta = PathMetadata {
+            store_path: store_path.clone(),
+            references: vec![],
+            nar_size: scan.nar_size,
+            nar_sha256: scan.nar_sha256,
+            signatures: vec![],
+            deriver: None,
+            ca: Some(ca_hash.clone()),
+        };
+
+        if path_info_service
+            .has(*store_path.digest())
+            .await
+            .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
+        {
+            return Ok(GitFetchResult {
+                store_path,
+                path_info: path_meta,
+                rev: checkout_meta.rev,
+                short_rev: checkout_meta.short_rev,
+                rev_count: checkout_meta.rev_count,
+                last_modified: checkout_meta.last_modified,
+                last_modified_date: checkout_meta.last_modified_date,
+                submodules: checkout_meta.submodules,
+                dirty: checkout_meta.dirty,
+            });
+        }
+
+        if let Some(registered) = path_info_service
+            .put_from_disk(path_meta.clone(), ingest_target.clone(), DiskTransferMode::Move)
+            .await
+            .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
+        {
+            return Ok(GitFetchResult {
+                store_path,
+                path_info: registered,
+                rev: checkout_meta.rev,
+                short_rev: checkout_meta.short_rev,
+                rev_count: checkout_meta.rev_count,
+                last_modified: checkout_meta.last_modified,
+                last_modified_date: checkout_meta.last_modified_date,
+                submodules: checkout_meta.submodules,
+                dirty: checkout_meta.dirty,
+            });
+        }
+
+        let node = snix_castore::import::fs::ingest_path::<_, _, _, &[u8]>(
+            blob_engine,
+            directory_service,
+            &ingest_target,
+            None,
+        )
+        .await
+        .map_err(|e| FetcherError::Io(std::io::Error::other(e.to_string())))?;
+
+        let pi = PathInfo {
+            store_path: store_path.clone(),
+            node,
+            references: vec![],
+            nar_size: scan.nar_size,
+            nar_sha256: scan.nar_sha256,
+            signatures: vec![],
+            deriver: None,
+            ca: Some(ca_hash),
+        };
+        let pi = path_info_service
+            .put(pi)
+            .await
+            .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?;
+
+        return Ok(GitFetchResult {
+            store_path,
+            path_info: pi.into_metadata(),
+            rev: checkout_meta.rev,
+            short_rev: checkout_meta.short_rev,
+            rev_count: checkout_meta.rev_count,
+            last_modified: checkout_meta.last_modified,
+            last_modified_date: checkout_meta.last_modified_date,
+            submodules: checkout_meta.submodules,
+            dirty: checkout_meta.dirty,
+        });
+    }
+
     let (node, ca_hash, nar_size, meta) =
         fetch_git_node(blob_engine, directory_service, nar_calculation_service, args).await?;
 
@@ -392,14 +535,14 @@ where
         ca: Some(ca_hash),
     };
 
-    path_info_service
-        .put(path_info.clone())
+    let path_info = path_info_service
+        .put(path_info)
         .await
         .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?;
 
     Ok(GitFetchResult {
         store_path,
-        path_info,
+        path_info: path_info.into_metadata(),
         rev: meta.rev,
         short_rev: meta.short_rev,
         rev_count: meta.rev_count,

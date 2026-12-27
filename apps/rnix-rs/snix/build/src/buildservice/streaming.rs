@@ -68,6 +68,69 @@ where
         while let Some(elem) = tasks.next().await {
             yield elem?;
         }
+        output_resolver.mark_succeeded();
+    }
+    .map(|res| match res {
+        Ok(update) => update,
+        Err(failure) => BuildUpdate::BuildFailure(failure),
+    })
+    .in_current_span()
+    .boxed()
+}
+
+/// Executes a sandboxed build and yields [`BuildUpdate::ProducedLocalOutput`] pointing directly
+/// to the output paths inside the sandbox scratch directory, without loading outputs into
+/// `BlobEngine` or `DirectoryService`.
+pub(crate) fn run_build_streaming_local<'a, R, SpawnFut>(
+    semaphore: &'a tokio::sync::Semaphore,
+    expected_outputs: Vec<Output>,
+    spawn: impl FnOnce() -> SpawnFut + Send + 'a,
+) -> BoxStream<'a, BuildUpdate>
+where
+    R: SandboxOutputs + Send + Sync + 'static,
+    SpawnFut:
+        Future<Output = Result<(BoxStream<'static, SandboxEvent>, R), BuildFailure>> + Send + 'a,
+{
+    async_stream::try_stream! {
+        let _permit = semaphore.acquire().await?;
+
+        let (mut event_stream, output_resolver) = spawn().await?;
+
+        let mut exit_code = None;
+        while let Some(event) = event_stream.next().await {
+            match event {
+                SandboxEvent::Stdout(chunk) => yield BuildUpdate::ProducedStdout(chunk),
+                SandboxEvent::Stderr(chunk) => yield BuildUpdate::ProducedStderr(chunk),
+                SandboxEvent::ExitCode(code) => exit_code = Some(code),
+            }
+        }
+
+        let exit_code = exit_code.unwrap_or(1);
+        if exit_code != 0 {
+            warn!(exit_code=%exit_code, "build failed");
+            Err(BuildFailure::NonzeroExitCode)?;
+        }
+
+        let mut resolved = Vec::with_capacity(expected_outputs.len());
+        for (idx, o) in expected_outputs.into_iter().enumerate() {
+            let host_path = output_resolver
+                .find_path(&o.path)
+                .await
+                .ok_or(BuildFailure::MissingOutput { output: o.path })?;
+            resolved.push((idx as u64, host_path));
+        }
+
+        output_resolver.mark_succeeded();
+        let guard: std::sync::Arc<dyn std::any::Any + Send + Sync> =
+            std::sync::Arc::new(output_resolver);
+
+        for (idx, host_path) in resolved {
+            yield BuildUpdate::ProducedLocalOutput {
+                host_path,
+                idx,
+                _sandbox_guard: std::sync::Arc::clone(&guard),
+            };
+        }
     }
     .map(|res| match res {
         Ok(update) => update,

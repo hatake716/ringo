@@ -151,6 +151,15 @@ impl KnownPaths {
     ) -> impl Iterator<Item = (StorePathRef<'a>, &'a Derivation)> {
         self.derivations.iter().map(|(k, v)| (k.as_ref(), &v.1))
     }
+
+    /// Release derivation AST entries once `.drv` files have been persisted to the store,
+    /// freeing evaluation memory while keeping native fetch mappings intact.
+    pub fn clear_derivations(&mut self) {
+        self.derivations.clear();
+        self.derivations.shrink_to_fit();
+        self.outputs_to_drvpath.clear();
+        self.outputs_to_drvpath.shrink_to_fit();
+    }
 }
 
 impl HashDerivationModuloLookup for &KnownPaths {

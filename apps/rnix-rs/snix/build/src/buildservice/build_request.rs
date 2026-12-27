@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 
 use bytes::Bytes;
@@ -43,6 +43,9 @@ pub struct BuildRequest {
     /// As all references are content-addressed, no additional signatures are
     /// needed to substitute / make these available in the build environment.
     pub inputs: BTreeMap<PathComponent, Node>,
+    /// Store path basenames already present in a local `/nix/store` that should be
+    /// mounted directly read-only without constructing castore `Node`s.
+    pub local_input_names: BTreeSet<PathComponent>,
     /// The command (and its args) executed as the build script.
     /// In the case of a Nix derivation, this is usually
     /// \["/path/to/some-bash/bin/bash", "-e", "/path/to/some/builder.sh"\].

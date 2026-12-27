@@ -9,6 +9,7 @@ async-stream.workspace = true
 auto_impl.workspace = true
 bytes.workspace = true
 itertools.workspace = true
+libc.workspace = true
 prost.workspace = true
 tonic-prost.workspace = true
 thiserror.workspace = true

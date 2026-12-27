@@ -118,13 +118,32 @@ impl SnixStoreIO {
                 .block_on(self.scheduler.path_info_service.has(*store_path.digest()))
                 .unwrap_or(false)
         };
-        if valid {
-            self.verified_on_disk
-                .write()
-                .expect("verified_on_disk lock poisoned")
-                .insert(*store_path.digest());
+        if valid
+            && let Ok(mut set) = self.verified_on_disk.write()
+        {
+            set.insert(*store_path.digest());
         }
         valid
+    }
+
+    /// Ensure a store path is realized when `direct_store_dir == "/nix/store"`, returning
+    /// `Ok(true)` if the path is now valid on disk and can be read directly via `StdIO`.
+    fn try_realize_valid_on_disk(&self, store_path: &StorePathRef<'_>) -> io::Result<bool> {
+        if self.direct_store_dir.as_deref() != Some(std::path::Path::new("/nix/store")) {
+            return Ok(false);
+        }
+        if self.is_valid_on_disk(store_path) {
+            return Ok(true);
+        }
+        if self
+            .tokio_handle
+            .block_on(self.scheduler.realize_store_path_metadata(store_path))?
+            .is_some()
+            && self.is_valid_on_disk(store_path)
+        {
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Async check whether a `StorePath` is already present in the store (cache/disk/daemon).
@@ -355,7 +374,7 @@ impl EvalIO for SnixStoreIO {
         let path = normalize_if_absolute(path);
         let path = path.as_ref();
         if let Ok((store_path, _)) = parse_store_and_sub_path(path) {
-            if self.is_valid_on_disk(&store_path) {
+            if self.try_realize_valid_on_disk(&store_path)? {
                 return self.std_io.path_exists(path);
             }
             if self
@@ -380,7 +399,7 @@ impl EvalIO for SnixStoreIO {
         let path = normalize_if_absolute(path);
         let path = path.as_ref();
         if let Ok((store_path, _)) = parse_store_and_sub_path(path) {
-            if self.is_valid_on_disk(&store_path) {
+            if self.try_realize_valid_on_disk(&store_path)? {
                 return self.std_io.open(path);
             }
             self.tokio_handle.block_on(async {
@@ -432,7 +451,7 @@ impl EvalIO for SnixStoreIO {
         let path = normalize_if_absolute(path);
         let path = path.as_ref();
         if let Ok((store_path, _)) = parse_store_and_sub_path(path) {
-            if self.is_valid_on_disk(&store_path) {
+            if self.try_realize_valid_on_disk(&store_path)? {
                 return self.std_io.file_type(path);
             }
             if let Some(path_info) = self
@@ -453,7 +472,7 @@ impl EvalIO for SnixStoreIO {
         let path = normalize_if_absolute(path);
         let path = path.as_ref();
         if let Ok((store_path, _)) = parse_store_and_sub_path(path) {
-            if self.is_valid_on_disk(&store_path) {
+            if self.try_realize_valid_on_disk(&store_path)? {
                 return self.std_io.read_dir(path);
             }
             self.tokio_handle.block_on(async {
@@ -514,7 +533,7 @@ impl EvalIO for SnixStoreIO {
         let name = nix_compat::store_path::StorePathName::from_os_str(file_name)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let path_info = self.tokio_handle.block_on({
-            snix_store::import::import_path_as_nar_ca(
+            snix_store::import::import_path_as_nar_ca_metadata(
                 path,
                 name,
                 &self.scheduler.blob_engine,

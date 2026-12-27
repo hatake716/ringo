@@ -665,7 +665,7 @@ pub async fn fetch_tree_spec(
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path ref missing 'path'"))?;
             let path = PathBuf::from(path_str);
             let name = StorePathNameBuf::default(); // "source"
-            let path_info = snix_store::import::import_path_as_nar_ca(
+            let path_info = snix_store::import::import_path_as_nar_ca_metadata(
                 &path,
                 name.as_name(),
                 &io.scheduler.blob_engine,
@@ -823,7 +823,7 @@ pub async fn fetch_tree_spec(
                 let (sp, pi) = io
                     .scheduler
                     .fetcher
-                    .ingest_and_persist(
+                    .ingest_and_persist_metadata(
                         name.as_name(),
                         Fetch::Tarball {
                             url: tarball_url,
@@ -937,7 +937,7 @@ pub async fn fetch_tree_spec(
             let (sp, pi) = io
                 .scheduler
                 .fetcher
-                .ingest_and_persist(name.as_name(), fetch)
+                .ingest_and_persist_metadata(name.as_name(), fetch)
                 .await
                 .map_err(|e| io::Error::other(e.to_string()))?;
             let nar_hash_sri = NixHash::Sha256(pi.nar_sha256).to_sri_string();

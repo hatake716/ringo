@@ -23,7 +23,11 @@ use snix_castore::{
     directoryservice::DirectoryService,
     import::fs::ingest_path,
 };
-use snix_store::{nar::NarCalculationService, path_info::PathInfo, pathinfoservice::PathInfoService};
+use snix_store::{
+    nar::{DiskExtraHash, NarCalculationService, scan_and_hash_path},
+    path_info::{DiskTransferMode, PathInfo, PathMetadata},
+    pathinfoservice::PathInfoService,
+};
 use url::Url;
 
 use crate::fetchers::{Fetch, Fetcher};
@@ -35,18 +39,18 @@ type DynamicFetcher = Fetcher<
     Arc<dyn NarCalculationService>,
 >;
 
-/// Execute a `builtin:*` derivation natively in Rust, returning produced output `PathInfo`s.
+/// Execute a `builtin:*` derivation natively in Rust, returning produced output `PathMetadata`s.
 /// Returns `Ok(None)` if `drv.command()` is not a builtin builder.
 pub(crate) async fn maybe_execute_builtin_builder(
     drv_path: &StorePath,
     drv: &UnverifiedDerivation,
-    resolved_inputs: &BTreeMap<StorePath, PathInfo>,
+    resolved_inputs: &BTreeMap<StorePath, PathMetadata>,
     blob_engine: &Arc<dyn BlobEngine>,
     directory_service: &Arc<dyn DirectoryService>,
     path_info_service: &Arc<dyn PathInfoService>,
     nar_calculation_service: &Arc<dyn NarCalculationService>,
     fetcher: &DynamicFetcher,
-) -> io::Result<Option<HashMap<StorePath, PathInfo>>> {
+) -> io::Result<Option<HashMap<StorePath, PathMetadata>>> {
     match drv.command() {
         "builtin:fetchurl" => execute_builtin_fetchurl(drv, fetcher).await.map(Some),
         "builtin:unpack-channel" => execute_builtin_unpack_channel(
@@ -84,7 +88,7 @@ pub(crate) async fn maybe_execute_builtin_builder(
 async fn execute_builtin_fetchurl(
     drv: &UnverifiedDerivation,
     fetcher: &DynamicFetcher,
-) -> io::Result<HashMap<StorePath, PathInfo>> {
+) -> io::Result<HashMap<StorePath, PathMetadata>> {
     let output_hash = drv.outputs().as_fixed_output_hash().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -150,10 +154,13 @@ async fn execute_builtin_fetchurl(
                     url: url.clone(),
                     hash: output_hash.hash.clone(),
                 };
-                match fetcher.ingest_and_persist(name.as_name(), nar_fetch).await {
-                    Ok((sp, pi)) => {
+                match fetcher
+                    .ingest_and_persist_metadata(name.as_name(), nar_fetch)
+                    .await
+                {
+                    Ok((sp, meta)) => {
                         let mut out = HashMap::new();
-                        out.insert(sp.to_owned(), pi);
+                        out.insert(sp.to_owned(), meta);
                         return Ok(out);
                     }
                     Err(nar_err) => {
@@ -175,10 +182,10 @@ async fn execute_builtin_fetchurl(
             },
         };
 
-        match fetcher.ingest_and_persist(name.as_name(), fetch).await {
-            Ok((sp, pi)) => {
+        match fetcher.ingest_and_persist_metadata(name.as_name(), fetch).await {
+            Ok((sp, meta)) => {
                 let mut out = HashMap::new();
-                out.insert(sp.to_owned(), pi);
+                out.insert(sp.to_owned(), meta);
                 return Ok(out);
             }
             Err(e) => {
@@ -196,12 +203,12 @@ async fn execute_builtin_fetchurl(
 async fn execute_builtin_unpack_channel(
     drv_path: &StorePath,
     drv: &UnverifiedDerivation,
-    resolved_inputs: &BTreeMap<StorePath, PathInfo>,
+    resolved_inputs: &BTreeMap<StorePath, PathMetadata>,
     blob_engine: &Arc<dyn BlobEngine>,
     directory_service: &Arc<dyn DirectoryService>,
     path_info_service: &Arc<dyn PathInfoService>,
     nar_calculation_service: &Arc<dyn NarCalculationService>,
-) -> io::Result<HashMap<StorePath, PathInfo>> {
+) -> io::Result<HashMap<StorePath, PathMetadata>> {
     let channel_name = std::str::from_utf8(
         drv.environment()
             .get("channelName")
@@ -228,16 +235,50 @@ async fn execute_builtin_unpack_channel(
     let target_dir = out_dir.join(channel_name);
     std::fs::create_dir_all(&target_dir)?;
 
-    // Materialize src to a temporary host path if it's in resolved_inputs, otherwise use host path
+    let local_store_dir = path_info_service.local_store_dir();
+
+    // Use local store path directly on disk if present; otherwise materialize castore fallback.
     let src_host = if let Ok((sp, rest)) = StorePath::from_absolute_path_full(src_str)
-        && let Some(pi) = resolved_inputs.get(&sp)
+        && resolved_inputs.contains_key(&sp)
     {
-        let mat_root = tmp.path().join("src_mat");
-        materialize_node_to_disk(blob_engine, directory_service, &pi.node, &mat_root).await?;
-        if rest.as_os_str().is_empty() {
-            mat_root
+        if let Some(ref store_dir) = local_store_dir {
+            let direct = if rest.as_os_str().is_empty() {
+                store_dir.join(sp.to_string())
+            } else {
+                store_dir.join(sp.to_string()).join(&rest)
+            };
+            if direct.symlink_metadata().is_ok() {
+                direct
+            } else if let Some(pi) = path_info_service
+                .get(*sp.digest())
+                .await
+                .map_err(io::Error::other)?
+            {
+                let mat_root = tmp.path().join("src_mat");
+                materialize_node_to_disk(blob_engine, directory_service, &pi.node, &mat_root)
+                    .await?;
+                if rest.as_os_str().is_empty() {
+                    mat_root
+                } else {
+                    mat_root.join(rest)
+                }
+            } else {
+                PathBuf::from(src_str)
+            }
+        } else if let Some(pi) = path_info_service
+            .get(*sp.digest())
+            .await
+            .map_err(io::Error::other)?
+        {
+            let mat_root = tmp.path().join("src_mat");
+            materialize_node_to_disk(blob_engine, directory_service, &pi.node, &mat_root).await?;
+            if rest.as_os_str().is_empty() {
+                mat_root
+            } else {
+                mat_root.join(rest)
+            }
         } else {
-            mat_root.join(rest)
+            PathBuf::from(src_str)
         }
     } else {
         PathBuf::from(src_str)
@@ -271,6 +312,37 @@ async fn execute_builtin_unpack_channel(
         }
     }
 
+    let deriver_name = drv_path
+        .name()
+        .strip_suffix(".drv")
+        .unwrap_or(drv_path.name());
+    let deriver = StorePath::from_name_and_digest_fixed(deriver_name, *drv_path.digest());
+    let ca = drv
+        .fod_digest()
+        .map(|fod| CAHash::Nar(NixHash::Sha256(fod.into())));
+
+    if local_store_dir.is_some() {
+        let scan = scan_and_hash_path(out_dir.clone(), vec![], DiskExtraHash::None).await?;
+        let meta = PathMetadata {
+            store_path: out_sp.clone(),
+            references: vec![],
+            nar_size: scan.nar_size,
+            nar_sha256: scan.nar_sha256,
+            signatures: vec![],
+            deriver: Some(deriver.clone()),
+            ca: ca.clone(),
+        };
+        if let Some(reg) = path_info_service
+            .put_from_disk(meta, out_dir.clone(), DiskTransferMode::Move)
+            .await
+            .map_err(io::Error::other)?
+        {
+            let mut map = HashMap::new();
+            map.insert(out_sp, reg);
+            return Ok(map);
+        }
+    }
+
     let node = ingest_path::<_, _, _, &[u8]>(
         blob_engine,
         directory_service,
@@ -285,12 +357,6 @@ async fn execute_builtin_unpack_channel(
         .await
         .map_err(io::Error::other)?;
 
-    let deriver_name = drv_path
-        .name()
-        .strip_suffix(".drv")
-        .unwrap_or(drv_path.name());
-    let deriver = StorePath::from_name_and_digest_fixed(deriver_name, *drv_path.digest());
-
     let pi = PathInfo {
         store_path: out_sp.clone(),
         node,
@@ -299,17 +365,15 @@ async fn execute_builtin_unpack_channel(
         nar_sha256,
         signatures: vec![],
         deriver: Some(deriver),
-        ca: drv
-            .fod_digest()
-            .map(|fod| CAHash::Nar(NixHash::Sha256(fod.into()))),
+        ca,
     };
-    path_info_service
-        .put(pi.clone())
+    let pi = path_info_service
+        .put(pi)
         .await
         .map_err(io::Error::other)?;
 
     let mut map = HashMap::new();
-    map.insert(out_sp, pi);
+    map.insert(out_sp, pi.into_metadata());
     Ok(map)
 }
 
@@ -325,12 +389,12 @@ struct BuildEnvPkg {
 async fn execute_builtin_buildenv(
     drv_path: &StorePath,
     drv: &UnverifiedDerivation,
-    resolved_inputs: &BTreeMap<StorePath, PathInfo>,
+    _resolved_inputs: &BTreeMap<StorePath, PathMetadata>,
     blob_engine: &Arc<dyn BlobEngine>,
     directory_service: &Arc<dyn DirectoryService>,
     path_info_service: &Arc<dyn PathInfoService>,
     nar_calculation_service: &Arc<dyn NarCalculationService>,
-) -> io::Result<HashMap<StorePath, PathInfo>> {
+) -> io::Result<HashMap<StorePath, PathMetadata>> {
     let out_sp = drv
         .outputs()
         .store_paths()
@@ -386,14 +450,35 @@ async fn execute_builtin_buildenv(
     let out_dir = tmp.path().join("out");
     std::fs::create_dir_all(&out_dir)?;
 
-    // Materialize input store paths into a staging root so we can inspect directory trees
-    // while creating symlinks that point to the real `/nix/store/...` paths!
-    let stage_store = tmp.path().join("store");
-    std::fs::create_dir_all(&stage_store)?;
-    for (sp, pi) in resolved_inputs {
-        let dest = stage_store.join(sp.to_string());
-        materialize_node_to_disk(blob_engine, directory_service, &pi.node, &dest).await?;
-    }
+    let local_store_dir = path_info_service.local_store_dir();
+    let stage_store = if let Some(ref local_dir) = local_store_dir {
+        local_dir.clone()
+    } else {
+        // Castore-only fallback: materialize only the active packages being merged.
+        let stage = tmp.path().join("store");
+        std::fs::create_dir_all(&stage)?;
+        let mut seen: BTreeSet<StorePath> = BTreeSet::new();
+        for pkg in &pkgs {
+            if !pkg.active {
+                continue;
+            }
+            for store_path_abs in &pkg.paths {
+                let abs_str = store_path_abs.to_string_lossy();
+                if let Ok((sp, _)) = StorePath::from_absolute_path_full(abs_str.as_ref())
+                    && seen.insert(sp.clone())
+                    && let Some(pi) = path_info_service
+                        .get(*sp.digest())
+                        .await
+                        .map_err(io::Error::other)?
+                {
+                    let dest = stage.join(sp.to_string());
+                    materialize_node_to_disk(blob_engine, directory_service, &pi.node, &dest)
+                        .await?;
+                }
+            }
+        }
+        stage
+    };
 
     let mut references: BTreeSet<StorePath> = BTreeSet::new();
     let mut priorities: BTreeMap<PathBuf, i64> = BTreeMap::new();
@@ -435,6 +520,35 @@ async fn execute_builtin_buildenv(
         }
     }
 
+    let deriver_name = drv_path
+        .name()
+        .strip_suffix(".drv")
+        .unwrap_or(drv_path.name());
+    let deriver = StorePath::from_name_and_digest_fixed(deriver_name, *drv_path.digest());
+    let references_vec: Vec<StorePath> = references.into_iter().collect();
+
+    if local_store_dir.is_some() {
+        let scan = scan_and_hash_path(out_dir.clone(), vec![], DiskExtraHash::None).await?;
+        let meta = PathMetadata {
+            store_path: out_sp.clone(),
+            references: references_vec.clone(),
+            nar_size: scan.nar_size,
+            nar_sha256: scan.nar_sha256,
+            signatures: vec![],
+            deriver: Some(deriver.clone()),
+            ca: None,
+        };
+        if let Some(reg) = path_info_service
+            .put_from_disk(meta, out_dir.clone(), DiskTransferMode::Move)
+            .await
+            .map_err(io::Error::other)?
+        {
+            let mut map = HashMap::new();
+            map.insert(out_sp, reg);
+            return Ok(map);
+        }
+    }
+
     let node = ingest_path::<_, _, _, &[u8]>(
         blob_engine,
         directory_service,
@@ -449,29 +563,23 @@ async fn execute_builtin_buildenv(
         .await
         .map_err(io::Error::other)?;
 
-    let deriver_name = drv_path
-        .name()
-        .strip_suffix(".drv")
-        .unwrap_or(drv_path.name());
-    let deriver = StorePath::from_name_and_digest_fixed(deriver_name, *drv_path.digest());
-
     let pi = PathInfo {
         store_path: out_sp.clone(),
         node,
-        references: references.into_iter().collect(),
+        references: references_vec,
         nar_size,
         nar_sha256,
         signatures: vec![],
         deriver: Some(deriver),
         ca: None,
     };
-    path_info_service
-        .put(pi.clone())
+    let pi = path_info_service
+        .put(pi)
         .await
         .map_err(io::Error::other)?;
 
     let mut map = HashMap::new();
-    map.insert(out_sp, pi);
+    map.insert(out_sp, pi.into_metadata());
     Ok(map)
 }
 

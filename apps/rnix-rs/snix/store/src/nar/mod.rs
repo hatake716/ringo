@@ -1,11 +1,16 @@
 use snix_castore::directoryservice::order_validator;
 use snix_castore::{B3Digest, blob_engine};
 
+pub mod disk;
 mod import;
 mod listing;
 mod narcalculationservice;
 mod renderer;
 
+pub use disk::{
+    DiskExtraHash, DiskNarScanResult, extract_nar_to_disk_and_hash, scan_and_hash_path,
+    scan_and_hash_path_sync, stream_disk_path_as_nar,
+};
 pub use import::{NarIngestionError, ingest_nar, ingest_nar_and_hash};
 pub use listing::{Error as ListingError, produce_listing};
 pub use narcalculationservice::{NarCalculationService, Renderer};
