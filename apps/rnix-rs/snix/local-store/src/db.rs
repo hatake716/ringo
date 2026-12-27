@@ -3,7 +3,7 @@
 //! Tables match `NixOS/nix/src/libstore/schema.sql` 1:1 so stores created or mutated by RNIX
 //! and C++ Nix / NixOS are fully interoperable.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -152,7 +152,39 @@ impl NixDb {
     pub fn register_valid_path(&self, record: &DbPathRecord) -> io::Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(sqlite_err)?;
+        Self::register_valid_path_in_tx(&tx, record)?;
+        tx.commit().map_err(sqlite_err)?;
+        Ok(())
+    }
 
+    /// Register a `.drv` valid path, its references, and its `DerivationOutputs` in a single transaction.
+    pub fn register_valid_path_with_outputs(
+        &self,
+        record: &DbPathRecord,
+        outputs: &BTreeMap<String, StorePath>,
+    ) -> io::Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let path_id = Self::register_valid_path_in_tx(&tx, record)?;
+        if !outputs.is_empty() {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO DerivationOutputs (drv, id, path) VALUES (?1, ?2, ?3)",
+                )
+                .map_err(sqlite_err)?;
+            for (out_name, out_path) in outputs {
+                stmt.execute(params![path_id, out_name, out_path.to_absolute_path()])
+                    .map_err(sqlite_err)?;
+            }
+        }
+        tx.commit().map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    fn register_valid_path_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        record: &DbPathRecord,
+    ) -> io::Result<i64> {
         let path_str = record.store_path.to_absolute_path();
         let hash_str = format!("sha256:{}", data_encoding::HEXLOWER.encode(&record.nar_sha256));
         let reg_time = if record.registration_time == 0 {
@@ -178,19 +210,23 @@ impl NixDb {
         };
         let ca_str = record.ca.as_ref().map(|c| c.to_string());
 
-        let existing_id: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM ValidPaths WHERE path = ?1",
-                params![&path_str],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sqlite_err)?;
+        let existing_id: Option<i64> = {
+            let mut stmt = tx
+                .prepare_cached("SELECT id FROM ValidPaths WHERE path = ?1")
+                .map_err(sqlite_err)?;
+            stmt.query_row(params![&path_str], |row| row.get(0))
+                .optional()
+                .map_err(sqlite_err)?
+        };
 
         let path_id = if let Some(id) = existing_id {
-            tx.execute(
-                "UPDATE ValidPaths SET hash = ?1, deriver = ?2, narSize = ?3, ultimate = ?4, sigs = ?5, ca = ?6 WHERE id = ?7",
-                params![
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "UPDATE ValidPaths SET hash = ?1, deriver = ?2, narSize = ?3, ultimate = ?4, sigs = ?5, ca = ?6 WHERE id = ?7",
+                    )
+                    .map_err(sqlite_err)?;
+                stmt.execute(params![
                     &hash_str,
                     &deriver_str,
                     record.nar_size as i64,
@@ -198,16 +234,24 @@ impl NixDb {
                     &sigs_str,
                     &ca_str,
                     id,
-                ],
-            )
-            .map_err(sqlite_err)?;
-            tx.execute("DELETE FROM Refs WHERE referrer = ?1", params![id])
+                ])
                 .map_err(sqlite_err)?;
+            }
+            {
+                let mut stmt = tx
+                    .prepare_cached("DELETE FROM Refs WHERE referrer = ?1")
+                    .map_err(sqlite_err)?;
+                stmt.execute(params![id]).map_err(sqlite_err)?;
+            }
             id
         } else {
-            tx.execute(
-                "INSERT INTO ValidPaths (path, hash, registrationTime, deriver, narSize, ultimate, sigs, ca) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO ValidPaths (path, hash, registrationTime, deriver, narSize, ultimate, sigs, ca) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    )
+                    .map_err(sqlite_err)?;
+                stmt.execute(params![
                     &path_str,
                     &hash_str,
                     reg_time as i64,
@@ -216,33 +260,34 @@ impl NixDb {
                     if record.ultimate { 1i64 } else { 0i64 },
                     &sigs_str,
                     &ca_str,
-                ],
-            )
-            .map_err(sqlite_err)?;
+                ])
+                .map_err(sqlite_err)?;
+            }
             tx.last_insert_rowid()
         };
 
-        for r in &record.references {
-            let ref_path_str = r.to_absolute_path();
-            let ref_id: Option<i64> = tx
-                .query_row(
-                    "SELECT id FROM ValidPaths WHERE path = ?1",
-                    params![&ref_path_str],
-                    |row| row.get(0),
-                )
-                .optional()
+        if !record.references.is_empty() {
+            let mut lookup_ref = tx
+                .prepare_cached("SELECT id FROM ValidPaths WHERE path = ?1")
                 .map_err(sqlite_err)?;
-            if let Some(ref_id) = ref_id {
-                tx.execute(
-                    "INSERT OR IGNORE INTO Refs (referrer, reference) VALUES (?1, ?2)",
-                    params![path_id, ref_id],
-                )
+            let mut insert_ref = tx
+                .prepare_cached("INSERT OR IGNORE INTO Refs (referrer, reference) VALUES (?1, ?2)")
                 .map_err(sqlite_err)?;
+            for r in &record.references {
+                let ref_path_str = r.to_absolute_path();
+                let ref_id: Option<i64> = lookup_ref
+                    .query_row(params![&ref_path_str], |row| row.get(0))
+                    .optional()
+                    .map_err(sqlite_err)?;
+                if let Some(ref_id) = ref_id {
+                    insert_ref
+                        .execute(params![path_id, ref_id])
+                        .map_err(sqlite_err)?;
+                }
             }
         }
 
-        tx.commit().map_err(sqlite_err)?;
-        Ok(())
+        Ok(path_id)
     }
 
     /// Record output mappings for a `.drv` store path in `DerivationOutputs`.
@@ -303,34 +348,100 @@ impl NixDb {
         Ok(out)
     }
 
+    /// Return the ASCII range `[lower, upper)` matching `/nix/store/<hash32>-*` for B-Tree seek.
+    fn hash_part_bounds(digest: &[u8; 20]) -> (String, String) {
+        let b32 = nixbase32::encode(digest);
+        (
+            format!("{}/{}-", nix_compat::store_path::STORE_DIR, b32),
+            // '.' (ASCII 46) immediately follows '-' (ASCII 45) under SQLite BINARY collation.
+            format!("{}/{}.", nix_compat::store_path::STORE_DIR, b32),
+        )
+    }
+
+    /// Check whether an exact `StorePath` exists in `ValidPaths`.
+    pub fn has_path(&self, path: &StorePath) -> io::Result<bool> {
+        let conn = self.conn.lock();
+        let path_str = path.to_absolute_path();
+        let mut stmt = conn
+            .prepare_cached("SELECT 1 FROM ValidPaths WHERE path = ?1 LIMIT 1")
+            .map_err(sqlite_err)?;
+        Ok(stmt
+            .query_row(params![&path_str], |_| Ok(()))
+            .optional()
+            .map_err(sqlite_err)?
+            .is_some())
+    }
+
+    /// Query which `StorePath`s in `paths` are present in `ValidPaths` in a single lock acquisition.
+    pub fn query_valid_paths_set(&self, paths: &[StorePath]) -> io::Result<HashSet<StorePath>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare_cached("SELECT 1 FROM ValidPaths WHERE path = ?1 LIMIT 1")
+            .map_err(sqlite_err)?;
+        let mut valid = HashSet::with_capacity(paths.len());
+        for sp in paths {
+            let path_str = sp.to_absolute_path();
+            if stmt
+                .query_row(params![&path_str], |_| Ok(()))
+                .optional()
+                .map_err(sqlite_err)?
+                .is_some()
+            {
+                valid.insert(sp.clone());
+            }
+        }
+        Ok(valid)
+    }
+
+    /// Resolve a store path's 20-byte digest to its full [`StorePath`] without loading metadata or `Refs`.
+    pub fn query_path_from_hash_part_only(&self, digest: &[u8; 20]) -> io::Result<Option<StorePath>> {
+        let conn = self.conn.lock();
+        let (lower, upper) = Self::hash_part_bounds(digest);
+        let mut stmt = conn
+            .prepare_cached("SELECT path FROM ValidPaths WHERE path >= ?1 AND path < ?2 LIMIT 1")
+            .map_err(sqlite_err)?;
+        let path_opt: Option<String> = stmt
+            .query_row(params![&lower, &upper], |row| row.get(0))
+            .optional()
+            .map_err(sqlite_err)?;
+        path_opt
+            .map(|p| {
+                StorePath::from_absolute_path(p.as_bytes())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            })
+            .transpose()
+    }
+
     /// Query a valid path record by exact store path.
     pub fn query_path_info(&self, path: &StorePath) -> io::Result<Option<DbPathRecord>> {
         let conn = self.conn.lock();
         let path_str = path.to_absolute_path();
-        Self::query_by_where(&conn, "WHERE path = ?1", params![&path_str])
+        Self::query_row_record(
+            &conn,
+            "SELECT id, path, hash, registrationTime, deriver, narSize, ultimate, sigs, ca FROM ValidPaths WHERE path = ?1 LIMIT 1",
+            params![&path_str],
+        )
     }
 
-    /// Query a valid path record by its 20-byte store path digest.
+    /// Query a valid path record by its 20-byte store path digest using an indexed B-Tree range scan.
     pub fn query_path_from_hash_part(&self, digest: &[u8; 20]) -> io::Result<Option<DbPathRecord>> {
         let conn = self.conn.lock();
-        let prefix = format!(
-            "{}/{}-%",
-            nix_compat::store_path::STORE_DIR,
-            nixbase32::encode(digest)
-        );
-        Self::query_by_where(&conn, "WHERE path LIKE ?1", params![&prefix])
+        let (lower, upper) = Self::hash_part_bounds(digest);
+        Self::query_row_record(
+            &conn,
+            "SELECT id, path, hash, registrationTime, deriver, narSize, ultimate, sigs, ca FROM ValidPaths WHERE path >= ?1 AND path < ?2 LIMIT 1",
+            params![&lower, &upper],
+        )
     }
 
-    fn query_by_where<P: rusqlite::Params>(
+    fn query_row_record<P: rusqlite::Params>(
         conn: &Connection,
-        where_clause: &str,
+        sql: &str,
         params: P,
     ) -> io::Result<Option<DbPathRecord>> {
-        let sql = format!(
-            "SELECT id, path, hash, registrationTime, deriver, narSize, ultimate, sigs, ca FROM ValidPaths {where_clause} LIMIT 1"
-        );
-        let row_opt = conn
-            .query_row(&sql, params, |row| {
+        let mut row_stmt = conn.prepare_cached(sql).map_err(sqlite_err)?;
+        let row_opt = row_stmt
+            .query_row(params, |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
@@ -376,7 +487,7 @@ impl NixDb {
             .and_then(|s| CAHash::from_nix_hex_str(s));
 
         let mut stmt = conn
-            .prepare("SELECT vp.path FROM Refs r JOIN ValidPaths vp ON vp.id = r.reference WHERE r.referrer = ?1 ORDER BY vp.path")
+            .prepare_cached("SELECT vp.path FROM Refs r JOIN ValidPaths vp ON vp.id = r.reference WHERE r.referrer = ?1 ORDER BY vp.path")
             .map_err(sqlite_err)?;
         let refs_iter = stmt
             .query_map(params![id], |row| row.get::<_, String>(0))
@@ -704,5 +815,81 @@ mod tests {
         assert!(db.delete_valid_path(&sp_b).unwrap());
         assert!(db.delete_valid_path(&sp_a).unwrap());
         assert!(db.query_all_valid_paths().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_indexed_hash_part_lookup_batch_and_combined_drv_tx() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = NixDb::open(dir.path()).unwrap();
+
+        let sp_a = StorePath::from_bytes(b"00000000000000000000000000000000-foo").unwrap();
+        let sp_b = StorePath::from_bytes(b"00000000000000000000000000000001-bar.drv").unwrap();
+        let sp_missing = StorePath::from_bytes(b"ffffffffffffffffffffffffffffffff-miss").unwrap();
+        let out_sp = StorePath::from_bytes(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bar").unwrap();
+
+        db.register_valid_path(&DbPathRecord {
+            store_path: sp_a.clone(),
+            nar_sha256: [1u8; 32],
+            nar_size: 10,
+            registration_time: 1700000000,
+            deriver: None,
+            ultimate: true,
+            signatures: vec![],
+            ca: None,
+            references: vec![],
+        })
+        .unwrap();
+
+        let mut outs = BTreeMap::new();
+        outs.insert("out".to_string(), out_sp.clone());
+        db.register_valid_path_with_outputs(
+            &DbPathRecord {
+                store_path: sp_b.clone(),
+                nar_sha256: [2u8; 32],
+                nar_size: 20,
+                registration_time: 1700000001,
+                deriver: None,
+                ultimate: true,
+                signatures: vec![],
+                ca: None,
+                references: vec![sp_a.clone()],
+            },
+            &outs,
+        )
+        .unwrap();
+
+        assert_eq!(db.query_path_from_hash_part_only(sp_a.digest()).unwrap(), Some(sp_a.clone()));
+        assert_eq!(db.query_path_from_hash_part_only(sp_b.digest()).unwrap(), Some(sp_b.clone()));
+        assert_eq!(db.query_path_from_hash_part_only(sp_missing.digest()).unwrap(), None);
+        assert!(db.has_path(&sp_a).unwrap());
+        assert!(!db.has_path(&sp_missing).unwrap());
+
+        let batch = db
+            .query_valid_paths_set(&[sp_a.clone(), sp_b.clone(), sp_missing.clone()])
+            .unwrap();
+        assert_eq!(batch.len(), 2);
+        assert!(batch.contains(&sp_a));
+        assert!(batch.contains(&sp_b));
+        assert!(!batch.contains(&sp_missing));
+
+        let drv_outs = db.query_derivation_output_map(&sp_b).unwrap();
+        assert_eq!(drv_outs.get("out"), Some(&out_sp));
+
+        // Verify SQLite uses B-Tree SEARCH rather than full table/index SCAN on hash_part queries.
+        let (lower, upper) = NixDb::hash_part_bounds(sp_a.digest());
+        let conn = db.conn.lock();
+        let mut plan_stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT path FROM ValidPaths WHERE path >= ?1 AND path < ?2 LIMIT 1",
+            )
+            .unwrap();
+        let details: Vec<String> = plan_stmt
+            .query_map(params![&lower, &upper], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let joined = details.join(" | ");
+        assert!(joined.contains("SEARCH"), "expected B-Tree SEARCH plan, got: {joined}");
+        assert!(!joined.contains("SCAN"), "unexpected SCAN in query plan: {joined}");
     }
 }

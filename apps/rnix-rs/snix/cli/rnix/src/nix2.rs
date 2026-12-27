@@ -225,6 +225,210 @@ pub fn resolve_and_eval_flake_expr(
     Ok((resolved, res))
 }
 
+fn default_eval_cache_dir() -> Option<PathBuf> {
+    let is_root = unsafe { libc::geteuid() } == 0;
+    if is_root {
+        // Under `sudo`, `$HOME` / `$XDG_CACHE_HOME` often belong to the invoking user; never
+        // drop root-owned files into their cache directory.
+        let home_is_nonroot = std::env::var_os("SUDO_UID").is_some()
+            || std::env::var_os("HOME")
+                .and_then(|h| {
+                    use std::os::unix::fs::MetadataExt;
+                    std::fs::metadata(h).ok().map(|m| m.uid() != 0)
+                })
+                .unwrap_or(false);
+        if !home_is_nonroot {
+            if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|s| !s.is_empty()) {
+                return Some(PathBuf::from(xdg).join("rnix/eval-cache"));
+            }
+            if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+                return Some(PathBuf::from(home).join(".cache/rnix/eval-cache"));
+            }
+        }
+        return Some(PathBuf::from("/var/cache/rnix/eval-cache"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(xdg).join("rnix/eval-cache"));
+    }
+    std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .map(|h| PathBuf::from(h).join(".cache/rnix/eval-cache"))
+}
+
+fn compute_flake_eval_cache_key(
+    eval_expr: &str,
+    selector_expr: &str,
+    system: &str,
+    store_dir: &Path,
+) -> String {
+    use sha2::Digest;
+    use std::os::unix::ffi::OsStrExt;
+    let mut h = sha2::Sha256::new();
+    h.update(b"rnix-eval-cache-v1\0");
+    h.update(eval_expr.as_bytes());
+    h.update(b"\0");
+    h.update(selector_expr.as_bytes());
+    h.update(b"\0");
+    h.update(system.as_bytes());
+    h.update(b"\0");
+    h.update(store_dir.as_os_str().as_bytes());
+    data_encoding::HEXLOWER.encode(&h.finalize())
+}
+
+fn all_drv_paths_valid(rt: &RnixRuntime, drv_paths: &[StorePath]) -> bool {
+    if drv_paths.is_empty() {
+        return false;
+    }
+    let valid_ok = if let Some(ref daemon) = rt.daemon_client {
+        rt.tokio_rt
+            .block_on(daemon.query_valid_paths(drv_paths, false))
+            .map(|v| v.len() == drv_paths.len())
+            .unwrap_or(false)
+    } else {
+        rt.local_store
+            .query_valid_paths_batch(drv_paths)
+            .map(|v| v.len() == drv_paths.len())
+            .unwrap_or(false)
+    };
+    if !valid_ok {
+        return false;
+    }
+    if rt.local_store.store_dir().exists() {
+        return drv_paths
+            .iter()
+            .all(|sp| rt.local_store.real_path(sp).symlink_metadata().is_ok());
+    }
+    true
+}
+
+fn write_eval_cache_atomic(cache_file: &Path, drv_paths: &[StorePath]) {
+    let Some(parent) = cache_file.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp_path = parent.join(format!(
+        ".eval-cache-{}-{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let strings: Vec<String> = drv_paths.iter().map(StorePath::to_absolute_path).collect();
+    if let Ok(json_bytes) = serde_json::to_vec(&strings)
+        && std::fs::write(&tmp_path, json_bytes).is_ok()
+    {
+        if std::fs::rename(&tmp_path, cache_file).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+}
+
+/// Evaluate a pure flake selector to `.drv` paths using the persistent content-addressed eval cache
+/// when enabled (`!impure && !no_eval_cache && !refresh && args empty`) and all cached `.drv`s remain valid.
+pub fn resolve_and_eval_flake_drv_paths_with_cache_dir(
+    rt: &RnixRuntime,
+    flake_ref: &str,
+    selector_expr: &str,
+    opts: &CommonOpts,
+    write_lock_file: bool,
+    cache_dir_override: Option<&Path>,
+) -> io::Result<(ResolvedFlake, Vec<StorePath>)> {
+    let fopts = flake_opts_from_common(opts, write_lock_file, false);
+    let resolved = resolve_flake_graph(Rc::clone(&rt.store_io), flake_ref, &fopts)?;
+
+    let cache_enabled = !opts.impure
+        && !opts.no_eval_cache
+        && !opts.refresh
+        && opts.args_expr.is_empty()
+        && opts.args_str.is_empty();
+
+    let cache_file = if cache_enabled {
+        let dir = cache_dir_override
+            .map(Path::to_path_buf)
+            .or_else(default_eval_cache_dir);
+        dir.map(|d| {
+            let key = compute_flake_eval_cache_key(
+                &resolved.eval_expr,
+                selector_expr,
+                &rt.config.system,
+                rt.local_store.store_dir(),
+            );
+            d.join(format!("{key}.json"))
+        })
+    } else {
+        None
+    };
+
+    if let Some(ref cf) = cache_file
+        && let Ok(bytes) = std::fs::read(cf)
+        && let Ok(raw_paths) = serde_json::from_slice::<Vec<String>>(&bytes)
+        && let Ok(parsed) = raw_paths
+            .iter()
+            .map(|p| StorePath::from_absolute_path(p.as_bytes()))
+            .collect::<Result<Vec<_>, _>>()
+        && all_drv_paths_valid(rt, &parsed)
+    {
+        return Ok((resolved, parsed));
+    }
+
+    let combined = format!(
+        "let flake = (\n{}\n); in (\n{}\n)",
+        resolved.eval_expr, selector_expr
+    );
+    let res = rt.evaluate_expression(
+        &combined,
+        resolved.flake_nix_path.parent().map(Path::to_path_buf),
+        None,
+        opts,
+        true,
+        EvalOutputMode::ExtractDrvPaths,
+    )?;
+    if !res.errors.is_empty() {
+        return Err(format_eval_errors(&res));
+    }
+    let json_str = value_as_string(
+        res.value
+            .as_ref()
+            .ok_or_else(|| io::Error::other("flake evaluation produced no derivation"))?,
+    )?;
+    let paths_str: Vec<String> = serde_json::from_str(&json_str)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let drv_paths: Vec<StorePath> = paths_str
+        .iter()
+        .map(|p| {
+            StorePath::from_absolute_path(p.as_bytes())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+
+    if let Some(ref cf) = cache_file
+        && !drv_paths.is_empty()
+    {
+        write_eval_cache_atomic(cf, &drv_paths);
+    }
+
+    Ok((resolved, drv_paths))
+}
+
+/// Evaluate a pure flake selector to `.drv` paths using the default eval cache directory.
+pub fn resolve_and_eval_flake_drv_paths(
+    rt: &RnixRuntime,
+    flake_ref: &str,
+    selector_expr: &str,
+    opts: &CommonOpts,
+    write_lock_file: bool,
+) -> io::Result<(ResolvedFlake, Vec<StorePath>)> {
+    resolve_and_eval_flake_drv_paths_with_cache_dir(
+        rt,
+        flake_ref,
+        selector_expr,
+        opts,
+        write_lock_file,
+        None,
+    )
+}
+
 // === `nix eval` ===
 
 fn cmd_eval(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
@@ -469,28 +673,14 @@ fn cmd_build(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
             let req_outs = parse_installable_outputs(&inst)?;
             let selector =
                 build_flake_candidate_selector(&inst, InstallableKind::Build, &rt.config.system);
-            let (_resolved, res) = resolve_and_eval_flake_expr(
+            let (_resolved, paths) = resolve_and_eval_flake_drv_paths(
                 &rt,
                 &inst.flake_ref,
                 &selector,
                 &opts,
                 true,
-                true,
-                EvalOutputMode::ExtractDrvPaths,
             )?;
-            if !res.errors.is_empty() {
-                return Err(format_eval_errors(&res));
-            }
-            let json_str = value_as_string(
-                res.value
-                    .as_ref()
-                    .ok_or_else(|| io::Error::other("no drv produced"))?,
-            )?;
-            let paths: Vec<String> = serde_json::from_str(&json_str)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            for p in paths {
-                let sp = StorePath::from_absolute_path(p.as_bytes())
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            for sp in paths {
                 targets.push((sp, req_outs.clone()));
             }
         }
@@ -499,8 +689,7 @@ fn cmd_build(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
     rt.release_eval_memory();
 
     if dry_run {
-        let drv_only: Vec<StorePath> = targets.iter().map(|(s, _)| s.clone()).collect();
-        let summary = rt.query_missing_derivations(&drv_only)?;
+        let summary = rt.query_missing_derivations_with_outputs(&targets)?;
         if !summary.will_build.is_empty() {
             eprintln!("these {} derivations will be built:", summary.will_build.len());
             for d in &summary.will_build {
@@ -2369,11 +2558,12 @@ pub fn run_nix_daemon(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
         build_cores: (rt.config.cores > 0).then_some(rt.config.cores),
         print_build_logs: opts.print_build_logs,
     };
-    let daemon_io = Arc::new(nix_daemon::SnixDaemon::with_local_store(
+    let daemon_io = Arc::new(nix_daemon::SnixDaemon::with_local_store_concurrency(
         rt.local_store.clone(),
         rt.build_service.clone(),
         vec![],
         sched_cfg,
+        rt.config.max_jobs,
     ));
 
     if stdio_mode {
@@ -2689,5 +2879,118 @@ mod tests {
             .expect_err("BuildPaths returning status 0 must fail");
         assert!(err.to_string().contains("status 0"), "err: {err}");
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn flake_drv_eval_cache_hits_and_invalidates_on_change_flag_or_deleted_drv() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_root = tmp.path().join("root");
+        let flake_dir = tmp.path().join("flake");
+        let cache_dir = tmp.path().join("eval-cache");
+        std::fs::create_dir_all(&flake_dir).unwrap();
+
+        let write_flake = |tag: &str| {
+            std::fs::write(
+                flake_dir.join("flake.nix"),
+                format!(
+                    r#"{{
+  outputs = {{ self }}: {{
+    packages.x86_64-linux.default = derivation {{
+      name = "cache-test-{tag}";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ "-c" "echo {tag} > $out" ];
+    }};
+  }};
+}}"#
+                ),
+            )
+            .unwrap();
+        };
+        write_flake("v1");
+
+        let mut opts = CommonOpts {
+            store_override: Some(store_root.display().to_string()),
+            options: vec![(
+                "system".to_string(),
+                "x86_64-linux".to_string(),
+            )],
+            ..Default::default()
+        };
+        let rt = RnixRuntime::new_local(&opts).unwrap();
+        let flake_ref = format!("path:{}", flake_dir.display());
+        let selector = r#"flake.packages."x86_64-linux".default"#;
+
+        // 1. Cold miss creates cache entry and persists `.drv`.
+        let (_, paths1) = resolve_and_eval_flake_drv_paths_with_cache_dir(
+            &rt,
+            &flake_ref,
+            selector,
+            &opts,
+            false,
+            Some(&cache_dir),
+        )
+        .unwrap();
+        assert_eq!(paths1.len(), 1);
+        let cache_entries_1: Vec<_> = std::fs::read_dir(&cache_dir).unwrap().flatten().collect();
+        assert_eq!(cache_entries_1.len(), 1);
+
+        // Corrupt the cache file content cleanly ONLY after testing hit, or verify hit returns exact drv:
+        // Replace flake.nix? No! First verify deleting nothing still hits cache even if we verify drv still valid:
+        let (_, paths2) = resolve_and_eval_flake_drv_paths_with_cache_dir(
+            &rt,
+            &flake_ref,
+            selector,
+            &opts,
+            false,
+            Some(&cache_dir),
+        )
+        .unwrap();
+        assert_eq!(paths2, paths1);
+
+        // 2. `--no-eval-cache` forces fresh evaluation (and ignores/bypasses cache).
+        opts.no_eval_cache = true;
+        let (_, paths_nocache) = resolve_and_eval_flake_drv_paths_with_cache_dir(
+            &rt,
+            &flake_ref,
+            selector,
+            &opts,
+            false,
+            Some(&cache_dir),
+        )
+        .unwrap();
+        assert_eq!(paths_nocache, paths1);
+        opts.no_eval_cache = false;
+
+        // 3. Deleting the cached `.drv` from disk invalidates the cache hit and triggers re-evaluation + rewrite.
+        let disk_drv = rt.local_store.real_path(&paths1[0]);
+        assert!(disk_drv.exists());
+        std::fs::remove_file(&disk_drv).unwrap();
+        let (_, paths_rebuilt) = resolve_and_eval_flake_drv_paths_with_cache_dir(
+            &rt,
+            &flake_ref,
+            selector,
+            &opts,
+            false,
+            Some(&cache_dir),
+        )
+        .unwrap();
+        assert_eq!(paths_rebuilt, paths1);
+        assert!(disk_drv.exists(), "miss recovery must re-persist `.drv` to disk");
+
+        // 4. Changing source produces a different cache key and a different derivation path.
+        write_flake("v2");
+        let (_, paths_v2) = resolve_and_eval_flake_drv_paths_with_cache_dir(
+            &rt,
+            &flake_ref,
+            selector,
+            &opts,
+            false,
+            Some(&cache_dir),
+        )
+        .unwrap();
+        assert_ne!(paths_v2, paths1);
+        let cache_entries_2: Vec<_> = std::fs::read_dir(&cache_dir).unwrap().flatten().collect();
+        assert_eq!(cache_entries_2.len(), 2);
     }
 }

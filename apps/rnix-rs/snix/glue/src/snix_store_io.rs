@@ -56,11 +56,34 @@ impl SnixStoreIO {
         tokio_handle: tokio::runtime::Handle,
         hashed_mirrors: Vec<Url>,
     ) -> Self {
-        // TODO: make configurable
         let max_concurrent_jobs = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let max_concurrent_fetches = max_concurrent_jobs;
+        Self::new_with_concurrency(
+            blob_engine,
+            directory_service,
+            path_info_service,
+            nar_calculation_service,
+            build_service,
+            tokio_handle,
+            hashed_mirrors,
+            max_concurrent_jobs,
+            max_concurrent_jobs.max(8),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_concurrency(
+        blob_engine: Arc<dyn BlobEngine>,
+        directory_service: Arc<dyn DirectoryService>,
+        path_info_service: Arc<dyn PathInfoService>,
+        nar_calculation_service: Arc<dyn NarCalculationService>,
+        build_service: Arc<dyn BuildService>,
+        tokio_handle: tokio::runtime::Handle,
+        hashed_mirrors: Vec<Url>,
+        max_concurrent_jobs: usize,
+        max_concurrent_fetches: usize,
+    ) -> Self {
         Self {
             scheduler: Arc::new(BuildScheduler::new(
                 blob_engine,

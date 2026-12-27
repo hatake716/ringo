@@ -16,7 +16,7 @@ use serde_json::{Value as JsonValue, json};
 use snix_build_glue::fetchers::format_nix_timestamp;
 use snix_glue::flakes::installable::FlakeInstallable;
 
-use crate::nix2::{resolve_and_eval_flake_expr, run_nix2};
+use crate::nix2::{resolve_and_eval_flake_drv_paths, resolve_and_eval_flake_expr, run_nix2};
 use crate::runtime::{
     CommonOpts, EvalOutputMode, RnixRuntime, format_eval_errors, try_parse_common_flag,
     value_as_string,
@@ -287,29 +287,18 @@ pub fn run_nixos_rebuild(args: &[String]) -> io::Result<()> {
             "building the system configuration (flake: '{}#nixosConfigurations.{host}.config.system.build.{build_attr}')...",
             inst.flake_ref
         );
-        let (_resolved, res) = resolve_and_eval_flake_expr(
+        let (_resolved, paths) = resolve_and_eval_flake_drv_paths(
             &rt,
             &inst.flake_ref,
             &selector,
             &opts,
             true,
-            true,
-            EvalOutputMode::ExtractDrvPaths,
         )?;
-        if !res.errors.is_empty() {
-            return Err(format_eval_errors(&res));
-        }
-        let paths: Vec<String> = serde_json::from_str(&value_as_string(
-            res.value
-                .as_ref()
-                .ok_or_else(|| io::Error::other("flake evaluation produced no derivation"))?,
-        )?)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let first = paths
             .first()
+            .cloned()
             .ok_or_else(|| io::Error::other("nixosConfigurations produced no derivation"))?;
-        StorePath::from_absolute_path(first.as_bytes())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        first
     } else {
         // Classic `<nixpkgs/nixos>` mode
         let attr_q = serde_json::to_string(build_attr).unwrap();

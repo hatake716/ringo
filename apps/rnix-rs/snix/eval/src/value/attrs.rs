@@ -255,7 +255,7 @@ impl NixAttrs {
                 AttrsRep::Map { attrs, pos }.into()
             }
 
-            // Plain merge of maps.
+            // Plain merge of maps, sizing both `attrs` and `pos` to the smaller side.
             (
                 AttrsRep::Map {
                     attrs: mut m1,
@@ -266,31 +266,40 @@ impl NixAttrs {
                     pos: p2,
                 },
             ) => {
-                let pos = match (p1, p2) {
-                    (None, None) => None,
-                    (None, Some(p2)) => Some(p2),
-                    (Some(mut p1), p2_opt) => {
-                        // Keys present in RHS override LHS (and clear any stale LHS span
-                        // even when the RHS key has no recorded position).
-                        for key in m2.keys() {
-                            p1.remove(key);
+                if m1.len() >= m2.len() {
+                    let pos = match (p1, p2) {
+                        (None, None) => None,
+                        (None, Some(p2)) => Some(p2),
+                        (Some(mut p1), p2_opt) => {
+                            for key in m2.keys() {
+                                p1.remove(key);
+                            }
+                            if let Some(p2) = p2_opt {
+                                p1.extend(*p2);
+                            }
+                            (!p1.is_empty()).then_some(p1)
                         }
-                        if let Some(p2) = p2_opt {
-                            p1.extend(*p2);
-                        }
-                        (!p1.is_empty()).then_some(p1)
-                    }
-                };
-                let map = if m1.len() >= m2.len() {
+                    };
                     m1.extend(m2);
-                    m1
+                    AttrsRep::Map { attrs: m1, pos }.into()
                 } else {
+                    let pos = match (p1, p2) {
+                        (None, p2_opt) => p2_opt,
+                        (Some(p1), p2_opt) => {
+                            let mut p2 = p2_opt.unwrap_or_default();
+                            for (key, span) in *p1 {
+                                if !m2.contains_key(&key) {
+                                    p2.insert(key, span);
+                                }
+                            }
+                            (!p2.is_empty()).then_some(p2)
+                        }
+                    };
                     for (key, val) in m1.into_iter() {
                         m2.entry(key).or_insert(val);
                     }
-                    m2
-                };
-                AttrsRep::Map { attrs: map, pos }.into()
+                    AttrsRep::Map { attrs: m2, pos }.into()
+                }
             }
 
             // Cases handled above by the borrowing match:

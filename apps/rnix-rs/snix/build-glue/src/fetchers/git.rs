@@ -126,6 +126,7 @@ async fn prepare_git_checkout(
 
     let local_path = resolve_local_path(&args.url);
     let mut dirty = false;
+    let mut max_dirty_mtime: i64 = 0;
 
     // Determine whether we can inspect a local working tree directly (when no explicit rev/ref is requested).
     let (repo_dir, checkout_dir) = if let Some(ref local) = local_path
@@ -149,6 +150,11 @@ async fn prepare_git_checkout(
                     std::fs::create_dir_all(parent).map_err(FetcherError::Io)?;
                 }
                 let meta = std::fs::symlink_metadata(&src).map_err(FetcherError::Io)?;
+                if let Ok(mtime) = meta.modified()
+                    && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
+                {
+                    max_dirty_mtime = max_dirty_mtime.max(dur.as_secs() as i64);
+                }
                 if meta.file_type().is_symlink() {
                     let target = std::fs::read_link(&src).map_err(FetcherError::Io)?;
                     std::os::unix::fs::symlink(target, &dst).map_err(FetcherError::Io)?;
@@ -231,17 +237,17 @@ async fn prepare_git_checkout(
         run_git(Some(&repo_dir), &["rev-parse", "HEAD"]).await?
     };
     let short_rev = rev.chars().take(7).collect::<String>();
+    // Dirty trees must derive a deterministic timestamp from HEAD/tracked mtimes rather than wall-clock now(),
+    // so unchanged dirty working trees produce stable flake `lastModified` / eval cache keys across invocations.
+    let head_commit_time: i64 = run_git(Some(&repo_dir), &["show", "-s", "--format=%ct", "HEAD"])
+        .await
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
     let last_modified: i64 = if dirty {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0)
+        head_commit_time.max(max_dirty_mtime)
     } else {
-        run_git(Some(&repo_dir), &["show", "-s", "--format=%ct", "HEAD"])
-            .await
-            .ok()
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0)
+        head_commit_time
     };
     let rev_count: i64 = if dirty || args.shallow {
         0
@@ -551,4 +557,68 @@ where
         submodules: meta.submodules,
         dirty: meta.dirty,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dirty_local_git_last_modified_is_deterministic_across_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let git_ok = |args: &[&str], envs: &[(&str, &str)]| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.current_dir(&repo_dir).args(args);
+            for (k, v) in envs {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        git_ok(&["init", "--quiet"], &[]);
+        git_ok(&["config", "user.name", "RNIX Test"], &[]);
+        git_ok(&["config", "user.email", "test@example.com"], &[]);
+        std::fs::write(repo_dir.join("a.txt"), "initial\n").unwrap();
+        git_ok(&["add", "a.txt"], &[]);
+        git_ok(
+            &["commit", "--quiet", "-m", "initial"],
+            &[
+                ("GIT_AUTHOR_DATE", "1700000000 +0000"),
+                ("GIT_COMMITTER_DATE", "1700000000 +0000"),
+            ],
+        );
+
+        // Dirty the tracked file so `dirty == true`.
+        std::fs::write(repo_dir.join("a.txt"), "modified\n").unwrap();
+
+        let args = GitFetchArgs {
+            url: format!("file://{}", repo_dir.display()),
+            rev: None,
+            r#ref: None,
+            submodules: false,
+            shallow: false,
+            all_refs: false,
+            export_ignore: false,
+            exp_nar_sha256: None,
+        };
+
+        let (_tmp1, _dir1, meta1) = prepare_git_checkout(&args).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let (_tmp2, _dir2, meta2) = prepare_git_checkout(&args).await.unwrap();
+
+        assert!(meta1.dirty);
+        assert!(meta2.dirty);
+        assert!(meta1.last_modified >= 1_700_000_000);
+        assert_eq!(meta1.last_modified, meta2.last_modified);
+        assert_eq!(meta1.last_modified_date, meta2.last_modified_date);
+    }
 }

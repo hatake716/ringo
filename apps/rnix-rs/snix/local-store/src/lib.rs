@@ -8,7 +8,7 @@ pub mod gc;
 pub mod materializer;
 pub mod profiles;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -233,19 +233,31 @@ impl LocalNixStore {
             ca: None,
         };
 
-        self.db.register_valid_path(&DbPathRecord {
-            store_path: drv_path.clone(),
-            nar_sha256,
-            nar_size,
-            registration_time: 0,
-            deriver: None,
-            ultimate: true,
-            signatures: vec![],
-            ca: None,
-            references,
-        })?;
-        self.db.register_derivation_outputs(drv_path, outputs)?;
+        self.db
+            .register_valid_path_with_outputs(
+                &DbPathRecord {
+                    store_path: drv_path.clone(),
+                    nar_sha256,
+                    nar_size,
+                    registration_time: 0,
+                    deriver: None,
+                    ultimate: true,
+                    signatures: vec![],
+                    ca: None,
+                    references,
+                },
+                outputs,
+            )?;
         Ok(meta)
+    }
+
+    /// Batch-check which paths in `paths` are registered in SQLite and present on disk.
+    pub fn query_valid_paths_batch(&self, paths: &[StorePath]) -> io::Result<HashSet<StorePath>> {
+        let db_valid = self.db.query_valid_paths_set(paths)?;
+        Ok(db_valid
+            .into_iter()
+            .filter(|sp| self.real_path(sp).symlink_metadata().is_ok())
+            .collect())
     }
 }
 
@@ -435,10 +447,10 @@ impl PathInfoService for LocalNixStore {
     }
 
     async fn has(&self, digest: [u8; 20]) -> Result<bool, PathInfoError> {
-        let Some(rec) = self.db.query_path_from_hash_part(&digest)? else {
+        let Some(sp) = self.db.query_path_from_hash_part_only(&digest)? else {
             return Ok(false);
         };
-        Ok(self.real_path(&rec.store_path).symlink_metadata().is_ok())
+        Ok(self.real_path(&sp).symlink_metadata().is_ok())
     }
 
     async fn put(&self, path_info: PathInfo) -> Result<PathInfo, PathInfoError> {

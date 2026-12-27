@@ -296,17 +296,14 @@ fn write_fs_to_nar_node<W: Write>(
     ))
 }
 
-/// Best-effort recursive removal making directories/files writable first.
+/// Best-effort recursive removal making directories writable before removing children.
+///
+/// Never calls `set_permissions` on symlinks or files so external symlink targets are untouched.
 fn remove_tree_best_effort(path: &Path) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
-    if meta.file_type().is_symlink() || meta.is_file() {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
-        let _ = fs::remove_file(path);
-        return;
-    }
-    if meta.is_dir() {
+    if meta.file_type().is_dir() {
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
         if let Ok(rd) = fs::read_dir(path) {
             for entry in rd.flatten() {
@@ -314,6 +311,8 @@ fn remove_tree_best_effort(path: &Path) {
             }
         }
         let _ = fs::remove_dir(path);
+    } else {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -674,5 +673,30 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, NarIngestionError::HashMismatch { .. }));
         assert!(!dst_bad.exists());
+    }
+
+    #[test]
+    fn test_remove_tree_best_effort_preserves_symlink_target_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target_dir = tmp.path().join("target-dir");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join("file"), b"x").unwrap();
+        fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let scratch = tmp.path().join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        symlink(&target_dir, scratch.join("link")).unwrap();
+
+        remove_tree_best_effort(&scratch);
+        assert!(!scratch.exists());
+        assert_eq!(
+            fs::symlink_metadata(&target_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+        let _ = fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o755));
     }
 }

@@ -341,24 +341,70 @@ pub fn commit_path_to_store(
     res
 }
 
-/// Recursively add owner write permission and remove a store path tree (used by GC and cleanup).
+/// Recursively remove a staging or store path tree without following symlinks.
+///
+/// Only directories need `chmod 0755` so entries inside them can be unlinked;
+/// regular files and symlinks are unlinked directly without `set_permissions`,
+/// because POSIX `chmod(2)` follows symlinks and would otherwise mutate external
+/// `/nix/store` targets during staging cleanup.
 pub fn make_writable_and_remove(path: &Path) -> io::Result<()> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    if meta.file_type().is_symlink() || meta.is_file() {
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
-        std::fs::remove_file(path)?;
-        return Ok(());
-    }
-    if meta.is_dir() {
+    if meta.file_type().is_dir() {
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
         for entry in std::fs::read_dir(path)? {
             make_writable_and_remove(&entry?.path())?;
         }
         std::fs::remove_dir(path)?;
+    } else {
+        std::fs::remove_file(path)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_make_writable_and_remove_preserves_symlink_target_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target_dir = tmp.path().join("protected-dir");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(target_dir.join("inner"), b"keep").unwrap();
+        let target_bin = tmp.path().join("protected-bin");
+        std::fs::write(&target_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&target_bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let staging = tmp.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        symlink(&target_dir, staging.join("dir-link")).unwrap();
+        symlink(&target_bin, staging.join("bin-link")).unwrap();
+
+        make_writable_and_remove(&staging).unwrap();
+        assert!(!staging.exists());
+        assert_eq!(
+            std::fs::symlink_metadata(&target_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&target_bin)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+        // Restore write bit so tempdir drops cleanly under any UID.
+        let _ = std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&target_bin, std::fs::Permissions::from_mode(0o644));
+    }
 }

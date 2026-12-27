@@ -11,7 +11,7 @@ use futures::{
 };
 use hashbrown::HashMap;
 use nix_compat::{
-    derivation::{Derivation, OutputHash, OutputHashMode, OutputName, UnverifiedDerivation},
+    derivation::{OutputHash, OutputHashMode, OutputName, UnverifiedDerivation},
     narinfo::VerifyingKey,
     nixhash::{CAHash, HashAlgo, NixHash, NixHashDigester},
     store_path::{STORE_DIR_WITH_SLASH, StorePath, StorePathNameBuf, StorePathRef},
@@ -48,8 +48,12 @@ type DynamicFetcher = Fetcher<
 >;
 
 type FetchSingleFlight = SingleFlight<StorePath, Result<PathMetadata, Arc<io::Error>>>;
+type SubstituteSingleFlight =
+    SingleFlight<StorePath, Result<Option<PathMetadata>, Arc<io::Error>>>;
 type DerivationSingleFlight =
     SingleFlight<StorePath, Result<Arc<HashMap<StorePath, PathMetadata>>, Arc<io::Error>>>;
+
+const MAX_DRV_CACHE_ENTRIES: usize = 65_536;
 
 /// Runtime configuration for [`BuildScheduler`] (binary caches, signature verification, build cores).
 #[derive(Debug, Clone, Default)]
@@ -90,7 +94,9 @@ pub struct BuildScheduler {
     concurrent_builds: Arc<Semaphore>,
     concurrent_fetches: Arc<Semaphore>,
     in_flight_fetches: FetchSingleFlight,
+    in_flight_substitutions: SubstituteSingleFlight,
     in_flight_derivations: DerivationSingleFlight,
+    drv_cache: RwLock<HashMap<StorePath, Arc<UnverifiedDerivation>>>,
     max_concurrent_inputs: usize,
 }
 
@@ -126,7 +132,9 @@ impl BuildScheduler {
             concurrent_builds: Arc::new(Semaphore::new(max_concurrent_jobs.max(1))),
             concurrent_fetches: Arc::new(Semaphore::new(max_concurrent_fetches.max(1))),
             in_flight_fetches: SingleFlight::default(),
+            in_flight_substitutions: SingleFlight::default(),
             in_flight_derivations: SingleFlight::default(),
+            drv_cache: RwLock::new(HashMap::new()),
             max_concurrent_inputs: max_concurrent_jobs.max(16),
         }
     }
@@ -156,6 +164,35 @@ impl BuildScheduler {
             out.insert(sp, pi);
         }
         Ok(out)
+    }
+
+    /// Deduplicate binary cache substitution per store path across concurrent DAG branches.
+    async fn try_substitute_store_path_metadata_dedup(
+        self: &Arc<Self>,
+        store_path: &StorePath,
+    ) -> io::Result<Option<PathMetadata>> {
+        let cfg = self.config();
+        if cfg.substituters.is_empty() {
+            return Ok(None);
+        }
+        let this = Arc::clone(self);
+        let sp = store_path.clone();
+        self.in_flight_substitutions
+            .execute(store_path, move || async move {
+                if let Some(meta) = this
+                    .path_info_service
+                    .get_metadata(*sp.digest())
+                    .await
+                    .map_err(|e| Arc::new(io::Error::other(e)))?
+                {
+                    return Ok(Some(meta));
+                }
+                this.try_substitute_store_path_metadata(&sp)
+                    .await
+                    .map_err(Arc::new)
+            })
+            .await
+            .map_err(|e| io::Error::new(e.kind(), e.to_string()))
     }
 
     /// Try to substitute a store path (and its transitive closure) from configured binary caches,
@@ -242,7 +279,7 @@ impl BuildScheduler {
                 .await
                 .map(Some),
             (_, _) => {
-                self.try_substitute_store_path_metadata(&store_path.to_owned())
+                self.try_substitute_store_path_metadata_dedup(&store_path.to_owned())
                     .await
             }
         }
@@ -329,19 +366,16 @@ impl BuildScheduler {
         drv_path: StorePath,
     ) -> BoxFuture<'a, io::Result<PathMetadata>> {
         async move {
+            let drv = self.load_derivation_arc(&drv_path).await?;
+            let target_owned = target_store_path.to_owned();
+            let req_outs: Option<BTreeSet<OutputName>> = drv
+                .outputs()
+                .iter()
+                .find(|(_, sp)| *sp == &target_owned)
+                .map(|(name, _)| BTreeSet::from([name.clone()]));
             let outputs_map = self
-                .in_flight_derivations
-                .execute(&drv_path.clone(), move || {
-                    let this = self.clone();
-                    async move {
-                        this.execute_derivation(&drv_path)
-                            .await
-                            .map(Arc::new)
-                            .map_err(Arc::new)
-                    }
-                })
-                .await
-                .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
+                .realize_drv_arc_outputs(&drv_path, drv, req_outs.as_ref(), false)
+                .await?;
 
             outputs_map.get(target_store_path).cloned().ok_or_else(|| {
                 io::Error::other("derivation execution did not produce requested store path")
@@ -350,19 +384,27 @@ impl BuildScheduler {
         .boxed()
     }
 
+    /// Realize only the specified `requested_outputs` (or all outputs when `None` or empty) of
+    /// `drv_path`, returning [`PathMetadata`] without ingesting into castore memory.
+    pub async fn realize_derivation_outputs_metadata_for(
+        self: &Arc<Self>,
+        drv_path: &StorePath,
+        requested_outputs: Option<&BTreeSet<OutputName>>,
+        check_mode: bool,
+    ) -> io::Result<HashMap<StorePath, PathMetadata>> {
+        let drv = self.load_derivation_arc(drv_path).await?;
+        self.realize_drv_arc_outputs(drv_path, drv, requested_outputs, check_mode)
+            .await
+    }
+
     /// Zero-RAM variant of [`Self::realize_derivation_outputs`] returning [`PathMetadata`].
     pub async fn realize_derivation_outputs_metadata(
         self: &Arc<Self>,
         drv_path: &StorePath,
         check_mode: bool,
     ) -> io::Result<HashMap<StorePath, PathMetadata>> {
-        if check_mode {
-            let (drv, direct_inputs) = self.collect_direct_inputs_any(drv_path).await?;
-            return self
-                .execute_unverified_derivation_with_inputs(drv_path, drv, direct_inputs, true)
-                .await;
-        }
-        self.execute_derivation(drv_path).await
+        self.realize_derivation_outputs_metadata_for(drv_path, None, check_mode)
+            .await
     }
 
     /// Realize all (or selected) outputs of a derivation registered in `known_paths` (or stored as a `.drv` in `path_info_service`).
@@ -384,19 +426,7 @@ impl BuildScheduler {
         drv: UnverifiedDerivation,
         check_mode: bool,
     ) -> io::Result<HashMap<StorePath, PathMetadata>> {
-        let mut direct_inputs: Vec<StorePath> = drv.input_sources().iter().cloned().collect();
-        for (input_drv_path, outs) in drv.input_derivations() {
-            let input_drv = self.load_derivation(input_drv_path).await?;
-            for out_name in outs {
-                let sp = input_drv.outputs().get(out_name).ok_or_else(|| {
-                    io::Error::other(format!(
-                        "missing output {out_name} in input drv {input_drv_path}"
-                    ))
-                })?;
-                direct_inputs.push(sp.clone());
-            }
-        }
-        self.execute_unverified_derivation_with_inputs(drv_path, drv, direct_inputs, check_mode)
+        self.realize_drv_arc_outputs(drv_path, Arc::new(drv), None, check_mode)
             .await
     }
 
@@ -413,21 +443,38 @@ impl BuildScheduler {
         self.resolve_metadata_map_to_path_info(meta_map).await
     }
 
-    /// Load a derivation either from `known_paths`, directly from the local `/nix/store/<drv>` file,
-    /// or by reading its ATerm `.drv` file from `path_info_service` + `blob_engine`.
-    pub async fn load_derivation(&self, drv_path: &StorePath) -> io::Result<UnverifiedDerivation> {
+    fn cache_derivation_arc(
+        &self,
+        drv_path: &StorePath,
+        drv: UnverifiedDerivation,
+    ) -> Arc<UnverifiedDerivation> {
+        let arc = Arc::new(drv);
+        let mut cache = self.drv_cache.write();
+        if cache.len() >= MAX_DRV_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(drv_path.clone(), Arc::clone(&arc));
+        arc
+    }
+
+    /// Load a cached `Arc<UnverifiedDerivation>` from memory, `known_paths`, disk, or castore.
+    async fn load_derivation_arc(&self, drv_path: &StorePath) -> io::Result<Arc<UnverifiedDerivation>> {
+        if let Some(cached) = self.drv_cache.read().get(drv_path).cloned() {
+            return Ok(cached);
+        }
         if let Some(drv) = self.known_paths.read().get_drv_by_drvpath(&drv_path.as_ref()) {
-            return Ok(drv.as_unverified().clone());
+            return Ok(self.cache_derivation_arc(drv_path, drv.as_unverified().clone()));
         }
         if let Some(store_dir) = self.path_info_service.local_store_dir() {
             let disk_path = store_dir.join(drv_path.to_string());
             if let Ok(bytes) = tokio::fs::read(&disk_path).await {
-                return UnverifiedDerivation::from_aterm_bytes(&bytes).map_err(|e| {
+                let drv = UnverifiedDerivation::from_aterm_bytes(&bytes).map_err(|e| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("failed to parse derivation {drv_path}: {e:?}"),
                     )
-                });
+                })?;
+                return Ok(self.cache_derivation_arc(drv_path, drv));
             }
         }
         let pi = self
@@ -455,34 +502,78 @@ impl BuildScheduler {
             })?;
         let mut bytes = Vec::with_capacity(size as usize);
         reader.read_to_end(&mut bytes).await?;
-        UnverifiedDerivation::from_aterm_bytes(&bytes).map_err(|e| {
+        let drv = UnverifiedDerivation::from_aterm_bytes(&bytes).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("failed to parse derivation {drv_path}: {e:?}"),
             )
-        })
+        })?;
+        Ok(self.cache_derivation_arc(drv_path, drv))
     }
 
-    /// Recursively collect missing derivations / store paths for `QueryMissing` and `--dry-run`.
-    pub async fn query_missing_for_derivations(
+    /// Load a derivation either from `drv_cache`, `known_paths`, directly from the local `/nix/store/<drv>` file,
+    /// or by reading its ATerm `.drv` file from `path_info_service` + `blob_engine`.
+    pub async fn load_derivation(&self, drv_path: &StorePath) -> io::Result<UnverifiedDerivation> {
+        Ok((*self.load_derivation_arc(drv_path).await?).clone())
+    }
+
+    /// Collect missing derivations for `QueryMissing` / `--dry-run`, scoped to `requested_outputs` per target.
+    ///
+    /// Tracks checked output sets per derivation so shared dependencies with multiple requested
+    /// outputs are inspected incrementally without re-expanding `input_derivations`, and unrequested
+    /// outputs (such as `-debug` or `-doc`) never trigger false missing builds.
+    pub async fn query_missing_for_derivations_with_outputs(
         &self,
-        drv_paths: &[StorePath],
+        targets: &[(StorePath, Option<BTreeSet<OutputName>>)],
     ) -> io::Result<MissingPathsSummary> {
         let mut summary = MissingPathsSummary::default();
-        let mut visited_drvs: HashSet<StorePath> = HashSet::new();
-        let mut queue: VecDeque<StorePath> = drv_paths.iter().cloned().collect();
+        // `None` means all outputs of that derivation were already checked; `Some(set)` tracks checked names.
+        let mut checked_outputs: HashMap<StorePath, Option<BTreeSet<OutputName>>> = HashMap::new();
+        let mut will_build_set: HashSet<StorePath> = HashSet::new();
+        let mut unknown_set: HashSet<StorePath> = HashSet::new();
+        let mut queue: VecDeque<(StorePath, Option<BTreeSet<OutputName>>)> =
+            targets.iter().cloned().collect();
 
-        while let Some(drv_path) = queue.pop_front() {
-            if !visited_drvs.insert(drv_path.clone()) {
-                continue;
-            }
-            let Ok(drv) = self.load_derivation(&drv_path).await else {
-                summary.unknown.push(drv_path);
+        while let Some((drv_path, req_outs)) = queue.pop_front() {
+            let need_all = req_outs.as_ref().is_none_or(BTreeSet::is_empty);
+            let new_req_outs: Option<BTreeSet<OutputName>> = match checked_outputs.get_mut(&drv_path) {
+                Some(None) => continue,
+                Some(Some(prev)) => {
+                    if need_all {
+                        checked_outputs.insert(drv_path.clone(), None);
+                        None
+                    } else {
+                        let req = req_outs.unwrap();
+                        let diff: BTreeSet<OutputName> = req.difference(prev).cloned().collect();
+                        if diff.is_empty() {
+                            continue;
+                        }
+                        prev.extend(diff.iter().cloned());
+                        Some(diff)
+                    }
+                }
+                None => {
+                    if need_all {
+                        checked_outputs.insert(drv_path.clone(), None);
+                        None
+                    } else {
+                        let req = req_outs.unwrap();
+                        checked_outputs.insert(drv_path.clone(), Some(req.clone()));
+                        Some(req)
+                    }
+                }
+            };
+
+            let Ok(drv) = self.load_derivation_arc(&drv_path).await else {
+                if unknown_set.insert(drv_path.clone()) {
+                    summary.unknown.push(drv_path);
+                }
                 continue;
             };
 
+            let outputs_to_check = select_output_paths(&drv, new_req_outs.as_ref())?;
             let mut all_valid = true;
-            for out_sp in drv.outputs().store_paths() {
+            for (_, out_sp) in outputs_to_check {
                 if !self
                     .path_info_service
                     .has(*out_sp.digest())
@@ -492,90 +583,158 @@ impl BuildScheduler {
                     all_valid = false;
                 }
             }
-            if !all_valid {
+            if !all_valid && will_build_set.insert(drv_path.clone()) {
                 summary.will_build.push(drv_path.clone());
-                for input_drv in drv.input_derivations().keys() {
-                    queue.push_back(input_drv.clone());
+                for (input_drv, outs) in drv.input_derivations() {
+                    queue.push_back((input_drv.clone(), Some(outs.clone())));
                 }
             }
         }
         Ok(summary)
     }
 
-    fn collect_direct_inputs(
+    /// Recursively collect missing derivations / store paths for `QueryMissing` and `--dry-run`.
+    pub async fn query_missing_for_derivations(
         &self,
-        drv_path: &StorePath,
-    ) -> io::Result<(Derivation, Vec<StorePath>)> {
-        let known_paths = self.known_paths.read();
-        let drv = known_paths
-            .get_drv_by_drvpath(&drv_path.as_ref())
-            .cloned()
-            .ok_or_else(|| io::Error::other(format!("missing input drv {drv_path}")))?;
-
-        let mut inputs = Vec::from_iter(drv.input_sources().iter().cloned());
-
-        for (input_drv_path, outs) in drv.input_derivations() {
-            let input_drv = known_paths
-                .get_drv_by_drvpath(&input_drv_path.as_ref())
-                .ok_or_else(|| io::Error::other(format!("missing input drv {input_drv_path}")))?;
-            for out_name in outs {
-                let sp = input_drv.outputs().get(out_name).ok_or_else(|| {
-                    io::Error::other(format!(
-                        "missing output {out_name} in input drv {input_drv_path}"
-                    ))
-                })?;
-                inputs.push(sp.clone());
-            }
-        }
-        Ok((drv, inputs))
+        drv_paths: &[StorePath],
+    ) -> io::Result<MissingPathsSummary> {
+        let targets: Vec<(StorePath, Option<BTreeSet<OutputName>>)> =
+            drv_paths.iter().map(|d| (d.clone(), None)).collect();
+        self.query_missing_for_derivations_with_outputs(&targets)
+            .await
     }
 
-    async fn collect_direct_inputs_any(
-        &self,
-        drv_path: &StorePath,
-    ) -> io::Result<(UnverifiedDerivation, Vec<StorePath>)> {
-        if let Ok((drv, inputs)) = self.collect_direct_inputs(drv_path) {
-            return Ok((drv.as_unverified().clone(), inputs));
+    fn realize_drv_arc_outputs_boxed(
+        self: Arc<Self>,
+        drv_path: StorePath,
+        drv: Arc<UnverifiedDerivation>,
+        requested_outputs: Option<BTreeSet<OutputName>>,
+        check_mode: bool,
+    ) -> BoxFuture<'static, io::Result<HashMap<StorePath, PathMetadata>>> {
+        async move {
+            self.realize_drv_arc_outputs(&drv_path, drv, requested_outputs.as_ref(), check_mode)
+                .await
         }
-        let drv = self.load_derivation(drv_path).await?;
-        let mut inputs: Vec<StorePath> = drv.input_sources().iter().cloned().collect();
-        for (input_drv_path, outs) in drv.input_derivations() {
-            let input_drv = self.load_derivation(input_drv_path).await?;
-            for out_name in outs {
-                let sp = input_drv.outputs().get(out_name).ok_or_else(|| {
-                    io::Error::other(format!(
-                        "missing output {out_name} in input drv {input_drv_path}"
-                    ))
-                })?;
-                inputs.push(sp.clone());
+        .boxed()
+    }
+
+    /// Realize `requested_outputs` (or all outputs when `None`/empty) of `drv`, checking local
+    /// availability and binary caches strictly for `requested_outputs` before falling back to
+    /// a `SingleFlight`-deduplicated local build with concurrent input realization.
+    async fn realize_drv_arc_outputs(
+        self: &Arc<Self>,
+        drv_path: &StorePath,
+        drv: Arc<UnverifiedDerivation>,
+        requested_outputs: Option<&BTreeSet<OutputName>>,
+        check_mode: bool,
+    ) -> io::Result<HashMap<StorePath, PathMetadata>> {
+        let target_outputs = select_output_paths(&drv, requested_outputs)?;
+
+        // Fast path: check ONLY requested outputs before reading any input `.drv` files.
+        let mut existing_targets = HashMap::with_capacity(target_outputs.len());
+        for (_, output_path) in &target_outputs {
+            if let Some(meta) = self
+                .path_info_service
+                .get_metadata(*output_path.digest())
+                .await
+                .map_err(io::Error::other)?
+            {
+                existing_targets.insert(output_path.clone(), meta);
             }
         }
-        Ok((drv, inputs))
+
+        if !check_mode && !target_outputs.is_empty() && existing_targets.len() == target_outputs.len() {
+            return Ok(existing_targets);
+        }
+
+        // Preserve native Fetch priority over FOD derivation execution when registered in KnownPaths.
+        if !check_mode && target_outputs.len() == 1 {
+            let only_sp = &target_outputs[0].1;
+            let native_fetch = self
+                .known_paths
+                .read()
+                .get_fetch_for_output_path(&only_sp.as_ref());
+            if let Some((name, fetch)) = native_fetch {
+                let meta = self.realize_fetch(only_sp.clone(), name, fetch).await?;
+                return Ok(HashMap::from([(only_sp.clone(), meta)]));
+            }
+        }
+
+        // Check `allowSubstitutes` and substitute ONLY missing requested outputs concurrently.
+        let cfg = self.config();
+        let allow_substitutes = drv
+            .environment()
+            .get("allowSubstitutes")
+            .map(|b| b.as_slice() != b"0" && b.as_slice() != b"false")
+            .unwrap_or(true);
+
+        if !check_mode && allow_substitutes && !cfg.substituters.is_empty() {
+            let missing_targets: Vec<StorePath> = target_outputs
+                .iter()
+                .filter_map(|(_, sp)| (!existing_targets.contains_key(sp)).then(|| sp.clone()))
+                .collect();
+
+            let mut substituted = existing_targets;
+            let mut all_subbed = true;
+            let mut sub_stream = stream::iter(missing_targets)
+                .map(|sp| {
+                    let this = Arc::clone(self);
+                    async move {
+                        let meta = this.try_substitute_store_path_metadata_dedup(&sp).await?;
+                        Ok::<_, io::Error>((sp, meta))
+                    }
+                })
+                .buffer_unordered(4);
+
+            while let Some(res) = sub_stream.next().await {
+                match res? {
+                    (sp, Some(meta)) => {
+                        substituted.insert(sp, meta);
+                    }
+                    (_, None) => {
+                        all_subbed = false;
+                        break;
+                    }
+                }
+            }
+            if all_subbed && substituted.len() == target_outputs.len() {
+                return Ok(substituted);
+            }
+        }
+
+        if check_mode {
+            return self.execute_local_build(drv_path, drv, true).await;
+        }
+
+        let this = Arc::clone(self);
+        let drv_owned = drv_path.clone();
+        let built_arc = self
+            .in_flight_derivations
+            .execute(drv_path, move || async move {
+                this.execute_local_build(&drv_owned, drv, false)
+                    .await
+                    .map(Arc::new)
+                    .map_err(Arc::new)
+            })
+            .await
+            .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
+
+        Ok((*built_arc).clone())
     }
 
     #[instrument(
-        skip(self),
+        skip(self, drv),
         fields(%drv_path, indicatif.pb_show=tracing::field::Empty),
         ret(level = Level::TRACE),
         err(level = Level::TRACE)
     )]
-    async fn execute_derivation(
+    async fn execute_local_build(
         self: &Arc<Self>,
         drv_path: &StorePath,
-    ) -> io::Result<HashMap<StorePath, PathMetadata>> {
-        let (drv, direct_inputs) = self.collect_direct_inputs_any(drv_path).await?;
-        self.execute_unverified_derivation_with_inputs(drv_path, drv, direct_inputs, false)
-            .await
-    }
-
-    async fn execute_unverified_derivation_with_inputs(
-        self: &Arc<Self>,
-        drv_path: &StorePath,
-        drv: UnverifiedDerivation,
-        direct_inputs: Vec<StorePath>,
+        drv: Arc<UnverifiedDerivation>,
         check_mode: bool,
     ) -> io::Result<HashMap<StorePath, PathMetadata>> {
-        // Check whether all outputs already exist in PathInfoService (metadata only)
+        // Check all outputs (needed for check_mode `--check` comparison and avoiding duplicate work).
         let mut existing_outputs = HashMap::new();
         for output_path in drv.outputs().store_paths() {
             if let Some(meta) = self
@@ -587,9 +746,7 @@ impl BuildScheduler {
                 existing_outputs.insert(output_path.clone(), meta);
             }
         }
-
-        if !check_mode && !existing_outputs.is_empty() && existing_outputs.len() == drv.outputs().len()
-        {
+        if !check_mode && !existing_outputs.is_empty() && existing_outputs.len() == drv.outputs().len() {
             return Ok(existing_outputs);
         }
 
@@ -598,63 +755,72 @@ impl BuildScheduler {
             build_cores: cfg.build_cores,
         };
 
-        // Check `allowSubstitutes` before attempting binary cache substitution
-        let allow_substitutes = drv
-            .environment()
-            .get("allowSubstitutes")
-            .map(|b| b.as_slice() != b"0" && b.as_slice() != b"false")
-            .unwrap_or(true);
-
-        if !check_mode && allow_substitutes && !cfg.substituters.is_empty() {
-            let mut substituted = existing_outputs.clone();
-            let mut all_subbed = true;
-            for output_path in drv.outputs().store_paths() {
-                if substituted.contains_key(output_path) {
-                    continue;
-                }
-                if let Some(meta) = self.try_substitute_store_path_metadata(output_path).await? {
-                    substituted.insert(output_path.clone(), meta);
-                } else {
-                    all_subbed = false;
-                    break;
-                }
-            }
-            if all_subbed && substituted.len() == drv.outputs().len() {
-                return Ok(substituted);
-            }
-        }
-
         let span = Span::current();
         span.pb_start();
         span.pb_set_style(&snix_tracing::PB_SPINNER_STYLE);
         span.pb_set_message(&format!("⏳Waiting for inputs {}", drv_path));
 
-        // Realize input derivations first if loaded from `.drv` on disk (not in known_paths)
-        for input_drv_path in drv.input_derivations().keys() {
-            let in_known = self
-                .known_paths
-                .read()
-                .get_drv_by_drvpath(&input_drv_path.as_ref())
-                .is_some();
-            if !in_known {
-                Box::pin(self.execute_derivation(input_drv_path)).await?;
-            }
+        enum DirectInputTask {
+            Source(StorePath),
+            DrvOutputs {
+                input_drv: StorePath,
+                outs: BTreeSet<OutputName>,
+            },
         }
 
-        let mut inputs_stream = stream::iter(direct_inputs.iter().cloned())
-            .map(|sp| async move {
-                let meta = Box::pin(self.realize_store_path_metadata(&sp.as_ref())).await?;
-                meta.ok_or_else(|| {
-                    io::Error::other(format!(
-                        "failed to realize direct input {sp} for {drv_path}"
-                    ))
-                })
+        let mut tasks = Vec::with_capacity(drv.input_sources().len() + drv.input_derivations().len());
+        for sp in drv.input_sources() {
+            tasks.push(DirectInputTask::Source(sp.clone()));
+        }
+        for (input_drv, outs) in drv.input_derivations() {
+            tasks.push(DirectInputTask::DrvOutputs {
+                input_drv: input_drv.clone(),
+                outs: outs.clone(),
+            });
+        }
+
+        // Realize all direct inputs concurrently, scoped cleanly to their requested output names
+        // and deduplicated via SingleFlight, BEFORE acquiring a build semaphore slot.
+        let mut direct_input_set: BTreeSet<StorePath> = BTreeSet::new();
+        let mut inputs_stream = stream::iter(tasks)
+            .map(|task| {
+                let this = Arc::clone(self);
+                let parent_drv = drv_path.clone();
+                async move {
+                    match task {
+                        DirectInputTask::Source(sp) => {
+                            let meta = Box::pin(this.realize_store_path_metadata(&sp.as_ref())).await?;
+                            meta.ok_or_else(|| {
+                                io::Error::other(format!(
+                                    "failed to realize direct input {sp} for {parent_drv}"
+                                ))
+                            })?;
+                            Ok::<Vec<StorePath>, io::Error>(vec![sp])
+                        }
+                        DirectInputTask::DrvOutputs { input_drv, outs } => {
+                            let in_drv_ast = this.load_derivation_arc(&input_drv).await?;
+                            let needed = select_output_paths(&in_drv_ast, Some(&outs))?;
+                            Arc::clone(&this)
+                                .realize_drv_arc_outputs_boxed(
+                                    input_drv,
+                                    in_drv_ast,
+                                    Some(outs),
+                                    false,
+                                )
+                                .await?;
+                            Ok(needed.into_iter().map(|(_, sp)| sp).collect())
+                        }
+                    }
+                }
             })
             .buffer_unordered(self.max_concurrent_inputs);
 
         while let Some(res) = inputs_stream.next().await {
-            res?;
+            for sp in res? {
+                direct_input_set.insert(sp);
+            }
         }
+        let direct_inputs: Vec<StorePath> = direct_input_set.into_iter().collect();
 
         let resolved_inputs = self.collect_input_closure_metadata(&direct_inputs).await?;
 
@@ -707,7 +873,7 @@ impl BuildScheduler {
         };
 
         let (build_request, drv_opts) = builder::derivation_into_build_request_from_metadata(
-            drv,
+            (*drv).clone(),
             &resolved_inputs,
             input_nodes.as_ref(),
             &builder_cfg,
@@ -1249,6 +1415,33 @@ impl BuildScheduler {
         }
 
         Ok(resolved_inputs)
+    }
+}
+
+/// Select `(OutputName, StorePath)` pairs requested from `drv` (`None` or empty means all outputs).
+fn select_output_paths(
+    drv: &UnverifiedDerivation,
+    requested_outputs: Option<&BTreeSet<OutputName>>,
+) -> io::Result<Vec<(OutputName, StorePath)>> {
+    match requested_outputs {
+        Some(names) if !names.is_empty() => {
+            let mut out = Vec::with_capacity(names.len());
+            for name in names {
+                let sp = drv.outputs().get(name).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("derivation has no output '{name}'"),
+                    )
+                })?;
+                out.push((name.clone(), sp.clone()));
+            }
+            Ok(out)
+        }
+        _ => Ok(drv
+            .outputs()
+            .iter()
+            .map(|(n, p)| (n.clone(), p.clone()))
+            .collect()),
     }
 }
 
@@ -1920,5 +2113,283 @@ mod tests {
             summary.will_build,
             vec![missing_drv.drv_path().to_owned()]
         );
+    }
+
+    #[tokio::test]
+    async fn requested_outputs_ignores_missing_unrequested_output() {
+        use nix_compat::derivation::{DerivationBuilder, OutputsBuilder};
+        use snix_store::path_info::PathInfo;
+        use snix_store::pathinfoservice::MockPathInfoService;
+
+        let debug_name = OutputName::try_from("debug".to_string()).unwrap();
+        let mut kp = KnownPaths::default();
+        let mut b = DerivationBuilder::default();
+        b.command = ":".into();
+        b.system = "x86_64-linux".into();
+        b.outputs = OutputsBuilder::InputAddressed(BTreeSet::from([
+            OutputName::out(),
+            debug_name.clone(),
+        ]));
+        b.environment.insert("name".into(), "multi-out".into());
+        b.environment.insert("builder".into(), ":".into());
+        b.environment.insert("system".into(), "x86_64-linux".into());
+        b.environment.insert("outputs".into(), "out debug".into());
+        let drv = kp
+            .add_derivation(StorePathName::from_str("multi-out").unwrap(), b)
+            .unwrap()
+            .clone();
+
+        let out_sp = drv.outputs().get(&OutputName::out()).unwrap().clone();
+        let debug_sp = drv.outputs().get(&debug_name).unwrap().clone();
+
+        let mock_build = MockBuildService::new();
+        let build_count = mock_build.build_count.clone();
+        let (scheduler, _) = setup_scheduler(Arc::new(mock_build)).await;
+
+        // Register `.drv` in path_info_service? Put into drv_cache / disk or Mock: here we seed `known_paths` OR write `out` only.
+        *scheduler.known_paths.write() = kp;
+        scheduler
+            .path_info_service
+            .put(PathInfo {
+                store_path: out_sp.clone(),
+                node: Node::Directory {
+                    digest: Directory::default().digest(),
+                    size: 0,
+                },
+                references: vec![],
+                nar_size: 0,
+                nar_sha256: [0; 32],
+                signatures: vec![],
+                deriver: None,
+                ca: None,
+            })
+            .await
+            .unwrap();
+        // `debug_sp` intentionally absent!
+
+        let only_out = BTreeSet::from([OutputName::out()]);
+        let meta = scheduler
+            .realize_derivation_outputs_metadata_for(drv.drv_path(), Some(&only_out), false)
+            .await
+            .unwrap();
+        assert_eq!(meta.len(), 1);
+        assert!(meta.contains_key(&out_sp));
+        assert!(!meta.contains_key(&debug_sp));
+        assert_eq!(build_count.load(Ordering::SeqCst), 0);
+
+        // Similarly `query_missing_for_derivations_with_outputs` ignores missing `debug` when only `out` is asked.
+        let mut mock_pi = MockPathInfoService::new();
+        mock_pi.expect_local_store_dir().returning(|| None);
+        let out_digest = *out_sp.digest();
+        mock_pi
+            .expect_has()
+            .returning(move |d| Ok(d == out_digest));
+        let blob_engine = snix_castore::utils::gen_test_blob_engine();
+        let directory_service = Arc::new(snix_castore::utils::gen_test_directory_service());
+        let nar_calc: Arc<dyn NarCalculationService> = Arc::new(
+            snix_store::nar::Renderer::new(blob_engine.clone(), directory_service.clone()),
+        );
+        let qsched = BuildScheduler::new(
+            blob_engine,
+            directory_service,
+            Arc::new(mock_pi) as Arc<dyn PathInfoService>,
+            nar_calc,
+            Arc::new(MockBuildService::new()),
+            vec![],
+            2,
+            2,
+        );
+        *qsched.known_paths.write() = KnownPaths::default();
+        let q_res = qsched
+            .query_missing_for_derivations_with_outputs(&[])
+            .await
+            .unwrap();
+        assert!(q_res.will_build.is_empty());
+
+        let summary = scheduler
+            .query_missing_for_derivations_with_outputs(&[(
+                drv.drv_path().to_owned(),
+                Some(only_out),
+            )])
+            .await
+            .unwrap();
+        assert!(summary.will_build.is_empty());
+
+        // Asking for all outputs SHOULD report `will_build` because `debug` is missing.
+        let summary_all = scheduler
+            .query_missing_for_derivations(&[drv.drv_path().to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(summary_all.will_build, vec![drv.drv_path().to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn cleared_known_paths_diamond_dedup_and_requested_outputs() {
+        use nix_compat::derivation::{DerivationBuilder, OutputsBuilder};
+        use snix_store::path_info::{DiskTransferMode, PathInfo};
+        use snix_store::pathinfoservice::MockPathInfoService;
+        use std::sync::Mutex;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store_dir = tmp.path().join("nix/store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+
+        let mut kp = KnownPaths::default();
+        let mut shared_b = DerivationBuilder::default();
+        shared_b.command = ":".into();
+        shared_b.system = "x86_64-linux".into();
+        shared_b.outputs = OutputsBuilder::InputAddressed(BTreeSet::from([
+            OutputName::out(),
+            OutputName::try_from("debug".to_string()).unwrap(),
+        ]));
+        shared_b.environment.insert("name".into(), "shared".into());
+        shared_b.environment.insert("builder".into(), ":".into());
+        shared_b.environment.insert("system".into(), "x86_64-linux".into());
+        shared_b.environment.insert("outputs".into(), "out debug".into());
+        let shared_drv = kp
+            .add_derivation(StorePathName::from_str("shared").unwrap(), shared_b)
+            .unwrap()
+            .clone();
+
+        let mut make_branch = |name: &str| {
+            let mut b = DerivationBuilder::default();
+            b.command = ":".into();
+            b.system = "x86_64-linux".into();
+            b.input_derivations.insert(
+                shared_drv.drv_path().to_owned(),
+                BTreeSet::from([OutputName::out()]),
+            );
+            b.environment.insert("name".into(), name.into());
+            b.environment.insert("builder".into(), ":".into());
+            b.environment.insert("system".into(), "x86_64-linux".into());
+            kp.add_derivation(StorePathName::from_str(name).unwrap(), b)
+                .unwrap()
+                .clone()
+        };
+        let left_drv = make_branch("left");
+        let right_drv = make_branch("right");
+
+        let mut top_b = DerivationBuilder::default();
+        top_b.command = ":".into();
+        top_b.system = "x86_64-linux".into();
+        top_b.input_derivations.insert(
+            left_drv.drv_path().to_owned(),
+            BTreeSet::from([OutputName::out()]),
+        );
+        top_b.input_derivations.insert(
+            right_drv.drv_path().to_owned(),
+            BTreeSet::from([OutputName::out()]),
+        );
+        top_b.environment.insert("name".into(), "top".into());
+        top_b.environment.insert("builder".into(), ":".into());
+        top_b.environment.insert("system".into(), "x86_64-linux".into());
+        let top_drv = kp
+            .add_derivation(StorePathName::from_str("top").unwrap(), top_b)
+            .unwrap()
+            .clone();
+
+        for d in [&shared_drv, &left_drv, &right_drv, &top_drv] {
+            std::fs::write(
+                store_dir.join(d.drv_path().to_string()),
+                d.as_unverified().to_aterm_bytes(),
+            )
+            .unwrap();
+        }
+
+        let store_map: Arc<Mutex<HashMap<[u8; 20], PathInfo>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let mut mock_pi = MockPathInfoService::new();
+        {
+            let dir_c = store_dir.clone();
+            mock_pi
+                .expect_local_store_dir()
+                .returning(move || Some(dir_c.clone()));
+        }
+        {
+            let m = store_map.clone();
+            mock_pi
+                .expect_get_metadata()
+                .returning(move |d| Ok(m.lock().unwrap().get(&d).map(PathInfo::metadata)));
+        }
+        {
+            let m = store_map.clone();
+            mock_pi
+                .expect_get()
+                .returning(move |d| Ok(m.lock().unwrap().get(&d).cloned()));
+        }
+        {
+            let m = store_map.clone();
+            mock_pi
+                .expect_has()
+                .returning(move |d| Ok(m.lock().unwrap().contains_key(&d)));
+        }
+        {
+            let m = store_map.clone();
+            mock_pi.expect_put().returning(move |pi| {
+                m.lock().unwrap().insert(*pi.store_path.digest(), pi.clone());
+                Ok(pi)
+            });
+        }
+        {
+            let m = store_map.clone();
+            let dir_svc_dummy = Arc::new(snix_castore::utils::gen_test_directory_service());
+            let _ = dir_svc_dummy;
+            mock_pi
+                .expect_put_from_disk()
+                .returning(move |meta, src_path, mode| {
+                    let _ = (src_path, mode);
+                    let pi = PathInfo {
+                        store_path: meta.store_path.clone(),
+                        node: Node::Directory {
+                            digest: Directory::default().digest(),
+                            size: 0,
+                        },
+                        references: meta.references.clone(),
+                        nar_size: meta.nar_size,
+                        nar_sha256: meta.nar_sha256,
+                        signatures: meta.signatures.clone(),
+                        deriver: meta.deriver.clone(),
+                        ca: meta.ca.clone(),
+                    };
+                    m.lock().unwrap().insert(*meta.store_path.digest(), pi);
+                    Ok(Some(meta))
+                });
+        }
+
+        let mock_build = MockBuildService::new();
+        let build_count = mock_build.build_count.clone();
+        let blob_engine = snix_castore::utils::gen_test_blob_engine();
+        let directory_service = Arc::new(snix_castore::utils::gen_test_directory_service());
+        let nar_calc: Arc<dyn NarCalculationService> = Arc::new(
+            snix_store::nar::Renderer::new(blob_engine.clone(), directory_service.clone()),
+        );
+        let scheduler = Arc::new(BuildScheduler::new(
+            blob_engine,
+            directory_service.clone(),
+            Arc::new(mock_pi) as Arc<dyn PathInfoService>,
+            nar_calc,
+            Arc::new(mock_build),
+            vec![],
+            4,
+            4,
+        ));
+        scheduler
+            .directory_service
+            .put(Directory::default())
+            .await
+            .unwrap();
+        let _ = DiskTransferMode::Move;
+        // KnownPaths is empty (simulating `release_eval_memory()` before realization).
+        let res = scheduler
+            .realize_derivation_outputs_metadata_for(
+                &top_drv.drv_path().to_owned(),
+                Some(&BTreeSet::from([OutputName::out()])),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(res.contains_key(top_drv.outputs().get(&OutputName::out()).unwrap()));
+        // Exactly 4 builds: shared once, left, right, top (no duplicate build of `shared`).
+        assert_eq!(build_count.load(Ordering::SeqCst), 4);
     }
 }

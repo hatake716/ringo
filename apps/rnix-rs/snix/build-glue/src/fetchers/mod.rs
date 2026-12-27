@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use data_encoding::HEXLOWER;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt, stream};
 use nix_compat::{
     nixhash::{CAHash, CAHashMode, HashAlgo, NixHash, NixHashDigester, copy_buf_hashed},
     store_path::{StorePath, StorePathName, StorePathRef, build_ca_path},
@@ -187,6 +187,10 @@ impl Fetch {
     }
 }
 
+const MAX_NARINFO_CACHE_ENTRIES: usize = 65_536;
+const NARINFO_LOOKUPS_CONCURRENCY: usize = 16;
+const NAR_DOWNLOAD_CONCURRENCY: usize = 8;
+
 /// Knows how to fetch a given [Fetch].
 pub struct Fetcher<BE, DS, PS, NS> {
     http_client: reqwest::Client,
@@ -195,6 +199,9 @@ pub struct Fetcher<BE, DS, PS, NS> {
     path_info_service: PS,
     nar_calculation_service: NS,
     hashed_mirrors: Vec<Url>,
+    narinfo_negative_cache: parking_lot::RwLock<std::collections::HashSet<(String, [u8; 20])>>,
+    narinfo_positive_cache:
+        parking_lot::RwLock<std::collections::HashMap<(String, [u8; 20]), PendingNarInfo>>,
 }
 
 impl<BE, DS, PS, NS> Fetcher<BE, DS, PS, NS> {
@@ -205,13 +212,16 @@ impl<BE, DS, PS, NS> Fetcher<BE, DS, PS, NS> {
         nar_calculation_service: NS,
         hashed_mirrors: Vec<Url>,
     ) -> Self {
+        let configure = |b: reqwest::ClientBuilder| {
+            b.user_agent(crate::USER_AGENT)
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .pool_idle_timeout(std::time::Duration::from_secs(60))
+        };
         Self {
-            http_client: reqwest::Client::builder()
-                .user_agent(crate::USER_AGENT)
+            http_client: configure(reqwest::Client::builder())
                 .build()
                 .or_else(|_| {
-                    reqwest::Client::builder()
-                        .user_agent(crate::USER_AGENT)
+                    configure(reqwest::Client::builder())
                         .tls_certs_only(std::iter::empty())
                         .build()
                 })
@@ -221,6 +231,8 @@ impl<BE, DS, PS, NS> Fetcher<BE, DS, PS, NS> {
             path_info_service,
             nar_calculation_service,
             hashed_mirrors,
+            narinfo_negative_cache: parking_lot::RwLock::new(std::collections::HashSet::new()),
+            narinfo_positive_cache: parking_lot::RwLock::new(std::collections::HashMap::new()),
         }
     }
 
@@ -398,12 +410,7 @@ fn remove_writable_recursive(path: &Path) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
     };
-    if meta.file_type().is_symlink() || meta.is_file() {
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
-        let _ = std::fs::remove_file(path);
-        return;
-    }
-    if meta.is_dir() {
+    if meta.file_type().is_dir() {
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
         if let Ok(rd) = std::fs::read_dir(path) {
             for entry in rd.flatten() {
@@ -411,6 +418,8 @@ fn remove_writable_recursive(path: &Path) {
             }
         }
         let _ = std::fs::remove_dir(path);
+    } else {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -427,6 +436,51 @@ fn resolve_nar_url(entry: &PendingNarInfo) -> Result<Url, FetcherError> {
             entry.rel_or_abs_url.trim_start_matches('/')
         ))?)
     }
+}
+
+fn verify_pending_signatures(
+    entry: &PendingNarInfo,
+    store_path: &StorePath,
+    trusted_keys: &[nix_compat::narinfo::VerifyingKey],
+    require_sigs: bool,
+) -> Result<(), FetcherError> {
+    if !require_sigs {
+        return Ok(());
+    }
+    let narinfo = nix_compat::narinfo::NarInfo {
+        flags: nix_compat::narinfo::Flags::empty(),
+        store_path: entry.store_path.as_ref(),
+        nar_hash: entry.nar_hash,
+        nar_size: entry.nar_size,
+        references: entry.references.iter().map(|r| r.as_ref()).collect(),
+        ca: entry.ca.clone(),
+        system: None,
+        deriver: entry.deriver.as_ref().map(|d| d.as_ref()),
+        url: &entry.rel_or_abs_url,
+        compression: None,
+        file_hash: None,
+        file_size: None,
+        signatures: entry.signatures.iter().map(|s| s.as_ref()).collect(),
+    };
+    let fp = narinfo.fingerprint();
+    let sig_ok = narinfo
+        .signatures
+        .iter()
+        .any(|sig| trusted_keys.iter().any(|k| k.verify(&fp, sig)));
+    if !sig_ok {
+        return Err(FetcherError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "cannot add path '{store_path}' because it lacks a valid signature from a trusted public key"
+            ),
+        )));
+    }
+    Ok(())
+}
+
+enum NarInfoLookup {
+    Existing(PathMetadata),
+    Pending(PendingNarInfo),
 }
 
 impl<BE, DS, PS, NS> Fetcher<BE, DS, PS, NS>
@@ -673,61 +727,58 @@ pub async fn fetch_closure_verified_metadata(
     .await
 }
 
-/// Discover missing store paths and return `(existing_root_meta, install_order, pending_map)`.
-async fn resolve_substituter_plan(
-    &self,
-    substituters: &[Url],
-    root_path: &StorePath,
-    trusted_keys: &[nix_compat::narinfo::VerifyingKey],
-    require_sigs: bool,
-) -> Result<
-    (
-        Option<PathMetadata>,
-        Vec<StorePath>,
-        std::collections::HashMap<StorePath, PendingNarInfo>,
-    ),
-    FetcherError,
-> {
-    use std::collections::{HashMap, HashSet, VecDeque};
-
-    let mut visited: HashSet<StorePath> = HashSet::new();
-    let mut queue: VecDeque<StorePath> = VecDeque::new();
-    visited.insert(root_path.clone());
-    queue.push_back(root_path.clone());
-
-    let mut existing_root: Option<PathMetadata> = None;
-    let mut pending: HashMap<StorePath, PendingNarInfo> = HashMap::new();
-    let mut discovery_order: Vec<StorePath> = Vec::new();
-
-    // Phase 1: Discover all missing store paths using metadata only (no ingest_path).
-    while let Some(sp) = queue.pop_front() {
+    async fn lookup_narinfo_for_path(
+        &self,
+        substituters: &[Url],
+        sp: &StorePath,
+        trusted_keys: &[nix_compat::narinfo::VerifyingKey],
+        require_sigs: bool,
+    ) -> Result<NarInfoLookup, FetcherError> {
         if let Some(existing) = self
             .path_info_service
             .get_metadata(*sp.digest())
             .await
             .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
         {
-            for r in &existing.references {
-                if visited.insert(r.clone()) {
-                    queue.push_back(r.clone());
-                }
-            }
-            if &sp == root_path {
-                existing_root = Some(existing);
-            }
-            continue;
+            return Ok(NarInfoLookup::Existing(existing));
         }
 
         let hash_b32 = nix_compat::nixbase32::encode(sp.digest());
-        let mut matched: Option<PendingNarInfo> = None;
         let mut last_err: Option<FetcherError> = None;
 
         for sub in substituters {
             let base_str = sub.as_str().trim_end_matches('/');
+            let cache_key = (base_str.to_string(), *sp.digest());
+
+            if self.narinfo_negative_cache.read().contains(&cache_key) {
+                last_err = Some(FetcherError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("cached substituter 404 for {sp} at {base_str}"),
+                )));
+                continue;
+            }
+
+            if let Some(cached) = self.narinfo_positive_cache.read().get(&cache_key).cloned() {
+                match verify_pending_signatures(&cached, sp, trusted_keys, require_sigs) {
+                    Ok(()) => return Ok(NarInfoLookup::Pending(cached)),
+                    Err(e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                }
+            }
+
             let narinfo_url = Url::parse(&format!("{base_str}/{hash_b32}.narinfo"))?;
             let mut narinfo_reader = match self.do_download(narinfo_url.clone()).await {
                 Ok(r) => r,
                 Err(e) => {
+                    if matches!(&e, FetcherError::Io(ioe) if ioe.kind() == std::io::ErrorKind::NotFound) {
+                        let mut neg = self.narinfo_negative_cache.write();
+                        if neg.len() >= MAX_NARINFO_CACHE_ENTRIES {
+                            neg.clear();
+                        }
+                        neg.insert(cache_key);
+                    }
                     last_err = Some(e);
                     continue;
                 }
@@ -752,38 +803,13 @@ async fn resolve_substituter_plan(
                 }
             };
 
-            if require_sigs {
-                let fp = narinfo.fingerprint();
-                let sig_ok = narinfo
-                    .signatures
-                    .iter()
-                    .any(|sig| trusted_keys.iter().any(|k| k.verify(&fp, sig)));
-                if !sig_ok {
-                    last_err = Some(FetcherError::Io(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!(
-                            "cannot add path '{sp}' because it lacks a valid signature from a trusted public key"
-                        ),
-                    )));
-                    continue;
-                }
-            }
-
-            let references: Vec<StorePath> =
-                narinfo.references.iter().map(|r| r.to_owned()).collect();
-            for r in &references {
-                if visited.insert(r.clone()) {
-                    queue.push_back(r.clone());
-                }
-            }
-
-            matched = Some(PendingNarInfo {
+            let entry = PendingNarInfo {
                 sub_base: base_str.to_string(),
                 store_path: narinfo.store_path.to_owned(),
                 rel_or_abs_url: narinfo.url.to_string(),
                 nar_hash: narinfo.nar_hash,
                 nar_size: narinfo.nar_size,
-                references,
+                references: narinfo.references.iter().map(|r| r.to_owned()).collect(),
                 signatures: narinfo
                     .signatures
                     .into_iter()
@@ -791,207 +817,361 @@ async fn resolve_substituter_plan(
                     .collect(),
                 deriver: narinfo.deriver.map(|d| d.to_owned()),
                 ca: narinfo.ca,
-            });
-            break;
+            };
+
+            {
+                let mut pos = self.narinfo_positive_cache.write();
+                if pos.len() >= MAX_NARINFO_CACHE_ENTRIES {
+                    pos.clear();
+                }
+                pos.insert(cache_key, entry.clone());
+            }
+
+            if let Err(e) = verify_pending_signatures(&entry, sp, trusted_keys, require_sigs) {
+                last_err = Some(e);
+                continue;
+            }
+
+            return Ok(NarInfoLookup::Pending(entry));
         }
 
-        let Some(entry) = matched else {
-            return Err(last_err.unwrap_or_else(|| {
-                FetcherError::Io(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("no substituter provides store path '{sp}'"),
-                ))
-            }));
-        };
-        discovery_order.push(sp.clone());
-        pending.insert(sp, entry);
+        Err(last_err.unwrap_or_else(|| {
+            FetcherError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no substituter provides store path '{sp}'"),
+            ))
+        }))
     }
 
-    // Phase 2: Post-order DFS so references are downloaded and registered before referrers.
-    let mut dfs_state: HashMap<StorePath, u8> = HashMap::new();
-    let mut install_order: Vec<StorePath> = Vec::with_capacity(pending.len());
-    fn topo_visit(
-        sp: &StorePath,
-        pending: &HashMap<StorePath, PendingNarInfo>,
-        state: &mut HashMap<StorePath, u8>,
-        out: &mut Vec<StorePath>,
-    ) {
-        if state.contains_key(sp) {
-            return;
-        }
-        state.insert(sp.clone(), 1);
-        if let Some(info) = pending.get(sp) {
-            for r in &info.references {
-                if r != sp && pending.contains_key(r) {
-                    topo_visit(r, pending, state, out);
+    /// Discover missing store paths using concurrent `.narinfo` BFS waves and return
+    /// `(existing_root_meta, install_order, pending_map)`.
+    async fn resolve_substituter_plan(
+        &self,
+        substituters: &[Url],
+        root_path: &StorePath,
+        trusted_keys: &[nix_compat::narinfo::VerifyingKey],
+        require_sigs: bool,
+    ) -> Result<
+        (
+            Option<PathMetadata>,
+            Vec<StorePath>,
+            std::collections::HashMap<StorePath, PendingNarInfo>,
+        ),
+        FetcherError,
+    > {
+        use std::collections::{HashMap, HashSet, VecDeque};
+
+        let mut visited: HashSet<StorePath> = HashSet::new();
+        let mut queue: VecDeque<StorePath> = VecDeque::new();
+        visited.insert(root_path.clone());
+        queue.push_back(root_path.clone());
+
+        let mut existing_root: Option<PathMetadata> = None;
+        let mut pending: HashMap<StorePath, PendingNarInfo> = HashMap::new();
+        let mut discovery_order: Vec<StorePath> = Vec::new();
+
+        // Phase 1: Concurrent BFS waves querying local metadata and `.narinfo`s.
+        while !queue.is_empty() {
+            let mut wave = Vec::with_capacity(NARINFO_LOOKUPS_CONCURRENCY.min(queue.len()));
+            while wave.len() < NARINFO_LOOKUPS_CONCURRENCY {
+                match queue.pop_front() {
+                    Some(sp) => wave.push(sp),
+                    None => break,
+                }
+            }
+
+            let results: Vec<(StorePath, Result<NarInfoLookup, FetcherError>)> =
+                stream::iter(wave)
+                    .map(|sp| async move {
+                        let res = self
+                            .lookup_narinfo_for_path(substituters, &sp, trusted_keys, require_sigs)
+                            .await;
+                        (sp, res)
+                    })
+                    .buffer_unordered(NARINFO_LOOKUPS_CONCURRENCY)
+                    .collect()
+                    .await;
+
+            for (sp, res) in results {
+                match res? {
+                    NarInfoLookup::Existing(existing) => {
+                        for r in &existing.references {
+                            if visited.insert(r.clone()) {
+                                queue.push_back(r.clone());
+                            }
+                        }
+                        if &sp == root_path {
+                            existing_root = Some(existing);
+                        }
+                    }
+                    NarInfoLookup::Pending(entry) => {
+                        for r in &entry.references {
+                            if visited.insert(r.clone()) {
+                                queue.push_back(r.clone());
+                            }
+                        }
+                        discovery_order.push(sp.clone());
+                        pending.insert(sp, entry);
+                    }
                 }
             }
         }
-        state.insert(sp.clone(), 2);
-        out.push(sp.clone());
+
+        // Phase 2: Post-order DFS so references are registered before referrers.
+        let mut dfs_state: HashMap<StorePath, u8> = HashMap::new();
+        let mut install_order: Vec<StorePath> = Vec::with_capacity(pending.len());
+        fn topo_visit(
+            sp: &StorePath,
+            pending: &HashMap<StorePath, PendingNarInfo>,
+            state: &mut HashMap<StorePath, u8>,
+            out: &mut Vec<StorePath>,
+        ) {
+            if state.contains_key(sp) {
+                return;
+            }
+            state.insert(sp.clone(), 1);
+            if let Some(info) = pending.get(sp) {
+                for r in &info.references {
+                    if r != sp && pending.contains_key(r) {
+                        topo_visit(r, pending, state, out);
+                    }
+                }
+            }
+            state.insert(sp.clone(), 2);
+            out.push(sp.clone());
+        }
+        for sp in &discovery_order {
+            topo_visit(sp, &pending, &mut dfs_state, &mut install_order);
+        }
+
+        Ok((existing_root, install_order, pending))
     }
-    for sp in &discovery_order {
-        topo_visit(sp, &pending, &mut dfs_state, &mut install_order);
-    }
 
-    Ok((existing_root, install_order, pending))
-}
+    /// Fetch a store path and its transitive closure across multiple ordered substituters,
+    /// downloading and extracting NARs concurrently while committing and registering SQLite
+    /// metadata strictly in topological `install_order` (zero `BlobEngine` memory).
+    pub async fn fetch_closure_from_substituters_metadata(
+        &self,
+        substituters: &[Url],
+        root_path: &StorePath,
+        trusted_keys: &[nix_compat::narinfo::VerifyingKey],
+        require_sigs: bool,
+    ) -> Result<PathMetadata, FetcherError> {
+        let (existing_root, install_order, pending) = self
+            .resolve_substituter_plan(substituters, root_path, trusted_keys, require_sigs)
+            .await?;
 
-/// Fetch a store path and its transitive closure across multiple ordered substituters,
-/// streaming directly to disk and registering via [`PathInfoService::put_from_disk`] when a
-/// local store is active (zero `BlobEngine` memory).
-pub async fn fetch_closure_from_substituters_metadata(
-    &self,
-    substituters: &[Url],
-    root_path: &StorePath,
-    trusted_keys: &[nix_compat::narinfo::VerifyingKey],
-    require_sigs: bool,
-) -> Result<PathMetadata, FetcherError> {
-    let (existing_root, install_order, pending) = self
-        .resolve_substituter_plan(substituters, root_path, trusted_keys, require_sigs)
-        .await?;
+        if pending.is_empty() {
+            return existing_root.ok_or_else(|| {
+                FetcherError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("root path {root_path} not found in closure"),
+                ))
+            });
+        }
 
-    if pending.is_empty() {
-        return existing_root.ok_or_else(|| {
+        let local_store_dir = self.path_info_service.local_store_dir();
+        let mut root_meta: Option<PathMetadata> = existing_root;
+
+        if let Some(ref store_dir) = local_store_dir {
+            enum StagedNar {
+                AlreadyPresent(PathMetadata),
+                Extracted {
+                    _staging: TempStagingDir,
+                    out_path: PathBuf,
+                    meta: PathMetadata,
+                },
+            }
+
+            let pending_ref = &pending;
+            let staged_results: Vec<(StorePath, StagedNar)> =
+                stream::iter(install_order.iter().cloned())
+                    .map(|sp| async move {
+                        if let Some(existing) = self
+                            .path_info_service
+                            .get_metadata(*sp.digest())
+                            .await
+                            .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
+                        {
+                            return Ok::<_, FetcherError>((
+                                sp,
+                                StagedNar::AlreadyPresent(existing),
+                            ));
+                        }
+
+                        let entry = &pending_ref[&sp];
+                        let nar_url = resolve_nar_url(entry)?;
+                        let nar_stream = self.do_download(nar_url.clone()).await?;
+                        let mut decompressed = DecompressedReader::new(nar_stream).await?;
+
+                        let staging = TempStagingDir::new(store_dir).map_err(FetcherError::Io)?;
+                        let out_path = staging.path().join("out");
+
+                        let (actual_nar_sha256, actual_nar_size) = extract_nar_to_disk_and_hash(
+                            &mut decompressed,
+                            &out_path,
+                            &entry.ca,
+                        )
+                        .await
+                        .map_err(|e| match e {
+                            NarIngestionError::HashMismatch { expected, actual } => {
+                                FetcherError::hash_mismatch(nar_url.clone(), expected, actual)
+                            }
+                            other => FetcherError::Io(std::io::Error::other(other.to_string())),
+                        })?;
+
+                        if actual_nar_sha256 != entry.nar_hash
+                            || actual_nar_size != entry.nar_size
+                        {
+                            return Err(FetcherError::hash_mismatch(
+                                nar_url,
+                                NixHash::Sha256(entry.nar_hash),
+                                NixHash::Sha256(actual_nar_sha256),
+                            ));
+                        }
+
+                        let meta = PathMetadata {
+                            store_path: entry.store_path.clone(),
+                            references: entry.references.clone(),
+                            nar_size: actual_nar_size,
+                            nar_sha256: actual_nar_sha256,
+                            signatures: entry.signatures.clone(),
+                            deriver: entry.deriver.clone(),
+                            ca: entry.ca.clone(),
+                        };
+
+                        Ok((
+                            sp,
+                            StagedNar::Extracted {
+                                _staging: staging,
+                                out_path,
+                                meta,
+                            },
+                        ))
+                    })
+                    .buffer_unordered(NAR_DOWNLOAD_CONCURRENCY)
+                    .try_collect()
+                    .await?;
+
+            let mut staged_map: std::collections::HashMap<StorePath, StagedNar> =
+                staged_results.into_iter().collect();
+
+            // Commit and register strictly in topological order so SQLite `Refs` FKs are satisfied.
+            for sp in install_order {
+                let item = staged_map
+                    .remove(&sp)
+                    .expect("staged result missing for install_order item");
+                match item {
+                    StagedNar::AlreadyPresent(existing) => {
+                        if &sp == root_path {
+                            root_meta = Some(existing);
+                        }
+                    }
+                    StagedNar::Extracted {
+                        _staging,
+                        out_path,
+                        meta,
+                    } => {
+                        if let Some(registered) = self
+                            .path_info_service
+                            .put_from_disk(meta.clone(), out_path.clone(), DiskTransferMode::Move)
+                            .await
+                            .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
+                        {
+                            if &sp == root_path {
+                                root_meta = Some(registered);
+                            }
+                            continue;
+                        }
+
+                        let root_node = snix_castore::import::fs::ingest_path::<_, _, _, &[u8]>(
+                            self.blob_engine.clone(),
+                            self.directory_service.clone(),
+                            &out_path,
+                            None,
+                        )
+                        .await
+                        .map_err(|e| FetcherError::Io(std::io::Error::other(e.to_string())))?;
+
+                        let path_info = PathInfo {
+                            store_path: meta.store_path,
+                            node: root_node,
+                            references: meta.references,
+                            nar_size: meta.nar_size,
+                            nar_sha256: meta.nar_sha256,
+                            signatures: meta.signatures,
+                            deriver: meta.deriver,
+                            ca: meta.ca,
+                        };
+
+                        let pi = self
+                            .path_info_service
+                            .put(path_info)
+                            .await
+                            .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?;
+
+                        if &sp == root_path {
+                            root_meta = Some(pi.into_metadata());
+                        }
+                    }
+                }
+            }
+        } else {
+            for sp in install_order {
+                let entry = &pending[&sp];
+                let nar_url = resolve_nar_url(entry)?;
+
+                let nar_stream = self.do_download(nar_url.clone()).await?;
+                let mut decompressed = DecompressedReader::new(nar_stream).await?;
+
+                let (root_node, actual_nar_sha256, actual_nar_size) =
+                    snix_store::nar::ingest_nar_and_hash(
+                        self.blob_engine.clone(),
+                        self.directory_service.clone(),
+                        &mut decompressed,
+                        &entry.ca,
+                    )
+                    .await
+                    .map_err(|e| FetcherError::Io(std::io::Error::other(e.to_string())))?;
+
+                if actual_nar_sha256 != entry.nar_hash || actual_nar_size != entry.nar_size {
+                    return Err(FetcherError::hash_mismatch(
+                        nar_url,
+                        NixHash::Sha256(entry.nar_hash),
+                        NixHash::Sha256(actual_nar_sha256),
+                    ));
+                }
+
+                let path_info = PathInfo {
+                    store_path: entry.store_path.clone(),
+                    node: root_node,
+                    references: entry.references.clone(),
+                    nar_size: actual_nar_size,
+                    nar_sha256: actual_nar_sha256,
+                    signatures: entry.signatures.clone(),
+                    deriver: entry.deriver.clone(),
+                    ca: entry.ca.clone(),
+                };
+
+                let pi = self
+                    .path_info_service
+                    .put(path_info)
+                    .await
+                    .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?;
+
+                if &sp == root_path {
+                    root_meta = Some(pi.into_metadata());
+                }
+            }
+        }
+
+        root_meta.ok_or_else(|| {
             FetcherError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!("root path {root_path} not found in closure"),
             ))
-        });
+        })
     }
-
-    let local_store_dir = self.path_info_service.local_store_dir();
-    let mut root_meta: Option<PathMetadata> = existing_root;
-
-    for sp in install_order {
-        let entry = &pending[&sp];
-        let nar_url = resolve_nar_url(entry)?;
-
-        let nar_stream = self.do_download(nar_url.clone()).await?;
-        let mut decompressed = DecompressedReader::new(nar_stream).await?;
-
-        if let Some(ref store_dir) = local_store_dir {
-            let staging = TempStagingDir::new(store_dir).map_err(FetcherError::Io)?;
-            let out_path = staging.path().join("out");
-
-            let (actual_nar_sha256, actual_nar_size) =
-                extract_nar_to_disk_and_hash(&mut decompressed, &out_path, &entry.ca)
-                    .await
-                    .map_err(|e| match e {
-                        NarIngestionError::HashMismatch { expected, actual } => {
-                            FetcherError::hash_mismatch(nar_url.clone(), expected, actual)
-                        }
-                        other => FetcherError::Io(std::io::Error::other(other.to_string())),
-                    })?;
-
-            if actual_nar_sha256 != entry.nar_hash || actual_nar_size != entry.nar_size {
-                return Err(FetcherError::hash_mismatch(
-                    nar_url,
-                    NixHash::Sha256(entry.nar_hash),
-                    NixHash::Sha256(actual_nar_sha256),
-                ));
-            }
-
-            let meta = PathMetadata {
-                store_path: entry.store_path.clone(),
-                references: entry.references.clone(),
-                nar_size: actual_nar_size,
-                nar_sha256: actual_nar_sha256,
-                signatures: entry.signatures.clone(),
-                deriver: entry.deriver.clone(),
-                ca: entry.ca.clone(),
-            };
-
-            if let Some(registered) = self
-                .path_info_service
-                .put_from_disk(meta, out_path.clone(), DiskTransferMode::Move)
-                .await
-                .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
-            {
-                if &sp == root_path {
-                    root_meta = Some(registered);
-                }
-                continue;
-            }
-
-            let root_node = snix_castore::import::fs::ingest_path::<_, _, _, &[u8]>(
-                self.blob_engine.clone(),
-                self.directory_service.clone(),
-                &out_path,
-                None,
-            )
-            .await
-            .map_err(|e| FetcherError::Io(std::io::Error::other(e.to_string())))?;
-
-            let path_info = PathInfo {
-                store_path: entry.store_path.clone(),
-                node: root_node,
-                references: entry.references.clone(),
-                nar_size: actual_nar_size,
-                nar_sha256: actual_nar_sha256,
-                signatures: entry.signatures.clone(),
-                deriver: entry.deriver.clone(),
-                ca: entry.ca.clone(),
-            };
-
-            let pi = self
-                .path_info_service
-                .put(path_info)
-                .await
-                .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?;
-
-            if &sp == root_path {
-                root_meta = Some(pi.into_metadata());
-            }
-        } else {
-            let (root_node, actual_nar_sha256, actual_nar_size) =
-                snix_store::nar::ingest_nar_and_hash(
-                    self.blob_engine.clone(),
-                    self.directory_service.clone(),
-                    &mut decompressed,
-                    &entry.ca,
-                )
-                .await
-                .map_err(|e| FetcherError::Io(std::io::Error::other(e.to_string())))?;
-
-            if actual_nar_sha256 != entry.nar_hash || actual_nar_size != entry.nar_size {
-                return Err(FetcherError::hash_mismatch(
-                    nar_url,
-                    NixHash::Sha256(entry.nar_hash),
-                    NixHash::Sha256(actual_nar_sha256),
-                ));
-            }
-
-            let path_info = PathInfo {
-                store_path: entry.store_path.clone(),
-                node: root_node,
-                references: entry.references.clone(),
-                nar_size: actual_nar_size,
-                nar_sha256: actual_nar_sha256,
-                signatures: entry.signatures.clone(),
-                deriver: entry.deriver.clone(),
-                ca: entry.ca.clone(),
-            };
-
-            let pi = self
-                .path_info_service
-                .put(path_info)
-                .await
-                .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?;
-
-            if &sp == root_path {
-                root_meta = Some(pi.into_metadata());
-            }
-        }
-    }
-
-    root_meta.ok_or_else(|| {
-        FetcherError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("root path {root_path} not found in closure"),
-        ))
-    })
-}
 
     /// Fetch a store path and its full transitive closure from an HTTP(S) or `file://` binary cache.
     pub async fn fetch_closure(
@@ -1543,5 +1723,195 @@ mod tests {
         assert_eq!(puts, vec![dep_sp.clone(), root_sp.clone()]);
         let unique: HashSet<_> = puts.into_iter().collect();
         assert_eq!(unique.len(), 2);
+    }
+
+    #[test]
+    fn test_remove_writable_recursive_preserves_symlink_target_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let protected = tmp.path().join("protected");
+        std::fs::create_dir_all(&protected).unwrap();
+        std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let scratch = tmp.path().join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::os::unix::fs::symlink(&protected, scratch.join("store-link")).unwrap();
+
+        super::remove_writable_recursive(&scratch);
+        assert!(!scratch.exists());
+        assert_eq!(
+            std::fs::symlink_metadata(&protected)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+        let _ = std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o755));
+    }
+
+    #[tokio::test]
+    async fn narinfo_negative_cache_and_parallel_local_store_substitution() {
+        use super::*;
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use snix_store::pathinfoservice::MockPathInfoService;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let store_dir = tmp.path().join("nix/store");
+        std::fs::create_dir_all(cache.join("nar")).unwrap();
+        std::fs::create_dir_all(&store_dir).unwrap();
+
+        let blob_engine = snix_castore::utils::gen_test_blob_engine();
+        let dir_svc = Arc::new(snix_castore::utils::gen_test_directory_service());
+        let nar_calc: Arc<dyn NarCalculationService> = Arc::new(snix_store::nar::Renderer::new(
+            blob_engine.clone(),
+            dir_svc.clone(),
+        ));
+
+        let meta_map: Arc<Mutex<HashMap<[u8; 20], PathMetadata>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let commits: Arc<Mutex<Vec<StorePath>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let mut mock_pi = MockPathInfoService::new();
+        {
+            let dir_c = store_dir.clone();
+            mock_pi
+                .expect_local_store_dir()
+                .returning(move || Some(dir_c.clone()));
+        }
+        {
+            let m = meta_map.clone();
+            mock_pi
+                .expect_get_metadata()
+                .returning(move |d| Ok(m.lock().unwrap().get(&d).cloned()));
+        }
+        {
+            let m = meta_map.clone();
+            let c = commits.clone();
+            let dir_c = store_dir.clone();
+            mock_pi
+                .expect_put_from_disk()
+                .returning(move |meta, src_path, mode| {
+                    let _ = mode;
+                    let dest = dir_c.join(meta.store_path.to_string());
+                    if !dest.exists() {
+                        std::fs::rename(&src_path, &dest)
+                            .map_err(|e| Box::new(e) as snix_store::pathinfoservice::Error)?;
+                    }
+                    c.lock().unwrap().push(meta.store_path.clone());
+                    m.lock()
+                        .unwrap()
+                        .insert(*meta.store_path.digest(), meta.clone());
+                    Ok(Some(meta))
+                });
+        }
+
+        let fetcher = Fetcher::new(
+            blob_engine.clone(),
+            dir_svc.clone(),
+            Arc::new(mock_pi) as Arc<dyn PathInfoService>,
+            nar_calc.clone(),
+            vec![],
+        );
+
+        let subs = vec![Url::from_directory_path(&cache).unwrap()];
+        let miss_sp = StorePath::from_bytes(b"00000000000000000000000000000099-missing").unwrap();
+        assert!(
+            fetcher
+                .fetch_closure_from_substituters_metadata(&subs, &miss_sp, &[], false)
+                .await
+                .is_err()
+        );
+        let sub_base = subs[0].as_str().trim_end_matches('/').to_string();
+        assert!(
+            fetcher
+                .narinfo_negative_cache
+                .read()
+                .contains(&(sub_base.clone(), *miss_sp.digest()))
+        );
+        // Second call hits negative cache cleanly.
+        assert!(
+            fetcher
+                .fetch_closure_from_substituters_metadata(&subs, &miss_sp, &[], false)
+                .await
+                .is_err()
+        );
+
+        // Seed dep -> mid1, mid2 -> root to verify parallel disk extraction + topological commit.
+        let write_entry = |sp_str: &str, payload: &[u8], refs: Vec<StorePath>| {
+            let blob_engine = blob_engine.clone();
+            let dir_svc = dir_svc.clone();
+            let nar_calc = nar_calc.clone();
+            let cache = cache.clone();
+            let sp = StorePath::from_bytes(sp_str.as_bytes()).unwrap();
+            let payload = payload.to_vec();
+            async move {
+                let digest = {
+                    let mut bw = blob_engine.open_write().await;
+                    tokio::io::AsyncWriteExt::write_all(&mut bw, &payload)
+                        .await
+                        .unwrap();
+                    bw.close().await.unwrap()
+                };
+                let node = snix_castore::Node::File {
+                    digest,
+                    size: payload.len() as u64,
+                    executable: false,
+                };
+                let (nar_size, nar_sha256) = nar_calc.calculate_nar(&node).await.unwrap();
+                let mut reader = snix_store::nar::Reader::new(&node, blob_engine, dir_svc)
+                    .await
+                    .unwrap();
+                let nar_b32 = nix_compat::nixbase32::encode(&nar_sha256);
+                let nar_rel = format!("nar/{nar_b32}.nar");
+                let mut nar_bytes = Vec::new();
+                tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut nar_bytes)
+                    .await
+                    .unwrap();
+                std::fs::write(cache.join(&nar_rel), nar_bytes).unwrap();
+                let hash_b32 = nix_compat::nixbase32::encode(sp.digest());
+                let mut narinfo = format!(
+                    "StorePath: {}\nURL: {}\nCompression: none\nFileHash: sha256:{}\nFileSize: {}\nNarHash: sha256:{}\nNarSize: {}\n",
+                    sp.to_absolute_path(),
+                    nar_rel,
+                    nar_b32,
+                    nar_size,
+                    nar_b32,
+                    nar_size,
+                );
+                if !refs.is_empty() {
+                    let rstr = refs.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(" ");
+                    narinfo.push_str(&format!("References: {rstr}\n"));
+                }
+                std::fs::write(cache.join(format!("{hash_b32}.narinfo")), narinfo).unwrap();
+                sp
+            }
+        };
+
+        let dep = write_entry("00000000000000000000000000000010-dep", b"dep", vec![]).await;
+        let mid1 = write_entry("00000000000000000000000000000020-mid1", b"mid1", vec![dep.clone()]).await;
+        let mid2 = write_entry("00000000000000000000000000000030-mid2", b"mid2", vec![dep.clone()]).await;
+        let root = write_entry(
+            "00000000000000000000000000000040-root",
+            b"root",
+            vec![mid1.clone(), mid2.clone()],
+        )
+        .await;
+
+        let got = fetcher
+            .fetch_closure_from_substituters_metadata(&subs, &root, &[], false)
+            .await
+            .unwrap();
+        assert_eq!(got.store_path, root);
+        for sp in [&dep, &mid1, &mid2, &root] {
+            assert!(meta_map.lock().unwrap().contains_key(sp.digest()));
+            assert!(store_dir.join(sp.to_string()).exists());
+        }
+        let order = commits.lock().unwrap().clone();
+        assert_eq!(order.len(), 4);
+        assert_eq!(order[0], dep);
+        assert_eq!(order[3], root);
     }
 }

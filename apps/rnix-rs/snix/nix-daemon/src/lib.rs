@@ -98,6 +98,24 @@ impl SnixDaemon {
         let max_concurrent_jobs = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
+        Self::with_local_store_concurrency(
+            local_store,
+            build_service,
+            hashed_mirrors,
+            scheduler_config,
+            max_concurrent_jobs,
+        )
+    }
+
+    /// Variant of [`Self::with_local_store`] allowing explicit concurrency limit from `nix.conf` (`max-jobs`).
+    pub fn with_local_store_concurrency(
+        local_store: Arc<LocalNixStore>,
+        build_service: Arc<dyn BuildService>,
+        hashed_mirrors: Vec<Url>,
+        scheduler_config: SchedulerConfig,
+        max_concurrent_jobs: usize,
+    ) -> Self {
+        let max_jobs = max_concurrent_jobs.max(1);
         let build_scheduler = Arc::new(BuildScheduler::new(
             local_store.blob_engine.clone(),
             local_store.directory_service.clone(),
@@ -105,8 +123,8 @@ impl SnixDaemon {
             local_store.nar_calculation_service.clone(),
             build_service,
             hashed_mirrors,
-            max_concurrent_jobs,
-            max_concurrent_jobs,
+            max_jobs,
+            max_jobs.max(8),
         ));
         build_scheduler.set_config(scheduler_config);
         Self {
@@ -207,12 +225,7 @@ fn remove_staging_recursive(path: &Path) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
     };
-    if meta.file_type().is_symlink() || meta.is_file() {
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
-        let _ = std::fs::remove_file(path);
-        return;
-    }
-    if meta.is_dir() {
+    if meta.file_type().is_dir() {
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
         if let Ok(rd) = std::fs::read_dir(path) {
             for entry in rd.flatten() {
@@ -220,6 +233,8 @@ fn remove_staging_recursive(path: &Path) {
             }
         }
         let _ = std::fs::remove_dir(path);
+    } else {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -995,9 +1010,17 @@ impl NixDaemonIO for SnixDaemon {
                     if already_valid {
                         Self::ok_build_result(BuildStatus::AlreadyValid, start, 0)
                     } else {
+                        let req_outputs: Option<BTreeSet<OutputName>> = match outputs {
+                            OutputSpec::All => None,
+                            OutputSpec::Named(names) => Some(names.clone()),
+                        };
                         match self
                             .build_scheduler
-                            .realize_derivation_outputs_metadata(drv_path, check_mode)
+                            .realize_derivation_outputs_metadata_for(
+                                drv_path,
+                                req_outputs.as_ref(),
+                                check_mode,
+                            )
                             .await
                         {
                             Ok(built_map) => {
@@ -1109,7 +1132,7 @@ impl NixDaemonIO for SnixDaemon {
     }
 
     async fn query_missing(&self, derived_paths: Vec<DerivedPath>) -> Result<QueryMissingResult> {
-        let mut drv_paths = Vec::new();
+        let mut drv_targets = Vec::new();
         let mut unknown = Vec::new();
 
         for dp in derived_paths {
@@ -1119,15 +1142,19 @@ impl NixDaemonIO for SnixDaemon {
                         unknown.push(sp);
                     }
                 }
-                DerivedPath::Built { drv_path, .. } => {
-                    drv_paths.push(drv_path);
+                DerivedPath::Built { drv_path, outputs } => {
+                    let req = match outputs {
+                        OutputSpec::All => None,
+                        OutputSpec::Named(names) => Some(names),
+                    };
+                    drv_targets.push((drv_path, req));
                 }
             }
         }
 
         let summary = self
             .build_scheduler
-            .query_missing_for_derivations(&drv_paths)
+            .query_missing_for_derivations_with_outputs(&drv_targets)
             .await?;
 
         unknown.extend(summary.unknown);
