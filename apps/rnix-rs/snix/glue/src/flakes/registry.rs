@@ -140,7 +140,9 @@ mod tests {
 
     #[test]
     fn test_builtin_registry_resolution() {
-        let reg = FlakeRegistry::load_default();
+        let reg = FlakeRegistry {
+            entries: FlakeRegistry::builtin_defaults(),
+        };
         let resolved = reg
             .resolve_indirect("nixpkgs", Some("nixos-26.05"), None)
             .expect("nixpkgs must resolve");

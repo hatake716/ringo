@@ -27,6 +27,7 @@ pub fn run_nixos_rebuild(args: &[String]) -> io::Result<()> {
     let mut opts = CommonOpts::default();
     let mut action: Option<String> = None;
     let mut flake_arg: Option<String> = None;
+    let mut store_path_arg: Option<PathBuf> = None;
     let mut no_flake = false;
     let mut profile_name: Option<String> = None;
     let mut rollback = false;
@@ -56,6 +57,17 @@ pub fn run_nixos_rebuild(args: &[String]) -> io::Result<()> {
                 }
             }
             "--no-flake" => no_flake = true,
+            "--store-path" => {
+                i += 1;
+                store_path_arg = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "--store-path requires a path",
+                        )
+                    })?,
+                ));
+            }
             "-p" | "--profile-name" => {
                 i += 1;
                 profile_name = Some(
@@ -96,6 +108,8 @@ pub fn run_nixos_rebuild(args: &[String]) -> io::Result<()> {
             other => {
                 if let Some(rest) = other.strip_prefix("--flake=") {
                     flake_arg = Some(rest.to_string());
+                } else if let Some(rest) = other.strip_prefix("--store-path=") {
+                    store_path_arg = Some(PathBuf::from(rest));
                 } else if is_nixos_rebuild_action(other) && action.is_none() {
                     action = Some(other.to_string());
                 } else {
@@ -177,6 +191,41 @@ pub fn run_nixos_rebuild(args: &[String]) -> io::Result<()> {
         );
         return activate_configuration(
             &prev.target,
+            &action,
+            specialisation.as_deref(),
+            install_bootloader,
+            target_host.as_deref(),
+            use_remote_sudo,
+        );
+    }
+
+    if let Some(ref sp_path) = store_path_arg {
+        if !matches!(
+            action.as_str(),
+            "switch" | "boot" | "test" | "dry-activate"
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("--store-path cannot be used with '{action}'"),
+            ));
+        }
+        let real_toplevel = std::fs::canonicalize(sp_path).unwrap_or_else(|_| sp_path.clone());
+        if !real_toplevel.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("--store-path '{}' does not exist", real_toplevel.display()),
+            ));
+        }
+        if matches!(action.as_str(), "switch" | "boot") {
+            let generation = profiles::create_generation(&profile_path, &real_toplevel)?;
+            eprintln!(
+                "created system generation {} -> {}",
+                generation.number,
+                real_toplevel.display()
+            );
+        }
+        return activate_configuration(
+            &real_toplevel,
             &action,
             specialisation.as_deref(),
             install_bootloader,
@@ -300,11 +349,7 @@ pub fn run_nixos_rebuild(args: &[String]) -> io::Result<()> {
     };
 
     if action == "dry-build" {
-        let summary = rt.tokio_rt.block_on(
-            rt.store_io
-                .scheduler
-                .query_missing_for_derivations(std::slice::from_ref(&drv_sp)),
-        )?;
+        let summary = rt.query_missing_derivations(std::slice::from_ref(&drv_sp))?;
         if !summary.will_build.is_empty() {
             eprintln!("these {} derivations will be built:", summary.will_build.len());
             for d in &summary.will_build {
@@ -326,7 +371,7 @@ pub fn run_nixos_rebuild(args: &[String]) -> io::Result<()> {
     match action.as_str() {
         "build" | "build-vm" | "build-vm-with-bootloader" | "build-image" => {
             if let Some(ref link) = out_link {
-                rt.local_store.add_perm_root(toplevel_sp, link)?;
+                rt.add_perm_root(toplevel_sp, link)?;
             }
             println!("{}", toplevel_sp.to_absolute_path());
             Ok(())
@@ -434,10 +479,7 @@ fn activate_configuration(
         remote_cmd.push_str(&format!("{} {}", switch_bin.display(), action));
         let status = Command::new("ssh").args([host, &remote_cmd]).status()?;
         if !status.success() {
-            return Err(io::Error::other(format!(
-                "remote switch-to-configuration failed with status {}",
-                status.code().unwrap_or(1)
-            )));
+            std::process::exit(status.code().unwrap_or(1));
         }
         return Ok(());
     }
@@ -459,11 +501,7 @@ fn activate_configuration(
     }
     let status = cmd.status()?;
     if !status.success() {
-        return Err(io::Error::other(format!(
-            "switch-to-configuration '{}' exited with status {}",
-            action,
-            status.code().unwrap_or(1)
-        )));
+        std::process::exit(status.code().unwrap_or(1));
     }
     Ok(())
 }
@@ -608,7 +646,11 @@ pub fn run_nixos_version(args: &[String]) -> io::Result<()> {
     }
 
     let cfg = opts.build_config()?;
-    let sys_link = if Path::new("/run/current-system/nixos-version").exists() {
+    let default_state = cfg.state_dir == Path::new("/nix/var/nix");
+    let sys_link = if opts.store_override.is_none()
+        && default_state
+        && Path::new("/run/current-system/nixos-version").exists()
+    {
         PathBuf::from("/run/current-system")
     } else {
         cfg.state_dir.join("profiles/system")

@@ -15,9 +15,11 @@ clap.workspace = true
 data-encoding.workspace = true
 ed25519-dalek.workspace = true
 futures.workspace = true
+libc.workspace = true
 mimalloc.workspace = true
 nix-compat = { path = "../../nix-compat", features = ["daemon", "flakeref", "serde"] }
 nix-daemon = { path = "../../nix-daemon" }
+parking_lot.workspace = true
 rnix-local-store = { path = "../../local-store" }
 rustyline.workspace = true
 serde.workspace = true
@@ -31,6 +33,7 @@ snix-glue = { path = "../../glue" }
 snix-store = { path = "../../store", default-features = false, features = [] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["full"] }
+tonic.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 url.workspace = true

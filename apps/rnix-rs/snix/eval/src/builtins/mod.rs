@@ -74,7 +74,7 @@ pub async fn coerce_value_to_path(
 
     let path = vs.to_path()?.to_owned();
     if path.is_absolute() {
-        Ok(Ok(path))
+        Ok(Ok(crate::value::canon_path(path)))
     } else {
         Err(ErrorKind::NotAnAbsolutePath(path))
     }
@@ -1129,14 +1129,7 @@ mod pure_builtins {
             let v = try_value!(generators::request_force(&co, key).await);
             set.insert(v.to_str()?);
         }
-        let res = attrs.iter().filter_map(|(k, v)| {
-            if !set.contains(k) {
-                Some((k.clone(), v.clone()))
-            } else {
-                None
-            }
-        });
-        Ok(Value::attrs(NixAttrs::from_iter(res)))
+        Ok(Value::attrs(attrs.remove_attrs(&set)))
     }
 
     #[builtin("replaceStrings")]

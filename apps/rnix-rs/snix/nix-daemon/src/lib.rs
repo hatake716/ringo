@@ -24,7 +24,10 @@ use nix_compat::{
     },
     nixbase32,
     nixhash::{CAHash, CAHashMode, NixHash},
-    store_path::{StorePath, StorePathName, build_ca_path, build_text_path},
+    store_path::{
+        StorePath, StorePathName, build_ca_path, build_text_path,
+        build_text_path_from_content_digest,
+    },
 };
 use parking_lot::RwLock;
 use rnix_local_store::{LocalNixStore, db::DbRealisation, gc::GcAction};
@@ -145,6 +148,41 @@ impl SnixDaemon {
             built_outputs: BTreeMap::new(),
         }
     }
+
+    fn register_drv_outputs_if_drv(&self, name: &str, store_path: &StorePath, raw: &[u8]) {
+        if name.ends_with(".drv")
+            && let Some(ref local) = self.local_store
+            && let Ok(drv) = UnverifiedDerivation::from_aterm_bytes(raw)
+        {
+            let outs: BTreeMap<String, StorePath> = drv
+                .outputs()
+                .iter()
+                .map(|(n, p)| (n.as_str().to_string(), p.clone()))
+                .collect();
+            let _ = local.db.register_derivation_outputs(store_path, &outs);
+        }
+    }
+}
+
+async fn read_regular_node_bytes(
+    blob_engine: &Arc<dyn BlobEngine>,
+    node: &Node,
+    mode_label: &str,
+) -> Result<Vec<u8>> {
+    let Node::File { digest, size, .. } = node else {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("AddToStore {mode_label} mode requires a regular file"),
+        ));
+    };
+    let mut r = blob_engine
+        .open_read(digest, Some(*size))
+        .await
+        .map_err(Error::other)?
+        .ok_or_else(|| Error::new(ErrorKind::NotFound, "ingested blob missing"))?;
+    let mut buf = Vec::with_capacity(*size as usize);
+    tokio::io::AsyncReadExt::read_to_end(&mut r, &mut buf).await?;
+    Ok(buf)
 }
 
 /// Implements [NixDaemonIO] backed by RNIX / Snix store and build services.
@@ -180,35 +218,23 @@ impl NixDaemonIO for SnixDaemon {
     }
 
     #[instrument(skip_all, fields(hash=nix_compat::nixbase32::encode(hash)), level = "debug", ret(Debug))]
-    async fn query_path_from_hash_part(&self, hash: &[u8]) -> Result<Option<UnkeyedValidPathInfo>> {
+    async fn query_path_from_hash_part(&self, hash: &[u8]) -> Result<Option<StorePath>> {
         let digest: [u8; 20] = hash
             .try_into()
             .map_err(|_| Error::other("invalid digest length"))?;
         if let Some(ref local) = self.local_store {
-            if let Some(rec) = local.db.query_path_from_hash_part(&digest)? {
-                return Ok(Some(UnkeyedValidPathInfo {
-                    deriver: rec.deriver,
-                    nar_hash: NarHash::from_digest(rec.nar_sha256),
-                    references: rec.references,
-                    registration_time: rec.registration_time,
-                    nar_size: rec.nar_size,
-                    ultimate: rec.ultimate,
-                    signatures: rec.signatures,
-                    ca: rec.ca,
-                }));
-            }
-            return Ok(None);
+            return Ok(local
+                .db
+                .query_path_from_hash_part(&digest)?
+                .map(|rec| rec.store_path));
         }
-        match self
+        Ok(self
             .build_scheduler
             .path_info_service
             .get(digest)
             .await
             .map_err(std::io::Error::other)?
-        {
-            Some(path_info) => Ok(Some(into_unkeyed_path_info(path_info))),
-            None => Ok(None),
-        }
+            .map(|path_info| path_info.store_path))
     }
 
     async fn query_all_valid_paths(&self) -> Result<Vec<StorePath>> {
@@ -324,14 +350,7 @@ impl NixDaemonIO for SnixDaemon {
     where
         R: tokio::io::AsyncRead + Send + Unpin,
     {
-        let (root_node, nar_sha256, nar_size) = ingest_nar_and_hash(
-            self.build_scheduler.blob_engine.clone(),
-            &self.build_scheduler.directory_service,
-            reader,
-            &None,
-        )
-        .await
-        .map_err(|e| Error::other(e.to_string()))?;
+        const NAR_MAGIC: &[u8; 24] = b"\x0d\0\0\0\0\0\0\0nix-archive-1\0\0\0";
 
         let sp_name = StorePathName::from_str(name)
             .map_err(|e| Error::new(ErrorKind::InvalidInput, format!("invalid store path name '{name}': {e}")))?;
@@ -339,43 +358,69 @@ impl NixDaemonIO for SnixDaemon {
         let is_text = cam_str.starts_with("text:");
         let is_flat = cam_str.starts_with("fixed:") && !cam_str.starts_with("fixed:r:");
 
-        let (store_path, ca) = if is_text {
-            // Read file bytes to compute SHA-256 text digest
-            let Node::File { digest, size, .. } = &root_node else {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    "AddToStore text mode requires a regular file",
-                ));
-            };
-            let mut r = self
-                .build_scheduler
-                .blob_engine
-                .open_read(digest, Some(*size))
+        let (root_node, nar_sha256, nar_size, raw_file_bytes) = if is_text || is_flat {
+            let mut payload = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(reader, &mut payload).await?;
+            if payload.starts_with(NAR_MAGIC) {
+                let mut cursor = std::io::Cursor::new(&payload);
+                let (node, nar_sha256, nar_size) = ingest_nar_and_hash(
+                    self.build_scheduler.blob_engine.clone(),
+                    &self.build_scheduler.directory_service,
+                    &mut cursor,
+                    &None,
+                )
                 .await
-                .map_err(Error::other)?
-                .ok_or_else(|| Error::new(ErrorKind::NotFound, "ingested text blob missing"))?;
-            let mut buf = Vec::with_capacity(*size as usize);
-            tokio::io::AsyncReadExt::read_to_end(&mut r, &mut buf).await?;
-            let sha: [u8; 32] = Sha256::digest(&buf).into();
-            let sp = build_text_path(sp_name, &sha, refs.iter().map(|r| r.as_ref())).to_owned();
+                .map_err(|e| Error::other(e.to_string()))?;
+                let raw = read_regular_node_bytes(
+                    &self.build_scheduler.blob_engine,
+                    &node,
+                    if is_text { "text" } else { "flat" },
+                )
+                .await?;
+                (node, nar_sha256, nar_size, Some(raw))
+            } else {
+                // C++ Nix sends raw un-NAR'd bytes when ingestion method is flat/text.
+                let mut bw = self.build_scheduler.blob_engine.open_write().await;
+                tokio::io::AsyncWriteExt::write_all(&mut bw, &payload).await?;
+                let digest = bw.close().await.map_err(Error::other)?;
+                let node = Node::File {
+                    digest,
+                    size: payload.len() as u64,
+                    executable: false,
+                };
+                let (nar_size, nar_sha256) = self
+                    .build_scheduler
+                    .nar_calculation_service
+                    .calculate_nar(&node)
+                    .await
+                    .map_err(Error::other)?;
+                (node, nar_sha256, nar_size, Some(payload))
+            }
+        } else {
+            let (node, nar_sha256, nar_size) = ingest_nar_and_hash(
+                self.build_scheduler.blob_engine.clone(),
+                &self.build_scheduler.directory_service,
+                reader,
+                &None,
+            )
+            .await
+            .map_err(|e| Error::other(e.to_string()))?;
+            (node, nar_sha256, nar_size, None)
+        };
+
+        let (store_path, ca) = if is_text {
+            let raw = raw_file_bytes.as_deref().unwrap_or(&[]);
+            let sha: [u8; 32] = Sha256::digest(raw).into();
+            let sp = build_text_path_from_content_digest(
+                sp_name,
+                sha,
+                refs.iter().map(|r| r.as_ref()),
+            )
+            .to_owned();
             (sp, CAHash::Text(sha))
         } else if is_flat {
-            let Node::File { digest, size, .. } = &root_node else {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    "AddToStore flat mode requires a regular file",
-                ));
-            };
-            let mut r = self
-                .build_scheduler
-                .blob_engine
-                .open_read(digest, Some(*size))
-                .await
-                .map_err(Error::other)?
-                .ok_or_else(|| Error::new(ErrorKind::NotFound, "ingested flat blob missing"))?;
-            let mut buf = Vec::with_capacity(*size as usize);
-            tokio::io::AsyncReadExt::read_to_end(&mut r, &mut buf).await?;
-            let sha: [u8; 32] = Sha256::digest(&buf).into();
+            let raw = raw_file_bytes.as_deref().unwrap_or(&[]);
+            let sha: [u8; 32] = Sha256::digest(raw).into();
             let h = NixHash::Sha256(sha);
             let sp = build_ca_path(sp_name, false, &h, refs.iter().map(|r| r.as_ref()), false).to_owned();
             (sp, CAHash::Flat(h))
@@ -405,6 +450,10 @@ impl NixDaemonIO for SnixDaemon {
             .put(path_info)
             .await
             .map_err(Error::other)?;
+
+        if is_text && let Some(ref raw) = raw_file_bytes {
+            self.register_drv_outputs_if_drv(name, &store_path, raw);
+        }
 
         Ok(ValidPathInfo {
             path: store_path,
@@ -469,18 +518,7 @@ impl NixDaemonIO for SnixDaemon {
             .await
             .map_err(Error::other)?;
 
-        // If this is a `.drv`, also record its outputs in LocalNixStore DB if present
-        if suffix.ends_with(".drv")
-            && let Some(ref local) = self.local_store
-            && let Ok(drv) = UnverifiedDerivation::from_aterm_bytes(text)
-        {
-            let outs: BTreeMap<String, StorePath> = drv
-                .outputs()
-                .iter()
-                .map(|(n, p)| (n.as_str().to_string(), p.clone()))
-                .collect();
-            let _ = local.db.register_derivation_outputs(&store_path, &outs);
-        }
+        self.register_drv_outputs_if_drv(suffix, &store_path, text);
 
         Ok(store_path)
     }

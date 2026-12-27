@@ -30,7 +30,10 @@ async fn import_with_globals(
     // TODO(sterni): canon_path()?
     let mut path = try_cek_to_value!(coerce_value_to_path(&co, path_val).await?);
 
-    if path.is_dir() {
+    if matches!(
+        generators::request_read_file_type(&co, path.clone()).await,
+        crate::FileType::Directory
+    ) {
         path.push("default.nix");
     }
 
@@ -58,9 +61,15 @@ async fn import_with_globals(
         });
     }
 
+    let compile_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| Some(path.clone()));
+
     let result = crate::compiler::compile(
         &parsed.tree().expr().unwrap(),
-        Some(path.clone()),
+        compile_dir,
         globals,
         None,
         &source,

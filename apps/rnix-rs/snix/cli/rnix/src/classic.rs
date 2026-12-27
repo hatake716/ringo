@@ -206,7 +206,7 @@ pub fn run_nix_instantiate(args: &[String]) -> io::Result<()> {
                         let link = numbered_link(root_base, root_idx);
                         root_idx += 1;
                         if indirect {
-                            rt.local_store.add_perm_root(&sp, &link)?;
+                            rt.add_perm_root(&sp, &link)?;
                         } else {
                             atomic_symlink(&rt.local_store.real_path(&sp), &link)?;
                         }
@@ -302,9 +302,7 @@ pub fn run_nix_build(args: &[String]) -> io::Result<()> {
     }
 
     if dry_run {
-        let summary = rt
-            .tokio_rt
-            .block_on(rt.store_io.scheduler.query_missing_for_derivations(&drv_paths))?;
+        let summary = rt.query_missing_derivations(&drv_paths)?;
         if !summary.will_build.is_empty() {
             eprintln!("these {} derivations will be built:", summary.will_build.len());
             for d in &summary.will_build {
@@ -325,7 +323,7 @@ pub fn run_nix_build(args: &[String]) -> io::Result<()> {
                     let suffixed = PathBuf::from(format!("{}-{}", base.display(), out_name));
                     numbered_link(&suffixed, link_idx)
                 };
-                rt.local_store.add_perm_root(&out_sp, &link)?;
+                rt.add_perm_root(&out_sp, &link)?;
             }
             println!("{}", out_sp.to_absolute_path());
             if out_name.as_str() == "out" {
@@ -521,11 +519,7 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
                 let sp = rt.parse_store_path_arg(path_part)?;
                 if dry_run {
                     if sp.name().is_drv() {
-                        let summary = rt.tokio_rt.block_on(
-                            rt.store_io
-                                .scheduler
-                                .query_missing_for_derivations(std::slice::from_ref(&sp)),
-                        )?;
+                        let summary = rt.query_missing_derivations(std::slice::from_ref(&sp))?;
                         for d in summary.will_build {
                             eprintln!("  {}", d.to_absolute_path());
                         }
@@ -551,7 +545,7 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
                             let link = numbered_link(root_base, link_idx);
                             link_idx += 1;
                             if indirect {
-                                rt.local_store.add_perm_root(&out_sp, &link)?;
+                                rt.add_perm_root(&out_sp, &link)?;
                             } else {
                                 atomic_symlink(&rt.local_store.real_path(&out_sp), &link)?;
                             }
@@ -559,8 +553,16 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
                         println!("{}", out_sp.to_absolute_path());
                     }
                 } else {
-                    rt.tokio_rt
-                        .block_on(rt.store_io.scheduler.realize_store_path(&sp.as_ref()))?;
+                    rt.realize_store_path(&sp)?;
+                    if let Some(ref root_base) = add_root {
+                        let link = numbered_link(root_base, link_idx);
+                        link_idx += 1;
+                        if indirect {
+                            rt.add_perm_root(&sp, &link)?;
+                        } else {
+                            atomic_symlink(&rt.local_store.real_path(&sp), &link)?;
+                        }
+                    }
                     println!("{}", sp.to_absolute_path());
                 }
             }
@@ -733,7 +735,7 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
                 "gc-dead" => GcAction::ReturnDead,
                 _ => GcAction::DeleteDead,
             };
-            let res = rt.local_store.collect_garbage(action, &[], 0)?;
+            let res = rt.collect_garbage(action, &[], 0)?;
             for p in &res.paths {
                 println!("{}", p.to_absolute_path());
             }
@@ -750,9 +752,7 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
                 .iter()
                 .map(|p| rt.parse_store_path_arg(p))
                 .collect::<io::Result<_>>()?;
-            let res = rt
-                .local_store
-                .collect_garbage(GcAction::DeleteSpecific, &targets, 0)?;
+            let res = rt.collect_garbage(GcAction::DeleteSpecific, &targets, 0)?;
             for p in &res.paths {
                 println!("{}", p.to_absolute_path());
             }
@@ -763,26 +763,16 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
             );
         }
         "optimise" => {
-            let res = rt.local_store.optimise_store()?;
-            eprintln!(
-                "{:.2} MiB freed by hard-linking {} files",
-                res.bytes_saved as f64 / (1024.0 * 1024.0),
-                res.files_deduplicated
-            );
+            if let Some(res) = rt.optimise_store()? {
+                eprintln!(
+                    "{:.2} MiB freed by hard-linking {} files",
+                    res.bytes_saved as f64 / (1024.0 * 1024.0),
+                    res.files_deduplicated
+                );
+            }
         }
         "verify" => {
-            let res = rt
-                .tokio_rt
-                .block_on(rt.local_store.verify_store(check_contents))?;
-            for p in &res.missing_paths {
-                eprintln!("path '{}' disappeared", p.to_absolute_path());
-            }
-            for p in &res.corrupted_paths {
-                eprintln!("path '{}' was modified!", p.to_absolute_path());
-            }
-            if !res.missing_paths.is_empty() || !res.corrupted_paths.is_empty() {
-                return Err(io::Error::other("store verification failed"));
-            }
+            rt.verify_store(check_contents)?;
         }
         "sign" => {
             let kf = key_file.ok_or_else(|| {
@@ -1329,7 +1319,7 @@ pub fn run_nix_collect_garbage(args: &[String]) -> io::Result<()> {
         }
     }
 
-    let res = rt.local_store.collect_garbage(GcAction::DeleteDead, &[], 0)?;
+    let res = rt.collect_garbage(GcAction::DeleteDead, &[], 0)?;
     eprintln!(
         "{} store paths deleted, {:.2} MiB freed",
         res.paths.len(),
@@ -1566,7 +1556,7 @@ pub fn add_path_to_local_store(
         )
         .to_owned();
 
-        rt.local_store
+        rt.path_info_service
             .put(PathInfo {
                 store_path: store_path.clone(),
                 node,

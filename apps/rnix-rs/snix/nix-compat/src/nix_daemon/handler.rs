@@ -269,8 +269,37 @@ where
                             .await?
                     }
                     Operation::QueryPathFromHashPart => {
-                        let hash: Bytes = self.reader.read_value().await?;
-                        Self::handle(&self.writer, io.query_path_from_hash_part(&hash)).await?
+                        let hash_str: String = self.reader.read_value().await?;
+                        let digest: [u8; 20] = if hash_str.len() == 32 {
+                            crate::nixbase32::decode_fixed::<20>(hash_str.as_bytes()).map_err(
+                                |e| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        format!("invalid hash part '{hash_str}': {e}"),
+                                    )
+                                },
+                            )?
+                        } else if hash_str.len() == 20 {
+                            hash_str.as_bytes().try_into().map_err(|_| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "invalid hash part",
+                                )
+                            })?
+                        } else {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "invalid hash part length {}: expected 32 nixbase32 chars",
+                                    hash_str.len()
+                                ),
+                            ));
+                        };
+                        Self::handle(&self.writer, async {
+                            let sp = io.query_path_from_hash_part(&digest).await?;
+                            Ok(sp.map(|p| p.to_absolute_path()).unwrap_or_default())
+                        })
+                        .await?
                     }
                     Operation::QuerySubstitutablePathInfos => {
                         let paths: std::collections::BTreeMap<StorePath, Option<String>> =

@@ -146,27 +146,25 @@ impl BuildScheduler {
             return Ok(None);
         }
 
-        for sub_url in &cfg.substituters {
-            match self
-                .fetcher
-                .fetch_closure_verified(
-                    sub_url,
-                    store_path,
-                    &cfg.trusted_public_keys,
-                    cfg.require_sigs,
-                )
-                .await
-            {
-                Ok(pi) => {
-                    debug!(%store_path, %sub_url, "substituted store path from binary cache");
-                    return Ok(Some(pi));
-                }
-                Err(e) => {
-                    debug!(%store_path, %sub_url, error = %e, "substituter miss");
-                }
+        match self
+            .fetcher
+            .fetch_closure_from_substituters(
+                &cfg.substituters,
+                store_path,
+                &cfg.trusted_public_keys,
+                cfg.require_sigs,
+            )
+            .await
+        {
+            Ok(pi) => {
+                debug!(%store_path, "substituted store path from binary cache");
+                Ok(Some(pi))
+            }
+            Err(e) => {
+                debug!(%store_path, error = %e, "substituter miss");
+                Ok(None)
             }
         }
-        Ok(None)
     }
 
     /// Realizes a given [StorePath] by substituting, fetching, or building it.

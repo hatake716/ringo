@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 use bstr::{BStr, ByteSlice};
 use codemap::Span;
 use itertools::Itertools as _;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 use serde::de::{Deserializer, Error, Visitor};
 
@@ -222,13 +222,20 @@ impl NixAttrs {
 
         // Slightly more advanced, but still optimised updates
         match (Rc::unwrap_or_clone(self.0), Rc::unwrap_or_clone(other.0)) {
-            (AttrsRep::Map { mut attrs, .. }, AttrsRep::KV { name, value }) => {
+            (AttrsRep::Map { mut attrs, mut pos }, AttrsRep::KV { name, value }) => {
                 attrs.insert(NAME.clone(), name);
                 attrs.insert(VALUE.clone(), value);
-                AttrsRep::Map { attrs, pos: None }.into()
+                if let Some(ref mut p) = pos {
+                    p.remove(NAME.as_bstr());
+                    p.remove(VALUE.as_bstr());
+                    if p.is_empty() {
+                        pos = None;
+                    }
+                }
+                AttrsRep::Map { attrs, pos }.into()
             }
 
-            (AttrsRep::KV { name, value }, AttrsRep::Map { mut attrs, .. }) => {
+            (AttrsRep::KV { name, value }, AttrsRep::Map { mut attrs, pos }) => {
                 match attrs.entry(NAME.clone()) {
                     hash_map::Entry::Vacant(e) => {
                         e.insert(name);
@@ -245,11 +252,35 @@ impl NixAttrs {
                     hash_map::Entry::Occupied(_) => { /* value from `m` has precedence */ }
                 };
 
-                AttrsRep::Map { attrs, pos: None }.into()
+                AttrsRep::Map { attrs, pos }.into()
             }
 
             // Plain merge of maps.
-            (AttrsRep::Map { attrs: mut m1, .. }, AttrsRep::Map { attrs: mut m2, .. }) => {
+            (
+                AttrsRep::Map {
+                    attrs: mut m1,
+                    pos: p1,
+                },
+                AttrsRep::Map {
+                    attrs: mut m2,
+                    pos: p2,
+                },
+            ) => {
+                let pos = match (p1, p2) {
+                    (None, None) => None,
+                    (None, Some(p2)) => Some(p2),
+                    (Some(mut p1), p2_opt) => {
+                        // Keys present in RHS override LHS (and clear any stale LHS span
+                        // even when the RHS key has no recorded position).
+                        for key in m2.keys() {
+                            p1.remove(key);
+                        }
+                        if let Some(p2) = p2_opt {
+                            p1.extend(*p2);
+                        }
+                        (!p1.is_empty()).then_some(p1)
+                    }
+                };
                 let map = if m1.len() >= m2.len() {
                     m1.extend(m2);
                     m1
@@ -259,11 +290,7 @@ impl NixAttrs {
                     }
                     m2
                 };
-                AttrsRep::Map {
-                    attrs: map,
-                    pos: None,
-                }
-                .into()
+                AttrsRep::Map { attrs: map, pos }.into()
             }
 
             // Cases handled above by the borrowing match:
@@ -473,31 +500,53 @@ impl NixAttrs {
     }
 
     /// Calculate the intersection of the attribute sets.
-    /// The right side value is used when the keys match.
+    /// The right side value and source position are used when the keys match.
     pub(crate) fn intersect(&self, other: &Self) -> NixAttrs {
         match (self.0.as_ref(), other.0.as_ref()) {
             (AttrsRep::Empty, _) | (_, AttrsRep::Empty) => AttrsRep::Empty.into(),
-            (AttrsRep::Map { attrs: lhs, .. }, AttrsRep::Map { attrs: rhs, .. }) => {
+            (
+                AttrsRep::Map { attrs: lhs, .. },
+                AttrsRep::Map {
+                    attrs: rhs,
+                    pos: rhs_pos,
+                },
+            ) => {
                 let mut out = FxHashMap::with_capacity_and_hasher(
                     std::cmp::min(lhs.len(), rhs.len()),
                     rustc_hash::FxBuildHasher,
                 );
+                let mut out_pos = rhs_pos.as_ref().map(|rp| {
+                    Box::new(FxHashMap::with_capacity_and_hasher(
+                        std::cmp::min(lhs.len(), rp.len()),
+                        rustc_hash::FxBuildHasher,
+                    ))
+                });
                 if lhs.len() < rhs.len() {
                     for key in lhs.keys() {
                         if let Some(val) = rhs.get(key) {
                             out.insert(key.clone(), val.clone());
+                            if let (Some(rp), Some(op)) = (&rhs_pos, &mut out_pos)
+                                && let Some(&span) = rp.get(key)
+                            {
+                                op.insert(key.clone(), span);
+                            }
                         }
                     }
                 } else {
                     for (key, val) in rhs.iter() {
                         if lhs.contains_key(key) {
                             out.insert(key.clone(), val.clone());
+                            if let (Some(rp), Some(op)) = (&rhs_pos, &mut out_pos)
+                                && let Some(&span) = rp.get(key)
+                            {
+                                op.insert(key.clone(), span);
+                            }
                         }
                     }
                 };
                 AttrsRep::Map {
                     attrs: out,
-                    pos: None,
+                    pos: out_pos.filter(|p| !p.is_empty()),
                 }
                 .into()
             }
@@ -516,13 +565,35 @@ impl NixAttrs {
                     out.into()
                 }
             }
-            (AttrsRep::KV { .. }, AttrsRep::Map { attrs, .. }) => {
+            (
+                AttrsRep::KV { .. },
+                AttrsRep::Map {
+                    attrs,
+                    pos: rhs_pos,
+                },
+            ) => {
                 let mut out = FxHashMap::with_capacity_and_hasher(2, rustc_hash::FxBuildHasher);
+                let mut out_pos = rhs_pos.as_ref().map(|_| {
+                    Box::new(FxHashMap::with_capacity_and_hasher(
+                        2,
+                        rustc_hash::FxBuildHasher,
+                    ))
+                });
                 if let Some(name) = attrs.get(NAME.as_bstr()) {
                     out.insert(NAME.clone(), name.clone());
+                    if let (Some(rp), Some(op)) = (&rhs_pos, &mut out_pos)
+                        && let Some(&span) = rp.get(NAME.as_bstr())
+                    {
+                        op.insert(NAME.clone(), span);
+                    }
                 }
                 if let Some(value) = attrs.get(VALUE.as_bstr()) {
                     out.insert(VALUE.clone(), value.clone());
+                    if let (Some(rp), Some(op)) = (&rhs_pos, &mut out_pos)
+                        && let Some(&span) = rp.get(VALUE.as_bstr())
+                    {
+                        op.insert(VALUE.clone(), span);
+                    }
                 }
 
                 if out.is_empty() {
@@ -530,12 +601,77 @@ impl NixAttrs {
                 } else {
                     AttrsRep::Map {
                         attrs: out,
-                        pos: None,
+                        pos: out_pos.filter(|p| !p.is_empty()),
                     }
                     .into()
                 }
             }
             (AttrsRep::KV { .. }, AttrsRep::KV { .. }) => other.clone(),
+        }
+    }
+
+    /// Return a copy of this attribute set without `keys`, preserving source positions of
+    /// surviving attributes.
+    pub fn remove_attrs(&self, keys: &FxHashSet<NixString>) -> Self {
+        match self.0.as_ref() {
+            AttrsRep::Empty => NixAttrs::empty(),
+            AttrsRep::KV { name, value } => {
+                let keep_name = !keys.contains(NAME.as_bstr());
+                let keep_value = !keys.contains(VALUE.as_bstr());
+                match (keep_name, keep_value) {
+                    (false, false) => NixAttrs::empty(),
+                    (true, true) => self.clone(),
+                    (true, false) => {
+                        let mut out =
+                            FxHashMap::with_capacity_and_hasher(1, rustc_hash::FxBuildHasher);
+                        out.insert(NAME.clone(), name.clone());
+                        AttrsRep::Map {
+                            attrs: out,
+                            pos: None,
+                        }
+                        .into()
+                    }
+                    (false, true) => {
+                        let mut out =
+                            FxHashMap::with_capacity_and_hasher(1, rustc_hash::FxBuildHasher);
+                        out.insert(VALUE.clone(), value.clone());
+                        AttrsRep::Map {
+                            attrs: out,
+                            pos: None,
+                        }
+                        .into()
+                    }
+                }
+            }
+            AttrsRep::Map { attrs, pos } => {
+                let mut out =
+                    FxHashMap::with_capacity_and_hasher(attrs.len(), rustc_hash::FxBuildHasher);
+                for (k, v) in attrs {
+                    if !keys.contains(k) {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+                if out.is_empty() {
+                    return NixAttrs::empty();
+                }
+                let out_pos = pos.as_ref().and_then(|p| {
+                    let mut op = FxHashMap::with_capacity_and_hasher(
+                        std::cmp::min(p.len(), out.len()),
+                        rustc_hash::FxBuildHasher,
+                    );
+                    for (k, &span) in p.iter() {
+                        if !keys.contains(k) {
+                            op.insert(k.clone(), span);
+                        }
+                    }
+                    (!op.is_empty()).then(|| Box::new(op))
+                });
+                AttrsRep::Map {
+                    attrs: out,
+                    pos: out_pos,
+                }
+                .into()
+            }
         }
     }
 

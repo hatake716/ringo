@@ -167,6 +167,8 @@ rustPlatform.buildRustPackage {
     "$out/bin/nix" --version | grep -q "2.28.0-rnix"
     "$out/bin/nixos-rebuild" --help | grep -q "switch"
     test "$("$out/bin/nix-instantiate" --eval -E '1 + 2')" = "3"
+    "$out/bin/nix-build" --quiet --expr '{}' --no-out-link
+    "$out/bin/nix-build" --quiet --expr '{ a = { b = 1; }; }' --no-out-link
 
     tmp_conf="$TMPDIR/rnix-install-check-conf"
     mkdir -p "$tmp_conf"

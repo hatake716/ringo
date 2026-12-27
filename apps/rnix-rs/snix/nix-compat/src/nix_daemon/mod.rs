@@ -48,7 +48,7 @@ pub trait NixDaemonIO: Sync {
     fn query_path_from_hash_part(
         &self,
         hash: &[u8],
-    ) -> impl std::future::Future<Output = Result<Option<UnkeyedValidPathInfo>>> + Send;
+    ) -> impl std::future::Future<Output = Result<Option<StorePath>>> + Send;
 
     fn query_valid_paths(
         &self,
@@ -346,7 +346,7 @@ mod tests {
         async fn query_path_from_hash_part(
             &self,
             _hash: &[u8],
-        ) -> std::io::Result<Option<UnkeyedValidPathInfo>> {
+        ) -> std::io::Result<Option<StorePath>> {
             Ok(None)
         }
 

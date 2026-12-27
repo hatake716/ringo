@@ -4,6 +4,7 @@
 //! `nix-channel`, `nix-daemon`, `nixos-rebuild`, `nixos-option`, `nixos-version`).
 
 mod classic;
+mod daemon_client;
 mod nix2;
 mod nixos_rebuild;
 mod runtime;

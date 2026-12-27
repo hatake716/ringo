@@ -212,7 +212,7 @@ pub fn resolve_and_eval_flake_expr(
     );
     let res = rt.evaluate_expression(
         &combined,
-        Some(resolved.flake_nix_path.clone()),
+        resolved.flake_nix_path.parent().map(Path::to_path_buf),
         None,
         opts,
         strict,
@@ -494,9 +494,7 @@ fn cmd_build(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
 
     if dry_run {
         let drv_only: Vec<StorePath> = targets.iter().map(|(s, _)| s.clone()).collect();
-        let summary = rt
-            .tokio_rt
-            .block_on(rt.store_io.scheduler.query_missing_for_derivations(&drv_only))?;
+        let summary = rt.query_missing_derivations(&drv_only)?;
         if !summary.will_build.is_empty() {
             eprintln!("these {} derivations will be built:", summary.will_build.len());
             for d in &summary.will_build {
@@ -523,7 +521,7 @@ fn cmd_build(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
                     let suffixed = PathBuf::from(format!("{}-{}", base.display(), out_name));
                     numbered_link(&suffixed, link_idx)
                 };
-                rt.local_store.add_perm_root(out_sp, &link)?;
+                rt.add_perm_root(out_sp, &link)?;
             }
             if print_out_paths && !json_out {
                 println!("{}", out_sp.to_absolute_path());
@@ -1056,20 +1054,34 @@ fn cmd_store(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
 
     match sub {
         "ping" | "info" => {
+            let (store_url, version, trusted) = if let Some(ref daemon) = rt.daemon_client {
+                let url = if rt.config.store_uri == "auto" {
+                    "daemon".to_string()
+                } else {
+                    rt.config.store_uri.clone()
+                };
+                let ver = daemon
+                    .daemon_version()
+                    .unwrap_or("2.28.0-rnix")
+                    .to_string();
+                (url, ver, daemon.trusted())
+            } else {
+                (rt.config.store_uri.clone(), "2.28.0-rnix".to_string(), 1)
+            };
             if json_out {
                 println!(
                     "{}",
                     json!({
-                        "url": rt.config.store_uri,
+                        "url": store_url,
                         "storeDir": rt.local_store.store_dir().to_string_lossy(),
-                        "version": "2.28.0-rnix",
-                        "trusted": 1,
+                        "version": version,
+                        "trusted": trusted,
                     })
                 );
             } else {
-                println!("Store URL: {}", rt.config.store_uri);
-                println!("Version: 2.28.0-rnix");
-                println!("Trusted: 1");
+                println!("Store URL: {store_url}");
+                println!("Version: {version}");
+                println!("Trusted: {trusted}");
             }
             Ok(())
         }
@@ -1159,9 +1171,7 @@ fn cmd_store(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
             Ok(())
         }
         "gc" => {
-            let res = rt
-                .local_store
-                .collect_garbage(GcAction::DeleteDead, &[], max_freed)?;
+            let res = rt.collect_garbage(GcAction::DeleteDead, &[], max_freed)?;
             for p in &res.paths {
                 println!("{}", p.to_absolute_path());
             }
@@ -1177,38 +1187,25 @@ fn cmd_store(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
                 .iter()
                 .map(|p| rt.parse_store_path_arg(p))
                 .collect::<io::Result<_>>()?;
-            let res = rt
-                .local_store
-                .collect_garbage(GcAction::DeleteSpecific, &targets, 0)?;
+            let res = rt.collect_garbage(GcAction::DeleteSpecific, &targets, 0)?;
             for p in &res.paths {
                 println!("{}", p.to_absolute_path());
             }
             Ok(())
         }
         "optimise" | "optimize" => {
-            let res = rt.local_store.optimise_store()?;
-            eprintln!(
-                "{:.2} MiB freed by hard-linking {} files",
-                res.bytes_saved as f64 / (1024.0 * 1024.0),
-                res.files_deduplicated
-            );
+            if let Some(res) = rt.optimise_store()? {
+                eprintln!(
+                    "{:.2} MiB freed by hard-linking {} files",
+                    res.bytes_saved as f64 / (1024.0 * 1024.0),
+                    res.files_deduplicated
+                );
+            }
             Ok(())
         }
         "verify" => {
             let _ = verify_all;
-            let res = rt
-                .tokio_rt
-                .block_on(rt.local_store.verify_store(check_contents))?;
-            for p in &res.missing_paths {
-                eprintln!("path '{}' disappeared", p.to_absolute_path());
-            }
-            for p in &res.corrupted_paths {
-                eprintln!("path '{}' was modified!", p.to_absolute_path());
-            }
-            if !res.missing_paths.is_empty() || !res.corrupted_paths.is_empty() {
-                return Err(io::Error::other("store verification failed"));
-            }
-            Ok(())
+            rt.verify_store(check_contents)
         }
         "sign" => {
             let kf = key_file.ok_or_else(|| {
@@ -1665,15 +1662,7 @@ fn cmd_copy(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
         let rt = RnixRuntime::new(&opts)?;
         for p in &positionals {
             let sp = rt.parse_store_path_arg(p)?;
-            let got = rt
-                .tokio_rt
-                .block_on(rt.store_io.scheduler.realize_store_path(&sp.as_ref()))?;
-            if got.is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("could not copy '{sp}' from '{from}'"),
-                ));
-            }
+            rt.realize_store_path(&sp)?;
         }
         return Ok(());
     }
@@ -1993,8 +1982,7 @@ else
             .ok_or_else(|| io::Error::other("app missing program"))?;
         // Realize store path of program if it is inside the store
         if let Ok((sp, sub)) = StorePath::from_absolute_path_full(prog_str) {
-            rt.tokio_rt
-                .block_on(rt.store_io.scheduler.realize_store_path(&sp.as_ref()))?;
+            rt.realize_store_path(&sp)?;
             let real = rt.local_store.real_path(&sp);
             if sub.as_os_str().is_empty() {
                 real
@@ -2373,7 +2361,7 @@ pub fn run_nix_daemon(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
         i += 1;
     }
 
-    let rt = RnixRuntime::new(&opts)?;
+    let rt = RnixRuntime::new_local(&opts)?;
     let substituters: Vec<Url> = rt
         .config
         .substituters
@@ -2438,7 +2426,11 @@ pub fn run_nix_daemon(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
                         .await
                     {
                         Ok(mut handler) => {
-                            let _ = handler.handle_client().await;
+                            if let Err(e) = handler.handle_client().await
+                                && e.kind() != io::ErrorKind::UnexpectedEof
+                            {
+                                tracing::debug!(err = %e, "client session ended");
+                            }
                         }
                         Err(e) => {
                             tracing::debug!(err = %e, "client handshake ended");

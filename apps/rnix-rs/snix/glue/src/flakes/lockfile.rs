@@ -180,6 +180,66 @@ impl LockFile {
             idx += 1;
         }
     }
+
+    /// Remove all lockfile nodes that are no longer reachable from `self.root`
+    /// (through direct edges or `follows` chains), matching Nix lockfile GC semantics.
+    pub fn gc_unreachable(&mut self) {
+        use std::collections::VecDeque;
+
+        let mut reachable: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        reachable.insert(self.root.clone());
+        queue.push_back(self.root.clone());
+
+        while let Some(node_key) = queue.pop_front() {
+            let Some(node) = self.nodes.get(&node_key) else {
+                continue;
+            };
+            for spec in node.inputs.values() {
+                let mut visited_edges = HashSet::new();
+                self.collect_spec_reachable(spec, &mut visited_edges, &mut reachable, &mut queue);
+            }
+        }
+
+        self.nodes.retain(|k, _| reachable.contains(k));
+    }
+
+    fn collect_spec_reachable(
+        &self,
+        spec: &InputSpec,
+        visited_edges: &mut HashSet<String>,
+        reachable: &mut HashSet<String>,
+        queue: &mut std::collections::VecDeque<String>,
+    ) -> Option<String> {
+        match spec {
+            InputSpec::Direct(target) => {
+                if self.nodes.contains_key(target) {
+                    if reachable.insert(target.clone()) {
+                        queue.push_back(target.clone());
+                    }
+                    Some(target.clone())
+                } else {
+                    None
+                }
+            }
+            InputSpec::Follows(path) => {
+                let mut cur = self.root.clone();
+                if reachable.insert(cur.clone()) {
+                    queue.push_back(cur.clone());
+                }
+                for segment in path {
+                    let edge_key = format!("{cur}/{segment}");
+                    if !visited_edges.insert(edge_key) {
+                        return None;
+                    }
+                    let node = self.nodes.get(&cur)?;
+                    let next_spec = node.inputs.get(segment)?;
+                    cur = self.collect_spec_reachable(next_spec, visited_edges, reachable, queue)?;
+                }
+                Some(cur)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -248,5 +308,43 @@ mod tests {
 
         let reparsed = LockFile::from_json_str(&lock.to_json_pretty().unwrap()).unwrap();
         assert_eq!(lock, reparsed);
+    }
+
+    #[test]
+    fn test_lockfile_gc_unreachable_preserves_follows_and_prunes_dead() {
+        let json = r#"{
+  "nodes": {
+    "dead-child": {
+      "locked": { "path": "/tmp/dc", "type": "path" }
+    },
+    "dead-parent": {
+      "inputs": { "c": "dead-child" },
+      "locked": { "path": "/tmp/dp", "type": "path" }
+    },
+    "kept": {
+      "inputs": { "sub": ["shared-holder", "sub"] },
+      "locked": { "path": "/tmp/kept", "type": "path" }
+    },
+    "root": {
+      "inputs": { "kept": "kept", "shared-holder": "shared-holder" }
+    },
+    "shared-holder": {
+      "inputs": { "sub": "sub-target" },
+      "locked": { "path": "/tmp/sh", "type": "path" }
+    },
+    "sub-target": {
+      "locked": { "path": "/tmp/st", "type": "path" }
+    }
+  },
+  "root": "root",
+  "version": 7
+}"#;
+        let mut lock = LockFile::from_json_str(json).unwrap();
+        lock.gc_unreachable();
+        assert!(lock.nodes.contains_key("kept"));
+        assert!(lock.nodes.contains_key("shared-holder"));
+        assert!(lock.nodes.contains_key("sub-target"));
+        assert!(!lock.nodes.contains_key("dead-parent"));
+        assert!(!lock.nodes.contains_key("dead-child"));
     }
 }

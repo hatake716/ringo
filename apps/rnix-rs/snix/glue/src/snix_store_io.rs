@@ -33,11 +33,17 @@ use snix_store::pathinfoservice::{PathInfo, PathInfoService};
 /// hide this implementation detail of the glue itself so that glue can be used with more than one
 /// implementation of "Snix Store IO" which does not necessarily bring the concept of blob service,
 /// directory service or path info service.
+pub type StorePathValidator =
+    Arc<dyn Fn(&nix_compat::store_path::StorePath) -> bool + Send + Sync>;
+
 pub struct SnixStoreIO {
     pub scheduler: Arc<BuildScheduler>,
 
     std_io: StdIO,
     pub(crate) tokio_handle: tokio::runtime::Handle,
+    direct_store_dir: Option<std::path::PathBuf>,
+    path_validator: Option<StorePathValidator>,
+    verified_on_disk: std::sync::RwLock<std::collections::HashSet<[u8; 20]>>,
 }
 
 impl SnixStoreIO {
@@ -68,7 +74,93 @@ impl SnixStoreIO {
             )),
             std_io: StdIO {},
             tokio_handle,
+            direct_store_dir: None,
+            path_validator: None,
+            verified_on_disk: std::sync::RwLock::new(std::collections::HashSet::new()),
         }
+    }
+
+    /// Enable direct POSIX filesystem reads when `dir == "/nix/store"` and the store path
+    /// is already materialized on disk and valid in the store database / daemon.
+    pub fn with_direct_store_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.direct_store_dir = Some(dir);
+        self
+    }
+
+    /// Attach an explicit store-path validity check (used by `nix-daemon` clients to handle
+    /// uncheckpointed SQLite WAL paths accurately).
+    pub fn with_path_validator(mut self, validator: StorePathValidator) -> Self {
+        self.path_validator = Some(validator);
+        self
+    }
+
+    /// Check whether `store_path` is materialized under `/nix/store` and valid in the store.
+    fn is_valid_on_disk(&self, store_path: &StorePathRef<'_>) -> bool {
+        if self.direct_store_dir.as_deref() != Some(std::path::Path::new("/nix/store")) {
+            return false;
+        }
+        if self
+            .verified_on_disk
+            .read()
+            .expect("verified_on_disk lock poisoned")
+            .contains(store_path.digest())
+        {
+            return true;
+        }
+        let disk_path = std::path::Path::new("/nix/store").join(store_path.to_string());
+        if disk_path.symlink_metadata().is_err() {
+            return false;
+        }
+        let valid = if let Some(ref validator) = self.path_validator {
+            validator(&store_path.to_owned())
+        } else {
+            self.tokio_handle
+                .block_on(self.scheduler.path_info_service.has(*store_path.digest()))
+                .unwrap_or(false)
+        };
+        if valid {
+            self.verified_on_disk
+                .write()
+                .expect("verified_on_disk lock poisoned")
+                .insert(*store_path.digest());
+        }
+        valid
+    }
+
+    /// Async check whether a `StorePath` is already present in the store (cache/disk/daemon).
+    pub async fn has_valid_store_path_async(
+        &self,
+        store_path: &nix_compat::store_path::StorePath,
+    ) -> bool {
+        if self.direct_store_dir.as_deref() == Some(std::path::Path::new("/nix/store")) {
+            if self
+                .verified_on_disk
+                .read()
+                .expect("verified_on_disk lock poisoned")
+                .contains(store_path.digest())
+            {
+                return true;
+            }
+        }
+        if self
+            .scheduler
+            .path_info_service
+            .has(*store_path.digest())
+            .await
+            .unwrap_or(false)
+        {
+            if self.direct_store_dir.as_deref() == Some(std::path::Path::new("/nix/store")) {
+                let disk_path = std::path::Path::new("/nix/store").join(store_path.to_string());
+                if disk_path.symlink_metadata().is_ok() {
+                    self.verified_on_disk
+                        .write()
+                        .expect("verified_on_disk lock poisoned")
+                        .insert(*store_path.digest());
+                }
+            }
+            return true;
+        }
+        false
     }
 
     /// for a given [StorePath] and additional [snix_castore::Path] inside the store path,
@@ -225,6 +317,14 @@ fn normalize_path(path: &std::path::Path) -> std::path::PathBuf {
     out
 }
 
+fn normalize_if_absolute(path: &std::path::Path) -> std::borrow::Cow<'_, std::path::Path> {
+    if path.is_absolute() {
+        std::borrow::Cow::Owned(normalize_path(path))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
+
 /// Helper function peeking at a [snix_castore::Node] and returning its [FileType]
 fn node_get_type(node: &Node) -> FileType {
     match node {
@@ -252,7 +352,12 @@ fn parse_store_and_sub_path<'a>(
 impl EvalIO for SnixStoreIO {
     #[instrument(skip(self), ret(level = Level::TRACE), err)]
     fn path_exists(&self, path: &std::path::Path) -> io::Result<bool> {
-        if parse_store_and_sub_path(path).is_ok() {
+        let path = normalize_if_absolute(path);
+        let path = path.as_ref();
+        if let Ok((store_path, _)) = parse_store_and_sub_path(path) {
+            if self.is_valid_on_disk(&store_path) {
+                return self.std_io.path_exists(path);
+            }
             if self
                 .tokio_handle
                 .block_on(self.resolve_with_symlinks(path, true))?
@@ -272,7 +377,12 @@ impl EvalIO for SnixStoreIO {
 
     #[instrument(skip(self), err)]
     fn open(&self, path: &std::path::Path) -> io::Result<Box<dyn io::Read>> {
-        if parse_store_and_sub_path(path).is_ok() {
+        let path = normalize_if_absolute(path);
+        let path = path.as_ref();
+        if let Ok((store_path, _)) = parse_store_and_sub_path(path) {
+            if self.is_valid_on_disk(&store_path) {
+                return self.std_io.open(path);
+            }
             self.tokio_handle.block_on(async {
                 if let Some(path_info) = self.resolve_following_symlinks(path).await? {
                     // depending on the node type, treat open differently
@@ -319,7 +429,12 @@ impl EvalIO for SnixStoreIO {
 
     #[instrument(skip(self), ret(level = Level::TRACE), err)]
     fn file_type(&self, path: &std::path::Path) -> io::Result<FileType> {
-        if parse_store_and_sub_path(path).is_ok() {
+        let path = normalize_if_absolute(path);
+        let path = path.as_ref();
+        if let Ok((store_path, _)) = parse_store_and_sub_path(path) {
+            if self.is_valid_on_disk(&store_path) {
+                return self.std_io.file_type(path);
+            }
             if let Some(path_info) = self
                 .tokio_handle
                 .block_on(async { self.resolve_with_symlinks(path, false).await })?
@@ -335,7 +450,12 @@ impl EvalIO for SnixStoreIO {
 
     #[instrument(skip(self), ret(level = Level::TRACE), err)]
     fn read_dir(&self, path: &std::path::Path) -> io::Result<Vec<(bytes::Bytes, FileType)>> {
-        if parse_store_and_sub_path(path).is_ok() {
+        let path = normalize_if_absolute(path);
+        let path = path.as_ref();
+        if let Ok((store_path, _)) = parse_store_and_sub_path(path) {
+            if self.is_valid_on_disk(&store_path) {
+                return self.std_io.read_dir(path);
+            }
             self.tokio_handle.block_on(async {
                 if let Some(path_info) = self.resolve_following_symlinks(path).await? {
                     match path_info.node {
@@ -558,5 +678,62 @@ mod tests {
             }
             _ => panic!("unexpected value type: {value:?}"),
         }
+    }
+
+    #[test]
+    fn eval_io_normalizes_parent_dot_on_disk() {
+        let tmpdir = TempDir::new().unwrap();
+        let dir_path = tmpdir.path().join("pkg");
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let cargo_toml = dir_path.join("Cargo.toml");
+        std::fs::write(&cargo_toml, b"[package]\nname = \"demo\"\n").unwrap();
+
+        let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
+        let (
+            _blob_store,
+            _chunk_store,
+            blob_engine,
+            directory_service,
+            path_info_service,
+            nar_calculation_service,
+        ) = tokio_runtime
+            .block_on(async {
+                construct_services(ServiceUrlsMemory::parse_from(std::iter::empty::<&str>())).await
+            })
+            .unwrap();
+
+        let io = SnixStoreIO::new(
+            blob_engine,
+            directory_service,
+            path_info_service,
+            nar_calculation_service,
+            Arc::<DummyBuildService>::default(),
+            tokio_runtime.handle().clone(),
+            Vec::new(),
+        );
+
+        let via_parent_dot = cargo_toml.join("../.");
+        let via_parent_file = cargo_toml.join("../Cargo.toml");
+
+        assert!(io.path_exists(&via_parent_dot).unwrap());
+        assert!(matches!(
+            io.file_type(&via_parent_dot).unwrap(),
+            snix_eval::FileType::Directory
+        ));
+        let entries = io.read_dir(&via_parent_dot).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0.as_ref(), b"Cargo.toml");
+
+        assert!(io.path_exists(&via_parent_file).unwrap());
+        assert!(matches!(
+            io.file_type(&via_parent_file).unwrap(),
+            snix_eval::FileType::Regular
+        ));
+        let mut content = String::new();
+        io.open(&via_parent_file)
+            .unwrap()
+            .read_to_string(&mut content)
+            .unwrap();
+        assert!(content.contains("name = \"demo\""));
     }
 }

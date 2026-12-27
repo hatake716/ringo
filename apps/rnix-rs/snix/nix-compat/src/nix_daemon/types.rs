@@ -212,6 +212,23 @@ impl NixSerialize for Option<UnkeyedValidPathInfo> {
     }
 }
 
+impl NixDeserialize for Option<UnkeyedValidPathInfo> {
+    async fn try_deserialize<R>(reader: &mut R) -> Result<Option<Self>, R::Error>
+    where
+        R: ?Sized + NixRead + Send,
+    {
+        if let Some(valid) = reader.try_read_value::<bool>().await? {
+            if valid {
+                Ok(Some(Some(reader.read_value::<UnkeyedValidPathInfo>().await?)))
+            } else {
+                Ok(Some(None))
+            }
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 #[derive(NixSerialize, NixDeserialize, Debug, Clone, PartialEq)]
 pub struct UnkeyedValidPathInfo {
     pub deriver: Option<StorePath>,
@@ -225,7 +242,7 @@ pub struct UnkeyedValidPathInfo {
 }
 
 /// Request tuple for [super::worker_protocol::Operation::QueryValidPaths]
-#[derive(NixDeserialize)]
+#[derive(NixDeserialize, NixSerialize)]
 pub struct QueryValidPaths {
     // Paths to query
     pub paths: Vec<StorePath>,
@@ -236,7 +253,7 @@ pub struct QueryValidPaths {
 }
 
 /// Request tuple for [super::worker_protocol::Operation::BuildPaths]
-#[derive(NixDeserialize)]
+#[derive(NixDeserialize, NixSerialize)]
 pub struct BuildPaths {
     // Paths to build
     pub paths: Vec<DerivedPath>,

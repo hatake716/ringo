@@ -10,11 +10,14 @@ use std::sync::Arc;
 
 use clap::Parser;
 use nix_compat::derivation::OutputName;
+use nix_compat::derived_path::{DerivedPath, OutputSpec};
+use nix_compat::nix_daemon::types::BuildMode;
 use nix_compat::store_path::StorePath;
 use rnix_local_store::LocalNixStore;
 use rnix_local_store::config::FullNixConfig;
+use rnix_local_store::gc::GcAction;
 use snix_build::buildservice::{BuildService, LocalBwrapBuildService, LocalBwrapConfig};
-use snix_build_glue::scheduler::SchedulerConfig;
+use snix_build_glue::scheduler::{MissingPathsSummary, SchedulerConfig};
 use snix_eval::{EvalIO, EvalMode, Value};
 use snix_glue::builtins::{add_derivation_builtins, add_fetcher_builtins, add_import_builtins};
 use snix_glue::configure_nix_path;
@@ -23,6 +26,8 @@ use snix_glue::snix_store_io::SnixStoreIO;
 use snix_store::pathinfoservice::PathInfoService;
 use snix_store::utils::{ServiceUrlsMemory, construct_services};
 use url::Url;
+
+use crate::daemon_client::{DaemonClient, DaemonPathInfoService};
 
 /// Common CLI evaluation / store options shared across classic and modern Nix commands.
 #[derive(Clone, Debug, Default)]
@@ -121,19 +126,62 @@ pub fn apply_store_uri_to_config(uri: &str, cfg: &mut FullNixConfig) {
     }
 }
 
-/// Live RNIX runtime owning the Tokio runtime, `LocalNixStore`, `LocalBwrapBuildService`, and `SnixStoreIO`.
+/// Live RNIX runtime owning the Tokio runtime, `LocalNixStore`, optional `DaemonClient`,
+/// `LocalBwrapBuildService`, and `SnixStoreIO`.
 pub struct RnixRuntime {
     pub tokio_rt: tokio::runtime::Runtime,
     pub config: FullNixConfig,
     pub local_store: Arc<LocalNixStore>,
+    pub path_info_service: Arc<dyn PathInfoService>,
+    pub daemon_client: Option<Arc<DaemonClient>>,
     pub build_service: Arc<dyn BuildService>,
     pub store_io: Rc<SnixStoreIO>,
 }
 
 impl RnixRuntime {
     pub fn new(opts: &CommonOpts) -> io::Result<Self> {
+        Self::new_with_mode(opts, true)
+    }
+
+    /// Construct a runtime forced to local-store mode (used by `nix-daemon` itself so it
+    /// never connects to its own socket).
+    pub fn new_local(opts: &CommonOpts) -> io::Result<Self> {
+        Self::new_with_mode(opts, false)
+    }
+
+    fn new_with_mode(opts: &CommonOpts, allow_daemon: bool) -> io::Result<Self> {
         let config = opts.build_config()?;
-        let tokio_rt = tokio::runtime::Runtime::new()?;
+
+        let custom_unix_sock = config
+            .store_uri
+            .strip_prefix("unix://")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let default_sock = config.state_dir.join("daemon-socket/socket");
+        let env_daemon = std::env::var("NIX_REMOTE").ok().as_deref() == Some("daemon");
+        let is_root = unsafe { libc::geteuid() } == 0;
+        let explicit_local = opts
+            .store_override
+            .as_deref()
+            .is_some_and(|s| s != "daemon" && s != "auto" && !s.starts_with("unix://"));
+
+        let use_daemon = allow_daemon
+            && !explicit_local
+            && (custom_unix_sock.is_some()
+                || config.store_uri == "daemon"
+                || env_daemon
+                || (config.store_uri == "auto" && !is_root && default_sock.exists()));
+
+        // CRITICAL: Remount read-only /nix/store read-write inside a private mount namespace
+        // while single-threaded, BEFORE tokio::runtime::Runtime::new() spawns worker threads.
+        if !use_daemon {
+            let _ = rnix_local_store::ensure_store_writable_if_root(&config.store_dir)?;
+        }
+
+        let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_stack_size(8 * 1024 * 1024)
+            .build()?;
 
         let (blob_engine, directory_service, nar_calculation_service) = tokio_rt
             .block_on(async {
@@ -184,15 +232,45 @@ impl RnixRuntime {
             Ok::<Arc<dyn BuildService>, io::Error>(Arc::new(svc))
         })?;
 
-        let store_io = Rc::new(SnixStoreIO::new(
+        let (daemon_client, path_info_service): (Option<Arc<DaemonClient>>, Arc<dyn PathInfoService>) =
+            if use_daemon {
+                let socket_path = custom_unix_sock.unwrap_or(default_sock);
+                let daemon = Arc::new(tokio_rt.block_on(DaemonClient::connect(
+                    &socket_path,
+                    &config,
+                    &opts.options,
+                    opts.print_build_logs,
+                ))?);
+                let dpi = Arc::new(DaemonPathInfoService::new(
+                    Arc::clone(&daemon),
+                    Arc::clone(&local_store),
+                    blob_engine.clone(),
+                    directory_service.clone(),
+                ));
+                (Some(daemon), dpi)
+            } else {
+                (None, Arc::clone(&local_store) as Arc<dyn PathInfoService>)
+            };
+
+        let mut store_io = SnixStoreIO::new(
             blob_engine,
             directory_service,
-            local_store.clone() as Arc<dyn PathInfoService>,
+            Arc::clone(&path_info_service),
             nar_calculation_service,
             build_service.clone(),
             tokio_rt.handle().clone(),
             vec![],
-        ));
+        )
+        .with_direct_store_dir(config.store_dir.clone());
+
+        if let Some(ref daemon) = daemon_client {
+            let d = Arc::clone(daemon);
+            let h = tokio_rt.handle().clone();
+            store_io = store_io.with_path_validator(Arc::new(move |sp: &StorePath| {
+                h.block_on(d.is_valid_path(sp)).unwrap_or(false)
+            }));
+        }
+        let store_io = Rc::new(store_io);
 
         let substituters: Vec<Url> = config
             .substituters
@@ -211,6 +289,8 @@ impl RnixRuntime {
             tokio_rt,
             config,
             local_store,
+            path_info_service,
+            daemon_client,
             build_service,
             store_io,
         })
@@ -312,34 +392,114 @@ impl RnixRuntime {
         }
 
         self.tokio_rt.block_on(async {
-            for sp in ordered {
-                if self.local_store.has(*sp.digest()).await.unwrap_or(false) {
-                    continue;
+            let mut daemon_valid = BTreeSet::new();
+            if let Some(ref daemon) = self.daemon_client {
+                for chunk in ordered.chunks(1000) {
+                    if let Ok(valid) = daemon.query_valid_paths(chunk, false).await {
+                        daemon_valid.extend(valid);
+                    }
                 }
-                let drv = &drv_map[&sp];
-                let aterm = drv.as_unverified().to_aterm_bytes();
-                let mut refs: Vec<StorePath> = drv.input_sources().iter().cloned().collect();
-                refs.extend(drv.input_derivations().keys().cloned());
-                let outs: BTreeMap<String, StorePath> = drv
-                    .outputs()
-                    .iter()
-                    .map(|(n, p)| (n.as_str().to_string(), p.clone()))
-                    .collect();
-                self.local_store
-                    .write_derivation(&sp, &aterm, refs, &outs)
-                    .await?;
+            }
+
+            for sp in ordered {
+                if let Some(ref daemon) = self.daemon_client {
+                    if daemon_valid.contains(&sp) {
+                        continue;
+                    }
+                    let drv = &drv_map[&sp];
+                    let aterm = drv.as_unverified().to_aterm_bytes();
+                    let mut refs: Vec<StorePath> = drv.input_sources().iter().cloned().collect();
+                    refs.extend(drv.input_derivations().keys().cloned());
+                    refs.sort();
+                    refs.dedup();
+                    let name: &str = sp.name().as_ref();
+                    daemon.add_text_to_store(name, &aterm, &refs).await?;
+                } else {
+                    if self.local_store.has(*sp.digest()).await.unwrap_or(false) {
+                        continue;
+                    }
+                    let drv = &drv_map[&sp];
+                    let aterm = drv.as_unverified().to_aterm_bytes();
+                    let mut refs: Vec<StorePath> = drv.input_sources().iter().cloned().collect();
+                    refs.extend(drv.input_derivations().keys().cloned());
+                    let outs: BTreeMap<String, StorePath> = drv
+                        .outputs()
+                        .iter()
+                        .map(|(n, p)| (n.as_str().to_string(), p.clone()))
+                        .collect();
+                    self.local_store
+                        .write_derivation(&sp, &aterm, refs, &outs)
+                        .await?;
+                }
             }
             Ok::<_, io::Error>(())
         })
     }
 
-    /// Realize a derivation `.drv` path (building if necessary) and return its output paths in order.
+    /// Realize a derivation `.drv` path (building via `nix-daemon` or locally) and return its output paths in order.
     pub fn realize_drv(
         &self,
         drv_path: &StorePath,
         requested_outputs: Option<&[OutputName]>,
         check_mode: bool,
     ) -> io::Result<Vec<(OutputName, StorePath)>> {
+        if let Some(ref daemon) = self.daemon_client {
+            return self.tokio_rt.block_on(async {
+                let out_spec = match requested_outputs {
+                    Some(names) if !names.is_empty() => {
+                        OutputSpec::Named(names.iter().cloned().collect())
+                    }
+                    _ => OutputSpec::All,
+                };
+                let dp = DerivedPath::Built {
+                    drv_path: drv_path.clone(),
+                    outputs: out_spec,
+                };
+                let mode = if check_mode {
+                    BuildMode::Check
+                } else {
+                    BuildMode::Normal
+                };
+                daemon.build_paths(&[dp], mode).await?;
+
+                let out_map: BTreeMap<OutputName, StorePath> =
+                    match daemon.query_derivation_output_map(drv_path).await {
+                        Ok(m) if !m.is_empty() => m
+                            .into_iter()
+                            .filter_map(|(n, opt)| opt.map(|p| (n, p)))
+                            .collect(),
+                        _ => {
+                            let drv = self.store_io.scheduler.load_derivation(drv_path).await?;
+                            drv.outputs()
+                                .iter()
+                                .map(|(n, p)| (n.clone(), p.clone()))
+                                .collect()
+                        }
+                    };
+
+                let mut result = Vec::new();
+                match requested_outputs {
+                    Some(names) if !names.is_empty() => {
+                        for name in names {
+                            let sp = out_map.get(name).ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::NotFound,
+                                    format!("derivation '{drv_path}' has no output '{name}'"),
+                                )
+                            })?;
+                            result.push((name.clone(), sp.clone()));
+                        }
+                    }
+                    _ => {
+                        for (name, sp) in out_map {
+                            result.push((name, sp));
+                        }
+                    }
+                }
+                Ok(result)
+            });
+        }
+
         self.tokio_rt.block_on(async {
             let drv = self.store_io.scheduler.load_derivation(drv_path).await?;
             let _built = self
@@ -368,6 +528,125 @@ impl RnixRuntime {
             }
             Ok(result)
         })
+    }
+
+    /// Ensure a concrete store path exists in the local store (via `nix-daemon` or substitution).
+    pub fn realize_store_path(&self, store_path: &StorePath) -> io::Result<()> {
+        if let Some(ref daemon) = self.daemon_client {
+            return self.tokio_rt.block_on(daemon.ensure_path(store_path));
+        }
+        let got = self
+            .tokio_rt
+            .block_on(self.store_io.scheduler.realize_store_path(&store_path.as_ref()))?;
+        if got.is_none() && !self.local_store.real_path(store_path).exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("path '{}' is not valid and cannot be substituted", store_path.to_absolute_path()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Query missing build/substitute paths for derivations (`nix-daemon` or local scheduler).
+    pub fn query_missing_derivations(&self, drv_paths: &[StorePath]) -> io::Result<MissingPathsSummary> {
+        if let Some(ref daemon) = self.daemon_client {
+            let dps: Vec<DerivedPath> = drv_paths
+                .iter()
+                .map(|d| DerivedPath::Built {
+                    drv_path: d.clone(),
+                    outputs: OutputSpec::All,
+                })
+                .collect();
+            let res = self.tokio_rt.block_on(daemon.query_missing(&dps))?;
+            return Ok(MissingPathsSummary {
+                will_build: res.will_build,
+                will_substitute: res.will_substitute,
+                unknown: res.unknown,
+                download_size: res.download_size,
+                nar_size: res.nar_size,
+            });
+        }
+        self.tokio_rt
+            .block_on(self.store_io.scheduler.query_missing_for_derivations(drv_paths))
+    }
+
+    /// Create an out-link symlink and register an indirect GC root (via `nix-daemon` if connected).
+    pub fn add_perm_root(&self, sp: &StorePath, gc_root: &Path) -> io::Result<PathBuf> {
+        let abs = if gc_root.is_absolute() {
+            gc_root.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(gc_root)
+        };
+        if let Some(ref daemon) = self.daemon_client {
+            let target = self.local_store.real_path(sp);
+            rnix_local_store::profiles::atomic_symlink(&target, &abs)?;
+            self.tokio_rt.block_on(daemon.add_indirect_root(&abs))?;
+            return Ok(abs);
+        }
+        self.local_store.add_perm_root(sp, &abs)
+    }
+
+    /// Run store garbage collection (via `nix-daemon` if connected).
+    pub fn collect_garbage(
+        &self,
+        action: GcAction,
+        paths_to_delete: &[StorePath],
+        max_freed: u64,
+    ) -> io::Result<rnix_local_store::gc::GcResult> {
+        if let Some(ref daemon) = self.daemon_client {
+            let action_code = match action {
+                GcAction::ReturnLive => 0,
+                GcAction::ReturnDead => 1,
+                GcAction::DeleteDead => 2,
+                GcAction::DeleteSpecific => 3,
+            };
+            let resp = self.tokio_rt.block_on(daemon.collect_garbage(
+                action_code,
+                paths_to_delete.to_vec(),
+                max_freed,
+            ))?;
+            return Ok(rnix_local_store::gc::GcResult {
+                paths: resp.paths_deleted,
+                bytes_freed: resp.bytes_freed,
+            });
+        }
+        self.local_store
+            .collect_garbage(action, paths_to_delete, max_freed)
+    }
+
+    /// Hardlink-deduplicate store files (via `nix-daemon` if connected).
+    pub fn optimise_store(&self) -> io::Result<Option<rnix_local_store::gc::OptimiseResult>> {
+        if let Some(ref daemon) = self.daemon_client {
+            self.tokio_rt.block_on(daemon.optimise_store())?;
+            return Ok(None);
+        }
+        self.local_store.optimise_store().map(Some)
+    }
+
+    /// Verify store integrity (via `nix-daemon` if connected).
+    pub fn verify_store(&self, check_contents: bool) -> io::Result<()> {
+        if let Some(ref daemon) = self.daemon_client {
+            let has_errors = self
+                .tokio_rt
+                .block_on(daemon.verify_store(check_contents, false))?;
+            if has_errors {
+                return Err(io::Error::other("store verification failed"));
+            }
+            return Ok(());
+        }
+        let res = self
+            .tokio_rt
+            .block_on(self.local_store.verify_store(check_contents))?;
+        for p in &res.missing_paths {
+            eprintln!("path '{}' disappeared", p.to_absolute_path());
+        }
+        for p in &res.corrupted_paths {
+            eprintln!("path '{}' was modified!", p.to_absolute_path());
+        }
+        if !res.missing_paths.is_empty() || !res.corrupted_paths.is_empty() {
+            return Err(io::Error::other("store verification failed"));
+        }
+        Ok(())
     }
 
     /// Resolve a filesystem path or store path argument to a `StorePath`.
@@ -503,18 +782,37 @@ in
         EvalOutputMode::Raw => format!("builtins.toString ({selected})"),
         EvalOutputMode::ExtractDrvPaths => format!(
             r#"let
-  __rnix_collect = v:
-    if builtins.isAttrs v && (v.type or null) == "derivation" && (v ? drvPath) then
+  __rnix_isDrv = v: builtins.isAttrs v && (v ? drvPath);
+  __rnix_collect_elem = v:
+    if __rnix_isDrv v then
       [ (builtins.unsafeDiscardStringContext v.drvPath) ]
     else if builtins.isList v then
-      builtins.concatLists (map __rnix_collect v)
+      builtins.concatLists (map __rnix_collect_elem v)
     else if builtins.isAttrs v && (v.recurseForDerivations or false) then
-      builtins.concatLists (map (k: __rnix_collect v.${{k}}) (builtins.attrNames v))
-    else if builtins.isAttrs v && (v ? drvPath) then
-      [ (builtins.unsafeDiscardStringContext v.drvPath) ]
+      builtins.concatLists (map (k: __rnix_collect_attr v.${{k}}) (builtins.attrNames v))
+    else if builtins.isAttrs v then
+      []
     else
-      throw "value is not a derivation (type: ${{builtins.typeOf v}})";
-in builtins.toJSON (__rnix_collect ({selected}))"#
+      throw "expression does not evaluate to a derivation (or a set or list of those) (type: ${{builtins.typeOf v}})";
+  __rnix_collect_attr = v:
+    if __rnix_isDrv v then
+      [ (builtins.unsafeDiscardStringContext v.drvPath) ]
+    else if builtins.isList v then
+      builtins.concatLists (map __rnix_collect_elem v)
+    else if builtins.isAttrs v && (v.recurseForDerivations or false) then
+      builtins.concatLists (map (k: __rnix_collect_attr v.${{k}}) (builtins.attrNames v))
+    else
+      [];
+  __rnix_collect_top = v:
+    if __rnix_isDrv v then
+      [ (builtins.unsafeDiscardStringContext v.drvPath) ]
+    else if builtins.isList v then
+      builtins.concatLists (map __rnix_collect_elem v)
+    else if builtins.isAttrs v then
+      builtins.concatLists (map (k: __rnix_collect_attr v.${{k}}) (builtins.attrNames v))
+    else
+      throw "expression does not evaluate to a derivation (or a set or list of those) (type: ${{builtins.typeOf v}})";
+in builtins.toJSON (__rnix_collect_top ({selected}))"#
         ),
     }
 }
@@ -712,7 +1010,7 @@ pub fn try_parse_common_flag(
         }
         // Silently accept common cosmetic / compatibility flags so drop-in scripts never break
         "-v" | "--verbose" | "-Q" | "--quiet" | "--no-warn-dirty" | "--fallback"
-        | "--keep-going" | "--refresh" | "--offline" | "--accept-flake-config"
+        | "--keep-going" | "--refresh" | "--offline" | "--no-net" | "--accept-flake-config"
         | "--no-eval-cache" | "--recreate-lock-file" => {
             *idx += 1;
             Ok(true)

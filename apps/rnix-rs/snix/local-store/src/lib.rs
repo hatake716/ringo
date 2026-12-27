@@ -189,6 +189,122 @@ impl LocalNixStore {
     }
 }
 
+/// If running as `root` (`euid == 0`) on Linux and `store_dir` is on a read-only mount
+/// (standard NixOS `boot.nixStoreMountOpts` bind mount), unshare a private mount namespace
+/// and remount `store_dir` read-write (matching C++ Nix `LocalStore::makeStoreWritable()`).
+///
+/// MUST be called while the process is still single-threaded (before spawning Tokio worker
+/// threads or any background threads), otherwise `unshare(CLONE_NEWNS)` leaves other threads
+/// in the original read-only mount namespace.
+pub fn ensure_store_writable_if_root(store_dir: &Path) -> io::Result<bool> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = store_dir;
+        return Ok(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static ATTEMPTED: AtomicBool = AtomicBool::new(false);
+        if ATTEMPTED.swap(true, Ordering::SeqCst) {
+            return Ok(false);
+        }
+
+        if unsafe { libc::geteuid() } != 0 {
+            return Ok(false);
+        }
+
+        // Probe store_dir itself, or its nearest existing ancestor.
+        let mut probe = store_dir.to_path_buf();
+        while !probe.exists() {
+            let Some(parent) = probe.parent() else {
+                break;
+            };
+            probe = parent.to_path_buf();
+        }
+        let Ok(c_probe) = CString::new(probe.as_os_str().as_bytes()) else {
+            return Ok(false);
+        };
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c_probe.as_ptr(), &mut st) } != 0 {
+            return Ok(false);
+        }
+        if (st.f_flag & libc::ST_RDONLY) == 0 {
+            return Ok(false);
+        }
+
+        // Entering a new mount namespace affects only this process (single-threaded at startup).
+        if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+            let err = io::Error::last_os_error();
+            tracing::debug!(error = %err, "unshare(CLONE_NEWNS) failed; leaving store mount read-only");
+            return Ok(false);
+        }
+
+        // Mark / recursively private so our remount does not propagate outside this namespace.
+        if unsafe {
+            libc::mount(
+                std::ptr::null(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                std::ptr::null(),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+
+        // Remount store_dir read-write, preserving non-RO mount flags (nosuid, nodev, noexec, noatime, etc.).
+        let Ok(c_store) = CString::new(store_dir.as_os_str().as_bytes()) else {
+            return Ok(false);
+        };
+        let mut flags: libc::c_ulong = libc::MS_REMOUNT | libc::MS_BIND;
+        if (st.f_flag & libc::ST_NOSUID) != 0 {
+            flags |= libc::MS_NOSUID;
+        }
+        if (st.f_flag & libc::ST_NODEV) != 0 {
+            flags |= libc::MS_NODEV;
+        }
+        if (st.f_flag & libc::ST_NOEXEC) != 0 {
+            flags |= libc::MS_NOEXEC;
+        }
+        if (st.f_flag & libc::ST_NOATIME) != 0 {
+            flags |= libc::MS_NOATIME;
+        }
+        if (st.f_flag & libc::ST_RELATIME) != 0 {
+            flags |= libc::MS_RELATIME;
+        }
+
+        if unsafe {
+            libc::mount(
+                std::ptr::null(),
+                c_store.as_ptr(),
+                std::ptr::null(),
+                flags,
+                std::ptr::null(),
+            )
+        } != 0
+        {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINVAL) {
+                tracing::debug!(
+                    store = %store_dir.display(),
+                    "MS_REMOUNT|MS_BIND returned EINVAL (not a separate mountpoint)"
+                );
+                return Ok(false);
+            }
+            return Err(err);
+        }
+
+        tracing::debug!(store = %store_dir.display(), "remounted read-only store writable in private mount namespace");
+        Ok(true)
+    }
+}
+
 #[async_trait]
 impl PathInfoService for LocalNixStore {
     async fn get(&self, digest: [u8; 20]) -> Result<Option<PathInfo>, PathInfoError> {

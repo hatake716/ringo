@@ -4,14 +4,14 @@ pub mod installable;
 pub mod lockfile;
 pub mod registry;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use nix_compat::flakeref::FlakeRef;
 use nix_compat::nixhash::{HashAlgo, NixHash};
-use nix_compat::store_path::{StorePath, StorePathNameBuf};
+use nix_compat::store_path::{StorePath, StorePathName, StorePathNameBuf, build_ca_path};
 use serde_json::Value as JsonValue;
 use snix_build_glue::fetchers::{Fetch, GitFetchArgs, format_nix_timestamp};
 use snix_eval::{EvalIO, EvalMode, NixAttrs, NixContext, NixContextElement, NixString, Value};
@@ -599,6 +599,43 @@ pub async fn fetch_tree_spec(
         })
         .transpose()?;
 
+    // Fast-path for content-addressed locked inputs whose source tree is already valid in the store:
+    // skip network fetches/tarball downloads completely!
+    if let Some(nar_sha) = exp_nar_sha256
+        && matches!(ref_type, "github" | "gitlab" | "sourcehut" | "git" | "tarball")
+        && (ref_type == "tarball" || spec.contains_key("rev"))
+    {
+        let h = NixHash::Sha256(nar_sha);
+        let expected_sp =
+            build_ca_path(StorePathName::source(), true, &h, [], false).to_owned();
+        if io.has_valid_store_path_async(&expected_sp).await {
+            let last_modified = spec
+                .get("lastModified")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let rev = spec
+                .get("rev")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let short_rev = rev.as_ref().map(|r| r.chars().take(7).collect());
+            let rev_count = spec.get("revCount").and_then(|v| v.as_i64());
+            let submodules = spec.get("submodules").and_then(|v| v.as_bool());
+            let nar_hash_sri = h.to_sri_string();
+            return Ok(FlakeSourceInfo {
+                out_path: expected_sp,
+                nar_hash_sri,
+                last_modified,
+                last_modified_date: format_nix_timestamp(last_modified),
+                rev,
+                short_rev,
+                rev_count,
+                submodules,
+                subdir,
+                locked_attrs: spec.clone(),
+            });
+        }
+    }
+
     match ref_type {
         "indirect" => {
             let id = spec
@@ -1158,14 +1195,50 @@ pub fn resolve_flake_graph(
     let mut fetched_nodes: BTreeMap<String, (FlakeSourceInfo, bool)> = BTreeMap::new();
     let mut lock_modified = options.recreate_lock_file;
 
-    // First pass: resolve direct (non-follows) inputs of root
+    // Identify forced/stale root inputs and disconnect them + run lockfile GC BEFORE
+    // allocating updated node names so canonical node keys (`ringo`, `nixpkgs`, ...) are reused.
+    let mut forced_inputs: HashSet<String> = HashSet::new();
+    for (input_name, decl) in &declared_inputs {
+        if decl.follows.is_none()
+            && (options.recreate_lock_file
+                || options.update_inputs.iter().any(|u| u == input_name)
+                || options.override_inputs.contains_key(input_name))
+        {
+            forced_inputs.insert(input_name.clone());
+        }
+    }
+    if let Some(root_node) = lock_file.nodes.get_mut(&lock_file.root) {
+        let mut removed = false;
+        let stale_keys: Vec<String> = root_node
+            .inputs
+            .keys()
+            .filter(|k| {
+                !declared_inputs.contains_key(*k) || forced_inputs.contains(*k)
+            })
+            .cloned()
+            .collect();
+        for k in stale_keys {
+            root_node.inputs.remove(&k);
+            removed = true;
+        }
+        if removed {
+            lock_modified = true;
+        }
+    }
+    if lock_modified && !options.recreate_lock_file {
+        lock_file.gc_unreachable();
+    }
+
+    // First pass: resolve direct (non-follows) inputs of root and recursively lock their child inputs
+    let root_path_prefix: Vec<String> = Vec::new();
+    let mut recursion_guard: HashSet<String> = HashSet::new();
+    recursion_guard.insert(source_info.out_path.to_absolute_path());
+
     for (input_name, decl) in &declared_inputs {
         if decl.follows.is_some() {
             continue;
         }
-        let force_update = options.recreate_lock_file
-            || options.update_inputs.iter().any(|u| u == input_name)
-            || options.override_inputs.contains_key(input_name);
+        let force_update = forced_inputs.contains(input_name);
 
         let existing_node_key = if !force_update {
             lock_file
@@ -1219,6 +1292,24 @@ pub fn resolve_flake_graph(
                     .inputs
                     .insert(input_name.clone(), InputSpec::Direct(node_key.clone()));
             }
+
+            if decl.is_flake {
+                let mut edge_path = root_path_prefix.clone();
+                edge_path.push(input_name.clone());
+                lock_child_flake(
+                    Rc::clone(&io),
+                    &registry,
+                    options.impure,
+                    &mut lock_file,
+                    &node_key,
+                    &info,
+                    &edge_path,
+                    &decl.nested_follows,
+                    &mut fetched_nodes,
+                    &mut recursion_guard,
+                )?;
+            }
+
             lock_modified = true;
             (node_key, info)
         };
@@ -1237,6 +1328,10 @@ pub fn resolve_flake_graph(
                 lock_modified = true;
             }
         }
+    }
+
+    if lock_modified {
+        lock_file.gc_unreachable();
     }
 
     // Ensure every node referenced in lock_file (including transitive inputs of locked flakes) is fetched
@@ -1285,6 +1380,211 @@ pub fn resolve_flake_graph(
     })
 }
 
+/// Recursively lock a child flake node's inputs by adopting its bundled `flake.lock`
+/// (with `follows` path rebasing) and/or locking any declared inputs not yet locked.
+#[allow(clippy::too_many_arguments)]
+fn lock_child_flake(
+    io: Rc<SnixStoreIO>,
+    registry: &FlakeRegistry,
+    impure: bool,
+    parent_lock: &mut LockFile,
+    parent_node_key: &str,
+    child_source: &FlakeSourceInfo,
+    edge_path_from_root: &[String],
+    nested_follows: &BTreeMap<String, Vec<String>>,
+    fetched_nodes: &mut BTreeMap<String, (FlakeSourceInfo, bool)>,
+    recursion_guard: &mut HashSet<String>,
+) -> io::Result<()> {
+    let mut child_flake_nix = PathBuf::from(child_source.out_path.to_absolute_path());
+    if let Some(ref d) = child_source.subdir {
+        child_flake_nix.push(d.trim_start_matches('/'));
+    }
+    child_flake_nix.push("flake.nix");
+
+    let child_lock_opt = read_flake_file(&io, child_source, "flake.lock")
+        .ok()
+        .and_then(|txt| LockFile::from_json_str(&txt).ok());
+
+    let mut adopted_inputs: HashSet<String> = HashSet::new();
+    if let Some(ref child_lock) = child_lock_opt {
+        let mut key_map: HashMap<String, String> = HashMap::new();
+        if let Some(child_root) = child_lock.nodes.get(&child_lock.root) {
+            for (sub_name, sub_spec) in &child_root.inputs {
+                adopted_inputs.insert(sub_name.clone());
+                // Explicit `inputs.<parent>.inputs.<sub_name>.follows` overrides child's lock entry
+                if nested_follows.contains_key(sub_name) {
+                    continue;
+                }
+                let mapped_spec = match sub_spec {
+                    InputSpec::Follows(path) => {
+                        let mut rebased = edge_path_from_root.to_vec();
+                        rebased.extend(path.iter().cloned());
+                        InputSpec::Follows(rebased)
+                    }
+                    InputSpec::Direct(child_target) => {
+                        let new_target = adopt_child_node_recursive(
+                            parent_lock,
+                            child_lock,
+                            child_target,
+                            sub_name,
+                            edge_path_from_root,
+                            &mut key_map,
+                        );
+                        InputSpec::Direct(new_target)
+                    }
+                };
+                if let Some(pnode) = parent_lock.nodes.get_mut(parent_node_key) {
+                    pnode.inputs.insert(sub_name.clone(), mapped_spec);
+                }
+            }
+        }
+    }
+
+    // Also inspect child flake's `flake.nix` to lock any inputs not covered by `child_lock`
+    // (e.g. a child flake without a `flake.lock`).
+    let child_store_str = child_source.out_path.to_absolute_path();
+    let child_declared = parse_declared_inputs(Rc::clone(&io), &child_flake_nix, impure).ok();
+    if let Some((_desc, declared)) = child_declared {
+        let child_base_dir = child_flake_nix.parent().map(Path::to_path_buf);
+        for (sub_name, decl) in declared {
+            if nested_follows.contains_key(&sub_name) || adopted_inputs.contains(&sub_name) {
+                continue;
+            }
+            if let Some(ref fpath) = decl.follows {
+                let mut rebased = edge_path_from_root.to_vec();
+                rebased.extend(fpath.iter().cloned());
+                if let Some(pnode) = parent_lock.nodes.get_mut(parent_node_key) {
+                    pnode.inputs.insert(sub_name, InputSpec::Follows(rebased));
+                }
+                continue;
+            }
+
+            let orig_spec = if let Some(ref url) = decl.url {
+                parse_flake_ref_to_attrs(url, child_base_dir.as_deref())?
+            } else if let Some(ref explicit) = decl.attrs {
+                explicit.clone()
+            } else {
+                let mut m = BTreeMap::new();
+                m.insert("type".into(), JsonValue::String("indirect".into()));
+                m.insert("id".into(), JsonValue::String(sub_name.clone()));
+                m
+            };
+
+            let sub_info = io
+                .tokio_handle
+                .block_on(fetch_tree_spec(&io, &orig_spec, registry))?;
+            let sub_key = parent_lock.allocate_node_name(&sub_name);
+            let mut sub_node = LockNode {
+                flake: if decl.is_flake { None } else { Some(false) },
+                inputs: BTreeMap::new(),
+                locked: Some(sub_info.locked_attrs.clone()),
+                original: Some(orig_spec),
+            };
+            for (k, fpath) in &decl.nested_follows {
+                let mut rebased = edge_path_from_root.to_vec();
+                rebased.extend(fpath.iter().cloned());
+                sub_node.inputs.insert(k.clone(), InputSpec::Follows(rebased));
+            }
+            parent_lock.nodes.insert(sub_key.clone(), sub_node);
+            if let Some(pnode) = parent_lock.nodes.get_mut(parent_node_key) {
+                pnode
+                    .inputs
+                    .insert(sub_name.clone(), InputSpec::Direct(sub_key.clone()));
+            }
+            fetched_nodes.insert(sub_key.clone(), (sub_info.clone(), decl.is_flake));
+
+            let sub_store_str = sub_info.out_path.to_absolute_path();
+            if decl.is_flake && recursion_guard.insert(sub_store_str.clone()) {
+                let mut sub_edge_path = edge_path_from_root.to_vec();
+                sub_edge_path.push(sub_name);
+                lock_child_flake(
+                    Rc::clone(&io),
+                    registry,
+                    impure,
+                    parent_lock,
+                    &sub_key,
+                    &sub_info,
+                    &sub_edge_path,
+                    &decl.nested_follows,
+                    fetched_nodes,
+                    recursion_guard,
+                )?;
+            }
+        }
+    }
+    let _ = child_store_str;
+    Ok(())
+}
+
+/// Deep-copy `child_key` and its transitive closure from `child_lock` into `parent_lock`,
+/// allocating non-colliding node names and rebasing any `follows` paths by `edge_path_from_root`.
+fn adopt_child_node_recursive(
+    parent_lock: &mut LockFile,
+    child_lock: &LockFile,
+    child_key: &str,
+    preferred_name: &str,
+    edge_path_from_root: &[String],
+    key_map: &mut HashMap<String, String>,
+) -> String {
+    if let Some(existing) = key_map.get(child_key) {
+        return existing.clone();
+    }
+
+    let base_pref = if preferred_name.is_empty() {
+        child_key
+    } else {
+        preferred_name
+    };
+    let assigned_key = parent_lock.allocate_node_name(base_pref);
+    key_map.insert(child_key.to_string(), assigned_key.clone());
+
+    let Some(orig_node) = child_lock.nodes.get(child_key) else {
+        parent_lock
+            .nodes
+            .insert(assigned_key.clone(), LockNode::default());
+        return assigned_key;
+    };
+
+    // Reserve key before descending into children so allocations never collide
+    parent_lock.nodes.insert(
+        assigned_key.clone(),
+        LockNode {
+            flake: orig_node.flake,
+            inputs: BTreeMap::new(),
+            locked: orig_node.locked.clone(),
+            original: orig_node.original.clone(),
+        },
+    );
+
+    let mut remapped_inputs = BTreeMap::new();
+    for (sub_k, sub_spec) in &orig_node.inputs {
+        let mapped = match sub_spec {
+            InputSpec::Follows(path) => {
+                let mut rebased = edge_path_from_root.to_vec();
+                rebased.extend(path.iter().cloned());
+                InputSpec::Follows(rebased)
+            }
+            InputSpec::Direct(target) => {
+                let mapped_target = adopt_child_node_recursive(
+                    parent_lock,
+                    child_lock,
+                    target,
+                    sub_k,
+                    edge_path_from_root,
+                    key_map,
+                );
+                InputSpec::Direct(mapped_target)
+            }
+        };
+        remapped_inputs.insert(sub_k.clone(), mapped);
+    }
+
+    if let Some(slot) = parent_lock.nodes.get_mut(&assigned_key) {
+        slot.inputs = remapped_inputs;
+    }
+    assigned_key
+}
+
 /// Evaluate a Nix flake end-to-end (fetching, reading/updating `flake.lock`, resolving inputs
 /// and `follows`, and calling `outputs` with a lazily tied `self`!).
 pub fn eval_flake(
@@ -1296,7 +1596,7 @@ pub fn eval_flake(
     let value = eval_with_store_io(
         io,
         &resolved.eval_expr,
-        Some(resolved.flake_nix_path.clone()),
+        resolved.flake_nix_path.parent().map(Path::to_path_buf),
         options.impure,
         false,
     )?;
@@ -1328,7 +1628,7 @@ pub fn eval_flake_expr(
     eval_with_store_io(
         io,
         &combined,
-        Some(resolved.flake_nix_path.clone()),
+        resolved.flake_nix_path.parent().map(Path::to_path_buf),
         impure,
         strict,
     )

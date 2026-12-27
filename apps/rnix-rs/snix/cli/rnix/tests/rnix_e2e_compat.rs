@@ -724,3 +724,314 @@ EOF
     let _ = daemon_child.kill();
     let _ = daemon_child.wait();
 }
+
+#[test]
+fn test_e2e_nix_build_empty_sets_and_non_derivation_handling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let store_root = tmp.path().join("root");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    install_all_symlinks(&bin_dir);
+    let store_str = store_root.to_str().unwrap();
+
+    // home-manager activate runs literally: `nix-build --quiet --expr '{}' --no-out-link`
+    for ok_expr in ["{}", "{ a = 1; }", "{ a = { b = 1; }; }", "[]", "[ { a = 1; } ]"] {
+        let out = run_cmd(
+            &bin_dir.join("nix-build"),
+            &["--store", store_str, "--quiet", "--expr", ok_expr, "--no-out-link"],
+            tmp.path(),
+            &[],
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+            "unexpected stdout for {ok_expr}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    let bad = Command::new(bin_dir.join("nix-build"))
+        .args(["--store", store_str, "--quiet", "--expr", "123", "--no-out-link"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        !bad.status.success(),
+        "nix-build -E '123' must fail with non-zero exit code"
+    );
+}
+
+#[test]
+fn test_e2e_nixos_rebuild_store_path_and_exit_code_propagation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let store_root = tmp.path().join("root");
+    let prebuilt = tmp.path().join("prebuilt-toplevel");
+    let act_log = tmp.path().join("store-path-act.log");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(prebuilt.join("bin")).unwrap();
+    install_all_symlinks(&bin_dir);
+    let store_str = store_root.to_str().unwrap();
+
+    std::fs::write(
+        prebuilt.join("bin/switch-to-configuration"),
+        format!(
+            "#!/bin/sh\necho \"storepath:$1\" >> {}\n",
+            act_log.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        prebuilt.join("bin/switch-to-configuration"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    run_cmd(
+        &bin_dir.join("nixos-rebuild"),
+        &[
+            "--store",
+            store_str,
+            "switch",
+            "--store-path",
+            prebuilt.to_str().unwrap(),
+        ],
+        tmp.path(),
+        &[],
+    );
+    assert_eq!(std::fs::read_to_string(&act_log).unwrap().trim(), "storepath:switch");
+
+    // Verify exact exit code 4 from switch-to-configuration propagates out of nixos-rebuild
+    let failing = tmp.path().join("failing-toplevel");
+    std::fs::create_dir_all(failing.join("bin")).unwrap();
+    std::fs::write(
+        failing.join("bin/switch-to-configuration"),
+        "#!/bin/sh\nexit 4\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        failing.join("bin/switch-to-configuration"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let fail_out = Command::new(bin_dir.join("nixos-rebuild"))
+        .args([
+            "--store",
+            store_str,
+            "test",
+            &format!("--store-path={}", failing.display()),
+        ])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert_eq!(fail_out.status.code(), Some(4));
+}
+
+#[test]
+fn test_e2e_transitive_flake_lock_and_daemon_client_roundtrip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let store_root = tmp.path().join("root");
+    let dep_dir = tmp.path().join("dep-lib");
+    let ringo_dir = tmp.path().join("ringo-like");
+    let host_dir = tmp.path().join("thin-host");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&dep_dir).unwrap();
+    std::fs::create_dir_all(ringo_dir.join("lib")).unwrap();
+    std::fs::create_dir_all(&host_dir).unwrap();
+    install_all_symlinks(&bin_dir);
+    let store_str = store_root.to_str().unwrap();
+
+    std::fs::write(dep_dir.join("val.nix"), "123 + 45").unwrap();
+    std::fs::write(
+        ringo_dir.join("lib/mk-host.nix"),
+        "{ dep }: { value = import \"${dep}/val.nix\"; }",
+    )
+    .unwrap();
+    std::fs::write(
+        ringo_dir.join("flake.nix"),
+        format!(
+            r#"{{
+  inputs.dep = {{
+    url = "path:{}";
+    flake = false;
+  }};
+  outputs = {{ self, dep }}: {{
+    lib.mkHost = import ./lib/mk-host.nix {{ inherit dep; }};
+  }};
+}}"#,
+            dep_dir.display()
+        ),
+    )
+    .unwrap();
+
+    // First lock ringo-like itself so it carries its own flake.lock
+    run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", store_str, "flake", "lock", ringo_dir.to_str().unwrap()],
+        tmp.path(),
+        &[],
+    );
+    assert!(ringo_dir.join("flake.lock").is_file());
+
+    // Now create thin host flake referencing ringo-like (and verify `nix flake update ringo`)
+    std::fs::write(
+        host_dir.join("flake.nix"),
+        format!(
+            r#"{{
+  inputs.ringo.url = "path:{}";
+  outputs = {{ self, ringo }}: ringo.lib.mkHost;
+}}"#,
+            ringo_dir.display()
+        ),
+    )
+    .unwrap();
+
+    run_cmd(
+        &bin_dir.join("nix"),
+        &[
+            "--store",
+            store_str,
+            "flake",
+            "update",
+            "ringo",
+            "--flake",
+            host_dir.to_str().unwrap(),
+        ],
+        tmp.path(),
+        &[],
+    );
+    let lock_json: JsonValue = serde_json::from_str(
+        &std::fs::read_to_string(host_dir.join("flake.lock")).unwrap(),
+    )
+    .unwrap();
+    assert!(lock_json["nodes"]["ringo"].is_object());
+    assert!(
+        lock_json["nodes"]["dep"].is_object(),
+        "transitive input 'dep' missing from flake.lock: {lock_json}"
+    );
+
+    let eval_out = run_cmd(
+        &bin_dir.join("nix"),
+        &[
+            "--store",
+            store_str,
+            "eval",
+            "--no-update-lock-file",
+            "--json",
+            &format!("{}#value", host_dir.display()),
+        ],
+        tmp.path(),
+        &[],
+    );
+    assert_eq!(String::from_utf8_lossy(&eval_out.stdout).trim(), "168");
+
+    // Start RNIX nix-daemon and test full DaemonClient roundtrip (`nix store add`, `nix-build`, `nix-store --realise --add-root`)
+    let daemon_root = tmp.path().join("daemon-root");
+    let daemon_state = daemon_root.join("nix/var/nix");
+    let daemon_store = daemon_root.join("nix/store");
+    let sock_path = daemon_state.join("daemon-socket/socket");
+    std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
+
+    let mut daemon_child = Command::new(bin_dir.join("nix-daemon"))
+        .args([
+            "--store",
+            daemon_root.to_str().unwrap(),
+            "--listen",
+            sock_path.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rnix nix-daemon");
+
+    let mut ready = false;
+    for _ in 0..50 {
+        if sock_path.exists() && UnixStream::connect(&sock_path).is_ok() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "rnix nix-daemon socket did not become ready");
+
+    let envs = [
+        ("NIX_STATE_DIR", daemon_state.to_str().unwrap()),
+        ("NIX_STORE_DIR", daemon_store.to_str().unwrap()),
+    ];
+
+    let sample_file = tmp.path().join("daemon-input.txt");
+    std::fs::write(&sample_file, "daemon-roundtrip\n").unwrap();
+    let add_out = run_cmd(
+        &bin_dir.join("nix"),
+        &[
+            "--store",
+            "daemon",
+            "store",
+            "add-file",
+            sample_file.to_str().unwrap(),
+        ],
+        tmp.path(),
+        &envs,
+    );
+    let added_sp = String::from_utf8_lossy(&add_out.stdout).trim().to_string();
+    assert!(added_sp.starts_with("/nix/store/"));
+
+    // Realise non-drv path with --add-root --indirect over daemon socket
+    let indirect_link = tmp.path().join("non-drv-root");
+    run_cmd(
+        &bin_dir.join("nix-store"),
+        &[
+            "--store",
+            "daemon",
+            "--realise",
+            &added_sp,
+            "--indirect",
+            "--add-root",
+            indirect_link.to_str().unwrap(),
+        ],
+        tmp.path(),
+        &envs,
+    );
+    assert!(indirect_link.symlink_metadata().is_ok());
+
+    // Build derivation through nix-daemon socket & verify + GC cleanly
+    let sys = host_system();
+    let drv_expr = format!(
+        r#"derivation {{
+  name = "daemon-built";
+  system = "{sys}";
+  builder = "/bin/sh";
+  args = [ "-c" "echo ok-via-daemon > $out" ];
+}}"#
+    );
+    let out_link = tmp.path().join("daemon-result");
+    let build_out = run_cmd(
+        &bin_dir.join("nix-build"),
+        &[
+            "--store",
+            "daemon",
+            "-E",
+            &drv_expr,
+            "-o",
+            out_link.to_str().unwrap(),
+        ],
+        tmp.path(),
+        &envs,
+    );
+    let built_sp = String::from_utf8_lossy(&build_out.stdout).trim().to_string();
+    assert!(built_sp.starts_with("/nix/store/"));
+    let built_disk = daemon_store.join(built_sp.trim_start_matches("/nix/store/"));
+    assert_eq!(std::fs::read_to_string(built_disk).unwrap().trim(), "ok-via-daemon");
+
+    run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", "daemon", "store", "verify"],
+        tmp.path(),
+        &envs,
+    );
+
+    let _ = daemon_child.kill();
+    let _ = daemon_child.wait();
+}
