@@ -287,3 +287,107 @@ async fn test_nix_daemon_protocol_1_37_full_roundtrip() {
     drop(reader);
     server_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn test_nix_daemon_large_text_add_to_store_and_add_text_to_store() {
+    use nix_compat::nix_daemon::handler::DAEMON_MAX_WIRE_BUF_SIZE;
+    use nix_compat::nix_daemon::types::ValidPathInfo;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let blob_engine = snix_castore::utils::gen_test_blob_engine();
+    let dir_svc = Arc::new(snix_castore::utils::gen_test_directory_service());
+    let nar_svc: Arc<dyn NarCalculationService> = Arc::new(snix_store::nar::Renderer::new(
+        blob_engine.clone(),
+        dir_svc.clone(),
+    ));
+    let local_store = Arc::new(
+        LocalNixStore::open_rooted(tmp.path(), blob_engine.clone(), dir_svc.clone(), nar_svc)
+            .unwrap(),
+    );
+    let build_service = Arc::new(
+        LocalBwrapBuildService::new(
+            tmp.path().join("bwrap-work"),
+            blob_engine,
+            dir_svc,
+            LocalBwrapConfig::default(),
+        )
+        .await
+        .unwrap(),
+    );
+    let daemon_io = Arc::new(SnixDaemon::with_local_store(
+        local_store.clone(),
+        build_service,
+        vec![],
+        SchedulerConfig::default(),
+    ));
+
+    let (mut client, server) = tokio::io::duplex(512 * 1024);
+    let server_task = tokio::spawn(async move {
+        let mut daemon = NixDaemon::initialize(daemon_io, server).await.unwrap();
+        let _ = daemon.handle_client().await;
+    });
+
+    client.write_u64_le(WORKER_MAGIC_1).await.unwrap();
+    client.flush().await.unwrap();
+    assert_eq!(client.read_u64_le().await.unwrap(), WORKER_MAGIC_2);
+    let server_proto = ProtocolVersion::try_from(client.read_u64_le().await.unwrap()).unwrap();
+    client.write_u64_le(u64::from(server_proto)).await.unwrap();
+    client.write_u64_le(0).await.unwrap();
+    client.write_u64_le(0).await.unwrap();
+    client.flush().await.unwrap();
+
+    let (client_r, client_w) = tokio::io::split(client);
+    let mut reader = NixReader::builder()
+        .set_version(server_proto)
+        .set_max_buf_size(DAEMON_MAX_WIRE_BUF_SIZE)
+        .build(client_r);
+    let mut writer = NixWriterBuilder::default()
+        .set_version(server_proto)
+        .build(client_w);
+
+    let _ver: String = reader.read_value().await.unwrap();
+    let _trust: u64 = reader.read_number().await.unwrap();
+    assert_eq!(reader.read_number().await.unwrap(), STDERR_LAST);
+
+    writer.write_value(&Operation::SetOptions).await.unwrap();
+    writer.write_value(&ClientSettings::default()).await.unwrap();
+    writer.flush().await.unwrap();
+    assert_eq!(reader.read_number().await.unwrap(), STDERR_LAST);
+
+    // 32 KiB payload (> 8 KiB previous NixReader limit) via legacy Operation::AddTextToStore
+    let payload = "0123456789abcdef".repeat(2048);
+    assert_eq!(payload.len(), 32768);
+
+    writer.write_value(&Operation::AddTextToStore).await.unwrap();
+    writer.write_value(&"large-32k.txt".to_string()).await.unwrap();
+    writer
+        .write_value(&bytes::Bytes::from(payload.clone()))
+        .await
+        .unwrap();
+    writer.write_value(&Vec::<StorePath>::new()).await.unwrap();
+    writer.flush().await.unwrap();
+    assert_eq!(reader.read_number().await.unwrap(), STDERR_LAST);
+    let sp_legacy: StorePath = reader.read_value().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(local_store.real_path(&sp_legacy)).unwrap(),
+        payload
+    );
+
+    // Framed Operation::AddToStore("text:sha256") with the same 32 KiB payload
+    writer.write_value(&Operation::AddToStore).await.unwrap();
+    writer.write_value(&"large-32k.txt".to_string()).await.unwrap();
+    writer.write_value(&"text:sha256".to_string()).await.unwrap();
+    writer.write_value(&Vec::<StorePath>::new()).await.unwrap();
+    writer.write_value(&false).await.unwrap();
+    writer.write_number(payload.len() as u64).await.unwrap();
+    writer.write_all(payload.as_bytes()).await.unwrap();
+    writer.write_number(0).await.unwrap();
+    writer.flush().await.unwrap();
+    assert_eq!(reader.read_number().await.unwrap(), STDERR_LAST);
+    let vpi: ValidPathInfo = reader.read_value().await.unwrap();
+    assert_eq!(vpi.path, sp_legacy);
+
+    drop(writer);
+    drop(reader);
+    server_task.await.unwrap();
+}

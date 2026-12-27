@@ -26,6 +26,13 @@ use crate::{
 
 use crate::{nix_daemon::types::NixError, worker_protocol::STDERR_ERROR};
 
+/// Maximum wire string/bytes length accepted on a Nix daemon connection (64 MiB).
+///
+/// `NixReader` allocates its buffer lazily on demand, so raising the limit above the
+/// 8 KiB default incurs zero baseline memory overhead while supporting large `.drv`
+/// texts and `builtins.toFile` payloads.
+pub const DAEMON_MAX_WIRE_BUF_SIZE: usize = 64 * 1024 * 1024;
+
 /// Handles a single connection with a nix client.
 ///
 /// As part of its [`initialization`] it performs the handshake with the client
@@ -88,6 +95,7 @@ where
         let (reader, writer) = split(connection);
         let mut reader = NixReader::builder()
             .set_version(protocol_version)
+            .set_max_buf_size(DAEMON_MAX_WIRE_BUF_SIZE)
             .build(reader);
         let mut writer = NixWriterBuilder::default()
             .set_version(protocol_version)
@@ -468,7 +476,9 @@ where
                         let repair = self.reader.read_value::<bool>().await?;
                         let dont_check_sigs = self.reader.read_value::<bool>().await?;
 
-                        let builder = NixReader::builder().set_version(self.reader.version());
+                        let builder = NixReader::builder()
+                            .set_version(self.reader.version())
+                            .set_max_buf_size(DAEMON_MAX_WIRE_BUF_SIZE);
                         let mut framed = NixFramedReader::new(&mut self.reader);
                         Self::handle(&self.writer, async {
                             let mut source = builder.build(&mut framed);

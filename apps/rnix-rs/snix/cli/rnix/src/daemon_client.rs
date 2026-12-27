@@ -15,6 +15,7 @@ use futures::stream::BoxStream;
 use nix_compat::derivation::OutputName;
 use nix_compat::derived_path::DerivedPath;
 use nix_compat::log::VerbosityLevel;
+use nix_compat::nix_daemon::handler::DAEMON_MAX_WIRE_BUF_SIZE;
 use nix_compat::nix_daemon::types::{
     BuildMode, CollectGarbageRequest, CollectGarbageResponse, IgnoredZero, KeyedBuildResult,
     NarHash, QueryMissingResult, QueryValidPaths, UnkeyedValidPathInfo, ValidPathInfo,
@@ -263,7 +264,10 @@ impl DaemonClient {
         stream.flush().await?;
 
         let (read_half, write_half) = tokio::io::split(stream);
-        let mut reader = NixReader::builder().set_version(negotiated).build(read_half);
+        let mut reader = NixReader::builder()
+            .set_version(negotiated)
+            .set_max_buf_size(DAEMON_MAX_WIRE_BUF_SIZE)
+            .build(read_half);
         let writer = NixWriterBuilder::default()
             .set_version(negotiated)
             .build(write_half);
@@ -400,6 +404,18 @@ impl DaemonClient {
     ) -> io::Result<StorePath> {
         let mut c = self.conn.lock().await;
         let refs_vec: Vec<StorePath> = refs.to_vec();
+        if c.version.minor() >= 25 {
+            c.writer.write_value(&Operation::AddToStore).await?;
+            c.writer.write_slice(suffix.as_bytes()).await?;
+            c.writer.write_slice(b"text:sha256").await?;
+            c.writer.write_value(&refs_vec).await?;
+            c.writer.write_value(&false).await?; // repair
+            let mut cursor = std::io::Cursor::new(text);
+            c.write_framed_stream(&mut cursor).await?;
+            c.read_stderr_until_last().await?;
+            let vpi: ValidPathInfo = c.reader.read_value().await?;
+            return Ok(vpi.path);
+        }
         c.writer.write_value(&Operation::AddTextToStore).await?;
         c.writer.write_slice(suffix.as_bytes()).await?;
         c.writer.write_slice(text).await?;

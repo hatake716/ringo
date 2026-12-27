@@ -12,6 +12,68 @@ mod utils;
 
 pub use errors::{DerivationError, ImportError};
 
+/// Host callbacks attached only during `nix flake check` evaluation to emit live progress
+/// lines and check soft RSS recycle thresholds between items.
+pub struct FlakeCheckHooks {
+    pub on_log: Box<dyn Fn(&str)>,
+    pub on_record: Box<dyn Fn(&str)>,
+    pub should_stop: Box<dyn Fn() -> bool>,
+}
+
+#[snix_eval::builtin_macros::builtins(state = "Rc<FlakeCheckHooks>")]
+mod flake_check_builtins {
+    use std::rc::Rc;
+
+    use snix_eval::generators::{Gen, GenCo};
+    use snix_eval::{ErrorKind, Value};
+
+    use super::FlakeCheckHooks;
+
+    #[builtin("__rnixCheckEmit")]
+    async fn builtin_rnix_check_emit(
+        state: Rc<FlakeCheckHooks>,
+        co: GenCo,
+        msg: Value,
+        #[lazy] val: Value,
+    ) -> Result<Value, ErrorKind> {
+        let msg_s = msg.to_str()?;
+        let line = String::from_utf8_lossy(msg_s.as_bytes());
+        (state.on_log)(&line);
+        Ok(val)
+    }
+
+    #[builtin("__rnixCheckRecord")]
+    async fn builtin_rnix_check_record(
+        state: Rc<FlakeCheckHooks>,
+        co: GenCo,
+        json_val: Value,
+    ) -> Result<Value, ErrorKind> {
+        let s = json_val.to_str()?;
+        let txt = String::from_utf8_lossy(s.as_bytes());
+        (state.on_record)(&txt);
+        Ok(Value::Bool(true))
+    }
+
+    #[builtin("__rnixCheckShouldStop")]
+    async fn builtin_rnix_check_should_stop(
+        state: Rc<FlakeCheckHooks>,
+        _co: GenCo,
+        #[lazy] _unit: Value,
+    ) -> Result<Value, ErrorKind> {
+        Ok(Value::Bool((state.should_stop)()))
+    }
+}
+
+/// Adds internal `nix flake check` progress/recycle builtins to `eval_builder`.
+///
+/// Must not be attached to ordinary user evaluations (`nix eval`, `nix build`, etc.).
+pub fn add_flake_check_builtins<'co, 'ro, 'env, IO>(
+    eval_builder: snix_eval::EvaluationBuilder<'co, 'ro, 'env, IO>,
+    hooks: Rc<FlakeCheckHooks>,
+) -> snix_eval::EvaluationBuilder<'co, 'ro, 'env, IO> {
+    eval_builder.add_builtins(flake_check_builtins::builtins(hooks))
+}
+
 /// Adds derivation-related builtins to the passed [snix_eval::EvaluationBuilder]:
 ///
 /// * `derivation`

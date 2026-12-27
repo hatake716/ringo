@@ -19,7 +19,10 @@ use rnix_local_store::gc::GcAction;
 use snix_build::buildservice::{BuildService, LocalBwrapBuildService, LocalBwrapConfig};
 use snix_build_glue::scheduler::{MissingPathsSummary, SchedulerConfig};
 use snix_eval::{EvalIO, EvalMode, Value};
-use snix_glue::builtins::{add_derivation_builtins, add_fetcher_builtins, add_import_builtins};
+use snix_glue::builtins::{
+    FlakeCheckHooks, add_derivation_builtins, add_fetcher_builtins, add_flake_check_builtins,
+    add_import_builtins,
+};
 use snix_glue::configure_nix_path;
 use snix_glue::snix_io::SnixIO;
 use snix_glue::snix_store_io::SnixStoreIO;
@@ -34,7 +37,8 @@ unsafe extern "C" {
 }
 
 /// Common CLI evaluation / store options shared across classic and modern Nix commands.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct CommonOpts {
     pub store_override: Option<String>,
     pub options: Vec<(String, String)>,
@@ -46,10 +50,12 @@ pub struct CommonOpts {
     pub max_jobs: Option<usize>,
     pub cores: Option<usize>,
     pub keep_failed: bool,
+    pub keep_going: bool,
     pub print_build_logs: bool,
     pub override_inputs: BTreeMap<String, String>,
     pub update_inputs: Vec<String>,
     pub no_write_lock_file: bool,
+    pub no_warn_dirty: bool,
     pub no_eval_cache: bool,
     pub refresh: bool,
 }
@@ -335,6 +341,32 @@ impl RnixRuntime {
         strict: bool,
         output_mode: EvalOutputMode,
     ) -> io::Result<snix_eval::EvaluationResult> {
+        self.evaluate_expression_with_options(
+            raw_expr,
+            source_path,
+            attr_path,
+            opts,
+            strict,
+            output_mode,
+            true,
+            None,
+        )
+    }
+
+    /// Evaluate a Nix expression with explicit control over `.drv` store persistence and
+    /// optional internal `nix flake check` hooks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_expression_with_options(
+        &self,
+        raw_expr: &str,
+        source_path: Option<PathBuf>,
+        attr_path: Option<&str>,
+        opts: &CommonOpts,
+        strict: bool,
+        output_mode: EvalOutputMode,
+        persist_drvs: bool,
+        flake_check_hooks: Option<Rc<FlakeCheckHooks>>,
+    ) -> io::Result<snix_eval::EvaluationResult> {
         let (effective_raw, effective_location) = if !opts.args_expr.is_empty()
             && let Some(ref sp) = source_path
             && sp.exists()
@@ -369,12 +401,17 @@ impl RnixRuntime {
         eval_builder = add_derivation_builtins(eval_builder, Rc::clone(&self.store_io));
         eval_builder = add_fetcher_builtins(eval_builder, Rc::clone(&self.store_io));
         eval_builder = add_import_builtins(eval_builder, Rc::clone(&self.store_io));
+        if let Some(hooks) = flake_check_hooks {
+            eval_builder = add_flake_check_builtins(eval_builder, hooks);
+        }
 
         let eval = eval_builder.build();
         let res = eval.evaluate(&wrapped, effective_location);
 
-        // Persist all instantiated derivations into LocalNixStore so `.drv` files exist on disk!
-        self.persist_known_derivations()?;
+        if persist_drvs {
+            // Persist all instantiated derivations into LocalNixStore so `.drv` files exist on disk!
+            self.persist_known_derivations()?;
+        }
 
         Ok(res)
     }
@@ -1165,10 +1202,19 @@ pub fn try_parse_common_flag(
             *idx += 1;
             Ok(true)
         }
+        "--keep-going" => {
+            opts.keep_going = true;
+            *idx += 1;
+            Ok(true)
+        }
+        "--no-warn-dirty" => {
+            opts.no_warn_dirty = true;
+            *idx += 1;
+            Ok(true)
+        }
         // Silently accept common cosmetic / compatibility flags so drop-in scripts never break
-        "-v" | "--verbose" | "-Q" | "--quiet" | "--no-warn-dirty" | "--fallback"
-        | "--keep-going" | "--offline" | "--no-net" | "--accept-flake-config"
-        | "--recreate-lock-file" => {
+        "-v" | "--verbose" | "-Q" | "--quiet" | "--fallback" | "--offline" | "--no-net"
+        | "--accept-flake-config" | "--recreate-lock-file" => {
             *idx += 1;
             Ok(true)
         }

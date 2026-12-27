@@ -1032,6 +1032,332 @@ fn test_e2e_transitive_flake_lock_and_daemon_client_roundtrip() {
         &envs,
     );
 
+    // Verify >16 KiB builtins.toFile & large .drv instantiation over live nix-daemon socket
+    let large_tofile = run_cmd(
+        &bin_dir.join("nix"),
+        &[
+            "--store",
+            "daemon",
+            "eval",
+            "--impure",
+            "--raw",
+            "--expr",
+            r#"builtins.toFile "big-e2e-20k.txt" (builtins.concatStringsSep "" (builtins.genList (_: "0123456789abcdef0123") 1000))"#,
+        ],
+        tmp.path(),
+        &envs,
+    );
+    let large_sp = String::from_utf8_lossy(&large_tofile.stdout).trim().to_string();
+    assert!(large_sp.starts_with("/nix/store/"));
+    let large_disk = daemon_store.join(large_sp.trim_start_matches("/nix/store/"));
+    assert_eq!(std::fs::read(&large_disk).unwrap().len(), 20_000);
+
+    // Verify large >16 KiB .drv instantiation + nix flake check against live nix-daemon
+    let big_flake = tmp.path().join("big-daemon-flake");
+    std::fs::create_dir_all(&big_flake).unwrap();
+    std::fs::write(
+        big_flake.join("flake.nix"),
+        format!(
+            r#"{{
+  outputs = {{ self }}: {{
+    packages.{sys}.big = derivation {{
+      name = "big-drv-pkg";
+      system = "{sys}";
+      builder = "/bin/sh";
+      args = [ "-c" "echo ok > $out" ];
+      bigPad = builtins.concatStringsSep "" (builtins.genList (_: "0123456789abcdef") 1200);
+    }};
+    checks.{sys}.bigCheck = derivation {{
+      name = "big-drv-check";
+      system = "{sys}";
+      builder = "/bin/sh";
+      args = [ "-c" "echo ok > $out" ];
+      bigPad = builtins.concatStringsSep "" (builtins.genList (_: "fedcba9876543210") 1200);
+    }};
+  }};
+}}"#
+        ),
+    )
+    .unwrap();
+    run_cmd(
+        &bin_dir.join("nix"),
+        &[
+            "--store",
+            "daemon",
+            "flake",
+            "check",
+            "--no-build",
+            "--no-write-lock-file",
+            big_flake.to_str().unwrap(),
+        ],
+        tmp.path(),
+        &envs,
+    );
+
     let _ = daemon_child.kill();
     let _ = daemon_child.wait();
+}
+
+#[test]
+fn test_e2e_flake_check_full_schema_keep_going_cache_and_worker_recycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let store_root = tmp.path().join("root");
+    let cache_home = tmp.path().join("xdg-cache");
+    let valid_flake = tmp.path().join("valid-flake");
+    let bad_flake = tmp.path().join("bad-flake");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&cache_home).unwrap();
+    std::fs::create_dir_all(&valid_flake).unwrap();
+    std::fs::create_dir_all(&bad_flake).unwrap();
+    install_all_symlinks(&bin_dir);
+
+    let store_str = store_root.to_str().unwrap();
+    let sys = host_system();
+    let other_sys = if sys == "x86_64-linux" {
+        "aarch64-linux"
+    } else {
+        "x86_64-linux"
+    };
+
+    std::fs::write(
+        valid_flake.join("flake.nix"),
+        format!(
+            r#"{{
+  outputs = {{ self }}: {{
+    lib.answer = 42;
+    overlays.default = final: prev: {{}};
+    nixosModules.default = {{ ... }}: {{}};
+    nixosConfigurations.good = {{
+      config.system.build.toplevel = derivation {{
+        name = "good-toplevel";
+        system = "{sys}";
+        builder = "/bin/sh";
+        args = [ "-c" "echo top > $out" ];
+      }};
+    }};
+    packages.{sys}.pkgA = derivation {{
+      name = "pkg-a";
+      system = "{sys}";
+      builder = "/bin/sh";
+      args = [ "-c" "echo a > $out" ];
+    }};
+    packages.{sys}.pkgB = derivation {{
+      name = "pkg-b";
+      system = "{sys}";
+      builder = "/bin/sh";
+      args = [ "-c" "echo b > $out" ];
+    }};
+    packages.{other_sys}.foreignBad = "not-a-drv-only-checked-with-all-systems";
+    legacyPackages.{sys}.deep = throw "legacyPackages must not be forced deeply";
+    checks.{sys}.c1 = derivation {{
+      name = "chk-1";
+      system = "{sys}";
+      builder = "/bin/sh";
+      args = [ "-c" "echo c1 > $out" ];
+    }};
+    devShells.{sys}.default = derivation {{
+      name = "dev-shell";
+      system = "{sys}";
+      builder = "/bin/sh";
+      args = [ "-c" "echo sh > $out" ];
+    }};
+    formatter.{sys} = derivation {{
+      name = "fmt";
+      system = "{sys}";
+      builder = "/bin/sh";
+      args = [ "-c" "echo fmt > $out" ];
+    }};
+    apps.{sys}.default = {{
+      type = "app";
+      program = "/bin/true";
+    }};
+    templates.default = {{
+      path = ./.;
+      description = "sample template";
+    }};
+    bundlers.{sys}.default = drv: drv;
+    extraUnknownOutput = 99;
+  }};
+}}"#
+        ),
+    )
+    .unwrap();
+
+    let base_envs = [("XDG_CACHE_HOME", cache_home.to_str().unwrap())];
+
+    // 1. Default current-system flake check --no-build with forced isolated worker + 1 MiB RSS recycle!
+    let recycle_envs = [
+        ("XDG_CACHE_HOME", cache_home.to_str().unwrap()),
+        ("RNIX_FLAKE_CHECK_FORCE_ISOLATED", "1"),
+        ("RNIX_FLAKE_CHECK_RSS_LIMIT_MB", "1"),
+        ("RNIX_FLAKE_CHECK_SEQUENTIAL", "1"),
+    ];
+    let out1 = run_cmd(
+        &bin_dir.join("nix"),
+        &[
+            "--store",
+            store_str,
+            "flake",
+            "check",
+            "--no-build",
+            "--no-write-lock-file",
+            valid_flake.to_str().unwrap(),
+        ],
+        tmp.path(),
+        &recycle_envs,
+    );
+    let err1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(err1.contains("evaluating flake..."), "stderr:\n{err1}");
+    assert!(err1.contains("checking NixOS configuration 'nixosConfigurations.good'..."), "stderr:\n{err1}");
+    assert!(err1.contains(&format!("checking derivation packages.{sys}.pkgA...")), "stderr:\n{err1}");
+    assert!(err1.contains(&format!("checking derivation packages.{sys}.pkgB...")), "stderr:\n{err1}");
+    let idx_hdr_a = err1
+        .find(&format!("checking derivation packages.{sys}.pkgA..."))
+        .unwrap();
+    let idx_drv_a = err1.find("-pkg-a.drv").unwrap();
+    assert!(
+        idx_hdr_a < idx_drv_a,
+        "header line should appear before derivation evaluated to:\n{err1}"
+    );
+    assert_eq!(
+        err1.matches(&format!("checking derivation packages.{sys}.pkgA...")).count(),
+        1,
+        "pkgA checked more than once:\n{err1}"
+    );
+    assert_eq!(
+        err1.matches(&format!("checking derivation packages.{sys}.pkgB...")).count(),
+        1,
+        "pkgB checked more than once:\n{err1}"
+    );
+    assert_eq!(
+        err1.matches("checking NixOS configuration 'nixosConfigurations.good'...").count(),
+        1,
+        "nixosConfigurations.good checked more than once:\n{err1}"
+    );
+    assert!(err1.contains(&format!("checking derivation checks.{sys}.c1...")), "stderr:\n{err1}");
+    assert!(err1.contains(&format!("checking derivation devShells.{sys}.default...")), "stderr:\n{err1}");
+    assert!(err1.contains(&format!("checking derivation formatter.{sys}...")), "stderr:\n{err1}");
+    assert!(err1.contains(&format!("warning: app 'apps.{sys}.default' lacks attribute 'meta'")), "stderr:\n{err1}");
+    assert!(err1.contains("warning: unknown flake output 'extraUnknownOutput'"), "stderr:\n{err1}");
+    assert!(err1.contains("all checks passed!"), "stderr:\n{err1}");
+    // --no-build must NOT have persisted packages.pkgA or checks.c1 .drv into the store
+    let store_entries: Vec<_> = std::fs::read_dir(store_root.join("nix/store"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    assert!(
+        !store_entries.iter().any(|n| n.ends_with("-pkg-a.drv")),
+        "packages .drv should not be persisted on --no-build: {store_entries:?}"
+    );
+    assert!(
+        !store_entries.iter().any(|n| n.ends_with("-chk-1.drv")),
+        "checks .drv should not be persisted on --no-build: {store_entries:?}"
+    );
+
+    // 2. Warm eval-cache hit for `--no-build`
+    let out_cached = run_cmd(
+        &bin_dir.join("nix"),
+        &[
+            "--store",
+            store_str,
+            "flake",
+            "check",
+            "--no-build",
+            "--no-write-lock-file",
+            valid_flake.to_str().unwrap(),
+        ],
+        tmp.path(),
+        &base_envs,
+    );
+    assert!(String::from_utf8_lossy(&out_cached.stderr).contains("all checks passed!"));
+
+    // 3. Full `nix flake check` (builds checks.c1, does not build packages.pkgA)
+    let out_build = run_cmd(
+        &bin_dir.join("nix"),
+        &[
+            "--store",
+            store_str,
+            "flake",
+            "check",
+            "--no-write-lock-file",
+            valid_flake.to_str().unwrap(),
+        ],
+        tmp.path(),
+        &base_envs,
+    );
+    assert!(String::from_utf8_lossy(&out_build.stderr).contains("all checks passed!"));
+    let store_entries_after: Vec<_> = std::fs::read_dir(store_root.join("nix/store"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    assert!(
+        store_entries_after.iter().any(|n| n.ends_with("-chk-1")),
+        "check output should be built: {store_entries_after:?}"
+    );
+    assert!(
+        !store_entries_after.iter().any(|n| n.ends_with("-pkg-a")),
+        "package output must not be built by flake check: {store_entries_after:?}"
+    );
+
+    // 4. --all-systems catches error on foreign system
+    let out_all_sys = Command::new(bin_dir.join("nix"))
+        .args([
+            "--store",
+            store_str,
+            "flake",
+            "check",
+            "--no-build",
+            "--all-systems",
+            "--no-write-lock-file",
+            valid_flake.to_str().unwrap(),
+        ])
+        .env("XDG_CACHE_HOME", &cache_home)
+        .output()
+        .unwrap();
+    assert!(!out_all_sys.status.success());
+    let err_all_sys = String::from_utf8_lossy(&out_all_sys.stderr);
+    assert!(err_all_sys.contains("not a derivation"), "stderr:\n{err_all_sys}");
+
+    // 5. --keep-going reports multiple schema/eval errors across outputs
+    std::fs::write(
+        bad_flake.join("flake.nix"),
+        format!(
+            r#"{{
+  outputs = {{ self }}: {{
+    nixosConfigurations.bad1 = {{ notConfig = true; }};
+    nixosConfigurations.bad2 = {{ config.system.build.toplevel = 123; }};
+    overlays.bad = 42;
+    packages.{sys}.bad = "nope";
+    templates.bad = {{ description = "no path"; }};
+    apps.{sys}.bad = {{ type = "app"; program = 7; }};
+  }};
+}}"#
+        ),
+    )
+    .unwrap();
+    let out_kg = Command::new(bin_dir.join("nix"))
+        .args([
+            "--store",
+            store_str,
+            "flake",
+            "check",
+            "--no-build",
+            "--keep-going",
+            "--no-write-lock-file",
+            bad_flake.to_str().unwrap(),
+        ])
+        .env("XDG_CACHE_HOME", &cache_home)
+        .output()
+        .unwrap();
+    assert!(!out_kg.status.success());
+    let err_kg = String::from_utf8_lossy(&out_kg.stderr);
+    assert!(err_kg.contains("selection path 'config.system.build.toplevel' not found"), "stderr:\n{err_kg}");
+    assert!(err_kg.contains("config.system.build.toplevel' is not a derivation"), "stderr:\n{err_kg}");
+    assert!(err_kg.contains("overlay is not a function"), "stderr:\n{err_kg}");
+    assert!(err_kg.contains("is not a derivation"), "stderr:\n{err_kg}");
+    assert!(err_kg.contains("lacks attribute 'path'"), "stderr:\n{err_kg}");
+    assert!(err_kg.contains("expected a string for 'program'"), "stderr:\n{err_kg}");
 }

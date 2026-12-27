@@ -3,10 +3,11 @@
 //! Supports `eval`, `build`, `derivation`, `path-info`, `hash`, `store`, `flake`,
 //! `copy`, `develop`, `shell`, `run`, `profile`, `repl`, `daemon`, and `config show` / `show-config`.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -19,6 +20,7 @@ use rnix_local_store::profiles;
 use serde_json::{Value as JsonValue, json};
 use snix_build_glue::fetchers::Fetch;
 use snix_build_glue::scheduler::SchedulerConfig;
+use snix_glue::builtins::FlakeCheckHooks;
 use snix_glue::flakes::installable::{FlakeInstallable, InstallableKind};
 use snix_glue::flakes::{
     FlakeEvalOptions, ResolvedFlake, flake_ref_attrs_to_string as flake_ref_to_string,
@@ -86,6 +88,7 @@ pub fn run_nix2(args: &[String]) -> io::Result<()> {
         "profile" => cmd_profile(pre_opts, rest),
         "repl" => cmd_repl(pre_opts, rest),
         "daemon" => run_nix_daemon(pre_opts, rest),
+        "__flake-check-worker" => cmd_flake_check_worker(rest),
         "show-config" => cmd_show_config(pre_opts, rest),
         "config" => {
             if rest.first().map(|s| s.as_str()) == Some("show") {
@@ -1489,6 +1492,7 @@ fn cmd_flake(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
 
     let mut json_out = false;
     let mut no_build = false;
+    let mut all_systems = false;
     let mut commit_lock_file = false;
     let mut flake_flag: Option<String> = None;
     let mut positionals = Vec::new();
@@ -1502,7 +1506,8 @@ fn cmd_flake(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
             "--json" => json_out = true,
             "--no-build" => no_build = true,
             "--commit-lock-file" => commit_lock_file = true,
-            "--all-systems" => {}
+            "--all-systems" => all_systems = true,
+            "-k" => opts.keep_going = true,
             "--flake" => {
                 i += 1;
                 flake_flag = rest.get(i).cloned();
@@ -1725,63 +1730,1458 @@ in builtins.mapAttrs inspectKey outs
         }
         "check" => {
             let flake_ref = positionals.first().map(|s| s.as_str()).unwrap_or(".");
-            let sys = rt.config.system.clone();
-            let check_expr = format!(
-                r#"
-let
-  outs = flake.outputs;
-  sys = {sys_q};
-  collectDrvs = set:
-    if builtins.isAttrs set then
-      builtins.concatLists (map (k:
-        let v = set.${{k}}; in
-        if builtins.isAttrs v && (v.type or null) == "derivation" && (v ? drvPath) then
-          [ (builtins.unsafeDiscardStringContext v.drvPath) ]
-        else []
-      ) (builtins.attrNames set))
-    else [];
-  checksDrvs = collectDrvs (outs.checks.${{sys}} or {{}});
-  pkgsDrvs = collectDrvs (outs.packages.${{sys}} or {{}});
-in {{ checks = checksDrvs; packages = pkgsDrvs; }}
-"#,
-                sys_q = serde_json::to_string(&sys).unwrap()
-            );
-            let (_resolved, res) = resolve_and_eval_flake_expr(
-                &rt,
-                flake_ref,
-                &check_expr,
-                &opts,
-                true,
-                true,
-                EvalOutputMode::Json,
-            )?;
-            if !res.errors.is_empty() {
-                return Err(format_eval_errors(&res));
-            }
-            let parsed: JsonValue =
-                serde_json::from_str(&value_as_string(res.value.as_ref().unwrap())?)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-            if !no_build {
-                if let Some(arr) = parsed.get("checks").and_then(|v| v.as_array()) {
-                    for d in arr {
-                        if let Some(s) = d.as_str() {
-                            let sp = StorePath::from_absolute_path(s.as_bytes())
-                                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                            eprintln!("checking derivation '{}'", sp.to_absolute_path());
-                            rt.realize_drv(&sp, None, false)?;
-                        }
-                    }
-                }
-            }
-            eprintln!("flake check succeeded");
-            Ok(())
+            cmd_flake_check(&rt, &opts, flake_ref, no_build, all_systems)
         }
         _ => {
             println!("Usage: nix flake <metadata|show|lock|update|check|init|new> [FLAGS] [ARGS...]");
             Ok(())
         }
     }
+}
+
+const DEFAULT_FLAKE_CHECK_RSS_LIMIT_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+const FLAKE_CHECK_CONCURRENT_MEM_THRESHOLD_BYTES: u64 = 44 * 1024 * 1024 * 1024;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum FlakeCheckTarget {
+    AttrItems {
+        output_key: String,
+        system: Option<String>,
+        item_kind: String,
+        names: Vec<String>,
+        start_index: usize,
+    },
+    Single {
+        output_key: String,
+        system: Option<String>,
+        item_kind: String,
+    },
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FlakeCheckWorkerReq {
+    opts: CommonOpts,
+    eval_expr: String,
+    flake_dir: Option<PathBuf>,
+    target: FlakeCheckTarget,
+    persist_drvs: bool,
+    keep_going: bool,
+    live_stderr: bool,
+    rss_limit_bytes: u64,
+    response_path: PathBuf,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct FlakeCheckItemRecord {
+    index: usize,
+    ok: bool,
+    #[serde(default, alias = "drvPath")]
+    drv_path: Option<String>,
+    #[serde(default, alias = "drvPaths")]
+    drv_paths: Vec<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct FlakeCheckWorkerResp {
+    records: Vec<FlakeCheckItemRecord>,
+    log_lines: Vec<String>,
+    next_index: Option<usize>,
+    eval_error: Option<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FlakeCheckCacheEntry {
+    log_lines: Vec<String>,
+    check_drvs: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum DiscoveryEntry {
+    PerSystemMap {
+        systems: BTreeMap<String, DiscoveryPerSys>,
+    },
+    PerSystemSingle {
+        systems: Vec<String>,
+    },
+    AttrNames {
+        names: Vec<String>,
+    },
+    Single,
+    Error {
+        error: String,
+    },
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum DiscoveryPerSys {
+    Names { names: Vec<String> },
+    Error { error: String },
+}
+
+#[derive(serde::Deserialize)]
+struct DiscoveryResult {
+    #[serde(default)]
+    top_error: Option<String>,
+    #[serde(default)]
+    top_keys: Vec<String>,
+    #[serde(default)]
+    entries: BTreeMap<String, DiscoveryEntry>,
+}
+
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn current_process_rss_bytes() -> u64 {
+    let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
+        return 0;
+    };
+    let Some(resident_pages) = statm
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        return 0;
+    };
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        return 0;
+    }
+    resident_pages.saturating_mul(page_size as u64)
+}
+
+fn mem_available_bytes() -> u64 {
+    let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
+        return 0;
+    };
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            return kb.saturating_mul(1024);
+        }
+    }
+    0
+}
+
+fn flake_check_rss_limit_bytes() -> u64 {
+    if let Ok(val) = std::env::var("RNIX_FLAKE_CHECK_RSS_LIMIT_MB")
+        && let Ok(mb) = val.trim().parse::<u64>()
+        && mb > 0
+    {
+        return mb.saturating_mul(1024 * 1024);
+    }
+    DEFAULT_FLAKE_CHECK_RSS_LIMIT_BYTES
+}
+
+fn compute_flake_check_cache_key(
+    eval_expr: &str,
+    system: &str,
+    all_systems: bool,
+    store_dir: &Path,
+) -> String {
+    use sha2::Digest;
+    use std::os::unix::ffi::OsStrExt;
+    let mut h = sha2::Sha256::new();
+    h.update(b"rnix-flake-check-v1\0");
+    h.update(eval_expr.as_bytes());
+    h.update(b"\0");
+    h.update(system.as_bytes());
+    h.update(b"\0");
+    h.update(if all_systems { b"1" } else { b"0" });
+    h.update(b"\0");
+    h.update(store_dir.as_os_str().as_bytes());
+    data_encoding::HEXLOWER.encode(&h.finalize())
+}
+
+fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp_path = parent.join(format!(
+        ".flake-check-{}-{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    if let Ok(bytes) = serde_json::to_vec(value)
+        && std::fs::write(&tmp_path, bytes).is_ok()
+        && std::fs::rename(&tmp_path, path).is_err()
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+}
+
+fn sanitized_flake_eval_opts(opts: &CommonOpts) -> CommonOpts {
+    let mut clean = opts.clone();
+    clean.args_expr.clear();
+    clean.args_str.clear();
+    clean
+}
+
+fn emit_flake_check_line(line: &str, live: bool, log_lines: &mut Vec<String>) {
+    if live {
+        eprintln!("{line}");
+    }
+    log_lines.push(line.to_string());
+}
+
+fn is_local_git_dirty(dir: &Path) -> bool {
+    if !dir.join(".git").exists() {
+        return false;
+    }
+    let Ok(out) = Command::new("git")
+        .args(["-C", &dir.to_string_lossy(), "status", "--porcelain"])
+        .output()
+    else {
+        return false;
+    };
+    out.status.success() && !out.stdout.is_empty()
+}
+
+fn flake_check_item_predicates_nix() -> &'static str {
+    r#"
+  checkDrv = attrPath: v:
+    if !(builtins.isAttrs v) || (v.type or null) != "derivation" then
+      { ok = false; error = "flake attribute '${attrPath}' is not a derivation"; }
+    else if !(v ? drvPath) then
+      { ok = false; error = "derivation '${attrPath}' lacks attribute 'drvPath'"; }
+    else
+      let
+        dp = builtins.unsafeDiscardStringContext v.drvPath;
+        emitted = builtins.__rnixCheckEmit "derivation evaluated to ${dp}" {
+          ok = true;
+          drvPath = dp;
+        };
+      in
+        builtins.seq emitted emitted;
+
+  checkNixosConfig = attrPath: v:
+    if !(builtins.isAttrs v) then
+      { ok = false; error = "NixOS configuration '${attrPath}' is not an attribute set"; }
+    else if !(v ? config) then
+      { ok = false; error = "attribute 'config' in selection path 'config.system.build.toplevel' not found"; }
+    else if !(builtins.isAttrs v.config) || !(v.config ? system) then
+      { ok = false; error = "attribute 'system' in selection path 'config.system.build.toplevel' not found"; }
+    else if !(builtins.isAttrs v.config.system) || !(v.config.system ? build) then
+      { ok = false; error = "attribute 'build' in selection path 'config.system.build.toplevel' not found"; }
+    else if !(builtins.isAttrs v.config.system.build) || !(v.config.system.build ? toplevel) then
+      { ok = false; error = "attribute 'toplevel' in selection path 'config.system.build.toplevel' not found"; }
+    else
+      let top = v.config.system.build.toplevel; in
+      if !(builtins.isAttrs top) || (top.type or null) != "derivation" then
+        { ok = false; error = "attribute 'config.system.build.toplevel' is not a derivation"; }
+      else
+        { ok = true; };
+
+  checkOverlay = _attrPath: v:
+    if !(builtins.isFunction v) then
+      { ok = false; error = "overlay is not a function, but ${builtins.typeOf v} instead"; }
+    else
+      { ok = true; };
+
+  checkNixosModule = _attrPath: v:
+    builtins.seq v { ok = true; };
+
+  checkTemplate = attrPath: v:
+    if !(builtins.isAttrs v) then
+      { ok = false; error = "template '${attrPath}' is not an attribute set"; }
+    else if !(v ? path) || (!(builtins.isPath v.path) && !(builtins.isString v.path)) then
+      { ok = false; error = "template '${attrPath}' lacks attribute 'path'"; }
+    else if !(v ? description) || !(builtins.isString v.description) then
+      { ok = false; error = "template '${attrPath}' lacks attribute 'description'"; }
+    else
+      { ok = true; };
+
+  checkApp = attrPath: v:
+    if !(builtins.isAttrs v) then
+      { ok = false; error = "app definition '${attrPath}' is not an attribute set"; }
+    else if !(v ? program) || !(builtins.isString v.program) then
+      { ok = false; error = "expected a string for 'program' in app '${attrPath}'"; }
+    else if (v.type or null) != "app" then
+      { ok = false; error = "app '${attrPath}' must have type 'app'"; }
+    else if !(v ? meta) then
+      let w = builtins.__rnixCheckEmit "warning: app '${attrPath}' lacks attribute 'meta'" { ok = true; };
+      in builtins.seq w w
+    else
+      { ok = true; };
+
+  checkBundler = attrPath: v:
+    if !(builtins.isFunction v) then
+      { ok = false; error = "bundler '${attrPath}' is not a function, but ${builtins.typeOf v} instead"; }
+    else
+      { ok = true; };
+
+  checkLegacyPackages = attrPath: v:
+    if !(builtins.isAttrs v) then
+      { ok = false; error = "flake attribute '${attrPath}' is not an attribute set"; }
+    else
+      { ok = true; };
+
+  checkWhnf = _attrPath: v:
+    builtins.seq v { ok = true; };
+
+  checkAttrsetOrWhnf = attrPath: v:
+    if !(builtins.isAttrs v) then
+      { ok = false; error = "flake output '${attrPath}' is not an attribute set"; }
+    else
+      { ok = true; };
+
+  walkHydra = attrPath: v:
+    if builtins.isAttrs v && (v.type or null) == "derivation" then
+      let
+        hdr = builtins.__rnixCheckEmit "checking derivation ${attrPath}..." (checkDrv attrPath v);
+        res = builtins.seq hdr hdr;
+      in
+        {
+          ok = res.ok;
+          drvPaths = if res.ok then [ res.drvPath ] else [];
+          errors = if res.ok then [] else [ res.error ];
+        }
+    else if builtins.isAttrs v then
+      let
+        ks = builtins.attrNames v;
+        step = acc: k:
+          if !(acc.ok) && !keepGoing then acc
+          else
+            let sub = walkHydra "${attrPath}.${k}" (v.${k}); in
+            {
+              ok = acc.ok && sub.ok;
+              drvPaths = acc.drvPaths ++ sub.drvPaths;
+              errors = acc.errors ++ sub.errors;
+            };
+      in
+        builtins.foldl' step { ok = true; drvPaths = []; errors = []; } ks
+    else
+      {
+        ok = false;
+        drvPaths = [];
+        errors = [ "flake attribute '${attrPath}' is not a derivation or attribute set" ];
+      };
+"#
+}
+
+fn item_header_message(item_kind: &str, attr_path: &str) -> String {
+    match item_kind {
+        "derivation" => format!("checking derivation {attr_path}..."),
+        "nixos_config" => format!("checking NixOS configuration '{attr_path}'..."),
+        "overlay" => format!("checking overlay '{attr_path}'..."),
+        "nixos_module" => format!("checking NixOS module '{attr_path}'..."),
+        "app" => format!("checking app '{attr_path}'..."),
+        "template" => format!("checking template '{attr_path}'..."),
+        "bundler" => format!("checking bundler '{attr_path}'..."),
+        "hydra_job" => format!("checking hydraJob '{attr_path}'..."),
+        _ => format!("checking '{attr_path}'..."),
+    }
+}
+
+fn item_check_fn_name(item_kind: &str) -> &'static str {
+    match item_kind {
+        "derivation" => "checkDrv",
+        "nixos_config" => "checkNixosConfig",
+        "overlay" => "checkOverlay",
+        "nixos_module" => "checkNixosModule",
+        "app" => "checkApp",
+        "template" => "checkTemplate",
+        "bundler" => "checkBundler",
+        "legacy_packages" => "checkLegacyPackages",
+        "attrs_only" => "checkAttrsetOrWhnf",
+        _ => "checkWhnf",
+    }
+}
+
+fn build_flake_check_target_expr(
+    eval_expr: &str,
+    target: &FlakeCheckTarget,
+    keep_going: bool,
+) -> String {
+    let helpers = flake_check_item_predicates_nix();
+    let keep_going_nix = if keep_going { "true" } else { "false" };
+
+    match target {
+        FlakeCheckTarget::AttrItems {
+            output_key,
+            system,
+            item_kind,
+            names,
+            start_index,
+        } => {
+            let out_q = serde_json::to_string(output_key).unwrap();
+            let (base_sel, prefix) = match system {
+                Some(sys) => {
+                    let sys_q = serde_json::to_string(sys).unwrap();
+                    (format!("outs.{out_q}.{sys_q}"), format!("{output_key}.{sys}"))
+                }
+                None => (format!("outs.{out_q}"), output_key.clone()),
+            };
+            let prefix_q = serde_json::to_string(&prefix).unwrap();
+            let names_nix = format!(
+                "[ {} ]",
+                names
+                    .iter()
+                    .map(|n| serde_json::to_string(n).unwrap())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            let kind_q = serde_json::to_string(item_kind).unwrap();
+            let check_fn = item_check_fn_name(item_kind);
+
+            let body_eval_nix = if item_kind == "hydra_job" {
+                format!(
+                    r#"
+              let
+                rawH = walkHydra attrPath (baseSet.${{name}});
+              in
+                builtins.seq rawH.ok {{
+                  ok = rawH.ok;
+                  drvPaths = rawH.drvPaths;
+                  error = if rawH.ok then null else builtins.concatStringsSep "\n" rawH.errors;
+                }}"#
+                )
+            } else {
+                format!("{check_fn} attrPath (baseSet.${{name}})")
+            };
+
+            let eval_item_nix = if keep_going {
+                format!(
+                    r#"
+              let
+                t = builtins.tryEval (
+                  if !(builtins.hasAttr name baseSet) then
+                    {{ ok = false; error = "flake attribute '${{attrPath}}' is missing"; }}
+                  else
+                    {body_eval_nix}
+                );
+              in
+                if t.success then t.value
+                else {{ ok = false; error = "error while evaluating '${{attrPath}}'"; }}"#
+                )
+            } else {
+                format!(
+                    r#"
+              if !(builtins.hasAttr name baseSet) then
+                {{ ok = false; error = "flake attribute '${{attrPath}}' is missing"; }}
+              else
+                {body_eval_nix}"#
+                )
+            };
+
+            let header_expr = match item_kind.as_str() {
+                "derivation" => r#""checking derivation " + attrPath + "...""#.to_string(),
+                "nixos_config" => r#""checking NixOS configuration '" + attrPath + "'...""#.to_string(),
+                "overlay" => r#""checking overlay '" + attrPath + "'...""#.to_string(),
+                "nixos_module" => r#""checking NixOS module '" + attrPath + "'...""#.to_string(),
+                "app" => r#""checking app '" + attrPath + "'...""#.to_string(),
+                "template" => r#""checking template '" + attrPath + "'...""#.to_string(),
+                "bundler" => r#""checking bundler '" + attrPath + "'...""#.to_string(),
+                "hydra_job" => "null".to_string(),
+                _ => r#""checking '" + attrPath + "'...""#.to_string(),
+            };
+
+            let emit_stmt = if item_kind == "hydra_job" {
+                String::new()
+            } else {
+                format!("_hdr = builtins.__rnixCheckEmit ({header_expr}) null;")
+            };
+            let seq_hdr = if item_kind == "hydra_job" {
+                "evalOne".to_string()
+            } else {
+                "builtins.seq _hdr evalOne".to_string()
+            };
+
+            format!(
+                r#"
+let
+  flake = (
+{eval_expr}
+  );
+  outs = flake.outputs;
+  baseSet = {base_sel};
+  prefix = {prefix_q};
+  names = {names_nix};
+  _kind = {kind_q};
+  len = builtins.length names;
+  keepGoing = {keep_going_nix};
+  {helpers}
+  go = i:
+    if i >= len then null
+    else
+      let
+        name = builtins.elemAt names i;
+        attrPath = "${{prefix}}.${{name}}";
+        {emit_stmt}
+        evalOne = {eval_item_nix};
+        res = {seq_hdr};
+        _rec = builtins.__rnixCheckRecord (builtins.toJSON {{
+          index = i;
+          ok = res.ok;
+          drvPath = res.drvPath or null;
+          drvPaths = res.drvPaths or [];
+          error = res.error or null;
+        }});
+      in
+        builtins.seq _rec (
+          if (!(res.ok) && !keepGoing) then i + 1
+          else if (i + 1 < len) && (builtins.__rnixCheckShouldStop null) then i + 1
+          else go (i + 1)
+        );
+in go {start_index}
+"#
+            )
+        }
+        FlakeCheckTarget::Single {
+            output_key,
+            system,
+            item_kind,
+        } => {
+            let out_q = serde_json::to_string(output_key).unwrap();
+            let (target_sel, attr_path) = match system {
+                Some(sys) => {
+                    let sys_q = serde_json::to_string(sys).unwrap();
+                    (format!("outs.{out_q}.{sys_q}"), format!("{output_key}.{sys}"))
+                }
+                None => (format!("outs.{out_q}"), output_key.clone()),
+            };
+            let attr_q = serde_json::to_string(&attr_path).unwrap();
+            let check_fn = item_check_fn_name(item_kind);
+            let header = item_header_message(item_kind, &attr_path);
+            let header_q = serde_json::to_string(&header).unwrap();
+
+            let need_item_header = matches!(
+                item_kind.as_str(),
+                "derivation" | "overlay" | "nixos_module" | "app" | "template" | "bundler"
+            );
+            let emit_hdr = if need_item_header {
+                format!("_hdr = builtins.__rnixCheckEmit {header_q} null;")
+            } else {
+                String::new()
+            };
+            let seq_hdr = if need_item_header {
+                "builtins.seq _hdr evalOne".to_string()
+            } else {
+                "evalOne".to_string()
+            };
+            let body_eval_nix = if keep_going {
+                format!(
+                    r#"
+          let t = builtins.tryEval ({check_fn} attrPath ({target_sel})); in
+          if t.success then t.value
+          else {{ ok = false; error = "error while evaluating '${{attrPath}}'"; }}"#
+                )
+            } else {
+                format!("{check_fn} attrPath ({target_sel})")
+            };
+
+            format!(
+                r#"
+let
+  flake = (
+{eval_expr}
+  );
+  outs = flake.outputs;
+  attrPath = {attr_q};
+  keepGoing = {keep_going_nix};
+  {helpers}
+  {emit_hdr}
+  evalOne = {body_eval_nix};
+  res = {seq_hdr};
+  _rec = builtins.__rnixCheckRecord (builtins.toJSON {{
+    index = 0;
+    ok = res.ok;
+    drvPath = res.drvPath or null;
+    drvPaths = res.drvPaths or [];
+    error = res.error or null;
+  }});
+in builtins.seq _rec null
+"#
+            )
+        }
+    }
+}
+
+fn evaluate_flake_check_target_in_process(
+    rt: &RnixRuntime,
+    opts: &CommonOpts,
+    eval_expr: &str,
+    flake_dir: Option<&Path>,
+    target: &FlakeCheckTarget,
+    persist_drvs: bool,
+    keep_going: bool,
+    live_stderr: bool,
+    rss_limit_bytes: u64,
+) -> FlakeCheckWorkerResp {
+    let expr = build_flake_check_target_expr(eval_expr, target, keep_going);
+    let log_lines: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let records: Rc<RefCell<Vec<FlakeCheckItemRecord>>> = Rc::new(RefCell::new(Vec::new()));
+    let start_index = match target {
+        FlakeCheckTarget::AttrItems { start_index, .. } => *start_index,
+        FlakeCheckTarget::Single { .. } => 0,
+    };
+    let check_rss = rss_limit_bytes > 0;
+    let first_done = Rc::new(Cell::new(false));
+
+    let log_clone = Rc::clone(&log_lines);
+    let rec_clone = Rc::clone(&records);
+    let done_clone = Rc::clone(&first_done);
+    let hooks = Rc::new(FlakeCheckHooks {
+        on_log: Box::new(move |line: &str| {
+            if live_stderr {
+                eprintln!("{line}");
+            }
+            log_clone.borrow_mut().push(line.to_string());
+        }),
+        on_record: Box::new(move |json_str: &str| {
+            if let Ok(rec) = serde_json::from_str::<FlakeCheckItemRecord>(json_str) {
+                rec_clone.borrow_mut().push(rec);
+                done_clone.set(true);
+            }
+        }),
+        should_stop: Box::new(move || {
+            if !check_rss || !first_done.get() {
+                return false;
+            }
+            current_process_rss_bytes() >= rss_limit_bytes
+        }),
+    });
+
+    let eval_opts = sanitized_flake_eval_opts(opts);
+    let eval_res = rt.evaluate_expression_with_options(
+        &expr,
+        flake_dir.map(Path::to_path_buf),
+        None,
+        &eval_opts,
+        true,
+        EvalOutputMode::Json,
+        persist_drvs,
+        Some(hooks),
+    );
+
+    let mut resp = FlakeCheckWorkerResp {
+        records: records.borrow().clone(),
+        log_lines: log_lines.borrow().clone(),
+        next_index: None,
+        eval_error: None,
+    };
+
+    match eval_res {
+        Ok(res) => {
+            if !res.errors.is_empty() {
+                resp.eval_error = Some(format_eval_errors(&res).to_string());
+            } else if let Some(ref val) = res.value
+                && let Ok(s) = value_as_string(val)
+                && let Ok(next) = serde_json::from_str::<Option<usize>>(&s)
+            {
+                resp.next_index = next;
+            }
+        }
+        Err(e) => {
+            resp.eval_error = Some(e.to_string());
+        }
+    }
+
+    if resp.eval_error.is_none()
+        && let FlakeCheckTarget::AttrItems { names, .. } = target
+    {
+        // Defensive fallback if `go` terminated early without setting `next_index`
+        if let Some(last) = resp.records.iter().max_by_key(|r| r.index) {
+            let expected_done = last.index + 1;
+            let stop_on_err = !last.ok && !keep_going;
+            if !stop_on_err && expected_done > start_index && expected_done < names.len() && resp.next_index.is_none() {
+                resp.next_index = Some(expected_done);
+            }
+        }
+    }
+
+    resp
+}
+
+fn cmd_flake_check_worker(args: &[String]) -> io::Result<()> {
+    let req_path = args.first().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "__flake-check-worker requires a request JSON path",
+        )
+    })?;
+    let req_bytes = std::fs::read(req_path)?;
+    let req: FlakeCheckWorkerReq = serde_json::from_slice(&req_bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    let rt = RnixRuntime::new(&req.opts)?;
+    let resp = evaluate_flake_check_target_in_process(
+        &rt,
+        &req.opts,
+        &req.eval_expr,
+        req.flake_dir.as_deref(),
+        &req.target,
+        req.persist_drvs,
+        req.keep_going,
+        req.live_stderr,
+        req.rss_limit_bytes,
+    );
+
+    let out_bytes = serde_json::to_vec(&resp)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&req.response_path, out_bytes)?;
+    Ok(())
+}
+
+fn spawn_flake_check_worker(
+    work_dir: &Path,
+    seq: usize,
+    req: &FlakeCheckWorkerReq,
+    inherit_stderr: bool,
+) -> io::Result<(ChildGuard, PathBuf)> {
+    let req_path = work_dir.join(format!("req-{seq}.json"));
+    std::fs::write(&req_path, serde_json::to_vec(req).unwrap())?;
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("__flake-check-worker")
+        .arg(&req_path)
+        .stdout(Stdio::null());
+    if inherit_stderr {
+        cmd.stderr(Stdio::inherit());
+    } else {
+        cmd.stderr(Stdio::piped());
+    }
+    let child = cmd.spawn()?;
+    Ok((ChildGuard(Some(child)), req.response_path.clone()))
+}
+
+fn collect_worker_response(
+    mut guard: ChildGuard,
+    resp_path: &Path,
+    live_stderr: bool,
+) -> io::Result<FlakeCheckWorkerResp> {
+    let Some(child) = guard.0.take() else {
+        return Err(io::Error::other("flake check worker handle already consumed"));
+    };
+    let out = child.wait_with_output()?;
+    if resp_path.is_file() {
+        let bytes = std::fs::read(resp_path)?;
+        let resp: FlakeCheckWorkerResp = serde_json::from_slice(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if !live_stderr {
+            for line in &resp.log_lines {
+                eprintln!("{line}");
+            }
+        }
+        return Ok(resp);
+    }
+    let stderr_tail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let msg = if stderr_tail.is_empty() {
+        format!("flake check worker exited unexpectedly ({})", out.status)
+    } else {
+        stderr_tail
+    };
+    Err(io::Error::other(msg))
+}
+
+fn discover_flake_outputs(
+    rt: &RnixRuntime,
+    opts: &CommonOpts,
+    eval_expr: &str,
+    flake_dir: Option<&Path>,
+    system: &str,
+    all_systems: bool,
+    keep_going: bool,
+) -> io::Result<DiscoveryResult> {
+    let sys_q = serde_json::to_string(system).unwrap();
+    let all_sys_nix = if all_systems { "true" } else { "false" };
+
+    let inspect_top_body = r#"
+      let v = outs.${k}; in
+      if k == "packages" || k == "checks" || k == "devShells" || k == "apps" || k == "bundlers" then
+        if !(builtins.isAttrs v) then
+          { kind = "error"; error = "flake output '${k}' is not an attribute set"; }
+        else {
+          kind = "per_system_map";
+          systems = builtins.listToAttrs (map (s: {
+            name = s;
+            value =
+              let sv = v.${s}; in
+              if !(builtins.isAttrs sv) then
+                { kind = "error"; error = "flake output '${k}.${s}' is not an attribute set"; }
+              else
+                { kind = "names"; names = builtins.attrNames sv; };
+          }) (filterSys v));
+        }
+      else if k == "formatter" || k == "defaultPackage" || k == "devShell" || k == "defaultApp" || k == "defaultBundler" || k == "legacyPackages" then
+        if !(builtins.isAttrs v) then
+          { kind = "error"; error = "flake output '${k}' is not an attribute set"; }
+        else
+          { kind = "per_system_single"; systems = filterSys v; }
+      else if k == "nixosConfigurations" || k == "overlays" || k == "nixosModules" || k == "templates" || k == "hydraJobs" then
+        if !(builtins.isAttrs v) then
+          { kind = "error"; error = "flake output '${k}' is not an attribute set"; }
+        else
+          { kind = "attr_names"; names = builtins.attrNames v; }
+      else
+        { kind = "single"; }
+"#;
+
+    let wrapped_inspect = if keep_going {
+        format!(
+            r#"
+      let t = builtins.tryEval (
+        {inspect_top_body}
+      ); in
+      if t.success then t.value
+      else {{ kind = "error"; error = "error while inspecting flake output '${{k}}'"; }}
+"#
+        )
+    } else {
+        inspect_top_body.to_string()
+    };
+
+    let discovery_expr = format!(
+        r#"
+let
+  flake = (
+{eval_expr}
+  );
+  outs = flake.outputs;
+  sys = {sys_q};
+  allSys = {all_sys_nix};
+  filterSys = set:
+    let keys = builtins.attrNames set; in
+    if allSys then keys
+    else if builtins.elem sys keys then [ sys ]
+    else [];
+  inspectTop = k:
+    {wrapped_inspect};
+in
+  if !(builtins.isAttrs outs) then
+    {{ top_error = "flake outputs is not an attribute set"; top_keys = []; entries = {{}}; }}
+  else
+    let topKeys = builtins.attrNames outs; in
+    {{
+      top_error = null;
+      top_keys = topKeys;
+      entries = builtins.listToAttrs (map (k: {{ name = k; value = inspectTop k; }}) topKeys);
+    }}
+"#
+    );
+
+    let eval_opts = sanitized_flake_eval_opts(opts);
+    let res = rt.evaluate_expression_with_options(
+        &discovery_expr,
+        flake_dir.map(Path::to_path_buf),
+        None,
+        &eval_opts,
+        true,
+        EvalOutputMode::Json,
+        false,
+        None,
+    )?;
+    if !res.errors.is_empty() {
+        return Err(format_eval_errors(&res));
+    }
+    let json_str = value_as_string(
+        res.value
+            .as_ref()
+            .ok_or_else(|| io::Error::other("flake check discovery produced no value"))?,
+    )?;
+    serde_json::from_str::<DiscoveryResult>(&json_str)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn deprecation_warning_for_output(k: &str) -> Option<&'static str> {
+    match k {
+        "defaultPackage" => Some("warning: flake output attribute 'defaultPackage' is deprecated; use 'packages.<system>.default' instead"),
+        "devShell" => Some("warning: flake output attribute 'devShell' is deprecated; use 'devShells.<system>.default' instead"),
+        "defaultApp" => Some("warning: flake output attribute 'defaultApp' is deprecated; use 'apps.<system>.default' instead"),
+        "overlay" => Some("warning: flake output attribute 'overlay' is deprecated; use 'overlays.default' instead"),
+        "nixosModule" => Some("warning: flake output attribute 'nixosModule' is deprecated; use 'nixosModules.default' instead"),
+        "defaultTemplate" => Some("warning: flake output attribute 'defaultTemplate' is deprecated; use 'templates.default' instead"),
+        "defaultBundler" => Some("warning: flake output attribute 'defaultBundler' is deprecated; use 'bundlers.<system>.default' instead"),
+        _ => None,
+    }
+}
+
+fn is_known_flake_output(k: &str) -> bool {
+    matches!(
+        k,
+        "lib"
+            | "nixosConfigurations"
+            | "darwinConfigurations"
+            | "homeConfigurations"
+            | "overlays"
+            | "overlay"
+            | "nixosModules"
+            | "nixosModule"
+            | "packages"
+            | "defaultPackage"
+            | "legacyPackages"
+            | "checks"
+            | "devShells"
+            | "devShell"
+            | "formatter"
+            | "apps"
+            | "defaultApp"
+            | "templates"
+            | "defaultTemplate"
+            | "bundlers"
+            | "defaultBundler"
+            | "hydraJobs"
+            | "schemas"
+    )
+}
+
+fn ordered_flake_output_keys(top_keys: &[String]) -> Vec<String> {
+    const CANONICAL_ORDER: &[&str] = &[
+        "lib",
+        "nixosConfigurations",
+        "darwinConfigurations",
+        "homeConfigurations",
+        "overlays",
+        "overlay",
+        "nixosModules",
+        "nixosModule",
+        "packages",
+        "defaultPackage",
+        "legacyPackages",
+        "checks",
+        "devShells",
+        "devShell",
+        "formatter",
+        "apps",
+        "defaultApp",
+        "templates",
+        "defaultTemplate",
+        "bundlers",
+        "defaultBundler",
+        "hydraJobs",
+        "schemas",
+    ];
+    let present: BTreeSet<&str> = top_keys.iter().map(String::as_str).collect();
+    let mut ordered = Vec::with_capacity(top_keys.len());
+    for &k in CANONICAL_ORDER {
+        if present.contains(k) {
+            ordered.push(k.to_string());
+        }
+    }
+    for k in top_keys {
+        if !is_known_flake_output(k) {
+            ordered.push(k.clone());
+        }
+    }
+    ordered
+}
+
+fn target_is_heavy(target: &FlakeCheckTarget) -> bool {
+    match target {
+        FlakeCheckTarget::AttrItems {
+            output_key,
+            item_kind,
+            ..
+        } => {
+            matches!(
+                item_kind.as_str(),
+                "derivation" | "nixos_config" | "hydra_job"
+            ) || matches!(
+                output_key.as_str(),
+                "packages" | "checks" | "devShells" | "nixosConfigurations" | "hydraJobs"
+            )
+        }
+        FlakeCheckTarget::Single {
+            output_key,
+            item_kind,
+            ..
+        } => {
+            item_kind == "derivation"
+                || matches!(
+                    output_key.as_str(),
+                    "formatter" | "defaultPackage" | "devShell"
+                )
+        }
+    }
+}
+
+fn build_targets_for_output(key: &str, entry: &DiscoveryEntry) -> Result<Vec<FlakeCheckTarget>, String> {
+    match entry {
+        DiscoveryEntry::Error { error } => Err(error.clone()),
+        DiscoveryEntry::PerSystemMap { systems } => {
+            let item_kind = match key {
+                "packages" | "checks" | "devShells" => "derivation",
+                "apps" => "app",
+                "bundlers" => "bundler",
+                _ => "whnf",
+            };
+            let mut out = Vec::new();
+            for (sys, ps) in systems {
+                match ps {
+                    DiscoveryPerSys::Error { error } => return Err(error.clone()),
+                    DiscoveryPerSys::Names { names } => {
+                        if !names.is_empty() {
+                            out.push(FlakeCheckTarget::AttrItems {
+                                output_key: key.to_string(),
+                                system: Some(sys.clone()),
+                                item_kind: item_kind.to_string(),
+                                names: names.clone(),
+                                start_index: 0,
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        }
+        DiscoveryEntry::PerSystemSingle { systems } => {
+            let item_kind = match key {
+                "formatter" | "defaultPackage" | "devShell" => "derivation",
+                "defaultApp" => "app",
+                "defaultBundler" => "bundler",
+                "legacyPackages" => "legacy_packages",
+                _ => "whnf",
+            };
+            Ok(systems
+                .iter()
+                .map(|sys| FlakeCheckTarget::Single {
+                    output_key: key.to_string(),
+                    system: Some(sys.clone()),
+                    item_kind: item_kind.to_string(),
+                })
+                .collect())
+        }
+        DiscoveryEntry::AttrNames { names } => {
+            if names.is_empty() {
+                return Ok(Vec::new());
+            }
+            let item_kind = match key {
+                "nixosConfigurations" => "nixos_config",
+                "overlays" => "overlay",
+                "nixosModules" => "nixos_module",
+                "templates" => "template",
+                "hydraJobs" => "hydra_job",
+                _ => "whnf",
+            };
+            Ok(vec![FlakeCheckTarget::AttrItems {
+                output_key: key.to_string(),
+                system: None,
+                item_kind: item_kind.to_string(),
+                names: names.clone(),
+                start_index: 0,
+            }])
+        }
+        DiscoveryEntry::Single => {
+            let item_kind = match key {
+                "overlay" => "overlay",
+                "nixosModule" => "nixos_module",
+                "defaultTemplate" => "template",
+                "darwinConfigurations" | "homeConfigurations" | "schemas" => "attrs_only",
+                _ => "whnf",
+            };
+            Ok(vec![FlakeCheckTarget::Single {
+                output_key: key.to_string(),
+                system: None,
+                item_kind: item_kind.to_string(),
+            }])
+        }
+    }
+}
+
+fn cmd_flake_check(
+    rt: &RnixRuntime,
+    opts: &CommonOpts,
+    flake_ref: &str,
+    no_build: bool,
+    all_systems: bool,
+) -> io::Result<()> {
+    let fopts = flake_opts_from_common(opts, true, false);
+    let resolved = resolve_flake_graph(Rc::clone(&rt.store_io), flake_ref, &fopts)?;
+
+    if !opts.no_warn_dirty
+        && let Some(ref dir) = resolved.local_dir
+        && is_local_git_dirty(dir)
+    {
+        eprintln!("warning: Git tree '{}' is dirty", dir.display());
+    }
+
+    let cache_enabled = !opts.impure
+        && !opts.no_eval_cache
+        && !opts.refresh
+        && opts.args_expr.is_empty()
+        && opts.args_str.is_empty();
+    let cache_file = if cache_enabled {
+        default_eval_cache_dir().map(|d| {
+            let key = compute_flake_check_cache_key(
+                &resolved.eval_expr,
+                &rt.config.system,
+                all_systems,
+                rt.local_store.store_dir(),
+            );
+            d.join(format!("{key}.json"))
+        })
+    } else {
+        None
+    };
+
+    if let Some(ref cf) = cache_file
+        && let Ok(bytes) = std::fs::read(cf)
+        && let Ok(entry) = serde_json::from_slice::<FlakeCheckCacheEntry>(&bytes)
+        && let Ok(check_sps) = entry
+            .check_drvs
+            .iter()
+            .map(|p| StorePath::from_absolute_path(p.as_bytes()))
+            .collect::<Result<Vec<_>, _>>()
+    {
+        let cache_usable =
+            check_sps.is_empty() || no_build || all_drv_paths_valid(rt, &check_sps);
+        if cache_usable {
+            for line in &entry.log_lines {
+                eprintln!("{line}");
+            }
+            if !no_build {
+                realize_flake_check_drvs(rt, &check_sps, opts.keep_going)?;
+            }
+            eprintln!("all checks passed!");
+            return Ok(());
+        }
+    }
+
+    let mut all_log_lines: Vec<String> = Vec::new();
+    emit_flake_check_line("evaluating flake...", true, &mut all_log_lines);
+
+    let flake_dir = resolved.flake_nix_path.parent().map(Path::to_path_buf);
+    let discovery = discover_flake_outputs(
+        rt,
+        opts,
+        &resolved.eval_expr,
+        flake_dir.as_deref(),
+        &rt.config.system,
+        all_systems,
+        opts.keep_going,
+    )?;
+    if let Some(err) = discovery.top_error {
+        return Err(io::Error::other(err));
+    }
+    rt.release_eval_memory();
+
+    let ordered_keys = ordered_flake_output_keys(&discovery.top_keys);
+
+    struct OutputPlan {
+        key: String,
+        targets: Result<Vec<FlakeCheckTarget>, String>,
+    }
+    let mut plans = Vec::with_capacity(ordered_keys.len());
+    let mut has_nixos_configs = false;
+    let mut total_heavy_items = 0usize;
+    let mut packages_has_heavy = false;
+    let mut first_checks_target: Option<FlakeCheckTarget> = None;
+
+    for key in ordered_keys {
+        if key == "nixosConfigurations" {
+            has_nixos_configs = true;
+        }
+        let targets = if !is_known_flake_output(&key) {
+            Ok(Vec::new())
+        } else if let Some(entry) = discovery.entries.get(&key) {
+            build_targets_for_output(&key, entry)
+        } else {
+            Ok(Vec::new())
+        };
+        if let Ok(ref tlist) = targets {
+            for t in tlist {
+                if target_is_heavy(t) {
+                    let count = match t {
+                        FlakeCheckTarget::AttrItems { names, .. } => names.len(),
+                        FlakeCheckTarget::Single { .. } => 1,
+                    };
+                    total_heavy_items += count;
+                    if key == "packages" {
+                        packages_has_heavy = true;
+                    }
+                    if key == "checks" && first_checks_target.is_none() {
+                        first_checks_target = Some(t.clone());
+                    }
+                }
+            }
+        }
+        plans.push(OutputPlan { key, targets });
+    }
+
+    let force_isolated =
+        std::env::var("RNIX_FLAKE_CHECK_FORCE_ISOLATED").as_deref() == Ok("1");
+    let use_isolated = force_isolated || has_nixos_configs || total_heavy_items > 8;
+    let rss_limit_bytes = flake_check_rss_limit_bytes();
+
+    let worker_tmp = if use_isolated {
+        Some(tempfile::tempdir()?)
+    } else {
+        None
+    };
+    let mut worker_seq = 0usize;
+
+    let allow_parallel = use_isolated
+        && std::env::var("RNIX_FLAKE_CHECK_SEQUENTIAL").as_deref() != Ok("1")
+        && rt.config.max_jobs > 1
+        && mem_available_bytes() >= FLAKE_CHECK_CONCURRENT_MEM_THRESHOLD_BYTES
+        && packages_has_heavy
+        && first_checks_target.is_some();
+    let mut bg_checks: Option<(FlakeCheckTarget, ChildGuard, PathBuf)> = None;
+
+    let mut check_drv_strings: Vec<String> = Vec::new();
+    let mut collected_errors: Vec<String> = Vec::new();
+
+    for plan in plans {
+        let key = plan.key;
+        emit_flake_check_line(
+            &format!("checking flake output '{key}'..."),
+            true,
+            &mut all_log_lines,
+        );
+
+        if !is_known_flake_output(&key) {
+            emit_flake_check_line(
+                &format!("warning: unknown flake output '{key}'"),
+                true,
+                &mut all_log_lines,
+            );
+            continue;
+        }
+        if let Some(warn_msg) = deprecation_warning_for_output(&key) {
+            emit_flake_check_line(warn_msg, true, &mut all_log_lines);
+        }
+
+        let targets = match plan.targets {
+            Ok(ts) => ts,
+            Err(err_msg) => {
+                if opts.keep_going {
+                    eprintln!("error: {err_msg}");
+                    collected_errors.push(err_msg);
+                    continue;
+                }
+                return Err(io::Error::other(err_msg));
+            }
+        };
+
+        // Overlap the first `checks` heavy slice in a single background worker when `packages`
+        // runs and plenty of RAM (>44 GiB) is available.
+        if key == "packages" && allow_parallel && bg_checks.is_none()
+            && let Some(ref bg_target) = first_checks_target
+            && let Some(ref wd) = worker_tmp
+        {
+            worker_seq += 1;
+            let resp_path = wd.path().join(format!("resp-{worker_seq}.json"));
+            let bg_req = FlakeCheckWorkerReq {
+                opts: sanitized_flake_eval_opts(opts),
+                eval_expr: resolved.eval_expr.clone(),
+                flake_dir: flake_dir.clone(),
+                target: bg_target.clone(),
+                persist_drvs: !no_build,
+                keep_going: opts.keep_going,
+                live_stderr: false,
+                rss_limit_bytes,
+                response_path: resp_path,
+            };
+            if let Ok((guard, rp)) = spawn_flake_check_worker(wd.path(), worker_seq, &bg_req, false) {
+                bg_checks = Some((bg_target.clone(), guard, rp));
+            }
+        }
+
+        let persist_drvs = !no_build && key == "checks";
+
+        for (t_idx, target) in targets.into_iter().enumerate() {
+            let run_isolated = use_isolated && target_is_heavy(&target);
+            let mut cur_target = target;
+            let mut consumed_bg = false;
+
+            loop {
+                let resp = if key == "checks"
+                    && t_idx == 0
+                    && !consumed_bg
+                    && let Some((_, guard, rp)) = bg_checks.take()
+                {
+                    consumed_bg = true;
+                    collect_worker_response(guard, &rp, false)?
+                } else if run_isolated {
+                    let wd = worker_tmp.as_ref().unwrap();
+                    worker_seq += 1;
+                    let resp_path = wd.path().join(format!("resp-{worker_seq}.json"));
+                    let req = FlakeCheckWorkerReq {
+                        opts: sanitized_flake_eval_opts(opts),
+                        eval_expr: resolved.eval_expr.clone(),
+                        flake_dir: flake_dir.clone(),
+                        target: cur_target.clone(),
+                        persist_drvs,
+                        keep_going: opts.keep_going,
+                        live_stderr: true,
+                        rss_limit_bytes,
+                        response_path: resp_path,
+                    };
+                    let (guard, rp) = spawn_flake_check_worker(wd.path(), worker_seq, &req, true)?;
+                    collect_worker_response(guard, &rp, true)?
+                } else {
+                    let r = evaluate_flake_check_target_in_process(
+                        rt,
+                        opts,
+                        &resolved.eval_expr,
+                        flake_dir.as_deref(),
+                        &cur_target,
+                        persist_drvs,
+                        opts.keep_going,
+                        true,
+                        0,
+                    );
+                    rt.release_eval_memory();
+                    r
+                };
+
+                all_log_lines.extend(resp.log_lines.iter().cloned());
+
+                for rec in &resp.records {
+                    if rec.ok {
+                        if key == "checks" {
+                            if let Some(ref dp) = rec.drv_path {
+                                check_drv_strings.push(dp.clone());
+                            }
+                            check_drv_strings.extend(rec.drv_paths.iter().cloned());
+                        }
+                    } else if let Some(ref err_msg) = rec.error {
+                        if opts.keep_going {
+                            eprintln!("error: {err_msg}");
+                            collected_errors.push(err_msg.clone());
+                        } else {
+                            return Err(io::Error::other(err_msg.clone()));
+                        }
+                    }
+                }
+
+                if let Some(eval_err) = resp.eval_error {
+                    if opts.keep_going {
+                        eprintln!("error: {eval_err}");
+                        collected_errors.push(eval_err);
+                        if let FlakeCheckTarget::AttrItems {
+                            ref names,
+                            start_index,
+                            ..
+                        } = cur_target
+                        {
+                            let next = start_index + resp.records.len() + 1;
+                            if next < names.len() {
+                                if let FlakeCheckTarget::AttrItems {
+                                    start_index: ref mut si,
+                                    ..
+                                } = cur_target
+                                {
+                                    *si = next;
+                                }
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    return Err(io::Error::other(eval_err));
+                }
+
+                if let Some(next_idx) = resp.next_index {
+                    if let FlakeCheckTarget::AttrItems {
+                        ref names,
+                        start_index,
+                        ..
+                    } = cur_target
+                    {
+                        let stopped_early = resp
+                            .records
+                            .last()
+                            .is_some_and(|r| !r.ok && !opts.keep_going);
+                        if !stopped_early && next_idx > start_index && next_idx < names.len() {
+                            if let FlakeCheckTarget::AttrItems {
+                                start_index: ref mut si,
+                                ..
+                            } = cur_target
+                            {
+                                *si = next_idx;
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                break;
+            }
+        }
+    }
+    drop(bg_checks);
+    drop(worker_tmp);
+
+    if !no_build {
+        let check_sps: Vec<StorePath> = check_drv_strings
+            .iter()
+            .map(|p| {
+                StorePath::from_absolute_path(p.as_bytes())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        if let Err(e) = realize_flake_check_drvs(rt, &check_sps, opts.keep_going) {
+            if opts.keep_going {
+                eprintln!("error: {e}");
+                collected_errors.push(e.to_string());
+            } else {
+                return Err(e);
+            }
+        }
+    }
+
+    if !collected_errors.is_empty() {
+        return Err(io::Error::other(
+            "some errors were encountered during the evaluation",
+        ));
+    }
+
+    if let Some(ref cf) = cache_file {
+        let entry = FlakeCheckCacheEntry {
+            log_lines: all_log_lines,
+            check_drvs: check_drv_strings,
+        };
+        write_json_atomic(cf, &entry);
+    }
+
+    eprintln!("all checks passed!");
+    Ok(())
+}
+
+fn realize_flake_check_drvs(
+    rt: &RnixRuntime,
+    check_sps: &[StorePath],
+    keep_going: bool,
+) -> io::Result<()> {
+    let mut first_err: Option<io::Error> = None;
+    for sp in check_sps {
+        eprintln!("checking derivation '{}'...", sp.to_absolute_path());
+        if let Err(e) = rt.realize_drv(sp, None, false) {
+            if keep_going {
+                eprintln!("error: {e}");
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            } else {
+                return Err(e);
+            }
+        }
+    }
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn print_flake_show_tree(v: &JsonValue, prefix: &str) {
@@ -2617,7 +4017,7 @@ pub fn run_nix_daemon(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
                                         if let Err(e) = res
                                             && e.kind() != io::ErrorKind::UnexpectedEof
                                         {
-                                            tracing::debug!(err = %e, "client session ended");
+                                            tracing::warn!(err = %e, "client session ended");
                                         }
                                     }
                                     _ = wait_unix_peer_disconnect(fd) => {
@@ -2627,7 +4027,7 @@ pub fn run_nix_daemon(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
                             } else if let Err(e) = handler.handle_client().await
                                 && e.kind() != io::ErrorKind::UnexpectedEof
                             {
-                                tracing::debug!(err = %e, "client session ended");
+                                tracing::warn!(err = %e, "client session ended");
                             }
                         }
                         Err(e) => {

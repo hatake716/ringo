@@ -344,9 +344,16 @@ mod pure_builtins {
     }
 
     #[builtin("deepSeq")]
-    async fn builtin_deep_seq(co: GenCo, x: Value, y: Value) -> Result<Value, ErrorKind> {
-        generators::request_deep_force(&co, x).await;
-        Ok(y)
+    async fn builtin_deep_seq(
+        co: GenCo,
+        x: Value,
+        #[lazy] y: Value,
+    ) -> Result<Value, ErrorKind> {
+        let x = generators::request_deep_force(&co, x).await;
+        if x.is_catchable() {
+            return Ok(x);
+        }
+        Ok(generators::request_force(&co, y).await)
     }
 
     #[builtin("div")]
@@ -1242,10 +1249,13 @@ mod pure_builtins {
     }
 
     #[builtin("seq")]
-    async fn builtin_seq(co: GenCo, _x: Value, y: Value) -> Result<Value, ErrorKind> {
-        // The builtin calling infra has already forced both args for us, so
-        // we just return the second and ignore the first
-        Ok(y)
+    async fn builtin_seq(
+        co: GenCo,
+        _x: Value,
+        #[lazy] y: Value,
+    ) -> Result<Value, ErrorKind> {
+        // `_x` is already forced by the builtin macro wrapper before `y` is forced here.
+        Ok(generators::request_force(&co, y).await)
     }
 
     #[builtin("split")]
@@ -1519,7 +1529,11 @@ mod pure_builtins {
     }
 
     #[builtin("trace")]
-    async fn builtin_trace(co: GenCo, message: Value, value: Value) -> Result<Value, ErrorKind> {
+    async fn builtin_trace(
+        co: GenCo,
+        message: Value,
+        #[lazy] value: Value,
+    ) -> Result<Value, ErrorKind> {
         // TODO(grfn): `trace` should be pluggable and capturable, probably via a method on
         // the VM
         eprintln!("trace: {} :: {}", message, message.type_of());
@@ -1961,4 +1975,42 @@ mod placeholder_builtins {
 
 pub fn placeholders() -> Vec<(&'static str, Value)> {
     placeholder_builtins::builtins()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{CatchableErrorKind, ErrorKind, Evaluation, NixString};
+
+    #[test]
+    fn seq_and_deep_seq_force_first_argument_before_second() {
+        let res_seq = Evaluation::builder_pure()
+            .build()
+            .evaluate(r#"builtins.seq (builtins.throw "first") (builtins.throw "second")"#, None);
+        assert_eq!(res_seq.errors.len(), 1);
+        assert!(matches!(
+            &res_seq.errors[0].kind,
+            ErrorKind::CatchableError(CatchableErrorKind::Throw(s)) if s == &NixString::from("first")
+        ), "unexpected seq error: {:?}", res_seq.errors);
+
+        let res_deep = Evaluation::builder_pure()
+            .build()
+            .evaluate(
+                r#"builtins.deepSeq { a = builtins.throw "first"; } (builtins.throw "second")"#,
+                None,
+            );
+        assert_eq!(res_deep.errors.len(), 1);
+        assert!(matches!(
+            &res_deep.errors[0].kind,
+            ErrorKind::CatchableError(CatchableErrorKind::Throw(s)) if s == &NixString::from("first")
+        ), "unexpected deepSeq error: {:?}", res_deep.errors);
+
+        let res_trace = Evaluation::builder_pure()
+            .build()
+            .evaluate(r#"builtins.trace (builtins.throw "first") (builtins.throw "second")"#, None);
+        assert_eq!(res_trace.errors.len(), 1);
+        assert!(matches!(
+            &res_trace.errors[0].kind,
+            ErrorKind::CatchableError(CatchableErrorKind::Throw(s)) if s == &NixString::from("first")
+        ), "unexpected trace error: {:?}", res_trace.errors);
+    }
 }

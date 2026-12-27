@@ -157,3 +157,65 @@ fn test_update_small_lhs_into_large_rhs_preserves_pos_semantics() {
         other => panic!("unexpected attrs rep: {other:?}"),
     }
 }
+
+#[test]
+fn test_update_shared_rc_preserves_values_and_pos_both_directions() {
+    use codemap::CodeMap;
+
+    let mut map = CodeMap::new();
+    let file = map.add_file("shared.nix".into(), "abcdef".into());
+    let span_l1 = file.span.subspan(0, 1);
+    let span_l2 = file.span.subspan(1, 2);
+    let span_r1 = file.span.subspan(2, 3);
+    let span_r2 = file.span.subspan(3, 4);
+
+    let mut small_attrs = FxHashMap::default();
+    small_attrs.insert("shared".into(), Value::Integer(1));
+    small_attrs.insert("only_small".into(), Value::Integer(2));
+    let mut small_pos = FxHashMap::default();
+    small_pos.insert("shared".into(), span_l1);
+    small_pos.insert("only_small".into(), span_l2);
+    let small = NixAttrs::from(AttrsRep::Map {
+        attrs: small_attrs,
+        pos: Some(Box::new(small_pos)),
+    });
+
+    let mut large_attrs = FxHashMap::default();
+    large_attrs.insert("shared".into(), Value::Integer(10));
+    large_attrs.insert("extra_a".into(), Value::Integer(20));
+    large_attrs.insert("extra_b".into(), Value::Integer(30));
+    large_attrs.insert("extra_c".into(), Value::Integer(40));
+    let mut large_pos = FxHashMap::default();
+    large_pos.insert("shared".into(), span_r1);
+    large_pos.insert("extra_a".into(), span_r2);
+    let large = NixAttrs::from(AttrsRep::Map {
+        attrs: large_attrs,
+        pos: Some(Box::new(large_pos)),
+    });
+
+    // Keep extra clones alive so both `small` and `large` have strong_count > 1.
+    let small_pin = small.clone();
+    let large_pin = large.clone();
+
+    // Case 1: |lhs| >= |rhs| with shared smaller rhs
+    let merged_lhs_big = large.clone().update(small.clone());
+    assert_eq!(merged_lhs_big.select("shared").unwrap().as_int().unwrap(), 1);
+    assert_eq!(merged_lhs_big.select("only_small").unwrap().as_int().unwrap(), 2);
+    assert_eq!(merged_lhs_big.select("extra_a").unwrap().as_int().unwrap(), 20);
+    assert_eq!(merged_lhs_big.get_attr_pos("shared"), Some(span_l1));
+    assert_eq!(merged_lhs_big.get_attr_pos("only_small"), Some(span_l2));
+    assert_eq!(merged_lhs_big.get_attr_pos("extra_a"), Some(span_r2));
+
+    // Case 2: |lhs| < |rhs| with shared smaller lhs
+    let merged_rhs_big = small.update(large);
+    assert_eq!(merged_rhs_big.select("shared").unwrap().as_int().unwrap(), 10);
+    assert_eq!(merged_rhs_big.select("only_small").unwrap().as_int().unwrap(), 2);
+    assert_eq!(merged_rhs_big.select("extra_a").unwrap().as_int().unwrap(), 20);
+    assert_eq!(merged_rhs_big.get_attr_pos("shared"), Some(span_r1));
+    assert_eq!(merged_rhs_big.get_attr_pos("only_small"), Some(span_l2));
+    assert_eq!(merged_rhs_big.get_attr_pos("extra_a"), Some(span_r2));
+
+    // Original pinned maps remain untouched.
+    assert_eq!(small_pin.select("shared").unwrap().as_int().unwrap(), 1);
+    assert_eq!(large_pin.select("shared").unwrap().as_int().unwrap(), 10);
+}

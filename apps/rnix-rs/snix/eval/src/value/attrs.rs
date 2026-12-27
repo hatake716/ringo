@@ -205,68 +205,89 @@ impl NixAttrs {
     /// Return an attribute set containing the merge of the two
     /// provided sets. Keys from the `other` set have precedence.
     pub fn update(self, other: Self) -> Self {
-        // Short-circuit on some optimal cases:
-        match (self.0.as_ref(), other.0.as_ref()) {
+        // Short-circuit on some optimal cases and determine sizes without unwrapping shared maps:
+        let lhs_bigger = match (self.0.as_ref(), other.0.as_ref()) {
             (AttrsRep::Empty, AttrsRep::Empty) => return self,
             (AttrsRep::Empty, _) => return other,
             (_, AttrsRep::Empty) => return self,
             (AttrsRep::KV { .. }, AttrsRep::KV { .. }) => return other,
 
-            // Explicitly handle all branches instead of falling
-            // through, to ensure that we get at least some compiler
-            // errors if variants are modified.
-            (AttrsRep::Map { .. }, AttrsRep::Map { .. })
-            | (AttrsRep::Map { .. }, AttrsRep::KV { .. })
-            | (AttrsRep::KV { .. }, AttrsRep::Map { .. }) => {}
+            (AttrsRep::Map { attrs: lhs, .. }, AttrsRep::Map { attrs: rhs, .. }) => {
+                lhs.len() >= rhs.len()
+            }
+            (AttrsRep::Map { .. }, AttrsRep::KV { .. }) => true,
+            (AttrsRep::KV { .. }, AttrsRep::Map { .. }) => false,
         };
 
-        // Slightly more advanced, but still optimised updates
-        match (Rc::unwrap_or_clone(self.0), Rc::unwrap_or_clone(other.0)) {
-            (AttrsRep::Map { mut attrs, mut pos }, AttrsRep::KV { name, value }) => {
-                attrs.insert(NAME.clone(), name);
-                attrs.insert(VALUE.clone(), value);
-                if let Some(ref mut p) = pos {
-                    p.remove(NAME.as_bstr());
-                    p.remove(VALUE.as_bstr());
-                    if p.is_empty() {
-                        pos = None;
-                    }
+        if matches!(other.0.as_ref(), AttrsRep::KV { .. }) {
+            let AttrsRep::Map { mut attrs, mut pos } = Rc::unwrap_or_clone(self.0) else {
+                unreachable!();
+            };
+            let (name, value) = match Rc::try_unwrap(other.0) {
+                Ok(AttrsRep::KV { name, value }) => (name, value),
+                Err(rc) => {
+                    let AttrsRep::KV { name, value } = rc.as_ref() else {
+                        unreachable!();
+                    };
+                    (name.clone(), value.clone())
                 }
-                AttrsRep::Map { attrs, pos }.into()
+                _ => unreachable!(),
+            };
+            attrs.insert(NAME.clone(), name);
+            attrs.insert(VALUE.clone(), value);
+            if let Some(ref mut p) = pos {
+                p.remove(NAME.as_bstr());
+                p.remove(VALUE.as_bstr());
+                if p.is_empty() {
+                    pos = None;
+                }
             }
+            return AttrsRep::Map { attrs, pos }.into();
+        }
 
-            (AttrsRep::KV { name, value }, AttrsRep::Map { mut attrs, pos }) => {
-                match attrs.entry(NAME.clone()) {
-                    hash_map::Entry::Vacant(e) => {
-                        e.insert(name);
-                    }
-
-                    hash_map::Entry::Occupied(_) => { /* name from `m` has precedence */ }
-                };
-
-                match attrs.entry(VALUE.clone()) {
-                    hash_map::Entry::Vacant(e) => {
-                        e.insert(value);
-                    }
-
-                    hash_map::Entry::Occupied(_) => { /* value from `m` has precedence */ }
-                };
-
-                AttrsRep::Map { attrs, pos }.into()
+        if matches!(self.0.as_ref(), AttrsRep::KV { .. }) {
+            let AttrsRep::Map { mut attrs, pos } = Rc::unwrap_or_clone(other.0) else {
+                unreachable!();
+            };
+            let (name, value) = match Rc::try_unwrap(self.0) {
+                Ok(AttrsRep::KV { name, value }) => (name, value),
+                Err(rc) => {
+                    let AttrsRep::KV { name, value } = rc.as_ref() else {
+                        unreachable!();
+                    };
+                    (name.clone(), value.clone())
+                }
+                _ => unreachable!(),
+            };
+            match attrs.entry(NAME.clone()) {
+                hash_map::Entry::Vacant(e) => {
+                    e.insert(name);
+                }
+                hash_map::Entry::Occupied(_) => { /* name from `m` has precedence */ }
             }
+            match attrs.entry(VALUE.clone()) {
+                hash_map::Entry::Vacant(e) => {
+                    e.insert(value);
+                }
+                hash_map::Entry::Occupied(_) => { /* value from `m` has precedence */ }
+            }
+            return AttrsRep::Map { attrs, pos }.into();
+        }
 
-            // Plain merge of maps, sizing both `attrs` and `pos` to the smaller side.
-            (
-                AttrsRep::Map {
-                    attrs: mut m1,
-                    pos: p1,
-                },
-                AttrsRep::Map {
-                    attrs: mut m2,
+        // Plain merge of maps: only unwrap/clone the larger map and borrow the smaller map when shared.
+        if lhs_bigger {
+            let AttrsRep::Map {
+                attrs: mut m1,
+                pos: p1,
+            } = Rc::unwrap_or_clone(self.0)
+            else {
+                unreachable!();
+            };
+            match Rc::try_unwrap(other.0) {
+                Ok(AttrsRep::Map {
+                    attrs: m2,
                     pos: p2,
-                },
-            ) => {
-                if m1.len() >= m2.len() {
+                }) => {
                     let pos = match (p1, p2) {
                         (None, None) => None,
                         (None, Some(p2)) => Some(p2),
@@ -282,7 +303,46 @@ impl NixAttrs {
                     };
                     m1.extend(m2);
                     AttrsRep::Map { attrs: m1, pos }.into()
-                } else {
+                }
+                Err(rc2) => {
+                    let AttrsRep::Map {
+                        attrs: m2,
+                        pos: p2,
+                    } = rc2.as_ref()
+                    else {
+                        unreachable!();
+                    };
+                    let pos = match (p1, p2) {
+                        (None, None) => None,
+                        (None, Some(p2)) => Some(p2.clone()),
+                        (Some(mut p1), p2_opt) => {
+                            for key in m2.keys() {
+                                p1.remove(key);
+                            }
+                            if let Some(p2) = p2_opt {
+                                p1.extend(p2.iter().map(|(k, &v)| (k.clone(), v)));
+                            }
+                            (!p1.is_empty()).then_some(p1)
+                        }
+                    };
+                    m1.extend(m2.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    AttrsRep::Map { attrs: m1, pos }.into()
+                }
+                _ => unreachable!(),
+            }
+        } else {
+            let AttrsRep::Map {
+                attrs: mut m2,
+                pos: p2,
+            } = Rc::unwrap_or_clone(other.0)
+            else {
+                unreachable!();
+            };
+            match Rc::try_unwrap(self.0) {
+                Ok(AttrsRep::Map {
+                    attrs: m1,
+                    pos: p1,
+                }) => {
                     let pos = match (p1, p2) {
                         (None, p2_opt) => p2_opt,
                         (Some(p1), p2_opt) => {
@@ -295,15 +355,40 @@ impl NixAttrs {
                             (!p2.is_empty()).then_some(p2)
                         }
                     };
-                    for (key, val) in m1.into_iter() {
+                    for (key, val) in m1 {
                         m2.entry(key).or_insert(val);
                     }
                     AttrsRep::Map { attrs: m2, pos }.into()
                 }
+                Err(rc1) => {
+                    let AttrsRep::Map {
+                        attrs: m1,
+                        pos: p1,
+                    } = rc1.as_ref()
+                    else {
+                        unreachable!();
+                    };
+                    let pos = match (p1, p2) {
+                        (None, p2_opt) => p2_opt,
+                        (Some(p1), p2_opt) => {
+                            let mut p2 = p2_opt.unwrap_or_default();
+                            for (key, &span) in p1.iter() {
+                                if !m2.contains_key(key) {
+                                    p2.insert(key.clone(), span);
+                                }
+                            }
+                            (!p2.is_empty()).then_some(p2)
+                        }
+                    };
+                    for (key, val) in m1 {
+                        if !m2.contains_key(key) {
+                            m2.insert(key.clone(), val.clone());
+                        }
+                    }
+                    AttrsRep::Map { attrs: m2, pos }.into()
+                }
+                _ => unreachable!(),
             }
-
-            // Cases handled above by the borrowing match:
-            _ => unreachable!(),
         }
     }
 
