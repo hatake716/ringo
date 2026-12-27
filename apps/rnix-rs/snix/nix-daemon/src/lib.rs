@@ -1,7 +1,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     io::{Error, ErrorKind, Result},
     path::{Path, PathBuf},
     sync::Arc,
@@ -24,6 +24,7 @@ use nix_compat::{
     },
     nixbase32,
     nixhash::{CAHash, CAHashMode, NixHash},
+    realisation::{DrvOutput, Realisation},
     store_path::{
         StorePath, StorePathName, build_ca_path, build_text_path,
         build_text_path_from_content_digest,
@@ -144,6 +145,15 @@ impl SnixDaemon {
     }
 
     fn ok_build_result(status: BuildStatus, start_time: u64, times_built: u32) -> BuildResult {
+        Self::ok_build_result_with_outputs(status, start_time, times_built, BTreeMap::new())
+    }
+
+    fn ok_build_result_with_outputs(
+        status: BuildStatus,
+        start_time: u64,
+        times_built: u32,
+        built_outputs: BTreeMap<DrvOutput, Realisation>,
+    ) -> BuildResult {
         BuildResult {
             status,
             error_msg: Bytes::new(),
@@ -153,8 +163,40 @@ impl SnixDaemon {
             stop_time: Self::now_secs(),
             cpu_user: None,
             cpu_system: None,
-            built_outputs: BTreeMap::new(),
+            built_outputs,
         }
+    }
+
+    /// Build `BuildResult.built_outputs` entries for `drv`'s requested outputs so C++ Nix clients
+    /// (which rely on `KeyedBuildResult.result.built_outputs`) receive realized output store paths.
+    fn built_outputs_for_drv(
+        drv: &UnverifiedDerivation,
+        outputs_spec: Option<&OutputSpec>,
+    ) -> BTreeMap<DrvOutput, Realisation> {
+        let mut built_outputs = BTreeMap::new();
+        for name in drv.outputs().names() {
+            if let Some(OutputSpec::Named(wanted)) = outputs_spec
+                && !wanted.contains(name)
+            {
+                continue;
+            }
+            if let Some(sp) = drv.outputs().get(name) {
+                let id = DrvOutput {
+                    drv_hash: NixHash::Sha256([0u8; 32]),
+                    output_name: name.clone(),
+                };
+                built_outputs.insert(
+                    id.clone(),
+                    Realisation {
+                        id,
+                        out_path: sp.clone(),
+                        signatures: HashSet::new(),
+                        dependent_realisations: BTreeMap::new(),
+                    },
+                );
+            }
+        }
+        built_outputs
     }
 
     fn err_build_result(status: BuildStatus, msg: String, start_time: u64) -> BuildResult {
@@ -977,18 +1019,14 @@ impl NixDaemonIO for SnixDaemon {
                     }
                 }
                 DerivedPath::Built { drv_path, outputs } => {
-                    let target_sps: Option<Vec<StorePath>> =
-                        if let Ok(drv) = self.build_scheduler.load_derivation(drv_path).await {
-                            Some(match outputs {
-                                OutputSpec::All => drv.outputs().store_paths().cloned().collect(),
-                                OutputSpec::Named(names) => names
-                                    .iter()
-                                    .filter_map(|n| drv.outputs().get(n).cloned())
-                                    .collect(),
-                            })
-                        } else {
-                            None
-                        };
+                    let mut loaded_drv = self.build_scheduler.load_derivation(drv_path).await.ok();
+                    let target_sps: Option<Vec<StorePath>> = loaded_drv.as_ref().map(|drv| match outputs {
+                        OutputSpec::All => drv.outputs().store_paths().cloned().collect(),
+                        OutputSpec::Named(names) => names
+                            .iter()
+                            .filter_map(|n| drv.outputs().get(n).cloned())
+                            .collect(),
+                    });
 
                     // Check if all requested outputs are already valid when not in check mode
                     let already_valid = if !check_mode
@@ -1008,7 +1046,16 @@ impl NixDaemonIO for SnixDaemon {
                     };
 
                     if already_valid {
-                        Self::ok_build_result(BuildStatus::AlreadyValid, start, 0)
+                        let built_outputs = loaded_drv
+                            .as_ref()
+                            .map(|drv| Self::built_outputs_for_drv(drv, Some(outputs)))
+                            .unwrap_or_default();
+                        Self::ok_build_result_with_outputs(
+                            BuildStatus::AlreadyValid,
+                            start,
+                            0,
+                            built_outputs,
+                        )
                     } else {
                         let req_outputs: Option<BTreeSet<OutputName>> = match outputs {
                             OutputSpec::All => None,
@@ -1047,7 +1094,19 @@ impl NixDaemonIO for SnixDaemon {
                                         start,
                                     )
                                 } else {
-                                    Self::ok_build_result(BuildStatus::Built, start, 1)
+                                    if loaded_drv.is_none() {
+                                        loaded_drv = self.build_scheduler.load_derivation(drv_path).await.ok();
+                                    }
+                                    let built_outputs = loaded_drv
+                                        .as_ref()
+                                        .map(|drv| Self::built_outputs_for_drv(drv, Some(outputs)))
+                                        .unwrap_or_default();
+                                    Self::ok_build_result_with_outputs(
+                                        BuildStatus::Built,
+                                        start,
+                                        1,
+                                        built_outputs,
+                                    )
                                 }
                             }
                             Err(e) => {
@@ -1082,6 +1141,7 @@ impl NixDaemonIO for SnixDaemon {
     ) -> std::io::Result<BuildResult> {
         let start = Self::now_secs();
         let check_mode = mode == BuildMode::Check;
+        let built_outputs = Self::built_outputs_for_drv(&derivation, None);
 
         if !check_mode {
             let mut all_valid = derivation.outputs().len() > 0;
@@ -1092,7 +1152,12 @@ impl NixDaemonIO for SnixDaemon {
                 }
             }
             if all_valid {
-                return Ok(Self::ok_build_result(BuildStatus::AlreadyValid, start, 0));
+                return Ok(Self::ok_build_result_with_outputs(
+                    BuildStatus::AlreadyValid,
+                    start,
+                    0,
+                    built_outputs,
+                ));
             }
         }
 
@@ -1116,7 +1181,12 @@ impl NixDaemonIO for SnixDaemon {
                         ));
                     }
                 }
-                Ok(Self::ok_build_result(BuildStatus::Built, start, 1))
+                Ok(Self::ok_build_result_with_outputs(
+                    BuildStatus::Built,
+                    start,
+                    1,
+                    built_outputs,
+                ))
             }
             Err(e) => {
                 let msg = e.to_string();

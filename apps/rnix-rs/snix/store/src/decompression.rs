@@ -147,6 +147,20 @@ where
     }
 }
 
+/// Streams `reader` through a zstd encoder directly into `writer` and shuts down the encoder
+/// so the final zstd frame footer is flushed cleanly.
+pub async fn copy_zstd_compressed<R, W>(mut reader: R, writer: W) -> io::Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    let mut encoder = async_compression::tokio::write::ZstdEncoder::new(writer);
+    let n = tokio::io::copy(&mut reader, &mut encoder).await?;
+    encoder.shutdown().await?;
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;

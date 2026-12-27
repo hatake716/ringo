@@ -424,22 +424,45 @@ fn test_e2e_flakes_lock_show_eval_build_and_signed_binary_cache() {
         &[],
     );
 
-    // 7. Generate Ed25519 cache keypair, sign built_out, export closure via `nix copy --to file://...`,
-    //    and substitute into fresh empty store2 with `require-sigs = true`!
+    // 7. Generate Ed25519 cache keypair via `nix key` (as well as `nix-store --generate-binary-cache-key`),
+    //    sign built_out, export closure via `nix copy --to file://...`, and substitute into store2!
     let sec_key = tmp.path().join("cache.sec");
     let pub_key = tmp.path().join("cache.pub");
-    run_cmd(
-        &bin_dir.join("nix-store"),
-        &[
-            "--generate-binary-cache-key",
-            "rnix-cache-1",
-            sec_key.to_str().unwrap(),
-            pub_key.to_str().unwrap(),
-        ],
+    let gen_sk = run_cmd(
+        &bin_dir.join("nix"),
+        &["key", "generate-secret", "--key-name", "rnix-cache-1"],
         tmp.path(),
         &[],
     );
-    let pub_key_str = std::fs::read_to_string(&pub_key).unwrap().trim().to_string();
+    let sk_raw = String::from_utf8(gen_sk.stdout).unwrap();
+    assert!(!sk_raw.ends_with('\n'), "generate-secret must not emit trailing newline: {sk_raw:?}");
+    std::fs::write(&sec_key, &sk_raw).unwrap();
+
+    let mut conv_child = Command::new(bin_dir.join("nix"))
+        .args(["key", "convert-secret-to-public"])
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        conv_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(format!("{sk_raw}\n").as_bytes())
+            .unwrap();
+    }
+    let conv_out = conv_child.wait_with_output().unwrap();
+    assert!(conv_out.status.success(), "stderr: {}", String::from_utf8_lossy(&conv_out.stderr));
+    let pub_key_str = String::from_utf8(conv_out.stdout).unwrap();
+    assert!(
+        !pub_key_str.ends_with('\n') && pub_key_str.starts_with("rnix-cache-1:"),
+        "unexpected convert-secret-to-public stdout: {pub_key_str:?}"
+    );
+    std::fs::write(&pub_key, &pub_key_str).unwrap();
 
     run_cmd(
         &bin_dir.join("nix"),
@@ -497,6 +520,107 @@ fn test_e2e_flakes_lock_show_eval_build_and_signed_binary_cache() {
         String::from_utf8_lossy(&exec_copied.stdout).trim(),
         "Welcome to RNIX-Flakes!"
     );
+
+    // 8. Verify clustered `nix-store -qR`, `nix path-info --json --json-format 2`,
+    //    and `nix copy --to file://...?compression=zstd&parallel-compression=true&priority=50&secret-key=...`
+    let qr_out = run_cmd(
+        &bin_dir.join("nix-store"),
+        &["--store", s1, "-qR", &built_out],
+        &app_dir,
+        &[],
+    );
+    let qr_lines: Vec<&str> = std::str::from_utf8(&qr_out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert!(qr_lines.contains(&built_out.as_str()), "missing built_out in -qR: {qr_lines:?}");
+
+    let pi2_out = run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", s1, "path-info", "--json", "--json-format", "2", &built_out],
+        &app_dir,
+        &[],
+    );
+    let pi2_json: JsonValue = serde_json::from_slice(&pi2_out.stdout).unwrap();
+    assert_eq!(pi2_json["version"], 2);
+    assert_eq!(pi2_json["storeDir"], "/nix/store");
+    let built_base = built_out.trim_start_matches("/nix/store/");
+    assert!(
+        pi2_json["info"][built_base].is_object(),
+        "expected basename key '{built_base}' in v2 info: {pi2_json}"
+    );
+
+    let zstd_cache = tmp.path().join("zstd-cache");
+    let store3 = tmp.path().join("store3");
+    let zstd_query_uri = format!(
+        "file://{}?compression=zstd&parallel-compression=true&priority=50&secret-key={}",
+        zstd_cache.display(),
+        sec_key.display()
+    );
+    run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", s1, "copy", "--to", &zstd_query_uri, &built_out],
+        &app_dir,
+        &[],
+    );
+    let cache_info_txt = std::fs::read_to_string(zstd_cache.join("nix-cache-info")).unwrap();
+    assert!(cache_info_txt.contains("Priority: 50"), "cache-info: {cache_info_txt}");
+    let has_zst = std::fs::read_dir(zstd_cache.join("nar"))
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().ends_with(".nar.zst"));
+    assert!(has_zst, "expected .nar.zst in {}", zstd_cache.join("nar").display());
+
+    let zstd_plain_uri = format!("file://{}", zstd_cache.display());
+    let store_info = run_cmd(
+        &bin_dir.join("nix"),
+        &["store", "info", "--store", &zstd_plain_uri],
+        &app_dir,
+        &[],
+    );
+    assert!(
+        String::from_utf8_lossy(&store_info.stdout).contains("Store URL:"),
+        "store info: {}",
+        String::from_utf8_lossy(&store_info.stdout)
+    );
+    let sigs_out = run_cmd(
+        &bin_dir.join("nix"),
+        &["path-info", "--store", &zstd_plain_uri, "--sigs", &built_out],
+        &app_dir,
+        &[],
+    );
+    assert!(
+        String::from_utf8_lossy(&sigs_out.stdout).contains("rnix-cache-1:"),
+        "sigs out: {}",
+        String::from_utf8_lossy(&sigs_out.stdout)
+    );
+
+    let s3 = store3.to_str().unwrap();
+    run_cmd(
+        &bin_dir.join("nix"),
+        &[
+            "--store",
+            s3,
+            "--option",
+            "substituters",
+            &zstd_plain_uri,
+            "--option",
+            "trusted-public-keys",
+            &pub_key_str,
+            "--option",
+            "require-sigs",
+            "true",
+            "copy",
+            "--from",
+            &zstd_plain_uri,
+            &built_out,
+        ],
+        &app_dir,
+        &[],
+    );
+    assert!(store3.join(built_out.trim_start_matches('/')).join("bin/hello").exists());
 }
 
 #[test]
@@ -1093,6 +1217,24 @@ fn test_e2e_transitive_flake_lock_and_daemon_client_roundtrip() {
         tmp.path(),
         &envs,
     );
+
+    // Verify `nix build --store daemon --no-link --print-out-paths` prints output on fresh build & already-valid repeat
+    let big_pkg_ref = format!("{}#packages.{sys}.big", big_flake.display());
+    let daemon_bld_1 = run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", "daemon", "build", "--no-link", "--print-out-paths", "--no-write-lock-file", &big_pkg_ref],
+        tmp.path(),
+        &envs,
+    );
+    let big_out_1 = String::from_utf8_lossy(&daemon_bld_1.stdout).trim().to_string();
+    assert!(big_out_1.ends_with("-big-drv-pkg"), "stdout: {big_out_1:?}");
+    let daemon_bld_2 = run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", "daemon", "build", "--no-link", "--print-out-paths", "--no-write-lock-file", &big_pkg_ref],
+        tmp.path(),
+        &envs,
+    );
+    assert_eq!(String::from_utf8_lossy(&daemon_bld_2.stdout).trim(), big_out_1);
 
     let _ = daemon_child.kill();
     let _ = daemon_child.wait();

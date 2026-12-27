@@ -353,7 +353,26 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
         if try_parse_common_flag(args, &mut i, &mut opts)? {
             continue;
         }
-        match args[i].as_str() {
+        let cur = args[i].as_str();
+        if cur.starts_with('-')
+            && !cur.starts_with("--")
+            && cur.len() > 2
+            && cur[1..].chars().all(|c| matches!(c, 'r' | 'q' | 'R' | 'd' | 'l'))
+        {
+            for ch in cur[1..].chars() {
+                match ch {
+                    'r' => op = Some("realise".into()),
+                    'q' => op = Some("query".into()),
+                    'R' => query_kind = "requisites".into(),
+                    'd' => query_kind = "deriver".into(),
+                    'l' => op = Some("read-log".into()),
+                    _ => {}
+                }
+            }
+            i += 1;
+            continue;
+        }
+        match cur {
             "-r" | "--realise" => op = Some("realise".into()),
             "-q" | "--query" => op = Some("query".into()),
             "--add" => op = Some("add".into()),
@@ -1659,15 +1678,92 @@ pub fn format_nix_hash(hash: &NixHash, fmt: &str, truncate: bool) -> String {
     }
 }
 
+struct HashingWriter<W> {
+    inner: W,
+    hasher: sha2::Sha256,
+    bytes: u64,
+}
+
+impl<W> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        use sha2::Digest;
+        Self {
+            inner,
+            hasher: sha2::Sha256::new(),
+            bytes: 0,
+        }
+    }
+
+    fn finish(self) -> (W, [u8; 32], u64) {
+        use sha2::Digest;
+        (self.inner, self.hasher.finalize().into(), self.bytes)
+    }
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for HashingWriter<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        use sha2::Digest;
+        let this = &mut *self;
+        match std::pin::Pin::new(&mut this.inner).poll_write(cx, buf) {
+            std::task::Poll::Ready(Ok(n)) => {
+                this.hasher.update(&buf[..n]);
+                this.bytes += n as u64;
+                std::task::Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 pub fn export_closure_to_binary_cache(
     rt: &RnixRuntime,
     dest_dir: &Path,
     path_args: &[String],
 ) -> io::Result<()> {
+    export_closure_to_binary_cache_with_options(rt, dest_dir, path_args, "none", 40, None)
+}
+
+pub fn export_closure_to_binary_cache_with_options(
+    rt: &RnixRuntime,
+    dest_dir: &Path,
+    path_args: &[String],
+    compression: &str,
+    priority: u32,
+    secret_key_path: Option<&Path>,
+) -> io::Result<()> {
+    if compression != "none" && compression != "zstd" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported binary cache compression '{compression}' (expected 'none' or 'zstd')"),
+        ));
+    }
+    let secret_key_text = secret_key_path.map(std::fs::read_to_string).transpose()?;
+
     std::fs::create_dir_all(dest_dir.join("nar"))?;
     let cache_info = dest_dir.join("nix-cache-info");
-    if !cache_info.exists() {
-        std::fs::write(&cache_info, "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n")?;
+    if !cache_info.exists() || priority != 40 {
+        std::fs::write(
+            &cache_info,
+            format!("StoreDir: /nix/store\nWantMassQuery: 1\nPriority: {priority}\n"),
+        )?;
     }
 
     let roots: Vec<StorePath> = path_args
@@ -1682,27 +1778,57 @@ pub fn export_closure_to_binary_cache(
                 continue;
             };
             let nar_b32 = nixbase32::encode(&pi.nar_sha256);
-            let nar_rel = format!("nar/{nar_b32}.nar");
-            let nar_path = dest_dir.join(&nar_rel);
-            if !nar_path.exists() {
-                let mut reader =
-                    snix_store::nar::stream_disk_path_as_nar(rt.local_store.real_path(&sp))?;
-                let mut file = tokio::fs::File::create(&nar_path).await?;
-                tokio::io::copy(&mut reader, &mut file).await?;
-            }
             let hash_part = nixbase32::encode(sp.digest());
+
+            let (nar_rel, file_hash_b32, file_size) = if compression == "zstd" {
+                let reader =
+                    snix_store::nar::stream_disk_path_as_nar(rt.local_store.real_path(&sp))?;
+                let tmp_nar_path = dest_dir.join(format!("nar/.tmp-{hash_part}-{}.nar.zst", std::process::id()));
+                let tmp_file = tokio::fs::File::create(&tmp_nar_path).await?;
+                let mut hw = HashingWriter::new(tmp_file);
+                if let Err(e) = snix_store::decompression::copy_zstd_compressed(reader, &mut hw).await {
+                    let _ = tokio::fs::remove_file(&tmp_nar_path).await;
+                    return Err(e);
+                }
+                let (mut file, file_sha, fsize) = hw.finish();
+                tokio::io::AsyncWriteExt::flush(&mut file).await?;
+                drop(file);
+                let fb32 = nixbase32::encode(&file_sha);
+                let rel = format!("nar/{fb32}.nar.zst");
+                let final_path = dest_dir.join(&rel);
+                if final_path.exists() {
+                    let _ = tokio::fs::remove_file(&tmp_nar_path).await;
+                } else {
+                    tokio::fs::rename(&tmp_nar_path, &final_path).await?;
+                }
+                (rel, fb32, fsize)
+            } else {
+                let rel = format!("nar/{nar_b32}.nar");
+                let nar_path = dest_dir.join(&rel);
+                if !nar_path.exists() {
+                    let mut reader =
+                        snix_store::nar::stream_disk_path_as_nar(rt.local_store.real_path(&sp))?;
+                    let mut file = tokio::fs::File::create(&nar_path).await?;
+                    tokio::io::copy(&mut reader, &mut file).await?;
+                }
+                (rel, nar_b32.clone(), pi.nar_size)
+            };
+
+            let mut sorted_refs: Vec<StorePath> = pi.references.iter().cloned().collect();
+            sorted_refs.sort_by_key(|a| a.to_string());
+
             let mut narinfo = format!(
-                "StorePath: {}\nURL: {}\nCompression: none\nFileHash: sha256:{}\nFileSize: {}\nNarHash: sha256:{}\nNarSize: {}\n",
+                "StorePath: {}\nURL: {}\nCompression: {}\nFileHash: sha256:{}\nFileSize: {}\nNarHash: sha256:{}\nNarSize: {}\n",
                 sp.to_absolute_path(),
                 nar_rel,
-                nar_b32,
-                pi.nar_size,
+                compression,
+                file_hash_b32,
+                file_size,
                 nar_b32,
                 pi.nar_size,
             );
-            if !pi.references.is_empty() {
-                let refs = pi
-                    .references
+            if !sorted_refs.is_empty() {
+                let refs = sorted_refs
                     .iter()
                     .map(|r| r.to_string())
                     .collect::<Vec<_>>()
@@ -1716,7 +1842,24 @@ pub fn export_closure_to_binary_cache(
                     narinfo.push_str(&format!("Deriver: {}.drv\n", drv));
                 }
             }
-            for sig in &pi.signatures {
+            let mut sigs: Vec<String> = pi.signatures.iter().map(|s| s.to_string()).collect();
+            if let Some(ref sk_text) = secret_key_text {
+                let abs_refs = sorted_refs
+                    .iter()
+                    .map(|r| r.to_absolute_path())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let fp = format!(
+                    "1;{};sha256:{nar_b32};{};{abs_refs}",
+                    sp.to_absolute_path(),
+                    pi.nar_size,
+                );
+                let new_sig = sign_nix_fingerprint(sk_text, fp.as_bytes())?.to_string();
+                if !sigs.iter().any(|s| s == &new_sig) {
+                    sigs.push(new_sig);
+                }
+            }
+            for sig in &sigs {
                 narinfo.push_str(&format!("Sig: {sig}\n"));
             }
             if let Some(ref ca) = pi.ca {

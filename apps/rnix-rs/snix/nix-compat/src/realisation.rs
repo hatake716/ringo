@@ -77,9 +77,11 @@ pub struct Realisation {
     pub id: DrvOutput,
     #[cfg_attr(feature = "serde", serde_as(as = "serde_with::DisplayFromStr"))]
     pub out_path: StorePath,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub signatures: HashSet<Signature<String>>,
     #[cfg_attr(
         feature = "serde",
+        serde(default),
         serde_as(as = "BTreeMap<_, serde_with::DisplayFromStr>")
     )]
     pub dependent_realisations: BTreeMap<DrvOutput, StorePath>,
@@ -154,6 +156,15 @@ mod unittests {
                 "sha256:ba7816bf8f01cfea414140de5dae2223b00361a696177a9cf410ff61f20015ad!bin" => "7h7qgvs4kgzsn8a6rb273saxyqh4jxlz-konsole-18.12.3-bin",
 
             ],
+        }
+    )]
+    #[case(
+        "{\"id\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000!out\",\"outPath\":\"7h7qgvs4kgzsn8a6rb273saxyqh4jxlz-konsole-18.12.3\"}",
+        Realisation {
+            id: "sha256:0000000000000000000000000000000000000000000000000000000000000000!out".parse().unwrap(),
+            out_path: "7h7qgvs4kgzsn8a6rb273saxyqh4jxlz-konsole-18.12.3".parse().unwrap(),
+            signatures: hash_set![],
+            dependent_realisations: btree_map![],
         }
     )]
     fn parse_realisation(#[case] value: &str, #[case] expected: Realisation) {

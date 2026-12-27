@@ -1,11 +1,11 @@
 //! Modern Nix 2.x CLI (`nix <subcommand> ...`) drop-in implementation.
 //!
-//! Supports `eval`, `build`, `derivation`, `path-info`, `hash`, `store`, `flake`,
+//! Supports `eval`, `build`, `derivation`, `path-info`, `hash`, `key`, `store`, `flake`,
 //! `copy`, `develop`, `shell`, `run`, `profile`, `repl`, `daemon`, and `config show` / `show-config`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -30,8 +30,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use url::Url;
 
 use crate::classic::{
-    add_path_to_local_store, compute_path_hash, export_closure_to_binary_cache, format_nix_hash,
-    numbered_link,
+    add_path_to_local_store, compute_path_hash, export_closure_to_binary_cache_with_options,
+    format_nix_hash, numbered_link,
 };
 use crate::runtime::{
     CommonOpts, EvalOutputMode, RnixRuntime, format_attr_selector, format_eval_errors,
@@ -79,6 +79,7 @@ pub fn run_nix2(args: &[String]) -> io::Result<()> {
         "derivation" => cmd_derivation(pre_opts, rest),
         "path-info" => cmd_path_info(pre_opts, rest),
         "hash" => cmd_hash(pre_opts, rest),
+        "key" => cmd_key(pre_opts, rest),
         "store" => cmd_store(pre_opts, rest),
         "flake" => cmd_flake(pre_opts, rest),
         "copy" => cmd_copy(pre_opts, rest),
@@ -119,6 +120,7 @@ Commands:
   derivation   Inspect or add derivations (show, add)
   path-info    Query information about store paths
   hash         Compute and convert cryptographic hashes
+  key          Generate and convert Nix signing keys
   store        Manipulate a Nix store (add-file, add-path, gc, optimise, verify, sign, ping, ...)
   flake        Manage Nix flakes (metadata, show, lock, update, check, init, new)
   copy         Copy paths between Nix stores / binary caches
@@ -964,8 +966,65 @@ fn cmd_derivation(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
 
 // === `nix path-info` ===
 
+struct PathInfoView {
+    store_path: StorePath,
+    nar_hash_sri: String,
+    nar_size: u64,
+    registration_time: u64,
+    ultimate: bool,
+    deriver: Option<String>,
+    references: Vec<StorePath>,
+    signatures: Vec<String>,
+    ca: Option<String>,
+}
+
+fn parse_file_cache_dir(store_uri: Option<&str>) -> Option<PathBuf> {
+    let raw = store_uri?;
+    let path_part = raw.strip_prefix("file://")?;
+    let (dir_part, _) = path_part.split_once('?').unwrap_or((path_part, ""));
+    Some(PathBuf::from(dir_part))
+}
+
+fn read_narinfo_view(cache_dir: &Path, sp: &StorePath) -> io::Result<Option<PathInfoView>> {
+    let hash_part = nixbase32::encode(sp.digest());
+    let narinfo_path = cache_dir.join(format!("{hash_part}.narinfo"));
+    if !narinfo_path.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&narinfo_path)?;
+    let ni = nix_compat::narinfo::NarInfo::parse(&text).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid narinfo '{}': {e}", narinfo_path.display()),
+        )
+    })?;
+    let store_path = StorePath::from_bytes(ni.store_path.to_string().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let references = ni
+        .references
+        .iter()
+        .map(|r| {
+            StorePath::from_bytes(r.to_string().as_bytes())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let deriver = ni.deriver.map(|d| format!("{d}.drv"));
+    Ok(Some(PathInfoView {
+        store_path,
+        nar_hash_sri: NixHash::Sha256(ni.nar_hash).to_sri_string(),
+        nar_size: ni.nar_size,
+        registration_time: 0,
+        ultimate: false,
+        deriver,
+        references,
+        signatures: ni.signatures.iter().map(|s| s.to_string()).collect(),
+        ca: ni.ca.as_ref().map(|c| c.to_string()),
+    }))
+}
+
 fn cmd_path_info(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
     let mut json_out = false;
+    let mut json_format: u32 = 1;
     let mut show_size = false;
     let mut show_closure_size = false;
     let mut show_sigs = false;
@@ -978,8 +1037,24 @@ fn cmd_path_info(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
         if try_parse_common_flag(args, &mut i, &mut opts)? {
             continue;
         }
+        if let Some(val) = args[i].strip_prefix("--json-format=") {
+            json_format = val.parse().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("invalid --json-format '{val}'"))
+            })?;
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
             "--json" => json_out = true,
+            "--json-format" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "--json-format requires an argument")
+                })?;
+                json_format = val.parse().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, format!("invalid --json-format '{val}'"))
+                })?;
+            }
             "-s" | "--size" => show_size = true,
             "-S" | "--closure-size" => show_closure_size = true,
             "--sigs" => show_sigs = true,
@@ -987,7 +1062,7 @@ fn cmd_path_info(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
             "--all" => all = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: nix path-info [--json] [-s|--size] [-S|--closure-size] [--sigs] [-r|--recursive] [--all] [PATHS...]"
+                    "Usage: nix path-info [--json] [--json-format 1|2] [-s|--size] [-S|--closure-size] [--sigs] [-r|--recursive] [--all] [PATHS...]"
                 );
                 return Ok(());
             }
@@ -996,109 +1071,195 @@ fn cmd_path_info(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
         i += 1;
     }
 
-    let rt = RnixRuntime::new(&opts)?;
-    let initial: Vec<StorePath> = if all {
-        rt.local_store.db.query_all_valid_paths()?
-    } else {
-        positionals
-            .iter()
-            .map(|p| rt.parse_store_path_arg(p))
-            .collect::<io::Result<_>>()?
-    };
+    if json_format != 1 && json_format != 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported --json-format {json_format} (expected 1 or 2)"),
+        ));
+    }
 
-    let paths: Vec<StorePath> = if recursive {
-        rt.local_store
-            .db
-            .query_requisites(&initial)?
-            .into_iter()
-            .collect()
+    let file_cache_dir = parse_file_cache_dir(opts.store_override.as_deref());
+    let (paths, views, closure_sizes): (
+        Vec<StorePath>,
+        BTreeMap<StorePath, PathInfoView>,
+        BTreeMap<StorePath, u64>,
+    ) = if let Some(ref cache_dir) = file_cache_dir {
+        if all {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "nix path-info --all is not supported for file:// binary caches",
+            ));
+        }
+        let mut initial = Vec::with_capacity(positionals.len());
+        for p in &positionals {
+            let trimmed = p.trim();
+            let sp = if trimmed.starts_with('/') {
+                StorePath::from_absolute_path(trimmed.as_bytes())
+            } else {
+                StorePath::from_bytes(trimmed.as_bytes())
+            }
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid store path '{trimmed}': {e}")))?;
+            initial.push(sp);
+        }
+        let mut views = BTreeMap::new();
+        for sp in &initial {
+            if let Some(v) = read_narinfo_view(cache_dir, sp)? {
+                views.insert(sp.clone(), v);
+            }
+        }
+        (initial, views, BTreeMap::new())
     } else {
-        initial
+        let rt = RnixRuntime::new(&opts)?;
+        let initial: Vec<StorePath> = if all {
+            rt.local_store.db.query_all_valid_paths()?
+        } else {
+            positionals
+                .iter()
+                .map(|p| rt.parse_store_path_arg(p))
+                .collect::<io::Result<_>>()?
+        };
+
+        let paths: Vec<StorePath> = if recursive {
+            rt.local_store
+                .db
+                .query_requisites(&initial)?
+                .into_iter()
+                .collect()
+        } else {
+            initial
+        };
+
+        let mut views = BTreeMap::new();
+        let mut c_sizes = BTreeMap::new();
+        for sp in &paths {
+            let Some(rec) = rt.local_store.db.query_path_info(sp)? else {
+                continue;
+            };
+            if show_closure_size {
+                let reqs = rt.local_store.db.query_requisites(std::slice::from_ref(sp))?;
+                let mut csize = 0u64;
+                for r in reqs {
+                    if let Some(ri) = rt.local_store.db.query_path_info(&r)? {
+                        csize += ri.nar_size;
+                    }
+                }
+                c_sizes.insert(sp.clone(), csize);
+            }
+            views.insert(
+                sp.clone(),
+                PathInfoView {
+                    store_path: rec.store_path.clone(),
+                    nar_hash_sri: NixHash::Sha256(rec.nar_sha256).to_sri_string(),
+                    nar_size: rec.nar_size,
+                    registration_time: rec.registration_time,
+                    ultimate: rec.ultimate,
+                    deriver: rec.deriver.as_ref().map(|d| d.to_string()),
+                    references: rec.references.into_iter().collect(),
+                    signatures: rec.signatures.into_iter().map(|s| s.to_string()).collect(),
+                    ca: rec.ca.as_ref().map(|c| c.to_string()),
+                },
+            );
+        }
+        (paths, views, c_sizes)
     };
 
     if json_out {
         let mut map = serde_json::Map::new();
         for sp in &paths {
-            let Some(rec) = rt.local_store.db.query_path_info(sp)? else {
-                map.insert(sp.to_absolute_path(), JsonValue::Null);
+            let key = if json_format == 2 {
+                sp.to_string()
+            } else {
+                sp.to_absolute_path()
+            };
+            let Some(v) = views.get(sp) else {
+                map.insert(key, JsonValue::Null);
                 continue;
             };
             let mut obj = serde_json::Map::new();
-            obj.insert(
-                "narHash".into(),
-                JsonValue::String(NixHash::Sha256(rec.nar_sha256).to_sri_string()),
-            );
-            obj.insert("narSize".into(), json!(rec.nar_size));
-            obj.insert("registrationTime".into(), json!(rec.registration_time));
-            obj.insert("ultimate".into(), json!(rec.ultimate));
+            obj.insert("narHash".into(), JsonValue::String(v.nar_hash_sri.clone()));
+            obj.insert("narSize".into(), json!(v.nar_size));
+            obj.insert("registrationTime".into(), json!(v.registration_time));
+            obj.insert("ultimate".into(), json!(v.ultimate));
             obj.insert(
                 "deriver".into(),
-                rec.deriver
+                v.deriver
                     .as_ref()
-                    .map(|d| JsonValue::String(d.to_absolute_path()))
+                    .map(|d| {
+                        let s = if json_format == 2 {
+                            d.clone()
+                        } else {
+                            format!("/nix/store/{d}")
+                        };
+                        JsonValue::String(s)
+                    })
                     .unwrap_or(JsonValue::Null),
             );
             obj.insert(
                 "references".into(),
                 JsonValue::Array(
-                    rec.references
+                    v.references
                         .iter()
-                        .map(|r| JsonValue::String(r.to_absolute_path()))
+                        .map(|r| {
+                            let s = if json_format == 2 {
+                                r.to_string()
+                            } else {
+                                r.to_absolute_path()
+                            };
+                            JsonValue::String(s)
+                        })
                         .collect(),
                 ),
             );
             obj.insert(
                 "signatures".into(),
                 JsonValue::Array(
-                    rec.signatures
+                    v.signatures
                         .iter()
-                        .map(|s| JsonValue::String(s.to_string()))
+                        .map(|s| JsonValue::String(s.clone()))
                         .collect(),
                 ),
             );
             obj.insert(
                 "ca".into(),
-                rec.ca
+                v.ca
                     .as_ref()
-                    .map(|c| JsonValue::String(c.to_string()))
+                    .map(|c| JsonValue::String(c.clone()))
                     .unwrap_or(JsonValue::Null),
             );
-            if show_closure_size {
-                let reqs = rt.local_store.db.query_requisites(std::slice::from_ref(sp))?;
-                let mut csize = 0u64;
-                for r in reqs {
-                    if let Some(ri) = rt.local_store.db.query_path_info(&r)? {
-                        csize += ri.nar_size;
-                    }
-                }
+            if json_format == 2 {
+                obj.insert("storeDir".into(), json!("/nix/store"));
+                obj.insert("version".into(), json!(2));
+            }
+            if let Some(csize) = closure_sizes.get(sp) {
                 obj.insert("closureSize".into(), json!(csize));
             }
-            map.insert(sp.to_absolute_path(), JsonValue::Object(obj));
+            map.insert(key, JsonValue::Object(obj));
         }
-        println!("{}", serde_json::to_string_pretty(&map).unwrap());
+        if json_format == 2 {
+            let root = json!({
+                "info": map,
+                "storeDir": "/nix/store",
+                "version": 2,
+            });
+            println!("{}", serde_json::to_string_pretty(&root).unwrap());
+        } else {
+            println!("{}", serde_json::to_string_pretty(&map).unwrap());
+        }
     } else {
         for sp in &paths {
-            let Some(rec) = rt.local_store.db.query_path_info(sp)? else {
+            let Some(v) = views.get(sp) else {
                 eprintln!("warning: path '{}' is not valid", sp.to_absolute_path());
                 continue;
             };
-            let mut cols = vec![sp.to_absolute_path()];
+            let mut cols = vec![v.store_path.to_absolute_path()];
             if show_size {
-                cols.push(format!("{:>10}", rec.nar_size));
+                cols.push(format!("{:>10}", v.nar_size));
             }
-            if show_closure_size {
-                let reqs = rt.local_store.db.query_requisites(std::slice::from_ref(sp))?;
-                let mut csize = 0u64;
-                for r in reqs {
-                    if let Some(ri) = rt.local_store.db.query_path_info(&r)? {
-                        csize += ri.nar_size;
-                    }
-                }
+            if let Some(csize) = closure_sizes.get(sp) {
                 cols.push(format!("{:>10}", csize));
             }
             if show_sigs {
-                let sigs: Vec<String> = rec.signatures.iter().map(|s| s.to_string()).collect();
-                cols.push(sigs.join(" "));
+                cols.push(v.signatures.join(" "));
             }
             println!("{}", cols.join("\t"));
         }
@@ -1187,6 +1348,152 @@ fn cmd_hash(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
     }
 }
 
+// === `nix key` ===
+
+fn convert_nix_secret_to_public(secret_text: &str) -> io::Result<String> {
+    let trimmed = secret_text.trim();
+    let (key_name, b64) = trimmed.split_once(':').ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Nix secret key format (expected '<name>:<base64>')",
+        )
+    })?;
+    if key_name.is_empty() || key_name.chars().any(char::is_whitespace) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Nix signing key name",
+        ));
+    }
+    let raw = data_encoding::BASE64.decode(b64.trim().as_bytes()).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid base64 secret key: {e}"),
+        )
+    })?;
+    if raw.len() != 64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected 64-byte ed25519 keypair, got {} bytes", raw.len()),
+        ));
+    }
+    let seed: [u8; 32] = raw[..32].try_into().unwrap();
+    let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let pk = signing.verifying_key().to_bytes();
+    if pk != raw[32..64] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "corrupted Nix secret key: public key suffix does not match private seed",
+        ));
+    }
+    Ok(format!("{key_name}:{}", data_encoding::BASE64.encode(&pk)))
+}
+
+fn generate_nix_secret_key(key_name: &str) -> io::Result<String> {
+    if key_name.is_empty()
+        || key_name.contains(':')
+        || key_name.chars().any(char::is_whitespace)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid Nix signing key name '{key_name}'"),
+        ));
+    }
+    let mut seed = [0u8; 32];
+    let mut urandom = std::fs::File::open("/dev/urandom")?;
+    urandom.read_exact(&mut seed)?;
+    let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let mut keypair = [0u8; 64];
+    keypair[..32].copy_from_slice(&seed);
+    keypair[32..].copy_from_slice(signing.verifying_key().as_bytes());
+    Ok(format!(
+        "{key_name}:{}",
+        data_encoding::BASE64.encode(&keypair)
+    ))
+}
+
+fn cmd_key(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
+    let sub = match args.first().map(|s| s.as_str()) {
+        Some("-h" | "--help") => {
+            println!("Usage: nix key <convert-secret-to-public|generate-secret> [OPTIONS...]");
+            return Ok(());
+        }
+        Some(s) => s,
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "nix key requires a subcommand ('convert-secret-to-public' or 'generate-secret')",
+            ));
+        }
+    };
+    let rest = &args[1..];
+
+    let mut key_name: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        if try_parse_common_flag(rest, &mut i, &mut opts)? {
+            continue;
+        }
+        if rest[i] == "-h" || rest[i] == "--help" {
+            match sub {
+                "convert-secret-to-public" => {
+                    println!("Usage: nix key convert-secret-to-public");
+                }
+                "generate-secret" => {
+                    println!("Usage: nix key generate-secret --key-name <NAME>");
+                }
+                _ => {
+                    println!("Usage: nix key <convert-secret-to-public|generate-secret> [OPTIONS...]");
+                }
+            }
+            return Ok(());
+        }
+        if let Some(val) = rest[i].strip_prefix("--key-name=") {
+            key_name = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if rest[i] == "--key-name" {
+            let val = rest.get(i + 1).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "--key-name requires an argument")
+            })?;
+            key_name = Some(val.clone());
+            i += 2;
+            continue;
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unrecognized flag '{}' in 'nix key {sub}'", rest[i]),
+        ));
+    }
+
+    match sub {
+        "convert-secret-to-public" => {
+            let mut secret_text = String::new();
+            io::stdin().read_to_string(&mut secret_text)?;
+            let pub_key = convert_nix_secret_to_public(&secret_text)?;
+            print!("{pub_key}");
+            io::stdout().flush()?;
+            Ok(())
+        }
+        "generate-secret" => {
+            let name = key_name.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "nix key generate-secret requires --key-name <NAME>",
+                )
+            })?;
+            let secret_key = generate_nix_secret_key(&name)?;
+            print!("{secret_key}");
+            io::stdout().flush()?;
+            Ok(())
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unknown nix key subcommand '{other}'"),
+        )),
+    }
+}
+
 // === `nix store` ===
 
 fn cmd_store(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
@@ -1246,6 +1553,35 @@ fn cmd_store(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
             other => positionals.push(other.to_string()),
         }
         i += 1;
+    }
+
+    if (sub == "ping" || sub == "info")
+        && let Some(cache_dir) = parse_file_cache_dir(opts.store_override.as_deref())
+    {
+        let cache_info = cache_dir.join("nix-cache-info");
+        if !cache_info.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("binary cache at '{}' lacks nix-cache-info", cache_dir.display()),
+            ));
+        }
+        let store_url = format!("file://{}", cache_dir.display());
+        if json_out {
+            println!(
+                "{}",
+                json!({
+                    "url": store_url,
+                    "storeDir": "/nix/store",
+                    "version": "2.28.0-rnix",
+                    "trusted": 1,
+                })
+            );
+        } else {
+            println!("Store URL: {store_url}");
+            println!("Version: 2.28.0-rnix");
+            println!("Trusted: 1");
+        }
+        return Ok(());
     }
 
     let rt = RnixRuntime::new(&opts)?;
@@ -3255,8 +3591,35 @@ fn cmd_copy(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
     })?;
 
     let rt = RnixRuntime::new(&opts)?;
-    if let Some(dir) = to.strip_prefix("file://") {
-        export_closure_to_binary_cache(&rt, Path::new(dir), &positionals)?;
+    if let Some(path_part) = to.strip_prefix("file://") {
+        let (dir_part, query_part) = path_part.split_once('?').unwrap_or((path_part, ""));
+        let mut compression = "none".to_string();
+        let mut priority: u32 = 40;
+        let mut secret_key: Option<PathBuf> = None;
+        for (k, v) in url::form_urlencoded::parse(query_part.as_bytes()) {
+            match k.as_ref() {
+                "compression" => compression = v.into_owned(),
+                "priority" => {
+                    priority = v.parse().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("invalid cache priority '{v}'"),
+                        )
+                    })?;
+                }
+                "secret-key" => secret_key = Some(PathBuf::from(v.as_ref())),
+                "parallel-compression" => {}
+                _ => {}
+            }
+        }
+        export_closure_to_binary_cache_with_options(
+            &rt,
+            Path::new(dir_part),
+            &positionals,
+            &compression,
+            priority,
+            secret_key.as_deref(),
+        )?;
         Ok(())
     } else if to.starts_with("local?") || to.starts_with('/') {
         let mut dest_cfg = rt.config.clone();
@@ -4392,5 +4755,42 @@ mod tests {
         assert_ne!(paths_v2, paths1);
         let cache_entries_2: Vec<_> = std::fs::read_dir(&cache_dir).unwrap().flatten().collect();
         assert_eq!(cache_entries_2.len(), 2);
+    }
+
+    #[test]
+    fn nix_key_convert_generate_and_sign_roundtrip() {
+        // Exact official vector from `nix key convert-secret-to-public --help`
+        let sample_secret = "cache.example.org-0:E7lAO+MsPwTFfPXsdPtW8GKui/5ho4KQHVcAGnX+Tti1V4dUxoVoqLyWJ4YESuZJwQ67GVIksDt47og+tPVUZw==\n";
+        let expected_pub = "cache.example.org-0:tVeHVMaFaKi8lieGBErmScEOuxlSJLA7eO6IPrT1VGc=";
+        assert_eq!(convert_nix_secret_to_public(sample_secret).unwrap(), expected_pub);
+
+        let sk = generate_nix_secret_key("ringo-test-1").unwrap();
+        let pk = convert_nix_secret_to_public(&format!("{sk}\n")).unwrap();
+        assert!(pk.starts_with("ringo-test-1:"));
+
+        let sig = sign_nix_fingerprint(&sk, b"test-fingerprint").unwrap();
+        let vk = nix_compat::narinfo::VerifyingKey::parse(&pk).unwrap();
+        assert!(vk.verify("test-fingerprint", &sig.as_ref()));
+        assert!(!vk.verify("wrong-fingerprint", &sig.as_ref()));
+    }
+
+    #[test]
+    fn nix_key_rejects_malformed_inputs() {
+        assert!(generate_nix_secret_key("").is_err());
+        assert!(generate_nix_secret_key("bad:name").is_err());
+        assert!(generate_nix_secret_key("bad name").is_err());
+
+        assert!(convert_nix_secret_to_public("no-colon").is_err());
+        assert!(convert_nix_secret_to_public(":AAAA").is_err());
+        assert!(convert_nix_secret_to_public("k:not!valid!base64").is_err());
+        assert!(convert_nix_secret_to_public("k:AAAA").is_err());
+
+        // Corrupt 1 bit in public half of otherwise valid keypair
+        let sk = generate_nix_secret_key("corrupt-1").unwrap();
+        let (name, b64) = sk.split_once(':').unwrap();
+        let mut raw = data_encoding::BASE64.decode(b64.as_bytes()).unwrap();
+        raw[63] ^= 0xff;
+        let bad = format!("{name}:{}", data_encoding::BASE64.encode(&raw));
+        assert!(convert_nix_secret_to_public(&bad).is_err());
     }
 }

@@ -207,9 +207,44 @@ async fn test_nix_daemon_protocol_1_37_full_roundtrip() {
     let keyed: Vec<KeyedBuildResult> = reader.read_value().await.unwrap();
     assert_eq!(keyed.len(), 1);
     assert_eq!(keyed[0].result.status, BuildStatus::Built);
+    let expected_drv_out = nix_compat::realisation::DrvOutput {
+        drv_hash: nix_compat::nixhash::NixHash::Sha256([0u8; 32]),
+        output_name: OutputName::out(),
+    };
+    assert_eq!(
+        keyed[0]
+            .result
+            .built_outputs
+            .get(&expected_drv_out)
+            .expect("BuildPathsWithResults Built must populate built_outputs")
+            .out_path,
+        expected_out
+    );
     assert_eq!(
         std::fs::read_to_string(local_store.real_path(&expected_out)).unwrap(),
         "hello via nix-daemon! + built!\n"
+    );
+
+    // Repeat BuildPathsWithResults when output is AlreadyValid; built_outputs must still be populated!
+    writer
+        .write_value(&Operation::BuildPathsWithResults)
+        .await
+        .unwrap();
+    writer.write_value(&vec![dp.clone()]).await.unwrap();
+    writer.write_value(&BuildMode::Normal).await.unwrap();
+    writer.flush().await.unwrap();
+    assert_eq!(reader.read_number().await.unwrap(), STDERR_LAST);
+    let keyed_valid: Vec<KeyedBuildResult> = reader.read_value().await.unwrap();
+    assert_eq!(keyed_valid.len(), 1);
+    assert_eq!(keyed_valid[0].result.status, BuildStatus::AlreadyValid);
+    assert_eq!(
+        keyed_valid[0]
+            .result
+            .built_outputs
+            .get(&expected_drv_out)
+            .expect("BuildPathsWithResults AlreadyValid must populate built_outputs")
+            .out_path,
+        expected_out
     );
 
     // BuildDerivation directly (should now return AlreadyValid!)
@@ -232,6 +267,13 @@ async fn test_nix_daemon_protocol_1_37_full_roundtrip() {
     assert_eq!(reader.read_number().await.unwrap(), STDERR_LAST);
     let bres: BuildResult = reader.read_value().await.unwrap();
     assert_eq!(bres.status, BuildStatus::AlreadyValid);
+    assert_eq!(
+        bres.built_outputs
+            .get(&expected_drv_out)
+            .expect("BuildDerivation AlreadyValid must populate built_outputs")
+            .out_path,
+        expected_out
+    );
 
     // AddPermRoot + FindRoots + VerifyStore + OptimiseStore + CollectGarbage
     let out_link = tmp.path().join("my-result");
