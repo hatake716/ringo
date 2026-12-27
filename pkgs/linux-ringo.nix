@@ -1,4 +1,4 @@
-# Ringo 専用 Linux 7.4 カーネル (`linux-ringo`, `7.4.0-ringo`)
+# Ringo 専用 Linux 7.4 カーネル v2 (`linux-ringo`, `7.4.0-ringo2`)
 #
 # - ベース: Linux 7.4 (公式 mainline tarball)
 # - 特化目的: ゲームプレイ・デスクトップアプリケーションの低レイテンシ応答性
@@ -7,6 +7,13 @@
 # - スケジューラ: BORE 7.1.0 を純 Rust で書き直したインカーネル実装
 #   (`kernel/sched/bore_core.rs` + `kernel/sched/bore_rs.rs`) を `CONFIG_RUST=y`
 #   で vmlinux へ直接組み込み (`kernel/sched/bore.c` は存在しない)
+# - GPU サブシステム (Ringo GPU-RS v2):
+#   - インカーネル純 Rust 実装 (`drivers/gpu/ringo_gpu_core.rs` + `drivers/gpu/ringo_gpu_rs.rs`)
+#     による 3 社世代アービタ・バックエンド調停・BORE-GPU Fair スケジューラ
+#   - AMD Radeon RX 7000 番台以降 (RDNA3 / GFX11・RDNA4 / GFX12+、レガシー DCE/GCN/Radeon 排除)
+#   - NVIDIA GeForce RTX 3000 番台以降 (Ampere / Ada / Blackwell、Linux 7.4 公式 Rust
+#     `nova-core`/`nova-drm` 有効化 + KMS 安全バックエンド調停)
+#   - Intel Arc 全機種 (Alchemist / Battlemage / Celestial / 統合 Arc をモダン `xe` へ統一)
 {
   lib,
   fetchurl,
@@ -19,7 +26,7 @@
 let
   version = "7.4.0";
   srcVersion = "7.4";
-  localVersion = "-ringo";
+  localVersion = "-ringo2";
   modDirVersion = "${version}${localVersion}";
 
   src = fetchurl {
@@ -27,9 +34,9 @@ let
     hash = "sha256-WeSkSScQEgwru7QwiiMBN9QOXDrd/aZW70QxU/AsXbY=";
   };
 
-  # BORE-RS のソース 4 ファイルを、configfile / kernel の双方へ同一内容で注入する
-  # 決定的 unified diff パッチとして生成する。
-  boreRsFilesPatch = runCommand "ringo-bore-rs-files.patch" {
+  # BORE-RS (4 ファイル) と Ringo GPU-RS (4 ファイル) のソース計 8 ファイルを、
+  # configfile / kernel の双方へ同一内容で注入する決定的 unified diff パッチとして生成する。
+  ringoRsFilesPatch = runCommand "ringo-rs-files.patch" {
     nativeBuildInputs = [ python3 ];
   } ''
     python3 - <<'PY' > "$out"
@@ -40,6 +47,10 @@ let
         ("kernel/sched/bore_ffi.c", "${./linux-ringo/c/bore_ffi.c}"),
         ("kernel/sched/bore_core.rs", "${./linux-ringo/src/core.rs}"),
         ("kernel/sched/bore_rs.rs", "${./linux-ringo/src/bore_rs.rs}"),
+        ("include/linux/ringo_gpu.h", "${./linux-ringo/c/ringo_gpu.h}"),
+        ("drivers/gpu/ringo_gpu_ffi.c", "${./linux-ringo/c/ringo_gpu_ffi.c}"),
+        ("drivers/gpu/ringo_gpu_core.rs", "${./linux-ringo/src/gpu_core.rs}"),
+        ("drivers/gpu/ringo_gpu_rs.rs", "${./linux-ringo/src/gpu_rs.rs}"),
     ]
 
     for dst_rel, src_path in files:
@@ -72,8 +83,8 @@ buildLinux (
 
     kernelPatches = [
       {
-        name = "ringo-bore-rs-files";
-        patch = boreRsFilesPatch;
+        name = "ringo-rs-files";
+        patch = ringoRsFilesPatch;
       }
       {
         name = "ringo-win11-x86-64-v3-cpu";
@@ -83,6 +94,10 @@ buildLinux (
         name = "ringo-bore-rs-hooks";
         patch = ./linux-ringo/patches/0002-ringo-bore-rs-hooks.patch;
       }
+      {
+        name = "ringo-gpu-rs-drivers";
+        patch = ./linux-ringo/patches/0003-ringo-gpu-rs-drivers.patch;
+      }
     ];
 
     structuredExtraConfig = with lib.kernel; {
@@ -90,10 +105,12 @@ buildLinux (
       LOCALVERSION = lib.mkForce (freeform localVersion);
       LOCALVERSION_AUTO = lib.mkForce no;
 
-      ## ---- Rust サポート & BORE-RS スケジューラ ----------------------------
+      ## ---- Rust サポート・BORE-RS スケジューラ & Ringo GPU-RS (v2) ----------
       RUST = lib.mkForce yes;
       SCHED_BORE = lib.mkForce yes;
       MIN_BASE_SLICE_NS = lib.mkForce (freeform "2000000");
+      DRM = lib.mkForce yes;
+      RINGO_GPU_RS = lib.mkForce yes;
 
       ## ---- ゲームプレイ・低レイテンシ応答性 --------------------------------
       PREEMPT = lib.mkForce yes;
@@ -169,13 +186,35 @@ buildLinux (
       ATA_SFF = lib.mkForce no;
       ATA_BMDMA = lib.mkForce (option no);
 
-      # 古い GPU / レガシー fbdev ドライバ排除 (simpledrm / FB_EFI は維持)
-      DRM_RADEON = lib.mkForce no;
-      DRM_GMA500 = lib.mkForce no;
-      DRM_NOUVEAU_SVM = lib.mkForce (option yes);
+      ## ---- モダン GPU (RX 7000+ / RTX 3000+ Nova Rust / Intel Arc Xe) ------
+      # AMD Radeon RX 7000 番台以降 (RDNA3 GFX11 / RDNA4 GFX12+・DCN・ROCm/HSA)
+      DRM_AMDGPU = lib.mkForce module;
+      DRM_AMD_DC = lib.mkForce yes;
+      DRM_AMD_DC_DCE = lib.mkForce no;
       DRM_AMDGPU_SI = lib.mkForce no;
       DRM_AMDGPU_CIK = lib.mkForce no;
       DRM_AMD_DC_SI = lib.mkForce (option no);
+      DRM_AMDGPU_USERPTR = lib.mkForce yes;
+      HSA_AMD = lib.mkForce yes;
+
+      # NVIDIA GeForce RTX 3000 番台以降 (Linux 7.4 公式 Rust Nova + KMS 安全フォールバック)
+      NOVA_CORE = lib.mkForce module;
+      DRM_NOVA = lib.mkForce module;
+      DRM_NOUVEAU = lib.mkForce module;
+      DRM_NOUVEAU_SVM = lib.mkForce (option yes);
+      DRM_NOUVEAU_CH7006 = lib.mkForce (option no);
+      DRM_NOUVEAU_SIL164 = lib.mkForce (option no);
+
+      # Intel Arc 全機種 (Alchemist / Battlemage / Celestial / 統合 Arc を Xe へ統一)
+      DRM_XE = lib.mkForce module;
+      DRM_XE_DISPLAY = lib.mkForce yes;
+      DRM_XE_DP_TUNNEL = lib.mkForce (option yes);
+      DRM_XE_GPUSVM = lib.mkForce (option yes);
+      DRM_I915 = lib.mkForce module;
+
+      # 古い GPU / レガシー fbdev ドライバ排除 (simpledrm / FB_EFI / virtio-gpu は維持)
+      DRM_RADEON = lib.mkForce no;
+      DRM_GMA500 = lib.mkForce no;
       FB_VESA = lib.mkForce no;
       FB_NVIDIA = lib.mkForce no;
       FB_NVIDIA_I2C = lib.mkForce (option no);
@@ -387,7 +426,7 @@ buildLinux (
     };
 
     extraMeta = {
-      description = "Ringo dedicated Linux 7.4 kernel (Win11 x86-64-v3, gaming/latency tuned, pure Rust BORE-RS scheduler)";
+      description = "Ringo dedicated Linux 7.4 kernel v2 (Win11 x86-64-v3, pure Rust BORE-RS scheduler + Ringo GPU-RS arbiter/BORE-GPU for Radeon RX 7000+, GeForce RTX 3000+ Nova Rust, and Intel Arc Xe)";
       branch = "7.4";
       platforms = [ "x86_64-linux" ];
     };

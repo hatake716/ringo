@@ -83,7 +83,7 @@
     },
     "linux-ringo": {
       "kind": "local",
-      "note": "Ringo 専用 Linux 7.4 カーネル (Windows 11 対応 x86-64-v3 CPU 限定・ゲーム/応答性特化・純 Rust BORE-RS スケジューラ内蔵)。pkgs/linux-ringo.nix と pkgs/linux-ringo/ で管理。"
+      "note": "Ringo 専用 Linux 7.4 カーネル v2 (7.4.0-ringo2: Win11 x86-64-v3 CPU 限定・純 Rust BORE-RS スケジューラ・純 Rust Ringo GPU-RS [Radeon RX 7000+ RDNA3/4・GeForce RTX 3000+ Nova Rust 調停・Intel Arc Xe 統一・BORE-GPU Fair スケジューラ])。pkgs/linux-ringo.nix と pkgs/linux-ringo/ で管理。"
     },
     "looking-glass-client-ringo": {
       "kind": "local",

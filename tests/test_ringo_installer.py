@@ -371,7 +371,10 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertTrue((src_dir / "pkgs" / "linux-ringo.nix").is_file())
         self.assertTrue((src_dir / "pkgs" / "linux-ringo" / "src" / "bore_rs.rs").is_file())
         self.assertTrue((src_dir / "pkgs" / "linux-ringo" / "src" / "core.rs").is_file())
+        self.assertTrue((src_dir / "pkgs" / "linux-ringo" / "src" / "gpu_core.rs").is_file())
+        self.assertTrue((src_dir / "pkgs" / "linux-ringo" / "src" / "gpu_rs.rs").is_file())
         self.assertTrue((src_dir / "pkgs" / "linux-ringo" / "patches" / "0001-ringo-win11-x86-64-v3-cpu.patch").is_file())
+        self.assertTrue((src_dir / "pkgs" / "linux-ringo" / "patches" / "0003-ringo-gpu-rs-drivers.patch").is_file())
         boot_nix = (src_dir / "modules" / "boot.nix").read_text(encoding="utf-8")
         self.assertIn("linux-ringo", boot_nix)
         self.assertIn("ntsync", boot_nix)
@@ -444,7 +447,7 @@ class RingoInstallerTests(unittest.TestCase):
         xviewer_nix = (src_dir / "pkgs" / "x-viewer-rs.nix").read_text(encoding="utf-8")
         self.assertIn("RINGO_DESKTOP_SCHEMA_DIR", xviewer_nix)
 
-        # Confirm ringo-8gb uses dedicated 7.4.0-ringo kernel
+        # Confirm ringo-8gb uses dedicated 7.4.0-ringo2 kernel
         mod_dir_proc = subprocess.run(
             [
                 "nix",
@@ -456,7 +459,7 @@ class RingoInstallerTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertEqual(mod_dir_proc.stdout.strip(), "7.4.0-ringo")
+        self.assertEqual(mod_dir_proc.stdout.strip(), "7.4.0-ringo2")
 
         # Confirm new build-optimization files are present in sanitized ISO flake-src
         for opt_rel in [
@@ -543,7 +546,7 @@ class RingoInstallerTests(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertEqual(offline_eval.stdout.strip(), "7.4.0-ringo")
+            self.assertEqual(offline_eval.stdout.strip(), "7.4.0-ringo2")
 
         # Confirm disabled enterprise RAID/SAS modules are excluded from installer initrd
         initrd_mods_proc = subprocess.run(

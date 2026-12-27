@@ -171,8 +171,8 @@ pub const SLIDES: &[SlideHeader] = &[
 pub const RINGO_FEATURES: &[FeatureCard] = &[
     FeatureCard {
         icon: "preferences-desktop-theme-symbolic",
-        title: "純 Rust コンポジタ × Linux 7.4 カーネル",
-        body: "GNOME 非依存の Smithay 0.7 Wayland コンポジタ（ringo-shell）と純 Rust BORE-RS スケジューラ搭載の専用 Linux 7.4 カーネル（linux-ringo）を採用。起動時約 1.1〜1.5 GiB・二段 OOM 保護（systemd.oomd + earlyoom）で軽快・安定して動作します。",
+        title: "純 Rust コンポジタ × Linux 7.4 カーネル v2",
+        body: "GNOME 非依存の Smithay 0.7 Wayland コンポジタ（ringo-shell）と純 Rust BORE-RS スケジューラ＋ Ringo GPU-RS（Radeon RX 7000+ / GeForce RTX 3000+ Nova Rust 調停 / Intel Arc Xe 統一）搭載の専用 Linux 7.4 カーネル v2（linux-ringo）を採用。起動時約 1.1〜1.5 GiB・二段 OOM 保護（systemd.oomd + earlyoom）で軽快・安定して動作します。",
     },
     FeatureCard {
         icon: "preferences-desktop-appearance-symbolic",

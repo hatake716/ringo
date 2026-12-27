@@ -1,8 +1,14 @@
-//! Host unit-test crate for the pure `no_std` Ringo BORE-RS scheduler core.
+//! Host unit-test crate for the pure `no_std` Ringo Kernel v2 Rust cores
+//! (BORE-RS CPU scheduler + Ringo GPU-RS driver arbiter & BORE-GPU scheduler).
 
 #![no_std]
 
 include!("core.rs");
+
+/// Pure `no_std` Ringo GPU-RS core (shared verbatim with `drivers/gpu/ringo_gpu_core.rs`).
+pub mod gpu {
+    include!("gpu_core.rs");
+}
 
 #[cfg(test)]
 mod tests {
@@ -196,5 +202,331 @@ mod tests {
         assert_eq!(compute_protect_slice_key_states(1), (true, false));
         assert_eq!(compute_protect_slice_key_states(2), (true, true));
         assert_eq!(compute_protect_slice_key_states(3), (false, true));
+    }
+}
+
+#[cfg(test)]
+mod gpu_tests {
+    use super::gpu::*;
+
+    #[test]
+    fn amd_rx7000_and_rdna4_classification_and_gating() {
+        // Pre-discovery: CHIP_SIENNA_CICHLID (30, RX 6800/6900 RDNA2) is pre-RX 7000
+        assert_eq!(decide_amd_pre_discovery(30, false), ProbeDecision::AcceptLegacyCompat);
+        assert_eq!(decide_amd_pre_discovery(30, true), ProbeDecision::RejectLegacy);
+        // CHIP_IP_DISCOVERY (36) proceeds to IP discovery
+        assert_eq!(decide_amd_pre_discovery(AMD_CHIP_IP_DISCOVERY, true), ProbeDecision::AcceptTier1);
+
+        // RDNA3 (RX 7000 series): Navi 31, Navi 32, Navi 33, Phoenix, Strix Point, Gorgon Halo
+        assert_eq!(
+            decide_amd_discovery(amd_ip_version(11, 0, 0), false, true),
+            (GpuGen::AmdRdna3Navi31, ProbeDecision::AcceptTier1)
+        );
+        assert_eq!(
+            decide_amd_discovery(amd_ip_version(11, 0, 3), false, true),
+            (GpuGen::AmdRdna3Navi32, ProbeDecision::AcceptTier1)
+        );
+        assert_eq!(
+            decide_amd_discovery(amd_ip_version(11, 0, 2), false, true),
+            (GpuGen::AmdRdna3Navi33, ProbeDecision::AcceptTier1)
+        );
+        assert_eq!(
+            decide_amd_discovery(amd_ip_version(11, 0, 1), true, true),
+            (GpuGen::AmdRdna3Apu, ProbeDecision::AcceptTier1)
+        );
+        assert_eq!(
+            decide_amd_discovery(amd_ip_version(11, 5, 0), true, true),
+            (GpuGen::AmdRdna35Apu, ProbeDecision::AcceptTier1)
+        );
+        assert_eq!(
+            decide_amd_discovery(amd_ip_version(11, 7, 0), true, true),
+            (GpuGen::AmdRdna35Apu, ProbeDecision::AcceptTier1)
+        );
+
+        // RDNA4 (RX 9000 series) & future RDNA
+        assert_eq!(
+            decide_amd_discovery(amd_ip_version(12, 0, 0), false, true),
+            (GpuGen::AmdRdna4Navi44, ProbeDecision::AcceptTier1)
+        );
+        assert_eq!(
+            decide_amd_discovery(amd_ip_version(12, 0, 1), false, true),
+            (GpuGen::AmdRdna4Navi48, ProbeDecision::AcceptTier1)
+        );
+        assert_eq!(
+            decide_amd_discovery(amd_ip_version(13, 0, 0), false, true),
+            (GpuGen::AmdRdnaFuture, ProbeDecision::AcceptTier1)
+        );
+
+        // Pre-RX 7000: RX 6000 RDNA2 (10.3.0), Raphael iGPU (10.3.6), Vega (9.0.1)
+        assert_eq!(
+            decide_amd_discovery(amd_ip_version(10, 3, 0), false, false),
+            (GpuGen::AmdLegacyRdna12, ProbeDecision::AcceptLegacyCompat)
+        );
+        assert_eq!(
+            decide_amd_discovery(amd_ip_version(10, 3, 0), false, true),
+            (GpuGen::AmdLegacyRdna12, ProbeDecision::RejectLegacy)
+        );
+        assert_eq!(
+            decide_amd_discovery(amd_ip_version(10, 3, 6), true, false),
+            (GpuGen::AmdLegacyRaphaelIgpu, ProbeDecision::AcceptLegacyCompat)
+        );
+        assert_eq!(
+            decide_amd_discovery(amd_ip_version(10, 3, 6), true, true),
+            (GpuGen::AmdLegacyRaphaelIgpu, ProbeDecision::RejectLegacy)
+        );
+        assert_eq!(
+            decide_amd_discovery(amd_ip_version(9, 0, 1), false, true),
+            (GpuGen::AmdLegacyGcnVega, ProbeDecision::RejectLegacy)
+        );
+    }
+
+    #[test]
+    fn nvidia_rtx3000_plus_classification_and_nova_arbiter() {
+        // Unified arch normalization works for both nova-core (0x16..0x1b) and nouveau (0x160..0x1b0)
+        assert_eq!(classify_nvidia_arch(0x16), GpuGen::NvidiaLegacyTuring);
+        assert_eq!(classify_nvidia_arch(0x160), GpuGen::NvidiaLegacyTuring);
+        assert_eq!(classify_nvidia_arch(0x162), GpuGen::NvidiaLegacyTuring);
+        assert!(!is_nvidia_rtx3000_plus(0x16));
+
+        assert_eq!(classify_nvidia_arch(0x17), GpuGen::NvidiaAmpere);
+        assert_eq!(classify_nvidia_arch(0x172), GpuGen::NvidiaAmpere);
+        assert_eq!(classify_nvidia_arch(0x18), GpuGen::NvidiaHopper);
+        assert_eq!(classify_nvidia_arch(0x19), GpuGen::NvidiaAda);
+        assert_eq!(classify_nvidia_arch(0x192), GpuGen::NvidiaAda);
+        assert_eq!(classify_nvidia_arch(0x1a), GpuGen::NvidiaBlackwellGb10x);
+        assert_eq!(classify_nvidia_arch(0x1b), GpuGen::NvidiaBlackwellGb20x);
+        assert_eq!(classify_nvidia_arch(0x1b2), GpuGen::NvidiaBlackwellGb20x);
+        assert_eq!(classify_nvidia_arch(0x1c), GpuGen::NvidiaFuture);
+        assert!(is_nvidia_rtx3000_plus(0x170));
+        assert!(is_nvidia_rtx3000_plus(0x190));
+        assert!(is_nvidia_rtx3000_plus(0x1b0));
+
+        // Early nova-core probe guard avoids races unless Nova backend is selected
+        assert_eq!(decide_nvidia_nova_early_probe(NvidiaBackendMode::Auto), ProbeDecision::YieldToPreferred);
+        assert_eq!(decide_nvidia_nova_early_probe(NvidiaBackendMode::Nouveau), ProbeDecision::YieldToPreferred);
+        assert_eq!(decide_nvidia_nova_early_probe(NvidiaBackendMode::Proprietary), ProbeDecision::YieldToPreferred);
+        assert_eq!(decide_nvidia_nova_early_probe(NvidiaBackendMode::Nova), ProbeDecision::AcceptTier1);
+
+        // Post-BOOT42 nova-core chipset check enforces RTX 3000+ floor
+        assert_eq!(
+            decide_nvidia_nova_chipset(0x172, 0x17, true),
+            (GpuGen::NvidiaAmpere, ProbeDecision::AcceptTier1)
+        );
+        assert_eq!(
+            decide_nvidia_nova_chipset(0x1b2, 0x1b, true),
+            (GpuGen::NvidiaBlackwellGb20x, ProbeDecision::AcceptTier1)
+        );
+        assert_eq!(
+            decide_nvidia_nova_chipset(0x162, 0x16, true),
+            (GpuGen::NvidiaLegacyTuring, ProbeDecision::RejectLegacy)
+        );
+        assert_eq!(
+            decide_nvidia_nova_chipset(0x162, 0x16, false),
+            (GpuGen::NvidiaLegacyTuring, ProbeDecision::AcceptLegacyCompat)
+        );
+
+        // Nouveau yields RTX 3000+ to Nova when Nova mode is selected, or all GPUs in Proprietary mode
+        assert_eq!(
+            decide_nvidia_nouveau_probe(0x170, NvidiaBackendMode::Auto, false),
+            (GpuGen::NvidiaAmpere, ProbeDecision::AcceptTier1)
+        );
+        assert_eq!(
+            decide_nvidia_nouveau_probe(0x190, NvidiaBackendMode::Nova, false),
+            (GpuGen::NvidiaAda, ProbeDecision::YieldToPreferred)
+        );
+        assert_eq!(
+            decide_nvidia_nouveau_probe(0x1b0, NvidiaBackendMode::Proprietary, false),
+            (GpuGen::NvidiaBlackwellGb20x, ProbeDecision::YieldToPreferred)
+        );
+        // Turing RTX 2000 rejected under strict_gen=true
+        assert_eq!(
+            decide_nvidia_nouveau_probe(0x160, NvidiaBackendMode::Auto, true),
+            (GpuGen::NvidiaLegacyTuring, ProbeDecision::RejectLegacy)
+        );
+    }
+
+    #[test]
+    fn intel_arc_full_lineup_unified_xe_routing() {
+        let arc_samples = [
+            (0x56a0u16, GpuGen::IntelArcAlchemistDg2), // Arc A770
+            (0x56a5u16, GpuGen::IntelArcAlchemistDg2), // Arc A380
+            (0x5690u16, GpuGen::IntelArcAlchemistDg2), // Arc A770M
+            (0x56c0u16, GpuGen::IntelArcAlchemistAtsM), // Flex 170
+            (0x7d55u16, GpuGen::IntelArcMeteorLake),   // Meteor Lake Arc
+            (0x7d51u16, GpuGen::IntelArcArrowLake),    // Arrow Lake Arc
+            (0x64a0u16, GpuGen::IntelArcLunarLake),    // Lunar Lake Arc 140V
+            (0xe20bu16, GpuGen::IntelArcBattlemage),   // Arc B580
+            (0xe220u16, GpuGen::IntelArcBattlemage),   // BMG Pro
+            (0xb080u16, GpuGen::IntelArcPantherLake),  // Panther Lake Xe3
+            (0xfd80u16, GpuGen::IntelArcPantherLake),  // Wildcat Lake Xe3
+            (0xd740u16, GpuGen::IntelArcNovaLake),     // Nova Lake-S
+            (0xd750u16, GpuGen::IntelArcNovaLake),     // Nova Lake-P
+            (0x674cu16, GpuGen::IntelArcCrescentIsland), // Crescent Island
+        ];
+
+        for (pci_id, expected_gen) in arc_samples {
+            assert_eq!(classify_intel_pci_id(pci_id), expected_gen, "pci_id={pci_id:#x}");
+            assert!(is_intel_arc_pci_id(pci_id));
+
+            // With unified Arc->xe enabled, xe accepts even if require_force_probe=true (e.g. DG2/MTL)
+            assert_eq!(
+                decide_intel_xe_probe(pci_id, true, false, false, true, true),
+                (expected_gen, ProbeDecision::AcceptTier1)
+            );
+            // And i915 cleanly yields every Arc GPU to xe unless forced
+            assert_eq!(
+                decide_intel_i915_probe(pci_id, false, true, true),
+                (expected_gen, ProbeDecision::YieldToPreferred)
+            );
+            // Explicit i915.force_probe overrides yield
+            assert_eq!(
+                decide_intel_i915_probe(pci_id, true, true, true),
+                (expected_gen, ProbeDecision::AcceptTier1)
+            );
+            // Explicit xe block overrides unified routing
+            assert_eq!(
+                decide_intel_xe_probe(pci_id, false, false, true, true, false),
+                (expected_gen, ProbeDecision::RejectBlocked)
+            );
+        }
+
+        // Non-Arc Win11 Intel UHD/Iris (e.g. Alder Lake 0x4680) stays on i915 in compat mode,
+        // rejected only if strict_gen=true
+        assert!(!is_intel_arc_pci_id(0x4680));
+        assert_eq!(
+            decide_intel_i915_probe(0x4680, false, true, false),
+            (GpuGen::IntelLegacyPreArc, ProbeDecision::AcceptLegacyCompat)
+        );
+        assert_eq!(
+            decide_intel_i915_probe(0x4680, false, true, true),
+            (GpuGen::IntelLegacyPreArc, ProbeDecision::RejectLegacy)
+        );
+    }
+
+    #[test]
+    fn bore_gpu_fair_scheduler_boost_and_dampening() {
+        let cfg = GpuSchedConfig::default_config();
+
+        // Interactive Wayland compositor / game frame (NORMAL prio, 1.5 ms avg, low CPU BORE score)
+        let (shift_i, class_i) = calc_gpu_effective_shift(DRM_SCHED_PRIO_NORMAL, 1_500, 8_000, 2, &cfg);
+        assert_eq!(class_i, GpuSchedClass::InteractiveBoost);
+        assert_eq!(shift_i, 3); // base 4 -> boosted 3 (half vruntime accumulation rate)
+
+        // Heavy background LLM / transcode job (NORMAL prio, 25 ms avg, high CPU BORE score)
+        let (shift_h, class_h) = calc_gpu_effective_shift(DRM_SCHED_PRIO_NORMAL, 25_000, 8_000, 24, &cfg);
+        assert_eq!(class_h, GpuSchedClass::HeavyDampened);
+        assert_eq!(shift_h, 5); // base 4 -> dampened 5
+
+        // KERNEL priority always uses base shift 1
+        assert_eq!(
+            calc_gpu_effective_shift(DRM_SCHED_PRIO_KERNEL, 50_000, 1_000, 39, &cfg),
+            (1, GpuSchedClass::Normal)
+        );
+
+        // When disabled, returns exact Linux 7.4 vanilla shifts
+        let disabled = GpuSchedConfig { enabled: false, ..cfg };
+        assert_eq!(
+            calc_gpu_effective_shift(DRM_SCHED_PRIO_NORMAL, 1_000, 8_000, 0, &disabled),
+            (4, GpuSchedClass::Normal)
+        );
+
+        // Save vruntime matches Linux 7.4 relative subtraction
+        assert_eq!(gpu_sched_save_vruntime(10_000, 4_000), 6_000);
+        assert_eq!(gpu_sched_save_vruntime(3_000, 4_000), 0);
+        assert_eq!(gpu_sched_save_vruntime(10_000, 0), 0);
+
+        // Restore vruntime: equal-priority interactive client beats heavy client at min_vruntime
+        let (v_inter, _) = gpu_sched_restore_vruntime(
+            0, 1_000_000, DRM_SCHED_PRIO_NORMAL, DRM_SCHED_PRIO_NORMAL, 1_500, 8_000, 2, &cfg,
+        );
+        let (v_heavy, _) = gpu_sched_restore_vruntime(
+            0, 1_000_000, DRM_SCHED_PRIO_NORMAL, DRM_SCHED_PRIO_NORMAL, 25_000, 8_000, 24, &cfg,
+        );
+        assert!(v_inter < 1_000_000);
+        assert!(v_heavy > 1_000_000);
+
+        // Priority inversion protection: LOW joining queue with HIGH at head goes behind
+        let (v_low, _) = gpu_sched_restore_vruntime(
+            0, 1_000_000, DRM_SCHED_PRIO_LOW, DRM_SCHED_PRIO_HIGH, 2_000, 2_000, 0, &cfg,
+        );
+        assert!(v_low > 1_000_000);
+
+        // Higher priority (HIGH) joining queue with NORMAL at head preempts ahead
+        let (v_high, _) = gpu_sched_restore_vruntime(
+            0, 1_000_000, DRM_SCHED_PRIO_HIGH, DRM_SCHED_PRIO_NORMAL, 2_000, 2_000, 0, &cfg,
+        );
+        assert!(v_high < 1_000_000);
+
+        // Update vruntime: interactive task accrues less vruntime than heavy task for same GPU delta
+        let (u_inter, _) = gpu_sched_update_vruntime(
+            1_000_000, 500_000, DRM_SCHED_PRIO_NORMAL, 1_500, 8_000, 2, &cfg,
+        );
+        let (u_heavy, _) = gpu_sched_update_vruntime(
+            1_000_000, 500_000, DRM_SCHED_PRIO_NORMAL, 25_000, 8_000, 24, &cfg,
+        );
+        assert_eq!(u_inter, 1_000_000 + (500_000 << 3));
+        assert_eq!(u_heavy, 1_000_000 + (500_000 << 5));
+
+        // Non-positive delta & extreme overflow do not panic
+        assert_eq!(
+            gpu_sched_update_vruntime(500, -100, DRM_SCHED_PRIO_NORMAL, 1_000, 1_000, 0, &cfg).0,
+            500
+        );
+        assert_eq!(
+            gpu_sched_update_vruntime(i64::MAX - 10, i64::MAX, DRM_SCHED_PRIO_LOW, 50_000, 1_000, 30, &cfg).0,
+            i64::MAX
+        );
+    }
+
+    #[test]
+    fn gpu_registry_upsert_dedup_and_bounds() {
+        let mut reg = GpuRegistry::new();
+        assert!(reg.is_empty());
+
+        let rec_amd = GpuDeviceRecord {
+            occupied: true,
+            pci_bdf: 0x0300,
+            pci_vendor: PCI_VENDOR_AMD,
+            pci_device: 0x744c,
+            vendor: GpuVendor::Amd,
+            generation: GpuGen::AmdRdna3Navi31,
+            backend: GpuBackend::Amdgpu,
+            decision: ProbeDecision::AcceptTier1,
+            hw_id: amd_ip_version(11, 0, 0),
+        };
+        assert_eq!(reg.upsert(rec_amd), Some(0));
+        assert_eq!(reg.len(), 1);
+
+        // Re-probing same PCI BDF updates in-place instead of duplicating
+        let mut updated = rec_amd;
+        updated.generation = GpuGen::AmdRdna3Navi32;
+        assert_eq!(reg.upsert(updated), Some(0));
+        assert_eq!(reg.len(), 1);
+        assert_eq!(reg.get(0).unwrap().generation, GpuGen::AmdRdna3Navi32);
+
+        // Fill remaining slots cleanly up to MAX_TRACKED_GPUS
+        for i in 1..MAX_TRACKED_GPUS {
+            let r = GpuDeviceRecord {
+                pci_bdf: (i as u16) << 8,
+                pci_vendor: PCI_VENDOR_INTEL,
+                pci_device: 0xe20b,
+                vendor: GpuVendor::Intel,
+                generation: GpuGen::IntelArcBattlemage,
+                backend: GpuBackend::Xe,
+                decision: ProbeDecision::AcceptTier1,
+                hw_id: 0xe20b,
+                ..GpuDeviceRecord::empty()
+            };
+            assert_eq!(reg.upsert(r), Some(i));
+        }
+        assert_eq!(reg.len(), MAX_TRACKED_GPUS);
+        // Slot 17 safely returns None instead of panicking
+        let overflow = GpuDeviceRecord {
+            pci_bdf: 0xffff,
+            pci_vendor: PCI_VENDOR_NVIDIA,
+            pci_device: 0x2684,
+            ..GpuDeviceRecord::empty()
+        };
+        assert_eq!(reg.upsert(overflow), None);
     }
 }
