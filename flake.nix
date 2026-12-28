@@ -190,6 +190,8 @@
         python314-doc = standardPureConfig.pkgs.python314.doc;
         whitesur-icon-theme = standardPureConfig.pkgs.whitesur-icon-theme;
         librepods = standardPureConfig.pkgs.librepods;
+        opencode = spConfig.pkgs.opencode;
+        opencode-desktop = spConfig.pkgs.opencode-desktop;
         ringo-desktop-artwork = ringoUiAssets.artwork;
         ringo-base-themes = ringoUiAssets.themes;
         ringo-default-wallpapers = ringoUiAssets.wallpapers;
