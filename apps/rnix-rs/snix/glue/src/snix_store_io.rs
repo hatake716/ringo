@@ -111,8 +111,9 @@ impl SnixStoreIO {
         self
     }
 
-    /// Enable direct POSIX filesystem reads when `dir == "/nix/store"` and the store path
-    /// is already materialized on disk and valid in the store database / daemon.
+    /// Enable direct POSIX filesystem reads when the store path is already materialized on
+    /// disk under `dir` (whether `dir == "/nix/store"` or `--store local?root=...`) and valid
+    /// in the store database / daemon.
     pub fn with_direct_store_dir(mut self, dir: std::path::PathBuf) -> Self {
         self.direct_store_dir = Some(dir);
         self
@@ -125,12 +126,25 @@ impl SnixStoreIO {
         self
     }
 
-    /// Check whether `store_path` is materialized under `logical_store_dir` and valid in the store.
-    fn is_valid_on_disk(&self, store_path: &StorePathRef<'_>) -> bool {
-        let logical = std::path::Path::new(&self.logical_store_dir);
-        if self.direct_store_dir.as_deref() != Some(logical) {
-            return false;
+    fn physical_path_for_store_path(
+        &self,
+        store_path: &StorePathRef<'_>,
+        rest: &std::path::Path,
+    ) -> Option<std::path::PathBuf> {
+        let direct_dir = self.direct_store_dir.as_deref()?;
+        let base = direct_dir.join(store_path.to_string());
+        if rest.as_os_str().is_empty() {
+            Some(base)
+        } else {
+            Some(base.join(rest))
         }
+    }
+
+    /// Check whether `store_path` is materialized under `direct_store_dir` and valid in the store.
+    fn is_valid_on_disk(&self, store_path: &StorePathRef<'_>) -> bool {
+        let Some(direct_dir) = self.direct_store_dir.as_deref() else {
+            return false;
+        };
         if self
             .verified_on_disk
             .read()
@@ -139,7 +153,7 @@ impl SnixStoreIO {
         {
             return true;
         }
-        let disk_path = logical.join(store_path.to_string());
+        let disk_path = direct_dir.join(store_path.to_string());
         if disk_path.symlink_metadata().is_err() {
             return false;
         }
@@ -158,11 +172,10 @@ impl SnixStoreIO {
         valid
     }
 
-    /// Ensure a store path is realized when `direct_store_dir == logical_store_dir`, returning
-    /// `Ok(true)` if the path is now valid on disk and can be read directly via `StdIO`.
+    /// Ensure a store path is realized under `direct_store_dir`, returning `Ok(true)` if the
+    /// path is now valid on disk and can be accessed via direct POSIX I/O.
     fn try_realize_valid_on_disk(&self, store_path: &StorePathRef<'_>) -> io::Result<bool> {
-        let logical = std::path::Path::new(&self.logical_store_dir);
-        if self.direct_store_dir.as_deref() != Some(logical) {
+        if self.direct_store_dir.is_none() {
             return Ok(false);
         }
         if self.is_valid_on_disk(store_path) {
@@ -179,13 +192,48 @@ impl SnixStoreIO {
         Ok(false)
     }
 
+    /// Map a logical store path `/nix/store/<sp>/...` to its physical path under
+    /// `direct_store_dir` when `--store local?root=...` is active and `<sp>` is valid on disk.
+    /// Returns `(resolved_path, remapped)`.
+    pub fn resolve_physical_store_path<'a>(
+        &self,
+        path: &'a std::path::Path,
+    ) -> io::Result<(std::borrow::Cow<'a, std::path::Path>, bool)> {
+        let norm = normalize_if_absolute(path);
+        if self.direct_store_dir.is_some()
+            && let Ok((store_path, rest)) = StorePathRef::from_absolute_path_full(norm.as_ref())
+            && self.try_realize_valid_on_disk(&store_path)?
+            && let Some(phys) = self.physical_path_for_store_path(&store_path, rest)
+        {
+            let remapped = phys.as_path() != norm.as_ref();
+            return Ok((std::borrow::Cow::Owned(phys), remapped));
+        }
+        Ok((norm, false))
+    }
+
+    fn try_resolve_disk_path(
+        &self,
+        norm_path: &std::path::Path,
+        store_path: &StorePathRef<'_>,
+    ) -> io::Result<Option<(std::path::PathBuf, bool)>> {
+        if !self.try_realize_valid_on_disk(store_path)? {
+            return Ok(None);
+        }
+        let Ok((_, rest)) = StorePathRef::from_absolute_path_full(norm_path) else {
+            return Ok(None);
+        };
+        Ok(self.physical_path_for_store_path(store_path, rest).map(|phys| {
+            let remapped = phys.as_path() != norm_path;
+            (phys, remapped)
+        }))
+    }
+
     /// Async check whether a `StorePath` is already present in the store (cache/disk/daemon).
     pub async fn has_valid_store_path_async(
         &self,
         store_path: &nix_compat::store_path::StorePath,
     ) -> bool {
-        let logical = std::path::Path::new(&self.logical_store_dir);
-        if self.direct_store_dir.as_deref() == Some(logical) {
+        if let Some(direct_dir) = self.direct_store_dir.as_deref() {
             if self
                 .verified_on_disk
                 .read()
@@ -194,26 +242,29 @@ impl SnixStoreIO {
             {
                 return true;
             }
-        }
-        if self
-            .scheduler
-            .path_info_service
-            .has(*store_path.digest())
-            .await
-            .unwrap_or(false)
-        {
-            if self.direct_store_dir.as_deref() == Some(logical) {
-                let disk_path = logical.join(store_path.to_string());
+            if self
+                .scheduler
+                .path_info_service
+                .has(*store_path.digest())
+                .await
+                .unwrap_or(false)
+            {
+                let disk_path = direct_dir.join(store_path.to_string());
                 if disk_path.symlink_metadata().is_ok() {
                     self.verified_on_disk
                         .write()
                         .expect("verified_on_disk lock poisoned")
                         .insert(*store_path.digest());
                 }
+                return true;
             }
-            return true;
+            return false;
         }
-        false
+        self.scheduler
+            .path_info_service
+            .has(*store_path.digest())
+            .await
+            .unwrap_or(false)
     }
 
     /// for a given [StorePath] and additional [snix_castore::Path] inside the store path,
@@ -408,8 +459,13 @@ impl EvalIO for SnixStoreIO {
         let path = normalize_if_absolute(path);
         let path = path.as_ref();
         if let Ok((store_path, _)) = parse_store_and_sub_path(path) {
-            if self.try_realize_valid_on_disk(&store_path)? {
-                return self.std_io.path_exists(path);
+            if let Some((phys, remapped)) = self.try_resolve_disk_path(path, &store_path)? {
+                if !remapped {
+                    return self.std_io.path_exists(&phys);
+                }
+                if self.std_io.path_exists(&phys)? {
+                    return Ok(true);
+                }
             }
             if self
                 .tokio_handle
@@ -433,8 +489,15 @@ impl EvalIO for SnixStoreIO {
         let path = normalize_if_absolute(path);
         let path = path.as_ref();
         if let Ok((store_path, _)) = parse_store_and_sub_path(path) {
-            if self.try_realize_valid_on_disk(&store_path)? {
-                return self.std_io.open(path);
+            if let Some((phys, remapped)) = self.try_resolve_disk_path(path, &store_path)? {
+                if !remapped {
+                    return self.std_io.open(&phys);
+                }
+                match self.std_io.open(&phys) {
+                    Ok(reader) => return Ok(reader),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
             }
             self.tokio_handle.block_on(async {
                 if let Some(path_info) = self.resolve_following_symlinks(path).await? {
@@ -485,8 +548,8 @@ impl EvalIO for SnixStoreIO {
         let path = normalize_if_absolute(path);
         let path = path.as_ref();
         if let Ok((store_path, _)) = parse_store_and_sub_path(path) {
-            if self.try_realize_valid_on_disk(&store_path)? {
-                return self.std_io.file_type(path);
+            if let Some((phys, _remapped)) = self.try_resolve_disk_path(path, &store_path)? {
+                return self.std_io.file_type(&phys);
             }
             if let Some(path_info) = self
                 .tokio_handle
@@ -506,8 +569,15 @@ impl EvalIO for SnixStoreIO {
         let path = normalize_if_absolute(path);
         let path = path.as_ref();
         if let Ok((store_path, _)) = parse_store_and_sub_path(path) {
-            if self.try_realize_valid_on_disk(&store_path)? {
-                return self.std_io.read_dir(path);
+            if let Some((phys, remapped)) = self.try_resolve_disk_path(path, &store_path)? {
+                if !remapped {
+                    return self.std_io.read_dir(&phys);
+                }
+                match self.std_io.read_dir(&phys) {
+                    Ok(entries) => return Ok(entries),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
             }
             self.tokio_handle.block_on(async {
                 if let Some(path_info) = self.resolve_following_symlinks(path).await? {
@@ -558,17 +628,21 @@ impl EvalIO for SnixStoreIO {
 
     #[instrument(skip(self), ret(level = Level::TRACE), err)]
     fn import_path(&self, path: &std::path::Path) -> io::Result<std::path::PathBuf> {
-        let file_name = path.file_name().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidFilename,
-                "path without basename encountered",
-            )
-        })?;
+        let (phys_path, _) = self.resolve_physical_store_path(path)?;
+        let file_name = path
+            .file_name()
+            .or_else(|| phys_path.file_name())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidFilename,
+                    "path without basename encountered",
+                )
+            })?;
         let name = nix_compat::store_path::StorePathName::from_os_str(file_name)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let path_info = self.tokio_handle.block_on({
             snix_store::import::import_path_as_nar_ca_metadata(
-                path,
+                phys_path.as_ref(),
                 name,
                 &self.scheduler.blob_engine,
                 &self.scheduler.directory_service,
@@ -788,5 +862,94 @@ mod tests {
             .read_to_string(&mut content)
             .unwrap();
         assert!(content.contains("name = \"demo\""));
+    }
+
+    #[test]
+    fn custom_direct_store_dir_resolves_eval_io_and_filtered_import() {
+        use nix_compat::store_path::StorePath;
+
+        let tmpdir = TempDir::new().unwrap();
+        let store_root_dir = tmpdir.path().join("custom/nix/store");
+        let sp = StorePath::from_bytes(b"000000000000000000000000000000aa-custom-root-src")
+            .unwrap();
+        let pkg_dir = store_root_dir.join(sp.to_string()).join("sub");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(pkg_dir.join("Cargo.lock"), b"# lockfile\n").unwrap();
+        std::fs::write(pkg_dir.join("keep.txt"), b"keep").unwrap();
+        std::fs::write(pkg_dir.join("skip.tmp"), b"skip").unwrap();
+
+        let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
+        let (
+            _blob_store,
+            _chunk_store,
+            blob_engine,
+            directory_service,
+            path_info_service,
+            nar_calculation_service,
+        ) = tokio_runtime
+            .block_on(async {
+                construct_services(ServiceUrlsMemory::parse_from(std::iter::empty::<&str>())).await
+            })
+            .unwrap();
+
+        let sp_clone = sp.clone();
+        let io = Rc::new(
+            SnixStoreIO::new(
+                blob_engine,
+                directory_service,
+                path_info_service,
+                nar_calculation_service,
+                Arc::<DummyBuildService>::default(),
+                tokio_runtime.handle().clone(),
+                Vec::new(),
+            )
+            .with_direct_store_dir(store_root_dir.clone())
+            .with_path_validator(Arc::new(move |candidate| *candidate == sp_clone)),
+        );
+
+        let logical_sub = Path::new("/nix/store/000000000000000000000000000000aa-custom-root-src/sub");
+        let logical_lock = logical_sub.join("Cargo.lock");
+
+        assert!(io.path_exists(&logical_lock).unwrap());
+        assert!(matches!(
+            io.file_type(&logical_lock).unwrap(),
+            snix_eval::FileType::Regular
+        ));
+        let mut s = String::new();
+        io.open(&logical_lock)
+            .unwrap()
+            .read_to_string(&mut s)
+            .unwrap();
+        assert_eq!(s, "# lockfile\n");
+        let dir_names: Vec<_> = io
+            .read_dir(logical_sub)
+            .unwrap()
+            .into_iter()
+            .map(|(n, _)| String::from_utf8_lossy(&n).into_owned())
+            .collect();
+        assert!(dir_names.contains(&"Cargo.lock".to_string()));
+        assert!(dir_names.contains(&"keep.txt".to_string()));
+
+        let imported = io.import_path(&logical_lock).unwrap();
+        assert!(imported.starts_with("/nix/store/"));
+
+        // Verify `builtins.path { path = ...; filter = ...; }` sees logical `/nix/store/...` paths.
+        let mut eval_builder =
+            snix_eval::Evaluation::builder(io.clone() as Rc<dyn EvalIO>).enable_import();
+        eval_builder = add_derivation_builtins(eval_builder, Rc::clone(&io));
+        eval_builder = add_fetcher_builtins(eval_builder, Rc::clone(&io));
+        eval_builder = add_import_builtins(eval_builder, io);
+        let eval = eval_builder.build();
+        let expr = format!(
+            r#"let p = builtins.path {{
+  name = "filtered-sub";
+  path = {0};
+  filter = p: _t:
+    (builtins.substring 0 11 p == "/nix/store/") && (builtins.baseNameOf p != "skip.tmp");
+}}; in "${{p}}""#,
+            logical_sub.display()
+        );
+        let res = eval.evaluate(expr, None);
+        assert!(res.errors.is_empty(), "eval errors: {:?}", res.errors);
     }
 }

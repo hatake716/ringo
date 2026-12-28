@@ -157,14 +157,30 @@ fn hash_regular_reader_nar_and_flat(
     Ok((nar_size, nar_sha256, flat_sha256))
 }
 
+fn normalize_logical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 async fn collect_filtered_entries(
     state: Rc<SnixStoreIO>,
     co: &GenCo,
-    path: &Path,
+    physical_root: &Path,
+    logical_root: &Path,
     filter: Option<&Value>,
 ) -> Result<Vec<walkdir::DirEntry>, ErrorKind> {
     let mut entries: Vec<walkdir::DirEntry> = vec![];
-    let mut it = walkdir::WalkDir::new(path)
+    let mut it = walkdir::WalkDir::new(physical_root)
         .follow_links(false)
         .follow_root_links(false)
         .contents_first(false)
@@ -173,12 +189,12 @@ async fn collect_filtered_entries(
     entries.push(
         it.next()
             .ok_or_else(|| ErrorKind::IO {
-                path: Some(path.to_path_buf()),
+                path: Some(physical_root.to_path_buf()),
                 error: std::io::Error::new(std::io::ErrorKind::NotFound, "No root node emitted")
                     .into(),
             })?
             .map_err(|err| ErrorKind::IO {
-                path: Some(path.to_path_buf()),
+                path: Some(physical_root.to_path_buf()),
                 error: std::io::Error::from(err).into(),
             })?,
     );
@@ -201,13 +217,21 @@ async fn collect_filtered_entries(
         };
 
         let should_keep: bool = if let Some(filter) = filter {
+            let filter_path = if logical_root != physical_root {
+                match entry.path().strip_prefix(physical_root) {
+                    Ok(rel) if !rel.as_os_str().is_empty() => logical_root.join(rel),
+                    _ => logical_root.to_path_buf(),
+                }
+            } else {
+                entry.path().to_path_buf()
+            };
             generators::request_force(
                 co,
                 generators::request_call_with(
                     co,
                     filter.clone(),
                     [
-                        Value::String(entry.path().as_os_str().as_encoded_bytes().into()),
+                        Value::String(filter_path.as_os_str().as_encoded_bytes().into()),
                         Value::String(file_type.into()),
                     ],
                 )
@@ -472,10 +496,22 @@ mod import_builtins {
                     .to_owned()
             }
         };
-        let resolved_path = std::fs::canonicalize(&path).map_err(|e| ErrorKind::IO {
+        let (phys_path, remapped) =
+            state
+                .resolve_physical_store_path(&path)
+                .map_err(|e| ErrorKind::IO {
+                    path: Some(path.clone()),
+                    error: Rc::new(e),
+                })?;
+        let resolved_path = std::fs::canonicalize(phys_path.as_ref()).map_err(|e| ErrorKind::IO {
             path: Some(path.clone()),
             error: Rc::new(e),
         })?;
+        let logical_root = if remapped {
+            normalize_logical_path(&path)
+        } else {
+            resolved_path.clone()
+        };
         // Fast zero-BlobEngine path: hash directly on disk, short-circuit if `has()` is true,
         // and materialize via `put_from_disk` when a local store is available.
         let file_meta = std::fs::metadata(&resolved_path)?;
@@ -527,9 +563,14 @@ mod import_builtins {
                 return Err(ImportError::FlatImportOfNonFile(path))?;
             }
             FileType::Directory => {
-                let entries =
-                    collect_filtered_entries(Rc::clone(&state), &co, resolved_path.as_ref(), filter)
-                        .await?;
+                let entries = collect_filtered_entries(
+                    Rc::clone(&state),
+                    &co,
+                    resolved_path.as_ref(),
+                    logical_root.as_ref(),
+                    filter,
+                )
+                .await?;
                 let (nar_size, nar_sha256) = hash_filtered_entries_nar(&resolved_path, &entries)?;
                 if let Some(expected_nar_sha256) = expected_sha256
                     && expected_nar_sha256 != nar_sha256
