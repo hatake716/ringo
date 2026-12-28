@@ -17,9 +17,11 @@ maximize = false
 clipboard-read = allow
 window-subtitle = working-directory
 window-inherit-working-directory = true
-# Liquid Glass belongs to controls and navigation, not terminal content. Keep
-# terminal near-opaque so text remains crisp while retaining desktop depth.
+# Background translucency syncs with Ringo System Settings (Appearance -> Transparency)
+# when `ringo-glass-tint-sync = true`; `background-opacity` acts as fallback (or set 1.0
+# to force a fully opaque terminal).
 background-opacity = 0.92
+ringo-glass-tint-sync = true
 font-size = 11
 font-thicken = true
 # macOS SF Mono is derived from Fira Mono; Nerd Font adds icons and Migu 1M handles Japanese.
@@ -129,6 +131,7 @@ pub struct Config {
     pub ringo_sidebar: bool,
     pub ringo_sidebar_width: i32,
     pub ringo_sidebar_show_siblings: bool,
+    pub cli_background_opacity_override: Option<f64>,
     pub cli_sidebar_override: Option<bool>,
     pub cli_sidebar_width_override: Option<i32>,
     pub cli_sidebar_show_siblings_override: Option<bool>,
@@ -190,6 +193,7 @@ impl Default for Config {
             ringo_sidebar: true,
             ringo_sidebar_width: 240,
             ringo_sidebar_show_siblings: false,
+            cli_background_opacity_override: None,
             cli_sidebar_override: None,
             cli_sidebar_width_override: None,
             cli_sidebar_show_siblings_override: None,
@@ -266,6 +270,11 @@ impl Config {
         for (k, v) in cli_overrides {
             cfg.apply_kv(k, v, None, &mut visited, &mut font_overridden);
             match k.as_str() {
+                "background-opacity" => {
+                    if v.parse::<f64>().is_ok() {
+                        cfg.cli_background_opacity_override = Some(cfg.background_opacity);
+                    }
+                }
                 "ringo-sidebar" => cfg.cli_sidebar_override = Some(cfg.ringo_sidebar),
                 "ringo-sidebar-width" => cfg.cli_sidebar_width_override = Some(cfg.ringo_sidebar_width),
                 "ringo-sidebar-show-siblings" => {
@@ -706,6 +715,24 @@ mod tests {
         assert!(text.contains("font-family = Migu 1M"));
         assert!(text.contains("macos-titlebar-style = tabs"));
         assert!(text.contains("ringo-accent-sync = true"));
+        assert!(text.contains("ringo-glass-tint-sync = true"));
+    }
+
+    #[test]
+    fn cli_background_opacity_override_is_tracked_separately() {
+        let td = tempfile::tempdir().unwrap();
+        let dir = td.path().join("ringo-terminal");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config"), "background-opacity = 0.85\n").unwrap();
+
+        let from_file = Config::load_from_home(td.path(), &[]);
+        assert!((from_file.background_opacity - 0.85).abs() < 1e-6);
+        assert_eq!(from_file.cli_background_opacity_override, None);
+
+        let overrides = vec![("background-opacity".to_string(), "0.6".to_string())];
+        let with_cli = Config::load_from_home(td.path(), &overrides);
+        assert!((with_cli.background_opacity - 0.6).abs() < 1e-6);
+        assert_eq!(with_cli.cli_background_opacity_override, Some(0.6));
     }
 
     #[test]

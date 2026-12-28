@@ -116,6 +116,7 @@ pkgs.stdenvNoCC.mkDerivation {
       --set-default SYSTEM_MANAGER_AMDGPU_IDS "${pkgs.libdrm}/share/libdrm/amdgpu.ids" \
       --set-default SYSTEM_MANAGER_PCI_IDS "${pkgs.hwdata}/share/hwdata/pci.ids" \
       --set RINGO_DESKTOP_SCHEMA_DIR ${glassSchemaDir} \
+      --prefix XDG_DATA_DIRS : "${macosDesktop}/share:${macosDesktop}/share/gsettings-schemas/${macosDesktop.name}" \
       --prefix PATH : ${lib.makeBinPath [ pkgs.coreutils pkgs.iproute2 pkgs.systemd pkgs.util-linux ]} \
       "''${gappsWrapperArgs[@]}"
   '';
@@ -128,6 +129,8 @@ pkgs.stdenvNoCC.mkDerivation {
     test -x "$out/bin/fan-studio-daemon"
     test -f "$out/share/fan-studio/fan-studio.service"
     grep -q "# Fan Studio managed unit" "$out/share/fan-studio/fan-studio.service"
+    grep -aqF "RINGO_DESKTOP_SCHEMA_DIR=" "$out/bin/system-manager"
+    grep -aqF "${glassSchemaDir}" "$out/bin/system-manager"
     "$out/bin/system-manager" --check > /dev/null
     runHook postInstallCheck
   '';

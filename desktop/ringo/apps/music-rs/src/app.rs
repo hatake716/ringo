@@ -12,7 +12,7 @@ use gtk::glib;
 use crate::common::{log, APP_ID};
 use crate::context::{AppContext, NavParams};
 use crate::equalizer::EqualizerWindow;
-use crate::glass::{self, GlassStyle};
+use crate::glass::{self, MusicGlassStyle};
 use crate::miniplayer::MiniPlayer;
 use crate::window::MusicWindow;
 
@@ -49,15 +49,22 @@ pub fn parse_args() -> CliOptions {
 }
 
 pub fn run_self_check() -> i32 {
-    // 1. 4 つの CSS を検証 (ディスプレイがある環境では CssProvider で構文検証)
+    // 1. 4 つの CSS と動的 Glass CSS を検証 (ディスプレイがある環境では CssProvider で構文検証)
+    let glass_0 = glass::music_css(0.0);
+    let glass_05 = glass::music_css(0.5);
+    let glass_1 = glass::music_css(1.0);
+    let sheets = [
+        ("base", CSS_BASE),
+        ("shell", CSS_SHELL),
+        ("pages", CSS_PAGES),
+        ("player", CSS_PLAYER),
+        ("music_glass_0", glass_0.as_str()),
+        ("music_glass_05", glass_05.as_str()),
+        ("music_glass_1", glass_1.as_str()),
+    ];
     if gtk::init().is_ok() {
         let mut css_errors = Vec::new();
-        for (name, content) in [
-            ("base", CSS_BASE),
-            ("shell", CSS_SHELL),
-            ("pages", CSS_PAGES),
-            ("player", CSS_PLAYER),
-        ] {
+        for (name, content) in sheets {
             let provider = gtk::CssProvider::new();
             let errs = Rc::new(RefCell::new(Vec::new()));
             let errs_c = Rc::clone(&errs);
@@ -74,12 +81,7 @@ pub fn run_self_check() -> i32 {
             return 1;
         }
     } else {
-        for (name, content) in [
-            ("base", CSS_BASE),
-            ("shell", CSS_SHELL),
-            ("pages", CSS_PAGES),
-            ("player", CSS_PLAYER),
-        ] {
+        for (name, content) in sheets {
             if content.trim().is_empty() {
                 eprintln!("self-check: {name}.css が空です");
                 return 1;
@@ -126,40 +128,8 @@ fn load_css_for_display(display: &gdk::Display) {
     }
 }
 
-fn install_glass(display: &gdk::Display) -> Vec<GlassStyle> {
-    let Some(settings) = glass::find_settings("cliamp-music") else {
-        return Vec::new();
-    };
-    let priority = gtk::STYLE_PROVIDER_PRIORITY_USER + 2;
-    let surfaces: &[(&[&str], (u8, u8, u8), (u8, u8, u8))] = &[
-        (
-            &["window.music.music-window"],
-            (255, 255, 255),
-            (28, 29, 33),
-        ),
-        (
-            &[
-                "window.music overlay-split-view.music-split > .sidebar-pane",
-                "window.music overlay-split-view.music-split > widget.background",
-                "window.music overlay-split-view.music-panel-split > .sidebar-pane",
-                "window.music overlay-split-view.music-panel-split > widget.background",
-            ],
-            (242, 242, 246),
-            (41, 43, 50),
-        ),
-        (
-            &["window.music box.music-player-bar"],
-            (250, 250, 252),
-            (48, 49, 57),
-        ),
-    ];
-    let mut out = Vec::new();
-    for &(sels, light, dark) in surfaces {
-        if let Some(g) = glass::install(display, Some(&settings), sels.to_vec(), light, dark, priority) {
-            out.push(g);
-        }
-    }
-    out
+fn install_glass(display: &gdk::Display) -> Option<MusicGlassStyle> {
+    glass::install_music(display, gtk::STYLE_PROVIDER_PRIORITY_USER + 2)
 }
 
 fn add_icon_paths(display: &gdk::Display) {
@@ -206,7 +176,7 @@ pub fn run(opts: CliOptions) -> i32 {
     let main_win_cell: Rc<RefCell<Option<MusicWindow>>> = Rc::new(RefCell::new(None));
     let mini_win_cell: Rc<RefCell<Option<adw::Window>>> = Rc::new(RefCell::new(None));
     let eq_win_cell: Rc<RefCell<Option<adw::Window>>> = Rc::new(RefCell::new(None));
-    let glass_cell: Rc<RefCell<Vec<GlassStyle>>> = Rc::new(RefCell::new(Vec::new()));
+    let glass_cell: Rc<RefCell<Option<MusicGlassStyle>>> = Rc::new(RefCell::new(None));
 
     let socket_opt = opts.socket.clone();
     let page_opt = opts.page.clone();

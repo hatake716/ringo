@@ -514,6 +514,53 @@ impl DesktopIndex {
 
         None
     }
+
+    pub fn is_visible_record(rec: &DesktopEntryRecord, current_desktops: &[String]) -> bool {
+        if rec.no_display || is_shell_ui_app_id(&rec.stem) {
+            return false;
+        }
+        let excluded = rec
+            .not_show_in
+            .iter()
+            .any(|d| current_desktops.iter().any(|cur| cur.eq_ignore_ascii_case(d)));
+        if excluded {
+            return false;
+        }
+        if rec.only_show_in.is_empty()
+            || rec
+                .only_show_in
+                .iter()
+                .any(|d| current_desktops.iter().any(|cur| cur.eq_ignore_ascii_case(d)))
+        {
+            return true;
+        }
+        current_desktops
+            .iter()
+            .any(|cur| cur.eq_ignore_ascii_case("ringo"))
+            && rec
+                .only_show_in
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case("gnome"))
+    }
+
+    pub fn visible_records(&self) -> Vec<DesktopEntryRecord> {
+        let mut seen = HashSet::new();
+        let mut out: Vec<DesktopEntryRecord> = self
+            .records
+            .iter()
+            .filter(|rec| Self::is_visible_record(rec, &self.current_desktops))
+            .filter(|rec| seen.insert(rec.desktop_id.clone()))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.desktop_id.cmp(&b.desktop_id))
+        });
+        out
+    }
 }
 
 pub struct AppResolver {
@@ -542,6 +589,11 @@ impl AppResolver {
     pub fn get_record(&mut self, desktop_id: &str) -> Option<DesktopEntryRecord> {
         self.index.refresh_if_stale(false);
         self.index.get_by_desktop_id(desktop_id).cloned()
+    }
+
+    pub fn list_visible_apps(&mut self) -> Vec<DesktopEntryRecord> {
+        self.index.refresh_if_stale(false);
+        self.index.visible_records()
     }
 
     pub fn resolve_window(
@@ -618,6 +670,10 @@ pub fn desktop_record(desktop_id: &str) -> Option<DesktopEntryRecord> {
     with_resolver(|r| r.get_record(desktop_id))
 }
 
+pub fn list_visible_apps() -> Vec<DesktopEntryRecord> {
+    with_resolver(AppResolver::list_visible_apps)
+}
+
 pub fn resolve_window_record(
     w: &WindowSnapshot,
     favorites: &[String],
@@ -625,7 +681,21 @@ pub fn resolve_window_record(
     with_resolver(|r| r.resolve_window(w, favorites))
 }
 
+pub fn is_shell_ui_app_id(app_id: &str) -> bool {
+    app_id.eq_ignore_ascii_case("org.ringo.ShellUI")
+        || app_id.eq_ignore_ascii_case("org.ringo.ShellUISmoke")
+}
+
 pub fn resolve_window_display_name(w: &WindowSnapshot) -> String {
+    if is_shell_ui_app_id(&w.app_id) {
+        let base = w
+            .title
+            .split(" (ディスプレイ ")
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        return base.unwrap_or("ウィジェットを編集").to_string();
+    }
     if let Some(rec) = resolve_window_record(w, &[]) {
         if !rec.name.is_empty() {
             return rec.name;
@@ -675,6 +745,16 @@ pub fn resolve_verified_gicon(
     windows: &[&WindowSnapshot],
     theme: Option<&gtk::IconTheme>,
 ) -> Option<gio::Icon> {
+    if windows.iter().any(|w| is_shell_ui_app_id(&w.app_id)) {
+        if let Some(th) = theme {
+            for icon_name in ["view-grid-symbolic", "preferences-desktop-apps-symbolic"] {
+                if th.has_icon(icon_name) {
+                    return Some(gio::ThemedIcon::from_names(&[icon_name]).upcast());
+                }
+            }
+        }
+    }
+
     // 1. Try `gio::DesktopAppInfo` from indexed path (preferred) or ID hint.
     let app_info = rec
         .and_then(|r| gio::DesktopAppInfo::from_filename(&r.path))
@@ -1921,5 +2001,36 @@ mod tests {
         assert_eq!(ov.icon.as_deref(), Some("high-icon"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn visible_records_filters_hidden_desktops_and_shell_ui() {
+        let mut hidden = rec("hidden.desktop", None, Some("hidden"), None);
+        hidden.no_display = true;
+
+        let mut not_ringo = rec("not-ringo.desktop", None, Some("not-ringo"), None);
+        not_ringo.not_show_in = vec!["Ringo".into()];
+
+        let mut gnome_only = rec("gnome-app.desktop", None, Some("gnome-app"), None);
+        gnome_only.only_show_in = vec!["GNOME".into()];
+        gnome_only.name = "Alpha".into();
+
+        let mut kde_only = rec("kde-app.desktop", None, Some("kde-app"), None);
+        kde_only.only_show_in = vec!["KDE".into()];
+
+        let shell_ui = rec("org.ringo.ShellUI.desktop", None, Some("ringo-shell-ui"), None);
+        let mut normal = rec("zebra.desktop", None, Some("zebra"), None);
+        normal.name = "Zebra".into();
+
+        let idx = DesktopIndex::from_records(
+            vec![hidden, not_ringo, normal, gnome_only, kde_only, shell_ui],
+            vec!["Ringo".into()],
+        );
+        let visible: Vec<String> = idx
+            .visible_records()
+            .into_iter()
+            .map(|r| r.desktop_id)
+            .collect();
+        assert_eq!(visible, vec!["gnome-app.desktop", "zebra.desktop"]);
     }
 }

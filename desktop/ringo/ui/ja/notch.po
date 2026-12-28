@@ -335,20 +335,20 @@ msgid "Hex value"
 msgstr "カラーコード"
 
 #: src/helpers/config.js
-msgid "Hide notch when top bar is retracted on maximized windows, revealing on top edge hover."
-msgstr "ウィンドウを最大化して上部バーが隠れたときはノッチも隠し、画面上端にポインターを合わせると表示します。"
+msgid "Hide notch when the top bar hides for fullscreen windows."
+msgstr "ウィンドウを全画面表示して上部バーが隠れたときはノッチも一緒に隠します。"
 
 #: src/helpers/config.js
-msgid "Hide notch with top bar in spaces mode"
-msgstr "ワークスペースでノッチを上部バーと一緒に隠す"
+msgid "Hide notch with top bar in fullscreen"
+msgstr "全画面表示でノッチを上部バーと一緒に隠す"
 
 #: src/helpers/config.js
-msgid "Hide the GNOME top bar and rely on the notch instead."
-msgstr "GNOME の上部バーを隠してノッチを使います。"
+msgid "Hide the top bar and rely on the notch instead."
+msgstr "上部バーを隠してノッチのみを使います。"
 
 #: src/helpers/config.js
-msgid "Hide the standard GNOME date and clock from the top bar."
-msgstr "上部バーにある GNOME 標準の日付と時計を隠します。"
+msgid "Hide the standard date and clock from the top bar."
+msgstr "上部バー右端の日付と時計を隠します。"
 
 #: src/helpers/config.js
 msgid "Hide top bar date/clock"
@@ -387,8 +387,8 @@ msgid "LIGHT"
 msgstr "明るさ"
 
 #: src/helpers/config.js
-msgid "Let maximized windows use the top strip the panel occupied (only applies when the panel is hidden)."
-msgstr "上部バーを隠したとき、最大化したウィンドウを画面上端まで広げます。"
+msgid "Let maximized windows occupy the top screen edge (only applies when the top bar is hidden)."
+msgstr "上部バーを隠したとき、ウィンドウを画面上端まで広げます。"
 
 #: src/helpers/config.js
 msgid "Liquid Glass"
@@ -551,8 +551,8 @@ msgid "Open"
 msgstr "開く"
 
 #: prefs.js
-msgid "Open the matching GNOME settings panels."
-msgstr "関連する GNOME のアプリや設定を開きます。"
+msgid "Open the matching settings panels."
+msgstr "関連する設定パネルを開きます。"
 
 #: prefs.js
 msgid "Open the notch, switch to the Tray tab once, then reopen these settings. Indicators you have will be listed here."
@@ -671,8 +671,8 @@ msgid "Restore the default style and blur strengths."
 msgstr "スタイルとぼかしの強さを標準に戻します。"
 
 #: src/helpers/config.js
-msgid "Restore top-edge scroll-to-switch-workspace when the panel is hidden — scroll anywhere along the top of the screen to move between workspaces."
-msgstr "上部バーを隠したとき、画面上端のスクロールでワークスペースを移動できます。"
+msgid "Scroll on the collapsed notch or top screen edge (when panel is hidden) to switch workspaces."
+msgstr "閉じたノッチや、上部バー非表示時の画面上端でのスクロールでワークスペースを切り替えます。"
 
 #: src/notchnux.js
 msgid "Reveal in Files"
@@ -771,16 +771,16 @@ msgid "Shot"
 msgstr "画面撮影"
 
 #: src/helpers/config.js
-msgid "Show a power menu (suspend, log out, restart, power off) in the dashboard header."
-msgstr "ダッシュボード上部にサスペンド、ログアウト、再起動、電源オフのメニューを表示します。"
+msgid "Show a power menu (lock, sleep, log out, restart, power off) in the dashboard header."
+msgstr "ダッシュボード上部にロック・スリープ・ログアウト・再起動・システム終了のメニューを表示します。"
 
 #: src/helpers/config.js
 msgid "Show date on notch"
 msgstr "ノッチに日付を表示"
 
 #: src/helpers/config.js
-msgid "Show mic/camera in-use dots on the collapsed pill."
-msgstr "マイクやカメラの使用中に、閉じたノッチに点を表示します。"
+msgid "Show mic/camera active or mute indicators on the collapsed pill."
+msgstr "マイクやカメラの使用中・ミュート時に、閉じたノッチへインジケーターを表示します。"
 
 #: src/helpers/config.js
 msgid "Show the battery indicator on the collapsed pill."
@@ -1043,6 +1043,10 @@ msgid "Enable backdrop blur"
 msgstr "背景をぼかす"
 
 #: notchnux-prefs/src/lib.rs
+msgid "Enable or disable individual pill indicators and top-bar hiding."
+msgstr "ノッチ上の各種表示や上部バーの非表示を切り替えます。"
+
+#: notchnux-prefs/src/lib.rs
 msgid "Enable or disable individual pill indicators, tray mirroring, and top-bar hiding."
 msgstr "ノッチ上の各種表示やトレイミラー、上部バーの非表示を切り替えます。"
 
@@ -1135,5 +1139,21 @@ msgid "Version"
 msgstr "バージョン"
 
 #: notchnux-prefs/src/lib.rs
+msgid "Custom"
+msgstr "カスタム"
+
+#: notchnux-prefs/src/lib.rs
+msgid "Region"
+msgstr "地域"
+
+#: notchnux-prefs/src/lib.rs
+msgid "Set the region shared by the Notch calendar weather panel and desktop weather widget."
+msgstr "ノッチのカレンダータブとデスクトップの天気ウィジェットで共通使用する地域を設定します。"
+
+#: notchnux-prefs/src/lib.rs
 msgid "Violet"
 msgstr "バイオレット"
+
+#: notchnux-prefs/src/lib.rs
+msgid "Weather Forecast"
+msgstr "天気予報"

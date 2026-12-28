@@ -260,17 +260,38 @@ impl smithay::xwayland::XwmHandler for RingoState {
         self.windows.push(rw);
         self.reconcile_workspaces();
         if !is_desktop_icons && !policy.skip_focus {
+            let is_transient = window.is_transient_for().is_some();
+            let rw_opt = self.windows.iter().find(|w| w.id == id).cloned();
             let tiling_mode_win = self.tiling.settings.tiling_window_mode
-                && self
-                    .windows
-                    .iter()
-                    .find(|w| w.id == id)
+                && rw_opt
+                    .as_ref()
                     .is_some_and(|w| self.is_auto_tile_candidate(w));
             if tiling_mode_win {
                 self.auto_tile_on_window_open(id, false);
             }
+            let launcher_origin = rw_opt.as_ref().and_then(|rw| {
+                let resolved = self.consume_pending_launch_for_window(rw, is_transient);
+                if let Some(ref origin) = resolved {
+                    if let Ok(mut meta) = rw.meta.lock() {
+                        meta.launcher_origin = Some(origin.clone());
+                    }
+                }
+                resolved
+            });
+            let win_mon = rw_opt
+                .as_ref()
+                .and_then(|rw| rw.meta.lock().ok().map(|m| m.monitor.clone()))
+                .unwrap_or_default();
             let kind = if is_spotlight_window(&app_id) {
                 WindowAnimKind::SpotlightMap
+            } else if let Some(ref origin) = launcher_origin {
+                if self.rect_belongs_to_output(&win_mon, origin.rect) {
+                    WindowAnimKind::LauncherOpen { from: origin.rect }
+                } else if tiling_mode_win {
+                    WindowAnimKind::TilingMap
+                } else {
+                    WindowAnimKind::Map
+                }
             } else if tiling_mode_win {
                 WindowAnimKind::TilingMap
             } else {

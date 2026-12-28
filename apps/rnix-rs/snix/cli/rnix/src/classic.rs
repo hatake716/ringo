@@ -342,6 +342,9 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
     let mut check_contents = false;
     let mut dry_run = false;
     let mut recursive = false;
+    let mut reregister = false;
+    let mut hash_given = false;
+    let mut sigs_given = false;
     let mut hash_algo: Option<String> = None;
     let mut key_file: Option<PathBuf> = None;
     let mut positionals: Vec<String> = Vec::new();
@@ -383,6 +386,15 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
             }
             "--dump" => op = Some("dump".into()),
             "--restore" => op = Some("restore".into()),
+            "--load-db" => {
+                op = Some("load-db".into());
+                hash_given = true;
+            }
+            "--dump-db" => op = Some("dump-db".into()),
+            "--register-validity" => op = Some("register-validity".into()),
+            "--reregister" => reregister = true,
+            "--hash-given" => hash_given = true,
+            "--sigs-given" => sigs_given = true,
             "--gc" => op = Some("gc".into()),
             "--delete" => op = Some("delete".into()),
             "--optimise" | "--optimize" => op = Some("optimise".into()),
@@ -433,7 +445,7 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: nix-store [-r|--realise | -q|--query | --add | --add-fixed | --dump | --restore | --gc | --delete | --optimise | --verify | --generate-binary-cache-key | --sign-path] [ARGS...]"
+                    "Usage: nix-store [-r|--realise | -q|--query | --add | --add-fixed | --dump | --restore | --load-db | --dump-db | --register-validity | --gc | --delete | --optimise | --verify | --generate-binary-cache-key | --sign-path] [ARGS...]"
                 );
                 return Ok(());
             }
@@ -500,6 +512,92 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
             .map_err(|e| io::Error::other(e.to_string()))?;
             Ok::<_, io::Error>(())
         })?;
+        return Ok(());
+    }
+
+    if op == "load-db" || op == "register-validity" {
+        let cfg = opts.build_config()?;
+        nix_compat::store_path::set_global_store_dir(&cfg.logical_store_dir);
+        let db = rnix_local_store::db::NixDb::open(&cfg.state_dir.join("db"))?;
+        let stdin = io::stdin();
+        let mut records = parse_validity_records(
+            io::BufReader::new(stdin.lock()),
+            &cfg.store_dir,
+            hash_given,
+            sigs_given,
+        )?;
+        if !reregister && !records.is_empty() {
+            let candidate_paths: Vec<StorePath> =
+                records.iter().map(|r| r.store_path.clone()).collect();
+            let existing = db.query_valid_paths_set(&candidate_paths)?;
+            records.retain(|r| !existing.contains(&r.store_path));
+        }
+        db.register_valid_paths_batch(&records)?;
+        return Ok(());
+    }
+
+    if op == "dump-db" {
+        let cfg = opts.build_config()?;
+        nix_compat::store_path::set_global_store_dir(&cfg.logical_store_dir);
+        let db = rnix_local_store::db::NixDb::open(&cfg.state_dir.join("db"))?;
+        let targets: Vec<StorePath> = if positionals.is_empty() {
+            db.query_all_valid_paths()?
+        } else {
+            positionals
+                .iter()
+                .map(|p| {
+                    StorePath::from_absolute_path(p.as_bytes()).or_else(|e| {
+                        let canon = std::fs::canonicalize(p).map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("invalid store path '{p}': {e}"),
+                            )
+                        })?;
+                        let canon_s = canon.to_string_lossy();
+                        StorePath::from_absolute_path(canon_s.as_bytes()).map_err(|e2| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("invalid store path '{canon_s}': {e2}"),
+                            )
+                        })
+                    })
+                })
+                .collect::<io::Result<Vec<_>>>()?
+        };
+
+        let stdout = io::stdout();
+        let mut out = io::BufWriter::new(stdout.lock());
+        for sp in &targets {
+            let Some(rec) = db.query_path_info(sp)? else {
+                if !positionals.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("path '{}' is not valid", sp.to_absolute_path()),
+                    ));
+                }
+                continue;
+            };
+            writeln!(out, "{}", rec.store_path.to_absolute_path())?;
+            writeln!(
+                out,
+                "sha256:{}",
+                data_encoding::HEXLOWER.encode(&rec.nar_sha256)
+            )?;
+            writeln!(out, "{}", rec.nar_size)?;
+            writeln!(
+                out,
+                "{}",
+                rec.deriver
+                    .as_ref()
+                    .map(|d| d.to_absolute_path())
+                    .unwrap_or_default()
+            )?;
+            writeln!(out, "{}", rec.references.len())?;
+            for r in &rec.references {
+                writeln!(out, "{}", r.to_absolute_path())?;
+            }
+        }
+        out.flush()?;
         return Ok(());
     }
 
@@ -833,6 +931,159 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+fn read_trimmed_line(reader: &mut impl io::BufRead) -> io::Result<Option<String>> {
+    let mut buf = String::new();
+    let n = reader.read_line(&mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    Ok(Some(buf.trim_end_matches(['\r', '\n']).to_string()))
+}
+
+fn read_required_line(reader: &mut impl io::BufRead, field: &str) -> io::Result<String> {
+    read_trimmed_line(reader)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("unexpected EOF while reading {field}"),
+        )
+    })
+}
+
+/// Parse Nix path registration records from `nix-store --load-db` or `--register-validity` stdin.
+fn parse_validity_records(
+    mut reader: impl io::BufRead,
+    store_dir: &Path,
+    hash_given: bool,
+    sigs_given: bool,
+) -> io::Result<Vec<rnix_local_store::db::DbPathRecord>> {
+    let mut records = Vec::new();
+    loop {
+        let Some(path_line) = read_trimmed_line(&mut reader)? else {
+            break;
+        };
+        let path_str = path_line.trim();
+        if path_str.is_empty() {
+            continue;
+        }
+        let store_path = StorePath::from_absolute_path(path_str.as_bytes()).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid store path '{path_str}': {e}"),
+            )
+        })?;
+
+        let (nar_sha256, nar_size) = if hash_given {
+            let hash_line = read_required_line(&mut reader, "NAR hash")?;
+            let hash_str = hash_line.trim();
+            let nix_hash = NixHash::from_str(hash_str, Some(HashAlgo::Sha256)).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid SHA-256 hash '{hash_str}' for {store_path}: {e}"),
+                )
+            })?;
+            let NixHash::Sha256(digest) = nix_hash else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("expected sha256 hash for {store_path}"),
+                ));
+            };
+            let size_line = read_required_line(&mut reader, "NAR size")?;
+            let size_str = size_line.trim();
+            let nar_size = size_str.parse::<u64>().map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid NAR size '{size_str}' for {store_path}: {e}"),
+                )
+            })?;
+            (digest, nar_size)
+        } else {
+            let disk_path = store_dir.join(store_path.to_string());
+            let scan = snix_store::nar::scan_and_hash_path_sync(
+                &disk_path,
+                &[],
+                snix_store::nar::DiskExtraHash::None,
+            )?;
+            (scan.nar_sha256, scan.nar_size)
+        };
+
+        let deriver_line = read_required_line(&mut reader, "deriver")?;
+        let deriver_str = deriver_line.trim();
+        let deriver = if deriver_str.is_empty() {
+            None
+        } else {
+            Some(
+                StorePath::from_absolute_path(deriver_str.as_bytes()).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid deriver path '{deriver_str}': {e}"),
+                    )
+                })?,
+            )
+        };
+
+        let nr_refs_line = read_required_line(&mut reader, "reference count")?;
+        let nr_refs_str = nr_refs_line.trim();
+        let nr_refs = nr_refs_str.parse::<usize>().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid reference count '{nr_refs_str}' for {store_path}: {e}"),
+            )
+        })?;
+        let mut references = Vec::with_capacity(nr_refs);
+        let mut seen_refs = std::collections::HashSet::with_capacity(nr_refs);
+        for _ in 0..nr_refs {
+            let ref_line = read_required_line(&mut reader, "reference path")?;
+            let ref_str = ref_line.trim();
+            let ref_sp = StorePath::from_absolute_path(ref_str.as_bytes()).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid reference path '{ref_str}': {e}"),
+                )
+            })?;
+            if seen_refs.insert(ref_sp.clone()) {
+                references.push(ref_sp);
+            }
+        }
+
+        let mut signatures = Vec::new();
+        if sigs_given {
+            let nr_sigs_line = read_required_line(&mut reader, "signature count")?;
+            let nr_sigs_str = nr_sigs_line.trim();
+            let nr_sigs = nr_sigs_str.parse::<usize>().map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid signature count '{nr_sigs_str}' for {store_path}: {e}"),
+                )
+            })?;
+            for _ in 0..nr_sigs {
+                let sig_line = read_required_line(&mut reader, "signature")?;
+                let sig_str = sig_line.trim();
+                let sig =
+                    nix_compat::narinfo::Signature::<String>::parse(sig_str).map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid signature '{sig_str}': {e}"),
+                        )
+                    })?;
+                signatures.push(sig);
+            }
+        }
+
+        records.push(rnix_local_store::db::DbPathRecord {
+            store_path,
+            nar_sha256,
+            nar_size,
+            registration_time: 0,
+            deriver,
+            ultimate: false,
+            signatures,
+            ca: None,
+            references,
+        });
+    }
+    Ok(records)
+}
+
 /// `nix-hash` drop-in CLI.
 pub fn run_nix_hash(args: &[String]) -> io::Result<()> {
     let mut explicit_algo: Option<HashAlgo> = None;
@@ -962,8 +1213,14 @@ pub fn run_nix_env(args: &[String]) -> io::Result<()> {
             let target = positionals.first().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "nix-env --set requires a path")
             })?;
+            let resolved_target = if StorePath::from_absolute_path(target.as_bytes()).is_ok() {
+                PathBuf::from(target)
+            } else {
+                std::fs::canonicalize(target).unwrap_or_else(|_| PathBuf::from(target))
+            };
+            let resolved_target_str = resolved_target.to_string_lossy();
             if opts.store_override.is_some()
-                && let Ok(target_sp) = StorePath::from_absolute_path(target.as_bytes())
+                && let Ok(target_sp) = StorePath::from_absolute_path(resolved_target_str.as_bytes())
             {
                 let default_cfg = rnix_local_store::config::FullNixConfig::load_default();
                 let target_entry = target_sp.to_string();
@@ -1024,7 +1281,7 @@ pub fn run_nix_env(args: &[String]) -> io::Result<()> {
                     ));
                 }
             }
-            let generation = profiles::create_generation(&profile_path, Path::new(target))?;
+            let generation = profiles::create_generation(&profile_path, &resolved_target)?;
             eprintln!(
                 "created generation {} -> {}",
                 generation.number,

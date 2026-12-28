@@ -366,7 +366,7 @@ let
   # ダークは DarkTheme= が持つ (fcitx5 が自分で切り替える組。下の注記)。
   kvantumConfig = pkgs.writeText "kvantum-ringo.kvconfig" ''
     [General]
-    theme=RingoLight
+    theme=RingoDark
   '';
 
   # qt5ct / qt6ct 共通の設定。style を明示するのは、qt6 が
@@ -386,7 +386,7 @@ let
   qtctConfig = pkgs.writeText "qtct-ringo.conf" ''
     [Appearance]
     style=kvantum
-    icon_theme=Ringo-Icons-Light
+    icon_theme=Ringo-Icons-Dark
     standard_dialogs=xdgdesktopportal
   '';
 

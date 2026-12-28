@@ -1,7 +1,8 @@
-//! Floating macOS Liquid Glass desktop panels & dialogs (`Layer::Overlay`):
+//! Floating macOS Liquid Glass desktop panels & dialogs (`Layer::Overlay`) and
+//! movable `WidgetEditorOverlay` (`xdg_toplevel`):
 //! - `ViewOptionsPanel`: 「デスクトップ」表示オプション (live icon size, grid spacing,
 //!   text size, label position, item info, previews, stacks, sort order, special icons).
-//! - `WidgetEditorOverlay`: 「ウィジェットを編集…」 gallery + active widget manager
+//! - `WidgetEditorOverlay`: 「ウィジェットを編集…」 movable gallery + active widget manager
 //!   (add/remove/resize/reposition widgets, persist to dconf, live-refresh `WidgetsWindow`).
 //! - `RenameDialog`: inline macOS Liquid Glass file/folder rename modal.
 //! - `GetInfoDialog`: fallback macOS Get Info inspector if `files-rs --properties` is unavailable.
@@ -9,13 +10,19 @@
 use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::app_launcher_widget::{
+    auto_arrange_now, compute_responsive_layout, delete_launcher_config, list_launcher_apps,
+    load_launcher_config, load_usage_scores, save_launcher_config, LauncherAppScope,
+    LauncherArrangeMode, LauncherGridMetrics, LAUNCHER_MIN_H, LAUNCHER_MIN_W,
+};
 use crate::desktop::state::{
     find_free_widget_slot, format_bytes_ja, format_timestamp_ja, rename_item, save_widget_layout,
     save_world_zones, split_name_ext, summarize_directory, DesktopViewSettings, LabelPosition,
@@ -24,7 +31,8 @@ use crate::desktop::state::{
 use crate::glass::{make_dynamic_glass_backdrop, GlassBackdropCache};
 use crate::panel::PANEL_HEIGHT;
 use crate::widgets::{
-    load_widget_layout, load_world_zones, move_widget_freely, resize_widget_in_layout,
+    compute_widget_geometry, load_widget_layout, load_world_zones, move_widget_freely,
+    resize_widget_custom_in_layout, resize_widget_in_layout, resize_widget_rect_in_layout,
     snap_widget_drop, WidgetItem, WidgetWorkArea, CELL_STRIDE,
 };
 
@@ -483,20 +491,652 @@ impl ViewOptionsPanel {
     }
 }
 
-/// Interactive macOS **ウィジェットを編集** Gallery & Layout Editor (`Layer::Overlay`).
+/// Monitor metadata passed to `WidgetEditorOverlay` for multi-monitor switching and sizing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditorMonitorInfo {
+    pub index: usize,
+    pub width: f64,
+    pub height: f64,
+    pub dock_fixed: bool,
+}
+
+/// Computes an appropriately spacious default `(width, height)` for the Widget Editor
+/// scaled to the target monitor dimensions.
+pub fn compute_widget_editor_size(mon_w: f64, mon_h: f64) -> (i32, i32) {
+    let mw = mon_w.max(800.0);
+    let mh = mon_h.max(600.0);
+    let avail_w = (mw - 80.0).max(760.0);
+    let avail_h = (mh - 120.0).max(520.0);
+    let target_w = (mw * 0.65).round().clamp(980.0, 1360.0).min(avail_w);
+    let target_h = (mh * 0.74).round().clamp(640.0, 880.0).min(avail_h);
+    (target_w as i32, target_h as i32)
+}
+
+/// Computes the minimum root content `(width, height)` for the Widget Editor.
+pub fn compute_widget_editor_min_size(mon_w: f64, mon_h: f64) -> (i32, i32) {
+    let (win_w, win_h) = compute_widget_editor_size(mon_w, mon_h);
+    ((win_w - 28).clamp(740, 940), (win_h - 26).clamp(480, 580))
+}
+
+/// Computes the left pane width (active widgets list) proportional to the editor window width.
+pub fn compute_widget_editor_left_pane_width(win_w: i32) -> i32 {
+    let panel_w = (win_w - 28).max(740);
+    ((panel_w as f64 * 0.40).round() as i32).clamp(420, 510)
+}
+
+fn set_active_classes(widget: &impl IsA<gtk::Widget>, active: bool) {
+    if active {
+        widget.add_css_class("active");
+        widget.add_css_class("ringo-chip-active");
+    } else {
+        widget.remove_css_class("active");
+        widget.remove_css_class("ringo-chip-active");
+    }
+}
+
+fn format_widget_size_ja(item: &WidgetItem) -> String {
+    match item.size.as_str() {
+        "medium" => "中".to_string(),
+        "large" => "大".to_string(),
+        "full" => "全範囲".to_string(),
+        "custom" => format!(
+            "{}×{}",
+            item.width.unwrap_or(320.0).round() as i32,
+            item.height.unwrap_or(320.0).round() as i32
+        ),
+        _ => "小".to_string(),
+    }
+}
+
+/// Movable macOS **ウィジェットを編集** Gallery & Layout Editor (`xdg_toplevel`).
 #[derive(Clone)]
 pub struct WidgetEditorOverlay {
     window: gtk::ApplicationWindow,
     content_slot: gtk::Box,
-    backdrop: gtk::DrawingArea,
+    root: gtk::Box,
+    monitor_bar: gtk::Box,
+    align_btn: gtk::Button,
+    auto_align_switch: gtk::Switch,
+    style_btn_default: gtk::Button,
+    style_btn_pixel: gtk::Button,
+    left_pane: gtk::Box,
+    left_count_badge: gtk::Label,
+    left_scroll: gtk::ScrolledWindow,
+    left_list_box: gtk::Box,
+    right_pane: gtk::Box,
+    right_scroll: gtk::ScrolledWindow,
+    right_flow: gtk::FlowBox,
     mon_dims: Rc<Cell<(f64, f64)>>,
-    bottom_inset: Rc<Cell<f64>>,
     active_monitor_idx: Rc<Cell<usize>>,
     dock_fixed: Rc<Cell<bool>>,
+    monitors: Rc<RefCell<Vec<EditorMonitorInfo>>>,
     auto_align: Rc<Cell<bool>>,
+    widget_style: Rc<RefCell<String>>,
+    syncing_controls: Rc<Cell<bool>>,
+    expanded_launchers: Rc<RefCell<HashSet<String>>>,
+    auto_expanded_once: Rc<RefCell<HashSet<String>>>,
+    pending_save: Rc<RefCell<Option<(glib::SourceId, Vec<WidgetItem>)>>>,
+    cached_layout: Rc<RefCell<Vec<WidgetItem>>>,
+    cached_zones: Rc<RefCell<Vec<String>>>,
     on_widgets_updated: Rc<dyn Fn(Vec<WidgetItem>, Vec<String>)>,
     on_align_now: Rc<dyn Fn(usize)>,
     on_toggle_auto_align: Rc<dyn Fn(bool)>,
+    on_change_widget_style: Rc<dyn Fn(String)>,
+    on_focus_existing: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+}
+
+fn flush_save_slot(slot: &Rc<RefCell<Option<(glib::SourceId, Vec<WidgetItem>)>>>) {
+    if let Some((src, layout)) = slot.borrow_mut().take() {
+        src.remove();
+        let _ = save_widget_layout(&layout);
+    }
+}
+
+fn format_launcher_size_readout(w: f64, h: f64, max_w: f64, max_h: f64) -> String {
+    let m = LauncherGridMetrics::compute(w, h, false);
+    format!(
+        "現在 {}×{} px（{}列×{}行・最大 {}×{} px）",
+        w.round() as i32,
+        h.round() as i32,
+        m.cols,
+        m.rows,
+        max_w.round() as i32,
+        max_h.round() as i32
+    )
+}
+
+impl WidgetEditorOverlay {
+    fn flush_pending_save(&self) {
+        flush_save_slot(&self.pending_save);
+    }
+
+    fn append_inline_launcher_settings(
+        &self,
+        card: &gtk::Box,
+        item: &WidgetItem,
+        size_badge: &gtk::Label,
+        size_btns: &[gtk::Button],
+        auto_expand_this: bool,
+    ) {
+        let (cur_mw, cur_mh) = self.mon_dims.get();
+        let cur_dock = self.dock_fixed.get();
+        let area = WidgetWorkArea::compute(cur_mw, cur_mh, cur_dock);
+        let min_w = LAUNCHER_MIN_W.min(area.usable_w).max(1.0);
+        let min_h = LAUNCHER_MIN_H.min(area.usable_h).max(1.0);
+        let max_w = area.usable_w.max(min_w);
+        let max_h = area.usable_h.max(min_h);
+        let (cur_px, cur_py, cur_w, cur_h) = compute_widget_geometry(item, cur_mw, cur_mh, cur_dock);
+        let wid = item.id.clone();
+
+        if auto_expand_this {
+            self.expanded_launchers.borrow_mut().insert(wid.clone());
+        }
+        let is_expanded = self.expanded_launchers.borrow().contains(&wid);
+
+        let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+        sep.add_css_class("ringo-we-card-sep");
+        card.append(&sep);
+
+        let exp_btn = gtk::Button::new();
+        exp_btn.add_css_class("ringo-we-expander-btn");
+        exp_btn.set_has_frame(false);
+        let exp_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let exp_lbl = gtk::Label::new(Some("ランチャーの詳細設定"));
+        exp_lbl.set_xalign(0.0);
+        exp_lbl.set_hexpand(true);
+        let exp_chev = gtk::Image::from_icon_name(if is_expanded {
+            "pan-down-symbolic"
+        } else {
+            "pan-end-symbolic"
+        });
+        exp_chev.set_pixel_size(14);
+        exp_row.append(&exp_lbl);
+        exp_row.append(&exp_chev);
+        exp_btn.set_child(Some(&exp_row));
+        card.append(&exp_btn);
+
+        let revealer = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideDown)
+            .transition_duration(160)
+            .reveal_child(is_expanded)
+            .build();
+
+        {
+            let exp_set = self.expanded_launchers.clone();
+            let wid_e = wid.clone();
+            let rev_c = revealer.clone();
+            let chev_c = exp_chev.clone();
+            exp_btn.connect_clicked(move |_| {
+                let mut guard = exp_set.borrow_mut();
+                let next_open = if guard.contains(&wid_e) {
+                    guard.remove(&wid_e);
+                    false
+                } else {
+                    guard.insert(wid_e.clone());
+                    true
+                };
+                rev_c.set_reveal_child(next_open);
+                chev_c.set_icon_name(Some(if next_open {
+                    "pan-down-symbolic"
+                } else {
+                    "pan-end-symbolic"
+                }));
+            });
+        }
+
+        let det_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        det_box.set_margin_top(6);
+
+        let cur_w_rc = Rc::new(Cell::new(cur_w));
+        let cur_h_rc = Rc::new(Cell::new(cur_h));
+
+        let top_info_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let size_readout = gtk::Label::new(Some(&format_launcher_size_readout(
+            cur_w, cur_h, max_w, max_h,
+        )));
+        size_readout.add_css_class("ringo-muted");
+        size_readout.set_xalign(0.0);
+        size_readout.set_hexpand(true);
+        size_readout.set_ellipsize(pango::EllipsizeMode::End);
+
+        let max_btn = gtk::Button::with_label("全範囲に最大化");
+        max_btn.add_css_class("ringo-we-action-btn");
+        max_btn.set_has_frame(false);
+        {
+            let ed = self.clone();
+            let wid_m = wid.clone();
+            max_btn.connect_clicked(move |_| {
+                ed.flush_pending_save();
+                let mut next = load_widget_layout();
+                let zn = load_world_zones();
+                let (mw, mh) = ed.mon_dims.get();
+                let dock = ed.dock_fixed.get();
+                if resize_widget_in_layout(
+                    &mut next,
+                    &wid_m,
+                    "full",
+                    ed.auto_align.get(),
+                    mw,
+                    mh,
+                    dock,
+                ) {
+                    ed.commit_layout(next, zn);
+                }
+            });
+        }
+        top_info_row.append(&size_readout);
+        top_info_row.append(&max_btn);
+        det_box.append(&top_info_row);
+
+        // Quick shape preset buttons (full width, full height, wide bar, vertical bar, full area).
+        let quick_flow = gtk::FlowBox::new();
+        quick_flow.set_selection_mode(gtk::SelectionMode::None);
+        quick_flow.set_min_children_per_line(2);
+        quick_flow.set_max_children_per_line(5);
+        quick_flow.set_row_spacing(4);
+        quick_flow.set_column_spacing(4);
+        {
+            enum QuickShape {
+                FullWidth,
+                FullHeight,
+                Custom(f64, f64),
+                FullArea,
+            }
+            for (lbl, shape) in [
+                ("横いっぱい", QuickShape::FullWidth),
+                ("縦いっぱい", QuickShape::FullHeight),
+                ("横長バー", QuickShape::Custom(720.0, 120.0)),
+                ("縦長バー", QuickShape::Custom(184.0, 536.0)),
+                ("全範囲", QuickShape::FullArea),
+            ] {
+                let btn = gtk::Button::with_label(lbl);
+                btn.add_css_class("ringo-we-action-btn");
+                btn.add_css_class("compact");
+                btn.set_has_frame(false);
+                let ed = self.clone();
+                let wid_q = wid.clone();
+                let cw_q = cur_w_rc.clone();
+                let ch_q = cur_h_rc.clone();
+                btn.connect_clicked(move |_| {
+                    ed.flush_pending_save();
+                    let mut next = load_widget_layout();
+                    let zn = load_world_zones();
+                    let (mw, mh) = ed.mon_dims.get();
+                    let dock = ed.dock_fixed.get();
+                    let q_area = WidgetWorkArea::compute(mw, mh, dock);
+                    let (latest_px, latest_py) = next
+                        .iter()
+                        .find(|w| w.id == wid_q)
+                        .map(|w| {
+                            let (px, py, _, _) = compute_widget_geometry(w, mw, mh, dock);
+                            (px, py)
+                        })
+                        .unwrap_or((cur_px, cur_py));
+                    let changed = match shape {
+                        QuickShape::FullWidth => resize_widget_rect_in_layout(
+                            &mut next,
+                            &wid_q,
+                            q_area.left,
+                            latest_py,
+                            q_area.usable_w,
+                            ch_q.get(),
+                            ed.auto_align.get(),
+                            mw,
+                            mh,
+                            dock,
+                        ),
+                        QuickShape::FullHeight => resize_widget_rect_in_layout(
+                            &mut next,
+                            &wid_q,
+                            latest_px,
+                            q_area.top,
+                            cw_q.get(),
+                            q_area.usable_h,
+                            ed.auto_align.get(),
+                            mw,
+                            mh,
+                            dock,
+                        ),
+                        QuickShape::Custom(tw, th) => resize_widget_custom_in_layout(
+                            &mut next,
+                            &wid_q,
+                            tw,
+                            th,
+                            ed.auto_align.get(),
+                            mw,
+                            mh,
+                            dock,
+                        ),
+                        QuickShape::FullArea => resize_widget_in_layout(
+                            &mut next,
+                            &wid_q,
+                            "full",
+                            ed.auto_align.get(),
+                            mw,
+                            mh,
+                            dock,
+                        ),
+                    };
+                    if changed {
+                        ed.commit_layout(next, zn);
+                    }
+                });
+                let fc = gtk::FlowBoxChild::new();
+                fc.set_focusable(false);
+                fc.set_child(Some(&btn));
+                quick_flow.insert(&fc, -1);
+            }
+        }
+        det_box.append(&quick_flow);
+
+        let pending_resize: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+        let last_dispatch: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+        let syncing_size = Rc::new(Cell::new(false));
+
+        let w_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, min_w, max_w, 4.0);
+        w_scale.add_css_class("ringo-mac-slider");
+        w_scale.set_hexpand(true);
+        w_scale.set_draw_value(false);
+        w_scale.set_value(cur_w.clamp(min_w, max_w));
+
+        let w_spin = gtk::SpinButton::with_range(min_w, max_w, 1.0);
+        w_spin.add_css_class("ringo-we-spin");
+        w_spin.set_digits(0);
+        w_spin.set_numeric(true);
+        w_spin.set_width_chars(4);
+        w_spin.set_value(cur_w.clamp(min_w, max_w));
+
+        let h_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, min_h, max_h, 4.0);
+        h_scale.add_css_class("ringo-mac-slider");
+        h_scale.set_hexpand(true);
+        h_scale.set_draw_value(false);
+        h_scale.set_value(cur_h.clamp(min_h, max_h));
+
+        let h_spin = gtk::SpinButton::with_range(min_h, max_h, 1.0);
+        h_spin.add_css_class("ringo-we-spin");
+        h_spin.set_digits(0);
+        h_spin.set_numeric(true);
+        h_spin.set_width_chars(4);
+        h_spin.set_value(cur_h.clamp(min_h, max_h));
+
+        let schedule_live_resize: Rc<dyn Fn(f64, f64)> = {
+            let ed = self.clone();
+            let wid_c = wid.clone();
+            let cw_rc = cur_w_rc.clone();
+            let ch_rc = cur_h_rc.clone();
+            let ro = size_readout.clone();
+            let badge_c = size_badge.clone();
+            let btns_c = size_btns.to_vec();
+            let pend = pending_resize.clone();
+            let last_disp = last_dispatch.clone();
+            Rc::new(move |nw_raw: f64, nh_raw: f64| {
+                let nw = nw_raw.clamp(min_w, max_w).round();
+                let nh = nh_raw.clamp(min_h, max_h).round();
+                cw_rc.set(nw);
+                ch_rc.set(nh);
+                let nw_i = nw as i32;
+                let nh_i = nh as i32;
+                ro.set_text(&format_launcher_size_readout(nw, nh, max_w, max_h));
+                badge_c.set_text(&format!("{nw_i}×{nh_i}"));
+                for b in &btns_c {
+                    set_active_classes(b, false);
+                }
+
+                let dispatch_live: Rc<dyn Fn()> = {
+                    let ed2 = ed.clone();
+                    let wid2 = wid_c.clone();
+                    let cw_t = cw_rc.clone();
+                    let ch_t = ch_rc.clone();
+                    let ld_c = last_disp.clone();
+                    Rc::new(move || {
+                        ld_c.set(Some(Instant::now()));
+                        let mut next = {
+                            let cached = ed2.cached_layout.borrow();
+                            if cached.is_empty() {
+                                drop(cached);
+                                load_widget_layout()
+                            } else {
+                                cached.clone()
+                            }
+                        };
+                        let zn = {
+                            let cached = ed2.cached_zones.borrow();
+                            if cached.is_empty() {
+                                drop(cached);
+                                load_world_zones()
+                            } else {
+                                cached.clone()
+                            }
+                        };
+                        let (mw, mh) = ed2.mon_dims.get();
+                        let dock = ed2.dock_fixed.get();
+                        if resize_widget_custom_in_layout(
+                            &mut next,
+                            &wid2,
+                            cw_t.get(),
+                            ch_t.get(),
+                            ed2.auto_align.get(),
+                            mw,
+                            mh,
+                            dock,
+                        ) {
+                            ed2.commit_layout_live(next, zn);
+                        }
+                    })
+                };
+
+                const THROTTLE_MS: u64 = 24;
+                let elapsed = last_disp.get().map(|t| t.elapsed());
+                if elapsed.is_none_or(|d| d >= Duration::from_millis(THROTTLE_MS))
+                    && pend.borrow().is_none()
+                {
+                    dispatch_live();
+                } else if pend.borrow().is_none() {
+                    let rem_ms = elapsed
+                        .map(|d| THROTTLE_MS.saturating_sub(d.as_millis() as u64).max(1))
+                        .unwrap_or(THROTTLE_MS);
+                    let pend2 = pend.clone();
+                    let d2 = Rc::clone(&dispatch_live);
+                    let src = glib::timeout_add_local_once(
+                        Duration::from_millis(rem_ms),
+                        move || {
+                            *pend2.borrow_mut() = None;
+                            d2();
+                        },
+                    );
+                    *pend.borrow_mut() = Some(src);
+                }
+            })
+        };
+
+        // Width row.
+        let w_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let w_lbl = gtk::Label::new(Some("枠の幅"));
+        w_lbl.set_width_chars(6);
+        w_lbl.set_xalign(0.0);
+        {
+            let sync_f = syncing_size.clone();
+            let spin_c = w_spin.clone();
+            let ch_c = cur_h_rc.clone();
+            let apply = schedule_live_resize.clone();
+            w_scale.connect_value_changed(move |sc| {
+                if sync_f.get() {
+                    return;
+                }
+                let nw = sc.value().clamp(min_w, max_w).round();
+                sync_f.set(true);
+                spin_c.set_value(nw);
+                sync_f.set(false);
+                apply(nw, ch_c.get());
+            });
+        }
+        {
+            let sync_f = syncing_size.clone();
+            let scale_c = w_scale.clone();
+            let ch_c = cur_h_rc.clone();
+            let apply = schedule_live_resize.clone();
+            w_spin.connect_value_changed(move |sp| {
+                if sync_f.get() {
+                    return;
+                }
+                let nw = sp.value().clamp(min_w, max_w).round();
+                sync_f.set(true);
+                scale_c.set_value(nw);
+                sync_f.set(false);
+                apply(nw, ch_c.get());
+            });
+        }
+        let w_px_lbl = gtk::Label::new(Some("px"));
+        w_px_lbl.add_css_class("ringo-we-mono-val");
+        w_row.append(&w_lbl);
+        w_row.append(&w_scale);
+        w_row.append(&w_spin);
+        w_row.append(&w_px_lbl);
+        det_box.append(&w_row);
+
+        // Height row.
+        let h_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let h_lbl = gtk::Label::new(Some("枠の高さ"));
+        h_lbl.set_width_chars(6);
+        h_lbl.set_xalign(0.0);
+        {
+            let sync_f = syncing_size.clone();
+            let spin_c = h_spin.clone();
+            let cw_c = cur_w_rc.clone();
+            let apply = schedule_live_resize.clone();
+            h_scale.connect_value_changed(move |sc| {
+                if sync_f.get() {
+                    return;
+                }
+                let nh = sc.value().clamp(min_h, max_h).round();
+                sync_f.set(true);
+                spin_c.set_value(nh);
+                sync_f.set(false);
+                apply(cw_c.get(), nh);
+            });
+        }
+        {
+            let sync_f = syncing_size;
+            let scale_c = h_scale.clone();
+            let cw_c = cur_w_rc.clone();
+            let apply = schedule_live_resize;
+            h_spin.connect_value_changed(move |sp| {
+                if sync_f.get() {
+                    return;
+                }
+                let nh = sp.value().clamp(min_h, max_h).round();
+                sync_f.set(true);
+                scale_c.set_value(nh);
+                sync_f.set(false);
+                apply(cw_c.get(), nh);
+            });
+        }
+        let h_px_lbl = gtk::Label::new(Some("px"));
+        h_px_lbl.add_css_class("ringo-we-mono-val");
+        h_row.append(&h_lbl);
+        h_row.append(&h_scale);
+        h_row.append(&h_spin);
+        h_row.append(&h_px_lbl);
+        det_box.append(&h_row);
+
+        let lcfg = load_launcher_config(&wid);
+
+        det_box.append(&make_switch_row(
+            "よく使うアプリを自動配列",
+            lcfg.arrange_mode == LauncherArrangeMode::FrequentlyUsed,
+            {
+                let wid_f = wid.clone();
+                move |active| {
+                    let mut cfg = load_launcher_config(&wid_f);
+                    cfg.arrange_mode = if active {
+                        LauncherArrangeMode::FrequentlyUsed
+                    } else {
+                        LauncherArrangeMode::Manual
+                    };
+                    cfg.current_page = 0;
+                    save_launcher_config(&wid_f, &cfg);
+                }
+            },
+        ));
+
+        det_box.append(&make_switch_row(
+            "アイコンを自動で隙間詰め",
+            lcfg.auto_arrange,
+            {
+                let wid_a = wid.clone();
+                let cw_a = cur_w_rc.clone();
+                let ch_a = cur_h_rc.clone();
+                move |active| {
+                    let mut cfg = load_launcher_config(&wid_a);
+                    cfg.auto_arrange = active;
+                    if cfg.auto_arrange {
+                        let apps = list_launcher_apps();
+                        let scores = load_usage_scores();
+                        let favs = ringo_ipc::read_ringo_settings().favorite_apps;
+                        let (_, placed) = compute_responsive_layout(
+                            &apps,
+                            &cfg,
+                            cw_a.get(),
+                            ch_a.get(),
+                            &scores,
+                            &favs,
+                        );
+                        auto_arrange_now(&mut cfg, &placed);
+                    }
+                    save_launcher_config(&wid_a, &cfg);
+                }
+            },
+        ));
+
+        det_box.append(&make_switch_row(
+            "枠内に収まる上位のみ表示",
+            lcfg.scope == LauncherAppScope::TopFitOnly,
+            {
+                let wid_s = wid.clone();
+                move |active| {
+                    let mut cfg = load_launcher_config(&wid_s);
+                    cfg.scope = if active {
+                        LauncherAppScope::TopFitOnly
+                    } else {
+                        LauncherAppScope::AllApps
+                    };
+                    cfg.current_page = 0;
+                    save_launcher_config(&wid_s, &cfg);
+                }
+            },
+        ));
+
+        let act_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let pack_btn = gtk::Button::with_label("今すぐアイコンを整列");
+        pack_btn.add_css_class("ringo-we-action-btn");
+        pack_btn.set_has_frame(false);
+        {
+            let wid_p = wid;
+            let cur_w_p = cur_w_rc;
+            let cur_h_p = cur_h_rc;
+            pack_btn.connect_clicked(move |_| {
+                let mut cfg = load_launcher_config(&wid_p);
+                let apps = list_launcher_apps();
+                let scores = load_usage_scores();
+                let favs = ringo_ipc::read_ringo_settings().favorite_apps;
+                let (_, placed) = compute_responsive_layout(
+                    &apps,
+                    &cfg,
+                    cur_w_p.get(),
+                    cur_h_p.get(),
+                    &scores,
+                    &favs,
+                );
+                auto_arrange_now(&mut cfg, &placed);
+                save_launcher_config(&wid_p, &cfg);
+            });
+        }
+        act_row.append(&pack_btn);
+        det_box.append(&act_row);
+
+        revealer.set_child(Some(&det_box));
+        card.append(&revealer);
+    }
 }
 
 struct WidgetCatalogEntry {
@@ -528,7 +1168,7 @@ const WIDGET_CATALOG: &[WidgetCatalogEntry] = &[
     WidgetCatalogEntry {
         kind: "weather",
         title: "天気",
-        desc: "東京の現在の気温と天気コンディション",
+        desc: "設定した地域の現在の気温と天気コンディション",
         icon: "weather-few-clouds-symbolic",
     },
     WidgetCatalogEntry {
@@ -555,6 +1195,12 @@ const WIDGET_CATALOG: &[WidgetCatalogEntry] = &[
         desc: "設定銘柄の市況チャート",
         icon: "office-chart-line-symbolic",
     },
+    WidgetCatalogEntry {
+        kind: "app-launcher",
+        title: "アプリランチャー",
+        desc: "枠内にアプリアイコンをiPhone風に整列・起動",
+        icon: "view-grid-symbolic",
+    },
 ];
 
 const WORLD_CITY_PRESETS: &[(&str, &str)] = &[
@@ -569,57 +1215,327 @@ const WORLD_CITY_PRESETS: &[(&str, &str)] = &[
 impl WidgetEditorOverlay {
     pub fn new(
         app: &gtk::Application,
-        glass_cache: GlassBackdropCache,
         on_widgets_updated: Rc<dyn Fn(Vec<WidgetItem>, Vec<String>)>,
         auto_align: Rc<Cell<bool>>,
+        widget_style: Rc<RefCell<String>>,
         on_align_now: Rc<dyn Fn(usize)>,
         on_toggle_auto_align: Rc<dyn Fn(bool)>,
+        on_change_widget_style: Rc<dyn Fn(String)>,
     ) -> Self {
+        let (init_w, init_h) = compute_widget_editor_size(1920.0, 1080.0);
+        let (init_min_w, init_min_h) = compute_widget_editor_min_size(1920.0, 1080.0);
+        let init_left_w = compute_widget_editor_left_pane_width(init_w);
+
         let window = gtk::ApplicationWindow::builder()
             .application(app)
+            .title("ウィジェットを編集")
             .decorated(false)
-            .resizable(false)
-            .css_classes(["ringo-layer"])
+            .resizable(true)
+            .default_width(init_w)
+            .default_height(init_h)
+            .hide_on_close(true)
+            .css_classes(["ringo-layer", "ringo-widget-editor-window"])
             .build();
-
-        window.init_layer_shell();
-        window.set_layer(Layer::Overlay);
-        window.set_namespace(Some("ringo-widget-editor"));
-        window.set_anchor(Edge::Bottom, true);
-        window.set_exclusive_zone(-1);
-        // Outer `.ringo-cc-outer` bottom shadow padding is 18px -> 72 + 18 = 90px visible bottom clearance above fixed Dock.
-        window.set_margin(Edge::Bottom, 72);
-        window.set_keyboard_mode(KeyboardMode::Exclusive);
+        window.remove_css_class("background");
 
         let mon_dims = Rc::new(Cell::new((1920.0, 1080.0)));
-        let bottom_inset = Rc::new(Cell::new(90.0_f64));
-        let dims_bg = Rc::clone(&mon_dims);
-        let inset_bg = Rc::clone(&bottom_inset);
-        let backdrop = make_dynamic_glass_backdrop(glass_cache, 24.0, move |w, h| {
-            let (mw, mh) = dims_bg.get();
-            let sx = ((mw - w) * 0.5).max(0.0);
-            let sy = (mh - h - inset_bg.get()).max(0.0);
-            (sx, sy, mw, mh)
-        });
+        let active_monitor_idx = Rc::new(Cell::new(0));
+        let dock_fixed = Rc::new(Cell::new(true));
+        let monitors = Rc::new(RefCell::new(Vec::new()));
+        let syncing_controls = Rc::new(Cell::new(false));
+        let expanded_launchers = Rc::new(RefCell::new(HashSet::new()));
+        let auto_expanded_once = Rc::new(RefCell::new(HashSet::new()));
+        let pending_save: Rc<RefCell<Option<(glib::SourceId, Vec<WidgetItem>)>>> =
+            Rc::new(RefCell::new(None));
+
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.add_css_class("ringo-desktop-panel");
+        root.add_css_class("ringo-widget-editor-panel");
+        root.set_size_request(init_min_w, init_min_h);
+        root.set_hexpand(true);
+        root.set_vexpand(true);
+
+        // --- Persistent draggable header bar ---
+        let hdr = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        hdr.add_css_class("ringo-widget-editor-header");
+
+        let hdr_badge = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        hdr_badge.add_css_class("ringo-we-icon-badge");
+        hdr_badge.set_valign(gtk::Align::Center);
+        let hdr_icon = gtk::Image::from_icon_name("view-grid-symbolic");
+        hdr_icon.set_pixel_size(18);
+        hdr_icon.set_halign(gtk::Align::Center);
+        hdr_icon.set_valign(gtk::Align::Center);
+        hdr_icon.set_hexpand(true);
+        hdr_badge.append(&hdr_icon);
+
+        let title = gtk::Label::new(Some("ウィジェットを編集"));
+        title.add_css_class("ringo-tile-title");
+        title.set_xalign(0.0);
+
+        let monitor_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        monitor_bar.set_valign(gtk::Align::Center);
+
+        let hdr_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        hdr_spacer.set_hexpand(true);
+
+        let max_btn = gtk::Button::from_icon_name("window-maximize-symbolic");
+        max_btn.add_css_class("ringo-desktop-close-btn");
+        max_btn.set_has_frame(false);
+        max_btn.set_valign(gtk::Align::Center);
+        max_btn.set_tooltip_text(Some("ウィンドウを最大化"));
+        {
+            let win_m = window.clone();
+            max_btn.connect_clicked(move |_| {
+                if win_m.is_maximized() {
+                    win_m.unmaximize();
+                } else {
+                    win_m.maximize();
+                }
+            });
+        }
+        {
+            let mb = max_btn.clone();
+            window.connect_maximized_notify(move |w| {
+                if w.is_maximized() {
+                    mb.set_icon_name("window-restore-symbolic");
+                    mb.set_tooltip_text(Some("元のサイズに戻す"));
+                } else {
+                    mb.set_icon_name("window-maximize-symbolic");
+                    mb.set_tooltip_text(Some("ウィンドウを最大化"));
+                }
+            });
+        }
+
+        let done_btn = gtk::Button::with_label("完了");
+        done_btn.add_css_class("ringo-accent-btn");
+        done_btn.set_has_frame(false);
+        done_btn.set_valign(gtk::Align::Center);
+        {
+            let win_d = window.clone();
+            let ps_d = pending_save.clone();
+            done_btn.connect_clicked(move |_| {
+                flush_save_slot(&ps_d);
+                win_d.set_visible(false);
+            });
+        }
+
+        hdr.append(&hdr_badge);
+        hdr.append(&title);
+        hdr.append(&monitor_bar);
+        hdr.append(&hdr_spacer);
+        hdr.append(&max_btn);
+        hdr.append(&done_btn);
+
+        let hdr_handle = gtk::WindowHandle::new();
+        hdr_handle.add_css_class("ringo-widget-editor-handle");
+        hdr_handle.set_child(Some(&hdr));
+        root.append(&hdr_handle);
+        root.append(&make_sep());
+
+        // --- Persistent sub-toolbar (Style segmented toggle + Auto-align controls) ---
+        let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        toolbar.add_css_class("ringo-we-toolbar");
+
+        let style_lbl = gtk::Label::new(Some("デザイン"));
+        style_lbl.add_css_class("ringo-muted");
+        style_lbl.set_xalign(0.0);
+
+        let style_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        style_group.add_css_class("ringo-we-seg-group");
+        let style_btn_default = gtk::Button::with_label("デフォルト");
+        style_btn_default.add_css_class("ringo-we-seg-btn");
+        style_btn_default.set_has_frame(false);
+        let style_btn_pixel = gtk::Button::with_label("ピクセルアート");
+        style_btn_pixel.add_css_class("ringo-we-seg-btn");
+        style_btn_pixel.set_has_frame(false);
+        style_group.append(&style_btn_default);
+        style_group.append(&style_btn_pixel);
+
+        for (btn, val) in [
+            (&style_btn_default, ringo_common::widget_style::DEFAULT),
+            (&style_btn_pixel, ringo_common::widget_style::PIXEL_ART),
+        ] {
+            let on_style = on_change_widget_style.clone();
+            let ws_ref = widget_style.clone();
+            let target = val.to_string();
+            btn.connect_clicked(move |_| {
+                if ringo_common::widget_style::normalize(&ws_ref.borrow()) == target {
+                    return;
+                }
+                let cb = on_style.clone();
+                let next_val = target.clone();
+                glib::idle_add_local_once(move || cb(next_val));
+            });
+        }
+
+        let tb_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        tb_spacer.set_hexpand(true);
+
+        let aa_lbl = gtk::Label::new(Some("グリッドに自動整列"));
+        aa_lbl.set_xalign(0.0);
+        let auto_align_switch = gtk::Switch::new();
+        auto_align_switch.set_valign(gtk::Align::Center);
+        auto_align_switch.set_active(auto_align.get());
+        {
+            let syncing = syncing_controls.clone();
+            let on_tog = on_toggle_auto_align.clone();
+            auto_align_switch.connect_state_set(move |_, active| {
+                if syncing.get() {
+                    return glib::Propagation::Proceed;
+                }
+                let on_tog_idle = on_tog.clone();
+                glib::idle_add_local_once(move || on_tog_idle(active));
+                glib::Propagation::Proceed
+            });
+        }
+
+        let align_btn = gtk::Button::with_label("今すぐ自動整列");
+        align_btn.add_css_class("ringo-we-action-btn");
+        align_btn.set_has_frame(false);
+        {
+            let on_al = on_align_now.clone();
+            let active_mon = active_monitor_idx.clone();
+            align_btn.connect_clicked(move |_| on_al(active_mon.get()));
+        }
+
+        toolbar.append(&style_lbl);
+        toolbar.append(&style_group);
+        toolbar.append(&tb_spacer);
+        toolbar.append(&aa_lbl);
+        toolbar.append(&auto_align_switch);
+        toolbar.append(&align_btn);
+        root.append(&toolbar);
+        root.append(&make_sep());
+
+        // --- Persistent 2-pane body ---
+        let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        body.add_css_class("ringo-widget-editor-body");
+        body.set_hexpand(true);
+        body.set_vexpand(true);
+
+        // Left pane: Placed widgets + World clock cities inside one non-overlay scroll area.
+        let left_pane = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        left_pane.add_css_class("ringo-we-pane");
+        left_pane.add_css_class("ringo-we-left-pane");
+        left_pane.set_size_request(init_left_w, -1);
+        left_pane.set_vexpand(true);
+
+        let left_hdr_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let left_hdr = gtk::Label::new(Some("配置中のウィジェット"));
+        left_hdr.add_css_class("ringo-we-section-title");
+        left_hdr.set_xalign(0.0);
+        left_hdr.set_hexpand(true);
+        let left_count_badge = gtk::Label::new(Some("0 個"));
+        left_count_badge.add_css_class("ringo-we-count-badge");
+        left_hdr_row.append(&left_hdr);
+        left_hdr_row.append(&left_count_badge);
+        left_pane.append(&left_hdr_row);
+
+        let left_scroll = gtk::ScrolledWindow::new();
+        left_scroll.add_css_class("ringo-we-scroll");
+        left_scroll.set_overlay_scrolling(false);
+        left_scroll.set_vexpand(true);
+        left_scroll.set_hexpand(true);
+        left_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+
+        let left_list_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        left_list_box.set_margin_end(6);
+        left_list_box.set_margin_bottom(8);
+        left_scroll.set_child(Some(&left_list_box));
+        left_pane.append(&left_scroll);
+        body.append(&left_pane);
+
+        let vsep = gtk::Separator::new(gtk::Orientation::Vertical);
+        vsep.add_css_class("ringo-we-vsep");
+        body.append(&vsep);
+
+        // Right pane: Responsive gallery FlowBox inside a non-overlay scroll area.
+        let right_pane = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        right_pane.add_css_class("ringo-we-pane");
+        right_pane.add_css_class("ringo-we-right-pane");
+        right_pane.set_hexpand(true);
+        right_pane.set_vexpand(true);
+
+        let right_hdr_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let right_hdr = gtk::Label::new(Some("ギャラリーから追加"));
+        right_hdr.add_css_class("ringo-we-section-title");
+        right_hdr.set_xalign(0.0);
+        right_hdr.set_hexpand(true);
+        let right_count_badge =
+            gtk::Label::new(Some(&format!("全 {} 種類", WIDGET_CATALOG.len())));
+        right_count_badge.add_css_class("ringo-we-count-badge");
+        right_hdr_row.append(&right_hdr);
+        right_hdr_row.append(&right_count_badge);
+        right_pane.append(&right_hdr_row);
+
+        let right_scroll = gtk::ScrolledWindow::new();
+        right_scroll.add_css_class("ringo-we-scroll");
+        right_scroll.set_overlay_scrolling(false);
+        right_scroll.set_vexpand(true);
+        right_scroll.set_hexpand(true);
+        right_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+
+        let right_flow = gtk::FlowBox::new();
+        right_flow.add_css_class("ringo-we-gallery-flow");
+        right_flow.set_selection_mode(gtk::SelectionMode::None);
+        right_flow.set_homogeneous(true);
+        right_flow.set_min_children_per_line(1);
+        right_flow.set_max_children_per_line(3);
+        right_flow.set_row_spacing(12);
+        right_flow.set_column_spacing(12);
+        right_flow.set_margin_end(6);
+        right_flow.set_margin_bottom(8);
+        right_flow.set_valign(gtk::Align::Start);
+        right_scroll.set_child(Some(&right_flow));
+        right_pane.append(&right_scroll);
+        body.append(&right_pane);
+
+        root.append(&body);
+        root.append(&make_sep());
+
+        // --- Persistent footer hint bar ---
+        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        footer.add_css_class("ringo-we-footer");
+        let hint_icon = gtk::Image::from_icon_name("dialog-information-symbolic");
+        hint_icon.set_pixel_size(14);
+        let hint_lbl = gtk::Label::new(Some(
+            "ウィジェットはドラッグで移動・アプリランチャーは四辺や四隅のドラッグで自由にサイズ変更（Shift でグリッド吸着）",
+        ));
+        hint_lbl.add_css_class("ringo-we-footer-hint");
+        hint_lbl.set_xalign(0.0);
+        hint_lbl.set_hexpand(true);
+        hint_lbl.set_ellipsize(pango::EllipsizeMode::End);
+        footer.append(&hint_icon);
+        footer.append(&hint_lbl);
+        root.append(&footer);
 
         let content_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let frame = gtk::Overlay::new();
+        content_slot.set_hexpand(true);
+        content_slot.set_vexpand(true);
+        content_slot.append(&root);
+
+        let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
         frame.add_css_class("ringo-desktop-panel-frame");
         frame.set_overflow(gtk::Overflow::Hidden);
-        frame.set_child(Some(&backdrop));
-        frame.add_overlay(&content_slot);
-        frame.set_measure_overlay(&content_slot, true);
+        frame.set_hexpand(true);
+        frame.set_vexpand(true);
+        frame.append(&content_slot);
 
         let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        outer.add_css_class("ringo-cc-outer");
+        outer.add_css_class("ringo-widget-editor-outer");
+        outer.set_hexpand(true);
+        outer.set_vexpand(true);
         outer.append(&frame);
         window.set_child(Some(&outer));
         window.set_visible(false);
 
         let win_esc = window.clone();
+        let ps_esc = pending_save.clone();
         let key = gtk::EventControllerKey::new();
         key.connect_key_pressed(move |_, k, _, _| {
             if k == gdk::Key::Escape {
+                flush_save_slot(&ps_esc);
                 win_esc.set_visible(false);
                 return glib::Propagation::Stop;
             }
@@ -627,44 +1543,140 @@ impl WidgetEditorOverlay {
         });
         window.add_controller(key);
 
+        {
+            let ps_hide = pending_save.clone();
+            window.connect_hide(move |_| {
+                flush_save_slot(&ps_hide);
+            });
+        }
+
         Self {
             window,
             content_slot,
-            backdrop,
+            root,
+            monitor_bar,
+            align_btn,
+            auto_align_switch,
+            style_btn_default,
+            style_btn_pixel,
+            left_pane,
+            left_count_badge,
+            left_scroll,
+            left_list_box,
+            right_pane,
+            right_scroll,
+            right_flow,
             mon_dims,
-            bottom_inset,
-            active_monitor_idx: Rc::new(Cell::new(0)),
-            dock_fixed: Rc::new(Cell::new(true)),
+            active_monitor_idx,
+            dock_fixed,
+            monitors,
             auto_align,
+            widget_style,
+            syncing_controls,
+            expanded_launchers,
+            auto_expanded_once,
+            pending_save,
+            cached_layout: Rc::new(RefCell::new(Vec::new())),
+            cached_zones: Rc::new(RefCell::new(Vec::new())),
             on_widgets_updated,
             on_align_now,
             on_toggle_auto_align,
+            on_change_widget_style,
+            on_focus_existing: Rc::new(RefCell::new(None)),
         }
+    }
+
+    pub fn set_focus_existing_handler(&self, cb: Rc<dyn Fn()>) {
+        *self.on_focus_existing.borrow_mut() = Some(cb);
     }
 
     pub fn refresh_if_visible(&self) {
         if self.window.is_visible() {
             self.rebuild();
-            self.backdrop.queue_draw();
         }
     }
 
-    pub fn open(&self, monitor: &gdk::Monitor, monitor_idx: usize, mon_w: f64, mon_h: f64, dock_fixed: bool) {
-        self.window.set_monitor(Some(monitor));
-        self.mon_dims.set((mon_w.max(1.0), mon_h.max(1.0)));
-        // Visible bottom clearance: 90px above fixed Dock (78px reserve + 12px gap) or 24px when auto-hiding.
-        let visible_bottom = if dock_fixed { 90 } else { 24 };
-        self.window.set_margin(Edge::Bottom, visible_bottom - 18);
-        self.bottom_inset.set(visible_bottom as f64);
-        self.active_monitor_idx.set(monitor_idx);
-        self.dock_fixed.set(dock_fixed);
+    pub fn open(&self, monitor_idx: usize, mon_w: f64, mon_h: f64, dock_fixed: bool) {
+        self.open_with_monitors(
+            monitor_idx,
+            vec![EditorMonitorInfo {
+                index: monitor_idx,
+                width: mon_w,
+                height: mon_h,
+                dock_fixed,
+            }],
+        );
+    }
+
+    pub fn open_with_monitors_focusing(
+        &self,
+        monitor_idx: usize,
+        monitors: Vec<EditorMonitorInfo>,
+        focus_widget_id: Option<&str>,
+    ) {
+        if let Some(wid) = focus_widget_id {
+            self.expanded_launchers.borrow_mut().insert(wid.to_string());
+        }
+        self.open_with_monitors(monitor_idx, monitors);
+    }
+
+    pub fn open_with_monitors(&self, monitor_idx: usize, mut monitors: Vec<EditorMonitorInfo>) {
+        let was_visible = self.window.is_visible();
+        let prev_monitor = self.active_monitor_idx.get();
+
+        if monitors.is_empty() {
+            monitors.push(EditorMonitorInfo {
+                index: monitor_idx,
+                width: 1920.0,
+                height: 1080.0,
+                dock_fixed: true,
+            });
+        }
+        monitors.sort_by_key(|m| m.index);
+        let target = monitors
+            .iter()
+            .find(|m| m.index == monitor_idx)
+            .or_else(|| monitors.first())
+            .cloned()
+            .unwrap();
+
+        *self.monitors.borrow_mut() = monitors;
+        let mon_w = target.width.max(1.0);
+        let mon_h = target.height.max(1.0);
+        self.mon_dims.set((mon_w, mon_h));
+        self.active_monitor_idx.set(target.index);
+        self.dock_fixed.set(target.dock_fixed);
+        self.window.set_title(Some("ウィジェットを編集"));
+
+        let (win_w, win_h) = compute_widget_editor_size(mon_w, mon_h);
+        let (min_w, min_h) = compute_widget_editor_min_size(mon_w, mon_h);
+        let left_w = compute_widget_editor_left_pane_width(win_w);
+        self.root.set_size_request(min_w, min_h);
+        self.left_pane.set_size_request(left_w, -1);
+        if !was_visible && !self.window.is_maximized() {
+            self.window.set_default_size(win_w, win_h);
+        }
+        if !was_visible || prev_monitor != target.index {
+            self.left_scroll.vadjustment().set_value(0.0);
+        }
+        if !was_visible {
+            self.right_scroll.vadjustment().set_value(0.0);
+        }
+
         self.rebuild();
-        self.window.set_visible(true);
+        if !was_visible {
+            self.window.set_visible(true);
+        }
         self.window.present();
-        self.backdrop.queue_draw();
+        if was_visible {
+            if let Some(cb) = self.on_focus_existing.borrow().as_ref().cloned() {
+                cb();
+            }
+        }
     }
 
     pub fn close(&self) {
+        self.flush_pending_save();
         self.window.set_visible(false);
     }
 
@@ -673,167 +1685,288 @@ impl WidgetEditorOverlay {
         (nat.width(), nat.height())
     }
 
-    pub fn refresh_backdrop(&self) {
-        self.backdrop.queue_draw();
+    pub fn window_default_size(&self) -> (i32, i32) {
+        self.window.default_size()
+    }
+
+    pub fn uses_non_overlay_scrollbars(&self) -> bool {
+        !self.left_scroll.is_overlay_scrolling() && !self.right_scroll.is_overlay_scrolling()
+    }
+
+    pub fn pane_bounds(&self) -> Option<((f32, f32, f32, f32), (f32, f32, f32, f32))> {
+        if !self.window.is_mapped()
+            || self.root.width() <= 0
+            || self.left_pane.width() <= 0
+            || self.right_pane.width() <= 0
+        {
+            return None;
+        }
+        let lb = self.left_pane.compute_bounds(&self.root)?;
+        let rb = self.right_pane.compute_bounds(&self.root)?;
+        Some((
+            (lb.x(), lb.y(), lb.width(), lb.height()),
+            (rb.x(), rb.y(), rb.width(), rb.height()),
+        ))
+    }
+
+    pub fn is_layer_window(&self) -> bool {
+        self.window.is_layer_window()
+    }
+
+    pub fn has_window_handle(&self) -> bool {
+        fn find_handle(widget: &gtk::Widget) -> bool {
+            if widget.is::<gtk::WindowHandle>() {
+                return true;
+            }
+            let mut child = widget.first_child();
+            while let Some(c) = child {
+                if find_handle(&c) {
+                    return true;
+                }
+                child = c.next_sibling();
+            }
+            false
+        }
+        find_handle(self.content_slot.upcast_ref())
     }
 
     fn commit_layout(&self, layout: Vec<WidgetItem>, zones: Vec<String>) {
+        self.flush_pending_save();
+        *self.cached_layout.borrow_mut() = layout.clone();
+        *self.cached_zones.borrow_mut() = zones.clone();
         let _ = save_widget_layout(&layout);
         let _ = save_world_zones(&zones);
         (self.on_widgets_updated)(layout, zones);
         self.rebuild();
     }
 
-    fn rebuild(&self) {
-        while let Some(c) = self.content_slot.first_child() {
-            self.content_slot.remove(&c);
+    fn commit_layout_live(&self, layout: Vec<WidgetItem>, zones: Vec<String>) {
+        *self.cached_layout.borrow_mut() = layout.clone();
+        *self.cached_zones.borrow_mut() = zones.clone();
+        (self.on_widgets_updated)(layout.clone(), zones);
+        if let Some((old_src, _)) = self.pending_save.borrow_mut().take() {
+            old_src.remove();
         }
+        let ps = Rc::clone(&self.pending_save);
+        let layout_save = layout.clone();
+        let src = glib::timeout_add_local_once(Duration::from_millis(200), move || {
+            *ps.borrow_mut() = None;
+            let _ = save_widget_layout(&layout_save);
+        });
+        *self.pending_save.borrow_mut() = Some((src, layout));
+    }
+
+    fn rebuild(&self) {
+        self.flush_pending_save();
+        let left_v = self.left_scroll.vadjustment().value();
+        let right_v = self.right_scroll.vadjustment().value();
 
         let layout = load_widget_layout();
         let zones = load_world_zones();
-        let mon_idx = self.active_monitor_idx.get();
-        let on_mon: Vec<WidgetItem> = layout
-            .iter()
-            .filter(|w| w.monitor == mon_idx)
-            .cloned()
-            .collect();
+        *self.cached_layout.borrow_mut() = layout.clone();
+        *self.cached_zones.borrow_mut() = zones.clone();
+        let on_mon = layout.clone();
 
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        root.add_css_class("ringo-desktop-panel");
-        root.set_size_request(780, 420);
+        let all_ids: HashSet<String> = layout.iter().map(|w| w.id.clone()).collect();
+        self.expanded_launchers
+            .borrow_mut()
+            .retain(|id| all_ids.contains(id));
+        self.auto_expanded_once
+            .borrow_mut()
+            .retain(|id| all_ids.contains(id));
 
-        // Header bar.
-        let hdr = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        let title = gtk::Label::new(Some(&format!(
-            "ウィジェットを編集 (ディスプレイ {})",
-            mon_idx + 1
-        )));
-        title.add_css_class("ringo-tile-title");
-        title.set_xalign(0.0);
-        title.set_hexpand(true);
+        // Update persistent header sync badge.
+        while let Some(c) = self.monitor_bar.first_child() {
+            self.monitor_bar.remove(&c);
+        }
+        let mons = self.monitors.borrow().clone();
+        let sync_label = if mons.len() > 1 {
+            format!("全ディスプレイ同期 ({} 台)", mons.len())
+        } else {
+            "全ディスプレイ同期".to_string()
+        };
+        let mon_badge = gtk::Label::new(Some(&sync_label));
+        mon_badge.add_css_class("ringo-we-mon-badge");
+        self.monitor_bar.append(&mon_badge);
 
-        let align_btn = gtk::Button::with_label("自動整列");
-        align_btn.add_css_class("ringo-nc-clear-btn");
-        align_btn.set_has_frame(false);
-        align_btn.set_sensitive(!on_mon.is_empty());
-        {
-            let on_al = self.on_align_now.clone();
-            align_btn.connect_clicked(move |_| on_al(mon_idx));
+        // Update persistent toolbar state.
+        self.align_btn.set_sensitive(!on_mon.is_empty());
+        self.syncing_controls.set(true);
+        let aa = self.auto_align.get();
+        if self.auto_align_switch.is_active() != aa {
+            self.auto_align_switch.set_active(aa);
+        }
+        if self.auto_align_switch.state() != aa {
+            self.auto_align_switch.set_state(aa);
+        }
+        self.syncing_controls.set(false);
+
+        let cur_style = ringo_common::widget_style::normalize(&self.widget_style.borrow());
+        let is_pixel = cur_style == ringo_common::widget_style::PIXEL_ART;
+        set_active_classes(&self.style_btn_default, !is_pixel);
+        set_active_classes(&self.style_btn_pixel, is_pixel);
+
+        // Rebuild left pane list contents.
+        self.left_count_badge
+            .set_text(&format!("{} 個", on_mon.len()));
+        while let Some(c) = self.left_list_box.first_child() {
+            self.left_list_box.remove(&c);
         }
 
-        let done_btn = gtk::Button::with_label("完了");
-        done_btn.add_css_class("ringo-accent-btn");
-        done_btn.set_has_frame(false);
-        let win_d = self.window.clone();
-        done_btn.connect_clicked(move |_| win_d.set_visible(false));
-        hdr.append(&title);
-        hdr.append(&align_btn);
-        hdr.append(&done_btn);
-        root.append(&hdr);
-
-        root.append(&make_sep());
-
-        let columns = gtk::Box::new(gtk::Orientation::Horizontal, 14);
-        columns.set_vexpand(true);
-
-        // --- Left column: Currently placed widgets on this monitor ---
-        let left_col = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        left_col.set_size_request(300, -1);
-        let left_hdr = gtk::Label::new(Some("配置中のウィジェット"));
-        left_hdr.add_css_class("ringo-cc-section-title");
-        left_hdr.set_xalign(0.0);
-        left_col.append(&left_hdr);
-
-        let auto_align_row = make_switch_row("グリッドに自動整列", self.auto_align.get(), {
-            let on_tog = self.on_toggle_auto_align.clone();
-            move |active| {
-                let on_tog_idle = on_tog.clone();
-                glib::idle_add_local_once(move || on_tog_idle(active));
-            }
-        });
-        left_col.append(&auto_align_row);
-
-        let drag_hint = gtk::Label::new(Some(
-            "デスクトップ上で直接ドラッグ＆ドロップして自由に移動できます（Shift でグリッド吸着）",
-        ));
-        drag_hint.add_css_class("ringo-tile-sub");
-        drag_hint.set_wrap(true);
-        drag_hint.set_xalign(0.0);
-        left_col.append(&drag_hint);
-
-        let placed_scroll = gtk::ScrolledWindow::new();
-        placed_scroll.set_vexpand(true);
-        placed_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        let placed_list = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let mut kind_counts: HashMap<String, usize> = HashMap::new();
+        for w in &on_mon {
+            *kind_counts.entry(w.kind.clone()).or_insert(0) += 1;
+        }
 
         if on_mon.is_empty() {
-            let empty = gtk::Label::new(Some("このディスプレイにはウィジェットがありません"));
-            empty.add_css_class("ringo-muted");
-            empty.set_wrap(true);
-            empty.set_xalign(0.0);
-            placed_list.append(&empty);
+            let empty_card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            empty_card.add_css_class("ringo-we-empty-card");
+            let empty_icon = gtk::Image::from_icon_name("view-grid-symbolic");
+            empty_icon.set_pixel_size(24);
+            empty_icon.set_halign(gtk::Align::Center);
+            let empty_ttl =
+                gtk::Label::new(Some("デスクトップにまだウィジェットがありません"));
+            empty_ttl.add_css_class("ringo-we-card-title");
+            empty_ttl.set_wrap(true);
+            empty_ttl.set_justify(gtk::Justification::Center);
+            let empty_sub = gtk::Label::new(Some(
+                "右側のギャラリーから追加すると、ここからサイズ調整や位置移動を行えます",
+            ));
+            empty_sub.add_css_class("ringo-tile-sub");
+            empty_sub.set_wrap(true);
+            empty_sub.set_justify(gtk::Justification::Center);
+            empty_card.append(&empty_icon);
+            empty_card.append(&empty_ttl);
+            empty_card.append(&empty_sub);
+            self.left_list_box.append(&empty_card);
         } else {
-            for item in on_mon {
-                let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-                row.add_css_class("ringo-tile");
+            let mut did_auto_expand_this_pass = false;
+            for item in &on_mon {
+                let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+                card.add_css_class("ringo-we-card");
 
-                let meta = WIDGET_CATALOG
-                    .iter()
-                    .find(|c| c.kind == item.kind)
-                    .map(|c| c.title)
-                    .unwrap_or(&item.kind);
-                let size_ja = if item.size == "medium" { "中" } else { "小" };
-                let lbl = gtk::Label::new(Some(&format!("{meta} ({size_ja})")));
-                lbl.add_css_class("ringo-tile-title");
+                let entry = WIDGET_CATALOG.iter().find(|c| c.kind == item.kind);
+                let meta_title = entry.map(|c| c.title).unwrap_or(&item.kind);
+                let icon_name = entry.map(|c| c.icon).unwrap_or("view-grid-symbolic");
+
+                // Row 1: Icon + Title + Current Size Badge + Remove Button.
+                let top_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let card_icon = gtk::Image::from_icon_name(icon_name);
+                card_icon.set_pixel_size(16);
+                card_icon.add_css_class("ringo-we-card-icon");
+
+                let lbl = gtk::Label::new(Some(meta_title));
+                lbl.add_css_class("ringo-we-card-title");
                 lbl.set_xalign(0.0);
                 lbl.set_hexpand(true);
-                row.append(&lbl);
+                lbl.set_ellipsize(pango::EllipsizeMode::End);
 
-                // Size toggle Small <-> Medium.
-                let sz_btn = gtk::Button::with_label(if item.size == "medium" { "小へ" } else { "中へ" });
-                sz_btn.add_css_class("ringo-nc-clear-btn");
-                sz_btn.set_has_frame(false);
+                let size_badge = gtk::Label::new(Some(&format_widget_size_ja(item)));
+                size_badge.add_css_class("ringo-we-size-badge");
+                size_badge.set_valign(gtk::Align::Center);
+
+                let rm_btn = gtk::Button::from_icon_name("user-trash-symbolic");
+                rm_btn.add_css_class("ringo-desktop-remove-btn");
+                rm_btn.add_css_class("ringo-we-remove-btn");
+                rm_btn.set_has_frame(false);
+                rm_btn.set_valign(gtk::Align::Center);
+                rm_btn.set_tooltip_text(Some("ウィジェットを削除"));
                 {
                     let ed = self.clone();
                     let wid = item.id.clone();
-                    sz_btn.connect_clicked(move |_| {
+                    rm_btn.connect_clicked(move |_| {
                         let mut next = load_widget_layout();
                         let zn = load_world_zones();
-                        let Some(cur) = next.iter().find(|w| w.id == wid) else {
-                            return;
-                        };
-                        let new_size = if cur.size == "medium" {
-                            "small"
-                        } else {
-                            "medium"
-                        };
-                        let (cur_mw, cur_mh) = ed.mon_dims.get();
-                        let cur_dock = ed.dock_fixed.get();
-                        if resize_widget_in_layout(
-                            &mut next,
-                            &wid,
-                            new_size,
-                            ed.auto_align.get(),
-                            cur_mw,
-                            cur_mh,
-                            cur_dock,
-                        ) {
-                            ed.commit_layout(next, zn);
+                        if next.iter().any(|w| w.id == wid && w.kind == "app-launcher") {
+                            delete_launcher_config(&wid);
                         }
+                        next.retain(|w| w.id != wid);
+                        ed.commit_layout(next, zn);
                     });
                 }
-                row.append(&sz_btn);
 
-                // Move up / down / left / right (grid step when auto-aligned, 32px step when free).
-                for (sym, dir_x, dir_y) in [
-                    ("←", -1.0_f64, 0.0),
-                    ("→", 1.0, 0.0),
-                    ("↑", 0.0, -1.0),
-                    ("↓", 0.0, 1.0),
+                top_row.append(&card_icon);
+                top_row.append(&lbl);
+                top_row.append(&size_badge);
+                top_row.append(&rm_btn);
+                card.append(&top_row);
+
+                // Row 2: Direct size segmented buttons + Directional nudge controls.
+                let ctrl_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let size_seg = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+                size_seg.add_css_class("ringo-we-seg-group");
+
+                let size_choices: &[(&str, &str)] = if item.kind == "app-launcher" {
+                    &[
+                        ("small", "小"),
+                        ("medium", "中"),
+                        ("large", "大"),
+                        ("full", "全範囲"),
+                    ]
+                } else {
+                    &[("small", "小"), ("medium", "中")]
+                };
+
+                let mut size_btns: Vec<gtk::Button> = Vec::with_capacity(size_choices.len());
+                for &(sz_id, sz_lbl) in size_choices {
+                    let sz_btn = gtk::Button::with_label(sz_lbl);
+                    sz_btn.add_css_class("ringo-we-seg-btn");
+                    sz_btn.set_has_frame(false);
+                    let is_cur = if item.kind == "app-launcher" {
+                        item.size == sz_id
+                    } else if sz_id == "medium" {
+                        item.size == "medium"
+                    } else {
+                        item.size != "medium"
+                    };
+                    set_active_classes(&sz_btn, is_cur);
+                    {
+                        let ed = self.clone();
+                        let wid = item.id.clone();
+                        let target_sz = sz_id.to_string();
+                        sz_btn.connect_clicked(move |_| {
+                            let mut next = load_widget_layout();
+                            let zn = load_world_zones();
+                            let Some(cur) = next.iter().find(|w| w.id == wid) else {
+                                return;
+                            };
+                            if cur.size == target_sz {
+                                return;
+                            }
+                            let (cur_mw, cur_mh) = ed.mon_dims.get();
+                            let cur_dock = ed.dock_fixed.get();
+                            if resize_widget_in_layout(
+                                &mut next,
+                                &wid,
+                                &target_sz,
+                                ed.auto_align.get(),
+                                cur_mw,
+                                cur_mh,
+                                cur_dock,
+                            ) {
+                                ed.commit_layout(next, zn);
+                            }
+                        });
+                    }
+                    size_seg.append(&sz_btn);
+                    size_btns.push(sz_btn);
+                }
+
+                let ctrl_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                ctrl_spacer.set_hexpand(true);
+
+                let nudge_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+                for (sym, dir_x, dir_y, tip) in [
+                    ("←", -1.0_f64, 0.0, "左へ移動"),
+                    ("↑", 0.0, -1.0, "上へ移動"),
+                    ("↓", 0.0, 1.0, "下へ移動"),
+                    ("→", 1.0, 0.0, "右へ移動"),
                 ] {
                     let mv = gtk::Button::with_label(sym);
                     mv.add_css_class("ringo-desktop-nudge-btn");
+                    mv.add_css_class("ringo-we-nudge-btn");
                     mv.set_has_frame(false);
+                    mv.set_tooltip_text(Some(tip));
                     let ed = self.clone();
                     let wid = item.id.clone();
                     mv.connect_clicked(move |_| {
@@ -844,8 +1977,8 @@ impl WidgetEditorOverlay {
                         };
                         let (cur_mw, cur_mh) = ed.mon_dims.get();
                         let cur_dock = ed.dock_fixed.get();
-                        let area = WidgetWorkArea::compute(cur_mw, cur_mh, cur_dock);
-                        let (px, py, _, _) = area.normalized_to_pixel(&cur.size, cur.x, cur.y);
+                        let (px, py, _, _) =
+                            compute_widget_geometry(&cur, cur_mw, cur_mh, cur_dock);
                         let auto_align = ed.auto_align.get();
                         let step = if auto_align { CELL_STRIDE } else { 32.0 };
                         let target_px = px + dir_x * step;
@@ -853,7 +1986,7 @@ impl WidgetEditorOverlay {
                         let changed = if auto_align {
                             snap_widget_drop(
                                 &mut next,
-                                cur.monitor,
+                                0,
                                 &wid,
                                 target_px,
                                 target_py,
@@ -864,7 +1997,7 @@ impl WidgetEditorOverlay {
                         } else {
                             move_widget_freely(
                                 &mut next,
-                                cur.monitor,
+                                0,
                                 &wid,
                                 target_px,
                                 target_py,
@@ -877,42 +2010,69 @@ impl WidgetEditorOverlay {
                             ed.commit_layout(next, zn);
                         }
                     });
-                    row.append(&mv);
+                    nudge_box.append(&mv);
                 }
 
-                // Remove button.
-                let rm_btn = gtk::Button::with_label("−");
-                rm_btn.add_css_class("ringo-desktop-remove-btn");
-                rm_btn.set_has_frame(false);
-                rm_btn.set_tooltip_text(Some("ウィジェットを削除"));
-                {
-                    let ed = self.clone();
-                    let wid = item.id.clone();
-                    rm_btn.connect_clicked(move |_| {
-                        let mut next = load_widget_layout();
-                        let zn = load_world_zones();
-                        next.retain(|w| w.id != wid);
-                        ed.commit_layout(next, zn);
-                    });
+                ctrl_row.append(&size_seg);
+                ctrl_row.append(&ctrl_spacer);
+                ctrl_row.append(&nudge_box);
+                card.append(&ctrl_row);
+
+                // Row 3: Collapsible inline launcher settings (for app-launcher only).
+                if item.kind == "app-launcher" {
+                    let mut auto_expand_this = false;
+                    if !self.auto_expanded_once.borrow().contains(&item.id) {
+                        self.auto_expanded_once.borrow_mut().insert(item.id.clone());
+                        if !did_auto_expand_this_pass {
+                            auto_expand_this = true;
+                            did_auto_expand_this_pass = true;
+                        }
+                    }
+                    self.append_inline_launcher_settings(
+                        &card,
+                        item,
+                        &size_badge,
+                        &size_btns,
+                        auto_expand_this,
+                    );
                 }
-                row.append(&rm_btn);
-                placed_list.append(&row);
+
+                self.left_list_box.append(&card);
             }
         }
-        placed_scroll.set_child(Some(&placed_list));
-        left_col.append(&placed_scroll);
 
-        // World clock cities quick selector.
-        let wc_hdr = gtk::Label::new(Some("世界時計の都市 (最大3件)"));
-        wc_hdr.add_css_class("ringo-cc-section-title");
+        // World clock cities card placed inside the scrollable left list.
+        let wc_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        wc_card.add_css_class("ringo-we-card");
+        wc_card.add_css_class("ringo-we-subcard");
+
+        let wc_hdr_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let wc_hdr = gtk::Label::new(Some("世界時計の都市"));
+        wc_hdr.add_css_class("ringo-we-card-title");
         wc_hdr.set_xalign(0.0);
-        left_col.append(&wc_hdr);
+        wc_hdr.set_hexpand(true);
+        let wc_badge = gtk::Label::new(Some(&format!("{} / 3 都市", zones.len())));
+        wc_badge.add_css_class("ringo-we-count-badge");
+        wc_hdr_row.append(&wc_hdr);
+        wc_hdr_row.append(&wc_badge);
+        wc_card.append(&wc_hdr_row);
+
+        let wc_sub = gtk::Label::new(Some(
+            "世界時計ウィジェットに表示する都市を最大3つまで選択できます",
+        ));
+        wc_sub.add_css_class("ringo-tile-sub");
+        wc_sub.set_xalign(0.0);
+        wc_sub.set_wrap(true);
+        wc_card.append(&wc_sub);
 
         let wc_wrap = gtk::FlowBox::new();
+        wc_wrap.add_css_class("ringo-we-city-flow");
         wc_wrap.set_selection_mode(gtk::SelectionMode::None);
+        wc_wrap.set_homogeneous(true);
+        wc_wrap.set_min_children_per_line(2);
         wc_wrap.set_max_children_per_line(3);
-        wc_wrap.set_row_spacing(4);
-        wc_wrap.set_column_spacing(4);
+        wc_wrap.set_row_spacing(6);
+        wc_wrap.set_column_spacing(6);
         for &(tz, city) in WORLD_CITY_PRESETS {
             let active = zones.iter().any(|z| z == tz);
             let chip_lbl = if active {
@@ -921,10 +2081,8 @@ impl WidgetEditorOverlay {
                 city.to_string()
             };
             let chip = gtk::Button::with_label(&chip_lbl);
-            chip.add_css_class("ringo-nc-clear-btn");
-            if active {
-                chip.add_css_class("ringo-chip-active");
-            }
+            chip.add_css_class("ringo-we-chip");
+            set_active_classes(&chip, active);
             chip.set_has_frame(false);
             let ed = self.clone();
             let tz_s = tz.to_string();
@@ -943,91 +2101,125 @@ impl WidgetEditorOverlay {
                 }
                 ed.commit_layout(lay, next);
             });
-            wc_wrap.insert(&chip, -1);
+            let fc = gtk::FlowBoxChild::new();
+            fc.set_focusable(false);
+            fc.set_child(Some(&chip));
+            wc_wrap.insert(&fc, -1);
         }
-        left_col.append(&wc_wrap);
-        columns.append(&left_col);
+        wc_card.append(&wc_wrap);
+        self.left_list_box.append(&wc_card);
 
-        let vsep = gtk::Separator::new(gtk::Orientation::Vertical);
-        vsep.add_css_class("ringo-dock-sep");
-        columns.append(&vsep);
+        // Rebuild right pane gallery cards.
+        while let Some(c) = self.right_flow.first_child() {
+            self.right_flow.remove(&c);
+        }
+        for entry in WIDGET_CATALOG {
+            let card = gtk::Box::new(gtk::Orientation::Vertical, 10);
+            card.add_css_class("ringo-we-gallery-card");
+            card.set_size_request(230, -1);
+            card.set_vexpand(true);
 
-        // --- Right column: Widget Gallery (add Small or Medium) ---
-        let right_col = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        right_col.set_hexpand(true);
-        let right_hdr = gtk::Label::new(Some("ギャラリーから追加"));
-        right_hdr.add_css_class("ringo-cc-section-title");
-        right_hdr.set_xalign(0.0);
-        right_col.append(&right_hdr);
-
-        let gal_scroll = gtk::ScrolledWindow::new();
-        gal_scroll.set_vexpand(true);
-        gal_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        let grid = gtk::Grid::new();
-        grid.set_row_spacing(8);
-        grid.set_column_spacing(8);
-        grid.set_column_homogeneous(true);
-
-        for (idx, entry) in WIDGET_CATALOG.iter().enumerate() {
-            let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
-            card.add_css_class("ringo-tile");
-
-            let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let top = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            let icon_badge = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            icon_badge.add_css_class("ringo-we-icon-badge");
+            icon_badge.set_valign(gtk::Align::Center);
             let img = gtk::Image::from_icon_name(entry.icon);
-            img.set_pixel_size(20);
+            img.set_pixel_size(18);
+            img.set_halign(gtk::Align::Center);
+            img.set_valign(gtk::Align::Center);
+            img.set_hexpand(true);
+            icon_badge.append(&img);
+
             let ttl = gtk::Label::new(Some(entry.title));
-            ttl.add_css_class("ringo-tile-title");
+            ttl.add_css_class("ringo-we-gallery-title");
             ttl.set_xalign(0.0);
             ttl.set_hexpand(true);
-            top.append(&img);
+            ttl.set_ellipsize(pango::EllipsizeMode::End);
+
+            top.append(&icon_badge);
             top.append(&ttl);
+            if let Some(&cnt) = kind_counts.get(entry.kind) {
+                if cnt > 0 {
+                    let placed_badge = gtk::Label::new(Some(&format!("配置中 {cnt}")));
+                    placed_badge.add_css_class("ringo-we-placed-badge");
+                    placed_badge.set_valign(gtk::Align::Center);
+                    top.append(&placed_badge);
+                }
+            }
 
             let desc = gtk::Label::new(Some(entry.desc));
-            desc.add_css_class("ringo-tile-sub");
+            desc.add_css_class("ringo-we-gallery-desc");
             desc.set_xalign(0.0);
+            desc.set_yalign(0.0);
             desc.set_wrap(true);
+            desc.set_wrap_mode(pango::WrapMode::WordChar);
+            desc.set_vexpand(true);
 
-            let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            for (size_id, size_lbl) in [("small", "小 ＋"), ("medium", "中 ＋")] {
-                let add_btn = gtk::Button::with_label(size_lbl);
-                add_btn.add_css_class("ringo-nc-clear-btn");
-                add_btn.set_has_frame(false);
-                let ed = self.clone();
-                let kind = entry.kind.to_string();
-                let size_s = size_id.to_string();
-                add_btn.connect_clicked(move |_| {
-                    let mut next = load_widget_layout();
-                    let zn = load_world_zones();
-                    let cur_mon = ed.active_monitor_idx.get();
-                    let (cur_mw, cur_mh) = ed.mon_dims.get();
-                    let cur_dock = ed.dock_fixed.get();
-                    let (nx, ny) =
-                        find_free_widget_slot(&next, cur_mon, &size_s, cur_mw, cur_mh, cur_dock);
-                    let id = format!("{}-{}-{}", kind, cur_mon, glib::monotonic_time());
-                    next.push(WidgetItem {
-                        id,
-                        kind: kind.clone(),
-                        size: size_s.clone(),
-                        monitor: cur_mon,
-                        x: nx,
-                        y: ny,
+            let size_choices: &[(&str, &str)] = if entry.kind == "app-launcher" {
+                &[
+                    ("small", "＋ 小"),
+                    ("medium", "＋ 中"),
+                    ("large", "＋ 大"),
+                    ("full", "＋ 全範囲"),
+                ]
+            } else {
+                &[("small", "＋ 小"), ("medium", "＋ 中")]
+            };
+            let btns = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            for chunk in size_choices.chunks(2) {
+                let row_btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                row_btns.set_homogeneous(true);
+                for &(size_id, size_lbl) in chunk {
+                    let add_btn = gtk::Button::with_label(size_lbl);
+                    add_btn.add_css_class("ringo-we-add-btn");
+                    add_btn.set_has_frame(false);
+                    add_btn.set_hexpand(true);
+                    let ed = self.clone();
+                    let kind = entry.kind.to_string();
+                    let size_s = size_id.to_string();
+                    add_btn.connect_clicked(move |_| {
+                        let mut next = load_widget_layout();
+                        let zn = load_world_zones();
+                        let (cur_mw, cur_mh) = ed.mon_dims.get();
+                        let cur_dock = ed.dock_fixed.get();
+                        let (nx, ny) =
+                            find_free_widget_slot(&next, 0, &size_s, cur_mw, cur_mh, cur_dock);
+                        let id = format!("{}-{}", kind, glib::monotonic_time());
+                        next.push(WidgetItem {
+                            id,
+                            kind: kind.clone(),
+                            size: size_s.clone(),
+                            monitor: 0,
+                            x: nx,
+                            y: ny,
+                            width: None,
+                            height: None,
+                        });
+                        ed.commit_layout(next, zn);
                     });
-                    ed.commit_layout(next, zn);
-                });
-                btns.append(&add_btn);
+                    row_btns.append(&add_btn);
+                }
+                btns.append(&row_btns);
             }
 
             card.append(&top);
             card.append(&desc);
             card.append(&btns);
-            grid.attach(&card, (idx % 2) as i32, (idx / 2) as i32, 1, 1);
+            let fc = gtk::FlowBoxChild::new();
+            fc.set_focusable(false);
+            fc.set_child(Some(&card));
+            self.right_flow.insert(&fc, -1);
         }
-        gal_scroll.set_child(Some(&grid));
-        right_col.append(&gal_scroll);
-        columns.append(&right_col);
 
-        root.append(&columns);
-        self.content_slot.append(&root);
+        // Preserve scroll positions across rebuilds.
+        let l_adj = self.left_scroll.vadjustment();
+        let r_adj = self.right_scroll.vadjustment();
+        glib::idle_add_local_once(move || {
+            let l_max = (l_adj.upper() - l_adj.page_size()).max(0.0);
+            l_adj.set_value(left_v.clamp(0.0, l_max));
+            let r_max = (r_adj.upper() - r_adj.page_size()).max(0.0);
+            r_adj.set_value(right_v.clamp(0.0, r_max));
+        });
     }
 }
 
@@ -1436,4 +2628,48 @@ fn make_slider_row(
     col.append(&hdr);
     col.append(&scale);
     col
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widget_editor_sizing_scales_generously_and_fits_monitor() {
+        for (mw, mh) in [
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+            (1366.0, 768.0),
+            (1280.0, 720.0),
+            (1024.0, 768.0),
+        ] {
+            let (win_w, win_h) = compute_widget_editor_size(mw, mh);
+            let (min_w, min_h) = compute_widget_editor_min_size(mw, mh);
+            let left_w = compute_widget_editor_left_pane_width(win_w);
+
+            assert!(
+                (win_w as f64) <= mw - 80.0 && (win_h as f64) <= mh - 120.0,
+                "editor {win_w}x{win_h} exceeds safe area for {mw}x{mh}"
+            );
+            assert!(
+                win_w >= 944 && win_h >= 600,
+                "editor {win_w}x{win_h} is too cramped for {mw}x{mh}"
+            );
+            assert!(
+                min_w <= win_w - 28 && min_h <= win_h - 26,
+                "minimum root size {min_w}x{min_h} exceeds outer-padded window {win_w}x{win_h}"
+            );
+            let panel_w = win_w - 28;
+            let right_w = panel_w - left_w - 1;
+            assert!(
+                left_w >= 420 && right_w >= 480,
+                "insufficient pane widths left={left_w} right={right_w} at {mw}x{mh}"
+            );
+        }
+
+        assert_eq!(compute_widget_editor_size(1920.0, 1080.0), (1248, 799));
+        assert_eq!(compute_widget_editor_size(2560.0, 1440.0), (1360, 880));
+        assert_eq!(compute_widget_editor_size(1366.0, 768.0), (980, 640));
+        assert_eq!(compute_widget_editor_size(1280.0, 720.0), (980, 600));
+    }
 }

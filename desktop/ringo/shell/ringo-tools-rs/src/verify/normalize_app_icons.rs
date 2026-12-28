@@ -325,30 +325,50 @@ pub fn run() -> i32 {
         let idx = fs::read_to_string(red_out.join("index.theme"))
             .map_err(|e| format!("read pixel index.theme: {e}"))?;
         vassert!(!idx.contains("Inherits="), "pixel index.theme must not contain Inherits=");
+        vassert!(
+            idx.contains("Directories=apps/256,places/256\n"),
+            "pixel index.theme must list apps/256,places/256"
+        );
+
+        let assert_pixel_grid_png = |path: &Path| -> Result<Vec<u8>, String> {
+            vassert!(path.is_file(), "missing pixel-art png: {}", path.display());
+            let img = image::open(path)
+                .map_err(|e| format!("open {}: {e}", path.display()))?
+                .into_rgba8();
+            vassert_eq!(img.dimensions(), (256, 256));
+            vassert_eq!(img.get_pixel(0, 0)[3], 0);
+            vassert_eq!(img.get_pixel(255, 255)[3], 0);
+            for by in 0..20u32 {
+                for bx in 0..20u32 {
+                    let ox = 18 + bx * 11;
+                    let oy = 18 + by * 11;
+                    let first = img.get_pixel(ox, oy).0;
+                    vassert!(
+                        first[3] == 0 || first[3] == 255,
+                        "expected binary alpha in pixel-art output"
+                    );
+                    for dy in 0..11u32 {
+                        for dx in 0..11u32 {
+                            vassert_eq!(img.get_pixel(ox + dx, oy + dy).0, first);
+                        }
+                    }
+                }
+            }
+            fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))
+        };
 
         let red_p256 = red_out.join("apps/256/primary-app.png");
-        vassert!(red_p256.is_file());
+        assert_pixel_grid_png(&red_p256)?;
         vassert!(red_out.join("apps/256/wide-app.png").is_file());
         let red_img = image::open(&red_p256)
             .map_err(|e| format!("open {}: {e}", red_p256.display()))?
             .into_rgba8();
         let red_center = red_img.get_pixel(128, 128).0;
         vassert!(red_center[0] > red_center[1] && red_center[0] > red_center[2], "expected red-accented pixel");
-        vassert_eq!(red_img.get_pixel(0, 0)[3], 0);
-        vassert_eq!(red_img.get_pixel(255, 255)[3], 0);
-        for by in 0..20u32 {
-            for bx in 0..20u32 {
-                let ox = 18 + bx * 11;
-                let oy = 18 + by * 11;
-                let first = red_img.get_pixel(ox, oy).0;
-                vassert!(first[3] == 0 || first[3] == 255, "expected binary alpha in pixel-art output");
-                for dy in 0..11u32 {
-                    for dx in 0..11u32 {
-                        vassert_eq!(red_img.get_pixel(ox + dx, oy + dy).0, first);
-                    }
-                }
-            }
-        }
+
+        let red_trash = assert_pixel_grid_png(&red_out.join("places/256/user-trash.png"))?;
+        let red_trash_full = assert_pixel_grid_png(&red_out.join("places/256/user-trash-full.png"))?;
+        vassert!(red_trash != red_trash_full, "empty and full trash icons must differ");
 
         let s2 = run_px("#e62d42", &red_out, &red_state)?;
         vassert_eq!(s2["processed"].as_u64(), Some(0));
@@ -364,6 +384,14 @@ pub fn run() -> i32 {
             "expected green-accented pixel"
         );
         vassert!(red_center != green_center, "red and green accent pixels must differ");
+        let green_trash = assert_pixel_grid_png(&green_out.join("places/256/user-trash.png"))?;
+        let green_trash_full =
+            assert_pixel_grid_png(&green_out.join("places/256/user-trash-full.png"))?;
+        vassert!(red_trash != green_trash, "red and green user-trash icons must differ");
+        vassert!(
+            red_trash_full != green_trash_full,
+            "red and green user-trash-full icons must differ"
+        );
         Ok(TestOutcome::Pass)
     });
 

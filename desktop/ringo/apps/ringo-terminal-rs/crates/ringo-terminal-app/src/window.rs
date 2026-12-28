@@ -675,13 +675,25 @@ impl TerminalWindow {
             let mut sessions = Vec::new();
             tab.root_split.borrow().collect_sessions(&mut sessions);
             for s in sessions {
-                {
+                let needs_font_recompute = {
                     let mut st = s.state.borrow_mut();
+                    let layout_changed = st.config.font_families != cfg.font_families
+                        || (st.config.font_size - cfg.font_size).abs() > 1e-6
+                        || st.config.font_thicken != cfg.font_thicken
+                        || st.config.adjust_cell_height != cfg.adjust_cell_height
+                        || st.config.adjust_cell_width != cfg.adjust_cell_width
+                        || st.config.window_padding_x != cfg.window_padding_x
+                        || st.config.window_padding_y != cfg.window_padding_y;
                     st.apply_palette(pal);
                     st.apply_config(cfg);
                     st.glass_tint = tint;
+                    layout_changed
+                };
+                if needs_font_recompute {
+                    s.recompute_font();
+                } else {
+                    s.widget.queue_draw();
                 }
-                s.recompute_font();
             }
         }
         self.tab_bar
@@ -949,7 +961,7 @@ impl TerminalWindow {
             let pid = st.pty.as_ref().map(|p| p.child_pid().to_string()).unwrap_or_else(|| "-".into());
             let cwd = st.current_cwd().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "-".into());
             let info = format!(
-                "PID: {pid}\nCWD: {cwd}\nSize: {} cols × {} rows\nScrollback: {} lines\nBG/FG: {} / {}\nAccent/Cursor: {} / {}\nOpacity: {:.2}",
+                "PID: {pid}\nCWD: {cwd}\nSize: {} cols × {} rows\nScrollback: {} lines\nBG/FG: {} / {}\nAccent/Cursor: {} / {}\nOpacity: {:.2} (glass-tint: {:.2})",
                 st.terminal.cols(),
                 st.terminal.rows(),
                 st.terminal.grid().scrollback.len(),
@@ -957,7 +969,8 @@ impl TerminalWindow {
                 pal.foreground.hex(),
                 pal.accent_bg.hex(),
                 pal.cursor_color.hex(),
-                st.config.background_opacity,
+                st.effective_bg_opacity(),
+                st.glass_tint,
             );
             let lbl = gtk::Label::new(Some(&info));
             lbl.set_xalign(0.0);

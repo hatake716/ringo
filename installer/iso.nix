@@ -604,6 +604,7 @@ in
       UtmpIdentifier = "tty1";
       UtmpMode = "user";
       Restart = "no";
+      LimitNOFILE = 65536;
       ExecStart = "${installerSession}/bin/ringo-installer-session";
     };
   };

@@ -172,7 +172,7 @@ impl GoaClient {
                 Some(client) => cb(Ok(client)),
                 None => cb(Err(glib::Error::new(
                     gio::IOErrorEnum::Failed,
-                    "GoaClient の作成に失敗した",
+                    "オンラインアカウントサービスへの接続に失敗しました",
                 ))),
             }
         }

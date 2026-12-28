@@ -1124,7 +1124,7 @@ fn night_light_group() -> Option<adw::PreferencesGroup> {
     let settings = helpers::try_settings("org.gnome.settings-daemon.plugins.color")?;
     let group = adw::PreferencesGroup::builder()
         .title("夜間モード")
-        .description("夜間モード用の互換設定です（現在の Ringo 構成では gsd-color と位置情報サービスを無効化しているため色温度は変化しません）")
+        .description("夜間モード用の互換設定です（現在の Ringo 構成では色温度調整サービスと位置情報サービスを無効化しているため色温度は変化しません）")
         .build();
 
     let enabled_row = adw::SwitchRow::builder().title("夜間モード").build();

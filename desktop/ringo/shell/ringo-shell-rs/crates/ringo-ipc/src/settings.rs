@@ -249,7 +249,7 @@ pub struct LiquidGlassSettings {
 
 impl Default for LiquidGlassSettings {
     fn default() -> Self {
-        Self::uniform(0.73)
+        Self::uniform(0.61)
     }
 }
 
@@ -557,6 +557,7 @@ pub struct RingoSettingsSnapshot {
     pub gtk_theme: String,
     pub icon_theme: String,
     pub app_icon_style: String,
+    pub widget_style: String,
     pub accent_hex: String,
     pub accent_choice: String,
     pub manual_palette: String,
@@ -569,9 +570,9 @@ pub struct RingoSettingsSnapshot {
 impl Default for RingoSettingsSnapshot {
     fn default() -> Self {
         Self {
-            appearance: AppearanceMode::Light,
+            appearance: AppearanceMode::Dark,
             appearance_auto: false,
-            glass_tint: 0.73,
+            glass_tint: 0.61,
             liquid_glass: LiquidGlassSettings::default(),
             wallpaper_uri_light: String::new(),
             wallpaper_uri_dark: String::new(),
@@ -584,7 +585,7 @@ impl Default for RingoSettingsSnapshot {
             dock_visible: true,
             dock_fixed: true,
             dock_autohide: false,
-            dock_icon_size: 40,
+            dock_icon_size: 48,
             dock_magnification: true,
             dock_magnify: 2.5,
             favorite_apps: Vec::new(),
@@ -598,6 +599,7 @@ impl Default for RingoSettingsSnapshot {
             gtk_theme: String::new(),
             icon_theme: String::new(),
             app_icon_style: ringo_common::icon_style::PIXEL_ART.to_string(),
+            widget_style: ringo_common::widget_style::PIXEL_ART.to_string(),
             accent_hex: native_accent_hex("purple").to_string(),
             accent_choice: "multicolor".to_string(),
             manual_palette: String::new(),
@@ -645,6 +647,11 @@ impl RingoSettingsSnapshot {
             uri,
             wallpaper_file_mtime_key(uri)
         )
+    }
+
+    /// Returns `true` when the desktop widget design is set to `"pixel-art"`.
+    pub fn is_pixel_art_widgets(&self) -> bool {
+        ringo_common::widget_style::is_pixel_art(&self.widget_style)
     }
 
     /// Canonical appearance/accent/wallpaper/icon-style key matching `appearance-state.js`.
@@ -740,7 +747,7 @@ fn apply_liquid_glass_from_dconf(
     let shared_tint = parse_f64_opt(ringo, "liquid-glass/menu-tint-strength")
         .or_else(|| parse_f64_opt(ringo, "desktop/glass-tint"))
         .or_else(|| parse_f64_opt(ringo, "liquid-glass/dock-tint-strength"))
-        .unwrap_or(0.73)
+        .unwrap_or(0.61)
         .clamp(0.0, 1.0);
     snap.glass_tint = shared_tint;
     snap.liquid_glass = LiquidGlassSettings {
@@ -1007,6 +1014,10 @@ pub fn read_ringo_settings() -> RingoSettingsSnapshot {
     if let Some(v) = ringo.get("desktop/app-icon-style") {
         snap.app_icon_style =
             ringo_common::icon_style::normalize(&unquote_gvariant_str(v)).to_string();
+    }
+    if let Some(v) = ringo.get("desktop/widget-style") {
+        snap.widget_style =
+            ringo_common::widget_style::normalize(&unquote_gvariant_str(v)).to_string();
     }
 
     apply_liquid_glass_from_dconf(&mut snap, &ringo);
@@ -1511,9 +1522,9 @@ mod tests {
         // Verify defaults when keys are omitted (matches gsettings-desktop-schemas & Ringo defaults).
         let mut def = RingoSettingsSnapshot::default();
         apply_peripheral_settings(&HashMap::new(), &mut def);
-        assert_eq!(def.appearance, AppearanceMode::Light);
-        assert!((def.glass_tint - 0.73).abs() < 1e-6);
-        assert!((def.liquid_glass.dock_tint - 0.73).abs() < 1e-6);
+        assert_eq!(def.appearance, AppearanceMode::Dark);
+        assert!((def.glass_tint - 0.61).abs() < 1e-6);
+        assert!((def.liquid_glass.dock_tint - 0.61).abs() < 1e-6);
         assert!(def.touchpad.natural_scroll);
         assert!(def.touchpad.tap_to_click);
         assert!(def.touchpad.two_finger_scrolling_enabled);
@@ -1522,12 +1533,12 @@ mod tests {
 
     #[test]
     fn liquid_glass_dock_tint_adjusts_independently_and_in_sync() {
-        // Default when dconf has no overrides is 73% (0.73).
+        // Default when dconf has no overrides is 61% (0.61).
         let mut snap = RingoSettingsSnapshot::default();
         apply_liquid_glass_from_dconf(&mut snap, &HashMap::new());
-        assert!((snap.glass_tint - 0.73).abs() < 1e-9);
-        assert!((snap.liquid_glass.dock_tint - 0.73).abs() < 1e-9);
-        assert!((snap.liquid_glass.top_bar_tint - 0.73).abs() < 1e-9);
+        assert!((snap.glass_tint - 0.61).abs() < 1e-9);
+        assert!((snap.liquid_glass.dock_tint - 0.61).abs() < 1e-9);
+        assert!((snap.liquid_glass.top_bar_tint - 0.61).abs() < 1e-9);
 
         // Adjusting dock-tint-strength alone changes only dock_tint when menu/glass-tint are present.
         let mut dconf = HashMap::new();
@@ -1577,5 +1588,23 @@ mod tests {
         let mut unchanged = RingoSettingsSnapshot::default();
         apply_power_settings(&HashMap::new(), &mut unchanged);
         assert_eq!(unchanged.power_button_action, PowerButtonAction::Suspend);
+    }
+
+    #[test]
+    fn widget_style_defaults_and_does_not_alter_appearance_key() {
+        let mut snap = RingoSettingsSnapshot::default();
+        assert_eq!(snap.widget_style, "pixel-art");
+        assert!(snap.is_pixel_art_widgets());
+
+        let base_key = snap.appearance_key();
+        snap.widget_style = "default".to_string();
+        assert!(!snap.is_pixel_art_widgets());
+        assert_eq!(snap.appearance_key(), base_key);
+
+        let dconf = parse_dconf_dump("[desktop]\nwidget-style='PIXEL-ART'\n");
+        let norm = ringo_common::widget_style::normalize(&unquote_gvariant_str(
+            dconf.get("desktop/widget-style").unwrap(),
+        ));
+        assert_eq!(norm, "pixel-art");
     }
 }

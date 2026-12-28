@@ -1,13 +1,14 @@
-//! Per-monitor 32px macOS top menu bar (`Layer::Top`, exclusive zone = 32, namespace `ringo-glass-panel`).
+//! Per-monitor 28px macOS top menu bar (`Layer::Top`, exclusive zone = 28, namespace `ringo-glass-panel`).
 //! Modeled directly on `desktop/ringo/extensions/ringo-desktop/stylesheet.css` & `lib/menu-bar.js`.
-//! Integrates Ringo Logo Apple Menu (with shortcut hints), clickable bold active app / Global Menu,
-//! SNI Tray, Fcitx5 IME indicator (`あ`/`A`), Spotlight trigger, live Volume/Wi-Fi/Bluetooth/Battery/DND
-//! status indicators, Control Center toggle, and Japanese-localized Clock / Notification Center toggle.
+//! Integrates Ringo Logo Apple Menu (with shortcut hints), horizontal virtual-desktop dot indicators
+//! matching the left workspace bar, Fcitx5 IME indicator (`あ`/`A`), Spotlight trigger, live
+//! Volume/Wi-Fi/Bluetooth/Battery/DND status indicators, Control Center toggle, and Japanese Clock.
+//! (3rd-party SNI system tray icons are consolidated inside the Notch Control tab.)
 
 use chrono::{Datelike, Local, Timelike, Weekday};
 use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use ringo_ipc::{AppearanceMode, CompositorCommand, MonitorSnapshot, WindowSnapshot};
+use ringo_ipc::{AppearanceMode, CompositorCommand, MonitorSnapshot, WorkspaceSnapshot};
 use std::cell::Cell;
 use std::process::Command;
 use std::rc::Rc;
@@ -15,13 +16,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use crate::glass::{make_dynamic_glass_backdrop, GlassBackdropCache};
-use crate::global_menu::GlobalMenuBar;
 use crate::ipc_client::IpcClient;
 use crate::style::{bar_alpha, PanelCornerStyle};
 use crate::sysinfo;
-use crate::tray::TrayManager;
 
-pub const PANEL_HEIGHT: i32 = 32;
+pub const PANEL_HEIGHT: i32 = 28;
 pub const LEFT_BAR_WIDTH: i32 = PANEL_HEIGHT;
 /// Matches macOS 27 window corner radius (`ringo-gtk4.css:1318`, `scene.rs:1335`).
 pub const INNER_CORNER_RADIUS: i32 = 20;
@@ -75,7 +74,14 @@ fn ringo_emblem_grid() -> &'static (usize, usize, Vec<(usize, usize, usize)>) {
     GRID.get_or_init(ringo_common::emblem::silhouette_spans)
 }
 
-fn draw_ringo_emblem(cr: &cairo::Context, w: i32, h: i32, color: gdk::RGBA) {
+fn draw_ringo_emblem_box(
+    cr: &cairo::Context,
+    w: i32,
+    h: i32,
+    size: f64,
+    y_nudge: f64,
+    color: gdk::RGBA,
+) {
     let (cols, rows, spans) = ringo_emblem_grid();
     if *cols == 0 || *rows == 0 {
         return;
@@ -86,9 +92,12 @@ fn draw_ringo_emblem(cr: &cairo::Context, w: i32, h: i32, color: gdk::RGBA) {
         color.blue() as f64,
         color.alpha() as f64,
     );
-    let cell = ((w as f64) / (*cols as f64)).min((h as f64) / (*rows as f64));
-    let ox = ((w as f64) - (*cols as f64) * cell) * 0.5;
-    let oy = ((h as f64) - (*rows as f64) * cell) * 0.5;
+    let box_sz = size.min(w as f64).min(h as f64).max(1.0);
+    let cell = (box_sz / (*cols as f64)).min(box_sz / (*rows as f64));
+    let gw = (*cols as f64) * cell;
+    let gh = (*rows as f64) * cell;
+    let ox = ((w as f64) - gw) * 0.5;
+    let oy = (((h as f64) - gh) * 0.5 + y_nudge).clamp(0.0, ((h as f64) - gh).max(0.0));
     for &(row, x_start, x_end) in spans {
         let x0 = ox + (x_start as f64) * cell;
         let x1 = ox + (x_end as f64) * cell;
@@ -103,6 +112,11 @@ fn draw_ringo_emblem(cr: &cairo::Context, w: i32, h: i32, color: gdk::RGBA) {
     let _ = cr.fill();
 }
 
+#[allow(dead_code)]
+fn draw_ringo_emblem(cr: &cairo::Context, w: i32, h: i32, color: gdk::RGBA) {
+    draw_ringo_emblem_box(cr, w, h, w.min(h) as f64, 0.0, color);
+}
+
 /// Draws the canonical 20×20 unbitten Ringo emblem SSOT using the current CSS foreground color
 /// so it stays synchronized with the system tray icons and adaptive Light/Dark contrast.
 fn build_ringo_logo_glyph() -> gtk::DrawingArea {
@@ -113,7 +127,7 @@ fn build_ringo_logo_glyph() -> gtk::DrawingArea {
     da.set_halign(gtk::Align::Center);
     da.set_valign(gtk::Align::Center);
     da.set_draw_func(|widget, cr, w, h| {
-        draw_ringo_emblem(cr, w, h, widget.color());
+        draw_ringo_emblem_box(cr, w, h, 15.0, -0.5, widget.color());
     });
     da
 }
@@ -123,8 +137,8 @@ fn build_ringo_logo_glyph() -> gtk::DrawingArea {
 fn build_control_center_glyph() -> gtk::DrawingArea {
     let da = gtk::DrawingArea::new();
     da.add_css_class("ringo-panel-glyph");
-    da.set_content_width(16);
-    da.set_content_height(16);
+    da.set_content_width(14);
+    da.set_content_height(14);
     da.set_halign(gtk::Align::Center);
     da.set_valign(gtk::Align::Center);
     da.set_draw_func(|widget, cr, w, h| {
@@ -163,6 +177,70 @@ fn build_control_center_glyph() -> gtk::DrawingArea {
     da
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopBarSpaceItem {
+    pub target_workspace: usize,
+    pub col: usize,
+    pub name: String,
+    pub is_fullscreen: bool,
+}
+
+/// Computes the horizontal spaces in the active row and the active dot index for `monitor_slot`
+/// (ordered left-to-right identically to `ringo-comp::RingoState::ordered_outputs()`).
+pub fn build_top_bar_spaces(
+    workspaces: &[WorkspaceSnapshot],
+    active_workspace: usize,
+    monitor_slot: usize,
+) -> (Vec<TopBarSpaceItem>, usize) {
+    let (active_row, active_col) = workspaces
+        .iter()
+        .find(|w| w.index == active_workspace)
+        .map(|w| (w.row, w.col))
+        .unwrap_or((0, 0));
+
+    let mut row_spaces: Vec<&WorkspaceSnapshot> = workspaces
+        .iter()
+        .filter(|w| w.row == active_row)
+        .collect();
+    row_spaces.sort_by_key(|w| w.col);
+
+    if row_spaces.is_empty() {
+        return (
+            vec![TopBarSpaceItem {
+                target_workspace: 0,
+                col: 0,
+                name: String::new(),
+                is_fullscreen: false,
+            }],
+            0,
+        );
+    }
+
+    let active_pos = row_spaces
+        .iter()
+        .position(|w| w.col == active_col)
+        .unwrap_or(0);
+    let mon_active_pos = active_pos
+        .saturating_add(monitor_slot)
+        .min(row_spaces.len() - 1);
+
+    let items = row_spaces
+        .iter()
+        .enumerate()
+        .map(|(pos, ws)| {
+            let target_pos = pos.saturating_sub(monitor_slot);
+            TopBarSpaceItem {
+                target_workspace: row_spaces[target_pos].index,
+                col: ws.col,
+                name: ws.name.clone(),
+                is_fullscreen: ws.is_fullscreen_space,
+            }
+        })
+        .collect();
+
+    (items, mon_active_pos)
+}
+
 pub struct PanelWindow {
     pub _monitor_name: String,
     pub window: gtk::ApplicationWindow,
@@ -173,8 +251,9 @@ pub struct PanelWindow {
     logo_glyph: gtk::DrawingArea,
     cc_glyph: gtk::DrawingArea,
     mon_dims: Rc<Cell<(f64, f64)>>,
-    global_menu: GlobalMenuBar,
-    _tray: TrayManager,
+    top_bar_spaces_box: gtk::Box,
+    top_bar_spaces_state: std::cell::RefCell<(Vec<TopBarSpaceItem>, usize)>,
+    top_bar_space_buttons: Rc<std::cell::RefCell<Vec<gtk::Button>>>,
     top_scroll_strip: gtk::ApplicationWindow,
     left_bar: gtk::ApplicationWindow,
     left_bar_overlay: gtk::Overlay,
@@ -216,7 +295,6 @@ impl PanelWindow {
         app: &gtk::Application,
         monitor: &gdk::Monitor,
         monitor_name: String,
-        is_primary: bool,
         mon_snap: Option<&MonitorSnapshot>,
         glass_cache: GlassBackdropCache,
         ipc: IpcClient,
@@ -286,7 +364,7 @@ impl PanelWindow {
         });
         bar.add_controller(scroll);
 
-        // --- Left: Ringo (NixOS) Apple Menu + clickable active app / Global Menu ---
+        // --- Left: Ringo (NixOS) Apple Menu + horizontal workspace dot indicators ---
         let left = gtk::Box::new(gtk::Orientation::Horizontal, 1);
         left.set_valign(gtk::Align::Center);
         let ringo_btn = gtk::MenuButton::new();
@@ -302,18 +380,34 @@ impl PanelWindow {
         )));
         left.append(&ringo_btn);
 
-        let global_menu = GlobalMenuBar::new(ipc.clone());
-        left.append(&global_menu.container);
+        let top_bar_spaces_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        top_bar_spaces_box.add_css_class("ringo-top-bar-spaces");
+        top_bar_spaces_box.set_halign(gtk::Align::Start);
+        top_bar_spaces_box.set_valign(gtk::Align::Center);
+        left.append(&top_bar_spaces_box);
+
+        let initial_top_spaces = vec![TopBarSpaceItem {
+            target_workspace: 0,
+            col: 0,
+            name: String::new(),
+            is_fullscreen: false,
+        }];
+        let top_bar_space_buttons = Rc::new(std::cell::RefCell::new(Vec::new()));
+        rebuild_top_bar_pills(
+            &top_bar_spaces_box,
+            &top_bar_space_buttons,
+            &ipc,
+            &initial_top_spaces,
+            0,
+        );
         bar.set_start_widget(Some(&left));
 
         // Center stays clean — NotchWindow hangs as its own Layer::Overlay pill flush at top-center.
 
-        // --- Right (macOS 27 canonical order, left-to-right):
-        //     [3rd-party SNI Tray] [IME あ/A] [Bluetooth] [Sound] [Wi-Fi] [Battery] [Focus/DND] [Spotlight] [Control Center] [Date & Time] ---
-        let right = gtk::Box::new(gtk::Orientation::Horizontal, 1);
+        // --- Right (macOS 27 canonical order, left-to-right; SNI Tray lives in the Notch Control tab):
+        //     [IME あ/A] [Bluetooth] [Sound] [Wi-Fi] [Battery] [Focus/DND] [Spotlight] [Control Center] [Date & Time] ---
+        let right = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         right.set_valign(gtk::Align::Center);
-        let tray = TrayManager::new(is_primary);
-        right.append(&tray.container);
 
         // Fcitx5 / Mozc IME status badge (`あ` / `A`) shared across all displays (macOS parity).
         ensure_ime_poller();
@@ -336,7 +430,7 @@ impl PanelWindow {
         bt_btn.add_css_class("ringo-panel-icon-btn");
         bt_btn.set_has_frame(false);
         let bt_icon = gtk::Image::from_icon_name("bluetooth-active-symbolic");
-        bt_icon.set_pixel_size(15);
+        bt_icon.set_pixel_size(14);
         bt_btn.set_child(Some(&bt_icon));
         bt_btn.set_tooltip_text(Some("Bluetooth"));
         bt_btn.set_visible(false);
@@ -353,7 +447,7 @@ impl PanelWindow {
         vol_btn.add_css_class("ringo-panel-icon-btn");
         vol_btn.set_has_frame(false);
         let vol_icon = gtk::Image::from_icon_name("audio-volume-high-symbolic");
-        vol_icon.set_pixel_size(16);
+        vol_icon.set_pixel_size(14);
         vol_btn.set_child(Some(&vol_icon));
         vol_btn.set_tooltip_text(Some("音量 (スクロールで調整・クリックでミュート)"));
         vol_btn.connect_clicked(|_| sysinfo::toggle_sink_mute());
@@ -370,7 +464,7 @@ impl PanelWindow {
         net_btn.add_css_class("ringo-panel-icon-btn");
         net_btn.set_has_frame(false);
         let net_icon = gtk::Image::from_icon_name("network-wireless-signal-excellent-symbolic");
-        net_icon.set_pixel_size(16);
+        net_icon.set_pixel_size(14);
         net_btn.set_child(Some(&net_icon));
         net_btn.set_tooltip_text(Some("Wi-Fi / ネットワーク設定"));
         net_btn.connect_clicked(|_| {
@@ -388,9 +482,9 @@ impl PanelWindow {
         let batt_btn = gtk::Button::new();
         batt_btn.add_css_class("ringo-panel-icon-btn");
         batt_btn.set_has_frame(false);
-        let batt_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let batt_row = gtk::Box::new(gtk::Orientation::Horizontal, 3);
         let batt_icon = gtk::Image::from_icon_name("battery-good-symbolic");
-        batt_icon.set_pixel_size(15);
+        batt_icon.set_pixel_size(14);
         let batt_lbl = gtk::Label::new(Some(""));
         batt_lbl.add_css_class("ringo-clock-label");
         batt_row.append(&batt_icon);
@@ -407,7 +501,7 @@ impl PanelWindow {
         dnd_btn.add_css_class("ringo-panel-icon-btn");
         dnd_btn.set_has_frame(false);
         let dnd_icon = gtk::Image::from_icon_name("weather-clear-night-symbolic");
-        dnd_icon.set_pixel_size(14);
+        dnd_icon.set_pixel_size(13);
         dnd_btn.set_child(Some(&dnd_icon));
         dnd_btn.set_tooltip_text(Some("おやすみモード中 (クリックで解除)"));
         dnd_btn.set_visible(false);
@@ -421,7 +515,7 @@ impl PanelWindow {
         spot_btn.add_css_class("ringo-panel-icon-btn");
         spot_btn.set_has_frame(false);
         let spot_img = gtk::Image::from_icon_name("system-search-symbolic");
-        spot_img.set_pixel_size(15);
+        spot_img.set_pixel_size(14);
         spot_btn.set_child(Some(&spot_img));
         spot_btn.set_tooltip_text(Some("Ringo Spotlight (Super+Space)"));
         spot_btn.connect_clicked(|_| {
@@ -500,7 +594,7 @@ impl PanelWindow {
         top_scroll_strip.set_child(Some(&strip_box));
         top_scroll_strip.set_visible(false);
 
-        // Left-edge vertical workspace scroll bar matching the top menu bar's 32px width.
+        // Left-edge vertical workspace scroll bar matching the top menu bar's 28px width.
         let left_bar = gtk::ApplicationWindow::builder()
             .application(app)
             .decorated(false)
@@ -537,7 +631,7 @@ impl PanelWindow {
         left_bar_box.set_hexpand(false);
         left_bar_box.set_vexpand(true);
 
-        // Vertical scroll wheel on the 32px left bar steps vertical workspace rows by 1.
+        // Vertical scroll wheel on the 28px left bar steps vertical workspace rows by 1.
         let lb_scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
         let ipc_lb_scroll = ipc.clone();
         let lb_scroll_acc = Rc::new(Cell::new(0.0_f64));
@@ -556,7 +650,7 @@ impl PanelWindow {
         });
         left_bar_box.add_controller(lb_scroll);
 
-        let left_bar_rows_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let left_bar_rows_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
         left_bar_rows_box.add_css_class("ringo-left-bar-rows");
         left_bar_rows_box.set_halign(gtk::Align::Center);
         left_bar_rows_box.set_valign(gtk::Align::Center);
@@ -782,8 +876,9 @@ impl PanelWindow {
             logo_glyph,
             cc_glyph,
             mon_dims,
-            global_menu,
-            _tray: tray,
+            top_bar_spaces_box,
+            top_bar_spaces_state: std::cell::RefCell::new((initial_top_spaces, 0)),
+            top_bar_space_buttons,
             top_scroll_strip,
             left_bar,
             left_bar_overlay,
@@ -937,7 +1032,6 @@ impl PanelWindow {
     pub fn update(
         &self,
         mon: &MonitorSnapshot,
-        focused: Option<&WindowSnapshot>,
         mode: AppearanceMode,
         top_bar_tint: f64,
     ) {
@@ -980,7 +1074,36 @@ impl PanelWindow {
             self.logo_glyph.queue_draw();
             self.cc_glyph.queue_draw();
         }
-        self.global_menu.update_focused(focused);
+    }
+
+    pub fn update_workspace_cols(&self, spaces: &[TopBarSpaceItem], active_idx: usize) {
+        let fallback;
+        let items: &[TopBarSpaceItem] = if spaces.is_empty() {
+            fallback = [TopBarSpaceItem {
+                target_workspace: 0,
+                col: 0,
+                name: String::new(),
+                is_fullscreen: false,
+            }];
+            &fallback
+        } else {
+            spaces
+        };
+        let active = active_idx.min(items.len() - 1);
+        {
+            let cur = self.top_bar_spaces_state.borrow();
+            if cur.1 == active && cur.0.as_slice() == items {
+                return;
+            }
+        }
+        *self.top_bar_spaces_state.borrow_mut() = (items.to_vec(), active);
+        rebuild_top_bar_pills(
+            &self.top_bar_spaces_box,
+            &self.top_bar_space_buttons,
+            &self.left_bar_ipc,
+            items,
+            active,
+        );
     }
 
     pub fn update_workspace_rows(&self, row_count: usize, active_row: usize) {
@@ -1037,6 +1160,32 @@ impl PanelWindow {
         }
     }
 
+    pub fn top_bar_space_count_for_test(&self) -> usize {
+        self.top_bar_space_buttons.borrow().len()
+    }
+
+    pub fn top_bar_active_space_for_test(&self) -> Option<usize> {
+        self.top_bar_space_buttons
+            .borrow()
+            .iter()
+            .position(|btn| btn.has_css_class("active"))
+    }
+
+    pub fn click_top_bar_space_for_test(&self, idx: usize) -> bool {
+        if let Some(btn) = self.top_bar_space_buttons.borrow().get(idx).cloned() {
+            btn.emit_clicked();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn has_tray_widget_for_test(&self) -> bool {
+        let bar_w = self.bar.upcast_ref::<gtk::Widget>();
+        widget_tree_has_css_class(bar_w, "ringo-tray")
+            || widget_tree_has_css_class(bar_w, "ringo-tray-btn")
+    }
+
     pub fn refresh_backdrop(&self) {
         self.backdrop.queue_draw();
         self.left_bar_backdrop.queue_draw();
@@ -1046,13 +1195,27 @@ impl PanelWindow {
     }
 }
 
-/// Renders the 21×21 concave macOS 27 squircle corner fillet at screen `(31, 31)`:
-/// - Fills only the spandrel inside `lx >= 1.0 && ly >= 1.0` (screen `x >= 32, y >= 32`)
+fn widget_tree_has_css_class(root: &gtk::Widget, cls: &str) -> bool {
+    if root.has_css_class(cls) {
+        return true;
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if widget_tree_has_css_class(&c, cls) {
+            return true;
+        }
+        child = c.next_sibling();
+    }
+    false
+}
+
+/// Renders the 21×21 concave macOS 27 squircle corner fillet at screen `(27, 27)`:
+/// - Fills only the spandrel inside `lx >= 1.0 && ly >= 1.0` (screen `x >= 28, y >= 28`)
 ///   outside the `R = 20.0, n = 3.1` superellipse curve so there is zero double-blending
 ///   over the top menu bar or left workspace bar.
 /// - Strokes a continuous 1px rim along `R = 20.5` connecting `.ringo-panel.has-left-bar`
-///   at `(21.0, 0.5)` (= screen `(52.0, 31.5)`) to `.ringo-left-bar.has-top-bar` at
-///   `(0.5, 21.0)` (= screen `(31.5, 52.0)`).
+///   at `(21.0, 0.5)` (= screen `(48.0, 27.5)`) to `.ringo-left-bar.has-top-bar` at
+///   `(0.5, 21.0)` (= screen `(27.5, 48.0)`).
 fn draw_inner_corner_fillet(
     cr: &cairo::Context,
     glass_cache: &GlassBackdropCache,
@@ -1110,6 +1273,55 @@ fn draw_inner_corner_fillet(
     let _ = cr.restore();
 }
 
+fn rebuild_top_bar_pills(
+    spaces_box: &gtk::Box,
+    buttons: &Rc<std::cell::RefCell<Vec<gtk::Button>>>,
+    ipc: &IpcClient,
+    spaces: &[TopBarSpaceItem],
+    active_idx: usize,
+) {
+    if spaces.is_empty() {
+        return;
+    }
+    let active = active_idx.min(spaces.len() - 1);
+    while let Some(child) = spaces_box.first_child() {
+        spaces_box.remove(&child);
+    }
+    let mut btns = buttons.borrow_mut();
+    btns.clear();
+    for (i, item) in spaces.iter().enumerate() {
+        let btn = gtk::Button::new();
+        btn.add_css_class("ringo-top-bar-space-btn");
+        btn.set_has_frame(false);
+        btn.set_halign(gtk::Align::Center);
+        btn.set_valign(gtk::Align::Center);
+        let tooltip = if item.is_fullscreen && !item.name.is_empty() {
+            format!("{} へ切り替え", item.name)
+        } else {
+            format!("デスクトップ {} へ切り替え", item.col + 1)
+        };
+        btn.set_tooltip_text(Some(&tooltip));
+
+        let pill = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        pill.add_css_class("ringo-top-bar-pill");
+        pill.set_halign(gtk::Align::Center);
+        pill.set_valign(gtk::Align::Center);
+        if i == active {
+            btn.add_css_class("active");
+            pill.add_css_class("active");
+        }
+        btn.set_child(Some(&pill));
+
+        let ipc_btn = ipc.clone();
+        let target = item.target_workspace;
+        btn.connect_clicked(move |_| {
+            ipc_btn.send(CompositorCommand::SwitchWorkspace(target));
+        });
+        spaces_box.append(&btn);
+        btns.push(btn);
+    }
+}
+
 fn rebuild_left_bar_pills(
     rows_box: &gtk::Box,
     buttons: &Rc<std::cell::RefCell<Vec<gtk::Button>>>,
@@ -1134,6 +1346,8 @@ fn rebuild_left_bar_pills(
 
         let pill = gtk::Box::new(gtk::Orientation::Vertical, 0);
         pill.add_css_class("ringo-left-bar-pill");
+        pill.set_halign(gtk::Align::Center);
+        pill.set_valign(gtk::Align::Center);
         if r == active {
             btn.add_css_class("active");
             pill.add_css_class("active");
@@ -1355,5 +1569,67 @@ mod tests {
         // 1px rim meets top hairline at (20, 0) and left hairline at (0, 20).
         assert!(alpha_at(20, 0) > 0, "top rim endpoint must connect at (20, 0)");
         assert!(alpha_at(0, 20) > 0, "left rim endpoint must connect at (0, 20)");
+    }
+
+    fn ws(index: usize, row: usize, col: usize, name: &str) -> WorkspaceSnapshot {
+        WorkspaceSnapshot {
+            index,
+            row,
+            col,
+            name: name.to_string(),
+            is_fullscreen_space: false,
+            window_count: 0,
+        }
+    }
+
+    #[test]
+    fn build_top_bar_spaces_filters_active_row_and_tracks_position() {
+        let spaces = vec![
+            ws(0, 0, 0, "Desktop 1-1"),
+            ws(1, 0, 1, "Desktop 1-2"),
+            ws(2, 0, 2, "Desktop 1-3"),
+            ws(3, 1, 0, "Desktop 2-1"),
+            ws(4, 1, 1, "Desktop 2-2"),
+        ];
+
+        let (items, active) = build_top_bar_spaces(&spaces, 1, 0);
+        assert_eq!(items.len(), 3);
+        assert_eq!(active, 1);
+        assert_eq!(items[0].target_workspace, 0);
+        assert_eq!(items[1].target_workspace, 1);
+        assert_eq!(items[2].target_workspace, 2);
+
+        let (row2_items, row2_active) = build_top_bar_spaces(&spaces, 4, 0);
+        assert_eq!(row2_items.len(), 2);
+        assert_eq!(row2_active, 1);
+        assert_eq!(row2_items[0].target_workspace, 3);
+        assert_eq!(row2_items[1].target_workspace, 4);
+    }
+
+    #[test]
+    fn build_top_bar_spaces_maps_dual_monitor_slots_and_targets() {
+        let spaces = vec![
+            ws(0, 0, 0, "Desktop 1-1"),
+            ws(1, 0, 1, "Desktop 1-2"),
+            ws(2, 0, 2, "Desktop 1-3"),
+        ];
+
+        let (slot0, active0) = build_top_bar_spaces(&spaces, 0, 0);
+        assert_eq!(active0, 0);
+        assert_eq!(slot0[2].target_workspace, 2);
+
+        let (slot1, active1) = build_top_bar_spaces(&spaces, 0, 1);
+        assert_eq!(active1, 1);
+        assert_eq!(slot1[0].target_workspace, 0);
+        assert_eq!(slot1[1].target_workspace, 0);
+        assert_eq!(slot1[2].target_workspace, 1);
+    }
+
+    #[test]
+    fn build_top_bar_spaces_handles_empty_workspaces_fallback() {
+        let (items, active) = build_top_bar_spaces(&[], 0, 0);
+        assert_eq!(items.len(), 1);
+        assert_eq!(active, 0);
+        assert_eq!(items[0].target_workspace, 0);
     }
 }

@@ -1,11 +1,15 @@
-//! Menu Bar & Notch settings page (`control-center` / aliased as `menubar` and `notch`).
+//! Menu Bar, Weather Forecast Location & Notch settings page
+//! (`control-center` / aliased as `menubar` and `notch`).
 //!
-//! Keeps the standard Menu Bar clock/battery groups at the top and integrates all
-//! Notch (`notch@ringo.local` / `~/.config/notchnux/config.json`) settings below,
-//! synchronized live with `ringo-shell-ui` and the standalone `--notch-prefs` window.
+//! Synchronizes Menu Bar tint/auto-hide, shared Open-Meteo weather region
+//! (`~/.config/notchnux/config.json::weatherLocation`), and all Notch dashboard
+//! settings live with `ringo-shell-ui` and the standalone `--notch-prefs` window.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::process::Command;
 use std::rc::Rc;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use adw::prelude::*;
@@ -13,12 +17,31 @@ use glib::clone;
 
 use crate::helpers;
 use crate::notch_config::{
-    BlurConfig, NotchConfigStore, BLUR_PRESETS, BLUR_RADIUS_MAX, BLUR_RADIUS_MIN, FEATURE_DEFS,
-    TAB_DEFS,
+    format_location_summary, open_meteo_geocoding_url, parse_geocoding_response,
+    preset_index_for, BlurConfig, NotchConfigStore, WeatherSearchResult, BLUR_PRESETS,
+    BLUR_RADIUS_MAX, BLUR_RADIUS_MIN, FEATURE_DEFS, TAB_DEFS, WEATHER_PRESETS,
 };
 
-const INTERFACE_SCHEMA: &str = "org.gnome.desktop.interface";
-const CLOCK_FORMAT_CHOICES: &[(&str, &str)] = &[("24h", "24 時間制"), ("12h", "12 時間制")];
+const LIQUID_GLASS_SCHEMA: &str = "org.ringo.shell.extensions.liquid-glass";
+const TOP_BAR_TINT_KEY: &str = "top-bar-tint-strength";
+
+const TOPBAR_FEATURE_IDS: &[&str] = &[
+    "hideShellDateMenu",
+    "hidePanel",
+    "reclaimSpace",
+    "autoHideWithPanel",
+    "topScroll",
+];
+const WEATHER_FEATURE_IDS: &[&str] = &["weatherAutoRefresh"];
+const NOTCH_FEATURE_IDS: &[&str] = &[
+    "showDateOnPill",
+    "showBattery",
+    "showPrivacy",
+    "pillMarquee",
+    "calendarSync",
+    "notifPeek",
+    "showPowerButton",
+];
 
 fn markup(text: &str) -> String {
     glib::markup_escape_text(text).into()
@@ -30,81 +53,275 @@ fn remove_source_if_present(id: glib::SourceId) {
     }
 }
 
-fn build_clock_group() -> Option<adw::PreferencesGroup> {
-    let settings = helpers::try_settings(INTERFACE_SCHEMA)?;
-    let group = adw::PreferencesGroup::builder()
-        .title("時計")
-        .description("対応アプリ向けの時計表記設定です（Ringo 上部バーの時計は 24 時間制・曜日付きで固定表示されます）")
+fn add_feature_switch_row(
+    grp: &adw::PreferencesGroup,
+    config: &Rc<RefCell<NotchConfigStore>>,
+    feature_id: &str,
+) -> Option<adw::SwitchRow> {
+    let f = FEATURE_DEFS.iter().find(|f| f.id == feature_id)?;
+    let row = adw::SwitchRow::builder()
+        .title(markup(f.label))
+        .subtitle(markup(f.description))
+        .active(config.borrow().is_feature_enabled(f.id))
         .build();
-
-    let format_labels: Vec<&str> = CLOCK_FORMAT_CHOICES.iter().map(|(_, l)| *l).collect();
-    let format_row = adw::ComboRow::builder().title("時刻の表記").build();
-    format_row.set_model(Some(&gtk::StringList::new(&format_labels)));
-    let cur = settings.string("clock-format");
-    if let Some(pos) = CLOCK_FORMAT_CHOICES
-        .iter()
-        .position(|(v, _)| *v == cur.as_str())
-    {
-        format_row.set_selected(pos as u32);
-    }
-    let settings_sel = settings.clone();
-    format_row.connect_selected_notify(move |combo| {
-        if let Some(&(val, _)) = CLOCK_FORMAT_CHOICES.get(combo.selected() as usize) {
-            let _ = settings_sel.set_string("clock-format", val);
-        }
+    let cfg = config.clone();
+    let fid = f.id;
+    row.connect_active_notify(move |r| {
+        cfg.borrow_mut().set_feature_enabled(fid, r.is_active());
     });
-    let format_weak = format_row.downgrade();
-    settings.connect_changed(Some("clock-format"), move |s, k| {
-        let Some(combo) = format_weak.upgrade() else {
-            return;
-        };
-        let val = s.string(k);
-        if let Some(pos) = CLOCK_FORMAT_CHOICES
-            .iter()
-            .position(|(v, _)| *v == val.as_str())
-        {
-            let pos_u32 = pos as u32;
-            if combo.selected() != pos_u32 {
-                combo.set_selected(pos_u32);
-            }
-        }
-    });
-    group.add(&format_row);
-
-    let show_sec = adw::SwitchRow::builder().title("秒を表示").build();
-    settings
-        .bind("clock-show-seconds", &show_sec, "active")
-        .flags(gio::SettingsBindFlags::DEFAULT)
-        .build();
-    group.add(&show_sec);
-
-    let show_wd = adw::SwitchRow::builder().title("曜日を表示").build();
-    settings
-        .bind("clock-show-weekday", &show_wd, "active")
-        .flags(gio::SettingsBindFlags::DEFAULT)
-        .build();
-    group.add(&show_wd);
-
-    Some(group)
+    grp.add(&row);
+    Some(row)
 }
 
-fn build_status_group() -> Option<adw::PreferencesGroup> {
-    let settings = helpers::try_settings(INTERFACE_SCHEMA)?;
-    let group = adw::PreferencesGroup::builder()
-        .title("状態")
-        .description("対応アプリ向けのバッテリー残量表示設定です（ノッチ上の表示は下の「ノッチにバッテリーを表示」で切り替えます）")
+fn build_topbar_group(page: &adw::PreferencesPage, config: &Rc<RefCell<NotchConfigStore>>) {
+    let grp = adw::PreferencesGroup::builder()
+        .title("メニューバー")
+        .description("28px 上部バーと画面上端の挙動・透明度を設定します。")
         .build();
 
-    let bat_pct = adw::SwitchRow::builder()
-        .title("バッテリー残量を数字で表示")
-        .build();
-    settings
-        .bind("show-battery-percentage", &bat_pct, "active")
-        .flags(gio::SettingsBindFlags::DEFAULT)
-        .build();
-    group.add(&bat_pct);
+    if let Some(settings) = helpers::try_settings(LIQUID_GLASS_SCHEMA) {
+        if settings
+            .settings_schema()
+            .is_some_and(|s| s.has_key(TOP_BAR_TINT_KEY))
+        {
+            let tint_row = adw::SpinRow::with_range(0.0, 1.0, 0.05);
+            tint_row.set_title("上部バーの透明度（色合いの強さ）");
+            tint_row.set_subtitle("0.00 で透明、1.00 で色付き（外観の「透明度」とも連動）");
+            tint_row.set_digits(2);
+            tint_row.set_value(settings.double(TOP_BAR_TINT_KEY));
 
-    Some(group)
+            let syncing = Rc::new(Cell::new(false));
+            {
+                let settings_wr = settings.clone();
+                let sync_wr = syncing.clone();
+                tint_row.connect_value_notify(move |r| {
+                    if sync_wr.get() {
+                        return;
+                    }
+                    sync_wr.set(true);
+                    let _ = settings_wr.set_double(TOP_BAR_TINT_KEY, r.value());
+                    sync_wr.set(false);
+                });
+            }
+            {
+                let row_weak = tint_row.downgrade();
+                let sync_rd = syncing.clone();
+                settings.connect_changed(Some(TOP_BAR_TINT_KEY), move |s, k| {
+                    if sync_rd.get() {
+                        return;
+                    }
+                    let Some(r) = row_weak.upgrade() else {
+                        return;
+                    };
+                    let val = s.double(k);
+                    if (r.value() - val).abs() > 1e-4 {
+                        sync_rd.set(true);
+                        r.set_value(val);
+                        sync_rd.set(false);
+                    }
+                });
+            }
+            grp.add(&tint_row);
+        }
+    }
+
+    let _ = add_feature_switch_row(&grp, config, "hideShellDateMenu");
+    let hide_panel_row = add_feature_switch_row(&grp, config, "hidePanel");
+    let reclaim_row = add_feature_switch_row(&grp, config, "reclaimSpace");
+    if let (Some(hide_r), Some(reclaim_r)) = (hide_panel_row, reclaim_row) {
+        reclaim_r.set_sensitive(hide_r.is_active());
+        hide_r.connect_active_notify(clone!(
+            #[weak]
+            reclaim_r,
+            move |r| {
+                reclaim_r.set_sensitive(r.is_active());
+            }
+        ));
+    }
+    let _ = add_feature_switch_row(&grp, config, "autoHideWithPanel");
+    let _ = add_feature_switch_row(&grp, config, "topScroll");
+
+    page.add(&grp);
+}
+
+fn build_weather_group(
+    page: &adw::PreferencesPage,
+    config: &Rc<RefCell<NotchConfigStore>>,
+    on_rebuild: Rc<dyn Fn()>,
+) {
+    let grp = adw::PreferencesGroup::builder()
+        .title("天気予報")
+        .description("ノッチのカレンダータブとデスクトップの天気ウィジェットで共通使用する地域を設定します。")
+        .build();
+
+    let cur = config.borrow().weather_location();
+    let custom_idx = preset_index_for(&cur);
+    let mut labels: Vec<String> = WEATHER_PRESETS
+        .iter()
+        .map(|p| p.label.to_string())
+        .collect();
+    if custom_idx.is_none() {
+        labels.push(format!("カスタム：{}", cur.name));
+    }
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let model = gtk::StringList::new(&refs);
+    let sel_idx = custom_idx.unwrap_or(WEATHER_PRESETS.len()) as u32;
+
+    let region_row = adw::ComboRow::builder()
+        .title("地域")
+        .subtitle(markup(&format_location_summary(&cur)))
+        .model(&model)
+        .selected(sel_idx)
+        .build();
+    {
+        let cfg = config.clone();
+        region_row.connect_selected_notify(move |r| {
+            let idx = r.selected() as usize;
+            if let Some(p) = WEATHER_PRESETS.get(idx) {
+                let loc = p.to_location();
+                r.set_subtitle(&markup(&format_location_summary(&loc)));
+                cfg.borrow_mut().set_weather_location(&loc);
+            }
+        });
+    }
+    grp.add(&region_row);
+
+    let search_row = adw::EntryRow::builder()
+        .title("都市名で検索（例：浜松・函館・London）")
+        .show_apply_button(true)
+        .build();
+    let result_rows: Rc<RefCell<Vec<adw::ActionRow>>> = Rc::new(RefCell::new(Vec::new()));
+    let search_gen = Rc::new(Cell::new(0u64));
+    {
+        let grp_weak = grp.downgrade();
+        let cfg = config.clone();
+        let rr_slot = result_rows.clone();
+        let gen_slot = search_gen.clone();
+        let rebuild_cb = on_rebuild;
+        search_row.connect_apply(move |entry| {
+            let Some(grp_strong) = grp_weak.upgrade() else {
+                return;
+            };
+            for old in rr_slot.borrow_mut().drain(..) {
+                grp_strong.remove(&old);
+            }
+            let query = entry.text().to_string();
+            let Some(url) = open_meteo_geocoding_url(&query) else {
+                return;
+            };
+            let my_gen = gen_slot.get().wrapping_add(1);
+            gen_slot.set(my_gen);
+
+            let status_row = adw::ActionRow::builder()
+                .title("検索中…")
+                .subtitle(markup(&format!("「{}」の候補を取得しています", query.trim())))
+                .build();
+            grp_strong.add(&status_row);
+            rr_slot.borrow_mut().push(status_row);
+
+            let (tx, rx) = mpsc::channel::<Result<Vec<WeatherSearchResult>, ()>>();
+            std::thread::Builder::new()
+                .name("ringo-weather-geocode".to_string())
+                .spawn(move || {
+                    let res = Command::new("curl")
+                        .args(["-fsS", "--max-time", "6", &url])
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| parse_geocoding_response(&o.stdout))
+                        .ok_or(());
+                    let _ = tx.send(res);
+                })
+                .ok();
+
+            let gw = grp_weak.clone();
+            let ew = entry.downgrade();
+            let rr_poll = rr_slot.clone();
+            let gen_poll = gen_slot.clone();
+            let cfg_poll = cfg.clone();
+            let rb_poll = rebuild_cb.clone();
+            glib::timeout_add_local(Duration::from_millis(120), move || {
+                let (Some(grp_live), Some(_entry_live)) = (gw.upgrade(), ew.upgrade()) else {
+                    return glib::ControlFlow::Break;
+                };
+                if gen_poll.get() != my_gen {
+                    return glib::ControlFlow::Break;
+                }
+                match rx.try_recv() {
+                    Ok(Ok(results)) => {
+                        for old in rr_poll.borrow_mut().drain(..) {
+                            grp_live.remove(&old);
+                        }
+                        if results.is_empty() {
+                            let empty_row = adw::ActionRow::builder()
+                                .title("該当する都市が見つかりませんでした")
+                                .subtitle("別の表記や都市名でお試しください")
+                                .build();
+                            grp_live.add(&empty_row);
+                            rr_poll.borrow_mut().push(empty_row);
+                        } else {
+                            for item in results.into_iter().take(5) {
+                                let coords = format_location_summary(&item.location);
+                                let sub = if item.subtitle.is_empty() {
+                                    coords
+                                } else {
+                                    format!("{} — {}", item.subtitle, coords)
+                                };
+                                let row = adw::ActionRow::builder()
+                                    .title(markup(&item.location.name))
+                                    .subtitle(markup(&sub))
+                                    .activatable(true)
+                                    .build();
+                                row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+                                let loc = item.location;
+                                let cfg_click = cfg_poll.clone();
+                                let rb_click = rb_poll.clone();
+                                row.connect_activated(move |_| {
+                                    cfg_click.borrow_mut().set_weather_location(&loc);
+                                    rb_click();
+                                });
+                                grp_live.add(&row);
+                                rr_poll.borrow_mut().push(row);
+                            }
+                        }
+                        glib::ControlFlow::Break
+                    }
+                    Ok(Err(())) => {
+                        for old in rr_poll.borrow_mut().drain(..) {
+                            grp_live.remove(&old);
+                        }
+                        let err_row = adw::ActionRow::builder()
+                            .title("検索できませんでした")
+                            .subtitle("オフラインまたは通信エラーです（プリセット地域はオフラインでも選択できます）")
+                            .build();
+                        grp_live.add(&err_row);
+                        rr_poll.borrow_mut().push(err_row);
+                        glib::ControlFlow::Break
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+                    Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                }
+            });
+        });
+    }
+    grp.add(&search_row);
+
+    let _ = add_feature_switch_row(&grp, config, "weatherAutoRefresh");
+
+    page.add(&grp);
+}
+
+fn build_notch_features_group(page: &adw::PreferencesPage, config: &Rc<RefCell<NotchConfigStore>>) {
+    let grp = adw::PreferencesGroup::builder()
+        .title("ノッチ：表示と機能")
+        .description("ノッチのピル表示やダッシュボードの各種機能を切り替えます。")
+        .build();
+
+    for fid in NOTCH_FEATURE_IDS {
+        let _ = add_feature_switch_row(&grp, config, fid);
+    }
+
+    page.add(&grp);
 }
 
 fn build_blur_group(page: &adw::PreferencesPage, config: &Rc<RefCell<NotchConfigStore>>) {
@@ -119,14 +336,6 @@ fn build_blur_group(page: &adw::PreferencesPage, config: &Rc<RefCell<NotchConfig
         .title("背景をぼかす")
         .active(blur.enabled)
         .build();
-    {
-        let cfg = config.clone();
-        enable_row.connect_active_notify(move |r| {
-            let on = r.is_active();
-            cfg.borrow_mut().update_blur(|b| b.enabled = on);
-        });
-    }
-    grp.add(&enable_row);
 
     let preset_labels: Vec<&str> = BLUR_PRESETS.iter().map(|p| p.label).collect();
     let model = gtk::StringList::new(&preset_labels);
@@ -139,17 +348,40 @@ fn build_blur_group(page: &adw::PreferencesPage, config: &Rc<RefCell<NotchConfig
         .title("ガラスのスタイル")
         .model(&model)
         .selected(sel_idx)
+        .sensitive(blur.enabled)
         .build();
 
     let col_spin = adw::SpinRow::with_range(BLUR_RADIUS_MIN as f64, BLUR_RADIUS_MAX as f64, 1.0);
     col_spin.set_title("閉じたときのぼかし強度");
     col_spin.set_digits(0);
     col_spin.set_value(blur.collapsed_radius as f64);
+    col_spin.set_sensitive(blur.enabled);
 
     let exp_spin = adw::SpinRow::with_range(BLUR_RADIUS_MIN as f64, BLUR_RADIUS_MAX as f64, 1.0);
     exp_spin.set_title("開いたときのぼかし強度");
     exp_spin.set_digits(0);
     exp_spin.set_value(blur.expanded_radius as f64);
+    exp_spin.set_sensitive(blur.enabled);
+
+    {
+        let cfg = config.clone();
+        enable_row.connect_active_notify(clone!(
+            #[weak]
+            preset_row,
+            #[weak]
+            col_spin,
+            #[weak]
+            exp_spin,
+            move |r| {
+                let on = r.is_active();
+                cfg.borrow_mut().update_blur(|b| b.enabled = on);
+                preset_row.set_sensitive(on);
+                col_spin.set_sensitive(on);
+                exp_spin.set_sensitive(on);
+            }
+        ));
+    }
+    grp.add(&enable_row);
 
     let syncing = Rc::new(Cell::new(false));
     {
@@ -246,7 +478,7 @@ fn build_monitor_group(page: &adw::PreferencesPage, config: &Rc<RefCell<NotchCon
 fn build_tabs_group(page: &adw::PreferencesPage, config: &Rc<RefCell<NotchConfigStore>>) {
     let grp = adw::PreferencesGroup::builder()
         .title("ノッチ：ダッシュボードのタブ")
-        .description("表示の切り替えやドラッグ（または上下ボタン）でタブの順序を変更できます。")
+        .description("タブの表示切り替えやドラッグ（または上下ボタン）で並び順を変更できます（展開時の初期タブは「カレンダー」が優先されます）。")
         .build();
 
     let order = config.borrow().tab_order();
@@ -376,76 +608,18 @@ fn build_tabs_group(page: &adw::PreferencesPage, config: &Rc<RefCell<NotchConfig
     }
 }
 
-fn build_features_group(page: &adw::PreferencesPage, config: &Rc<RefCell<NotchConfigStore>>) {
-    let grp = adw::PreferencesGroup::builder()
-        .title("ノッチ：機能とパネル連携")
-        .description("ノッチ上の各種表示やトレイミラー、上部バーの非表示を切り替えます。")
-        .build();
-
-    for f in FEATURE_DEFS {
-        let row = adw::SwitchRow::builder()
-            .title(markup(f.label))
-            .subtitle(markup(f.description))
-            .active(config.borrow().is_feature_enabled(f.id))
-            .build();
-        let cfg = config.clone();
-        let fid = f.id;
-        row.connect_active_notify(move |r| {
-            cfg.borrow_mut().set_feature_enabled(fid, r.is_active());
-        });
-        grp.add(&row);
-    }
-
-    page.add(&grp);
-}
-
-fn build_tray_mirror_group(page: &adw::PreferencesPage, config: &Rc<RefCell<NotchConfigStore>>) {
-    let items = config.borrow().tray_mirror_items();
-    let grp = adw::PreferencesGroup::builder()
-        .title("ノッチに表示するトレイ項目")
-        .description("コントロールタブに表示するトレイアイコンを選びます。")
-        .build();
-
-    if items.is_empty() {
-        let info = adw::ActionRow::builder()
-            .title("表示可能なトレイ項目がまだありません")
-            .subtitle("「上部バーのインジケーターをノッチに表示」を有効にし、コントロールタブを一度開くと項目が表示されます。")
-            .build();
-        grp.add(&info);
-    } else {
-        for item in items {
-            let row = adw::SwitchRow::builder()
-                .title(markup(&item.label))
-                .active(config.borrow().is_tray_mirror_enabled(&item.id))
-                .build();
-            let cfg = config.clone();
-            let id = item.id.clone();
-            row.connect_active_notify(move |r| {
-                cfg.borrow_mut().set_tray_mirror_enabled(&id, r.is_active());
-            });
-            grp.add(&row);
-        }
-    }
-    page.add(&grp);
-}
-
-fn build_about_group(
+fn build_reset_group(
     page: &adw::PreferencesPage,
     config: &Rc<RefCell<NotchConfigStore>>,
     on_reset: Rc<dyn Fn()>,
 ) {
     let grp = adw::PreferencesGroup::builder()
-        .title("ノッチについて")
+        .title("リセット")
         .build();
-
-    let ver = adw::ActionRow::builder()
-        .title("バージョン")
-        .subtitle("1.3.0 (Rust)")
-        .build();
-    grp.add(&ver);
 
     let reset_row = adw::ActionRow::builder()
         .title("設定を初期値に戻す")
+        .subtitle("メニューバー連携・天気予報・ノッチの設定を初期値に戻します。")
         .build();
     let reset_btn = gtk::Button::builder()
         .label("リセット")
@@ -465,7 +639,7 @@ fn build_about_group(
     page.add(&grp);
 }
 
-/// Build the combined Menu Bar & Notch settings page.
+/// Build the combined Menu Bar, Weather Forecast & Notch settings page.
 pub fn build_menubar_page() -> gtk::Box {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let page_holder: Rc<RefCell<Option<adw::PreferencesPage>>> = Rc::new(RefCell::new(None));
@@ -489,20 +663,7 @@ pub fn build_menubar_page() -> gtk::Box {
             let page = adw::PreferencesPage::new();
             page.set_vexpand(true);
 
-            if let Some(clock) = build_clock_group() {
-                page.add(&clock);
-            }
-            if let Some(status) = build_status_group() {
-                page.add(&status);
-            }
-
-            build_blur_group(&page, &config);
-            build_monitor_group(&page, &config);
-            build_tabs_group(&page, &config);
-            build_features_group(&page, &config);
-            build_tray_mirror_group(&page, &config);
-
-            let reset_cb: Rc<dyn Fn()> = {
+            let rebuild_cb: Rc<dyn Fn()> = {
                 let rs = rebuild_slot.clone();
                 Rc::new(move || {
                     if let Some(ref f) = *rs.borrow() {
@@ -510,7 +671,14 @@ pub fn build_menubar_page() -> gtk::Box {
                     }
                 })
             };
-            build_about_group(&page, &config, reset_cb);
+
+            build_topbar_group(&page, &config);
+            build_weather_group(&page, &config, rebuild_cb.clone());
+            build_notch_features_group(&page, &config);
+            build_tabs_group(&page, &config);
+            build_blur_group(&page, &config);
+            build_monitor_group(&page, &config);
+            build_reset_group(&page, &config, rebuild_cb);
 
             root.append(&page);
             *page_holder.borrow_mut() = Some(page);
@@ -574,4 +742,32 @@ pub fn build_menubar_page() -> gtk::Box {
     ));
 
     root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feature_groups_partition_all_feature_defs_without_overlap() {
+        let mut seen = HashSet::new();
+        for &id in TOPBAR_FEATURE_IDS
+            .iter()
+            .chain(WEATHER_FEATURE_IDS.iter())
+            .chain(NOTCH_FEATURE_IDS.iter())
+        {
+            assert!(seen.insert(id), "duplicate feature id in menubar UI: {id}");
+            assert!(
+                FEATURE_DEFS.iter().any(|f| f.id == id),
+                "unknown feature id in menubar UI: {id}"
+            );
+        }
+        for f in FEATURE_DEFS {
+            assert!(
+                seen.contains(f.id),
+                "feature def missing from menubar UI groups: {}",
+                f.id
+            );
+        }
+    }
 }

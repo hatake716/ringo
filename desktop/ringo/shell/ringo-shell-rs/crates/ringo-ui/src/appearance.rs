@@ -341,8 +341,23 @@ pub fn needs_initial_apply_with(
     false
 }
 
+fn pixel_art_trash_icons_present_with(
+    accent_hex: &str,
+    has_icon_file: impl Fn(&[&str]) -> bool,
+) -> bool {
+    let theme = ringo_common::icon_style::pixel_art_theme_name_for_accent(accent_hex);
+    has_icon_file(&[&theme, "places", "256", "user-trash.png"])
+        && has_icon_file(&[&theme, "places", "256", "user-trash-full.png"])
+}
+
 /// Checks whether on-disk appearance/accent state disagrees with `snap` using XDG env paths.
 pub fn needs_initial_apply(snap: &RingoSettingsSnapshot) -> bool {
+    if ringo_common::icon_style::normalize(&snap.app_icon_style)
+        == ringo_common::icon_style::PIXEL_ART
+        && !pixel_art_trash_icons_present_with(&snap.accent_hex, |rel| find_data_file("icons", rel))
+    {
+        return true;
+    }
     let Some(config_home) = xdg_config_home() else {
         return false;
     };
@@ -903,6 +918,31 @@ mod tests {
         )
         .unwrap();
         assert!(needs_initial_apply_with(&fixed, &cfg, &st, |_| true));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pixel_art_trash_icons_present_check_detects_missing_empty_or_full_icon() {
+        let root = unique_temp_dir("ringo-pixel-trash-check");
+        let places = root.join("icons/Ringo-Icons-PixelArt-3584e4/places/256");
+        fs::create_dir_all(&places).unwrap();
+        let has_rel = |rel: &[&str]| {
+            let mut p = root.join("icons");
+            for seg in rel {
+                p.push(seg);
+            }
+            p.is_file()
+        };
+
+        assert!(!pixel_art_trash_icons_present_with("#3584e4", has_rel));
+
+        fs::write(places.join("user-trash.png"), b"png").unwrap();
+        assert!(!pixel_art_trash_icons_present_with("#3584e4", has_rel));
+
+        fs::write(places.join("user-trash-full.png"), b"png").unwrap();
+        assert!(pixel_art_trash_icons_present_with("#3584e4", has_rel));
+        assert!(!pixel_art_trash_icons_present_with("#e62d42", has_rel));
 
         let _ = fs::remove_dir_all(&root);
     }

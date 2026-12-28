@@ -11,6 +11,13 @@ pub const SCHEMA: &str = "org.ringo.shell.extensions.desktop";
 pub const KEY: &str = "glass-tint";
 pub const DEFAULT_TINT: f64 = 0.5;
 pub const SCHEMA_DIR_ENV: &str = "RINGO_DESKTOP_SCHEMA_DIR";
+pub const LIQUID_GLASS_SCHEMA: &str = "org.ringo.shell.extensions.liquid-glass";
+pub const LIQUID_GLASS_KEY: &str = "application-tint-strength";
+pub const LIQUID_GLASS_SCHEMA_DIR_ENV: &str = "RINGO_LIQUID_GLASS_SCHEMA_DIR";
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
 
 pub fn alpha(tint: f64, dark: bool) -> f64 {
     let t = if tint.is_finite() {
@@ -19,7 +26,90 @@ pub fn alpha(tint: f64, dark: bool) -> f64 {
         DEFAULT_TINT
     };
     let (clear, span) = if dark { (0.75, 0.22) } else { (0.62, 0.35) };
-    ((clear + span * t) * 1000.0).round() / 1000.0
+    round3(clear + span * t)
+}
+
+pub fn music_css(tint: f64) -> String {
+    let t = if tint.is_finite() {
+        tint.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_TINT
+    };
+    let a_light = alpha(t, false);
+    let a_dark = alpha(t, true);
+
+    let scale_bar = 0.30 + 0.70 * t;
+    let bar_fade_mid = round3(0.55 * scale_bar);
+    let bar_fade_end = round3(0.86 * scale_bar);
+
+    let scale_hdr = 0.38 + 0.62 * t;
+    let hdr_fade_top = round3(0.97 * scale_hdr);
+    let hdr_fade_mid = round3(0.90 * scale_hdr);
+
+    format!(
+        "/* Liquid Glass の濃さ (glass.rs が glass-tint から作る) */\n\
+window.music.music-window,\n\
+window.music.music-window:backdrop {{\n\
+  --m-canvas: rgba(255, 255, 255, {a_light:.3});\n\
+  --m-sidebar: rgba(242, 242, 246, {a_light:.3});\n\
+  --m-bar: rgba(250, 250, 252, {a_light:.3});\n\
+  --m-bar-fade: linear-gradient(to bottom, rgba(255, 255, 255, 0), rgba(255, 255, 255, {bar_fade_mid:.3}) 45%, rgba(255, 255, 255, {bar_fade_end:.3}));\n\
+  --m-header-fade: linear-gradient(to bottom, rgba(255, 255, 255, {hdr_fade_top:.3}), rgba(255, 255, 255, {hdr_fade_mid:.3}) 62%, rgba(255, 255, 255, 0));\n\
+}}\n\
+\n\
+window.music overlay-split-view.music-panel-split > .content-pane,\n\
+window.music overlay-split-view.music-panel-split > .content-pane:backdrop {{\n\
+  background-color: rgba(255, 255, 255, {a_light:.3});\n\
+}}\n\
+\n\
+window.music overlay-split-view.music-split:not(.collapsed) > .sidebar-pane,\n\
+window.music overlay-split-view.music-split:not(.collapsed) > .sidebar-pane:backdrop,\n\
+window.music overlay-split-view.music-panel-split:not(.collapsed) > .sidebar-pane,\n\
+window.music overlay-split-view.music-panel-split:not(.collapsed) > .sidebar-pane:backdrop {{\n\
+  background-color: rgba(242, 242, 246, {a_light:.3});\n\
+}}\n\
+\n\
+window.music box.music-player-bar {{\n\
+  background-color: rgba(250, 250, 252, {a_light:.3});\n\
+}}\n\
+\n\
+window.music.music-eq,\n\
+window.music.music-eq:backdrop {{\n\
+  background-color: rgba(245, 245, 247, {a_light:.3});\n\
+}}\n\
+\n\
+@media (prefers-color-scheme: dark) {{\n\
+  window.music.music-window,\n\
+  window.music.music-window:backdrop {{\n\
+    --m-canvas: rgba(28, 29, 33, {a_dark:.3});\n\
+    --m-sidebar: rgba(41, 43, 50, {a_dark:.3});\n\
+    --m-bar: rgba(48, 49, 57, {a_dark:.3});\n\
+    --m-bar-fade: linear-gradient(to bottom, rgba(28, 29, 33, 0), rgba(28, 29, 33, {bar_fade_mid:.3}) 45%, rgba(28, 29, 33, {bar_fade_end:.3}));\n\
+    --m-header-fade: linear-gradient(to bottom, rgba(28, 29, 33, {hdr_fade_top:.3}), rgba(28, 29, 33, {hdr_fade_mid:.3}) 62%, rgba(28, 29, 33, 0));\n\
+  }}\n\
+\n\
+  window.music overlay-split-view.music-panel-split > .content-pane,\n\
+  window.music overlay-split-view.music-panel-split > .content-pane:backdrop {{\n\
+    background-color: rgba(28, 29, 33, {a_dark:.3});\n\
+  }}\n\
+\n\
+  window.music overlay-split-view.music-split:not(.collapsed) > .sidebar-pane,\n\
+  window.music overlay-split-view.music-split:not(.collapsed) > .sidebar-pane:backdrop,\n\
+  window.music overlay-split-view.music-panel-split:not(.collapsed) > .sidebar-pane,\n\
+  window.music overlay-split-view.music-panel-split:not(.collapsed) > .sidebar-pane:backdrop {{\n\
+    background-color: rgba(41, 43, 50, {a_dark:.3});\n\
+  }}\n\
+\n\
+  window.music box.music-player-bar {{\n\
+    background-color: rgba(48, 49, 57, {a_dark:.3});\n\
+  }}\n\
+\n\
+  window.music.music-eq,\n\
+  window.music.music-eq:backdrop {{\n\
+    background-color: rgba(36, 37, 43, {a_dark:.3});\n\
+  }}\n\
+}}\n"
+    )
 }
 
 pub fn css(
@@ -69,6 +159,123 @@ pub fn find_settings(program: &str) -> Option<gio::Settings> {
         return None;
     }
     Some(gio::Settings::new_full(&schema, None::<&gio::SettingsBackend>, None))
+}
+
+fn lookup_schema_in_dir(
+    dir: &Path,
+    default: Option<&gio::SettingsSchemaSource>,
+    schema_id: &str,
+    key: &str,
+) -> Option<gio::Settings> {
+    let src = gio::SettingsSchemaSource::from_directory(dir, default, false).ok()?;
+    let schema = src.lookup(schema_id, true)?;
+    if !schema.has_key(key) {
+        return None;
+    }
+    Some(gio::Settings::new_full(&schema, None::<&gio::SettingsBackend>, None))
+}
+
+pub fn find_liquid_glass_settings() -> Option<gio::Settings> {
+    let default = gio::SettingsSchemaSource::default();
+    if let Some(dir) = std::env::var_os(LIQUID_GLASS_SCHEMA_DIR_ENV).filter(|s| !s.is_empty()) {
+        if let Some(settings) = lookup_schema_in_dir(
+            Path::new(&dir),
+            default.as_ref(),
+            LIQUID_GLASS_SCHEMA,
+            LIQUID_GLASS_KEY,
+        ) {
+            return Some(settings);
+        }
+    }
+    if let Some(desktop_dir) = std::env::var_os(SCHEMA_DIR_ENV).filter(|s| !s.is_empty()) {
+        if let Some(sibling) = PathBuf::from(&desktop_dir)
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.join("liquid-glass@ringo.local").join("schemas"))
+        {
+            if let Some(settings) = lookup_schema_in_dir(
+                &sibling,
+                default.as_ref(),
+                LIQUID_GLASS_SCHEMA,
+                LIQUID_GLASS_KEY,
+            ) {
+                return Some(settings);
+            }
+        }
+    }
+    let schema = default
+        .and_then(|s| s.lookup(LIQUID_GLASS_SCHEMA, true))
+        .filter(|s| s.has_key(LIQUID_GLASS_KEY))?;
+    Some(gio::Settings::new_full(&schema, None::<&gio::SettingsBackend>, None))
+}
+
+pub struct MusicGlassStyle {
+    _desktop: Option<gio::Settings>,
+    _liquid_glass: Option<gio::Settings>,
+    pub provider: gtk::CssProvider,
+    _last_css: Rc<RefCell<Option<String>>>,
+}
+
+pub fn install_music(display: &gtk::gdk::Display, priority: u32) -> Option<MusicGlassStyle> {
+    let desktop = find_settings("cliamp-music");
+    let liquid_glass = find_liquid_glass_settings();
+    if desktop.is_none() && liquid_glass.is_none() {
+        return None;
+    }
+
+    let provider = gtk::CssProvider::new();
+    let last_css: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+
+    let gtk_settings = gtk::Settings::for_display(display);
+    gtk_settings
+        .bind_property("gtk-interface-color-scheme", &provider, "prefers-color-scheme")
+        .sync_create()
+        .build();
+
+    let apply_tint = {
+        let provider = provider.clone();
+        let last_css = Rc::clone(&last_css);
+        move |tint: f64| {
+            let text = music_css(tint);
+            let mut cur = last_css.borrow_mut();
+            if cur.as_deref() == Some(text.as_str()) {
+                return;
+            }
+            provider.load_from_string(&text);
+            *cur = Some(text);
+        }
+    };
+
+    let initial_tint = desktop
+        .as_ref()
+        .map(|s| s.double(KEY))
+        .or_else(|| liquid_glass.as_ref().map(|s| s.double(LIQUID_GLASS_KEY)))
+        .unwrap_or(DEFAULT_TINT);
+    apply_tint(initial_tint);
+
+    if let Some(ref ds) = desktop {
+        let apply_cb = apply_tint.clone();
+        ds.connect_changed(Some(KEY), move |s, _| {
+            apply_cb(s.double(KEY));
+        });
+        let _ = ds.double(KEY);
+    }
+
+    if let Some(ref lg) = liquid_glass {
+        let apply_cb = apply_tint;
+        lg.connect_changed(Some(LIQUID_GLASS_KEY), move |s, _| {
+            apply_cb(s.double(LIQUID_GLASS_KEY));
+        });
+        let _ = lg.double(LIQUID_GLASS_KEY);
+    }
+
+    gtk::style_context_add_provider_for_display(display, &provider, priority);
+    Some(MusicGlassStyle {
+        _desktop: desktop,
+        _liquid_glass: liquid_glass,
+        provider,
+        _last_css: last_css,
+    })
 }
 
 pub struct GlassStyle {
@@ -466,5 +673,99 @@ mod tests {
         let unknown = build_fixed_accent_reset_css("unknown", None);
         assert!(unknown.contains("--accent-blue"));
         assert!(unknown.contains("@define-color accent_bg_color #3584e4;"));
+    }
+
+    #[test]
+    fn music_css_clamps_and_targets_expected_selectors() {
+        assert_eq!(music_css(-1.0), music_css(0.0));
+        assert_eq!(music_css(2.0), music_css(1.0));
+        assert_eq!(music_css(f64::NAN), music_css(DEFAULT_TINT));
+
+        let css_mid = music_css(0.5);
+        assert!(css_mid.contains("@media (prefers-color-scheme: dark)"));
+        for expected in [
+            "window.music.music-window,\nwindow.music.music-window:backdrop",
+            "window.music overlay-split-view.music-panel-split > .content-pane,\nwindow.music overlay-split-view.music-panel-split > .content-pane:backdrop",
+            "window.music overlay-split-view.music-split:not(.collapsed) > .sidebar-pane,\nwindow.music overlay-split-view.music-split:not(.collapsed) > .sidebar-pane:backdrop",
+            "window.music overlay-split-view.music-panel-split:not(.collapsed) > .sidebar-pane,\nwindow.music overlay-split-view.music-panel-split:not(.collapsed) > .sidebar-pane:backdrop",
+            "window.music box.music-player-bar",
+            "window.music.music-eq,\nwindow.music.music-eq:backdrop",
+        ] {
+            assert!(css_mid.contains(expected), "missing selector: {expected}");
+        }
+        assert!(!css_mid.contains("> widget.background"));
+
+        // Ensure window.music.music-window blocks only define CSS vars, never background-color.
+        let mut cursor = css_mid.as_str();
+        let mut found_window_blocks = 0;
+        while let Some(pos) = cursor.find("window.music.music-window") {
+            let after = &cursor[pos..];
+            let open = after.find('{').expect("opening brace");
+            let close = after[open..].find('}').expect("closing brace") + open;
+            let body = &after[open + 1..close];
+            assert!(
+                !body.contains("background-color"),
+                "window.music.music-window must not set background-color: {body}"
+            );
+            found_window_blocks += 1;
+            cursor = &after[close + 1..];
+        }
+        assert_eq!(found_window_blocks, 2);
+    }
+
+    #[test]
+    fn music_css_scales_fade_alphas_with_tint() {
+        let low = music_css(0.0);
+        let high = music_css(1.0);
+
+        let extract_line = |css: &str, key: &str| -> String {
+            css.lines()
+                .find(|line| line.trim_start().starts_with(key))
+                .expect("missing fade line")
+                .to_string()
+        };
+        let extract_last_alpha = |line: &str| -> f64 {
+            let inner = line
+                .trim()
+                .trim_end_matches(';')
+                .strip_suffix(')')
+                .expect("outer closing paren");
+            let end_rgba = inner.rfind(')').expect("rgba closing paren");
+            let comma = inner[..end_rgba].rfind(',').expect("alpha comma");
+            inner[comma + 1..end_rgba]
+                .trim()
+                .parse::<f64>()
+                .expect("f64 alpha")
+        };
+
+        let bar_low = extract_last_alpha(&extract_line(&low, "--m-bar-fade:"));
+        let bar_high = extract_last_alpha(&extract_line(&high, "--m-bar-fade:"));
+        assert!(bar_low < bar_high, "bar fade {bar_low} >= {bar_high}");
+
+        let hdr_low_line = extract_line(&low, "--m-header-fade:");
+        let hdr_high_line = extract_line(&high, "--m-header-fade:");
+        assert!(hdr_low_line.contains("0.369") && hdr_low_line.contains("0.342"));
+        assert!(hdr_high_line.contains("0.970") && hdr_high_line.contains("0.900"));
+    }
+
+    #[test]
+    fn shell_css_keeps_inner_layers_transparent() {
+        let shell = include_str!("../assets/style/shell.css");
+        let assert_transparent_rule = |needle: &str| {
+            let pos = shell.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
+            let after = &shell[pos..];
+            let open = after.find('{').expect("open brace");
+            let close = after[open..].find('}').expect("close brace") + open;
+            let body = &after[open + 1..close];
+            assert!(
+                body.contains("background-color: transparent;"),
+                "expected transparent background in rule for {needle}: {body}"
+            );
+        };
+
+        assert_transparent_rule("window.music.music-window,\nwindow.music.music-window:backdrop");
+        assert_transparent_rule("window.music overlay-split-view.music-split > .content-pane");
+        assert_transparent_rule("window.music overlay.music-content navigation-view,\nwindow.music overlay.music-content navigation-view-page");
+        assert_transparent_rule("window.music toolbarview.music-offline");
     }
 }

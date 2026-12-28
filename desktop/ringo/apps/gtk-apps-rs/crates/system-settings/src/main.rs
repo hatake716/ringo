@@ -1019,7 +1019,7 @@ mod tests {
         assert_eq!(schema::find_panel("menubar").map(|p| p.id), Some("control-center"));
         assert_eq!(schema::find_panel("notch").map(|p| p.id), Some("control-center"));
         let aliases = schema::search_aliases("control-center");
-        for term in ["ノッチ", "notch", "ぼかし", "ダッシュボード"] {
+        for term in ["ノッチ", "notch", "ぼかし", "ダッシュボード", "天気", "天気予報", "地域", "weather", "location"] {
             assert!(aliases.contains(term), "missing search alias: {term}");
         }
         for removed in ["シェルフ", "壁紙", "スタジオ"] {
@@ -1995,5 +1995,36 @@ InputSlot/Media Source: *Auto Tray1
 
         let err = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
         assert_eq!(printers::decode_http_body(err), None);
+    }
+
+    #[test]
+    fn user_facing_strings_contain_no_gnome_or_mutter_wording() {
+        let banned = ["GNOME", "gnome-online-accounts", "Mutter", "gsd-", "GoaClient", "NotchNux"];
+        for panel in schema::PANELS {
+            assert!(!banned.iter().any(|b| panel.title.contains(b)), "panel title {}: {}", panel.id, panel.title);
+            if let schema::PanelContent::Groups(groups) = panel.content {
+                for g in groups {
+                    assert!(!banned.iter().any(|b| g.title.contains(b)), "group title {}", g.title);
+                    if let Some(desc) = g.description {
+                        assert!(!banned.iter().any(|b| desc.contains(b)), "group desc {}", desc);
+                    }
+                    for r in g.rows {
+                        let (title, sub) = match r {
+                            schema::RowDef::Bool { title, subtitle, .. }
+                            | schema::RowDef::Enum { title, subtitle, .. }
+                            | schema::RowDef::Range { title, subtitle, .. }
+                            | schema::RowDef::Int { title, subtitle, .. } => (*title, *subtitle),
+                        };
+                        assert!(!banned.iter().any(|b| title.contains(b)), "row title {}", title);
+                        if let Some(s) = sub {
+                            assert!(!banned.iter().any(|b| s.contains(b)), "row subtitle {}", s);
+                        }
+                    }
+                }
+            }
+        }
+        for f in notch_config::FEATURE_DEFS {
+            assert!(!banned.iter().any(|b| f.label.contains(b) || f.description.contains(b)), "notch feature {}: {}", f.id, f.description);
+        }
     }
 }

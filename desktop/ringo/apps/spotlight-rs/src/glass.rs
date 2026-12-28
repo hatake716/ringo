@@ -1,10 +1,10 @@
 //! 面の濃さを Liquid Glass の濃さ (設定 > 外観 のスライダー) に合わせる。
 //!
-//! Python 版 apps/common/glass.py の Rust 移植。
-//! style.css の上に 2 つ目の CssProvider を 1 段上の優先度 (601) で重ね、
-//! 面の background-color だけを macos-desktop 拡張の GSettings `glass-tint`
-//! から作り直す。外観 (ライト / ダーク) は GtkSettings の
-//! `gtk-interface-color-scheme` を `prefers-color-scheme` に束ねて追従する。
+//! style.css (USER + 1) の上に 2 つ目の CssProvider を 1 段上の優先度 (USER + 2) で
+//! 重ね、面の background-color・方向性リム・Matugen 表面色・ハイコントラストを
+//! `org.ringo.shell.extensions.desktop` の設定変化に追従して作り直す。
+//! 外観 (ライト / ダーク) は GtkSettings の `gtk-interface-color-scheme` を
+//! `prefers-color-scheme` に束ねて追従する。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -15,11 +15,133 @@ use gio::prelude::*;
 
 pub const SCHEMA: &str = "org.ringo.shell.extensions.desktop";
 pub const KEY: &str = "glass-tint";
+pub const ACCENT_CHOICE_KEY: &str = "accent-color-choice";
 pub const DEFAULT_TINT: f64 = 0.5;
 pub const SCHEMA_DIR_ENV: &str = "RINGO_DESKTOP_SCHEMA_DIR";
 
+const A11Y_SCHEMA: &str = "org.gnome.desktop.a11y.interface";
+const HIGH_CONTRAST_KEY: &str = "high-contrast";
+
 const LIGHT_ALPHA: (f64, f64) = (0.62, 0.35);
 const DARK_ALPHA: (f64, f64) = (0.75, 0.22);
+
+pub fn state_home_dir() -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| glib::home_dir().join(".local").join("state"))
+}
+
+pub fn matugen_palette_path() -> PathBuf {
+    state_home_dir()
+        .join("ringo-appearance-apply")
+        .join("matugen-palette.json")
+}
+
+pub fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let s = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match s.len() {
+        3 => {
+            let mut ch = s.chars();
+            let r = ch.next()?.to_digit(16)? as u8;
+            let g = ch.next()?.to_digit(16)? as u8;
+            let b = ch.next()?.to_digit(16)? as u8;
+            Some((r * 17, g * 17, b * 17))
+        }
+        6 => {
+            let n = u32::from_str_radix(s, 16).ok()?;
+            Some((
+                ((n >> 16) & 0xff) as u8,
+                ((n >> 8) & 0xff) as u8,
+                (n & 0xff) as u8,
+            ))
+        }
+        _ => None,
+    }
+}
+
+pub fn mix_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f64) -> (u8, u8, u8) {
+    let u = t.clamp(0.0, 1.0);
+    (
+        (a.0 as f64 + (b.0 as f64 - a.0 as f64) * u)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (a.1 as f64 + (b.1 as f64 - a.1 as f64) * u)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (a.2 as f64 + (b.2 as f64 - a.2 as f64) * u)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatugenSurfacePair {
+    pub light_surface_container: Option<(u8, u8, u8)>,
+    pub dark_surface_container: Option<(u8, u8, u8)>,
+}
+
+pub fn load_matugen_surface_containers(path: &Path) -> Option<MatugenSurfacePair> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    if val.get("active").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let extract = |variant: &str| -> Option<(u8, u8, u8)> {
+        val.get(variant)?
+            .get("surface_container")?
+            .as_str()
+            .and_then(parse_hex_rgb)
+    };
+    Some(MatugenSurfacePair {
+        light_surface_container: extract("light"),
+        dark_surface_container: extract("dark"),
+    })
+}
+
+pub fn effective_glass_rgb(
+    base_light: (u8, u8, u8),
+    base_dark: (u8, u8, u8),
+    surfaces: Option<&MatugenSurfacePair>,
+) -> ((u8, u8, u8), (u8, u8, u8)) {
+    let Some(s) = surfaces else {
+        return (base_light, base_dark);
+    };
+    let light = s
+        .light_surface_container
+        .map(|sc| mix_rgb(base_light, sc, 0.22))
+        .unwrap_or(base_light);
+    let dark = s
+        .dark_surface_container
+        .map(|sc| mix_rgb(base_dark, sc, 0.28))
+        .unwrap_or(base_dark);
+    (light, dark)
+}
+
+pub fn is_dynamic_accent_active(settings: &gio::Settings) -> bool {
+    if settings
+        .settings_schema()
+        .is_some_and(|schema| schema.has_key(ACCENT_CHOICE_KEY))
+    {
+        matches!(
+            settings.string(ACCENT_CHOICE_KEY).as_str(),
+            "multicolor" | "manual"
+        )
+    } else {
+        true
+    }
+}
+
+pub fn find_a11y_settings() -> Option<gio::Settings> {
+    gio::SettingsSchemaSource::default()
+        .and_then(|s| s.lookup(A11Y_SCHEMA, true))
+        .filter(|s| s.has_key(HIGH_CONTRAST_KEY))
+        .map(|schema| gio::Settings::new_full(&schema, None::<&gio::SettingsBackend>, None))
+}
 
 /// 濃さ tint (0..=1) の、外観ごとの面の不透明度 (小数 3 桁丸め)。
 pub fn alpha(tint: f64, dark: bool) -> f64 {
@@ -51,6 +173,83 @@ pub fn css(
         "/* Liquid Glass の濃さ (glass.rs が glass-tint から作る) */\n{}\n@media (prefers-color-scheme: dark) {{\n{}}}\n",
         rule(light_rgb, false, ""),
         rule(dark_rgb, true, "  "),
+    )
+}
+
+/// Ringo Liquid Glass のパネル・ポップオーバー面の背景色と方向性リム CSS を生成する。
+pub fn ringo_glass_css(
+    panel_selectors: &[&str],
+    popover_selectors: &[&str],
+    light_rgb: (u8, u8, u8),
+    dark_rgb: (u8, u8, u8),
+    tint: f64,
+    high_contrast: bool,
+) -> String {
+    let t = if tint.is_finite() {
+        tint.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_TINT
+    };
+    let pop_a = if high_contrast {
+        1.0
+    } else {
+        (((0.88 + 0.09 * t) * 1000.0).round() / 1000.0).clamp(0.88, 0.97)
+    };
+
+    let render_variant = |rgb: (u8, u8, u8), dark: bool, indent: &str| -> String {
+        let panel_a = if high_contrast { 1.0 } else { alpha(t, dark) };
+        let (border_color, rim_top, rim_bottom) = if dark {
+            let bc = if high_contrast {
+                "rgba(255, 255, 255, 0.36)".to_string()
+            } else {
+                format!("rgba(255, 255, 255, {:.3})", 0.30 - 0.12 * t)
+            };
+            let rt = format!("rgba(255, 255, 255, {:.3})", 0.40 - 0.14 * t);
+            let rb = format!("rgba(0, 0, 0, {:.3})", 0.28 - 0.06 * t);
+            (bc, rt, rb)
+        } else {
+            let bc = if high_contrast {
+                "rgba(0, 0, 0, 0.24)".to_string()
+            } else {
+                format!("rgba(0, 0, 0, {:.3})", 0.14 - 0.04 * t)
+            };
+            let rt = format!("rgba(255, 255, 255, {:.3})", 0.80 - 0.18 * t);
+            let rb = format!("rgba(0, 0, 0, {:.3})", 0.16 - 0.04 * t);
+            (bc, rt, rb)
+        };
+
+        let mut out = String::new();
+        if !panel_selectors.is_empty() {
+            let head = panel_selectors.join(&format!(",\n{indent}"));
+            out.push_str(&format!(
+                "{indent}{head} {{\n\
+                 {indent}  background-color: rgba({}, {}, {}, {panel_a:.3});\n\
+                 {indent}  border-color: {border_color};\n\
+                 {indent}  border-top-color: {rim_top};\n\
+                 {indent}  border-bottom-color: {rim_bottom};\n\
+                 {indent}}}\n",
+                rgb.0, rgb.1, rgb.2
+            ));
+        }
+        if !popover_selectors.is_empty() {
+            let head = popover_selectors.join(&format!(",\n{indent}"));
+            out.push_str(&format!(
+                "{indent}{head} {{\n\
+                 {indent}  background-color: rgba({}, {}, {}, {pop_a:.3});\n\
+                 {indent}  border-color: {border_color};\n\
+                 {indent}  border-top-color: {rim_top};\n\
+                 {indent}  border-bottom-color: {rim_bottom};\n\
+                 {indent}}}\n",
+                rgb.0, rgb.1, rgb.2
+            ));
+        }
+        out
+    };
+
+    format!(
+        "/* Ringo Liquid Glass (glass.rs: glass-tint + Matugen surface + high-contrast) */\n{}\n@media (prefers-color-scheme: dark) {{\n{}}}\n",
+        render_variant(light_rgb, false, ""),
+        render_variant(dark_rgb, true, "  "),
     )
 }
 
@@ -89,48 +288,133 @@ pub fn find_settings(program: &str) -> Option<gio::Settings> {
     ))
 }
 
-/// glass-tint に合わせて面の CSS を作り直す provider。
-/// settings を持ち続けることで、常駐中もスライダー変更に追従する。
+/// glass-tint・Matugen 表面色・ハイコントラストに合わせて面の CSS を作り直す provider。
+/// settings と監視ハンドルを持ち続けることで、常駐中も外観変更に追従する。
 pub struct GlassStyle {
     _settings: gio::Settings,
+    _a11y_settings: Option<gio::Settings>,
+    _palette_monitor: Option<gio::FileMonitor>,
+    reload_fn: Rc<dyn Fn()>,
     pub provider: gtk::CssProvider,
 }
 
 impl GlassStyle {
     pub fn new(
         settings: gio::Settings,
-        selectors: Vec<String>,
-        light_rgb: (u8, u8, u8),
-        dark_rgb: (u8, u8, u8),
+        a11y_settings: Option<gio::Settings>,
+        palette_path: PathBuf,
+        panel_selectors: Vec<String>,
+        popover_selectors: Vec<String>,
+        base_light_rgb: (u8, u8, u8),
+        base_dark_rgb: (u8, u8, u8),
     ) -> Self {
         let provider = gtk::CssProvider::new();
         let last_css: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
-        let reload = {
+        let reload_fn: Rc<dyn Fn()> = {
             let provider = provider.clone();
             let last_css = Rc::clone(&last_css);
-            move |s: &gio::Settings| {
-                let sel_refs: Vec<&str> = selectors.iter().map(|v| v.as_str()).collect();
-                let text = css(&sel_refs, light_rgb, dark_rgb, s.double(KEY));
+            let settings = settings.clone();
+            let a11y_settings = a11y_settings.clone();
+            let palette_path = palette_path.clone();
+            Rc::new(move || {
+                let tint = settings.double(KEY);
+                let high_contrast = a11y_settings
+                    .as_ref()
+                    .is_some_and(|a| a.boolean(HIGH_CONTRAST_KEY));
+                let surfaces = if is_dynamic_accent_active(&settings) {
+                    load_matugen_surface_containers(&palette_path)
+                } else {
+                    None
+                };
+                let (eff_light, eff_dark) =
+                    effective_glass_rgb(base_light_rgb, base_dark_rgb, surfaces.as_ref());
+                let panel_refs: Vec<&str> = panel_selectors.iter().map(|v| v.as_str()).collect();
+                let popover_refs: Vec<&str> =
+                    popover_selectors.iter().map(|v| v.as_str()).collect();
+                let text = ringo_glass_css(
+                    &panel_refs,
+                    &popover_refs,
+                    eff_light,
+                    eff_dark,
+                    tint,
+                    high_contrast,
+                );
                 let mut guard = last_css.borrow_mut();
                 if guard.as_deref() == Some(text.as_str()) {
                     return;
                 }
                 provider.load_from_data(&text);
                 *guard = Some(text);
-            }
+            })
         };
 
-        let reload_cb = reload.clone();
-        settings.connect_changed(Some(KEY), move |s, _key| {
-            reload_cb(s);
+        {
+            let reload = Rc::clone(&reload_fn);
+            settings.connect_changed(Some(KEY), move |_, _| {
+                reload();
+            });
+        }
+        if settings
+            .settings_schema()
+            .is_some_and(|s| s.has_key(ACCENT_CHOICE_KEY))
+        {
+            let reload = Rc::clone(&reload_fn);
+            settings.connect_changed(Some(ACCENT_CHOICE_KEY), move |_, _| {
+                reload();
+            });
+            let _ = settings.string(ACCENT_CHOICE_KEY);
+        }
+        if let Some(ref a11y) = a11y_settings {
+            let reload = Rc::clone(&reload_fn);
+            a11y.connect_changed(Some(HIGH_CONTRAST_KEY), move |_, _| {
+                reload();
+            });
+            let _ = a11y.boolean(HIGH_CONTRAST_KEY);
+        }
+
+        let palette_monitor = palette_path.parent().and_then(|dir| {
+            let gdir = gio::File::for_path(dir);
+            let mon = gdir
+                .monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
+                .ok()?;
+            let reload = Rc::clone(&reload_fn);
+            mon.connect_changed(move |_, file, other_file, event| {
+                let matches_target = file.basename().as_deref()
+                    == Some(Path::new("matugen-palette.json"))
+                    || other_file.and_then(|f| f.basename()).as_deref()
+                        == Some(Path::new("matugen-palette.json"));
+                if !matches_target {
+                    return;
+                }
+                if matches!(
+                    event,
+                    gio::FileMonitorEvent::ChangesDoneHint
+                        | gio::FileMonitorEvent::Created
+                        | gio::FileMonitorEvent::Deleted
+                        | gio::FileMonitorEvent::MovedIn
+                        | gio::FileMonitorEvent::Renamed
+                        | gio::FileMonitorEvent::Changed
+                ) {
+                    reload();
+                }
+            });
+            Some(mon)
         });
-        reload(&settings);
+
+        reload_fn();
 
         GlassStyle {
             _settings: settings,
+            _a11y_settings: a11y_settings,
+            _palette_monitor: palette_monitor,
+            reload_fn,
             provider,
         }
+    }
+
+    pub fn reload(&self) {
+        (self.reload_fn)();
     }
 }
 
@@ -466,15 +750,21 @@ pub fn bind_color_scheme(display: &gtk::gdk::Display, provider: &gtk::CssProvide
 pub fn install(
     display: &gtk::gdk::Display,
     settings: Option<gio::Settings>,
-    selectors: &[&str],
+    panel_selectors: &[&str],
+    popover_selectors: &[&str],
     light_rgb: (u8, u8, u8),
     dark_rgb: (u8, u8, u8),
     priority: u32,
 ) -> Option<GlassStyle> {
     let settings = settings?;
+    let a11y_settings = find_a11y_settings();
+    let palette_path = matugen_palette_path();
     let glass = GlassStyle::new(
         settings,
-        selectors.iter().map(|s| (*s).to_string()).collect(),
+        a11y_settings,
+        palette_path,
+        panel_selectors.iter().map(|s| (*s).to_string()).collect(),
+        popover_selectors.iter().map(|s| (*s).to_string()).collect(),
         light_rgb,
         dark_rgb,
     );
@@ -502,10 +792,100 @@ mod tests {
 
     #[test]
     fn css_contains_light_and_dark_rules() {
-        let rendered = css(&[".spotlight-panel"], (246, 246, 248), (32, 35, 43), 0.6);
+        let rendered = css(&[".spotlight-panel"], (246, 246, 248), (38, 41, 49), 0.6);
         assert!(rendered.contains("background-color: rgba(246, 246, 248, 0.830);"));
         assert!(rendered.contains("@media (prefers-color-scheme: dark)"));
-        assert!(rendered.contains("background-color: rgba(32, 35, 43, 0.882);"));
+        assert!(rendered.contains("background-color: rgba(38, 41, 49, 0.882);"));
+    }
+
+    #[test]
+    fn parse_and_mix_rgb_match_ringo_ui_contract() {
+        assert_eq!(parse_hex_rgb("#f6f6f8"), Some((246, 246, 248)));
+        assert_eq!(parse_hex_rgb("262931"), Some((38, 41, 49)));
+        assert_eq!(parse_hex_rgb("#abc"), Some((0xaa, 0xbb, 0xcc)));
+        assert_eq!(parse_hex_rgb("invalid"), None);
+
+        assert_eq!(mix_rgb((0, 0, 0), (100, 200, 255), 0.0), (0, 0, 0));
+        assert_eq!(mix_rgb((0, 0, 0), (100, 200, 255), 1.0), (100, 200, 255));
+        assert_eq!(mix_rgb((246, 246, 248), (246, 235, 242), 0.22), (246, 244, 247));
+        assert_eq!(mix_rgb((38, 41, 49), (35, 30, 35), 0.28), (37, 38, 45));
+    }
+
+    #[test]
+    fn matugen_surface_containers_load_only_when_active() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("spotlight-glass-test-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("matugen-palette.json");
+
+        assert!(load_matugen_surface_containers(&path).is_none());
+
+        std::fs::write(
+            &path,
+            r##"{"active":false,"light":{"surface_container":"#f6ebf2"},"dark":{"surface_container":"#231e23"}}"##,
+        )
+        .unwrap();
+        assert!(load_matugen_surface_containers(&path).is_none());
+
+        std::fs::write(
+            &path,
+            r##"{"active":true,"light":{"surface_container":"#f6ebf2"},"dark":{"surface_container":"#231e23"}}"##,
+        )
+        .unwrap();
+        let loaded = load_matugen_surface_containers(&path).expect("active matugen surfaces");
+        assert_eq!(loaded.light_surface_container, Some((0xf6, 0xeb, 0xf2)));
+        assert_eq!(loaded.dark_surface_container, Some((0x23, 0x1e, 0x23)));
+
+        let (eff_l, eff_d) =
+            effective_glass_rgb((246, 246, 248), (38, 41, 49), Some(&loaded));
+        assert_eq!(eff_l, (246, 244, 247));
+        assert_eq!(eff_d, (37, 38, 45));
+
+        assert_eq!(
+            effective_glass_rgb((246, 246, 248), (38, 41, 49), None),
+            ((246, 246, 248), (38, 41, 49))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ringo_glass_css_renders_directional_rim_popover_and_high_contrast() {
+        let normal = ringo_glass_css(
+            &["window.spotlight-window .spotlight-panel"],
+            &["popover.spotlight-popover > contents"],
+            (246, 246, 248),
+            (38, 41, 49),
+            0.73,
+            false,
+        );
+        assert!(normal.contains("window.spotlight-window .spotlight-panel {"));
+        assert!(normal.contains("popover.spotlight-popover > contents {"));
+        assert!(normal.contains("background-color: rgba(246, 246, 248, 0.876);"));
+        assert!(normal.contains("background-color: rgba(246, 246, 248, 0.946);"));
+        assert!(normal.contains("border-top-color: rgba(255, 255, 255, 0.669);"));
+        assert!(normal.contains("border-bottom-color: rgba(0, 0, 0, 0.131);"));
+        assert!(normal.contains("@media (prefers-color-scheme: dark)"));
+        assert!(normal.contains("background-color: rgba(38, 41, 49, 0.911);"));
+        assert!(normal.contains("background-color: rgba(38, 41, 49, 0.946);"));
+        assert!(normal.contains("border-top-color: rgba(255, 255, 255, 0.298);"));
+        assert!(normal.contains("border-bottom-color: rgba(0, 0, 0, 0.236);"));
+
+        let hc = ringo_glass_css(
+            &["window.spotlight-window .spotlight-panel"],
+            &["popover.spotlight-popover > contents"],
+            (246, 246, 248),
+            (38, 41, 49),
+            0.73,
+            true,
+        );
+        assert!(hc.contains("background-color: rgba(246, 246, 248, 1.000);"));
+        assert!(hc.contains("background-color: rgba(38, 41, 49, 1.000);"));
+        assert!(hc.contains("border-color: rgba(0, 0, 0, 0.24);"));
+        assert!(hc.contains("border-color: rgba(255, 255, 255, 0.36);"));
     }
 
     #[test]

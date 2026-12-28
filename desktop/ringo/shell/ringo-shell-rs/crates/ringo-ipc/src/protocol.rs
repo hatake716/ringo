@@ -363,10 +363,23 @@ pub enum CompositorCommand {
     CloseWindow(u64),
     ForceKillWindow(u64),
     QuitApp(String),
+    QuitAppFromLauncher {
+        desktop_id: String,
+        #[serde(default)]
+        match_hints: Vec<String>,
+        origin_rect: RectI32,
+        origin_monitor: String,
+    },
     LaunchApp {
         desktop_id: String,
         #[serde(default)]
         discrete_gpu: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_rect: Option<RectI32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_monitor: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        match_hints: Vec<String>,
     },
     SwitchWorkspace(usize),
     StepWorkspace(i32),
@@ -391,6 +404,10 @@ pub enum CompositorCommand {
     OpenSnapLayouts,
     SetTilingWindowMode(bool),
     SetDockIconRects {
+        monitor: String,
+        rects: HashMap<String, RectI32>,
+    },
+    SetLauncherIconRects {
         monitor: String,
         rects: HashMap<String, RectI32>,
     },
@@ -607,6 +624,52 @@ mod tests {
             serde_json::from_str::<OverviewMode>("\"all_workspaces\"").unwrap(),
             OverviewMode::AllWorkspaces
         );
+
+        let legacy_launch: CompositorCommand = serde_json::from_str(
+            r#"{"type":"launch_app","payload":{"desktop_id":"org.ringo.FilesRs.desktop"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_launch,
+            CompositorCommand::LaunchApp {
+                desktop_id: "org.ringo.FilesRs.desktop".into(),
+                discrete_gpu: false,
+                origin_rect: None,
+                origin_monitor: None,
+                match_hints: Vec::new(),
+            }
+        );
+
+        for launcher_cmd in [
+            CompositorCommand::LaunchApp {
+                desktop_id: "org.ringo.FilesRs.desktop".into(),
+                discrete_gpu: true,
+                origin_rect: Some(RectI32::new(2040, 180, 54, 54)),
+                origin_monitor: Some("DP-2".into()),
+                match_hints: vec!["org.ringo.FilesRs".into(), "files-rs".into()],
+            },
+            CompositorCommand::SetLauncherIconRects {
+                monitor: "DP-2".into(),
+                rects: HashMap::from([(
+                    "org.ringo.FilesRs.desktop".into(),
+                    RectI32::new(2040, 180, 54, 54),
+                )]),
+            },
+            CompositorCommand::QuitAppFromLauncher {
+                desktop_id: "org.ringo.FilesRs.desktop".into(),
+                match_hints: vec!["org.ringo.FilesRs".into()],
+                origin_rect: RectI32::new(2040, 180, 54, 54),
+                origin_monitor: "DP-2".into(),
+            },
+        ] {
+            buf.clear();
+            write_json_line(&mut buf, &launcher_cmd).unwrap();
+            let line = read_capped_line(&mut Cursor::new(&buf), IPC_MAX_LINE_BYTES)
+                .unwrap()
+                .unwrap();
+            let dec: CompositorCommand = serde_json::from_str(&line).unwrap();
+            assert_eq!(dec, launcher_cmd);
+        }
     }
 
     #[test]

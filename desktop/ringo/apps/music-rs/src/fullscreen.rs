@@ -24,6 +24,7 @@ impl FullscreenPlayer {
     pub fn new(ctx: AppContext, on_close: impl Fn() + 'static) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.add_css_class("music-fs");
+        root.add_css_class("music-fullscreen");
 
         // 上部バー (閉じるボタン)
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);

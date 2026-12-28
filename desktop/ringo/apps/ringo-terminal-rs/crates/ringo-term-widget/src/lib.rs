@@ -212,15 +212,38 @@ pub struct SurfaceState {
     pub opacity_override: Option<f64>,
 }
 
+/// Maps System Settings "透明度" (`glass-tint`, `0.0` = 透明 ..= `1.0` = 色付き)
+/// to terminal canvas background alpha (`0.350` ..= `0.980`).
+pub fn synced_bg_opacity(glass_tint: f64) -> f64 {
+    let t = if glass_tint.is_finite() {
+        glass_tint.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    ((0.35 + 0.63 * t) * 1000.0).round() / 1000.0
+}
+
+pub fn resolve_effective_bg_opacity(
+    config: &Config,
+    glass_tint: f64,
+    opacity_override: Option<f64>,
+) -> f64 {
+    if let Some(ov) = opacity_override {
+        return ov.clamp(0.1, 1.0);
+    }
+    if let Some(cli_ov) = config.cli_background_opacity_override {
+        return cli_ov.clamp(0.1, 1.0);
+    }
+    if config.ringo_glass_tint_sync && config.background_opacity < 0.999 {
+        synced_bg_opacity(glass_tint)
+    } else {
+        config.background_opacity.clamp(0.1, 1.0)
+    }
+}
+
 impl SurfaceState {
-    fn effective_bg_opacity(&self) -> f64 {
-        let base = self.opacity_override.unwrap_or(self.config.background_opacity);
-        if self.config.ringo_glass_tint_sync && base < 0.999 {
-            let delta = (self.glass_tint - 0.6) * 0.14;
-            (base + delta).clamp(0.45, 1.0)
-        } else {
-            base.clamp(0.1, 1.0)
-        }
+    pub fn effective_bg_opacity(&self) -> f64 {
+        resolve_effective_bg_opacity(&self.config, self.glass_tint, self.opacity_override)
     }
 
     pub fn current_cwd(&self) -> Option<PathBuf> {
@@ -2148,4 +2171,45 @@ fn show_context_menu(
         p_clean.unparent();
     });
     popover.popup();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synced_bg_opacity_scales_monotonically_and_clamps() {
+        assert!((synced_bg_opacity(0.0) - 0.35).abs() < 1e-6);
+        assert!((synced_bg_opacity(0.5) - 0.665).abs() < 1e-6);
+        assert!((synced_bg_opacity(0.64) - 0.753).abs() < 1e-6);
+        assert!((synced_bg_opacity(0.73) - 0.810).abs() < 1e-6);
+        assert!((synced_bg_opacity(1.0) - 0.98).abs() < 1e-6);
+        assert!((synced_bg_opacity(-1.0) - 0.35).abs() < 1e-6);
+        assert!((synced_bg_opacity(2.0) - 0.98).abs() < 1e-6);
+        assert!((synced_bg_opacity(f64::NAN) - 0.665).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resolve_effective_bg_opacity_respects_precedence() {
+        let mut cfg = Config::default();
+        assert!((resolve_effective_bg_opacity(&cfg, 0.0, None) - 0.35).abs() < 1e-6);
+        assert!((resolve_effective_bg_opacity(&cfg, 0.64, None) - 0.753).abs() < 1e-6);
+
+        // Explicit background-opacity = 1.0 disables sync in favor of fully opaque.
+        cfg.background_opacity = 1.0;
+        assert!((resolve_effective_bg_opacity(&cfg, 0.0, None) - 1.0).abs() < 1e-6);
+
+        // Disabling ringo_glass_tint_sync uses background_opacity directly.
+        cfg.background_opacity = 0.82;
+        cfg.ringo_glass_tint_sync = false;
+        assert!((resolve_effective_bg_opacity(&cfg, 0.0, None) - 0.82).abs() < 1e-6);
+
+        // CLI override beats synced glass-tint.
+        cfg.ringo_glass_tint_sync = true;
+        cfg.cli_background_opacity_override = Some(0.55);
+        assert!((resolve_effective_bg_opacity(&cfg, 0.9, None) - 0.55).abs() < 1e-6);
+
+        // Runtime toggle override beats CLI override and sync.
+        assert!((resolve_effective_bg_opacity(&cfg, 0.9, Some(1.0)) - 1.0).abs() < 1e-6);
+    }
 }

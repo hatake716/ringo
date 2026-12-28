@@ -6,6 +6,10 @@
  * headerbar / sidebar / button / progressbar 等を塗るため、独自に描画する要素は
  * background-image / border / box-shadow まで明示して上書きする。
  *
+ * ウィンドウの地を透明にし、サイドバー・コンテンツ・ダイアログ面の不透明度を
+ * style.rs がシステム設定の透明度 (menu-tint-strength / glass-tint) と同期して
+ * USER + 2 (802) で上書きする。
+ *
  * 外観 (ライト / ダーク) の切り替えは common_glass::bind_color_scheme() が
  * prefers-color-scheme と matugen-colors.css のライブ監視を束ねる。
  * すべての規則は .system-manager / .system-manager-dialog の配下に閉じる。
@@ -20,11 +24,12 @@ window.system-manager,
 window.system-manager-dialog,
 .system-manager-dialog {
   --sm-window-bg: var(--window-bg-color, #f5f5f7);
-  --sm-canvas: var(--view-bg-color, #ffffff);
-  --sm-sidebar: var(--sidebar-bg-color, rgba(242, 242, 246, 0.92));
-  --sm-sidebar-over: var(--window-bg-color, #f2f2f6);
-  --sm-sidebar-backdrop: var(--sidebar-backdrop-color, rgba(246, 246, 248, 0.94));
-  --sm-header-bg: var(--sm-canvas);
+  --sm-canvas: color-mix(in srgb, var(--view-bg-color, #ffffff) 85.0%, transparent);
+  --sm-sidebar: color-mix(in srgb, var(--window-bg-color, #f2f2f6) 79.5%, transparent);
+  --sm-sidebar-over: color-mix(in srgb, var(--window-bg-color, #f2f2f6) 93.0%, transparent);
+  --sm-sidebar-backdrop: color-mix(in srgb, var(--window-bg-color, #f2f2f6) 82.0%, transparent);
+  --sm-dialog-bg: color-mix(in srgb, var(--window-bg-color, #f5f5f7) 93.0%, transparent);
+  --sm-header-bg: transparent;
   --sm-card: var(--card-bg-color, rgba(0, 0, 0, 0.035));
   --sm-card-shine: rgba(255, 255, 255, 0.55);
   --sm-fg: var(--view-fg-color, rgba(0, 0, 0, 0.85));
@@ -63,10 +68,12 @@ window.system-manager-dialog,
   window.system-manager-dialog,
   .system-manager-dialog {
     --sm-window-bg: var(--window-bg-color, #181a20);
-    --sm-canvas: var(--view-bg-color, #14161c);
-    --sm-sidebar: var(--sidebar-bg-color, rgba(38, 41, 50, 0.88));
-    --sm-sidebar-over: rgb(38, 41, 50);
-    --sm-sidebar-backdrop: var(--sidebar-backdrop-color, rgba(32, 34, 42, 0.90));
+    --sm-canvas: color-mix(in srgb, var(--view-bg-color, #14161c) 89.0%, transparent);
+    --sm-sidebar: color-mix(in srgb, var(--window-bg-color, #262932) 86.0%, transparent);
+    --sm-sidebar-over: color-mix(in srgb, var(--window-bg-color, #262932) 94.0%, transparent);
+    --sm-sidebar-backdrop: color-mix(in srgb, var(--window-bg-color, #262932) 88.5%, transparent);
+    --sm-dialog-bg: color-mix(in srgb, var(--window-bg-color, #181a20) 94.0%, transparent);
+    --sm-header-bg: transparent;
     --sm-card: var(--card-bg-color, rgba(255, 255, 255, 0.065));
     --sm-card-shine: rgba(255, 255, 255, 0.07);
     --sm-fg: var(--view-fg-color, rgba(255, 255, 255, 0.92));
@@ -99,16 +106,48 @@ window.system-manager-dialog,
  * ウィンドウと分割骨格
  * ========================================================================== */
 
-window.system-manager,
-window.system-manager:backdrop,
-window.system-manager-dialog,
-window.system-manager-dialog:backdrop,
-dialog.system-manager-dialog {
-  background-color: var(--sm-window-bg);
+window.system-manager:not(.system-manager-dialog),
+window.system-manager.background:not(.system-manager-dialog),
+window.system-manager:backdrop:not(.system-manager-dialog),
+window.system-manager.background:backdrop:not(.system-manager-dialog) {
+  background-color: transparent;
   background-image: none;
   color: var(--sm-fg);
   font-family: "Geist", "IBM Plex Sans JP", sans-serif;
   font-size: 13px;
+}
+
+window.system-manager:not(.system-manager-dialog) > dialog-host,
+window.system-manager:not(.system-manager-dialog) dialog-host,
+window.system-manager:not(.system-manager-dialog) toastoverlay {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+
+dialog.system-manager-dialog {
+  background-color: transparent;
+  background-image: none;
+  color: var(--sm-fg);
+  font-family: "Geist", "IBM Plex Sans JP", sans-serif;
+  font-size: 13px;
+}
+
+window.system-manager-dialog,
+window.system-manager-dialog:backdrop,
+dialog.system-manager-dialog sheet {
+  background-color: var(--sm-dialog-bg);
+  background-image: none;
+  color: var(--sm-fg);
+  font-family: "Geist", "IBM Plex Sans JP", sans-serif;
+  font-size: 13px;
+}
+
+.system-manager-dialog toolbarview,
+.system-manager-dialog scrolledwindow,
+.system-manager-dialog viewport {
+  background-color: transparent;
+  background-image: none;
 }
 
 .system-manager label,
@@ -131,6 +170,7 @@ dialog.system-manager-dialog {
   box-shadow: none;
 }
 
+.system-manager overlay-split-view.sm-split > sidebar,
 .system-manager overlay-split-view.sm-split > .sidebar-pane,
 .system-manager overlay-split-view.sm-split > widget.background {
   background-color: var(--sm-sidebar);
@@ -140,20 +180,42 @@ dialog.system-manager-dialog {
   color: var(--sm-fg);
 }
 
-.system-manager overlay-split-view.sm-split.collapsed > .sidebar-pane,
-.system-manager overlay-split-view.sm-split.collapsed > widget.background {
-  background-color: var(--sm-sidebar-over);
-  box-shadow: 1px 0 var(--sm-border), 10px 0 24px rgba(0, 0, 0, 0.22);
-}
-
-window.system-manager:backdrop overlay-split-view.sm-split > .sidebar-pane,
-window.system-manager:backdrop overlay-split-view.sm-split > widget.background {
+window.system-manager:backdrop overlay-split-view.sm-split:not(.collapsed) > sidebar,
+window.system-manager:backdrop overlay-split-view.sm-split:not(.collapsed) > .sidebar-pane,
+window.system-manager:backdrop overlay-split-view.sm-split:not(.collapsed) > widget.background,
+.system-manager overlay-split-view.sm-split:not(.collapsed) > .sidebar-pane:backdrop {
   background-color: var(--sm-sidebar-backdrop);
   background-image: none;
 }
 
-.system-manager overlay-split-view.sm-split > .content-pane {
+.system-manager overlay-split-view.sm-split > .overlay-pane,
+.system-manager overlay-split-view.sm-split > .overlay-pane:backdrop,
+.system-manager overlay-split-view.sm-split.collapsed > sidebar,
+.system-manager overlay-split-view.sm-split.collapsed > .sidebar-pane,
+.system-manager overlay-split-view.sm-split.collapsed > widget.background {
+  background-color: var(--sm-sidebar-over);
+  background-image: none;
+  border: none;
+  box-shadow: 1px 0 var(--sm-border), 10px 0 24px rgba(0, 0, 0, 0.22);
+  color: var(--sm-fg);
+}
+
+.system-manager overlay-split-view.sm-split > .content-pane,
+.system-manager overlay-split-view.sm-split > .content-pane:backdrop {
+  background-color: transparent;
+  background-image: none;
+}
+
+.system-manager toolbarview.sm-content-view,
+.system-manager toolbarview.sm-content-view:backdrop {
   background-color: var(--sm-canvas);
+  background-image: none;
+}
+
+.system-manager .sm-content-view scrolledwindow:not(.sm-proc-frame),
+.system-manager .sm-content-view viewport,
+.system-manager .sm-content-view stack {
+  background-color: transparent;
   background-image: none;
 }
 
@@ -305,15 +367,21 @@ window.system-manager:backdrop list.sm-sidebar-list > row.sm-sidebar-row:selecte
  * ========================================================================== */
 
 .system-manager .sm-content-view > .top-bar,
-.system-manager .sm-content-view > .top-bar:backdrop,
+.system-manager .sm-content-view > .top-bar:backdrop {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: inset 0 -1px var(--sm-pane-edge);
+}
+
 .system-manager headerbar.sm-content-header,
 .system-manager headerbar.sm-content-header:backdrop {
   min-height: 52px;
   padding: 0 12px;
-  background-color: var(--sm-header-bg);
+  background-color: transparent;
   background-image: none;
   border: none;
-  box-shadow: inset 0 -1px var(--sm-pane-edge);
+  box-shadow: none;
 }
 
 .system-manager .sm-header-title {
@@ -835,15 +903,21 @@ window.system-manager:backdrop list.sm-sidebar-list > row.sm-sidebar-row:selecte
 }
 
 .system-manager-dialog toolbarview > .top-bar,
-.system-manager-dialog toolbarview > .top-bar:backdrop,
+.system-manager-dialog toolbarview > .top-bar:backdrop {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: inset 0 -1px var(--sm-pane-edge);
+}
+
 .system-manager-dialog headerbar.sm-dialog-header,
 .system-manager-dialog headerbar.sm-dialog-header:backdrop {
   min-height: 48px;
   padding: 0 10px;
-  background-color: var(--sm-window-bg);
+  background-color: transparent;
   background-image: none;
   border: none;
-  box-shadow: inset 0 -1px var(--sm-pane-edge);
+  box-shadow: none;
 }
 
 .system-manager-dialog button.flat.circular {

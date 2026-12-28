@@ -13,7 +13,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::panel::{LEFT_BAR_WIDTH, PANEL_HEIGHT};
-use crate::widgets::{WidgetItem, WidgetWorkArea, CELL_STRIDE};
+use crate::widgets::{compute_widget_geometry, WidgetItem, WidgetWorkArea, CELL_STRIDE};
 
 const DOCK_RESERVE_FIXED: f64 = 86.0;
 const DOCK_RESERVE_FLOAT: f64 = 16.0;
@@ -155,7 +155,7 @@ impl StartCorner {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopViewSettings {
     pub icon_size_px: i32,
@@ -175,6 +175,8 @@ pub struct DesktopViewSettings {
     pub dark_text_labels: bool,
     /// Saved free/snapped grid `(col, row)` positions keyed by item id when `sort_by` is None/SnapToGrid.
     pub custom_cells: HashMap<String, (i32, i32)>,
+    /// Normalized `(nx, ny)` in `[0.0, 1.0]` grid space synced across displays of varying resolutions.
+    pub custom_positions: HashMap<String, (f64, f64)>,
 }
 
 impl Default for DesktopViewSettings {
@@ -196,6 +198,7 @@ impl Default for DesktopViewSettings {
             show_hidden: false,
             dark_text_labels: false,
             custom_cells: HashMap::new(),
+            custom_positions: HashMap::new(),
         }
     }
 }
@@ -577,6 +580,87 @@ impl DesktopGridMetrics {
         }
         slots
     }
+
+    pub fn cell_to_normalized(&self, col: i32, row: i32) -> (f64, f64) {
+        let c = col.clamp(0, self.cols - 1);
+        let r = row.clamp(0, self.rows - 1);
+        let nx = if self.cols > 1 {
+            f64::from(c) / f64::from(self.cols - 1)
+        } else {
+            0.0
+        };
+        let ny = if self.rows > 1 {
+            f64::from(r) / f64::from(self.rows - 1)
+        } else {
+            0.0
+        };
+        (nx, ny)
+    }
+
+    pub fn normalized_to_cell(&self, nx: f64, ny: f64) -> (i32, i32) {
+        let fx = if nx.is_finite() {
+            nx.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let fy = if ny.is_finite() {
+            ny.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let col = ((fx * f64::from((self.cols - 1).max(0))).round() as i32)
+            .clamp(0, self.cols - 1);
+        let row = ((fy * f64::from((self.rows - 1).max(0))).round() as i32)
+            .clamp(0, self.rows - 1);
+        (col, row)
+    }
+
+    pub fn widget_occupied_cells(
+        &self,
+        widget_rects: &[(f64, f64, f64, f64)],
+    ) -> HashSet<(i32, i32)> {
+        let mut occupied = HashSet::new();
+        for c in 0..self.cols {
+            for r in 0..self.rows {
+                let (cx, cy) = self.cell_origin(c, r);
+                let overlaps = widget_rects.iter().any(|&(wx, wy, ww, wh)| {
+                    cx < wx + ww + 8.0
+                        && cx + self.cell_w > wx - 8.0
+                        && cy < wy + wh + 8.0
+                        && cy + self.cell_h > wy - 8.0
+                });
+                if overlaps {
+                    occupied.insert((c, r));
+                }
+            }
+        }
+        occupied
+    }
+
+    pub fn find_nearest_free_cell(
+        &self,
+        occupied: &HashSet<(i32, i32)>,
+        target_col: i32,
+        target_row: i32,
+    ) -> Option<(i32, i32)> {
+        let tc = target_col.clamp(0, self.cols - 1);
+        let tr = target_row.clamp(0, self.rows - 1);
+        let mut best: Option<(i32, i32, i32)> = None;
+        for c in 0..self.cols {
+            for r in 0..self.rows {
+                if occupied.contains(&(c, r)) {
+                    continue;
+                }
+                let dc = c - tc;
+                let dr = r - tr;
+                let cand = (dc * dc + dr * dr, c, r);
+                if best.is_none_or(|b| cand < b) {
+                    best = Some(cand);
+                }
+            }
+        }
+        best.map(|(_, c, r)| (c, r))
+    }
 }
 
 /// Resolves and validates the user's XDG Desktop directory, refusing `$HOME` itself.
@@ -781,6 +865,11 @@ pub fn scan_desktop_items(desktop_dir: &Path, settings: &DesktopViewSettings) ->
         }
     }
 
+    let first_regular = items.iter().position(|i| !i.is_special()).unwrap_or(items.len());
+    items[first_regular..].sort_by(|a, b| {
+        nat_cmp(&a.display_name, &b.display_name).then_with(|| a.name.cmp(&b.name))
+    });
+
     items
 }
 
@@ -890,36 +979,37 @@ pub fn layout_nodes(
     settings: &DesktopViewSettings,
     widget_rects: &[(f64, f64, f64, f64)],
 ) -> Vec<PlacedNode> {
-    let mut occupied: HashSet<(i32, i32)> = HashSet::new();
-
-    // Mark grid cells overlapping any desktop widget card as occupied so icons flow cleanly around them.
-    for c in 0..metrics.cols {
-        for r in 0..metrics.rows {
-            let (cx, cy) = metrics.cell_origin(c, r);
-            let overlaps = widget_rects.iter().any(|&(wx, wy, ww, wh)| {
-                cx < wx + ww + 8.0
-                    && cx + metrics.cell_w > wx - 8.0
-                    && cy < wy + wh + 8.0
-                    && cy + metrics.cell_h > wy - 8.0
-            });
-            if overlaps {
-                occupied.insert((c, r));
-            }
-        }
-    }
+    let mut occupied = metrics.widget_occupied_cells(widget_rects);
 
     let slots = metrics.ordered_slots(settings.start_corner);
     let mut placed = Vec::with_capacity(nodes.len());
     let use_custom = !settings.use_stacks && !settings.sort_by.is_auto_sorted();
 
-    // Pass 1: honor saved custom positions when Sort By is None / SnapToGrid.
+    // Pass 1: honor saved normalized/legacy custom positions when Sort By is None / SnapToGrid.
     let mut remaining = Vec::new();
     for node in nodes {
         if use_custom {
-            if let Some(&(sc, sr)) = settings.custom_cells.get(node.id()) {
-                let cc = sc.clamp(0, metrics.cols - 1);
-                let cr = sr.clamp(0, metrics.rows - 1);
-                if occupied.insert((cc, cr)) {
+            let desired = settings
+                .custom_positions
+                .get(node.id())
+                .copied()
+                .filter(|(nx, ny)| nx.is_finite() && ny.is_finite())
+                .map(|(nx, ny)| metrics.normalized_to_cell(nx, ny))
+                .or_else(|| {
+                    settings
+                        .custom_cells
+                        .get(node.id())
+                        .copied()
+                        .map(|(sc, sr)| (sc.clamp(0, metrics.cols - 1), sr.clamp(0, metrics.rows - 1)))
+                });
+            if let Some(target) = desired {
+                let resolved = if !occupied.contains(&target) {
+                    Some(target)
+                } else {
+                    metrics.find_nearest_free_cell(&occupied, target.0, target.1)
+                };
+                if let Some((cc, cr)) = resolved {
+                    occupied.insert((cc, cr));
                     let (x, y) = metrics.cell_origin(cc, cr);
                     placed.push(PlacedNode {
                         node,
@@ -958,6 +1048,145 @@ pub fn layout_nodes(
     }
 
     placed
+}
+
+/// Applies a desktop icon drag-drop to `settings`, snapshotting auto-sorted layouts
+/// before switching to `SortMode::None`, swapping 1-to-1 when dropping on an occupied cell,
+/// and avoiding widget rectangles.
+pub fn apply_desktop_icon_drop(
+    settings: &mut DesktopViewSettings,
+    placed_nodes: &[PlacedNode],
+    metrics: DesktopGridMetrics,
+    widget_rects: &[(f64, f64, f64, f64)],
+    item_id: &str,
+    target_cell: (i32, i32),
+) -> bool {
+    if settings.use_stacks {
+        return false;
+    }
+    let widget_occupied = metrics.widget_occupied_cells(widget_rects);
+    let tc = (
+        target_cell.0.clamp(0, metrics.cols - 1),
+        target_cell.1.clamp(0, metrics.rows - 1),
+    );
+    let dest = if !widget_occupied.contains(&tc) {
+        tc
+    } else if let Some(free) = metrics.find_nearest_free_cell(&widget_occupied, tc.0, tc.1) {
+        free
+    } else {
+        return false;
+    };
+
+    if settings.sort_by.is_auto_sorted() {
+        settings.custom_cells.clear();
+        settings.custom_positions.clear();
+        for p in placed_nodes {
+            let id = p.node.id().to_string();
+            settings.custom_cells.insert(id.clone(), (p.col, p.row));
+            settings
+                .custom_positions
+                .insert(id, metrics.cell_to_normalized(p.col, p.row));
+        }
+        settings.sort_by = SortMode::None;
+    } else {
+        for p in placed_nodes {
+            let id = p.node.id();
+            if !settings.custom_positions.contains_key(id) {
+                settings
+                    .custom_cells
+                    .entry(id.to_string())
+                    .or_insert((p.col, p.row));
+                settings
+                    .custom_positions
+                    .insert(id.to_string(), metrics.cell_to_normalized(p.col, p.row));
+            }
+        }
+    }
+
+    let orig_cell = placed_nodes
+        .iter()
+        .find(|p| p.node.id() == item_id)
+        .map(|p| (p.col, p.row));
+    let occupant_id = placed_nodes
+        .iter()
+        .find(|p| p.node.id() != item_id && (p.col, p.row) == dest)
+        .map(|p| p.node.id().to_string());
+
+    if let (Some(occ_id), Some(orig)) = (occupant_id, orig_cell) {
+        if !widget_occupied.contains(&orig) {
+            settings.custom_cells.insert(occ_id.clone(), orig);
+            settings
+                .custom_positions
+                .insert(occ_id, metrics.cell_to_normalized(orig.0, orig.1));
+        }
+    }
+
+    settings.custom_cells.insert(item_id.to_string(), dest);
+    settings
+        .custom_positions
+        .insert(item_id.to_string(), metrics.cell_to_normalized(dest.0, dest.1));
+    true
+}
+
+/// Assigns custom grid positions for externally dropped files around `(drop_x, drop_y)`.
+pub fn assign_dropped_file_positions(
+    settings: &mut DesktopViewSettings,
+    placed_nodes: &[PlacedNode],
+    metrics: DesktopGridMetrics,
+    widget_rects: &[(f64, f64, f64, f64)],
+    new_item_ids: &[String],
+    drop_x: f64,
+    drop_y: f64,
+) -> bool {
+    if settings.use_stacks || settings.sort_by.is_auto_sorted() || new_item_ids.is_empty() {
+        return false;
+    }
+    let mut occupied = metrics.widget_occupied_cells(widget_rects);
+    let new_set: HashSet<&str> = new_item_ids.iter().map(String::as_str).collect();
+    for p in placed_nodes {
+        if !new_set.contains(p.node.id()) {
+            occupied.insert((p.col, p.row));
+        }
+    }
+    let drop_cell = metrics.point_to_cell(drop_x, drop_y);
+    let mut changed = false;
+    for id in new_item_ids {
+        let cell = if !occupied.contains(&drop_cell) {
+            Some(drop_cell)
+        } else {
+            metrics.find_nearest_free_cell(&occupied, drop_cell.0, drop_cell.1)
+        };
+        if let Some(c) = cell {
+            occupied.insert(c);
+            settings.custom_cells.insert(id.clone(), c);
+            settings
+                .custom_positions
+                .insert(id.clone(), metrics.cell_to_normalized(c.0, c.1));
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Migrates saved custom cell/normalized positions when a desktop item is renamed.
+pub fn migrate_custom_position_on_rename(
+    settings: &mut DesktopViewSettings,
+    old_id: &str,
+    new_id: &str,
+) -> bool {
+    if old_id == new_id {
+        return false;
+    }
+    let mut changed = false;
+    if let Some(cell) = settings.custom_cells.remove(old_id) {
+        settings.custom_cells.insert(new_id.to_string(), cell);
+        changed = true;
+    }
+    if let Some(pos) = settings.custom_positions.remove(old_id) {
+        settings.custom_positions.insert(new_id.to_string(), pos);
+        changed = true;
+    }
+    changed
 }
 
 /// Creates a unique macOS-named folder (`名称未設定フォルダ`, `名称未設定フォルダ 2`, ...).
@@ -1275,7 +1504,8 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
 
 /// Persists updated desktop widget layout to `/org/ringo/shell/extensions/desktop/widgets/layout`.
 pub fn save_widget_layout(items: &[WidgetItem]) -> Result<(), String> {
-    let json = serde_json::to_string(items).map_err(|e| format!("JSON生成エラー: {e}"))?;
+    let normalized = crate::widgets::normalize_synced_widget_layout(items.to_vec());
+    let json = serde_json::to_string(&normalized).map_err(|e| format!("JSON生成エラー: {e}"))?;
     let escaped = json.replace('\\', "\\\\").replace('\'', "\\'");
     let gvariant = format!("'{escaped}'");
     let status = Command::new("dconf")
@@ -1309,6 +1539,24 @@ pub fn save_widget_auto_align(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Persists `/org/ringo/shell/extensions/desktop/widget-style` (`'default'` or `'pixel-art'`).
+pub fn save_widget_style(style: &str) -> Result<(), String> {
+    let norm = ringo_common::widget_style::normalize(style);
+    let gvariant = format!("'{norm}'");
+    let status = Command::new("dconf")
+        .args([
+            "write",
+            "/org/ringo/shell/extensions/desktop/widget-style",
+            &gvariant,
+        ])
+        .status()
+        .map_err(|e| format!("dconf write の起動に失敗しました: {e}"))?;
+    if !status.success() {
+        return Err("ウィジェットのデザイン設定の保存に失敗しました".to_string());
+    }
+    Ok(())
+}
+
 /// Persists updated world-clock zones to `/org/ringo/shell/extensions/desktop/widgets/world-zones`.
 pub fn save_world_zones(zones: &[String]) -> Result<(), String> {
     let inner = zones
@@ -1331,25 +1579,27 @@ pub fn save_world_zones(zones: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Finds a non-overlapping normalized `(x, y)` slot for a new widget on `monitor_idx`.
+/// Finds a non-overlapping normalized `(x, y)` slot for a new synced widget.
 pub fn find_free_widget_slot(
     existing: &[WidgetItem],
-    monitor_idx: usize,
+    _monitor_idx: usize,
     size: &str,
     mon_w: f64,
     mon_h: f64,
     dock_fixed: bool,
 ) -> (f64, f64) {
+    if size == "full" {
+        return (0.0, 0.0);
+    }
     let area = WidgetWorkArea::compute(mon_w, mon_h, dock_fixed);
     let existing_rects: Vec<(f64, f64, f64, f64)> = existing
         .iter()
-        .filter(|w| w.monitor == monitor_idx)
-        .map(|w| area.normalized_to_pixel(&w.size, w.x, w.y))
+        .map(|w| compute_widget_geometry(w, mon_w, mon_h, dock_fixed))
         .collect();
 
     let (card_w, card_h) = area.card_dims(size);
-    let span = area.col_span(size);
-    let max_col = (area.grid_cols - span).max(0);
+    let col_span = area.col_span(size);
+    let max_col = (area.grid_cols - col_span).max(0);
 
     for col in 0..=max_col {
         for row in 0..area.grid_rows {
@@ -1846,7 +2096,7 @@ mod tests {
         assert_eq!(placed.len(), 1);
         assert_eq!(placed[0].col, metrics.cols - 1);
         assert_eq!(placed[0].row, 0);
-        assert_eq!(placed[0].y, 48.0, "top row must align with widgets at PANEL_HEIGHT + 16");
+        assert_eq!(placed[0].y, 44.0, "top row must align with widgets at PANEL_HEIGHT + 16");
         assert_eq!(
             (placed[0].x + placed[0].width).round(),
             1920.0 - 16.0,
@@ -1856,7 +2106,7 @@ mod tests {
         let mut left_settings = DesktopViewSettings::default();
         left_settings.start_corner = StartCorner::TopLeft;
         let left_metrics = DesktopGridMetrics::compute(1920.0, 1080.0, true, &left_settings);
-        assert_eq!(left_metrics.cell_origin(0, 0), (48.0, 48.0));
+        assert_eq!(left_metrics.cell_origin(0, 0), (44.0, 44.0));
     }
 
     #[test]
@@ -1949,23 +2199,227 @@ mod tests {
 
     #[test]
     fn finds_non_overlapping_widget_slot() {
-        let existing = vec![WidgetItem {
-            id: "w1".into(),
-            kind: "clock".into(),
-            size: "small".into(),
-            monitor: 0,
-            x: 0.0,
-            y: 0.0,
-        }];
+        let existing = vec![
+            WidgetItem {
+                id: "w1".into(),
+                kind: "clock".into(),
+                size: "small".into(),
+                monitor: 0,
+                x: 0.0,
+                y: 0.0,
+                width: None,
+                height: None,
+            },
+            WidgetItem {
+                id: "w2".into(),
+                kind: "weather".into(),
+                size: "small".into(),
+                monitor: 1,
+                x: 0.0,
+                y: 0.25,
+                width: None,
+                height: None,
+            },
+        ];
         let (nx, ny) = find_free_widget_slot(&existing, 0, "small", 1920.0, 1080.0, true);
         assert!(nx > 0.0 || ny > 0.1, "new widget must not overlap (0,0)");
         let area = WidgetWorkArea::compute(1920.0, 1080.0, true);
         let (px, py, cw, ch) = area.normalized_to_pixel("small", nx, ny);
-        let (ex, ey, ew, eh) = area.normalized_to_pixel("small", 0.0, 0.0);
-        assert!(px >= 48.0 && py >= 48.0);
-        assert!(
-            px + cw <= ex || px >= ex + ew || py + ch <= ey || py >= ey + eh,
-            "returned slot ({px}, {py}) overlaps first card ({ex}, {ey})"
+        assert!(px >= 44.0 && py >= 44.0);
+        for item in &existing {
+            let (ex, ey, ew, eh) = compute_widget_geometry(item, 1920.0, 1080.0, true);
+            assert!(
+                px + cw <= ex || px >= ex + ew || py + ch <= ey || py >= ey + eh,
+                "returned slot ({px}, {py}) overlaps card {} ({ex}, {ey})",
+                item.id
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_icon_normalized_positions_sync_across_same_and_different_resolutions() {
+        let make_node = |name: &str| {
+            DesktopDisplayNode::Single(DesktopItem {
+                id: format!("file:{name}"),
+                path: Some(PathBuf::from(format!("/tmp/{name}"))),
+                uri: format!("file:///tmp/{name}"),
+                name: name.into(),
+                display_name: name.into(),
+                is_dir: false,
+                is_symlink: false,
+                is_broken_symlink: false,
+                size: 10,
+                child_count: None,
+                modified_secs: 0,
+                created_secs: 0,
+                accessed_secs: 0,
+                added_secs: 0,
+                mime_type: "text/plain".into(),
+                kind_label: "書類".into(),
+                icon_name: "text-x-generic".into(),
+                special: SpecialItemKind::None,
+            })
+        };
+
+        let mut settings = DesktopViewSettings::default();
+        settings.sort_by = SortMode::None;
+        let m_land = DesktopGridMetrics::compute(1920.0, 1080.0, true, &settings);
+        let m_land2 = DesktopGridMetrics::compute(1920.0, 1080.0, true, &settings);
+        let m_port = DesktopGridMetrics::compute(1080.0, 1920.0, true, &settings);
+
+        // Four corners + center placed on landscape 1920x1080.
+        let targets = [
+            ("file:tl", (0, 0)),
+            ("file:tr", (m_land.cols - 1, 0)),
+            ("file:bl", (0, m_land.rows - 1)),
+            ("file:br", (m_land.cols - 1, m_land.rows - 1)),
+            ("file:mid", (m_land.cols / 2, m_land.rows / 2)),
+        ];
+        for &(id, cell) in &targets {
+            settings.custom_cells.insert(id.to_string(), cell);
+            settings
+                .custom_positions
+                .insert(id.to_string(), m_land.cell_to_normalized(cell.0, cell.1));
+        }
+
+        let nodes = vec![
+            make_node("tl"),
+            make_node("tr"),
+            make_node("bl"),
+            make_node("br"),
+            make_node("mid"),
+        ];
+        let placed1 = layout_nodes(nodes.clone(), m_land, &settings, &[]);
+        let placed2 = layout_nodes(nodes.clone(), m_land2, &settings, &[]);
+        for (a, b) in placed1.iter().zip(placed2.iter()) {
+            assert_eq!((a.col, a.row), (b.col, b.row));
+        }
+
+        // Portrait 1080x1920 maps normalized corners accurately onto portrait edges with zero overlap.
+        let placed_p = layout_nodes(nodes, m_port, &settings, &[]);
+        assert_eq!(placed_p.len(), 5);
+        let p_by_id: HashMap<&str, (i32, i32)> = placed_p
+            .iter()
+            .map(|p| (p.node.id(), (p.col, p.row)))
+            .collect();
+        assert_eq!(p_by_id["file:tl"], (0, 0));
+        assert_eq!(p_by_id["file:tr"], (m_port.cols - 1, 0));
+        assert_eq!(p_by_id["file:bl"], (0, m_port.rows - 1));
+        assert_eq!(p_by_id["file:br"], (m_port.cols - 1, m_port.rows - 1));
+        let unique_cells: HashSet<(i32, i32)> = placed_p.iter().map(|p| (p.col, p.row)).collect();
+        assert_eq!(unique_cells.len(), 5);
+
+        // Collision on smaller grid falls back cleanly to nearest free cell without dropping items.
+        let mut collide_settings = DesktopViewSettings::default();
+        collide_settings.sort_by = SortMode::None;
+        collide_settings.custom_positions.insert("file:a".into(), (0.50, 0.50));
+        collide_settings.custom_positions.insert("file:b".into(), (0.51, 0.50));
+        let m_small = DesktopGridMetrics::compute(1024.0, 768.0, true, &collide_settings);
+        let placed_c = layout_nodes(
+            vec![make_node("a"), make_node("b")],
+            m_small,
+            &collide_settings,
+            &[],
         );
+        assert_eq!(placed_c.len(), 2);
+        assert_ne!(
+            (placed_c[0].col, placed_c[0].row),
+            (placed_c[1].col, placed_c[1].row)
+        );
+    }
+
+    #[test]
+    fn desktop_icon_drop_snapshots_autosort_swaps_and_avoids_widgets() {
+        let make_item = |name: &str| DesktopItem {
+            id: format!("file:{name}"),
+            path: Some(PathBuf::from(format!("/tmp/{name}"))),
+            uri: format!("file:///tmp/{name}"),
+            name: name.into(),
+            display_name: name.into(),
+            is_dir: false,
+            is_symlink: false,
+            is_broken_symlink: false,
+            size: 10,
+            child_count: None,
+            modified_secs: 0,
+            created_secs: 0,
+            accessed_secs: 0,
+            added_secs: 0,
+            mime_type: "text/plain".into(),
+            kind_label: "書類".into(),
+            icon_name: "text-x-generic".into(),
+            special: SpecialItemKind::None,
+        };
+
+        let mut settings = DesktopViewSettings::default();
+        assert_eq!(settings.sort_by, SortMode::Name);
+        let metrics = DesktopGridMetrics::compute(1920.0, 1080.0, true, &settings);
+        let widget_rects = vec![(44.0, 44.0, 352.0, 168.0)];
+        let nodes = build_display_nodes(
+            vec![make_item("alpha"), make_item("beta")],
+            &settings,
+            &HashSet::new(),
+            0,
+        );
+        let placed = layout_nodes(nodes.clone(), metrics, &settings, &widget_rects);
+        let a_orig = (placed[0].col, placed[0].row);
+        let b_orig = (placed[1].col, placed[1].row);
+
+        // Dragging "file:alpha" onto "file:beta" switches SortMode::Name -> None and swaps 1-to-1.
+        assert!(apply_desktop_icon_drop(
+            &mut settings,
+            &placed,
+            metrics,
+            &widget_rects,
+            "file:alpha",
+            b_orig
+        ));
+        assert_eq!(settings.sort_by, SortMode::None);
+        assert_eq!(settings.custom_cells["file:alpha"], b_orig);
+        assert_eq!(settings.custom_cells["file:beta"], a_orig);
+
+        // Dropping onto widget area (0, 0) redirects outside widget_occupied.
+        let placed_after = layout_nodes(nodes.clone(), metrics, &settings, &widget_rects);
+        assert!(apply_desktop_icon_drop(
+            &mut settings,
+            &placed_after,
+            metrics,
+            &widget_rects,
+            "file:alpha",
+            (0, 0)
+        ));
+        let w_occ = metrics.widget_occupied_cells(&widget_rects);
+        assert!(!w_occ.contains(&settings.custom_cells["file:alpha"]));
+        assert!(settings.custom_positions.contains_key("file:alpha"));
+
+        // External file drop assigns free position near drop coords, avoiding widgets/existing icons.
+        let placed_now = layout_nodes(nodes, metrics, &settings, &widget_rects);
+        let new_ids = vec!["file:gamma".to_string()];
+        let (ax, ay) = metrics.cell_origin(b_orig.0, b_orig.1);
+        assert!(assign_dropped_file_positions(
+            &mut settings,
+            &placed_now,
+            metrics,
+            &widget_rects,
+            &new_ids,
+            ax + 10.0,
+            ay + 10.0
+        ));
+        assert!(settings.custom_cells.contains_key("file:gamma"));
+        assert!(settings.custom_positions.contains_key("file:gamma"));
+        assert!(!w_occ.contains(&settings.custom_cells["file:gamma"]));
+
+        // Rename migrates both custom_cells and custom_positions.
+        let old_cell = settings.custom_cells["file:gamma"];
+        let old_pos = settings.custom_positions["file:gamma"];
+        assert!(migrate_custom_position_on_rename(
+            &mut settings,
+            "file:gamma",
+            "file:delta"
+        ));
+        assert!(!settings.custom_cells.contains_key("file:gamma"));
+        assert!(!settings.custom_positions.contains_key("file:gamma"));
+        assert_eq!(settings.custom_cells["file:delta"], old_cell);
+        assert_eq!(settings.custom_positions["file:delta"], old_pos);
     }
 }

@@ -54,7 +54,7 @@ pub const SLIDES: &[SlideHeader] = &[
             filename: "01-desktop-overview.png",
             tab_label: "初期デスクトップ",
             title: "Ringo デスクトップ全体（クリーンインストール直後）",
-            caption: "ライトモード既定・16bit ピクセルアートアイコン・Liquid Glass 73%・すりガラスノッチ（全モニター対応）・左端 32px 縦型ワークスペースバー（初期 2 段）・常時表示 5 項目 Dock・Bento ウィジェット・20×20 Ringo エンブレム統一",
+            caption: "ダークモード既定・Matugen 動的マルチカラー・16bit ピクセルアイコン＆ピクセルウィジェット・Liquid Glass 61%・すりガラスノッチ（3 タブ・全モニター対応）・左端 28px 縦型ワークスペースバー（初期 2 段）・常時表示 5 項目 Dock・初期 5 ウィジェット（アプリランチャー含む）・20×20 Ringo エンブレム統一",
         }],
     },
     SlideHeader {
@@ -68,25 +68,25 @@ pub const SLIDES: &[SlideHeader] = &[
                 filename: "02-workspaces-overview.png",
                 tab_label: "2D 全体ビュー",
                 title: "2 次元仮想デスクトップ & 全体ビュー（Super 単押し）",
-                caption: "Super 単押し（またはノッチ左端「全体ビュー」）で縦 2 段×列の 2D グリッドを表示。段/列の + 追加・ドラッグ＆ドロップ移動・カード左上の × 安全削除・画面左端マウスホイール上下での段切替に対応します。",
+                caption: "Super 単押し（またはノッチ左端「全体ビュー」）で縦 2 段×列の 2D グリッドを表示（上部/左 28px バーと 20px 凹コーナーも一体化維持）。段/列の + 追加・D&D 移動・カード左上 × 安全削除・左端ホイール上下の段切替に対応します。",
             },
             ScreenshotSpec {
                 filename: "03-notch-dashboard.png",
                 tab_label: "ノッチ & OSD",
                 title: "すりガラスノッチ & コントロールダッシュボード",
-                caption: "画面上部中央のノッチを展開すると「全体ビュー」「アプリ」起動ボタンに加え、メディア・天気・コントロール（CPU/RAM/GPU アークゲージ・Bento クイックトグル・音量/輝度スライダー）・通知・カレンダーを統合表示します。",
+                caption: "ノッチを展開すると「全体ビュー」「アプリ」ボタンに加え、カレンダー（初期表示固定・天気統合）・コントロール（CPU/RAM/GPU ゲージ・トグル・スライダー・全トレイ集約）・通知（件数連動動的拡張）を統合表示します。",
             },
             ScreenshotSpec {
                 filename: "04-terminal-and-files.png",
                 tab_label: "タイリング & 端末",
                 title: "自動タイリング・Ringo Terminal・Files(RS)",
-                caption: "初期設定から自動タイリング（Super+L で切替）がオンで、複数ウィンドウを重なりなく自動分割。Ringo Terminal は Ctrl+Shift+B でディレクトリツリーを展開、Files(RS) は F4 / Ctrl+` で下部統合端末と Space で Quick Look を開けます。",
+                caption: "初期設定から自動タイリング（Super+L で切替）がオンで複数ウィンドウを自動分割。両アプリとも Liquid Glass 透明度（既定 61%）にライブ連動し、Ringo Terminal は Ctrl+Shift+B でディレクトリツリー、Files(RS) は F4 / Ctrl+` で下部統合端末を開けます。",
             },
             ScreenshotSpec {
                 filename: "05-shortcuts-overlay.png",
                 tab_label: "ショートカット",
-                title: "検索対応キーボードショートカット一覧 (Super+K) & Bento ウィジェット",
-                caption: "Super+K で全ショートカットをキーワード検索（システム設定から自由に変更可）。デスクトップ左側の Bento ウィジェットはドラッグ＆ドロップ自由配置と自動整列／グリッド整列に対応します。",
+                title: "検索対応キーボードショートカット一覧 (Super+K) & ピクセルウィジェット",
+                caption: "Super+K で全ショートカットを検索（システム設定で変更可）。初期配置の 5 つの 16bit ピクセルアートウィジェット（世界時計・時計・カレンダー・天気・iPhone 風アプリランチャー）は全ディスプレイ同期＆グリッド自動整列／自由リサイズに対応します。",
             },
         ],
     },
@@ -177,7 +177,7 @@ pub const RINGO_FEATURES: &[FeatureCard] = &[
     FeatureCard {
         icon: "preferences-desktop-appearance-symbolic",
         title: "洗練された初期 UI & 20×20 エンブレム統一",
-        body: "初期設定からライトモード・Matugen 動的マルチカラー（100 テーマ選択可）・16bit ピクセルアイコン・Liquid Glass 73%・すりガラスノッチ・左端 32px ワークスペースバー（初期 2 段）・5 項目 Dock が有効です。",
+        body: "初期設定からダークモード・Matugen 動的マルチカラー（100 テーマ選択可）・16bit ピクセルアイコン＆16bit ピクセルウィジェット・Liquid Glass 61%・3 タブすりガラスノッチ・左端 28px ワークスペースバー（初期 2 段）・5 項目 Dock・アプリランチャー含む 5 ウィジェットが有効です。",
     },
     FeatureCard {
         icon: "application-x-executable-symbolic",
@@ -186,8 +186,8 @@ pub const RINGO_FEATURES: &[FeatureCard] = &[
     },
     FeatureCard {
         icon: "security-high-symbolic",
-        title: "薄いホスト Flake × 検証済み stable チャネル",
-        body: "導入先の /etc/nixos/flake.nix は github:hatake716/ringo/stable を参照する 10 行構成。固有設定は local.nix・flatpak-apps.json・sp-mode-overrides.json に分離され、署名キャッシュ通過済みの安全な更新と即時ロールバックが可能です。",
+        title: "純 Rust Nix (RNIX) × 検証済み stable チャネル",
+        body: "導入先の /etc/nixos/flake.nix は github:hatake716/ringo/stable を参照する 10 行構成。純 Rust 製 Nix エンジン RNIX (2.28.0-rnix) と分離された設定ファイルにより、署名キャッシュ通過済みの安全な更新と即時ロールバックが可能です。",
     },
 ];
 
@@ -199,8 +199,8 @@ pub const DESKTOP_USAGE_CARDS: &[FeatureCard] = &[
     },
     FeatureCard {
         icon: "view-more-symbolic",
-        title: "すりガラスノッチ・拡大 Dock・Bento ウィジェット",
-        body: "ノッチ展開で「全体ビュー」「アプリ」起動や CPU/RAM/GPU 計器・各種トグル・スライダーにアクセス。下部 Dock は拡大率 2.5 倍＆ドラッグ並び替えに対応し、左側の Bento ウィジェットも直接 D&D 配置＆グリッド整列が可能です。",
+        title: "3 タブノッチ・拡大 Dock・ピクセルウィジェット",
+        body: "ノッチ展開でカレンダー（天気統合・初期表示）・コントロール（CPU/RAM/GPU 計器・トグル・全トレイ集約）・通知にアクセス。下部 Dock は拡大率 2.5 倍、初期 5 つの 16bit ピクセルウィジェット（よく使う順アプリランチャー含む）は全ディスプレイ同期＆グリッド自動整列が有効です。",
     },
     FeatureCard {
         icon: "window-new-symbolic",

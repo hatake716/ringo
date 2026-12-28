@@ -249,6 +249,42 @@ impl GlassBackdropCache {
         let _ = cr.restore();
     }
 
+    /// Paints the aspect-fill ("zoom") cropped wallpaper with nearest-neighbor pixel sampling
+    /// inside whatever clip the caller already established.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_pixelated_region(
+        &self,
+        cr: &cairo::Context,
+        widget_w: f64,
+        widget_h: f64,
+        screen_x: f64,
+        screen_y: f64,
+        mon_w: f64,
+        mon_h: f64,
+    ) {
+        let borrow = self.inner.borrow();
+        let Some(wp) = borrow.as_ref() else {
+            return;
+        };
+        if widget_w <= 0.5 || widget_h <= 0.5 || mon_w <= 1.0 || mon_h <= 1.0 {
+            return;
+        }
+        let _ = cr.save();
+        let scale = (mon_w / wp.surf_w as f64).max(mon_h / wp.surf_h as f64);
+        let scaled_w = wp.surf_w as f64 * scale;
+        let scaled_h = wp.surf_h as f64 * scale;
+        let ox = (mon_w - scaled_w) * 0.5 - screen_x;
+        let oy = (mon_h - scaled_h) * 0.5 - screen_y;
+
+        cr.translate(ox, oy);
+        cr.scale(scale, scale);
+        let _ = cr.set_source_surface(&wp.surface, 0.0, 0.0);
+        let pat = cr.source();
+        pat.set_filter(cairo::Filter::Nearest);
+        let _ = cr.paint();
+        let _ = cr.restore();
+    }
+
     /// Paints the aspect-fill ("zoom") cropped blurred wallpaper behind the Notch island
     /// with a flat top edge (`y = 0`), curved bottom corners, and optional brightness lift/dim.
     #[allow(clippy::too_many_arguments)]

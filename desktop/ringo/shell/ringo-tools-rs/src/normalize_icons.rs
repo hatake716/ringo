@@ -20,12 +20,14 @@ use crate::before_light::{home_dir, host_data_home, state_home};
 use crate::ini::replace_bytes;
 
 pub const GENERATOR_VERSION: u32 = 1;
-pub const PIXEL_ART_GENERATOR_VERSION: u32 = 3;
+pub const PIXEL_ART_GENERATOR_VERSION: u32 = 4;
+pub const PIXEL_ART_GRID_CACHE_VERSION: u32 = 3;
 pub const PIXEL_ART_GRID_SIZE: u32 = 20; // 20x20 sprite canvas (18x18 body + 1px Icons8 stepped outline)
 pub const PIXEL_ART_BODY_SIZE: u32 = 18; // 18x18 active grid (16x16 inner artwork inside chamfered badges)
 pub const PIXEL_ART_OUTPUT_SIZE: u32 = 256;
 pub const PIXEL_ART_CELL_PX: u32 = 11; // 20 * 11 = 220px active centered inside 256px (85.9% fill)
 pub const PIXEL_ART_PAD_PX: u32 = 18; // (256 - 220) / 2
+pub const PIXEL_ART_TRASH_ICONS: &[&str] = &["user-trash", "user-trash-full"];
 pub const MASTER_SIZE: u32 = 512;
 pub const TARGET_BODY: u32 = 448; // 87.5% of 512 (matches 56/64 and 224/256)
 pub const BACKPLATE_ART_MAX: u32 = 320; // ~71.4% of 448px squircle backplate
@@ -2571,6 +2573,78 @@ pub fn render_pixel_art_256(sprite_20: &RgbaImage) -> RgbaImage {
     out
 }
 
+const PIXEL_ART_TRASH_EMPTY_GRID: [&str; 20] = [
+    ".......######.......",
+    "......#TTAAAS#......",
+    "...####TTAAAS####...",
+    "..#TTTTTTTTAAAASS#..",
+    "..#TAAAAAAAAAASSS#..",
+    "..################..",
+    "...#TSSSSSSSSSSS#...",
+    "...#TAAAAAAAAAAS#...",
+    "...#TA#TA#TA#TAS#...",
+    "...#TA#TA#TA#TAS#...",
+    "...#TA#TA#TA#TAS#...",
+    "...#TA#TA#TA#TAS#...",
+    "...#TA#TA#TA#TAS#...",
+    "....#T#TA#TA#TS#....",
+    "....#T#TA#TA#TS#....",
+    "....#T#TA#TA#TS#....",
+    "....#TAAAAAAAAS#....",
+    "....#TSSSSSSSSS#....",
+    ".....#SSSSSSSS#.....",
+    "......########......",
+];
+
+const PIXEL_ART_TRASH_FULL_GRID: [&str; 20] = [
+    ".....#####..........",
+    "....#PPPPT#..###....",
+    "...#PPPPPPT##PPT#...",
+    "...#PPTTPP#PPPTS#...",
+    "...#PPPPTTPPPPTS#...",
+    "..################..",
+    "..#TTTTTTTTAAAASS#..",
+    "..################..",
+    "...#TSSSSSSSSSSS#...",
+    "...#TA#TA#TA#TAS#...",
+    "...#TA#TA#TA#TAS#...",
+    "...#TA#TA#TA#TAS#...",
+    "...#TA#TA#TA#TAS#...",
+    "....#T#TA#TA#TS#....",
+    "....#T#TA#TA#TS#....",
+    "....#T#TA#TA#TS#....",
+    "....#TAAAAAAAAS#....",
+    "....#TSSSSSSSSS#....",
+    ".....#SSSSSSSS#.....",
+    "......########......",
+];
+
+/// Renders an Icons8 `Color Pixels`-style 20×20 trash sprite (`user-trash` when `full == false`,
+/// `user-trash-full` when `full == true`) strictly synchronized with `accent_rgb`.
+pub fn render_pixel_art_trash_sprite(full: bool, accent_rgb: [u8; 3]) -> RgbaImage {
+    let palette = build_icons8_accent_palette(accent_rgb);
+    let grid = if full {
+        &PIXEL_ART_TRASH_FULL_GRID
+    } else {
+        &PIXEL_ART_TRASH_EMPTY_GRID
+    };
+    let mut out = RgbaImage::new(PIXEL_ART_GRID_SIZE, PIXEL_ART_GRID_SIZE);
+    for (y, row) in grid.iter().enumerate() {
+        for (x, ch) in row.bytes().enumerate() {
+            let rgba = match ch {
+                b'#' => [palette[0][0], palette[0][1], palette[0][2], 255],
+                b'S' => [palette[1][0], palette[1][1], palette[1][2], 255],
+                b'A' => [palette[2][0], palette[2][1], palette[2][2], 255],
+                b'T' => [palette[3][0], palette[3][1], palette[3][2], 255],
+                b'P' => [palette[4][0], palette[4][1], palette[4][2], 255],
+                _ => continue,
+            };
+            out.put_pixel(x as u32, y as u32, Rgba(rgba));
+        }
+    }
+    out
+}
+
 /// Converts a 512×512 iPhone-style squircle master icon into a crisp 20×20
 /// Icons8 `Color Pixels`-style sprite colored using `accent_rgb`.
 pub fn pixelate_iphone_master_with_accent(
@@ -2591,8 +2665,8 @@ pub fn pixelate_iphone_master(iphone_master: &RgbaImage) -> Option<RgbaImage> {
 
 /// Writes `index.theme` for `theme_name` (e.g. `Ringo-Icons-PixelArt-<rrggbb>`).
 ///
-/// Emits `apps/256` only (`Type=Scalable`) so every pixel-art icon uses exact `11×11`
-/// integer blocks without intermediate downsampled blurring. Intentionally omits
+/// Emits `apps/256` and `places/256` (`Type=Scalable`) so every pixel-art icon uses exact
+/// `11×11` integer blocks without intermediate downsampled blurring. Intentionally omits
 /// `Inherits=` so DFS icon lookup in wrapper themes (`Ringo-PixelArt-<base>-<rrggbb>`)
 /// resolves accent folders and light/dark symbolic icons from the parent theme before
 /// falling back to `hicolor`.
@@ -2601,11 +2675,18 @@ pub fn write_pixel_art_index_theme(out_dir: &Path, theme_name: &str) -> Result<b
         "[Icon Theme]\n\
 Name={theme_name}\n\
 Comment=Icons8-style accent-colored pixel art app icons generated from Ringo iPhone-style icons\n\
-Directories=apps/256\n\
+Directories=apps/256,places/256\n\
 \n\
 [apps/256]\n\
 Size=256\n\
 Context=Applications\n\
+Type=Scalable\n\
+MinSize=16\n\
+MaxSize=512\n\
+\n\
+[places/256]\n\
+Size=256\n\
+Context=Places\n\
 Type=Scalable\n\
 MinSize=16\n\
 MaxSize=512\n"
@@ -2616,6 +2697,31 @@ MaxSize=512\n"
     }
     atomic_write_bytes(&idx, content.as_bytes())?;
     Ok(true)
+}
+
+fn pixel_art_trash_output_path(out_dir: &Path, icon_name: &str) -> PathBuf {
+    out_dir.join("places/256").join(format!("{icon_name}.png"))
+}
+
+fn pixel_art_trash_outputs_present(out_dir: &Path) -> bool {
+    PIXEL_ART_TRASH_ICONS
+        .iter()
+        .all(|name| pixel_art_trash_output_path(out_dir, name).is_file())
+}
+
+fn ensure_pixel_art_trash_icons(out_dir: &Path, accent_rgb: [u8; 3]) -> Result<bool, String> {
+    let mut changed = false;
+    for (icon_name, full) in [("user-trash", false), ("user-trash-full", true)] {
+        let sprite_20 = render_pixel_art_trash_sprite(full, accent_rgb);
+        let img256 = render_pixel_art_256(&sprite_20);
+        let bytes = encode_png_bytes(&img256)?;
+        let target = pixel_art_trash_output_path(out_dir, icon_name);
+        if fs::read(&target).ok().as_deref() != Some(bytes.as_slice()) {
+            atomic_write_bytes(&target, &bytes)?;
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 fn pixel_art_expected_outputs(out_dir: &Path, icon_name: &str) -> Vec<(PathBuf, u32)> {
@@ -2719,6 +2825,7 @@ fn compute_pixel_art_dirs_fingerprint(
         record(d);
     }
     record(&out_dir.join("apps/256"));
+    record(&out_dir.join("places/256"));
     entries.sort();
 
     let mut hasher = Sha256::new();
@@ -2802,6 +2909,7 @@ pub fn run_pixel_art_with_accent(
         && !has_legacy_pixel_art_subdirs(out_dir)
         && out_dir.join("index.theme").is_file()
         && out_dir.join("icon-theme.cache").is_file()
+        && pixel_art_trash_outputs_present(out_dir)
         && prev_state.icons.iter().all(|(icon_name, entry)| {
             let Ok(st) = fs::metadata(&entry.source) else {
                 return false;
@@ -2828,7 +2936,9 @@ pub fn run_pixel_art_with_accent(
     let prev_grid_state: NormalizeStateFile = fs::read_to_string(&grid_index_path)
         .ok()
         .and_then(|s| serde_json::from_str::<NormalizeStateFile>(&s).ok())
-        .filter(|st| st.version == PIXEL_ART_GENERATOR_VERSION)
+        .filter(|st| {
+            st.version == PIXEL_ART_GRID_CACHE_VERSION || st.version == PIXEL_ART_GENERATOR_VERSION
+        })
         .unwrap_or_default();
 
     let prev_icons = prev_state.icons;
@@ -2974,6 +3084,9 @@ pub fn run_pixel_art_with_accent(
         changed = true;
         stats.removed += 1;
     }
+    if ensure_pixel_art_trash_icons(out_dir, accent_rgb)? {
+        changed = true;
+    }
 
     let post_fp = compute_pixel_art_dirs_fingerprint(
         desktop_dirs,
@@ -2997,7 +3110,7 @@ pub fn run_pixel_art_with_accent(
     }
 
     let grid_state_obj = NormalizeStateFile {
-        version: PIXEL_ART_GENERATOR_VERSION,
+        version: PIXEL_ART_GRID_CACHE_VERSION,
         accent_hex: None,
         dirs_fingerprint: None,
         icons: new_grids,
@@ -3418,10 +3531,36 @@ mod tests {
         assert_eq!(s1.processed, 2);
         assert_eq!(s1.normalized, 2);
 
-        // index.theme must NOT have Inherits=, and must only list apps/256.
+        // index.theme must NOT have Inherits=, and must list apps/256 and places/256.
         let idx = fs::read_to_string(out.join("index.theme")).unwrap();
         assert!(!idx.contains("Inherits="), "pixel art index.theme must omit Inherits=");
-        assert!(idx.contains("Directories=apps/256\n"));
+        assert!(idx.contains("Directories=apps/256,places/256\n"));
+        assert!(idx.contains("[places/256]\n"));
+
+        // Dock trash icons (empty and full) must also be generated in places/256/ with exact 11×11 blocks.
+        let assert_pixel_256_grid = |png_path: &Path| {
+            let im = image::open(png_path).unwrap().to_rgba8();
+            assert_eq!(im.dimensions(), (256, 256));
+            assert_eq!(im.get_pixel(0, 0)[3], 0);
+            assert_eq!(im.get_pixel(255, 255)[3], 0);
+            for by in 0..20u32 {
+                for bx in 0..20u32 {
+                    let ox = PIXEL_ART_PAD_PX + bx * PIXEL_ART_CELL_PX;
+                    let oy = PIXEL_ART_PAD_PX + by * PIXEL_ART_CELL_PX;
+                    let first = im.get_pixel(ox, oy).0;
+                    assert!(first[3] == 0 || first[3] == 255);
+                    for dy in 0..PIXEL_ART_CELL_PX {
+                        for dx in 0..PIXEL_ART_CELL_PX {
+                            assert_eq!(im.get_pixel(ox + dx, oy + dy).0, first);
+                        }
+                    }
+                }
+            }
+            im
+        };
+        let trash_empty = assert_pixel_256_grid(&out.join("places/256/user-trash.png"));
+        let trash_full = assert_pixel_256_grid(&out.join("places/256/user-trash-full.png"));
+        assert_ne!(trash_empty.as_raw(), trash_full.as_raw());
 
         // primary-app center pixel follows the default blue accent (#3584e4)
         let p_img = image::open(out.join("apps/256/primary-app.png")).unwrap().to_rgba8();
@@ -3506,6 +3645,14 @@ mod tests {
             green_px
         );
         assert_ne!(red_px, green_px);
+
+        let red_trash = fs::read(red_out.join("places/256/user-trash.png")).unwrap();
+        let green_trash = fs::read(green_out.join("places/256/user-trash.png")).unwrap();
+        assert_ne!(red_trash, green_trash);
+        let red_trash_full = fs::read(red_out.join("places/256/user-trash-full.png")).unwrap();
+        let green_trash_full = fs::read(green_out.join("places/256/user-trash-full.png")).unwrap();
+        assert_ne!(red_trash_full, green_trash_full);
+        assert_ne!(red_trash, red_trash_full);
 
         // Orphan cleanup
         fs::remove_file(freeform_desktop).unwrap();
@@ -3597,5 +3744,117 @@ mod tests {
         .unwrap();
         assert_eq!(s_blue3.processed, 1);
         assert_eq!(s_blue3.normalized, 1);
+    }
+
+    #[test]
+    fn pixel_art_trash_sprites_are_valid_and_regenerate_if_missing() {
+        let accent = [0x35, 0x84, 0xe4];
+        let palette = build_icons8_accent_palette(accent);
+        let ink = palette[0];
+
+        let empty = render_pixel_art_trash_sprite(false, accent);
+        let full = render_pixel_art_trash_sprite(true, accent);
+        assert_eq!(empty.dimensions(), (20, 20));
+        assert_eq!(full.dimensions(), (20, 20));
+        assert_ne!(empty.as_raw(), full.as_raw());
+
+        for sprite in [&empty, &full] {
+            let mut opaque_colors = HashSet::new();
+            for y in 0..20u32 {
+                for x in 0..20u32 {
+                    let px = sprite.get_pixel(x, y).0;
+                    assert!(px[3] == 0 || px[3] == 255, "binary alpha required");
+                    if px[3] == 255 {
+                        let rgb = [px[0], px[1], px[2]];
+                        opaque_colors.insert(rgb);
+                        if rgb != ink {
+                            for (nx, ny) in [
+                                (x.checked_sub(1), Some(y)),
+                                (x.checked_add(1).filter(|&v| v < 20), Some(y)),
+                                (Some(x), y.checked_sub(1)),
+                                (Some(x), y.checked_add(1).filter(|&v| v < 20)),
+                            ] {
+                                let (Some(nx), Some(ny)) = (nx, ny) else {
+                                    panic!("non-ink pixel at ({x},{y}) touches canvas edge without outline");
+                                };
+                                assert_eq!(
+                                    sprite.get_pixel(nx, ny)[3],
+                                    255,
+                                    "outline leak next to ({x},{y}) at ({nx},{ny})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                opaque_colors.len() <= 5,
+                "expected <=5-tone palette, got {}",
+                opaque_colors.len()
+            );
+        }
+
+        let td = tempfile::tempdir().unwrap();
+        let apps = td.path().join("applications");
+        let icons = td.path().join("icons");
+        let pixmaps = td.path().join("pixmaps");
+        let out = td.path().join("out/Ringo-Icons-PixelArt-3584e4");
+        let state = td.path().join("state/pixel-art-3584e4.json");
+        let grid_dir = td.path().join("state/pixel-art-grid-v3");
+        fs::create_dir_all(&pixmaps).unwrap();
+        write_desktop(&apps, "demo.desktop", "demo-app", false);
+        write_squircle_png(
+            &icons.join("Ringo-Icons-Base-Dark/apps/256/demo-app.png"),
+            256,
+            16,
+            56,
+            "#288ce6",
+        );
+        let primary = vec!["Ringo-Icons-Base-Dark".to_string()];
+
+        run_pixel_art_with_accent(
+            std::slice::from_ref(&apps),
+            std::slice::from_ref(&icons),
+            std::slice::from_ref(&pixmaps),
+            &primary,
+            "#3584e4",
+            &out,
+            &state,
+            &grid_dir,
+        )
+        .unwrap();
+        let trash_png = out.join("places/256/user-trash.png");
+        assert!(trash_png.is_file());
+        assert!(out.join("places/256/user-trash-full.png").is_file());
+
+        fs::remove_file(&trash_png).unwrap();
+        let s_regen = run_pixel_art_with_accent(
+            std::slice::from_ref(&apps),
+            std::slice::from_ref(&icons),
+            std::slice::from_ref(&pixmaps),
+            &primary,
+            "#3584e4",
+            &out,
+            &state,
+            &grid_dir,
+        )
+        .unwrap();
+        assert!(trash_png.is_file());
+        assert_eq!(s_regen.processed, 0);
+        assert_eq!(s_regen.cached, 1);
+
+        let s_fast = run_pixel_art_with_accent(
+            &[apps],
+            &[icons],
+            &[pixmaps],
+            &primary,
+            "#3584e4",
+            &out,
+            &state,
+            &grid_dir,
+        )
+        .unwrap();
+        assert_eq!(s_fast.processed, 0);
+        assert_eq!(s_fast.cached, 1);
     }
 }

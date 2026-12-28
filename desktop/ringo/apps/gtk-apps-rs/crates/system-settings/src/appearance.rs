@@ -19,6 +19,7 @@ pub const GLASS_SCHEMA: &str = ringo_common::schemas::DESKTOP;
 pub const GLASS_KEY: &str = "glass-tint";
 pub const AUTO_KEY: &str = "appearance-auto";
 pub const APP_ICON_STYLE_KEY: &str = "app-icon-style";
+pub const WIDGET_STYLE_KEY: &str = "widget-style";
 const PULSAR_UUID: &str = ringo_common::schemas::LIQUID_GLASS_UUID;
 const PULSAR_SCHEMA: &str = ringo_common::schemas::LIQUID_GLASS;
 const WALLPAPER_ASPECT_RATIO: f32 = 16.0 / 9.0;
@@ -55,6 +56,17 @@ pub const APP_ICON_STYLES: &[AppearanceModeDef] = &[
     },
     AppearanceModeDef {
         mode: ringo_common::icon_style::PIXEL_ART,
+        label: "ピクセルアート",
+    },
+];
+
+pub const WIDGET_STYLES: &[AppearanceModeDef] = &[
+    AppearanceModeDef {
+        mode: ringo_common::widget_style::DEFAULT,
+        label: "デフォルト",
+    },
+    AppearanceModeDef {
+        mode: ringo_common::widget_style::PIXEL_ART,
         label: "ピクセルアート",
     },
 ];
@@ -812,12 +824,16 @@ struct AppearanceState {
     interface: Option<gio::Settings>,
     background: Option<gio::Settings>,
     desktop: Option<gio::Settings>,
+    pulsar_glass: Option<gio::Settings>,
     mode_buttons: RefCell<HashMap<&'static str, gtk::ToggleButton>>,
     mode_labels: RefCell<HashMap<&'static str, gtk::Label>>,
     syncing_mode: Cell<bool>,
     icon_style_buttons: RefCell<HashMap<&'static str, gtk::ToggleButton>>,
     icon_style_labels: RefCell<HashMap<&'static str, gtk::Label>>,
     syncing_icon_style: Cell<bool>,
+    widget_style_buttons: RefCell<HashMap<&'static str, gtk::ToggleButton>>,
+    widget_style_labels: RefCell<HashMap<&'static str, gtk::Label>>,
+    syncing_widget_style: Cell<bool>,
     images_active: Cell<bool>,
     loader: Rc<ImageLoader>,
     current_picture: gtk::Picture,
@@ -895,6 +911,40 @@ impl AppearanceState {
         self.syncing_icon_style.set(true);
         button.set_active(true);
         self.syncing_icon_style.set(false);
+    }
+
+    fn current_widget_style(&self) -> &'static str {
+        let Some(desk) = &self.desktop else {
+            return ringo_common::widget_style::DEFAULT;
+        };
+        let has_key = desk
+            .settings_schema()
+            .is_some_and(|s| s.has_key(WIDGET_STYLE_KEY));
+        if !has_key {
+            return ringo_common::widget_style::DEFAULT;
+        }
+        ringo_common::widget_style::normalize(desk.string(WIDGET_STYLE_KEY).as_str())
+    }
+
+    fn sync_widget_style_buttons(&self) {
+        let style = self.current_widget_style();
+        for (&s, lbl) in self.widget_style_labels.borrow().iter() {
+            if s == style {
+                lbl.add_css_class("active");
+            } else {
+                lbl.remove_css_class("active");
+            }
+        }
+        let buttons = self.widget_style_buttons.borrow();
+        let Some(button) = buttons.get(style) else {
+            return;
+        };
+        if button.is_active() {
+            return;
+        }
+        self.syncing_widget_style.set(true);
+        button.set_active(true);
+        self.syncing_widget_style.set(false);
     }
 
     fn current_path(&self) -> Option<PathBuf> {
@@ -1538,6 +1588,7 @@ pub fn build_appearance_page() -> gtk::Box {
         d.settings_schema()
             .is_some_and(|s| s.has_key(AUTO_KEY))
     });
+    let pulsar_glass = pulsar_glass_settings().map(|(s, _)| s);
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.set_vexpand(true);
@@ -1594,6 +1645,30 @@ pub fn build_appearance_page() -> gtk::Box {
     icon_style_picker.set_homogeneous(true);
     icon_style_row.append(&icon_style_picker);
     appearance_card.append(&icon_style_row);
+
+    let sep_widgets = gtk::Separator::new(gtk::Orientation::Horizontal);
+    sep_widgets.add_css_class("settings-card-sep");
+    appearance_card.append(&sep_widgets);
+
+    let widget_style_row = app_common::make_box(false, 16, "appearance-row appearance-widget-style-row");
+    let widget_style_text = app_common::make_box(true, 2, "");
+    widget_style_text.set_hexpand(true);
+    widget_style_text.set_valign(gtk::Align::Center);
+    widget_style_text.append(&heading("ウィジェット", "appearance-row-title"));
+    let widget_style_note = app_common::make_label(
+        "Liquid Glass のウィジェットから、現在のアクセントカラーを使った 16bit ピクセルアート風に切り替えます。",
+        "appearance-glass-note",
+        true,
+        false,
+        false,
+    );
+    widget_style_text.append(&widget_style_note);
+    widget_style_row.append(&widget_style_text);
+
+    let widget_style_picker = app_common::make_box(false, 10, "appearance-mode-picker");
+    widget_style_picker.set_homogeneous(true);
+    widget_style_row.append(&widget_style_picker);
+    appearance_card.append(&widget_style_row);
 
     if let Some(glass) = build_glass_slider() {
         let sep2 = gtk::Separator::new(gtk::Orientation::Horizontal);
@@ -1737,12 +1812,16 @@ pub fn build_appearance_page() -> gtk::Box {
         interface: interface.clone(),
         background: background.clone(),
         desktop: desktop.clone(),
+        pulsar_glass: pulsar_glass.clone(),
         mode_buttons: RefCell::new(HashMap::new()),
         mode_labels: RefCell::new(HashMap::new()),
         syncing_mode: Cell::new(false),
         icon_style_buttons: RefCell::new(HashMap::new()),
         icon_style_labels: RefCell::new(HashMap::new()),
         syncing_icon_style: Cell::new(false),
+        widget_style_buttons: RefCell::new(HashMap::new()),
+        widget_style_labels: RefCell::new(HashMap::new()),
+        syncing_widget_style: Cell::new(false),
         images_active: Cell::new(false),
         loader: ImageLoader::new(96),
         current_picture,
@@ -1967,6 +2046,102 @@ pub fn build_appearance_page() -> gtk::Box {
         icon_style_picker.append(&item);
     }
 
+    // Desktop widget style cards (Liquid Glass / accent-colored 16-bit pixel art)
+    let has_widget_style_key = state.desktop.as_ref().is_some_and(|d| {
+        d.settings_schema()
+            .is_some_and(|s| s.has_key(WIDGET_STYLE_KEY))
+    });
+    let resolve_preview_tint = {
+        let pulsar = pulsar_glass.clone();
+        let desk = desktop.clone();
+        move || -> f64 {
+            if let Some(pg) = &pulsar {
+                if let Some(schema) = pg.settings_schema() {
+                    if schema.has_key("desktop-widget-tint-strength") {
+                        return pg.double("desktop-widget-tint-strength");
+                    }
+                    if schema.has_key("menu-tint-strength") {
+                        return pg.double("menu-tint-strength");
+                    }
+                }
+            }
+            if let Some(d) = &desk {
+                if d.settings_schema().is_some_and(|s| s.has_key(GLASS_KEY)) {
+                    return d.double(GLASS_KEY);
+                }
+            }
+            common_glass::DEFAULT_TINT
+        }
+    };
+    let current_widget_style = state.current_widget_style();
+    let mut first_widget_btn: Option<gtk::ToggleButton> = None;
+    let mut widget_pixel_preview_area: Option<gtk::DrawingArea> = None;
+    let mut widget_preview_areas: Vec<gtk::DrawingArea> = Vec::new();
+    for def in WIDGET_STYLES {
+        let preview = chrome::build_widget_style_preview(
+            def.mode,
+            resolve_preview_accent.clone(),
+            resolve_preview_tint.clone(),
+        );
+        widget_preview_areas.push(preview.clone());
+        if def.mode == ringo_common::widget_style::PIXEL_ART {
+            widget_pixel_preview_area = Some(preview.clone());
+        }
+        let button = gtk::ToggleButton::new();
+        button.add_css_class("appearance-mode-card");
+        button.set_child(Some(&preview));
+        button.set_tooltip_text(Some(def.label));
+        button.update_property(&[gtk::accessible::Property::Label(def.label)]);
+        if let Some(first) = &first_widget_btn {
+            button.set_group(Some(first));
+        } else {
+            first_widget_btn = Some(button.clone());
+        }
+        button.set_active(def.mode == current_widget_style);
+        if !has_widget_style_key {
+            button.set_sensitive(false);
+            button.set_tooltip_text(Some(
+                "Ringo デスクトップ (org.ringo.shell.extensions.desktop::widget-style) のスキーマが見つかりません",
+            ));
+        }
+
+        let lbl = app_common::make_label(def.label, "appearance-mode-label", false, false, false);
+        lbl.set_xalign(0.5);
+        if def.mode == current_widget_style {
+            lbl.add_css_class("active");
+        }
+
+        let item = app_common::make_box(true, 5, "appearance-mode-item");
+        item.append(&button);
+        item.append(&lbl);
+
+        let state_style = Rc::clone(&state);
+        let style_key = def.mode;
+        button.connect_toggled(move |btn| {
+            if !btn.is_active() || state_style.syncing_widget_style.get() {
+                return;
+            }
+            for (&s, label) in state_style.widget_style_labels.borrow().iter() {
+                if s == style_key {
+                    label.add_css_class("active");
+                } else {
+                    label.remove_css_class("active");
+                }
+            }
+            if let Some(d) = &state_style.desktop {
+                if d.settings_schema()
+                    .is_some_and(|s| s.has_key(WIDGET_STYLE_KEY))
+                    && d.string(WIDGET_STYLE_KEY).as_str() != style_key
+                {
+                    let _ = d.set_string(WIDGET_STYLE_KEY, style_key);
+                }
+            }
+        });
+        state.widget_style_buttons.borrow_mut().insert(def.mode, button);
+        state.widget_style_labels.borrow_mut().insert(def.mode, lbl);
+        widget_style_picker.append(&item);
+    }
+
     let state_add = Rc::clone(&state);
     add_button.connect_clicked(move |_| {
         state_add.choose_picture();
@@ -1975,6 +2150,7 @@ pub fn build_appearance_page() -> gtk::Box {
     state.populate_wallpapers();
     state.sync_mode_buttons();
     state.sync_icon_style_buttons();
+    state.sync_widget_style_buttons();
 
     root.connect_map(clone!(
         #[strong]
@@ -1995,6 +2171,7 @@ pub fn build_appearance_page() -> gtk::Box {
 
     if let Some(iface) = &interface {
         let px_area_cs = pixel_preview_area.clone();
+        let wpx_area_cs = widget_pixel_preview_area.clone();
         iface.connect_changed(
             Some("color-scheme"),
             clone!(
@@ -2006,6 +2183,9 @@ pub fn build_appearance_page() -> gtk::Box {
                     if let Some(area) = &px_area_cs {
                         area.queue_draw();
                     }
+                    if let Some(area) = &wpx_area_cs {
+                        area.queue_draw();
+                    }
                 }
             ),
         );
@@ -2014,8 +2194,12 @@ pub fn build_appearance_page() -> gtk::Box {
             .is_some_and(|s| s.has_key(accent::NATIVE_KEY))
         {
             let px_area_ac = pixel_preview_area.clone();
+            let wpx_area_ac = widget_pixel_preview_area.clone();
             iface.connect_changed(Some(accent::NATIVE_KEY), move |_, _| {
                 if let Some(area) = &px_area_ac {
+                    area.queue_draw();
+                }
+                if let Some(area) = &wpx_area_ac {
                     area.queue_draw();
                 }
             });
@@ -2047,6 +2231,21 @@ pub fn build_appearance_page() -> gtk::Box {
                 ),
             );
         }
+        if desk
+            .settings_schema()
+            .is_some_and(|s| s.has_key(WIDGET_STYLE_KEY))
+        {
+            desk.connect_changed(
+                Some(WIDGET_STYLE_KEY),
+                clone!(
+                    #[strong]
+                    state,
+                    move |_, _| {
+                        state.sync_widget_style_buttons();
+                    }
+                ),
+            );
+        }
         for key in [
             accent::CUSTOM_KEY,
             accent::MULTICOLOR_NATIVE_KEY,
@@ -2054,15 +2253,45 @@ pub fn build_appearance_page() -> gtk::Box {
         ] {
             if desk.settings_schema().is_some_and(|s| s.has_key(key)) {
                 let px_area_dk = pixel_preview_area.clone();
+                let wpx_area_dk = widget_pixel_preview_area.clone();
                 desk.connect_changed(Some(key), move |_, _| {
                     if let Some(area) = &px_area_dk {
+                        area.queue_draw();
+                    }
+                    if let Some(area) = &wpx_area_dk {
                         area.queue_draw();
                     }
                 });
             }
         }
+        if desk.settings_schema().is_some_and(|s| s.has_key(GLASS_KEY)) {
+            let areas = widget_preview_areas.clone();
+            desk.connect_changed(Some(GLASS_KEY), move |_, _| {
+                for area in &areas {
+                    area.queue_draw();
+                }
+            });
+            let _ = desk.double(GLASS_KEY);
+        }
     }
-    if let Some(ref area) = pixel_preview_area {
+    if let Some(pg) = &state.pulsar_glass {
+        let schema = pg.settings_schema();
+        for key in ["desktop-widget-tint-strength", "menu-tint-strength"] {
+            if schema.as_ref().is_some_and(|s| s.has_key(key)) {
+                let areas = widget_preview_areas.clone();
+                pg.connect_changed(Some(key), move |_, _| {
+                    for area in &areas {
+                        area.queue_draw();
+                    }
+                });
+                let _ = pg.double(key);
+            }
+        }
+    }
+    for area in [pixel_preview_area.as_ref(), widget_pixel_preview_area.as_ref()]
+        .into_iter()
+        .flatten()
+    {
         let style_mgr = adw::StyleManager::default();
         let area_weak = area.downgrade();
         let handler_id = Rc::new(RefCell::new(None::<glib::SignalHandlerId>));
@@ -2146,6 +2375,7 @@ pub fn build_appearance_page() -> gtk::Box {
         let btn_weak = clear_cache_btn.downgrade();
         let loader_clear = Rc::clone(&state.loader);
         let preview_clear = pixel_preview_area.clone();
+        let wpreview_clear = widget_pixel_preview_area.clone();
         clear_cache_btn.connect_clicked(move |btn| {
             btn.set_sensitive(false);
             btn.set_label("削除中…");
@@ -2162,6 +2392,7 @@ pub fn build_appearance_page() -> gtk::Box {
             let status_done = status_weak.clone();
             let btn_done = btn_weak.clone();
             let preview_done = preview_clear.as_ref().map(|p| p.downgrade());
+            let wpreview_done = wpreview_clear.as_ref().map(|p| p.downgrade());
             glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
                 let res = match rx.try_recv() {
                     Ok(r) => r,
@@ -2179,6 +2410,9 @@ pub fn build_appearance_page() -> gtk::Box {
                     b.set_sensitive(true);
                 }
                 if let Some(area) = preview_done.as_ref().and_then(|w| w.upgrade()) {
+                    area.queue_draw();
+                }
+                if let Some(area) = wpreview_done.as_ref().and_then(|w| w.upgrade()) {
                     area.queue_draw();
                 }
                 if let Some(lbl) = status_done.upgrade() {
@@ -2327,6 +2561,9 @@ pub fn self_check_liquid_glass() -> Result<(), String> {
     }
     if !keys.iter().any(|k| k == "dock-tint-strength") {
         return Err("pulsar_glass_settings() missing dock-tint-strength".to_string());
+    }
+    if !keys.iter().any(|k| k == "desktop-widget-tint-strength") {
+        return Err("pulsar_glass_settings() missing desktop-widget-tint-strength".to_string());
     }
     let desktop_glass = helpers::try_settings(GLASS_SCHEMA).filter(|s| {
         s.settings_schema()

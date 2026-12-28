@@ -1585,6 +1585,337 @@ where
     area
 }
 
+/// Build a preview card comparing Liquid Glass desktop widgets (`"default"`)
+/// with 16-bit console-style pixel-art desktop widgets (`"pixel-art"`) tinted with the active accent
+/// and synchronized with System Settings transparency.
+pub fn build_widget_style_preview<F, T>(
+    style: &'static str,
+    get_accent_rgb: F,
+    get_tint: T,
+) -> gtk::DrawingArea
+where
+    F: Fn() -> [u8; 3] + 'static,
+    T: Fn() -> f64 + 'static,
+{
+    let area = gtk::DrawingArea::new();
+    area.set_content_width(88);
+    area.set_content_height(56);
+    area.set_hexpand(true);
+    area.add_css_class("appearance-mode-canvas");
+    area.set_draw_func(move |_da, cr, w, h| {
+        let wf = f64::from(w);
+        let hf = f64::from(h);
+        if wf <= 1.0 || hf <= 1.0 {
+            return;
+        }
+
+        let accent = get_accent_rgb();
+        let raw_tint = get_tint();
+        let t = if raw_tint.is_finite() {
+            raw_tint.clamp(0.0, 1.0)
+        } else {
+            common_glass::DEFAULT_TINT
+        };
+        let card_alpha = 0.18 + 0.74 * t;
+        let weather_alpha = 0.22 + 0.72 * t;
+        let clock_face_alpha = 0.30 + 0.66 * t;
+        let pixel_border_alpha = 0.58 + 0.42 * t;
+        let pixel_shadow_alpha = 0.16 + 0.20 * t;
+
+        let _ = cr.save();
+        rounded_rect(cr, 0.0, 0.0, wf, hf, 7.0);
+        cr.clip();
+
+        // Backdrop matching Appearance style preview cards
+        let bg = cairo::LinearGradient::new(0.0, 0.0, wf, hf);
+        if style == "pixel-art" {
+            let [r, g, b] = accent;
+            bg.add_color_stop_rgb(
+                0.0,
+                0.09 + f64::from(r) / 255.0 * 0.09,
+                0.10 + f64::from(g) / 255.0 * 0.09,
+                0.15 + f64::from(b) / 255.0 * 0.12,
+            );
+            bg.add_color_stop_rgb(
+                1.0,
+                0.14 + f64::from(r) / 255.0 * 0.12,
+                0.13 + f64::from(g) / 255.0 * 0.11,
+                0.22 + f64::from(b) / 255.0 * 0.14,
+            );
+        } else {
+            bg.add_color_stop_rgb(0.0, 0.89, 0.92, 0.97);
+            bg.add_color_stop_rgb(1.0, 0.78, 0.84, 0.94);
+        }
+        let _ = cr.set_source(&bg);
+        cr.rectangle(0.0, 0.0, wf, hf);
+        let _ = cr.fill();
+
+        let card_w = 32.0;
+        let card_h = 34.0;
+        let gap = 8.0;
+        let start_x = ((wf - (card_w * 2.0 + gap)) / 2.0).round();
+        let cy = ((hf - card_h) / 2.0).round();
+        let left_x = start_x;
+        let right_x = start_x + card_w + gap;
+
+        if style == "pixel-art" {
+            cr.set_antialias(cairo::Antialias::None);
+            let p = 2.0;
+            let [ink, _shadow, acc, tint, paper] =
+                ringo_common::color::icons8_accent_palette(accent);
+            let f_rgb = |c: [u8; 3]| {
+                (
+                    f64::from(c[0]) / 255.0,
+                    f64::from(c[1]) / 255.0,
+                    f64::from(c[2]) / 255.0,
+                )
+            };
+            let ink_f = f_rgb(ink);
+            let acc_f = f_rgb(acc);
+            let tint_f = f_rgb(tint);
+            let paper_f = f_rgb(paper);
+
+            let stepped_path = |x: f64, y: f64, cw: f64, ch: f64| {
+                cr.new_sub_path();
+                cr.move_to(x + 2.0 * p, y);
+                cr.line_to(x + cw - 2.0 * p, y);
+                cr.line_to(x + cw - 2.0 * p, y + p);
+                cr.line_to(x + cw - p, y + p);
+                cr.line_to(x + cw - p, y + 2.0 * p);
+                cr.line_to(x + cw, y + 2.0 * p);
+                cr.line_to(x + cw, y + ch - 2.0 * p);
+                cr.line_to(x + cw - p, y + ch - 2.0 * p);
+                cr.line_to(x + cw - p, y + ch - p);
+                cr.line_to(x + cw - 2.0 * p, y + ch - p);
+                cr.line_to(x + cw - 2.0 * p, y + ch);
+                cr.line_to(x + 2.0 * p, y + ch);
+                cr.line_to(x + 2.0 * p, y + ch - p);
+                cr.line_to(x + p, y + ch - p);
+                cr.line_to(x + p, y + ch - 2.0 * p);
+                cr.line_to(x, y + ch - 2.0 * p);
+                cr.line_to(x, y + 2.0 * p);
+                cr.line_to(x + p, y + 2.0 * p);
+                cr.line_to(x + p, y + p);
+                cr.line_to(x + 2.0 * p, y + p);
+                cr.close_path();
+            };
+            let draw_outline = |x: f64, y: f64, cw: f64, ch: f64| {
+                cr.set_source_rgba(ink_f.0, ink_f.1, ink_f.2, pixel_border_alpha);
+                cr.rectangle(x + 2.0 * p, y, cw - 4.0 * p, p);
+                cr.rectangle(x + 2.0 * p, y + ch - p, cw - 4.0 * p, p);
+                cr.rectangle(x, y + 2.0 * p, p, ch - 4.0 * p);
+                cr.rectangle(x + cw - p, y + 2.0 * p, p, ch - 4.0 * p);
+                cr.rectangle(x + p, y + p, p, p);
+                cr.rectangle(x + cw - 2.0 * p, y + p, p, p);
+                cr.rectangle(x + p, y + ch - 2.0 * p, p, p);
+                cr.rectangle(x + cw - 2.0 * p, y + ch - 2.0 * p, p, p);
+                let _ = cr.fill();
+            };
+
+            // Left miniature pixel clock card
+            {
+                let _ = cr.save();
+                cr.push_group();
+                stepped_path(left_x + p, cy + p, card_w, card_h);
+                cr.set_source_rgba(ink_f.0, ink_f.1, ink_f.2, pixel_shadow_alpha);
+                let _ = cr.fill();
+                cr.set_operator(cairo::Operator::Clear);
+                stepped_path(left_x, cy, card_w, card_h);
+                let _ = cr.fill();
+                let _ = cr.pop_group_to_source();
+                let _ = cr.paint();
+                let _ = cr.restore();
+            }
+            {
+                let _ = cr.save();
+                stepped_path(left_x, cy, card_w, card_h);
+                cr.clip();
+                cr.set_source_rgba(paper_f.0, paper_f.1, paper_f.2, card_alpha);
+                cr.rectangle(left_x, cy, card_w, card_h);
+                let _ = cr.fill();
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.50 + 0.40 * t);
+                cr.rectangle(left_x + 2.0 * p, cy + p, card_w - 4.0 * p, p);
+                cr.rectangle(left_x + p, cy + 2.0 * p, p, card_h - 4.0 * p);
+                let _ = cr.fill();
+                cr.set_source_rgba(tint_f.0, tint_f.1, tint_f.2, 0.24 + 0.50 * t);
+                cr.rectangle(left_x + 2.0 * p, cy + card_h - 2.0 * p, card_w - 4.0 * p, p);
+                let _ = cr.fill();
+                let _ = cr.restore();
+            }
+            draw_outline(left_x, cy, card_w, card_h);
+
+            // Pixel clock sprite inside left card (10x10 grid at p=2 -> 20x20)
+            let dial_ox = left_x + 6.0;
+            let dial_oy = cy + 7.0;
+            let clock_sprite: [&str; 10] = [
+                "...0000...",
+                "..0WWWW0..",
+                ".0WWAAWW0.",
+                "0WWWWWWWW0",
+                "0WW0WW0WW0",
+                "0WWW000WW0",
+                "0WWWWWWWW0",
+                ".0WWWWWW0.",
+                "..0WWWW0..",
+                "...0000...",
+            ];
+            for (gy, row) in clock_sprite.iter().enumerate() {
+                for (gx, ch) in row.bytes().enumerate() {
+                    let color = match ch {
+                        b'0' => Some((ink_f.0, ink_f.1, ink_f.2, pixel_border_alpha)),
+                        b'W' => Some((0.99, 0.99, 1.0, clock_face_alpha)),
+                        b'A' => Some((acc_f.0, acc_f.1, acc_f.2, 1.0)),
+                        _ => None,
+                    };
+                    if let Some(c) = color {
+                        cr.set_source_rgba(c.0, c.1, c.2, c.3);
+                        cr.rectangle(dial_ox + gx as f64 * p, dial_oy + gy as f64 * p, p, p);
+                        let _ = cr.fill();
+                    }
+                }
+            }
+
+            // Right miniature pixel weather card (3 flat retro sky bands + sun & cloud sprite)
+            {
+                let _ = cr.save();
+                cr.push_group();
+                stepped_path(right_x + p, cy + p, card_w, card_h);
+                cr.set_source_rgba(ink_f.0, ink_f.1, ink_f.2, pixel_shadow_alpha);
+                let _ = cr.fill();
+                cr.set_operator(cairo::Operator::Clear);
+                stepped_path(right_x, cy, card_w, card_h);
+                let _ = cr.fill();
+                let _ = cr.pop_group_to_source();
+                let _ = cr.paint();
+                let _ = cr.restore();
+            }
+            {
+                let _ = cr.save();
+                stepped_path(right_x, cy, card_w, card_h);
+                cr.clip();
+                cr.push_group();
+                cr.set_source_rgb(0.18, 0.45, 0.78);
+                cr.rectangle(right_x, cy, card_w, 12.0);
+                let _ = cr.fill();
+                cr.set_source_rgb(0.29, 0.60, 0.88);
+                cr.rectangle(right_x, cy + 12.0, card_w, 11.0);
+                let _ = cr.fill();
+                cr.set_source_rgb(0.44, 0.72, 0.94);
+                cr.rectangle(right_x, cy + 23.0, card_w, card_h - 23.0);
+                let _ = cr.fill();
+                let _ = cr.pop_group_to_source();
+                let _ = cr.paint_with_alpha(weather_alpha);
+                let _ = cr.restore();
+            }
+            draw_outline(right_x, cy, card_w, card_h);
+
+            let weather_ox = right_x + 6.0;
+            let weather_oy = cy + 6.0;
+            let weather_sprite: [&str; 8] = [
+                "..YY......",
+                ".YYYY.WW..",
+                "..YY.WWWW.",
+                "....WWWWWW",
+                "....SSSSSS",
+                "..........",
+                ".WW..WWWW.",
+                "..........",
+            ];
+            for (gy, row) in weather_sprite.iter().enumerate() {
+                for (gx, ch) in row.bytes().enumerate() {
+                    let color = match ch {
+                        b'Y' => Some((1.0, 0.84, 0.24)),
+                        b'W' => Some((0.99, 0.99, 1.0)),
+                        b'S' => Some((0.80, 0.88, 0.96)),
+                        _ => None,
+                    };
+                    if let Some(c) = color {
+                        cr.set_source_rgb(c.0, c.1, c.2);
+                        cr.rectangle(
+                            weather_ox + gx as f64 * p,
+                            weather_oy + gy as f64 * p,
+                            p,
+                            p,
+                        );
+                        let _ = cr.fill();
+                    }
+                }
+            }
+        } else {
+            // Left miniature Liquid Glass clock card
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.14);
+            rounded_rect(cr, left_x, cy + 1.5, card_w, card_h, 6.0);
+            let _ = cr.fill();
+
+            cr.set_source_rgba(1.0, 1.0, 1.0, card_alpha);
+            rounded_rect(cr, left_x, cy, card_w, card_h, 6.0);
+            let _ = cr.fill();
+
+            rounded_rect(cr, left_x + 0.5, cy + 0.5, card_w - 1.0, card_h - 1.0, 5.5);
+            cr.set_line_width(0.8);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.85);
+            let _ = cr.stroke();
+
+            let dcx = left_x + card_w * 0.5;
+            let dcy = cy + card_h * 0.5;
+            cr.set_source_rgb(0.98, 0.98, 0.99);
+            cr.new_sub_path();
+            cr.arc(dcx, dcy, 9.5, 0.0, 2.0 * PI);
+            let _ = cr.fill();
+            cr.set_source_rgba(0.08, 0.09, 0.12, 0.85);
+            cr.set_line_width(1.3);
+            cr.set_line_cap(cairo::LineCap::Round);
+            cr.move_to(dcx, dcy);
+            cr.line_to(dcx - 3.6, dcy - 2.6);
+            cr.move_to(dcx, dcy);
+            cr.line_to(dcx + 4.8, dcy - 3.6);
+            let _ = cr.stroke();
+
+            // Right miniature Liquid Glass weather card
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.14);
+            rounded_rect(cr, right_x, cy + 1.5, card_w, card_h, 6.0);
+            let _ = cr.fill();
+
+            let wg = cairo::LinearGradient::new(right_x, cy, right_x, cy + card_h);
+            wg.add_color_stop_rgba(0.0, 0.18, 0.44, 0.68, weather_alpha);
+            wg.add_color_stop_rgba(1.0, 0.31, 0.59, 0.84, weather_alpha);
+            rounded_rect(cr, right_x, cy, card_w, card_h, 6.0);
+            let _ = cr.set_source(&wg);
+            let _ = cr.fill();
+
+            rounded_rect(cr, right_x + 0.5, cy + 0.5, card_w - 1.0, card_h - 1.0, 5.5);
+            cr.set_line_width(0.8);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.35);
+            let _ = cr.stroke();
+
+            // Sun + smooth cloud + temp pill
+            cr.set_source_rgb(1.0, 0.84, 0.25);
+            cr.new_sub_path();
+            cr.arc(right_x + 11.0, cy + 11.0, 3.6, 0.0, 2.0 * PI);
+            let _ = cr.fill();
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.94);
+            rounded_rect(cr, right_x + 12.0, cy + 10.5, 13.0, 6.0, 3.0);
+            let _ = cr.fill();
+            rounded_rect(cr, right_x + 6.0, cy + 23.0, 15.0, 4.0, 2.0);
+            let _ = cr.fill();
+        }
+
+        let _ = cr.restore();
+
+        // Outer hairline border
+        rounded_rect(cr, 0.5, 0.5, wf - 1.0, hf - 1.0, 6.5);
+        cr.set_line_width(1.0);
+        cr.set_source_rgba(
+            0.0,
+            0.0,
+            0.0,
+            if style == "pixel-art" { 0.32 } else { 0.14 },
+        );
+        let _ = cr.stroke();
+    });
+    area
+}
+
 /// Generate dynamic Liquid Glass surface CSS reacting to `glass-tint` and Matugen `--window-bg-color`.
 pub fn build_glass_css(tint: f64) -> String {
     let t = if tint.is_finite() {

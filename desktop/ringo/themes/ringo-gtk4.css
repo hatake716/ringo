@@ -581,13 +581,13 @@ window:backdrop windowcontrols button {
  * 地が不透明だと GTK は Wayland へ不透明領域 (set_opaque_region) を申告し、
  * コンポジタが背後の合成をやめる。CSS の色をいくら薄くしても透けないのは
  * このためで、切り分けは WAYLAND_DEBUG=1 で申告の有無を見るのが早い。 */
-window.background:not(.spotlight-window):not(.macos-system-settings):not(.ringo-layer):not(.ringo-ctx-backdrop),
-window:not(.ssd-frame):not(.spotlight-window):not(.macos-system-settings):not(.ringo-layer):not(.ringo-ctx-backdrop) {
+window.background:not(.spotlight-window):not(.macos-system-settings):not(.ringo-terminal-window):not(.system-manager):not(.finder-window):not(.finder-quicklook):not(.ringo-layer):not(.ringo-ctx-backdrop),
+window:not(.ssd-frame):not(.spotlight-window):not(.macos-system-settings):not(.ringo-terminal-window):not(.system-manager):not(.finder-window):not(.finder-quicklook):not(.ringo-layer):not(.ringo-ctx-backdrop) {
   background-color: @liquid_window;
   color: @liquid_fg;
 }
 
-window:backdrop:not(.spotlight-window):not(.macos-system-settings):not(.ringo-layer):not(.ringo-ctx-backdrop) {
+window:backdrop:not(.spotlight-window):not(.macos-system-settings):not(.ringo-terminal-window):not(.system-manager):not(.finder-window):not(.finder-quicklook):not(.ringo-layer):not(.ringo-ctx-backdrop) {
   background-color: @liquid_window;
 }
 
@@ -607,6 +607,41 @@ window.macos-system-settings,
 window.macos-system-settings:backdrop {
   background-color: transparent;
   color: @liquid_settings_fg;
+}
+
+/* システム管理もシステム設定の透明度と同期して地を透かし、
+ * サイドバーとコンテンツの半透明面をアプリ側が描く。 */
+window.system-manager:not(.system-manager-dialog),
+window.system-manager:not(.system-manager-dialog):backdrop {
+  background-color: transparent;
+  color: @liquid_fg;
+}
+
+/* Ringo Terminal はシステム設定の透明度 (glass-tint) に連動して背景を透かす。
+ * 地を透明にし、ヘッダー・タブバー・サイドバー・端末面がそれぞれ半透明を描く。 */
+window.ringo-terminal-window,
+window.ringo-terminal-window.background,
+window.ringo-terminal-window:backdrop,
+window.ringo-terminal-window.background:backdrop {
+  background-color: transparent;
+  background-image: none;
+  color: @liquid_fg;
+}
+
+/* Files(RS) (window.finder-window / window.finder-quicklook) はシステム設定の
+ * 透明度 (glass-tint) に連動して背景を透かす。地を透明にしてアプリ側の半透明
+ * ガラス面を描画する。 */
+window.finder-window,
+window.finder-window.background,
+window.finder-window:backdrop,
+window.finder-window.background:backdrop,
+window.finder-quicklook,
+window.finder-quicklook.background,
+window.finder-quicklook:backdrop,
+window.finder-quicklook.background:backdrop {
+  background-color: transparent;
+  background-image: none;
+  color: @liquid_fg;
 }
 
 /* Ringo Shell (ringo-shell-ui) の layer-shell ウィンドウは Dock・メニューバー・

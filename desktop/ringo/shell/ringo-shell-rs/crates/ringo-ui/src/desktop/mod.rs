@@ -12,21 +12,32 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::desktop::dialogs::{GetInfoDialog, RenameDialog, ViewOptionsPanel, WidgetEditorOverlay};
+use crate::app_launcher_widget::{
+    auto_arrange_now, collect_match_hints, compute_responsive_layout, delete_launcher_config,
+    launch_desktop_app_from_rect, list_launcher_apps, load_launcher_config, load_usage_scores,
+    save_launcher_config, sort_apps_once, LauncherAppScope, LauncherArrangeMode,
+};
+use crate::desktop::dialogs::{
+    EditorMonitorInfo, GetInfoDialog, RenameDialog, ViewOptionsPanel, WidgetEditorOverlay,
+};
 use crate::desktop::menu::{ContextMenuOverlay, MenuEntry};
 use crate::desktop::state::{
-    build_display_nodes, compress_paths, create_new_folder, create_unique_file, duplicate_item,
-    extract_archive, find_free_widget_slot, format_gnome_copied_files, format_uri_list,
-    is_archive_path, layout_nodes, parse_clipboard_file_uris, paste_paths, resolve_desktop_dir,
-    save_widget_auto_align, save_widget_layout, scan_desktop_items, send_desktop_notification,
-    sort_items, trash_paths, DesktopDisplayNode, DesktopGridMetrics, DesktopItem,
-    DesktopViewSettings, LabelPosition, PlacedNode, SortMode, SpecialItemKind, StackGroupBy,
+    apply_desktop_icon_drop, assign_dropped_file_positions, build_display_nodes, compress_paths,
+    create_new_folder, create_unique_file, duplicate_item, extract_archive,
+    format_gnome_copied_files, format_uri_list, is_archive_path, layout_nodes,
+    migrate_custom_position_on_rename, parse_clipboard_file_uris, paste_paths,
+    resolve_desktop_dir, save_widget_auto_align, save_widget_layout, save_widget_style,
+    scan_desktop_items, send_desktop_notification, sort_items, trash_paths, DesktopDisplayNode,
+    DesktopGridMetrics, DesktopItem, DesktopViewSettings, LabelPosition, PlacedNode, SortMode,
+    SpecialItemKind, StackGroupBy,
 };
 use crate::glass::GlassBackdropCache;
+use crate::ipc_client::IpcClient;
 use crate::widgets::{
-    auto_arrange_monitor_widgets, load_widget_auto_align, load_widget_layout, load_world_zones,
-    move_widget_freely, resize_widget_in_layout, snap_all_monitor_widgets_to_grid, snap_widget_drop,
-    WidgetItem,
+    auto_arrange_monitor_widgets, compute_widget_geometry, load_widget_auto_align,
+    load_widget_layout, load_widget_style, load_world_zones, move_widget_freely,
+    resize_widget_custom_in_layout, resize_widget_in_layout, resize_widget_rect_in_layout,
+    snap_all_monitor_widgets_to_grid, snap_widget_drop, WidgetItem, WidgetWorkArea,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,6 +56,14 @@ struct RubberBand {
     cur_y: f64,
 }
 
+struct ActiveIconDrag {
+    item_id: String,
+    orig_x: f64,
+    orig_y: f64,
+    widget: gtk::Widget,
+    active: bool,
+}
+
 struct MonitorHost {
     monitor: gdk::Monitor,
     monitor_index: usize,
@@ -61,6 +80,7 @@ struct MonitorHost {
     widget_by_id: RefCell<HashMap<String, gtk::Widget>>,
     placed_nodes: RefCell<Vec<PlacedNode>>,
     rubberband: RefCell<Option<RubberBand>>,
+    icon_drag: RefCell<Option<ActiveIconDrag>>,
 }
 
 /// Shared desktop controller wired into all `WidgetsWindow` surfaces.
@@ -84,6 +104,10 @@ struct DesktopManagerInner {
     get_info_dialog: GetInfoDialog,
     on_widgets_updated: Rc<dyn Fn(Vec<WidgetItem>, Vec<String>)>,
     widget_auto_align: Rc<Cell<bool>>,
+    widget_style: Rc<RefCell<String>>,
+    on_widget_style_changed: RefCell<Option<Rc<dyn Fn(String)>>>,
+    ipc: RefCell<IpcClient>,
+    running_windows: RefCell<Vec<ringo_ipc::WindowSnapshot>>,
     reload_queued: Cell<bool>,
     accent_rgb: Cell<[f64; 3]>,
     _dir_monitor: RefCell<Option<gio::FileMonitor>>,
@@ -105,15 +129,19 @@ impl DesktopManager {
         let settings = Rc::new(RefCell::new(DesktopViewSettings::load()));
         let menu_overlay = ContextMenuOverlay::new(app, glass_cache.clone());
         let widget_auto_align = Rc::new(Cell::new(load_widget_auto_align()));
+        let widget_style = Rc::new(RefCell::new(load_widget_style()));
         let align_now_slot: Rc<RefCell<Option<Rc<dyn Fn(usize)>>>> = Rc::new(RefCell::new(None));
         let align_now_cb = align_now_slot.clone();
         let toggle_auto_slot: Rc<RefCell<Option<Rc<dyn Fn(bool)>>>> = Rc::new(RefCell::new(None));
         let toggle_auto_cb = toggle_auto_slot.clone();
+        let change_style_slot: Rc<RefCell<Option<Rc<dyn Fn(String)>>>> =
+            Rc::new(RefCell::new(None));
+        let change_style_cb = change_style_slot.clone();
         let widget_editor = WidgetEditorOverlay::new(
             app,
-            glass_cache.clone(),
             on_widgets_updated.clone(),
             widget_auto_align.clone(),
+            widget_style.clone(),
             Rc::new(move |mon_idx| {
                 if let Some(cb) = align_now_cb.borrow().as_ref() {
                     cb(mon_idx);
@@ -122,6 +150,11 @@ impl DesktopManager {
             Rc::new(move |enabled| {
                 if let Some(cb) = toggle_auto_cb.borrow().as_ref() {
                     cb(enabled);
+                }
+            }),
+            Rc::new(move |style| {
+                if let Some(cb) = change_style_cb.borrow().as_ref() {
+                    cb(style);
                 }
             }),
         );
@@ -156,6 +189,10 @@ impl DesktopManager {
             get_info_dialog,
             on_widgets_updated,
             widget_auto_align,
+            widget_style,
+            on_widget_style_changed: RefCell::new(None),
+            ipc: RefCell::new(IpcClient::noop()),
+            running_windows: RefCell::new(Vec::new()),
             reload_queued: Cell::new(false),
             accent_rgb: Cell::new([0.12, 0.52, 0.98]),
             _dir_monitor: RefCell::new(None),
@@ -178,6 +215,12 @@ impl DesktopManager {
             let m = mgr.clone();
             *toggle_auto_slot.borrow_mut() = Some(Rc::new(move |enabled| {
                 m.set_widget_auto_align(enabled);
+            }));
+        }
+        {
+            let m = mgr.clone();
+            *change_style_slot.borrow_mut() = Some(Rc::new(move |style| {
+                m.set_widget_style(&style);
             }));
         }
         mgr.start_file_monitor();
@@ -238,19 +281,56 @@ impl DesktopManager {
         *self.inner.items_cache.borrow_mut() = items;
     }
 
-    pub fn reload_and_render(&self) {
-        self.reload_items_only();
+    fn render_icons_on_all_hosts(&self) {
         let hosts: Vec<Rc<MonitorHost>> = self.inner.hosts.borrow().values().cloned().collect();
         for host in hosts {
-            if host.is_primary {
-                self.render_icons_on_host(&host);
-            }
+            self.render_icons_on_host(&host);
         }
+    }
+
+    pub fn reload_and_render(&self) {
+        self.reload_items_only();
+        self.render_icons_on_all_hosts();
+    }
+
+    pub fn host_icon_ids_for_test(&self, monitor_name: &str) -> Option<Vec<String>> {
+        let host = self.inner.hosts.borrow().get(monitor_name)?.clone();
+        let ids = host
+            .placed_nodes
+            .borrow()
+            .iter()
+            .map(|p| p.node.id().to_string())
+            .collect();
+        Some(ids)
     }
 
     pub fn refresh_backdrop(&self) {
         self.inner.view_options.refresh_backdrop();
-        self.inner.widget_editor.refresh_backdrop();
+    }
+
+    pub fn set_widget_editor_focus_handler(&self, cb: Rc<dyn Fn()>) {
+        self.inner.widget_editor.set_focus_existing_handler(cb);
+    }
+
+    pub fn set_ipc(&self, ipc: IpcClient) {
+        *self.inner.ipc.borrow_mut() = ipc;
+    }
+
+    fn collect_editor_monitors(&self) -> Vec<EditorMonitorInfo> {
+        let mut mons: Vec<EditorMonitorInfo> = self
+            .inner
+            .hosts
+            .borrow()
+            .values()
+            .map(|h| EditorMonitorInfo {
+                index: h.monitor_index,
+                width: h.mon_w.get(),
+                height: h.mon_h.get(),
+                dock_fixed: h.dock_fixed.get(),
+            })
+            .collect();
+        mons.sort_by_key(|m| m.index);
+        mons
     }
 
     pub fn open_widget_editor_on_monitor(&self, monitor_name: Option<&str>) {
@@ -262,13 +342,9 @@ impl DesktopManager {
                 .or_else(|| hosts.values().next().cloned())
         };
         if let Some(h) = host {
-            self.inner.widget_editor.open(
-                &h.monitor,
-                h.monitor_index,
-                h.mon_w.get(),
-                h.mon_h.get(),
-                h.dock_fixed.get(),
-            );
+            self.inner
+                .widget_editor
+                .open_with_monitors(h.monitor_index, self.collect_editor_monitors());
         }
     }
 
@@ -335,17 +411,51 @@ impl DesktopManager {
             self.inner.view_options.close();
             pump();
 
-            self.inner.widget_editor.open(monitor, 0, 1920.0, 1080.0, true);
-            pump();
-            let (we_w, we_h) = self.inner.widget_editor.preferred_size();
-            assert!(
-                we_w >= 700 && we_h >= 380,
-                "widget editor overlay collapsed ({}x{})",
-                we_w,
-                we_h
-            );
-            self.inner.widget_editor.close();
-            pump();
+            for cycle in 0..2 {
+                self.inner.widget_editor.open(0, 1920.0, 1080.0, true);
+                pump();
+                assert!(
+                    !self.inner.widget_editor.is_layer_window(),
+                    "widget editor must be a movable xdg_toplevel window"
+                );
+                assert!(
+                    self.inner.widget_editor.has_window_handle(),
+                    "widget editor header must contain a draggable gtk::WindowHandle"
+                );
+                assert!(
+                    self.inner.widget_editor.uses_non_overlay_scrollbars(),
+                    "widget editor scrollbars must not overlay card actions"
+                );
+                let (def_w, def_h) = self.inner.widget_editor.window_default_size();
+                assert!(
+                    def_w >= 1100 && def_h >= 700,
+                    "widget editor default size too small on 1080p ({def_w}x{def_h})"
+                );
+                let (we_w, we_h) = self.inner.widget_editor.preferred_size();
+                assert!(
+                    we_w >= 860 && we_h >= 520,
+                    "widget editor window collapsed on cycle {cycle} ({we_w}x{we_h})"
+                );
+                if let Some(((lx, _ly, lw, lh), (rx, _ry, rw, rh))) =
+                    self.inner.widget_editor.pane_bounds()
+                {
+                    assert!(
+                        lw >= 400.0 && rw >= 450.0,
+                        "widget editor panes too narrow (left={lw}, right={rw})"
+                    );
+                    assert!(
+                        lh >= 300.0 && rh >= 300.0,
+                        "widget editor panes too short (left={lh}, right={rh})"
+                    );
+                    assert!(
+                        lx + lw <= rx + 1.0,
+                        "widget editor panes overlapped (left_end={}, right_x={rx})",
+                        lx + lw
+                    );
+                }
+                self.inner.widget_editor.close();
+                pump();
+            }
 
             if let Some(ref dir) = self.inner.desktop_dir {
                 self.inner.get_info_dialog.open(monitor, dir);
@@ -369,27 +479,53 @@ impl DesktopManager {
         }
     }
 
+    pub fn set_widget_style_handler(&self, cb: Rc<dyn Fn(String)>) {
+        *self.inner.on_widget_style_changed.borrow_mut() = Some(cb);
+    }
+
+    pub fn widget_style(&self) -> String {
+        self.inner.widget_style.borrow().clone()
+    }
+
+    pub fn sync_widget_style(&self, raw: &str) {
+        let norm = ringo_common::widget_style::normalize(raw).to_string();
+        if *self.inner.widget_style.borrow() != norm {
+            *self.inner.widget_style.borrow_mut() = norm;
+            self.inner.widget_editor.refresh_if_visible();
+        }
+    }
+
+    pub fn set_widget_style(&self, raw: &str) {
+        let norm = ringo_common::widget_style::normalize(raw).to_string();
+        *self.inner.widget_style.borrow_mut() = norm.clone();
+        let _ = save_widget_style(&norm);
+        if let Some(cb) = self.inner.on_widget_style_changed.borrow().as_ref().cloned() {
+            cb(norm);
+        }
+        self.inner.widget_editor.refresh_if_visible();
+    }
+
     pub fn set_widget_auto_align(&self, enabled: bool) {
+        self.set_widget_auto_align_on(enabled, None);
+    }
+
+    pub fn set_widget_auto_align_on(&self, enabled: bool, preferred_monitor: Option<&str>) {
         self.inner.widget_auto_align.set(enabled);
         let _ = save_widget_auto_align(enabled);
         if enabled {
             let mut layout = load_widget_layout();
             let zones = load_world_zones();
-            let hosts: Vec<(usize, f64, f64, bool)> = self
-                .inner
-                .hosts
-                .borrow()
-                .values()
-                .map(|h| (h.monitor_index, h.mon_w.get(), h.mon_h.get(), h.dock_fixed.get()))
-                .collect();
-            let mut changed = false;
-            for (mon_idx, mw, mh, dock_fixed) in hosts {
-                if snap_all_monitor_widgets_to_grid(&mut layout, mon_idx, mw, mh, dock_fixed, None)
-                {
-                    changed = true;
-                }
-            }
-            if changed {
+            let (mw, mh, dock_fixed) = {
+                let hosts = self.inner.hosts.borrow();
+                let picked = preferred_monitor
+                    .and_then(|name| hosts.get(name))
+                    .or_else(|| hosts.values().find(|h| h.is_primary))
+                    .or_else(|| hosts.values().min_by_key(|h| h.monitor_index));
+                picked
+                    .map(|h| (h.mon_w.get(), h.mon_h.get(), h.dock_fixed.get()))
+                    .unwrap_or((1920.0, 1080.0, true))
+            };
+            if snap_all_monitor_widgets_to_grid(&mut layout, 0, mw, mh, dock_fixed, None) {
                 let _ = save_widget_layout(&layout);
                 (self.inner.on_widgets_updated)(layout, zones);
             }
@@ -475,6 +611,45 @@ impl DesktopManager {
         });
     }
 
+    pub fn handle_widget_resize_rect_finished(
+        &self,
+        monitor_name: &str,
+        widget_id: &str,
+        new_px: f64,
+        new_py: f64,
+        new_w: f64,
+        new_h: f64,
+    ) {
+        let Some(host) = self.inner.hosts.borrow().get(monitor_name).cloned() else {
+            return;
+        };
+        let mw = host.mon_w.get();
+        let mh = host.mon_h.get();
+        let dock_fixed = host.dock_fixed.get();
+        let mut layout = load_widget_layout();
+        let zones = load_world_zones();
+        if !resize_widget_rect_in_layout(
+            &mut layout,
+            widget_id,
+            new_px,
+            new_py,
+            new_w,
+            new_h,
+            self.widget_auto_align(),
+            mw,
+            mh,
+            dock_fixed,
+        ) {
+            return;
+        }
+        let _ = save_widget_layout(&layout);
+        let me = self.clone();
+        glib::idle_add_local_once(move || {
+            (me.inner.on_widgets_updated)(layout, zones);
+            me.inner.widget_editor.refresh_if_visible();
+        });
+    }
+
     pub fn set_accent_hex(&self, hex: &str) {
         let Some([r, g, b]) = ringo_common::color::parse_hex_rgb(hex) else {
             return;
@@ -489,11 +664,15 @@ impl DesktopManager {
         }
     }
 
+    pub fn set_running_windows(&self, windows: &[ringo_ipc::WindowSnapshot]) {
+        *self.inner.running_windows.borrow_mut() = windows.to_vec();
+    }
+
     pub fn detach_monitor(&self, monitor_name: &str) {
         self.inner.hosts.borrow_mut().remove(monitor_name);
     }
 
-    /// Attaches desktop interaction (empty-desktop right-click, desktop icons on primary,
+    /// Attaches desktop interaction (empty-desktop right-click, synced desktop icons,
     /// rubberband selection, DnD, keyboard shortcuts) onto a `WidgetsWindow` surface.
     #[allow(clippy::too_many_arguments)]
     pub fn attach_monitor(
@@ -501,6 +680,7 @@ impl DesktopManager {
         monitor_name: String,
         monitor: gdk::Monitor,
         monitor_index: usize,
+        is_primary: bool,
         window: gtk::ApplicationWindow,
         canvas: gtk::Fixed,
         rubberband_area: gtk::DrawingArea,
@@ -509,7 +689,6 @@ impl DesktopManager {
         dock_fixed: bool,
         widget_rects: Vec<(f64, f64, f64, f64)>,
     ) {
-        let is_primary = monitor_index == 0;
         let host = Rc::new(MonitorHost {
             monitor,
             monitor_index,
@@ -526,6 +705,7 @@ impl DesktopManager {
             widget_by_id: RefCell::new(HashMap::new()),
             placed_nodes: RefCell::new(Vec::new()),
             rubberband: RefCell::new(None),
+            icon_drag: RefCell::new(None),
         });
 
         // Draw rubberband marquee when dragging on empty desktop.
@@ -583,7 +763,7 @@ impl DesktopManager {
         canvas.add_controller(lclick_bg);
 
         // Left-drag on empty desktop draws macOS marquee selection.
-        if is_primary {
+        {
             let drag = gtk::GestureDrag::builder().button(1).build();
             {
                 let me = self.clone();
@@ -630,8 +810,135 @@ impl DesktopManager {
                 });
             }
             canvas.add_controller(drag);
+        }
 
-            // External file DropTarget (e.g., dragging from Files(RS) onto desktop).
+        // Stationary icon drag controller on `canvas` so moving icon widgets never shift local coordinates mid-drag.
+        {
+            let icon_drag = gtk::GestureDrag::builder().button(1).build();
+            {
+                let me = self.clone();
+                let h = host.clone();
+                icon_drag.connect_drag_begin(move |gesture, sx, sy| {
+                    if me.inner.settings.borrow().use_stacks {
+                        gesture.set_state(gtk::EventSequenceState::Denied);
+                        return;
+                    }
+                    let Some(picked) = h.canvas.pick(sx, sy, gtk::PickFlags::DEFAULT) else {
+                        gesture.set_state(gtk::EventSequenceState::Denied);
+                        return;
+                    };
+                    let Some(icon_w) = find_draggable_desktop_icon(&picked, &h.canvas) else {
+                        gesture.set_state(gtk::EventSequenceState::Denied);
+                        return;
+                    };
+                    let item_id = h
+                        .widget_by_id
+                        .borrow()
+                        .iter()
+                        .find(|(_, w)| **w == icon_w)
+                        .map(|(id, _)| id.clone());
+                    let Some(item_id) = item_id else {
+                        gesture.set_state(gtk::EventSequenceState::Denied);
+                        return;
+                    };
+                    let orig = h
+                        .placed_nodes
+                        .borrow()
+                        .iter()
+                        .find(|p| p.node.id() == item_id)
+                        .map(|p| (p.x, p.y));
+                    let Some((orig_x, orig_y)) = orig else {
+                        gesture.set_state(gtk::EventSequenceState::Denied);
+                        return;
+                    };
+                    *h.icon_drag.borrow_mut() = Some(ActiveIconDrag {
+                        item_id,
+                        orig_x,
+                        orig_y,
+                        widget: icon_w,
+                        active: false,
+                    });
+                });
+            }
+            {
+                let me = self.clone();
+                let h = host.clone();
+                icon_drag.connect_drag_update(move |gesture, dx, dy| {
+                    let mut guard = h.icon_drag.borrow_mut();
+                    let Some(st) = guard.as_mut() else {
+                        return;
+                    };
+                    if !st.active {
+                        if dx.hypot(dy) < 6.0 {
+                            return;
+                        }
+                        st.active = true;
+                        gesture.set_state(gtk::EventSequenceState::Claimed);
+                        me.close_menu();
+                        st.widget.add_css_class("dragging");
+                    }
+                    h.canvas.move_(&st.widget, st.orig_x + dx, st.orig_y + dy);
+                });
+            }
+            {
+                let me = self.clone();
+                let h = host.clone();
+                icon_drag.connect_drag_end(move |_, dx, dy| {
+                    let Some(st) = h.icon_drag.borrow_mut().take() else {
+                        return;
+                    };
+                    st.widget.remove_css_class("dragging");
+                    if !st.active {
+                        return;
+                    }
+                    let placed = h.placed_nodes.borrow().clone();
+                    let widget_rects = h.widget_rects.borrow().clone();
+                    let mw = h.mon_w.get();
+                    let mh = h.mon_h.get();
+                    let dock_fixed = h.dock_fixed.get();
+                    let changed = {
+                        let mut s = me.inner.settings.borrow_mut();
+                        let metrics = DesktopGridMetrics::compute(mw, mh, dock_fixed, &s);
+                        let center_x = st.orig_x + dx + metrics.cell_w * 0.5;
+                        let center_y = st.orig_y + dy + metrics.cell_h * 0.5;
+                        let target_cell = metrics.point_to_cell(center_x, center_y);
+                        let ok = apply_desktop_icon_drop(
+                            &mut s,
+                            &placed,
+                            metrics,
+                            &widget_rects,
+                            &st.item_id,
+                            target_cell,
+                        );
+                        if ok {
+                            s.save();
+                        }
+                        ok
+                    };
+                    if changed {
+                        me.render_icons_on_all_hosts();
+                    } else {
+                        h.canvas.move_(&st.widget, st.orig_x, st.orig_y);
+                    }
+                });
+            }
+            {
+                let h = host.clone();
+                icon_drag.connect_cancel(move |_, _| {
+                    let Some(st) = h.icon_drag.borrow_mut().take() else {
+                        return;
+                    };
+                    st.widget.remove_css_class("dragging");
+                    if st.active {
+                        h.canvas.move_(&st.widget, st.orig_x, st.orig_y);
+                    }
+                });
+            }
+            canvas.add_controller(icon_drag);
+        }
+
+        // External file DropTarget (e.g., dragging from Files(RS) onto desktop).
+        {
             let drop_target = gtk::DropTarget::new(
                 glib::Type::INVALID,
                 gdk::DragAction::COPY | gdk::DragAction::MOVE,
@@ -639,11 +946,12 @@ impl DesktopManager {
             drop_target.set_types(&[gdk::FileList::static_type(), String::static_type()]);
             {
                 let me = self.clone();
-                drop_target.connect_drop(move |target, val, _x, _y| {
+                let h = host.clone();
+                drop_target.connect_drop(move |target, val, x, y| {
                     let is_move = target
                         .current_drop()
                         .is_some_and(|d| d.actions() == gdk::DragAction::MOVE);
-                    me.handle_external_drop(val, is_move)
+                    me.handle_external_drop(&h, val, is_move, x, y)
                 });
             }
             canvas.add_controller(drop_target);
@@ -661,9 +969,7 @@ impl DesktopManager {
         window.add_controller(key_ctrl);
 
         self.inner.hosts.borrow_mut().insert(monitor_name, host.clone());
-        if is_primary {
-            self.render_icons_on_host(&host);
-        }
+        self.render_icons_on_host(&host);
     }
 
     pub fn update_monitor_layout(
@@ -677,12 +983,16 @@ impl DesktopManager {
     ) {
         let host = self.inner.hosts.borrow().get(monitor_name).cloned();
         if let Some(h) = host {
+            let dims_same = (h.mon_w.get() - mon_w).abs() < 0.5
+                && (h.mon_h.get() - mon_h).abs() < 0.5
+                && h.dock_fixed.get() == dock_fixed;
+            let rects_same = *h.widget_rects.borrow() == widget_rects;
             h.mon_w.set(mon_w);
             h.mon_h.set(mon_h);
             h.dock_fixed.set(dock_fixed);
             *h.widget_rects.borrow_mut() = widget_rects;
             *h.widget_meta.borrow_mut() = widget_meta;
-            if h.is_primary {
+            if !dims_same || !rects_same {
                 self.render_icons_on_host(&h);
             }
         }
@@ -697,6 +1007,13 @@ impl DesktopManager {
         click_x: f64,
         click_y: f64,
     ) {
+        if load_widget_layout()
+            .iter()
+            .any(|w| w.id == widget_id && w.kind == "app-launcher")
+        {
+            self.open_app_launcher_context_menu(monitor_name, widget_id, None, None, click_x, click_y);
+            return;
+        }
         let Some(host) = self.inner.hosts.borrow().get(monitor_name).cloned() else {
             return;
         };
@@ -721,110 +1038,11 @@ impl DesktopManager {
             }
         };
 
-        let me_edit = self.clone();
-        let h_edit = host.clone();
-        let me_align = self.clone();
-        let mon_align = monitor_name.to_string();
-        let auto_align_checked = self.widget_auto_align();
-        let me_tog = self.clone();
-        let me_rm = self.clone();
-        let wid_rm = widget_id.clone();
-
         let mut entries = vec![
             MenuEntry::action_with_opts("小", None, is_small, true, false, set_size("small")),
             MenuEntry::action_with_opts("中", None, !is_small, true, false, set_size("medium")),
-            MenuEntry::Separator,
-            MenuEntry::action("ウィジェットを編集…", move || {
-                me_edit.inner.widget_editor.open(
-                    &h_edit.monitor,
-                    h_edit.monitor_index,
-                    h_edit.mon_w.get(),
-                    h_edit.mon_h.get(),
-                    h_edit.dock_fixed.get(),
-                );
-            }),
-            MenuEntry::action("ウィジェットを自動整列", move || {
-                me_align.align_widgets_on_monitor(&mon_align);
-            }),
-            MenuEntry::action_with_opts(
-                "グリッドに自動整列",
-                None,
-                auto_align_checked,
-                true,
-                false,
-                move || {
-                    me_tog.set_widget_auto_align(!auto_align_checked);
-                },
-            ),
         ];
-
-        let mut other_monitors: Vec<(usize, f64, f64, bool)> = self
-            .inner
-            .hosts
-            .borrow()
-            .values()
-            .filter(|h| h.monitor_index != host.monitor_index)
-            .map(|h| (h.monitor_index, h.mon_w.get(), h.mon_h.get(), h.dock_fixed.get()))
-            .collect();
-        other_monitors.sort_by_key(|&(idx, _, _, _)| idx);
-        if !other_monitors.is_empty() {
-            let move_entries: Vec<MenuEntry> = other_monitors
-                .into_iter()
-                .map(|(target_idx, target_w, target_h, target_dock)| {
-                    let me_mv = self.clone();
-                    let wid_mv = widget_id.clone();
-                    MenuEntry::action(format!("ディスプレイ {}", target_idx + 1), move || {
-                        let mut layout = load_widget_layout();
-                        let zones = load_world_zones();
-                        if let Some(pos) = layout.iter().position(|w| w.id == wid_mv) {
-                            let size = layout[pos].size.clone();
-                            let (nx, ny) = find_free_widget_slot(
-                                &layout,
-                                target_idx,
-                                &size,
-                                target_w,
-                                target_h,
-                                target_dock,
-                            );
-                            layout[pos].monitor = target_idx;
-                            layout[pos].x = nx;
-                            layout[pos].y = ny;
-                            if me_mv.widget_auto_align() {
-                                snap_all_monitor_widgets_to_grid(
-                                    &mut layout,
-                                    target_idx,
-                                    target_w,
-                                    target_h,
-                                    target_dock,
-                                    Some(&wid_mv),
-                                );
-                            }
-                            let _ = save_widget_layout(&layout);
-                            (me_mv.inner.on_widgets_updated)(layout, zones);
-                            me_mv.inner.widget_editor.refresh_if_visible();
-                        }
-                    })
-                })
-                .collect();
-            entries.push(MenuEntry::submenu("別のディスプレイへ移動", true, move_entries));
-        }
-
-        entries.push(MenuEntry::Separator);
-        entries.push(MenuEntry::action_with_opts(
-            "ウィジェットを削除",
-            None,
-            false,
-            true,
-            true,
-            move || {
-                let mut layout = load_widget_layout();
-                let zones = load_world_zones();
-                layout.retain(|w| w.id != wid_rm);
-                let _ = save_widget_layout(&layout);
-                (me_rm.inner.on_widgets_updated)(layout, zones);
-                me_rm.inner.widget_editor.refresh_if_visible();
-            },
-        ));
+        self.append_common_widget_menu_entries(&host, monitor_name, &widget_id, &mut entries);
 
         let me_reopen = self.clone();
         let h_reopen = host.clone();
@@ -839,6 +1057,502 @@ impl DesktopManager {
                 me_reopen.open_context_menu_at(&h_reopen, nx, ny);
             })),
         );
+    }
+
+    pub fn open_app_launcher_context_menu(
+        &self,
+        monitor_name: &str,
+        widget_id: String,
+        clicked_app_id: Option<String>,
+        clicked_icon_rect: Option<ringo_ipc::RectI32>,
+        click_x: f64,
+        click_y: f64,
+    ) {
+        let Some(host) = self.inner.hosts.borrow().get(monitor_name).cloned() else {
+            return;
+        };
+        let layout = load_widget_layout();
+        let cur_item = layout.iter().find(|w| w.id == widget_id).cloned();
+        let cur_size = cur_item
+            .as_ref()
+            .map(|w| w.size.as_str())
+            .unwrap_or("large");
+        let mw = host.mon_w.get();
+        let mh = host.mon_h.get();
+        let dock_fixed = host.dock_fixed.get();
+        let area = WidgetWorkArea::compute(mw, mh, dock_fixed);
+        let (cur_px, cur_py, card_w, card_h) = cur_item
+            .as_ref()
+            .map(|w| compute_widget_geometry(w, mw, mh, dock_fixed))
+            .unwrap_or((area.left, area.top, 352.0, 352.0));
+        let cfg = load_launcher_config(&widget_id);
+
+        let mut entries: Vec<MenuEntry> = Vec::new();
+
+        if let Some(app_id) = clicked_app_id {
+            let app_name = crate::app_resolver::resolve_desktop_display_name(&app_id);
+            let app_rec = crate::app_resolver::desktop_record(&app_id);
+            let mon_str = monitor_name.to_string();
+            let app_stem = app_id.trim_end_matches(".desktop");
+            let is_running = self.inner.running_windows.borrow().iter().any(|w| {
+                crate::app_resolver::resolve_window_record(w, &[])
+                    .is_some_and(|r| r.desktop_id.eq_ignore_ascii_case(&app_id))
+                    || w.app_id
+                        .trim_end_matches(".desktop")
+                        .eq_ignore_ascii_case(app_stem)
+            });
+            {
+                let me = self.clone();
+                let aid = app_id.clone();
+                let rec = app_rec.clone();
+                let mon = mon_str.clone();
+                entries.push(MenuEntry::action(format!("{app_name} を起動"), move || {
+                    launch_desktop_app_from_rect(
+                        &me.inner.ipc.borrow(),
+                        &aid,
+                        rec.as_ref(),
+                        false,
+                        clicked_icon_rect,
+                        Some(mon.clone()),
+                    );
+                }));
+            }
+            {
+                let me = self.clone();
+                let aid = app_id.clone();
+                let rec = app_rec.clone();
+                let mon = mon_str.clone();
+                entries.push(MenuEntry::action("専用 GPU で起動", move || {
+                    launch_desktop_app_from_rect(
+                        &me.inner.ipc.borrow(),
+                        &aid,
+                        rec.as_ref(),
+                        true,
+                        clicked_icon_rect,
+                        Some(mon.clone()),
+                    );
+                }));
+            }
+            if is_running {
+                let me = self.clone();
+                let aid = app_id.clone();
+                let hints = collect_match_hints(&aid, app_rec.as_ref());
+                let mon = mon_str;
+                entries.push(MenuEntry::action(format!("{app_name} を終了"), move || {
+                    if let Some(rect) = clicked_icon_rect {
+                        me.inner
+                            .ipc
+                            .borrow()
+                            .send(ringo_ipc::CompositorCommand::QuitAppFromLauncher {
+                                desktop_id: aid.clone(),
+                                match_hints: hints.clone(),
+                                origin_rect: rect,
+                                origin_monitor: mon.clone(),
+                            });
+                    } else {
+                        me.inner
+                            .ipc
+                            .borrow()
+                            .send(ringo_ipc::CompositorCommand::QuitApp(aid.clone()));
+                    }
+                }));
+            }
+            {
+                let wid = widget_id.clone();
+                let aid = app_id;
+                let me = self.clone();
+                entries.push(MenuEntry::action("このランチャーから非表示", move || {
+                    let mut next = load_launcher_config(&wid);
+                    if !next.hidden_apps.iter().any(|h| h.eq_ignore_ascii_case(&aid)) {
+                        next.hidden_apps.push(aid.clone());
+                    }
+                    save_launcher_config(&wid, &next);
+                    me.inner.widget_editor.refresh_if_visible();
+                }));
+            }
+            entries.push(MenuEntry::Separator);
+        }
+
+        let set_size = |new_size: &'static str| {
+            let me = self.clone();
+            let wid = widget_id.clone();
+            move || {
+                let mut lay = load_widget_layout();
+                let zones = load_world_zones();
+                let auto_align = me.widget_auto_align();
+                if resize_widget_in_layout(&mut lay, &wid, new_size, auto_align, mw, mh, dock_fixed)
+                {
+                    let _ = save_widget_layout(&lay);
+                    (me.inner.on_widgets_updated)(lay, zones);
+                    me.inner.widget_editor.refresh_if_visible();
+                }
+            }
+        };
+
+        let set_custom_size = |target_w: f64, target_h: f64| {
+            let me = self.clone();
+            let wid = widget_id.clone();
+            move || {
+                let mut lay = load_widget_layout();
+                let zones = load_world_zones();
+                let auto_align = me.widget_auto_align();
+                if resize_widget_custom_in_layout(
+                    &mut lay, &wid, target_w, target_h, auto_align, mw, mh, dock_fixed,
+                ) {
+                    let _ = save_widget_layout(&lay);
+                    (me.inner.on_widgets_updated)(lay, zones);
+                    me.inner.widget_editor.refresh_if_visible();
+                }
+            }
+        };
+
+        let set_rect_preset = |target_px: f64, target_py: f64, target_w: f64, target_h: f64| {
+            let me = self.clone();
+            let wid = widget_id.clone();
+            move || {
+                let mut lay = load_widget_layout();
+                let zones = load_world_zones();
+                let auto_align = me.widget_auto_align();
+                if resize_widget_rect_in_layout(
+                    &mut lay, &wid, target_px, target_py, target_w, target_h, auto_align, mw, mh,
+                    dock_fixed,
+                ) {
+                    let _ = save_widget_layout(&lay);
+                    (me.inner.on_widgets_updated)(lay, zones);
+                    me.inner.widget_editor.refresh_if_visible();
+                }
+            }
+        };
+
+        let is_custom_near = |tw: f64, th: f64| {
+            cur_size == "custom" && (card_w - tw).abs() < 2.0 && (card_h - th).abs() < 2.0
+        };
+        let mut size_items = vec![
+            MenuEntry::action_with_opts("小 (168×168)", None, cur_size == "small", true, false, set_size("small")),
+            MenuEntry::action_with_opts("中・横長 (352×168)", None, cur_size == "medium", true, false, set_size("medium")),
+            MenuEntry::action_with_opts("大 (352×352)", None, cur_size == "large", true, false, set_size("large")),
+            MenuEntry::action_with_opts("ワイド (640×360)", None, is_custom_near(640.0, 360.0), true, false, set_custom_size(640.0, 360.0)),
+            MenuEntry::action_with_opts("縦長バー (184×536)", None, is_custom_near(184.0, 536.0), true, false, set_custom_size(184.0, 536.0)),
+            MenuEntry::action_with_opts("横長バー (720×120)", None, is_custom_near(720.0, 120.0), true, false, set_custom_size(720.0, 120.0)),
+            MenuEntry::Separator,
+            MenuEntry::action(
+                "画面の幅いっぱいに広げる",
+                set_rect_preset(area.left, cur_py, area.usable_w, card_h),
+            ),
+            MenuEntry::action(
+                "画面の高さいっぱいに広げる",
+                set_rect_preset(cur_px, area.top, card_w, area.usable_h),
+            ),
+            MenuEntry::action_with_opts("全範囲 (最大)", None, cur_size == "full", true, false, set_size("full")),
+        ];
+        if cur_size == "custom" {
+            size_items.push(MenuEntry::Separator);
+            size_items.push(MenuEntry::action_with_opts(
+                format!("カスタム ({}×{})", card_w.round() as i32, card_h.round() as i32),
+                None,
+                true,
+                false,
+                false,
+                || {},
+            ));
+        }
+        {
+            let me_ed = self.clone();
+            let mon_idx_ed = host.monitor_index;
+            let wid_ed = widget_id.clone();
+            size_items.push(MenuEntry::Separator);
+            size_items.push(MenuEntry::action("サイズを数値・スライダーで調整…", move || {
+                me_ed.inner.widget_editor.open_with_monitors_focusing(
+                    mon_idx_ed,
+                    me_ed.collect_editor_monitors(),
+                    Some(&wid_ed),
+                );
+            }));
+        }
+        entries.push(MenuEntry::submenu("枠のサイズ", true, size_items));
+
+        // Frequently used auto-ordering toggle
+        {
+            let wid = widget_id.clone();
+            let is_freq = cfg.arrange_mode == LauncherArrangeMode::FrequentlyUsed;
+            let me = self.clone();
+            entries.push(MenuEntry::action_with_opts(
+                "よく使うアプリを自動配列",
+                None,
+                is_freq,
+                true,
+                false,
+                move || {
+                    let mut next = load_launcher_config(&wid);
+                    next.arrange_mode = if is_freq {
+                        LauncherArrangeMode::Manual
+                    } else {
+                        LauncherArrangeMode::FrequentlyUsed
+                    };
+                    next.current_page = 0;
+                    save_launcher_config(&wid, &next);
+                    me.inner.widget_editor.refresh_if_visible();
+                },
+            ));
+        }
+
+        // Continuous auto-arrange toggle (pack vs free cells)
+        {
+            let wid = widget_id.clone();
+            let auto_arr = cfg.auto_arrange;
+            let me = self.clone();
+            entries.push(MenuEntry::action_with_opts(
+                "アイコンを自動整列モード",
+                None,
+                auto_arr,
+                true,
+                false,
+                move || {
+                    let mut next = load_launcher_config(&wid);
+                    next.auto_arrange = !auto_arr;
+                    if next.auto_arrange {
+                        next.custom_slots.clear();
+                    }
+                    save_launcher_config(&wid, &next);
+                    me.inner.widget_editor.refresh_if_visible();
+                },
+            ));
+        }
+
+        // One-shot auto-arrange
+        {
+            let wid = widget_id.clone();
+            let me = self.clone();
+            entries.push(MenuEntry::action("今すぐ自動整列", move || {
+                let mut next = load_launcher_config(&wid);
+                let apps = list_launcher_apps();
+                let scores = load_usage_scores();
+                let (_, placed) =
+                    compute_responsive_layout(&apps, &next, card_w, card_h, &scores, &[]);
+                auto_arrange_now(&mut next, &placed);
+                save_launcher_config(&wid, &next);
+                me.inner.widget_editor.refresh_if_visible();
+            }));
+        }
+
+        // Sort submenu
+        {
+            let wid_n = widget_id.clone();
+            let me_n = self.clone();
+            let wid_u = widget_id.clone();
+            let me_u = self.clone();
+            let wid_a = widget_id.clone();
+            let me_a = self.clone();
+            let is_alpha = cfg.arrange_mode == LauncherArrangeMode::Alphabetical;
+            entries.push(MenuEntry::submenu(
+                "並び替え",
+                true,
+                vec![
+                    MenuEntry::action("名前順 (1回整列)", move || {
+                        let mut next = load_launcher_config(&wid_n);
+                        let apps = list_launcher_apps();
+                        let scores = load_usage_scores();
+                        sort_apps_once(&mut next, &apps, &scores, &[], false);
+                        save_launcher_config(&wid_n, &next);
+                        me_n.inner.widget_editor.refresh_if_visible();
+                    }),
+                    MenuEntry::action("よく使う順 (1回整列)", move || {
+                        let mut next = load_launcher_config(&wid_u);
+                        let apps = list_launcher_apps();
+                        let scores = load_usage_scores();
+                        let favs = ringo_ipc::read_ringo_settings().favorite_apps;
+                        sort_apps_once(&mut next, &apps, &scores, &favs, true);
+                        save_launcher_config(&wid_u, &next);
+                        me_u.inner.widget_editor.refresh_if_visible();
+                    }),
+                    MenuEntry::Separator,
+                    MenuEntry::action_with_opts(
+                        "名前順 (自動追従)",
+                        None,
+                        is_alpha,
+                        true,
+                        false,
+                        move || {
+                            let mut next = load_launcher_config(&wid_a);
+                            next.arrange_mode = if is_alpha {
+                                LauncherArrangeMode::Manual
+                            } else {
+                                LauncherArrangeMode::Alphabetical
+                            };
+                            next.current_page = 0;
+                            save_launcher_config(&wid_a, &next);
+                            me_a.inner.widget_editor.refresh_if_visible();
+                        },
+                    ),
+                ],
+            ));
+        }
+
+        // Scope submenu
+        {
+            let is_top = cfg.scope == LauncherAppScope::TopFitOnly;
+            let hidden_count = cfg.hidden_apps.len();
+            let wid_all = widget_id.clone();
+            let me_all = self.clone();
+            let wid_top = widget_id.clone();
+            let me_top = self.clone();
+            let wid_res = widget_id.clone();
+            let me_res = self.clone();
+            entries.push(MenuEntry::submenu(
+                "表示範囲",
+                true,
+                vec![
+                    MenuEntry::action_with_opts(
+                        "すべてのアプリ (ページ送り)",
+                        None,
+                        !is_top,
+                        true,
+                        false,
+                        move || {
+                            let mut next = load_launcher_config(&wid_all);
+                            next.scope = LauncherAppScope::AllApps;
+                            save_launcher_config(&wid_all, &next);
+                            me_all.inner.widget_editor.refresh_if_visible();
+                        },
+                    ),
+                    MenuEntry::action_with_opts(
+                        "枠内に収まる上位のみ",
+                        None,
+                        is_top,
+                        true,
+                        false,
+                        move || {
+                            let mut next = load_launcher_config(&wid_top);
+                            next.scope = LauncherAppScope::TopFitOnly;
+                            next.current_page = 0;
+                            save_launcher_config(&wid_top, &next);
+                            me_top.inner.widget_editor.refresh_if_visible();
+                        },
+                    ),
+                    MenuEntry::Separator,
+                    MenuEntry::action_with_opts(
+                        if hidden_count > 0 {
+                            format!("非表示アプリをすべて復元 ({hidden_count})")
+                        } else {
+                            "非表示アプリをすべて復元".to_string()
+                        },
+                        None,
+                        false,
+                        hidden_count > 0,
+                        false,
+                        move || {
+                            let mut next = load_launcher_config(&wid_res);
+                            next.hidden_apps.clear();
+                            save_launcher_config(&wid_res, &next);
+                            me_res.inner.widget_editor.refresh_if_visible();
+                        },
+                    ),
+                ],
+            ));
+        }
+
+        self.append_common_widget_menu_entries(&host, monitor_name, &widget_id, &mut entries);
+
+        let me_reopen = self.clone();
+        let h_reopen = host.clone();
+        self.inner.menu_overlay.open(
+            &host.monitor,
+            host.mon_w.get(),
+            host.mon_h.get(),
+            click_x,
+            click_y,
+            entries,
+            Some(Rc::new(move |nx, ny| {
+                me_reopen.open_context_menu_at(&h_reopen, nx, ny);
+            })),
+        );
+    }
+
+    fn append_common_widget_menu_entries(
+        &self,
+        host: &Rc<MonitorHost>,
+        monitor_name: &str,
+        widget_id: &str,
+        entries: &mut Vec<MenuEntry>,
+    ) {
+        let me_edit = self.clone();
+        let h_edit = host.clone();
+        let me_align = self.clone();
+        let mon_align = monitor_name.to_string();
+        let auto_align_checked = self.widget_auto_align();
+        let me_tog = self.clone();
+        let mon_tog = monitor_name.to_string();
+        let me_rm = self.clone();
+        let wid_rm = widget_id.to_string();
+        let cur_style = self.widget_style();
+        let is_pixel_style = ringo_common::widget_style::is_pixel_art(&cur_style);
+        let me_style_def = self.clone();
+        let me_style_pix = self.clone();
+
+        entries.extend([
+            MenuEntry::submenu(
+                "デザイン",
+                true,
+                vec![
+                    MenuEntry::action_with_opts(
+                        "デフォルト",
+                        None,
+                        !is_pixel_style,
+                        true,
+                        false,
+                        move || me_style_def.set_widget_style(ringo_common::widget_style::DEFAULT),
+                    ),
+                    MenuEntry::action_with_opts(
+                        "ピクセルアート",
+                        None,
+                        is_pixel_style,
+                        true,
+                        false,
+                        move || {
+                            me_style_pix.set_widget_style(ringo_common::widget_style::PIXEL_ART)
+                        },
+                    ),
+                ],
+            ),
+            MenuEntry::Separator,
+            MenuEntry::action("ウィジェットを編集…", move || {
+                me_edit.inner.widget_editor.open_with_monitors(
+                    h_edit.monitor_index,
+                    me_edit.collect_editor_monitors(),
+                );
+            }),
+            MenuEntry::action("ウィジェットを自動整列", move || {
+                me_align.align_widgets_on_monitor(&mon_align);
+            }),
+            MenuEntry::action_with_opts(
+                "グリッドに自動整列",
+                None,
+                auto_align_checked,
+                true,
+                false,
+                move || {
+                    me_tog.set_widget_auto_align_on(!auto_align_checked, Some(&mon_tog));
+                },
+            ),
+        ]);
+
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::action_with_opts(
+            "ウィジェットを削除",
+            None,
+            false,
+            true,
+            true,
+            move || {
+                let mut layout = load_widget_layout();
+                let zones = load_world_zones();
+                layout.retain(|w| w.id != wid_rm);
+                delete_launcher_config(&wid_rm);
+                let _ = save_widget_layout(&layout);
+                (me_rm.inner.on_widgets_updated)(layout, zones);
+                me_rm.inner.widget_editor.refresh_if_visible();
+            },
+        ));
     }
 
     fn open_context_menu_at(&self, host: &Rc<MonitorHost>, x: f64, y: f64) {
@@ -859,7 +1573,7 @@ impl DesktopManager {
                 }
             }
         }
-        if host.is_primary {
+        {
             let placed = host.placed_nodes.borrow().clone();
             for p in &placed {
                 if x >= p.x && x <= p.x + p.width && y >= p.y && y <= p.y + p.height {
@@ -934,13 +1648,9 @@ impl DesktopManager {
             let me = self.clone();
             let h = host.clone();
             entries.push(MenuEntry::action("ウィジェットを編集…", move || {
-                me.inner.widget_editor.open(
-                    &h.monitor,
-                    h.monitor_index,
-                    h.mon_w.get(),
-                    h.mon_h.get(),
-                    h.dock_fixed.get(),
-                );
+                me.inner
+                    .widget_editor
+                    .open_with_monitors(h.monitor_index, me.collect_editor_monitors());
             }));
         }
 
@@ -973,6 +1683,13 @@ impl DesktopManager {
         {
             let me = self.clone();
             let checked = self.widget_auto_align();
+            let mon_name = self
+                .inner
+                .hosts
+                .borrow()
+                .iter()
+                .find(|(_, h)| Rc::ptr_eq(h, host))
+                .map(|(k, _)| k.clone());
             entries.push(MenuEntry::action_with_opts(
                 "ウィジェットをグリッドに自動整列",
                 None,
@@ -980,7 +1697,7 @@ impl DesktopManager {
                 true,
                 false,
                 move || {
-                    me.set_widget_auto_align(!checked);
+                    me.set_widget_auto_align_on(!checked, mon_name.as_deref());
                 },
             ));
         }
@@ -1563,7 +2280,7 @@ impl DesktopManager {
                         .selected_ids
                         .borrow_mut()
                         .insert(format!("file:{fname}"));
-                    self.render_icons_on_host(host);
+                    self.sync_selection_css();
                 }
                 self.do_rename(host, created);
             }
@@ -1591,16 +2308,27 @@ impl DesktopManager {
 
     fn do_rename(&self, host: &Rc<MonitorHost>, path: PathBuf) {
         let me = self.clone();
+        let old_id = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| format!("file:{s}"));
         self.inner.rename_dialog.open(
             &host.monitor,
             path,
             Rc::new(move |new_path| {
                 if let Some(fname) = new_path.file_name().and_then(|s| s.to_str()) {
+                    let new_id = format!("file:{fname}");
+                    if let Some(ref oid) = old_id {
+                        let mut s = me.inner.settings.borrow_mut();
+                        if migrate_custom_position_on_rename(&mut s, oid, &new_id) {
+                            s.save();
+                        }
+                    }
                     me.inner.selected_ids.borrow_mut().clear();
                     me.inner
                         .selected_ids
                         .borrow_mut()
-                        .insert(format!("file:{fname}"));
+                        .insert(new_id);
                 }
                 me.reload_and_render();
             }),
@@ -1630,6 +2358,7 @@ impl DesktopManager {
         let mut st = self.inner.settings.borrow().clone();
         st.use_stacks = false;
         st.custom_cells.clear();
+        st.custom_positions.clear();
         // Temporarily lay out sequentially, then save each snapped cell as custom position.
         let placed = layout_nodes(nodes, metrics, &st, &host.widget_rects.borrow());
         {
@@ -1639,8 +2368,12 @@ impl DesktopManager {
             // out of auto-sort so the chosen arrangement visibly persists.
             s.sort_by = SortMode::SnapToGrid;
             s.custom_cells.clear();
+            s.custom_positions.clear();
             for p in &placed {
-                s.custom_cells.insert(p.node.id().to_string(), (p.col, p.row));
+                let id = p.node.id().to_string();
+                s.custom_cells.insert(id.clone(), (p.col, p.row));
+                s.custom_positions
+                    .insert(id, metrics.cell_to_normalized(p.col, p.row));
             }
             s.save();
         }
@@ -1732,36 +2465,83 @@ impl DesktopManager {
         }
     }
 
-    fn handle_external_drop(&self, val: &glib::Value, is_move: bool) -> bool {
+    fn handle_external_drop(
+        &self,
+        host: &Rc<MonitorHost>,
+        val: &glib::Value,
+        is_move: bool,
+        drop_x: f64,
+        drop_y: f64,
+    ) -> bool {
         let Some(ref desktop_dir) = self.inner.desktop_dir else {
             return false;
         };
-        if let Ok(fl) = val.get::<gdk::FileList>() {
+        let created_paths: Vec<PathBuf> = if let Ok(fl) = val.get::<gdk::FileList>() {
             let paths: Vec<PathBuf> = fl.files().iter().filter_map(|f| f.path()).collect();
             if paths.is_empty() {
                 return false;
             }
-            if let Err(err) = paste_paths(desktop_dir, &paths, is_move) {
-                send_desktop_notification("ドロップに失敗しました", &err);
-                return false;
+            match paste_paths(desktop_dir, &paths, is_move) {
+                Ok(p) => p,
+                Err(err) => {
+                    send_desktop_notification("ドロップに失敗しました", &err);
+                    return false;
+                }
             }
-            self.queue_reload();
-            return true;
-        }
-        if let Ok(text) = val.get::<String>() {
+        } else if let Ok(text) = val.get::<String>() {
             if let Some((_, paths)) = parse_clipboard_file_uris(&text) {
-                if paste_paths(desktop_dir, &paths, is_move).is_ok() {
-                    self.queue_reload();
-                    return true;
+                match paste_paths(desktop_dir, &paths, is_move) {
+                    Ok(p) => p,
+                    Err(_) => return false,
                 }
             } else if !text.trim().is_empty() {
-                if create_unique_file(desktop_dir, "ドロップテキスト", "txt", text.as_bytes()).is_ok() {
-                    self.queue_reload();
-                    return true;
+                match create_unique_file(desktop_dir, "ドロップテキスト", "txt", text.as_bytes()) {
+                    Ok(p) => vec![p],
+                    Err(_) => return false,
                 }
+            } else {
+                return false;
             }
+        } else {
+            return false;
+        };
+
+        let new_ids: Vec<String> = created_paths
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|s| s.to_str()))
+            .map(|name| format!("file:{name}"))
+            .collect();
+        let assigned = if !new_ids.is_empty() {
+            let placed = host.placed_nodes.borrow().clone();
+            let widget_rects = host.widget_rects.borrow().clone();
+            let mw = host.mon_w.get();
+            let mh = host.mon_h.get();
+            let dock_fixed = host.dock_fixed.get();
+            let mut s = self.inner.settings.borrow_mut();
+            let metrics = DesktopGridMetrics::compute(mw, mh, dock_fixed, &s);
+            let ok = assign_dropped_file_positions(
+                &mut s,
+                &placed,
+                metrics,
+                &widget_rects,
+                &new_ids,
+                drop_x,
+                drop_y,
+            );
+            if ok {
+                s.save();
+            }
+            ok
+        } else {
+            false
+        };
+
+        if assigned {
+            self.reload_and_render();
+        } else {
+            self.queue_reload();
         }
-        false
+        true
     }
 
     fn handle_desktop_key(
@@ -1979,6 +2759,7 @@ impl DesktopManager {
     }
 
     fn render_icons_on_host(&self, host: &Rc<MonitorHost>) {
+        *host.icon_drag.borrow_mut() = None;
         // Remove previous desktop icon widgets only (widget cards remain untouched on canvas!).
         for old in host.icon_widgets.borrow_mut().drain(..) {
             if old.parent().is_some() {
@@ -2013,7 +2794,7 @@ impl DesktopManager {
         for p in &placed {
             let widget = match &p.node {
                 DesktopDisplayNode::Single(item) => {
-                    self.build_single_icon_widget(host, item, p, &settings, selected.contains(&item.id), metrics)
+                    self.build_single_icon_widget(host, item, p, &settings, selected.contains(&item.id))
                 }
                 DesktopDisplayNode::Stack {
                     id,
@@ -2044,7 +2825,6 @@ impl DesktopManager {
         placed: &PlacedNode,
         settings: &DesktopViewSettings,
         is_selected: bool,
-        metrics: DesktopGridMetrics,
     ) -> gtk::Widget {
         let orient = match settings.label_position {
             LabelPosition::Bottom => gtk::Orientation::Vertical,
@@ -2173,48 +2953,6 @@ impl DesktopManager {
         }
         box_root.add_controller(rclick);
 
-        // Drag icon to reposition when not auto-sorted (free positioning / Snap to Grid).
-        let drag = gtk::GestureDrag::builder().button(1).build();
-        {
-            let me = self.clone();
-            let h = host.clone();
-            let item_id = item.id.clone();
-            let start_x = placed.x;
-            let start_y = placed.y;
-            let widget_ref = box_root.clone();
-            drag.connect_drag_update(move |_, dx, dy| {
-                if dx.hypot(dy) < 6.0 {
-                    return;
-                }
-                if !me.inner.settings.borrow().use_stacks {
-                    h.canvas.move_(&widget_ref, start_x + dx, start_y + dy);
-                }
-            });
-            let me_end = self.clone();
-            let h_end = host.clone();
-            drag.connect_drag_end(move |_, dx, dy| {
-                if dx.hypot(dy) < 6.0 {
-                    return;
-                }
-                if me_end.inner.settings.borrow().use_stacks {
-                    return;
-                }
-                let center_x = start_x + dx + metrics.cell_w * 0.5;
-                let center_y = start_y + dy + metrics.cell_h * 0.5;
-                let cell = metrics.point_to_cell(center_x, center_y);
-                {
-                    let mut s = me_end.inner.settings.borrow_mut();
-                    if s.sort_by.is_auto_sorted() {
-                        s.sort_by = SortMode::None;
-                    }
-                    s.custom_cells.insert(item_id.clone(), cell);
-                    s.save();
-                }
-                me_end.render_icons_on_host(&h_end);
-            });
-        }
-        box_root.add_controller(drag);
-
         box_root.upcast()
     }
 
@@ -2334,6 +3072,27 @@ impl DesktopManager {
         img.set_pixel_size(settings.icon_size_px);
         img
     }
+}
+
+fn find_draggable_desktop_icon(picked: &gtk::Widget, canvas: &gtk::Fixed) -> Option<gtk::Widget> {
+    let canvas_w = canvas.upcast_ref::<gtk::Widget>();
+    let mut cur = Some(picked.clone());
+    while let Some(w) = cur {
+        if w == *canvas_w {
+            return None;
+        }
+        if w.has_css_class("ringo-widget-frame") {
+            return None;
+        }
+        if w.has_css_class("ringo-desktop-icon")
+            && !w.has_css_class("ringo-desktop-stack")
+            && w.parent().as_ref() == Some(canvas_w)
+        {
+            return Some(w);
+        }
+        cur = w.parent();
+    }
+    None
 }
 
 fn is_canvas_background(canvas: &gtk::Fixed, x: f64, y: f64) -> bool {

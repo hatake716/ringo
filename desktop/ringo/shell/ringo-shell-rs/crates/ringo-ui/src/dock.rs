@@ -1,6 +1,6 @@
 //! Per-monitor macOS Liquid Glass bottom Dock (`Layer::Overlay`, Bottom anchor,
 //! namespace `ringo-glass-dock`) matching `desktop/ringo/extensions/ringo-desktop/lib/dock/config.js`:
-//! - `EDGE_DISTANCE = 6`, `BORDER_RADIUS = 24`, `RUNNING_DOT_SIZE = 4`, `DOCK_PADDING = 11`
+//! - `EDGE_DISTANCE = 5`, `BORDER_RADIUS = 18`, `RUNNING_DOT_SIZE = 4`, `DOCK_PADDING = 8`
 //! - Dynamic cosine-bell magnification (`dock_core::magnify`) synchronized 1-to-1 with
 //!   System Settings (`org.ringo.shell.extensions.desktop::dock-magnification-scale`, `1.00`..=`3.00`)
 //! - Smoothly expanding Liquid Glass frosted pill + high-res icon paintables + non-scaling indicator dots
@@ -30,24 +30,24 @@ use crate::ipc_client::IpcClient;
 use crate::style::DockPillStyle;
 use gtk::subclass::prelude::*;
 
-pub const EDGE_DISTANCE: i32 = 6;
+pub const EDGE_DISTANCE: i32 = 5;
 pub const DOCK_WINDOW_GAP: i32 = 8;
 const AUTOHIDE_HIDE_DELAY_MS: u64 = 300;
-/// Vertical chrome height around icons inside `.ringo-dock-frame` at the default 40px icon size:
-/// 6px top + 4px item padding + 1px dot gap + 6px dot wrap + 7px bottom = 24px.
+/// Vertical chrome height around icons inside `.ringo-dock-frame` at the default 48px icon size:
+/// 4px top + 2px item padding + 1px dot gap + 5px dot wrap + 4px bottom = 16px (`rest_pill_h = 64px`).
 #[allow(dead_code)]
-pub const DOCK_PILL_CHROME_H: i32 = 24;
-const REF_ICON_SIZE: f64 = 40.0;
+pub const DOCK_PILL_CHROME_H: i32 = 16;
+const REF_ICON_SIZE: f64 = 48.0;
 const MIN_PROPORTIONAL_ICON_SIZE: i32 = 16;
 const MIN_COMPACT_ICON_SIZE: i32 = 8;
 const MIN_EXTREME_ICON_SIZE: i32 = 4;
-const MAX_BASE_ICON_SIZE: i32 = 48;
-const DOCK_BORDER_RADIUS: f64 = 24.0;
-const DOCK_PILL_PAD_X: f64 = 11.0;
+const MAX_BASE_ICON_SIZE: i32 = 56;
+const DOCK_BORDER_RADIUS: f64 = 18.0;
+const DOCK_PILL_PAD_X: f64 = 8.0;
 const DOCK_PILL_BORDER: f64 = 1.0;
-const DOCK_ITEM_SPACING: f64 = 6.0;
-const DOCK_SEP_SLOT_W: f64 = 11.0;
-const DOCK_SHADOW_PAD_X: f64 = 16.0;
+const DOCK_ITEM_SPACING: f64 = 4.0;
+const DOCK_SEP_SLOT_W: f64 = 9.0;
+const DOCK_SHADOW_PAD_X: f64 = 14.0;
 const DOCK_DOT_WRAP_W: f64 = 10.0;
 const DOCK_MAGNIFY_THRESHOLD: f64 = 1.001;
 
@@ -75,20 +75,20 @@ pub(crate) struct DockFitMetrics {
 
 impl DockFitMetrics {
     /// Stage 1: proportional shrink from configured base size down to 16px, preserving exact
-    /// macOS 27 proportions at the 40px default (`rest_pill_h = 64px`, `border_radius = 24px`).
+    /// macOS proportions at the 48px default (`rest_pill_h = 64px`, `border_radius = 18px`).
     pub fn proportional(icon_size: i32) -> Self {
         let sz = icon_size.clamp(MIN_PROPORTIONAL_ICON_SIZE, MAX_BASE_ICON_SIZE);
         let ratio = (sz as f64) / REF_ICON_SIZE;
-        let item_pad = if sz >= 28 { 2 } else { 1 };
+        let item_pad = if sz >= 24 { 1 } else { 0 };
         let item_w = (sz + 2 * item_pad) as f64;
-        let spacing = (DOCK_ITEM_SPACING * ratio).clamp(2.0, 8.0);
-        let pill_pad_x = (DOCK_PILL_PAD_X * ratio).clamp(5.0, 14.0);
-        let pill_pad_top = (6.0 * ratio).round().clamp(3.0, 6.0);
-        let pill_pad_bottom = (7.0 * ratio).round().clamp(3.0, 7.0);
-        let sep_slot_w = (DOCK_SEP_SLOT_W * ratio).clamp(5.0, 14.0);
-        let sep_h = ((sz as f64) * 0.80)
+        let spacing = (DOCK_ITEM_SPACING * ratio).clamp(2.0, 6.0);
+        let pill_pad_x = (DOCK_PILL_PAD_X * ratio).clamp(4.0, 11.0);
+        let pill_pad_top = (4.0 * ratio).round().clamp(2.0, 5.0);
+        let pill_pad_bottom = (4.0 * ratio).round().clamp(2.0, 5.0);
+        let sep_slot_w = (DOCK_SEP_SLOT_W * ratio).clamp(4.0, 12.0);
+        let sep_h = ((sz as f64) * 0.72)
             .round()
-            .clamp(10.0, (sz - 4).max(10) as f64) as i32;
+            .clamp(10.0, (sz - 6).max(10) as f64) as i32;
         let dot_size = if sz >= 28 {
             4
         } else if sz >= 18 {
@@ -97,13 +97,13 @@ impl DockFitMetrics {
             2
         };
         let dot_wrap_w = (dot_size + 6) as f64;
-        let dot_wrap_h = (dot_size + 2) as f64;
+        let dot_wrap_h = (dot_size + 1) as f64;
         let dot_gap = 1.0;
         let rest_pill_h = pill_pad_top + item_w + dot_gap + dot_wrap_h + pill_pad_bottom;
         let border_radius = (DOCK_BORDER_RADIUS * ratio)
-            .clamp(6.0, DOCK_BORDER_RADIUS)
+            .clamp(6.0, 20.0)
             .min(rest_pill_h * 0.5);
-        let shadow_pad_x = (DOCK_SHADOW_PAD_X * ratio).clamp(6.0, DOCK_SHADOW_PAD_X);
+        let shadow_pad_x = (DOCK_SHADOW_PAD_X * ratio).clamp(6.0, 16.0);
 
         Self {
             icon_size: sz,
@@ -237,6 +237,23 @@ impl DockFitMetrics {
     pub fn hover_edge_margin(&self) -> f64 {
         (self.shadow_pad_x * 0.5).clamp(4.0, 10.0).min(self.shadow_pad_x)
     }
+}
+
+/// Horizontal width reserved on the left edge by `ringo-glass-left-bar` when the monitor
+/// is wide enough to host both the left bar and a 320px minimum Dock span.
+pub(crate) fn dock_left_inset(mon_width: i32) -> i32 {
+    let left_w = crate::panel::LEFT_BAR_WIDTH;
+    if mon_width > left_w + 320 {
+        left_w
+    } else {
+        0
+    }
+}
+
+/// Available horizontal span to the right of `ringo-glass-left-bar` where the Dock is laid out
+/// and centered by `LayerMap::arrange()`.
+pub(crate) fn dock_available_width(mon_width: i32) -> i32 {
+    (mon_width - dock_left_inset(mon_width)).max(320)
 }
 
 /// Picks the largest proportionally scaled Dock metrics whose complete resting footprint
@@ -708,15 +725,15 @@ impl Default for MagAnimState {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
-            eff_size: 40.0,
-            item_w: 44.0,
-            item_pad: 2.0,
+            eff_size: 48.0,
+            item_w: 50.0,
+            item_pad: 1.0,
             spacing: DOCK_ITEM_SPACING,
             pill_pad_x: DOCK_PILL_PAD_X,
             border_radius: DOCK_BORDER_RADIUS,
-            hover_edge_margin: 8.0,
+            hover_edge_margin: 7.0,
             dot_size: 4.0,
-            dot_wrap_h: 6.0,
+            dot_wrap_h: 5.0,
             zoom: 1.0,
             enable_animations: true,
             pixel_art_icons: false,
@@ -1611,7 +1628,9 @@ mod imp {
                 snapshot.push_rounded_clip(&pill_rrect);
                 if let Some((wp_tex, wp_w, wp_h)) = gc.gpu_texture() {
                     if wp_w > 0 && wp_h > 0 && mon_w > 1.0 && mon_h > 1.0 {
-                        let screen_x = ((mon_w - st.canvas_w) * 0.5 + px).max(0.0);
+                        let left_inset = dock_left_inset(mon_w.round() as i32) as f64;
+                        let avail_w = (mon_w - left_inset).max(st.canvas_w);
+                        let screen_x = (left_inset + (avail_w - st.canvas_w) * 0.5 + px).max(0.0);
                         let screen_y = (mon_h - EDGE_DISTANCE as f64 - ph).max(0.0);
                         let scale = (mon_w / wp_w as f64).max(mon_h / wp_h as f64);
                         let scaled_w = wp_w as f64 * scale;
@@ -2010,6 +2029,9 @@ fn plan_dock_groups<'a>(
 
     let mut unpinned_map: HashMap<String, DockSlot<'a>> = HashMap::new();
     for w in windows {
+        if app_resolver::is_shell_ui_app_id(&w.app_id) {
+            continue;
+        }
         let resolved_id = resolve(w);
         if let Some(did) = resolved_id.as_deref() {
             let did_lower = did.to_ascii_lowercase();
@@ -2323,9 +2345,13 @@ fn open_entry_context_menu(
                     "新規ウィンドウ",
                     true,
                     Box::new(move || {
+                        crate::app_launcher_widget::record_app_launch(&d_nw);
                         ipc_nw.send(CompositorCommand::LaunchApp {
                             desktop_id: d_nw.clone(),
                             discrete_gpu: false,
+                            origin_rect: None,
+                            origin_monitor: None,
+                            match_hints: Vec::new(),
                         })
                     }),
                 );
@@ -2921,9 +2947,13 @@ impl DockWindow {
                                     e.bounce_scale = 1.0;
                                     start_bounce = st.enable_animations;
                                 }
+                                crate::app_launcher_widget::record_app_launch(&did);
                                 ipc_r.send(CompositorCommand::LaunchApp {
                                     desktop_id: did,
                                     discrete_gpu: false,
+                                    origin_rect: None,
+                                    origin_monitor: None,
+                                    match_hints: Vec::new(),
                                 });
                             }
                         }
@@ -2982,9 +3012,13 @@ impl DockWindow {
                     })
                 };
                 if let Some(desktop_id) = did {
+                    crate::app_launcher_widget::record_app_launch(&desktop_id);
                     ipc_m.send(CompositorCommand::LaunchApp {
                         desktop_id,
                         discrete_gpu: false,
+                        origin_rect: None,
+                        origin_monitor: None,
+                        match_hints: Vec::new(),
                     });
                 }
             });
@@ -3336,7 +3370,9 @@ impl DockWindow {
         let sep_count = 1
             + usize::from(!unpinned_slots.is_empty())
             + usize::from(min_shown > 0);
-        let metrics = fit_dock_metrics(mon.width, self.base_icon_size, total_items, sep_count);
+        let left_inset = dock_left_inset(mon.width);
+        let avail_w = dock_available_width(mon.width);
+        let metrics = fit_dock_metrics(avail_w, self.base_icon_size, total_items, sep_count);
         let eff_size = metrics.icon_size;
         self.eff_icon_size = eff_size;
         self.eff_pill_h = metrics.rest_pill_h.ceil() as i32;
@@ -3370,10 +3406,10 @@ impl DockWindow {
         slots.push((metrics.sep_slot_w, false));
         slots.push((item_w, true)); // Trash
 
-        let layout = compute_dock_canvas_layout(mon.width, metrics, self.dock_magnify, &slots);
+        let layout = compute_dock_canvas_layout(avail_w, metrics, self.dock_magnify, &slots);
         self.effective_magnify = layout.effective_zoom;
 
-        let win_screen_x = mon.x + (mon.width - layout.canvas_w) / 2;
+        let win_screen_x = mon.x + left_inset + ((avail_w / 2) - (layout.canvas_w / 2)).max(0);
         let win_screen_y = mon.y + mon.height - layout.canvas_h;
         let icon_rest_y = layout.rest_pill_y + metrics.pill_pad_top;
         let dot_rest_y = icon_rest_y + item_w + metrics.dot_gap;
@@ -3852,7 +3888,7 @@ fn count_cairo_nodes(node: &gtk::gsk::RenderNode) -> usize {
 /// widths (even below 24px with high-resolution paintables), fixed separators stay 1px wide,
 /// and `DockGpuCanvas` renders a magnified frame with ZERO `GskCairoNode`s.
 pub fn run_dock_gtk_smoke_check() {
-    for &(icon_sz, expected_item_w) in &[(40, 44), (20, 22), (14, 14)] {
+    for &(icon_sz, expected_item_w) in &[(48, 50), (24, 26), (14, 14)] {
         let (icon_widget, _) = app_resolver::build_icon_widget(
             None,
             None,
@@ -4067,22 +4103,23 @@ mod tests {
 
     #[test]
     fn dock_exclusive_zone_clears_pill_with_macos_window_gap() {
-        // Default 40px icon: bottom pad = 6px, pill height = 40 + 24 = 64px, window gap = 8px.
-        assert_eq!(dock_exclusive_zone(40), 78);
-        assert_eq!(dock_total_reserve(40), 78);
-        let pill_top_from_bottom = EDGE_DISTANCE + 40 + DOCK_PILL_CHROME_H;
-        assert_eq!(dock_total_reserve(40) - pill_top_from_bottom, DOCK_WINDOW_GAP);
-        // Upper clamp (64 -> 48) preserves full chrome + window gap; smaller icons shrink pill chrome proportionally.
+        // Default 48px icon: bottom pad = 5px, pill height = 48 + 16 = 64px, window gap = 8px.
+        assert_eq!(dock_exclusive_zone(48), 77);
+        assert_eq!(dock_total_reserve(48), 77);
+        let pill_top_from_bottom = EDGE_DISTANCE + 48 + DOCK_PILL_CHROME_H;
+        assert_eq!(dock_total_reserve(48) - pill_top_from_bottom, DOCK_WINDOW_GAP);
+        // Upper clamp (64 -> 56) preserves proportional chrome + window gap; smaller icons shrink pill chrome proportionally.
+        let m56 = DockFitMetrics::for_icon_size(56);
         assert_eq!(
             dock_exclusive_zone(64),
-            EDGE_DISTANCE + 48 + DOCK_PILL_CHROME_H + DOCK_WINDOW_GAP
+            EDGE_DISTANCE + m56.rest_pill_h.ceil() as i32 + DOCK_WINDOW_GAP
         );
         let m16 = DockFitMetrics::for_icon_size(16);
         assert_eq!(
             dock_exclusive_zone(16),
             EDGE_DISTANCE + m16.rest_pill_h.ceil() as i32 + DOCK_WINDOW_GAP
         );
-        assert!(dock_exclusive_zone(16) < dock_exclusive_zone(40));
+        assert!(dock_exclusive_zone(16) < dock_exclusive_zone(48));
     }
 
     #[test]
@@ -4092,7 +4129,7 @@ mod tests {
                 let mut prev_icon = MAX_BASE_ICON_SIZE;
                 let mut prev_pill_h = f64::INFINITY;
                 for item_count in [1usize, 8, 20, 34, 38, 45, 60, 80] {
-                    let m = fit_dock_metrics(mon_w, 40, item_count, sep_count);
+                    let m = fit_dock_metrics(mon_w, 48, item_count, sep_count);
                     assert!(
                         m.icon_size <= prev_icon,
                         "mon={mon_w} seps={sep_count} items={item_count}: icon {} > prev {prev_icon}",
@@ -4116,13 +4153,13 @@ mod tests {
         }
 
         // Exact user scenarios: 38 items + 2 separators on 1920px landscape and 1080px portrait.
-        let m1920 = fit_dock_metrics(1920, 40, 38, 2);
-        assert!(m1920.icon_size >= 36 && m1920.icon_size < 40);
+        let m1920 = fit_dock_metrics(1920, 48, 38, 2);
+        assert!(m1920.icon_size >= 40 && m1920.icon_size < 48);
         assert!(m1920.rest_pill_width(38, 2) < 1920.0);
         assert!(m1920.total_footprint_width(38, 2) <= 1920.0);
 
-        let m1080 = fit_dock_metrics(1080, 40, 38, 2);
-        assert!(m1080.icon_size < 24 && m1080.icon_size >= 16);
+        let m1080 = fit_dock_metrics(1080, 48, 38, 2);
+        assert!(m1080.icon_size >= 16 && m1080.icon_size < 28);
         assert!(m1080.spacing < DOCK_ITEM_SPACING);
         assert!(m1080.pill_pad_x < DOCK_PILL_PAD_X);
         assert!(m1080.border_radius < DOCK_BORDER_RADIUS);
@@ -4131,7 +4168,7 @@ mod tests {
 
     #[test]
     fn canvas_layout_scales_headroom_and_side_expansion_with_magnification() {
-        let m = DockFitMetrics::proportional(40);
+        let m = DockFitMetrics::proportional(48);
         let slots: Vec<(f64, bool)> = (0..10)
             .map(|_| (m.item_w, true))
             .chain(std::iter::once((m.sep_slot_w, false)))
@@ -4166,7 +4203,7 @@ mod tests {
             (1080, 60, 3, 2.5),
             (1280, 45, 2, 3.0),
         ] {
-            let m = fit_dock_metrics(mon_w, 40, item_count, sep_count);
+            let m = fit_dock_metrics(mon_w, 48, item_count, sep_count);
             let mut slots = Vec::with_capacity(item_count + sep_count);
             for i in 0..item_count {
                 if i == item_count - 1 && sep_count >= 1 {
@@ -4267,19 +4304,19 @@ mod tests {
     #[test]
     fn input_region_extends_through_bottom_edge_padding() {
         let st = MagAnimState {
-            eff_size: 40.0,
+            eff_size: 48.0,
             zoom: 2.0,
             canvas_w: 960.0,
-            canvas_h: 186.0,
+            canvas_h: 185.0,
             rest_pill: (200.0, 116.0, 560.0, 64.0),
             live_pill: (180.0, 116.0, 600.0, 64.0),
             mag_active: false,
             ..MagAnimState::default()
         };
-        // Transparent top headroom stays click-through while bottom 6px gap stays interactive.
-        assert_eq!(st.desired_input_rect(), (200, 116, 560, 70));
+        // Transparent top headroom stays click-through while bottom 5px gap stays interactive.
+        assert_eq!(st.desired_input_rect(), (200, 116, 560, 69));
         assert!(!st.is_pointer_in_zone(400.0, 80.0));
-        assert!(st.is_pointer_in_zone(400.0, 185.0));
+        assert!(st.is_pointer_in_zone(400.0, 184.0));
     }
 
     #[test]
@@ -4401,8 +4438,23 @@ mod tests {
         assert_eq!(unk.windows.len(), 1);
     }
 
+    #[test]
+    fn plan_dock_groups_ignores_shell_ui_toplevel_windows() {
+        let favs = vec!["org.ringo.FilesRs.desktop".to_string()];
+        let wins = vec![
+            make_win(20, "org.ringo.ShellUI"),
+            make_win(21, "org.ringo.ShellUISmoke"),
+            make_win(22, "org.ringo.Terminal"),
+        ];
+        let (_pinned, unpinned) = plan_dock_groups(&favs, &wins, sample_resolver, |s| {
+            Some(s.to_string())
+        });
+        assert_eq!(unpinned.len(), 1);
+        assert_eq!(unpinned[0].key, "org.ringo.Terminal");
+    }
+
     fn make_test_mag_state(zoom: f64) -> MagAnimState {
-        let m = DockFitMetrics::proportional(40);
+        let m = DockFitMetrics::proportional(48);
         let slots: Vec<(f64, bool)> = (0..5).map(|_| (m.item_w, true)).collect();
         let layout = compute_dock_canvas_layout(1920, m, zoom, &slots);
         let icon_rest_y = layout.rest_pill_y + m.pill_pad_top;
@@ -4542,7 +4594,7 @@ mod tests {
     }
 
     fn make_mixed_test_mag_state(zoom: f64) -> (MagAnimState, Vec<String>) {
-        let m = DockFitMetrics::proportional(40);
+        let m = DockFitMetrics::proportional(48);
         // 3 pinned, 1 separator, 2 unpinned, 1 separator, 1 trash
         let slots: Vec<(f64, bool)> = vec![
             (m.item_w, true),
@@ -4924,5 +4976,103 @@ mod tests {
         }
         assert!(settled);
         assert!(st.entries.iter().all(|e| e.tx.abs() < 0.01 && e.drop_ty.abs() < 0.01));
+    }
+
+    #[test]
+    fn dock_workarea_sizing_never_overlaps_left_bar_even_when_magnified() {
+        for &mon_w in &[800, 1080, 1280, 1920, 2560] {
+            let left_inset = dock_left_inset(mon_w);
+            let avail_w = dock_available_width(mon_w);
+            assert_eq!(left_inset, crate::panel::LEFT_BAR_WIDTH);
+            assert_eq!(avail_w, mon_w - crate::panel::LEFT_BAR_WIDTH);
+
+            for &(item_count, sep_count, zoom) in &[
+                (31usize, 1usize, 2.5),
+                (34, 2, 2.5),
+                (38, 2, 3.0),
+                (60, 3, 2.5),
+            ] {
+                let m = fit_dock_metrics(avail_w, 48, item_count, sep_count);
+                let mut slots = Vec::with_capacity(item_count + sep_count);
+                for i in 0..item_count {
+                    if i == item_count - 1 && sep_count >= 1 {
+                        slots.push((m.sep_slot_w, false));
+                    }
+                    if i == item_count.saturating_sub(5) && sep_count >= 2 {
+                        slots.push((m.sep_slot_w, false));
+                    }
+                    if i == item_count.saturating_sub(9) && sep_count >= 3 {
+                        slots.push((m.sep_slot_w, false));
+                    }
+                    slots.push((m.item_w, true));
+                }
+
+                let layout = compute_dock_canvas_layout(avail_w, m, zoom, &slots);
+                assert!(
+                    layout.canvas_w <= avail_w,
+                    "mon={mon_w} items={item_count}: canvas_w={} > avail_w={avail_w}",
+                    layout.canvas_w
+                );
+
+                let dock_x = left_inset + ((avail_w / 2) - (layout.canvas_w / 2));
+                assert!(
+                    dock_x >= crate::panel::LEFT_BAR_WIDTH,
+                    "mon={mon_w}: dock_x={dock_x} overlaps left bar"
+                );
+                assert!(
+                    dock_x + layout.canvas_w <= mon_w,
+                    "mon={mon_w}: dock right={} exceeds mon_w",
+                    dock_x + layout.canvas_w
+                );
+
+                let mut inputs = Vec::with_capacity(slots.len());
+                let mut cx = layout.row_start_x;
+                for &(sw, magnifies) in &slots {
+                    inputs.push(MagnifyItemInput {
+                        center: cx + sw * 0.5,
+                        length: sw,
+                        magnifies,
+                    });
+                    cx += sw + m.spacing;
+                }
+                let inner_pad = m.inner_pad();
+                for inp_cursor in inputs.iter().filter(|i| i.magnifies) {
+                    let out = compute_pulsar_magnification(
+                        &inputs,
+                        inp_cursor.center,
+                        m.icon_size as f64,
+                        layout.effective_zoom,
+                        PULSAR_MAGNIFY_EXTENT,
+                        PULSAR_MAGNIFY_CONVEXITY,
+                        layout.work_start,
+                        layout.work_end,
+                    );
+                    let mut min_left = f64::INFINITY;
+                    let mut max_right = f64::NEG_INFINITY;
+                    for (inp, o) in inputs.iter().zip(out.iter()) {
+                        let scale = if inp.magnifies {
+                            1.0 + (layout.effective_zoom - 1.0) * o.level
+                        } else {
+                            1.0
+                        };
+                        let half = (inp.length * scale) * 0.5;
+                        min_left = min_left.min(inp.center + o.translation - half);
+                        max_right = max_right.max(inp.center + o.translation + half);
+                    }
+                    let screen_left = dock_x as f64 + (min_left - inner_pad);
+                    let screen_right = dock_x as f64 + (max_right + inner_pad);
+                    assert!(
+                        screen_left >= crate::panel::LEFT_BAR_WIDTH as f64 + layout.hover_edge_margin - 0.5,
+                        "mon={mon_w} items={item_count} zoom={zoom}: screen_left={screen_left} < {}",
+                        crate::panel::LEFT_BAR_WIDTH as f64 + layout.hover_edge_margin
+                    );
+                    assert!(
+                        screen_right <= mon_w as f64 - layout.hover_edge_margin + 0.5,
+                        "mon={mon_w} items={item_count} zoom={zoom}: screen_right={screen_right} > {}",
+                        mon_w as f64 - layout.hover_edge_margin
+                    );
+                }
+            }
+        }
     }
 }

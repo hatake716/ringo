@@ -31,6 +31,13 @@ pub struct GtkMenuProps {
     pub unique_bus_name: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LauncherOrigin {
+    pub desktop_id: String,
+    pub monitor: String,
+    pub rect: RectI32,
+}
+
 #[derive(Debug, Clone)]
 pub struct WindowMeta {
     pub id: u64,
@@ -54,6 +61,7 @@ pub struct WindowMeta {
     pub ssd_enabled: bool,
     pub applied_ssd_h: i32,
     pub cached_steam_game_pid: Option<(u32, bool)>,
+    pub launcher_origin: Option<LauncherOrigin>,
 }
 
 impl WindowMeta {
@@ -80,6 +88,7 @@ impl WindowMeta {
             ssd_enabled: false,
             applied_ssd_h: 0,
             cached_steam_game_pid: None,
+            launcher_origin: None,
         }
     }
 }
@@ -158,7 +167,10 @@ impl RingoWindow {
             return false;
         }
         let app_id = self.app_id();
-        if rules::is_spotlight_window(&app_id) || rules::is_desktop_icons_window(&app_id) {
+        if rules::is_spotlight_window(&app_id)
+            || rules::is_desktop_icons_window(&app_id)
+            || rules::is_shell_ui_window(&app_id)
+        {
             return false;
         }
         match &self.kind {

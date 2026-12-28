@@ -512,6 +512,7 @@ impl MusicWindow {
             if let Some(fs) = fs_opt {
                 fs.set_active(true);
             }
+            window.add_css_class("fullscreen-player");
             root_stack.set_visible_child_name("fullscreen");
             if !window.is_fullscreen() {
                 self.inner.borrow_mut().we_fullscreened = true;
@@ -532,6 +533,7 @@ impl MusicWindow {
             if let Some(fs) = fs_opt {
                 fs.set_active(false);
             }
+            window.remove_css_class("fullscreen-player");
             root_stack.set_visible_child_name("main");
             if we_fs {
                 window.unfullscreen();
@@ -544,6 +546,9 @@ impl MusicWindow {
         let store = b.ctx.store();
         let connected = store.connected();
         b.offline.set_visible(!connected);
+        b.nav.set_opacity(if connected { 1.0 } else { 0.0 });
+        b.nav.set_sensitive(connected);
+        b.nav.set_can_target(connected);
         b.offline_socket.set_text(&b.ctx.client().socket_path());
         b.banner.set_revealed(connected && store.api() < 1);
     }

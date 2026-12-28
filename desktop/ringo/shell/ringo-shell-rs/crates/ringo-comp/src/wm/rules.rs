@@ -8,6 +8,8 @@ use ringo_ipc::RectI32;
 pub const SPOTLIGHT_APP_ID: &str = "org.nixos.Spotlight";
 pub const SPOTLIGHT_TOP_RATIO: f64 = 0.14;
 pub const DESKTOP_ICONS_APP_ID: &str = "org.ringo.DesktopIcons";
+pub const SHELL_UI_APP_ID: &str = "org.ringo.ShellUI";
+pub const SHELL_UI_SMOKE_APP_ID: &str = "org.ringo.ShellUISmoke";
 
 pub const VM_WINDOW_CLASSES: &[&str] = &["looking-glass-client", "googlebook-os"];
 pub const STEAM_GAME_PREFIX: &str = "steam_app_";
@@ -20,6 +22,11 @@ pub fn is_spotlight_window(app_id: &str) -> bool {
 pub fn is_desktop_icons_window(app_id: &str) -> bool {
     app_id.eq_ignore_ascii_case(DESKTOP_ICONS_APP_ID)
         || app_id.eq_ignore_ascii_case("ding-daemon")
+}
+
+pub fn is_shell_ui_window(app_id: &str) -> bool {
+    app_id.eq_ignore_ascii_case(SHELL_UI_APP_ID)
+        || app_id.eq_ignore_ascii_case(SHELL_UI_SMOKE_APP_ID)
 }
 
 pub fn is_steam_game_class(cls: &str) -> bool {
@@ -80,5 +87,8 @@ mod tests {
         assert!(is_vm_window_class("googlebook-os"));
         assert!(is_spotlight_window("org.nixos.Spotlight"));
         assert!(is_desktop_icons_window("org.ringo.DesktopIcons"));
+        assert!(is_shell_ui_window("org.ringo.ShellUI"));
+        assert!(is_shell_ui_window("org.ringo.ShellUISmoke"));
+        assert!(!is_shell_ui_window("org.ringo.Terminal"));
     }
 }

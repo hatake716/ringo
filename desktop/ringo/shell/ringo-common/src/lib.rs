@@ -1,6 +1,7 @@
 //! Shared Ringo desktop constants and contracts used across Rust workspaces.
 
 pub mod keybindings;
+pub mod weather;
 
 pub mod emblem {
     /// Canonical 20×20 unbitten Ringo emblem bitmap shared across
@@ -186,6 +187,26 @@ pub mod icon_style {
     }
 }
 
+pub mod widget_style {
+    pub const KEY: &str = "widget-style";
+    pub const DEFAULT: &str = "default";
+    pub const PIXEL_ART: &str = "pixel-art";
+
+    /// Normalizes a raw `widget-style` value to `"pixel-art"` or `"default"`.
+    pub fn normalize(raw: &str) -> &'static str {
+        if raw.trim().eq_ignore_ascii_case(PIXEL_ART) {
+            PIXEL_ART
+        } else {
+            DEFAULT
+        }
+    }
+
+    /// Returns `true` when `raw` selects the 16-bit pixel-art widget design.
+    pub fn is_pixel_art(raw: &str) -> bool {
+        normalize(raw) == PIXEL_ART
+    }
+}
+
 pub mod state {
     use std::path::{Path, PathBuf};
 
@@ -238,6 +259,104 @@ pub mod color {
     /// Formats `[r, g, b]` as lowercase `#rrggbb`.
     pub fn rgb_to_hex([r, g, b]: [u8; 3]) -> String {
         format!("#{r:02x}{g:02x}{b:02x}")
+    }
+
+    /// Converts `[r, g, b]` into `(h in 0..360, s in 0..=1, v in 0..=1)`.
+    pub fn rgb_to_hsv([r, g, b]: [u8; 3]) -> (f64, f64, f64) {
+        let rf = r as f64 / 255.0;
+        let gf = g as f64 / 255.0;
+        let bf = b as f64 / 255.0;
+        let mx = rf.max(gf).max(bf);
+        let mn = rf.min(gf).min(bf);
+        let d = mx - mn;
+        let mut h = if d == 0.0 {
+            0.0
+        } else if mx == rf {
+            ((gf - bf) / d).rem_euclid(6.0)
+        } else if mx == gf {
+            (bf - rf) / d + 2.0
+        } else {
+            (rf - gf) / d + 4.0
+        };
+        h *= 60.0;
+        let s = if mx == 0.0 { 0.0 } else { d / mx };
+        (h, s, mx)
+    }
+
+    /// Converts `(h, s, v)` back to `[r, g, b]` using round-ties-even rounding.
+    pub fn hsv_to_rgb(h: f64, s: f64, v: f64) -> [u8; 3] {
+        let h = h.rem_euclid(360.0);
+        let s = s.clamp(0.0, 1.0);
+        let v = v.clamp(0.0, 1.0);
+        let c = v * s;
+        let x = v * s * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
+        let m = v * (1.0 - s);
+        let (r, g, b) = if h < 60.0 {
+            (c, x, 0.0)
+        } else if h < 120.0 {
+            (x, c, 0.0)
+        } else if h < 180.0 {
+            (0.0, c, x)
+        } else if h < 240.0 {
+            (0.0, x, c)
+        } else if h < 300.0 {
+            (x, 0.0, c)
+        } else {
+            (c, 0.0, x)
+        };
+        [
+            ((r + m) * 255.0).round_ties_even().clamp(0.0, 255.0) as u8,
+            ((g + m) * 255.0).round_ties_even().clamp(0.0, 255.0) as u8,
+            ((b + m) * 255.0).round_ties_even().clamp(0.0, 255.0) as u8,
+        ]
+    }
+
+    fn hue_delta_deg(from: f64, to: f64) -> f64 {
+        let mut d = (to - from).rem_euclid(360.0);
+        if d > 180.0 {
+            d -= 360.0;
+        }
+        d
+    }
+
+    /// Builds a crisp 5-tone Icons8 `Color Pixels` palette synced to `accent_rgb`:
+    /// `[ink, shadow, accent, tint, paper]`.
+    pub fn icons8_accent_palette(accent_rgb: [u8; 3]) -> [[u8; 3]; 5] {
+        let (h, s, v) = rgb_to_hsv(accent_rgb);
+        let is_neutral = s < 0.08;
+        let s_hero = if is_neutral {
+            s.max(0.10)
+        } else {
+            s.clamp(0.55, 0.90)
+        };
+        let v_hero = v.clamp(0.68, 0.94);
+        let cool_dir = if is_neutral {
+            0.0
+        } else {
+            hue_delta_deg(h, 240.0).signum()
+        };
+        let warm_dir = if is_neutral {
+            0.0
+        } else {
+            hue_delta_deg(h, 50.0).signum()
+        };
+
+        let ink_raw = hsv_to_rgb(h + cool_dir * 14.0, (s_hero * 0.72).clamp(0.08, 0.75), 0.16);
+        let ink = [
+            (ink_raw[0] as f32 * 0.70 + 18.0 * 0.30).round().clamp(0.0, 255.0) as u8,
+            (ink_raw[1] as f32 * 0.70 + 18.0 * 0.30).round().clamp(0.0, 255.0) as u8,
+            (ink_raw[2] as f32 * 0.70 + 30.0 * 0.30).round().clamp(0.0, 255.0) as u8,
+        ];
+        let shadow = hsv_to_rgb(h + cool_dir * 8.0, (s_hero * 0.95).clamp(0.10, 0.92), 0.42);
+        let accent = hsv_to_rgb(h, s_hero, v_hero);
+        let tint = hsv_to_rgb(h + warm_dir * 6.0, (s_hero * 0.40).clamp(0.05, 0.45), 0.92);
+        let paper = [
+            (255.0 * 0.92 + accent_rgb[0] as f32 * 0.08).round().clamp(0.0, 255.0) as u8,
+            (255.0 * 0.92 + accent_rgb[1] as f32 * 0.08).round().clamp(0.0, 255.0) as u8,
+            (255.0 * 0.92 + accent_rgb[2] as f32 * 0.08).round().clamp(0.0, 255.0) as u8,
+        ];
+
+        [ink, shadow, accent, tint, paper]
     }
 }
 
@@ -475,7 +594,10 @@ pub mod manual_palette {
 mod tests {
     use std::path::Path;
 
-    use super::{color, emblem, icon_style, manual_palette, matugen, schemas, state};
+    use super::{
+        color, emblem, icon_style, manual_palette, matugen, notifications, schemas, state,
+        widget_style,
+    };
 
     #[test]
     fn icon_style_helpers_normalize_and_wrap() {
@@ -721,5 +843,34 @@ mod tests {
             notifications::app_settings_path("com-spotify-client"),
             "/org/gnome/desktop/notifications/application/com-spotify-client/"
         );
+    }
+
+    #[test]
+    fn widget_style_and_icons8_palette_contract() {
+        assert_eq!(widget_style::normalize("pixel-art"), widget_style::PIXEL_ART);
+        assert_eq!(widget_style::normalize(" PIXEL-ART "), widget_style::PIXEL_ART);
+        assert_eq!(widget_style::normalize("default"), widget_style::DEFAULT);
+        assert_eq!(widget_style::normalize("invalid"), widget_style::DEFAULT);
+        assert_eq!(widget_style::normalize(""), widget_style::DEFAULT);
+        assert!(widget_style::is_pixel_art("pixel-art"));
+        assert!(!widget_style::is_pixel_art("default"));
+
+        for rgb in [[0x35, 0x84, 0xe4], [0xe6, 0x2d, 0x42], [0x6f, 0x83, 0x96]] {
+            let (h, s, v) = color::rgb_to_hsv(rgb);
+            assert!((0.0..360.0).contains(&h));
+            let rt = color::hsv_to_rgb(h, s, v);
+            for i in 0..3 {
+                assert!(rgb[i].abs_diff(rt[i]) <= 1, "hsv roundtrip diff for {rgb:?} -> {rt:?}");
+            }
+
+            let pal = color::icons8_accent_palette(rgb);
+            let luma = |[r, g, b]: [u8; 3]| -> f64 {
+                0.2126 * (r as f64) + 0.7152 * (g as f64) + 0.0722 * (b as f64)
+            };
+            assert!(luma(pal[0]) < luma(pal[1]), "ink < shadow failed for {rgb:?}: {pal:?}");
+            assert!(luma(pal[1]) < luma(pal[2]), "shadow < accent failed for {rgb:?}: {pal:?}");
+            assert!(luma(pal[2]) < luma(pal[3]), "accent < tint failed for {rgb:?}: {pal:?}");
+            assert!(luma(pal[3]) < luma(pal[4]), "tint < paper failed for {rgb:?}: {pal:?}");
+        }
     }
 }

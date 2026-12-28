@@ -79,7 +79,7 @@ stdenvNoCC.mkDerivation {
     test -f "$schema_dir/gschemas.compiled"
     test -f "$desktop_dir/gschemas.compiled"
     test -f "$lg_dir/schemas/gschemas.compiled"
-    for key in appearance-auto dock-magnification-scale tiling-window-mode manual-accent-palette app-icon-style; do
+    for key in appearance-auto dock-magnification-scale tiling-window-mode manual-accent-palette app-icon-style widget-style; do
       grep -q "<key name=\"$key\"" "$desktop_dir/org.ringo.shell.extensions.desktop.gschema.xml"
     done
 

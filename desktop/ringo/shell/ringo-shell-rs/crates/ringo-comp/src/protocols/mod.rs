@@ -738,8 +738,42 @@ impl CompositorHandler for RingoState {
                     self.center_window_on_first_commit(&win);
                 }
                 if !is_desktop_icons_window(&app_id) {
+                    let is_transient = win
+                        .as_wayland()
+                        .and_then(|w| w.toplevel())
+                        .and_then(|t| t.parent())
+                        .is_some();
+                    let win_mon = win
+                        .meta
+                        .lock()
+                        .map(|m| m.monitor.clone())
+                        .unwrap_or_default();
+                    let existing_origin = win
+                        .meta
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.launcher_origin.clone());
+                    let launcher_origin = if let Some(origin) = existing_origin {
+                        Some(origin)
+                    } else {
+                        let resolved = self.consume_pending_launch_for_window(&win, is_transient);
+                        if let Some(ref origin) = resolved {
+                            if let Ok(mut m) = win.meta.lock() {
+                                m.launcher_origin = Some(origin.clone());
+                            }
+                        }
+                        resolved
+                    };
                     let kind = if is_spotlight_window(&app_id) {
                         WindowAnimKind::SpotlightMap
+                    } else if let Some(ref origin) = launcher_origin {
+                        if self.rect_belongs_to_output(&win_mon, origin.rect) {
+                            WindowAnimKind::LauncherOpen { from: origin.rect }
+                        } else if tiling_mode_win {
+                            WindowAnimKind::TilingMap
+                        } else {
+                            WindowAnimKind::Map
+                        }
                     } else if tiling_mode_win {
                         WindowAnimKind::TilingMap
                     } else {
@@ -1010,14 +1044,14 @@ impl XdgShellHandler for RingoState {
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
-        if !self.tiling.settings.tiling_window_mode {
-            if let Some(id) = self
-                .windows
-                .iter()
-                .find(|w| w.wl_surface().as_ref() == Some(surface.wl_surface()))
-                .map(|w| w.id)
-            {
-                self.apply_tile_state(id, ringo_ipc::TiledState::None);
+        if let Some(win) = self
+            .windows
+            .iter()
+            .find(|w| w.wl_surface().as_ref() == Some(surface.wl_surface()))
+            .cloned()
+        {
+            if !self.tiling.settings.tiling_window_mode || !self.is_auto_tile_candidate(&win) {
+                self.apply_tile_state(win.id, ringo_ipc::TiledState::None);
             }
         }
         surface.send_configure();
@@ -1210,6 +1244,15 @@ impl XdgDecorationHandler for RingoState {
     }
 }
 
+fn layer_surface_arrange_priority(namespace: &str) -> u8 {
+    match namespace {
+        "ringo-glass-panel" => 0,
+        "ringo-glass-left-bar" => 1,
+        "ringo-glass-corner" => 2,
+        _ => 3,
+    }
+}
+
 impl WlrLayerShellHandler for RingoState {
     fn shell_state(&mut self) -> &mut WlrLayerShellState {
         &mut self.layer_shell_state
@@ -1231,28 +1274,21 @@ impl WlrLayerShellHandler for RingoState {
         };
         let layer_surf = LayerSurface::new(surface, namespace.clone());
         let mut map = layer_map_for_output(&out);
+        let new_prio = layer_surface_arrange_priority(&namespace);
         let mut reordered: Vec<LayerSurface> = Vec::new();
-        if namespace == "ringo-glass-panel" || namespace == "ringo-glass-left-bar" {
-            // Keep canonical Layer::Top order on each output:
-            //   1. "ringo-glass-panel" (owns full top width 0..W, 0..32)
-            //   2. "ringo-glass-left-bar" (sits flush below top panel at 0..32, 32..H)
-            //   3. "ringo-glass-corner" (topmost concave fillet at 31..52, 31..52)
-            let include_left = namespace == "ringo-glass-panel";
-            if include_left {
-                reordered.extend(
-                    self.layer_surfaces
-                        .iter()
-                        .filter(|(o, _, ns)| o == &out && ns == "ringo-glass-left-bar")
-                        .map(|(_, ls, _)| ls.clone()),
-                );
-            }
+        if new_prio < 3 {
+            // Keep canonical outer-edge arrangement order on each output so exclusive zones
+            // never depend on map order or get subtracted by bottom Dock (`Layer::Overlay`):
+            //   0. "ringo-glass-panel" (owns full top width 0..W, 0..28)
+            //   1. "ringo-glass-left-bar" (sits flush below top panel at 0..28, 28..H)
+            //   2. "ringo-glass-corner" (topmost concave fillet at 27..48, 27..48)
+            //   3. All other layers (preserving relative intra-layer Z-order)
             reordered.extend(
-                self.layer_surfaces
-                    .iter()
-                    .filter(|(o, _, ns)| o == &out && ns == "ringo-glass-corner")
-                    .map(|(_, ls, _)| ls.clone()),
+                map.layers()
+                    .filter(|ls| layer_surface_arrange_priority(ls.namespace()) > new_prio)
+                    .cloned(),
             );
-            for ls in &reordered {
+            for ls in reordered.iter().rev() {
                 map.unmap_layer(ls);
             }
             let _ = map.map_layer(&layer_surf);
@@ -1265,7 +1301,16 @@ impl WlrLayerShellHandler for RingoState {
         map.arrange();
         drop(map);
         for ls in &reordered {
-            ls.layer_surface().send_pending_configure();
+            let initial_configure_sent = with_states(ls.wl_surface(), |states| {
+                states
+                    .data_map
+                    .get::<LayerSurfaceData>()
+                    .map(|d| d.lock().unwrap().initial_configure_sent)
+            })
+            .unwrap_or(false);
+            if initial_configure_sent {
+                ls.layer_surface().send_pending_configure();
+            }
         }
         tracing::debug!("mapped layer surface {namespace} on output {}", out.name());
         self.layer_surfaces.push((out, layer_surf, namespace));
@@ -1652,21 +1697,49 @@ impl XdgActivationHandler for RingoState {
         token_data: XdgActivationTokenData,
         surface: WlSurface,
     ) {
+        let launcher_origin = self.consume_pending_launch_by_token(token.as_str());
         self.xdg_activation_state.remove_token(&token);
         self.xdg_activation_state
             .retain_tokens(|_, d| d.timestamp.elapsed() < std::time::Duration::from_secs(30));
 
-        let Some(id) = self
+        let Some((id, app_id, first_committed, win_mon)) = self
             .windows
             .iter()
             .find(|w| w.wl_surface().as_ref() == Some(&surface))
-            .map(|w| w.id)
+            .map(|w| {
+                let (committed, mon) = w
+                    .meta
+                    .lock()
+                    .map(|m| (m.first_buffer_committed, m.monitor.clone()))
+                    .unwrap_or((false, String::new()));
+                (w.id, w.app_id(), committed, mon)
+            })
         else {
             return;
         };
 
+        if let Some(ref origin) = launcher_origin {
+            if let Some(win) = self.windows.iter().find(|w| w.id == id) {
+                if let Ok(mut meta) = win.meta.lock() {
+                    meta.launcher_origin = Some(origin.clone());
+                }
+            }
+        }
+
         if self.should_grant_activation(&token_data, id) {
             self.focus_window(id);
+            if let Some(origin) = launcher_origin {
+                if first_committed
+                    && !self.animations.is_window_launcher_opening(id)
+                    && !is_spotlight_window(&app_id)
+                    && !is_desktop_icons_window(&app_id)
+                    && self.rect_belongs_to_output(&win_mon, origin.rect)
+                {
+                    self.animations
+                        .start_window(id, WindowAnimKind::LauncherOpen { from: origin.rect }, None);
+                    self.needs_redraw = true;
+                }
+            }
         } else {
             tracing::debug!(
                 target_window = id,
@@ -4785,8 +4858,8 @@ mod tests {
         );
         assert_eq!(state.workspaces.active_row(), 0);
 
-        // Scrolling right of the 32px left bar or inside top 32px menu bar must not switch rows.
-        state.pointer_location = (32.0, 400.0).into();
+        // Scrolling right of the 28px left bar or inside top 28px menu bar must not switch rows.
+        state.pointer_location = (28.0, 400.0).into();
         crate::input::process_pointer_axis_values(
             &mut state,
             AxisSource::Wheel,
@@ -4826,9 +4899,9 @@ mod tests {
                         &mut state,
                         2,
                         7,
-                        32,
+                        28,
                         0,
-                        32,
+                        28,
                         "ringo-glass-left-bar",
                     );
                 let (_, _, _, panel_events) = client
@@ -4838,8 +4911,8 @@ mod tests {
                         2,
                         13,
                         0,
-                        32,
-                        32,
+                        28,
+                        28,
                         "ringo-glass-panel",
                     );
                 let resized = client.ack_layer_surface_reconfigure(
@@ -4850,7 +4923,7 @@ mod tests {
                     left_vp_id,
                     &panel_events,
                 );
-                assert_eq!(resized, (32, 1048));
+                assert_eq!(resized, (28, 1052));
             } else {
                 client.create_mapped_layer_surface_with_exclusive_zone(
                     &mut display,
@@ -4858,8 +4931,8 @@ mod tests {
                     2,
                     13,
                     0,
-                    32,
-                    32,
+                    28,
+                    28,
                     "ringo-glass-panel",
                 );
                 client.create_mapped_layer_surface_with_exclusive_zone(
@@ -4867,9 +4940,9 @@ mod tests {
                     &mut state,
                     2,
                     7,
-                    32,
+                    28,
                     0,
-                    32,
+                    28,
                     "ringo-glass-left-bar",
                 );
             }
@@ -4882,7 +4955,7 @@ mod tests {
                 21,
                 21,
                 -1,
-                (31, 0, 0, 31),
+                (27, 0, 0, 27),
                 "ringo-glass-corner",
             );
             let _ = surf_corner;
@@ -4907,25 +4980,261 @@ mod tests {
 
             assert_eq!(
                 panel_geo,
-                smithay::utils::Rectangle::new((0, 0).into(), (1920, 32).into()),
+                smithay::utils::Rectangle::new((0, 0).into(), (1920, 28).into()),
                 "left_first={left_first}: top panel must span full width at y=0"
             );
             assert_eq!(
                 left_geo,
-                smithay::utils::Rectangle::new((0, 32).into(), (32, 1048).into()),
+                smithay::utils::Rectangle::new((0, 28).into(), (28, 1052).into()),
                 "left_first={left_first}: left bar must sit flush below top panel"
             );
             assert_eq!(
                 corner_geo,
-                smithay::utils::Rectangle::new((31, 31).into(), (21, 21).into()),
-                "left_first={left_first}: corner fillet must sit at (31, 31, 21, 21)"
+                smithay::utils::Rectangle::new((27, 27).into(), (21, 21).into()),
+                "left_first={left_first}: corner fillet must sit at (27, 27, 21, 21)"
             );
             assert_eq!(panel_geo.loc.y + panel_geo.size.h, left_geo.loc.y);
             assert_eq!(
                 state.output_workarea(&dp2),
-                ringo_ipc::RectI32::new(32, 32, 1888, 1048),
-                "left_first={left_first}: workarea must exclude exact 32px top and left bars"
+                ringo_ipc::RectI32::new(28, 28, 1892, 1052),
+                "left_first={left_first}: workarea must exclude exact 28px top and left bars"
             );
+        }
+    }
+
+    #[test]
+    fn left_bar_stays_full_height_and_disjoint_from_dock_in_any_map_order() {
+        // Case A: Dock and Control Center (Layer::Overlay = 3) map BEFORE left bar, panel, and corner (Layer::Top = 2).
+        {
+            let (mut display, _el, mut state) = init_test_compositor();
+            let mut client = TestWaylandClient::connect(&mut display, &mut state);
+            let dp2 = state.output_by_name("DP-2").unwrap();
+
+            // Dock: Layer::Overlay = 3, anchor = Bottom = 2, 1892x140, ez = 77.
+            let (_dock_surf, _dock_ls_id, _dock_vp_id, _) = client
+                .create_mapped_layer_surface_with_exclusive_zone(
+                    &mut display,
+                    &mut state,
+                    3,
+                    2,
+                    1892,
+                    140,
+                    77,
+                    "ringo-glass-dock",
+                );
+            // Control Center: Layer::Overlay = 3, anchor = Top | Right = 9, 360x420, ez = -1.
+            client.create_mapped_layer_surface_with_exclusive_zone(
+                &mut display,
+                &mut state,
+                3,
+                9,
+                360,
+                420,
+                -1,
+                "ringo-glass-control-center",
+            );
+
+            // Now left bar maps: Layer::Top = 2, anchor = Top|Bottom|Left = 7, 28x0, ez = 28.
+            let (left_surf, left_ls_id, left_vp_id, _) = client
+                .create_mapped_layer_surface_with_exclusive_zone(
+                    &mut display,
+                    &mut state,
+                    2,
+                    7,
+                    28,
+                    0,
+                    28,
+                    "ringo-glass-left-bar",
+                );
+            // Panel maps: Layer::Top = 2, anchor = Top|Left|Right = 13, 0x28, ez = 28.
+            let (_, _, _, panel_events) = client
+                .create_mapped_layer_surface_with_exclusive_zone(
+                    &mut display,
+                    &mut state,
+                    2,
+                    13,
+                    0,
+                    28,
+                    28,
+                    "ringo-glass-panel",
+                );
+            let resized = client.ack_layer_surface_reconfigure(
+                &mut display,
+                &mut state,
+                left_surf,
+                left_ls_id,
+                left_vp_id,
+                &panel_events,
+            );
+            assert_eq!(resized, (28, 1052));
+
+            // Corner fillet maps: Layer::Top = 2, anchor = Top|Left = 5, 21x21, ez = -1, margin (27, 0, 0, 27).
+            client.create_mapped_layer_surface_with_exclusive_zone_and_margin(
+                &mut display,
+                &mut state,
+                2,
+                5,
+                21,
+                21,
+                -1,
+                (27, 0, 0, 27),
+                "ringo-glass-corner",
+            );
+
+            let map = layer_map_for_output(&dp2);
+            let panel_ls = map
+                .layers_on(Layer::Top)
+                .find(|ls| ls.namespace() == "ringo-glass-panel")
+                .expect("panel layer surface");
+            let left_ls = map
+                .layers_on(Layer::Top)
+                .find(|ls| ls.namespace() == "ringo-glass-left-bar")
+                .expect("left bar layer surface");
+            let corner_ls = map
+                .layers_on(Layer::Top)
+                .find(|ls| ls.namespace() == "ringo-glass-corner")
+                .expect("corner fillet layer surface");
+            let dock_ls = map
+                .layers_on(Layer::Overlay)
+                .find(|ls| ls.namespace() == "ringo-glass-dock")
+                .expect("dock layer surface");
+            let panel_geo = map.layer_geometry(panel_ls).expect("panel geo");
+            let left_geo = map.layer_geometry(left_ls).expect("left geo");
+            let corner_geo = map.layer_geometry(corner_ls).expect("corner geo");
+            let dock_geo = map.layer_geometry(dock_ls).expect("dock geo");
+            let overlay_order: Vec<String> = map
+                .layers_on(Layer::Overlay)
+                .map(|ls| ls.namespace().to_string())
+                .collect();
+            drop(map);
+
+            assert_eq!(
+                panel_geo,
+                smithay::utils::Rectangle::new((0, 0).into(), (1920, 28).into())
+            );
+            assert_eq!(
+                left_geo,
+                smithay::utils::Rectangle::new((0, 28).into(), (28, 1052).into())
+            );
+            assert_eq!(
+                corner_geo,
+                smithay::utils::Rectangle::new((27, 27).into(), (21, 21).into())
+            );
+            assert_eq!(
+                dock_geo,
+                smithay::utils::Rectangle::new((28, 940).into(), (1892, 140).into())
+            );
+            assert!(dock_geo.loc.x >= 28 && dock_geo.loc.x + dock_geo.size.w <= 1920);
+            assert_eq!(
+                state.output_workarea(&dp2),
+                ringo_ipc::RectI32::new(28, 28, 1892, 975)
+            );
+            assert_eq!(
+                overlay_order,
+                vec![
+                    "ringo-glass-dock".to_string(),
+                    "ringo-glass-control-center".to_string()
+                ]
+            );
+        }
+
+        // Case B: Normal map order (panel, left_bar, corner, dock), then destroy & remap panel.
+        {
+            let (mut display, _el, mut state) = init_test_compositor();
+            let mut client = TestWaylandClient::connect(&mut display, &mut state);
+            let dp2 = state.output_by_name("DP-2").unwrap();
+
+            let (panel_surf, panel_ls_id, _panel_vp_id, _) = client
+                .create_mapped_layer_surface_with_exclusive_zone(
+                    &mut display,
+                    &mut state,
+                    2,
+                    13,
+                    0,
+                    28,
+                    28,
+                    "ringo-glass-panel",
+                );
+            let (left_surf, left_ls_id, left_vp_id, _) = client
+                .create_mapped_layer_surface_with_exclusive_zone(
+                    &mut display,
+                    &mut state,
+                    2,
+                    7,
+                    28,
+                    0,
+                    28,
+                    "ringo-glass-left-bar",
+                );
+            client.create_mapped_layer_surface_with_exclusive_zone_and_margin(
+                &mut display,
+                &mut state,
+                2,
+                5,
+                21,
+                21,
+                -1,
+                (27, 0, 0, 27),
+                "ringo-glass-corner",
+            );
+            client.create_mapped_layer_surface_with_exclusive_zone(
+                &mut display,
+                &mut state,
+                3,
+                2,
+                1892,
+                140,
+                77,
+                "ringo-glass-dock",
+            );
+
+            // Destroy panel (simulating hidePanel / toggle_user_hidden).
+            let mut destroy_wire = Vec::new();
+            TestWaylandClient::push_msg(&mut destroy_wire, panel_ls_id, 7, &[]); // zwlr_layer_surface_v1.destroy
+            TestWaylandClient::push_msg(&mut destroy_wire, panel_surf, 0, &[]); // wl_surface.destroy
+            client.send_words(&mut display, &mut state, &destroy_wire);
+            let _ = client.drain_raw_events();
+
+            // Remap panel while dock and left_bar remain mapped.
+            let (_, _, _, remap_events) = client
+                .create_mapped_layer_surface_with_exclusive_zone(
+                    &mut display,
+                    &mut state,
+                    2,
+                    13,
+                    0,
+                    28,
+                    28,
+                    "ringo-glass-panel",
+                );
+            let resized = client.ack_layer_surface_reconfigure(
+                &mut display,
+                &mut state,
+                left_surf,
+                left_ls_id,
+                left_vp_id,
+                &remap_events,
+            );
+            assert_eq!(resized, (28, 1052));
+
+            let map = layer_map_for_output(&dp2);
+            let left_ls = map
+                .layers_on(Layer::Top)
+                .find(|ls| ls.namespace() == "ringo-glass-left-bar")
+                .expect("left bar layer surface");
+            let dock_ls = map
+                .layers_on(Layer::Overlay)
+                .find(|ls| ls.namespace() == "ringo-glass-dock")
+                .expect("dock layer surface");
+            let left_geo = map.layer_geometry(left_ls).expect("left geo");
+            let dock_geo = map.layer_geometry(dock_ls).expect("dock geo");
+            drop(map);
+
+            assert_eq!(
+                left_geo,
+                smithay::utils::Rectangle::new((0, 28).into(), (28, 1052).into())
+            );
+            assert!(dock_geo.loc.x >= 28 && dock_geo.loc.x + dock_geo.size.w <= 1920);
         }
     }
 
@@ -5025,5 +5334,146 @@ mod tests {
                 .is_none(),
             "Selecting a card in AllWorkspaces must zoom directly without sideways/vertical slide"
         );
+    }
+
+    #[test]
+    fn shell_ui_widget_editor_window_stays_floating_and_moves_freely_across_edges_and_monitors() {
+        use smithay::backend::input::ButtonState;
+
+        let (mut display, _el, mut state) = init_dual_monitor_test_compositor();
+        state.tiling.settings.tiling_window_mode = true;
+        let mut client = TestWaylandClient::connect(&mut display, &mut state);
+
+        let dp2 = state.output_by_name("DP-2").unwrap();
+        let dp3 = state.output_by_name("DP-3").unwrap();
+        let wa_dp2 = state.output_workarea(&dp2);
+        let ws_dp2 = state.workspace_for_output("DP-2");
+        let ws_dp3 = state.workspace_for_output("DP-3");
+
+        // Map an existing normal window on DP-2; in tiling mode it occupies the full workarea.
+        state.pointer_location = (400.0, 300.0).into();
+        let (win_tiled, _) = client.create_mapped_toplevel(&mut display, &mut state, 900, 900);
+        let tiled_rect_before = state
+            .windows
+            .iter()
+            .find(|w| w.id == win_tiled)
+            .unwrap()
+            .meta
+            .lock()
+            .unwrap()
+            .tiled_rect;
+        assert_eq!(tiled_rect_before, Some(wa_dp2));
+
+        // Map a floating ShellUI window (Widget Editor) on DP-2.
+        let (win_editor, _, _) = client.create_mapped_toplevel_detailed(
+            &mut display,
+            &mut state,
+            820,
+            460,
+            Some("org.ringo.ShellUI"),
+            None,
+        );
+
+        let editor_rw = state.windows.iter().find(|w| w.id == win_editor).unwrap().clone();
+        assert!(!editor_rw.has_ssd(), "ShellUI CSD window must not receive SSD");
+        assert!(!state.is_auto_tile_candidate(&editor_rw));
+        let editor_meta = editor_rw.meta.lock().unwrap().clone();
+        assert!(!editor_meta.is_tiled);
+        assert_eq!(editor_meta.tiled, ringo_ipc::TiledState::None);
+        assert_eq!(editor_meta.last_rect.width, 820);
+        assert_eq!(editor_meta.last_rect.height, 460);
+        assert_eq!(
+            editor_meta.last_rect.x,
+            wa_dp2.x + (wa_dp2.width - 820) / 2
+        );
+        assert_eq!(
+            editor_meta.last_rect.y,
+            wa_dp2.y + (wa_dp2.height - 460) / 2
+        );
+        // Existing tiled window on DP-2 must remain undisturbed.
+        assert_eq!(
+            state
+                .windows
+                .iter()
+                .find(|w| w.id == win_tiled)
+                .unwrap()
+                .meta
+                .lock()
+                .unwrap()
+                .tiled_rect,
+            Some(wa_dp2)
+        );
+
+        // Drag near the left/top edge of DP-2: must stay at exact dropped coordinates (no edge tiling or snap-back).
+        let start_ptr = (
+            editor_meta.last_rect.x as f64 + 120.0,
+            editor_meta.last_rect.y as f64 + 24.0,
+        );
+        state.pointer_location = start_ptr.into();
+        state.start_window_move_grab(win_editor, start_ptr.into());
+        assert!(state.tiling.drag.is_none(), "non-auto-tile window must not trigger tiling drag previews");
+
+        let edge_ptr = (wa_dp2.x as f64 + 4.0, wa_dp2.y as f64 + 8.0);
+        let dx1 = (edge_ptr.0 - start_ptr.0).round() as i32;
+        let dy1 = (edge_ptr.1 - start_ptr.1).round() as i32;
+        state.pointer_location = edge_ptr.into();
+        crate::input::update_pointer_focus(&mut state, 10);
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 20);
+
+        let after_edge = editor_rw.meta.lock().unwrap().clone();
+        assert_eq!(after_edge.monitor, "DP-2");
+        assert_eq!(after_edge.workspace, ws_dp2);
+        assert_eq!(after_edge.tiled, ringo_ipc::TiledState::None);
+        assert_eq!(
+            after_edge.last_rect,
+            RectI32::new(
+                editor_meta.last_rect.x + dx1,
+                editor_meta.last_rect.y + dy1,
+                820,
+                460,
+            )
+        );
+
+        // Drag onto DP-3 and release: must land freely on DP-3 without tiling or disturbing DP-2.
+        let start_ptr2 = (
+            after_edge.last_rect.x as f64 + 120.0,
+            after_edge.last_rect.y as f64 + 24.0,
+        );
+        state.pointer_location = start_ptr2.into();
+        state.start_window_move_grab(win_editor, start_ptr2.into());
+        let dp3_ptr = (2400.0, 260.0);
+        let dx2 = (dp3_ptr.0 - start_ptr2.0).round() as i32;
+        let dy2 = (dp3_ptr.1 - start_ptr2.1).round() as i32;
+        state.pointer_location = dp3_ptr.into();
+        crate::input::update_pointer_focus(&mut state, 30);
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 40);
+
+        let after_dp3 = editor_rw.meta.lock().unwrap().clone();
+        assert_eq!(after_dp3.monitor, "DP-3");
+        assert_eq!(after_dp3.workspace, ws_dp3);
+        assert!(!after_dp3.is_tiled);
+        assert_eq!(after_dp3.tiled, ringo_ipc::TiledState::None);
+        assert_eq!(
+            after_dp3.last_rect,
+            RectI32::new(
+                after_edge.last_rect.x + dx2,
+                after_edge.last_rect.y + dy2,
+                820,
+                460,
+            )
+        );
+        assert_eq!(
+            state
+                .windows
+                .iter()
+                .find(|w| w.id == win_tiled)
+                .unwrap()
+                .meta
+                .lock()
+                .unwrap()
+                .tiled_rect,
+            Some(wa_dp2)
+        );
+        let _ = dp3;
     }
 }

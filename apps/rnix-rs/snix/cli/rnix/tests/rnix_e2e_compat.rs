@@ -1743,3 +1743,217 @@ in derivation {{
     );
     assert_eq!(String::from_utf8_lossy(&eval_out.stdout).trim(), "297");
 }
+
+#[test]
+fn test_e2e_nix_store_load_db_dump_db_and_register_validity() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    install_all_symlinks(&bin_dir);
+    let store_root = tmp.path().join("store-root");
+    let store_str = store_root.to_str().unwrap();
+
+    let run_with_stdin = |exe: &Path, args: &[&str], input: &[u8]| -> Output {
+        let mut child = Command::new(exe)
+            .args(args)
+            .current_dir(tmp.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn command");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input)
+            .expect("failed to write stdin");
+        let out = child.wait_with_output().expect("failed to wait on command");
+        assert!(
+            out.status.success(),
+            "command failed: {} {:?}\nstdout:\n{}\nstderr:\n{}",
+            exe.display(),
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    // Create two valid store entries on disk with deterministic NAR contents
+    let sp_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-reg-dep";
+    let sp_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-reg-app";
+    let sp_drv = "cccccccccccccccccccccccccccccccc-reg-app.drv";
+    let path_a_disk = store_root.join("nix/store").join(sp_a);
+    let path_b_disk = store_root.join("nix/store").join(sp_b);
+    std::fs::create_dir_all(&path_a_disk).unwrap();
+    std::fs::create_dir_all(&path_b_disk).unwrap();
+    std::fs::write(path_a_disk.join("dep.txt"), b"dep-content").unwrap();
+    std::fs::write(path_b_disk.join("app.txt"), b"app-content").unwrap();
+
+    let sp_a_abs = format!("/nix/store/{sp_a}");
+    let sp_b_abs = format!("/nix/store/{sp_b}");
+    let sp_drv_abs = format!("/nix/store/{sp_drv}");
+
+    // Compute exact NAR size + sha256 using `nix-store --dump` + `sha2` / `nix-hash`
+    let dump_a = run_cmd(
+        &bin_dir.join("nix-store"),
+        &["--dump", path_a_disk.to_str().unwrap()],
+        tmp.path(),
+        &[],
+    );
+    let size_a = dump_a.stdout.len() as u64;
+    let hash_a_hex = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(&dump_a.stdout);
+        data_encoding::HEXLOWER.encode(&h.finalize())
+    };
+    let hash_b_b32 = {
+        let out = run_cmd(
+            &bin_dir.join("nix-hash"),
+            &["--type", "sha256", "--base32", path_b_disk.to_str().unwrap()],
+            tmp.path(),
+            &[],
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let dump_b = run_cmd(
+        &bin_dir.join("nix-store"),
+        &["--dump", path_b_disk.to_str().unwrap()],
+        tmp.path(),
+        &[],
+    );
+    let size_b = dump_b.stdout.len() as u64;
+
+    // 1. Test `nix-store --load-db` with mixed hex + nixbase32 hashes and empty/non-empty deriver
+    let reg_payload = format!(
+        "{sp_b_abs}\nsha256:{hash_b_b32}\n{size_b}\n{sp_drv_abs}\n2\n{sp_a_abs}\n{sp_b_abs}\n{sp_a_abs}\nsha256:{hash_a_hex}\n{size_a}\n\n0\n"
+    );
+    run_with_stdin(
+        &bin_dir.join("nix-store"),
+        &["--store", store_str, "--load-db"],
+        reg_payload.as_bytes(),
+    );
+
+    let reqs = run_cmd(
+        &bin_dir.join("nix-store"),
+        &["--store", store_str, "-q", "--requisites", &sp_b_abs],
+        tmp.path(),
+        &[],
+    );
+    let reqs_s = String::from_utf8_lossy(&reqs.stdout);
+    assert!(reqs_s.contains(&sp_a_abs), "missing dep in requisites: {reqs_s}");
+    assert!(reqs_s.contains(&sp_b_abs), "missing app in requisites: {reqs_s}");
+
+    let q_hash = run_cmd(
+        &bin_dir.join("nix-store"),
+        &["--store", store_str, "-q", "--hash", &sp_b_abs],
+        tmp.path(),
+        &[],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&q_hash.stdout).trim(),
+        format!("sha256:{hash_b_b32}")
+    );
+
+    let q_size = run_cmd(
+        &bin_dir.join("nix-store"),
+        &["--store", store_str, "-q", "--size", &sp_b_abs],
+        tmp.path(),
+        &[],
+    );
+    assert_eq!(String::from_utf8_lossy(&q_size.stdout).trim(), size_b.to_string());
+
+    // 2. Test `--dump-db` round-trip and idempotent `--load-db` without `--reregister`
+    let dump_db = run_cmd(
+        &bin_dir.join("nix-store"),
+        &["--store", store_str, "--dump-db"],
+        tmp.path(),
+        &[],
+    );
+    let dump_db_s = String::from_utf8_lossy(&dump_db.stdout);
+    assert!(dump_db_s.contains(&sp_a_abs), "dump-db missing sp_a: {dump_db_s}");
+    assert!(dump_db_s.contains(&sp_b_abs), "dump-db missing sp_b: {dump_db_s}");
+    assert!(
+        dump_db_s.contains(&format!("sha256:{hash_a_hex}")),
+        "dump-db missing hex hash: {dump_db_s}"
+    );
+
+    // Modify size in payload to ensure idempotent --load-db skips already-valid paths
+    let dup_payload = format!("{sp_a_abs}\nsha256:{hash_a_hex}\n999999\n\n0\n");
+    run_with_stdin(
+        &bin_dir.join("nix-store"),
+        &["--store", store_str, "--load-db"],
+        dup_payload.as_bytes(),
+    );
+    let q_size_a = run_cmd(
+        &bin_dir.join("nix-store"),
+        &["--store", store_str, "-q", "--size", &sp_a_abs],
+        tmp.path(),
+        &[],
+    );
+    assert_eq!(String::from_utf8_lossy(&q_size_a.stdout).trim(), size_a.to_string());
+
+    // 3. Test `--register-validity` computing hash/size on disk without `--hash-given`,
+    //    and updating via `--register-validity --hash-given --reregister`
+    let store_root2 = tmp.path().join("store-root2");
+    let store2_str = store_root2.to_str().unwrap();
+    let path_a2_disk = store_root2.join("nix/store").join(sp_a);
+    std::fs::create_dir_all(&path_a2_disk).unwrap();
+    std::fs::write(path_a2_disk.join("dep.txt"), b"dep-content").unwrap();
+
+    let reg_no_hash = format!("{sp_a_abs}\n\n0\n");
+    run_with_stdin(
+        &bin_dir.join("nix-store"),
+        &["--store", store2_str, "--register-validity"],
+        reg_no_hash.as_bytes(),
+    );
+    let q_size_a2 = run_cmd(
+        &bin_dir.join("nix-store"),
+        &["--store", store2_str, "-q", "--size", &sp_a_abs],
+        tmp.path(),
+        &[],
+    );
+    assert_eq!(String::from_utf8_lossy(&q_size_a2.stdout).trim(), size_a.to_string());
+
+    let rereg_payload = format!("{sp_a_abs}\nsha256:{hash_a_hex}\n12345\n{sp_drv_abs}\n0\n");
+    run_with_stdin(
+        &bin_dir.join("nix-store"),
+        &[
+            "--store",
+            store2_str,
+            "--register-validity",
+            "--hash-given",
+            "--reregister",
+        ],
+        rereg_payload.as_bytes(),
+    );
+    let q_size_a2_after = run_cmd(
+        &bin_dir.join("nix-store"),
+        &["--store", store2_str, "-q", "--size", &sp_a_abs],
+        tmp.path(),
+        &[],
+    );
+    assert_eq!(String::from_utf8_lossy(&q_size_a2_after.stdout).trim(), "12345");
+
+    // 4. Test `nix-env -p <profile> --set <symlink>` canonicalization
+    let prof_dir = tmp.path().join("profiles");
+    let profile = prof_dir.join("system");
+    let symlink_target = tmp.path().join("current-system");
+    std::os::unix::fs::symlink(&path_b_disk, &symlink_target).unwrap();
+    run_cmd(
+        &bin_dir.join("nix-env"),
+        &[
+            "-p",
+            profile.to_str().unwrap(),
+            "--set",
+            symlink_target.to_str().unwrap(),
+        ],
+        tmp.path(),
+        &[],
+    );
+    let gen1_target = std::fs::read_link(prof_dir.join("system-1-link")).unwrap();
+    assert_eq!(gen1_target, std::fs::canonicalize(&path_b_disk).unwrap());
+}

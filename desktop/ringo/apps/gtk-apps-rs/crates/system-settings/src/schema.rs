@@ -115,8 +115,8 @@ pub const SIDEBAR_ORDER: &[&str] = &[
 
 pub fn search_aliases(panel_id: &str) -> &'static str {
     match panel_id {
-        "appearance" => "ダーク ライト 自動 テーマ 壁紙 wallpaper dark light auto 透明度 透過 Liquid Glass アクセントカラー 手動 カラーコード neovim colorscheme アプリアイコン アイコン ピクセルアート ドット絵 16bit icon pixel art キャッシュ 削除 解放 cache clear",
-        "control-center" => "メニューバー 時計 秒 曜日 バッテリー 残量 ノッチ notch ぼかし ガラス blur Liquid Glass モニター タブ ダッシュボード トレイ リセット clock battery",
+        "appearance" => "ダーク ライト 自動 テーマ 壁紙 wallpaper dark light auto 透明度 透過 Liquid Glass アクセントカラー 手動 カラーコード neovim colorscheme アプリアイコン アイコン ピクセルアート ドット絵 16bit icon pixel art キャッシュ 削除 解放 cache clear ウィジェット widget ウィジェットデザイン",
+        "control-center" => "メニューバー 時計 日付 曜日 バッテリー 残量 天気 天気予報 地域 都市 場所 weather location ノッチ notch ぼかし ガラス blur Liquid Glass モニター タブ ダッシュボード トレイ リセット clock battery",
         "desktop" => "ドック 拡大 倍率 アイコン ズーム magnification zoom dock",
         "display" | "displays" => "画面 解像度 拡大 縮小 モニター resolution display 配置 ドラッグ 位置 並び替え マルチモニター 4台",
         "sound" => "音量 入力 出力 マイク スピーカー 詳細 デバイス 構成 プロファイル ポート アプリ 警告音 ベル サウンドテーマ 効果音 volume microphone profile alert bell",
@@ -264,7 +264,7 @@ pub const PANELS: &[PanelDef] = &[
             },
             GroupDef {
                 title: "Space",
-                description: Some("GNOME / Mutter 互換キーです（Ringo シェルでは全モニター共通でスペース数を自動管理します）"),
+                description: Some("互換設定です（Ringo シェルでは全モニター共通でスペース数を自動管理します）"),
                 rows: &[
                     RowDef::Bool {
                         schema: "org.gnome.mutter",

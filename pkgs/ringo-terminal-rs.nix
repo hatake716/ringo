@@ -29,6 +29,7 @@
 let
   ringoSchemas = localPackages.ringo-schemas;
   glassSchemaDir = "${ringoSchemas}/share/gnome-shell/extensions/desktop@ringo.local/schemas";
+  lgSchemaDir = "${ringoSchemas}/share/gnome-shell/extensions/liquid-glass@ringo.local/schemas";
   appId = "org.ringo.Terminal";
   assetsDir = ../desktop/ringo/apps/ringo-terminal-rs/assets;
   checkFontsConf = makeFontsConf {
@@ -139,6 +140,7 @@ FISHEOF
       --set-default DISABLE_LSFGVK 1 \
       --set-default DISABLE_LSFGVK_DUAL_GPU 1 \
       --set RINGO_DESKTOP_SCHEMA_DIR ${glassSchemaDir} \
+      --set RINGO_LIQUID_GLASS_SCHEMA_DIR ${lgSchemaDir} \
       --set RINGO_TERMINAL_RESOURCES_DIR "$out/share/ringo-terminal" \
       "''${gappsWrapperArgs[@]}"
   '';

@@ -426,14 +426,42 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertIn(".ringo-notch-apps-btn", ui_style)
         self.assertIn("popover.ringo-notch-popover > contents", ui_style)
 
-        # Confirm widgets D&D/auto-align, 4-monitor DisplayConfig, graph view, software UI, terminal tabbar/state, youtube-theme, and x-viewer Liquid Glass are baked into ISO flake-src
+        # Confirm widgets D&D/auto-align, pixel-art defaults, 4-monitor DisplayConfig, graph view, software UI, terminal tabbar/state, youtube-theme, and x-viewer Liquid Glass are baked into ISO flake-src
+        dconf_defaults_txt = (
+            src_dir / "desktop" / "ringo" / "ui" / "dconf-defaults.nix"
+        ).read_text(encoding="utf-8")
+        for expected_default in [
+            'color-scheme = "prefer-dark";',
+            'gtk-theme = "Ringo-Dark";',
+            'icon-theme = "Ringo-Icons-Dark";',
+            "glass-tint = 0.61;",
+            'widget-style = "pixel-art";',
+            'app-icon-style = "pixel-art";',
+            "auto-align = true;",
+            "app-launcher-default",
+            '"width":756.0,"height":368.0',
+            '"org.nixos.Spotlight.desktop"',
+            '"org.ringo.Terminal.desktop"',
+            '"org.nixos.SystemSettings.desktop"',
+            '"io.github.hatake716.SystemManager.desktop"',
+            '"org.ringo.FilesRs.desktop"',
+        ]:
+            self.assertIn(expected_default, dconf_defaults_txt)
+        self.assertTrue(
+            (src_dir / "desktop" / "ringo" / "wallpapers" / "wp6260480-earthbound-minimalist-art-wallpapers.png").is_file()
+        )
         widgets_schema = (
             src_dir / "desktop" / "ringo" / "extensions" / "ringo-desktop" / "schemas"
             / "org.ringo.shell.extensions.desktop.widgets.gschema.xml"
         ).read_text(encoding="utf-8")
         self.assertIn("auto-align", widgets_schema)
+        self.assertIn("app-launcher-default", widgets_schema)
+        self.assertIn("<default>true</default>", widgets_schema)
         ui_widgets = (shell_crates / "ringo-ui" / "src" / "widgets.rs").read_text(encoding="utf-8")
         self.assertIn("auto_arrange_monitor_widgets", ui_widgets)
+        self.assertIn("compute_display_widget_rects", ui_widgets)
+        self.assertTrue((shell_crates / "ringo-ui" / "src" / "pixel_widgets.rs").is_file())
+        self.assertTrue((shell_crates / "ringo-ui" / "src" / "app_launcher_widget.rs").is_file())
         displays_rs = (
             src_dir / "desktop" / "ringo" / "apps" / "gtk-apps-rs" / "crates"
             / "system-settings" / "src" / "displays.rs"

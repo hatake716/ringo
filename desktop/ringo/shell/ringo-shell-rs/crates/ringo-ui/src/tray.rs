@@ -1,5 +1,8 @@
 //! Pure-Rust `org.kde.StatusNotifierWatcher` / `org.freedesktop.StatusNotifierWatcher` +
-//! `com.canonical.dbusmenu` Liquid Glass system tray for `ringo-shell-ui`.
+//! `com.canonical.dbusmenu` Liquid Glass tray indicator helper for `ringo-shell-ui`.
+//!
+//! All SNI system tray icons are hosted inside the Notch Control tab's Tray Indicator card
+//! rather than the top menu bar.
 //!
 //! Features:
 //! - Deadlock-free async `RegisterStatusNotifierItem` (returns immediately before probing
@@ -13,17 +16,15 @@
 //! - Preserves open popovers across unrelated tray updates & live-reloads `custom-icons`
 
 use gtk::prelude::*;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::zvariant::{OwnedValue, Value};
 
 use crate::sysinfo;
 
@@ -153,8 +154,16 @@ pub fn snapshot_custom_icons() -> HashMap<String, (String, String)> {
         .unwrap_or_default()
 }
 
-/// Builds a clickable mirrored tray button and its managed DBusMenu popover reusing the
-/// same icon loader and click handlers as the top menu bar tray.
+/// Replaces the in-memory SNI tray snapshot and bumps revision (used by `--desktop-smoke-test`).
+pub fn set_items_for_smoke_test(items: Vec<TrayItem>) {
+    if let Ok(mut st) = SHARED_TRAY.lock() {
+        st.items = items;
+        bump_revision_locked(&mut st);
+    }
+}
+
+/// Builds a clickable tray indicator button and its managed DBusMenu popover for the Notch
+/// Control tab reusing the shared SNI icon loader and click handlers.
 pub fn build_mirrored_tray_button(
     item: &TrayItem,
     custom_icons: &HashMap<String, (String, String)>,
@@ -163,6 +172,9 @@ pub fn build_mirrored_tray_button(
     let btn = gtk::Button::new();
     btn.add_css_class("ringo-tray-btn");
     btn.add_css_class("ringo-notch-header-btn");
+    if needs_attention {
+        btn.add_css_class("ringo-tray-attention");
+    }
     btn.set_has_frame(false);
 
     let img = load_tray_icon_widget(item, custom_icons, needs_attention);
@@ -250,67 +262,10 @@ pub fn reload_custom_icons() {
     }
 }
 
-fn ensure_custom_icons_loaded() {
+/// Ensures `org.ringo.shell.extensions.appindicator` `custom-icons` are loaded at least once.
+pub fn ensure_custom_icons_loaded() {
     if !CUSTOM_ICONS_LOADED.load(Ordering::SeqCst) {
         reload_custom_icons();
-    }
-}
-
-pub struct TrayManager {
-    pub container: gtk::Box,
-    popovers: Rc<RefCell<Vec<gtk::Popover>>>,
-}
-
-impl TrayManager {
-    pub fn new(start_watcher: bool) -> Self {
-        let container = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        container.add_css_class("ringo-tray");
-        let popovers: Rc<RefCell<Vec<gtk::Popover>>> = Rc::new(RefCell::new(Vec::new()));
-
-        ensure_custom_icons_loaded();
-        if start_watcher {
-            ensure_watcher_started();
-        }
-
-        let weak_container = container.downgrade();
-        let pops_ref = Rc::clone(&popovers);
-        let mut last_rev: u64 = u64::MAX;
-        glib::timeout_add_local(Duration::from_millis(250), move || {
-            let Some(mgr_container) = weak_container.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            let rev = TRAY_REV.load(Ordering::Relaxed);
-            if rev != last_rev {
-                // Keep open menus alive instead of destroying them on unrelated item updates.
-                if pops_ref.borrow().iter().any(|p| p.is_visible()) {
-                    return glib::ControlFlow::Continue;
-                }
-                last_rev = rev;
-                let items = SHARED_TRAY
-                    .lock()
-                    .map(|s| s.items.clone())
-                    .unwrap_or_default();
-                let overrides = CUSTOM_ICONS
-                    .lock()
-                    .map(|m| m.clone())
-                    .unwrap_or_default();
-                rebuild_tray_box(&mgr_container, &pops_ref, &items, &overrides);
-            }
-            glib::ControlFlow::Continue
-        });
-
-        Self {
-            container,
-            popovers,
-        }
-    }
-}
-
-impl Drop for TrayManager {
-    fn drop(&mut self) {
-        for pop in self.popovers.borrow_mut().drain(..) {
-            pop.unparent();
-        }
     }
 }
 
@@ -392,79 +347,6 @@ fn load_tray_icon_widget(
 
     img.set_pixel_size(16);
     img
-}
-
-fn rebuild_tray_box(
-    container: &gtk::Box,
-    popovers: &Rc<RefCell<Vec<gtk::Popover>>>,
-    items: &[TrayItem],
-    custom_icons: &HashMap<String, (String, String)>,
-) {
-    for pop in popovers.borrow_mut().drain(..) {
-        pop.unparent();
-    }
-    while let Some(c) = container.first_child() {
-        container.remove(&c);
-    }
-
-    for item in items {
-        if item.status.eq_ignore_ascii_case("Passive") {
-            continue;
-        }
-        let needs_attention = item.status.eq_ignore_ascii_case("NeedsAttention");
-
-        let btn = gtk::Button::new();
-        btn.add_css_class("ringo-tray-btn");
-        btn.set_has_frame(false);
-
-        let img = load_tray_icon_widget(item, custom_icons, needs_attention);
-        btn.set_child(Some(&img));
-        if let Some(tip) = item.effective_tooltip() {
-            btn.set_tooltip_text(Some(tip));
-        }
-
-        let pop = gtk::Popover::new();
-        pop.add_css_class("ringo-menu-popover");
-        pop.set_has_arrow(false);
-        pop.set_parent(&btn);
-        popovers.borrow_mut().push(pop.clone());
-
-        let item_l = item.clone();
-        let pop_l = pop.clone();
-        btn.connect_clicked(move |_| {
-            if pop_l.is_visible() {
-                pop_l.popdown();
-                return;
-            }
-            open_tray_item_menu_or_activate(&item_l, &pop_l, false);
-        });
-
-        let rclick = gtk::GestureClick::builder().button(3).build();
-        let item_r = item.clone();
-        let pop_r = pop;
-        rclick.connect_pressed(move |_, _, _, _| {
-            if pop_r.is_visible() {
-                pop_r.popdown();
-                return;
-            }
-            open_tray_item_menu_or_activate(&item_r, &pop_r, true);
-        });
-        btn.add_controller(rclick);
-
-        let mclick = gtk::GestureClick::builder().button(2).build();
-        let item_m = item.clone();
-        mclick.connect_pressed(move |_, _, _, _| {
-            trigger_sni_method(
-                item_m.bus_name.clone(),
-                item_m.object_path.clone(),
-                item_m.interface_name.clone(),
-                "SecondaryActivate",
-            );
-        });
-        btn.add_controller(mclick);
-
-        container.append(&btn);
-    }
 }
 
 fn open_tray_item_menu_or_activate(item: &TrayItem, pop: &gtk::Popover, is_context: bool) {

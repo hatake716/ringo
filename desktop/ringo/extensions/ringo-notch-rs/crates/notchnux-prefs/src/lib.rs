@@ -9,8 +9,8 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use notchnux_core::config::{
-    BlurConfig, ConfigStore, BLUR_PRESETS, BLUR_RADIUS_MAX, BLUR_RADIUS_MIN, FEATURE_DEFS,
-    TAB_DEFS,
+    preset_index_for, BlurConfig, ConfigStore, BLUR_PRESETS, BLUR_RADIUS_MAX, BLUR_RADIUS_MIN,
+    FEATURE_DEFS, TAB_DEFS, WEATHER_PRESETS,
 };
 use notchnux_core::i18n::{self, tr};
 
@@ -114,20 +114,54 @@ pub extern "C" fn notchnux_prefs_fill_window(
 pub fn fill_preferences_window(window: &adw::PreferencesWindow) {
     let config = Rc::new(RefCell::new(ConfigStore::new()));
 
-    // ---- General (Blur, Monitor, Tabs, Features, Tray Mirror, About) ----
+    // ---- General (Blur, Monitor, Tabs, Features, About) ----
     let page1 = adw::PreferencesPage::builder()
         .title(tr_markup("General"))
         .icon_name("preferences-system-symbolic")
         .build();
 
+    build_weather_group(&page1, &config);
     build_blur_group(&page1, &config);
     build_monitor_group(&page1, &config);
     build_tabs_group(&page1, &config);
     build_features_group(&page1, &config);
-    build_tray_mirror_group(&page1, &config);
     build_about_group(&page1, window, &config);
 
     window.add(&page1);
+}
+
+fn build_weather_group(page: &adw::PreferencesPage, config: &Rc<RefCell<ConfigStore>>) {
+    let grp = adw::PreferencesGroup::builder()
+        .title(tr_markup("Weather Forecast"))
+        .description(tr_markup(
+            "Set the region shared by the Notch calendar weather panel and desktop weather widget.",
+        ))
+        .build();
+
+    let cur = config.borrow().weather_location();
+    let custom_idx = preset_index_for(&cur);
+    let mut labels: Vec<String> = WEATHER_PRESETS.iter().map(|p| p.label.to_string()).collect();
+    if custom_idx.is_none() {
+        labels.push(format!("{}: {}", tr("Custom"), cur.name));
+    }
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let model = gtk::StringList::new(&refs);
+    let sel_idx = custom_idx.unwrap_or(WEATHER_PRESETS.len()) as u32;
+
+    let row = adw::ComboRow::builder()
+        .title(tr_markup("Region"))
+        .model(&model)
+        .selected(sel_idx)
+        .build();
+    let cfg = config.clone();
+    row.connect_selected_notify(move |r| {
+        let idx = r.selected() as usize;
+        if let Some(p) = WEATHER_PRESETS.get(idx) {
+            cfg.borrow_mut().set_weather_location(&p.to_location());
+        }
+    });
+    grp.add(&row);
+    page.add(&grp);
 }
 
 fn build_blur_group(page: &adw::PreferencesPage, config: &Rc<RefCell<ConfigStore>>) {
@@ -406,7 +440,7 @@ fn build_tabs_group(page: &adw::PreferencesPage, config: &Rc<RefCell<ConfigStore
 fn build_features_group(page: &adw::PreferencesPage, config: &Rc<RefCell<ConfigStore>>) {
     let grp = adw::PreferencesGroup::builder()
         .title(tr_markup("Features & Panel Integration"))
-        .description(tr_markup("Enable or disable individual pill indicators, tray mirroring, and top-bar hiding."))
+        .description(tr_markup("Enable or disable individual pill indicators and top-bar hiding."))
         .build();
 
     for f in FEATURE_DEFS {
@@ -426,36 +460,6 @@ fn build_features_group(page: &adw::PreferencesPage, config: &Rc<RefCell<ConfigS
     page.add(&grp);
 }
 
-fn build_tray_mirror_group(page: &adw::PreferencesPage, config: &Rc<RefCell<ConfigStore>>) {
-    let items = config.borrow().tray_mirror_items();
-    let grp = adw::PreferencesGroup::builder()
-        .title(tr_markup("Mirrored Tray Items"))
-        .description(tr_markup("Select which top-bar status items appear inside the System tab mirror."))
-        .build();
-
-    if items.is_empty() {
-        let info = adw::ActionRow::builder()
-            .title(tr_markup("No external indicators published yet"))
-            .subtitle(tr_markup("Enable Mirror top-bar indicators and open the System tab once to discover indicators."))
-            .build();
-        grp.add(&info);
-    } else {
-        for item in items {
-            let row = adw::SwitchRow::builder()
-                .title(markup(&item.label))
-                .active(config.borrow().is_tray_mirror_enabled(&item.id))
-                .build();
-            let cfg = config.clone();
-            let id = item.id.clone();
-            row.connect_active_notify(move |r| {
-                cfg.borrow_mut().set_tray_mirror_enabled(&id, r.is_active());
-            });
-            grp.add(&row);
-        }
-    }
-    page.add(&grp);
-}
-
 #[allow(deprecated)]
 fn build_about_group(
     page: &adw::PreferencesPage,
@@ -463,14 +467,8 @@ fn build_about_group(
     config: &Rc<RefCell<ConfigStore>>,
 ) {
     let grp = adw::PreferencesGroup::builder()
-        .title(tr_markup("About NotchNux"))
+        .title(tr_markup("Reset"))
         .build();
-
-    let ver = adw::ActionRow::builder()
-        .title(tr_markup("Version"))
-        .subtitle("1.3.0 (Rust)")
-        .build();
-    grp.add(&ver);
 
     let reset_row = adw::ActionRow::builder()
         .title(tr_markup("Reset Settings to Defaults"))
@@ -497,11 +495,18 @@ fn build_about_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use notchnux_core::config::WeatherLocation;
 
     #[test]
     fn presets_and_defs_are_complete() {
-        assert_eq!(TAB_DEFS.len(), 5);
-        assert_eq!(FEATURE_DEFS.len(), 14);
+        assert_eq!(TAB_DEFS.len(), 3);
+        assert_eq!(
+            TAB_DEFS.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec!["calendar", "system", "notifications"]
+        );
+        assert_eq!(FEATURE_DEFS.len(), 13);
         assert!(!BLUR_PRESETS.is_empty());
+        assert_eq!(WEATHER_PRESETS.len(), 55);
+        assert_eq!(WeatherLocation::default().name, "東京");
     }
 }

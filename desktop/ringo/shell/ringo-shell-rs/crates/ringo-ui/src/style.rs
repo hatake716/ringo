@@ -247,6 +247,10 @@ pub fn build_css_with_notch(
     high_contrast: bool,
     notch: &NotchStyleConfig,
 ) -> String {
+    let panel_h = crate::panel::PANEL_HEIGHT;
+    let left_bar_w = crate::panel::LEFT_BAR_WIDTH;
+    let inner_r = crate::panel::INNER_CORNER_RADIUS;
+    let panel_hairline_x = left_bar_w + inner_r;
     let is_light = mode == AppearanceMode::Light;
     let base_glass = if is_light { GLASS_RGB_LIGHT } else { GLASS_RGB_DARK };
     let base_dock = if is_light { DOCK_RGB_LIGHT } else { DOCK_RGB_DARK };
@@ -436,6 +440,42 @@ pub fn build_css_with_notch(
     let weather_rgb = if is_light { [35u8, 87, 134] } else { [25u8, 62, 99] };
     let weather_bg = rgba(weather_rgb, (0.72 + 0.26 * lg.desktop_widget_tint).clamp(0.72, 0.98));
 
+    let pixel_accent_rgb = parse_hex_rgb(&accent).unwrap_or([0x35, 0x84, 0xe4]);
+    let pixel_pal = ringo_common::color::icons8_accent_palette(pixel_accent_rgb);
+    let pixel_accent_fg = if is_light {
+        rgb_to_hex(pixel_pal[1])
+    } else {
+        rgb_to_hex(pixel_pal[3])
+    };
+    let pixel_fg = if is_light {
+        rgb_to_hex(pixel_pal[0])
+    } else {
+        rgb_to_hex(pixel_pal[4])
+    };
+    let pixel_fg_muted = if is_light {
+        rgba(pixel_pal[0], 0.72)
+    } else {
+        rgba(pixel_pal[4], 0.76)
+    };
+    let pixel_entry_a = if high_contrast {
+        1.0
+    } else if is_light {
+        glass_surface_alpha(lg.desktop_widget_tint, 0.24, 0.92)
+    } else {
+        glass_surface_alpha(lg.desktop_widget_tint, 0.22, 0.78)
+    };
+    let pixel_entry_bg = if is_light {
+        rgba([255, 255, 255], pixel_entry_a)
+    } else {
+        rgba(pixel_pal[0], pixel_entry_a)
+    };
+    let pixel_border_a = if high_contrast {
+        1.0
+    } else {
+        glass_surface_alpha(lg.desktop_widget_tint, 0.58, 1.0)
+    };
+    let pixel_border = rgba(pixel_pal[0], pixel_border_a);
+
     let cc_bg = rgba(eff_glass, cc_a);
     let nc_bg = rgba(eff_glass, nc_a);
     let menu_bg = rgba(eff_glass, menu_a);
@@ -446,6 +486,11 @@ pub fn build_css_with_notch(
         "rgba(255, 255, 255, 0.24)"
     };
     let dialog_bg = rgba(eff_glass, (0.86 + 0.10 * t_shared).clamp(0.86, 0.96));
+    let widget_editor_bg = if high_contrast {
+        rgba(eff_glass, 1.0)
+    } else {
+        dialog_bg.clone()
+    };
     let accent_soft = parse_hex_rgb(&accent)
         .map(|rgb| rgba(rgb, if is_light { 0.18 } else { 0.28 }))
         .unwrap_or_else(|| "rgba(10, 132, 255, 0.22)".to_string());
@@ -458,6 +503,9 @@ pub fn build_css_with_notch(
     let notch_slider_hover_border = rgba(notch_accent_rgb, 0.82);
     let notch_slider_hover_glow = rgba(notch_accent_rgb, 0.30);
     let hover_subtle = if is_light { "rgba(0, 0, 0, 0.07)" } else { "rgba(255, 255, 255, 0.10)" };
+    let we_bar_bg = if is_light { "rgba(0, 0, 0, 0.030)" } else { "rgba(255, 255, 255, 0.040)" };
+    let we_seg_bg = if is_light { "rgba(0, 0, 0, 0.055)" } else { "rgba(255, 255, 255, 0.070)" };
+    let we_sep = if is_light { "rgba(0, 0, 0, 0.090)" } else { "rgba(255, 255, 255, 0.110)" };
     let light_accent_pill = parse_hex_rgb(&accent)
         .map(|rgb| rgb_to_hex(mix_rgb(rgb, [255, 255, 255], if is_light && !matugen.active { 0.28 } else { 0.0 })))
         .unwrap_or_else(|| accent.clone());
@@ -506,7 +554,7 @@ window.ringo-layer > fixed {{
     outline: none;
 }}
 
-/* ---- Top Menu Bar & Left Workspace Bar (32px seamless L-bar) ---- */
+/* ---- Top Menu Bar & Left Workspace Bar ({panel_h}px seamless L-bar) ---- */
 .ringo-panel-wrap,
 .ringo-left-bar-wrap {{
     background: transparent;
@@ -520,36 +568,30 @@ window.ringo-layer > fixed {{
     border: none;
     border-radius: 0;
     color: {panel_fg};
-    padding: 0 10px;
-    min-height: 32px;
+    padding: 0 8px;
+    min-height: {panel_h}px;
     font-family: "Geist", "IBM Plex Sans JP", "Noto Sans CJK JP", sans-serif;
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 500;
     box-shadow: inset 0 -1px 0 rgba({er}, {eg}, {eb}, 0.08);
 }}
 
-/* When joined to the 32px left workspace bar and 20px macOS squircle inner corner fillet,
-   start the horizontal hairline at x=52px (32 + 20) using the same background-image pipeline
+/* When joined to the {left_bar_w}px left workspace bar and {inner_r}px macOS squircle inner corner fillet,
+   start the horizontal hairline at x={panel_hairline_x}px ({left_bar_w} + {inner_r}) using the same background-image pipeline
    as .ringo-left-bar.has-top-bar so the rim meets the fillet seamlessly. */
 .ringo-panel.has-left-bar {{
-    padding: 0 10px 0 0;
+    padding: 0 8px 0 0;
     box-shadow: none;
     background-image: linear-gradient(
         to right,
         transparent 0px,
-        transparent 52px,
-        rgba({er}, {eg}, {eb}, 0.08) 52px,
+        transparent {panel_hairline_x}px,
+        rgba({er}, {eg}, {eb}, 0.08) {panel_hairline_x}px,
         rgba({er}, {eg}, {eb}, 0.08) 100%
     );
     background-size: 100% 1px;
     background-position: left bottom;
     background-repeat: no-repeat;
-}}
-
-.ringo-panel.has-left-bar menubutton.ringo-panel-logo-btn > button {{
-    min-width: 28px;
-    padding: 0;
-    margin: 3px 2px;
 }}
 
 .ringo-panel label {{
@@ -567,28 +609,38 @@ window.ringo-layer > fixed {{
     background: transparent;
     background-image: none;
     border: none;
-    border-radius: 6px;
+    border-radius: 5px;
     color: {panel_fg};
-    padding: 0 8px;
-    min-height: 24px;
-    min-width: 24px;
+    padding: 0 6px;
+    min-height: 22px;
+    min-width: 20px;
     margin: 3px 0;
     box-shadow: none;
     transition: background-color 120ms ease;
 }}
 
 .ringo-panel menubutton.ringo-panel-logo-btn > button {{
-    padding: 0 9px;
+    padding: 0 7px;
+    min-width: 22px;
+    min-height: 22px;
+    margin: 3px 0;
 }}
 
-.ringo-panel button.ringo-panel-icon-btn,
-.ringo-panel .ringo-tray button.ringo-tray-btn {{
-    padding: 0 6px;
-    min-width: 24px;
+.ringo-panel.has-left-bar menubutton.ringo-panel-logo-btn > button {{
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0;
+    margin: 3px;
+}}
+
+.ringo-panel button.ringo-panel-icon-btn {{
+    padding: 0 5px;
+    min-width: 16px;
 }}
 
 .ringo-panel button.ringo-panel-clock-btn {{
-    padding: 0 8px;
+    padding: 0 6px;
+    min-width: 0;
 }}
 
 .ringo-panel button:hover,
@@ -627,8 +679,7 @@ window.ringo-layer > fixed {{
 .ringo-panel.macos-panel-dark image,
 .ringo-panel.macos-panel-dark .ringo-panel-glyph,
 .ringo-panel.macos-panel-dark button,
-.ringo-panel.macos-panel-dark menubutton > button,
-.ringo-panel.macos-panel-dark .ringo-app-title {{
+.ringo-panel.macos-panel-dark menubutton > button {{
     color: rgba(0, 0, 0, 0.85);
     text-shadow: none;
 }}
@@ -646,8 +697,7 @@ window.ringo-layer > fixed {{
 .ringo-panel.macos-panel-light image,
 .ringo-panel.macos-panel-light .ringo-panel-glyph,
 .ringo-panel.macos-panel-light button,
-.ringo-panel.macos-panel-light menubutton > button,
-.ringo-panel.macos-panel-light .ringo-app-title {{
+.ringo-panel.macos-panel-light menubutton > button {{
     color: #ffffff;
     text-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
 }}
@@ -660,7 +710,7 @@ window.ringo-layer > fixed {{
     box-shadow: none;
 }}
 
-/* ---- Left-edge Vertical Workspace Scroll Bar (32px wide, matching top menu bar) ---- */
+/* ---- Left-edge Vertical Workspace Scroll Bar ({left_bar_w}px wide, matching top menu bar) ---- */
 .ringo-left-bar {{
     background-color: {panel_bg};
     background-image: linear-gradient(
@@ -674,16 +724,16 @@ window.ringo-layer > fixed {{
     border: none;
     border-radius: 0;
     box-shadow: none;
-    min-width: 32px;
-    padding: 8px 0;
+    min-width: {left_bar_w}px;
+    padding: 6px 0;
 }}
 
 .ringo-left-bar.has-top-bar {{
     background-image: linear-gradient(
         to bottom,
         transparent 0px,
-        transparent 20px,
-        rgba({er}, {eg}, {eb}, 0.08) 20px,
+        transparent {inner_r}px,
+        rgba({er}, {eg}, {eb}, 0.08) {inner_r}px,
         rgba({er}, {eg}, {eb}, 0.08) 100%
     );
     background-size: 1px 100%;
@@ -692,19 +742,19 @@ window.ringo-layer > fixed {{
 }}
 
 .ringo-left-bar-rows {{
-    padding: 4px 0;
+    padding: 2px 0;
 }}
 
 button.ringo-left-bar-row-btn {{
     background-color: transparent;
     background-image: none;
     border: none;
-    border-radius: 10px;
+    border-radius: 8px;
     box-shadow: none;
     outline: none;
-    min-width: 24px;
-    min-height: 20px;
-    padding: 3px 0;
+    min-width: 22px;
+    min-height: 18px;
+    padding: 2px 0;
 }}
 
 button.ringo-left-bar-row-btn:focus,
@@ -716,23 +766,23 @@ button.ringo-left-bar-row-btn:focus-visible {{
 }}
 
 .ringo-left-bar-pill {{
-    min-width: 6px;
-    min-height: 12px;
+    min-width: 5px;
+    min-height: 10px;
     border-radius: 999px;
     background-color: rgba(128, 128, 136, 0.45);
     transition: all 140ms ease-out;
 }}
 
 button.ringo-left-bar-row-btn:hover .ringo-left-bar-pill {{
-    min-width: 8px;
-    min-height: 16px;
+    min-width: 6px;
+    min-height: 14px;
     background-color: rgba(128, 128, 136, 0.72);
 }}
 
 button.ringo-left-bar-row-btn.active .ringo-left-bar-pill,
 .ringo-left-bar-pill.active {{
-    min-width: 8px;
-    min-height: 22px;
+    min-width: 6px;
+    min-height: 18px;
     background-color: {accent};
 }}
 
@@ -752,24 +802,96 @@ button.ringo-left-bar-row-btn.active .ringo-left-bar-pill,
     background-color: rgba(0, 0, 0, 0.62);
 }}
 
+/* ---- Top Menu Bar Horizontal Workspace Dot Indicators ---- */
+.ringo-top-bar-spaces {{
+    padding: 0 2px;
+    margin-left: 10px;
+}}
+
+.ringo-panel button.ringo-top-bar-space-btn,
+.ringo-panel.macos-panel-dark button.ringo-top-bar-space-btn,
+.ringo-panel.macos-panel-light button.ringo-top-bar-space-btn {{
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 8px;
+    box-shadow: none;
+    outline: none;
+    min-width: 18px;
+    min-height: 22px;
+    padding: 0 2px;
+    margin: 3px 0;
+}}
+
+.ringo-panel button.ringo-top-bar-space-btn:hover,
+.ringo-panel button.ringo-top-bar-space-btn:active,
+.ringo-panel button.ringo-top-bar-space-btn:checked,
+.ringo-panel button.ringo-top-bar-space-btn:focus,
+.ringo-panel button.ringo-top-bar-space-btn:focus-visible,
+.ringo-panel.macos-panel-dark button.ringo-top-bar-space-btn:hover,
+.ringo-panel.macos-panel-dark button.ringo-top-bar-space-btn:active,
+.ringo-panel.macos-panel-light button.ringo-top-bar-space-btn:hover,
+.ringo-panel.macos-panel-light button.ringo-top-bar-space-btn:active {{
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+}}
+
+.ringo-top-bar-pill {{
+    min-width: 10px;
+    min-height: 5px;
+    border-radius: 999px;
+    background-color: rgba(128, 128, 136, 0.45);
+    transition: all 140ms ease-out;
+}}
+
+.ringo-panel.macos-panel-light .ringo-top-bar-pill {{
+    background-color: rgba(255, 255, 255, 0.42);
+}}
+
+.ringo-panel.macos-panel-dark .ringo-top-bar-pill {{
+    background-color: rgba(0, 0, 0, 0.32);
+}}
+
+.ringo-panel button.ringo-top-bar-space-btn:hover .ringo-top-bar-pill {{
+    min-width: 14px;
+    min-height: 6px;
+    background-color: rgba(128, 128, 136, 0.72);
+}}
+
+.ringo-panel.macos-panel-light button.ringo-top-bar-space-btn:hover .ringo-top-bar-pill {{
+    background-color: rgba(255, 255, 255, 0.78);
+}}
+
+.ringo-panel.macos-panel-dark button.ringo-top-bar-space-btn:hover .ringo-top-bar-pill {{
+    background-color: rgba(0, 0, 0, 0.62);
+}}
+
+.ringo-panel button.ringo-top-bar-space-btn.active .ringo-top-bar-pill,
+.ringo-panel button.ringo-top-bar-space-btn.active:hover .ringo-top-bar-pill,
+.ringo-panel.macos-panel-light button.ringo-top-bar-space-btn.active .ringo-top-bar-pill,
+.ringo-panel.macos-panel-light button.ringo-top-bar-space-btn.active:hover .ringo-top-bar-pill,
+.ringo-panel.macos-panel-dark button.ringo-top-bar-space-btn.active .ringo-top-bar-pill,
+.ringo-panel.macos-panel-dark button.ringo-top-bar-space-btn.active:hover .ringo-top-bar-pill,
+.ringo-top-bar-pill.active {{
+    min-width: 18px;
+    min-height: 6px;
+    background-color: {accent};
+}}
+
 .ringo-panel-warn {{
     color: {warn_color};
 }}
 
-.ringo-app-title {{
-    font-weight: 700;
-    font-size: 13px;
-    padding: 0 7px;
-    color: {panel_fg};
-}}
-
 .ringo-ime-badge {{
-    font-size: 12px;
+    font-size: 11px;
     font-weight: 700;
-    padding: 0 6px;
-    min-width: 22px;
-    min-height: 20px;
-    border-radius: 5px;
+    padding: 0 3px;
+    min-width: 12px;
+    min-height: 14px;
+    border-radius: 4px;
     border: 1px solid {panel_hover};
 }}
 
@@ -843,19 +965,19 @@ popover.ringo-menu-popover button.ringo-menu-item:hover {{
     margin: 4px 8px;
 }}
 
-/* ---- NotchNux Island (authentic hanging obsidian notch: flat top flush with y=0, curved 22px bottom) ---- */
+/* ---- NotchNux Island (authentic hanging obsidian notch: flat top flush with y=0, curved 16px bottom) ---- */
 .ringo-notch-wrap {{
     background: transparent;
     background-color: transparent;
-    padding: 0px 12px 12px 12px;
+    padding: 0px 10px 10px 10px;
 }}
 
 .ringo-notch-wrap.peek {{
-    padding: 0px 14px 16px 14px;
+    padding: 0px 12px 14px 12px;
 }}
 
 .ringo-notch-wrap.expanded {{
-    padding: 0px 18px 22px 18px;
+    padding: 0px 16px 20px 16px;
 }}
 
 .ringo-notch-island {{
@@ -863,32 +985,32 @@ popover.ringo-menu-popover button.ringo-menu-item:hover {{
     background-image: none;
     color: #f4f4f6;
     text-shadow: {notch_text_shadow};
-    border-radius: 0px 0px 22px 22px;
+    border-radius: 0px 0px 16px 16px;
     border: 1px solid {notch_border};
     border-top: none;
-    padding: 0px 16px;
-    min-height: 34px;
-    min-width: 224px;
+    padding: 0px 12px;
+    min-height: 31px;
+    min-width: 168px;
     box-shadow: 0px 6px 14px rgba(0, 0, 0, 0.28);
     outline: none;
     transition: background-color 140ms ease, box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }}
 
 .ringo-notch-island.music {{
-    min-width: 300px;
+    min-width: 248px;
 }}
 
 .ringo-notch-island.peek {{
-    border-radius: 0px 0px 24px 24px;
-    padding: 0px 16px 12px 16px;
-    min-width: 430px;
+    border-radius: 0px 0px 20px 20px;
+    padding: 0px 14px 10px 14px;
+    min-width: 380px;
     box-shadow: 0px 8px 22px rgba(0, 0, 0, 0.32);
 }}
 
 .ringo-notch-island.expanded {{
-    border-radius: 0px 0px 28px 28px;
-    padding: 0px 20px 20px 20px;
-    min-width: 784px;
+    border-radius: 0px 0px 24px 24px;
+    padding: 0px 18px 18px 18px;
+    min-width: 740px;
     box-shadow: 0px 10px 28px rgba(0, 0, 0, 0.35);
 }}
 
@@ -947,9 +1069,9 @@ popover.ringo-menu-popover button.ringo-menu-item:hover {{
     border-radius: 0;
     box-shadow: none;
     outline: none;
-    padding: 0 4px;
+    padding: 0 2px;
     margin: 0;
-    min-height: 34px;
+    min-height: 31px;
 }}
 
 .ringo-notch-island.expanded button.ringo-notch-pill-btn {{
@@ -965,9 +1087,9 @@ popover.ringo-menu-popover button.ringo-menu-item:hover {{
 }}
 
 .ringo-notch-pill-clock {{
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 700;
-    letter-spacing: 0.3px;
+    letter-spacing: 0.15px;
     font-feature-settings: "tnum";
     color: rgba(255, 255, 255, 0.92);
 }}
@@ -1103,6 +1225,34 @@ popover.ringo-menu-popover button.ringo-menu-item:hover {{
     border: 1px solid {notch_accent};
 }}
 
+.ringo-notch-tray-flow {{
+    background: transparent;
+    padding: 0;
+}}
+
+.ringo-notch-tray-flow > flowboxchild {{
+    background: transparent;
+    border: none;
+    padding: 0;
+    margin: 0;
+    outline: none;
+}}
+
+.ringo-notch-tray-flow > flowboxchild:hover,
+.ringo-notch-tray-flow > flowboxchild:selected,
+.ringo-notch-tray-flow > flowboxchild:focus {{
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+}}
+
+.ringo-notch-island button.ringo-notch-header-btn.ringo-tray-attention {{
+    color: #ffffff;
+    background-color: {notch_accent_soft};
+    border: 1px solid {notch_accent};
+}}
+
 .ringo-notch-card {{
     background-color: rgba(255, 255, 255, 0.06);
     border: 1px solid rgba(255, 255, 255, 0.08);
@@ -1130,6 +1280,45 @@ popover.ringo-menu-popover button.ringo-menu-item:hover {{
     border-radius: 8px;
     background-color: rgba(255, 255, 255, 0.05);
     border-left: 2px solid {notch_accent};
+}}
+
+.ringo-notch-cal-weather {{
+    background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 12px;
+    padding: 10px 12px;
+    min-width: 224px;
+}}
+
+.ringo-notch-weather-icon {{
+    color: {notch_accent};
+}}
+
+.ringo-notch-weather-temp {{
+    font-size: 28px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+    color: #ffffff;
+}}
+
+.ringo-notch-weather-meta {{
+    font-size: 11px;
+    font-weight: 500;
+    font-feature-settings: "tnum";
+    color: rgba(255, 255, 255, 0.72);
+}}
+
+.ringo-notch-island button.ringo-notch-weather-refresh {{
+    min-width: 26px;
+    min-height: 26px;
+    padding: 4px;
+    border-radius: 8px;
+    color: rgba(255, 255, 255, 0.68);
+}}
+
+.ringo-notch-island button.ringo-notch-weather-refresh:hover {{
+    color: #ffffff;
+    background-color: rgba(255, 255, 255, 0.12);
 }}
 
 .ringo-notch-card .ringo-widget-value {{
@@ -1306,6 +1495,66 @@ popover.ringo-notch-popover separator.ringo-menu-sep {{
     color: rgba(255, 255, 255, 0.84);
 }}
 
+.ringo-notch-ctrl-split {{
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 14px;
+    padding: 2px;
+    transition: background-color 140ms ease, border-color 140ms ease;
+}}
+
+.ringo-notch-ctrl-split:hover {{
+    background-color: rgba(255, 255, 255, 0.11);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+}}
+
+.ringo-notch-ctrl-split.active,
+.ringo-notch-ctrl-split.active:hover {{
+    background-color: {notch_accent_soft};
+    border: 1px solid {notch_accent};
+}}
+
+.ringo-notch-ctrl-split.active .ringo-notch-ctrl-circle {{
+    background-color: {notch_accent};
+    color: {notch_accent_fg};
+}}
+
+.ringo-notch-ctrl-split.active .ringo-notch-ctrl-sub {{
+    color: rgba(255, 255, 255, 0.84);
+}}
+
+.ringo-notch-island button.ringo-notch-ctrl-split-main {{
+    background: transparent;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 11px;
+    padding: 6px 6px 6px 8px;
+    color: rgba(250, 250, 255, 0.94);
+}}
+
+.ringo-notch-island button.ringo-notch-ctrl-split-main:hover {{
+    background-color: rgba(255, 255, 255, 0.08);
+    background-image: none;
+}}
+
+.ringo-notch-island button.ringo-notch-ctrl-split-chevron {{
+    min-width: 24px;
+    padding: 0 4px;
+    border-radius: 10px;
+    background: transparent;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    color: rgba(255, 255, 255, 0.68);
+}}
+
+.ringo-notch-island button.ringo-notch-ctrl-split-chevron:hover {{
+    background-color: rgba(255, 255, 255, 0.14);
+    background-image: none;
+    color: #ffffff;
+}}
+
 .ringo-notch-slider-pill {{
     background-color: rgba(255, 255, 255, 0.06);
     border: 1px solid rgba(255, 255, 255, 0.09);
@@ -1384,14 +1633,103 @@ scale.ringo-notch-slider slider:active {{
     box-shadow: 0 1px 4px rgba(0, 0, 0, 0.30), 0 0 0 3px {notch_slider_hover_glow};
 }}
 
-/* ---- macOS Liquid Glass Dock (24px radius, 6px bottom edge, 0px outer bottom pad, synced dock-tint-strength) ---- */
+.ringo-notch-cc-card {{
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 14px;
+    padding: 8px 10px;
+}}
+
+.ringo-notch-section-label {{
+    font-size: 11px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.62);
+    margin-left: 2px;
+}}
+
+.ringo-notch-island button.ringo-notch-app-choice {{
+    background-color: rgba(255, 255, 255, 0.05);
+    background-image: none;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 11px;
+    padding: 5px 8px;
+    color: rgba(244, 244, 248, 0.88);
+}}
+
+.ringo-notch-island button.ringo-notch-app-choice:hover {{
+    background-color: rgba(255, 255, 255, 0.11);
+    background-image: none;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #ffffff;
+}}
+
+.ringo-notch-island button.ringo-notch-app-choice.active,
+.ringo-notch-island button.ringo-notch-app-choice.active:hover {{
+    background-color: {notch_accent_soft};
+    background-image: none;
+    border: 1px solid {notch_accent};
+    color: #ffffff;
+}}
+
+.ringo-notch-app-circle {{
+    min-width: 24px;
+    min-height: 24px;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.10);
+    color: rgba(255, 255, 255, 0.86);
+    transition: background-color 140ms ease, color 140ms ease;
+}}
+
+.ringo-notch-island button.ringo-notch-app-choice.active .ringo-notch-app-circle {{
+    background-color: {notch_accent};
+    color: {notch_accent_fg};
+}}
+
+.ringo-notch-app-label {{
+    font-size: 11.5px;
+    font-weight: 700;
+    color: rgba(250, 250, 255, 0.90);
+}}
+
+.ringo-notch-island button.ringo-notch-app-choice.active .ringo-notch-app-label {{
+    color: #ffffff;
+}}
+
+.ringo-notch-np-art {{
+    min-width: 34px;
+    min-height: 34px;
+    border-radius: 9px;
+    background-color: rgba(255, 255, 255, 0.09);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    color: rgba(255, 255, 255, 0.86);
+}}
+
+.ringo-notch-island button.ringo-notch-np-btn {{
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.08);
+    background-image: none;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: rgba(255, 255, 255, 0.92);
+}}
+
+.ringo-notch-island button.ringo-notch-np-btn:hover {{
+    background-color: {notch_accent_soft};
+    background-image: none;
+    border: 1px solid {notch_accent};
+    color: #ffffff;
+}}
+
+/* ---- macOS Liquid Glass Dock (18px squircle radius, 5px bottom edge, 0px outer bottom pad, synced dock-tint-strength) ---- */
 .ringo-dock-outer {{
     padding: 12px 14px 0px 14px;
     background: transparent;
 }}
 
 .ringo-dock-frame {{
-    border-radius: 24px;
+    border-radius: 18px;
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
     background-color: {dock_bg};
     border: 1px solid {dock_border};
@@ -1401,7 +1739,7 @@ scale.ringo-notch-slider slider:active {{
 
 .ringo-dock-shell {{
     background: transparent;
-    padding: 6px 11px 4px 11px;
+    padding: 4px 8px 4px 8px;
 }}
 
 .ringo-dock-item.ringo-dock-focused .ringo-dock-dot,
@@ -1869,6 +2207,7 @@ progressbar.ringo-osd-bar.ringo-osd-overamp progress {{
     background-color: transparent;
     border-radius: 24px;
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.16);
+    transition: box-shadow 180ms cubic-bezier(0.22, 1.0, 0.36, 1.0);
 }}
 
 .ringo-widget-card {{
@@ -1879,7 +2218,7 @@ progressbar.ringo-osd-bar.ringo-osd-overamp progress {{
     border-top-color: {rim_top};
     border-bottom-color: {rim_bottom};
     padding: 14px;
-    transition: opacity 220ms ease;
+    transition: opacity 220ms ease, border-color 180ms ease;
 }}
 
 .ringo-widget-card.subdued {{
@@ -1890,8 +2229,14 @@ progressbar.ringo-osd-bar.ringo-osd-overamp progress {{
     box-shadow: 0 14px 36px rgba(0, 0, 0, 0.36);
 }}
 
+.ringo-widget-frame.resizing {{
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.30);
+}}
+
 .ringo-widget-card.dragging,
-.ringo-widget-card.subdued.dragging {{
+.ringo-widget-card.subdued.dragging,
+.ringo-widget-card.resizing,
+.ringo-widget-card.subdued.resizing {{
     opacity: 1.0;
     border-color: {light_accent_pill};
 }}
@@ -2045,6 +2390,166 @@ progressbar.ringo-osd-bar.ringo-osd-overamp progress {{
     border-radius: 999px;
 }}
 
+/* ---- 16-bit Pixel-Art Desktop Widgets (strictly scoped to .pixel-art) ---- */
+.ringo-widget-frame.pixel-art {{
+    border-radius: 0;
+    box-shadow: none;
+}}
+
+.ringo-widget-frame.pixel-art.subdued {{
+    opacity: 0.56;
+}}
+
+.ringo-widget-frame.pixel-art.dragging,
+.ringo-widget-frame.pixel-art.subdued.dragging,
+.ringo-widget-frame.pixel-art.resizing,
+.ringo-widget-frame.pixel-art.subdued.resizing {{
+    opacity: 1.0;
+    box-shadow: none;
+}}
+
+.ringo-widget-card.pixel-art {{
+    background-color: transparent;
+    border: none;
+    border-radius: 0;
+    padding: 12px 16px 16px 12px;
+    color: {pixel_fg};
+}}
+
+.ringo-widget-card.pixel-art.subdued {{
+    opacity: 1.0;
+}}
+
+.ringo-widget-card.pixel-art.dragging,
+.ringo-widget-card.pixel-art.subdued.dragging,
+.ringo-widget-card.pixel-art.resizing,
+.ringo-widget-card.pixel-art.subdued.resizing {{
+    border: none;
+    opacity: 1.0;
+}}
+
+.ringo-widget-card.pixel-art.ringo-widget-calendar {{
+    background-color: transparent;
+    padding: 5px 14px 14px 10px;
+}}
+
+.ringo-widget-card.pixel-art.ringo-widget-calendar .ringo-widget-cal-title {{
+    color: #ffffff;
+    font-family: "Fira Mono", monospace;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.5px;
+    text-shadow: 1px 1px 0 rgba(0, 0, 0, 0.35);
+    margin-bottom: 6px;
+}}
+
+.ringo-widget-card.pixel-art.ringo-widget-weather {{
+    background-color: transparent;
+    color: #ffffff;
+}}
+
+.ringo-widget-card.pixel-art.ringo-widget-weather .ringo-widget-value {{
+    color: #ffffff;
+    text-shadow: 2px 2px 0 rgba(12, 22, 44, 0.55);
+}}
+
+.ringo-widget-card.pixel-art.ringo-widget-weather .ringo-widget-title,
+.ringo-widget-card.pixel-art.ringo-widget-weather .ringo-widget-caption {{
+    color: #ffffff;
+    text-shadow: 1px 1px 0 rgba(12, 22, 44, 0.50);
+}}
+
+.ringo-widget-card.pixel-art.ringo-widget-photos {{
+    padding: 8px 12px 12px 8px;
+}}
+
+.ringo-widget-card.pixel-art.ringo-widget-photos picture {{
+    border: 2px solid {pixel_border};
+    border-radius: 0;
+}}
+
+.ringo-widget-card.pixel-art .ringo-widget-title {{
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.6px;
+    color: {pixel_accent_fg};
+}}
+
+.ringo-widget-card.pixel-art .ringo-widget-caption,
+.ringo-widget-card.pixel-art .ringo-widget-world-city {{
+    color: {pixel_fg_muted};
+    font-weight: 700;
+}}
+
+.ringo-widget-card.pixel-art .ringo-widget-clock-date {{
+    font-family: "Fira Mono", monospace;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: {pixel_fg_muted};
+}}
+
+.ringo-widget-card.pixel-art .ringo-widget-value {{
+    font-family: "Fira Mono", monospace;
+    font-size: 36px;
+    font-weight: 800;
+    letter-spacing: -1px;
+    color: {pixel_fg};
+}}
+
+.ringo-widget-card.pixel-art .ringo-widget-world-time {{
+    font-family: "Fira Mono", monospace;
+    font-size: 20px;
+    font-weight: 800;
+    color: {pixel_fg};
+}}
+
+.ringo-widget-card.pixel-art .ringo-widget-weekday {{
+    font-size: 9.5px;
+    font-weight: 800;
+    color: {pixel_fg_muted};
+}}
+
+.ringo-widget-card.pixel-art .ringo-widget-day {{
+    font-family: "Fira Mono", monospace;
+    font-size: 10.5px;
+    font-weight: 700;
+    border-radius: 0;
+    color: {pixel_fg};
+}}
+
+.ringo-widget-card.pixel-art .ringo-widget-day-today {{
+    background-color: #be2540;
+    color: #ffffff;
+    border-radius: 0;
+    box-shadow: 2px 2px 0 rgba(0, 0, 0, 0.28);
+}}
+
+.ringo-widget-card.pixel-art .ringo-widget-check {{
+    color: {pixel_fg};
+}}
+
+.ringo-widget-card.pixel-art .ringo-widget-check check {{
+    border-radius: 0;
+    border: 2px solid {pixel_border};
+}}
+
+.ringo-widget-card.pixel-art entry {{
+    border-radius: 0;
+    border: 2px solid {pixel_border};
+    background-color: {pixel_entry_bg};
+    color: {pixel_fg};
+    font-size: 11px;
+    min-height: 22px;
+    padding: 2px 6px;
+}}
+
+.ringo-widget-card.pixel-art .ringo-stock-up,
+.ringo-widget-card.pixel-art .ringo-stock-down {{
+    font-family: "Fira Mono", monospace;
+    font-size: 10.5px;
+    font-weight: 800;
+}}
+
 /* ---- macOS Desktop Context Menu (Liquid Glass Overlay + Cascading Submenus) ---- */
 window.ringo-ctx-backdrop,
 window.ringo-ctx-backdrop:backdrop {{
@@ -2145,6 +2650,384 @@ window.ringo-ctx-backdrop:backdrop {{
     padding: 16px;
 }}
 
+window.ringo-widget-editor-window,
+window.ringo-widget-editor-window:backdrop,
+window.ringo-widget-editor-window windowhandle {{
+    background: transparent;
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+}}
+
+.ringo-widget-editor-outer {{
+    padding: 10px 14px 16px 14px;
+    background: transparent;
+}}
+
+.ringo-widget-editor-panel {{
+    background-color: {widget_editor_bg};
+    padding: 0;
+}}
+
+.ringo-widget-editor-header {{
+    padding: 12px 18px;
+}}
+
+.ringo-widget-editor-body {{
+    padding: 0;
+}}
+
+.ringo-we-toolbar {{
+    background-color: {we_bar_bg};
+    padding: 8px 18px;
+}}
+
+.ringo-we-footer {{
+    background-color: {we_bar_bg};
+    padding: 8px 18px;
+}}
+
+.ringo-we-footer-hint {{
+    color: {fg_muted};
+    font-size: 11.5px;
+}}
+
+.ringo-we-pane {{
+    padding: 14px 16px 12px 16px;
+}}
+
+.ringo-we-left-pane,
+.ringo-we-right-pane {{
+    background: transparent;
+}}
+
+.ringo-we-vsep {{
+    background-color: {we_sep};
+    min-width: 1px;
+}}
+
+.ringo-we-section-title {{
+    color: {fg};
+    font-size: 13px;
+    font-weight: 700;
+}}
+
+.ringo-we-count-badge {{
+    background-color: {tile_bg};
+    color: {fg_muted};
+    border: 1px solid {tile_border};
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+.ringo-we-mon-badge {{
+    background-color: {accent_soft};
+    color: {fg};
+    border: 1px solid {tile_border};
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+}}
+
+.ringo-we-size-badge {{
+    background-color: {tile_bg};
+    color: {fg_muted};
+    border: 1px solid {tile_border};
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+.ringo-we-placed-badge {{
+    background-color: {accent_soft};
+    color: {fg};
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 10.5px;
+    font-weight: 700;
+}}
+
+.ringo-we-card {{
+    background-color: {tile_bg};
+    color: {fg};
+    border-radius: 14px;
+    border: 1px solid {tile_border};
+    padding: 12px 14px;
+}}
+
+.ringo-we-subcard {{
+    margin-top: 4px;
+}}
+
+.ringo-we-gallery-card {{
+    background-color: {tile_bg};
+    color: {fg};
+    border-radius: 14px;
+    border: 1px solid {tile_border};
+    padding: 14px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}}
+
+.ringo-we-gallery-card:hover {{
+    background-color: {tile_hover};
+    border-color: {edge};
+}}
+
+.ringo-we-empty-card {{
+    background-color: {tile_bg};
+    color: {fg_muted};
+    border-radius: 14px;
+    border: 1px dashed {edge};
+    padding: 24px 16px;
+}}
+
+.ringo-we-card-sep {{
+    background-color: {we_sep};
+    min-height: 1px;
+    margin: 2px 0;
+}}
+
+.ringo-we-icon-badge {{
+    background-color: {icon_circle_bg};
+    color: {fg};
+    border-radius: 10px;
+    min-width: 34px;
+    min-height: 34px;
+}}
+
+.ringo-we-card-icon {{
+    color: {fg};
+}}
+
+.ringo-we-card-title {{
+    color: {fg};
+    font-size: 13px;
+    font-weight: 600;
+}}
+
+.ringo-we-gallery-title {{
+    color: {fg};
+    font-size: 13.5px;
+    font-weight: 700;
+}}
+
+.ringo-we-gallery-desc {{
+    color: {fg_muted};
+    font-size: 11.5px;
+}}
+
+.ringo-we-seg-group {{
+    background-color: {we_seg_bg};
+    border-radius: 9px;
+    border: 1px solid {tile_border};
+    padding: 2px;
+}}
+
+.ringo-we-seg-btn {{
+    background: transparent;
+    background-image: none;
+    color: {fg_muted};
+    border: none;
+    border-radius: 7px;
+    padding: 4px 10px;
+    min-height: 24px;
+    font-size: 11.5px;
+    font-weight: 600;
+    box-shadow: none;
+}}
+
+.ringo-we-seg-btn:hover {{
+    background-color: {hover_subtle};
+    color: {fg};
+}}
+
+.ringo-we-seg-btn.active,
+.ringo-we-seg-btn.active:hover {{
+    background-color: {light_accent_pill};
+    color: {accent_fg};
+}}
+
+.ringo-we-action-btn {{
+    background-color: {tile_bg};
+    background-image: none;
+    color: {fg};
+    border: 1px solid {tile_border};
+    border-radius: 8px;
+    padding: 5px 12px;
+    min-height: 26px;
+    font-size: 12px;
+    font-weight: 600;
+    box-shadow: none;
+}}
+
+.ringo-we-action-btn:hover {{
+    background-color: {tile_hover};
+    border-color: {edge};
+}}
+
+.ringo-we-action-btn:disabled {{
+    opacity: 0.45;
+}}
+
+.ringo-we-action-btn.compact {{
+    padding: 3px 9px;
+    min-height: 22px;
+    font-size: 11px;
+}}
+
+spinbutton.ringo-we-spin {{
+    background-color: {tile_bg};
+    background-image: none;
+    color: {fg};
+    border: 1px solid {tile_border};
+    border-radius: 8px;
+    min-height: 26px;
+    padding: 0 2px;
+    font-size: 11.5px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    box-shadow: none;
+}}
+
+spinbutton.ringo-we-spin text {{
+    background: transparent;
+    color: {fg};
+    min-width: 34px;
+    padding: 2px 4px;
+}}
+
+spinbutton.ringo-we-spin button {{
+    background: transparent;
+    background-image: none;
+    color: {fg_muted};
+    border: none;
+    min-width: 18px;
+    min-height: 20px;
+    padding: 0 3px;
+    box-shadow: none;
+}}
+
+spinbutton.ringo-we-spin button:hover {{
+    background-color: {hover_subtle};
+    color: {fg};
+}}
+
+.ringo-we-add-btn {{
+    background-color: {tile_bg};
+    background-image: none;
+    color: {fg};
+    border: 1px solid {tile_border};
+    border-radius: 8px;
+    padding: 5px 10px;
+    min-height: 28px;
+    font-size: 12px;
+    font-weight: 600;
+    box-shadow: none;
+}}
+
+.ringo-we-add-btn:hover {{
+    background-color: {light_accent_pill};
+    color: {accent_fg};
+    border-color: transparent;
+}}
+
+.ringo-we-chip {{
+    background-color: {we_seg_bg};
+    background-image: none;
+    color: {fg};
+    border: 1px solid {tile_border};
+    border-radius: 999px;
+    padding: 4px 10px;
+    min-height: 26px;
+    font-size: 11.5px;
+    font-weight: 600;
+    box-shadow: none;
+}}
+
+.ringo-we-chip:hover {{
+    background-color: {hover_subtle};
+}}
+
+.ringo-we-chip.active,
+.ringo-we-chip.active:hover {{
+    background-color: {light_accent_pill};
+    color: {accent_fg};
+    border-color: transparent;
+}}
+
+.ringo-we-expander-btn {{
+    background: transparent;
+    background-image: none;
+    color: {fg};
+    border: none;
+    border-radius: 8px;
+    padding: 4px 6px;
+    min-height: 26px;
+    font-size: 12px;
+    font-weight: 600;
+    box-shadow: none;
+}}
+
+.ringo-we-expander-btn:hover {{
+    background-color: {hover_subtle};
+}}
+
+.ringo-we-mono-val {{
+    color: {fg_muted};
+    font-size: 11.5px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}}
+
+.ringo-we-gallery-flow flowboxchild,
+.ringo-we-city-flow flowboxchild {{
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    padding: 0;
+    margin: 0;
+    box-shadow: none;
+    outline: none;
+}}
+
+.ringo-we-scroll scrollbar {{
+    background: transparent;
+    border: none;
+}}
+
+.ringo-we-scroll scrollbar trough {{
+    background: transparent;
+    border: none;
+    min-width: 10px;
+}}
+
+.ringo-we-scroll scrollbar slider {{
+    min-width: 6px;
+    min-height: 24px;
+    margin: 2px;
+    border-radius: 999px;
+    background-color: {fg_faint};
+}}
+
+.ringo-we-scroll scrollbar slider:hover,
+.ringo-we-scroll scrollbar slider:active {{
+    background-color: {fg_muted};
+}}
+
+window.ringo-widget-editor-window.maximized .ringo-widget-editor-outer {{
+    padding: 0;
+}}
+
+window.ringo-widget-editor-window.maximized .ringo-desktop-panel-frame,
+window.ringo-widget-editor-window.maximized .ringo-widget-editor-panel {{
+    border-radius: 0;
+    box-shadow: none;
+}}
+
 .ringo-desktop-close-btn {{
     background-color: {tile_bg};
     background-image: none;
@@ -2167,11 +3050,11 @@ window.ringo-ctx-backdrop:backdrop {{
     background-image: none;
     color: {fg};
     border: 1px solid {tile_border};
-    border-radius: 6px;
-    min-width: 24px;
-    min-height: 24px;
+    border-radius: 7px;
+    min-width: 28px;
+    min-height: 28px;
     padding: 0 4px;
-    font-size: 11px;
+    font-size: 12px;
     box-shadow: none;
 }}
 
@@ -2185,8 +3068,8 @@ window.ringo-ctx-backdrop:backdrop {{
     color: #ff453a;
     border: 1px solid rgba(255, 69, 58, 0.32);
     border-radius: 999px;
-    min-width: 24px;
-    min-height: 24px;
+    min-width: 28px;
+    min-height: 28px;
     padding: 0;
     font-weight: 700;
     box-shadow: none;
@@ -2197,7 +3080,10 @@ window.ringo-ctx-backdrop:backdrop {{
     color: #ffffff;
 }}
 
-.ringo-chip-active {{
+.ringo-chip-active,
+.ringo-chip-active:hover,
+button.ringo-nc-clear-btn.ringo-chip-active,
+button.ringo-nc-clear-btn.ringo-chip-active:hover {{
     background-color: {light_accent_pill};
     color: {accent_fg};
     border-color: transparent;
@@ -2267,6 +3153,247 @@ window.ringo-ctx-backdrop:backdrop {{
     border-radius: 999px;
     margin: 2px;
     box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}}
+
+/* ---- App Launcher Desktop Widget (Liquid Glass + Pixel Art) ---- */
+.ringo-widget-launcher {{
+    background: transparent;
+}}
+
+.ringo-widget-card.ringo-widget-launcher {{
+    padding: 10px;
+}}
+
+.ringo-widget-card.pixel-art.ringo-widget-launcher {{
+    padding: 10px 12px 12px 10px;
+}}
+
+.ringo-launcher-header {{
+    min-height: 16px;
+}}
+
+.ringo-launcher-chip {{
+    background-color: {tile_bg};
+    background-image: none;
+    color: {fg_muted};
+    border: 1px solid {tile_border};
+    border-radius: 999px;
+    padding: 2px 8px;
+    min-height: 18px;
+    font-size: 10px;
+    font-weight: 600;
+    box-shadow: none;
+    transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;
+}}
+
+.ringo-launcher-chip.compact {{
+    padding: 1px 5px;
+    font-size: 9px;
+}}
+
+.ringo-launcher-chip:hover {{
+    background-color: {hover_subtle};
+    color: {fg};
+    border-color: {edge};
+}}
+
+.ringo-launcher-chip.active {{
+    background-color: {light_accent_pill};
+    color: {accent_fg};
+    border-color: {light_accent_pill};
+}}
+
+.ringo-launcher-interactive {{
+    background: transparent;
+}}
+
+.ringo-launcher-tile {{
+    background: transparent;
+    border-radius: 14px;
+    border: 1px solid transparent;
+    padding: 4px 2px;
+    transition: background-color 110ms ease, border-color 110ms ease, transform 110ms ease;
+}}
+
+.ringo-launcher-tile:hover {{
+    background-color: {hover_subtle};
+    border-color: {tile_border};
+}}
+
+.ringo-launcher-tile.dragging {{
+    background-color: {tile_bg};
+    border-color: {light_accent_pill};
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.32);
+    opacity: 0.92;
+}}
+
+@keyframes ringo-launcher-tap {{
+    0% {{ transform: scale(1.0); opacity: 1.0; }}
+    32% {{ transform: scale(0.86); opacity: 0.78; }}
+    72% {{ transform: scale(1.03); opacity: 0.96; }}
+    100% {{ transform: scale(1.0); opacity: 1.0; }}
+}}
+
+.ringo-launcher-tile.launching {{
+    opacity: 0.92;
+}}
+
+.ringo-launcher-tile.launching .ringo-launcher-icon-wrap {{
+    animation: ringo-launcher-tap 280ms cubic-bezier(0.22, 1.0, 0.36, 1.0);
+}}
+
+.ringo-launcher-icon-wrap {{
+    border-radius: 13px;
+}}
+
+.ringo-launcher-label {{
+    color: {fg};
+    font-size: 11px;
+    font-weight: 500;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+}}
+
+.ringo-launcher-label.compact {{
+    font-size: 10px;
+}}
+
+.ringo-launcher-pager {{
+    min-height: 18px;
+}}
+
+.ringo-launcher-page-btn {{
+    background-color: {tile_bg};
+    background-image: none;
+    color: {fg};
+    border: 1px solid {tile_border};
+    border-radius: 999px;
+    min-width: 20px;
+    min-height: 18px;
+    padding: 0 5px;
+    font-size: 11px;
+    font-weight: 700;
+    box-shadow: none;
+}}
+
+.ringo-launcher-page-btn:hover {{
+    background-color: {hover_subtle};
+    border-color: {edge};
+}}
+
+.ringo-launcher-page-btn:disabled {{
+    opacity: 0.35;
+}}
+
+.ringo-launcher-dot {{
+    background-color: {tile_border};
+    background-image: none;
+    border: none;
+    border-radius: 999px;
+    min-width: 7px;
+    min-height: 7px;
+    padding: 0;
+    margin: 2px;
+    box-shadow: none;
+    transition: min-width 180ms cubic-bezier(0.22, 1.0, 0.36, 1.0), background-color 150ms ease;
+}}
+
+.ringo-launcher-dot:hover {{
+    background-color: {fg_muted};
+}}
+
+.ringo-launcher-dot.active {{
+    background-color: {fg};
+    min-width: 14px;
+}}
+
+.ringo-launcher-page-count {{
+    color: {fg_muted};
+    font-size: 10px;
+    font-weight: 600;
+    padding: 0 4px;
+    font-variant-numeric: tabular-nums;
+}}
+
+.ringo-widget-resize-handle {{
+    background: transparent;
+    border-radius: 4px;
+    transition: background-color 110ms ease, opacity 150ms ease;
+}}
+
+.ringo-widget-resize-edge:hover,
+.ringo-widget-resize-corner:hover {{
+    background-color: {slider_hover_glow};
+}}
+
+/* Pixel-Art overrides for App Launcher widget */
+.ringo-widget-card.pixel-art .ringo-launcher-chip {{
+    background-color: {pixel_entry_bg};
+    background-image: none;
+    color: {pixel_fg_muted};
+    border: 2px solid {pixel_border};
+    border-radius: 0;
+    font-family: "Fira Mono", monospace;
+    font-size: 10px;
+    font-weight: 700;
+}}
+
+.ringo-widget-card.pixel-art .ringo-launcher-chip.active {{
+    background-color: {light_accent_pill};
+    color: {pixel_accent_fg};
+    border-color: {pixel_border};
+}}
+
+.ringo-widget-card.pixel-art .ringo-launcher-tile {{
+    border-radius: 0;
+    border: 2px solid transparent;
+}}
+
+.ringo-widget-card.pixel-art .ringo-launcher-tile:hover {{
+    background-color: {pixel_entry_bg};
+    border-color: {pixel_border};
+}}
+
+.ringo-widget-card.pixel-art .ringo-launcher-tile.dragging {{
+    background-color: {pixel_entry_bg};
+    border: 2px solid {pixel_border};
+    box-shadow: 3px 3px 0 rgba(0, 0, 0, 0.36);
+}}
+
+.ringo-widget-card.pixel-art .ringo-launcher-label {{
+    color: {pixel_fg};
+    font-family: "Fira Mono", monospace;
+    font-size: 10px;
+    font-weight: 700;
+    text-shadow: none;
+}}
+
+.ringo-widget-card.pixel-art .ringo-launcher-page-btn {{
+    background-color: {pixel_entry_bg};
+    background-image: none;
+    color: {pixel_fg};
+    border: 2px solid {pixel_border};
+    border-radius: 0;
+    font-family: "Fira Mono", monospace;
+}}
+
+.ringo-widget-card.pixel-art .ringo-launcher-dot {{
+    background-color: {pixel_fg_muted};
+    border: 1px solid {pixel_border};
+    border-radius: 0;
+    min-width: 8px;
+    min-height: 8px;
+}}
+
+.ringo-widget-card.pixel-art .ringo-launcher-dot.active {{
+    background-color: {light_accent_pill};
+    min-width: 12px;
+}}
+
+.ringo-widget-card.pixel-art .ringo-launcher-page-count {{
+    color: {pixel_fg_muted};
+    font-family: "Fira Mono", monospace;
+    font-size: 10px;
+    font-weight: 700;
 }}
 "#,
         lg.top_bar_tint,
@@ -2425,5 +3552,107 @@ mod tests {
         assert!(css.contains("progressbar.ringo-osd-bar trough {"));
         assert!(css.contains("progressbar.ringo-osd-bar progress {"));
         assert!(css.contains("progressbar.ringo-osd-bar.ringo-osd-overamp progress {"));
+    }
+
+    #[test]
+    fn widget_editor_ui_css_covers_layout_and_active_hover_states() {
+        for mode in [AppearanceMode::Light, AppearanceMode::Dark] {
+            let css = build_css(
+                mode,
+                &LiquidGlassSettings::default(),
+                "#0a84ff",
+                &MatugenSurfaceTokens::default(),
+                0.5,
+                false,
+            );
+            for required in [
+                ".ringo-we-toolbar {",
+                ".ringo-we-footer {",
+                ".ringo-we-pane {",
+                ".ringo-we-card {",
+                ".ringo-we-gallery-card {",
+                ".ringo-we-seg-btn.active,",
+                ".ringo-we-seg-btn.active:hover {",
+                ".ringo-we-chip.active:hover {",
+                ".ringo-we-scroll scrollbar slider {",
+                "button.ringo-nc-clear-btn.ringo-chip-active:hover {",
+            ] {
+                assert!(
+                    css.contains(required),
+                    "missing widget editor CSS selector {required:?} in {mode:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pixel_art_css_syncs_with_desktop_widget_tint() {
+        let extract_block = |css: &str, selector: &str| -> String {
+            let start = css
+                .find(selector)
+                .unwrap_or_else(|| panic!("missing selector {selector}"));
+            let rest = &css[start..];
+            let end = rest.find('}').expect("closing brace");
+            rest[..=end].to_string()
+        };
+
+        let mut lg_low = LiquidGlassSettings::uniform(0.73);
+        lg_low.desktop_widget_tint = 0.0;
+        let mut lg_high = LiquidGlassSettings::uniform(0.73);
+        lg_high.desktop_widget_tint = 1.0;
+
+        let css_light_low = build_css(
+            AppearanceMode::Light,
+            &lg_low,
+            "#0a84ff",
+            &MatugenSurfaceTokens::default(),
+            0.5,
+            false,
+        );
+        let css_light_high = build_css(
+            AppearanceMode::Light,
+            &lg_high,
+            "#0a84ff",
+            &MatugenSurfaceTokens::default(),
+            0.5,
+            false,
+        );
+        let css_dark_low = build_css(
+            AppearanceMode::Dark,
+            &lg_low,
+            "#0a84ff",
+            &MatugenSurfaceTokens::default(),
+            0.5,
+            false,
+        );
+        let css_hc = build_css(
+            AppearanceMode::Light,
+            &lg_low,
+            "#0a84ff",
+            &MatugenSurfaceTokens::default(),
+            0.5,
+            true,
+        );
+
+        let entry_light_low = extract_block(&css_light_low, ".ringo-widget-card.pixel-art entry {");
+        let entry_light_high =
+            extract_block(&css_light_high, ".ringo-widget-card.pixel-art entry {");
+        let entry_dark_low = extract_block(&css_dark_low, ".ringo-widget-card.pixel-art entry {");
+        let entry_hc = extract_block(&css_hc, ".ringo-widget-card.pixel-art entry {");
+        let chip_light_low = extract_block(
+            &css_light_low,
+            ".ringo-widget-card.pixel-art .ringo-launcher-chip {",
+        );
+
+        assert!(entry_light_low.contains("background-color: rgba(255, 255, 255, 0.240);"));
+        assert!(entry_light_low.contains("0.580)"));
+        assert!(entry_light_high.contains("background-color: rgba(255, 255, 255, 0.920);"));
+        assert!(entry_light_high.contains("1.000)"));
+        assert!(entry_dark_low.contains("0.220);"));
+        assert!(entry_dark_low.contains("0.580)"));
+        assert!(entry_hc.contains("background-color: rgba(255, 255, 255, 1.000);"));
+        assert!(entry_hc.contains("1.000)"));
+        assert!(chip_light_low.contains("background-color: rgba(255, 255, 255, 0.240);"));
+        assert!(chip_light_low.contains("0.580)"));
     }
 }

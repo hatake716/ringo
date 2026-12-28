@@ -50,7 +50,7 @@ in
   };
 
   # 外観で変わる名前 (desktop/ringo/docs/APPEARANCE.md §4)。既定は現在の初期設定
-  # (ライトモード・動的マルチカラー紫系・時刻24h・メニューバー側時計の秒/曜日オフ・
+  # (ダークモード・動的マルチカラー紫系・時刻24h・メニューバー側時計の秒/曜日オフ・
   # バッテリー残量数値オフ) にしておく。実行中は ringo-shell-ui / ringo-appearance-apply が
   # color-scheme やアクセントに合わせて書き換える。
   #
@@ -62,9 +62,9 @@ in
     clock-format = "24h";
     clock-show-seconds = false;
     clock-show-weekday = false;
-    color-scheme = "prefer-light";
-    gtk-theme = "Ringo-Light";
-    icon-theme = "Ringo-Icons-Light";
+    color-scheme = "prefer-dark";
+    gtk-theme = "Ringo-Dark";
+    icon-theme = "Ringo-Icons-Dark";
     show-battery-percentage = false;
   };
 
@@ -72,8 +72,8 @@ in
     edge-tiling = false;
   };
 
-  # Ringo の既定外観 (ライトモード・マルチカラー・16bit ピクセルアイコン・外観の透明度 73% = 0.73・
-  # Dock 常時表示・Dock アイコン拡大率 2.5・自動タイリング有効)。
+  # Ringo の既定外観 (ダークモード・マルチカラー・16bit ピクセルアイコン・16bit ピクセルウィジェット・
+  # 外観の透明度 61% = 0.61・Dock 常時表示・Dock アイコン拡大率 2.5・自動タイリング有効)。
   # multicolor-native-accent は初回起動時の Matugen / ピクセルアイコン自動生成を
   # 確実に走らせるため意図的に未設定とする。
   # システムの dconf 既定層にのみ置くため、設定アプリで変更すれば利用者の値が優先される。
@@ -84,8 +84,14 @@ in
     dock-autohide = false;
     dock-magnification-scale = 2.5;
     dock-visible = true;
-    glass-tint = 0.73;
+    glass-tint = 0.61;
     tiling-window-mode = true;
+    widget-style = "pixel-art";
+  };
+  "org/ringo/shell/extensions/desktop/widgets" = {
+    auto-align = true;
+    layout = ''[{"id":"world-clock-default","type":"world-clock","size":"medium","monitor":0,"x":0.0,"y":0.0},{"id":"clock-default","type":"clock","size":"small","monitor":0,"x":0.0,"y":0.23499361430395913},{"id":"calendar-default","type":"calendar","size":"small","monitor":0,"x":0.0,"y":0.46998722860791825},{"id":"weather-default","type":"weather","size":"small","monitor":0,"x":0.0,"y":0.7049808429118773},{"id":"app-launcher-default","type":"app-launcher","size":"custom","monitor":0,"x":1.0,"y":0.0,"width":756.0,"height":368.0}]'';
+    world-zones = [ "Asia/Tokyo" "Europe/London" "America/New_York" ];
   };
   "org/ringo/shell/extensions/dock" = {
     dock-fixed = true;
@@ -94,17 +100,17 @@ in
     show-icons-notifications-counter = false;
   };
   "org/ringo/shell/extensions/liquid-glass" = {
-    dock-tint-strength = 0.73;
-    menu-tint-strength = 0.73;
-    panel-menu-tint-strength = 0.73;
-    notification-tint-strength = 0.73;
-    quick-settings-tint-strength = 0.73;
-    osd-tint-strength = 0.73;
-    application-tint-strength = 0.73;
-    desktop-menu-tint-strength = 0.73;
-    top-bar-tint-strength = 0.73;
-    desktop-widget-tint-strength = 0.73;
-    launcher-tint-strength = 0.73;
+    dock-tint-strength = 0.61;
+    menu-tint-strength = 0.61;
+    panel-menu-tint-strength = 0.61;
+    notification-tint-strength = 0.61;
+    quick-settings-tint-strength = 0.61;
+    osd-tint-strength = 0.61;
+    application-tint-strength = 0.61;
+    desktop-menu-tint-strength = 0.61;
+    top-bar-tint-strength = 0.61;
+    desktop-widget-tint-strength = 0.61;
+    launcher-tint-strength = 0.61;
   };
 
   # DING (デスクトップのアイコン、desktop/ringo/ui/extensions.nix の

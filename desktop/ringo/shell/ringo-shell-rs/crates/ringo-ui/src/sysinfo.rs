@@ -153,7 +153,6 @@ pub enum MediaCmd {
     PlayPause,
     Next,
     Previous,
-    Raise,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -388,7 +387,6 @@ pub fn media_control(cmd: MediaCmd) {
                 MediaCmd::PlayPause => ("org.mpris.MediaPlayer2.Player", "PlayPause"),
                 MediaCmd::Next => ("org.mpris.MediaPlayer2.Player", "Next"),
                 MediaCmd::Previous => ("org.mpris.MediaPlayer2.Player", "Previous"),
-                MediaCmd::Raise => ("org.mpris.MediaPlayer2", "Raise"),
             };
             if let Ok(proxy) =
                 zbus::Proxy::new(&conn, bus.as_str(), "/org/mpris/MediaPlayer2", iface).await

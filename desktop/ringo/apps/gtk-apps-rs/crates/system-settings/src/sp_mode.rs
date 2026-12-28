@@ -292,9 +292,9 @@ const ALL_FEATURES: &[FeatureMeta] = &[
         slug: "online-accounts",
         group: FeatureGroup::NetCloud,
         icon: "system-users-symbolic",
-        title: "オンラインアカウント連携（GOA）",
-        subtitle: "カレンダー連携などに利用する GNOME Online Accounts（goa-daemon）の有効化を AI へ依頼",
-        overview: "Google / Nextcloud などのアカウント連携やデスクトップカレンダー同期に利用する `gnome-online-accounts`（`goa-daemon`）を有効化します。",
+        title: "オンラインアカウント連携",
+        subtitle: "カレンダー連携などに利用するオンラインアカウント連携サービスの有効化を AI へ依頼",
+        overview: "Google / Nextcloud などのアカウント連携やデスクトップカレンダー同期に利用するオンラインアカウント連携サービスを有効化します。",
         modules_hint: "/etc/nixos/modules/ringo-profile.nix (`features.onlineAccounts` / `settings.onlineAccounts`), /etc/nixos/desktop/ringo/modules/ringo-session.nix",
         inspect_commands: "systemctl --user status goa-daemon.service 2>/dev/null || true",
         confirm_points: "カレンダー・連絡先・クラウド連携など利用したいサービスがあるか確認してください。",
@@ -1349,6 +1349,14 @@ mod tests {
                     field,
                     text
                 );
+                for banned in ["GNOME", "gnome-online-accounts", "Mutter", "gsd-", "GoaClient", "NotchNux"] {
+                    assert!(
+                        !text.contains(banned),
+                        "unexpected banned term {banned} in {}::{}",
+                        meta.slug,
+                        field
+                    );
+                }
             }
         }
     }

@@ -32,6 +32,12 @@ pub const HYPR_WINDOW_CLOSE_MS: u64 = 220;
 pub const HYPR_WINDOW_CLOSE_SCALE: f32 = 0.84;
 pub const HYPR_WINDOW_MOVE_MS: u64 = 340;
 
+// ---- iPhone / iOS SpringBoard App Launcher morph timings ----
+pub const LAUNCHER_OPEN_MS: u64 = 380;
+pub const LAUNCHER_OPEN_FADE_MS: u64 = 95;
+pub const LAUNCHER_CLOSE_MS: u64 = 320;
+pub const LAUNCHER_CLOSE_FADE_START: f32 = 0.68;
+
 pub const WINDOW_OPEN_SCALE: f32 = 0.96;
 pub const WINDOW_CLOSE_SCALE: f32 = 0.97;
 pub const SPOTLIGHT_OPEN_SCALE: f32 = 0.95;
@@ -90,6 +96,8 @@ pub const WINDOW_GEOMETRY_DURATION: Duration = Duration::from_millis(WINDOW_GEOM
 pub const HYPR_WINDOW_OPEN_DURATION: Duration = Duration::from_millis(HYPR_WINDOW_OPEN_MS);
 pub const HYPR_WINDOW_CLOSE_DURATION: Duration = Duration::from_millis(HYPR_WINDOW_CLOSE_MS);
 pub const HYPR_WINDOW_MOVE_DURATION: Duration = Duration::from_millis(HYPR_WINDOW_MOVE_MS);
+pub const LAUNCHER_OPEN_DURATION: Duration = Duration::from_millis(LAUNCHER_OPEN_MS);
+pub const LAUNCHER_CLOSE_DURATION: Duration = Duration::from_millis(LAUNCHER_CLOSE_MS);
 pub const SPACES_SWITCH_DURATION: Duration = Duration::from_millis(SPACES_SWITCH_MS);
 pub const OVERVIEW_OPEN_DURATION: Duration = Duration::from_millis(OVERVIEW_OPEN_MS);
 pub const OVERVIEW_CLOSE_DURATION: Duration = Duration::from_millis(OVERVIEW_CLOSE_MS);
@@ -272,6 +280,34 @@ pub fn hypr_ease_close(t: f32) -> f32 {
     cubic_bezier(0.2, 0.0, 0.3, 1.0, t)
 }
 
+/// iOS SpringBoard app-launch expansion curve: snappy upward velocity with long, fluid settle.
+#[inline]
+pub fn ios_spring_open(t: f32) -> f32 {
+    cubic_bezier(0.24, 0.90, 0.22, 1.0, t)
+}
+
+/// iOS SpringBoard app-close retraction curve: immediate magnetic pull back toward the icon.
+#[inline]
+pub fn ios_spring_close(t: f32) -> f32 {
+    cubic_bezier(0.28, 0.86, 0.24, 1.0, t)
+}
+
+/// Dynamic squircle corner radius during iOS launcher icon-to-window morphing.
+/// Morphs smoothly from an iOS icon squircle (`24%` of min dimension) at `open_progress = 0.0`
+/// to `final_radius` at `open_progress = 1.0`.
+#[inline]
+pub fn ios_morph_corner_radius(
+    cur_w: f32,
+    cur_h: f32,
+    final_radius: f32,
+    open_progress: f32,
+) -> f32 {
+    let p = open_progress.clamp(0.0, 1.0);
+    let min_dim = cur_w.min(cur_h).max(1.0);
+    let icon_r = min_dim * 0.24;
+    lerp(icon_r, final_radius.max(0.0), p.powf(0.65)).clamp(0.0, min_dim * 0.46)
+}
+
 /// Edge from which a popover/menu blooms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnchorEdge {
@@ -440,5 +476,42 @@ mod tests {
         let (p_next, _) =
             step_critically_damped_spring(p_rev, v_rev, 0.0, ALL_WORKSPACES_CLOSE_OMEGA, 0.016);
         assert!(p_next < 1.0 && p_next >= 0.0, "reversal frame {p_next}");
+    }
+
+    #[test]
+    fn ios_launcher_curves_and_morph_radius_match_contract() {
+        for f in [ios_spring_open, ios_spring_close] {
+            assert!((f(0.0) - 0.0).abs() < 1e-5);
+            assert!((f(1.0) - 1.0).abs() < 1e-5);
+            for i in 0..=100 {
+                let v = f(i as f32 / 100.0);
+                assert!((0.0..=1.0).contains(&v), "iOS spring out of [0,1]: {v}");
+            }
+        }
+        assert!(
+            ios_spring_open(0.25) > 0.55,
+            "iOS open must accelerate rapidly: got {}",
+            ios_spring_open(0.25)
+        );
+        assert!(
+            ios_spring_close(0.25) > 0.50,
+            "iOS close must pull magnetically early: got {}",
+            ios_spring_close(0.25)
+        );
+
+        let r_icon = ios_morph_corner_radius(54.0, 54.0, 20.0, 0.0);
+        assert!((r_icon - 54.0 * 0.24).abs() < 1e-4, "r_icon={r_icon}");
+
+        let r_mid = ios_morph_corner_radius(600.0, 420.0, 20.0, 0.5);
+        assert!(
+            r_mid > r_icon && r_mid > 20.0,
+            "mid-flight card must have elevated super-rounded radius: got {r_mid}"
+        );
+
+        let r_end = ios_morph_corner_radius(1200.0, 800.0, 20.0, 1.0);
+        assert!((r_end - 20.0).abs() < 1e-4, "r_end={r_end}");
+
+        let r_zero = ios_morph_corner_radius(1920.0, 1080.0, 0.0, 1.0);
+        assert!(r_zero.abs() < 1e-4, "r_zero={r_zero}");
     }
 }

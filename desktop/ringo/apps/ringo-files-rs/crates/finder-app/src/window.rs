@@ -855,7 +855,7 @@ impl FinderWindow {
 
         // Assemble main layout
         let right_vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        right_vbox.add_css_class("finder-view-canvas");
+        right_vbox.add_css_class("finder-right-pane");
         right_vbox.set_hexpand(true);
         right_vbox.set_vexpand(true);
         right_vbox.append(&chrome.toolbar_handle);

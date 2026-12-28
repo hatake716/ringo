@@ -13,6 +13,8 @@ pub const BASE_STYLE_CSS: &str = include_str!("../../../assets/style.css");
 
 const MACOS_DESKTOP_SCHEMA: &str = "org.ringo.shell.extensions.desktop";
 const GLASS_TINT_KEY: &str = "glass-tint";
+const LIQUID_GLASS_SCHEMA: &str = "org.ringo.shell.extensions.liquid-glass";
+const LIQUID_GLASS_FALLBACK_KEY: &str = "menu-tint-strength";
 const ACCENT_CHOICE_KEY: &str = "accent-color-choice";
 const MULTICOLOR_NATIVE_KEY: &str = "multicolor-native-accent";
 const INTERFACE_SCHEMA: &str = "org.gnome.desktop.interface";
@@ -23,6 +25,8 @@ const BUTTON_LAYOUT_KEY: &str = "button-layout";
 const SCHEMA_DIR_ENV: &str = "RINGO_DESKTOP_SCHEMA_DIR";
 const DEFAULT_TINT: f64 = 0.5;
 const DEFAULT_BUTTON_LAYOUT: &str = "close,minimize,maximize:";
+const BASE_STYLE_PRIORITY: u32 = gtk::STYLE_PROVIDER_PRIORITY_USER + 1;
+const DYNAMIC_GLASS_PRIORITY: u32 = gtk::STYLE_PROVIDER_PRIORITY_USER + 2;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GlassThemeState {
@@ -329,10 +333,50 @@ fn accent_fg_for_hex(accent_hex: &str) -> &'static str {
     }
 }
 
-/// Generate Forma light/dark Liquid Glass CSS variable and `@define-color` overrides
-/// scaled cleanly by `state.glass_tint.clamp(0.0, 1.0)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GlassSurfaceAlphas {
+    pub bg: f64,
+    pub sidebar: f64,
+    pub content: f64,
+    pub chrome: f64,
+    pub capsule: f64,
+    pub search: f64,
+    pub quicklook: f64,
+    pub quicklook_header: f64,
+}
+
+pub(crate) fn surface_alphas(tint: f64, dark: bool) -> GlassSurfaceAlphas {
+    let t = sanitize_tint(tint);
+    if dark {
+        GlassSurfaceAlphas {
+            bg: round3(0.62 + 0.35 * t),
+            sidebar: round3(0.055 + 0.035 * t),
+            content: round3(0.12 + 0.18 * t),
+            chrome: round3(0.08 + 0.12 * t),
+            capsule: round3(0.055 + 0.065 * t),
+            search: round3(0.055 + 0.055 * t),
+            quicklook: round3(0.64 + 0.33 * t),
+            quicklook_header: round3(0.05 + 0.04 * t),
+        }
+    } else {
+        GlassSurfaceAlphas {
+            bg: round3(0.56 + 0.41 * t),
+            sidebar: round3(0.22 + 0.16 * t),
+            content: round3(0.16 + 0.20 * t),
+            chrome: round3(0.10 + 0.14 * t),
+            capsule: round3(0.045 + 0.045 * t),
+            search: round3(0.045 + 0.045 * t),
+            quicklook: round3(0.60 + 0.37 * t),
+            quicklook_header: round3(0.16 + 0.14 * t),
+        }
+    }
+}
+
+/// Generate Forma light/dark Liquid Glass CSS variable, `@define-color`, and direct surface
+/// overrides scaled cleanly by `state.glass_tint.clamp(0.0, 1.0)`.
 pub fn generate_dynamic_css(state: &GlassThemeState) -> String {
     let t = sanitize_tint(state.glass_tint);
+    let a = surface_alphas(t, state.dark);
     let default_accent = if state.dark { "#0091ff" } else { "#0088ff" };
     let accent = state
         .accent_hex
@@ -341,147 +385,201 @@ pub fn generate_dynamic_css(state: &GlassThemeState) -> String {
         .unwrap_or_else(|| default_accent.to_string());
     let accent_fg = accent_fg_for_hex(&accent);
 
-    if state.dark {
-        let bg_a = round3(0.76 + 0.22 * t);
-        let sidebar_a = round3(0.70 + 0.26 * t);
-        let content_a = round3(0.92 + 0.08 * t);
-        let chrome_a = round3(0.80 + 0.18 * t);
-        let capsule_a = round3(0.055 + 0.065 * t);
-        let search_a = round3(0.055 + 0.055 * t);
-        let ql_a = round3(0.78 + 0.19 * t);
-
-        format!(
-            "/* Finder Liquid Glass dynamic overrides (dark, tint={t:.3}) */\n\
-             @define-color finder_bg rgba(35, 35, 38, {bg_a:.3});\n\
-             @define-color finder_content_bg rgba(28, 28, 30, {content_a:.3});\n\
-             @define-color finder_canvas rgba(28, 28, 30, {content_a:.3});\n\
-             @define-color finder_chrome_bg rgba(35, 35, 38, {chrome_a:.3});\n\
-             @define-color finder_ink rgba(255, 255, 255, 0.88);\n\
-             @define-color finder_fg rgba(255, 255, 255, 0.88);\n\
-             @define-color finder_backdrop_fg rgba(255, 255, 255, 0.60);\n\
-             @define-color finder_muted rgba(255, 255, 255, 0.55);\n\
-             @define-color finder_caption rgba(255, 255, 255, 0.55);\n\
-             @define-color finder_tertiary rgba(255, 255, 255, 0.28);\n\
-             @define-color finder_accent {accent};\n\
-             @define-color finder_selection {accent};\n\
-             @define-color finder_selection_fg {accent_fg};\n\
-             @define-color finder_row_icon {accent};\n\
-             @define-color finder_drop_bg alpha({accent}, 0.18);\n\
-             @define-color finder_drop_edge alpha({accent}, 0.80);\n\
-             @define-color finder_rubberband_bg alpha({accent}, 0.22);\n\
-             @define-color finder_rubberband_border alpha({accent}, 0.85);\n\
-             @define-color accent_bg_color {accent};\n\
-             @define-color accent_fg_color {accent_fg};\n\
-             @define-color accent_color {accent};\n\
-             @define-color finder_selection_unfocused rgba(255, 255, 255, 0.13);\n\
-             @define-color finder_selection_backdrop rgba(255, 255, 255, 0.13);\n\
-             @define-color finder_separator rgba(255, 255, 255, 0.12);\n\
-             @define-color finder_hover rgba(255, 255, 255, 0.07);\n\
-             @define-color finder_list_stripe rgba(255, 255, 255, 0.032);\n\
-             @define-color finder_sidebar rgba(40, 40, 44, {sidebar_a:.3});\n\
-             @define-color finder_sidebar_edge rgba(255, 255, 255, 0.12);\n\
-             @define-color finder_sidebar_shadow rgba(0, 0, 0, 0.45);\n\
-             @define-color finder_sidebar_sel rgba(255, 255, 255, 0.11);\n\
-             @define-color finder_capsule rgba(255, 255, 255, {capsule_a:.3});\n\
-             @define-color finder_search_bg rgba(255, 255, 255, {search_a:.3});\n\
-             @define-color finder_tabbar rgba(35, 35, 38, {chrome_a:.3});\n\
-             @define-color finder_tab_active rgba(255, 255, 255, 0.12);\n\
-             @define-color finder_statusbar rgba(35, 35, 38, {chrome_a:.3});\n\
-             @define-color finder_pickerbar rgba(35, 35, 38, {chrome_a:.3});\n\
-             @define-color finder_preview_pane rgba(28, 28, 30, {content_a:.3});\n\
-             @define-color finder_quicklook rgba(35, 35, 38, {ql_a:.3});\n\
-             @define-color finder_quicklook_header rgba(40, 40, 44, {sidebar_a:.3});\n\
-             @define-color finder_backdrop_chrome rgba(35, 35, 38, {chrome_a:.3});\n\
-             \n\
-             :root,\n\
-             window.finder-quicklook {{\n\
-               --accent-bg-color: {accent};\n\
-               --accent-fg-color: {accent_fg};\n\
-               --accent-color: {accent};\n\
-             }}\n\
-             \n\
-             window.finder-window {{\n\
-               --window-bg-color: rgba(35, 35, 38, {bg_a:.3});\n\
-               --view-bg-color: rgba(28, 28, 30, {content_a:.3});\n\
-               --headerbar-bg-color: rgba(35, 35, 38, {chrome_a:.3});\n\
-               --sidebar-bg-color: rgba(40, 40, 44, {sidebar_a:.3});\n\
-               --sidebar-border-color: rgba(255, 255, 255, 0.12);\n\
-               --accent-bg-color: {accent};\n\
-               --accent-fg-color: {accent_fg};\n\
-               --accent-color: {accent};\n\
-             }}\n"
+    let (
+        mode_name,
+        bg_rgba,
+        content_rgba,
+        chrome_rgba,
+        sidebar_rgba,
+        ql_rgba,
+        ql_header_rgba,
+        ink,
+        backdrop_fg,
+        muted,
+        tertiary,
+        drop_bg_a,
+        drop_edge_a,
+        rubber_bg_a,
+        rubber_border_a,
+        sel_unfocused,
+        separator,
+        hover,
+        list_stripe,
+        sidebar_edge,
+        sidebar_shadow,
+        sidebar_sel,
+        capsule_rgba,
+        search_rgba,
+        tab_active,
+    ) = if state.dark {
+        (
+            "dark",
+            format!("rgba(35, 35, 38, {:.3})", a.bg),
+            format!("rgba(18, 18, 22, {:.3})", a.content),
+            format!("rgba(28, 28, 32, {:.3})", a.chrome),
+            format!("rgba(255, 255, 255, {:.3})", a.sidebar),
+            format!("rgba(35, 35, 38, {:.3})", a.quicklook),
+            format!("rgba(255, 255, 255, {:.3})", a.quicklook_header),
+            "rgba(255, 255, 255, 0.88)",
+            "rgba(255, 255, 255, 0.60)",
+            "rgba(255, 255, 255, 0.55)",
+            "rgba(255, 255, 255, 0.28)",
+            "0.18",
+            "0.80",
+            "0.22",
+            "0.85",
+            "rgba(255, 255, 255, 0.13)",
+            "rgba(255, 255, 255, 0.12)",
+            "rgba(255, 255, 255, 0.07)",
+            "rgba(255, 255, 255, 0.032)",
+            "rgba(255, 255, 255, 0.12)",
+            "rgba(0, 0, 0, 0.45)",
+            "rgba(255, 255, 255, 0.11)",
+            format!("rgba(255, 255, 255, {:.3})", a.capsule),
+            format!("rgba(255, 255, 255, {:.3})", a.search),
+            "rgba(255, 255, 255, 0.12)",
         )
     } else {
-        let bg_a = round3(0.70 + 0.28 * t);
-        let sidebar_a = round3(0.68 + 0.28 * t);
-        let content_a = round3(0.92 + 0.08 * t);
-        let chrome_a = round3(0.76 + 0.22 * t);
-        let capsule_a = round3(0.045 + 0.045 * t);
-        let search_a = round3(0.045 + 0.045 * t);
-        let ql_a = round3(0.76 + 0.21 * t);
-
-        format!(
-            "/* Finder Liquid Glass dynamic overrides (light, tint={t:.3}) */\n\
-             @define-color finder_bg rgba(245, 245, 247, {bg_a:.3});\n\
-             @define-color finder_content_bg rgba(255, 255, 255, {content_a:.3});\n\
-             @define-color finder_canvas rgba(255, 255, 255, {content_a:.3});\n\
-             @define-color finder_chrome_bg rgba(245, 245, 247, {chrome_a:.3});\n\
-             @define-color finder_ink rgba(0, 0, 0, 0.85);\n\
-             @define-color finder_fg rgba(0, 0, 0, 0.85);\n\
-             @define-color finder_backdrop_fg rgba(0, 0, 0, 0.50);\n\
-             @define-color finder_muted rgba(0, 0, 0, 0.52);\n\
-             @define-color finder_caption rgba(0, 0, 0, 0.52);\n\
-             @define-color finder_tertiary rgba(0, 0, 0, 0.28);\n\
-             @define-color finder_accent {accent};\n\
-             @define-color finder_selection {accent};\n\
-             @define-color finder_selection_fg {accent_fg};\n\
-             @define-color finder_row_icon {accent};\n\
-             @define-color finder_drop_bg alpha({accent}, 0.14);\n\
-             @define-color finder_drop_edge alpha({accent}, 0.72);\n\
-             @define-color finder_rubberband_bg alpha({accent}, 0.16);\n\
-             @define-color finder_rubberband_border alpha({accent}, 0.78);\n\
-             @define-color accent_bg_color {accent};\n\
-             @define-color accent_fg_color {accent_fg};\n\
-             @define-color accent_color {accent};\n\
-             @define-color finder_selection_unfocused rgba(0, 0, 0, 0.09);\n\
-             @define-color finder_selection_backdrop rgba(0, 0, 0, 0.09);\n\
-             @define-color finder_separator rgba(0, 0, 0, 0.10);\n\
-             @define-color finder_hover rgba(0, 0, 0, 0.05);\n\
-             @define-color finder_list_stripe rgba(0, 0, 0, 0.03);\n\
-             @define-color finder_sidebar rgba(239, 239, 244, {sidebar_a:.3});\n\
-             @define-color finder_sidebar_edge rgba(0, 0, 0, 0.09);\n\
-             @define-color finder_sidebar_shadow rgba(0, 0, 0, 0.12);\n\
-             @define-color finder_sidebar_sel rgba(0, 0, 0, 0.08);\n\
-             @define-color finder_capsule rgba(0, 0, 0, {capsule_a:.3});\n\
-             @define-color finder_search_bg rgba(0, 0, 0, {search_a:.3});\n\
-             @define-color finder_tabbar rgba(240, 240, 244, {chrome_a:.3});\n\
-             @define-color finder_tab_active rgba(255, 255, 255, 0.94);\n\
-             @define-color finder_statusbar rgba(245, 245, 247, {chrome_a:.3});\n\
-             @define-color finder_pickerbar rgba(245, 245, 247, {chrome_a:.3});\n\
-             @define-color finder_preview_pane rgba(255, 255, 255, {content_a:.3});\n\
-             @define-color finder_quicklook rgba(245, 245, 247, {ql_a:.3});\n\
-             @define-color finder_quicklook_header rgba(239, 239, 244, {sidebar_a:.3});\n\
-             @define-color finder_backdrop_chrome rgba(245, 245, 247, {chrome_a:.3});\n\
-             \n\
-             :root,\n\
-             window.finder-quicklook {{\n\
-               --accent-bg-color: {accent};\n\
-               --accent-fg-color: {accent_fg};\n\
-               --accent-color: {accent};\n\
-             }}\n\
-             \n\
-             window.finder-window {{\n\
-               --window-bg-color: rgba(245, 245, 247, {bg_a:.3});\n\
-               --view-bg-color: rgba(255, 255, 255, {content_a:.3});\n\
-               --headerbar-bg-color: rgba(245, 245, 247, {chrome_a:.3});\n\
-               --sidebar-bg-color: rgba(239, 239, 244, {sidebar_a:.3});\n\
-               --sidebar-border-color: rgba(0, 0, 0, 0.09);\n\
-               --accent-bg-color: {accent};\n\
-               --accent-fg-color: {accent_fg};\n\
-               --accent-color: {accent};\n\
-             }}\n"
+        (
+            "light",
+            format!("rgba(245, 245, 247, {:.3})", a.bg),
+            format!("rgba(255, 255, 255, {:.3})", a.content),
+            format!("rgba(240, 240, 244, {:.3})", a.chrome),
+            format!("rgba(255, 255, 255, {:.3})", a.sidebar),
+            format!("rgba(245, 245, 247, {:.3})", a.quicklook),
+            format!("rgba(255, 255, 255, {:.3})", a.quicklook_header),
+            "rgba(0, 0, 0, 0.85)",
+            "rgba(0, 0, 0, 0.50)",
+            "rgba(0, 0, 0, 0.52)",
+            "rgba(0, 0, 0, 0.28)",
+            "0.14",
+            "0.72",
+            "0.16",
+            "0.78",
+            "rgba(0, 0, 0, 0.09)",
+            "rgba(0, 0, 0, 0.10)",
+            "rgba(0, 0, 0, 0.05)",
+            "rgba(0, 0, 0, 0.03)",
+            "rgba(0, 0, 0, 0.09)",
+            "rgba(0, 0, 0, 0.12)",
+            "rgba(0, 0, 0, 0.08)",
+            format!("rgba(0, 0, 0, {:.3})", a.capsule),
+            format!("rgba(0, 0, 0, {:.3})", a.search),
+            "rgba(255, 255, 255, 0.94)",
         )
-    }
+    };
+
+    format!(
+        "/* Finder Liquid Glass dynamic overrides ({mode_name}, tint={t:.3}) */\n\
+         @define-color finder_bg {bg_rgba};\n\
+         @define-color finder_content_bg {content_rgba};\n\
+         @define-color finder_canvas {content_rgba};\n\
+         @define-color finder_chrome_bg {chrome_rgba};\n\
+         @define-color finder_ink {ink};\n\
+         @define-color finder_fg {ink};\n\
+         @define-color finder_backdrop_fg {backdrop_fg};\n\
+         @define-color finder_muted {muted};\n\
+         @define-color finder_caption {muted};\n\
+         @define-color finder_tertiary {tertiary};\n\
+         @define-color finder_accent {accent};\n\
+         @define-color finder_selection {accent};\n\
+         @define-color finder_selection_fg {accent_fg};\n\
+         @define-color finder_row_icon {accent};\n\
+         @define-color finder_drop_bg alpha({accent}, {drop_bg_a});\n\
+         @define-color finder_drop_edge alpha({accent}, {drop_edge_a});\n\
+         @define-color finder_rubberband_bg alpha({accent}, {rubber_bg_a});\n\
+         @define-color finder_rubberband_border alpha({accent}, {rubber_border_a});\n\
+         @define-color accent_bg_color {accent};\n\
+         @define-color accent_fg_color {accent_fg};\n\
+         @define-color accent_color {accent};\n\
+         @define-color finder_selection_unfocused {sel_unfocused};\n\
+         @define-color finder_selection_backdrop {sel_unfocused};\n\
+         @define-color finder_separator {separator};\n\
+         @define-color finder_hover {hover};\n\
+         @define-color finder_list_stripe {list_stripe};\n\
+         @define-color finder_sidebar {sidebar_rgba};\n\
+         @define-color finder_sidebar_edge {sidebar_edge};\n\
+         @define-color finder_sidebar_shadow {sidebar_shadow};\n\
+         @define-color finder_sidebar_sel {sidebar_sel};\n\
+         @define-color finder_capsule {capsule_rgba};\n\
+         @define-color finder_search_bg {search_rgba};\n\
+         @define-color finder_tabbar {chrome_rgba};\n\
+         @define-color finder_tab_active {tab_active};\n\
+         @define-color finder_statusbar {chrome_rgba};\n\
+         @define-color finder_pickerbar {chrome_rgba};\n\
+         @define-color finder_preview_pane {content_rgba};\n\
+         @define-color finder_quicklook {ql_rgba};\n\
+         @define-color finder_quicklook_header {ql_header_rgba};\n\
+         @define-color finder_backdrop_chrome {chrome_rgba};\n\
+         \n\
+         :root,\n\
+         window.finder-quicklook {{\n\
+           --accent-bg-color: {accent};\n\
+           --accent-fg-color: {accent_fg};\n\
+           --accent-color: {accent};\n\
+         }}\n\
+         \n\
+         window.finder-quicklook,\n\
+         window.finder-quicklook.background,\n\
+         window.finder-quicklook:backdrop,\n\
+         window.finder-quicklook.background:backdrop {{\n\
+           --window-bg-color: {ql_rgba};\n\
+           --view-bg-color: {content_rgba};\n\
+           --headerbar-bg-color: {ql_header_rgba};\n\
+           background-color: {ql_rgba};\n\
+           background-image: none;\n\
+         }}\n\
+         \n\
+         window.finder-window,\n\
+         window.finder-window.background,\n\
+         window.finder-window:backdrop,\n\
+         window.finder-window.background:backdrop,\n\
+         .finder-window {{\n\
+           --window-bg-color: {bg_rgba};\n\
+           --view-bg-color: {content_rgba};\n\
+           --headerbar-bg-color: {chrome_rgba};\n\
+           --sidebar-bg-color: {sidebar_rgba};\n\
+           --sidebar-border-color: {sidebar_edge};\n\
+           --accent-bg-color: {accent};\n\
+           --accent-fg-color: {accent_fg};\n\
+           --accent-color: {accent};\n\
+           background-color: {bg_rgba};\n\
+           background-image: none;\n\
+         }}\n\
+         \n\
+         .finder-sidebar {{\n\
+           background-color: {sidebar_rgba};\n\
+         }}\n\
+         \n\
+         .finder-view-canvas,\n\
+         .finder-preview-pane,\n\
+         .finder-terminal-log-pane,\n\
+         .finder-quicklook-body {{\n\
+           background-color: {content_rgba};\n\
+         }}\n\
+         \n\
+         .finder-view-canvas .finder-preview-pane {{\n\
+           background-color: transparent;\n\
+           background-image: none;\n\
+         }}\n\
+         \n\
+         .finder-tabbar,\n\
+         .finder-pathbar,\n\
+         .finder-statusbar,\n\
+         .finder-pickerbar,\n\
+         .finder-terminal-header,\n\
+         .finder-log-subbar {{\n\
+           background-color: {chrome_rgba};\n\
+         }}\n\
+         \n\
+         .finder-quicklook-header,\n\
+         .finder-quicklook-header:backdrop,\n\
+         .finder-quicklook-footer {{\n\
+           background-color: {ql_header_rgba};\n\
+           background-image: none;\n\
+           box-shadow: none;\n\
+         }}\n"
+    )
 }
 
 /// Safely read current macOS desktop glass-tint, color-scheme, accent-color,
@@ -491,6 +589,10 @@ pub fn read_theme_state() -> GlassThemeState {
 
     if let Some(macos_settings) = lookup_settings(MACOS_DESKTOP_SCHEMA, GLASS_TINT_KEY, true) {
         state.glass_tint = sanitize_tint(macos_settings.double(GLASS_TINT_KEY));
+    } else if let Some(lg_settings) =
+        lookup_settings(LIQUID_GLASS_SCHEMA, LIQUID_GLASS_FALLBACK_KEY, false)
+    {
+        state.glass_tint = sanitize_tint(lg_settings.double(LIQUID_GLASS_FALLBACK_KEY));
     }
 
     if let Some(iface_settings) = lookup_settings(INTERFACE_SCHEMA, COLOR_SCHEME_KEY, false) {
@@ -687,9 +789,15 @@ struct GlassRuntime {
     _accent_monitor: Option<gio::FileMonitor>,
 }
 
+pub(crate) struct GlassTintGuard {
+    _cb: Rc<dyn Fn(f64)>,
+}
+
 thread_local! {
     static GLASS_RUNTIME: RefCell<Option<GlassRuntime>> = const { RefCell::new(None) };
     static THEME_LISTENERS: RefCell<Vec<std::rc::Weak<dyn Fn()>>> = const { RefCell::new(Vec::new()) };
+    static GLASS_TINT_LISTENERS: RefCell<Vec<std::rc::Weak<dyn Fn(f64)>>> =
+        const { RefCell::new(Vec::new()) };
     static ACCENT_CACHE: RefCell<Option<(std::time::Instant, bool, Option<String>)>> =
         const { RefCell::new(None) };
 }
@@ -706,6 +814,27 @@ fn notify_theme_changed() {
     }
 }
 
+fn notify_glass_tint_changed(tint: f64) {
+    let callbacks: Vec<Rc<dyn Fn(f64)>> = GLASS_TINT_LISTENERS.with(|list| {
+        let mut guard = list.borrow_mut();
+        guard.retain(|w| w.strong_count() > 0);
+        guard.iter().filter_map(std::rc::Weak::upgrade).collect()
+    });
+    for cb in callbacks {
+        cb(tint);
+    }
+}
+
+/// Watch `glass-tint` changes without triggering heavy sidebar/view icon rebuilds.
+pub(crate) fn connect_glass_tint_changed<F: Fn(f64) + 'static>(on_change: F) -> GlassTintGuard {
+    let cb: Rc<dyn Fn(f64)> = Rc::new(on_change);
+    let weak = Rc::downgrade(&cb);
+    GLASS_TINT_LISTENERS.with(|list| {
+        list.borrow_mut().push(weak);
+    });
+    GlassTintGuard { _cb: cb }
+}
+
 fn bind_color_scheme_if_supported(display: &gdk::Display, provider: &gtk::CssProvider) {
     let settings = gtk::Settings::for_display(display);
     if settings
@@ -720,8 +849,9 @@ fn bind_color_scheme_if_supported(display: &gdk::Display, provider: &gtk::CssPro
     }
 }
 
-/// Install the base Liquid Glass stylesheet at `STYLE_PROVIDER_PRIORITY_APPLICATION`
-/// and the dynamic theme override provider at `STYLE_PROVIDER_PRIORITY_USER`.
+/// Install the base Liquid Glass stylesheet at `STYLE_PROVIDER_PRIORITY_USER + 1`
+/// and the dynamic theme override provider at `STYLE_PROVIDER_PRIORITY_USER + 2`
+/// so Files(RS) cleanly overrides the desktop `USER` base window background.
 pub fn apply_glass_css(display: &gdk::Display) {
     GLASS_RUNTIME.with(|slot| {
         if let Some(prev) = slot.borrow_mut().take() {
@@ -738,7 +868,7 @@ pub fn apply_glass_css(display: &gdk::Display) {
         gtk::style_context_add_provider_for_display(
             display,
             &base_provider,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            BASE_STYLE_PRIORITY,
         );
 
         let dyn_provider = gtk::CssProvider::new();
@@ -765,13 +895,18 @@ pub fn apply_glass_css(display: &gdk::Display) {
         gtk::style_context_add_provider_for_display(
             display,
             &dyn_provider,
-            gtk::STYLE_PROVIDER_PRIORITY_USER,
+            DYNAMIC_GLASS_PRIORITY,
         );
 
         let mut settings_handles = Vec::new();
         if let Some(s) = lookup_settings(MACOS_DESKTOP_SCHEMA, GLASS_TINT_KEY, true) {
             let reload_cb = reload.clone();
-            s.connect_changed(Some(GLASS_TINT_KEY), move |_, _| reload_cb());
+            s.connect_changed(Some(GLASS_TINT_KEY), move |settings, _| {
+                reload_cb();
+                notify_glass_tint_changed(sanitize_tint(settings.double(GLASS_TINT_KEY)));
+            });
+            // GSettings only emits `changed` after reading the key on this instance.
+            let _ = s.double(GLASS_TINT_KEY);
             if let Some(schema) = s.settings_schema() {
                 if schema.has_key(ACCENT_CHOICE_KEY) {
                     let reload_choice = reload.clone();
@@ -790,6 +925,17 @@ pub fn apply_glass_css(display: &gdk::Display) {
                     let _ = s.string(MULTICOLOR_NATIVE_KEY);
                 }
             }
+            settings_handles.push(s);
+        } else if let Some(s) = lookup_settings(LIQUID_GLASS_SCHEMA, LIQUID_GLASS_FALLBACK_KEY, false)
+        {
+            let reload_cb = reload.clone();
+            s.connect_changed(Some(LIQUID_GLASS_FALLBACK_KEY), move |settings, _| {
+                reload_cb();
+                notify_glass_tint_changed(sanitize_tint(
+                    settings.double(LIQUID_GLASS_FALLBACK_KEY),
+                ));
+            });
+            let _ = s.double(LIQUID_GLASS_FALLBACK_KEY);
             settings_handles.push(s);
         }
         if let Some(s) = lookup_settings(INTERFACE_SCHEMA, COLOR_SCHEME_KEY, false) {
@@ -811,6 +957,7 @@ pub fn apply_glass_css(display: &gdk::Display) {
         if let Some(s) = lookup_settings(WM_PREFS_SCHEMA, BUTTON_LAYOUT_KEY, false) {
             let reload_cb = reload.clone();
             s.connect_changed(Some(BUTTON_LAYOUT_KEY), move |_, _| reload_cb());
+            let _ = s.string(BUTTON_LAYOUT_KEY);
             settings_handles.push(s);
         }
 
@@ -862,9 +1009,16 @@ mod tests {
             button_layout: DEFAULT_BUTTON_LAYOUT.to_string(),
             accent_hex: None,
         });
-        assert!(light.contains("@define-color finder_bg rgba(245, 245, 247, 0.770);"));
-        assert!(light.contains("@define-color finder_sidebar rgba(239, 239, 244, 0.750);"));
+        assert!(light.contains("@define-color finder_bg rgba(245, 245, 247, 0.663);"));
+        assert!(light.contains("@define-color finder_sidebar rgba(255, 255, 255, 0.260);"));
+        assert!(light.contains("@define-color finder_content_bg rgba(255, 255, 255, 0.210);"));
+        assert!(light.contains("@define-color finder_quicklook rgba(245, 245, 247, 0.693);"));
         assert!(light.contains("@define-color finder_selection #0088ff;"));
+        assert!(light.contains("window.finder-window:backdrop"));
+        assert!(light.contains("background-color: rgba(245, 245, 247, 0.663);"));
+        assert!(light.contains(".finder-sidebar {\nbackground-color: rgba(255, 255, 255, 0.260);"));
+        assert!(light.contains(".finder-view-canvas,\n.finder-preview-pane,\n.finder-terminal-log-pane,\n.finder-quicklook-body {\nbackground-color: rgba(255, 255, 255, 0.210);"));
+        assert!(light.contains("background-color: rgba(245, 245, 247, 0.693);"));
 
         let dark = generate_dynamic_css(&GlassThemeState {
             dark: true,
@@ -872,9 +1026,15 @@ mod tests {
             button_layout: DEFAULT_BUTTON_LAYOUT.to_string(),
             accent_hex: None,
         });
-        assert!(dark.contains("@define-color finder_bg rgba(35, 35, 38, 0.815);"));
-        assert!(dark.contains("@define-color finder_sidebar rgba(40, 40, 44, 0.765);"));
+        assert!(dark.contains("@define-color finder_bg rgba(35, 35, 38, 0.708);"));
+        assert!(dark.contains("@define-color finder_sidebar rgba(255, 255, 255, 0.064);"));
+        assert!(dark.contains("@define-color finder_content_bg rgba(18, 18, 22, 0.165);"));
+        assert!(dark.contains("@define-color finder_quicklook rgba(35, 35, 38, 0.723);"));
         assert!(dark.contains("@define-color finder_selection #0091ff;"));
+        assert!(dark.contains("background-color: rgba(35, 35, 38, 0.708);"));
+        assert!(dark.contains(".finder-sidebar {\nbackground-color: rgba(255, 255, 255, 0.064);"));
+        assert!(dark.contains("background-color: rgba(18, 18, 22, 0.165);"));
+        assert!(dark.contains("background-color: rgba(35, 35, 38, 0.723);"));
     }
 
     #[test]
@@ -890,7 +1050,8 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(low_neg, low_zero);
-        assert!(low_zero.contains("@define-color finder_bg rgba(245, 245, 247, 0.700);"));
+        assert!(low_zero.contains("@define-color finder_bg rgba(245, 245, 247, 0.560);"));
+        assert!(low_zero.contains("background-color: rgba(245, 245, 247, 0.560);"));
 
         let high_over = generate_dynamic_css(&GlassThemeState {
             dark: true,
@@ -903,7 +1064,8 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(high_over, high_one);
-        assert!(high_one.contains("@define-color finder_bg rgba(35, 35, 38, 0.980);"));
+        assert!(high_one.contains("@define-color finder_bg rgba(35, 35, 38, 0.970);"));
+        assert!(high_one.contains("background-color: rgba(35, 35, 38, 0.970);"));
 
         let nan_css = generate_dynamic_css(&GlassThemeState {
             glass_tint: f64::NAN,
@@ -911,6 +1073,61 @@ mod tests {
         });
         let default_css = generate_dynamic_css(&GlassThemeState::default());
         assert_eq!(nan_css, default_css);
+    }
+
+    #[test]
+    fn composited_surface_alphas_are_translucent_monotonic_and_distinct() {
+        let eff = |a0: f64, a1: f64| a0 + a1 * (1.0 - a0);
+        for dark in [false, true] {
+            let low = surface_alphas(0.0, dark);
+            let mid = surface_alphas(0.5, dark);
+            let high = surface_alphas(1.0, dark);
+
+            let low_content = eff(low.bg, low.content);
+            let mid_content = eff(mid.bg, mid.content);
+            let high_content = eff(high.bg, high.content);
+            assert!(
+                (0.56..=0.70).contains(&low_content),
+                "dark={dark} low_content={low_content}"
+            );
+            assert!(low_content < mid_content && mid_content < high_content);
+            assert!(high_content >= 0.97);
+            assert!(high_content - low_content >= 0.30);
+
+            let low_sidebar = eff(low.bg, low.sidebar);
+            let mid_sidebar = eff(mid.bg, mid.sidebar);
+            let high_sidebar = eff(high.bg, high.sidebar);
+            assert!(
+                (0.56..=0.70).contains(&low_sidebar),
+                "dark={dark} low_sidebar={low_sidebar}"
+            );
+            assert!(low_sidebar < mid_sidebar && mid_sidebar < high_sidebar);
+            assert!(high_sidebar >= 0.97);
+        }
+    }
+
+    #[test]
+    fn base_style_css_protects_popovers_and_avoids_double_opaque_layers() {
+        assert!(!BASE_STYLE_CSS.contains("window.finder-window contents"));
+        assert!(!BASE_STYLE_CSS.contains("window.finder-quicklook contents"));
+        assert!(BASE_STYLE_CSS.contains("window.finder-window > contents"));
+        assert!(BASE_STYLE_CSS.contains("window.finder-quicklook > contents"));
+        assert!(BASE_STYLE_CSS.contains(".finder-right-pane"));
+        assert!(BASE_STYLE_CSS.contains(".finder-view-canvas .finder-preview-pane"));
+
+        let col_block = BASE_STYLE_CSS
+            .split(".finder-column {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect(".finder-column block");
+        assert!(col_block.contains("background-color: transparent;"));
+
+        let term_block = BASE_STYLE_CSS
+            .split(".finder-terminal-pane {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect(".finder-terminal-pane block");
+        assert!(term_block.contains("background-color: transparent;"));
     }
 
     #[test]

@@ -2570,16 +2570,23 @@ fn update_pointer_focus_with_relative(
                                 origin_monitor: origin_monitor.clone(),
                                 origin_workspace,
                             });
-                            if let Some(out) = state.active_output() {
-                                let wa = state.output_workarea(&out);
-                                state.tiling.begin_drag_with_origin(
-                                    window_id,
-                                    out.name(),
-                                    wa,
-                                    (pos.x.round() as i32, pos.y.round() as i32),
-                                    origin_tiled_rect,
-                                    origin_monitor,
-                                );
+                            let is_tile_cand = state
+                                .windows
+                                .iter()
+                                .find(|w| w.id == window_id)
+                                .is_some_and(|rw| state.is_auto_tile_candidate(rw));
+                            if is_tile_cand {
+                                if let Some(out) = state.active_output() {
+                                    let wa = state.output_workarea(&out);
+                                    state.tiling.begin_drag_with_origin(
+                                        window_id,
+                                        out.name(),
+                                        wa,
+                                        (pos.x.round() as i32, pos.y.round() as i32),
+                                        origin_tiled_rect,
+                                        origin_monitor,
+                                    );
+                                }
                             }
                         }
                     } else {
@@ -3294,9 +3301,9 @@ pub(crate) fn accumulate_workspace_scroll_step(
     None
 }
 
-pub(crate) const LEFT_EDGE_OUTER_TRIGGER_PX: f64 = 32.0;
-pub(crate) const LEFT_EDGE_INNER_TRIGGER_PX: f64 = 32.0;
-pub(crate) const LEFT_EDGE_TOP_EXCLUSION_PX: f64 = 32.0;
+pub(crate) const LEFT_EDGE_OUTER_TRIGGER_PX: f64 = 28.0;
+pub(crate) const LEFT_EDGE_INNER_TRIGGER_PX: f64 = 28.0;
+pub(crate) const LEFT_EDGE_TOP_EXCLUSION_PX: f64 = 28.0;
 
 pub(crate) fn is_pointer_at_left_edge(outputs: &[RectI32], pos: (f64, f64)) -> bool {
     let (px, py) = pos;
@@ -3832,21 +3839,21 @@ mod tests {
     fn left_edge_trigger_handles_outer_inner_and_menu_bar_exclusion() {
         let single = [RectI32::new(0, 0, 1920, 1080)];
         assert!(is_pointer_at_left_edge(&single, (0.0, 400.0)));
-        assert!(is_pointer_at_left_edge(&single, (31.9, 400.0)));
-        assert!(!is_pointer_at_left_edge(&single, (32.0, 400.0)));
+        assert!(is_pointer_at_left_edge(&single, (27.9, 400.0)));
+        assert!(!is_pointer_at_left_edge(&single, (28.0, 400.0)));
         assert!(!is_pointer_at_left_edge(&single, (500.0, 400.0)));
-        // Top 32px menu bar excluded.
+        // Top 28px menu bar excluded.
         assert!(!is_pointer_at_left_edge(&single, (2.0, 16.0)));
-        assert!(is_pointer_at_left_edge(&single, (2.0, 32.0)));
+        assert!(is_pointer_at_left_edge(&single, (2.0, 28.0)));
 
-        // Dual monitors: both outer left and inner left bezel match menu bar 32px trigger width.
+        // Dual monitors: both outer left and inner left bezel match menu bar 28px trigger width.
         let dual = [
             RectI32::new(0, 0, 1920, 1080),
             RectI32::new(1920, 0, 1920, 1080),
         ];
-        assert!(is_pointer_at_left_edge(&dual, (31.5, 500.0)));
-        assert!(is_pointer_at_left_edge(&dual, (1951.5, 500.0)));
-        assert!(!is_pointer_at_left_edge(&dual, (1952.5, 500.0)));
+        assert!(is_pointer_at_left_edge(&dual, (27.5, 500.0)));
+        assert!(is_pointer_at_left_edge(&dual, (1947.5, 500.0)));
+        assert!(!is_pointer_at_left_edge(&dual, (1948.5, 500.0)));
     }
 
     #[test]

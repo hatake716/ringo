@@ -45,6 +45,7 @@ const OUTSIDE_SCHEMA: &[OutsideEntry] = &[
             "multicolor-native-accent",
             "manual-accent-palette",
             "app-icon-style",
+            "widget-style",
         ],
         prefix_match: false,
         who: "設定アプリの外観・コントロールセンター・lib/appearance.js",

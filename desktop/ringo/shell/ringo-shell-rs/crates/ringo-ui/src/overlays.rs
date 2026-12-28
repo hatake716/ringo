@@ -1149,9 +1149,13 @@ impl NotificationCenter {
             let did = desktop_id;
             btn.connect_clicked(move |_| {
                 win_l.set_visible(false);
+                crate::app_launcher_widget::record_app_launch(&did);
                 ipc_l.send(CompositorCommand::LaunchApp {
                     desktop_id: did.clone(),
                     discrete_gpu: false,
+                    origin_rect: None,
+                    origin_monitor: None,
+                    match_hints: Vec::new(),
                 });
             });
             self.fav_row.append(&btn);
@@ -1854,13 +1858,18 @@ impl SystemDialog {
         scroll.set_propagate_natural_height(true);
         let list = gtk::Box::new(gtk::Orientation::Vertical, 6);
 
-        if windows.is_empty() {
+        let visible_windows: Vec<&WindowSnapshot> = windows
+            .iter()
+            .filter(|w| !crate::app_resolver::is_shell_ui_app_id(&w.app_id))
+            .collect();
+
+        if visible_windows.is_empty() {
             let empty = gtk::Label::new(Some("実行中のアプリケーションはありません"));
             empty.add_css_class("ringo-muted");
             empty.set_xalign(0.0);
             list.append(&empty);
         } else {
-            for w in windows {
+            for w in visible_windows {
                 let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
                 let ic = crate::app_resolver::build_window_icon_image(w, 20);
                 let lbl_text = if w.title.is_empty() {

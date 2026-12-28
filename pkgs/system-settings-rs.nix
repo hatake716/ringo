@@ -97,6 +97,10 @@ stdenvNoCC.mkDerivation {
       echo "macos-desktop のスキーマに manual-accent-palette (s) が無い。" >&2
       exit 1
     }
+    grep -q '<key name="widget-style" type="s">' "$macos_desktop_schema" || {
+      echo "macos-desktop のスキーマに widget-style (s) が無い。" >&2
+      exit 1
+    }
 
     install -Dm0644 ${../desktop/ringo/apps/system-settings/org.nixos.SystemSettings.desktop} \
       "$out/share/applications/org.nixos.SystemSettings.desktop"

@@ -4,8 +4,8 @@ pub mod window;
 pub mod workspace;
 
 pub use rules::{
-    apply_spotlight_rule, is_desktop_icons_window, is_spotlight_window, is_steam_game_class,
-    is_steam_game_pid, is_vm_window_class,
+    apply_spotlight_rule, is_desktop_icons_window, is_shell_ui_window, is_spotlight_window,
+    is_steam_game_class, is_steam_game_pid, is_vm_window_class,
 };
 pub use tiling::{
     adaptive_tile_rect, classify_tiled_state, compute_snap_layout_assignments,
@@ -18,5 +18,5 @@ pub use tiling::{
     SnapLayoutTemplate, TileAction, TileRatios, TiledWindowInfo, TilingManager,
     TilingPopupCandidate, TilingPopupState, SNAP_LAYOUTS, UNTAB_DRAG_DEADZONE_PX,
 };
-pub use window::{RingoWindow, WindowMeta};
+pub use window::{LauncherOrigin, RingoWindow, WindowMeta};
 pub use workspace::{SpaceState, WorkspaceManager, WorkspaceRemap, WorkspaceRow};

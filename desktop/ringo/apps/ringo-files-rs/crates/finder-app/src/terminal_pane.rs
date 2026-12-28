@@ -224,6 +224,7 @@ struct PaneInner {
     mode_split_btn: gtk::ToggleButton,
     last_start_dir: RefCell<PathBuf>,
     _theme_handles: RefCell<Vec<gio::Settings>>,
+    _glass_tint_guard: RefCell<Option<glass::GlassTintGuard>>,
 }
 
 pub fn clamp_terminal_height(requested: i32, total_h: i32) -> i32 {
@@ -386,10 +387,27 @@ fn detect_default_shell() -> String {
     "/bin/sh".to_string()
 }
 
-fn compute_embedded_config() -> Config {
+pub(crate) fn embedded_terminal_overlay_alpha(glass_tint: f64) -> f64 {
+    let t = if glass_tint.is_finite() {
+        glass_tint.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    ((0.24 + 0.24 * t) * 1000.0).round() / 1000.0
+}
+
+pub(crate) fn apply_embedded_glass_opacity(cfg: &mut Config, glass_tint: f64) {
+    if cfg.ringo_glass_tint_sync && cfg.background_opacity < 0.999 {
+        cfg.background_opacity = embedded_terminal_overlay_alpha(glass_tint);
+        cfg.ringo_glass_tint_sync = false;
+    }
+}
+
+fn compute_embedded_config(glass_tint: f64) -> Config {
     let mut cfg = Config::load_default(&[]);
     cfg.window_padding_x = 8;
     cfg.window_padding_y = 6;
+    apply_embedded_glass_opacity(&mut cfg, glass_tint);
     cfg
 }
 
@@ -799,6 +817,7 @@ impl EmbeddedTerminalPane {
             mode_split_btn: mode_split_btn.clone(),
             last_start_dir: RefCell::new(user_dirs().home),
             _theme_handles: RefCell::new(Vec::new()),
+            _glass_tint_guard: RefCell::new(None),
         });
 
         inner.apply_mode_layout(initial_mode);
@@ -835,6 +854,15 @@ impl EmbeddedTerminalPane {
                 }
             });
             *inner._theme_handles.borrow_mut() = handles;
+        }
+        {
+            let iw = Rc::downgrade(&inner);
+            let guard = glass::connect_glass_tint_changed(move |tint| {
+                if let Some(i) = iw.upgrade() {
+                    i.refresh_glass_tint(tint);
+                }
+            });
+            *inner._glass_tint_guard.borrow_mut() = Some(guard);
         }
         {
             let iw = Rc::downgrade(&inner);
@@ -1184,12 +1212,27 @@ impl PaneInner {
 
         // Live-update embedded terminal palette if spawned
         if let Some(ref s) = *self.session.borrow() {
-            let cfg = compute_embedded_config();
+            let cfg = compute_embedded_config(state.glass_tint);
             let pal = compute_embedded_palette(&cfg, state.dark);
             let mut st = s.state.borrow_mut();
             st.glass_tint = state.glass_tint;
             st.apply_config(&cfg);
             st.apply_palette(&pal);
+            s.widget.queue_draw();
+        }
+    }
+
+    fn refresh_glass_tint(&self, glass_tint: f64) {
+        let t = if glass_tint.is_finite() {
+            glass_tint.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        if let Some(ref s) = *self.session.borrow() {
+            let cfg = compute_embedded_config(t);
+            let mut st = s.state.borrow_mut();
+            st.glass_tint = t;
+            st.apply_config(&cfg);
             s.widget.queue_draw();
         }
     }
@@ -1354,7 +1397,7 @@ impl PaneInner {
         self.exited_bar.set_visible(false);
 
         let state = glass::read_theme_state();
-        let cfg = compute_embedded_config();
+        let cfg = compute_embedded_config(state.glass_tint);
         let pal = compute_embedded_palette(&cfg, state.dark);
 
         let shell_bin = detect_default_shell();
@@ -2279,5 +2322,37 @@ mod tests {
             format_entry_plain_line(&e_err),
             "[08:00:02] [CLI] $ ls /missing  ✗ exit 2"
         );
+    }
+
+    #[test]
+    fn embedded_terminal_overlay_alpha_clamps_and_scales_with_tint() {
+        assert_eq!(embedded_terminal_overlay_alpha(-1.0), 0.24);
+        assert_eq!(embedded_terminal_overlay_alpha(0.0), 0.24);
+        assert_eq!(embedded_terminal_overlay_alpha(0.5), 0.36);
+        assert_eq!(embedded_terminal_overlay_alpha(1.0), 0.48);
+        assert_eq!(embedded_terminal_overlay_alpha(2.0), 0.48);
+        assert_eq!(embedded_terminal_overlay_alpha(f64::NAN), 0.36);
+    }
+
+    #[test]
+    fn apply_embedded_glass_opacity_overrides_sync_when_enabled() {
+        let mut cfg = Config::default();
+        assert!(cfg.ringo_glass_tint_sync);
+        apply_embedded_glass_opacity(&mut cfg, 0.25);
+        assert!(!cfg.ringo_glass_tint_sync);
+        assert!((cfg.background_opacity - 0.30).abs() < 1e-9);
+
+        let mut opaque_cfg = Config::default();
+        opaque_cfg.background_opacity = 1.0;
+        apply_embedded_glass_opacity(&mut opaque_cfg, 0.0);
+        assert!(opaque_cfg.ringo_glass_tint_sync);
+        assert!((opaque_cfg.background_opacity - 1.0).abs() < 1e-9);
+
+        let mut manual_cfg = Config::default();
+        manual_cfg.ringo_glass_tint_sync = false;
+        manual_cfg.background_opacity = 0.75;
+        apply_embedded_glass_opacity(&mut manual_cfg, 0.0);
+        assert!(!manual_cfg.ringo_glass_tint_sync);
+        assert!((manual_cfg.background_opacity - 0.75).abs() < 1e-9);
     }
 }

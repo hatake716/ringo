@@ -49,7 +49,7 @@
 
     <key name="glass-tint" type="d">
       <range min="0.0" max="1.0"/>
-      <default>0.73</default>
+      <default>0.61</default>
       <summary>Liquid Glass の濃さ</summary>
       <description>
         macOS 27 のシステム設定 > 外観 にある Liquid Glass のスライダーに
@@ -139,6 +139,20 @@
         システム設定の外観にある「アプリアイコン」の選択。default は現在の
         iPhone 風のアプリアイコンを使用し、pixel-art は iPhone 風アイコンから
         生成した 16bit ゲーム機風のピクセルアートアイコンに切り替える。
+      </description>
+    </key>
+
+    <key name="widget-style" type="s">
+      <choices>
+        <choice value="default"/>
+        <choice value="pixel-art"/>
+      </choices>
+      <default>'pixel-art'</default>
+      <summary>デスクトップウィジェットのデザイン</summary>
+      <description>
+        システム設定の外観およびウィジェット編集にある「ウィジェット」のデザイン選択。
+        default は Liquid Glass スタイルのウィジェットを使用し、pixel-art は
+        現在のアクセントカラーに連動した 16bit ピクセルアート風ウィジェットに切り替える。
       </description>
     </key>
 

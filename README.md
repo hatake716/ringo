@@ -29,7 +29,7 @@
         <img src="docs/assets/slides/ringo-slide-01-overview.png" alt="Slide 01: Ringo OS 概要・アイデンティティ" width="100%" />
       </a>
       <br />
-      <sub><b>01. 概要・アイデンティティ</b> — 純 Rust × Liquid Glass × 起動直後 1.1〜1.5 GiB</sub>
+      <sub><b>01. 概要・アイデンティティ</b> — 純 Rust × ダーク 61% Liquid Glass × 16bit UI</sub>
     </td>
     <td width="50%" align="center">
       <a href="docs/assets/slides/ringo-slide-02-architecture.png">
@@ -60,7 +60,7 @@
 <p align="center">
   <img src="docs/assets/screenshots/01-desktop-overview.png" alt="Ringo デスクトップ全体（最新インストーラー新規導入直後）" width="100%" />
   <br />
-  <sub>最新インストーラー（<code>27.05.20261224.cdaea04</code>）から新規インストールした直後の Ringo デスクトップ — ライトモード既定・Matugen 動的マルチカラー・16bit ピクセルアートアイコン・Liquid Glass 透明度 73%・すりガラスノッチ（ぼかしオン <code>22</code> / <code>44</code>・全モニター表示・初期通知ゼロ）・左端 32px 縦型ワークスペースバー（凹コーナー＆初期 2 段構成）・常時表示の拡大率 2.5 初期 5 項目 Dock・自動タイリング既定オン・Bento ウィジェット・20×20 Ringo エンブレム</sub>
+  <sub>最新インストーラー（Ringo 27.05 / v1.4.2）から新規インストールした直後の Ringo デスクトップ — ダークモード既定・Matugen 動的マルチカラー・16bit ピクセルアートアプリアイコン &amp; 16bit ピクセルウィジェット・Liquid Glass 透明度 61%（<code>0.61</code>）・すりガラスノッチ（カレンダー〔東京 初期地域・天気連動〕／コントロール／通知、ぼかしオン <code>22</code> / <code>44</code>・全モニター表示・初期通知ゼロ）・左端 28px 縦型ワークスペースバー（凹コーナー＆初期 2 段構成）・常時表示の拡大率 2.5 初期 5 項目 Dock・自動タイリング既定オン・初期 5 ウィジェット（世界時計・時計・カレンダー・天気・よく使うアプリ）・厳選デフォルト壁紙 10 枚・20×20 Ringo エンブレム</sub>
 </p>
 
 **Ringo** は、`gnome-shell`・`mutter`・`gjs`・`gnome-session`・`gnome-settings-daemon`・`nautilus`・`gnome-control-center`・`gnome-software` などの GNOME ランタイムを一切使わず、**純 systemd ユーザーセッション（`ringo-session`）＋ Smithay 0.7 ベースの純 Rust Wayland コンポジタ（`ringo-shell`）＋ GTK4 layer-shell デスクトップ UI（`ringo-shell-ui`）＋ Snix ベースの純 Rust Nix/NixOS ビルドシステム（`RNIX`）＋ Ringo 専用 Linux 7.4 カーネル v2（`linux-ringo`）＋ 純 Rust / GTK4・libadwaita 製独自アプリ群**で構成されたデスクトップ環境および NixOS ディストリビューションです。
@@ -87,10 +87,10 @@
 ### 1. 純 Rust Wayland コンポジタ × 純 Rust Nix (`RNIX`) × 専用 Linux 7.4 カーネル v2 (`linux-ringo`) × 超省メモリ設計
 
 - **GNOME ランタイム完全脱依存**: `ringo-session` → `org.ringo.Shell@user.service` → `ringo-session.target` の純 systemd ユーザーセッションで、`ringo-shell`（Smithay 0.7）と `ringo-shell-ui`（GTK4 layer-shell）が直接起動します。
-- **純 Rust 製 Nix / NixOS ビルドシステム (`RNIX` / [`pkgs/rnix.nix`](pkgs/rnix.nix))**: システム既定の `nix.package`・ライブ ISO・週次プリビルド・パッケージ更新ツールに至るまで C++ Nix を **RNIX**（Snix ベース、`apps/rnix-rs`）へ完全置換しています。`nix`・`nix-build`・`nix-instantiate`・`nix-store`・`nix-env`・`nix-daemon`（systemd ソケット起動対応）・`nixos-rebuild`・`nixos-option`・`nixos-version` をすべて単一の純 Rust バイナリでドロップイン提供し、C++ Nix ハッシュ完全互換（全 16 項目＋差分テスト検証済み）を備えます。
+- **純 Rust 製 Nix / NixOS ビルドシステム (`RNIX` / [`pkgs/rnix.nix`](pkgs/rnix.nix))**: システム既定の `nix.package`・ライブ ISO・週次プリビルド・パッケージ更新ツールに至るまで C++ Nix を **RNIX**（Snix ベース、`apps/rnix-rs`）へ完全置換しています。`nix`・`nix-build`・`nix-instantiate`・`nix-store`（`--load-db` / `--dump-db` / `--register-validity` 含む）・`nix-env`・`nix-daemon`（systemd ソケット起動対応）・`nixos-rebuild`・`nixos-option`・`nixos-version` をすべて単一の純 Rust バイナリでドロップイン提供し、C++ Nix ハッシュ・ストア DB 完全互換（差分テスト検証済み）を備えます。
 - **Ringo 専用 Linux 7.4 カーネル v2 (`linux-ringo 7.4.0-ringo2`)**: Windows 11 対応世代の `x86-64-v3` CPU（Intel 第 8 世代以降 / AMD Zen+・Zen 2 以降）に最適化した Clang/LLD ThinLTO ビルド専用カーネルを標準搭載。純 Rust 最適化 8 サブシステム（**BORE-RS** CPU スケジューラ・インカーネル純 Rust GPU サブシステム **Ringo GPU-RS** / **BORE-GPU Fair**〔Radeon RX 7000+ RDNA3/4・GeForce RTX 3000+ 公式 Rust `nova-core`/`nova-drm` 有効化＋KMS 調停・Intel Arc 全機種 `xe` 自動統一〕・**NTSYNC-RS**・**ZRAM-RS**・**POWER-RS**・**BORE-IO**・**NET-RS**・VRAM/Syncobj）と `/dev/ntsync` ネイティブ有効化・不要レガシードライバ削減による高速起動を両立します。
 - **20×20 かじられていない Ringo エンブレム SSOT & 5 色アクセント自動同期**: [`ringo-emblem-grid.txt`](desktop/ringo/shell/ringo-common/assets/ringo-emblem-grid.txt) を単一ソースとして、メニューバー左上・`greetd` + `tuigreet` ログイン画面・Plymouth 起動画面・`fastfetch`・「このコンピュータについて」・ツアーガイド・GRUB 起動画面／対話型インストーラーまで統一し、Matugen 壁紙抽出配色または固定／手動テーマと 5 色アクセントをリアルタイム同期します。
-- **洗練された初期デスクトップ設定 & 省メモリ二段 OOM 保護**: 起動直後のメモリ消費は **約 1.1〜1.5 GiB**。GPU 共有壁紙キャッシュ（`GpuWallpaperCache`）、GUI アプリの `app.slice` 分離、`systemd.oomd` + `earlyoom` の二段 OOM 保護、ネイティブ `ringo.portal` により RAM 8 GB ノート PC でも軽快・安定して動作します。初期設定から **ライトモード・Matugen 動的マルチカラー・16bit ピクセルアートアプリアイコン・外観透明度 73%・すりガラス Liquid Glass ノッチ（ぼかしオン `22`/`44`・全モニター表示・時刻 24 時間制ベース / バッテリー・プライバシー非表示・上部スクロール有効・初回 Fcitx5 通知抑止）・左端 32px 縦型ワークスペースバー（初期 2 段）・常時表示＆拡大率 2.5 の 5 項目 Dock・自動タイリングモードオン・Wi-Fi 有効・トラックパッドのナチュラルスクロール有効** ですぐに使い始められます。
+- **洗練された初期デスクトップ設定 & 省メモリ二段 OOM 保護**: 起動直後のメモリ消費は **約 1.1〜1.5 GiB**。GPU 共有壁紙キャッシュ（`GpuWallpaperCache`）、GUI アプリの `app.slice` 分離、`systemd.oomd` + `earlyoom` の二段 OOM 保護、ネイティブ `ringo.portal` により RAM 8 GB ノート PC でも軽快・安定して動作します。初期設定から **ダークモード・Matugen 動的マルチカラー・16bit ピクセルアートアプリアイコン & 16bit ピクセルウィジェット・外観透明度 61%・デフォルト壁紙 10 枚（`lofi-boy-landscape-3840x2160-15195.jpg` 既定＋EarthBound ミニマル壁紙追加）・すりガラス Liquid Glass ノッチ（ぼかしオン `22`/`44`・全モニター表示・天気地域「東京」初期連動・上部スクロール有効・初回 Fcitx5 通知抑止）・左端 28px 縦型ワークスペースバー（初期 2 段）・常時表示＆拡大率 2.5 の 5 項目 Dock（初期 5 アプリ固定）・自動タイリングモードオン・初期 5 ウィジェット（世界時計・時計・カレンダー・天気・よく使うアプリ ランチャー）・Wi-Fi 有効・トラックパッドのナチュラルスクロール有効** ですぐに使い始められます。
 
 <p align="center">
   <img src="docs/assets/screenshots/19-tuigreet-login.png" alt="greetd + tuigreet ログイン画面" width="100%" />
@@ -103,7 +103,7 @@
 <p align="center">
   <img src="docs/assets/screenshots/09-welcome-tour.png" alt="Ringo ツアーガイド（初回起動ガイド）" width="100%" />
   <br />
-  <sub>初回ログイン時に自動起動する Ringo ツアーガイド (<code>ringo-tour-rs</code>) — 全 7 ステップで特徴・実機スクリーンショット付きデスクトップ操作方法・宣言的アプリ導入手順・初回アップデート・AI 保守プロンプト例・手動保守手順を案内</sub>
+  <sub>初回ログイン時に自動起動する Ringo ツアーガイド v2 (<code>ringo-tour-rs</code>) — 全 7 ステップでダーク／61% Liquid Glass／16bit UI 対応の最新実機スクリーンショット 11 枚とともに、特徴・デスクトップ操作方法・宣言的アプリ導入手順・初回アップデート・AI 保守プロンプト例・手動保守手順を案内</sub>
 </p>
 
 - **AI エージェント & Chromium & 基本 Flatpak 7 種を初期搭載**: 標準構成（`#ringo` / `#ringo-8gb`）に、最初から **Chromium・Codex・Claude Code・Antigravity（各 CLI およびデスクトップアプリ）** および **Google Chrome・LibreOffice・VLC・Ark・PDF Arranger・Xournal++・Screenshot** を同梱しています。
@@ -124,7 +124,7 @@ Ringo デスクトップ（`ringo-shell` + `ringo-shell-ui`）には、macOS の
 </p>
 
 - **2 次元全体ビュー（`Super` キー単押し / ノッチ左端「全体ビュー」ボタン）**: 初期状態から **縦 2 段（`段 1`, `段 2`）** と列（`Desktop 1-1`, `Desktop 1-2`, ...）の 2D グリッドを macOS 26 Liquid Glass スタイルと臨界減衰スプリングによる空間ズームアニメーションで表示し、一覧から各段・列をクリックで即座に切り替えられます。各仮想デスクトップカード左上の `×` で個別スペースを安全に閉じられ（開いていたウィンドウは閉じずに隣接デスクトップへ自動退避、行の最後なら段ごと整理）、空の複数スペース段の `×` 削除にも対応します。右上の **`× 閉じる`** ボタン・空き背景クリック・`Super`・`Esc` で閉じられ、各段右端 `+` で列追加、下端の **`+ 下に新しい段を追加`** で段追加、ドラッグで段・列をまたいだウィンドウ移動が可能です。
-- **左端 32px 縦型ワークスペースバー & ホイール上下切替**: 画面左端にはトップバーと滑らかな凹コーナー（`20px`）で接続された **幅 32px の常設ワークスペースバー**（段インジケーター付き）を配置しており、バー付近や画面左端でマウスホイールを上下に回すだけでキーボードを使わず上下の段（ワークスペース行）を直感的に切り替えられます（トップバーの左・右スクロールによる横切替も初期有効）。
+- **左端 28px 縦型ワークスペースバー & ホイール上下切替**: 画面左端にはトップバーと滑らかな凹コーナー（`20px`）で接続された **幅 28px の常設ワークスペースバー**（段インジケーター付き）を配置しており、バー付近や画面左端でマウスホイールを上下に回すだけでキーボードを使わず上下の段（ワークスペース行）を直感的に切り替えられます（トップバーの左・右スクロールによる横切替も初期有効）。
 - **高速スペース移動**: `Super + スクロール`、`Super + Tab` / `Super + Shift + Tab`、`Super + 1〜0`（指定スペースへ切替）、`Super + Shift + 1〜0`（ウィンドウを移動＆追従）、`Super + Shift + Alt + 1〜0`（ウィンドウのみ静かに移動）に対応します。
 
 ### 2. Liquid Glass ノッチ & グラフィカル コントロールダッシュボード
@@ -135,13 +135,12 @@ Ringo デスクトップ（`ringo-shell` + `ringo-shell-ui`）には、macOS の
   <sub>展開ノッチの「コントロール」タブ — ヘッダーの「全体ビュー」「アプリ」アクションに加え、CPU / RAM / GPU のアークゲージ＆スパークライン、Bento クイックトグル、音量・輝度スライダー、トレイインジケーターを統合</sub>
 </p>
 
-- **スリムなすりガラスノッチ、必要なときだけ展開**: 初期状態から **「すりガラス（Frosted）」ぼかし背景（閉 22 / 開 44）・全モニター表示** を有効化しており、通常時は画面上部中央に日付・時刻・トレイピークだけを静かに表示します（トップバー右端の重複時計や数値バッテリー残量は初期状態で非表示、初回インストール時に Fcitx5 の Wayland 診断通知が出ないよう抑止済み）。ノッチをクリックまたはホバーすると Liquid Glass ダッシュボードが滑らかに展開します。
-- **ヘッダー即応アクション & 5 タブ構成（初期順：`メディア` / `天気` / `コントロール` / `通知` / `カレンダー`）**:
+- **スリムなすりガラスノッチ、必要なときだけ展開**: 初期状態から **「すりガラス（Frosted）」ぼかし背景（閉 22 / 開 44）・全モニター表示** を有効化しており、通常時は 28px メニューバー上部中央に日付・時刻・トレイピークだけを静かに表示します（トップバー右端の重複時計や数値バッテリー残量は初期状態で非表示、初回インストール時に Fcitx5 の Wayland 診断通知が出ないよう抑止済み）。ノッチをクリックまたはホバーすると Liquid Glass ダッシュボードが滑らかに展開します。
+- **ヘッダー即応アクション & タブ構成（`全体ビュー` / `アプリ` / `カレンダー`〔初期表示固定〕 / `コントロール` / `通知`）**:
   - **`全体ビュー`（左端）**: 2 次元仮想デスクトップ全体ビューをワンクリックで起動。
-  - **`アプリ`（メディア左隣）**: Ringo Spotlight の全アプリ一覧をワンクリックで起動。
-  - **`メディア`**: MPRIS2 対応プレーヤー（ミュージック・ブラウザ等）のアートワーク表示と再生制御。
-  - **`天気` / `コントロール`**: ライブ天気予報と、CPU・RAM・GPU のリアルタイムアークゲージ＆ライブスパークライン、Bento クイックトグル（Wi-Fi / Bluetooth / おやすみ / Night Shift）、音量・輝度スライダー、高コントラストなポップオーバー付きトレイインジケーターを集約。
-  - **`通知` / `カレンダー`**: 通知履歴・月間カレンダー（＋右端の電源メニュー＆設定ボタン）へ即アクセスできます。
+  - **`アプリ`（カレンダー左隣）**: Ringo Spotlight の全アプリ一覧をワンクリックで起動。
+  - **`カレンダー`（初期表示固定）**: 時計・世界時計・ライブ天気予報（**システム設定「メニューバー」の天気予報地域とリアルタイム同期**・気温・天気・最高/最低・降水確率・体感・湿度・風速）・月間カレンダー・Google カレンダー予定を集約。
+  - **`コントロール` / `通知`**: CPU・RAM・GPU のリアルタイムアークゲージ＆ライブスパークライン、Bento クイックトグル（Wi-Fi / Bluetooth / ファイル共有 / おやすみ / Night Shift / タイリングモード / スクリーンショット / 画面をロック）、音量・輝度スライダー、外観（ライト／ダーク／自動）即切替、再生中メディア操作、トレイインジケーター、および通知件数連動の通知履歴（＋電源メニュー＆設定ボタン）へ即アクセスできます。
 
 ### 3. Tile Assistant・自動タイリングモード・スナップレイアウト・スクラッチパッド
 
@@ -165,8 +164,8 @@ Ringo デスクトップ（`ringo-shell` + `ringo-shell-ui`）には、macOS の
 </p>
 
 - **ライブ進捗バー OSD**: キーボードの音量・ミュート・輝度キーを押すと、メニューバー直下右上に Liquid Glass スタイルの進捗バーと現在パーセントが即座に表示されます（`Super + Ctrl + Alt + T` で現在時刻 OSD も表示可能）。
-- **常時表示・拡大 Dock・トップバー Ringo メニュー・グローバルメニュー**: 画面下部の透過 Dock は **常時表示**（自動非表示オフ・通知バッジオフ）かつ初期 5 項目（**Spotlight → ターミナル → システム設定 → システム管理 → Files(RS)**）＋ゴミ箱で構成され、初期 16bit ピクセルアートアイコン・ホバー拡大率 2.5 倍・ドラッグ並び替え・個別透明度調整に対応します。画面左上には 20×20 Ringo エンブレムメニュー（「このコンピュータについて」・ショートカット一覧・電源操作等）とアクティブアプリのグローバルメニューを備えます。
-- **Bento デスクトップウィジェット**: デスクトップ左側にアナログ時計・月間カレンダー・ライブ天気の Liquid Glass Bento ウィジェットを配置し、`Super + D` でいつでもデスクトップを一望できます。ウィジェットは直接ドラッグ＆ドロップでの自由配置（整列ガイド線表示付き）、単発の「自動整列」、および継続的な「グリッドに自動整列」に対応します。
+- **常時表示・拡大 Dock・トップバー Ringo メニュー・グローバルメニュー**: 画面下部の透過 Dock は **常時表示**（自動非表示オフ・通知バッジオフ）かつ初期 5 項目（**Spotlight → ターミナル → システム設定 → システム管理 → Files(RS)**）＋16bit ピクセルゴミ箱で構成され、初期 16bit ピクセルアートアイコン・ホバー拡大率 2.5 倍・Liquid Glass 透明度 61%・ドラッグ並び替えに対応します。画面左上には 20×20 Ringo エンブレムメニュー（「このコンピュータについて」・ショートカット一覧・電源操作等）とアクティブアプリのグローバルメニューを備えます。
+- **16bit ピクセル Bento デスクトップウィジェット（初期 5 個配置）**: デスクトップ左側に **世界時計・アナログ時計・月間カレンダー・ライブ天気予報**、右上に **よく使うアプリ ランチャー** の計 5 個の **16bit ピクセルアートウィジェット**（`widget-style = "pixel-art"`）を初期配置しています。`Super + D` でいつでもデスクトップを一望でき、直接ドラッグ＆ドロップでの自由配置（整列ガイド線表示付き）、単発の「自動整列」、継続的な「グリッドに自動整列」、およびシステム設定「メニューバー」からの天気地域リアルタイム同期に対応します。
 
 ### 5. Ringo Spotlight・検索対応キーボードショートカット一覧 & キャプチャ / OCR
 
@@ -252,7 +251,13 @@ Ringo の標準デスクトップアプリ群は、すべて **純 Rust + GTK4 /
 <p align="center">
   <img src="docs/assets/screenshots/04-system-settings-appearance.png" alt="システム設定（外観・テーマパレット）" width="100%" />
   <br />
-  <sub>システム設定「外観」 — ライト/ダーク/自動・動的マルチカラー／手動 100 テーマ・16bit ピクセルアートアイコン切替・Liquid Glass 透明度・デフォルト壁紙 9 枚をリアルタイム同期</sub>
+  <sub>システム設定「外観」 — ダークモード既定・動的マルチカラー／手動 100 テーマ・16bit ピクセルアートアイコン＆ウィジェット・Liquid Glass 透明度 61%・デフォルト壁紙 10 枚をリアルタイム同期</sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/screenshots/20-system-settings-menubar.png" alt="システム設定（メニューバー & 天気予報設定）" width="100%" />
+  <br />
+  <sub>システム設定「メニューバー」 — Ringo 独自 28px メニューバー・ノッチ設定に加え、ノッチのカレンダーとデスクトップ天気ウィジェットへ即時同期する共有「天気予報」地域設定（55 地域プリセット＋Open-Meteo 都市名検索）を搭載</sub>
 </p>
 
 <p align="center">
@@ -267,16 +272,17 @@ Ringo の標準デスクトップアプリ群は、すべて **純 Rust + GTK4 /
   <sub>Ringo SPモード詳細 — 各カテゴリをクリックすると、実機調査から宣言的構成・ビルド検証まで指示済みの AI エージェント依頼プロンプトを表示し、目的別（導入／見直し／無効化）に自動切替＆ワンクリックコピー可能</sub>
 </p>
 
-- **全 22 パネルを単一 GTK4 アプリへ統合**: Wi-Fi・Bluetooth・ネットワーク・通知・アプリごとの通知・サウンド・システム・**ソフトウェアアップデート**・外観・メニューバー／ノッチ・アクセシビリティ・デスクトップと Dock・画面（最大 4 台モニターのドラッグ＆ドロップ配置＆ライブ適用対応）・ロック画面・プライバシー・オンラインアカウント・キーボード・マウス・トラックパッド・プリンター・省エネルギー・アプリケーションを 1 つの画面から検索・設定できます。
-- **自在な外観カスタマイズ**: 壁紙から自動抽出する Matugen 動的マルチカラー配色、固定アクセント、**100 種類の人気カラーテーマ**（Tokyo Night / Catppuccin / Kanagawa / Flexoki / Gruvbox / Oxocarbon 等）、アプリアイコンスタイル切替（デフォルト / アクセント連動 16bit ピクセルアート）、Liquid Glass 透明度・Dock 拡大率＆個別透明度調整、厳選デフォルト壁紙 9 枚を備え、全自作アプリ・ノッチ・端末・ログイン画面まで一斉同期します。
+- **全 22 パネルを単一 GTK4 アプリへ統合（Ringo 独自仕様へ完全統一）**: Wi-Fi・Bluetooth・ネットワーク・通知・アプリごとの通知・サウンド・システム・**ソフトウェアアップデート**・外観・**メニューバー／ノッチ／天気予報**・アクセシビリティ・デスクトップと Dock・画面（最大 4 台モニターのドラッグ＆ドロップ配置＆ライブ適用対応）・ロック画面・プライバシー・オンラインアカウント・キーボード・マウス・トラックパッド・プリンター・省エネルギー・アプリケーションを 1 つの画面から検索・設定できます。システム設定全体から旧デスクトップ環境由来の表記を排除し、Ringo OS の現行仕様に完全に合致させています。
+- **メニューバー & 共有天気予報地域設定（「メニューバー」パネル）**: 28px 上部バーの色合い（外観の「透明度」と連動）・自動非表示＆領域利用・全画面時のノッチ連動非表示・画面上端スクロール切替・ノッチ各種表示/タブ順序/背景ぼかし/表示モニターに加え、**「天気予報」セクション**（全国 47 都道府県庁所在地＋主要 8 都市の 55 プリセット選択、Open-Meteo ジオコーディングによる自由都市名検索、バックグラウンド自動更新トグル）を備え、設定変更をノッチのカレンダータブとデスクトップ天気ウィジェットの両方へリアルタイム反映します。
+- **自在な外観カスタマイズ**: 壁紙から自動抽出する Matugen 動的マルチカラー配色、固定アクセント、**100 種類の人気カラーテーマ**（Tokyo Night / Catppuccin / Kanagawa / Flexoki / Gruvbox / Oxocarbon 等）、アプリアイコン＆デスクトップウィジェットのスタイル切替（デフォルト / 16bit ピクセルアート）、Liquid Glass 透明度（既定 61%）・Dock 拡大率（既定 2.5 倍）＆個別透明度調整、厳選デフォルト壁紙 **10 枚**を備え、全自作アプリ・ノッチ・端末・ログイン画面まで一斉同期します。
 - **プロンプト駆動 Ringo SPモード（17 カテゴリ）**: GPU 最適化（Intel / AMD / NVIDIA・単体/デュアル）・高メモリ高速ビルド・増設ディスク＆MD RAID (0/1/5/6/10)・周辺機器/冷却制御/BlendFarm・有線 LAN/SSH/通信監視・Tailscale・Dropbox / Google Drive・オンラインアカウント・仮想化（Docker / KVM / VFIO + Looking Glass / VirGL）・ローカル LLM（Strata / OpenCode）・Steam ゲーム・Sunshine・Android 連係・PipeWire エコーキャンセル・Android 開発・制作/開発/ゲーム追加アプリ群の全 17 項目について、実機診断付きプロンプトをワンクリックコピーして AI エージェントへ渡すだけで安全に導入・最適化できます。
 
 ### 6. システム管理（`system-manager-rs`）
 
 <p align="center">
-  <img src="docs/assets/screenshots/07-system-manager.png" alt="システム管理（アクティビティ → グラフィカル htop プロセスモニター）" width="100%" />
+  <img src="docs/assets/screenshots/07-system-manager.png" alt="システム管理（アクティビティ → 概要・プロセスモニター）" width="100%" />
   <br />
-  <sub>システム管理「アクティビティ → プロセス」 — 全 8 セクションを統合し、コア別 CPU・メモリ/スワップバー・ツリー表示・リアルタイム検索・シグナル/優先度制御に対応したグラフィカル htop プロセスモニターを内蔵</sub>
+  <sub>システム管理「アクティビティ」 — 全 8 セクションを統合し、CPU コア別負荷・RAM/スワップ・履歴グラフ・負荷の高いプロセス Top 5 に加え、グラフィカル htop プロセスモニターを内蔵</sub>
 </p>
 
 - **8 セクション統合のシステム監視＆制御センター**:
@@ -304,7 +310,7 @@ Ringo の標準デスクトップアプリ群は、すべて **純 Rust + GTK4 /
 <p align="center">
   <img src="docs/assets/screenshots/17-custom-apps-continuity.png" alt="独自アプリ群（ミュージック & AI 共有記憶マネージャー）" width="100%" />
   <br />
-  <sub>ヘッドレス音楽デーモン連携の「ミュージック」（上）と、4 つの AI エージェント間の知識のつながりを可視化する「AI 共有記憶（グラフビュー）」（下）</sub>
+  <sub>自動タイリングで分割表示したヘッドレス音楽デーモン連携の「ミュージック」（左）と、4 つの AI エージェント間の知識のつながりを可視化する「AI 共有記憶（グラフビュー）」（右）</sub>
 </p>
 
 - **ミュージック（`cliamp-music-rs` / `cliamp-daemon-rs`）**: GTK4 フロントエンド＋ヘッドレス Rust 音楽デーモンの分離構成。ローカル楽曲ライブラリ・YouTube Music・Spotify プレイリストインポート・トップチャート・ラジオ・歌詞パネル・再生キュー・プリセット付きイコライザー/DSP・ミニプレイヤー／フルスクリーン表示に対応し、MPRIS2 経由でノッチおよび Spotlight とも連動します。
@@ -476,16 +482,16 @@ sudo nixos-rebuild switch --rollback
 <p align="center">
   <img src="docs/assets/screenshots/13-installer-boot.png" alt="Ringo OS インストールメディア ピクセルアート GRUB 起動画面" width="100%" />
   <br />
-  <sub>Ringo OS インストールメディア起動画面 — ピクセルアート Ringo エンブレム＆タイトルの専用 GRUB ブートメニュー（<code>Ringo 27.05.20261224.cdaea04 Installer</code>）</sub>
+  <sub>Ringo OS インストールメディア起動画面 — ピクセルアート Ringo エンブレム＆タイトルの専用 GRUB ブートメニュー（<code>Ringo 27.05 Installer</code>）</sub>
 </p>
 
 <p align="center">
-  <img src="docs/assets/screenshots/08-installer.png" alt="Ringo OS 対話型ターミナルインストーラー v1.4.0 確認画面" width="100%" />
+  <img src="docs/assets/screenshots/08-installer.png" alt="Ringo OS 対話型ターミナルインストーラー v1.4.2 確認画面" width="100%" />
   <br />
-  <sub>Ringo OS 対話型ターミナルインストーラー v1.4.0（確認画面）— <code>linux-ringo 7.4</code> カーネル・Win11 x86-64-v3 CPU 自動判定・標準搭載 AI エージェント＋基本 Flatpak 7 種・UEFI / Legacy BIOS 対応</sub>
+  <sub>Ringo OS 対話型ターミナルインストーラー v1.4.2（確認画面）— <code>linux-ringo 7.4</code> カーネル・Win11 x86-64-v3 CPU 自動判定・標準搭載 AI エージェント＋基本 Flatpak 7 種・UEFI / Legacy BIOS 対応</sub>
 </p>
 
-- **オフライン完結のハイブリッド ISO (`#installer-iso`、約 5.5 GiB / 16 GB USB 対応)**: USB メモリから起動すると専用ピクセルアート GRUB メニューを経て、`cage + foot`（DRM 非対応環境は Linux VT へ自動フォールバック）上で外部クレート 0 の純 Rust 対話型インストーラー（`ringo-installer` v1.4.2）が立ち上がります。ライブ環境自体が `linux-ringo 7.4` で動作し、確認画面では Win11 x86-64-v3 CPU 互換性と導入内容を明示します。
+- **オフライン完結のハイブリッド ISO (`#installer-iso`、約 5.5 GiB / 16 GB USB 対応)**: USB メモリから起動すると専用ピクセルアート GRUB メニューを経て、`cage + foot`（DRM 非対応環境は Linux VT へ自動フォールバック）上で外部クレート 0 の純 Rust 対話型インストーラー（`ringo-installer` v1.4.2）が立ち上がります。RNIX の `--load-db` / `--register-validity` によるストア DB 事前登録と事前キャッシュにより、ネットワーク未接続でも最後まで導入できます。ライブ環境自体が `linux-ringo 7.4` で動作し、確認画面では Win11 x86-64-v3 CPU 互換性と導入内容を明示します。
 - **7 ステップ対話 & デュアルブート対応**: 言語・キーボード配列・タイムゾーン・地域・ユーザー名・管理者設定・パスワード・インストール先ディスクの 7 ステップに答えるだけで、**100% オフライン**で導入が完了します。既存データがあるディスクでは **ディスク全消去（単独インストール）** または **空きパーティション／未割り当て領域を選んでのデュアルブート導入（GRUB2 + `os-prober`・既存 ESP `/boot/efi` 共有）** を選択できます。
 
 ---
@@ -733,7 +739,7 @@ nix flake check --no-build --no-update-lock-file
 ├── installer/iso.nix           # ハイブリッド UEFI / Legacy BIOS インストールメディア定義
 ├── home/ringo-user.nix         # 汎用ユーザー向け Home Manager 設定
 ├── tests/                      # インストーラー・ホスト互換フィクスチャ・単体テスト
-└── docs/                       # ドキュメント・Ringo マーク・特徴紹介スライド 4 枚・実機スクリーンショット 19 枚（docs/assets/*, AGENT-MEMORY.md）
+└── docs/                       # ドキュメント・Ringo マーク・特徴紹介スライド 4 枚・実機スクリーンショット 20 枚（docs/assets/*, AGENT-MEMORY.md）
 ```
 
 ---

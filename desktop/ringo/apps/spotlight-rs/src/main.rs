@@ -1,14 +1,15 @@
-//! Nix-Spotlight の Rust 版。
+//! Ringo Spotlight の Rust 版。
 //!
-//! Python 版 (apps/spotlight/spotlight.py) の全機能・UI・外観を Rust で実装:
-//! - Liquid Glass パネル (.spotlight-panel、角丸 26px、ライト/ダーク自動追従、glass-tint 追従)
-//! - 検索欄 (虫眼鏡/✦ クロスフェード、枠なし Entry、スピナー、AI 切替メニュー、検索/質問トグル)
+//! Ringo デスクトップの Liquid Glass 基準 (style.css は USER+1 = 801、
+//! glass.rs は USER+2 = 802、tokens.json の角丸 24px / 表面色・Matugen 連動):
+//! - Liquid Glass パネル (.spotlight-panel、角丸 24px、ライト/ダーク自動追従、glass-tint / Matugen 追従)
+//! - 検索欄 (虫眼鏡/✦ クロスフェード、枠なし Entry、スピナー、AI 切替チップ/ポップオーバー、検索/質問カプセル)
 //! - 区分バー (すべて / アプリ / ファイル / Music / アクション / 設定 / Web、Ctrl+1..7)
 //! - 並列ストリーミング検索 (アプリ・履歴・D-Bus・Music・Web・クイックアクション・`>` コマンド実行)
 //! - 実アイコン (GIcon / GVariant / アルバムアート 40px)
 //! - 右クリックメニュー (.spotlight-menu / Ctrl+K / Menu / Shift+F10) と Ctrl+Enter (場所表示)
 //! - 答えのカード (.spotlight-answer、2 段 Revealer、コピー・続けて質問・キャンセル時プロセス終了)
-//! - Music 非同期再生とフッター進捗/結果表示
+//! - Music 非同期再生とフッター進捗/キートップ案内表示
 //! - SystemGeneration 監視 (/run/current-system の切替検知で自動再読込)
 
 mod artwork;
@@ -56,10 +57,10 @@ const SEARCH_PLACEHOLDER: &str = "アプリ、ファイル、音楽、設定を�
 const ASK_CATEGORY: &str = "ask";
 const ASK_SECTION_TITLE: &str = "質問";
 
-const STYLE_PRIORITY: u32 = gtk::STYLE_PROVIDER_PRIORITY_APPLICATION;
+const STYLE_PRIORITY: u32 = gtk::STYLE_PROVIDER_PRIORITY_USER + 1;
 const GLASS_PRIORITY: u32 = STYLE_PRIORITY + 1;
 const GLASS_LIGHT_RGB: (u8, u8, u8) = (246, 246, 248);
-const GLASS_DARK_RGB: (u8, u8, u8) = (32, 35, 43);
+const GLASS_DARK_RGB: (u8, u8, u8) = (38, 41, 49);
 
 const SCOPES: &[(&str, &str, &str)] = &[
     ("all", "すべて", "system-search-symbolic"),
@@ -153,7 +154,8 @@ fn install_glass(display: &gtk::gdk::Display) -> Option<glass::GlassStyle> {
     glass::install(
         display,
         glass::find_settings("nix-spotlight-rs"),
-        &[".spotlight-panel"],
+        &["window.spotlight-window .spotlight-panel"],
+        &["popover.spotlight-popover > contents"],
         GLASS_LIGHT_RGB,
         GLASS_DARK_RGB,
         GLASS_PRIORITY,
@@ -218,10 +220,14 @@ fn main() -> anyhow::Result<()> {
 
     app.connect_activate({
         let shell = Rc::clone(&shell);
+        let glass_holder = Rc::clone(&glass_holder);
         let quit_if_stale = Rc::clone(&quit_if_stale);
         move |app| {
             if let Some(display) = gtk::gdk::Display::default() {
                 glass::refresh_accent_style(&display);
+            }
+            if let Some(g) = glass_holder.borrow().as_ref() {
+                g.reload();
             }
             let mut guard = shell.borrow_mut();
             let shell = match guard.as_ref() {
@@ -310,16 +316,23 @@ impl Row {
 
         if is_ask {
             widget.add_css_class("spotlight-ask-row");
+            let badge = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            badge.add_css_class("spotlight-ask-badge");
+            badge.set_halign(gtk::Align::Center);
+            badge.set_valign(gtk::Align::Center);
             let glyph = gtk::Label::new(Some("✦"));
             glyph.add_css_class("spotlight-ask-glyph");
-            glyph.set_size_request(26, 26);
-            widget.append(&glyph);
+            glyph.set_hexpand(true);
+            glyph.set_halign(gtk::Align::Center);
+            glyph.set_valign(gtk::Align::Center);
+            badge.append(&glyph);
+            widget.append(&badge);
         } else {
             let icon = gtk::Image::new();
             icon.set_pixel_size(if result.category.starts_with("music-") {
                 40
             } else {
-                26
+                28
             });
             let resolved_gicon = result
                 .gicon_variant
@@ -366,6 +379,7 @@ impl Row {
         let accessory = gtk::Label::new(Some(""));
         accessory.add_css_class("spotlight-row-accessory");
         accessory.set_valign(gtk::Align::Center);
+        accessory.set_visible(false);
         widget.append(&accessory);
 
         let row = Row {
@@ -419,11 +433,25 @@ impl Row {
         if selected {
             self.widget.add_css_class("selected");
             self.accessory.set_label("↩");
+            self.accessory.set_visible(true);
         } else {
             self.widget.remove_css_class("selected");
             self.accessory.set_label("");
+            self.accessory.set_visible(false);
         }
     }
+}
+
+fn make_key_hint(key: &str, desc: &str) -> gtk::Box {
+    let box_ = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    box_.set_valign(gtk::Align::Center);
+    let kbd = gtk::Label::new(Some(key));
+    kbd.add_css_class("spotlight-kbd");
+    box_.append(&kbd);
+    let lbl = gtk::Label::new(Some(desc));
+    lbl.add_css_class("spotlight-footer-label");
+    box_.append(&lbl);
+    box_
 }
 
 /// 並べ替え時に手動選択していた行を見失わないための識別キー。
@@ -443,12 +471,14 @@ struct Shell {
     shell_providers: Arc<Vec<ShellProviderInfo>>,
 
     window: adw::ApplicationWindow,
+    header_box: gtk::Box,
     search_box: gtk::Box,
     lead: gtk::Stack,
     entry: gtk::Entry,
     spinner: gtk::Spinner,
     agent_button: gtk::MenuButton,
     agent_popover: gtk::Popover,
+    agent_items: RefCell<Vec<(&'static str, gtk::Button, gtk::Label)>>,
     mode_buttons: HashMap<&'static str, gtk::ToggleButton>,
     subbar: gtk::Stack,
     scope_buttons: HashMap<&'static str, gtk::ToggleButton>,
@@ -530,7 +560,7 @@ impl Shell {
             .build();
         lead.set_valign(gtk::Align::Center);
         let search_icon = gtk::Image::from_icon_name("system-search-symbolic");
-        search_icon.set_pixel_size(22);
+        search_icon.set_pixel_size(20);
         search_icon.add_css_class("spotlight-search-icon");
         lead.add_named(&search_icon, Some(MODE_SEARCH));
         let ask_lead = gtk::Label::new(Some("✦"));
@@ -554,8 +584,11 @@ impl Shell {
         agent_button.set_label(ask::backend_label(&config.ask_backend));
         agent_button.set_tooltip_text(Some("質問に答える AI を選択 (Ctrl+,)"));
         agent_button.add_css_class("flat");
+        agent_button.add_css_class("spotlight-agent-btn");
         agent_button.set_valign(gtk::Align::Center);
         let agent_popover = gtk::Popover::new();
+        agent_popover.add_css_class("spotlight-popover");
+        agent_popover.set_has_arrow(false);
         agent_button.set_popover(Some(&agent_popover));
         search_box.append(&agent_button);
 
@@ -593,16 +626,19 @@ impl Shell {
             mode_buttons.insert(mode, button);
         }
         search_box.append(&mode_box);
-        panel.append(&search_box);
+        let header_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        header_box.add_css_class("spotlight-header");
+        header_box.append(&search_box);
 
         // --- 区分バー / 質問案内 ---
-        let scope_bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let scope_bar = gtk::Box::new(gtk::Orientation::Horizontal, 5);
         scope_bar.add_css_class("spotlight-scopes");
         let mut scope_buttons = HashMap::new();
         let mut first_scope: Option<gtk::ToggleButton> = None;
         for (index, &(scope, label, icon)) in SCOPES.iter().enumerate() {
             let button = gtk::ToggleButton::new();
             button.set_tooltip_text(Some(&format!("{label} (Ctrl+{})", index + 1)));
+            button.set_focus_on_click(false);
             let content = gtk::Box::new(gtk::Orientation::Horizontal, 5);
             let img = gtk::Image::from_icon_name(icon);
             img.set_pixel_size(14);
@@ -620,15 +656,18 @@ impl Shell {
             scope_buttons.insert(scope, button);
         }
 
-        let ask_hint_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let ask_hint_box = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         ask_hint_box.add_css_class("spotlight-ask-hint");
         let ask_hint_label = gtk::Label::new(Some(&format!(
-            "{} に質問します   ↩ 送信   Tab 検索に戻る",
+            "{} に質問",
             ask::backend_label(&config.ask_backend)
         )));
         ask_hint_label.set_xalign(0.0);
+        ask_hint_label.set_hexpand(true);
         ask_hint_label.set_valign(gtk::Align::Center);
         ask_hint_box.append(&ask_hint_label);
+        ask_hint_box.append(&make_key_hint("↩", "送信"));
+        ask_hint_box.append(&make_key_hint("Tab", "検索に戻る"));
 
         let subbar = gtk::Stack::builder()
             .transition_type(gtk::StackTransitionType::Crossfade)
@@ -636,7 +675,8 @@ impl Shell {
             .build();
         subbar.add_named(&scope_bar, Some(MODE_SEARCH));
         subbar.add_named(&ask_hint_box, Some(MODE_ASK));
-        panel.append(&subbar);
+        header_box.append(&subbar);
+        panel.append(&header_box);
 
         // --- 答えのカード (質問モード) ---
         let answer_revealer = gtk::Revealer::builder()
@@ -743,11 +783,13 @@ impl Shell {
         footer_label.add_css_class("spotlight-footer-label");
         footer_label.set_hexpand(true);
         footer.append(&footer_label);
-        let footer_hint = gtk::Label::new(Some(
-            "↑↓ 選択   ↩ 開く   Ctrl+↩ 場所   Ctrl+K 操作",
-        ));
-        footer_hint.add_css_class("spotlight-footer-label");
-        footer.append(&footer_hint);
+        let footer_hints = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        footer_hints.add_css_class("spotlight-footer-hints");
+        footer_hints.append(&make_key_hint("↑↓", "選択"));
+        footer_hints.append(&make_key_hint("↩", "開く"));
+        footer_hints.append(&make_key_hint("Ctrl+↩", "場所"));
+        footer_hints.append(&make_key_hint("Ctrl+K", "操作"));
+        footer.append(&footer_hints);
         footer.set_visible(false);
         panel.append(&footer);
 
@@ -759,12 +801,14 @@ impl Shell {
             apps_cache,
             shell_providers,
             window,
+            header_box,
             search_box,
             lead,
             entry,
             spinner,
             agent_button,
             agent_popover,
+            agent_items: RefCell::new(Vec::new()),
             mode_buttons,
             subbar,
             scope_buttons,
@@ -815,10 +859,28 @@ impl Shell {
     }
 
     fn connect_signals(self: &Rc<Self>) {
-        let choices = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let current_backend = self.config.borrow().ask_backend.clone();
+        let choices = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        choices.add_css_class("spotlight-menu");
+        let mut agent_items = Vec::new();
         for &(backend, label) in ask::BACKEND_LABELS {
-            let button = gtk::Button::with_label(label);
+            let button = gtk::Button::new();
             button.add_css_class("flat");
+            button.add_css_class("spotlight-menu-item");
+            button.set_halign(gtk::Align::Fill);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let check = gtk::Label::new(Some(if backend == current_backend { "✓" } else { "" }));
+            check.add_css_class("spotlight-menu-check");
+            check.set_xalign(0.5);
+            let name_lbl = gtk::Label::new(Some(label));
+            name_lbl.set_xalign(0.0);
+            name_lbl.set_hexpand(true);
+            row.append(&check);
+            row.append(&name_lbl);
+            button.set_child(Some(&row));
+            if backend == current_backend {
+                button.add_css_class("active");
+            }
             let this = Rc::downgrade(self);
             button.connect_clicked(move |_| {
                 if let Some(this) = this.upgrade() {
@@ -826,7 +888,9 @@ impl Shell {
                 }
             });
             choices.append(&button);
+            agent_items.push((backend, button, check));
         }
+        *self.agent_items.borrow_mut() = agent_items;
         self.agent_popover.set_child(Some(&choices));
         self.agent_popover.connect_closed({
             let entry = self.entry.clone();
@@ -1048,10 +1112,18 @@ impl Shell {
         self.agent_button.set_label(ask::backend_label(backend));
         self.agent_button
             .set_tooltip_text(Some("質問に答える AI を選択 (Ctrl+,)"));
-        self.ask_hint_label.set_label(&format!(
-            "{} に質問します   ↩ 送信   Tab 検索に戻る",
-            ask::backend_label(backend)
-        ));
+        for &(item_backend, ref btn, ref check) in self.agent_items.borrow().iter() {
+            let active = item_backend == backend;
+            check.set_label(if active { "✓" } else { "" });
+            if active {
+                btn.add_css_class("active");
+            } else {
+                btn.remove_css_class("active");
+            }
+        }
+        self.ask_hint_label
+            .set_label(&format!("{} に質問", ask::backend_label(backend)));
+        self.sync_header_has_body();
         self.update_placeholder();
         if *self.mode.borrow() == MODE_SEARCH {
             self.on_entry_changed();
@@ -1316,6 +1388,15 @@ impl Shell {
         }
     }
 
+    fn sync_header_has_body(&self) {
+        let has_body = self.scroller.is_visible() || self.answer_revealer.reveals_child();
+        if has_body {
+            self.header_box.add_css_class("has-body");
+        } else {
+            self.header_box.remove_css_class("has-body");
+        }
+    }
+
     fn clear_results(&self, keep_revealed: bool) {
         self.interaction_generation
             .set(self.interaction_generation.get() + 1);
@@ -1334,6 +1415,7 @@ impl Shell {
             self.scroller.set_visible(false);
             self.footer.set_visible(false);
             self.search_box.remove_css_class("has-results");
+            self.sync_header_has_body();
 
             let (width, _) = self.window.default_size();
             let w = if width > 0 {
@@ -1365,6 +1447,7 @@ impl Shell {
         self.scroller.set_visible(true);
         self.footer.set_visible(false);
         self.search_box.add_css_class("has-results");
+        self.sync_header_has_body();
         self.fit_to_results();
     }
 
@@ -1490,6 +1573,7 @@ impl Shell {
         self.scroller.set_visible(true);
         self.footer.set_visible(true);
         self.search_box.add_css_class("has-results");
+        self.sync_header_has_body();
         self.update_footer();
         self.fit_to_results();
     }
@@ -1600,10 +1684,11 @@ impl Shell {
             old.unparent();
         }
 
-        let box_ = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let box_ = gtk::Box::new(gtk::Orientation::Vertical, 2);
         box_.add_css_class("spotlight-menu");
 
         let popover = gtk::Popover::new();
+        popover.add_css_class("spotlight-popover");
         popover.set_child(Some(&box_));
         popover.set_parent(&row_widget);
         popover.set_has_arrow(false);
@@ -1830,6 +1915,7 @@ impl Shell {
             self.hide_instantly(&self.answer_revealer);
             self.clear_results(false);
         }
+        self.sync_header_has_body();
         self.update_placeholder();
     }
 
@@ -1952,6 +2038,7 @@ impl Shell {
             self.answer_waiting.set(false);
             self.answer_spinner.stop();
             self.answer_revealer.set_reveal_child(false);
+            self.sync_header_has_body();
         }
     }
 
@@ -1975,6 +2062,7 @@ impl Shell {
         if !self.answer_revealer.reveals_child() {
             self.reveal_growing(&self.answer_revealer);
         }
+        self.sync_header_has_body();
     }
 
     fn show_answer_result(&self, answer: &str, error: &str) {
@@ -2022,6 +2110,7 @@ impl Shell {
         self.answer_waiting.set(false);
         self.answer_spinner.stop();
         self.answer_revealer.set_reveal_child(false);
+        self.sync_header_has_body();
         self.entry.set_text("");
         self.update_placeholder();
     }
@@ -2405,5 +2494,21 @@ mod tests {
     fn ask_section_rank_respects_question_flag() {
         assert!(section_rank(ASK_CATEGORY, true) < section_rank("app", true));
         assert!(section_rank(ASK_CATEGORY, false) > section_rank("web", false));
+    }
+
+    #[test]
+    fn ringo_style_priority_and_tokens_match_design_system() {
+        assert_eq!(STYLE_PRIORITY, gtk::STYLE_PROVIDER_PRIORITY_USER + 1);
+        assert_eq!(GLASS_PRIORITY, STYLE_PRIORITY + 1);
+        assert_eq!(GLASS_LIGHT_RGB, (246, 246, 248));
+        assert_eq!(GLASS_DARK_RGB, (38, 41, 49));
+
+        assert!(STYLE_CSS.contains("window.spotlight-window.csd"));
+        assert!(STYLE_CSS.contains("border-radius: 24px;"));
+        assert!(STYLE_CSS.contains("@media (prefers-color-scheme: dark)"));
+        assert!(STYLE_CSS.contains(".spotlight-agent-btn"));
+        assert!(STYLE_CSS.contains(".spotlight-kbd"));
+        assert!(STYLE_CSS.contains(".spotlight-popover"));
+        assert!(STYLE_CSS.contains(".spotlight-ask-badge"));
     }
 }

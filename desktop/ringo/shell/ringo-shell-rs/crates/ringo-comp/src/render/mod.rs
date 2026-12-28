@@ -8,7 +8,9 @@ pub mod scene;
 pub mod shaders;
 pub mod wallpaper;
 
-pub use animations::{AnimationManager, LayerAnimPreset, SurfaceTransform, WindowAnimKind};
+pub use animations::{
+    AnimationManager, LauncherMorphSample, LayerAnimPreset, SurfaceTransform, WindowAnimKind,
+};
 pub use cursor::{surface_cursor_hotspot, CursorCache};
 pub use decorations::{
     DecorationCache, SsdButton, SsdHit, SSD_CORNER_RADIUS, SSD_TITLEBAR_HEIGHT,

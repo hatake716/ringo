@@ -44,7 +44,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 
-use crate::render::animations::{AnimationManager, SurfaceTransform};
+use crate::render::animations::{AnimationManager, LauncherMorphSample, SurfaceTransform};
 use crate::render::cursor::{surface_cursor_hotspot, CursorCache};
 use crate::render::decorations::{DecorationCache, TitlebarKey, SSD_CORNER_RADIUS};
 use crate::render::shaders::RingoShaders;
@@ -85,6 +85,7 @@ pub struct CachedSurfacePart {
     pub rel_loc: Point<f64, Logical>,
     pub logical_size: Size<i32, Logical>,
     pub src_logical: Rectangle<f64, Logical>,
+    pub src_buf: Rectangle<f64, BufferCoord>,
     pub buffer_scale: i32,
     pub transform: Transform,
 }
@@ -93,6 +94,9 @@ pub struct CachedSurfacePart {
 pub struct CachedSurfaceSnapshot {
     pub parts: Vec<CachedSurfacePart>,
     pub bounds: RectI32,
+    pub content_bounds: RectI32,
+    pub corner_radius: f32,
+    pub is_csd: bool,
 }
 
 struct UploadedWallpaper {
@@ -261,6 +265,9 @@ fn snapshot_from_elements(
     els: &[WaylandSurfaceRenderElement<GlesRenderer>],
     scale: Scale<f64>,
     fallback_bounds: RectI32,
+    content_bounds: RectI32,
+    corner_radius: f32,
+    is_csd: bool,
 ) -> Option<CachedSurfaceSnapshot> {
     let mut parts = Vec::with_capacity(els.len());
     let mut min_x = i32::MAX;
@@ -299,6 +306,7 @@ fn snapshot_from_elements(
             rel_loc: geo_log.loc,
             logical_size: lsize,
             src_logical: el.view().src,
+            src_buf: el.src(),
             buffer_scale,
             transform: el.transform(),
         });
@@ -312,7 +320,98 @@ fn snapshot_from_elements(
     } else {
         fallback_bounds
     };
-    Some(CachedSurfaceSnapshot { parts, bounds })
+    let eff_content = if !content_bounds.is_empty() {
+        content_bounds
+    } else {
+        bounds
+    };
+    Some(CachedSurfaceSnapshot {
+        parts,
+        bounds,
+        content_bounds: eff_content,
+        corner_radius,
+        is_csd,
+    })
+}
+
+/// Computes cropped logical source rectangle and normalized texture UV rectangle so CSD
+/// transparent drop-shadow padding around `content_rect_rel` is excluded during morphs.
+pub(crate) fn compute_cropped_texture_src(
+    el_geo_log: Rectangle<f64, Logical>,
+    view_src: Rectangle<f64, Logical>,
+    src_buf: Rectangle<f64, BufferCoord>,
+    tex_size: Size<i32, BufferCoord>,
+    content_rect_rel: RectI32,
+) -> (Rectangle<f64, Logical>, [f32; 4]) {
+    let tw = tex_size.w.max(1) as f64;
+    let th = tex_size.h.max(1) as f64;
+    let uncropped_uv = [
+        (src_buf.loc.x / tw) as f32,
+        (src_buf.loc.y / th) as f32,
+        (src_buf.size.w / tw) as f32,
+        (src_buf.size.h / th) as f32,
+    ];
+
+    if content_rect_rel.is_empty()
+        || el_geo_log.size.w <= 1.0
+        || el_geo_log.size.h <= 1.0
+        || view_src.size.w <= 0.0
+        || view_src.size.h <= 0.0
+        || src_buf.size.w <= 0.0
+        || src_buf.size.h <= 0.0
+    {
+        return (view_src, uncropped_uv);
+    }
+
+    let c_left = content_rect_rel.x as f64;
+    let c_top = content_rect_rel.y as f64;
+    let c_right = content_rect_rel.x2() as f64;
+    let c_bottom = content_rect_rel.y2() as f64;
+
+    let e_left = el_geo_log.loc.x;
+    let e_top = el_geo_log.loc.y;
+    let e_right = el_geo_log.loc.x + el_geo_log.size.w;
+    let e_bottom = el_geo_log.loc.y + el_geo_log.size.h;
+
+    if c_left < e_left - 2.0
+        || c_top < e_top - 2.0
+        || c_right > e_right + 2.0
+        || c_bottom > e_bottom + 2.0
+    {
+        return (view_src, uncropped_uv);
+    }
+
+    let left_frac = ((c_left - e_left) / el_geo_log.size.w).clamp(0.0, 1.0);
+    let top_frac = ((c_top - e_top) / el_geo_log.size.h).clamp(0.0, 1.0);
+    let w_frac = (content_rect_rel.width as f64 / el_geo_log.size.w).clamp(0.0, 1.0 - left_frac);
+    let h_frac = (content_rect_rel.height as f64 / el_geo_log.size.h).clamp(0.0, 1.0 - top_frac);
+    if w_frac <= 0.01 || h_frac <= 0.01 {
+        return (view_src, uncropped_uv);
+    }
+
+    let cropped_view = Rectangle::new(
+        (
+            view_src.loc.x + view_src.size.w * left_frac,
+            view_src.loc.y + view_src.size.h * top_frac,
+        )
+            .into(),
+        (view_src.size.w * w_frac, view_src.size.h * h_frac).into(),
+    );
+    let cropped_buf: Rectangle<f64, BufferCoord> = Rectangle::new(
+        (
+            src_buf.loc.x + src_buf.size.w * left_frac,
+            src_buf.loc.y + src_buf.size.h * top_frac,
+        )
+            .into(),
+        (src_buf.size.w * w_frac, src_buf.size.h * h_frac).into(),
+    );
+    let uv = [
+        (cropped_buf.loc.x / tw) as f32,
+        (cropped_buf.loc.y / th) as f32,
+        (cropped_buf.size.w / tw) as f32,
+        (cropped_buf.size.h / th) as f32,
+    ];
+    (cropped_view, uv)
 }
 
 fn push_transformed_surface_elements(
@@ -342,7 +441,7 @@ fn push_transformed_surface_elements(
         bounds.y as f64 + bounds.height.max(1) as f64 * tf.pivot.1 as f64,
     ))
     .to_physical_precise_round(scale);
-    let s_vec = Scale::from((tf.scale_x.max(0.05) as f64, tf.scale_y.max(0.05) as f64));
+    let s_vec = Scale::from((tf.scale_x.max(0.01) as f64, tf.scale_y.max(0.01) as f64));
 
     for el in els {
         if has_scale && has_translate {
@@ -381,7 +480,7 @@ fn push_transformed_memory_element(
         bounds.y as f64 + bounds.height.max(1) as f64 * tf.pivot.1 as f64,
     ))
     .to_physical_precise_round(scale);
-    let s_vec = Scale::from((tf.scale_x.max(0.05) as f64, tf.scale_y.max(0.05) as f64));
+    let s_vec = Scale::from((tf.scale_x.max(0.01) as f64, tf.scale_y.max(0.01) as f64));
 
     if has_scale && has_translate {
         let rescaled = RescaleRenderElement::from_element(elem, origin_phys, s_vec);
@@ -400,20 +499,30 @@ fn push_transformed_snapshot(
     scale: Scale<f64>,
     out: &mut Vec<RingoRenderElement>,
 ) {
+    push_transformed_snapshot_with_origin(renderer, snap, snap.bounds, tf, scale, out);
+}
+
+fn push_transformed_snapshot_with_origin(
+    renderer: &GlesRenderer,
+    snap: &CachedSurfaceSnapshot,
+    origin_bounds: RectI32,
+    tf: SurfaceTransform,
+    scale: Scale<f64>,
+    out: &mut Vec<RingoRenderElement>,
+) {
     if tf.alpha <= 0.002 || snap.parts.is_empty() {
         return;
     }
-    let bounds = snap.bounds;
     let origin_phys: Point<i32, Physical> = Point::<f64, Logical>::from((
-        bounds.x as f64 + bounds.width.max(1) as f64 * tf.pivot.0 as f64,
-        bounds.y as f64 + bounds.height.max(1) as f64 * tf.pivot.1 as f64,
+        origin_bounds.x as f64 + origin_bounds.width.max(1) as f64 * tf.pivot.0 as f64,
+        origin_bounds.y as f64 + origin_bounds.height.max(1) as f64 * tf.pivot.1 as f64,
     ))
     .to_physical_precise_round(scale);
     let delta_phys: Point<i32, Physical> = Point::<f64, Logical>::from((tf.translate.0 as f64, tf.translate.1 as f64))
         .to_physical_precise_round(scale);
     let has_scale = (tf.scale_x - 1.0).abs() > 1e-4 || (tf.scale_y - 1.0).abs() > 1e-4;
     let has_translate = delta_phys.x != 0 || delta_phys.y != 0;
-    let s_vec = Scale::from((tf.scale_x.max(0.05) as f64, tf.scale_y.max(0.05) as f64));
+    let s_vec = Scale::from((tf.scale_x.max(0.01) as f64, tf.scale_y.max(0.01) as f64));
     let ctx_id = renderer.context_id();
 
     for part in &snap.parts {
@@ -993,7 +1102,7 @@ pub fn compose_output_elements(
         }
     }
 
-    // 6b. Closing window snapshots (140ms macOS close scale+fade on this output's workspace).
+    // 6b. Closing window snapshots (140ms macOS close or 320ms iOS launcher return morph).
     let closing_win_list: Vec<_> = state
         .animations
         .closing_windows()
@@ -1004,6 +1113,51 @@ pub fn compose_output_elements(
         .collect();
     for cw in &closing_win_list {
         if let Some(snap) = cache.closing_windows.get(&cw.id) {
+            if let Some(target_abs) = cw.launcher_target.filter(|_| !cw.is_spotlight) {
+                let end_rect_rel = RectI32::new(
+                    target_abs.x - out_geo.loc.x,
+                    target_abs.y - out_geo.loc.y,
+                    target_abs.width,
+                    target_abs.height,
+                );
+                if let Some(morph) =
+                    cw.launcher_morph_sample_rel(now, snap.content_bounds, end_rect_rel)
+                {
+                    if !push_launcher_morph_snapshot(
+                        renderer,
+                        shaders,
+                        snap,
+                        morph,
+                        state.glass_config.appearance,
+                        scale,
+                        &mut elements,
+                    ) && morph.alpha > 0.002
+                    {
+                        let (fx, fy, fw, fh) = morph.rect_f;
+                        let cw_f = snap.content_bounds.width.max(1) as f32;
+                        let ch_f = snap.content_bounds.height.max(1) as f32;
+                        let fallback_tf = SurfaceTransform {
+                            scale_x: (fw / cw_f).clamp(0.01, 4.0),
+                            scale_y: (fh / ch_f).clamp(0.01, 4.0),
+                            pivot: (0.0, 0.0),
+                            translate: (
+                                fx - snap.content_bounds.x as f32,
+                                fy - snap.content_bounds.y as f32,
+                            ),
+                            alpha: morph.alpha,
+                        };
+                        push_transformed_snapshot_with_origin(
+                            renderer,
+                            snap,
+                            snap.content_bounds,
+                            fallback_tf,
+                            scale,
+                            &mut elements,
+                        );
+                    }
+                    continue;
+                }
+            }
             let tf = cw.sample_transform(now);
             push_transformed_snapshot(renderer, snap, tf, scale, &mut elements);
         }
@@ -1270,11 +1424,37 @@ pub fn compose_output_elements(
             continue;
         }
 
+        let is_csd = win_geo.loc.x != 0
+            || win_geo.loc.y != 0
+            || app_id.starts_with("org.gnome.")
+            || app_id.starts_with("gnome-")
+            || app_id.starts_with("org.ringo.")
+            || (app_id.starts_with("org.nixos.") && app_id != "org.nixos.AndroidMirroring");
+        let skip_rounding = is_fs || crate::wm::is_desktop_icons_window(&app_id) || is_csd;
+        let final_corner_r = if is_fs || (ssd_h > 0 && is_maximized_flush) {
+            0.0_f32
+        } else if ssd_h > 0 {
+            SSD_CORNER_RADIUS
+        } else if app_id == "org.nixos.AndroidMirroring" {
+            34.0_f32
+        } else if is_csd {
+            14.0_f32
+        } else {
+            20.0_f32
+        };
+
         let raw_els: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
             space_win.render_elements(renderer, rel_phys, scale, tf.alpha.clamp(0.0, 1.0));
 
         // Capture zero-copy Arc<GlesTexture> snapshot while un-animated/live so close anims are instant.
-        if let Some(snap) = snapshot_from_elements(&raw_els, scale, content_rect_rel) {
+        if let Some(snap) = snapshot_from_elements(
+            &raw_els,
+            scale,
+            content_rect_rel,
+            content_rect_rel,
+            final_corner_r,
+            is_csd,
+        ) {
             cache.live_windows.insert(win_id, snap);
         }
 
@@ -1322,29 +1502,44 @@ pub fn compose_output_elements(
 
         // Apply macOS continuous squircle rounded corners + subtle 1px Light/Dark glass border
         // on non-fullscreen, non-CSD-shadowed windows (skipping GNOME/libadwaita apps that draw
-        // their own CSD rounded corners & shadows, matching legacy rounded-corners.js).
+        // their own CSD rounded corners & shadows, matching legacy rounded-corners.js), or run
+        // the dynamic iOS squircle morph when launching from the App Launcher widget.
         let is_identity_tf = (tf.scale_x - 1.0).abs() <= 1e-4
             && (tf.scale_y - 1.0).abs() <= 1e-4
             && tf.translate.0.abs() <= 0.25
             && tf.translate.1.abs() <= 0.25;
-        let skip_rounding = is_fs
-            || win_geo.loc.x != 0
-            || win_geo.loc.y != 0
-            || crate::wm::is_desktop_icons_window(&app_id)
-            || app_id.starts_with("org.gnome.")
-            || app_id.starts_with("gnome-")
-            || app_id.starts_with("org.ringo.")
-            || (app_id.starts_with("org.nixos.") && app_id != "org.nixos.AndroidMirroring");
 
         let mut pushed_rounded = false;
-        if is_identity_tf && !skip_rounding && !(ssd_h > 0 && is_maximized_flush) && raw_els.len() == 1 {
-            let corner_r = if ssd_h > 0 {
-                SSD_CORNER_RADIUS
-            } else if app_id == "org.nixos.AndroidMirroring" {
-                34.0_f32
-            } else {
-                20.0_f32
-            };
+        if !in_overview && ws_offset_x.abs() <= 0.1 && ws_offset_y.abs() <= 0.1 {
+            if let Some(morph) = win_anim
+                .as_ref()
+                .and_then(|a| a.launcher_morph_sample(now, outer_rect_abs))
+            {
+                if raw_els.len() == 1 && raw_els[0].transform() == Transform::Normal {
+                    pushed_rounded = push_launcher_morph_surface(
+                        renderer,
+                        shaders,
+                        &raw_els[0],
+                        out_geo.loc,
+                        outer_h,
+                        ssd_h,
+                        content_rect_rel,
+                        morph,
+                        final_corner_r,
+                        is_csd,
+                        state.glass_config.appearance,
+                        scale,
+                        &mut elements,
+                    );
+                }
+            }
+        }
+        if !pushed_rounded
+            && is_identity_tf
+            && !skip_rounding
+            && !(ssd_h > 0 && is_maximized_flush)
+            && raw_els.len() == 1
+        {
             let border_color = match state.glass_config.appearance {
                 ringo_ipc::AppearanceMode::Light => [0.0_f32, 0.0, 0.0, 0.10],
                 ringo_ipc::AppearanceMode::Dark => [1.0_f32, 1.0, 1.0, 0.20],
@@ -1354,7 +1549,7 @@ pub fn compose_output_elements(
                 shaders,
                 &raw_els[0],
                 content_rect_rel,
-                corner_r,
+                final_corner_r,
                 border_color,
                 tf.alpha.clamp(0.0, 1.0),
                 ssd_h > 0,
@@ -1557,7 +1752,7 @@ fn append_layer_elements(
                     pop_tf.alpha.clamp(0.0, 1.0),
                     Kind::Unspecified,
                 );
-            if let Some(snap) = snapshot_from_elements(&pop_els, scale, pop_bounds) {
+            if let Some(snap) = snapshot_from_elements(&pop_els, scale, pop_bounds, pop_bounds, 12.0, true) {
                 cache.live_popups.insert(pop_key, snap);
             }
             push_transformed_surface_elements(pop_els, pop_bounds, pop_tf, scale, out);
@@ -1605,7 +1800,7 @@ fn append_layer_elements(
                 layer_tf.alpha.clamp(0.0, 1.0),
                 Kind::Unspecified,
             );
-        if let Some(snap) = snapshot_from_elements(&ls_els, scale, layer_bounds) {
+        if let Some(snap) = snapshot_from_elements(&ls_els, scale, layer_bounds, layer_bounds, 12.0, true) {
             cache.live_layers.insert(layer_key, snap);
         }
         push_transformed_surface_elements(ls_els, layer_bounds, layer_tf, scale, out);
@@ -2266,6 +2461,204 @@ fn push_rounded_window_element(
     true
 }
 
+/// Renders an actively opening window morphing out of an App Launcher icon using
+/// `shaders.rounded_corner` with dynamic iOS squircle corner-radius interpolation and
+/// transparent CSD shadow margin cropping.
+#[allow(clippy::too_many_arguments)]
+fn push_launcher_morph_surface(
+    renderer: &GlesRenderer,
+    shaders: &RingoShaders,
+    el: &WaylandSurfaceRenderElement<GlesRenderer>,
+    out_origin: Point<i32, Logical>,
+    outer_h: i32,
+    ssd_h: i32,
+    content_rect_rel: RectI32,
+    morph: LauncherMorphSample,
+    final_corner_r: f32,
+    is_csd: bool,
+    appearance: ringo_ipc::AppearanceMode,
+    scale: Scale<f64>,
+    out: &mut Vec<RingoRenderElement>,
+) -> bool {
+    if morph.alpha <= 0.002 {
+        return true;
+    }
+    let WaylandSurfaceTexture::Texture(tex) = el.texture() else {
+        return false;
+    };
+    let tex_sz = tex.size();
+    let el_geo_log = el.geometry(scale).to_f64().to_logical(scale);
+    let (cropped_view, uv_rect) = compute_cropped_texture_src(
+        el_geo_log,
+        el.view().src,
+        el.src(),
+        tex_sz,
+        content_rect_rel,
+    );
+    let y_sign = if tex.is_y_inverted() { -1.0_f32 } else { 1.0_f32 };
+    let buf_log = el.buffer_size();
+    let buf_scale = if buf_log.w > 0 {
+        (tex_sz.w / buf_log.w).max(1)
+    } else {
+        1
+    };
+
+    let (abs_x, abs_y, fw, fh) = morph.rect_f;
+    let rx = abs_x - out_origin.x as f32;
+    let ry = abs_y - out_origin.y as f32;
+    let rw = fw.max(4.0);
+    let rh = fh.max(4.0);
+
+    let (content_x, content_y, content_w, content_h) = if ssd_h > 0 {
+        let sy = rh / outer_h.max(1) as f32;
+        let tb_h = (ssd_h as f32 * sy).clamp(1.0, (rh - 1.0).max(1.0));
+        (rx, ry + tb_h, rw, (rh - tb_h).max(1.0))
+    } else {
+        (rx, ry, rw, rh)
+    };
+
+    let corner_r = ringo_ipc::motion::ios_morph_corner_radius(
+        content_w,
+        content_h,
+        final_corner_r,
+        morph.open_progress,
+    );
+    let base_border = match appearance {
+        ringo_ipc::AppearanceMode::Light => [0.0_f32, 0.0, 0.0, 0.12],
+        ringo_ipc::AppearanceMode::Dark => [1.0_f32, 1.0, 1.0, 0.22],
+    };
+    let border_alpha = if is_csd {
+        base_border[3] * (1.0 - morph.open_progress).clamp(0.0, 1.0)
+    } else {
+        base_border[3]
+    };
+    let border_color = [base_border[0], base_border[1], base_border[2], border_alpha];
+
+    let dst_loc_phys = Point::<f64, Logical>::from((content_x as f64, content_y as f64))
+        .to_physical(scale);
+    let dst_size_log: Size<i32, Logical> = (
+        content_w.round().max(1.0) as i32,
+        content_h.round().max(1.0) as i32,
+    )
+        .into();
+
+    let tex_el = TextureRenderElement::from_static_texture(
+        el.id().clone(),
+        renderer.context_id(),
+        dst_loc_phys,
+        tex.clone(),
+        buf_scale,
+        el.transform(),
+        Some(morph.alpha.clamp(0.0, 1.0)),
+        Some(cropped_view),
+        Some(dst_size_log),
+        None,
+        Kind::Unspecified,
+    );
+    let shader_el = TextureShaderElement::new(
+        tex_el,
+        shaders.rounded_corner.clone(),
+        vec![
+            Uniform::new("geo_size", [dst_size_log.w as f32, dst_size_log.h as f32]),
+            Uniform::new("corner_radius", corner_r),
+            Uniform::new("border_color", border_color),
+            Uniform::new("border_width", 1.0_f32),
+            Uniform::new("smoothing", 0.62_f32),
+            Uniform::new("uv_rect", uv_rect),
+            Uniform::new("y_sign", y_sign),
+            Uniform::new("ssd_attached", if ssd_h > 0 { 1.0_f32 } else { 0.0_f32 }),
+        ],
+    );
+    out.push(shader_el.into());
+    true
+}
+
+/// Renders a closing window snapshot shrinking back into an App Launcher icon with dynamic
+/// iOS squircle corner-radius tightening and CSD shadow margin cropping.
+#[allow(clippy::too_many_arguments)]
+fn push_launcher_morph_snapshot(
+    renderer: &GlesRenderer,
+    shaders: &RingoShaders,
+    snap: &CachedSurfaceSnapshot,
+    morph: LauncherMorphSample,
+    appearance: ringo_ipc::AppearanceMode,
+    scale: Scale<f64>,
+    out: &mut Vec<RingoRenderElement>,
+) -> bool {
+    if morph.alpha <= 0.002 {
+        return true;
+    }
+    if snap.parts.len() != 1 || snap.parts[0].transform != Transform::Normal {
+        return false;
+    }
+    let part = &snap.parts[0];
+    let el_geo_log = Rectangle::new(
+        part.rel_loc,
+        (part.logical_size.w as f64, part.logical_size.h as f64).into(),
+    );
+    let (cropped_view, uv_rect) = compute_cropped_texture_src(
+        el_geo_log,
+        part.src_logical,
+        part.src_buf,
+        part.texture.size(),
+        snap.content_bounds,
+    );
+    let y_sign = if part.texture.is_y_inverted() { -1.0_f32 } else { 1.0_f32 };
+    let (rx, ry, fw, fh) = morph.rect_f;
+    let rw = fw.max(4.0);
+    let rh = fh.max(4.0);
+
+    let corner_r = ringo_ipc::motion::ios_morph_corner_radius(
+        rw,
+        rh,
+        snap.corner_radius,
+        morph.open_progress,
+    );
+    let base_border = match appearance {
+        ringo_ipc::AppearanceMode::Light => [0.0_f32, 0.0, 0.0, 0.12],
+        ringo_ipc::AppearanceMode::Dark => [1.0_f32, 1.0, 1.0, 0.22],
+    };
+    let border_alpha = if snap.is_csd {
+        base_border[3] * (1.0 - morph.open_progress).clamp(0.0, 1.0)
+    } else {
+        base_border[3]
+    };
+    let border_color = [base_border[0], base_border[1], base_border[2], border_alpha];
+
+    let dst_loc_phys = Point::<f64, Logical>::from((rx as f64, ry as f64)).to_physical(scale);
+    let dst_size_log: Size<i32, Logical> = (rw.round().max(1.0) as i32, rh.round().max(1.0) as i32).into();
+
+    let tex_el = TextureRenderElement::from_static_texture(
+        part.id.clone(),
+        renderer.context_id(),
+        dst_loc_phys,
+        part.texture.clone(),
+        part.buffer_scale,
+        part.transform,
+        Some(morph.alpha.clamp(0.0, 1.0)),
+        Some(cropped_view),
+        Some(dst_size_log),
+        None,
+        Kind::Unspecified,
+    );
+    let shader_el = TextureShaderElement::new(
+        tex_el,
+        shaders.rounded_corner.clone(),
+        vec![
+            Uniform::new("geo_size", [dst_size_log.w as f32, dst_size_log.h as f32]),
+            Uniform::new("corner_radius", corner_r),
+            Uniform::new("border_color", border_color),
+            Uniform::new("border_width", 1.0_f32),
+            Uniform::new("smoothing", 0.62_f32),
+            Uniform::new("uv_rect", uv_rect),
+            Uniform::new("y_sign", y_sign),
+            Uniform::new("ssd_attached", 0.0_f32),
+        ],
+    );
+    out.push(shader_el.into());
+    true
+}
+
 /// Computes the horizontal logical pixel offset for a window on workspace `ws` during a
 /// Spaces viewport slide transition from `from_vp` to `to_vp` at eased progress `p` in `[0, 1]`.
 ///
@@ -2590,5 +2983,43 @@ mod tests {
         assert!((cam1.zoom - 1.0).abs() < 1e-5);
         let (x1, y1) = xform(cam1, c0.x, c0.y);
         assert!((x1 - c0.x).abs() < 1e-4 && (y1 - c0.y).abs() < 1e-4);
+    }
+
+    #[test]
+    fn compute_cropped_texture_src_strips_csd_shadow_margin_and_preserves_non_csd() {
+        // Non-CSD window: element geometry == content geometry -> uncropped.
+        let non_csd_geo = Rectangle::new((100.0, 80.0).into(), (800.0, 600.0).into());
+        let non_csd_view = Rectangle::new((0.0, 0.0).into(), (800.0, 600.0).into());
+        let non_csd_buf = Rectangle::new((0.0, 0.0).into(), (800.0, 600.0).into());
+        let tex_sz = Size::from((800, 600));
+        let (v0, uv0) = compute_cropped_texture_src(
+            non_csd_geo,
+            non_csd_view,
+            non_csd_buf,
+            tex_sz,
+            RectI32::new(100, 80, 800, 600),
+        );
+        assert!((v0.loc.x - 0.0).abs() < 1e-4 && (v0.size.w - 800.0).abs() < 1e-4);
+        assert!((uv0[0] - 0.0).abs() < 1e-4 && (uv0[2] - 1.0).abs() < 1e-4);
+
+        // CSD HiDPI (2x) window with 26px horizontal and 20px top shadow padding around 800x600 content.
+        // Total surface: 852x652 logical -> 1704x1304 texture pixels.
+        let csd_geo = Rectangle::new((74.0, 60.0).into(), (852.0, 652.0).into());
+        let csd_view = Rectangle::new((0.0, 0.0).into(), (852.0, 652.0).into());
+        let csd_buf = Rectangle::new((0.0, 0.0).into(), (1704.0, 1304.0).into());
+        let csd_tex = Size::from((1704, 1304));
+        let (v1, uv1) = compute_cropped_texture_src(
+            csd_geo,
+            csd_view,
+            csd_buf,
+            csd_tex,
+            RectI32::new(100, 80, 800, 600),
+        );
+        assert!((v1.loc.x - 26.0).abs() < 1e-3 && (v1.loc.y - 20.0).abs() < 1e-3);
+        assert!((v1.size.w - 800.0).abs() < 1e-3 && (v1.size.h - 600.0).abs() < 1e-3);
+        assert!((uv1[0] - (26.0 / 852.0) as f32).abs() < 1e-4);
+        assert!((uv1[1] - (20.0 / 652.0) as f32).abs() < 1e-4);
+        assert!((uv1[2] - (800.0 / 852.0) as f32).abs() < 1e-4);
+        assert!((uv1[3] - (600.0 / 652.0) as f32).abs() < 1e-4);
     }
 }

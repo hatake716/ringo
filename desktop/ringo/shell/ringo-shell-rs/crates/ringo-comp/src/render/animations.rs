@@ -3,19 +3,20 @@
 
 use ringo_ipc::motion::{
     ease_in_cubic, ease_in_out_cubic, ease_in_quad, ease_out_back, ease_out_expo, ease_out_quad,
-    ease_out_quint, hypr_ease_close, hypr_ease_move, hypr_ease_open, lerp,
-    step_critically_damped_spring, AnchorEdge, ALL_WORKSPACES_CLOSE_OMEGA,
+    ease_out_quint, hypr_ease_close, hypr_ease_move, hypr_ease_open, ios_spring_close,
+    ios_spring_open, lerp, step_critically_damped_spring, AnchorEdge, ALL_WORKSPACES_CLOSE_OMEGA,
     ALL_WORKSPACES_OPEN_OMEGA, DIALOG_CLOSE_DURATION, DIALOG_CLOSE_SCALE, DIALOG_OPEN_DURATION,
     DIALOG_OPEN_SCALE, DOCK_HIDE_DURATION, DOCK_SHOW_DURATION, HYPR_WINDOW_CLOSE_DURATION,
     HYPR_WINDOW_CLOSE_SCALE, HYPR_WINDOW_MOVE_DURATION, HYPR_WINDOW_OPEN_DURATION,
-    HYPR_WINDOW_OPEN_FADE_MS, HYPR_WINDOW_OPEN_SCALE, MENU_CLOSE_DURATION, MENU_CLOSE_SCALE,
-    MENU_FADE_MS, MENU_OPEN_DURATION, MENU_OPEN_OFFSET_PX, MENU_OPEN_SCALE, OSD_CLOSE_DURATION,
-    OSD_CLOSE_SCALE, OSD_OPEN_DURATION, OSD_OPEN_OFFSET_Y, OSD_OPEN_SCALE,
-    OVERVIEW_CLOSE_DURATION, OVERVIEW_OPEN_DURATION, PANEL_HIDE_DURATION, PANEL_SHOW_DURATION,
-    SLIDE_IN_DURATION, SLIDE_MARGIN_PX, SLIDE_OUT_DURATION, SPACES_SWITCH_DURATION,
-    SPOTLIGHT_CLOSE_DURATION, SPOTLIGHT_OPEN_DURATION, SPOTLIGHT_OPEN_OFFSET_Y,
-    SPOTLIGHT_OPEN_SCALE, WINDOW_CLOSE_DURATION, WINDOW_CLOSE_SCALE, WINDOW_GEOMETRY_DURATION,
-    WINDOW_MINIMIZE_DURATION, WINDOW_OPEN_DURATION, WINDOW_OPEN_SCALE,
+    HYPR_WINDOW_OPEN_FADE_MS, HYPR_WINDOW_OPEN_SCALE, LAUNCHER_CLOSE_DURATION,
+    LAUNCHER_CLOSE_FADE_START, LAUNCHER_OPEN_DURATION, LAUNCHER_OPEN_FADE_MS,
+    MENU_CLOSE_DURATION, MENU_CLOSE_SCALE, MENU_FADE_MS, MENU_OPEN_DURATION, MENU_OPEN_OFFSET_PX,
+    MENU_OPEN_SCALE, OSD_CLOSE_DURATION, OSD_CLOSE_SCALE, OSD_OPEN_DURATION, OSD_OPEN_OFFSET_Y,
+    OSD_OPEN_SCALE, OVERVIEW_CLOSE_DURATION, OVERVIEW_OPEN_DURATION, PANEL_HIDE_DURATION,
+    PANEL_SHOW_DURATION, SLIDE_IN_DURATION, SLIDE_MARGIN_PX, SLIDE_OUT_DURATION,
+    SPACES_SWITCH_DURATION, SPOTLIGHT_CLOSE_DURATION, SPOTLIGHT_OPEN_DURATION,
+    SPOTLIGHT_OPEN_OFFSET_Y, SPOTLIGHT_OPEN_SCALE, WINDOW_CLOSE_DURATION, WINDOW_CLOSE_SCALE,
+    WINDOW_GEOMETRY_DURATION, WINDOW_MINIMIZE_DURATION, WINDOW_OPEN_DURATION, WINDOW_OPEN_SCALE,
 };
 use ringo_ipc::RectI32;
 use std::collections::HashMap;
@@ -58,11 +59,19 @@ impl SurfaceTransform {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct LauncherMorphSample {
+    pub rect_f: (f32, f32, f32, f32),
+    pub open_progress: f32,
+    pub alpha: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowAnimKind {
     Map,
     TilingMap,
     SpotlightMap,
+    LauncherOpen { from: RectI32 },
     Minimize,
     Unminimize,
     Geometry { from: RectI32, to: RectI32 },
@@ -92,6 +101,7 @@ impl WindowAnimation {
                 ease_out_quint(t)
             }
             WindowAnimKind::TilingMap => hypr_ease_open(t),
+            WindowAnimKind::LauncherOpen { .. } => ios_spring_open(t),
             WindowAnimKind::TilingGeometry { .. } => hypr_ease_move(t),
             WindowAnimKind::Minimize | WindowAnimKind::Unminimize => ease_in_out_cubic(t),
         }
@@ -119,6 +129,31 @@ impl WindowAnimation {
         }
     }
 
+    /// Evaluates continuous iOS SpringBoard morph rectangle `(x, y, w, h)` in global logical space,
+    /// morph progress `[0, 1]`, and rapid icon-to-window crossfade alpha for `LauncherOpen`.
+    pub fn launcher_morph_sample(
+        &self,
+        now: Instant,
+        target_rect_abs: RectI32,
+    ) -> Option<LauncherMorphSample> {
+        let WindowAnimKind::LauncherOpen { from } = self.kind else {
+            return None;
+        };
+        let p = ios_spring_open(self.raw_t(now)).clamp(0.0, 1.0);
+        let elapsed_ms = now.saturating_duration_since(self.started).as_secs_f32() * 1000.0;
+        let alpha = ease_out_quad((elapsed_ms / LAUNCHER_OPEN_FADE_MS as f32).clamp(0.0, 1.0))
+            .clamp(0.0, 1.0);
+        let fw = lerp(from.width.max(16) as f32, target_rect_abs.width.max(16) as f32, p);
+        let fh = lerp(from.height.max(16) as f32, target_rect_abs.height.max(16) as f32, p);
+        let fx = lerp(from.x as f32, target_rect_abs.x as f32, p);
+        let fy = lerp(from.y as f32, target_rect_abs.y as f32, p);
+        Some(LauncherMorphSample {
+            rect_f: (fx, fy, fw, fh),
+            open_progress: p,
+            alpha,
+        })
+    }
+
     /// Evaluates the macOS / Hyprland transform for non-shader window animations.
     pub fn sample_transform(&self, now: Instant, current_rect: RectI32) -> SurfaceTransform {
         let p = self.progress(now);
@@ -144,6 +179,21 @@ impl WindowAnimation {
                     pivot: (0.5, 0.5),
                     translate: (0.0, 0.0),
                     alpha: alpha.clamp(0.0, 1.0),
+                }
+            }
+            WindowAnimKind::LauncherOpen { .. } => {
+                let morph = self
+                    .launcher_morph_sample(now, current_rect)
+                    .expect("LauncherOpen kind checked");
+                let cur_w = current_rect.width.max(1) as f32;
+                let cur_h = current_rect.height.max(1) as f32;
+                let (fx, fy, fw, fh) = morph.rect_f;
+                SurfaceTransform {
+                    scale_x: (fw / cur_w).clamp(0.01, 4.0),
+                    scale_y: (fh / cur_h).clamp(0.01, 4.0),
+                    pivot: (0.0, 0.0),
+                    translate: (fx - current_rect.x as f32, fy - current_rect.y as f32),
+                    alpha: morph.alpha,
                 }
             }
             WindowAnimKind::SpotlightMap => {
@@ -200,7 +250,7 @@ impl WindowAnimation {
     }
 }
 
-/// Short-lived macOS or Hyprland closing animation rendered from a zero-copy GPU texture snapshot.
+/// Short-lived macOS, Hyprland, or iOS SpringBoard closing animation rendered from a zero-copy GPU texture snapshot.
 #[derive(Debug, Clone)]
 pub struct ClosingWindowAnim {
     pub id: u64,
@@ -209,12 +259,64 @@ pub struct ClosingWindowAnim {
     pub workspace: usize,
     pub is_spotlight: bool,
     pub hyprland_tiling: bool,
+    pub launcher_target: Option<RectI32>,
     pub started: Instant,
     pub duration: Duration,
 }
 
 impl ClosingWindowAnim {
+    /// Evaluates continuous iOS SpringBoard morph rectangle `(x, y, w, h)` in output-relative logical
+    /// space, `open_progress` `[1 -> 0]` for squircle tightening, and late-stage icon dissolve alpha.
+    pub fn launcher_morph_sample_rel(
+        &self,
+        now: Instant,
+        start_rect_rel: RectI32,
+        end_rect_rel: RectI32,
+    ) -> Option<LauncherMorphSample> {
+        if self.launcher_target.is_none() || self.is_spotlight {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(self.started).as_secs_f32();
+        let total = self.duration.as_secs_f32().max(0.001);
+        let raw = (elapsed / total).clamp(0.0, 1.0);
+        let p = ios_spring_close(raw).clamp(0.0, 1.0);
+        let fade_denom = (1.0 - LAUNCHER_CLOSE_FADE_START).max(0.01);
+        let fade_t = ((raw - LAUNCHER_CLOSE_FADE_START) / fade_denom).clamp(0.0, 1.0);
+        let alpha = (1.0 - ease_in_quad(fade_t)).clamp(0.0, 1.0);
+        let fx = lerp(start_rect_rel.x as f32, end_rect_rel.x as f32, p);
+        let fy = lerp(start_rect_rel.y as f32, end_rect_rel.y as f32, p);
+        let fw = lerp(
+            start_rect_rel.width.max(16) as f32,
+            end_rect_rel.width.max(16) as f32,
+            p,
+        );
+        let fh = lerp(
+            start_rect_rel.height.max(16) as f32,
+            end_rect_rel.height.max(16) as f32,
+            p,
+        );
+        Some(LauncherMorphSample {
+            rect_f: (fx, fy, fw, fh),
+            open_progress: (1.0 - p).clamp(0.0, 1.0),
+            alpha,
+        })
+    }
+
     pub fn sample_transform(&self, now: Instant) -> SurfaceTransform {
+        if let Some(to) = self.launcher_target {
+            if let Some(morph) = self.launcher_morph_sample_rel(now, self.rect, to) {
+                let cur_w = self.rect.width.max(1) as f32;
+                let cur_h = self.rect.height.max(1) as f32;
+                let (fx, fy, fw, fh) = morph.rect_f;
+                return SurfaceTransform {
+                    scale_x: (fw / cur_w).clamp(0.01, 4.0),
+                    scale_y: (fh / cur_h).clamp(0.01, 4.0),
+                    pivot: (0.0, 0.0),
+                    translate: (fx - self.rect.x as f32, fy - self.rect.y as f32),
+                    alpha: morph.alpha,
+                };
+            }
+        }
         let elapsed = now.saturating_duration_since(self.started).as_secs_f32();
         let total = self.duration.as_secs_f32().max(0.001);
         let raw = (elapsed / total).clamp(0.0, 1.0);
@@ -794,6 +896,7 @@ impl AnimationManager {
             WindowAnimKind::Map => WINDOW_OPEN_DURATION,
             WindowAnimKind::TilingMap => HYPR_WINDOW_OPEN_DURATION,
             WindowAnimKind::SpotlightMap => SPOTLIGHT_OPEN_DURATION,
+            WindowAnimKind::LauncherOpen { .. } => LAUNCHER_OPEN_DURATION,
             WindowAnimKind::Minimize | WindowAnimKind::Unminimize => WINDOW_MINIMIZE_DURATION,
             WindowAnimKind::Geometry { .. } => WINDOW_GEOMETRY_DURATION,
             WindowAnimKind::TilingGeometry { .. } => HYPR_WINDOW_MOVE_DURATION,
@@ -818,7 +921,15 @@ impl AnimationManager {
         workspace: usize,
         is_spotlight: bool,
     ) {
-        self.start_closing_window_styled(window_id, rect, output_name, workspace, is_spotlight, false);
+        self.start_closing_window_with_target(
+            window_id,
+            rect,
+            output_name,
+            workspace,
+            is_spotlight,
+            false,
+            None,
+        );
     }
 
     pub fn start_closing_window_styled(
@@ -829,6 +940,28 @@ impl AnimationManager {
         workspace: usize,
         is_spotlight: bool,
         hyprland_tiling: bool,
+    ) {
+        self.start_closing_window_with_target(
+            window_id,
+            rect,
+            output_name,
+            workspace,
+            is_spotlight,
+            hyprland_tiling,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_closing_window_with_target(
+        &mut self,
+        window_id: u64,
+        rect: RectI32,
+        output_name: String,
+        workspace: usize,
+        is_spotlight: bool,
+        hyprland_tiling: bool,
+        launcher_target: Option<RectI32>,
     ) {
         self.window_anims.remove(&window_id);
         if !self.enabled || rect.width <= 0 || rect.height <= 0 {
@@ -846,6 +979,7 @@ impl AnimationManager {
                 self.closing_windows.remove(&oldest);
             }
         }
+        let target = launcher_target.filter(|r| !r.is_empty() && !is_spotlight);
         self.closing_windows.insert(
             window_id,
             ClosingWindowAnim {
@@ -854,10 +988,13 @@ impl AnimationManager {
                 output_name,
                 workspace,
                 is_spotlight,
-                hyprland_tiling: hyprland_tiling && !is_spotlight,
+                hyprland_tiling: hyprland_tiling && !is_spotlight && target.is_none(),
+                launcher_target: target,
                 started: Instant::now(),
                 duration: if is_spotlight {
                     SPOTLIGHT_CLOSE_DURATION
+                } else if target.is_some() {
+                    LAUNCHER_CLOSE_DURATION
                 } else if hyprland_tiling {
                     HYPR_WINDOW_CLOSE_DURATION
                 } else {
@@ -886,6 +1023,12 @@ impl AnimationManager {
         self.window_anims
             .get(&window_id)
             .is_some_and(|a| a.kind == WindowAnimKind::Minimize)
+    }
+
+    pub fn is_window_launcher_opening(&self, window_id: u64) -> bool {
+        self.window_anims
+            .get(&window_id)
+            .is_some_and(|a| matches!(a.kind, WindowAnimKind::LauncherOpen { .. }))
     }
 
     pub fn closing_windows(&self) -> impl Iterator<Item = &ClosingWindowAnim> {
@@ -1567,5 +1710,84 @@ mod tests {
         mgr.tick(ready_at + ALL_WORKSPACES_OPEN_DURATION + Duration::from_millis(20));
         assert!((mgr.overview_eased() - 1.0).abs() < 1e-4);
         assert_eq!(mgr.live_count(), 0);
+    }
+
+    #[test]
+    fn ios_launcher_open_and_close_morphs_interpolate_and_cleanup() {
+        let mut mgr = AnimationManager::new(true);
+        let icon = RectI32::new(180, 220, 54, 54);
+        let win_rect = RectI32::new(400, 100, 1120, 780);
+
+        mgr.start_window(201, WindowAnimKind::LauncherOpen { from: icon }, None);
+        assert!(mgr.is_window_launcher_opening(201));
+        let anim = mgr.get_window(201).unwrap();
+        assert_eq!(anim.duration, LAUNCHER_OPEN_DURATION);
+
+        let m0 = anim.launcher_morph_sample(anim.started, win_rect).unwrap();
+        assert!((m0.rect_f.0 - 180.0).abs() < 1e-3 && (m0.rect_f.2 - 54.0).abs() < 1e-3);
+        assert!(m0.open_progress.abs() < 1e-4 && m0.alpha.abs() < 1e-4);
+
+        let m_fade = anim
+            .launcher_morph_sample(anim.started + Duration::from_millis(LAUNCHER_OPEN_FADE_MS), win_rect)
+            .unwrap();
+        assert!((m_fade.alpha - 1.0).abs() < 1e-4, "icon->window crossfade must settle rapidly");
+
+        let m_mid = anim
+            .launcher_morph_sample(anim.started + Duration::from_millis(120), win_rect)
+            .unwrap();
+        assert!(m_mid.rect_f.2 > 54.0 && m_mid.rect_f.2 < 1120.0);
+        assert!(m_mid.open_progress > 0.3 && m_mid.open_progress < 1.0);
+
+        let m_end = anim
+            .launcher_morph_sample(anim.started + LAUNCHER_OPEN_DURATION, win_rect)
+            .unwrap();
+        assert!((m_end.rect_f.0 - 400.0).abs() < 1e-2 && (m_end.rect_f.2 - 1120.0).abs() < 1e-2);
+        assert!((m_end.open_progress - 1.0).abs() < 1e-4 && (m_end.alpha - 1.0).abs() < 1e-4);
+
+        let close_start = anim.started + LAUNCHER_OPEN_DURATION + Duration::from_millis(10);
+        let done_open = mgr.tick(close_start);
+        assert_eq!(done_open, vec![(201, WindowAnimKind::LauncherOpen { from: icon })]);
+        assert_eq!(mgr.live_count(), 0);
+
+        // Close takes priority over hyprland_tiling and stays crisp until 68% before dissolving.
+        mgr.start_closing_window_with_target(
+            202,
+            win_rect,
+            "DP-2".into(),
+            0,
+            false,
+            true,
+            Some(icon),
+        );
+        let cw = mgr.closing_windows().find(|c| c.id == 202).unwrap();
+        assert_eq!(cw.duration, LAUNCHER_CLOSE_DURATION);
+        assert!(!cw.hyprland_tiling);
+        assert_eq!(cw.launcher_target, Some(icon));
+
+        let c0 = cw.launcher_morph_sample_rel(cw.started, win_rect, icon).unwrap();
+        assert!((c0.rect_f.2 - 1120.0).abs() < 1e-2 && (c0.alpha - 1.0).abs() < 1e-4);
+        assert!((c0.open_progress - 1.0).abs() < 1e-4);
+
+        let c_mid = cw
+            .launcher_morph_sample_rel(cw.started + Duration::from_millis(160), win_rect, icon)
+            .unwrap();
+        assert!(c_mid.rect_f.2 < 1120.0 && c_mid.rect_f.2 > 54.0);
+        assert!((c_mid.alpha - 1.0).abs() < 1e-4, "closing card stays solid at 50%");
+
+        let c_late = cw
+            .launcher_morph_sample_rel(cw.started + Duration::from_millis(270), win_rect, icon)
+            .unwrap();
+        assert!(c_late.alpha > 0.0 && c_late.alpha < 1.0, "dissolving in final 32%");
+
+        let c_end = cw
+            .launcher_morph_sample_rel(cw.started + LAUNCHER_CLOSE_DURATION, win_rect, icon)
+            .unwrap();
+        assert!((c_end.rect_f.0 - 180.0).abs() < 1e-2 && (c_end.rect_f.2 - 54.0).abs() < 1e-2);
+        assert!(c_end.alpha.abs() < 1e-4 && c_end.open_progress.abs() < 1e-4);
+
+        let after_close = cw.started + LAUNCHER_CLOSE_DURATION + Duration::from_millis(5);
+        mgr.tick(after_close);
+        assert_eq!(mgr.live_count(), 0);
+        assert!(!mgr.is_animating());
     }
 }

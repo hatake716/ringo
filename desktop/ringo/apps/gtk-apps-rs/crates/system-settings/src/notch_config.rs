@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 
 use gio::prelude::*;
 use ringo_common::manual_palette::normalize_hex;
+pub use ringo_common::weather::{
+    format_location_summary, open_meteo_geocoding_url, parse_geocoding_response,
+    preset_index_for, WeatherLocation, WeatherSearchResult, WEATHER_PRESETS,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -21,14 +25,9 @@ pub struct TabDef {
 
 pub const TAB_DEFS: &[TabDef] = &[
     TabDef {
-        id: "media",
-        label: "ミュージック",
-        icon: "audio-x-generic-symbolic",
-    },
-    TabDef {
-        id: "weather",
-        label: "天気",
-        icon: "weather-few-clouds-symbolic",
+        id: "calendar",
+        label: "カレンダー",
+        icon: "x-office-calendar-symbolic",
     },
     TabDef {
         id: "system",
@@ -39,11 +38,6 @@ pub const TAB_DEFS: &[TabDef] = &[
         id: "notifications",
         label: "通知",
         icon: "preferences-system-notifications-symbolic",
-    },
-    TabDef {
-        id: "calendar",
-        label: "カレンダー",
-        icon: "x-office-calendar-symbolic",
     },
 ];
 
@@ -71,7 +65,7 @@ pub const FEATURE_DEFS: &[FeatureDef] = &[
     FeatureDef {
         id: "showPrivacy",
         label: "プライバシーインジケーター",
-        description: "マイクやカメラの使用中に、閉じたノッチに点を表示します。",
+        description: "マイクやカメラの使用中・ミュート時に、閉じたノッチへインジケーターを表示します。",
         default: false,
     },
     FeatureDef {
@@ -101,7 +95,7 @@ pub const FEATURE_DEFS: &[FeatureDef] = &[
     FeatureDef {
         id: "showPowerButton",
         label: "電源ボタン",
-        description: "ダッシュボード上部にサスペンド、ログアウト、再起動、電源オフのメニューを表示します。",
+        description: "ダッシュボード上部にロック・スリープ・ログアウト・再起動・システム終了のメニューを表示します。",
         default: true,
     },
     FeatureDef {
@@ -113,31 +107,25 @@ pub const FEATURE_DEFS: &[FeatureDef] = &[
     FeatureDef {
         id: "hideShellDateMenu",
         label: "上部バーの日付と時計を隠す",
-        description: "上部バーにある標準の日付と時計を隠します。",
+        description: "上部バー右端の日付と時計を隠します（ノッチ上に時刻を表示する既定構成ではオン）。",
         default: true,
     },
     FeatureDef {
         id: "hidePanel",
         label: "上部バーを隠す",
-        description: "上部バーを隠してノッチを使います。",
+        description: "上部バーを隠してノッチのみを使います。",
         default: false,
     },
     FeatureDef {
         id: "reclaimSpace",
         label: "上部バーの領域を使う",
-        description: "上部バーを隠したとき、最大化したウィンドウを画面上端まで広げます。",
+        description: "上部バーを隠したとき、ウィンドウや左ワークスペースバーを画面上端まで広げます。",
         default: false,
-    },
-    FeatureDef {
-        id: "mirrorTray",
-        label: "上部バーのインジケーターをノッチに表示",
-        description: "上部バーのシステムトレイ項目をコントロールタブにも表示し、上部バーを隠していても操作できるようにします。",
-        default: true,
     },
     FeatureDef {
         id: "topScroll",
         label: "画面上端のスクロールでワークスペースを切り替える",
-        description: "上部バーを隠したとき、画面上端のスクロールでワークスペースを移動できます。",
+        description: "閉じたノッチや、上部バー非表示時の画面上端でのスクロールでワークスペースを切り替えます。",
         default: true,
     },
 ];
@@ -238,10 +226,26 @@ impl BlurConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TrayMirrorItem {
-    pub id: String,
-    pub label: String,
+pub const TAB_ORDER_VERSION: u64 = 2;
+const LEGACY_DEFAULT_TAB_ORDER: &[&str] = &["system", "notifications", "calendar"];
+
+pub fn default_tab_order() -> Vec<String> {
+    TAB_DEFS.iter().map(|t| t.id.to_string()).collect()
+}
+
+fn migrate_tab_order(stored: &[String], stored_version: u64) -> Vec<String> {
+    let reconciled = reconcile_order(stored);
+    if stored_version < TAB_ORDER_VERSION
+        && reconciled.len() == LEGACY_DEFAULT_TAB_ORDER.len()
+        && reconciled
+            .iter()
+            .zip(LEGACY_DEFAULT_TAB_ORDER.iter())
+            .all(|(a, b)| a == b)
+    {
+        default_tab_order()
+    } else {
+        reconciled
+    }
 }
 
 pub fn reconcile_order(stored: &[String]) -> Vec<String> {
@@ -327,6 +331,7 @@ impl NotchConfigStore {
                     .collect(),
             ),
         );
+        m.insert("tabOrderVersion".into(), Value::Number(TAB_ORDER_VERSION.into()));
         m.insert("displayMonitor".into(), Value::String("all".to_string()));
         m.insert("tabs".into(), Value::Object(Self::default_tabs_map()));
         m.insert("features".into(), Value::Object(Self::default_features_map()));
@@ -334,8 +339,10 @@ impl NotchConfigStore {
             "blur".into(),
             serde_json::to_value(BlurConfig::default()).unwrap_or(Value::Object(Map::new())),
         );
-        m.insert("trayMirror".into(), Value::Object(Map::new()));
-        m.insert("trayMirrorItems".into(), Value::Array(Vec::new()));
+        m.insert(
+            "weatherLocation".into(),
+            serde_json::to_value(WeatherLocation::default()).unwrap_or(Value::Object(Map::new())),
+        );
         m
     }
 
@@ -386,6 +393,8 @@ impl NotchConfigStore {
         data.insert("features".into(), Value::Object(features));
 
         data.remove("wallpaper");
+        data.remove("trayMirror");
+        data.remove("trayMirrorItems");
 
         let blur: BlurConfig = parsed
             .get("blur")
@@ -396,23 +405,15 @@ impl NotchConfigStore {
             serde_json::to_value(blur).unwrap_or_default(),
         );
 
-        if let Some(Value::Object(tm)) = parsed.get("trayMirror") {
-            data.insert("trayMirror".into(), Value::Object(tm.clone()));
-        } else {
-            data.insert("trayMirror".into(), Value::Object(Map::new()));
-        }
-
-        let items: Vec<Value> = parsed
-            .get("trayMirrorItems")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter(|it| it.get("id").and_then(|x| x.as_str()).is_some())
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        data.insert("trayMirrorItems".into(), Value::Array(items));
+        let weather_location: WeatherLocation = parsed
+            .get("weatherLocation")
+            .and_then(|v| serde_json::from_value::<WeatherLocation>(v.clone()).ok())
+            .unwrap_or_default()
+            .sanitized();
+        data.insert(
+            "weatherLocation".into(),
+            serde_json::to_value(weather_location).unwrap_or_default(),
+        );
 
         let accent = parsed
             .get("accent")
@@ -432,10 +433,18 @@ impl NotchConfigStore {
                     .collect()
             })
             .unwrap_or_default();
-        let reconciled = reconcile_order(&stored_order);
+        let stored_version = parsed
+            .get("tabOrderVersion")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let reconciled = migrate_tab_order(&stored_order, stored_version);
         data.insert(
             "tabOrder".into(),
             Value::Array(reconciled.into_iter().map(Value::String).collect()),
+        );
+        data.insert(
+            "tabOrderVersion".into(),
+            Value::Number(stored_version.max(TAB_ORDER_VERSION).into()),
         );
 
         data
@@ -476,14 +485,7 @@ impl NotchConfigStore {
     }
 
     pub fn reset_to_defaults(&mut self) {
-        let tray_items = self
-            .raw
-            .get("trayMirrorItems")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
-        let mut defaults = Self::defaults_map();
-        defaults.insert("trayMirrorItems".into(), tray_items);
-        self.raw = defaults;
+        self.raw = Self::defaults_map();
         self.save();
     }
 
@@ -507,6 +509,8 @@ impl NotchConfigStore {
             "tabOrder".into(),
             Value::Array(reconciled.into_iter().map(Value::String).collect()),
         );
+        self.raw
+            .insert("tabOrderVersion".into(), Value::Number(TAB_ORDER_VERSION.into()));
         self.save();
     }
 
@@ -564,49 +568,6 @@ impl NotchConfigStore {
         self.save();
     }
 
-    pub fn is_tray_mirror_enabled(&self, id: &str) -> bool {
-        self.raw
-            .get("trayMirror")
-            .and_then(|v| v.as_object())
-            .and_then(|m| m.get(id))
-            .and_then(|v| v.as_bool())
-            != Some(false)
-    }
-
-    pub fn set_tray_mirror_enabled(&mut self, id: &str, enabled: bool) {
-        let tm = self
-            .raw
-            .entry("trayMirror")
-            .or_insert_with(|| Value::Object(Map::new()));
-        if !tm.is_object() {
-            *tm = Value::Object(Map::new());
-        }
-        if let Some(obj) = tm.as_object_mut() {
-            obj.insert(id.to_string(), Value::Bool(enabled));
-        }
-        self.save();
-    }
-
-    pub fn tray_mirror_items(&self) -> Vec<TrayMirrorItem> {
-        self.raw
-            .get("trayMirrorItems")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| {
-                        let id = v.get("id")?.as_str()?.to_string();
-                        let label = v
-                            .get("label")
-                            .and_then(|l| l.as_str())
-                            .map(str::to_string)
-                            .unwrap_or_else(|| id.clone());
-                        Some(TrayMirrorItem { id, label })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
     pub fn blur(&self) -> BlurConfig {
         self.raw
             .get("blur")
@@ -639,6 +600,22 @@ impl NotchConfigStore {
     pub fn set_display_monitor(&mut self, value: &str) {
         self.raw
             .insert("displayMonitor".into(), Value::String(value.to_string()));
+        self.save();
+    }
+
+    pub fn weather_location(&self) -> WeatherLocation {
+        self.raw
+            .get("weatherLocation")
+            .and_then(|v| serde_json::from_value::<WeatherLocation>(v.clone()).ok())
+            .unwrap_or_default()
+            .sanitized()
+    }
+
+    pub fn set_weather_location(&mut self, location: &WeatherLocation) {
+        let sanitized = location.clone().sanitized();
+        if let Ok(val) = serde_json::to_value(&sanitized) {
+            self.raw.insert("weatherLocation".into(), val);
+        }
         self.save();
     }
 }
@@ -679,8 +656,12 @@ mod tests {
 
     #[test]
     fn defs_match_notchnux_contract() {
-        assert_eq!(TAB_DEFS.len(), 5);
-        assert_eq!(FEATURE_DEFS.len(), 14);
+        assert_eq!(TAB_DEFS.len(), 3);
+        assert_eq!(
+            TAB_DEFS.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec!["calendar", "system", "notifications"]
+        );
+        assert_eq!(FEATURE_DEFS.len(), 13);
         assert_eq!(BLUR_PRESETS.len(), 4);
     }
 
@@ -697,9 +678,11 @@ mod tests {
             r##"{
               "accent": "#22d3ee",
               "displayMonitor": 1,
-              "tabOrder": ["weather", "stale_tab", "studio", "shelf", "wallpaper", "media"],
-              "tabs": {"notifications": false, "shelf": false, "studio": false, "wallpaper": false},
-              "features": {"stageOnDrag": true, "stageOnClipboard": true, "singleClipboardItem": true},
+              "tabOrder": ["calendar", "media", "weather", "stale_tab", "studio", "shelf", "wallpaper", "system"],
+              "tabs": {"notifications": false, "media": false, "weather": false, "shelf": false, "studio": false, "wallpaper": false},
+              "features": {"stageOnDrag": true, "stageOnClipboard": true, "singleClipboardItem": true, "mirrorTray": false},
+              "trayMirror": {"sni:foo": false},
+              "trayMirrorItems": [{"id": "sni:foo", "label": "Foo"}],
               "wallpaper": {"folder": "/tmp/wp", "rotationEnabled": true},
               "customFutureKey": {"x": 42}
             }"##,
@@ -710,15 +693,17 @@ mod tests {
         assert_eq!(store.accent(), "#22d3ee");
         assert_eq!(store.display_monitor(), "1");
         let order = store.tab_order();
-        assert_eq!(order[0], "weather");
-        assert_eq!(order[1], "media");
+        assert_eq!(order[0], "calendar");
+        assert_eq!(order[1], "system");
+        assert!(!order.contains(&"media".to_string()));
+        assert!(!order.contains(&"weather".to_string()));
         assert!(!order.contains(&"stale_tab".to_string()));
         assert!(!order.contains(&"studio".to_string()));
         assert!(!order.contains(&"shelf".to_string()));
         assert!(!order.contains(&"wallpaper".to_string()));
         assert_eq!(order.len(), TAB_DEFS.len());
         assert!(!store.is_tab_enabled("notifications"));
-        assert!(store.is_tab_enabled("weather"));
+        assert!(store.is_tab_enabled("calendar"));
 
         store.set_feature_enabled("hidePanel", true);
         let raw_after = fs::read_to_string(&cfg_path).unwrap();
@@ -726,25 +711,31 @@ mod tests {
         assert_eq!(parsed["customFutureKey"]["x"], 42);
         assert_eq!(parsed["features"]["hidePanel"], true);
         assert!(parsed.get("wallpaper").is_none());
+        assert!(parsed.get("trayMirror").is_none());
+        assert!(parsed.get("trayMirrorItems").is_none());
+        assert!(parsed["tabs"].get("media").is_none());
+        assert!(parsed["tabs"].get("weather").is_none());
         assert!(parsed["tabs"].get("shelf").is_none());
         assert!(parsed["tabs"].get("studio").is_none());
         assert!(parsed["tabs"].get("wallpaper").is_none());
         assert!(parsed["features"].get("stageOnDrag").is_none());
         assert!(parsed["features"].get("stageOnClipboard").is_none());
         assert!(parsed["features"].get("singleClipboardItem").is_none());
+        assert!(parsed["features"].get("mirrorTray").is_none());
     }
 
     #[test]
-    fn follow_system_accent_and_reset_preserve_tray_items() {
+    fn follow_system_accent_and_reset_strips_legacy_tray_mirror() {
         let td = TestDir::new("follow");
         let store = NotchConfigStore::with_dir(td.0.clone());
         assert!(store.follow_system_accent());
         assert!(store.is_feature_enabled("hideShellDateMenu"));
 
         let legacy_dir = TestDir::new("legacy");
+        let legacy_path = legacy_dir.0.join("config.json");
         fs::write(
-            legacy_dir.0.join("config.json"),
-            r##"{"accent": "#f87171", "followSystemAccent": false, "trayMirrorItems": [{"id": "sni:foo", "label": "Foo"}]}"##,
+            &legacy_path,
+            r##"{"accent": "#f87171", "followSystemAccent": false, "features": {"mirrorTray": false}, "trayMirror": {"sni:foo": false}, "trayMirrorItems": [{"id": "sni:foo", "label": "Foo"}]}"##,
         )
         .unwrap();
         let mut legacy = NotchConfigStore::with_dir(legacy_dir.0.clone());
@@ -766,10 +757,65 @@ mod tests {
         assert!(legacy.is_feature_enabled("topScroll"));
         assert_eq!(
             legacy.tab_order(),
-            vec!["media", "weather", "system", "notifications", "calendar"]
+            vec!["calendar", "system", "notifications"]
         );
-        assert_eq!(legacy.tray_mirror_items().len(), 1);
-        assert_eq!(legacy.tray_mirror_items()[0].id, "sni:foo");
+        let reset_raw: Value =
+            serde_json::from_str(&fs::read_to_string(&legacy_path).unwrap()).unwrap();
+        assert!(reset_raw.get("trayMirror").is_none());
+        assert!(reset_raw.get("trayMirrorItems").is_none());
+        assert!(reset_raw["features"].get("mirrorTray").is_none());
+    }
+
+    #[test]
+    fn migrates_legacy_default_tab_order_and_preserves_explicit_custom_order() {
+        let td5 = TestDir::new("legacy5");
+        fs::write(
+            td5.0.join("config.json"),
+            r##"{"tabOrder": ["media", "weather", "system", "notifications", "calendar"]}"##,
+        )
+        .unwrap();
+        let store5 = NotchConfigStore::with_dir(td5.0.clone());
+        assert_eq!(
+            store5.tab_order(),
+            vec!["calendar", "system", "notifications"]
+        );
+
+        let td3 = TestDir::new("legacy3");
+        fs::write(
+            td3.0.join("config.json"),
+            r##"{"tabOrder": ["system", "notifications", "calendar"]}"##,
+        )
+        .unwrap();
+        let store3 = NotchConfigStore::with_dir(td3.0.clone());
+        assert_eq!(
+            store3.tab_order(),
+            vec!["calendar", "system", "notifications"]
+        );
+
+        let td_custom = TestDir::new("custom");
+        fs::write(
+            td_custom.0.join("config.json"),
+            r##"{"tabOrder": ["notifications", "calendar", "system"]}"##,
+        )
+        .unwrap();
+        let mut store_custom = NotchConfigStore::with_dir(td_custom.0.clone());
+        assert_eq!(
+            store_custom.tab_order(),
+            vec!["notifications", "calendar", "system"]
+        );
+
+        let explicit = vec![
+            "system".to_string(),
+            "notifications".to_string(),
+            "calendar".to_string(),
+        ];
+        store_custom.set_tab_order(&explicit);
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(td_custom.0.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(parsed["tabOrderVersion"], TAB_ORDER_VERSION);
+        let reloaded = NotchConfigStore::with_dir(td_custom.0.clone());
+        assert_eq!(reloaded.tab_order(), explicit);
     }
 
     #[test]
@@ -790,5 +836,32 @@ mod tests {
         assert_eq!(def_blur.preset, "frosted");
         assert_eq!(def_blur.collapsed_radius, 22);
         assert_eq!(def_blur.expanded_radius, 44);
+    }
+
+    #[test]
+    fn weather_location_roundtrips_and_resets() {
+        let td = TestDir::new("weather");
+        let mut store = NotchConfigStore::with_dir(td.0.clone());
+        assert_eq!(store.weather_location(), WeatherLocation::default());
+
+        let naha = WEATHER_PRESETS
+            .iter()
+            .find(|p| p.name == "那覇")
+            .unwrap()
+            .to_location();
+        store.set_weather_location(&naha);
+        let reloaded = NotchConfigStore::with_dir(td.0.clone());
+        assert_eq!(reloaded.weather_location(), naha);
+
+        fs::write(
+            td.0.join("config.json"),
+            r##"{"weatherLocation": {"name": "Invalid", "latitude": 200.0, "longitude": 10.0, "timezone": "Asia/Tokyo"}}"##,
+        )
+        .unwrap();
+        let invalid = NotchConfigStore::with_dir(td.0.clone());
+        assert_eq!(invalid.weather_location(), WeatherLocation::default());
+
+        store.reset_to_defaults();
+        assert_eq!(store.weather_location(), WeatherLocation::default());
     }
 }

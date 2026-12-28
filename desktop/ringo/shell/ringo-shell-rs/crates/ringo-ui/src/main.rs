@@ -1,17 +1,18 @@
 //! `ringo-shell-ui` — Pure-Rust GTK4 + `gtk4-layer-shell` macOS Liquid Glass desktop chrome
 //! for `ringo-shell`, with real-time `dconf watch` + Matugen palette synchronization.
 
+mod app_launcher_widget;
 mod appearance;
 mod app_resolver;
 mod desktop;
 mod dock;
 mod glass;
-mod global_menu;
 mod ipc_client;
 mod notch;
 mod notifications_policy;
 mod overlays;
 mod panel;
+mod pixel_widgets;
 mod style;
 mod sysinfo;
 mod tray;
@@ -37,8 +38,8 @@ use desktop::DesktopManager;
 use dock::DockWindow;
 use glass::GlassBackdropCache;
 use ipc_client::IpcClient;
-use notch::NotchWindow;
-use notchnux_core::config::ConfigStore;
+use notch::{NotchControlConfig, NotchWindow};
+use notchnux_core::config::{ConfigStore, WeatherLocation};
 use overlays::{ControlCenter, NotificationCenter, OsdOverlay, OverlayToggleAction, SystemDialog};
 use panel::PanelWindow;
 use widgets::{load_widget_auto_align, load_widget_layout, load_world_zones, WidgetItem, WidgetsWindow};
@@ -215,23 +216,30 @@ fn ensure_monitor_chrome(
     last_windows: &Rc<RefCell<Vec<WindowSnapshot>>>,
     last_monitors: &Rc<RefCell<Vec<MonitorSnapshot>>>,
     primary_bound: &Rc<RefCell<Option<(String, i32, i32)>>>,
+    on_appearance_slot: &Rc<RefCell<Option<Rc<dyn Fn(AppearanceMode, bool)>>>>,
+    on_tiling_mode_slot: &Rc<RefCell<Option<Rc<dyn Fn(bool)>>>>,
 ) {
     let geo = mon.geometry();
     let mon_w = mon_snap.map(|m| m.width).unwrap_or_else(|| geo.width().max(1280));
     let mon_h = mon_snap.map(|m| m.height).unwrap_or_else(|| geo.height().max(720));
 
     if !widgets_map.borrow().contains_key(name) {
+        let weather_loc = notch_config.borrow().weather_location();
         let w = WidgetsWindow::new(
             app,
             mon,
             name.to_string(),
             monitor_index,
+            is_primary,
             mon_snap,
             widget_layout,
             world_zones,
+            &weather_loc,
             settings.dock_fixed,
             glass_cache.clone(),
             desktop_mgr.clone(),
+            ipc.clone(),
+            pixel_widgets::WidgetRenderStyle::from_settings(settings),
         );
         widgets_map.borrow_mut().insert(name.to_string(), w);
     }
@@ -256,7 +264,6 @@ fn ensure_monitor_chrome(
             app,
             mon,
             name.to_string(),
-            is_primary,
             mon_snap,
             glass_cache.clone(),
             ipc.clone(),
@@ -352,6 +359,8 @@ fn ensure_monitor_chrome(
     let notch_display_monitor = notch_config.borrow().display_monitor();
     let want_notch = notch::should_show_on_monitor(&notch_display_monitor, monitor_index, is_primary);
     if want_notch && !notches.borrow().contains_key(name) {
+        let app_slot = Rc::clone(on_appearance_slot);
+        let tm_slot = Rc::clone(on_tiling_mode_slot);
         let n = NotchWindow::new(
             app,
             mon,
@@ -362,6 +371,23 @@ fn ensure_monitor_chrome(
             notch_config.clone(),
             settings.high_contrast,
             ipc.clone(),
+            NotchControlConfig {
+                initial_mode: settings.appearance,
+                initial_auto: settings.appearance_auto,
+                on_appearance: Rc::new(move |mode, auto| {
+                    let cb = app_slot.borrow().clone();
+                    if let Some(f) = cb {
+                        f(mode, auto);
+                    }
+                }),
+                initial_tiling_mode: settings.tiling.tiling_window_mode,
+                on_tiling_mode: Rc::new(move |enabled| {
+                    let cb = tm_slot.borrow().clone();
+                    if let Some(f) = cb {
+                        f(enabled);
+                    }
+                }),
+            },
         );
         notches.borrow_mut().insert(name.to_string(), n);
     } else if !want_notch {
@@ -445,9 +471,31 @@ fn main() {
                 let hc = style::build_css(AppearanceMode::Light, &lg, "#0a84ff", &mat, 0.80, true);
                 assert!(light.contains(".ringo-panel") && light.contains(".ringo-dock-shell"));
                 assert!(
+                    light.contains(".ringo-widget-card.pixel-art")
+                        && dark.contains(".ringo-widget-card.pixel-art"),
+                    "pixel-art widget CSS rules must be generated in light and dark modes"
+                );
+                assert!(
                     light.contains(".ringo-ctx-menu") && light.contains(".ringo-desktop-icon"),
                     "desktop context menu and icon CSS must be generated"
                 );
+                for css in [&light, &dark] {
+                    assert!(
+                        css.contains(".ringo-widget-launcher")
+                            && css.contains(".ringo-launcher-tile")
+                            && css.contains("ringo-launcher-tap")
+                            && css.contains(".ringo-widget-card.pixel-art .ringo-launcher-tile")
+                            && css.contains(".ringo-widget-frame.resizing"),
+                        "app-launcher CSS rules (liquid glass, pixel-art and resize state) must be generated"
+                    );
+                    assert!(
+                        css.contains(".ringo-we-toolbar")
+                            && css.contains(".ringo-we-card")
+                            && css.contains(".ringo-we-gallery-card")
+                            && css.contains(".ringo-we-seg-btn.active:hover"),
+                        "widget editor CSS rules must be generated in light and dark modes"
+                    );
+                }
                 let unblurred = style::NotchStyleConfig {
                     blur: notchnux_core::config::BlurConfig {
                         enabled: false,
@@ -558,28 +606,289 @@ fn main() {
                         gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
                     );
 
-                    let _w = WidgetsWindow::new(
+                    let default_weather = WeatherLocation::default();
+                    let mut w = WidgetsWindow::new(
                         app,
                         mon,
                         "DP-2".to_string(),
                         0,
+                        true,
                         None,
                         &load_widget_layout(),
                         &load_world_zones(),
+                        &default_weather,
                         true,
                         glass_cache.clone(),
                         desktop_mgr.clone(),
+                        IpcClient::noop(),
+                        pixel_widgets::WidgetRenderStyle::default(),
+                    );
+                    let smoke_layout = load_widget_layout();
+                    let smoke_zones = load_world_zones();
+                    let px_style = pixel_widgets::WidgetRenderStyle {
+                        pixel_art: true,
+                        ..pixel_widgets::WidgetRenderStyle::default()
+                    };
+                    w.populate(1920, 1080, true, &smoke_layout, &smoke_zones, &default_weather, glass_cache.clone(), px_style);
+                    let launcher_large = vec![WidgetItem {
+                        id: "smoke-app-launcher".to_string(),
+                        kind: "app-launcher".to_string(),
+                        size: "large".to_string(),
+                        monitor: 0,
+                        x: 0.0,
+                        y: 0.0,
+                        width: None,
+                        height: None,
+                    }];
+                    let launcher_tiny = vec![WidgetItem {
+                        id: "smoke-app-launcher".to_string(),
+                        kind: "app-launcher".to_string(),
+                        size: "custom".to_string(),
+                        monitor: 0,
+                        x: 0.0,
+                        y: 0.0,
+                        width: Some(104.0),
+                        height: Some(104.0),
+                    }];
+                    let launcher_vbar = vec![WidgetItem {
+                        id: "smoke-app-launcher".to_string(),
+                        kind: "app-launcher".to_string(),
+                        size: "custom".to_string(),
+                        monitor: 0,
+                        x: 0.0,
+                        y: 0.0,
+                        width: Some(104.0),
+                        height: Some(480.0),
+                    }];
+                    let launcher_hbar = vec![WidgetItem {
+                        id: "smoke-app-launcher".to_string(),
+                        kind: "app-launcher".to_string(),
+                        size: "custom".to_string(),
+                        monitor: 0,
+                        x: 0.0,
+                        y: 0.0,
+                        width: Some(640.0),
+                        height: Some(112.0),
+                    }];
+                    let launcher_full = vec![WidgetItem {
+                        id: "smoke-app-launcher".to_string(),
+                        kind: "app-launcher".to_string(),
+                        size: "full".to_string(),
+                        monitor: 0,
+                        x: 0.0,
+                        y: 0.0,
+                        width: None,
+                        height: None,
+                    }];
+                    w.populate(
+                        1920,
+                        1080,
+                        true,
+                        &launcher_large,
+                        &smoke_zones,
+                        &default_weather,
+                        glass_cache.clone(),
+                        pixel_widgets::WidgetRenderStyle::default(),
+                    );
+                    while glib::MainContext::default().iteration(false) {}
+                    for (label, lay, target_w, target_h) in [
+                        ("tiny", &launcher_tiny, 104, 104),
+                        ("vbar", &launcher_vbar, 104, 480),
+                        ("hbar", &launcher_hbar, 640, 112),
+                    ] {
+                        w.populate(
+                            1920,
+                            1080,
+                            true,
+                            lay,
+                            &smoke_zones,
+                            &default_weather,
+                            glass_cache.clone(),
+                            pixel_widgets::WidgetRenderStyle::default(),
+                        );
+                        while glib::MainContext::default().iteration(false) {}
+                        w.flush_animations_for_test();
+                        let (min_w, min_h) = w
+                            .card_min_size_for_test("smoke-app-launcher")
+                            .expect("smoke-app-launcher card must exist");
+                        assert!(
+                            min_w <= target_w + 2 && min_h <= target_h + 2,
+                            "app-launcher {label} min size ({min_w}x{min_h}) exceeded target ({target_w}x{target_h})"
+                        );
+                    }
+                    w.populate(
+                        1920,
+                        1080,
+                        true,
+                        &launcher_full,
+                        &smoke_zones,
+                        &default_weather,
+                        glass_cache.clone(),
+                        pixel_widgets::WidgetRenderStyle::default(),
+                    );
+                    w.flush_animations_for_test();
+                    let launcher_small_no_anim = vec![WidgetItem {
+                        id: "smoke-app-launcher".to_string(),
+                        kind: "app-launcher".to_string(),
+                        size: "small".to_string(),
+                        monitor: 0,
+                        x: 0.0,
+                        y: 0.0,
+                        width: None,
+                        height: None,
+                    }];
+                    let no_anim_style = pixel_widgets::WidgetRenderStyle {
+                        enable_animations: false,
+                        ..pixel_widgets::WidgetRenderStyle::default()
+                    };
+                    w.populate(
+                        1920,
+                        1080,
+                        true,
+                        &launcher_small_no_anim,
+                        &smoke_zones,
+                        &default_weather,
+                        glass_cache.clone(),
+                        no_anim_style,
+                    );
+                    assert!(
+                        !w.has_active_animations_for_test(),
+                        "enable_animations=false must snap immediately without pending tick"
+                    );
+                    let (small_min_w, small_min_h) = w
+                        .card_min_size_for_test("smoke-app-launcher")
+                        .expect("smoke-app-launcher small card must exist");
+                    assert!(
+                        small_min_w <= 170 && small_min_h <= 170,
+                        "app-launcher small min size ({small_min_w}x{small_min_h}) exceeded 170x170"
+                    );
+                    w.populate(
+                        1920,
+                        1080,
+                        true,
+                        &launcher_full,
+                        &smoke_zones,
+                        &default_weather,
+                        glass_cache.clone(),
+                        px_style,
+                    );
+                    while glib::MainContext::default().iteration(false) {}
+                    w.populate(
+                        1920,
+                        1080,
+                        true,
+                        &smoke_layout,
+                        &smoke_zones,
+                        &default_weather,
+                        glass_cache.clone(),
+                        pixel_widgets::WidgetRenderStyle::default(),
                     );
                     desktop_mgr.run_gtk_smoke_check(mon);
 
-                    // Verify Menu Bar measures 32px tall and Left Workspace Bar measures 32px wide.
+                    // Verify second display receives synchronized widgets and desktop icons identically.
+                    {
+                        let w2_mon = gdk_mons.get(1).unwrap_or(mon);
+                        let w2 = WidgetsWindow::new(
+                            app,
+                            w2_mon,
+                            "HDMI-SMOKE".to_string(),
+                            1,
+                            false,
+                            None,
+                            &smoke_layout,
+                            &smoke_zones,
+                            &default_weather,
+                            true,
+                            glass_cache.clone(),
+                            desktop_mgr.clone(),
+                            IpcClient::noop(),
+                            pixel_widgets::WidgetRenderStyle::default(),
+                        );
+                        let ids1 = w.card_ids_for_test();
+                        let ids2 = w2.card_ids_for_test();
+                        assert!(!ids1.is_empty(), "smoke layout must populate widgets");
+                        assert_eq!(ids1, ids2, "all displays must synchronize identical widget cards");
+                        let icons1 = desktop_mgr
+                            .host_icon_ids_for_test("DP-2")
+                            .expect("primary host registered");
+                        let icons2 = desktop_mgr
+                            .host_icon_ids_for_test("HDMI-SMOKE")
+                            .expect("secondary host registered");
+                        assert_eq!(
+                            icons1, icons2,
+                            "all displays must synchronize identical desktop icons"
+                        );
+                        desktop_mgr.detach_monitor("HDMI-SMOKE");
+                        w2.window.set_visible(false);
+                        w2.window.destroy();
+                    }
+
+                    // Verify Menu Bar measures 32px tall, Left Workspace Bar measures 32px wide,
+                    // and top menu bar never hosts system tray widgets even when SNI items exist.
+                    let smoke_tray_items = vec![
+                        tray::TrayItem {
+                            service: "org.kde.StatusNotifierItem-9001-1/StatusNotifierItem".to_string(),
+                            bus_name: "org.kde.StatusNotifierItem-9001-1".to_string(),
+                            unique_name: ":1.9001".to_string(),
+                            object_path: "/StatusNotifierItem".to_string(),
+                            interface_name: "org.kde.StatusNotifierItem".to_string(),
+                            id: "smoke-alpha".to_string(),
+                            icon_name: "application-x-executable-symbolic".to_string(),
+                            icon_theme_path: String::new(),
+                            icon_pixmap: None,
+                            attention_icon_name: String::new(),
+                            attention_icon_pixmap: None,
+                            status: "Active".to_string(),
+                            title: "Smoke Alpha".to_string(),
+                            tooltip_title: "Smoke Alpha".to_string(),
+                            menu_path: None,
+                            item_is_menu: false,
+                        },
+                        tray::TrayItem {
+                            service: "org.kde.StatusNotifierItem-9002-1/StatusNotifierItem".to_string(),
+                            bus_name: "org.kde.StatusNotifierItem-9002-1".to_string(),
+                            unique_name: ":1.9002".to_string(),
+                            object_path: "/StatusNotifierItem".to_string(),
+                            interface_name: "org.kde.StatusNotifierItem".to_string(),
+                            id: "smoke-beta".to_string(),
+                            icon_name: "dialog-information-symbolic".to_string(),
+                            icon_theme_path: String::new(),
+                            icon_pixmap: None,
+                            attention_icon_name: "dialog-warning-symbolic".to_string(),
+                            attention_icon_pixmap: None,
+                            status: "NeedsAttention".to_string(),
+                            title: "Smoke Beta".to_string(),
+                            tooltip_title: "Smoke Beta".to_string(),
+                            menu_path: None,
+                            item_is_menu: false,
+                        },
+                        tray::TrayItem {
+                            service: "org.kde.StatusNotifierItem-9003-1/StatusNotifierItem".to_string(),
+                            bus_name: "org.kde.StatusNotifierItem-9003-1".to_string(),
+                            unique_name: ":1.9003".to_string(),
+                            object_path: "/StatusNotifierItem".to_string(),
+                            interface_name: "org.kde.StatusNotifierItem".to_string(),
+                            id: "smoke-passive".to_string(),
+                            icon_name: "dialog-information-symbolic".to_string(),
+                            icon_theme_path: String::new(),
+                            icon_pixmap: None,
+                            attention_icon_name: String::new(),
+                            attention_icon_pixmap: None,
+                            status: "Passive".to_string(),
+                            title: "Smoke Passive".to_string(),
+                            tooltip_title: "Smoke Passive".to_string(),
+                            menu_path: None,
+                            item_is_menu: false,
+                        },
+                    ];
+                    tray::set_items_for_smoke_test(smoke_tray_items);
+
                     let noop_ipc = IpcClient::noop();
                     let (panel_ipc, panel_rx) = IpcClient::capturing();
                     let panel = PanelWindow::new(
                         app,
                         mon,
                         "DP-2".to_string(),
-                        false,
                         None,
                         glass_cache.clone(),
                         panel_ipc,
@@ -587,6 +896,10 @@ fn main() {
                         Rc::new(|| {}),
                         Rc::new(|| {}),
                         Rc::new(|| {}),
+                    );
+                    assert!(
+                        !panel.has_tray_widget_for_test(),
+                        "Top menu bar must never host system tray widgets"
                     );
                     let (_pmin, pnat) = panel.window.preferred_size();
                     assert_eq!(
@@ -653,13 +966,76 @@ fn main() {
                     );
                     panel.update_workspace_rows(3, 2);
                     assert_eq!(panel.left_bar_row_count_for_test(), 3);
+                    assert_eq!(
+                        panel.top_bar_space_count_for_test(),
+                        1,
+                        "Startup top bar should render 1 horizontal space dot"
+                    );
+                    assert_eq!(
+                        panel.top_bar_active_space_for_test(),
+                        Some(0),
+                        "Startup top bar active space dot should be index 0"
+                    );
+                    let row2_spaces = vec![
+                        panel::TopBarSpaceItem {
+                            target_workspace: 2,
+                            col: 0,
+                            name: "Desktop 2-1".to_string(),
+                            is_fullscreen: false,
+                        },
+                        panel::TopBarSpaceItem {
+                            target_workspace: 3,
+                            col: 1,
+                            name: "Desktop 2-2".to_string(),
+                            is_fullscreen: false,
+                        },
+                        panel::TopBarSpaceItem {
+                            target_workspace: 4,
+                            col: 2,
+                            name: "Desktop 2-3".to_string(),
+                            is_fullscreen: false,
+                        },
+                    ];
+                    panel.update_workspace_cols(&row2_spaces, 1);
+                    assert_eq!(panel.top_bar_space_count_for_test(), 3);
+                    assert_eq!(panel.top_bar_active_space_for_test(), Some(1));
+                    assert!(panel.click_top_bar_space_for_test(2));
+                    assert_eq!(
+                        panel_rx.try_recv().ok(),
+                        Some(ringo_ipc::CompositorCommand::SwitchWorkspace(4)),
+                        "Clicking top bar dot 3 should emit SwitchWorkspace(4)"
+                    );
+                    let (_pmin3, pnat3) = panel.window.preferred_size();
+                    assert_eq!(
+                        pnat3.height(),
+                        panel::PANEL_HEIGHT,
+                        "PanelWindow natural height with 3 top-bar dots must stay {}px, got {}px",
+                        panel::PANEL_HEIGHT,
+                        pnat3.height()
+                    );
                     panel.window.set_visible(false);
                     panel.window.destroy();
 
-                    // Verify Notch collapsed pill fits authentic NotchNux bounds (<= 52px tall)
-                    // and shrinks back cleanly after expand -> overview click collapse.
-                    let smoke_cfg = Rc::new(RefCell::new(ConfigStore::new()));
+                    // Verify Notch collapsed pill fits authentic NotchNux bounds (<= 52px tall),
+                    // consolidates all active SNI tray indicators inside Control tab regardless of
+                    // legacy mirrorTray/trayMirror keys, and shrinks cleanly after collapse.
+                    let smoke_cfg_dir = std::env::temp_dir()
+                        .join(format!("ringo-smoke-notch-{}", std::process::id()));
+                    let _ = std::fs::remove_dir_all(&smoke_cfg_dir);
+                    std::fs::create_dir_all(&smoke_cfg_dir).unwrap();
+                    std::fs::write(
+                        smoke_cfg_dir.join("config.json"),
+                        r##"{"tabOrder":["media","weather","system","notifications","calendar"],"tabs":{"media":true,"weather":true},"features":{"mirrorTray":false},"trayMirror":{"sni:smoke-alpha":false}}"##,
+                    )
+                    .unwrap();
+                    let smoke_cfg = Rc::new(RefCell::new(ConfigStore::with_dir(smoke_cfg_dir.clone())));
                     let (notch_ipc, notch_rx) = IpcClient::capturing();
+                    let smoke_appearance_log: Rc<RefCell<Vec<(AppearanceMode, bool)>>> =
+                        Rc::new(RefCell::new(Vec::new()));
+                    let smoke_tiling_log: Rc<RefCell<Vec<bool>>> =
+                        Rc::new(RefCell::new(Vec::new()));
+                    let app_log_c = Rc::clone(&smoke_appearance_log);
+                    let tm_log_c = Rc::clone(&smoke_tiling_log);
                     let notch = NotchWindow::new(
                         app,
                         mon,
@@ -670,15 +1046,55 @@ fn main() {
                         smoke_cfg,
                         false,
                         notch_ipc,
+                        NotchControlConfig {
+                            initial_mode: AppearanceMode::Dark,
+                            initial_auto: false,
+                            on_appearance: Rc::new(move |mode, auto| {
+                                app_log_c.borrow_mut().push((mode, auto));
+                            }),
+                            initial_tiling_mode: false,
+                            on_tiling_mode: Rc::new(move |enabled| {
+                                tm_log_c.borrow_mut().push(enabled);
+                            }),
+                        },
+                    );
+                    let pump_notch_input_region =
+                        |pred: &dyn Fn((i32, i32, i32, i32)) -> bool| -> Option<(i32, i32, i32, i32)> {
+                            let ctx = glib::MainContext::default();
+                            for _ in 0..40 {
+                                for _ in 0..16 {
+                                    if !ctx.iteration(false) {
+                                        break;
+                                    }
+                                }
+                                display.sync();
+                                if let Some(rect) = notch.last_input_region_for_test() {
+                                    if pred(rect) {
+                                        return Some(rect);
+                                    }
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(10));
+                            }
+                            notch.last_input_region_for_test()
+                        };
+                    let collapsed_rect = pump_notch_input_region(&|(_x, _y, w, h)| {
+                        w >= 160 && w <= 260 && h >= 28 && h <= 52
+                    });
+                    assert!(
+                        collapsed_rect.is_some_and(|(_x, _y, w, h)| {
+                            w >= 160 && w <= 260 && h >= 28 && h <= 52
+                        }),
+                        "Collapsed Notch must receive a valid pill Wayland input region at startup, got {:?}",
+                        collapsed_rect
                     );
                     let (_nmin, nnat) = notch.window.preferred_size();
                     assert!(
-                        nnat.width() >= 224 && nnat.width() <= 340,
-                        "Collapsed Notch width must be pill-sized (224..=340px), got {}px",
+                        nnat.width() >= 184 && nnat.width() <= 260,
+                        "Collapsed Notch width must be pill-sized (184..=260px), got {}px",
                         nnat.width()
                     );
                     assert!(
-                        nnat.height() >= 34 && nnat.height() <= 52,
+                        nnat.height() >= 30 && nnat.height() <= 52,
                         "Collapsed Notch height must be <= 52px for compositor animation & shape parity, got {}px",
                         nnat.height()
                     );
@@ -689,7 +1105,25 @@ fn main() {
                     );
                     assert!(
                         notch.header_apps_precedes_tabs_for_test(),
-                        "Spotlight Apps action must sit immediately to the left of the Notch tabs (Media)"
+                        "Spotlight Apps action must sit immediately to the left of the Notch tabs"
+                    );
+                    assert!(
+                        !notch.has_tab_for_test("media") && !notch.has_stack_page_for_test("media"),
+                        "Standalone Media tab must be removed from Notch"
+                    );
+                    assert_eq!(
+                        notch.tab_order_for_test(),
+                        vec![
+                            "calendar".to_string(),
+                            "system".to_string(),
+                            "notifications".to_string(),
+                        ],
+                        "Notch tabs must be ordered Calendar -> Control -> Notifications"
+                    );
+                    assert_eq!(
+                        notch.active_tab_for_test().as_deref(),
+                        Some("calendar"),
+                        "Notch must default to Calendar tab on initial expand"
                     );
                     let (_emin, enat) = notch.window.preferred_size();
                     assert!(
@@ -699,12 +1133,196 @@ fn main() {
                         enat.height()
                     );
                     notch.switch_to_tab_for_test("system");
+                    let expanded_rect =
+                        pump_notch_input_region(&|(_x, _y, w, h)| w >= 700 && h >= 100);
+                    assert!(
+                        expanded_rect.is_some_and(|(_x, _y, w, h)| w >= 700 && h >= 100),
+                        "Expanded Notch must grow its Wayland input region to cover dashboard, got {:?}",
+                        expanded_rect
+                    );
+                    assert!(
+                        notch.has_control_center_parity_widgets_for_test(),
+                        "Notch Control tab must host all Control Center parity widgets"
+                    );
+                    assert!(notch.rebuild_tray_indicators_for_test());
+                    assert!(
+                        notch.tray_indicator_visible_for_test(),
+                        "Notch Control tab Tray Indicator must be visible when active SNI items exist"
+                    );
+                    assert_eq!(
+                        notch.tray_indicator_count_for_test(),
+                        2,
+                        "Notch Control tab Tray Indicator must display all non-Passive SNI items (2 active, 1 Passive excluded)"
+                    );
                     let (_smin, enat_sys) = notch.window.preferred_size();
                     assert!(
-                        enat_sys.width() >= 760 && enat_sys.height() >= 180,
-                        "Graphical Notch Control tab must measure >= 760x180, got {}x{}",
+                        enat_sys.width() >= 760
+                            && enat_sys.width() <= 960
+                            && enat_sys.height() >= 240
+                            && enat_sys.height() <= 620,
+                        "Graphical Notch Control tab must measure 760..=960 x 240..=620, got {}x{}",
                         enat_sys.width(),
                         enat_sys.height()
+                    );
+                    assert!(!notch.is_tiling_mode_active_for_test());
+                    notch.click_tiling_mode_for_test();
+                    assert!(notch.is_tiling_mode_active_for_test());
+                    assert_eq!(smoke_tiling_log.borrow().as_slice(), &[true]);
+                    notch.sync_tiling_mode(false);
+                    assert!(!notch.is_tiling_mode_active_for_test());
+
+                    assert_eq!(notch.active_appearance_for_test(), (false, true, false));
+                    notch.click_appearance_for_test(AppearanceMode::Light, false);
+                    assert_eq!(notch.active_appearance_for_test(), (true, false, false));
+                    notch.click_appearance_for_test(AppearanceMode::Dark, false);
+                    assert_eq!(notch.active_appearance_for_test(), (false, true, false));
+                    notch.click_appearance_for_test(AppearanceMode::Light, true);
+                    assert_eq!(notch.active_appearance_for_test(), (false, false, true));
+                    assert_eq!(
+                        smoke_appearance_log.borrow().as_slice(),
+                        &[
+                            (AppearanceMode::Light, false),
+                            (AppearanceMode::Dark, false),
+                            (AppearanceMode::Light, true),
+                        ]
+                    );
+                    notch.sync_appearance_state(AppearanceMode::Light, false);
+                    assert_eq!(notch.active_appearance_for_test(), (true, false, false));
+
+                    notch.click_screenshot_for_test();
+                    assert!(
+                        !notch.is_expanded_for_test(),
+                        "Clicking Screenshot in Notch Control tab must collapse the Notch"
+                    );
+                    assert_eq!(
+                        notch_rx.try_recv(),
+                        Ok(ringo_ipc::CompositorCommand::TriggerScreenshot {
+                            mode: ringo_ipc::ScreenshotMode::Full,
+                        }),
+                        "Clicking Screenshot in Notch Control tab must emit TriggerScreenshot(Full)"
+                    );
+                    notch.set_expanded_for_test(true);
+                    assert_eq!(
+                        notch.active_tab_for_test().as_deref(),
+                        Some("calendar"),
+                        "Re-expanding Notch after collapsing from Control must reset to Calendar"
+                    );
+                    notch.switch_to_tab_for_test("system");
+                    notch.click_lock_screen_for_test();
+                    assert!(
+                        !notch.is_expanded_for_test(),
+                        "Clicking Lock Screen in Notch Control tab must collapse the Notch"
+                    );
+                    assert_eq!(
+                        notch_rx.try_recv(),
+                        Ok(ringo_ipc::CompositorCommand::LockScreen),
+                        "Clicking Lock Screen in Notch Control tab must emit LockScreen"
+                    );
+                    notch.set_expanded_for_test(true);
+                    assert_eq!(
+                        notch.active_tab_for_test().as_deref(),
+                        Some("calendar"),
+                        "Re-expanding Notch after collapsing from Control lock action must reset to Calendar"
+                    );
+                    tray::set_items_for_smoke_test(Vec::new());
+                    assert!(notch.rebuild_tray_indicators_for_test());
+                    assert_eq!(notch.tray_indicator_count_for_test(), 0);
+                    assert!(!notch.tray_indicator_visible_for_test());
+                    assert!(
+                        !notch.has_tab_for_test("weather") && !notch.has_stack_page_for_test("weather"),
+                        "Standalone Weather tab must be removed from Notch"
+                    );
+                    assert!(
+                        notch.has_tab_for_test("calendar") && notch.has_stack_page_for_test("calendar"),
+                        "Calendar tab must remain available in Notch"
+                    );
+                    assert!(
+                        notch.calendar_has_weather_for_test(),
+                        "Calendar tab must embed the Notch weather panel"
+                    );
+                    notch.switch_to_tab_for_test("calendar");
+                    let (_calmin, enat_cal) = notch.window.preferred_size();
+                    assert!(
+                        enat_cal.width() >= 760 && enat_cal.height() >= 150,
+                        "Notch Calendar+Weather tab must measure >= 760x150, got {}x{}",
+                        enat_cal.width(),
+                        enat_cal.height()
+                    );
+                    notch.switch_to_tab_for_test("notifications");
+                    let (_n0min, n0nat) = notch.window.preferred_size();
+                    assert_eq!(notch.notif_row_count_for_test(), 0);
+                    let make_smoke_notif = |id: u32| ringo_ipc::NotificationItem {
+                        id,
+                        app_name: "SmokeApp".to_string(),
+                        app_icon: "dialog-information-symbolic".to_string(),
+                        summary: format!("Smoke Notification #{id}"),
+                        body: format!("Notification body text for item {id}"),
+                        actions: Vec::new(),
+                        urgency: 1,
+                        expire_timeout_ms: 5000,
+                        timestamp_unix: 1_700_000_000 + id as i64,
+                        resident: false,
+                        transient: false,
+                        desktop_entry: None,
+                    };
+                    notch.push_notification(make_smoke_notif(1), false);
+                    assert_eq!(notch.notif_row_count_for_test(), 1);
+                    let (_n1min, n1nat) = notch.window.preferred_size();
+                    assert!(
+                        n1nat.height() >= n0nat.height(),
+                        "1 notification height ({}px) should be >= empty ({}px)",
+                        n1nat.height(),
+                        n0nat.height()
+                    );
+                    for id in 2..=5 {
+                        notch.push_notification(make_smoke_notif(id), false);
+                    }
+                    assert_eq!(notch.notif_row_count_for_test(), 5);
+                    let (_n5min, n5nat) = notch.window.preferred_size();
+                    assert!(
+                        n5nat.height() > n1nat.height() + 100,
+                        "5 notifications must expand Notch beyond old 155px cap: n1={}px, n5={}px",
+                        n1nat.height(),
+                        n5nat.height()
+                    );
+                    for id in 6..=12 {
+                        notch.push_notification(make_smoke_notif(id), false);
+                    }
+                    assert_eq!(notch.notif_row_count_for_test(), 12);
+                    let (_n12min, n12nat) = notch.window.preferred_size();
+                    assert!(
+                        n12nat.height() >= n5nat.height(),
+                        "12 notifications ({}px) must not shrink below 5 notifications ({}px)",
+                        n12nat.height(),
+                        n5nat.height()
+                    );
+                    for id in 13..=30 {
+                        notch.push_notification(make_smoke_notif(id), false);
+                    }
+                    assert_eq!(notch.notif_row_count_for_test(), 30);
+                    let (_n30min, n30nat) = notch.window.preferred_size();
+                    assert!(
+                        n30nat.height() >= n12nat.height(),
+                        "30 notifications ({}px) must be >= 12 notifications ({}px)",
+                        n30nat.height(),
+                        n12nat.height()
+                    );
+                    let max_scroll = notch.notif_scroll_max_height_for_test();
+                    assert!(
+                        n30nat.height() <= max_scroll + 260,
+                        "30 notifications ({}px) must stay bounded by monitor max_content_height ({}px + chrome)",
+                        n30nat.height(),
+                        max_scroll
+                    );
+                    notch.clear_notifications_for_test();
+                    assert_eq!(notch.notif_row_count_for_test(), 0);
+                    let (_nclrmin, nclrnat) = notch.window.preferred_size();
+                    assert_eq!(
+                        nclrnat.height(),
+                        n0nat.height(),
+                        "Clearing notifications must restore empty notifications height ({}px), got {}px",
+                        n0nat.height(),
+                        nclrnat.height()
                     );
                     notch.click_apps_button_for_test();
                     assert!(
@@ -717,6 +1335,11 @@ fn main() {
                         "Clicking Spotlight Apps action must emit ToggleAppGrid (nix-spotlight --all-apps)"
                     );
                     notch.set_expanded_for_test(true);
+                    assert_eq!(
+                        notch.active_tab_for_test().as_deref(),
+                        Some("calendar"),
+                        "Re-expanding Notch after collapsing from Notifications must reset to Calendar"
+                    );
                     notch.click_overview_button_for_test();
                     assert!(
                         !notch.is_expanded_for_test(),
@@ -731,13 +1354,24 @@ fn main() {
                     );
                     let (_cmin, cnat) = notch.window.preferred_size();
                     assert!(
-                        cnat.width() <= 340 && cnat.height() <= 52,
+                        cnat.width() <= 260 && cnat.height() <= 52,
                         "Notch must shrink back to pill after collapse, got {}x{}",
                         cnat.width(),
                         cnat.height()
                     );
+                    let recollapsed_rect = pump_notch_input_region(&|(_x, _y, w, h)| {
+                        w >= 160 && w <= 260 && h >= 28 && h <= 52
+                    });
+                    assert!(
+                        recollapsed_rect.is_some_and(|(_x, _y, w, h)| {
+                            w >= 160 && w <= 260 && h >= 28 && h <= 52
+                        }),
+                        "Re-collapsed Notch must shrink its Wayland input region back to pill size, got {:?}",
+                        recollapsed_rect
+                    );
                     notch.window.set_visible(false);
                     notch.window.destroy();
+                    let _ = std::fs::remove_dir_all(&smoke_cfg_dir);
 
                     // Verify standalone Notch Preferences window constructs cleanly without panics.
                     let _ = adw::init();
@@ -859,9 +1493,15 @@ fn main() {
                     dock::run_dock_gtk_smoke_check();
                     gtk::style_context_remove_provider_for_display(&display, &smoke_provider);
                     if multi_mon_verified {
-                        println!("ringo-shell-ui desktop-smoke-test OK (0 CSS errors, panel 32px, notch pill/expand/collapse, menus, dock fit & multi-monitor CC/NC verified)");
+                        println!(
+                            "ringo-shell-ui desktop-smoke-test OK (0 CSS errors, panel {}px, notch pill/expand/collapse, menus, dock fit & multi-monitor CC/NC verified)",
+                            panel::PANEL_HEIGHT
+                        );
                     } else {
-                        println!("ringo-shell-ui desktop-smoke-test OK (0 CSS errors, panel 32px, notch pill/expand/collapse, menus & dock fit verified)");
+                        println!(
+                            "ringo-shell-ui desktop-smoke-test OK (0 CSS errors, panel {}px, notch pill/expand/collapse, menus & dock fit verified)",
+                            panel::PANEL_HEIGHT
+                        );
                     }
                 }
             }
@@ -872,6 +1512,7 @@ fn main() {
 
         sysinfo::start_poller();
         tray::ensure_watcher_started();
+        tray::ensure_custom_icons_loaded();
         let initial_settings = read_ringo_settings();
         let appearance_coord = Rc::new(appearance::AppearanceCoordinator::new(&initial_settings));
         appearance_coord.reconcile_on_startup(&initial_settings);
@@ -926,7 +1567,19 @@ fn main() {
         let docks: Rc<RefCell<HashMap<String, DockWindow>>> = Rc::new(RefCell::new(HashMap::new()));
         let widgets_map: Rc<RefCell<HashMap<String, WidgetsWindow>>> = Rc::new(RefCell::new(HashMap::new()));
         let notches: Rc<RefCell<HashMap<String, NotchWindow>>> = Rc::new(RefCell::new(HashMap::new()));
-        let widget_layout: Rc<RefCell<Vec<WidgetItem>>> = Rc::new(RefCell::new(load_widget_layout()));
+        let initial_widget_layout = if let Some(raw_layout) = widgets::load_widget_layout_raw() {
+            let normalized = widgets::normalize_synced_widget_layout(raw_layout.clone());
+            if normalized != raw_layout {
+                if let Err(err) = desktop::state::save_widget_layout(&normalized) {
+                    tracing::warn!("failed to migrate synced widget layout: {err}");
+                }
+            }
+            normalized
+        } else {
+            load_widget_layout()
+        };
+        let widget_layout: Rc<RefCell<Vec<WidgetItem>>> =
+            Rc::new(RefCell::new(initial_widget_layout));
         let widget_auto_align: Rc<Cell<bool>> = Rc::new(Cell::new(load_widget_auto_align()));
         let world_zones: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(load_world_zones()));
         let last_windows: Rc<RefCell<Vec<WindowSnapshot>>> = Rc::new(RefCell::new(Vec::new()));
@@ -942,6 +1595,7 @@ fn main() {
             let wm_upd = widgets_map.clone();
             let lm_upd = last_monitors.clone();
             let st_upd = settings_state.clone();
+            let nc_upd = notch_config.clone();
             let gc_upd = glass_cache.clone();
             DesktopManager::new(
                 app,
@@ -950,18 +1604,75 @@ fn main() {
                     *wl_upd.borrow_mut() = new_layout.clone();
                     *wz_upd.borrow_mut() = new_zones.clone();
                     let mons = lm_upd.borrow().clone();
-                    let dock_fixed = st_upd.borrow().dock_fixed;
+                    let weather_loc = nc_upd.borrow().weather_location();
+                    let (dock_fixed, render_style) = {
+                        let st = st_upd.borrow();
+                        (
+                            st.dock_fixed,
+                            pixel_widgets::WidgetRenderStyle::from_settings(&st),
+                        )
+                    };
                     for (name, w) in wm_upd.borrow_mut().iter_mut() {
                         let (mw, mh) = mons
                             .iter()
                             .find(|m| &m.name == name)
                             .map(|m| (m.width, m.height))
                             .unwrap_or_else(|| w.last_dims());
-                        w.populate(mw, mh, dock_fixed, &new_layout, &new_zones, gc_upd.clone());
+                        w.populate(
+                            mw,
+                            mh,
+                            dock_fixed,
+                            &new_layout,
+                            &new_zones,
+                            &weather_loc,
+                            gc_upd.clone(),
+                            render_style,
+                        );
                     }
                 }),
             )
         };
+        {
+            let wm_ws = widgets_map.clone();
+            let wl_ws = widget_layout.clone();
+            let wz_ws = world_zones.clone();
+            let lm_ws = last_monitors.clone();
+            let st_ws = settings_state.clone();
+            let nc_ws = notch_config.clone();
+            let gc_ws = glass_cache.clone();
+            desktop_mgr.set_widget_style_handler(Rc::new(move |new_style| {
+                let norm = ringo_common::widget_style::normalize(&new_style).to_string();
+                let (dock_fixed, render_style) = {
+                    let mut guard = st_ws.borrow_mut();
+                    guard.widget_style = norm;
+                    (
+                        guard.dock_fixed,
+                        pixel_widgets::WidgetRenderStyle::from_settings(&guard),
+                    )
+                };
+                let layout = wl_ws.borrow().clone();
+                let zones = wz_ws.borrow().clone();
+                let weather_loc = nc_ws.borrow().weather_location();
+                let mons = lm_ws.borrow().clone();
+                for (name, w) in wm_ws.borrow_mut().iter_mut() {
+                    let (mw, mh) = mons
+                        .iter()
+                        .find(|m| &m.name == name)
+                        .map(|m| (m.width, m.height))
+                        .unwrap_or_else(|| w.last_dims());
+                    w.populate(
+                        mw,
+                        mh,
+                        dock_fixed,
+                        &layout,
+                        &zones,
+                        &weather_loc,
+                        gc_ws.clone(),
+                        render_style,
+                    );
+                }
+            }));
+        }
         desktop_mgr.set_accent_hex(&initial_settings.accent_hex);
         let desktop_cb = desktop_mgr.clone();
 
@@ -992,6 +1703,8 @@ fn main() {
         let dlg_ref: Rc<RefCell<Option<SystemDialog>>> = Rc::new(RefCell::new(None));
         let on_appearance_slot: Rc<RefCell<Option<Rc<dyn Fn(AppearanceMode, bool)>>>> =
             Rc::new(RefCell::new(None));
+        let on_tiling_mode_slot: Rc<RefCell<Option<Rc<dyn Fn(bool)>>>> =
+            Rc::new(RefCell::new(None));
         let primary_bound: Rc<RefCell<Option<(String, i32, i32)>>> = Rc::new(RefCell::new(None));
 
         let cc_cb = cc_ref.clone();
@@ -999,12 +1712,18 @@ fn main() {
         let osd_cb = osd_ref.clone();
         let dlg_cb = dlg_ref.clone();
         let on_appearance_cb = on_appearance_slot.clone();
+        let on_tiling_mode_cb = on_tiling_mode_slot.clone();
         let primary_bound_cb = primary_bound.clone();
 
         let notif_policy = Rc::new(notifications_policy::NotificationPolicyEngine::new());
         let last_locked = Rc::new(Cell::new(false));
         let last_locked_cb = Rc::clone(&last_locked);
         let notif_policy_cb = Rc::clone(&notif_policy);
+        let seen_window_ids: Rc<RefCell<std::collections::HashSet<u64>>> =
+            Rc::new(RefCell::new(std::collections::HashSet::new()));
+        let windows_seeded: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+        let seen_wins_cb = Rc::clone(&seen_window_ids);
+        let wins_seeded_cb = Rc::clone(&windows_seeded);
         let ipc = IpcClient::connect_async(move |event| match event {
             CompositorEvent::Snapshot {
                 monitors,
@@ -1020,11 +1739,36 @@ fn main() {
             } => {
                 last_locked_cb.set(locked);
                 *last_win_cb.borrow_mut() = windows.clone();
+                desktop_cb.set_running_windows(&windows);
                 *last_mon_cb.borrow_mut() = monitors.clone();
                 last_ov_cb.set(overview_active);
                 luma_cb.set(wallpaper_luma);
+                {
+                    let mut seen = seen_wins_cb.borrow_mut();
+                    if !wins_seeded_cb.get() {
+                        wins_seeded_cb.set(true);
+                        for w in &windows {
+                            seen.insert(w.id);
+                        }
+                    } else {
+                        let favs = settings_cb.borrow().favorite_apps.clone();
+                        for w in &windows {
+                            if !seen.contains(&w.id)
+                                && !app_resolver::is_shell_ui_app_id(&w.app_id)
+                            {
+                                if let Some(rec) = app_resolver::resolve_window_record(w, &favs) {
+                                    app_launcher_widget::record_app_launch(&rec.desktop_id);
+                                }
+                            }
+                        }
+                        seen.clear();
+                        for w in &windows {
+                            seen.insert(w.id);
+                        }
+                    }
+                }
 
-                let appearance_changed = {
+                let (appearance_changed, cur_app, cur_auto) = {
                     let mut st = settings_cb.borrow_mut();
                     let changed = st.appearance != appearance;
                     if changed {
@@ -1045,10 +1789,11 @@ fn main() {
                         &notch_cfg_cb.borrow(),
                         wallpaper_luma,
                     );
-                    changed
+                    (changed, st.appearance, st.appearance_auto)
                 };
                 if appearance_changed {
                     for n in notches_cb.borrow().values() {
+                        n.sync_appearance_state(cur_app, cur_auto);
                         n.refresh_backdrop();
                     }
                     let (cur_pill_style, cur_corner_style) = {
@@ -1076,7 +1821,12 @@ fn main() {
                         d.set_pill_style(cur_pill_style);
                         d.refresh_backdrop();
                     }
-                    for w in widgets_cb.borrow().values() {
+                    let cur_widget_style = {
+                        let st = settings_cb.borrow();
+                        pixel_widgets::WidgetRenderStyle::from_settings(&st)
+                    };
+                    for w in widgets_cb.borrow_mut().values_mut() {
+                        w.set_render_style(cur_widget_style);
                         w.refresh_backdrop();
                     }
                     desktop_cb.refresh_backdrop();
@@ -1122,6 +1872,9 @@ fn main() {
                     if alive_names.contains(k) {
                         true
                     } else {
+                        if let Some(ipc_live) = ipc_cb_holder.borrow().as_ref() {
+                            app_launcher_widget::clear_monitor_launcher_rects(k, ipc_live);
+                        }
                         desktop_cb.detach_monitor(k);
                         w.window.set_visible(false);
                         w.window.destroy();
@@ -1174,6 +1927,10 @@ fn main() {
                 let mut ordered_mons: Vec<&MonitorSnapshot> = monitors.iter().collect();
                 ordered_mons.sort_by_key(|m| if m.primary { 0 } else { 1 });
 
+                // Compositor viewport slots are ordered left-to-right by `(x, y, name)`.
+                let mut slot_order: Vec<&MonitorSnapshot> = monitors.iter().collect();
+                slot_order.sort_by(|a, b| (a.x, a.y).cmp(&(b.x, b.y)).then_with(|| a.name.cmp(&b.name)));
+
                 let (hide_panel, reclaim_space, hide_date_menu, top_scroll) = {
                     let c = notch_cfg_cb.borrow();
                     (
@@ -1220,6 +1977,8 @@ fn main() {
                                 &last_win_cb,
                                 &last_mon_cb,
                                 &primary_bound_cb,
+                                &on_appearance_cb,
+                                &on_tiling_mode_cb,
                             );
                         }
                         if let Some(p) = panels_cb.borrow().get(&mon.name) {
@@ -1232,9 +1991,15 @@ fn main() {
                                 overview_active,
                             );
                             p.update_workspace_rows(row_count, active_row);
+                            let mon_slot = slot_order
+                                .iter()
+                                .position(|m| m.name == mon.name)
+                                .unwrap_or(0);
+                            let (top_spaces, top_active) =
+                                panel::build_top_bar_spaces(&workspaces, active_workspace, mon_slot);
+                            p.update_workspace_cols(&top_spaces, top_active);
                             p.update(
                                 mon,
-                                focused,
                                 cur_settings.appearance,
                                 cur_settings.liquid_glass.top_bar_tint,
                             );
@@ -1249,9 +2014,13 @@ fn main() {
                                 &cur_layout,
                                 &cur_zones,
                                 glass_cb.clone(),
+                                pixel_widgets::WidgetRenderStyle::from_settings(&cur_settings),
                             );
-                            let has_focused_on_mon = focused
-                                .is_some_and(|fw| !fw.minimized && fw.monitor == mon.name);
+                            let has_focused_on_mon = focused.is_some_and(|fw| {
+                                !fw.minimized
+                                    && fw.monitor == mon.name
+                                    && !app_resolver::is_shell_ui_app_id(&fw.app_id)
+                            });
                             w.set_subdued(
                                 cur_settings.widgets_subdue_when_focused && has_focused_on_mon,
                             );
@@ -1453,6 +2222,20 @@ fn main() {
         });
 
         *ipc_holder.borrow_mut() = Some(ipc.clone());
+        desktop_mgr.set_ipc(ipc.clone());
+        {
+            let ipc_focus = ipc.clone();
+            let lw_focus = last_windows.clone();
+            desktop_mgr.set_widget_editor_focus_handler(Rc::new(move || {
+                if let Some(win) = lw_focus
+                    .borrow()
+                    .iter()
+                    .find(|w| app_resolver::is_shell_ui_app_id(&w.app_id))
+                {
+                    ipc_focus.send(CompositorCommand::FocusWindow(win.id));
+                }
+            }));
+        }
 
         let ipc_app = ipc.clone();
         let settings_app = settings_state.clone();
@@ -1518,6 +2301,7 @@ fn main() {
                 target_luma,
             );
             for n in notches_app.borrow().values() {
+                n.sync_appearance_state(effective, auto);
                 n.refresh_backdrop();
             }
 
@@ -1541,7 +2325,9 @@ fn main() {
                 d.set_pill_style(dock_pill_style);
                 d.refresh_backdrop();
             }
-            for w in widgets_app.borrow().values() {
+            let cur_widget_style = pixel_widgets::WidgetRenderStyle::from_settings(&updated);
+            for w in widgets_app.borrow_mut().values_mut() {
+                w.set_render_style(cur_widget_style);
                 w.refresh_backdrop();
             }
             desktop_app.set_accent_hex(&updated.accent_hex);
@@ -1571,11 +2357,15 @@ fn main() {
 
         let settings_tm = settings_state.clone();
         let cc_tm = cc_ref.clone();
+        let notches_tm = notches.clone();
         let ipc_tm = ipc.clone();
         let on_tiling_mode: Rc<dyn Fn(bool)> = Rc::new(move |enabled: bool| {
             settings_tm.borrow_mut().tiling.tiling_window_mode = enabled;
             if let Some(cc) = cc_tm.borrow().as_ref() {
                 cc.sync_tiling_mode(enabled);
+            }
+            for n in notches_tm.borrow().values() {
+                n.sync_tiling_mode(enabled);
             }
             let val = if enabled { "true" } else { "false" };
             let mut cmd = std::process::Command::new("dconf");
@@ -1587,6 +2377,7 @@ fn main() {
             sysinfo::spawn_and_reap(cmd);
             ipc_tm.send(CompositorCommand::SetTilingWindowMode(enabled));
         });
+        *on_tiling_mode_slot.borrow_mut() = Some(on_tiling_mode.clone());
 
         *cc_ref.borrow_mut() = Some(ControlCenter::new(
             app,
@@ -1634,6 +2425,8 @@ fn main() {
             let glass_fb = glass_cache.clone();
             let desktop_fb = desktop_mgr.clone();
             let ipc_fb = ipc.clone();
+            let on_app_fb = on_appearance_slot.clone();
+            let on_tm_fb = on_tiling_mode_slot.clone();
             glib::timeout_add_local_once(Duration::from_millis(1500), move || {
                 if !panels_fb.borrow().is_empty() {
                     return;
@@ -1678,6 +2471,8 @@ fn main() {
                                 &last_win_fb,
                                 &last_mon_fb,
                                 &primary_fb,
+                                &on_app_fb,
+                                &on_tm_fb,
                             );
                         }
                     }
@@ -1744,6 +2539,8 @@ fn main() {
         let ipc_watch = ipc.clone();
         let appearance_watch = appearance_coord.clone();
         let on_app_watch = on_appearance.clone();
+        let on_app_slot_watch = on_appearance_slot.clone();
+        let on_tm_slot_watch = on_tiling_mode_slot.clone();
 
         glib::timeout_add_local(Duration::from_millis(250), move || {
             let mut dirty = false;
@@ -1772,6 +2569,7 @@ fn main() {
                     notch_event = true;
                 }
             }
+            let old_weather_loc = notch_cfg_watch.borrow().weather_location();
             if notch_event {
                 last_notch_mtime.set(notch_config_mtime(&notch_cfg_watch.borrow()));
                 notch_cfg_watch.borrow_mut().reload();
@@ -1809,9 +2607,17 @@ fn main() {
 
             let settings_changed = new_settings != old_settings;
             let auto_align_changed = new_auto_align != old_auto_align;
+            let old_wstyle = pixel_widgets::WidgetRenderStyle::from_settings(&old_settings);
+            let new_wstyle = pixel_widgets::WidgetRenderStyle::from_settings(&new_settings);
+            let new_weather_loc = notch_cfg_watch.borrow().weather_location();
+            let weather_loc_changed = new_weather_loc != old_weather_loc;
             let widgets_changed = new_layout != old_layout
                 || new_zones != old_zones
-                || new_settings.dock_fixed != old_settings.dock_fixed;
+                || weather_loc_changed
+                || new_settings.dock_fixed != old_settings.dock_fixed
+                || new_wstyle.pixel_art != old_wstyle.pixel_art
+                || new_settings.icon_theme != old_settings.icon_theme
+                || appearance_applied;
 
             if let Some(deadline) = dconf_quiet_deadline.get() {
                 if Instant::now() >= deadline {
@@ -1848,6 +2654,9 @@ fn main() {
             *zones_watch.borrow_mut() = new_zones.clone();
             if auto_align_changed {
                 desktop_watch.sync_widget_auto_align(new_auto_align);
+            }
+            if new_settings.widget_style != old_settings.widget_style {
+                desktop_watch.sync_widget_style(&new_settings.widget_style);
             }
 
             let wp_changed = glass_watch
@@ -1912,6 +2721,8 @@ fn main() {
                                 &last_win_watch,
                                 &last_mon_watch,
                                 &primary_bound_watch,
+                                &on_app_slot_watch,
+                                &on_tm_slot_watch,
                             );
                         }
                     }
@@ -1955,6 +2766,11 @@ fn main() {
                 cc.sync_appearance_state(new_settings.appearance, new_settings.appearance_auto);
                 cc.sync_tiling_mode(new_settings.tiling.tiling_window_mode);
                 cc.refresh_backdrop();
+            }
+            for n in notches_watch.borrow().values() {
+                n.sync_appearance_state(new_settings.appearance, new_settings.appearance_auto);
+                n.sync_tiling_mode(new_settings.tiling.tiling_window_mode);
+                n.refresh_backdrop();
             }
             if let Some(nc) = nc_watch.borrow().as_ref() {
                 nc.set_favorites(&new_settings.favorite_apps);
@@ -2005,7 +2821,7 @@ fn main() {
                 }
             }
 
-            // Rebuild or redraw Desktop Widgets on layout / dock_fixed / wallpaper change.
+            // Rebuild or redraw Desktop Widgets on layout / dock_fixed / wallpaper / widget-style change.
             for (name, w) in widgets_watch.borrow_mut().iter_mut() {
                 if widgets_changed {
                     let (mw, mh) = mons_snap
@@ -2019,8 +2835,15 @@ fn main() {
                         new_settings.dock_fixed,
                         &new_layout,
                         &new_zones,
+                        &new_weather_loc,
                         glass_watch.clone(),
+                        new_wstyle,
                     );
+                } else if new_wstyle != old_wstyle {
+                    w.set_render_style(new_wstyle);
+                    if wp_changed {
+                        w.refresh_backdrop();
+                    }
                 } else if wp_changed {
                     w.refresh_backdrop();
                 }
@@ -2164,9 +2987,9 @@ mod tests {
         let css = style::build_css(AppearanceMode::Dark, &lg, "#0a84ff", &mat, 0.15, false);
         assert!(css.contains("window.ringo-layer.background:backdrop"));
         assert!(css.contains("border-radius: 0;"));
-        assert!(css.contains("border-radius: 0px 0px 22px 22px;"));
-        assert!(css.contains("min-width: 224px;"));
-        assert!(css.contains("min-height: 34px;"));
+        assert!(css.contains("border-radius: 0px 0px 16px 16px;"));
+        assert!(css.contains("min-width: 168px;"));
+        assert!(css.contains("min-height: 31px;"));
     }
 
     #[test]
@@ -2315,7 +3138,7 @@ mod tests {
         let css = style::build_css(AppearanceMode::Dark, &lg, "#0a84ff", &mat, 0.15, false);
         assert!(css.contains(".ringo-notch-overview-btn"));
         assert!(css.contains(".ringo-notch-apps-btn"));
-        assert!(css.contains("min-width: 784px;"));
+        assert!(css.contains("min-width: 740px;"));
     }
 
     #[test]
@@ -2391,6 +3214,28 @@ mod tests {
         assert_eq!(notch::volume_icon_name(0.20, false), "audio-volume-low-symbolic");
         assert_eq!(notch::volume_icon_name(0.50, false), "audio-volume-medium-symbolic");
         assert_eq!(notch::volume_icon_name(0.90, false), "audio-volume-high-symbolic");
+        assert_eq!(notch::mic_icon_name(false), "audio-input-microphone-symbolic");
+        assert_eq!(notch::mic_icon_name(true), "microphone-sensitivity-muted-symbolic");
+    }
+
+    #[test]
+    fn notch_control_parity_css_preserves_obsidian_dark_in_both_modes() {
+        let lg = LiquidGlassSettings::uniform(0.65);
+        let mat = MatugenSurfaceTokens::default();
+        for mode in [AppearanceMode::Light, AppearanceMode::Dark] {
+            let css = style::build_css(mode, &lg, "#0a84ff", &mat, 0.70, false);
+            assert!(css.contains(".ringo-notch-ctrl-split {"));
+            assert!(css.contains(".ringo-notch-cc-card {"));
+            let app_choice = style_extract(&css, ".ringo-notch-island button.ringo-notch-app-choice {");
+            assert!(app_choice.contains("rgba(244, 244, 248, 0.88)"));
+            let app_active = style_extract(
+                &css,
+                ".ringo-notch-island button.ringo-notch-app-choice.active,",
+            );
+            assert!(app_active.contains("border: 1px solid #0a84ff;"));
+            let np_btn = style_extract(&css, ".ringo-notch-island button.ringo-notch-np-btn {");
+            assert!(np_btn.contains("rgba(255, 255, 255, 0.92)"));
+        }
     }
 
     #[test]
@@ -2412,27 +3257,243 @@ mod tests {
     }
 
     #[test]
+    fn notch_calendar_weather_css_preserves_dark_theme_in_both_modes() {
+        let lg = LiquidGlassSettings::uniform(0.65);
+        let mat = MatugenSurfaceTokens::default();
+        for mode in [AppearanceMode::Light, AppearanceMode::Dark] {
+            let css = style::build_css(mode, &lg, "#0a84ff", &mat, 0.70, false);
+            assert!(css.contains(".ringo-notch-cal-weather {"));
+            let temp = style_extract(&css, ".ringo-notch-weather-temp {");
+            assert!(temp.contains("color: #ffffff;"));
+            let meta = style_extract(&css, ".ringo-notch-weather-meta {");
+            assert!(meta.contains("color: rgba(255, 255, 255, 0.72);"));
+            let refresh = style_extract(&css, ".ringo-notch-island button.ringo-notch-weather-refresh {");
+            assert!(refresh.contains("color: rgba(255, 255, 255, 0.68);"));
+        }
+    }
+
+    #[test]
+    fn notch_notification_scroll_max_height_scales_with_monitor() {
+        assert_eq!(notch::notification_scroll_max_height(720.0), 420);
+        assert_eq!(notch::notification_scroll_max_height(900.0), 585);
+        assert_eq!(notch::notification_scroll_max_height(1080.0), 702);
+        assert_eq!(notch::notification_scroll_max_height(1440.0), 780);
+        assert_eq!(notch::notification_scroll_max_height(2160.0), 780);
+        assert_eq!(notch::notification_scroll_max_height(480.0), 200);
+        assert_eq!(notch::notification_scroll_max_height(0.0), 420);
+        assert_eq!(notch::notification_scroll_max_height(f64::NAN), 420);
+    }
+
+    #[test]
+    fn notch_initial_tab_is_fixed_to_calendar() {
+        assert_eq!(
+            notch::resolve_initial_tab(&[
+                "calendar".to_string(),
+                "system".to_string(),
+                "notifications".to_string(),
+            ]),
+            "calendar"
+        );
+        assert_eq!(
+            notch::resolve_initial_tab(&[
+                "system".to_string(),
+                "notifications".to_string(),
+                "calendar".to_string(),
+            ]),
+            "calendar"
+        );
+        assert_eq!(
+            notch::resolve_initial_tab(&[
+                "notifications".to_string(),
+                "system".to_string(),
+                "calendar".to_string(),
+            ]),
+            "calendar"
+        );
+        assert_eq!(
+            notch::resolve_initial_tab(&["system".to_string(), "notifications".to_string()]),
+            "system"
+        );
+        assert_eq!(notch::resolve_initial_tab(&[]), "calendar");
+    }
+
+    #[test]
+    fn notch_config_migrates_legacy_default_tab_order() {
+        let base = std::env::temp_dir().join(format!(
+            "ringo-ui-notch-tab-migration-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let d5 = base.join("legacy5");
+        std::fs::create_dir_all(&d5).unwrap();
+        std::fs::write(
+            d5.join("config.json"),
+            r##"{"tabOrder": ["media", "weather", "system", "notifications", "calendar"]}"##,
+        )
+        .unwrap();
+        let cfg5 = ConfigStore::with_dir(d5);
+        assert_eq!(
+            cfg5.tab_order(),
+            vec![
+                "calendar".to_string(),
+                "system".to_string(),
+                "notifications".to_string(),
+            ]
+        );
+
+        let d3 = base.join("legacy3");
+        std::fs::create_dir_all(&d3).unwrap();
+        std::fs::write(
+            d3.join("config.json"),
+            r##"{"tabOrder": ["system", "notifications", "calendar"]}"##,
+        )
+        .unwrap();
+        let cfg3 = ConfigStore::with_dir(d3);
+        assert_eq!(
+            cfg3.tab_order(),
+            vec![
+                "calendar".to_string(),
+                "system".to_string(),
+                "notifications".to_string(),
+            ]
+        );
+
+        let d_custom = base.join("custom");
+        std::fs::create_dir_all(&d_custom).unwrap();
+        std::fs::write(
+            d_custom.join("config.json"),
+            r##"{"tabOrder": ["notifications", "calendar", "system"]}"##,
+        )
+        .unwrap();
+        let mut cfg_custom = ConfigStore::with_dir(d_custom.clone());
+        assert_eq!(
+            cfg_custom.tab_order(),
+            vec![
+                "notifications".to_string(),
+                "calendar".to_string(),
+                "system".to_string(),
+            ]
+        );
+
+        let explicit = vec![
+            "system".to_string(),
+            "notifications".to_string(),
+            "calendar".to_string(),
+        ];
+        cfg_custom.set_tab_order(&explicit);
+        let reloaded = ConfigStore::with_dir(d_custom);
+        assert_eq!(reloaded.tab_order(), explicit);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn left_workspace_bar_css_matches_menu_bar_width_and_row_pills() {
         assert_eq!(panel::LEFT_BAR_WIDTH, panel::PANEL_HEIGHT);
-        assert_eq!(panel::LEFT_BAR_WIDTH, 32);
+        assert_eq!(panel::LEFT_BAR_WIDTH, 28);
         let lg = LiquidGlassSettings::uniform(0.65);
         let mat = MatugenSurfaceTokens::default();
         for mode in [AppearanceMode::Light, AppearanceMode::Dark] {
             let css = style::build_css(mode, &lg, "#0a84ff", &mat, 0.70, false);
             let joined_rule = style_extract(&css, ".ringo-panel.has-left-bar {");
             assert!(joined_rule.contains("box-shadow: none;"));
-            assert!(joined_rule.contains("transparent 52px,"));
+            assert!(joined_rule.contains("transparent 48px,"));
             assert!(joined_rule.contains("background-size: 100% 1px;"));
             let bar_rule = style_extract(&css, ".ringo-left-bar {");
             assert!(bar_rule.contains("box-shadow: none;"));
             assert!(bar_rule.contains("background-size: 1px 100%;"));
-            assert!(bar_rule.contains("min-width: 32px;"));
+            assert!(bar_rule.contains("min-width: 28px;"));
             let left_joined_rule = style_extract(&css, ".ringo-left-bar.has-top-bar {");
             assert!(left_joined_rule.contains("transparent 20px,"));
             assert!(left_joined_rule.contains("background-size: 1px 100%;"));
-            assert!(css.contains(".ringo-left-bar-pill {"));
-            assert!(css.contains(".ringo-left-bar-pill.active {"));
+            let left_pill = style_extract(&css, ".ringo-left-bar-pill {");
+            assert!(left_pill.contains("min-width: 5px;"));
+            assert!(left_pill.contains("min-height: 10px;"));
+            let left_pill_active = style_extract(
+                &css,
+                "button.ringo-left-bar-row-btn.active .ringo-left-bar-pill,",
+            );
+            assert!(left_pill_active.contains("min-width: 6px;"));
+            assert!(left_pill_active.contains("min-height: 18px;"));
         }
+    }
+
+    #[test]
+    fn top_bar_workspace_dots_css_matches_left_bar_and_removes_app_title() {
+        let lg = LiquidGlassSettings::uniform(0.65);
+        let mat = MatugenSurfaceTokens::default();
+        for mode in [AppearanceMode::Light, AppearanceMode::Dark] {
+            let css = style::build_css(mode, &lg, "#0a84ff", &mat, 0.70, false);
+            assert!(css.contains(".ringo-top-bar-spaces {"));
+            let top_pill = style_extract(&css, ".ringo-top-bar-pill {");
+            assert!(top_pill.contains("min-width: 10px;"));
+            assert!(top_pill.contains("min-height: 5px;"));
+            let top_pill_active = style_extract(
+                &css,
+                ".ringo-panel button.ringo-top-bar-space-btn.active .ringo-top-bar-pill,",
+            );
+            assert!(top_pill_active.contains("min-width: 18px;"));
+            assert!(top_pill_active.contains("min-height: 6px;"));
+            let btn_rule = style_extract(
+                &css,
+                ".ringo-panel button.ringo-top-bar-space-btn,",
+            );
+            assert!(btn_rule.contains("background-color: transparent;"));
+            assert!(btn_rule.contains("padding: 0 2px;"));
+            assert!(btn_rule.contains("margin: 3px 0;"));
+            assert!(
+                !css.contains(".ringo-app-title"),
+                "Top menu bar CSS must no longer emit .ringo-app-title"
+            );
+        }
+    }
+
+    #[test]
+    fn notch_input_region_validation_rejects_prelayout_and_accepts_allocated_bounds() {
+        // Pre-allocation GTK4 CSS border+padding fallback `(0, 0, 26, 1)` must be rejected.
+        assert_eq!(
+            notch::compute_valid_input_rect(0, 0, 0, 0, 194, 32, (0.0, 0.0, 26.0, 1.0)),
+            None
+        );
+        assert_eq!(
+            notch::compute_valid_input_rect(200, 200, 194, 32, 194, 32, (0.0, 0.0, 26.0, 1.0)),
+            None
+        );
+        // Normal collapsed pill bounds inside 214x42 surface.
+        assert_eq!(
+            notch::compute_valid_input_rect(214, 42, 194, 32, 194, 32, (10.0, 0.0, 194.0, 32.0)),
+            Some((10, 0, 194, 32))
+        );
+        // Pre-configure frame right after expanding while window is still pill-sized.
+        assert_eq!(
+            notch::compute_valid_input_rect(214, 42, 194, 32, 740, 240, (10.0, 0.0, 194.0, 32.0)),
+            None
+        );
+        // Expanded dashboard bounds inside 792x320 surface.
+        assert_eq!(
+            notch::compute_valid_input_rect(792, 320, 760, 300, 740, 280, (16.0, 0.0, 760.0, 300.0)),
+            Some((16, 0, 760, 300))
+        );
+        // Narrow-monitor clamped expanded dashboard.
+        assert_eq!(
+            notch::compute_valid_input_rect(640, 480, 608, 300, 740, 280, (16.0, 0.0, 608.0, 300.0)),
+            Some((16, 0, 608, 300))
+        );
+        // Fractional / negative coordinates and overhang get clamped to surface edges.
+        assert_eq!(
+            notch::compute_valid_input_rect(214, 42, 194, 32, 194, 32, (-1.5, -0.5, 200.0, 34.0)),
+            Some((0, 0, 199, 34))
+        );
+        // Non-finite floats must be rejected.
+        assert_eq!(
+            notch::compute_valid_input_rect(214, 42, 194, 32, 194, 32, (f32::NAN, 0.0, 194.0, 32.0)),
+            None
+        );
+        assert_eq!(
+            notch::compute_valid_input_rect(214, 42, 194, 32, 194, 32, (10.0, 0.0, f32::INFINITY, 32.0)),
+            None
+        );
     }
 
     #[test]
@@ -2443,6 +3504,28 @@ mod tests {
             let css = style::build_css(mode, &lg, "#0a84ff", &mat, 0.50, false);
             assert!(css.contains(".ringo-widget-frame.dragging {"));
             assert!(css.contains(".ringo-widget-card.dragging,"));
+        }
+    }
+
+    #[test]
+    fn pixel_art_widget_css_is_scoped_and_preserves_notch() {
+        let lg = LiquidGlassSettings::uniform(0.73);
+        let mat = MatugenSurfaceTokens::default();
+        for mode in [AppearanceMode::Light, AppearanceMode::Dark] {
+            let css = style::build_css(mode, &lg, "#9141ac", &mat, 0.60, false);
+            let frame = style_extract(&css, ".ringo-widget-frame.pixel-art {");
+            assert!(frame.contains("border-radius: 0;"));
+            assert!(frame.contains("box-shadow: none;"));
+            let card = style_extract(&css, ".ringo-widget-card.pixel-art {");
+            assert!(card.contains("background-color: transparent;"));
+            assert!(card.contains("border-radius: 0;"));
+            assert!(css.contains(".ringo-widget-card.pixel-art.ringo-widget-calendar {"));
+            assert!(css.contains(".ringo-widget-card.pixel-art.ringo-widget-weather {"));
+            let notch_day = style_extract(&css, ".ringo-notch-card .ringo-widget-day {");
+            assert!(notch_day.contains("color: rgba(255, 255, 255, 0.90);"));
+            assert!(!notch_day.contains("border-radius: 0;"));
+            let default_day = style_extract(&css, "\n.ringo-widget-day {");
+            assert!(default_day.contains("border-radius: 999px;"));
         }
     }
 }

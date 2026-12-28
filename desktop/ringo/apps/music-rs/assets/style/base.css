@@ -47,8 +47,8 @@ window.music {
   --m-key-hover: color-mix(in srgb, var(--accent-bg-color) 85%, white); /* 赤で塗ったボタンに乗せたとき */
 
   /* ---- ライト ---- */
-  --m-canvas: #ffffff;
-  --m-sidebar: rgba(242, 242, 246, 0.92);
+  --m-canvas: rgba(255, 255, 255, 0.795);
+  --m-sidebar: rgba(242, 242, 246, 0.795);
   --m-key-text: var(--accent-color);
   --m-label: rgba(0, 0, 0, 0.85);
   --m-secondary: rgba(0, 0, 0, 0.50);
@@ -148,15 +148,15 @@ window.music {
   --m-pill-disabled: rgba(118, 118, 128, 0.08);
 
   /* イコライザ (player.css) */
-  --m-eq-ground: #f5f5f7;
+  --m-eq-ground: rgba(245, 245, 247, 0.795);
   --m-track: rgba(0, 0, 0, 0.10);
   --m-mark: rgba(0, 0, 0, 0.22);
 }
 
 @media (prefers-color-scheme: dark) {
   window.music {
-    --m-canvas: rgb(28, 29, 33);
-    --m-sidebar: rgb(41, 43, 50);
+    --m-canvas: rgba(28, 29, 33, 0.860);
+    --m-sidebar: rgba(41, 43, 50, 0.860);
     --m-key-text: var(--accent-color);
     --m-key-hover: var(--accent-bg-color);
     --m-label: rgba(255, 255, 255, 0.92);
@@ -244,7 +244,7 @@ window.music {
     --m-pill-hover: rgba(118, 118, 128, 0.38);
     --m-pill-disabled: rgba(118, 118, 128, 0.16);
 
-    --m-eq-ground: rgb(36, 37, 43);
+    --m-eq-ground: rgba(36, 37, 43, 0.860);
     --m-track: rgba(255, 255, 255, 0.14);
     --m-mark: rgba(255, 255, 255, 0.28);
   }

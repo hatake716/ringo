@@ -30,11 +30,11 @@ use crate::wm::{
 /// Shared 全体ビュー (AllWorkspaces) layout constants (single source of truth for `overlay.rs`, `scene.rs`, and `input.rs`).
 pub const OVERVIEW_DRAG_THRESHOLD_PX: f64 = 8.0;
 
-/// Permanent 32px left workspace bar reserved width (matches `ringo-ui::panel::LEFT_BAR_WIDTH`).
-pub const OVERVIEW_LEFT_BAR_W: f32 = 32.0;
+/// Permanent 28px left workspace bar reserved width (matches `ringo-ui::panel::LEFT_BAR_WIDTH`).
+pub const OVERVIEW_LEFT_BAR_W: f32 = 28.0;
 
-/// Screen-space 全体ビュー Header HUD placement (directly beneath the 32px Menu Bar).
-pub const OVERVIEW_HEADER_Y: f32 = 32.0;
+/// Screen-space 全体ビュー Header HUD placement (directly beneath the 28px Menu Bar).
+pub const OVERVIEW_HEADER_Y: f32 = 28.0;
 pub const OVERVIEW_HEADER_H: u32 = 57;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2948,13 +2948,13 @@ mod tests {
         for &(_, lx, _) in &grid.row_labels {
             assert!(
                 lx >= OVERVIEW_LEFT_BAR_W + 24.0,
-                "AllWorkspaces row label (lx={lx}) must clear 32px left bar"
+                "AllWorkspaces row label (lx={lx}) must clear 28px left bar"
             );
         }
         for cell in &grid.cells {
             assert!(
                 cell.x >= OVERVIEW_LEFT_BAR_W + 24.0,
-                "AllWorkspaces cell (x={}) must clear 32px left bar",
+                "AllWorkspaces cell (x={}) must clear 28px left bar",
                 cell.x
             );
         }

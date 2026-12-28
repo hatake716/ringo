@@ -70,11 +70,11 @@ use crate::wm::{
     adaptive_tile_rect, apply_spotlight_rule, classify_tiled_state,
     compute_snap_layout_assignments, compute_tiling_mode_insert, compute_tiling_mode_partition,
     compute_tiling_mode_reclaim, default_tile_rect, get_best_free_rect, get_free_screen,
-    is_desktop_icons_window, is_spotlight_window, is_valid_full_partition, rect_add_gaps,
-    rect_get_neighbor, resolve_dynamic_tiling_state, Direction, DragModifiers, DragMoveMode,
-    DynamicTileDecision, EdgeSnapTarget, ResizeGroupSession, RingoWindow, SnapLayoutModalState,
-    TileAction, TileRatios, TiledWindowInfo, TilingManager, TilingPopupCandidate,
-    TilingPopupState, WorkspaceManager,
+    is_desktop_icons_window, is_shell_ui_window, is_spotlight_window, is_valid_full_partition,
+    rect_add_gaps, rect_get_neighbor, resolve_dynamic_tiling_state, Direction, DragModifiers,
+    DragMoveMode, DynamicTileDecision, EdgeSnapTarget, LauncherOrigin, ResizeGroupSession,
+    RingoWindow, SnapLayoutModalState, TileAction, TileRatios, TiledWindowInfo, TilingManager,
+    TilingPopupCandidate, TilingPopupState, WorkspaceManager,
 };
 
 #[derive(Default)]
@@ -137,6 +137,18 @@ pub struct PopupTrackMeta {
     pub pivot: (f32, f32),
     pub last_rect: RectI32,
     pub has_buffer: bool,
+}
+
+/// Pending app launch initiated from an App Launcher widget icon, held briefly until
+/// the spawned Wayland/X11 window commits its first buffer or activates.
+#[derive(Debug, Clone)]
+pub struct PendingLauncherLaunch {
+    pub desktop_id: String,
+    pub match_hints: Vec<String>,
+    pub activation_token: String,
+    pub origin_rect: RectI32,
+    pub origin_monitor: String,
+    pub created_at: Instant,
 }
 
 /// Events sent from the background D-Bus thread back into the `calloop` compositor thread.
@@ -457,6 +469,8 @@ pub struct RingoState {
     pub keybindings: crate::input::KeybindingsRuntime,
     pub glass_config: GlassConfig,
     pub dock_icon_rects: HashMap<String, HashMap<String, RectI32>>,
+    pub launcher_icon_rects: HashMap<String, HashMap<String, RectI32>>,
+    pub pending_launcher_launches: Vec<PendingLauncherLaunch>,
     pub popup_meta: HashMap<u64, PopupTrackMeta>,
     pub layer_has_buffer: HashSet<u64>,
     pub layer_last_rects: HashMap<u64, RectI32>,
@@ -658,6 +672,8 @@ impl RingoState {
             keybindings: crate::input::KeybindingsRuntime::load(),
             glass_config,
             dock_icon_rects: HashMap::new(),
+            launcher_icon_rects: HashMap::new(),
+            pending_launcher_launches: Vec::new(),
             popup_meta: HashMap::new(),
             layer_has_buffer: HashSet::new(),
             layer_last_rects: HashMap::new(),
@@ -1250,6 +1266,10 @@ impl RingoState {
         let Some(rw) = self.windows.iter().find(|w| w.id == id).cloned() else {
             return;
         };
+        if is_shell_ui_window(&rw.app_id()) {
+            rw.send_close();
+            return;
+        }
         let pid = rw.pid().or_else(|| {
             rw.wl_surface()
                 .and_then(|s| self.display_handle.get_client(s.id()).ok())
@@ -2216,20 +2236,21 @@ impl RingoState {
                     }
                 }
             }
-            let (last_rect, monitor, workspace, minimized, committed, tiled_rect) = rw
-                .meta
-                .lock()
-                .map(|m| {
-                    (
-                        m.last_rect,
-                        m.monitor.clone(),
-                        m.workspace,
-                        m.minimized,
-                        m.first_buffer_committed,
-                        m.tiled_rect,
-                    )
-                })
-                .unwrap_or((RectI32::default(), String::new(), 0, false, false, None));
+            let (last_rect, monitor, workspace, minimized, committed, tiled_rect, launcher_origin) =
+                rw.meta
+                    .lock()
+                    .map(|m| {
+                        (
+                            m.last_rect,
+                            m.monitor.clone(),
+                            m.workspace,
+                            m.minimized,
+                            m.first_buffer_committed,
+                            m.tiled_rect,
+                            m.launcher_origin.clone(),
+                        )
+                    })
+                    .unwrap_or((RectI32::default(), String::new(), 0, false, false, None, None));
             let was_candidate = self.is_auto_tile_candidate(&rw);
             if let Some(elem) = self.space_window_for(&rw) {
                 self.space.unmap_elem(&elem);
@@ -2239,13 +2260,17 @@ impl RingoState {
                 self.shortcut_inhibitors.remove(&surf);
             }
             if committed && !minimized && !is_desktop_icons_window(&app_id) {
-                self.animations.start_closing_window_styled(
+                let launcher_target = launcher_origin
+                    .as_ref()
+                    .and_then(|o| self.resolve_launcher_close_target(o, &monitor));
+                self.animations.start_closing_window_with_target(
                     id,
                     last_rect,
                     monitor.clone(),
                     workspace,
                     is_spotlight_window(&app_id),
                     self.tiling.settings.tiling_window_mode,
+                    launcher_target,
                 );
             } else {
                 self.animations.remove_window(id);
@@ -2500,7 +2525,11 @@ impl RingoState {
         let mut minimized = Vec::new();
         for rw in ordered {
             let app_id = rw.app_id();
-            if is_spotlight_window(&app_id) || is_desktop_icons_window(&app_id) || rw.is_override_redirect() {
+            if is_spotlight_window(&app_id)
+                || is_desktop_icons_window(&app_id)
+                || is_shell_ui_window(&app_id)
+                || rw.is_override_redirect()
+            {
                 continue;
             }
             let (ws, mon, is_min, sticky, has_fs) = rw
@@ -2851,6 +2880,7 @@ impl RingoState {
         let app_id = rw.app_id();
         if is_spotlight_window(&app_id)
             || is_desktop_icons_window(&app_id)
+            || is_shell_ui_window(&app_id)
             || rw.is_override_redirect()
             || rw.is_minimized()
             || rw.is_fullscreen()
@@ -4373,6 +4403,7 @@ impl RingoState {
                 .map(|o| o.name())
                 .unwrap_or_default();
         }
+        let is_tile_cand = self.is_auto_tile_candidate(&rw);
         self.interactive_grab = Some(InteractiveGrab::Move {
             window_id,
             start_pointer: pointer,
@@ -4383,7 +4414,7 @@ impl RingoState {
             origin_monitor: origin_monitor.clone(),
             origin_workspace,
         });
-        if !started_tiled {
+        if !started_tiled && is_tile_cand {
             if let Some(out) = self.active_output() {
                 let wa = self.output_workarea(&out);
                 self.tiling.begin_drag_with_origin(
@@ -4406,6 +4437,19 @@ impl RingoState {
         origin_monitor: String,
         origin_workspace: usize,
     ) {
+        let is_tile_cand = self
+            .windows
+            .iter()
+            .find(|w| w.id == window_id)
+            .is_some_and(|rw| self.is_auto_tile_candidate(rw));
+        if !is_tile_cand {
+            let _ = self.tiling.finish_drag();
+            self.tiling.clear_preview();
+            self.sync_tiling_overlays();
+            self.snapshot_dirty = true;
+            self.needs_redraw = true;
+            return;
+        }
         if let Some(drag) = self.tiling.finish_drag() {
             let eff_origin_rect = drag.origin_tiled_rect.or(origin_tiled_rect);
             let eff_origin_mon = if !drag.origin_monitor.is_empty() {
@@ -5047,6 +5091,229 @@ impl RingoState {
         None
     }
 
+    pub fn prune_pending_launcher_launches(&mut self) {
+        const PENDING_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+        const MAX_PENDING: usize = 16;
+        self.pending_launcher_launches
+            .retain(|p| p.created_at.elapsed() <= PENDING_TTL);
+        if self.pending_launcher_launches.len() > MAX_PENDING {
+            let drain = self.pending_launcher_launches.len() - MAX_PENDING;
+            self.pending_launcher_launches.drain(..drain);
+        }
+    }
+
+    pub fn record_pending_launcher_launch(
+        &mut self,
+        desktop_id: String,
+        match_hints: Vec<String>,
+        activation_token: String,
+        origin_rect: RectI32,
+        origin_monitor: String,
+    ) {
+        if origin_rect.is_empty() {
+            return;
+        }
+        self.prune_pending_launcher_launches();
+        self.pending_launcher_launches.push(PendingLauncherLaunch {
+            desktop_id,
+            match_hints,
+            activation_token,
+            origin_rect,
+            origin_monitor,
+            created_at: Instant::now(),
+        });
+    }
+
+    pub fn consume_pending_launch_by_token(&mut self, token: &str) -> Option<LauncherOrigin> {
+        self.prune_pending_launcher_launches();
+        let pos = self
+            .pending_launcher_launches
+            .iter()
+            .rposition(|p| p.activation_token == token)?;
+        let entry = self.pending_launcher_launches.remove(pos);
+        Some(LauncherOrigin {
+            desktop_id: entry.desktop_id,
+            monitor: entry.origin_monitor,
+            rect: entry.origin_rect,
+        })
+    }
+
+    fn strip_nix_wrapper_token(raw: &str) -> &str {
+        let base = raw.trim().trim_end_matches(".desktop");
+        if let Some(inner) = base.strip_prefix('.') {
+            inner.strip_suffix("-wrapped").unwrap_or(base)
+        } else {
+            base.strip_suffix("-wrapped").unwrap_or(base)
+        }
+    }
+
+    fn normalize_match_token(raw: &str) -> String {
+        Self::strip_nix_wrapper_token(raw)
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+
+    pub fn window_matches_hints(w: &RingoWindow, desktop_id: &str, hints: &[String]) -> bool {
+        if Self::window_matches_app_id(w, desktop_id) {
+            return true;
+        }
+        let gtk_id = w
+            .meta
+            .lock()
+            .ok()
+            .and_then(|m| m.gtk_menu.application_id.clone());
+        let app_id = w.app_id();
+        let wm_inst = w.wm_class_instance();
+        let win_tokens: Vec<&str> = [
+            app_id.as_str(),
+            wm_inst.as_str(),
+            gtk_id.as_deref().unwrap_or(""),
+        ]
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+
+        for hint in hints {
+            let hs = Self::strip_nix_wrapper_token(hint);
+            if hs.is_empty() {
+                continue;
+            }
+            let hn = Self::normalize_match_token(hs);
+            for wt in &win_tokens {
+                let ws = Self::strip_nix_wrapper_token(wt);
+                if ws.eq_ignore_ascii_case(hs) {
+                    return true;
+                }
+                if hn.len() >= 4 {
+                    let wn = Self::normalize_match_token(ws);
+                    if wn == hn {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn consume_pending_launch_for_window(
+        &mut self,
+        win: &RingoWindow,
+        is_transient: bool,
+    ) -> Option<LauncherOrigin> {
+        let app_id = win.app_id();
+        if is_transient
+            || is_spotlight_window(&app_id)
+            || is_desktop_icons_window(&app_id)
+            || is_shell_ui_window(&app_id)
+        {
+            return None;
+        }
+        self.prune_pending_launcher_launches();
+        if self.pending_launcher_launches.is_empty() {
+            return None;
+        }
+
+        // Tier 2: explicit identity / match_hints match (newest first).
+        if let Some(pos) = self
+            .pending_launcher_launches
+            .iter()
+            .rposition(|p| Self::window_matches_hints(win, &p.desktop_id, &p.match_hints))
+        {
+            let entry = self.pending_launcher_launches.remove(pos);
+            return Some(LauncherOrigin {
+                desktop_id: entry.desktop_id,
+                monitor: entry.origin_monitor,
+                rect: entry.origin_rect,
+            });
+        }
+
+        // Tier 3: newest top-level window mapping on the same monitor within 3.0s of launch.
+        const FALLBACK_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
+        let win_mon = win
+            .meta
+            .lock()
+            .map(|m| m.monitor.clone())
+            .unwrap_or_default();
+        if let Some(pos) = self.pending_launcher_launches.iter().rposition(|p| {
+            p.created_at.elapsed() <= FALLBACK_WINDOW
+                && (p.origin_monitor.is_empty()
+                    || win_mon.is_empty()
+                    || p.origin_monitor == win_mon)
+        }) {
+            let entry = self.pending_launcher_launches.remove(pos);
+            return Some(LauncherOrigin {
+                desktop_id: entry.desktop_id,
+                monitor: entry.origin_monitor,
+                rect: entry.origin_rect,
+            });
+        }
+        None
+    }
+
+    pub fn rect_belongs_to_output(&self, output_name: &str, rect: RectI32) -> bool {
+        if rect.is_empty() {
+            return false;
+        }
+        let Some(out) = self.output_by_name(output_name) else {
+            return true;
+        };
+        let Some(out_geo) = self.space.output_geometry(&out) else {
+            return true;
+        };
+        let out_rect = RectI32::new(out_geo.loc.x, out_geo.loc.y, out_geo.size.w, out_geo.size.h);
+        let (cx, cy) = rect.center();
+        out_rect.contains(cx, cy) || out_rect.overlap(rect)
+    }
+
+    pub fn launcher_rect_for_monitor(&self, desktop_id: &str, monitor: &str) -> Option<RectI32> {
+        let rects = self.launcher_icon_rects.get(monitor)?;
+        let stem = desktop_id.trim_end_matches(".desktop");
+        let with_desktop = format!("{stem}.desktop");
+        rects
+            .get(desktop_id)
+            .or_else(|| rects.get(stem))
+            .or_else(|| rects.get(&with_desktop))
+            .copied()
+            .or_else(|| {
+                rects.iter().find_map(|(k, v)| {
+                    let ks = k.trim_end_matches(".desktop");
+                    if k.eq_ignore_ascii_case(desktop_id) || ks.eq_ignore_ascii_case(stem) {
+                        Some(*v)
+                    } else {
+                        None
+                    }
+                })
+            })
+    }
+
+    pub fn resolve_launcher_close_target(
+        &self,
+        origin: &LauncherOrigin,
+        win_monitor: &str,
+    ) -> Option<RectI32> {
+        let target_mon = if win_monitor.is_empty() {
+            origin.monitor.as_str()
+        } else {
+            win_monitor
+        };
+        let candidate = if let Some(live) = self.launcher_rect_for_monitor(&origin.desktop_id, target_mon) {
+            Some(live)
+        } else if self
+            .launcher_icon_rects
+            .get(target_mon)
+            .is_some_and(|m| !m.is_empty())
+            && (origin.monitor.is_empty() || origin.monitor == target_mon)
+        {
+            Some(origin.rect)
+        } else {
+            None
+        }?;
+        self.rect_belongs_to_output(target_mon, candidate)
+            .then_some(candidate)
+    }
+
     fn is_wine_tray_quit_app_id(app_id: &str) -> bool {
         app_id.eq_ignore_ascii_case("line.exe")
             || app_id.eq_ignore_ascii_case("linelauncher.exe")
@@ -5331,7 +5598,56 @@ impl RingoState {
                     Self::schedule_wine_line_quit(pid);
                 }
             }
-            CompositorCommand::LaunchApp { desktop_id, discrete_gpu } => {
+            CompositorCommand::QuitAppFromLauncher {
+                desktop_id,
+                match_hints,
+                origin_rect,
+                origin_monitor,
+            } => {
+                let matching: Vec<RingoWindow> = self
+                    .windows
+                    .iter()
+                    .filter(|w| Self::window_matches_hints(w, &desktop_id, &match_hints))
+                    .cloned()
+                    .collect();
+                let self_pid = std::process::id();
+                let mut line_pids: Vec<u32> = Vec::new();
+                for w in &matching {
+                    if !origin_rect.is_empty() {
+                        if let Ok(mut meta) = w.meta.lock() {
+                            meta.launcher_origin = Some(LauncherOrigin {
+                                desktop_id: desktop_id.clone(),
+                                monitor: origin_monitor.clone(),
+                                rect: origin_rect,
+                            });
+                        }
+                    }
+                    w.send_close();
+                    if Self::is_wine_tray_quit_app_id(&w.app_id()) {
+                        let pid = w.pid().or_else(|| {
+                            w.wl_surface()
+                                .and_then(|s| self.display_handle.get_client(s.id()).ok())
+                                .and_then(|c| c.get_credentials(&self.display_handle).ok())
+                                .map(|cred| cred.pid as u32)
+                        });
+                        if let Some(p) = pid {
+                            if p > 1 && p != self_pid && !line_pids.contains(&p) {
+                                line_pids.push(p);
+                            }
+                        }
+                    }
+                }
+                for pid in line_pids {
+                    Self::schedule_wine_line_quit(pid);
+                }
+            }
+            CompositorCommand::LaunchApp {
+                desktop_id,
+                discrete_gpu,
+                origin_rect,
+                origin_monitor,
+                match_hints,
+            } => {
                 let id = desktop_id.trim_end_matches(".desktop");
                 let activation_token = self
                     .xdg_activation_state
@@ -5339,6 +5655,15 @@ impl RingoState {
                     .0
                     .as_str()
                     .to_string();
+                if let Some(rect) = origin_rect {
+                    self.record_pending_launcher_launch(
+                        desktop_id.clone(),
+                        match_hints,
+                        activation_token.clone(),
+                        rect,
+                        origin_monitor.unwrap_or_default(),
+                    );
+                }
                 let mut env: Vec<(&str, &str)> = vec![
                     ("WAYLAND_DISPLAY", self.socket_name.as_str()),
                     ("XDG_ACTIVATION_TOKEN", activation_token.as_str()),
@@ -5604,6 +5929,13 @@ impl RingoState {
             }
             CompositorCommand::SetDockIconRects { monitor, rects } => {
                 self.dock_icon_rects.insert(monitor, rects);
+            }
+            CompositorCommand::SetLauncherIconRects { monitor, rects } => {
+                if rects.is_empty() {
+                    self.launcher_icon_rects.remove(&monitor);
+                } else {
+                    self.launcher_icon_rects.insert(monitor, rects);
+                }
             }
             CompositorCommand::LockScreen => {
                 crate::input::deactivate_active_pointer_constraint(self);
@@ -6157,5 +6489,108 @@ mod brightness_tests {
         assert_eq!(saved[0].logical_monitors[1].transform, ringo_ipc::MonitorTransform::Rotate90);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launcher_launch_correlation_and_close_target_resolution() {
+        use smithay::output::{Mode as WlMode, PhysicalProperties, Subpixel};
+        use smithay::reexports::calloop::EventLoop;
+        use smithay::reexports::wayland_server::Display;
+
+        let display: Display<RingoState> = Display::new().expect("display init");
+        let event_loop: EventLoop<'static, RingoState> =
+            EventLoop::try_new().expect("event loop init");
+        let mut state = RingoState::new(
+            display.handle(),
+            event_loop.handle(),
+            event_loop.get_signal(),
+            "ringo-launcher-test".into(),
+            None,
+        );
+        state.is_nested_or_headless = true;
+
+        let mode = WlMode {
+            size: (1920, 1080).into(),
+            refresh: 60_000,
+        };
+        for (idx, name) in ["DP-1", "DP-2"].iter().enumerate() {
+            let out = Output::new(
+                (*name).to_string(),
+                PhysicalProperties {
+                    size: (600, 340).into(),
+                    subpixel: Subpixel::HorizontalRgb,
+                    make: "RGO".to_string(),
+                    model: format!("M-{idx}"),
+                },
+            );
+            out.add_mode(mode);
+            out.change_current_state(Some(mode), None, None, Some(((idx as i32) * 1920, 0).into()));
+            out.set_preferred(mode);
+            state.add_output(out, ((idx as i32) * 1920, 0).into(), idx == 1);
+        }
+
+        let r_dp2 = RectI32::new(2040, 180, 54, 54);
+        let r_dp2_moved = RectI32::new(2200, 240, 54, 54);
+
+        // Tier 1: exact token match.
+        state.record_pending_launcher_launch(
+            "org.ringo.FilesRs.desktop".into(),
+            vec!["files-rs".into()],
+            "tok-123".into(),
+            r_dp2,
+            "DP-2".into(),
+        );
+        let tok_hit = state.consume_pending_launch_by_token("tok-123").unwrap();
+        assert_eq!(tok_hit.rect, r_dp2);
+        assert!(state.consume_pending_launch_by_token("tok-123").is_none());
+
+        // TTL pruning evicts entries older than 10s.
+        state.pending_launcher_launches.push(PendingLauncherLaunch {
+            desktop_id: "old.desktop".into(),
+            match_hints: Vec::new(),
+            activation_token: "tok-old".into(),
+            origin_rect: r_dp2,
+            origin_monitor: "DP-2".into(),
+            created_at: Instant::now() - std::time::Duration::from_secs(12),
+        });
+        state.prune_pending_launcher_launches();
+        assert!(state.pending_launcher_launches.is_empty());
+
+        // Close target resolution: live icon rect overrides initial launch rect, fallback keeps origin
+        // when launcher still has icons on that monitor, and clears when launcher is removed or on another monitor.
+        let origin = LauncherOrigin {
+            desktop_id: "org.ringo.FilesRs.desktop".into(),
+            monitor: "DP-2".into(),
+            rect: r_dp2,
+        };
+        assert_eq!(state.resolve_launcher_close_target(&origin, "DP-2"), None);
+
+        state.apply_ipc_command(CompositorCommand::SetLauncherIconRects {
+            monitor: "DP-2".into(),
+            rects: HashMap::from([("org.ringo.FilesRs.desktop".into(), r_dp2_moved)]),
+        });
+        assert_eq!(
+            state.resolve_launcher_close_target(&origin, "DP-2"),
+            Some(r_dp2_moved)
+        );
+        // Moved window to DP-1 (no launcher there) -> None.
+        assert_eq!(state.resolve_launcher_close_target(&origin, "DP-1"), None);
+
+        // Launcher switched page (app not in live map, other app is) -> fallback to origin.rect on DP-2.
+        state.apply_ipc_command(CompositorCommand::SetLauncherIconRects {
+            monitor: "DP-2".into(),
+            rects: HashMap::from([("other.desktop".into(), RectI32::new(2100, 180, 54, 54))]),
+        });
+        assert_eq!(
+            state.resolve_launcher_close_target(&origin, "DP-2"),
+            Some(r_dp2)
+        );
+
+        // Launcher removed -> empty map removes monitor -> None.
+        state.apply_ipc_command(CompositorCommand::SetLauncherIconRects {
+            monitor: "DP-2".into(),
+            rects: HashMap::new(),
+        });
+        assert_eq!(state.resolve_launcher_close_target(&origin, "DP-2"), None);
     }
 }
