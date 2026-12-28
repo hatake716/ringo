@@ -309,8 +309,13 @@ pub fn run_nix_build(args: &[String]) -> io::Result<()> {
     }
 
     let mut link_idx = 0usize;
-    for drv_sp in &drv_paths {
-        let outputs = rt.realize_drv(drv_sp, None, check)?;
+    let targets: Vec<(StorePath, Option<Vec<nix_compat::derivation::OutputName>>)> = drv_paths
+        .iter()
+        .map(|d| (d.clone(), None))
+        .collect();
+    let realized_list = rt.realize_drvs_batch(&targets, check);
+    for res in realized_list {
+        let outputs = res?;
         for (out_name, out_sp) in outputs {
             if let Some(ref base) = out_link {
                 let link = if out_name.as_str() == "out" {
@@ -605,55 +610,90 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
 
     match op.as_str() {
         "realise" => {
-            let mut link_idx = 0usize;
-            for p in &positionals {
-                let (path_part, outs_part) = p.split_once('!').unwrap_or((p.as_str(), ""));
-                let sp = rt.parse_store_path_arg(path_part)?;
-                if dry_run {
+            if dry_run {
+                for p in &positionals {
+                    let (path_part, _) = p.split_once('!').unwrap_or((p.as_str(), ""));
+                    let sp = rt.parse_store_path_arg(path_part)?;
                     if sp.name().is_drv() {
                         let summary = rt.query_missing_derivations(std::slice::from_ref(&sp))?;
                         print_missing_paths_summary(&summary);
                     }
-                    continue;
                 }
-                if sp.name().is_drv() {
-                    let req_outs: Option<Vec<nix_compat::derivation::OutputName>> =
-                        if outs_part.is_empty() {
-                            None
-                        } else {
-                            Some(
-                                outs_part
-                                    .split(',')
-                                    .map(|s| s.parse())
-                                    .collect::<Result<_, _>>()
-                                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?,
-                            )
-                        };
-                    let outputs = rt.realize_drv(&sp, req_outs.as_deref(), check)?;
-                    for (_name, out_sp) in outputs {
-                        if let Some(ref root_base) = add_root {
-                            let link = numbered_link(root_base, link_idx);
-                            link_idx += 1;
-                            if indirect {
-                                rt.add_perm_root(&out_sp, &link)?;
+            } else {
+                enum RealiseItem {
+                    Drv(usize),
+                    Opaque(StorePath),
+                }
+                let mut drv_targets: Vec<(StorePath, Option<Vec<nix_compat::derivation::OutputName>>)> =
+                    Vec::new();
+                let mut items: Vec<RealiseItem> = Vec::with_capacity(positionals.len());
+                for p in &positionals {
+                    let (path_part, outs_part) = p.split_once('!').unwrap_or((p.as_str(), ""));
+                    let sp = rt.parse_store_path_arg(path_part)?;
+                    if sp.name().is_drv() {
+                        let req_outs: Option<Vec<nix_compat::derivation::OutputName>> =
+                            if outs_part.is_empty() {
+                                None
                             } else {
-                                atomic_symlink(&rt.local_store.real_path(&out_sp), &link)?;
+                                Some(
+                                    outs_part
+                                        .split(',')
+                                        .map(|s| s.parse())
+                                        .collect::<Result<_, _>>()
+                                        .map_err(|e| {
+                                            io::Error::new(
+                                                io::ErrorKind::InvalidInput,
+                                                format!("{e}"),
+                                            )
+                                        })?,
+                                )
+                            };
+                        let idx = drv_targets.len();
+                        drv_targets.push((sp, req_outs));
+                        items.push(RealiseItem::Drv(idx));
+                    } else {
+                        items.push(RealiseItem::Opaque(sp));
+                    }
+                }
+
+                let mut drv_results: Vec<Option<io::Result<Vec<(nix_compat::derivation::OutputName, StorePath)>>>> =
+                    rt.realize_drvs_batch(&drv_targets, check)
+                        .into_iter()
+                        .map(Some)
+                        .collect();
+
+                let mut link_idx = 0usize;
+                for item in items {
+                    match item {
+                        RealiseItem::Drv(idx) => {
+                            let outputs = drv_results[idx].take().expect("unique drv idx")?;
+                            for (_name, out_sp) in outputs {
+                                if let Some(ref root_base) = add_root {
+                                    let link = numbered_link(root_base, link_idx);
+                                    link_idx += 1;
+                                    if indirect {
+                                        rt.add_perm_root(&out_sp, &link)?;
+                                    } else {
+                                        atomic_symlink(&rt.local_store.real_path(&out_sp), &link)?;
+                                    }
+                                }
+                                println!("{}", out_sp.to_absolute_path());
                             }
                         }
-                        println!("{}", out_sp.to_absolute_path());
-                    }
-                } else {
-                    rt.realize_store_path(&sp)?;
-                    if let Some(ref root_base) = add_root {
-                        let link = numbered_link(root_base, link_idx);
-                        link_idx += 1;
-                        if indirect {
-                            rt.add_perm_root(&sp, &link)?;
-                        } else {
-                            atomic_symlink(&rt.local_store.real_path(&sp), &link)?;
+                        RealiseItem::Opaque(sp) => {
+                            rt.realize_store_path(&sp)?;
+                            if let Some(ref root_base) = add_root {
+                                let link = numbered_link(root_base, link_idx);
+                                link_idx += 1;
+                                if indirect {
+                                    rt.add_perm_root(&sp, &link)?;
+                                } else {
+                                    atomic_symlink(&rt.local_store.real_path(&sp), &link)?;
+                                }
+                            }
+                            println!("{}", sp.to_absolute_path());
                         }
                     }
-                    println!("{}", sp.to_absolute_path());
                 }
             }
         }

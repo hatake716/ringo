@@ -1,9 +1,11 @@
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use data_encoding::HEXLOWER;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, stream::FuturesUnordered};
+use lru::LruCache;
 use nix_compat::{
-    nixhash::{CAHash, CAHashMode, HashAlgo, NixHash, NixHashDigester, copy_buf_hashed},
+    nixhash::{CAHash, CAHashMode, HashAlgo, NixHash, NixHashDigester, Sha256Digester, copy_buf_hashed},
     store_path::{StorePath, StorePathName, StorePathRef, build_ca_path},
 };
 use snix_castore::{Node, blob_engine::BlobEngine, directoryservice::DirectoryService};
@@ -13,11 +15,24 @@ use snix_store::{
     path_info::{DiskTransferMode, PathMetadata},
     pathinfoservice::{PathInfo, PathInfoService},
 };
-use tokio::io::{AsyncBufRead, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_util::io::{InspectReader, InspectWriter};
 use tracing::{Span, instrument, warn};
 use tracing_indicatif::span_ext::IndicatifSpanExt;
 use url::Url;
+
+struct NarInFlightGuard<'a> {
+    map: &'a parking_lot::Mutex<std::collections::HashMap<StorePath, tokio::sync::watch::Sender<bool>>>,
+    key: StorePath,
+    tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for NarInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.map.lock().remove(&self.key);
+        let _ = self.tx.send(true);
+    }
+}
 
 mod error;
 pub mod git;
@@ -188,8 +203,8 @@ impl Fetch {
 }
 
 const MAX_NARINFO_CACHE_ENTRIES: usize = 65_536;
-const NARINFO_LOOKUPS_CONCURRENCY: usize = 16;
-const NAR_DOWNLOAD_CONCURRENCY: usize = 8;
+const NARINFO_LOOKUPS_CONCURRENCY: usize = 64;
+const NAR_DOWNLOAD_CONCURRENCY: usize = 12;
 
 /// Knows how to fetch a given [Fetch].
 pub struct Fetcher<BE, DS, PS, NS> {
@@ -200,10 +215,11 @@ pub struct Fetcher<BE, DS, PS, NS> {
     nar_calculation_service: NS,
     hashed_mirrors: Vec<Url>,
     narinfo_negative_cache:
-        parking_lot::RwLock<std::collections::HashMap<(String, [u8; 20]), std::time::Instant>>,
-    narinfo_positive_cache:
-        parking_lot::RwLock<std::collections::HashMap<(String, [u8; 20]), PendingNarInfo>>,
+        parking_lot::Mutex<LruCache<(String, [u8; 20]), std::time::Instant>>,
+    narinfo_positive_cache: parking_lot::Mutex<LruCache<(String, [u8; 20]), PendingNarInfo>>,
     narinfo_negative_ttl: parking_lot::RwLock<std::time::Duration>,
+    in_flight_nar_downloads:
+        parking_lot::Mutex<std::collections::HashMap<StorePath, tokio::sync::watch::Sender<bool>>>,
 }
 
 impl<BE, DS, PS, NS> Fetcher<BE, DS, PS, NS> {
@@ -218,7 +234,9 @@ impl<BE, DS, PS, NS> Fetcher<BE, DS, PS, NS> {
             b.user_agent(crate::USER_AGENT)
                 .connect_timeout(std::time::Duration::from_secs(15))
                 .pool_idle_timeout(std::time::Duration::from_secs(60))
+                .pool_max_idle_per_host(64)
         };
+        let cap = NonZeroUsize::new(MAX_NARINFO_CACHE_ENTRIES).unwrap();
         Self {
             http_client: configure(reqwest::Client::builder())
                 .build()
@@ -233,9 +251,10 @@ impl<BE, DS, PS, NS> Fetcher<BE, DS, PS, NS> {
             path_info_service,
             nar_calculation_service,
             hashed_mirrors,
-            narinfo_negative_cache: parking_lot::RwLock::new(std::collections::HashMap::new()),
-            narinfo_positive_cache: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            narinfo_negative_cache: parking_lot::Mutex::new(LruCache::new(cap)),
+            narinfo_positive_cache: parking_lot::Mutex::new(LruCache::new(cap)),
             narinfo_negative_ttl: parking_lot::RwLock::new(std::time::Duration::from_secs(3600)),
+            in_flight_nar_downloads: parking_lot::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -244,17 +263,17 @@ impl<BE, DS, PS, NS> Fetcher<BE, DS, PS, NS> {
     pub fn set_narinfo_negative_ttl(&self, ttl: std::time::Duration) {
         *self.narinfo_negative_ttl.write() = ttl;
         if ttl.is_zero() {
-            self.narinfo_negative_cache.write().clear();
+            self.narinfo_negative_cache.lock().clear();
         }
     }
 
-    /// Downloads single url.
+    /// Downloads single url and returns its reader together with known byte length (when available).
     ///
     /// Returns an error on any IO failures and if http response status is not 200.
-    async fn do_download(
+    async fn do_download_with_len(
         &self,
         url: Url,
-    ) -> Result<Box<dyn AsyncBufRead + Unpin + Send>, FetcherError> {
+    ) -> Result<(Box<dyn AsyncBufRead + Unpin + Send>, Option<u64>), FetcherError> {
         let span = Span::current();
         match url.scheme() {
             "file" => {
@@ -268,15 +287,19 @@ impl<BE, DS, PS, NS> Fetcher<BE, DS, PS, NS> {
                 })?)
                 .await?;
 
-                span.pb_set_length(f.metadata().await?.len());
+                let len = f.metadata().await?.len();
+                span.pb_set_length(len);
                 span.pb_set_style(&snix_tracing::PB_TRANSFER_STYLE);
                 span.pb_start();
-                Ok(Box::new(tokio::io::BufReader::new(InspectReader::new(
-                    f,
-                    move |d| {
-                        span.pb_inc(d.len() as u64);
-                    },
-                ))))
+                Ok((
+                    Box::new(tokio::io::BufReader::new(InspectReader::new(
+                        f,
+                        move |d| {
+                            span.pb_inc(d.len() as u64);
+                        },
+                    ))),
+                    Some(len),
+                ))
             }
             _ => {
                 let resp = self.http_client.get(url.clone()).send().await?;
@@ -309,7 +332,8 @@ impl<BE, DS, PS, NS> Fetcher<BE, DS, PS, NS> {
                     )));
                 }
 
-                if let Some(content_length) = resp.content_length() {
+                let content_length = resp.content_length();
+                if let Some(content_length) = content_length {
                     span.pb_set_length(content_length);
                     span.pb_set_style(&snix_tracing::PB_TRANSFER_STYLE);
                 } else {
@@ -317,19 +341,58 @@ impl<BE, DS, PS, NS> Fetcher<BE, DS, PS, NS> {
                 }
                 span.pb_start();
 
-                Ok(Box::new(tokio_util::io::StreamReader::new(
-                    resp.bytes_stream()
-                        .inspect_ok(move |d| {
-                            span.pb_inc(d.len() as u64);
-                        })
-                        .map_err(|e| {
-                            let e = e.without_url();
-                            warn!(%e, "failed to get response body");
-                            std::io::Error::new(std::io::ErrorKind::BrokenPipe, e)
-                        }),
-                )))
+                use futures::TryStreamExt;
+                Ok((
+                    Box::new(tokio_util::io::StreamReader::new(
+                        resp.bytes_stream()
+                            .inspect_ok(move |d| {
+                                span.pb_inc(d.len() as u64);
+                            })
+                            .map_err(|e| {
+                                let e = e.without_url();
+                                warn!(%e, "failed to get response body");
+                                std::io::Error::new(std::io::ErrorKind::BrokenPipe, e)
+                            }),
+                    )),
+                    content_length,
+                ))
             }
         }
+    }
+
+    /// Downloads single url.
+    ///
+    /// Returns an error on any IO failures and if http response status is not 200.
+    async fn do_download(
+        &self,
+        url: Url,
+    ) -> Result<Box<dyn AsyncBufRead + Unpin + Send>, FetcherError> {
+        Ok(self.do_download_with_len(url).await?.0)
+    }
+
+    async fn download_with_len(
+        &self,
+        url: Url,
+        exp_hash: Option<&NixHash>,
+    ) -> Result<(Box<dyn AsyncBufRead + Unpin + Send>, Option<u64>), FetcherError> {
+        let span = Span::current();
+        span.pb_set_message(&format!("📡Fetching {}", redact_url(&url)));
+        if let Some(hash) = exp_hash {
+            let urls = self.hashed_mirrors.iter().map(|u| {
+                u.join(&format!(
+                    "{}/{}",
+                    hash.algo(),
+                    HEXLOWER.encode(hash.digest_as_bytes())
+                ))
+                .expect("Snix bug!")
+            });
+            for mirror_url in urls {
+                if let Ok(result) = self.do_download_with_len(mirror_url).await {
+                    return Ok(result);
+                }
+            }
+        }
+        self.do_download_with_len(url).await
     }
 
     /// Constructs a HTTP request to the passed URL, and returns a AsyncReadBuf to it.
@@ -501,16 +564,8 @@ fn resolve_nar_url(entry: &PendingNarInfo) -> Result<Url, FetcherError> {
     }
 }
 
-fn verify_pending_signatures(
-    entry: &PendingNarInfo,
-    store_path: &StorePath,
-    trusted_keys: &[nix_compat::narinfo::VerifyingKey],
-    require_sigs: bool,
-) -> Result<(), FetcherError> {
-    if !require_sigs {
-        return Ok(());
-    }
-    let narinfo = nix_compat::narinfo::NarInfo {
+fn build_narinfo_for_entry(entry: &PendingNarInfo) -> nix_compat::narinfo::NarInfo<'_> {
+    nix_compat::narinfo::NarInfo {
         flags: nix_compat::narinfo::Flags::empty(),
         store_path: entry.store_path.as_ref(),
         nar_hash: entry.nar_hash,
@@ -524,7 +579,119 @@ fn verify_pending_signatures(
         file_hash: None,
         file_size: None,
         signatures: entry.signatures.iter().map(|s| s.as_ref()).collect(),
-    };
+    }
+}
+
+/// Write a single-file NAR header directly into `digester`, matching `nix_compat::nar::writer`.
+struct SingleFileNarHasher {
+    nar_sha256: Sha256Digester,
+    nar_size: u64,
+    file_len: u64,
+    written: u64,
+}
+
+impl SingleFileNarHasher {
+    fn new(file_len: u64, executable: bool) -> Self {
+        let mut nar_sha256 = Sha256Digester::new();
+        let mut nar_size = 0u64;
+        struct DigestAdapter<'a> {
+            digester: &'a mut Sha256Digester,
+            len: &'a mut u64,
+        }
+        impl std::io::Write for DigestAdapter<'_> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.digester.update(buf);
+                *self.len += buf.len() as u64;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut adapter = DigestAdapter {
+            digester: &mut nar_sha256,
+            len: &mut nar_size,
+        };
+        // Write exact NAR prologue for a regular file of `file_len` bytes.
+        let nar_node = nix_compat::nar::writer::open(&mut adapter).expect("write nar header");
+        let _ = nar_node
+            .file_manual_write(executable, file_len)
+            .expect("write file header");
+        Self {
+            nar_sha256,
+            nar_size,
+            file_len,
+            written: 0,
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        self.written += bytes.len() as u64;
+        self.nar_size += bytes.len() as u64;
+        self.nar_sha256.update(bytes);
+    }
+
+    fn finish_if_exact(mut self) -> Option<(u64, [u8; 32])> {
+        if self.written != self.file_len {
+            return None;
+        }
+        let pad = ((8 - (self.file_len % 8)) % 8) as usize;
+        if pad > 0 {
+            self.nar_sha256.update(&[0u8; 8][..pad]);
+            self.nar_size += pad as u64;
+        }
+        // Closing `)` token: length 1u64 LE + ")" + 7 padding zero bytes.
+        let mut close_tok = [0u8; 16];
+        close_tok[..8].copy_from_slice(&1u64.to_le_bytes());
+        close_tok[8] = b')';
+        self.nar_sha256.update(&close_tok);
+        self.nar_size += close_tok.len() as u64;
+        Some((self.nar_size, self.nar_sha256.finalize().into()))
+    }
+}
+
+async fn copy_buf_hashed_and_nar<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    algo: HashAlgo,
+    expected_len: Option<u64>,
+    executable: bool,
+) -> std::io::Result<(u64, NixHash, Option<(u64, [u8; 32])>)>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut flat = NixHashDigester::new(algo);
+    let mut nar = expected_len.map(|len| SingleFileNarHasher::new(len, executable));
+    let mut total = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        flat.update(chunk);
+        if let Some(ref mut nh) = nar {
+            nh.update(chunk);
+        }
+        writer.write_all(chunk).await?;
+        total += n as u64;
+    }
+    let nar_res = nar.and_then(SingleFileNarHasher::finish_if_exact);
+    Ok((total, flat.finalize(), nar_res))
+}
+
+fn verify_pending_signatures(
+    entry: &PendingNarInfo,
+    store_path: &StorePath,
+    trusted_keys: &[nix_compat::narinfo::VerifyingKey],
+    require_sigs: bool,
+) -> Result<(), FetcherError> {
+    if !require_sigs {
+        return Ok(());
+    }
+    let narinfo = build_narinfo_for_entry(entry);
     let fp = narinfo.fingerprint();
     let sig_ok = narinfo
         .signatures
@@ -790,12 +957,120 @@ pub async fn fetch_closure_verified_metadata(
     .await
 }
 
+    async fn lookup_narinfo_on_substituter(
+        &self,
+        sub: &Url,
+        sp: &StorePath,
+        trusted_keys: &[nix_compat::narinfo::VerifyingKey],
+        require_sigs: bool,
+        verify_now: bool,
+    ) -> Result<PendingNarInfo, FetcherError> {
+        let neg_ttl = *self.narinfo_negative_ttl.read();
+        let hash_b32 = nix_compat::nixbase32::encode(sp.digest());
+        let base_str = sub.as_str().trim_end_matches('/');
+        let cache_key = (base_str.to_string(), *sp.digest());
+
+        if !neg_ttl.is_zero() {
+            let mut neg = self.narinfo_negative_cache.lock();
+            if let Some(ts) = neg.get(&cache_key) {
+                if ts.elapsed() < neg_ttl {
+                    return Err(FetcherError::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("cached substituter 404 for {sp} at {base_str}"),
+                    )));
+                }
+                neg.pop(&cache_key);
+            }
+        }
+
+        if let Some(cached) = self.narinfo_positive_cache.lock().get(&cache_key).cloned() {
+            if verify_now {
+                verify_pending_signatures(&cached, sp, trusted_keys, require_sigs)?;
+            }
+            return Ok(cached);
+        }
+
+        let narinfo_url = Url::parse(&format!("{base_str}/{hash_b32}.narinfo"))?;
+        let max_attempts = if sub.scheme() == "file" { 1 } else { 3 };
+        let mut narinfo_text = String::new();
+        let mut download_err: Option<FetcherError> = None;
+        for attempt in 1..=max_attempts {
+            let attempt_res: Result<String, FetcherError> = async {
+                let mut narinfo_reader = self.do_download(narinfo_url.clone()).await?;
+                let mut txt = String::new();
+                tokio::io::AsyncReadExt::read_to_string(&mut narinfo_reader, &mut txt).await?;
+                Ok(txt)
+            }
+            .await;
+            match attempt_res {
+                Ok(txt) => {
+                    narinfo_text = txt;
+                    download_err = None;
+                    break;
+                }
+                Err(e) => {
+                    if attempt < max_attempts && is_transient_fetcher_error(&e) {
+                        let delay_ms = if attempt == 1 { 500 } else { 1500 };
+                        warn!(%sp, url = %narinfo_url, attempt, error = %e, delay_ms, "transient error fetching narinfo; retrying");
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    download_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = download_err {
+            if is_fetcher_not_found(&e) && !neg_ttl.is_zero() {
+                self.narinfo_negative_cache
+                    .lock()
+                    .put(cache_key, std::time::Instant::now());
+            }
+            return Err(e);
+        }
+
+        let narinfo = nix_compat::narinfo::NarInfo::parse(&narinfo_text).map_err(|e| {
+            FetcherError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid narinfo from {narinfo_url}: {e}"),
+            ))
+        })?;
+
+        let entry = PendingNarInfo {
+            sub_base: base_str.to_string(),
+            store_path: narinfo.store_path.to_owned(),
+            rel_or_abs_url: narinfo.url.to_string(),
+            nar_hash: narinfo.nar_hash,
+            nar_size: narinfo.nar_size,
+            file_size: narinfo.file_size,
+            references: narinfo.references.iter().map(|r| r.to_owned()).collect(),
+            signatures: narinfo
+                .signatures
+                .into_iter()
+                .map(|s| s.to_owned())
+                .collect(),
+            deriver: narinfo.deriver.map(|d| d.to_owned()),
+            ca: narinfo.ca,
+        };
+
+        self.narinfo_positive_cache
+            .lock()
+            .put(cache_key, entry.clone());
+
+        if verify_now {
+            verify_pending_signatures(&entry, sp, trusted_keys, require_sigs)?;
+        }
+
+        Ok(entry)
+    }
+
     async fn lookup_narinfo_for_path(
         &self,
         substituters: &[Url],
         sp: &StorePath,
         trusted_keys: &[nix_compat::narinfo::VerifyingKey],
         require_sigs: bool,
+        verify_now: bool,
     ) -> Result<NarInfoLookup, FetcherError> {
         if let Some(existing) = self
             .path_info_service
@@ -806,136 +1081,30 @@ pub async fn fetch_closure_verified_metadata(
             return Ok(NarInfoLookup::Existing(existing));
         }
 
-        let hash_b32 = nix_compat::nixbase32::encode(sp.digest());
-        let neg_ttl = *self.narinfo_negative_ttl.read();
         let mut last_err: Option<FetcherError> = None;
-
-        for sub in substituters {
-            let base_str = sub.as_str().trim_end_matches('/');
-            let cache_key = (base_str.to_string(), *sp.digest());
-
-            if !neg_ttl.is_zero() {
-                let expired = {
-                    let neg = self.narinfo_negative_cache.read();
-                    match neg.get(&cache_key) {
-                        Some(ts) if ts.elapsed() < neg_ttl => {
-                            record_substituter_error(
-                                &mut last_err,
-                                FetcherError::Io(std::io::Error::new(
-                                    std::io::ErrorKind::NotFound,
-                                    format!("cached substituter 404 for {sp} at {base_str}"),
-                                )),
-                            );
-                            continue;
-                        }
-                        Some(_) => true,
-                        None => false,
-                    }
-                };
-                if expired {
-                    self.narinfo_negative_cache.write().remove(&cache_key);
-                }
-            }
-
-            if let Some(cached) = self.narinfo_positive_cache.read().get(&cache_key).cloned() {
-                match verify_pending_signatures(&cached, sp, trusted_keys, require_sigs) {
-                    Ok(()) => return Ok(NarInfoLookup::Pending(cached)),
-                    Err(e) => {
-                        warn!(%sp, substituter = base_str, error = %e, "cached narinfo failed signature check");
-                        record_substituter_error(&mut last_err, e);
-                        continue;
-                    }
-                }
-            }
-
-            let narinfo_url = Url::parse(&format!("{base_str}/{hash_b32}.narinfo"))?;
-            let max_attempts = if sub.scheme() == "file" { 1 } else { 3 };
-            let mut narinfo_text = String::new();
-            let mut download_err: Option<FetcherError> = None;
-            for attempt in 1..=max_attempts {
-                let attempt_res: Result<String, FetcherError> = async {
-                    let mut narinfo_reader = self.do_download(narinfo_url.clone()).await?;
-                    let mut txt = String::new();
-                    tokio::io::AsyncReadExt::read_to_string(&mut narinfo_reader, &mut txt).await?;
-                    Ok(txt)
-                }
-                .await;
-                match attempt_res {
-                    Ok(txt) => {
-                        narinfo_text = txt;
-                        download_err = None;
-                        break;
-                    }
-                    Err(e) => {
-                        if attempt < max_attempts && is_transient_fetcher_error(&e) {
-                            let delay_ms = if attempt == 1 { 500 } else { 1500 };
-                            warn!(%sp, url = %narinfo_url, attempt, error = %e, delay_ms, "transient error fetching narinfo; retrying");
-                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                            continue;
-                        }
-                        download_err = Some(e);
-                        break;
-                    }
-                }
-            }
-            if let Some(e) = download_err {
-                if is_fetcher_not_found(&e) && !neg_ttl.is_zero() {
-                    let mut neg = self.narinfo_negative_cache.write();
-                    if neg.len() >= MAX_NARINFO_CACHE_ENTRIES {
-                        neg.clear();
-                    }
-                    neg.insert(cache_key, std::time::Instant::now());
-                }
-                record_substituter_error(&mut last_err, e);
-                continue;
-            }
-
-            let narinfo = match nix_compat::narinfo::NarInfo::parse(&narinfo_text) {
-                Ok(ni) => ni,
-                Err(e) => {
-                    record_substituter_error(
-                        &mut last_err,
-                        FetcherError::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("invalid narinfo from {narinfo_url}: {e}"),
-                        )),
-                    );
-                    continue;
-                }
-            };
-
-            let entry = PendingNarInfo {
-                sub_base: base_str.to_string(),
-                store_path: narinfo.store_path.to_owned(),
-                rel_or_abs_url: narinfo.url.to_string(),
-                nar_hash: narinfo.nar_hash,
-                nar_size: narinfo.nar_size,
-                file_size: narinfo.file_size,
-                references: narinfo.references.iter().map(|r| r.to_owned()).collect(),
-                signatures: narinfo
-                    .signatures
-                    .into_iter()
-                    .map(|s| s.to_owned())
-                    .collect(),
-                deriver: narinfo.deriver.map(|d| d.to_owned()),
-                ca: narinfo.ca,
-            };
-
+        if let Some((first, rest)) = substituters.split_first() {
+            match self
+                .lookup_narinfo_on_substituter(first, sp, trusted_keys, require_sigs, verify_now)
+                .await
             {
-                let mut pos = self.narinfo_positive_cache.write();
-                if pos.len() >= MAX_NARINFO_CACHE_ENTRIES {
-                    pos.clear();
+                Ok(entry) => return Ok(NarInfoLookup::Pending(entry)),
+                Err(e) => {
+                    record_substituter_error(&mut last_err, e);
                 }
-                pos.insert(cache_key, entry.clone());
             }
-
-            if let Err(e) = verify_pending_signatures(&entry, sp, trusted_keys, require_sigs) {
-                warn!(%sp, substituter = base_str, error = %e, "narinfo failed signature verification");
-                record_substituter_error(&mut last_err, e);
-                continue;
+            if !rest.is_empty() {
+                // Probe all fallback substituters in parallel, preserving configured priority order.
+                let results = futures::future::join_all(rest.iter().map(|sub| {
+                    self.lookup_narinfo_on_substituter(sub, sp, trusted_keys, require_sigs, verify_now)
+                }))
+                .await;
+                for res in results {
+                    match res {
+                        Ok(entry) => return Ok(NarInfoLookup::Pending(entry)),
+                        Err(e) => record_substituter_error(&mut last_err, e),
+                    }
+                }
             }
-
-            return Ok(NarInfoLookup::Pending(entry));
         }
 
         Err(last_err.unwrap_or_else(|| {
@@ -946,7 +1115,8 @@ pub async fn fetch_closure_verified_metadata(
         }))
     }
 
-    /// Discover missing store paths using concurrent `.narinfo` BFS waves and return
+    /// Discover missing store paths using a `FuturesUnordered` sliding window (cap 64),
+    /// batch-verify Ed25519 signatures with `VerifyingKey::verify_batch`, and return
     /// `(existing_root_meta, install_order, pending_map)`.
     async fn resolve_substituter_plan(
         &self,
@@ -966,55 +1136,131 @@ pub async fn fetch_closure_verified_metadata(
 
         let mut visited: HashSet<StorePath> = HashSet::new();
         let mut queue: VecDeque<StorePath> = VecDeque::new();
+        let mut in_flight = FuturesUnordered::new();
         visited.insert(root_path.clone());
         queue.push_back(root_path.clone());
 
         let mut existing_root: Option<PathMetadata> = None;
         let mut pending: HashMap<StorePath, PendingNarInfo> = HashMap::new();
         let mut discovery_order: Vec<StorePath> = Vec::new();
+        let defer_sigs = require_sigs && !trusted_keys.is_empty();
 
-        // Phase 1: Concurrent BFS waves querying local metadata and `.narinfo`s.
-        while !queue.is_empty() {
-            let mut wave = Vec::with_capacity(NARINFO_LOOKUPS_CONCURRENCY.min(queue.len()));
-            while wave.len() < NARINFO_LOOKUPS_CONCURRENCY {
-                match queue.pop_front() {
-                    Some(sp) => wave.push(sp),
-                    None => break,
-                }
+        // Phase 1: Sliding-window concurrent `.narinfo` BFS so fast responses immediately expand.
+        loop {
+            while in_flight.len() < NARINFO_LOOKUPS_CONCURRENCY {
+                let Some(sp) = queue.pop_front() else {
+                    break;
+                };
+                in_flight.push(async move {
+                    let res = self
+                        .lookup_narinfo_for_path(
+                            substituters,
+                            &sp,
+                            trusted_keys,
+                            require_sigs,
+                            !defer_sigs,
+                        )
+                        .await;
+                    (sp, res)
+                });
             }
 
-            let results: Vec<(StorePath, Result<NarInfoLookup, FetcherError>)> =
-                stream::iter(wave)
-                    .map(|sp| async move {
-                        let res = self
-                            .lookup_narinfo_for_path(substituters, &sp, trusted_keys, require_sigs)
-                            .await;
-                        (sp, res)
-                    })
-                    .buffer_unordered(NARINFO_LOOKUPS_CONCURRENCY)
-                    .collect()
-                    .await;
+            let Some((sp, res)) = in_flight.next().await else {
+                break;
+            };
 
-            for (sp, res) in results {
-                match res? {
-                    NarInfoLookup::Existing(existing) => {
-                        for r in &existing.references {
-                            if visited.insert(r.clone()) {
-                                queue.push_back(r.clone());
-                            }
-                        }
-                        if &sp == root_path {
-                            existing_root = Some(existing);
+            match res? {
+                NarInfoLookup::Existing(existing) => {
+                    for r in &existing.references {
+                        if visited.insert(r.clone()) {
+                            queue.push_back(r.clone());
                         }
                     }
-                    NarInfoLookup::Pending(entry) => {
-                        for r in &entry.references {
-                            if visited.insert(r.clone()) {
-                                queue.push_back(r.clone());
+                    if &sp == root_path {
+                        existing_root = Some(existing);
+                    }
+                }
+                NarInfoLookup::Pending(entry) => {
+                    for r in &entry.references {
+                        if visited.insert(r.clone()) {
+                            queue.push_back(r.clone());
+                        }
+                    }
+                    discovery_order.push(sp.clone());
+                    pending.insert(sp, entry);
+                }
+            }
+        }
+
+        // Phase 1b: Batch-verify deferred Ed25519 signatures in a single multiscalar multiplication.
+        if defer_sigs && !pending.is_empty() {
+            let entries_vec: Vec<(StorePath, PendingNarInfo)> =
+                pending.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let fps: Vec<String> = entries_vec
+                .iter()
+                .map(|(_, entry)| build_narinfo_for_entry(entry).fingerprint())
+                .collect();
+            let mut batch_sig_refs: Vec<Option<(nix_compat::narinfo::SignatureRef<'_>, &nix_compat::narinfo::VerifyingKey)>> =
+                Vec::with_capacity(entries_vec.len());
+            let mut all_have_candidate = true;
+            for (_, entry) in &entries_vec {
+                let found = entry.signatures.iter().find_map(|sig| {
+                    let sig_ref = sig.as_ref();
+                    trusted_keys
+                        .iter()
+                        .find(|k| k.name() == *sig_ref.name())
+                        .map(|k| (sig_ref, k))
+                });
+                if found.is_none() {
+                    all_have_candidate = false;
+                }
+                batch_sig_refs.push(found);
+            }
+
+            let batch_ok = if all_have_candidate {
+                let batch_items: Vec<(&str, &nix_compat::narinfo::SignatureRef<'_>, &nix_compat::narinfo::VerifyingKey)> =
+                    fps.iter()
+                        .zip(batch_sig_refs.iter())
+                        .map(|(fp, opt)| {
+                            let (sig_ref, key) = opt.as_ref().unwrap();
+                            (fp.as_str(), sig_ref, *key)
+                        })
+                        .collect();
+                nix_compat::narinfo::VerifyingKey::verify_batch(&batch_items)
+            } else {
+                false
+            };
+
+            if !batch_ok {
+                for (sp, entry) in &entries_vec {
+                    if let Err(e) = verify_pending_signatures(entry, sp, trusted_keys, true) {
+                        // Try remaining substituters in case a fallback cache has a valid signature.
+                        let mut fallback_ok = None;
+                        if substituters.len() > 1 {
+                            for sub in substituters {
+                                if sub.as_str().trim_end_matches('/') == entry.sub_base {
+                                    continue;
+                                }
+                                if let Ok(alt) = self
+                                    .lookup_narinfo_on_substituter(
+                                        sub,
+                                        sp,
+                                        trusted_keys,
+                                        true,
+                                        true,
+                                    )
+                                    .await
+                                {
+                                    fallback_ok = Some(alt);
+                                    break;
+                                }
                             }
                         }
-                        discovery_order.push(sp.clone());
-                        pending.insert(sp, entry);
+                        if let Some(alt) = fallback_ok {
+                            pending.insert(sp.clone(), alt);
+                        } else {
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -1149,6 +1395,8 @@ pub async fn fetch_closure_verified_metadata(
         let mut root_meta: Option<PathMetadata> = existing_root;
 
         if let Some(ref store_dir) = local_store_dir {
+            use std::collections::{HashMap, VecDeque};
+
             enum StagedNar {
                 AlreadyPresent(PathMetadata),
                 Extracted {
@@ -1158,110 +1406,267 @@ pub async fn fetch_closure_verified_metadata(
                 },
             }
 
+            // Build dependency graph for Kahn's algorithm so leaves commit immediately.
+            let mut rem_deps: HashMap<StorePath, usize> = HashMap::with_capacity(pending.len());
+            let mut dependents: HashMap<StorePath, Vec<StorePath>> =
+                HashMap::with_capacity(pending.len());
+            for (sp, entry) in &pending {
+                let mut count = 0usize;
+                for r in &entry.references {
+                    if r != sp && pending.contains_key(r) {
+                        count += 1;
+                        dependents.entry(r.clone()).or_default().push(sp.clone());
+                    }
+                }
+                rem_deps.insert(sp.clone(), count);
+            }
+
+            // Order queue with leaves (rem_deps == 0) first, preserving install_order ties.
+            let mut download_queue: VecDeque<StorePath> = VecDeque::with_capacity(install_order.len());
+            for sp in &install_order {
+                if rem_deps.get(sp).copied().unwrap_or(0) == 0 {
+                    download_queue.push_back(sp.clone());
+                }
+            }
+            for sp in &install_order {
+                if rem_deps.get(sp).copied().unwrap_or(0) > 0 {
+                    download_queue.push_back(sp.clone());
+                }
+            }
+
             let pending_ref = &pending;
-            let staged_results: Vec<(StorePath, StagedNar)> =
-                stream::iter(install_order.iter().cloned())
-                    .map(|sp| async move {
-                        if let Some(existing) = self
-                            .path_info_service
-                            .get_metadata(*sp.digest())
-                            .await
-                            .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
-                        {
-                            return Ok::<_, FetcherError>((
+            let mut in_flight = FuturesUnordered::new();
+            let mut staged_map: HashMap<StorePath, StagedNar> = HashMap::new();
+            let mut ready_to_commit: VecDeque<StorePath> = VecDeque::new();
+            let mut committed: std::collections::HashSet<StorePath> =
+                std::collections::HashSet::with_capacity(install_order.len());
+
+            loop {
+                while in_flight.len() < NAR_DOWNLOAD_CONCURRENCY {
+                    let Some(sp) = download_queue.pop_front() else {
+                        break;
+                    };
+                    in_flight.push(async move {
+                        loop {
+                            if let Some(existing) = self
+                                .path_info_service
+                                .get_metadata(*sp.digest())
+                                .await
+                                .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
+                            {
+                                return Ok::<_, FetcherError>((
+                                    sp,
+                                    StagedNar::AlreadyPresent(existing),
+                                ));
+                            }
+
+                            let guard_or_rx = {
+                                let mut map = self.in_flight_nar_downloads.lock();
+                                if let Some(tx) = map.get(&sp) {
+                                    Err(tx.subscribe())
+                                } else {
+                                    let (tx, _rx) = tokio::sync::watch::channel(false);
+                                    map.insert(sp.clone(), tx.clone());
+                                    Ok(tx)
+                                }
+                            };
+                            let tx = match guard_or_rx {
+                                Err(mut rx) => {
+                                    let _ = rx.wait_for(|&done| done).await;
+                                    continue;
+                                }
+                                Ok(tx) => tx,
+                            };
+                            let _guard = NarInFlightGuard {
+                                map: &self.in_flight_nar_downloads,
+                                key: sp.clone(),
+                                tx,
+                            };
+
+                            let entry = &pending_ref[&sp];
+                            let nar_url = resolve_nar_url(entry)?;
+                            let (staging, out_path, actual_nar_sha256, actual_nar_size) = self
+                                .download_and_extract_nar_to_staging(store_dir, &nar_url, entry)
+                                .await?;
+
+                            let meta = PathMetadata {
+                                store_path: entry.store_path.clone(),
+                                references: entry.references.clone(),
+                                nar_size: actual_nar_size,
+                                nar_sha256: actual_nar_sha256,
+                                signatures: entry.signatures.clone(),
+                                deriver: entry.deriver.clone(),
+                                ca: entry.ca.clone(),
+                            };
+
+                            return Ok((
                                 sp,
-                                StagedNar::AlreadyPresent(existing),
+                                StagedNar::Extracted {
+                                    _staging: staging,
+                                    out_path,
+                                    meta,
+                                },
                             ));
                         }
+                    });
+                }
 
-                        let entry = &pending_ref[&sp];
-                        let nar_url = resolve_nar_url(entry)?;
-                        let (staging, out_path, actual_nar_sha256, actual_nar_size) = self
-                            .download_and_extract_nar_to_staging(store_dir, &nar_url, entry)
-                            .await?;
+                let Some(res) = in_flight.next().await else {
+                    break;
+                };
+                let (sp, item) = res?;
+                staged_map.insert(sp.clone(), item);
+                if rem_deps.get(&sp).copied().unwrap_or(0) == 0 {
+                    ready_to_commit.push_back(sp);
+                }
 
-                        let meta = PathMetadata {
-                            store_path: entry.store_path.clone(),
-                            references: entry.references.clone(),
-                            nar_size: actual_nar_size,
-                            nar_sha256: actual_nar_sha256,
-                            signatures: entry.signatures.clone(),
-                            deriver: entry.deriver.clone(),
-                            ca: entry.ca.clone(),
-                        };
+                // Immediately commit any completed node whose dependencies are already committed.
+                while let Some(commit_sp) = ready_to_commit.pop_front() {
+                    if committed.contains(&commit_sp) {
+                        continue;
+                    }
+                    let Some(item) = staged_map.remove(&commit_sp) else {
+                        continue;
+                    };
+                    match item {
+                        StagedNar::AlreadyPresent(existing) => {
+                            if &commit_sp == root_path {
+                                root_meta = Some(existing);
+                            }
+                        }
+                        StagedNar::Extracted {
+                            _staging,
+                            out_path,
+                            meta,
+                        } => {
+                            if let Some(registered) = self
+                                .path_info_service
+                                .put_from_disk(
+                                    meta.clone(),
+                                    out_path.clone(),
+                                    DiskTransferMode::Move,
+                                )
+                                .await
+                                .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
+                            {
+                                if &commit_sp == root_path {
+                                    root_meta = Some(registered);
+                                }
+                            } else {
+                                let root_node =
+                                    snix_castore::import::fs::ingest_path::<_, _, _, &[u8]>(
+                                        self.blob_engine.clone(),
+                                        self.directory_service.clone(),
+                                        &out_path,
+                                        None,
+                                    )
+                                    .await
+                                    .map_err(|e| {
+                                        FetcherError::Io(std::io::Error::other(e.to_string()))
+                                    })?;
 
-                        Ok((
-                            sp,
-                            StagedNar::Extracted {
-                                _staging: staging,
-                                out_path,
-                                meta,
-                            },
-                        ))
-                    })
-                    .buffer_unordered(NAR_DOWNLOAD_CONCURRENCY)
-                    .try_collect()
-                    .await?;
+                                let path_info = PathInfo {
+                                    store_path: meta.store_path,
+                                    node: root_node,
+                                    references: meta.references,
+                                    nar_size: meta.nar_size,
+                                    nar_sha256: meta.nar_sha256,
+                                    signatures: meta.signatures,
+                                    deriver: meta.deriver,
+                                    ca: meta.ca,
+                                };
 
-            let mut staged_map: std::collections::HashMap<StorePath, StagedNar> =
-                staged_results.into_iter().collect();
+                                let pi = self
+                                    .path_info_service
+                                    .put(path_info)
+                                    .await
+                                    .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?;
 
-            // Commit and register strictly in topological order so SQLite `Refs` FKs are satisfied.
-            for sp in install_order {
-                let item = staged_map
-                    .remove(&sp)
-                    .expect("staged result missing for install_order item");
-                match item {
-                    StagedNar::AlreadyPresent(existing) => {
-                        if &sp == root_path {
-                            root_meta = Some(existing);
+                                if &commit_sp == root_path {
+                                    root_meta = Some(pi.into_metadata());
+                                }
+                            }
                         }
                     }
-                    StagedNar::Extracted {
-                        _staging,
-                        out_path,
-                        meta,
-                    } => {
-                        if let Some(registered) = self
-                            .path_info_service
-                            .put_from_disk(meta.clone(), out_path.clone(), DiskTransferMode::Move)
-                            .await
-                            .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
-                        {
-                            if &sp == root_path {
-                                root_meta = Some(registered);
+                    committed.insert(commit_sp.clone());
+                    if let Some(deps) = dependents.get(&commit_sp) {
+                        for parent in deps {
+                            if let Some(rem) = rem_deps.get_mut(parent) {
+                                *rem = rem.saturating_sub(1);
+                                if *rem == 0 && staged_map.contains_key(parent) {
+                                    ready_to_commit.push_back(parent.clone());
+                                }
                             }
-                            continue;
                         }
+                    }
+                }
+            }
 
-                        let root_node = snix_castore::import::fs::ingest_path::<_, _, _, &[u8]>(
-                            self.blob_engine.clone(),
-                            self.directory_service.clone(),
-                            &out_path,
-                            None,
-                        )
-                        .await
-                        .map_err(|e| FetcherError::Io(std::io::Error::other(e.to_string())))?;
+            // Fallback for any nodes left in a reference cycle: commit in install_order.
+            if !staged_map.is_empty() {
+                for sp in install_order {
+                    let Some(item) = staged_map.remove(&sp) else {
+                        continue;
+                    };
+                    match item {
+                        StagedNar::AlreadyPresent(existing) => {
+                            if &sp == root_path {
+                                root_meta = Some(existing);
+                            }
+                        }
+                        StagedNar::Extracted {
+                            _staging,
+                            out_path,
+                            meta,
+                        } => {
+                            if let Some(registered) = self
+                                .path_info_service
+                                .put_from_disk(
+                                    meta.clone(),
+                                    out_path.clone(),
+                                    DiskTransferMode::Move,
+                                )
+                                .await
+                                .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
+                            {
+                                if &sp == root_path {
+                                    root_meta = Some(registered);
+                                }
+                                continue;
+                            }
 
-                        let path_info = PathInfo {
-                            store_path: meta.store_path,
-                            node: root_node,
-                            references: meta.references,
-                            nar_size: meta.nar_size,
-                            nar_sha256: meta.nar_sha256,
-                            signatures: meta.signatures,
-                            deriver: meta.deriver,
-                            ca: meta.ca,
-                        };
+                            let root_node =
+                                snix_castore::import::fs::ingest_path::<_, _, _, &[u8]>(
+                                    self.blob_engine.clone(),
+                                    self.directory_service.clone(),
+                                    &out_path,
+                                    None,
+                                )
+                                .await
+                                .map_err(|e| {
+                                    FetcherError::Io(std::io::Error::other(e.to_string()))
+                                })?;
 
-                        let pi = self
-                            .path_info_service
-                            .put(path_info)
-                            .await
-                            .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?;
+                            let path_info = PathInfo {
+                                store_path: meta.store_path,
+                                node: root_node,
+                                references: meta.references,
+                                nar_size: meta.nar_size,
+                                nar_sha256: meta.nar_sha256,
+                                signatures: meta.signatures,
+                                deriver: meta.deriver,
+                                ca: meta.ca,
+                            };
 
-                        if &sp == root_path {
-                            root_meta = Some(pi.into_metadata());
+                            let pi = self
+                                .path_info_service
+                                .put(path_info)
+                                .await
+                                .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?;
+
+                            if &sp == root_path {
+                                root_meta = Some(pi.into_metadata());
+                            }
                         }
                     }
                 }
@@ -1447,14 +1852,16 @@ pub async fn fetch_closure_verified_metadata(
                 Fetch::URL { url, exp_hash } => {
                     let staging = TempStagingDir::new(&store_dir).map_err(FetcherError::Io)?;
                     let out_file = staging.path().join("out");
-                    let mut r = self.download(url.clone(), exp_hash.as_ref()).await?;
+                    let (mut r, content_len) =
+                        self.download_with_len(url.clone(), exp_hash.as_ref()).await?;
                     let mut file = tokio::fs::File::create(&out_file).await?;
                     let algo = exp_hash
                         .as_ref()
                         .map(NixHash::algo)
                         .unwrap_or(HashAlgo::Sha256);
-                    let (_blob_size, actual_hash) =
-                        copy_buf_hashed(&mut r, &mut file, algo).await?;
+                    let (_blob_size, actual_hash, single_nar) =
+                        copy_buf_hashed_and_nar(&mut r, &mut file, algo, content_len, false)
+                            .await?;
                     file.flush().await?;
                     drop(file);
 
@@ -1478,18 +1885,23 @@ pub async fn fetch_closure_verified_metadata(
                         return Ok((store_path, existing));
                     }
 
-                    let scan = scan_and_hash_path(
-                        out_file.clone(),
-                        vec![],
-                        DiskExtraHash::None,
-                    )
-                    .await
-                    .map_err(FetcherError::Io)?;
+                    let (nar_size, nar_sha256) = if let Some((sz, sha)) = single_nar {
+                        (sz, sha)
+                    } else {
+                        let scan = scan_and_hash_path(
+                            out_file.clone(),
+                            vec![],
+                            DiskExtraHash::None,
+                        )
+                        .await
+                        .map_err(FetcherError::Io)?;
+                        (scan.nar_size, scan.nar_sha256)
+                    };
                     let meta = PathMetadata {
                         store_path: store_path.to_owned(),
                         references: vec![],
-                        nar_size: scan.nar_size,
-                        nar_sha256: scan.nar_sha256,
+                        nar_size,
+                        nar_sha256,
                         signatures: vec![],
                         deriver: None,
                         ca: Some(CAHash::Flat(actual_hash)),
@@ -2374,8 +2786,8 @@ mod tests {
         assert!(
             fetcher
                 .narinfo_negative_cache
-                .read()
-                .contains_key(&(sub_base.clone(), *miss_sp.digest()))
+                .lock()
+                .contains(&(sub_base.clone(), *miss_sp.digest()))
         );
         // Second call hits negative cache cleanly.
         assert!(
@@ -2386,14 +2798,14 @@ mod tests {
         );
         // Zero TTL clears and disables negative cache.
         fetcher.set_narinfo_negative_ttl(std::time::Duration::ZERO);
-        assert!(fetcher.narinfo_negative_cache.read().is_empty());
+        assert!(fetcher.narinfo_negative_cache.lock().is_empty());
         assert!(
             fetcher
                 .fetch_closure_from_substituters_metadata(&subs, &miss_sp, &[], false)
                 .await
                 .is_err()
         );
-        assert!(fetcher.narinfo_negative_cache.read().is_empty());
+        assert!(fetcher.narinfo_negative_cache.lock().is_empty());
 
         // Seed dep -> mid1, mid2 -> root to verify parallel disk extraction + topological commit.
         let write_entry = |sp_str: &str, payload: &[u8], refs: Vec<StorePath>| {
@@ -2469,5 +2881,39 @@ mod tests {
         assert_eq!(order.len(), 4);
         assert_eq!(order[0], dep);
         assert_eq!(order[3], root);
+    }
+
+    #[test]
+    fn single_file_nar_hasher_matches_nar_writer() {
+        use super::*;
+        for executable in [false, true] {
+            for len in [0usize, 1, 7, 8, 9, 1024] {
+                let data: Vec<u8> = (0..len).map(|i| (i * 37 + 13) as u8).collect();
+                let mut ref_nar = Vec::new();
+                {
+                    let node = nix_compat::nar::writer::open(&mut ref_nar).unwrap();
+                    let mut cur = std::io::Cursor::new(&data);
+                    node.file(executable, len as u64, &mut cur).unwrap();
+                }
+                let expected_size = ref_nar.len() as u64;
+                let NixHash::Sha256(expected_sha) = HashAlgo::Sha256.digest_bytes(&ref_nar) else {
+                    unreachable!()
+                };
+
+                let mut hasher = SingleFileNarHasher::new(len as u64, executable);
+                for chunk in data.chunks(17) {
+                    hasher.update(chunk);
+                }
+                let (got_size, got_sha) = hasher.finish_if_exact().expect("exact length");
+                assert_eq!(
+                    got_size, expected_size,
+                    "size mismatch for len={len}, executable={executable}"
+                );
+                assert_eq!(
+                    got_sha, expected_sha,
+                    "sha256 mismatch for len={len}, executable={executable}"
+                );
+            }
+        }
     }
 }

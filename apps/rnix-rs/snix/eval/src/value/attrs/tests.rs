@@ -125,6 +125,7 @@ fn test_update_small_lhs_into_large_rhs_preserves_pos_semantics() {
     let lhs = NixAttrs::from(AttrsRep::Map {
         attrs: lhs_attrs,
         pos: Some(Box::new(lhs_pos)),
+        sorted_keys: OnceCell::new(),
     });
 
     // Make RHS larger than LHS (`m1.len() < m2.len()`), hitting the small-LHS merge branch.
@@ -139,6 +140,7 @@ fn test_update_small_lhs_into_large_rhs_preserves_pos_semantics() {
     let rhs = NixAttrs::from(AttrsRep::Map {
         attrs: rhs_attrs,
         pos: Some(Box::new(rhs_pos)),
+        sorted_keys: OnceCell::new(),
     });
 
     let merged = lhs.update(rhs);
@@ -178,6 +180,7 @@ fn test_update_shared_rc_preserves_values_and_pos_both_directions() {
     let small = NixAttrs::from(AttrsRep::Map {
         attrs: small_attrs,
         pos: Some(Box::new(small_pos)),
+        sorted_keys: OnceCell::new(),
     });
 
     let mut large_attrs = FxHashMap::default();
@@ -191,6 +194,7 @@ fn test_update_shared_rc_preserves_values_and_pos_both_directions() {
     let large = NixAttrs::from(AttrsRep::Map {
         attrs: large_attrs,
         pos: Some(Box::new(large_pos)),
+        sorted_keys: OnceCell::new(),
     });
 
     // Keep extra clones alive so both `small` and `large` have strong_count > 1.
@@ -218,4 +222,89 @@ fn test_update_shared_rc_preserves_values_and_pos_both_directions() {
     // Original pinned maps remain untouched.
     assert_eq!(small_pin.select("shared").unwrap().as_int().unwrap(), 1);
     assert_eq!(large_pin.select("shared").unwrap().as_int().unwrap(), 10);
+}
+
+#[test]
+fn test_overlay_update_pos_iter_sorted_intersect_remove() {
+    use codemap::CodeMap;
+
+    let mut map = CodeMap::new();
+    let file = map.add_file("overlay.nix".into(), "abcdef".into());
+    let s1 = file.span.subspan(0, 1);
+    let s2 = file.span.subspan(1, 2);
+    let s3 = file.span.subspan(2, 3);
+
+    let mut base_attrs = FxHashMap::default();
+    let mut base_pos = FxHashMap::default();
+    for i in 0..100 {
+        let k: NixString = format!("k{i:03}").into();
+        base_attrs.insert(k.clone(), Value::Integer(i));
+        base_pos.insert(k, s1);
+    }
+    let base = NixAttrs::from(AttrsRep::Map {
+        attrs: base_attrs,
+        pos: Some(Box::new(base_pos)),
+        sorted_keys: OnceCell::new(),
+    });
+    let base_pin = base.clone(); // force strong_count > 1
+
+    let mut d1_attrs = FxHashMap::default();
+    d1_attrs.insert("k000".into(), Value::Integer(1000));
+    d1_attrs.insert("new_a".into(), Value::Integer(2000));
+    let mut d1_pos = FxHashMap::default();
+    d1_pos.insert("new_a".into(), s2);
+    let d1 = NixAttrs::from(AttrsRep::Map {
+        attrs: d1_attrs,
+        pos: Some(Box::new(d1_pos)),
+        sorted_keys: OnceCell::new(),
+    });
+
+    let ov1 = base.update(d1);
+    assert!(matches!(ov1.0.as_ref(), AttrsRep::Overlay { depth: 1, .. }));
+    assert_eq!(ov1.len(), 101);
+    assert_eq!(ov1.select("k000").unwrap().as_int().unwrap(), 1000);
+    // Overridden key without rhs pos MUST return None (not base's s1)!
+    assert_eq!(ov1.get_attr_pos("k000"), None);
+    assert_eq!(ov1.get_attr_pos("k001"), Some(s1));
+    assert_eq!(ov1.get_attr_pos("new_a"), Some(s2));
+
+    let ov1_pin = ov1.clone();
+    let mut d2_attrs = FxHashMap::default();
+    d2_attrs.insert("k000".into(), Value::Integer(9999));
+    let mut d2_pos = FxHashMap::default();
+    d2_pos.insert("k000".into(), s3);
+    let d2 = NixAttrs::from(AttrsRep::Map {
+        attrs: d2_attrs,
+        pos: Some(Box::new(d2_pos)),
+        sorted_keys: OnceCell::new(),
+    });
+    let ov2 = ov1.update(d2);
+    assert!(matches!(ov2.0.as_ref(), AttrsRep::Overlay { depth: 2, .. }));
+    assert_eq!(ov2.len(), 101);
+    assert_eq!(ov2.select("k000").unwrap().as_int().unwrap(), 9999);
+    assert_eq!(ov2.get_attr_pos("k000"), Some(s3));
+
+    // Verify iter_sorted and keys_sorted match strictly.
+    let sorted_keys: Vec<_> = ov2.keys_sorted().collect();
+    assert_eq!(sorted_keys.len(), 101);
+    assert!(sorted_keys.windows(2).all(|w| w[0] < w[1]));
+    let sorted_pairs: Vec<_> = ov2.iter_sorted().collect();
+    assert_eq!(sorted_pairs.len(), 101);
+    assert!(sorted_pairs.windows(2).all(|w| w[0].0 < w[1].0));
+
+    // Verify remove_attrs and intersect.
+    let mut rm = FxHashSet::default();
+    rm.insert("k000".into());
+    rm.insert("new_a".into());
+    let removed = ov2.remove_attrs(&rm);
+    assert_eq!(removed.len(), 99);
+    assert!(removed.select("k000").is_none());
+    assert_eq!(removed.get_attr_pos("k001"), Some(s1));
+
+    let inter = base_pin.intersect(&ov2);
+    assert_eq!(inter.len(), 100);
+    assert_eq!(inter.select("k000").unwrap().as_int().unwrap(), 9999);
+    assert_eq!(inter.get_attr_pos("k000"), Some(s3));
+    assert_eq!(ov1_pin.select("k000").unwrap().as_int().unwrap(), 1000);
+    assert_eq!(base_pin.select("k000").unwrap().as_int().unwrap(), 0);
 }

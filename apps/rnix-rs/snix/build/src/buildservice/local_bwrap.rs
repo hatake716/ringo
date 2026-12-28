@@ -271,10 +271,16 @@ where
             let name_os = OsStr::from_bytes(name.as_ref());
             if let Some(ref store_dir) = self.config.local_store_dir {
                 let host_src = store_dir.join(name_os);
-                if host_src.symlink_metadata().is_ok() {
+                if let Ok(meta) = host_src.symlink_metadata() {
+                    let symlink_target = if meta.file_type().is_symlink() {
+                        std::fs::read_link(&host_src).ok()
+                    } else {
+                        None
+                    };
                     additional_mounts.push(Mount::ReadOnlyInput {
                         host_src,
                         guest_dest: guest_base.join(name_os),
+                        symlink_target,
                     });
                     mounted_names.insert(name.clone());
                 } else if missing_local_err.is_none() {
@@ -303,10 +309,16 @@ where
             if let Some(ref store_dir) = self.config.local_store_dir {
                 let name_os = OsStr::from_bytes(name.as_ref());
                 let host_src = store_dir.join(name_os);
-                if host_src.symlink_metadata().is_ok() {
+                if let Ok(meta) = host_src.symlink_metadata() {
+                    let symlink_target = if meta.file_type().is_symlink() {
+                        std::fs::read_link(&host_src).ok()
+                    } else {
+                        None
+                    };
                     additional_mounts.push(Mount::ReadOnlyInput {
                         host_src,
                         guest_dest: guest_base.join(name_os),
+                        symlink_target,
                     });
                     continue;
                 }

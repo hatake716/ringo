@@ -16,6 +16,7 @@ data-encoding.workspace = true
 ed25519-dalek.workspace = true
 futures.workspace = true
 libc.workspace = true
+lru.workspace = true
 mimalloc.workspace = true
 nix-compat = { path = "../../nix-compat", features = ["daemon", "flakeref", "serde"] }
 nix-daemon = { path = "../../nix-daemon" }

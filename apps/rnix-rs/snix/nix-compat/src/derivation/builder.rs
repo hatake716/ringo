@@ -273,11 +273,211 @@ impl DerivationBuilder {
     where
         L: HashDerivationModuloLookup,
     {
-        let outputs = self.calculate_outputs(name, lookup)?;
+        Ok(self.build_with_hdm(name, lookup)?.0)
+    }
 
+    /// Consume this builder and return both the validated [`Derivation`] and its precomputed
+    /// hash derivation modulo (`None` for floating CA / impure / deferred derivations).
+    ///
+    /// For non-deferred input-addressed derivations, this fuses the Output-HDM, Input-HDM, and
+    /// `drvPath` SHA-256 calculations so `replacements`, invariant ATerm fields, and non-output
+    /// environment variable escaping are performed only once.
+    pub fn build_with_hdm<L>(
+        self,
+        name: &StorePathName,
+        lookup: L,
+    ) -> Result<(Derivation, Option<Sha256>), DerivationError>
+    where
+        L: HashDerivationModuloLookup,
+    {
+        if let OutputsBuilder::InputAddressed(ref output_names) = self.outputs {
+            if output_names.is_empty() {
+                return Err(OutputsError::NoOutputs().into());
+            }
+
+            let mut replacements = BTreeMap::<Sha256, BTreeSet<OutputName>>::new();
+            let mut has_deferred = false;
+            for (drv_path, dep_outs) in &self.input_derivations {
+                match lookup.lookup_hdm_state(&drv_path.as_ref()) {
+                    HdmLookup::Found(hdm) => {
+                        replacements
+                            .entry(hdm)
+                            .or_default()
+                            .extend(dep_outs.iter().cloned());
+                    }
+                    HdmLookup::Deferred => {
+                        has_deferred = true;
+                        break;
+                    }
+                    HdmLookup::Missing => {
+                        return Err(DerivationError::MissingInputDerivation(drv_path.clone()));
+                    }
+                }
+            }
+
+            if has_deferred {
+                let outputs = Outputs::deferred(output_names.clone());
+                let inner = self.build_unverified(outputs)?;
+                let drv_path = inner.calculate_derivation_path(name)?;
+                return Ok((Derivation { drv_path, inner }, None));
+            }
+
+            use crate::derivation::write::{
+                AtermWriteable, DERIVATION_PREFIX, write_arguments, write_builder, write_char,
+                write_field, write_input_derivations, write_input_sources, write_system,
+            };
+            use std::io::Write;
+
+            // Pre-serialize invariant ATerm middle section once.
+            let mut middle_buf = Vec::with_capacity(256);
+            let _ = write_char(&mut middle_buf, ',');
+            let _ = write_input_sources(&mut middle_buf, &self.input_sources);
+            let _ = write_char(&mut middle_buf, ',');
+            let _ = write_system(&mut middle_buf, &self.system);
+            let _ = write_char(&mut middle_buf, ',');
+            let _ = write_builder(&mut middle_buf, &self.command);
+            let _ = write_char(&mut middle_buf, ',');
+            let _ = write_arguments(&mut middle_buf, &self.arguments);
+            let _ = write_char(&mut middle_buf, ',');
+
+            // Pre-serialize HDM-replaced input derivations once.
+            let mut hdm_input_drvs_buf = Vec::with_capacity(self.input_derivations.len() * 80 + 2);
+            let _ = write_input_derivations(&mut hdm_input_drvs_buf, replacements.iter());
+
+            // Pre-serialize env map once, leaving placeholders where output values are spliced.
+            let mut env_buf = Vec::with_capacity(self.environment.len() * 48 + 4);
+            let mut env_slots: Vec<(usize, OutputName)> = Vec::with_capacity(output_names.len());
+            let _ = write_char(&mut env_buf, '[');
+            let merged = shadow(
+                self.environment
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), Some(v.as_slice()))),
+                output_names.iter().map(|n| (n.as_str(), None)),
+            );
+            for (i, (k, v_opt)) in merged.enumerate() {
+                if i > 0 {
+                    let _ = write_char(&mut env_buf, ',');
+                }
+                let _ = write_char(&mut env_buf, '(');
+                let _ = write_field(&mut env_buf, k, true);
+                let _ = write_char(&mut env_buf, ',');
+                if let Some(v) = v_opt {
+                    let _ = write_field(&mut env_buf, v, true);
+                } else {
+                    let out_name = output_names
+                        .get(k)
+                        .expect("placeholder key must be in output_names");
+                    env_slots.push((env_buf.len(), out_name.clone()));
+                }
+                let _ = write_char(&mut env_buf, ')');
+            }
+            let _ = write_char(&mut env_buf, ']');
+            let _ = write_char(&mut env_buf, ')');
+
+            let write_env_with = |hasher: &mut Sha256Digester, outputs: Option<&Outputs>| {
+                let mut cursor = 0usize;
+                for (slot_off, out_name) in &env_slots {
+                    let _ = hasher.write_all(&env_buf[cursor..*slot_off]);
+                    match outputs.and_then(|o| o.get(out_name)) {
+                        Some(sp) => {
+                            let _ = write_field(hasher, sp.to_absolute_path().as_bytes(), true);
+                        }
+                        None => {
+                            let _ = hasher.write_all(b"\"\"");
+                        }
+                    }
+                    cursor = *slot_off;
+                }
+                let _ = hasher.write_all(&env_buf[cursor..]);
+            };
+
+            // 1. Output-HDM (empty output paths in both outputs list and env).
+            let mut out_hdm_hasher = Sha256Digester::new();
+            let _ = out_hdm_hasher.write_all(DERIVATION_PREFIX.as_bytes());
+            let _ = write_char(&mut out_hdm_hasher, '(');
+            let _ = self.outputs.aterm_write(&mut out_hdm_hasher);
+            let _ = write_char(&mut out_hdm_hasher, ',');
+            let _ = out_hdm_hasher.write_all(&hdm_input_drvs_buf);
+            let _ = out_hdm_hasher.write_all(&middle_buf);
+            write_env_with(&mut out_hdm_hasher, None);
+            let out_hdm = out_hdm_hasher.finalize();
+
+            let store_dir = current_store_dir();
+            let mut outputs_map = BTreeMap::new();
+            for output_name in output_names.iter() {
+                let sp_name = output_name.build_store_path_name(name).map_err(|e| {
+                    OutputsError::InvalidOutputDerivationPath(name.to_string(), e.into())
+                })?;
+                let store_path =
+                    store_path::build_output_path_in(&store_dir, &sp_name, &out_hdm, output_name);
+                if outputs_map
+                    .insert(output_name.clone(), store_path.to_owned())
+                    .is_some()
+                {
+                    return Err(OutputsError::DuplicateOutputName(output_name.clone()).into());
+                }
+            }
+            let outputs = Outputs::input_addressed_from_iter(outputs_map)?;
+
+            // Build & validate UnverifiedDerivation (preserving shadow warnings & validation).
+            let inner = self.build_unverified(outputs)?;
+
+            // 2. Input-HDM (real output paths in both outputs list and env, HDM-replaced inputDrvs).
+            let mut outputs_aterm = Vec::with_capacity(inner.outputs().len() * 80 + 2);
+            let _ = inner.outputs().aterm_write(&mut outputs_aterm);
+
+            let mut in_hdm_hasher = Sha256Digester::new();
+            let _ = in_hdm_hasher.write_all(DERIVATION_PREFIX.as_bytes());
+            let _ = write_char(&mut in_hdm_hasher, '(');
+            let _ = in_hdm_hasher.write_all(&outputs_aterm);
+            let _ = write_char(&mut in_hdm_hasher, ',');
+            let _ = in_hdm_hasher.write_all(&hdm_input_drvs_buf);
+            let _ = in_hdm_hasher.write_all(&middle_buf);
+            write_env_with(&mut in_hdm_hasher, Some(inner.outputs()));
+            let in_hdm = in_hdm_hasher.finalize();
+
+            // 3. drvPath (real output paths, raw inputDrvs, reused middle & env buffers).
+            let mut drv_hasher = Sha256Digester::new();
+            let _ = drv_hasher.write_all(DERIVATION_PREFIX.as_bytes());
+            let _ = write_char(&mut drv_hasher, '(');
+            let _ = drv_hasher.write_all(&outputs_aterm);
+            let _ = write_char(&mut drv_hasher, ',');
+            let _ = write_input_derivations(&mut drv_hasher, inner.input_derivations().iter());
+            let _ = drv_hasher.write_all(&middle_buf);
+            write_env_with(&mut drv_hasher, Some(inner.outputs()));
+
+            let mut references: BTreeSet<crate::store_path::StorePathRef> = inner
+                .input_derivations()
+                .keys()
+                .map(StorePath::as_ref)
+                .collect();
+            references.extend(inner.input_sources().iter().map(StorePath::as_ref));
+            let drv_name = name.build_drv_name().map_err(|err| {
+                DerivationError::InvalidDerivationName(
+                    format!("{name}.drv").into_bytes(),
+                    err.into(),
+                )
+            })?;
+            let drv_path = store_path::build_text_path_from_content_digest_in(
+                &store_dir,
+                &drv_name,
+                drv_hasher.finalize(),
+                references,
+            )
+            .to_owned();
+
+            return Ok((Derivation { drv_path, inner }, Some(in_hdm)));
+        }
+
+        let outputs = self.calculate_outputs(name, lookup)?;
         let inner = self.build_unverified(outputs)?;
         let drv_path = inner.calculate_derivation_path(name)?;
-        Ok(Derivation { drv_path, inner })
+        let hdm = if inner.is_deferred_hdm() {
+            None
+        } else {
+            inner.fod_digest()
+        };
+        Ok((Derivation { drv_path, inner }, hdm))
     }
 
     /// Consume this builder and return a [`UnverifiedDerivation`] with the provided `outputs`.

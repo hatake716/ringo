@@ -701,8 +701,9 @@ fn cmd_build(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
 
     let mut json_entries = Vec::new();
     let mut link_idx = 0usize;
-    for (drv_sp, req_outs) in &targets {
-        let outputs = rt.realize_drv(drv_sp, req_outs.as_deref(), rebuild)?;
+    let realized_list = rt.realize_drvs_batch(&targets, rebuild);
+    for ((drv_sp, _req_outs), res) in targets.iter().zip(realized_list.into_iter()) {
+        let outputs = res?;
         let mut out_map = serde_json::Map::new();
         for (out_name, out_sp) in &outputs {
             out_map.insert(
@@ -3585,10 +3586,15 @@ fn realize_flake_check_drvs(
     check_sps: &[StorePath],
     keep_going: bool,
 ) -> io::Result<()> {
-    let mut first_err: Option<io::Error> = None;
     for sp in check_sps {
         eprintln!("checking derivation '{}'...", sp.to_absolute_path());
-        if let Err(e) = rt.realize_drv(sp, None, false) {
+    }
+    let targets: Vec<(StorePath, Option<Vec<OutputName>>)> =
+        check_sps.iter().map(|sp| (sp.clone(), None)).collect();
+    let results = rt.realize_drvs_batch(&targets, false);
+    let mut first_err: Option<io::Error> = None;
+    for res in results {
+        if let Err(e) = res {
             if keep_going {
                 eprintln!("error: {e}");
                 if first_err.is_none() {

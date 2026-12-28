@@ -270,7 +270,10 @@ pub fn commit_path_to_store(
     mode: DiskTransferMode,
 ) -> io::Result<()> {
     if dest_path.symlink_metadata().is_ok() {
-        if mode == DiskTransferMode::Move {
+        if matches!(
+            mode,
+            DiskTransferMode::Move | DiskTransferMode::MovePreCanonicalized
+        ) {
             let _ = make_writable_and_remove(src_path);
         }
         return Ok(());
@@ -281,12 +284,17 @@ pub fn commit_path_to_store(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "store path has no parent"))?;
     std::fs::create_dir_all(parent)?;
 
-    if mode == DiskTransferMode::Move {
+    if matches!(
+        mode,
+        DiskTransferMode::Move | DiskTransferMode::MovePreCanonicalized
+    ) {
         let src_meta = std::fs::symlink_metadata(src_path)?;
         let src_dev = src_meta.dev();
         let dst_dev = std::fs::metadata(parent)?.dev();
         if src_dev == dst_dev {
-            canonicalize_store_path_metadata(src_path)?;
+            if mode == DiskTransferMode::Move {
+                canonicalize_store_path_metadata(src_path)?;
+            }
             match rename_canonical_entry(src_path, dest_path, src_meta.is_dir()) {
                 Ok(()) => return Ok(()),
                 Err(_) if dest_path.symlink_metadata().is_ok() => {
@@ -335,7 +343,12 @@ pub fn commit_path_to_store(
         }
     };
 
-    if res.is_ok() && mode == DiskTransferMode::Move {
+    if res.is_ok()
+        && matches!(
+            mode,
+            DiskTransferMode::Move | DiskTransferMode::MovePreCanonicalized
+        )
+    {
         let _ = make_writable_and_remove(src_path);
     }
     res

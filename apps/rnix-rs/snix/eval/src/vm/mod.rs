@@ -251,26 +251,34 @@ impl Frame {
 /// In the future, we could use something more sophisticated, like file hashes.
 /// However, a consideration is that the eval cache is observable via impurities
 /// like pointer equality and `builtins.trace`.
-struct ImportCache(FxHashMap<PathBuf, Value>);
+struct ImportCache {
+    entries: FxHashMap<PathBuf, Value>,
+    canon_cache: std::cell::RefCell<FxHashMap<PathBuf, PathBuf>>,
+}
 
 impl ImportCache {
-    fn get(&self, path: impl AsRef<Path>) -> Option<&Value> {
-        let path = path.as_ref();
-        let path = match std::fs::canonicalize(path).map_err(ErrorKind::from) {
-            Ok(path) => path,
+    fn canonicalize_cached(&self, path: &Path) -> PathBuf {
+        if let Some(cached) = self.canon_cache.borrow().get(path) {
+            return cached.clone();
+        }
+        let resolved = match std::fs::canonicalize(path) {
+            Ok(p) => p,
             Err(_) => path.to_owned(),
         };
-        self.0.get(&path)
+        self.canon_cache
+            .borrow_mut()
+            .insert(path.to_owned(), resolved.clone());
+        resolved
+    }
+
+    fn get(&self, path: impl AsRef<Path>) -> Option<&Value> {
+        let key = self.canonicalize_cached(path.as_ref());
+        self.entries.get(&key)
     }
 
     fn insert(&mut self, path: PathBuf, value: Value) -> Option<Value> {
-        self.0.insert(
-            match std::fs::canonicalize(path.as_path()).map_err(ErrorKind::from) {
-                Ok(path) => path,
-                Err(_) => path,
-            },
-            value,
-        )
+        let key = self.canonicalize_cached(path.as_path());
+        self.entries.insert(key, value)
     }
 }
 
@@ -1077,7 +1085,7 @@ where
     fn run_interpolate(&mut self, count: u64, frame: &BytecodeFrame) -> EvalResult<()> {
         let mut out = BString::default();
         // Interpolation propagates the context and union them.
-        let mut context: NixContext = NixContext::new();
+        let mut context: Option<std::sync::Arc<NixContext>> = None;
 
         for i in 0..count {
             let val = self.stack_pop();
@@ -1090,13 +1098,11 @@ where
             }
             let mut nix_string = val.to_contextful_str().with_span(frame, self)?;
             out.push_str(nix_string.as_bstr());
-            if let Some(nix_string_ctx) = nix_string.take_context() {
-                context.extend(*nix_string_ctx)
-            }
+            NixString::extend_context_arc(&mut context, nix_string.take_context_arc());
         }
 
         self.stack
-            .push(Value::String(NixString::new_context_from(context, out)));
+            .push(Value::String(NixString::new_context_from_arc(context, out)));
         Ok(())
     }
 

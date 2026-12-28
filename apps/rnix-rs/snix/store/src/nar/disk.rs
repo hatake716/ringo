@@ -3,28 +3,34 @@
 
 use std::{
     collections::BTreeSet,
-    ffi::OsStr,
+    ffi::{CString, OsStr},
     fs,
-    io::{self, BufWriter, Read, Write},
+    io::{self, BufRead, BufWriter, Read, Write},
+    os::fd::AsRawFd,
     os::unix::ffi::OsStrExt,
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
+    sync::mpsc as std_mpsc,
 };
 
 use bytes::Bytes;
 use nix_compat::{
-    nar::{reader::r#async as nar_reader, writer as nar_writer},
+    nar::{reader as sync_nar_reader, writer as nar_writer},
     nixhash::{CAHash, HashAlgo, NixHash, NixHashDigester, Sha256Digester},
 };
 use snix_castore::refscan::{ReferencePattern, ReferenceScanner};
-use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use tokio_util::io::{InspectReader, StreamReader};
+use tokio_util::io::StreamReader;
 
 use crate::nar::NarIngestionError;
 
 const IO_BUF_SIZE: usize = 64 * 1024;
+const PIPE_BUF_SIZE: usize = 128 * 1024;
+const ASYNC_SCAN_THRESHOLD: u64 = 256 * 1024;
+const SCAN_CHANNEL_DEPTH: usize = 8;
+const EXTRACT_CHANNEL_DEPTH: usize = 16;
 
 /// POSIX user-execute bit (`S_IXUSR`), matching C++ Nix `PosixSourceAccessor::maybeLstat`.
 pub const NIX_EXEC_BIT_MASK: u32 = 0o100;
@@ -97,7 +103,8 @@ impl Write for NarHashingWriter {
 
 struct ScanState<'a> {
     scanner: &'a ReferenceScanner<String>,
-    buf: Vec<u8>,
+    tail: Vec<u8>,
+    bridge: Vec<u8>,
     overlap: usize,
     longest: usize,
 }
@@ -108,32 +115,181 @@ impl<'a> ScanState<'a> {
         let overlap = longest.saturating_sub(1);
         Self {
             scanner,
-            buf: Vec::with_capacity(IO_BUF_SIZE + overlap),
+            tail: Vec::with_capacity(overlap),
+            bridge: Vec::with_capacity(overlap.saturating_mul(2)),
             overlap,
             longest,
         }
     }
 
     fn scan_bytes(&mut self, chunk: &[u8]) {
-        if self.longest == 0 || chunk.is_empty() {
+        if self.longest == 0 || chunk.is_empty() || self.scanner.all_matched() {
             return;
         }
-        self.buf.extend_from_slice(chunk);
-        if self.buf.len() >= self.longest {
-            self.scanner.scan(&self.buf);
-            if self.overlap == 0 {
-                self.buf.clear();
-            } else if self.buf.len() > self.overlap {
-                let keep_from = self.buf.len() - self.overlap;
-                self.buf.copy_within(keep_from.., 0);
-                self.buf.truncate(self.overlap);
+        if !self.tail.is_empty() {
+            let prefix_len = chunk.len().min(self.overlap);
+            self.bridge.clear();
+            self.bridge.extend_from_slice(&self.tail);
+            self.bridge.extend_from_slice(&chunk[..prefix_len]);
+            self.scanner.scan(&self.bridge);
+            if chunk.len() > self.overlap && !self.scanner.all_matched() {
+                self.scanner.scan(chunk);
+            }
+        } else {
+            self.scanner.scan(chunk);
+        }
+
+        if self.overlap == 0 || self.scanner.all_matched() {
+            self.tail.clear();
+        } else if chunk.len() >= self.overlap {
+            self.tail.clear();
+            self.tail
+                .extend_from_slice(&chunk[chunk.len() - self.overlap..]);
+        } else {
+            let total = self.tail.len() + chunk.len();
+            if total > self.overlap {
+                let drop_n = total - self.overlap;
+                self.tail.drain(..drop_n);
+            }
+            self.tail.extend_from_slice(chunk);
+        }
+    }
+
+    fn scan_slice(&self, bytes: &[u8]) {
+        if self.longest == 0 || bytes.is_empty() || self.scanner.all_matched() {
+            return;
+        }
+        self.scanner.scan(bytes);
+    }
+
+    fn finish_file(&mut self) {
+        self.tail.clear();
+        self.bridge.clear();
+    }
+}
+
+enum ScanMsg {
+    Bytes(Vec<u8>),
+    Chunk { buf: Vec<u8>, len: usize },
+    FinishFile,
+}
+
+enum ScanSink<'a> {
+    Inline(ScanState<'a>),
+    Async {
+        tx: std_mpsc::SyncSender<ScanMsg>,
+        recycle_rx: std_mpsc::Receiver<Vec<u8>>,
+        scanner: &'a ReferenceScanner<String>,
+    },
+}
+
+impl<'a> ScanSink<'a> {
+    #[inline]
+    fn all_matched(&self) -> bool {
+        match self {
+            ScanSink::Inline(s) => s.scanner.all_matched(),
+            ScanSink::Async { scanner, .. } => scanner.all_matched(),
+        }
+    }
+
+    #[inline]
+    fn scan_slice(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() || self.all_matched() {
+            return;
+        }
+        match self {
+            ScanSink::Inline(s) => s.scan_slice(bytes),
+            ScanSink::Async { tx, .. } => {
+                let _ = tx.send(ScanMsg::FinishFile);
+                let _ = tx.send(ScanMsg::Bytes(bytes.to_vec()));
+                let _ = tx.send(ScanMsg::FinishFile);
             }
         }
     }
 
-    fn finish_file(&mut self) {
-        self.buf.clear();
+    #[inline]
+    fn scan_chunk(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() || self.all_matched() {
+            return;
+        }
+        match self {
+            ScanSink::Inline(s) => s.scan_bytes(chunk),
+            ScanSink::Async { tx, recycle_rx, .. } => {
+                let mut buf = recycle_rx
+                    .try_recv()
+                    .unwrap_or_else(|_| Vec::with_capacity(chunk.len().max(IO_BUF_SIZE)));
+                buf.clear();
+                buf.extend_from_slice(chunk);
+                let len = buf.len();
+                let _ = tx.send(ScanMsg::Chunk { buf, len });
+            }
+        }
     }
+
+    #[inline]
+    fn finish_file(&mut self) {
+        match self {
+            ScanSink::Inline(s) => s.finish_file(),
+            ScanSink::Async { tx, .. } => {
+                let _ = tx.send(ScanMsg::FinishFile);
+            }
+        }
+    }
+}
+
+fn epoch_timespecs() -> [libc::timespec; 2] {
+    [
+        libc::timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        },
+        libc::timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        },
+    ]
+}
+
+fn set_epoch_mtime_path(path: &Path) -> io::Result<()> {
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return Ok(());
+    };
+    let times = epoch_timespecs();
+    let rc = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn canonicalize_file_fd(file: &fs::File, executable: bool) -> io::Result<()> {
+    let fd = file.as_raw_fd();
+    unsafe {
+        let _ = libc::fchmod(fd, 0o644);
+    }
+    let times = epoch_timespecs();
+    let rc = unsafe { libc::futimens(fd, times.as_ptr()) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) {
+            return Err(err);
+        }
+    }
+    let ro_mode = if executable { 0o555 } else { 0o444 };
+    if unsafe { libc::fchmod(fd, ro_mode) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 struct DigesterWriter(NixHashDigester);
@@ -154,7 +310,16 @@ pub fn write_fs_to_nar<W: Write>(path: &Path, mut writer: W) -> io::Result<()> {
     let mut bw = BufWriter::with_capacity(IO_BUF_SIZE, &mut writer);
     let mut io_buf = vec![0u8; IO_BUF_SIZE];
     let nar_node = nar_writer::open(&mut bw)?;
-    write_fs_to_nar_node(path, nar_node, true, false, &mut None, &mut None, &mut io_buf)?;
+    write_fs_to_nar_node(
+        path,
+        nar_node,
+        true,
+        false,
+        false,
+        &mut None,
+        &mut None,
+        &mut io_buf,
+    )?;
     bw.flush()?;
     Ok(())
 }
@@ -284,12 +449,14 @@ pub fn compute_fs_hash(path: &Path, mode: FsHashMode, algo: HashAlgo) -> io::Res
     }
 }
 
-/// Synchronously stream `path` on disk into NAR hashing + optional reference scanning + optional
-/// extra FOD hash verification without materializing blobs into `BlobEngine`.
-pub fn scan_and_hash_path_sync(
+/// Synchronously stream `path` on disk into NAR hashing + optional reference scanning (with a
+/// prebuilt [`ReferencePattern`]) + optional extra FOD hash verification + optional in-place
+/// metadata canonicalization (`0444`/`0555` + epoch mtime, leaving root dir `0755` for `rename()`).
+pub fn scan_and_hash_path_with_pattern_sync(
     path: &Path,
-    refscan_needles: &[String],
+    refscan_pattern: Option<&ReferencePattern<String>>,
     extra_hash: DiskExtraHash,
+    canonicalize_in_place: bool,
 ) -> io::Result<DiskNarScanResult> {
     let extra_recursive_algo = match extra_hash {
         DiskExtraHash::Recursive(algo) if algo != HashAlgo::Sha256 => Some(algo),
@@ -302,13 +469,71 @@ pub fn scan_and_hash_path_sync(
         _ => (None, false),
     };
 
-    let scanner = (!refscan_needles.is_empty())
-        .then(|| ReferenceScanner::new(ReferencePattern::new(refscan_needles.to_vec())));
-    let mut scan_state = scanner.as_ref().map(ScanState::new);
-    let mut io_buf = vec![0u8; IO_BUF_SIZE];
+    let scanner = refscan_pattern
+        .filter(|p| !p.candidates().is_empty())
+        .map(|p| ReferenceScanner::new(p.clone()));
 
+    let use_async_scan = if scanner.is_some() {
+        fs::symlink_metadata(path)
+            .map(|m| m.is_dir() || m.size() >= ASYNC_SCAN_THRESHOLD)
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    let mut io_buf = vec![0u8; IO_BUF_SIZE];
     let mut hasher = NarHashingWriter::new(extra_recursive_algo);
-    {
+
+    if use_async_scan {
+        let scanner_ref = scanner.as_ref().expect("checked is_some");
+        std::thread::scope(|scope| -> io::Result<()> {
+            let (tx, rx) = std_mpsc::sync_channel::<ScanMsg>(SCAN_CHANNEL_DEPTH);
+            let (recycle_tx, recycle_rx) = std_mpsc::sync_channel::<Vec<u8>>(SCAN_CHANNEL_DEPTH);
+
+            let worker = scope.spawn(move || {
+                let mut state = ScanState::new(scanner_ref);
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        ScanMsg::Bytes(b) => state.scan_slice(&b),
+                        ScanMsg::Chunk { buf, len } => {
+                            state.scan_bytes(&buf[..len]);
+                            let _ = recycle_tx.try_send(buf);
+                        }
+                        ScanMsg::FinishFile => state.finish_file(),
+                    }
+                }
+            });
+
+            let mut scan_sink = Some(ScanSink::Async {
+                tx,
+                recycle_rx,
+                scanner: scanner_ref,
+            });
+            let walk_res = {
+                let mut bw = BufWriter::with_capacity(IO_BUF_SIZE, &mut hasher);
+                let nar_node = nar_writer::open(&mut bw)?;
+                let r = write_fs_to_nar_node(
+                    path,
+                    nar_node,
+                    true,
+                    reject_executable_flat,
+                    canonicalize_in_place,
+                    &mut scan_sink,
+                    &mut flat_digester,
+                    &mut io_buf,
+                );
+                if r.is_ok() {
+                    bw.flush()?;
+                }
+                r
+            };
+            // Drop sender before joining worker to prevent deadlock.
+            drop(scan_sink);
+            let _ = worker.join();
+            walk_res
+        })?;
+    } else {
+        let mut scan_sink = scanner.as_ref().map(|s| ScanSink::Inline(ScanState::new(s)));
         let mut bw = BufWriter::with_capacity(IO_BUF_SIZE, &mut hasher);
         let nar_node = nar_writer::open(&mut bw)?;
         write_fs_to_nar_node(
@@ -316,7 +541,8 @@ pub fn scan_and_hash_path_sync(
             nar_node,
             true,
             reject_executable_flat,
-            &mut scan_state,
+            canonicalize_in_place,
+            &mut scan_sink,
             &mut flat_digester,
             &mut io_buf,
         )?;
@@ -354,15 +580,45 @@ pub fn scan_and_hash_path_sync(
     })
 }
 
+/// Synchronously stream `path` on disk into NAR hashing + optional reference scanning + optional
+/// extra FOD hash verification without materializing blobs into `BlobEngine`.
+pub fn scan_and_hash_path_sync(
+    path: &Path,
+    refscan_needles: &[String],
+    extra_hash: DiskExtraHash,
+) -> io::Result<DiskNarScanResult> {
+    let pattern =
+        (!refscan_needles.is_empty()).then(|| ReferencePattern::new(refscan_needles.to_vec()));
+    scan_and_hash_path_with_pattern_sync(path, pattern.as_ref(), extra_hash, false)
+}
+
+/// Async wrapper around [`scan_and_hash_path_with_pattern_sync`] executed on Tokio's blocking pool.
+pub async fn scan_and_hash_path_with_pattern(
+    path: PathBuf,
+    refscan_pattern: Option<ReferencePattern<String>>,
+    extra_hash: DiskExtraHash,
+    canonicalize_in_place: bool,
+) -> io::Result<DiskNarScanResult> {
+    tokio::task::spawn_blocking(move || {
+        scan_and_hash_path_with_pattern_sync(
+            &path,
+            refscan_pattern.as_ref(),
+            extra_hash,
+            canonicalize_in_place,
+        )
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
 /// Async wrapper around [`scan_and_hash_path_sync`] executed on Tokio's blocking pool.
 pub async fn scan_and_hash_path(
     path: PathBuf,
     refscan_needles: Vec<String>,
     extra_hash: DiskExtraHash,
 ) -> io::Result<DiskNarScanResult> {
-    tokio::task::spawn_blocking(move || scan_and_hash_path_sync(&path, &refscan_needles, extra_hash))
-        .await
-        .map_err(io::Error::other)?
+    let pattern = (!refscan_needles.is_empty()).then(|| ReferencePattern::new(refscan_needles));
+    scan_and_hash_path_with_pattern(path, pattern, extra_hash, false).await
 }
 
 fn write_fs_to_nar_node<W: Write>(
@@ -370,7 +626,8 @@ fn write_fs_to_nar_node<W: Write>(
     nar_node: nar_writer::Node<'_, W>,
     is_root: bool,
     reject_executable_flat: bool,
-    scan_state: &mut Option<ScanState<'_>>,
+    canonicalize_in_place: bool,
+    scan_sink: &mut Option<ScanSink<'_>>,
     flat_digester: &mut Option<NixHashDigester>,
     io_buf: &mut [u8],
 ) -> io::Result<()> {
@@ -386,10 +643,13 @@ fn write_fs_to_nar_node<W: Write>(
         }
         let target = fs::read_link(path)?;
         let target_bytes = target.as_os_str().as_bytes();
-        if let Some(ss) = scan_state.as_mut() {
-            ss.scanner.scan(target_bytes);
+        if let Some(ss) = scan_sink.as_mut() {
+            ss.scan_slice(target_bytes);
         }
         nar_node.symlink(target_bytes)?;
+        if canonicalize_in_place {
+            set_epoch_mtime_path(path)?;
+        }
         return Ok(());
     }
 
@@ -419,13 +679,16 @@ fn write_fs_to_nar_node<W: Write>(
             if let Some(d) = flat_digester.as_mut() {
                 d.update(chunk);
             }
-            if let Some(ss) = scan_state.as_mut() {
-                ss.scan_bytes(chunk);
+            if let Some(ss) = scan_sink.as_mut() {
+                ss.scan_chunk(chunk);
             }
             remaining -= n as u64;
         }
-        if let Some(ss) = scan_state.as_mut() {
+        if let Some(ss) = scan_sink.as_mut() {
             ss.finish_file();
+        }
+        if canonicalize_in_place {
+            canonicalize_file_fd(&file, executable)?;
         }
         manual.close(writer)?;
         return Ok(());
@@ -448,8 +711,8 @@ fn write_fs_to_nar_node<W: Write>(
 
         let mut dir = nar_node.directory()?;
         for (name, child_path) in entries {
-            if let Some(ss) = scan_state.as_mut() {
-                ss.scanner.scan(&name);
+            if let Some(ss) = scan_sink.as_mut() {
+                ss.scan_slice(&name);
             }
             let child_node = dir.entry(&name)?;
             write_fs_to_nar_node(
@@ -457,12 +720,24 @@ fn write_fs_to_nar_node<W: Write>(
                 child_node,
                 false,
                 reject_executable_flat,
-                scan_state,
+                canonicalize_in_place,
+                scan_sink,
                 flat_digester,
                 io_buf,
             )?;
         }
         dir.close()?;
+        if canonicalize_in_place {
+            if is_root {
+                // Keep root dir owner-writable so cross-parent rename() can update `..`.
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+                set_epoch_mtime_path(path)?;
+            } else {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+                set_epoch_mtime_path(path)?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o555))?;
+            }
+        }
         return Ok(());
     }
 
@@ -492,8 +767,69 @@ fn remove_tree_best_effort(path: &Path) {
     }
 }
 
+struct ChannelBufReader {
+    rx: mpsc::Receiver<io::Result<Bytes>>,
+    current: Bytes,
+    pos: usize,
+    eof: bool,
+}
+
+impl ChannelBufReader {
+    fn new(rx: mpsc::Receiver<io::Result<Bytes>>) -> Self {
+        Self {
+            rx,
+            current: Bytes::new(),
+            pos: 0,
+            eof: false,
+        }
+    }
+}
+
+impl Read for ChannelBufReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let avail = self.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(0);
+        }
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for ChannelBufReader {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        while self.pos >= self.current.len() {
+            if self.eof {
+                return Ok(&[]);
+            }
+            match self.rx.blocking_recv() {
+                Some(Ok(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    self.current = chunk;
+                    self.pos = 0;
+                }
+                Some(Err(e)) => return Err(e),
+                None => {
+                    self.eof = true;
+                    return Ok(&[]);
+                }
+            }
+        }
+        Ok(&self.current[self.pos..])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos = (self.pos + amt).min(self.current.len());
+    }
+}
+
 /// Stream a NAR archive directly onto `dest` on disk while computing its NAR SHA-256 and size
-/// (plus optional CA hash verification), without putting contents into `BlobEngine`.
+/// (plus optional CA hash verification), pipelining async read/hash into a single blocking
+/// extractor thread with a shared 128 KiB buffer and zero `BlobEngine` allocation.
 pub async fn extract_nar_to_disk_and_hash<R>(
     reader: &mut R,
     dest: &Path,
@@ -502,41 +838,68 @@ pub async fn extract_nar_to_disk_and_hash<R>(
 where
     R: AsyncRead + Unpin + Send,
 {
-    let mut nar_hash = Sha256Digester::new();
-    let mut nar_size: u64 = 0;
-
     let extra_nar_algo = match expected_cahash {
         Some(CAHash::Nar(h)) if h.algo() != HashAlgo::Sha256 => Some(h.algo()),
         _ => None,
     };
-    let mut extra_nar_digester = extra_nar_algo.map(NixHashDigester::new);
 
-    let mut flat_digester = match expected_cahash {
-        Some(CAHash::Flat(h)) => Some(NixHashDigester::new(h.algo())),
-        Some(CAHash::Text(_)) => Some(NixHashDigester::new(HashAlgo::Sha256)),
+    let flat_algo = match expected_cahash {
+        Some(CAHash::Flat(h)) => Some(h.algo()),
+        Some(CAHash::Text(_)) => Some(HashAlgo::Sha256),
         _ => None,
     };
 
-    let inspected = InspectReader::new(reader, |b| {
-        nar_size += b.len() as u64;
-        nar_hash.update(b);
-        if let Some(ref mut d) = extra_nar_digester {
-            d.update(b);
+    let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(EXTRACT_CHANNEL_DEPTH);
+    let dest_owned = dest.to_path_buf();
+    let extract_handle = tokio::task::spawn_blocking(move || -> Result<Option<NixHashDigester>, NarIngestionError> {
+        let mut flat_digester = flat_algo.map(NixHashDigester::new);
+        let mut br = ChannelBufReader::new(rx);
+        let mut reader_ref: &mut (dyn BufRead + Send) = &mut br;
+        let mut io_buf = vec![0u8; PIPE_BUF_SIZE];
+        let res = (|| -> Result<(), NarIngestionError> {
+            let root_node = sync_nar_reader::open(&mut reader_ref).map_err(NarIngestionError::Io)?;
+            extract_nar_node_sync(root_node, &dest_owned, true, &mut flat_digester, &mut io_buf)
+        })();
+        if let Err(err) = res {
+            remove_tree_best_effort(&dest_owned);
+            return Err(err);
         }
+        Ok(flat_digester)
     });
-    let mut buf_reader = BufReader::with_capacity(IO_BUF_SIZE, inspected);
 
-    let extract_res: Result<(), NarIngestionError> = async {
-        let root_node = nar_reader::open(&mut buf_reader)
-            .await
-            .map_err(NarIngestionError::Io)?;
-        extract_nar_node(root_node, dest, true, &mut flat_digester).await
+    let mut nar_hash = Sha256Digester::new();
+    let mut nar_size: u64 = 0;
+    let mut extra_nar_digester = extra_nar_algo.map(NixHashDigester::new);
+    let mut read_buf = vec![0u8; PIPE_BUF_SIZE];
+    let mut read_err: Option<io::Error> = None;
+
+    loop {
+        match reader.read(&mut read_buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = &read_buf[..n];
+                nar_size += n as u64;
+                nar_hash.update(slice);
+                if let Some(ref mut d) = extra_nar_digester {
+                    d.update(slice);
+                }
+                if tx.send(Ok(Bytes::copy_from_slice(slice))).await.is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(Err(io::Error::new(e.kind(), e.to_string()))).await;
+                read_err = Some(e);
+                break;
+            }
+        }
     }
-    .await;
+    drop(tx);
 
-    if let Err(err) = extract_res {
+    let flat_digester = extract_handle.await.map_err(io::Error::other)??;
+    if let Some(e) = read_err {
         remove_tree_best_effort(dest);
-        return Err(err);
+        return Err(NarIngestionError::Io(e));
     }
 
     let nar_sha256: [u8; 32] = nar_hash.finalize().into();
@@ -604,63 +967,57 @@ where
     Ok((nar_sha256, nar_size))
 }
 
-fn extract_nar_node<'a, 'r>(
-    node: nar_reader::Node<'a, 'r>,
-    dest: &'a Path,
+fn extract_nar_node_sync(
+    node: sync_nar_reader::Node<'_, '_>,
+    dest: &Path,
     is_root: bool,
-    flat_digester: &'a mut Option<NixHashDigester>,
-) -> futures::future::BoxFuture<'a, Result<(), NarIngestionError>> {
-    Box::pin(async move {
-        match node {
-            nar_reader::Node::Symlink { target } => {
-                if is_root && flat_digester.is_some() {
-                    return Err(NarIngestionError::TypeMismatch);
-                }
-                let target_os = OsStr::from_bytes(&target).to_os_string();
-                let dest_owned = dest.to_path_buf();
-                tokio::task::spawn_blocking(move || symlink(target_os, dest_owned))
-                    .await
-                    .map_err(io::Error::other)??;
-                Ok(())
+    flat_digester: &mut Option<NixHashDigester>,
+    io_buf: &mut [u8],
+) -> Result<(), NarIngestionError> {
+    match node {
+        sync_nar_reader::Node::Symlink { target } => {
+            if is_root && flat_digester.is_some() {
+                return Err(NarIngestionError::TypeMismatch);
             }
-            nar_reader::Node::File {
-                executable,
-                mut reader,
-            } => {
-                if is_root && flat_digester.is_some() && executable {
-                    return Err(NarIngestionError::TypeMismatch);
-                }
-                let mut file = tokio::fs::File::create(dest).await?;
-                let mut buf = vec![0u8; IO_BUF_SIZE];
-                loop {
-                    let n = reader.read(&mut buf).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    if is_root && let Some(d) = flat_digester.as_mut() {
-                        d.update(&buf[..n]);
-                    }
-                    file.write_all(&buf[..n]).await?;
-                }
-                file.flush().await?;
-                drop(file);
-                let mode = if executable { 0o755 } else { 0o644 };
-                tokio::fs::set_permissions(dest, fs::Permissions::from_mode(mode)).await?;
-                Ok(())
-            }
-            nar_reader::Node::Directory(mut dir_reader) => {
-                if is_root && flat_digester.is_some() {
-                    return Err(NarIngestionError::TypeMismatch);
-                }
-                tokio::fs::create_dir_all(dest).await?;
-                while let Some(entry) = dir_reader.next().await? {
-                    let child_dest = dest.join(OsStr::from_bytes(entry.name));
-                    extract_nar_node(entry.node, &child_dest, false, flat_digester).await?;
-                }
-                Ok(())
-            }
+            let target_os = OsStr::from_bytes(&target);
+            symlink(target_os, dest)?;
+            Ok(())
         }
-    })
+        sync_nar_reader::Node::File {
+            executable,
+            mut reader,
+        } => {
+            if is_root && flat_digester.is_some() && executable {
+                return Err(NarIngestionError::TypeMismatch);
+            }
+            let mut file = fs::File::create(dest)?;
+            loop {
+                let n = reader.read(io_buf)?;
+                if n == 0 {
+                    break;
+                }
+                if is_root && let Some(d) = flat_digester.as_mut() {
+                    d.update(&io_buf[..n]);
+                }
+                file.write_all(&io_buf[..n])?;
+            }
+            file.flush()?;
+            let mode = if executable { 0o755 } else { 0o644 };
+            let _ = unsafe { libc::fchmod(file.as_raw_fd(), mode) };
+            Ok(())
+        }
+        sync_nar_reader::Node::Directory(mut dir_reader) => {
+            if is_root && flat_digester.is_some() {
+                return Err(NarIngestionError::TypeMismatch);
+            }
+            fs::create_dir_all(dest)?;
+            while let Some(entry) = dir_reader.next()? {
+                let child_dest = dest.join(OsStr::from_bytes(entry.name));
+                extract_nar_node_sync(entry.node, &child_dest, false, flat_digester, io_buf)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 struct ChannelNarWriter {
@@ -730,6 +1087,7 @@ pub fn stream_disk_path_as_nar(
                 &path,
                 nar_node,
                 true,
+                false,
                 false,
                 &mut None,
                 &mut None,

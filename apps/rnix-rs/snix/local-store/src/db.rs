@@ -3,7 +3,7 @@
 //! Tables match `NixOS/nix/src/libstore/schema.sql` 1:1 so stores created or mutated by RNIX
 //! and C++ Nix / NixOS are fully interoperable.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -167,13 +167,52 @@ impl NixDb {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(sqlite_err)?;
         let mut inserted: Vec<(&DbPathRecord, i64)> = Vec::with_capacity(records.len());
+        let mut path_to_id: HashMap<String, i64> = HashMap::with_capacity(records.len());
         for record in records {
             let path_id = Self::upsert_valid_path_row_in_tx(&tx, record)?;
+            path_to_id.insert(record.store_path.to_absolute_path(), path_id);
             inserted.push((record, path_id));
         }
         for (record, path_id) in inserted {
-            Self::insert_refs_in_tx(&tx, path_id, &record.references)?;
+            Self::insert_refs_cached_in_tx(&tx, path_id, &record.references, &mut path_to_id)?;
         }
+        tx.commit().map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    /// Atomically register many `.drv` valid paths, their `Refs`, and their `DerivationOutputs`
+    /// in a single two-pass transaction (single `fsync`/WAL commit).
+    pub fn register_valid_paths_with_outputs_batch(
+        &self,
+        items: &[(DbPathRecord, BTreeMap<String, StorePath>)],
+    ) -> io::Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let mut inserted: Vec<(&DbPathRecord, &BTreeMap<String, StorePath>, i64)> =
+            Vec::with_capacity(items.len());
+        let mut path_to_id: HashMap<String, i64> = HashMap::with_capacity(items.len());
+        for (record, outputs) in items {
+            let path_id = Self::upsert_valid_path_row_in_tx(&tx, record)?;
+            path_to_id.insert(record.store_path.to_absolute_path(), path_id);
+            inserted.push((record, outputs, path_id));
+        }
+        let mut out_stmt = tx
+            .prepare_cached(
+                "INSERT OR REPLACE INTO DerivationOutputs (drv, id, path) VALUES (?1, ?2, ?3)",
+            )
+            .map_err(sqlite_err)?;
+        for (record, outputs, path_id) in inserted {
+            Self::insert_refs_cached_in_tx(&tx, path_id, &record.references, &mut path_to_id)?;
+            for (out_name, out_path) in outputs {
+                out_stmt
+                    .execute(params![path_id, out_name, out_path.to_absolute_path()])
+                    .map_err(sqlite_err)?;
+            }
+        }
+        drop(out_stmt);
         tx.commit().map_err(sqlite_err)?;
         Ok(())
     }
@@ -290,10 +329,11 @@ impl NixDb {
         Ok(path_id)
     }
 
-    fn insert_refs_in_tx(
+    fn insert_refs_cached_in_tx(
         tx: &rusqlite::Transaction<'_>,
         path_id: i64,
         references: &[StorePath],
+        path_to_id: &mut HashMap<String, i64>,
     ) -> io::Result<()> {
         if references.is_empty() {
             return Ok(());
@@ -306,10 +346,18 @@ impl NixDb {
             .map_err(sqlite_err)?;
         for r in references {
             let ref_path_str = r.to_absolute_path();
-            let ref_id: Option<i64> = lookup_ref
-                .query_row(params![&ref_path_str], |row| row.get(0))
-                .optional()
-                .map_err(sqlite_err)?;
+            let ref_id = if let Some(&id) = path_to_id.get(&ref_path_str) {
+                Some(id)
+            } else {
+                let id_opt: Option<i64> = lookup_ref
+                    .query_row(params![&ref_path_str], |row| row.get(0))
+                    .optional()
+                    .map_err(sqlite_err)?;
+                if let Some(id) = id_opt {
+                    path_to_id.insert(ref_path_str, id);
+                }
+                id_opt
+            };
             if let Some(ref_id) = ref_id {
                 insert_ref
                     .execute(params![path_id, ref_id])
@@ -317,6 +365,15 @@ impl NixDb {
             }
         }
         Ok(())
+    }
+
+    fn insert_refs_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        path_id: i64,
+        references: &[StorePath],
+    ) -> io::Result<()> {
+        let mut path_to_id = HashMap::new();
+        Self::insert_refs_cached_in_tx(tx, path_id, references, &mut path_to_id)
     }
 
     fn register_valid_path_in_tx(
@@ -596,38 +653,70 @@ impl NixDb {
         Ok(out)
     }
 
-    /// Query the full transitive closure (requisites) of `roots`.
+    /// Query the full transitive closure (requisites) of `roots` using a SQLite recursive CTE.
     pub fn query_requisites(&self, roots: &[StorePath]) -> io::Result<BTreeSet<StorePath>> {
-        let mut visited = BTreeSet::new();
-        let mut queue = VecDeque::new();
-        for r in roots {
-            if visited.insert(r.clone()) {
-                queue.push_back(r.clone());
-            }
+        if roots.is_empty() {
+            return Ok(BTreeSet::new());
         }
-        while let Some(cur) = queue.pop_front() {
-            if let Some(info) = self.query_path_info(&cur)? {
-                for next in info.references {
-                    if visited.insert(next.clone()) {
-                        queue.push_back(next);
-                    }
+        let mut visited = BTreeSet::new();
+        for r in roots {
+            visited.insert(r.clone());
+        }
+        let conn = self.conn.lock();
+        // Chunk roots to stay well below SQLite's default SQLITE_MAX_VARIABLE_NUMBER (999).
+        for chunk in roots.chunks(500) {
+            let placeholders = std::iter::repeat("?")
+                .take(chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "WITH RECURSIVE closure(id) AS (\
+                    SELECT id FROM ValidPaths WHERE path IN ({placeholders}) \
+                    UNION \
+                    SELECT r.reference FROM Refs r JOIN closure c ON r.referrer = c.id\
+                 ) \
+                 SELECT vp.path FROM ValidPaths vp JOIN closure c ON vp.id = c.id"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+            let params_owned: Vec<String> = chunk.iter().map(|r| r.to_absolute_path()).collect();
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(params_owned.iter()), |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(sqlite_err)?;
+            for row in rows {
+                let s = row.map_err(sqlite_err)?;
+                if let Ok(sp) = StorePath::from_absolute_path(s.as_bytes()) {
+                    visited.insert(sp);
                 }
             }
         }
         Ok(visited)
     }
 
-    /// Query the full transitive referrers closure of `root`.
+    /// Query the full transitive referrers closure of `root` using a SQLite recursive CTE.
     pub fn query_referrers_closure(&self, root: &StorePath) -> io::Result<BTreeSet<StorePath>> {
         let mut visited = BTreeSet::new();
-        let mut queue = VecDeque::new();
         visited.insert(root.clone());
-        queue.push_back(root.clone());
-        while let Some(cur) = queue.pop_front() {
-            for r in self.query_referrers(&cur)? {
-                if visited.insert(r.clone()) {
-                    queue.push_back(r);
-                }
+        let conn = self.conn.lock();
+        let root_str = root.to_absolute_path();
+        let mut stmt = conn
+            .prepare_cached(
+                "WITH RECURSIVE closure(id) AS (\
+                    SELECT id FROM ValidPaths WHERE path = ?1 \
+                    UNION \
+                    SELECT r.referrer FROM Refs r JOIN closure c ON r.reference = c.id\
+                 ) \
+                 SELECT vp.path FROM ValidPaths vp JOIN closure c ON vp.id = c.id",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![&root_str], |row| row.get::<_, String>(0))
+            .map_err(sqlite_err)?;
+        for row in rows {
+            let s = row.map_err(sqlite_err)?;
+            if let Ok(sp) = StorePath::from_absolute_path(s.as_bytes()) {
+                visited.insert(sp);
             }
         }
         Ok(visited)

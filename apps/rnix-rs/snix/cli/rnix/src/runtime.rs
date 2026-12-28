@@ -523,8 +523,8 @@ impl RnixRuntime {
         };
 
         self.tokio_rt.block_on(async {
-            for sp in ordered {
-                if let Some(ref daemon) = self.daemon_client {
+            if let Some(ref daemon) = self.daemon_client {
+                for sp in ordered {
                     let encoded = {
                         let kp = self.store_io.scheduler.known_paths.read();
                         kp.get_drv_by_drvpath(&sp.as_ref()).map(|drv| {
@@ -541,10 +541,13 @@ impl RnixRuntime {
                         let name: &str = sp.name().as_ref();
                         daemon.add_text_to_store(name, &aterm, &refs).await?;
                     }
-                } else {
-                    let encoded = {
-                        let kp = self.store_io.scheduler.known_paths.read();
-                        kp.get_drv_by_drvpath(&sp.as_ref()).map(|drv| {
+                }
+            } else {
+                let mut batch = Vec::with_capacity(ordered.len());
+                {
+                    let kp = self.store_io.scheduler.known_paths.read();
+                    for sp in ordered {
+                        if let Some(drv) = kp.get_drv_by_drvpath(&sp.as_ref()) {
                             let aterm = drv.as_unverified().to_aterm_bytes();
                             let mut refs: Vec<StorePath> =
                                 drv.input_sources().iter().cloned().collect();
@@ -554,17 +557,213 @@ impl RnixRuntime {
                                 .iter()
                                 .map(|(n, p)| (n.as_str().to_string(), p.clone()))
                                 .collect();
-                            (aterm, refs, outs)
-                        })
-                    };
-                    if let Some((aterm, refs, outs)) = encoded {
-                        self.local_store
-                            .write_derivation(&sp, &aterm, refs, &outs)
-                            .await?;
+                            batch.push((sp, aterm, refs, outs));
+                        }
                     }
+                }
+                if !batch.is_empty() {
+                    self.local_store.write_derivations_batch(&batch).await?;
                 }
             }
             Ok::<_, io::Error>(())
+        })
+    }
+
+    /// Realize multiple derivations concurrently (using CPM critical-path priorities in local
+    /// mode or batched `BuildPathsWithResults` in daemon mode), returning results in input order.
+    pub fn realize_drvs_batch(
+        &self,
+        targets: &[(StorePath, Option<Vec<OutputName>>)],
+        check_mode: bool,
+    ) -> Vec<io::Result<Vec<(OutputName, StorePath)>>> {
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        if targets.len() == 1 {
+            let (dp, req) = &targets[0];
+            return vec![self.realize_drv(dp, req.as_deref(), check_mode)];
+        }
+
+        if let Some(ref daemon) = self.daemon_client {
+            let mode = if check_mode {
+                BuildMode::Check
+            } else {
+                BuildMode::Normal
+            };
+            let dps: Vec<DerivedPath> = targets
+                .iter()
+                .map(|(drv_path, requested_outputs)| {
+                    let out_spec = match requested_outputs.as_deref() {
+                        Some(names) if !names.is_empty() => {
+                            OutputSpec::Named(names.iter().cloned().collect())
+                        }
+                        _ => OutputSpec::All,
+                    };
+                    DerivedPath::Built {
+                        drv_path: drv_path.clone(),
+                        outputs: out_spec,
+                    }
+                })
+                .collect();
+            return self.tokio_rt.block_on(async {
+                let keyed = match daemon.build_paths_with_results(&dps, mode).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        return targets
+                            .iter()
+                            .map(|_| Err(io::Error::new(e.kind(), msg.clone())))
+                            .collect();
+                    }
+                };
+                let mut out_results = Vec::with_capacity(targets.len());
+                for ((drv_path, requested_outputs), kr) in targets.iter().zip(keyed.into_iter()) {
+                    use nix_compat::nix_daemon::types::BuildStatus;
+                    match kr.result.status {
+                        BuildStatus::Built
+                        | BuildStatus::Substituted
+                        | BuildStatus::AlreadyValid
+                        | BuildStatus::ResolvesToAlreadyValid => {}
+                        other => {
+                            let msg = String::from_utf8_lossy(&kr.result.error_msg);
+                            out_results.push(Err(io::Error::other(format!(
+                                "build of '{drv_path}' failed ({other:?}): {msg}"
+                            ))));
+                            continue;
+                        }
+                    }
+                    let res: io::Result<Vec<(OutputName, StorePath)>> = async {
+                        let out_map: BTreeMap<OutputName, StorePath> =
+                            match daemon.query_derivation_output_map(drv_path).await {
+                                Ok(m) if !m.is_empty() => m
+                                    .into_iter()
+                                    .filter_map(|(n, opt)| opt.map(|p| (n, p)))
+                                    .collect(),
+                                _ => {
+                                    let drv =
+                                        self.store_io.scheduler.load_derivation(drv_path).await?;
+                                    drv.outputs()
+                                        .iter()
+                                        .map(|(n, p)| (n.clone(), p.clone()))
+                                        .collect()
+                                }
+                            };
+                        let mut result = Vec::new();
+                        match requested_outputs.as_deref() {
+                            Some(names) if !names.is_empty() => {
+                                for name in names {
+                                    let sp = out_map.get(name).ok_or_else(|| {
+                                        io::Error::new(
+                                            io::ErrorKind::NotFound,
+                                            format!(
+                                                "derivation '{drv_path}' has no output '{name}'"
+                                            ),
+                                        )
+                                    })?;
+                                    result.push((name.clone(), sp.clone()));
+                                }
+                            }
+                            _ => {
+                                for (name, sp) in out_map {
+                                    result.push((name, sp));
+                                }
+                            }
+                        }
+                        if result.is_empty() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::NotFound,
+                                format!("derivation '{drv_path}' produced no outputs"),
+                            ));
+                        }
+                        for (_, sp) in &result {
+                            if !daemon.is_valid_path(sp).await? {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::NotFound,
+                                    format!(
+                                        "realized output '{}' is not valid in nix-daemon",
+                                        sp.to_absolute_path()
+                                    ),
+                                ));
+                            }
+                        }
+                        Ok(result)
+                    }
+                    .await;
+                    out_results.push(res);
+                }
+                out_results
+            });
+        }
+
+        let local_store_exists = self.local_store.store_dir().exists();
+        self.tokio_rt.block_on(async {
+            let sched_targets: Vec<(StorePath, Option<BTreeSet<OutputName>>)> = targets
+                .iter()
+                .map(|(drv_path, requested_outputs)| {
+                    let req_set = requested_outputs
+                        .as_deref()
+                        .filter(|names| !names.is_empty())
+                        .map(|names| names.iter().cloned().collect());
+                    (drv_path.clone(), req_set)
+                })
+                .collect();
+
+            let batch_res = self
+                .store_io
+                .scheduler
+                .realize_derivations_batch(&sched_targets, check_mode)
+                .await;
+
+            let mut out_results = Vec::with_capacity(targets.len());
+            for ((drv_path, requested_outputs), res) in targets.iter().zip(batch_res.into_iter()) {
+                let mapped: io::Result<Vec<(OutputName, StorePath)>> = async {
+                    let _built = res?;
+                    let drv = self.store_io.scheduler.load_derivation(drv_path).await?;
+                    let mut result = Vec::new();
+                    match requested_outputs.as_deref() {
+                        Some(names) if !names.is_empty() => {
+                            for name in names {
+                                let sp = drv.outputs().get(name).ok_or_else(|| {
+                                    io::Error::new(
+                                        io::ErrorKind::NotFound,
+                                        format!("derivation '{drv_path}' has no output '{name}'"),
+                                    )
+                                })?;
+                                result.push((name.clone(), sp.clone()));
+                            }
+                        }
+                        _ => {
+                            for (name, sp) in drv.outputs().iter() {
+                                result.push((name.clone(), sp.clone()));
+                            }
+                        }
+                    }
+                    if result.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("derivation '{drv_path}' produced no outputs"),
+                        ));
+                    }
+                    if local_store_exists {
+                        for (_, sp) in &result {
+                            if self.local_store.real_path(sp).symlink_metadata().is_err() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::NotFound,
+                                    format!(
+                                        "realized output '{}' is missing on disk at '{}'",
+                                        sp.to_absolute_path(),
+                                        self.local_store.real_path(sp).display()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    Ok(result)
+                }
+                .await;
+                out_results.push(mapped);
+            }
+            out_results
         })
     }
 

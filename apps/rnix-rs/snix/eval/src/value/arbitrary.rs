@@ -44,7 +44,8 @@ impl Arbitrary for NixAttrs {
             btree_map(NixString::arbitrary(), Value::arbitrary_with(args), 0..100).prop_map(
                 |map| AttrsRep::Map {
                     attrs: map.into_iter().collect(),
-                    pos: None
+                    pos: None,
+                    sorted_keys: std::cell::OnceCell::new(),
                 }
                 .into()
             )

@@ -17,6 +17,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::ptr::{self, NonNull};
 use std::slice;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde::de::{Deserializer, Visitor};
@@ -39,7 +40,7 @@ struct NixStringInner {
     /// >> std::mem::size_of::<Option<Box<HashSet<String>>>>()
     /// 8
     /// ```
-    context: Option<Box<NixContext>>,
+    context: Option<Arc<NixContext>>,
     /// The length of the data, stored *inline in the allocation*
     length: usize,
     /// The actual data for the string itself. Will always be `length` bytes long
@@ -55,7 +56,7 @@ impl NixStringInner {
     /// 2. The offset of [`Self::length`] within the allocation, assuming the allocation starts at 0
     /// 3. The offset of the data array within the allocation, assuming the allocation starts at 0
     fn layout(len: usize) -> (Layout, usize, usize) {
-        let layout = Layout::new::<Option<Box<NixContext>>>();
+        let layout = Layout::new::<Option<Arc<NixContext>>>();
         let (layout, len_offset) = layout.extend(Layout::new::<usize>()).unwrap();
         let (layout, data_offset) = layout.extend(Layout::array::<u8>(len).unwrap()).unwrap();
         (layout, len_offset, data_offset)
@@ -75,7 +76,7 @@ impl NixStringInner {
     /// [`Self::alloc`]. The data buffer may not necessarily be initialized
     unsafe fn layout_of(this: NonNull<c_void>) -> (Layout, usize, usize) {
         unsafe {
-            let layout = Layout::new::<Option<Box<NixContext>>>();
+            let layout = Layout::new::<Option<Arc<NixContext>>>();
             let (_, len_offset) = layout.extend(Layout::new::<usize>()).unwrap();
             // SAFETY: Layouts are linear, so even though we haven't involved data at all yet, we know
             // the len_offset is a valid offset into the second field of the allocation
@@ -123,6 +124,7 @@ impl NixStringInner {
     /// [`Self::alloc`]
     unsafe fn dealloc(this: NonNull<c_void>) {
         unsafe {
+            ptr::drop_in_place(Self::context_ptr(this));
             let (layout, _, _) = Self::layout_of(this);
             // SAFETY: okay because of the safety guarantees of this method
             dealloc(this.as_ptr() as *mut u8, layout)
@@ -151,9 +153,9 @@ impl NixStringInner {
     ///
     /// This function must only be called with a pointer that has been properly initialized with
     /// [`Self::alloc`]
-    unsafe fn context_ptr(this: NonNull<c_void>) -> *mut Option<Box<NixContext>> {
+    unsafe fn context_ptr(this: NonNull<c_void>) -> *mut Option<Arc<NixContext>> {
         // SAFETY: The context is the first field in the layout of the allocation
-        this.as_ptr() as *mut Option<Box<NixContext>>
+        this.as_ptr() as *mut Option<Arc<NixContext>>
     }
 
     /// Construct a shared reference to the context value within the given Nix string pointer
@@ -166,7 +168,7 @@ impl NixStringInner {
     ///
     /// Also, all the normal Rust rules about pointer-to-reference conversion apply. See
     /// [`NonNull::as_ref`] for more.
-    unsafe fn context_ref<'a>(this: NonNull<c_void>) -> &'a Option<Box<NixContext>> {
+    unsafe fn context_ref<'a>(this: NonNull<c_void>) -> &'a Option<Arc<NixContext>> {
         unsafe { Self::context_ptr(this).as_ref().unwrap() }
     }
 
@@ -180,7 +182,7 @@ impl NixStringInner {
     ///
     /// Also, all the normal Rust rules about pointer-to-reference conversion apply. See
     /// [`NonNull::as_mut`] for more.
-    unsafe fn context_mut<'a>(this: NonNull<c_void>) -> &'a mut Option<Box<NixContext>> {
+    unsafe fn context_mut<'a>(this: NonNull<c_void>) -> &'a mut Option<Arc<NixContext>> {
         unsafe { Self::context_ptr(this).as_mut().unwrap() }
     }
 
@@ -574,7 +576,7 @@ mod arbitrary {
 const INTERN_THRESHOLD: usize = 32;
 
 impl NixString {
-    fn new(contents: &[u8], context: Option<Box<NixContext>>) -> Self {
+    fn new(contents: &[u8], context: Option<Arc<NixContext>>) -> Self {
         debug_assert!(
             !context.as_deref().is_some_and(NixContext::is_empty),
             "BUG: initialized with empty context"
@@ -593,7 +595,7 @@ impl NixString {
         Self::new_inner(contents, context)
     }
 
-    fn new_inner(contents: &[u8], context: Option<Box<NixContext>>) -> Self {
+    fn new_inner(contents: &[u8], context: Option<Arc<NixContext>>) -> Self {
         // SAFETY: We're always fully initializing a NixString here:
         //
         // 1. NixStringInner::alloc sets up the len for us
@@ -618,7 +620,7 @@ impl NixString {
     {
         Self::new(
             Self::from(new_contents).as_ref(),
-            other.context().map(|c| Box::new(c.clone())),
+            other.context_arc().cloned(),
         )
     }
 
@@ -631,9 +633,43 @@ impl NixString {
             if context.is_empty() {
                 None
             } else {
-                Some(Box::new(context))
+                Some(Arc::new(context))
             },
         )
+    }
+
+    pub(crate) fn new_context_from_arc<T>(context: Option<Arc<NixContext>>, contents: T) -> Self
+    where
+        NixString: From<T>,
+    {
+        let normalized = context.filter(|c| !c.is_empty());
+        Self::new(Self::from(contents).as_ref(), normalized)
+    }
+
+    /// Union `other` into `acc` in O(1) when either is empty or both share the same `Arc`.
+    pub(crate) fn extend_context_arc(
+        acc: &mut Option<Arc<NixContext>>,
+        other: Option<Arc<NixContext>>,
+    ) {
+        let Some(other_arc) = other else {
+            return;
+        };
+        if other_arc.is_empty() {
+            return;
+        }
+        match acc {
+            None => *acc = Some(other_arc),
+            Some(acc_arc) => {
+                if Arc::ptr_eq(acc_arc, &other_arc) {
+                    return;
+                }
+                let dst = Arc::make_mut(acc_arc);
+                match Arc::try_unwrap(other_arc) {
+                    Ok(owned) => dst.extend(owned),
+                    Err(shared) => dst.extend(shared.iter().cloned()),
+                }
+            }
+        }
     }
 
     pub fn as_bstr(&self) -> &BStr {
@@ -683,15 +719,18 @@ impl NixString {
         let mut s = self.to_vec();
         s.extend(&(***other));
 
-        let context = [self.context(), other.context()]
-            .into_iter()
-            .flatten()
-            .fold(NixContext::new(), |mut acc_ctx, new_ctx| {
-                // TODO: consume new_ctx?
-                acc_ctx.extend(new_ctx.iter().cloned());
-                acc_ctx
-            });
-        Self::new_context_from(context, s)
+        let mut context = self.context_arc().cloned();
+        Self::extend_context_arc(&mut context, other.context_arc().cloned());
+        Self::new_context_from_arc(context, s)
+    }
+
+    pub(crate) fn context_arc(&self) -> Option<&Arc<NixContext>> {
+        let context = unsafe { NixStringInner::context_ref(self.0).as_ref() };
+        debug_assert!(
+            !context.is_some_and(|c| c.is_empty()),
+            "BUG: empty context"
+        );
+        context
     }
 
     pub(crate) fn context(&self) -> Option<&NixContext> {
@@ -710,7 +749,7 @@ impl NixString {
         context
     }
 
-    pub(crate) fn context_mut(&mut self) -> &mut Option<Box<NixContext>> {
+    pub(crate) fn context_mut(&mut self) -> &mut Option<Arc<NixContext>> {
         // SAFETY: There's no way to construct an uninitialized or invalid NixString (see the SAFETY
         // comment in `new`).
         //
@@ -761,10 +800,16 @@ impl NixString {
         self.context().is_some()
     }
 
+    /// This clears the context of the string, returning the shared `Arc<NixContext>`.
+    pub(crate) fn take_context_arc(&mut self) -> Option<Arc<NixContext>> {
+        self.context_mut().take()
+    }
+
     /// This clears the context of the string, returning
     /// the removed dependency tracking information.
     pub fn take_context(&mut self) -> Option<Box<NixContext>> {
-        self.context_mut().take()
+        self.take_context_arc()
+            .map(|arc| Box::new(Arc::unwrap_or_clone(arc)))
     }
 
     /// This clears the context of that string, losing

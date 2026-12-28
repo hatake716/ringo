@@ -175,11 +175,14 @@ impl Bwrap {
         // Pass all bwrap options via `--args <fd>` (NUL-separated) to prevent `E2BIG` on large closures.
         let args_file_path = self.host_workdir.join("bwrap.args");
         {
-            let mut f = fs::File::create(&args_file_path)?;
+            let total_bytes: usize = self.args.iter().map(|a| a.as_bytes().len() + 1).sum();
+            let mut buf = Vec::with_capacity(total_bytes);
             for arg in &self.args {
-                f.write_all(arg.as_bytes())?;
-                f.write_all(b"\0")?;
+                buf.extend_from_slice(arg.as_bytes());
+                buf.push(0);
             }
+            let mut f = fs::File::create(&args_file_path)?;
+            f.write_all(&buf)?;
             f.flush()?;
         }
         let args_file = fs::File::open(&args_file_path)?;
@@ -381,17 +384,14 @@ impl Bwrap {
                 Mount::ReadOnlyInput {
                     host_src,
                     guest_dest,
+                    symlink_target,
                 } => {
-                    if let Ok(meta) = fs::symlink_metadata(host_src)
-                        && meta.file_type().is_symlink()
-                    {
-                        if let Ok(target) = fs::read_link(host_src) {
-                            args.extend([
-                                "--symlink".into(),
-                                target.into_os_string(),
-                                guest_dest.clone().into_os_string(),
-                            ]);
-                        }
+                    if let Some(target) = symlink_target {
+                        args.extend([
+                            "--symlink".into(),
+                            target.clone().into_os_string(),
+                            guest_dest.clone().into_os_string(),
+                        ]);
                     } else {
                         args.extend([
                             "--ro-bind".into(),

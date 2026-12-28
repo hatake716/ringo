@@ -7,14 +7,15 @@ use bstr::{ByteSlice, ByteVec};
 use builtin_macros::builtins;
 use genawaiter::rc::Gen;
 use regex::Regex;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::cmp::{self, Ordering};
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::vm::generators::{self, GenCo};
 use crate::warnings::WarningKind;
@@ -313,10 +314,7 @@ mod pure_builtins {
     ) -> Result<Value, ErrorKind> {
         let mut separator = separator.to_contextful_str()?;
 
-        let mut context = NixContext::new();
-        if let Some(sep_context) = separator.take_context() {
-            context.extend(*sep_context)
-        }
+        let mut context: Option<Arc<NixContext>> = separator.take_context_arc();
         let list = list.to_list()?;
         let mut res = BString::default();
         for (i, val) in list.into_iter().enumerate() {
@@ -335,12 +333,10 @@ mod pure_builtins {
                 .await
             );
             res.push_str(&s);
-            if let Some(other_context) = s.take_context() {
-                context.extend(*other_context);
-            }
+            NixString::extend_context_arc(&mut context, s.take_context_arc());
         }
         // FIXME: pass immediately the string res.
-        Ok(NixString::new_context_from(context, res).into())
+        Ok(NixString::new_context_from_arc(context, res).into())
     }
 
     #[builtin("deepSeq")]
@@ -563,7 +559,7 @@ mod pure_builtins {
         let operator = attrs.select_required("operator")?;
 
         let mut res = Vec::new();
-        let mut done_keys: Vec<Value> = vec![];
+        let mut done_keys = GenericClosureKeys::default();
 
         while let Some(val) = work_set.pop_front() {
             let val = generators::request_force(&co, val).await;
@@ -571,7 +567,7 @@ mod pure_builtins {
             let key = attrs.select_required("key")?;
 
             let value_missing =
-                try_cek_to_value!(bgc_insert_key(&co, key.clone(), &mut done_keys).await?);
+                try_cek_to_value!(done_keys.insert(&co, key.clone()).await?);
 
             if !value_missing {
                 continue;
@@ -1178,16 +1174,50 @@ mod pure_builtins {
         let mut to_cache: Vec<Option<NixString>> = vec![None; to_list.len()];
 
         let mut string = s.to_contextful_str()?;
+        let mut context: Option<Arc<NixContext>> = string.take_context_arc();
+
+        if from_strs.is_empty() {
+            return Ok(Value::from(NixString::new_context_from_arc(
+                context,
+                string.as_bytes(),
+            )));
+        }
+
+        // Fast path: when no pattern is empty, Aho-Corasick LeftmostFirst matches Nix semantics
+        // (leftmost start position, earliest pattern in `from` on ties) in O(|S| + sum|from_i|).
+        if !from_strs.iter().any(|p| p.is_empty()) {
+            let ac = aho_corasick::AhoCorasick::builder()
+                .match_kind(aho_corasick::MatchKind::LeftmostFirst)
+                .build(from_strs.iter().map(|p| p.as_bytes()))
+                .map_err(|e| ErrorKind::SnixError(std::sync::Arc::new(e)))?;
+
+            let hay = string.as_bytes();
+            let mut res = BString::default();
+            let mut last_end = 0usize;
+            for mat in ac.find_iter(hay) {
+                res.push_str(&hay[last_end..mat.start()]);
+                let idx = mat.pattern().as_usize();
+                if to_cache[idx].is_none() {
+                    let forced =
+                        try_value!(generators::request_force(&co, to_list[idx].clone()).await);
+                    let mut to_s = forced.to_contextful_str()?;
+                    NixString::extend_context_arc(&mut context, to_s.take_context_arc());
+                    to_cache[idx] = Some(to_s);
+                }
+                res.push_str(to_cache[idx].as_ref().unwrap());
+                last_end = mat.end();
+            }
+            if last_end == 0 {
+                return Ok(Value::from(NixString::new_context_from_arc(context, hay)));
+            }
+            res.push_str(&hay[last_end..]);
+            return Ok(Value::from(NixString::new_context_from_arc(context, res)));
+        }
 
         let mut res = BString::default();
 
         let mut i: usize = 0;
         let mut empty_string_replace = false;
-        let mut context = NixContext::new();
-
-        if let Some(string_context) = string.take_context() {
-            context.extend(*string_context);
-        }
 
         'outer: while i < string.len() {
             for (idx, from_s) in from_strs.iter().enumerate() {
@@ -1207,9 +1237,7 @@ mod pure_builtins {
                         let forced =
                             try_value!(generators::request_force(&co, to_list[idx].clone()).await);
                         let mut to_s = forced.to_contextful_str()?;
-                        if let Some(to_ctx) = to_s.take_context() {
-                            context.extend(*to_ctx);
-                        }
+                        NixString::extend_context_arc(&mut context, to_s.take_context_arc());
                         to_cache[idx] = Some(to_s);
                     }
                     let to_s = to_cache[idx].as_ref().unwrap();
@@ -1240,9 +1268,7 @@ mod pure_builtins {
                     let forced =
                         try_value!(generators::request_force(&co, to_list[idx].clone()).await);
                     let mut to_s = forced.to_contextful_str()?;
-                    if let Some(to_ctx) = to_s.take_context() {
-                        context.extend(*to_ctx);
-                    }
+                    NixString::extend_context_arc(&mut context, to_s.take_context_arc());
                     to_cache[idx] = Some(to_s);
                 }
                 let to_s = to_cache[idx].as_ref().unwrap();
@@ -1251,7 +1277,7 @@ mod pure_builtins {
             }
         }
 
-        Ok(Value::from(NixString::new_context_from(context, res)))
+        Ok(Value::from(NixString::new_context_from_arc(context, res)))
     }
 
     #[builtin("seq")]
@@ -1331,47 +1357,95 @@ mod pure_builtins {
     #[builtin("sort")]
     async fn builtin_sort(co: GenCo, comparator: Value, list: Value) -> Result<Value, ErrorKind> {
         let list = list.to_list()?;
-        let mut len = list.len();
+        let len = list.len();
+        if len <= 1 {
+            return Ok(Value::List(list));
+        }
         let mut data = list.into_inner();
 
-        // Asynchronous sorting algorithm in which the comparator can make use of
-        // VM requests (required as `builtins.sort` uses comparators written in
-        // Nix).
-        //
-        // This is a simple, optimised bubble sort implementation. The choice of
-        // algorithm is constrained by the comparator in Nix not being able to
-        // yield equality, and us being unable to use the standard library
-        // implementation of sorting (which is a lot longer, but a lot more
-        // efficient) here.
-        // TODO(amjoseph): Investigate potential impl in Nix code, or Snix bytecode.
-        loop {
-            let mut new_len = 0;
-            for i in 1..len {
-                if try_value!(
-                    generators::request_force(
+        // Bottom-up natural-run stable merge sort: O(n) on already-sorted input and O(n log n)
+        // worst-case VM comparator calls. Always picks `left` on ties to match Nix stability.
+        let mut runs: Vec<usize> = Vec::with_capacity((len / 4).max(4));
+        runs.push(0);
+        let mut i = 1usize;
+        while i < len {
+            let right_less = try_value!(
+                generators::request_force(
+                    &co,
+                    generators::request_call_with(
                         &co,
-                        generators::request_call_with(
-                            &co,
-                            comparator.clone(),
-                            [data[i].clone(), data[i - 1].clone()],
-                        )
-                        .await,
+                        comparator.clone(),
+                        [data[i].clone(), data[i - 1].clone()],
                     )
-                    .await
+                    .await,
                 )
-                .as_bool()
-                .context("evaluating comparator in `builtins.sort`")?
-                {
-                    data.swap(i, i - 1);
-                    new_len = i;
+                .await
+            )
+            .as_bool()
+            .context("evaluating comparator in `builtins.sort`")?;
+            if right_less {
+                runs.push(i);
+            }
+            i += 1;
+        }
+        runs.push(len);
+
+        if runs.len() > 2 {
+            let mut scratch: Vec<Value> = Vec::with_capacity(len);
+            let mut next_runs: Vec<usize> = Vec::with_capacity(runs.len() / 2 + 2);
+            while runs.len() > 2 {
+                scratch.clear();
+                next_runs.clear();
+                next_runs.push(0);
+                let num_runs = runs.len() - 1;
+                let mut r = 0usize;
+                while r + 1 < num_runs {
+                    let lo = runs[r];
+                    let mid = runs[r + 1];
+                    let hi = runs[r + 2];
+                    let mut li = lo;
+                    let mut ri = mid;
+                    while li < mid && ri < hi {
+                        let right_less = try_value!(
+                            generators::request_force(
+                                &co,
+                                generators::request_call_with(
+                                    &co,
+                                    comparator.clone(),
+                                    [data[ri].clone(), data[li].clone()],
+                                )
+                                .await,
+                            )
+                            .await
+                        )
+                        .as_bool()
+                        .context("evaluating comparator in `builtins.sort`")?;
+                        if right_less {
+                            scratch.push(data[ri].clone());
+                            ri += 1;
+                        } else {
+                            scratch.push(data[li].clone());
+                            li += 1;
+                        }
+                    }
+                    if li < mid {
+                        scratch.extend(data[li..mid].iter().cloned());
+                    }
+                    if ri < hi {
+                        scratch.extend(data[ri..hi].iter().cloned());
+                    }
+                    next_runs.push(hi);
+                    r += 2;
                 }
+                if r < num_runs {
+                    let lo = runs[r];
+                    let hi = runs[r + 1];
+                    scratch.extend(data[lo..hi].iter().cloned());
+                    next_runs.push(hi);
+                }
+                std::mem::swap(&mut data, &mut scratch);
+                std::mem::swap(&mut runs, &mut next_runs);
             }
-
-            if new_len == 0 {
-                break;
-            }
-
-            len = new_len;
         }
 
         Ok(Value::List(data.into()))
@@ -1744,37 +1818,103 @@ mod pure_builtins {
     }
 }
 
-/// Internal helper function for genericClosure, determining whether a
-/// value has been seen before using Nix `<` ordering semantics (`nix_cmp_ordering`).
-async fn bgc_insert_key(
-    co: &GenCo,
-    key: Value,
-    done: &mut Vec<Value>,
-) -> Result<Result<bool, CatchableErrorKind>, ErrorKind> {
-    let span = generators::request_span(co).await;
-    let key = generators::request_force(co, key).await;
-    if let Value::Catchable(c) = key {
-        return Ok(Err(*c));
-    }
+/// Key set for `builtins.genericClosure` using O(1) hash sets for strings, paths, and
+/// integer-only keys (falling back seamlessly when floats appear so `1 == 1.0` holds), plus
+/// chunked sorted blocks for arbitrary comparable Nix values.
+#[derive(Default)]
+struct GenericClosureKeys {
+    strings: FxHashSet<NixString>,
+    paths: FxHashSet<Box<Path>>,
+    ints: Option<FxHashSet<i64>>,
+    other: Vec<Vec<Value>>,
+}
 
-    let mut low = 0usize;
-    let mut high = done.len();
-    while low < high {
-        let mid = low + (high - low) / 2;
-        let cmp = try_cek!(
-            key.clone()
-                .nix_cmp_ordering_ref(done[mid].clone(), co, span)
-                .await?
-        );
-        match cmp {
-            Ordering::Equal => return Ok(Ok(false)),
-            Ordering::Less => high = mid,
-            Ordering::Greater => low = mid + 1,
+impl GenericClosureKeys {
+    const BLOCK_MAX: usize = 64;
+
+    async fn insert(
+        &mut self,
+        co: &GenCo,
+        key: Value,
+    ) -> Result<Result<bool, CatchableErrorKind>, ErrorKind> {
+        let span = generators::request_span(co).await;
+        let key = generators::request_force(co, key).await;
+        match key {
+            Value::Catchable(c) => Ok(Err(*c)),
+            Value::String(s) => Ok(Ok(self.strings.insert(s))),
+            Value::Path(p) => Ok(Ok(self.paths.insert((*p).into_boxed_path()))),
+            Value::Integer(n) if self.ints.is_some() || !self.has_float_mode() => {
+                let set = self.ints.get_or_insert_with(FxHashSet::default);
+                Ok(Ok(set.insert(n)))
+            }
+            other_key => {
+                // Migrate previously inserted ints into `other` so mixed comparisons (`1 == 1.0`,
+                // type errors) match Nix semantics identically.
+                if let Some(ints) = self.ints.take() {
+                    let mut migrated: Vec<i64> = ints.into_iter().collect();
+                    migrated.sort_unstable();
+                    for chunk in migrated.chunks(Self::BLOCK_MAX) {
+                        self.other
+                            .push(chunk.iter().map(|&v| Value::Integer(v)).collect());
+                    }
+                }
+                self.insert_other(co, span, other_key).await
+            }
         }
     }
 
-    done.insert(low, key);
-    Ok(Ok(true))
+    fn has_float_mode(&self) -> bool {
+        !self.other.is_empty()
+    }
+
+    async fn insert_other(
+        &mut self,
+        co: &GenCo,
+        span: codemap::Span,
+        key: Value,
+    ) -> Result<Result<bool, CatchableErrorKind>, ErrorKind> {
+        if self.other.is_empty() {
+            self.other.push(vec![key]);
+            return Ok(Ok(true));
+        }
+
+        // Binary-search which sorted block could contain `key`.
+        let mut blo = 0usize;
+        let mut bhi = self.other.len();
+        while blo < bhi {
+            let mid = blo + (bhi - blo) / 2;
+            let last = self.other[mid].last().unwrap().clone();
+            let cmp = try_cek!(key.clone().nix_cmp_ordering_ref(last, co, span).await?);
+            match cmp {
+                Ordering::Equal => return Ok(Ok(false)),
+                Ordering::Less => bhi = mid,
+                Ordering::Greater => blo = mid + 1,
+            }
+        }
+        let bidx = blo.min(self.other.len() - 1);
+        let block = &mut self.other[bidx];
+        let mut low = 0usize;
+        let mut high = block.len();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let cmp = try_cek!(
+                key.clone()
+                    .nix_cmp_ordering_ref(block[mid].clone(), co, span)
+                    .await?
+            );
+            match cmp {
+                Ordering::Equal => return Ok(Ok(false)),
+                Ordering::Less => high = mid,
+                Ordering::Greater => low = mid + 1,
+            }
+        }
+        block.insert(low, key);
+        if block.len() > Self::BLOCK_MAX * 2 {
+            let right = block.split_off(Self::BLOCK_MAX);
+            self.other.insert(bidx + 1, right);
+        }
+        Ok(Ok(true))
+    }
 }
 
 /// The set of standard pure builtins in Nix, mostly concerned with

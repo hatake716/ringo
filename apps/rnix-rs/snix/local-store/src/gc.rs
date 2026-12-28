@@ -211,6 +211,9 @@ impl LocalNixStore {
                             .map(|r| r.nar_size)
                             .unwrap_or(0);
                         if self.db.delete_valid_path(&sp)? {
+                            let digest = *sp.digest();
+                            self.node_cache.lock().pop(&digest);
+                            self.meta_cache.lock().pop(&digest);
                             let disk_path = self.real_path(&sp);
                             let _ = make_writable_and_remove(&disk_path);
                             bytes_freed += nar_size;

@@ -7,8 +7,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use lru::LruCache;
 
 use bytes::Bytes;
 use futures::stream::BoxStream;
@@ -624,8 +627,8 @@ pub struct DaemonPathInfoService {
     local_store: Arc<LocalNixStore>,
     blob_engine: Arc<dyn BlobEngine>,
     directory_service: Arc<dyn DirectoryService>,
-    cache: RwLock<HashMap<[u8; 20], PathInfo>>,
-    meta_cache: RwLock<HashMap<[u8; 20], PathMetadata>>,
+    cache: parking_lot::Mutex<LruCache<[u8; 20], PathInfo>>,
+    meta_cache: parking_lot::Mutex<LruCache<[u8; 20], PathMetadata>>,
     disk_index: RwLock<Option<HashMap<[u8; 20], StorePath>>>,
 }
 
@@ -641,27 +644,23 @@ impl DaemonPathInfoService {
             local_store,
             blob_engine,
             directory_service,
-            cache: RwLock::new(HashMap::new()),
-            meta_cache: RwLock::new(HashMap::new()),
+            cache: parking_lot::Mutex::new(LruCache::new(
+                NonZeroUsize::new(MAX_DAEMON_PATH_INFO_CACHE).unwrap(),
+            )),
+            meta_cache: parking_lot::Mutex::new(LruCache::new(
+                NonZeroUsize::new(MAX_DAEMON_META_CACHE).unwrap(),
+            )),
             disk_index: RwLock::new(None),
         }
     }
 
     fn insert_cache(&self, pi: PathInfo) {
         self.insert_meta_cache(pi.metadata());
-        let mut cache = self.cache.write();
-        if cache.len() >= MAX_DAEMON_PATH_INFO_CACHE {
-            cache.clear();
-        }
-        cache.insert(*pi.store_path.digest(), pi);
+        self.cache.lock().put(*pi.store_path.digest(), pi);
     }
 
     fn insert_meta_cache(&self, meta: PathMetadata) {
-        let mut mc = self.meta_cache.write();
-        if mc.len() >= MAX_DAEMON_META_CACHE {
-            mc.clear();
-        }
-        mc.insert(*meta.store_path.digest(), meta);
+        self.meta_cache.lock().put(*meta.store_path.digest(), meta);
     }
 
     fn resolve_store_path_from_disk_index(&self, digest: &[u8; 20], force_rescan: bool) -> Option<StorePath> {
@@ -783,7 +782,7 @@ impl DaemonPathInfoService {
 #[async_trait]
 impl PathInfoService for DaemonPathInfoService {
     async fn get(&self, digest: [u8; 20]) -> Result<Option<PathInfo>, PathInfoError> {
-        if let Some(cached) = self.cache.read().get(&digest).cloned() {
+        if let Some(cached) = self.cache.lock().get(&digest).cloned() {
             return Ok(Some(cached));
         }
         let Some(sp) = self.resolve_candidate_store_path(digest).await? else {
@@ -793,10 +792,10 @@ impl PathInfoService for DaemonPathInfoService {
     }
 
     async fn get_metadata(&self, digest: [u8; 20]) -> Result<Option<PathMetadata>, PathInfoError> {
-        if let Some(cached) = self.meta_cache.read().get(&digest).cloned() {
+        if let Some(cached) = self.meta_cache.lock().get(&digest).cloned() {
             return Ok(Some(cached));
         }
-        if let Some(cached) = self.cache.read().get(&digest).cloned() {
+        if let Some(cached) = self.cache.lock().get(&digest).cloned() {
             return Ok(Some(cached.metadata()));
         }
         let Some(sp) = self.resolve_candidate_store_path(digest).await? else {
@@ -824,7 +823,7 @@ impl PathInfoService for DaemonPathInfoService {
     }
 
     async fn has(&self, digest: [u8; 20]) -> Result<bool, PathInfoError> {
-        if self.meta_cache.read().contains_key(&digest) || self.cache.read().contains_key(&digest) {
+        if self.meta_cache.lock().contains(&digest) || self.cache.lock().contains(&digest) {
             return Ok(true);
         }
         if let Ok(opt) = self.daemon.query_path_from_hash_part(&digest).await {

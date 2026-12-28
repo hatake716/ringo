@@ -4,6 +4,7 @@
 {
   lib,
   rustPlatform,
+  fastCrane ? null,
   pkg-config,
   protobuf,
   cmake,
@@ -24,6 +25,11 @@
 let
   srcDir = ../apps/rnix-rs/snix;
   version = "2.28.0-rnix";
+  lockFile = ../apps/rnix-rs/snix/Cargo.lock;
+  src = lib.fileset.toSource {
+    root = srcDir;
+    fileset = lib.fileset.difference srcDir (lib.fileset.maybeMissing (srcDir + "/target"));
+  };
   nixCompatAliases = [
     "nix"
     "nix-build"
@@ -41,28 +47,6 @@ let
     "nixos-option"
     "nixos-version"
   ];
-in
-rustPlatform.buildRustPackage {
-  pname = "rnix";
-  inherit version;
-
-  src = lib.fileset.toSource {
-    root = srcDir;
-    fileset = lib.fileset.difference srcDir (lib.fileset.maybeMissing (srcDir + "/target"));
-  };
-
-  cargoLock = {
-    lockFile = ../apps/rnix-rs/snix/Cargo.lock;
-  };
-
-  cargoBuildFlags = [
-    "-p"
-    "rnix-cli"
-  ];
-  cargoTestFlags = [
-    "-p"
-    "rnix-cli"
-  ];
 
   nativeBuildInputs = [
     pkg-config
@@ -79,19 +63,13 @@ rustPlatform.buildRustPackage {
     zlib
   ];
 
-  dontUseCmakeConfigure = true;
-
-  env = {
+  commonEnv = {
     SNIX_BUILD_SANDBOX_SHELL = "${busybox-sandbox-shell}/bin/busybox";
+    CARGO_PROFILE_RELEASE_LTO = "thin";
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1";
   };
 
-  preBuild = ''
-    mkdir -p "$TMPDIR/proto-root"
-    ln -sfn "$PWD" "$TMPDIR/proto-root/snix"
-    export PROTO_ROOT="$TMPDIR/proto-root"
-  '';
-
-  preCheck = ''
+  protoSetup = ''
     mkdir -p "$TMPDIR/proto-root"
     ln -sfn "$PWD" "$TMPDIR/proto-root/snix"
     export PROTO_ROOT="$TMPDIR/proto-root"
@@ -152,7 +130,6 @@ rustPlatform.buildRustPackage {
     EOF
   '';
 
-  doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck
     test -x "$out/bin/rnix"
@@ -188,4 +165,104 @@ rustPlatform.buildRustPackage {
     mainProgram = "rnix";
     priority = 4;
   };
-}
+in
+if fastCrane != null && fastCrane.hasCrane then
+  let
+    craneLib = fastCrane.craneLib;
+    cargoVendorDir = craneLib.vendorCargoDeps {
+      cargoLock = lockFile;
+    };
+    cargoArtifacts = craneLib.buildDepsOnly {
+      pname = "rnix-deps";
+      inherit
+        version
+        src
+        cargoVendorDir
+        nativeBuildInputs
+        buildInputs
+        ;
+      cargoLock = lockFile;
+      cargoExtraArgs = "--locked -p rnix-cli";
+      dontUseCmakeConfigure = true;
+      doCheck = false;
+      env = commonEnv;
+      preBuild = protoSetup;
+    };
+  in
+  craneLib.buildPackage {
+    pname = "rnix";
+    inherit
+      version
+      src
+      cargoVendorDir
+      cargoArtifacts
+      nativeBuildInputs
+      buildInputs
+      postInstall
+      installCheckPhase
+      meta
+      ;
+    cargoLock = lockFile;
+    cargoExtraArgs = "--locked -p rnix-cli";
+    dontUseCmakeConfigure = true;
+    doCheck = false;
+    doInstallCheck = true;
+    env = commonEnv;
+    preBuild = protoSetup;
+    preCheck = protoSetup;
+    passthru = {
+      cargoDepsArtifacts = cargoArtifacts;
+      tests = {
+        unit = craneLib.cargoTest {
+          pname = "rnix";
+          inherit
+            version
+            src
+            cargoVendorDir
+            cargoArtifacts
+            nativeBuildInputs
+            buildInputs
+            meta
+            ;
+          cargoLock = lockFile;
+          cargoExtraArgs = "--locked -p rnix-cli";
+          dontUseCmakeConfigure = true;
+          env = commonEnv;
+          preBuild = protoSetup;
+          preCheck = protoSetup;
+        };
+      };
+    };
+  }
+else
+  rustPlatform.buildRustPackage {
+    pname = "rnix";
+    inherit
+      version
+      src
+      nativeBuildInputs
+      buildInputs
+      postInstall
+      installCheckPhase
+      meta
+      ;
+
+    cargoLock = {
+      inherit lockFile;
+    };
+
+    cargoBuildFlags = [
+      "-p"
+      "rnix-cli"
+    ];
+    cargoTestFlags = [
+      "-p"
+      "rnix-cli"
+    ];
+
+    dontUseCmakeConfigure = true;
+    env = commonEnv;
+    preBuild = protoSetup;
+    preCheck = protoSetup;
+    doInstallCheck = true;
+  }

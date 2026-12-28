@@ -8,6 +8,7 @@ rust-version.workspace = true
 name = "snix_eval"
 
 [dependencies]
+aho-corasick.workspace = true
 builtin-macros = { path = "./builtin-macros", package = "snix-eval-builtin-macros" }
 bytes.workspace = true
 bstr = { workspace = true, features = ["serde"] }

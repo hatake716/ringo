@@ -11,6 +11,9 @@ pub enum DiskTransferMode {
     /// `src_path` is a disposable staging tree (build scratch / temp NAR extract) that
     /// may be canonicalized in-place and atomically `rename()`d into the store.
     Move,
+    /// `src_path` is a disposable staging tree that has ALREADY been canonicalized in-place
+    /// (e.g. during NAR scan/hashing). Still falls back to copy+canonicalize on `EXDEV`.
+    MovePreCanonicalized,
     /// `src_path` is a live source path (e.g. `/etc/nixos`) that MUST NOT be mutated or moved;
     /// stream-copy into a temporary staging path in the store, canonicalize, and `rename()`.
     Copy,

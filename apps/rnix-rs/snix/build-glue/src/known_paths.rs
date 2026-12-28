@@ -76,7 +76,7 @@ impl KnownPaths {
         drv_name: &StorePathName,
         drv: DerivationBuilder,
     ) -> Result<&Derivation, Error> {
-        let drv = drv.build(drv_name, &*self)?;
+        let (drv, hash_derivation_modulo) = drv.build_with_hdm(drv_name, &*self)?;
 
         // If the derivation is a fake derivation (builtin:fetchurl),
         // synthesize a [Fetch] and add it to the fetches, too.
@@ -91,13 +91,6 @@ impl KnownPaths {
                 debug_assert!(self.derivations.contains_key(input_drv_path));
             }
         }
-
-        // compute the hash derivation modulo (unless floating CA / impure / deferred)
-        let hash_derivation_modulo = if drv.is_deferred_hdm() {
-            None
-        } else {
-            Some(drv.hash_derivation_modulo(&*self)?)
-        };
 
         // For all output paths, update our lookup table.
         // We only write into the lookup table once.

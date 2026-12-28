@@ -6,6 +6,7 @@
 //! Due to this, construction and management of attribute sets has
 //! some peculiarities that are encapsulated within this module.
 use std::borrow::Borrow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, hash_map};
 use std::iter::FromIterator;
 use std::rc::Rc;
@@ -31,7 +32,10 @@ static VALUE: LazyLock<NixString> = LazyLock::new(|| "value".into());
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Debug, Deserialize, Default)]
+const OVERLAY_MIN_BASE_LEN: usize = 32;
+const OVERLAY_MAX_DEPTH: u8 = 8;
+
+#[derive(Debug, Deserialize, Default)]
 pub(super) enum AttrsRep {
     #[default]
     Empty,
@@ -41,6 +45,19 @@ pub(super) enum AttrsRep {
 
         #[serde(skip)]
         pos: Option<Box<FxHashMap<NixString, Span>>>,
+
+        #[serde(skip)]
+        sorted_keys: OnceCell<Box<[NixString]>>,
+    },
+
+    /// Bounded persistent overlay representing `base // delta` without cloning a large shared `base`.
+    #[serde(skip)]
+    Overlay {
+        base: Rc<AttrsRep>,
+        delta: FxHashMap<NixString, Value>,
+        delta_pos: Option<Box<FxHashMap<NixString, Span>>>,
+        len: usize,
+        depth: u8,
     },
 
     /// Warning: this represents a **two**-attribute attrset, with
@@ -49,26 +66,215 @@ pub(super) enum AttrsRep {
     KV { name: Value, value: Value },
 }
 
+impl Clone for AttrsRep {
+    fn clone(&self) -> Self {
+        match self {
+            AttrsRep::Empty => AttrsRep::Empty,
+            AttrsRep::Map { attrs, pos, .. } => AttrsRep::Map {
+                attrs: attrs.clone(),
+                pos: pos.clone(),
+                sorted_keys: OnceCell::new(),
+            },
+            AttrsRep::Overlay {
+                base,
+                delta,
+                delta_pos,
+                len,
+                depth,
+            } => AttrsRep::Overlay {
+                base: Rc::clone(base),
+                delta: delta.clone(),
+                delta_pos: delta_pos.clone(),
+                len: *len,
+                depth: *depth,
+            },
+            AttrsRep::KV { name, value } => AttrsRep::KV {
+                name: name.clone(),
+                value: value.clone(),
+            },
+        }
+    }
+}
+
 impl AttrsRep {
     fn select(&self, key: &BStr) -> Option<&Value> {
-        match self {
-            AttrsRep::Empty => None,
-
-            AttrsRep::KV { name, value } => match &**key {
-                b"name" => Some(name),
-                b"value" => Some(value),
-                _ => None,
-            },
-
-            AttrsRep::Map { attrs, .. } => attrs.get(key),
+        let mut cur = self;
+        loop {
+            match cur {
+                AttrsRep::Empty => return None,
+                AttrsRep::KV { name, value } => {
+                    return match &**key {
+                        b"name" => Some(name),
+                        b"value" => Some(value),
+                        _ => None,
+                    };
+                }
+                AttrsRep::Map { attrs, .. } => return attrs.get(key),
+                AttrsRep::Overlay { base, delta, .. } => {
+                    if let Some(val) = delta.get(key) {
+                        return Some(val);
+                    }
+                    cur = base.as_ref();
+                }
+            }
         }
     }
 
     fn contains(&self, key: &BStr) -> bool {
+        let mut cur = self;
+        loop {
+            match cur {
+                AttrsRep::Empty => return false,
+                AttrsRep::KV { .. } => return key == "name" || key == "value",
+                AttrsRep::Map { attrs, .. } => return attrs.contains_key(key),
+                AttrsRep::Overlay { base, delta, .. } => {
+                    if delta.contains_key(key) {
+                        return true;
+                    }
+                    cur = base.as_ref();
+                }
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
         match self {
-            AttrsRep::Empty => false,
-            AttrsRep::KV { .. } => key == "name" || key == "value",
-            AttrsRep::Map { attrs, .. } => attrs.contains_key(key),
+            AttrsRep::Map { attrs, .. } => attrs.len(),
+            AttrsRep::Overlay { len, .. } => *len,
+            AttrsRep::Empty => 0,
+            AttrsRep::KV { .. } => 2,
+        }
+    }
+
+    fn overlay_depth(&self) -> u8 {
+        match self {
+            AttrsRep::Overlay { depth, .. } => *depth,
+            _ => 0,
+        }
+    }
+
+    fn get_attr_pos(&self, key: &BStr) -> Option<Span> {
+        let mut cur = self;
+        loop {
+            match cur {
+                AttrsRep::Map { pos, .. } => return pos.as_ref()?.get(key).copied(),
+                AttrsRep::Overlay {
+                    base,
+                    delta,
+                    delta_pos,
+                    ..
+                } => {
+                    if delta.contains_key(key) {
+                        return delta_pos.as_ref()?.get(key).copied();
+                    }
+                    cur = base.as_ref();
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn collect_refs(&self) -> Vec<(&NixString, &Value)> {
+        let mut out = Vec::with_capacity(self.len());
+        let mut seen = FxHashSet::with_capacity_and_hasher(self.len(), rustc_hash::FxBuildHasher);
+        let mut cur = self;
+        loop {
+            match cur {
+                AttrsRep::Empty => break,
+                AttrsRep::KV { name, value } => {
+                    if seen.insert(&*NAME) {
+                        out.push((&*NAME, name));
+                    }
+                    if seen.insert(&*VALUE) {
+                        out.push((&*VALUE, value));
+                    }
+                    break;
+                }
+                AttrsRep::Map { attrs, .. } => {
+                    for (k, v) in attrs {
+                        if seen.insert(k) {
+                            out.push((k, v));
+                        }
+                    }
+                    break;
+                }
+                AttrsRep::Overlay { base, delta, .. } => {
+                    for (k, v) in delta {
+                        if seen.insert(k) {
+                            out.push((k, v));
+                        }
+                    }
+                    cur = base.as_ref();
+                }
+            }
+        }
+        out
+    }
+
+    fn flatten_owned(&self) -> (FxHashMap<NixString, Value>, Option<Box<FxHashMap<NixString, Span>>>) {
+        let mut chain = Vec::new();
+        let mut cur = self;
+        loop {
+            chain.push(cur);
+            match cur {
+                AttrsRep::Overlay { base, .. } => cur = base.as_ref(),
+                _ => break,
+            }
+        }
+        let mut attrs = FxHashMap::with_capacity_and_hasher(self.len(), rustc_hash::FxBuildHasher);
+        let mut pos: Option<Box<FxHashMap<NixString, Span>>> = None;
+        for layer in chain.into_iter().rev() {
+            match layer {
+                AttrsRep::Empty => {}
+                AttrsRep::KV { name, value } => {
+                    attrs.insert(NAME.clone(), name.clone());
+                    attrs.insert(VALUE.clone(), value.clone());
+                    if let Some(ref mut p) = pos {
+                        p.remove(NAME.as_bstr());
+                        p.remove(VALUE.as_bstr());
+                    }
+                }
+                AttrsRep::Map {
+                    attrs: m, pos: mp, ..
+                } => {
+                    for (k, v) in m {
+                        attrs.insert(k.clone(), v.clone());
+                    }
+                    if let Some(ref mut p) = pos {
+                        for k in m.keys() {
+                            p.remove(k);
+                        }
+                    }
+                    if let Some(mp) = mp {
+                        let p = pos.get_or_insert_with(|| Box::new(FxHashMap::default()));
+                        p.extend(mp.iter().map(|(k, &s)| (k.clone(), s)));
+                    }
+                }
+                AttrsRep::Overlay {
+                    delta, delta_pos, ..
+                } => {
+                    for (k, v) in delta {
+                        attrs.insert(k.clone(), v.clone());
+                    }
+                    if let Some(ref mut p) = pos {
+                        for k in delta.keys() {
+                            p.remove(k);
+                        }
+                    }
+                    if let Some(dp) = delta_pos {
+                        let p = pos.get_or_insert_with(|| Box::new(FxHashMap::default()));
+                        p.extend(dp.iter().map(|(k, &s)| (k.clone(), s)));
+                    }
+                }
+            }
+        }
+        (attrs, pos.filter(|p| !p.is_empty()))
+    }
+
+    fn into_map_parts(self) -> (FxHashMap<NixString, Value>, Option<Box<FxHashMap<NixString, Span>>>) {
+        match self {
+            AttrsRep::Map { attrs, pos, .. } => (attrs, pos),
+            other => other.flatten_owned(),
         }
     }
 }
@@ -98,6 +304,7 @@ where
                 .map(|(k, v)| (k.into(), v.into()))
                 .collect(),
             pos: None,
+            sorted_keys: OnceCell::new(),
         }
         .into()
     }
@@ -108,6 +315,7 @@ impl From<BTreeMap<NixString, Value>> for NixAttrs {
         AttrsRep::Map {
             attrs: map.into_iter().collect(),
             pos: None,
+            sorted_keys: OnceCell::new(),
         }
         .into()
     }
@@ -118,6 +326,7 @@ impl From<FxHashMap<NixString, Value>> for NixAttrs {
         AttrsRep::Map {
             attrs: map,
             pos: None,
+            sorted_keys: OnceCell::new(),
         }
         .into()
     }
@@ -206,24 +415,90 @@ impl NixAttrs {
     /// provided sets. Keys from the `other` set have precedence.
     pub fn update(self, other: Self) -> Self {
         // Short-circuit on some optimal cases and determine sizes without unwrapping shared maps:
+        let lhs_len = self.0.len();
+        let rhs_len = other.0.len();
         let lhs_bigger = match (self.0.as_ref(), other.0.as_ref()) {
             (AttrsRep::Empty, AttrsRep::Empty) => return self,
             (AttrsRep::Empty, _) => return other,
             (_, AttrsRep::Empty) => return self,
             (AttrsRep::KV { .. }, AttrsRep::KV { .. }) => return other,
-
-            (AttrsRep::Map { attrs: lhs, .. }, AttrsRep::Map { attrs: rhs, .. }) => {
-                lhs.len() >= rhs.len()
-            }
-            (AttrsRep::Map { .. }, AttrsRep::KV { .. }) => true,
-            (AttrsRep::KV { .. }, AttrsRep::Map { .. }) => false,
+            (AttrsRep::KV { .. }, _) => false,
+            (_, AttrsRep::KV { .. }) => true,
+            _ => lhs_len >= rhs_len,
         };
 
-        if matches!(other.0.as_ref(), AttrsRep::KV { .. }) {
-            let AttrsRep::Map { mut attrs, mut pos } = Rc::unwrap_or_clone(self.0) else {
+        // Fast O(|other|) bounded persistent overlay when updating a large shared `self` with a small `other`.
+        if Rc::strong_count(&self.0) > 1
+            && lhs_len >= OVERLAY_MIN_BASE_LEN
+            && rhs_len.saturating_mul(4) <= lhs_len
+            && self.0.overlay_depth() < OVERLAY_MAX_DEPTH
+        {
+            let (delta, delta_pos) = match Rc::try_unwrap(other.0) {
+                Ok(rep) => match rep {
+                    AttrsRep::KV { name, value } => {
+                        let mut m =
+                            FxHashMap::with_capacity_and_hasher(2, rustc_hash::FxBuildHasher);
+                        m.insert(NAME.clone(), name);
+                        m.insert(VALUE.clone(), value);
+                        (m, None)
+                    }
+                    other_rep => other_rep.into_map_parts(),
+                },
+                Err(rc) => rc.flatten_owned(),
+            };
+            let mut added = 0usize;
+            for k in delta.keys() {
+                if !self.0.contains(k.as_bstr()) {
+                    added += 1;
+                }
+            }
+            let depth = self.0.overlay_depth() + 1;
+            return AttrsRep::Overlay {
+                base: self.0,
+                delta,
+                delta_pos,
+                len: lhs_len + added,
+                depth,
+            }
+            .into();
+        }
+
+        // Flatten overlays if we are doing a full merge.
+        let lhs_rep = if matches!(self.0.as_ref(), AttrsRep::Overlay { .. }) {
+            let (attrs, pos) = match Rc::try_unwrap(self.0) {
+                Ok(rep) => rep.into_map_parts(),
+                Err(rc) => rc.flatten_owned(),
+            };
+            Rc::new(AttrsRep::Map {
+                attrs,
+                pos,
+                sorted_keys: OnceCell::new(),
+            })
+        } else {
+            self.0
+        };
+        let rhs_rep = if matches!(other.0.as_ref(), AttrsRep::Overlay { .. }) {
+            let (attrs, pos) = match Rc::try_unwrap(other.0) {
+                Ok(rep) => rep.into_map_parts(),
+                Err(rc) => rc.flatten_owned(),
+            };
+            Rc::new(AttrsRep::Map {
+                attrs,
+                pos,
+                sorted_keys: OnceCell::new(),
+            })
+        } else {
+            other.0
+        };
+
+        if matches!(rhs_rep.as_ref(), AttrsRep::KV { .. }) {
+            let AttrsRep::Map {
+                mut attrs, mut pos, ..
+            } = Rc::unwrap_or_clone(lhs_rep)
+            else {
                 unreachable!();
             };
-            let (name, value) = match Rc::try_unwrap(other.0) {
+            let (name, value) = match Rc::try_unwrap(rhs_rep) {
                 Ok(AttrsRep::KV { name, value }) => (name, value),
                 Err(rc) => {
                     let AttrsRep::KV { name, value } = rc.as_ref() else {
@@ -242,14 +517,19 @@ impl NixAttrs {
                     pos = None;
                 }
             }
-            return AttrsRep::Map { attrs, pos }.into();
+            return AttrsRep::Map {
+                attrs,
+                pos,
+                sorted_keys: OnceCell::new(),
+            }
+            .into();
         }
 
-        if matches!(self.0.as_ref(), AttrsRep::KV { .. }) {
-            let AttrsRep::Map { mut attrs, pos } = Rc::unwrap_or_clone(other.0) else {
+        if matches!(lhs_rep.as_ref(), AttrsRep::KV { .. }) {
+            let AttrsRep::Map { mut attrs, pos, .. } = Rc::unwrap_or_clone(rhs_rep) else {
                 unreachable!();
             };
-            let (name, value) = match Rc::try_unwrap(self.0) {
+            let (name, value) = match Rc::try_unwrap(lhs_rep) {
                 Ok(AttrsRep::KV { name, value }) => (name, value),
                 Err(rc) => {
                     let AttrsRep::KV { name, value } = rc.as_ref() else {
@@ -271,7 +551,12 @@ impl NixAttrs {
                 }
                 hash_map::Entry::Occupied(_) => { /* value from `m` has precedence */ }
             }
-            return AttrsRep::Map { attrs, pos }.into();
+            return AttrsRep::Map {
+                attrs,
+                pos,
+                sorted_keys: OnceCell::new(),
+            }
+            .into();
         }
 
         // Plain merge of maps: only unwrap/clone the larger map and borrow the smaller map when shared.
@@ -279,14 +564,16 @@ impl NixAttrs {
             let AttrsRep::Map {
                 attrs: mut m1,
                 pos: p1,
-            } = Rc::unwrap_or_clone(self.0)
+                ..
+            } = Rc::unwrap_or_clone(lhs_rep)
             else {
                 unreachable!();
             };
-            match Rc::try_unwrap(other.0) {
+            match Rc::try_unwrap(rhs_rep) {
                 Ok(AttrsRep::Map {
                     attrs: m2,
                     pos: p2,
+                    ..
                 }) => {
                     let pos = match (p1, p2) {
                         (None, None) => None,
@@ -302,12 +589,18 @@ impl NixAttrs {
                         }
                     };
                     m1.extend(m2);
-                    AttrsRep::Map { attrs: m1, pos }.into()
+                    AttrsRep::Map {
+                        attrs: m1,
+                        pos,
+                        sorted_keys: OnceCell::new(),
+                    }
+                    .into()
                 }
                 Err(rc2) => {
                     let AttrsRep::Map {
                         attrs: m2,
                         pos: p2,
+                        ..
                     } = rc2.as_ref()
                     else {
                         unreachable!();
@@ -326,7 +619,12 @@ impl NixAttrs {
                         }
                     };
                     m1.extend(m2.iter().map(|(k, v)| (k.clone(), v.clone())));
-                    AttrsRep::Map { attrs: m1, pos }.into()
+                    AttrsRep::Map {
+                        attrs: m1,
+                        pos,
+                        sorted_keys: OnceCell::new(),
+                    }
+                    .into()
                 }
                 _ => unreachable!(),
             }
@@ -334,14 +632,16 @@ impl NixAttrs {
             let AttrsRep::Map {
                 attrs: mut m2,
                 pos: p2,
-            } = Rc::unwrap_or_clone(other.0)
+                ..
+            } = Rc::unwrap_or_clone(rhs_rep)
             else {
                 unreachable!();
             };
-            match Rc::try_unwrap(self.0) {
+            match Rc::try_unwrap(lhs_rep) {
                 Ok(AttrsRep::Map {
                     attrs: m1,
                     pos: p1,
+                    ..
                 }) => {
                     let pos = match (p1, p2) {
                         (None, p2_opt) => p2_opt,
@@ -358,12 +658,18 @@ impl NixAttrs {
                     for (key, val) in m1 {
                         m2.entry(key).or_insert(val);
                     }
-                    AttrsRep::Map { attrs: m2, pos }.into()
+                    AttrsRep::Map {
+                        attrs: m2,
+                        pos,
+                        sorted_keys: OnceCell::new(),
+                    }
+                    .into()
                 }
                 Err(rc1) => {
                     let AttrsRep::Map {
                         attrs: m1,
                         pos: p1,
+                        ..
                     } = rc1.as_ref()
                     else {
                         unreachable!();
@@ -385,7 +691,12 @@ impl NixAttrs {
                             m2.insert(key.clone(), val.clone());
                         }
                     }
-                    AttrsRep::Map { attrs: m2, pos }.into()
+                    AttrsRep::Map {
+                        attrs: m2,
+                        pos,
+                        sorted_keys: OnceCell::new(),
+                    }
+                    .into()
                 }
                 _ => unreachable!(),
             }
@@ -394,19 +705,11 @@ impl NixAttrs {
 
     /// Return the number of key-value entries in an attrset.
     pub fn len(&self) -> usize {
-        match self.0.as_ref() {
-            AttrsRep::Map { attrs, .. } => attrs.len(),
-            AttrsRep::Empty => 0,
-            AttrsRep::KV { .. } => 2,
-        }
+        self.0.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        match self.0.as_ref() {
-            AttrsRep::Map { attrs, .. } => attrs.is_empty(),
-            AttrsRep::Empty => true,
-            AttrsRep::KV { .. } => false,
-        }
+        self.0.len() == 0
     }
 
     /// Select a value from an attribute set by key.
@@ -439,8 +742,9 @@ impl NixAttrs {
     /// Construct an iterator over all the key-value pairs in the attribute set.
     #[allow(clippy::needless_lifetimes)]
     pub fn iter<'a>(&'a self) -> Iter<KeyValue<'a>> {
-        Iter(match &self.0.as_ref() {
+        Iter(match self.0.as_ref() {
             AttrsRep::Map { attrs, .. } => KeyValue::Map(attrs.iter()),
+            AttrsRep::Overlay { .. } => KeyValue::Sorted(self.0.collect_refs().into_iter()),
             AttrsRep::Empty => KeyValue::Empty,
 
             AttrsRep::KV { name, value } => KeyValue::KV {
@@ -456,9 +760,22 @@ impl NixAttrs {
     pub fn iter_sorted(&self) -> Iter<KeyValue<'_>> {
         Iter(match self.0.as_ref() {
             AttrsRep::Empty => KeyValue::Empty,
-            AttrsRep::Map { attrs, .. } => {
-                let sorted = attrs.iter().sorted_by_key(|x| x.0);
-                KeyValue::Sorted(sorted)
+            AttrsRep::Map {
+                attrs, sorted_keys, ..
+            } => {
+                let keys = sorted_keys.get_or_init(|| {
+                    let mut ks: Vec<NixString> = attrs.keys().cloned().collect();
+                    ks.sort_unstable();
+                    ks.into_boxed_slice()
+                });
+                let sorted: Vec<(&NixString, &Value)> =
+                    keys.iter().filter_map(|k| attrs.get_key_value(k)).collect();
+                KeyValue::Sorted(sorted.into_iter())
+            }
+            AttrsRep::Overlay { .. } => {
+                let mut pairs = self.0.collect_refs();
+                pairs.sort_unstable_by_key(|(k, _)| *k);
+                KeyValue::Sorted(pairs.into_iter())
             }
             AttrsRep::KV { name, value } => KeyValue::KV {
                 name,
@@ -477,6 +794,10 @@ impl NixAttrs {
                 AttrsRep::Map { attrs, .. } => {
                     IntoIterRepr::Finite(attrs.into_iter().sorted_by(|(a, _), (b, _)| a.cmp(b)))
                 }
+                AttrsRep::Overlay { .. } => {
+                    let (attrs, _) = attrs.into_map_parts();
+                    IntoIterRepr::Finite(attrs.into_iter().sorted_by(|(a, _), (b, _)| a.cmp(b)))
+                }
                 AttrsRep::KV { name, value } => IntoIterRepr::Finite(
                     vec![(NAME.clone(), name), (VALUE.clone(), value)].into_iter(),
                 ),
@@ -489,6 +810,15 @@ impl NixAttrs {
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .sorted_by(|(a, _), (b, _)| a.cmp(b)),
                 ),
+                AttrsRep::Overlay { .. } => {
+                    let mut pairs: Vec<(NixString, Value)> = rc
+                        .collect_refs()
+                        .into_iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    pairs.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+                    IntoIterRepr::Finite(pairs.into_iter())
+                }
                 AttrsRep::KV { name, value } => IntoIterRepr::Finite(
                     vec![(NAME.clone(), name.clone()), (VALUE.clone(), value.clone())].into_iter(),
                 ),
@@ -502,9 +832,11 @@ impl NixAttrs {
         Keys(match self.0.as_ref() {
             AttrsRep::Empty => KeysInner::Empty,
             AttrsRep::KV { .. } => KeysInner::KV(IterKV::default()),
-
-            // TODO(tazjin): only sort when required, not always.
             AttrsRep::Map { attrs, .. } => KeysInner::Map(attrs.keys()),
+            AttrsRep::Overlay { .. } => {
+                let ks: Vec<&NixString> = self.0.collect_refs().into_iter().map(|(k, _)| k).collect();
+                KeysInner::Sorted(ks.into_iter())
+            }
         })
     }
 
@@ -512,7 +844,23 @@ impl NixAttrs {
     /// iteration being lexicographic.
     pub fn keys_sorted(&self) -> Keys<'_> {
         Keys(match self.0.as_ref() {
-            AttrsRep::Map { attrs, .. } => KeysInner::Sorted(attrs.keys().sorted()),
+            AttrsRep::Map {
+                attrs, sorted_keys, ..
+            } => {
+                let keys = sorted_keys.get_or_init(|| {
+                    let mut ks: Vec<NixString> = attrs.keys().cloned().collect();
+                    ks.sort_unstable();
+                    ks.into_boxed_slice()
+                });
+                let ks: Vec<&NixString> = keys.iter().collect();
+                KeysInner::Sorted(ks.into_iter())
+            }
+            AttrsRep::Overlay { .. } => {
+                let mut ks: Vec<&NixString> =
+                    self.0.collect_refs().into_iter().map(|(k, _)| k).collect();
+                ks.sort_unstable();
+                KeysInner::Sorted(ks.into_iter())
+            }
             AttrsRep::Empty => KeysInner::Empty,
             AttrsRep::KV { .. } => KeysInner::KV(IterKV::default()),
         })
@@ -583,6 +931,7 @@ impl NixAttrs {
             } else {
                 Some(Box::new(attrs_pos))
             },
+            sorted_keys: OnceCell::new(),
         }
         .into()))
     }
@@ -596,111 +945,47 @@ impl NixAttrs {
     /// Calculate the intersection of the attribute sets.
     /// The right side value and source position are used when the keys match.
     pub(crate) fn intersect(&self, other: &Self) -> NixAttrs {
+        if self.is_empty() || other.is_empty() {
+            return AttrsRep::Empty.into();
+        }
         match (self.0.as_ref(), other.0.as_ref()) {
-            (AttrsRep::Empty, _) | (_, AttrsRep::Empty) => AttrsRep::Empty.into(),
-            (
-                AttrsRep::Map { attrs: lhs, .. },
-                AttrsRep::Map {
-                    attrs: rhs,
-                    pos: rhs_pos,
-                },
-            ) => {
+            (AttrsRep::KV { .. }, AttrsRep::KV { .. }) => other.clone(),
+            _ => {
                 let mut out = FxHashMap::with_capacity_and_hasher(
-                    std::cmp::min(lhs.len(), rhs.len()),
+                    std::cmp::min(self.len(), other.len()),
                     rustc_hash::FxBuildHasher,
                 );
-                let mut out_pos = rhs_pos.as_ref().map(|rp| {
-                    Box::new(FxHashMap::with_capacity_and_hasher(
-                        std::cmp::min(lhs.len(), rp.len()),
-                        rustc_hash::FxBuildHasher,
-                    ))
-                });
-                if lhs.len() < rhs.len() {
-                    for key in lhs.keys() {
-                        if let Some(val) = rhs.get(key) {
+                let mut out_pos = FxHashMap::default();
+                if self.len() < other.len() {
+                    for key in self.keys() {
+                        if let Some(val) = other.select(key) {
                             out.insert(key.clone(), val.clone());
-                            if let (Some(rp), Some(op)) = (&rhs_pos, &mut out_pos)
-                                && let Some(&span) = rp.get(key)
-                            {
-                                op.insert(key.clone(), span);
+                            if let Some(span) = other.get_attr_pos(key) {
+                                out_pos.insert(key.clone(), span);
                             }
                         }
                     }
                 } else {
-                    for (key, val) in rhs.iter() {
-                        if lhs.contains_key(key) {
+                    for (key, val) in other.iter() {
+                        if self.0.contains(key.as_bstr()) {
                             out.insert(key.clone(), val.clone());
-                            if let (Some(rp), Some(op)) = (&rhs_pos, &mut out_pos)
-                                && let Some(&span) = rp.get(key)
-                            {
-                                op.insert(key.clone(), span);
+                            if let Some(span) = other.get_attr_pos(key) {
+                                out_pos.insert(key.clone(), span);
                             }
                         }
                     }
-                };
-                AttrsRep::Map {
-                    attrs: out,
-                    pos: out_pos.filter(|p| !p.is_empty()),
                 }
-                .into()
-            }
-            (AttrsRep::Map { attrs, .. }, AttrsRep::KV { name, value }) => {
-                let mut out = FxHashMap::with_capacity_and_hasher(2, rustc_hash::FxBuildHasher);
-                if attrs.contains_key(NAME.as_bstr()) {
-                    out.insert(NAME.clone(), name.clone());
-                }
-                if attrs.contains_key(VALUE.as_bstr()) {
-                    out.insert(VALUE.clone(), value.clone());
-                }
-
-                if out.is_empty() {
-                    NixAttrs::empty()
-                } else {
-                    out.into()
-                }
-            }
-            (
-                AttrsRep::KV { .. },
-                AttrsRep::Map {
-                    attrs,
-                    pos: rhs_pos,
-                },
-            ) => {
-                let mut out = FxHashMap::with_capacity_and_hasher(2, rustc_hash::FxBuildHasher);
-                let mut out_pos = rhs_pos.as_ref().map(|_| {
-                    Box::new(FxHashMap::with_capacity_and_hasher(
-                        2,
-                        rustc_hash::FxBuildHasher,
-                    ))
-                });
-                if let Some(name) = attrs.get(NAME.as_bstr()) {
-                    out.insert(NAME.clone(), name.clone());
-                    if let (Some(rp), Some(op)) = (&rhs_pos, &mut out_pos)
-                        && let Some(&span) = rp.get(NAME.as_bstr())
-                    {
-                        op.insert(NAME.clone(), span);
-                    }
-                }
-                if let Some(value) = attrs.get(VALUE.as_bstr()) {
-                    out.insert(VALUE.clone(), value.clone());
-                    if let (Some(rp), Some(op)) = (&rhs_pos, &mut out_pos)
-                        && let Some(&span) = rp.get(VALUE.as_bstr())
-                    {
-                        op.insert(VALUE.clone(), span);
-                    }
-                }
-
                 if out.is_empty() {
                     NixAttrs::empty()
                 } else {
                     AttrsRep::Map {
                         attrs: out,
-                        pos: out_pos.filter(|p| !p.is_empty()),
+                        pos: (!out_pos.is_empty()).then(|| Box::new(out_pos)),
+                        sorted_keys: OnceCell::new(),
                     }
                     .into()
                 }
             }
-            (AttrsRep::KV { .. }, AttrsRep::KV { .. }) => other.clone(),
         }
     }
 
@@ -722,6 +1007,7 @@ impl NixAttrs {
                         AttrsRep::Map {
                             attrs: out,
                             pos: None,
+                            sorted_keys: OnceCell::new(),
                         }
                         .into()
                     }
@@ -732,12 +1018,13 @@ impl NixAttrs {
                         AttrsRep::Map {
                             attrs: out,
                             pos: None,
+                            sorted_keys: OnceCell::new(),
                         }
                         .into()
                     }
                 }
             }
-            AttrsRep::Map { attrs, pos } => {
+            AttrsRep::Map { attrs, pos, .. } => {
                 let mut out =
                     FxHashMap::with_capacity_and_hasher(attrs.len(), rustc_hash::FxBuildHasher);
                 for (k, v) in attrs {
@@ -763,6 +1050,25 @@ impl NixAttrs {
                 AttrsRep::Map {
                     attrs: out,
                     pos: out_pos,
+                    sorted_keys: OnceCell::new(),
+                }
+                .into()
+            }
+            AttrsRep::Overlay { .. } => {
+                let (mut attrs, mut pos) = self.0.flatten_owned();
+                for k in keys {
+                    attrs.remove(k);
+                    if let Some(ref mut p) = pos {
+                        p.remove(k);
+                    }
+                }
+                if attrs.is_empty() {
+                    return NixAttrs::empty();
+                }
+                AttrsRep::Map {
+                    attrs,
+                    pos: pos.filter(|p| !p.is_empty()),
+                    sorted_keys: OnceCell::new(),
                 }
                 .into()
             }
@@ -781,10 +1087,7 @@ impl NixAttrs {
     where
         K: Borrow<BStr> + ?Sized,
     {
-        match self.0.as_ref() {
-            AttrsRep::Map { pos, .. } => pos.as_ref()?.get(key.borrow()).copied(),
-            _ => None,
-        }
+        self.0.get_attr_pos(key.borrow())
     }
 }
 
@@ -799,6 +1102,9 @@ impl IntoIterator for NixAttrs {
                 vec![(NAME.clone(), name), (VALUE.clone(), value)].into_iter(),
             )),
             AttrsRep::Map { attrs, .. } => OwnedAttrsIterator(IntoIterRepr::Map(attrs.into_iter())),
+            other @ AttrsRep::Overlay { .. } => {
+                OwnedAttrsIterator(IntoIterRepr::Map(other.into_map_parts().0.into_iter()))
+            }
         }
     }
 }

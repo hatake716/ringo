@@ -1,33 +1,44 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet, VecDeque},
     io,
+    num::NonZeroUsize,
     sync::Arc,
 };
 
 use futures::{
     StreamExt,
     future::{BoxFuture, FutureExt},
-    stream,
+    stream::{self, FuturesUnordered},
 };
 use hashbrown::HashMap;
+use lru::LruCache;
 use nix_compat::{
     derivation::{OutputHash, OutputHashMode, OutputName, UnverifiedDerivation},
     narinfo::VerifyingKey,
     nixhash::{CAHash, HashAlgo, NixHash, NixHashDigester},
     store_path::{StorePath, StorePathNameBuf, StorePathRef, current_store_dir},
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
+use rustc_hash::FxHashMap;
 use snix_build::buildservice::{BuildService, BuildUpdate};
 use snix_castore::{
-    Node, blob_engine::BlobEngine, directoryservice::DirectoryService, import::fs::ingest_path,
+    Node,
+    blob_engine::BlobEngine,
+    directoryservice::DirectoryService,
+    import::fs::ingest_path,
+    refscan::ReferencePattern,
 };
 use snix_store::{
-    nar::{DiskExtraHash, NarCalculationService, scan_and_hash_path},
+    nar::{DiskExtraHash, NarCalculationService, scan_and_hash_path_with_pattern},
     path_info::{DiskTransferMode, PathMetadata},
     pathinfoservice::PathInfoService,
 };
 use snix_store::path_info::PathInfo;
-use tokio::{io::AsyncReadExt, sync::Semaphore};
+use tokio::{
+    io::AsyncReadExt,
+    sync::{Semaphore, oneshot},
+};
 use tracing::{Level, Span, debug, instrument, warn};
 use tracing_indicatif::span_ext::IndicatifSpanExt;
 use url::Url;
@@ -54,6 +65,205 @@ type DerivationSingleFlight =
     SingleFlight<StorePath, Result<Arc<HashMap<StorePath, PathMetadata>>, Arc<io::Error>>>;
 
 const MAX_DRV_CACHE_ENTRIES: usize = 65_536;
+const MAX_CLOSURE_CACHE_NODES: usize = 16_384;
+const QUERY_MISSING_CONCURRENCY: usize = 64;
+
+/// Cancel-safe priority semaphore ordered by `(priority desc, arrival order asc)` for CPM scheduling.
+struct PriorityWaiter {
+    priority: i64,
+    seq: Reverse<u64>,
+    tx: oneshot::Sender<()>,
+}
+
+impl PartialEq for PriorityWaiter {
+    fn eq(&self, other: &Self) -> bool {
+        self.priority == other.priority && self.seq == other.seq
+    }
+}
+
+impl Eq for PriorityWaiter {}
+
+impl PartialOrd for PriorityWaiter {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PriorityWaiter {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.priority
+            .cmp(&other.priority)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+struct PrioritySemaphoreState {
+    available: usize,
+    next_seq: u64,
+    waiters: BinaryHeap<PriorityWaiter>,
+}
+
+struct PrioritySemaphore {
+    state: Mutex<PrioritySemaphoreState>,
+}
+
+impl PrioritySemaphore {
+    fn new(permits: usize) -> Self {
+        Self {
+            state: Mutex::new(PrioritySemaphoreState {
+                available: permits,
+                next_seq: 0,
+                waiters: BinaryHeap::new(),
+            }),
+        }
+    }
+
+    fn release(&self) {
+        let mut st = self.state.lock();
+        while let Some(waiter) = st.waiters.pop() {
+            if waiter.tx.send(()).is_ok() {
+                return;
+            }
+        }
+        st.available += 1;
+    }
+
+    async fn acquire(self: &Arc<Self>, priority: i64) -> PriorityPermit {
+        let rx = {
+            let mut st = self.state.lock();
+            if st.available > 0 {
+                st.available -= 1;
+                return PriorityPermit {
+                    sem: Arc::clone(self),
+                };
+            }
+            let seq = st.next_seq;
+            st.next_seq = st.next_seq.wrapping_add(1);
+            let (tx, rx) = oneshot::channel();
+            st.waiters.push(PriorityWaiter {
+                priority,
+                seq: Reverse(seq),
+                tx,
+            });
+            rx
+        };
+
+        struct CancelGuard {
+            sem: Arc<PrioritySemaphore>,
+            rx: Option<oneshot::Receiver<()>>,
+            granted: bool,
+        }
+        impl Drop for CancelGuard {
+            fn drop(&mut self) {
+                if !self.granted
+                    && let Some(mut rx) = self.rx.take()
+                    && rx.try_recv().is_ok()
+                {
+                    self.sem.release();
+                }
+            }
+        }
+
+        let mut guard = CancelGuard {
+            sem: Arc::clone(self),
+            rx: Some(rx),
+            granted: false,
+        };
+        if let Some(rx) = guard.rx.as_mut() {
+            let _ = rx.await;
+            guard.granted = true;
+        }
+        PriorityPermit {
+            sem: Arc::clone(self),
+        }
+    }
+}
+
+struct PriorityPermit {
+    sem: Arc<PrioritySemaphore>,
+}
+
+impl Drop for PriorityPermit {
+    fn drop(&mut self) {
+        self.sem.release();
+    }
+}
+
+/// Sparse bitset representation (`Vec<(word_idx, bits)>`, sorted by `word_idx`) for compact
+/// transitive closure caching without dense O(N^2) memory blowup.
+#[derive(Default)]
+struct ClosureCache {
+    generation: u64,
+    nodes: Vec<PathMetadata>,
+    index: FxHashMap<StorePath, u32>,
+    closures: Vec<Option<Vec<(u32, u64)>>>,
+}
+
+impl ClosureCache {
+    fn get_or_insert_node(&mut self, meta: PathMetadata) -> u32 {
+        if let Some(&id) = self.index.get(&meta.store_path) {
+            return id;
+        }
+        if self.nodes.len() >= MAX_CLOSURE_CACHE_NODES {
+            self.nodes.clear();
+            self.index.clear();
+            self.closures.clear();
+            self.generation = self.generation.wrapping_add(1);
+        }
+        let id = self.nodes.len() as u32;
+        self.index.insert(meta.store_path.clone(), id);
+        self.nodes.push(meta);
+        self.closures.push(None);
+        id
+    }
+
+    fn sparse_union(dst: &mut Vec<(u32, u64)>, src: &[(u32, u64)]) {
+        if src.is_empty() {
+            return;
+        }
+        let mut out = Vec::with_capacity(dst.len() + src.len());
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < dst.len() && j < src.len() {
+            match dst[i].0.cmp(&src[j].0) {
+                std::cmp::Ordering::Less => {
+                    out.push(dst[i]);
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    out.push(src[j]);
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    out.push((dst[i].0, dst[i].1 | src[j].1));
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        out.extend_from_slice(&dst[i..]);
+        out.extend_from_slice(&src[j..]);
+        *dst = out;
+    }
+
+    fn sparse_insert(dst: &mut Vec<(u32, u64)>, id: u32) {
+        let word = id / 64;
+        let bit = 1u64 << (id % 64);
+        match dst.binary_search_by_key(&word, |&(w, _)| w) {
+            Ok(idx) => dst[idx].1 |= bit,
+            Err(idx) => dst.insert(idx, (word, bit)),
+        }
+    }
+
+    fn sparse_for_each(bits: &[(u32, u64)], mut f: impl FnMut(u32)) {
+        for &(word, mut mask) in bits {
+            while mask != 0 {
+                let tz = mask.trailing_zeros();
+                f(word * 64 + tz);
+                mask &= mask - 1;
+            }
+        }
+    }
+}
 
 /// Runtime configuration for [`BuildScheduler`] (binary caches, signature verification, build cores).
 #[derive(Debug, Clone)]
@@ -112,12 +322,14 @@ pub struct BuildScheduler {
     pub fetcher: DynamicFetcher,
     pub known_paths: Arc<RwLock<KnownPaths>>,
     config: RwLock<SchedulerConfig>,
-    concurrent_builds: Arc<Semaphore>,
+    concurrent_builds: Arc<PrioritySemaphore>,
     concurrent_fetches: Arc<Semaphore>,
     in_flight_fetches: FetchSingleFlight,
     in_flight_substitutions: SubstituteSingleFlight,
     in_flight_derivations: DerivationSingleFlight,
-    drv_cache: RwLock<HashMap<StorePath, Arc<UnverifiedDerivation>>>,
+    drv_cache: Mutex<LruCache<StorePath, Arc<UnverifiedDerivation>>>,
+    closure_cache: Mutex<ClosureCache>,
+    drv_priorities: RwLock<FxHashMap<StorePath, i64>>,
     max_concurrent_inputs: usize,
 }
 
@@ -150,12 +362,16 @@ impl BuildScheduler {
             fetcher,
             known_paths,
             config: RwLock::new(SchedulerConfig::default()),
-            concurrent_builds: Arc::new(Semaphore::new(max_concurrent_jobs.max(1))),
+            concurrent_builds: Arc::new(PrioritySemaphore::new(max_concurrent_jobs.max(1))),
             concurrent_fetches: Arc::new(Semaphore::new(max_concurrent_fetches.max(1))),
             in_flight_fetches: SingleFlight::default(),
             in_flight_substitutions: SingleFlight::default(),
             in_flight_derivations: SingleFlight::default(),
-            drv_cache: RwLock::new(HashMap::new()),
+            drv_cache: Mutex::new(LruCache::new(
+                NonZeroUsize::new(MAX_DRV_CACHE_ENTRIES).unwrap(),
+            )),
+            closure_cache: Mutex::new(ClosureCache::default()),
+            drv_priorities: RwLock::new(FxHashMap::default()),
             max_concurrent_inputs: max_concurrent_jobs.max(16),
         }
     }
@@ -485,23 +701,95 @@ impl BuildScheduler {
         self.resolve_metadata_map_to_path_info(meta_map).await
     }
 
+    /// Precompute bottom-level CPM priorities (`1 + max(child)`) across the union DAG of
+    /// `drv_paths` and store them in `drv_priorities` without executing any builds.
+    pub async fn precompute_cpm_priorities(&self, drv_paths: &[StorePath]) {
+        if drv_paths.len() <= 1 {
+            return;
+        }
+        let mut heights: FxHashMap<StorePath, i64> = FxHashMap::default();
+        let mut stack: Vec<(StorePath, bool)> =
+            drv_paths.iter().map(|d| (d.clone(), false)).collect();
+        let mut visited: HashSet<StorePath> = HashSet::new();
+        let mut loaded_deps: FxHashMap<StorePath, Vec<StorePath>> = FxHashMap::default();
+        while let Some((sp, post)) = stack.pop() {
+            if post {
+                let mut h = 1i64;
+                if let Some(deps) = loaded_deps.get(&sp) {
+                    for dep in deps {
+                        if let Some(&dh) = heights.get(dep) {
+                            h = h.max(dh + 1);
+                        }
+                    }
+                }
+                heights.insert(sp, h);
+                continue;
+            }
+            if heights.contains_key(&sp) || !visited.insert(sp.clone()) {
+                continue;
+            }
+            if let Ok(drv) = self.load_derivation_arc(&sp).await {
+                let deps: Vec<StorePath> = drv.input_derivations().keys().cloned().collect();
+                stack.push((sp.clone(), true));
+                for dep in &deps {
+                    if !visited.contains(dep) {
+                        stack.push((dep.clone(), false));
+                    }
+                }
+                loaded_deps.insert(sp, deps);
+            }
+        }
+        if !heights.is_empty() {
+            let mut prio_map = self.drv_priorities.write();
+            for (k, v) in heights {
+                prio_map
+                    .entry(k)
+                    .and_modify(|e| *e = (*e).max(v))
+                    .or_insert(v);
+            }
+        }
+    }
+
+    /// Compute bottom-level CPM priorities (`1 + max(child)`) across the union DAG of `targets`
+    /// and realize all targets concurrently while returning results in input order.
+    pub async fn realize_derivations_batch(
+        self: &Arc<Self>,
+        targets: &[(StorePath, Option<BTreeSet<OutputName>>)],
+        check_mode: bool,
+    ) -> Vec<io::Result<HashMap<StorePath, PathMetadata>>> {
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        if targets.len() > 1 {
+            let drv_paths: Vec<StorePath> = targets.iter().map(|(d, _)| d.clone()).collect();
+            self.precompute_cpm_priorities(&drv_paths).await;
+        }
+
+        let futs = targets.iter().map(|(drv_path, req_outs)| {
+            let this = Arc::clone(self);
+            let dp = drv_path.clone();
+            let req = req_outs.clone();
+            async move {
+                this.realize_derivation_outputs_metadata_for(&dp, req.as_ref(), check_mode)
+                    .await
+            }
+        });
+        futures::future::join_all(futs).await
+    }
+
     fn cache_derivation_arc(
         &self,
         drv_path: &StorePath,
         drv: UnverifiedDerivation,
     ) -> Arc<UnverifiedDerivation> {
         let arc = Arc::new(drv);
-        let mut cache = self.drv_cache.write();
-        if cache.len() >= MAX_DRV_CACHE_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(drv_path.clone(), Arc::clone(&arc));
+        self.drv_cache.lock().put(drv_path.clone(), Arc::clone(&arc));
         arc
     }
 
     /// Load a cached `Arc<UnverifiedDerivation>` from memory, `known_paths`, disk, or castore.
     async fn load_derivation_arc(&self, drv_path: &StorePath) -> io::Result<Arc<UnverifiedDerivation>> {
-        if let Some(cached) = self.drv_cache.read().get(drv_path).cloned() {
+        if let Some(cached) = self.drv_cache.lock().get(drv_path).cloned() {
             return Ok(cached);
         }
         if let Some(drv) = self.known_paths.read().get_drv_by_drvpath(&drv_path.as_ref()) {
@@ -578,16 +866,21 @@ impl BuildScheduler {
         let mut queue: VecDeque<(StorePath, Option<BTreeSet<OutputName>>)> =
             targets.iter().cloned().collect();
 
-        struct WaveEntry {
+        struct ProbeItem {
             drv_path: StorePath,
             drv: Arc<UnverifiedDerivation>,
-            missing_outputs: Vec<StorePath>,
             allow_substitutes: bool,
+            remaining_probes: usize,
+            sub_ok: bool,
+            sub_items: Vec<(StorePath, u64, u64)>,
         }
 
-        while !queue.is_empty() {
-            let mut wave: Vec<WaveEntry> = Vec::with_capacity(16);
-            while wave.len() < 16 {
+        let mut in_flight_probes = FuturesUnordered::new();
+        let mut next_entry_id = 0usize;
+        let mut entries: HashMap<usize, ProbeItem> = HashMap::new();
+
+        loop {
+            while in_flight_probes.len() < QUERY_MISSING_CONCURRENCY {
                 let Some((drv_path, req_outs)) = queue.pop_front() else {
                     break;
                 };
@@ -652,64 +945,67 @@ impl BuildScheduler {
                         .map(|b| b.as_slice() != b"0" && b.as_slice() != b"false")
                         .unwrap_or(true);
 
-                wave.push(WaveEntry {
-                    drv_path,
-                    drv,
-                    missing_outputs,
-                    allow_substitutes,
-                });
-            }
-
-            if wave.is_empty() {
-                continue;
-            }
-
-            let probe_targets: Vec<(usize, StorePath)> = wave
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| entry.allow_substitutes)
-                .flat_map(|(idx, entry)| {
-                    entry
-                        .missing_outputs
-                        .iter()
-                        .map(move |sp| (idx, sp.clone()))
-                })
-                .collect();
-
-            let probe_results: Vec<(usize, Result<Vec<(StorePath, u64, u64)>, _>)> =
-                stream::iter(probe_targets)
-                    .map(|(idx, sp)| {
-                        let cfg_ref = &cfg;
-                        async move {
-                            let res = self
-                                .fetcher
-                                .probe_substituter_closure(
-                                    &cfg_ref.substituters,
-                                    &sp,
-                                    &cfg_ref.trusted_public_keys,
-                                    cfg_ref.require_sigs,
-                                )
-                                .await;
-                            (idx, res)
+                if !allow_substitutes {
+                    if will_build_set.insert(drv_path.clone()) {
+                        summary.will_build.push(drv_path);
+                        for (input_drv, outs) in drv.input_derivations() {
+                            queue.push_back((input_drv.clone(), Some(outs.clone())));
                         }
-                    })
-                    .buffer_unordered(16)
-                    .collect()
-                    .await;
+                    }
+                    continue;
+                }
 
-            let mut per_entry_ok = vec![true; wave.len()];
-            let mut per_entry_sub: Vec<Vec<(StorePath, u64, u64)>> =
-                vec![Vec::new(); wave.len()];
-            for (idx, res) in probe_results {
-                match res {
-                    Ok(closure_items) => per_entry_sub[idx].extend(closure_items),
-                    Err(_) => per_entry_ok[idx] = false,
+                let entry_id = next_entry_id;
+                next_entry_id += 1;
+                let probe_count = missing_outputs.len();
+                entries.insert(
+                    entry_id,
+                    ProbeItem {
+                        drv_path,
+                        drv,
+                        allow_substitutes: true,
+                        remaining_probes: probe_count,
+                        sub_ok: true,
+                        sub_items: Vec::new(),
+                    },
+                );
+                for sp in missing_outputs {
+                    let cfg_ref = &cfg;
+                    in_flight_probes.push(async move {
+                        let res = self
+                            .fetcher
+                            .probe_substituter_closure(
+                                &cfg_ref.substituters,
+                                &sp,
+                                &cfg_ref.trusted_public_keys,
+                                cfg_ref.require_sigs,
+                            )
+                            .await;
+                        (entry_id, res)
+                    });
                 }
             }
 
-            for (idx, entry) in wave.into_iter().enumerate() {
-                if entry.allow_substitutes && per_entry_ok[idx] {
-                    for (sub_sp, dl_size, nar_size) in per_entry_sub[idx].drain(..) {
+            let Some((entry_id, res)) = in_flight_probes.next().await else {
+                if queue.is_empty() {
+                    break;
+                }
+                continue;
+            };
+
+            let done = {
+                let item = entries.get_mut(&entry_id).expect("active probe entry");
+                match res {
+                    Ok(closure_items) => item.sub_items.extend(closure_items),
+                    Err(_) => item.sub_ok = false,
+                }
+                item.remaining_probes = item.remaining_probes.saturating_sub(1);
+                item.remaining_probes == 0
+            };
+            if done {
+                let entry = entries.remove(&entry_id).expect("active probe entry");
+                if entry.allow_substitutes && entry.sub_ok {
+                    for (sub_sp, dl_size, nar_size) in entry.sub_items {
                         if will_sub_set.insert(sub_sp.clone()) {
                             summary.will_substitute.push(sub_sp);
                             summary.download_size = summary.download_size.saturating_add(dl_size);
@@ -717,7 +1013,7 @@ impl BuildScheduler {
                         }
                     }
                 } else if will_build_set.insert(entry.drv_path.clone()) {
-                    summary.will_build.push(entry.drv_path.clone());
+                    summary.will_build.push(entry.drv_path);
                     for (input_drv, outs) in entry.drv.input_derivations() {
                         queue.push_back((input_drv.clone(), Some(outs.clone())));
                     }
@@ -919,7 +1215,16 @@ impl BuildScheduler {
             });
         }
 
-        // Realize all direct inputs concurrently, scoped cleanly to their requested output names
+        // Sort input derivation tasks descending by CPM priority so critical-path deps start first.
+        {
+            let prio_map = self.drv_priorities.read();
+            tasks.sort_by_key(|t| match t {
+                DirectInputTask::DrvOutputs { input_drv, .. } => {
+                    Reverse(prio_map.get(input_drv).copied().unwrap_or(0))
+                }
+                DirectInputTask::Source(_) => Reverse(i64::MIN / 2),
+            });
+        }
         // and deduplicated via SingleFlight, BEFORE acquiring a build semaphore slot.
         let mut direct_input_set: BTreeSet<StorePath> = BTreeSet::new();
         let mut inputs_stream = stream::iter(tasks)
@@ -1053,11 +1358,8 @@ impl BuildScheduler {
 
         span.pb_set_message(&format!("🔨Building {}", drv_path));
 
-        let _permit = self
-            .concurrent_builds
-            .acquire()
-            .await
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        let drv_priority = self.drv_priorities.read().get(drv_path).copied().unwrap_or(0);
+        let _permit = self.concurrent_builds.acquire(drv_priority).await;
 
         enum OutputPayload {
             Castore(Node),
@@ -1090,6 +1392,8 @@ impl BuildScheduler {
         };
 
         let mut produced_outputs: Vec<ProducedOutput> = Vec::with_capacity(output_paths.len());
+        let mut pending_local_outputs: Vec<(usize, std::path::PathBuf, Arc<dyn std::any::Any + Send + Sync>)> =
+            Vec::new();
         let mut build_updates = self.build_service.do_build(build_request);
 
         while let Some(build_update) = build_updates.next().await {
@@ -1155,46 +1459,14 @@ impl BuildScheduler {
                     let output_path = output_paths
                         .get(i)
                         .ok_or_else(|| std::io::Error::other("invalid idx"))?;
-                    let output_name = output_entries
-                        .get(i)
-                        .map(|(n, _)| n.clone())
-                        .unwrap_or_else(OutputName::out);
-
                     if produced_outputs
                         .iter()
                         .any(|e| e.output_path == *output_path)
+                        || pending_local_outputs.iter().any(|(prev_i, _, _)| *prev_i == i)
                     {
                         return Err(io::Error::other("received output multiple times"));
                     }
-
-                    let needles = output_needles.get(i).cloned().unwrap_or_default();
-                    let scan =
-                        scan_and_hash_path(host_path.clone(), needles, extra_hash_req).await?;
-
-                    let mut references = Vec::with_capacity(scan.refscan_needles.len());
-                    for needle_idx in scan.refscan_needles {
-                        let ref_sp = *refs_per_path
-                            .get(output_path)
-                            .ok_or(std::io::Error::other("invalid output"))?
-                            .get(needle_idx as usize)
-                            .ok_or(std::io::Error::other("invalid needle_idx"))?;
-                        references.push(ref_sp.to_owned());
-                    }
-                    references.sort();
-                    references.dedup();
-
-                    produced_outputs.push(ProducedOutput {
-                        output_name,
-                        output_path: output_path.clone(),
-                        payload: OutputPayload::LocalDisk {
-                            host_path,
-                            extra_hash: scan.extra_hash,
-                            _sandbox_guard,
-                        },
-                        references,
-                        nar_size: scan.nar_size,
-                        nar_sha256: scan.nar_sha256,
-                    });
+                    pending_local_outputs.push((i, host_path, _sandbox_guard));
                 }
                 BuildUpdate::ProducedStdout(stdout) | BuildUpdate::ProducedStderr(stdout) => {
                     let text = String::from_utf8_lossy(&stdout);
@@ -1207,6 +1479,77 @@ impl BuildScheduler {
                 BuildUpdate::BuildFailure(build_failure) => {
                     return Err(io::Error::other(build_failure));
                 }
+            }
+        }
+
+        // Scan and hash all local outputs concurrently, sharing the compiled ReferencePattern
+        // across outputs when their candidate lists match.
+        if !pending_local_outputs.is_empty() {
+            let shared_pattern: Option<ReferencePattern<String>> = output_needles
+                .first()
+                .filter(|n| !n.is_empty())
+                .map(|n| ReferencePattern::new(n.clone()));
+            let canonicalize_in_place = self.path_info_service.local_store_dir().is_some();
+
+            let scan_futs = pending_local_outputs.into_iter().map(|(i, host_path, _sandbox_guard)| {
+                let pat = if let Some(needles) = output_needles.get(i) {
+                    if needles.is_empty() {
+                        None
+                    } else if output_needles.first().is_some_and(|first| first == needles) {
+                        shared_pattern.clone()
+                    } else {
+                        Some(ReferencePattern::new(needles.clone()))
+                    }
+                } else {
+                    None
+                };
+                let hp = host_path.clone();
+                async move {
+                    let scan = scan_and_hash_path_with_pattern(
+                        hp,
+                        pat,
+                        extra_hash_req,
+                        canonicalize_in_place,
+                    )
+                    .await?;
+                    Ok::<_, io::Error>((i, host_path, _sandbox_guard, scan))
+                }
+            });
+
+            for res in futures::future::join_all(scan_futs).await {
+                let (i, host_path, _sandbox_guard, scan) = res?;
+                let output_path = output_paths
+                    .get(i)
+                    .ok_or_else(|| std::io::Error::other("invalid idx"))?;
+                let output_name = output_entries
+                    .get(i)
+                    .map(|(n, _)| n.clone())
+                    .unwrap_or_else(OutputName::out);
+
+                let mut references = Vec::with_capacity(scan.refscan_needles.len());
+                for needle_idx in scan.refscan_needles {
+                    let ref_sp = *refs_per_path
+                        .get(output_path)
+                        .ok_or(std::io::Error::other("invalid output"))?
+                        .get(needle_idx as usize)
+                        .ok_or(std::io::Error::other("invalid needle_idx"))?;
+                    references.push(ref_sp.to_owned());
+                }
+                references.sort();
+                references.dedup();
+
+                produced_outputs.push(ProducedOutput {
+                    output_name,
+                    output_path: output_path.clone(),
+                    payload: OutputPayload::LocalDisk {
+                        host_path,
+                        extra_hash: scan.extra_hash,
+                        _sandbox_guard,
+                    },
+                    references,
+                    nar_size: scan.nar_size,
+                    nar_sha256: scan.nar_sha256,
+                });
             }
         }
 
@@ -1345,7 +1688,11 @@ impl BuildScheduler {
                 } => {
                     if let Some(registered) = self
                         .path_info_service
-                        .put_from_disk(meta.clone(), host_path.clone(), DiskTransferMode::Move)
+                        .put_from_disk(
+                            meta.clone(),
+                            host_path.clone(),
+                            DiskTransferMode::MovePreCanonicalized,
+                        )
                         .await
                         .map_err(io::Error::other)?
                     {
@@ -1505,8 +1852,7 @@ impl BuildScheduler {
         Ok(())
     }
 
-    /// Get a transitive input closure using lightweight [`PathMetadata`] (no `ingest_path`).
-    pub async fn collect_input_closure_metadata(
+    async fn collect_input_closure_metadata_uncached(
         &self,
         direct_inputs: &[StorePath],
     ) -> io::Result<BTreeMap<StorePath, PathMetadata>> {
@@ -1537,6 +1883,166 @@ impl BuildScheduler {
             }
 
             resolved_inputs.insert(meta.store_path.clone(), meta);
+        }
+
+        Ok(resolved_inputs)
+    }
+
+    /// Get a transitive input closure using lightweight [`PathMetadata`] (no `ingest_path`),
+    /// backed by a bounded sparse-bitset [`ClosureCache`].
+    pub async fn collect_input_closure_metadata(
+        &self,
+        direct_inputs: &[StorePath],
+    ) -> io::Result<BTreeMap<StorePath, PathMetadata>> {
+        if direct_inputs.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+
+        let start_gen = self.closure_cache.lock().generation;
+
+        // First ensure every reachable node's PathMetadata is loaded and cached.
+        let mut to_visit: VecDeque<StorePath> = VecDeque::new();
+        let mut seen: HashSet<StorePath> = HashSet::new();
+        for sp in direct_inputs {
+            if seen.insert(sp.clone()) {
+                to_visit.push_back(sp.clone());
+            }
+        }
+
+        let mut need_compute: Vec<StorePath> = Vec::new();
+        let mut resolved_inputs = BTreeMap::new();
+        let mut combined_bits: Vec<(u32, u64)> = Vec::new();
+
+        while let Some(sp) = to_visit.pop_front() {
+            enum LookupState {
+                GenMismatch,
+                CachedBits(Vec<(u32, u64)>),
+                NeedRefs(Vec<StorePath>),
+                Missing,
+            }
+            let cached = {
+                let cc = self.closure_cache.lock();
+                if cc.generation != start_gen {
+                    LookupState::GenMismatch
+                } else if let Some(&id) = cc.index.get(&sp) {
+                    if let Some(ref bits) = cc.closures[id as usize] {
+                        LookupState::CachedBits(bits.clone())
+                    } else {
+                        LookupState::NeedRefs(cc.nodes[id as usize].references.clone())
+                    }
+                } else {
+                    LookupState::Missing
+                }
+            };
+            match cached {
+                LookupState::GenMismatch => {
+                    return self
+                        .collect_input_closure_metadata_uncached(direct_inputs)
+                        .await;
+                }
+                LookupState::CachedBits(bits) => {
+                    ClosureCache::sparse_union(&mut combined_bits, &bits);
+                }
+                LookupState::NeedRefs(refs) => {
+                    need_compute.push(sp);
+                    for r in refs {
+                        if seen.insert(r.clone()) {
+                            to_visit.push_back(r);
+                        }
+                    }
+                }
+                LookupState::Missing => {
+                    let meta = self
+                        .path_info_service
+                        .get_metadata(*sp.digest())
+                        .await
+                        .map_err(io::Error::other)?
+                        .ok_or_else(|| {
+                            io::Error::other(format!("path info missing in store for input {sp}"))
+                        })?;
+                    let refs = meta.references.clone();
+                    let inserted_id = {
+                        let mut cc = self.closure_cache.lock();
+                        if cc.generation != start_gen {
+                            None
+                        } else {
+                            let id = cc.get_or_insert_node(meta);
+                            if cc.generation != start_gen {
+                                None
+                            } else {
+                                Some(id)
+                            }
+                        }
+                    };
+                    let Some(id) = inserted_id else {
+                        return self
+                            .collect_input_closure_metadata_uncached(direct_inputs)
+                            .await;
+                    };
+                    ClosureCache::sparse_insert(&mut combined_bits, id);
+                    need_compute.push(sp);
+                    for r in refs {
+                        if seen.insert(r.clone()) {
+                            to_visit.push_back(r);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Materialize results from sparse bitsets + newly computed nodes.
+        let gen_ok = {
+            let mut cc = self.closure_cache.lock();
+            if cc.generation != start_gen {
+                false
+            } else {
+                for sp in &need_compute {
+                    let Some(&id) = cc.index.get(sp) else {
+                        continue;
+                    };
+                    if cc.closures[id as usize].is_some() {
+                        continue;
+                    }
+                    // Compute transitive closure via iterative BFS over cached nodes only.
+                    let mut local_bits: Vec<(u32, u64)> = Vec::new();
+                    let mut q: VecDeque<u32> = VecDeque::new();
+                    let mut vis: HashSet<u32> = HashSet::new();
+                    vis.insert(id);
+                    q.push_back(id);
+                    ClosureCache::sparse_insert(&mut local_bits, id);
+                    while let Some(cur) = q.pop_front() {
+                        if cur != id
+                            && let Some(ref pre) = cc.closures[cur as usize]
+                        {
+                            ClosureCache::sparse_union(&mut local_bits, pre);
+                            continue;
+                        }
+                        let refs = cc.nodes[cur as usize].references.clone();
+                        for r in refs {
+                            if let Some(&rid) = cc.index.get(&r)
+                                && vis.insert(rid)
+                            {
+                                ClosureCache::sparse_insert(&mut local_bits, rid);
+                                q.push_back(rid);
+                            }
+                        }
+                    }
+                    ClosureCache::sparse_union(&mut combined_bits, &local_bits);
+                    cc.closures[id as usize] = Some(local_bits);
+                }
+
+                ClosureCache::sparse_for_each(&combined_bits, |id| {
+                    if let Some(meta) = cc.nodes.get(id as usize) {
+                        resolved_inputs.insert(meta.store_path.clone(), meta.clone());
+                    }
+                });
+                true
+            }
+        };
+        if !gen_ok {
+            return self
+                .collect_input_closure_metadata_uncached(direct_inputs)
+                .await;
         }
 
         Ok(resolved_inputs)

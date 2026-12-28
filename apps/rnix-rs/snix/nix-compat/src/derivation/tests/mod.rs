@@ -437,3 +437,118 @@ fn output_path_construction() {
         foo_drv.recalculate_derivation_path().expect("must succeed")
     );
 }
+
+#[test]
+fn build_with_hdm_matches_independent_calculation() {
+    use crate::derivation::{DerivationBuilder, OutputHash, OutputHashMode, OutputsBuilder};
+    use crate::nixhash::NixHash;
+
+    let dummy_dep =
+        StorePath::from_str("0hm2f1psjpcwg8fijsmr4wwxrx59s092-bar.drv").expect("valid");
+    let dep_hdm = Sha256::new([0x42u8; 32]);
+    let make_lookup = || lookup_fn(|p| (p == &dummy_dep.as_ref()).then_some(dep_hdm));
+
+    // 1. Multi-output input-addressed with shadowed output env var & escapable values
+    let mut b = DerivationBuilder::default();
+    b.command = "/bin/sh".into();
+    b.system = "x86_64-linux".into();
+    b.arguments = vec!["-c".into(), "echo \"hi\"\nline".into()];
+    b.input_derivations
+        .insert(dummy_dep.clone(), BTreeSet::from([OutputName::out()]));
+    b.environment.insert("name".into(), "multi".into());
+    b.environment.insert("builder".into(), "/bin/sh".into());
+    b.environment.insert("system".into(), "x86_64-linux".into());
+    b.environment.insert("out".into(), "shadowed".into());
+    b.environment
+        .insert("weird\"key\\".into(), "val\t\"with\\escapes".into());
+    let dev = OutputName::try_from("dev".to_string()).unwrap();
+    b.outputs = OutputsBuilder::InputAddressed(BTreeSet::from([OutputName::out(), dev]));
+
+    let name = StorePathName::from_str("multi").unwrap();
+    let (drv_fused, hdm_fused) = b.clone().build_with_hdm(name, make_lookup()).unwrap();
+    let outputs_ind = b.calculate_outputs(name, make_lookup()).unwrap();
+    let unv_ind = b.build_unverified(outputs_ind).unwrap();
+    let drv_path_ind = unv_ind.calculate_derivation_path(name).unwrap();
+    let hdm_ind = unv_ind.hash_derivation_modulo(make_lookup()).unwrap();
+    assert_eq!(drv_fused.as_unverified(), &unv_ind);
+    assert_eq!(drv_fused.drv_path(), &drv_path_ind);
+    assert_eq!(hdm_fused, Some(hdm_ind));
+
+    // 2. Fixed-output derivation
+    let mut fod = DerivationBuilder::default();
+    fod.command = ":".into();
+    fod.system = "x86_64-linux".into();
+    fod.environment.insert("name".into(), "fod".into());
+    fod.outputs = OutputsBuilder::Fixed(OutputHash {
+        mode: OutputHashMode::Flat,
+        hash: NixHash::Sha256([0x11u8; 32]),
+    });
+    let fod_name = StorePathName::from_str("fod").unwrap();
+    let (fod_drv, fod_hdm) = fod.clone().build_with_hdm(fod_name, make_lookup()).unwrap();
+    assert_eq!(fod_hdm, fod_drv.fod_digest());
+    assert_eq!(
+        fod_drv.drv_path(),
+        &fod_drv.recalculate_derivation_path().unwrap()
+    );
+
+    // 3. Floating CA & Impure (deferred HDM)
+    for is_impure in [false, true] {
+        let mut ca = DerivationBuilder::default();
+        ca.command = ":".into();
+        ca.system = "x86_64-linux".into();
+        ca.environment.insert("name".into(), "ca".into());
+        ca.outputs = if is_impure {
+            OutputsBuilder::Impure {
+                mode: OutputHashMode::Recursive,
+                algo: crate::nixhash::HashAlgo::Sha256,
+                names: BTreeSet::from([OutputName::out()]),
+            }
+        } else {
+            OutputsBuilder::FloatingCa {
+                mode: OutputHashMode::Recursive,
+                algo: crate::nixhash::HashAlgo::Sha256,
+                names: BTreeSet::from([OutputName::out()]),
+            }
+        };
+        let ca_name = StorePathName::from_str("ca").unwrap();
+        let (ca_drv, ca_hdm) = ca.build_with_hdm(ca_name, make_lookup()).unwrap();
+        assert_eq!(ca_hdm, None);
+        assert_eq!(
+            ca_drv.drv_path(),
+            &ca_drv.recalculate_derivation_path().unwrap()
+        );
+    }
+
+    // 4. Deferred (depends on a deferred derivation)
+    let deferred_dep =
+        StorePath::from_str("1hm2f1psjpcwg8fijsmr4wwxrx59s092-def.drv").expect("valid");
+    let mut def = DerivationBuilder::default();
+    def.command = ":".into();
+    def.system = "x86_64-linux".into();
+    def.input_derivations
+        .insert(deferred_dep.clone(), BTreeSet::from([OutputName::out()]));
+    def.environment.insert("name".into(), "def-child".into());
+    def.outputs = OutputsBuilder::InputAddressed(BTreeSet::from([OutputName::out()]));
+    let def_name = StorePathName::from_str("def-child").unwrap();
+    struct TestDeferredLookup(StorePath);
+    impl crate::derivation::HashDerivationModuloLookup for TestDeferredLookup {
+        fn lookup_hdm(&self, _drv_path: &crate::store_path::StorePathRef<'_>) -> Option<crate::nixhash::Sha256> {
+            None
+        }
+        fn lookup_hdm_state(
+            &self,
+            drv_path: &crate::store_path::StorePathRef<'_>,
+        ) -> crate::derivation::HdmLookup {
+            if drv_path == &self.0.as_ref() {
+                crate::derivation::HdmLookup::Deferred
+            } else {
+                crate::derivation::HdmLookup::Missing
+            }
+        }
+    }
+    let (def_drv, def_hdm) = def
+        .build_with_hdm(def_name, TestDeferredLookup(deferred_dep.clone()))
+        .unwrap();
+    assert_eq!(def_hdm, None);
+    assert!(def_drv.outputs().is_deferred());
+}

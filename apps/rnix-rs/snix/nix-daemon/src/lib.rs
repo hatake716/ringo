@@ -976,15 +976,40 @@ impl NixDaemonIO for SnixDaemon {
             build_text_path(sp_name, text, references.iter().map(|r| r.as_ref())).to_owned();
 
         if let Some(ref local) = self.local_store {
+            struct NarSliceHasher {
+                digester: nix_compat::nixhash::Sha256Digester,
+                len: u64,
+            }
+            impl std::io::Write for NarSliceHasher {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.len += buf.len() as u64;
+                    self.digester.update(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut nar_hasher = NarSliceHasher {
+                digester: nix_compat::nixhash::Sha256Digester::new(),
+                len: 0,
+            };
+            {
+                let nar_node = nix_compat::nar::writer::open(&mut nar_hasher)?;
+                let mut cursor = std::io::BufReader::new(text);
+                nar_node.file(false, text.len() as u64, &mut cursor)?;
+            }
+            let nar_sha256: [u8; 32] = nar_hasher.digester.finalize().into();
+            let nar_size = nar_hasher.len;
+
             let staging = DaemonStagingDir::new(local.store_dir())?;
             let out_path = staging.path().join("out");
             tokio::fs::write(&out_path, text).await?;
-            let scan = scan_and_hash_path(out_path.clone(), vec![], DiskExtraHash::None).await?;
             let meta = PathMetadata {
                 store_path: store_path.clone(),
                 references,
-                nar_size: scan.nar_size,
-                nar_sha256: scan.nar_sha256,
+                nar_size,
+                nar_sha256,
                 signatures: vec![],
                 deriver: None,
                 ca: Some(CAHash::Text(sha)),
@@ -1129,9 +1154,23 @@ impl NixDaemonIO for SnixDaemon {
         mode: BuildMode,
     ) -> Result<Vec<KeyedBuildResult>> {
         let check_mode = mode == BuildMode::Check;
-        let mut results = Vec::with_capacity(derived_paths.len());
 
-        for dp in derived_paths {
+        // Precompute CPM priorities across all Built targets in the batch, then execute
+        // concurrently while preserving the exact input order in the returned Vec.
+        let built_drv_paths: Vec<StorePath> = derived_paths
+            .iter()
+            .filter_map(|dp| match dp {
+                DerivedPath::Built { drv_path, .. } => Some(drv_path.clone()),
+                DerivedPath::Opaque(_) => None,
+            })
+            .collect();
+        if built_drv_paths.len() > 1 {
+            self.build_scheduler
+                .precompute_cpm_priorities(&built_drv_paths)
+                .await;
+        }
+
+        let futs = derived_paths.into_iter().map(|dp| async move {
             let start = Self::now_secs();
             let build_res = match &dp {
                 DerivedPath::Opaque(sp) => {
@@ -1266,12 +1305,16 @@ impl NixDaemonIO for SnixDaemon {
                 }
             };
 
-            results.push(KeyedBuildResult {
+            Ok::<KeyedBuildResult, Error>(KeyedBuildResult {
                 path: dp,
                 result: build_res,
-            });
-        }
+            })
+        });
 
+        let mut results = Vec::with_capacity(futs.len());
+        for res in futures::future::join_all(futs).await {
+            results.push(res?);
+        }
         Ok(results)
     }
 

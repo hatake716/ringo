@@ -32,6 +32,7 @@ petgraph.workspace = true
 prost.workspace = true
 pin-project-lite.workspace = true
 redb = { workspace = true, features = ["logging"] }
+rustc-hash.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_qs.workspace = true
 serde_tagged.workspace = true

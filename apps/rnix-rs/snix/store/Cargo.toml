@@ -20,6 +20,7 @@ clap = { workspace = true, features = ["derive", "env"] }
 data-encoding.workspace = true
 ed25519.workspace = true
 futures.workspace = true
+libc.workspace = true
 mockall = { workspace = true, optional = true }
 nix-compat = { path = "../nix-compat", features = ["async", "serde"] }
 pin-project.workspace = true

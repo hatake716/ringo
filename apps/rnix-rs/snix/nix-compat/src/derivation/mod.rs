@@ -311,10 +311,12 @@ impl UnverifiedDerivation {
         let drv_name = name.build_drv_name().map_err(|err| {
             DerivationError::InvalidDerivationName(format!("{}.drv", name).into_bytes(), err.into())
         })?;
-        Ok(store_path::build_text_path(
+        let mut hasher = crate::nixhash::Sha256Digester::new();
+        let _ = self.serialize(&mut hasher);
+        Ok(store_path::build_text_path_from_content_digest(
             // append .drv to the name
             &drv_name,
-            self.to_aterm_bytes(),
+            hasher.finalize(),
             references,
         )
         .to_owned())

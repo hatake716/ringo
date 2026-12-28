@@ -75,6 +75,123 @@ impl VerifyingKey {
 
         signature.verify(fingerprint.as_bytes(), &self.verifying_key)
     }
+
+    /// Batch-verify multiple `(fingerprint, signature, verifying_key)` tuples using a single
+    /// Straus/Pippenger multiscalar multiplication over Curve25519.
+    ///
+    /// Returns `true` iff every tuple passes strict Ed25519 verification and key-name matching
+    /// (with probability `1 - 2^-128` for forged signatures, rejecting small-order `R`/`A` and
+    /// non-canonical `s` upfront to match `verify_strict` semantics).
+    pub fn verify_batch(items: &[(&str, &SignatureRef<'_>, &VerifyingKey)]) -> bool {
+        if items.is_empty() {
+            return true;
+        }
+        if items.len() < 4 {
+            return items.iter().all(|(fp, sig, vk)| vk.verify(fp, sig));
+        }
+
+        use curve25519_dalek::{
+            constants::ED25519_BASEPOINT_POINT,
+            edwards::{CompressedEdwardsY, EdwardsPoint},
+            scalar::Scalar,
+            traits::{IsIdentity, VartimeMultiscalarMul},
+        };
+        use sha2::{Digest, Sha512};
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+
+        let n = items.len();
+        let mut s_scalars: Vec<Scalar> = Vec::with_capacity(n);
+        let mut k_scalars: Vec<Scalar> = Vec::with_capacity(n);
+        let mut r_points: Vec<EdwardsPoint> = Vec::with_capacity(n);
+        let mut a_points: Vec<EdwardsPoint> = Vec::with_capacity(n);
+        let mut seed_hasher = Sha512::new();
+
+        // Mix fresh per-call entropy into the Fiat-Shamir seed.
+        let rs = RandomState::new();
+        let mut h1 = rs.build_hasher();
+        h1.write_usize(n);
+        h1.write_usize(items.as_ptr() as usize);
+        seed_hasher.update(h1.finish().to_le_bytes());
+        let mut h2 = RandomState::new().build_hasher();
+        h2.write_u64(h1.finish());
+        seed_hasher.update(h2.finish().to_le_bytes());
+
+        for &(fp, sig, vk) in items {
+            if vk.name() != *sig.name() {
+                return false;
+            }
+            let sig_bytes = sig.bytes();
+            let mut r_bytes = [0u8; 32];
+            r_bytes.copy_from_slice(&sig_bytes[..32]);
+            let mut s_bytes = [0u8; 32];
+            s_bytes.copy_from_slice(&sig_bytes[32..]);
+
+            let Some(s_scalar) = Option::from(Scalar::from_canonical_bytes(s_bytes)) else {
+                return false;
+            };
+            let Some(r_point) = CompressedEdwardsY(r_bytes).decompress() else {
+                return false;
+            };
+            if r_point.is_small_order() {
+                return false;
+            }
+            let a_bytes = vk.verifying_key.as_bytes();
+            let Some(a_point) = CompressedEdwardsY(*a_bytes).decompress() else {
+                return false;
+            };
+            if a_point.is_small_order() {
+                return false;
+            }
+
+            let mut h = Sha512::new();
+            h.update(r_bytes);
+            h.update(a_bytes);
+            h.update(fp.as_bytes());
+            let k_scalar = Scalar::from_hash(h);
+
+            seed_hasher.update(r_bytes);
+            seed_hasher.update(s_bytes);
+            seed_hasher.update(a_bytes);
+            seed_hasher.update((fp.len() as u64).to_le_bytes());
+            seed_hasher.update(fp.as_bytes());
+
+            s_scalars.push(s_scalar);
+            k_scalars.push(k_scalar);
+            r_points.push(r_point);
+            a_points.push(a_point);
+        }
+
+        let seed = seed_hasher.finalize();
+        let mut scalars: Vec<Scalar> = Vec::with_capacity(1 + 2 * n);
+        scalars.push(Scalar::ZERO); // placeholder for -sum(z_i * s_i)
+        let mut z_scalars: Vec<Scalar> = Vec::with_capacity(n);
+        let mut sum_zs = Scalar::ZERO;
+
+        for i in 0..n {
+            let mut zh = Sha512::new();
+            zh.update(&seed);
+            zh.update((i as u64).to_le_bytes());
+            let digest = zh.finalize();
+            let mut z_lo = [0u8; 16];
+            z_lo.copy_from_slice(&digest[..16]);
+            let z = Scalar::from(u128::from_le_bytes(z_lo) | 1);
+            sum_zs += z * s_scalars[i];
+            z_scalars.push(z);
+        }
+
+        scalars[0] = -sum_zs;
+        scalars.extend_from_slice(&z_scalars);
+        for i in 0..n {
+            scalars.push(z_scalars[i] * k_scalars[i]);
+        }
+
+        let points = std::iter::once(ED25519_BASEPOINT_POINT)
+            .chain(r_points)
+            .chain(a_points);
+
+        EdwardsPoint::vartime_multiscalar_mul(scalars, points).is_identity()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -160,5 +277,46 @@ mod test {
         let signature = SignatureRef::parse(signature_str).expect("must parse");
 
         assert_eq!(expected, pubkey.verify(fingerprint, &signature));
+    }
+
+    #[test]
+    fn verify_batch_valid_tampered_and_name_mismatch() {
+        let vk = VerifyingKey::parse(
+            "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=",
+        )
+        .unwrap();
+        let good_sig = SignatureRef::parse(
+            "cache.nixos.org-1:TsTTb3WGTZKphvYdBHXwo6weVILmTytUjLB+vcX89fOjjRicCHmKA4RCPMVLkj6TMJ4GMX3HPVWRdD1hkeKZBQ==",
+        )
+        .unwrap();
+        let bad_name_sig = SignatureRef::parse(
+            "cache.nixos.org-2:TsTTb3WGTZKphvYdBHXwo6weVILmTytUjLB+vcX89fOjjRicCHmKA4RCPMVLkj6TMJ4GMX3HPVWRdD1hkeKZBQ==",
+        )
+        .unwrap();
+        let bad_sig = SignatureRef::parse(
+            "cache.nixos.org-1:TsTTb000000000000000000000000ytUjLB+vcX89fOjjRicCHmKA4RCPMVLkj6TMJ4GMX3HPVWRdD1hkeKZBQ==",
+        )
+        .unwrap();
+
+        assert!(VerifyingKey::verify_batch(&[]));
+        assert!(VerifyingKey::verify_batch(&[(FINGERPRINT, &good_sig, &vk)]));
+
+        let batch4 = vec![(FINGERPRINT, &good_sig, &vk); 4];
+        assert!(VerifyingKey::verify_batch(&batch4));
+
+        let batch32 = vec![(FINGERPRINT, &good_sig, &vk); 32];
+        assert!(VerifyingKey::verify_batch(&batch32));
+
+        let mut tampered = batch32.clone();
+        tampered[17] = (FINGERPRINT, &bad_sig, &vk);
+        assert!(!VerifyingKey::verify_batch(&tampered));
+
+        let mut wrong_fp = batch32.clone();
+        wrong_fp[0] = ("1;/nix/store/other;sha256:0000;0;", &good_sig, &vk);
+        assert!(!VerifyingKey::verify_batch(&wrong_fp));
+
+        let mut wrong_name = batch32;
+        wrong_name[31] = (FINGERPRINT, &bad_name_sig, &vk);
+        assert!(!VerifyingKey::verify_batch(&wrong_name));
     }
 }

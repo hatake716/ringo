@@ -298,7 +298,7 @@ where
     Ok(())
 }
 
-fn write_input_derivations<'a, I, K>(
+pub(super) fn write_input_derivations<'a, I, K>(
     writer: &mut impl Write,
     input_derivations_sorted: I,
 ) -> Result<(), io::Error>
@@ -329,7 +329,7 @@ where
     Ok(())
 }
 
-fn write_input_sources(
+pub(super) fn write_input_sources(
     writer: &mut impl Write,
     input_sources: &BTreeSet<StorePath>,
 ) -> Result<(), io::Error> {
@@ -340,17 +340,17 @@ fn write_input_sources(
     Ok(())
 }
 
-fn write_system(writer: &mut impl Write, platform: &str) -> Result<(), Error> {
+pub(super) fn write_system(writer: &mut impl Write, platform: &str) -> Result<(), Error> {
     write_field(writer, platform, false)?;
     Ok(())
 }
 
-fn write_builder(writer: &mut impl Write, builder: &str) -> Result<(), Error> {
+pub(super) fn write_builder(writer: &mut impl Write, builder: &str) -> Result<(), Error> {
     write_field(writer, builder, true)?;
     Ok(())
 }
 
-fn write_arguments(writer: &mut impl Write, arguments: &[String]) -> Result<(), io::Error> {
+pub(super) fn write_arguments(writer: &mut impl Write, arguments: &[String]) -> Result<(), io::Error> {
     write_char(writer, BRACKET_OPEN)?;
     write_array_elements(writer, arguments)?;
     write_char(writer, BRACKET_CLOSE)?;

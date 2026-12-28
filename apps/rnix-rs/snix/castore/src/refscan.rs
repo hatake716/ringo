@@ -7,23 +7,241 @@
 //! The scanner itself is using the Wu-Manber string-matching algorithm, using
 //! our fork of the `wu-manber` crate.
 use pin_project_lite::pin_project;
+use rustc_hash::FxHashMap;
 use std::collections::BTreeSet;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::task::{Poll, ready};
 use tokio::io::{AsyncBufRead, AsyncRead, ReadBuf};
 use wu_manber::TwoByteWM;
 
-/// A searcher that incapsulates the candidates and the Wu-Manber searcher.
+/// Membership table for the Nix base32 alphabet (`0123456789abcdfghijklmnpqrsvwxyz`).
+const IS_NIXBASE32: [bool; 256] = {
+    let mut table = [false; 256];
+    let alphabet = b"0123456789abcdfghijklmnpqrsvwxyz";
+    let mut i = 0;
+    while i < alphabet.len() {
+        table[alphabet[i] as usize] = true;
+        i += 1;
+    }
+    table
+};
+
+/// AVX2 low-nibble classification LUT for `IS_NIXBASE32`.
+/// Bit 0: `0x30..=0x39`, Bit 1: `0x61..=0x6e \ {'e'}`, Bit 2: `0x70..=0x7a \ {'t','u'}`.
+#[cfg(any(target_arch = "x86_64", test))]
+const NIXBASE32_LO_LUT: [u8; 16] = {
+    let mut lut = [0u8; 16];
+    let mut lo = 0usize;
+    while lo < 16 {
+        let mut mask = 0u8;
+        if IS_NIXBASE32[0x30 | lo] {
+            mask |= 1;
+        }
+        if IS_NIXBASE32[0x60 | lo] {
+            mask |= 2;
+        }
+        if IS_NIXBASE32[0x70 | lo] {
+            mask |= 4;
+        }
+        lut[lo] = mask;
+        lo += 1;
+    }
+    lut
+};
+
+/// AVX2 high-nibble classification LUT for `IS_NIXBASE32`.
+#[cfg(any(target_arch = "x86_64", test))]
+const NIXBASE32_HI_LUT: [u8; 16] = {
+    let mut lut = [0u8; 16];
+    lut[0x3] = 1;
+    lut[0x6] = 2;
+    lut[0x7] = 4;
+    lut
+};
+
+/// Specialized O(N / 32) matcher for sets of 32-byte nixbase32 store-path digests.
+///
+/// Exploits the alphabet structure: any byte outside `Σ_32` invalidates all 32-byte windows
+/// crossing it, allowing 32-byte SIMD/scalar jumps independent of the number of needles `r`.
+/// Maximal `Σ_32`-runs of length >= 32 are checked per window via an O(1) trailing-`u64` hash table.
+struct NixBase32Matcher {
+    entries: Vec<([u8; 32], u32)>,
+    buckets: FxHashMap<u64, (u32, u32)>,
+}
+
+impl NixBase32Matcher {
+    fn try_new<P: AsRef<[u8]>>(candidates: &[P]) -> Option<Self> {
+        if candidates.is_empty() || candidates.len() > u32::MAX as usize {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(candidates.len());
+        for (idx, c) in candidates.iter().enumerate() {
+            let bytes = c.as_ref();
+            if bytes.len() != 32 || !bytes.iter().all(|&b| IS_NIXBASE32[b as usize]) {
+                return None;
+            }
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(bytes);
+            entries.push((arr, idx as u32));
+        }
+
+        let tail_key = |b: &[u8; 32]| -> u64 {
+            let mut k = [0u8; 8];
+            k.copy_from_slice(&b[24..32]);
+            u64::from_le_bytes(k)
+        };
+        entries.sort_unstable_by_key(|(b, _)| tail_key(b));
+
+        let mut buckets: FxHashMap<u64, (u32, u32)> = FxHashMap::default();
+        let mut i = 0usize;
+        while i < entries.len() {
+            let k = tail_key(&entries[i].0);
+            let mut j = i + 1;
+            while j < entries.len() && tail_key(&entries[j].0) == k {
+                j += 1;
+            }
+            buckets.insert(k, (i as u32, j as u32));
+            i = j;
+        }
+
+        Some(Self { entries, buckets })
+    }
+
+    #[inline]
+    fn check_run(&self, run: &[u8], on_match: &mut impl FnMut(usize)) {
+        if run.len() < 32 {
+            return;
+        }
+        let last_start = run.len() - 32;
+        for w in 0..=last_start {
+            let window = &run[w..w + 32];
+            let mut key_bytes = [0u8; 8];
+            key_bytes.copy_from_slice(&window[24..32]);
+            let key = u64::from_le_bytes(key_bytes);
+            if let Some(&(start, end)) = self.buckets.get(&key) {
+                for &(ref needle, pat_idx) in &self.entries[start as usize..end as usize] {
+                    if window == needle.as_slice() {
+                        on_match(pat_idx as usize);
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan(&self, haystack: &[u8], mut on_match: impl FnMut(usize)) {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability verified above.
+            unsafe {
+                self.scan_avx2(haystack, &mut on_match);
+            }
+            return;
+        }
+        self.scan_scalar(haystack, &mut on_match);
+    }
+
+    fn scan_scalar(&self, haystack: &[u8], on_match: &mut impl FnMut(usize)) {
+        let len = haystack.len();
+        let mut min_start = 0usize;
+        while min_start + 32 <= len {
+            let pos = min_start + 31;
+            if !IS_NIXBASE32[haystack[pos] as usize] {
+                min_start = pos + 1;
+                continue;
+            }
+            // Walk backward to locate the rightmost invalid byte in [min_start, pos).
+            let mut j = pos;
+            let mut invalid = None;
+            while j > min_start {
+                j -= 1;
+                if !IS_NIXBASE32[haystack[j] as usize] {
+                    invalid = Some(j);
+                    break;
+                }
+            }
+            if let Some(inv_idx) = invalid {
+                min_start = inv_idx + 1;
+                continue;
+            }
+            let mut end = pos + 1;
+            while end < len && IS_NIXBASE32[haystack[end] as usize] {
+                end += 1;
+            }
+            self.check_run(&haystack[min_start..end], on_match);
+            min_start = end + 1;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn scan_avx2(&self, haystack: &[u8], on_match: &mut impl FnMut(usize)) {
+        use std::arch::x86_64::*;
+
+        let len = haystack.len();
+        let mut lo_lut_arr = [0u8; 32];
+        lo_lut_arr[..16].copy_from_slice(&NIXBASE32_LO_LUT);
+        lo_lut_arr[16..].copy_from_slice(&NIXBASE32_LO_LUT);
+        let mut hi_lut_arr = [0u8; 32];
+        hi_lut_arr[..16].copy_from_slice(&NIXBASE32_HI_LUT);
+        hi_lut_arr[16..].copy_from_slice(&NIXBASE32_HI_LUT);
+
+        let lo_lut = unsafe { _mm256_loadu_si256(lo_lut_arr.as_ptr() as *const __m256i) };
+        let hi_lut = unsafe { _mm256_loadu_si256(hi_lut_arr.as_ptr() as *const __m256i) };
+        let low_mask = _mm256_set1_epi8(0x0f);
+        let zero = _mm256_setzero_si256();
+
+        let invalid_mask_at = |ptr: *const u8| -> u32 {
+            let chunk = unsafe { _mm256_loadu_si256(ptr as *const __m256i) };
+            let lo = _mm256_and_si256(chunk, low_mask);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(chunk, 4), low_mask);
+            let lo_cls = _mm256_shuffle_epi8(lo_lut, lo);
+            let hi_cls = _mm256_shuffle_epi8(hi_lut, hi);
+            let both = _mm256_and_si256(lo_cls, hi_cls);
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(both, zero)) as u32
+        };
+
+        let mut min_start = 0usize;
+        while min_start + 32 <= len {
+            let inv = invalid_mask_at(unsafe { haystack.as_ptr().add(min_start) });
+            if inv != 0 {
+                min_start += 32 - inv.leading_zeros() as usize;
+                continue;
+            }
+            let mut end = min_start + 32;
+            while end + 32 <= len {
+                let inv_ext = invalid_mask_at(unsafe { haystack.as_ptr().add(end) });
+                if inv_ext != 0 {
+                    end += inv_ext.trailing_zeros() as usize;
+                    break;
+                }
+                end += 32;
+            }
+            if end < len && IS_NIXBASE32[haystack[end] as usize] {
+                while end < len && IS_NIXBASE32[haystack[end] as usize] {
+                    end += 1;
+                }
+            }
+            self.check_run(&haystack[min_start..end], on_match);
+            min_start = end + 1;
+        }
+    }
+}
+
+enum Searcher {
+    NixBase32(NixBase32Matcher),
+    WuManber(TwoByteWM),
+}
+
+/// A searcher that incapsulates the candidates and the matcher automaton.
 /// This is separate from the scanner because we need to look for the same
 /// pattern in multiple outputs and don't want to pay the price of constructing
 /// the searcher for each build output.
 pub struct ReferencePatternInner<P> {
     candidates: Vec<P>,
     longest_candidate: usize,
-    // FUTUREWORK: Support overlapping patterns to be compatible with cpp Nix
-    searcher: Option<TwoByteWM>,
+    searcher: Option<Searcher>,
 }
 
 #[derive(Clone)]
@@ -47,8 +265,10 @@ impl<P: AsRef<[u8]>> ReferencePattern<P> {
     pub fn new(candidates: Vec<P>) -> Self {
         let searcher = if candidates.is_empty() {
             None
+        } else if let Some(b32) = NixBase32Matcher::try_new(&candidates) {
+            Some(Searcher::NixBase32(b32))
         } else {
-            Some(TwoByteWM::new(&candidates))
+            Some(Searcher::WuManber(TwoByteWM::new(&candidates)))
         };
         let longest_candidate = candidates.iter().fold(0, |v, c| v.max(c.as_ref().len()));
 
@@ -76,6 +296,7 @@ where
 pub struct ReferenceScanner<P> {
     pattern: ReferencePattern<P>,
     matches: Vec<AtomicBool>,
+    remaining: AtomicUsize,
 }
 
 impl<P: AsRef<[u8]>> ReferenceScanner<P> {
@@ -83,25 +304,49 @@ impl<P: AsRef<[u8]>> ReferenceScanner<P> {
     /// candidate bytes patterns.
     pub fn new<IP: Into<ReferencePattern<P>>>(pattern: IP) -> Self {
         let pattern = pattern.into();
-        let mut matches = Vec::new();
-        for _ in 0..pattern.candidates().len() {
+        let count = pattern.candidates().len();
+        let mut matches = Vec::with_capacity(count);
+        for _ in 0..count {
             matches.push(AtomicBool::new(false));
         }
-        ReferenceScanner { pattern, matches }
+        ReferenceScanner {
+            pattern,
+            matches,
+            remaining: AtomicUsize::new(count),
+        }
     }
 
-    /// Scan the given buffer for all non-overlapping matches and collect them
-    /// in the scanner.
+    /// Returns `true` when every candidate pattern has already been observed.
+    #[inline]
+    pub fn all_matched(&self) -> bool {
+        self.remaining.load(Ordering::Relaxed) == 0
+    }
+
+    /// Scan the given buffer for all matches and collect them in the scanner.
     pub fn scan<S: AsRef<[u8]>>(&self, haystack: S) {
-        if haystack.as_ref().len() < self.pattern.longest_candidate() {
+        if self.all_matched() {
+            return;
+        }
+        let haystack = haystack.as_ref();
+        if haystack.len() < self.pattern.longest_candidate() {
             return;
         }
 
         if let Some(searcher) = &self.pattern.inner.searcher {
-            for m in searcher.find(haystack) {
-                self.matches[m.pat_idx].store(true, Ordering::Relaxed);
+            let mark = |pat_idx: usize| {
+                let slot = &self.matches[pat_idx];
+                if !slot.load(Ordering::Relaxed) && !slot.swap(true, Ordering::Release) {
+                    self.remaining.fetch_sub(1, Ordering::Relaxed);
+                }
+            };
+            match searcher {
+                Searcher::NixBase32(m) => m.scan(haystack, mark),
+                Searcher::WuManber(wm) => {
+                    for mat in wm.find(haystack) {
+                        mark(mat.pat_idx);
+                    }
+                }
             }
-            fence(Ordering::Release);
         }
     }
 
@@ -349,5 +594,81 @@ mod tests {
         assert_eq!(result.len(), 0);
     }
 
-    // FUTUREWORK: Test with large file
+    #[test]
+    fn test_avx2_nibble_lut_matches_is_nixbase32_all_bytes() {
+        for b in 0u16..=255 {
+            let lo = (b & 0x0f) as usize;
+            let hi = ((b >> 4) & 0x0f) as usize;
+            let lut_hit = (NIXBASE32_LO_LUT[lo] & NIXBASE32_HI_LUT[hi]) != 0;
+            assert_eq!(lut_hit, IS_NIXBASE32[b as usize], "mismatch for byte 0x{b:02x}");
+        }
+    }
+
+    #[test]
+    fn test_nixbase32_matcher_overlap_dense_and_1500_needles() {
+        let alphabet = b"0123456789abcdfghijklmnpqrsvwxyz";
+        let mut needles: Vec<String> = Vec::with_capacity(1500);
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..1498 {
+            let mut s = [0u8; 32];
+            for ch in &mut s {
+                *ch = alphabet[(next_u64() as usize) & 31];
+            }
+            needles.push(String::from_utf8(s.to_vec()).unwrap());
+        }
+        // Add two overlapping needles inside a dense nixbase32 run.
+        let overlap_a = "0123456789abcdfghijklmnpqrsvwxyz".to_string();
+        let overlap_b = "123456789abcdfghijklmnpqrsvwxyz0".to_string();
+        needles.push(overlap_a.clone());
+        needles.push(overlap_b.clone());
+
+        let mut hay = Vec::with_capacity(64 * 1024);
+        for _ in 0..(48 * 1024) {
+            hay.push((next_u64() & 0xff) as u8);
+        }
+        // Insert a dense run containing overlap_a + overlap_b.
+        hay.extend_from_slice(b"/nix/store/");
+        hay.extend_from_slice(b"0123456789abcdfghijklmnpqrsvwxyz0");
+        hay.extend_from_slice(b"-pkg\n");
+        // Insert 5 random needles separated by punctuation & at the very end.
+        let planted = [0usize, 17, 777, 1234, 1497];
+        for (k, &idx) in planted.iter().enumerate() {
+            hay.extend_from_slice(needles[idx].as_bytes());
+            if k + 1 < planted.len() {
+                hay.push(b'!');
+            }
+        }
+
+        let scanner = ReferenceScanner::new(ReferencePattern::new(needles.clone()));
+        scanner.scan(&hay);
+        let got = scanner.matches();
+
+        for (idx, needle) in needles.iter().enumerate() {
+            let expected = hay.windows(32).any(|w| w == needle.as_bytes());
+            assert_eq!(got[idx], expected, "mismatch for needle {idx} ({needle})");
+        }
+        assert!(got[1498] && got[1499]);
+        for &idx in &planted {
+            assert!(got[idx]);
+        }
+
+        // Verify scalar matcher gives identical results.
+        let b32 = NixBase32Matcher::try_new(&needles).expect("must use NixBase32Matcher");
+        let mut scalar_got = vec![false; needles.len()];
+        b32.scan_scalar(&hay, &mut |i| scalar_got[i] = true);
+        assert_eq!(scalar_got, got);
+
+        // Verify early termination when all patterns are matched.
+        let small = vec![overlap_a.clone(), overlap_b.clone()];
+        let s2 = ReferenceScanner::new(ReferencePattern::new(small));
+        assert!(!s2.all_matched());
+        s2.scan(b"0123456789abcdfghijklmnpqrsvwxyz0");
+        assert!(s2.all_matched());
+    }
 }

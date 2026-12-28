@@ -329,7 +329,7 @@ impl Value {
         }
 
         let mut out = BString::default();
-        let mut out_context: NixContext = NixContext::new();
+        let mut out_context: Option<std::sync::Arc<NixContext>> = None;
 
         let mut worklist = vec![Item::Value(self)];
         while let Some(item) = worklist.pop() {
@@ -355,9 +355,7 @@ impl Value {
             match (value, kind) {
                 // coercions that are always done
                 (Value::String(mut s), _) => {
-                    if let Some(ctx) = s.take_context() {
-                        out_context.extend(*ctx);
-                    }
+                    NixString::extend_context_arc(&mut out_context, s.take_context_arc());
 
                     out.push_str(s);
                 }
@@ -376,9 +374,9 @@ impl Value {
                     let imported = generators::request_path_import(co, *p).await;
                     // When we import a path from the evaluator, we must attach
                     // its original path as its context.
-                    out_context = out_context.append(NixContextElement::Plain(
-                        imported.to_string_lossy().to_string(),
-                    ));
+                    let elem = NixContextElement::Plain(imported.to_string_lossy().to_string());
+                    std::sync::Arc::make_mut(out_context.get_or_insert_with(Default::default))
+                        .extend(std::iter::once(elem));
                     out.push_str(imported.as_os_str().as_encoded_bytes());
                 }
                 (
@@ -472,7 +470,10 @@ impl Value {
                 }
             }
         }
-        Ok(Value::String(NixString::new_context_from(out_context, out)))
+        Ok(Value::String(NixString::new_context_from_arc(
+            out_context,
+            out,
+        )))
     }
 
     pub(crate) async fn nix_eq_owned_genco(

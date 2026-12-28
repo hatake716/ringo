@@ -13,6 +13,8 @@ pub enum Mount {
     ReadOnlyInput {
         host_src: PathBuf,
         guest_dest: PathBuf,
+        /// Pre-resolved symlink target when `host_src` is a symlink, avoiding duplicate `lstat`.
+        symlink_target: Option<PathBuf>,
     },
     // TODO: other types of mounts
 }
