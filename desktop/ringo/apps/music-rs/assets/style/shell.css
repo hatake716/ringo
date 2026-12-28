@@ -39,8 +39,8 @@ window.music overlay-split-view.music-panel-split > outline {
   box-shadow: none;
 }
 
-window.music overlay-split-view.music-split > .sidebar-pane,
-window.music overlay-split-view.music-split > widget.background {
+window.music overlay-split-view.music-split:not(.collapsed) > .sidebar-pane,
+window.music overlay-split-view.music-split:not(.collapsed) > .sidebar-pane:backdrop {
   background-color: var(--m-sidebar);
   background-image: none;
   border: none;
@@ -48,8 +48,8 @@ window.music overlay-split-view.music-split > widget.background {
   color: var(--m-label);
 }
 
-window.music overlay-split-view.music-panel-split > .sidebar-pane,
-window.music overlay-split-view.music-panel-split > widget.background {
+window.music overlay-split-view.music-panel-split:not(.collapsed) > .sidebar-pane,
+window.music overlay-split-view.music-panel-split:not(.collapsed) > .sidebar-pane:backdrop {
   background-color: var(--m-sidebar);
   background-image: none;
   border: none;
@@ -58,17 +58,27 @@ window.music overlay-split-view.music-panel-split > widget.background {
 }
 
 /* 畳んだとき (内容の上に重ねたとき) は浮いた影。地は透けない色 (ライトのサイドバーは
- * 半透明なので、そのまま重ねると下の文字が透けて見える。ダークは同じ色) */
+ * 半透明なので、そのまま重ねると下の文字が透けて見える。libadwaita 1.10 では .overlay-pane) */
+window.music overlay-split-view.music-split > .overlay-pane,
+window.music overlay-split-view.music-split > .overlay-pane:backdrop,
 window.music overlay-split-view.music-split.collapsed > .sidebar-pane,
-window.music overlay-split-view.music-split > widget.background {
+window.music overlay-split-view.music-split.collapsed > widget.background {
   background-color: var(--m-sidebar-over);
+  background-image: none;
+  border: none;
   box-shadow: 1px 0 var(--m-float-edge), 10px 0 26px var(--m-float-shadow);
+  color: var(--m-label);
 }
 
+window.music overlay-split-view.music-panel-split > .overlay-pane,
+window.music overlay-split-view.music-panel-split > .overlay-pane:backdrop,
 window.music overlay-split-view.music-panel-split.collapsed > .sidebar-pane,
-window.music overlay-split-view.music-panel-split > widget.background {
+window.music overlay-split-view.music-panel-split.collapsed > widget.background {
   background-color: var(--m-sidebar-over);
+  background-image: none;
+  border: none;
   box-shadow: -1px 0 var(--m-float-edge), -10px 0 26px var(--m-float-shadow);
+  color: var(--m-label);
 }
 
 window.music overlay-split-view.music-split > dimming,
@@ -77,13 +87,17 @@ window.music overlay-split-view.music-panel-split > dimming {
 }
 
 window.music overlay-split-view.music-split > .content-pane,
-window.music overlay-split-view.music-split > .content-pane:backdrop {
+window.music overlay-split-view.music-split > .content-pane:backdrop,
+window.music overlay-split-view.music-panel-split > .content-pane,
+window.music overlay-split-view.music-panel-split > .content-pane:backdrop {
   background-color: transparent;
   background-image: none;
 }
 
-window.music overlay-split-view.music-panel-split > .content-pane,
-window.music overlay-split-view.music-panel-split > .content-pane:backdrop {
+/* 折りたたみ時 (<= 1080px) は libadwaita が .content-pane を外すため、
+ * 常時存在する子ボックス box.music-content-column に単層キャンバス背景を描く。 */
+window.music box.music-content-column,
+window.music box.music-content-column:backdrop {
   background-color: var(--m-canvas);
   background-image: none;
 }

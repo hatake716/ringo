@@ -28,6 +28,7 @@ let
   appId = "org.nixos.Music";
   macosDesktop = localPackages.ringo-schemas;
   glassSchemaDir = "${macosDesktop}/share/gnome-shell/extensions/desktop@ringo.local/schemas";
+  liquidGlassSchemaDir = "${macosDesktop}/share/gnome-shell/extensions/liquid-glass@ringo.local/schemas";
   assetsDir = ../desktop/ringo/apps/music-rs/assets;
 
   # gdk-pixbuf の読み込み口の一覧 (GDK_PIXBUF_MODULE_FILE)。
@@ -96,6 +97,7 @@ stdenvNoCC.mkDerivation {
       "''${gappsWrapperArgs[@]}" \
       --set GDK_PIXBUF_MODULE_FILE ${pixbufLoaders} \
       --set RINGO_DESKTOP_SCHEMA_DIR ${glassSchemaDir} \
+      --set RINGO_LIQUID_GLASS_SCHEMA_DIR ${liquidGlassSchemaDir} \
       --set CLIAMP_MUSIC_ICONS_DIR "$out/share/icons"
   '';
 
@@ -110,6 +112,7 @@ stdenvNoCC.mkDerivation {
 
     test -x "$out/bin/cliamp-music"
     grep -aqF "RINGO_DESKTOP_SCHEMA_DIR=${glassSchemaDir}" "$out/bin/cliamp-music"
+    grep -aqF "RINGO_LIQUID_GLASS_SCHEMA_DIR=${liquidGlassSchemaDir}" "$out/bin/cliamp-music"
     grep -aqF "GDK_PIXBUF_MODULE_FILE=${pixbufLoaders}" "$out/bin/cliamp-music"
     "$out/bin/cliamp-music" --self-check
     runHook postInstallCheck

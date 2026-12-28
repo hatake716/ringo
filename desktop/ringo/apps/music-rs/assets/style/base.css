@@ -47,7 +47,7 @@ window.music {
   --m-key-hover: color-mix(in srgb, var(--accent-bg-color) 85%, white); /* 赤で塗ったボタンに乗せたとき */
 
   /* ---- ライト ---- */
-  --m-canvas: rgba(255, 255, 255, 0.795);
+  --m-canvas: rgba(255, 255, 255, 0.760);
   --m-sidebar: rgba(242, 242, 246, 0.795);
   --m-key-text: var(--accent-color);
   --m-label: rgba(0, 0, 0, 0.85);
@@ -126,7 +126,7 @@ window.music {
   --m-green-glow: rgba(52, 199, 89, 0.18);
   --m-yellow: #ffcc00;
   --m-dot-off: rgba(0, 0, 0, 0.20);
-  --m-bar: rgba(250, 250, 252, 0.94);           /* 再生バー */
+  --m-bar: rgba(250, 250, 252, 0.825);           /* 再生バー */
   --m-bar-shine: none;
   --m-bar-edge: rgba(0, 0, 0, 0.08);
   /* 外側の影は近くだけ。再生バーの外側の影はバーの四角い枠で切られ (ダークの 0 6px 14px も
@@ -148,15 +148,15 @@ window.music {
   --m-pill-disabled: rgba(118, 118, 128, 0.08);
 
   /* イコライザ (player.css) */
-  --m-eq-ground: rgba(245, 245, 247, 0.795);
+  --m-eq-ground: rgba(245, 245, 247, 0.760);
   --m-track: rgba(0, 0, 0, 0.10);
   --m-mark: rgba(0, 0, 0, 0.22);
 }
 
 @media (prefers-color-scheme: dark) {
   window.music {
-    --m-canvas: rgba(28, 29, 33, 0.860);
-    --m-sidebar: rgba(41, 43, 50, 0.860);
+    --m-canvas: rgba(28, 29, 33, 0.775);
+    --m-sidebar: rgba(41, 43, 50, 0.825);
     --m-key-text: var(--accent-color);
     --m-key-hover: var(--accent-bg-color);
     --m-label: rgba(255, 255, 255, 0.92);
@@ -226,7 +226,7 @@ window.music {
     --m-green-glow: rgba(50, 215, 75, 0.16);
     --m-yellow: #ffd60a;
     --m-dot-off: rgba(235, 235, 245, 0.30);
-    --m-bar: rgba(48, 49, 57, 0.94);
+    --m-bar: rgba(48, 49, 57, 0.845);
     --m-bar-shine: linear-gradient(to bottom, rgba(255, 255, 255, 0.085), rgba(255, 255, 255, 0.015) 48%, rgba(0, 0, 0, 0.06));
     --m-bar-edge: rgba(255, 255, 255, 0.11);
     --m-bar-shadow: inset 0 1px rgba(255, 255, 255, 0.13), inset 0 -1px rgba(0, 0, 0, 0.30), 0 6px 14px rgba(0, 0, 0, 0.38), 0 1px 3px rgba(0, 0, 0, 0.30);
@@ -244,7 +244,7 @@ window.music {
     --m-pill-hover: rgba(118, 118, 128, 0.38);
     --m-pill-disabled: rgba(118, 118, 128, 0.16);
 
-    --m-eq-ground: rgba(36, 37, 43, 0.860);
+    --m-eq-ground: rgba(36, 37, 43, 0.775);
     --m-track: rgba(255, 255, 255, 0.14);
     --m-mark: rgba(255, 255, 255, 0.28);
   }
