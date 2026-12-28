@@ -137,7 +137,7 @@ in
   boot.kernelParams = [
     # デスクトップの応答性を優先するフルプリエンプション。
     "preempt=full"
-    # Transparent Huge Pages: 8 GB 既定では madvise、SP 高メモリチューニング時は設定値 (既定 always)。
+    # Transparent Huge Pages: 8 GB 既定では madvise、SP 高メモリチューニング時は設定値 (既定 madvise)。
     "transparent_hugepage=${thpMode}"
   ]
   ++ lib.optionals (gpuOn && gpuVendor == "amd" && gpuCfg.disableRunpm) [

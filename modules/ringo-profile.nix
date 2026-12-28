@@ -294,15 +294,15 @@ in
       highMemoryTuning = {
         thpMode = mkOption {
           type = types.enum [ "always" "madvise" "never" ];
-          default = "always";
+          default = "madvise";
           description = "Transparent Huge Pages mode when highMemoryTuning is enabled.";
         };
         zramMemoryPercent = intOpt 30 "zramSwap memoryPercent when highMemoryTuning is enabled.";
-        tmpUseZram = boolOpt true "Mount /tmp on zram.";
+        tmpUseZram = boolOpt false "Mount /tmp on zram.";
         minFreeKbytes = intOpt 262144 "vm.min_free_kbytes value.";
-        watermarkScaleFactor = intOpt 300 "vm.watermark_scale_factor value.";
-        swappiness = intOpt 100 "vm.swappiness value.";
-        vfsCachePressure = intOpt 50 "vm.vfs_cache_pressure value.";
+        watermarkScaleFactor = intOpt 50 "vm.watermark_scale_factor value.";
+        swappiness = intOpt 150 "vm.swappiness value.";
+        vfsCachePressure = intOpt 100 "vm.vfs_cache_pressure value.";
         unlimitedMemlock = boolOpt true "Set systemd DefaultLimitMEMLOCK=infinity.";
         ananicyEnable = boolOpt true "Enable ananicy-cpp with CachyOS rules.";
         nixMaxJobs = strOpt "4" "nix.settings.max-jobs value (auto or integer string).";

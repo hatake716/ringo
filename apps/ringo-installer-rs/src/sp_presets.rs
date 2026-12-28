@@ -287,12 +287,12 @@ pub fn render_standard_sp_overrides_json() -> String {
       "nixCores": 4,
       "nixKeepOutputs": true,
       "nixMaxJobs": "4",
-      "swappiness": 100,
-      "thpMode": "always",
-      "tmpUseZram": true,
+      "swappiness": 150,
+      "thpMode": "madvise",
+      "tmpUseZram": false,
       "unlimitedMemlock": true,
-      "vfsCachePressure": 50,
-      "watermarkScaleFactor": 300,
+      "vfsCachePressure": 100,
+      "watermarkScaleFactor": 50,
       "zramMemoryPercent": 30
     }},
     "onlineAccounts": {{
@@ -458,6 +458,11 @@ mod tests {
         assert!(none.contains("\"nixKeepOutputs\": true"));
         assert!(none.contains("\"nixMaxJobs\": \"4\""));
         assert!(none.contains("\"nixCores\": 4"));
+        assert!(none.contains("\"swappiness\": 150"));
+        assert!(none.contains("\"thpMode\": \"madvise\""));
+        assert!(none.contains("\"tmpUseZram\": false"));
+        assert!(none.contains("\"vfsCachePressure\": 100"));
+        assert!(none.contains("\"watermarkScaleFactor\": 50"));
     }
 
     #[test]
