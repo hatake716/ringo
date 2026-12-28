@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -180,7 +181,7 @@ class RingoInstallerTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertIn("1.4.1", ver_proc.stdout)
+        self.assertIn("1.4.2", ver_proc.stdout)
 
         cpu_proc = subprocess.run(
             [str(bin_path), "--check-cpu"],
@@ -201,6 +202,7 @@ class RingoInstallerTests(unittest.TestCase):
         )
         self.assertIn("linux-ringo", res_empty.stdout)
         self.assertIn("BORE-RS", res_empty.stdout)
+        self.assertIn("ThinLTO", res_empty.stdout)
         sp_file = Path("/tmp/ringo-installer-dry-run/sp-mode-overrides.json")
         data = json.loads(sp_file.read_text(encoding="utf-8"))
         self.assertFalse(data["spModeEnabled"])
@@ -460,6 +462,37 @@ class RingoInstallerTests(unittest.TestCase):
             check=True,
         )
         self.assertEqual(mod_dir_proc.stdout.strip(), "7.4.0-ringo2")
+
+        # Confirm sanitized hardware-configuration.nix is generic and contains no dev-machine UUIDs
+        hw_cfg_txt = (src_dir / "hardware-configuration.nix").read_text(encoding="utf-8")
+        self.assertIn("RINGO_ROOT", hw_cfg_txt)
+        self.assertNotIn("/dev/disk/by-uuid/", hw_cfg_txt)
+        dev_hw = REPO_ROOT / "hardware-configuration.nix"
+        if (REPO_ROOT / "local-dev.nix").is_file() and dev_hw.is_file():
+            for dev_uuid in re.findall(r"by-uuid/([0-9A-Fa-f-]+)", dev_hw.read_text(encoding="utf-8")):
+                self.assertNotIn(dev_uuid.lower(), hw_cfg_txt.lower())
+
+        # Confirm installer v1.4.2, ThinLTO + 8 Rust kernel optimizations, RNIX diff tests & unified Software Update UI are baked into ISO flake-src
+        installer_nix = (src_dir / "pkgs" / "ringo-installer-rs.nix").read_text(encoding="utf-8")
+        self.assertIn('version = "1.4.2"', installer_nix)
+        for k_patch in [
+            "0004-ringo-cross-lto-rust.patch",
+            "0005-ringo-ntsync-rs.patch",
+            "0006-ringo-zram-rs.patch",
+            "0007-ringo-power-rs.patch",
+            "0008-ringo-bore-io-rs.patch",
+            "0009-ringo-net-rs.patch",
+        ]:
+            self.assertTrue((src_dir / "pkgs" / "linux-ringo" / "patches" / k_patch).is_file())
+        for k_rs in ["ntsync_rs.rs", "zram_rs.rs", "power_rs.rs", "io_rs.rs", "net_rs.rs"]:
+            self.assertTrue((src_dir / "pkgs" / "linux-ringo" / "src" / k_rs).is_file())
+        perf_nix = (src_dir / "modules" / "performance.nix").read_text(encoding="utf-8")
+        self.assertIn('ATTR{queue/scheduler}="bore-io"', perf_nix)
+        self.assertTrue(
+            (src_dir / "apps" / "rnix-rs" / "snix" / "cli" / "rnix" / "tests" / "rnix_cpp_hash_diff.rs").is_file()
+        )
+        sw_update_rs = (gtk_crates / "system-settings" / "src" / "software_update.rs").read_text(encoding="utf-8")
+        self.assertIn("Provides a unified 3-item UI across all host modes", sw_update_rs)
 
         # Confirm new build-optimization files are present in sanitized ISO flake-src
         for opt_rel in [

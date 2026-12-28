@@ -256,6 +256,7 @@ impl Screen {
         let _ = out.flush();
     }
 
+    #[allow(dead_code)]
     pub fn print_info(&self, msg: &str) {
         let teal = if self.truecolor {
             "\x1b[38;2;41;255;227m"
