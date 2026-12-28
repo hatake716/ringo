@@ -12,6 +12,7 @@ Rust 製 Nix 実装である **Snix**（commit `995d39be5d902a49b74d8cf3cbac4354
 - **Nix Daemon プロトコル 1.37**: 上流のワイヤープロトコル不整合を修正し、Unix ドメインソケットおよび `--stdio` で全主要ワーカプロトコル操作を処理。
 - **C++ Nix ハッシュ完全互換 & 自動差分テスト**: 参照集合の `BTreeSet` 強制ソート＋`:self` 分離、`S_IXUSR` (`0o100`) 単一 NAR シリアライザ統一、論理 `store_dir`（`NIX_STORE_DIR` / `--store local?root=...&store=...`）全面貫通、Floating CA / Impure / Deferred / `text` / `git` 出力、ATerm・`toJSON`/`toXML` 浮動小数点形式整合、`nix-daemon` / `DaemonClient`（`Operation::NarFromPath` フォールバック含む）互換化を実装し、C++ Nix `2.31.2` 対照の 14 項目差分テスト（`rnix_cpp_hash_diff`）で一致を検証済み。
 - **15 種のドロップイン CLI + `nixos-rebuild`**: 単一マルチコールバイナリ `rnix` から `nix`, `nix-build`, `nix-instantiate`, `nix-store`, `nix-daemon`, `nixos-rebuild`, `nixos-option`, `nixos-version` 等をそのまま置換利用可能。
+- **出力不変の数学的ビルド最適化 & ThinLTO パッケージング**: 出力ハッシュ・`.drvPath`・言語セマンティクスを 1 ビットも変えずに、アルゴリズム計算量改善（自然ラン安定マージソート `builtins.sort`・Aho-Corasick `replaceStrings`・`GenericClosureKeys`・`Arc<NixContext>`・永続差分 `AttrsRep::Overlay`）、AVX2 SIMD 参照スキャン、Curve25519 バッチ Ed25519 署名検証、CPM 優先度スケジューラ＆Kahn パイプライン取得、SQLite `WITH RECURSIVE` CTE、および Crane + `mold` + ThinLTO（`codegen-units = 1`）を実装。`builtins.sort` 最大 **489.2 倍**・`/etc/nixos` フル評価 **-4.3 秒**・バイナリサイズ **-25.1%** を達成。
 
 ---
 
@@ -19,12 +20,12 @@ Rust 製 Nix 実装である **Snix**（commit `995d39be5d902a49b74d8cf3cbac4354
 
 | レイヤー | クレート | 主な機能・互換性強化点 |
 | :--- | :--- | :--- |
-| **Nix 評価器** | `snix/eval` | 厳格／遅延評価、RFC 148 パイプ演算子（`\|>`, `<\|`）、`rec { __overrides = ...; }`、`builtins.nixPath`、`scopedImport`、`fromTOML` 日時対応、遅延 `replaceStrings`、`genericClosure` キー比較、循環参照 `«repeated»`、Nix 2.x 組み込み関数（`convertHash`, `warn`, `traceVerbose`, `break`, `findFile`, `addDrvOutputDependencies`, `outputOf`, `nixVersion = "2.28.0-rnix"`）、Flake 用ライブ VM コンパイル（`VMRequest::CompileExpr`） |
-| **フェッチャ & Flakes v7** | `snix/glue`, `snix/build-glue` | Flakes v7 エンジン（`flake.lock` v7、`follows` 解決、レジストリ、`flake#attr^outputs`）、`builtins.{fetchGit, fetchMercurial, parseFlakeRef, flakeRefToString, fetchTree, fetchClosure, getFlake}`、`/__corepkgs__/*.nix` 仮想ファイル、Ed25519 署名検証、コンポーネント走査型シンボリックリンク解決 |
-| **ビルドスケジューラ & サンドボックス** | `snix/build`, `snix/build-glue` | `LocalBwrapBuildService`（`bwrap 0.9+` / 非特権コンテナ対応・FUSE 不要）、FOD flat/recursive ハッシュ検証（MD5/SHA1/SHA256/SHA512）、`outputChecks`（`allowedReferences`, `disallowedReferences`, `allowedRequisites`, `disallowedRequisites`, `maxSize`, `maxClosureSize`）、`passAsFile`、`impureEnvVars`、`--check` 決定性検証、バイナリキャッシュ置換、ネイティブ組み込みビルダー（`builtin:fetchurl`, `builtin:unpack-channel`, `builtin:buildenv`） |
-| **ローカルストア & SQLite DB** | `snix/local-store` (`rnix-local-store`) | C++ Nix スキーマ v10 互換 `db.sqlite`（`ValidPaths`, `Refs`, `DerivationOutputs`, `Realisations`）、フル `nix.conf` パーサ（`include` / `!include`, `extra-*`, `NIX_CONFIG`, `--option`）、プロファイル世代作成・切替・ロールバック・削除、ハードリンク最適化（`optimise`）、GC ルート（`gcroots/auto`）、GC、NAR 整合性検証 |
-| **Nix Daemon (Protocol 1.37)** | `snix/nix-compat`, `snix/nix-daemon` | プロトコル 1.37 全主要操作（`BuildPaths`, `BuildPathsWithResults`, `BuildDerivation`, `QueryMissing`, `QueryDerivationOutputMap`, `AddToStore`, `AddTextToStore`, `CollectGarbage`, `OptimiseStore`, `VerifyStore`, `AddSignatures`, `AddPermRoot`, `RegisterDrvOutput`, `QueryRealisation` 等）、Unix ソケット & `--stdio` 待受、上流 `NarHash`/`Outputs` ワイヤー形式修正 |
-| **マルチコール CLI & NixOS** | `snix/cli/rnix` (`rnix`) | `argv[0]` 自動振り分けおよび `rnix <applet>` による 15 コマンド統合バイナリ：`nix`, `nix-build`, `nix-instantiate`, `nix-store`, `nix-hash`, `nix-env`, `nix-shell`, `nix-prefetch-url`, `nix-copy-closure`, `nix-collect-garbage`, `nix-channel`, `nix-daemon`, `nixos-rebuild`, `nixos-option`, `nixos-version` |
+| **Nix 評価器** | `snix/eval` | 厳格／遅延評価、RFC 148 パイプ演算子（`\|>`, `<\|`）、`rec { __overrides = ...; }`、`builtins.nixPath`、`scopedImport`、`fromTOML` 日時対応、遅延 `replaceStrings`（Aho-Corasick `LeftmostFirst`）・`builtins.sort`（自然ラン安定マージソート `O(n log n)` / 既ソート `O(n)`）・`GenericClosureKeys`（`FxHashSet`＋64 要素ソートチャンク）、`Arc<NixContext>` `O(1)` 共有、永続差分 `AttrsRep::Overlay`＋`OnceCell` `sorted_keys`、`ImportCache.canon_cache`、循環参照 `«repeated»`、Nix 2.x 組み込み関数（`convertHash`, `warn`, `traceVerbose`, `break`, `findFile`, `addDrvOutputDependencies`, `outputOf`, `nixVersion = "2.28.0-rnix"`）、Flake 用ライブ VM コンパイル（`VMRequest::CompileExpr`） |
+| **フェッチャ & Flakes v7** | `snix/glue`, `snix/build-glue` | Flakes v7 エンジン（`flake.lock` v7、`follows` 解決、レジストリ、`flake#attr^outputs`）、`builtins.{fetchGit, fetchMercurial, parseFlakeRef, flakeRefToString, fetchTree, fetchClosure, getFlake}`、`/__corepkgs__/*.nix` 仮想ファイル、スライディングウィンドウ `FuturesUnordered`（最大 64 並列 `.narinfo`・並列フォールバックプローブ）、Curve25519 マルチスカラー `VerifyingKey::verify_batch`、Kahn 位相順パイプライン展開＆即時コミット（最大 12 並列 NAR DL・`tokio::sync::watch` 重複 DL 排除）、1 パス `SingleFileNarHasher`、コンポーネント走査型シンボリックリンク解決 |
+| **ビルドスケジューラ & サンドボックス** | `snix/build`, `snix/build-glue` | `LocalBwrapBuildService`（`bwrap 0.9+` / 非特権コンテナ対応・FUSE 不要・`Mount::ReadOnlyInput.symlink_target` 再利用＆バッファ付き `bwrap.args`）、CPM（クリティカルパス法）優先度付きキャンセル安全 `PrioritySemaphore`＆`realize_derivations_batch`、世代安全・疎ビットセット `ClosureCache`（上限 16,384）、64 並列 `query_missing`、FOD flat/recursive ハッシュ検証（MD5/SHA1/SHA256/SHA512）、`outputChecks`（`allowedReferences`, `disallowedReferences`, `allowedRequisites`, `disallowedRequisites`, `maxSize`, `maxClosureSize`）、`passAsFile`、`impureEnvVars`、`--check` 決定性検証、バイナリキャッシュ置換、ネイティブ組み込みビルダー（`builtin:fetchurl`, `builtin:unpack-channel`, `builtin:buildenv`） |
+| **ローカルストア・NAR・参照スキャン** | `snix/local-store`, `snix/store`, `snix/castore` | C++ Nix スキーマ v10 互換 `db.sqlite`（`ValidPaths`, `Refs`, `DerivationOutputs`, `Realisations`、`WITH RECURSIVE` CTE クロージャクエリ 500 件チャンク分割、`write_derivations_batch` / `register_valid_paths_with_outputs_batch`）、LRU キャッシュ（`node_cache` 256 / `meta_cache` 32,768）、AVX2 `vpshufb` 32B スキップ＋末尾 `u64` ハッシュ照合 `NixBase32Matcher`（`all_matched()` 早期終了）、ゼロコピー `ScanState`＋`canonicalize_in_place`（`MovePreCanonicalized`）、128 KiB パイプライン NAR 展開＋1 ワーカー非同期 refscan、フル `nix.conf` パーサ、プロファイル世代管理、ハードリンク最適化（`optimise`）、GC、NAR 整合性検証 |
+| **Nix Daemon (Protocol 1.37)** | `snix/nix-compat`, `snix/nix-daemon` | プロトコル 1.37 全主要操作（`BuildPaths`, `BuildPathsWithResults`, `BuildDerivation`, `QueryMissing`, `QueryDerivationOutputMap`, `AddToStore`, `AddTextToStore`, `CollectGarbage`, `OptimiseStore`, `VerifyStore`, `AddSignatures`, `AddPermRoot`, `RegisterDrvOutput`, `QueryRealisation` 等）、Curve25519 バッチ `verify_batch`、1 パス `DerivationBuilder::build_with_hdm`＆ストリーミング `calculate_derivation_path`、`AddTextToStore` インメモリ NAR ハッシュ、`BuildPathsWithResults` CPM 優先度事前計算、Unix ソケット & `--stdio` 待受、上流 `NarHash`/`Outputs` ワイヤー形式修正 |
+| **マルチコール CLI & NixOS** | `snix/cli/rnix` (`rnix`) | `argv[0]` 自動振り分け＋15 コマンド統合バイナリ（`nix`, `nix-build`, `nix-instantiate`, `nix-store`, `nix-hash`, `nix-env`, `nix-shell`, `nix-prefetch-url`, `nix-copy-closure`, `nix-collect-garbage`, `nix-channel`, `nix-daemon`, `nixos-rebuild`, `nixos-option`, `nixos-version`）、`DaemonPathInfoService` LRU キャッシュ（`meta_cache` 4,096 / `cache` 64）、`nix build` / `flake check` / `nix-build` / `nix-store -r` 一括バッチリアライズ、`[profile.release]` ThinLTO + `codegen-units = 1` |
 
 ---
 
@@ -102,19 +103,41 @@ C++ Nix（`2.28.0` 基準、実バイナリ `2.31.2` 対照）とストアパス
 
 ---
 
+## 出力不変の数学的ビルド最適化とベンチマーク
+
+出力ハッシュ・`.drvPath`・言語セマンティクスを変えずに、以下の 4 層で数学的・アルゴリズム的最適化を実装しています（`crates.io` 新規依存追加なし、`Cargo.lock` 内の `curve25519-dalek` 4.1.3 を再利用）。
+
+1. **計算量・永続データ構造 (`snix/eval`, `snix/nix-compat`)**: `builtins.sort` を比較回数 `O(n log n)`（既ソート `O(n)`）の自然ラン安定マージソートへ置換、`replaceStrings` への Aho-Corasick (`LeftmostFirst`) 適用、`GenericClosureKeys`（`FxHashSet`＋64 要素ソートチャンク）、`Arc<NixContext>` の `O(1)` 共有、永続差分属性マップ `AttrsRep::Overlay`＋`OnceCell` `sorted_keys`、`ImportCache.canon_cache`、および 1 パス `DerivationBuilder::build_with_hdm`・ストリーミング `calculate_derivation_path` を導入。
+2. **SIMD 参照スキャン＆暗号バッチ検証 (`snix/castore`, `snix/nix-compat`)**: `NixBase32Matcher` に AVX2 `vpshufb` 32B ブロックスキップ＋末尾 `u64` ハッシュテーブル照合＋`all_matched()` 早期終了を導入し、Ed25519 署名検証を Curve25519 マルチスカラー `VerifyingKey::verify_batch` へ統合（Strict Ed25519・`.is_identity()` 互換保持）。
+3. **グラフスケジューリング・パイプライン I/O・SQLite CTE (`snix/store`, `snix/local-store`, `snix/build`, `snix/build-glue`, `snix/nix-daemon`)**: クリティカルパス法（CPM）優先度付き `PrioritySemaphore`＆一括 `realize_derivations_batch`、世代安全・疎ビットセット `ClosureCache`（上限 16,384）、64 並列 `query_missing`／`FuturesUnordered` `.narinfo` 取得＆並列フォールバックプローブ、12 並列 Kahn 位相順 NAR パイプライン展開（`IO_BUF_SIZE = 64 KiB` / `PIPE_BUF_SIZE = 128 KiB`＋1 ワーカー非同期 refscan）、1 パス `SingleFileNarHasher`、ゼロコピー `ScanState`＋`MovePreCanonicalized`、SQLite `WITH RECURSIVE` CTE クロージャ検索（500 件チャンク）＆`write_derivations_batch`、LRU キャッシュ拡充（`LocalNixStore`: `node_cache` 256 / `meta_cache` 32,768、`DaemonPathInfoService`: `meta_cache` 4,096 / `cache` 64）を実装。
+4. **コンパイラ最適化・Crane パッケージング (`snix/Cargo.toml`, `../../pkgs/rnix.nix`)**: `[profile.release]` に ThinLTO（`lto = "thin"`）＋`codegen-units = 1` を適用し、Nix ビルド側では `fastCrane.craneLib`（`vendorCargoDeps`＋`buildDepsOnly`＋`buildPackage`＋`cargoTest` + `mold`、`rustPlatform.buildRustPackage` フォールバック付き）で増分ビルドを高速化。
+
+### 実測ベンチマーク（最適化前後、全項目で出力完全一致を確認）
+
+| ベンチマーク項目 | 最適化前 | 最適化後 | 改善倍率 / 効果 |
+| :--- | ---: | ---: | ---: |
+| `builtins.sort`（4,000 要素逆順） | 14,219.9 ms | 56.4 ms | **252.0x** |
+| `builtins.sort`（8,000 要素逆順） | 55,266.6 ms | 113.0 ms | **489.2x**（`O(n²)` → `O(n log n)`） |
+| `builtins.replaceStrings`（64 パターン・約 180 KB） | 59.5 ms | 34.6 ms | **1.72x** |
+| `builtins.genericClosure`（10,000 キー） | 51.7 ms | 42.5 ms | **1.22x** |
+| NixOS フル構成評価（`/etc/nixos` `toplevel.drvPath`） | 42,989.6 ms | 38,681.5 ms | **1.11x（-4.3 秒）** |
+| リリースバイナリサイズ（`.rnix-wrapped` / Crane + `mold` + ThinLTO） | 62.2 MB (`62,249,824 B`) | 46.6 MB (`46,644,088 B`) | **-25.1%** |
+
+---
+
 ## テストの実行
 
 ```bash
 cd snix
-cargo test -p snix-eval -p snix-glue -p snix-build -p snix-build-glue \
-  -p rnix-local-store -p nix-daemon -p rnix-cli
+cargo test -p snix-castore -p snix-eval -p snix-store -p snix-glue \
+  -p snix-build -p snix-build-glue -p rnix-local-store -p nix-daemon -p rnix-cli
 cargo test -p nix-compat --features "daemon serde"
 
 # C++ Nix 実バイナリとのハッシュ差分テスト（14 項目）
 CPPNIX_BIN=/path/to/cpp-nix/bin/nix cargo test -p rnix-cli --test rnix_cpp_hash_diff
 ```
 
-- `nix-compat --features "daemon serde"`（1,788 passed; 3 ignored）、`snix-eval`・`snix-castore`・`snix-store`・`snix-build-glue`・`snix-glue`（18 passed）・`rnix-local-store`（8 passed）・`nix-daemon`（unit 2 / `lowmem_local_store` 2 / `rnix_step6_daemon` 2）および `rnix-cli`（unit 5 / E2E 8 / C++ Nix `2.31.2` 対照 `rnix_cpp_hash_diff` 14）が合格することを確認済みです。
+- 最適化後の検証対象スイート全 **2,718 件合格・失敗 0 件**（`nix-compat --features "daemon serde"`: unit 1,790 + 統合 30 [3 ignored]、`snix-castore`: 304 [1 ignored]、`snix-eval`: 370、`snix-store`: 101、`snix-build`: 46、`snix-build-glue`: 35、`rnix-local-store`: 8、`nix-daemon`: unit 2 / `lowmem_local_store` 2 / `rnix_step6_daemon` 2、`rnix-cli`: unit 5 / `rnix_e2e_compat` 9 / C++ Nix `2.31.2` 対照 `rnix_cpp_hash_diff` 14）、および Crane + ThinLTO パッケージビルド＋`installCheckPhase` の通過を確認済みです。
 
 > **注記**: `lowmem_local_store` / `rnix_step6_daemon` / `rnix_e2e_compat` などのサンドボックス統合テストを直接実行する場合は、`SNIX_BUILD_SANDBOX_SHELL` に `CONFIG_FEATURE_SH_STANDALONE=y` でビルドされた静的 `busybox` を指定してください。また実運用 NixOS マシン上での完全な上流 `nixpkgs` / `nixos` 評価および systemd・ブートローダの実切替検証には、`nixpkgs` チェックアウトと実 NixOS 環境が必要です。
 
