@@ -44,6 +44,7 @@ pub struct FullNixConfig {
     pub connect_timeout: u64,
     pub max_silent_time: u64,
     pub timeout: u64,
+    pub narinfo_cache_negative_ttl: u64,
     pub impure_env: BTreeMap<String, String>,
     pub extra_raw: BTreeMap<String, String>,
 }
@@ -108,6 +109,7 @@ impl Default for FullNixConfig {
             connect_timeout: 0,
             max_silent_time: 0,
             timeout: 0,
+            narinfo_cache_negative_ttl: 3600,
             impure_env: BTreeMap::new(),
             extra_raw: BTreeMap::new(),
         }
@@ -294,6 +296,14 @@ impl FullNixConfig {
             "timeout" => {
                 self.timeout = val.parse().unwrap_or(0);
             }
+            "narinfo-cache-negative-ttl" => {
+                self.narinfo_cache_negative_ttl = val.parse().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid narinfo-cache-negative-ttl '{val}'"),
+                    )
+                })?;
+            }
             "impure-env" => {
                 for tok in val.split_whitespace() {
                     if let Some((ek, ev)) = tok.split_once('=') {
@@ -365,6 +375,7 @@ mod tests {
             extra-substituters = https://my-cache.example.org
             extra-experimental-features = ca-derivations pipe-operators
             auto-optimise-store = true
+            narinfo-cache-negative-ttl = 0
             "#,
             None,
         )
@@ -374,6 +385,7 @@ mod tests {
         assert_eq!(cfg.cores, 4);
         assert_eq!(cfg.sandbox, SandboxSetting::Relaxed);
         assert!(cfg.auto_optimise_store);
+        assert_eq!(cfg.narinfo_cache_negative_ttl, 0);
         assert_eq!(
             cfg.substituters,
             vec!["https://cache.nixos.org", "https://my-cache.example.org"]

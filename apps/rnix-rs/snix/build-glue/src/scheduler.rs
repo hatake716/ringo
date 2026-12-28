@@ -56,7 +56,7 @@ type DerivationSingleFlight =
 const MAX_DRV_CACHE_ENTRIES: usize = 65_536;
 
 /// Runtime configuration for [`BuildScheduler`] (binary caches, signature verification, build cores).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SchedulerConfig {
     /// Binary cache substituter URLs (e.g. `https://cache.nixos.org`, `file:///tmp/cache`).
     pub substituters: Vec<Url>,
@@ -68,6 +68,27 @@ pub struct SchedulerConfig {
     pub build_cores: Option<usize>,
     /// Whether to stream build stdout/stderr to host stderr.
     pub print_build_logs: bool,
+    /// Fall back to local builds when a binary cache substitution fails (non-404 error).
+    pub fallback: bool,
+    /// Whether local derivation builds are permitted (`max-jobs > 0`).
+    pub allow_local_builds: bool,
+    /// Negative `.narinfo` cache TTL in seconds (`0` disables negative caching).
+    pub narinfo_cache_negative_ttl: u64,
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            substituters: Vec::new(),
+            trusted_public_keys: Vec::new(),
+            require_sigs: false,
+            build_cores: None,
+            print_build_logs: false,
+            fallback: true,
+            allow_local_builds: true,
+            narinfo_cache_negative_ttl: 3600,
+        }
+    }
 }
 
 /// Result of querying missing paths for a set of derivations / store paths (`QueryMissing` / `--dry-run`).
@@ -141,6 +162,10 @@ impl BuildScheduler {
 
     /// Update scheduler configuration (substituters, trusted public keys, build cores, log printing).
     pub fn set_config(&self, config: SchedulerConfig) {
+        self.fetcher
+            .set_narinfo_negative_ttl(std::time::Duration::from_secs(
+                config.narinfo_cache_negative_ttl,
+            ));
         *self.config.write() = config;
     }
 
@@ -220,9 +245,26 @@ impl BuildScheduler {
                 debug!(%store_path, "substituted store path from binary cache");
                 Ok(Some(meta))
             }
-            Err(e) => {
+            Err(e) if crate::fetchers::is_fetcher_not_found(&e) => {
                 debug!(%store_path, error = %e, "substituter miss");
                 Ok(None)
+            }
+            Err(e) => {
+                warn!(%store_path, error = %e, "binary cache substitution failed");
+                eprintln!(
+                    "warning: substitution of '{}' failed: {}",
+                    store_path.to_absolute_path(),
+                    e
+                );
+                if !cfg.fallback {
+                    Err(io::Error::other(format!(
+                        "substitution of '{}' failed: {}",
+                        store_path.to_absolute_path(),
+                        e
+                    )))
+                } else {
+                    Ok(None)
+                }
             }
         }
     }
@@ -519,74 +561,166 @@ impl BuildScheduler {
 
     /// Collect missing derivations for `QueryMissing` / `--dry-run`, scoped to `requested_outputs` per target.
     ///
-    /// Tracks checked output sets per derivation so shared dependencies with multiple requested
-    /// outputs are inspected incrementally without re-expanding `input_derivations`, and unrequested
-    /// outputs (such as `-debug` or `-doc`) never trigger false missing builds.
+    /// Probes configured substituters concurrently for missing requested outputs (respecting
+    /// `allowSubstitutes`), populates `will_substitute` / `download_size` / `nar_size`, and only
+    /// recurses into `input_derivations` for paths that must be built locally.
     pub async fn query_missing_for_derivations_with_outputs(
         &self,
         targets: &[(StorePath, Option<BTreeSet<OutputName>>)],
     ) -> io::Result<MissingPathsSummary> {
+        let cfg = self.config();
         let mut summary = MissingPathsSummary::default();
         // `None` means all outputs of that derivation were already checked; `Some(set)` tracks checked names.
         let mut checked_outputs: HashMap<StorePath, Option<BTreeSet<OutputName>>> = HashMap::new();
         let mut will_build_set: HashSet<StorePath> = HashSet::new();
+        let mut will_sub_set: HashSet<StorePath> = HashSet::new();
         let mut unknown_set: HashSet<StorePath> = HashSet::new();
         let mut queue: VecDeque<(StorePath, Option<BTreeSet<OutputName>>)> =
             targets.iter().cloned().collect();
 
-        while let Some((drv_path, req_outs)) = queue.pop_front() {
-            let need_all = req_outs.as_ref().is_none_or(BTreeSet::is_empty);
-            let new_req_outs: Option<BTreeSet<OutputName>> = match checked_outputs.get_mut(&drv_path) {
-                Some(None) => continue,
-                Some(Some(prev)) => {
-                    if need_all {
-                        checked_outputs.insert(drv_path.clone(), None);
-                        None
-                    } else {
-                        let req = req_outs.unwrap();
-                        let diff: BTreeSet<OutputName> = req.difference(prev).cloned().collect();
-                        if diff.is_empty() {
-                            continue;
+        struct WaveEntry {
+            drv_path: StorePath,
+            drv: Arc<UnverifiedDerivation>,
+            missing_outputs: Vec<StorePath>,
+            allow_substitutes: bool,
+        }
+
+        while !queue.is_empty() {
+            let mut wave: Vec<WaveEntry> = Vec::with_capacity(16);
+            while wave.len() < 16 {
+                let Some((drv_path, req_outs)) = queue.pop_front() else {
+                    break;
+                };
+                let need_all = req_outs.as_ref().is_none_or(BTreeSet::is_empty);
+                let new_req_outs: Option<BTreeSet<OutputName>> =
+                    match checked_outputs.get_mut(&drv_path) {
+                        Some(None) => continue,
+                        Some(Some(prev)) => {
+                            if need_all {
+                                checked_outputs.insert(drv_path.clone(), None);
+                                None
+                            } else {
+                                let req = req_outs.unwrap();
+                                let diff: BTreeSet<OutputName> =
+                                    req.difference(prev).cloned().collect();
+                                if diff.is_empty() {
+                                    continue;
+                                }
+                                prev.extend(diff.iter().cloned());
+                                Some(diff)
+                            }
                         }
-                        prev.extend(diff.iter().cloned());
-                        Some(diff)
-                    }
-                }
-                None => {
-                    if need_all {
-                        checked_outputs.insert(drv_path.clone(), None);
-                        None
-                    } else {
-                        let req = req_outs.unwrap();
-                        checked_outputs.insert(drv_path.clone(), Some(req.clone()));
-                        Some(req)
-                    }
-                }
-            };
+                        None => {
+                            if need_all {
+                                checked_outputs.insert(drv_path.clone(), None);
+                                None
+                            } else {
+                                let req = req_outs.unwrap();
+                                checked_outputs.insert(drv_path.clone(), Some(req.clone()));
+                                Some(req)
+                            }
+                        }
+                    };
 
-            let Ok(drv) = self.load_derivation_arc(&drv_path).await else {
-                if unknown_set.insert(drv_path.clone()) {
-                    summary.unknown.push(drv_path);
+                let Ok(drv) = self.load_derivation_arc(&drv_path).await else {
+                    if unknown_set.insert(drv_path.clone()) {
+                        summary.unknown.push(drv_path);
+                    }
+                    continue;
+                };
+
+                let outputs_to_check = select_output_paths(&drv, new_req_outs.as_ref())?;
+                let mut missing_outputs = Vec::new();
+                for (_, out_sp) in outputs_to_check {
+                    if !self
+                        .path_info_service
+                        .has(*out_sp.digest())
+                        .await
+                        .map_err(io::Error::other)?
+                    {
+                        missing_outputs.push(out_sp);
+                    }
                 }
+                if missing_outputs.is_empty() {
+                    continue;
+                }
+
+                let allow_substitutes = !cfg.substituters.is_empty()
+                    && drv
+                        .environment()
+                        .get("allowSubstitutes")
+                        .map(|b| b.as_slice() != b"0" && b.as_slice() != b"false")
+                        .unwrap_or(true);
+
+                wave.push(WaveEntry {
+                    drv_path,
+                    drv,
+                    missing_outputs,
+                    allow_substitutes,
+                });
+            }
+
+            if wave.is_empty() {
                 continue;
-            };
+            }
 
-            let outputs_to_check = select_output_paths(&drv, new_req_outs.as_ref())?;
-            let mut all_valid = true;
-            for (_, out_sp) in outputs_to_check {
-                if !self
-                    .path_info_service
-                    .has(*out_sp.digest())
-                    .await
-                    .map_err(io::Error::other)?
-                {
-                    all_valid = false;
+            let probe_targets: Vec<(usize, StorePath)> = wave
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.allow_substitutes)
+                .flat_map(|(idx, entry)| {
+                    entry
+                        .missing_outputs
+                        .iter()
+                        .map(move |sp| (idx, sp.clone()))
+                })
+                .collect();
+
+            let probe_results: Vec<(usize, Result<Vec<(StorePath, u64, u64)>, _>)> =
+                stream::iter(probe_targets)
+                    .map(|(idx, sp)| {
+                        let cfg_ref = &cfg;
+                        async move {
+                            let res = self
+                                .fetcher
+                                .probe_substituter_closure(
+                                    &cfg_ref.substituters,
+                                    &sp,
+                                    &cfg_ref.trusted_public_keys,
+                                    cfg_ref.require_sigs,
+                                )
+                                .await;
+                            (idx, res)
+                        }
+                    })
+                    .buffer_unordered(16)
+                    .collect()
+                    .await;
+
+            let mut per_entry_ok = vec![true; wave.len()];
+            let mut per_entry_sub: Vec<Vec<(StorePath, u64, u64)>> =
+                vec![Vec::new(); wave.len()];
+            for (idx, res) in probe_results {
+                match res {
+                    Ok(closure_items) => per_entry_sub[idx].extend(closure_items),
+                    Err(_) => per_entry_ok[idx] = false,
                 }
             }
-            if !all_valid && will_build_set.insert(drv_path.clone()) {
-                summary.will_build.push(drv_path.clone());
-                for (input_drv, outs) in drv.input_derivations() {
-                    queue.push_back((input_drv.clone(), Some(outs.clone())));
+
+            for (idx, entry) in wave.into_iter().enumerate() {
+                if entry.allow_substitutes && per_entry_ok[idx] {
+                    for (sub_sp, dl_size, nar_size) in per_entry_sub[idx].drain(..) {
+                        if will_sub_set.insert(sub_sp.clone()) {
+                            summary.will_substitute.push(sub_sp);
+                            summary.download_size = summary.download_size.saturating_add(dl_size);
+                            summary.nar_size = summary.nar_size.saturating_add(nar_size);
+                        }
+                    }
+                } else if will_build_set.insert(entry.drv_path.clone()) {
+                    summary.will_build.push(entry.drv_path.clone());
+                    for (input_drv, outs) in entry.drv.input_derivations() {
+                        queue.push_back((input_drv.clone(), Some(outs.clone())));
+                    }
                 }
             }
         }
@@ -751,6 +885,12 @@ impl BuildScheduler {
         }
 
         let cfg = self.config();
+        if !cfg.allow_local_builds {
+            return Err(io::Error::other(format!(
+                "unable to start any build for '{}'; max-jobs is 0 and the path could not be substituted",
+                drv_path.to_absolute_path()
+            )));
+        }
         let builder_cfg = BuilderConfig {
             build_cores: cfg.build_cores,
         };
@@ -2415,5 +2555,229 @@ mod tests {
         assert!(res.contains_key(top_drv.outputs().get(&OutputName::out()).unwrap()));
         // Exactly 4 builds: shared once, left, right, top (no duplicate build of `shared`).
         assert_eq!(build_count.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn multiframe_zstd_substitution_query_missing_max_jobs_zero_and_fallback_false() {
+        use nix_compat::derivation::DerivationBuilder;
+        use nix_compat::nixbase32;
+        use nix_compat::nixhash::Sha256Digester;
+        use snix_store::decompression::copy_zstd_compressed;
+        use snix_store::path_info::PathInfo;
+        use snix_store::pathinfoservice::MockPathInfoService;
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let store_dir = tmp.path().join("nix/store");
+        std::fs::create_dir_all(cache.join("nar")).unwrap();
+        std::fs::create_dir_all(&store_dir).unwrap();
+
+        let blob_engine = snix_castore::utils::gen_test_blob_engine();
+        let dir_svc = Arc::new(snix_castore::utils::gen_test_directory_service());
+        let nar_calc: Arc<dyn NarCalculationService> = Arc::new(
+            snix_store::nar::Renderer::new(blob_engine.clone(), dir_svc.clone()),
+        );
+
+        let mut kp = KnownPaths::default();
+        let make_drv = |kp: &mut KnownPaths, name: &str| {
+            let mut b = DerivationBuilder::default();
+            b.command = ":".into();
+            b.system = "x86_64-linux".into();
+            b.environment.insert("name".into(), name.into());
+            b.environment.insert("builder".into(), ":".into());
+            b.environment.insert("system".into(), "x86_64-linux".into());
+            kp.add_derivation(StorePathName::from_str(name).unwrap(), b)
+                .unwrap()
+                .clone()
+        };
+        let cached_drv = make_drv(&mut kp, "cached-zstd");
+        let broken_drv = make_drv(&mut kp, "broken-nar");
+        let uncached_drv = make_drv(&mut kp, "uncached-pkg");
+
+        for d in [&cached_drv, &broken_drv, &uncached_drv] {
+            std::fs::write(
+                store_dir.join(d.drv_path().to_string()),
+                d.as_unverified().to_aterm_bytes(),
+            )
+            .unwrap();
+        }
+
+        // Write a valid multi-frame Zstd NAR for cached_drv's output.
+        let cached_out = cached_drv.outputs().get(&OutputName::out()).unwrap().clone();
+        let payload = b"multi-frame-zstd-nar-payload-".repeat(32);
+        let digest = {
+            let mut bw = blob_engine.open_write().await;
+            bw.write_all(&payload).await.unwrap();
+            bw.close().await.unwrap()
+        };
+        let node = Node::File {
+            digest,
+            size: payload.len() as u64,
+            executable: false,
+        };
+        let (nar_size, nar_sha256) = nar_calc.calculate_nar(&node).await.unwrap();
+        let mut reader = snix_store::nar::Reader::new(&node, blob_engine.clone(), dir_svc.clone())
+            .await
+            .unwrap();
+        let mut nar_bytes = Vec::new();
+        reader.read_to_end(&mut nar_bytes).await.unwrap();
+        let mid = nar_bytes.len() / 2;
+        let mut multi_zst = Vec::new();
+        for chunk in [&nar_bytes[..mid], &nar_bytes[mid..]] {
+            copy_zstd_compressed(chunk, &mut multi_zst).await.unwrap();
+        }
+        let nar_rel = "nar/multiframe.nar.zst";
+        std::fs::write(cache.join(nar_rel), &multi_zst).unwrap();
+        let file_sha256: [u8; 32] = {
+            let mut d = Sha256Digester::new();
+            d.update(&multi_zst);
+            d.finalize().into()
+        };
+        let cached_narinfo = format!(
+            "StorePath: {}\nURL: {}\nCompression: zstd\nFileHash: sha256:{}\nFileSize: {}\nNarHash: sha256:{}\nNarSize: {}\n",
+            cached_out.to_absolute_path(),
+            nar_rel,
+            nixbase32::encode(&file_sha256),
+            multi_zst.len(),
+            nixbase32::encode(&nar_sha256),
+            nar_size,
+        );
+        std::fs::write(
+            cache.join(format!("{}.narinfo", nixbase32::encode(cached_out.digest()))),
+            cached_narinfo,
+        )
+        .unwrap();
+
+        // Write a corrupt NAR entry for broken_drv to exercise fallback = false vs true.
+        let broken_out = broken_drv.outputs().get(&OutputName::out()).unwrap().clone();
+        std::fs::write(cache.join("nar/broken.nar.zst"), b"\x28\xb5\x2f\xfdcorrupt-zstd")
+            .unwrap();
+        let broken_narinfo = format!(
+            "StorePath: {}\nURL: nar/broken.nar.zst\nCompression: zstd\nFileHash: sha256:{}\nFileSize: 16\nNarHash: sha256:{}\nNarSize: 100\n",
+            broken_out.to_absolute_path(),
+            nixbase32::encode(&[0u8; 32]),
+            nixbase32::encode(&[0u8; 32]),
+        );
+        std::fs::write(
+            cache.join(format!("{}.narinfo", nixbase32::encode(broken_out.digest()))),
+            broken_narinfo,
+        )
+        .unwrap();
+
+        let store_map: Arc<Mutex<HashMap<[u8; 20], PathInfo>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let mut mock_pi = MockPathInfoService::new();
+        {
+            let dir_c = store_dir.clone();
+            mock_pi
+                .expect_local_store_dir()
+                .returning(move || Some(dir_c.clone()));
+        }
+        {
+            let m = store_map.clone();
+            mock_pi
+                .expect_get_metadata()
+                .returning(move |d| Ok(m.lock().unwrap().get(&d).map(PathInfo::metadata)));
+        }
+        {
+            let m = store_map.clone();
+            mock_pi
+                .expect_get()
+                .returning(move |d| Ok(m.lock().unwrap().get(&d).cloned()));
+        }
+        {
+            let m = store_map.clone();
+            mock_pi
+                .expect_has()
+                .returning(move |d| Ok(m.lock().unwrap().contains_key(&d)));
+        }
+        {
+            let m = store_map.clone();
+            let dir_c = store_dir.clone();
+            mock_pi
+                .expect_put_from_disk()
+                .returning(move |meta, src_path, _mode| {
+                    let dest = dir_c.join(meta.store_path.to_string());
+                    if !dest.exists() {
+                        std::fs::rename(&src_path, &dest)
+                            .map_err(|e| Box::new(e) as snix_store::pathinfoservice::Error)?;
+                    }
+                    let pi = PathInfo {
+                        store_path: meta.store_path.clone(),
+                        node: Node::Directory {
+                            digest: Directory::default().digest(),
+                            size: 0,
+                        },
+                        references: meta.references.clone(),
+                        nar_size: meta.nar_size,
+                        nar_sha256: meta.nar_sha256,
+                        signatures: meta.signatures.clone(),
+                        deriver: meta.deriver.clone(),
+                        ca: meta.ca.clone(),
+                    };
+                    m.lock().unwrap().insert(*meta.store_path.digest(), pi);
+                    Ok(Some(meta))
+                });
+        }
+
+        let mock_build = MockBuildService::new();
+        let build_count = mock_build.build_count.clone();
+        let scheduler = Arc::new(BuildScheduler::new(
+            blob_engine,
+            dir_svc,
+            Arc::new(mock_pi) as Arc<dyn PathInfoService>,
+            nar_calc,
+            Arc::new(mock_build),
+            vec![],
+            2,
+            2,
+        ));
+        scheduler.set_config(SchedulerConfig {
+            substituters: vec![Url::from_directory_path(&cache).unwrap()],
+            trusted_public_keys: vec![],
+            require_sigs: false,
+            fallback: false,
+            allow_local_builds: false,
+            narinfo_cache_negative_ttl: 0,
+            ..Default::default()
+        });
+
+        // 1. query_missing classifies cached_drv -> will_substitute (0 will_build) and uncached_drv -> will_build.
+        let q = scheduler
+            .query_missing_for_derivations(&[
+                cached_drv.drv_path().to_owned(),
+                uncached_drv.drv_path().to_owned(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(q.will_substitute, vec![cached_out.clone()]);
+        assert_eq!(q.will_build, vec![uncached_drv.drv_path().to_owned()]);
+        assert_eq!(q.download_size, multi_zst.len() as u64);
+        assert_eq!(q.nar_size, nar_size);
+
+        // 2. Realizing cached_drv substitutes cleanly even with allow_local_builds = false & multi-frame Zstd!
+        let realized = scheduler
+            .realize_derivation_outputs_metadata_for(&cached_drv.drv_path().to_owned(), None, false)
+            .await
+            .unwrap();
+        assert!(realized.contains_key(&cached_out));
+        assert_eq!(std::fs::read(store_dir.join(cached_out.to_string())).unwrap(), payload);
+        assert_eq!(build_count.load(Ordering::SeqCst), 0);
+
+        // 3. Uncached derivation with max-jobs = 0 (allow_local_builds = false) fails cleanly instead of building.
+        let uncached_err = scheduler
+            .realize_derivation_outputs_metadata_for(&uncached_drv.drv_path().to_owned(), None, false)
+            .await
+            .unwrap_err();
+        assert!(uncached_err.to_string().contains("max-jobs is 0"));
+
+        // 4. Corrupt NAR with fallback = false returns an explicit error instead of building locally.
+        let broken_err = scheduler
+            .realize_derivation_outputs_metadata_for(&broken_drv.drv_path().to_owned(), None, false)
+            .await
+            .unwrap_err();
+        assert!(broken_err.to_string().contains("substitution of"));
     }
 }

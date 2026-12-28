@@ -35,7 +35,7 @@ use crate::classic::{
 };
 use crate::runtime::{
     CommonOpts, EvalOutputMode, RnixRuntime, format_attr_selector, format_eval_errors,
-    sign_nix_fingerprint, try_parse_common_flag, value_as_string,
+    print_missing_paths_summary, sign_nix_fingerprint, try_parse_common_flag, value_as_string,
 };
 
 unsafe extern "C" {
@@ -695,12 +695,7 @@ fn cmd_build(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
 
     if dry_run {
         let summary = rt.query_missing_derivations_with_outputs(&targets)?;
-        if !summary.will_build.is_empty() {
-            eprintln!("these {} derivations will be built:", summary.will_build.len());
-            for d in &summary.will_build {
-                eprintln!("  {}", d.to_absolute_path());
-            }
-        }
+        print_missing_paths_summary(&summary);
         return Ok(());
     }
 
@@ -4366,6 +4361,9 @@ pub fn run_nix_daemon(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
         require_sigs: rt.config.require_sigs,
         build_cores: (rt.config.cores > 0).then_some(rt.config.cores),
         print_build_logs: opts.print_build_logs,
+        fallback: rt.config.fallback,
+        allow_local_builds: rt.config.max_jobs > 0,
+        narinfo_cache_negative_ttl: rt.config.narinfo_cache_negative_ttl,
     };
     let daemon_io = Arc::new(nix_daemon::SnixDaemon::with_local_store_concurrency(
         rt.local_store.clone(),
@@ -4540,10 +4538,12 @@ fn cmd_show_config(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
     println!("auto-optimise-store = {}", cfg.auto_optimise_store);
     println!("cores = {}", cfg.cores);
     println!("experimental-features = {}", cfg.experimental_features.join(" "));
+    println!("fallback = {}", cfg.fallback);
     println!("keep-derivations = {}", cfg.keep_derivations);
     println!("keep-failed = {}", cfg.keep_failed);
     println!("keep-outputs = {}", cfg.keep_outputs);
     println!("max-jobs = {}", cfg.max_jobs);
+    println!("narinfo-cache-negative-ttl = {}", cfg.narinfo_cache_negative_ttl);
     println!("require-sigs = {}", cfg.require_sigs);
     println!("sandbox = {:?}", cfg.sandbox);
     println!("store = {}", cfg.store_uri);

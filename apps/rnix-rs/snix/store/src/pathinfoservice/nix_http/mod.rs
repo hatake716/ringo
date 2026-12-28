@@ -366,12 +366,21 @@ where
             // handle decompression, depending on the compression field.
             let mut r: Box<dyn AsyncRead + Send + Unpin> = match narinfo.compression {
                 None => Box::new(r) as Box<dyn AsyncRead + Send + Unpin>,
-                Some("bzip2") => Box::new(async_compression::tokio::bufread::BzDecoder::new(r))
-                    as Box<dyn AsyncRead + Send + Unpin>,
-                Some("gzip") => Box::new(async_compression::tokio::bufread::GzipDecoder::new(r))
-                    as Box<dyn AsyncRead + Send + Unpin>,
-                Some("xz") => Box::new(async_compression::tokio::bufread::XzDecoder::new(r))
-                    as Box<dyn AsyncRead + Send + Unpin>,
+                Some("bzip2") => {
+                    let mut decoder = async_compression::tokio::bufread::BzDecoder::new(r);
+                    decoder.multiple_members(true);
+                    Box::new(decoder) as Box<dyn AsyncRead + Send + Unpin>
+                }
+                Some("gzip") => {
+                    let mut decoder = async_compression::tokio::bufread::GzipDecoder::new(r);
+                    decoder.multiple_members(true);
+                    Box::new(decoder) as Box<dyn AsyncRead + Send + Unpin>
+                }
+                Some("xz") => {
+                    let mut decoder = async_compression::tokio::bufread::XzDecoder::new(r);
+                    decoder.multiple_members(true);
+                    Box::new(decoder) as Box<dyn AsyncRead + Send + Unpin>
+                }
                 Some("zstd") => {
                     // NARs are often many concatenated zstd frames; the default decoder
                     // stops after the first.

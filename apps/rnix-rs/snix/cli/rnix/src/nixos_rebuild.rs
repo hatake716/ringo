@@ -18,8 +18,8 @@ use snix_glue::flakes::installable::FlakeInstallable;
 
 use crate::nix2::{resolve_and_eval_flake_drv_paths, resolve_and_eval_flake_expr, run_nix2};
 use crate::runtime::{
-    CommonOpts, EvalOutputMode, RnixRuntime, format_eval_errors, try_parse_common_flag,
-    value_as_string,
+    CommonOpts, EvalOutputMode, RnixRuntime, format_eval_errors, print_missing_paths_summary,
+    try_parse_common_flag, value_as_string,
 };
 
 /// `nixos-rebuild` drop-in CLI.
@@ -341,13 +341,13 @@ pub fn run_nixos_rebuild(args: &[String]) -> io::Result<()> {
 
     if action == "dry-build" {
         let summary = rt.query_missing_derivations(std::slice::from_ref(&drv_sp))?;
-        if !summary.will_build.is_empty() {
-            eprintln!("these {} derivations will be built:", summary.will_build.len());
-            for d in &summary.will_build {
-                eprintln!("  {}", d.to_absolute_path());
-            }
-        } else {
+        if summary.will_build.is_empty()
+            && summary.will_substitute.is_empty()
+            && summary.unknown.is_empty()
+        {
             eprintln!("system configuration is already up-to-date in the store");
+        } else {
+            print_missing_paths_summary(&summary);
         }
         return Ok(());
     }

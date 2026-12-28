@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import ast
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -187,6 +188,284 @@ def resolve_public_key(key_file: Path) -> str:
 
 def store_path_hash(store_path: str) -> str:
     return os.path.basename(store_path).split("-", 1)[0]
+
+
+NIXBASE32_ALPHABET = "0123456789abcdfghijklmnpqrsvwxyz"
+
+
+def nixbase32_encode(raw: bytes) -> str:
+    if not raw:
+        return ""
+    out_len = (len(raw) * 8 - 1) // 5 + 1
+    chars: list[str] = []
+    for n in range(out_len - 1, -1, -1):
+        b = n * 5
+        i = b // 8
+        j = b % 8
+        c = (raw[i] >> j) & 0x1F
+        if i + 1 < len(raw):
+            c |= (raw[i + 1] << (8 - j)) & 0x1F
+        chars.append(NIXBASE32_ALPHABET[c])
+    return "".join(chars)
+
+
+_ZSTD_FRAMES_RE = re.compile(r"^# Zstandard Frames:\s*(\d+)\s*$", re.MULTILINE)
+
+
+def count_zstd_frames(nar_path: Path) -> int:
+    res = run_cmd(["zstd", "-lv", str(nar_path)], capture=True)
+    text = res.stdout.decode("utf-8", errors="replace")
+    m = _ZSTD_FRAMES_RE.search(text)
+    if not m:
+        raise RuntimeError(f"Could not determine zstd frame count for {nar_path}: {text.strip()}")
+    return int(m.group(1))
+
+
+def _verify_nar_digest(nar_sha: bytes, nar_size: int, expected_nar_hash: str | None, expected_nar_size: int | None, context: str) -> None:
+    if expected_nar_size is not None and nar_size != expected_nar_size:
+        raise RuntimeError(
+            f"NAR size mismatch while repacking {context}: expected {expected_nar_size}, got {nar_size}"
+        )
+    if expected_nar_hash:
+        expected = expected_nar_hash.strip()
+        if expected.startswith("sha256:"):
+            digest_part = expected[len("sha256:") :]
+            if len(digest_part) == 64 and all(c in "0123456789abcdefABCDEF" for c in digest_part):
+                actual_str = f"sha256:{nar_sha.hex()}"
+                if actual_str != expected.lower():
+                    raise RuntimeError(
+                        f"NAR sha256 mismatch while repacking {context}: expected {expected}, got {actual_str}"
+                    )
+                return
+        actual_nix32 = f"sha256:{nixbase32_encode(nar_sha)}"
+        if actual_nix32 != expected:
+            raise RuntimeError(
+                f"NAR sha256 mismatch while repacking {context}: expected {expected}, got {actual_nix32}"
+            )
+
+
+def repack_nar_to_single_frame_zstd(
+    nar_path: Path,
+    *,
+    expected_nar_hash: str | None = None,
+    expected_nar_size: int | None = None,
+) -> tuple[Path, str, int]:
+    """Recompress a multi-frame .nar.zst into a strictly single-frame .nar.zst."""
+    fd, tmp_raw = tempfile.mkstemp(dir=nar_path.parent, prefix=".repack-", suffix=".nar.zst")
+    os.close(fd)
+    tmp_out = Path(tmp_raw)
+    nar_sha = hashlib.sha256()
+    nar_size = 0
+
+    dec: subprocess.Popen[bytes] | None = None
+    enc: subprocess.Popen[bytes] | None = None
+    try:
+        dec = subprocess.Popen(
+            ["zstd", "-d", "-c", str(nar_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        enc = subprocess.Popen(
+            ["zstd", "-T1", "-3", "-c", "-f", "-o", str(tmp_out)],
+            stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert dec.stdout is not None and enc.stdin is not None
+        try:
+            while True:
+                chunk = dec.stdout.read(1024 * 1024)
+                if not chunk:
+                    break
+                nar_sha.update(chunk)
+                nar_size += len(chunk)
+                enc.stdin.write(chunk)
+        finally:
+            try:
+                enc.stdin.flush()
+            except Exception:
+                pass
+            enc.stdin.close()
+            dec.stdout.close()
+
+        enc_err = enc.stderr.read().decode("utf-8", errors="replace").strip() if enc.stderr else ""
+        dec_err = dec.stderr.read().decode("utf-8", errors="replace").strip() if dec.stderr else ""
+        if enc.stderr is not None:
+            enc.stderr.close()
+        if dec.stderr is not None:
+            dec.stderr.close()
+        if dec.wait() != 0:
+            raise RuntimeError(f"zstd decompression failed for {nar_path.name}: {dec_err}")
+        if enc.wait() != 0:
+            raise RuntimeError(f"zstd single-frame compression failed for {nar_path.name}: {enc_err}")
+
+        _verify_nar_digest(
+            nar_sha.digest(),
+            nar_size,
+            expected_nar_hash,
+            expected_nar_size,
+            nar_path.name,
+        )
+
+        frames = count_zstd_frames(tmp_out)
+        if frames != 1:
+            raise RuntimeError(
+                f"Expected single zstd frame after repacking {nar_path.name}, got {frames}"
+            )
+
+        file_sha = hashlib.sha256()
+        file_size = 0
+        with tmp_out.open("rb") as fh:
+            while True:
+                block = fh.read(1024 * 1024)
+                if not block:
+                    break
+                file_sha.update(block)
+                file_size += len(block)
+
+        file_hash_nix32 = nixbase32_encode(file_sha.digest())
+        new_path = nar_path.parent / f"{file_hash_nix32}.nar.zst"
+        os.replace(tmp_out, new_path)
+        return new_path, file_hash_nix32, file_size
+    except BaseException:
+        for proc in (dec, enc):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        tmp_out.unlink(missing_ok=True)
+        raise
+
+
+def rewrite_narinfo_for_nar(
+    text: str,
+    *,
+    new_url: str,
+    new_file_hash: str,
+    new_file_size: int,
+) -> str:
+    """Rewrite URL/FileHash/FileSize in a .narinfo while preserving signed fields & Sig."""
+    had_trailing_nl = text.endswith("\n")
+    lines = text.splitlines()
+    out_lines: list[str] = []
+    saw_url = False
+    saw_file_hash = False
+    saw_file_size = False
+
+    for line in lines:
+        if line.startswith("URL:"):
+            out_lines.append(f"URL: {new_url}")
+            saw_url = True
+        elif line.startswith("FileHash:"):
+            out_lines.append(f"FileHash: sha256:{new_file_hash}")
+            saw_file_hash = True
+        elif line.startswith("FileSize:"):
+            out_lines.append(f"FileSize: {new_file_size}")
+            saw_file_size = True
+        else:
+            out_lines.append(line)
+
+    if not saw_url:
+        raise RuntimeError("Missing 'URL:' field in .narinfo while rewriting single-frame NAR")
+    if not saw_file_hash or not saw_file_size:
+        # Insert missing FileHash / FileSize right after URL or Compression if absent.
+        enriched: list[str] = []
+        inserted = False
+        for line in out_lines:
+            enriched.append(line)
+            if not inserted and line.startswith("URL:"):
+                if not saw_file_hash:
+                    enriched.append(f"FileHash: sha256:{new_file_hash}")
+                if not saw_file_size:
+                    enriched.append(f"FileSize: {new_file_size}")
+                inserted = True
+        out_lines = enriched
+
+    result = "\n".join(out_lines)
+    if had_trailing_nl:
+        result += "\n"
+    return result
+
+
+def _parse_narinfo_fields(text: str) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            fields.setdefault(k.strip(), v.strip())
+    return fields
+
+
+def normalize_cache_dir_single_frame_zstd(cache_dir: Path) -> int:
+    """Convert any multi-frame .nar.zst files referenced by *.narinfo in `cache_dir` to 1 frame."""
+    nar_refs: dict[Path, list[tuple[Path, str, str | None, int | None]]] = {}
+    for nf in sorted(cache_dir.glob("*.narinfo")):
+        text = nf.read_text(encoding="utf-8")
+        fields = _parse_narinfo_fields(text)
+        url_val = fields.get("URL", "")
+        comp_val = fields.get("Compression", "")
+        if not url_val:
+            continue
+        if comp_val and comp_val != "zstd":
+            continue
+        if not url_val.endswith(".nar.zst") and comp_val != "zstd":
+            continue
+        nar_path = (cache_dir / url_val).resolve()
+        if not nar_path.is_file():
+            raise RuntimeError(f"NAR file referenced by {nf.name} missing: {url_val}")
+        url_prefix = f"{os.path.dirname(url_val)}/" if "/" in url_val else ""
+        nar_hash = fields.get("NarHash")
+        nar_size_raw = fields.get("NarSize")
+        nar_size = int(nar_size_raw) if nar_size_raw and nar_size_raw.isdigit() else None
+        nar_refs.setdefault(nar_path, []).append((nf, url_prefix, nar_hash, nar_size))
+
+    repacked_count = 0
+    obsolete_paths: set[Path] = set()
+    kept_paths: set[Path] = set()
+
+    for old_nar, ref_list in sorted(nar_refs.items()):
+        frames = count_zstd_frames(old_nar)
+        if frames == 1:
+            kept_paths.add(old_nar)
+            continue
+        if frames < 1:
+            raise RuntimeError(f"Invalid zstd frame count {frames} for {old_nar.name}")
+
+        exp_hashes = {h for _, _, h, _ in ref_list if h}
+        exp_sizes = {s for _, _, _, s in ref_list if s is not None}
+        if len(exp_hashes) > 1 or len(exp_sizes) > 1:
+            raise RuntimeError(f"Conflicting NarHash/NarSize among .narinfo references to {old_nar.name}")
+
+        exp_hash = next(iter(exp_hashes), None)
+        exp_size = next(iter(exp_sizes), None)
+        old_size = old_nar.stat().st_size
+        new_nar, new_file_hash, new_file_size = repack_nar_to_single_frame_zstd(
+            old_nar,
+            expected_nar_hash=exp_hash,
+            expected_nar_size=exp_size,
+        )
+        kept_paths.add(new_nar.resolve())
+        if new_nar.resolve() != old_nar:
+            obsolete_paths.add(old_nar)
+
+        for nf, url_prefix, _, _ in ref_list:
+            rewritten = rewrite_narinfo_for_nar(
+                nf.read_text(encoding="utf-8"),
+                new_url=f"{url_prefix}{new_nar.name}",
+                new_file_hash=new_file_hash,
+                new_file_size=new_file_size,
+            )
+            nf.write_text(rewritten, encoding="utf-8")
+
+        repacked_count += 1
+        log(
+            f"Repacked multi-frame zstd NAR ({frames} -> 1 frame): {old_nar.name} "
+            f"({old_size / (1024 * 1024):.2f} MiB) -> {new_nar.name} "
+            f"({new_file_size / (1024 * 1024):.2f} MiB)"
+        )
+
+    for old_path in obsolete_paths - kept_paths:
+        old_path.unlink(missing_ok=True)
+
+    return repacked_count
 
 
 def target_flake_ref(flake_dir: Path, target_id: str) -> str:
@@ -548,6 +827,29 @@ def flatten_and_verify_cache(cache_dir: Path, key_name: str) -> tuple[list[Path]
             raise RuntimeError(f"Flattened NAR file missing for {nf.name}: {target_name}")
         rewritten = url_re.sub(f"URL: {target_name}", text, count=1)
         nf.write_text(rewritten, encoding="utf-8")
+
+    repacked = normalize_cache_dir_single_frame_zstd(cache_dir)
+    if repacked:
+        log(f"Normalized {repacked} multi-frame .nar.zst archive(s) to single-frame Zstd.")
+
+    nar_files = sorted(cache_dir.glob("*.nar.zst"))
+    flat_url_re = re.compile(r"^URL:\s*([^\s/]+)\s*$", re.MULTILINE)
+    referenced_nars: set[str] = set()
+    for nf in narinfo_files:
+        text = nf.read_text(encoding="utf-8")
+        if expected_sig_prefix not in text:
+            raise RuntimeError(f"Missing signature ({expected_sig_prefix}...) in {nf.name}")
+        m = flat_url_re.search(text)
+        if not m:
+            raise RuntimeError(f"Expected flat 'URL: <file>' line missing in {nf.name}")
+        nar_path = cache_dir / m.group(1)
+        if not nar_path.is_file():
+            raise RuntimeError(f"Normalized NAR file missing for {nf.name}: {m.group(1)}")
+        referenced_nars.add(m.group(1))
+    for nar in nar_files:
+        frames = count_zstd_frames(nar)
+        if frames != 1:
+            raise RuntimeError(f"NAR {nar.name} has {frames} zstd frames; expected strictly 1")
 
     cache_info = cache_dir / CACHE_INFO_ASSET_NAME
     cache_info.write_text(CACHE_INFO_CONTENT, encoding="utf-8")
@@ -1149,6 +1451,13 @@ def merge_and_upload_staged(
 
         nar_files = sorted(nar_by_name.values())
         narinfo_files = sorted(narinfo_by_name.values())
+        for nar in nar_files:
+            if nar.name.endswith(".nar.zst"):
+                frames = count_zstd_frames(nar)
+                if frames != 1:
+                    raise RuntimeError(
+                        f"Staged NAR {nar.name} has {frames} zstd frames; expected strictly 1"
+                    )
         if len(nar_files) + len(narinfo_files) + 2 > max_assets:
             raise RuntimeError(
                 f"Merged upload needs {len(nar_files) + len(narinfo_files) + 2} assets, "
@@ -1179,6 +1488,182 @@ def merge_and_upload_staged(
         )
 
 
+def _download_asset_file(url: str, dest: Path, max_retries: int = 3) -> None:
+    for attempt in range(1, max_retries + 1):
+        req = urllib.request.Request(url, headers={"User-Agent": "ringo-publish-nix-cache/1"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp, dest.open("wb") as out:
+                shutil.copyfileobj(resp, out, length=1024 * 1024)
+            return
+        except Exception as exc:
+            if attempt == max_retries:
+                raise RuntimeError(f"Failed downloading release asset {dest.name} from {url}: {exc}") from exc
+            time.sleep(attempt * 2)
+
+
+def repack_release_multiframe_assets(*, repo: str, tag: str, dry_run: bool) -> int:
+    """Inspect all .nar.zst assets on a GitHub Release and repack multi-frame ones to 1 frame."""
+    existing = get_release_assets(repo, tag)
+    if existing is None:
+        raise RuntimeError(f"Release {tag} not found in {repo}")
+
+    narinfo_assets = sorted(name for name in existing if name.endswith(".narinfo"))
+    if not narinfo_assets:
+        log(f"No .narinfo assets found on {repo}@{tag}.")
+        return 0
+
+    manifest = load_remote_manifest(existing)
+    now_iso = utc_now_iso()
+
+    with tempfile.TemporaryDirectory(prefix="ringo-repack-cache-") as tmp_raw:
+        work_dir = Path(tmp_raw)
+        log(f"Downloading {len(narinfo_assets)} .narinfo asset(s) from {repo}@{tag} ...")
+
+        def fetch_nf(name: str) -> tuple[Path, str]:
+            txt = fetch_release_asset_text(existing[name])
+            if txt is None:
+                raise RuntimeError(f"Failed to download {name} from {repo}@{tag}")
+            p = work_dir / name
+            p.write_text(txt, encoding="utf-8")
+            return p, txt
+
+        with ThreadPoolExecutor(max_workers=NETWORK_MAX_WORKERS) as pool:
+            nf_items = list(pool.map(fetch_nf, narinfo_assets))
+
+        nar_to_refs: dict[str, list[tuple[Path, dict[str, str]]]] = {}
+        all_referenced_nars: set[str] = set()
+        for nf_path, txt in nf_items:
+            fields = _parse_narinfo_fields(txt)
+            url_val = fields.get("URL", "")
+            nar_name = os.path.basename(url_val)
+            if nar_name:
+                all_referenced_nars.add(nar_name)
+            comp_val = fields.get("Compression", "")
+            if nar_name and (nar_name.endswith(".nar.zst") or comp_val == "zstd"):
+                nar_to_refs.setdefault(nar_name, []).append((nf_path, fields))
+
+        missing_nars = [n for n in sorted(nar_to_refs) if n not in existing]
+        if missing_nars:
+            log(f"WARNING: {len(missing_nars)} .narinfo reference(s) point to missing release assets: {missing_nars[:5]}")
+
+        present_nars = [n for n in sorted(nar_to_refs) if n in existing]
+        log(f"Checking zstd frame counts for {len(present_nars)} .nar.zst release asset(s) ...")
+
+        new_nar_paths: list[Path] = []
+        updated_narinfos: list[Path] = []
+        obsolete_nars: list[str] = []
+
+        def inspect_and_repack(nar_name: str) -> tuple[str, int, Path | None, int, str, int, list[tuple[Path, dict[str, str]]]]:
+            local_nar = work_dir / nar_name
+            _download_asset_file(str(existing[nar_name]["url"]), local_nar)
+            frames = count_zstd_frames(local_nar)
+            old_size = local_nar.stat().st_size
+            if frames <= 1:
+                local_nar.unlink(missing_ok=True)
+                return nar_name, frames, None, old_size, "", old_size, nar_to_refs[nar_name]
+
+            if dry_run:
+                local_nar.unlink(missing_ok=True)
+                return nar_name, frames, local_nar, old_size, "", old_size, nar_to_refs[nar_name]
+
+            refs = nar_to_refs[nar_name]
+            exp_hashes = {f.get("NarHash") for _, f in refs if f.get("NarHash")}
+            exp_sizes = {
+                int(f["NarSize"])
+                for _, f in refs
+                if f.get("NarSize") and f["NarSize"].isdigit()
+            }
+            if len(exp_hashes) > 1 or len(exp_sizes) > 1:
+                raise RuntimeError(f"Conflicting NarHash/NarSize references for {nar_name}")
+            repacked_path, file_hash, new_size = repack_nar_to_single_frame_zstd(
+                local_nar,
+                expected_nar_hash=next(iter(exp_hashes), None),
+                expected_nar_size=next(iter(exp_sizes), None),
+            )
+            if repacked_path != local_nar:
+                local_nar.unlink(missing_ok=True)
+            return nar_name, frames, repacked_path, old_size, file_hash, new_size, refs
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            inspected = list(pool.map(inspect_and_repack, present_nars))
+
+        multiframe_found = 0
+        for nar_name, frames, repacked_path, old_size, file_hash, new_size, refs in inspected:
+            if frames <= 1:
+                continue
+            multiframe_found += 1
+            if dry_run:
+                log(
+                    f"  DRY RUN would repack {nar_name} ({frames} frames, "
+                    f"{old_size / (1024 * 1024):.2f} MiB, {len(refs)} .narinfo)"
+                )
+                continue
+
+            assert repacked_path is not None
+            new_nar_paths.append(repacked_path)
+            all_referenced_nars.add(repacked_path.name)
+            if repacked_path.name != nar_name:
+                obsolete_nars.append(nar_name)
+            for nf_path, _fields in refs:
+                orig_text = nf_path.read_text(encoding="utf-8")
+                rewritten = rewrite_narinfo_for_nar(
+                    orig_text,
+                    new_url=repacked_path.name,
+                    new_file_hash=file_hash,
+                    new_file_size=new_size,
+                )
+                if "Sig:" in orig_text and "Sig:" not in rewritten:
+                    raise RuntimeError(f"Lost Sig while rewriting {nf_path.name}")
+                nf_path.write_text(rewritten, encoding="utf-8")
+                updated_narinfos.append(nf_path)
+                h = nf_path.name[: -len(".narinfo")]
+                parsed = parse_narinfo_meta(rewritten, now_iso)
+                if parsed:
+                    manifest.setdefault("entries", {})[h] = parsed[1]
+
+            log(
+                f"  Repacked {nar_name} ({frames} frames, {old_size / (1024 * 1024):.2f} MiB) -> "
+                f"{repacked_path.name} (1 frame, {new_size / (1024 * 1024):.2f} MiB)"
+            )
+
+        if multiframe_found == 0:
+            log(f"All {len(present_nars)} .nar.zst assets on {repo}@{tag} are already 1-frame Zstd.")
+            return 0
+
+        if dry_run:
+            log(f"DRY RUN: {multiframe_found} multi-frame .nar.zst asset(s) need repacking.")
+            return 0
+
+        manifest["updatedAt"] = now_iso
+        manifest_path = work_dir / MANIFEST_ASSET_NAME
+        manifest_path.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
+        # Ensure we do not delete a NAR name that is still referenced by another updated/unchanged narinfo.
+        still_referenced: set[str] = set()
+        for nf_path, _ in nf_items:
+            fields = _parse_narinfo_fields(nf_path.read_text(encoding="utf-8"))
+            nar_name = os.path.basename(fields.get("URL", ""))
+            if nar_name:
+                still_referenced.add(nar_name)
+        safe_delete = sorted(n for n in set(obsolete_nars) if n not in still_referenced and n in existing)
+
+        upload_nars = [p for p in {p.name: p for p in new_nar_paths}.values()]
+        upload_phase(repo, tag, "single-frame .nar.zst", upload_nars)
+        upload_phase(repo, tag, "updated .narinfo", sorted(set(updated_narinfos)))
+        upload_phase(repo, tag, MANIFEST_ASSET_NAME, [manifest_path])
+        if safe_delete:
+            delete_assets_ordered(repo, tag, safe_delete)
+
+        log(
+            f"Completed single-frame Zstd repack of {multiframe_found} archive(s) on {repo}@{tag} "
+            f"(uploaded {len(upload_nars)} NARs, {len(updated_narinfos)} .narinfos; deleted {len(safe_delete)} old NARs)."
+        )
+        return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Build, sign, track, and auto-prune Ringo Nix binary cache on GitHub Releases."
@@ -1201,6 +1686,7 @@ def main() -> int:
     parser.add_argument("--plan-matrix", action="store_true")
     parser.add_argument("--include-cache-extras", action="store_true")
     parser.add_argument("--mark-channel", default="")
+    parser.add_argument("--repack-multiframe", action="store_true")
     parser.add_argument("--no-auto-prune", action="store_true")
     parser.add_argument("--packages", default="", help="Comma-separated package subset to build")
     parser.add_argument("--stage-dir", type=Path, default=None)
@@ -1211,6 +1697,13 @@ def main() -> int:
         help="Optional additional Nix store URL (e.g. s3://bucket?endpoint=...)",
     )
     args = parser.parse_args()
+
+    if args.repack_multiframe:
+        return repack_release_multiframe_assets(
+            repo=args.repo,
+            tag=args.tag,
+            dry_run=args.dry_run,
+        )
 
     key_file = args.key_file.expanduser().resolve()
     auto_prune = not args.no_auto_prune

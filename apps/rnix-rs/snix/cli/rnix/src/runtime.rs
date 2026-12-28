@@ -280,7 +280,7 @@ impl RnixRuntime {
                 blob_engine.clone(),
                 directory_service.clone(),
                 LocalBwrapConfig {
-                    concurrent_builds: config.max_jobs,
+                    concurrent_builds: config.max_jobs.max(1),
                     mount_kvm: false,
                     local_store_dir: Some(config.store_dir.clone()),
                     keep_failed: config.keep_failed,
@@ -346,6 +346,9 @@ impl RnixRuntime {
             require_sigs: config.require_sigs,
             build_cores: (config.cores > 0).then_some(config.cores),
             print_build_logs: opts.print_build_logs,
+            fallback: config.fallback,
+            allow_local_builds: config.max_jobs > 0,
+            narinfo_cache_negative_ttl: config.narinfo_cache_negative_ttl,
         });
 
         Ok(Self {
@@ -1029,6 +1032,43 @@ pub fn value_as_string(v: &Value) -> io::Result<String> {
     }
 }
 
+/// Print a C++ Nix–compatible summary of missing derivations and substitutable store paths.
+pub fn print_missing_paths_summary(summary: &MissingPathsSummary) {
+    if !summary.will_build.is_empty() {
+        if summary.will_build.len() == 1 {
+            eprintln!("this derivation will be built:");
+        } else {
+            eprintln!("these {} derivations will be built:", summary.will_build.len());
+        }
+        for d in &summary.will_build {
+            eprintln!("  {}", d.to_absolute_path());
+        }
+    }
+    if !summary.will_substitute.is_empty() {
+        let dl_mib = summary.download_size as f64 / (1024.0 * 1024.0);
+        let nar_mib = summary.nar_size as f64 / (1024.0 * 1024.0);
+        if summary.will_substitute.len() == 1 {
+            eprintln!(
+                "this path will be fetched ({dl_mib:.2} MiB download, {nar_mib:.2} MiB unpacked):"
+            );
+        } else {
+            eprintln!(
+                "these {} paths will be fetched ({dl_mib:.2} MiB download, {nar_mib:.2} MiB unpacked):",
+                summary.will_substitute.len()
+            );
+        }
+        for sp in &summary.will_substitute {
+            eprintln!("  {}", sp.to_absolute_path());
+        }
+    }
+    if !summary.unknown.is_empty() {
+        eprintln!("don't know how to build these paths:");
+        for u in &summary.unknown {
+            eprintln!("  {}", u.to_absolute_path());
+        }
+    }
+}
+
 /// Format all evaluation errors nicely to stderr and return an `io::Error`.
 pub fn format_eval_errors(res: &snix_eval::EvaluationResult) -> io::Error {
     let mut msg = String::new();
@@ -1234,8 +1274,13 @@ pub fn try_parse_common_flag(
             *idx += 1;
             Ok(true)
         }
+        "--fallback" => {
+            opts.options.push(("fallback".into(), "true".into()));
+            *idx += 1;
+            Ok(true)
+        }
         // Silently accept common cosmetic / compatibility flags so drop-in scripts never break
-        "-v" | "--verbose" | "-Q" | "--quiet" | "--fallback" | "--accept-flake-config"
+        "-v" | "--verbose" | "-Q" | "--quiet" | "--accept-flake-config"
         | "--recreate-lock-file" => {
             *idx += 1;
             Ok(true)

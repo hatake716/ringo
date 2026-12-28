@@ -115,7 +115,8 @@ impl DirectoryService for ObjectStoreDirectoryService {
 
                 // get a reader of the response body.
                 let r = tokio_util::io::StreamReader::new(bytes_stream);
-                let decompressed_stream = async_compression::tokio::bufread::ZstdDecoder::new(r);
+                let mut decompressed_stream = async_compression::tokio::bufread::ZstdDecoder::new(r);
+                decompressed_stream.multiple_members(true);
 
                 // the subdirectories are stored in a length delimited format
                 let mut encoded_directories = LengthDelimitedCodec::builder()

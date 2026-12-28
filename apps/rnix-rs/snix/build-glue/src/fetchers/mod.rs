@@ -199,9 +199,11 @@ pub struct Fetcher<BE, DS, PS, NS> {
     path_info_service: PS,
     nar_calculation_service: NS,
     hashed_mirrors: Vec<Url>,
-    narinfo_negative_cache: parking_lot::RwLock<std::collections::HashSet<(String, [u8; 20])>>,
+    narinfo_negative_cache:
+        parking_lot::RwLock<std::collections::HashMap<(String, [u8; 20]), std::time::Instant>>,
     narinfo_positive_cache:
         parking_lot::RwLock<std::collections::HashMap<(String, [u8; 20]), PendingNarInfo>>,
+    narinfo_negative_ttl: parking_lot::RwLock<std::time::Duration>,
 }
 
 impl<BE, DS, PS, NS> Fetcher<BE, DS, PS, NS> {
@@ -231,8 +233,18 @@ impl<BE, DS, PS, NS> Fetcher<BE, DS, PS, NS> {
             path_info_service,
             nar_calculation_service,
             hashed_mirrors,
-            narinfo_negative_cache: parking_lot::RwLock::new(std::collections::HashSet::new()),
+            narinfo_negative_cache: parking_lot::RwLock::new(std::collections::HashMap::new()),
             narinfo_positive_cache: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            narinfo_negative_ttl: parking_lot::RwLock::new(std::time::Duration::from_secs(3600)),
+        }
+    }
+
+    /// Configure how long negative (404) `.narinfo` results stay cached.
+    /// Passing `Duration::ZERO` disables negative caching and clears existing entries.
+    pub fn set_narinfo_negative_ttl(&self, ttl: std::time::Duration) {
+        *self.narinfo_negative_ttl.write() = ttl;
+        if ttl.is_zero() {
+            self.narinfo_negative_cache.write().clear();
         }
     }
 
@@ -366,10 +378,61 @@ struct PendingNarInfo {
     rel_or_abs_url: String,
     nar_hash: [u8; 32],
     nar_size: u64,
+    file_size: Option<u64>,
     references: Vec<StorePath>,
     signatures: Vec<nix_compat::narinfo::Signature<String>>,
     deriver: Option<StorePath>,
     ca: Option<CAHash>,
+}
+
+pub(crate) fn is_fetcher_not_found(err: &FetcherError) -> bool {
+    matches!(err, FetcherError::Io(ioe) if ioe.kind() == std::io::ErrorKind::NotFound)
+}
+
+pub(crate) fn is_transient_fetcher_error(err: &FetcherError) -> bool {
+    match err {
+        FetcherError::Http(e) => {
+            e.is_timeout() || e.is_connect() || e.is_body() || e.is_request()
+        }
+        FetcherError::Io(ioe) => matches!(
+            ioe.kind(),
+            std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::ResourceBusy
+                | std::io::ErrorKind::QuotaExceeded
+                | std::io::ErrorKind::UnexpectedEof
+        ),
+        _ => false,
+    }
+}
+
+fn nar_ingestion_error_to_fetcher(nar_url: &Url, err: NarIngestionError) -> FetcherError {
+    match err {
+        NarIngestionError::HashMismatch { expected, actual } => {
+            FetcherError::hash_mismatch(nar_url.clone(), expected, actual)
+        }
+        NarIngestionError::Io(ioe) => FetcherError::Io(ioe),
+        NarIngestionError::IngestionError(
+            snix_castore::import::IngestionError::UnexpectedEndOfStream,
+        ) => FetcherError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "unexpected end of stream",
+        )),
+        other => FetcherError::Io(std::io::Error::other(other.to_string())),
+    }
+}
+
+fn record_substituter_error(slot: &mut Option<FetcherError>, err: FetcherError) {
+    let replace = match slot.as_ref() {
+        None => true,
+        Some(prev) => is_fetcher_not_found(prev) || !is_fetcher_not_found(&err),
+    };
+    if replace {
+        *slot = Some(err);
+    }
 }
 
 struct TempStagingDir {
@@ -744,61 +807,99 @@ pub async fn fetch_closure_verified_metadata(
         }
 
         let hash_b32 = nix_compat::nixbase32::encode(sp.digest());
+        let neg_ttl = *self.narinfo_negative_ttl.read();
         let mut last_err: Option<FetcherError> = None;
 
         for sub in substituters {
             let base_str = sub.as_str().trim_end_matches('/');
             let cache_key = (base_str.to_string(), *sp.digest());
 
-            if self.narinfo_negative_cache.read().contains(&cache_key) {
-                last_err = Some(FetcherError::Io(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("cached substituter 404 for {sp} at {base_str}"),
-                )));
-                continue;
+            if !neg_ttl.is_zero() {
+                let expired = {
+                    let neg = self.narinfo_negative_cache.read();
+                    match neg.get(&cache_key) {
+                        Some(ts) if ts.elapsed() < neg_ttl => {
+                            record_substituter_error(
+                                &mut last_err,
+                                FetcherError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::NotFound,
+                                    format!("cached substituter 404 for {sp} at {base_str}"),
+                                )),
+                            );
+                            continue;
+                        }
+                        Some(_) => true,
+                        None => false,
+                    }
+                };
+                if expired {
+                    self.narinfo_negative_cache.write().remove(&cache_key);
+                }
             }
 
             if let Some(cached) = self.narinfo_positive_cache.read().get(&cache_key).cloned() {
                 match verify_pending_signatures(&cached, sp, trusted_keys, require_sigs) {
                     Ok(()) => return Ok(NarInfoLookup::Pending(cached)),
                     Err(e) => {
-                        last_err = Some(e);
+                        warn!(%sp, substituter = base_str, error = %e, "cached narinfo failed signature check");
+                        record_substituter_error(&mut last_err, e);
                         continue;
                     }
                 }
             }
 
             let narinfo_url = Url::parse(&format!("{base_str}/{hash_b32}.narinfo"))?;
-            let mut narinfo_reader = match self.do_download(narinfo_url.clone()).await {
-                Ok(r) => r,
-                Err(e) => {
-                    if matches!(&e, FetcherError::Io(ioe) if ioe.kind() == std::io::ErrorKind::NotFound) {
-                        let mut neg = self.narinfo_negative_cache.write();
-                        if neg.len() >= MAX_NARINFO_CACHE_ENTRIES {
-                            neg.clear();
-                        }
-                        neg.insert(cache_key);
-                    }
-                    last_err = Some(e);
-                    continue;
-                }
-            };
+            let max_attempts = if sub.scheme() == "file" { 1 } else { 3 };
             let mut narinfo_text = String::new();
-            if let Err(e) =
-                tokio::io::AsyncReadExt::read_to_string(&mut narinfo_reader, &mut narinfo_text)
-                    .await
-            {
-                last_err = Some(FetcherError::Io(e));
+            let mut download_err: Option<FetcherError> = None;
+            for attempt in 1..=max_attempts {
+                let attempt_res: Result<String, FetcherError> = async {
+                    let mut narinfo_reader = self.do_download(narinfo_url.clone()).await?;
+                    let mut txt = String::new();
+                    tokio::io::AsyncReadExt::read_to_string(&mut narinfo_reader, &mut txt).await?;
+                    Ok(txt)
+                }
+                .await;
+                match attempt_res {
+                    Ok(txt) => {
+                        narinfo_text = txt;
+                        download_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        if attempt < max_attempts && is_transient_fetcher_error(&e) {
+                            let delay_ms = if attempt == 1 { 500 } else { 1500 };
+                            warn!(%sp, url = %narinfo_url, attempt, error = %e, delay_ms, "transient error fetching narinfo; retrying");
+                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                            continue;
+                        }
+                        download_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = download_err {
+                if is_fetcher_not_found(&e) && !neg_ttl.is_zero() {
+                    let mut neg = self.narinfo_negative_cache.write();
+                    if neg.len() >= MAX_NARINFO_CACHE_ENTRIES {
+                        neg.clear();
+                    }
+                    neg.insert(cache_key, std::time::Instant::now());
+                }
+                record_substituter_error(&mut last_err, e);
                 continue;
             }
 
             let narinfo = match nix_compat::narinfo::NarInfo::parse(&narinfo_text) {
                 Ok(ni) => ni,
                 Err(e) => {
-                    last_err = Some(FetcherError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("invalid narinfo from {narinfo_url}: {e}"),
-                    )));
+                    record_substituter_error(
+                        &mut last_err,
+                        FetcherError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid narinfo from {narinfo_url}: {e}"),
+                        )),
+                    );
                     continue;
                 }
             };
@@ -809,6 +910,7 @@ pub async fn fetch_closure_verified_metadata(
                 rel_or_abs_url: narinfo.url.to_string(),
                 nar_hash: narinfo.nar_hash,
                 nar_size: narinfo.nar_size,
+                file_size: narinfo.file_size,
                 references: narinfo.references.iter().map(|r| r.to_owned()).collect(),
                 signatures: narinfo
                     .signatures
@@ -828,7 +930,8 @@ pub async fn fetch_closure_verified_metadata(
             }
 
             if let Err(e) = verify_pending_signatures(&entry, sp, trusted_keys, require_sigs) {
-                last_err = Some(e);
+                warn!(%sp, substituter = base_str, error = %e, "narinfo failed signature verification");
+                record_substituter_error(&mut last_err, e);
                 continue;
             }
 
@@ -947,6 +1050,78 @@ pub async fn fetch_closure_verified_metadata(
         Ok((existing_root, install_order, pending))
     }
 
+    /// Query configured substituters (metadata-only, no NAR download) for `root_path` and return
+    /// missing transitive closure entries as `(store_path, download_size, nar_size)`.
+    pub async fn probe_substituter_closure(
+        &self,
+        substituters: &[Url],
+        root_path: &StorePath,
+        trusted_keys: &[nix_compat::narinfo::VerifyingKey],
+        require_sigs: bool,
+    ) -> Result<Vec<(StorePath, u64, u64)>, FetcherError> {
+        let (_, install_order, pending) = self
+            .resolve_substituter_plan(substituters, root_path, trusted_keys, require_sigs)
+            .await?;
+        Ok(install_order
+            .into_iter()
+            .filter_map(|sp| {
+                pending.get(&sp).map(|entry| {
+                    let dl_size = entry.file_size.unwrap_or(entry.nar_size);
+                    (sp, dl_size, entry.nar_size)
+                })
+            })
+            .collect())
+    }
+
+    async fn download_and_extract_nar_to_staging(
+        &self,
+        store_dir: &Path,
+        nar_url: &Url,
+        entry: &PendingNarInfo,
+    ) -> Result<(TempStagingDir, PathBuf, [u8; 32], u64), FetcherError> {
+        let max_attempts = if nar_url.scheme() == "file" { 1 } else { 3 };
+        let mut last_err: Option<FetcherError> = None;
+        for attempt in 1..=max_attempts {
+            let res: Result<(TempStagingDir, PathBuf, [u8; 32], u64), FetcherError> = async {
+                let nar_stream = self.do_download(nar_url.clone()).await?;
+                let mut decompressed = DecompressedReader::new(nar_stream).await?;
+
+                let staging = TempStagingDir::new(store_dir).map_err(FetcherError::Io)?;
+                let out_path = staging.path().join("out");
+
+                let (actual_nar_sha256, actual_nar_size) =
+                    extract_nar_to_disk_and_hash(&mut decompressed, &out_path, &entry.ca)
+                        .await
+                        .map_err(|e| nar_ingestion_error_to_fetcher(nar_url, e))?;
+
+                if actual_nar_sha256 != entry.nar_hash || actual_nar_size != entry.nar_size {
+                    return Err(FetcherError::hash_mismatch(
+                        nar_url.clone(),
+                        NixHash::Sha256(entry.nar_hash),
+                        NixHash::Sha256(actual_nar_sha256),
+                    ));
+                }
+                Ok((staging, out_path, actual_nar_sha256, actual_nar_size))
+            }
+            .await;
+
+            match res {
+                Ok(ok) => return Ok(ok),
+                Err(e) => {
+                    if attempt < max_attempts && is_transient_fetcher_error(&e) {
+                        let delay_ms = if attempt == 1 { 500 } else { 1500 };
+                        warn!(url = %nar_url, attempt, error = %e, delay_ms, "transient error downloading/extracting NAR; retrying");
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        last_err = Some(e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Err(last_err.expect("retry loop exhausted without error"))
+    }
+
     /// Fetch a store path and its transitive closure across multiple ordered substituters,
     /// downloading and extracting NARs concurrently while committing and registering SQLite
     /// metadata strictly in topological `install_order` (zero `BlobEngine` memory).
@@ -1001,34 +1176,9 @@ pub async fn fetch_closure_verified_metadata(
 
                         let entry = &pending_ref[&sp];
                         let nar_url = resolve_nar_url(entry)?;
-                        let nar_stream = self.do_download(nar_url.clone()).await?;
-                        let mut decompressed = DecompressedReader::new(nar_stream).await?;
-
-                        let staging = TempStagingDir::new(store_dir).map_err(FetcherError::Io)?;
-                        let out_path = staging.path().join("out");
-
-                        let (actual_nar_sha256, actual_nar_size) = extract_nar_to_disk_and_hash(
-                            &mut decompressed,
-                            &out_path,
-                            &entry.ca,
-                        )
-                        .await
-                        .map_err(|e| match e {
-                            NarIngestionError::HashMismatch { expected, actual } => {
-                                FetcherError::hash_mismatch(nar_url.clone(), expected, actual)
-                            }
-                            other => FetcherError::Io(std::io::Error::other(other.to_string())),
-                        })?;
-
-                        if actual_nar_sha256 != entry.nar_hash
-                            || actual_nar_size != entry.nar_size
-                        {
-                            return Err(FetcherError::hash_mismatch(
-                                nar_url,
-                                NixHash::Sha256(entry.nar_hash),
-                                NixHash::Sha256(actual_nar_sha256),
-                            ));
-                        }
+                        let (staging, out_path, actual_nar_sha256, actual_nar_size) = self
+                            .download_and_extract_nar_to_staging(store_dir, &nar_url, entry)
+                            .await?;
 
                         let meta = PathMetadata {
                             store_path: entry.store_path.clone(),
@@ -1121,26 +1271,53 @@ pub async fn fetch_closure_verified_metadata(
                 let entry = &pending[&sp];
                 let nar_url = resolve_nar_url(entry)?;
 
-                let nar_stream = self.do_download(nar_url.clone()).await?;
-                let mut decompressed = DecompressedReader::new(nar_stream).await?;
+                let max_attempts = if nar_url.scheme() == "file" { 1 } else { 3 };
+                let mut ingested = None;
+                for attempt in 1..=max_attempts {
+                    let res: Result<(Node, [u8; 32], u64), FetcherError> = async {
+                        let nar_stream = self.do_download(nar_url.clone()).await?;
+                        let mut decompressed = DecompressedReader::new(nar_stream).await?;
 
-                let (root_node, actual_nar_sha256, actual_nar_size) =
-                    snix_store::nar::ingest_nar_and_hash(
-                        self.blob_engine.clone(),
-                        self.directory_service.clone(),
-                        &mut decompressed,
-                        &entry.ca,
-                    )
-                    .await
-                    .map_err(|e| FetcherError::Io(std::io::Error::other(e.to_string())))?;
+                        let (root_node, actual_nar_sha256, actual_nar_size) =
+                            snix_store::nar::ingest_nar_and_hash(
+                                self.blob_engine.clone(),
+                                self.directory_service.clone(),
+                                &mut decompressed,
+                                &entry.ca,
+                            )
+                            .await
+                            .map_err(|e| nar_ingestion_error_to_fetcher(&nar_url, e))?;
 
-                if actual_nar_sha256 != entry.nar_hash || actual_nar_size != entry.nar_size {
-                    return Err(FetcherError::hash_mismatch(
-                        nar_url,
-                        NixHash::Sha256(entry.nar_hash),
-                        NixHash::Sha256(actual_nar_sha256),
-                    ));
+                        if actual_nar_sha256 != entry.nar_hash
+                            || actual_nar_size != entry.nar_size
+                        {
+                            return Err(FetcherError::hash_mismatch(
+                                nar_url.clone(),
+                                NixHash::Sha256(entry.nar_hash),
+                                NixHash::Sha256(actual_nar_sha256),
+                            ));
+                        }
+                        Ok((root_node, actual_nar_sha256, actual_nar_size))
+                    }
+                    .await;
+                    match res {
+                        Ok(ok) => {
+                            ingested = Some(ok);
+                            break;
+                        }
+                        Err(e) => {
+                            if attempt < max_attempts && is_transient_fetcher_error(&e) {
+                                let delay_ms = if attempt == 1 { 500 } else { 1500 };
+                                warn!(url = %nar_url, attempt, error = %e, delay_ms, "transient error ingesting NAR; retrying");
+                                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                    }
                 }
+                let (root_node, actual_nar_sha256, actual_nar_size) =
+                    ingested.expect("retry loop must return or populate");
 
                 let path_info = PathInfo {
                     store_path: entry.store_path.clone(),
@@ -2198,7 +2375,7 @@ mod tests {
             fetcher
                 .narinfo_negative_cache
                 .read()
-                .contains(&(sub_base.clone(), *miss_sp.digest()))
+                .contains_key(&(sub_base.clone(), *miss_sp.digest()))
         );
         // Second call hits negative cache cleanly.
         assert!(
@@ -2207,6 +2384,16 @@ mod tests {
                 .await
                 .is_err()
         );
+        // Zero TTL clears and disables negative cache.
+        fetcher.set_narinfo_negative_ttl(std::time::Duration::ZERO);
+        assert!(fetcher.narinfo_negative_cache.read().is_empty());
+        assert!(
+            fetcher
+                .fetch_closure_from_substituters_metadata(&subs, &miss_sp, &[], false)
+                .await
+                .is_err()
+        );
+        assert!(fetcher.narinfo_negative_cache.read().is_empty());
 
         // Seed dep -> mid1, mid2 -> root to verify parallel disk extraction + topological commit.
         let write_entry = |sp_str: &str, payload: &[u8], refs: Vec<StorePath>| {

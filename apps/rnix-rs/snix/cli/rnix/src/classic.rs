@@ -29,8 +29,8 @@ use snix_store::pathinfoservice::PathInfoService;
 use url::Url;
 
 use crate::runtime::{
-    CommonOpts, EvalOutputMode, RnixRuntime, format_eval_errors, sign_nix_fingerprint,
-    try_parse_common_flag, value_as_string,
+    CommonOpts, EvalOutputMode, RnixRuntime, format_eval_errors, print_missing_paths_summary,
+    sign_nix_fingerprint, try_parse_common_flag, value_as_string,
 };
 
 /// `nix-instantiate` drop-in CLI.
@@ -304,12 +304,7 @@ pub fn run_nix_build(args: &[String]) -> io::Result<()> {
 
     if dry_run {
         let summary = rt.query_missing_derivations(&drv_paths)?;
-        if !summary.will_build.is_empty() {
-            eprintln!("these {} derivations will be built:", summary.will_build.len());
-            for d in &summary.will_build {
-                eprintln!("  {}", d.to_absolute_path());
-            }
-        }
+        print_missing_paths_summary(&summary);
         return Ok(());
     }
 
@@ -519,9 +514,7 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
                 if dry_run {
                     if sp.name().is_drv() {
                         let summary = rt.query_missing_derivations(std::slice::from_ref(&sp))?;
-                        for d in summary.will_build {
-                            eprintln!("  {}", d.to_absolute_path());
-                        }
+                        print_missing_paths_summary(&summary);
                     }
                     continue;
                 }

@@ -79,7 +79,7 @@ impl<R: AsyncRead + Unpin> DecompressedReader<R> {
         let mut buf_filled = 0;
 
         while buf_filled < BYTES_NEEDED {
-            let bytes_read = r.read(&mut buf).await?;
+            let bytes_read = r.read(&mut buf[buf_filled..]).await?;
             // EOF while filling buf
             if bytes_read == 0 {
                 tracing::trace!("got EOF while filling buffer");
@@ -107,10 +107,26 @@ impl<R: AsyncBufRead + Unpin> DecompressedReader<R> {
 
         // r.buffer is guaranteed to have at least BYTES_NEEDED bytes if not EOF before.
         Ok(match Algorithm::from_magic(&buffer) {
-            Some(Algorithm::Gzip) => Self::Gzip(GzipDecoder::new(r)),
-            Some(Algorithm::Bzip2) => Self::Bzip(BzDecoder::new(r)),
-            Some(Algorithm::Xz) => Self::Xz(XzDecoder::new(r)),
-            Some(Algorithm::Zstd) => Self::Zstd(ZstdDecoder::new(r)),
+            Some(Algorithm::Gzip) => {
+                let mut decoder = GzipDecoder::new(r);
+                decoder.multiple_members(true);
+                Self::Gzip(decoder)
+            }
+            Some(Algorithm::Bzip2) => {
+                let mut decoder = BzDecoder::new(r);
+                decoder.multiple_members(true);
+                Self::Bzip(decoder)
+            }
+            Some(Algorithm::Xz) => {
+                let mut decoder = XzDecoder::new(r);
+                decoder.multiple_members(true);
+                Self::Xz(decoder)
+            }
+            Some(Algorithm::Zstd) => {
+                let mut decoder = ZstdDecoder::new(r);
+                decoder.multiple_members(true);
+                Self::Zstd(decoder)
+            }
             None => Self::Unknown(r),
         })
     }
@@ -165,13 +181,53 @@ where
 mod tests {
     use std::path::Path;
 
-    use async_compression::tokio::bufread::GzipEncoder;
+    use async_compression::tokio::bufread::{GzipEncoder, ZstdEncoder};
     use futures::TryStreamExt;
     use rstest::rstest;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     use tokio_tar::Archive;
 
     use super::*;
+
+    struct OneByteChunkBufReader {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl OneByteChunkBufReader {
+        fn new(data: Vec<u8>) -> Self {
+            Self { data, pos: 0 }
+        }
+    }
+
+    impl AsyncRead for OneByteChunkBufReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.pos < self.data.len() && buf.remaining() > 0 {
+                buf.put_slice(&self.data[self.pos..self.pos + 1]);
+                self.pos += 1;
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncBufRead for OneByteChunkBufReader {
+        fn poll_fill_buf(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<&[u8]>> {
+            let me = self.get_mut();
+            let end = (me.pos + 1).min(me.data.len());
+            Poll::Ready(Ok(&me.data[me.pos..end]))
+        }
+
+        fn consume(mut self: Pin<&mut Self>, amt: usize) {
+            self.pos = (self.pos + amt).min(self.data.len());
+        }
+    }
 
     #[tokio::test]
     async fn gzip() {
@@ -228,5 +284,65 @@ mod tests {
             .expect("read_to_end to not fail");
 
         assert_eq!(data[..], buf[..], "read data should match");
+    }
+
+    #[tokio::test]
+    async fn multiframe_zstd() {
+        let part1 = b"first-zstd-frame-payload-".repeat(64);
+        let part2 = b"second-zstd-frame-payload-".repeat(64);
+        let mut expected = Vec::with_capacity(part1.len() + part2.len());
+        expected.extend_from_slice(&part1);
+        expected.extend_from_slice(&part2);
+
+        let mut combined = Vec::new();
+        for chunk in [&part1[..], &part2[..]] {
+            let mut enc = ZstdEncoder::new(chunk);
+            enc.read_to_end(&mut combined).await.unwrap();
+        }
+
+        let mut reader = DecompressedReader::new(BufReader::new(&combined[..]))
+            .await
+            .expect("new to succeed");
+        let mut actual = Vec::new();
+        reader.read_to_end(&mut actual).await.unwrap();
+
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn multimember_gzip() {
+        let part1 = b"first-gzip-member-";
+        let part2 = b"second-gzip-member";
+        let expected = [part1.as_slice(), part2.as_slice()].concat();
+
+        let mut combined = Vec::new();
+        for chunk in [part1.as_slice(), part2.as_slice()] {
+            let mut enc = GzipEncoder::new(chunk);
+            enc.read_to_end(&mut combined).await.unwrap();
+        }
+
+        let mut reader = DecompressedReader::new(BufReader::new(&combined[..]))
+            .await
+            .expect("new to succeed");
+        let mut actual = Vec::new();
+        reader.read_to_end(&mut actual).await.unwrap();
+
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn partial_magic_read() {
+        let payload = b"0123456789abcdef-partial-magic-payload".repeat(16);
+        let mut compressed = Vec::new();
+        let mut enc = ZstdEncoder::new(&payload[..]);
+        enc.read_to_end(&mut compressed).await.unwrap();
+
+        let mut reader = DecompressedReader::new(OneByteChunkBufReader::new(compressed))
+            .await
+            .expect("new to succeed on 1-byte chunks");
+        let mut actual = Vec::new();
+        reader.read_to_end(&mut actual).await.unwrap();
+
+        assert_eq!(actual, payload);
     }
 }
