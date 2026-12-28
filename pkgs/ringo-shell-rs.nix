@@ -37,6 +37,7 @@
   polkit,
   dconf,
   librsvg,
+  mimalloc,
   curl,
   zip,
   unzip,
@@ -353,11 +354,21 @@ stdenvNoCC.mkDerivation {
     makeWrapper "${unwrapped}/bin/ringo-shell-ui" "$out/bin/ringo-shell-ui" \
       --set-default DISABLE_LSFGVK 1 \
       --set-default DISABLE_LSFGVK_DUAL_GPU 1 \
+      --prefix LD_PRELOAD : "${mimalloc}/lib/libmimalloc.so" \
+      --set-default MIMALLOC_PURGE_DELAY 100 \
+      --set-default MIMALLOC_PURGE_DECOMMITS 1 \
+      --set-default MALLOC_MMAP_THRESHOLD_ 131072 \
+      --set-default MALLOC_TRIM_THRESHOLD_ 131072 \
       --set-default MALLOC_ARENA_MAX 2 \
       --set-default RINGO_NOTCH_LOCALE_DIR "$out/share/locale" \
       --suffix PATH : "${lib.makeBinPath [ glib wireplumber dconf systemd dbus curl zip unzip gnutar ]}" \
       "''${gappsWrapperArgs[@]}"
     makeWrapper "${unwrapped}/bin/ringo-shell" "$out/bin/ringo-shell" \
+      --prefix LD_PRELOAD : "${mimalloc}/lib/libmimalloc.so" \
+      --set-default MIMALLOC_PURGE_DELAY 100 \
+      --set-default MIMALLOC_PURGE_DECOMMITS 1 \
+      --set-default MALLOC_MMAP_THRESHOLD_ 131072 \
+      --set-default MALLOC_TRIM_THRESHOLD_ 131072 \
       --set-default MALLOC_ARENA_MAX 2 \
       --set-default XWAYLAND_BIN "${lib.getExe xwayland}" \
       --set-default RINGO_SHELL_UI_BIN "$out/bin/ringo-shell-ui" \

@@ -785,7 +785,7 @@ pub fn resolve_verified_gicon(
     None
 }
 
-const MAX_ICON_TEX_CACHE_ENTRIES: usize = 160;
+const MAX_ICON_TEX_CACHE_ENTRIES: usize = 96;
 static ICON_CACHE_GEN: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
@@ -800,6 +800,16 @@ pub fn icon_cache_generation() -> u64 {
     ICON_CACHE_GEN.load(Ordering::Relaxed)
 }
 
+/// Releases the idle fallback Cairo renderer held for off-screen icon baking.
+pub fn trim_idle_caches() {
+    use gtk::gsk::prelude::*;
+    FALLBACK_CAIRO_RENDERER.with(|cell| {
+        if let Some(renderer) = cell.borrow_mut().take() {
+            renderer.unrealize();
+        }
+    });
+}
+
 /// Clears cached icon textures and bumps the generation counter so Dock rebuilds in-place.
 pub fn invalidate_icon_texture_cache() {
     ICON_TEX_CACHE.with(|cell| {
@@ -807,6 +817,7 @@ pub fn invalidate_icon_texture_cache() {
         guard.0.clear();
         guard.1.clear();
     });
+    trim_idle_caches();
     ICON_CACHE_GEN.fetch_add(1, Ordering::Relaxed);
 }
 

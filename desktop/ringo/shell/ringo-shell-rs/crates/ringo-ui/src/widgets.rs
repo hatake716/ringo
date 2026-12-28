@@ -2481,11 +2481,22 @@ fn build_widget_card(
                 card.append(&ic);
                 card.append(&hint);
             } else {
+                let load_scaled_photo_texture = |path: &std::path::Path| -> Option<gdk::Texture> {
+                    let pb = gdk_pixbuf::Pixbuf::from_file_at_scale(path, 480, 480, true).ok()?;
+                    let tex = gdk::Texture::for_pixbuf(&pb);
+                    drop(pb);
+                    crate::glass::trim_process_heap();
+                    Some(tex)
+                };
                 let pic = gtk::Picture::new();
                 pic.set_content_fit(gtk::ContentFit::Cover);
                 pic.set_hexpand(true);
                 pic.set_vexpand(true);
-                pic.set_filename(Some(&images[0]));
+                if let Some(tex) = load_scaled_photo_texture(&images[0]) {
+                    pic.set_paintable(Some(&tex));
+                } else {
+                    pic.set_filename(Some(&images[0]));
+                }
                 card.set_spacing(0);
                 card.append(&pic);
 
@@ -2497,7 +2508,11 @@ fn build_widget_card(
                             return glib::ControlFlow::Break;
                         };
                         idx = (idx + 1) % images.len();
-                        p.set_filename(Some(&images[idx]));
+                        if let Some(tex) = load_scaled_photo_texture(&images[idx]) {
+                            p.set_paintable(Some(&tex));
+                        } else {
+                            p.set_filename(Some(&images[idx]));
+                        }
                         glib::ControlFlow::Continue
                     });
                 }

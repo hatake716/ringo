@@ -38,14 +38,23 @@ fn compute_blur_target_dims(orig_w: i32, orig_h: i32) -> (i32, i32) {
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn trim_process_heap() {
+pub(crate) fn trim_process_heap() {
     unsafe {
         libc::malloc_trim(0);
     }
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-fn trim_process_heap() {}
+pub(crate) fn trim_process_heap() {}
+
+/// Drops the temporary downscaled raw RGBA wallpaper source buffer kept for blur rebuilds.
+/// The blurred surface/texture in `GlassBackdropCache` remains intact, and a future wallpaper
+/// change will transparently reload from disk.
+pub(crate) fn purge_base_wallpaper_cache() {
+    BASE_WALLPAPER_CACHE.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
 
 fn load_downscaled_rgba(path: &std::path::Path, path_str: &str) -> Option<(usize, usize, Vec<u8>)> {
     let stamp = std::fs::metadata(path)

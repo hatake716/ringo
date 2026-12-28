@@ -437,6 +437,7 @@ fn ensure_monitor_chrome(
 }
 
 fn main() {
+    ringo_ipc::memory::sanitize_mimalloc_preload_env();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--notch-prefs") {
         let code = notchnux_prefs::run_standalone_app();
@@ -2893,6 +2894,9 @@ fn main() {
                     on_app_sched(desired, true);
                 }
             }
+            glass::purge_base_wallpaper_cache();
+            app_resolver::trim_idle_caches();
+            glass::trim_process_heap();
             glib::ControlFlow::Continue
         });
     });

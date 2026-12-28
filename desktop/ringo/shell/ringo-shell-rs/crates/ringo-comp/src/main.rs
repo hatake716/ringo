@@ -81,6 +81,7 @@ fn run_self_check() -> Result<(), String> {
 }
 
 fn main() {
+    ringo_ipc::memory::sanitize_mimalloc_preload_env();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut explicit_headless = false;
     let mut explicit_nested = false;
