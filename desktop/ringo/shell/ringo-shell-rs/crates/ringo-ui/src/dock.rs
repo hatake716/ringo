@@ -631,6 +631,39 @@ pub(crate) const DEFAULT_FAVORITE_APPS: &[&str] = &[
     "org.ringo.FilesRs.desktop",
 ];
 
+fn strip_desktop_suffix(id: &str) -> &str {
+    let trimmed = id.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() > 8 && bytes[bytes.len() - 8..].eq_ignore_ascii_case(b".desktop") {
+        // Safe because the final 8 bytes matched ASCII ".desktop".
+        &trimmed[..trimmed.len() - 8]
+    } else {
+        trimmed
+    }
+}
+
+fn desktop_ids_match(a: &str, b: &str) -> bool {
+    let ta = a.trim();
+    let tb = b.trim();
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    let sa = strip_desktop_suffix(ta);
+    let sb = strip_desktop_suffix(tb);
+    ta.eq_ignore_ascii_case(tb)
+        || ta.eq_ignore_ascii_case(sb)
+        || tb.eq_ignore_ascii_case(sa)
+        || sa.eq_ignore_ascii_case(sb)
+}
+
+fn effective_pinned_favorites(favorites: &[String]) -> Vec<String> {
+    let mut list = normalize_favorites(favorites);
+    if list.is_empty() {
+        list.extend(DEFAULT_FAVORITE_APPS.iter().map(|s| (*s).to_string()));
+    }
+    list
+}
+
 /// Inserts an unpinned app's desktop ID into the pinned favorites list at `insert_pinned_idx`.
 pub(crate) fn insert_pinned_favorite(
     favorites: &[String],
@@ -641,16 +674,52 @@ pub(crate) fn insert_pinned_favorite(
     if did_trimmed.is_empty() {
         return None;
     }
-    let mut list = normalize_favorites(favorites);
-    if list.is_empty() {
-        list.extend(DEFAULT_FAVORITE_APPS.iter().map(|s| (*s).to_string()));
-    }
-    if list.iter().any(|f| f.eq_ignore_ascii_case(did_trimmed)) {
+    let mut list = effective_pinned_favorites(favorites);
+    if list.iter().any(|f| desktop_ids_match(f, did_trimmed)) {
         return None;
     }
     let idx = insert_pinned_idx.min(list.len());
     list.insert(idx, did_trimmed.to_string());
     Some(list)
+}
+
+/// Returns `true` if `desktop_id` is pinned in the effective Dock favorites list.
+pub(crate) fn is_pinned_favorite(favorites: &[String], desktop_id: &str) -> bool {
+    effective_pinned_favorites(favorites)
+        .iter()
+        .any(|f| desktop_ids_match(f, desktop_id))
+}
+
+/// Appends `desktop_id` to the effective Dock favorites list if not already present.
+pub(crate) fn append_pinned_favorite(
+    favorites: &[String],
+    desktop_id: &str,
+) -> Option<Vec<String>> {
+    let did_trimmed = desktop_id.trim();
+    if did_trimmed.is_empty() {
+        return None;
+    }
+    let mut list = effective_pinned_favorites(favorites);
+    if list.iter().any(|f| desktop_ids_match(f, did_trimmed)) {
+        return None;
+    }
+    list.push(did_trimmed.to_string());
+    Some(list)
+}
+
+/// Removes `desktop_id` from the effective Dock favorites list, returning `None` if not present.
+pub(crate) fn remove_pinned_favorite(
+    favorites: &[String],
+    desktop_id: &str,
+) -> Option<Vec<String>> {
+    let did_trimmed = desktop_id.trim();
+    if did_trimmed.is_empty() {
+        return None;
+    }
+    let mut list = effective_pinned_favorites(favorites);
+    let before = list.len();
+    list.retain(|f| !desktop_ids_match(f, did_trimmed));
+    (list.len() != before).then_some(list)
 }
 
 struct MagEntry {
@@ -3843,13 +3912,86 @@ fn empty_trash_blocking() {
     }
 }
 
-fn write_favorite_apps_dconf(apps: &[String]) {
+pub(crate) fn parse_favorite_apps_gvariant(raw: &str) -> Vec<String> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return Vec::new();
+    }
+    if let Some(rest) = s.strip_prefix("@as") {
+        s = rest.trim_start();
+    }
+    let Some(inner) = s.strip_prefix('[').and_then(|v| v.strip_suffix(']')) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c.is_whitespace() || c == ',' {
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            let quote = c;
+            let mut item = String::new();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    if let Some(esc) = chars.next() {
+                        match esc {
+                            '\\' => item.push('\\'),
+                            '\'' => item.push('\''),
+                            '"' => item.push('"'),
+                            other => {
+                                item.push('\\');
+                                item.push(other);
+                            }
+                        }
+                    } else {
+                        item.push('\\');
+                    }
+                } else if ch == quote {
+                    break;
+                } else {
+                    item.push(ch);
+                }
+            }
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn format_favorite_apps_gvariant(apps: &[String]) -> String {
+    if apps.is_empty() {
+        return "@as []".to_string();
+    }
     let inner = apps
         .iter()
         .map(|a| format!("'{}'", a.replace('\\', "\\\\").replace('\'', "\\'")))
         .collect::<Vec<_>>()
         .join(", ");
-    let val = format!("[{inner}]");
+    format!("[{inner}]")
+}
+
+pub(crate) fn read_favorite_apps_dconf() -> Vec<String> {
+    let Ok(out) = Command::new("dconf")
+        .args(["read", "/org/gnome/shell/favorite-apps"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let Ok(raw) = String::from_utf8(out.stdout) else {
+        return Vec::new();
+    };
+    parse_favorite_apps_gvariant(&raw)
+}
+
+pub(crate) fn write_favorite_apps_dconf(apps: &[String]) {
+    let val = format_favorite_apps_gvariant(apps);
     let mut cmd = Command::new("dconf");
     cmd.args(["write", "/org/gnome/shell/favorite-apps", &val]);
     crate::sysinfo::spawn_and_reap(cmd);
@@ -5074,5 +5216,101 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn is_pinned_favorite_matches_suffix_case_and_defaults() {
+        let favs = vec![
+            "org.ringo.Terminal.desktop".to_string(),
+            "ai.opencode.desktop.desktop".to_string(),
+            "日本語アプリ.desktop".to_string(),
+        ];
+        assert!(is_pinned_favorite(&favs, "org.ringo.Terminal.desktop"));
+        assert!(is_pinned_favorite(&favs, "ORG.RINGO.TERMINAL.DESKTOP"));
+        assert!(is_pinned_favorite(&favs, "org.ringo.Terminal"));
+        assert!(is_pinned_favorite(&favs, "ai.opencode.desktop.desktop"));
+        assert!(is_pinned_favorite(&favs, "ai.opencode.desktop"));
+        assert!(!is_pinned_favorite(&favs, "ai.opencode"));
+        assert!(is_pinned_favorite(&favs, "日本語アプリ"));
+        assert!(!is_pinned_favorite(&favs, "日本語"));
+        assert!(!is_pinned_favorite(&favs, "com.google.Chrome.desktop"));
+        assert!(!is_pinned_favorite(&favs, "   "));
+
+        // Empty slice falls back to DEFAULT_FAVORITE_APPS.
+        assert!(is_pinned_favorite(&[], "org.nixos.Spotlight.desktop"));
+        assert!(is_pinned_favorite(&[], "org.ringo.FilesRs"));
+        assert!(!is_pinned_favorite(&[], "com.google.Chrome.desktop"));
+    }
+
+    #[test]
+    fn append_and_remove_pinned_favorite_preserve_defaults_and_deduplicate() {
+        let favs = vec![
+            "a.desktop".to_string(),
+            "ai.opencode.desktop.desktop".to_string(),
+        ];
+        assert_eq!(append_pinned_favorite(&favs, "A.desktop"), None);
+        assert_eq!(append_pinned_favorite(&favs, "a"), None);
+        assert_eq!(append_pinned_favorite(&favs, "ai.opencode.desktop"), None);
+        assert_eq!(append_pinned_favorite(&favs, "  "), None);
+        assert_eq!(
+            append_pinned_favorite(&favs, "b.desktop"),
+            Some(vec![
+                "a.desktop".to_string(),
+                "ai.opencode.desktop.desktop".to_string(),
+                "b.desktop".to_string(),
+            ])
+        );
+
+        let mut expected_append_empty: Vec<String> = DEFAULT_FAVORITE_APPS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        expected_append_empty.push("com.google.Chrome.desktop".to_string());
+        assert_eq!(
+            append_pinned_favorite(&[], "com.google.Chrome.desktop"),
+            Some(expected_append_empty)
+        );
+        assert_eq!(append_pinned_favorite(&[], "org.ringo.Terminal"), None);
+
+        assert_eq!(remove_pinned_favorite(&favs, "missing.desktop"), None);
+        assert_eq!(remove_pinned_favorite(&favs, "  "), None);
+        assert_eq!(
+            remove_pinned_favorite(&favs, "ai.opencode.desktop"),
+            Some(vec!["a.desktop".to_string()])
+        );
+        assert_eq!(
+            remove_pinned_favorite(&favs, "A"),
+            Some(vec!["ai.opencode.desktop.desktop".to_string()])
+        );
+
+        let expected_remove_empty: Vec<String> = DEFAULT_FAVORITE_APPS
+            .iter()
+            .filter(|&&s| s != "org.ringo.Terminal.desktop")
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(
+            remove_pinned_favorite(&[], "org.ringo.Terminal.desktop"),
+            Some(expected_remove_empty)
+        );
+    }
+
+    #[test]
+    fn favorite_apps_gvariant_roundtrip_handles_empty_prefix_and_escapes() {
+        assert_eq!(format_favorite_apps_gvariant(&[]), "@as []");
+        assert_eq!(parse_favorite_apps_gvariant("@as []"), Vec::<String>::new());
+        assert_eq!(parse_favorite_apps_gvariant("[]"), Vec::<String>::new());
+        assert_eq!(parse_favorite_apps_gvariant(""), Vec::<String>::new());
+
+        let apps = vec![
+            "org.nixos.Spotlight.desktop".to_string(),
+            "it's\\quoted.desktop".to_string(),
+            "has,comma.desktop".to_string(),
+        ];
+        let formatted = format_favorite_apps_gvariant(&apps);
+        assert_eq!(parse_favorite_apps_gvariant(&formatted), apps);
+        assert_eq!(
+            parse_favorite_apps_gvariant(&format!("@as {formatted}")),
+            apps
+        );
     }
 }

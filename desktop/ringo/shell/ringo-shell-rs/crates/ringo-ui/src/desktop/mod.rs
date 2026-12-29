@@ -1119,20 +1119,26 @@ impl DesktopManager {
                 }));
             }
             {
-                let me = self.clone();
-                let aid = app_id.clone();
-                let rec = app_rec.clone();
-                let mon = mon_str.clone();
-                entries.push(MenuEntry::action("専用 GPU で起動", move || {
-                    launch_desktop_app_from_rect(
-                        &me.inner.ipc.borrow(),
-                        &aid,
-                        rec.as_ref(),
-                        true,
-                        clicked_icon_rect,
-                        Some(mon.clone()),
-                    );
-                }));
+                let canonical_id = crate::app_resolver::canonical_desktop_id(&app_id)
+                    .unwrap_or_else(|| app_id.clone());
+                let current_favs = crate::dock::read_favorite_apps_dconf();
+                if crate::dock::is_pinned_favorite(&current_favs, &canonical_id) {
+                    let aid = canonical_id;
+                    entries.push(MenuEntry::action("Dock から削除", move || {
+                        let latest = crate::dock::read_favorite_apps_dconf();
+                        if let Some(next) = crate::dock::remove_pinned_favorite(&latest, &aid) {
+                            crate::dock::write_favorite_apps_dconf(&next);
+                        }
+                    }));
+                } else {
+                    let aid = canonical_id;
+                    entries.push(MenuEntry::action("Dock に追加", move || {
+                        let latest = crate::dock::read_favorite_apps_dconf();
+                        if let Some(next) = crate::dock::append_pinned_favorite(&latest, &aid) {
+                            crate::dock::write_favorite_apps_dconf(&next);
+                        }
+                    }));
+                }
             }
             if is_running {
                 let me = self.clone();
