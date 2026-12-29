@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 //! Ringo GPU-RS — in-kernel Rust GPU generation arbiter, unified backend router,
-//! and BORE-GPU burst-aware fair DRM scheduler for Ringo Kernel v2 (`7.4.0-ringo2`).
+//! Intel iGPU (`i915` + `xe`) performance engine, and continuous BORE-GPU
+//! burst-aware fair DRM scheduler for Ringo Kernel v3 (`7.4.0-ringo3`).
 //!
 //! Covers all three target GPU ecosystems:
 //! - AMD Radeon RX 7000+ (RDNA3 / GFX11, RDNA3.5 / GFX11.5-11.7, RDNA4 / GFX12+)
@@ -55,6 +56,13 @@ pub static ringo_gpu_strict_gen: AtomicU8 = AtomicU8::new(DEFAULT_GPU_STRICT_GEN
 #[no_mangle]
 pub static ringo_gpu_intel_arc_xe: AtomicU8 = AtomicU8::new(DEFAULT_GPU_INTEL_ARC_XE);
 
+/// Runtime sysctl / boot param: enable Intel iGPU (`i915` & `xe`) optimizations (`0` = off, `1` = on).
+#[no_mangle]
+pub static ringo_gpu_intel_igpu_boost: AtomicU8 = AtomicU8::new(DEFAULT_GPU_INTEL_IGPU_BOOST);
+
+/// Set to `1` once an Intel integrated GPU (Gen9.5–12 or integrated Arc) is accepted by probe.
+static HAS_INTEL_IGPU: AtomicU8 = AtomicU8::new(0);
+
 /// Runtime sysctl / boot param: NVIDIA RTX 3000+ backend policy
 /// (`0` = auto/KMS-safe, `1` = nova-rs, `2` = nouveau, `3` = proprietary).
 #[no_mangle]
@@ -75,6 +83,8 @@ struct PerCpuGpuStats {
     heavy: AtomicU64,
     vram_boosts: AtomicU64,
     vram_bulk_demotes: AtomicU64,
+    intel_igpu_boosts: AtomicU64,
+    intel_igpu_rps_boosts: AtomicU64,
 }
 
 impl PerCpuGpuStats {
@@ -85,6 +95,8 @@ impl PerCpuGpuStats {
             heavy: AtomicU64::new(0),
             vram_boosts: AtomicU64::new(0),
             vram_bulk_demotes: AtomicU64::new(0),
+            intel_igpu_boosts: AtomicU64::new(0),
+            intel_igpu_rps_boosts: AtomicU64::new(0),
         }
     }
 }
@@ -126,6 +138,11 @@ fn strict_gen_enabled() -> bool {
 #[inline]
 fn intel_arc_xe_enabled() -> bool {
     ringo_gpu_intel_arc_xe.load(Ordering::Relaxed) != 0
+}
+
+#[inline]
+fn intel_igpu_boost_enabled() -> bool {
+    ringo_gpu_intel_igpu_boost.load(Ordering::Relaxed) != 0
 }
 
 #[inline]
@@ -340,6 +357,9 @@ pub unsafe extern "C" fn ringo_gpu_rs_intel_xe_probe(
     record_probe_stat(decision);
 
     if decision.allows_probe() || generation.is_tier1_target() {
+        if generation.is_intel_igpu() && decision.allows_probe() {
+            HAS_INTEL_IGPU.store(1, Ordering::Relaxed);
+        }
         // SAFETY: Caller holds `ringo_gpu_reg_lock`.
         unsafe {
             registry_upsert_locked(GpuDeviceRecord {
@@ -384,6 +404,9 @@ pub unsafe extern "C" fn ringo_gpu_rs_intel_i915_probe(
     record_probe_stat(decision);
 
     if decision.allows_probe() {
+        if generation.is_intel_igpu() {
+            HAS_INTEL_IGPU.store(1, Ordering::Relaxed);
+        }
         // SAFETY: Caller holds `ringo_gpu_reg_lock`.
         unsafe {
             registry_upsert_locked(GpuDeviceRecord {
@@ -618,6 +641,233 @@ pub unsafe extern "C" fn ringo_gpu_rs_vram_priority(
     prio
 }
 
+/// Extended TTM BO eviction priority with UMA iGPU thresholds (`xe` / `i915`).
+///
+/// # Safety
+///
+/// Always safe to call (pure lock-free arithmetic + relaxed per-CPU counters).
+#[export]
+pub unsafe extern "C" fn ringo_gpu_rs_bo_priority_ex(
+    is_kernel_bo: bool,
+    is_discardable: bool,
+    is_vram_domain: bool,
+    size_bytes: u64,
+    bore_score: u8,
+    is_igpu: bool,
+) -> u8 {
+    let enabled = ringo_gpu_vram_policy.load(Ordering::Relaxed) != 0;
+    let inter_max = ringo_gpu_interactive_bore_max.load(Ordering::Relaxed);
+    let (prio, class) = calc_vram_bo_priority_ex(
+        is_kernel_bo,
+        is_discardable,
+        is_vram_domain,
+        size_bytes,
+        bore_score,
+        enabled,
+        inter_max,
+        is_igpu,
+    );
+    record_vram_class(class);
+    prio
+}
+
+/// Returns `true` if any Intel integrated GPU has been accepted by `i915` or `xe`.
+///
+/// # Safety
+///
+/// Always safe to call.
+#[export]
+pub unsafe extern "C" fn ringo_gpu_rs_has_intel_igpu() -> bool {
+    HAS_INTEL_IGPU.load(Ordering::Relaxed) != 0
+}
+
+/// Computes BORE-aware `i915_request_add()` priority adjustment.
+///
+/// # Safety
+///
+/// Always safe to call.
+#[export]
+pub unsafe extern "C" fn ringo_gpu_rs_intel_i915_priority(
+    base_prio: c_int,
+    bore_score: u8,
+) -> c_int {
+    let inter_max = ringo_gpu_interactive_bore_max.load(Ordering::Relaxed);
+    let (prio, boosted) =
+        calc_intel_i915_priority(base_prio, bore_score, inter_max, intel_igpu_boost_enabled());
+    if boosted {
+        let slot = current_cpu_slot();
+        slot.intel_igpu_boosts.fetch_add(1, Ordering::Relaxed);
+        notify_power_gpu_interactive();
+    }
+    prio
+}
+
+/// Computes adaptive `__i915_spin_request()` busy-wait cap in nanoseconds.
+///
+/// # Safety
+///
+/// Always safe to call.
+#[export]
+pub unsafe extern "C" fn ringo_gpu_rs_intel_i915_busywait_ns(
+    base_ns: u64,
+    bore_score: u8,
+) -> u64 {
+    let inter_max = ringo_gpu_interactive_bore_max.load(Ordering::Relaxed);
+    calc_intel_i915_busywait_ns(base_ns, bore_score, inter_max, intel_igpu_boost_enabled())
+}
+
+/// Decides whether `i915_request_wait()` should issue an RPS boost.
+///
+/// # Safety
+///
+/// Always safe to call.
+#[export]
+pub unsafe extern "C" fn ringo_gpu_rs_intel_i915_should_waitboost(
+    bore_score: u8,
+    already_started: bool,
+) -> bool {
+    let inter_max = ringo_gpu_interactive_bore_max.load(Ordering::Relaxed);
+    let boost = should_intel_i915_waitboost(
+        bore_score,
+        inter_max,
+        already_started,
+        intel_igpu_boost_enabled(),
+    );
+    if boost && already_started {
+        current_cpu_slot()
+            .intel_igpu_rps_boosts
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    boost
+}
+
+/// Writes Intel iGPU RPS `(up_threshold, down_threshold)` defaults.
+///
+/// # Safety
+///
+/// `up_out` and `down_out` must be null or valid writable pointers.
+#[export]
+pub unsafe extern "C" fn ringo_gpu_rs_intel_rps_defaults(
+    is_igpu: bool,
+    up_out: *mut u8,
+    down_out: *mut u8,
+) {
+    let (up, down) = calc_intel_rps_thresholds(is_igpu, intel_igpu_boost_enabled());
+    if !up_out.is_null() {
+        // SAFETY: Caller contract guarantees valid pointer.
+        unsafe { *up_out = up };
+    }
+    if !down_out.is_null() {
+        // SAFETY: Caller contract guarantees valid pointer.
+        unsafe { *down_out = down };
+    }
+}
+
+/// Writes Intel iGPU RPS evaluation intervals `(ei_up_us, ei_down_us)`.
+///
+/// # Safety
+///
+/// `ei_up_out` and `ei_down_out` must be null or valid writable pointers.
+#[export]
+pub unsafe extern "C" fn ringo_gpu_rs_intel_rps_ei_us(
+    is_igpu: bool,
+    power_mode: c_int,
+    ei_up_out: *mut u32,
+    ei_down_out: *mut u32,
+) {
+    let (ei_up, ei_down) =
+        calc_intel_rps_ei_us(is_igpu, power_mode, intel_igpu_boost_enabled());
+    if !ei_up_out.is_null() {
+        // SAFETY: Caller contract guarantees valid pointer.
+        unsafe { *ei_up_out = ei_up };
+    }
+    if !ei_down_out.is_null() {
+        // SAFETY: Caller contract guarantees valid pointer.
+        unsafe { *ei_down_out = ei_down };
+    }
+}
+
+/// Computes uplifted shared-LLC ring frequency floor for Gen9+ Intel iGPUs.
+///
+/// # Safety
+///
+/// Always safe to call.
+#[export]
+pub unsafe extern "C" fn ringo_gpu_rs_intel_llc_ring_freq(
+    gpu_freq: u32,
+    min_ring_freq: u32,
+    max_gpu_freq: u32,
+    max_ia_mhz: u32,
+) -> u32 {
+    calc_intel_llc_ring_freq(
+        gpu_freq,
+        min_ring_freq,
+        max_gpu_freq,
+        max_ia_mhz,
+        intel_igpu_boost_enabled(),
+    )
+}
+
+/// Decides whether `xe` should auto-enable `EXEC_QUEUE_FLAG_LOW_LATENCY` on integrated Arc.
+///
+/// # Safety
+///
+/// Always safe to call.
+#[export]
+pub unsafe extern "C" fn ringo_gpu_rs_intel_xe_low_latency(
+    bore_score: u8,
+    is_render_or_media: bool,
+    is_igpu: bool,
+) -> bool {
+    let inter_max = ringo_gpu_interactive_bore_max.load(Ordering::Relaxed);
+    let enable = should_intel_xe_low_latency(
+        bore_score,
+        inter_max,
+        is_render_or_media,
+        is_igpu,
+        intel_igpu_boost_enabled(),
+    );
+    if enable {
+        current_cpu_slot()
+            .intel_igpu_boosts
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    enable
+}
+
+/// Tunes GuC execution-queue `(timeslice_us, preempt_timeout_us)` on integrated Arc.
+///
+/// # Safety
+///
+/// `timeslice_us` and `preempt_timeout_us` must be null or valid writable pointers.
+#[export]
+pub unsafe extern "C" fn ringo_gpu_rs_intel_xe_queue_policy(
+    is_igpu: bool,
+    is_compute: bool,
+    is_low_latency: bool,
+    timeslice_us: *mut u32,
+    preempt_timeout_us: *mut u32,
+) {
+    if timeslice_us.is_null() || preempt_timeout_us.is_null() {
+        return;
+    }
+    // SAFETY: Caller contract guarantees non-null writable pointers.
+    let (cur_ts, cur_pt) = unsafe { (*timeslice_us, *preempt_timeout_us) };
+    let (new_ts, new_pt) = calc_intel_xe_queue_policy(
+        is_igpu,
+        is_compute,
+        is_low_latency,
+        cur_ts,
+        cur_pt,
+        intel_igpu_boost_enabled(),
+    );
+    // SAFETY: Caller contract guarantees non-null writable pointers.
+    unsafe {
+        *timeslice_us = new_ts;
+        *preempt_timeout_us = new_pt;
+    }
+}
+
 /// Returns the number of tracked GPUs in the registry.
 ///
 /// # Safety
@@ -677,6 +927,8 @@ pub unsafe extern "C" fn ringo_gpu_rs_get_stats(out: *mut bindings::ringo_gpu_st
     let mut heavy = 0u64;
     let mut vram_boosts = 0u64;
     let mut vram_bulk_demotes = 0u64;
+    let mut intel_igpu_boosts = 0u64;
+    let mut intel_igpu_rps_boosts = 0u64;
     for slot in &PERCPU_GPU_STATS {
         jobs = jobs.wrapping_add(slot.jobs.load(Ordering::Relaxed));
         interactive = interactive.wrapping_add(slot.interactive.load(Ordering::Relaxed));
@@ -684,6 +936,10 @@ pub unsafe extern "C" fn ringo_gpu_rs_get_stats(out: *mut bindings::ringo_gpu_st
         vram_boosts = vram_boosts.wrapping_add(slot.vram_boosts.load(Ordering::Relaxed));
         vram_bulk_demotes =
             vram_bulk_demotes.wrapping_add(slot.vram_bulk_demotes.load(Ordering::Relaxed));
+        intel_igpu_boosts =
+            intel_igpu_boosts.wrapping_add(slot.intel_igpu_boosts.load(Ordering::Relaxed));
+        intel_igpu_rps_boosts =
+            intel_igpu_rps_boosts.wrapping_add(slot.intel_igpu_rps_boosts.load(Ordering::Relaxed));
     }
     // SAFETY: `out` is non-null and writable per caller contract.
     unsafe {
@@ -692,6 +948,8 @@ pub unsafe extern "C" fn ringo_gpu_rs_get_stats(out: *mut bindings::ringo_gpu_st
         (*out).heavy_dampens = heavy;
         (*out).vram_boosts = vram_boosts;
         (*out).vram_bulk_demotes = vram_bulk_demotes;
+        (*out).intel_igpu_boosts = intel_igpu_boosts;
+        (*out).intel_igpu_rps_boosts = intel_igpu_rps_boosts;
         (*out).probes_accepted_tier1 = STAT_PROBES_TIER1.load(Ordering::Relaxed);
         (*out).probes_accepted_compat = STAT_PROBES_COMPAT.load(Ordering::Relaxed);
         (*out).probes_yielded = STAT_PROBES_YIELDED.load(Ordering::Relaxed);
@@ -753,6 +1011,10 @@ pub unsafe extern "C" fn ringo_gpu_rs_gen_name(generation: u8) -> *const c_char 
         57 => b"intel-arc-nova-lake\0".as_ptr(),
         58 => b"intel-arc-crescent-island\0".as_ptr(),
         59 => b"intel-legacy-pre-arc\0".as_ptr(),
+        60 => b"intel-igpu-gen9.5(kbl-r/cfl/whl/cml)\0".as_ptr(),
+        61 => b"intel-igpu-gen11(icl/ehl/jsl)\0".as_ptr(),
+        62 => b"intel-igpu-gen12(tgl/rkl)\0".as_ptr(),
+        63 => b"intel-igpu-gen12(adl/rpl)\0".as_ptr(),
         _ => b"unknown\0".as_ptr(),
     }
 }

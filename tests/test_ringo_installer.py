@@ -482,7 +482,7 @@ class RingoInstallerTests(unittest.TestCase):
         xviewer_nix = (src_dir / "pkgs" / "x-viewer-rs.nix").read_text(encoding="utf-8")
         self.assertIn("RINGO_DESKTOP_SCHEMA_DIR", xviewer_nix)
 
-        # Confirm ringo-8gb uses dedicated 7.4.0-ringo2 kernel
+        # Confirm ringo-8gb uses dedicated 7.4.0-ringo3 kernel
         mod_dir_proc = subprocess.run(
             [
                 "nix",
@@ -494,7 +494,7 @@ class RingoInstallerTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertEqual(mod_dir_proc.stdout.strip(), "7.4.0-ringo2")
+        self.assertEqual(mod_dir_proc.stdout.strip(), "7.4.0-ringo3")
 
         # Confirm sanitized hardware-configuration.nix is generic and contains no dev-machine UUIDs
         hw_cfg_txt = (src_dir / "hardware-configuration.nix").read_text(encoding="utf-8")
@@ -624,7 +624,7 @@ class RingoInstallerTests(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertEqual(offline_eval.stdout.strip(), "7.4.0-ringo2")
+            self.assertEqual(offline_eval.stdout.strip(), "7.4.0-ringo3")
 
         # Confirm installer uses RNIX, disables legacy channels, and passes --no-channel-copy
         installer_meta = subprocess.run(

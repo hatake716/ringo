@@ -74,7 +74,7 @@ pub unsafe extern "C" fn ringo_io_rs_latency_bucket(lat_ns: u64, target_ns: u64)
     latency_bucket_lzcnt(lat_ns, target_ns)
 }
 
-/// Computes the new queue token depth for `domain`.
+/// Computes the new queue token depth for `domain` using Little's Law PD control.
 ///
 /// # Safety
 ///
@@ -84,9 +84,10 @@ pub unsafe extern "C" fn ringo_io_rs_adjust_depth(
     domain: u32,
     cur_depth: u32,
     p99_bucket: u32,
+    prev_p99_bucket: u32,
     iread_bad: bool,
 ) -> u32 {
-    calc_adjusted_depth(domain, cur_depth, p99_bucket, iread_bad)
+    calc_adjusted_depth_pd(domain, cur_depth, p99_bucket, prev_p99_bucket, iread_bad)
 }
 
 /// Picks the next dispatch domain from `non_empty_mask`.

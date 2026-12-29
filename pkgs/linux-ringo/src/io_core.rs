@@ -67,9 +67,10 @@ pub const fn classify_io_domain(
 }
 
 /// Computes an O(1), division-free latency histogram bucket (`0..=7`) using
-/// hardware `lzcnt` (`leading_zeros()` on x86-64-v3) relative to `target_ns`.
+/// exact power-of-two target multiples (eliminating MSB aliasing on arbitrary `target_ns`).
 ///
-/// Buckets `0..=3` are `<= target_ns` ("good"); buckets `4..=7` exceed target.
+/// Buckets `0..=3` are `<= target_ns` ("good"); buckets `4..=7` represent
+/// `<= 2x`, `<= 4x`, `<= 8x`, and `> 8x` target latency.
 #[inline]
 pub const fn latency_bucket_lzcnt(lat_ns: u64, target_ns: u64) -> u32 {
     if lat_ns == 0 || target_ns == 0 {
@@ -83,18 +84,14 @@ pub const fn latency_bucket_lzcnt(lat_ns: u64, target_ns: u64) -> u32 {
         2
     } else if lat_ns <= target_ns {
         3
+    } else if lat_ns <= target_ns.saturating_mul(2) {
+        4
+    } else if lat_ns <= target_ns.saturating_mul(4) {
+        5
+    } else if lat_ns <= target_ns.saturating_mul(8) {
+        6
     } else {
-        // Above target: log2 ratio mapped into buckets 4..=7 using `lzcnt`.
-        let ratio = lat_ns.wrapping_sub(1);
-        let lat_msb = 63u32.saturating_sub(ratio.leading_zeros());
-        let tgt_msb = 63u32.saturating_sub(target_ns.leading_zeros());
-        let excess = lat_msb.saturating_sub(tgt_msb);
-        let b = 4u32.saturating_add(excess);
-        if b >= BORE_IO_LATENCY_BUCKETS as u32 {
-            (BORE_IO_LATENCY_BUCKETS - 1) as u32
-        } else {
-            b
-        }
+        7
     }
 }
 
@@ -132,6 +129,22 @@ pub const fn calc_adjusted_depth(
     p99_bucket: u32,
     iread_bad: bool,
 ) -> u32 {
+    calc_adjusted_depth_pd(domain, cur_depth, p99_bucket, p99_bucket, iread_bad)
+}
+
+/// v3 Little's Law proportional-derivative (PD) queue-depth controller.
+///
+/// Uses `prev_p99_bucket` as the derivative term to eliminate limit-cycle
+/// oscillation: holds depth steady when latency is trending worse (`p99 == 3 &&
+/// p99 > prev_p99`), and scales backoff proportionally to overshoot severity.
+#[inline]
+pub const fn calc_adjusted_depth_pd(
+    domain: u32,
+    cur_depth: u32,
+    p99_bucket: u32,
+    prev_p99_bucket: u32,
+    iread_bad: bool,
+) -> u32 {
     let idx = if (domain as usize) < BORE_IO_NUM_DOMAINS {
         domain as usize
     } else {
@@ -139,6 +152,7 @@ pub const fn calc_adjusted_depth(
     };
     let min_d = BORE_IO_MIN_DEPTH[idx];
     let max_d = BORE_IO_MAX_DEPTH[idx];
+    let trending_worse = p99_bucket > prev_p99_bucket;
 
     let mut next = cur_depth;
     if domain == DOMAIN_INTERACTIVE_READ {
@@ -155,11 +169,28 @@ pub const fn calc_adjusted_depth(
             _ => cur_depth.saturating_sub(cur_depth >> 2),
         };
     } else if p99_bucket >= 4 {
-        // Self-congestion without interactive read pain: gentle backoff.
-        next = cur_depth.saturating_sub(cur_depth >> 3);
+        // Proportional backoff scaled by overshoot severity (4 -> 1/8, 5 -> 1/4, 6+ -> 1/2).
+        let shift = if p99_bucket >= 6 {
+            1
+        } else if p99_bucket == 5 {
+            2
+        } else {
+            3
+        };
+        let cut = cur_depth >> shift;
+        next = cur_depth.saturating_sub(if cut == 0 { 1 } else { cut });
+    } else if p99_bucket == 3 && trending_worse {
+        // Derivative damping: hold depth flat instead of growing into congestion.
+        next = cur_depth;
     } else if p99_bucket <= 2 {
-        // Healthy latency: recover depth gradually.
-        let step = max_d >> 4;
+        // Healthy latency: recover depth gradually (slower if rising toward target).
+        let raw_step = max_d >> 4;
+        let step = if trending_worse {
+            let half = raw_step >> 1;
+            if half == 0 { 1 } else { half }
+        } else {
+            raw_step
+        };
         next = cur_depth.saturating_add(if step == 0 { 1 } else { step });
     }
 

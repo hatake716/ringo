@@ -59,6 +59,11 @@ pub static sched_credit_cap_us: AtomicU32 = AtomicU32::new(DEFAULT_CREDIT_CAP_US
 #[no_mangle]
 pub static sched_bore_cache_bias: AtomicU8 = AtomicU8::new(DEFAULT_BORE_CACHE_BIAS);
 
+/// Runtime sysctl toggling v3 mathematical optimizations (minimax log2, EOQ vslice,
+/// concave sleep credit, renewal duty-cycle hysteresis, active-weighted burst cache).
+#[no_mangle]
+pub static sched_bore_math_opt: AtomicU8 = AtomicU8::new(DEFAULT_BORE_MATH_OPT);
+
 /// Zero-cost check for a C `DEFINE_STATIC_KEY_TRUE` jump label.
 ///
 /// On x86-64 with `CONFIG_JUMP_LABEL=y`, `arch_static_branch!(key, true)`
@@ -357,11 +362,31 @@ unsafe fn update_penalty(p: *mut bindings::task_struct) {
 /// SAFETY: Caller must guarantee `p` is a valid non-null `task_struct` pointer.
 unsafe fn restart_burst(p: *mut bindings::task_struct) {
     let smoothness = sched_burst_smoothness.load(Ordering::Relaxed);
+    let math_opt = sched_bore_math_opt.load(Ordering::Relaxed) != 0;
     // SAFETY: `p` is valid per caller contract.
-    let (curr_p, prev_p) = unsafe { ((*p).bore.curr_penalty, (*p).bore.prev_penalty) };
-    let smoothed = binary_smooth(u32::from(curr_p), u32::from(prev_p), smoothness) as u16;
+    let (curr_p, prev_p, burst_time, prev_run, sleep_ewma, prev_mad) = unsafe {
+        (
+            (*p).bore.curr_penalty,
+            (*p).bore.prev_penalty,
+            (*p).bore.burst_time,
+            (*p).bore.run_ewma_us,
+            (*p).bore.sleep_ewma_us,
+            (*p).bore.penalty_mad,
+        )
+    };
+    let run_sample_us = ((burst_time >> 10).min(1_000_000)) as u32;
+    let new_run = ewma_u32_alpha4(prev_run, run_sample_us);
+    let mad_sample = curr_p.abs_diff(prev_p);
+    let new_mad = ewma_u16_alpha4(prev_mad, mad_sample);
+    let duty_q8 = calc_duty_cycle_q8(new_run, sleep_ewma);
+    let smoothed =
+        smooth_penalty_v3(u32::from(curr_p), u32::from(prev_p), smoothness, duty_q8, new_mad, math_opt)
+            as u16;
     // SAFETY: `p` is valid per caller contract.
     unsafe {
+        (*p).bore.run_ewma_us = new_run;
+        (*p).bore.penalty_mad = new_mad;
+        (*p).bore.duty_q8 = duty_q8;
         (*p).bore.prev_penalty = smoothed;
         (*p).bore.curr_penalty = 0;
         (*p).bore.burst_time = 0;
@@ -422,11 +447,17 @@ unsafe fn update_burst_cache(
     leader: *mut bindings::task_struct,
     count: u32,
     total: u32,
+    active_count: u32,
+    active_total: u32,
     now: u64,
 ) {
     // SAFETY: `leader` is valid per caller contract.
     let leader_penalty = unsafe { (*leader).bore.penalty };
-    let new_val = BoreBc::updated_value(leader_penalty, count, total, now);
+    let new_val = if sched_bore_math_opt.load(Ordering::Relaxed) != 0 {
+        BoreBc::updated_value_v3(leader_penalty, count, total, active_count, active_total, now)
+    } else {
+        BoreBc::updated_value(leader_penalty, count, total, now)
+    };
     // SAFETY: `bc` is valid per caller contract.
     write_once_u64(unsafe { core::ptr::addr_of_mut!((*bc).value) }, new_val);
 }
@@ -442,6 +473,8 @@ unsafe fn update_subtree_cache(p: *mut bindings::task_struct, use_leaves: bool, 
     let mut thread = p;
     let mut count = 0u32;
     let mut total = 0u32;
+    let mut active_count = 0u32;
+    let mut active_total = 0u32;
     let mut scan_count = 0u32;
     let mut thread_count = 0u32;
 
@@ -476,7 +509,12 @@ unsafe fn update_subtree_cache(p: *mut bindings::task_struct, use_leaves: bool, 
             if unsafe { task_is_fair_eligible(sample) } {
                 count += 1;
                 // SAFETY: `sample` is valid under RCU.
-                total = total.wrapping_add(u32::from(unsafe { (*sample).bore.penalty }));
+                let pen = u32::from(unsafe { (*sample).bore.penalty });
+                total = total.wrapping_add(pen);
+                if pen > 0 {
+                    active_count += 1;
+                    active_total = active_total.wrapping_add(pen);
+                }
             }
 
             // SAFETY: `child` is valid under RCU.
@@ -498,6 +536,8 @@ unsafe fn update_subtree_cache(p: *mut bindings::task_struct, use_leaves: bool, 
             leader,
             count,
             total,
+            active_count,
+            active_total,
             now,
         );
     }
@@ -617,6 +657,8 @@ unsafe fn inherit_from_thread_group(parent: *mut bindings::task_struct, now: u64
         let mut sibling = leader;
         let mut count = 0u32;
         let mut total = 0u32;
+        let mut active_count = 0u32;
+        let mut active_total = 0u32;
         let mut scan_count = 0u32;
 
         loop {
@@ -628,7 +670,12 @@ unsafe fn inherit_from_thread_group(parent: *mut bindings::task_struct, now: u64
             if unsafe { task_is_fair_eligible(sibling) } {
                 count += 1;
                 // SAFETY: `sibling` is valid under RCU.
-                total = total.wrapping_add(u32::from(unsafe { (*sibling).bore.penalty }));
+                let pen = u32::from(unsafe { (*sibling).bore.penalty });
+                total = total.wrapping_add(pen);
+                if pen > 0 {
+                    active_count += 1;
+                    active_total = active_total.wrapping_add(pen);
+                }
             }
             // SAFETY: RCU read lock is held.
             sibling = unsafe { next_thread_rcu(sibling) };
@@ -638,7 +685,7 @@ unsafe fn inherit_from_thread_group(parent: *mut bindings::task_struct, now: u64
         }
 
         // SAFETY: `bc` and `leader` are valid under RCU.
-        unsafe { update_burst_cache(bc, leader, count, total, now) };
+        unsafe { update_burst_cache(bc, leader, count, total, active_count, active_total, now) };
     }
 
     // SAFETY: `bc` points to `leader->bore.group`.
@@ -803,10 +850,25 @@ pub unsafe extern "C" fn bore_wake(p: *mut bindings::task_struct, now: u64) {
     if slept <= 0 {
         return;
     }
+    let sleep_sample_us = (((slept as u64) >> 10).min(1_000_000)) as u32;
+    let math_opt = sched_bore_math_opt.load(Ordering::Relaxed) != 0;
     // SAFETY: `p` is valid and locked by its rq lock.
-    unsafe { (*p).bore.sleep_start = 0 };
+    let (prev_sleep, run_ewma) =
+        unsafe { ((*p).bore.sleep_ewma_us, (*p).bore.run_ewma_us) };
+    let new_sleep = ewma_u32_alpha4(prev_sleep, sleep_sample_us);
+    let duty_q8 = calc_duty_cycle_q8(run_ewma, new_sleep);
+    unsafe {
+        (*p).bore.sleep_start = 0;
+        (*p).bore.sleep_ewma_us = new_sleep;
+        (*p).bore.duty_q8 = duty_q8;
+    }
 
-    let credit = calc_sleep_credit_ns(slept, sched_credit_cap_us.load(Ordering::Relaxed));
+    let credit = calc_sleep_credit_concave_ns(
+        slept,
+        sched_credit_cap_us.load(Ordering::Relaxed),
+        duty_q8,
+        math_opt,
+    );
     // SAFETY: `p` is valid and locked by its rq lock.
     unsafe {
         if credit != 0 && (*p).se.deadline > credit {
@@ -899,6 +961,11 @@ pub unsafe extern "C" fn bore_fork(
         (*p).bore.sleep_start = 0;
         (*p).bore.stop_update = false;
         (*p).bore.futex_waiting = false;
+        (*p).bore.run_ewma_us = 0;
+        (*p).bore.sleep_ewma_us = 0;
+        (*p).bore.penalty_mad = 0;
+        (*p).bore.duty_q8 = 0;
+        (*p).bore._pad = 0;
         (*p).bore.subtree.value = 0;
         (*p).bore.group.value = 0;
         update_penalty(p);
@@ -913,7 +980,7 @@ pub unsafe extern "C" fn bore_fork(
 #[export]
 pub unsafe extern "C" fn bore_init() {
     pr_info!(
-        "{} {} (pure Rust in-kernel implementation, static-keys + zero-FFI walk + LLC bias, based on BORE by {})\n",
+        "{} {} (pure Rust v3: minimax log2 + EOQ vslice + concave credit + renewal duty + active BC + Intel hybrid guard, based on BORE by {})\n",
         BORE_PROGNAME,
         BORE_VERSION,
         BORE_AUTHOR
@@ -931,6 +998,11 @@ pub unsafe extern "C" fn bore_init() {
             (*init).bore.penalty = 0;
             (*init).bore.stop_update = false;
             (*init).bore.futex_waiting = false;
+            (*init).bore.run_ewma_us = 0;
+            (*init).bore.sleep_ewma_us = 0;
+            (*init).bore.penalty_mad = 0;
+            (*init).bore.duty_q8 = 0;
+            (*init).bore._pad = 0;
             (*init).bore.subtree.value = 0;
             (*init).bore.group.value = 0;
         }
@@ -1005,8 +1077,16 @@ pub unsafe extern "C" fn bore_place_vslice(
     vslice: u64,
     is_initial_or_wakeup: bool,
     futex_waiting: bool,
+    bore_score: u8,
 ) -> u64 {
-    calc_place_vslice(vslice, bore_enabled(), is_initial_or_wakeup, futex_waiting)
+    calc_place_vslice_v3(
+        vslice,
+        bore_enabled(),
+        sched_bore_math_opt.load(Ordering::Relaxed) != 0,
+        is_initial_or_wakeup,
+        futex_waiting,
+        bore_score,
+    )
 }
 
 /// Returns `true` when `select_idle_sibling()` should prefer keeping `p` on its

@@ -67,7 +67,7 @@ in
   # mount monitor の次の処理を待ち、systemd-binfmt → sysinit が約 1 秒止まる。
   systemd.targets.sysinit.wants = [ "proc-sys-fs-binfmt_misc.mount" ];
 
-  # Ringo 専用 Linux 7.4 カーネル v2 (7.4.0-ringo2: Win11 x86-64-v3・純 Rust BORE-RS スケジューラ・Ringo GPU-RS)。
+  # Ringo 専用 Linux 7.4 カーネル v3 (7.4.0-ringo3: Win11 x86-64-v3・数学最適化 BORE-RS・Intel iGPU/GPU-RS)。
   boot.kernelPackages =
     pkgs.localPackages.linux-ringo.passthru.linuxPackages
       or (pkgs.linuxPackagesFor pkgs.localPackages.linux-ringo);
@@ -149,8 +149,10 @@ in
     "amdgpu.no_system_mem_limit=1"
   ]
   ++ lib.optionals (gpuOn && gpuVendor == "intel" && gpuCfg.intelGuCEnable) [
-    # 非 Arc Intel iGPU 向け GuC/HuC 有効化 (Intel Arc 全機種は Ringo GPU-RS によりモダン xe へ自動ルーティング)。
+    # 非 Arc Intel iGPU 向け GuC/HuC 有効化および FBC 帯域省電力最適化
+    # (Intel Arc 全機種は Ringo GPU-RS によりモダン xe へ自動ルーティング)。
     "i915.enable_guc=3"
+    "i915.enable_fbc=1"
   ]
   ++ lib.optionals (gpuOn && gpuVendor == "nvidia") [
     # Wayland コンポジタ向け NVIDIA DRM KMS / フレームバッファ有効化。

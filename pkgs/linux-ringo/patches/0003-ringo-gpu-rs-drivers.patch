@@ -1,7 +1,7 @@
 diff --git a/drivers/gpu/Kconfig b/drivers/gpu/Kconfig
 --- a/drivers/gpu/Kconfig
 +++ b/drivers/gpu/Kconfig
-@@ -12,3 +12,15 @@
+@@ -12,3 +12,16 @@
         default KUNIT_ALL_TESTS
         help
           KUnit tests for the GPU buddy allocator.
@@ -12,11 +12,12 @@ diff --git a/drivers/gpu/Kconfig b/drivers/gpu/Kconfig
 +	select DRM_SCHED
 +	default y
 +	help
-+	  Enables Ringo Kernel v2's in-kernel Rust GPU generation arbiter,
++	  Enables Ringo Kernel v3's in-kernel Rust GPU generation arbiter,
 +	  unified backend router (AMD Radeon RX 7000+ RDNA3/4, NVIDIA GeForce
 +	  RTX 3000+ Ampere/Ada/Blackwell with Linux 7.4 Nova Rust arbitration,
-+	  and Intel Arc full-lineup unified on Xe), and pure Rust BORE-GPU
-+	  burst-aware fair DRM scheduler coupled with BORE-RS.
++	  Intel Arc full-lineup unified on Xe, and Win11 Intel iGPU Gen9.5-12
++	  accelerations on i915), and continuous Lipschitz BORE-GPU fair DRM
++	  scheduler coupled with BORE-RS.
 diff --git a/drivers/gpu/Makefile b/drivers/gpu/Makefile
 --- a/drivers/gpu/Makefile
 +++ b/drivers/gpu/Makefile
@@ -458,3 +459,258 @@ diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
 +#if defined(CONFIG_RINGO_GPU_RS)
 +#include <linux/ringo_gpu.h>
 +#endif
+diff --git a/drivers/gpu/drm/i915/i915_request.c b/drivers/gpu/drm/i915/i915_request.c
+--- a/drivers/gpu/drm/i915/i915_request.c
++++ b/drivers/gpu/drm/i915/i915_request.c
+@@ -26,6 +26,10 @@
+ #include <linux/dma-fence-chain.h>
+ #include <linux/irq_work.h>
+ #include <linux/prefetch.h>
++#include <linux/ringo_gpu.h>
++#ifdef CONFIG_SCHED_BORE
++#include <linux/sched/bore.h>
++#endif
+ #include <linux/sched.h>
+ #include <linux/sched/clock.h>
+ #include <linux/sched/signal.h>
+@@ -1859,6 +1863,18 @@
+ 		attr = ctx->sched;
+ 	rcu_read_unlock();
+ 
++#ifdef CONFIG_RINGO_GPU_RS
++	if (attr.priority == I915_PRIORITY_NORMAL) {
++		attr.priority = ringo_gpu_intel_i915_priority(
++			attr.priority,
++#ifdef CONFIG_SCHED_BORE
++			bore_score(current)
++#else
++			0
++#endif
++		);
++	}
++#endif
+ 	__i915_request_queue(rq, &attr);
+ 
+ 	mutex_unlock(&tl->mutex);
+@@ -1928,6 +1944,16 @@
+ 	 */
+ 
+ 	timeout_ns = READ_ONCE(rq->engine->props.max_busywait_duration_ns);
++#ifdef CONFIG_RINGO_GPU_RS
++	timeout_ns = ringo_gpu_intel_i915_busywait_ns(
++		timeout_ns,
++#ifdef CONFIG_SCHED_BORE
++		bore_score(current)
++#else
++		0
++#endif
++	);
++#endif
+ 	timeout_ns += local_clock_ns(&cpu);
+ 	do {
+ 		if (dma_fence_is_signaled(&rq->fence))
+@@ -2042,8 +2068,20 @@
+ 	 * but at a cost of spending more power processing the workload
+ 	 * (bad for battery).
+ 	 */
++#ifdef CONFIG_RINGO_GPU_RS
++	if ((flags & I915_WAIT_PRIORITY) &&
++	    ringo_gpu_intel_i915_should_waitboost(
++#ifdef CONFIG_SCHED_BORE
++		    bore_score(current),
++#else
++		    0,
++#endif
++		    i915_request_started(rq)))
++		intel_rps_boost(rq);
++#else
+ 	if (flags & I915_WAIT_PRIORITY && !i915_request_started(rq))
+ 		intel_rps_boost(rq);
++#endif
+ 
+ 	wait.tsk = current;
+ 	if (dma_fence_add_callback(&rq->fence, &wait.cb, request_wait_wake))
+@@ -2083,7 +2121,13 @@
+ 			break;
+ 		}
+ 
++#ifdef CONFIG_SCHED_BORE
++		bore_futex_wait(true);
+ 		timeout = io_schedule_timeout(timeout);
++		bore_futex_wait(false);
++#else
++		timeout = io_schedule_timeout(timeout);
++#endif
+ 	}
+ 	__set_current_state(TASK_RUNNING);
+ 
+diff --git a/drivers/gpu/drm/i915/gt/intel_rps.c b/drivers/gpu/drm/i915/gt/intel_rps.c
+--- a/drivers/gpu/drm/i915/gt/intel_rps.c
++++ b/drivers/gpu/drm/i915/gt/intel_rps.c
+@@ -3,6 +3,7 @@
+  * Copyright © 2019 Intel Corporation
+  */
+ 
++#include <linux/ringo_gpu.h>
+ #include <linux/string_helpers.h>
+ 
+ #include <drm/intel/display_parent_interface.h>
+@@ -706,6 +707,9 @@
+ 		ei_down = 32000;
+ 		break;
+ 	}
++#ifdef CONFIG_RINGO_GPU_RS
++	ringo_gpu_intel_rps_ei_us(!IS_DGFX(gt->i915), new_power, &ei_up, &ei_down);
++#endif
+ 
+ 	/* When byt can survive without system hang with dynamic
+ 	 * sw freq adjustments, this restriction can be lifted.
+@@ -2039,8 +2043,13 @@
+ 
+ 	/* Set default thresholds in % */
+ 	rps->power.up_threshold = 95;
++	rps->power.down_threshold = 85;
++#ifdef CONFIG_RINGO_GPU_RS
++	ringo_gpu_intel_rps_defaults(!IS_DGFX(i915),
++				     &rps->power.up_threshold,
++				     &rps->power.down_threshold);
++#endif
+ 	rps_to_gt(rps)->defaults.rps_up_threshold = rps->power.up_threshold;
+-	rps->power.down_threshold = 85;
+ 	rps_to_gt(rps)->defaults.rps_down_threshold = rps->power.down_threshold;
+ 
+ 	/* Finally allow us to boost to max by default */
+diff --git a/drivers/gpu/drm/i915/gt/intel_llc.c b/drivers/gpu/drm/i915/gt/intel_llc.c
+--- a/drivers/gpu/drm/i915/gt/intel_llc.c
++++ b/drivers/gpu/drm/i915/gt/intel_llc.c
+@@ -5,6 +5,7 @@
+ 
+ #include <asm/tsc.h>
+ #include <linux/cpufreq.h>
++#include <linux/ringo_gpu.h>
+ 
+ #include <drm/intel/intel_pcode_regs.h>
+ #include <drm/intel/mchbar_regs.h>
+@@ -86,7 +87,13 @@
+ 		 * ring_freq = 2 * GT. ring_freq is in 100MHz units
+ 		 * No floor required for ring frequency on SKL.
+ 		 */
++#ifdef CONFIG_RINGO_GPU_RS
++		ring_freq = ringo_gpu_intel_llc_ring_freq(
++			gpu_freq, consts->min_ring_freq,
++			consts->max_gpu_freq, consts->max_ia_freq);
++#else
+ 		ring_freq = gpu_freq;
++#endif
+ 	} else if (GRAPHICS_VER(i915) >= 8) {
+ 		/* max(2 * GT, DDR). NB: GT is 50MHz units */
+ 		ring_freq = max(consts->min_ring_freq, gpu_freq);
+diff --git a/drivers/gpu/drm/xe/xe_bo.c b/drivers/gpu/drm/xe/xe_bo.c
+--- a/drivers/gpu/drm/xe/xe_bo.c
++++ b/drivers/gpu/drm/xe/xe_bo.c
+@@ -7,6 +7,10 @@
+ 
+ #include <linux/dma-buf.h>
+ #include <linux/nospec.h>
++#include <linux/ringo_gpu.h>
++#ifdef CONFIG_SCHED_BORE
++#include <linux/sched/bore.h>
++#endif
+ 
+ #include <drm/drm_drv.h>
+ #include <drm/drm_dumb_buffers.h>
+@@ -2510,7 +2514,21 @@
+ 	bo->flags = flags;
+ 	bo->cpu_caching = cpu_caching;
+ 	bo->ttm.base.funcs = &xe_gem_object_funcs;
++#ifdef CONFIG_RINGO_GPU_RS
++	bo->ttm.priority = ringo_gpu_bo_priority_ex(
++		type == ttm_bo_type_kernel,
++		false,
++		!IS_DGFX(xe) || !!(flags & XE_BO_FLAG_VRAM_MASK),
++		aligned_size,
++#ifdef CONFIG_SCHED_BORE
++		bore_score(current),
++#else
++		0,
++#endif
++		!IS_DGFX(xe));
++#else
+ 	bo->ttm.priority = XE_BO_PRIORITY_NORMAL;
++#endif
+ 	INIT_LIST_HEAD(&bo->pinned_link);
+ #ifdef CONFIG_PROC_FS
+ 	INIT_LIST_HEAD(&bo->client_link);
+diff --git a/drivers/gpu/drm/xe/xe_exec_queue.c b/drivers/gpu/drm/xe/xe_exec_queue.c
+--- a/drivers/gpu/drm/xe/xe_exec_queue.c
++++ b/drivers/gpu/drm/xe/xe_exec_queue.c
+@@ -7,6 +7,10 @@
+ 
+ #include <linux/error-injection.h>
+ #include <linux/nospec.h>
++#include <linux/ringo_gpu.h>
++#ifdef CONFIG_SCHED_BORE
++#include <linux/sched/bore.h>
++#endif
+ 
+ #include <drm/drm_device.h>
+ #include <drm/drm_drv.h>
+@@ -1364,6 +1368,22 @@
+ 
+ 	if (args->flags & DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT)
+ 		flags |= EXEC_QUEUE_FLAG_LOW_LATENCY;
++#ifdef CONFIG_RINGO_GPU_RS
++	else if (!IS_DGFX(xe)) {
++		bool is_rm = eci[0].engine_class == DRM_XE_ENGINE_CLASS_RENDER ||
++			     eci[0].engine_class == DRM_XE_ENGINE_CLASS_COPY ||
++			     eci[0].engine_class == DRM_XE_ENGINE_CLASS_VIDEO_DECODE ||
++			     eci[0].engine_class == DRM_XE_ENGINE_CLASS_VIDEO_ENHANCE;
++		if (ringo_gpu_intel_xe_low_latency_hint(
++#ifdef CONFIG_SCHED_BORE
++			    bore_score(current),
++#else
++			    0,
++#endif
++			    is_rm, true))
++			flags |= EXEC_QUEUE_FLAG_LOW_LATENCY;
++	}
++#endif
+ 
+ 	if (eci[0].engine_class == DRM_XE_ENGINE_CLASS_VM_BIND) {
+ 		if (XE_IOCTL_DBG(xe, args->width != 1) ||
+diff --git a/drivers/gpu/drm/xe/xe_guc_submit.c b/drivers/gpu/drm/xe/xe_guc_submit.c
+--- a/drivers/gpu/drm/xe/xe_guc_submit.c
++++ b/drivers/gpu/drm/xe/xe_guc_submit.c
+@@ -10,6 +10,8 @@
+ #include <linux/bitmap.h>
+ #include <linux/circ_buf.h>
+ #include <linux/dma-fence-array.h>
++#include <linux/ringo_gpu.h>
++#include <linux/ringo_power.h>
+ 
+ #include <drm/drm_drv.h>
+ #include <drm/drm_managed.h>
+@@ -523,6 +525,12 @@
+ 
+ 	if (q->flags & EXEC_QUEUE_FLAG_LOW_LATENCY)
+ 		slpc_exec_queue_freq_req |= SLPC_CTX_FREQ_REQ_IS_COMPUTE;
++#ifdef CONFIG_RINGO_GPU_RS
++	ringo_gpu_intel_xe_queue_policy(!IS_DGFX(guc_to_xe(guc)),
++					q->class == XE_ENGINE_CLASS_COMPUTE,
++					!!(q->flags & EXEC_QUEUE_FLAG_LOW_LATENCY),
++					&timeslice_us, &preempt_timeout_us);
++#endif
+ 
+ 	__guc_exec_queue_policy_start_klv(&policy, q->guc->id);
+ 	__guc_exec_queue_policy_add_priority(&policy, xe_exec_queue_prio_to_guc[prio]);
+@@ -1332,6 +1340,10 @@
+ 			q->ring_ops->emit_job(job);
+ 		submit_exec_queue(q, job);
+ 		job->restore_replay = false;
++#ifdef CONFIG_RINGO_POWER_RS
++		if (q->flags & EXEC_QUEUE_FLAG_LOW_LATENCY)
++			ringo_power_notify_gpu_interactive_now();
++#endif
+ 	}
+ 
+ run_job_out:

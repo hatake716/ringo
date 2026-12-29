@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 // Pure `no_std`, allocation-free, panic-free Rust core of the Ringo GPU-RS
-// hybrid driver policy, 3-vendor hardware generation arbiter, and BORE-GPU
-// burst-aware fair DRM scheduler for Ringo Kernel v2 (`7.4.0-ringo2`).
+// hybrid driver policy, 3-vendor hardware generation arbiter, Intel iGPU
+// (`i915` + `xe`) performance engine, and continuous Lipschitz BORE-GPU
+// fair DRM scheduler for Ringo Kernel v3 (`7.4.0-ringo3`).
 //
 // Supported Tier-1 target GPU ecosystems:
 //   - AMD Radeon RX 7000+ (RDNA3 / GFX11, RDNA3.5 / GFX11.5-11.7, RDNA4 / GFX12+)
@@ -9,12 +10,14 @@
 //     with Linux 7.4 Rust `nova-core`/`nova-drm` arbitration
 //   - Intel Arc full lineup (Alchemist DG2/ATS-M, Meteor Lake, Arrow Lake, Lunar Lake,
 //     Battlemage BMG, Panther Lake, Wildcat Lake, Nova Lake, Crescent Island) unified on `xe`
+//   - Intel Win11-era integrated GPUs (Gen9.5 KBL-R/CFL/WHL/CML, Gen11 ICL/EHL/JSL,
+//     Gen12 TGL/RKL, ADL/RPL) accelerated on `i915`
 //
 // This file is shared verbatim between the Linux 7.4 in-kernel module
 // (`drivers/gpu/ringo_gpu_rs.rs`) and the host unit-test crate (`pkgs/linux-ringo`).
 
 /// Version identifier reported in dmesg and `/proc/ringo_gpu`.
-pub const RINGO_GPU_VERSION: &str = "2.0.0-ringo2";
+pub const RINGO_GPU_VERSION: &str = "3.0.0-ringo3";
 
 /// Program banner reported on boot.
 pub const RINGO_GPU_PROGNAME: &str = "Ringo GPU-RS Hybrid Driver & BORE-GPU Scheduler";
@@ -64,6 +67,8 @@ pub const DEFAULT_GPU_INTERACTIVE_BORE_MAX: u8 = 12;
 pub const DEFAULT_GPU_STRICT_GEN: u8 = 0;
 /// Default sysctl: unify all Intel Arc GPUs on the modern `xe` driver (`1` = unified).
 pub const DEFAULT_GPU_INTEL_ARC_XE: u8 = 1;
+/// Default sysctl: enable Intel iGPU (`i915` & integrated Arc `xe`) optimizations (`1` = enabled).
+pub const DEFAULT_GPU_INTEL_IGPU_BOOST: u8 = 1;
 /// Default sysctl: NVIDIA backend arbitration (`0` = auto, `1` = nova, `2` = nouveau, `3` = proprietary).
 pub const DEFAULT_GPU_NVIDIA_BACKEND: u8 = 0;
 /// Default sysctl: enable BORE-aware TTM VRAM eviction priority (`1` = enabled).
@@ -72,6 +77,10 @@ pub const DEFAULT_GPU_VRAM_POLICY: u8 = 1;
 pub const VRAM_BULK_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 /// Upper bound for protected interactive VRAM buffers (`256 MiB`).
 pub const VRAM_INTERACTIVE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// UMA shared-memory threshold above which heavy compute BOs spill first on iGPUs (`32 MiB`).
+pub const UMA_BULK_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
+/// Upper bound for protected interactive UMA buffers on iGPUs (`128 MiB`).
+pub const UMA_INTERACTIVE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 
 /// TTM VRAM eviction priority classification for telemetry.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -88,8 +97,8 @@ pub enum GpuVramClass {
 /// Computes TTM buffer-object eviction priority (`0..=2`, higher = evicted later).
 ///
 /// Protects `ringo-shell` framebuffers and active game textures while demoting
-/// large compute/LLM allocations (`>= 64 MiB` from high-burst threads) so they
-/// spill gracefully to GTT under `amdgpu.no_system_mem_limit=1`.
+/// large compute/LLM allocations (`>= 64 MiB` on dGPU, `>= 32 MiB` on UMA iGPU)
+/// so they spill gracefully under memory pressure.
 #[inline]
 pub const fn calc_vram_bo_priority(
     is_kernel_bo: bool,
@@ -100,6 +109,31 @@ pub const fn calc_vram_bo_priority(
     cfg_enabled: bool,
     interactive_bore_max: u8,
 ) -> (u8, GpuVramClass) {
+    calc_vram_bo_priority_ex(
+        is_kernel_bo,
+        is_discardable,
+        is_vram_domain,
+        size_bytes,
+        bore_score,
+        cfg_enabled,
+        interactive_bore_max,
+        false,
+    )
+}
+
+/// Extended TTM buffer-object eviction priority supporting UMA iGPU thresholds.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub const fn calc_vram_bo_priority_ex(
+    is_kernel_bo: bool,
+    is_discardable: bool,
+    is_vram_domain: bool,
+    size_bytes: u64,
+    bore_score: u8,
+    cfg_enabled: bool,
+    interactive_bore_max: u8,
+    is_igpu: bool,
+) -> (u8, GpuVramClass) {
     if is_kernel_bo {
         return (2, GpuVramClass::Normal);
     }
@@ -109,10 +143,20 @@ pub const fn calc_vram_bo_priority(
     if !cfg_enabled || !is_vram_domain {
         return (1, GpuVramClass::Normal);
     }
-    if bore_score <= interactive_bore_max && size_bytes < VRAM_INTERACTIVE_MAX_BYTES {
+    let inter_max_bytes = if is_igpu {
+        UMA_INTERACTIVE_MAX_BYTES
+    } else {
+        VRAM_INTERACTIVE_MAX_BYTES
+    };
+    let bulk_min_bytes = if is_igpu {
+        UMA_BULK_THRESHOLD_BYTES
+    } else {
+        VRAM_BULK_THRESHOLD_BYTES
+    };
+    if bore_score <= interactive_bore_max && size_bytes < inter_max_bytes {
         return (2, GpuVramClass::InteractiveProtected);
     }
-    if size_bytes >= VRAM_BULK_THRESHOLD_BYTES && bore_score >= 20 {
+    if size_bytes >= bulk_min_bytes && bore_score >= 20 {
         return (0, GpuVramClass::BulkDemoted);
     }
     (1, GpuVramClass::Normal)
@@ -308,13 +352,56 @@ pub enum GpuGen {
     IntelArcNovaLake = 57,
     /// Intel Crescent Island (GPU D Series)
     IntelArcCrescentIsland = 58,
-    /// Pre-Arc Intel UHD / Iris Xe graphics
+    /// Pre-Win11 / unclassified Intel integrated graphics
     IntelLegacyPreArc = 59,
+    /// Intel Gen9.5 UHD 6xx integrated GPU (Kaby Lake-R / Coffee Lake / Whiskey Lake / Comet Lake)
+    IntelIgpuGen95Cfl = 60,
+    /// Intel Gen11 Iris Plus / UHD integrated GPU (Ice Lake / Elkhart Lake / Jasper Lake)
+    IntelIgpuGen11Icl = 61,
+    /// Intel Gen12 Iris Xe / UHD integrated GPU (Tiger Lake / Rocket Lake)
+    IntelIgpuGen12Tgl = 62,
+    /// Intel Gen12.x UHD / Iris Xe integrated GPU (Alder Lake / Raptor Lake)
+    IntelIgpuGen12AdlRpl = 63,
 }
 
 impl GpuGen {
-    /// Returns `true` if this GPU belongs to the Ringo Kernel v2 Tier-1 Rust target lineup:
-    /// Radeon RX 7000+ (RDNA3/4+), GeForce RTX 3000+ (Ampere/Ada/Blackwell+), or Intel Arc.
+    /// Returns `true` if this GPU is an Intel Arc / Xe-HPG / Xe2 / Xe3 part routed to `xe`.
+    #[inline]
+    pub const fn is_intel_arc(self) -> bool {
+        matches!(
+            self,
+            Self::IntelArcAlchemistDg2
+                | Self::IntelArcAlchemistAtsM
+                | Self::IntelArcMeteorLake
+                | Self::IntelArcArrowLake
+                | Self::IntelArcLunarLake
+                | Self::IntelArcBattlemage
+                | Self::IntelArcPantherLake
+                | Self::IntelArcNovaLake
+                | Self::IntelArcCrescentIsland
+        )
+    }
+
+    /// Returns `true` if this GPU is an Intel integrated GPU (Gen9.5–12 on `i915` or integrated Arc on `xe`).
+    #[inline]
+    pub const fn is_intel_igpu(self) -> bool {
+        matches!(
+            self,
+            Self::IntelIgpuGen95Cfl
+                | Self::IntelIgpuGen11Icl
+                | Self::IntelIgpuGen12Tgl
+                | Self::IntelIgpuGen12AdlRpl
+                | Self::IntelArcMeteorLake
+                | Self::IntelArcArrowLake
+                | Self::IntelArcLunarLake
+                | Self::IntelArcPantherLake
+                | Self::IntelArcNovaLake
+        )
+    }
+
+    /// Returns `true` if this GPU belongs to the Ringo Kernel v3 Tier-1 target lineup:
+    /// Radeon RX 7000+ (RDNA3/4+), GeForce RTX 3000+ (Ampere/Ada/Blackwell+), Intel Arc,
+    /// or Windows 11-era Intel integrated GPUs (Gen9.5/11/12).
     #[inline]
     pub const fn is_tier1_target(self) -> bool {
         matches!(
@@ -344,6 +431,10 @@ impl GpuGen {
                 | Self::IntelArcPantherLake
                 | Self::IntelArcNovaLake
                 | Self::IntelArcCrescentIsland
+                | Self::IntelIgpuGen95Cfl
+                | Self::IntelIgpuGen11Icl
+                | Self::IntelIgpuGen12Tgl
+                | Self::IntelIgpuGen12AdlRpl
         )
     }
 
@@ -383,6 +474,10 @@ impl GpuGen {
             Self::IntelArcNovaLake => "intel-arc-nova-lake",
             Self::IntelArcCrescentIsland => "intel-arc-crescent-island",
             Self::IntelLegacyPreArc => "intel-legacy-pre-arc",
+            Self::IntelIgpuGen95Cfl => "intel-igpu-gen9.5(kbl-r/cfl/whl/cml)",
+            Self::IntelIgpuGen11Icl => "intel-igpu-gen11(icl/ehl/jsl)",
+            Self::IntelIgpuGen12Tgl => "intel-igpu-gen12(tgl/rkl)",
+            Self::IntelIgpuGen12AdlRpl => "intel-igpu-gen12(adl/rpl)",
         }
     }
 }
@@ -668,6 +763,68 @@ pub const fn classify_intel_pci_id(device_id: u16) -> GpuGen {
         // Crescent Island (Intel GPU D Series)
         0x674c..=0x6750 => GpuGen::IntelArcCrescentIsland,
 
+        // Intel Gen12.x Alder Lake (ADL-S/P/N) & Raptor Lake (RPL-S/U/P) integrated GPUs
+        0x4626
+        | 0x4628
+        | 0x462a
+        | 0x4680..=0x46d4
+        | 0xa720..=0xa721
+        | 0xa780..=0xa78b
+        | 0xa7a0..=0xa7a1
+        | 0xa7a8..=0xa7ad => GpuGen::IntelIgpuGen12AdlRpl,
+
+        // Intel Gen12 Tiger Lake (TGL) & Rocket Lake (RKL) integrated GPUs
+        0x9a40
+        | 0x9a49
+        | 0x9a59
+        | 0x9a60
+        | 0x9a68
+        | 0x9a70
+        | 0x9a78
+        | 0x9ac0
+        | 0x9ac9
+        | 0x9ad9
+        | 0x9af8
+        | 0x4c80
+        | 0x4c8a..=0x4c8c
+        | 0x4c90
+        | 0x4c9a => GpuGen::IntelIgpuGen12Tgl,
+
+        // Intel Gen11 Ice Lake (ICL), Elkhart Lake (EHL), Jasper Lake (JSL) integrated GPUs
+        0x8a50..=0x8a5d
+        | 0x8a70..=0x8a71
+        | 0x4541
+        | 0x4551
+        | 0x4555
+        | 0x4557
+        | 0x4570..=0x4571
+        | 0x4e51
+        | 0x4e55
+        | 0x4e57
+        | 0x4e61
+        | 0x4e71 => GpuGen::IntelIgpuGen11Icl,
+
+        // Intel Gen9.5 Kaby Lake-R (8th Gen), Coffee Lake, Whiskey Lake, Comet Lake integrated GPUs
+        0x5912..=0x591e
+        | 0x87c0
+        | 0x87ca
+        | 0x3e90..=0x3e9c
+        | 0x3ea0..=0x3ea9
+        | 0x9b21
+        | 0x9b41
+        | 0x9ba2
+        | 0x9ba4..=0x9ba5
+        | 0x9ba8
+        | 0x9baa
+        | 0x9bac
+        | 0x9bc2
+        | 0x9bc4..=0x9bc6
+        | 0x9bc8
+        | 0x9bca
+        | 0x9bcc
+        | 0x9be6
+        | 0x9bf6 => GpuGen::IntelIgpuGen95Cfl,
+
         _ => GpuGen::IntelLegacyPreArc,
     }
 }
@@ -675,15 +832,22 @@ pub const fn classify_intel_pci_id(device_id: u16) -> GpuGen {
 /// Returns `true` if `device_id` is any Intel Arc / Xe-HPG / Xe2 / Xe3 GPU.
 #[inline]
 pub const fn is_intel_arc_pci_id(device_id: u16) -> bool {
-    classify_intel_pci_id(device_id).is_tier1_target()
+    classify_intel_pci_id(device_id).is_intel_arc()
+}
+
+/// Returns `true` if `device_id` is an Intel integrated GPU (Gen9.5–12 or integrated Arc).
+#[inline]
+pub const fn is_intel_igpu_pci_id(device_id: u16) -> bool {
+    classify_intel_pci_id(device_id).is_intel_igpu()
 }
 
 /// Probe arbitration for Intel `xe` (`drivers/gpu/drm/xe/xe_pci.c`).
 ///
-/// When `intel_arc_xe_unified` is enabled (Ringo v2 default), ALL Intel Arc GPUs
+/// When `intel_arc_xe_unified` is enabled (Ringo default), ALL Intel Arc GPUs
 /// — including Alchemist DG2, ATS-M, Meteor Lake, and Arrow Lake which still set
 /// `require_force_probe = true` in mainline Linux 7.4 — bind cleanly to `xe`
-/// without manual kernel cmdline overrides.
+/// without manual kernel cmdline overrides. Gen9.5–12 iGPUs yield to `i915`
+/// unless explicitly forced with `xe.force_probe=<id>`.
 #[inline]
 pub const fn decide_intel_xe_probe(
     device_id: u16,
@@ -697,11 +861,19 @@ pub const fn decide_intel_xe_probe(
     if id_blocked {
         return (generation, ProbeDecision::RejectBlocked);
     }
-    if generation.is_tier1_target() {
+    if generation.is_intel_arc() {
         if intel_arc_xe_unified || !require_force_probe || id_forced {
             (generation, ProbeDecision::AcceptTier1)
         } else {
             (generation, ProbeDecision::YieldToPreferred)
+        }
+    } else if generation.is_intel_igpu() {
+        if id_forced {
+            (generation, ProbeDecision::AcceptTier1)
+        } else if require_force_probe {
+            (generation, ProbeDecision::YieldToPreferred)
+        } else {
+            (generation, ProbeDecision::AcceptTier1)
         }
     } else if strict_gen && !id_forced {
         (generation, ProbeDecision::RejectLegacy)
@@ -712,10 +884,11 @@ pub const fn decide_intel_xe_probe(
     }
 }
 
-/// Probe arbitration for legacy Intel `i915` (`drivers/gpu/drm/i915/i915_pci.c`).
+/// Probe arbitration for Intel `i915` (`drivers/gpu/drm/i915/i915_pci.c`).
 ///
 /// Yields all Intel Arc GPUs cleanly to `xe` when `intel_arc_xe_unified` is enabled
-/// (unless explicitly overridden by `i915.force_probe=<id>`).
+/// (unless explicitly overridden by `i915.force_probe=<id>`). Accepts Win11-era
+/// Intel Gen9.5–12 integrated GPUs as Tier-1 targets with full i915 optimizations.
 #[inline]
 pub const fn decide_intel_i915_probe(
     device_id: u16,
@@ -724,12 +897,14 @@ pub const fn decide_intel_i915_probe(
     strict_gen: bool,
 ) -> (GpuGen, ProbeDecision) {
     let generation = classify_intel_pci_id(device_id);
-    if generation.is_tier1_target() {
+    if generation.is_intel_arc() {
         if intel_arc_xe_unified && !id_forced {
             (generation, ProbeDecision::YieldToPreferred)
         } else {
             (generation, ProbeDecision::AcceptTier1)
         }
+    } else if generation.is_intel_igpu() {
+        (generation, ProbeDecision::AcceptTier1)
     } else if strict_gen && !id_forced {
         (generation, ProbeDecision::RejectLegacy)
     } else {
@@ -847,6 +1022,97 @@ pub const fn calc_gpu_effective_shift(
     (base, GpuSchedClass::Normal)
 }
 
+/// v3 continuous Lipschitz Q8 vruntime multiplier (`scale_q8 in 128..=512`, i.e. `0.5x..=2.0x`).
+///
+/// Eliminates the 3-step cliff discontinuities of v2 (`base - 1 / base / base + 1`)
+/// by linearly interpolating:
+/// - `avg_us` between `interactive_us` (0.5x = `128`) and `heavy_us` (2.0x = `512`, capped at `512`)
+/// - coupled smoothly with the submitting thread's CPU BORE score (`0..=39`).
+///
+/// Returns `(base_shift, scale_q8, class)`.
+#[inline]
+pub const fn calc_gpu_vruntime_scale_q8(
+    prio: i32,
+    avg_us: u64,
+    sched_avg_us: u64,
+    bore_score: u8,
+    cfg: &GpuSchedConfig,
+) -> (u32, u32, GpuSchedClass) {
+    let base = base_vruntime_shift(prio);
+    if !cfg.enabled || prio <= DRM_SCHED_PRIO_KERNEL {
+        return (base, 256, GpuSchedClass::Normal);
+    }
+
+    let inter_us = cfg.interactive_us as u64;
+    let heavy_us = if (cfg.heavy_us as u64) > inter_us {
+        cfg.heavy_us as u64
+    } else {
+        inter_us.saturating_add(1)
+    };
+
+    // Normalized job-duration component in [128, 512].
+    let eff_avg = if sched_avg_us > 0 && avg_us < (sched_avg_us >> 1) && avg_us > inter_us {
+        inter_us
+    } else {
+        avg_us
+    };
+    let span = heavy_us - inter_us;
+    let dur_scale = if eff_avg <= inter_us {
+        128u32
+    } else if eff_avg >= heavy_us {
+        512u32
+    } else {
+        // `eff_avg - inter_us < span <= u32::MAX`, so `* 384` fits easily in `u64`
+        // (avoids emitting `__udivti3`, which is not linked into vmlinux).
+        128u32 + ((((eff_avg - inter_us) * 384u64) / span) as u32)
+    };
+
+    // Smooth CPU BORE coupling in [128, 512] when `bore_boost` is enabled.
+    let scale_q8 = if cfg.bore_boost {
+        let s = if bore_score > 39 { 39u32 } else { bore_score as u32 };
+        let inter_max = if cfg.interactive_bore_max > 39 {
+            39u32
+        } else {
+            cfg.interactive_bore_max as u32
+        };
+        let bore_scale = if s <= inter_max {
+            128u32 + ((s * 128u32) / (inter_max + 1))
+        } else {
+            let tail = 39u32.saturating_sub(inter_max);
+            if tail == 0 {
+                512u32
+            } else {
+                256u32 + (((s - inter_max) * 256u32) / tail)
+            }
+        };
+        // Blend 60% duration + 40% CPU BORE score (integer weights 3/5 and 2/5).
+        let blended = (dur_scale * 3 + bore_scale * 2 + 2) / 5;
+        // Never dampen HIGH-priority GPU clients beyond baseline 256.
+        if prio < DRM_SCHED_PRIO_NORMAL && blended > 256 {
+            256
+        } else if blended < 128 {
+            128
+        } else if blended > 512 {
+            512
+        } else {
+            blended
+        }
+    } else if prio < DRM_SCHED_PRIO_NORMAL && dur_scale > 256 {
+        256
+    } else {
+        dur_scale
+    };
+
+    let class = if scale_q8 <= 208 {
+        GpuSchedClass::InteractiveBoost
+    } else if prio >= DRM_SCHED_PRIO_NORMAL && scale_q8 >= 320 {
+        GpuSchedClass::HeavyDampened
+    } else {
+        GpuSchedClass::Normal
+    };
+    (base, scale_q8, class)
+}
+
 /// Computes the relative vruntime saved when an entity drains its job queue.
 ///
 /// Mirrors Linux 7.4 `drm_sched_entity_save_vruntime()`.
@@ -862,7 +1128,7 @@ pub const fn gpu_sched_save_vruntime(vruntime_ns: i64, min_vruntime_ns: i64) -> 
 /// Restores an entity's absolute vruntime when re-joining a runqueue.
 ///
 /// Mirrors Linux 7.4 `drm_sched_entity_restore_vruntime()` while incorporating
-/// BORE-GPU interactive tie-breaking and bounded wakeup credit.
+/// continuous v3 BORE-GPU interactive tie-breaking and bounded wakeup credit.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub const fn gpu_sched_restore_vruntime(
@@ -875,7 +1141,8 @@ pub const fn gpu_sched_restore_vruntime(
     bore_score: u8,
     cfg: &GpuSchedConfig,
 ) -> (i64, GpuSchedClass) {
-    let (shift, class) = calc_gpu_effective_shift(prio, avg_us, sched_avg_us, bore_score, cfg);
+    let (shift, scale_q8, class) =
+        calc_gpu_vruntime_scale_q8(prio, avg_us, sched_avg_us, bore_score, cfg);
     let mut rel = saved_vruntime_ns;
 
     if rel == 0 && rq_prio != DRM_SCHED_PRIO_INVALID {
@@ -883,8 +1150,8 @@ pub const fn gpu_sched_restore_vruntime(
             // Lower priority must not overtake higher priority already at head of queue.
             let sum_us = 1u64.saturating_add(avg_us).saturating_add(sched_avg_us);
             let clamped_shift = if shift > 12 { 12 } else { shift };
-            let shifted_us = (sum_us as u128) << clamped_shift;
-            let ns_u128 = shifted_us.saturating_mul(1_000);
+            let scaled_us = (((sum_us as u128) * (scale_q8 as u128)) << clamped_shift) >> 8;
+            let ns_u128 = scaled_us.saturating_mul(1_000);
             rel = if ns_u128 > i64::MAX as u128 {
                 i64::MAX
             } else {
@@ -909,8 +1176,8 @@ pub const fn gpu_sched_restore_vruntime(
             };
         }
     } else if rel > 0 && matches!(class, GpuSchedClass::InteractiveBoost) {
-        // Halve residual relative lag for waking interactive compositor/game entities.
-        rel >>= 1;
+        // Proportionally reduce residual lag for waking interactive compositor/game entities.
+        rel = (((rel as i128) * (scale_q8 as i128)) >> 8) as i64;
     }
 
     (min_vruntime_ns.saturating_add(rel), class)
@@ -918,8 +1185,8 @@ pub const fn gpu_sched_restore_vruntime(
 
 /// Advances an entity's vruntime by its latest real GPU execution delta (`delta_ns`).
 ///
-/// Mirrors Linux 7.4 `drm_sched_entity_update_vruntime()` with overflow-safe
-/// `i128` arithmetic and BORE-GPU burst scaling.
+/// v3 uses overflow-safe `i128` arithmetic scaled by the continuous Lipschitz
+/// multiplier `scale_q8 / 256`.
 #[inline]
 pub const fn gpu_sched_update_vruntime(
     cur_vruntime_ns: i64,
@@ -930,13 +1197,14 @@ pub const fn gpu_sched_update_vruntime(
     bore_score: u8,
     cfg: &GpuSchedConfig,
 ) -> (i64, GpuSchedClass) {
-    let (shift, class) = calc_gpu_effective_shift(prio, avg_us, sched_avg_us, bore_score, cfg);
+    let (shift, scale_q8, class) =
+        calc_gpu_vruntime_scale_q8(prio, avg_us, sched_avg_us, bore_score, cfg);
     if delta_ns <= 0 {
         return (cur_vruntime_ns, class);
     }
 
     let clamped_shift = if shift > 12 { 12 } else { shift };
-    let scaled = (delta_ns as i128) << clamped_shift;
+    let scaled = (((delta_ns as i128) * (scale_q8 as i128)) << clamped_shift) >> 8;
     let sum = (cur_vruntime_ns as i128).saturating_add(scaled);
     let clamped = if sum > i64::MAX as i128 {
         i64::MAX
@@ -946,6 +1214,210 @@ pub const fn gpu_sched_update_vruntime(
         sum as i64
     };
     (clamped, class)
+}
+
+// ============================================================================
+// 4b. Intel Integrated GPU (`i915` & `xe`) Pure Rust Performance Policies (v3)
+// ============================================================================
+
+/// `I915_CONTEXT_MAX_USER_PRIORITY` in `include/uapi/drm/i915_drm.h`.
+pub const I915_MAX_USER_PRIO: i32 = 1023;
+/// `I915_CONTEXT_MIN_USER_PRIORITY` in `include/uapi/drm/i915_drm.h`.
+pub const I915_MIN_USER_PRIO: i32 = -1023;
+
+/// Computes BORE-aware `i915_request_add()` priority adjustment for normal-priority
+/// user submissions without disturbing explicit user priorities, Display, Heartbeat,
+/// or Barrier tiers.
+///
+/// Returns `(adjusted_prio, was_interactive_boost)`.
+#[inline]
+pub const fn calc_intel_i915_priority(
+    base_prio: i32,
+    bore_score: u8,
+    interactive_max: u8,
+    igpu_boost_enabled: bool,
+) -> (i32, bool) {
+    if !igpu_boost_enabled || base_prio != 0 {
+        return (base_prio, false);
+    }
+    if bore_score <= interactive_max {
+        let bonus = 64i32 + (((interactive_max.saturating_sub(bore_score)) as i32) * 192)
+            / (if interactive_max == 0 { 1 } else { interactive_max as i32 });
+        let clamped = if bonus > 256 { 256 } else { bonus };
+        (clamped, true)
+    } else if bore_score >= 22 {
+        let penalty = 64i32 + (((bore_score.saturating_sub(22)) as i32) * 192) / 17;
+        let clamped = if penalty > 256 { 256 } else { penalty };
+        (-clamped, false)
+    } else {
+        (0, false)
+    }
+}
+
+/// Computes adaptive `__i915_spin_request()` busy-wait cap in nanoseconds.
+///
+/// Expands spin duration up to 2x (capped at 24 us) for low-BORE interactive
+/// threads to avoid IRQ wake latency, and halves it for heavy background threads
+/// to save CPU/TDP headroom on shared Intel packages.
+#[inline]
+pub const fn calc_intel_i915_busywait_ns(
+    base_ns: u64,
+    bore_score: u8,
+    interactive_max: u8,
+    igpu_boost_enabled: bool,
+) -> u64 {
+    if !igpu_boost_enabled || base_ns == 0 {
+        return base_ns;
+    }
+    if bore_score <= interactive_max {
+        let doubled = base_ns.saturating_mul(2);
+        if doubled > 24_000 { 24_000 } else { doubled }
+    } else if bore_score >= 22 {
+        base_ns >> 1
+    } else {
+        base_ns
+    }
+}
+
+/// Decides whether `i915_request_wait()` should issue an RPS frequency boost.
+///
+/// In addition to upstream's unstarted-request boost, proactively boosts
+/// already-running batches when an interactive client is stalling on the iGPU.
+#[inline]
+pub const fn should_intel_i915_waitboost(
+    bore_score: u8,
+    interactive_max: u8,
+    already_started: bool,
+    igpu_boost_enabled: bool,
+) -> bool {
+    if !already_started {
+        return true;
+    }
+    igpu_boost_enabled && bore_score <= interactive_max
+}
+
+/// Returns `(up_threshold_pct, down_threshold_pct)` for `intel_rps_init()`.
+///
+/// On Intel iGPUs with v3 enabled, lowers thresholds from stock `95%/85%` to
+/// `75%/55%` (20% hysteresis band) for snappier clock ramp-up without oscillation.
+#[inline]
+pub const fn calc_intel_rps_thresholds(is_igpu: bool, igpu_boost_enabled: bool) -> (u8, u8) {
+    if is_igpu && igpu_boost_enabled {
+        (75, 55)
+    } else {
+        (95, 85)
+    }
+}
+
+/// Returns `(ei_up_us, ei_down_us)` for `rps_set_power()` (`0=LOW, 1=BETWEEN, 2=HIGH`).
+#[inline]
+pub const fn calc_intel_rps_ei_us(
+    is_igpu: bool,
+    power_mode: i32,
+    igpu_boost_enabled: bool,
+) -> (u32, u32) {
+    if !is_igpu || !igpu_boost_enabled {
+        return match power_mode {
+            0 => (16_000, 32_000),
+            1 => (13_000, 32_000),
+            _ => (10_000, 32_000),
+        };
+    }
+    match power_mode {
+        0 => (10_000, 32_000),
+        1 => (7_500, 32_000),
+        _ => (5_000, 32_000),
+    }
+}
+
+/// Computes an uplifted shared-LLC ring frequency floor for Gen9+ Intel iGPUs
+/// inside `intel_llc.c::calc_ia_freq()` (`max(min_ring, gpu_freq * 9/8)`),
+/// improving UMA memory bandwidth while staying clamped to safe PCODE limits.
+#[inline]
+pub const fn calc_intel_llc_ring_freq(
+    gpu_freq: u32,
+    min_ring_freq: u32,
+    max_gpu_freq: u32,
+    max_ia_mhz: u32,
+    igpu_boost_enabled: bool,
+) -> u32 {
+    let base = if gpu_freq >= min_ring_freq {
+        gpu_freq
+    } else {
+        min_ring_freq
+    };
+    if !igpu_boost_enabled {
+        return base;
+    }
+    let boosted = gpu_freq.saturating_add(gpu_freq >> 3);
+    let candidate = if boosted >= min_ring_freq {
+        boosted
+    } else {
+        min_ring_freq
+    };
+    let ia_cap = if max_ia_mhz >= 100 {
+        max_ia_mhz / 50
+    } else {
+        max_gpu_freq
+    };
+    let hard_cap = if max_gpu_freq >= ia_cap {
+        max_gpu_freq
+    } else {
+        ia_cap
+    };
+    if hard_cap > 0 && candidate > hard_cap {
+        hard_cap
+    } else {
+        candidate
+    }
+}
+
+/// Decides whether `xe_exec_queue_create_ioctl()` should auto-tag an integrated
+/// Arc exec queue with `EXEC_QUEUE_FLAG_LOW_LATENCY` (enabling GuC SLPC boost).
+#[inline]
+pub const fn should_intel_xe_low_latency(
+    bore_score: u8,
+    interactive_max: u8,
+    is_render_or_media: bool,
+    is_igpu: bool,
+    igpu_boost_enabled: bool,
+) -> bool {
+    igpu_boost_enabled && is_igpu && is_render_or_media && bore_score <= interactive_max
+}
+
+/// Tunes GuC execution-queue `(timeslice_us, preempt_timeout_us)` inside `xe_guc_submit.c`.
+#[inline]
+pub const fn calc_intel_xe_queue_policy(
+    is_igpu: bool,
+    is_compute: bool,
+    is_low_latency: bool,
+    cur_timeslice_us: u32,
+    cur_preempt_us: u32,
+    igpu_boost_enabled: bool,
+) -> (u32, u32) {
+    if !igpu_boost_enabled || !is_igpu {
+        return (cur_timeslice_us, cur_preempt_us);
+    }
+    let new_timeslice = if is_low_latency && cur_timeslice_us > 1_000 {
+        1_000
+    } else if is_compute && cur_timeslice_us > 0 && cur_timeslice_us < 2_000 {
+        cur_timeslice_us
+    } else {
+        cur_timeslice_us
+    };
+    let target_preempt = if is_compute {
+        250_000
+    } else if is_low_latency {
+        50_000
+    } else {
+        100_000
+    };
+    let new_preempt = if cur_preempt_us == 0 || cur_preempt_us > target_preempt {
+        target_preempt
+    } else {
+        cur_preempt_us
+    };
+    (new_timeslice, new_preempt)
 }
 
 // ============================================================================

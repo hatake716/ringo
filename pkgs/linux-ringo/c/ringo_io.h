@@ -4,7 +4,7 @@
 
 #include <linux/types.h>
 
-#define RINGO_IO_VERSION		"1.0.0-ringo2"
+#define RINGO_IO_VERSION		"2.0.0-ringo3"
 #define BORE_IO_NUM_DOMAINS		5
 #define BORE_IO_LATENCY_BUCKETS		8
 
@@ -30,7 +30,8 @@ extern u32 ringo_io_iread_target_us;
 extern u32  ringo_io_rs_classify_domain(u32 op_kind, bool is_sync, u8 bore_score);
 extern u32  ringo_io_rs_latency_bucket(u64 lat_ns, u64 target_ns);
 extern u32  ringo_io_rs_adjust_depth(u32 domain, u32 cur_depth,
-				     u32 p99_bucket, bool iread_bad);
+				     u32 p99_bucket, u32 prev_p99_bucket,
+				     bool iread_bad);
 extern u32  ringo_io_rs_pick_domain(u32 cur_domain, u32 batching,
 				    u32 non_empty_mask, bool *started_new_batch);
 extern u32  ringo_io_rs_default_depth(u32 domain);

@@ -232,6 +232,15 @@ static struct ctl_table sched_bore_sysctls[] = {
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= SYSCTL_ONE,
 	},
+	{
+		.procname	= "sched_bore_math_opt",
+		.data		= &sched_bore_math_opt,
+		.maxlen		= sizeof(u8),
+		.mode		= 0644,
+		.proc_handler	= proc_dou8vec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
 };
 
 static int __init sched_bore_sysctl_init(void)
@@ -298,13 +307,14 @@ static int bore_seq_show(struct seq_file *m, void *v)
 	pid_t nr;
 
 	if (v == SEQ_START_TOKEN) {
-		seq_printf(m, "# bore-rs %s enabled=%u offset=%u scale=%u smoothness=%u cache_bias=%u\n",
+		seq_printf(m, "# bore-rs %s enabled=%u offset=%u scale=%u smoothness=%u cache_bias=%u math_opt=%u\n",
 			   SCHED_BORE_VERSION, READ_ONCE(sched_bore),
 			   READ_ONCE(sched_burst_penalty_offset),
 			   READ_ONCE(sched_burst_penalty_scale),
 			   READ_ONCE(sched_burst_smoothness),
-			   READ_ONCE(sched_bore_cache_bias));
-		seq_puts(m, "pid cpu state policy nice score burst_ns prev comm\n");
+			   READ_ONCE(sched_bore_cache_bias),
+			   READ_ONCE(sched_bore_math_opt));
+		seq_puts(m, "pid cpu state policy nice score burst_ns prev duty comm\n");
 		return 0;
 	}
 
@@ -322,6 +332,7 @@ static int bore_seq_show(struct seq_file *m, void *v)
 	seq_put_decimal_ull(m, " ", bore_score(p));
 	seq_put_decimal_ull(m, " ", READ_ONCE(p->bore.burst_time));
 	seq_put_decimal_ull(m, " ", READ_ONCE(p->bore.prev_penalty) >> 8);
+	seq_put_decimal_ull(m, " ", READ_ONCE(p->bore.duty_q8));
 	seq_putc(m, ' ');
 	if (unlikely(strpbrk(comm, "\n\\")))
 		seq_escape(m, comm, "\n\\");

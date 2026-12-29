@@ -10,7 +10,7 @@
 [![RNIX](https://img.shields.io/badge/Nix%20Engine-RNIX%20(Pure%20Rust)-CE422B?logo=rust&logoColor=white)](pkgs/rnix.nix)
 [![Rust](https://img.shields.io/badge/Compositor%20%26%20Apps-Pure%20Rust-000000?logo=rust&logoColor=white)](desktop/ringo/shell/ringo-shell-rs/)
 [![Wayland](https://img.shields.io/badge/Display-Smithay%20Wayland-FFBC00?logo=wayland&logoColor=black)](desktop/ringo/shell/ringo-shell-rs/)
-[![Kernel](https://img.shields.io/badge/Kernel-Linux%207.4%20v2%20BORE--RS%20%2B%20GPU--RS-2F855A?logo=linux&logoColor=white)](pkgs/linux-ringo.nix)
+[![Kernel](https://img.shields.io/badge/Kernel-Linux%207.4%20v3%20BORE--RS%20%2B%20Intel%20iGPU-2F855A?logo=linux&logoColor=white)](pkgs/linux-ringo.nix)
 [![GTK4](https://img.shields.io/badge/UI-GTK4%20%2F%20libadwaita-4A86CF?logo=gtk&logoColor=white)](desktop/ringo/apps/gtk-apps-rs/)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
@@ -36,7 +36,7 @@
         <img src="docs/assets/slides/ringo-slide-02-architecture.png" alt="Slide 02: 純 Rust 4 層コアアーキテクチャ" width="100%" />
       </a>
       <br />
-      <sub><b>02. 4 層純 Rust アーキテクチャ</b> — Smithay 0.7 / RNIX / linux-ringo 7.4 v2</sub>
+      <sub><b>02. 4 層純 Rust アーキテクチャ</b> — Smithay 0.7 / RNIX / linux-ringo 7.4 v3</sub>
     </td>
   </tr>
   <tr>
@@ -63,7 +63,7 @@
   <sub>最新インストーラー（Ringo 27.05 / v1.4.2）から新規インストールした直後の Ringo デスクトップ — ダークモード既定・Matugen 動的マルチカラー・16bit ピクセルアートアプリアイコン &amp; 16bit ピクセルウィジェット・Liquid Glass 透明度 61%（<code>0.61</code>）・すりガラスノッチ（カレンダー〔東京 初期地域・天気連動〕／コントロール／通知、ぼかしオン <code>22</code> / <code>44</code>・全モニター表示・初期通知ゼロ）・左端 28px 縦型ワークスペースバー（凹コーナー＆初期 2 段構成）・常時表示の拡大率 2.5 初期 5 項目 Dock・自動タイリング既定オン・初期 5 ウィジェット（世界時計・時計・カレンダー・天気・よく使うアプリ）・厳選デフォルト壁紙 10 枚・20×20 Ringo エンブレム</sub>
 </p>
 
-**Ringo** は、`gnome-shell`・`mutter`・`gjs`・`gnome-session`・`gnome-settings-daemon`・`nautilus`・`gnome-control-center`・`gnome-software` などの GNOME ランタイムを一切使わず、**純 systemd ユーザーセッション（`ringo-session`）＋ Smithay 0.7 ベースの純 Rust Wayland コンポジタ（`ringo-shell`）＋ GTK4 layer-shell デスクトップ UI（`ringo-shell-ui`）＋ Snix ベースの純 Rust Nix/NixOS ビルドシステム（`RNIX`）＋ Ringo 専用 Linux 7.4 カーネル v2（`linux-ringo`）＋ 純 Rust / GTK4・libadwaita 製独自アプリ群**で構成されたデスクトップ環境および NixOS ディストリビューションです。
+**Ringo** は、`gnome-shell`・`mutter`・`gjs`・`gnome-session`・`gnome-settings-daemon`・`nautilus`・`gnome-control-center`・`gnome-software` などの GNOME ランタイムを一切使わず、**純 systemd ユーザーセッション（`ringo-session`）＋ Smithay 0.7 ベースの純 Rust Wayland コンポジタ（`ringo-shell`）＋ GTK4 layer-shell デスクトップ UI（`ringo-shell-ui`）＋ Snix ベースの純 Rust Nix/NixOS ビルドシステム（`RNIX`）＋ Ringo 専用 Linux 7.4 カーネル v3（`linux-ringo`）＋ 純 Rust / GTK4・libadwaita 製独自アプリ群**で構成されたデスクトップ環境および NixOS ディストリビューションです。
 
 最新インストーラー（v1.4.2）によるオフライン完結インストール直後から **Chromium・Codex・Claude Code・Antigravity（各 CLI およびデスクトップアプリ）＋ 基本 Flatpak 7 種** を標準搭載しており、初回起動ツアーガイド・検証済み `stable` チャネルによる安全なソフトウェアアップデート・プロンプト駆動の **Ringo SPモード** によって、AI エージェントと対話しながらお使いの PC に合わせて環境を育てられます。
 
@@ -84,13 +84,13 @@
 
 ## 最新仕様による Ringo OS の主な特徴
 
-### 1. 純 Rust Wayland コンポジタ × 純 Rust Nix (`RNIX`) × 専用 Linux 7.4 カーネル v2 (`linux-ringo`) × 超省メモリ設計
+### 1. 純 Rust Wayland コンポジタ × 純 Rust Nix (`RNIX`) × 専用 Linux 7.4 カーネル v3 (`linux-ringo`) × 超省メモリ設計
 
 - **GNOME ランタイム完全脱依存**: `ringo-session` → `org.ringo.Shell@user.service` → `ringo-session.target` の純 systemd ユーザーセッションで、`ringo-shell`（Smithay 0.7）と `ringo-shell-ui`（GTK4 layer-shell）が直接起動します。
 - **純 Rust 製 Nix / NixOS ビルドシステム (`RNIX` / [`pkgs/rnix.nix`](pkgs/rnix.nix))**: システム既定の `nix.package`・ライブ ISO・週次プリビルド・パッケージ更新ツールに至るまで C++ Nix を **RNIX**（Snix ベース、`apps/rnix-rs`）へ完全置換しています。`nix`・`nix-build`・`nix-instantiate`・`nix-store`（`--load-db` / `--dump-db` / `--register-validity` 含む）・`nix-env`・`nix-daemon`（systemd ソケット起動対応）・`nixos-rebuild`・`nixos-option`・`nixos-version` をすべて単一の純 Rust バイナリでドロップイン提供し、C++ Nix ハッシュ・ストア DB 完全互換（差分テスト検証済み）を備えます。
-- **Ringo 専用 Linux 7.4 カーネル v2 (`linux-ringo 7.4.0-ringo2`)**: Windows 11 対応世代の `x86-64-v3` CPU（Intel 第 8 世代以降 / AMD Zen+・Zen 2 以降）に最適化した Clang/LLD ThinLTO ビルド専用カーネルを標準搭載。純 Rust 最適化 8 サブシステム（**BORE-RS** CPU スケジューラ・インカーネル純 Rust GPU サブシステム **Ringo GPU-RS** / **BORE-GPU Fair**〔Radeon RX 7000+ RDNA3/4・GeForce RTX 3000+ 公式 Rust `nova-core`/`nova-drm` 有効化＋KMS 調停・Intel Arc 全機種 `xe` 自動統一〕・**NTSYNC-RS**・**ZRAM-RS**・**POWER-RS**・**BORE-IO**・**NET-RS**・VRAM/Syncobj）と `/dev/ntsync` ネイティブ有効化・不要レガシードライバ削減による高速起動を両立します。
+- **Ringo 専用 Linux 7.4 カーネル v3 (`linux-ringo 7.4.0-ringo3`)**: Windows 11 対応世代の `x86-64-v3` CPU（Intel 第 8 世代以降 / AMD Zen+・Zen 2 以降）に最適化した Clang/LLD ThinLTO ビルド専用カーネルを標準搭載。数学最適化済み純 Rust 8 サブシステム（**BORE-RS**〔Minimax log2・EOQ 最適量子・凹クレジット・再生過程デューティ比ヒステリシス〕・インカーネル純 Rust GPU サブシステム **Ringo GPU-RS** / **連続 Lipschitz BORE-GPU Fair**〔Radeon RX 7000+ RDNA3/4・GeForce RTX 3000+ 公式 Rust `nova-core`/`nova-drm` 有効化＋KMS 調停・Intel Arc 全機種 `xe` 統一＋Win11 Intel iGPU Gen9.5–12 `i915` 最適化〕・**NTSYNC-RS**・**ZRAM-RS**〔128 サンプル 3 特徴エントロピー＆正順 3 階層 `#0=lz4→#1=zstd→#2=zstd@lvl5`〕・**POWER-RS**〔指数 EDP 緩和・Intel HWP Pareto TDP 協調〕・**BORE-IO**〔Little's Law PD 制御〕・**NET-RS**・VRAM/Syncobj）と `/dev/ntsync` ネイティブ有効化・不要レガシードライバ削減による高速起動を両立します。
 - **20×20 かじられていない Ringo エンブレム SSOT & 5 色アクセント自動同期**: [`ringo-emblem-grid.txt`](desktop/ringo/shell/ringo-common/assets/ringo-emblem-grid.txt) を単一ソースとして、メニューバー左上・`greetd` + `tuigreet` ログイン画面・Plymouth 起動画面・`fastfetch`・「このコンピュータについて」・ツアーガイド・GRUB 起動画面／対話型インストーラーまで統一し、Matugen 壁紙抽出配色または固定／手動テーマと 5 色アクセントをリアルタイム同期します。
-- **洗練された初期デスクトップ設定 & 省メモリ二段 OOM 保護**: 起動直後のメモリ消費は **約 1.1〜1.5 GiB**。GPU 共有壁紙キャッシュ（`GpuWallpaperCache`）、GUI アプリの `app.slice` 分離、`systemd.oomd` + `earlyoom` の二段 OOM 保護、ネイティブ `ringo.portal` により RAM 8 GB ノート PC でも軽快・安定して動作します。初期設定から **ダークモード・Matugen 動的マルチカラー・16bit ピクセルアートアプリアイコン & 16bit ピクセルウィジェット・外観透明度 61%・デフォルト壁紙 10 枚（`lofi-boy-landscape-3840x2160-15195.jpg` 既定＋EarthBound ミニマル壁紙追加）・すりガラス Liquid Glass ノッチ（ぼかしオン `22`/`44`・全モニター表示・天気地域「東京」初期連動・上部スクロール有効・初回 Fcitx5 通知抑止）・左端 28px 縦型ワークスペースバー（初期 2 段）・常時表示＆拡大率 2.5 の 5 項目 Dock（初期 5 アプリ固定）・自動タイリングモードオン・初期 5 ウィジェット（世界時計・時計・カレンダー・天気・よく使うアプリ ランチャー）・Wi-Fi 有効・トラックパッドのナチュラルスクロール有効** ですぐに使い始められます。
+- **洗練された初期デスクトップ設定 & 省メモリ二段 OOM 保護**: 起動直後のメモリ消費は **約 1.1〜1.5 GiB**。GPU 共有壁紙キャッシュ（`GpuWallpaperCache`）、GUI アプリの `app.slice` 分離、`session.slice` `MemoryLow`、`ringo-mm-tune`（MGLRU / mTHP / 予算拘束 KSM / `DAMON_RECLAIM`）、`ringo-zram-maintain`（ZRAM 3 階層再圧縮）、`systemd.oomd` + `earlyoom` の二段 OOM 保護、ネイティブ `ringo.portal` により RAM 8 GB ノート PC でも軽快・安定して動作します。初期設定から **ダークモード・Matugen 動的マルチカラー・16bit ピクセルアートアプリアイコン & 16bit ピクセルウィジェット・外観透明度 61%・デフォルト壁紙 10 枚（`lofi-boy-landscape-3840x2160-15195.jpg` 既定＋EarthBound ミニマル壁紙追加）・すりガラス Liquid Glass ノッチ（ぼかしオン `22`/`44`・全モニター表示・天気地域「東京」初期連動・上部スクロール有効・初回 Fcitx5 通知抑止）・左端 28px 縦型ワークスペースバー（初期 2 段）・常時表示＆拡大率 2.5 の 5 項目 Dock（初期 5 アプリ固定）・自動タイリングモードオン・初期 5 ウィジェット（世界時計・時計・カレンダー・天気・よく使うアプリ ランチャー）・Wi-Fi 有効・トラックパッドのナチュラルスクロール有効** ですぐに使い始められます。
 
 <p align="center">
   <img src="docs/assets/screenshots/19-tuigreet-login.png" alt="greetd + tuigreet ログイン画面" width="100%" />
@@ -303,7 +303,7 @@ Ringo の標準デスクトップアプリ群は、すべて **純 Rust + GTK4 /
 - **電卓（`ringo-calculator-rs`）**: 標準電卓と **関数電卓モード**（`sin`/`cos`/`tan`/`ln`/`log`/`√`/`xʸ`/`π`/`e`/`ans`・DEG/RAD 切替）をワンクリック切替。数式のキーボード直接入力・計算履歴・結果ワンクリックコピーに対応。
 - **画像ビューアー（`ringo-image-viewer-rs`）**: 高速なフィット／ズーム表示、90 度回転、同一ディレクトリ内画像の連続ギャラリー送り、解像度・ファイルサイズ HUD 表示に対応。
 - **PDF ビューアー（`ringo-pdf-viewer-rs`）**: Poppler ネイティブ描画による鮮明な表示、幅フィット／ページフィット／手動ズーム、本文検索バー、目次・サムネイルサイドバーを搭載。
-- **このコンピュータについて（`about-this-computer-rs`）**: 左上 Ringo エンブレムメニューから起動し、機種・CPU・GPU・メモリ・起動ディスク容量・Ringo OS バージョン・Wayland コンポジタ・`Linux 7.4.0-ringo2` カーネル情報を一目で確認できます。
+- **このコンピュータについて（`about-this-computer-rs`）**: 左上 Ringo エンブレムメニューから起動し、機種・CPU・GPU・メモリ・起動ディスク容量・Ringo OS バージョン・Wayland コンポジタ・`Linux 7.4.0-ringo3` カーネル情報を一目で確認できます。
 
 ### 8. メディア・連係・AI 共有記憶アプリ（ミュージック・ファイル共有・Android ミラーリング・AI 共有記憶）
 
@@ -323,7 +323,7 @@ Ringo の標準デスクトップアプリ群は、すべて **純 Rust + GTK4 /
 
 | パッケージ名 | 特徴・役割 |
 |---|---|
-| `linux-ringo` | Ringo 専用 Linux 7.4 カーネル v2 (`7.4.0-ringo2`・Win11 x86-64-v3 限定・Clang/LLD ThinLTO・純 Rust 最適化 8 サブシステム〔`BORE-RS`・`Ringo GPU-RS` / `BORE-GPU Fair`〔Radeon RX 7000+ / GeForce RTX 3000+ Nova Rust / Intel Arc Xe〕・`NTSYNC-RS`・`ZRAM-RS`・`POWER-RS`・`BORE-IO`・`NET-RS`・VRAM/Syncobj〕・`/dev/ntsync`) |
+| `linux-ringo` | Ringo 専用 Linux 7.4 カーネル v3 (`7.4.0-ringo3`・Win11 x86-64-v3 限定・Clang/LLD ThinLTO・数学最適化純 Rust 8 サブシステム〔`BORE-RS`・`Ringo GPU-RS` / 連続 `BORE-GPU Fair`〔Radeon RX 7000+ / GeForce RTX 3000+ Nova Rust / Intel Arc Xe / Intel iGPU Gen9.5-12 i915〕・`NTSYNC-RS`・`ZRAM-RS`・`POWER-RS`〔Intel HWP Pareto TDP〕・`BORE-IO`・`NET-RS`・VRAM/Syncobj〕・`/dev/ntsync`) |
 | `ringo-installer-rs` | 対話型ターミナルインストーラー v1.4.2（外部クレート 0 の純 Rust・7 ステップ対話・デュアルブート対応・Win11 CPU 判定・薄いホスト Flake 生成） |
 | `x-viewer-rs` | GTK4 + WebKitGTK 6.0 製マルチカラム X ビューアー（Ringo Liquid Glass UI 統合・投稿コンポーザー・ライト/ダーク両対応・`Super + Shift + X`） |
 | `cleanup-temp-rs` | 一時ファイル・キャッシュを並列集計し安全に整理する高速 CLI（`cleanup-temp`） |

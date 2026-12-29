@@ -12,7 +12,7 @@ struct sched_class;
 
 #define SCHED_BORE_AUTHOR   "Masahito Suzuki"
 #define SCHED_BORE_PROGNAME "Ringo BORE-RS CPU Scheduler"
-#define SCHED_BORE_VERSION  "7.1.0-ringo2"
+#define SCHED_BORE_VERSION  "7.2.0-ringo3"
 
 /*
  * Constants exposed cleanly to Rust via bindgen (macros with casts/shifts
@@ -50,6 +50,7 @@ extern u32  sched_burst_penalty_scale;
 extern u32  sched_burst_cache_lifetime;
 extern u32  sched_credit_cap_us;
 extern u8   sched_bore_cache_bias;
+extern u8   sched_bore_math_opt;
 
 /* Static keys defined in kernel/sched/bore_ffi.c for zero-cost hot-path gating. */
 DECLARE_STATIC_KEY_TRUE(sched_bore_key);
@@ -99,7 +100,7 @@ extern bool bore_do_preempt_weight(unsigned long pse_weight,
 				   bool pse_before_se,
 				   bool se_eligible);
 extern u64  bore_place_vslice(u64 vslice, bool is_initial_or_wakeup,
-			      bool futex_waiting);
+			      bool futex_waiting, u8 bore_score);
 extern bool bore_prefer_prev_llc(struct task_struct *p);
 extern void bore_sysctl_apply_enabled(void);
 extern void bore_sysctl_apply_inherit_type(void);

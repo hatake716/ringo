@@ -126,20 +126,40 @@ diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
  	slot_unlock(zram, index);
  
  	/* Update stats */
-@@ -2912,6 +2963,18 @@
+@@ -2912,6 +2963,38 @@
  	if (!zram_meta_alloc(zram, disksize))
  		return -ENOMEM;
  
-+#if defined(CONFIG_RINGO_ZRAM_RS) && defined(CONFIG_ZRAM_MULTI_COMP) && defined(CONFIG_ZRAM_BACKEND_LZ4)
-+	if (!zram->comp_algs[ZRAM_SECONDARY_COMP] &&
-+	    zram->comp_algs[ZRAM_PRIMARY_COMP] &&
-+	    strcmp(zram->comp_algs[ZRAM_PRIMARY_COMP], "lz4") != 0 &&
-+	    strcmp(zram->comp_algs[ZRAM_PRIMARY_COMP], "lzo-rle") != 0 &&
-+	    strcmp(zram->comp_algs[ZRAM_PRIMARY_COMP], "lzo") != 0) {
-+		const char *lz4_name = zcomp_lookup_backend_name("lz4");
++#if defined(CONFIG_RINGO_ZRAM_RS) && defined(CONFIG_ZRAM_MULTI_COMP)
++	if (zram->comp_algs[ZRAM_PRIMARY_COMP]) {
++		bool primary_fast =
++			strcmp(zram->comp_algs[ZRAM_PRIMARY_COMP], "lz4") == 0 ||
++			strcmp(zram->comp_algs[ZRAM_PRIMARY_COMP], "lzo-rle") == 0 ||
++			strcmp(zram->comp_algs[ZRAM_PRIMARY_COMP], "lzo") == 0;
 +
-+		if (lz4_name)
-+			zram->comp_algs[ZRAM_SECONDARY_COMP] = lz4_name;
++#ifdef CONFIG_ZRAM_BACKEND_ZSTD
++		if (primary_fast) {
++			const char *zstd_name = zcomp_lookup_backend_name("zstd");
++
++			if (zstd_name) {
++				if (!zram->comp_algs[ZRAM_SECONDARY_COMP])
++					zram->comp_algs[ZRAM_SECONDARY_COMP] = zstd_name;
++				if (ZRAM_MAX_COMPS > 2 && !zram->comp_algs[2]) {
++					zram->comp_algs[2] = zstd_name;
++					if (zram->params[2].level == ZCOMP_PARAM_NOT_SET)
++						zram->params[2].level = 5;
++				}
++			}
++		}
++#endif
++#ifdef CONFIG_ZRAM_BACKEND_LZ4
++		if (!primary_fast && !zram->comp_algs[ZRAM_SECONDARY_COMP]) {
++			const char *lz4_name = zcomp_lookup_backend_name("lz4");
++
++			if (lz4_name)
++				zram->comp_algs[ZRAM_SECONDARY_COMP] = lz4_name;
++		}
++#endif
 +	}
 +#endif
  	for (prio = ZRAM_PRIMARY_COMP; prio < ZRAM_MAX_COMPS; prio++) {

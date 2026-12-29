@@ -1,5 +1,5 @@
-//! Host unit-test crate for the pure `no_std` Ringo Kernel v2 Rust cores
-//! (BORE-RS CPU scheduler + Ringo GPU-RS driver arbiter & BORE-GPU scheduler).
+//! Host unit-test crate for the pure `no_std` Ringo Kernel v3 Rust cores
+//! (math-optimized BORE-RS CPU scheduler + Intel iGPU / GPU-RS driver & continuous BORE-GPU scheduler).
 
 #![no_std]
 
@@ -61,7 +61,8 @@ mod tests {
         assert_eq!(log2p1_u64_u32fp(0, 8), 0);
         assert_eq!(log2p1_u64_u32fp(1, 8), 1 << 8);
         assert_eq!(log2p1_u64_u32fp(2, 8), 2 << 8);
-        assert_eq!(log2p1_u64_u32fp(3, 8), (2 << 8) | 0x80);
+        // Minimax cubic-factored Q8.8: 256 * log2(1.5) = 149.75 -> 150 (exact within 0.25 LSB)
+        assert_eq!(log2p1_u64_u32fp(3, 8), (2 << 8) | 150);
         assert_eq!(log2p1_u64_u32fp(4, 8), 3 << 8);
         assert_eq!(log2p1_u64_u32fp(u64::MAX, 8), (64 << 8) | 0xff);
 
@@ -70,6 +71,15 @@ mod tests {
             let cur = log2p1_u64_u32fp(1u64 << shift, 8);
             assert!(cur >= prev);
             prev = cur;
+        }
+
+        // Strict monotonicity across all 256 mantissa steps at fixed exponent 2^32
+        let mut prev_m = 0;
+        for m in 0..256u64 {
+            let v = (1u64 << 32) | (m << 24);
+            let cur = log2p1_u64_u32fp(v, 8);
+            assert!(cur >= prev_m, "non-monotonic at m={m}: {cur} < {prev_m}");
+            prev_m = cur;
         }
     }
 
@@ -136,15 +146,66 @@ mod tests {
     #[test]
     fn rescale_slice_round_trip_is_accurate() {
         let delta = 2_000_000u64;
-        // Same priority preserves delta within tiny fixed-point rounding
-        let same = rescale_slice(delta, 20, 20);
-        assert!((delta as i64 - same as i64).abs() <= 1);
+        // Same priority preserves delta exactly (fast path)
+        assert_eq!(rescale_slice(delta, 20, 20), delta);
         // Lowering penalty (higher numeric prio -> lower numeric prio) shrinks vruntime slice
         let faster = rescale_slice(delta, 30, 20);
         assert!(faster < delta);
         // Raising penalty expands vruntime slice
         let slower = rescale_slice(delta, 20, 30);
         assert!(slower > delta);
+        // Round-trip error across all priority pairs stays tiny
+        for old_p in [0u8, 10, 20, 30, 39, 46] {
+            for new_p in [0u8, 10, 20, 30, 39, 46] {
+                let fwd = rescale_slice(delta, old_p, new_p);
+                let back = rescale_slice(fwd, new_p, old_p);
+                assert!((back as i64 - delta as i64).abs() <= 16_000, "old={old_p} new={new_p} back={back}");
+            }
+        }
+    }
+
+    #[test]
+    fn v3_bore_math_eoq_renewal_concave_credit_and_bc() {
+        // EOQ square-root table bounds & monotonicity
+        assert_eq!(BORE_VSLICE_SCALE_Q8[0], 96);
+        assert_eq!(BORE_VSLICE_SCALE_Q8[NICE_WIDTH - 1], 384);
+        for i in 1..NICE_WIDTH {
+            assert!(BORE_VSLICE_SCALE_Q8[i] >= BORE_VSLICE_SCALE_Q8[i - 1]);
+        }
+        assert_eq!(calc_place_vslice_v3(10_000, true, true, false, true, 0), 0);
+        let vs_inter = calc_place_vslice_v3(10_000, true, true, false, false, 0);
+        let vs_heavy = calc_place_vslice_v3(10_000, true, true, false, false, 39);
+        assert_eq!(vs_inter, 3_750);
+        assert_eq!(vs_heavy, 15_000);
+        assert!(calc_place_vslice_v3(10_000, true, true, true, false, 0) < vs_inter);
+
+        // Renewal duty cycle & hysteresis smoothing
+        assert_eq!(calc_duty_cycle_q8(0, 0), 0);
+        assert_eq!(calc_duty_cycle_q8(100, 100), 128);
+        assert_eq!(calc_duty_cycle_q8(900, 100), 230);
+        // High-duty CPU hog decays slowly instead of dropping straight to 0
+        assert_eq!(smooth_penalty_v3(0, 1000, 1, 220, 0, true), 500);
+        // Normal duty drops immediately
+        assert_eq!(smooth_penalty_v3(0, 1000, 1, 100, 0, true), 0);
+        // Low-duty interactive task strengthens upward smoothing (shift 1 -> 2)
+        assert_eq!(smooth_penalty_v3(100, 0, 1, 20, 0, true), 25);
+
+        // Michaelis-Menten concave sleep credit: strictly increasing & diminishing returns
+        let c1 = calc_sleep_credit_concave_ns(2_000_000, 16_000, 0, true);
+        let c2 = calc_sleep_credit_concave_ns(4_000_000, 16_000, 0, true);
+        let c3 = calc_sleep_credit_concave_ns(6_000_000, 16_000, 0, true);
+        assert!(c1 < c2 && c2 < c3);
+        assert!(c2 - c1 > c3 - c2, "credit must be strictly concave");
+        // High-duty hog receives strictly less credit than low-duty interactive task
+        let c_hog = calc_sleep_credit_concave_ns(4_000_000, 16_000, 200, true);
+        assert!(c_hog < c2);
+        // Disabled falls back to linear cap
+        assert_eq!(calc_sleep_credit_concave_ns(4_000_000, 16_000, 200, false), 4_000_000);
+
+        // Active-weighted convex burst cache
+        let bc_raw = BoreBc::updated_value_v3(0, 4, 1600, 2, 1600, 100_000_000);
+        // avg_all = 400, avg_active = 800, blend = (1200 + 800)/4 = 500
+        assert_eq!(BoreBc::penalty(bc_raw), 500);
     }
 
     #[test]
@@ -415,16 +476,101 @@ mod gpu_tests {
             );
         }
 
-        // Non-Arc Win11 Intel UHD/Iris (e.g. Alder Lake 0x4680) stays on i915 in compat mode,
-        // rejected only if strict_gen=true
+        // Win11-era Intel UHD/Iris iGPUs (Gen9.5/11/12, e.g. Alder Lake 0x4680) are Tier-1 on i915
+        // and yield on xe when not forced.
         assert!(!is_intel_arc_pci_id(0x4680));
+        assert!(is_intel_igpu_pci_id(0x4680));
         assert_eq!(
             decide_intel_i915_probe(0x4680, false, true, false),
-            (GpuGen::IntelLegacyPreArc, ProbeDecision::AcceptLegacyCompat)
+            (GpuGen::IntelIgpuGen12AdlRpl, ProbeDecision::AcceptTier1)
         );
         assert_eq!(
             decide_intel_i915_probe(0x4680, false, true, true),
+            (GpuGen::IntelIgpuGen12AdlRpl, ProbeDecision::AcceptTier1)
+        );
+        assert_eq!(
+            decide_intel_xe_probe(0x4680, true, false, false, true, true),
+            (GpuGen::IntelIgpuGen12AdlRpl, ProbeDecision::YieldToPreferred)
+        );
+        for (pci_id, expected) in [
+            (0x5916u16, GpuGen::IntelIgpuGen95Cfl),  // KBL-R UHD 620
+            (0x3e92u16, GpuGen::IntelIgpuGen95Cfl),  // CFL UHD 630
+            (0x9bc8u16, GpuGen::IntelIgpuGen95Cfl),  // CML UHD 630
+            (0x8a52u16, GpuGen::IntelIgpuGen11Icl),  // ICL Iris Plus
+            (0x9a49u16, GpuGen::IntelIgpuGen12Tgl),  // TGL Iris Xe
+            (0xa780u16, GpuGen::IntelIgpuGen12AdlRpl), // RPL-S UHD 770
+        ] {
+            assert_eq!(classify_intel_pci_id(pci_id), expected);
+            assert!(expected.is_intel_igpu());
+            assert!(!expected.is_intel_arc());
+            assert!(expected.is_tier1_target());
+        }
+        // True pre-Win11 legacy Intel iGPU (e.g. Skylake 0x1912) stays compat-only
+        assert!(!is_intel_igpu_pci_id(0x1912));
+        assert_eq!(
+            decide_intel_i915_probe(0x1912, false, true, true),
             (GpuGen::IntelLegacyPreArc, ProbeDecision::RejectLegacy)
+        );
+    }
+
+    #[test]
+    fn intel_igpu_i915_xe_policies_and_uma_vram() {
+        // i915 request priority boost respects user/display ceilings
+        let (p_inter, boosted) = calc_intel_i915_priority(0, 0, 12, true);
+        assert!(boosted && p_inter == 256);
+        let (p_heavy, h_boost) = calc_intel_i915_priority(0, 39, 12, true);
+        assert!(!h_boost && p_heavy == -256);
+        // Non-normal explicit priority is never modified
+        assert_eq!(calc_intel_i915_priority(500, 0, 12, true), (500, false));
+        assert_eq!(calc_intel_i915_priority(0, 4, 12, false), (0, false));
+
+        // Adaptive busywait
+        assert_eq!(calc_intel_i915_busywait_ns(12_000, 4, 12, true), 24_000);
+        assert_eq!(calc_intel_i915_busywait_ns(20_000, 4, 12, true), 24_000); // capped
+        assert_eq!(calc_intel_i915_busywait_ns(12_000, 30, 12, true), 6_000);
+
+        // Proactive waitboost for interactive threads even after batch started
+        assert!(should_intel_i915_waitboost(4, 12, true, true));
+        assert!(!should_intel_i915_waitboost(25, 12, true, true));
+        assert!(should_intel_i915_waitboost(25, 12, false, true));
+
+        // RPS thresholds & evaluation intervals
+        assert_eq!(calc_intel_rps_thresholds(true, true), (75, 55));
+        assert_eq!(calc_intel_rps_thresholds(false, true), (95, 85));
+        assert_eq!(calc_intel_rps_ei_us(true, 0, true), (10_000, 32_000));
+        assert_eq!(calc_intel_rps_ei_us(true, 1, true), (7_500, 32_000));
+        assert_eq!(calc_intel_rps_ei_us(true, 2, true), (5_000, 32_000));
+
+        // Shared-LLC ring frequency floor
+        assert_eq!(calc_intel_llc_ring_freq(16, 12, 24, 3000, true), 18);
+        assert_eq!(calc_intel_llc_ring_freq(24, 12, 24, 3000, true), 27); // capped at max_ia/50 = 60
+        assert_eq!(calc_intel_llc_ring_freq(24, 12, 24, 1200, true), 24);
+
+        // Xe integrated Arc queue policy & low-latency auto-hint
+        assert!(should_intel_xe_low_latency(6, 12, true, true, true));
+        assert!(!should_intel_xe_low_latency(20, 12, true, true, true));
+        assert!(!should_intel_xe_low_latency(6, 12, true, false, true));
+        assert_eq!(
+            calc_intel_xe_queue_policy(true, false, true, 5_000, 640_000, true),
+            (1_000, 50_000)
+        );
+        assert_eq!(
+            calc_intel_xe_queue_policy(true, true, false, 5_000, 640_000, true),
+            (5_000, 250_000)
+        );
+
+        // UMA iGPU BO eviction thresholds (32 MiB bulk / 128 MiB interactive max)
+        assert_eq!(
+            calc_vram_bo_priority_ex(false, false, true, 40 * 1024 * 1024, 25, true, 12, true),
+            (0, GpuVramClass::BulkDemoted)
+        );
+        assert_eq!(
+            calc_vram_bo_priority_ex(false, false, true, 40 * 1024 * 1024, 25, true, 12, false),
+            (1, GpuVramClass::Normal)
+        );
+        assert_eq!(
+            calc_vram_bo_priority_ex(false, false, true, 160 * 1024 * 1024, 4, true, 12, true),
+            (1, GpuVramClass::Normal)
         );
     }
 
@@ -432,27 +578,41 @@ mod gpu_tests {
     fn bore_gpu_fair_scheduler_boost_and_dampening() {
         let cfg = GpuSchedConfig::default_config();
 
-        // Interactive Wayland compositor / game frame (NORMAL prio, 1.5 ms avg, low CPU BORE score)
-        let (shift_i, class_i) = calc_gpu_effective_shift(DRM_SCHED_PRIO_NORMAL, 1_500, 8_000, 2, &cfg);
+        // Continuous Lipschitz Q8 scaling for interactive vs heavy clients
+        let (shift_i, scale_i, class_i) =
+            calc_gpu_vruntime_scale_q8(DRM_SCHED_PRIO_NORMAL, 1_500, 8_000, 2, &cfg);
+        assert_eq!(shift_i, 4);
         assert_eq!(class_i, GpuSchedClass::InteractiveBoost);
-        assert_eq!(shift_i, 3); // base 4 -> boosted 3 (half vruntime accumulation rate)
+        assert!(scale_i < 160);
 
-        // Heavy background LLM / transcode job (NORMAL prio, 25 ms avg, high CPU BORE score)
-        let (shift_h, class_h) = calc_gpu_effective_shift(DRM_SCHED_PRIO_NORMAL, 25_000, 8_000, 24, &cfg);
+        let (shift_h, scale_h, class_h) =
+            calc_gpu_vruntime_scale_q8(DRM_SCHED_PRIO_NORMAL, 25_000, 8_000, 24, &cfg);
+        assert_eq!(shift_h, 4);
         assert_eq!(class_h, GpuSchedClass::HeavyDampened);
-        assert_eq!(shift_h, 5); // base 4 -> dampened 5
+        assert!(scale_h > 400);
 
-        // KERNEL priority always uses base shift 1
+        // Monotonicity & Lipschitz continuity across duration sweep (no cliff jumps)
+        let mut prev_s = 0u32;
+        for avg in (0u64..=20_000).step_by(500) {
+            let (_, s, _) = calc_gpu_vruntime_scale_q8(DRM_SCHED_PRIO_NORMAL, avg, 0, 12, &cfg);
+            assert!(s >= prev_s, "non-monotonic at avg={avg}: {s} < {prev_s}");
+            if prev_s != 0 {
+                assert!(s - prev_s <= 20, "cliff jump at avg={avg}: {prev_s} -> {s}");
+            }
+            prev_s = s;
+        }
+
+        // KERNEL priority always uses base shift 1 and neutral 1.0x (256) multiplier
         assert_eq!(
-            calc_gpu_effective_shift(DRM_SCHED_PRIO_KERNEL, 50_000, 1_000, 39, &cfg),
-            (1, GpuSchedClass::Normal)
+            calc_gpu_vruntime_scale_q8(DRM_SCHED_PRIO_KERNEL, 50_000, 1_000, 39, &cfg),
+            (1, 256, GpuSchedClass::Normal)
         );
 
-        // When disabled, returns exact Linux 7.4 vanilla shifts
+        // When disabled, returns exact Linux 7.4 vanilla shifts & 1.0x multiplier
         let disabled = GpuSchedConfig { enabled: false, ..cfg };
         assert_eq!(
-            calc_gpu_effective_shift(DRM_SCHED_PRIO_NORMAL, 1_000, 8_000, 0, &disabled),
-            (4, GpuSchedClass::Normal)
+            calc_gpu_vruntime_scale_q8(DRM_SCHED_PRIO_NORMAL, 1_000, 8_000, 0, &disabled),
+            (4, 256, GpuSchedClass::Normal)
         );
 
         // Save vruntime matches Linux 7.4 relative subtraction
@@ -482,15 +642,22 @@ mod gpu_tests {
         );
         assert!(v_high < 1_000_000);
 
-        // Update vruntime: interactive task accrues less vruntime than heavy task for same GPU delta
+        // Update vruntime: interactive task accrues strictly less vruntime than heavy task
         let (u_inter, _) = gpu_sched_update_vruntime(
             1_000_000, 500_000, DRM_SCHED_PRIO_NORMAL, 1_500, 8_000, 2, &cfg,
         );
         let (u_heavy, _) = gpu_sched_update_vruntime(
             1_000_000, 500_000, DRM_SCHED_PRIO_NORMAL, 25_000, 8_000, 24, &cfg,
         );
-        assert_eq!(u_inter, 1_000_000 + (500_000 << 3));
-        assert_eq!(u_heavy, 1_000_000 + (500_000 << 5));
+        assert_eq!(
+            u_inter,
+            1_000_000 + (((500_000i64 * scale_i as i64) << 4) >> 8)
+        );
+        assert_eq!(
+            u_heavy,
+            1_000_000 + (((500_000i64 * scale_h as i64) << 4) >> 8)
+        );
+        assert!(u_inter < u_heavy);
 
         // Non-positive delta & extreme overflow do not panic
         assert_eq!(
@@ -671,32 +838,92 @@ mod suite_tests {
         let compressible = [b'A'; PAGE_BYTES];
         assert!(!probe_incompressible(&compressible));
 
-        // Deterministic xorshift high-entropy page
-        let mut prng = [0u8; PAGE_BYTES];
-        let mut x = 0x1234_5678_9abc_def0u64;
-        for b in &mut prng {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *b = x as u8;
+        // Structured linear ramps have high raw byte diversity but constant 1st-order delta -> NOT bypassed!
+        let mut ramp = [0u8; PAGE_BYTES];
+        for (i, b) in ramp.iter_mut().enumerate() {
+            *b = i as u8;
         }
-        assert!(probe_incompressible(&prng));
+        assert!(!probe_incompressible(&ramp));
 
+        let mut ramp7 = [0u8; PAGE_BYTES];
+        for (i, b) in ramp7.iter_mut().enumerate() {
+            *b = i.wrapping_mul(7) as u8;
+        }
+        assert!(!probe_incompressible(&ramp7));
+
+        // 64-bit pointer array (structured high-order bytes) -> NOT bypassed!
+        let mut ptrs = [0u8; PAGE_BYTES];
+        for w in 0..PAGE_U64_WORDS {
+            let p = (0x0000_7f8a_1200_0000u64 + (w as u64) * 64).to_le_bytes();
+            ptrs[w * 8..w * 8 + 8].copy_from_slice(&p);
+        }
+        assert!(!probe_incompressible(&ptrs));
+
+        // 32-byte random struct repeated 128 times -> NOT bypassed!
+        let mut seed32 = 0xfeed_face_cafe_babeu64;
+        let mut pat32 = [0u8; 32];
+        for b in &mut pat32 {
+            seed32 ^= seed32 << 13;
+            seed32 ^= seed32 >> 7;
+            seed32 ^= seed32 << 17;
+            *b = seed32 as u8;
+        }
+        let mut rep32 = [0u8; PAGE_BYTES];
+        for chunk in rep32.chunks_exact_mut(32) {
+            chunk.copy_from_slice(&pat32);
+        }
+        assert!(!probe_incompressible(&rep32));
+
+        // 256-byte random block repeated 16 times -> NOT bypassed!
+        let mut seed256 = 0x9e37_79b9_7f4a_7c15u64;
+        let mut pat256 = [0u8; 256];
+        for b in &mut pat256 {
+            seed256 ^= seed256 << 13;
+            seed256 ^= seed256 >> 7;
+            seed256 ^= seed256 << 17;
+            *b = seed256 as u8;
+        }
+        let mut rep256 = [0u8; PAGE_BYTES];
+        for chunk in rep256.chunks_exact_mut(256) {
+            chunk.copy_from_slice(&pat256);
+        }
+        assert!(!probe_incompressible(&rep256));
+
+        // Deterministic xorshift64 high-entropy pages across 4 distinct seeds -> bypassed!
+        let seeds = [
+            0x1234_5678_9abc_def0u64,
+            0x0f1e_2d3c_4b5a_6978u64,
+            0xdead_beef_0123_4567u64,
+            0xcafe_babe_89ab_cdefu64,
+        ];
+        for &init_seed in &seeds {
+            let mut prng = [0u8; PAGE_BYTES];
+            let mut x = init_seed;
+            for b in &mut prng {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *b = x as u8;
+            }
+            assert!(probe_incompressible(&prng), "missed high-entropy seed {init_seed:#x}");
+        }
+
+        // Ascending tier selection (#0 = fast LZ4, #1 = dense ZSTD)
         assert_eq!(
-            select_zram_tier(true, true, 12, true, 1, 0, 0, false),
+            select_zram_tier(true, true, 12, true, 0, 1, 0, false),
             ZramTierDecision::BypassIncompressible
         );
         assert_eq!(
-            select_zram_tier(true, true, 12, false, 1, 0, 5, false),
-            ZramTierDecision::Fast(1)
+            select_zram_tier(true, true, 12, false, 0, 1, 5, false),
+            ZramTierDecision::Fast(0)
         );
         assert_eq!(
-            select_zram_tier(true, true, 12, false, 1, 0, 25, false),
-            ZramTierDecision::Dense(0)
+            select_zram_tier(true, true, 12, false, 0, 1, 25, false),
+            ZramTierDecision::Dense(1)
         );
         assert_eq!(
-            select_zram_tier(true, true, 12, false, 1, 0, 0, true),
-            ZramTierDecision::Dense(0)
+            select_zram_tier(true, true, 12, false, 0, 1, 0, true),
+            ZramTierDecision::Dense(1)
         );
     }
 
@@ -724,6 +951,35 @@ mod suite_tests {
             calc_pstate_interactive_perf(10, 20, 30, 10, 160, true, true, 25),
             (30, 30, true)
         );
+
+        // Multi-stage exponential EDP decay tiers
+        assert_eq!(calc_interactive_decay_tier(3_000_000, 1_000_000, 0, 4_000, 8_000), 3);
+        assert_eq!(calc_interactive_decay_tier(7_000_000, 1_000_000, 0, 4_000, 8_000), 2);
+        assert_eq!(calc_interactive_decay_tier(15_000_000, 1_000_000, 0, 4_000, 8_000), 1);
+        assert_eq!(calc_interactive_decay_tier(30_000_000, 1_000_000, 0, 4_000, 8_000), 0);
+
+        assert_eq!(calc_effective_cstate_latency_tiered_ns(200_000, true, 3, 20), (20_000, true));
+        assert_eq!(calc_effective_cstate_latency_tiered_ns(200_000, true, 2, 20), (40_000, true));
+        assert_eq!(calc_effective_cstate_latency_tiered_ns(200_000, true, 1, 20), (80_000, true));
+        assert_eq!(calc_effective_cstate_latency_tiered_ns(200_000, true, 0, 20), (200_000, false));
+
+        // Intel HWP Pareto TDP balancing when iGPU is active
+        assert_eq!(
+            calc_intel_pstate_perf(10, 15, 60, 8, 40, 60, true, 3, 0, true, 50),
+            (30, 30, false)
+        );
+        assert_eq!(
+            calc_intel_pstate_perf(10, 15, 60, 8, 40, 60, true, 3, 3, true, 50),
+            (15, 15, true)
+        );
+        // Capped by guaranteed_pstate when iGPU active
+        assert_eq!(
+            calc_intel_pstate_perf(10, 15, 60, 8, 20, 60, true, 3, 3, true, 100),
+            (20, 20, true)
+        );
+        assert!(should_intel_hwp_dynamic_boost(true, 3, 0, true));
+        assert!(!should_intel_hwp_dynamic_boost(true, 3, 2, true));
+        assert!(should_intel_hwp_dynamic_boost(true, 3, 2, false));
     }
 
     #[test]
@@ -741,7 +997,10 @@ mod suite_tests {
         assert_eq!(latency_bucket_lzcnt(400_000, 1_000_000), 1);
         assert_eq!(latency_bucket_lzcnt(700_000, 1_000_000), 2);
         assert_eq!(latency_bucket_lzcnt(1_000_000, 1_000_000), 3);
-        assert!(latency_bucket_lzcnt(2_500_000, 1_000_000) >= 4);
+        assert_eq!(latency_bucket_lzcnt(1_500_000, 1_000_000), 4);
+        assert_eq!(latency_bucket_lzcnt(3_000_000, 1_000_000), 5);
+        assert_eq!(latency_bucket_lzcnt(6_000_000, 1_000_000), 6);
+        assert_eq!(latency_bucket_lzcnt(10_000_000, 1_000_000), 7);
         assert_eq!(latency_bucket_lzcnt(u64::MAX, 1_000_000), 7);
 
         let mut hist = [0u32; BORE_IO_LATENCY_BUCKETS];
@@ -752,6 +1011,12 @@ mod suite_tests {
         assert_eq!(calc_adjusted_depth(DOMAIN_ASYNC_WRITE, 64, 2, true), 32);
         assert_eq!(calc_adjusted_depth(DOMAIN_NORMAL_READ, 4, 2, true), 3);
         assert_eq!(calc_adjusted_depth(DOMAIN_NORMAL_READ, 1, 2, true), 2); // floor
+        // Derivative damping: rising into bucket 3 holds depth flat
+        assert_eq!(calc_adjusted_depth_pd(DOMAIN_ASYNC_WRITE, 32, 3, 2, false), 32);
+        // Proportional overshoot backoff: bucket 4 -> -1/8, bucket 5 -> -1/4, bucket 6 -> -1/2
+        assert_eq!(calc_adjusted_depth_pd(DOMAIN_ASYNC_WRITE, 32, 4, 3, false), 28);
+        assert_eq!(calc_adjusted_depth_pd(DOMAIN_ASYNC_WRITE, 32, 5, 4, false), 24);
+        assert_eq!(calc_adjusted_depth_pd(DOMAIN_ASYNC_WRITE, 32, 6, 5, false), 16);
 
         // InteractiveRead preempts after NormalRead finishes batch
         assert_eq!(

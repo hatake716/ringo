@@ -1,7 +1,7 @@
 diff --git a/include/linux/sched.h b/include/linux/sched.h
 --- a/include/linux/sched.h
 +++ b/include/linux/sched.h
-@@ -833,6 +833,26 @@
+@@ -833,6 +833,31 @@
  struct task_ipi_mask { };
  #endif
  
@@ -20,6 +20,11 @@ diff --git a/include/linux/sched.h b/include/linux/sched.h
 +	u16				penalty;
 +	bool				stop_update;
 +	bool				futex_waiting;
++	u32				run_ewma_us;
++	u32				sleep_ewma_us;
++	u16				penalty_mad;
++	u8				duty_q8;
++	u8				_pad;
 +	struct bore_bc			subtree;
 +	struct bore_bc			group;
 +};
@@ -456,7 +461,7 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
  {
  	struct sched_entity *se = &p->se;
  	unsigned long weight = NICE_0_LOAD;
-@@ -6467,6 +6513,15 @@
+@@ -6467,6 +6513,16 @@
  		return;
  	}
  
@@ -464,7 +469,8 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
 +	if (static_branch_likely(&sched_bore_key)) {
 +		vslice = bore_place_vslice(vslice,
 +					   !!(flags & (ENQUEUE_INITIAL | ENQUEUE_WAKEUP)),
-+					   entity_is_task(se) && bore_futex_waiting(task_of(se)));
++					   entity_is_task(se) && bore_futex_waiting(task_of(se)),
++					   entity_is_task(se) ? bore_score(task_of(se)) : 0);
 +	} else if (sched_feat(PLACE_DEADLINE_INITIAL) && (flags & ENQUEUE_INITIAL)) {
 +		vslice /= 2;
 +	}
@@ -553,7 +559,7 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
  
  	if (!__dequeue_task(rq, p, flags))
  		return false;
-@@ -9170,6 +9260,19 @@
+@@ -9170,6 +9260,20 @@
  	 * per-cpu select_rq_mask usage
  	 */
  	lockdep_assert_irqs_disabled();
@@ -562,6 +568,7 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
 +	if (static_branch_likely(&sched_bore_key) &&
 +	    prev != target && cpus_share_cache(prev, target) &&
 +	    bore_prefer_prev_llc(p) &&
++	    arch_asym_cpu_priority(prev) >= arch_asym_cpu_priority(target) &&
 +	    choose_idle_cpu(prev, p) &&
 +	    asym_fits_cpu(task_util, util_min, util_max, prev) &&
 +	    (!static_branch_unlikely(&sched_cluster_active) ||

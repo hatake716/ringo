@@ -224,7 +224,7 @@ in
       data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
       for name, item in data.items():
           assert item["failedAssertions"] == [], f"{name}: failed assertions: {item['failedAssertions']}"
-          assert item["kernelModDirVersion"] == "7.4.0-ringo2", f"{name}: wrong kernel: {item['kernelModDirVersion']}"
+          assert item["kernelModDirVersion"] == "7.4.0-ringo3", f"{name}: wrong kernel: {item['kernelModDirVersion']}"
           assert item["nixPackageName"] == "rnix", f"{name}: wrong nix.package: {item['nixPackageName']}"
           assert item["toplevelDrv"].endswith(".drv"), f"{name}: invalid drvPath: {item['toplevelDrv']}"
 

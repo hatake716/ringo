@@ -14,6 +14,127 @@ let
   usePpd = (!gpuOn) || gpuCfg.powerProfilesDaemonEnable;
   tmpUseZram = if hiMem then hiCfg.tmpUseZram else false;
 
+  # OS レベルのカーネル MM 数学的チューニング（MGLRU 下限障壁・mTHP パレート粒度・
+  # 選択的 CPU 予算拘束型 KSM・DAMON_RECLAIM 閉ループ PSI 制御）。
+  ringoMmTune = pkgs.writeShellApplication {
+    name = "ringo-mm-tune";
+    runtimeInputs = [ pkgs.coreutils ];
+    text = ''
+      write_sysfs() {
+        local path="$1" val="$2"
+        if [ -w "$path" ]; then
+          printf '%s\n' "$val" > "$path" 2>/dev/null || true
+        fi
+      }
+
+      # 1. MGLRU ワーキングセット保護下限 (Denning の局所性原理)
+      write_sysfs /sys/kernel/mm/lru_gen/min_ttl_ms "${if hiMem then "2000" else "1000"}"
+
+      # 2. THP コンパクションストール防止 & mTHP パレート最適粒度 (32/64 KiB 中心)
+      write_sysfs /sys/kernel/mm/transparent_hugepage/defrag "defer+madvise"
+      write_sysfs /sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled "${if hiMem then "inherit" else "madvise"}"
+      write_sysfs /sys/kernel/mm/transparent_hugepage/hugepages-32kB/enabled "madvise"
+      write_sysfs /sys/kernel/mm/transparent_hugepage/hugepages-2048kB/enabled "madvise"
+
+      # 3. 選択的・CPU 予算拘束型 KSM (smart_scan + scan-time advisor + zero pages)
+      if [ -d /sys/kernel/mm/ksm ]; then
+        write_sysfs /sys/kernel/mm/ksm/smart_scan "1"
+        write_sysfs /sys/kernel/mm/ksm/use_zero_pages "1"
+        write_sysfs /sys/kernel/mm/ksm/advisor_mode "scan-time"
+        write_sysfs /sys/kernel/mm/ksm/advisor_max_cpu "${if hiMem then "2" else "1"}"
+        write_sysfs /sys/kernel/mm/ksm/run "1"
+      fi
+
+      # 4. DAMON_RECLAIM 閉ループ PSI フィードバック制御 (O(1) 確率的コールド領域回収)
+      damon_dir="/sys/module/damon_reclaim/parameters"
+      if [ -d "$damon_dir" ]; then
+        write_sysfs "$damon_dir/enabled" "N"
+        write_sysfs "$damon_dir/min_age" "${if hiMem then "300000000" else "120000000"}"
+        write_sysfs "$damon_dir/quota_ms" "10"
+        write_sysfs "$damon_dir/quota_sz" "${if hiMem then "268435456" else "134217728"}"
+        write_sysfs "$damon_dir/quota_reset_interval_ms" "1000"
+        write_sysfs "$damon_dir/wmarks_high" "${if hiMem then "350" else "500"}"
+        write_sysfs "$damon_dir/wmarks_mid" "${if hiMem then "250" else "400"}"
+        write_sysfs "$damon_dir/wmarks_low" "50"
+        write_sysfs "$damon_dir/quota_mem_pressure_us" "1000"
+        write_sysfs "$damon_dir/quota_autotune_feedback" "1"
+        write_sysfs "$damon_dir/enabled" "Y"
+      fi
+    '';
+  };
+
+  # DFR 最適停止に基づく ZRAM 階層再圧縮・ゼロ解凍ライトバック・zsmalloc ヒステリシス整理。
+  ringoZramMaintain = pkgs.writeShellApplication {
+    name = "ringo-zram-maintain";
+    runtimeInputs = [ pkgs.coreutils pkgs.gawk pkgs.gnugrep ];
+    text = ''
+      zram_dir="/sys/block/zram0"
+      [ -d "$zram_dir" ] || exit 0
+
+      write_sysfs() {
+        local path="$1" val="$2"
+        if [ -w "$path" ]; then
+          printf '%s\n' "$val" > "$path" 2>/dev/null || true
+        fi
+      }
+
+      # 性能非劣化ハードガード: avg10 >= limit_centi/100 なら 0 コストでスキップ
+      psi_exceeds() {
+        local file="$1" limit_centi="$2" val whole frac centi
+        [ -r "$file" ] || return 1
+        val="$(awk '/^some /{for(i=1;i<=NF;i++) if($i~/^avg10=/){sub(/^avg10=/,"",$i); print $i; exit}}' "$file" 2>/dev/null || true)"
+        [ -n "$val" ] || return 1
+        whole="''${val%%.*}"
+        if [ "''${val#*.}" = "$val" ]; then
+          frac="00"
+        else
+          frac="''${val#*.}"
+          frac="''${frac:0:2}"
+        fi
+        while [ "''${#frac}" -lt 2 ]; do frac="''${frac}0"; done
+        centi=$(( 10#''${whole:-0} * 100 + 10#''${frac:-0} ))
+        [ "$centi" -ge "$limit_centi" ]
+      }
+
+      if psi_exceeds /proc/pressure/memory 50 || psi_exceeds /proc/pressure/cpu 1000; then
+        exit 0
+      fi
+
+      # 安全動的検証付き階層再圧縮 (#1/#2 が [zstd] の場合のみ実行)
+      if [ -r "$zram_dir/recomp_algorithm" ]; then
+        recomp_info="$(tr -d '\0' < "$zram_dir/recomp_algorithm" 2>/dev/null || true)"
+        if printf '%s\n' "$recomp_info" | grep -qE '^#1:.*\[zstd\]'; then
+          write_sysfs "$zram_dir/idle" "${if hiMem then "300" else "180"}"
+          write_sysfs "$zram_dir/recompress" "type=idle priority=1 max_pages=8192"
+        fi
+        if printf '%s\n' "$recomp_info" | grep -qE '^#2:.*\[zstd\]'; then
+          write_sysfs "$zram_dir/idle" "${if hiMem then "1800" else "900"}"
+          write_sysfs "$zram_dir/recompress" "type=idle priority=2 threshold=1024 max_pages=4096"
+        fi
+      fi
+
+      # backing_dev 接続時のみゼロ解凍ライトバックを有効化して圧縮不能ページを退避
+      if [ -r "$zram_dir/backing_dev" ]; then
+        bdev="$(tr -d '\0\n' < "$zram_dir/backing_dev" 2>/dev/null || printf 'none')"
+        if [ -n "$bdev" ] && [ "$bdev" != "none" ]; then
+          write_sysfs "$zram_dir/compressed_writeback" "1"
+          write_sysfs "$zram_dir/writeback" "type=huge"
+        fi
+      fi
+
+      # zsmalloc ヒステリシス・コンパクション (total >= 32 MiB かつ断片化率超過時のみ)
+      if [ -r "$zram_dir/mm_stat" ]; then
+        read -r _ compr total _ < "$zram_dir/mm_stat" || true
+        if [ -n "''${compr:-}" ] && [ -n "''${total:-}" ] && [ "$total" -ge 33554432 ]; then
+          frag_pct=${if hiMem then "12" else "10"}
+          if [ $(( (total - compr) * 100 )) -gt $(( total * frag_pct )) ]; then
+            write_sysfs "$zram_dir/compact" "1"
+          fi
+        fi
+      fi
+    '';
+  };
+
   # GameMode・Strata・仮想化・起動時初期化が呼び出す固定引数専用の電力/GPUプロファイル切替ヘルパー。
   # AMD / Intel / NVIDIA のいずれでも安全に動作し、VFIO パススルー中や未バインドの GPU には触れない。
   gpuPerfMode = pkgs.writeShellApplication {
@@ -60,16 +181,45 @@ let
 
       set_intel_gpu() {
         local boost="$1"
-        local card max_f min_f
+        local card gt dir max_f min_f rpe_f
         for card in /sys/class/drm/card[0-9]*; do
-          [ -r "$card/gt_RP0_freq_mhz" ] && [ -w "$card/gt_boost_freq_mhz" ] || continue
-          max_f="$(cat "$card/gt_RP0_freq_mhz" 2>/dev/null || true)"
-          min_f="$(cat "$card/gt_RPn_freq_mhz" 2>/dev/null || true)"
-          if [ "$boost" = "high" ] && [ -n "$max_f" ]; then
-            printf '%s\n' "$max_f" > "$card/gt_boost_freq_mhz" 2>/dev/null || true
-          elif [ "$boost" = "auto" ] && [ -n "$min_f" ] && [ -n "$max_f" ]; then
-            printf '%s\n' "$max_f" > "$card/gt_boost_freq_mhz" 2>/dev/null || true
+          # i915 legacy top-level sysfs
+          if [ -r "$card/gt_RP0_freq_mhz" ] && [ -w "$card/gt_boost_freq_mhz" ]; then
+            max_f="$(cat "$card/gt_RP0_freq_mhz" 2>/dev/null || true)"
+            min_f="$(cat "$card/gt_RPn_freq_mhz" 2>/dev/null || true)"
+            rpe_f="$(cat "$card/gt_RP1_freq_mhz" 2>/dev/null || true)"
+            if [ "$boost" = "high" ]; then
+              [ -n "$max_f" ] && printf '%s\n' "$max_f" > "$card/gt_boost_freq_mhz" 2>/dev/null || true
+              [ -n "$rpe_f" ] && [ -w "$card/gt_min_freq_mhz" ] && printf '%s\n' "$rpe_f" > "$card/gt_min_freq_mhz" 2>/dev/null || true
+            else
+              [ -n "$max_f" ] && printf '%s\n' "$max_f" > "$card/gt_boost_freq_mhz" 2>/dev/null || true
+              [ -n "$min_f" ] && [ -w "$card/gt_min_freq_mhz" ] && printf '%s\n' "$min_f" > "$card/gt_min_freq_mhz" 2>/dev/null || true
+            fi
           fi
+          # i915 multi-GT sysfs (gt/gt*/rps_*)
+          for gt in "$card"/gt/gt[0-9]*; do
+            [ -d "$gt" ] || continue
+            max_f="$(cat "$gt/rps_RP0_freq_mhz" 2>/dev/null || true)"
+            min_f="$(cat "$gt/rps_RPn_freq_mhz" 2>/dev/null || true)"
+            rpe_f="$(cat "$gt/rps_RP1_freq_mhz" 2>/dev/null || true)"
+            [ -n "$max_f" ] && [ -w "$gt/rps_boost_freq_mhz" ] && printf '%s\n' "$max_f" > "$gt/rps_boost_freq_mhz" 2>/dev/null || true
+            if [ "$boost" = "high" ]; then
+              [ -n "$rpe_f" ] && [ -w "$gt/rps_min_freq_mhz" ] && printf '%s\n' "$rpe_f" > "$gt/rps_min_freq_mhz" 2>/dev/null || true
+            else
+              [ -n "$min_f" ] && [ -w "$gt/rps_min_freq_mhz" ] && printf '%s\n' "$min_f" > "$gt/rps_min_freq_mhz" 2>/dev/null || true
+            fi
+          done
+          # xe driver sysfs (device/tile*/gt*/freq0/*)
+          for dir in "$card"/device/tile[0-9]*/gt[0-9]*/freq0; do
+            [ -d "$dir" ] || continue
+            min_f="$(cat "$dir/rpn_freq" 2>/dev/null || true)"
+            rpe_f="$(cat "$dir/rpe_freq" 2>/dev/null || true)"
+            if [ "$boost" = "high" ]; then
+              [ -n "$rpe_f" ] && [ -w "$dir/min_freq" ] && printf '%s\n' "$rpe_f" > "$dir/min_freq" 2>/dev/null || true
+            else
+              [ -n "$min_f" ] && [ -w "$dir/min_freq" ] && printf '%s\n' "$min_f" > "$dir/min_freq" 2>/dev/null || true
+            fi
+          done
         done
       }
 
@@ -125,11 +275,12 @@ lib.mkMerge [
   {
     ## ---- メモリ (全端末共通 + SP highMemoryTuning 分岐) ---------------------
 
-    # 8 GB 既定では物理 RAM の 100% を zstd 圧縮スワップとして割り当て実質容量を拡大。
+    # 8 GB 既定では物理 RAM の 100% を高速 LZ4 一次圧縮スワップとして割り当て、
+    # ZRAM-RS v2 の正順多階層 (#0=lz4 -> #1=zstd -> #2=zstd@lvl5) で低遅延と高圧縮を両立する。
     # SP 高メモリモードでは設定値 (既定 30%) を使用する。
     zramSwap = {
       enable = true;
-      algorithm = "zstd";
+      algorithm = "lz4";
       memoryPercent = if hiMem then hiCfg.zramMemoryPercent else 100;
       priority = 100;
     };
@@ -154,8 +305,41 @@ lib.mkMerge [
       overrideStrategy = "asDropin";
       text = ''
         [Slice]
+        MemoryLow=${if hiMem then "512M" else "256M"}
         ManagedOOMMemoryPressure=auto
       '';
+    };
+
+    systemd.services.ringo-mm-tune = {
+      description = "Apply Ringo mathematical MM tuning (MGLRU, mTHP, KSM, DAMON_RECLAIM)";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "systemd-sysctl.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = "${ringoMmTune}/bin/ringo-mm-tune";
+      };
+    };
+
+    systemd.services.ringo-zram-maintain = {
+      description = "Ringo DFR-optimal ZRAM tiered recompression and zsmalloc compaction";
+      serviceConfig = {
+        Type = "oneshot";
+        Nice = 19;
+        IOSchedulingClass = "idle";
+        CPUSchedulingPolicy = "idle";
+        ExecStart = "${ringoZramMaintain}/bin/ringo-zram-maintain";
+      };
+    };
+
+    systemd.timers.ringo-zram-maintain = {
+      description = "Periodic idle-only ZRAM recompression and compaction timer";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "3min";
+        OnUnitActiveSec = "2min";
+        RandomizedDelaySec = "15s";
+      };
     };
 
     services.earlyoom = {

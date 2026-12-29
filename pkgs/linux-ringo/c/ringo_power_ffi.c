@@ -41,6 +41,26 @@ void ringo_power_adjust_perf(u32 cpu, u8 *min_perf, u8 *des_perf,
 }
 EXPORT_SYMBOL_GPL(ringo_power_adjust_perf);
 
+void ringo_power_adjust_intel_perf(u32 cpu, int *min_pstate, int *target_pstate,
+				   int max_pstate, int min_limit,
+				   int guaranteed_pstate, int cap_pstate,
+				   bool has_intel_igpu)
+{
+	ringo_power_rs_adjust_intel_perf(cpu, min_pstate, target_pstate,
+					 max_pstate, min_limit,
+					 guaranteed_pstate, cap_pstate,
+					 has_intel_igpu,
+					 ktime_get_mono_fast_ns());
+}
+EXPORT_SYMBOL_GPL(ringo_power_adjust_intel_perf);
+
+bool ringo_power_intel_hwp_should_boost(u32 cpu, bool has_intel_igpu)
+{
+	return ringo_power_rs_intel_hwp_should_boost(cpu, has_intel_igpu,
+						     ktime_get_mono_fast_ns());
+}
+EXPORT_SYMBOL_GPL(ringo_power_intel_hwp_should_boost);
+
 /*
  * `ringo_teo` cpuidle governor: selects the deepest enabled idle state whose
  * exit latency stays within the BORE-RS/GPU-RS dynamically clamped budget.
@@ -170,13 +190,14 @@ static int ringo_power_proc_show(struct seq_file *m, void *v)
 	ringo_power_rs_get_stats(&s);
 	seq_printf(m,
 		   "# ringo-power-rs %s enable=%u hold_us=%u cstate_lat_us=%u pstate_boost_pct=%u\n"
-		   "cstate_clamps=%llu pstate_boosts=%llu interactive_events=%llu gpu_interactive_events=%llu\n",
+		   "cstate_clamps=%llu pstate_boosts=%llu intel_pstate_boosts=%llu intel_igpu_tdp_balances=%llu interactive_events=%llu gpu_interactive_events=%llu\n",
 		   RINGO_POWER_VERSION,
 		   READ_ONCE(ringo_power_enable),
 		   READ_ONCE(ringo_power_hold_us),
 		   READ_ONCE(ringo_power_cstate_lat_us),
 		   READ_ONCE(ringo_power_pstate_boost_pct),
 		   s.cstate_clamps, s.pstate_boosts,
+		   s.intel_pstate_boosts, s.intel_igpu_tdp_balances,
 		   s.interactive_events, s.gpu_interactive_events);
 	return 0;
 }

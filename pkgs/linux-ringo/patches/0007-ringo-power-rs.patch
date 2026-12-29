@@ -62,3 +62,56 @@ diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
 +#if defined(CONFIG_RINGO_POWER_RS)
 +#include <linux/ringo_power.h>
 +#endif
+diff --git a/drivers/cpufreq/intel_pstate.c b/drivers/cpufreq/intel_pstate.c
+--- a/drivers/cpufreq/intel_pstate.c
++++ b/drivers/cpufreq/intel_pstate.c
+@@ -29,6 +29,10 @@
+ #include <linux/bitfield.h>
+ #include <trace/events/power.h>
+ #include <linux/units.h>
++#ifdef CONFIG_RINGO_POWER_RS
++#include <linux/ringo_power.h>
++#include <linux/ringo_gpu.h>
++#endif
+ 
+ #include <asm/cpu.h>
+ #include <asm/div64.h>
+@@ -2455,7 +2459,15 @@
+ 			intel_pstate_hwp_boost_up(cpu);
+ 
+ 	} else {
++#ifdef CONFIG_RINGO_POWER_RS
++		if (ringo_power_intel_hwp_should_boost(cpu->cpu,
++						       ringo_gpu_has_intel_igpu()))
++			intel_pstate_hwp_boost_up(cpu);
++		else
++			intel_pstate_hwp_boost_down(cpu);
++#else
+ 		intel_pstate_hwp_boost_down(cpu);
++#endif
+ 	}
+ }
+ 
+@@ -2761,7 +2773,8 @@
+ 		if (hwp_active) {
+ 			intel_pstate_hwp_enable(cpu);
+ 
+-			if (intel_pstate_acpi_pm_profile_server())
++			if (IS_ENABLED(CONFIG_RINGO_POWER_RS) ||
++			    intel_pstate_acpi_pm_profile_server())
+ 				hwp_boost = true;
+ 		}
+ 	} else if (hwp_active) {
+@@ -3320,6 +3333,12 @@
+ 	if (max_pstate < min_pstate)
+ 		max_pstate = min_pstate;
+ 
++#ifdef CONFIG_RINGO_POWER_RS
++	ringo_power_adjust_intel_perf(policy->cpu, &min_pstate, &target_pstate,
++				      max_pstate, cpu->min_perf_ratio,
++				      HWP_GUARANTEED_PERF(hwp_cap), cap_pstate,
++				      ringo_gpu_has_intel_igpu());
++#endif
+ 	target_pstate = clamp_t(int, target_pstate, min_pstate, max_pstate);
+ 
+ 	intel_cpufreq_hwp_update(cpu, min_pstate, max_pstate, target_pstate, true);

@@ -4,8 +4,8 @@
 
 #include <linux/types.h>
 
-#define RINGO_GPU_VERSION	"2.1.0-ringo2"
-#define RINGO_GPU_PROGNAME	"Ringo GPU-RS Hybrid Driver & BORE-GPU Scheduler"
+#define RINGO_GPU_VERSION	"3.0.0-ringo3"
+#define RINGO_GPU_PROGNAME	"Ringo GPU-RS Hybrid Driver & Continuous BORE-GPU Scheduler"
 
 /*
  * Probe arbitration outcomes (must match `ProbeDecision` in ringo_gpu_core.rs).
@@ -46,6 +46,8 @@ struct ringo_gpu_stats {
 	u64 heavy_dampens;
 	u64 vram_boosts;
 	u64 vram_bulk_demotes;
+	u64 intel_igpu_boosts;
+	u64 intel_igpu_rps_boosts;
 	u64 probes_accepted_tier1;
 	u64 probes_accepted_compat;
 	u64 probes_yielded;
@@ -65,6 +67,7 @@ extern u32 ringo_gpu_heavy_us;
 extern u8  ringo_gpu_interactive_bore_max;
 extern u8  ringo_gpu_strict_gen;
 extern u8  ringo_gpu_intel_arc_xe;
+extern u8  ringo_gpu_intel_igpu_boost;
 extern u8  ringo_gpu_nvidia_backend;
 extern u8  ringo_gpu_vram_policy;
 
@@ -99,6 +102,27 @@ extern s64  ringo_gpu_rs_sched_update_vruntime(s64 cur_vruntime_ns,
 extern u8   ringo_gpu_rs_vram_priority(bool is_kernel_bo, bool is_discardable,
 				       bool is_vram_domain, u64 size_bytes,
 				       u8 bore_score);
+extern u8   ringo_gpu_rs_bo_priority_ex(bool is_kernel_bo, bool is_discardable,
+					bool is_vram_domain, u64 size_bytes,
+					u8 bore_score, bool is_igpu);
+extern bool ringo_gpu_rs_has_intel_igpu(void);
+extern int  ringo_gpu_rs_intel_i915_priority(int base_prio, u8 bore_score);
+extern u64  ringo_gpu_rs_intel_i915_busywait_ns(u64 base_ns, u8 bore_score);
+extern bool ringo_gpu_rs_intel_i915_should_waitboost(u8 bore_score,
+						     bool already_started);
+extern void ringo_gpu_rs_intel_rps_defaults(bool is_igpu, u8 *up_out,
+					    u8 *down_out);
+extern void ringo_gpu_rs_intel_rps_ei_us(bool is_igpu, int power_mode,
+					 u32 *ei_up_out, u32 *ei_down_out);
+extern u32  ringo_gpu_rs_intel_llc_ring_freq(u32 gpu_freq, u32 min_ring_freq,
+					     u32 max_gpu_freq, u32 max_ia_mhz);
+extern bool ringo_gpu_rs_intel_xe_low_latency(u8 bore_score,
+					      bool is_render_or_media,
+					      bool is_igpu);
+extern void ringo_gpu_rs_intel_xe_queue_policy(bool is_igpu, bool is_compute,
+					       bool is_low_latency,
+					       u32 *timeslice_us,
+					       u32 *preempt_timeout_us);
 extern u32  ringo_gpu_rs_registry_len(void);
 extern bool ringo_gpu_rs_registry_get(u32 idx, struct ringo_gpu_slot_info *out);
 extern void ringo_gpu_rs_get_stats(struct ringo_gpu_stats *out);
@@ -128,6 +152,27 @@ extern bool ringo_gpu_nouveau_allow(u16 pci_bdf, u16 pci_device,
 extern u8   ringo_gpu_vram_bo_priority(bool is_kernel_bo, bool is_discardable,
 				       bool is_vram_domain, u64 size_bytes,
 				       u8 bore_score);
+extern u8   ringo_gpu_bo_priority_ex(bool is_kernel_bo, bool is_discardable,
+				     bool is_vram_domain, u64 size_bytes,
+				     u8 bore_score, bool is_igpu);
+extern bool ringo_gpu_has_intel_igpu(void);
+extern int  ringo_gpu_intel_i915_priority(int base_prio, u8 bore_score);
+extern u64  ringo_gpu_intel_i915_busywait_ns(u64 base_ns, u8 bore_score);
+extern bool ringo_gpu_intel_i915_should_waitboost(u8 bore_score,
+						  bool already_started);
+extern void ringo_gpu_intel_rps_defaults(bool is_igpu, u8 *up_out,
+					 u8 *down_out);
+extern void ringo_gpu_intel_rps_ei_us(bool is_igpu, int power_mode,
+				      u32 *ei_up_out, u32 *ei_down_out);
+extern u32  ringo_gpu_intel_llc_ring_freq(u32 gpu_freq, u32 min_ring_freq,
+					  u32 max_gpu_freq, u32 max_ia_mhz);
+extern bool ringo_gpu_intel_xe_low_latency_hint(u8 bore_score,
+						bool is_render_or_media,
+						bool is_igpu);
+extern void ringo_gpu_intel_xe_queue_policy(bool is_igpu, bool is_compute,
+					    bool is_low_latency,
+					    u32 *timeslice_us,
+					    u32 *preempt_timeout_us);
 
 #else /* !CONFIG_RINGO_GPU_RS */
 
@@ -178,6 +223,66 @@ static inline u8 ringo_gpu_vram_bo_priority(bool is_kernel_bo, bool is_discardab
 	if (is_kernel_bo)
 		return 2;
 	return is_discardable ? 0 : 1;
+}
+
+static inline u8 ringo_gpu_bo_priority_ex(bool is_kernel_bo, bool is_discardable,
+					  bool is_vram_domain, u64 size_bytes,
+					  u8 bore_score, bool is_igpu)
+{
+	if (is_kernel_bo)
+		return 2;
+	return is_discardable ? 0 : 1;
+}
+
+static inline bool ringo_gpu_has_intel_igpu(void)
+{
+	return false;
+}
+
+static inline int ringo_gpu_intel_i915_priority(int base_prio, u8 bore_score)
+{
+	return base_prio;
+}
+
+static inline u64 ringo_gpu_intel_i915_busywait_ns(u64 base_ns, u8 bore_score)
+{
+	return base_ns;
+}
+
+static inline bool ringo_gpu_intel_i915_should_waitboost(u8 bore_score,
+							 bool already_started)
+{
+	return !already_started;
+}
+
+static inline void ringo_gpu_intel_rps_defaults(bool is_igpu, u8 *up_out,
+						u8 *down_out)
+{
+}
+
+static inline void ringo_gpu_intel_rps_ei_us(bool is_igpu, int power_mode,
+					     u32 *ei_up_out, u32 *ei_down_out)
+{
+}
+
+static inline u32 ringo_gpu_intel_llc_ring_freq(u32 gpu_freq, u32 min_ring_freq,
+						u32 max_gpu_freq, u32 max_ia_mhz)
+{
+	return gpu_freq >= min_ring_freq ? gpu_freq : min_ring_freq;
+}
+
+static inline bool ringo_gpu_intel_xe_low_latency_hint(u8 bore_score,
+						       bool is_render_or_media,
+						       bool is_igpu)
+{
+	return false;
+}
+
+static inline void ringo_gpu_intel_xe_queue_policy(bool is_igpu, bool is_compute,
+						   bool is_low_latency,
+						   u32 *timeslice_us,
+						   u32 *preempt_timeout_us)
+{
 }
 
 #endif /* CONFIG_RINGO_GPU_RS */

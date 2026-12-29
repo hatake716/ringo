@@ -53,6 +53,16 @@ static int __init ringo_gpu_setup_intel_arc_xe(char *str)
 }
 __setup("ringo_gpu.intel_arc_xe=", ringo_gpu_setup_intel_arc_xe);
 
+static int __init ringo_gpu_setup_intel_igpu_boost(char *str)
+{
+	unsigned int val;
+
+	if (!kstrtouint(str, 0, &val))
+		WRITE_ONCE(ringo_gpu_intel_igpu_boost, val ? 1 : 0);
+	return 1;
+}
+__setup("ringo_gpu.intel_igpu_boost=", ringo_gpu_setup_intel_igpu_boost);
+
 static int __init ringo_gpu_setup_nvidia_backend(char *str)
 {
 	if (!strcmp(str, "nova") || !strcmp(str, "1"))
@@ -189,6 +199,80 @@ u8 ringo_gpu_vram_bo_priority(bool is_kernel_bo, bool is_discardable,
 }
 EXPORT_SYMBOL_GPL(ringo_gpu_vram_bo_priority);
 
+u8 ringo_gpu_bo_priority_ex(bool is_kernel_bo, bool is_discardable,
+			    bool is_vram_domain, u64 size_bytes,
+			    u8 bore_score, bool is_igpu)
+{
+	return ringo_gpu_rs_bo_priority_ex(is_kernel_bo, is_discardable,
+					   is_vram_domain, size_bytes,
+					   bore_score, is_igpu);
+}
+EXPORT_SYMBOL_GPL(ringo_gpu_bo_priority_ex);
+
+bool ringo_gpu_has_intel_igpu(void)
+{
+	return ringo_gpu_rs_has_intel_igpu();
+}
+EXPORT_SYMBOL_GPL(ringo_gpu_has_intel_igpu);
+
+int ringo_gpu_intel_i915_priority(int base_prio, u8 bore_score)
+{
+	return ringo_gpu_rs_intel_i915_priority(base_prio, bore_score);
+}
+EXPORT_SYMBOL_GPL(ringo_gpu_intel_i915_priority);
+
+u64 ringo_gpu_intel_i915_busywait_ns(u64 base_ns, u8 bore_score)
+{
+	return ringo_gpu_rs_intel_i915_busywait_ns(base_ns, bore_score);
+}
+EXPORT_SYMBOL_GPL(ringo_gpu_intel_i915_busywait_ns);
+
+bool ringo_gpu_intel_i915_should_waitboost(u8 bore_score, bool already_started)
+{
+	return ringo_gpu_rs_intel_i915_should_waitboost(bore_score,
+							already_started);
+}
+EXPORT_SYMBOL_GPL(ringo_gpu_intel_i915_should_waitboost);
+
+void ringo_gpu_intel_rps_defaults(bool is_igpu, u8 *up_out, u8 *down_out)
+{
+	ringo_gpu_rs_intel_rps_defaults(is_igpu, up_out, down_out);
+}
+EXPORT_SYMBOL_GPL(ringo_gpu_intel_rps_defaults);
+
+void ringo_gpu_intel_rps_ei_us(bool is_igpu, int power_mode,
+			       u32 *ei_up_out, u32 *ei_down_out)
+{
+	ringo_gpu_rs_intel_rps_ei_us(is_igpu, power_mode, ei_up_out, ei_down_out);
+}
+EXPORT_SYMBOL_GPL(ringo_gpu_intel_rps_ei_us);
+
+u32 ringo_gpu_intel_llc_ring_freq(u32 gpu_freq, u32 min_ring_freq,
+				  u32 max_gpu_freq, u32 max_ia_mhz)
+{
+	return ringo_gpu_rs_intel_llc_ring_freq(gpu_freq, min_ring_freq,
+						max_gpu_freq, max_ia_mhz);
+}
+EXPORT_SYMBOL_GPL(ringo_gpu_intel_llc_ring_freq);
+
+bool ringo_gpu_intel_xe_low_latency_hint(u8 bore_score, bool is_render_or_media,
+					 bool is_igpu)
+{
+	return ringo_gpu_rs_intel_xe_low_latency(bore_score, is_render_or_media,
+						 is_igpu);
+}
+EXPORT_SYMBOL_GPL(ringo_gpu_intel_xe_low_latency_hint);
+
+void ringo_gpu_intel_xe_queue_policy(bool is_igpu, bool is_compute,
+				     bool is_low_latency,
+				     u32 *timeslice_us,
+				     u32 *preempt_timeout_us)
+{
+	ringo_gpu_rs_intel_xe_queue_policy(is_igpu, is_compute, is_low_latency,
+					   timeslice_us, preempt_timeout_us);
+}
+EXPORT_SYMBOL_GPL(ringo_gpu_intel_xe_queue_policy);
+
 /* ---- Sysctls (`kernel.ringo_gpu_*`) ------------------------------------- */
 
 #ifdef CONFIG_SYSCTL
@@ -262,6 +346,15 @@ static struct ctl_table ringo_gpu_sysctls[] = {
 		.extra2		= SYSCTL_ONE,
 	},
 	{
+		.procname	= "ringo_gpu_intel_igpu_boost",
+		.data		= &ringo_gpu_intel_igpu_boost,
+		.maxlen		= sizeof(u8),
+		.mode		= 0644,
+		.proc_handler	= proc_dou8vec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
+	{
 		.procname	= "ringo_gpu_nvidia_backend",
 		.data		= &ringo_gpu_nvidia_backend,
 		.maxlen		= sizeof(u8),
@@ -315,7 +408,7 @@ static int ringo_gpu_proc_show(struct seq_file *m, void *v)
 	spin_unlock_irqrestore(&ringo_gpu_reg_lock, flags);
 
 	seq_printf(m,
-		   "# ringo-gpu-rs %s sched=%u bore_boost=%u interactive_us=%u heavy_us=%u strict_gen=%u intel_arc_xe=%u nvidia_backend=%s\n",
+		   "# ringo-gpu-rs %s sched=%u bore_boost=%u interactive_us=%u heavy_us=%u strict_gen=%u intel_arc_xe=%u intel_igpu_boost=%u has_intel_igpu=%u nvidia_backend=%s\n",
 		   RINGO_GPU_VERSION,
 		   READ_ONCE(ringo_gpu_sched_enable),
 		   READ_ONCE(ringo_gpu_bore_boost),
@@ -323,14 +416,18 @@ static int ringo_gpu_proc_show(struct seq_file *m, void *v)
 		   READ_ONCE(ringo_gpu_heavy_us),
 		   READ_ONCE(ringo_gpu_strict_gen),
 		   READ_ONCE(ringo_gpu_intel_arc_xe),
+		   READ_ONCE(ringo_gpu_intel_igpu_boost),
+		   ringo_gpu_rs_has_intel_igpu() ? 1 : 0,
 		   ringo_gpu_rs_nvidia_mode_name(nv_mode));
 	seq_printf(m,
-		   "# stats jobs=%llu interactive_boosts=%llu heavy_dampens=%llu vram_boosts=%llu vram_bulk_demotes=%llu probes_tier1=%llu probes_compat=%llu probes_yielded=%llu probes_rejected=%llu\n",
+		   "# stats jobs=%llu interactive_boosts=%llu heavy_dampens=%llu vram_boosts=%llu vram_bulk_demotes=%llu intel_igpu_boosts=%llu intel_igpu_rps_boosts=%llu probes_tier1=%llu probes_compat=%llu probes_yielded=%llu probes_rejected=%llu\n",
 		   stats.jobs_scheduled,
 		   stats.interactive_boosts,
 		   stats.heavy_dampens,
 		   stats.vram_boosts,
 		   stats.vram_bulk_demotes,
+		   stats.intel_igpu_boosts,
+		   stats.intel_igpu_rps_boosts,
 		   stats.probes_accepted_tier1,
 		   stats.probes_accepted_compat,
 		   stats.probes_yielded,

@@ -46,6 +46,7 @@ struct bore_io_queue_data {
 	unsigned int latency_buckets[BORE_IO_DISCARD_OTHER][BORE_IO_LATENCY_BUCKETS];
 	unsigned long latency_timeout[BORE_IO_DISCARD_OTHER];
 	int domain_p99[BORE_IO_DISCARD_OTHER];
+	int prev_domain_p99[BORE_IO_DISCARD_OTHER];
 };
 
 struct bore_io_hctx_data {
@@ -157,14 +158,17 @@ static void bore_io_timer_fn(struct timer_list *t)
 	for (d = 0; d < BORE_IO_DISCARD_OTHER; d++) {
 		int p99 = bore_io_calc_p99(bqd, d);
 
-		if (p99 >= 0)
+		if (p99 >= 0) {
+			bqd->prev_domain_p99[d] = bqd->domain_p99[d];
 			bqd->domain_p99[d] = p99;
+		}
 		if (d == BORE_IO_INTERACTIVE_READ && bqd->domain_p99[d] >= 4)
 			iread_bad = true;
 	}
 
 	for (d = 0; d < BORE_IO_DISCARD_OTHER; d++) {
 		int p99 = bqd->domain_p99[d];
+		int prev_p99 = bqd->prev_domain_p99[d];
 		u32 cur_d, next_d;
 
 		if (p99 < 0 && !iread_bad)
@@ -172,6 +176,7 @@ static void bore_io_timer_fn(struct timer_list *t)
 		cur_d = bqd->domain_tokens[d].sb.depth;
 		next_d = ringo_io_rs_adjust_depth(d, cur_d,
 						  p99 >= 0 ? (u32)p99 : 0,
+						  prev_p99 >= 0 ? (u32)prev_p99 : (p99 >= 0 ? (u32)p99 : 0),
 						  iread_bad);
 		bore_io_resize_domain(bqd, d, next_d);
 	}
@@ -227,8 +232,10 @@ static void *bore_io_alloc_sched_data(struct request_queue *q)
 			goto err_lat;
 		}
 	}
-	for (i = 0; i < BORE_IO_DISCARD_OTHER; i++)
+	for (i = 0; i < BORE_IO_DISCARD_OTHER; i++) {
 		bqd->domain_p99[i] = -1;
+		bqd->prev_domain_p99[i] = -1;
+	}
 	return bqd;
 
 err_lat:
