@@ -8,7 +8,9 @@
 //! - Both one-shot auto-arrange (removes all gaps in reading order) and continuous
 //!   `auto_arrange` mode (packed vs. free sparse cells with 1-to-1 swap).
 //! - Automatic frequently-used app ordering (`LauncherArrangeMode::FrequentlyUsed`)
-//!   synced live with `$XDG_STATE_HOME/ringo/spotlight-app-usage.json`.
+//!   synced live with `$XDG_STATE_HOME/ringo/spotlight-app-usage.json`, and automatic
+//!   alphabetical / Japanese gojuon (`あいうえお順`) ordering
+//!   (`LauncherArrangeMode::Alphabetical`) synced live with installed apps.
 
 use gtk::prelude::*;
 use ringo_common::color::icons8_accent_palette;
@@ -278,7 +280,7 @@ impl LauncherGridMetrics {
         let pad_x = LAUNCHER_PAD;
         let pad_top = LAUNCHER_PAD;
         let pad_bottom = LAUNCHER_PAD;
-        let compact_header = cw < 240.0 || ch < 180.0;
+        let compact_header = cw < 280.0 || ch < 180.0;
         let header_h = 16.0 + ((ch - 100.0) / 160.0).clamp(0.0, 1.0) * 8.0;
         let header_gap = 2.0 + ((ch - 100.0) / 80.0).clamp(0.0, 1.0) * 2.0;
         let pager_h = if !has_pager {
@@ -639,12 +641,681 @@ fn is_favorite(id: &str, favorites: &[String]) -> bool {
     favorites.iter().any(|f| f.eq_ignore_ascii_case(id))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum CollatePrimary {
+    Separator(u8),
+    Number(u64),
+    Latin(u8),
+    Kana(u8),
+    LongMarkFallback,
+    Other(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CollateKey {
+    primary: Vec<CollatePrimary>,
+    secondary: Vec<u8>,
+    tertiary: Vec<u8>,
+}
+
+const KANJI_COMPOUND_READINGS: &[(&str, &str)] = &[
+    // Ringo & standard Linux/desktop Japanese app compounds (longest-prefix matched)
+    ("印刷", "いんさつ"),
+    ("仮想", "かそう"),
+    ("画像", "がぞう"),
+    ("写真", "しゃしん"),
+    ("地図", "ちず"),
+    ("電卓", "でんたく"),
+    ("設定", "せってい"),
+    ("管理", "かんり"),
+    ("共有", "きょうゆう"),
+    ("記憶", "きおく"),
+    ("移行", "いこう"),
+    ("世界時計", "せかいどけい"),
+    ("時計", "とけい"),
+    ("天気予報", "てんきよほう"),
+    ("天気", "てんき"),
+    ("音楽", "おんがく"),
+    ("動画", "どうが"),
+    ("映像", "えいぞう"),
+    ("音声", "おんせい"),
+    ("端末", "たんまつ"),
+    ("計算機", "けいさんき"),
+    ("文書作成", "ぶんしょさくせい"),
+    ("文書", "ぶんしょ"),
+    ("文字", "もじ"),
+    ("辞書", "じしょ"),
+    ("翻訳", "ほんやく"),
+    ("編集", "へんしゅう"),
+    ("録画", "ろくが"),
+    ("録音", "ろくおん"),
+    ("撮影", "さつえい"),
+    ("画面", "がめん"),
+    ("壁紙", "かべがみ"),
+    ("音量", "おんりょう"),
+    ("電源", "でんげん"),
+    ("電池", "でんち"),
+    ("監視", "かんし"),
+    ("同期", "どうき"),
+    ("更新", "こうしん"),
+    ("情報", "じょうほう"),
+    ("入力", "にゅうりょく"),
+    ("日本語", "にほんご"),
+    ("英語", "えいご"),
+    ("連絡先", "れんらくさき"),
+    ("予定表", "よていひょう"),
+    ("予定", "よてい"),
+    ("日記", "にっき"),
+    ("手帳", "てちょう"),
+    ("付箋", "ふせん"),
+    ("書庫", "しょこ"),
+    ("圧縮", "あっしゅく"),
+    ("展開", "てんかい"),
+    ("復元", "ふくげん"),
+    ("検索", "けんさく"),
+    ("外観", "がいかん"),
+    ("拡張", "かくちょう"),
+    ("接続", "せつぞく"),
+    ("通信", "つうしん"),
+    ("無線", "むせん"),
+    ("有線", "ゆうせん"),
+    ("周辺機器", "しゅうへんきき"),
+    ("照明", "しょうめい"),
+    ("冷却", "れいきゃく"),
+    ("制御", "せいぎょ"),
+    ("調整", "ちょうせい"),
+    ("保守", "ほしゅ"),
+    ("整理", "せいり"),
+    ("掃除", "そうじ"),
+    ("診断", "しんだん"),
+    ("統計", "とうけい"),
+    ("履歴", "りれき"),
+    ("株価", "かぶか"),
+    ("表計算", "ひょうけいさん"),
+    ("図形描画", "ずけいびょうが"),
+    ("数式", "すうしき"),
+    ("描画", "びょうが"),
+    ("設計", "せっけい"),
+    ("開発", "かいはつ"),
+    ("暗号", "あんごう"),
+    ("証明書", "しょうめいしょ"),
+    ("再生", "さいせい"),
+    ("配信", "はいしん"),
+    ("字幕", "じまく"),
+    ("電子書籍", "でんししょせき"),
+    ("読書", "どくしょ"),
+    ("漫画", "まんが"),
+    ("楽譜", "がくふ"),
+    ("作曲", "さっきょく"),
+    ("変換", "へんかん"),
+    ("解析", "かいせき"),
+    ("比較", "ひかく"),
+    ("計測", "けいそく"),
+    ("測定", "そくてい"),
+    ("学習", "がくしゅう"),
+    ("電話", "でんわ"),
+    ("会議", "かいぎ"),
+    ("通話", "つうわ"),
+    ("通知", "つうち"),
+    ("自動", "じどう"),
+    ("手動", "しゅどう"),
+    ("標準", "ひょうじゅん"),
+    ("簡易", "かんい"),
+    ("詳細", "しょうさい"),
+    ("新規", "しんき"),
+    ("保存", "ほぞん"),
+    ("削除", "さくじょ"),
+    ("追加", "ついか"),
+    ("変更", "へんこう"),
+    ("移動", "いどう"),
+    ("起動", "きどう"),
+    ("終了", "しゅうりょう"),
+    ("表示", "ひょうじ"),
+    ("閲覧", "えつらん"),
+    ("作成", "さくせい"),
+    ("確認", "かくにん"),
+    ("一覧", "いちらん"),
+    ("案内", "あんない"),
+    ("支援", "しえん"),
+    ("補助", "ほじょ"),
+    ("使用量", "しようりょう"),
+    ("容量", "ようりょう"),
+    ("速度", "そくど"),
+    ("性能", "せいのう"),
+    ("省電力", "しょうでんりょく"),
+    ("安全", "あんぜん"),
+    ("保護", "ほご"),
+    ("言語", "げんご"),
+    ("地域", "ちいき"),
+    ("時刻", "じこく"),
+    ("書体", "しょたい"),
+    ("配色", "はいしょく"),
+    ("透明", "とうめい"),
+    ("林檎", "りんご"),
+    ("日々", "ひび"),
+    ("人々", "ひとびと"),
+    ("様々", "さまざま"),
+];
+
+const SINGLE_KANJI_READINGS: &[(char, &str)] = &[
+    ('鍵', "かぎ"),
+    ('電', "でん"),
+    ('図', "ず"),
+    ('音', "おと"),
+    ('画', "が"),
+    ('書', "しょ"),
+    ('新', "しん"),
+    ('旧', "きゅう"),
+    ('大', "だい"),
+    ('小', "しょう"),
+    ('全', "ぜん"),
+    ('自', "じ"),
+    ('手', "て"),
+    ('表', "ひょう"),
+    ('色', "いろ"),
+    ('光', "ひかり"),
+    ('星', "ほし"),
+    ('空', "そら"),
+    ('海', "うみ"),
+    ('山', "やま"),
+    ('花', "はな"),
+    ('木', "き"),
+    ('水', "みず"),
+    ('火', "ひ"),
+    ('金', "きん"),
+    ('日', "にち"),
+    ('月', "つき"),
+    ('年', "ねん"),
+    ('時', "じ"),
+    ('字', "じ"),
+    ('語', "ご"),
+    ('文', "ぶん"),
+    ('数', "すう"),
+    ('式', "しき"),
+    ('版', "はん"),
+    ('窓', "まど"),
+    ('箱', "はこ"),
+    ('鏡', "かがみ"),
+    ('紙', "かみ"),
+    ('本', "ほん"),
+    ('筆', "ふで"),
+    ('暦', "こよみ"),
+    ('林', "はやし"),
+    ('森', "もり"),
+    ('桜', "さくら"),
+    ('雪', "ゆき"),
+    ('雨', "あめ"),
+    ('風', "かぜ"),
+    ('雲', "くも"),
+    ('虹', "にじ"),
+    ('猫', "ねこ"),
+    ('犬', "いぬ"),
+    ('鳥', "とり"),
+    ('魚', "さかな"),
+    ('龍', "りゅう"),
+];
+
+fn kana_vowel(base: u8) -> Option<u8> {
+    match base {
+        0..=34 => Some(base % 5),
+        35 => Some(0),             // や -> あ
+        36 => Some(2),             // ゆ -> う
+        37 => Some(4),             // よ -> お
+        38..=42 => Some(base - 38), // ら..ろ -> 0..4
+        43 => Some(0),             // わ -> あ
+        44 => Some(1),             // ゐ -> い
+        45 => Some(3),             // ゑ -> え
+        46 => Some(4),             // を -> お
+        _ => None,                 // ん (47)
+    }
+}
+
+fn can_take_dakuten(base: u8) -> bool {
+    base == 2 || matches!(base, 5..=19 | 25..=29 | 43..=46)
+}
+
+fn can_take_handakuten(base: u8) -> bool {
+    matches!(base, 25..=29)
+}
+
+fn fullwidth_kana_info(ch: char) -> Option<(u8, u8, u8)> {
+    let cp = ch as u32;
+    let (norm_cp, tertiary) = match cp {
+        0x3041..=0x3096 => (cp, 0u8),
+        0x30A1..=0x30F6 => (cp - 0x60, 1u8),
+        0x30F7 => return Some((43, 2, 1)), // ヷ
+        0x30F8 => return Some((44, 2, 1)), // ヸ
+        0x30F9 => return Some((45, 2, 1)), // ヹ
+        0x30FA => return Some((46, 2, 1)), // ヺ
+        _ => return None,
+    };
+    let (base, sec) = match norm_cp {
+        0x3041 => (0, 1),  // ぁ
+        0x3042 => (0, 0),  // あ
+        0x3043 => (1, 1),  // ぃ
+        0x3044 => (1, 0),  // い
+        0x3045 => (2, 1),  // ぅ
+        0x3046 => (2, 0),  // う
+        0x3047 => (3, 1),  // ぇ
+        0x3048 => (3, 0),  // え
+        0x3049 => (4, 1),  // ぉ
+        0x304A => (4, 0),  // お
+        0x304B => (5, 0),  // か
+        0x304C => (5, 2),  // が
+        0x304D => (6, 0),  // き
+        0x304E => (6, 2),  // ぎ
+        0x304F => (7, 0),  // く
+        0x3050 => (7, 2),  // ぐ
+        0x3051 => (8, 0),  // け
+        0x3052 => (8, 2),  // げ
+        0x3053 => (9, 0),  // こ
+        0x3054 => (9, 2),  // ご
+        0x3055 => (10, 0), // さ
+        0x3056 => (10, 2), // ざ
+        0x3057 => (11, 0), // し
+        0x3058 => (11, 2), // じ
+        0x3059 => (12, 0), // す
+        0x305A => (12, 2), // ず
+        0x305B => (13, 0), // せ
+        0x305C => (13, 2), // ぜ
+        0x305D => (14, 0), // そ
+        0x305E => (14, 2), // ぞ
+        0x305F => (15, 0), // た
+        0x3060 => (15, 2), // だ
+        0x3061 => (16, 0), // ち
+        0x3062 => (16, 2), // ぢ
+        0x3063 => (17, 1), // っ
+        0x3064 => (17, 0), // つ
+        0x3065 => (17, 2), // づ
+        0x3066 => (18, 0), // て
+        0x3067 => (18, 2), // で
+        0x3068 => (19, 0), // と
+        0x3069 => (19, 2), // ど
+        0x306A => (20, 0), // な
+        0x306B => (21, 0), // に
+        0x306C => (22, 0), // ぬ
+        0x306D => (23, 0), // ね
+        0x306E => (24, 0), // の
+        0x306F => (25, 0), // は
+        0x3070 => (25, 2), // ば
+        0x3071 => (25, 3), // ぱ
+        0x3072 => (26, 0), // ひ
+        0x3073 => (26, 2), // び
+        0x3074 => (26, 3), // ぴ
+        0x3075 => (27, 0), // ふ
+        0x3076 => (27, 2), // ぶ
+        0x3077 => (27, 3), // ぷ
+        0x3078 => (28, 0), // へ
+        0x3079 => (28, 2), // べ
+        0x307A => (28, 3), // ぺ
+        0x307B => (29, 0), // ほ
+        0x307C => (29, 2), // ぼ
+        0x307D => (29, 3), // ぽ
+        0x307E => (30, 0), // ま
+        0x307F => (31, 0), // み
+        0x3080 => (32, 0), // む
+        0x3081 => (33, 0), // め
+        0x3082 => (34, 0), // も
+        0x3083 => (35, 1), // ゃ
+        0x3084 => (35, 0), // や
+        0x3085 => (36, 1), // ゅ
+        0x3086 => (36, 0), // ゆ
+        0x3087 => (37, 1), // ょ
+        0x3088 => (37, 0), // よ
+        0x3089 => (38, 0), // ら
+        0x308A => (39, 0), // り
+        0x308B => (40, 0), // る
+        0x308C => (41, 0), // れ
+        0x308D => (42, 0), // ろ
+        0x308E => (43, 1), // ゎ
+        0x308F => (43, 0), // わ
+        0x3090 => (44, 0), // ゐ
+        0x3091 => (45, 0), // ゑ
+        0x3092 => (46, 0), // を
+        0x3093 => (47, 0), // ん
+        0x3094 => (2, 2),  // ゔ
+        0x3095 => (5, 1),  // ゕ
+        0x3096 => (8, 1),  // ゖ
+        _ => return None,
+    };
+    Some((base, sec, tertiary))
+}
+
+fn halfwidth_kana_info(ch: char) -> Option<(u8, u8)> {
+    let (base, sec) = match ch {
+        'ｦ' => (46, 0),
+        'ｧ' => (0, 1),
+        'ｨ' => (1, 1),
+        'ｩ' => (2, 1),
+        'ｪ' => (3, 1),
+        'ｫ' => (4, 1),
+        'ｬ' => (35, 1),
+        'ｭ' => (36, 1),
+        'ｮ' => (37, 1),
+        'ｯ' => (17, 1),
+        'ｱ' => (0, 0),
+        'ｲ' => (1, 0),
+        'ｳ' => (2, 0),
+        'ｴ' => (3, 0),
+        'ｵ' => (4, 0),
+        'ｶ' => (5, 0),
+        'ｷ' => (6, 0),
+        'ｸ' => (7, 0),
+        'ｹ' => (8, 0),
+        'ｺ' => (9, 0),
+        'ｻ' => (10, 0),
+        'ｼ' => (11, 0),
+        'ｽ' => (12, 0),
+        'ｾ' => (13, 0),
+        'ｿ' => (14, 0),
+        'ﾀ' => (15, 0),
+        'ﾁ' => (16, 0),
+        'ﾂ' => (17, 0),
+        'ﾃ' => (18, 0),
+        'ﾄ' => (19, 0),
+        'ﾅ' => (20, 0),
+        'ﾆ' => (21, 0),
+        'ﾇ' => (22, 0),
+        'ﾈ' => (23, 0),
+        'ﾉ' => (24, 0),
+        'ﾊ' => (25, 0),
+        'ﾋ' => (26, 0),
+        'ﾌ' => (27, 0),
+        'ﾍ' => (28, 0),
+        'ﾎ' => (29, 0),
+        'ﾏ' => (30, 0),
+        'ﾐ' => (31, 0),
+        'ﾑ' => (32, 0),
+        'ﾒ' => (33, 0),
+        'ﾓ' => (34, 0),
+        'ﾔ' => (35, 0),
+        'ﾕ' => (36, 0),
+        'ﾖ' => (37, 0),
+        'ﾗ' => (38, 0),
+        'ﾘ' => (39, 0),
+        'ﾙ' => (40, 0),
+        'ﾚ' => (41, 0),
+        'ﾛ' => (42, 0),
+        'ﾜ' => (43, 0),
+        'ﾝ' => (47, 0),
+        _ => return None,
+    };
+    Some((base, sec))
+}
+
+fn fold_latin_char(ch: char) -> Option<(u8, u8, u8)> {
+    match ch {
+        'a'..='z' => Some((ch as u8, 0, 0)),
+        'A'..='Z' => Some(((ch as u8) - b'A' + b'a', 0, 1)),
+        'ａ'..='ｚ' => Some((((ch as u32) - ('ａ' as u32)) as u8 + b'a', 0, 2)),
+        'Ａ'..='Ｚ' => Some((((ch as u32) - ('Ａ' as u32)) as u8 + b'a', 0, 3)),
+        'À'..='Å' => Some((b'a', 1, 1)),
+        'à'..='å' => Some((b'a', 1, 0)),
+        'Ç' => Some((b'c', 1, 1)),
+        'ç' => Some((b'c', 1, 0)),
+        'È'..='Ë' => Some((b'e', 1, 1)),
+        'è'..='ë' => Some((b'e', 1, 0)),
+        'Ì'..='Ï' => Some((b'i', 1, 1)),
+        'ì'..='ï' => Some((b'i', 1, 0)),
+        'Ñ' => Some((b'n', 1, 1)),
+        'ñ' => Some((b'n', 1, 0)),
+        'Ò'..='Ö' | 'Ø' => Some((b'o', 1, 1)),
+        'ò'..='ö' | 'ø' => Some((b'o', 1, 0)),
+        'Ù'..='Ü' => Some((b'u', 1, 1)),
+        'ù'..='ü' => Some((b'u', 1, 0)),
+        'Ý' | 'Ÿ' => Some((b'y', 1, 1)),
+        'ý' | 'ÿ' => Some((b'y', 1, 0)),
+        _ => None,
+    }
+}
+
+fn digit_value(ch: char) -> Option<(u64, bool)> {
+    match ch {
+        '0'..='9' => Some(((ch as u32 - '0' as u32) as u64, false)),
+        '０'..='９' => Some(((ch as u32 - '０' as u32) as u64, true)),
+        _ => None,
+    }
+}
+
+fn push_collate_token(
+    key: &mut CollateKey,
+    p: CollatePrimary,
+    sec: u8,
+    tert: u8,
+) {
+    key.primary.push(p);
+    key.secondary.push(sec);
+    key.tertiary.push(tert);
+}
+
+fn emit_kana_reading(
+    reading: &str,
+    tertiary_override: Option<u8>,
+    key: &mut CollateKey,
+    last_kana: &mut Option<(u8, Option<u8>)>,
+) {
+    for ch in reading.chars() {
+        if let Some((base, sec, tert)) = fullwidth_kana_info(ch) {
+            push_collate_token(
+                key,
+                CollatePrimary::Kana(base),
+                sec,
+                tertiary_override.unwrap_or(tert),
+            );
+            *last_kana = Some((base, kana_vowel(base)));
+        }
+    }
+}
+
+fn app_name_sort_key(name: &str) -> CollateKey {
+    let trimmed = name.trim();
+    let mut key = CollateKey {
+        primary: Vec::with_capacity(trimmed.len()),
+        secondary: Vec::with_capacity(trimmed.len()),
+        tertiary: Vec::with_capacity(trimmed.len()),
+    };
+    let mut last_kana: Option<(u8, Option<u8>)> = None;
+    let mut idx = 0usize;
+    let bytes_len = trimmed.len();
+
+    while idx < bytes_len {
+        let rest = &trimmed[idx..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        let step = ch.len_utf8();
+
+        // 1. Whitespace (collapse consecutive whitespace into a single Separator(0))
+        if ch.is_whitespace() {
+            last_kana = None;
+            if !matches!(key.primary.last(), Some(CollatePrimary::Separator(0))) {
+                push_collate_token(&mut key, CollatePrimary::Separator(0), 0, 0);
+            }
+            idx += step;
+            continue;
+        }
+
+        // 2. Natural numbers (ASCII or full-width consecutive digits)
+        if let Some((first_d, first_fw)) = digit_value(ch) {
+            last_kana = None;
+            let mut val = first_d;
+            let mut digits = 1u8;
+            let mut has_fw = first_fw;
+            let mut end = idx + step;
+            while end < bytes_len {
+                if let Some((next_ch, (d, fw))) = trimmed[end..]
+                    .chars()
+                    .next()
+                    .and_then(|c| digit_value(c).map(|v| (c, v)))
+                {
+                    val = val.saturating_mul(10).saturating_add(d);
+                    digits = digits.saturating_add(1);
+                    has_fw |= fw;
+                    end += next_ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            push_collate_token(
+                &mut key,
+                CollatePrimary::Number(val),
+                digits,
+                if has_fw { 2 } else { 0 },
+            );
+            idx = end;
+            continue;
+        }
+
+        // 3. Latin letters (ASCII, full-width, Latin-1 diacritics + NFD combining accents)
+        if let Some((ascii_lower, mut sec, tert)) = fold_latin_char(ch) {
+            last_kana = None;
+            let mut end = idx + step;
+            while end < bytes_len {
+                if let Some(next_ch) = trimmed[end..].chars().next() {
+                    if ('\u{0300}'..='\u{036F}').contains(&next_ch) {
+                        sec = 1;
+                        end += next_ch.len_utf8();
+                        continue;
+                    }
+                }
+                break;
+            }
+            push_collate_token(&mut key, CollatePrimary::Latin(ascii_lower), sec, tert);
+            idx = end;
+            continue;
+        }
+
+        // 4. Full-width Hiragana / Katakana (including NFD combining dakuten/handakuten)
+        if let Some((base, mut sec, tert)) = fullwidth_kana_info(ch) {
+            let mut end = idx + step;
+            if sec == 0 {
+                if let Some(next_ch) = trimmed[end..].chars().next() {
+                    if (next_ch == '\u{3099}' || next_ch == '\u{FF9E}') && can_take_dakuten(base) {
+                        sec = 2;
+                        end += next_ch.len_utf8();
+                    } else if (next_ch == '\u{309A}' || next_ch == '\u{FF9F}')
+                        && can_take_handakuten(base)
+                    {
+                        sec = 3;
+                        end += next_ch.len_utf8();
+                    }
+                }
+            }
+            push_collate_token(&mut key, CollatePrimary::Kana(base), sec, tert);
+            last_kana = Some((base, kana_vowel(base)));
+            idx = end;
+            continue;
+        }
+
+        // 5. Half-width Katakana (combining trailing half-width ﾞ/ﾟ or NFD marks)
+        if let Some((base, mut sec)) = halfwidth_kana_info(ch) {
+            let mut end = idx + step;
+            if sec == 0 {
+                if let Some(next_ch) = trimmed[end..].chars().next() {
+                    if (next_ch == '\u{FF9E}' || next_ch == '\u{3099}') && can_take_dakuten(base) {
+                        sec = 2;
+                        end += next_ch.len_utf8();
+                    } else if (next_ch == '\u{FF9F}' || next_ch == '\u{309A}')
+                        && can_take_handakuten(base)
+                    {
+                        sec = 3;
+                        end += next_ch.len_utf8();
+                    }
+                }
+            }
+            push_collate_token(&mut key, CollatePrimary::Kana(base), sec, 2);
+            last_kana = Some((base, kana_vowel(base)));
+            idx = end;
+            continue;
+        }
+
+        // 6. Prolonged sound mark (`ー` / `ｰ`) resolves to preceding kana's vowel row per JIS X 4061
+        if ch == 'ー' || ch == 'ｰ' {
+            let tert = if ch == 'ｰ' { 2 } else { 1 };
+            if let Some((_, Some(vowel_base))) = last_kana {
+                push_collate_token(&mut key, CollatePrimary::Kana(vowel_base), 4, tert);
+                last_kana = Some((vowel_base, Some(vowel_base)));
+            } else {
+                push_collate_token(&mut key, CollatePrimary::LongMarkFallback, 0, tert);
+                last_kana = None;
+            }
+            idx += step;
+            continue;
+        }
+
+        // 7. Kana iteration marks (`ゝ`/`ヽ` unvoiced, `ゞ`/`ヾ` voiced)
+        if matches!(ch, 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ') {
+            let tert = if matches!(ch, 'ヽ' | 'ヾ') { 1 } else { 0 };
+            let mut voiced = matches!(ch, 'ゞ' | 'ヾ');
+            let mut end = idx + step;
+            if !voiced {
+                if let Some(next_ch) = trimmed[end..].chars().next() {
+                    if next_ch == '\u{3099}' || next_ch == '\u{FF9E}' {
+                        voiced = true;
+                        end += next_ch.len_utf8();
+                    }
+                }
+            }
+            if let Some((prev_base, _)) = last_kana {
+                let sec = if voiced && can_take_dakuten(prev_base) {
+                    2
+                } else {
+                    0
+                };
+                push_collate_token(&mut key, CollatePrimary::Kana(prev_base), sec, tert);
+                last_kana = Some((prev_base, kana_vowel(prev_base)));
+            } else {
+                push_collate_token(&mut key, CollatePrimary::Other(ch as u32), 0, 0);
+            }
+            idx = end;
+            continue;
+        }
+
+        // 8. Kanji compounds (longest prefix match) and single-kanji readings
+        if let Some((compound, reading)) = KANJI_COMPOUND_READINGS
+            .iter()
+            .filter(|(k, _)| rest.starts_with(k))
+            .max_by_key(|(k, _)| k.len())
+        {
+            emit_kana_reading(reading, Some(3), &mut key, &mut last_kana);
+            idx += compound.len();
+            continue;
+        }
+        if let Some(&(_, reading)) = SINGLE_KANJI_READINGS.iter().find(|&&(k, _)| k == ch) {
+            emit_kana_reading(reading, Some(3), &mut key, &mut last_kana);
+            idx += step;
+            continue;
+        }
+
+        // 9. Standalone combining marks / punctuation / unmapped characters
+        last_kana = None;
+        if !ch.is_alphanumeric() {
+            push_collate_token(&mut key, CollatePrimary::Separator(1), 0, 0);
+        } else {
+            push_collate_token(&mut key, CollatePrimary::Other(ch as u32), 0, 0);
+        }
+        idx += step;
+    }
+
+    key
+}
+
+/// Compares two application display names using alphabetical + natural number +
+/// JIS X 4061 Japanese gojuon (`あいうえお順`) collation with deterministic tie-breaking.
+pub fn cmp_app_display_name(
+    a_name: &str,
+    a_id: &str,
+    b_name: &str,
+    b_id: &str,
+) -> std::cmp::Ordering {
+    app_name_sort_key(a_name)
+        .cmp(&app_name_sort_key(b_name))
+        .then_with(|| a_name.cmp(b_name))
+        .then_with(|| a_id.cmp(b_id))
+}
+
 fn cmp_name(a: &LauncherAppInfo, b: &LauncherAppInfo) -> std::cmp::Ordering {
-    a.name
-        .to_lowercase()
-        .cmp(&b.name.to_lowercase())
-        .then_with(|| a.name.cmp(&b.name))
-        .then_with(|| a.desktop_id.cmp(&b.desktop_id))
+    cmp_app_display_name(&a.name, &a.desktop_id, &b.name, &b.desktop_id)
 }
 
 fn cmp_by_usage(
@@ -721,7 +1392,13 @@ pub fn compute_placed_apps(
         }
         LauncherArrangeMode::Alphabetical => {
             let mut sorted = visible;
-            sorted.sort_by(|a, b| cmp_name(a, b));
+            sorted.sort_by_cached_key(|a| {
+                (
+                    app_name_sort_key(&a.name),
+                    a.name.clone(),
+                    a.desktop_id.clone(),
+                )
+            });
             push_packed(sorted, &mut placed);
         }
         LauncherArrangeMode::Manual if cfg.auto_arrange => {
@@ -1010,7 +1687,13 @@ pub fn sort_apps_once(
     if by_usage {
         visible.sort_by(|a, b| cmp_by_usage(a, b, usage_scores, favorites));
     } else {
-        visible.sort_by(|a, b| cmp_name(a, b));
+        visible.sort_by_cached_key(|a| {
+            (
+                app_name_sort_key(&a.name),
+                a.name.clone(),
+                a.desktop_id.clone(),
+            )
+        });
     }
     cfg.arrange_mode = LauncherArrangeMode::Manual;
     cfg.ordered_apps = visible.into_iter().map(|a| a.desktop_id.clone()).collect();
@@ -1220,7 +1903,7 @@ struct LauncherCardRuntime {
     icon_paintables: HashMap<String, gdk::Paintable>,
     icon_cache_scale: i32,
     icon_cache_gen: u64,
-    last_header_key: Option<(i32, bool, bool, bool)>,
+    last_header_key: Option<(i32, bool, bool, LauncherArrangeMode)>,
     last_pager_key: Option<(usize, usize, usize)>,
     initialized: bool,
     is_resizing: bool,
@@ -1231,6 +1914,7 @@ struct LauncherCardRuntime {
     header: gtk::Box,
     title_lbl: gtk::Label,
     freq_btn: gtk::Button,
+    alpha_btn: gtk::Button,
     align_btn: gtk::Button,
     grid_fixed: gtk::Fixed,
     drop_guide: gtk::DrawingArea,
@@ -1306,9 +1990,11 @@ fn find_tile_at(tiles: &[LiveTile], x: f64, y: f64) -> Option<usize> {
 
 fn sync_header_controls(rt: &mut LauncherCardRuntime) {
     let header_h = rt.metrics.header_h.round() as i32;
-    let is_freq = rt.cfg.arrange_mode == LauncherArrangeMode::FrequentlyUsed;
-    let hide_chips = rt.card_w < 130.0;
-    let key = (header_h, rt.metrics.compact_header, hide_chips, is_freq);
+    let mode = rt.cfg.arrange_mode;
+    let is_freq = mode == LauncherArrangeMode::FrequentlyUsed;
+    let is_alpha = mode == LauncherArrangeMode::Alphabetical;
+    let hide_chips = rt.card_w < 140.0;
+    let key = (header_h, rt.metrics.compact_header, hide_chips, mode);
     if rt.last_header_key == Some(key) {
         return;
     }
@@ -1316,33 +2002,45 @@ fn sync_header_controls(rt: &mut LauncherCardRuntime) {
 
     rt.header.set_size_request(-1, header_h);
     rt.freq_btn.set_visible(!hide_chips);
+    rt.alpha_btn.set_visible(!hide_chips);
     rt.align_btn.set_visible(!hide_chips);
 
-    let title_text = if hide_chips {
-        if is_freq { "よく使う" } else { "アプリ" }
-    } else {
-        match (is_freq, rt.metrics.compact_header) {
-            (true, true) => "よく使う",
-            (true, false) => "よく使うアプリ",
-            (false, true) => "アプリ",
-            (false, false) => "アプリランチャー",
+    let title_text = match (mode, hide_chips, rt.metrics.compact_header) {
+        (LauncherArrangeMode::FrequentlyUsed, true, _)
+        | (LauncherArrangeMode::FrequentlyUsed, false, true) => "よく使う",
+        (LauncherArrangeMode::FrequentlyUsed, false, false) => "よく使うアプリ",
+        (LauncherArrangeMode::Alphabetical, true, _) => "A-Z・あ",
+        (LauncherArrangeMode::Alphabetical, false, true) => "名前順",
+        (LauncherArrangeMode::Alphabetical, false, false) => "アプリ (A-Z・あ)",
+        (LauncherArrangeMode::Manual, true, _) | (LauncherArrangeMode::Manual, false, true) => {
+            "アプリ"
         }
+        (LauncherArrangeMode::Manual, false, false) => "アプリランチャー",
     };
     rt.title_lbl.set_text(title_text);
 
     if rt.metrics.compact_header {
         rt.freq_btn.set_label("★");
+        rt.alpha_btn.set_label("あ");
         rt.freq_btn.add_css_class("compact");
+        rt.alpha_btn.add_css_class("compact");
         rt.align_btn.add_css_class("compact");
     } else {
         rt.freq_btn.set_label("★ よく使う");
+        rt.alpha_btn.set_label("A-Z・あ");
         rt.freq_btn.remove_css_class("compact");
+        rt.alpha_btn.remove_css_class("compact");
         rt.align_btn.remove_css_class("compact");
     }
     if is_freq {
         rt.freq_btn.add_css_class("active");
     } else {
         rt.freq_btn.remove_css_class("active");
+    }
+    if is_alpha {
+        rt.alpha_btn.add_css_class("active");
+    } else {
+        rt.alpha_btn.remove_css_class("active");
     }
 }
 
@@ -2080,7 +2778,7 @@ pub fn build_app_launcher_card_content(
         compute_responsive_layout(&apps, &cfg, card_w, card_h, &usage_scores, &favorites);
 
     // Header row: non-interactive title (so dragging the title moves the widget frame)
-    // + interactive action pills (`★ よく使う`, `自動整列`).
+    // + interactive action pills (`★ よく使う`, `A-Z・あ`, `自動整列`).
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     header.add_css_class("ringo-launcher-header");
     header.set_size_request(-1, metrics.header_h.round() as i32);
@@ -2099,6 +2797,12 @@ pub fn build_app_launcher_card_content(
     freq_btn.set_has_frame(false);
     freq_btn.set_tooltip_text(Some("よく使うアプリを自動で配列"));
     header.append(&freq_btn);
+
+    let alpha_btn = gtk::Button::with_label("A-Z・あ");
+    alpha_btn.add_css_class("ringo-launcher-chip");
+    alpha_btn.set_has_frame(false);
+    alpha_btn.set_tooltip_text(Some("アルファベット順（あいうえお順）に自動で並び替え"));
+    header.append(&alpha_btn);
 
     let align_btn = gtk::Button::from_icon_name("view-grid-symbolic");
     align_btn.add_css_class("ringo-launcher-chip");
@@ -2180,6 +2884,7 @@ pub fn build_app_launcher_card_content(
         header,
         title_lbl,
         freq_btn: freq_btn.clone(),
+        alpha_btn: alpha_btn.clone(),
         align_btn: align_btn.clone(),
         grid_fixed: grid_fixed.clone(),
         drop_guide: drop_guide.clone(),
@@ -2233,23 +2938,49 @@ pub fn build_app_launcher_card_content(
                     LauncherArrangeMode::FrequentlyUsed
                 };
             guard.cfg.current_page = 0;
+            guard.apps = list_launcher_apps();
             guard.usage_scores = load_usage_scores();
             save_launcher_config(&guard.widget_id, &guard.cfg);
             reconcile_launcher_contents(&mut guard, &st_freq, None, true);
         });
     }
 
-    // Header pill: one-shot auto-arrange (packs icons without gaps).
+    // Header pill: toggle automatic alphabetical / Japanese gojuon sorting.
+    {
+        let st_alpha = Rc::clone(&runtime);
+        alpha_btn.connect_clicked(move |_| {
+            let mut guard = st_alpha.borrow_mut();
+            guard.cfg.arrange_mode =
+                if guard.cfg.arrange_mode == LauncherArrangeMode::Alphabetical {
+                    LauncherArrangeMode::Manual
+                } else {
+                    LauncherArrangeMode::Alphabetical
+                };
+            guard.cfg.current_page = 0;
+            guard.apps = list_launcher_apps();
+            save_launcher_config(&guard.widget_id, &guard.cfg);
+            reconcile_launcher_contents(&mut guard, &st_alpha, None, true);
+        });
+    }
+
+    // Header pill: one-shot auto-arrange (packs icons without gaps, or refreshes auto mode).
     {
         let st_align = Rc::clone(&runtime);
         align_btn.connect_clicked(move |_| {
             let mut guard = st_align.borrow_mut();
-            if guard.cfg.arrange_mode == LauncherArrangeMode::FrequentlyUsed {
-                guard.usage_scores = load_usage_scores();
-            } else {
-                let snapshot = guard.layout.clone();
-                auto_arrange_now(&mut guard.cfg, &snapshot);
-                save_launcher_config(&guard.widget_id, &guard.cfg);
+            match guard.cfg.arrange_mode {
+                LauncherArrangeMode::FrequentlyUsed => {
+                    guard.apps = list_launcher_apps();
+                    guard.usage_scores = load_usage_scores();
+                }
+                LauncherArrangeMode::Alphabetical => {
+                    guard.apps = list_launcher_apps();
+                }
+                LauncherArrangeMode::Manual => {
+                    let snapshot = guard.layout.clone();
+                    auto_arrange_now(&mut guard.cfg, &snapshot);
+                    save_launcher_config(&guard.widget_id, &guard.cfg);
+                }
             }
             reconcile_launcher_contents(&mut guard, &st_align, None, true);
         });
@@ -2538,6 +3269,9 @@ pub fn build_app_launcher_card_content(
                 let next_cfg = load_launcher_config(&guard.widget_id);
                 let next_scores = load_usage_scores();
                 if next_cfg != guard.cfg || next_scores != guard.usage_scores {
+                    if next_cfg.arrange_mode != guard.cfg.arrange_mode {
+                        guard.apps = list_launcher_apps();
+                    }
                     guard.cfg = next_cfg;
                     guard.usage_scores = next_scores;
                     reconcile_launcher_contents(&mut guard, &st_lst, None, true);
@@ -3016,5 +3750,235 @@ mod tests {
             }
         }
         assert!(st.ready_to_remove());
+    }
+
+    #[test]
+    fn alphabetical_sort_follows_japanese_gojuon_and_latin_natural_order() {
+        let expected_names = vec![
+            "1Password",
+            "7-Zip",
+            "Adobe Reader 9",
+            "AI 共有記憶",
+            "AMDGPU TOP (GUI)",
+            "AMDGPU TOP (TUI)",
+            "Android Studio",
+            "Android ミラーリング",
+            "Antigravity",
+            "app",
+            "App",
+            "Ａｐｐ",
+            "App 2",
+            "App 10",
+            "Google Chrome",
+            "Googlebook OS",
+            "LibreOffice",
+            "LibreOffice Base",
+            "Qt5 の設定",
+            "Qt6 の設定",
+            "X ビューアー",
+            "XnConvert",
+            "あぷり",
+            "アプリ",
+            "ｱﾌﾟﾘ",
+            "いがく",
+            "印刷の管理",
+            "かあ",
+            "かー",
+            "カーソル",
+            "かい",
+            "カイロ",
+            "かき",
+            "かぎ",
+            "がき",
+            "画像ビューアー",
+            "仮想マシンマネージャー",
+            "ガラス",
+            "カレンダー",
+            "カンリ",
+            "キーボードレイアウトビューアー",
+            "システム管理",
+            "システム設定",
+            "写真",
+            "ソフトウェア",
+            "ターミナル",
+            "タイム",
+            "地図",
+            "テキストエディター",
+            "電卓",
+            "ノッチの設定",
+            "ばあ",
+            "はび",
+            "はんだ",
+            "ばんだ",
+            "ぱんだ",
+            "ファイル共有",
+            "ボトル",
+            "ミュージック",
+            "リモートビューアー",
+        ];
+
+        // Verify strict total order properties across the whole corpus.
+        for (i, a) in expected_names.iter().enumerate() {
+            assert_eq!(
+                cmp_app_display_name(a, "a.desktop", a, "a.desktop"),
+                std::cmp::Ordering::Equal,
+                "reflexivity failed for {a}"
+            );
+            for (j, b) in expected_names.iter().enumerate() {
+                let ord_ab = cmp_app_display_name(a, "x.desktop", b, "y.desktop");
+                let ord_ba = cmp_app_display_name(b, "y.desktop", a, "x.desktop");
+                if i < j {
+                    assert_eq!(
+                        ord_ab,
+                        std::cmp::Ordering::Less,
+                        "expected {a:?} < {b:?}, got {ord_ab:?}"
+                    );
+                    assert_eq!(
+                        ord_ba,
+                        std::cmp::Ordering::Greater,
+                        "antisymmetry failed for {a:?} vs {b:?}"
+                    );
+                } else if i > j {
+                    assert_eq!(
+                        ord_ab,
+                        std::cmp::Ordering::Greater,
+                        "expected {a:?} > {b:?}, got {ord_ab:?}"
+                    );
+                }
+            }
+        }
+
+        // NFD combining dakuten & half-width voiced katakana unify primary weights with NFC.
+        let nfd_ga = "か\u{3099}き";
+        let hw_ga = "ｶﾞｷ";
+        let nfc_ga = "がき";
+        assert_eq!(app_name_sort_key(nfd_ga).primary, app_name_sort_key(nfc_ga).primary);
+        assert_eq!(app_name_sort_key(hw_ga).primary, app_name_sort_key(nfc_ga).primary);
+        assert_eq!(app_name_sort_key(nfd_ga).secondary, app_name_sort_key(nfc_ga).secondary);
+        assert_eq!(app_name_sort_key(hw_ga).secondary, app_name_sort_key(nfc_ga).secondary);
+
+        // Reversed input sorted via compute_placed_apps matches expected order verbatim.
+        let reversed: Vec<LauncherAppInfo> = expected_names
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(idx, name)| LauncherAppInfo {
+                desktop_id: format!("app-{idx:03}.desktop"),
+                name: (*name).to_string(),
+                record: None,
+            })
+            .collect();
+        let cfg = AppLauncherConfig {
+            arrange_mode: LauncherArrangeMode::Alphabetical,
+            ..Default::default()
+        };
+        let metrics = LauncherGridMetrics::compute(1200.0, 800.0, false);
+        let placed = compute_placed_apps(&reversed, &cfg, &metrics, &HashMap::new(), &[]);
+        let sorted_names: Vec<&str> = placed.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(sorted_names, expected_names);
+    }
+
+    #[test]
+    fn alphabetical_auto_sort_updates_with_new_apps_and_switches_to_manual_on_drag() {
+        let mut apps = mk_apps(&[
+            ("term.desktop", "ターミナル"),
+            ("calc.desktop", "電卓"),
+            ("chrome.desktop", "Google Chrome"),
+            ("settings.desktop", "システム設定"),
+        ]);
+        let metrics = LauncherGridMetrics::compute(640.0, 360.0, false);
+        let scores = HashMap::new();
+        let mut cfg = AppLauncherConfig {
+            arrange_mode: LauncherArrangeMode::Alphabetical,
+            auto_arrange: true,
+            ..Default::default()
+        };
+
+        let initial = compute_placed_apps(&apps, &cfg, &metrics, &scores, &[]);
+        assert_eq!(
+            initial
+                .items
+                .iter()
+                .map(|i| i.desktop_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "chrome.desktop",
+                "settings.desktop",
+                "term.desktop",
+                "calc.desktop",
+            ]
+        );
+
+        // Newly installed apps automatically slot into exact alphabetical/gojuon order without config edits.
+        apps.push(LauncherAppInfo {
+            desktop_id: "blender.desktop".to_string(),
+            name: "Blender".to_string(),
+            record: None,
+        });
+        apps.push(LauncherAppInfo {
+            desktop_id: "sysmon.desktop".to_string(),
+            name: "システム管理".to_string(),
+            record: None,
+        });
+        apps.push(LauncherAppInfo {
+            desktop_id: "print.desktop".to_string(),
+            name: "印刷の管理".to_string(),
+            record: None,
+        });
+
+        let updated = compute_placed_apps(&apps, &cfg, &metrics, &scores, &[]);
+        assert_eq!(
+            updated
+                .items
+                .iter()
+                .map(|i| i.desktop_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "blender.desktop",
+                "chrome.desktop",
+                "print.desktop",
+                "sysmon.desktop",
+                "settings.desktop",
+                "term.desktop",
+                "calc.desktop",
+            ]
+        );
+
+        // Dragging an icon while in Alphabetical mode transitions cleanly to Manual preserving sorted base.
+        apply_icon_drop(&mut cfg, &updated, &metrics, "calc.desktop", 0, 1, 0);
+        assert_eq!(cfg.arrange_mode, LauncherArrangeMode::Manual);
+        let after_drag = compute_placed_apps(&apps, &cfg, &metrics, &scores, &[]);
+        assert_eq!(
+            after_drag
+                .items
+                .iter()
+                .map(|i| i.desktop_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "blender.desktop",
+                "calc.desktop",
+                "chrome.desktop",
+                "print.desktop",
+                "sysmon.desktop",
+                "settings.desktop",
+                "term.desktop",
+            ]
+        );
+
+        // One-shot alphabetical sort restores exact gojuon/alphabetical order in Manual mode.
+        sort_apps_once(&mut cfg, &apps, &scores, &[], false);
+        assert_eq!(cfg.arrange_mode, LauncherArrangeMode::Manual);
+        assert_eq!(
+            cfg.ordered_apps,
+            vec![
+                "blender.desktop",
+                "chrome.desktop",
+                "print.desktop",
+                "sysmon.desktop",
+                "settings.desktop",
+                "term.desktop",
+                "calc.desktop",
+            ]
+        );
     }
 }

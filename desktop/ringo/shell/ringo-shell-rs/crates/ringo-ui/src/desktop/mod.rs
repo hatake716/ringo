@@ -1303,6 +1303,31 @@ impl DesktopManager {
             ));
         }
 
+        // Alphabetical / Japanese gojuon auto-ordering toggle
+        {
+            let wid = widget_id.clone();
+            let is_alpha = cfg.arrange_mode == LauncherArrangeMode::Alphabetical;
+            let me = self.clone();
+            entries.push(MenuEntry::action_with_opts(
+                "アルファベット・あいうえお順で自動配列",
+                None,
+                is_alpha,
+                true,
+                false,
+                move || {
+                    let mut next = load_launcher_config(&wid);
+                    next.arrange_mode = if is_alpha {
+                        LauncherArrangeMode::Manual
+                    } else {
+                        LauncherArrangeMode::Alphabetical
+                    };
+                    next.current_page = 0;
+                    save_launcher_config(&wid, &next);
+                    me.inner.widget_editor.refresh_if_visible();
+                },
+            ));
+        }
+
         // Continuous auto-arrange toggle (pack vs free cells)
         {
             let wid = widget_id.clone();
@@ -1350,12 +1375,18 @@ impl DesktopManager {
             let me_u = self.clone();
             let wid_a = widget_id.clone();
             let me_a = self.clone();
+            let wid_f = widget_id.clone();
+            let me_f = self.clone();
+            let wid_m = widget_id.clone();
+            let me_m = self.clone();
             let is_alpha = cfg.arrange_mode == LauncherArrangeMode::Alphabetical;
+            let is_freq = cfg.arrange_mode == LauncherArrangeMode::FrequentlyUsed;
+            let is_manual = cfg.arrange_mode == LauncherArrangeMode::Manual;
             entries.push(MenuEntry::submenu(
                 "並び替え",
                 true,
                 vec![
-                    MenuEntry::action("名前順 (1回整列)", move || {
+                    MenuEntry::action("アルファベット・あいうえお順 (1回整列)", move || {
                         let mut next = load_launcher_config(&wid_n);
                         let apps = list_launcher_apps();
                         let scores = load_usage_scores();
@@ -1374,7 +1405,7 @@ impl DesktopManager {
                     }),
                     MenuEntry::Separator,
                     MenuEntry::action_with_opts(
-                        "名前順 (自動追従)",
+                        "アルファベット・あいうえお順 (自動)",
                         None,
                         is_alpha,
                         true,
@@ -1389,6 +1420,37 @@ impl DesktopManager {
                             next.current_page = 0;
                             save_launcher_config(&wid_a, &next);
                             me_a.inner.widget_editor.refresh_if_visible();
+                        },
+                    ),
+                    MenuEntry::action_with_opts(
+                        "よく使う順 (自動)",
+                        None,
+                        is_freq,
+                        true,
+                        false,
+                        move || {
+                            let mut next = load_launcher_config(&wid_f);
+                            next.arrange_mode = if is_freq {
+                                LauncherArrangeMode::Manual
+                            } else {
+                                LauncherArrangeMode::FrequentlyUsed
+                            };
+                            next.current_page = 0;
+                            save_launcher_config(&wid_f, &next);
+                            me_f.inner.widget_editor.refresh_if_visible();
+                        },
+                    ),
+                    MenuEntry::action_with_opts(
+                        "手動配列",
+                        None,
+                        is_manual,
+                        true,
+                        false,
+                        move || {
+                            let mut next = load_launcher_config(&wid_m);
+                            next.arrange_mode = LauncherArrangeMode::Manual;
+                            save_launcher_config(&wid_m, &next);
+                            me_m.inner.widget_editor.refresh_if_visible();
                         },
                     ),
                 ],

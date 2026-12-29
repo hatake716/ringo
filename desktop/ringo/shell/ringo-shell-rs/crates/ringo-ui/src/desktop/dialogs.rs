@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use crate::app_launcher_widget::{
     auto_arrange_now, compute_responsive_layout, delete_launcher_config, list_launcher_apps,
-    load_launcher_config, load_usage_scores, save_launcher_config, LauncherAppScope,
-    LauncherArrangeMode, LauncherGridMetrics, LAUNCHER_MIN_H, LAUNCHER_MIN_W,
+    load_launcher_config, load_usage_scores, save_launcher_config, sort_apps_once,
+    LauncherAppScope, LauncherArrangeMode, LauncherGridMetrics, LAUNCHER_MIN_H, LAUNCHER_MIN_W,
 };
 use crate::desktop::state::{
     find_free_widget_slot, format_bytes_ja, format_timestamp_ja, rename_item, save_widget_layout,
@@ -1041,23 +1041,61 @@ impl WidgetEditorOverlay {
 
         let lcfg = load_launcher_config(&wid);
 
-        det_box.append(&make_switch_row(
-            "よく使うアプリを自動配列",
-            lcfg.arrange_mode == LauncherArrangeMode::FrequentlyUsed,
-            {
-                let wid_f = wid.clone();
-                move |active| {
-                    let mut cfg = load_launcher_config(&wid_f);
-                    cfg.arrange_mode = if active {
-                        LauncherArrangeMode::FrequentlyUsed
-                    } else {
-                        LauncherArrangeMode::Manual
-                    };
-                    cfg.current_page = 0;
-                    save_launcher_config(&wid_f, &cfg);
-                }
-            },
-        ));
+        let mode_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let mode_lbl = gtk::Label::new(Some("並び順"));
+        mode_lbl.set_xalign(0.0);
+        mode_lbl.set_hexpand(true);
+        let mode_seg = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        mode_seg.add_css_class("ringo-we-seg-group");
+        let mode_btns: Rc<RefCell<Vec<(LauncherArrangeMode, gtk::Button)>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        for (target_mode, label, tip) in [
+            (
+                LauncherArrangeMode::FrequentlyUsed,
+                "よく使う順",
+                "使用頻度順に自動で並び替えます",
+            ),
+            (
+                LauncherArrangeMode::Alphabetical,
+                "A-Z・あいうえお",
+                "アルファベット順（あいうえお順）に自動で並び替えます",
+            ),
+            (
+                LauncherArrangeMode::Manual,
+                "手動",
+                "ドラッグした並び順をそのまま維持します",
+            ),
+        ] {
+            let btn = gtk::Button::with_label(label);
+            btn.add_css_class("ringo-we-seg-btn");
+            btn.set_has_frame(false);
+            btn.set_tooltip_text(Some(tip));
+            set_active_classes(&btn, lcfg.arrange_mode == target_mode);
+            mode_seg.append(&btn);
+            mode_btns.borrow_mut().push((target_mode, btn));
+        }
+        {
+            let btns_all = Rc::clone(&mode_btns);
+            for (target_mode, btn) in mode_btns.borrow().iter() {
+                let wid_m = wid.clone();
+                let target = *target_mode;
+                let btns_c = Rc::clone(&btns_all);
+                btn.connect_clicked(move |_| {
+                    let mut cfg = load_launcher_config(&wid_m);
+                    if cfg.arrange_mode != target {
+                        cfg.arrange_mode = target;
+                        cfg.current_page = 0;
+                        save_launcher_config(&wid_m, &cfg);
+                    }
+                    for (m, b) in btns_c.borrow().iter() {
+                        set_active_classes(b, *m == target);
+                    }
+                });
+            }
+        }
+        mode_row.append(&mode_lbl);
+        mode_row.append(&mode_seg);
+        det_box.append(&mode_row);
 
         det_box.append(&make_switch_row(
             "アイコンを自動で隙間詰め",
@@ -1111,7 +1149,7 @@ impl WidgetEditorOverlay {
         pack_btn.add_css_class("ringo-we-action-btn");
         pack_btn.set_has_frame(false);
         {
-            let wid_p = wid;
+            let wid_p = wid.clone();
             let cur_w_p = cur_w_rc;
             let cur_h_p = cur_h_rc;
             pack_btn.connect_clicked(move |_| {
@@ -1131,7 +1169,28 @@ impl WidgetEditorOverlay {
                 save_launcher_config(&wid_p, &cfg);
             });
         }
+        let sort_alpha_once_btn = gtk::Button::with_label("A-Z・あで1回整列");
+        sort_alpha_once_btn.add_css_class("ringo-we-action-btn");
+        sort_alpha_once_btn.set_has_frame(false);
+        sort_alpha_once_btn.set_tooltip_text(Some(
+            "現在のアプリをアルファベット順（あいうえお順）に並び替えて手動モードにします",
+        ));
+        {
+            let wid_sa = wid;
+            let btns_sa = Rc::clone(&mode_btns);
+            sort_alpha_once_btn.connect_clicked(move |_| {
+                let mut cfg = load_launcher_config(&wid_sa);
+                let apps = list_launcher_apps();
+                let scores = load_usage_scores();
+                sort_apps_once(&mut cfg, &apps, &scores, &[], false);
+                save_launcher_config(&wid_sa, &cfg);
+                for (m, b) in btns_sa.borrow().iter() {
+                    set_active_classes(b, *m == LauncherArrangeMode::Manual);
+                }
+            });
+        }
         act_row.append(&pack_btn);
+        act_row.append(&sort_alpha_once_btn);
         det_box.append(&act_row);
 
         revealer.set_child(Some(&det_box));
