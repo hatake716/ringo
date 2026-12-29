@@ -28,6 +28,7 @@ use snix_store::path_info::PathInfo;
 use snix_store::pathinfoservice::PathInfoService;
 use url::Url;
 
+use crate::diagnostics::{RnixError, combine_build_exit_codes, exit_code_for_error, report_error};
 use crate::runtime::{
     CommonOpts, EvalOutputMode, RnixRuntime, format_eval_errors, print_missing_paths_summary,
     sign_nix_fingerprint, try_parse_common_flag, value_as_string,
@@ -309,13 +310,24 @@ pub fn run_nix_build(args: &[String]) -> io::Result<()> {
     }
 
     let mut link_idx = 0usize;
+    let mut combined_exit: u8 = 0;
+    let mut failed_count: usize = 0;
     let targets: Vec<(StorePath, Option<Vec<nix_compat::derivation::OutputName>>)> = drv_paths
         .iter()
         .map(|d| (d.clone(), None))
         .collect();
     let realized_list = rt.realize_drvs_batch(&targets, check);
     for res in realized_list {
-        let outputs = res?;
+        let outputs = match res {
+            Ok(v) => v,
+            Err(e) if opts.keep_going => {
+                let _ = report_error(&e);
+                combined_exit = combine_build_exit_codes(combined_exit, exit_code_for_error(&e));
+                failed_count += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         for (out_name, out_sp) in outputs {
             if let Some(ref base) = out_link {
                 let link = if out_name.as_str() == "out" {
@@ -331,6 +343,10 @@ pub fn run_nix_build(args: &[String]) -> io::Result<()> {
                 link_idx += 1;
             }
         }
+    }
+
+    if failed_count > 0 {
+        return Err(RnixError::combined_build_failure(combined_exit, failed_count));
     }
 
     Ok(())
@@ -663,10 +679,24 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
                         .collect();
 
                 let mut link_idx = 0usize;
+                let mut combined_exit: u8 = 0;
+                let mut failed_count: usize = 0;
                 for item in items {
                     match item {
                         RealiseItem::Drv(idx) => {
-                            let outputs = drv_results[idx].take().expect("unique drv idx")?;
+                            let outputs = match drv_results[idx].take().expect("unique drv idx") {
+                                Ok(v) => v,
+                                Err(e) if opts.keep_going => {
+                                    let _ = report_error(&e);
+                                    combined_exit = combine_build_exit_codes(
+                                        combined_exit,
+                                        exit_code_for_error(&e),
+                                    );
+                                    failed_count += 1;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            };
                             for (_name, out_sp) in outputs {
                                 if let Some(ref root_base) = add_root {
                                     let link = numbered_link(root_base, link_idx);
@@ -681,7 +711,18 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
                             }
                         }
                         RealiseItem::Opaque(sp) => {
-                            rt.realize_store_path(&sp)?;
+                            if let Err(e) = rt.realize_store_path(&sp) {
+                                if opts.keep_going {
+                                    let _ = report_error(&e);
+                                    combined_exit = combine_build_exit_codes(
+                                        combined_exit,
+                                        exit_code_for_error(&e),
+                                    );
+                                    failed_count += 1;
+                                    continue;
+                                }
+                                return Err(e);
+                            }
                             if let Some(ref root_base) = add_root {
                                 let link = numbered_link(root_base, link_idx);
                                 link_idx += 1;
@@ -694,6 +735,9 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
                             println!("{}", sp.to_absolute_path());
                         }
                     }
+                }
+                if failed_count > 0 {
+                    return Err(RnixError::combined_build_failure(combined_exit, failed_count));
                 }
             }
         }

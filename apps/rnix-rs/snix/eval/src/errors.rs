@@ -779,9 +779,22 @@ impl Error {
         Some(label.into())
     }
 
+    /// Return the innermost error after unwrapping `NativeError`/`BytecodeError` chains.
+    pub fn innermost(&self) -> &Self {
+        let mut cur = self;
+        loop {
+            match &cur.kind {
+                ErrorKind::NativeError { err, .. } | ErrorKind::BytecodeError(err) => {
+                    cur = err.as_ref();
+                }
+                _ => return cur,
+            }
+        }
+    }
+
     /// Return the unique error code for this variant which can be
     /// used to refer users to documentation.
-    fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self.kind {
             ErrorKind::CatchableError(CatchableErrorKind::Throw(_)) => "E001",
             ErrorKind::Abort(_) => "E002",

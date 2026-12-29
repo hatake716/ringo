@@ -35,6 +35,7 @@ use crate::classic::{
     add_path_to_local_store_with_mode, compute_path_hash_with_mode,
     export_closure_to_binary_cache_with_options, format_nix_hash, numbered_link,
 };
+use crate::diagnostics::{RnixError, combine_build_exit_codes, exit_code_for_error, report_error};
 use crate::runtime::{
     CommonOpts, EvalOutputMode, RnixRuntime, format_attr_selector, format_eval_errors,
     print_missing_paths_summary, sign_nix_fingerprint, try_parse_common_flag, value_as_string,
@@ -704,9 +705,20 @@ fn cmd_build(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
 
     let mut json_entries = Vec::new();
     let mut link_idx = 0usize;
+    let mut combined_exit: u8 = 0;
+    let mut failed_count: usize = 0;
     let realized_list = rt.realize_drvs_batch(&targets, rebuild);
     for ((drv_sp, _req_outs), res) in targets.iter().zip(realized_list.into_iter()) {
-        let outputs = res?;
+        let outputs = match res {
+            Ok(v) => v,
+            Err(e) if opts.keep_going => {
+                let _ = report_error(&e);
+                combined_exit = combine_build_exit_codes(combined_exit, exit_code_for_error(&e));
+                failed_count += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let mut out_map = serde_json::Map::new();
         for (out_name, out_sp) in &outputs {
             out_map.insert(
@@ -733,6 +745,10 @@ fn cmd_build(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
             "drvPath": drv_sp.to_absolute_path(),
             "outputs": out_map,
         }));
+    }
+
+    if failed_count > 0 {
+        return Err(RnixError::combined_build_failure(combined_exit, failed_count));
     }
 
     if json_out {
@@ -3536,7 +3552,7 @@ fn cmd_flake_check(
             Ok(ts) => ts,
             Err(err_msg) => {
                 if opts.keep_going {
-                    eprintln!("error: {err_msg}");
+                    let _ = report_error(&io::Error::other(err_msg.clone()));
                     collected_errors.push(err_msg);
                     continue;
                 }
@@ -3628,7 +3644,7 @@ fn cmd_flake_check(
                         }
                     } else if let Some(ref err_msg) = rec.error {
                         if opts.keep_going {
-                            eprintln!("error: {err_msg}");
+                            let _ = report_error(&io::Error::other(err_msg.clone()));
                             collected_errors.push(err_msg.clone());
                         } else {
                             return Err(io::Error::other(err_msg.clone()));
@@ -3638,7 +3654,7 @@ fn cmd_flake_check(
 
                 if let Some(eval_err) = resp.eval_error {
                     if opts.keep_going {
-                        eprintln!("error: {eval_err}");
+                        let _ = report_error(&io::Error::other(eval_err.clone()));
                         collected_errors.push(eval_err);
                         if let FlakeCheckTarget::AttrItems {
                             ref names,
@@ -3704,8 +3720,14 @@ fn cmd_flake_check(
             .collect::<io::Result<Vec<_>>>()?;
         if let Err(e) = realize_flake_check_drvs(rt, &check_sps, opts.keep_going) {
             if opts.keep_going {
-                eprintln!("error: {e}");
+                let _ = report_error(&e);
                 collected_errors.push(e.to_string());
+                if !is_build_err_only(&collected_errors) {
+                    return Err(io::Error::other(
+                        "some errors were encountered during the evaluation",
+                    ));
+                }
+                return Err(e);
             } else {
                 return Err(e);
             }
@@ -3741,11 +3763,15 @@ fn realize_flake_check_drvs(
     let targets: Vec<(StorePath, Option<Vec<OutputName>>)> =
         check_sps.iter().map(|sp| (sp.clone(), None)).collect();
     let results = rt.realize_drvs_batch(&targets, false);
+    let mut combined_exit: u8 = 0;
+    let mut failed_count: usize = 0;
     let mut first_err: Option<io::Error> = None;
     for res in results {
         if let Err(e) = res {
             if keep_going {
-                eprintln!("error: {e}");
+                let _ = report_error(&e);
+                combined_exit = combine_build_exit_codes(combined_exit, exit_code_for_error(&e));
+                failed_count += 1;
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -3754,10 +3780,27 @@ fn realize_flake_check_drvs(
             }
         }
     }
+    if failed_count > 1 {
+        return Err(RnixError::combined_build_failure(combined_exit, failed_count));
+    }
     if let Some(e) = first_err {
         return Err(e);
     }
     Ok(())
+}
+
+fn is_build_err_only(errs: &[String]) -> bool {
+    errs.len() == 1
+        || errs.iter().all(|s| {
+            let l = s.to_ascii_lowercase();
+            l.contains("builder for ")
+                || l.contains("build of '")
+                || l.contains("builds failed")
+                || l.contains("build failed")
+                || l.contains("hash mismatch")
+                || l.contains("timed out")
+                || l.contains("may not be deterministic")
+        })
 }
 
 fn print_flake_show_tree(v: &JsonValue, prefix: &str) {
@@ -4358,7 +4401,9 @@ fn cmd_repl(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
                     scopes.push(format!("({})", resolved.eval_expr));
                     println!("Loaded flake {}", flake_s.trim());
                 }
-                Err(e) => eprintln!("error: {e}"),
+                Err(e) => {
+                    let _ = report_error(&e);
+                }
             }
             continue;
         }
@@ -4417,7 +4462,9 @@ fn cmd_repl(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
                                                 println!("  {n} -> {}", o.to_absolute_path());
                                             }
                                         }
-                                        Err(e) => eprintln!("build error: {e}"),
+                                        Err(e) => {
+                                            let _ = report_error(&e);
+                                        }
                                     }
                                 }
                             }
@@ -4427,8 +4474,12 @@ fn cmd_repl(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
                     }
                 }
             }
-            Ok(res) => eprintln!("{}", format_eval_errors(&res)),
-            Err(e) => eprintln!("error: {e}"),
+            Ok(res) => {
+                let _ = report_error(&format_eval_errors(&res));
+            }
+            Err(e) => {
+                let _ = report_error(&e);
+            }
         }
     }
     Ok(())
@@ -4519,6 +4570,7 @@ pub fn run_nix_daemon(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
         fallback: rt.config.fallback,
         allow_local_builds: rt.config.max_jobs > 0,
         narinfo_cache_negative_ttl: rt.config.narinfo_cache_negative_ttl,
+        build_timeout: rt.config.timeout,
     };
     let daemon_io = Arc::new(nix_daemon::SnixDaemon::with_local_store_concurrency(
         rt.local_store.clone(),

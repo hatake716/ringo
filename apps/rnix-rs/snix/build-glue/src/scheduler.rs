@@ -21,7 +21,7 @@ use nix_compat::{
 };
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
-use snix_build::buildservice::{BuildService, BuildUpdate};
+use snix_build::buildservice::{BuildFailure, BuildService, BuildUpdate};
 use snix_castore::{
     Node,
     blob_engine::BlobEngine,
@@ -321,6 +321,8 @@ pub struct SchedulerConfig {
     pub allow_local_builds: bool,
     /// Negative `.narinfo` cache TTL in seconds (`0` disables negative caching).
     pub narinfo_cache_negative_ttl: u64,
+    /// Per-derivation build timeout in seconds (`0` disables build timeout).
+    pub build_timeout: u64,
 }
 
 impl Default for SchedulerConfig {
@@ -334,6 +336,7 @@ impl Default for SchedulerConfig {
             fallback: true,
             allow_local_builds: true,
             narinfo_cache_negative_ttl: 3600,
+            build_timeout: 0,
         }
     }
 }
@@ -1445,91 +1448,123 @@ impl BuildScheduler {
         let mut pending_local_outputs: Vec<(usize, std::path::PathBuf, Arc<dyn std::any::Any + Send + Sync>)> =
             Vec::new();
         let mut build_updates = self.build_service.do_build(build_request);
+        let mut tail_lines: VecDeque<String> = VecDeque::with_capacity(10);
+        let mut partial_line = String::new();
 
-        while let Some(build_update) = build_updates.next().await {
-            match build_update {
-                BuildUpdate::ProducedOutput {
-                    node,
-                    idx,
-                    refscan_needles,
-                } => {
-                    let i = usize::try_from(idx)
-                        .map_err(|_| io::Error::other("invalid idx"))?;
-                    let output_path = output_paths
-                        .get(i)
-                        .ok_or_else(|| std::io::Error::other("invalid idx"))?;
-                    let output_name = output_entries
-                        .get(i)
-                        .map(|(n, _)| n.clone())
-                        .unwrap_or_else(OutputName::out);
+        let timeout_duration = (cfg.build_timeout > 0)
+            .then(|| std::time::Duration::from_secs(cfg.build_timeout));
+        let drain_fut = async {
+            while let Some(build_update) = build_updates.next().await {
+                match build_update {
+                    BuildUpdate::ProducedOutput {
+                        node,
+                        idx,
+                        refscan_needles,
+                    } => {
+                        let i = usize::try_from(idx)
+                            .map_err(|_| io::Error::other("invalid idx"))?;
+                        let output_path = output_paths
+                            .get(i)
+                            .ok_or_else(|| std::io::Error::other("invalid idx"))?;
+                        let output_name = output_entries
+                            .get(i)
+                            .map(|(n, _)| n.clone())
+                            .unwrap_or_else(OutputName::out);
 
-                    // ensure we only receive each ProducedOutput once.
-                    if produced_outputs
-                        .iter()
-                        .any(|e| e.output_path == *output_path)
-                    {
-                        return Err(io::Error::other("received output multiple times"));
+                        // ensure we only receive each ProducedOutput once.
+                        if produced_outputs
+                            .iter()
+                            .any(|e| e.output_path == *output_path)
+                        {
+                            return Err(io::Error::other("received output multiple times"));
+                        }
+
+                        let mut references = Vec::with_capacity(refscan_needles.len());
+                        for needle_idx in refscan_needles {
+                            let ref_sp = *refs_per_path
+                                .get(output_path)
+                                .ok_or(std::io::Error::other("invalid output"))?
+                                .get(needle_idx as usize)
+                                .ok_or(std::io::Error::other("invalid needle_idx"))?;
+                            references.push(ref_sp.to_owned());
+                        }
+                        // Produce references sorted by name for consistency with nix narinfos
+                        references.sort();
+                        references.dedup();
+
+                        let (nar_size, nar_sha256) = self
+                            .nar_calculation_service
+                            .calculate_nar(&node)
+                            .await
+                            .map_err(io::Error::other)?;
+
+                        produced_outputs.push(ProducedOutput {
+                            output_name,
+                            output_path: output_path.clone(),
+                            payload: OutputPayload::Castore(node),
+                            references,
+                            nar_size,
+                            nar_sha256,
+                        });
                     }
-
-                    let mut references = Vec::with_capacity(refscan_needles.len());
-                    for needle_idx in refscan_needles {
-                        let ref_sp = *refs_per_path
-                            .get(output_path)
-                            .ok_or(std::io::Error::other("invalid output"))?
-                            .get(needle_idx as usize)
-                            .ok_or(std::io::Error::other("invalid needle_idx"))?;
-                        references.push(ref_sp.to_owned());
+                    BuildUpdate::ProducedLocalOutput {
+                        host_path,
+                        idx,
+                        _sandbox_guard,
+                    } => {
+                        let i = usize::try_from(idx)
+                            .map_err(|_| io::Error::other("invalid idx"))?;
+                        let output_path = output_paths
+                            .get(i)
+                            .ok_or_else(|| std::io::Error::other("invalid idx"))?;
+                        if produced_outputs
+                            .iter()
+                            .any(|e| e.output_path == *output_path)
+                            || pending_local_outputs.iter().any(|(prev_i, _, _)| *prev_i == i)
+                        {
+                            return Err(io::Error::other("received output multiple times"));
+                        }
+                        pending_local_outputs.push((i, host_path, _sandbox_guard));
                     }
-                    // Produce references sorted by name for consistency with nix narinfos
-                    references.sort();
-                    references.dedup();
-
-                    let (nar_size, nar_sha256) = self
-                        .nar_calculation_service
-                        .calculate_nar(&node)
-                        .await
-                        .map_err(io::Error::other)?;
-
-                    produced_outputs.push(ProducedOutput {
-                        output_name,
-                        output_path: output_path.clone(),
-                        payload: OutputPayload::Castore(node),
-                        references,
-                        nar_size,
-                        nar_sha256,
-                    });
-                }
-                BuildUpdate::ProducedLocalOutput {
-                    host_path,
-                    idx,
-                    _sandbox_guard,
-                } => {
-                    let i = usize::try_from(idx)
-                        .map_err(|_| io::Error::other("invalid idx"))?;
-                    let output_path = output_paths
-                        .get(i)
-                        .ok_or_else(|| std::io::Error::other("invalid idx"))?;
-                    if produced_outputs
-                        .iter()
-                        .any(|e| e.output_path == *output_path)
-                        || pending_local_outputs.iter().any(|(prev_i, _, _)| *prev_i == i)
-                    {
-                        return Err(io::Error::other("received output multiple times"));
+                    BuildUpdate::ProducedStdout(stdout) | BuildUpdate::ProducedStderr(stdout) => {
+                        let text = String::from_utf8_lossy(&stdout);
+                        record_build_log_tail(&mut tail_lines, &mut partial_line, &text);
+                        if cfg.print_build_logs {
+                            eprint!("{text}");
+                        } else {
+                            warn!(stdout=%text, "update");
+                        }
                     }
-                    pending_local_outputs.push((i, host_path, _sandbox_guard));
-                }
-                BuildUpdate::ProducedStdout(stdout) | BuildUpdate::ProducedStderr(stdout) => {
-                    let text = String::from_utf8_lossy(&stdout);
-                    if cfg.print_build_logs {
-                        eprint!("{text}");
-                    } else {
-                        warn!(stdout=%text, "update");
+                    BuildUpdate::BuildFailure(build_failure) => {
+                        flush_build_log_tail(&mut tail_lines, &mut partial_line);
+                        return Err(format_build_failure(
+                            drv_path,
+                            build_failure,
+                            &tail_lines,
+                            cfg.print_build_logs,
+                        ));
                     }
-                }
-                BuildUpdate::BuildFailure(build_failure) => {
-                    return Err(io::Error::other(build_failure));
                 }
             }
+            Ok::<(), io::Error>(())
+        };
+
+        if let Some(limit) = timeout_duration {
+            match tokio::time::timeout(limit, drain_fut).await {
+                Ok(res) => res?,
+                Err(_elapsed) => {
+                    drop(build_updates);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "build of '{drv_path}' timed out after {} seconds",
+                            cfg.build_timeout
+                        ),
+                    ));
+                }
+            }
+        } else {
+            drain_fut.await?;
         }
 
         // Scan and hash all local outputs concurrently, sharing the compiled ReferencePattern
@@ -2204,6 +2239,73 @@ fn resolve_check_token(
         return Some(sp);
     }
     StorePath::from_bytes(token.as_bytes()).ok()
+}
+
+const MAX_BUILD_LOG_TAIL_LINES: usize = 10;
+
+fn push_tail_line(tail: &mut VecDeque<String>, line: &str) {
+    let trimmed = line.trim_end_matches('\r');
+    if trimmed.is_empty() {
+        return;
+    }
+    if tail.len() == MAX_BUILD_LOG_TAIL_LINES {
+        tail.pop_front();
+    }
+    tail.push_back(trimmed.to_string());
+}
+
+fn record_build_log_tail(tail: &mut VecDeque<String>, partial: &mut String, chunk: &str) {
+    for part in chunk.split_inclusive('\n') {
+        if let Some(line) = part.strip_suffix('\n') {
+            if partial.is_empty() {
+                push_tail_line(tail, line);
+            } else {
+                partial.push_str(line);
+                push_tail_line(tail, partial);
+                partial.clear();
+            }
+        } else {
+            partial.push_str(part);
+        }
+    }
+}
+
+fn flush_build_log_tail(tail: &mut VecDeque<String>, partial: &mut String) {
+    if !partial.is_empty() {
+        push_tail_line(tail, partial);
+        partial.clear();
+    }
+}
+
+fn format_build_failure(
+    drv_path: &StorePath,
+    failure: BuildFailure,
+    tail_lines: &VecDeque<String>,
+    logs_already_printed: bool,
+) -> io::Error {
+    match failure {
+        BuildFailure::NonzeroExitCode { exit_code } => {
+            let mut msg = format!("builder for '{drv_path}' failed with exit code {exit_code};");
+            if !logs_already_printed && !tail_lines.is_empty() {
+                msg.push_str(&format!("\n       last {} log lines:", tail_lines.len()));
+                for line in tail_lines {
+                    msg.push_str("\n       > ");
+                    msg.push_str(line);
+                }
+            }
+            io::Error::other(msg)
+        }
+        BuildFailure::TimedOut { timeout_secs } => io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("build of '{drv_path}' timed out after {timeout_secs} seconds"),
+        ),
+        BuildFailure::MissingOutput { output } => io::Error::other(format!(
+            "builder for '{drv_path}' failed to produce output path '{output}'"
+        )),
+        BuildFailure::Other { message } => {
+            io::Error::other(format!("build of '{drv_path}' failed: {message}"))
+        }
+    }
 }
 
 /// Enforce Nix's `allowedReferences`, `disallowedReferences`, `allowedRequisites`,

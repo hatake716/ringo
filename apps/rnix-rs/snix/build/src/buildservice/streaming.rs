@@ -51,7 +51,7 @@ where
         let exit_code = exit_code.unwrap_or(1);
         if exit_code != 0 {
             warn!(exit_code=%exit_code, "build failed");
-            Err(BuildFailure::NonzeroExitCode)?;
+            Err(BuildFailure::NonzeroExitCode { exit_code })?;
         }
 
         let mut tasks : FuturesUnordered<_> = (expected_outputs.into_iter().enumerate().map(|(idx, o)| {
@@ -108,7 +108,7 @@ where
         let exit_code = exit_code.unwrap_or(1);
         if exit_code != 0 {
             warn!(exit_code=%exit_code, "build failed");
-            Err(BuildFailure::NonzeroExitCode)?;
+            Err(BuildFailure::NonzeroExitCode { exit_code })?;
         }
 
         let mut resolved = Vec::with_capacity(expected_outputs.len());

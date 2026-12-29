@@ -181,7 +181,7 @@ class RingoInstallerTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertIn("1.5.1", ver_proc.stdout)
+        self.assertIn("1.5.2", ver_proc.stdout)
 
         cpu_proc = subprocess.run(
             [str(bin_path), "--check-cpu"],
@@ -475,10 +475,16 @@ class RingoInstallerTests(unittest.TestCase):
             self.assertFalse((pc_fw / dropped_rel).exists(), f"unexpected bloated firmware: {dropped_rel}")
 
         # Confirm installer invokes SSD direct netinstall (--store local?root=/mnt) without --flake-src
+        # and propagates selected locale (LANG/LC_ALL) for RNIX localized error diagnostics.
         system_rs = (INSTALLER_CRATE / "src" / "system.rs").read_text(encoding="utf-8")
         self.assertIn('"--no-channel-copy"', system_rs)
         self.assertIn('"local?root=/mnt"', system_rs)
         self.assertIn('"--store"', system_rs)
+        self.assertIn('install_locale = if ja { "ja_JP.UTF-8" } else { "en_US.UTF-8" }', system_rs)
+        self.assertIn('.env("LC_ALL", install_locale)', system_rs)
+        self.assertTrue(
+            (REPO_ROOT / "apps" / "rnix-rs" / "snix" / "cli" / "rnix" / "src" / "diagnostics.rs").is_file()
+        )
         iso_nix = (REPO_ROOT / "installer" / "iso.nix").read_text(encoding="utf-8")
         self.assertNotIn("--flake-src", iso_nix)
         self.assertNotIn("preseededStorePaths", iso_nix)

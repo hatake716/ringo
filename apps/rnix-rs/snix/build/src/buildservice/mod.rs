@@ -67,8 +67,10 @@ impl From<BuildFailure> for BuildUpdate {
 
 #[derive(thiserror::Error, Debug)]
 pub enum BuildFailure {
-    #[error("nonzero exit code")]
-    NonzeroExitCode,
+    #[error("builder failed with exit code {exit_code}")]
+    NonzeroExitCode { exit_code: i32 },
+    #[error("build timed out after {timeout_secs} seconds")]
+    TimedOut { timeout_secs: u64 },
     #[error("not all outputs produced, missing: {}", .output)]
     MissingOutput { output: String },
     #[error("other error: {}", .message)]

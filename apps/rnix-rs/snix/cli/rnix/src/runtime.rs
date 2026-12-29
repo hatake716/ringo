@@ -31,6 +31,7 @@ use snix_store::utils::{ServiceUrlsMemory, construct_services};
 use url::Url;
 
 use crate::daemon_client::{DaemonClient, DaemonPathInfoService};
+use crate::diagnostics::{RnixError, VERIFY_CORRUPTED};
 
 unsafe extern "C" {
     fn mi_collect(force: bool);
@@ -350,6 +351,7 @@ impl RnixRuntime {
             fallback: config.fallback,
             allow_local_builds: config.max_jobs > 0,
             narinfo_cache_negative_ttl: config.narinfo_cache_negative_ttl,
+            build_timeout: config.timeout,
         });
 
         Ok(Self {
@@ -610,7 +612,8 @@ impl RnixRuntime {
                 let keyed = match daemon.build_paths_with_results(&dps, mode).await {
                     Ok(v) => v,
                     Err(e) => {
-                        let msg = e.to_string();
+                        let wrapped = RnixError::from_build_error(None, &e);
+                        let msg = wrapped.to_string();
                         return targets
                             .iter()
                             .map(|_| Err(io::Error::new(e.kind(), msg.clone())))
@@ -627,9 +630,11 @@ impl RnixRuntime {
                         | BuildStatus::ResolvesToAlreadyValid => {}
                         other => {
                             let msg = String::from_utf8_lossy(&kr.result.error_msg);
-                            out_results.push(Err(io::Error::other(format!(
-                                "build of '{drv_path}' failed ({other:?}): {msg}"
-                            ))));
+                            out_results.push(Err(RnixError::from_build_status(
+                                &drv_path.to_absolute_path(),
+                                other,
+                                &msg,
+                            )));
                             continue;
                         }
                     }
@@ -718,7 +723,8 @@ impl RnixRuntime {
             let mut out_results = Vec::with_capacity(targets.len());
             for ((drv_path, requested_outputs), res) in targets.iter().zip(batch_res.into_iter()) {
                 let mapped: io::Result<Vec<(OutputName, StorePath)>> = async {
-                    let _built = res?;
+                    let _built = res
+                        .map_err(|e| RnixError::from_build_error(Some(&drv_path.to_absolute_path()), &e))?;
                     let drv = self.store_io.scheduler.load_derivation(drv_path).await?;
                     let mut result = Vec::new();
                     match requested_outputs.as_deref() {
@@ -792,7 +798,27 @@ impl RnixRuntime {
                 } else {
                     BuildMode::Normal
                 };
-                daemon.build_paths(&[dp], mode).await?;
+                let keyed = daemon
+                    .build_paths_with_results(&[dp], mode)
+                    .await
+                    .map_err(|e| RnixError::from_build_error(Some(&drv_path.to_absolute_path()), &e))?;
+                if let Some(kr) = keyed.into_iter().next() {
+                    use nix_compat::nix_daemon::types::BuildStatus;
+                    match kr.result.status {
+                        BuildStatus::Built
+                        | BuildStatus::Substituted
+                        | BuildStatus::AlreadyValid
+                        | BuildStatus::ResolvesToAlreadyValid => {}
+                        other => {
+                            let msg = String::from_utf8_lossy(&kr.result.error_msg);
+                            return Err(RnixError::from_build_status(
+                                &drv_path.to_absolute_path(),
+                                other,
+                                &msg,
+                            ));
+                        }
+                    }
+                }
 
                 let out_map: BTreeMap<OutputName, StorePath> =
                     match daemon.query_derivation_output_map(drv_path).await {
@@ -859,7 +885,8 @@ impl RnixRuntime {
                 .store_io
                 .scheduler
                 .realize_derivation_outputs_metadata_for(drv_path, req_set.as_ref(), check_mode)
-                .await?;
+                .await
+                .map_err(|e| RnixError::from_build_error(Some(&drv_path.to_absolute_path()), &e))?;
             let mut result = Vec::new();
             match requested_outputs {
                 Some(names) if !names.is_empty() => {
@@ -1034,7 +1061,10 @@ impl RnixRuntime {
                 .tokio_rt
                 .block_on(daemon.verify_store(check_contents, false))?;
             if has_errors {
-                return Err(io::Error::other("store verification failed"));
+                return Err(RnixError::store_verify(
+                    VERIFY_CORRUPTED,
+                    "store verification failed",
+                ));
             }
             return Ok(());
         }
@@ -1048,7 +1078,10 @@ impl RnixRuntime {
             eprintln!("path '{}' was modified!", p.to_absolute_path());
         }
         if !res.missing_paths.is_empty() || !res.corrupted_paths.is_empty() {
-            return Err(io::Error::other("store verification failed"));
+            return Err(RnixError::store_verify(
+                VERIFY_CORRUPTED,
+                "store verification failed",
+            ));
         }
         Ok(())
     }
@@ -1269,17 +1302,9 @@ pub fn print_missing_paths_summary(summary: &MissingPathsSummary) {
     }
 }
 
-/// Format all evaluation errors nicely to stderr and return an `io::Error`.
+/// Format all evaluation errors with C++ Nix codes and OS-language diagnostic guidance.
 pub fn format_eval_errors(res: &snix_eval::EvaluationResult) -> io::Error {
-    let mut msg = String::new();
-    for err in &res.errors {
-        msg.push_str(&err.fancy_format_str());
-        msg.push('\n');
-    }
-    if msg.is_empty() {
-        msg = "evaluation failed".to_string();
-    }
-    io::Error::other(msg)
+    RnixError::from_eval_result(res)
 }
 
 /// Parse common Nix CLI flags from `args[idx]`, advancing `idx` when consumed.

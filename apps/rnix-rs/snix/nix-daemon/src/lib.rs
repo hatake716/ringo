@@ -57,6 +57,30 @@ pub struct SnixDaemon {
     build_logs: RwLock<BTreeMap<StorePath, Vec<u8>>>,
 }
 
+fn classify_build_error_status(msg: &str) -> BuildStatus {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("may not be deterministic") {
+        BuildStatus::NotDeterministic
+    } else if lower.contains("timed out") {
+        BuildStatus::TimedOut
+    } else if lower.contains("hash mismatch")
+        || lower.contains("violates disallowed")
+        || lower.contains("violates allowed")
+        || lower.contains("is not allowed to")
+        || lower.contains("is too large")
+    {
+        BuildStatus::OutputRejected
+    } else if lower.contains("has no substituter")
+        || lower.contains("no substituters")
+        || lower.contains("max-jobs = 0")
+        || lower.contains("local builds are disabled")
+    {
+        BuildStatus::NoSubstituters
+    } else {
+        BuildStatus::PermanentFailure
+    }
+}
+
 impl SnixDaemon {
     pub fn new(
         blob_engine: Arc<dyn BlobEngine>,
@@ -1138,10 +1162,16 @@ impl NixDaemonIO for SnixDaemon {
                 | BuildStatus::ResolvesToAlreadyValid => {}
                 other => {
                     let msg = String::from_utf8_lossy(&kr.result.error_msg);
-                    return Err(Error::other(format!(
-                        "build of '{}' failed ({other:?}): {msg}",
-                        kr.path
-                    )));
+                    let formatted = if msg.starts_with("builder for ")
+                        || msg.starts_with("hash mismatch")
+                        || msg.starts_with("derivation '")
+                        || msg.starts_with("build of '")
+                    {
+                        msg.into_owned()
+                    } else {
+                        format!("build of '{}' failed ({other:?}): {msg}", kr.path)
+                    };
+                    return Err(Error::other(formatted));
                 }
             }
         }
@@ -1292,12 +1322,10 @@ impl NixDaemonIO for SnixDaemon {
                             }
                             Err(e) => {
                                 let msg = e.to_string();
-                                let status = if msg.contains("may not be deterministic") {
-                                    BuildStatus::NotDeterministic
-                                } else {
+                                let status = classify_build_error_status(&msg);
+                                if status == BuildStatus::PermanentFailure {
                                     self.failed_paths.write().insert(drv_path.clone());
-                                    BuildStatus::PermanentFailure
-                                };
+                                }
                                 Self::err_build_result(status, msg, start)
                             }
                         }
@@ -1375,12 +1403,10 @@ impl NixDaemonIO for SnixDaemon {
             }
             Err(e) => {
                 let msg = e.to_string();
-                let status = if msg.contains("may not be deterministic") {
-                    BuildStatus::NotDeterministic
-                } else {
+                let status = classify_build_error_status(&msg);
+                if status == BuildStatus::PermanentFailure {
                     self.failed_paths.write().insert(drv_path);
-                    BuildStatus::PermanentFailure
-                };
+                }
                 Ok(Self::err_build_result(status, msg, start))
             }
         }

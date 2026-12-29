@@ -288,6 +288,12 @@ stdenvNoCC.mkDerivation {
     sandbox = true
     EOF
     NIX_CONF_DIR="$tmp_conf" "$out/bin/nix" config show --no-net --option experimental-features nix-command | grep -q "experimental-features"
+    ja_err="$(LANG=ja_JP.UTF-8 LC_ALL= LC_MESSAGES= LANGUAGE= "$out/bin/nix" eval --expr '{ a = 1; }.b' 2>&1 || true)"
+    printf '%s\n' "$ja_err" | grep -q "エラーコード: 1 \[E005\]"
+    printf '%s\n' "$ja_err" | grep -q "改善方法:"
+    en_err="$(LC_ALL=C "$out/bin/nix" eval --expr '{ a = 1; }.b' 2>&1 || true)"
+    printf '%s\n' "$en_err" | grep -q "Error code: 1 \[E005\]"
+    printf '%s\n' "$en_err" | grep -q "How to fix:"
     runHook postInstallCheck
   '';
 

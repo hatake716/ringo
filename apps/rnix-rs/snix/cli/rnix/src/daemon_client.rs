@@ -91,7 +91,7 @@ impl DaemonConn {
                     let _data: Bytes = self.reader.read_value().await?;
                 }
                 t if t == STDERR_ERROR => {
-                    let msg = if self.version.minor() >= 26 {
+                    if self.version.minor() >= 26 {
                         let _err_type: String = self.reader.read_value().await?;
                         let _level = self.reader.read_number().await?;
                         let _name: String = self.reader.read_value().await?;
@@ -107,13 +107,17 @@ impl DaemonConn {
                                 full.push_str(&hint);
                             }
                         }
-                        full
+                        return Err(io::Error::other(full));
                     } else {
                         let msg: String = self.reader.read_value().await?;
-                        let _exit_status = self.reader.read_number().await?;
-                        msg
-                    };
-                    return Err(io::Error::other(msg));
+                        let exit_status = self.reader.read_number().await?;
+                        if let Ok(code) = u8::try_from(exit_status)
+                            && (100..=111).contains(&code)
+                        {
+                            return Err(crate::diagnostics::RnixError::with_exit_code(code, msg));
+                        }
+                        return Err(io::Error::other(msg));
+                    }
                 }
                 t if t == STDERR_START_ACTIVITY => {
                     let _act = self.reader.read_number().await?;

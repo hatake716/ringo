@@ -573,7 +573,7 @@ where
                 Err(e) => {
                     debug!(err = ?e, "IO error");
                     writer.write_number(STDERR_ERROR).await?;
-                    writer.write_value(&NixError::new(format!("{e:?}"))).await?;
+                    writer.write_value(&NixError::new(e.to_string())).await?;
                     writer.flush().await
                 }
             }
@@ -673,7 +673,7 @@ mod tests {
             }
             Err(e) => {
                 w.write_value(&STDERR_ERROR).await.unwrap();
-                w.write_value(&NixError::new(format!("{e:?}")))
+                w.write_value(&NixError::new(e.to_string()))
                     .await
                     .unwrap();
             }

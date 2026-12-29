@@ -416,10 +416,17 @@ impl From<buildservice::BuildUpdate> for BuildUpdate {
                 buildservice::BuildUpdate::BuildFailure(build_failure) => {
                     build_update::Kind::BuildFailure(build_update::BuildFailure {
                         kind: Some(match build_failure {
-                            buildservice::BuildFailure::NonzeroExitCode => {
+                            buildservice::BuildFailure::NonzeroExitCode { .. } => {
                                 build_failure::Kind::NonzeroExitCode(
                                     build_failure::NonzeroExitCode {},
                                 )
+                            }
+                            buildservice::BuildFailure::TimedOut { timeout_secs } => {
+                                build_failure::Kind::Other(build_failure::Other {
+                                    message: format!(
+                                        "build timed out after {timeout_secs} seconds"
+                                    ),
+                                })
                             }
                             buildservice::BuildFailure::MissingOutput { output } => {
                                 build_failure::Kind::MissingOutput(build_failure::MissingOutput {
@@ -478,7 +485,7 @@ impl TryFrom<BuildUpdate> for buildservice::BuildUpdate {
                     .ok_or(ValidateBuildUpdateError::UnexpectedBuildFailureKind)?;
                 Self::BuildFailure(match kind {
                     build_failure::Kind::NonzeroExitCode(_) => {
-                        buildservice::BuildFailure::NonzeroExitCode
+                        buildservice::BuildFailure::NonzeroExitCode { exit_code: 1 }
                     }
                     build_failure::Kind::MissingOutput(build_failure::MissingOutput { output }) => {
                         buildservice::BuildFailure::MissingOutput { output }

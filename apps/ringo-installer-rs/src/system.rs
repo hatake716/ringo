@@ -2218,13 +2218,16 @@ pub fn execute_install(
     fs::create_dir_all(&ssd_cache_dir)
         .map_err(|e| format!("mkdir {}: {e}", ssd_cache_dir.display()))?;
 
+    let install_locale = if ja { "ja_JP.UTF-8" } else { "en_US.UTF-8" };
     let lock_args = build_flake_lock_args(ringo_override);
     let mut lock_cmd = Command::new("nix");
     lock_cmd
         .current_dir(target_nixos)
         .args(&lock_args)
         .env("TMPDIR", ssd_tmp_guard.path())
-        .env("XDG_CACHE_HOME", &ssd_cache_dir);
+        .env("XDG_CACHE_HOME", &ssd_cache_dir)
+        .env("LANG", install_locale)
+        .env("LC_ALL", install_locale);
     let _ = run_command_streaming(lock_cmd, "nix flake lock", progress, false)?;
 
     progress.update_status(
@@ -2247,7 +2250,9 @@ pub fn execute_install(
     build_cmd
         .args(&build_args)
         .env("TMPDIR", ssd_tmp_guard.path())
-        .env("XDG_CACHE_HOME", &ssd_cache_dir);
+        .env("XDG_CACHE_HOME", &ssd_cache_dir)
+        .env("LANG", install_locale)
+        .env("LC_ALL", install_locale);
     let build_stdout = run_command_streaming(build_cmd, "nix build", progress, true);
     progress.set_live_probe(None);
     let build_stdout = build_stdout?;
@@ -2316,7 +2321,9 @@ pub fn execute_install(
             &built_system,
         ])
         .env("TMPDIR", ssd_tmp_guard.path())
-        .env("XDG_CACHE_HOME", &ssd_cache_dir);
+        .env("XDG_CACHE_HOME", &ssd_cache_dir)
+        .env("LANG", install_locale)
+        .env("LC_ALL", install_locale);
     let install_res = run_command_streaming(install_cmd, "nixos-install", progress, false);
     progress.set_live_probe(None);
     drop(_udev_guard);

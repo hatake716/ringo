@@ -2182,3 +2182,172 @@ fn test_e2e_flake_update_diffs_noop_recreate_and_no_spurious_lock_error() {
         assert!(git_upd_stderr.contains(&rev_2), "missing new rev:\n{git_upd_stderr}");
     }
 }
+
+#[test]
+fn test_e2e_error_codes_and_localized_diagnostics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let store_root = tmp.path().join("root");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    install_all_symlinks(&bin_dir);
+    let store_str = store_root.to_str().unwrap();
+    let sys = host_system();
+
+    let run_expect_err = |exe: &str, args: &[&str], envs: &[(&str, &str)]| -> (Option<i32>, String) {
+        let mut cmd = Command::new(bin_dir.join(exe));
+        cmd.args(args)
+            .current_dir(tmp.path())
+            .env_remove("LC_ALL")
+            .env_remove("LC_MESSAGES")
+            .env_remove("LANG")
+            .env_remove("LANGUAGE");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("failed to spawn command");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // 1. Eval error under Japanese locale (exit 1, no duplicate prefix, structured guidance)
+    let (code_ja, err_ja) = run_expect_err(
+        "nix",
+        &["--store", store_str, "eval", "--expr", "{ a = 1; }.b"],
+        &[("LANG", "ja_JP.UTF-8")],
+    );
+    assert_eq!(code_ja, Some(1), "stderr:\n{err_ja}");
+    assert!(!err_ja.contains("error: error["), "stderr:\n{err_ja}");
+    assert!(err_ja.contains("エラーコード: 1 [E005]"), "stderr:\n{err_ja}");
+    assert!(err_ja.contains("内容:"), "stderr:\n{err_ja}");
+    assert!(err_ja.contains("改善方法:"), "stderr:\n{err_ja}");
+
+    // 2. Eval error under LC_ALL=C (English overrides everything)
+    let (code_en, err_en) = run_expect_err(
+        "nix",
+        &["--store", store_str, "eval", "--expr", "{ a = 1; }.b"],
+        &[("LANG", "ja_JP.UTF-8"), ("LC_ALL", "C")],
+    );
+    assert_eq!(code_en, Some(1), "stderr:\n{err_en}");
+    assert!(err_en.contains("Error code: 1 [E005]"), "stderr:\n{err_en}");
+    assert!(err_en.contains("Details:"), "stderr:\n{err_en}");
+    assert!(err_en.contains("How to fix:"), "stderr:\n{err_en}");
+
+    // 3. Unknown CLI subcommand (exit 1, localized guidance)
+    let (code_cli, err_cli) = run_expect_err("nix", &["definitely-unknown-cmd"], &[("LANG", "ja_JP.UTF-8")]);
+    assert_eq!(code_cli, Some(1), "stderr:\n{err_cli}");
+    assert!(err_cli.contains("エラーコード: 1"), "stderr:\n{err_cli}");
+
+    // 4. Generic build failure -> exit 100 + builder exit code 42 + tail log lines
+    let fail_expr = format!(
+        r#"derivation {{
+  name = "rnix-fail-42";
+  system = "{sys}";
+  builder = "/bin/sh";
+  args = [ "-c" "echo boom-line >&2; exit 42" ];
+}}"#
+    );
+    let (code_100, err_100) = run_expect_err(
+        "nix-build",
+        &["--store", store_str, "--no-out-link", "-E", &fail_expr],
+        &[("LANG", "ja_JP.UTF-8")],
+    );
+    assert_eq!(code_100, Some(100), "stderr:\n{err_100}");
+    assert!(err_100.contains("exit code 42"), "stderr:\n{err_100}");
+    assert!(err_100.contains("boom-line"), "stderr:\n{err_100}");
+    assert!(err_100.contains("100 (ビルダー終了コード: 42)"), "stderr:\n{err_100}");
+
+    // 5. Build timeout -> exit 101 (use pure shell loop so no external `sleep` is required)
+    let slow_expr = format!(
+        r#"derivation {{
+  name = "rnix-timeout";
+  system = "{sys}";
+  builder = "/bin/sh";
+  args = [ "-c" "while :; do :; done; echo done > $out" ];
+}}"#
+    );
+    let (code_101, err_101) = run_expect_err(
+        "nix-build",
+        &[
+            "--store",
+            store_str,
+            "--no-out-link",
+            "--option",
+            "timeout",
+            "1",
+            "-E",
+            &slow_expr,
+        ],
+        &[("LANG", "ja_JP.UTF-8")],
+    );
+    assert_eq!(code_101, Some(101), "stderr:\n{err_101}");
+    assert!(err_101.contains("エラーコード: 101"), "stderr:\n{err_101}");
+
+    // 6. Fixed-output derivation hash mismatch -> exit 102
+    let fod_expr = format!(
+        r#"derivation {{
+  name = "rnix-fod-mismatch";
+  system = "{sys}";
+  builder = "/bin/sh";
+  args = [ "-c" "echo actual-content > $out" ];
+  outputHashMode = "flat";
+  outputHashAlgo = "sha256";
+  outputHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+}}"#
+    );
+    let (code_102, err_102) = run_expect_err(
+        "nix-build",
+        &["--store", store_str, "--no-out-link", "-E", &fod_expr],
+        &[("LANG", "ja_JP.UTF-8")],
+    );
+    assert_eq!(code_102, Some(102), "stderr:\n{err_102}");
+    assert!(err_102.contains("specified:"), "stderr:\n{err_102}");
+    assert!(err_102.contains("got:"), "stderr:\n{err_102}");
+    assert!(err_102.contains("エラーコード: 102"), "stderr:\n{err_102}");
+
+    // 7. Non-deterministic `--check` build -> exit 104 (use pure shell read builtin)
+    let nondet_expr = format!(
+        r#"derivation {{
+  name = "rnix-nondet";
+  system = "{sys}";
+  builder = "/bin/sh";
+  args = [ "-c" "read -r u < /proc/sys/kernel/random/uuid; echo \"$u\" > $out" ];
+}}"#
+    );
+    run_cmd(
+        &bin_dir.join("nix-build"),
+        &["--store", store_str, "--no-out-link", "-E", &nondet_expr],
+        tmp.path(),
+        &[],
+    );
+    let (code_104, err_104) = run_expect_err(
+        "nix-build",
+        &["--store", store_str, "--no-out-link", "--check", "-E", &nondet_expr],
+        &[("LANG", "en_US.UTF-8")],
+    );
+    assert_eq!(code_104, Some(104), "stderr:\n{err_104}");
+    assert!(err_104.contains("Error code: 104"), "stderr:\n{err_104}");
+
+    // 8. --keep-going combining timeout (101) + hash mismatch (102) -> bitwise OR 103
+    let combined_expr = format!(
+        r#"[ ({slow_expr}) ({fod_expr}) ]"#
+    );
+    let (code_103, err_103) = run_expect_err(
+        "nix-build",
+        &[
+            "--store",
+            store_str,
+            "--no-out-link",
+            "--keep-going",
+            "--option",
+            "timeout",
+            "1",
+            "-E",
+            &combined_expr,
+        ],
+        &[("LANG", "ja_JP.UTF-8")],
+    );
+    assert_eq!(code_103, Some(103), "stderr:\n{err_103}");
+    assert!(err_103.contains("エラーコード: 103"), "stderr:\n{err_103}");
+}

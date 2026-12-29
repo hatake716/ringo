@@ -5,6 +5,7 @@
 
 mod classic;
 mod daemon_client;
+mod diagnostics;
 mod nix2;
 mod nixos_rebuild;
 mod runtime;
@@ -82,10 +83,7 @@ fn main() -> ExitCode {
                     .unwrap_or_else(|| PathBuf::from("/usr/local/bin"));
                 return match install_symlinks(&target_dir) {
                     Ok(()) => ExitCode::SUCCESS,
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        ExitCode::FAILURE
-                    }
+                    Err(e) => diagnostics::report_error(&e),
                 };
             }
             other if APPLETS.contains(&other) => (other, raw_args.get(2..).unwrap_or(&[])),
@@ -100,10 +98,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::FAILURE
-        }
+        Err(e) => diagnostics::report_error(&e),
     }
 }
 
