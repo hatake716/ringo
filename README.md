@@ -65,7 +65,7 @@
 
 **Ringo** は、`gnome-shell`・`mutter`・`gjs`・`gnome-session`・`gnome-settings-daemon`・`nautilus`・`gnome-control-center`・`gnome-software` などの GNOME ランタイムを一切使わず、**純 systemd ユーザーセッション（`ringo-session`）＋ Smithay 0.7 ベースの純 Rust Wayland コンポジタ（`ringo-shell`）＋ GTK4 layer-shell デスクトップ UI（`ringo-shell-ui`）＋ Snix ベースの純 Rust Nix/NixOS ビルドシステム（`RNIX`）＋ Ringo 専用 Linux 7.4 カーネル v3（`linux-ringo`）＋ 純 Rust / GTK4・libadwaita 製独自アプリ群**で構成されたデスクトップ環境および NixOS ディストリビューションです。
 
-最新インストーラー（v1.4.5）によるオフライン完結インストール直後から **Chromium・Codex・Claude Code・Antigravity（各 CLI およびデスクトップアプリ）＋ 基本 Flatpak 7 種** を標準搭載しており、初回起動ツアーガイド・検証済み `stable` チャネルによる安全なソフトウェアアップデート・プロンプト駆動の **Ringo SPモード** によって、AI エージェントと対話しながらお使いの PC に合わせて環境を育てられます。
+最新インストーラー（v1.5.0・約 700 MiB の軽量ネットインストール ISO）による導入直後から **Chromium・Codex・Claude Code・Antigravity（各 CLI およびデスクトップアプリ）・Chromium ベース Web アプリ 5 種（YouTube Desktop / Google カレンダー / Google マップ / Google フォト / Kindle）＋基本 Flatpak 9 種（Google Chrome・LibreOffice・Adobe Reader・Obsidian 等）** を標準搭載しており、初回起動ツアーガイド・検証済み `stable` チャネルによる安全なソフトウェアアップデート・プロンプト駆動の **Ringo SPモード** によって、AI エージェントと対話しながらお使いの PC に合わせて環境を育てられます。
 
 > **Note**: このリポジトリは開発用リポジトリから Ringo 環境・汎用 OS モジュール・独自アプリ群のみを自動抽出・サニタイズして一方向同期している公開リポジトリです。本ページのスクリーンショットはすべて、最新インストーラー ISO から仮想マシン（UEFI / OVMF）へクリーンインストールした実環境で撮影しています。
 
@@ -106,7 +106,7 @@
   <sub>初回ログイン時に自動起動する Ringo ツアーガイド v2 (<code>ringo-tour-rs</code>) — 全 7 ステップでダーク／61% Liquid Glass／16bit UI 対応の最新実機スクリーンショット 11 枚とともに、特徴・デスクトップ操作方法・宣言的アプリ導入手順・初回アップデート・AI 保守プロンプト例・手動保守手順を案内</sub>
 </p>
 
-- **AI エージェント & Chromium & 基本 Flatpak 7 種を初期搭載**: 標準構成（`#ringo` / `#ringo-8gb`）に、最初から **Chromium・Codex・Claude Code・Antigravity（各 CLI およびデスクトップアプリ）** および **Google Chrome・LibreOffice・VLC・Ark・PDF Arranger・Xournal++・Screenshot** を同梱しています。
+- **AI エージェント & Chromium & Web アプリ 5 種 & 基本 Flatpak 9 種を初期搭載**: 標準構成（`#ringo` / `#ringo-8gb`）に、最初から **Chromium・Codex・Claude Code・Antigravity（各 CLI およびデスクトップアプリ）・Chromium ベース Web アプリ 5 種（YouTube Desktop / Google Calendar / Maps / Photos・Kindle）** および **Google Chrome・LibreOffice・Adobe Reader・Obsidian・PDF Arranger・Xournal++・Ark・VLC・Screenshot** を搭載しています。
 - **薄いホスト Flake (`ringo.lib.mkHost`) × 検証済み `stable` チャネル × 自動プルーニング署名付きキャッシュ**: インストーラーが生成する `/etc/nixos/flake.nix` は `github:hatake716/ringo/stable` を参照するわずか 10 行のクリーン構成です。ホスト固有の設定は `local.nix`・`flatpak-apps.json`・`sp-mode-overrides.json`・`ringo-install.json`・`hardware-configuration.nix` に分離されており、リリースゲート CI（100% キャッシュヒット＆重いローカルビルド 0 件検証）を通過した更新だけを安全に取り込めます。
 
 ---
@@ -324,7 +324,7 @@ Ringo の標準デスクトップアプリ群は、すべて **純 Rust + GTK4 /
 | パッケージ名 | 特徴・役割 |
 |---|---|
 | `linux-ringo` | Ringo 専用 Linux 7.4 カーネル v3 (`7.4.0-ringo3`・Win11 x86-64-v3 限定・Clang/LLD ThinLTO・数学最適化純 Rust 8 サブシステム〔`BORE-RS`・`Ringo GPU-RS` / 連続 `BORE-GPU Fair`〔Radeon RX 7000+ / GeForce RTX 3000+ Nova Rust / Intel Arc Xe / Intel iGPU Gen9.5-12 i915〕・`NTSYNC-RS`・`ZRAM-RS`・`POWER-RS`〔Intel HWP Pareto TDP〕・`BORE-IO`・`NET-RS`・VRAM/Syncobj〕・`/dev/ntsync`) |
-| `ringo-installer-rs` | 対話型ターミナルインストーラー v1.4.5（外部クレート 0 の純 Rust・7 ステップ対話・デュアルブート対応・Win11 CPU 判定・薄いホスト Flake 生成） |
+| `ringo-installer-rs` | 対話型ターミナルインストーラー v1.5.0（外部クレート 0 の純 Rust・8 ステップ対話・Wi-Fi 接続対応・デュアルブート対応・Win11 CPU 判定・SSD 直接ビルド＆薄いホスト Flake 生成） |
 | `x-viewer-rs` | GTK4 + WebKitGTK 6.0 製マルチカラム X ビューアー（Ringo Liquid Glass UI 統合・投稿コンポーザー・ライト/ダーク両対応・`Super + Shift + X`） |
 | `cleanup-temp-rs` | 一時ファイル・キャッシュを並列集計し安全に整理する高速 CLI（`cleanup-temp`） |
 | `package-update-rs` | 独自パッケージの台帳検証・並列更新チェック・ハッシュ更新・GitHub 同期エンジン（`package-update`） |
@@ -488,11 +488,11 @@ sudo nixos-rebuild switch --rollback
 <p align="center">
   <img src="docs/assets/screenshots/08-installer.png" alt="Ringo OS 対話型ターミナルインストーラー v1.4.5 確認画面" width="100%" />
   <br />
-  <sub>Ringo OS 対話型ターミナルインストーラー v1.4.5（確認画面）— <code>linux-ringo 7.4</code> カーネル・Win11 x86-64-v3 CPU 自動判定・標準搭載 AI エージェント＋基本 Flatpak 7 種・UEFI / Legacy BIOS 対応</sub>
+  <sub>Ringo OS 対話型ターミナルインストーラー v1.5.0（確認画面）— <code>linux-ringo 7.4</code> カーネル・Win11 x86-64-v3 CPU 自動判定・標準搭載 AI エージェント＋Web アプリ 5 種＋基本 Flatpak 9 種・UEFI / Legacy BIOS 対応</sub>
 </p>
 
-- **オフライン完結のハイブリッド ISO (`#installer-iso`、約 5.5 GiB / 16 GB USB 対応)**: USB メモリから起動すると専用ピクセルアート GRUB メニューを経て、`cage + foot`（DRM 非対応環境は Linux VT へ自動フォールバック）上で外部クレート 0 の純 Rust 対話型インストーラー（`ringo-installer` v1.4.5）が立ち上がります。RNIX の `--load-db` / `--register-validity` によるストア DB 事前登録、欠損 `flake.lock` 誤ログ抑制・ロック差分出力・`--recreate-lock-file`・Git `safe.directory` 対応、および事前キャッシュにより、ネットワーク未接続でも最後まで導入できます。ライブ環境自体が `linux-ringo 7.4` で動作し、確認画面では Win11 x86-64-v3 CPU 互換性と導入内容を明示します。
-- **7 ステップ対話 & デュアルブート対応**: 言語・キーボード配列・タイムゾーン・地域・ユーザー名・管理者設定・パスワード・インストール先ディスクの 7 ステップに答えるだけで、**100% オフライン**で導入が完了します。既存データがあるディスクでは **ディスク全消去（単独インストール・UEFI 時は `/boot` 用 ESP を 1024 MiB / FAT32 実効 1022 MiB で作成）** または **空きパーティション／未割り当て領域を選んでのデュアルブート導入（GRUB2 + `os-prober`・既存 ESP `/boot/efi` 共有）** を選択できます。
+- **1.5 GB 未満のハイブリッド ISO (`#installer-iso`、約 700 MiB / 2 GB+ USB・GitHub Releases 直接配布対応)**: USB メモリから起動すると専用ピクセルアート GRUB メニューを経て、`cage + foot`（DRM 非対応環境は Linux VT へ自動フォールバック）上で外部クレート 0 の純 Rust 対話型インストーラー（`ringo-installer` v1.5.0）が立ち上がります。ライブ環境自体が x86-64 PC 向け厳選ファームウェアと `linux-ringo 7.4`・`gitMinimal` 版 RNIX で構成され、**約 700 MiB（1.5 GB 未満）** のサイズで軽快に起動します。
+- **8 ステップ対話 & Wi-Fi 内蔵・SSD 直接ネットワーク導入 & デュアルブート対応**: 言語・キーボード配列・ネットワーク接続（有線 LAN 自動検出または内蔵 Wi-Fi スキャン／非公開 SSID／`nmtui`）・タイムゾーン・地域・ユーザー名・管理者設定・パスワード・インストール先ディスクの 8 ステップに答えるだけで、検証済み `github:hatake716/ringo/stable` を `cache.nixos.org` および `hatake716/ringo@nix-cache` からターゲット SSD（`/mnt/nix/store`）へ直接ダウンロード・構築して導入を完了します（RAM 8 GB 機でも tmpfs 枯渇なし）。既存データがあるディスクでは **ディスク全消去（単独インストール・UEFI 時は `/boot` 用 ESP を 1024 MiB / FAT32 実効 1022 MiB で作成）** または **空きパーティション／未割り当て領域を選んでのデュアルブート導入（GRUB2 + `os-prober`・既存 ESP `/boot/efi` 共有）** を選択できます。
 
 ---
 
@@ -545,9 +545,9 @@ sudo nixos-rebuild switch --rollback
 
 > **前提条件・推奨スペック**
 > - 対象アーキテクチャ / CPU: **x86_64 (`x86-64-v3`、Windows 11 対応 Intel 第 8 世代以降 / AMD Zen+・Zen 2 以降)**（専用 Linux 7.4 `linux-ringo` カーネル要件）
-> - 空きストレージ: **40〜50 GB 以上**（ビルド中間キャッシュ + 出力 ISO 約 5.5 GiB）
-> - メモリ: **8 GB 以上（16 GB 推奨）**（Rust 製コンポジタ・GTK4 アプリ群をソースからビルドまたはキャッシュ取得するため）
-> - 書き込み用 USB メモリ: **16 GB 以上**
+> - 空きストレージ: **15〜20 GB 以上**（ライブ環境キャッシュ + 出力 ISO 約 700 MiB）
+> - メモリ: **8 GB 以上**（`cache.nixos.org` および `hatake716/ringo@nix-cache` からキャッシュ取得して組み立てるため軽量）
+> - 書き込み用 USB メモリ: **2 GB 以上**（ネットインストール対応のため、導入時は有線 LAN または Wi-Fi 接続が必要です）
 >
 > Ringo OS の ISO 定義は NixOS Flake ですが、NixOS 以外の OS（Windows / Debian・Ubuntu / Arch Linux）でも **Docker コンテナ（`nixos/nix`）** または **各 OS の Nix パッケージマネージャー / WSL2** を使って同じ ISO をそのままビルドできます。ホスト環境へ Nix を直接入れたくない場合は **Docker 方式** を推奨します。
 
@@ -689,7 +689,7 @@ nix build github:hatake716/ringo#installer-iso
 - **Linux（NixOS / Debian / Ubuntu / Arch 共通）**
 
   ```bash
-  # 接続した 16 GB 以上の USB メモリのデバイス名（例: /dev/sdX）を確認
+  # 接続した 2 GB 以上の USB メモリのデバイス名（例: /dev/sdX）を確認
   lsblk -d -o NAME,SIZE,MODEL,TRAN,RM
 
   # ISO を書き込み（/dev/sdX は必ず確認した USB デバイスへ置換）
@@ -698,7 +698,7 @@ nix build github:hatake716/ringo#installer-iso
   ```
 
 - **Windows**
-  - [Rufus](https://rufus.ie/)（書き込み方式の確認画面では **「DD イメージモードで書き込む」** を選択）または [balenaEtcher](https://etcher.balena.io/) で 16 GB 以上の USB メモリへ書き込みます。
+  - [Rufus](https://rufus.ie/)（書き込み方式の確認画面では **「DD イメージモードで書き込む」** を選択）または [balenaEtcher](https://etcher.balena.io/) で 2 GB 以上の USB メモリへ書き込みます。
 
 書き込んだ USB メモリから PC を起動すると、ピクセルアート起動画面から対話型インストーラーが自動で立ち上がります。
 
@@ -729,14 +729,14 @@ nix flake check --no-build --no-update-lock-file
 ├── flake.nix / flake.lock      # Flake 定義（lib.mkHost / nixosModules / overlays / packages / legacyPackages.cacheExtras / checks）
 ├── configuration.nix           # Ringo OS エントリポイント
 ├── lib/
-│   ├── mk-host.nix             # 薄いホスト & ISO 参照構成ビルダー（ringo.lib.mkHost / mkInstalledRef）
+│   ├── mk-host.nix             # 薄いホストビルダー（ringo.lib.mkHost）
 │   └── install-config.nix      # インストール設定 (ringo-install.json) ローダー
 ├── desktop/ringo/              # Ringo デスクトップ環境本体（core / shell / extensions / apps / modules / ui / themes / wallpapers / docs）
 ├── apps/                       # RNIX (rnix-rs)・インストーラー・周辺機器設定・X ビューアー・常駐サービス・OS ツール群
 ├── pkgs/                       # 独自パッケージレシピ・RNIX (rnix.nix)・専用カーネル (linux-ringo)・パッチ・検証チェック
 ├── modules/                    # Ringo OS 汎用 NixOS モジュール & SPモード定義
 ├── profiles/ringo-sp.nix       # Ringo SPモード有効化プロファイル
-├── installer/iso.nix           # ハイブリッド UEFI / Legacy BIOS インストールメディア定義
+├── installer/iso.nix           # 1.5 GB 未満ハイブリッド UEFI / Legacy BIOS ネットインストールメディア定義
 ├── home/ringo-user.nix         # 汎用ユーザー向け Home Manager 設定
 ├── tests/                      # インストーラー・ホスト互換フィクスチャ・単体テスト
 └── docs/                       # ドキュメント・Ringo マーク・特徴紹介スライド 4 枚・実機スクリーンショット 20 枚（docs/assets/*, AGENT-MEMORY.md）

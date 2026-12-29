@@ -85,20 +85,48 @@ let
       ]
       ++ lib.optional (builtins.pathExists hwConfigPath) hwConfigPath
       ++ [
-        {
-          home-manager.useGlobalPkgs = true;
-          home-manager.useUserPackages = true;
-          home-manager.backupFileExtension = "backup";
-          home-manager.extraSpecialArgs = { inherit nix-flatpak ringoInstall; };
-          home-manager.users = {
-            ${ringoInstall.userName} = primaryUserModule;
-          } // lib.optionalAttrs ringoInstall.separateAdminUser {
-            ${ringoInstall.adminName} = import ../home/ringo-user.nix {
-              userName = ringoInstall.adminName;
-              includeFlatpak = false;
+        (
+          {
+            config,
+            pkgs,
+            utils,
+            ...
+          }:
+          let
+            hmUsers =
+              [ ringoInstall.userName ]
+              ++ lib.optional ringoInstall.separateAdminUser ringoInstall.adminName;
+          in
+          {
+            home-manager.useGlobalPkgs = true;
+            home-manager.useUserPackages = true;
+            home-manager.backupFileExtension = "backup";
+            home-manager.extraSpecialArgs = { inherit nix-flatpak ringoInstall; };
+            home-manager.users = {
+              ${ringoInstall.userName} = primaryUserModule;
+            } // lib.optionalAttrs ringoInstall.separateAdminUser {
+              ${ringoInstall.adminName} = import ../home/ringo-user.nix {
+                userName = ringoInstall.adminName;
+                includeFlatpak = false;
+              };
             };
-          };
-        }
+
+            # RNIX の `nix-env -q` は C++ Nix と異なり初回実行時に
+            # `$HOME/.local/state/nix/profiles` を暗黙作成しないため、
+            # 新規インストール直後の初回起動で `home-manager-<user>.service` が
+            # 失敗しないよう事前にディレクトリ作成を保証する。
+            systemd.services = lib.listToAttrs (
+              map (
+                u:
+                lib.nameValuePair "home-manager-${utils.escapeSystemdPath u}" {
+                  serviceConfig.ExecStartPre = [
+                    "${pkgs.coreutils}/bin/mkdir -p ${config.users.users.${u}.home}/.local/state/nix/profiles ${config.users.users.${u}.home}/.local/state/home-manager/gcroots"
+                  ];
+                }
+              ) hmUsers
+            );
+          }
+        )
       ]
       ++ extraModules;
 
@@ -140,72 +168,10 @@ let
       };
     };
 
-  # ISO 同梱用のオフライン参照機 (UEFI+jp / UEFI デュアルブート / Legacy BIOS+us) を構築し、
-  # system-path / fish-completions / xkb-validated / glibcLocales / grub2 を事前キャッシュする。
-  mkInstalledRef =
-    {
-      system ? "x86_64-linux",
-      overrides ? { },
-    }:
-    let
-      refInstall =
-        (import ./install-config.nix {
-          inherit lib;
-          configPath = null;
-        })
-        // {
-          isInstalledHost = true;
-          userName = "ringo";
-          supportedLocales = [ "all" ];
-        }
-        // overrides;
-    in
-    lib.nixosSystem {
-      specialArgs = { ringoInstall = refInstall; };
-      modules = [
-        {
-          nixpkgs.hostPlatform = system;
-          nixpkgs.config = mkPkgsConfig;
-          nixpkgs.overlays = lib.mkBefore [ (mkOverlayFor system) ];
-        }
-        nix-flatpak.nixosModules.nix-flatpak
-        home-manager.nixosModules.home-manager
-        ../configuration.nix
-        (nixpkgs + "/nixos/modules/installer/scan/not-detected.nix")
-        {
-          boot.initrd.availableKernelModules = lib.mkDefault [
-            "nvme"
-            "xhci_pci"
-            "ahci"
-            "usbhid"
-            "usb_storage"
-            "sd_mod"
-          ];
-          networking.useDHCP = lib.mkDefault true;
-          hardware.enableRedistributableFirmware = lib.mkDefault true;
-          home-manager.useGlobalPkgs = true;
-          home-manager.useUserPackages = true;
-          home-manager.backupFileExtension = "backup";
-          home-manager.extraSpecialArgs = { inherit nix-flatpak; ringoInstall = refInstall; };
-          home-manager.users.${refInstall.userName} = import ../home/ringo-user.nix {
-            userName = refInstall.userName;
-            includeFlatpak = true;
-          };
-          ringo.spMode.enable = false;
-          ringo.spMode.overridesFile = null;
-          ringo.flatpak.manifestFile = null;
-          fileSystems."/" = lib.mkForce { device = "/dev/disk/by-label/RINGO_ROOT"; fsType = "ext4"; };
-          fileSystems.${refInstall.efiMountPoint} = lib.mkIf (refInstall.bootMode == "uefi") (
-            lib.mkForce { device = "/dev/disk/by-label/RINGO_EFI"; fsType = "vfat"; }
-          );
-        }
-      ];
-    };
 in
 {
   inherit
     mkHost
-    mkInstalledRef
     mkKernelPkgs
     mkOverlayFor
     mkPkgsConfig

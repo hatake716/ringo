@@ -17,9 +17,11 @@ let
     heavy && (if builtins.hasAttr id heavyCfg.apps then heavyCfg.apps.${id} else catFlag);
 
   baseUserApps = [
+    "com.adobe.Reader"                       # Adobe Reader (PDF 閲覧)
     "com.github.jeromerobert.pdfarranger"    # PDF Arranger (PDF ページ操作)
     "com.github.xournalpp.xournalpp"         # Xournal++ (PDF 注釈・手書き)
     "com.google.Chrome"                      # Google Chrome
+    "md.obsidian.Obsidian"                   # Obsidian (Markdown ノート・ドキュメント)
     "org.kde.ark"                            # Ark (アーカイブマネージャー)
     "org.libreoffice.LibreOffice"            # LibreOffice
     "org.videolan.VLC"                       # VLC
@@ -42,7 +44,6 @@ let
   ];
 
   devGameUserApps = [
-    "com.adobe.Reader"                       # Adobe Reader
     "com.discordapp.Discord"                 # Discord
     "com.google.AndroidStudio"               # Android Studio
     "com.mojang.Minecraft"                   # Minecraft
@@ -53,7 +54,6 @@ let
     "com.vscodium.codium"                    # VSCodium
     "io.gitlab.adhami3310.Impression"        # Impression (Linux / Windows 起動 USB 作成)
     "io.gitlab.ilshat_apps.gitpulsar"        # Gitpulsar
-    "md.obsidian.Obsidian"                   # Obsidian
     "net.davidotek.pupgui2"                  # ProtonUp-Qt
     "net.retrodeck.retrodeck"                # RetroDECK
     "org.mozilla.thunderbird"                # Thunderbird
@@ -176,7 +176,7 @@ let
   asusRenderFlag = "--render-node-override=${displayNode}";
 
   chromiumFlagFiles = lib.filterAttrs (app: _:
-    appEnabled app heavyCfg.includeDevAndGameApps && builtins.elem app userAppIds
+    builtins.elem app userAppIds
   ) {
     "com.discordapp.Discord" = "discord-flags.conf";
     "com.spotify.Client" = "spotify-flags.conf";

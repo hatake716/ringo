@@ -1169,18 +1169,27 @@ pub fn discover_disks(dry_run: bool) -> Vec<DiskInfo> {
     parse_lsblk_pairs(&String::from_utf8_lossy(&out.stdout), &protected)
 }
 
-#[allow(dead_code)]
-pub fn check_internet() -> bool {
+pub const CACHE_NIXOS_INFO_URL: &str = "https://cache.nixos.org/nix-cache-info";
+pub const RINGO_CACHE_URL: &str = "https://github.com/hatake716/ringo/releases/download/nix-cache";
+pub const RINGO_CACHE_INFO_URL: &str =
+    "https://github.com/hatake716/ringo/releases/download/nix-cache/nix-cache-info";
+pub const CACHE_NIXOS_PUBKEY: &str =
+    "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
+pub const RINGO_CACHE_PUBKEY: &str =
+    "ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo=";
+
+fn probe_url_reachable(url: &str) -> bool {
     Command::new("curl")
         .args([
             "--head",
+            "--location",
             "--silent",
             "--fail",
             "--connect-timeout",
-            "3",
+            "4",
             "--max-time",
-            "5",
-            "https://cache.nixos.org/nix-cache-info",
+            "8",
+            url,
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1189,7 +1198,38 @@ pub fn check_internet() -> bool {
         .unwrap_or(false)
 }
 
-#[allow(dead_code)]
+pub fn check_internet() -> bool {
+    probe_url_reachable(CACHE_NIXOS_INFO_URL) && probe_url_reachable(RINGO_CACHE_INFO_URL)
+}
+
+/// Ensures NTP time synchronization is active and waits briefly if the system clock looks pre-2025.
+pub fn sync_ntp_clock() {
+    let _ = Command::new("timedatectl")
+        .args(["set-ntp", "true"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    const MIN_VALID_UNIX_SECS: u64 = 1_735_689_600; // 2025-01-01T00:00:00Z
+    for _ in 0..10 {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let synced = Command::new("timedatectl")
+            .args(["show", "-p", "NTPSynchronized", "--value"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes")
+            .unwrap_or(false);
+        if synced || now_secs >= MIN_VALID_UNIX_SECS {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
 pub fn scan_wifi_ssids() -> Vec<(String, String)> {
     let _ = Command::new("nmcli")
         .args(["device", "wifi", "rescan"])
@@ -1205,32 +1245,56 @@ pub fn scan_wifi_ssids() -> Vec<(String, String)> {
     let mut seen = BTreeSet::new();
     let mut list = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let parts: Vec<&str> = line.split(':').collect();
-        if parts.len() >= 3 {
-            let ssid = parts[0].trim();
-            if ssid.is_empty() || !seen.insert(ssid.to_string()) {
-                continue;
-            }
-            let detail = format!("Signal {}%  {}", parts[1], parts[2]);
-            list.push((ssid.to_string(), detail));
+        let Some((left, security)) = line.rsplit_once(':') else {
+            continue;
+        };
+        let Some((raw_ssid, signal)) = left.rsplit_once(':') else {
+            continue;
+        };
+        let ssid = raw_ssid.replace("\\:", ":").trim().to_string();
+        if ssid.is_empty() || !seen.insert(ssid.clone()) {
+            continue;
         }
+        let sec_label = if security.trim().is_empty() {
+            "Open"
+        } else {
+            security.trim()
+        };
+        let detail = format!("Signal {}%  {}", signal.trim(), sec_label);
+        list.push((ssid, detail));
     }
     list
 }
 
-#[allow(dead_code)]
-pub fn connect_wifi(ssid: &str, password: &str) -> Result<(), String> {
+fn connect_wifi_impl(ssid: &str, password: &str, hidden: bool) -> Result<(), String> {
     let mut cmd = Command::new("nmcli");
     cmd.args(["device", "wifi", "connect", ssid]);
     if !password.is_empty() {
         cmd.args(["password", password]);
     }
+    if hidden {
+        cmd.args(["hidden", "yes"]);
+    }
     let out = cmd.output().map_err(|e| format!("nmcli error: {e}"))?;
     if out.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Err(if !stderr.is_empty() { stderr } else { stdout })
     }
+}
+
+pub fn connect_wifi(ssid: &str, password: &str) -> Result<(), String> {
+    connect_wifi_impl(ssid, password, false)
+}
+
+pub fn connect_hidden_wifi(ssid: &str, password: &str) -> Result<(), String> {
+    connect_wifi_impl(ssid, password, true)
+}
+
+pub fn open_nmtui() {
+    let _ = Command::new("nmtui").status();
 }
 
 fn partition_path(disk: &str, num: u32) -> String {
@@ -1386,6 +1450,31 @@ impl Drop for BindMountGuard {
     }
 }
 
+/// RAII guard for temporary SSD staging directory `/mnt/.ringo-install-tmp` during netinstall.
+struct TempDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempDirGuard {
+    fn create(dir: PathBuf) -> Result<Self, String> {
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        Ok(Self { path: Some(dir) })
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().unwrap_or_else(|| Path::new("/tmp"))
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+}
+
 fn list_parted_numbers(disk_path: &str) -> Result<BTreeSet<u32>, String> {
     let out = Command::new("parted")
         .args(["-m", "-s", disk_path, "unit", "B", "print"])
@@ -1488,10 +1577,55 @@ fn create_partition_in_range(
     Ok((new_num, dev_path))
 }
 
+/// Maps a logical store path returned by `nix build --store local?root=/mnt`
+/// (`/nix/store/...`) to its physical path under the mounted target root (`/mnt/nix/store/...`).
+pub fn target_store_physical_path(root: &Path, logical_store_path: &str) -> PathBuf {
+    root.join(logical_store_path.trim().trim_start_matches('/'))
+}
+
+pub fn build_flake_lock_args(ringo_override: Option<&Path>) -> Vec<String> {
+    let mut args = vec!["flake".to_string(), "lock".to_string()];
+    if let Some(p) = ringo_override {
+        args.push("--override-input".to_string());
+        args.push("ringo".to_string());
+        args.push(format!("path:{}", p.display()));
+    }
+    args
+}
+
+pub fn build_netinstall_nix_args(target_attr: &str) -> Vec<String> {
+    let substituters = format!("https://cache.nixos.org {RINGO_CACHE_URL}");
+    let trusted_keys = format!("{CACHE_NIXOS_PUBKEY} {RINGO_CACHE_PUBKEY}");
+    vec![
+        "build".to_string(),
+        "--store".to_string(),
+        "local?root=/mnt".to_string(),
+        "--no-link".to_string(),
+        "--no-update-lock-file".to_string(),
+        "--print-out-paths".to_string(),
+        "--option".to_string(),
+        "substituters".to_string(),
+        substituters,
+        "--option".to_string(),
+        "trusted-public-keys".to_string(),
+        trusted_keys,
+        "--option".to_string(),
+        "fallback".to_string(),
+        "true".to_string(),
+        "--option".to_string(),
+        "max-jobs".to_string(),
+        "1".to_string(),
+        "--option".to_string(),
+        "cores".to_string(),
+        "4".to_string(),
+        target_attr.to_string(),
+    ]
+}
+
 /// Executes installation (or stages generated thin host configs in `/tmp/ringo-installer-dry-run` on dry run).
 pub fn execute_install(
     answers: &InstallAnswers,
-    flake_src: &Path,
+    ringo_override: Option<&Path>,
     dry_run: bool,
     mut on_progress: impl FnMut(usize, usize, &str),
 ) -> Result<PathBuf, String> {
@@ -1762,50 +1896,48 @@ pub fn execute_install(
     fs::write(target_nixos.join("sp-mode-overrides.json"), &sp_json)
         .map_err(|e| format!("write sp-mode-overrides.json: {e}"))?;
 
-    // Step 5: Lock thin host flake offline against ISO pre-seeded inputs, build, install & seed GC roots
+    // Step 5: Lock thin host flake online and build directly into /mnt/nix/store (SSD TMPDIR).
     // Always installs `#ringo` (unified AI-ready base closure with clean `/etc/nixos/sp-mode-overrides.json`).
     let config_name = select_install_config_name();
-    let offline_mode = true;
     let target_attr = format!("/mnt/etc/nixos#nixosConfigurations.{config_name}.config.system.build.toplevel");
     on_progress(
         5,
         total_steps,
-        &format!("Building & installing Ringo OS (#{config_name}) — this may take several minutes ..."),
+        &format!("Downloading & installing Ringo OS (#{config_name}) directly to SSD — this may take several minutes ..."),
     );
 
-    let seed_inputs = fs::read_to_string("/etc/ringo-installer/flake-inputs.env")
-        .map(|env_text| parse_flake_input_overrides(&env_text, flake_src, |p| p.exists()))
-        .unwrap_or_else(|_| parse_flake_input_overrides("", flake_src, |p| p.exists()));
-
-    let mut lock_cmd = Command::new("nix");
-    lock_cmd
-        .current_dir(target_nixos)
-        .args(["flake", "lock", "--offline"]);
-    for arg in &seed_inputs.override_args {
-        lock_cmd.arg(arg);
+    if ringo_override.is_none() && !check_internet() {
+        return Err(
+            "Internet connection (cache.nixos.org / Ringo binary cache) is required for network installation"
+                .to_string(),
+        );
     }
-    let lock_status = lock_cmd
+    sync_ntp_clock();
+
+    let ssd_tmp_guard = TempDirGuard::create(PathBuf::from("/mnt/.ringo-install-tmp"))?;
+    let ssd_cache_dir = ssd_tmp_guard.path().join("cache");
+    fs::create_dir_all(&ssd_cache_dir)
+        .map_err(|e| format!("mkdir {}: {e}", ssd_cache_dir.display()))?;
+
+    let lock_args = build_flake_lock_args(ringo_override);
+    let lock_status = Command::new("nix")
+        .current_dir(target_nixos)
+        .args(&lock_args)
+        .env("TMPDIR", ssd_tmp_guard.path())
+        .env("XDG_CACHE_HOME", &ssd_cache_dir)
         .status()
         .map_err(|e| format!("Failed to start nix flake lock: {e}"))?;
     if !lock_status.success() {
         return Err(format!("nix flake lock failed with status {lock_status}"));
     }
 
-    let mut build_cmd = Command::new("nix");
-    build_cmd.args([
-        "build",
-        "--no-link",
-        "--no-update-lock-file",
-        "--print-out-paths",
-    ]);
-    if offline_mode {
-        build_cmd.args(["--offline", "--option", "substituters", ""]);
-    }
-    build_cmd.arg(&target_attr);
-    build_cmd.stdout(Stdio::piped());
-    build_cmd.stderr(Stdio::inherit());
-
-    let build_out = build_cmd
+    let build_args = build_netinstall_nix_args(&target_attr);
+    let build_out = Command::new("nix")
+        .args(&build_args)
+        .env("TMPDIR", ssd_tmp_guard.path())
+        .env("XDG_CACHE_HOME", &ssd_cache_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
         .output()
         .map_err(|e| format!("Failed to start nix build: {e}"))?;
     if !build_out.status.success() {
@@ -1817,8 +1949,12 @@ pub fn execute_install(
         .unwrap_or("")
         .trim()
         .to_string();
-    if built_system.is_empty() || !Path::new(&built_system).exists() {
-        return Err(format!("Built system path not found: '{built_system}'"));
+    let physical_system = target_store_physical_path(Path::new("/mnt"), &built_system);
+    if built_system.is_empty() || !physical_system.exists() {
+        return Err(format!(
+            "Built system path not found in target store: '{built_system}' (checked {})",
+            physical_system.display()
+        ));
     }
 
     // In dual-boot mode, bind-mount `/run/udev` into `/mnt/run/udev` during `nixos-install` so
@@ -1833,60 +1969,22 @@ pub fn execute_install(
         None
     };
 
-    let mut install_cmd = Command::new("nixos-install");
-    install_cmd.args([
-        "--root",
-        "/mnt",
-        "--no-root-passwd",
-        "--no-channel-copy",
-        "--system",
-        &built_system,
-    ]);
-    if offline_mode {
-        install_cmd.args(["--option", "substituters", ""]);
-    }
-    let status = install_cmd
+    let status = Command::new("nixos-install")
+        .args([
+            "--root",
+            "/mnt",
+            "--no-root-passwd",
+            "--no-channel-copy",
+            "--system",
+            &built_system,
+        ])
+        .env("TMPDIR", ssd_tmp_guard.path())
+        .env("XDG_CACHE_HOME", &ssd_cache_dir)
         .status()
         .map_err(|e| format!("Failed to start nixos-install: {e}"))?;
     drop(_udev_guard);
     if !status.success() {
         return Err(format!("nixos-install failed with status {status}"));
-    }
-
-    // Persist ISO flake inputs into target store and register GC roots so offline local rebuilds
-    // succeed before the user performs their first online update.
-    if !seed_inputs.seed_entries.is_empty() {
-        let mut copy_cmd = Command::new("nix");
-        copy_cmd.args([
-            "copy",
-            "--offline",
-            "--no-check-sigs",
-            "--to",
-            "local?root=/mnt",
-        ]);
-        for (_, store_path) in &seed_inputs.seed_entries {
-            copy_cmd.arg(store_path);
-        }
-        let copy_status = copy_cmd
-            .status()
-            .map_err(|e| format!("Failed to copy ISO seed inputs to /mnt: {e}"))?;
-        if !copy_status.success() {
-            return Err(format!("nix copy ISO seed inputs failed with status {copy_status}"));
-        }
-
-        let gc_seed_dir = Path::new("/mnt/nix/var/nix/gcroots/ringo-iso-seed");
-        fs::create_dir_all(gc_seed_dir)
-            .map_err(|e| format!("mkdir {}: {e}", gc_seed_dir.display()))?;
-        for (link_name, store_path) in &seed_inputs.seed_entries {
-            let link_path = gc_seed_dir.join(link_name);
-            let _ = fs::remove_file(&link_path);
-            std::os::unix::fs::symlink(store_path, &link_path).map_err(|e| {
-                format!(
-                    "symlink {} -> {store_path}: {e}",
-                    link_path.display()
-                )
-            })?;
-        }
     }
 
     // Step 6: Set user and administrator passwords securely into target /etc/shadow
@@ -1900,6 +1998,9 @@ pub fn execute_install(
         set_target_password(admin, &answers.admin_password)?;
     }
 
+    // Remove temporary SSD build/cache directory before syncing & unmounting `/mnt`.
+    drop(ssd_tmp_guard);
+
     // Step 7: Sync and unmount cleanly
     on_progress(7, total_steps, "Syncing disks and unmounting /mnt ...");
     let _ = Command::new("sync").status();
@@ -1910,68 +2011,6 @@ pub fn execute_install(
         .status();
 
     Ok(PathBuf::from("/mnt/etc/nixos"))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FlakeSeedInputs {
-    override_args: Vec<String>,
-    seed_entries: Vec<(&'static str, String)>,
-}
-
-fn parse_flake_input_overrides(
-    env_text: &str,
-    fallback_flake_src: &Path,
-    path_exists: impl Fn(&Path) -> bool,
-) -> FlakeSeedInputs {
-    let mut override_args = Vec::new();
-    let mut seed_entries = Vec::new();
-    let mut saw_ringo_src = false;
-
-    for line in env_text.lines() {
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let path = v.trim();
-        if path.is_empty() || !path_exists(Path::new(path)) {
-            continue;
-        }
-        let mapping = match k.trim() {
-            "RINGO_SRC_PATH" => {
-                saw_ringo_src = true;
-                Some(("ringo", "ringo"))
-            }
-            "NIXPKGS_PATH" => Some(("nixpkgs", "ringo/nixpkgs")),
-            "NIXPKGS_KERNEL_PATH" => Some(("nixpkgs-kernel", "ringo/nixpkgs-kernel")),
-            "CRANE_PATH" => Some(("crane", "ringo/crane")),
-            "HOME_MANAGER_PATH" => Some(("home-manager", "ringo/home-manager")),
-            "NIX_FLATPAK_PATH" => Some(("nix-flatpak", "ringo/nix-flatpak")),
-            _ => None,
-        };
-        if let Some((seed_name, input_name)) = mapping {
-            override_args.push("--override-input".to_string());
-            override_args.push(input_name.to_string());
-            override_args.push(format!("path:{path}"));
-            seed_entries.push((seed_name, path.to_string()));
-        }
-    }
-
-    if !saw_ringo_src && path_exists(fallback_flake_src) {
-        let fallback_str = fallback_flake_src.to_string_lossy().into_owned();
-        override_args.splice(
-            0..0,
-            [
-                "--override-input".to_string(),
-                "ringo".to_string(),
-                format!("path:{fallback_str}"),
-            ],
-        );
-        seed_entries.insert(0, ("ringo", fallback_str));
-    }
-
-    FlakeSeedInputs {
-        override_args,
-        seed_entries,
-    }
 }
 
 #[cfg(test)]
@@ -2184,72 +2223,45 @@ NAME="nvme0n1p5" PATH="/dev/nvme0n1p5" SIZE="1073741824" TYPE="part" FSTYPE="ntf
     }
 
     #[test]
-    fn flake_input_overrides_include_ringo_src_kernel_and_crane() {
-        let env_text = "\
-RINGO_SRC_PATH=/nix/store/000-ringo-src
-NIXPKGS_PATH=/nix/store/aaa-nixpkgs
-NIXPKGS_KERNEL_PATH=/nix/store/bbb-nixpkgs-kernel
-CRANE_PATH=/nix/store/ccc-crane
-HOME_MANAGER_PATH=/nix/store/ddd-home-manager
-NIX_FLATPAK_PATH=/nix/store/eee-nix-flatpak
-MISSING_INPUT=/nix/store/fff-missing
-EMPTY_INPUT=
-UNKNOWN_KEY=/nix/store/ggg-unknown
-";
-        let parsed = parse_flake_input_overrides(
-            env_text,
-            Path::new("/etc/ringo-installer/flake-src"),
-            |p| !p.ends_with("fff-missing"),
-        );
+    fn target_store_physical_path_maps_logical_to_mounted_root() {
         assert_eq!(
-            parsed.override_args,
+            target_store_physical_path(
+                Path::new("/mnt"),
+                "/nix/store/00000000000000000000000000000000-nixos-system-ringo"
+            ),
+            PathBuf::from("/mnt/nix/store/00000000000000000000000000000000-nixos-system-ringo")
+        );
+    }
+
+    #[test]
+    fn netinstall_nix_args_target_mnt_store_and_ringo_cache() {
+        let args = build_netinstall_nix_args(
+            "/mnt/etc/nixos#nixosConfigurations.ringo.config.system.build.toplevel",
+        );
+        assert!(args.windows(2).any(|w| w == ["--store", "local?root=/mnt"]));
+        assert!(args.contains(&"--no-update-lock-file".to_string()));
+        assert!(args.contains(&"--print-out-paths".to_string()));
+        let joined = args.join(" ");
+        assert!(joined.contains("https://cache.nixos.org"));
+        assert!(joined.contains(RINGO_CACHE_URL));
+        assert!(joined.contains(CACHE_NIXOS_PUBKEY));
+        assert!(joined.contains(RINGO_CACHE_PUBKEY));
+        assert!(!args.contains(&"--offline".to_string()));
+    }
+
+    #[test]
+    fn flake_lock_args_supports_optional_ringo_override() {
+        assert_eq!(build_flake_lock_args(None), vec!["flake", "lock"]);
+        assert_eq!(
+            build_flake_lock_args(Some(Path::new("/tmp/ringo-src"))),
             vec![
+                "flake",
+                "lock",
                 "--override-input",
                 "ringo",
-                "path:/nix/store/000-ringo-src",
-                "--override-input",
-                "ringo/nixpkgs",
-                "path:/nix/store/aaa-nixpkgs",
-                "--override-input",
-                "ringo/nixpkgs-kernel",
-                "path:/nix/store/bbb-nixpkgs-kernel",
-                "--override-input",
-                "ringo/crane",
-                "path:/nix/store/ccc-crane",
-                "--override-input",
-                "ringo/home-manager",
-                "path:/nix/store/ddd-home-manager",
-                "--override-input",
-                "ringo/nix-flatpak",
-                "path:/nix/store/eee-nix-flatpak",
+                "path:/tmp/ringo-src"
             ]
         );
-        assert_eq!(
-            parsed.seed_entries,
-            vec![
-                ("ringo", "/nix/store/000-ringo-src".to_string()),
-                ("nixpkgs", "/nix/store/aaa-nixpkgs".to_string()),
-                ("nixpkgs-kernel", "/nix/store/bbb-nixpkgs-kernel".to_string()),
-                ("crane", "/nix/store/ccc-crane".to_string()),
-                ("home-manager", "/nix/store/ddd-home-manager".to_string()),
-                ("nix-flatpak", "/nix/store/eee-nix-flatpak".to_string()),
-            ]
-        );
-
-        let fallback = parse_flake_input_overrides(
-            "NIXPKGS_PATH=/nix/store/aaa-nixpkgs\n",
-            Path::new("/etc/ringo-installer/flake-src"),
-            |_| true,
-        );
-        assert_eq!(fallback.override_args[0..3], [
-            "--override-input",
-            "ringo",
-            "path:/etc/ringo-installer/flake-src",
-        ]);
-        assert_eq!(fallback.seed_entries[0], (
-            "ringo",
-            "/etc/ringo-installer/flake-src".to_string()
-        ));
     }
 
     #[test]

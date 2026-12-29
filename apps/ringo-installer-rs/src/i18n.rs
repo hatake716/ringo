@@ -68,6 +68,146 @@ impl Text {
         }
     }
 
+    pub fn step_network_title(&self) -> &'static str {
+        if self.ja() {
+            "ネットワーク接続の確認（インターネット / Wi-Fi）"
+        } else {
+            "Network Connection (Internet / Wi-Fi)"
+        }
+    }
+
+    pub fn step_network_desc(&self, connected: bool, has_override: bool) -> &'static str {
+        if has_override {
+            if self.ja() {
+                "ローカル Flake 上書きモードが有効です。必要に応じてネットワークを設定するか、このまま次へ進んでください。"
+            } else {
+                "Local Flake override mode is active. Configure networking if needed or continue directly."
+            }
+        } else if connected {
+            if self.ja() {
+                "✓ インターネット接続（cache.nixos.org / Ringo バイナリキャッシュ到達）を確認しました。\nこのまま次へ進むか、別の Wi-Fi ネットワークへ切り替えることができます。"
+            } else {
+                "✓ Internet connectivity verified (cache.nixos.org and Ringo binary cache reachable).\nContinue to the next step or switch Wi-Fi if needed."
+            }
+        } else if self.ja() {
+            "⚠ インターネット未接続です。このネットインストーラーは最新の Ringo OS をオンライン取得して SSD へ導入するため、有線 LAN または Wi-Fi 接続が必要です。"
+        } else {
+            "⚠ No internet connection detected. This netinstall media downloads Ringo OS online directly to your SSD; connect Ethernet or join Wi-Fi."
+        }
+    }
+
+    pub fn net_continue_option(&self) -> &'static str {
+        if self.ja() {
+            "接続済み — 次へ進む"
+        } else {
+            "Connected — Continue to next step"
+        }
+    }
+
+    pub fn net_wifi_scan_option(&self) -> &'static str {
+        if self.ja() {
+            "Wi-Fi ネットワークをスキャンして接続する"
+        } else {
+            "Scan and connect to a Wi-Fi network"
+        }
+    }
+
+    pub fn net_recheck_option(&self) -> &'static str {
+        if self.ja() {
+            "接続を再確認する（有線 LAN ケーブルを接続した場合など）"
+        } else {
+            "Re-check internet connection (e.g. after plugging in Ethernet)"
+        }
+    }
+
+    pub fn net_nmtui_option(&self) -> &'static str {
+        if self.ja() {
+            "高度なネットワーク設定を開く (nmtui)"
+        } else {
+            "Open advanced network manager (nmtui)"
+        }
+    }
+
+    pub fn net_wifi_list_title(&self) -> &'static str {
+        if self.ja() {
+            "接続する Wi-Fi (SSID) を選択してください"
+        } else {
+            "Select Wi-Fi Network (SSID)"
+        }
+    }
+
+    pub fn net_wifi_list_desc(&self) -> &'static str {
+        if self.ja() {
+            "接続したいアクセスポイントを選ぶか、非公開 SSID を手動で入力してください。"
+        } else {
+            "Choose an available Wi-Fi access point or enter a hidden SSID manually."
+        }
+    }
+
+    pub fn net_wifi_no_networks(&self) -> &'static str {
+        if self.ja() {
+            "周囲の Wi-Fi が見つかりませんでした。非公開 SSID を入力するか、再スキャン / nmtui を試してください。"
+        } else {
+            "No Wi-Fi networks found. Try entering a hidden SSID, rescanning, or opening nmtui."
+        }
+    }
+
+    pub fn net_wifi_hidden_option(&self) -> &'static str {
+        if self.ja() {
+            "非公開ネットワーク (SSID を手入力する)..."
+        } else {
+            "Hidden network (enter SSID manually)..."
+        }
+    }
+
+    pub fn net_wifi_rescan_option(&self) -> &'static str {
+        if self.ja() {
+            "Wi-Fi を再スキャンする"
+        } else {
+            "Rescan Wi-Fi networks"
+        }
+    }
+
+    pub fn net_wifi_ssid_title(&self) -> &'static str {
+        if self.ja() {
+            "非公開 Wi-Fi の SSID を入力してください"
+        } else {
+            "Enter Hidden Wi-Fi SSID"
+        }
+    }
+
+    pub fn net_wifi_ssid_prompt(&self) -> &'static str {
+        if self.ja() { "Wi-Fi ネットワーク名 (SSID)" } else { "Wi-Fi network name (SSID)" }
+    }
+
+    pub fn net_wifi_ssid_empty(&self) -> &'static str {
+        if self.ja() { "SSID を入力してください。" } else { "SSID cannot be empty." }
+    }
+
+    pub fn net_wifi_pass_title(&self, ssid: &str) -> String {
+        if self.ja() {
+            format!("Wi-Fi「{ssid}」のパスワード")
+        } else {
+            format!("Password for Wi-Fi '{ssid}'")
+        }
+    }
+
+    pub fn net_wifi_pass_desc(&self) -> &'static str {
+        if self.ja() {
+            "WPA/WPA2/WPA3 パスフレーズを入力してください（パスワードなしのオープン Wi-Fi の場合は空のまま Enter）。"
+        } else {
+            "Enter WPA/WPA2/WPA3 passphrase (press Enter with empty input for open Wi-Fi)."
+        }
+    }
+
+    pub fn net_wifi_connecting(&self, ssid: &str) -> String {
+        if self.ja() {
+            format!("Wi-Fi「{ssid}」へ接続し、バイナリキャッシュへの到達を確認しています...")
+        } else {
+            format!("Connecting to Wi-Fi '{ssid}' and checking binary cache reachability...")
+        }
+    }
+
     pub fn step_timezone_title(&self) -> &'static str {
         if self.ja() {
             "タイムゾーンを選択してください"
@@ -285,15 +425,23 @@ impl Text {
         }
     }
 
+    pub fn install_method_summary(&self) -> &'static str {
+        if self.ja() {
+            "ネットワーク導入 (github:hatake716/ringo/stable ・ SSD へ直接キャッシュ取得)"
+        } else {
+            "Network install (github:hatake716/ringo/stable -> direct to SSD store)"
+        }
+    }
+
     pub fn kernel_summary(&self) -> &'static str {
         "Ringo Linux 7.4 v3 (linux-ringo / ThinLTO / Rust BORE-RS+GPU-RS+IO+NTSYNC / x86-64-v3)"
     }
 
     pub fn initial_apps_summary(&self) -> &'static str {
         if self.ja() {
-            "Ringo 標準アプリ + Chromium・Codex・Claude Code・Antigravity (CLI & デスクトップ) + 基本 Flatpak 7 種"
+            "Ringo 標準アプリ + Chromium・AI エージェント 6 種・Web アプリ 5 種 + Google Chrome・LibreOffice・Adobe Reader・Obsidian 等の基本 Flatpak 9 種"
         } else {
-            "Ringo core apps + Chromium, Codex, Claude Code & Antigravity (CLI & Desktop) + 7 base Flatpaks"
+            "Ringo core apps + Chromium, 6 AI agents, 5 Web apps + 9 base Flatpaks (Google Chrome, LibreOffice, Adobe Reader, Obsidian, etc.)"
         }
     }
 

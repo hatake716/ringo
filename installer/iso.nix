@@ -1,30 +1,22 @@
-# installer/iso.nix — Ringo OS インストールメディア (UEFI / Legacy BIOS ハイブリッド ISO)。
+# installer/iso.nix — Ringo OS ネットワークインストールメディア (< 1.5 GB・UEFI / Legacy BIOS ハイブリッド ISO)。
 #
 # 特徴:
 # - 起動すると tty1 上で Wayland キオスク (cage + foot, WLR_RENDERER=pixman) により
-#   Noto Sans CJK JP + 24bit TrueColor のターミナルで対話型インストーラー `ringo-installer` を自動起動。
+#   Migu 1M / Fira Mono + 24bit TrueColor のターミナルで対話型インストーラー `ringo-installer` を自動起動。
 #   DRM/KMS が使えない環境では Linux VT へ自動フォールバック。
-# - キーボード配列選択 (jp / us) に合わせてライブ環境の XKB / コンソール配列を即時切替。
-# - 16 GB USB メディア (実効 ~14.3–14.9 GiB) に余裕で収まる完全オフライン対応構成:
-#   - Ringo 標準ベースクロージャ全体（Chromium・Codex・Claude Code・Antigravity CLI & デスクトップ含む）+
-#     ロック済み Flake 入力を内蔵 -> 単独導入・デュアルブートとも 100% オフラインで完結
-#   - 導入後の SP 拡張は、システム設定「Ringo SPモード」の AI プロンプトから実機に合わせて構成
+# - キーボード配列選択 (jp / us) に合わせてライブ環境の XKB / コンソール配列を即時切替し、
+#   続くネットワーク設定ステップで有線 LAN 確認または Wi-Fi 接続 (nmcli) を案内。
+# - 1.5 GB 未満（目標 ~700 MiB、2 GB 以上の USB メディアおよび GitHub Releases 直接配布対応）:
+#   - ライブ環境は x86-64 PC 向け厳選ファームウェア + pixman + gitMinimal 版 RNIX + 軽量日本語フォントで構成
+#   - 導入先 SSD の `/mnt/nix/store` へ `github:hatake716/ringo/stable` を直接評価・キャッシュ取得
+#     （cache.nixos.org + hatake716/ringo@nix-cache + 公式バイナリ展開、RAM tmpfs 非消費）
+#   - 単独導入・デュアルブート（GRUB2 + os-prober）両対応
 
 {
   config,
   lib,
   pkgs,
   modulesPath,
-  nixpkgs,
-  nixpkgs-kernel,
-  crane,
-  home-manager,
-  nix-flatpak,
-  ringo8gbSystem,
-  ringo8gbInstalledUefiJp,
-  ringo8gbInstalledUefiDualBoot,
-  ringo8gbInstalledBiosUs,
-  spPkgs,
   ...
 }:
 
@@ -32,133 +24,78 @@ let
   installerPkg = pkgs.localPackages.ringo-installer-rs;
   bootArtwork = import ./boot-artwork.nix { inherit pkgs; };
 
-  # インストール先 /etc/nixos へ複製するクリーンな Ringo Flake ソース。
-  # ホワイトリスト方式で Ringo OS 汎用ファイルのみ抽出し、開発機固有データや
-  # .git / target / result を混入させない。開発リポジトリからのビルド時は
-  # 汎用 Flake オーバーレイ (flake.nix / README.md / LICENSE 等) を自動適用する。
-  hasPublicOverlay = builtins.pathExists ../public-sync/overlay/README.md;
-
-  allowlistedFullDirs = [
-    "desktop"
-    "apps"
-    "pkgs"
-    "modules"
-    "installer"
-    "LICENSES"
-  ];
-
-  allowlistedTopFiles = [
-    "flake.nix"
-    "flake.lock"
-    "configuration.nix"
-    "hardware-configuration.nix"
-    "update.sh"
-    "README.md"
-    "LICENSE"
-    ".gitignore"
-    ".gitattributes"
-  ];
-
-  allowlistedExactPaths = [
-    "profiles"
-    "profiles/ringo-sp.nix"
-    "lib"
-    "lib/install-config.nix"
-    "lib/mk-host.nix"
-    "home"
-    "home/ringo-user.nix"
-    "docs"
-    "docs/AGENT-MEMORY.md"
-    "docs/assets"
-    "docs/opencode-migration"
-    "docs/opencode-migration/files"
-    "docs/opencode-migration/files/opencode.template.json"
-    "restore"
-    "restore/fan-studio"
-    "restore/fan-studio/profiles.json"
-    "vms"
-    "vms/googlebook-os"
-    "vms/googlebook-os/graphics"
-    "vms/googlebook-os/graphics/virglrenderer"
-    "vms/windows11"
-    "vms/windows11/deny-device-open.bpf.c"
-    "vms/windows11/device-open-guard.c"
-    "vms/windows11/sd-handoff-extension.py"
-    "vms/windows11/icon.svg"
-    "tests"
-    "tests/check_looking_glass_handlers.py"
-    "tests/test_package_update.py"
-    "tests/test_steam_lossless_dll.py"
-    "tests/steam_gpu_topology.py"
-    "tests/test_ringo_installer.py"
-    "tests/test_host_upgrade_compat.py"
-    "tests/fixtures"
-    "tests/fixtures/hosts"
-  ];
-
-  rawSanitizedFlakeSrc = lib.cleanSourceWith {
-    src = ../.;
-    filter = path: type:
-      let
-        rootPrefix = toString ../. + "/";
-        rel = lib.removePrefix rootPrefix (toString path);
-        base = builtins.baseNameOf path;
-        topDir = builtins.head (lib.splitString "/" rel);
-        notIgnored =
-          !(builtins.elem base [
-            ".git"
-            ".claude"
-            ".codex"
-            "target"
-            "__pycache__"
-          ])
-          && !(lib.hasPrefix "result" base)
-          && !(lib.hasSuffix ".pyc" base)
-          && !(lib.hasSuffix ".pyo" base)
-          && !(lib.hasSuffix ".backup" base)
-          && lib.cleanSourceFilter path type;
-        isAllowed =
-          builtins.elem topDir allowlistedFullDirs
-          || builtins.elem rel allowlistedTopFiles
-          || builtins.elem rel allowlistedExactPaths
-          || lib.hasPrefix "docs/assets/" rel
-          || lib.hasPrefix "tests/fixtures/hosts/" rel
-          || lib.hasPrefix "vms/googlebook-os/graphics/virglrenderer/" rel;
-      in
-      notIgnored && isAllowed;
+  # ライブ環境の RNIX ラッパーだけ gitMinimal に差し替え、python3 と git-doc (~70 MiB) を除外する。
+  # unwrapped バイナリは共有されるため Rust の再ビルドは発生しない。
+  rnixInstaller = pkgs.localPackages.rnix.override {
+    git = pkgs.gitMinimal;
   };
 
-  sanitizedOverlaySrc = lib.cleanSourceWith {
-    src = ../public-sync/overlay;
-    filter = path: type:
-      let
-        rootPrefix = toString ../public-sync/overlay + "/";
-        rel = lib.removePrefix rootPrefix (toString path);
-        base = builtins.baseNameOf path;
-        topDir = builtins.head (lib.splitString "/" rel);
-      in
-      topDir != ".github"
-      && !(builtins.elem base [ ".git" "__pycache__" ])
-      && !(lib.hasSuffix ".pyc" base)
-      && !(lib.hasSuffix ".pyo" base)
-      && lib.cleanSourceFilter path type;
-  };
+  # x86-64 PC のライブ起動・Wi-Fi・有線 LAN・Bluetooth・Intel/AMD 表示 KMS に必要な
+  # ファームウェアだけを残し、ARM SoC・データセンター NIC・NVIDIA CUDA/GSP 等を除外する。
+  dropFirmwareEntries = [
+    "qcom"
+    "nvidia"
+    "mrvl"
+    "mellanox"
+    "netronome"
+    "dpaa2"
+    "qed"
+    "cxgb4"
+    "liquidio"
+    "ti-connectivity"
+    "nxp"
+    "cirrus"
+    "ti"
+    "cnm"
+    "amphion"
+    "meson"
+    "rockchip"
+    "arm"
+    "renesas"
+    "imx"
+    "s5p-mfc"
+    "qlogic"
+    "cavium"
+    "chelsio"
+    "cis"
+    "marvell"
+    "myricom"
+    "netxen"
+    "slicoss"
+    "vxge"
+    "phanfw.bin.zst"
+  ];
 
-  sanitizedFlakeSrc =
-    pkgs.runCommandLocal "ringo-installer-flake-src" { } (''
-      mkdir -p "$out"
-      cp -a ${rawSanitizedFlakeSrc}/. "$out/"
-      chmod -R u+w "$out"
-    '' + lib.optionalString hasPublicOverlay ''
-      cp -a --no-preserve=ownership ${sanitizedOverlaySrc}/. "$out/"
-      chmod -R u+w "$out"
-    '');
+  curatedPcFirmware = pkgs.runCommandLocal "ringo-installer-pc-firmware" { } ''
+    mkdir -p "$out/lib/firmware"
+    cp -a "${pkgs.linux-firmware}/lib/firmware/." "$out/lib/firmware/"
+    chmod -R u+w "$out"
+    for entry in ${lib.escapeShellArgs dropFirmwareEntries}; do
+      rm -rf "$out/lib/firmware/$entry"
+    done
+    # 除外したディレクトリを参照する壊れたシンボリックリンクも除去する
+    # (hardware.firmware の compressFirmwareZstd が broken symlink 検査を行うため必須)
+    find -L "$out/lib/firmware" -type l -delete
+    test -z "$(find -L "$out/lib/firmware" -type l)"
+    test -d "$out/lib/firmware/intel/iwlwifi"
+    test -d "$out/lib/firmware/amdgpu"
+    test -d "$out/lib/firmware/i915"
+  '';
+
+  # ライブターミナル (foot) 用の軽量日本語等幅フォント (Migu 1M Regular/Bold のみ)。
+  installerJpFont = pkgs.runCommandLocal "ringo-installer-jp-font" { } ''
+    mkdir -p "$out/share/fonts/truetype/migu"
+    for f in $(find "${pkgs.migu}" -type f -name 'migu-1m-*.ttf' | sort); do
+      cp -a "$f" "$out/share/fonts/truetype/migu/"
+    done
+    test -n "$(ls -A "$out/share/fonts/truetype/migu")"
+  '';
 
   # Ringo ダーク配色 (tuigreet の #0d1a2a + 5 色プリズム) と日本語フォントを備えた foot 設定。
   footConfig = pkgs.writeText "ringo-installer-foot.ini" ''
     [main]
     term=xterm-256color
-    font=Fira Mono:size=12,Noto Sans Mono CJK JP:size=12,Noto Sans CJK JP:size=12
+    font=Fira Mono:size=12,Migu 1M:size=12
     dpi-aware=no
     pad=16x12 center
     box-drawings-uses-font-glyphs=no
@@ -247,7 +184,6 @@ let
           set +e
           cage -s -- foot -c ${footConfig} -- \
             ${installerPkg}/bin/ringo-installer \
-            --flake-src /etc/ringo-installer/flake-src \
             --state-file "$state_file"
           rc=$?
           set -e
@@ -256,13 +192,11 @@ let
             unset RINGO_LIVE_XKB_LAYOUT COLORTERM
             export TERM="linux"
             ${installerPkg}/bin/ringo-installer \
-              --flake-src /etc/ringo-installer/flake-src \
               --state-file "$state_file" || true
           fi
         else
           unset RINGO_LIVE_XKB_LAYOUT COLORTERM
           ${installerPkg}/bin/ringo-installer \
-            --flake-src /etc/ringo-installer/flake-src \
             --state-file "$state_file" || true
         fi
 
@@ -286,100 +220,23 @@ let
       exec ${pkgs.bashInteractive}/bin/bash --login
     '';
   };
-
-  # 完全オフライン導入（単独 UEFI/BIOS・デュアルブート UEFI/BIOS）のために
-  # ISO 内 Nix ストアへ同梱するパス群。
-  # Chromium・Codex・Claude Code・Antigravity（CLI & デスクトップ）は標準ベースクロージャに含まれる。
-  preseededStorePaths = [
-    # 1. Ringo 標準ベースシステムクロージャ全体 (単独 UEFI/jp + デュアルブート UEFI/GRUB+os-prober +
-    #    Legacy BIOS/us 参照機を含め、任意ユーザー・言語・配列・タイムゾーン・単独/デュアルブートで
-    #    100% オフライン導入を実現)
-    ringo8gbSystem.config.system.build.toplevel
-    ringo8gbInstalledUefiJp.config.system.build.toplevel
-    ringo8gbInstalledUefiDualBoot.config.system.build.toplevel
-    ringo8gbInstalledBiosUs.config.system.build.toplevel
-
-    # 2. ロック済み Flake 入力 (オフライン評価に必須)
-    nixpkgs.outPath
-    nixpkgs-kernel.outPath
-    crane.outPath
-    home-manager.outPath
-    nix-flatpak.outPath
-
-    # 3. インストーラー本体・RNIX・クリーン Flake ソース
-    installerPkg
-    pkgs.localPackages.rnix
-    sanitizedFlakeSrc
-
-    # 4. オフライン nix build で新規ホストの軽量 drv (etc/initrd/home-manager/GRUB/Plymouth) を
-    #    組み立てるためのビルドツール群 (AMD/Intel マイクロコード・kmod 全出力・ラッパー/XKB 検証含む)
-    pkgs.glibcLocales
-    pkgs.grub2
-    pkgs.grub2_efi
-    pkgs.os-prober
-    pkgs.efibootmgr
-    pkgs.ntfs3g
-    pkgs.microcode-amd
-    pkgs.microcode-intel
-    pkgs.libcap-text-verifier
-    pkgs.xkbvalidate
-    pkgs.libfido2
-    pkgs.stdenvNoCC
-    pkgs.stdenv
-    pkgs.buildPackages.lndir
-    pkgs.buildPackages.texinfo
-    pkgs.buildPackages.libxml2.bin
-    pkgs.buildPackages.libxml2.dev
-    pkgs.buildPackages.nukeReferences
-    pkgs.buildPackages.installShellFiles
-    pkgs.perl
-    pkgs.python3
-    pkgs.jq
-    pkgs.librsvg
-    pkgs.makeWrapper
-    pkgs.makeShellWrapper
-    pkgs.lz4
-    pkgs.zstd
-    pkgs.cpio
-    pkgs.dosfstools
-    pkgs.e2fsprogs
-    pkgs.fish
-    pkgs.dconf
-    pkgs.libxslt
-    pkgs.desktop-file-utils
-    pkgs.shared-mime-info
-    pkgs.gnutar
-    pkgs.gzip
-    pkgs.xz
-    pkgs.bzip2
-    pkgs.diffutils
-    pkgs.findutils
-    pkgs.gawk
-    pkgs.gnugrep
-    pkgs.gnused
-    pkgs.coreutils
-    pkgs.util-linux
-    pkgs.mkpasswd
-    pkgs.nixos-install-tools
-    pkgs.babelfish
-    pkgs.emptyDirectory
-  ]
-  ++ pkgs.kmod.all
-  ++ ((pkgs.formats.toml { }).generate "ringo-iso-toml-probe.toml" { a = 1; }).nativeBuildInputs;
 in
 {
+  # installation-cd-base.nix / profiles/base.nix 由来の重量ツール (vim/xfs/cifs/w3m/testdisk 等) を省き、
+  # iso-image.nix + minimal.nix + installation-device.nix でスリムなライブ環境を構成する。
   imports = [
-    "${modulesPath}/installer/cd-dvd/installation-cd-minimal.nix"
+    "${modulesPath}/installer/cd-dvd/iso-image.nix"
+    "${modulesPath}/profiles/minimal.nix"
+    "${modulesPath}/profiles/installation-device.nix"
   ];
 
-  # ---- ISO メタデータ & 16 GB USB 最適化 -----------------------------------
+  # ---- ISO メタデータ & 1.5 GB 未満ネットインストール構成 ------------------
   image.baseName = lib.mkForce "ringo-installer-${config.system.nixos.version}-${pkgs.stdenv.hostPlatform.system}";
   isoImage = {
     volumeID = lib.mkForce "RINGO_INSTALLER";
     makeEfiBootable = true;
     makeUsbBootable = true;
     squashfsCompression = "zstd -Xcompression-level 19";
-    storeContents = preseededStorePaths;
     grubTheme = lib.mkForce bootArtwork.grubTheme;
     efiSplashImage = lib.mkForce bootArtwork.efiSplashImage;
     splashImage = lib.mkForce bootArtwork.biosSplashImage;
@@ -394,7 +251,11 @@ in
     vendorId = "ringo";
   };
 
-  # インストール先と同一の Ringo 専用カーネル (linux-ringo) を共有して squashfs の重複を無くす。
+  swapDevices = lib.mkImageMediaOverride [ ];
+  fileSystems = lib.mkImageMediaOverride config.lib.isoFileSystems;
+  boot.initrd.luks.devices = lib.mkImageMediaOverride { };
+
+  # インストール先と同一の Ringo 専用カーネル (linux-ringo) を使用する。
   # ZFS モジュールを無効化しないと最新カーネルで評価が失敗するため外す。
   boot.kernelPackages = lib.mkForce (
     pkgs.localPackages.linux-ringo.passthru.linuxPackages
@@ -402,61 +263,82 @@ in
   );
   # linux-ringo は CONFIG_FIREWIRE=n / CONFIG_ATA_SFF=n / CONFIG_SCSI_HPSA=n / CONFIG_FUSION=n /
   # CONFIG_MEGARAID_*=n / CONFIG_SCSI_AACRAID=n / CONFIG_SCSI_SMARTPQI=n でレガシー FireWire・PATA・
-  # SFF-SATA およびエンタープライズ RAID/SAS HBA を排除しているため initrd からも除外する (ahci / nvme は維持)。
-  boot.initrd.availableKernelModules = lib.genAttrs [
-    "ata_piix"
-    "ohci1394"
-    "sbp2"
-    "pata_ali"
-    "pata_amd"
-    "pata_artop"
-    "pata_atiixp"
-    "pata_efar"
-    "pata_hpt366"
-    "pata_hpt37x"
-    "pata_hpt3x2n"
-    "pata_hpt3x3"
-    "pata_it8213"
-    "pata_it821x"
-    "pata_jmicron"
-    "pata_marvell"
-    "pata_mpiix"
-    "pata_netcell"
-    "pata_ns87410"
-    "pata_oldpiix"
-    "pata_pcmcia"
-    "pata_pdc2027x"
-    "pata_rz1000"
-    "pata_serverworks"
-    "pata_sil680"
-    "pata_sis"
-    "pata_sl82c105"
-    "pata_triflex"
-    "pata_via"
-    "sata_nv"
-    "sata_promise"
-    "sata_qstor"
-    "sata_sil"
-    "sata_sis"
-    "sata_svw"
-    "sata_sx4"
-    "sata_uli"
-    "sata_via"
-    "sata_vsc"
-    "hpsa"
-    "mptspi"
-    "mptfc"
-    "mptsas"
-    "mptscsih"
-    "mptbase"
-    "megaraid"
-    "megaraid_mbox"
-    "megaraid_mm"
-    "megaraid_sas"
-    "aacraid"
-    "smartpqi"
-  ] (_: lib.mkForce false);
-  boot.supportedFilesystems.zfs = lib.mkForce false;
+  # SFF-SATA およびエンタープライズ RAID/SAS HBA を排除しているため initrd からも除外する。
+  # enableAllHardware = false のもとで USB / SD / 仮想環境起動に必要なモジュールは明示維持する。
+  boot.initrd.availableKernelModules =
+    (lib.genAttrs [
+      "usb_storage"
+      "sdhci_pci"
+      "xhci-pci-renesas"
+      "virtio_pci"
+      "virtio_blk"
+      "virtio_scsi"
+      "virtio_net"
+      "virtio_console"
+      "hv_storvsc"
+      "vmw_pvscsi"
+    ] (_: true))
+    // (lib.genAttrs [
+      "ata_piix"
+      "ohci1394"
+      "sbp2"
+      "pata_ali"
+      "pata_amd"
+      "pata_artop"
+      "pata_atiixp"
+      "pata_efar"
+      "pata_hpt366"
+      "pata_hpt37x"
+      "pata_hpt3x2n"
+      "pata_hpt3x3"
+      "pata_it8213"
+      "pata_it821x"
+      "pata_jmicron"
+      "pata_marvell"
+      "pata_mpiix"
+      "pata_netcell"
+      "pata_ns87410"
+      "pata_oldpiix"
+      "pata_pcmcia"
+      "pata_pdc2027x"
+      "pata_rz1000"
+      "pata_serverworks"
+      "pata_sil680"
+      "pata_sis"
+      "pata_sl82c105"
+      "pata_triflex"
+      "pata_via"
+      "sata_nv"
+      "sata_promise"
+      "sata_qstor"
+      "sata_sil"
+      "sata_sis"
+      "sata_svw"
+      "sata_sx4"
+      "sata_uli"
+      "sata_via"
+      "sata_vsc"
+      "hpsa"
+      "mptspi"
+      "mptfc"
+      "mptsas"
+      "mptscsih"
+      "mptbase"
+      "megaraid"
+      "megaraid_mbox"
+      "megaraid_mm"
+      "megaraid_sas"
+      "aacraid"
+      "smartpqi"
+    ] (_: lib.mkForce false));
+  boot.supportedFilesystems = {
+    ext4 = true;
+    vfat = true;
+    btrfs = true;
+    ntfs = true;
+    exfat = true;
+    zfs = lib.mkForce false;
+  };
   boot.kernelModules = [ "ext4" "vfat" "btrfs" "xfs" "exfat" "ntfs3" ];
   boot.consoleLogLevel = 3;
   boot.kernelParams = [
@@ -468,6 +350,7 @@ in
     "systemd.show_status=auto"
     "vt.global_cursor_default=0"
   ];
+  boot.loader.grub.memtest86.enable = lib.mkForce false;
   boot.plymouth = {
     enable = true;
     theme = "ringo-installer";
@@ -475,15 +358,28 @@ in
     logo = bootArtwork.plymouthLogo;
   };
 
-  hardware.enableRedistributableFirmware = true;
-  hardware.enableAllFirmware = true;
-  hardware.graphics.enable = true;
+  hardware.enableAllHardware = lib.mkForce false;
+  hardware.enableAllFirmware = lib.mkForce false;
+  hardware.enableRedistributableFirmware = lib.mkForce false;
+  hardware.firmware = lib.mkForce [
+    curatedPcFirmware
+    pkgs.wireless-regdb
+  ];
+  # cage は WLR_RENDERER=pixman で動作するため mesa / llvm (~182 MiB) をライブ環境へ同梱しない。
+  hardware.graphics.enable = lib.mkForce false;
 
-  # ---- ネットワーク (NetworkManager + wpa_supplicant + nmcli Wi-Fi 対応) ---
-  # networking.networkmanager.enable = true が DBus 制御の wpa_supplicant を自動で有効化する。
+  # 8 GB RAM 環境での Flake 評価・展開に備えて zram スワップを有効化する。
+  zramSwap = {
+    enable = true;
+    algorithm = "lz4";
+    memoryPercent = 100;
+  };
+
+  # ---- ネットワーク (NetworkManager + wpa_supplicant + nmcli Wi-Fi + NTP) ---
   networking.hostName = "ringo-installer";
   networking.networkmanager.enable = true;
   networking.networkmanager.wifi.powersave = false;
+  services.timesyncd.enable = true;
 
   # ---- ロケール・フォント・コンソール --------------------------------------
   i18n.defaultLocale = "ja_JP.UTF-8";
@@ -519,35 +415,39 @@ in
     fontconfig = {
       enable = true;
       defaultFonts = {
-        monospace = [ "Fira Mono" "Noto Sans Mono CJK JP" ];
-        sansSerif = [ "Noto Sans CJK JP" ];
+        monospace = [ "Fira Mono" "Migu 1M" ];
+        sansSerif = [ "Migu 1M" ];
       };
     };
     packages = [
       pkgs.fira-mono
-      pkgs.noto-fonts-cjk-sans
+      installerJpFont
     ];
   };
 
-  # ---- Nix 設定 (RNIX 純 Rust 実装 + Flakes 有効) --------------------------
-  nix.package = lib.mkForce pkgs.localPackages.rnix;
+  # ---- Nix 設定 (RNIX gitMinimal + Flakes + 公開バイナリキャッシュ) ------
+  nix.package = lib.mkForce rnixInstaller;
   nix.channel.enable = lib.mkForce false;
   system.installer.channel.enable = lib.mkForce false;
-  nix.settings.experimental-features = [ "nix-command" "flakes" ];
+  nix.registry = lib.mkForce { };
+  nix.nixPath = lib.mkForce [ ];
+  nix.settings = {
+    experimental-features = [ "nix-command" "flakes" ];
+    extra-substituters = [
+      "https://github.com/hatake716/ringo/releases/download/nix-cache"
+    ];
+    extra-trusted-public-keys = [
+      "ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo="
+    ];
+    fallback = true;
+    max-jobs = 1;
+    cores = 4;
+    download-buffer-size = 33554432;
+  };
+  programs.git.enable = lib.mkForce false;
   system.tools.nixos-rebuild.enable = lib.mkForce false;
   system.tools.nixos-option.enable = lib.mkForce false;
   system.tools.nixos-version.enable = lib.mkForce false;
-
-  # ---- クリーン Flake ソース & オフライン入力パス配置 ----------------------
-  environment.etc."ringo-installer/flake-src".source = sanitizedFlakeSrc;
-  environment.etc."ringo-installer/flake-inputs.env".text = ''
-    RINGO_SRC_PATH=${sanitizedFlakeSrc}
-    NIXPKGS_PATH=${nixpkgs.outPath}
-    NIXPKGS_KERNEL_PATH=${nixpkgs-kernel.outPath}
-    CRANE_PATH=${crane.outPath}
-    HOME_MANAGER_PATH=${home-manager.outPath}
-    NIX_FLATPAK_PATH=${nix-flatpak.outPath}
-  '';
 
   # ---- ライブ環境パッケージ ------------------------------------------------
   environment.systemPackages = with pkgs; [
@@ -562,11 +462,9 @@ in
     btrfs-progs
     ntfs3g
     efibootmgr
-    os-prober
     util-linux
     curl
     jq
-    git
     mkpasswd
     pciutils
     usbutils
@@ -609,9 +507,12 @@ in
     };
   };
 
-  # ISO 上のインストール用途では不要な重めの文書生成を省く。
+  # ISO 上のインストール用途では不要な重めの文書生成をすべて省く。
   documentation.enable = lib.mkForce false;
   documentation.nixos.enable = lib.mkForce false;
+  documentation.man.enable = lib.mkForce false;
+  documentation.doc.enable = lib.mkForce false;
+  documentation.info.enable = lib.mkForce false;
 
   system.stateVersion = "25.05";
 }

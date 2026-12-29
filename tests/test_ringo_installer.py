@@ -164,7 +164,7 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertTrue(b["dualNtfs"])
 
     def test_dry_run_generates_valid_nix_compatible_sp_overrides(self) -> None:
-        # Build installer binary via Nix and exercise the unified 7-step flow in --dry-run
+        # Build installer binary via Nix and exercise the unified 8-step flow in --dry-run
         build = subprocess.run(
             ["nix", "build", "--no-link", "--no-update-lock-file", "--print-out-paths", f"{REPO_ROOT}#ringo-installer-rs"],
             capture_output=True,
@@ -181,7 +181,7 @@ class RingoInstallerTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertIn("1.4.5", ver_proc.stdout)
+        self.assertIn("1.5.0", ver_proc.stdout)
 
         cpu_proc = subprocess.run(
             [str(bin_path), "--check-cpu"],
@@ -192,7 +192,8 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertIn(cpu_proc.returncode, (0, 1))
         self.assertIn("Status:", cpu_proc.stdout)
 
-        stdin_empty = "1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n2\n1\n\n"
+        # Steps: 1=Lang(1) 2=KB(1) 3=Net(1) 4=TZ(1) 5=Region(1) 6=User(taro) 7=Admin(1)+PW 8=Disk(2:/dev/sda) 9=Confirm(1)
+        stdin_empty = "1\n1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n2\n1\n\n"
         res_empty = subprocess.run(
             [str(bin_path), "--dry-run"],
             input=stdin_empty,
@@ -204,6 +205,7 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertIn("BORE-RS", res_empty.stdout)
         self.assertIn("ThinLTO", res_empty.stdout)
         self.assertIn("7.4 v3", res_empty.stdout)
+        self.assertIn("ネットワーク導入", res_empty.stdout)
         if Path("/sys/firmware/efi").exists():
             self.assertIn("1022 MiB", res_empty.stdout)
             self.assertIn("1024 MiB", res_empty.stdout)
@@ -212,6 +214,8 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertFalse(data["spModeEnabled"])
         self.assertEqual(data["settings"]["amdDualGpu"]["gpuVendor"], "auto")
         self.assertFalse(data["features"]["heavyFlatpakApps"])
+        self.assertNotIn("com.adobe.Reader", data["settings"]["heavyFlatpakApps"]["apps"])
+        self.assertNotIn("md.obsidian.Obsidian", data["settings"]["heavyFlatpakApps"]["apps"])
         self.assertFalse(data["features"]["extraStorage"])
         self.assertFalse(data["features"]["wifiDisabledDesktopNet"])
         hi_mem = data["settings"]["highMemoryTuning"]
@@ -241,7 +245,7 @@ class RingoInstallerTests(unittest.TestCase):
 
         # Test existing-data disk #1 (/dev/nvme0n1):
         # (a) Choose 1 (Free partition / Dual-Boot) -> 1 (Unallocated space) -> 1 (Start)
-        stdin_dual_gap = "1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n1\n1\n1\n1\n\n"
+        stdin_dual_gap = "1\n1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n1\n1\n1\n1\n\n"
         subprocess.run(
             [str(bin_path), "--dry-run"],
             input=stdin_dual_gap,
@@ -255,7 +259,7 @@ class RingoInstallerTests(unittest.TestCase):
             self.assertEqual(inst_dual["efiMountPoint"], "/boot/efi")
 
         # (b) Choose 1 (Free partition / Dual-Boot) -> 2 (Existing unformatted partition p4) -> 1 (Start)
-        stdin_dual_part = "1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n1\n1\n2\n1\n\n"
+        stdin_dual_part = "1\n1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n1\n1\n2\n1\n\n"
         subprocess.run(
             [str(bin_path), "--dry-run"],
             input=stdin_dual_part,
@@ -267,7 +271,7 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertTrue(inst_part["dualBoot"])
 
         # (c) Choose 2 (Erase entire disk) on existing-data disk #1 -> 1 (Start)
-        stdin_erase = "1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n1\n2\n1\n\n"
+        stdin_erase = "1\n1\n1\n1\n1\ntaro\n1\npass1234\npass1234\n1\n2\n1\n\n"
         subprocess.run(
             [str(bin_path), "--dry-run"],
             input=stdin_erase,
@@ -283,9 +287,18 @@ class RingoInstallerTests(unittest.TestCase):
         let
           f = builtins.getFlake "{REPO_ROOT}";
           cfg = f.nixosConfigurations.ringo-8gb.config;
+          spCfg = f.nixosConfigurations.ringo-sp.config;
         in {{
           pkgs = map (p: p.pname or p.name or "") cfg.environment.systemPackages;
           hasTourService = cfg.systemd.user.services ? ringo-tour-firstboot;
+          flatpakDeclared = builtins.fromJSON cfg.environment.etc."ringo/flatpak-declared.json".text;
+          hmExecStartPre = builtins.map (s: s.serviceConfig.ExecStartPre or []) (
+            builtins.attrValues (
+              f.inputs.nixpkgs.lib.filterAttrs (n: _: f.inputs.nixpkgs.lib.hasPrefix "home-manager-" n) cfg.systemd.services
+            )
+          );
+          ringo8gbFailedAssertions = map (a: a.message) (builtins.filter (a: !a.assertion) cfg.assertions);
+          ringoSpFailedAssertions = map (a: a.message) (builtins.filter (a: !a.assertion) spCfg.assertions);
         }}
         """
         proc = subprocess.run(
@@ -296,7 +309,15 @@ class RingoInstallerTests(unittest.TestCase):
         )
         res = json.loads(proc.stdout)
         names = res["pkgs"]
+        self.assertEqual(res["ringo8gbFailedAssertions"], [])
+        self.assertEqual(res["ringoSpFailedAssertions"], [])
         self.assertTrue(res["hasTourService"], "ringo-tour-firstboot systemd user service missing")
+        self.assertTrue(res["hmExecStartPre"], "Expected home-manager-<user> systemd service(s)")
+        for pre_list in res["hmExecStartPre"]:
+            joined_pre = " ".join(pre_list)
+            self.assertIn("mkdir -p", joined_pre)
+            self.assertIn(".local/state/nix/profiles", joined_pre)
+            self.assertIn(".local/state/home-manager/gcroots", joined_pre)
         for prefix in [
             "chromium-",
             "codex",
@@ -306,385 +327,37 @@ class RingoInstallerTests(unittest.TestCase):
             "claude-desktop",
             "antigravity-hub-",
             "ringo-tour-rs",
+            "nixos-youtube-desktop-rs",
+            "nixos-google-photos-rs",
+            "nixos-google-maps-rs",
+            "nixos-google-calendar-rs",
+            "nixos-kindle-rs",
         ]:
             self.assertTrue(
                 any(n == prefix or n.startswith(prefix) for n in names),
                 f"Expected initial base app matching '{prefix}' in ringo-8gb systemPackages",
             )
 
-    def test_iso_sanitized_flake_src_is_clean_and_self_contained(self) -> None:
-        build = subprocess.run(
-            [
-                "nix",
-                "build",
-                "--no-link",
-                "--no-update-lock-file",
-                "--print-out-paths",
-                f"{REPO_ROOT}#nixosConfigurations.ringo-installer.config.environment.etc.\"ringo-installer/flake-src\".source",
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        src_dir = Path(build.stdout.strip())
-        self.assertTrue((src_dir / "flake.nix").is_file())
-        self.assertTrue((src_dir / "flake.lock").is_file())
-        self.assertTrue((src_dir / "configuration.nix").is_file())
-        self.assertTrue((src_dir / "lib" / "mk-host.nix").is_file())
-        self.assertTrue((src_dir / "home" / "ringo-user.nix").is_file())
-        self.assertTrue((src_dir / "restore" / "fan-studio" / "profiles.json").is_file())
-        # Only generic ringo-user.nix should be present under home/
-        home_entries = sorted(p.name for p in (src_dir / "home").iterdir())
-        self.assertEqual(home_entries, ["ringo-user.nix"])
-        # Private/dev-machine files must never leak into the ISO flake-src
-        for forbidden in [
-            ".github",
-            "local-dev.nix",
-            "sp-mode-overrides.json",
-            "flatpak-apps.json",
-            "AGENTS.md",
-            "CLAUDE.md",
-            "nixos-restore.sh",
-            "desktop-backup",
-            "public-sync",
-            "docs/SYSTEM_PROFILE.txt",
-            "docs/OPERATIONS.md",
-            "docs/BOOT-PERFORMANCE.md",
-        ]:
-            self.assertFalse((src_dir / forbidden).exists(), f"unexpected path in ISO flake-src: {forbidden}")
-        # Confirm latest binary cache and declarative Flatpak wiring are included
-        self.assertIn(
-            "https://github.com/hatake716/ringo/releases/download/nix-cache",
-            (src_dir / "modules" / "maintenance.nix").read_text(encoding="utf-8"),
-        )
-        self.assertIn(
-            "ringo-flatpak-apply",
-            (src_dir / "modules" / "flatpak.nix").read_text(encoding="utf-8"),
-        )
-        # Confirm personal MAC/UUID/username defaults are sanitized in ISO flake-src
-        profile_txt = (src_dir / "modules" / "ringo-profile.nix").read_text(encoding="utf-8")
-        for needle in [
-            'blockedMac = strOpt ""',
-            'steamUuid = strOpt ""',
-            'backupUuid = strOpt ""',
-            'raidUuid = strOpt ""',
-            'arrayName = "ringo:backup"',
-        ]:
-            self.assertIn(needle, profile_txt)
-        install_cfg_txt = (src_dir / "lib" / "install-config.nix").read_text(encoding="utf-8")
-        self.assertIn('defaultUserName ? "ringo"', install_cfg_txt)
-        self.assertIn('userName = getStr "userName" defaultUserName;', install_cfg_txt)
-        # Confirm latest ringo-terminal features and linux-ringo kernel are baked into ISO flake-src
-        term_nix = (src_dir / "pkgs" / "ringo-terminal-rs.nix").read_text(encoding="utf-8")
-        self.assertIn("ringo-terminal.fish", term_nix)
-        self.assertIn("toggle_sidebar", term_nix)
-
-        self.assertTrue((src_dir / "pkgs" / "linux-ringo.nix").is_file())
-        self.assertTrue((src_dir / "pkgs" / "linux-ringo" / "src" / "bore_rs.rs").is_file())
-        self.assertTrue((src_dir / "pkgs" / "linux-ringo" / "src" / "core.rs").is_file())
-        self.assertTrue((src_dir / "pkgs" / "linux-ringo" / "src" / "gpu_core.rs").is_file())
-        self.assertTrue((src_dir / "pkgs" / "linux-ringo" / "src" / "gpu_rs.rs").is_file())
-        self.assertTrue((src_dir / "pkgs" / "linux-ringo" / "patches" / "0001-ringo-win11-x86-64-v3-cpu.patch").is_file())
-        self.assertTrue((src_dir / "pkgs" / "linux-ringo" / "patches" / "0003-ringo-gpu-rs-drivers.patch").is_file())
-        boot_nix = (src_dir / "modules" / "boot.nix").read_text(encoding="utf-8")
-        self.assertIn("linux-ringo", boot_nix)
-        self.assertIn("ntsync", boot_nix)
-
-        # Confirm AirDrop UI rename to 「ファイル共有」 is baked into ISO flake-src
-        airdrop_desktop = (
-            src_dir / "desktop" / "ringo" / "apps" / "airdrop" / "org.nixos.AirDrop.desktop"
-        ).read_text(encoding="utf-8")
-        self.assertIn("Name=ファイル共有", airdrop_desktop)
-        overlays_rs = (
-            src_dir / "desktop" / "ringo" / "shell" / "ringo-shell-rs" / "crates" / "ringo-ui" / "src" / "overlays.rs"
-        ).read_text(encoding="utf-8")
-        self.assertIn('"ファイル共有"', overlays_rs)
-
-        # Confirm niri-inspired 2D virtual desktops & All-Workspaces overview are baked into ISO flake-src
-        shell_crates = src_dir / "desktop" / "ringo" / "shell" / "ringo-shell-rs" / "crates"
-        ipc_proto = (shell_crates / "ringo-ipc" / "src" / "protocol.rs").read_text(encoding="utf-8")
-        self.assertIn("AllWorkspaces", ipc_proto)
-        self.assertIn("CreateWorkspaceRow", ipc_proto)
-        self.assertIn("RemoveWorkspace", ipc_proto)
-        ipc_motion = (shell_crates / "ringo-ipc" / "src" / "motion.rs").read_text(encoding="utf-8")
-        self.assertIn("ALL_WORKSPACES_OPEN_MS", ipc_motion)
-        comp_overlay = (shell_crates / "ringo-comp" / "src" / "render" / "overlay.rs").read_text(encoding="utf-8")
-        self.assertIn("compute_all_workspaces_grid", comp_overlay)
-        self.assertIn("draw_all_workspaces_overview", comp_overlay)
-        self.assertIn("CloseOverview", comp_overlay)
-        self.assertIn("CloseWorkspace", comp_overlay)
-        comp_input = (shell_crates / "ringo-comp" / "src" / "input.rs").read_text(encoding="utf-8")
-        self.assertIn("is_pointer_at_left_edge", comp_input)
-        self.assertIn("RemoveWorkspace", comp_input)
-
-        # Confirm Notch All-Workspaces overview action, Spotlight Apps button, high-contrast tray popover & graphical Control tab are baked into ISO flake-src
-        ui_notch = (shell_crates / "ringo-ui" / "src" / "notch.rs").read_text(encoding="utf-8")
-        self.assertIn("overview_action_meta", ui_notch)
-        self.assertIn("apps_action_meta", ui_notch)
-        self.assertIn("build_metric_gauge_tile", ui_notch)
-        self.assertIn("build_notch_control_tile", ui_notch)
-        ui_tray = (shell_crates / "ringo-ui" / "src" / "tray.rs").read_text(encoding="utf-8")
-        self.assertIn("ringo-notch-popover", ui_tray)
-        ui_style = (shell_crates / "ringo-ui" / "src" / "style.rs").read_text(encoding="utf-8")
-        self.assertIn(".ringo-notch-overview-btn", ui_style)
-        self.assertIn(".ringo-notch-apps-btn", ui_style)
-        self.assertIn("popover.ringo-notch-popover > contents", ui_style)
-
-        # Confirm widgets D&D/auto-align, pixel-art defaults, 4-monitor DisplayConfig, graph view, software UI, terminal tabbar/state, youtube-theme, and x-viewer Liquid Glass are baked into ISO flake-src
-        dconf_defaults_txt = (
-            src_dir / "desktop" / "ringo" / "ui" / "dconf-defaults.nix"
-        ).read_text(encoding="utf-8")
-        for expected_default in [
-            'color-scheme = "prefer-dark";',
-            'gtk-theme = "Ringo-Dark";',
-            'icon-theme = "Ringo-Icons-Dark";',
-            "glass-tint = 0.61;",
-            'widget-style = "pixel-art";',
-            'app-icon-style = "pixel-art";',
-            "auto-align = true;",
-            "app-launcher-default",
-            '"width":756.0,"height":368.0',
-            '"org.nixos.Spotlight.desktop"',
-            '"org.ringo.Terminal.desktop"',
-            '"org.nixos.SystemSettings.desktop"',
-            '"io.github.hatake716.SystemManager.desktop"',
-            '"org.ringo.FilesRs.desktop"',
-        ]:
-            self.assertIn(expected_default, dconf_defaults_txt)
-        self.assertTrue(
-            (src_dir / "desktop" / "ringo" / "wallpapers" / "wp6260480-earthbound-minimalist-art-wallpapers.png").is_file()
-        )
-        widgets_schema = (
-            src_dir / "desktop" / "ringo" / "extensions" / "ringo-desktop" / "schemas"
-            / "org.ringo.shell.extensions.desktop.widgets.gschema.xml"
-        ).read_text(encoding="utf-8")
-        self.assertIn("auto-align", widgets_schema)
-        self.assertIn("app-launcher-default", widgets_schema)
-        self.assertIn("<default>true</default>", widgets_schema)
-        ui_widgets = (shell_crates / "ringo-ui" / "src" / "widgets.rs").read_text(encoding="utf-8")
-        self.assertIn("auto_arrange_monitor_widgets", ui_widgets)
-        self.assertIn("compute_display_widget_rects", ui_widgets)
-        self.assertTrue((shell_crates / "ringo-ui" / "src" / "pixel_widgets.rs").is_file())
-        self.assertTrue((shell_crates / "ringo-ui" / "src" / "app_launcher_widget.rs").is_file())
-        displays_rs = (
-            src_dir / "desktop" / "ringo" / "apps" / "gtk-apps-rs" / "crates"
-            / "system-settings" / "src" / "displays.rs"
-        ).read_text(encoding="utf-8")
-        self.assertIn("MAX_SUPPORTED_MONITORS", displays_rs)
-        comp_dbus = (shell_crates / "ringo-comp" / "src" / "dbus" / "mod.rs").read_text(encoding="utf-8")
-        self.assertIn("apply_monitors_config", comp_dbus)
-        gtk_crates = src_dir / "desktop" / "ringo" / "apps" / "gtk-apps-rs" / "crates"
-        self.assertTrue((gtk_crates / "agent-memory-core" / "src" / "graph.rs").is_file())
-        self.assertTrue((gtk_crates / "agent-memory-manager" / "src" / "graph_view.rs").is_file())
-        software_css = (gtk_crates / "ringo-software" / "src" / "style.css").read_text(encoding="utf-8")
-        self.assertIn("app-store-sidebar-shell", software_css)
-        term_crates = src_dir / "desktop" / "ringo" / "apps" / "ringo-terminal-rs" / "crates"
-        self.assertTrue((term_crates / "ringo-terminal-app" / "src" / "tabbar.rs").is_file())
-        self.assertTrue((term_crates / "ringo-term-config" / "src" / "state.rs").is_file())
-        self.assertTrue((src_dir / "desktop" / "ringo" / "apps" / "youtube-desktop" / "extension" / "ringo-theme.js").is_file())
-        self.assertTrue((src_dir / "desktop" / "ringo" / "apps" / "web-launchers-rs" / "src" / "bin" / "youtube_theme_host.rs").is_file())
-        xviewer_nix = (src_dir / "pkgs" / "x-viewer-rs.nix").read_text(encoding="utf-8")
-        self.assertIn("RINGO_DESKTOP_SCHEMA_DIR", xviewer_nix)
-
-        # Confirm ringo-8gb uses dedicated 7.4.0-ringo3 kernel
-        mod_dir_proc = subprocess.run(
-            [
-                "nix",
-                "eval",
-                "--raw",
-                f"{REPO_ROOT}#nixosConfigurations.ringo-8gb.config.boot.kernelPackages.kernel.modDirVersion",
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        self.assertEqual(mod_dir_proc.stdout.strip(), "7.4.0-ringo3")
-
-        # Confirm sanitized hardware-configuration.nix is generic and contains no dev-machine UUIDs
-        hw_cfg_txt = (src_dir / "hardware-configuration.nix").read_text(encoding="utf-8")
-        self.assertIn("RINGO_ROOT", hw_cfg_txt)
-        self.assertNotIn("/dev/disk/by-uuid/", hw_cfg_txt)
-        dev_hw = REPO_ROOT / "hardware-configuration.nix"
-        if (REPO_ROOT / "local-dev.nix").is_file() and dev_hw.is_file():
-            for dev_uuid in re.findall(r"by-uuid/([0-9A-Fa-f-]+)", dev_hw.read_text(encoding="utf-8")):
-                self.assertNotIn(dev_uuid.lower(), hw_cfg_txt.lower())
-
-        # Confirm installer v1.4.5 (1024 MiB ESP / 1022 MiB usable /boot), ThinLTO + 8 Rust kernel optimizations, RNIX diff tests & unified Software Update UI are baked into ISO flake-src
-        installer_nix = (src_dir / "pkgs" / "ringo-installer-rs.nix").read_text(encoding="utf-8")
-        self.assertIn('version = "1.4.5"', installer_nix)
-        installer_model_rs = (
-            src_dir / "apps" / "ringo-installer-rs" / "src" / "model.rs"
-        ).read_text(encoding="utf-8")
-        self.assertIn("pub const NEW_ESP_MIB: u64 = 1024;", installer_model_rs)
-        installer_system_rs = (
-            src_dir / "apps" / "ringo-installer-rs" / "src" / "system.rs"
-        ).read_text(encoding="utf-8")
-        self.assertIn("erase_disk_uefi_esp_bounds", installer_system_rs)
-        for k_patch in [
-            "0004-ringo-cross-lto-rust.patch",
-            "0005-ringo-ntsync-rs.patch",
-            "0006-ringo-zram-rs.patch",
-            "0007-ringo-power-rs.patch",
-            "0008-ringo-bore-io-rs.patch",
-            "0009-ringo-net-rs.patch",
-        ]:
-            self.assertTrue((src_dir / "pkgs" / "linux-ringo" / "patches" / k_patch).is_file())
-        for k_rs in ["ntsync_rs.rs", "zram_rs.rs", "power_rs.rs", "io_rs.rs", "net_rs.rs"]:
-            self.assertTrue((src_dir / "pkgs" / "linux-ringo" / "src" / k_rs).is_file())
-        perf_nix = (src_dir / "modules" / "performance.nix").read_text(encoding="utf-8")
-        self.assertIn('ATTR{queue/scheduler}="bore-io"', perf_nix)
-        self.assertTrue(
-            (src_dir / "apps" / "rnix-rs" / "snix" / "cli" / "rnix" / "tests" / "rnix_cpp_hash_diff.rs").is_file()
-        )
-        self.assertIn(
-            "if !io.path_exists(&full)?",
-            (src_dir / "apps" / "rnix-rs" / "snix" / "glue" / "src" / "flakes" / "mod.rs").read_text(encoding="utf-8"),
-        )
-        self.assertIn(
-            "fn format_lockfile_diff(",
-            (src_dir / "apps" / "rnix-rs" / "snix" / "cli" / "rnix" / "src" / "nix2.rs").read_text(encoding="utf-8"),
-        )
-        self.assertIn(
-            "pub recreate_lock_file: bool",
-            (src_dir / "apps" / "rnix-rs" / "snix" / "cli" / "rnix" / "src" / "runtime.rs").read_text(encoding="utf-8"),
-        )
-        self.assertIn(
-            '"safe.directory=*"',
-            (src_dir / "apps" / "rnix-rs" / "snix" / "build-glue" / "src" / "fetchers" / "git.rs").read_text(encoding="utf-8"),
-        )
-        sw_update_rs = (gtk_crates / "system-settings" / "src" / "software_update.rs").read_text(encoding="utf-8")
-        self.assertIn("Provides a unified 3-item UI across all host modes", sw_update_rs)
-
-        # Confirm new build-optimization files are present in sanitized ISO flake-src
-        for opt_rel in [
-            "pkgs/lib/crane-helpers.nix",
-            "pkgs/lib/gtk-workspaces.nix",
-            "pkgs/lib/mk-overlay.nix",
-            "modules/auto-prebuild.nix",
-            "desktop/ringo/apps/Cargo.toml",
-            "apps/Cargo.toml",
-        ]:
-            self.assertTrue(
-                (src_dir / opt_rel).is_file(),
-                f"missing build-optimization file in ISO flake-src: {opt_rel}",
-            )
-
-        # Confirm latest widget suite, Screen Time, agent-memory GitHub sync, RNIX dynamic cores, and mkStandalonePkgs are baked into ISO flake-src
-        self.assertIn(
-            "compute_dynamic_build_cores",
-            (src_dir / "apps" / "rnix-rs" / "snix" / "build-glue" / "src" / "scheduler.rs").read_text(encoding="utf-8"),
-        )
-        self.assertIn(
-            "mkStandalonePkgs",
-            (src_dir / "lib" / "mk-host.nix").read_text(encoding="utf-8"),
-        )
-        self.assertTrue(
-            (src_dir / "desktop" / "ringo" / "shell" / "ringo-common" / "src" / "screen_time.rs").is_file()
-        )
-        for ui_rel in [
-            "ipod_music_widget.rs",
-            "ai_quota.rs",
-            "calendar_widget.rs",
-            "market.rs",
-            "memory_graph_widget.rs",
-            "screen_time.rs",
-            "screen_time_widget.rs",
-            "desktop/widget_preview.rs",
-        ]:
-            self.assertTrue(
-                (shell_crates / "ringo-ui" / "src" / ui_rel).is_file(),
-                f"missing ringo-ui file in ISO flake-src: {ui_rel}",
-            )
-        self.assertTrue((gtk_crates / "system-settings" / "src" / "screen_time.rs").is_file())
-        self.assertTrue((gtk_crates / "agent-memory-core" / "src" / "github.rs").is_file())
-
-        # Confirm RINGO_SRC_PATH and all 5 nested flake inputs are pre-seeded in flake-inputs.env
-        # and cleanly lock + evaluate a thin host Flake completely offline.
-        inputs_proc = subprocess.run(
-            [
-                "nix",
-                "eval",
-                "--raw",
-                f'{REPO_ROOT}#nixosConfigurations.ringo-installer.config.environment.etc."ringo-installer/flake-inputs.env".text',
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        env_text = inputs_proc.stdout
-        key_to_input = {
-            "RINGO_SRC_PATH": "ringo",
-            "NIXPKGS_PATH": "ringo/nixpkgs",
-            "NIXPKGS_KERNEL_PATH": "ringo/nixpkgs-kernel",
-            "CRANE_PATH": "ringo/crane",
-            "HOME_MANAGER_PATH": "ringo/home-manager",
-            "NIX_FLATPAK_PATH": "ringo/nix-flatpak",
+        fp = res["flatpakDeclared"]
+        expected_base_user_apps = {
+            "com.adobe.Reader",
+            "com.github.jeromerobert.pdfarranger",
+            "com.github.xournalpp.xournalpp",
+            "com.google.Chrome",
+            "md.obsidian.Obsidian",
+            "org.kde.ark",
+            "org.libreoffice.LibreOffice",
+            "org.videolan.VLC",
         }
-        override_args: list[str] = []
-        found_keys: set[str] = set()
-        for line in env_text.splitlines():
-            if "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            k = k.strip()
-            v = v.strip()
-            if k in key_to_input:
-                found_keys.add(k)
-                self.assertTrue(Path(v).exists(), f"Pre-seeded flake input path missing for {k}: {v}")
-                override_args.extend(["--override-input", key_to_input[k], f"path:{v}"])
-        self.assertEqual(found_keys, set(key_to_input.keys()))
+        self.assertEqual(set(fp["effectiveUserApps"]), expected_base_user_apps)
+        self.assertEqual(fp["effectiveSystemApps"], ["org.adishatz.Screenshot"])
 
-        # Build updated RNIX binary to verify nested --override-input and offline locking
-        rnix_build = subprocess.run(
-            ["nix", "build", "--no-link", "--no-update-lock-file", "--print-out-paths", f"{REPO_ROOT}#rnix"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        rnix_nix = str(Path(rnix_build.stdout.strip()) / "bin" / "nix")
+    def test_netinstall_iso_configuration_is_slim_and_cache_ready(self) -> None:
+        # Confirm netinstall ISO drops offline preseed, uses rnix(gitMinimal), disables mesa/docs/memtest,
+        # enables zramSwap & Ringo binary cache, and removes mkInstalledRef from flake/lib.
+        self.assertNotIn("mkInstalledRef", (REPO_ROOT / "lib" / "mk-host.nix").read_text(encoding="utf-8"))
+        self.assertNotIn("ringo8gbInstalled", (REPO_ROOT / "flake.nix").read_text(encoding="utf-8"))
 
-        with tempfile.TemporaryDirectory() as td:
-            thin_host = Path(td) / "thin-host"
-            shutil.copytree(REPO_ROOT / "tests" / "fixtures" / "hosts" / "v1_3_dualboot_uefi", thin_host)
-            (thin_host / "flake.nix").write_text(
-                '{\n  inputs.ringo.url = "github:hatake716/ringo/stable";\n'
-                '  outputs = { ringo, ... }: ringo.lib.mkHost { hostDir = ./.; };\n}\n',
-                encoding="utf-8",
-            )
-            lock_res = subprocess.run(
-                [
-                    rnix_nix,
-                    "flake",
-                    "lock",
-                    "--offline",
-                    *override_args,
-                ],
-                cwd=thin_host,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(lock_res.returncode, 0, lock_res.stderr + "\n" + lock_res.stdout)
-            self.assertNotIn("No such file or directory", lock_res.stderr)
-            lock_data = json.loads((thin_host / "flake.lock").read_text(encoding="utf-8"))
-            self.assertEqual(lock_data["nodes"]["ringo"]["locked"]["type"], "path")
-            self.assertEqual(lock_data["nodes"]["nixpkgs"]["locked"]["type"], "path")
-            offline_eval = subprocess.run(
-                [
-                    rnix_nix,
-                    "eval",
-                    "--offline",
-                    "--no-update-lock-file",
-                    "--raw",
-                    f"path:{thin_host.as_posix()}#nixosConfigurations.ringo.config.boot.kernelPackages.kernel.modDirVersion",
-                ],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertEqual(offline_eval.stdout.strip(), "7.4.0-ringo3")
-
-        # Confirm installer uses RNIX, disables legacy channels, and passes --no-channel-copy
         installer_meta = subprocess.run(
             [
                 "nix",
@@ -692,7 +365,25 @@ class RingoInstallerTests(unittest.TestCase):
                 "--json",
                 "--no-update-lock-file",
                 "--apply",
-                "c: { nixPkg = c.nix.package.pname or c.nix.package.name; channelEnable = c.nix.channel.enable; }",
+                """c: {
+                  nixPkg = c.nix.package.pname or c.nix.package.name;
+                  channelEnable = c.nix.channel.enable;
+                  graphicsEnable = c.hardware.graphics.enable;
+                  zramEnable = c.zramSwap.enable;
+                  storeContentsCount = builtins.length c.isoImage.storeContents;
+                  extraSubstituters = c.nix.settings.extra-substituters;
+                  extraTrustedKeys = c.nix.settings.extra-trusted-public-keys;
+                  initrdMods = c.boot.initrd.availableKernelModules;
+                  kernelModDirVersion = c.boot.kernelPackages.kernel.modDirVersion;
+                  registryKeys = builtins.attrNames c.nix.registry;
+                  memtestEnable = c.boot.loader.grub.memtest86.enable;
+                  gitEnable = c.programs.git.enable;
+                  timesyncdEnable = c.services.timesyncd.enable;
+                  docEnable = c.documentation.enable;
+                  hasFlakeSrcEtc = c.environment.etc ? "ringo-installer/flake-src";
+                  hasFlakeInputsEtc = c.environment.etc ? "ringo-installer/flake-inputs.env";
+                  installerPkgVersion = c.nix.package.version or "";
+                }""",
                 f"{REPO_ROOT}#nixosConfigurations.ringo-installer.config",
             ],
             capture_output=True,
@@ -702,25 +393,95 @@ class RingoInstallerTests(unittest.TestCase):
         imeta = json.loads(installer_meta.stdout)
         self.assertEqual(imeta["nixPkg"], "rnix")
         self.assertFalse(imeta["channelEnable"])
-        system_rs = (INSTALLER_CRATE / "src" / "system.rs").read_text(encoding="utf-8")
-        self.assertIn('"--no-channel-copy"', system_rs)
+        self.assertFalse(imeta["graphicsEnable"])
+        self.assertTrue(imeta["zramEnable"])
+        # Only config.system.build.toplevel should be in isoImage.storeContents (no preseeded offline closures)
+        self.assertEqual(imeta["storeContentsCount"], 1)
+        self.assertIn(
+            "https://github.com/hatake716/ringo/releases/download/nix-cache",
+            imeta["extraSubstituters"],
+        )
+        self.assertIn(
+            "ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo=",
+            imeta["extraTrustedKeys"],
+        )
+        self.assertEqual(imeta["kernelModDirVersion"], "7.4.0-ringo3")
+        self.assertEqual(imeta["registryKeys"], [])
+        self.assertFalse(imeta["memtestEnable"])
+        self.assertFalse(imeta["gitEnable"])
+        self.assertTrue(imeta["timesyncdEnable"])
+        self.assertFalse(imeta["docEnable"])
+        self.assertFalse(imeta["hasFlakeSrcEtc"])
+        self.assertFalse(imeta["hasFlakeInputsEtc"])
 
-        # Confirm disabled enterprise RAID/SAS modules are excluded from installer initrd
-        initrd_mods_proc = subprocess.run(
+        # Confirm disabled enterprise RAID/SAS modules are excluded while boot essentials remain
+        initrd_mods = imeta["initrdMods"]
+        self.assertNotIn("hpsa", initrd_mods)
+        self.assertNotIn("mptspi", initrd_mods)
+        self.assertIn("usb_storage", initrd_mods)
+        self.assertIn("virtio_blk", initrd_mods)
+
+        # Confirm installer runtime wrapper uses gitMinimal (no python3 dependency in rnix)
+        rnix_build = subprocess.run(
             [
                 "nix",
-                "eval",
-                "--json",
+                "build",
+                "--no-link",
                 "--no-update-lock-file",
-                f"{REPO_ROOT}#nixosConfigurations.ringo-installer.config.boot.initrd.availableKernelModules",
+                "--print-out-paths",
+                f"{REPO_ROOT}#nixosConfigurations.ringo-installer.config.nix.package",
             ],
             capture_output=True,
             text=True,
             check=True,
         )
-        initrd_mods = json.loads(initrd_mods_proc.stdout)
-        self.assertNotIn("hpsa", initrd_mods)
-        self.assertNotIn("mptspi", initrd_mods)
+        rnix_reqs = subprocess.run(
+            ["nix-store", "-q", "--requisites", rnix_build.stdout.strip()],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        self.assertIn("git-minimal", rnix_reqs)
+        self.assertNotIn("python3-3.", rnix_reqs)
+
+        # Confirm curated x86-64 PC firmware keeps Wi-Fi / Intel / AMD KMS and drops ARM / DC / NVIDIA blobs
+        fw_build = subprocess.run(
+            [
+                "nix",
+                "build",
+                "--no-link",
+                "--no-update-lock-file",
+                "--print-out-paths",
+                f"{REPO_ROOT}#nixosConfigurations.ringo-installer.config.hardware.firmware",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        fw_out = Path(fw_build.stdout.strip())
+        pc_fw = fw_out / "lib" / "firmware"
+        self.assertTrue(pc_fw.is_dir(), f"lib/firmware missing in {fw_out}")
+        fw_reqs = subprocess.run(
+            ["nix-store", "-q", "--requisites", str(fw_out)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        self.assertIn("ringo-installer-pc-firmware-zstd", fw_reqs)
+        self.assertNotIn("linux-firmware-", fw_reqs)
+        for expected_rel in ["intel/iwlwifi", "ath11k", "mediatek", "rtw89", "amdgpu", "i915"]:
+            self.assertTrue((pc_fw / expected_rel).exists(), f"missing curated firmware: {expected_rel}")
+        for dropped_rel in ["qcom", "nvidia", "mellanox", "mrvl"]:
+            self.assertFalse((pc_fw / dropped_rel).exists(), f"unexpected bloated firmware: {dropped_rel}")
+
+        # Confirm installer invokes SSD direct netinstall (--store local?root=/mnt) without --flake-src
+        system_rs = (INSTALLER_CRATE / "src" / "system.rs").read_text(encoding="utf-8")
+        self.assertIn('"--no-channel-copy"', system_rs)
+        self.assertIn('"local?root=/mnt"', system_rs)
+        self.assertIn('"--store"', system_rs)
+        iso_nix = (REPO_ROOT / "installer" / "iso.nix").read_text(encoding="utf-8")
+        self.assertNotIn("--flake-src", iso_nix)
+        self.assertNotIn("preseededStorePaths", iso_nix)
 
 
 if __name__ == "__main__":

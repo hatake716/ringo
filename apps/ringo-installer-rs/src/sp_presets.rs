@@ -139,7 +139,6 @@ pub fn render_install_json(answers: &InstallAnswers) -> String {
 }
 
 const OPTIONAL_HEAVY_APPS: &[&str] = &[
-    "com.adobe.Reader",
     "com.discordapp.Discord",
     "com.google.AndroidStudio",
     "com.mojang.Minecraft",
@@ -157,7 +156,6 @@ const OPTIONAL_HEAVY_APPS: &[&str] = &[
     "io.gitlab.adhami3310.Impression",
     "io.gitlab.ilshat_apps.gitpulsar",
     "librepods",
-    "md.obsidian.Obsidian",
     "net.davidotek.pupgui2",
     "net.retrodeck.retrodeck",
     "org.audacityteam.Audacity",
@@ -449,6 +447,8 @@ mod tests {
         let none = render_standard_sp_overrides_json();
         assert!(none.contains("\"spModeEnabled\": false"));
         assert!(none.contains("\"heavyFlatpakApps\": false"));
+        assert!(!none.contains("\"com.adobe.Reader\":"));
+        assert!(!none.contains("\"md.obsidian.Obsidian\":"));
         assert!(none.contains("\"org.blender.Blender\": false"));
         assert!(none.contains("\"gpuVendor\": \"auto\""));
         assert!(none.contains("\"extraStorage\": false"));

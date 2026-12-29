@@ -41,75 +41,14 @@
           { };
 
       hostOut = hostBuilder.mkHost ({ hostDir = ./.; } // devHost);
-      spConfig = hostOut.nixosConfigurations.ringo-sp;
-      standardPureConfig = hostOut.nixosConfigurations.ringo-8gb;
       standalonePkgs = hostBuilder.mkStandalonePkgs "x86_64-linux";
       kernelPkgs = hostBuilder.kernelPkgs;
       mkOverlay = hostBuilder.mkOverlay;
       ringoUiAssets = import ./desktop/ringo/ui/assets.nix { pkgs = standalonePkgs; };
       ringoThemeAssets = import ./desktop/ringo/ui/theme-assets.nix { pkgs = standalonePkgs; };
 
-      ringo8gbInstalledUefiJp = hostBuilder.mkInstalledRef {
-        overrides = {
-          language = "ja";
-          defaultLocale = "ja_JP.UTF-8";
-          keyboardLayout = "jp";
-          xkbLayout = "jp";
-          xkbModel = "jp106";
-          consoleKeyMap = "jp106";
-          bootMode = "uefi";
-          grubDevice = null;
-          dualBoot = false;
-          efiMountPoint = "/boot";
-        };
-      };
-
-      ringo8gbInstalledUefiDualBoot = hostBuilder.mkInstalledRef {
-        overrides = {
-          language = "ja";
-          defaultLocale = "ja_JP.UTF-8";
-          keyboardLayout = "jp";
-          xkbLayout = "jp";
-          xkbModel = "jp106";
-          consoleKeyMap = "jp106";
-          bootMode = "uefi";
-          grubDevice = null;
-          dualBoot = true;
-          efiMountPoint = "/boot/efi";
-        };
-      };
-
-      ringo8gbInstalledBiosUs = hostBuilder.mkInstalledRef {
-        overrides = {
-          language = "en";
-          defaultLocale = "en_US.UTF-8";
-          keyboardLayout = "us";
-          xkbLayout = "us";
-          xkbModel = "pc105";
-          consoleKeyMap = "us";
-          bootMode = "bios";
-          grubDevice = "/dev/sda";
-          dualBoot = true;
-          efiMountPoint = "/boot";
-        };
-      };
-
-      # Ringo OS インストールメディア (16 GB USB 対応・対話型ターミナルインストーラー ISO)。
+      # Ringo OS ネットワークインストールメディア (< 1.5 GB・ハイブリッド UEFI/BIOS 対話型インストーラー ISO)。
       installerConfig = lib.nixosSystem {
-        specialArgs = {
-          inherit
-            nixpkgs
-            nixpkgs-kernel
-            crane
-            home-manager
-            nix-flatpak
-            ringo8gbInstalledUefiJp
-            ringo8gbInstalledUefiDualBoot
-            ringo8gbInstalledBiosUs
-            ;
-          ringo8gbSystem = standardPureConfig;
-          spPkgs = spConfig.pkgs;
-        };
         modules = [
           {
             nixpkgs.hostPlatform = "x86_64-linux";

@@ -20,8 +20,9 @@ use model::{
     default_region_for_timezone, validate_admin_name, validate_username,
 };
 use system::{
-    apply_console_keymap, check_host_cpu, detect_boot_mode, discover_all_esps, discover_disks,
-    eligible_free_targets, execute_install, inspect_disk_layout, list_all_timezones,
+    apply_console_keymap, check_host_cpu, check_internet, connect_hidden_wifi, connect_wifi,
+    detect_boot_mode, discover_all_esps, discover_disks, eligible_free_targets, execute_install,
+    inspect_disk_layout, list_all_timezones, open_nmtui, scan_wifi_ssids, sync_ntp_clock,
 };
 use term::{PromptOutcome, Screen, terminal_width};
 
@@ -30,13 +31,13 @@ use term::{PromptOutcome, Screen, terminal_width};
 const EXIT_RELAUNCH_JP: u8 = 42;
 const EXIT_RELAUNCH_US: u8 = 43;
 
-const TOTAL_QA_STEPS: usize = 7;
+const TOTAL_QA_STEPS: usize = 8;
 
 struct CliArgs {
     dry_run: bool,
     preview_banner: bool,
     check_cpu: bool,
-    flake_src: PathBuf,
+    ringo_override: Option<PathBuf>,
     state_file: PathBuf,
     live_xkb_layout: Option<String>,
 }
@@ -45,7 +46,7 @@ fn parse_args() -> Result<CliArgs, ExitCode> {
     let mut dry_run = false;
     let mut preview_banner = false;
     let mut check_cpu = false;
-    let mut flake_src = PathBuf::from("/etc/ringo-installer/flake-src");
+    let mut ringo_override: Option<PathBuf> = None;
     let mut state_file = PathBuf::from("/run/ringo-installer/state.env");
     let live_xkb_layout = env::var("RINGO_LIVE_XKB_LAYOUT").ok();
 
@@ -54,7 +55,7 @@ fn parse_args() -> Result<CliArgs, ExitCode> {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "ringo-installer {}\n\nUsage: ringo-installer [OPTIONS]\n  --dry-run             Run interactive Q&A without touching disks\n  --preview-banner      Print the top Ringo banner and exit\n  --check-cpu           Verify host CPU against linux-ringo Win11 x86-64-v3 baseline\n  --flake-src <PATH>    Path to Ringo flake source directory\n  --state-file <PATH>   Path to resume state file for live keymap switching\n  --version             Show version",
+                    "ringo-installer {}\n\nUsage: ringo-installer [OPTIONS]\n  --dry-run                Run interactive Q&A without touching disks\n  --preview-banner         Print the top Ringo banner and exit\n  --check-cpu              Verify host CPU against linux-ringo Win11 x86-64-v3 baseline\n  --ringo-override <PATH>  Override inputs.ringo with a local flake path (dev/testing)\n  --state-file <PATH>      Path to resume state file for live keymap switching\n  --version                Show version",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Err(ExitCode::SUCCESS);
@@ -66,12 +67,12 @@ fn parse_args() -> Result<CliArgs, ExitCode> {
             "--dry-run" => dry_run = true,
             "--preview-banner" => preview_banner = true,
             "--check-cpu" => check_cpu = true,
-            "--flake-src" => {
+            "--ringo-override" | "--flake-src" => {
                 let p = args.next().ok_or_else(|| {
-                    eprintln!("--flake-src requires a path");
+                    eprintln!("{arg} requires a path");
                     ExitCode::from(2)
                 })?;
-                flake_src = PathBuf::from(p);
+                ringo_override = Some(PathBuf::from(p));
             }
             "--state-file" => {
                 let p = args.next().ok_or_else(|| {
@@ -91,7 +92,7 @@ fn parse_args() -> Result<CliArgs, ExitCode> {
         dry_run,
         preview_banner,
         check_cpu,
-        flake_src,
+        ringo_override,
         state_file,
         live_xkb_layout,
     })
@@ -151,7 +152,7 @@ fn main() -> ExitCode {
     if let Some((lang, kb, resume_step)) = InstallAnswers::load_resume_state(&cli.state_file) {
         answers.language = lang;
         answers.keyboard = kb;
-        step = resume_step.clamp(1, 8);
+        step = resume_step.clamp(1, 9);
         let _ = fs::remove_file(&cli.state_file);
     }
 
@@ -247,8 +248,85 @@ fn main() -> ExitCode {
                 }
             }
 
-            // Step 3: タイムゾーン
+            // Step 3: ネットワーク接続確認 / Wi-Fi 接続
             3 => {
+                let has_override = cli.ringo_override.is_some();
+                let connected = if cli.dry_run {
+                    true
+                } else {
+                    check_internet()
+                };
+                if connected && !cli.dry_run {
+                    sync_ntp_clock();
+                }
+                let can_proceed = connected || has_override;
+                let mut items: Vec<(String, String)> = Vec::new();
+                if can_proceed {
+                    items.push((t.net_continue_option().to_string(), String::new()));
+                }
+                items.push((t.net_wifi_scan_option().to_string(), String::new()));
+                items.push((t.net_recheck_option().to_string(), String::new()));
+                items.push((t.net_nmtui_option().to_string(), String::new()));
+
+                match screen.select_menu(
+                    Some((3, TOTAL_QA_STEPS)),
+                    t.banner_subtitle(),
+                    t.step_network_title(),
+                    t.step_network_desc(connected, has_override),
+                    &items,
+                    0,
+                    true,
+                    t.nav_hint(),
+                ) {
+                    PromptOutcome::Selected(idx) => {
+                        if can_proceed {
+                            match idx {
+                                0 => step = 4,
+                                1 => {
+                                    if !cli.dry_run {
+                                        if let PromptOutcome::Abort =
+                                            connect_wifi_interactive(&screen, t)
+                                        {
+                                            return ExitCode::from(130);
+                                        }
+                                    }
+                                }
+                                2 => {}
+                                3 => {
+                                    if !cli.dry_run {
+                                        open_nmtui();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            match idx {
+                                0 => {
+                                    if !cli.dry_run {
+                                        if let PromptOutcome::Abort =
+                                            connect_wifi_interactive(&screen, t)
+                                        {
+                                            return ExitCode::from(130);
+                                        }
+                                    }
+                                }
+                                1 => {}
+                                2 => {
+                                    if !cli.dry_run {
+                                        open_nmtui();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    PromptOutcome::Back => step = 2,
+                    PromptOutcome::Abort => return ExitCode::from(130),
+                }
+            }
+
+            // Step 4: タイムゾーン
+            4 => {
                 let presets = if t.ja() {
                     COMMON_TIMEZONES_JA
                 } else {
@@ -266,7 +344,7 @@ fn main() -> ExitCode {
                     .unwrap_or(0);
 
                 match screen.select_menu(
-                    Some((3, TOTAL_QA_STEPS)),
+                    Some((4, TOTAL_QA_STEPS)),
                     t.banner_subtitle(),
                     t.step_timezone_title(),
                     t.step_timezone_desc(),
@@ -280,7 +358,7 @@ fn main() -> ExitCode {
                         answers.region_code =
                             default_region_for_timezone(&answers.timezone, answers.language)
                                 .to_string();
-                        step = 4;
+                        step = 5;
                     }
                     PromptOutcome::Selected(_) => {
                         match pick_custom_timezone(&screen, t) {
@@ -291,19 +369,19 @@ fn main() -> ExitCode {
                                     answers.language,
                                 )
                                 .to_string();
-                                step = 4;
+                                step = 5;
                             }
                             PromptOutcome::Back => {}
                             PromptOutcome::Abort => return ExitCode::from(130),
                         }
                     }
-                    PromptOutcome::Back => step = 2,
+                    PromptOutcome::Back => step = 3,
                     PromptOutcome::Abort => return ExitCode::from(130),
                 }
             }
 
-            // Step 4: 地域
-            4 => {
+            // Step 5: 地域
+            5 => {
                 let items: Vec<(String, String)> = REGIONS
                     .iter()
                     .map(|r| {
@@ -320,7 +398,7 @@ fn main() -> ExitCode {
                     .unwrap_or(0);
 
                 match screen.select_menu(
-                    Some((4, TOTAL_QA_STEPS)),
+                    Some((5, TOTAL_QA_STEPS)),
                     t.banner_subtitle(),
                     t.step_region_title(),
                     t.step_region_desc(),
@@ -331,15 +409,15 @@ fn main() -> ExitCode {
                 ) {
                     PromptOutcome::Selected(idx) => {
                         answers.region_code = REGIONS[idx].code.to_string();
-                        step = 5;
+                        step = 6;
                     }
-                    PromptOutcome::Back => step = 3,
+                    PromptOutcome::Back => step = 4,
                     PromptOutcome::Abort => return ExitCode::from(130),
                 }
             }
 
-            // Step 5: ユーザー名
-            5 => {
+            // Step 6: ユーザー名
+            6 => {
                 let mut err_msg: Option<&'static str> = None;
                 let mut current = if answers.user_name.is_empty() {
                     "ringo".to_string()
@@ -348,7 +426,7 @@ fn main() -> ExitCode {
                 };
                 loop {
                     match screen.read_text(
-                        Some((5, TOTAL_QA_STEPS)),
+                        Some((6, TOTAL_QA_STEPS)),
                         t.banner_subtitle(),
                         t.step_user_title(),
                         t.step_user_desc(),
@@ -363,7 +441,7 @@ fn main() -> ExitCode {
                             match validate_username(&name, false) {
                                 Ok(()) => {
                                     answers.user_name = name;
-                                    step = 6;
+                                    step = 7;
                                     break;
                                 }
                                 Err(e) => {
@@ -372,7 +450,7 @@ fn main() -> ExitCode {
                             }
                         }
                         PromptOutcome::Back => {
-                            step = 4;
+                            step = 5;
                             break;
                         }
                         PromptOutcome::Abort => return ExitCode::from(130),
@@ -380,15 +458,15 @@ fn main() -> ExitCode {
                 }
             }
 
-            // Step 6: 管理者設定 (ユーザー = 管理者なら管理者名不要) & パスワード設定
-            6 => {
+            // Step 7: 管理者設定 (ユーザー = 管理者なら管理者名不要) & パスワード設定
+            7 => {
                 let items = vec![
                     (t.admin_same_option(&answers.user_name), String::new()),
                     (t.admin_separate_option().to_string(), String::new()),
                 ];
                 let default_idx = if answers.user_is_admin { 0 } else { 1 };
                 match screen.select_menu(
-                    Some((6, TOTAL_QA_STEPS)),
+                    Some((7, TOTAL_QA_STEPS)),
                     t.banner_subtitle(),
                     t.step_admin_mode_title(),
                     &t.step_admin_mode_desc(&answers.user_name),
@@ -404,13 +482,13 @@ fn main() -> ExitCode {
                         match read_confirmed_password(
                             &screen,
                             t,
-                            (6, TOTAL_QA_STEPS),
+                            (7, TOTAL_QA_STEPS),
                             &t.step_admin_password_title(&answers.user_name, true),
                             "",
                         ) {
                             PromptOutcome::Selected(pw) => {
                                 answers.admin_password = pw;
-                                step = 7;
+                                step = 8;
                             }
                             PromptOutcome::Back => {}
                             PromptOutcome::Abort => return ExitCode::from(130),
@@ -422,7 +500,7 @@ fn main() -> ExitCode {
                         let user_pw = match read_confirmed_password(
                             &screen,
                             t,
-                            (6, TOTAL_QA_STEPS),
+                            (7, TOTAL_QA_STEPS),
                             &t.step_user_password_title(&answers.user_name),
                             "",
                         ) {
@@ -440,7 +518,7 @@ fn main() -> ExitCode {
                             .unwrap_or_else(|| "admin".to_string());
                         let chosen_admin = loop {
                             match screen.read_text(
-                                Some((6, TOTAL_QA_STEPS)),
+                                Some((7, TOTAL_QA_STEPS)),
                                 t.banner_subtitle(),
                                 t.step_admin_name_title(),
                                 t.step_admin_name_desc(),
@@ -470,29 +548,29 @@ fn main() -> ExitCode {
                         match read_confirmed_password(
                             &screen,
                             t,
-                            (6, TOTAL_QA_STEPS),
+                            (7, TOTAL_QA_STEPS),
                             &t.step_admin_password_title(&admin_name, false),
                             "",
                         ) {
                             PromptOutcome::Selected(pw) => {
                                 answers.admin_password = pw;
-                                step = 7;
+                                step = 8;
                             }
                             PromptOutcome::Back => {}
                             PromptOutcome::Abort => return ExitCode::from(130),
                         }
                     }
-                    PromptOutcome::Back => step = 5,
+                    PromptOutcome::Back => step = 6,
                     PromptOutcome::Abort => return ExitCode::from(130),
                     _ => {}
                 }
             }
 
-            // Step 7: インストール先ディスク選択
-            7 => {
+            // Step 8: インストール先ディスク選択
+            8 => {
                 let disks = discover_disks(cli.dry_run);
                 if disks.is_empty() {
-                    screen.clear_and_banner(Some((7, TOTAL_QA_STEPS)), t.banner_subtitle());
+                    screen.clear_and_banner(Some((8, TOTAL_QA_STEPS)), t.banner_subtitle());
                     screen.print_section_header(t.step_disk_title(), t.step_disk_desc());
                     screen.print_error(t.no_disks_found());
                     let items = vec![
@@ -511,7 +589,7 @@ fn main() -> ExitCode {
                         ),
                     ];
                     match screen.select_menu(
-                        Some((7, TOTAL_QA_STEPS)),
+                        Some((8, TOTAL_QA_STEPS)),
                         t.banner_subtitle(),
                         t.step_disk_title(),
                         t.no_disks_found(),
@@ -522,7 +600,7 @@ fn main() -> ExitCode {
                     ) {
                         PromptOutcome::Selected(0) => continue,
                         PromptOutcome::Selected(1) | PromptOutcome::Back => {
-                            step = 6;
+                            step = 7;
                             continue;
                         }
                         PromptOutcome::Abort => return ExitCode::from(130),
@@ -556,7 +634,7 @@ fn main() -> ExitCode {
                     .unwrap_or(0);
 
                 match screen.select_menu(
-                    Some((7, TOTAL_QA_STEPS)),
+                    Some((8, TOTAL_QA_STEPS)),
                     t.banner_subtitle(),
                     t.step_disk_title(),
                     t.step_disk_desc(),
@@ -570,7 +648,7 @@ fn main() -> ExitCode {
                         let layout = &layouts[idx];
                         if !layout.has_existing_data {
                             answers.install_mode = InstallTargetMode::EraseDisk;
-                            step = 8;
+                            step = 9;
                         } else {
                             match choose_install_mode_for_existing_disk(
                                 &screen,
@@ -579,19 +657,19 @@ fn main() -> ExitCode {
                                 &mut answers,
                                 cli.dry_run,
                             ) {
-                                PromptOutcome::Selected(()) => step = 8,
+                                PromptOutcome::Selected(()) => step = 9,
                                 PromptOutcome::Back => {}
                                 PromptOutcome::Abort => return ExitCode::from(130),
                             }
                         }
                     }
                     PromptOutcome::Selected(_) => continue,
-                    PromptOutcome::Back => step = 6,
+                    PromptOutcome::Back => step = 7,
                     PromptOutcome::Abort => return ExitCode::from(130),
                 }
             }
 
-            // Step 8: 最終確認 & インストール実行
+            // Step 9: 最終確認 & インストール実行
             _ => {
                 let summary_desc = format_summary(&answers, t, cli.dry_run);
                 let items = vec![
@@ -692,7 +770,7 @@ fn main() -> ExitCode {
 
                         let res = execute_install(
                             &answers,
-                            &cli.flake_src,
+                            cli.ringo_override.as_deref(),
                             cli.dry_run,
                             |cur, tot, msg| {
                                 println!("\n  \x1b[1;36m[{cur}/{tot}]\x1b[0m {msg}");
@@ -715,12 +793,110 @@ fn main() -> ExitCode {
                         }
                     }
                     PromptOutcome::Selected(1) => step = 1,
-                    PromptOutcome::Selected(2) | PromptOutcome::Back => step = 7,
+                    PromptOutcome::Selected(2) | PromptOutcome::Back => step = 8,
                     PromptOutcome::Selected(3) | PromptOutcome::Abort => {
                         return ExitCode::from(0);
                     }
                     _ => {}
                 }
+            }
+        }
+    }
+}
+
+fn connect_wifi_interactive(screen: &Screen, t: Text) -> PromptOutcome<()> {
+    loop {
+        let ssids = scan_wifi_ssids();
+        let mut items: Vec<(String, String)> = ssids.clone();
+        let hidden_idx = items.len();
+        items.push((t.net_wifi_hidden_option().to_string(), String::new()));
+        let rescan_idx = items.len();
+        items.push((t.net_wifi_rescan_option().to_string(), String::new()));
+
+        let desc = if ssids.is_empty() {
+            t.net_wifi_no_networks()
+        } else {
+            t.net_wifi_list_desc()
+        };
+
+        let (ssid, is_hidden) = match screen.select_menu(
+            Some((3, TOTAL_QA_STEPS)),
+            t.banner_subtitle(),
+            t.net_wifi_list_title(),
+            desc,
+            &items,
+            0,
+            true,
+            t.nav_hint(),
+        ) {
+            PromptOutcome::Selected(i) if i < ssids.len() => (ssids[i].0.clone(), false),
+            PromptOutcome::Selected(i) if i == hidden_idx => {
+                let mut err: Option<&'static str> = None;
+                let entered = loop {
+                    match screen.read_text(
+                        Some((3, TOTAL_QA_STEPS)),
+                        t.banner_subtitle(),
+                        t.net_wifi_ssid_title(),
+                        t.net_wifi_list_desc(),
+                        t.net_wifi_ssid_prompt(),
+                        "",
+                        err,
+                        true,
+                        t.input_hint(),
+                    ) {
+                        PromptOutcome::Selected(s) if s.trim().is_empty() => {
+                            err = Some(t.net_wifi_ssid_empty());
+                        }
+                        PromptOutcome::Selected(s) => break Some(s.trim().to_string()),
+                        PromptOutcome::Back => break None,
+                        PromptOutcome::Abort => return PromptOutcome::Abort,
+                    }
+                };
+                match entered {
+                    Some(s) => (s, true),
+                    None => continue,
+                }
+            }
+            PromptOutcome::Selected(i) if i == rescan_idx => continue,
+            PromptOutcome::Back => return PromptOutcome::Back,
+            PromptOutcome::Abort => return PromptOutcome::Abort,
+            _ => continue,
+        };
+
+        let pass = match screen.read_password(
+            Some((3, TOTAL_QA_STEPS)),
+            t.banner_subtitle(),
+            &t.net_wifi_pass_title(&ssid),
+            t.net_wifi_pass_desc(),
+            t.prompt_password(),
+            None,
+            true,
+            t.input_hint(),
+        ) {
+            PromptOutcome::Selected(p) => p,
+            PromptOutcome::Back => continue,
+            PromptOutcome::Abort => return PromptOutcome::Abort,
+        };
+
+        screen.clear_and_banner(Some((3, TOTAL_QA_STEPS)), t.banner_subtitle());
+        screen.print_section_header(t.step_network_title(), &t.net_wifi_connecting(&ssid));
+        let res = if is_hidden {
+            connect_hidden_wifi(&ssid, &pass)
+        } else {
+            connect_wifi(&ssid, &pass)
+        };
+        match res {
+            Ok(()) => {
+                sync_ntp_clock();
+                return PromptOutcome::Selected(());
+            }
+            Err(e) => {
+                screen.print_error(&e);
+                screen.wait_for_enter(if t.ja() {
+                    "Enter キーで Wi-Fi 一覧に戻ります..."
+                } else {
+                    "Press Enter to return to Wi-Fi list..."
+                });
             }
         }
     }
@@ -732,7 +908,7 @@ fn pick_custom_timezone(screen: &Screen, t: Text) -> PromptOutcome<String> {
     let mut query = String::new();
     loop {
         match screen.read_text(
-            Some((3, TOTAL_QA_STEPS)),
+            Some((4, TOTAL_QA_STEPS)),
             t.banner_subtitle(),
             t.step_timezone_title(),
             t.step_timezone_desc(),
@@ -764,7 +940,7 @@ fn pick_custom_timezone(screen: &Screen, t: Text) -> PromptOutcome<String> {
                 let menu_items: Vec<(String, String)> =
                     matches.iter().map(|z| (z.clone(), String::new())).collect();
                 match screen.select_menu(
-                    Some((3, TOTAL_QA_STEPS)),
+                    Some((4, TOTAL_QA_STEPS)),
                     t.banner_subtitle(),
                     t.step_timezone_title(),
                     &format!("Matches for '{q}':"),
@@ -855,7 +1031,7 @@ fn choose_install_mode_for_existing_disk(
             InstallTargetMode::EraseDisk => 0,
         };
         match screen.select_menu(
-            Some((7, TOTAL_QA_STEPS)),
+            Some((8, TOTAL_QA_STEPS)),
             t.banner_subtitle(),
             t.step_disk_mode_title(),
             &t.step_disk_mode_desc(layout),
@@ -910,7 +1086,7 @@ fn choose_free_partition_target(
             ),
         ];
         return match screen.select_menu(
-            Some((7, TOTAL_QA_STEPS)),
+            Some((8, TOTAL_QA_STEPS)),
             t.banner_subtitle(),
             t.step_partition_title(),
             &t.no_free_targets_desc(answers.boot_mode, has_esp, layout),
@@ -1061,7 +1237,7 @@ fn choose_free_partition_target(
 
     loop {
         match screen.select_menu(
-            Some((7, TOTAL_QA_STEPS)),
+            Some((8, TOTAL_QA_STEPS)),
             t.banner_subtitle(),
             t.step_partition_title(),
             &t.step_partition_desc(&layout.disk.path, &esp_note),
@@ -1102,7 +1278,7 @@ fn choose_free_partition_target(
                             })
                             .collect();
                         match screen.select_menu(
-                            Some((7, TOTAL_QA_STEPS)),
+                            Some((8, TOTAL_QA_STEPS)),
                             t.banner_subtitle(),
                             t.step_esp_title(),
                             t.step_esp_desc(),
@@ -1214,7 +1390,7 @@ fn format_summary(a: &InstallAnswers, t: Text, dry_run: bool) -> String {
     let cpu_line = check_host_cpu().summary_label(t.ja());
     if t.ja() {
         format!(
-            "  言語           : {} ({})\n  キーボード配列 : {}\n  タイムゾーン   : {}\n  地域           : {} ({})\n  ユーザー名     : {}\n  管理者         : {}\n  パスワード     : 設定済み\n  SPモード       : {}\n  初期アプリ     : {}\n  カーネル       : {}\n  対象 CPU       : {}\n  対象ディスク   : {}\n  導入方式       : {}\n  ブート構成     : {}{}",
+            "  言語           : {} ({})\n  キーボード配列 : {}\n  タイムゾーン   : {}\n  地域           : {} ({})\n  ユーザー名     : {}\n  管理者         : {}\n  パスワード     : 設定済み\n  導入方式       : {}\n  SPモード       : {}\n  初期アプリ     : {}\n  カーネル       : {}\n  対象 CPU       : {}\n  対象ディスク   : {}\n  ディスク構成   : {}\n  ブート構成     : {}{}",
             match a.language { Language::Japanese => "日本語", Language::English => "English" },
             a.language.locale(),
             t.kb_label(a.keyboard),
@@ -1223,6 +1399,7 @@ fn format_summary(a: &InstallAnswers, t: Text, dry_run: bool) -> String {
             region.locale,
             a.user_name,
             admin_line,
+            t.install_method_summary(),
             t.sp_mode_summary(),
             t.initial_apps_summary(),
             t.kernel_summary(),
@@ -1234,7 +1411,7 @@ fn format_summary(a: &InstallAnswers, t: Text, dry_run: bool) -> String {
         )
     } else {
         format!(
-            "  Language       : {} ({})\n  Keyboard       : {}\n  Timezone       : {}\n  Region         : {} ({})\n  Username       : {}\n  Administrator  : {}\n  Passwords      : Configured\n  SP Mode        : {}\n  Initial Apps   : {}\n  Kernel         : {}\n  Host CPU       : {}\n  Target Disk    : {}\n  Install Mode   : {}\n  Bootloader     : {}{}",
+            "  Language       : {} ({})\n  Keyboard       : {}\n  Timezone       : {}\n  Region         : {} ({})\n  Username       : {}\n  Administrator  : {}\n  Passwords      : Configured\n  Install Method : {}\n  SP Mode        : {}\n  Initial Apps   : {}\n  Kernel         : {}\n  Host CPU       : {}\n  Target Disk    : {}\n  Disk Layout    : {}\n  Bootloader     : {}{}",
             match a.language { Language::Japanese => "Japanese", Language::English => "English" },
             a.language.locale(),
             t.kb_label(a.keyboard),
@@ -1243,6 +1420,7 @@ fn format_summary(a: &InstallAnswers, t: Text, dry_run: bool) -> String {
             region.locale,
             a.user_name,
             admin_line,
+            t.install_method_summary(),
             t.sp_mode_summary(),
             t.initial_apps_summary(),
             t.kernel_summary(),
@@ -1278,9 +1456,9 @@ fn show_complete(
             out_dir.display()
         )
     } else if t.ja() {
-        "USB メディアを取り外してから再起動してください。\n初回ログイン時には「Ringo ツアーガイド」が自動で開き、使い方・初回推奨のソフトウェア一括アップデート・AI エージェントによる日常保守＆アプリ追加方法を案内します。\n初期状態から Chromium・Codex・Claude Code・Antigravity（CLI & デスクトップアプリ）が利用でき、SP 拡張も「システム設定 → システム → Ringo SPモード」の専用プロンプトから簡単に依頼できます。".to_string()
+        "USB メディアを取り外してから再起動してください。\n初回ログイン時には「Ringo ツアーガイド」が自動で開き、使い方・初回推奨のソフトウェア一括アップデート・AI エージェントによる日常保守＆アプリ追加方法を案内します。\n初期状態から Chromium・AI エージェント 6 種・Web アプリ 5 種・基本 Flatpak 9 種（Google Chrome / LibreOffice / Adobe Reader / Obsidian 等）が利用でき、SP 拡張も「システム設定 → システム → Ringo SPモード」の専用プロンプトから簡単に依頼できます。".to_string()
     } else {
-        "Remove the USB installation media before rebooting.\nOn first login, the graphical Ringo Welcome Tour launches automatically to guide you through Ringo features, the recommended bulk Software Update, and AI-assisted maintenance & app installation.\nChromium, Codex, Claude Code, and Antigravity (CLI & Desktop apps) are preinstalled, and SP extensions are available via prompts in System Settings -> System -> Ringo SP Mode.".to_string()
+        "Remove the USB installation media before rebooting.\nOn first login, the graphical Ringo Welcome Tour launches automatically to guide you through Ringo features, the recommended bulk Software Update, and AI-assisted maintenance & app installation.\nChromium, 6 AI agents, 5 Web apps, and 9 base Flatpaks (Google Chrome, LibreOffice, Adobe Reader, Obsidian, etc.) are preconfigured, and SP extensions are available via prompts in System Settings -> System -> Ringo SP Mode.".to_string()
     };
     if !dry_run && answers.is_dual_boot() {
         desc.push_str(if t.ja() {
