@@ -1800,8 +1800,10 @@ fn append_layer_elements(
                 layer_tf.alpha.clamp(0.0, 1.0),
                 Kind::Unspecified,
             );
-        if let Some(snap) = snapshot_from_elements(&ls_els, scale, layer_bounds, layer_bounds, 12.0, true) {
-            cache.live_layers.insert(layer_key, snap);
+        if matches!(layer, Layer::Overlay | Layer::Top) {
+            if let Some(snap) = snapshot_from_elements(&ls_els, scale, layer_bounds, layer_bounds, 12.0, true) {
+                cache.live_layers.insert(layer_key, snap);
+            }
         }
         push_transformed_surface_elements(ls_els, layer_bounds, layer_tf, scale, out);
     }

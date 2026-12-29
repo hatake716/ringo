@@ -201,7 +201,8 @@ impl ContextMenuOverlay {
     pub fn close(&self) {
         self.inner.open.set(false);
         self.clear_submenu();
-        if let Some(w) = self.inner.primary_box.borrow_mut().take() {
+        let primary = self.inner.primary_box.borrow_mut().take();
+        if let Some(w) = primary {
             self.inner.stage.remove(&w);
         }
         self.inner.window.set_keyboard_mode(KeyboardMode::None);
@@ -209,10 +210,12 @@ impl ContextMenuOverlay {
     }
 
     fn clear_submenu(&self) {
-        if let Some(btn) = self.inner.active_sub_btn.borrow_mut().take() {
+        let active_btn = self.inner.active_sub_btn.borrow_mut().take();
+        if let Some(btn) = active_btn {
             btn.remove_css_class("submenu-open");
         }
-        if let Some(w) = self.inner.submenu_box.borrow_mut().take() {
+        let submenu = self.inner.submenu_box.borrow_mut().take();
+        if let Some(w) = submenu {
             self.inner.stage.remove(&w);
         }
     }

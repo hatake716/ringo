@@ -192,6 +192,22 @@ pub enum PowerButtonDispatch {
     Hibernate,
 }
 
+/// Selects DMA-BUF feedback for a surface on an output.
+/// Transparent layer surfaces and non-fullscreen windows never receive `TrancheFlags::Scanout`
+/// preferences (which otherwise trigger `VK_SUBOPTIMAL_KHR` swapchain thrashing on Mesa RADV).
+pub fn select_dmabuf_feedback_for_surface<'a, T>(
+    is_layer: bool,
+    is_fullscreen: bool,
+    scanout_feedback: Option<&'a T>,
+    default_feedback: Option<&'a T>,
+) -> Option<&'a T> {
+    if !is_layer && is_fullscreen {
+        scanout_feedback.or(default_feedback)
+    } else {
+        default_feedback
+    }
+}
+
 pub fn clamp_brightness(v: f64) -> f64 {
     if v.is_finite() {
         v.clamp(MIN_BRIGHTNESS, 1.0)
@@ -387,6 +403,7 @@ pub struct RingoState {
     pub shm_state: ShmState,
     pub dmabuf_state: DmabufState,
     pub dmabuf_global: Option<DmabufGlobal>,
+    pub default_dmabuf_feedback: Option<DmabufFeedback>,
     pub primary_dmabuf_formats: Option<FormatSet>,
     pub syncobj_state: Option<DrmSyncobjState>,
     pub output_manager_state: OutputManagerState,
@@ -502,6 +519,7 @@ pub struct RingoState {
     pub last_sleep_or_resume_at: Option<Instant>,
     pub snapshot_dirty: bool,
     pub workarea_dirty: bool,
+    pub dirty_outputs: HashSet<String>,
     pub needs_redraw: bool,
     pub should_quit: bool,
 }
@@ -600,6 +618,7 @@ impl RingoState {
             shm_state,
             dmabuf_state,
             dmabuf_global: None,
+            default_dmabuf_feedback: None,
             primary_dmabuf_formats: None,
             syncobj_state: None,
             output_manager_state,
@@ -706,6 +725,7 @@ impl RingoState {
             last_sleep_or_resume_at: None,
             snapshot_dirty: true,
             workarea_dirty: true,
+            dirty_outputs: HashSet::new(),
             needs_redraw: true,
             should_quit: false,
         }
@@ -2089,7 +2109,15 @@ impl RingoState {
             win.with_surfaces(|surface, states| {
                 update_surface_primary_scanout_output(surface, out, states, render_states, compare);
             });
-            if let Some(fb) = scanout_feedback {
+            let is_fullscreen = self
+                .ringo_window_for_space_elem(win)
+                .is_some_and(|rw| rw.is_fullscreen());
+            if let Some(fb) = select_dmabuf_feedback_for_surface(
+                false,
+                is_fullscreen,
+                scanout_feedback,
+                self.default_dmabuf_feedback.as_ref(),
+            ) {
                 win.send_dmabuf_feedback(out, surface_primary_scanout_output, |_, _| fb);
             }
             win.take_presentation_feedback(
@@ -2104,7 +2132,12 @@ impl RingoState {
             ls.with_surfaces(|surface, states| {
                 update_surface_primary_scanout_output(surface, out, states, render_states, compare);
             });
-            if let Some(fb) = scanout_feedback {
+            if let Some(fb) = select_dmabuf_feedback_for_surface(
+                true,
+                false,
+                scanout_feedback,
+                self.default_dmabuf_feedback.as_ref(),
+            ) {
                 ls.send_dmabuf_feedback(out, surface_primary_scanout_output, |_, _| fb);
             }
             ls.take_presentation_feedback(
@@ -2140,15 +2173,13 @@ impl RingoState {
                 .outputs_for_element(win)
                 .into_iter()
                 .max_by_key(|o| o.current_mode().map(|m| m.refresh).unwrap_or(60_000));
-            win.send_frame(out, elapsed, Some(std::time::Duration::ZERO), |surface, states| {
+            win.send_frame(out, elapsed, Some(std::time::Duration::from_millis(250)), |surface, states| {
                 surface_primary_scanout_output(surface, states).or_else(|| fallback_out.clone())
             });
         }
         let map = layer_map_for_output(out);
         for ls in map.layers() {
-            ls.send_frame(out, elapsed, Some(std::time::Duration::ZERO), |_, _| {
-                Some(out.clone())
-            });
+            ls.send_frame(out, elapsed, Some(std::time::Duration::from_millis(100)), surface_primary_scanout_output);
         }
         for or_x11 in &self.override_redirect_x11 {
             if let Some(wl) = or_x11.wl_surface() {
@@ -6874,5 +6905,39 @@ mod brightness_tests {
         // Past the grace window, expired globals are removed permanently.
         state.flush_pending_global_removals(Instant::now() + std::time::Duration::from_secs(6));
         assert!(state.pending_global_removals.is_empty());
+    }
+
+    #[test]
+    fn select_dmabuf_feedback_restricts_scanout_to_fullscreen_toplevels() {
+        let scanout = "scanout";
+        let default = "default";
+
+        // Layer surfaces never get scanout tranche feedback even when fullscreen flag is passed.
+        assert_eq!(
+            select_dmabuf_feedback_for_surface(true, false, Some(&scanout), Some(&default)),
+            Some(&default)
+        );
+        assert_eq!(
+            select_dmabuf_feedback_for_surface(true, true, Some(&scanout), Some(&default)),
+            Some(&default)
+        );
+        // Normal (non-fullscreen) windows get default feedback.
+        assert_eq!(
+            select_dmabuf_feedback_for_surface(false, false, Some(&scanout), Some(&default)),
+            Some(&default)
+        );
+        // Fullscreen application windows get scanout feedback (or fallback to default if unavailable).
+        assert_eq!(
+            select_dmabuf_feedback_for_surface(false, true, Some(&scanout), Some(&default)),
+            Some(&scanout)
+        );
+        assert_eq!(
+            select_dmabuf_feedback_for_surface(false, true, None, Some(&default)),
+            Some(&default)
+        );
+        assert_eq!(
+            select_dmabuf_feedback_for_surface::<&str>(false, false, Some(&scanout), None),
+            None
+        );
     }
 }

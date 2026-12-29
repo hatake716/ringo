@@ -1,24 +1,6 @@
 # 常駐システム・ユーザーサービスおよび Windows 11 VM 制御群の Rust 実装。
-#
-# 対象バイナリ:
-#   - nix-spotlight-mouse     : マウス中ボタンダブルクリックで Nix-Spotlight 起動
-#   - sunshine-tray           : Sunshine 配信トレイ (StatusNotifierItem / ksni)
-#   - tailscale-tray          : Tailscale 接続トレイ (StatusNotifierItem / ksni)
-#   - win11-usb-tray          : Windows 11 USB パススルートレイ (ksni + libvirt)
-#   - win11-usb-switch        : win11-usb-tray 用 sudoers 特権ヘルパー
-#   - win11-reboot-watch      : Windows 11 VM の QEMU SHUTDOWN/guest-reset 監視
-#   - win11-gpu               : Windows 11 起動時/停止時の ASRock GPU ライフサイクル制御
-#   - win11-vfio              : ASRock GPU/音声・IOMMU・VFIO 検査および予約ガード
-#   - win11-qemu-hook         : libvirt の起動・解放イベントと GPU 返却サービスの連携
-#   - win11-gpu-hook-upgrade  : 既知の旧 libvirt フック・udev 規則のみを限定更新
-#   - win11-looking-glass     : ローカル SPICE / IVSHMEM 検査と Looking Glass 起動制御
-#   - win11-release-idle-sd   : 待機中 Stable Diffusion コンテナの安全停止と GPU 解放
-#   - win11-install-sd-handoff: SD コンテナ向け win11-handoff 拡張の原子配置
-#   - win11-prepare           : win11 用オフライン候補生成・virtio 移行ガード CLI
-#   - fan-studio-daemon       : CPU・ケースファンの回転数制御デーモン (hwmon)
-#   - network-access-monitor  : 拒否された着信の記録と通知 (毎分タイマー)
-#   - outbound-monitor        : アウトバウンド TCP 接続の記録と検知 (2分タイマー)
-#   - steam-dual-gpu-defaults : Steam ゲームの LaunchOptions 自動設定 (VDF)
+# 6 つのドメイングループ (`passthru.groups.<name>`) を共有 cargoArtifacts 上で独立ビルドし、
+# 1 領域の修正による全サービス再コンパイルを遮断しつつ互換の統合出力を提供する。
 {
   pkgs,
   lib,
@@ -29,89 +11,291 @@
 
 let
   srcDir = ../apps/services-rs;
-in
-fastCrane.mkFastPackage {
-  pname = "services-rs";
-  version = "0.1.0";
-
+  cargoLock = ../apps/services-rs/Cargo.lock;
   depsSrc = lib.cleanSourceWith {
     src = srcDir;
     name = "source";
     filter = path: type:
       builtins.baseNameOf path != "target" && lib.cleanSourceFilter path type;
   };
-  src = lib.fileset.toSource {
+  fullSrc = lib.fileset.toSource {
     root = srcDir;
     fileset = lib.fileset.difference srcDir (lib.fileset.maybeMissing (srcDir + "/target"));
   };
 
-  cargoLock = ../apps/services-rs/Cargo.lock;
-  cargoExtraArgs = "--locked --workspace";
-  cargoTestExtraArgs = "--locked --workspace";
+  servicesDummySrc =
+    if fastCrane.hasCrane then
+      fastCrane.craneLib.mkDummySrc {
+        src = depsSrc;
+        inherit cargoLock;
+      }
+    else
+      null;
 
-  buildInputs = [
-    libvirt
-  ];
+  servicesArtifacts =
+    if fastCrane.hasCrane then
+      fastCrane.craneLib.buildDepsOnly {
+        pname = "services-rs-deps";
+        version = "0.1.0";
+        dummySrc = servicesDummySrc;
+        cargoTomlContents = ''
+          [package]
+          name = "services-rs-deps"
+          version = "0.1.0"
+        '';
+        inherit cargoLock;
+        cargoVendorDir = fastCrane.craneLib.vendorCargoDeps {
+          inherit cargoLock;
+        };
+        cargoExtraArgs = "--locked --workspace";
+        buildInputs = [ libvirt ];
+        doCheck = false;
+        installCargoArtifactsMode = "use-symlink";
+        env = fastCrane.defaultFastRustEnv;
+      }
+    else
+      null;
 
-  doInstallCheck = true;
-  installCheckPhase = ''
-    runHook preInstallCheck
-    for bin in \
-      nix-spotlight-mouse \
-      sunshine-tray \
-      tailscale-tray \
-      win11-usb-tray \
-      win11-usb-switch \
-      win11-reboot-watch \
-      win11-gpu \
-      win11-vfio \
-      win11-qemu-hook \
-      win11-gpu-hook-upgrade \
-      win11-looking-glass \
-      win11-release-idle-sd \
-      win11-install-sd-handoff \
-      win11-prepare \
-      fan-studio-daemon \
-      network-access-monitor \
-      outbound-monitor \
-      steam-dual-gpu-defaults \
-      clipboard-tray \
-      bluetooth-agent-tray \
-      global-menu \
-      blendfarm-server \
-      kdeconnectd-bin \
-      kdeconnect-cli-bin; do
+  noUiLddCheck = bins: ''
+    for bin in ${lib.concatStringsSep " " bins}; do
       test -x "$out/bin/$bin"
-    done
-    for bin in \
-      blendfarm-server \
-      kdeconnectd-bin \
-      kdeconnect-cli-bin \
-      win11-gpu \
-      win11-vfio \
-      win11-qemu-hook \
-      win11-gpu-hook-upgrade \
-      win11-looking-glass \
-      win11-release-idle-sd \
-      win11-install-sd-handoff \
-      win11-prepare; do
       if ${pkgs.glibc.bin}/bin/ldd "$out/bin/$bin" | grep -qiE 'libQt6|libgtk-4|libpython'; then
         echo "$bin must not link Qt6, GTK4, or libpython" >&2
         exit 1
       fi
     done
-    "$out/bin/win11-prepare" --help >/dev/null
-    "$out/bin/win11-gpu-hook-upgrade" --check /a /a
-    "$out/bin/blendfarm-server" --self-check
-    export HOME="$TMPDIR/kc-home"
-    mkdir -p "$HOME"
-    "$out/bin/kdeconnectd-bin" --self-check
-    runHook postInstallCheck
   '';
 
-  meta = {
-    description = "Rust implementations of custom NixOS system and desktop tray services";
-    license = lib.licenses.mit;
-    platforms = lib.platforms.linux;
+  fullFallback =
+    if !fastCrane.hasCrane then
+      fastCrane.mkFastPackage {
+        pname = "services-rs";
+        version = "0.1.0";
+        inherit depsSrc cargoLock;
+        src = fullSrc;
+        cargoExtraArgs = "--locked --workspace";
+        cargoTestExtraArgs = "--locked --workspace";
+        buildInputs = [ libvirt ];
+        doInstallCheck = true;
+        installCheckPhase = ''
+          runHook preInstallCheck
+          for bin in \
+            nix-spotlight-mouse sunshine-tray tailscale-tray \
+            win11-usb-tray win11-usb-switch win11-reboot-watch \
+            win11-gpu win11-vfio win11-qemu-hook win11-gpu-hook-upgrade \
+            win11-looking-glass win11-release-idle-sd win11-install-sd-handoff win11-prepare \
+            fan-studio-daemon network-access-monitor outbound-monitor \
+            steam-dual-gpu-defaults clipboard-tray bluetooth-agent-tray \
+            global-menu blendfarm-server kdeconnectd-bin kdeconnect-cli-bin; do
+            test -x "$out/bin/$bin"
+          done
+          ${noUiLddCheck [
+            "blendfarm-server" "kdeconnectd-bin" "kdeconnect-cli-bin"
+            "win11-gpu" "win11-vfio" "win11-qemu-hook" "win11-gpu-hook-upgrade"
+            "win11-looking-glass" "win11-release-idle-sd" "win11-install-sd-handoff" "win11-prepare"
+          ]}
+          "$out/bin/win11-prepare" --help >/dev/null
+          "$out/bin/win11-gpu-hook-upgrade" --check /a /a
+          "$out/bin/blendfarm-server" --self-check
+          export HOME="$TMPDIR/kc-home"
+          mkdir -p "$HOME"
+          "$out/bin/kdeconnectd-bin" --self-check
+          runHook postInstallCheck
+        '';
+      }
+    else
+      null;
+
+  mkGroup =
+    {
+      name,
+      crateDirs,
+      packages,
+      bins,
+      buildInputs ? [ ],
+      extraInstallCheck ? "",
+    }:
+    let
+      pkgFlags = lib.concatMapStringsSep " " (p: "-p ${p}") packages;
+    in
+    if fastCrane.hasCrane then
+      fastCrane.mkFastPackage {
+        pname = "services-rs-${name}";
+        version = "0.1.0";
+        src = fastCrane.mkMemberSrc {
+          dummySrc = servicesDummySrc;
+          realSrc = lib.fileset.toSource {
+            root = srcDir;
+            fileset = lib.fileset.difference
+              (lib.fileset.unions (
+                [ ../apps/services-rs/Cargo.toml ]
+                ++ map (d: ../apps/services-rs/crates + "/${d}") crateDirs
+              ))
+              (lib.fileset.maybeMissing (srcDir + "/target"));
+          };
+          overlaySubdirs = [ "Cargo.toml" ] ++ map (d: "crates/${d}") crateDirs;
+        };
+        cargoArtifacts = servicesArtifacts;
+        inherit cargoLock buildInputs;
+        cargoExtraArgs = "--locked ${pkgFlags}";
+        cargoTestExtraArgs = "--locked ${pkgFlags}";
+        doInstallCheck = true;
+        installCheckPhase = ''
+          runHook preInstallCheck
+          for bin in ${lib.concatStringsSep " " bins}; do
+            test -x "$out/bin/$bin"
+          done
+          ${extraInstallCheck}
+          runHook postInstallCheck
+        '';
+      }
+    else
+      fullFallback;
+
+  groups = {
+    kdeconnect = mkGroup {
+      name = "kdeconnect";
+      crateDirs = [ "kdeconnect-daemon" ];
+      packages = [ "kdeconnect-daemon" ];
+      bins = [ "kdeconnectd-bin" "kdeconnect-cli-bin" ];
+      extraInstallCheck = ''
+        ${noUiLddCheck [ "kdeconnectd-bin" "kdeconnect-cli-bin" ]}
+        export HOME="$TMPDIR/kc-home"
+        mkdir -p "$HOME"
+        "$out/bin/kdeconnectd-bin" --self-check
+      '';
+    };
+    steam = mkGroup {
+      name = "steam";
+      crateDirs = [ "steam-dual-gpu-defaults" ];
+      packages = [ "steam-dual-gpu-defaults" ];
+      bins = [ "steam-dual-gpu-defaults" ];
+    };
+    fan-studio = mkGroup {
+      name = "fan-studio";
+      crateDirs = [ "fan-studio-daemon" ];
+      packages = [ "fan-studio-daemon" ];
+      bins = [ "fan-studio-daemon" ];
+    };
+    win11 = mkGroup {
+      name = "win11";
+      crateDirs = [
+        "win11-libvirt"
+        "win11-vm"
+        "win11-usb-tray"
+        "win11-usb-switch"
+        "win11-reboot-watch"
+      ];
+      packages = [
+        "win11-libvirt"
+        "win11-vm"
+        "win11-usb-tray"
+        "win11-usb-switch"
+        "win11-reboot-watch"
+      ];
+      bins = [
+        "win11-usb-tray"
+        "win11-usb-switch"
+        "win11-reboot-watch"
+        "win11-gpu"
+        "win11-vfio"
+        "win11-qemu-hook"
+        "win11-gpu-hook-upgrade"
+        "win11-looking-glass"
+        "win11-release-idle-sd"
+        "win11-install-sd-handoff"
+        "win11-prepare"
+      ];
+      buildInputs = [ libvirt ];
+      extraInstallCheck = ''
+        ${noUiLddCheck [
+          "win11-gpu" "win11-vfio" "win11-qemu-hook" "win11-gpu-hook-upgrade"
+          "win11-looking-glass" "win11-release-idle-sd" "win11-install-sd-handoff" "win11-prepare"
+        ]}
+        "$out/bin/win11-prepare" --help >/dev/null
+        "$out/bin/win11-gpu-hook-upgrade" --check /a /a
+      '';
+    };
+    desktop-trays = mkGroup {
+      name = "desktop-trays";
+      crateDirs = [
+        "spotlight-mouse"
+        "sunshine-tray"
+        "tailscale-tray"
+        "clipboard-tray"
+        "bluetooth-agent-tray"
+        "global-menu-daemon"
+      ];
+      packages = [
+        "nix-spotlight-mouse"
+        "sunshine-tray"
+        "tailscale-tray"
+        "clipboard-tray"
+        "bluetooth-agent-tray"
+        "global-menu-daemon"
+      ];
+      bins = [
+        "nix-spotlight-mouse"
+        "sunshine-tray"
+        "tailscale-tray"
+        "clipboard-tray"
+        "bluetooth-agent-tray"
+        "global-menu"
+      ];
+    };
+    monitors = mkGroup {
+      name = "monitors";
+      crateDirs = [
+        "network-access-monitor"
+        "outbound-monitor"
+        "blendfarm-server"
+      ];
+      packages = [
+        "network-access-monitor"
+        "outbound-monitor"
+        "blendfarm-server"
+      ];
+      bins = [
+        "network-access-monitor"
+        "outbound-monitor"
+        "blendfarm-server"
+      ];
+      extraInstallCheck = ''
+        ${noUiLddCheck [ "blendfarm-server" ]}
+        "$out/bin/blendfarm-server" --self-check
+      '';
+    };
   };
-}
+
+  allUnitTestDrv =
+    if fastCrane.hasCrane then
+      pkgs.runCommand "services-rs-unit-all" { } ''
+        ${lib.concatMapStringsSep "\n" (drv: ''test -e "${drv.tests.unit}"'') (builtins.attrValues groups)}
+        touch "$out"
+      ''
+    else
+      fullFallback.tests.unit;
+in
+if fastCrane.hasCrane then
+  pkgs.symlinkJoin {
+    name = "services-rs-0.1.0";
+    paths = builtins.attrValues groups;
+    passthru = {
+      inherit groups;
+      cargoDepsArtifacts = servicesArtifacts;
+      tests = {
+        unit = allUnitTestDrv;
+      } // lib.mapAttrs' (name: drv: lib.nameValuePair "unit-${name}" drv.tests.unit) groups;
+    };
+    meta = {
+      description = "Rust implementations of custom NixOS system and desktop tray services";
+      license = lib.licenses.mit;
+      platforms = lib.platforms.linux;
+    };
+  }
+else
+  fullFallback // {
+    passthru = (fullFallback.passthru or { }) // {
+      inherit groups;
+    };
+  }

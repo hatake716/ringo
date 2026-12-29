@@ -27,6 +27,50 @@ pub trait CommandRunner: Send + Sync {
 
 pub struct RealCommandRunner;
 
+fn total_memory_kib() -> Option<u64> {
+    let meminfo = fs::read_to_string("/proc/meminfo").ok()?;
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kib);
+        }
+    }
+    None
+}
+
+fn adaptive_nix_build_flags(target_count: usize) -> Vec<String> {
+    const MIN_ADAPTIVE_MEM_KIB: u64 = 16 * 1024 * 1024;
+    if std::env::var_os("PACKAGE_UPDATE_NO_AUTO_CORES").is_some() {
+        return Vec::new();
+    }
+    let Some(mem_kib) = total_memory_kib() else {
+        return Vec::new();
+    };
+    if mem_kib < MIN_ADAPTIVE_MEM_KIB {
+        return Vec::new();
+    }
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if target_count == 1 && avail >= 4 {
+        vec![
+            "--max-jobs".to_string(),
+            "1".to_string(),
+            "--cores".to_string(),
+            avail.to_string(),
+        ]
+    } else if target_count == 2 && avail >= 8 {
+        vec![
+            "--max-jobs".to_string(),
+            "2".to_string(),
+            "--cores".to_string(),
+            (avail / 2).to_string(),
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
 impl CommandRunner for RealCommandRunner {
     fn prefetch_file(&self, algorithm: &str, url: &str) -> Result<String, UpdateError> {
         let output = Command::new("nix")
@@ -48,6 +92,7 @@ impl CommandRunner for RealCommandRunner {
     fn nix_build(&self, root: &Path, targets: &[String]) -> Result<(), UpdateError> {
         let mut cmd = Command::new("nix");
         cmd.args(["build", "--no-link", "--no-update-lock-file"]);
+        cmd.args(adaptive_nix_build_flags(targets.len()));
         cmd.args(targets);
         cmd.current_dir(root);
         let status = cmd.status()?;

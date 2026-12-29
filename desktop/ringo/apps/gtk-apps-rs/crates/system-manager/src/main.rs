@@ -17,6 +17,7 @@ mod net_core;
 mod net_panel;
 mod proc_util;
 mod quota;
+mod scale;
 mod sha256;
 mod speedtest;
 mod style;
@@ -38,7 +39,8 @@ use crate::fan_backend::{Client, SOCKET_PATH};
 use crate::fan_core::{hardware_snapshot, ProfileStore, StartupProfile};
 use crate::fan_ui::FanControls;
 use crate::net_panel::{NetworkPanel, APP_ID};
-use crate::style::{install_styles, ICON_SVG};
+use crate::scale::{compute_scale, LayoutState, MIN_WINDOW_H, MIN_WINDOW_W};
+use crate::style::{apply_scale, install_styles, ICON_SVG};
 
 const SECTIONS: &[(&str, &[(&str, &str, &str)])] = &[
     (
@@ -212,6 +214,7 @@ fn main() -> ExitCode {
         timer: RefCell<Option<glib::SourceId>>,
         hold_guard: RefCell<Option<gio::ApplicationHoldGuard>>,
         startup_profile: RefCell<Option<StartupProfile>>,
+        last_layout: Cell<LayoutState>,
         background: bool,
         smoke_test: bool,
         closing: Cell<bool>,
@@ -224,6 +227,7 @@ fn main() -> ExitCode {
         timer: RefCell::new(None),
         hold_guard: RefCell::new(None),
         startup_profile: RefCell::new(startup_profile),
+        last_layout: Cell::new(LayoutState::default()),
         background: args.background && !args.smoke_test,
         smoke_test: args.smoke_test,
         closing: Cell::new(false),
@@ -247,7 +251,7 @@ fn main() -> ExitCode {
                 .default_width(1120)
                 .default_height(820)
                 .build();
-            win.set_size_request(560, 440);
+            win.set_size_request(MIN_WINDOW_W, MIN_WINDOW_H);
             win.set_icon_name(Some(APP_ID));
             win.add_css_class("system-manager");
 
@@ -255,8 +259,8 @@ fn main() -> ExitCode {
             win.set_content(Some(&overlay));
 
             let split = adw::OverlaySplitView::builder()
-                .min_sidebar_width(220.0)
-                .max_sidebar_width(240.0)
+                .min_sidebar_width(196.0)
+                .max_sidebar_width(236.0)
                 .sidebar_width_fraction(0.21)
                 .enable_show_gesture(true)
                 .build();
@@ -354,6 +358,111 @@ fn main() -> ExitCode {
             pages.add_named(&activity.widget, Some("activity"));
             pages.add_named(&quotas.widget, Some("quotas"));
 
+            let sync_layout: Rc<dyn Fn()> = {
+                let st_c = st.clone();
+                let w_c = win.clone();
+                let main_c = main.clone();
+                let split_c = split.clone();
+                let hdr_title_c = header_title.clone();
+                let act_c = activity.clone();
+                let q_c = quotas.clone();
+                Rc::new(move || {
+                    let win_w = if w_c.width() > 0 {
+                        w_c.width()
+                    } else {
+                        w_c.default_width()
+                    };
+                    let win_h = if w_c.height() > 0 {
+                        w_c.height()
+                    } else {
+                        w_c.default_height()
+                    };
+                    let content_w = if main_c.width() > 0 {
+                        main_c.width()
+                    } else if split_c.shows_sidebar() && !split_c.is_collapsed() {
+                        (win_w - 220).max(320)
+                    } else {
+                        win_w
+                    };
+                    let scale = compute_scale(win_w, win_h);
+                    let state = LayoutState {
+                        win_width: win_w,
+                        win_height: win_h,
+                        content_width: content_w,
+                        scale,
+                    };
+                    if state == st_c.last_layout.get() {
+                        return;
+                    }
+                    st_c.last_layout.set(state);
+                    apply_scale(&gtk::prelude::WidgetExt::display(&w_c), state.scale);
+                    hdr_title_c.set_visible(state.content_width >= 430);
+                    act_c.apply_layout(state);
+                    q_c.apply_layout(state);
+                    if let Some(ref fc) = *st_c.fans.borrow() {
+                        fc.apply_layout(state);
+                    }
+                    if let Some(ref np) = *st_c.network.borrow() {
+                        np.apply_layout(state);
+                    }
+                })
+            };
+
+            let idle_pending = Rc::new(Cell::new(false));
+            let schedule_layout: Rc<dyn Fn()> = {
+                let pending = idle_pending;
+                let sync = sync_layout.clone();
+                Rc::new(move || {
+                    if pending.replace(true) {
+                        return;
+                    }
+                    let p = pending.clone();
+                    let s = sync.clone();
+                    glib::idle_add_local_once(move || {
+                        p.set(false);
+                        s();
+                    });
+                })
+            };
+
+            {
+                let sched = schedule_layout.clone();
+                win.connect_realize(move |w| {
+                    if let Some(surface) = gtk::prelude::NativeExt::surface(w) {
+                        let s1 = sched.clone();
+                        surface.connect_width_notify(move |_| s1());
+                        let s2 = sched.clone();
+                        surface.connect_height_notify(move |_| s2());
+                    }
+                    sched();
+                });
+            }
+            {
+                let sched = schedule_layout.clone();
+                win.connect_default_width_notify(move |_| sched());
+            }
+            {
+                let sched = schedule_layout.clone();
+                win.connect_default_height_notify(move |_| sched());
+            }
+            {
+                let sched = schedule_layout.clone();
+                win.connect_maximized_notify(move |_| sched());
+            }
+            {
+                let sched = schedule_layout.clone();
+                win.connect_fullscreened_notify(move |_| sched());
+            }
+            {
+                let sched = schedule_layout.clone();
+                split.connect_show_sidebar_notify(move |_| sched());
+            }
+            {
+                let sched = schedule_layout;
+                split.connect_collapsed_notify(move |_| sched());
+            }
+            sync_layout();
+
             header_actions.add_named(&activity.toolbar, Some("activity"));
 
             let quotas_refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
@@ -438,6 +547,7 @@ fn main() -> ExitCode {
                                 sp,
                                 st_c.background,
                             );
+                            fc.apply_layout(st_c.last_layout.get());
                             pages_c.add_named(&fc.widget, Some("fan"));
                             actions_c.add_named(&fc.toolbar, Some("fan"));
                             *st_c.fans.borrow_mut() = Some(fc);
@@ -455,6 +565,7 @@ fn main() -> ExitCode {
                     } else {
                         if st_c.network.borrow().is_none() {
                             let np = NetworkPanel::new();
+                            np.apply_layout(st_c.last_layout.get());
                             pages_c.add_named(&np.widget, Some("network"));
                             actions_c.add_named(&np.toolbar, Some("network"));
                             np.start();
@@ -532,8 +643,10 @@ fn main() -> ExitCode {
                 let p_c = pages.clone();
                 let act_c = activity.clone();
                 let q_c = quotas.clone();
+                let sync_c = sync_layout;
                 let tid = glib::timeout_add_local(Duration::from_millis(250), move || {
                     if w_c.is_visible() {
+                        sync_c();
                         match p_c.visible_child_name().as_deref() {
                             Some("activity") => act_c.tick(),
                             Some("quotas") => q_c.refresh(false),

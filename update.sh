@@ -20,10 +20,47 @@ cd "$(dirname "$0")"
 run_package_update() {
   local bin="${PACKAGE_UPDATE_BIN:-}"
   if [[ -z "$bin" ]]; then
-    # Use this checkout's engine even when a different system generation is active.
-    local out
-    out=$(nix build --no-link --print-out-paths --no-update-lock-file .#package-update-rs)
-    bin="$out/bin/package-update"
+    local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/ringo"
+    local cache_file="$cache_dir/package-update-bin.cache"
+    local src_hash=""
+    if command -v sha256sum >/dev/null 2>&1; then
+      src_hash=$({
+        for f in \
+          pkgs/package-update-rs.nix \
+          pkgs/rnix.nix \
+          flake.lock \
+          pkgs/lib/crane-helpers.nix \
+          pkgs/lib/gtk-workspaces.nix \
+          apps/Cargo.lock \
+          apps/Cargo.toml
+        do
+          if [[ -f "$f" ]]; then
+            sha256sum "$f"
+          fi
+        done
+        if [[ -d apps/package-update-rs ]]; then
+          find apps/package-update-rs -path '*/target' -prune -o -type f -print0 \
+            | LC_ALL=C sort -z | xargs -0 -r sha256sum
+        fi
+      } | sha256sum | awk '{print $1}')
+    fi
+    if [[ -n "$src_hash" && -r "$cache_file" ]]; then
+      local cached_hash="" cached_bin=""
+      IFS=$'\t' read -r cached_hash cached_bin < "$cache_file" || true
+      if [[ "$cached_hash" == "$src_hash" && -n "$cached_bin" && -x "$cached_bin" ]]; then
+        bin="$cached_bin"
+      fi
+    fi
+    if [[ -z "$bin" ]]; then
+      # Use this checkout's engine even when a different system generation is active.
+      local out
+      out=$(nix build --no-link --print-out-paths --no-update-lock-file .#package-update-rs)
+      bin="$out/bin/package-update"
+      if [[ -n "$src_hash" ]]; then
+        mkdir -p "$cache_dir"
+        printf '%s\t%s\n' "$src_hash" "$bin" > "$cache_file.tmp.$$" && mv -f "$cache_file.tmp.$$" "$cache_file"
+      fi
+    fi
   fi
   "$bin" --root "$(pwd)" "$@"
 }
@@ -52,7 +89,15 @@ case "${1:-system}" in
     echo "== カーネル専用 nixpkgs-kernel 入力を更新 =="
     nix flake update nixpkgs-kernel
     echo "== linux-ringo & v4l2loopback-ringo ビルド確認 =="
-    nix build --no-link --no-update-lock-file \
+    local -a kernel_build_flags=()
+    local mem_kib=0
+    if [[ -r /proc/meminfo ]]; then
+      mem_kib=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)
+    fi
+    if [[ "$mem_kib" -ge 16777216 ]]; then
+      kernel_build_flags=(--max-jobs 1 --cores "$(nproc)")
+    fi
+    nix build --no-link --no-update-lock-file "${kernel_build_flags[@]}" \
       .#packages.x86_64-linux.linux-ringo^* \
       .#packages.x86_64-linux.v4l2loopback-ringo
     exit 0
@@ -134,10 +179,100 @@ else
   if [[ ! -f public-sync/sync.py && "${UPDATE_NIXPKGS_LATEST:-0}" != "1" ]]; then
     echo "  上流 Ringo (hatake716/ringo) の flake.lock に追従済みのため、バイナリキャッシュ活用のため nix flake update をスキップします。"
     echo "  最新の nixpkgs / home-manager を直接更新したい場合は UPDATE_NIXPKGS_LATEST=1 ./update.sh を実行してください。"
-  elif ! nix flake update nixpkgs home-manager; then
-    echo "エラー: nix flake update が失敗しました。" >&2
-    echo "バックアップを復元するには: cp '$backup_lock' flake.lock" >&2
-    exit 1
+  else
+    used_prebuild=0
+    if [[ -f public-sync/sync.py && "${UPDATE_NIXPKGS_LATEST:-0}" != "1" && "${USE_PREBUILD:-1}" != "0" ]]; then
+      prebuild_dir="${XDG_STATE_HOME:-$HOME/.local/state}/ringo/prebuild/latest"
+      if [[ -f "$prebuild_dir/flake.lock" ]] && command -v python3 >/dev/null 2>&1; then
+        if python3 - "$prebuild_dir" "flake.lock" "${RINGO_PREBUILD_MAX_AGE_SECS:-259200}" <<'PY'
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+pre_dir = Path(sys.argv[1])
+cur_lock_path = Path(sys.argv[2])
+max_age = int(sys.argv[3])
+pre_lock_path = pre_dir / "flake.lock"
+
+epoch_file = pre_dir / "timestamp_epoch"
+if epoch_file.is_file():
+    ts = int(epoch_file.read_text(encoding="utf-8").strip())
+else:
+    ts = int(pre_lock_path.stat().st_mtime)
+
+if (time.time() - ts) > max_age:
+    raise SystemExit(1)
+
+toplevel_file = pre_dir / "toplevel"
+if toplevel_file.is_file():
+    tl = toplevel_file.read_text(encoding="utf-8").strip()
+    if tl and not os.path.exists(tl):
+        raise SystemExit(1)
+
+cur = json.loads(cur_lock_path.read_text(encoding="utf-8"))
+pre = json.loads(pre_lock_path.read_text(encoding="utf-8"))
+cur_nodes = cur.get("nodes", {})
+pre_nodes = pre.get("nodes", {})
+if "nixpkgs" not in pre_nodes or "home-manager" not in pre_nodes:
+    raise SystemExit(1)
+
+# No downgrade on any existing input (protects post-Sunday update-kernel etc.)
+for name, cnode in cur_nodes.items():
+    if not isinstance(cnode, dict) or "locked" not in cnode:
+        continue
+    if name not in pre_nodes or "locked" not in pre_nodes[name]:
+        raise SystemExit(1)
+    c_lm = int(cnode["locked"].get("lastModified") or 0)
+    p_lm = int(pre_nodes[name]["locked"].get("lastModified") or 0)
+    if p_lm < c_lm:
+        raise SystemExit(1)
+
+tmp_lock = cur_lock_path.with_name(f".flake.lock.prebuild.{os.getpid()}")
+tmp_lock.write_text(pre_lock_path.read_text(encoding="utf-8"), encoding="utf-8")
+os.replace(tmp_lock, cur_lock_path)
+PY
+        then
+          used_prebuild=1
+          echo "  週次先行ビルド (ringo-weekly-prebuild) の検証済み flake.lock を適用しました（/nix/store 事前ビルドを再利用）。"
+          echo "  今すぐ最新を取得する場合は UPDATE_NIXPKGS_LATEST=1 ./update.sh を実行してください。"
+          if [[ -f "$prebuild_dir/sources.json" ]]; then
+            sources_backup=$(mktemp /tmp/sources.json.backup.XXXXXX)
+            cp -f pkgs/sources.json "$sources_backup"
+            if python3 - "$prebuild_dir/sources.json" "pkgs/sources.json" <<'PY'
+import json, os, re, sys
+from pathlib import Path
+pre_src = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+cur_src = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+if set(pre_src.keys()) != set(cur_src.keys()):
+    raise SystemExit(1)
+def vkey(v):
+    return tuple(int(p) for p in re.findall(r"\d+", v))
+for k, cv in cur_src.items():
+    if vkey(pre_src[k]["version"]) < vkey(cv["version"]):
+        raise SystemExit(1)
+tmp = Path(sys.argv[2]).with_name(f".sources.json.prebuild.{os.getpid()}")
+tmp.write_text(Path(sys.argv[1]).read_text(encoding="utf-8"), encoding="utf-8")
+os.replace(tmp, Path(sys.argv[2]))
+PY
+            then
+              if run_package_update validate >/dev/null 2>&1; then
+                echo "  週次先行ビルドの pkgs/sources.json も同期しました。"
+              else
+                cp -f "$sources_backup" pkgs/sources.json
+              fi
+            fi
+            rm -f "$sources_backup"
+          fi
+        fi
+      fi
+    fi
+    if [[ "$used_prebuild" -eq 0 ]] && ! nix flake update nixpkgs home-manager; then
+      echo "エラー: nix flake update が失敗しました。" >&2
+      echo "バックアップを復元するには: cp '$backup_lock' flake.lock" >&2
+      exit 1
+    fi
   fi
 fi
 

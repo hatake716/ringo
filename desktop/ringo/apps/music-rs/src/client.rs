@@ -48,8 +48,11 @@ pub fn default_socket_path() -> String {
 }
 
 pub fn default_timeout(cmd: &str) -> f64 {
-    if cmd == "connect_spotify_playback" {
+    if cmd == "connect_spotify_playback" || cmd == "spotify_connect" {
         return 310.0;
+    }
+    if cmd == "spotify_cancel_connect" || cmd == "soloist_release" {
+        return 10.0;
     }
     if is_catalog_command(cmd) {
         CATALOG_TIMEOUT

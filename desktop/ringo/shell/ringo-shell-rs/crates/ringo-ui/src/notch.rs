@@ -9,7 +9,7 @@ use chrono::{Datelike, Local, Timelike, Utc};
 use gdk::prelude::*;
 use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use notchnux_core::calendar::{format_event_time, CalendarStore};
+use notchnux_core::calendar::{format_event_time, CalendarStore, CalendarSyncState};
 use notchnux_core::config::{blur_preset, ConfigStore, WeatherLocation};
 use ringo_ipc::motion::{ease_out_quad, MENU_FADE_MS};
 use ringo_ipc::{
@@ -66,12 +66,14 @@ pub fn format_pill_clock(now: chrono::DateTime<Local>, show_date: bool) -> Strin
     }
 }
 
-fn spawn_notch_prefs() {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ringo-shell-ui"));
-    let exe_str = exe.to_string_lossy();
-    if !sysinfo::spawn_detached_app(exe_str.as_ref(), &["--notch-prefs"]) {
-        sysinfo::spawn_detached_app("ringo-notch-prefs", &[]);
-    }
+/// Returns `(program, args)` used to open Notch settings in System Settings' Menu Bar panel.
+pub fn notch_settings_command() -> (&'static str, &'static [&'static str]) {
+    ("nixos-system-settings", &["--panel", "menubar"])
+}
+
+fn open_notch_settings() {
+    let (prog, args) = notch_settings_command();
+    sysinfo::spawn_detached_app(prog, args);
 }
 
 pub const INITIAL_TAB_ID: &str = "calendar";
@@ -510,6 +512,7 @@ pub struct NotchWindow {
     tab_scroll: gtk::ScrolledWindow,
     clock_lbl: gtk::Label,
     power_btn: gtk::MenuButton,
+    settings_btn: gtk::Button,
     peek_icon: gtk::Image,
     peek_title: gtk::Label,
     peek_body: gtk::Label,
@@ -543,6 +546,7 @@ pub struct NotchWindow {
     sync_pill_indicators: Rc<dyn Fn()>,
     mirror_popovers: Rc<RefCell<Vec<gtk::Popover>>>,
     calendar_store: Option<CalendarStore>,
+    calendar_listener_id: Option<u64>,
     light_btn: gtk::Button,
     dark_btn: gtk::Button,
     auto_btn: gtk::Button,
@@ -565,8 +569,8 @@ impl Drop for NotchWindow {
         for pop in self.mirror_popovers.borrow_mut().drain(..) {
             pop.unparent();
         }
-        if let Some(ref cal) = self.calendar_store {
-            cal.destroy_signals();
+        if let (Some(ref cal), Some(id)) = (&self.calendar_store, self.calendar_listener_id) {
+            cal.unsubscribe(id);
         }
     }
 }
@@ -583,6 +587,7 @@ impl NotchWindow {
         config: Rc<RefCell<ConfigStore>>,
         init_high_contrast: bool,
         ipc: IpcClient,
+        calendar_store: CalendarStore,
         ctrl_cfg: NotchControlConfig,
     ) -> Self {
         let show_date_init = config.borrow().is_feature_enabled("showDateOnPill");
@@ -1002,19 +1007,19 @@ impl NotchWindow {
         power_btn.set_visible(show_power_init);
         header_wrap.append(&power_btn);
 
-        // Settings gear button -> launches standalone Notch Settings (`--notch-prefs`).
+        // Settings gear button -> opens System Settings (Menu Bar / Notch panel).
         let settings_btn = gtk::Button::new();
         settings_btn.set_has_frame(false);
         settings_btn.add_css_class("ringo-notch-header-btn");
         let set_ic = gtk::Image::from_icon_name("preferences-system-symbolic");
         set_ic.set_pixel_size(15);
         settings_btn.set_child(Some(&set_ic));
-        settings_btn.set_tooltip_text(Some("ノッチの設定"));
+        settings_btn.set_tooltip_text(Some("システム設定（メニューバー）を開く"));
         {
             let ctl = controls.clone();
             settings_btn.connect_clicked(move |_| {
                 ctl.set_expanded(false);
-                spawn_notch_prefs();
+                open_notch_settings();
             });
         }
         header_wrap.append(&settings_btn);
@@ -1713,7 +1718,7 @@ impl NotchWindow {
         agenda_box.set_visible(false);
         cal_card.append(&agenda_box);
 
-        let calendar_store = Some(CalendarStore::new());
+        let calendar_store = Some(calendar_store);
         let cal_sync_active = Rc::new(Cell::new(false));
         let populate_agenda: Rc<dyn Fn()> = {
             let ab = agenda_box.clone();
@@ -1733,7 +1738,24 @@ impl NotchWindow {
                 };
                 let events = store.collect_events(7, None);
                 if events.is_empty() {
-                    let empty = gtk::Label::new(Some("直近の予定はありません"));
+                    let msg = match store.sync_state() {
+                        CalendarSyncState::Loading => "Google カレンダーと同期中…",
+                        CalendarSyncState::NoGoogleAccount => {
+                            "Google アカウント未連携（設定→オンラインアカウント）"
+                        }
+                        CalendarSyncState::CalendarDisabled => {
+                            "カレンダー同期が無効です（設定→オンラインアカウント）"
+                        }
+                        CalendarSyncState::AttentionNeeded => {
+                            "Google アカウントの再認証が必要です"
+                        }
+                        CalendarSyncState::GoaUnavailable => {
+                            "オンラインアカウントサービスが利用できません"
+                        }
+                        CalendarSyncState::Error(_) => "Google カレンダーを取得できませんでした",
+                        CalendarSyncState::Synced { .. } => "直近の予定はありません",
+                    };
+                    let empty = gtk::Label::new(Some(msg));
                     empty.add_css_class("ringo-muted");
                     empty.set_xalign(0.0);
                     ab.append(&empty);
@@ -1770,10 +1792,10 @@ impl NotchWindow {
                 ab.set_visible(true);
             })
         };
-        if let Some(ref store) = calendar_store {
+        let calendar_listener_id = calendar_store.as_ref().map(|store| {
             let pop = Rc::clone(&populate_agenda);
-            store.set_on_updated(move || pop());
-        }
+            store.subscribe(move || pop())
+        });
         let sync_calendar_mode: Rc<dyn Fn(bool)> = {
             let active_c = Rc::clone(&cal_sync_active);
             let store_opt = calendar_store.clone();
@@ -1781,11 +1803,9 @@ impl NotchWindow {
             Rc::new(move |enabled: bool| {
                 let was = active_c.get();
                 active_c.set(enabled);
-                if let Some(ref store) = store_opt {
-                    if enabled && !was {
-                        store.init();
-                    } else if !enabled && was {
-                        store.destroy_signals();
+                if enabled && !was {
+                    if let Some(ref store) = store_opt {
+                        store.ensure_initialized();
                     }
                 }
                 pop();
@@ -2511,6 +2531,7 @@ impl NotchWindow {
             tab_scroll,
             clock_lbl,
             power_btn,
+            settings_btn,
             peek_icon,
             peek_title,
             peek_body,
@@ -2544,6 +2565,7 @@ impl NotchWindow {
             sync_pill_indicators,
             mirror_popovers,
             calendar_store,
+            calendar_listener_id,
             light_btn,
             dark_btn,
             auto_btn,
@@ -2761,6 +2783,16 @@ impl NotchWindow {
         self.header_wrap
             .first_child()
             .is_some_and(|w| w == *self.overview_btn.upcast_ref::<gtk::Widget>())
+    }
+
+    pub fn header_last_child_is_settings_for_test(&self) -> bool {
+        self.header_wrap
+            .last_child()
+            .is_some_and(|w| w == *self.settings_btn.upcast_ref::<gtk::Widget>())
+    }
+
+    pub fn settings_tooltip_for_test(&self) -> Option<String> {
+        self.settings_btn.tooltip_text().map(|s| s.to_string())
     }
 
     pub fn click_overview_button_for_test(&self) {

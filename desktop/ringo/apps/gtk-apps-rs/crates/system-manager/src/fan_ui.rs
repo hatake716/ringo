@@ -18,6 +18,7 @@ use crate::fan_core::{
 use crate::fan_dialogs::CurveDialog;
 use crate::fan_widgets::Sparkline;
 use crate::proc_util::run_command_timeout;
+use crate::scale::{scaled_spacing, LayoutState};
 
 struct MetricCard {
     root: gtk::Box,
@@ -56,6 +57,11 @@ pub struct FanControls {
     setup_btn: gtk::Button,
     refresh_btn: gtk::Button,
     restore_btn: gtk::Button,
+    quit_btn: gtk::Button,
+    menu_btn: gtk::MenuButton,
+    menu_restore_btn: gtk::Button,
+    content: gtk::Box,
+    profile_bar: gtk::Box,
     apply_profile_btn: gtk::Button,
     profile_dropdown: gtk::DropDown,
     profile_entry: gtk::Entry,
@@ -65,6 +71,7 @@ pub struct FanControls {
     empty_fans_detail: gtk::Label,
     sensor_box: gtk::Box,
     empty_sensors_row: gtk::Box,
+    last_layout: Cell<LayoutState>,
 
     worker: RefCell<Option<BackendWorker>>,
 }
@@ -92,8 +99,34 @@ impl FanControls {
         restore_btn.add_css_class("sm-header-action");
         let quit_btn = gtk::Button::with_label("終了して元に戻す");
         quit_btn.add_css_class("sm-header-action");
+        let menu_pop = gtk::Popover::new();
+        let menu_box = make_box(true, 2, "sm-ctx-menu");
+        let menu_restore_btn = gtk::Button::with_label("すべて元に戻す");
+        menu_restore_btn.add_css_class("flat");
+        menu_restore_btn.add_css_class("sm-ctx-item");
+        if let Some(lbl) = menu_restore_btn.child().and_downcast::<gtk::Label>() {
+            lbl.set_xalign(0.0);
+        }
+        let menu_quit_btn = gtk::Button::with_label("終了して元に戻す");
+        menu_quit_btn.add_css_class("flat");
+        menu_quit_btn.add_css_class("sm-ctx-item");
+        if let Some(lbl) = menu_quit_btn.child().and_downcast::<gtk::Label>() {
+            lbl.set_xalign(0.0);
+        }
+        menu_box.append(&menu_restore_btn);
+        menu_box.append(&menu_quit_btn);
+        menu_pop.set_child(Some(&menu_box));
+        let menu_btn = gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .tooltip_text("ファン操作")
+            .popover(&menu_pop)
+            .visible(false)
+            .build();
+        menu_btn.add_css_class("flat");
+        menu_btn.add_css_class("sm-toolbar-btn");
         toolbar.append(&restore_btn);
         toolbar.append(&quit_btn);
+        toolbar.append(&menu_btn);
         toolbar.append(&refresh_btn);
 
         let scrolled = gtk::ScrolledWindow::builder()
@@ -123,6 +156,9 @@ impl FanControls {
 
         let status_banner = make_box(false, 12, "sm-status-banner warn");
         status_banner.set_valign(gtk::Align::Center);
+        let status_top = make_box(false, 12, "");
+        status_top.set_hexpand(true);
+        status_top.set_valign(gtk::Align::Center);
         let status_icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
         status_icon.set_pixel_size(20);
         status_icon.set_valign(gtk::Align::Center);
@@ -132,10 +168,12 @@ impl FanControls {
         status_label.set_wrap(true);
         status_label.add_css_class("sm-detail");
         status_label.add_css_class("semibold");
+        status_top.append(&status_icon);
+        status_top.append(&status_label);
         let setup_btn = gtk::Button::with_label("初期設定 (管理者認証)");
         setup_btn.set_valign(gtk::Align::Center);
-        status_banner.append(&status_icon);
-        status_banner.append(&status_label);
+        setup_btn.set_halign(gtk::Align::End);
+        status_banner.append(&status_top);
         status_banner.append(&setup_btn);
         content.append(&status_banner);
 
@@ -158,6 +196,7 @@ impl FanControls {
         let profile_entry = gtk::Entry::builder()
             .placeholder_text("プロファイル名")
             .max_length(40)
+            .width_chars(8)
             .hexpand(true)
             .build();
         let save_btn = gtk::Button::with_label("保存");
@@ -167,10 +206,16 @@ impl FanControls {
         let profile_card = make_box(true, 10, "sm-card");
         profile_card.append(&make_label("プロファイル", "sm-section-title", false, false, false));
         let profile_bar = make_box(false, 8, "");
-        profile_bar.append(&profile_dropdown);
-        profile_bar.append(&profile_entry);
-        profile_bar.append(&save_btn);
-        profile_bar.append(&apply_profile_btn);
+        let profile_inputs = make_box(false, 8, "");
+        profile_inputs.set_hexpand(true);
+        profile_inputs.append(&profile_dropdown);
+        profile_inputs.append(&profile_entry);
+        let profile_actions = make_box(false, 8, "");
+        profile_actions.set_halign(gtk::Align::End);
+        profile_actions.append(&save_btn);
+        profile_actions.append(&apply_profile_btn);
+        profile_bar.append(&profile_inputs);
+        profile_bar.append(&profile_actions);
         profile_card.append(&profile_bar);
         content.append(&profile_card);
 
@@ -284,6 +329,11 @@ impl FanControls {
             setup_btn: setup_btn.clone(),
             refresh_btn: refresh_btn.clone(),
             restore_btn: restore_btn.clone(),
+            quit_btn: quit_btn.clone(),
+            menu_btn,
+            menu_restore_btn: menu_restore_btn.clone(),
+            content,
+            profile_bar,
             apply_profile_btn: apply_profile_btn.clone(),
             profile_dropdown: profile_dropdown.clone(),
             profile_entry,
@@ -293,6 +343,7 @@ impl FanControls {
             empty_fans_detail,
             sensor_box,
             empty_sensors_row,
+            last_layout: Cell::new(LayoutState::default()),
             worker: RefCell::new(None),
         });
 
@@ -342,6 +393,24 @@ impl FanControls {
         }
         {
             let f = fc.clone();
+            let pop = menu_pop.clone();
+            menu_restore_btn.connect_clicked(move |_| {
+                pop.popdown();
+                if let Some(ref w) = *f.worker.borrow() {
+                    w.submit("release_all", Map::new());
+                }
+            });
+        }
+        {
+            let f = fc.clone();
+            let pop = menu_pop;
+            menu_quit_btn.connect_clicked(move |_| {
+                pop.popdown();
+                f.close();
+            });
+        }
+        {
+            let f = fc.clone();
             setup_btn.connect_clicked(move |_| f.on_setup());
         }
         {
@@ -361,6 +430,62 @@ impl FanControls {
             fc.toast(&format!("プロファイルを読み込めません: {e}"));
         }
         fc
+    }
+
+    pub fn apply_layout(&self, state: LayoutState) {
+        self.last_layout.set(state);
+        let compact_tb = state.content_width < 640;
+        self.restore_btn.set_visible(!compact_tb);
+        self.quit_btn.set_visible(!compact_tb);
+        self.menu_btn.set_visible(compact_tb);
+        self.toolbar
+            .set_spacing(scaled_spacing(6, state.scale, 4));
+
+        self.content
+            .set_spacing(scaled_spacing(16, state.scale, 8));
+
+        let stacked_banner = state.content_width < 520;
+        self.status_banner.set_orientation(if stacked_banner {
+            gtk::Orientation::Vertical
+        } else {
+            gtk::Orientation::Horizontal
+        });
+        self.status_banner
+            .set_spacing(scaled_spacing(12, state.scale, 8));
+
+        let stacked_profile = state.content_width < 600;
+        self.profile_bar.set_orientation(if stacked_profile {
+            gtk::Orientation::Vertical
+        } else {
+            gtk::Orientation::Horizontal
+        });
+        self.profile_bar
+            .set_spacing(scaled_spacing(8, state.scale, 6));
+
+        let thermal_cols = if state.content_width < 480 {
+            1
+        } else if state.content_width < 720 {
+            2
+        } else {
+            3
+        };
+        self.thermal_flow.set_max_children_per_line(thermal_cols);
+        let th_gap = scaled_spacing(12, state.scale, 7) as u32;
+        self.thermal_flow.set_row_spacing(th_gap);
+        self.thermal_flow.set_column_spacing(th_gap);
+
+        let fan_cols = if state.content_width < 680 { 1 } else { 2 };
+        self.fan_flow.set_max_children_per_line(fan_cols);
+        let fan_gap = scaled_spacing(14, state.scale, 8) as u32;
+        self.fan_flow.set_row_spacing(fan_gap);
+        self.fan_flow.set_column_spacing(fan_gap);
+
+        for mw in self.metric_widgets.borrow().values() {
+            mw.spark.set_scale(state.scale);
+        }
+        for card in self.cards.borrow().values() {
+            card.apply_layout(state);
+        }
     }
 
     fn toast(&self, msg: &str) {
@@ -533,13 +658,16 @@ impl FanControls {
             .get("session_overrides")
             .or_else(|| snap.get("managed"))
             .and_then(Value::as_array);
-        self.restore_btn
-            .set_sensitive(ev.connected && managed.is_some_and(|m| !m.is_empty()));
-        self.restore_btn.set_label(if sys_profile.is_some() {
+        let restore_active = ev.connected && managed.is_some_and(|m| !m.is_empty());
+        let restore_lbl = if sys_profile.is_some() {
             "起動時設定へ戻す"
         } else {
             "すべて元に戻す"
-        });
+        };
+        self.restore_btn.set_sensitive(restore_active);
+        self.restore_btn.set_label(restore_lbl);
+        self.menu_restore_btn.set_sensitive(restore_active);
+        self.menu_restore_btn.set_label(restore_lbl);
 
         let controls = snap.get("controls").and_then(Value::as_array);
         self.apply_profile_btn.set_sensitive(
@@ -603,6 +731,7 @@ impl FanControls {
                     let hdr = make_label(&temp_map[tid].0, "sm-caption", false, false, true);
                     let cur = make_label("—", "sm-metric-value", false, false, false);
                     let spark = Sparkline::new();
+                    spark.set_scale(self.last_layout.get().scale);
 
                     outer.append(&hdr);
                     outer.append(&cur);
@@ -708,6 +837,7 @@ impl FanControls {
                     if let Some(meta) = data_borrow.metadata.get(cid) {
                         card.set_metadata(&meta.alias, meta.pairing.as_deref());
                     }
+                    card.apply_layout(self.last_layout.get());
                     self.fan_flow.append(&card.widget);
                     cards.insert(cid.to_string(), card);
                 }

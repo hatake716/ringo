@@ -69,7 +69,7 @@ stdenvNoCC.mkDerivation {
   '';
 
   preFixup = ''
-    makeWrapper ${localPackages.gtk-apps-rs}/bin/android-mirroring-bin "$out/bin/android-mirroring" \
+    makeWrapper ${localPackages.gtk-apps-rs.apps.android-mirroring}/bin/android-mirroring-bin "$out/bin/android-mirroring" \
       --set-default DISABLE_LSFGVK 1 \
       --set-default DISABLE_LSFGVK_DUAL_GPU 1 \
       --set-default ADB ${platformTools}/bin/adb \
@@ -97,6 +97,10 @@ stdenvNoCC.mkDerivation {
       "$out/bin/android-mirroring" --self-check
     runHook postInstallCheck
   '';
+
+  passthru = {
+    tests = localPackages.gtk-apps-rs.apps.android-mirroring.tests or { };
+  };
 
   meta = {
     description = "macOS-style Android phone mirroring and continuity camera for GNOME (Rust)";

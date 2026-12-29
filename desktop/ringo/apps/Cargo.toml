@@ -29,11 +29,11 @@ members = [
     "spotlight-rs",
     "music-rs",
     "airdrop-rs",
+    "cliamp-daemon-rs",
+    "web-launchers-rs",
 ]
 exclude = [
     "airdrop-rs/crates/nautilus-airdrop",
-    "cliamp-daemon-rs",
-    "web-launchers-rs",
 ]
 
 [workspace.package]

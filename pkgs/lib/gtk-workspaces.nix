@@ -36,6 +36,7 @@ let
     librsvg
     adwaita-icon-theme
     hicolor-icon-theme
+    sqlite
   ];
 
   # ---- 1. desktop/ringo/apps 統合 GTK4 ワークスペース ----------------------
@@ -56,8 +57,6 @@ let
         || lib.hasPrefix "shell/ringo-common/" rel
         || (
           lib.hasPrefix "apps/" rel
-          && !(lib.hasPrefix "apps/cliamp-daemon-rs" rel)
-          && !(lib.hasPrefix "apps/web-launchers-rs" rel)
           && !(lib.hasPrefix "apps/airdrop-rs/crates/nautilus-airdrop" rel)
         )
       );
@@ -92,6 +91,7 @@ let
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = desktopGtkBuildInputs;
         doCheck = false;
+        installCargoArtifactsMode = "use-symlink";
         env = fastCrane.defaultFastRustEnv;
       }
     else
@@ -107,6 +107,7 @@ let
       cargoTestExtraArgs ? cargoExtraArgs,
       postPatch ? "",
       env ? { },
+      nativeCheckInputs ? [ ],
       doCheckOverride ? false,
       doInstallCheck ? false,
       nativeInstallCheckInputs ? [ ],
@@ -142,6 +143,7 @@ let
         src
         postPatch
         env
+        nativeCheckInputs
         doCheckOverride
         doInstallCheck
         nativeInstallCheckInputs
@@ -172,8 +174,12 @@ let
       && (
         rel == "Cargo.toml"
         || rel == "Cargo.lock"
+        || rel == "cleanup-temp-rs"
+        || lib.hasPrefix "cleanup-temp-rs/" rel
         || rel == "elecom-mouse"
         || lib.hasPrefix "elecom-mouse/" rel
+        || rel == "package-update-rs"
+        || lib.hasPrefix "package-update-rs/" rel
         || rel == "steel-legend-rgb"
         || lib.hasPrefix "steel-legend-rgb/" rel
         || rel == "x-viewer-rs"
@@ -210,6 +216,7 @@ let
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = appsGtkBuildInputs;
         doCheck = false;
+        installCargoArtifactsMode = "use-symlink";
         env = fastCrane.defaultFastRustEnv;
       }
     else
@@ -223,7 +230,12 @@ let
       memberPackage,
       fileset,
       env ? { },
+      nativeCheckInputs ? [ ],
       doCheckOverride ? false,
+      doInstallCheck ? false,
+      nativeInstallCheckInputs ? [ ],
+      installCheckPhase ? "",
+      passthru ? { },
       meta ? { },
     }:
     let
@@ -250,7 +262,12 @@ let
         version
         src
         env
+        nativeCheckInputs
         doCheckOverride
+        doInstallCheck
+        nativeInstallCheckInputs
+        installCheckPhase
+        passthru
         meta
         ;
       cargoLock = appsGtkLock;

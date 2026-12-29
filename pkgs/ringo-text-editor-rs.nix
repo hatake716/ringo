@@ -68,7 +68,7 @@ pkgs.stdenvNoCC.mkDerivation {
   '';
 
   postFixup = ''
-    makeWrapper ${localPackages.gtk-apps-rs}/bin/ringo-text-editor-bin "$out/bin/ringo-text-editor" \
+    makeWrapper ${localPackages.gtk-apps-rs.apps.ringo-text-editor}/bin/ringo-text-editor-bin "$out/bin/ringo-text-editor" \
       --set-default DISABLE_LSFGVK 1 \
       --set-default DISABLE_LSFGVK_DUAL_GPU 1 \
       --set RINGO_DESKTOP_SCHEMA_DIR ${glassSchemaDir} \
@@ -86,6 +86,10 @@ pkgs.stdenvNoCC.mkDerivation {
       sh -eu -c '"$1" --self-check; "$1" --smoke-test' _ "$out/bin/ringo-text-editor"
     runHook postInstallCheck
   '';
+
+  passthru = {
+    tests = localPackages.gtk-apps-rs.apps.ringo-text-editor.tests or { };
+  };
 
   meta = {
     description = "Ringo Liquid Glass multi-tab text editor (Rust + GTK4/libadwaita)";

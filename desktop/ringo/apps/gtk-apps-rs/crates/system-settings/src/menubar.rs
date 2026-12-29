@@ -3,7 +3,7 @@
 //!
 //! Synchronizes Menu Bar tint/auto-hide, shared Open-Meteo weather region
 //! (`~/.config/notchnux/config.json::weatherLocation`), and all Notch dashboard
-//! settings live with `ringo-shell-ui` and the standalone `--notch-prefs` window.
+//! settings live with `ringo-shell-ui`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -687,7 +687,7 @@ pub fn build_menubar_page() -> gtk::Box {
     *rebuild_slot.borrow_mut() = Some(rebuild.clone());
     rebuild();
 
-    // Live-sync changes made externally (e.g. from `--notch-prefs` or `ringo-shell-ui`).
+    // Live-sync changes made externally (e.g. direct config edits or `ringo-shell-ui`).
     let cfg_file = gio::File::for_path(config.borrow().path());
     let monitor = cfg_file
         .monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)

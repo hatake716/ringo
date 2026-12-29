@@ -2,12 +2,15 @@
 
 use std::cell::RefCell;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use gtk::prelude::*;
 
@@ -18,6 +21,38 @@ const DEVICE: &str = "ミュージック";
 const LAUNCHER: &str = "cliamp-music-soloist";
 const INSTALLER: &str = "cliamp-music-soloist-install";
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SoloistStatus {
+    pub binary_installed: bool,
+    pub has_api_key: bool,
+    pub paired: bool,
+    pub session_dir: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetupProgress {
+    Installing,
+    SavingKey,
+    WaitingForPair,
+}
+
+#[derive(Clone)]
+pub struct SetupHandle {
+    cancel: Arc<AtomicBool>,
+    child_pid: Arc<Mutex<Option<u32>>>,
+}
+
+impl SetupHandle {
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Some(pid) = *self.child_pid.lock().unwrap() {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+    }
+}
+
 fn data_home() -> PathBuf {
     let base = std::env::var("XDG_DATA_HOME")
         .ok()
@@ -26,11 +61,266 @@ fn data_home() -> PathBuf {
     PathBuf::from(base).join("cliamp-music")
 }
 
+pub fn status() -> SoloistStatus {
+    let root = data_home();
+    let dir = root.join("soloist-session");
+    let executable = root.join("soloist").join("soloist");
+    SoloistStatus {
+        binary_installed: executable.is_file(),
+        has_api_key: dir.join("credentials").join("api_key").is_file(),
+        paired: dir.join("paired").is_file(),
+        session_dir: dir,
+    }
+}
+
+pub fn unpair(clear_api_key: bool) -> Result<(), String> {
+    let dir = data_home().join("soloist-session");
+    match fs::remove_file(dir.join("paired")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("ペアリング情報の削除に失敗しました: {e}")),
+    }
+    if clear_api_key {
+        match fs::remove_file(dir.join("credentials").join("api_key")) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("API キーの削除に失敗しました: {e}")),
+        }
+    }
+    Ok(())
+}
+
 fn mark_paired(dir: &Path) {
     let tmp = dir.join(format!(".paired-{}.tmp", std::process::id()));
     if fs::write(&tmp, b"").is_ok() {
         let _ = fs::rename(&tmp, dir.join("paired"));
     }
+}
+
+fn run_cancellable(
+    mut cmd: Command,
+    stdin_line: Option<&str>,
+    cancel: &AtomicBool,
+    child_pid: &Mutex<Option<u32>>,
+    not_found_msg: &str,
+) -> Result<(), String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err("セットアップをキャンセルしました".to_string());
+    }
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    if stdin_line.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+
+    let mut child = cmd.spawn().map_err(|_| not_found_msg.to_string())?;
+    let pid = child.id();
+    *child_pid.lock().unwrap() = Some(pid);
+
+    if let Some(line) = stdin_line {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = writeln!(stdin, "{line}");
+        }
+    }
+
+    let err_tail = Arc::new(Mutex::new(String::new()));
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        let tail_c = Arc::clone(&err_tail);
+        thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                let t = line.trim();
+                if !t.is_empty() {
+                    *tail_c.lock().unwrap() = t.to_string();
+                }
+            }
+        })
+    });
+
+    let exit_status = loop {
+        if cancel.load(Ordering::SeqCst) {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+            let _ = child.wait();
+            *child_pid.lock().unwrap() = None;
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err("セットアップをキャンセルしました".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => thread::sleep(Duration::from_millis(80)),
+            Err(e) => {
+                *child_pid.lock().unwrap() = None;
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(format!("プロセス待機に失敗しました: {e}"));
+            }
+        }
+    };
+
+    *child_pid.lock().unwrap() = None;
+    if let Some(h) = stderr_handle {
+        let _ = h.join();
+    }
+
+    if cancel.load(Ordering::SeqCst) {
+        return Err("セットアップをキャンセルしました".to_string());
+    }
+    if exit_status.success() {
+        Ok(())
+    } else {
+        let detail = err_tail.lock().unwrap().clone();
+        if detail.is_empty() {
+            Err("処理に失敗しました".to_string())
+        } else {
+            Err(detail)
+        }
+    }
+}
+
+pub fn start_setup_async<P, D>(api_key: String, on_progress: P, on_done: D) -> SetupHandle
+where
+    P: Fn(SetupProgress) + 'static,
+    D: FnOnce(Result<(), String>) + 'static,
+{
+    let cancel = Arc::new(AtomicBool::new(false));
+    let child_pid = Arc::new(Mutex::new(None));
+    let handle = SetupHandle {
+        cancel: Arc::clone(&cancel),
+        child_pid: Arc::clone(&child_pid),
+    };
+
+    enum SetupEvent {
+        Progress(SetupProgress),
+        Done(Result<(), String>),
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<SetupEvent>();
+    let dir = data_home().join("soloist-session");
+    let executable = data_home().join("soloist").join("soloist");
+    let trimmed_key = api_key.trim().to_string();
+
+    let spawn_res = thread::Builder::new()
+        .name("soloist-setup".to_string())
+        .spawn(move || {
+            let emit_prog = |step: SetupProgress| {
+                let _ = tx.send(SetupEvent::Progress(step));
+            };
+            let result: Result<(), String> = (|| {
+                let has_saved = dir.join("credentials").join("api_key").is_file();
+                if trimmed_key.is_empty() && !has_saved {
+                    return Err("Spotify for Developers で発行した Soloist API キーを入力してください".to_string());
+                }
+                fs::create_dir_all(&dir).map_err(|_| {
+                    "Spotify の接続情報を保存するフォルダーを準備できませんでした".to_string()
+                })?;
+                let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+
+                if !executable.exists() {
+                    emit_prog(SetupProgress::Installing);
+                    run_cancellable(
+                        Command::new(INSTALLER),
+                        None,
+                        &cancel,
+                        &child_pid,
+                        "Soloist のインストーラーが見つかりません。ミュージックを更新してください",
+                    )
+                    .map_err(|e| {
+                        if e.contains("キャンセル") {
+                            e
+                        } else {
+                            format!("Soloist のインストールに失敗しました: {e}")
+                        }
+                    })?;
+                }
+
+                if !trimmed_key.is_empty() {
+                    emit_prog(SetupProgress::SavingKey);
+                    let mut cmd = Command::new(LAUNCHER);
+                    cmd.args(["setup-api-key", "--data-dir", &dir.to_string_lossy()]);
+                    run_cancellable(
+                        cmd,
+                        Some(&trimmed_key),
+                        &cancel,
+                        &child_pid,
+                        "Soloist の起動に失敗しました",
+                    )
+                    .map_err(|e| {
+                        if e.contains("キャンセル") {
+                            e
+                        } else {
+                            format!("API キーの保存に失敗しました: {e}")
+                        }
+                    })?;
+                    let _ = fs::remove_file(dir.join("paired"));
+                }
+
+                emit_prog(SetupProgress::WaitingForPair);
+                let mut pair_cmd = Command::new(LAUNCHER);
+                pair_cmd.args([
+                    "--pair",
+                    "--device-name",
+                    DEVICE,
+                    "--data-dir",
+                    &dir.to_string_lossy(),
+                ]);
+                run_cancellable(
+                    pair_cmd,
+                    None,
+                    &cancel,
+                    &child_pid,
+                    "ペアリングを開始できませんでした",
+                )
+                .map_err(|e| {
+                    if e.contains("キャンセル") {
+                        e
+                    } else {
+                        "ペアリングが完了しませんでした。Spotify アプリで「ミュージック」を選んで再試行してください".to_string()
+                    }
+                })?;
+                mark_paired(&dir);
+                Ok(())
+            })();
+            let _ = tx.send(SetupEvent::Done(result));
+        });
+
+    let mut on_done_opt = Some(on_done);
+    if let Err(err) = spawn_res {
+        if let Some(done) = on_done_opt.take() {
+            done(Err(format!("セットアップスレッドの起動に失敗しました: {err}")));
+        }
+        return handle;
+    }
+
+    glib::timeout_add_local(Duration::from_millis(40), move || loop {
+        match rx.try_recv() {
+            Ok(SetupEvent::Progress(step)) => on_progress(step),
+            Ok(SetupEvent::Done(res)) => {
+                if let Some(done) = on_done_opt.take() {
+                    done(res);
+                }
+                return glib::ControlFlow::Break;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                return glib::ControlFlow::Continue;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if let Some(done) = on_done_opt.take() {
+                    done(Err(
+                        "セットアップ処理が予期せず終了しました".to_string(),
+                    ));
+                }
+                return glib::ControlFlow::Break;
+            }
+        }
+    });
+
+    handle
 }
 
 pub fn present_soloist_setup<F: Fn() + 'static>(

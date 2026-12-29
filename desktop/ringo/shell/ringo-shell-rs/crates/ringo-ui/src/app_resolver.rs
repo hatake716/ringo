@@ -1045,6 +1045,24 @@ pub fn build_icon_widget(
     (img.upcast(), None)
 }
 
+pub fn build_app_icon_image(
+    rec: Option<&DesktopEntryRecord>,
+    desktop_id_hint: Option<&str>,
+    windows: &[&WindowSnapshot],
+    pixel_size: i32,
+) -> gtk::Image {
+    let theme = gdk::Display::default().map(|d| gtk::IconTheme::for_display(&d));
+    let gicon = resolve_verified_gicon(rec, desktop_id_hint, windows, theme.as_ref());
+    let img = match gicon.as_ref() {
+        Some(ic) => gtk::Image::from_gicon(ic),
+        None => gtk::Image::from_icon_name("application-x-executable"),
+    };
+    img.set_pixel_size(pixel_size);
+    img.set_halign(gtk::Align::Center);
+    img.set_valign(gtk::Align::Center);
+    img
+}
+
 pub fn build_window_icon_image(w: &WindowSnapshot, pixel_size: i32) -> gtk::Image {
     let rec = resolve_window_record(w, &[]);
     let theme = gdk::Display::default().map(|d| gtk::IconTheme::for_display(&d));

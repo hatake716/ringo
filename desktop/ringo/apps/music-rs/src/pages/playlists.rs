@@ -2,9 +2,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::thread;
 
 use adw::prelude::*;
 use gtk::gio;
+use gtk::glib;
 
 use crate::artwork::ArtSubject;
 use crate::context::{AppContext, NavParams};
@@ -21,6 +23,7 @@ use crate::widgets::{
     capsule_button, empty_state, format_count, format_total_duration, loading_state, make_label,
     make_wrapped_label, media_card, page_title, section_header, Artwork, TrackRowHandle,
 };
+use crate::youtube_account;
 
 fn imported_note(record: &ImportRecord) -> String {
     let base = if record.truncated && record.total > record.count {
@@ -74,6 +77,13 @@ pub fn build_all(ctx: &AppContext) -> adw::NavigationPage {
         import_btn.connect_clicked(move |_| c.open_spotify_import(""));
     }
     top.append(&import_btn);
+
+    let settings_btn = capsule_button("サービス連携", Some("music-settings-symbolic"), false);
+    {
+        let c = ctx.clone();
+        settings_btn.connect_clicked(move |_| c.open_settings(""));
+    }
+    top.append(&settings_btn);
     sc.content.append(&top);
 
     let body = gtk::Box::new(gtk::Orientation::Vertical, 22);
@@ -154,6 +164,22 @@ pub fn build_all(ctx: &AppContext) -> adw::NavigationPage {
                 body.append(&hdr);
                 let flow = make_grid();
                 for info in saved {
+                    flow.append(&build_playlist_card(&ctx, &info));
+                }
+                body.append(&flow);
+            }
+
+            // YouTube Music (Google アカウント連携)
+            let yt_pls: Vec<_> = ctx
+                .youtube_playlists()
+                .into_iter()
+                .filter(|i| i.id != RECENTLY_PLAYED)
+                .collect();
+            if !yt_pls.is_empty() {
+                let (hdr, _) = section_header("YouTube Music", None);
+                body.append(&hdr);
+                let flow = make_grid();
+                for info in yt_pls {
                     flow.append(&build_playlist_card(&ctx, &info));
                 }
                 body.append(&flow);
@@ -243,6 +269,8 @@ pub fn build_all(ctx: &AppContext) -> adw::NavigationPage {
     ctx.connect_account_playlists_changed(move |_| r3());
     let r4 = rebuild.clone();
     ctx.store().connect_connection_changed(move || r4());
+    let r5 = rebuild.clone();
+    ctx.connect_youtube_playlists_changed(move || r5());
 
     rebuild();
     sc.page
@@ -752,6 +780,58 @@ pub fn build_detail(ctx: &AppContext, params: &NavParams) -> adw::NavigationPage
             };
             let cur_serial = serial.get() + 1;
             serial.set(cur_serial);
+
+            if provider == "youtube-account" {
+                let pid_c = pid.clone();
+                let ed_w2 = empty_desc_w.clone();
+                let eb_w2 = empty_btn_w.clone();
+                let note_w2 = note_w.clone();
+                let serial_c = Rc::clone(&serial);
+                let render_c = Rc::clone(&render);
+                let stack_w2 = stack_c.downgrade();
+                struct SendYtRes(
+                    Option<Box<dyn FnOnce(Result<Vec<Track>, youtube_account::YouTubeAccountError>)>>,
+                );
+                unsafe impl Send for SendYtRes {}
+                let cb = SendYtRes(Some(Box::new(move |res| {
+                    if serial_c.get() != cur_serial {
+                        return;
+                    }
+                    let Some(stack_inner) = stack_w2.upgrade() else {
+                        return;
+                    };
+                    if let Some(nl) = note_w2.upgrade() {
+                        nl.set_visible(false);
+                    }
+                    match res {
+                        Ok(tracks) => render_c(tracks, None),
+                        Err(e) => {
+                            if let Some(ed) = ed_w2.upgrade() {
+                                ed.set_text(&e.message);
+                                ed.set_visible(true);
+                            }
+                            if let Some(ref bw) = eb_w2 {
+                                if let Some(b) = bw.upgrade() {
+                                    b.set_visible(false);
+                                }
+                            }
+                            stack_inner.set_visible_child_name("empty");
+                        }
+                    }
+                })));
+                let _ = thread::Builder::new()
+                    .name("yt-pl-tracks".to_string())
+                    .spawn(move || {
+                        let res = youtube_account::list_tracks(&pid_c);
+                        glib::idle_add_once(move || {
+                            let mut w = cb;
+                            if let Some(f) = w.0.take() {
+                                f(res);
+                            }
+                        });
+                    });
+                return;
+            }
 
             let ctx_c = ctx.clone();
             let prov_c = provider.clone();

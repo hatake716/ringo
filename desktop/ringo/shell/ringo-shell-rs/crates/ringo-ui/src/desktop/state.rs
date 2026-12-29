@@ -1579,6 +1579,47 @@ pub fn save_world_zones(zones: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Persists updated stock/market symbols to `/org/ringo/shell/extensions/desktop/widgets/stock-symbols`.
+pub fn save_stock_symbols(symbols: &[String]) -> Result<(), String> {
+    let clean = crate::market::sanitize_symbol_list(symbols);
+    let inner = clean
+        .iter()
+        .map(|s| format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let gvariant = format!("[{inner}]");
+    let status = Command::new("dconf")
+        .args([
+            "write",
+            "/org/ringo/shell/extensions/desktop/widgets/stock-symbols",
+            &gvariant,
+        ])
+        .status()
+        .map_err(|e| format!("dconf write の起動に失敗しました: {e}"))?;
+    if !status.success() {
+        return Err("株価・市況銘柄の保存に失敗しました".to_string());
+    }
+    Ok(())
+}
+
+/// Persists updated slideshow folder to `/org/ringo/shell/extensions/desktop/widgets/photos-directory`.
+pub fn save_photos_directory(dir: &str) -> Result<(), String> {
+    let escaped = dir.trim().replace('\\', "\\\\").replace('\'', "\\'");
+    let gvariant = format!("'{escaped}'");
+    let status = Command::new("dconf")
+        .args([
+            "write",
+            "/org/ringo/shell/extensions/desktop/widgets/photos-directory",
+            &gvariant,
+        ])
+        .status()
+        .map_err(|e| format!("dconf write の起動に失敗しました: {e}"))?;
+    if !status.success() {
+        return Err("写真フォルダ設定の保存に失敗しました".to_string());
+    }
+    Ok(())
+}
+
 /// Finds a non-overlapping normalized `(x, y)` slot for a new synced widget.
 pub fn find_free_widget_slot(
     existing: &[WidgetItem],

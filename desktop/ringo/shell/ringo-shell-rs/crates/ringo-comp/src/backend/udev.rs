@@ -74,7 +74,50 @@ struct OutputRenderState {
     pending_redraw: bool,
     needs_modeset_commit: bool,
     next_retry_at: Option<Instant>,
+    last_frame_cb_at: Instant,
+    deferred_frame_cb_at: Option<Instant>,
     scene_cache: SceneBufferCache,
+}
+
+/// Computes the minimum frame-callback pacing interval used when an output renders an empty
+/// damage set or retries after a skipped frame, avoiding 0ms frame-callback busy loops.
+pub(crate) fn output_frame_pacing_duration(out: &Output) -> Duration {
+    let refresh_mhz = out.current_mode().map(|m| m.refresh).unwrap_or(60_000).max(1_000) as u64;
+    let period = Duration::from_nanos(1_000_000_000_000 / refresh_mhz);
+    period.max(Duration::from_millis(16))
+}
+
+/// Returns `None` if enough pacing time has elapsed to emit callbacks now, or `Some(due)`
+/// indicating when deferred callbacks should next be flushed.
+pub(crate) fn schedule_or_fire_frame_callback(
+    last_sent: Instant,
+    now: Instant,
+    pacing: Duration,
+) -> Option<Instant> {
+    let due = last_sent + pacing;
+    if now >= due {
+        None
+    } else {
+        Some(due)
+    }
+}
+
+fn pace_or_defer_frame_callbacks(ors: &mut OutputRenderState, state: &RingoState) {
+    let now = Instant::now();
+    let pacing = output_frame_pacing_duration(&ors.output);
+    match schedule_or_fire_frame_callback(ors.last_frame_cb_at, now, pacing) {
+        None => {
+            ors.last_frame_cb_at = now;
+            ors.deferred_frame_cb_at = None;
+            state.send_frame_callbacks_for_output(&ors.output);
+        }
+        Some(due) => {
+            ors.deferred_frame_cb_at = Some(match ors.deferred_frame_cb_at {
+                Some(prev) => prev.min(due),
+                None => due,
+            });
+        }
+    }
 }
 
 struct GpuDeviceState {
@@ -448,6 +491,8 @@ pub fn run_udev(
                             }
 
                             state.send_frame_callbacks_for_output(&ors.output);
+                            ors.last_frame_cb_at = Instant::now();
+                            ors.deferred_frame_cb_at = None;
                         }
                     }
                     DrmEvent::Error(err) => {
@@ -469,6 +514,23 @@ pub fn run_udev(
             }
         }
         if any_vblank {
+            let _ = state.display_handle.flush_clients();
+        }
+
+        // Flush any deferred frame callbacks whose empty-frame pacing interval has elapsed.
+        let cb_now = Instant::now();
+        let mut fired_deferred = false;
+        for gpu in gpus.values_mut() {
+            for ors in gpu.crtcs.values_mut() {
+                if ors.deferred_frame_cb_at.is_some_and(|due| cb_now >= due) {
+                    ors.deferred_frame_cb_at = None;
+                    ors.last_frame_cb_at = cb_now;
+                    state.send_frame_callbacks_for_output(&ors.output);
+                    fired_deferred = true;
+                }
+            }
+        }
+        if fired_deferred {
             let _ = state.display_handle.flush_clients();
         }
 
@@ -601,11 +663,20 @@ pub fn run_udev(
             }
         }
 
-        if state.needs_redraw || state.animations.is_animating() {
+        let dirty_all = state.needs_redraw || state.animations.is_animating();
+        let dirty_outputs = if dirty_all {
             state.needs_redraw = false;
+            state.dirty_outputs.clear();
+            std::collections::HashSet::new()
+        } else {
+            std::mem::take(&mut state.dirty_outputs)
+        };
+        if dirty_all || !dirty_outputs.is_empty() {
             for gpu in gpus.values_mut() {
                 for ors in gpu.crtcs.values_mut() {
-                    ors.pending_redraw = true;
+                    if dirty_all || dirty_outputs.contains(&ors.output_name) {
+                        ors.pending_redraw = true;
+                    }
                 }
             }
         }
@@ -621,11 +692,20 @@ pub fn run_udev(
                         o.pending_redraw || o.waiting_vblank || o.needs_modeset_commit
                     })
             });
-        let dispatch_timeout = if any_active {
+        let earliest_deferred = gpus
+            .values()
+            .flat_map(|g| g.crtcs.values())
+            .filter_map(|o| o.deferred_frame_cb_at)
+            .min();
+        let mut dispatch_timeout = if any_active {
             Duration::from_millis(7)
         } else {
             Duration::from_millis(40)
         };
+        if let Some(due) = earliest_deferred {
+            let wait = due.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+            dispatch_timeout = dispatch_timeout.min(wait);
+        }
         event_loop
             .dispatch(dispatch_timeout, state)
             .map_err(|e| format!("udev event loop error: {e}"))?;
@@ -735,20 +815,20 @@ fn render_gpu_outputs(gpu: &mut GpuDeviceState, state: &mut RingoState, force: b
                             ors.pending_redraw = true;
                             ors.needs_modeset_commit = true;
                             ors.next_retry_at = Some(Instant::now() + Duration::from_millis(120));
-                            state.send_frame_callbacks_for_output(&ors.output);
+                            pace_or_defer_frame_callbacks(ors, state);
                         }
                     }
                 } else {
                     drop(pres_fb);
                     ors.needs_modeset_commit = false;
-                    state.send_frame_callbacks_for_output(&ors.output);
+                    pace_or_defer_frame_callbacks(ors, state);
                 }
             }
             Err(err) => {
                 tracing::warn!("render_frame failed on {}: {err}", ors.output_name);
                 ors.pending_redraw = true;
                 ors.next_retry_at = Some(Instant::now() + Duration::from_millis(120));
-                state.send_frame_callbacks_for_output(&ors.output);
+                pace_or_defer_frame_callbacks(ors, state);
             }
         }
     }
@@ -797,9 +877,11 @@ fn open_gpu(
         let global = match DmabufFeedbackBuilder::new(render_node.dev_id(), formats.clone()).build() {
             Ok(feedback) => {
                 tracing::info!("registered primary DMA-BUF v4 global on {node} (render={render_node})");
-                state
+                let g = state
                     .dmabuf_state
-                    .create_global_with_default_feedback::<RingoState>(&state.display_handle, &feedback)
+                    .create_global_with_default_feedback::<RingoState>(&state.display_handle, &feedback);
+                state.default_dmabuf_feedback = Some(feedback);
+                g
             }
             Err(err) => {
                 tracing::warn!("DmabufFeedbackBuilder failed ({err}), falling back to v3 global on {node}");
@@ -1294,6 +1376,8 @@ fn scan_connectors(
                 pending_redraw: true,
                 needs_modeset_commit: true,
                 next_retry_at: None,
+                last_frame_cb_at: Instant::now(),
+                deferred_frame_cb_at: None,
                 scene_cache: SceneBufferCache::new(),
             },
         );
@@ -1402,4 +1486,44 @@ fn scan_connectors(
     state.snapshot_dirty = true;
     state.needs_redraw = true;
     let _ = state.display_handle.flush_clients();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::output::{Mode, PhysicalProperties, Subpixel};
+
+    #[test]
+    fn empty_frame_pacing_clamps_high_refresh_to_at_least_16ms_and_defers_within_window() {
+        let out = Output::new(
+            "DP-2".into(),
+            PhysicalProperties {
+                size: (600, 340).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Ringo".into(),
+                model: "DP-2".into(),
+            },
+        );
+        out.change_current_state(
+            Some(Mode {
+                size: (1920, 1080).into(),
+                refresh: 144_000,
+            }),
+            None,
+            None,
+            None,
+        );
+        let pacing = output_frame_pacing_duration(&out);
+        assert!(pacing >= Duration::from_millis(16), "pacing was {pacing:?}");
+
+        let t0 = Instant::now();
+        assert_eq!(
+            schedule_or_fire_frame_callback(t0, t0 + Duration::from_millis(2), pacing),
+            Some(t0 + pacing)
+        );
+        assert_eq!(
+            schedule_or_fire_frame_callback(t0, t0 + pacing, pacing),
+            None
+        );
+    }
 }

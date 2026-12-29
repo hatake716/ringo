@@ -17,7 +17,7 @@ stdenvNoCC.mkDerivation {
   installPhase = ''
     runHook preInstall
     mkdir -p "$out/bin"
-    ln -s "${localPackages.strata-rs}/bin/mcp-nixos" "$out/bin/mcp-nixos"
+    ln -s "${localPackages.strata-rs.crates.mcp-nixos}/bin/mcp-nixos" "$out/bin/mcp-nixos"
     runHook postInstall
   '';
 
@@ -36,7 +36,7 @@ stdenvNoCC.mkDerivation {
   '';
 
   passthru = {
-    tests = localPackages.strata-rs.tests or { };
+    tests = localPackages.strata-rs.crates.mcp-nixos.tests or { };
   };
 
   meta = {

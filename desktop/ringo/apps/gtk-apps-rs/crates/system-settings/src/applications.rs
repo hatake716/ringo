@@ -1177,6 +1177,9 @@ pub fn build_applications_page() -> gtk::Box {
     let page = adw::PreferencesPage::new();
     page.set_vexpand(true);
 
+    let screen_time_grp = crate::screen_time::build_screen_time_section(&root);
+    page.add(&screen_time_grp);
+
     let defaults_grp = adw::PreferencesGroup::builder()
         .title("既定のアプリ")
         .description("その種類のファイルやリンクを開くアプリ")

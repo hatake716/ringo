@@ -845,6 +845,10 @@ fn build_more_menu() -> gio::Menu {
     links.append(Some("リンクをコピー"), Some("bar.copy-link"));
     links.append(Some("ブラウザで開く"), Some("bar.open-browser"));
     menu.append_section(None, &links);
+
+    let prefs = gio::Menu::new();
+    prefs.append(Some("サービス連携・設定…"), Some("app.settings"));
+    menu.append_section(None, &prefs);
     menu
 }
 

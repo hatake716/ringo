@@ -229,6 +229,42 @@ impl DaemonConfig {
         } else {
             tbl.remove("audio_device");
         }
+        {
+            let mut sp = match tbl.get("spotify").cloned() {
+                Some(TomlValue::Table(t)) => t,
+                _ => Table::new(),
+            };
+            let cid = self.spotify_client_id.trim();
+            if cid.is_empty() {
+                sp.remove("client_id");
+            } else {
+                sp.insert("client_id".into(), TomlValue::String(cid.to_string()));
+            }
+            if sp.is_empty() {
+                tbl.remove("spotify");
+            } else {
+                tbl.insert("spotify".into(), TomlValue::Table(sp));
+            }
+        }
+        {
+            let mut yt = match tbl.get("ytmusic").cloned() {
+                Some(TomlValue::Table(t)) => t,
+                _ => Table::new(),
+            };
+            let cf = self.ytmusic_cookies_from.trim();
+            if cf.is_empty() {
+                yt.remove("cookies_from");
+            } else {
+                yt.insert("cookies_from".into(), TomlValue::String(cf.to_string()));
+                yt.entry("enabled".to_string())
+                    .or_insert(TomlValue::Boolean(true));
+            }
+            if yt.is_empty() {
+                tbl.remove("ytmusic");
+            } else {
+                tbl.insert("ytmusic".into(), TomlValue::Table(yt));
+            }
+        }
         self.raw_table = tbl.clone();
         let body = toml::to_string_pretty(&TomlValue::Table(tbl))
             .map_err(|e| format!("config.toml シリアライズ失敗: {e}"))?;
@@ -838,5 +874,58 @@ mod tests {
         )
         .unwrap();
         assert!(!paths.playlists_dir().join("Anime.toml").exists());
+    }
+
+    #[test]
+    fn daemon_config_save_preserves_subtables_and_updates_integrations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            state_dir: tmp.path().join("state"),
+        };
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(
+            paths.config_toml(),
+            r#"
+provider = "spotify"
+
+[spotify]
+bitrate = 320
+client_id = "old_client"
+
+[ytmusic]
+enabled = true
+cookies_from = "chrome:/tmp/prof"
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = DaemonConfig::load(&paths);
+        assert_eq!(cfg.spotify_client_id, "old_client");
+        assert_eq!(cfg.ytmusic_cookies_from, "chrome:/tmp/prof");
+
+        cfg.spotify_client_id = "new_client_123".to_string();
+        cfg.ytmusic_cookies_from = "chromium".to_string();
+        cfg.save(&paths).unwrap();
+
+        let saved_raw = fs::read_to_string(paths.config_toml()).unwrap();
+        assert!(saved_raw.contains("bitrate = 320"));
+        assert!(saved_raw.contains("enabled = true"));
+        let reloaded = DaemonConfig::load(&paths);
+        assert_eq!(reloaded.spotify_client_id, "new_client_123");
+        assert_eq!(reloaded.ytmusic_cookies_from, "chromium");
+
+        let mut cleared = reloaded;
+        cleared.spotify_client_id.clear();
+        cleared.ytmusic_cookies_from.clear();
+        cleared.save(&paths).unwrap();
+
+        let saved_raw2 = fs::read_to_string(paths.config_toml()).unwrap();
+        assert!(saved_raw2.contains("bitrate = 320"));
+        assert!(saved_raw2.contains("enabled = true"));
+        let reloaded2 = DaemonConfig::load(&paths);
+        assert!(reloaded2.spotify_client_id.is_empty());
+        assert!(reloaded2.ytmusic_cookies_from.is_empty());
     }
 }

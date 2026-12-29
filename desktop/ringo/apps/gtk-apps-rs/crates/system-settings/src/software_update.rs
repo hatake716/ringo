@@ -1637,6 +1637,212 @@ fn detect_heavy_local_builds(dry_run_output: &str) -> Vec<String> {
     hits
 }
 
+fn resolve_xdg_state_home() -> PathBuf {
+    if let Some(dir) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".local/state");
+    }
+    PathBuf::from("/tmp")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrebuildCheckOutcome {
+    Ready {
+        prebuild_lock: PathBuf,
+        prebuild_sources: Option<PathBuf>,
+    },
+    Skipped(&'static str),
+}
+
+fn read_prebuild_epoch(state_dir: &Path, pre_lock: &Path) -> Option<u64> {
+    if let Ok(raw) = std::fs::read_to_string(state_dir.join("timestamp_epoch")) {
+        if let Ok(epoch) = raw.trim().parse::<u64>() {
+            return Some(epoch);
+        }
+    }
+    std::fs::metadata(pre_lock)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+fn parse_numeric_version_key(v: &str) -> Vec<u64> {
+    let mut parts = Vec::new();
+    let mut cur: Option<u64> = None;
+    for b in v.bytes() {
+        if b.is_ascii_digit() {
+            let d = (b - b'0') as u64;
+            cur = Some(cur.unwrap_or(0).saturating_mul(10).saturating_add(d));
+        } else if let Some(n) = cur.take() {
+            parts.push(n);
+        }
+    }
+    if let Some(n) = cur {
+        parts.push(n);
+    }
+    parts
+}
+
+fn prebuild_sources_are_compatible(cur_path: &Path, pre_path: &Path) -> bool {
+    let Ok(cur_raw) = std::fs::read_to_string(cur_path) else {
+        return false;
+    };
+    let Ok(pre_raw) = std::fs::read_to_string(pre_path) else {
+        return false;
+    };
+    let Ok(Value::Object(cur_map)) = serde_json::from_str::<Value>(&cur_raw) else {
+        return false;
+    };
+    let Ok(Value::Object(pre_map)) = serde_json::from_str::<Value>(&pre_raw) else {
+        return false;
+    };
+    if cur_map.len() != pre_map.len() || !cur_map.keys().all(|k| pre_map.contains_key(k)) {
+        return false;
+    }
+    for (name, cur_entry) in &cur_map {
+        let cur_ver = cur_entry.get("version").and_then(Value::as_str).unwrap_or("");
+        let pre_ver = pre_map
+            .get(name)
+            .and_then(|v| v.get("version"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if parse_numeric_version_key(pre_ver) < parse_numeric_version_key(cur_ver) {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_fresh_prebuild_lock(
+    nixos_dir: &Path,
+    state_dir: &Path,
+    now_epoch: u64,
+    max_age_secs: u64,
+) -> PrebuildCheckOutcome {
+    if std::env::var("RINGO_FORCE_LATEST_NIXPKGS").ok().as_deref() == Some("1") {
+        return PrebuildCheckOutcome::Skipped("forced-latest");
+    }
+    let pre_lock = state_dir.join("flake.lock");
+    if !pre_lock.is_file() {
+        return PrebuildCheckOutcome::Skipped("missing-lock");
+    }
+    let Some(ts) = read_prebuild_epoch(state_dir, &pre_lock) else {
+        return PrebuildCheckOutcome::Skipped("missing-timestamp");
+    };
+    if now_epoch.saturating_sub(ts) > max_age_secs {
+        return PrebuildCheckOutcome::Skipped("stale");
+    }
+    if let Ok(tl) = std::fs::read_to_string(state_dir.join("toplevel")) {
+        let trimmed = tl.trim();
+        if !trimmed.is_empty() && !Path::new(trimmed).exists() {
+            return PrebuildCheckOutcome::Skipped("missing-toplevel");
+        }
+    }
+
+    let cur_lock = nixos_dir.join("flake.lock");
+    let Ok(cur_raw) = std::fs::read_to_string(&cur_lock) else {
+        return PrebuildCheckOutcome::Skipped("missing-current-lock");
+    };
+    let Ok(pre_raw) = std::fs::read_to_string(&pre_lock) else {
+        return PrebuildCheckOutcome::Skipped("unreadable-prebuild-lock");
+    };
+    let Ok(cur_val) = serde_json::from_str::<Value>(&cur_raw) else {
+        return PrebuildCheckOutcome::Skipped("invalid-current-lock");
+    };
+    let Ok(pre_val) = serde_json::from_str::<Value>(&pre_raw) else {
+        return PrebuildCheckOutcome::Skipped("invalid-prebuild-lock");
+    };
+    let Some(cur_nodes) = cur_val.get("nodes").and_then(Value::as_object) else {
+        return PrebuildCheckOutcome::Skipped("invalid-current-nodes");
+    };
+    let Some(pre_nodes) = pre_val.get("nodes").and_then(Value::as_object) else {
+        return PrebuildCheckOutcome::Skipped("invalid-prebuild-nodes");
+    };
+    if !pre_nodes.contains_key("nixpkgs") || !pre_nodes.contains_key("home-manager") {
+        return PrebuildCheckOutcome::Skipped("missing-core-inputs");
+    }
+
+    for (name, cnode) in cur_nodes {
+        let Some(c_locked) = cnode.get("locked").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(p_locked) = pre_nodes
+            .get(name)
+            .and_then(|n| n.get("locked"))
+            .and_then(Value::as_object)
+        else {
+            return PrebuildCheckOutcome::Skipped("missing-input-in-prebuild");
+        };
+        let c_lm = c_locked.get("lastModified").and_then(Value::as_u64).unwrap_or(0);
+        let p_lm = p_locked.get("lastModified").and_then(Value::as_u64).unwrap_or(0);
+        if p_lm < c_lm {
+            return PrebuildCheckOutcome::Skipped("downgrade-rejected");
+        }
+    }
+
+    let pre_sources_cand = state_dir.join("sources.json");
+    let cur_sources = nixos_dir.join("pkgs/sources.json");
+    let prebuild_sources = (pre_sources_cand.is_file()
+        && cur_sources.is_file()
+        && prebuild_sources_are_compatible(&cur_sources, &pre_sources_cand))
+    .then_some(pre_sources_cand);
+
+    PrebuildCheckOutcome::Ready {
+        prebuild_lock: pre_lock,
+        prebuild_sources,
+    }
+}
+
+fn write_file_atomic_writable(src_file: &Path, dst_file: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(src_file)
+        .map_err(|e| format!("{} の読み取りに失敗しました: {e}", src_file.display()))?;
+    let parent = dst_file.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}",
+        dst_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("tmp"),
+        std::process::id()
+    ));
+    let mut f = File::create(&tmp)
+        .map_err(|e| format!("一時ファイル {} の作成に失敗しました: {e}", tmp.display()))?;
+    f.write_all(&bytes)
+        .map_err(|e| format!("{} の書き込みに失敗しました: {e}", tmp.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("{} の同期に失敗しました: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, dst_file)
+        .map_err(|e| format!("{} の置換に失敗しました: {e}", dst_file.display()))?;
+    Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn try_apply_fresh_prebuild_lock(
+    nixos_dir: &Path,
+    state_dir: &Path,
+    now_epoch: u64,
+    max_age_secs: u64,
+) -> Result<Option<PathBuf>, String> {
+    match validate_fresh_prebuild_lock(nixos_dir, state_dir, now_epoch, max_age_secs) {
+        PrebuildCheckOutcome::Ready {
+            prebuild_lock,
+            prebuild_sources,
+        } => {
+            write_file_atomic_writable(&prebuild_lock, &nixos_dir.join("flake.lock"))?;
+            if let Some(src_path) = prebuild_sources {
+                let _ = write_file_atomic_writable(&src_path, &nixos_dir.join("pkgs/sources.json"));
+            }
+            Ok(Some(prebuild_lock))
+        }
+        PrebuildCheckOutcome::Skipped(_) => Ok(None),
+    }
+}
+
 fn is_github_locked_ringo(lock_path: &Path) -> bool {
     let Ok(raw) = std::fs::read_to_string(lock_path) else {
         return false;
@@ -1853,31 +2059,77 @@ impl JobContext {
 
         let nix = resolve_executable(NIX_BIN, "nix");
         let needs_root = !is_dir_writable(&self.nixos_dir);
-        let res = self.run_cmd(
-            &nix,
-            &[
-                "flake".into(),
-                "update".into(),
-                "nixpkgs".into(),
-                "home-manager".into(),
-            ],
-            Some(&self.nixos_dir),
-            needs_root,
-        )?;
-        if res.exit_code != 0 {
-            if let Some(ref bp) = backup {
-                self.emit_line(format!(
-                    "\x1b[33mバックアップは保持されています: {}\x1b[0m",
-                    bp.display()
+        let prebuild_state_dir = resolve_xdg_state_home().join("ringo/prebuild/latest");
+        let now_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        const PREBUILD_MAX_AGE_SECS: u64 = 72 * 3600;
+        let used_prebuild = match validate_fresh_prebuild_lock(
+            &self.nixos_dir,
+            &prebuild_state_dir,
+            now_epoch,
+            PREBUILD_MAX_AGE_SECS,
+        ) {
+            PrebuildCheckOutcome::Ready {
+                prebuild_lock,
+                prebuild_sources,
+            } => {
+                self.commit_staged_flake_lock(&prebuild_lock)?;
+                if let Some(src_path) = prebuild_sources {
+                    let dst_sources = self.nixos_dir.join("pkgs/sources.json");
+                    if is_dir_writable(&self.nixos_dir.join("pkgs")) {
+                        let _ = write_file_atomic_writable(&src_path, &dst_sources);
+                    } else {
+                        let _ = self.run_cmd(
+                            "/bin/sh",
+                            &[
+                                "-c".into(),
+                                "set -eu; tmp=\"$2.tmp.$$\"; trap 'rm -f \"$tmp\"' EXIT; cp \"$1\" \"$tmp\"; sync \"$tmp\"; chmod 0644 \"$tmp\"; mv -f \"$tmp\" \"$2\"; trap - EXIT".into(),
+                                "ringo-sources-commit".into(),
+                                src_path.to_string_lossy().into_owned(),
+                                dst_sources.to_string_lossy().into_owned(),
+                            ],
+                            None,
+                            true,
+                        );
+                    }
+                }
+                self.emit_line(
+                    "\x1b[32m  週次先行ビルド (ringo-weekly-prebuild) の検証済みロックを再利用します（新規 nix flake update をスキップ）。\x1b[0m",
+                );
+                true
+            }
+            PrebuildCheckOutcome::Skipped(_) => false,
+        };
+
+        if !used_prebuild {
+            let res = self.run_cmd(
+                &nix,
+                &[
+                    "flake".into(),
+                    "update".into(),
+                    "nixpkgs".into(),
+                    "home-manager".into(),
+                ],
+                Some(&self.nixos_dir),
+                needs_root,
+            )?;
+            if res.exit_code != 0 {
+                if let Some(ref bp) = backup {
+                    self.emit_line(format!(
+                        "\x1b[33mバックアップは保持されています: {}\x1b[0m",
+                        bp.display()
+                    ));
+                }
+                return Err(format_step_error(
+                    format!(
+                        "nix flake update に失敗しました（終了コード: {}）",
+                        res.exit_code
+                    ),
+                    &res.plain_output,
                 ));
             }
-            return Err(format_step_error(
-                format!(
-                    "nix flake update に失敗しました（終了コード: {}）",
-                    res.exit_code
-                ),
-                &res.plain_output,
-            ));
         }
 
         self.begin_phase(
@@ -3946,6 +4198,72 @@ these 2 paths will be fetched:
         assert!(dst.join("local.nix").is_file());
         assert!(!dst.join(".git").exists());
         assert!(!dst.join("result-old").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prebuild_lock_reuse_applies_fresh_rejects_stale_and_rejects_downgrade() {
+        let unique = format!("ringo-prebuild-reuse-test-{}", std::process::id());
+        let base = std::env::temp_dir().join(unique);
+        let nixos_dir = base.join("nixos");
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(nixos_dir.join("pkgs")).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let mk_lock = |np_lm: u64, hm_lm: u64, kern_lm: u64, tag: &str| -> String {
+            format!(
+                r#"{{
+  "nodes": {{
+    "nixpkgs": {{ "locked": {{ "lastModified": {np_lm}, "rev": "np-{tag}" }} }},
+    "home-manager": {{ "locked": {{ "lastModified": {hm_lm}, "rev": "hm-{tag}" }} }},
+    "nixpkgs-kernel": {{ "locked": {{ "lastModified": {kern_lm}, "rev": "kern-{tag}" }} }}
+  }}
+}}"#
+            )
+        };
+
+        let cur_lock = mk_lock(1000, 1000, 1000, "cur");
+        let pre_lock_fresh = mk_lock(2000, 2000, 1000, "pre");
+        std::fs::write(nixos_dir.join("flake.lock"), &cur_lock).unwrap();
+        std::fs::write(
+            nixos_dir.join("pkgs/sources.json"),
+            r#"{"claude-desktop":{"version":"20.1.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(state_dir.join("flake.lock"), &pre_lock_fresh).unwrap();
+        std::fs::write(
+            state_dir.join("sources.json"),
+            r#"{"claude-desktop":{"version":"20.2.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(state_dir.join("timestamp_epoch"), "10000").unwrap();
+
+        // 1. Stale prebuild lock (> max_age) is skipped without modifying flake.lock.
+        let stale = try_apply_fresh_prebuild_lock(&nixos_dir, &state_dir, 10000 + 72 * 3600 + 1, 72 * 3600).unwrap();
+        assert!(stale.is_none());
+        assert!(std::fs::read_to_string(nixos_dir.join("flake.lock"))
+            .unwrap()
+            .contains("np-cur"));
+
+        // 2. Downgrade on any input (e.g., newer nixpkgs-kernel on disk) is rejected.
+        std::fs::write(nixos_dir.join("flake.lock"), mk_lock(1000, 1000, 1500, "newer-kern")).unwrap();
+        let downgrade = try_apply_fresh_prebuild_lock(&nixos_dir, &state_dir, 10500, 72 * 3600).unwrap();
+        assert!(downgrade.is_none());
+        assert!(std::fs::read_to_string(nixos_dir.join("flake.lock"))
+            .unwrap()
+            .contains("kern-newer-kern"));
+
+        // 3. Fresh and non-downgrading prebuild lock + newer sources.json are applied atomically.
+        std::fs::write(nixos_dir.join("flake.lock"), &cur_lock).unwrap();
+        let applied = try_apply_fresh_prebuild_lock(&nixos_dir, &state_dir, 10500, 72 * 3600).unwrap();
+        assert!(applied.is_some());
+        assert!(std::fs::read_to_string(nixos_dir.join("flake.lock"))
+            .unwrap()
+            .contains("np-pre"));
+        assert!(std::fs::read_to_string(nixos_dir.join("pkgs/sources.json"))
+            .unwrap()
+            .contains("20.2.0"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

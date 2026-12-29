@@ -356,6 +356,14 @@ fn install_app_actions(
     {
         let m = mw.clone();
         add(
+            "settings",
+            &["<Control>comma"],
+            Box::new(move || m.navigate("settings", NavParams::default())),
+        );
+    }
+    {
+        let m = mw.clone();
+        add(
             "show-queue",
             &["<Control><Alt>u"],
             Box::new(move || m.toggle_panel("queue")),

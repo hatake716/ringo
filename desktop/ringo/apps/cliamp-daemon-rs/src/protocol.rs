@@ -59,6 +59,14 @@ pub const ALL_COMMANDS: &[&str] = &[
     "spotify_destinations",
     "spotify_save",
     "save_playlist_to_library",
+    "integrations_status",
+    "integrations_set",
+    "spotify_connect",
+    "spotify_cancel_connect",
+    "spotify_disconnect",
+    "spotify_test",
+    "soloist_release",
+    "ytmusic_test_cookies",
 ];
 
 pub const EQ_CENTER_FREQS_HZ: [f32; 10] = [
@@ -273,6 +281,12 @@ pub struct LegacyRequest {
     pub new_name: Option<String>,
     #[serde(default)]
     pub source: Option<Source>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub cookies_from: Option<String>,
+    #[serde(default)]
+    pub reset_client_id: Option<bool>,
 }
 
 pub fn db_to_percent(db: f64) -> i32 {

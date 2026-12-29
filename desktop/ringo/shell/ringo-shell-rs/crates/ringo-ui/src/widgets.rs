@@ -2,7 +2,7 @@
 //! faithfully matching `desktop/ringo/extensions/ringo-desktop/lib/desktop-widgets.js`,
 //! `lib/widget-glass.js`, `stylesheet-widgets.css`, and `hotpath-core/src/widgets_stocks.rs`.
 //!
-//! All 8 macOS widget kinds are implemented:
+//! All desktop widget kinds are implemented:
 //! - `clock` (analog dial + medium digital side-by-side)
 //! - `world-clock` (true IANA TZif DST offsets & localized Japanese cities)
 //! - `calendar` (Sunday-first white/dark grid, midnight refresh, `#be2540` today circle)
@@ -10,7 +10,12 @@
 //! - `reminders` (interactive JSON checklist with toggle, add & delete)
 //! - `photos` (30-second slideshow from configured `photos-directory`)
 //! - `battery` (live UPower devices + desktop AC fallback)
-//! - `stocks` (async Yahoo Finance quotes + Cairo sparkline chart)
+//! - `stocks` (real-time indices, FX & crypto via shared Yahoo Finance poller + sparkline)
+//! - `ai-quota` (real-time AI agent remaining quota & reset countdowns via `ai_quota`)
+//! - `app-launcher` (iPhone-style resizable icon grid launcher)
+//! - `memory-graph` (real-time AI shared memory knowledge graph via `memory_graph_widget`)
+//! - `screen-time` (real-time focus-based per-app usage donut, 24h stacked bar & live bars via `screen_time_widget`)
+//! - `ipod` (Classic iPod media player & Click Wheel synced with Ringo Music via `ipod_music_widget`)
 
 use chrono::{Datelike, Local, Timelike, Utc, Weekday};
 use gtk::prelude::*;
@@ -22,7 +27,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -30,8 +35,9 @@ use std::time::Duration;
 
 use crate::app_launcher_widget::{LAUNCHER_MIN_H, LAUNCHER_MIN_W};
 use crate::desktop::DesktopManager;
-use crate::glass::{make_dynamic_glass_backdrop, GlassBackdropCache};
+use crate::glass::{make_widget_glass_backdrop, GlassBackdropCache, GlassBackdropWidget};
 use crate::ipc_client::IpcClient;
+use crate::memory_graph_widget::{MEMORY_GRAPH_MIN_H, MEMORY_GRAPH_MIN_W};
 use crate::panel::{LEFT_BAR_WIDTH, PANEL_HEIGHT};
 use crate::pixel_widgets::{self, WidgetRenderStyle};
 use crate::sysinfo;
@@ -70,17 +76,9 @@ fn default_size() -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct ReminderEntry {
-    text: String,
-    done: bool,
-}
-
-#[derive(Debug, Clone)]
-struct StockQuote {
-    symbol: String,
-    price: f64,
-    change_pct: f64,
-    series: Vec<f64>,
+pub struct ReminderEntry {
+    pub text: String,
+    pub done: bool,
 }
 
 pub(crate) const WIDGET_RESIZE_SPRING_OMEGA: f32 = 20.0;
@@ -226,23 +224,71 @@ impl RectSpring {
     }
 }
 
+pub(crate) fn is_freely_resizable_widget(kind: &str) -> bool {
+    matches!(kind, "app-launcher" | "memory-graph")
+}
+
 pub(crate) fn card_can_reuse_in_place(
     card_id: &str,
     card_kind: &str,
     card_size: &str,
     card_width: f64,
     card_height: f64,
-    has_launcher: bool,
+    is_resizable: bool,
     item: &WidgetItem,
     next_w: f64,
     next_h: f64,
 ) -> bool {
     card_id == item.id
         && card_kind == item.kind
-        && (has_launcher
+        && (is_resizable
             || (card_size == item.size
                 && (card_width - next_w).abs() < 0.5
                 && (card_height - next_h).abs() < 0.5))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn card_matches_for_reconcile(
+    card_id: &str,
+    card_kind: &str,
+    card_size: &str,
+    card_width: f64,
+    card_height: f64,
+    is_resizable: bool,
+    item: &WidgetItem,
+    next_w: f64,
+    next_h: f64,
+    pixel_art_changed: bool,
+    zones_changed: bool,
+    stocks_changed: bool,
+    weather_changed: bool,
+    photos_changed: bool,
+    icons_changed: bool,
+) -> bool {
+    if pixel_art_changed {
+        return false;
+    }
+    if !card_can_reuse_in_place(
+        card_id,
+        card_kind,
+        card_size,
+        card_width,
+        card_height,
+        is_resizable,
+        item,
+        next_w,
+        next_h,
+    ) {
+        return false;
+    }
+    match card_kind {
+        "world-clock" => !zones_changed,
+        "stocks" => !stocks_changed,
+        "weather" => !weather_changed,
+        "photos" => !photos_changed,
+        "app-launcher" => !icons_changed,
+        _ => true,
+    }
 }
 
 struct PlacedWidgetCard {
@@ -251,7 +297,7 @@ struct PlacedWidgetCard {
     size: String,
     frame: gtk::Overlay,
     card_box: gtk::Box,
-    backdrop: gtk::DrawingArea,
+    backdrop: GlassBackdropWidget,
     pos: Rc<Cell<(f64, f64)>>,
     width: f64,
     height: f64,
@@ -260,6 +306,7 @@ struct PlacedWidgetCard {
     spring: RectSpring,
     was_animating: bool,
     launcher: Option<crate::app_launcher_widget::AppLauncherHandle>,
+    memory_graph: Option<crate::memory_graph_widget::MemoryGraphHandle>,
 }
 
 #[derive(Default)]
@@ -354,7 +401,7 @@ struct ActiveWidgetDrag {
     item: WidgetItem,
     frame: gtk::Overlay,
     card_box: gtk::Box,
-    backdrop: gtk::DrawingArea,
+    backdrop: GlassBackdropWidget,
     pos: Rc<Cell<(f64, f64)>>,
     orig_px: f64,
     orig_py: f64,
@@ -362,6 +409,7 @@ struct ActiveWidgetDrag {
     orig_h: f64,
     sibling_rects: Vec<(f64, f64, f64, f64)>,
     launcher: Option<crate::app_launcher_widget::AppLauncherHandle>,
+    memory_graph: Option<crate::memory_graph_widget::MemoryGraphHandle>,
     active: bool,
 }
 
@@ -374,9 +422,12 @@ pub struct WidgetsWindow {
     desktop: DesktopManager,
     ipc: IpcClient,
     mon_origin: Rc<Cell<(i32, i32)>>,
+    mon_dims: Rc<Cell<(f64, f64)>>,
     dims: Rc<Cell<(i32, i32, bool)>>,
     last_zones: Vec<String>,
+    last_stock_symbols: Vec<String>,
     last_weather_location: WeatherLocation,
+    last_photos_dir: PathBuf,
     subdued: bool,
     render_style: Rc<Cell<WidgetRenderStyle>>,
     last_pixel_art: bool,
@@ -388,7 +439,7 @@ pub struct WidgetsWindow {
     last_tick_us: Rc<Cell<Option<i64>>>,
 }
 
-fn load_favorite_apps() -> Vec<String> {
+pub(crate) fn load_favorite_apps() -> Vec<String> {
     if let Some(raw) = dconf_read_str("/org/gnome/shell/favorite-apps") {
         if let Some(inner) = raw.trim().strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
             return inner
@@ -651,7 +702,7 @@ pub fn load_world_zones() -> Vec<String> {
     ]
 }
 
-fn load_stock_symbols() -> Vec<String> {
+pub fn load_stock_symbols() -> Vec<String> {
     if let Some(raw) = dconf_read_str("/org/ringo/shell/extensions/desktop/widgets/stock-symbols") {
         if let Some(inner) = raw.trim().strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
             let syms: Vec<String> = inner
@@ -660,21 +711,26 @@ fn load_stock_symbols() -> Vec<String> {
                 .filter(|s| !s.is_empty())
                 .collect();
             if !syms.is_empty() {
-                return syms;
+                return crate::market::sanitize_symbol_list(&syms);
             }
         }
     }
-    vec!["^N225".into(), "AAPL".into(), "7203.T".into()]
+    crate::market::default_symbols()
 }
 
-fn load_photos_dir() -> PathBuf {
+pub fn load_photos_dir_raw() -> String {
     if let Some(raw) = dconf_read_str("/org/ringo/shell/extensions/desktop/widgets/photos-directory") {
-        let s = unquote_gvariant(&raw);
-        if !s.is_empty() {
-            let p = PathBuf::from(&s);
-            if p.is_dir() {
-                return p;
-            }
+        return unquote_gvariant(&raw).trim().to_string();
+    }
+    String::new()
+}
+
+pub fn resolve_photos_dir_str(raw: &str) -> PathBuf {
+    let s = raw.trim();
+    if !s.is_empty() {
+        let p = PathBuf::from(s);
+        if p.is_dir() {
+            return p;
         }
     }
     glib::user_special_dir(glib::UserDirectory::Pictures)
@@ -682,11 +738,130 @@ fn load_photos_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
+pub fn load_photos_dir() -> PathBuf {
+    resolve_photos_dir_str(&load_photos_dir_raw())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DesktopWidgetsDconfSnapshot {
+    pub raw_layout: Option<Vec<WidgetItem>>,
+    pub layout: Vec<WidgetItem>,
+    pub auto_align: bool,
+    pub world_zones: Vec<String>,
+    pub stock_symbols: Vec<String>,
+    pub photos_dir: PathBuf,
+    pub ai_agents: Option<Vec<String>>,
+}
+
+fn parse_gvariant_string_list(raw: &str) -> Vec<String> {
+    let Some(inner) = raw.trim().strip_prefix('[').and_then(|v| v.strip_suffix(']')) else {
+        return Vec::new();
+    };
+    inner
+        .split(',')
+        .map(unquote_gvariant)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Parses `dconf dump /org/ringo/shell/extensions/desktop/` into all desktop widget settings
+/// without spawning multiple synchronous `dconf read` subprocesses on the GTK main thread.
+pub fn parse_desktop_dconf_dump(raw: &str) -> DesktopWidgetsDconfSnapshot {
+    let mut map: HashMap<String, String> = HashMap::new();
+    let mut section = String::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(sec) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = if sec == "/" {
+                String::new()
+            } else {
+                sec.to_string()
+            };
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let full_key = if section.is_empty() {
+                k.trim().to_string()
+            } else {
+                format!("{}/{}", section, k.trim())
+            };
+            map.insert(full_key, v.trim().to_string());
+        }
+    }
+
+    let raw_layout = map.get("widgets/layout").and_then(|v| {
+        let json = unquote_gvariant(v);
+        let items = serde_json::from_str::<Vec<WidgetItem>>(&json).ok()?;
+        if items.is_empty() {
+            None
+        } else {
+            Some(items)
+        }
+    });
+    let layout = raw_layout
+        .clone()
+        .map(normalize_synced_widget_layout)
+        .unwrap_or_else(default_widget_layout);
+    let auto_align = map
+        .get("widgets/auto-align")
+        .map(|v| v.trim() == "true")
+        .unwrap_or(true);
+    let world_zones = map
+        .get("widgets/world-zones")
+        .map(|v| parse_gvariant_string_list(v))
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            vec![
+                "Asia/Tokyo".into(),
+                "Europe/London".into(),
+                "America/New_York".into(),
+            ]
+        });
+    let stock_symbols = map
+        .get("widgets/stock-symbols")
+        .map(|v| parse_gvariant_string_list(v))
+        .filter(|v| !v.is_empty())
+        .map(|v| crate::market::sanitize_symbol_list(&v))
+        .unwrap_or_else(crate::market::default_symbols);
+    let photos_dir = map
+        .get("widgets/photos-directory")
+        .map(|v| resolve_photos_dir_str(&unquote_gvariant(v)))
+        .unwrap_or_else(|| resolve_photos_dir_str(""));
+    let ai_agents = map
+        .get("widgets/ai-agents")
+        .map(|v| parse_gvariant_string_list(v))
+        .filter(|v| !v.is_empty());
+
+    DesktopWidgetsDconfSnapshot {
+        raw_layout,
+        layout,
+        auto_align,
+        world_zones,
+        stock_symbols,
+        photos_dir,
+        ai_agents,
+    }
+}
+
+pub fn load_desktop_widgets_dconf_snapshot() -> DesktopWidgetsDconfSnapshot {
+    let text = Command::new("dconf")
+        .args(["dump", "/org/ringo/shell/extensions/desktop/"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .unwrap_or_default();
+    parse_desktop_dconf_dump(&text)
+}
+
 fn reminders_path() -> PathBuf {
     glib::user_data_dir().join("ringo").join("reminders.json")
 }
 
-fn load_reminders() -> Vec<ReminderEntry> {
+pub fn load_reminders() -> Vec<ReminderEntry> {
     let p = reminders_path();
     if let Ok(raw) = fs::read_to_string(&p) {
         if let Ok(list) = serde_json::from_str::<Vec<ReminderEntry>>(&raw) {
@@ -729,7 +904,7 @@ fn notify_reminder_listeners() {
     }
 }
 
-fn save_reminders(items: &[ReminderEntry]) {
+pub fn save_reminders(items: &[ReminderEntry]) {
     let p = reminders_path();
     if let Some(parent) = p.parent() {
         let _ = fs::create_dir_all(parent);
@@ -793,10 +968,10 @@ impl WidgetWorkArea {
     }
 
     pub fn item_min_dims(&self, kind: &str) -> (f64, f64) {
-        let (base_w, base_h) = if kind == "app-launcher" {
-            (LAUNCHER_MIN_W, LAUNCHER_MIN_H)
-        } else {
-            (SMALL_W, CARD_H)
+        let (base_w, base_h) = match kind {
+            "app-launcher" => (LAUNCHER_MIN_W, LAUNCHER_MIN_H),
+            "memory-graph" => (MEMORY_GRAPH_MIN_W, MEMORY_GRAPH_MIN_H),
+            _ => (SMALL_W, CARD_H),
         };
         (
             base_w.min(self.usable_w).max(1.0),
@@ -1859,7 +2034,7 @@ pub fn compute_free_drag_guides(
     (v_lines, h_lines)
 }
 
-fn weekday_ja_long(w: Weekday) -> &'static str {
+pub(crate) fn weekday_ja_long(w: Weekday) -> &'static str {
     match w {
         Weekday::Mon => "月曜日",
         Weekday::Tue => "火曜日",
@@ -1886,6 +2061,54 @@ fn days_in_month(year: i32, month: u32) -> u32 {
     }
 }
 
+/// Draws the macOS-style analog clock dial directly onto a Cairo context.
+pub(crate) fn draw_default_analog_clock_dial(cr: &cairo::Context, wf: f64, hf: f64) {
+    let now = Local::now();
+    let radius = wf.min(hf) * 0.5 - 2.0;
+    if radius <= 4.0 {
+        return;
+    }
+
+    let _ = cr.save();
+    cr.translate(wf * 0.5, hf * 0.5);
+
+    cr.set_source_rgba(0.98, 0.98, 0.99, 1.0);
+    cr.arc(0.0, 0.0, radius, 0.0, 2.0 * PI);
+    let _ = cr.fill();
+
+    for tick in 0..60 {
+        let angle = (tick as f64) * PI / 30.0;
+        let major = tick % 5 == 0;
+        cr.set_source_rgba(0.08, 0.09, 0.12, if major { 0.92 } else { 0.32 });
+        cr.set_line_width(if major { 2.0 } else { 0.7 });
+        cr.set_line_cap(cairo::LineCap::Round);
+        let inner = if major { 0.77 } else { 0.87 };
+        cr.move_to(angle.sin() * radius * inner, -angle.cos() * radius * inner);
+        cr.line_to(angle.sin() * radius * 0.93, -angle.cos() * radius * 0.93);
+        let _ = cr.stroke();
+    }
+
+    let draw_hand = |angle: f64, length: f64, width: f64, r: f64, g: f64, b: f64| {
+        cr.set_source_rgba(r, g, b, 1.0);
+        cr.set_line_width(width);
+        cr.set_line_cap(cairo::LineCap::Round);
+        cr.move_to(-angle.sin() * radius * 0.12, angle.cos() * radius * 0.12);
+        cr.line_to(angle.sin() * radius * length, -angle.cos() * radius * length);
+        let _ = cr.stroke();
+    };
+    let hour_angle = (((now.hour() % 12) as f64) + (now.minute() as f64) / 60.0) * PI / 6.0;
+    let min_angle = ((now.minute() as f64) + (now.second() as f64) / 60.0) * PI / 30.0;
+    let sec_angle = (now.second() as f64) * PI / 30.0;
+    draw_hand(hour_angle, 0.50, 3.4, 0.06, 0.07, 0.10);
+    draw_hand(min_angle, 0.72, 2.2, 0.06, 0.07, 0.10);
+    draw_hand(sec_angle, 0.78, 1.0, 0.92, 0.32, 0.18);
+
+    cr.set_source_rgba(0.06, 0.07, 0.10, 1.0);
+    cr.arc(0.0, 0.0, 3.0, 0.0, 2.0 * PI);
+    let _ = cr.fill();
+    let _ = cr.restore();
+}
+
 /// Draws the macOS-style 96x96 analog clock dial mirroring `desktop-widgets.js::_renderClock`.
 fn build_analog_clock_dial() -> gtk::DrawingArea {
     let dial = gtk::DrawingArea::new();
@@ -1895,49 +2118,7 @@ fn build_analog_clock_dial() -> gtk::DrawingArea {
     dial.set_valign(gtk::Align::Center);
 
     dial.set_draw_func(|_da, cr, w, h| {
-        let now = Local::now();
-        let wf = w as f64;
-        let hf = h as f64;
-        let radius = wf.min(hf) * 0.5 - 2.0;
-
-        let _ = cr.save();
-        cr.translate(wf * 0.5, hf * 0.5);
-
-        cr.set_source_rgba(0.98, 0.98, 0.99, 1.0);
-        cr.arc(0.0, 0.0, radius, 0.0, 2.0 * PI);
-        let _ = cr.fill();
-
-        for tick in 0..60 {
-            let angle = (tick as f64) * PI / 30.0;
-            let major = tick % 5 == 0;
-            cr.set_source_rgba(0.08, 0.09, 0.12, if major { 0.92 } else { 0.32 });
-            cr.set_line_width(if major { 2.0 } else { 0.7 });
-            cr.set_line_cap(cairo::LineCap::Round);
-            let inner = if major { 0.77 } else { 0.87 };
-            cr.move_to(angle.sin() * radius * inner, -angle.cos() * radius * inner);
-            cr.line_to(angle.sin() * radius * 0.93, -angle.cos() * radius * 0.93);
-            let _ = cr.stroke();
-        }
-
-        let draw_hand = |angle: f64, length: f64, width: f64, r: f64, g: f64, b: f64| {
-            cr.set_source_rgba(r, g, b, 1.0);
-            cr.set_line_width(width);
-            cr.set_line_cap(cairo::LineCap::Round);
-            cr.move_to(-angle.sin() * radius * 0.12, angle.cos() * radius * 0.12);
-            cr.line_to(angle.sin() * radius * length, -angle.cos() * radius * length);
-            let _ = cr.stroke();
-        };
-        let hour_angle = (((now.hour() % 12) as f64) + (now.minute() as f64) / 60.0) * PI / 6.0;
-        let min_angle = ((now.minute() as f64) + (now.second() as f64) / 60.0) * PI / 30.0;
-        let sec_angle = (now.second() as f64) * PI / 30.0;
-        draw_hand(hour_angle, 0.50, 3.4, 0.06, 0.07, 0.10);
-        draw_hand(min_angle, 0.72, 2.2, 0.06, 0.07, 0.10);
-        draw_hand(sec_angle, 0.78, 1.0, 0.92, 0.32, 0.18);
-
-        cr.set_source_rgba(0.06, 0.07, 0.10, 1.0);
-        cr.arc(0.0, 0.0, 3.0, 0.0, 2.0 * PI);
-        let _ = cr.fill();
-        let _ = cr.restore();
+        draw_default_analog_clock_dial(cr, w as f64, h as f64);
     });
 
     let weak = dial.downgrade();
@@ -2030,14 +2211,14 @@ fn queue_draw_recursive(widget: &gtk::Widget) {
 fn build_widget_card(
     item: &WidgetItem,
     zones: &[String],
+    stock_symbols: &[String],
     weather_location: &WeatherLocation,
     monitor_name: &str,
     mon_origin: Rc<Cell<(i32, i32)>>,
+    mon_dims: Rc<Cell<(f64, f64)>>,
     pos: Rc<Cell<(f64, f64)>>,
     w: i32,
     h: i32,
-    mon_w: f64,
-    mon_h: f64,
     glass_cache: GlassBackdropCache,
     render_style: Rc<Cell<WidgetRenderStyle>>,
     desktop: &DesktopManager,
@@ -2046,52 +2227,26 @@ fn build_widget_card(
 ) -> (
     gtk::Overlay,
     gtk::Box,
-    gtk::DrawingArea,
+    GlassBackdropWidget,
     Option<crate::app_launcher_widget::AppLauncherHandle>,
+    Option<crate::memory_graph_widget::MemoryGraphHandle>,
 ) {
     let is_pixel = render_style.get().pixel_art;
-    let pos_bg = Rc::clone(&pos);
-    let backdrop = if is_pixel {
-        let rs_bg = Rc::clone(&render_style);
-        let gc_bg = glass_cache;
-        let kind_bg = item.kind.clone();
-        let da = gtk::DrawingArea::new();
-        da.set_can_target(false);
-        da.set_hexpand(true);
-        da.set_vexpand(true);
-        da.set_draw_func(move |area, cr, dw, dh| {
-            let (cx, cy) = pos_bg.get();
-            let dragging = area
-                .parent()
-                .is_some_and(|p| p.has_css_class("dragging") || p.has_css_class("resizing"));
-            pixel_widgets::draw_pixel_widget_frame(
-                cr,
-                dw as f64,
-                dh as f64,
-                &kind_bg,
-                rs_bg.get(),
-                dragging,
-                &gc_bg,
-                cx,
-                cy,
-                mon_w,
-                mon_h,
-            );
-        });
-        da
-    } else {
-        make_dynamic_glass_backdrop(glass_cache, CARD_RADIUS, move |_w, _h| {
-            let (cx, cy) = pos_bg.get();
-            (cx, cy, mon_w, mon_h)
-        })
-    };
+    let backdrop = make_widget_glass_backdrop(
+        glass_cache,
+        Rc::clone(&pos),
+        mon_dims,
+        CARD_RADIUS,
+        &item.kind,
+        Rc::clone(&render_style),
+    );
 
     let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
     card.add_css_class("ringo-widget-card");
     if is_pixel {
         card.add_css_class("pixel-art");
     }
-    if item.kind == "app-launcher" {
+    if is_freely_resizable_widget(&item.kind) {
         card.set_size_request(0, 0);
         card.set_hexpand(true);
         card.set_vexpand(true);
@@ -2102,6 +2257,7 @@ fn build_widget_card(
     }
 
     let mut launcher_handle: Option<crate::app_launcher_widget::AppLauncherHandle> = None;
+    let mut memory_graph_handle: Option<crate::memory_graph_widget::MemoryGraphHandle> = None;
 
     match item.kind.as_str() {
         "clock" => {
@@ -2150,6 +2306,9 @@ fn build_widget_card(
                     let (Some(dg), Some(dt)) = (wdig.upgrade(), wdat.upgrade()) else {
                         return glib::ControlFlow::Break;
                     };
+                    if !dg.is_mapped() {
+                        return glib::ControlFlow::Continue;
+                    }
                     let n = Local::now();
                     let time_str = format!("{:02}:{:02}", n.hour(), n.minute());
                     if time_str != last_time {
@@ -2175,17 +2334,25 @@ fn build_widget_card(
                 card.append(&date_lbl);
 
                 let wd = date_lbl.downgrade();
+                let mut last_date = date_lbl.text().to_string();
                 glib::timeout_add_seconds_local(30, move || {
                     let Some(d) = wd.upgrade() else {
                         return glib::ControlFlow::Break;
                     };
+                    if !d.is_mapped() {
+                        return glib::ControlFlow::Continue;
+                    }
                     let n = Local::now();
-                    d.set_text(&format!(
+                    let date_str = format!(
                         "{}月{}日 {}",
                         n.month(),
                         n.day(),
                         weekday_ja_long(n.weekday())
-                    ));
+                    );
+                    if date_str != last_date {
+                        d.set_text(&date_str);
+                        last_date = date_str;
+                    }
                     glib::ControlFlow::Continue
                 });
             }
@@ -2229,7 +2396,12 @@ fn build_widget_card(
                 for (z, wl) in &weak_labels {
                     if let Some(lbl) = wl.upgrade() {
                         alive = true;
-                        lbl.set_text(&sysinfo::format_time_in_zone(z, now_utc));
+                        if lbl.is_mapped() {
+                            let next = sysinfo::format_time_in_zone(z, now_utc);
+                            if lbl.text().as_str() != next {
+                                lbl.set_text(&next);
+                            }
+                        }
                     }
                 }
                 if alive {
@@ -2240,49 +2412,12 @@ fn build_widget_card(
             });
         }
         "calendar" => {
-            card.add_css_class("ringo-widget-calendar");
-            let now = Local::now();
-            let year = now.year();
-            let month = now.month();
-            let today = now.day();
-
-            let header = gtk::Button::with_label(&format!("{year}年 {month}月"));
-            header.add_css_class("ringo-widget-cal-title");
-            header.set_has_frame(false);
-            header.set_halign(gtk::Align::Start);
-            header.set_cursor_from_name(Some("pointer"));
-            header.connect_clicked(|_| {
-                if !crate::sysinfo::spawn_detached_app("google-calendar", &[]) {
-                    crate::sysinfo::spawn_detached_app("gtk-launch", &["org.nixos.GoogleCalendar"]);
-                }
-            });
-            card.append(&header);
-
-            let grid_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            grid_slot.set_vexpand(true);
-            grid_slot.append(&build_calendar_grid(year, month, today));
-            card.append(&grid_slot);
-
-            // Auto-refresh calendar grid when crossing midnight.
-            let mut last_ymd = (year, month, today);
-            let wh = header.downgrade();
-            let wg = grid_slot.downgrade();
-            glib::timeout_add_seconds_local(60, move || {
-                let (Some(hdr), Some(slot)) = (wh.upgrade(), wg.upgrade()) else {
-                    return glib::ControlFlow::Break;
-                };
-                let n = Local::now();
-                let ymd = (n.year(), n.month(), n.day());
-                if ymd != last_ymd {
-                    last_ymd = ymd;
-                    hdr.set_label(&format!("{}年 {}月", ymd.0, ymd.1));
-                    while let Some(c) = slot.first_child() {
-                        slot.remove(&c);
-                    }
-                    slot.append(&build_calendar_grid(ymd.0, ymd.1, ymd.2));
-                }
-                glib::ControlFlow::Continue
-            });
+            crate::calendar_widget::populate_calendar_widget_card(
+                &card,
+                &item.size,
+                desktop.calendar_store(),
+                Rc::clone(&render_style),
+            );
         }
         "weather" => {
             card.add_css_class("ringo-widget-weather");
@@ -2546,61 +2681,190 @@ fn build_widget_card(
             });
         }
         "stocks" => {
-            let title = gtk::Label::new(Some("株価"));
+            let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            header.add_css_class("ringo-stock-header");
+
+            let title = gtk::Label::new(Some("株価・市況"));
             title.add_css_class("ringo-widget-title");
             title.set_xalign(0.0);
-            card.append(&title);
+            title.set_hexpand(true);
+            header.append(&title);
 
-            let rows = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            let live_btn = gtk::Button::new();
+            live_btn.add_css_class("ringo-stock-live-btn");
+            live_btn.set_has_frame(false);
+            live_btn.set_valign(gtk::Align::Center);
+            live_btn.set_cursor_from_name(Some("pointer"));
+            live_btn.set_tooltip_text(Some("15秒ごとに自動更新・クリックで今すぐ更新"));
+
+            let live_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            let live_dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            live_dot.add_css_class("ringo-stock-live-dot");
+            live_dot.set_valign(gtk::Align::Center);
+            let live_time = gtk::Label::new(Some("同期中…"));
+            live_time.add_css_class("ringo-stock-live-time");
+            live_box.append(&live_dot);
+            live_box.append(&live_time);
+            live_btn.set_child(Some(&live_box));
+            live_btn.connect_clicked(|_| {
+                crate::market::request_refresh_now();
+            });
+            header.append(&live_btn);
+            card.append(&header);
+
+            let (max_rows, show_details) = match item.size.as_str() {
+                "large" => (6, true),
+                "medium" => (3, true),
+                _ => (2, false),
+            };
+            let rows = gtk::Box::new(
+                gtk::Orientation::Vertical,
+                if item.size == "large" { 6 } else { 4 },
+            );
             rows.set_vexpand(true);
             rows.set_valign(gtk::Align::Center);
-            let loading = gtk::Label::new(Some("市況を取得中…"));
-            loading.add_css_class("ringo-widget-caption");
-            loading.set_xalign(0.0);
-            rows.append(&loading);
             card.append(&rows);
 
-            let max_rows = if item.size == "medium" { 3 } else { 2 };
-            let syms: Vec<String> = load_stock_symbols().into_iter().take(max_rows).collect();
-            let is_medium = item.size == "medium";
-            let rs_stocks = Rc::clone(&render_style);
-            let spawn_stocks = move |target: &gtk::Box| {
-                let syms_bg = syms.clone();
-                let (tx, rx) = mpsc::channel::<Vec<StockQuote>>();
-                std::thread::Builder::new()
-                    .name("ringo-stocks".to_string())
-                    .spawn(move || {
-                        let quotes: Vec<StockQuote> = syms_bg
-                            .iter()
-                            .filter_map(|s| fetch_yahoo_quote(s))
-                            .collect();
-                        let _ = tx.send(quotes);
-                    })
-                    .ok();
-                let wt = target.downgrade();
-                let rs_cb = Rc::clone(&rs_stocks);
-                glib::timeout_add_local(Duration::from_millis(400), move || {
-                    let Some(box_w) = wt.upgrade() else {
-                        return glib::ControlFlow::Break;
-                    };
-                    match rx.try_recv() {
-                        Ok(quotes) => {
-                            populate_stock_rows(&box_w, &quotes, is_medium, &rs_cb);
-                            glib::ControlFlow::Break
-                        }
-                        Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
-                        Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                    }
-                });
-            };
-            spawn_stocks(&rows);
+            let all_syms = crate::market::sanitize_symbol_list(stock_symbols);
+            let syms: Vec<String> = all_syms.iter().take(max_rows).cloned().collect();
+            let mut lease = Some(crate::market::register_widget_lease(&all_syms));
+            let init_snap = crate::market::snapshot();
+            update_stock_card_ui(
+                &rows,
+                &live_dot,
+                &live_time,
+                &syms,
+                show_details,
+                &render_style,
+                &init_snap,
+            );
 
+            let mut last_rev = init_snap.revision;
             let wr = rows.downgrade();
-            glib::timeout_add_seconds_local(300, move || {
-                let Some(r) = wr.upgrade() else {
+            let wd = live_dot.downgrade();
+            let wt = live_time.downgrade();
+            let rs_stocks = Rc::clone(&render_style);
+            glib::timeout_add_local(Duration::from_millis(500), move || {
+                let (Some(r), Some(d), Some(tl)) = (wr.upgrade(), wd.upgrade(), wt.upgrade()) else {
+                    lease.take();
                     return glib::ControlFlow::Break;
                 };
-                spawn_stocks(&r);
+                if !r.is_mapped() {
+                    return glib::ControlFlow::Continue;
+                }
+                let rev = crate::market::revision();
+                if rev != last_rev {
+                    last_rev = rev;
+                    let snap = crate::market::snapshot();
+                    update_stock_card_ui(&r, &d, &tl, &syms, show_details, &rs_stocks, &snap);
+                }
+                glib::ControlFlow::Continue
+            });
+        }
+        "ai-quota" => {
+            if item.size == "large" {
+                card.set_spacing(3);
+            }
+            let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            header.add_css_class("ringo-stock-header");
+            header.add_css_class("ringo-aiq-header");
+
+            let title_str = if item.size == "small" {
+                "AI 利用枠"
+            } else {
+                "AI 残り利用枠"
+            };
+            let title = gtk::Label::new(Some(title_str));
+            title.add_css_class("ringo-widget-title");
+            title.set_xalign(0.0);
+            title.set_hexpand(true);
+            header.append(&title);
+
+            let live_btn = gtk::Button::new();
+            live_btn.add_css_class("ringo-stock-live-btn");
+            live_btn.set_has_frame(false);
+            live_btn.set_valign(gtk::Align::Center);
+            live_btn.set_cursor_from_name(Some("pointer"));
+            live_btn.set_tooltip_text(Some("30秒ごとに自動更新・クリックで今すぐ更新"));
+
+            let live_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            let live_dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            live_dot.add_css_class("ringo-stock-live-dot");
+            live_dot.set_valign(gtk::Align::Center);
+            let live_time = gtk::Label::new(Some("同期中…"));
+            live_time.add_css_class("ringo-stock-live-time");
+            live_box.append(&live_dot);
+            live_box.append(&live_time);
+            live_btn.set_child(Some(&live_box));
+            live_btn.connect_clicked(|_| {
+                crate::ai_quota::request_refresh_now();
+            });
+            header.append(&live_btn);
+            card.append(&header);
+
+            let rows = gtk::Box::new(
+                gtk::Orientation::Vertical,
+                if item.size == "large" { 4 } else { 5 },
+            );
+            rows.set_vexpand(true);
+            rows.set_valign(gtk::Align::Center);
+            card.append(&rows);
+
+            let mut lease = Some(crate::ai_quota::register_widget_lease());
+            let init_snap = crate::ai_quota::snapshot();
+            update_ai_quota_card_ui(
+                &rows,
+                &live_dot,
+                &live_time,
+                &item.size,
+                &render_style,
+                &init_snap,
+            );
+
+            let mut last_rev = init_snap.revision;
+            let mut sub_ticks: u32 = 0;
+            let mut last_reset_refresh = std::time::Instant::now();
+            let mut tracked_next_reset =
+                ai_quota_earliest_future_reset(&init_snap, Utc::now());
+            let wr = rows.downgrade();
+            let wd = live_dot.downgrade();
+            let wt = live_time.downgrade();
+            let sz_clone = item.size.clone();
+            let rs_ai = Rc::clone(&render_style);
+            glib::timeout_add_local(Duration::from_millis(500), move || {
+                let (Some(r), Some(d), Some(tl)) = (wr.upgrade(), wd.upgrade(), wt.upgrade()) else {
+                    lease.take();
+                    return glib::ControlFlow::Break;
+                };
+                if !r.is_mapped() {
+                    return glib::ControlFlow::Continue;
+                }
+                let rev = crate::ai_quota::revision();
+                sub_ticks = sub_ticks.wrapping_add(1);
+                if rev != last_rev {
+                    last_rev = rev;
+                    sub_ticks = 0;
+                    let snap = crate::ai_quota::snapshot();
+                    tracked_next_reset = ai_quota_earliest_future_reset(&snap, Utc::now());
+                    update_ai_quota_card_ui(&r, &d, &tl, &sz_clone, &rs_ai, &snap);
+                } else if sub_ticks >= 30 {
+                    sub_ticks = 0;
+                    let snap = crate::ai_quota::snapshot();
+                    let now_utc = Utc::now();
+                    if let Some(next_r) = tracked_next_reset {
+                        if now_utc >= next_r
+                            && last_reset_refresh.elapsed() >= Duration::from_secs(10)
+                        {
+                            last_reset_refresh = std::time::Instant::now();
+                            tracked_next_reset = None;
+                            crate::ai_quota::request_refresh_now();
+                            return glib::ControlFlow::Continue;
+                        }
+                    }
+                    if ai_quota_has_any_reset(&snap) {
+                        update_ai_quota_card_ui(&r, &d, &tl, &sz_clone, &rs_ai, &snap);
+                    }
+                }
                 glib::ControlFlow::Continue
             });
         }
@@ -2618,6 +2882,32 @@ fn build_widget_card(
                 ipc.clone(),
                 favorites.to_vec(),
             ));
+        }
+        "memory-graph" => {
+            memory_graph_handle = Some(crate::memory_graph_widget::build_memory_graph_card_content(
+                item.id.clone(),
+                &card,
+                f64::from(w),
+                f64::from(h),
+                Rc::clone(&render_style),
+            ));
+        }
+        "ipod" => {
+            crate::ipod_music_widget::build_ipod_card_content(
+                item.id.clone(),
+                &item.size,
+                &card,
+                f64::from(w),
+                f64::from(h),
+                Rc::clone(&render_style),
+            );
+        }
+        "screen-time" => {
+            crate::screen_time_widget::populate_screen_time_widget_card(
+                &card,
+                &item.size,
+                Rc::clone(&render_style),
+            );
         }
         _ => {
             let title = gtk::Label::new(Some("ウィジェット"));
@@ -2642,14 +2932,21 @@ fn build_widget_card(
     frame.set_cursor_from_name(Some("grab"));
     frame.set_child(Some(&backdrop));
     frame.add_overlay(&card);
-    if item.kind == "app-launcher" {
+    if is_freely_resizable_widget(&item.kind) {
         frame.set_measure_overlay(&card, false);
         frame.set_clip_overlay(&card, true);
     } else {
         frame.set_measure_overlay(&card, true);
+        if item.kind == "calendar"
+            || item.kind == "ai-quota"
+            || item.kind == "ipod"
+            || item.kind == "screen-time"
+        {
+            frame.set_clip_overlay(&card, true);
+        }
     }
 
-    if item.kind == "app-launcher" {
+    if is_freely_resizable_widget(&item.kind) {
         for edge in [ResizeEdge::N, ResizeEdge::S, ResizeEdge::W, ResizeEdge::E] {
             let strip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             strip.add_css_class("ringo-widget-resize-handle");
@@ -2816,7 +3113,7 @@ fn build_widget_card(
         }
     }
 
-    (frame, card, backdrop, launcher_handle)
+    (frame, card, backdrop, launcher_handle, memory_graph_handle)
 }
 
 fn rebuild_reminders_list(list: &gtk::Box, state: &Rc<RefCell<Vec<ReminderEntry>>>) {
@@ -2841,7 +3138,9 @@ fn rebuild_reminders_list(list: &gtk::Box, state: &Rc<RefCell<Vec<ReminderEntry>
             } else {
                 b.remove_css_class("done");
             }
-            let mut guard = st_t.borrow_mut();
+            let Ok(mut guard) = st_t.try_borrow_mut() else {
+                return;
+            };
             if let Some(target) = guard.get_mut(idx) {
                 target.done = active;
                 save_reminders(&guard);
@@ -2853,14 +3152,21 @@ fn rebuild_reminders_list(list: &gtk::Box, state: &Rc<RefCell<Vec<ReminderEntry>
         let st_r = Rc::clone(state);
         let list_r = list.clone();
         rm.connect_clicked(move |_| {
-            {
-                let mut guard = st_r.borrow_mut();
+            let removed = {
+                let Ok(mut guard) = st_r.try_borrow_mut() else {
+                    return;
+                };
                 if idx < guard.len() {
                     guard.remove(idx);
                     save_reminders(&guard);
+                    true
+                } else {
+                    false
                 }
+            };
+            if removed {
+                rebuild_reminders_list(&list_r, &st_r);
             }
-            rebuild_reminders_list(&list_r, &st_r);
         });
 
         row.append(&chk);
@@ -2882,6 +3188,7 @@ fn populate_battery_rows(rows: &gtk::Box, render_style: &Rc<Cell<WidgetRenderSty
         } else {
             let img = gtk::Image::from_icon_name("ac-adapter-symbolic");
             img.set_pixel_size(22);
+            img.set_valign(gtk::Align::Center);
             img.upcast()
         };
         let lbl = gtk::Label::new(Some("AC 電源接続中\n(デスクトップ)"));
@@ -2901,6 +3208,7 @@ fn populate_battery_rows(rows: &gtk::Box, render_style: &Rc<Cell<WidgetRenderSty
         } else {
             let img = gtk::Image::from_icon_name(&b.icon_name);
             img.set_pixel_size(15);
+            img.set_valign(gtk::Align::Center);
             img.upcast()
         };
         let name = gtk::Label::new(Some(&b.name));
@@ -2937,130 +3245,927 @@ fn populate_battery_rows(rows: &gtk::Box, render_style: &Rc<Cell<WidgetRenderSty
     }
 }
 
-fn populate_stock_rows(
+fn sync_status_dot_and_label(
+    live_dot: &gtk::Box,
+    live_time: &gtk::Label,
+    active_cls: &str,
+    text: &str,
+) {
+    for cls in ["live", "syncing", "offline"] {
+        if cls == active_cls {
+            if !live_dot.has_css_class(cls) {
+                live_dot.add_css_class(cls);
+            }
+        } else if live_dot.has_css_class(cls) {
+            live_dot.remove_css_class(cls);
+        }
+    }
+    if live_time.text().as_str() != text {
+        live_time.set_text(text);
+    }
+}
+
+fn update_stock_card_ui(
     rows: &gtk::Box,
-    quotes: &[StockQuote],
-    show_sparkline: bool,
+    live_dot: &gtk::Box,
+    live_time: &gtk::Label,
+    symbols: &[String],
+    show_details: bool,
+    render_style: &Rc<Cell<WidgetRenderStyle>>,
+    snap: &crate::market::MarketSnapshot,
+) {
+    let fmt = if show_details { "%H:%M:%S" } else { "%H:%M" };
+    let (cls, label) = if snap.fetching {
+        (
+            "syncing",
+            snap.last_updated
+                .map(|t| t.format(fmt).to_string())
+                .unwrap_or_else(|| "同期中…".to_string()),
+        )
+    } else if snap.last_error {
+        (
+            "offline",
+            snap.last_updated
+                .map(|t| t.format(fmt).to_string())
+                .unwrap_or_else(|| "オフライン".to_string()),
+        )
+    } else if let Some(t) = snap.last_updated {
+        ("live", t.format(fmt).to_string())
+    } else {
+        ("syncing", "同期中…".to_string())
+    };
+    sync_status_dot_and_label(live_dot, live_time, cls, &label);
+
+    populate_stock_rows(rows, symbols, snap, show_details, render_style);
+}
+
+pub(crate) fn populate_stock_rows(
+    rows: &gtk::Box,
+    symbols: &[String],
+    snap: &crate::market::MarketSnapshot,
+    show_details: bool,
     render_style: &Rc<Cell<WidgetRenderStyle>>,
 ) {
     while let Some(c) = rows.first_child() {
         rows.remove(&c);
     }
-    if quotes.is_empty() {
+    let any_quote = symbols.iter().any(|s| snap.quotes.contains_key(s));
+    if symbols.is_empty() || (!any_quote && snap.last_error && !snap.fetching) {
         let off = gtk::Label::new(Some("市況データ未取得"));
         off.add_css_class("ringo-widget-caption");
         off.set_xalign(0.0);
         rows.append(&off);
         return;
     }
-    let is_pixel = render_style.get().pixel_art;
-    for q in quotes {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let sym = gtk::Label::new(Some(&q.symbol));
-        sym.add_css_class("ringo-widget-world-city");
-        sym.set_xalign(0.0);
-        sym.set_hexpand(true);
-        row.append(&sym);
 
-        if show_sparkline && q.series.len() >= 2 {
-            if is_pixel {
-                let spark = pixel_widgets::build_pixel_sparkline(
-                    q.series.clone(),
-                    q.change_pct >= 0.0,
-                    Rc::clone(render_style),
-                );
-                row.append(&spark);
-            } else {
-                let spark = gtk::DrawingArea::new();
-                spark.set_content_width(72);
-                spark.set_content_height(22);
-                let pts = q.series.clone();
-                let up = q.change_pct >= 0.0;
-                spark.set_draw_func(move |_, cr, w, h| {
-                    let min_v = pts.iter().copied().fold(f64::INFINITY, f64::min);
-                    let max_v = pts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let span = (max_v - min_v).max(1e-6);
-                    if up {
-                        cr.set_source_rgba(0.19, 0.82, 0.35, 0.95);
-                    } else {
-                        cr.set_source_rgba(1.0, 0.27, 0.23, 0.95);
-                    }
-                    cr.set_line_width(1.6);
-                    let n = (pts.len() - 1).max(1) as f64;
-                    for (i, &v) in pts.iter().enumerate() {
-                        let x = (i as f64 / n) * (w as f64 - 2.0) + 1.0;
-                        let y = (1.0 - (v - min_v) / span) * (h as f64 - 4.0) + 2.0;
-                        if i == 0 {
-                            cr.move_to(x, y);
+    let is_pixel = render_style.get().pixel_art;
+    let compact = !show_details;
+    for sym in symbols {
+        let (card_name, sub_name, cat) = crate::market::display_labels_for(sym);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, if show_details { 8 } else { 6 });
+        row.add_css_class("ringo-stock-row");
+
+        let left = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        left.set_hexpand(true);
+        left.set_valign(gtk::Align::Center);
+
+        let name_lbl = gtk::Label::new(Some(&card_name));
+        name_lbl.add_css_class("ringo-widget-world-city");
+        name_lbl.add_css_class("ringo-stock-name");
+        name_lbl.set_xalign(0.0);
+        name_lbl.set_ellipsize(pango::EllipsizeMode::End);
+        left.append(&name_lbl);
+
+        if show_details {
+            let sub_lbl = gtk::Label::new(Some(&format!("{} · {sub_name}", cat.short_tag())));
+            sub_lbl.add_css_class("ringo-stock-sub");
+            sub_lbl.set_xalign(0.0);
+            sub_lbl.set_ellipsize(pango::EllipsizeMode::End);
+            left.append(&sub_lbl);
+        }
+        row.append(&left);
+
+        if let Some(q) = snap.quotes.get(sym) {
+            if show_details && q.series.len() >= 2 {
+                if is_pixel {
+                    let spark = pixel_widgets::build_pixel_sparkline(
+                        q.series.clone(),
+                        q.change_pct >= 0.0,
+                        Rc::clone(render_style),
+                    );
+                    spark.set_valign(gtk::Align::Center);
+                    row.append(&spark);
+                } else {
+                    let spark = gtk::DrawingArea::new();
+                    spark.set_content_width(72);
+                    spark.set_content_height(22);
+                    spark.set_valign(gtk::Align::Center);
+                    let pts = q.series.clone();
+                    let up = q.change_pct >= 0.0;
+                    spark.set_draw_func(move |_, cr, w, h| {
+                        let min_v = pts.iter().copied().fold(f64::INFINITY, f64::min);
+                        let max_v = pts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        let raw_span = max_v - min_v;
+                        if up {
+                            cr.set_source_rgba(0.19, 0.82, 0.35, 0.95);
                         } else {
-                            cr.line_to(x, y);
+                            cr.set_source_rgba(1.0, 0.27, 0.23, 0.95);
                         }
-                    }
-                    let _ = cr.stroke();
-                });
-                row.append(&spark);
+                        cr.set_line_width(1.6);
+                        let n = (pts.len() - 1).max(1) as f64;
+                        for (i, &v) in pts.iter().enumerate() {
+                            let x = (i as f64 / n) * (w as f64 - 2.0) + 1.0;
+                            let y = if raw_span < 1e-9 {
+                                (h as f64) * 0.5
+                            } else {
+                                (1.0 - (v - min_v) / raw_span) * (h as f64 - 4.0) + 2.0
+                            };
+                            if i == 0 {
+                                cr.move_to(x, y);
+                            } else {
+                                cr.line_to(x, y);
+                            }
+                        }
+                        let _ = cr.stroke();
+                    });
+                    row.append(&spark);
+                }
             }
+
+            let right = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            right.set_halign(gtk::Align::End);
+            right.set_valign(gtk::Align::Center);
+
+            let price_str = crate::market::format_market_price(sym, q.price, compact);
+            let price = gtk::Label::new(Some(&price_str));
+            price.add_css_class("ringo-stock-price");
+            match q.tick_dir {
+                crate::market::PriceTickDir::Up => price.add_css_class("tick-up"),
+                crate::market::PriceTickDir::Down => price.add_css_class("tick-down"),
+                crate::market::PriceTickDir::Flat => {}
+            }
+            price.set_xalign(1.0);
+
+            let pct_str = crate::market::format_change_pct(q.change_pct);
+            let pct = gtk::Label::new(Some(&pct_str));
+            if q.change_pct > 0.0049 {
+                pct.add_css_class("ringo-stock-up");
+            } else if q.change_pct < -0.0049 {
+                pct.add_css_class("ringo-stock-down");
+            } else {
+                pct.add_css_class("ringo-stock-flat");
+            }
+            pct.set_xalign(1.0);
+            right.append(&price);
+            right.append(&pct);
+            row.append(&right);
+
+            let mkt_time_txt = q
+                .market_time
+                .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+                .map(|dt| {
+                    format!(
+                        " · 市場時刻 {}",
+                        dt.with_timezone(&Local).format("%H:%M:%S")
+                    )
+                })
+                .unwrap_or_default();
+            row.set_tooltip_text(Some(&format!(
+                "{card_name} ({}) — {price_str} ({pct_str})\n取得 {}{}",
+                q.symbol,
+                q.fetched_at.format("%H:%M:%S"),
+                mkt_time_txt
+            )));
+        } else {
+            let ph_text = if snap.fetching { "取得中…" } else { "—" };
+            let ph = gtk::Label::new(Some(ph_text));
+            ph.add_css_class("ringo-widget-caption");
+            ph.set_xalign(1.0);
+            ph.set_valign(gtk::Align::Center);
+            row.append(&ph);
         }
 
-        let right = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        right.set_halign(gtk::Align::End);
-        let price = gtk::Label::new(Some(&format!("{:.1}", q.price)));
-        price.add_css_class("ringo-widget-caption");
-        price.set_xalign(1.0);
-        let pct = gtk::Label::new(Some(&format!("{:+.1}%", q.change_pct)));
-        pct.add_css_class(if q.change_pct >= 0.0 {
-            "ringo-stock-up"
-        } else {
-            "ringo-stock-down"
-        });
-        pct.set_xalign(1.0);
-        right.append(&price);
-        right.append(&pct);
-        row.append(&right);
         rows.append(&row);
     }
 }
 
-fn fetch_yahoo_quote(symbol: &str) -> Option<StockQuote> {
-    let url = format!(
-        "https://query1.finance.yahoo.com/v8/finance/chart/{}?interval=15m&range=1d",
-        symbol.replace('^', "%5E")
-    );
-    let out = Command::new("curl")
-        .args(["-fsS", "--max-time", "5", "-A", "Mozilla/5.0", &url])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+fn ai_quota_earliest_future_reset(
+    snap: &crate::ai_quota::AiQuotaSnapshot,
+    now: chrono::DateTime<Utc>,
+) -> Option<chrono::DateTime<Utc>> {
+    let mut earliest: Option<chrono::DateTime<Utc>> = None;
+    for id in &snap.selected_agents {
+        if let Some(info) = snap.entries.get(id) {
+            if let crate::ai_quota::AgentQuotaStatus::Active {
+                primary, secondary, ..
+            } = &info.status
+            {
+                for b in std::iter::once(primary).chain(secondary.iter()) {
+                    if let Some(rt) = b.reset_at {
+                        if rt > now && earliest.is_none_or(|cur| rt < cur) {
+                            earliest = Some(rt);
+                        }
+                    }
+                }
+            }
+        }
     }
-    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let res = val.get("chart")?.get("result")?.get(0)?;
-    let meta = res.get("meta")?;
-    let price = meta.get("regularMarketPrice")?.as_f64()?;
-    let prev = meta
-        .get("chartPreviousClose")
-        .or_else(|| meta.get("previousClose"))
-        .and_then(|v| v.as_f64())
-        .unwrap_or(price);
-    let change_pct = if prev > 0.0 {
-        (price - prev) / prev * 100.0
+    earliest
+}
+
+fn ai_quota_has_any_reset(snap: &crate::ai_quota::AiQuotaSnapshot) -> bool {
+    snap.selected_agents.iter().any(|id| {
+        snap.entries.get(id).is_some_and(|info| {
+            matches!(
+                &info.status,
+                crate::ai_quota::AgentQuotaStatus::Active { primary, secondary, .. }
+                if primary.reset_at.is_some() || secondary.as_ref().is_some_and(|s| s.reset_at.is_some())
+            )
+        })
+    })
+}
+
+fn build_liquid_quota_bar(
+    remaining_pct: f64,
+    unlimited: bool,
+    compact: bool,
+    render_style: Rc<Cell<WidgetRenderStyle>>,
+) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::new();
+    let bar_h = if compact { 6 } else { 7 };
+    area.set_content_height(bar_h);
+    area.set_hexpand(true);
+    area.set_valign(gtk::Align::Center);
+
+    let pct = if unlimited {
+        100.0
+    } else if remaining_pct.is_finite() {
+        remaining_pct.clamp(0.0, 100.0)
     } else {
         0.0
     };
-    let series: Vec<f64> = res
-        .get("indicators")
-        .and_then(|i| i.get("quote"))
-        .and_then(|q| q.get(0))
-        .and_then(|q| q.get("close"))
-        .and_then(|c| c.as_array())
-        .map(|arr| arr.iter().filter_map(|v| v.as_f64()).collect())
-        .unwrap_or_default();
-    Some(StockQuote {
-        symbol: symbol.to_string(),
-        price,
-        change_pct,
-        series,
-    })
+
+    area.set_draw_func(move |_da, cr, w, h| {
+        let wf = w as f64;
+        let hf = h as f64;
+        if wf < 8.0 || hf < 4.0 {
+            return;
+        }
+        let st = render_style.get();
+        let is_light = st.mode == ringo_ipc::AppearanceMode::Light;
+        let bh = (bar_h as f64).min(hf);
+        let y0 = (hf - bh) * 0.5;
+        let r = bh * 0.5;
+
+        let _ = cr.save();
+        if is_light {
+            let a = if st.high_contrast { 0.24 } else { 0.13 };
+            cr.set_source_rgba(0.0, 0.0, 0.0, a);
+        } else {
+            let a = if st.high_contrast { 0.30 } else { 0.16 };
+            cr.set_source_rgba(1.0, 1.0, 1.0, a);
+        }
+        crate::glass::rounded_rect_path(cr, 0.0, y0, wf, bh, r);
+        let _ = cr.fill();
+
+        let fill_w = if unlimited {
+            wf
+        } else if pct <= 0.0 {
+            0.0
+        } else {
+            (wf * (pct / 100.0)).max(bh).min(wf)
+        };
+        if fill_w > 0.5 {
+            let (fr, fg, fb) = if unlimited {
+                (
+                    f64::from(st.accent_rgb[0]) / 255.0,
+                    f64::from(st.accent_rgb[1]) / 255.0,
+                    f64::from(st.accent_rgb[2]) / 255.0,
+                )
+            } else if pct >= 50.0 {
+                if is_light {
+                    (0.14, 0.72, 0.31)
+                } else {
+                    (0.19, 0.82, 0.35)
+                }
+            } else if pct >= 20.0 {
+                if is_light {
+                    (0.88, 0.52, 0.02)
+                } else {
+                    (1.00, 0.62, 0.04)
+                }
+            } else if is_light {
+                (0.86, 0.21, 0.18)
+            } else {
+                (1.00, 0.27, 0.23)
+            };
+            cr.set_source_rgba(fr, fg, fb, 0.96);
+            crate::glass::rounded_rect_path(cr, 0.0, y0, fill_w, bh, r);
+            let _ = cr.fill();
+
+            if fill_w > 4.0 && bh >= 5.0 {
+                cr.set_source_rgba(1.0, 1.0, 1.0, if is_light { 0.28 } else { 0.22 });
+                crate::glass::rounded_rect_path(cr, 1.0, y0 + 0.5, fill_w - 2.0, 1.5, 0.75);
+                let _ = cr.fill();
+            }
+        }
+        let _ = cr.restore();
+    });
+
+    area
+}
+
+pub(crate) fn build_quota_bar_widget(
+    remaining_pct: f64,
+    unlimited: bool,
+    compact: bool,
+    render_style: &Rc<Cell<WidgetRenderStyle>>,
+) -> gtk::Widget {
+    if render_style.get().pixel_art {
+        pixel_widgets::build_pixel_quota_bar(
+            remaining_pct,
+            unlimited,
+            compact,
+            Rc::clone(render_style),
+        )
+        .upcast()
+    } else {
+        build_liquid_quota_bar(remaining_pct, unlimited, compact, Rc::clone(render_style)).upcast()
+    }
+}
+
+pub(crate) fn build_agent_badge_widget(
+    agent_id: &str,
+    render_style: &Rc<Cell<WidgetRenderStyle>>,
+) -> gtk::Widget {
+    if render_style.get().pixel_art {
+        pixel_widgets::build_pixel_agent_badge(agent_id, Rc::clone(render_style)).upcast()
+    } else {
+        let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        dot.add_css_class("ringo-aiq-dot");
+        let cls = match agent_id {
+            "antigravity-gemini" => "agy-gem",
+            "antigravity-3p" => "agy-3p",
+            "codex" => "codex",
+            "claude-code" => "claude",
+            "opencode" => "opencode",
+            _ => "opencode",
+        };
+        dot.add_css_class(cls);
+        dot.set_valign(gtk::Align::Center);
+        dot.upcast()
+    }
+}
+
+fn build_ai_quota_tooltip(
+    agent_id: &str,
+    info: Option<&crate::ai_quota::AgentQuotaInfo>,
+    now_utc: chrono::DateTime<Utc>,
+) -> String {
+    let (name, sub, _) = crate::ai_quota::display_labels_for(agent_id);
+    let Some(info) = info else {
+        return format!("{name} ({sub})\n状態取得中…");
+    };
+    let mut lines = vec![format!("{name} ({sub})")];
+    match &info.status {
+        crate::ai_quota::AgentQuotaStatus::Active {
+            primary,
+            secondary,
+            plan,
+            credits_note,
+            detail_note,
+            is_estimate,
+            stale,
+        } => {
+            if let Some(p) = plan {
+                lines.push(format!("プラン: {p}"));
+            }
+            for b in std::iter::once(primary).chain(secondary.iter()) {
+                let used = (100.0 - b.remaining_pct).clamp(0.0, 100.0);
+                let mut row = format!(
+                    "{}: 残り {:.1}% (使用 {:.1}%)",
+                    b.label, b.remaining_pct, used
+                );
+                if let Some(rt) = b.reset_at {
+                    let local_dt = rt.with_timezone(&Local);
+                    let cd = crate::ai_quota::format_reset_countdown(rt, now_utc);
+                    row.push_str(&format!(
+                        " · リセット {} ({cd})",
+                        local_dt.format("%m/%d %H:%M")
+                    ));
+                }
+                lines.push(row);
+            }
+            if let Some(c) = credits_note {
+                lines.push(c.clone());
+            }
+            if let Some(d) = detail_note {
+                lines.push(d.clone());
+            }
+            if *is_estimate {
+                lines.push("※ ローカル推定値".to_string());
+            }
+            if *stale {
+                lines.push("※ 取得エラーのため前回値を表示".to_string());
+            }
+        }
+        crate::ai_quota::AgentQuotaStatus::Unlimited { label, detail, .. } => {
+            lines.push(format!("{label} — {detail}"));
+        }
+        crate::ai_quota::AgentQuotaStatus::Informational { summary } => {
+            lines.push(summary.clone());
+        }
+        crate::ai_quota::AgentQuotaStatus::Idle { plan, detail } => {
+            if let Some(p) = plan {
+                lines.push(format!("プラン: {p}"));
+            }
+            lines.push(detail.clone());
+        }
+        crate::ai_quota::AgentQuotaStatus::NotLoggedIn { hint } => {
+            lines.push(format!("未ログイン — 端末で `{hint}` を実行してください"));
+        }
+        crate::ai_quota::AgentQuotaStatus::NotInstalled => {
+            lines.push("CLI がインストールされていません".to_string());
+        }
+        crate::ai_quota::AgentQuotaStatus::Error { message } => {
+            lines.push(format!("取得エラー: {message}"));
+        }
+    }
+    lines.push(format!("取得 {}", info.fetched_at.format("%H:%M:%S")));
+    lines.join("\n")
+}
+
+fn make_aiq_status_pill(text: &str, tone: &str) -> gtk::Label {
+    let lbl = gtk::Label::new(Some(text));
+    lbl.add_css_class("ringo-aiq-status-pill");
+    if !tone.is_empty() {
+        lbl.add_css_class(tone);
+    }
+    lbl.set_valign(gtk::Align::Center);
+    lbl.set_xalign(1.0);
+    lbl
+}
+
+fn update_ai_quota_card_ui(
+    rows: &gtk::Box,
+    live_dot: &gtk::Box,
+    live_time: &gtk::Label,
+    size: &str,
+    render_style: &Rc<Cell<WidgetRenderStyle>>,
+    snap: &crate::ai_quota::AiQuotaSnapshot,
+) {
+    let fmt = if size == "small" { "%H:%M" } else { "%H:%M:%S" };
+    let (cls, label) = if snap.fetching {
+        (
+            "syncing",
+            snap.last_updated
+                .map(|t| t.format(fmt).to_string())
+                .unwrap_or_else(|| "同期中…".to_string()),
+        )
+    } else if snap.any_error && snap.last_updated.is_none() {
+        ("offline", "エラー".to_string())
+    } else if let Some(t) = snap.last_updated {
+        (
+            if snap.any_error { "syncing" } else { "live" },
+            t.format(fmt).to_string(),
+        )
+    } else {
+        ("syncing", "同期中…".to_string())
+    };
+    sync_status_dot_and_label(live_dot, live_time, cls, &label);
+
+    populate_ai_quota_rows(rows, size, snap, render_style);
+}
+
+pub(crate) fn populate_ai_quota_rows(
+    rows: &gtk::Box,
+    size: &str,
+    snap: &crate::ai_quota::AiQuotaSnapshot,
+    render_style: &Rc<Cell<WidgetRenderStyle>>,
+) {
+    while let Some(c) = rows.first_child() {
+        rows.remove(&c);
+    }
+
+    let max_agents = match size {
+        "large" => 5,
+        "medium" => 3,
+        _ => 2,
+    };
+    let agents: Vec<&String> = snap.selected_agents.iter().take(max_agents).collect();
+    if agents.is_empty() {
+        let empty = gtk::Label::new(Some("エージェント未選択"));
+        empty.add_css_class("ringo-widget-caption");
+        empty.set_xalign(0.0);
+        rows.append(&empty);
+        return;
+    }
+
+    let now_utc = Utc::now();
+    let dense = size == "large" && agents.len() >= 5;
+    rows.set_spacing(match size {
+        "large" => if dense { 3 } else { 4 },
+        "medium" => 4,
+        _ => 6,
+    });
+
+    for id in agents {
+        let spec = crate::ai_quota::find_agent(id);
+        let info = snap.entries.get(id.as_str());
+        let tooltip = build_ai_quota_tooltip(id, info, now_utc);
+
+        match size {
+            "small" => {
+                let item_box = gtk::Box::new(gtk::Orientation::Vertical, 3);
+                item_box.add_css_class("ringo-aiq-row");
+
+                let top = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+                let name_txt = spec.map(|s| s.short_name).unwrap_or(id.as_str());
+                let name_lbl = gtk::Label::new(Some(name_txt));
+                name_lbl.add_css_class("ringo-aiq-name");
+                name_lbl.add_css_class("small");
+                name_lbl.set_xalign(0.0);
+                name_lbl.set_hexpand(true);
+                name_lbl.set_ellipsize(pango::EllipsizeMode::End);
+                top.append(&name_lbl);
+
+                let (bar_pct, bar_unlimited) = match info.map(|i| &i.status) {
+                    Some(crate::ai_quota::AgentQuotaStatus::Active {
+                        primary,
+                        secondary,
+                        stale,
+                        ..
+                    }) => {
+                        let tight = crate::ai_quota::tightest_bucket(primary, secondary.as_ref());
+                        let tag = gtk::Label::new(Some(&tight.short_tag));
+                        tag.add_css_class("ringo-aiq-tag");
+                        top.append(&tag);
+
+                        let pct_txt = if *stale {
+                            format!("~{:.0}%", tight.remaining_pct)
+                        } else {
+                            format!("{:.0}%", tight.remaining_pct)
+                        };
+                        let pct = gtk::Label::new(Some(&pct_txt));
+                        pct.add_css_class("ringo-aiq-pct");
+                        pct.add_css_class(
+                            crate::ai_quota::QuotaTier::from_remaining_pct(tight.remaining_pct)
+                                .css_class(),
+                        );
+                        pct.set_xalign(1.0);
+                        top.append(&pct);
+                        (tight.remaining_pct, false)
+                    }
+                    Some(crate::ai_quota::AgentQuotaStatus::Unlimited { .. }) => {
+                        let inf = gtk::Label::new(Some("∞"));
+                        inf.add_css_class("ringo-aiq-pct");
+                        inf.add_css_class("unlimited");
+                        top.append(&inf);
+                        (100.0, true)
+                    }
+                    Some(crate::ai_quota::AgentQuotaStatus::Informational { .. }) => {
+                        top.append(&make_aiq_status_pill("共有", ""));
+                        (0.0, false)
+                    }
+                    Some(crate::ai_quota::AgentQuotaStatus::Idle { .. }) => {
+                        top.append(&make_aiq_status_pill("待機", ""));
+                        (0.0, false)
+                    }
+                    Some(crate::ai_quota::AgentQuotaStatus::NotLoggedIn { .. }) => {
+                        top.append(&make_aiq_status_pill("未接続", "warn"));
+                        (0.0, false)
+                    }
+                    Some(crate::ai_quota::AgentQuotaStatus::NotInstalled) => {
+                        top.append(&make_aiq_status_pill("未導入", ""));
+                        (0.0, false)
+                    }
+                    Some(crate::ai_quota::AgentQuotaStatus::Error { .. }) => {
+                        top.append(&make_aiq_status_pill("エラー", "crit"));
+                        (0.0, false)
+                    }
+                    None => {
+                        let ph = gtk::Label::new(Some(if snap.fetching { "…" } else { "—" }));
+                        ph.add_css_class("ringo-widget-caption");
+                        top.append(&ph);
+                        (0.0, false)
+                    }
+                };
+
+                item_box.append(&top);
+                item_box.append(&build_quota_bar_widget(
+                    bar_pct,
+                    bar_unlimited,
+                    true,
+                    render_style,
+                ));
+                item_box.set_tooltip_text(Some(&tooltip));
+                rows.append(&item_box);
+            }
+            "medium" => {
+                let item_box = gtk::Box::new(gtk::Orientation::Vertical, 3);
+                item_box.add_css_class("ringo-aiq-row");
+
+                let top = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+                top.append(&build_agent_badge_widget(id, render_style));
+
+                let name_txt = spec.map(|s| s.name).unwrap_or(id.as_str());
+                let name_lbl = gtk::Label::new(Some(name_txt));
+                name_lbl.add_css_class("ringo-aiq-name");
+                name_lbl.set_xalign(0.0);
+                name_lbl.set_hexpand(true);
+                name_lbl.set_ellipsize(pango::EllipsizeMode::End);
+                top.append(&name_lbl);
+
+                let (bar_pct, bar_unlimited) = match info.map(|i| &i.status) {
+                    Some(crate::ai_quota::AgentQuotaStatus::Active {
+                        primary,
+                        secondary,
+                        is_estimate,
+                        stale,
+                        ..
+                    }) => {
+                        if let Some(sec) = secondary {
+                            let sec_lbl = gtk::Label::new(Some(&format!(
+                                "{}{:.0}%",
+                                sec.short_tag, sec.remaining_pct
+                            )));
+                            sec_lbl.add_css_class("ringo-aiq-tag");
+                            let sec_tier =
+                                crate::ai_quota::QuotaTier::from_remaining_pct(sec.remaining_pct);
+                            if sec_tier != crate::ai_quota::QuotaTier::Healthy {
+                                sec_lbl.add_css_class(sec_tier.css_class());
+                            }
+                            top.append(&sec_lbl);
+                        } else {
+                            let win_lbl = gtk::Label::new(Some(&primary.short_tag));
+                            win_lbl.add_css_class("ringo-aiq-tag");
+                            top.append(&win_lbl);
+                        }
+
+                        if let Some(rt) =
+                            primary.reset_at.or_else(|| secondary.as_ref().and_then(|s| s.reset_at))
+                        {
+                            let cd = gtk::Label::new(Some(&format!(
+                                "↻{}",
+                                crate::ai_quota::format_reset_countdown(rt, now_utc)
+                            )));
+                            cd.add_css_class("ringo-aiq-reset");
+                            top.append(&cd);
+                        }
+
+                        let mut pct_txt = format!("{:.0}%", primary.remaining_pct);
+                        if *stale || *is_estimate {
+                            pct_txt.insert(0, '~');
+                        }
+                        let pct = gtk::Label::new(Some(&pct_txt));
+                        pct.add_css_class("ringo-aiq-pct");
+                        pct.add_css_class(
+                            crate::ai_quota::QuotaTier::from_remaining_pct(primary.remaining_pct)
+                                .css_class(),
+                        );
+                        pct.set_xalign(1.0);
+                        top.append(&pct);
+                        (primary.remaining_pct, false)
+                    }
+                    Some(crate::ai_quota::AgentQuotaStatus::Unlimited { label, detail, .. }) => {
+                        let sub = gtk::Label::new(Some(detail));
+                        sub.add_css_class("ringo-aiq-sub");
+                        sub.set_ellipsize(pango::EllipsizeMode::End);
+                        top.append(&sub);
+                        let inf = gtk::Label::new(Some(label));
+                        inf.add_css_class("ringo-aiq-pct");
+                        inf.add_css_class("unlimited");
+                        top.append(&inf);
+                        (100.0, true)
+                    }
+                    Some(crate::ai_quota::AgentQuotaStatus::Informational { summary }) => {
+                        let sub = gtk::Label::new(Some(summary));
+                        sub.add_css_class("ringo-aiq-sub");
+                        sub.set_ellipsize(pango::EllipsizeMode::End);
+                        top.append(&sub);
+                        top.append(&make_aiq_status_pill("情報", ""));
+                        (0.0, false)
+                    }
+                    Some(crate::ai_quota::AgentQuotaStatus::Idle { detail, .. }) => {
+                        let sub = gtk::Label::new(Some(detail));
+                        sub.add_css_class("ringo-aiq-sub");
+                        sub.set_ellipsize(pango::EllipsizeMode::End);
+                        top.append(&sub);
+                        top.append(&make_aiq_status_pill("待機", ""));
+                        (0.0, false)
+                    }
+                    Some(crate::ai_quota::AgentQuotaStatus::NotLoggedIn { hint }) => {
+                        let sub = gtk::Label::new(Some(hint));
+                        sub.add_css_class("ringo-aiq-sub");
+                        sub.set_ellipsize(pango::EllipsizeMode::End);
+                        top.append(&sub);
+                        top.append(&make_aiq_status_pill("未ログイン", "warn"));
+                        (0.0, false)
+                    }
+                    Some(crate::ai_quota::AgentQuotaStatus::NotInstalled) => {
+                        top.append(&make_aiq_status_pill("未導入", ""));
+                        (0.0, false)
+                    }
+                    Some(crate::ai_quota::AgentQuotaStatus::Error { message }) => {
+                        let sub = gtk::Label::new(Some(message));
+                        sub.add_css_class("ringo-aiq-sub");
+                        sub.set_ellipsize(pango::EllipsizeMode::End);
+                        top.append(&sub);
+                        top.append(&make_aiq_status_pill("エラー", "crit"));
+                        (0.0, false)
+                    }
+                    None => {
+                        let ph = gtk::Label::new(Some(if snap.fetching { "取得中…" } else { "—" }));
+                        ph.add_css_class("ringo-widget-caption");
+                        top.append(&ph);
+                        (0.0, false)
+                    }
+                };
+
+                item_box.append(&top);
+                item_box.append(&build_quota_bar_widget(
+                    bar_pct,
+                    bar_unlimited,
+                    true,
+                    render_style,
+                ));
+                item_box.set_tooltip_text(Some(&tooltip));
+                rows.append(&item_box);
+            }
+            _ => {
+                // "large" (352x352): structured tile with per-bucket bars & countdowns
+                let tile = gtk::Box::new(gtk::Orientation::Vertical, if dense { 1 } else { 2 });
+                tile.add_css_class("ringo-aiq-item");
+                if dense {
+                    tile.add_css_class("dense");
+                }
+
+                let top = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+                top.append(&build_agent_badge_widget(id, render_style));
+
+                let name_txt = spec.map(|s| s.name).unwrap_or(id.as_str());
+                let name_lbl = gtk::Label::new(Some(name_txt));
+                name_lbl.add_css_class("ringo-aiq-name");
+                name_lbl.set_xalign(0.0);
+                name_lbl.set_ellipsize(pango::EllipsizeMode::End);
+                top.append(&name_lbl);
+
+                let tag_text = match info.map(|i| &i.status) {
+                    Some(crate::ai_quota::AgentQuotaStatus::Active { plan: Some(p), .. })
+                    | Some(crate::ai_quota::AgentQuotaStatus::Idle { plan: Some(p), .. }) => {
+                        p.as_str()
+                    }
+                    _ => spec.map(|s| s.sub_label).unwrap_or(""),
+                };
+                if !tag_text.is_empty() {
+                    let plan_lbl = gtk::Label::new(Some(tag_text));
+                    plan_lbl.add_css_class("ringo-aiq-tag");
+                    top.append(&plan_lbl);
+                }
+
+                let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                spacer.set_hexpand(true);
+                top.append(&spacer);
+
+                match info.map(|i| &i.status) {
+                    Some(crate::ai_quota::AgentQuotaStatus::Active {
+                        primary,
+                        secondary,
+                        credits_note,
+                        detail_note,
+                        is_estimate,
+                        stale,
+                        ..
+                    }) => {
+                        if *stale {
+                            top.append(&make_aiq_status_pill("前回値", "warn"));
+                        } else if *is_estimate {
+                            top.append(&make_aiq_status_pill("推定", ""));
+                        } else if let Some(note) = credits_note.as_ref().or(detail_note.as_ref()) {
+                            let note_lbl = gtk::Label::new(Some(note));
+                            note_lbl.add_css_class("ringo-aiq-sub");
+                            note_lbl.set_ellipsize(pango::EllipsizeMode::End);
+                            note_lbl.set_max_width_chars(22);
+                            top.append(&note_lbl);
+                        }
+                        tile.append(&top);
+
+                        for b in std::iter::once(primary).chain(secondary.iter()) {
+                            let brow = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                            let blbl = gtk::Label::new(Some(&b.label));
+                            blbl.add_css_class("ringo-aiq-bucket-lbl");
+                            blbl.set_xalign(0.0);
+                            blbl.set_width_chars(5);
+                            brow.append(&blbl);
+
+                            brow.append(&build_quota_bar_widget(
+                                b.remaining_pct,
+                                false,
+                                dense,
+                                render_style,
+                            ));
+
+                            let pct = gtk::Label::new(Some(&format!("{:.0}%", b.remaining_pct)));
+                            pct.add_css_class("ringo-aiq-pct");
+                            pct.add_css_class(
+                                crate::ai_quota::QuotaTier::from_remaining_pct(b.remaining_pct)
+                                    .css_class(),
+                            );
+                            pct.set_xalign(1.0);
+                            pct.set_width_chars(4);
+                            brow.append(&pct);
+
+                            let cd_txt = b
+                                .reset_at
+                                .map(|rt| {
+                                    format!(
+                                        "↻{}",
+                                        crate::ai_quota::format_reset_countdown(rt, now_utc)
+                                    )
+                                })
+                                .unwrap_or_else(|| "—".to_string());
+                            let cd = gtk::Label::new(Some(&cd_txt));
+                            cd.add_css_class("ringo-aiq-reset");
+                            cd.set_xalign(1.0);
+                            cd.set_width_chars(6);
+                            brow.append(&cd);
+
+                            tile.append(&brow);
+                        }
+                    }
+                    Some(crate::ai_quota::AgentQuotaStatus::Unlimited { label, detail, .. }) => {
+                        let inf = gtk::Label::new(Some(label));
+                        inf.add_css_class("ringo-aiq-pct");
+                        inf.add_css_class("unlimited");
+                        top.append(&inf);
+                        tile.append(&top);
+
+                        let brow = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                        let sub = gtk::Label::new(Some(detail));
+                        sub.add_css_class("ringo-aiq-sub");
+                        sub.set_xalign(0.0);
+                        sub.set_ellipsize(pango::EllipsizeMode::End);
+                        brow.append(&sub);
+                        brow.append(&build_quota_bar_widget(100.0, true, dense, render_style));
+                        tile.append(&brow);
+                    }
+                    Some(crate::ai_quota::AgentQuotaStatus::Informational { summary }) => {
+                        top.append(&make_aiq_status_pill("情報", ""));
+                        tile.append(&top);
+                        let sub = gtk::Label::new(Some(summary));
+                        sub.add_css_class("ringo-aiq-sub");
+                        sub.set_xalign(0.0);
+                        sub.set_ellipsize(pango::EllipsizeMode::End);
+                        tile.append(&sub);
+                    }
+                    Some(crate::ai_quota::AgentQuotaStatus::Idle { detail, .. }) => {
+                        top.append(&make_aiq_status_pill("待機中", ""));
+                        tile.append(&top);
+                        let sub = gtk::Label::new(Some(detail));
+                        sub.add_css_class("ringo-aiq-sub");
+                        sub.set_xalign(0.0);
+                        sub.set_ellipsize(pango::EllipsizeMode::End);
+                        tile.append(&sub);
+                    }
+                    Some(crate::ai_quota::AgentQuotaStatus::NotLoggedIn { hint }) => {
+                        top.append(&make_aiq_status_pill("未ログイン", "warn"));
+                        tile.append(&top);
+                        let sub = gtk::Label::new(Some(&format!("端末で `{hint}` を実行")));
+                        sub.add_css_class("ringo-aiq-sub");
+                        sub.set_xalign(0.0);
+                        sub.set_ellipsize(pango::EllipsizeMode::End);
+                        tile.append(&sub);
+                    }
+                    Some(crate::ai_quota::AgentQuotaStatus::NotInstalled) => {
+                        top.append(&make_aiq_status_pill("未導入", ""));
+                        tile.append(&top);
+                        let sub = gtk::Label::new(Some("CLI が見つかりません"));
+                        sub.add_css_class("ringo-aiq-sub");
+                        sub.set_xalign(0.0);
+                        tile.append(&sub);
+                    }
+                    Some(crate::ai_quota::AgentQuotaStatus::Error { message }) => {
+                        top.append(&make_aiq_status_pill("エラー", "crit"));
+                        tile.append(&top);
+                        let sub = gtk::Label::new(Some(message));
+                        sub.add_css_class("ringo-aiq-sub");
+                        sub.set_xalign(0.0);
+                        sub.set_ellipsize(pango::EllipsizeMode::End);
+                        tile.append(&sub);
+                    }
+                    None => {
+                        let ph = gtk::Label::new(Some(if snap.fetching { "取得中…" } else { "—" }));
+                        ph.add_css_class("ringo-widget-caption");
+                        top.append(&ph);
+                        tile.append(&top);
+                    }
+                }
+
+                tile.set_tooltip_text(Some(&tooltip));
+                rows.append(&tile);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3244,6 +4349,8 @@ fn is_interactive_descendant(picked: &gtk::Widget, root: &gtk::Widget) -> bool {
             || w.is::<gtk::Scale>()
             || w.is::<gtk::Editable>()
             || w.has_css_class("ringo-launcher-interactive")
+            || w.has_css_class("ringo-graph-interactive")
+            || w.has_css_class("ringo-ipod-interactive")
             || w.has_css_class("ringo-widget-resize-handle")
         {
             return true;
@@ -3318,6 +4425,8 @@ fn start_widget_anim_tick(
 
         let mut launcher_updates: Vec<(crate::app_launcher_widget::AppLauncherHandle, f64, f64, bool)> =
             Vec::new();
+        let mut mgraph_updates: Vec<(crate::memory_graph_widget::MemoryGraphHandle, f64, f64, bool)> =
+            Vec::new();
         let mut any_card_active = false;
         let mut launcher_settled = false;
 
@@ -3336,7 +4445,7 @@ fn start_widget_anim_tick(
                     card.applied_w = iw;
                     card.applied_h = ih;
                     card.frame.set_size_request(iw, ih);
-                    if card.kind != "app-launcher" {
+                    if !is_freely_resizable_widget(&card.kind) {
                         card.card_box.set_size_request(iw, ih);
                     }
                 }
@@ -3346,6 +4455,9 @@ fn start_widget_anim_tick(
                 let finished_resizing = !still_going && !is_dragged_card;
                 if let Some(ref handle) = card.launcher {
                     launcher_updates.push((handle.clone(), cw, ch, finished_resizing));
+                }
+                if let Some(ref handle) = card.memory_graph {
+                    mgraph_updates.push((handle.clone(), cw, ch, finished_resizing));
                 }
 
                 if still_going {
@@ -3369,6 +4481,12 @@ fn start_widget_anim_tick(
         // `cards_ref` is dropped here before touching `launcher` or `guide_state`.
         for (handle, cw, ch, finished_resizing) in launcher_updates {
             handle.set_frame_size(cw, ch, anim_enabled);
+            if finished_resizing {
+                handle.set_resizing(false);
+            }
+        }
+        for (handle, cw, ch, finished_resizing) in mgraph_updates {
+            handle.set_frame_size(cw, ch);
             if finished_resizing {
                 handle.set_resizing(false);
             }
@@ -3414,6 +4532,7 @@ impl WidgetsWindow {
         mon_snap: Option<&MonitorSnapshot>,
         layout: &[WidgetItem],
         zones: &[String],
+        stock_symbols: &[String],
         weather_location: &WeatherLocation,
         dock_fixed: bool,
         glass_cache: GlassBackdropCache,
@@ -3470,7 +4589,9 @@ impl WidgetsWindow {
             let desk_draw = desktop.clone();
             let rs_guide = Rc::clone(&render_style_cell);
             guide_area.set_draw_func(move |_, cr, w, h| {
-                let st = gs_draw.borrow();
+                let Ok(st) = gs_draw.try_borrow() else {
+                    return;
+                };
                 if st.snap_rect.is_none() && st.v_lines.is_empty() && st.h_lines.is_empty() {
                     return;
                 }
@@ -3555,54 +4676,70 @@ impl WidgetsWindow {
                     gesture.set_state(gtk::EventSequenceState::Denied);
                     return;
                 };
-                let cards_ref = cards_b.borrow();
-                let Some(card_idx) = find_card_index_for_picked(&cards_ref, &picked) else {
-                    gesture.set_state(gtk::EventSequenceState::Denied);
-                    return;
+                let pending_drag = {
+                    let Ok(cards_ref) = cards_b.try_borrow() else {
+                        return;
+                    };
+                    if let Some(card_idx) = find_card_index_for_picked(&cards_ref, &picked) {
+                        let card = &cards_ref[card_idx];
+                        let resize_edge =
+                            resize_edge_for_descendant(&picked, card.frame.upcast_ref());
+                        if resize_edge.is_none()
+                            && is_interactive_descendant(&picked, card.frame.upcast_ref())
+                        {
+                            None
+                        } else {
+                            let (orig_px, orig_py, orig_w, orig_h) = card.spring.current_rect();
+                            let sibling_rects: Vec<(f64, f64, f64, f64)> = cards_ref
+                                .iter()
+                                .enumerate()
+                                .filter(|&(i, _)| i != card_idx)
+                                .map(|(_, c)| c.spring.target_rect())
+                                .collect();
+                            let item = WidgetItem {
+                                id: card.id.clone(),
+                                kind: card.kind.clone(),
+                                size: card.size.clone(),
+                                monitor: 0,
+                                x: 0.0,
+                                y: 0.0,
+                                width: Some(card.width),
+                                height: Some(card.height),
+                            };
+                            Some(ActiveWidgetDrag {
+                                mode: match resize_edge {
+                                    Some(edge) => WidgetDragMode::Resize(edge),
+                                    None => WidgetDragMode::Move,
+                                },
+                                item,
+                                frame: card.frame.clone(),
+                                card_box: card.card_box.clone(),
+                                backdrop: card.backdrop.clone(),
+                                pos: Rc::clone(&card.pos),
+                                orig_px,
+                                orig_py,
+                                orig_w,
+                                orig_h,
+                                sibling_rects,
+                                launcher: card.launcher.clone(),
+                                memory_graph: card.memory_graph.clone(),
+                                active: false,
+                            })
+                        }
+                    } else {
+                        None
+                    }
                 };
-                let card = &cards_ref[card_idx];
-                let resize_edge = resize_edge_for_descendant(&picked, card.frame.upcast_ref());
-                if resize_edge.is_none()
-                    && is_interactive_descendant(&picked, card.frame.upcast_ref())
-                {
-                    gesture.set_state(gtk::EventSequenceState::Denied);
-                    return;
+                match pending_drag {
+                    Some(active) => {
+                        if let Ok(mut d) = drag_b.try_borrow_mut() {
+                            *d = Some(active);
+                        }
+                    }
+                    None => {
+                        gesture.set_state(gtk::EventSequenceState::Denied);
+                    }
                 }
-                let (orig_px, orig_py, orig_w, orig_h) = card.spring.current_rect();
-                let sibling_rects: Vec<(f64, f64, f64, f64)> = cards_ref
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, _)| i != card_idx)
-                    .map(|(_, c)| c.spring.target_rect())
-                    .collect();
-                let item = WidgetItem {
-                    id: card.id.clone(),
-                    kind: card.kind.clone(),
-                    size: card.size.clone(),
-                    monitor: 0,
-                    x: 0.0,
-                    y: 0.0,
-                    width: Some(card.width),
-                    height: Some(card.height),
-                };
-                *drag_b.borrow_mut() = Some(ActiveWidgetDrag {
-                    mode: match resize_edge {
-                        Some(edge) => WidgetDragMode::Resize(edge),
-                        None => WidgetDragMode::Move,
-                    },
-                    item,
-                    frame: card.frame.clone(),
-                    card_box: card.card_box.clone(),
-                    backdrop: card.backdrop.clone(),
-                    pos: Rc::clone(&card.pos),
-                    orig_px,
-                    orig_py,
-                    orig_w,
-                    orig_h,
-                    sibling_rects,
-                    launcher: card.launcher.clone(),
-                    active: false,
-                });
             });
         }
         {
@@ -3625,7 +4762,7 @@ impl WidgetsWindow {
                         id: String,
                         frame: gtk::Overlay,
                         pos: Rc<Cell<(f64, f64)>>,
-                        backdrop: gtk::DrawingArea,
+                        backdrop: GlassBackdropWidget,
                         nx: f64,
                         ny: f64,
                         w: f64,
@@ -3639,8 +4776,9 @@ impl WidgetsWindow {
                         frame: gtk::Overlay,
                         card_box: gtk::Box,
                         pos: Rc<Cell<(f64, f64)>>,
-                        backdrop: gtk::DrawingArea,
+                        backdrop: GlassBackdropWidget,
                         launcher: Option<crate::app_launcher_widget::AppLauncherHandle>,
+                        memory_graph: Option<crate::memory_graph_widget::MemoryGraphHandle>,
                         vis_rect: (f64, f64, f64, f64),
                         snap_rect: (f64, f64, f64, f64),
                         label: String,
@@ -3649,9 +4787,18 @@ impl WidgetsWindow {
                     },
                 }
 
-                let mut newly_resizing: Option<crate::app_launcher_widget::AppLauncherHandle> = None;
-                let step = {
-                    let mut guard = drag_u.borrow_mut();
+                struct ActivationUi {
+                    frame: gtk::Overlay,
+                    card_box: gtk::Box,
+                    mode: WidgetDragMode,
+                    launcher: Option<crate::app_launcher_widget::AppLauncherHandle>,
+                    memory_graph: Option<crate::memory_graph_widget::MemoryGraphHandle>,
+                }
+
+                let newly_activated: Option<ActivationUi> = {
+                    let Ok(mut guard) = drag_u.try_borrow_mut() else {
+                        return;
+                    };
                     let Some(st) = guard.as_mut() else {
                         return;
                     };
@@ -3665,26 +4812,60 @@ impl WidgetsWindow {
                             return;
                         }
                         st.active = true;
-                        gesture.set_state(gtk::EventSequenceState::Claimed);
-                        desk_u.close_menu();
-                        if let Some(last) = canvas_u.last_child() {
-                            if last != *st.frame.upcast_ref::<gtk::Widget>() {
-                                st.frame.insert_after(&canvas_u, Some(&last));
-                            }
+                        Some(ActivationUi {
+                            frame: st.frame.clone(),
+                            card_box: st.card_box.clone(),
+                            mode: st.mode,
+                            launcher: st.launcher.clone(),
+                            memory_graph: st.memory_graph.clone(),
+                        })
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(act) = newly_activated {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    desk_u.close_menu();
+                    if let Some(last) = canvas_u.last_child() {
+                        if last != *act.frame.upcast_ref::<gtk::Widget>() {
+                            act.frame.insert_after(&canvas_u, Some(&last));
                         }
-                        st.frame.add_css_class("dragging");
-                        st.card_box.add_css_class("dragging");
-                        if matches!(st.mode, WidgetDragMode::Resize(_)) {
-                            st.frame.add_css_class("resizing");
-                            st.card_box.add_css_class("resizing");
-                            newly_resizing = st.launcher.clone();
+                    }
+                    act.frame.add_css_class("dragging");
+                    act.card_box.add_css_class("dragging");
+                    if matches!(act.mode, WidgetDragMode::Resize(_)) {
+                        act.frame.add_css_class("resizing");
+                        act.card_box.add_css_class("resizing");
+                        if let Some(l) = act.launcher {
+                            l.set_resizing(true);
                         }
-                        let cursor_name = match st.mode {
-                            WidgetDragMode::Resize(edge) => edge.cursor_name(),
-                            WidgetDragMode::Move => "grabbing",
-                        };
-                        st.frame.set_cursor_from_name(Some(cursor_name));
-                        canvas_u.set_cursor_from_name(Some(cursor_name));
+                        if let Some(mg) = act.memory_graph {
+                            mg.set_resizing(true);
+                        }
+                    }
+                    let cursor_name = match act.mode {
+                        WidgetDragMode::Resize(edge) => edge.cursor_name(),
+                        WidgetDragMode::Move => "grabbing",
+                    };
+                    act.frame.set_cursor_from_name(Some(cursor_name));
+                    canvas_u.set_cursor_from_name(Some(cursor_name));
+                }
+
+                let shift = gesture
+                    .current_event_state()
+                    .contains(gdk::ModifierType::SHIFT_MASK);
+                let snap_active = shift || desk_u.widget_auto_align();
+
+                let step = {
+                    let Ok(guard) = drag_u.try_borrow() else {
+                        return;
+                    };
+                    let Some(st) = guard.as_ref() else {
+                        return;
+                    };
+                    if !st.active {
+                        return;
                     }
 
                     let (mw, mh, dock_fixed) = dims_u.get();
@@ -3693,10 +4874,6 @@ impl WidgetsWindow {
                         mh.max(1) as f64,
                         dock_fixed,
                     );
-                    let shift = gesture
-                        .current_event_state()
-                        .contains(gdk::ModifierType::SHIFT_MASK);
-                    let snap_active = shift || desk_u.widget_auto_align();
 
                     match st.mode {
                         WidgetDragMode::Move => {
@@ -3772,25 +4949,32 @@ impl WidgetsWindow {
                                 && (ny - area.top).abs() <= 10.0
                                 && (area.usable_w - nw).abs() <= 10.0
                                 && (area.usable_h - nh).abs() <= 10.0;
-                            let metrics = crate::app_launcher_widget::LauncherGridMetrics::compute(
-                                nw, nh, false,
-                            );
-                            let label = if is_full {
-                                format!(
-                                    "全範囲 ({} × {} · {}×{})",
-                                    nw.round() as i32,
-                                    nh.round() as i32,
-                                    metrics.cols,
-                                    metrics.rows
-                                )
+                            let label = if st.item.kind == "app-launcher" {
+                                let metrics =
+                                    crate::app_launcher_widget::LauncherGridMetrics::compute(
+                                        nw, nh, false,
+                                    );
+                                if is_full {
+                                    format!(
+                                        "全範囲 ({} × {} · {}×{})",
+                                        nw.round() as i32,
+                                        nh.round() as i32,
+                                        metrics.cols,
+                                        metrics.rows
+                                    )
+                                } else {
+                                    format!(
+                                        "{} × {} ({}列×{}行)",
+                                        nw.round() as i32,
+                                        nh.round() as i32,
+                                        metrics.cols,
+                                        metrics.rows
+                                    )
+                                }
+                            } else if is_full {
+                                format!("全範囲 ({} × {})", nw.round() as i32, nh.round() as i32)
                             } else {
-                                format!(
-                                    "{} × {} ({}列×{}行)",
-                                    nw.round() as i32,
-                                    nh.round() as i32,
-                                    metrics.cols,
-                                    metrics.rows
-                                )
+                                format!("{} × {}", nw.round() as i32, nh.round() as i32)
                             };
                             let (v_lines, h_lines) = if snap_grid {
                                 (Vec::new(), Vec::new())
@@ -3804,6 +4988,7 @@ impl WidgetsWindow {
                                 pos: Rc::clone(&st.pos),
                                 backdrop: st.backdrop.clone(),
                                 launcher: st.launcher.clone(),
+                                memory_graph: st.memory_graph.clone(),
                                 vis_rect,
                                 snap_rect,
                                 label,
@@ -3813,10 +4998,6 @@ impl WidgetsWindow {
                         }
                     }
                 };
-
-                if let Some(l) = newly_resizing {
-                    l.set_resizing(true);
-                }
 
                 let anim_enabled = rs_u.get().enable_animations && canvas_u.is_mapped();
                 match step {
@@ -3836,15 +5017,13 @@ impl WidgetsWindow {
                     } => {
                         pos.set((nx, ny));
                         canvas_u.move_(&frame, nx, ny);
-                        {
-                            let mut cards_ref = cards_u.borrow_mut();
+                        if let Ok(mut cards_ref) = cards_u.try_borrow_mut() {
                             if let Some(card) = cards_ref.iter_mut().find(|c| c.id == id) {
                                 card.spring.snap_to(nx, ny, w, h);
                             }
                         }
                         backdrop.queue_draw();
-                        {
-                            let mut gs = guide_u.borrow_mut();
+                        if let Ok(mut gs) = guide_u.try_borrow_mut() {
                             gs.guide_spring = None;
                             gs.size_badge_label = None;
                             gs.size_badge = None;
@@ -3861,6 +5040,7 @@ impl WidgetsWindow {
                         pos,
                         backdrop,
                         launcher,
+                        memory_graph,
                         vis_rect: (vx, vy, vw, vh),
                         snap_rect: (sx, sy, sw, sh),
                         label,
@@ -3868,8 +5048,7 @@ impl WidgetsWindow {
                         h_lines,
                     } => {
                         if anim_enabled {
-                            {
-                                let mut cards_ref = cards_u.borrow_mut();
+                            if let Ok(mut cards_ref) = cards_u.try_borrow_mut() {
                                 if let Some(card) = cards_ref.iter_mut().find(|c| c.id == id) {
                                     card.spring.set_target(
                                         vx,
@@ -3880,8 +5059,7 @@ impl WidgetsWindow {
                                     );
                                 }
                             }
-                            {
-                                let mut gs = guide_u.borrow_mut();
+                            if let Ok(mut gs) = guide_u.try_borrow_mut() {
                                 match gs.guide_spring {
                                     Some(ref mut sp) => {
                                         sp.set_target(sx, sy, sw, sh, WIDGET_GUIDE_SPRING_OMEGA);
@@ -3920,10 +5098,9 @@ impl WidgetsWindow {
                             let isw = sw.round().max(1.0) as i32;
                             let ish = sh.round().max(1.0) as i32;
                             frame.set_size_request(isw, ish);
-                            {
-                                let mut cards_ref = cards_u.borrow_mut();
+                            if let Ok(mut cards_ref) = cards_u.try_borrow_mut() {
                                 if let Some(card) = cards_ref.iter_mut().find(|c| c.id == id) {
-                                    if card.kind != "app-launcher" {
+                                    if !is_freely_resizable_widget(&card.kind) {
                                         card_box.set_size_request(isw, ish);
                                     }
                                     card.applied_w = isw;
@@ -3934,9 +5111,11 @@ impl WidgetsWindow {
                             if let Some(ref l) = launcher {
                                 l.set_frame_size(sw, sh, false);
                             }
+                            if let Some(ref mg) = memory_graph {
+                                mg.set_frame_size(sw, sh);
+                            }
                             backdrop.queue_draw();
-                            {
-                                let mut gs = guide_u.borrow_mut();
+                            if let Ok(mut gs) = guide_u.try_borrow_mut() {
                                 gs.guide_spring = None;
                                 gs.snap_rect = Some((sx, sy, sw, sh));
                                 gs.size_badge_label = Some(label.clone());
@@ -3964,8 +5143,7 @@ impl WidgetsWindow {
             let tick_us_e = Rc::clone(&last_tick_us);
             let ipc_e = ipc.clone();
             widget_drag.connect_drag_end(move |gesture, dx, dy| {
-                {
-                    let mut gs = guide_e.borrow_mut();
+                if let Ok(mut gs) = guide_e.try_borrow_mut() {
                     gs.snap_rect = None;
                     gs.guide_spring = None;
                     gs.size_badge = None;
@@ -3976,7 +5154,7 @@ impl WidgetsWindow {
                 guide_area_e.queue_draw();
                 canvas_e.set_cursor(None);
 
-                let Some(st) = drag_e.borrow_mut().take() else {
+                let Some(st) = drag_e.try_borrow_mut().ok().and_then(|mut d| d.take()) else {
                     return;
                 };
                 st.frame.remove_css_class("dragging");
@@ -3989,6 +5167,9 @@ impl WidgetsWindow {
                         st.card_box.remove_css_class("resizing");
                         if let Some(ref l) = st.launcher {
                             l.set_resizing(false);
+                        }
+                        if let Some(ref mg) = st.memory_graph {
+                            mg.set_resizing(false);
                         }
                     }
                     return;
@@ -4026,33 +5207,36 @@ impl WidgetsWindow {
                             &st.sibling_rects,
                         );
                         let needs_motion = {
-                            let mut cards_ref = cards_e.borrow_mut();
-                            if let Some(card) = cards_ref.iter_mut().find(|c| c.id == st.item.id) {
-                                card.width = fw;
-                                card.height = fh;
-                                card.size = if (fx - area.left).abs() <= 10.0
-                                    && (fy - area.top).abs() <= 10.0
-                                    && (area.usable_w - fw).abs() <= 10.0
-                                    && (area.usable_h - fh).abs() <= 10.0
-                                {
-                                    "full".to_string()
+                            if let Ok(mut cards_ref) = cards_e.try_borrow_mut() {
+                                if let Some(card) = cards_ref.iter_mut().find(|c| c.id == st.item.id) {
+                                    card.width = fw;
+                                    card.height = fh;
+                                    card.size = if (fx - area.left).abs() <= 10.0
+                                        && (fy - area.top).abs() <= 10.0
+                                        && (area.usable_w - fw).abs() <= 10.0
+                                        && (area.usable_h - fh).abs() <= 10.0
+                                    {
+                                        "full".to_string()
+                                    } else {
+                                        "custom".to_string()
+                                    };
+                                    if anim_enabled {
+                                        card.spring.set_target(
+                                            fx,
+                                            fy,
+                                            fw,
+                                            fh,
+                                            WIDGET_RESIZE_SPRING_OMEGA,
+                                        )
+                                    } else {
+                                        card.spring.snap_to(fx, fy, fw, fh);
+                                        let ifw = fw.round().max(1.0) as i32;
+                                        let ifh = fh.round().max(1.0) as i32;
+                                        card.applied_w = ifw;
+                                        card.applied_h = ifh;
+                                        false
+                                    }
                                 } else {
-                                    "custom".to_string()
-                                };
-                                if anim_enabled {
-                                    card.spring.set_target(
-                                        fx,
-                                        fy,
-                                        fw,
-                                        fh,
-                                        WIDGET_RESIZE_SPRING_OMEGA,
-                                    )
-                                } else {
-                                    card.spring.snap_to(fx, fy, fw, fh);
-                                    let ifw = fw.round().max(1.0) as i32;
-                                    let ifh = fh.round().max(1.0) as i32;
-                                    card.applied_w = ifw;
-                                    card.applied_h = ifh;
                                     false
                                 }
                             } else {
@@ -4079,7 +5263,7 @@ impl WidgetsWindow {
                             let ifw = fw.round().max(1.0) as i32;
                             let ifh = fh.round().max(1.0) as i32;
                             st.frame.set_size_request(ifw, ifh);
-                            if st.item.kind != "app-launcher" {
+                            if !is_freely_resizable_widget(&st.item.kind) {
                                 st.card_box.set_size_request(ifw, ifh);
                             }
                             st.frame.remove_css_class("resizing");
@@ -4087,6 +5271,10 @@ impl WidgetsWindow {
                             if let Some(ref l) = st.launcher {
                                 l.set_frame_size(fw, fh, false);
                                 l.set_resizing(false);
+                            }
+                            if let Some(ref mg) = st.memory_graph {
+                                mg.set_frame_size(fw, fh);
+                                mg.set_resizing(false);
                             }
                         }
                         desk_e.handle_widget_resize_rect_finished(&mon_e, &st.item.id, fx, fy, fw, fh);
@@ -4106,8 +5294,7 @@ impl WidgetsWindow {
             let mon_c = monitor_name.clone();
             let ipc_c = ipc.clone();
             widget_drag.connect_cancel(move |_, _| {
-                {
-                    let mut gs = guide_c.borrow_mut();
+                if let Ok(mut gs) = guide_c.try_borrow_mut() {
                     gs.snap_rect = None;
                     gs.guide_spring = None;
                     gs.size_badge = None;
@@ -4118,7 +5305,7 @@ impl WidgetsWindow {
                 guide_area_c.queue_draw();
                 canvas_c.set_cursor(None);
 
-                let Some(st) = drag_c.borrow_mut().take() else {
+                let Some(st) = drag_c.try_borrow_mut().ok().and_then(|mut d| d.take()) else {
                     return;
                 };
                 st.frame.remove_css_class("dragging");
@@ -4130,33 +5317,46 @@ impl WidgetsWindow {
                         WidgetDragMode::Move => {
                             st.pos.set((st.orig_px, st.orig_py));
                             canvas_c.move_(&st.frame, st.orig_px, st.orig_py);
-                            let mut cards_ref = cards_c.borrow_mut();
-                            if let Some(card) = cards_ref.iter_mut().find(|c| c.id == st.item.id) {
-                                card.spring
-                                    .snap_to(st.orig_px, st.orig_py, st.orig_w, st.orig_h);
+                            if let Ok(mut cards_ref) = cards_c.try_borrow_mut() {
+                                if let Some(card) = cards_ref.iter_mut().find(|c| c.id == st.item.id)
+                                {
+                                    card.spring.snap_to(
+                                        st.orig_px,
+                                        st.orig_py,
+                                        st.orig_w,
+                                        st.orig_h,
+                                    );
+                                }
                             }
                         }
                         WidgetDragMode::Resize(_) => {
                             let needs_motion = {
-                                let mut cards_ref = cards_c.borrow_mut();
-                                if let Some(card) =
-                                    cards_ref.iter_mut().find(|c| c.id == st.item.id)
-                                {
-                                    if anim_enabled {
-                                        card.spring.set_target(
-                                            st.orig_px,
-                                            st.orig_py,
-                                            st.orig_w,
-                                            st.orig_h,
-                                            WIDGET_RESIZE_SPRING_OMEGA,
-                                        )
+                                if let Ok(mut cards_ref) = cards_c.try_borrow_mut() {
+                                    if let Some(card) =
+                                        cards_ref.iter_mut().find(|c| c.id == st.item.id)
+                                    {
+                                        if anim_enabled {
+                                            card.spring.set_target(
+                                                st.orig_px,
+                                                st.orig_py,
+                                                st.orig_w,
+                                                st.orig_h,
+                                                WIDGET_RESIZE_SPRING_OMEGA,
+                                            )
+                                        } else {
+                                            card.spring.snap_to(
+                                                st.orig_px,
+                                                st.orig_py,
+                                                st.orig_w,
+                                                st.orig_h,
+                                            );
+                                            let iow = st.orig_w.round().max(1.0) as i32;
+                                            let ioh = st.orig_h.round().max(1.0) as i32;
+                                            card.applied_w = iow;
+                                            card.applied_h = ioh;
+                                            false
+                                        }
                                     } else {
-                                        card.spring
-                                            .snap_to(st.orig_px, st.orig_py, st.orig_w, st.orig_h);
-                                        let iow = st.orig_w.round().max(1.0) as i32;
-                                        let ioh = st.orig_h.round().max(1.0) as i32;
-                                        card.applied_w = iow;
-                                        card.applied_h = ioh;
                                         false
                                     }
                                 } else {
@@ -4182,7 +5382,7 @@ impl WidgetsWindow {
                                 let iow = st.orig_w.round().max(1.0) as i32;
                                 let ioh = st.orig_h.round().max(1.0) as i32;
                                 st.frame.set_size_request(iow, ioh);
-                                if st.item.kind != "app-launcher" {
+                                if !is_freely_resizable_widget(&st.item.kind) {
                                     st.card_box.set_size_request(iow, ioh);
                                 }
                                 st.frame.remove_css_class("resizing");
@@ -4190,6 +5390,10 @@ impl WidgetsWindow {
                                 if let Some(ref l) = st.launcher {
                                     l.set_frame_size(st.orig_w, st.orig_h, false);
                                     l.set_resizing(false);
+                                }
+                                if let Some(ref mg) = st.memory_graph {
+                                    mg.set_frame_size(st.orig_w, st.orig_h);
+                                    mg.set_resizing(false);
                                 }
                             }
                         }
@@ -4199,6 +5403,9 @@ impl WidgetsWindow {
                     st.card_box.remove_css_class("resizing");
                     if let Some(ref l) = st.launcher {
                         l.set_resizing(false);
+                    }
+                    if let Some(ref mg) = st.memory_graph {
+                        mg.set_resizing(false);
                     }
                 }
                 st.backdrop.queue_draw();
@@ -4215,9 +5422,12 @@ impl WidgetsWindow {
             desktop: desktop.clone(),
             ipc,
             mon_origin,
+            mon_dims: Rc::new(Cell::new((mon_w.max(1) as f64, mon_h.max(1) as f64))),
             dims,
             last_zones: Vec::new(),
+            last_stock_symbols: Vec::new(),
             last_weather_location: weather_location.clone(),
+            last_photos_dir: PathBuf::new(),
             subdued: false,
             render_style: render_style_cell,
             last_pixel_art: render_style.pixel_art,
@@ -4234,9 +5444,12 @@ impl WidgetsWindow {
             dock_fixed,
             layout,
             zones,
+            stock_symbols,
             weather_location,
             glass_cache,
             render_style,
+            None,
+            None,
         );
         desktop.attach_monitor(
             monitor_name.clone(),
@@ -4268,6 +5481,7 @@ impl WidgetsWindow {
         (w.max(1280), h.max(720))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn populate(
         &mut self,
         mon_w: i32,
@@ -4275,9 +5489,40 @@ impl WidgetsWindow {
         dock_fixed: bool,
         layout: &[WidgetItem],
         zones: &[String],
+        stock_symbols: &[String],
         weather_location: &WeatherLocation,
         glass_cache: GlassBackdropCache,
         render_style: WidgetRenderStyle,
+    ) {
+        self.populate_with_cached(
+            mon_w,
+            mon_h,
+            dock_fixed,
+            layout,
+            zones,
+            stock_symbols,
+            weather_location,
+            glass_cache,
+            render_style,
+            None,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn populate_with_cached(
+        &mut self,
+        mon_w: i32,
+        mon_h: i32,
+        dock_fixed: bool,
+        layout: &[WidgetItem],
+        zones: &[String],
+        stock_symbols: &[String],
+        weather_location: &WeatherLocation,
+        glass_cache: GlassBackdropCache,
+        render_style: WidgetRenderStyle,
+        cached_photos_dir: Option<&Path>,
+        cached_favorites: Option<&[String]>,
     ) {
         let (rects, meta) = self.populate_inner(
             mon_w,
@@ -4285,9 +5530,12 @@ impl WidgetsWindow {
             dock_fixed,
             layout,
             zones,
+            stock_symbols,
             weather_location,
             glass_cache,
             render_style,
+            cached_photos_dir,
+            cached_favorites,
         );
         self.desktop.update_monitor_layout(
             &self.monitor_name,
@@ -4307,10 +5555,15 @@ impl WidgetsWindow {
         dock_fixed: bool,
         layout: &[WidgetItem],
         zones: &[String],
+        stock_symbols: &[String],
         weather_location: &WeatherLocation,
         glass_cache: GlassBackdropCache,
         render_style: WidgetRenderStyle,
+        cached_photos_dir: Option<&Path>,
+        cached_favorites: Option<&[String]>,
     ) -> (Vec<(f64, f64, f64, f64)>, Vec<(String, String, f64, f64, f64, f64)>) {
+        self.mon_dims
+            .set((mon_w.max(1) as f64, mon_h.max(1) as f64));
         let mon_items: Vec<&WidgetItem> = layout.iter().collect();
 
         let unique_ids = {
@@ -4322,61 +5575,89 @@ impl WidgetsWindow {
             compute_display_widget_rects(&mon_items, mon_w as f64, mon_h as f64, dock_fixed);
 
         let icon_gen_now = crate::app_resolver::icon_cache_generation();
-        let can_reuse_in_place = unique_ids
-            && self.dims.get() == (mon_w, mon_h, dock_fixed)
-            && self.last_zones == zones
-            && self.last_weather_location == *weather_location
-            && self.last_pixel_art == render_style.pixel_art
-            && self.last_icon_gen == icon_gen_now
-            && {
-                let cards = self.cards.borrow();
-                cards.len() == mon_items.len()
-                    && cards.iter().zip(mon_items.iter()).zip(display_rects.iter()).all(
-                        |((c, item), &(_, _, cw, ch))| {
-                            card_can_reuse_in_place(
-                                &c.id,
-                                &c.kind,
-                                &c.size,
-                                c.width,
-                                c.height,
-                                c.launcher.is_some(),
-                                item,
-                                cw,
-                                ch,
-                            )
-                        },
-                    )
-            };
+        let current_photos_dir = match cached_photos_dir {
+            Some(p) => p.to_path_buf(),
+            None => load_photos_dir(),
+        };
+        let dims_changed = self.dims.get() != (mon_w, mon_h, dock_fixed);
+        let zones_changed = self.last_zones != zones;
+        let stocks_changed = self.last_stock_symbols != stock_symbols;
+        let weather_changed = self.last_weather_location != *weather_location;
+        let photos_changed = self.last_photos_dir != current_photos_dir;
+        let pixel_art_changed = self.last_pixel_art != render_style.pixel_art;
+        let icons_changed = self.last_icon_gen != icon_gen_now;
+        let style_changed = self.render_style.get() != render_style;
 
-        if can_reuse_in_place {
-            if self.render_style.get() != render_style {
-                self.set_render_style(render_style);
+        let active_drag_id: Option<String> = self
+            .drag_state
+            .try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|d| d.item.id.clone()));
+
+        let mut existing_by_id: HashMap<String, PlacedWidgetCard> = HashMap::new();
+        let mut had_existing = false;
+        let drained_cards: Vec<PlacedWidgetCard> = self.cards.borrow_mut().drain(..).collect();
+        for old in drained_cards {
+            had_existing = true;
+            if unique_ids && !pixel_art_changed && !old.id.is_empty() {
+                existing_by_id.insert(old.id.clone(), old);
+            } else {
+                if old.frame.parent().is_some() {
+                    self.canvas.remove(&old.frame);
+                }
+                old.backdrop.clear_cache();
             }
-            let anim_enabled = render_style.enable_animations && self.canvas.is_mapped();
-            let active_drag_id: Option<String> = self
-                .drag_state
-                .try_borrow()
-                .ok()
-                .and_then(|g| g.as_ref().map(|d| d.item.id.clone()));
+        }
 
-            let mut rects = Vec::with_capacity(mon_items.len());
-            let mut meta = Vec::with_capacity(mon_items.len());
-            let mut launcher_moved_or_resized = false;
-            let mut need_tick = false;
-            let mut launcher_updates: Vec<(
-                crate::app_launcher_widget::AppLauncherHandle,
-                f64,
-                f64,
-                bool,
-            )> = Vec::new();
+        if style_changed {
+            self.render_style.set(render_style);
+        }
+        let anim_enabled = render_style.enable_animations && self.canvas.is_mapped();
 
-            {
-                let mut cards_mut = self.cards.borrow_mut();
-                for ((card, item), &(px, py, cw, ch)) in cards_mut
-                    .iter_mut()
-                    .zip(mon_items.iter())
-                    .zip(display_rects.iter())
-                {
+        let mut favorites_cache: Option<Vec<String>> = None;
+        let mut rects = Vec::with_capacity(mon_items.len());
+        let mut meta = Vec::with_capacity(mon_items.len());
+        let mut next_cards = Vec::with_capacity(mon_items.len());
+        let mut any_rebuilt_or_removed = had_existing && (!unique_ids || pixel_art_changed);
+        let mut launcher_moved_or_resized = false;
+        let mut need_tick = false;
+        let mut launcher_updates: Vec<(
+            crate::app_launcher_widget::AppLauncherHandle,
+            f64,
+            f64,
+            bool,
+        )> = Vec::new();
+        let mut mgraph_updates: Vec<(
+            crate::memory_graph_widget::MemoryGraphHandle,
+            f64,
+            f64,
+            bool,
+        )> = Vec::new();
+
+        for (item, &(px, py, cw, ch)) in mon_items.iter().zip(display_rects.iter()) {
+            let existing = if unique_ids && !pixel_art_changed {
+                existing_by_id.remove(&item.id)
+            } else {
+                None
+            };
+            if let Some(mut card) = existing {
+                if card_matches_for_reconcile(
+                    &card.id,
+                    &card.kind,
+                    &card.size,
+                    card.width,
+                    card.height,
+                    card.launcher.is_some() || card.memory_graph.is_some(),
+                    item,
+                    cw,
+                    ch,
+                    pixel_art_changed,
+                    zones_changed,
+                    stocks_changed,
+                    weather_changed,
+                    photos_changed,
+                    icons_changed,
+                ) {
                     let (prev_tx, prev_ty, prev_tw, prev_th) = card.spring.target_rect();
                     let target_changed = (prev_tx - px).abs() > 0.5
                         || (prev_ty - py).abs() > 0.5
@@ -4390,7 +5671,16 @@ impl WidgetsWindow {
                     card.width = cw;
                     card.height = ch;
 
+                    if style_changed {
+                        queue_draw_recursive(card.frame.upcast_ref());
+                    } else if dims_changed {
+                        card.backdrop.queue_draw();
+                    }
+
                     let is_dragged_card = active_drag_id.as_deref() == Some(card.id.as_str());
+                    if card.spring.active {
+                        need_tick = true;
+                    }
                     if !is_dragged_card && (target_changed || meta_size_changed) {
                         if anim_enabled {
                             let will_step = card.spring.set_target(
@@ -4402,11 +5692,14 @@ impl WidgetsWindow {
                             );
                             if will_step {
                                 need_tick = true;
-                                if card.kind == "app-launcher" && size_changed {
+                                if is_freely_resizable_widget(&card.kind) && size_changed {
                                     card.frame.add_css_class("resizing");
                                     card.card_box.add_css_class("resizing");
                                     if let Some(ref handle) = card.launcher {
                                         launcher_updates.push((handle.clone(), cw, ch, true));
+                                    }
+                                    if let Some(ref handle) = card.memory_graph {
+                                        mgraph_updates.push((handle.clone(), cw, ch, true));
                                     }
                                 }
                             } else {
@@ -4419,7 +5712,7 @@ impl WidgetsWindow {
                                     card.applied_w = icw;
                                     card.applied_h = ich;
                                     card.frame.set_size_request(icw, ich);
-                                    if card.kind != "app-launcher" {
+                                    if !is_freely_resizable_widget(&card.kind) {
                                         card.card_box.set_size_request(icw, ich);
                                     }
                                 }
@@ -4428,6 +5721,9 @@ impl WidgetsWindow {
                                 card.backdrop.queue_draw();
                                 if let Some(ref handle) = card.launcher {
                                     launcher_updates.push((handle.clone(), cw, ch, false));
+                                }
+                                if let Some(ref handle) = card.memory_graph {
+                                    mgraph_updates.push((handle.clone(), cw, ch, false));
                                 }
                                 if card.kind == "app-launcher" {
                                     launcher_moved_or_resized = true;
@@ -4443,7 +5739,7 @@ impl WidgetsWindow {
                             card.applied_w = icw;
                             card.applied_h = ich;
                             card.frame.set_size_request(icw, ich);
-                            if card.kind != "app-launcher" {
+                            if !is_freely_resizable_widget(&card.kind) {
                                 card.card_box.set_size_request(icw, ich);
                             }
                             card.frame.remove_css_class("resizing");
@@ -4452,99 +5748,57 @@ impl WidgetsWindow {
                             if let Some(ref handle) = card.launcher {
                                 launcher_updates.push((handle.clone(), cw, ch, false));
                             }
+                            if let Some(ref handle) = card.memory_graph {
+                                mgraph_updates.push((handle.clone(), cw, ch, false));
+                            }
                             if card.kind == "app-launcher" {
                                 launcher_moved_or_resized = true;
                             }
                         }
                     }
 
+                    next_cards.push(card);
                     rects.push((px, py, cw, ch));
                     meta.push((item.id.clone(), item.size.clone(), px, py, cw, ch));
-                }
-            }
-
-            for (handle, cw, ch, is_starting_resizing) in launcher_updates {
-                if is_starting_resizing {
-                    handle.set_resizing(true);
+                    continue;
                 } else {
-                    handle.set_frame_size(cw, ch, false);
-                    handle.set_resizing(false);
+                    any_rebuilt_or_removed = true;
+                    if card.frame.parent().is_some() {
+                        self.canvas.remove(&card.frame);
+                    }
+                    card.backdrop.clear_cache();
                 }
+            } else {
+                any_rebuilt_or_removed = true;
             }
 
-            if need_tick {
-                start_widget_anim_tick(
-                    &self.canvas,
-                    &self.cards,
-                    &self.drag_state,
-                    &self.guide_state,
-                    &self.guide_area,
-                    &self.render_style,
-                    &self.anim_tick_active,
-                    &self.last_tick_us,
-                    &self.monitor_name,
-                    &self.ipc,
-                );
-            } else if launcher_moved_or_resized {
-                crate::app_launcher_widget::refresh_monitor_launcher_rects(
-                    &self.monitor_name,
-                    &self.ipc,
-                );
+            if item.kind == "app-launcher" && favorites_cache.is_none() {
+                favorites_cache = Some(match cached_favorites {
+                    Some(f) => f.to_vec(),
+                    None => load_favorite_apps(),
+                });
             }
-            return (rects, meta);
-        }
+            let fav_slice = favorites_cache.as_deref().unwrap_or(&[]);
 
-        // Full rebuild path when monitor size, world zones, pixel-art mode, or widget membership/sizes change.
-        self.anim_tick_active.set(false);
-        self.last_tick_us.set(None);
-        *self.drag_state.borrow_mut() = None;
-        {
-            let mut gs = self.guide_state.borrow_mut();
-            gs.snap_rect = None;
-            gs.guide_spring = None;
-            gs.size_badge = None;
-            gs.size_badge_label = None;
-            gs.v_lines.clear();
-            gs.h_lines.clear();
-        }
-        self.guide_area.queue_draw();
-
-        self.dims.set((mon_w, mon_h, dock_fixed));
-        self.last_zones = zones.to_vec();
-        self.last_weather_location = weather_location.clone();
-        self.render_style.set(render_style);
-        self.last_pixel_art = render_style.pixel_art;
-        self.last_icon_gen = icon_gen_now;
-        for old in self.cards.borrow_mut().drain(..) {
-            if old.frame.parent().is_some() {
-                self.canvas.remove(&old.frame);
-            }
-        }
-
-        let favorites = load_favorite_apps();
-        let mut rects = Vec::with_capacity(mon_items.len());
-        let mut meta = Vec::with_capacity(mon_items.len());
-        let mut new_cards = Vec::with_capacity(mon_items.len());
-        for (item, &(px, py, cw, ch)) in mon_items.iter().zip(display_rects.iter()) {
             let pos = Rc::new(Cell::new((px, py)));
             let icw = cw.round().max(1.0) as i32;
             let ich = ch.round().max(1.0) as i32;
-            let (frame, card_box, bg, launcher) = build_widget_card(
+            let (frame, card_box, bg, launcher, memory_graph) = build_widget_card(
                 item,
                 zones,
+                stock_symbols,
                 weather_location,
                 &self.monitor_name,
                 Rc::clone(&self.mon_origin),
+                Rc::clone(&self.mon_dims),
                 Rc::clone(&pos),
                 icw,
                 ich,
-                mon_w as f64,
-                mon_h as f64,
                 glass_cache.clone(),
                 Rc::clone(&self.render_style),
                 &self.desktop,
                 &self.ipc,
-                &favorites,
+                fav_slice,
             );
             if self.subdued {
                 frame.add_css_class("subdued");
@@ -4564,7 +5818,7 @@ impl WidgetsWindow {
             frame.add_controller(rclick);
 
             self.canvas.put(&frame, px, py);
-            new_cards.push(PlacedWidgetCard {
+            next_cards.push(PlacedWidgetCard {
                 id: item.id.clone(),
                 kind: item.kind.clone(),
                 size: item.size.clone(),
@@ -4579,12 +5833,90 @@ impl WidgetsWindow {
                 spring: RectSpring::new_settled(px, py, cw, ch),
                 was_animating: false,
                 launcher,
+                memory_graph,
             });
             rects.push((px, py, cw, ch));
             meta.push((item.id.clone(), item.size.clone(), px, py, cw, ch));
         }
-        *self.cards.borrow_mut() = new_cards;
-        crate::app_launcher_widget::refresh_monitor_launcher_rects(&self.monitor_name, &self.ipc);
+
+        for (_, old) in existing_by_id {
+            any_rebuilt_or_removed = true;
+            if old.frame.parent().is_some() {
+                self.canvas.remove(&old.frame);
+            }
+            old.backdrop.clear_cache();
+        }
+
+        *self.cards.borrow_mut() = next_cards;
+        self.dims.set((mon_w, mon_h, dock_fixed));
+        self.last_zones = zones.to_vec();
+        self.last_stock_symbols = stock_symbols.to_vec();
+        self.last_weather_location = weather_location.clone();
+        self.last_photos_dir = current_photos_dir;
+        self.last_pixel_art = render_style.pixel_art;
+        self.last_icon_gen = icon_gen_now;
+
+        if any_rebuilt_or_removed {
+            if !need_tick {
+                self.anim_tick_active.set(false);
+                self.last_tick_us.set(None);
+            }
+            *self.drag_state.borrow_mut() = None;
+            self.canvas.set_cursor(None);
+            {
+                let mut gs = self.guide_state.borrow_mut();
+                gs.snap_rect = None;
+                gs.guide_spring = None;
+                gs.size_badge = None;
+                gs.size_badge_label = None;
+                gs.v_lines.clear();
+                gs.h_lines.clear();
+            }
+            self.guide_area.queue_draw();
+        }
+
+        for (handle, cw, ch, is_starting_resizing) in launcher_updates {
+            if is_starting_resizing {
+                handle.set_resizing(true);
+            } else {
+                handle.set_frame_size(cw, ch, false);
+                handle.set_resizing(false);
+            }
+        }
+        for (handle, cw, ch, is_starting_resizing) in mgraph_updates {
+            if is_starting_resizing {
+                handle.set_resizing(true);
+            } else {
+                handle.set_frame_size(cw, ch);
+                handle.set_resizing(false);
+            }
+        }
+
+        if style_changed && !any_rebuilt_or_removed {
+            self.guide_area.queue_draw();
+        }
+
+        if need_tick {
+            start_widget_anim_tick(
+                &self.canvas,
+                &self.cards,
+                &self.drag_state,
+                &self.guide_state,
+                &self.guide_area,
+                &self.render_style,
+                &self.anim_tick_active,
+                &self.last_tick_us,
+                &self.monitor_name,
+                &self.ipc,
+            );
+        }
+
+        if any_rebuilt_or_removed || (!need_tick && launcher_moved_or_resized) {
+            crate::app_launcher_widget::refresh_monitor_launcher_rects(
+                &self.monitor_name,
+                &self.ipc,
+            );
+        }
         (rects, meta)
     }
 
@@ -4615,12 +5947,14 @@ impl WidgetsWindow {
         self.guide_area.queue_draw();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn sync_monitor(
         &mut self,
         mon: &MonitorSnapshot,
         dock_fixed: bool,
         layout: &[WidgetItem],
         zones: &[String],
+        stock_symbols: &[String],
         glass_cache: GlassBackdropCache,
         render_style: WidgetRenderStyle,
     ) {
@@ -4631,6 +5965,7 @@ impl WidgetsWindow {
         let dims = (mon.width, mon.height, dock_fixed);
         if self.dims.get() != dims
             || self.last_icon_gen != crate::app_resolver::icon_cache_generation()
+            || self.last_stock_symbols != stock_symbols
         {
             self.window.set_default_size(mon.width.max(1), mon.height.max(1));
             let weather_loc = self.last_weather_location.clone();
@@ -4640,6 +5975,7 @@ impl WidgetsWindow {
                 dock_fixed,
                 layout,
                 zones,
+                stock_symbols,
                 &weather_loc,
                 glass_cache,
                 render_style,
@@ -4683,10 +6019,99 @@ impl WidgetsWindow {
             || self.cards.borrow().iter().any(|c| c.spring.active)
     }
 
+    pub fn trigger_mgraph_selection_clear_smoke_test(&self, id: &str) -> bool {
+        let mgraph = self
+            .cards
+            .borrow()
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| c.memory_graph.clone());
+        let Some(mg) = mgraph else {
+            return false;
+        };
+        mg.trigger_selection_clear_smoke_test();
+        true
+    }
+
+    pub fn simulate_full_rebuild_clearing_active_drag_for_test(
+        &mut self,
+        layout: &[WidgetItem],
+        zones: &[String],
+        stock_symbols: &[String],
+        weather_location: &WeatherLocation,
+        glass_cache: GlassBackdropCache,
+    ) -> bool {
+        let seeded = {
+            let cards = self.cards.borrow();
+            cards.first().map(|card| ActiveWidgetDrag {
+                mode: WidgetDragMode::Move,
+                item: WidgetItem {
+                    id: card.id.clone(),
+                    kind: card.kind.clone(),
+                    size: card.size.clone(),
+                    monitor: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    width: Some(card.width),
+                    height: Some(card.height),
+                },
+                frame: card.frame.clone(),
+                card_box: card.card_box.clone(),
+                backdrop: card.backdrop.clone(),
+                pos: Rc::clone(&card.pos),
+                orig_px: 0.0,
+                orig_py: 0.0,
+                orig_w: card.width,
+                orig_h: card.height,
+                sibling_rects: Vec::new(),
+                launcher: card.launcher.clone(),
+                memory_graph: card.memory_graph.clone(),
+                active: true,
+            })
+        };
+        let Some(active) = seeded else {
+            return false;
+        };
+        *self.drag_state.borrow_mut() = Some(active);
+        // Force full rebuild branch by flipping pixel_art style flag, then restore.
+        let orig_style = self.render_style.get();
+        let alt_style = WidgetRenderStyle {
+            pixel_art: !self.last_pixel_art,
+            ..orig_style
+        };
+        let (mw, mh, dock_fixed) = self.dims.get();
+        self.populate(
+            mw,
+            mh,
+            dock_fixed,
+            layout,
+            zones,
+            stock_symbols,
+            weather_location,
+            glass_cache.clone(),
+            alt_style,
+        );
+        let cleared = self.drag_state.borrow().is_none();
+        self.populate(
+            mw,
+            mh,
+            dock_fixed,
+            layout,
+            zones,
+            stock_symbols,
+            weather_location,
+            glass_cache,
+            orig_style,
+        );
+        cleared
+    }
+
     pub fn flush_animations_for_test(&mut self) {
         self.anim_tick_active.set(false);
         self.last_tick_us.set(None);
         let mut handles: Vec<(crate::app_launcher_widget::AppLauncherHandle, f64, f64)> =
+            Vec::new();
+        let mut mgraph_handles: Vec<(crate::memory_graph_widget::MemoryGraphHandle, f64, f64)> =
             Vec::new();
         {
             let mut cards_mut = self.cards.borrow_mut();
@@ -4701,7 +6126,7 @@ impl WidgetsWindow {
                 card.applied_w = itw;
                 card.applied_h = ith;
                 card.frame.set_size_request(itw, ith);
-                if card.kind != "app-launcher" {
+                if !is_freely_resizable_widget(&card.kind) {
                     card.card_box.set_size_request(itw, ith);
                 }
                 card.frame.remove_css_class("resizing");
@@ -4710,12 +6135,20 @@ impl WidgetsWindow {
                 if let Some(ref l) = card.launcher {
                     handles.push((l.clone(), tw, th));
                 }
+                if let Some(ref mg) = card.memory_graph {
+                    mgraph_handles.push((mg.clone(), tw, th));
+                }
             }
         }
         for (l, tw, th) in handles {
             l.set_frame_size(tw, th, false);
             l.flush_animations_for_test();
             l.set_resizing(false);
+        }
+        for (mg, tw, th) in mgraph_handles {
+            mg.set_frame_size(tw, th);
+            mg.flush_animations_for_test();
+            mg.set_resizing(false);
         }
         crate::app_launcher_widget::refresh_monitor_launcher_rects(&self.monitor_name, &self.ipc);
     }
@@ -5411,5 +6844,137 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn memory_graph_widget_is_freely_resizable_with_min_dims_and_in_place_reuse() {
+        assert!(is_freely_resizable_widget("memory-graph"));
+        assert!(is_freely_resizable_widget("app-launcher"));
+        assert!(!is_freely_resizable_widget("clock"));
+
+        let area = WidgetWorkArea::compute(1920.0, 1080.0, true);
+        assert_eq!(area.item_min_dims("memory-graph"), (168.0, 168.0));
+
+        let item = WidgetItem {
+            id: "mgraph-1".into(),
+            kind: "memory-graph".into(),
+            size: "custom".into(),
+            monitor: 0,
+            x: 0.0,
+            y: 0.0,
+            width: Some(520.0),
+            height: Some(360.0),
+        };
+        assert_eq!(area.item_dims(&item), (520.0, 360.0));
+        assert!(card_can_reuse_in_place(
+            "mgraph-1",
+            "memory-graph",
+            "medium",
+            352.0,
+            168.0,
+            true,
+            &item,
+            520.0,
+            360.0,
+        ));
+    }
+
+    #[test]
+    fn parse_desktop_dconf_dump_extracts_all_widget_keys() {
+        let dump = r#"
+[widgets]
+auto-align=false
+layout='[{"id":"c1","type":"clock","size":"small","monitor":0,"x":0.02,"y":0.04},{"id":"st1","type":"stocks","size":"medium","monitor":0,"x":0.25,"y":0.04}]'
+world-zones=['America/Los_Angeles', 'Asia/Tokyo']
+stock-symbols=['AAPL', 'NVDA']
+photos-directory='/tmp'
+ai-agents=['codex', 'claude']
+"#;
+        let snap = parse_desktop_dconf_dump(dump);
+        assert!(!snap.auto_align);
+        let raw_layout = snap.raw_layout.expect("raw_layout should be parsed");
+        assert_eq!(raw_layout.len(), 2);
+        assert_eq!(raw_layout[0].id, "c1");
+        assert_eq!(raw_layout[0].kind, "clock");
+        assert_eq!(raw_layout[1].kind, "stocks");
+        assert_eq!(snap.layout.len(), 2);
+        assert_eq!(
+            snap.world_zones,
+            vec!["America/Los_Angeles".to_string(), "Asia/Tokyo".to_string()]
+        );
+        assert_eq!(
+            snap.stock_symbols,
+            vec!["AAPL".to_string(), "NVDA".to_string()]
+        );
+        assert_eq!(snap.photos_dir, PathBuf::from("/tmp"));
+        assert_eq!(
+            snap.ai_agents,
+            Some(vec!["codex".to_string(), "claude".to_string()])
+        );
+
+        let fallback_snap = parse_desktop_dconf_dump("[widgets]\nphotos-directory='/nonexistent-ringo-photos-dir-for-test'\n");
+        assert_eq!(fallback_snap.photos_dir, resolve_photos_dir_str(""));
+
+        let empty_snap = parse_desktop_dconf_dump("");
+        assert!(empty_snap.auto_align);
+        assert!(empty_snap.raw_layout.is_none());
+        assert!(!empty_snap.layout.is_empty());
+        assert!(empty_snap.ai_agents.is_none());
+    }
+
+    #[test]
+    fn card_matches_for_reconcile_tracks_geometry_kind_size_and_context() {
+        let clock = WidgetItem {
+            id: "c1".into(),
+            kind: "clock".into(),
+            size: "small".into(),
+            monitor: 0,
+            x: 0.0,
+            y: 0.0,
+            width: None,
+            height: None,
+        };
+        assert!(card_matches_for_reconcile(
+            "c1", "clock", "small", 168.0, 168.0, false, &clock, 168.0, 168.0,
+            false, true, true, true, true, true,
+        ));
+        assert!(!card_matches_for_reconcile(
+            "c1", "clock", "small", 168.0, 168.0, false, &clock, 168.0, 168.0,
+            true, false, false, false, false, false,
+        ));
+
+        let world = WidgetItem {
+            id: "wc1".into(),
+            kind: "world-clock".into(),
+            size: "medium".into(),
+            monitor: 0,
+            x: 0.1,
+            y: 0.1,
+            width: None,
+            height: None,
+        };
+        assert!(card_matches_for_reconcile(
+            "wc1", "world-clock", "medium", 352.0, 168.0, false, &world, 352.0, 168.0,
+            false, false, true, true, true, true,
+        ));
+        assert!(!card_matches_for_reconcile(
+            "wc1", "world-clock", "medium", 352.0, 168.0, false, &world, 352.0, 168.0,
+            false, true, false, false, false, false,
+        ));
+
+        let stocks = WidgetItem {
+            id: "st1".into(),
+            kind: "stocks".into(),
+            size: "medium".into(),
+            monitor: 0,
+            x: 0.2,
+            y: 0.1,
+            width: None,
+            height: None,
+        };
+        assert!(!card_matches_for_reconcile(
+            "st1", "stocks", "medium", 352.0, 168.0, false, &stocks, 352.0, 168.0,
+            false, false, true, false, false, false,
+        ));
     }
 }

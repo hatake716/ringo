@@ -102,14 +102,14 @@ pkgs.stdenvNoCC.mkDerivation {
   '';
 
   postFixup = ''
-    ln -s ${localPackages.services-rs}/bin/fan-studio-daemon "$out/bin/fan-studio-daemon"
+    ln -s ${localPackages.services-rs.groups.fan-studio}/bin/fan-studio-daemon "$out/bin/fan-studio-daemon"
 
-    makeWrapper ${localPackages.gtk-apps-rs}/bin/fan-studio-setup-bin "$out/bin/fan-studio-setup" \
+    makeWrapper ${localPackages.gtk-apps-rs.apps.system-manager}/bin/fan-studio-setup-bin "$out/bin/fan-studio-setup" \
       --set-default FAN_STUDIO_UNIT_PATH "$out/share/fan-studio/fan-studio.service" \
       --set-default FAN_STUDIO_MODPROBE_BIN "${pkgs.kmod}/bin/modprobe" \
       --set-default FAN_STUDIO_SYSTEMCTL_BIN "${pkgs.systemd}/bin/systemctl"
 
-    makeWrapper ${localPackages.gtk-apps-rs}/bin/system-manager-bin "$out/bin/system-manager" \
+    makeWrapper ${localPackages.gtk-apps-rs.apps.system-manager}/bin/system-manager-bin "$out/bin/system-manager" \
       --set-default DISABLE_LSFGVK 1 \
       --set-default DISABLE_LSFGVK_DUAL_GPU 1 \
       --set-default SYSTEM_MANAGER_FAN_SETUP "$out/bin/fan-studio-setup" \
@@ -134,6 +134,10 @@ pkgs.stdenvNoCC.mkDerivation {
     "$out/bin/system-manager" --check > /dev/null
     runHook postInstallCheck
   '';
+
+  passthru = {
+    tests = localPackages.gtk-apps-rs.apps.system-manager.tests or { };
+  };
 
   meta = {
     description = "システム監視、ファン制御、通信セキュリティ (Rust)";

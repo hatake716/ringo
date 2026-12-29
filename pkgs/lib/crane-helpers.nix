@@ -63,6 +63,7 @@ let
       env ? { },
       postPatch ? "",
       extraDummyScript ? "",
+      installCargoArtifactsMode ? "use-symlink",
     }:
     let
       dummySrc = craneLib.mkDummySrc {
@@ -91,6 +92,7 @@ let
           nativeBuildInputs
           buildInputs
           postPatch
+          installCargoArtifactsMode
           ;
         doCheck = false;
         env = defaultFastRustEnv // env;
@@ -121,6 +123,7 @@ let
       doInstallCheck ? false,
       nativeInstallCheckInputs ? [ ],
       installCheckPhase ? "",
+      installCargoArtifactsMode ? "use-symlink",
       passthru ? { },
       meta ? { },
     }:
@@ -212,6 +215,7 @@ let
                 buildInputs
                 env
                 postPatch
+                installCargoArtifactsMode
                 ;
             }
           else
@@ -228,6 +232,7 @@ let
                   nativeBuildInputs
                   buildInputs
                   postPatch
+                  installCargoArtifactsMode
                   ;
                 doCheck = false;
                 env = defaultFastRustEnv // env;
@@ -244,12 +249,12 @@ let
               cargoTomlContents
               cargoLock
               cargoVendorDir
-              nativeBuildInputs
               buildInputs
               nativeCheckInputs
               postPatch
               meta
               ;
+            nativeBuildInputs = [ pkgs.rsync ] ++ nativeBuildInputs;
             cargoArtifacts = resolvedArtifacts;
             cargoExtraArgs = cargoTestExtraArgs;
             env = defaultFastRustEnv // env;
@@ -267,7 +272,6 @@ let
             cargoLock
             cargoVendorDir
             cargoExtraArgs
-            nativeBuildInputs
             buildInputs
             postPatch
             preFixup
@@ -277,6 +281,7 @@ let
             nativeInstallCheckInputs
             meta
             ;
+          nativeBuildInputs = [ pkgs.rsync ] ++ nativeBuildInputs;
           cargoArtifacts = resolvedArtifacts;
           doCheck = doCheckOverride;
           env = defaultFastRustEnv // env;

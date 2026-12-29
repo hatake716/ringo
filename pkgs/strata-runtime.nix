@@ -68,7 +68,7 @@ pkgs.runCommand "strata-runtime" {
   };
 } ''
   mkdir -p "$out/bin"
-  makeWrapper ${localPackages.strata-rs}/bin/strata-runtime "$out/bin/strata-runtime" \
+  makeWrapper ${localPackages.strata-rs.crates.strata-cli}/bin/strata-runtime "$out/bin/strata-runtime" \
     --set STRATA_ROCM_ROOT "${rocmRoot}" \
     --set STRATA_RUNTIME_LIBRARIES "${runtimeLibraries}" \
     --set STRATA_GCC_BIN "${pkgs.gcc}/bin/gcc" \

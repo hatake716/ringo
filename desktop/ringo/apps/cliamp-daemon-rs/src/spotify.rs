@@ -1,10 +1,11 @@
 //! Spotify OAuth2 (refresh / PKCE) と Web API クライアント。
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -53,24 +54,90 @@ struct CachedToken {
 
 pub struct SpotifyClient {
     paths: AppPaths,
-    client_id: String,
+    configured_client_id: Mutex<String>,
     cache: Mutex<Option<CachedToken>>,
     creds_lock: Mutex<()>,
+    oauth_cancel: Arc<AtomicBool>,
+    oauth_in_progress: Arc<AtomicBool>,
 }
 
 impl SpotifyClient {
     pub fn new(paths: AppPaths, configured_client_id: &str) -> Self {
-        let client_id = if configured_client_id.trim().is_empty() {
-            DEFAULT_SPOTIFY_CLIENT_ID.to_string()
-        } else {
-            configured_client_id.trim().to_string()
-        };
         Self {
             paths,
-            client_id,
+            configured_client_id: Mutex::new(configured_client_id.trim().to_string()),
             cache: Mutex::new(None),
             creds_lock: Mutex::new(()),
+            oauth_cancel: Arc::new(AtomicBool::new(false)),
+            oauth_in_progress: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn effective_client_id(&self) -> String {
+        let custom = self.configured_client_id.lock().unwrap();
+        if custom.is_empty() {
+            DEFAULT_SPOTIFY_CLIENT_ID.to_string()
+        } else {
+            custom.clone()
+        }
+    }
+
+    pub fn set_client_id(&self, configured: &str) {
+        *self.configured_client_id.lock().unwrap() = configured.trim().to_string();
+        *self.cache.lock().unwrap() = None;
+    }
+
+    pub fn status(&self) -> Value {
+        let custom = self.configured_client_id.lock().unwrap().clone();
+        let creds = self.load_creds();
+        let connected = creds
+            .as_ref()
+            .map(|c| !c.refresh_token.trim().is_empty())
+            .unwrap_or(false);
+        let username = creds.map(|c| c.username).unwrap_or_default();
+        json!({
+            "connected": connected,
+            "username": username,
+            "custom_client_id": custom,
+            "using_default_client_id": custom.is_empty(),
+            "redirect_uri": REDIRECT_URI,
+            "oauth_in_progress": self.oauth_in_progress.load(Ordering::SeqCst),
+        })
+    }
+
+    pub fn cancel_connect(&self) {
+        self.oauth_cancel.store(true, Ordering::SeqCst);
+    }
+
+    pub fn disconnect(&self) -> Result<(), String> {
+        *self.cache.lock().unwrap() = None;
+        let _lock = self.creds_lock.lock().unwrap();
+        match std::fs::remove_file(self.paths.spotify_creds_json()) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("spotify_credentials.json 削除失敗: {e}")),
+        }
+    }
+
+    pub fn test_connection(&self) -> Result<Value, SpotifyError> {
+        let me = self.api_get("/me")?;
+        let username = me["id"].as_str().unwrap_or("").to_string();
+        let display_name = me["display_name"].as_str().unwrap_or("").to_string();
+        let product = me["product"].as_str().unwrap_or("").to_string();
+        if !username.is_empty() {
+            let _lock = self.creds_lock.lock().unwrap();
+            if let Some(mut creds) = self.load_creds() {
+                if creds.username != username {
+                    creds.username = username.clone();
+                    let _ = self.save_creds(&creds);
+                }
+            }
+        }
+        Ok(json!({
+            "username": username,
+            "display_name": display_name,
+            "product": product,
+        }))
     }
 
     fn load_creds(&self) -> Option<StoredCredentials> {
@@ -106,12 +173,13 @@ impl SpotifyClient {
             ));
         }
 
+        let client_id = self.effective_client_id();
         let resp = ureq::post(TOKEN_URL)
             .set("Accept", "application/json")
             .send_form(&[
                 ("grant_type", "refresh_token"),
                 ("refresh_token", creds.refresh_token.trim()),
-                ("client_id", &self.client_id),
+                ("client_id", &client_id),
             ]);
 
         let token_val: Value = match resp {
@@ -502,7 +570,24 @@ impl SpotifyClient {
         )
     }
 
-    pub fn connect_playback_pkce(&self) -> Result<String, String> {
+    pub fn connect_playback_pkce(&self) -> Result<Value, String> {
+        if self
+            .oauth_in_progress
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("すでに Spotify のログイン待機中です".to_string());
+        }
+        struct OAuthInProgressGuard<'a>(&'a AtomicBool);
+        impl Drop for OAuthInProgressGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = OAuthInProgressGuard(&self.oauth_in_progress);
+        self.oauth_cancel.store(false, Ordering::SeqCst);
+
+        let client_id = self.effective_client_id();
         let mut verifier_raw = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut verifier_raw);
         let verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(verifier_raw);
@@ -515,11 +600,13 @@ impl SpotifyClient {
 
         let listener = TcpListener::bind("127.0.0.1:19872")
             .map_err(|e| format!("OAuth コールバック待機ポート (19872) を開けません: {e}"))?;
-        let _ = listener.set_nonblocking(false);
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("OAuth ソケット設定失敗: {e}"))?;
 
         let auth_url = format!(
             "{AUTH_URL}?client_id={}&response_type=code&redirect_uri={}&scope={}&state={}&code_challenge_method=S256&code_challenge={}",
-            utf8_percent_encode(&self.client_id, NON_ALPHANUMERIC),
+            utf8_percent_encode(&client_id, NON_ALPHANUMERIC),
             utf8_percent_encode(REDIRECT_URI, NON_ALPHANUMERIC),
             utf8_percent_encode(OAUTH_SCOPES, NON_ALPHANUMERIC),
             utf8_percent_encode(&state, NON_ALPHANUMERIC),
@@ -536,12 +623,22 @@ impl SpotifyClient {
 
         let deadline = Instant::now() + Duration::from_secs(240);
         let code = loop {
+            if self.oauth_cancel.load(Ordering::SeqCst) {
+                return Err("Spotify ログインをキャンセルしました".to_string());
+            }
             if Instant::now() >= deadline {
                 return Err("Spotify ログインがタイムアウトしました".to_string());
             }
-            let (mut stream, _) = listener
-                .accept()
-                .map_err(|e| format!("OAuth 受信失敗: {e}"))?;
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                Err(e) => return Err(format!("OAuth 受信失敗: {e}")),
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
             let mut req_line = String::new();
             let _ = reader.read_line(&mut req_line);
@@ -564,9 +661,9 @@ impl SpotifyClient {
                 }
             }
             let html = if !got_err.is_empty() || got_code.is_empty() || got_state != state {
-                "<html><body><h3>Spotify authorization failed. You may close this tab.</h3></body></html>"
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>ミュージック</title></head><body><h1>Spotify の接続に失敗しました</h1><p>ミュージックアプリに戻ってもう一度お試しください。</p></body></html>"
             } else {
-                "<html><body><h3>Spotify authorization succeeded! Return to Music app.</h3></body></html>"
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>ミュージック</title></head><body><h1>Spotify と接続しました</h1><p>ミュージックアプリに戻ってください。このタブは閉じてかまいません。</p></body></html>"
             };
             let _ = write!(
                 stream,
@@ -590,7 +687,7 @@ impl SpotifyClient {
                 ("grant_type", "authorization_code"),
                 ("code", &code),
                 ("redirect_uri", REDIRECT_URI),
-                ("client_id", &self.client_id),
+                ("client_id", &client_id),
                 ("code_verifier", &verifier),
             ])
             .map_err(|e| format!("トークン交換失敗: {e}"))?
@@ -610,6 +707,8 @@ impl SpotifyClient {
             .and_then(|r| r.into_json().ok())
             .unwrap_or(Value::Null);
         let username = me["id"].as_str().unwrap_or("").to_string();
+        let display_name = me["display_name"].as_str().unwrap_or("").to_string();
+        let product = me["product"].as_str().unwrap_or("").to_string();
 
         let _lock = self.creds_lock.lock().unwrap();
         let mut creds = self.load_creds().unwrap_or_default();
@@ -629,7 +728,11 @@ impl SpotifyClient {
             access_token: access,
             expires_at: Instant::now() + Duration::from_secs(expires_in),
         });
-        Ok(username)
+        Ok(json!({
+            "username": username,
+            "display_name": display_name,
+            "product": product,
+        }))
     }
 }
 
@@ -876,5 +979,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(partial.len(), 10);
+    }
+
+    #[test]
+    fn client_id_status_and_disconnect_work_without_network() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            state_dir: tmp.path().join("state"),
+        };
+        let sp = SpotifyClient::new(paths.clone(), "");
+        assert_eq!(sp.effective_client_id(), DEFAULT_SPOTIFY_CLIENT_ID);
+        let st0 = sp.status();
+        assert_eq!(st0["connected"], false);
+        assert_eq!(st0["using_default_client_id"], true);
+
+        sp.set_client_id("  custom_abc123  ");
+        assert_eq!(sp.effective_client_id(), "custom_abc123");
+        let st1 = sp.status();
+        assert_eq!(st1["custom_client_id"], "custom_abc123");
+        assert_eq!(st1["using_default_client_id"], false);
+
+        sp.save_creds(&StoredCredentials {
+            username: "takeshi".into(),
+            refresh_token: "rt_dummy".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let st2 = sp.status();
+        assert_eq!(st2["connected"], true);
+        assert_eq!(st2["username"], "takeshi");
+
+        sp.disconnect().unwrap();
+        assert!(!paths.spotify_creds_json().exists());
+        assert_eq!(sp.status()["connected"], false);
     }
 }

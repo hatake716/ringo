@@ -22,6 +22,7 @@
   runCommand,
   python3,
   llvmPackages,
+  fastDevBuild ? false,
   ...
 }@args:
 
@@ -98,6 +99,7 @@ buildLinux (
     "fetchurl"
     "buildLinux"
     "llvmPackages"
+    "fastDevBuild"
   ])
   // {
     pname = "linux-ringo";
@@ -158,9 +160,9 @@ buildLinux (
       LOCALVERSION_AUTO = lib.mkForce no;
 
       ## ---- Clang + LLD ThinLTO & Rust inline helpers (v2) ------------------
-      LTO_NONE = lib.mkForce no;
-      LTO_CLANG_THIN = lib.mkForce yes;
-      RUST_INLINE_HELPERS = lib.mkForce yes;
+      LTO_NONE = lib.mkForce (if fastDevBuild then yes else no);
+      LTO_CLANG_THIN = lib.mkForce (if fastDevBuild then (option no) else yes);
+      RUST_INLINE_HELPERS = lib.mkForce (if fastDevBuild then (option no) else yes);
       GCC_PLUGINS = lib.mkForce (option no);
 
       ## ---- Rust サポート・BORE-RS スケジューラ & Ringo GPU-RS (v2) ----------

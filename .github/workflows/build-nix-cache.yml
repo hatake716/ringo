@@ -125,6 +125,23 @@ jobs:
             fallback = true
             download-buffer-size = 134217728
 
+      - name: Restore shard cargoDepsArtifacts cache
+        id: deps-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/deps-cache
+          key: nix-deps-${{ matrix.shard }}-${{ hashFiles('flake.lock', 'desktop/ringo/apps/Cargo.lock', 'desktop/ringo/shell/ringo-shell-rs/Cargo.lock', 'desktop/ringo/shell/ringo-tools-rs/Cargo.lock', 'apps/Cargo.lock', 'apps/rnix-rs/snix/Cargo.lock', 'apps/services-rs/Cargo.lock', 'apps/strata-rs/Cargo.lock') }}
+          restore-keys: |
+            nix-deps-${{ matrix.shard }}-${{ hashFiles('flake.lock') }}-
+            nix-deps-${{ matrix.shard }}-
+
+      - name: Configure local cargoDepsArtifacts substituter
+        run: |
+          if [ -f "$RUNNER_TEMP/deps-cache/nix-cache-info" ]; then
+            echo "extra-substituters = file://$RUNNER_TEMP/deps-cache?trusted=1" | sudo tee -a /etc/nix/nix.conf
+            sudo systemctl restart nix-daemon || true
+          fi
+
       - name: Configure cache signing key
         env:
           SIGNING_KEY: ${{ secrets.RINGO_NIX_CACHE_SECRET_KEY }}
@@ -163,6 +180,32 @@ jobs:
             args+=(--force)
           fi
           python3 .github/scripts/publish-nix-cache.py "${args[@]}"
+
+      - name: Save shard cargoDepsArtifacts cache
+        if: ${{ steps.deps-cache.outputs.cache-hit != 'true' }}
+        run: |
+          mapfile -t deps_paths < <(python3 - <<'PY'
+          import json, os, subprocess
+          pkgs = [p.strip() for p in "${{ matrix.packages }}".split(",") if p.strip() and not p.strip().startswith("extra:")]
+          if not pkgs:
+              raise SystemExit(0)
+          expr = f'let fl = builtins.getFlake "{os.getcwd()}"; ps = fl.packages.x86_64-linux; names = {json.dumps(pkgs)}; in builtins.filter (x: x != null) (map (n: let p = if builtins.hasAttr n ps then builtins.getAttr n ps else null; in if p != null && p ? cargoDepsArtifacts && p.cargoDepsArtifacts != null then p.cargoDepsArtifacts.outPath else null) names)'
+          res = subprocess.run(["nix", "eval", "--impure", "--json", "--expr", expr], capture_output=True, text=True)
+          if res.returncode == 0:
+              for p in sorted(set(json.loads(res.stdout))):
+                  if os.path.exists(p):
+                      print(p)
+          PY
+          )
+          if [ "${#deps_paths[@]}" -gt 0 ]; then
+            mkdir -p "$RUNNER_TEMP/deps-cache"
+            nix copy --no-check-sigs --to "file://$RUNNER_TEMP/deps-cache?compression=zstd" "${deps_paths[@]}" || true
+            size_mb="$(du -sm "$RUNNER_TEMP/deps-cache" | awk '{print $1}')"
+            if [ "${size_mb:-0}" -gt 2048 ]; then
+              echo "Deps cache exceeded 2 GiB (${size_mb} MiB); skipping upload."
+              rm -rf "$RUNNER_TEMP/deps-cache"
+            fi
+          fi
 
       - name: Clean up signing key
         if: always()

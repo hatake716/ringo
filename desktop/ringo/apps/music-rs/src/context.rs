@@ -84,6 +84,10 @@ struct ContextInner {
     pub providers_listeners: Listeners<dyn Fn()>,
     pub saved_playlists_listeners: Listeners<dyn Fn()>,
     pub account_playlists_listeners: Listeners<dyn Fn(&str)>,
+    pub integrations_listeners: Listeners<dyn Fn()>,
+    pub youtube_playlists: Vec<PlaylistInfo>,
+    pub youtube_playlists_token: u64,
+    pub youtube_playlists_listeners: Listeners<dyn Fn()>,
 }
 
 #[derive(Clone)]
@@ -145,6 +149,10 @@ impl AppContext {
                 providers_listeners: Listeners::default(),
                 saved_playlists_listeners: Listeners::default(),
                 account_playlists_listeners: Listeners::default(),
+                integrations_listeners: Listeners::default(),
+                youtube_playlists: Vec::new(),
+                youtube_playlists_token: 0,
+                youtube_playlists_listeners: Listeners::default(),
             })),
         };
 
@@ -166,6 +174,7 @@ impl AppContext {
         if store.connected() {
             ctx.refresh_local_playlists(true, None);
         }
+        ctx.refresh_youtube_playlists(false);
         ctx
     }
 
@@ -288,6 +297,34 @@ impl AppContext {
         }
     }
 
+    pub fn connect_integrations_changed<F: Fn() + 'static>(&self, f: F) -> u64 {
+        self.inner
+            .borrow_mut()
+            .integrations_listeners
+            .add(Box::new(f))
+    }
+
+    pub fn emit_integrations_changed(&self) {
+        let cbs = self.inner.borrow().integrations_listeners.snapshot();
+        for cb in cbs {
+            cb();
+        }
+    }
+
+    pub fn connect_youtube_playlists_changed<F: Fn() + 'static>(&self, f: F) -> u64 {
+        self.inner
+            .borrow_mut()
+            .youtube_playlists_listeners
+            .add(Box::new(f))
+    }
+
+    pub fn emit_youtube_playlists_changed(&self) {
+        let cbs = self.inner.borrow().youtube_playlists_listeners.snapshot();
+        for cb in cbs {
+            cb();
+        }
+    }
+
     // --- 窓操作 ---
 
     pub fn navigate(&self, page_id: &str, params: NavParams) {
@@ -396,9 +433,9 @@ impl AppContext {
                 playback_error_headline(&short)
             );
             if let Some(toast) = self.toast(&msg) {
-                toast.set_button_label(Some("Spotify の再生設定…"));
+                toast.set_button_label(Some("連携設定を開く"));
                 let ctx = self.clone();
-                toast.connect_button_clicked(move |_| ctx.open_soloist_setup());
+                toast.connect_button_clicked(move |_| ctx.open_settings("spotify"));
             }
             return;
         }
@@ -409,9 +446,9 @@ impl AppContext {
             if let Some(toast) = self.toast(
                 "Spotify の曲を再生するには、Premium アカウントで再生用の接続を許可してください",
             ) {
-                toast.set_button_label(Some("Spotify に接続…"));
+                toast.set_button_label(Some("連携設定を開く"));
                 let ctx = self.clone();
-                toast.connect_button_clicked(move |_| ctx.connect_spotify_playback());
+                toast.connect_button_clicked(move |_| ctx.open_settings("spotify"));
             }
             return;
         }
@@ -421,12 +458,18 @@ impl AppContext {
         ));
     }
 
+    pub fn open_settings(&self, focus_service: &str) {
+        self.navigate(
+            "settings",
+            NavParams {
+                provider: focus_service.to_string(),
+                ..Default::default()
+            },
+        );
+    }
+
     pub fn open_soloist_setup(&self) {
-        let ctx = self.clone();
-        crate::soloist_setup::present_soloist_setup(self.window().as_ref(), move || {
-            ctx.catalog().session_changed("spotify");
-            ctx.emit_account_playlists_changed("spotify");
-        });
+        self.open_settings("spotify");
     }
 
     pub fn connect_spotify_playback(&self) {
@@ -590,6 +633,7 @@ impl AppContext {
             "local" => "この PC".to_string(),
             "spotify" => "Spotify".to_string(),
             "youtube" | "ytmusic" | "url" => "YouTube".to_string(),
+            "youtube-account" => "YouTube Music".to_string(),
             "radio" => "ラジオ".to_string(),
             _ => key.to_string(),
         }
@@ -670,6 +714,68 @@ impl AppContext {
             self.catalog().invalidate(None);
             self.refresh_local_playlists(true, None);
         }
+        self.refresh_youtube_playlists(false);
+    }
+
+    pub fn youtube_playlists(&self) -> Vec<PlaylistInfo> {
+        self.inner.borrow().youtube_playlists.clone()
+    }
+
+    pub fn refresh_youtube_playlists(&self, force: bool) {
+        if !youtube_account::is_connected() {
+            let changed = {
+                let mut b = self.inner.borrow_mut();
+                b.youtube_playlists_token += 1;
+                let was_non_empty = !b.youtube_playlists.is_empty();
+                b.youtube_playlists.clear();
+                was_non_empty
+            };
+            if changed {
+                self.emit_youtube_playlists_changed();
+            }
+            return;
+        }
+        let tok = {
+            let mut b = self.inner.borrow_mut();
+            if !force && !b.youtube_playlists.is_empty() {
+                return;
+            }
+            b.youtube_playlists_token += 1;
+            b.youtube_playlists_token
+        };
+        let weak = Rc::downgrade(&self.inner);
+        struct SendWeak(std::rc::Weak<RefCell<ContextInner>>);
+        unsafe impl Send for SendWeak {}
+        let holder = SendWeak(weak);
+        let _ = thread::Builder::new()
+            .name("yt-account-pls".to_string())
+            .spawn(move || {
+                let res = youtube_account::list_playlists_info();
+                glib::idle_add_once(move || {
+                    let h = holder;
+                    let Some(rc) = h.0.upgrade() else { return };
+                    let ctx = AppContext { inner: rc };
+                    match res {
+                        Ok(list) => {
+                            let changed = {
+                                let mut b = ctx.inner.borrow_mut();
+                                if b.youtube_playlists_token != tok || !youtube_account::is_connected() {
+                                    return;
+                                }
+                                let diff = b.youtube_playlists != list;
+                                b.youtube_playlists = list;
+                                diff
+                            };
+                            if changed {
+                                ctx.emit_youtube_playlists_changed();
+                            }
+                        }
+                        Err(e) => {
+                            log(&format!("YouTube Music プレイリスト取得失敗: {}", e.message));
+                        }
+                    }
+                });
+            });
     }
 
     pub fn saved_playlists(&self) -> Vec<PlaylistInfo> {
@@ -873,6 +979,7 @@ impl AppContext {
     pub fn start_sync(&self) {
         self.charts().start_fetch();
         crate::importer::start_auto_sync(self);
+        self.refresh_youtube_playlists(false);
     }
 
     pub fn stop_sync(&self) {
@@ -965,6 +1072,9 @@ impl AppContext {
                 } else {
                     "youtube-account"
                 });
+                if !spotify {
+                    ctx.refresh_youtube_playlists(true);
+                }
                 ctx.toast(&format!("「{info_name}」を {svc_name} のライブラリに保存しました"));
             }
         });
@@ -989,7 +1099,14 @@ impl AppContext {
             );
         } else {
             if !youtube_account::is_connected() {
-                finish(Some("Google アカウントが接続されていません。".to_string()));
+                self.inner.borrow_mut().pending_account_saves.remove(&key);
+                if let Some(toast) = self.toast(
+                    "YouTube Music に保存するには Google アカウントの連携が必要です",
+                ) {
+                    toast.set_button_label(Some("連携設定を開く"));
+                    let ctx_o = self.clone();
+                    toast.connect_button_clicked(move |_| ctx_o.open_settings("ytmusic"));
+                }
                 return;
             }
             let pid = key.1.clone();

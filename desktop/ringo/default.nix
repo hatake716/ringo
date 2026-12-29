@@ -59,22 +59,6 @@ in
 
   services.desktopManager.ringo.enable = true;
 
-  nixpkgs.overlays = [
-    (_final: prev: {
-      whitesur-icon-theme = prev.whitesur-icon-theme.override {
-        boldPanelIcons = true;
-      };
-
-      librepods = prev.librepods.overrideAttrs (old: {
-        postPatch = (old.postPatch or "") + ''
-          cp ${./themes/librepods.svg} assets/librepods.svg
-          ${prev.buildPackages.librsvg}/bin/rsvg-convert -w 512 -h 512 \
-            -o assets/airpods.png assets/librepods.svg
-        '';
-      });
-    })
-  ];
-
   environment.systemPackages = [
     filesRs
     aboutThisComputer

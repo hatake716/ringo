@@ -1,18 +1,25 @@
 //! `ringo-shell-ui` — Pure-Rust GTK4 + `gtk4-layer-shell` macOS Liquid Glass desktop chrome
 //! for `ringo-shell`, with real-time `dconf watch` + Matugen palette synchronization.
 
+mod ai_quota;
 mod app_launcher_widget;
 mod appearance;
 mod app_resolver;
+mod calendar_widget;
 mod desktop;
 mod dock;
 mod glass;
 mod ipc_client;
+mod ipod_music_widget;
+mod market;
+mod memory_graph_widget;
 mod notch;
 mod notifications_policy;
 mod overlays;
 mod panel;
 mod pixel_widgets;
+mod screen_time;
+mod screen_time_widget;
 mod style;
 mod sysinfo;
 mod tray;
@@ -29,6 +36,7 @@ use ringo_ipc::{
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -40,10 +48,13 @@ use dock::DockWindow;
 use glass::GlassBackdropCache;
 use ipc_client::IpcClient;
 use notch::{NotchControlConfig, NotchWindow};
+use notchnux_core::calendar::{CalendarEvent, CalendarStore, CalendarSyncState};
 use notchnux_core::config::{ConfigStore, WeatherLocation};
 use overlays::{ControlCenter, NotificationCenter, OsdOverlay, OverlayToggleAction, SystemDialog};
 use panel::PanelWindow;
-use widgets::{load_widget_auto_align, load_widget_layout, load_world_zones, WidgetItem, WidgetsWindow};
+use widgets::{
+    load_stock_symbols, load_widget_layout, load_world_zones, WidgetItem, WidgetsWindow,
+};
 
 fn build_notch_style_config(cfg: &ConfigStore) -> style::NotchStyleConfig {
     style::NotchStyleConfig { blur: cfg.blur() }
@@ -182,13 +193,25 @@ fn spawn_dconf_watcher() -> mpsc::Receiver<()> {
     let _ = std::thread::Builder::new()
         .name("ringo-dconf-watch".to_string())
         .spawn(move || {
-            let Ok(mut child) = Command::new("dconf")
-                .args(["watch", "/"])
+            let parent_pid = unsafe { libc::getpid() };
+            let mut cmd = Command::new("dconf");
+            cmd.args(["watch", "/"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-            else {
+                .stderr(Stdio::null());
+            // Ensure dconf watch never outlives ringo-shell-ui on crash or SIGTERM/SIGKILL.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(0);
+                    }
+                    Ok(())
+                });
+            }
+            let Ok(mut child) = cmd.spawn() else {
                 return;
             };
             let Some(stdout) = child.stdout.take() else {
@@ -299,8 +322,10 @@ fn ensure_monitor_chrome(
     settings: &RingoSettingsSnapshot,
     widget_layout: &[WidgetItem],
     world_zones: &[String],
+    stock_symbols: &[String],
     glass_cache: &GlassBackdropCache,
     desktop_mgr: &DesktopManager,
+    calendar_store: &CalendarStore,
     ipc: &IpcClient,
     panels: &Rc<RefCell<HashMap<String, PanelWindow>>>,
     docks: &Rc<RefCell<HashMap<String, DockWindow>>>,
@@ -347,6 +372,7 @@ fn ensure_monitor_chrome(
             mon_snap,
             widget_layout,
             world_zones,
+            stock_symbols,
             &weather_loc,
             settings.dock_fixed,
             glass_cache.clone(),
@@ -517,6 +543,7 @@ fn ensure_monitor_chrome(
             notch_config.clone(),
             settings.high_contrast,
             ipc.clone(),
+            calendar_store.clone(),
             NotchControlConfig {
                 initial_mode: settings.appearance,
                 initial_auto: settings.appearance_auto,
@@ -586,10 +613,6 @@ fn ensure_monitor_chrome(
 fn main() {
     ringo_ipc::memory::sanitize_mimalloc_preload_env();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--notch-prefs") {
-        let code = notchnux_prefs::run_standalone_app();
-        std::process::exit(i32::from(code.value()));
-    }
     let mut desktop_smoke = false;
     for a in &args {
         match a.as_str() {
@@ -598,7 +621,6 @@ fn main() {
                 println!(
                     "ringo-shell-ui {} — GTK4 layer-shell macOS Liquid Glass chrome for ringo-shell\n\n\
                      OPTIONS:\n\
-                       --notch-prefs  Open the standalone Notch Settings window\n\
                        --self-check   Validate CSS generation and exit 0\n\
                        --version      Print version and exit\n\
                        --help         Show this help",
@@ -631,10 +653,13 @@ fn main() {
                     assert!(
                         css.contains(".ringo-widget-launcher")
                             && css.contains(".ringo-launcher-tile")
+                            && css.contains(".ringo-launcher-grid.reordering")
+                            && css.contains(".ringo-launcher-tile.pressed .ringo-launcher-icon-wrap")
+                            && css.contains(".ringo-launcher-tile.dragging .ringo-launcher-icon-wrap")
                             && css.contains("ringo-launcher-tap")
                             && css.contains(".ringo-widget-card.pixel-art .ringo-launcher-tile")
                             && css.contains(".ringo-widget-frame.resizing"),
-                        "app-launcher CSS rules (liquid glass, pixel-art and resize state) must be generated"
+                        "app-launcher CSS rules (liquid glass, pixel-art, iPhone reorder and resize state) must be generated"
                     );
                     assert!(
                         css.contains(".ringo-we-toolbar")
@@ -642,6 +667,50 @@ fn main() {
                             && css.contains(".ringo-we-gallery-card")
                             && css.contains(".ringo-we-seg-btn.active:hover"),
                         "widget editor CSS rules must be generated in light and dark modes"
+                    );
+                    assert!(
+                        css.contains("button.ringo-cal-day-btn")
+                            && css.contains("button.ringo-cal-event-row")
+                            && css.contains("button.ringo-cal-small-strip")
+                            && css.contains(".ringo-widget-card.pixel-art button.ringo-cal-event-row"),
+                        "calendar schedule CSS rules must be generated in light and dark modes"
+                    );
+                    assert!(
+                        css.contains(".ringo-widget-mgraph")
+                            && css.contains(".ringo-mgraph-live-dot")
+                            && css.contains("button.ringo-mgraph-source-chip")
+                            && css.contains(".ringo-widget-card.pixel-art button.ringo-mgraph-source-chip"),
+                        "memory-graph CSS rules (liquid glass and pixel-art) must be generated in light and dark modes"
+                    );
+                    assert!(
+                        css.contains(".ringo-aiq-header")
+                            && css.contains(".ringo-aiq-item")
+                            && css.contains(".ringo-aiq-pct")
+                            && css.contains(".ringo-widget-card.pixel-art .ringo-aiq-item"),
+                        "ai-quota CSS rules (liquid glass and pixel-art) must be generated in light and dark modes"
+                    );
+                    assert!(
+                        css.contains(".ringo-widget-screen-time")
+                            && css.contains(".ringo-st-live-dot")
+                            && css.contains(".ringo-widget-card.pixel-art .ringo-st-total-med"),
+                        "screen-time CSS rules (liquid glass and pixel-art) must be generated in light and dark modes"
+                    );
+                    assert!(
+                        css.contains(".ringo-widget-ipod")
+                            && css.contains(".ipod-finish-silver")
+                            && css.contains(".ringo-ipod-lcd")
+                            && css.contains(".ringo-ipod-wheel")
+                            && css.contains(".ringo-widget-card.pixel-art.ringo-widget-ipod")
+                            && !css.contains(".ringo-ipod-side-btn"),
+                        "ipod widget CSS rules (liquid glass and pixel-art, without side buttons) must be generated in light and dark modes"
+                    );
+                    assert!(
+                        css.contains(".ringo-left-bar-apps-scroll")
+                            && css.contains(".ringo-left-bar-apps")
+                            && css.contains("button.ringo-left-bar-app-btn")
+                            && css.contains("button.ringo-left-bar-app-btn.focused")
+                            && css.contains("button.ringo-left-bar-app-btn.minimized"),
+                        "left-bar open-app CSS rules must be generated in light and dark modes"
                     );
                 }
                 let unblurred = style::NotchStyleConfig {
@@ -726,10 +795,61 @@ fn main() {
             );
 
             let glass_cache = GlassBackdropCache::new();
+            let smoke_cal_store = CalendarStore::new();
+            {
+                use chrono::{Duration, Local, TimeZone};
+                let today = Local::now().date_naive();
+                let day_start = |d: chrono::NaiveDate| {
+                    Local
+                        .from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap())
+                        .earliest()
+                        .unwrap()
+                };
+                let smoke_events = vec![
+                    CalendarEvent {
+                        id: "smoke-all-day".into(),
+                        title: "全社イベント・終日".into(),
+                        location: String::new(),
+                        start: day_start(today),
+                        end: day_start(today + Duration::days(1)),
+                        all_day: true,
+                        color: Some("#0b8043".into()),
+                        calendar_name: "祝日".into(),
+                        html_link: None,
+                    },
+                    CalendarEvent {
+                        id: "smoke-mtg".into(),
+                        title: "定例設計レビュー（とても長いタイトルの省略表示確認）".into(),
+                        location: "会議室A / Google Meet".into(),
+                        start: day_start(today) + Duration::hours(14),
+                        end: day_start(today) + Duration::hours(15),
+                        all_day: false,
+                        color: Some("#4285f4".into()),
+                        calendar_name: "仕事".into(),
+                        html_link: None,
+                    },
+                    CalendarEvent {
+                        id: "smoke-tomorrow".into(),
+                        title: "明日の予定".into(),
+                        location: "東京オフィス".into(),
+                        start: day_start(today + Duration::days(1)) + Duration::hours(10),
+                        end: day_start(today + Duration::days(1)) + Duration::hours(11),
+                        all_day: false,
+                        color: Some("#d50000".into()),
+                        calendar_name: "メイン".into(),
+                        html_link: None,
+                    },
+                ];
+                smoke_cal_store.apply_snapshot(
+                    CalendarSyncState::Synced { account_count: 1 },
+                    smoke_events,
+                );
+            }
             let desktop_mgr = DesktopManager::new(
                 app,
                 glass_cache.clone(),
-                Rc::new(|_, _| {}),
+                smoke_cal_store.clone(),
+                Rc::new(|_, _, _| {}),
             );
             if let Some(display) = gdk::Display::default() {
                 let gdk_mons: Vec<gdk::Monitor> = {
@@ -755,6 +875,7 @@ fn main() {
                     );
 
                     let default_weather = WeatherLocation::default();
+                    let smoke_stocks = load_stock_symbols();
                     let mut w = WidgetsWindow::new(
                         app,
                         mon,
@@ -764,6 +885,7 @@ fn main() {
                         None,
                         &load_widget_layout(),
                         &load_world_zones(),
+                        &smoke_stocks,
                         &default_weather,
                         true,
                         glass_cache.clone(),
@@ -777,7 +899,17 @@ fn main() {
                         pixel_art: true,
                         ..pixel_widgets::WidgetRenderStyle::default()
                     };
-                    w.populate(1920, 1080, true, &smoke_layout, &smoke_zones, &default_weather, glass_cache.clone(), px_style);
+                    w.populate(
+                        1920,
+                        1080,
+                        true,
+                        &smoke_layout,
+                        &smoke_zones,
+                        &smoke_stocks,
+                        &default_weather,
+                        glass_cache.clone(),
+                        px_style,
+                    );
                     let launcher_large = vec![WidgetItem {
                         id: "smoke-app-launcher".to_string(),
                         kind: "app-launcher".to_string(),
@@ -834,6 +966,7 @@ fn main() {
                         true,
                         &launcher_large,
                         &smoke_zones,
+                        &smoke_stocks,
                         &default_weather,
                         glass_cache.clone(),
                         pixel_widgets::WidgetRenderStyle::default(),
@@ -850,6 +983,7 @@ fn main() {
                             true,
                             lay,
                             &smoke_zones,
+                            &smoke_stocks,
                             &default_weather,
                             glass_cache.clone(),
                             pixel_widgets::WidgetRenderStyle::default(),
@@ -870,6 +1004,7 @@ fn main() {
                         true,
                         &launcher_full,
                         &smoke_zones,
+                        &smoke_stocks,
                         &default_weather,
                         glass_cache.clone(),
                         pixel_widgets::WidgetRenderStyle::default(),
@@ -895,6 +1030,7 @@ fn main() {
                         true,
                         &launcher_small_no_anim,
                         &smoke_zones,
+                        &smoke_stocks,
                         &default_weather,
                         glass_cache.clone(),
                         no_anim_style,
@@ -916,6 +1052,7 @@ fn main() {
                         true,
                         &launcher_full,
                         &smoke_zones,
+                        &smoke_stocks,
                         &default_weather,
                         glass_cache.clone(),
                         px_style,
@@ -927,10 +1064,498 @@ fn main() {
                         true,
                         &smoke_layout,
                         &smoke_zones,
+                        &smoke_stocks,
                         &default_weather,
                         glass_cache.clone(),
                         pixel_widgets::WidgetRenderStyle::default(),
                     );
+                    for (sz, max_w, max_h) in [
+                        ("small", 170, 170),
+                        ("medium", 354, 170),
+                        ("large", 354, 354),
+                    ] {
+                        for use_pixel in [false, true] {
+                            let cal_only = vec![WidgetItem {
+                                id: "smoke-calendar".to_string(),
+                                kind: "calendar".to_string(),
+                                size: sz.to_string(),
+                                monitor: 0,
+                                x: 0.0,
+                                y: 0.0,
+                                width: None,
+                                height: None,
+                            }];
+                            let st = pixel_widgets::WidgetRenderStyle {
+                                pixel_art: use_pixel,
+                                ..pixel_widgets::WidgetRenderStyle::default()
+                            };
+                            w.populate(
+                                1920,
+                                1080,
+                                true,
+                                &cal_only,
+                                &smoke_zones,
+                                &smoke_stocks,
+                                &default_weather,
+                                glass_cache.clone(),
+                                st,
+                            );
+                            while glib::MainContext::default().iteration(false) {}
+                            let (cmin_w, cmin_h) = w
+                                .card_min_size_for_test("smoke-calendar")
+                                .expect("smoke-calendar card must exist");
+                            assert!(
+                                cmin_w <= max_w && cmin_h <= max_h,
+                                "calendar {sz} (pixel={use_pixel}) min size ({cmin_w}x{cmin_h}) exceeded target ({max_w}x{max_h})"
+                            );
+                        }
+                    }
+                    {
+                        use chrono::{Duration as ChronoDur, Local as ChronoLocal, Utc as ChronoUtc};
+                        let now_utc = ChronoUtc::now();
+                        let now_local = ChronoLocal::now();
+                        let mut entries = HashMap::new();
+                        entries.insert(
+                            "antigravity-gemini".to_string(),
+                            ai_quota::AgentQuotaInfo {
+                                id: "antigravity-gemini".to_string(),
+                                status: ai_quota::AgentQuotaStatus::Active {
+                                    primary: ai_quota::QuotaBucket {
+                                        label: "5時間枠".to_string(),
+                                        short_tag: "5h".to_string(),
+                                        remaining_pct: 94.0,
+                                        reset_at: Some(now_utc + ChronoDur::minutes(127)),
+                                    },
+                                    secondary: Some(ai_quota::QuotaBucket {
+                                        label: "週間枠".to_string(),
+                                        short_tag: "週".to_string(),
+                                        remaining_pct: 97.0,
+                                        reset_at: Some(now_utc + ChronoDur::minutes(132)),
+                                    }),
+                                    plan: None,
+                                    credits_note: None,
+                                    detail_note: Some("Gemini Neon / Carbon".to_string()),
+                                    is_estimate: false,
+                                    stale: false,
+                                },
+                                fetched_at: now_local,
+                            },
+                        );
+                        entries.insert(
+                            "codex".to_string(),
+                            ai_quota::AgentQuotaInfo {
+                                id: "codex".to_string(),
+                                status: ai_quota::AgentQuotaStatus::Active {
+                                    primary: ai_quota::QuotaBucket {
+                                        label: "5時間".to_string(),
+                                        short_tag: "5h".to_string(),
+                                        remaining_pct: 42.0,
+                                        reset_at: Some(now_utc + ChronoDur::minutes(95)),
+                                    },
+                                    secondary: Some(ai_quota::QuotaBucket {
+                                        label: "週間".to_string(),
+                                        short_tag: "週".to_string(),
+                                        remaining_pct: 80.0,
+                                        reset_at: Some(now_utc + ChronoDur::hours(48)),
+                                    }),
+                                    plan: Some("Plus".to_string()),
+                                    credits_note: None,
+                                    detail_note: None,
+                                    is_estimate: false,
+                                    stale: false,
+                                },
+                                fetched_at: now_local,
+                            },
+                        );
+                        entries.insert(
+                            "claude-code".to_string(),
+                            ai_quota::AgentQuotaInfo {
+                                id: "claude-code".to_string(),
+                                status: ai_quota::AgentQuotaStatus::NotLoggedIn {
+                                    hint: "claude auth login".to_string(),
+                                },
+                                fetched_at: now_local,
+                            },
+                        );
+                        entries.insert(
+                            "antigravity-3p".to_string(),
+                            ai_quota::AgentQuotaInfo {
+                                id: "antigravity-3p".to_string(),
+                                status: ai_quota::AgentQuotaStatus::Active {
+                                    primary: ai_quota::QuotaBucket {
+                                        label: "5時間枠".to_string(),
+                                        short_tag: "5h".to_string(),
+                                        remaining_pct: 100.0,
+                                        reset_at: None,
+                                    },
+                                    secondary: Some(ai_quota::QuotaBucket {
+                                        label: "週間枠".to_string(),
+                                        short_tag: "週".to_string(),
+                                        remaining_pct: 100.0,
+                                        reset_at: None,
+                                    }),
+                                    plan: None,
+                                    credits_note: None,
+                                    detail_note: None,
+                                    is_estimate: false,
+                                    stale: false,
+                                },
+                                fetched_at: now_local,
+                            },
+                        );
+                        entries.insert(
+                            "opencode".to_string(),
+                            ai_quota::AgentQuotaInfo {
+                                id: "opencode".to_string(),
+                                status: ai_quota::AgentQuotaStatus::Unlimited {
+                                    label: "ローカル ∞".to_string(),
+                                    detail: "Strata 待機中 · ローカル推論".to_string(),
+                                    active: false,
+                                },
+                                fetched_at: now_local,
+                            },
+                        );
+                        ai_quota::seed_snapshot_for_test(ai_quota::AiQuotaSnapshot {
+                            revision: 1,
+                            selected_agents: vec![
+                                "antigravity-gemini".into(),
+                                "codex".into(),
+                                "claude-code".into(),
+                                "antigravity-3p".into(),
+                                "opencode".into(),
+                            ],
+                            entries,
+                            last_updated: Some(now_local),
+                            fetching: false,
+                            any_error: false,
+                        });
+                        for (sz, max_w, max_h) in [
+                            ("small", 170, 170),
+                            ("medium", 354, 170),
+                            ("large", 354, 354),
+                        ] {
+                            for use_pixel in [false, true] {
+                                let aiq_only = vec![WidgetItem {
+                                    id: "smoke-ai-quota".to_string(),
+                                    kind: "ai-quota".to_string(),
+                                    size: sz.to_string(),
+                                    monitor: 0,
+                                    x: 0.0,
+                                    y: 0.0,
+                                    width: None,
+                                    height: None,
+                                }];
+                                let st = pixel_widgets::WidgetRenderStyle {
+                                    pixel_art: use_pixel,
+                                    ..pixel_widgets::WidgetRenderStyle::default()
+                                };
+                                w.populate(
+                                    1920,
+                                    1080,
+                                    true,
+                                    &aiq_only,
+                                    &smoke_zones,
+                                    &smoke_stocks,
+                                    &default_weather,
+                                    glass_cache.clone(),
+                                    st,
+                                );
+                                while glib::MainContext::default().iteration(false) {}
+                                let (amin_w, amin_h) = w
+                                    .card_min_size_for_test("smoke-ai-quota")
+                                    .expect("smoke-ai-quota card must exist");
+                                assert!(
+                                    amin_w <= max_w && amin_h <= max_h,
+                                    "ai-quota {sz} (pixel={use_pixel}) min size ({amin_w}x{amin_h}) exceeded target ({max_w}x{max_h})"
+                                );
+                            }
+                        }
+                    }
+                    smoke_cal_store.apply_snapshot(CalendarSyncState::NoGoogleAccount, Vec::new());
+                    while glib::MainContext::default().iteration(false) {}
+
+                    // Verify memory-graph widget renders cleanly at small, medium, large, custom & full
+                    // in both Liquid Glass and 16-bit Pixel Art modes without inflating min size.
+                    for (label, sz, custom_dims, max_w, max_h) in [
+                        ("small", "small", None, 170, 170),
+                        ("medium", "medium", None, 354, 170),
+                        ("large", "large", None, 354, 354),
+                        ("custom", "custom", Some((520.0, 320.0)), 522, 322),
+                        ("full", "full", None, 1920, 1080),
+                    ] {
+                        for use_pixel in [false, true] {
+                            let mgraph_only = vec![WidgetItem {
+                                id: "smoke-memory-graph".to_string(),
+                                kind: "memory-graph".to_string(),
+                                size: sz.to_string(),
+                                monitor: 0,
+                                x: 0.0,
+                                y: 0.0,
+                                width: custom_dims.map(|d| d.0),
+                                height: custom_dims.map(|d| d.1),
+                            }];
+                            let st = pixel_widgets::WidgetRenderStyle {
+                                pixel_art: use_pixel,
+                                ..pixel_widgets::WidgetRenderStyle::default()
+                            };
+                            w.populate(
+                                1920,
+                                1080,
+                                true,
+                                &mgraph_only,
+                                &smoke_zones,
+                                &smoke_stocks,
+                                &default_weather,
+                                glass_cache.clone(),
+                                st,
+                            );
+                            while glib::MainContext::default().iteration(false) {}
+                            w.flush_animations_for_test();
+                            let (mmin_w, mmin_h) = w
+                                .card_min_size_for_test("smoke-memory-graph")
+                                .expect("smoke-memory-graph card must exist");
+                            assert!(
+                                mmin_w <= max_w && mmin_h <= max_h,
+                                "memory-graph {label} (pixel={use_pixel}) min size ({mmin_w}x{mmin_h}) exceeded target ({max_w}x{max_h})"
+                            );
+                        }
+                    }
+                    let mgraph_small_no_anim = vec![WidgetItem {
+                        id: "smoke-memory-graph".to_string(),
+                        kind: "memory-graph".to_string(),
+                        size: "small".to_string(),
+                        monitor: 0,
+                        x: 0.0,
+                        y: 0.0,
+                        width: None,
+                        height: None,
+                    }];
+                    w.populate(
+                        1920,
+                        1080,
+                        true,
+                        &mgraph_small_no_anim,
+                        &smoke_zones,
+                        &smoke_stocks,
+                        &default_weather,
+                        glass_cache.clone(),
+                        no_anim_style,
+                    );
+                    assert!(
+                        !w.has_active_animations_for_test(),
+                        "memory-graph with enable_animations=false must snap immediately without pending tick"
+                    );
+                    assert!(
+                        w.trigger_mgraph_selection_clear_smoke_test("smoke-memory-graph"),
+                        "memory-graph selection clear under update_state must not panic on RefCell"
+                    );
+                    {
+                        let track = ipod_music_widget::IpodTrackEntry {
+                            path: "ytsearch1:smoke".to_string(),
+                            path_raw: "ytsearch1:smoke".to_string(),
+                            title: "深夜のシティポップ".to_string(),
+                            artist: "Ringo Records".to_string(),
+                            album: "Night Cruise EP".to_string(),
+                            duration: 215,
+                            live: false,
+                            art_url: String::new(),
+                            raw_json: serde_json::Value::Null,
+                        };
+                        ipod_music_widget::set_test_snapshot_for_test(Some(
+                            ipod_music_widget::IpodHubSnapshot {
+                                revision: 1,
+                                status: ipod_music_widget::IpodPlaybackStatus {
+                                    connected: true,
+                                    state: "playing".to_string(),
+                                    position: 64.0,
+                                    duration: 215.0,
+                                    index: 0,
+                                    total: 12,
+                                    source_provider: "local".to_string(),
+                                    source_id: "smoke-pl".to_string(),
+                                    source_name: "ドライブミックス".to_string(),
+                                    track: Some(track.clone()),
+                                    seekable: true,
+                                    ..Default::default()
+                                },
+                                playlists: vec![ipod_music_widget::IpodPlaylistEntry {
+                                    provider: "local".to_string(),
+                                    id: "smoke-pl".to_string(),
+                                    name: "ドライブミックス".to_string(),
+                                    source_label: "マイプレイリスト".to_string(),
+                                    owner: String::new(),
+                                    track_count: 12,
+                                    cover_url: String::new(),
+                                    is_local_import: false,
+                                    auto_sync: false,
+                                }],
+                                queue_tracks: vec![track],
+                                queue_index: 0,
+                                ..Default::default()
+                            },
+                        ));
+                        for (sz, max_w, max_h) in [
+                            ("small", 170, 170),
+                            ("medium", 354, 170),
+                            ("large", 354, 354),
+                        ] {
+                            for use_pixel in [false, true] {
+                                let ipod_only = vec![WidgetItem {
+                                    id: "smoke-ipod".to_string(),
+                                    kind: "ipod".to_string(),
+                                    size: sz.to_string(),
+                                    monitor: 0,
+                                    x: 0.0,
+                                    y: 0.0,
+                                    width: None,
+                                    height: None,
+                                }];
+                                let st = pixel_widgets::WidgetRenderStyle {
+                                    pixel_art: use_pixel,
+                                    ..pixel_widgets::WidgetRenderStyle::default()
+                                };
+                                w.populate(
+                                    1920,
+                                    1080,
+                                    true,
+                                    &ipod_only,
+                                    &smoke_zones,
+                                    &smoke_stocks,
+                                    &default_weather,
+                                    glass_cache.clone(),
+                                    st,
+                                );
+                                while glib::MainContext::default().iteration(false) {}
+                                let (imin_w, imin_h) = w
+                                    .card_min_size_for_test("smoke-ipod")
+                                    .expect("smoke-ipod card must exist");
+                                assert!(
+                                    imin_w <= max_w && imin_h <= max_h,
+                                    "ipod {sz} (pixel={use_pixel}) min size ({imin_w}x{imin_h}) exceeded target ({max_w}x{max_h})"
+                                );
+                            }
+                        }
+                        ipod_music_widget::set_test_snapshot_for_test(None);
+                    }
+                    // Verify screen-time widget renders cleanly at small, medium, and large in both
+                    // Liquid Glass and 16-bit Pixel Art modes without inflating min size.
+                    {
+                        use chrono::{Datelike, Local, Timelike};
+                        use ringo_common::screen_time::{
+                            date_key_from_ymd, ActiveSessionInfo, ScreenTimeStore,
+                        };
+                        let now = Local::now();
+                        let today_key = date_key_from_ymd(now.year(), now.month(), now.day());
+                        let hour = now.hour() as usize;
+                        let now_unix = now.timestamp();
+                        let mut sample_store = ScreenTimeStore::default();
+                        sample_store.record_seconds(
+                            &today_key,
+                            hour,
+                            "org.mozilla.firefox.desktop",
+                            "Firefox",
+                            Some("firefox"),
+                            4200,
+                            true,
+                            now_unix,
+                        );
+                        sample_store.record_seconds(
+                            &today_key,
+                            hour.saturating_sub(1),
+                            "org.ringo.Terminal.desktop",
+                            "Ringo Terminal",
+                            Some("utilities-terminal"),
+                            2100,
+                            true,
+                            now_unix,
+                        );
+                        sample_store.record_seconds(
+                            &today_key,
+                            hour.saturating_sub(2),
+                            "code.desktop",
+                            "VS Code",
+                            Some("code"),
+                            1200,
+                            true,
+                            now_unix,
+                        );
+                        sample_store.active = Some(ActiveSessionInfo {
+                            app_id: "org.mozilla.firefox.desktop".into(),
+                            display_name: "Firefox".into(),
+                            icon: Some("firefox".into()),
+                            session_secs: 95,
+                            updated_at_unix: now_unix,
+                        });
+                        screen_time::set_test_snapshot_for_smoke(sample_store);
+
+                        for (sz, max_w, max_h) in [
+                            ("small", 170, 170),
+                            ("medium", 354, 170),
+                            ("large", 354, 354),
+                        ] {
+                            for use_pixel in [false, true] {
+                                let st_only = vec![WidgetItem {
+                                    id: "smoke-screen-time".to_string(),
+                                    kind: "screen-time".to_string(),
+                                    size: sz.to_string(),
+                                    monitor: 0,
+                                    x: 0.0,
+                                    y: 0.0,
+                                    width: None,
+                                    height: None,
+                                }];
+                                let st = pixel_widgets::WidgetRenderStyle {
+                                    pixel_art: use_pixel,
+                                    ..pixel_widgets::WidgetRenderStyle::default()
+                                };
+                                w.populate(
+                                    1920,
+                                    1080,
+                                    true,
+                                    &st_only,
+                                    &smoke_zones,
+                                    &smoke_stocks,
+                                    &default_weather,
+                                    glass_cache.clone(),
+                                    st,
+                                );
+                                while glib::MainContext::default().iteration(false) {}
+                                let (st_w, st_h) = w
+                                    .card_min_size_for_test("smoke-screen-time")
+                                    .expect("smoke-screen-time card must exist");
+                                assert!(
+                                    st_w <= max_w && st_h <= max_h,
+                                    "screen-time {sz} (pixel={use_pixel}) min size ({st_w}x{st_h}) exceeded target ({max_w}x{max_h})"
+                                );
+                            }
+                        }
+                    }
+                    w.populate(
+                        1920,
+                        1080,
+                        true,
+                        &smoke_layout,
+                        &smoke_zones,
+                        &smoke_stocks,
+                        &default_weather,
+                        glass_cache.clone(),
+                        pixel_widgets::WidgetRenderStyle::default(),
+                    );
+                    while glib::MainContext::default().iteration(false) {}
+                    // Regression check: triggering a full rebuild when drag_state is populated
+                    // (e.g., mid-drag layout reload or monitor change) must clear drag_state &
+                    // detach cards without any RefCell panic.
+                    assert!(
+                        w.simulate_full_rebuild_clearing_active_drag_for_test(
+                            &smoke_layout,
+                            &smoke_zones,
+                            &smoke_stocks,
+                            &default_weather,
+                            glass_cache.clone(),
+                        ),
+                        "full rebuild clearing active drag_state must succeed without panic"
+                    );
+                    while glib::MainContext::default().iteration(false) {}
                     desktop_mgr.run_gtk_smoke_check(mon);
 
                     // Verify second display receives synchronized widgets and desktop icons identically.
@@ -945,6 +1570,7 @@ fn main() {
                             None,
                             &smoke_layout,
                             &smoke_zones,
+                            &smoke_stocks,
                             &default_weather,
                             true,
                             glass_cache.clone(),
@@ -1161,6 +1787,124 @@ fn main() {
                         panel::PANEL_HEIGHT,
                         pnat3.height()
                     );
+
+                    assert_eq!(panel.left_bar_app_count_for_test(), 0);
+                    assert!(!panel.left_bar_apps_visible_for_test());
+                    let make_smoke_win = |id: u64,
+                                          app_id: &str,
+                                          title: &str,
+                                          workspace: usize,
+                                          focused: bool,
+                                          minimized: bool| {
+                        WindowSnapshot {
+                            id,
+                            app_id: app_id.to_string(),
+                            title: title.to_string(),
+                            wm_class: app_id.to_string(),
+                            wm_class_instance: app_id.to_string(),
+                            pid: Some(2000 + id as u32),
+                            workspace,
+                            monitor: "DP-2".to_string(),
+                            rect: ringo_ipc::RectI32::new(40, 40, 900, 640),
+                            focused,
+                            minimized,
+                            fullscreen: false,
+                            tiled: ringo_ipc::TiledState::None,
+                            is_x11: false,
+                            is_steam_game: false,
+                            is_vm: false,
+                            gtk_application_id: None,
+                            gtk_app_menu_object_path: None,
+                            gtk_menubar_object_path: None,
+                            gtk_window_object_path: None,
+                            gtk_unique_bus_name: None,
+                        }
+                    };
+                    let smoke_windows = vec![
+                        make_smoke_win(1, "org.ringo.ShellUI", "Widgets", 0, false, false),
+                        make_smoke_win(2, "org.ringo.FilesRs", "Files 1", 0, true, false),
+                        make_smoke_win(3, "org.ringo.FilesRs", "Files 2", 0, false, false),
+                        make_smoke_win(4, "org.ringo.Terminal", "Terminal", 1, false, false),
+                        make_smoke_win(5, "org.ringo.Calculator", "Calc", 0, false, true),
+                    ];
+                    panel.update_open_apps(&smoke_windows, &[]);
+                    assert!(panel.left_bar_apps_visible_for_test());
+                    assert_eq!(panel.left_bar_app_count_for_test(), 4);
+                    assert_eq!(panel.left_bar_focused_app_for_test(), Some(0));
+                    assert_eq!(
+                        panel.left_bar_preferred_width_for_test(),
+                        panel::LEFT_BAR_WIDTH
+                    );
+
+                    assert!(panel.click_left_bar_app_for_test(0));
+                    assert_eq!(
+                        panel_rx.try_recv().ok(),
+                        Some(ringo_ipc::CompositorCommand::FocusWindow(2)),
+                        "Clicking 1st FilesRs icon in left bar must emit FocusWindow(2)"
+                    );
+                    assert!(panel.click_left_bar_app_for_test(1));
+                    assert_eq!(
+                        panel_rx.try_recv().ok(),
+                        Some(ringo_ipc::CompositorCommand::FocusWindow(3)),
+                        "Clicking 2nd FilesRs icon in left bar must emit FocusWindow(3)"
+                    );
+                    assert!(panel.click_left_bar_app_for_test(2));
+                    assert_eq!(
+                        panel_rx.try_recv().ok(),
+                        Some(ringo_ipc::CompositorCommand::FocusWindow(4)),
+                        "Clicking Terminal icon in left bar must emit FocusWindow(4)"
+                    );
+                    assert!(panel.click_left_bar_app_for_test(3));
+                    assert_eq!(
+                        panel_rx.try_recv().ok(),
+                        Some(ringo_ipc::CompositorCommand::FocusWindow(5)),
+                        "Clicking minimized Calculator icon must emit FocusWindow(5)"
+                    );
+
+                    panel.apply_notch_panel_config(false, false, false, false, None, true);
+                    assert!(panel.click_left_bar_app_for_test(2));
+                    assert_eq!(
+                        panel_rx.try_recv().ok(),
+                        Some(ringo_ipc::CompositorCommand::SetOverviewMode(
+                            ringo_ipc::OverviewMode::Closed
+                        )),
+                        "Clicking left-bar app during Overview must close Overview first"
+                    );
+                    assert_eq!(
+                        panel_rx.try_recv().ok(),
+                        Some(ringo_ipc::CompositorCommand::FocusWindow(4)),
+                        "Clicking left-bar app during Overview must also emit FocusWindow(4)"
+                    );
+                    panel.apply_notch_panel_config(false, false, false, false, None, false);
+
+                    let many_windows: Vec<WindowSnapshot> = (1..=30)
+                        .map(|i| {
+                            make_smoke_win(
+                                100 + i,
+                                &format!("smoke-app-{i}"),
+                                &format!("Smoke App {i}"),
+                                0,
+                                i == 1,
+                                false,
+                            )
+                        })
+                        .collect();
+                    panel.update_open_apps(&many_windows, &[]);
+                    assert_eq!(panel.left_bar_app_count_for_test(), 30);
+                    assert_eq!(
+                        panel.left_bar_preferred_width_for_test(),
+                        panel::LEFT_BAR_WIDTH
+                    );
+                    let lb_min_h = panel.left_bar_min_height_for_test();
+                    assert!(
+                        lb_min_h <= 200,
+                        "30 open apps in left-bar ScrolledWindow must keep minimum height <= 200px, got {lb_min_h}px"
+                    );
+
+                    panel.update_open_apps(&[], &[]);
+                    assert_eq!(panel.left_bar_app_count_for_test(), 0);
+                    assert!(!panel.left_bar_apps_visible_for_test());
+
                     panel.window.set_visible(false);
                     panel.window.destroy();
 
@@ -1194,6 +1938,7 @@ fn main() {
                         smoke_cfg,
                         false,
                         notch_ipc,
+                        smoke_cal_store.clone(),
                         NotchControlConfig {
                             initial_mode: AppearanceMode::Dark,
                             initial_auto: false,
@@ -1517,18 +2262,17 @@ fn main() {
                         "Re-collapsed Notch must shrink its Wayland input region back to pill size, got {:?}",
                         recollapsed_rect
                     );
+                    assert!(
+                        notch.header_last_child_is_settings_for_test(),
+                        "Notch header must keep the settings gear button on the right edge"
+                    );
+                    assert_eq!(
+                        notch.settings_tooltip_for_test().as_deref(),
+                        Some("システム設定（メニューバー）を開く")
+                    );
                     notch.window.set_visible(false);
                     notch.window.destroy();
                     let _ = std::fs::remove_dir_all(&smoke_cfg_dir);
-
-                    // Verify standalone Notch Preferences window constructs cleanly without panics.
-                    let _ = adw::init();
-                    notchnux_prefs::init_prefs_i18n(None);
-                    let prefs_win = adw::PreferencesWindow::builder()
-                        .title("Notch Settings Smoke Test")
-                        .build();
-                    notchnux_prefs::fill_preferences_window(&prefs_win);
-                    prefs_win.destroy();
 
                     // Verify Control Center and Notification Center follow the clicked monitor.
                     let mon0 = mon;
@@ -1553,6 +2297,7 @@ fn main() {
                         app,
                         glass_cache,
                         noop_ipc,
+                        smoke_cal_store.clone(),
                         Rc::new(|_| {}),
                     );
                     cc.set_monitor(mon0, &name0, w0, h0);
@@ -1661,6 +2406,11 @@ fn main() {
         let app_hold: Rc<RefCell<Option<gio::ApplicationHoldGuard>>> =
             Rc::new(RefCell::new(Some(app.hold())));
         sysinfo::start_poller();
+        screen_time::init();
+        glib::timeout_add_seconds_local(1, || {
+            screen_time::tick();
+            glib::ControlFlow::Continue
+        });
         tray::ensure_watcher_started();
         tray::ensure_custom_icons_loaded();
         let initial_settings = read_ringo_settings();
@@ -1717,7 +2467,8 @@ fn main() {
         let docks: Rc<RefCell<HashMap<String, DockWindow>>> = Rc::new(RefCell::new(HashMap::new()));
         let widgets_map: Rc<RefCell<HashMap<String, WidgetsWindow>>> = Rc::new(RefCell::new(HashMap::new()));
         let notches: Rc<RefCell<HashMap<String, NotchWindow>>> = Rc::new(RefCell::new(HashMap::new()));
-        let initial_widget_layout = if let Some(raw_layout) = widgets::load_widget_layout_raw() {
+        let desktop_snap = widgets::load_desktop_widgets_dconf_snapshot();
+        let initial_widget_layout = if let Some(raw_layout) = desktop_snap.raw_layout {
             let normalized = widgets::normalize_synced_widget_layout(raw_layout.clone());
             if normalized != raw_layout {
                 if let Err(err) = desktop::state::save_widget_layout(&normalized) {
@@ -1726,12 +2477,16 @@ fn main() {
             }
             normalized
         } else {
-            load_widget_layout()
+            desktop_snap.layout
         };
         let widget_layout: Rc<RefCell<Vec<WidgetItem>>> =
             Rc::new(RefCell::new(initial_widget_layout));
-        let widget_auto_align: Rc<Cell<bool>> = Rc::new(Cell::new(load_widget_auto_align()));
-        let world_zones: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(load_world_zones()));
+        let widget_auto_align: Rc<Cell<bool>> = Rc::new(Cell::new(desktop_snap.auto_align));
+        let world_zones: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(desktop_snap.world_zones));
+        let stock_symbols: Rc<RefCell<Vec<String>>> =
+            Rc::new(RefCell::new(desktop_snap.stock_symbols));
+        let photos_dir: Rc<RefCell<PathBuf>> = Rc::new(RefCell::new(desktop_snap.photos_dir));
+        ai_quota::sync_selected_agents_from_list(desktop_snap.ai_agents.as_deref());
         let last_windows: Rc<RefCell<Vec<WindowSnapshot>>> = Rc::new(RefCell::new(Vec::new()));
         let last_monitors: Rc<RefCell<Vec<MonitorSnapshot>>> = Rc::new(RefCell::new(Vec::new()));
         let last_workspaces: Rc<RefCell<Vec<WorkspaceSnapshot>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1742,31 +2497,36 @@ fn main() {
         let settings_state: Rc<RefCell<RingoSettingsSnapshot>> =
             Rc::new(RefCell::new(initial_settings.clone()));
         let luma_state: Rc<Cell<f64>> = Rc::new(Cell::new(initial_luma));
+        let calendar_store = CalendarStore::new();
+        calendar_store.init();
 
         let desktop_mgr = {
-            let wl_upd = widget_layout.clone();
-            let wz_upd = world_zones.clone();
-            let wm_upd = widgets_map.clone();
-            let lm_upd = last_monitors.clone();
-            let st_upd = settings_state.clone();
-            let nc_upd = notch_config.clone();
-            let gc_upd = glass_cache.clone();
-            DesktopManager::new(
-                app,
-                glass_cache.clone(),
-                Rc::new(move |new_layout, new_zones| {
-                    *wl_upd.borrow_mut() = new_layout.clone();
-                    *wz_upd.borrow_mut() = new_zones.clone();
-                    let mons = lm_upd.borrow().clone();
-                    let weather_loc = nc_upd.borrow().weather_location();
+            let populate_all: Rc<dyn Fn() -> bool> = {
+                let wl = widget_layout.clone();
+                let wz = world_zones.clone();
+                let ss = stock_symbols.clone();
+                let wm = widgets_map.clone();
+                let lm = last_monitors.clone();
+                let st = settings_state.clone();
+                let nc = notch_config.clone();
+                let gc = glass_cache.clone();
+                Rc::new(move || {
+                    let cur_layout = wl.borrow().clone();
+                    let cur_zones = wz.borrow().clone();
+                    let cur_stocks = ss.borrow().clone();
+                    let mons = lm.borrow().clone();
+                    let weather_loc = nc.borrow().weather_location();
                     let (dock_fixed, render_style) = {
-                        let st = st_upd.borrow();
+                        let s = st.borrow();
                         (
-                            st.dock_fixed,
-                            pixel_widgets::WidgetRenderStyle::from_settings(&st),
+                            s.dock_fixed,
+                            pixel_widgets::WidgetRenderStyle::from_settings(&s),
                         )
                     };
-                    for (name, w) in wm_upd.borrow_mut().iter_mut() {
+                    let Ok(mut map) = wm.try_borrow_mut() else {
+                        return false;
+                    };
+                    for (name, w) in map.iter_mut() {
                         let (mw, mh) = mons
                             .iter()
                             .find(|m| &m.name == name)
@@ -1776,12 +2536,34 @@ fn main() {
                             mw,
                             mh,
                             dock_fixed,
-                            &new_layout,
-                            &new_zones,
+                            &cur_layout,
+                            &cur_zones,
+                            &cur_stocks,
                             &weather_loc,
-                            gc_upd.clone(),
+                            gc.clone(),
                             render_style,
                         );
+                    }
+                    true
+                })
+            };
+            let wl_upd = widget_layout.clone();
+            let wz_upd = world_zones.clone();
+            let ss_upd = stock_symbols.clone();
+            DesktopManager::new(
+                app,
+                glass_cache.clone(),
+                calendar_store.clone(),
+                Rc::new(move |new_layout, new_zones, new_stocks| {
+                    *wl_upd.borrow_mut() = new_layout;
+                    *wz_upd.borrow_mut() = new_zones;
+                    *ss_upd.borrow_mut() = new_stocks;
+                    if !populate_all() {
+                        tracing::warn!("on_widgets_updated collided with active widgets_map borrow; deferring populate");
+                        let retry = Rc::clone(&populate_all);
+                        glib::idle_add_local_once(move || {
+                            let _ = retry();
+                        });
                     }
                 }),
             )
@@ -1790,6 +2572,7 @@ fn main() {
             let wm_ws = widgets_map.clone();
             let wl_ws = widget_layout.clone();
             let wz_ws = world_zones.clone();
+            let ss_ws = stock_symbols.clone();
             let lm_ws = last_monitors.clone();
             let st_ws = settings_state.clone();
             let nc_ws = notch_config.clone();
@@ -1806,6 +2589,7 @@ fn main() {
                 };
                 let layout = wl_ws.borrow().clone();
                 let zones = wz_ws.borrow().clone();
+                let stocks = ss_ws.borrow().clone();
                 let weather_loc = nc_ws.borrow().weather_location();
                 let mons = lm_ws.borrow().clone();
                 for (name, w) in wm_ws.borrow_mut().iter_mut() {
@@ -1820,6 +2604,7 @@ fn main() {
                         dock_fixed,
                         &layout,
                         &zones,
+                        &stocks,
                         &weather_loc,
                         gc_ws.clone(),
                         render_style,
@@ -1828,6 +2613,62 @@ fn main() {
             }));
         }
         desktop_mgr.set_accent_hex(&initial_settings.accent_hex);
+        desktop_mgr.set_widget_render_style(pixel_widgets::WidgetRenderStyle::from_settings(
+            &initial_settings,
+        ));
+        {
+            let nc_wloc = notch_config.clone();
+            let wm_wloc = widgets_map.clone();
+            let wl_wloc = widget_layout.clone();
+            let wz_wloc = world_zones.clone();
+            let ss_wloc = stock_symbols.clone();
+            let lm_wloc = last_monitors.clone();
+            let st_wloc = settings_state.clone();
+            let gc_wloc = glass_cache.clone();
+            let nt_wloc = notches.clone();
+            desktop_mgr.set_weather_location_handler(Rc::new(move |loc| {
+                {
+                    let mut cfg = nc_wloc.borrow_mut();
+                    if cfg.weather_location() == loc {
+                        return;
+                    }
+                    cfg.set_weather_location(&loc);
+                }
+                let (dock_fixed, high_contrast, render_style) = {
+                    let st = st_wloc.borrow();
+                    (
+                        st.dock_fixed,
+                        st.high_contrast,
+                        pixel_widgets::WidgetRenderStyle::from_settings(&st),
+                    )
+                };
+                let layout = wl_wloc.borrow().clone();
+                let zones = wz_wloc.borrow().clone();
+                let stocks = ss_wloc.borrow().clone();
+                let mons = lm_wloc.borrow().clone();
+                for (name, w) in wm_wloc.borrow_mut().iter_mut() {
+                    let (mw, mh) = mons
+                        .iter()
+                        .find(|m| &m.name == name)
+                        .map(|m| (m.width, m.height))
+                        .unwrap_or_else(|| w.last_dims());
+                    w.populate(
+                        mw,
+                        mh,
+                        dock_fixed,
+                        &layout,
+                        &zones,
+                        &stocks,
+                        &loc,
+                        gc_wloc.clone(),
+                        render_style,
+                    );
+                }
+                for n in nt_wloc.borrow().values() {
+                    n.apply_config(high_contrast);
+                }
+            }));
+        }
         let desktop_cb = desktop_mgr.clone();
 
         let ipc_holder: Rc<RefCell<Option<IpcClient>>> = Rc::new(RefCell::new(None));
@@ -1882,6 +2723,7 @@ fn main() {
             let notch_be_rec = notch_blur_expanded.clone();
             let wlayout_rec = widget_layout.clone();
             let wzones_rec = world_zones.clone();
+            let wstocks_rec = stock_symbols.clone();
             let last_win_rec = last_windows.clone();
             let last_mon_rec = last_monitors.clone();
             let last_ws_rec = last_workspaces.clone();
@@ -1891,6 +2733,7 @@ fn main() {
             let settings_rec = settings_state.clone();
             let glass_rec = glass_cache.clone();
             let desktop_rec = desktop_mgr.clone();
+            let cal_rec = calendar_store.clone();
             let cc_rec = cc_ref.clone();
             let nc_rec = nc_ref.clone();
             let osd_rec = osd_ref.clone();
@@ -2031,6 +2874,7 @@ fn main() {
                         let cur_settings = settings_rec.borrow().clone();
                         let cur_layout = wlayout_rec.borrow().clone();
                         let cur_zones = wzones_rec.borrow().clone();
+                        let cur_stocks = wstocks_rec.borrow().clone();
                         let windows = last_win_rec.borrow().clone();
                         let workspaces = last_ws_rec.borrow().clone();
                         let active_workspace = last_aws_rec.get();
@@ -2071,6 +2915,9 @@ fn main() {
                             )
                         };
 
+                        let open_apps =
+                            panel::build_left_bar_open_apps(&windows, &cur_settings.favorite_apps);
+
                         let mut missing_any = false;
                         if let Some(display) = gdk::Display::default() {
                             let total_mons = ordered_mons.len();
@@ -2093,8 +2940,10 @@ fn main() {
                                         &cur_settings,
                                         &cur_layout,
                                         &cur_zones,
+                                        &cur_stocks,
                                         &glass_rec,
                                         &desktop_rec,
+                                        &cal_rec,
                                         ipc_live,
                                         &panels_rec,
                                         &docks_rec,
@@ -2134,6 +2983,7 @@ fn main() {
                                         mon_slot,
                                     );
                                     p.update_workspace_cols(&top_spaces, top_active);
+                                    p.update_open_apps_prepared(&open_apps, &windows);
                                     p.update(
                                         mon,
                                         cur_settings.appearance,
@@ -2149,6 +2999,7 @@ fn main() {
                                         cur_settings.dock_fixed,
                                         &cur_layout,
                                         &cur_zones,
+                                        &cur_stocks,
                                         glass_rec.clone(),
                                         pixel_widgets::WidgetRenderStyle::from_settings(
                                             &cur_settings,
@@ -2311,6 +3162,12 @@ fn main() {
                         }
                     }
                 }
+                screen_time::on_compositor_snapshot(
+                    &windows,
+                    focused_window,
+                    locked,
+                    &settings_cb.borrow().favorite_apps,
+                );
 
                 let (appearance_changed, cur_app, cur_auto) = {
                     let mut st = settings_cb.borrow_mut();
@@ -2575,6 +3432,7 @@ fn main() {
                 sysinfo::spawn_detached_app("pulsar-circle-worker", &[]);
             }
             CompositorEvent::Shutdown => {
+                screen_time::flush_on_shutdown();
                 app_hold_cb.borrow_mut().take();
                 app_clone.quit();
             }
@@ -2691,6 +3549,7 @@ fn main() {
                 w.refresh_backdrop();
             }
             desktop_app.set_accent_hex(&updated.accent_hex);
+            desktop_app.set_widget_render_style(cur_widget_style);
             desktop_app.refresh_backdrop();
             if let Some(cc) = cc_app.borrow().as_ref() {
                 cc.sync_appearance_state(effective, auto);
@@ -2754,6 +3613,7 @@ fn main() {
             app,
             glass_cache.clone(),
             ipc.clone(),
+            calendar_store.clone(),
             Rc::new(move |mon| desktop_edit_nc.open_widget_editor_on_monitor(mon.as_deref())),
         );
         nc_inst.set_favorites(&initial_settings.favorite_apps);
@@ -2782,8 +3642,10 @@ fn main() {
             let settings_fb = settings_state.clone();
             let layout_fb = widget_layout.clone();
             let zones_fb = world_zones.clone();
+            let stocks_fb = stock_symbols.clone();
             let glass_fb = glass_cache.clone();
             let desktop_fb = desktop_mgr.clone();
+            let cal_fb = calendar_store.clone();
             let ipc_fb = ipc.clone();
             let on_app_fb = on_appearance_slot.clone();
             let on_tm_fb = on_tiling_mode_slot.clone();
@@ -2797,6 +3659,7 @@ fn main() {
                     let cur_settings = settings_fb.borrow().clone();
                     let cur_layout = layout_fb.borrow().clone();
                     let cur_zones = zones_fb.borrow().clone();
+                    let cur_stocks = stocks_fb.borrow().clone();
                     for i in 0..gdk_monitors.n_items() {
                         if let Some(mon) =
                             gdk_monitors.item(i).and_then(|o| o.downcast::<gdk::Monitor>().ok())
@@ -2818,8 +3681,10 @@ fn main() {
                                 &cur_settings,
                                 &cur_layout,
                                 &cur_zones,
+                                &cur_stocks,
                                 &glass_fb,
                                 &desktop_fb,
+                                &cal_fb,
                                 &ipc_fb,
                                 &panels_fb,
                                 &docks_fb,
@@ -2890,6 +3755,8 @@ fn main() {
         let layout_watch = widget_layout.clone();
         let walign_watch = widget_auto_align.clone();
         let zones_watch = world_zones.clone();
+        let stocks_watch = stock_symbols.clone();
+        let photos_dir_watch = photos_dir.clone();
         let last_win_watch = last_windows.clone();
         let last_mon_watch = last_monitors.clone();
         let last_ov_watch = last_overview.clone();
@@ -2958,12 +3825,21 @@ fn main() {
 
             let old_settings = settings_watch.borrow().clone();
             let new_settings = read_ringo_settings();
+            let desktop_snap = widgets::load_desktop_widgets_dconf_snapshot();
             let old_layout = layout_watch.borrow().clone();
-            let new_layout = load_widget_layout();
+            let new_layout = desktop_snap.layout;
             let old_auto_align = walign_watch.get();
-            let new_auto_align = load_widget_auto_align();
+            let new_auto_align = desktop_snap.auto_align;
             let old_zones = zones_watch.borrow().clone();
-            let new_zones = load_world_zones();
+            let new_zones = desktop_snap.world_zones;
+            let old_stocks = stocks_watch.borrow().clone();
+            let new_stocks = desktop_snap.stock_symbols;
+            let stocks_changed = new_stocks != old_stocks;
+            let new_photos_dir = desktop_snap.photos_dir;
+            let photos_dir_changed = new_photos_dir != *photos_dir_watch.borrow();
+            if dconf_event {
+                ai_quota::sync_selected_agents_from_list(desktop_snap.ai_agents.as_deref());
+            }
 
             let settings_changed = new_settings != old_settings;
             let auto_align_changed = new_auto_align != old_auto_align;
@@ -2973,7 +3849,9 @@ fn main() {
             let weather_loc_changed = new_weather_loc != old_weather_loc;
             let widgets_changed = new_layout != old_layout
                 || new_zones != old_zones
+                || stocks_changed
                 || weather_loc_changed
+                || photos_dir_changed
                 || new_settings.dock_fixed != old_settings.dock_fixed
                 || new_wstyle.pixel_art != old_wstyle.pixel_art
                 || new_settings.icon_theme != old_settings.icon_theme
@@ -3012,11 +3890,23 @@ fn main() {
             *layout_watch.borrow_mut() = new_layout.clone();
             walign_watch.set(new_auto_align);
             *zones_watch.borrow_mut() = new_zones.clone();
+            *stocks_watch.borrow_mut() = new_stocks.clone();
+            *photos_dir_watch.borrow_mut() = new_photos_dir.clone();
             if auto_align_changed {
                 desktop_watch.sync_widget_auto_align(new_auto_align);
             }
+            if new_wstyle != old_wstyle {
+                desktop_watch.set_widget_render_style(new_wstyle);
+            }
             if new_settings.widget_style != old_settings.widget_style {
                 desktop_watch.sync_widget_style(&new_settings.widget_style);
+            }
+            if stocks_changed
+                || weather_loc_changed
+                || photos_dir_changed
+                || new_zones != old_zones
+            {
+                desktop_watch.refresh_widget_editor_if_visible();
             }
 
             let wp_changed = glass_watch
@@ -3090,6 +3980,11 @@ fn main() {
                     }
                 }
                 desktop_watch.reload_and_render();
+                let open_apps =
+                    panel::build_left_bar_open_apps(&wins_snap, &new_settings.favorite_apps);
+                for p in panels_watch.borrow().values() {
+                    p.update_open_apps_prepared(&open_apps, &wins_snap);
+                }
             }
             desktop_watch.refresh_backdrop();
 
@@ -3125,15 +4020,18 @@ fn main() {
                         .find(|m| &m.name == name)
                         .map(|m| (m.width, m.height))
                         .unwrap_or_else(|| w.last_dims());
-                    w.populate(
+                    w.populate_with_cached(
                         mw,
                         mh,
                         new_settings.dock_fixed,
                         &new_layout,
                         &new_zones,
+                        &new_stocks,
                         &new_weather_loc,
                         glass_watch.clone(),
                         new_wstyle,
+                        Some(&new_photos_dir),
+                        Some(&new_settings.favorite_apps),
                     );
                 } else if new_wstyle != old_wstyle {
                     w.set_render_style(new_wstyle);
@@ -3403,6 +4301,14 @@ mod tests {
                 preset.id
             );
         }
+    }
+
+    #[test]
+    fn notch_settings_action_opens_system_settings_menubar() {
+        assert_eq!(
+            notch::notch_settings_command(),
+            ("nixos-system-settings", &["--panel", "menubar"][..])
+        );
     }
 
     #[test]
@@ -3854,6 +4760,27 @@ mod tests {
         assert_eq!(select_gdk_monitor_index(&single_untagged, "DP-2", 2), None);
         let multi_untagged = [(true, None), (true, Some("HDMI-A-1"))];
         assert_eq!(select_gdk_monitor_index(&multi_untagged, "DP-2", 2), None);
+    }
+
+    #[test]
+    fn left_bar_open_apps_css_rules_and_dimensions_fit_28px_bar() {
+        let lg = LiquidGlassSettings::uniform(0.65);
+        let mat = MatugenSurfaceTokens::default();
+        for mode in [AppearanceMode::Light, AppearanceMode::Dark] {
+            let css = style::build_css(mode, &lg, "#0a84ff", &mat, 0.70, false);
+            assert!(css.contains(".ringo-left-bar-apps-scroll"));
+            assert!(css.contains(".ringo-left-bar-apps {"));
+            let btn_rule = style_extract(&css, "button.ringo-left-bar-app-btn {");
+            assert!(btn_rule.contains("min-width: 22px;"));
+            assert!(btn_rule.contains("min-height: 22px;"));
+            assert!(btn_rule.contains("padding: 2px;"));
+            assert!(btn_rule.contains("border-radius: 6px;"));
+            let focused_rule = style_extract(&css, "button.ringo-left-bar-app-btn.focused,");
+            assert!(focused_rule.contains("box-shadow: inset 2px 0 0 #0a84ff;"));
+            let min_rule = style_extract(&css, "button.ringo-left-bar-app-btn.minimized {");
+            assert!(min_rule.contains("opacity: 0.55;"));
+            assert!(22 + 2 * 2 <= panel::LEFT_BAR_WIDTH);
+        }
     }
 }
 

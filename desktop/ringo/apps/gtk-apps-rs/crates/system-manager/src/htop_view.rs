@@ -1,6 +1,7 @@
 //! Interactive graphical htop process manager view and dialogs.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -15,6 +16,45 @@ use crate::htop_core::{
     SortField, UserFilter, SIGNALS,
 };
 use crate::htop_widgets::{BarSegment, CpuCoresCanvas, HtopPalette, StackedBarCanvas};
+use crate::scale::{scaled_i32, scaled_spacing, LayoutState};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ColumnSpec {
+    pub id: &'static str,
+    pub visible: bool,
+    pub fixed_width: i32,
+}
+
+pub(crate) fn column_layout_for_width(content_width: i32, scale: f64) -> [ColumnSpec; 10] {
+    let w_pid = scaled_i32(70, scale, 46);
+    let w_user = scaled_i32(84, scale, 62);
+    let w_ni = scaled_i32(42, scale, 32);
+    let w_state = scaled_i32(34, scale, 26);
+    let w_cpu = scaled_i32(96, scale, 68);
+    let w_mem = scaled_i32(96, scale, 68);
+    let w_res = scaled_i32(66, scale, 50);
+    let w_virt = scaled_i32(66, scale, 50);
+    let w_shr = scaled_i32(62, scale, 48);
+    let w_time = scaled_i32(80, scale, 62);
+
+    let show_all = content_width >= 900;
+    let show_mid = content_width >= 760;
+    let show_user = content_width >= 620;
+    let show_res = content_width >= 490;
+
+    [
+        ColumnSpec { id: "pid", visible: true, fixed_width: w_pid },
+        ColumnSpec { id: "user", visible: show_user, fixed_width: w_user },
+        ColumnSpec { id: "ni", visible: show_mid, fixed_width: w_ni },
+        ColumnSpec { id: "state", visible: show_user, fixed_width: w_state },
+        ColumnSpec { id: "cpu", visible: true, fixed_width: w_cpu },
+        ColumnSpec { id: "mem", visible: true, fixed_width: w_mem },
+        ColumnSpec { id: "res", visible: show_res, fixed_width: w_res },
+        ColumnSpec { id: "virt", visible: show_all, fixed_width: w_virt },
+        ColumnSpec { id: "shr", visible: show_all, fixed_width: w_shr },
+        ColumnSpec { id: "time", visible: show_mid, fixed_width: w_time },
+    ]
+}
 
 #[derive(Clone)]
 struct RowObjectData {
@@ -218,6 +258,11 @@ fn show_signal_dialog(
     hdr.pack_end(&send_btn);
     tv.add_top_bar(&hdr);
 
+    let body_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .vexpand(true)
+        .build();
     let body = make_box(true, 10, "sm-page");
     let selected = Rc::new(Cell::new(0usize));
     let list_card = make_box(true, 4, "sm-card");
@@ -248,7 +293,8 @@ fn show_signal_dialog(
             false,
         ));
     }
-    tv.set_content(Some(&body));
+    body_scroll.set_child(Some(&body));
+    tv.set_content(Some(&body_scroll));
     dlg.set_child(Some(&tv));
 
     {
@@ -303,6 +349,11 @@ fn show_nice_dialog(
     hdr.pack_end(&apply_btn);
     tv.add_top_bar(&hdr);
 
+    let body_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .vexpand(true)
+        .build();
     let body = make_box(true, 12, "sm-page");
     let card = make_box(true, 10, "sm-card");
     card.append(&make_label(
@@ -347,7 +398,8 @@ fn show_nice_dialog(
     }
     card.append(&presets);
     body.append(&card);
-    tv.set_content(Some(&body));
+    body_scroll.set_child(Some(&body));
+    tv.set_content(Some(&body_scroll));
     dlg.set_child(Some(&tv));
 
     {
@@ -444,7 +496,9 @@ fn show_affinity_dialog(
             .collect(),
     );
 
-    let presets = make_box(false, 6, "");
+    let presets = adw::WrapBox::new();
+    presets.set_child_spacing(6);
+    presets.set_line_spacing(6);
     let total = checks.len();
     for (label, mode) in [
         ("すべて", 0u8),
@@ -535,8 +589,8 @@ fn show_affinity_dialog(
 
 fn kv_row(key: &str, val: &str) -> gtk::Box {
     let row = make_box(false, 12, "sm-list-row");
-    let k = make_label(key, "sm-muted", false, false, false);
-    k.set_width_request(140);
+    let k = make_label(key, "sm-muted", true, false, false);
+    k.set_width_request(104);
     k.set_valign(gtk::Align::Start);
     let v = make_label(val, "sm-detail sm-mono", true, true, false);
     v.set_hexpand(true);
@@ -639,8 +693,10 @@ fn show_inspector_dialog(
     root.append(&stack);
 
     // Quick action bar at bottom of inspector
-    let action_bar = make_box(false, 8, "");
-    action_bar.set_halign(gtk::Align::End);
+    let action_bar = adw::WrapBox::new();
+    action_bar.set_child_spacing(6);
+    action_bar.set_line_spacing(6);
+    action_bar.set_align(1.0);
     let b_nice = gtk::Button::with_label("Nice 変更…");
     let b_aff = gtk::Button::with_label("CPU 割当…");
     let b_sig = gtk::Button::with_label("シグナル送信…");
@@ -871,6 +927,14 @@ pub struct ProcessManagerView {
     pub widget: gtk::Box,
     window: adw::ApplicationWindow,
     overlay: adw::ToastOverlay,
+    meter_card: gtk::Box,
+    meter_sep: gtk::Separator,
+    right_col: gtk::Box,
+    ctrl_top: gtk::Box,
+    ctrl_bot: adw::WrapBox,
+    action_bar: gtk::Box,
+    btn_scroll: gtk::ScrolledWindow,
+    columns: RefCell<HashMap<&'static str, gtk::ColumnViewColumn>>,
     cores_canvas: CpuCoresCanvas,
     mem_bar: StackedBarCanvas,
     mem_summary: gtk::Label,
@@ -949,15 +1013,16 @@ impl ProcessManagerView {
         right_col.append(&swap_line);
         right_col.append(&swap_bar.widget);
 
-        let tasks_summary = make_label("Tasks: —", "sm-caption sm-mono", false, false, false);
-        let load_summary = make_label("Load: —", "sm-caption sm-mono", false, false, false);
-        let uptime_summary = make_label("Uptime: —", "sm-caption sm-mono", false, false, false);
+        let tasks_summary = make_label("Tasks: —", "sm-caption sm-mono", false, false, true);
+        let load_summary = make_label("Load: —", "sm-caption sm-mono", false, false, true);
+        let uptime_summary = make_label("Uptime: —", "sm-caption sm-mono", false, false, true);
         right_col.append(&tasks_summary);
         right_col.append(&load_summary);
         right_col.append(&uptime_summary);
 
+        let meter_sep = gtk::Separator::new(gtk::Orientation::Vertical);
         meter_card.append(&cores_col);
-        meter_card.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        meter_card.append(&meter_sep);
         meter_card.append(&right_col);
         widget.append(&meter_card);
 
@@ -978,8 +1043,9 @@ impl ProcessManagerView {
         ctrl_top.append(&user_dropdown);
         ctrl.append(&ctrl_top);
 
-        let ctrl_bot = make_box(false, 6, "");
-        ctrl_bot.set_valign(gtk::Align::Center);
+        let ctrl_bot = adw::WrapBox::new();
+        ctrl_bot.set_child_spacing(6);
+        ctrl_bot.set_line_spacing(4);
         let tree_btn = gtk::ToggleButton::with_label("ツリー");
         tree_btn.add_css_class("sm-toggle-pill");
         tree_btn.set_tooltip_text(Some("ツリー表示 (t / F5)"));
@@ -996,10 +1062,6 @@ impl ProcessManagerView {
         ctrl_bot.append(&threads_btn);
         ctrl_bot.append(&kernel_btn);
         ctrl_bot.append(&full_btn);
-
-        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        spacer.set_hexpand(true);
-        ctrl_bot.append(&spacer);
 
         let count_label = make_label("0 / 0", "sm-toolbar-pill", false, false, false);
         ctrl_bot.append(&count_label);
@@ -1092,6 +1154,14 @@ impl ProcessManagerView {
             widget,
             window,
             overlay,
+            meter_card,
+            meter_sep,
+            right_col,
+            ctrl_top,
+            ctrl_bot,
+            action_bar,
+            btn_scroll,
+            columns: RefCell::new(HashMap::new()),
             cores_canvas,
             mem_bar,
             mem_summary,
@@ -1401,6 +1471,81 @@ impl ProcessManagerView {
         this
     }
 
+    pub fn apply_layout(&self, state: LayoutState) {
+        self.widget
+            .set_spacing(scaled_spacing(10, state.scale, 6));
+        self.cores_canvas.set_scale(state.scale);
+        self.mem_bar.set_scale(state.scale);
+        self.swap_bar.set_scale(state.scale);
+
+        let max_cores_h = if state.win_height < 480 {
+            66
+        } else if state.win_height < 600 {
+            96
+        } else {
+            150
+        };
+        self.cores_canvas.set_max_height(max_cores_h);
+
+        let stacked_meter = state.content_width < 660;
+        self.meter_card.set_orientation(if stacked_meter {
+            gtk::Orientation::Vertical
+        } else {
+            gtk::Orientation::Horizontal
+        });
+        self.meter_card
+            .set_spacing(scaled_spacing(16, state.scale, 8));
+        self.meter_sep.set_orientation(if stacked_meter {
+            gtk::Orientation::Horizontal
+        } else {
+            gtk::Orientation::Vertical
+        });
+        if stacked_meter {
+            self.right_col.set_width_request(-1);
+            self.right_col.set_hexpand(true);
+        } else {
+            self.right_col
+                .set_width_request(scaled_i32(250, state.scale, 195));
+            self.right_col.set_hexpand(false);
+        }
+
+        let show_extra_summary = state.win_height >= 460;
+        self.load_summary.set_visible(show_extra_summary);
+        self.uptime_summary.set_visible(show_extra_summary);
+
+        let stacked_ctrl = state.content_width < 460;
+        self.ctrl_top.set_orientation(if stacked_ctrl {
+            gtk::Orientation::Vertical
+        } else {
+            gtk::Orientation::Horizontal
+        });
+        self.ctrl_top
+            .set_spacing(scaled_spacing(8, state.scale, 5));
+        self.ctrl_bot
+            .set_child_spacing(scaled_spacing(6, state.scale, 4));
+        self.ctrl_bot
+            .set_line_spacing(scaled_spacing(4, state.scale, 3));
+
+        let wide_action = state.content_width >= 960;
+        self.action_bar.set_orientation(if wide_action {
+            gtk::Orientation::Horizontal
+        } else {
+            gtk::Orientation::Vertical
+        });
+        self.action_bar
+            .set_spacing(scaled_spacing(8, state.scale, 5));
+        self.btn_scroll.set_propagate_natural_width(wide_action);
+        self.btn_scroll.set_hexpand(!wide_action);
+
+        let cols = self.columns.borrow();
+        for spec in column_layout_for_width(state.content_width, state.scale) {
+            if let Some(col) = cols.get(spec.id) {
+                col.set_visible(spec.visible);
+                col.set_fixed_width(spec.fixed_width);
+            }
+        }
+    }
+
     pub fn set_callbacks(&self, on_toggle_pause: Rc<dyn Fn()>, on_request_refresh: Rc<dyn Fn()>) {
         *self.on_toggle_pause.borrow_mut() = Some(on_toggle_pause);
         *self.on_request_refresh.borrow_mut() = Some(on_request_refresh);
@@ -1669,11 +1814,12 @@ impl ProcessManagerView {
                 bx.set_valign(gtk::Align::Center);
                 let bar = gtk::ProgressBar::new();
                 bar.add_css_class("sm-mini-bar");
-                bar.set_width_request(36);
+                bar.set_hexpand(true);
+                bar.set_size_request(14, -1);
                 bar.set_valign(gtk::Align::Center);
                 let lbl = make_label("", "sm-mono", false, false, false);
                 lbl.set_xalign(1.0);
-                lbl.set_width_request(44);
+                lbl.set_width_chars(5);
                 bx.append(&bar);
                 bx.append(&lbl);
                 let pid_slot = Rc::new(RefCell::new(None));
@@ -1838,17 +1984,41 @@ impl ProcessManagerView {
                 .build()
         };
 
-        self.column_view.append_column(&make_text_col("pid", "PID", 72, 1.0, true, |d| d.row.info.pid.to_string()));
-        self.column_view.append_column(&make_text_col("user", "USER", 86, 0.0, false, |d| d.row.info.user.clone()));
-        self.column_view.append_column(&make_text_col("ni", "NI", 44, 1.0, true, |d| d.row.info.nice.to_string()));
-        self.column_view.append_column(&make_text_col("state", "S", 36, 0.5, true, |d| d.row.info.state.to_string()));
+        let col_pid = make_text_col("pid", "PID", 70, 1.0, true, |d| d.row.info.pid.to_string());
+        let col_user = make_text_col("user", "USER", 84, 0.0, false, |d| d.row.info.user.clone());
+        let col_ni = make_text_col("ni", "NI", 42, 1.0, true, |d| d.row.info.nice.to_string());
+        let col_state = make_text_col("state", "S", 34, 0.5, true, |d| d.row.info.state.to_string());
         let cpu_col = make_bar_col("cpu", "CPU%", true);
+        let mem_col = make_bar_col("mem", "MEM%", false);
+        let col_res = make_text_col("res", "RES", 66, 1.0, true, |d| format_bytes_compact(d.row.info.rss_bytes));
+        let col_virt = make_text_col("virt", "VIRT", 66, 1.0, true, |d| format_bytes_compact(d.row.info.vsize_bytes));
+        let col_shr = make_text_col("shr", "SHR", 62, 1.0, true, |d| format_bytes_compact(d.row.info.shr_bytes));
+        let col_time = make_text_col("time", "TIME+", 80, 1.0, true, |d| format_cpu_time(d.row.info.time_ticks, d.clk_tck));
+
+        {
+            let mut map = self.columns.borrow_mut();
+            map.insert("pid", col_pid.clone());
+            map.insert("user", col_user.clone());
+            map.insert("ni", col_ni.clone());
+            map.insert("state", col_state.clone());
+            map.insert("cpu", cpu_col.clone());
+            map.insert("mem", mem_col.clone());
+            map.insert("res", col_res.clone());
+            map.insert("virt", col_virt.clone());
+            map.insert("shr", col_shr.clone());
+            map.insert("time", col_time.clone());
+        }
+
+        self.column_view.append_column(&col_pid);
+        self.column_view.append_column(&col_user);
+        self.column_view.append_column(&col_ni);
+        self.column_view.append_column(&col_state);
         self.column_view.append_column(&cpu_col);
-        self.column_view.append_column(&make_bar_col("mem", "MEM%", false));
-        self.column_view.append_column(&make_text_col("res", "RES", 68, 1.0, true, |d| format_bytes_compact(d.row.info.rss_bytes)));
-        self.column_view.append_column(&make_text_col("virt", "VIRT", 68, 1.0, true, |d| format_bytes_compact(d.row.info.vsize_bytes)));
-        self.column_view.append_column(&make_text_col("shr", "SHR", 64, 1.0, true, |d| format_bytes_compact(d.row.info.shr_bytes)));
-        self.column_view.append_column(&make_text_col("time", "TIME+", 82, 1.0, true, |d| format_cpu_time(d.row.info.time_ticks, d.clk_tck)));
+        self.column_view.append_column(&mem_col);
+        self.column_view.append_column(&col_res);
+        self.column_view.append_column(&col_virt);
+        self.column_view.append_column(&col_shr);
+        self.column_view.append_column(&col_time);
         self.column_view.append_column(&make_cmd_col());
 
         self.syncing_sort.set(true);
@@ -2005,6 +2175,35 @@ impl ProcessManagerView {
                     b.set_sensitive(false);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scale::compute_scale;
+
+    #[test]
+    fn process_columns_leave_command_room_across_widths() {
+        for width in [360i32, 420, 480, 540, 640, 780, 920, 1120] {
+            let scale = compute_scale(width, 740);
+            let specs = column_layout_for_width(width, scale);
+            let visible_sum: i32 = specs
+                .iter()
+                .filter(|c| c.visible)
+                .map(|c| c.fixed_width)
+                .sum();
+            assert!(
+                specs.iter().any(|c| c.id == "pid" && c.visible)
+                    && specs.iter().any(|c| c.id == "cpu" && c.visible)
+                    && specs.iter().any(|c| c.id == "mem" && c.visible),
+                "core columns missing at width {width}"
+            );
+            assert!(
+                visible_sum + 140 <= width,
+                "not enough room for COMMAND at width={width}: visible_sum={visible_sum}"
+            );
         }
     }
 }

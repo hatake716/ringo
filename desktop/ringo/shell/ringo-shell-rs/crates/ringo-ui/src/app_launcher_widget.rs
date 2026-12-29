@@ -20,7 +20,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -40,12 +40,29 @@ static RECENT_LAUNCH_DEDUP: LazyLock<Mutex<HashMap<String, Instant>>> =
 const TILE_POS_SPRING_OMEGA: f32 = 22.0;
 const TILE_SIZE_TAU_S: f64 = 0.055;
 const TILE_OPACITY_TAU_S: f64 = 0.065;
+const TILE_JIGGLE_TAU_S: f64 = 0.042;
 const TILE_POS_EPS: f64 = 0.25;
 const TILE_VEL_EPS: f64 = 0.5;
 const TILE_SIZE_EPS: f64 = 0.35;
 const TILE_OPACITY_EPS: f64 = 0.015;
+const TILE_SCALE_EPS: f64 = 0.002;
+const TILE_SCALE_VEL_EPS: f64 = 0.02;
+const TILE_LIFT_EPS: f64 = 0.1;
 const TILE_LOOKUP_PX: i32 = 56;
 const TILE_LOOKUP_ZOOM: f64 = 1.5;
+
+pub(crate) fn deterministic_jiggle_params(desktop_id: &str) -> (f64, f64) {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in desktop_id.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let phase_u = (hash & 0xffff_ffff) as f64 / f64::from(u32::MAX);
+    let freq_u = ((hash >> 32) & 0xffff_ffff) as f64 / f64::from(u32::MAX);
+    let phase = phase_u * std::f64::consts::TAU;
+    let freq = 20.5 + freq_u * 4.0;
+    (phase, freq)
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct TileMotionState {
@@ -65,8 +82,44 @@ pub(crate) struct TileMotionState {
     pub target_opacity: f64,
     pub cur_label_opacity: f64,
     pub target_label_opacity: f64,
+    pub cur_scale: f64,
+    pub vel_scale: f64,
+    pub target_scale: f64,
+    pub cur_lift_y: f64,
+    pub vel_lift_y: f64,
+    pub target_lift_y: f64,
+    pub jiggle_amp: f64,
+    pub target_jiggle_amp: f64,
+    pub jiggle_phase: f64,
+    pub jiggle_freq: f64,
+    pub jiggle_time: f64,
+    pub pos_omega: f32,
+    pub pos_damping: f32,
     pub exiting: bool,
     pub dragging: bool,
+    pub landing: bool,
+}
+
+pub(crate) fn jiggle_transform_offsets(
+    motion: &TileMotionState,
+    pixel_art: bool,
+) -> (f64, f64, f64) {
+    if motion.jiggle_amp <= 0.002 {
+        return (0.0, 0.0, 0.0);
+    }
+    let max_deg = if pixel_art {
+        f64::from(ringo_ipc::motion::IOS_ICON_JIGGLE_PIXEL_MAX_DEG)
+    } else {
+        f64::from(ringo_ipc::motion::IOS_ICON_JIGGLE_MAX_DEG)
+    };
+    let t = motion.jiggle_time;
+    let amp = motion.jiggle_amp.clamp(0.0, 1.0);
+    let angle = (t * motion.jiggle_freq + motion.jiggle_phase).sin() * max_deg * amp;
+    let wobble_x =
+        (t * (motion.jiggle_freq * 0.87) + motion.jiggle_phase * 1.3).cos() * 0.45 * amp;
+    let wobble_y =
+        (t * (motion.jiggle_freq * 1.13) + motion.jiggle_phase * 0.7).sin() * 0.55 * amp;
+    (angle, wobble_x, wobble_y)
 }
 
 impl TileMotionState {
@@ -90,16 +143,54 @@ impl TileMotionState {
             target_opacity: 1.0,
             cur_label_opacity: lbl_op,
             target_label_opacity: lbl_op,
+            cur_scale: 1.0,
+            vel_scale: 0.0,
+            target_scale: 1.0,
+            cur_lift_y: 0.0,
+            vel_lift_y: 0.0,
+            target_lift_y: 0.0,
+            jiggle_amp: 0.0,
+            target_jiggle_amp: 0.0,
+            jiggle_phase: 0.0,
+            jiggle_freq: 22.0,
+            jiggle_time: 0.0,
+            pos_omega: TILE_POS_SPRING_OMEGA,
+            pos_damping: 1.0,
             exiting: false,
             dragging: false,
+            landing: false,
         }
     }
 
     pub fn new_entering(x: f64, y: f64, w: f64, h: f64, icon_px: i32, show_labels: bool) -> Self {
+        Self::new_entering_with_offset(x, y, 0.0, w, h, icon_px, show_labels)
+    }
+
+    pub fn new_entering_with_offset(
+        x: f64,
+        y: f64,
+        offset_x: f64,
+        w: f64,
+        h: f64,
+        icon_px: i32,
+        show_labels: bool,
+    ) -> Self {
         let mut st = Self::new_settled(x, y, w, h, icon_px, show_labels);
+        st.cur_x = x + offset_x;
         st.cur_opacity = 0.0;
-        st.cur_icon_px = (f64::from(icon_px.max(16)) * 0.82).max(16.0);
+        if offset_x.abs() < 1.0 {
+            st.cur_icon_px = (f64::from(icon_px.max(16)) * 0.82).max(16.0);
+        } else {
+            st.pos_omega = ringo_ipc::motion::IOS_ICON_REFLOW_OMEGA;
+        }
         st
+    }
+
+    pub fn with_jiggle_id(mut self, desktop_id: &str) -> Self {
+        let (phase, freq) = deterministic_jiggle_params(desktop_id);
+        self.jiggle_phase = phase;
+        self.jiggle_freq = freq;
+        self
     }
 
     pub fn retarget(&mut self, x: f64, y: f64, w: f64, h: f64, icon_px: i32, show_labels: bool) {
@@ -111,15 +202,58 @@ impl TileMotionState {
         self.target_icon_px = f64::from(icon_px.max(16));
         self.target_opacity = 1.0;
         self.target_label_opacity = if show_labels { 1.0 } else { 0.0 };
+        self.target_scale = 1.0;
+        self.target_lift_y = 0.0;
+        if !self.landing {
+            self.pos_omega = TILE_POS_SPRING_OMEGA;
+            self.pos_damping = 1.0;
+        }
+    }
+
+    pub fn retarget_for_reorder(
+        &mut self,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        icon_px: i32,
+        show_labels: bool,
+    ) {
+        self.exiting = false;
+        self.landing = false;
+        self.target_x = x;
+        self.target_y = y;
+        self.target_w = w;
+        self.target_h = h;
+        self.target_icon_px = f64::from(icon_px.max(16));
+        self.target_opacity = 1.0;
+        self.target_label_opacity = if show_labels { 1.0 } else { 0.0 };
+        self.target_scale = 1.0;
+        self.target_lift_y = 0.0;
+        self.pos_omega = ringo_ipc::motion::IOS_ICON_REFLOW_OMEGA;
+        self.pos_damping = 1.0;
     }
 
     pub fn mark_exiting(&mut self) {
         if !self.exiting {
             self.exiting = true;
+            self.landing = false;
             self.target_opacity = 0.0;
             self.target_icon_px = (self.cur_icon_px * 0.82).max(14.0);
             self.target_label_opacity = 0.0;
+            self.target_jiggle_amp = 0.0;
         }
+    }
+
+    pub fn mark_exiting_with_drift(&mut self, drift_x: f64) {
+        self.mark_exiting();
+        self.target_x = self.cur_x + drift_x;
+        self.pos_omega = ringo_ipc::motion::IOS_ICON_REFLOW_OMEGA;
+        self.pos_damping = 1.0;
+    }
+
+    pub fn is_visually_elevated(&self) -> bool {
+        self.dragging || self.landing || self.cur_scale > 1.015 || self.cur_lift_y.abs() > 0.2
     }
 
     pub fn snap_to_target(&mut self) {
@@ -132,23 +266,37 @@ impl TileMotionState {
         self.cur_icon_px = self.target_icon_px;
         self.cur_opacity = self.target_opacity;
         self.cur_label_opacity = self.target_label_opacity;
+        self.cur_scale = self.target_scale;
+        self.vel_scale = 0.0;
+        self.cur_lift_y = self.target_lift_y;
+        self.vel_lift_y = 0.0;
+        self.jiggle_amp = self.target_jiggle_amp;
+        if self.jiggle_amp <= 0.002 {
+            self.jiggle_amp = 0.0;
+            self.jiggle_time = 0.0;
+        }
+        self.landing = false;
+        self.pos_omega = TILE_POS_SPRING_OMEGA;
+        self.pos_damping = 1.0;
     }
 
     pub fn step(&mut self, dt_s: f64) -> bool {
+        let dt32 = dt_s as f32;
         if !self.dragging {
-            let dt32 = dt_s as f32;
-            let (nx, vx) = ringo_ipc::motion::step_critically_damped_spring(
+            let (nx, vx) = ringo_ipc::motion::step_damped_spring(
                 self.cur_x as f32,
                 self.vel_x as f32,
                 self.target_x as f32,
-                TILE_POS_SPRING_OMEGA,
+                self.pos_omega,
+                self.pos_damping,
                 dt32,
             );
-            let (ny, vy) = ringo_ipc::motion::step_critically_damped_spring(
+            let (ny, vy) = ringo_ipc::motion::step_damped_spring(
                 self.cur_y as f32,
                 self.vel_y as f32,
                 self.target_y as f32,
-                TILE_POS_SPRING_OMEGA,
+                self.pos_omega,
+                self.pos_damping,
                 dt32,
             );
             self.cur_x = f64::from(nx);
@@ -162,14 +310,46 @@ impl TileMotionState {
             self.target_y = self.cur_y;
         }
 
+        let (ns, vs) = ringo_ipc::motion::step_damped_spring(
+            self.cur_scale as f32,
+            self.vel_scale as f32,
+            self.target_scale as f32,
+            ringo_ipc::motion::IOS_ICON_SCALE_OMEGA,
+            ringo_ipc::motion::IOS_ICON_SCALE_DAMPING,
+            dt32,
+        );
+        self.cur_scale = f64::from(ns);
+        self.vel_scale = f64::from(vs);
+
+        let (nl, vl) = ringo_ipc::motion::step_critically_damped_spring(
+            self.cur_lift_y as f32,
+            self.vel_lift_y as f32,
+            self.target_lift_y as f32,
+            24.0,
+            dt32,
+        );
+        self.cur_lift_y = f64::from(nl);
+        self.vel_lift_y = f64::from(vl);
+
         let size_a = ringo_ipc::motion::smooth_damp_alpha(dt_s, TILE_SIZE_TAU_S);
         let op_a = ringo_ipc::motion::smooth_damp_alpha(dt_s, TILE_OPACITY_TAU_S);
+        let j_a = ringo_ipc::motion::smooth_damp_alpha(dt_s, TILE_JIGGLE_TAU_S);
         self.cur_w += (self.target_w - self.cur_w) * size_a;
         self.cur_h += (self.target_h - self.cur_h) * size_a;
         self.cur_icon_px += (self.target_icon_px - self.cur_icon_px) * size_a;
         self.cur_opacity += (self.target_opacity - self.cur_opacity) * op_a;
         self.cur_label_opacity += (self.target_label_opacity - self.cur_label_opacity) * op_a;
+        self.jiggle_amp += (self.target_jiggle_amp - self.jiggle_amp) * j_a;
+        if self.target_jiggle_amp <= 0.0 && self.jiggle_amp <= 0.004 {
+            self.jiggle_amp = 0.0;
+        }
+        if self.jiggle_amp > 0.004 || self.target_jiggle_amp > 0.0 {
+            self.jiggle_time += dt_s;
+        } else {
+            self.jiggle_time = 0.0;
+        }
 
+        let jiggle_settled = self.target_jiggle_amp <= 0.0 && self.jiggle_amp <= 0.0;
         let done = (self.cur_x - self.target_x).abs() <= TILE_POS_EPS
             && (self.cur_y - self.target_y).abs() <= TILE_POS_EPS
             && self.vel_x.abs() <= TILE_VEL_EPS
@@ -178,10 +358,21 @@ impl TileMotionState {
             && (self.cur_h - self.target_h).abs() <= TILE_SIZE_EPS
             && (self.cur_icon_px - self.target_icon_px).abs() <= TILE_SIZE_EPS
             && (self.cur_opacity - self.target_opacity).abs() <= TILE_OPACITY_EPS
-            && (self.cur_label_opacity - self.target_label_opacity).abs() <= TILE_OPACITY_EPS;
+            && (self.cur_label_opacity - self.target_label_opacity).abs() <= TILE_OPACITY_EPS
+            && (self.cur_scale - self.target_scale).abs() <= TILE_SCALE_EPS
+            && self.vel_scale.abs() <= TILE_SCALE_VEL_EPS
+            && (self.cur_lift_y - self.target_lift_y).abs() <= TILE_LIFT_EPS
+            && self.vel_lift_y.abs() <= TILE_VEL_EPS
+            && jiggle_settled;
 
-        if done {
+        if done && !self.dragging {
             self.snap_to_target();
+            false
+        } else if done {
+            self.cur_scale = self.target_scale;
+            self.vel_scale = 0.0;
+            self.cur_lift_y = self.target_lift_y;
+            self.vel_lift_y = 0.0;
             false
         } else {
             true
@@ -1644,6 +1835,249 @@ pub fn apply_icon_drop(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DragPreviewModel {
+    Packed {
+        base_order: Vec<String>,
+    },
+    Free {
+        base_slots: HashMap<String, (usize, usize, usize)>,
+        origin_slot: Option<(usize, usize, usize)>,
+    },
+}
+
+pub(crate) fn build_drag_preview_model(
+    cfg: &AppLauncherConfig,
+    current_layout: &PlacedLauncherLayout,
+    dragged_id: &str,
+) -> DragPreviewModel {
+    let mut sorted_items = current_layout.items.clone();
+    sorted_items.sort_by_key(|p| (p.page, p.row, p.col));
+    if cfg.auto_arrange {
+        let mut base_order = Vec::with_capacity(sorted_items.len());
+        let mut seen = HashSet::new();
+        for it in &sorted_items {
+            if seen.insert(it.desktop_id.clone()) {
+                base_order.push(it.desktop_id.clone());
+            }
+        }
+        for old_id in &cfg.ordered_apps {
+            if !cfg
+                .hidden_apps
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(old_id))
+                && seen.insert(old_id.clone())
+            {
+                base_order.push(old_id.clone());
+            }
+        }
+        DragPreviewModel::Packed { base_order }
+    } else {
+        let mut base_slots = HashMap::with_capacity(sorted_items.len());
+        for it in &sorted_items {
+            base_slots.insert(it.desktop_id.clone(), (it.page, it.col, it.row));
+        }
+        let origin_slot = base_slots.get(dragged_id).copied();
+        DragPreviewModel::Free {
+            base_slots,
+            origin_slot,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_drag_preview_layout(
+    apps: &[LauncherAppInfo],
+    cfg: &AppLauncherConfig,
+    metrics: &LauncherGridMetrics,
+    model: &DragPreviewModel,
+    dragged_id: &str,
+    target_page: usize,
+    target_col: usize,
+    target_row: usize,
+) -> PlacedLauncherLayout {
+    let hidden: HashSet<String> = cfg
+        .hidden_apps
+        .iter()
+        .map(|h| h.to_ascii_lowercase())
+        .collect();
+    let by_id: HashMap<&str, &LauncherAppInfo> = apps
+        .iter()
+        .filter(|a| !hidden.contains(&a.desktop_id.to_ascii_lowercase()))
+        .map(|a| (a.desktop_id.as_str(), a))
+        .collect();
+    if by_id.is_empty() {
+        return PlacedLauncherLayout {
+            items: Vec::new(),
+            page_count: 1,
+        };
+    }
+
+    let cols = metrics.cols.max(1);
+    let rows = metrics.rows.max(1);
+    let per_page = metrics.per_page.max(1);
+    let tc = target_col.min(cols - 1);
+    let tr = target_row.min(rows - 1);
+    let eff_page = if cfg.scope == LauncherAppScope::TopFitOnly {
+        0
+    } else {
+        target_page
+    };
+
+    let mut placed: Vec<PlacedAppIcon> = Vec::with_capacity(by_id.len());
+    match model {
+        DragPreviewModel::Packed { base_order } => {
+            let mut order = base_order.clone();
+            order.retain(|id| id != dragged_id);
+            let target_idx = (eff_page * per_page + tr * cols + tc).min(order.len());
+            order.insert(target_idx, dragged_id.to_string());
+
+            let mut seen = HashSet::new();
+            let mut ordered_apps: Vec<&LauncherAppInfo> = Vec::with_capacity(order.len());
+            for id in &order {
+                if let Some(&app) = by_id.get(id.as_str()) {
+                    if seen.insert(app.desktop_id.as_str()) {
+                        ordered_apps.push(app);
+                    }
+                }
+            }
+            let limit = if cfg.scope == LauncherAppScope::TopFitOnly {
+                per_page
+            } else {
+                ordered_apps.len()
+            };
+            for (idx, app) in ordered_apps.into_iter().take(limit).enumerate() {
+                let page = idx / per_page;
+                let in_page = idx % per_page;
+                let col = in_page % cols;
+                let row = in_page / cols;
+                placed.push(PlacedAppIcon {
+                    desktop_id: app.desktop_id.clone(),
+                    name: app.name.clone(),
+                    page,
+                    col,
+                    row,
+                    x: (col as f64 * metrics.cell_w).floor(),
+                    y: (row as f64 * metrics.cell_h).floor(),
+                });
+            }
+        }
+        DragPreviewModel::Free {
+            base_slots,
+            origin_slot,
+        } => {
+            let mut slots = base_slots.clone();
+            let target_slot = (eff_page, tc, tr);
+            let occupant = slots
+                .iter()
+                .find(|(id, &slot)| id.as_str() != dragged_id && slot == target_slot)
+                .map(|(id, _)| id.clone());
+            if let Some(other_id) = occupant {
+                if let Some(orig) = origin_slot {
+                    slots.insert(other_id, *orig);
+                } else {
+                    slots.remove(&other_id);
+                }
+            }
+            slots.insert(dragged_id.to_string(), target_slot);
+
+            let mut occupied = HashSet::new();
+            let mut slotted: Vec<(&LauncherAppInfo, (usize, usize, usize))> = slots
+                .iter()
+                .filter_map(|(id, &(p, c, r))| {
+                    let app = *by_id.get(id.as_str())?;
+                    if cfg.scope == LauncherAppScope::TopFitOnly && p > 0 {
+                        return None;
+                    }
+                    if c < cols && r < rows {
+                        Some((app, (p, c, r)))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            slotted.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.desktop_id.cmp(&b.0.desktop_id)));
+            for (app, slot) in slotted {
+                if cfg.scope == LauncherAppScope::TopFitOnly && placed.len() >= per_page {
+                    break;
+                }
+                if occupied.insert(slot) {
+                    placed.push(PlacedAppIcon {
+                        desktop_id: app.desktop_id.clone(),
+                        name: app.name.clone(),
+                        page: slot.0,
+                        col: slot.1,
+                        row: slot.2,
+                        x: (slot.1 as f64 * metrics.cell_w).floor(),
+                        y: (slot.2 as f64 * metrics.cell_h).floor(),
+                    });
+                }
+            }
+        }
+    }
+    finish_layout(placed)
+}
+
+pub(crate) fn hit_test_drag_cell_with_hysteresis(
+    center_x: f64,
+    center_y: f64,
+    metrics: &LauncherGridMetrics,
+    current_cell: (usize, usize),
+) -> Option<(usize, usize)> {
+    let cols = metrics.cols.max(1);
+    let rows = metrics.rows.max(1);
+    let raw_col = ((center_x / metrics.cell_w).floor() as isize)
+        .clamp(0, cols.saturating_sub(1) as isize) as usize;
+    let raw_row = ((center_y / metrics.cell_h).floor() as isize)
+        .clamp(0, rows.saturating_sub(1) as isize) as usize;
+
+    let (cur_col, cur_row) = (current_cell.0.min(cols - 1), current_cell.1.min(rows - 1));
+    if raw_col == cur_col && raw_row == cur_row {
+        return Some((cur_col, cur_row));
+    }
+
+    let inset_x = metrics.cell_w * 0.10;
+    let inset_y = metrics.cell_h * 0.10;
+
+    if raw_col > cur_col {
+        if center_x < raw_col as f64 * metrics.cell_w + inset_x {
+            return None;
+        }
+    } else if raw_col < cur_col && center_x > (raw_col + 1) as f64 * metrics.cell_w - inset_x {
+        return None;
+    }
+
+    if raw_row > cur_row {
+        if center_y < raw_row as f64 * metrics.cell_h + inset_y {
+            return None;
+        }
+    } else if raw_row < cur_row && center_y > (raw_row + 1) as f64 * metrics.cell_h - inset_y {
+        return None;
+    }
+
+    Some((raw_col, raw_row))
+}
+
+pub(crate) fn detect_drag_edge_hover(
+    pointer_x: f64,
+    grid_w: f64,
+    cell_w: f64,
+    cur_page: usize,
+    page_count: usize,
+) -> i8 {
+    if page_count <= 1 {
+        return 0;
+    }
+    let edge_zone = (cell_w * 0.42).clamp(20.0, 44.0).min(grid_w * 0.25);
+    if pointer_x <= edge_zone && cur_page > 0 {
+        -1
+    } else if pointer_x >= grid_w - edge_zone && cur_page + 1 < page_count {
+        1
+    } else {
+        0
+    }
+}
+
 pub fn auto_arrange_now(cfg: &mut AppLauncherConfig, current_layout: &PlacedLauncherLayout) {
     let mut sorted = current_layout.items.clone();
     sorted.sort_by_key(|p| (p.page, p.row, p.col));
@@ -1857,6 +2291,7 @@ pub fn estimate_icon_global_rect(
 struct LiveTile {
     desktop_id: String,
     widget: gtk::Overlay,
+    tile_inner: gtk::Box,
     icon_wrap: gtk::Box,
     icon_stage: gtk::Overlay,
     icon_pic: Option<gtk::Picture>,
@@ -1868,19 +2303,48 @@ struct LiveTile {
     applied_icon_px: i32,
     applied_label_visible: bool,
     applied_label_compact: bool,
+    applied_elevated: bool,
 }
 
 struct ActiveIconDrag {
     desktop_id: String,
     orig_x: f64,
     orig_y: f64,
+    start_x: f64,
+    start_y: f64,
     last_mx: f64,
     last_my: f64,
+    last_event_time: Instant,
+    vel_x: f64,
+    vel_y: f64,
     tile: gtk::Overlay,
     active: bool,
+    start_page: usize,
     cur_page: usize,
+    orig_slot: (usize, usize, usize),
+    preview_target: (usize, usize, usize),
+    pending_target: Option<(usize, usize, usize)>,
+    orig_layout: PlacedLauncherLayout,
+    model: DragPreviewModel,
     hover_edge: i8,
+    edge_hover_started: Option<Instant>,
+    hold_timer: Option<glib::SourceId>,
+    dwell_timer: Option<glib::SourceId>,
     edge_timer: Option<glib::SourceId>,
+}
+
+impl ActiveIconDrag {
+    fn cancel_timers(&mut self) {
+        if let Some(t) = self.hold_timer.take() {
+            t.remove();
+        }
+        if let Some(t) = self.dwell_timer.take() {
+            t.remove();
+        }
+        if let Some(t) = self.edge_timer.take() {
+            t.remove();
+        }
+    }
 }
 
 struct LauncherCardRuntime {
@@ -1905,21 +2369,31 @@ struct LauncherCardRuntime {
     icon_cache_gen: u64,
     last_header_key: Option<(i32, bool, bool, LauncherArrangeMode)>,
     last_pager_key: Option<(usize, usize, usize)>,
+    last_displayed_page: usize,
     initialized: bool,
     is_resizing: bool,
+    grid_overflow_visible: bool,
     anim_tick_active: bool,
     last_tick_us: Option<i64>,
-    drop_target: Option<(usize, usize)>,
     drag: Option<ActiveIconDrag>,
     header: gtk::Box,
     title_lbl: gtk::Label,
     freq_btn: gtk::Button,
     alpha_btn: gtk::Button,
     align_btn: gtk::Button,
+    grid_overlay: gtk::Overlay,
     grid_fixed: gtk::Fixed,
     drop_guide: gtk::DrawingArea,
     pager_box: gtk::Box,
     frame_ref: glib::WeakRef<gtk::Box>,
+}
+
+impl Drop for LauncherCardRuntime {
+    fn drop(&mut self) {
+        if let Some(mut drag) = self.drag.take() {
+            drag.cancel_timers();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1935,9 +2409,13 @@ impl AppLauncherHandle {
         if (guard.card_w - w).abs() < 0.25 && (guard.card_h - h).abs() < 0.25 {
             return;
         }
+        let weak = Rc::downgrade(&self.runtime);
+        if guard.drag.is_some() {
+            cancel_active_icon_drag(&mut guard, &weak);
+        }
         guard.card_w = w;
         guard.card_h = h;
-        reconcile_launcher_contents(&mut guard, &self.runtime, None, animate);
+        reconcile_launcher_contents(&mut guard, &weak, None, animate);
     }
 
     pub fn set_resizing(&self, resizing: bool) {
@@ -1947,7 +2425,12 @@ impl AppLauncherHandle {
         if guard.is_resizing == resizing {
             return;
         }
+        if resizing && guard.drag.is_some() {
+            let weak = Rc::downgrade(&self.runtime);
+            cancel_active_icon_drag(&mut guard, &weak);
+        }
         guard.is_resizing = resizing;
+        sync_grid_overflow_clip(&mut guard);
         if !resizing && !guard.anim_tick_active {
             schedule_publish_launcher_rects(&guard.monitor_name, &guard.ipc);
         }
@@ -1958,6 +2441,7 @@ impl AppLauncherHandle {
             return;
         };
         let cell_h = guard.metrics.cell_h;
+        let pixel_art = guard.render_style.get().pixel_art;
         let grid_fixed = guard.grid_fixed.clone();
         let mut i = 0;
         while i < guard.tiles.len() {
@@ -1967,13 +2451,15 @@ impl AppLauncherHandle {
                     grid_fixed.remove(&dead.widget);
                 }
             } else {
+                guard.tiles[i].motion.target_jiggle_amp = 0.0;
                 guard.tiles[i].motion.snap_to_target();
-                apply_tile_visual(&grid_fixed, &mut guard.tiles[i], cell_h);
+                apply_tile_visual(&grid_fixed, &mut guard.tiles[i], cell_h, pixel_art);
                 i += 1;
             }
         }
         guard.anim_tick_active = false;
         guard.last_tick_us = None;
+        sync_grid_overflow_clip(&mut guard);
         schedule_publish_launcher_rects(&guard.monitor_name, &guard.ipc);
     }
 }
@@ -1988,24 +2474,27 @@ fn find_tile_at(tiles: &[LiveTile], x: f64, y: f64) -> Option<usize> {
     })
 }
 
-fn sync_header_controls(rt: &mut LauncherCardRuntime) {
-    let header_h = rt.metrics.header_h.round() as i32;
-    let mode = rt.cfg.arrange_mode;
+fn configure_launcher_header(
+    header: &gtk::Box,
+    title_lbl: &gtk::Label,
+    freq_btn: &gtk::Button,
+    alpha_btn: &gtk::Button,
+    align_btn: &gtk::Button,
+    card_w: f64,
+    metrics: &LauncherGridMetrics,
+    mode: LauncherArrangeMode,
+) {
+    let header_h = metrics.header_h.round() as i32;
     let is_freq = mode == LauncherArrangeMode::FrequentlyUsed;
     let is_alpha = mode == LauncherArrangeMode::Alphabetical;
-    let hide_chips = rt.card_w < 140.0;
-    let key = (header_h, rt.metrics.compact_header, hide_chips, mode);
-    if rt.last_header_key == Some(key) {
-        return;
-    }
-    rt.last_header_key = Some(key);
+    let hide_chips = card_w < 140.0;
 
-    rt.header.set_size_request(-1, header_h);
-    rt.freq_btn.set_visible(!hide_chips);
-    rt.alpha_btn.set_visible(!hide_chips);
-    rt.align_btn.set_visible(!hide_chips);
+    header.set_size_request(-1, header_h);
+    freq_btn.set_visible(!hide_chips);
+    alpha_btn.set_visible(!hide_chips);
+    align_btn.set_visible(!hide_chips);
 
-    let title_text = match (mode, hide_chips, rt.metrics.compact_header) {
+    let title_text = match (mode, hide_chips, metrics.compact_header) {
         (LauncherArrangeMode::FrequentlyUsed, true, _)
         | (LauncherArrangeMode::FrequentlyUsed, false, true) => "よく使う",
         (LauncherArrangeMode::FrequentlyUsed, false, false) => "よく使うアプリ",
@@ -2017,36 +2506,68 @@ fn sync_header_controls(rt: &mut LauncherCardRuntime) {
         }
         (LauncherArrangeMode::Manual, false, false) => "アプリランチャー",
     };
-    rt.title_lbl.set_text(title_text);
+    title_lbl.set_text(title_text);
 
-    if rt.metrics.compact_header {
-        rt.freq_btn.set_label("★");
-        rt.alpha_btn.set_label("あ");
-        rt.freq_btn.add_css_class("compact");
-        rt.alpha_btn.add_css_class("compact");
-        rt.align_btn.add_css_class("compact");
+    if metrics.compact_header {
+        freq_btn.set_label("★");
+        alpha_btn.set_label("あ");
+        freq_btn.add_css_class("compact");
+        alpha_btn.add_css_class("compact");
+        align_btn.add_css_class("compact");
     } else {
-        rt.freq_btn.set_label("★ よく使う");
-        rt.alpha_btn.set_label("A-Z・あ");
-        rt.freq_btn.remove_css_class("compact");
-        rt.alpha_btn.remove_css_class("compact");
-        rt.align_btn.remove_css_class("compact");
+        freq_btn.set_label("★ よく使う");
+        alpha_btn.set_label("A-Z・あ");
+        freq_btn.remove_css_class("compact");
+        alpha_btn.remove_css_class("compact");
+        align_btn.remove_css_class("compact");
     }
     if is_freq {
-        rt.freq_btn.add_css_class("active");
+        freq_btn.add_css_class("active");
     } else {
-        rt.freq_btn.remove_css_class("active");
+        freq_btn.remove_css_class("active");
     }
     if is_alpha {
-        rt.alpha_btn.add_css_class("active");
+        alpha_btn.add_css_class("active");
     } else {
-        rt.alpha_btn.remove_css_class("active");
+        alpha_btn.remove_css_class("active");
     }
 }
 
-fn rebuild_pager_dots(rt: &mut LauncherCardRuntime, state_rc: &Rc<RefCell<LauncherCardRuntime>>) {
+fn sync_header_controls(rt: &mut LauncherCardRuntime) {
+    let header_h = rt.metrics.header_h.round() as i32;
+    let mode = rt.cfg.arrange_mode;
+    let hide_chips = rt.card_w < 140.0;
+    let key = (header_h, rt.metrics.compact_header, hide_chips, mode);
+    if rt.last_header_key == Some(key) {
+        return;
+    }
+    rt.last_header_key = Some(key);
+    configure_launcher_header(
+        &rt.header,
+        &rt.title_lbl,
+        &rt.freq_btn,
+        &rt.alpha_btn,
+        &rt.align_btn,
+        rt.card_w,
+        &rt.metrics,
+        mode,
+    );
+}
+
+fn rebuild_pager_dots(rt: &mut LauncherCardRuntime, state_weak: &Weak<RefCell<LauncherCardRuntime>>) {
     let page_count = rt.layout.page_count;
     let cur_page = rt.cfg.current_page.min(page_count.saturating_sub(1));
+    rebuild_pager_dots_for(rt, state_weak, page_count, cur_page);
+}
+
+fn rebuild_pager_dots_for(
+    rt: &mut LauncherCardRuntime,
+    state_weak: &Weak<RefCell<LauncherCardRuntime>>,
+    page_count: usize,
+    cur_page: usize,
+) {
+    let page_count = page_count.max(1);
+    let cur_page = cur_page.min(page_count.saturating_sub(1));
     let max_dots = (((rt.metrics.grid_w - 52.0) / 14.0).floor() as usize).clamp(0, 12);
     let pager_key = if page_count <= 1 {
         (0, 1, 0)
@@ -2072,9 +2593,15 @@ fn rebuild_pager_dots(rt: &mut LauncherCardRuntime, state_rc: &Rc<RefCell<Launch
     prev_btn.set_has_frame(false);
     prev_btn.set_sensitive(cur_page > 0);
     {
-        let st = Rc::clone(state_rc);
+        let st = Weak::clone(state_weak);
         prev_btn.connect_clicked(move |_| {
-            let mut guard = st.borrow_mut();
+            let Some(st_rc) = st.upgrade() else { return };
+            let Ok(mut guard) = st_rc.try_borrow_mut() else {
+                return;
+            };
+            if guard.drag.is_some() {
+                return;
+            }
             if guard.cfg.current_page > 0 {
                 guard.cfg.current_page -= 1;
                 save_launcher_config(&guard.widget_id, &guard.cfg);
@@ -2109,9 +2636,15 @@ fn rebuild_pager_dots(rt: &mut LauncherCardRuntime, state_rc: &Rc<RefCell<Launch
             dot.set_has_frame(false);
             dot.set_valign(gtk::Align::Center);
             dot.set_tooltip_text(Some(&format!("ページ {} / {}", p + 1, page_count)));
-            let st = Rc::clone(state_rc);
+            let st = Weak::clone(state_weak);
             dot.connect_clicked(move |_| {
-                let mut guard = st.borrow_mut();
+                let Some(st_rc) = st.upgrade() else { return };
+                let Ok(mut guard) = st_rc.try_borrow_mut() else {
+                    return;
+                };
+                if guard.drag.is_some() {
+                    return;
+                }
                 if guard.cfg.current_page != p {
                     guard.cfg.current_page = p;
                     save_launcher_config(&guard.widget_id, &guard.cfg);
@@ -2127,9 +2660,15 @@ fn rebuild_pager_dots(rt: &mut LauncherCardRuntime, state_rc: &Rc<RefCell<Launch
     next_btn.set_has_frame(false);
     next_btn.set_sensitive(cur_page + 1 < page_count);
     {
-        let st = Rc::clone(state_rc);
+        let st = Weak::clone(state_weak);
         next_btn.connect_clicked(move |_| {
-            let mut guard = st.borrow_mut();
+            let Some(st_rc) = st.upgrade() else { return };
+            let Ok(mut guard) = st_rc.try_borrow_mut() else {
+                return;
+            };
+            if guard.drag.is_some() {
+                return;
+            }
             if guard.cfg.current_page + 1 < guard.layout.page_count {
                 guard.cfg.current_page += 1;
                 save_launcher_config(&guard.widget_id, &guard.cfg);
@@ -2171,7 +2710,7 @@ fn compute_tile_icon_global_rect(rt: &LauncherCardRuntime, tile: &LiveTile) -> R
 }
 
 thread_local! {
-    static LIVE_LAUNCHER_RUNTIMES: RefCell<Vec<(String, glib::WeakRef<gtk::Box>, Rc<RefCell<LauncherCardRuntime>>)>> =
+    static LIVE_LAUNCHER_RUNTIMES: RefCell<Vec<(String, glib::WeakRef<gtk::Box>, Weak<RefCell<LauncherCardRuntime>>)>> =
         const { RefCell::new(Vec::new()) };
     static LAST_PUBLISHED_LAUNCHER_RECTS: RefCell<HashMap<String, HashMap<String, RectI32>>> =
         RefCell::new(HashMap::new());
@@ -2180,11 +2719,11 @@ thread_local! {
 fn register_live_launcher(
     monitor_name: &str,
     card_ref: glib::WeakRef<gtk::Box>,
-    rt: Rc<RefCell<LauncherCardRuntime>>,
+    rt: Weak<RefCell<LauncherCardRuntime>>,
 ) {
     LIVE_LAUNCHER_RUNTIMES.with(|cell| {
         let mut list = cell.borrow_mut();
-        list.retain(|(_, w, _)| w.upgrade().is_some());
+        list.retain(|(_, w, r)| w.upgrade().is_some() && r.strong_count() > 0);
         list.push((monitor_name.to_string(), card_ref, rt));
     });
 }
@@ -2192,10 +2731,10 @@ fn register_live_launcher(
 fn publish_monitor_launcher_rects_now(monitor_name: &str, ipc_override: Option<&IpcClient>) -> bool {
     let live_entries: Vec<Rc<RefCell<LauncherCardRuntime>>> = LIVE_LAUNCHER_RUNTIMES.with(|cell| {
         let mut list = cell.borrow_mut();
-        list.retain(|(_, w, _)| w.upgrade().is_some());
+        list.retain(|(_, w, r)| w.upgrade().is_some() && r.strong_count() > 0);
         list.iter()
             .filter(|(m, _, _)| m == monitor_name)
-            .map(|(_, _, rt)| Rc::clone(rt))
+            .filter_map(|(_, _, rt)| rt.upgrade())
             .collect()
     });
 
@@ -2314,6 +2853,7 @@ fn build_app_tile_widget(
 ) -> (
     gtk::Overlay,
     gtk::Box,
+    gtk::Box,
     gtk::Overlay,
     Option<gtk::Picture>,
     Option<gtk::Image>,
@@ -2428,10 +2968,42 @@ fn build_app_tile_widget(
     tile.set_measure_overlay(&tile_inner, false);
     tile.set_clip_overlay(&tile_inner, true);
 
-    (tile, icon_wrap, icon_stage, icon_pic, icon_img, lbl)
+    (tile, tile_inner, icon_wrap, icon_stage, icon_pic, icon_img, lbl)
 }
 
-fn apply_tile_visual(grid_fixed: &gtk::Fixed, tile: &mut LiveTile, cell_h: f64) {
+fn apply_tile_transform(grid_fixed: &gtk::Fixed, tile: &LiveTile, pixel_art: bool) {
+    let (angle_deg, wobble_x, wobble_y) = jiggle_transform_offsets(&tile.motion, pixel_art);
+    let is_identity = (tile.motion.cur_scale - 1.0).abs() < 0.001
+        && angle_deg.abs() < 0.02
+        && tile.motion.cur_lift_y.abs() < 0.05
+        && wobble_x.abs() < 0.05
+        && wobble_y.abs() < 0.05;
+    if is_identity {
+        grid_fixed.move_(&tile.widget, tile.motion.cur_x, tile.motion.cur_y);
+        return;
+    }
+    let cx = (tile.motion.cur_w * 0.5) as f32;
+    let cy = (tile.motion.cur_h * 0.5) as f32;
+    let tx = (tile.motion.cur_x + wobble_x) as f32 + cx;
+    let ty = (tile.motion.cur_y + tile.motion.cur_lift_y + wobble_y) as f32 + cy;
+    let mut transform = gtk::gsk::Transform::new().translate(&gtk::graphene::Point::new(tx, ty));
+    if angle_deg.abs() >= 0.02 {
+        transform = transform.rotate(angle_deg as f32);
+    }
+    if (tile.motion.cur_scale - 1.0).abs() >= 0.001 {
+        let s = tile.motion.cur_scale as f32;
+        transform = transform.scale(s, s);
+    }
+    transform = transform.translate(&gtk::graphene::Point::new(-cx, -cy));
+    grid_fixed.set_child_transform(&tile.widget, Some(&transform));
+}
+
+fn apply_tile_visual(
+    grid_fixed: &gtk::Fixed,
+    tile: &mut LiveTile,
+    cell_h: f64,
+    pixel_art: bool,
+) {
     let tw = tile.motion.cur_w.round().max(20.0) as i32;
     let th = tile.motion.cur_h.round().max(20.0) as i32;
     if tw != tile.applied_w || th != tile.applied_h {
@@ -2469,26 +3041,53 @@ fn apply_tile_visual(grid_fixed: &gtk::Fixed, tile: &mut LiveTile, cell_h: f64) 
         }
     }
 
+    let elevated = tile.motion.is_visually_elevated();
+    if elevated != tile.applied_elevated {
+        tile.applied_elevated = elevated;
+        let ov = if elevated {
+            gtk::Overflow::Visible
+        } else {
+            gtk::Overflow::Hidden
+        };
+        tile.widget.set_overflow(ov);
+        tile.widget.set_clip_overlay(&tile.tile_inner, !elevated);
+    }
+
     tile.widget.set_opacity(tile.motion.cur_opacity.clamp(0.0, 1.0));
-    if !tile.motion.dragging {
-        grid_fixed.move_(&tile.widget, tile.motion.cur_x, tile.motion.cur_y);
+    apply_tile_transform(grid_fixed, tile, pixel_art);
+}
+
+fn sync_grid_overflow_clip(rt: &mut LauncherCardRuntime) {
+    let allow_overflow = !rt.is_resizing
+        && (rt.drag.as_ref().is_some_and(|d| d.active)
+            || rt.tiles.iter().any(|t| t.motion.is_visually_elevated()));
+    if allow_overflow != rt.grid_overflow_visible {
+        rt.grid_overflow_visible = allow_overflow;
+        let ov = if allow_overflow {
+            gtk::Overflow::Visible
+        } else {
+            gtk::Overflow::Hidden
+        };
+        rt.grid_fixed.set_overflow(ov);
+        rt.grid_overlay.set_overflow(ov);
+        rt.grid_overlay.set_clip_overlay(&rt.grid_fixed, !allow_overflow);
     }
 }
 
-fn ensure_tile_anim_tick(rt: &mut LauncherCardRuntime, state_rc: &Rc<RefCell<LauncherCardRuntime>>) {
+fn ensure_tile_anim_tick(rt: &mut LauncherCardRuntime, state_weak: &Weak<RefCell<LauncherCardRuntime>>) {
     if rt.anim_tick_active {
         return;
     }
     rt.anim_tick_active = true;
     rt.last_tick_us = None;
-    let st = Rc::clone(state_rc);
+    let st = Weak::clone(state_weak);
     let weak_grid = rt.grid_fixed.downgrade();
     rt.grid_fixed.add_tick_callback(move |grid, clock| {
-        if weak_grid.upgrade().is_none() {
+        let (Some(_grid_alive), Some(st_rc)) = (weak_grid.upgrade(), st.upgrade()) else {
             return glib::ControlFlow::Break;
-        }
+        };
         let now_us = clock.frame_time();
-        let Ok(mut guard) = st.try_borrow_mut() else {
+        let Ok(mut guard) = st_rc.try_borrow_mut() else {
             return glib::ControlFlow::Continue;
         };
         if !guard.anim_tick_active {
@@ -2499,6 +3098,7 @@ fn ensure_tile_anim_tick(rt: &mut LauncherCardRuntime, state_rc: &Rc<RefCell<Lau
             None => 1.0 / 60.0,
         };
         let cell_h = guard.metrics.cell_h;
+        let pixel_art = guard.render_style.get().pixel_art;
         let mut any_active = false;
         let mut i = 0;
         while i < guard.tiles.len() {
@@ -2510,13 +3110,22 @@ fn ensure_tile_anim_tick(rt: &mut LauncherCardRuntime, state_rc: &Rc<RefCell<Lau
                     grid.remove(&dead.widget);
                 }
             } else {
-                apply_tile_visual(grid, &mut guard.tiles[i], cell_h);
+                apply_tile_visual(grid, &mut guard.tiles[i], cell_h, pixel_art);
                 if moving || guard.tiles[i].motion.exiting {
                     any_active = true;
                 }
                 i += 1;
             }
         }
+        if guard
+            .drag
+            .as_ref()
+            .is_some_and(|d| d.active && d.hover_edge != 0)
+        {
+            guard.drop_guide.queue_draw();
+            any_active = true;
+        }
+        sync_grid_overflow_clip(&mut guard);
         if !any_active {
             guard.anim_tick_active = false;
             guard.last_tick_us = None;
@@ -2532,7 +3141,7 @@ fn ensure_tile_anim_tick(rt: &mut LauncherCardRuntime, state_rc: &Rc<RefCell<Lau
 
 fn reconcile_launcher_contents(
     rt: &mut LauncherCardRuntime,
-    state_rc: &Rc<RefCell<LauncherCardRuntime>>,
+    state_weak: &Weak<RefCell<LauncherCardRuntime>>,
     preserve_drag_id: Option<&str>,
     animate: bool,
 ) {
@@ -2569,11 +3178,23 @@ fn reconcile_launcher_contents(
         rt.cfg.current_page = rt.layout.page_count.saturating_sub(1);
     }
     let cur_page = rt.cfg.current_page;
+    let pixel_art = rt.render_style.get().pixel_art;
 
     let should_animate = animate
         && rt.initialized
         && rt.render_style.get().enable_animations
         && rt.grid_fixed.is_mapped();
+
+    let page_changed = rt.initialized && !rt.is_resizing && cur_page != rt.last_displayed_page;
+    let page_slide: f64 = if !page_changed || !should_animate {
+        0.0
+    } else if cur_page > rt.last_displayed_page {
+        1.0
+    } else {
+        -1.0
+    };
+    let enter_offset_x = page_slide * metrics.grid_w * 0.32;
+    let exit_drift_x = -page_slide * metrics.grid_w * 0.32;
 
     let mut existing: HashMap<String, LiveTile> = HashMap::with_capacity(rt.tiles.len());
     for tile in rt.tiles.drain(..) {
@@ -2606,17 +3227,17 @@ fn reconcile_launcher_contents(
                 tile.motion.target_w = tw;
                 tile.motion.target_h = th;
                 tile.motion.target_icon_px = f64::from(metrics.icon_px.max(16));
-                tile.motion.target_opacity = 1.0;
-                tile.motion.target_label_opacity = if metrics.show_labels { 1.0 } else { 0.0 };
+                tile.motion.target_jiggle_amp = 0.0;
                 preserve_widget = Some(tile.widget.clone());
             } else {
                 tile.motion.dragging = false;
+                tile.motion.target_jiggle_amp = 0.0;
                 tile.motion.retarget(x0, y0, tw, th, metrics.icon_px, metrics.show_labels);
                 tile.widget.set_can_target(true);
             }
             if !should_animate {
                 tile.motion.snap_to_target();
-                apply_tile_visual(&rt.grid_fixed, &mut tile, metrics.cell_h);
+                apply_tile_visual(&rt.grid_fixed, &mut tile, metrics.cell_h, pixel_art);
             }
             next_tiles.push(tile);
             continue;
@@ -2626,23 +3247,35 @@ fn reconcile_launcher_contents(
             continue;
         };
         let motion = if should_animate {
-            TileMotionState::new_entering(x0, y0, tw, th, metrics.icon_px, metrics.show_labels)
+            TileMotionState::new_entering_with_offset(
+                x0,
+                y0,
+                enter_offset_x,
+                tw,
+                th,
+                metrics.icon_px,
+                metrics.show_labels,
+            )
         } else {
             TileMotionState::new_settled(x0, y0, tw, th, metrics.icon_px, metrics.show_labels)
-        };
-        let (tile_w, icon_wrap, icon_stage, icon_pic, icon_img, label) = build_app_tile_widget(
-            app_info,
-            &mut rt.icon_paintables,
-            &metrics,
-            scale_factor,
-            tw.round() as i32,
-            th.round() as i32,
-            motion.cur_opacity,
-        );
+        }
+        .with_jiggle_id(&item.desktop_id);
+
+        let (tile_w, tile_inner, icon_wrap, icon_stage, icon_pic, icon_img, label) =
+            build_app_tile_widget(
+                app_info,
+                &mut rt.icon_paintables,
+                &metrics,
+                scale_factor,
+                tw.round() as i32,
+                th.round() as i32,
+                motion.cur_opacity,
+            );
         rt.grid_fixed.put(&tile_w, motion.cur_x, motion.cur_y);
         let mut live = LiveTile {
             desktop_id: item.desktop_id.clone(),
             widget: tile_w,
+            tile_inner,
             icon_wrap,
             icon_stage,
             icon_pic,
@@ -2654,9 +3287,10 @@ fn reconcile_launcher_contents(
             applied_icon_px: metrics.icon_px,
             applied_label_visible: metrics.show_labels,
             applied_label_compact: metrics.cell_h < 62.0,
+            applied_elevated: false,
         };
         if !should_animate {
-            apply_tile_visual(&rt.grid_fixed, &mut live, metrics.cell_h);
+            apply_tile_visual(&rt.grid_fixed, &mut live, metrics.cell_h, pixel_art);
         }
         next_tiles.push(live);
     }
@@ -2665,11 +3299,16 @@ fn reconcile_launcher_contents(
     for (id, mut tile) in existing {
         if preserve_drag_id == Some(id.as_str()) {
             tile.motion.dragging = true;
+            tile.motion.target_jiggle_amp = 0.0;
             preserve_widget = Some(tile.widget.clone());
             next_tiles.push(tile);
         } else if should_animate {
             tile.motion.dragging = false;
-            tile.motion.mark_exiting();
+            if exit_drift_x.abs() >= 1.0 {
+                tile.motion.mark_exiting_with_drift(exit_drift_x);
+            } else {
+                tile.motion.mark_exiting();
+            }
             tile.widget.set_can_target(false);
             next_tiles.push(tile);
         } else if tile.widget.parent().is_some() {
@@ -2678,6 +3317,212 @@ fn reconcile_launcher_contents(
     }
 
     rt.tiles = next_tiles;
+    rt.last_displayed_page = cur_page;
+
+    let top_widget = preserve_widget.or_else(|| {
+        rt.tiles
+            .iter()
+            .find(|t| t.motion.landing)
+            .map(|t| t.widget.clone())
+    });
+    if let Some(dt) = top_widget {
+        if let Some(last) = rt.grid_fixed.last_child() {
+            if last != *dt.upcast_ref::<gtk::Widget>() {
+                dt.insert_after(&rt.grid_fixed, Some(&last));
+            }
+        }
+    }
+
+    sync_header_controls(rt);
+    rebuild_pager_dots(rt, state_weak);
+    sync_grid_overflow_clip(rt);
+    rt.drop_guide.queue_draw();
+    rt.initialized = true;
+
+    if should_animate {
+        ensure_tile_anim_tick(rt, state_weak);
+    } else if !rt.is_resizing {
+        schedule_publish_launcher_rects(&rt.monitor_name, &rt.ipc);
+    }
+}
+
+fn apply_live_drag_preview(
+    rt: &mut LauncherCardRuntime,
+    state_weak: &Weak<RefCell<LauncherCardRuntime>>,
+    page_slide_dir: i8,
+) {
+    let Some(drag_snap) = rt.drag.as_ref().map(|d| {
+        (
+            d.desktop_id.clone(),
+            d.cur_page,
+            d.preview_target,
+            d.model.clone(),
+            d.orig_layout.page_count,
+        )
+    }) else {
+        return;
+    };
+    let (drag_id, cur_page, preview_target, model, orig_page_count) = drag_snap;
+    let metrics = rt.metrics;
+    let pixel_art = rt.render_style.get().pixel_art;
+    let scale_factor = rt.grid_fixed.scale_factor().max(1);
+    let should_animate =
+        rt.initialized && rt.render_style.get().enable_animations && rt.grid_fixed.is_mapped();
+
+    let preview = compute_drag_preview_layout(
+        &rt.apps,
+        &rt.cfg,
+        &metrics,
+        &model,
+        &drag_id,
+        preview_target.0,
+        preview_target.1,
+        preview_target.2,
+    );
+
+    let apps_by_id: HashMap<&str, &LauncherAppInfo> = rt
+        .apps
+        .iter()
+        .map(|a| (a.desktop_id.as_str(), a))
+        .collect();
+
+    let mut existing: HashMap<String, LiveTile> = HashMap::with_capacity(rt.tiles.len());
+    for tile in rt.tiles.drain(..) {
+        if let Some(prev) = existing.insert(tile.desktop_id.clone(), tile) {
+            if prev.widget.parent().is_some() {
+                rt.grid_fixed.remove(&prev.widget);
+            }
+        }
+    }
+
+    let enter_offset_x = if page_slide_dir != 0 {
+        f64::from(page_slide_dir) * metrics.grid_w * 0.35
+    } else {
+        24.0
+    };
+    let exit_drift_x = if page_slide_dir != 0 {
+        -f64::from(page_slide_dir) * metrics.grid_w * 0.35
+    } else {
+        24.0
+    };
+    let sibling_jiggle = if should_animate { 1.0 } else { 0.0 };
+
+    let mut next_tiles: Vec<LiveTile> = Vec::with_capacity(metrics.per_page + existing.len());
+    let mut preserve_widget: Option<gtk::Overlay> = None;
+
+    for item in preview.items.iter().filter(|p| p.page == cur_page) {
+        let x0 = (item.col as f64 * metrics.cell_w).floor();
+        let x1 = ((item.col + 1) as f64 * metrics.cell_w)
+            .floor()
+            .min(metrics.grid_w.floor());
+        let y0 = (item.row as f64 * metrics.cell_h).floor();
+        let y1 = ((item.row + 1) as f64 * metrics.cell_h)
+            .floor()
+            .min(metrics.grid_h.floor());
+        let tw = (x1 - x0).max(20.0);
+        let th = (y1 - y0).max(20.0);
+
+        if let Some(mut tile) = existing.remove(&item.desktop_id) {
+            if item.desktop_id == drag_id {
+                tile.motion.dragging = true;
+                tile.motion.target_jiggle_amp = 0.0;
+                preserve_widget = Some(tile.widget.clone());
+            } else {
+                tile.motion.dragging = false;
+                tile.motion.target_jiggle_amp = sibling_jiggle;
+                tile.motion.retarget_for_reorder(
+                    x0,
+                    y0,
+                    tw,
+                    th,
+                    metrics.icon_px,
+                    metrics.show_labels,
+                );
+                tile.widget.set_can_target(true);
+            }
+            if !should_animate {
+                tile.motion.snap_to_target();
+                apply_tile_visual(&rt.grid_fixed, &mut tile, metrics.cell_h, pixel_art);
+            }
+            next_tiles.push(tile);
+            continue;
+        }
+
+        let Some(&app_info) = apps_by_id.get(item.desktop_id.as_str()) else {
+            continue;
+        };
+        let mut motion = if should_animate {
+            TileMotionState::new_entering_with_offset(
+                x0,
+                y0,
+                enter_offset_x,
+                tw,
+                th,
+                metrics.icon_px,
+                metrics.show_labels,
+            )
+        } else {
+            TileMotionState::new_settled(x0, y0, tw, th, metrics.icon_px, metrics.show_labels)
+        }
+        .with_jiggle_id(&item.desktop_id);
+        motion.target_jiggle_amp = sibling_jiggle;
+
+        let (tile_w, tile_inner, icon_wrap, icon_stage, icon_pic, icon_img, label) =
+            build_app_tile_widget(
+                app_info,
+                &mut rt.icon_paintables,
+                &metrics,
+                scale_factor,
+                tw.round() as i32,
+                th.round() as i32,
+                motion.cur_opacity,
+            );
+        rt.grid_fixed.put(&tile_w, motion.cur_x, motion.cur_y);
+        let mut live = LiveTile {
+            desktop_id: item.desktop_id.clone(),
+            widget: tile_w,
+            tile_inner,
+            icon_wrap,
+            icon_stage,
+            icon_pic,
+            icon_img,
+            label,
+            motion,
+            applied_w: tw.round() as i32,
+            applied_h: th.round() as i32,
+            applied_icon_px: metrics.icon_px,
+            applied_label_visible: metrics.show_labels,
+            applied_label_compact: metrics.cell_h < 62.0,
+            applied_elevated: false,
+        };
+        if !should_animate {
+            apply_tile_visual(&rt.grid_fixed, &mut live, metrics.cell_h, pixel_art);
+        }
+        next_tiles.push(live);
+    }
+
+    for (id, mut tile) in existing {
+        if id == drag_id {
+            tile.motion.dragging = true;
+            tile.motion.target_jiggle_amp = 0.0;
+            preserve_widget = Some(tile.widget.clone());
+            next_tiles.push(tile);
+        } else if should_animate {
+            tile.motion.dragging = false;
+            tile.motion.mark_exiting_with_drift(exit_drift_x);
+            tile.widget.set_can_target(false);
+            next_tiles.push(tile);
+        } else if tile.widget.parent().is_some() {
+            rt.grid_fixed.remove(&tile.widget);
+        }
+    }
+
+    rt.tiles = next_tiles;
+    if page_slide_dir != 0 {
+        rt.last_displayed_page = cur_page;
+        let preview_pages = preview.page_count.max(orig_page_count);
+        rebuild_pager_dots_for(rt, state_weak, preview_pages, cur_page);
+    }
 
     if let Some(dt) = preserve_widget {
         if let Some(last) = rt.grid_fixed.last_child() {
@@ -2687,70 +3532,486 @@ fn reconcile_launcher_contents(
         }
     }
 
-    sync_header_controls(rt);
-    rebuild_pager_dots(rt, state_rc);
+    sync_grid_overflow_clip(rt);
     rt.drop_guide.queue_draw();
-    rt.initialized = true;
-
     if should_animate {
-        ensure_tile_anim_tick(rt, state_rc);
-    } else if !rt.is_resizing {
-        schedule_publish_launcher_rects(&rt.monitor_name, &rt.ipc);
+        ensure_tile_anim_tick(rt, state_weak);
     }
 }
 
-fn schedule_edge_page_flip(state_rc: &Rc<RefCell<LauncherCardRuntime>>, dir: i8) {
-    let timer_id = glib::timeout_add_local_once(Duration::from_millis(450), {
-        let st = Rc::clone(state_rc);
-        move || {
-            let mut guard = st.borrow_mut();
-            let page_count = guard.layout.page_count;
-            let Some(drag) = guard.drag.as_mut() else {
-                return;
-            };
-            drag.edge_timer = None;
-            if !drag.active || drag.hover_edge != dir {
-                return;
-            }
-            let next_page = if dir < 0 {
-                drag.cur_page.saturating_sub(1)
-            } else {
-                (drag.cur_page + 1).min(page_count.saturating_sub(1))
-            };
-            if next_page == drag.cur_page {
-                return;
-            }
-            drag.cur_page = next_page;
-            let drag_id = drag.desktop_id.clone();
-            let (last_mx, last_my) = (drag.last_mx, drag.last_my);
-            guard.cfg.current_page = next_page;
-            let col = ((last_mx + guard.metrics.cell_w * 0.5) / guard.metrics.cell_w)
-                .floor()
-                .max(0.0) as usize;
-            let row = ((last_my + guard.metrics.cell_h * 0.5) / guard.metrics.cell_h)
-                .floor()
-                .max(0.0) as usize;
-            guard.drop_target = Some((
-                col.min(guard.metrics.cols.saturating_sub(1)),
-                row.min(guard.metrics.rows.saturating_sub(1)),
-            ));
-            reconcile_launcher_contents(&mut guard, &st, Some(&drag_id), true);
+struct ActivatedIconDragUi {
+    desktop: DesktopManager,
+    grid_fixed: gtk::Fixed,
+    tile: gtk::Overlay,
+}
 
-            let still_can_flip = (dir < 0 && next_page > 0)
-                || (dir > 0 && next_page + 1 < guard.layout.page_count);
-            drop(guard);
-            if still_can_flip {
-                schedule_edge_page_flip(&st, dir);
+fn finish_activate_icon_drag_ui(
+    ui: ActivatedIconDragUi,
+    claim_gesture: Option<&gtk::GestureDrag>,
+) {
+    if let Some(gesture) = claim_gesture {
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+    }
+    ui.desktop.close_menu();
+    if let Some(last) = ui.grid_fixed.last_child() {
+        if last != *ui.tile.upcast_ref::<gtk::Widget>() {
+            ui.tile.insert_after(&ui.grid_fixed, Some(&last));
+        }
+    }
+}
+
+fn activate_icon_drag(
+    guard: &mut LauncherCardRuntime,
+    state_weak: &Weak<RefCell<LauncherCardRuntime>>,
+) -> Option<ActivatedIconDragUi> {
+    let drag = guard.drag.as_mut()?;
+    if let Some(t) = drag.hold_timer.take() {
+        t.remove();
+    }
+    if drag.active {
+        return None;
+    }
+    drag.active = true;
+    guard.grid_fixed.add_css_class("reordering");
+    drag.tile.remove_css_class("pressed");
+    drag.tile.add_css_class("dragging");
+
+    let ui = ActivatedIconDragUi {
+        desktop: guard.desktop.clone(),
+        grid_fixed: guard.grid_fixed.clone(),
+        tile: drag.tile.clone(),
+    };
+    let drag_id = drag.desktop_id.clone();
+    let should_animate = guard.initialized
+        && guard.render_style.get().enable_animations
+        && guard.grid_fixed.is_mapped();
+    let cell_h = guard.metrics.cell_h;
+    let pixel_art = guard.render_style.get().pixel_art;
+    let drag_scale = f64::from(ringo_ipc::motion::IOS_ICON_DRAG_SCALE);
+    let drag_lift_y = f64::from(ringo_ipc::motion::IOS_ICON_DRAG_LIFT_Y);
+    let drag_opacity = f64::from(ringo_ipc::motion::IOS_ICON_DRAG_OPACITY);
+
+    for t in &mut guard.tiles {
+        if t.desktop_id == drag_id {
+            t.motion.dragging = true;
+            t.motion.landing = false;
+            t.motion.target_scale = drag_scale;
+            t.motion.target_lift_y = drag_lift_y;
+            t.motion.target_opacity = drag_opacity;
+            t.motion.target_label_opacity = 0.0;
+            t.motion.target_jiggle_amp = 0.0;
+            if !should_animate {
+                t.motion.cur_scale = drag_scale;
+                t.motion.cur_lift_y = drag_lift_y;
+                t.motion.cur_opacity = drag_opacity;
+                t.motion.cur_label_opacity = 0.0;
+                t.motion.jiggle_amp = 0.0;
+                apply_tile_visual(&guard.grid_fixed, t, cell_h, pixel_art);
+            }
+        } else if !t.motion.exiting {
+            t.motion.target_jiggle_amp = if should_animate { 1.0 } else { 0.0 };
+        }
+    }
+
+    sync_grid_overflow_clip(guard);
+    guard.drop_guide.queue_draw();
+    if should_animate {
+        ensure_tile_anim_tick(guard, state_weak);
+    }
+    Some(ui)
+}
+
+fn cancel_active_icon_drag(
+    guard: &mut LauncherCardRuntime,
+    state_weak: &Weak<RefCell<LauncherCardRuntime>>,
+) {
+    let Some(mut drag) = guard.drag.take() else {
+        return;
+    };
+    drag.cancel_timers();
+    guard.grid_fixed.remove_css_class("reordering");
+    drag.tile.remove_css_class("pressed");
+    drag.tile.remove_css_class("dragging");
+    let show_labels = guard.metrics.show_labels;
+    for t in &mut guard.tiles {
+        t.motion.target_jiggle_amp = 0.0;
+        if t.desktop_id == drag.desktop_id {
+            t.motion.dragging = false;
+            t.motion.landing = true;
+            t.motion.pos_omega = ringo_ipc::motion::IOS_ICON_DROP_POS_OMEGA;
+            t.motion.pos_damping = ringo_ipc::motion::IOS_ICON_DROP_POS_DAMPING;
+            t.motion.target_scale = 1.0;
+            t.motion.target_lift_y = 0.0;
+            t.motion.target_opacity = 1.0;
+            t.motion.target_label_opacity = if show_labels { 1.0 } else { 0.0 };
+        }
+    }
+    guard.cfg.current_page = drag.start_page;
+    reconcile_launcher_contents(guard, state_weak, None, true);
+    guard.drop_guide.queue_draw();
+}
+
+fn schedule_reorder_dwell(
+    state_weak: &Weak<RefCell<LauncherCardRuntime>>,
+    target: (usize, usize, usize),
+) {
+    let timer_id = glib::timeout_add_local_once(
+        Duration::from_millis(ringo_ipc::motion::IOS_ICON_REORDER_DWELL_MS),
+        {
+            let st = Weak::clone(state_weak);
+            move || {
+                let Some(st_rc) = st.upgrade() else { return };
+                let Ok(mut guard) = st_rc.try_borrow_mut() else {
+                    return;
+                };
+                let Some(drag) = guard.drag.as_mut() else {
+                    return;
+                };
+                drag.dwell_timer = None;
+                if !drag.active || drag.pending_target != Some(target) {
+                    return;
+                }
+                drag.pending_target = None;
+                if drag.preview_target == target {
+                    return;
+                }
+                drag.preview_target = target;
+                apply_live_drag_preview(&mut guard, &st, 0);
+            }
+        },
+    );
+    let mut timer_opt = Some(timer_id);
+    let mut old_timer: Option<glib::SourceId> = None;
+    if let Some(st_rc) = state_weak.upgrade() {
+        if let Ok(mut guard) = st_rc.try_borrow_mut() {
+            if let Some(drag) = guard.drag.as_mut() {
+                old_timer = drag.dwell_timer.take();
+                drag.dwell_timer = timer_opt.take();
             }
         }
-    });
-    if let Some(drag) = state_rc.borrow_mut().drag.as_mut() {
-        if let Some(old) = drag.edge_timer.take() {
-            old.remove();
+    }
+    if let Some(old) = old_timer {
+        old.remove();
+    }
+    if let Some(t) = timer_opt {
+        t.remove();
+    }
+}
+
+fn schedule_edge_page_flip(state_weak: &Weak<RefCell<LauncherCardRuntime>>, dir: i8) {
+    let timer_id = glib::timeout_add_local_once(
+        Duration::from_millis(ringo_ipc::motion::IOS_ICON_EDGE_FLIP_MS),
+        {
+            let st = Weak::clone(state_weak);
+            move || {
+                let Some(st_rc) = st.upgrade() else { return };
+                let Ok(mut guard) = st_rc.try_borrow_mut() else {
+                    return;
+                };
+                let page_count = guard
+                    .drag
+                    .as_ref()
+                    .map(|d| d.orig_layout.page_count.max(guard.layout.page_count))
+                    .unwrap_or(guard.layout.page_count);
+                let m = guard.metrics;
+                let Some(drag) = guard.drag.as_mut() else {
+                    return;
+                };
+                drag.edge_timer = None;
+                if !drag.active || drag.hover_edge != dir {
+                    return;
+                }
+                let next_page = if dir < 0 {
+                    drag.cur_page.saturating_sub(1)
+                } else {
+                    (drag.cur_page + 1).min(page_count.saturating_sub(1))
+                };
+                if next_page == drag.cur_page {
+                    return;
+                }
+                drag.cur_page = next_page;
+                drag.edge_hover_started = Some(Instant::now());
+                if let Some(old_dwell) = drag.dwell_timer.take() {
+                    old_dwell.remove();
+                }
+                drag.pending_target = None;
+                let col = (((drag.last_mx + m.cell_w * 0.5) / m.cell_w).floor() as isize)
+                    .clamp(0, m.cols.saturating_sub(1) as isize) as usize;
+                let row = (((drag.last_my + m.cell_h * 0.5) / m.cell_h).floor() as isize)
+                    .clamp(0, m.rows.saturating_sub(1) as isize) as usize;
+                drag.preview_target = (next_page, col, row);
+
+                let still_can_flip =
+                    (dir < 0 && next_page > 0) || (dir > 0 && next_page + 1 < page_count);
+                if !still_can_flip {
+                    drag.hover_edge = 0;
+                    drag.edge_hover_started = None;
+                }
+                guard.cfg.current_page = next_page;
+
+                apply_live_drag_preview(&mut guard, &st, dir);
+                drop(guard);
+                if still_can_flip {
+                    schedule_edge_page_flip(&st, dir);
+                }
+            }
+        },
+    );
+    let mut timer_opt = Some(timer_id);
+    let mut old_timer: Option<glib::SourceId> = None;
+    if let Some(st_rc) = state_weak.upgrade() {
+        if let Ok(mut guard) = st_rc.try_borrow_mut() {
+            if let Some(drag) = guard.drag.as_mut() {
+                old_timer = drag.edge_timer.take();
+                drag.edge_timer = timer_opt.take();
+            }
         }
-        drag.edge_timer = Some(timer_id);
+    }
+    if let Some(old) = old_timer {
+        old.remove();
+    }
+    if let Some(t) = timer_opt {
+        t.remove();
+    }
+}
+
+/// Populates a static, timer-free `app-launcher` preview card using real app icons,
+/// layout metrics, header chips, and pager dots matching placed launcher cards.
+pub(crate) fn build_app_launcher_preview_content(
+    card: &gtk::Box,
+    card_w: f64,
+    card_h: f64,
+    arrange_mode: LauncherArrangeMode,
+    render_style: Rc<Cell<WidgetRenderStyle>>,
+) {
+    card.add_css_class("ringo-widget-launcher");
+    card.set_spacing(4);
+
+    let apps = list_launcher_apps();
+    let usage_scores = load_usage_scores();
+    let favorites = crate::widgets::load_favorite_apps();
+    let cfg = AppLauncherConfig {
+        arrange_mode,
+        ..AppLauncherConfig::default()
+    };
+
+    let (metrics, layout, using_fallback) = if apps.is_empty() {
+        let m = LauncherGridMetrics::compute(card_w, card_h, true);
+        let sample_names = [
+            "Files", "Terminal", "Browser", "Settings", "Music", "Editor", "Photos", "Notes",
+        ];
+        let items: Vec<PlacedAppIcon> = (0..m.per_page.min(8))
+            .map(|idx| PlacedAppIcon {
+                desktop_id: format!("sample-{idx}.desktop"),
+                name: sample_names[idx % sample_names.len()].to_string(),
+                page: 0,
+                col: idx % m.cols.max(1),
+                row: idx / m.cols.max(1),
+                x: 0.0,
+                y: 0.0,
+            })
+            .collect();
+        (m, PlacedLauncherLayout { items, page_count: 2 }, true)
     } else {
-        timer_id.remove();
+        let (m, l) = compute_responsive_layout(&apps, &cfg, card_w, card_h, &usage_scores, &favorites);
+        (m, l, false)
+    };
+
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    header.add_css_class("ringo-launcher-header");
+    header.set_margin_end(4);
+
+    let title_lbl = gtk::Label::new(Some("アプリランチャー"));
+    title_lbl.add_css_class("ringo-widget-title");
+    title_lbl.set_xalign(0.0);
+    title_lbl.set_hexpand(true);
+    title_lbl.set_width_chars(1);
+    title_lbl.set_ellipsize(pango::EllipsizeMode::End);
+    header.append(&title_lbl);
+
+    let freq_btn = gtk::Button::with_label("★ よく使う");
+    freq_btn.add_css_class("ringo-launcher-chip");
+    freq_btn.set_has_frame(false);
+    header.append(&freq_btn);
+
+    let alpha_btn = gtk::Button::with_label("A-Z・あ");
+    alpha_btn.add_css_class("ringo-launcher-chip");
+    alpha_btn.set_has_frame(false);
+    header.append(&alpha_btn);
+
+    let align_btn = gtk::Button::from_icon_name("view-grid-symbolic");
+    align_btn.add_css_class("ringo-launcher-chip");
+    align_btn.set_has_frame(false);
+    header.append(&align_btn);
+
+    configure_launcher_header(
+        &header,
+        &title_lbl,
+        &freq_btn,
+        &alpha_btn,
+        &align_btn,
+        card_w,
+        &metrics,
+        arrange_mode,
+    );
+    card.append(&header);
+
+    let grid_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    grid_slot.set_size_request(0, 0);
+    grid_slot.set_hexpand(true);
+    grid_slot.set_vexpand(true);
+
+    let grid_fixed = gtk::Fixed::new();
+    grid_fixed.add_css_class("ringo-launcher-grid");
+    grid_fixed.set_size_request(0, 0);
+    grid_fixed.set_overflow(gtk::Overflow::Hidden);
+    grid_fixed.set_hexpand(true);
+    grid_fixed.set_vexpand(true);
+
+    let grid_overlay = gtk::Overlay::new();
+    grid_overlay.add_css_class("ringo-launcher-interactive");
+    grid_overlay.set_overflow(gtk::Overflow::Hidden);
+    grid_overlay.set_hexpand(true);
+    grid_overlay.set_vexpand(true);
+    grid_overlay.set_child(Some(&grid_slot));
+    grid_overlay.add_overlay(&grid_fixed);
+    grid_overlay.set_measure_overlay(&grid_fixed, false);
+    grid_overlay.set_clip_overlay(&grid_fixed, true);
+    card.append(&grid_overlay);
+
+    let scale_factor = grid_fixed.scale_factor().max(1);
+    if using_fallback {
+        let palette: [[u8; 3]; 8] = [
+            [0x0a, 0x84, 0xff],
+            [0x30, 0xd1, 0x58],
+            [0xff, 0x9f, 0x0a],
+            [0xbf, 0x5a, 0xf2],
+            [0xff, 0x45, 0x3a],
+            [0x64, 0xd2, 0xff],
+            [0xff, 0xd6, 0x0a],
+            [0x5e, 0x5c, 0xe6],
+        ];
+        for (idx, item) in layout.items.iter().take(24).enumerate() {
+            let x0 = (item.col as f64 * metrics.cell_w).floor();
+            let x1 = ((item.col + 1) as f64 * metrics.cell_w)
+                .floor()
+                .min(metrics.grid_w.floor());
+            let y0 = (item.row as f64 * metrics.cell_h).floor();
+            let y1 = ((item.row + 1) as f64 * metrics.cell_h)
+                .floor()
+                .min(metrics.grid_h.floor());
+            let tw = (x1 - x0).max(20.0);
+            let th = (y1 - y0).max(20.0);
+
+            let tile = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            tile.add_css_class("ringo-launcher-tile");
+            tile.set_size_request(tw.round() as i32, th.round() as i32);
+            tile.set_valign(gtk::Align::Center);
+            tile.set_halign(gtk::Align::Center);
+
+            let icon_da = gtk::DrawingArea::new();
+            icon_da.set_content_width(metrics.icon_px);
+            icon_da.set_content_height(metrics.icon_px);
+            icon_da.set_halign(gtk::Align::Center);
+            let col = palette[idx % palette.len()];
+            let rs_i = Rc::clone(&render_style);
+            icon_da.set_draw_func(move |_, cr, w, h| {
+                crate::desktop::widget_preview::draw_preview_launcher_icon(
+                    cr,
+                    w as f64,
+                    h as f64,
+                    col,
+                    idx as u8,
+                    rs_i.get(),
+                );
+            });
+            tile.append(&icon_da);
+
+            if metrics.show_labels {
+                let lbl = gtk::Label::new(Some(&item.name));
+                lbl.add_css_class("ringo-launcher-label");
+                if metrics.cell_h < 62.0 {
+                    lbl.add_css_class("compact");
+                }
+                lbl.set_ellipsize(pango::EllipsizeMode::End);
+                lbl.set_width_chars(1);
+                lbl.set_single_line_mode(true);
+                lbl.set_halign(gtk::Align::Center);
+                tile.append(&lbl);
+            }
+            grid_fixed.put(&tile, x0, y0);
+        }
+    } else {
+        let apps_by_id: HashMap<&str, &LauncherAppInfo> = apps
+            .iter()
+            .map(|a| (a.desktop_id.as_str(), a))
+            .collect();
+        let mut paintables: HashMap<String, gdk::Paintable> = HashMap::new();
+        for item in layout.items.iter().filter(|p| p.page == 0).take(24) {
+            let Some(&app_info) = apps_by_id.get(item.desktop_id.as_str()) else {
+                continue;
+            };
+            let x0 = (item.col as f64 * metrics.cell_w).floor();
+            let x1 = ((item.col + 1) as f64 * metrics.cell_w)
+                .floor()
+                .min(metrics.grid_w.floor());
+            let y0 = (item.row as f64 * metrics.cell_h).floor();
+            let y1 = ((item.row + 1) as f64 * metrics.cell_h)
+                .floor()
+                .min(metrics.grid_h.floor());
+            let tw = (x1 - x0).max(20.0);
+            let th = (y1 - y0).max(20.0);
+            let (tile_w, ..) = build_app_tile_widget(
+                app_info,
+                &mut paintables,
+                &metrics,
+                scale_factor,
+                tw.round() as i32,
+                th.round() as i32,
+                1.0,
+            );
+            grid_fixed.put(&tile_w, x0, y0);
+        }
+    }
+
+    if layout.page_count > 1 {
+        let pager_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        pager_box.add_css_class("ringo-launcher-pager");
+        pager_box.add_css_class("ringo-launcher-interactive");
+        pager_box.set_halign(gtk::Align::Center);
+        pager_box.set_valign(gtk::Align::End);
+
+        let prev_btn = gtk::Button::with_label("‹");
+        prev_btn.add_css_class("ringo-launcher-page-btn");
+        prev_btn.set_has_frame(false);
+        prev_btn.set_sensitive(false);
+        pager_box.append(&prev_btn);
+
+        let max_dots = (((metrics.grid_w - 52.0) / 14.0).floor() as usize).clamp(0, 12);
+        if max_dots < 2 {
+            let lbl = gtk::Label::new(Some(&format!("1/{}", layout.page_count)));
+            lbl.add_css_class("ringo-launcher-page-count");
+            lbl.set_valign(gtk::Align::Center);
+            pager_box.append(&lbl);
+        } else {
+            for p in 0..layout.page_count.min(max_dots) {
+                let dot = gtk::Button::new();
+                dot.add_css_class("ringo-launcher-dot");
+                if p == 0 {
+                    dot.add_css_class("active");
+                }
+                dot.set_has_frame(false);
+                dot.set_valign(gtk::Align::Center);
+                pager_box.append(&dot);
+            }
+        }
+
+        let next_btn = gtk::Button::with_label("›");
+        next_btn.add_css_class("ringo-launcher-page-btn");
+        next_btn.set_has_frame(false);
+        pager_box.append(&next_btn);
+
+        card.append(&pager_box);
     }
 }
 
@@ -2821,6 +4082,7 @@ pub fn build_app_launcher_card_content(
     grid_slot.set_vexpand(true);
 
     let grid_fixed = gtk::Fixed::new();
+    grid_fixed.add_css_class("ringo-launcher-grid");
     grid_fixed.set_size_request(0, 0);
     grid_fixed.set_overflow(gtk::Overflow::Hidden);
     grid_fixed.set_hexpand(true);
@@ -2853,6 +4115,10 @@ pub fn build_app_launcher_card_content(
     pager_box.set_valign(gtk::Align::End);
     card.append(&pager_box);
 
+    let init_page = cfg
+        .current_page
+        .min(layout.page_count.saturating_sub(1));
+
     let runtime = Rc::new(RefCell::new(LauncherCardRuntime {
         widget_id,
         monitor_name: monitor_name.clone(),
@@ -2875,32 +4141,38 @@ pub fn build_app_launcher_card_content(
         icon_cache_gen: app_resolver::icon_cache_generation(),
         last_header_key: None,
         last_pager_key: None,
+        last_displayed_page: init_page,
         initialized: false,
         is_resizing: false,
+        grid_overflow_visible: false,
         anim_tick_active: false,
         last_tick_us: None,
-        drop_target: None,
         drag: None,
         header,
         title_lbl,
         freq_btn: freq_btn.clone(),
         alpha_btn: alpha_btn.clone(),
         align_btn: align_btn.clone(),
+        grid_overlay: grid_overlay.clone(),
         grid_fixed: grid_fixed.clone(),
         drop_guide: drop_guide.clone(),
         pager_box,
         frame_ref: card.downgrade(),
     }));
 
-    register_live_launcher(&monitor_name, card.downgrade(), Rc::clone(&runtime));
-    reconcile_launcher_contents(&mut runtime.borrow_mut(), &runtime, None, false);
+    let rt_weak = Rc::downgrade(&runtime);
+    register_live_launcher(&monitor_name, card.downgrade(), Weak::clone(&rt_weak));
+    reconcile_launcher_contents(&mut runtime.borrow_mut(), &rt_weak, None, false);
 
-    // Draw iPhone-style drop-target slot indicator during icon drag.
+    // Draw iPhone-style edge-flip glow and (in free mode) empty-slot footprint during icon drag.
     {
-        let st_draw = Rc::clone(&runtime);
+        let st_draw = Weak::clone(&rt_weak);
         drop_guide.set_draw_func(move |_, cr, _w, _h| {
-            let guard = st_draw.borrow();
-            let Some((col, row)) = guard.drop_target else {
+            let Some(st_rc) = st_draw.upgrade() else { return };
+            let Ok(guard) = st_rc.try_borrow() else {
+                return;
+            };
+            let Some(drag) = guard.drag.as_ref().filter(|d| d.active) else {
                 return;
             };
             let m = guard.metrics;
@@ -2909,28 +4181,120 @@ pub fn build_app_launcher_card_content(
             let r = f64::from(accent[0]) / 255.0;
             let g = f64::from(accent[1]) / 255.0;
             let b = f64::from(accent[2]) / 255.0;
-            let sx = col as f64 * m.cell_w + 3.0;
-            let sy = row as f64 * m.cell_h + 3.0;
-            let sw = (m.cell_w - 6.0).max(8.0);
-            let sh = (m.cell_h - 6.0).max(8.0);
-            if rs.pixel_art {
-                crate::pixel_widgets::draw_pixel_snap_rect(cr, sx, sy, sw, sh, rs.accent_rgb);
-            } else {
-                crate::glass::rounded_rect_path(cr, sx, sy, sw, sh, 14.0);
-                cr.set_source_rgba(r, g, b, 0.16);
-                let _ = cr.fill_preserve();
-                cr.set_line_width(1.6);
-                cr.set_source_rgba(r, g, b, 0.85);
+
+            if drag.hover_edge != 0 {
+                let p = drag
+                    .edge_hover_started
+                    .map(|t| {
+                        (t.elapsed().as_secs_f64()
+                            / (ringo_ipc::motion::IOS_ICON_EDGE_FLIP_MS as f64 / 1000.0))
+                            .clamp(0.0, 1.0)
+                    })
+                    .unwrap_or(0.0);
+                let strip_w = (m.cell_w * 0.36).clamp(18.0, 34.0).min(m.grid_w * 0.28);
+                let sx = if drag.hover_edge < 0 {
+                    2.0
+                } else {
+                    (m.grid_w - strip_w - 2.0).max(2.0)
+                };
+                let sy = 4.0;
+                let sh = (m.grid_h - 8.0).max(16.0);
+                if rs.pixel_art {
+                    crate::pixel_widgets::draw_pixel_snap_rect(
+                        cr,
+                        sx,
+                        sy,
+                        strip_w,
+                        sh,
+                        rs.accent_rgb,
+                    );
+                } else {
+                    crate::glass::rounded_rect_path(cr, sx, sy, strip_w, sh, 12.0);
+                    cr.set_source_rgba(r, g, b, 0.14 + 0.16 * p);
+                    let _ = cr.fill_preserve();
+                    cr.set_line_width(1.2);
+                    cr.set_source_rgba(r, g, b, 0.42 + 0.42 * p);
+                    let _ = cr.stroke();
+                }
+
+                // Draw directional chevron inside the edge strip.
+                let cx = sx + strip_w * 0.5;
+                let cy = sy + sh * 0.5;
+                let arm = (strip_w * 0.24).clamp(4.0, 7.0);
+                let dir = if drag.hover_edge < 0 { -1.0 } else { 1.0 };
+                cr.set_line_width(if rs.pixel_art { 2.0 } else { 2.2 });
+                cr.set_line_cap(cairo::LineCap::Round);
+                cr.set_line_join(cairo::LineJoin::Round);
+                cr.set_source_rgba(r, g, b, 0.72 + 0.28 * p);
+                cr.move_to(cx - dir * arm * 0.45, cy - arm);
+                cr.line_to(cx + dir * arm * 0.55, cy);
+                cr.line_to(cx - dir * arm * 0.45, cy + arm);
                 let _ = cr.stroke();
+                return;
+            }
+
+            if !guard.cfg.auto_arrange {
+                if let DragPreviewModel::Free { base_slots, .. } = &drag.model {
+                    let target = drag.preview_target;
+                    let is_empty = !base_slots
+                        .iter()
+                        .any(|(id, &slot)| id != &drag.desktop_id && slot == target);
+                    if is_empty {
+                        let (_, col, row) = target;
+                        let tx = col as f64 * m.cell_w;
+                        let ty = row as f64 * m.cell_h;
+                        let icon_sz = f64::from(m.icon_px.max(20));
+                        let ix = tx + ((m.cell_w - icon_sz) * 0.5).max(0.0);
+                        let iy = if m.show_labels {
+                            ty + ((m.cell_h - (icon_sz + 16.0)) * 0.5).max(2.0)
+                        } else {
+                            ty + ((m.cell_h - icon_sz) * 0.5).max(0.0)
+                        };
+                        if rs.pixel_art {
+                            let step = 2.0;
+                            let arm = (icon_sz * 0.26).max(6.0);
+                            cr.set_source_rgba(r, g, b, 0.58);
+                            cr.set_line_width(step);
+                            for (dx, dy, sx_dir, sy_dir) in [
+                                (ix, iy, 1.0, 1.0),
+                                (ix + icon_sz, iy, -1.0, 1.0),
+                                (ix, iy + icon_sz, 1.0, -1.0),
+                                (ix + icon_sz, iy + icon_sz, -1.0, -1.0),
+                            ] {
+                                cr.move_to(dx + sx_dir * arm, dy);
+                                cr.line_to(dx, dy);
+                                cr.line_to(dx, dy + sy_dir * arm);
+                                let _ = cr.stroke();
+                            }
+                        } else {
+                            crate::glass::rounded_rect_path(
+                                cr,
+                                ix,
+                                iy,
+                                icon_sz,
+                                icon_sz,
+                                icon_sz * 0.24,
+                            );
+                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
+                            let _ = cr.fill_preserve();
+                            cr.set_line_width(1.1);
+                            cr.set_source_rgba(r, g, b, 0.28);
+                            let _ = cr.stroke();
+                        }
+                    }
+                }
             }
         });
     }
 
     // Header pill: toggle Frequently Used auto-arrangement.
     {
-        let st_freq = Rc::clone(&runtime);
+        let st_freq = Weak::clone(&rt_weak);
         freq_btn.connect_clicked(move |_| {
-            let mut guard = st_freq.borrow_mut();
+            let Some(st_rc) = st_freq.upgrade() else { return };
+            let Ok(mut guard) = st_rc.try_borrow_mut() else {
+                return;
+            };
             guard.cfg.arrange_mode =
                 if guard.cfg.arrange_mode == LauncherArrangeMode::FrequentlyUsed {
                     LauncherArrangeMode::Manual
@@ -2947,9 +4311,12 @@ pub fn build_app_launcher_card_content(
 
     // Header pill: toggle automatic alphabetical / Japanese gojuon sorting.
     {
-        let st_alpha = Rc::clone(&runtime);
+        let st_alpha = Weak::clone(&rt_weak);
         alpha_btn.connect_clicked(move |_| {
-            let mut guard = st_alpha.borrow_mut();
+            let Some(st_rc) = st_alpha.upgrade() else { return };
+            let Ok(mut guard) = st_rc.try_borrow_mut() else {
+                return;
+            };
             guard.cfg.arrange_mode =
                 if guard.cfg.arrange_mode == LauncherArrangeMode::Alphabetical {
                     LauncherArrangeMode::Manual
@@ -2965,9 +4332,12 @@ pub fn build_app_launcher_card_content(
 
     // Header pill: one-shot auto-arrange (packs icons without gaps, or refreshes auto mode).
     {
-        let st_align = Rc::clone(&runtime);
+        let st_align = Weak::clone(&rt_weak);
         align_btn.connect_clicked(move |_| {
-            let mut guard = st_align.borrow_mut();
+            let Some(st_rc) = st_align.upgrade() else { return };
+            let Ok(mut guard) = st_rc.try_borrow_mut() else {
+                return;
+            };
             match guard.cfg.arrange_mode {
                 LauncherArrangeMode::FrequentlyUsed => {
                     guard.apps = list_launcher_apps();
@@ -2991,13 +4361,18 @@ pub fn build_app_launcher_card_content(
         let scroll = gtk::EventControllerScroll::new(
             gtk::EventControllerScrollFlags::BOTH_AXES | gtk::EventControllerScrollFlags::DISCRETE,
         );
-        let st_sc = Rc::clone(&runtime);
+        let st_sc = Weak::clone(&rt_weak);
         scroll.connect_scroll(move |_, dx, dy| {
             let delta = if dx.abs() > dy.abs() { dx } else { dy };
             if delta.abs() < 0.05 {
                 return glib::Propagation::Proceed;
             }
-            let mut guard = st_sc.borrow_mut();
+            let Some(st_rc) = st_sc.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let Ok(mut guard) = st_rc.try_borrow_mut() else {
+                return glib::Propagation::Proceed;
+            };
             if guard.layout.page_count <= 1 {
                 return glib::Propagation::Proceed;
             }
@@ -3017,13 +4392,28 @@ pub fn build_app_launcher_card_content(
         grid_overlay.add_controller(scroll);
     }
 
-    // Right-click inside the app grid opens the App Launcher context menu.
+    // Right-click inside the app grid opens the App Launcher context menu (or cancels active drag).
     {
         let rclick = gtk::GestureClick::builder().button(3).build();
-        let st_rc = Rc::clone(&runtime);
+        let st_rc = Weak::clone(&rt_weak);
         rclick.connect_pressed(move |gesture, _, lx, ly| {
             gesture.set_state(gtk::EventSequenceState::Claimed);
-            let guard = st_rc.borrow();
+            let Some(st_strong) = st_rc.upgrade() else { return };
+            {
+                let Ok(mut guard_mut) = st_strong.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(drag) = guard_mut.drag.as_ref() {
+                    let was_active = drag.active;
+                    cancel_active_icon_drag(&mut guard_mut, &st_rc);
+                    if was_active {
+                        return;
+                    }
+                }
+            }
+            let Ok(guard) = st_strong.try_borrow() else {
+                return;
+            };
             let hit_tile = find_tile_at(&guard.tiles, lx, ly).map(|i| &guard.tiles[i]);
             let hit_app = hit_tile.map(|t| t.desktop_id.clone());
             let hit_icon_rect = hit_tile.map(|t| compute_tile_icon_global_rect(&guard, t));
@@ -3047,69 +4437,219 @@ pub fn build_app_launcher_card_content(
         grid_fixed.add_controller(rclick);
     }
 
-    // Stationary left-button drag controller on `grid_fixed` for click-to-launch + icon D&D.
+    // Stationary left-button drag controller on `grid_fixed` for click-to-launch + iPhone icon D&D.
     let icon_drag = gtk::GestureDrag::builder().button(1).build();
     {
-        let st_b = Rc::clone(&runtime);
+        let st_b = Weak::clone(&rt_weak);
         icon_drag.connect_drag_begin(move |gesture, sx, sy| {
-            let mut guard = st_b.borrow_mut();
-            let Some(idx) = find_tile_at(&guard.tiles, sx, sy) else {
+            let Some(st_strong) = st_b.upgrade() else {
                 gesture.set_state(gtk::EventSequenceState::Denied);
                 return;
             };
-            guard.tiles[idx].motion.dragging = true;
-            let tile_info = &guard.tiles[idx];
-            let drag = ActiveIconDrag {
-                desktop_id: tile_info.desktop_id.clone(),
-                orig_x: tile_info.motion.cur_x,
-                orig_y: tile_info.motion.cur_y,
-                last_mx: tile_info.motion.cur_x,
-                last_my: tile_info.motion.cur_y,
-                tile: tile_info.widget.clone(),
-                active: false,
-                cur_page: guard.cfg.current_page,
-                hover_edge: 0,
-                edge_timer: None,
+            let mut hold_to_schedule: Option<glib::WeakRef<gtk::GestureDrag>> = None;
+            let deny_sequence = {
+                let Ok(mut guard) = st_strong.try_borrow_mut() else {
+                    drop(st_strong);
+                    gesture.set_state(gtk::EventSequenceState::Denied);
+                    return;
+                };
+                if let Some(idx) = find_tile_at(&guard.tiles, sx, sy) {
+                    if let Some(mut old_drag) = guard.drag.take() {
+                        old_drag.cancel_timers();
+                    }
+                    let desktop_id = guard.tiles[idx].desktop_id.clone();
+                    let orig_x = guard.tiles[idx].motion.cur_x;
+                    let orig_y = guard.tiles[idx].motion.cur_y;
+                    let tile_widget = guard.tiles[idx].widget.clone();
+
+                    let m = guard.metrics;
+                    let cur_page = guard.cfg.current_page;
+                    let fallback_col = (((orig_x + m.cell_w * 0.5) / m.cell_w).floor() as isize)
+                        .clamp(0, m.cols.saturating_sub(1) as isize) as usize;
+                    let fallback_row = (((orig_y + m.cell_h * 0.5) / m.cell_h).floor() as isize)
+                        .clamp(0, m.rows.saturating_sub(1) as isize) as usize;
+                    let orig_slot = guard
+                        .layout
+                        .items
+                        .iter()
+                        .find(|it| it.desktop_id == desktop_id)
+                        .map(|it| (it.page, it.col, it.row))
+                        .unwrap_or((cur_page, fallback_col, fallback_row));
+                    let orig_layout = guard.layout.clone();
+                    let model = build_drag_preview_model(&guard.cfg, &orig_layout, &desktop_id);
+
+                    let should_animate = guard.initialized
+                        && guard.render_style.get().enable_animations
+                        && guard.grid_fixed.is_mapped();
+                    let press_scale = f64::from(ringo_ipc::motion::IOS_ICON_PRESS_SCALE);
+                    let cell_h = guard.metrics.cell_h;
+                    let pixel_art = guard.render_style.get().pixel_art;
+                    let grid_fixed = guard.grid_fixed.clone();
+                    {
+                        let t = &mut guard.tiles[idx];
+                        t.motion.dragging = true;
+                        t.motion.landing = false;
+                        t.motion.target_scale = press_scale;
+                        t.motion.target_lift_y = 0.0;
+                        if !should_animate {
+                            t.motion.cur_scale = press_scale;
+                            apply_tile_visual(&grid_fixed, t, cell_h, pixel_art);
+                        }
+                    }
+                    tile_widget.add_css_class("pressed");
+
+                    guard.drag = Some(ActiveIconDrag {
+                        desktop_id,
+                        orig_x,
+                        orig_y,
+                        start_x: sx,
+                        start_y: sy,
+                        last_mx: orig_x,
+                        last_my: orig_y,
+                        last_event_time: Instant::now(),
+                        vel_x: 0.0,
+                        vel_y: 0.0,
+                        tile: tile_widget,
+                        active: false,
+                        start_page: cur_page,
+                        cur_page,
+                        orig_slot,
+                        preview_target: orig_slot,
+                        pending_target: None,
+                        orig_layout,
+                        model,
+                        hover_edge: 0,
+                        edge_hover_started: None,
+                        hold_timer: None,
+                        dwell_timer: None,
+                        edge_timer: None,
+                    });
+                    if should_animate {
+                        ensure_tile_anim_tick(&mut guard, &st_b);
+                    }
+                    hold_to_schedule = Some(gesture.downgrade());
+                    false
+                } else {
+                    true
+                }
             };
-            guard.drag = Some(drag);
+            if deny_sequence {
+                gesture.set_state(gtk::EventSequenceState::Denied);
+                return;
+            }
+            if let Some(weak_gesture) = hold_to_schedule {
+                let st_hold = Weak::clone(&st_b);
+                let timer_id = glib::timeout_add_local_once(
+                    Duration::from_millis(ringo_ipc::motion::IOS_ICON_HOLD_LIFT_MS),
+                    move || {
+                        let Some(st_rc) = st_hold.upgrade() else { return };
+                        let activated = {
+                            let Ok(mut guard) = st_rc.try_borrow_mut() else {
+                                return;
+                            };
+                            let Some(drag) = guard.drag.as_mut() else {
+                                return;
+                            };
+                            drag.hold_timer = None;
+                            if drag.active {
+                                return;
+                            }
+                            activate_icon_drag(&mut guard, &st_hold)
+                        };
+                        if let Some(ui) = activated {
+                            let claimed = weak_gesture.upgrade();
+                            finish_activate_icon_drag_ui(ui, claimed.as_ref());
+                        }
+                    },
+                );
+                let mut timer_opt = Some(timer_id);
+                if let Ok(mut guard) = st_strong.try_borrow_mut() {
+                    if let Some(drag) = guard.drag.as_mut() {
+                        drag.hold_timer = timer_opt.take();
+                    }
+                }
+                if let Some(t) = timer_opt {
+                    t.remove();
+                }
+            }
         });
     }
     {
-        let st_u = Rc::clone(&runtime);
+        let st_u = Weak::clone(&rt_weak);
         icon_drag.connect_drag_update(move |gesture, dx, dy| {
-            let mut edge_to_schedule: Option<i8> = None;
-            {
-                let mut guard_ref = st_u.borrow_mut();
-                let guard = &mut *guard_ref;
-                let m = guard.metrics;
-                let page_count = guard.layout.page_count;
-                let desktop = guard.desktop.clone();
-                let grid_fixed_u = guard.grid_fixed.clone();
-                let Some(drag) = guard.drag.as_mut() else {
+            let Some(st_strong) = st_u.upgrade() else { return };
+            let newly_activated = {
+                let Ok(mut guard) = st_strong.try_borrow_mut() else {
                     return;
                 };
-                if !drag.active {
-                    if dx.hypot(dy) < 6.0 {
-                        return;
-                    }
-                    drag.active = true;
-                    gesture.set_state(gtk::EventSequenceState::Claimed);
-                    desktop.close_menu();
-                    if let Some(last) = grid_fixed_u.last_child() {
-                        if last != *drag.tile.upcast_ref::<gtk::Widget>() {
-                            drag.tile.insert_after(&grid_fixed_u, Some(&last));
+                match guard.drag.as_ref() {
+                    Some(d) if !d.active => {
+                        if dx.hypot(dy) < 6.0 {
+                            return;
                         }
+                        activate_icon_drag(&mut guard, &st_u)
                     }
-                    drag.tile.add_css_class("dragging");
+                    Some(_) => None,
+                    None => return,
                 }
-                let max_x = (m.grid_w - m.cell_w).max(0.0);
-                let max_y = (m.grid_h - m.cell_h).max(0.0);
-                let mx = (drag.orig_x + dx).clamp(0.0, max_x);
-                let my = (drag.orig_y + dy).clamp(0.0, max_y);
-                drag.last_mx = mx;
-                drag.last_my = my;
-                let drag_id = drag.desktop_id.clone();
-                grid_fixed_u.move_(&drag.tile, mx, my);
+            };
+            if let Some(ui) = newly_activated {
+                finish_activate_icon_drag_ui(ui, Some(gesture));
+            }
+            let mut edge_to_schedule: Option<i8> = None;
+            let mut dwell_to_schedule: Option<(usize, usize, usize)> = None;
+            {
+                let Ok(mut guard_ref) = st_strong.try_borrow_mut() else {
+                    return;
+                };
+                let guard = &mut *guard_ref;
+                let m = guard.metrics;
+                let pixel_art = guard.render_style.get().pixel_art;
+                let grid_fixed_u = guard.grid_fixed.clone();
+                if !guard.drag.as_ref().is_some_and(|d| d.active) {
+                    return;
+                }
+
+                let page_count = guard
+                    .drag
+                    .as_ref()
+                    .map(|d| d.orig_layout.page_count.max(guard.layout.page_count))
+                    .unwrap_or(guard.layout.page_count);
+                let (mx, my, pointer_x, drag_id, cur_page, cur_preview, cur_pending) = {
+                    let Some(drag) = guard.drag.as_mut() else {
+                        return;
+                    };
+                    let min_x = -m.cell_w * 0.28;
+                    let max_x = (m.grid_w - m.cell_w * 0.72).max(min_x);
+                    let min_y = -m.cell_h * 0.20;
+                    let max_y = (m.grid_h - m.cell_h * 0.80).max(min_y);
+                    let mx = (drag.orig_x + dx).clamp(min_x, max_x);
+                    let my = (drag.orig_y + dy).clamp(min_y, max_y);
+                    let now = Instant::now();
+                    let dt_ev = now.saturating_duration_since(drag.last_event_time).as_secs_f64();
+                    if (0.002..=0.15).contains(&dt_ev) {
+                        let inst_vx = (mx - drag.last_mx) / dt_ev;
+                        let inst_vy = (my - drag.last_my) / dt_ev;
+                        drag.vel_x = drag.vel_x * 0.45 + inst_vx * 0.55;
+                        drag.vel_y = drag.vel_y * 0.45 + inst_vy * 0.55;
+                    } else if dt_ev > 0.15 {
+                        drag.vel_x = 0.0;
+                        drag.vel_y = 0.0;
+                    }
+                    drag.last_event_time = now;
+                    drag.last_mx = mx;
+                    drag.last_my = my;
+                    (
+                        mx,
+                        my,
+                        drag.start_x + dx,
+                        drag.desktop_id.clone(),
+                        drag.cur_page,
+                        drag.preview_target,
+                        drag.pending_target,
+                    )
+                };
+
                 if let Some(t) = guard.tiles.iter_mut().find(|t| t.desktop_id == drag_id) {
                     t.motion.dragging = true;
                     t.motion.cur_x = mx;
@@ -3118,26 +4658,13 @@ pub fn build_app_launcher_card_content(
                     t.motion.target_y = my;
                     t.motion.vel_x = 0.0;
                     t.motion.vel_y = 0.0;
+                    apply_tile_transform(&grid_fixed_u, t, pixel_art);
                 }
 
-                let center_x = mx + m.cell_w * 0.5;
-                let center_y = my + m.cell_h * 0.5;
-                let col = ((center_x / m.cell_w).floor() as isize)
-                    .clamp(0, m.cols.saturating_sub(1) as isize) as usize;
-                let row = ((center_y / m.cell_h).floor() as isize)
-                    .clamp(0, m.rows.saturating_sub(1) as isize) as usize;
-
-                let new_edge = if page_count > 1 {
-                    if center_x < 18.0 && drag.cur_page > 0 {
-                        -1
-                    } else if center_x > m.grid_w - 18.0 && drag.cur_page + 1 < page_count {
-                        1
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                };
+                let new_edge =
+                    detect_drag_edge_hover(pointer_x, m.grid_w, m.cell_w, cur_page, page_count);
+                let mut need_guide_draw = false;
+                let mut start_tick = false;
                 if let Some(drag_mut) = guard.drag.as_mut() {
                     if new_edge != drag_mut.hover_edge {
                         if let Some(old) = drag_mut.edge_timer.take() {
@@ -3145,39 +4672,104 @@ pub fn build_app_launcher_card_content(
                         }
                         drag_mut.hover_edge = new_edge;
                         if new_edge != 0 {
+                            drag_mut.edge_hover_started = Some(Instant::now());
+                            if let Some(old_dwell) = drag_mut.dwell_timer.take() {
+                                old_dwell.remove();
+                            }
+                            drag_mut.pending_target = None;
                             edge_to_schedule = Some(new_edge);
+                            start_tick = true;
+                        } else {
+                            drag_mut.edge_hover_started = None;
+                        }
+                        need_guide_draw = true;
+                    }
+
+                    if new_edge == 0 {
+                        let center_x = mx + m.cell_w * 0.5;
+                        let center_y = my + m.cell_h * 0.5;
+                        match hit_test_drag_cell_with_hysteresis(
+                            center_x,
+                            center_y,
+                            &m,
+                            (cur_preview.1, cur_preview.2),
+                        ) {
+                            Some((col, row)) => {
+                                let candidate = (cur_page, col, row);
+                                if candidate == cur_preview {
+                                    if let Some(old_dwell) = drag_mut.dwell_timer.take() {
+                                        old_dwell.remove();
+                                    }
+                                    drag_mut.pending_target = None;
+                                } else if cur_pending != Some(candidate) {
+                                    if let Some(old_dwell) = drag_mut.dwell_timer.take() {
+                                        old_dwell.remove();
+                                    }
+                                    drag_mut.pending_target = Some(candidate);
+                                    dwell_to_schedule = Some(candidate);
+                                }
+                            }
+                            None => {
+                                if let Some(old_dwell) = drag_mut.dwell_timer.take() {
+                                    old_dwell.remove();
+                                }
+                                drag_mut.pending_target = None;
+                            }
                         }
                     }
                 }
-                guard.drop_target = Some((col, row));
-                guard.drop_guide.queue_draw();
+                if need_guide_draw {
+                    guard.drop_guide.queue_draw();
+                }
+                if start_tick
+                    && guard.initialized
+                    && guard.render_style.get().enable_animations
+                    && guard.grid_fixed.is_mapped()
+                {
+                    ensure_tile_anim_tick(guard, &st_u);
+                }
             }
             if let Some(dir) = edge_to_schedule {
                 schedule_edge_page_flip(&st_u, dir);
             }
+            if let Some(target) = dwell_to_schedule {
+                schedule_reorder_dwell(&st_u, target);
+            }
         });
     }
     {
-        let st_e = Rc::clone(&runtime);
+        let st_e = Weak::clone(&rt_weak);
         icon_drag.connect_drag_end(move |_, dx, dy| {
-            let mut guard = st_e.borrow_mut();
-            guard.drop_target = None;
-            guard.drop_guide.queue_draw();
+            let Some(st_strong) = st_e.upgrade() else { return };
+            let Ok(mut guard) = st_strong.try_borrow_mut() else {
+                return;
+            };
             let Some(mut drag) = guard.drag.take() else {
                 return;
             };
-            if let Some(t) = drag.edge_timer.take() {
-                t.remove();
-            }
+            drag.cancel_timers();
+            guard.grid_fixed.remove_css_class("reordering");
+            drag.tile.remove_css_class("pressed");
             drag.tile.remove_css_class("dragging");
-            if let Some(t) = guard
-                .tiles
-                .iter_mut()
-                .find(|t| t.desktop_id == drag.desktop_id)
-            {
-                t.motion.dragging = false;
-            }
             if !drag.active {
+                let m = guard.metrics;
+                let pixel_art = guard.render_style.get().pixel_art;
+                let grid_fixed = guard.grid_fixed.clone();
+                if let Some(t) = guard
+                    .tiles
+                    .iter_mut()
+                    .find(|t| t.desktop_id == drag.desktop_id)
+                {
+                    t.motion.dragging = false;
+                    t.motion.landing = false;
+                    t.motion.cur_scale = 1.0;
+                    t.motion.vel_scale = 0.0;
+                    t.motion.target_scale = 1.0;
+                    t.motion.target_lift_y = 0.0;
+                    t.motion.cur_lift_y = 0.0;
+                    t.motion.target_jiggle_amp = 0.0;
+                    apply_tile_visual(&grid_fixed, t, m.cell_h, pixel_art);
+                }
                 let ipc = guard.ipc.clone();
                 let did = drag.desktop_id.clone();
                 let mon = guard.monitor_name.clone();
@@ -3203,64 +4795,83 @@ pub fn build_app_launcher_card_content(
                 launch_desktop_app_from_rect(&ipc, &did, rec.as_ref(), false, origin_rect, Some(mon));
                 return;
             }
+
             let m = guard.metrics;
-            let max_x = (m.grid_w - m.cell_w).max(0.0);
-            let max_y = (m.grid_h - m.cell_h).max(0.0);
-            let mx = (drag.orig_x + dx).clamp(0.0, max_x);
-            let my = (drag.orig_y + dy).clamp(0.0, max_y);
+            let min_x = -m.cell_w * 0.28;
+            let max_x = (m.grid_w - m.cell_w * 0.72).max(min_x);
+            let min_y = -m.cell_h * 0.20;
+            let max_y = (m.grid_h - m.cell_h * 0.80).max(min_y);
+            let mx = (drag.orig_x + dx).clamp(min_x, max_x);
+            let my = (drag.orig_y + dy).clamp(min_y, max_y);
             let col = (((mx + m.cell_w * 0.5) / m.cell_w).floor() as isize)
                 .clamp(0, m.cols.saturating_sub(1) as isize) as usize;
             let row = (((my + m.cell_h * 0.5) / m.cell_h).floor() as isize)
                 .clamp(0, m.rows.saturating_sub(1) as isize) as usize;
-            let target_page = drag.cur_page;
-            let layout_snap = guard.layout.clone();
-            apply_icon_drop(
-                &mut guard.cfg,
-                &layout_snap,
-                &m,
-                &drag.desktop_id,
-                target_page,
-                col,
-                row,
-            );
-            guard.cfg.current_page = target_page;
-            save_launcher_config(&guard.widget_id, &guard.cfg);
+            let final_target = if drag.hover_edge != 0 {
+                (drag.cur_page, col, row)
+            } else {
+                drag.pending_target.unwrap_or(drag.preview_target)
+            };
+
+            let land_vx = (drag.vel_x * 0.45).clamp(-420.0, 420.0);
+            let land_vy = (drag.vel_y * 0.45).clamp(-420.0, 420.0);
+            for t in &mut guard.tiles {
+                t.motion.target_jiggle_amp = 0.0;
+                if t.desktop_id == drag.desktop_id {
+                    t.motion.dragging = false;
+                    t.motion.landing = true;
+                    t.motion.pos_omega = ringo_ipc::motion::IOS_ICON_DROP_POS_OMEGA;
+                    t.motion.pos_damping = ringo_ipc::motion::IOS_ICON_DROP_POS_DAMPING;
+                    t.motion.vel_x = land_vx;
+                    t.motion.vel_y = land_vy;
+                    t.motion.target_scale = 1.0;
+                    t.motion.target_lift_y = 0.0;
+                    t.motion.target_opacity = 1.0;
+                    t.motion.target_label_opacity = if m.show_labels { 1.0 } else { 0.0 };
+                }
+            }
+
+            if final_target != drag.orig_slot {
+                apply_icon_drop(
+                    &mut guard.cfg,
+                    &drag.orig_layout,
+                    &m,
+                    &drag.desktop_id,
+                    final_target.0,
+                    final_target.1,
+                    final_target.2,
+                );
+                guard.cfg.current_page = final_target.0;
+                save_launcher_config(&guard.widget_id, &guard.cfg);
+            } else {
+                guard.cfg.current_page = drag.start_page;
+            }
             reconcile_launcher_contents(&mut guard, &st_e, None, true);
+            guard.drop_guide.queue_draw();
         });
     }
     {
-        let st_c = Rc::clone(&runtime);
+        let st_c = Weak::clone(&rt_weak);
         icon_drag.connect_cancel(move |_, _| {
-            let mut guard = st_c.borrow_mut();
-            guard.drop_target = None;
-            guard.drop_guide.queue_draw();
-            if let Some(mut drag) = guard.drag.take() {
-                if let Some(t) = drag.edge_timer.take() {
-                    t.remove();
-                }
-                drag.tile.remove_css_class("dragging");
-                if let Some(t) = guard
-                    .tiles
-                    .iter_mut()
-                    .find(|t| t.desktop_id == drag.desktop_id)
-                {
-                    t.motion.dragging = false;
-                }
-                reconcile_launcher_contents(&mut guard, &st_c, None, true);
-            }
+            let Some(st_strong) = st_c.upgrade() else { return };
+            let Ok(mut guard) = st_strong.try_borrow_mut() else {
+                return;
+            };
+            cancel_active_icon_drag(&mut guard, &st_c);
         });
     }
     grid_fixed.add_controller(icon_drag);
 
     // Instant same-frame sync when config is edited from context menu or Widget Editor.
     {
-        let st_lst = Rc::clone(&runtime);
+        let st_lst = Weak::clone(&rt_weak);
         let wid_lst = runtime.borrow().widget_id.clone();
         register_launcher_listener(
             &wid_lst,
             card.downgrade(),
             Rc::new(move || {
-                let Ok(mut guard) = st_lst.try_borrow_mut() else {
+                let Some(st_rc) = st_lst.upgrade() else { return };
+                let Ok(mut guard) = st_rc.try_borrow_mut() else {
                     return;
                 };
                 if guard.drag.is_some() {
@@ -3282,16 +4893,16 @@ pub fn build_app_launcher_card_content(
 
     // Leak-free 3-second sync timer for live usage scores, config edits, and newly installed apps.
     let weak_card = card.downgrade();
-    let st_sync = Rc::clone(&runtime);
+    let st_sync = Weak::clone(&rt_weak);
     let mut last_usage_rev = usage_revision();
     let mut last_usage_mtime = usage_file_mtime();
     let mut last_cfg_rev = launcher_config_revision();
     let mut last_app_gen = app_resolver::resolver_generation();
     let mut last_icon_gen = app_resolver::icon_cache_generation();
     glib::timeout_add_seconds_local(3, move || {
-        if weak_card.upgrade().is_none() {
+        let (Some(_c), Some(st_rc)) = (weak_card.upgrade(), st_sync.upgrade()) else {
             return glib::ControlFlow::Break;
-        }
+        };
         let urev = usage_revision();
         let umt = usage_file_mtime();
         let crev = launcher_config_revision();
@@ -3305,7 +4916,9 @@ pub fn build_app_launcher_card_content(
         {
             return glib::ControlFlow::Continue;
         }
-        let mut guard = st_sync.borrow_mut();
+        let Ok(mut guard) = st_rc.try_borrow_mut() else {
+            return glib::ControlFlow::Continue;
+        };
         if guard.drag.is_some() {
             return glib::ControlFlow::Continue;
         }
@@ -3337,6 +4950,34 @@ pub fn build_app_launcher_card_content(
         }
         glib::ControlFlow::Continue
     });
+
+    {
+        let st_d = Weak::clone(&rt_weak);
+        let mon_d = runtime.borrow().monitor_name.clone();
+        let ipc_d = runtime.borrow().ipc.clone();
+        card.connect_destroy(move |_| {
+            if let Some(st_rc) = st_d.upgrade() {
+                if let Ok(mut guard) = st_rc.try_borrow_mut() {
+                    let rt = &mut *guard;
+                    if let Some(mut drag) = rt.drag.take() {
+                        drag.cancel_timers();
+                    }
+                    rt.anim_tick_active = false;
+                    for dead in rt.tiles.drain(..) {
+                        if dead.widget.parent().is_some() {
+                            rt.grid_fixed.remove(&dead.widget);
+                        }
+                    }
+                    rt.icon_paintables.clear();
+                }
+            }
+            LIVE_LAUNCHER_RUNTIMES.with(|cell| {
+                cell.borrow_mut()
+                    .retain(|(_, w, r)| w.upgrade().is_some() && r.strong_count() > 0);
+            });
+            schedule_publish_launcher_rects(&mon_d, &ipc_d);
+        });
+    }
 
     AppLauncherHandle { runtime }
 }
@@ -3980,5 +5621,249 @@ mod tests {
                 "calc.desktop",
             ]
         );
+    }
+
+    #[test]
+    fn drag_preview_layout_matches_apply_icon_drop_in_packed_and_free_modes() {
+        let apps = mk_apps(&[
+            ("a01.desktop", "App 01"),
+            ("a02.desktop", "App 02"),
+            ("a03.desktop", "App 03"),
+            ("a04.desktop", "App 04"),
+            ("a05.desktop", "App 05"),
+            ("a06.desktop", "App 06"),
+            ("a07.desktop", "App 07"),
+            ("a08.desktop", "App 08"),
+            ("a09.desktop", "App 09"),
+            ("a10.desktop", "App 10"),
+            ("a11.desktop", "App 11"),
+            ("a12.desktop", "App 12"),
+        ]);
+        let metrics = LauncherGridMetrics::compute(352.0, 168.0, true); // 4x2 = 8 per page
+        let scores = HashMap::new();
+
+        // 1. Packed mode: forward, backward, row-wrap, and cross-page reorder.
+        let base_cfg = AppLauncherConfig {
+            arrange_mode: LauncherArrangeMode::Alphabetical,
+            auto_arrange: true,
+            ..Default::default()
+        };
+        let initial = compute_placed_apps(&apps, &base_cfg, &metrics, &scores, &[]);
+        for (drag_id, tp, tc, tr) in [
+            ("a01.desktop", 0, 2, 0), // forward within row 0
+            ("a07.desktop", 0, 1, 0), // backward across rows
+            ("a02.desktop", 1, 1, 0), // cross-page page 0 -> page 1
+            ("a11.desktop", 0, 0, 1), // cross-page page 1 -> page 0
+        ] {
+            let model = build_drag_preview_model(&base_cfg, &initial, drag_id);
+            let preview = compute_drag_preview_layout(
+                &apps, &base_cfg, &metrics, &model, drag_id, tp, tc, tr,
+            );
+            let mut dropped_cfg = base_cfg.clone();
+            apply_icon_drop(&mut dropped_cfg, &initial, &metrics, drag_id, tp, tc, tr);
+            let committed = compute_placed_apps(&apps, &dropped_cfg, &metrics, &scores, &[]);
+            assert_eq!(preview.page_count, committed.page_count);
+            assert_eq!(preview.items, committed.items, "mismatch for {drag_id} -> ({tp},{tc},{tr})");
+        }
+
+        // 2. TopFitOnly packed mode.
+        let top_cfg = AppLauncherConfig {
+            arrange_mode: LauncherArrangeMode::Alphabetical,
+            auto_arrange: true,
+            scope: LauncherAppScope::TopFitOnly,
+            ..Default::default()
+        };
+        let top_init = compute_placed_apps(&apps, &top_cfg, &metrics, &scores, &[]);
+        let top_model = build_drag_preview_model(&top_cfg, &top_init, "a01.desktop");
+        let top_preview = compute_drag_preview_layout(
+            &apps, &top_cfg, &metrics, &top_model, "a01.desktop", 0, 3, 1,
+        );
+        let mut top_drop_cfg = top_cfg.clone();
+        apply_icon_drop(&mut top_drop_cfg, &top_init, &metrics, "a01.desktop", 0, 3, 1);
+        let top_committed = compute_placed_apps(&apps, &top_drop_cfg, &metrics, &scores, &[]);
+        assert_eq!(top_preview.items, top_committed.items);
+
+        // 3. Free placement mode: empty-cell move and 1-to-1 swap.
+        let free_cfg = AppLauncherConfig {
+            arrange_mode: LauncherArrangeMode::Manual,
+            auto_arrange: false,
+            ordered_apps: apps.iter().take(5).map(|a| a.desktop_id.clone()).collect(),
+            ..Default::default()
+        };
+        let five_apps = apps[..5].to_vec();
+        let free_init = compute_placed_apps(&five_apps, &free_cfg, &metrics, &scores, &[]);
+        for (drag_id, tp, tc, tr) in [
+            ("a01.desktop", 0, 2, 1), // empty cell move
+            ("a02.desktop", 0, 3, 0), // 1-to-1 swap with occupied cell
+        ] {
+            let model = build_drag_preview_model(&free_cfg, &free_init, drag_id);
+            let preview = compute_drag_preview_layout(
+                &five_apps, &free_cfg, &metrics, &model, drag_id, tp, tc, tr,
+            );
+            let mut dropped_cfg = free_cfg.clone();
+            apply_icon_drop(&mut dropped_cfg, &free_init, &metrics, drag_id, tp, tc, tr);
+            let committed = compute_placed_apps(&five_apps, &dropped_cfg, &metrics, &scores, &[]);
+            assert_eq!(preview.items, committed.items, "free mismatch for {drag_id} -> ({tp},{tc},{tr})");
+        }
+    }
+
+    #[test]
+    fn drag_hysteresis_prevents_boundary_oscillation_and_hits_edges() {
+        let mut metrics = LauncherGridMetrics::compute(352.0, 168.0, false); // 4x2
+        metrics.cell_w = 80.0;
+        metrics.cell_h = 80.0;
+
+        // Same cell returns immediately.
+        assert_eq!(
+            hit_test_drag_cell_with_hysteresis(40.0, 40.0, &metrics, (0, 0)),
+            Some((0, 0))
+        );
+
+        // Moving right into 10% dead-band (80..88) returns None to prevent oscillation.
+        assert_eq!(
+            hit_test_drag_cell_with_hysteresis(84.0, 40.0, &metrics, (0, 0)),
+            None
+        );
+
+        // Axis-selective: crossing past 10% on X near the bottom edge of row 0 still transitions cleanly!
+        assert_eq!(
+            hit_test_drag_cell_with_hysteresis(90.0, 78.0, &metrics, (0, 0)),
+            Some((1, 0))
+        );
+
+        // Moving back left into (0,0)'s 10% dead-band (72..80) returns None, past 72 transitions.
+        assert_eq!(
+            hit_test_drag_cell_with_hysteresis(76.0, 40.0, &metrics, (1, 0)),
+            None
+        );
+        assert_eq!(
+            hit_test_drag_cell_with_hysteresis(68.0, 40.0, &metrics, (1, 0)),
+            Some((0, 0))
+        );
+
+        // Outer grid corner cells are always reachable.
+        assert_eq!(
+            hit_test_drag_cell_with_hysteresis(2.0, 2.0, &metrics, (1, 0)),
+            Some((0, 0))
+        );
+        assert_eq!(
+            hit_test_drag_cell_with_hysteresis(318.0, 158.0, &metrics, (2, 1)),
+            Some((3, 1))
+        );
+    }
+
+    #[test]
+    fn detect_drag_edge_hover_triggers_reliably_for_typical_cells() {
+        let grid_w = 330.0;
+        let cell_w = 82.5;
+        // Single page never triggers edge flip.
+        assert_eq!(detect_drag_edge_hover(10.0, grid_w, cell_w, 0, 1), 0);
+        assert_eq!(detect_drag_edge_hover(320.0, grid_w, cell_w, 0, 1), 0);
+
+        // Multi-page: page 0 only allows right edge flip, even inside typical cell margins (~25-34px).
+        assert_eq!(detect_drag_edge_hover(25.0, grid_w, cell_w, 0, 3), 0);
+        assert_eq!(detect_drag_edge_hover(165.0, grid_w, cell_w, 0, 3), 0);
+        assert_eq!(detect_drag_edge_hover(305.0, grid_w, cell_w, 0, 3), 1);
+
+        // Middle page allows both left & right.
+        assert_eq!(detect_drag_edge_hover(25.0, grid_w, cell_w, 1, 3), -1);
+        assert_eq!(detect_drag_edge_hover(-10.0, grid_w, cell_w, 1, 3), -1);
+        assert_eq!(detect_drag_edge_hover(165.0, grid_w, cell_w, 1, 3), 0);
+        assert_eq!(detect_drag_edge_hover(305.0, grid_w, cell_w, 1, 3), 1);
+
+        // Last page only allows left.
+        assert_eq!(detect_drag_edge_hover(25.0, grid_w, cell_w, 2, 3), -1);
+        assert_eq!(detect_drag_edge_hover(305.0, grid_w, cell_w, 2, 3), 0);
+    }
+
+    #[test]
+    fn tile_motion_ios_drag_lift_jiggle_and_landing_physics() {
+        // 1. Press-down then lift-off scale & upward lift pop.
+        let mut dragged = TileMotionState::new_settled(20.0, 30.0, 80.0, 74.0, 48, true);
+        dragged.dragging = true;
+        dragged.target_scale = f64::from(ringo_ipc::motion::IOS_ICON_PRESS_SCALE);
+        for _ in 0..30 {
+            dragged.step(1.0 / 60.0);
+        }
+        assert!(
+            (dragged.cur_scale - f64::from(ringo_ipc::motion::IOS_ICON_PRESS_SCALE)).abs() < 0.02,
+            "press scale={}",
+            dragged.cur_scale
+        );
+
+        dragged.target_scale = f64::from(ringo_ipc::motion::IOS_ICON_DRAG_SCALE);
+        dragged.target_lift_y = f64::from(ringo_ipc::motion::IOS_ICON_DRAG_LIFT_Y);
+        let mut peak_scale = dragged.cur_scale;
+        for _ in 0..60 {
+            dragged.step(1.0 / 60.0);
+            peak_scale = peak_scale.max(dragged.cur_scale);
+        }
+        assert!(
+            peak_scale > f64::from(ringo_ipc::motion::IOS_ICON_DRAG_SCALE),
+            "expected natural iOS lift overshoot > 1.18, got {peak_scale}"
+        );
+        assert!(
+            (dragged.cur_scale - f64::from(ringo_ipc::motion::IOS_ICON_DRAG_SCALE)).abs() < 0.01
+        );
+        assert!(
+            (dragged.cur_lift_y - f64::from(ringo_ipc::motion::IOS_ICON_DRAG_LIFT_Y)).abs() < 0.15
+        );
+
+        // 2. Non-dragged sibling jiggle differs deterministically per app ID and decays cleanly to 0.
+        let mut sib_a =
+            TileMotionState::new_settled(100.0, 30.0, 80.0, 74.0, 48, true).with_jiggle_id("a.desktop");
+        let sib_b =
+            TileMotionState::new_settled(180.0, 30.0, 80.0, 74.0, 48, true).with_jiggle_id("b.desktop");
+        assert_ne!(sib_a.jiggle_phase, sib_b.jiggle_phase);
+
+        sib_a.target_jiggle_amp = 1.0;
+        let mut max_deg = 0.0_f64;
+        for _ in 0..24 {
+            assert!(sib_a.step(1.0 / 60.0));
+            let (deg, _, _) = jiggle_transform_offsets(&sib_a, false);
+            max_deg = max_deg.max(deg.abs());
+        }
+        assert!(
+            max_deg > 0.4 && max_deg <= f64::from(ringo_ipc::motion::IOS_ICON_JIGGLE_MAX_DEG) + 0.01,
+            "jiggle angle out of expected range: {max_deg}"
+        );
+        let (px_deg, _, _) = jiggle_transform_offsets(&sib_a, true);
+        assert!(px_deg.abs() <= f64::from(ringo_ipc::motion::IOS_ICON_JIGGLE_PIXEL_MAX_DEG) + 0.01);
+
+        sib_a.target_jiggle_amp = 0.0;
+        let mut stopped = false;
+        for _ in 0..120 {
+            if !sib_a.step(1.0 / 60.0) {
+                stopped = true;
+                break;
+            }
+        }
+        assert!(stopped, "jiggle must settle completely to stop tick callbacks");
+        assert_eq!(sib_a.jiggle_amp, 0.0);
+        assert_eq!(jiggle_transform_offsets(&sib_a, false), (0.0, 0.0, 0.0));
+
+        // 3. Drop landing spring carries release velocity cleanly to target and clears `landing`.
+        dragged.dragging = false;
+        dragged.landing = true;
+        dragged.pos_omega = ringo_ipc::motion::IOS_ICON_DROP_POS_OMEGA;
+        dragged.pos_damping = ringo_ipc::motion::IOS_ICON_DROP_POS_DAMPING;
+        dragged.vel_x = 180.0;
+        dragged.vel_y = -90.0;
+        dragged.retarget(200.0, 120.0, 80.0, 74.0, 48, true);
+        assert!(dragged.landing);
+        assert_eq!(dragged.pos_omega, ringo_ipc::motion::IOS_ICON_DROP_POS_OMEGA);
+        let mut landed = false;
+        for _ in 0..180 {
+            if !dragged.step(1.0 / 60.0) {
+                landed = true;
+                break;
+            }
+        }
+        assert!(landed);
+        assert!(!dragged.landing);
+        assert!((dragged.cur_x - 200.0).abs() <= TILE_POS_EPS);
+        assert!((dragged.cur_y - 120.0).abs() <= TILE_POS_EPS);
+        assert!((dragged.cur_scale - 1.0).abs() <= TILE_SCALE_EPS);
+        assert!((dragged.cur_lift_y - 0.0).abs() <= TILE_LIFT_EPS);
     }
 }

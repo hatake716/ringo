@@ -89,8 +89,9 @@ pub fn run_winit(
             }
         }
 
-        if state.needs_redraw || state.animations.is_animating() {
+        if state.needs_redraw || !state.dirty_outputs.is_empty() || state.animations.is_animating() {
             state.needs_redraw = false;
+            state.dirty_outputs.clear();
             let size = backend.window_size();
             let damage = Rectangle::from_size(size);
             let bg = if state.glass_config.appearance == ringo_ipc::AppearanceMode::Dark {

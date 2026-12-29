@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use agent_memory_core::adapters::{self, project_key, SOURCE_ORDER};
+use agent_memory_core::github::{self, RestoreOptions, SyncOptions, ToolSecretPolicy};
 use agent_memory_core::graph::{GraphBuildOptions, GraphData, GraphEdge, GraphNode};
 use agent_memory_core::index::{load_config, Index};
 use agent_memory_core::install::{Wiring, AGENTS};
@@ -18,7 +19,7 @@ use agent_memory_core::transfer::{self, ConflictPolicy, ExportOptions, ImportOpt
 
 fn print_help() {
     println!(
-        "usage: agent-memory [-h] [--version] {{search,show,list,save,forget,export,import,graph,stats,reindex,mcp,hook,recall,install,uninstall,doctor}} ...\n\n\
+        "usage: agent-memory [-h] [--version] {{search,show,list,save,forget,export,import,github,graph,stats,reindex,mcp,hook,recall,install,uninstall,doctor}} ...\n\n\
          このPCのエージェント間で記憶を共有する道具\n\n\
          commands:\n\
            search      記憶を検索する\n\
@@ -28,6 +29,7 @@ fn print_help() {
            forget      共有ノートを取り消す\n\
            export      共有記憶を JSON ファイルへエクスポートする\n\
            import      エクスポートした記憶データをインポートする\n\
+           github      GitHub 自動バックアップの設定・同期・復元・監視\n\
            graph       記憶の関連グラフを表示・出力する\n\
            stats       索引の統計を表示する\n\
            reindex     索引を更新する\n\
@@ -263,6 +265,7 @@ fn cmd_save(args: &[String], paths: &Paths) -> Result<i32, AppError> {
         &agent,
         &corrects,
     )?;
+    github::trigger_auto_backup(paths, &agent, &format!("save {}", res.id));
     println!("保存しました: {}", res.id);
     Ok(0)
 }
@@ -300,6 +303,7 @@ fn cmd_forget(args: &[String], paths: &Paths) -> Result<i32, AppError> {
     };
     let _archived = notes::forget_note(paths, &name, &reason, &agent)?;
     let stem = notes::normalize_name(&name)?;
+    github::trigger_auto_backup(paths, &agent, &format!("forget shared:{stem}"));
     println!("取り消しました: shared:{stem}");
     Ok(0)
 }
@@ -459,6 +463,21 @@ fn cmd_import(args: &[String], paths: &Paths) -> Result<i32, AppError> {
     };
 
     let report = transfer::import_bundle(paths, &bundle, &opts)?;
+    if !opts.dry_run {
+        let changed = report.notes.added
+            + report.notes.overwritten
+            + report.notes.renamed
+            + report.history.added
+            + report.history.overwritten
+            + report.history.renamed
+            + report.trash.added
+            + report.trash.overwritten
+            + report.trash.renamed
+            + usize::from(report.config == transfer::ConfigImportStatus::Imported);
+        if changed > 0 {
+            github::trigger_auto_backup(paths, "import", "JSON インポート");
+        }
+    }
     if as_json {
         println!(
             "{}",
@@ -483,6 +502,499 @@ fn cmd_import(args: &[String], paths: &Paths) -> Result<i32, AppError> {
         }
     }
     Ok(0)
+}
+
+fn print_github_help() {
+    println!(
+        "usage: agent-memory github <subcommand> [options]\n\n\
+         AI 共有記憶と編集可能なツール記憶を GitHub へ自動バックアップ・復元します\n\n\
+         subcommands:\n\
+           status    設定・認証・同期状態を表示\n\
+           setup     連携設定を保存し初回バックアップを実行\n\
+           sync      今すぐバックアップ (コミット・プッシュ)\n\
+           restore   GitHub バックアップから記憶を復元\n\
+           enable    自動バックアップを再開\n\
+           disable   自動バックアップを停止 (--remove で設定削除)\n\
+           log       同期ログを表示\n\
+           watch     ファイル変更を監視して自動バックアップ (systemd 用)"
+    );
+}
+
+fn is_default_user_paths() -> bool {
+    std::env::var_os("AGENT_MEMORY_HOME").is_none_or(|v| v.is_empty())
+        && std::env::var_os("AGENT_MEMORY_CACHE").is_none_or(|v| v.is_empty())
+        && std::env::var_os("AGENT_MEMORY_SOURCES_HOME").is_none_or(|v| v.is_empty())
+        && std::env::var_os("AGENT_MEMORY_DISABLE_SYSTEMD").is_none_or(|v| v.is_empty())
+}
+
+fn maybe_control_watcher_service(start: bool) {
+    if !is_default_user_paths() {
+        return;
+    }
+    let verb = if start { "start" } else { "stop" };
+    let _ = std::process::Command::new("systemctl")
+        .args(["--user", verb, "agent-memory-github-backup.service"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+fn cmd_github_status(args: &[String], paths: &Paths) -> Result<i32, AppError> {
+    let mut as_json = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!("usage: agent-memory github status [--json]");
+                return Ok(0);
+            }
+            other => return Err(AppError::Note(format!("未知の引数です: {other}"))),
+        }
+    }
+    let configured = paths.github_config().is_file();
+    let cfg = github::load_github_config(paths)?;
+    let st = github::read_github_status(paths);
+    let env_info = github::check_github_env(paths, Some(&cfg));
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "configured": configured,
+                "config_path": paths.github_config().to_string_lossy(),
+                "config": cfg,
+                "status": st,
+                "env": env_info,
+            }))
+            .unwrap_or_else(|_| "{}".into())
+        );
+        return Ok(0);
+    }
+
+    println!(
+        "設定ファイル: {} ({})",
+        paths.github_config().display(),
+        if configured { "あり" } else { "未作成" }
+    );
+    println!("有効:         {}", if cfg.enabled { "はい" } else { "いいえ" });
+    println!("自動同期:     {}", if cfg.auto_backup { "有効" } else { "無効" });
+    println!(
+        "リポジトリ:   {}",
+        if cfg.repo.is_empty() { "未設定" } else { &cfg.repo }
+    );
+    if !env_info.repo_resolved_url.is_empty() {
+        println!("リモート URL: {}", env_info.repo_resolved_url);
+    }
+    if let Some(priv_flag) = env_info.repo_is_private {
+        println!(
+            "公開範囲:     {}",
+            if priv_flag { "Private" } else { "Public (注意)" }
+        );
+    }
+    if let Some(warn) = env_info.warning {
+        println!("警告:         {warn}");
+    }
+    println!("ブランチ:     {}", cfg.branch);
+    println!(
+        "対象:         共有ノート={} / 履歴={} / ゴミ箱={} / 設定={} / Claude={} / Codex={} / Antigravity={}",
+        cfg.include_shared_notes,
+        cfg.include_history,
+        cfg.include_trash,
+        cfg.include_config,
+        cfg.include_claude_md,
+        cfg.include_codex_md,
+        cfg.include_antigravity_md,
+    );
+    println!(
+        "秘密情報方針: {} (ツール記憶)",
+        cfg.tool_secret_policy.as_str()
+    );
+    println!(
+        "Git/gh 環境:  git={} / gh={}",
+        if env_info.git_available {
+            &env_info.git_version
+        } else {
+            "なし"
+        },
+        if env_info.gh_authenticated {
+            format!("認証済み ({})", env_info.gh_user)
+        } else if env_info.gh_available {
+            "未認証".into()
+        } else {
+            "なし".into()
+        }
+    );
+    let st_label = if st.last_status.is_empty() {
+        "未実行"
+    } else {
+        &st.last_status
+    };
+    println!(
+        "最終状態:     {} (試行: {}, 成功: {}, 未送信: {})",
+        st_label,
+        if st.last_attempt_at.is_empty() { "—" } else { &st.last_attempt_at },
+        if st.last_success_at.is_empty() { "—" } else { &st.last_success_at },
+        st.pending_commits
+    );
+    if !st.last_commit.is_empty() {
+        println!("最終コミット: {}", st.last_commit);
+    }
+    if !st.last_error.is_empty() {
+        println!("直近エラー:   {}", st.last_error);
+    }
+    Ok(0)
+}
+
+fn cmd_github_setup(args: &[String], paths: &Paths) -> Result<i32, AppError> {
+    let mut cfg = github::load_github_config(paths).unwrap_or_default();
+    cfg.enabled = true;
+    let mut repo_arg: Option<String> = None;
+    let mut create_private = false;
+    let mut description = "AI shared memory automatic backup (agent-memory)".to_string();
+    let mut no_sync = false;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo" => repo_arg = Some(require_val(args, &mut i, "--repo").map_err(AppError::Note)?),
+            "--branch" => cfg.branch = require_val(args, &mut i, "--branch").map_err(AppError::Note)?,
+            "--create-private" => create_private = true,
+            "--description" => {
+                description = require_val(args, &mut i, "--description").map_err(AppError::Note)?;
+            }
+            "--no-auto" => cfg.auto_backup = false,
+            "--auto" => cfg.auto_backup = true,
+            "--shared-only" => {
+                cfg.include_claude_md = false;
+                cfg.include_codex_md = false;
+                cfg.include_antigravity_md = false;
+            }
+            "--no-history" => cfg.include_history = false,
+            "--no-trash" => cfg.include_trash = false,
+            "--no-config" => cfg.include_config = false,
+            "--no-claude" => cfg.include_claude_md = false,
+            "--no-codex" => cfg.include_codex_md = false,
+            "--no-antigravity" => cfg.include_antigravity_md = false,
+            "--secret-policy" => {
+                let v = require_val(args, &mut i, "--secret-policy").map_err(AppError::Config)?;
+                cfg.tool_secret_policy = ToolSecretPolicy::parse_str(&v)?;
+            }
+            "--debounce" => {
+                let v = require_val(args, &mut i, "--debounce").map_err(AppError::Config)?;
+                cfg.watch_debounce_secs = v
+                    .parse::<u64>()
+                    .map_err(|_| AppError::Config(format!("--debounce が不正です: {v}")))?;
+            }
+            "--no-sync" => no_sync = true,
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!(
+                    "usage: agent-memory github setup --repo OWNER/REPO|URL [--branch main] [--create-private] [--description TEXT] [--no-auto] [--shared-only] [--no-history] [--no-trash] [--no-config] [--no-claude] [--no-codex] [--no-antigravity] [--secret-policy redact|abort] [--debounce SECS] [--no-sync] [--json]"
+                );
+                return Ok(0);
+            }
+            other => return Err(AppError::Note(format!("未知の引数です: {other}"))),
+        }
+        i += 1;
+    }
+
+    let raw_repo = match repo_arg {
+        Some(r) => r,
+        None if !cfg.repo.is_empty() => cfg.repo.clone(),
+        None => return Err(AppError::Config("--repo を指定してください".into())),
+    };
+
+    if create_private {
+        let (nwo, _url) = github::create_private_repo(&raw_repo, &description)?;
+        cfg.repo = nwo;
+    } else {
+        cfg.repo = raw_repo;
+    }
+
+    let saved = github::save_github_config(paths, &cfg)?;
+    let env_info = github::check_github_env(paths, Some(&saved));
+    if !as_json {
+        if let Some(ref w) = env_info.warning {
+            eprintln!("{w}");
+        }
+    }
+
+    let sync_rep = if no_sync {
+        None
+    } else {
+        Some(github::sync_with_lock(
+            paths,
+            &SyncOptions {
+                push: true,
+                background: false,
+                trigger: "setup".to_string(),
+                reason: "初回バックアップ".to_string(),
+            },
+        )?)
+    };
+
+    maybe_control_watcher_service(saved.enabled && saved.auto_backup);
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "config": saved,
+                "env": env_info,
+                "sync": sync_rep,
+            }))
+            .unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        println!(
+            "GitHub バックアップを設定しました: {} ({})",
+            saved.repo, saved.branch
+        );
+        if let Some(rep) = sync_rep {
+            println!(
+                "初回同期: コミット={} / プッシュ={} / ファイル={} 件 (伏せ字={} 件)",
+                if rep.committed { "あり" } else { "変更なし" },
+                if rep.pushed { "完了" } else { "なし" },
+                rep.counts.total_files,
+                rep.redacted_files,
+            );
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_github_sync(args: &[String], paths: &Paths) -> Result<i32, AppError> {
+    let mut opts = SyncOptions::default();
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--no-push" => opts.push = false,
+            "--background" => opts.background = true,
+            "--trigger" => {
+                opts.trigger = require_val(args, &mut i, "--trigger").map_err(AppError::Note)?;
+            }
+            "--reason" => {
+                opts.reason = require_val(args, &mut i, "--reason").map_err(AppError::Note)?;
+            }
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!(
+                    "usage: agent-memory github sync [--no-push] [--background] [--trigger T] [--reason R] [--json]"
+                );
+                return Ok(0);
+            }
+            other => return Err(AppError::Note(format!("未知の引数です: {other}"))),
+        }
+        i += 1;
+    }
+
+    let rep = github::sync_with_lock(paths, &opts)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())
+        );
+    } else if rep.deferred {
+        println!("先行するバックアップ同期が実行中のため保留しました。");
+    } else {
+        println!(
+            "同期完了: コミット={} / プッシュ={} / 対象 {} 件 (変更 {} 件 / 伏せ字 {} 件)",
+            if rep.committed {
+                rep.commit_sha.as_deref().unwrap_or("あり")
+            } else {
+                "変更なし"
+            },
+            if rep.pushed { "完了" } else { "なし" },
+            rep.counts.total_files,
+            rep.changed_files,
+            rep.redacted_files,
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_github_restore(args: &[String], paths: &Paths) -> Result<i32, AppError> {
+    let mut opts = RestoreOptions::default();
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--on-conflict" => {
+                let v = require_val(args, &mut i, "--on-conflict").map_err(AppError::Note)?;
+                opts.conflict = ConflictPolicy::parse_str(&v)?;
+            }
+            "--shared-only" => {
+                opts.include_claude_md = false;
+                opts.include_codex_md = false;
+                opts.include_antigravity_md = false;
+            }
+            "--no-history" => opts.include_history = false,
+            "--no-trash" => opts.include_trash = false,
+            "--no-config" => opts.include_config = false,
+            "--no-claude" => opts.include_claude_md = false,
+            "--no-codex" => opts.include_codex_md = false,
+            "--no-antigravity" => opts.include_antigravity_md = false,
+            "--dry-run" => opts.dry_run = true,
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!(
+                    "usage: agent-memory github restore [--on-conflict skip|overwrite|rename] [--shared-only] [--no-history] [--no-trash] [--no-config] [--no-claude] [--no-codex] [--no-antigravity] [--dry-run] [--json]"
+                );
+                return Ok(0);
+            }
+            other => return Err(AppError::Note(format!("未知の引数です: {other}"))),
+        }
+        i += 1;
+    }
+
+    let rep = github::restore_from_github(paths, &opts)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        let heading = if rep.dry_run {
+            "GitHub からの復元予定 (dry-run・書き込みなし):"
+        } else {
+            "GitHub からの復元完了:"
+        };
+        println!("{heading}");
+        println!("  共有ノート:  {}", format_cat_counts(&rep.shared_notes));
+        println!("  変更履歴:    {}", format_cat_counts(&rep.history));
+        println!("  ゴミ箱:      {}", format_cat_counts(&rep.trash));
+        println!("  除外設定:    {}", format_config_status(rep.config));
+        println!("  Claude MD:   {}", format_cat_counts(&rep.claude));
+        println!("  Codex MD:    {}", format_cat_counts(&rep.codex));
+        println!("  Antigravity: {}", format_cat_counts(&rep.antigravity));
+        for (orig, new_stem) in &rep.renamed_notes {
+            println!("  別名保存: {orig} -> {new_stem}");
+        }
+        if let Some(total) = rep.indexed_total {
+            println!("  索引合計:    {total} 件");
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_github_enable(args: &[String], paths: &Paths) -> Result<i32, AppError> {
+    let mut no_sync = false;
+    for a in args {
+        match a.as_str() {
+            "--no-sync" => no_sync = true,
+            "-h" | "--help" => {
+                println!("usage: agent-memory github enable [--no-sync]");
+                return Ok(0);
+            }
+            other => return Err(AppError::Note(format!("未知の引数です: {other}"))),
+        }
+    }
+    let mut cfg = github::load_github_config(paths)?;
+    cfg.enabled = true;
+    cfg.auto_backup = true;
+    let saved = github::save_github_config(paths, &cfg)?;
+    if !no_sync {
+        let _ = github::sync_with_lock(
+            paths,
+            &SyncOptions {
+                push: true,
+                background: false,
+                trigger: "enable".to_string(),
+                reason: "自動バックアップ再開".to_string(),
+            },
+        )?;
+    }
+    maybe_control_watcher_service(true);
+    println!("GitHub 自動バックアップを有効化しました: {}", saved.repo);
+    Ok(0)
+}
+
+fn cmd_github_disable(args: &[String], paths: &Paths) -> Result<i32, AppError> {
+    let mut remove = false;
+    for a in args {
+        match a.as_str() {
+            "--remove" => remove = true,
+            "-h" | "--help" => {
+                println!("usage: agent-memory github disable [--remove]");
+                return Ok(0);
+            }
+            other => return Err(AppError::Note(format!("未知の引数です: {other}"))),
+        }
+    }
+    maybe_control_watcher_service(false);
+    if remove {
+        github::remove_github_config(paths)?;
+        println!("GitHub バックアップ設定を削除しました。");
+    } else if paths.github_config().is_file() {
+        let mut cfg = github::load_github_config(paths)?;
+        cfg.enabled = false;
+        github::save_github_config(paths, &cfg)?;
+        println!("GitHub 自動バックアップを無効化しました。");
+    } else {
+        println!("GitHub バックアップは未設定です。");
+    }
+    Ok(0)
+}
+
+fn cmd_github_log(args: &[String], paths: &Paths) -> Result<i32, AppError> {
+    let mut limit = 50usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--limit" => {
+                let v = require_val(args, &mut i, "--limit").map_err(AppError::Note)?;
+                limit = v
+                    .parse::<usize>()
+                    .map_err(|_| AppError::Note(format!("--limit が不正です: {v}")))?
+                    .clamp(1, 500);
+            }
+            "-h" | "--help" => {
+                println!("usage: agent-memory github log [--limit N]");
+                return Ok(0);
+            }
+            other => return Err(AppError::Note(format!("未知の引数です: {other}"))),
+        }
+        i += 1;
+    }
+    let lines = github::read_github_log(paths, limit);
+    if lines.is_empty() {
+        println!("GitHub バックアップのログはまだありません。");
+    } else {
+        for line in lines {
+            println!("{line}");
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_github(args: &[String], paths: &Paths) -> Result<i32, AppError> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        print_github_help();
+        return Ok(2);
+    };
+    let rest = &args[1..];
+    match sub {
+        "-h" | "--help" => {
+            print_github_help();
+            Ok(0)
+        }
+        "status" => cmd_github_status(rest, paths),
+        "setup" => cmd_github_setup(rest, paths),
+        "sync" => cmd_github_sync(rest, paths),
+        "restore" => cmd_github_restore(rest, paths),
+        "enable" => cmd_github_enable(rest, paths),
+        "disable" => cmd_github_disable(rest, paths),
+        "log" => cmd_github_log(rest, paths),
+        "watch" => github::watch_and_backup(paths),
+        other => {
+            eprintln!("未知の github サブコマンドです: {other}");
+            print_github_help();
+            Ok(2)
+        }
+    }
 }
 
 fn cmd_graph(args: &[String], paths: &Paths) -> Result<i32, AppError> {
@@ -886,6 +1398,38 @@ fn cmd_doctor(paths: &Paths) -> i32 {
             println!("  {source}: ストアはあるのに 0 件です (ツールの更新で形式が変わった可能性)");
         }
     }
+    if !paths.github_config().is_file() {
+        println!("GitHub バックアップ: 未設定");
+    } else {
+        match github::load_github_config(paths) {
+            Ok(gcfg) => {
+                if !gcfg.enabled {
+                    println!("GitHub バックアップ: 無効 ({})", gcfg.repo);
+                } else {
+                    let st = github::read_github_status(paths);
+                    let st_lbl = if st.last_status.is_empty() {
+                        "未実行"
+                    } else {
+                        &st.last_status
+                    };
+                    println!(
+                        "GitHub バックアップ: ○ ({} @ {}, 自動={}) [最終状態: {}, 未送信: {}]",
+                        gcfg.repo,
+                        gcfg.branch,
+                        if gcfg.auto_backup { "ON" } else { "OFF" },
+                        st_lbl,
+                        st.pending_commits
+                    );
+                    if st.last_status == "error" && !st.last_error.is_empty() {
+                        println!("  注意 (直近エラー): {}", st.last_error);
+                    }
+                }
+            }
+            Err(e) => {
+                println!("GitHub バックアップ: × {e}");
+            }
+        }
+    }
     if ok {
         0
     } else {
@@ -950,6 +1494,7 @@ fn run(args: &[String]) -> i32 {
                 "forget" => cmd_forget(rest, &paths),
                 "export" => cmd_export(rest, &paths),
                 "import" => cmd_import(rest, &paths),
+                "github" => cmd_github(rest, &paths),
                 "graph" => cmd_graph(rest, &paths),
                 "stats" => cmd_stats(rest, &paths),
                 "reindex" => cmd_reindex(rest, &paths),
@@ -970,6 +1515,9 @@ fn run(args: &[String]) -> i32 {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1115,5 +1663,160 @@ mod tests {
             0
         );
         assert!(cmd_graph(&["--unknown-flag".into()], &paths).is_err());
+    }
+
+    struct SyncBackupEnvGuard;
+    impl Drop for SyncBackupEnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var("AGENT_MEMORY_SYNC_BACKUP");
+        }
+    }
+
+    #[test]
+    fn cli_github_setup_sync_restore_and_auto_backup() {
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap();
+        std::env::set_var("AGENT_MEMORY_SYNC_BACKUP", "1");
+        let _env_reset = SyncBackupEnvGuard;
+
+        let (t_remote, _) = make_paths();
+        let bare = t_remote.path().join("remote.git");
+        fs::create_dir_all(&bare).unwrap();
+        let st = std::process::Command::new("git")
+            .current_dir(&bare)
+            .args(["init", "--bare", "-b", "main"])
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let (_t1, src) = make_paths();
+        let (_t2, dst) = make_paths();
+
+        let claude_mem = src.home.join(".claude/projects/-etc-nixos/memory");
+        fs::create_dir_all(&claude_mem).unwrap();
+        fs::write(claude_mem.join("tip.md"), "# Tip\n\nBody\n").unwrap();
+
+        let bare_str = bare.to_string_lossy().into_owned();
+        assert_eq!(
+            cmd_github(
+                &["setup".into(), "--repo".into(), bare_str.clone(), "--branch".into(), "main".into()],
+                &src
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(cmd_github(&["status".into(), "--json".into()], &src).unwrap(), 0);
+        assert_eq!(cmd_github(&["log".into(), "--limit".into(), "10".into()], &src).unwrap(), 0);
+
+        // save で自動バックアップが発火しリモートコミット数が増える
+        let cnt1 = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["--git-dir", &bare_str, "rev-list", "--count", "main"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .parse::<usize>()
+        .unwrap();
+
+        assert_eq!(
+            cmd_save(
+                &[
+                    "--name".into(),
+                    "auto-cli-note".into(),
+                    "--description".into(),
+                    "CLI 自動バックアップ".into(),
+                    "--project".into(),
+                    "/etc/nixos".into(),
+                    "--agent".into(),
+                    "codex".into(),
+                    "--body".into(),
+                    "自動同期テスト本文".into(),
+                ],
+                &src,
+            )
+            .unwrap(),
+            0
+        );
+        let cnt2 = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["--git-dir", &bare_str, "rev-list", "--count", "main"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .parse::<usize>()
+        .unwrap();
+        assert!(cnt2 > cnt1);
+
+        // disable -> save では同期しない -> enable で追いつく
+        assert_eq!(cmd_github(&["disable".into()], &src).unwrap(), 0);
+        assert_eq!(
+            cmd_save(
+                &[
+                    "--name".into(),
+                    "offline-note".into(),
+                    "--description".into(),
+                    "無効中の保存".into(),
+                    "--project".into(),
+                    "/etc/nixos".into(),
+                    "--agent".into(),
+                    "user".into(),
+                    "--body".into(),
+                    "後から再開時に送信される".into(),
+                ],
+                &src,
+            )
+            .unwrap(),
+            0
+        );
+        let tree_disabled = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["--git-dir", &bare_str, "ls-tree", "-r", "--name-only", "main"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .into_owned();
+        assert!(!tree_disabled.contains("offline-note.md"));
+
+        assert_eq!(cmd_github(&["enable".into()], &src).unwrap(), 0);
+        let tree_enabled = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["--git-dir", &bare_str, "ls-tree", "-r", "--name-only", "main"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .into_owned();
+        assert!(tree_enabled.contains("shared/notes/offline-note.md"));
+
+        // 別環境へ restore
+        assert_eq!(
+            cmd_github(
+                &[
+                    "setup".into(),
+                    "--repo".into(),
+                    bare_str,
+                    "--branch".into(),
+                    "main".into(),
+                    "--no-sync".into(),
+                ],
+                &dst,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            cmd_github(
+                &["restore".into(), "--on-conflict".into(), "overwrite".into()],
+                &dst
+            )
+            .unwrap(),
+            0
+        );
+        assert!(dst.notes().join("auto-cli-note.md").is_file());
+        assert!(dst.home.join(".claude/projects/-etc-nixos/memory/tip.md").is_file());
     }
 }

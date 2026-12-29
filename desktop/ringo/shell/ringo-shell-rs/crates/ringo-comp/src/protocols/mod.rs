@@ -652,6 +652,10 @@ impl CompositorHandler for RingoState {
         on_commit_buffer_handler::<Self>(surface);
         self.popups.commit(surface);
 
+        let mut single_dirty_output: Option<String> = None;
+        let mut force_all_redraw = false;
+        let mut matched_role = false;
+
         // Update matching Wayland window, send initial XDG configure if pending, & Spotlight centering.
         if let Some(win) = self
             .windows
@@ -659,6 +663,7 @@ impl CompositorHandler for RingoState {
             .find(|w| w.wl_surface().as_ref() == Some(surface))
             .cloned()
         {
+            matched_role = true;
             if let Some(wl) = win.as_wayland() {
                 if let Some(toplevel) = wl.toplevel() {
                     let sent = with_states(surface, |states| {
@@ -782,6 +787,20 @@ impl CompositorHandler for RingoState {
                     self.animations.start_window(win.id, kind, None);
                 }
                 crate::input::sync_pointer_focus_if_target_changed(self);
+                force_all_redraw = true;
+            } else if !self.snapshot_dirty && !self.animations.is_animating() {
+                if let Some(elem) = self.space_window_for(&win) {
+                    let outs = self.space.outputs_for_element(&elem);
+                    if outs.len() == 1 {
+                        single_dirty_output = Some(outs[0].name());
+                    } else {
+                        force_all_redraw = true;
+                    }
+                } else {
+                    force_all_redraw = true;
+                }
+            } else {
+                force_all_redraw = true;
             }
         }
 
@@ -789,6 +808,8 @@ impl CompositorHandler for RingoState {
         // and re-clamp IME candidate popups whenever their buffer size changes on commit.
         match self.popups.find_popup(surface) {
             Some(PopupKind::Xdg(popup)) => {
+                matched_role = true;
+                force_all_redraw = true;
                 let sent = with_states(surface, |states| {
                     states
                         .data_map
@@ -830,6 +851,8 @@ impl CompositorHandler for RingoState {
                 }
             }
             Some(PopupKind::InputMethod(im_popup)) => {
+                matched_role = true;
+                force_all_redraw = true;
                 reposition_im_popup(self, &im_popup);
             }
             None => {}
@@ -842,6 +865,7 @@ impl CompositorHandler for RingoState {
             .find(|(_, ls, _)| ls.wl_surface() == surface)
             .cloned()
         {
+            matched_role = true;
             let mut map = layer_map_for_output(&out);
             map.arrange();
             let geo_opt = map.layer_geometry(&ls);
@@ -907,9 +931,20 @@ impl CompositorHandler for RingoState {
             if workarea_changed || layer_state_changed {
                 self.snapshot_dirty = true;
             }
+            if workarea_changed {
+                force_all_redraw = true;
+            } else if !force_all_redraw {
+                single_dirty_output = Some(out.name());
+            }
         }
 
-        self.needs_redraw = true;
+        if !matched_role || force_all_redraw {
+            self.needs_redraw = true;
+        } else if let Some(out_name) = single_dirty_output {
+            self.dirty_outputs.insert(out_name);
+        } else {
+            self.needs_redraw = true;
+        }
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {

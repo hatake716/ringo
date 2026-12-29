@@ -207,7 +207,8 @@ zstd = "0.13.2"
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
+strip = "symbols"
 
 # Add a profile to all targets that enables release optimisations, but
 # retains debug symbols. This is great for use with

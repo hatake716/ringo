@@ -389,3 +389,339 @@ window.music .music-import-label {
   font-weight: 600;
   color: var(--m-secondary);
 }
+
+/* ------------------------------------------------------------------
+ * 専用設定画面 (pages/settings.rs)
+ * ------------------------------------------------------------------ */
+
+window.music .music-settings-root {
+  padding-top: 4px;
+  padding-bottom: 24px;
+}
+
+window.music .music-settings-lead {
+  font-size: 13px;
+  color: var(--m-secondary);
+}
+
+window.music button.music-settings-summary,
+window.music button.music-settings-summary:backdrop {
+  padding: 14px 16px;
+  margin: 0;
+  border: 1px solid var(--m-card-edge);
+  border-radius: 14px;
+  background-color: var(--m-card);
+  background-image: none;
+  box-shadow: none;
+  color: var(--m-label);
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+window.music button.music-settings-summary:hover {
+  background-color: var(--m-wash-08);
+  border-color: var(--m-control-edge);
+}
+
+window.music button.music-settings-summary:active {
+  background-color: var(--m-wash-12);
+}
+
+window.music .music-settings-summary-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--m-label);
+}
+
+window.music .music-settings-summary-line {
+  font-size: 12px;
+  color: var(--m-secondary);
+}
+
+window.music .music-settings-card {
+  padding: 20px;
+  border: 1px solid var(--m-card-edge);
+  border-radius: 16px;
+  background-color: var(--m-card);
+  background-image: none;
+  box-shadow: none;
+}
+
+window.music .music-settings-card-title {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--m-label);
+}
+
+window.music .music-settings-subblock {
+  padding-top: 14px;
+  border-top: 1px solid var(--m-separator);
+}
+
+window.music .music-settings-block-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--m-label);
+}
+
+window.music .music-settings-desc {
+  font-size: 12px;
+  color: var(--m-secondary);
+}
+
+window.music .music-settings-hint {
+  font-size: 11px;
+  color: var(--m-tertiary);
+}
+
+window.music .music-settings-steps {
+  padding: 10px 12px;
+  border: 1px solid var(--m-card-edge);
+  border-radius: 10px;
+  background-color: var(--m-wash-06);
+  font-size: 12px;
+  color: var(--m-label);
+}
+
+window.music .music-settings-mono {
+  font-size: 11px;
+  color: var(--m-secondary);
+  font-family: "Geist Mono", monospace;
+}
+
+window.music .music-settings-badge {
+  padding: 2px 10px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 700;
+  background-color: var(--m-fill);
+  color: var(--m-secondary);
+}
+
+window.music .music-settings-badge.ok {
+  background-color: var(--m-green-glow);
+  color: var(--m-green);
+}
+
+window.music .music-settings-badge.warn {
+  background-color: var(--m-warning-soft);
+  color: var(--m-warning);
+}
+
+window.music .music-settings-badge.off {
+  background-color: var(--m-fill);
+  color: var(--m-secondary);
+}
+
+window.music .music-settings-chips > flowboxchild {
+  padding: 0;
+  margin: 0;
+  background-color: transparent;
+  background-image: none;
+}
+
+window.music .music-settings-chip {
+  padding: 2px 9px;
+  border: 1px solid var(--m-card-edge);
+  border-radius: 9999px;
+  background-color: var(--m-wash-06);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--m-secondary);
+}
+
+window.music .music-settings-status-row,
+window.music .music-settings-check-row {
+  padding: 4px 2px;
+}
+
+window.music .music-settings-dot {
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 9999px;
+  background-color: var(--m-dot-off);
+}
+
+window.music .music-settings-dot.ok {
+  background-color: var(--m-green);
+  box-shadow: 0 0 0 3px var(--m-green-glow);
+}
+
+window.music .music-settings-dot.warn {
+  background-color: var(--m-warning);
+}
+
+window.music .music-settings-dot.busy {
+  background-color: var(--m-yellow);
+}
+
+window.music .music-settings-dot.off {
+  background-color: var(--m-dot-off);
+}
+
+window.music .music-settings-status-text {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--m-label);
+}
+
+window.music .music-settings-check-key {
+  min-width: 108px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--m-secondary);
+}
+
+window.music .music-settings-check-val {
+  font-size: 12px;
+  color: var(--m-label);
+}
+
+window.music .music-settings-busy {
+  padding: 8px 12px;
+  border: 1px solid var(--m-card-edge);
+  border-radius: 10px;
+  background-color: var(--m-wash-06);
+}
+
+window.music .music-settings-busy-label {
+  font-size: 12px;
+  color: var(--m-secondary);
+}
+
+window.music .music-settings-feedback {
+  padding: 8px 12px;
+  border: 1px solid var(--m-card-edge);
+  border-radius: 10px;
+  background-color: var(--m-fill);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--m-label);
+}
+
+window.music .music-settings-feedback.ok {
+  border-color: color-mix(in srgb, var(--m-green) 36%, transparent);
+  background-color: var(--m-green-glow);
+  color: var(--m-green);
+}
+
+window.music .music-settings-feedback.warn,
+window.music .music-settings-feedback.err {
+  border-color: var(--m-warning-edge);
+  background-color: var(--m-warning-soft);
+  color: var(--m-warning);
+}
+
+window.music button.music-settings-btn,
+window.music button.music-settings-btn:backdrop {
+  min-height: 32px;
+  padding: 0 14px;
+  margin: 0;
+  border: 1px solid var(--m-control-edge);
+  border-radius: 9999px;
+  background-color: var(--m-fill);
+  background-image: none;
+  box-shadow: none;
+  color: var(--m-label);
+  font-size: 12px;
+  font-weight: 600;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+window.music button.music-settings-btn:hover {
+  background-color: var(--m-fill-hover);
+}
+
+window.music button.music-settings-btn:active {
+  background-color: var(--m-fill-active);
+}
+
+window.music button.music-settings-btn:disabled {
+  color: var(--m-tertiary);
+  background-color: var(--m-fill-disabled);
+}
+
+window.music button.music-settings-btn.primary {
+  border-color: transparent;
+  background-color: var(--m-key);
+  color: var(--accent-fg-color);
+}
+
+window.music button.music-settings-btn.primary:hover {
+  background-color: var(--m-key-hover);
+}
+
+window.music button.music-settings-btn.danger {
+  border-color: color-mix(in srgb, var(--m-key) 32%, transparent);
+  background-color: var(--m-key-soft);
+  color: var(--m-key-text);
+}
+
+window.music button.music-settings-btn.danger:hover {
+  background-color: var(--m-key-soft-hover);
+}
+
+window.music entry.music-settings-entry {
+  min-height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--m-control-edge);
+  border-radius: 8px;
+  background-color: var(--m-dialog-field);
+  background-image: none;
+  box-shadow: none;
+  color: var(--m-label);
+}
+
+window.music entry.music-settings-entry:focus-within {
+  border-color: color-mix(in srgb, var(--m-key-text) 90%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--m-key) 28%, transparent);
+}
+
+window.music entry.music-settings-entry > text > placeholder {
+  color: var(--m-tertiary);
+}
+
+window.music dropdown.music-settings-dropdown > button {
+  min-height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--m-control-edge);
+  border-radius: 8px;
+  background-color: var(--m-dialog-field);
+  background-image: none;
+  box-shadow: none;
+  color: var(--m-label);
+}
+
+window.music dropdown.music-settings-dropdown > button:hover {
+  background-color: var(--m-wash-08);
+}
+
+window.music expander.music-settings-expander > title {
+  padding: 4px 2px;
+  border-radius: 8px;
+  color: var(--m-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+window.music expander.music-settings-expander > title:hover {
+  background-color: var(--m-hover);
+  color: var(--m-label);
+}
+
+window.music button.music-settings-link {
+  min-height: 26px;
+  padding: 0 6px;
+  margin: 0;
+  border: none;
+  border-radius: 6px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: var(--m-key-text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+window.music button.music-settings-link:hover {
+  background-color: var(--m-key-soft);
+}

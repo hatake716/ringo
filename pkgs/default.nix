@@ -70,8 +70,14 @@ let
     stdenv = llvmKernelStdenv;
     llvmPackages = llvmKernelPackages;
   };
+  linuxRingoDevDrv = effectiveKernelPkgs.callPackage ./linux-ringo.nix {
+    stdenv = llvmKernelStdenv;
+    llvmPackages = llvmKernelPackages;
+    fastDevBuild = true;
+  };
   linuxRingo = linuxRingoDrv // {
     passthru = (linuxRingoDrv.passthru or { }) // {
+      dev = linuxRingoDevDrv;
       linuxPackages = effectiveKernelPkgs.linuxPackagesFor linuxRingoDrv;
     };
   };

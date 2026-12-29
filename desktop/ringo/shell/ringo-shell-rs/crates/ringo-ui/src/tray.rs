@@ -346,6 +346,7 @@ fn load_tray_icon_widget(
     .unwrap_or_else(|| gtk::Image::from_icon_name("application-x-executable-symbolic"));
 
     img.set_pixel_size(16);
+    img.set_valign(gtk::Align::Center);
     img
 }
 

@@ -61,12 +61,6 @@ lib.mkMerge [
     hardware.steam-hardware.enable = true;
     environment.systemPackages = lib.optionals isDualGpu [ steamDualGpu steamDualGpuDefaults ];
 
-    nixpkgs.overlays = lib.mkAfter [
-      (_final: prev: {
-        gamemode = prev.localPackages.gamemode-ringo;
-      })
-    ];
-
     programs.gamemode.enable = stCfg.gamemodeEnable;
     programs.gamemode.settings = lib.mkIf stCfg.gamemodeEnable {
       general = {

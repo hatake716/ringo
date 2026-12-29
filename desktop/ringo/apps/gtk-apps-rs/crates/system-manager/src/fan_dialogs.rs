@@ -88,7 +88,7 @@ impl CurveDialog {
         let form_row = |label: &str, control: &gtk::Widget| -> gtk::Box {
             let row = make_box(false, 12, "");
             row.set_valign(gtk::Align::Center);
-            let lbl = make_label(label, "sm-detail", false, false, false);
+            let lbl = make_label(label, "sm-detail", true, false, false);
             lbl.set_hexpand(true);
             row.append(&lbl);
             row.append(control);

@@ -92,7 +92,7 @@ pkgs.stdenvNoCC.mkDerivation {
   '';
 
   postFixup = ''
-    makeWrapper ${localPackages.gtk-apps-rs}/bin/ringo-software-bin "$out/bin/ringo-software" \
+    makeWrapper ${localPackages.gtk-apps-rs.apps.ringo-software}/bin/ringo-software-bin "$out/bin/ringo-software" \
       --set-default DISABLE_LSFGVK 1 \
       --set-default DISABLE_LSFGVK_DUAL_GPU 1 \
       --set RINGO_DESKTOP_SCHEMA_DIR ${glassSchemaDir} \
@@ -121,6 +121,10 @@ pkgs.stdenvNoCC.mkDerivation {
       sh -eu -c '"$1" --self-check; "$1" --smoke-test' _ "$out/bin/ringo-software"
     runHook postInstallCheck
   '';
+
+  passthru = {
+    tests = localPackages.gtk-apps-rs.apps.ringo-software.tests or { };
+  };
 
   meta = {
     description = "Ringo macOS App Store-inspired software store (Rust + GTK4/libadwaita)";

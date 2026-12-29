@@ -8,6 +8,7 @@ use chrono::{Datelike, Local, TimeZone, Timelike};
 use gio::prelude::*;
 use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use notchnux_core::calendar::CalendarStore;
 use ringo_ipc::{
     AppearanceMode, CompositorCommand, EndSessionAction, EndSessionRequest, NotificationItem,
     OsdEvent, OsdKind, PolkitRequest, ScreenshotMode, WindowSnapshot,
@@ -346,6 +347,7 @@ impl ControlCenter {
         let br_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let br_icon = gtk::Image::from_icon_name("display-brightness-symbolic");
         br_icon.set_pixel_size(16);
+        br_icon.set_valign(gtk::Align::Center);
         let br_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.05, 1.0, 0.02);
         br_scale.add_css_class("ringo-mac-slider");
         br_scale.set_draw_value(false);
@@ -849,6 +851,7 @@ pub struct NotificationCenter {
     banner_hide_source: Rc<RefCell<Option<glib::SourceId>>>,
     banner_hovered: Rc<Cell<bool>>,
     last_favorites: RefCell<Vec<String>>,
+    calendar_store: CalendarStore,
 }
 
 impl NotificationCenter {
@@ -856,6 +859,7 @@ impl NotificationCenter {
         app: &gtk::Application,
         glass_cache: GlassBackdropCache,
         ipc: IpcClient,
+        calendar_store: CalendarStore,
         on_edit_widgets: Rc<dyn Fn(Option<String>)>,
     ) -> Self {
         let window = gtk::ApplicationWindow::builder()
@@ -934,7 +938,7 @@ impl NotificationCenter {
         let cal_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let now = Local::now();
         let cal_date_key = Cell::new((now.year(), now.month(), now.day()));
-        cal_slot.append(&build_nc_calendar_card());
+        cal_slot.append(&crate::calendar_widget::build_nc_calendar_card(&calendar_store));
         let cal_frame = gtk::Overlay::new();
         cal_frame.add_css_class("ringo-nc-card-frame");
         cal_frame.set_overflow(gtk::Overflow::Hidden);
@@ -1122,6 +1126,7 @@ impl NotificationCenter {
             banner_hide_source,
             banner_hovered,
             last_favorites: RefCell::new(Vec::new()),
+            calendar_store,
         };
 
         let list_clear = nc.list_box.clone();
@@ -1361,6 +1366,7 @@ impl NotificationCenter {
             notchnux_core::remove_source_if_present(id);
         }
         self.banner_window.set_visible(false);
+        self.calendar_store.refresh_if_stale(300);
         // Refresh calendar if date crossed midnight.
         let now = Local::now();
         let key = (now.year(), now.month(), now.day());
@@ -1369,7 +1375,8 @@ impl NotificationCenter {
             while let Some(c) = self.cal_slot.first_child() {
                 self.cal_slot.remove(&c);
             }
-            self.cal_slot.append(&build_nc_calendar_card());
+            self.cal_slot
+                .append(&crate::calendar_widget::build_nc_calendar_card(&self.calendar_store));
         }
         self.refresh_drawer_backdrop();
     }
@@ -1527,59 +1534,6 @@ impl NotificationCenter {
             self.list_box.append(&frame);
         }
     }
-}
-
-fn build_nc_calendar_card() -> gtk::Box {
-    let now = Local::now();
-    let year = now.year();
-    let month = now.month();
-    let today = now.day();
-
-    let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    card.add_css_class("ringo-nc-card");
-
-    let header = gtk::Button::with_label(&format!("{year}年 {month}月"));
-    header.add_css_class("ringo-widget-cal-title");
-    header.set_has_frame(false);
-    header.set_halign(gtk::Align::Start);
-    header.connect_clicked(|_| {
-        if !sysinfo::spawn_detached_app("google-calendar", &[]) {
-            sysinfo::spawn_detached_app("gtk-launch", &["org.nixos.GoogleCalendar"]);
-        }
-    });
-    card.append(&header);
-
-    let grid = gtk::Grid::new();
-    grid.set_row_spacing(3);
-    grid.set_column_spacing(3);
-    grid.set_column_homogeneous(true);
-    for (i, wd) in ["日", "月", "火", "水", "木", "金", "土"].iter().enumerate() {
-        let wl = gtk::Label::new(Some(wd));
-        wl.add_css_class("ringo-widget-weekday");
-        grid.attach(&wl, i as i32, 0, 1, 1);
-    }
-    let first_wd = chrono::NaiveDate::from_ymd_opt(year, month, 1)
-        .map(|d| d.weekday().num_days_from_sunday() as i32)
-        .unwrap_or(0);
-    let dim = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { 29 } else { 28 },
-        _ => 30,
-    };
-    for day in 1..=dim {
-        let slot = first_wd + (day as i32 - 1);
-        let col = slot % 7;
-        let row_idx = 1 + (slot / 7);
-        let dl = gtk::Label::new(Some(&day.to_string()));
-        dl.add_css_class("ringo-widget-day");
-        if day == today {
-            dl.add_css_class("ringo-widget-day-today");
-        }
-        grid.attach(&dl, col, row_idx, 1, 1);
-    }
-    card.append(&grid);
-    card
 }
 
 /// Computes the OSD progress bar fill fraction (`0.0..=1.0`) and over-amplification flag

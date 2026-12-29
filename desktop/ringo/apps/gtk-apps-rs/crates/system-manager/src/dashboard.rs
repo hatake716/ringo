@@ -20,6 +20,7 @@ use crate::htop_widgets::{
 };
 use crate::metrics::{processor_name, Monitor, StorageMetrics, SystemSample};
 use crate::quota::{format_percent, read_quotas, QuotaResult};
+use crate::scale::{scaled_i32, scaled_spacing, LayoutState};
 
 pub fn page(title: &str, description: &str) -> (gtk::ScrolledWindow, gtk::Box) {
     let scroll = gtk::ScrolledWindow::builder()
@@ -41,15 +42,12 @@ pub fn page(title: &str, description: &str) -> (gtk::ScrolledWindow, gtk::Box) {
 
 pub fn make_icon_badge(icon_name: &str, tone: &str) -> gtk::Box {
     let badge = gtk::Box::builder()
-        .width_request(28)
-        .height_request(28)
         .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
         .build();
     badge.add_css_class("sm-icon-badge");
     badge.add_css_class(tone);
     let img = gtk::Image::from_icon_name(icon_name);
-    img.set_pixel_size(16);
     img.set_hexpand(true);
     img.set_vexpand(true);
     img.set_halign(gtk::Align::Center);
@@ -217,7 +215,7 @@ impl StorageRow {
     fn new(title_text: &str) -> Self {
         let root = make_box(true, 5, "sm-storage-row");
         let header = make_box(false, 8, "");
-        let name = make_label(title_text, "sm-detail semibold", false, false, false);
+        let name = make_label(title_text, "sm-detail semibold", false, false, true);
         name.set_hexpand(true);
         let usage = make_label("", "sm-detail", false, false, false);
         header.append(&name);
@@ -269,7 +267,8 @@ impl StorageSection {
         hdr.set_valign(gtk::Align::Center);
         hdr.append(&make_icon_badge("drive-harddisk-symbolic", "blue"));
         let titles = make_box(true, 1, "");
-        titles.append(&make_label("ストレージ", "sm-card-title", false, false, false));
+        titles.set_hexpand(true);
+        titles.append(&make_label("ストレージ", "sm-card-title", true, false, false));
         titles.append(&make_label(
             "使用量 / 総容量。ローカルは5秒ごと、Google Drive は5分ごとに確認します。",
             "sm-caption",
@@ -379,6 +378,17 @@ pub struct ActivityPage {
     interval_ms: Cell<u64>,
     next_sample: Cell<Option<Instant>>,
 
+    // Responsive layout containers
+    ov_content: gtk::Box,
+    summary_wrap: adw::WrapBox,
+    processors: gtk::Box,
+    hist_hdr: gtk::Box,
+    hist_legend: adw::WrapBox,
+    cpu_legend: adw::WrapBox,
+    mem_legend: adw::WrapBox,
+    last_layout: Cell<LayoutState>,
+    last_top_procs: RefCell<Vec<(i32, String, f64, u64)>>,
+
     // Summary strip
     sum_uptime: gtk::Label,
     sum_load: gtk::Label,
@@ -460,30 +470,36 @@ impl ActivityPage {
         );
 
         // System summary strip
-        let summary_strip = make_box(false, 18, "sm-card sm-summary-strip");
+        let summary_strip = make_box(true, 0, "sm-card sm-summary-strip");
+        let summary_wrap = adw::WrapBox::new();
+        summary_wrap.set_child_spacing(20);
+        summary_wrap.set_line_spacing(8);
         let make_stat = |label: &str| -> gtk::Label {
             let bx = make_box(true, 1, "");
             bx.set_hexpand(true);
-            bx.append(&make_label(label, "sm-caption", false, false, false));
-            let val = make_label("—", "sm-detail semibold sm-mono", false, false, false);
+            bx.append(&make_label(label, "sm-caption", true, false, false));
+            let val = make_label("—", "sm-detail semibold sm-mono", true, false, false);
             bx.append(&val);
-            summary_strip.append(&bx);
+            summary_wrap.append(&bx);
             val
         };
         let sum_uptime = make_stat("稼働時間");
         let sum_load = make_stat("ロードアベレージ (1 / 5 / 15m)");
         let sum_tasks = make_stat("タスク / スレッド");
+        summary_strip.append(&summary_wrap);
         content.append(&summary_strip);
 
         // CPU card (upgraded with per-core stacked bars)
         let cpu = HardwareCard::new("CPU", false);
         cpu.identity.set_label(&processor_name());
         cpu.bar.set_visible(false);
-        let cpu_freq = make_label("", "sm-caption sm-mono", false, false, false);
+        let cpu_freq = make_label("", "sm-caption sm-mono", true, false, false);
         cpu.root.append(&cpu_freq);
         let cpu_cores = CpuCoresCanvas::new(false);
         cpu.root.append(&cpu_cores.widget);
-        let cpu_legend = make_box(false, 10, "");
+        let cpu_legend = adw::WrapBox::new();
+        cpu_legend.set_child_spacing(10);
+        cpu_legend.set_line_spacing(4);
         cpu_legend.append(&make_legend_dot("user", "ユーザー"));
         cpu_legend.append(&make_legend_dot("sys", "システム"));
         cpu_legend.append(&make_legend_dot("nice", "Nice"));
@@ -499,7 +515,7 @@ impl ActivityPage {
         mem_hdr.append(&make_icon_badge("drive-harddisk-solidstate-symbolic", "teal"));
         let mem_titles = make_box(true, 1, "");
         mem_titles.set_hexpand(true);
-        mem_titles.append(&make_label("メモリ (RAM) / スワップ", "sm-card-title", false, false, false));
+        mem_titles.append(&make_label("メモリ (RAM) / スワップ", "sm-card-title", true, false, false));
         let mem_total = make_label("物理メモリ", "sm-caption", true, false, false);
         mem_titles.append(&mem_total);
         mem_hdr.append(&mem_titles);
@@ -510,7 +526,9 @@ impl ActivityPage {
         memory.append(&mem_row);
         let mem_stack_bar = StackedBarCanvas::new(10);
         memory.append(&mem_stack_bar.widget);
-        let mem_legend = make_box(false, 10, "");
+        let mem_legend = adw::WrapBox::new();
+        mem_legend.set_child_spacing(10);
+        mem_legend.set_line_spacing(4);
         mem_legend.append(&make_legend_dot("mem-used", "使用中"));
         mem_legend.append(&make_legend_dot("mem-buf", "バッファ"));
         mem_legend.append(&make_legend_dot("mem-shared", "共有"));
@@ -521,7 +539,7 @@ impl ActivityPage {
 
         let swap_hdr = make_box(false, 8, "");
         swap_hdr.append(&make_label("スワップ", "sm-caption", false, false, false));
-        let swap_lbl = make_label("—", "sm-caption sm-mono", false, false, false);
+        let swap_lbl = make_label("—", "sm-caption sm-mono", false, false, true);
         swap_lbl.set_hexpand(true);
         swap_lbl.set_xalign(1.0);
         swap_hdr.append(&swap_lbl);
@@ -537,14 +555,17 @@ impl ActivityPage {
         // 120-sample CPU / Memory / Swap History Graph
         let hist_card = make_box(true, 10, "sm-card");
         let hist_hdr = make_box(false, 10, "");
-        hist_hdr.set_valign(gtk::Align::Center);
-        let hist_title = make_label("CPU・メモリ履歴", "sm-card-title", false, false, false);
+        let hist_title = make_label("CPU・メモリ履歴", "sm-card-title", true, false, false);
         hist_title.set_hexpand(true);
         hist_hdr.append(&hist_title);
-        hist_hdr.append(&make_legend_dot("user", "CPU合計"));
-        hist_hdr.append(&make_legend_dot("sys", "CPUシステム"));
-        hist_hdr.append(&make_legend_dot("mem-used", "メモリ"));
-        hist_hdr.append(&make_legend_dot("io", "スワップ"));
+        let hist_legend = adw::WrapBox::new();
+        hist_legend.set_child_spacing(10);
+        hist_legend.set_line_spacing(4);
+        hist_legend.append(&make_legend_dot("user", "CPU合計"));
+        hist_legend.append(&make_legend_dot("sys", "CPUシステム"));
+        hist_legend.append(&make_legend_dot("mem-used", "メモリ"));
+        hist_legend.append(&make_legend_dot("io", "スワップ"));
+        hist_hdr.append(&hist_legend);
         hist_card.append(&hist_hdr);
         let history_graph = ResourceHistoryGraph::new();
         let hist_frame = make_box(true, 0, "sm-plot-frame");
@@ -559,7 +580,7 @@ impl ActivityPage {
         top_hdr.append(&make_icon_badge("utilities-system-monitor-symbolic", "green"));
         let top_titles = make_box(true, 1, "");
         top_titles.set_hexpand(true);
-        top_titles.append(&make_label("負荷の高いプロセス (Top 5)", "sm-card-title", false, false, false));
+        top_titles.append(&make_label("負荷の高いプロセス (Top 5)", "sm-card-title", true, false, false));
         top_titles.append(&make_label("CPU 使用率順 · クリックで詳細プロセス管理を開きます", "sm-caption", true, false, false));
         top_hdr.append(&top_titles);
         let open_procs_btn = gtk::Button::with_label("すべて表示 →");
@@ -629,6 +650,15 @@ impl ActivityPage {
             paused: Cell::new(false),
             interval_ms: Cell::new(1000),
             next_sample: Cell::new(None),
+            ov_content: content,
+            summary_wrap,
+            processors,
+            hist_hdr,
+            hist_legend,
+            cpu_legend,
+            mem_legend,
+            last_layout: Cell::new(LayoutState::default()),
+            last_top_procs: RefCell::new(Vec::new()),
             sum_uptime,
             sum_load,
             sum_tasks,
@@ -704,6 +734,107 @@ impl ActivityPage {
         }
 
         this
+    }
+
+    pub fn apply_layout(&self, state: LayoutState) {
+        self.last_layout.set(state);
+        self.toolbar
+            .set_spacing(scaled_spacing(8, state.scale, 4));
+        self.ov_content
+            .set_spacing(scaled_spacing(16, state.scale, 8));
+
+        let wrap_x = scaled_spacing(20, state.scale, 10);
+        let wrap_y = scaled_spacing(8, state.scale, 4);
+        self.summary_wrap.set_child_spacing(wrap_x);
+        self.summary_wrap.set_line_spacing(wrap_y);
+
+        let leg_x = scaled_spacing(10, state.scale, 6);
+        self.cpu_legend.set_child_spacing(leg_x);
+        self.mem_legend.set_child_spacing(leg_x);
+        self.hist_legend.set_child_spacing(leg_x);
+
+        let stacked_proc = state.content_width < 700;
+        self.processors.set_orientation(if stacked_proc {
+            gtk::Orientation::Vertical
+        } else {
+            gtk::Orientation::Horizontal
+        });
+        self.processors.set_homogeneous(!stacked_proc);
+        self.processors
+            .set_spacing(scaled_spacing(12, state.scale, 7));
+
+        let stacked_hist = state.content_width < 580;
+        self.hist_hdr.set_orientation(if stacked_hist {
+            gtk::Orientation::Vertical
+        } else {
+            gtk::Orientation::Horizontal
+        });
+        self.hist_hdr
+            .set_spacing(scaled_spacing(10, state.scale, 6));
+
+        self.gpu_box
+            .set_max_children_per_line(if state.content_width < 660 { 1 } else { 2 });
+        let gpu_gap = scaled_spacing(12, state.scale, 7) as u32;
+        self.gpu_box.set_row_spacing(gpu_gap);
+        self.gpu_box.set_column_spacing(gpu_gap);
+
+        self.cpu_cores.set_scale(state.scale);
+        self.mem_stack_bar.set_scale(state.scale);
+        self.swap_stack_bar.set_scale(state.scale);
+        self.history_graph.set_scale(state.scale);
+
+        if !self.last_top_procs.borrow().is_empty() {
+            self.render_top_procs();
+        }
+        self.proc_view.apply_layout(state);
+    }
+
+    fn render_top_procs(&self) {
+        while let Some(child) = self.top_procs_box.first_child() {
+            self.top_procs_box.remove(&child);
+        }
+        let st = self.last_layout.get();
+        let row_gap = scaled_spacing(10, st.scale, 5);
+        let pid_w = scaled_i32(54, st.scale, 42);
+        let bar_w = scaled_i32(52, st.scale, 34);
+        let cpu_w = scaled_i32(50, st.scale, 40);
+        let mem_w = scaled_i32(54, st.scale, 42);
+        let show_pid = st.content_width >= 400;
+        let show_bar = st.content_width >= 470;
+
+        for (pid, comm, cpu_percent, rss_bytes) in self.last_top_procs.borrow().iter() {
+            let row = make_box(false, row_gap, "sm-top-proc-row");
+            row.set_valign(gtk::Align::Center);
+            let pid_l = make_label(&pid.to_string(), "sm-caption sm-mono", false, false, false);
+            pid_l.set_width_request(pid_w);
+            pid_l.set_xalign(1.0);
+            pid_l.set_visible(show_pid);
+            let name_l = make_label(comm, "sm-detail semibold", false, false, true);
+            name_l.set_hexpand(true);
+            let bar = gtk::ProgressBar::new();
+            bar.add_css_class("sm-mini-bar");
+            bar.set_width_request(bar_w);
+            bar.set_valign(gtk::Align::Center);
+            bar.set_fraction((*cpu_percent / 100.0).clamp(0.0, 1.0));
+            if *cpu_percent >= 80.0 {
+                bar.add_css_class("hot");
+            } else if *cpu_percent >= 35.0 {
+                bar.add_css_class("warm");
+            }
+            bar.set_visible(show_bar);
+            let cpu_l = make_label(&format!("{cpu_percent:.1}%"), "sm-detail sm-mono", false, false, false);
+            cpu_l.set_width_request(cpu_w);
+            cpu_l.set_xalign(1.0);
+            let mem_l = make_label(&format_bytes_compact(*rss_bytes), "sm-caption sm-mono", false, false, false);
+            mem_l.set_width_request(mem_w);
+            mem_l.set_xalign(1.0);
+            row.append(&pid_l);
+            row.append(&name_l);
+            row.append(&bar);
+            row.append(&cpu_l);
+            row.append(&mem_l);
+            self.top_procs_box.append(&row);
+        }
     }
 
     pub fn tick(self: &Rc<Self>) {
@@ -918,9 +1049,6 @@ impl ActivityPage {
         });
 
         // Update Top 5 processes preview
-        while let Some(child) = self.top_procs_box.first_child() {
-            self.top_procs_box.remove(&child);
-        }
         let mut top: Vec<&crate::htop_core::ProcessInfo> = h
             .processes
             .iter()
@@ -932,37 +1060,14 @@ impl ActivityPage {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| b.rss_bytes.cmp(&a.rss_bytes))
         });
-        for p in top.into_iter().take(5) {
-            let row = make_box(false, 10, "sm-top-proc-row");
-            row.set_valign(gtk::Align::Center);
-            let pid_l = make_label(&p.pid.to_string(), "sm-caption sm-mono", false, false, false);
-            pid_l.set_width_request(58);
-            pid_l.set_xalign(1.0);
-            let name_l = make_label(&p.comm, "sm-detail semibold", false, false, true);
-            name_l.set_hexpand(true);
-            let bar = gtk::ProgressBar::new();
-            bar.add_css_class("sm-mini-bar");
-            bar.set_width_request(56);
-            bar.set_valign(gtk::Align::Center);
-            bar.set_fraction((p.cpu_percent / 100.0).clamp(0.0, 1.0));
-            if p.cpu_percent >= 80.0 {
-                bar.add_css_class("hot");
-            } else if p.cpu_percent >= 35.0 {
-                bar.add_css_class("warm");
+        {
+            let mut stored = self.last_top_procs.borrow_mut();
+            stored.clear();
+            for p in top.into_iter().take(5) {
+                stored.push((p.pid, p.comm.clone(), p.cpu_percent, p.rss_bytes));
             }
-            let cpu_l = make_label(&format!("{:.1}%", p.cpu_percent), "sm-detail sm-mono", false, false, false);
-            cpu_l.set_width_request(54);
-            cpu_l.set_xalign(1.0);
-            let mem_l = make_label(&format_bytes_compact(p.rss_bytes), "sm-caption sm-mono", false, false, false);
-            mem_l.set_width_request(56);
-            mem_l.set_xalign(1.0);
-            row.append(&pid_l);
-            row.append(&name_l);
-            row.append(&bar);
-            row.append(&cpu_l);
-            row.append(&mem_l);
-            self.top_procs_box.append(&row);
         }
+        self.render_top_procs();
 
         // Update full interactive process view
         self.proc_view.update(&h);
@@ -1029,6 +1134,9 @@ struct QuotaWidgets {
 
 pub struct QuotasPage {
     pub widget: gtk::ScrolledWindow,
+    content: gtk::Box,
+    cards: Vec<gtk::Box>,
+    grids: Vec<gtk::Grid>,
     rows: BTreeMap<&'static str, QuotaWidgets>,
     stamp: gtk::Label,
     reload: gtk::Button,
@@ -1043,11 +1151,13 @@ impl QuotasPage {
             "この PC でログインしているアカウントの残り使用量",
         );
         let mut rows = BTreeMap::new();
+        let mut cards = Vec::new();
+        let mut grids = Vec::new();
         for name in ["ChatGPT", "Claude", "Antigravity"] {
             let card = make_box(true, 10, "sm-card");
             let hdr = make_box(false, 8, "");
             hdr.set_valign(gtk::Align::Center);
-            let title = make_label(name, "sm-card-title", false, false, false);
+            let title = make_label(name, "sm-card-title", true, false, false);
             title.set_hexpand(true);
             hdr.append(&title);
             let link = gtk::LinkButton::builder()
@@ -1063,6 +1173,8 @@ impl QuotasPage {
             let detail = make_label("利用状況を確認中…", "sm-muted", true, true, false);
             card.append(&meters);
             card.append(&detail);
+            cards.push(card.clone());
+            grids.push(meters.clone());
             rows.insert(name, QuotaWidgets { detail, meters, link });
             content.append(&card);
         }
@@ -1077,6 +1189,9 @@ impl QuotasPage {
 
         let this = Rc::new(Self {
             widget,
+            content,
+            cards,
+            grids,
             rows,
             stamp,
             reload: reload.clone(),
@@ -1087,6 +1202,21 @@ impl QuotasPage {
         let t2 = this.clone();
         reload.connect_clicked(move |_| t2.refresh(true));
         this
+    }
+
+    pub fn apply_layout(&self, state: LayoutState) {
+        self.content
+            .set_spacing(scaled_spacing(16, state.scale, 8));
+        let card_sp = scaled_spacing(10, state.scale, 6);
+        for card in &self.cards {
+            card.set_spacing(card_sp);
+        }
+        let col_sp = scaled_spacing(12, state.scale, 6) as u32;
+        let row_sp = scaled_spacing(10, state.scale, 6) as u32;
+        for grid in &self.grids {
+            grid.set_column_spacing(col_sp);
+            grid.set_row_spacing(row_sp);
+        }
     }
 
     pub fn refresh(self: &Rc<Self>, force: bool) {
@@ -1147,7 +1277,7 @@ impl QuotasPage {
                     set_track(&bar, Some(w.remaining_percent));
                     bar.set_hexpand(true);
                     bar.set_valign(gtk::Align::Center);
-                    bar.set_size_request(45, -1);
+                    bar.set_size_request(36, -1);
 
                     let name_and_reset = make_box(true, 1, "");
                     name_and_reset.append(&make_label(&w.label, "sm-detail", true, false, false));

@@ -121,7 +121,7 @@ pub fn pixel_widget_opacity(tint: f64, high_contrast: bool) -> PixelWidgetOpacit
 }
 
 #[inline]
-fn rgb_f(c: [u8; 3]) -> (f64, f64, f64) {
+pub(crate) fn rgb_f(c: [u8; 3]) -> (f64, f64, f64) {
     (
         f64::from(c[0]) / 255.0,
         f64::from(c[1]) / 255.0,
@@ -130,7 +130,7 @@ fn rgb_f(c: [u8; 3]) -> (f64, f64, f64) {
 }
 
 #[inline]
-fn mix_u8(a: [u8; 3], b: [u8; 3], t: f64) -> [u8; 3] {
+pub(crate) fn mix_u8(a: [u8; 3], b: [u8; 3], t: f64) -> [u8; 3] {
     let u = t.clamp(0.0, 1.0);
     [
         (f64::from(a[0]) + (f64::from(b[0]) - f64::from(a[0])) * u)
@@ -185,7 +185,7 @@ pub fn stepped_rect_path(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, p:
 }
 
 /// Exact interior path fitting seamlessly inside a `p`-thick 3-step outline around `(x, y, w, h)`.
-fn stepped_inner_rect_path(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, p: f64) {
+pub(crate) fn stepped_inner_rect_path(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, p: f64) {
     let p = p.max(1.0);
     let ix = x + p;
     let iy = y + p;
@@ -221,7 +221,7 @@ fn stepped_inner_rect_path(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, 
 }
 
 /// Fills an exact `p`-thick orthogonal stepped pixel outline around `(x, y, w, h)`.
-fn draw_stepped_outline(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, p: f64) {
+pub(crate) fn draw_stepped_outline(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, p: f64) {
     let p = p.max(1.0);
     if w <= 6.0 * p || h <= 6.0 * p {
         cr.rectangle(x, y, w, p);
@@ -279,7 +279,7 @@ pub fn bresenham_points(mut x0: i32, mut y0: i32, x1: i32, y1: i32) -> Vec<(i32,
     out
 }
 
-fn draw_pixel_line(
+pub(crate) fn draw_pixel_line(
     cr: &cairo::Context,
     ox: f64,
     oy: f64,
@@ -302,7 +302,7 @@ fn draw_pixel_line(
     let _ = cr.fill();
 }
 
-fn draw_sprite_grid(
+pub(crate) fn draw_sprite_grid(
     cr: &cairo::Context,
     ox: f64,
     oy: f64,
@@ -340,6 +340,24 @@ pub fn draw_pixel_widget_frame(
     mon_w: f64,
     mon_h: f64,
 ) {
+    draw_pixel_widget_frame_with_backdrop(cr, w, h, kind, style, dragging, |ctx, cw, ch| {
+        glass_cache.paint_pixelated_region(ctx, cw, ch, screen_x, screen_y, mon_w, mon_h);
+    });
+}
+
+/// Draws the 16-bit pixel-art widget card frame using a caller-provided wallpaper mosaic
+/// painter for translucent interiors.
+pub(crate) fn draw_pixel_widget_frame_with_backdrop<F>(
+    cr: &cairo::Context,
+    w: f64,
+    h: f64,
+    kind: &str,
+    style: WidgetRenderStyle,
+    dragging: bool,
+    paint_backdrop: F,
+) where
+    F: FnOnce(&cairo::Context, f64, f64),
+{
     if w <= 8.0 || h <= 8.0 {
         return;
     }
@@ -387,7 +405,7 @@ pub fn draw_pixel_widget_frame(
         let _ = cr.save();
         stepped_inner_rect_path(cr, 0.0, 0.0, cw, ch, p);
         cr.clip();
-        glass_cache.paint_pixelated_region(cr, cw, ch, screen_x, screen_y, mon_w, mon_h);
+        paint_backdrop(cr, cw, ch);
         let _ = cr.restore();
     }
 
@@ -520,6 +538,65 @@ pub fn draw_pixel_widget_frame(
                 cr.rectangle(0.0, hdr_h + p, cw, (ch - hdr_h - p).max(0.0));
                 let _ = cr.fill();
             }
+            "ipod" => {
+                // 16-bit brushed metallic iPod Classic chassis with stepped bevel and corner rivets.
+                let body_rgb = if is_light {
+                    mix_u8(paper, [224, 229, 238], 0.65)
+                } else {
+                    mix_u8(ink, [36, 40, 52], 0.58)
+                };
+                let (br, bg, bb) = rgb_f(body_rgb);
+                cr.set_source_rgba(br, bg, bb, op.card_fill);
+                cr.rectangle(0.0, 0.0, cw, ch);
+                let _ = cr.fill();
+
+                if is_light {
+                    cr.set_source_rgba(1.0, 1.0, 1.0, op.bevel_hi_light);
+                    cr.rectangle(3.0 * p, p, (cw - 6.0 * p).max(0.0), p);
+                    cr.rectangle(p, 3.0 * p, p, (ch - 6.0 * p).max(0.0));
+                    let _ = cr.fill();
+
+                    let shade = mix_u8(tint, [146, 156, 174], 0.55);
+                    let (sr, sg, sb) = rgb_f(shade);
+                    cr.set_source_rgba(sr, sg, sb, op.bevel_shade_light);
+                    cr.rectangle(3.0 * p, ch - 2.0 * p, (cw - 6.0 * p).max(0.0), p);
+                    cr.rectangle(cw - 2.0 * p, 3.0 * p, p, (ch - 6.0 * p).max(0.0));
+                    let _ = cr.fill();
+                } else {
+                    let bevel_hi = mix_u8(tint, [148, 160, 182], 0.50);
+                    let (bhr, bhg, bhb) = rgb_f(bevel_hi);
+                    cr.set_source_rgba(bhr, bhg, bhb, op.bevel_hi_dark);
+                    cr.rectangle(3.0 * p, p, (cw - 6.0 * p).max(0.0), p);
+                    cr.rectangle(p, 3.0 * p, p, (ch - 6.0 * p).max(0.0));
+                    let _ = cr.fill();
+
+                    cr.set_source_rgba(ink_r, ink_g, ink_b, op.bevel_shade_dark);
+                    cr.rectangle(3.0 * p, ch - 2.0 * p, (cw - 6.0 * p).max(0.0), p);
+                    cr.rectangle(cw - 2.0 * p, 3.0 * p, p, (ch - 6.0 * p).max(0.0));
+                    let _ = cr.fill();
+                }
+
+                // Subtle brushed horizontal metallic band across upper LCD bezel
+                cr.set_source_rgba(1.0, 1.0, 1.0, if is_light { 0.18 } else { 0.08 });
+                cr.rectangle(3.0 * p, 3.0 * p, (cw - 6.0 * p).max(0.0), p);
+                let _ = cr.fill();
+
+                let pip_a = if style.high_contrast {
+                    0.58
+                } else {
+                    0.26 + 0.28 * t
+                };
+                cr.set_source_rgba(acc_r, acc_g, acc_b, pip_a);
+                for (px, py) in [
+                    (2.0 * p, 2.0 * p),
+                    (cw - 3.0 * p, 2.0 * p),
+                    (2.0 * p, ch - 3.0 * p),
+                    (cw - 3.0 * p, ch - 3.0 * p),
+                ] {
+                    cr.rectangle(px, py, p, p);
+                }
+                let _ = cr.fill();
+            }
             _ => {
                 if is_light {
                     cr.set_source_rgba(paper_r, paper_g, paper_b, op.card_fill);
@@ -643,6 +720,117 @@ pub fn draw_pixel_snap_rect(
     let _ = cr.restore();
 }
 
+/// Draws a 16-bit pixel-art analog clock dial directly onto a Cairo context.
+pub(crate) fn draw_pixel_analog_clock_dial(
+    cr: &cairo::Context,
+    w: f64,
+    h: f64,
+    st: WidgetRenderStyle,
+) {
+    let op = pixel_widget_opacity(st.tint, st.high_contrast);
+    let [ink, shadow, accent, tint, paper] = icons8_accent_palette(st.accent_rgb);
+    let is_light = st.mode == AppearanceMode::Light;
+    let p = PIXEL_STEP;
+    let cols = (w / p).floor() as i32;
+    let rows = (h / p).floor() as i32;
+    if cols < 8 || rows < 8 {
+        return;
+    }
+    let cx = cols / 2;
+    let cy = rows / 2;
+    let rad = (cx.min(cy) - 1) as f64;
+    let ox = (w - (cols as f64) * p) * 0.5;
+    let oy = (h - (rows as f64) * p) * 0.5;
+
+    let face_c = if is_light {
+        [250u8, 250, 253]
+    } else {
+        mix_u8(ink, [26, 28, 40], 0.50)
+    };
+    let bevel_c = if is_light { tint } else { shadow };
+    let hand_c = if is_light { ink } else { paper };
+
+    let _ = cr.save();
+    cr.set_antialias(cairo::Antialias::None);
+
+    // Rasterize pixel bezel, bevel ring, and dial face on integer grid.
+    for gy in 0..rows {
+        for gx in 0..cols {
+            let dx = (gx - cx) as f64 + 0.5;
+            let dy = (gy - cy) as f64 + 0.5;
+            let dist = dx.hypot(dy);
+            if dist <= rad {
+                let (c, alpha) = if dist >= rad - 1.15 {
+                    (ink, op.border)
+                } else if dist >= rad - 2.15 {
+                    (bevel_c, op.clock_face)
+                } else {
+                    (face_c, op.clock_face)
+                };
+                let (r, g, b) = rgb_f(c);
+                cr.set_source_rgba(r, g, b, alpha);
+                cr.rectangle(ox + (gx as f64) * p, oy + (gy as f64) * p, p, p);
+                let _ = cr.fill();
+            }
+        }
+    }
+
+    // 12 hour markers
+    for hour in 0..12 {
+        let ang = (hour as f64) * PI / 6.0;
+        let dist = rad - 4.0;
+        let mx = cx + (ang.sin() * dist).round() as i32;
+        let my = cy - (ang.cos() * dist).round() as i32;
+        if hour == 0 {
+            let (r, g, b) = rgb_f(accent);
+            cr.set_source_rgb(r, g, b);
+            cr.rectangle(ox + ((mx - 1) as f64) * p, oy + (my as f64) * p, 2.0 * p, 2.0 * p);
+        } else if hour % 3 == 0 {
+            let (r, g, b) = rgb_f(hand_c);
+            cr.set_source_rgb(r, g, b);
+            cr.rectangle(ox + (mx as f64) * p, oy + (my as f64) * p, 1.5 * p, 1.5 * p);
+        } else {
+            let (r, g, b) = rgb_f(hand_c);
+            cr.set_source_rgba(r, g, b, 0.65);
+            cr.rectangle(ox + (mx as f64) * p, oy + (my as f64) * p, p, p);
+        }
+        let _ = cr.fill();
+    }
+
+    let now = Local::now();
+    let hour_ang = (((now.hour() % 12) as f64) + (now.minute() as f64) / 60.0) * PI / 6.0;
+    let min_ang = ((now.minute() as f64) + (now.second() as f64) / 60.0) * PI / 30.0;
+    let sec_ang = (now.second() as f64) * PI / 30.0;
+
+    let hand_tip = |ang: f64, frac: f64| -> (i32, i32) {
+        (
+            cx + (ang.sin() * rad * frac).round() as i32,
+            cy - (ang.cos() * rad * frac).round() as i32,
+        )
+    };
+
+    let (hr, hg, hb) = rgb_f(hand_c);
+    cr.set_source_rgb(hr, hg, hb);
+    let (hx, hy) = hand_tip(hour_ang, 0.48);
+    draw_pixel_line(cr, ox, oy, cx, cy, hx, hy, p, true);
+
+    let (mx, my) = hand_tip(min_ang, 0.68);
+    draw_pixel_line(cr, ox, oy, cx, cy, mx, my, p, false);
+
+    let sec_c = if is_light { [0xd9u8, 0x38, 0x29] } else { accent };
+    let (sr, sg, sb) = rgb_f(sec_c);
+    cr.set_source_rgb(sr, sg, sb);
+    let (sx, sy) = hand_tip(sec_ang, 0.74);
+    draw_pixel_line(cr, ox, oy, cx, cy, sx, sy, p, false);
+
+    // 2x2 center hub
+    cr.set_source_rgb(hr, hg, hb);
+    cr.rectangle(ox + ((cx - 1) as f64) * p, oy + ((cy - 1) as f64) * p, 2.0 * p, 2.0 * p);
+    let _ = cr.fill();
+
+    let _ = cr.restore();
+}
+
 /// Draws a 92x92 (`46x46` grid at `p=2`) 16-bit pixel-art analog clock dial.
 pub fn build_pixel_analog_clock_dial(style: Rc<Cell<WidgetRenderStyle>>) -> gtk::DrawingArea {
     let dial = gtk::DrawingArea::new();
@@ -652,106 +840,7 @@ pub fn build_pixel_analog_clock_dial(style: Rc<Cell<WidgetRenderStyle>>) -> gtk:
     dial.set_valign(gtk::Align::Center);
 
     dial.set_draw_func(move |_da, cr, w, h| {
-        let st = style.get();
-        let op = pixel_widget_opacity(st.tint, st.high_contrast);
-        let [ink, shadow, accent, tint, paper] = icons8_accent_palette(st.accent_rgb);
-        let is_light = st.mode == AppearanceMode::Light;
-        let p = PIXEL_STEP;
-        let cols = (w as f64 / p).floor() as i32;
-        let rows = (h as f64 / p).floor() as i32;
-        let cx = cols / 2;
-        let cy = rows / 2;
-        let rad = (cx.min(cy) - 1) as f64;
-        let ox = ((w as f64) - (cols as f64) * p) * 0.5;
-        let oy = ((h as f64) - (rows as f64) * p) * 0.5;
-
-        let face_c = if is_light {
-            [250u8, 250, 253]
-        } else {
-            mix_u8(ink, [26, 28, 40], 0.50)
-        };
-        let bevel_c = if is_light { tint } else { shadow };
-        let hand_c = if is_light { ink } else { paper };
-
-        let _ = cr.save();
-        cr.set_antialias(cairo::Antialias::None);
-
-        // Rasterize pixel bezel, bevel ring, and dial face on integer grid.
-        for gy in 0..rows {
-            for gx in 0..cols {
-                let dx = (gx - cx) as f64 + 0.5;
-                let dy = (gy - cy) as f64 + 0.5;
-                let dist = dx.hypot(dy);
-                if dist <= rad {
-                    let (c, alpha) = if dist >= rad - 1.15 {
-                        (ink, op.border)
-                    } else if dist >= rad - 2.15 {
-                        (bevel_c, op.clock_face)
-                    } else {
-                        (face_c, op.clock_face)
-                    };
-                    let (r, g, b) = rgb_f(c);
-                    cr.set_source_rgba(r, g, b, alpha);
-                    cr.rectangle(ox + (gx as f64) * p, oy + (gy as f64) * p, p, p);
-                    let _ = cr.fill();
-                }
-            }
-        }
-
-        // 12 hour markers
-        for hour in 0..12 {
-            let ang = (hour as f64) * PI / 6.0;
-            let dist = rad - 4.0;
-            let mx = cx + (ang.sin() * dist).round() as i32;
-            let my = cy - (ang.cos() * dist).round() as i32;
-            if hour == 0 {
-                let (r, g, b) = rgb_f(accent);
-                cr.set_source_rgb(r, g, b);
-                cr.rectangle(ox + ((mx - 1) as f64) * p, oy + (my as f64) * p, 2.0 * p, 2.0 * p);
-            } else if hour % 3 == 0 {
-                let (r, g, b) = rgb_f(hand_c);
-                cr.set_source_rgb(r, g, b);
-                cr.rectangle(ox + (mx as f64) * p, oy + (my as f64) * p, 1.5 * p, 1.5 * p);
-            } else {
-                let (r, g, b) = rgb_f(hand_c);
-                cr.set_source_rgba(r, g, b, 0.65);
-                cr.rectangle(ox + (mx as f64) * p, oy + (my as f64) * p, p, p);
-            }
-            let _ = cr.fill();
-        }
-
-        let now = Local::now();
-        let hour_ang = (((now.hour() % 12) as f64) + (now.minute() as f64) / 60.0) * PI / 6.0;
-        let min_ang = ((now.minute() as f64) + (now.second() as f64) / 60.0) * PI / 30.0;
-        let sec_ang = (now.second() as f64) * PI / 30.0;
-
-        let hand_tip = |ang: f64, frac: f64| -> (i32, i32) {
-            (
-                cx + (ang.sin() * rad * frac).round() as i32,
-                cy - (ang.cos() * rad * frac).round() as i32,
-            )
-        };
-
-        let (hr, hg, hb) = rgb_f(hand_c);
-        cr.set_source_rgb(hr, hg, hb);
-        let (hx, hy) = hand_tip(hour_ang, 0.48);
-        draw_pixel_line(cr, ox, oy, cx, cy, hx, hy, p, true);
-
-        let (mx, my) = hand_tip(min_ang, 0.68);
-        draw_pixel_line(cr, ox, oy, cx, cy, mx, my, p, false);
-
-        let sec_c = if is_light { [0xd9u8, 0x38, 0x29] } else { accent };
-        let (sr, sg, sb) = rgb_f(sec_c);
-        cr.set_source_rgb(sr, sg, sb);
-        let (sx, sy) = hand_tip(sec_ang, 0.74);
-        draw_pixel_line(cr, ox, oy, cx, cy, sx, sy, p, false);
-
-        // 2x2 center hub
-        cr.set_source_rgb(hr, hg, hb);
-        cr.rectangle(ox + ((cx - 1) as f64) * p, oy + ((cy - 1) as f64) * p, 2.0 * p, 2.0 * p);
-        let _ = cr.fill();
-
-        let _ = cr.restore();
+        draw_pixel_analog_clock_dial(cr, w as f64, h as f64, style.get());
     });
 
     let weak = dial.downgrade();
@@ -789,6 +878,167 @@ pub fn pixel_weather_sprite_kind(icon_name: &str) -> &'static str {
     }
 }
 
+/// Draws a 16x16 16-bit pixel weather sprite at `(ox, oy)` with pixel scale `step`.
+pub(crate) fn draw_pixel_weather_sprite(
+    cr: &cairo::Context,
+    ox: f64,
+    oy: f64,
+    step: f64,
+    icon_name: &str,
+    st: WidgetRenderStyle,
+) {
+    let [ink, _, _, _, _] = icons8_accent_palette(st.accent_rgb);
+    let (ir, ig, ib) = rgb_f(ink);
+    let outline = [ir, ig, ib];
+
+    let _ = cr.save();
+    cr.set_antialias(cairo::Antialias::None);
+
+    let palette: &[(u8, [f64; 3])] = &[
+        (b'0', outline),
+        (b'Y', [1.00, 0.82, 0.22]), // sun yellow
+        (b'O', [0.95, 0.56, 0.14]), // sun amber
+        (b'W', [0.98, 0.99, 1.00]), // bright cloud white
+        (b'S', [0.76, 0.85, 0.95]), // cloud shade
+        (b'D', [0.42, 0.50, 0.62]), // storm cloud dark
+        (b'C', [0.46, 0.86, 1.00]), // rain cyan
+        (b'B', [0.22, 0.62, 0.95]), // rain blue
+        (b'M', [0.85, 0.91, 0.98]), // mist / snow highlight
+    ];
+
+    let rows: [&str; 16] = match pixel_weather_sprite_kind(icon_name) {
+        "clear" => [
+            ".......00.......",
+            "..0....YY....0..",
+            "...0..0YY0..0...",
+            ".....0OOOO0.....",
+            "....0OYYYYO0....",
+            "...0OYYYYYYO0...",
+            ".0.0OYYYYYYO0.0.",
+            "0Y0OYYYYYYYYO0Y0",
+            "0Y0OYYYYYYYYO0Y0",
+            ".0.0OYYYYYYO0.0.",
+            "...0OYYYYYYO0...",
+            "....0OYYYYO0....",
+            ".....0OOOO0.....",
+            "...0..0YY0..0...",
+            "..0....YY....0..",
+            ".......00.......",
+        ],
+        "overcast" => [
+            "................",
+            ".....0000.......",
+            "....0WWWW000....",
+            "...0WWWWWWWW0...",
+            "..0WWWWWWWWWW0..",
+            ".0WWWWWWWWSSSS0.",
+            ".0SSSSWW0000SS0.",
+            "..000000WWWW00..",
+            "...0000WWWWWW0..",
+            "..0WWWWWWWWWWW0.",
+            ".0WWWWWWWWWWWW0.",
+            "0WWWWWWWWWWSSSS0",
+            "0SSSSSSSSSSSSSS0",
+            ".00000000000000.",
+            "................",
+            "................",
+        ],
+        "fog" => [
+            "................",
+            "....0000........",
+            "...0WWWW000.....",
+            "..0WWWWWWWW00...",
+            ".0WWWWWWWWWWW0..",
+            "0WWWWWWWWSSSSS0.",
+            "0SSSSSSSSSSSSS0.",
+            ".0000000000000..",
+            "................",
+            ".0MMMMM0.0MMMM0.",
+            "................",
+            "..0MMMMMM0.0MM0.",
+            "................",
+            ".0MMM0.0MMMMMM0.",
+            "................",
+            "................",
+        ],
+        "rain" => [
+            ".....0000.......",
+            "....0WWWW000....",
+            "...0WWWWWWWW0...",
+            "..0WWWWWWWWWW0..",
+            ".0WWWWWWWWWWW00.",
+            "0WWWWWWWWWWWWWW0",
+            "0SSSSSSSSSSSSSS0",
+            ".00000000000000.",
+            "................",
+            "..0C0...0C0..0C0",
+            "..0B0...0B0..0B0",
+            "....0C0...0C0...",
+            "....0B0...0B0...",
+            "..0C0...0C0.....",
+            "..0B0...0B0.....",
+            "................",
+        ],
+        "snow" => [
+            ".....0000.......",
+            "....0WWWW000....",
+            "...0WWWWWWWW0...",
+            "..0WWWWWWWWWW0..",
+            ".0WWWWWWWWWWW00.",
+            "0WWWWWWWWWWWWWW0",
+            "0SSSSSSSSSSSSSS0",
+            ".00000000000000.",
+            "................",
+            "..M.M.....M.M...",
+            "...W.......W....",
+            "..M.M..M..M.M...",
+            "......M.M.......",
+            ".......W........",
+            "......M.M.......",
+            "................",
+        ],
+        "storm" => [
+            ".....0000.......",
+            "....0SSSS000....",
+            "...0SSSSSSSS0...",
+            "..0SSSDDDDDSS0..",
+            ".0SSDDDDDDDDDD0.",
+            "0DDDDDDDDDDDDDD0",
+            ".00000000000000.",
+            ".......0YY0.....",
+            "......0YY0......",
+            ".....0YYY0......",
+            "....0YYYYY0.....",
+            "......0YY0......",
+            ".....0YY0.......",
+            "....0YO0........",
+            "...000..........",
+            "................",
+        ],
+        _ => [
+            "....00..........",
+            ".0..YY..0.......",
+            "..00OO00........",
+            "..0YYYY0........",
+            ".0OYYYYO0000....",
+            "..0OYY0WWWWWW0..",
+            "..0000WWWWWWWW0.",
+            "....0WWWWWWWWWW0",
+            "...0WWWWWWWWWWW0",
+            "..0WWWWWWWWSSSS0",
+            "..0SSSSSSSSSSSS0",
+            "...000000000000.",
+            "................",
+            "................",
+            "................",
+            "................",
+        ],
+    };
+
+    draw_sprite_grid(cr, ox, oy, step, &rows, palette);
+    let _ = cr.restore();
+}
+
 /// Builds a 32x32 (`16x16` sprite at `p=2`) 16-bit pixel weather icon.
 pub fn build_pixel_weather_icon(
     icon_name: Rc<RefCell<String>>,
@@ -800,163 +1050,103 @@ pub fn build_pixel_weather_icon(
     area.set_valign(gtk::Align::Center);
 
     area.set_draw_func(move |_da, cr, w, h| {
-        let st = style.get();
-        let [ink, _, _, _, _] = icons8_accent_palette(st.accent_rgb);
-        let (ir, ig, ib) = rgb_f(ink);
-        let outline = [ir, ig, ib];
         let ox = ((w as f64 - 32.0) * 0.5).floor();
         let oy = ((h as f64 - 32.0) * 0.5).floor();
-
-        let _ = cr.save();
-        cr.set_antialias(cairo::Antialias::None);
-
-        let palette: &[(u8, [f64; 3])] = &[
-            (b'0', outline),
-            (b'Y', [1.00, 0.82, 0.22]), // sun yellow
-            (b'O', [0.95, 0.56, 0.14]), // sun amber
-            (b'W', [0.98, 0.99, 1.00]), // bright cloud white
-            (b'S', [0.76, 0.85, 0.95]), // cloud shade
-            (b'D', [0.42, 0.50, 0.62]), // storm cloud dark
-            (b'C', [0.46, 0.86, 1.00]), // rain cyan
-            (b'B', [0.22, 0.62, 0.95]), // rain blue
-            (b'M', [0.85, 0.91, 0.98]), // mist / snow highlight
-        ];
-
         let cur = icon_name.borrow();
-        let rows: [&str; 16] = match pixel_weather_sprite_kind(&cur) {
-            "clear" => [
-                ".......00.......",
-                "..0....YY....0..",
-                "...0..0YY0..0...",
-                ".....0OOOO0.....",
-                "....0OYYYYO0....",
-                "...0OYYYYYYO0...",
-                ".0.0OYYYYYYO0.0.",
-                "0Y0OYYYYYYYYO0Y0",
-                "0Y0OYYYYYYYYO0Y0",
-                ".0.0OYYYYYYO0.0.",
-                "...0OYYYYYYO0...",
-                "....0OYYYYO0....",
-                ".....0OOOO0.....",
-                "...0..0YY0..0...",
-                "..0....YY....0..",
-                ".......00.......",
-            ],
-            "overcast" => [
-                "................",
-                ".....0000.......",
-                "....0WWWW000....",
-                "...0WWWWWWWW0...",
-                "..0WWWWWWWWWW0..",
-                ".0WWWWWWWWSSSS0.",
-                ".0SSSSWW0000SS0.",
-                "..000000WWWW00..",
-                "...0000WWWWWW0..",
-                "..0WWWWWWWWWWW0.",
-                ".0WWWWWWWWWWWW0.",
-                "0WWWWWWWWWWSSSS0",
-                "0SSSSSSSSSSSSSS0",
-                ".00000000000000.",
-                "................",
-                "................",
-            ],
-            "fog" => [
-                "................",
-                "....0000........",
-                "...0WWWW000.....",
-                "..0WWWWWWWW00...",
-                ".0WWWWWWWWWWW0..",
-                "0WWWWWWWWSSSSS0.",
-                "0SSSSSSSSSSSSS0.",
-                ".0000000000000..",
-                "................",
-                ".0MMMMM0.0MMMM0.",
-                "................",
-                "..0MMMMMM0.0MM0.",
-                "................",
-                ".0MMM0.0MMMMMM0.",
-                "................",
-                "................",
-            ],
-            "rain" => [
-                ".....0000.......",
-                "....0WWWW000....",
-                "...0WWWWWWWW0...",
-                "..0WWWWWWWWWW0..",
-                ".0WWWWWWWWWWW00.",
-                "0WWWWWWWWWWWWWW0",
-                "0SSSSSSSSSSSSSS0",
-                ".00000000000000.",
-                "................",
-                "..0C0...0C0..0C0",
-                "..0B0...0B0..0B0",
-                "....0C0...0C0...",
-                "....0B0...0B0...",
-                "..0C0...0C0.....",
-                "..0B0...0B0.....",
-                "................",
-            ],
-            "snow" => [
-                ".....0000.......",
-                "....0WWWW000....",
-                "...0WWWWWWWW0...",
-                "..0WWWWWWWWWW0..",
-                ".0WWWWWWWWWWW00.",
-                "0WWWWWWWWWWWWWW0",
-                "0SSSSSSSSSSSSSS0",
-                ".00000000000000.",
-                "................",
-                "..M.M.....M.M...",
-                "...W.......W....",
-                "..M.M..M..M.M...",
-                "......M.M.......",
-                ".......W........",
-                "......M.M.......",
-                "................",
-            ],
-            "storm" => [
-                ".....0000.......",
-                "....0SSSS000....",
-                "...0SSSSSSSS0...",
-                "..0SSSDDDDDSS0..",
-                ".0SSDDDDDDDDDD0.",
-                "0DDDDDDDDDDDDDD0",
-                ".00000000000000.",
-                ".......0YY0.....",
-                "......0YY0......",
-                ".....0YYY0......",
-                "....0YYYYY0.....",
-                "......0YY0......",
-                ".....0YY0.......",
-                "....0YO0........",
-                "...000..........",
-                "................",
-            ],
-            _ => [
-                "....00..........",
-                ".0..YY..0.......",
-                "..00OO00........",
-                "..0YYYY0........",
-                ".0OYYYYO0000....",
-                "..0OYY0WWWWWW0..",
-                "..0000WWWWWWWW0.",
-                "....0WWWWWWWWWW0",
-                "...0WWWWWWWWWWW0",
-                "..0WWWWWWWWSSSS0",
-                "..0SSSSSSSSSSSS0",
-                "...000000000000.",
-                "................",
-                "................",
-                "................",
-                "................",
-            ],
-        };
-
-        draw_sprite_grid(cr, ox, oy, PIXEL_STEP, &rows, palette);
-        let _ = cr.restore();
+        draw_pixel_weather_sprite(cr, ox, oy, PIXEL_STEP, &cur, style.get());
     });
 
     area
+}
+
+/// Draws a 10-cell discrete segmented 16-bit battery meter directly onto a Cairo context.
+pub(crate) fn draw_pixel_battery_bar(
+    cr: &cairo::Context,
+    wf: f64,
+    hf: f64,
+    percentage: f64,
+    charging: bool,
+    st: WidgetRenderStyle,
+) {
+    if wf < 28.0 || hf < 10.0 {
+        return;
+    }
+    let pct = percentage.clamp(0.0, 100.0);
+    let op = pixel_widget_opacity(st.tint, st.high_contrast);
+    let [ink, shadow, accent, _tint, _paper] = icons8_accent_palette(st.accent_rgb);
+    let is_light = st.mode == AppearanceMode::Light;
+    let (ir, ig, ib) = rgb_f(ink);
+    let p = PIXEL_STEP;
+    let body_w = (wf - p * 2.0).floor();
+    let body_h = 12.0_f64.min(hf);
+    let y0 = ((hf - body_h) * 0.5).floor();
+
+    let _ = cr.save();
+    cr.set_antialias(cairo::Antialias::None);
+
+    // Shell interior background + non-overlapping 2px pixel outline + right nub
+    let bg = if is_light {
+        [0xe2u8, 0xe5, 0xec]
+    } else {
+        mix_u8(ink, [20, 22, 32], 0.45)
+    };
+    let (br, bgc, bb) = rgb_f(bg);
+    cr.set_source_rgba(br, bgc, bb, op.battery_track);
+    cr.rectangle(p, y0 + p, (body_w - 2.0 * p).max(0.0), (body_h - 2.0 * p).max(0.0));
+    let _ = cr.fill();
+
+    cr.set_source_rgba(ir, ig, ib, op.border);
+    cr.rectangle(0.0, y0, body_w, p);
+    cr.rectangle(0.0, y0 + body_h - p, body_w, p);
+    cr.rectangle(0.0, y0 + p, p, (body_h - 2.0 * p).max(0.0));
+    cr.rectangle(body_w - p, y0 + p, p, (body_h - 2.0 * p).max(0.0));
+    // Terminal nub
+    cr.rectangle(body_w, y0 + p, p, (body_h - 2.0 * p).max(p));
+    let _ = cr.fill();
+
+    // 10 discrete cells inside the shell
+    let cells = 10usize;
+    let inner_x = p * 2.0;
+    let inner_w = (body_w - p * 4.0).max(10.0);
+    let gap = p;
+    let cell_w = ((inner_w - gap * (cells as f64 - 1.0)) / (cells as f64)).max(2.0);
+    let cell_y = y0 + p * 2.0;
+    let cell_h = (body_h - p * 4.0).max(2.0);
+    let lit = ((pct / 100.0) * cells as f64).round() as usize;
+
+    let fill_c = if charging {
+        accent
+    } else if pct >= 40.0 {
+        [0x2eu8, 0xcc, 0x5c]
+    } else if pct >= 20.0 {
+        [0xf5u8, 0xa6, 0x23]
+    } else {
+        [0xf0u8, 0x44, 0x38]
+    };
+    let hi_c = mix_u8(fill_c, [255, 255, 255], 0.35);
+    let dim_c = if is_light { [0xc8u8, 0xce, 0xd8] } else { shadow };
+
+    let (fr, fg, fb) = rgb_f(fill_c);
+    let (hr, hg, hb) = rgb_f(hi_c);
+    let (dr, dg, db) = rgb_f(dim_c);
+
+    for i in 0..cells {
+        let cx = inner_x + (i as f64) * (cell_w + gap);
+        if i < lit {
+            cr.set_source_rgb(fr, fg, fb);
+            cr.rectangle(cx, cell_y, cell_w, cell_h);
+            let _ = cr.fill();
+            cr.set_source_rgb(hr, hg, hb);
+            cr.rectangle(cx, cell_y, cell_w, p.min(cell_h));
+            let _ = cr.fill();
+        } else {
+            cr.set_source_rgba(dr, dg, db, 0.45);
+            cr.rectangle(cx, cell_y, cell_w, cell_h);
+            let _ = cr.fill();
+        }
+    }
+
+    let _ = cr.restore();
 }
 
 /// Builds a 10-cell discrete segmented 16-bit battery meter (`height = 14px`).
@@ -971,87 +1161,7 @@ pub fn build_pixel_battery_bar(
 
     let pct = percentage.clamp(0.0, 100.0);
     area.set_draw_func(move |_da, cr, w, h| {
-        let wf = w as f64;
-        let hf = h as f64;
-        if wf < 28.0 || hf < 10.0 {
-            return;
-        }
-        let st = style.get();
-        let op = pixel_widget_opacity(st.tint, st.high_contrast);
-        let [ink, shadow, accent, _tint, _paper] = icons8_accent_palette(st.accent_rgb);
-        let is_light = st.mode == AppearanceMode::Light;
-        let (ir, ig, ib) = rgb_f(ink);
-        let p = PIXEL_STEP;
-        let body_w = (wf - p * 2.0).floor();
-        let body_h = 12.0_f64.min(hf);
-        let y0 = ((hf - body_h) * 0.5).floor();
-
-        let _ = cr.save();
-        cr.set_antialias(cairo::Antialias::None);
-
-        // Shell interior background + non-overlapping 2px pixel outline + right nub
-        let bg = if is_light {
-            [0xe2u8, 0xe5, 0xec]
-        } else {
-            mix_u8(ink, [20, 22, 32], 0.45)
-        };
-        let (br, bgc, bb) = rgb_f(bg);
-        cr.set_source_rgba(br, bgc, bb, op.battery_track);
-        cr.rectangle(p, y0 + p, (body_w - 2.0 * p).max(0.0), (body_h - 2.0 * p).max(0.0));
-        let _ = cr.fill();
-
-        cr.set_source_rgba(ir, ig, ib, op.border);
-        cr.rectangle(0.0, y0, body_w, p);
-        cr.rectangle(0.0, y0 + body_h - p, body_w, p);
-        cr.rectangle(0.0, y0 + p, p, (body_h - 2.0 * p).max(0.0));
-        cr.rectangle(body_w - p, y0 + p, p, (body_h - 2.0 * p).max(0.0));
-        // Terminal nub
-        cr.rectangle(body_w, y0 + p, p, (body_h - 2.0 * p).max(p));
-        let _ = cr.fill();
-
-        // 10 discrete cells inside the shell
-        let cells = 10usize;
-        let inner_x = p * 2.0;
-        let inner_w = (body_w - p * 4.0).max(10.0);
-        let gap = p;
-        let cell_w = ((inner_w - gap * (cells as f64 - 1.0)) / (cells as f64)).max(2.0);
-        let cell_y = y0 + p * 2.0;
-        let cell_h = (body_h - p * 4.0).max(2.0);
-        let lit = ((pct / 100.0) * cells as f64).round() as usize;
-
-        let fill_c = if charging {
-            accent
-        } else if pct >= 40.0 {
-            [0x2eu8, 0xcc, 0x5c]
-        } else if pct >= 20.0 {
-            [0xf5u8, 0xa6, 0x23]
-        } else {
-            [0xf0u8, 0x44, 0x38]
-        };
-        let hi_c = mix_u8(fill_c, [255, 255, 255], 0.35);
-        let dim_c = if is_light { [0xc8u8, 0xce, 0xd8] } else { shadow };
-
-        let (fr, fg, fb) = rgb_f(fill_c);
-        let (hr, hg, hb) = rgb_f(hi_c);
-        let (dr, dg, db) = rgb_f(dim_c);
-
-        for i in 0..cells {
-            let cx = inner_x + (i as f64) * (cell_w + gap);
-            if i < lit {
-                cr.set_source_rgb(fr, fg, fb);
-                cr.rectangle(cx, cell_y, cell_w, cell_h);
-                let _ = cr.fill();
-                cr.set_source_rgb(hr, hg, hb);
-                cr.rectangle(cx, cell_y, cell_w, p.min(cell_h));
-                let _ = cr.fill();
-            } else {
-                cr.set_source_rgba(dr, dg, db, 0.45);
-                cr.rectangle(cx, cell_y, cell_w, cell_h);
-                let _ = cr.fill();
-            }
-        }
-
-        let _ = cr.restore();
+        draw_pixel_battery_bar(cr, w as f64, h as f64, pct, charging, style.get());
     });
 
     area
@@ -1218,6 +1328,79 @@ pub fn build_pixel_photo_icon(style: Rc<Cell<WidgetRenderStyle>>) -> gtk::Drawin
     area
 }
 
+/// Draws a stepped 16-bit pixel sparkline quantized on a 2px grid directly onto Cairo.
+pub(crate) fn draw_pixel_sparkline(
+    cr: &cairo::Context,
+    wf: f64,
+    hf: f64,
+    series: &[f64],
+    up: bool,
+    st: WidgetRenderStyle,
+) {
+    if series.len() < 2 || wf < 8.0 || hf < 8.0 {
+        return;
+    }
+    let [ink, _shadow, _accent, _tint, paper] = icons8_accent_palette(st.accent_rgb);
+    let p = PIXEL_STEP;
+    let min_v = series.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_v = series.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let span = (max_v - min_v).max(1e-6);
+
+    let _ = cr.save();
+    cr.set_antialias(cairo::Antialias::None);
+
+    // Faint dotted pixel baseline
+    let base_c = if st.mode == AppearanceMode::Light {
+        rgb_f(ink)
+    } else {
+        rgb_f(paper)
+    };
+    cr.set_source_rgba(base_c.0, base_c.1, base_c.2, 0.25);
+    let mid_y = ((hf * 0.5) / p).floor() * p;
+    let mut dx = 2.0;
+    while dx < wf - 2.0 {
+        cr.rectangle(dx, mid_y, p, p);
+        dx += 6.0;
+    }
+    let _ = cr.fill();
+
+    let color = if up {
+        [0.19, 0.82, 0.35]
+    } else {
+        [1.00, 0.27, 0.23]
+    };
+    cr.set_source_rgba(color[0], color[1], color[2], 0.96);
+
+    let cols = ((wf - 4.0) / p).floor().max(2.0) as i32;
+    let rows = ((hf - 4.0) / p).floor().max(2.0) as i32;
+    let n = (series.len() - 1).max(1) as f64;
+    let mut prev: Option<(i32, i32)> = None;
+    let mut last = (0, 0);
+
+    for (i, &v) in series.iter().enumerate() {
+        let gx = ((i as f64 / n) * (cols as f64)).round() as i32;
+        let gy = ((1.0 - (v - min_v) / span) * (rows as f64)).round() as i32;
+        if let Some((px, py)) = prev {
+            // Horizontal-then-vertical staircase connector on pixel grid
+            draw_pixel_line(cr, 2.0, 2.0, px, py, gx, py, p, false);
+            draw_pixel_line(cr, 2.0, 2.0, gx, py, gx, gy, p, false);
+        }
+        prev = Some((gx, gy));
+        last = (gx, gy);
+    }
+
+    // 4x4 bright endpoint dot
+    cr.rectangle(
+        2.0 + f64::from(last.0) * p - 1.0,
+        2.0 + f64::from(last.1) * p - 1.0,
+        4.0,
+        4.0,
+    );
+    let _ = cr.fill();
+
+    let _ = cr.restore();
+}
+
 /// Builds a 72x22 stepped 16-bit pixel sparkline quantized on a 2px grid.
 pub fn build_pixel_sparkline(
     series: Vec<f64>,
@@ -1229,74 +1412,228 @@ pub fn build_pixel_sparkline(
     spark.set_content_height(22);
 
     spark.set_draw_func(move |_, cr, w, h| {
-        if series.len() < 2 {
-            return;
-        }
-        let st = style.get();
-        let [ink, _shadow, _accent, _tint, paper] = icons8_accent_palette(st.accent_rgb);
-        let p = PIXEL_STEP;
-        let wf = w as f64;
-        let hf = h as f64;
-        let min_v = series.iter().copied().fold(f64::INFINITY, f64::min);
-        let max_v = series.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let span = (max_v - min_v).max(1e-6);
-
-        let _ = cr.save();
-        cr.set_antialias(cairo::Antialias::None);
-
-        // Faint dotted pixel baseline
-        let base_c = if st.mode == AppearanceMode::Light {
-            rgb_f(ink)
-        } else {
-            rgb_f(paper)
-        };
-        cr.set_source_rgba(base_c.0, base_c.1, base_c.2, 0.25);
-        let mid_y = ((hf * 0.5) / p).floor() * p;
-        let mut dx = 2.0;
-        while dx < wf - 2.0 {
-            cr.rectangle(dx, mid_y, p, p);
-            dx += 6.0;
-        }
-        let _ = cr.fill();
-
-        let color = if up {
-            [0.19, 0.82, 0.35]
-        } else {
-            [1.00, 0.27, 0.23]
-        };
-        cr.set_source_rgba(color[0], color[1], color[2], 0.96);
-
-        let cols = ((wf - 4.0) / p).floor().max(2.0) as i32;
-        let rows = ((hf - 4.0) / p).floor().max(2.0) as i32;
-        let n = (series.len() - 1).max(1) as f64;
-        let mut prev: Option<(i32, i32)> = None;
-        let mut last = (0, 0);
-
-        for (i, &v) in series.iter().enumerate() {
-            let gx = ((i as f64 / n) * (cols as f64)).round() as i32;
-            let gy = ((1.0 - (v - min_v) / span) * (rows as f64)).round() as i32;
-            if let Some((px, py)) = prev {
-                // Horizontal-then-vertical staircase connector on pixel grid
-                draw_pixel_line(cr, 2.0, 2.0, px, py, gx, py, p, false);
-                draw_pixel_line(cr, 2.0, 2.0, gx, py, gx, gy, p, false);
-            }
-            prev = Some((gx, gy));
-            last = (gx, gy);
-        }
-
-        // 4x4 bright endpoint dot
-        cr.rectangle(
-            2.0 + f64::from(last.0) * p - 1.0,
-            2.0 + f64::from(last.1) * p - 1.0,
-            4.0,
-            4.0,
-        );
-        let _ = cr.fill();
-
-        let _ = cr.restore();
+        draw_pixel_sparkline(cr, w as f64, h as f64, &series, up, style.get());
     });
 
     spark
+}
+
+/// Maps remaining quota percentage (or unlimited local mode) to a 16-bit RGB gauge color.
+pub fn quota_color_rgb(remaining_pct: f64, unlimited: bool, accent_rgb: [u8; 3]) -> [u8; 3] {
+    if unlimited {
+        accent_rgb
+    } else if remaining_pct >= 50.0 {
+        [0x2e, 0xcc, 0x5c]
+    } else if remaining_pct >= 20.0 {
+        [0xf5, 0xa6, 0x23]
+    } else {
+        [0xf0, 0x44, 0x38]
+    }
+}
+
+/// Draws a 10-cell discrete segmented 16-bit quota meter directly onto Cairo.
+pub(crate) fn draw_pixel_quota_bar(
+    cr: &cairo::Context,
+    wf: f64,
+    hf: f64,
+    remaining_pct: f64,
+    unlimited: bool,
+    compact: bool,
+    st: WidgetRenderStyle,
+) {
+    let bar_h = if compact { 10 } else { 12 };
+    let pct = if unlimited {
+        100.0
+    } else if remaining_pct.is_finite() {
+        remaining_pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    if wf < 26.0 || hf < 8.0 {
+        return;
+    }
+    let op = pixel_widget_opacity(st.tint, st.high_contrast);
+    let [ink, shadow, accent, _tint, _paper] = icons8_accent_palette(st.accent_rgb);
+    let is_light = st.mode == AppearanceMode::Light;
+    let (ir, ig, ib) = rgb_f(ink);
+    let p = PIXEL_STEP;
+    let body_w = wf.floor();
+    let body_h = (bar_h as f64).min(hf);
+    let y0 = ((hf - body_h) * 0.5).floor();
+
+    let _ = cr.save();
+    cr.set_antialias(cairo::Antialias::None);
+
+    let bg = if is_light {
+        [0xe2u8, 0xe5, 0xec]
+    } else {
+        mix_u8(ink, [20, 22, 32], 0.45)
+    };
+    let (br, bgc, bb) = rgb_f(bg);
+    cr.set_source_rgba(br, bgc, bb, op.battery_track);
+    cr.rectangle(p, y0 + p, (body_w - 2.0 * p).max(0.0), (body_h - 2.0 * p).max(0.0));
+    let _ = cr.fill();
+
+    cr.set_source_rgba(ir, ig, ib, op.border);
+    cr.rectangle(0.0, y0, body_w, p);
+    cr.rectangle(0.0, y0 + body_h - p, body_w, p);
+    cr.rectangle(0.0, y0 + p, p, (body_h - 2.0 * p).max(0.0));
+    cr.rectangle(body_w - p, y0 + p, p, (body_h - 2.0 * p).max(0.0));
+    let _ = cr.fill();
+
+    let cells = 10usize;
+    let inner_x = p * 2.0;
+    let inner_w = (body_w - p * 4.0).max(10.0);
+    let gap = p;
+    let cell_w = ((inner_w - gap * (cells as f64 - 1.0)) / (cells as f64)).max(2.0);
+    let cell_y = y0 + p * 2.0;
+    let cell_h = (body_h - p * 4.0).max(2.0);
+    let lit = if pct > 0.0 && pct < 5.0 {
+        1
+    } else {
+        ((pct / 100.0) * cells as f64).round() as usize
+    };
+
+    let fill_c = quota_color_rgb(pct, unlimited, accent);
+    let hi_c = mix_u8(fill_c, [255, 255, 255], 0.35);
+    let dim_c = if is_light { [0xc8u8, 0xce, 0xd8] } else { shadow };
+
+    let (fr, fg, fb) = rgb_f(fill_c);
+    let (hr, hg, hb) = rgb_f(hi_c);
+    let (dr, dg, db) = rgb_f(dim_c);
+
+    for i in 0..cells {
+        let cx = inner_x + (i as f64) * (cell_w + gap);
+        if i < lit {
+            cr.set_source_rgb(fr, fg, fb);
+            cr.rectangle(cx, cell_y, cell_w, cell_h);
+            let _ = cr.fill();
+            cr.set_source_rgb(hr, hg, hb);
+            cr.rectangle(cx, cell_y, cell_w, p.min(cell_h));
+            let _ = cr.fill();
+        } else {
+            cr.set_source_rgba(dr, dg, db, 0.45);
+            cr.rectangle(cx, cell_y, cell_w, cell_h);
+            let _ = cr.fill();
+        }
+    }
+
+    let _ = cr.restore();
+}
+
+/// Builds a 10-cell discrete segmented 16-bit quota meter (`10px` compact or `12px` standard, no battery nub).
+pub fn build_pixel_quota_bar(
+    remaining_pct: f64,
+    unlimited: bool,
+    compact: bool,
+    style: Rc<Cell<WidgetRenderStyle>>,
+) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::new();
+    let bar_h = if compact { 10 } else { 12 };
+    area.set_content_height(bar_h);
+    area.set_hexpand(true);
+
+    area.set_draw_func(move |_da, cr, w, h| {
+        draw_pixel_quota_bar(
+            cr,
+            w as f64,
+            h as f64,
+            remaining_pct,
+            unlimited,
+            compact,
+            style.get(),
+        );
+    });
+
+    area
+}
+
+/// Draws a 6x6 16-bit pixel agent badge at `(ox, oy)` with pixel scale `step`.
+pub(crate) fn draw_pixel_agent_badge(
+    cr: &cairo::Context,
+    ox: f64,
+    oy: f64,
+    step: f64,
+    agent_id: &str,
+    st: WidgetRenderStyle,
+) {
+    let [ink, _shadow, accent, tint, paper] = icons8_accent_palette(st.accent_rgb);
+    let outline = if st.mode == AppearanceMode::Light {
+        rgb_f(ink)
+    } else {
+        rgb_f(paper)
+    };
+    let fill = match agent_id {
+        "antigravity-gemini" => rgb_f([0x4c, 0x8d, 0xf6]),
+        "antigravity-3p" => rgb_f([0xa3, 0x71, 0xf7]),
+        "codex" => rgb_f([0x2e, 0xcc, 0x5c]),
+        "claude-code" => rgb_f([0xe6, 0x7e, 0x3b]),
+        "opencode" => rgb_f(accent),
+        _ => rgb_f(accent),
+    };
+    let hi = rgb_f(tint);
+
+    let _ = cr.save();
+    cr.set_antialias(cairo::Antialias::None);
+    let palette = [
+        (b'0', [outline.0, outline.1, outline.2]),
+        (b'F', [fill.0, fill.1, fill.2]),
+        (b'T', [hi.0, hi.1, hi.2]),
+    ];
+    let rows: [&str; 6] = match agent_id {
+        "antigravity-gemini" | "antigravity-3p" => [
+            "..00..",
+            ".0TT0.",
+            "0TFF00",
+            "0FFF00",
+            ".0FF0.",
+            "..00..",
+        ],
+        "codex" => [
+            "000000",
+            "0FFFF0",
+            "0F0T00",
+            "0FF0F0",
+            "0FFFF0",
+            "000000",
+        ],
+        "claude-code" => [
+            "0.00.0",
+            ".0TT0.",
+            "0FFFF0",
+            "0FFFF0",
+            ".0FF0.",
+            "0.00.0",
+        ],
+        _ => [
+            ".0000.",
+            "0TTTT0",
+            "0F00F0",
+            "0F00F0",
+            "0FFFF0",
+            ".0000.",
+        ],
+    };
+    draw_sprite_grid(cr, ox, oy, step, &rows, &palette);
+    let _ = cr.restore();
+}
+
+/// Builds a 12x12 (`6x6` grid at `p=2`) 16-bit pixel agent badge.
+pub fn build_pixel_agent_badge(
+    agent_id: &str,
+    style: Rc<Cell<WidgetRenderStyle>>,
+) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::new();
+    area.set_content_width(12);
+    area.set_content_height(12);
+    area.set_valign(gtk::Align::Center);
+    let aid = agent_id.to_string();
+
+    area.set_draw_func(move |_da, cr, _w, _h| {
+        draw_pixel_agent_badge(cr, 0.0, 0.0, PIXEL_STEP, &aid, style.get());
+    });
+
+    area
 }
 
 #[cfg(test)]
@@ -1519,5 +1856,17 @@ mod tests {
             let dy = (pair[1].1 - pair[0].1).abs();
             assert!(dx <= 1 && dy <= 1, "non-contiguous step: {:?}", pair);
         }
+    }
+
+    #[test]
+    fn quota_color_rgb_respects_thresholds_and_unlimited_mode() {
+        let accent = [0x35, 0x84, 0xe4];
+        assert_eq!(quota_color_rgb(100.0, false, accent), [0x2e, 0xcc, 0x5c]);
+        assert_eq!(quota_color_rgb(50.0, false, accent), [0x2e, 0xcc, 0x5c]);
+        assert_eq!(quota_color_rgb(49.9, false, accent), [0xf5, 0xa6, 0x23]);
+        assert_eq!(quota_color_rgb(20.0, false, accent), [0xf5, 0xa6, 0x23]);
+        assert_eq!(quota_color_rgb(19.9, false, accent), [0xf0, 0x44, 0x38]);
+        assert_eq!(quota_color_rgb(0.0, false, accent), [0xf0, 0x44, 0x38]);
+        assert_eq!(quota_color_rgb(5.0, true, accent), accent);
     }
 }

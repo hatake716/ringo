@@ -802,6 +802,96 @@ button.ringo-left-bar-row-btn.active .ringo-left-bar-pill,
     background-color: rgba(0, 0, 0, 0.62);
 }}
 
+/* ---- Left-edge Menu Bar Open App Icons ---- */
+.ringo-left-bar-apps-scroll,
+.ringo-left-bar-apps-scroll > viewport {{
+    background: transparent;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    padding: 0;
+    margin: 0;
+    min-width: 0;
+}}
+
+.ringo-left-bar-apps {{
+    padding: 0;
+    margin: 0;
+}}
+
+button.ringo-left-bar-app-btn {{
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 6px;
+    box-shadow: none;
+    outline: none;
+    min-width: 22px;
+    min-height: 22px;
+    padding: 2px;
+    margin: 0;
+    transition: background-color 120ms ease, opacity 120ms ease;
+}}
+
+button.ringo-left-bar-app-btn:hover {{
+    background-color: {panel_hover};
+}}
+
+button.ringo-left-bar-app-btn:active {{
+    background-color: {panel_active};
+}}
+
+button.ringo-left-bar-app-btn:focus,
+button.ringo-left-bar-app-btn:focus-visible {{
+    background-image: none;
+    border: none;
+    outline: none;
+}}
+
+button.ringo-left-bar-app-btn.focused,
+button.ringo-left-bar-app-btn.focused:hover {{
+    background-color: {panel_active};
+    box-shadow: inset 2px 0 0 {accent};
+}}
+
+button.ringo-left-bar-app-btn.minimized {{
+    opacity: 0.55;
+}}
+
+button.ringo-left-bar-app-btn.minimized:hover {{
+    opacity: 0.90;
+}}
+
+.ringo-left-bar.macos-panel-light button.ringo-left-bar-app-btn:hover {{
+    background-color: rgba(255, 255, 255, 0.14);
+}}
+
+.ringo-left-bar.macos-panel-light button.ringo-left-bar-app-btn:active {{
+    background-color: rgba(255, 255, 255, 0.22);
+}}
+
+.ringo-left-bar.macos-panel-light button.ringo-left-bar-app-btn.focused,
+.ringo-left-bar.macos-panel-light button.ringo-left-bar-app-btn.focused:hover {{
+    background-color: rgba(255, 255, 255, 0.22);
+    box-shadow: inset 2px 0 0 {accent};
+}}
+
+.ringo-left-bar.macos-panel-dark button.ringo-left-bar-app-btn:hover {{
+    background-color: rgba(0, 0, 0, 0.08);
+}}
+
+.ringo-left-bar.macos-panel-dark button.ringo-left-bar-app-btn:active {{
+    background-color: rgba(0, 0, 0, 0.14);
+}}
+
+.ringo-left-bar.macos-panel-dark button.ringo-left-bar-app-btn.focused,
+.ringo-left-bar.macos-panel-dark button.ringo-left-bar-app-btn.focused:hover {{
+    background-color: rgba(0, 0, 0, 0.14);
+    box-shadow: inset 2px 0 0 {accent};
+}}
+
 /* ---- Top Menu Bar Horizontal Workspace Dot Indicators ---- */
 .ringo-top-bar-spaces {{
     padding: 0 2px;
@@ -2251,16 +2341,345 @@ progressbar.ringo-osd-bar.ringo-osd-overamp progress {{
     text-decoration: line-through;
 }}
 
-.ringo-stock-up {{
-    color: #30d158;
+.ringo-stock-header {{
+    margin-bottom: 2px;
+}}
+
+button.ringo-stock-live-btn {{
+    background: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 6px;
+    padding: 1px 5px;
+    min-height: 0;
+    min-width: 0;
+    box-shadow: none;
+    color: {fg_muted};
+}}
+
+button.ringo-stock-live-btn:hover {{
+    background-color: {hover_subtle};
+    color: {fg};
+}}
+
+.ringo-stock-live-dot {{
+    min-width: 6px;
+    min-height: 6px;
+    border-radius: 999px;
+    background-color: {fg_faint};
+}}
+
+.ringo-stock-live-dot.live {{
+    background-color: #30d158;
+}}
+
+.ringo-stock-live-dot.syncing {{
+    background-color: {warn_color};
+}}
+
+.ringo-stock-live-dot.offline {{
+    background-color: #ff453a;
+}}
+
+.ringo-stock-live-time {{
+    font-size: 9.5px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+    color: {fg_muted};
+}}
+
+.ringo-stock-row {{
+    min-height: 28px;
+}}
+
+.ringo-stock-name {{
+    font-size: 11.5px;
+    font-weight: 700;
+    color: {fg};
+}}
+
+.ringo-stock-sub {{
+    font-size: 9.5px;
+    font-weight: 500;
+    color: {fg_muted};
+}}
+
+.ringo-stock-price {{
     font-size: 11px;
     font-weight: 700;
+    font-feature-settings: "tnum";
+    color: {fg};
+}}
+
+.ringo-stock-price.tick-up {{
+    color: #30d158;
+}}
+
+.ringo-stock-price.tick-down {{
+    color: #ff453a;
+}}
+
+.ringo-stock-up {{
+    color: #30d158;
+    font-size: 10px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
 }}
 
 .ringo-stock-down {{
     color: #ff453a;
+    font-size: 10px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+}}
+
+.ringo-stock-flat {{
+    color: {fg_muted};
+    font-size: 10px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+}}
+
+.ringo-aiq-header {{
+    margin-bottom: 1px;
+}}
+
+.ringo-aiq-row {{
+    min-height: 22px;
+}}
+
+.ringo-aiq-item {{
+    background-color: {tile_bg};
+    border: 1px solid {tile_border};
+    border-radius: 10px;
+    padding: 4px 8px;
+}}
+
+.ringo-aiq-item.dense {{
+    padding: 3px 7px;
+}}
+
+.ringo-aiq-dot {{
+    min-width: 7px;
+    min-height: 7px;
+    border-radius: 999px;
+    background-color: {accent};
+}}
+
+.ringo-aiq-dot.agy-gem {{
+    background-color: #4c8df6;
+}}
+
+.ringo-aiq-dot.agy-3p {{
+    background-color: #a371f7;
+}}
+
+.ringo-aiq-dot.codex {{
+    background-color: #30d158;
+}}
+
+.ringo-aiq-dot.claude {{
+    background-color: #e67e3b;
+}}
+
+.ringo-aiq-dot.opencode {{
+    background-color: {light_accent_pill};
+}}
+
+.ringo-aiq-name {{
     font-size: 11px;
     font-weight: 700;
+    color: {fg};
+}}
+
+.ringo-aiq-name.small {{
+    font-size: 10.5px;
+}}
+
+.ringo-aiq-sub {{
+    font-size: 9.5px;
+    font-weight: 500;
+    color: {fg_muted};
+}}
+
+.ringo-aiq-bucket-lbl {{
+    font-size: 9.5px;
+    font-weight: 600;
+    color: {fg_muted};
+}}
+
+.ringo-aiq-tag {{
+    font-size: 9px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: {fg_muted};
+    background-color: {tile_bg};
+    border: 1px solid {tile_border};
+    border-radius: 5px;
+    padding: 0 4px;
+}}
+
+.ringo-aiq-tag.warn {{
+    color: {warn_color};
+}}
+
+.ringo-aiq-tag.crit {{
+    color: #ff453a;
+}}
+
+.ringo-aiq-reset {{
+    font-size: 9.5px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+    color: {fg_muted};
+}}
+
+.ringo-aiq-pct {{
+    font-size: 11px;
+    font-weight: 800;
+    font-feature-settings: "tnum";
+    color: {fg};
+}}
+
+.ringo-aiq-pct.ok {{
+    color: #30d158;
+}}
+
+.ringo-aiq-pct.warn {{
+    color: {warn_color};
+}}
+
+.ringo-aiq-pct.crit {{
+    color: #ff453a;
+}}
+
+.ringo-aiq-pct.unlimited {{
+    color: {light_accent_pill};
+}}
+
+.ringo-aiq-status-pill {{
+    font-size: 9px;
+    font-weight: 700;
+    color: {fg_muted};
+    background-color: {tile_bg};
+    border: 1px solid {tile_border};
+    border-radius: 6px;
+    padding: 1px 5px;
+}}
+
+.ringo-aiq-status-pill.warn {{
+    color: {warn_color};
+}}
+
+.ringo-aiq-status-pill.crit {{
+    color: #ff453a;
+}}
+
+.ringo-widget-screen-time.st-small {{
+    padding: 9px 10px;
+}}
+
+.ringo-widget-screen-time.st-medium {{
+    padding: 10px 12px;
+}}
+
+.ringo-widget-screen-time.st-large {{
+    padding: 11px 13px;
+}}
+
+.ringo-st-header {{
+    margin-bottom: 1px;
+}}
+
+.ringo-st-live-dot {{
+    min-width: 6px;
+    min-height: 6px;
+    border-radius: 999px;
+    background-color: {fg_muted};
+    opacity: 0.45;
+}}
+
+.ringo-st-live-dot.active {{
+    background-color: #30d158;
+    opacity: 1.0;
+}}
+
+.ringo-st-live-dot.idle {{
+    background-color: {fg_muted};
+    opacity: 0.45;
+}}
+
+button.ringo-st-open-btn {{
+    background-color: {tile_bg};
+    background-image: none;
+    color: {fg_muted};
+    border: 1px solid {tile_border};
+    border-radius: 999px;
+    padding: 0 6px;
+    min-height: 18px;
+    font-size: 9.5px;
+    font-weight: 600;
+    box-shadow: none;
+}}
+
+button.ringo-st-open-btn:hover {{
+    background-color: {tile_hover};
+    color: {fg};
+}}
+
+.ringo-st-total-sm {{
+    font-size: 14px;
+    font-weight: 800;
+    font-feature-settings: "tnum";
+    color: {fg};
+}}
+
+.ringo-st-total-med {{
+    font-size: 16px;
+    font-weight: 800;
+    font-feature-settings: "tnum";
+    color: {fg};
+}}
+
+.ringo-st-total-lg {{
+    font-size: 20px;
+    font-weight: 800;
+    font-feature-settings: "tnum";
+    color: {fg};
+}}
+
+.ringo-st-active-lbl {{
+    font-size: 9.5px;
+    font-weight: 500;
+    font-feature-settings: "tnum";
+    color: {fg_muted};
+}}
+
+.ringo-st-app-row {{
+    padding: 1px 0;
+}}
+
+.ringo-st-app-name {{
+    font-size: 10.5px;
+    font-weight: 600;
+    color: {fg};
+}}
+
+.ringo-st-app-time {{
+    font-size: 9.5px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+    color: {fg_muted};
+}}
+
+.ringo-st-app-time.is-active {{
+    color: #30d158;
+    font-weight: 700;
+}}
+
+.ringo-st-empty {{
+    font-size: 10px;
+    color: {fg_muted};
 }}
 
 .ringo-nc-search-btn {{
@@ -2305,9 +2724,11 @@ progressbar.ringo-osd-bar.ringo-osd-overamp progress {{
 
 .ringo-widget-calendar {{
     background-color: {cal_bg};
+    padding: 8px 10px;
 }}
 
-.ringo-widget-calendar .ringo-widget-cal-title {{
+.ringo-widget-calendar .ringo-widget-cal-title,
+.ringo-nc-calendar-card .ringo-widget-cal-title {{
     color: {cal_title_fg};
     font-size: 11px;
     font-weight: 700;
@@ -2317,6 +2738,213 @@ progressbar.ringo-osd-bar.ringo-osd-overamp progress {{
     background-image: none;
     border: none;
     box-shadow: none;
+}}
+
+.ringo-cal-header {{
+    min-height: 18px;
+}}
+
+button.ringo-cal-nav-btn,
+button.ringo-cal-today-btn {{
+    min-width: 18px;
+    min-height: 16px;
+    padding: 1px 5px;
+    border-radius: 6px;
+    font-size: 10px;
+    font-weight: 700;
+    color: {cal_title_fg};
+    background: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}}
+
+button.ringo-cal-nav-btn:hover,
+button.ringo-cal-today-btn:hover {{
+    background-color: {hover_subtle};
+}}
+
+button.ringo-cal-day-btn {{
+    min-width: 17px;
+    min-height: 15px;
+    padding: 0;
+    margin: 0;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 500;
+    font-feature-settings: "tnum";
+    color: {fg};
+    background: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}}
+
+.ringo-widget-cal-small .ringo-widget-weekday {{
+    font-size: 9px;
+    min-width: 16px;
+    min-height: 0;
+    padding: 0;
+}}
+
+.ringo-widget-cal-small button.ringo-cal-day-btn {{
+    min-width: 16px;
+    min-height: 14px;
+    font-size: 9.5px;
+}}
+
+.ringo-widget-cal-large button.ringo-cal-day-btn {{
+    min-width: 22px;
+    min-height: 19px;
+    font-size: 11px;
+}}
+
+button.ringo-cal-day-btn.sunday,
+.ringo-widget-weekday.sunday {{
+    color: #e03e52;
+}}
+
+button.ringo-cal-day-btn.saturday,
+.ringo-widget-weekday.saturday {{
+    color: {light_accent_pill};
+}}
+
+button.ringo-cal-day-btn:hover {{
+    background-color: {hover_subtle};
+}}
+
+button.ringo-cal-day-btn.selected {{
+    background-color: {accent_soft};
+    color: {fg};
+    font-weight: 700;
+}}
+
+button.ringo-cal-day-btn.today,
+button.ringo-cal-day-btn.today.sunday,
+button.ringo-cal-day-btn.today.saturday {{
+    background-color: #be2540;
+    color: #ffffff;
+    font-weight: 700;
+}}
+
+button.ringo-cal-day-btn.today.selected {{
+    background-color: #be2540;
+    color: #ffffff;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.72);
+}}
+
+.ringo-cal-divider {{
+    background-color: {we_sep};
+}}
+
+.ringo-cal-section-hdr {{
+    font-size: 10px;
+    font-weight: 700;
+    color: {cal_title_fg};
+}}
+
+button.ringo-cal-event-row {{
+    min-width: 0;
+    min-height: 20px;
+    padding: 2px 4px;
+    border-radius: 7px;
+    background: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}}
+
+button.ringo-cal-event-row:hover {{
+    background-color: {hover_subtle};
+}}
+
+button.ringo-cal-event-row.ongoing {{
+    background-color: {accent_soft};
+}}
+
+button.ringo-cal-event-row.past {{
+    opacity: 0.56;
+}}
+
+.ringo-cal-event-time {{
+    font-size: 9.5px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+    color: {fg_muted};
+}}
+
+.ringo-cal-event-title {{
+    font-size: 10.5px;
+    font-weight: 600;
+    color: {fg};
+}}
+
+.ringo-cal-event-loc {{
+    font-size: 9.5px;
+    color: {fg_faint};
+}}
+
+button.ringo-cal-small-strip {{
+    min-width: 0;
+    min-height: 18px;
+    padding: 2px 5px;
+    border-radius: 7px;
+    background-color: {tile_bg};
+    background-image: none;
+    border: 1px solid {tile_border};
+    box-shadow: none;
+}}
+
+button.ringo-cal-small-strip:hover {{
+    background-color: {tile_hover};
+}}
+
+.ringo-cal-small-strip-lbl {{
+    font-size: 9.5px;
+    font-weight: 600;
+    color: {fg};
+}}
+
+.ringo-cal-status-lbl {{
+    font-size: 10px;
+    color: {fg_muted};
+}}
+
+button.ringo-cal-action-btn {{
+    min-width: 0;
+    min-height: 20px;
+    padding: 2px 8px;
+    border-radius: 7px;
+    font-size: 10px;
+    font-weight: 700;
+    color: {accent_fg};
+    background-color: {light_accent_pill};
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}}
+
+.ringo-cal-hero-day {{
+    font-size: 28px;
+    font-weight: 700;
+    line-height: 1.0;
+    font-feature-settings: "tnum";
+    color: {cal_title_fg};
+}}
+
+.ringo-cal-hero-meta {{
+    font-size: 11px;
+    font-weight: 600;
+    color: {fg};
+}}
+
+.ringo-cal-count-badge {{
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background-color: {accent_soft};
+    color: {fg};
 }}
 
 .ringo-widget-weather {{
@@ -2430,7 +3058,7 @@ progressbar.ringo-osd-bar.ringo-osd-overamp progress {{
 
 .ringo-widget-card.pixel-art.ringo-widget-calendar {{
     background-color: transparent;
-    padding: 5px 14px 14px 10px;
+    padding: 5px 12px 8px 10px;
 }}
 
 .ringo-widget-card.pixel-art.ringo-widget-calendar .ringo-widget-cal-title {{
@@ -2441,6 +3069,116 @@ progressbar.ringo-osd-bar.ringo-osd-overamp progress {{
     letter-spacing: 0.5px;
     text-shadow: 1px 1px 0 rgba(0, 0, 0, 0.35);
     margin-bottom: 6px;
+}}
+
+.ringo-widget-card.pixel-art.ringo-widget-calendar .ringo-cal-header button.ringo-cal-nav-btn,
+.ringo-widget-card.pixel-art.ringo-widget-calendar .ringo-cal-header button.ringo-cal-today-btn {{
+    color: #ffffff;
+    font-family: "Fira Mono", monospace;
+    font-weight: 800;
+    border-radius: 0;
+    margin-bottom: 6px;
+}}
+
+.ringo-widget-card.pixel-art.ringo-widget-calendar .ringo-cal-header button.ringo-cal-nav-btn:hover,
+.ringo-widget-card.pixel-art.ringo-widget-calendar .ringo-cal-header button.ringo-cal-today-btn:hover {{
+    background-color: rgba(255, 255, 255, 0.22);
+}}
+
+.ringo-widget-card.pixel-art button.ringo-cal-day-btn {{
+    font-family: "Fira Mono", monospace;
+    border-radius: 0;
+    color: {pixel_fg};
+    font-weight: 700;
+}}
+
+.ringo-widget-card.pixel-art button.ringo-cal-day-btn.sunday {{
+    color: #ff6b7d;
+}}
+
+.ringo-widget-card.pixel-art button.ringo-cal-day-btn.saturday {{
+    color: {pixel_accent_fg};
+}}
+
+.ringo-widget-card.pixel-art button.ringo-cal-day-btn.selected {{
+    background-color: {accent_soft};
+    border: 1px solid {pixel_border};
+    color: {pixel_fg};
+}}
+
+.ringo-widget-card.pixel-art button.ringo-cal-day-btn.today,
+.ringo-widget-card.pixel-art button.ringo-cal-day-btn.today.sunday,
+.ringo-widget-card.pixel-art button.ringo-cal-day-btn.today.saturday {{
+    background-color: #be2540;
+    color: #ffffff;
+    border-radius: 0;
+    box-shadow: 2px 2px 0 rgba(0, 0, 0, 0.28);
+}}
+
+.ringo-widget-card.pixel-art button.ringo-cal-day-btn.today.selected {{
+    border: 1px solid #ffffff;
+}}
+
+.ringo-widget-card.pixel-art .ringo-cal-divider {{
+    background-color: {pixel_border};
+}}
+
+.ringo-widget-card.pixel-art .ringo-cal-section-hdr {{
+    color: {pixel_accent_fg};
+    font-family: "Fira Mono", monospace;
+}}
+
+.ringo-widget-card.pixel-art button.ringo-cal-event-row {{
+    border-radius: 0;
+}}
+
+.ringo-widget-card.pixel-art .ringo-cal-event-time {{
+    font-family: "Fira Mono", monospace;
+    color: {pixel_fg_muted};
+}}
+
+.ringo-widget-card.pixel-art .ringo-cal-event-title {{
+    color: {pixel_fg};
+}}
+
+.ringo-widget-card.pixel-art .ringo-cal-event-loc {{
+    color: {pixel_fg_muted};
+}}
+
+.ringo-widget-card.pixel-art button.ringo-cal-small-strip {{
+    border-radius: 0;
+    border: 2px solid {pixel_border};
+    background-color: {pixel_entry_bg};
+}}
+
+.ringo-widget-card.pixel-art .ringo-cal-small-strip-lbl {{
+    color: {pixel_fg};
+    font-family: "Fira Mono", monospace;
+}}
+
+.ringo-widget-card.pixel-art .ringo-cal-status-lbl {{
+    color: {pixel_fg_muted};
+}}
+
+.ringo-widget-card.pixel-art button.ringo-cal-action-btn {{
+    border-radius: 0;
+    border: 2px solid {pixel_border};
+    font-family: "Fira Mono", monospace;
+}}
+
+.ringo-widget-card.pixel-art .ringo-cal-hero-day {{
+    font-family: "Fira Mono", monospace;
+    color: {pixel_accent_fg};
+}}
+
+.ringo-widget-card.pixel-art .ringo-cal-hero-meta {{
+    color: {pixel_fg};
+}}
+
+.ringo-widget-card.pixel-art .ringo-cal-count-badge {{
+    border-radius: 0;
+    border: 1px solid {pixel_border};
+    color: {pixel_fg};
 }}
 
 .ringo-widget-card.pixel-art.ringo-widget-weather {{
@@ -2463,7 +3201,12 @@ progressbar.ringo-osd-bar.ringo-osd-overamp progress {{
     padding: 8px 12px 12px 8px;
 }}
 
-.ringo-widget-card.pixel-art.ringo-widget-photos picture {{
+.ringo-widget-card.ringo-widget-photos:not(.pixel-art) .ringo-pv-photo-art {{
+    border-radius: 10px;
+}}
+
+.ringo-widget-card.pixel-art.ringo-widget-photos picture,
+.ringo-widget-card.pixel-art.ringo-widget-photos .ringo-pv-photo-art {{
     border: 2px solid {pixel_border};
     border-radius: 0;
 }}
@@ -2543,11 +3286,183 @@ progressbar.ringo-osd-bar.ringo-osd-overamp progress {{
     padding: 2px 6px;
 }}
 
-.ringo-widget-card.pixel-art .ringo-stock-up,
-.ringo-widget-card.pixel-art .ringo-stock-down {{
+.ringo-widget-card.pixel-art button.ringo-stock-live-btn {{
+    border-radius: 0;
+    padding: 1px 4px;
+    color: {pixel_fg_muted};
+}}
+
+.ringo-widget-card.pixel-art button.ringo-stock-live-btn:hover {{
+    background-color: {pixel_entry_bg};
+    color: {pixel_fg};
+}}
+
+.ringo-widget-card.pixel-art .ringo-stock-live-dot {{
+    border-radius: 0;
+    min-width: 6px;
+    min-height: 6px;
+}}
+
+.ringo-widget-card.pixel-art .ringo-stock-live-time {{
+    font-family: "Fira Mono", monospace;
+    font-size: 9px;
+    font-weight: 700;
+    color: {pixel_fg_muted};
+}}
+
+.ringo-widget-card.pixel-art .ringo-stock-name {{
+    color: {pixel_fg};
+    font-size: 11px;
+    font-weight: 800;
+}}
+
+.ringo-widget-card.pixel-art .ringo-stock-sub {{
+    font-family: "Fira Mono", monospace;
+    font-size: 9px;
+    font-weight: 700;
+    color: {pixel_fg_muted};
+}}
+
+.ringo-widget-card.pixel-art .ringo-stock-price {{
     font-family: "Fira Mono", monospace;
     font-size: 10.5px;
     font-weight: 800;
+    color: {pixel_fg};
+}}
+
+.ringo-widget-card.pixel-art .ringo-stock-price.tick-up {{
+    color: #30d158;
+}}
+
+.ringo-widget-card.pixel-art .ringo-stock-price.tick-down {{
+    color: #ff453a;
+}}
+
+.ringo-widget-card.pixel-art .ringo-stock-up,
+.ringo-widget-card.pixel-art .ringo-stock-down,
+.ringo-widget-card.pixel-art .ringo-stock-flat {{
+    font-family: "Fira Mono", monospace;
+    font-size: 10px;
+    font-weight: 800;
+}}
+
+.ringo-widget-card.pixel-art .ringo-stock-flat {{
+    color: {pixel_fg_muted};
+}}
+
+.ringo-widget-card.pixel-art .ringo-aiq-item {{
+    background-color: {pixel_entry_bg};
+    border: 2px solid {pixel_border};
+    border-radius: 0;
+    padding: 3px 6px;
+}}
+
+.ringo-widget-card.pixel-art .ringo-aiq-item.dense {{
+    padding: 2px 6px;
+}}
+
+.ringo-widget-card.pixel-art .ringo-aiq-name {{
+    color: {pixel_fg};
+    font-size: 10.5px;
+    font-weight: 800;
+}}
+
+.ringo-widget-card.pixel-art .ringo-aiq-name.small {{
+    font-size: 10px;
+}}
+
+.ringo-widget-card.pixel-art .ringo-aiq-sub,
+.ringo-widget-card.pixel-art .ringo-aiq-bucket-lbl {{
+    font-family: "Fira Mono", monospace;
+    font-size: 9px;
+    font-weight: 700;
+    color: {pixel_fg_muted};
+}}
+
+.ringo-widget-card.pixel-art .ringo-aiq-tag,
+.ringo-widget-card.pixel-art .ringo-aiq-status-pill {{
+    font-family: "Fira Mono", monospace;
+    font-size: 8.5px;
+    font-weight: 800;
+    border-radius: 0;
+    border: 1px solid {pixel_border};
+    background-color: {pixel_entry_bg};
+    color: {pixel_fg_muted};
+}}
+
+.ringo-widget-card.pixel-art .ringo-aiq-tag.warn,
+.ringo-widget-card.pixel-art .ringo-aiq-status-pill.warn,
+.ringo-widget-card.pixel-art .ringo-aiq-pct.warn {{
+    color: {warn_color};
+}}
+
+.ringo-widget-card.pixel-art .ringo-aiq-tag.crit,
+.ringo-widget-card.pixel-art .ringo-aiq-status-pill.crit,
+.ringo-widget-card.pixel-art .ringo-aiq-pct.crit {{
+    color: #ff453a;
+}}
+
+.ringo-widget-card.pixel-art .ringo-aiq-reset {{
+    font-family: "Fira Mono", monospace;
+    font-size: 9px;
+    font-weight: 700;
+    color: {pixel_fg_muted};
+}}
+
+.ringo-widget-card.pixel-art .ringo-aiq-pct {{
+    font-family: "Fira Mono", monospace;
+    font-size: 10.5px;
+    font-weight: 800;
+    color: {pixel_fg};
+}}
+
+.ringo-widget-card.pixel-art .ringo-aiq-pct.ok {{
+    color: #2ecc5c;
+}}
+
+.ringo-widget-card.pixel-art .ringo-aiq-pct.unlimited {{
+    color: {pixel_accent_fg};
+}}
+
+.ringo-widget-card.pixel-art .ringo-st-live-dot {{
+    border-radius: 0;
+}}
+
+.ringo-widget-card.pixel-art button.ringo-st-open-btn {{
+    font-family: "Fira Mono", monospace;
+    font-size: 9px;
+    font-weight: 800;
+    border-radius: 0;
+    border: 1px solid {pixel_border};
+    background-color: {pixel_entry_bg};
+    color: {pixel_fg_muted};
+}}
+
+.ringo-widget-card.pixel-art button.ringo-st-open-btn:hover {{
+    color: {pixel_fg};
+}}
+
+.ringo-widget-card.pixel-art .ringo-st-total-sm,
+.ringo-widget-card.pixel-art .ringo-st-total-med,
+.ringo-widget-card.pixel-art .ringo-st-total-lg {{
+    font-family: "Fira Mono", monospace;
+    color: {pixel_fg};
+}}
+
+.ringo-widget-card.pixel-art .ringo-st-active-lbl,
+.ringo-widget-card.pixel-art .ringo-st-app-time,
+.ringo-widget-card.pixel-art .ringo-st-empty {{
+    font-family: "Fira Mono", monospace;
+    color: {pixel_fg_muted};
+}}
+
+.ringo-widget-card.pixel-art .ringo-st-app-name {{
+    color: {pixel_fg};
+    font-weight: 800;
+}}
+
+.ringo-widget-card.pixel-art .ringo-st-app-time.is-active {{
+    color: #2ecc5c;
 }}
 
 /* ---- macOS Desktop Context Menu (Liquid Glass Overlay + Cascading Submenus) ---- */
@@ -2994,6 +3909,71 @@ spinbutton.ringo-we-spin button:hover {{
     outline: none;
 }}
 
+.ringo-we-market-selected-row {{
+    background-color: {we_seg_bg};
+    border: 1px solid {tile_border};
+    border-radius: 9px;
+    padding: 4px 8px;
+}}
+
+.ringo-we-market-sel-name {{
+    color: {fg};
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+.ringo-we-cat-tag {{
+    background-color: {accent_soft};
+    color: {fg};
+    border-radius: 999px;
+    padding: 1px 7px;
+    font-size: 10px;
+    font-weight: 700;
+}}
+
+button.ringo-we-mini-btn {{
+    background-color: {tile_bg};
+    background-image: none;
+    color: {fg};
+    border: 1px solid {tile_border};
+    border-radius: 6px;
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0 4px;
+    font-size: 11px;
+    font-weight: 700;
+    box-shadow: none;
+}}
+
+button.ringo-we-mini-btn:hover {{
+    background-color: {tile_hover};
+    border-color: {edge};
+}}
+
+button.ringo-we-mini-btn.destructive:hover {{
+    background-color: #ff453a;
+    color: #ffffff;
+    border-color: transparent;
+}}
+
+button.ringo-we-mini-btn:disabled {{
+    opacity: 0.35;
+}}
+
+entry.ringo-we-market-entry {{
+    background-color: {we_seg_bg};
+    color: {fg};
+    border: 1px solid {tile_border};
+    border-radius: 8px;
+    min-height: 28px;
+    padding: 2px 10px;
+    font-size: 12px;
+}}
+
+entry.ringo-we-market-entry:focus-within {{
+    border-color: {light_accent_pill};
+}}
+
 .ringo-we-scroll scrollbar {{
     background: transparent;
     border: none;
@@ -3026,6 +4006,393 @@ window.ringo-widget-editor-window.maximized .ringo-desktop-panel-frame,
 window.ringo-widget-editor-window.maximized .ringo-widget-editor-panel {{
     border-radius: 0;
     box-shadow: none;
+}}
+
+.ringo-we-pane-hint {{
+    color: {fg_muted};
+    font-size: 11px;
+    margin-top: -4px;
+    margin-bottom: 2px;
+}}
+
+.ringo-we-placed-card {{
+    background-color: {tile_bg};
+    border: 1px solid {tile_border};
+    border-radius: 12px;
+    padding: 4px;
+    transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}}
+
+.ringo-we-placed-card:hover {{
+    background-color: {tile_hover};
+    border-color: {edge};
+}}
+
+.ringo-we-placed-card.selected {{
+    background-color: {accent_soft};
+    border: 1.5px solid {light_accent_pill};
+}}
+
+button.ringo-we-placed-btn {{
+    background: transparent;
+    border: none;
+    border-radius: 9px;
+    padding: 6px 8px;
+    color: {fg};
+    box-shadow: none;
+}}
+
+button.ringo-we-placed-btn:hover {{
+    background: transparent;
+}}
+
+.ringo-we-placed-icon-box {{
+    min-width: 30px;
+    min-height: 30px;
+    border-radius: 8px;
+    background-color: {we_seg_bg};
+    border: 1px solid {tile_border};
+    color: {fg};
+}}
+
+.ringo-we-placed-card.selected .ringo-we-placed-icon-box {{
+    background-color: {light_accent_pill};
+    border-color: {light_accent_pill};
+    color: {accent_fg};
+}}
+
+.ringo-we-placed-summary {{
+    color: {fg_muted};
+    font-size: 11px;
+}}
+
+.ringo-we-placed-card.selected .ringo-we-placed-summary {{
+    color: {fg};
+}}
+
+.ringo-we-chevron {{
+    color: {fg_faint};
+}}
+
+.ringo-we-placed-card.selected .ringo-we-chevron {{
+    color: {light_accent_pill};
+}}
+
+.ringo-we-detail-header {{
+    padding-bottom: 4px;
+}}
+
+button.ringo-we-back-btn {{
+    background-color: {tile_bg};
+    border: 1px solid {tile_border};
+    border-radius: 9px;
+    padding: 6px 12px;
+    color: {fg};
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+button.ringo-we-back-btn:hover {{
+    background-color: {tile_hover};
+    border-color: {edge};
+}}
+
+button.ringo-we-danger-btn {{
+    background-color: rgba(255, 69, 58, 0.14);
+    border: 1px solid rgba(255, 69, 58, 0.34);
+    border-radius: 9px;
+    padding: 6px 12px;
+    color: #ff453a;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+button.ringo-we-danger-btn:hover {{
+    background-color: rgba(255, 69, 58, 0.24);
+    border-color: rgba(255, 69, 58, 0.56);
+}}
+
+.ringo-we-detail-hero {{
+    background-color: {tile_bg};
+    border: 1px solid {tile_border};
+    border-radius: 14px;
+    padding: 14px;
+}}
+
+.ringo-we-detail-title {{
+    color: {fg};
+    font-size: 16px;
+    font-weight: 700;
+}}
+
+.ringo-we-setting-row {{
+    padding: 2px 0;
+}}
+
+.ringo-we-status-pill {{
+    background-color: {we_seg_bg};
+    border: 1px solid {tile_border};
+    border-radius: 999px;
+    padding: 2px 9px;
+    color: {fg};
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+dropdown.ringo-we-dropdown > button {{
+    background-color: {tile_bg};
+    border: 1px solid {tile_border};
+    border-radius: 9px;
+    padding: 5px 10px;
+    color: {fg};
+    font-size: 12px;
+}}
+
+dropdown.ringo-we-dropdown > button:hover {{
+    background-color: {tile_hover};
+    border-color: {edge};
+}}
+
+/* Miniature visual widget previews (ギャラリー見本 & 個別設定ライブ見本) */
+.ringo-we-preview-stage {{
+    border-radius: 10px;
+}}
+
+.ringo-we-pv-card {{
+    background: transparent;
+}}
+
+.ringo-we-pv-card.light {{
+    color: rgba(20, 24, 34, 0.90);
+}}
+
+.ringo-we-pv-card.dark {{
+    color: rgba(255, 255, 255, 0.94);
+}}
+
+.ringo-we-pv-card.weather,
+.ringo-we-pv-card.photos {{
+    color: #ffffff;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.42);
+}}
+
+.ringo-we-pv-card.pixel-art {{
+    color: {pixel_fg};
+}}
+
+.ringo-we-pv-card.pixel-art.weather,
+.ringo-we-pv-card.pixel-art.photos {{
+    color: #ffffff;
+    text-shadow: none;
+}}
+
+.ringo-we-pv-title {{
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.2px;
+}}
+
+.ringo-we-pv-card.light .ringo-we-pv-title {{
+    color: rgba(20, 24, 34, 0.66);
+}}
+
+.ringo-we-pv-card.dark .ringo-we-pv-title {{
+    color: rgba(255, 255, 255, 0.72);
+}}
+
+.ringo-we-pv-card.pixel-art .ringo-we-pv-title {{
+    font-family: monospace;
+    color: {pixel_fg_muted};
+}}
+
+.ringo-we-pv-card.weather .ringo-we-pv-title,
+.ringo-we-pv-card.photos .ringo-we-pv-title,
+.ringo-we-pv-card.pixel-art.weather .ringo-we-pv-title,
+.ringo-we-pv-card.pixel-art.photos .ringo-we-pv-title {{
+    color: rgba(255, 255, 255, 0.92);
+}}
+
+.ringo-we-pv-value {{
+    font-size: 16px;
+    font-weight: 700;
+}}
+
+.ringo-we-pv-card.pixel-art .ringo-we-pv-value {{
+    font-family: monospace;
+}}
+
+.ringo-we-pv-caption {{
+    font-size: 8.5px;
+}}
+
+.ringo-we-pv-card.light .ringo-we-pv-caption {{
+    color: rgba(20, 24, 34, 0.62);
+}}
+
+.ringo-we-pv-card.dark .ringo-we-pv-caption {{
+    color: rgba(255, 255, 255, 0.68);
+}}
+
+.ringo-we-pv-card.pixel-art .ringo-we-pv-caption {{
+    font-family: monospace;
+    color: {pixel_fg_muted};
+}}
+
+.ringo-we-pv-card.weather .ringo-we-pv-caption,
+.ringo-we-pv-card.photos .ringo-we-pv-caption,
+.ringo-we-pv-card.pixel-art.weather .ringo-we-pv-caption,
+.ringo-we-pv-card.pixel-art.photos .ringo-we-pv-caption {{
+    color: rgba(255, 255, 255, 0.88);
+}}
+
+.ringo-we-pv-row {{
+    font-size: 8.5px;
+    font-weight: 600;
+}}
+
+.ringo-we-pv-row.done {{
+    text-decoration: line-through;
+    opacity: 0.62;
+}}
+
+.ringo-we-pv-row-mono {{
+    font-size: 8.5px;
+    font-weight: 700;
+    font-family: monospace;
+    font-variant-numeric: tabular-nums;
+}}
+
+.ringo-we-pv-cal-hdr-box {{
+    padding-bottom: 1px;
+}}
+
+.ringo-we-pv-cal-hdr {{
+    font-size: 8.5px;
+    font-weight: 800;
+    color: {cal_title_fg};
+}}
+
+.ringo-we-pv-card.pixel-art.calendar .ringo-we-pv-cal-hdr {{
+    font-family: monospace;
+    color: {pixel_accent_fg};
+}}
+
+.ringo-we-pv-cal-wd {{
+    font-size: 7px;
+    font-weight: 700;
+    opacity: 0.58;
+}}
+
+.ringo-we-pv-cal-day {{
+    font-size: 7.5px;
+    font-weight: 600;
+    min-width: 11px;
+    min-height: 11px;
+    border-radius: 999px;
+}}
+
+.ringo-we-pv-cal-today {{
+    background-color: #be2540;
+    color: #ffffff;
+    font-weight: 800;
+}}
+
+.ringo-we-pv-card.pixel-art.calendar .ringo-we-pv-cal-today {{
+    border-radius: 2px;
+    background-color: {pixel_accent_fg};
+    color: #ffffff;
+}}
+
+.ringo-we-pv-ev-dot {{
+    min-width: 5px;
+    min-height: 5px;
+    border-radius: 999px;
+}}
+
+.ringo-we-pv-ev-dot.ev1 {{
+    background-color: #0a84ff;
+}}
+
+.ringo-we-pv-ev-dot.ev2 {{
+    background-color: #30d158;
+}}
+
+.ringo-we-pv-pill {{
+    border-radius: 6px;
+    padding: 2px 6px;
+    font-size: 8px;
+}}
+
+.ringo-we-pv-card.light .ringo-we-pv-pill {{
+    background-color: rgba(0, 0, 0, 0.07);
+    color: rgba(20, 24, 34, 0.72);
+}}
+
+.ringo-we-pv-card.dark .ringo-we-pv-pill {{
+    background-color: rgba(255, 255, 255, 0.10);
+    color: rgba(255, 255, 255, 0.78);
+}}
+
+.ringo-we-pv-card.pixel-art .ringo-we-pv-pill {{
+    border-radius: 2px;
+    background-color: {pixel_entry_bg};
+    border: 1px solid {pixel_border};
+    color: {pixel_fg};
+    font-family: monospace;
+}}
+
+.ringo-we-pv-photo-badge {{
+    background-color: rgba(0, 0, 0, 0.48);
+    color: #ffffff;
+    border-radius: 6px;
+    padding: 2px 6px;
+    font-size: 8px;
+    font-weight: 600;
+}}
+
+.ringo-we-pv-stock-up {{
+    font-size: 8px;
+    font-weight: 700;
+    color: #30d158;
+    font-family: monospace;
+}}
+
+.ringo-we-pv-stock-down {{
+    font-size: 8px;
+    font-weight: 700;
+    color: #ff453a;
+    font-family: monospace;
+}}
+
+.ringo-we-pv-badge {{
+    border-radius: 4px;
+    padding: 1px 5px;
+    font-size: 7.5px;
+    font-weight: 700;
+}}
+
+.ringo-we-pv-card.light .ringo-we-pv-badge {{
+    background-color: rgba(0, 0, 0, 0.08);
+    color: rgba(20, 24, 34, 0.80);
+}}
+
+.ringo-we-pv-card.dark .ringo-we-pv-badge {{
+    background-color: rgba(255, 255, 255, 0.14);
+    color: rgba(255, 255, 255, 0.90);
+}}
+
+.ringo-we-pv-card.pixel-art .ringo-we-pv-badge {{
+    border-radius: 2px;
+    background-color: {pixel_entry_bg};
+    border: 1px solid {pixel_border};
+    color: {pixel_accent_fg};
+    font-family: monospace;
+}}
+
+.ringo-we-pv-dots {{
+    font-size: 7.5px;
+    letter-spacing: 2px;
+    opacity: 0.72;
 }}
 
 .ringo-desktop-close-btn {{
@@ -3212,7 +4579,7 @@ button.ringo-nc-clear-btn.ringo-chip-active:hover {{
     border-radius: 14px;
     border: 1px solid transparent;
     padding: 4px 2px;
-    transition: background-color 110ms ease, border-color 110ms ease, transform 110ms ease;
+    transition: background-color 110ms ease, border-color 110ms ease;
 }}
 
 .ringo-launcher-tile:hover {{
@@ -3220,11 +4587,15 @@ button.ringo-nc-clear-btn.ringo-chip-active:hover {{
     border-color: {tile_border};
 }}
 
+.ringo-launcher-grid.reordering .ringo-launcher-tile:hover {{
+    background-color: transparent;
+    border-color: transparent;
+}}
+
 .ringo-launcher-tile.dragging {{
-    background-color: {tile_bg};
-    border-color: {light_accent_pill};
-    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.32);
-    opacity: 0.92;
+    background-color: transparent;
+    border-color: transparent;
+    box-shadow: none;
 }}
 
 @keyframes ringo-launcher-tap {{
@@ -3244,6 +4615,15 @@ button.ringo-nc-clear-btn.ringo-chip-active:hover {{
 
 .ringo-launcher-icon-wrap {{
     border-radius: 13px;
+    transition: filter 160ms cubic-bezier(0.22, 1.0, 0.36, 1.0);
+}}
+
+.ringo-launcher-tile.pressed .ringo-launcher-icon-wrap {{
+    filter: brightness(0.84);
+}}
+
+.ringo-launcher-tile.dragging .ringo-launcher-icon-wrap {{
+    filter: drop-shadow(0px 12px 18px rgba(0, 0, 0, 0.40));
 }}
 
 .ringo-launcher-label {{
@@ -3353,10 +4733,19 @@ button.ringo-nc-clear-btn.ringo-chip-active:hover {{
     border-color: {pixel_border};
 }}
 
+.ringo-widget-card.pixel-art .ringo-launcher-grid.reordering .ringo-launcher-tile:hover {{
+    background-color: transparent;
+    border-color: transparent;
+}}
+
 .ringo-widget-card.pixel-art .ringo-launcher-tile.dragging {{
-    background-color: {pixel_entry_bg};
-    border: 2px solid {pixel_border};
-    box-shadow: 3px 3px 0 rgba(0, 0, 0, 0.36);
+    background-color: transparent;
+    border: 2px solid transparent;
+    box-shadow: none;
+}}
+
+.ringo-widget-card.pixel-art .ringo-launcher-tile.dragging .ringo-launcher-icon-wrap {{
+    filter: drop-shadow(3px 4px 0px rgba(0, 0, 0, 0.45));
 }}
 
 .ringo-widget-card.pixel-art .ringo-launcher-label {{
@@ -3395,6 +4784,273 @@ button.ringo-nc-clear-btn.ringo-chip-active:hover {{
     font-size: 10px;
     font-weight: 700;
 }}
+
+/* ---- AI Shared Memory Graph Desktop Widget (Liquid Glass + Pixel Art) ---- */
+.ringo-widget-card.ringo-widget-mgraph {{
+    padding: 10px;
+}}
+
+.ringo-widget-card.pixel-art.ringo-widget-mgraph {{
+    padding: 10px 12px 12px 10px;
+}}
+
+.ringo-mgraph-header {{
+    min-height: 18px;
+}}
+
+button.ringo-mgraph-live-btn {{
+    background: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 6px;
+    padding: 1px 5px;
+    min-height: 0;
+    min-width: 0;
+    box-shadow: none;
+    color: {fg_muted};
+}}
+
+button.ringo-mgraph-live-btn:hover {{
+    background-color: {hover_subtle};
+    color: {fg};
+}}
+
+.ringo-mgraph-live-dot {{
+    min-width: 6px;
+    min-height: 6px;
+    border-radius: 999px;
+    background-color: {fg_faint};
+}}
+
+.ringo-mgraph-live-dot.live {{
+    background-color: #30d158;
+}}
+
+.ringo-mgraph-live-dot.syncing {{
+    background-color: {warn_color};
+}}
+
+.ringo-mgraph-live-dot.offline {{
+    background-color: #ff453a;
+}}
+
+.ringo-mgraph-live-text {{
+    font-size: 9.5px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+    color: {fg_muted};
+}}
+
+button.ringo-mgraph-tool-btn {{
+    background-color: {tile_bg};
+    background-image: none;
+    border: 1px solid {tile_border};
+    border-radius: 7px;
+    color: {fg_muted};
+    min-width: 20px;
+    min-height: 18px;
+    padding: 1px 4px;
+    box-shadow: none;
+}}
+
+button.ringo-mgraph-tool-btn:hover {{
+    background-color: {hover_subtle};
+    color: {fg};
+    border-color: {edge};
+}}
+
+.ringo-mgraph-footer {{
+    min-height: 20px;
+}}
+
+button.ringo-mgraph-source-chip {{
+    background-color: {tile_bg};
+    background-image: none;
+    color: {fg};
+    border: 1px solid {tile_border};
+    border-radius: 999px;
+    padding: 1px 6px;
+    min-width: 0;
+    min-height: 18px;
+    font-size: 9.5px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+    box-shadow: none;
+    transition: background-color 110ms ease, opacity 110ms ease;
+}}
+
+button.ringo-mgraph-source-chip:hover {{
+    background-color: {hover_subtle};
+    border-color: {edge};
+}}
+
+button.ringo-mgraph-source-chip.inactive {{
+    opacity: 0.42;
+}}
+
+.ringo-mgraph-dot {{
+    min-width: 6px;
+    min-height: 6px;
+    border-radius: 999px;
+    background-color: {fg_muted};
+}}
+
+.ringo-mgraph-dot-shared {{
+    background-color: #30d158;
+}}
+
+.ringo-mgraph-dot-claude {{
+    background-color: #ff9f0a;
+}}
+
+.ringo-mgraph-dot-codex {{
+    background-color: #0a84ff;
+}}
+
+.ringo-mgraph-dot-opencode {{
+    background-color: #bf5af2;
+}}
+
+.ringo-mgraph-dot-antigravity {{
+    background-color: #64d2ff;
+}}
+
+.ringo-mgraph-selected-lbl {{
+    font-size: 10.5px;
+    font-weight: 700;
+    color: {fg};
+}}
+
+.ringo-mgraph-activity {{
+    font-size: 10px;
+    font-weight: 600;
+    color: {fg};
+    background-color: {accent_soft};
+    border-radius: 999px;
+    padding: 2px 8px;
+}}
+
+button.ringo-mgraph-open-btn {{
+    background-color: {light_accent_pill};
+    background-image: none;
+    color: {accent_fg};
+    border: none;
+    border-radius: 999px;
+    padding: 1px 8px;
+    min-height: 18px;
+    min-width: 0;
+    font-size: 9.5px;
+    font-weight: 700;
+    box-shadow: none;
+}}
+
+/* Pixel-Art overrides for AI Shared Memory Graph widget */
+.ringo-widget-card.pixel-art button.ringo-mgraph-live-btn {{
+    border-radius: 0;
+    color: {pixel_fg_muted};
+}}
+
+.ringo-widget-card.pixel-art .ringo-mgraph-live-dot {{
+    border-radius: 0;
+}}
+
+.ringo-widget-card.pixel-art .ringo-mgraph-live-text {{
+    font-family: "Fira Mono", monospace;
+    font-size: 9px;
+    font-weight: 700;
+    color: {pixel_fg_muted};
+}}
+
+.ringo-widget-card.pixel-art button.ringo-mgraph-tool-btn {{
+    background-color: {pixel_entry_bg};
+    border: 2px solid {pixel_border};
+    border-radius: 0;
+    color: {pixel_fg};
+}}
+
+.ringo-widget-card.pixel-art button.ringo-mgraph-source-chip {{
+    background-color: {pixel_entry_bg};
+    background-image: none;
+    color: {pixel_fg};
+    border: 2px solid {pixel_border};
+    border-radius: 0;
+    font-family: "Fira Mono", monospace;
+    font-size: 9px;
+    font-weight: 700;
+}}
+
+.ringo-widget-card.pixel-art .ringo-mgraph-dot {{
+    border-radius: 0;
+}}
+
+.ringo-widget-card.pixel-art .ringo-mgraph-selected-lbl {{
+    color: {pixel_fg};
+    font-family: "Fira Mono", monospace;
+    font-size: 10px;
+}}
+
+.ringo-widget-card.pixel-art .ringo-mgraph-activity {{
+    background-color: {pixel_entry_bg};
+    border: 2px solid {pixel_border};
+    border-radius: 0;
+    color: {pixel_fg};
+    font-family: "Fira Mono", monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+}}
+
+.ringo-widget-card.pixel-art button.ringo-mgraph-open-btn {{
+    background-color: {light_accent_pill};
+    color: {pixel_accent_fg};
+    border: 2px solid {pixel_border};
+    border-radius: 0;
+    font-family: "Fira Mono", monospace;
+    font-size: 9.5px;
+}}
+
+/* ---- iPod Music Desktop Widget (Liquid Glass + Pixel Art) ---- */
+.ringo-widget-card.ringo-widget-ipod {{
+    padding: 0;
+}}
+
+.ringo-widget-card.pixel-art.ringo-widget-ipod {{
+    background-color: transparent;
+    background-image: none;
+    padding: 0;
+}}
+
+.ringo-widget-card.ringo-widget-ipod:not(.pixel-art).ipod-finish-silver {{
+    background-color: transparent;
+    background-image: linear-gradient(180deg, {ipod_sil_top}, {ipod_sil_bot});
+    border: 1px solid {ipod_sil_edge};
+    color: rgba(24, 28, 36, 0.90);
+}}
+
+.ringo-widget-card.ringo-widget-ipod:not(.pixel-art).ipod-finish-black {{
+    background-color: transparent;
+    background-image: linear-gradient(180deg, {ipod_blk_top}, {ipod_blk_bot});
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    color: rgba(245, 247, 250, 0.92);
+}}
+
+.ringo-widget-card.ringo-widget-ipod:not(.pixel-art).ipod-finish-white {{
+    background-color: transparent;
+    background-image: linear-gradient(180deg, {ipod_wht_top}, {ipod_wht_bot});
+    border: 1px solid rgba(255, 255, 255, 0.72);
+    color: rgba(24, 28, 36, 0.90);
+}}
+
+.ringo-widget-card.ringo-widget-ipod:not(.pixel-art).ipod-finish-glass {{
+    background-image: none;
+}}
+
+.ringo-ipod-lcd {{
+    border-radius: 10px;
+}}
+
+.ringo-ipod-wheel {{
+    background: transparent;
+}}
 "#,
         lg.top_bar_tint,
         lg.dock_tint,
@@ -3403,6 +5059,13 @@ button.ringo-nc-clear-btn.ringo-chip-active:hover {{
         er = edge_rgb[0],
         eg = edge_rgb[1],
         eb = edge_rgb[2],
+        ipod_sil_top = format!("rgba(242, 244, 248, {:.3})", (widget_a + 0.14).clamp(0.42, 0.98)),
+        ipod_sil_bot = format!("rgba(202, 208, 218, {:.3})", (widget_a + 0.10).clamp(0.38, 0.96)),
+        ipod_sil_edge = format!("rgba(255, 255, 255, {:.3})", if is_light { 0.72 } else { 0.42 }),
+        ipod_blk_top = format!("rgba(52, 56, 66, {:.3})", (widget_a + 0.18).clamp(0.55, 0.98)),
+        ipod_blk_bot = format!("rgba(22, 24, 30, {:.3})", (widget_a + 0.20).clamp(0.60, 0.98)),
+        ipod_wht_top = format!("rgba(255, 255, 255, {:.3})", (widget_a + 0.18).clamp(0.52, 0.98)),
+        ipod_wht_bot = format!("rgba(232, 236, 242, {:.3})", (widget_a + 0.14).clamp(0.46, 0.96)),
     )
 }
 
@@ -3575,6 +5238,11 @@ mod tests {
                 ".ringo-we-seg-btn.active:hover {",
                 ".ringo-we-chip.active:hover {",
                 ".ringo-we-scroll scrollbar slider {",
+                ".ringo-we-placed-card.selected {",
+                ".ringo-we-preview-stage {",
+                ".ringo-we-pv-card.pixel-art {",
+                ".ringo-we-detail-header {",
+                "button.ringo-we-back-btn {",
                 "button.ringo-nc-clear-btn.ringo-chip-active:hover {",
             ] {
                 assert!(

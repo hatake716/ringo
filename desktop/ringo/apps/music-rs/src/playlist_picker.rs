@@ -1,6 +1,6 @@
 //! プレイリストに追加する窓 (このPC / Spotify / YouTube Music)。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::thread;
 
@@ -61,10 +61,12 @@ pub fn present_picker(ctx: &AppContext, tracks: Vec<Track>) {
     entry.set_visible(false);
     vbox.append(&entry);
 
-    let connect_btn = gtk::Button::with_label("Google アカウントを接続…");
+    let connect_btn = gtk::Button::with_label("連携設定を開く…");
     connect_btn.set_halign(gtk::Align::Start);
     connect_btn.set_visible(false);
     vbox.append(&connect_btn);
+
+    let connect_target = Rc::new(Cell::new("ytmusic"));
 
     let status = gtk::Label::builder().xalign(0.0).wrap(true).build();
     status.set_visible(false);
@@ -127,6 +129,7 @@ pub fn present_picker(ctx: &AppContext, tracks: Vec<Track>) {
         let ctx = ctx.clone();
         let status = status.clone();
         let connect_btn = connect_btn.clone();
+        let connect_target = Rc::clone(&connect_target);
         let dest = dest.clone();
         let st = Rc::clone(&st);
         let set_dests = set_dests.clone();
@@ -156,6 +159,9 @@ pub fn present_picker(ctx: &AppContext, tracks: Vec<Track>) {
                         return;
                     }
                     let status_c = status.clone();
+                    let cb_btn = connect_btn.clone();
+                    let ct_c = Rc::clone(&connect_target);
+                    let dest_c = dest.clone();
                     let set_d = set_dests.clone();
                     ctx.client().request(
                         "spotify_destinations",
@@ -164,8 +170,20 @@ pub fn present_picker(ctx: &AppContext, tracks: Vec<Track>) {
                         None,
                         Some(Box::new(move |resp: Response| {
                             if !resp.ok {
-                                status_c.set_text(&resp.message());
+                                let msg = resp.message();
+                                let needs_setup = resp.needs_auth()
+                                    || msg.contains("未連携")
+                                    || msg.contains("ログイン")
+                                    || msg.contains("認証")
+                                    || msg.contains("サインイン");
+                                status_c.set_text(&msg);
                                 status_c.set_visible(true);
+                                if needs_setup {
+                                    ct_c.set("spotify");
+                                    cb_btn.set_label("サービス連携で Spotify に接続…");
+                                    cb_btn.set_visible(true);
+                                    dest_c.set_visible(false);
+                                }
                                 return;
                             }
                             let rows: Vec<(String, String)> = resp
@@ -188,8 +206,12 @@ pub fn present_picker(ctx: &AppContext, tracks: Vec<Track>) {
                 }
                 "youtube" => {
                     if !youtube_account::is_connected() {
-                        status.set_text("Google アカウントが接続されていません。");
+                        status.set_text(
+                            "Google アカウントが未連携です。サービス連携画面から簡単に接続できます。",
+                        );
                         status.set_visible(true);
+                        connect_target.set("ytmusic");
+                        connect_btn.set_label("サービス連携で YouTube Music を接続…");
                         connect_btn.set_visible(true);
                         dest.set_visible(false);
                         return;
@@ -247,40 +269,12 @@ pub fn present_picker(ctx: &AppContext, tracks: Vec<Track>) {
     }
     {
         let ctx_c = ctx.clone();
-        let ls = load_source.clone();
+        let dlg_c = dialog.clone();
+        let ct_c = Rc::clone(&connect_target);
         connect_btn.connect_clicked(move |_| {
-            let fd = gtk::FileDialog::builder()
-                .title("Google デスクトップ OAuth クライアントの JSON を選択")
-                .build();
-            let ls2 = ls.clone();
-            let ctx2 = ctx_c.clone();
-            fd.open(ctx_c.window().as_ref(), None::<&gio::Cancellable>, move |res| {
-                let Ok(file) = res else { return };
-                let Some(path) = file.path() else { return };
-                ctx2.toast("ブラウザで Google アカウントを認証してください…");
-                struct SendDone(Option<Box<dyn FnOnce(Result<(), String>)>>);
-                unsafe impl Send for SendDone {}
-                let done = SendDone(Some(Box::new(move |r| match r {
-                    Ok(()) => {
-                        ctx2.toast("Google アカウントを接続しました");
-                        ls2(2);
-                    }
-                    Err(e) => {
-                        ctx2.toast(&format!("接続できませんでした: {e}"));
-                    }
-                })));
-                let _ = thread::Builder::new()
-                    .name("yt-oauth".to_string())
-                    .spawn(move || {
-                        let r = youtube_account::authorize(&path).map_err(|e| e.message);
-                        glib::idle_add_once(move || {
-                            let mut w = done;
-                            if let Some(f) = w.0.take() {
-                                f(r);
-                            }
-                        });
-                    });
-            });
+            let target = ct_c.get();
+            dlg_c.close();
+            ctx_c.open_settings(target);
         });
     }
 

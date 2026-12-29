@@ -76,7 +76,7 @@ pkgs.stdenvNoCC.mkDerivation {
   '';
 
   postFixup = ''
-    makeWrapper ${localPackages.gtk-apps-rs}/bin/ringo-image-viewer-bin "$out/bin/ringo-image-viewer" \
+    makeWrapper ${localPackages.gtk-apps-rs.apps.ringo-image-viewer}/bin/ringo-image-viewer-bin "$out/bin/ringo-image-viewer" \
       --set-default DISABLE_LSFGVK 1 \
       --set-default DISABLE_LSFGVK_DUAL_GPU 1 \
       --set RINGO_DESKTOP_SCHEMA_DIR ${glassSchemaDir} \
@@ -95,6 +95,10 @@ pkgs.stdenvNoCC.mkDerivation {
       sh -eu -c '"$1" --self-check; "$1" --smoke-test' _ "$out/bin/ringo-image-viewer"
     runHook postInstallCheck
   '';
+
+  passthru = {
+    tests = localPackages.gtk-apps-rs.apps.ringo-image-viewer.tests or { };
+  };
 
   meta = {
     description = "Ringo Liquid Glass image viewer (Rust + GTK4/libadwaita)";

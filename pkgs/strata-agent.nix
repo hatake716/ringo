@@ -15,14 +15,14 @@ pkgs.runCommand "strata-agent" {
   };
 } ''
   mkdir -p "$out/bin"
-  makeWrapper ${localPackages.strata-rs}/bin/strata-agent-askpass "$out/bin/strata-agent-askpass" \
+  makeWrapper ${localPackages.strata-rs.crates.strata-agent}/bin/strata-agent-askpass "$out/bin/strata-agent-askpass" \
     --set-default STRATA_ZENITY_BIN "${pkgs.zenity}/bin/zenity"
-  makeWrapper ${localPackages.strata-rs}/bin/strata-agent-mcp "$out/bin/strata-agent-mcp" \
+  makeWrapper ${localPackages.strata-rs.crates.strata-agent}/bin/strata-agent-mcp "$out/bin/strata-agent-mcp" \
     --set STRATA_TOOL_PATH "${toolPath}" \
     --set STRATA_AGENT_BASH "${pkgs.bash}/bin/bash" \
     --set STRATA_AGENT_RG "${pkgs.ripgrep}/bin/rg" \
     --set STRATA_ASKPASS_BIN "$out/bin/strata-agent-askpass"
-  makeWrapper ${localPackages.strata-rs}/bin/strata-agent-workspace "$out/bin/strata-agent-workspace" \
+  makeWrapper ${localPackages.strata-rs.crates.strata-agent}/bin/strata-agent-workspace "$out/bin/strata-agent-workspace" \
     --set STRATA_TOOL_PATH "${toolPath}" \
     --set STRATA_AGENT_BASH "${pkgs.bash}/bin/bash" \
     --set STRATA_AGENT_RG "${pkgs.ripgrep}/bin/rg" \

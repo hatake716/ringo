@@ -43,10 +43,11 @@
       hostOut = hostBuilder.mkHost ({ hostDir = ./.; } // devHost);
       spConfig = hostOut.nixosConfigurations.ringo-sp;
       standardPureConfig = hostOut.nixosConfigurations.ringo-8gb;
+      standalonePkgs = hostBuilder.mkStandalonePkgs "x86_64-linux";
       kernelPkgs = hostBuilder.kernelPkgs;
       mkOverlay = hostBuilder.mkOverlay;
-      ringoUiAssets = import ./desktop/ringo/ui/assets.nix { pkgs = standardPureConfig.pkgs; };
-      ringoThemeAssets = import ./desktop/ringo/ui/theme-assets.nix { pkgs = standardPureConfig.pkgs; };
+      ringoUiAssets = import ./desktop/ringo/ui/assets.nix { pkgs = standalonePkgs; };
+      ringoThemeAssets = import ./desktop/ringo/ui/theme-assets.nix { pkgs = standalonePkgs; };
 
       ringo8gbInstalledUefiJp = hostBuilder.mkInstalledRef {
         overrides = {
@@ -177,36 +178,40 @@
           default = self.nixosModules.ringo;
         };
 
-      # ホストの最終 pkgs を使い、個別ビルドもシステムと同じ overlay / runtime にする。
-      packages.x86_64-linux = spConfig.pkgs.localPackages // {
+      # フル NixOS モジュール評価を回避した standalonePkgs を使い、個別ビルド・評価を高速化する。
+      # overlays と config はホスト構成と同一のため drvPath は一致する。
+      packages.x86_64-linux = standalonePkgs.localPackages // {
         installer-iso = installerConfig.config.system.build.isoImage;
       };
 
-      legacyPackages.x86_64-linux.cacheExtras = {
-        gnustep-base = standardPureConfig.pkgs.gnustep-base;
-        unar = standardPureConfig.pkgs.unar;
-        python3-hid-parser = standardPureConfig.pkgs.python3Packages.hid-parser;
-        solaar = standardPureConfig.pkgs.solaar;
-        python314-doc = standardPureConfig.pkgs.python314.doc;
-        whitesur-icon-theme = standardPureConfig.pkgs.whitesur-icon-theme;
-        librepods = standardPureConfig.pkgs.librepods;
-        opencode = spConfig.pkgs.opencode;
-        opencode-desktop = spConfig.pkgs.opencode-desktop;
-        ringo-desktop-artwork = ringoUiAssets.artwork;
-        ringo-base-themes = ringoUiAssets.themes;
-        ringo-default-wallpapers = ringoUiAssets.wallpapers;
-        ringo-accent-assets = ringoThemeAssets.accentAssets;
-        ringo-gtk-themes = ringoThemeAssets.ringoGtkThemes;
+      legacyPackages.x86_64-linux = {
+        linux-ringo-dev = standalonePkgs.localPackages.linux-ringo.passthru.dev;
+        cacheExtras = {
+          gnustep-base = standalonePkgs.gnustep-base;
+          unar = standalonePkgs.unar;
+          python3-hid-parser = standalonePkgs.python3Packages.hid-parser;
+          solaar = standalonePkgs.solaar;
+          python314-doc = standalonePkgs.python314.doc;
+          whitesur-icon-theme = standalonePkgs.whitesur-icon-theme;
+          librepods = standalonePkgs.librepods;
+          opencode = standalonePkgs.opencode;
+          opencode-desktop = standalonePkgs.opencode-desktop;
+          ringo-desktop-artwork = ringoUiAssets.artwork;
+          ringo-base-themes = ringoUiAssets.themes;
+          ringo-default-wallpapers = ringoUiAssets.wallpapers;
+          ringo-accent-assets = ringoThemeAssets.accentAssets;
+          ringo-gtk-themes = ringoThemeAssets.ringoGtkThemes;
+        };
       };
 
       checks.x86_64-linux = import ./pkgs/lib/checks.nix {
-        pkgs = spConfig.pkgs;
+        pkgs = standalonePkgs;
         inherit (hostBuilder) mkHost;
       };
 
       devShells.x86_64-linux = {
-        default = spConfig.pkgs.mkShell {
-          packages = with spConfig.pkgs; [
+        default = standalonePkgs.mkShell {
+          packages = with standalonePkgs; [
             cargo
             rustc
             rust-analyzer
@@ -218,17 +223,25 @@
             localPackages.rnix
           ];
           shellHook = ''
-            export RUSTC_WRAPPER="${spConfig.pkgs.sccache}/bin/sccache"
+            export RUSTC_WRAPPER="${standalonePkgs.sccache}/bin/sccache"
           '';
         };
         kernel = kernelPkgs.mkShell {
           nativeBuildInputs =
-            (spConfig.pkgs.localPackages.linux-ringo.nativeBuildInputs or [ ])
+            (standalonePkgs.localPackages.linux-ringo.nativeBuildInputs or [ ])
             ++ [
               kernelPkgs.ccache
               kernelPkgs.zstd
               kernelPkgs.pahole
             ];
+          shellHook = ''
+            export CCACHE_DIR="''${XDG_CACHE_HOME:-$HOME/.cache}/ringo/kernel-ccache"
+            mkdir -p "$CCACHE_DIR"
+            ringo-kernel-dev-make() {
+              make -j"$(nproc)" LLVM=1 LLVM_IAS=1 CC="ccache clang" HOSTCC="ccache clang" "$@"
+            }
+            export -f ringo-kernel-dev-make
+          '';
         };
       };
 

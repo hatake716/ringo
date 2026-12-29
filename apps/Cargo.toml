@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
+    "cleanup-temp-rs",
     "elecom-mouse",
+    "package-update-rs",
     "steel-legend-rgb",
     "x-viewer-rs",
 ]
 exclude = [
-    "cleanup-temp-rs",
     "googlebook-vm-rs",
-    "package-update-rs",
     "ringo-installer-rs",
     "rnix-rs",
     "services-rs",

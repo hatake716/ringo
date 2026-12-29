@@ -4,6 +4,7 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use agent_memory_core::adapters::{self, project_key, SOURCE_ORDER};
+use agent_memory_core::github;
 use agent_memory_core::index::{load_config, Hit, Index, StoredDoc};
 use agent_memory_core::notes;
 use agent_memory_core::paths::{AppError, Paths};
@@ -361,6 +362,7 @@ fn tool_memory_save(args: &Value, paths: &Paths, agent: &str, cwd: &str) -> Resu
         writer,
         &corrects,
     )?;
+    github::trigger_auto_backup(paths, writer, &format!("save {}", res.id));
     Ok(format!("保存しました: {}", res.id))
 }
 
@@ -371,6 +373,7 @@ fn tool_memory_forget(args: &Value, paths: &Paths, agent: &str) -> Result<String
     let writer = if agent.is_empty() { "unknown" } else { agent };
     let _archived = notes::forget_note(paths, name, reason, writer)?;
     let stem = notes::normalize_name(name)?;
+    github::trigger_auto_backup(paths, writer, &format!("forget shared:{stem}"));
     Ok(format!("取り消しました: shared:{stem}"))
 }
 
@@ -662,5 +665,105 @@ mod tests {
         let (f2, m2) = read_next_message(&mut cursor).unwrap().unwrap();
         assert_eq!(f2, Framing::ContentLength);
         assert!(m2.contains("\"id\":1"));
+    }
+
+    struct SyncEnvGuard;
+    impl Drop for SyncEnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var("AGENT_MEMORY_SYNC_BACKUP");
+        }
+    }
+
+    #[test]
+    fn mcp_memory_save_and_forget_trigger_github_backup() {
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap();
+        std::env::set_var("AGENT_MEMORY_SYNC_BACKUP", "1");
+        let _env_reset = SyncEnvGuard;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        let st = std::process::Command::new("git")
+            .current_dir(&bare)
+            .args(["init", "--bare", "-b", "main"])
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let paths = Paths {
+            home: tmp.path().join("home"),
+            data: tmp.path().join("data"),
+            cache: tmp.path().join("cache"),
+        };
+        std::fs::create_dir_all(&paths.home).unwrap();
+        github::save_github_config(
+            &paths,
+            &github::GitHubBackupConfig {
+                enabled: true,
+                repo: bare.to_string_lossy().into_owned(),
+                branch: "main".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let saved = handle_message(
+            &json!({
+                "jsonrpc":"2.0",
+                "id":1,
+                "method":"tools/call",
+                "params":{
+                    "name":"memory_save",
+                    "arguments":{
+                        "name":"mcp-auto-backup",
+                        "description":"MCP 自動バックアップ試験",
+                        "body":"保存ごとに自動プッシュされること。"
+                    }
+                }
+            }),
+            &paths,
+            "antigravity",
+            "",
+        )
+        .unwrap();
+        assert!(!saved["result"].get("isError").and_then(|v| v.as_bool()).unwrap_or(false));
+
+        let tree1 = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["--git-dir", bare.to_str().unwrap(), "ls-tree", "-r", "--name-only", "main"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .into_owned();
+        assert!(tree1.contains("shared/notes/mcp-auto-backup.md"));
+
+        let forgot = handle_message(
+            &json!({
+                "jsonrpc":"2.0",
+                "id":2,
+                "method":"tools/call",
+                "params":{
+                    "name":"memory_forget",
+                    "arguments":{"name":"mcp-auto-backup","reason":"テスト完了"}
+                }
+            }),
+            &paths,
+            "antigravity",
+            "",
+        )
+        .unwrap();
+        assert!(!forgot["result"].get("isError").and_then(|v| v.as_bool()).unwrap_or(false));
+
+        let tree2 = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["--git-dir", bare.to_str().unwrap(), "ls-tree", "-r", "--name-only", "main"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .into_owned();
+        assert!(!tree2.contains("shared/notes/mcp-auto-backup.md"));
+        assert!(tree2.contains("shared/trash/mcp-auto-backup."));
     }
 }

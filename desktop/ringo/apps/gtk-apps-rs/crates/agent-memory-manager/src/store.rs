@@ -16,6 +16,10 @@ use crate::adapters::{
     parse_time, project_key, read_lossy, user_request_re, SOURCE_ORDER,
 };
 use crate::frontmatter::{dump, parse as parse_frontmatter, FmValue};
+use crate::github::{
+    self, GitHubBackupConfig, GitHubEnvInfo, GitHubSyncStatus, RestoreOptions, RestoreReport,
+    SyncOptions, SyncReport,
+};
 use crate::graph::{GraphBuildOptions, GraphData};
 use crate::index::{escape_like, load_config, parse_meta, Hit, Index, RefreshResult};
 use crate::install::{AgentStatus, Wiring, AGENTS};
@@ -628,6 +632,31 @@ impl MemoryStore {
         corrects: &[String],
         original_stem: Option<&str>,
     ) -> Result<crate::notes::SaveNoteResult, AppError> {
+        self.save_shared_note_inner(
+            name,
+            description,
+            body,
+            note_type,
+            project,
+            agent,
+            corrects,
+            original_stem,
+            true,
+        )
+    }
+
+    fn save_shared_note_inner(
+        &self,
+        name: &str,
+        description: &str,
+        body: &str,
+        note_type: &str,
+        project: &str,
+        agent: &str,
+        corrects: &[String],
+        original_stem: Option<&str>,
+        trigger_backup: bool,
+    ) -> Result<crate::notes::SaveNoteResult, AppError> {
         let res = save_note(
             &self.paths,
             name,
@@ -654,6 +683,9 @@ impl MemoryStore {
             }
         }
         let _ = self.refresh_index(false);
+        if trigger_backup {
+            github::trigger_auto_backup(&self.paths, agent, &format!("save {}", res.id));
+        }
         Ok(res)
     }
 
@@ -699,6 +731,8 @@ impl MemoryStore {
     pub fn forget_shared_note(&self, name: &str, reason: &str, agent: &str) -> Result<PathBuf, AppError> {
         let res = forget_note(&self.paths, name, reason, agent)?;
         let _ = self.refresh_index(false);
+        let stem = normalize_name(name).unwrap_or_else(|_| name.to_string());
+        github::trigger_auto_backup(&self.paths, agent, &format!("forget shared:{stem}"));
         Ok(res)
     }
 
@@ -828,7 +862,9 @@ impl MemoryStore {
             .filter(|s| !s.is_empty())
             .unwrap_or("user");
         let corrects = meta.get("corrects").map(|v| v.as_string_list()).unwrap_or_default();
-        self.save_shared_note(&stem, &description, &body, note_type, project, agent, &corrects, None)
+        let res = self.save_shared_note_inner(&stem, &description, &body, note_type, project, agent, &corrects, None, false)?;
+        github::trigger_auto_backup(&self.paths, "history-restore", &format!("履歴から復元 {}", res.id));
+        Ok(res)
     }
 
     pub fn delete_history_file(&self, history_path: &Path) -> Result<(), AppError> {
@@ -843,6 +879,7 @@ impl MemoryStore {
             )));
         }
         fs::remove_file(&target)?;
+        github::trigger_auto_backup(&self.paths, "history-delete", "変更履歴を削除");
         Ok(())
     }
 
@@ -959,7 +996,7 @@ impl MemoryStore {
             .filter(|s| !s.is_empty())
             .unwrap_or("user");
         let corrects = meta.get("corrects").map(|v| v.as_string_list()).unwrap_or_default();
-        let res = self.save_shared_note(&stem, &description, &body, note_type, project, agent, &corrects, None)?;
+        let res = self.save_shared_note_inner(&stem, &description, &body, note_type, project, agent, &corrects, None, false)?;
 
         let orig_created = md.and_then(|m| m.get_str("created")).filter(|s| !s.is_empty());
         let orig_created_by = md.and_then(|m| m.get_str("created_by")).filter(|s| !s.is_empty());
@@ -979,6 +1016,7 @@ impl MemoryStore {
         }
         let _ = fs::remove_file(&target);
         let _ = self.refresh_index(false);
+        github::trigger_auto_backup(&self.paths, "trash-restore", &format!("ゴミ箱から復元 {}", res.id));
         Ok(res)
     }
 
@@ -994,6 +1032,7 @@ impl MemoryStore {
             )));
         }
         fs::remove_file(&target)?;
+        github::trigger_auto_backup(&self.paths, "trash-delete", "ゴミ箱のファイルを削除");
         Ok(())
     }
 
@@ -1083,6 +1122,7 @@ impl MemoryStore {
             + "\n";
         atomic_write_text(&self.paths.config(), &text, 0o600)?;
         let _ = self.refresh_index(true);
+        github::trigger_auto_backup(&self.paths, "config", "除外設定 config.json の更新");
         Ok(self.get_config())
     }
 
@@ -1097,6 +1137,7 @@ impl MemoryStore {
             }
         }
         let _ = self.refresh_index(true);
+        github::trigger_auto_backup(&self.paths, "config", "除外設定 config.json のリセット");
         Ok(self.get_config())
     }
 
@@ -1253,6 +1294,14 @@ impl MemoryStore {
         }
         let content = read_lossy(&target)?;
         atomic_write_text(&dest, &content, 0o600)?;
+        if dest == self.paths.config() || self.is_allowed_md_path(&dest) {
+            let _ = self.refresh_index(dest == self.paths.config());
+            github::trigger_auto_backup(
+                &self.paths,
+                "backup-restore",
+                &format!("バックアップから復元 ({agent})"),
+            );
+        }
         Ok(dest)
     }
 
@@ -1376,7 +1425,80 @@ impl MemoryStore {
         bundle: &crate::transfer::ExportBundle,
         opts: &crate::transfer::ImportOptions,
     ) -> Result<crate::transfer::ImportReport, AppError> {
-        crate::transfer::import_bundle(&self.paths, bundle, opts)
+        let rep = crate::transfer::import_bundle(&self.paths, bundle, opts)?;
+        if !opts.dry_run {
+            let changed = rep.notes.added
+                + rep.notes.overwritten
+                + rep.notes.renamed
+                + rep.history.added
+                + rep.history.overwritten
+                + rep.history.renamed
+                + rep.trash.added
+                + rep.trash.overwritten
+                + rep.trash.renamed
+                + usize::from(rep.config == crate::transfer::ConfigImportStatus::Imported);
+            if changed > 0 {
+                github::trigger_auto_backup(&self.paths, "import", "JSON インポート");
+            }
+        }
+        Ok(rep)
+    }
+
+    pub fn get_github_config(&self) -> Result<GitHubBackupConfig, AppError> {
+        github::load_github_config(&self.paths)
+    }
+
+    pub fn save_github_config(&self, cfg: &GitHubBackupConfig) -> Result<GitHubBackupConfig, AppError> {
+        github::save_github_config(&self.paths, cfg)
+    }
+
+    pub fn remove_github_config(&self) -> Result<(), AppError> {
+        github::remove_github_config(&self.paths)
+    }
+
+    pub fn get_github_status(&self) -> GitHubSyncStatus {
+        github::read_github_status(&self.paths)
+    }
+
+    pub fn get_github_env(&self, cfg: Option<&GitHubBackupConfig>) -> GitHubEnvInfo {
+        github::check_github_env(&self.paths, cfg)
+    }
+
+    pub fn get_github_log(&self, limit: usize) -> Vec<String> {
+        github::read_github_log(&self.paths, limit)
+    }
+
+    pub fn sync_github_now(
+        &self,
+        push: bool,
+        trigger: &str,
+        reason: &str,
+    ) -> Result<SyncReport, AppError> {
+        github::sync_with_lock(
+            &self.paths,
+            &SyncOptions {
+                push,
+                background: false,
+                trigger: trigger.to_string(),
+                reason: reason.to_string(),
+            },
+        )
+    }
+
+    pub fn restore_from_github(&self, opts: &RestoreOptions) -> Result<RestoreReport, AppError> {
+        github::restore_from_github(&self.paths, opts)
+    }
+
+    pub fn create_private_github_repo(
+        &self,
+        name: &str,
+        description: &str,
+    ) -> Result<(String, String), AppError> {
+        github::create_private_repo(name, description)
+    }
+
+    pub fn trigger_github_auto_backup(&self, trigger: &str, reason: &str) {
+        github::trigger_auto_backup(&self.paths, trigger, reason);
     }
 
     fn allowed_md_roots(&self) -> Vec<PathBuf> {
@@ -1635,6 +1757,7 @@ impl MemoryStore {
             }
         }
         let _ = self.refresh_index(false);
+        github::trigger_auto_backup(&self.paths, "claude-edit", &format!("Claude 記憶の更新 ({slug})"));
         Ok(target)
     }
 
@@ -1917,6 +2040,8 @@ impl MemoryStore {
         let _ = self.backup_file_before_edit("markdown", &resolved)?;
         atomic_write_text(&resolved, &content, 0o600)?;
         let _ = self.refresh_index(false);
+        let fname = resolved.file_name().and_then(|s| s.to_str()).unwrap_or("note.md");
+        github::trigger_auto_backup(&self.paths, "markdown-edit", &format!("Markdown 記憶の更新 ({fname})"));
         Ok(resolved)
     }
 
@@ -1936,6 +2061,8 @@ impl MemoryStore {
         let _ = self.backup_file_before_edit("markdown", &resolved)?;
         fs::remove_file(&resolved)?;
         let _ = self.refresh_index(false);
+        let fname = resolved.file_name().and_then(|s| s.to_str()).unwrap_or("note.md");
+        github::trigger_auto_backup(&self.paths, "markdown-delete", &format!("Markdown 記憶の削除 ({fname})"));
         Ok(())
     }
 
@@ -2414,5 +2541,95 @@ mod tests {
         let restored = dst.get_config();
         assert!(restored.exclude_sources.is_empty());
         assert_eq!(restored.exclude_projects, vec!["/tmp/local-only"]);
+    }
+
+    struct SyncBackupEnvGuard;
+    impl Drop for SyncBackupEnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var("AGENT_MEMORY_SYNC_BACKUP");
+        }
+    }
+
+    #[test]
+    fn store_github_backup_auto_sync_and_restore() {
+        static STORE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = STORE_ENV_LOCK.lock().unwrap();
+        std::env::set_var("AGENT_MEMORY_SYNC_BACKUP", "1");
+        let _env_reset = SyncBackupEnvGuard;
+
+        let (tmp_bare, _) = make_store();
+        let bare = tmp_bare.path().join("remote.git");
+        fs::create_dir_all(&bare).unwrap();
+        let ok = std::process::Command::new("git")
+            .current_dir(&bare)
+            .args(["init", "--bare", "-b", "main"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+
+        let (_t1, src) = make_store();
+        let (_t2, dst) = make_store();
+
+        src.save_github_config(&GitHubBackupConfig {
+            enabled: true,
+            repo: bare.to_string_lossy().into_owned(),
+            branch: "main".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        src.save_shared_note(
+            "gui-gh-note",
+            "GUI GitHub 連携確認",
+            "GUI ストアからの自動バックアップ検証。",
+            "project",
+            "/etc/nixos",
+            "user",
+            &[],
+            None,
+        )
+        .unwrap();
+
+        src.save_claude_file(
+            "-etc-nixos",
+            "gui-claude",
+            None,
+            "gui-claude",
+            "Claude MD 確認",
+            "project",
+            "Claude 側のテスト本文",
+            false,
+        )
+        .unwrap();
+
+        let st = src.get_github_status();
+        assert_eq!(st.last_status, "ok");
+        assert_eq!(st.pending_commits, 0);
+        assert!(!src.get_github_log(10).is_empty());
+
+        let tree = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["--git-dir", bare.to_str().unwrap(), "ls-tree", "-r", "--name-only", "main"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .into_owned();
+        assert!(tree.contains("shared/notes/gui-gh-note.md"));
+        assert!(tree.contains("tools/claude/-etc-nixos/memory/gui-claude.md"));
+
+        dst.save_github_config(&GitHubBackupConfig {
+            enabled: true,
+            repo: bare.to_string_lossy().into_owned(),
+            branch: "main".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let rep = dst.restore_from_github(&RestoreOptions::default()).unwrap();
+        assert_eq!(rep.shared_notes.added, 1);
+        assert_eq!(rep.claude.added, 1);
+        assert!(dst.paths.notes().join("gui-gh-note.md").is_file());
+        assert!(dst.paths.home.join(".claude/projects/-etc-nixos/memory/gui-claude.md").is_file());
     }
 }

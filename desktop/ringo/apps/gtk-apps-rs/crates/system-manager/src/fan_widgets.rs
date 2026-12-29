@@ -7,6 +7,8 @@ use std::rc::Rc;
 use adw::prelude::*;
 use app_common::{clear_box, make_box, make_label};
 
+use crate::scale::scaled_i32;
+
 #[derive(Clone)]
 pub struct Sparkline {
     pub widget: gtk::DrawingArea,
@@ -16,7 +18,7 @@ pub struct Sparkline {
 impl Sparkline {
     pub fn new() -> Self {
         let widget = gtk::DrawingArea::builder()
-            .content_width(220)
+            .content_width(0)
             .content_height(52)
             .hexpand(true)
             .build();
@@ -27,6 +29,13 @@ impl Sparkline {
             Self::draw(w, cr, width, height, &vals_c.borrow());
         });
         Self { widget, values }
+    }
+
+    pub fn set_scale(&self, scale: f64) {
+        let target = scaled_i32(52, scale, 34);
+        if self.widget.content_height() != target {
+            self.widget.set_content_height(target);
+        }
     }
 
     pub fn set_values(&self, vals: &[Option<f64>]) {
@@ -147,7 +156,7 @@ impl CurveEditor {
         let widget = make_box(true, 10, "");
         let plot_frame = make_box(true, 0, "sm-plot-frame");
         let plot = gtk::DrawingArea::builder()
-            .content_width(600)
+            .content_width(0)
             .content_height(250)
             .hexpand(true)
             .build();
@@ -441,9 +450,17 @@ impl CurveEditor {
         (mn, mx)
     }
 
+    fn plot_margins(w: f64, h: f64) -> (f64, f64, f64, f64) {
+        if w < 360.0 || h < 200.0 {
+            (36.0, 12.0, 14.0, 32.0)
+        } else {
+            (45.0, 16.0, 18.0, 38.0)
+        }
+    }
+
     fn xy(&self, temp: f64, duty: f64, w: f64, h: f64) -> Option<(f64, f64)> {
         let (mn, mx) = self.bounds();
-        let (l, r, t, b) = (45.0, 16.0, 18.0, 38.0);
+        let (l, r, t, b) = Self::plot_margins(w, h);
         let pw = w - l - r;
         let ph = h - t - b;
         if pw <= 0.0 || ph <= 0.0 {
@@ -456,7 +473,7 @@ impl CurveEditor {
 
     fn value_at(&self, x: f64, y: f64, w: f64, h: f64) -> Option<(f64, f64)> {
         let (mn, mx) = self.bounds();
-        let (l, r, t, b) = (45.0, 16.0, 18.0, 38.0);
+        let (l, r, t, b) = Self::plot_margins(w, h);
         let pw = w - l - r;
         let ph = h - t - b;
         if pw <= 0.0 || ph <= 0.0 {
@@ -488,7 +505,8 @@ impl CurveEditor {
     fn on_click(self: &Rc<Self>, gesture: &gtk::GestureClick, x: f64, y: f64) {
         let w = self.plot.width() as f64;
         let h = self.plot.height() as f64;
-        if x < 45.0 || x > w - 16.0 || y < 18.0 || y > h - 38.0 {
+        let (l, r, t, b) = Self::plot_margins(w, h);
+        if x < l || x > w - r || y < t || y > h - b {
             return;
         }
         let idx = self.nearest(x, y);
@@ -515,11 +533,12 @@ impl CurveEditor {
         };
         let w = self.plot.width() as f64;
         let h = self.plot.height() as f64;
+        let (l, r, t, b) = Self::plot_margins(w, h);
         let (ox, oy) = self.drag_origin.get();
-        let nx = (ox + dx).clamp(45.0, w - 16.0);
-        let ny = (oy + dy).clamp(18.0, h - 38.0);
-        if let Some((t, d)) = self.value_at(nx, ny, w, h) {
-            self.move_point(idx, t, d);
+        let nx = (ox + dx).clamp(l, w - r);
+        let ny = (oy + dy).clamp(t, h - b);
+        if let Some((t_val, d)) = self.value_at(nx, ny, w, h) {
+            self.move_point(idx, t_val, d);
         }
     }
 
@@ -530,7 +549,7 @@ impl CurveEditor {
         let w = width as f64;
         let h = height as f64;
         let (mn, mx) = self.bounds();
-        let (l, r, t, b) = (45.0, 16.0, 18.0, 38.0);
+        let (l, r, t, b) = Self::plot_margins(w, h);
         let pw = w - l - r;
         let ph = h - t - b;
         if pw <= 0.0 || ph <= 0.0 {
@@ -555,27 +574,34 @@ impl CurveEditor {
         let _ = cr.stroke();
 
         cr.select_font_face("Geist", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
-        cr.set_font_size(10.5);
+        let font_size = if pw < 280.0 || ph < 150.0 { 9.5 } else { 10.5 };
+        cr.set_font_size(font_size);
         cr.set_source_rgba(fg.red() as f64, fg.green() as f64, fg.blue() as f64, 0.62);
         cr.set_line_width(1.0);
+        let temp_label_step = if pw < 280.0 { 20 } else { 10 };
+        let duty_label_step = if ph < 150.0 { 20 } else { 10 };
         for temp in (20..=90).step_by(10) {
             let x = l + (temp as f64 - mn) / (mx - mn) * pw;
             cr.move_to(x, t + ph);
             cr.line_to(x, t + ph + 4.0);
-            cr.move_to(x - 8.0, t + ph + 16.0);
-            let _ = cr.show_text(&temp.to_string());
+            if (temp - 20) % temp_label_step == 0 {
+                cr.move_to(x - 7.0, t + ph + 14.0);
+                let _ = cr.show_text(&temp.to_string());
+            }
         }
         for duty in (30..=100).step_by(10) {
             let y = t + (100.0 - duty as f64) / 70.0 * ph;
             cr.move_to(l - 4.0, y);
             cr.line_to(l, y);
-            cr.move_to(l - 27.0, y + 4.0);
-            let _ = cr.show_text(&duty.to_string());
+            if duty_label_step == 10 || duty % 20 == 0 {
+                cr.move_to((l - 26.0).max(2.0), y + 3.5);
+                let _ = cr.show_text(&duty.to_string());
+            }
         }
         let _ = cr.stroke();
-        cr.move_to(l + pw / 2.0 - 6.0, h - 6.0);
+        cr.move_to(l + pw / 2.0 - 6.0, h - 5.0);
         let _ = cr.show_text("°C");
-        cr.move_to(6.0, t + ph / 2.0 + 4.0);
+        cr.move_to(4.0, t + ph / 2.0 + 4.0);
         let _ = cr.show_text("%");
 
         let pts = self.points.borrow();

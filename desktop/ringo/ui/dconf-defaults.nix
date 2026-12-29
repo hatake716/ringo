@@ -91,6 +91,8 @@ in
   "org/ringo/shell/extensions/desktop/widgets" = {
     auto-align = true;
     layout = ''[{"id":"world-clock-default","type":"world-clock","size":"medium","monitor":0,"x":0.0,"y":0.0},{"id":"clock-default","type":"clock","size":"small","monitor":0,"x":0.0,"y":0.23499361430395913},{"id":"calendar-default","type":"calendar","size":"small","monitor":0,"x":0.0,"y":0.46998722860791825},{"id":"weather-default","type":"weather","size":"small","monitor":0,"x":0.0,"y":0.7049808429118773},{"id":"app-launcher-default","type":"app-launcher","size":"custom","monitor":0,"x":1.0,"y":0.0,"width":756.0,"height":368.0}]'';
+    stock-symbols = [ "^N225" "USDJPY=X" "BTC-JPY" ];
+    ai-agents = [ "antigravity-gemini" "codex" "claude-code" "antigravity-3p" ];
     world-zones = [ "Asia/Tokyo" "Europe/London" "America/New_York" ];
   };
   "org/ringo/shell/extensions/dock" = {

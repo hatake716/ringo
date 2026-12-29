@@ -6,7 +6,8 @@
     <key name="reminders" type="s"><default>'[]'</default><summary>Local reminders, stored only on this computer</summary></key>
     <key name="photos-directory" type="s"><default>''</default><summary>Photo directory; empty uses the Pictures directory</summary></key>
     <key name="world-zones" type="as"><default>['Asia/Tokyo', 'Europe/London', 'America/New_York']</default><summary>IANA time zones for the world clock</summary></key>
-    <key name="stock-symbols" type="as"><default>['AAPL', '^N225']</default><summary>Up to five Yahoo Finance stock or index symbols</summary></key>
+    <key name="stock-symbols" type="as"><default>['^N225', 'USDJPY=X', 'BTC-JPY']</default><summary>Up to six Yahoo Finance market symbols (indices, FX, crypto, or tickers)</summary></key>
+    <key name="ai-agents" type="as"><default>['antigravity-gemini', 'codex', 'claude-code', 'antigravity-3p']</default><summary>Up to five AI agents shown in the AI quota desktop widget</summary></key>
     <key name="subdue-when-focused" type="b"><default>true</default><summary>Subdue widgets when an application has focus</summary></key>
     <key name="auto-align" type="b"><default>true</default><summary>Automatically align desktop widgets on a grid</summary></key>
   </schema>

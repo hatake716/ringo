@@ -18,6 +18,7 @@ mod notifications;
 mod power;
 mod printers;
 mod schema;
+mod screen_time;
 mod software_update;
 mod sound;
 mod sp_mode;

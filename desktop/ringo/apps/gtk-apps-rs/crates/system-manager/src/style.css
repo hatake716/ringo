@@ -547,6 +547,10 @@ window.system-manager:backdrop list.sm-sidebar-list > row.sm-sidebar-row:selecte
   border-radius: 8px;
 }
 
+.system-manager .sm-icon-badge image {
+  -gtk-icon-size: 16px;
+}
+
 .system-manager .sm-icon-badge.accent {
   background-color: color-mix(in srgb, var(--sm-accent) 15%, transparent);
   color: var(--sm-accent-text);

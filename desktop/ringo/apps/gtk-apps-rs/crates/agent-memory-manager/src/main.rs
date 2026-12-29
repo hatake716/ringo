@@ -1,7 +1,7 @@
 //! AI 共有記憶管理 (`agent-memory-manager`) のエントリポイント。
 
 pub use agent_memory_core::{
-    adapters, frontmatter, graph, index, install, notes, paths, query, scrub, transfer,
+    adapters, frontmatter, github, graph, index, install, notes, paths, query, scrub, transfer,
 };
 mod graph_sim;
 mod graph_view;
@@ -16,14 +16,16 @@ const VERSION: &str = "1.0.0";
 
 fn print_help() {
     println!(
-        "usage: agent-memory-manager [--help] [--version] [--self-check] [--stats] [--smoke-test]\n\n\
+        "usage: agent-memory-manager [--help] [--version] [--self-check] [--stats] [--smoke-test] [--graph] [--focus ID]\n\n\
          Claude Code・Codex・OpenCode・Antigravity の共有記憶と各ツールの記憶を閲覧・編集するデスクトップアプリ\n\n\
          options:\n\
            --help         このヘルプを表示して終了\n\
            --version      バージョンを表示して終了\n\
            --self-check   ウィンドウを開かずに CSS・アイコン・データ層の健全性を検査する\n\
            --stats        記憶データと索引の統計を JSON で出力して終了する\n\
-           --smoke-test   全画面を構築・巡回して自動終了するスモークテストを実行する"
+           --smoke-test   全画面を構築・巡回して自動終了するスモークテストを実行する\n\
+           --graph        起動時に共有記憶グラフページを開く\n\
+           --focus ID     共有記憶グラフで指定ノード ID にフォーカスする（--graph を暗黙指定）"
     );
 }
 
@@ -49,8 +51,12 @@ fn run_self_check() -> i32 {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut smoke_test = false;
+    let mut start_graph = false;
+    let mut focus_doc_id: Option<String> = None;
 
-    for arg in &args {
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = &args[idx];
         match arg.as_str() {
             "-h" | "--help" => {
                 print_help();
@@ -86,14 +92,40 @@ fn main() -> ExitCode {
             "--smoke-test" => {
                 smoke_test = true;
             }
+            "--graph" => {
+                start_graph = true;
+            }
+            "--focus" => {
+                let Some(id) = args.get(idx + 1) else {
+                    eprintln!("--focus requires a node document ID");
+                    return ExitCode::from(2);
+                };
+                if id.is_empty() {
+                    eprintln!("--focus requires a non-empty node document ID");
+                    return ExitCode::from(2);
+                }
+                start_graph = true;
+                focus_doc_id = Some(id.clone());
+                idx += 1;
+            }
             other => {
-                eprintln!("unknown option: {other}");
-                return ExitCode::from(2);
+                if let Some(id) = other.strip_prefix("--focus=") {
+                    if id.is_empty() {
+                        eprintln!("--focus requires a non-empty node document ID");
+                        return ExitCode::from(2);
+                    }
+                    start_graph = true;
+                    focus_doc_id = Some(id.to_string());
+                } else {
+                    eprintln!("unknown option: {other}");
+                    return ExitCode::from(2);
+                }
             }
         }
+        idx += 1;
     }
 
-    let code = window::build_and_run(smoke_test);
+    let code = window::build_and_run(smoke_test, start_graph, focus_doc_id);
     if code == 0 {
         ExitCode::SUCCESS
     } else {

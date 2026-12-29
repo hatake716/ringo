@@ -22,11 +22,11 @@ pkgs.stdenvNoCC.mkDerivation {
       "$out/share/applications" \
       "$out/share/icons/hicolor/scalable/apps"
 
-    makeWrapper "${localPackages.services-rs}/bin/kdeconnectd-bin" "$out/bin/kdeconnectd" \
+    makeWrapper "${localPackages.services-rs.groups.kdeconnect}/bin/kdeconnectd-bin" "$out/bin/kdeconnectd" \
       --set KDECONNECT_SSHFS_BIN "${lib.getExe pkgs.sshfs}" \
       --prefix PATH : "${lib.makeBinPath [ pkgs.sshfs pkgs.xdg-utils ]}"
 
-    ln -s "${localPackages.services-rs}/bin/kdeconnect-cli-bin" "$out/bin/kdeconnect-cli"
+    ln -s "${localPackages.services-rs.groups.kdeconnect}/bin/kdeconnect-cli-bin" "$out/bin/kdeconnect-cli"
 
     cat > "$out/share/dbus-1/services/org.kde.kdeconnect.service" <<EOF
 [D-BUS Service]
@@ -64,7 +64,7 @@ EOF
   installCheckPhase = ''
     runHook preInstallCheck
     for bin in kdeconnectd-bin kdeconnect-cli-bin; do
-      if ${pkgs.glibc.bin}/bin/ldd "${localPackages.services-rs}/bin/$bin" | grep -qiE 'libQt6|libgtk'; then
+      if ${pkgs.glibc.bin}/bin/ldd "${localPackages.services-rs.groups.kdeconnect}/bin/$bin" | grep -qiE 'libQt6|libgtk'; then
         echo "$bin must not link Qt6 or GTK" >&2
         exit 1
       fi
@@ -76,6 +76,10 @@ EOF
     "$out/bin/kdeconnectd" --self-check
     runHook postInstallCheck
   '';
+
+  passthru = {
+    tests = localPackages.services-rs.groups.kdeconnect.tests or { };
+  };
 
   meta = {
     description = "KDE Connect daemon and CLI implemented in Rust without Qt or GTK";

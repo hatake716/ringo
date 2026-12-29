@@ -9,13 +9,16 @@ use gtk::gdk;
 use gtk::gio;
 use gtk::glib;
 use gtk::pango;
+use serde_json::{Map, Value};
 
 use crate::artwork::ArtSubject;
 use crate::context::{AppContext, NavParams};
 use crate::protocol::{
     is_spotify_owner_premium_required, public_playlist_key, PlaylistInfo, SPOTIFY_OWNER_PREMIUM,
 };
+use crate::soloist_setup;
 use crate::widgets::{make_label, Artwork};
+use crate::youtube_account;
 
 const FIXED_ITEMS: &[(&str, &str, &str, &str)] = &[
     ("search", "検索", "music-search-symbolic", ""),
@@ -78,6 +81,10 @@ struct SidebarInner {
     spotify_blocked: bool,
     on_select: Rc<dyn Fn(&str, NavParams)>,
     status_provider_label: gtk::Label,
+    settings_btn: gtk::Button,
+    sp_dot: gtk::Box,
+    yt_dot: gtk::Box,
+    dots_token: u64,
 }
 
 #[derive(Clone)]
@@ -112,8 +119,13 @@ impl Sidebar {
         scroller.set_child(Some(&list));
         view.set_content(Some(&scroller));
 
+        let footer = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        footer.add_css_class("music-sidebar-footer");
+        let (settings_btn, sp_dot, yt_dot) = build_settings_button();
         let (status_btn, status_provider_label) = build_status_button(&ctx);
-        view.add_bottom_bar(&status_btn);
+        footer.append(&settings_btn);
+        footer.append(&status_btn);
+        view.add_bottom_bar(&footer);
 
         let mut fixed_rows = Vec::new();
         let mut prev_sec = "";
@@ -150,6 +162,10 @@ impl Sidebar {
             spotify_blocked: false,
             on_select: Rc::new(on_select),
             status_provider_label,
+            settings_btn: settings_btn.clone(),
+            sp_dot,
+            yt_dot,
+            dots_token: 0,
         }));
 
         let sb = Self {
@@ -163,6 +179,13 @@ impl Sidebar {
             let sb_c = sb.clone();
             list.connect_row_activated(move |_, row| {
                 sb_c.on_row_activated(row);
+            });
+        }
+        {
+            let sb_c = sb.clone();
+            settings_btn.connect_clicked(move |_| {
+                let on_select = Rc::clone(&sb_c.inner.borrow().on_select);
+                on_select("settings", NavParams::default());
             });
         }
 
@@ -246,7 +269,16 @@ impl Sidebar {
         }
         {
             let sb_c = sb.clone();
+            ctx.connect_youtube_playlists_changed(move || sb_c.rebuild_playlists());
+        }
+        {
+            let sb_c = sb.clone();
+            ctx.connect_integrations_changed(move || sb_c.refresh_integration_dots());
+        }
+        {
+            let sb_c = sb.clone();
             ctx.store().connect_connection_changed(move || {
+                sb_c.refresh_integration_dots();
                 if sb_c.inner.borrow().ctx.store().connected() {
                     sb_c.refresh();
                 } else {
@@ -262,6 +294,7 @@ impl Sidebar {
         }
 
         sb.rebuild_playlists();
+        sb.refresh_integration_dots();
         if ctx.store().connected() {
             sb.refresh();
         }
@@ -269,24 +302,161 @@ impl Sidebar {
     }
 
     pub fn select_key(&self, key: Option<&str>) {
-        let (list, found) = {
+        let is_settings = key == Some("settings");
+        let (list, settings_btn, found) = {
             let mut b = self.inner.borrow_mut();
             b.selected_key = key.map(String::from);
-            let found = key.and_then(|k| {
-                b.fixed_rows
-                    .iter()
-                    .chain(b.playlist_rows.iter())
-                    .find(|m| m.key == k)
-                    .map(|m| m.row.clone())
-            });
-            (b.list.clone(), found)
+            let found = if is_settings {
+                None
+            } else {
+                key.and_then(|k| {
+                    b.fixed_rows
+                        .iter()
+                        .chain(b.playlist_rows.iter())
+                        .find(|m| m.key == k)
+                        .map(|m| m.row.clone())
+                })
+            };
+            (b.list.clone(), b.settings_btn.clone(), found)
         };
         self.syncing.set(true);
-        match found {
-            Some(row) => list.select_row(Some(&row)),
-            None => list.unselect_all(),
+        if is_settings {
+            settings_btn.add_css_class("selected");
+            list.unselect_all();
+        } else {
+            settings_btn.remove_css_class("selected");
+            match found {
+                Some(row) => list.select_row(Some(&row)),
+                None => list.unselect_all(),
+            }
         }
         self.syncing.set(false);
+    }
+
+    pub fn refresh_integration_dots(&self) {
+        let apply_dots = |sp_dot: &gtk::Box,
+                          yt_dot: &gtk::Box,
+                          settings_btn: &gtk::Button,
+                          sp_state: &str,
+                          yt_state: &str,
+                          sp_tip: &str,
+                          yt_tip: &str| {
+            for cls in ["ok", "warn", "off"] {
+                if cls == sp_state {
+                    sp_dot.add_css_class(cls);
+                } else {
+                    sp_dot.remove_css_class(cls);
+                }
+                if cls == yt_state {
+                    yt_dot.add_css_class(cls);
+                } else {
+                    yt_dot.remove_css_class(cls);
+                }
+            }
+            settings_btn.set_tooltip_text(Some(&format!(
+                "サービス連携・設定（Spotify: {sp_tip} / YouTube Music: {yt_tip}）"
+            )));
+        };
+
+        let sol = soloist_setup::status();
+        let yt_conn = youtube_account::is_connected();
+        let (ctx, sp_dot, yt_dot, settings_btn, tok) = {
+            let mut b = self.inner.borrow_mut();
+            b.dots_token += 1;
+            (
+                b.ctx.clone(),
+                b.sp_dot.clone(),
+                b.yt_dot.clone(),
+                b.settings_btn.clone(),
+                b.dots_token,
+            )
+        };
+
+        let init_sp = if sol.paired {
+            "warn"
+        } else if sol.has_api_key {
+            "warn"
+        } else {
+            "off"
+        };
+        let init_yt = if yt_conn { "ok" } else { "off" };
+        apply_dots(
+            &sp_dot,
+            &yt_dot,
+            &settings_btn,
+            init_sp,
+            init_yt,
+            if sol.paired { "再生接続済み" } else { "未確認" },
+            if yt_conn { "連携済み" } else { "標準モード" },
+        );
+
+        if !ctx.store().connected() || !ctx.store().supports("integrations_status") {
+            return;
+        }
+        let sb = self.clone();
+        ctx.client().request(
+            "integrations_status",
+            Map::new(),
+            None,
+            None,
+            Some(Box::new(move |resp| {
+                if sb.inner.borrow().dots_token != tok || !resp.ok {
+                    return;
+                }
+                let sp_obj = resp.data.get("spotify").and_then(Value::as_object);
+                let sol_obj = resp.data.get("soloist").and_then(Value::as_object);
+                let yt_obj = resp.data.get("ytmusic").and_then(Value::as_object);
+
+                let sp_conn = sp_obj
+                    .and_then(|o| o.get("connected"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let sol_en = sol_obj
+                    .and_then(|o| o.get("enabled"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let sol_paired = sol_obj
+                    .and_then(|o| o.get("paired"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let sol_key = sol_obj
+                    .and_then(|o| o.get("has_api_key"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let cookies = yt_obj
+                    .and_then(|o| o.get("cookies_from"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+
+                let (sp_state, sp_tip) = if sp_conn && (!sol_en || sol_paired) {
+                    ("ok", "連携済み")
+                } else if sp_conn || sol_paired || sol_key {
+                    ("warn", "一部設定済み")
+                } else {
+                    ("off", "未連携")
+                };
+
+                let yt_acc_conn = youtube_account::is_connected();
+                let (yt_state, yt_tip) = if yt_acc_conn {
+                    ("ok", "Google 連携済み")
+                } else if !cookies.trim().is_empty() {
+                    ("warn", "Cookie 設定済み")
+                } else {
+                    ("off", "標準モード")
+                };
+
+                let b = sb.inner.borrow();
+                apply_dots(
+                    &b.sp_dot,
+                    &b.yt_dot,
+                    &b.settings_btn,
+                    sp_state,
+                    yt_state,
+                    sp_tip,
+                    yt_tip,
+                );
+            })),
+        );
     }
 
     fn on_row_activated(&self, row: &gtk::ListBoxRow) {
@@ -546,6 +716,33 @@ impl Sidebar {
                     info.image.clone(),
                 ));
             }
+            for info in b.ctx.youtube_playlists() {
+                let ident = public_playlist_key(
+                    "url",
+                    &format!("https://music.youtube.com/playlist?list={}", info.id),
+                )
+                .unwrap_or_else(|| ("url".to_string(), info.id.clone()));
+                if !seen.insert(ident) {
+                    continue;
+                }
+                let title = if info.name.is_empty() {
+                    info.id.clone()
+                } else {
+                    info.name.clone()
+                };
+                out.push((
+                    title.clone(),
+                    NavParams {
+                        provider: "youtube-account".to_string(),
+                        id: info.id.clone(),
+                        name: title,
+                        playlist_info: Some(info.clone()),
+                        ..Default::default()
+                    },
+                    format!("youtube-account:{}", info.id),
+                    info.image.clone(),
+                ));
+            }
             if online {
                 for pkey in &b.provider_order {
                     if let Some(list) = b.provider_lists.get(pkey) {
@@ -696,6 +893,39 @@ fn build_sidebar_row(
     row
 }
 
+fn build_settings_button() -> (gtk::Button, gtk::Box, gtk::Box) {
+    let btn = gtk::Button::new();
+    btn.add_css_class("music-sidebar-row");
+    btn.add_css_class("music-sidebar-settings");
+    btn.set_has_frame(false);
+    btn.set_tooltip_text(Some("サービス連携・設定"));
+
+    let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 9);
+    let img = gtk::Image::from_icon_name("music-settings-symbolic");
+    img.set_pixel_size(16);
+    img.add_css_class("music-sidebar-icon");
+    hbox.append(&img);
+
+    let lbl = make_label("サービス連携・設定", &["music-sidebar-label"], 0.0, true);
+    lbl.set_hexpand(true);
+    hbox.append(&lbl);
+
+    let dots = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    dots.set_valign(gtk::Align::Center);
+    let sp_dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    sp_dot.add_css_class("music-sidebar-service-dot");
+    sp_dot.set_size_request(6, 6);
+    let yt_dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    yt_dot.add_css_class("music-sidebar-service-dot");
+    yt_dot.set_size_request(6, 6);
+    dots.append(&sp_dot);
+    dots.append(&yt_dot);
+    hbox.append(&dots);
+
+    btn.set_child(Some(&hbox));
+    (btn, sp_dot, yt_dot)
+}
+
 fn build_status_button(ctx: &AppContext) -> (gtk::MenuButton, gtk::Label) {
     let btn = gtk::MenuButton::new();
     btn.add_css_class("music-sidebar-status");
@@ -763,10 +993,12 @@ fn build_status_button(ctx: &AppContext) -> (gtk::MenuButton, gtk::Label) {
         grid.attach(*val, 1, (r + 1) as i32, 1, 1);
     }
 
+    let pop_btns = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    pop_btns.set_margin_top(4);
+
     let reconnect = gtk::Button::with_label("接続を確かめる");
     reconnect.add_css_class("music-status-reconnect");
     reconnect.set_halign(gtk::Align::Start);
-    reconnect.set_margin_top(4);
     {
         let client = ctx.client();
         let pop_c = pop.clone();
@@ -776,7 +1008,22 @@ fn build_status_button(ctx: &AppContext) -> (gtk::MenuButton, gtk::Label) {
             pop_c.popdown();
         });
     }
-    grid.attach(&reconnect, 1, 5, 1, 1);
+    pop_btns.append(&reconnect);
+
+    let open_settings = gtk::Button::with_label("サービス連携を開く");
+    open_settings.add_css_class("music-status-reconnect");
+    open_settings.set_halign(gtk::Align::Start);
+    {
+        let ctx_s = ctx.clone();
+        let pop_c = pop.clone();
+        open_settings.connect_clicked(move |_| {
+            pop_c.popdown();
+            ctx_s.open_settings("");
+        });
+    }
+    pop_btns.append(&open_settings);
+
+    grid.attach(&pop_btns, 1, 5, 1, 1);
     pop.set_child(Some(&grid));
     btn.set_popover(Some(&pop));
 

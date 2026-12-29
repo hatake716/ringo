@@ -59,7 +59,7 @@ pkgs.stdenvNoCC.mkDerivation {
   '';
 
   postFixup = ''
-    makeWrapper ${localPackages.gtk-apps-rs}/bin/ringo-calculator-bin "$out/bin/ringo-calculator" \
+    makeWrapper ${localPackages.gtk-apps-rs.apps.ringo-calculator}/bin/ringo-calculator-bin "$out/bin/ringo-calculator" \
       --set-default DISABLE_LSFGVK 1 \
       --set-default DISABLE_LSFGVK_DUAL_GPU 1 \
       --set RINGO_DESKTOP_SCHEMA_DIR ${glassSchemaDir} \
@@ -77,6 +77,10 @@ pkgs.stdenvNoCC.mkDerivation {
       sh -eu -c '"$1" --self-check; "$1" --smoke-test' _ "$out/bin/ringo-calculator"
     runHook postInstallCheck
   '';
+
+  passthru = {
+    tests = localPackages.gtk-apps-rs.apps.ringo-calculator.tests or { };
+  };
 
   meta = {
     description = "Ringo Liquid Glass calculator (Rust + GTK4/libadwaita)";

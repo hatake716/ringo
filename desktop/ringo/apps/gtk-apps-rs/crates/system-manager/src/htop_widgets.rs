@@ -1,6 +1,6 @@
 //! Graphical Cairo visualization widgets for the integrated htop activity view.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::f64::consts::PI;
 use std::rc::Rc;
@@ -8,6 +8,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 
 use crate::htop_core::{CpuBreakdown, CpuCoreUsage};
+use crate::scale::{scaled_i32, MAX_SCALE, MIN_SCALE};
 
 const HISTORY_LEN: usize = 120;
 
@@ -83,23 +84,44 @@ pub struct CpuCoresCanvas {
     pub widget: gtk::DrawingArea,
     data: Rc<RefCell<CpuBreakdown>>,
     compact: bool,
+    scale: Rc<Cell<f64>>,
+    max_height: Rc<Cell<i32>>,
+    pending_height: Rc<Cell<i32>>,
 }
 
 impl CpuCoresCanvas {
     pub fn new(compact: bool) -> Self {
+        let init_h = if compact { 60 } else { 96 };
         let widget = gtk::DrawingArea::builder()
             .hexpand(true)
-            .content_height(if compact { 60 } else { 96 })
+            .content_height(init_h)
             .has_tooltip(true)
             .build();
         let data = Rc::new(RefCell::new(CpuBreakdown::default()));
         let hitboxes: Rc<RefCell<Vec<CoreHitbox>>> = Rc::new(RefCell::new(Vec::new()));
+        let scale = Rc::new(Cell::new(MAX_SCALE));
+        let max_height = Rc::new(Cell::new(if compact { 150 } else { 240 }));
+        let pending_height = Rc::new(Cell::new(init_h));
 
         {
             let d = data.clone();
             let hb = hitboxes.clone();
+            let sc = scale.clone();
+            let mh = max_height.clone();
+            let ph = pending_height.clone();
             widget.set_draw_func(move |w, cr, width, height| {
-                Self::draw(w, cr, width, height, &d.borrow(), &mut hb.borrow_mut(), compact);
+                Self::draw(
+                    w,
+                    cr,
+                    width,
+                    height,
+                    &d.borrow(),
+                    &mut hb.borrow_mut(),
+                    compact,
+                    sc.get(),
+                    mh.get(),
+                    &ph,
+                );
             });
         }
 
@@ -142,30 +164,63 @@ impl CpuCoresCanvas {
             widget,
             data,
             compact,
+            scale,
+            max_height,
+            pending_height,
+        }
+    }
+
+    pub fn set_scale(&self, scale: f64) {
+        let s = if scale.is_finite() {
+            scale.clamp(MIN_SCALE, MAX_SCALE)
+        } else {
+            MAX_SCALE
+        };
+        if (self.scale.get() - s).abs() < 1e-4 {
+            return;
+        }
+        self.scale.set(s);
+        self.sync_height_now();
+        self.widget.queue_draw();
+    }
+
+    pub fn set_max_height(&self, max_h: i32) {
+        let floor = if self.compact { 36 } else { 52 };
+        let clamped = max_h.max(floor);
+        if self.max_height.get() == clamped {
+            return;
+        }
+        self.max_height.set(clamped);
+        self.sync_height_now();
+        self.widget.queue_draw();
+    }
+
+    fn sync_height_now(&self) {
+        let count = self.data.borrow().cores.len().max(1);
+        let s = self.scale.get();
+        let cols = Self::column_count_for_width(count, self.widget.width(), self.compact, s);
+        let target = Self::target_height(count, cols, self.compact, s, self.max_height.get());
+        self.pending_height.set(target);
+        if self.widget.content_height() != target {
+            self.widget.set_content_height(target);
         }
     }
 
     pub fn set_data(&self, breakdown: &CpuBreakdown) {
-        let count = breakdown.cores.len().max(1);
-        let cols = Self::column_count(count, self.compact);
-        let rows = count.div_ceil(cols);
-        let row_h = if self.compact { 17 } else { 20 };
-        let desired = (rows as i32) * row_h + 6;
-        let min_h = if self.compact { 44 } else { 64 };
-        let target = desired.max(min_h).min(if self.compact { 150 } else { 240 });
-        if self.widget.content_height() != target {
-            self.widget.set_content_height(target);
-        }
         *self.data.borrow_mut() = breakdown.clone();
+        self.sync_height_now();
         self.widget.queue_draw();
     }
 
-    fn column_count(count: usize, compact: bool) -> usize {
-        if compact {
+    pub(crate) fn column_count_for_width(
+        count: usize,
+        width: i32,
+        compact: bool,
+        scale: f64,
+    ) -> usize {
+        let max_cols = if compact {
             if count <= 4 {
                 2
-            } else if count <= 16 {
-                4
             } else if count <= 32 {
                 4
             } else {
@@ -173,17 +228,59 @@ impl CpuCoresCanvas {
             }
         } else if count <= 2 {
             1
-        } else if count <= 8 {
-            2
         } else if count <= 16 {
             2
-        } else if count <= 32 {
-            4
         } else {
             4
+        };
+        if width <= 20 {
+            return max_cols;
         }
+        let s = if scale.is_finite() {
+            scale.clamp(MIN_SCALE, MAX_SCALE)
+        } else {
+            MAX_SCALE
+        };
+        let min_cell_w = if compact {
+            (114.0 * s).max(90.0)
+        } else {
+            (142.0 * s).max(110.0)
+        };
+        let col_gap = if compact {
+            (10.0 * s).max(6.0)
+        } else {
+            (14.0 * s).max(8.0)
+        };
+        let fit = (((width as f64) + col_gap) / (min_cell_w + col_gap))
+            .floor()
+            .max(1.0) as usize;
+        max_cols.min(fit).max(1)
     }
 
+    pub(crate) fn target_height(
+        count: usize,
+        cols: usize,
+        compact: bool,
+        scale: f64,
+        max_h: i32,
+    ) -> i32 {
+        let s = if scale.is_finite() {
+            scale.clamp(MIN_SCALE, MAX_SCALE)
+        } else {
+            MAX_SCALE
+        };
+        let rows = count.max(1).div_ceil(cols.max(1));
+        let row_h = if compact {
+            ((17.0 * s).round() as i32).max(13)
+        } else {
+            ((20.0 * s).round() as i32).max(15)
+        };
+        let min_h = if compact { 36 } else { 52 };
+        let cap = max_h.max(min_h);
+        ((rows as i32) * row_h + 6).max(min_h).min(cap)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw(
         widget: &gtk::DrawingArea,
         cr: &cairo::Context,
@@ -192,6 +289,9 @@ impl CpuCoresCanvas {
         data: &CpuBreakdown,
         hitboxes: &mut Vec<CoreHitbox>,
         compact: bool,
+        scale: f64,
+        max_h: i32,
+        pending_height: &Cell<i32>,
     ) {
         hitboxes.clear();
         let w = width as f64;
@@ -206,20 +306,47 @@ impl CpuCoresCanvas {
 
         let pal = HtopPalette::current();
         let fg = widget.color();
-        let cols = Self::column_count(cores.len(), compact);
+        let cols = Self::column_count_for_width(cores.len(), width, compact, scale);
+        let desired_h = Self::target_height(cores.len(), cols, compact, scale, max_h);
+        if desired_h != pending_height.get() && desired_h != widget.content_height() {
+            pending_height.set(desired_h);
+            let w_weak = widget.downgrade();
+            glib::idle_add_local_once(move || {
+                if let Some(w_live) = w_weak.upgrade() {
+                    if w_live.content_height() != desired_h {
+                        w_live.set_content_height(desired_h);
+                    }
+                }
+            });
+        }
+
         let rows = cores.len().div_ceil(cols);
-        let col_gap = if compact { 10.0 } else { 14.0 };
-        let row_gap = if compact { 4.0 } else { 6.0 };
+        let col_gap = if compact {
+            (10.0 * scale).max(6.0)
+        } else {
+            (14.0 * scale).max(8.0)
+        };
+        let row_gap = if compact {
+            (4.0 * scale).max(2.5)
+        } else {
+            (6.0 * scale).max(3.5)
+        };
         let cell_w = ((w - col_gap * (cols.saturating_sub(1) as f64)) / cols as f64).max(40.0);
         let cell_h = ((h - row_gap * (rows.saturating_sub(1) as f64)) / rows as f64).max(10.0);
 
-        let label_w = if compact { 20.0 } else { 24.0 };
-        let pct_w = if compact { 33.0 } else { 38.0 };
-        let freq_w = if !compact && cell_w >= 210.0 { 44.0 } else { 0.0 };
-        let bar_h = (cell_h - 4.0).clamp(5.0, if compact { 7.0 } else { 8.0 });
+        let label_w = (if compact { 20.0 } else { 24.0 } * scale).max(16.0);
+        let pct_w = (if compact { 33.0 } else { 38.0 } * scale).max(26.0);
+        let freq_w = if !compact && cell_w >= (210.0 * scale).max(175.0) {
+            (44.0 * scale).max(36.0)
+        } else {
+            0.0
+        };
+        let bar_h = (cell_h - 4.0).clamp(4.0, (if compact { 7.0 } else { 8.0 } * scale).max(5.0));
 
         cr.select_font_face("Fira Mono", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
-        let font_size = if compact { 9.5 } else { 10.0 };
+        let font_size = (if compact { 9.5 } else { 10.0 } * scale)
+            .max(8.0)
+            .min((cell_h * 0.78).max(7.5));
         cr.set_font_size(font_size);
 
         for (i, core) in cores.iter().enumerate() {
@@ -229,6 +356,10 @@ impl CpuCoresCanvas {
             let y = row as f64 * (cell_h + row_gap);
             let cy = y + cell_h * 0.5;
             hitboxes.push((x, y, cell_w, cell_h, core.clone()));
+
+            cr.save().ok();
+            cr.rectangle(x, y, cell_w, cell_h);
+            cr.clip();
 
             // Core index label
             cr.set_source_rgba(fg.red() as f64, fg.green() as f64, fg.blue() as f64, 0.62);
@@ -241,7 +372,7 @@ impl CpuCoresCanvas {
 
             // Track
             let bx = x + label_w;
-            let bw = (cell_w - label_w - pct_w - freq_w - 6.0).max(16.0);
+            let bw = (cell_w - label_w - pct_w - freq_w - 6.0).max(8.0);
             let by = cy - bar_h * 0.5;
             rounded_rect(cr, bx, by, bw, bar_h, bar_h * 0.5);
             cr.set_source_rgba(pal.track.0, pal.track.1, pal.track.2, pal.track.3);
@@ -274,7 +405,11 @@ impl CpuCoresCanvas {
             cr.restore().ok();
 
             // Percentage
-            let pct_txt = format!("{:4.0}%", core.active_pct.clamp(0.0, 100.0));
+            let pct_txt = if cell_w < label_w + pct_w + 16.0 {
+                format!("{:.0}%", core.active_pct.clamp(0.0, 100.0))
+            } else {
+                format!("{:4.0}%", core.active_pct.clamp(0.0, 100.0))
+            };
             let px = bx + bw + 4.0;
             if core.active_pct >= 85.0 {
                 cr.set_source_rgba(pal.system.0, pal.system.1, pal.system.2, 0.95);
@@ -294,6 +429,7 @@ impl CpuCoresCanvas {
                     let _ = cr.show_text(&format!("{:.1}G", mhz as f64 / 1000.0));
                 }
             }
+            cr.restore().ok();
         }
     }
 }
@@ -311,6 +447,7 @@ pub struct BarSegment {
 pub struct StackedBarCanvas {
     pub widget: gtk::DrawingArea,
     segments: Rc<RefCell<Vec<BarSegment>>>,
+    base_height: i32,
 }
 
 impl StackedBarCanvas {
@@ -324,7 +461,18 @@ impl StackedBarCanvas {
         widget.set_draw_func(move |_w, cr, width, height| {
             Self::draw(cr, width, height, &segs_c.borrow());
         });
-        Self { widget, segments }
+        Self {
+            widget,
+            segments,
+            base_height: height_px,
+        }
+    }
+
+    pub fn set_scale(&self, scale: f64) {
+        let target = scaled_i32(self.base_height, scale, 5);
+        if self.widget.content_height() != target {
+            self.widget.set_content_height(target);
+        }
     }
 
     pub fn set_segments(&self, segs: Vec<BarSegment>) {
@@ -381,6 +529,7 @@ pub struct HistorySample {
 pub struct ResourceHistoryGraph {
     pub widget: gtk::DrawingArea,
     history: Rc<RefCell<VecDeque<HistorySample>>>,
+    scale: Rc<Cell<f64>>,
 }
 
 impl ResourceHistoryGraph {
@@ -391,11 +540,33 @@ impl ResourceHistoryGraph {
             .build();
         let history: Rc<RefCell<VecDeque<HistorySample>>> =
             Rc::new(RefCell::new(VecDeque::with_capacity(HISTORY_LEN)));
+        let scale = Rc::new(Cell::new(MAX_SCALE));
         let h_c = history.clone();
+        let sc = scale.clone();
         widget.set_draw_func(move |w, cr, width, height| {
-            Self::draw(w, cr, width, height, &h_c.borrow());
+            Self::draw(w, cr, width, height, &h_c.borrow(), sc.get());
         });
-        Self { widget, history }
+        Self {
+            widget,
+            history,
+            scale,
+        }
+    }
+
+    pub fn set_scale(&self, scale: f64) {
+        let s = if scale.is_finite() {
+            scale.clamp(MIN_SCALE, MAX_SCALE)
+        } else {
+            MAX_SCALE
+        };
+        let target_h = scaled_i32(155, s, 96);
+        if self.widget.content_height() != target_h {
+            self.widget.set_content_height(target_h);
+        }
+        if (self.scale.get() - s).abs() >= 1e-4 {
+            self.scale.set(s);
+            self.widget.queue_draw();
+        }
     }
 
     pub fn push(&self, sample: HistorySample) {
@@ -413,24 +584,31 @@ impl ResourceHistoryGraph {
         width: i32,
         height: i32,
         values: &VecDeque<HistorySample>,
+        scale: f64,
     ) {
         let w = width as f64;
         let h = height as f64;
-        let pad_l = 36.0;
-        let pad_r = 10.0;
-        let top = 12.0;
-        let bottom = h - 20.0;
+        let pad_l = (36.0 * scale).max(28.0);
+        let pad_r = (10.0 * scale).max(6.0);
+        let top = (12.0 * scale).max(8.0);
+        let bottom = h - (20.0 * scale).max(16.0);
         let plot_w = (w - pad_l - pad_r).max(1.0);
         let plot_h = (bottom - top).max(1.0);
 
         let fg = widget.color();
         let pal = HtopPalette::current();
 
-        // Grid lines + Y labels (0 / 25 / 50 / 75 / 100%)
+        // Grid lines + Y labels (0 / 25 / 50 / 75 / 100%, or 0 / 50 / 100% when compact)
         cr.select_font_face("Geist", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
-        cr.set_font_size(10.0);
+        let font_size = (10.0 * scale).max(8.5);
+        cr.set_font_size(font_size);
         cr.set_line_width(1.0);
-        for pct in [0, 25, 50, 75, 100] {
+        let y_ticks: &[i32] = if plot_h < 82.0 {
+            &[0, 50, 100]
+        } else {
+            &[0, 25, 50, 75, 100]
+        };
+        for &pct in y_ticks {
             let y = bottom - (pct as f64 / 100.0) * plot_h;
             cr.set_source_rgba(fg.red() as f64, fg.green() as f64, fg.blue() as f64, 0.09);
             cr.move_to(pad_l, y);
@@ -439,16 +617,24 @@ impl ResourceHistoryGraph {
 
             cr.set_source_rgba(fg.red() as f64, fg.green() as f64, fg.blue() as f64, 0.52);
             let txt = format!("{pct}%");
-            cr.move_to(4.0, y + 3.5);
+            cr.move_to(3.0, y + font_size * 0.35);
             let _ = cr.show_text(&txt);
         }
 
         // X labels
         cr.set_source_rgba(fg.red() as f64, fg.green() as f64, fg.blue() as f64, 0.50);
+        let left_lbl = if w < 210.0 {
+            "過去120"
+        } else {
+            "過去 120 サンプル"
+        };
         cr.move_to(pad_l, h - 3.0);
-        let _ = cr.show_text("過去 120 サンプル");
-        cr.move_to((w - pad_r - 26.0).max(pad_l), h - 3.0);
-        let _ = cr.show_text("現在");
+        let _ = cr.show_text(left_lbl);
+        let now_x = (w - pad_r - (26.0 * scale).max(20.0)).max(pad_l + 48.0);
+        if now_x + 16.0 <= w {
+            cr.move_to(now_x, h - 3.0);
+            let _ = cr.show_text("現在");
+        }
 
         if values.is_empty() {
             return;
@@ -523,6 +709,38 @@ impl ResourceHistoryGraph {
             }
             let _ = cr.stroke();
             cr.set_dash(&[], 0.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_cores_columns_never_overlap_text_and_bar() {
+        for compact in [false, true] {
+            for scale in [MIN_SCALE, 0.88, MAX_SCALE] {
+                for count in [1usize, 4, 8, 16, 32] {
+                    for width in [160i32, 260, 420, 700] {
+                        let cols = CpuCoresCanvas::column_count_for_width(count, width, compact, scale);
+                        assert!(cols >= 1);
+                        let col_gap = if compact {
+                            (10.0 * scale).max(6.0)
+                        } else {
+                            (14.0 * scale).max(8.0)
+                        };
+                        let cell_w = ((width as f64) - col_gap * (cols.saturating_sub(1) as f64))
+                            / (cols as f64);
+                        let label_w = (if compact { 20.0 } else { 24.0 } * scale).max(16.0);
+                        let pct_w = (if compact { 33.0 } else { 38.0 } * scale).max(26.0);
+                        assert!(
+                            cell_w >= label_w + pct_w + 14.0,
+                            "cell too narrow: compact={compact} scale={scale} count={count} width={width} cols={cols} cell_w={cell_w}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

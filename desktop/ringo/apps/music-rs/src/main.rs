@@ -3,6 +3,7 @@
 mod album;
 mod app;
 mod artwork;
+mod browser_profiles;
 mod catalog;
 mod charts;
 mod client;

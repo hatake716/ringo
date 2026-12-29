@@ -8,13 +8,17 @@
 use chrono::{Datelike, Local, Timelike, Weekday};
 use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use ringo_ipc::{AppearanceMode, CompositorCommand, MonitorSnapshot, WorkspaceSnapshot};
+use ringo_ipc::{
+    AppearanceMode, CompositorCommand, MonitorSnapshot, OverviewMode, WindowSnapshot,
+    WorkspaceSnapshot,
+};
 use std::cell::Cell;
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
+use crate::app_resolver;
 use crate::glass::{make_dynamic_glass_backdrop, GlassBackdropCache};
 use crate::ipc_client::IpcClient;
 use crate::style::{bar_alpha, PanelCornerStyle};
@@ -22,6 +26,7 @@ use crate::sysinfo;
 
 pub const PANEL_HEIGHT: i32 = 28;
 pub const LEFT_BAR_WIDTH: i32 = PANEL_HEIGHT;
+pub const LEFT_BAR_APP_ICON_SIZE: i32 = 18;
 /// Matches macOS 27 window corner radius (`ringo-gtk4.css:1318`, `scene.rs:1335`).
 pub const INNER_CORNER_RADIUS: i32 = 20;
 /// Matches compositor window squircle SDF smoothing (`scene.rs:1779`, `n = mix(2, 4, 0.55) = 3.1`).
@@ -241,6 +246,111 @@ pub fn build_top_bar_spaces(
     (items, mon_active_pos)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftBarAppItem {
+    pub window_id: u64,
+    pub desktop_id: Option<String>,
+    pub display_name: String,
+    pub title: String,
+    pub focused: bool,
+    pub minimized: bool,
+}
+
+fn fallback_window_display_name(w: &WindowSnapshot) -> String {
+    let app_id = w.app_id.trim();
+    if !app_id.is_empty() {
+        let seg = app_id.rsplit('.').next().unwrap_or(app_id);
+        let mut chars = seg.chars();
+        if let Some(first) = chars.next() {
+            return format!("{}{}", first.to_uppercase(), chars.as_str());
+        }
+    }
+    let wm_class = w.wm_class.trim();
+    if !wm_class.is_empty() {
+        return wm_class.to_string();
+    }
+    let wm_instance = w.wm_class_instance.trim();
+    if !wm_instance.is_empty() {
+        return wm_instance.to_string();
+    }
+    let title = w.title.trim();
+    if !title.is_empty() {
+        return title.chars().take(24).collect();
+    }
+    "App".to_string()
+}
+
+pub fn build_left_bar_open_apps_with<F>(
+    windows: &[WindowSnapshot],
+    mut resolve: F,
+) -> Vec<LeftBarAppItem>
+where
+    F: FnMut(&WindowSnapshot) -> Option<(String, String)>,
+{
+    let mut items: Vec<LeftBarAppItem> = Vec::with_capacity(windows.len());
+
+    for w in windows {
+        if app_resolver::is_shell_ui_app_id(&w.app_id) {
+            continue;
+        }
+        let (desktop_id, display_name) = if let Some((did, name)) = resolve(w) {
+            let trimmed_name = name.trim();
+            let resolved_name = if trimmed_name.is_empty() {
+                fallback_window_display_name(w)
+            } else {
+                trimmed_name.to_string()
+            };
+            (Some(did), resolved_name)
+        } else {
+            (None, fallback_window_display_name(w))
+        };
+
+        items.push(LeftBarAppItem {
+            window_id: w.id,
+            desktop_id,
+            display_name,
+            title: w.title.trim().to_string(),
+            focused: w.focused,
+            minimized: w.minimized,
+        });
+    }
+
+    items
+}
+
+pub fn build_left_bar_open_apps(
+    windows: &[WindowSnapshot],
+    favorites: &[String],
+) -> Vec<LeftBarAppItem> {
+    build_left_bar_open_apps_with(windows, |w| {
+        app_resolver::resolve_window_record(w, favorites).map(|rec| {
+            let name = if rec.name.trim().is_empty() {
+                app_resolver::resolve_desktop_display_name(&rec.desktop_id)
+            } else {
+                rec.name
+            };
+            (rec.desktop_id, name)
+        })
+    })
+}
+
+fn format_left_bar_app_tooltip(item: &LeftBarAppItem) -> String {
+    let base = if !item.title.is_empty() && !item.title.eq_ignore_ascii_case(&item.display_name) {
+        format!("{} — {}", item.display_name, item.title)
+    } else {
+        item.display_name.clone()
+    };
+    if item.minimized {
+        format!("{base} (最小化)")
+    } else {
+        base
+    }
+}
+
+fn left_bar_apps_scroll_max_height(left_h: i32) -> i32 {
+    ((left_h - 120) / 2).max(48)
+}
+
 pub struct PanelWindow {
     pub _monitor_name: String,
     pub window: gtk::ApplicationWindow,
@@ -258,7 +368,12 @@ pub struct PanelWindow {
     left_bar: gtk::ApplicationWindow,
     left_bar_overlay: gtk::Overlay,
     left_bar_backdrop: gtk::DrawingArea,
-    left_bar_box: gtk::Box,
+    left_bar_box: gtk::CenterBox,
+    left_bar_apps_scroll: gtk::ScrolledWindow,
+    left_bar_apps_box: gtk::Box,
+    left_bar_apps_key: std::cell::RefCell<String>,
+    left_bar_apps_items: Rc<std::cell::RefCell<Vec<LeftBarAppItem>>>,
+    left_bar_app_buttons: Rc<std::cell::RefCell<Vec<gtk::Button>>>,
     left_bar_rows_box: gtk::Box,
     left_bar_top_offset: Rc<Cell<f64>>,
     left_bar_rows_state: Cell<(usize, usize)>,
@@ -272,7 +387,7 @@ pub struct PanelWindow {
     user_hidden: Cell<bool>,
     top_scroll: Cell<bool>,
     last_mon_vis: Cell<bool>,
-    last_overview: Cell<bool>,
+    last_overview: Rc<Cell<bool>>,
     last_vis_state: Cell<Option<(bool, bool, bool, bool, bool, i32, i32, bool, bool, bool)>>,
     last_hide_date_menu: Cell<Option<bool>>,
     last_dark_glyph: Cell<Option<bool>>,
@@ -624,7 +739,8 @@ impl PanelWindow {
         left_bar_backdrop.set_hexpand(false);
         left_bar_backdrop.set_vexpand(true);
 
-        let left_bar_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let left_bar_box = gtk::CenterBox::new();
+        left_bar_box.set_orientation(gtk::Orientation::Vertical);
         left_bar_box.add_css_class("ringo-left-bar");
         left_bar_box.add_css_class("has-top-bar");
         left_bar_box.set_size_request(LEFT_BAR_WIDTH, -1);
@@ -650,15 +766,39 @@ impl PanelWindow {
         });
         left_bar_box.add_controller(lb_scroll);
 
+        let left_bar_apps_box = gtk::Box::new(gtk::Orientation::Vertical, 3);
+        left_bar_apps_box.add_css_class("ringo-left-bar-apps");
+        left_bar_apps_box.set_halign(gtk::Align::Center);
+        left_bar_apps_box.set_valign(gtk::Align::Start);
+
+        let left_bar_apps_scroll = gtk::ScrolledWindow::new();
+        left_bar_apps_scroll.add_css_class("ringo-left-bar-apps-scroll");
+        left_bar_apps_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::External);
+        left_bar_apps_scroll.set_propagate_natural_width(true);
+        left_bar_apps_scroll.set_propagate_natural_height(true);
+        left_bar_apps_scroll.set_min_content_width(0);
+        left_bar_apps_scroll.set_min_content_height(0);
+        left_bar_apps_scroll.set_max_content_height(left_bar_apps_scroll_max_height(left_init_h));
+        left_bar_apps_scroll.set_kinetic_scrolling(false);
+        left_bar_apps_scroll.set_overlay_scrolling(true);
+        left_bar_apps_scroll.set_halign(gtk::Align::Center);
+        left_bar_apps_scroll.set_valign(gtk::Align::Start);
+        left_bar_apps_scroll.set_visible(false);
+        left_bar_apps_scroll.set_child(Some(&left_bar_apps_box));
+        left_bar_box.set_start_widget(Some(&left_bar_apps_scroll));
+
         let left_bar_rows_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
         left_bar_rows_box.add_css_class("ringo-left-bar-rows");
         left_bar_rows_box.set_halign(gtk::Align::Center);
         left_bar_rows_box.set_valign(gtk::Align::Center);
-        left_bar_rows_box.set_vexpand(true);
-        left_bar_box.append(&left_bar_rows_box);
+        left_bar_rows_box.set_vexpand(false);
+        left_bar_box.set_center_widget(Some(&left_bar_rows_box));
 
+        let left_bar_apps_items = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let left_bar_app_buttons = Rc::new(std::cell::RefCell::new(Vec::new()));
         let left_bar_row_buttons = Rc::new(std::cell::RefCell::new(Vec::new()));
         let left_bar_ipc = ipc.clone();
+        let last_overview = Rc::new(Cell::new(false));
         rebuild_left_bar_pills(&left_bar_rows_box, &left_bar_row_buttons, &left_bar_ipc, 2, 0);
 
         let left_bar_overlay = gtk::Overlay::new();
@@ -884,6 +1024,11 @@ impl PanelWindow {
             left_bar_overlay,
             left_bar_backdrop,
             left_bar_box,
+            left_bar_apps_scroll,
+            left_bar_apps_box,
+            left_bar_apps_key: std::cell::RefCell::new(String::new()),
+            left_bar_apps_items,
+            left_bar_app_buttons,
             left_bar_rows_box,
             left_bar_top_offset,
             left_bar_rows_state: Cell::new((2, 0)),
@@ -897,7 +1042,7 @@ impl PanelWindow {
             user_hidden: Cell::new(false),
             top_scroll: Cell::new(false),
             last_mon_vis: Cell::new(true),
-            last_overview: Cell::new(false),
+            last_overview,
             last_vis_state: Cell::new(None),
             last_hide_date_menu: Cell::new(None),
             last_dark_glyph: Cell::new(None),
@@ -986,6 +1131,8 @@ impl PanelWindow {
         }
         let left_top = if hide && reclaim { 0 } else { PANEL_HEIGHT };
         let left_h = (mh_i32 - left_top).max(1);
+        self.left_bar_apps_scroll
+            .set_max_content_height(left_bar_apps_scroll_max_height(left_h));
         if (self.left_bar_top_offset.get() - left_top as f64).abs() > 0.5 {
             self.left_bar_top_offset.set(left_top as f64);
             self.left_bar_backdrop.queue_draw();
@@ -1121,6 +1268,100 @@ impl PanelWindow {
             count,
             active,
         );
+    }
+
+    pub fn update_open_apps(&self, windows: &[WindowSnapshot], favorites: &[String]) {
+        let items = build_left_bar_open_apps(windows, favorites);
+        self.update_open_apps_prepared(&items, windows);
+    }
+
+    pub fn update_open_apps_prepared(&self, items: &[LeftBarAppItem], windows: &[WindowSnapshot]) {
+        let resolver_gen = app_resolver::resolver_generation();
+        let icon_cache_gen = app_resolver::icon_cache_generation();
+        let icon_theme_name = app_resolver::active_icon_theme_name();
+
+        let mut key_parts = Vec::with_capacity(items.len() + 3);
+        key_parts.push(resolver_gen.to_string());
+        key_parts.push(icon_cache_gen.to_string());
+        key_parts.push(icon_theme_name);
+        for item in items {
+            if let Some(did) = item.desktop_id.as_deref() {
+                key_parts.push(format!("{}={}", item.window_id, did));
+            } else if let Some(w) = windows.iter().find(|w| w.id == item.window_id) {
+                key_parts.push(format!(
+                    "{}=raw:{}:{}:{}",
+                    item.window_id, w.app_id, w.wm_class, w.wm_class_instance
+                ));
+            } else {
+                key_parts.push(format!("{}=none", item.window_id));
+            }
+        }
+        let key = key_parts.join("|");
+
+        *self.left_bar_apps_items.borrow_mut() = items.to_vec();
+        self.left_bar_apps_scroll.set_visible(!items.is_empty());
+
+        let can_update_in_place = *self.left_bar_apps_key.borrow() == key
+            && self.left_bar_app_buttons.borrow().len() == items.len();
+        if can_update_in_place {
+            let btns = self.left_bar_app_buttons.borrow();
+            for (btn, item) in btns.iter().zip(items.iter()) {
+                if item.focused {
+                    btn.add_css_class("focused");
+                } else {
+                    btn.remove_css_class("focused");
+                }
+                if item.minimized {
+                    btn.add_css_class("minimized");
+                } else {
+                    btn.remove_css_class("minimized");
+                }
+                let tip = format_left_bar_app_tooltip(item);
+                if btn.tooltip_text().as_deref() != Some(tip.as_str()) {
+                    btn.set_tooltip_text(Some(&tip));
+                }
+            }
+            return;
+        }
+
+        *self.left_bar_apps_key.borrow_mut() = key;
+        rebuild_left_bar_app_buttons(
+            &self.left_bar_apps_box,
+            &self.left_bar_app_buttons,
+            &self.left_bar_apps_items,
+            &self.left_bar_ipc,
+            &self.last_overview,
+            items,
+            windows,
+        );
+    }
+
+    pub fn left_bar_app_count_for_test(&self) -> usize {
+        self.left_bar_app_buttons.borrow().len()
+    }
+
+    pub fn left_bar_focused_app_for_test(&self) -> Option<usize> {
+        self.left_bar_app_buttons
+            .borrow()
+            .iter()
+            .position(|btn| btn.has_css_class("focused"))
+    }
+
+    pub fn left_bar_apps_visible_for_test(&self) -> bool {
+        self.left_bar_apps_scroll.is_visible()
+    }
+
+    pub fn left_bar_min_height_for_test(&self) -> i32 {
+        self.left_bar.preferred_size().0.height()
+    }
+
+    pub fn click_left_bar_app_for_test(&self, idx: usize) -> bool {
+        if let Some(btn) = self.left_bar_app_buttons.borrow().get(idx).cloned() {
+            btn.emit_clicked();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn left_bar_preferred_width_for_test(&self) -> i32 {
@@ -1366,6 +1607,69 @@ fn rebuild_left_bar_pills(
             ipc_btn.send(CompositorCommand::SwitchWorkspaceRow(r));
         });
         rows_box.append(&btn);
+        btns.push(btn);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebuild_left_bar_app_buttons(
+    apps_box: &gtk::Box,
+    buttons: &Rc<std::cell::RefCell<Vec<gtk::Button>>>,
+    items_rc: &Rc<std::cell::RefCell<Vec<LeftBarAppItem>>>,
+    ipc: &IpcClient,
+    overview_rc: &Rc<Cell<bool>>,
+    items: &[LeftBarAppItem],
+    windows: &[WindowSnapshot],
+) {
+    while let Some(child) = apps_box.first_child() {
+        apps_box.remove(&child);
+    }
+    let mut btns = buttons.borrow_mut();
+    btns.clear();
+
+    for (idx, item) in items.iter().enumerate() {
+        let matching_win = windows.iter().find(|w| w.id == item.window_id);
+        let matching_slice: Vec<&WindowSnapshot> = matching_win.into_iter().collect();
+        let rec = item
+            .desktop_id
+            .as_deref()
+            .and_then(app_resolver::desktop_record);
+        let icon = app_resolver::build_app_icon_image(
+            rec.as_ref(),
+            item.desktop_id.as_deref(),
+            &matching_slice,
+            LEFT_BAR_APP_ICON_SIZE,
+        );
+
+        let btn = gtk::Button::new();
+        btn.add_css_class("ringo-left-bar-app-btn");
+        btn.set_has_frame(false);
+        btn.set_focus_on_click(false);
+        btn.set_halign(gtk::Align::Center);
+        btn.set_valign(gtk::Align::Center);
+        if item.focused {
+            btn.add_css_class("focused");
+        }
+        if item.minimized {
+            btn.add_css_class("minimized");
+        }
+        btn.set_tooltip_text(Some(&format_left_bar_app_tooltip(item)));
+        btn.set_child(Some(&icon));
+
+        let items_c = Rc::clone(items_rc);
+        let ipc_c = ipc.clone();
+        let ov_c = Rc::clone(overview_rc);
+        btn.connect_clicked(move |_| {
+            let target_id = items_c.borrow().get(idx).map(|it| it.window_id);
+            if let Some(wid) = target_id {
+                if ov_c.get() {
+                    ipc_c.send(CompositorCommand::SetOverviewMode(OverviewMode::Closed));
+                }
+                ipc_c.send(CompositorCommand::FocusWindow(wid));
+            }
+        });
+
+        apps_box.append(&btn);
         btns.push(btn);
     }
 }
@@ -1638,5 +1942,125 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(active, 0);
         assert_eq!(items[0].target_workspace, 0);
+    }
+
+    fn win(
+        id: u64,
+        app_id: &str,
+        monitor: &str,
+        focused: bool,
+        minimized: bool,
+    ) -> WindowSnapshot {
+        WindowSnapshot {
+            id,
+            app_id: app_id.to_string(),
+            title: format!("Win {id}"),
+            wm_class: app_id.to_string(),
+            wm_class_instance: app_id.to_string(),
+            pid: Some(100 + id as u32),
+            workspace: 0,
+            monitor: monitor.to_string(),
+            rect: ringo_ipc::RectI32::new(0, 0, 800, 600),
+            focused,
+            minimized,
+            fullscreen: false,
+            tiled: ringo_ipc::TiledState::None,
+            is_x11: false,
+            is_steam_game: false,
+            is_vm: false,
+            gtk_application_id: None,
+            gtk_app_menu_object_path: None,
+            gtk_menubar_object_path: None,
+            gtk_window_object_path: None,
+            gtk_unique_bus_name: None,
+        }
+    }
+
+    #[test]
+    fn build_left_bar_open_apps_lists_each_window_separately_and_filters_shell_ui() {
+        let windows = vec![
+            win(1, "org.ringo.ShellUI", "DP-2", false, false),
+            win(2, "firefox", "DP-2", false, false),
+            win(3, "custom-raw-app", "HDMI-A-1", false, true),
+            win(4, "firefox-bin", "HDMI-A-1", true, false),
+            win(5, "org.ringo.ShellUISmoke", "DP-2", false, false),
+            win(6, "org.ringo.Terminal", "DP-2", false, true),
+        ];
+
+        let items = build_left_bar_open_apps_with(&windows, |w| match w.app_id.as_str() {
+            "firefox" | "firefox-bin" => {
+                Some(("firefox.desktop".to_string(), "Firefox".to_string()))
+            }
+            "org.ringo.Terminal" => Some((
+                "org.ringo.Terminal.desktop".to_string(),
+                "Ringo Terminal".to_string(),
+            )),
+            _ => None,
+        });
+
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].window_id, 2);
+        assert_eq!(items[0].desktop_id.as_deref(), Some("firefox.desktop"));
+        assert_eq!(items[0].display_name, "Firefox");
+        assert_eq!(items[0].title, "Win 2");
+        assert!(!items[0].focused);
+        assert!(!items[0].minimized);
+
+        assert_eq!(items[1].window_id, 3);
+        assert_eq!(items[1].desktop_id, None);
+        assert_eq!(items[1].display_name, "Custom-raw-app");
+        assert!(!items[1].focused);
+        assert!(items[1].minimized);
+
+        assert_eq!(items[2].window_id, 4);
+        assert_eq!(items[2].desktop_id.as_deref(), Some("firefox.desktop"));
+        assert_eq!(items[2].display_name, "Firefox");
+        assert_eq!(items[2].title, "Win 4");
+        assert!(items[2].focused);
+        assert!(!items[2].minimized);
+
+        assert_eq!(items[3].window_id, 6);
+        assert_eq!(
+            items[3].desktop_id.as_deref(),
+            Some("org.ringo.Terminal.desktop")
+        );
+        assert_eq!(items[3].display_name, "Ringo Terminal");
+        assert!(items[3].minimized);
+    }
+
+    #[test]
+    fn format_left_bar_app_tooltip_distinguishes_titles_and_minimized() {
+        let with_title = LeftBarAppItem {
+            window_id: 1,
+            desktop_id: Some("firefox.desktop".into()),
+            display_name: "Firefox".into(),
+            title: "Docs".into(),
+            focused: true,
+            minimized: false,
+        };
+        assert_eq!(format_left_bar_app_tooltip(&with_title), "Firefox — Docs");
+
+        let same_title = LeftBarAppItem {
+            window_id: 2,
+            desktop_id: Some("firefox.desktop".into()),
+            display_name: "Firefox".into(),
+            title: "firefox".into(),
+            focused: false,
+            minimized: false,
+        };
+        assert_eq!(format_left_bar_app_tooltip(&same_title), "Firefox");
+
+        let minimized_item = LeftBarAppItem {
+            window_id: 3,
+            desktop_id: Some("org.ringo.Terminal.desktop".into()),
+            display_name: "Ringo Terminal".into(),
+            title: "fish".into(),
+            focused: false,
+            minimized: true,
+        };
+        assert_eq!(
+            format_left_bar_app_tooltip(&minimized_item),
+            "Ringo Terminal — fish (最小化)"
+        );
     }
 }

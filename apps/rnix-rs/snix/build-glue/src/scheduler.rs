@@ -104,18 +104,31 @@ struct PrioritySemaphoreState {
 }
 
 struct PrioritySemaphore {
+    total_permits: usize,
     state: Mutex<PrioritySemaphoreState>,
 }
 
 impl PrioritySemaphore {
     fn new(permits: usize) -> Self {
+        let total = permits.max(1);
         Self {
+            total_permits: total,
             state: Mutex::new(PrioritySemaphoreState {
-                available: permits,
+                available: total,
                 next_seq: 0,
                 waiters: BinaryHeap::new(),
             }),
         }
+    }
+
+    fn total_permits(&self) -> usize {
+        self.total_permits
+    }
+
+    fn active_and_queued(&self) -> (usize, usize) {
+        let st = self.state.lock();
+        let active = self.total_permits.saturating_sub(st.available);
+        (active, st.waiters.len())
     }
 
     fn release(&self) {
@@ -263,6 +276,30 @@ impl ClosureCache {
             }
         }
     }
+}
+
+/// Compute per-build `NIX_BUILD_CORES` dynamically from the total core budget
+/// (`base_cores * total_permits`, capped by `avail_cpus`) divided across currently
+/// active + queued jobs, clamped to `[base_cores, budget]`.
+pub fn compute_dynamic_build_cores(
+    base_cores: usize,
+    total_permits: usize,
+    avail_cpus: usize,
+    active_jobs: usize,
+    queued_jobs: usize,
+) -> usize {
+    if total_permits <= 1 || base_cores == 0 {
+        return base_cores;
+    }
+    let cap = avail_cpus.max(1);
+    let budget = base_cores
+        .saturating_mul(total_permits)
+        .min(cap)
+        .max(base_cores);
+    let demand = active_jobs
+        .saturating_add(queued_jobs)
+        .clamp(1, total_permits);
+    (budget / demand).max(base_cores)
 }
 
 /// Runtime configuration for [`BuildScheduler`] (binary caches, signature verification, build cores).
@@ -1187,9 +1224,6 @@ impl BuildScheduler {
                 drv_path.to_absolute_path()
             )));
         }
-        let builder_cfg = BuilderConfig {
-            build_cores: cfg.build_cores,
-        };
 
         let span = Span::current();
         span.pb_start();
@@ -1317,6 +1351,25 @@ impl BuildScheduler {
             Some(nodes)
         };
 
+        let drv_priority = self.drv_priorities.read().get(drv_path).copied().unwrap_or(0);
+        let _permit = self.concurrent_builds.acquire(drv_priority).await;
+        let (active_jobs, queued_jobs) = self.concurrent_builds.active_and_queued();
+        let avail_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let effective_build_cores = cfg.build_cores.map(|base| {
+            compute_dynamic_build_cores(
+                base,
+                self.concurrent_builds.total_permits(),
+                avail_cpus,
+                active_jobs,
+                queued_jobs,
+            )
+        });
+        let builder_cfg = BuilderConfig {
+            build_cores: effective_build_cores,
+        };
+
         let (build_request, drv_opts) = builder::derivation_into_build_request_from_metadata(
             (*drv).clone(),
             &resolved_inputs,
@@ -1357,9 +1410,6 @@ impl BuildScheduler {
             .collect();
 
         span.pb_set_message(&format!("🔨Building {}", drv_path));
-
-        let drv_priority = self.drv_priorities.read().get(drv_path).copied().unwrap_or(0);
-        let _permit = self.concurrent_builds.acquire(drv_priority).await;
 
         enum OutputPayload {
             Castore(Node),
@@ -3285,5 +3335,51 @@ mod tests {
             .await
             .unwrap_err();
         assert!(broken_err.to_string().contains("substitution of"));
+    }
+
+    #[test]
+    fn compute_dynamic_build_cores_scales_with_active_and_queued_jobs() {
+        // Single-job mode (e.g., 8 GB profile 1x4 or explicit --max-jobs 1) stays at base_cores.
+        assert_eq!(compute_dynamic_build_cores(4, 1, 16, 1, 0), 4);
+        assert_eq!(compute_dynamic_build_cores(2, 1, 16, 1, 3), 2);
+        assert_eq!(compute_dynamic_build_cores(0, 4, 16, 1, 0), 0);
+
+        // SP workstation (4x4 budget = 16 on 16-CPU host):
+        assert_eq!(compute_dynamic_build_cores(4, 4, 16, 1, 0), 16);
+        assert_eq!(compute_dynamic_build_cores(4, 4, 16, 2, 0), 8);
+        assert_eq!(compute_dynamic_build_cores(4, 4, 16, 1, 1), 8);
+        assert_eq!(compute_dynamic_build_cores(4, 4, 16, 2, 1), 5);
+        assert_eq!(compute_dynamic_build_cores(4, 4, 16, 4, 0), 4);
+        assert_eq!(compute_dynamic_build_cores(4, 4, 16, 4, 12), 4);
+
+        // Capped by host CPU count.
+        assert_eq!(compute_dynamic_build_cores(4, 4, 8, 1, 0), 8);
+        assert_eq!(compute_dynamic_build_cores(4, 4, 8, 2, 0), 4);
+    }
+
+    #[tokio::test]
+    async fn priority_semaphore_tracks_active_and_queued_counts() {
+        let sem = Arc::new(PrioritySemaphore::new(2));
+        assert_eq!(sem.total_permits(), 2);
+        assert_eq!(sem.active_and_queued(), (0, 0));
+
+        let p1 = sem.acquire(10).await;
+        assert_eq!(sem.active_and_queued(), (1, 0));
+        let p2 = sem.acquire(5).await;
+        assert_eq!(sem.active_and_queued(), (2, 0));
+
+        let sem_clone = Arc::clone(&sem);
+        let waiter = tokio::spawn(async move {
+            let _p3 = sem_clone.acquire(20).await;
+        });
+        while sem.active_and_queued().1 == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(sem.active_and_queued(), (2, 1));
+
+        drop(p1);
+        waiter.await.unwrap();
+        drop(p2);
+        assert_eq!(sem.active_and_queued(), (0, 0));
     }
 }

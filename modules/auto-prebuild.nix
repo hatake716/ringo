@@ -90,7 +90,9 @@ let
       cp -f "$workdir/flake.lock" "$state_dir/flake.lock"
       cp -f "$workdir/pkgs/sources.json" "$state_dir/sources.json"
       printf '%s\n' "$toplevel" > "$state_dir/toplevel"
+      git -C "$repo_root" rev-parse HEAD > "$state_dir/head_rev" 2>/dev/null || true
       date -Iseconds > "$state_dir/timestamp"
+      date +%s > "$state_dir/timestamp_epoch"
       echo "ringo-weekly-prebuild complete: $toplevel"
     '';
   };

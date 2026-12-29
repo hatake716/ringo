@@ -1760,6 +1760,7 @@ impl GraphCanvas {
             if !st.is_node_visible(idx) {
                 return;
             }
+            st.needs_fit = false;
             st.selected = Some(idx);
             if let Some(sn) = st.sim.nodes.get(idx) {
                 let target_zoom = st.zoom.max(0.85);

@@ -93,6 +93,14 @@ pub const CATALOG_COMMANDS: &[&str] = &[
     "spotify_save",
     "connect_spotify_playback",
     "save_playlist_to_library",
+    "integrations_status",
+    "integrations_set",
+    "spotify_connect",
+    "spotify_cancel_connect",
+    "spotify_disconnect",
+    "spotify_test",
+    "soloist_release",
+    "ytmusic_test_cookies",
     "plugin.call",
 ];
 
@@ -930,7 +938,7 @@ impl Response {
             _ => {}
         }
         if self.needs_auth() {
-            return "サインインが必要です。cliamp の画面でサインインしてください".to_string();
+            return "サインインが必要です。サービス連携画面からログインしてください".to_string();
         }
         if self.error == "not found" {
             return "見つかりません".to_string();

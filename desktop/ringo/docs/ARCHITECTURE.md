@@ -9,7 +9,7 @@ Ringo は `gnome-shell`・`mutter`・`gjs`・`gnome-session`・`gnome-settings-d
 | `desktop/ringo/default.nix` | 統一エントリポイント（`core/`・`ui/qt-theme.nix`・`modules/` を統合） |
 | `desktop/ringo/core/` | `default.nix`（セッション・グリーター配線のみ）、`modules/`（`tuigreet.nix`・`ringo-session.nix`・`greeter-units.nix`）、`schemas/`（`org.gnome.{shell,mutter,settings-daemon}.compat.gschema.xml`）。旧 GNOME 51 凍結 / `core/pkgs/` / `pkgs.ringoCore` / `gnome-software` オーバーレイ・パッチは廃止済み |
 | `desktop/ringo/shell/` | 3 ディレクトリ: 純 Rust コンポジタ・UI・IPC（`ringo-shell-rs/`）、共通契約クレート（`ringo-common/`、`keybindings.rs` 含む）、補助・検証ツール群（`ringo-tools-rs/`）。旧 `ringo-shell-hotpath-rs/`・`ringo-shell-relays/` は廃止済み |
-| `desktop/ringo/extensions/` | 11 ディレクトリ: 旧拡張パッケージ 19 本（`pkgs/ringo-extension-*.nix`・`pkgs/lib/extensions.nix`・`pkgs.ringoExtensions`・`desktop/ringo/extensions/default.nix`）および旧 GNOME Shell JS/FFI 実装は削除済み。現在は `ringo-shell-rs` が組み込む Rust コアクレート参照元（`dock-core` / `lg-core` / `menubar-core` / `global-menu-core` / `notchnux-core` / `notchnux-prefs`）・`pkgs/ringo-schemas.nix` のスキーマ定義元・ショートカット JSON 資産・`ringo-desktop/lib/{glass/palette.js,appearance.js}`・Ringo エンブレム SVG 等のみを保持 |
+| `desktop/ringo/extensions/` | 11 ディレクトリ: 旧拡張パッケージ 19 本（`pkgs/ringo-extension-*.nix`・`pkgs/lib/extensions.nix`・`pkgs.ringoExtensions`・`desktop/ringo/extensions/default.nix`）および旧 GNOME Shell JS/FFI 実装は削除済み。現在は `ringo-shell-rs` が組み込む Rust コアクレート参照元（`dock-core` / `lg-core` / `menubar-core` / `global-menu-core` / `notchnux-core`）・`pkgs/ringo-schemas.nix` のスキーマ定義元・ショートカット JSON 資産・`ringo-desktop/lib/{glass/palette.js,appearance.js}`・Ringo エンブレム SVG 等のみを保持 |
 | `desktop/ringo/apps/` | 21 ディレクトリ: Ringo 統合デスクトップアプリ群 & 資産（Files(RS)・Ringo Terminal (`ringo-terminal-rs`)・Ringo Spotlight・`gtk-apps-rs/`（16 クレート: システム設定・システム管理・初回起動ツアーガイド (`ringo-tour`)・AI 共有記憶・Android ミラーリング・ソフトウェアストア・電卓・テキストエディター・画像/PDF ビューアー等）・ミュージック・ファイル共有・Web ランチャー（Google カレンダー含む）） |
 | `desktop/ringo/modules/` | 統合アプリ・起動画面・連係・トレイ・ファン制御の NixOS モジュール（`default.nix` + 9 モジュール） |
 | `desktop/ringo/ui/` | 凍結アートワーク資産（`assets.nix` + `frozen-assets.json`）、共通デザイントークン（`tokens.json`）、GTK/Kvantum/fcitx5/KDE テーマ生成（`theme-assets.nix`）、フォント（`fontconfig.nix`）、Qt テーマ（`qt-theme.nix`）、dconf 宣言・適用（`dconf-settings.nix`, `dconf-defaults.nix`, `apply.nix`）、日本語翻訳（`ja/*.po`）、GTK プローブテスト（`tests/`）。旧 `shell-theme.nix`・旧パッチ群は削除済み |
@@ -20,7 +20,7 @@ Ringo は `gnome-shell`・`mutter`・`gjs`・`gnome-session`・`gnome-settings-d
 
 - **Wayland セッション（純 systemd）**: `ringo`（[`pkgs/ringo-shell-rs.nix`](../../../pkgs/ringo-shell-rs.nix) 同梱の `bin/ringo-session`、`share/wayland-sessions/ringo.desktop`、`lib/systemd/user/org.ringo.Shell@user.service`、`lib/systemd/user/ringo-session.target`、`DesktopNames=Ringo`）
 - **Nix パッケージ名前空間**:
-  - `pkgs.localPackages.ringo-shell-rs`（Smithay 0.7 コンポジタ `ringo-shell`・GTK4 layer-shell UI `ringo-shell-ui`・`ringo-session`・`ringo-notch-prefs`）
+  - `pkgs.localPackages.ringo-shell-rs`（Smithay 0.7 コンポジタ `ringo-shell`・GTK4 layer-shell UI `ringo-shell-ui`・`ringo-session`）
   - `pkgs.localPackages.ringo-schemas`（独立 GSettings スキーマ集約）
   - `pkgs.localPackages.ringo-tools-rs`（外観反映・`tuigreet` 同期・dconf 移行・検証ツール群）
   - `pkgs.localPackages.ringo-files-rs`（Files(RS)、`files-rs.portal`、`org.freedesktop.FileManager1`）
@@ -50,7 +50,7 @@ Ringo は `gnome-shell`・`mutter`・`gjs`・`gnome-session`・`gnome-settings-d
 | `ringo-global-menu-rs` | `ringo-shell-rs` 組込み Rust クレート（`global-menu-core`）、スキーマ定義元（`org.ringo.shell.extensions.global-menu`）、アプリ別ショートカット JSON 資産 |
 | `ringo-liquid-glass-rs` | `ringo-shell-rs` 組込み Rust クレート（`lg-core`）、スキーマ定義元（`org.ringo.shell.extensions.liquid-glass`）、override / `tint-strength-keys` 互換資産 |
 | `ringo-menu-bar-rs` | `ringo-shell-rs` 組込み Rust クレート（`menubar-core`） |
-| `ringo-notch-rs` | `ringo-shell-rs` 組込み Rust クレート（`notchnux-core`, `notchnux-prefs`） |
+| `ringo-notch-rs` | `ringo-shell-rs` 組込み Rust クレート（`notchnux-core`） |
 | `ringo-panel-button` | スキーマ定義元（`org.ringo.shell.extensions.panel-button`）、Ringo エンブレム SVG 資産 |
 | `ringo-workers-rs` | スキーマ定義元（`org.ringo.shell.extensions.circle-to-search`） |
 

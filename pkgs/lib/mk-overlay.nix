@@ -83,4 +83,47 @@ in
       }
     else
       prev.python314;
+
+  # Ringo デスクトップと OpenCode 向けの共通オーバーレイをここへ集約し、
+  # standalonePkgs (flake.nix packages) と NixOS 構成の drvPath 一致を保つ。
+  whitesur-icon-theme =
+    if prev ? whitesur-icon-theme then
+      prev.whitesur-icon-theme.override {
+        boldPanelIcons = true;
+      }
+    else
+      prev.whitesur-icon-theme;
+
+  librepods =
+    if prev ? librepods then
+      prev.librepods.overrideAttrs (old: {
+        postPatch = (old.postPatch or "") + ''
+          cp ${../../desktop/ringo/themes/librepods.svg} assets/librepods.svg
+          ${prev.buildPackages.librsvg}/bin/rsvg-convert -w 512 -h 512 \
+            -o assets/airpods.png assets/librepods.svg
+        '';
+      })
+    else
+      prev.librepods;
+
+  opencode =
+    if
+      prev ? opencode
+      && prev.stdenv.hostPlatform.system == "x86_64-linux"
+      && prev.opencode.version == "2.2.5"
+      && prev.opencode.node_modules.outputHash == "sha256-xfOVcw1+waLVNhFDwzOtzxrUSQEogvn88YomydOlhwc="
+    then
+      prev.opencode.overrideAttrs (old: {
+        node_modules = old.node_modules.overrideAttrs (_: {
+          outputHash = "sha256-prx9dX7kUvs/E3zopkaPk5LXh3xJAy5sZeum/W8L7cA=";
+        });
+      })
+    else
+      prev.opencode;
+
+  gamemode =
+    if prev ? gamemode then
+      final.localPackages.gamemode-ringo
+    else
+      prev.gamemode;
 }

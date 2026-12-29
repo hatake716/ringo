@@ -40,9 +40,3 @@ zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
 tempfile = "3"
-
-[profile.release]
-opt-level = 2
-lto = false
-codegen-units = 16
-strip = "symbols"

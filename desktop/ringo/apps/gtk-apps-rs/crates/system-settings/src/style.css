@@ -1314,3 +1314,236 @@ window.macos-system-settings textview.sp-prompt-textview > text {
   font-size: 12px;
   line-height: 1.5;
 }
+
+/* ==================================================================
+ * アプリケーション → スクリーンタイム（グラフィカル集計ダッシュボード）
+ * ================================================================== */
+
+window.macos-system-settings .screen-time-card {
+  padding: 16px;
+}
+
+window.macos-system-settings .screen-time-seg-group {
+  padding: 2px;
+  border-radius: 8px;
+  background-color: var(--ss-field-bg);
+  border: 1px solid var(--ss-field-edge);
+}
+
+window.macos-system-settings button.screen-time-seg-btn {
+  min-height: 24px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: none;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ss-dim);
+}
+
+window.macos-system-settings button.screen-time-seg-btn:hover:not(:checked) {
+  background-color: var(--ss-hover);
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings button.screen-time-seg-btn:checked {
+  background-color: var(--ss-capsule-bg);
+  color: var(--ss-fg);
+  font-weight: 600;
+  box-shadow:
+    inset 0 1px var(--ss-capsule-highlight),
+    0 1px 2px var(--ss-capsule-shadow);
+}
+
+window.macos-system-settings button.screen-time-widget-btn {
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background-color: var(--ss-capsule-bg);
+  background-image: none;
+  border: 1px solid var(--ss-capsule-edge);
+  box-shadow:
+    inset 0 1px var(--ss-capsule-highlight),
+    0 1px 2px var(--ss-capsule-shadow);
+  color: var(--ss-fg);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window.macos-system-settings button.screen-time-widget-btn:hover {
+  background-color: var(--ss-hover);
+}
+
+window.macos-system-settings button.screen-time-widget-btn.is-placed {
+  background-color: alpha(var(--accent-bg-color, @liquid_accent), 0.16);
+  border-color: alpha(var(--accent-bg-color, @liquid_accent), 0.45);
+  color: var(--accent-bg-color, @liquid_accent);
+  font-weight: 600;
+}
+
+window.macos-system-settings menubutton.screen-time-reset-btn > button {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0 6px;
+  border-radius: 8px;
+  background-color: var(--ss-capsule-bg);
+  background-image: none;
+  border: 1px solid var(--ss-capsule-edge);
+  box-shadow:
+    inset 0 1px var(--ss-capsule-highlight),
+    0 1px 2px var(--ss-capsule-shadow);
+  color: var(--ss-dim);
+}
+
+window.macos-system-settings menubutton.screen-time-reset-btn > button:hover {
+  background-color: var(--ss-hover);
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings .screen-time-reset-menu {
+  padding: 4px;
+  min-width: 170px;
+}
+
+window.macos-system-settings .screen-time-reset-menu button {
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: none;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: var(--ss-fg);
+  font-size: 12.5px;
+  font-weight: 450;
+}
+
+window.macos-system-settings .screen-time-reset-menu button:hover {
+  background-color: var(--ss-hover);
+}
+
+window.macos-system-settings .screen-time-reset-menu button.is-danger {
+  color: #e03131;
+}
+
+@media (prefers-color-scheme: dark) {
+  window.macos-system-settings .screen-time-reset-menu button.is-danger {
+    color: #ff6b6b;
+  }
+}
+
+window.macos-system-settings .screen-time-period-caption {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ss-dim);
+}
+
+window.macos-system-settings .screen-time-hero-total {
+  font-size: 28px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.5px;
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings .screen-time-live-dot {
+  min-width: 7px;
+  min-height: 7px;
+  border-radius: 999px;
+  background-color: var(--ss-dim);
+  opacity: 0.45;
+}
+
+window.macos-system-settings .screen-time-live-dot.is-active {
+  background-color: #30d158;
+  opacity: 1.0;
+}
+
+window.macos-system-settings .screen-time-active-label {
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--ss-dim);
+}
+
+window.macos-system-settings .screen-time-sub-heading {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings .screen-time-legend-flow {
+  margin-top: 2px;
+}
+
+window.macos-system-settings .screen-time-legend-chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background-color: var(--ss-field-bg);
+  border: 1px solid var(--ss-field-edge);
+}
+
+window.macos-system-settings .screen-time-legend-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings .screen-time-app-row {
+  padding: 4px 2px;
+}
+
+window.macos-system-settings .screen-time-app-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings .screen-time-active-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  background-color: rgba(48, 209, 88, 0.16);
+  color: #28a745;
+}
+
+@media (prefers-color-scheme: dark) {
+  window.macos-system-settings .screen-time-active-badge {
+    color: #51cf66;
+  }
+}
+
+window.macos-system-settings .screen-time-app-duration {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--ss-fg);
+}
+
+window.macos-system-settings button.screen-time-expand-btn {
+  min-height: 26px;
+  padding: 2px 14px;
+  border-radius: 999px;
+  background-color: var(--ss-field-bg);
+  border: 1px solid var(--ss-field-edge);
+  color: var(--ss-fg);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+window.macos-system-settings button.screen-time-expand-btn:hover {
+  background-color: var(--ss-hover);
+}
+
+window.macos-system-settings .screen-time-empty-box {
+  padding: 8px 4px;
+}
+
+window.macos-system-settings .screen-time-empty-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ss-fg);
+}

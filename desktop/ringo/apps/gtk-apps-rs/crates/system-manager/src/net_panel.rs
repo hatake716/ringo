@@ -18,6 +18,7 @@ use pango::EllipsizeMode;
 use serde_json::{json, Value};
 
 use crate::net_core::Collector;
+use crate::scale::{scaled_i32, scaled_spacing, LayoutState, MAX_SCALE, MIN_SCALE};
 use crate::speedtest::{run_test, SpeedProgress, SpeedResult, MAX_DOWNLOAD_BYTES, MAX_UPLOAD_BYTES};
 
 pub const APP_ID: &str = "io.github.hatake716.SystemManager";
@@ -87,6 +88,7 @@ fn atomic_json(path: &Path, data: &Value) -> std::io::Result<()> {
 struct TrafficGraph {
     widget: gtk::DrawingArea,
     history: Rc<RefCell<VecDeque<Option<(f64, f64, f64)>>>>,
+    scale: Rc<Cell<f64>>,
 }
 
 impl TrafficGraph {
@@ -97,11 +99,33 @@ impl TrafficGraph {
             .build();
         let history: Rc<RefCell<VecDeque<Option<(f64, f64, f64)>>>> =
             Rc::new(RefCell::new(VecDeque::with_capacity(180)));
+        let scale = Rc::new(Cell::new(MAX_SCALE));
         let h_c = history.clone();
+        let sc = scale.clone();
         widget.set_draw_func(move |w, cr, width, height| {
-            Self::draw(w, cr, width, height, &h_c.borrow());
+            Self::draw(w, cr, width, height, &h_c.borrow(), sc.get());
         });
-        Self { widget, history }
+        Self {
+            widget,
+            history,
+            scale,
+        }
+    }
+
+    fn set_scale(&self, scale: f64) {
+        let s = if scale.is_finite() {
+            scale.clamp(MIN_SCALE, MAX_SCALE)
+        } else {
+            MAX_SCALE
+        };
+        let target_h = scaled_i32(165, s, 100);
+        if self.widget.content_height() != target_h {
+            self.widget.set_content_height(target_h);
+        }
+        if (self.scale.get() - s).abs() >= 1e-4 {
+            self.scale.set(s);
+            self.widget.queue_draw();
+        }
     }
 
     fn push(&self, item: Option<(f64, f64, f64)>) {
@@ -119,12 +143,13 @@ impl TrafficGraph {
         width: i32,
         height: i32,
         values: &VecDeque<Option<(f64, f64, f64)>>,
+        scale: f64,
     ) {
         let w = width as f64;
         let h = height as f64;
-        let padding = 8.0;
-        let top = 24.0;
-        let bottom = h - 24.0;
+        let padding = (8.0 * scale).max(5.0);
+        let top = (24.0 * scale).max(18.0);
+        let bottom = h - (24.0 * scale).max(18.0);
         let extent = (bottom - top).max(1.0);
 
         let max_val = values
@@ -151,12 +176,13 @@ impl TrafficGraph {
 
         cr.set_source_rgba(color.red() as f64, color.green() as f64, color.blue() as f64, 0.55);
         cr.select_font_face("Geist", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
-        cr.set_font_size(10.0);
-        cr.move_to(padding, 13.0);
+        let font_size = (10.0 * scale).max(8.5);
+        cr.set_font_size(font_size);
+        cr.move_to(padding, (top - 9.0).max(10.0));
         let _ = cr.show_text(&rate_text(Some(max_val)));
         cr.move_to(padding, h - 3.0);
         let _ = cr.show_text("180 s");
-        cr.move_to((w - 38.0).max(padding), h - 3.0);
+        cr.move_to((w - (38.0 * scale).max(30.0)).max(padding), h - 3.0);
         let _ = cr.show_text("now");
 
         let is_dark = adw::StyleManager::default().is_dark();
@@ -217,6 +243,7 @@ impl TrafficGraph {
 }
 
 struct DirWidgets {
+    controls: gtk::Box,
     search: gtk::SearchEntry,
     local: gtk::CheckButton,
     count: gtk::Label,
@@ -237,12 +264,14 @@ pub struct NetworkPanel {
     history_path: PathBuf,
     timer_id: RefCell<Option<glib::SourceId>>,
 
+    page_contents: Vec<gtk::Box>,
     live_label: gtk::Label,
     stack: gtk::Stack,
     status_card: gtk::Box,
     status_icon: gtk::Image,
     status_title: gtk::Label,
     status_detail: gtk::Label,
+    metrics_row: gtk::FlowBox,
     metrics: HashMap<&'static str, gtk::Label>,
     graph: TrafficGraph,
     interface_box: gtk::Box,
@@ -258,6 +287,7 @@ pub struct NetworkPanel {
     cancel_button: gtk::Button,
     progress: gtk::ProgressBar,
     speed_message: gtk::Label,
+    sp_results: gtk::FlowBox,
     speed_values: HashMap<&'static str, gtk::Label>,
     speed_history: gtk::Box,
 }
@@ -273,7 +303,7 @@ impl NetworkPanel {
             .build();
         let content = make_box(true, 16, "sm-page");
         let heading = make_box(true, 4, "");
-        heading.append(&make_label(title, "sm-page-title", false, false, false));
+        heading.append(&make_label(title, "sm-page-title", true, false, false));
         heading.append(&make_label(subtitle, "sm-page-subtitle", true, false, false));
         content.append(&heading);
         clamp.set_child(Some(&content));
@@ -284,7 +314,7 @@ impl NetworkPanel {
     fn ns_card(title: &str, detail: &str, tone: &[&str]) -> (gtk::Box, gtk::Label) {
         let card = make_box(true, 6, "sm-card sm-metric-card");
         card.set_hexpand(true);
-        card.append(&make_label(title, "sm-caption", false, false, false));
+        card.append(&make_label(title, "sm-caption", true, false, false));
         let mut val_cls = vec!["sm-metric-value"];
         val_cls.extend_from_slice(tone);
         let number = make_label("—", &val_cls.join(" "), false, false, false);
@@ -305,7 +335,8 @@ impl NetworkPanel {
         let widget = make_box(true, 0, "");
         let toolbar = make_box(false, 6, "");
         toolbar.set_valign(gtk::Align::Center);
-        let live_label = make_label("● 取得中", "sm-toolbar-pill", false, false, false);
+        let live_label = make_label("● 取得中", "sm-toolbar-pill", false, false, true);
+        live_label.set_max_width_chars(16);
         live_label.set_valign(gtk::Align::Center);
         toolbar.append(&live_label);
         let pause_button = gtk::ToggleButton::builder()
@@ -340,7 +371,8 @@ impl NetworkPanel {
         shield.set_valign(gtk::Align::Center);
         status_card.append(&shield);
         let words = make_box(true, 3, "");
-        let status_title = make_label("監視を開始しています", "sm-section-title", false, false, false);
+        words.set_hexpand(true);
+        let status_title = make_label("監視を開始しています", "sm-section-title", true, false, false);
         let status_detail = make_label(
             "接続・インターフェース・拒否ログを確認中",
             "sm-muted",
@@ -353,7 +385,16 @@ impl NetworkPanel {
         status_card.append(&words);
         ov_content.append(&status_card);
 
-        let metrics_row = gtk::Box::builder().spacing(12).homogeneous(true).build();
+        let metrics_row = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .min_children_per_line(1)
+            .max_children_per_line(4)
+            .homogeneous(true)
+            .row_spacing(12)
+            .column_spacing(12)
+            .valign(gtk::Align::Start)
+            .hexpand(true)
+            .build();
         let mut metrics = HashMap::new();
         for (key, title, detail, tone) in [
             ("rx", "↓ 受信速度", "物理インターフェース合計", &["blue"][..]),
@@ -363,13 +404,16 @@ impl NetworkPanel {
         ] {
             let (card, val) = Self::ns_card(title, detail, tone);
             metrics_row.append(&card);
+            if let Some(child) = card.parent().and_downcast::<gtk::FlowBoxChild>() {
+                child.set_focusable(false);
+            }
             metrics.insert(key, val);
         }
         ov_content.append(&metrics_row);
 
         let chart_card = make_box(true, 12, "sm-card");
         let chart_hdr = make_box(false, 14, "");
-        let c_title = make_label("トラフィック", "sm-section-title", false, false, false);
+        let c_title = make_label("トラフィック", "sm-section-title", false, false, true);
         c_title.set_hexpand(true);
         chart_hdr.append(&c_title);
         chart_hdr.append(&make_label("● 受信", "sm-legend-rx sm-caption", false, false, false));
@@ -379,7 +423,7 @@ impl NetworkPanel {
         chart_card.append(&graph.widget);
         ov_content.append(&chart_card);
 
-        ov_content.append(&make_label("ネットワークインターフェース", "sm-section-title", false, false, false));
+        ov_content.append(&make_label("ネットワークインターフェース", "sm-section-title", true, false, false));
         let interface_box = make_box(true, 0, "sm-grouped-list");
         ov_content.append(&interface_box);
         let health_label = make_label("", "sm-caption", true, true, false);
@@ -393,7 +437,7 @@ impl NetworkPanel {
         ));
         stack.add_named(&ov_scroll, Some("overview"));
 
-        let build_conn_page = |sending: bool| -> (gtk::ScrolledWindow, Rc<DirWidgets>) {
+        let build_conn_page = |sending: bool| -> (gtk::ScrolledWindow, gtk::Box, Rc<DirWidgets>) {
             let (scroll, content) = Self::ns_page(
                 if sending { "送信の詳細" } else { "受信の詳細" },
                 if sending {
@@ -419,7 +463,7 @@ impl NetworkPanel {
             let local = gtk::CheckButton::with_label("ローカル・待受も表示");
             controls.append(&local);
             content.append(&controls);
-            let count = make_label("取得中", "sm-caption", false, false, false);
+            let count = make_label("取得中", "sm-caption", true, false, false);
             content.append(&count);
             let rows = gtk::ListBox::builder()
                 .selection_mode(gtk::SelectionMode::None)
@@ -429,7 +473,9 @@ impl NetworkPanel {
             content.append(&rows);
             (
                 scroll,
+                content,
                 Rc::new(DirWidgets {
+                    controls,
                     search,
                     local,
                     count,
@@ -438,8 +484,8 @@ impl NetworkPanel {
                 }),
             )
         };
-        let (send_scroll, send_widgets) = build_conn_page(true);
-        let (recv_scroll, receive_widgets) = build_conn_page(false);
+        let (send_scroll, send_content, send_widgets) = build_conn_page(true);
+        let (recv_scroll, recv_content, receive_widgets) = build_conn_page(false);
         stack.add_named(&send_scroll, Some("send"));
         stack.add_named(&recv_scroll, Some("receive"));
 
@@ -447,7 +493,7 @@ impl NetworkPanel {
         let (al_scroll, al_content) =
             Self::ns_page("不審な通信", "判定の根拠を確認し、必要な対応を判断できます。");
         let note_card = make_box(true, 6, "sm-card");
-        note_card.append(&make_label("理由を添えた検知", "sm-section-title", false, false, false));
+        note_card.append(&make_label("理由を添えた検知", "sm-section-title", true, false, false));
         note_card.append(&make_label(
             "外部向けの待受、平文サービスの可能性、拒否ログの集中などを確認します。検知は悪意の断定ではありません。既存のファイアウォールと通知の設定を維持します。",
             "sm-muted",
@@ -468,7 +514,7 @@ impl NetworkPanel {
             "現在の通信量と、インターネットへの実測速度を分けて確認します。",
         );
         let sp_info = make_box(true, 12, "sm-card");
-        sp_info.append(&make_label("Cloudflare への HTTPS 測定", "sm-section-title", false, false, false));
+        sp_info.append(&make_label("Cloudflare への HTTPS 測定", "sm-section-title", true, false, false));
         sp_info.append(&make_label(
             &format!(
                 "開始すると受信 最大 {}・送信 最大 {} の測定用データを転送します。ファイルや通信内容は送信しません。測定先には接続元IPが伝わります。",
@@ -501,7 +547,16 @@ impl NetworkPanel {
         sp_info.append(&speed_message);
         sp_content.append(&sp_info);
 
-        let sp_results = gtk::Box::builder().spacing(12).homogeneous(true).build();
+        let sp_results = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .min_children_per_line(1)
+            .max_children_per_line(4)
+            .homogeneous(true)
+            .row_spacing(12)
+            .column_spacing(12)
+            .valign(gtk::Align::Start)
+            .hexpand(true)
+            .build();
         let mut speed_values = HashMap::new();
         for (key, title, tone) in [
             ("download_mbps", "↓ ダウンロード", &["blue"][..]),
@@ -511,6 +566,9 @@ impl NetworkPanel {
         ] {
             let (card, val) = Self::ns_card(title, "", tone);
             sp_results.append(&card);
+            if let Some(child) = card.parent().and_downcast::<gtk::FlowBoxChild>() {
+                child.set_focusable(false);
+            }
             speed_values.insert(key, val);
         }
         sp_content.append(&sp_results);
@@ -521,12 +579,14 @@ impl NetworkPanel {
             false,
             false,
         ));
-        sp_content.append(&make_label("このPCでの測定履歴", "sm-section-title", false, false, false));
+        sp_content.append(&make_label("このPCでの測定履歴", "sm-section-title", true, false, false));
         let speed_history = make_box(true, 0, "sm-grouped-list");
         sp_content.append(&speed_history);
         stack.add_named(&sp_scroll, Some("speed"));
 
         widget.append(&stack);
+
+        let page_contents = vec![ov_content, send_content, recv_content, al_content, sp_content];
 
         let panel = Rc::new(Self {
             widget,
@@ -540,12 +600,14 @@ impl NetworkPanel {
             speed_result: RefCell::new(None),
             history_path,
             timer_id: RefCell::new(None),
+            page_contents,
             live_label,
             stack,
             status_card,
             status_icon: shield,
             status_title,
             status_detail,
+            metrics_row,
             metrics,
             graph,
             interface_box,
@@ -558,6 +620,7 @@ impl NetworkPanel {
             cancel_button: cancel_button.clone(),
             progress,
             speed_message,
+            sp_results,
             speed_values,
             speed_history,
         });
@@ -598,6 +661,45 @@ impl NetworkPanel {
         }
 
         panel
+    }
+
+    pub fn apply_layout(&self, state: LayoutState) {
+        self.live_label.set_visible(state.content_width >= 430);
+        self.toolbar
+            .set_spacing(scaled_spacing(6, state.scale, 4));
+        self.status_icon
+            .set_pixel_size(scaled_i32(28, state.scale, 20));
+        self.graph.set_scale(state.scale);
+
+        let cols = if state.content_width < 340 {
+            1
+        } else if state.content_width < 760 {
+            2
+        } else {
+            4
+        };
+        let gap = scaled_spacing(12, state.scale, 7) as u32;
+        for flow in [&self.metrics_row, &self.sp_results] {
+            flow.set_max_children_per_line(cols);
+            flow.set_row_spacing(gap);
+            flow.set_column_spacing(gap);
+        }
+
+        let stacked_ctrl = state.content_width < 480;
+        for dw in [&self.send_widgets, &self.receive_widgets] {
+            dw.controls.set_orientation(if stacked_ctrl {
+                gtk::Orientation::Vertical
+            } else {
+                gtk::Orientation::Horizontal
+            });
+            dw.controls
+                .set_spacing(scaled_spacing(12, state.scale, 6));
+        }
+
+        let page_sp = scaled_spacing(16, state.scale, 8);
+        for page in &self.page_contents {
+            page.set_spacing(page_sp);
+        }
     }
 
     pub fn start(self: &Rc<Self>) {
@@ -781,10 +883,12 @@ impl NetworkPanel {
         clear_box(&self.interface_box);
         if let Some(ifaces) = sample["interfaces"].as_array() {
             for iface in ifaces {
-                let row = make_box(false, 16, "sm-list-row");
-                let name = make_label(iface["name"].as_str().unwrap_or(""), "sm-detail semibold", false, false, false);
-                name.set_width_chars(12);
-                row.append(&name);
+                let row = make_box(false, 12, "sm-list-row");
+                row.set_valign(gtk::Align::Center);
+                let left = make_box(true, 2, "");
+                left.set_hexpand(true);
+                let name = make_label(iface["name"].as_str().unwrap_or(""), "sm-detail semibold", false, false, true);
+                left.append(&name);
                 let included = iface["included_in_totals"].as_bool().unwrap_or(false);
                 let link_state = match iface["up"].as_bool() {
                     None => "状態不明",
@@ -802,20 +906,35 @@ impl NetworkPanel {
                 let det = make_label(
                     &format!("{kind_label}{link_state} · {inc_s}"),
                     "sm-caption",
+                    true,
+                    false,
+                    false,
+                );
+                left.append(&det);
+                row.append(&left);
+
+                let right = make_box(true, 2, "");
+                right.set_valign(gtk::Align::Center);
+                right.set_halign(gtk::Align::End);
+                let rx_l = make_label(
+                    &format!("↓ {}", rate_text(iface["rx_bps"].as_f64())),
+                    "sm-caption sm-mono",
                     false,
                     false,
                     false,
                 );
-                det.set_hexpand(true);
-                row.append(&det);
-                let rates = make_label(
-                    &format!("↓ {}   ↑ {}", rate_text(iface["rx_bps"].as_f64()), rate_text(iface["tx_bps"].as_f64())),
-                    "sm-caption",
+                rx_l.set_xalign(1.0);
+                let tx_l = make_label(
+                    &format!("↑ {}", rate_text(iface["tx_bps"].as_f64())),
+                    "sm-caption sm-mono",
                     false,
                     false,
                     false,
                 );
-                row.append(&rates);
+                tx_l.set_xalign(1.0);
+                right.append(&rx_l);
+                right.append(&tx_l);
+                row.append(&right);
                 self.interface_box.append(&row);
             }
         }
@@ -902,7 +1021,7 @@ impl NetworkPanel {
         candidates.truncate(200);
         for c in &candidates {
             let row = gtk::ListBoxRow::builder().activatable(true).build();
-            let line = make_box(false, 14, "sm-conn-row");
+            let line = make_box(false, 10, "sm-conn-row");
             line.set_valign(gtk::Align::Center);
             let icon = if c["origin"].as_str() == Some("listener") {
                 "network-server-symbolic"
@@ -1027,7 +1146,7 @@ impl NetworkPanel {
                 format_ts(self.snapshot.borrow()["sampled_at"].as_f64())
             ),
             "sm-caption",
-            false,
+            true,
             false,
             false,
         ));
@@ -1114,7 +1233,7 @@ impl NetworkPanel {
         let alerts = snap["alerts"].as_array().unwrap_or(&empty);
         if alerts.is_empty() {
             let card = make_box(true, 8, "sm-card");
-            card.append(&make_label("現在の観測範囲で検知はありません", "sm-section-title", false, false, false));
+            card.append(&make_label("現在の観測範囲で検知はありません", "sm-section-title", true, false, false));
             card.append(&make_label(
                 "情報の取得状態は「通信の状況」から確認できます。短時間で終了した通信や解析対象外の通信は含まれません。",
                 "sm-muted",
@@ -1140,13 +1259,15 @@ impl NetworkPanel {
             );
             badge.set_valign(gtk::Align::Center);
             hdr.append(&badge);
-            hdr.append(&make_label(a["title"].as_str().unwrap_or("確認事項"), "sm-section-title", true, false, false));
+            let title_lbl = make_label(a["title"].as_str().unwrap_or("確認事項"), "sm-section-title", true, false, false);
+            title_lbl.set_hexpand(true);
+            hdr.append(&title_lbl);
             card.append(&hdr);
             card.append(&make_label(a["detail"].as_str().unwrap_or(""), "sm-muted", true, true, false));
             card.append(&make_label(
                 &format!("{}  ·  {}", a["source"].as_str().unwrap_or(""), format_ts(a["timestamp"].as_f64())),
                 "sm-caption",
-                false,
+                true,
                 false,
                 false,
             ));
@@ -1326,8 +1447,8 @@ impl NetworkPanel {
             let ts = format_ts(item["completed_at"].as_f64());
             let dl = item["download_mbps"].as_f64().unwrap_or(0.0);
             let ul = item["upload_mbps"].as_f64().unwrap_or(0.0);
-            let row = make_box(false, 16, "sm-list-row");
-            let ts_lbl = make_label(&ts, "sm-caption", false, false, false);
+            let row = make_box(false, 10, "sm-list-row");
+            let ts_lbl = make_label(&ts, "sm-caption", false, false, true);
             ts_lbl.set_hexpand(true);
             row.append(&ts_lbl);
             row.append(&make_label(&format!("↓ {dl:.1} Mbps"), "sm-detail semibold sm-legend-rx", false, false, false));

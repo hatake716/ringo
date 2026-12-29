@@ -5,7 +5,8 @@
   lib,
   pkgs,
   stdenv,
-  fastCrane,
+  stdenvNoCC,
+  gtkWorkspaces,
   ...
 }:
 
@@ -16,46 +17,62 @@ let
     pkgs.pipewire
     pkgs.libpulseaudio
   ];
-  srcDir = ../desktop/ringo/apps/cliamp-daemon-rs;
+  unwrapped = gtkWorkspaces.mkDesktopGtkPackage {
+    pname = "cliamp-daemon-rs-unwrapped";
+    version = "2.4.0";
+    overlaySubdirs = [ "apps/cliamp-daemon-rs" ];
+    fileset = [
+      (lib.fileset.difference
+        ../desktop/ringo/apps/cliamp-daemon-rs
+        (lib.fileset.maybeMissing ../desktop/ringo/apps/cliamp-daemon-rs/target)
+      )
+    ];
+    cargoExtraArgs = "-p cliamp-daemon-rs";
+    env = {
+      SOLOIST_NIX_LD = nixLd;
+      SOLOIST_NIX_LD_LIBRARY_PATH = soloistLibPath;
+      SOLOIST_SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+    };
+    doInstallCheck = false;
+  };
 in
-fastCrane.mkFastPackage {
+stdenvNoCC.mkDerivation {
   pname = "cliamp-daemon-rs";
   version = "2.4.0";
-
-  depsSrc = lib.cleanSourceWith {
-    src = srcDir;
-    name = "source";
-    filter = path: type:
-      builtins.baseNameOf path != "target" && lib.cleanSourceFilter path type;
-  };
-  src = lib.fileset.toSource {
-    root = srcDir;
-    fileset = lib.fileset.difference srcDir (lib.fileset.maybeMissing (srcDir + "/target"));
-  };
-  cargoLock = ../desktop/ringo/apps/cliamp-daemon-rs/Cargo.lock;
-
-  env = {
-    SOLOIST_NIX_LD = nixLd;
-    SOLOIST_NIX_LD_LIBRARY_PATH = soloistLibPath;
-    SOLOIST_SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-  };
+  dontUnpack = true;
+  dontConfigure = true;
+  dontBuild = true;
 
   nativeBuildInputs = [ pkgs.makeWrapper ];
   nativeInstallCheckInputs = [ pkgs.python3 pkgs.gnutar pkgs.gzip ];
 
   passthru = {
     guiIpcApi = 1;
+    inherit unwrapped;
+    cargoDepsArtifacts = unwrapped.cargoDepsArtifacts or null;
+    tests = unwrapped.tests or { };
   };
 
-  postInstall = ''
-    wrapProgram "$out/bin/cliamp-daemon" \
+  installPhase = ''
+    runHook preInstall
+    mkdir -p "$out/bin"
+    makeWrapper "${unwrapped}/bin/cliamp-daemon" "$out/bin/cliamp-daemon" \
       --set SSL_CERT_FILE "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" \
       --suffix PATH : ${lib.makeBinPath [ pkgs.pulseaudio pkgs.pipewire pkgs.yt-dlp pkgs.ffmpeg pkgs.xdg-utils ]}
+    ln -s "${unwrapped}/bin/cliamp-music-soloist" "$out/bin/cliamp-music-soloist"
+    ln -s "${unwrapped}/bin/cliamp-music-soloist-install" "$out/bin/cliamp-music-soloist-install"
+    runHook postInstall
   '';
 
   doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck
+    for bin in cliamp-daemon cliamp-music-soloist cliamp-music-soloist-install; do
+      if ${pkgs.glibc.bin}/bin/ldd "${unwrapped}/bin/$bin" | grep -qiE 'libgtk-4|libadwaita'; then
+        echo "cliamp-daemon-rs unwrapped binary $bin must not link libgtk-4 or libadwaita" >&2
+        exit 1
+      fi
+    done
     "$out/bin/cliamp-daemon" --version | grep -q "2.4.0"
 
     export HOME="$TMPDIR/home"

@@ -229,4 +229,31 @@ in
       RestartSec = "10s";
     };
   };
+
+  # AI 共有記憶 (agent-memory) GitHub 自動バックアップウォッチャー。
+  # 設定ファイル (~/.local/share/agent-memory/github-backup.json) が存在する場合のみ起動する。
+  systemd.user.paths.agent-memory-github-backup = {
+    description = "Watch agent-memory GitHub backup configuration";
+    wantedBy = [ "default.target" ];
+    pathConfig = {
+      PathExists = "%h/.local/share/agent-memory/github-backup.json";
+      Unit = "agent-memory-github-backup.service";
+    };
+  };
+
+  systemd.user.services.agent-memory-github-backup = {
+    description = "AI 共有記憶 GitHub 自動バックアップ監視 (agent-memory)";
+    after = [ "network-online.target" ];
+    unitConfig = {
+      ConditionPathExists = "%h/.local/share/agent-memory/github-backup.json";
+    };
+    serviceConfig = {
+      ExecStart = "${pkgs.localPackages.agent-memory-rs}/bin/agent-memory github watch";
+      Restart = "on-failure";
+      RestartSec = "10s";
+      Nice = 10;
+      IOSchedulingClass = "idle";
+      MemoryHigh = "64M";
+    };
+  };
 }

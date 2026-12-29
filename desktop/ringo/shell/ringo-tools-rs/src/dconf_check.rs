@@ -51,6 +51,13 @@ const OUTSIDE_SCHEMA: &[OutsideEntry] = &[
         who: "設定アプリの外観・コントロールセンター・lib/appearance.js",
     },
     OutsideEntry {
+        schema: "org.ringo.shell.extensions.desktop.widgets",
+        from_app: true,
+        keys: &["layout"],
+        prefix_match: false,
+        who: "設定アプリのアプリケーション (screen_time.rs)",
+    },
+    OutsideEntry {
         schema: "org.ringo.shell.extensions.liquid-glass",
         from_app: true,
         keys: &[],

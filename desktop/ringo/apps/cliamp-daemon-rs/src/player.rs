@@ -751,6 +751,32 @@ impl PlayerEngine {
         *self.core.speed.lock().unwrap() = speed.clamp(0.25, 4.0);
     }
 
+    pub fn set_cookies_from(&self, cookies: String) {
+        *self.core.cookies_from.lock().unwrap() = cookies;
+    }
+
+    pub fn release_soloist(&self) {
+        self.core.play_gen.fetch_add(1, Ordering::SeqCst);
+        self.core.buffering.store(false, Ordering::SeqCst);
+        *self.core.pending_pause.lock().unwrap() = None;
+        if let Some((old_c, old_rp)) = self.core.inflight_cancel.lock().unwrap().take() {
+            old_c.store(true, Ordering::SeqCst);
+            let (lk, cv) = &*old_rp;
+            let _g = lk.lock().unwrap();
+            cv.notify_all();
+        }
+        let prev = {
+            let mut guard = self.core.backend.lock().unwrap();
+            if matches!(&*guard, ActiveBackend::Soloist { .. }) {
+                Some(std::mem::replace(&mut *guard, ActiveBackend::None))
+            } else {
+                None
+            }
+        };
+        drop(prev);
+        self.core.soloist.release_session();
+    }
+
     pub fn set_device(&self, dev: &str) -> Result<(), String> {
         *self.core.selected_device.lock().unwrap() = dev.to_string();
         enum DeviceTarget {

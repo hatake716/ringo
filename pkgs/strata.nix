@@ -5,7 +5,7 @@ let
   runtime = pkgs.localPackages.strata-runtime;
   agent = pkgs.localPackages.strata-agent;
   source = pkgs.localPackages.strata-src;
-  strataRs = pkgs.localPackages.strata-rs;
+  strataRs = pkgs.localPackages.strata-rs.crates.strata-cli;
   # nixpkgs wraps @playwright/mcp with every Playwright browser (2.3 GiB). Strata
   # passes its own Chromium below, so keep only the MCP server (0.0.83: the same
   # 24 tools as the 0.0.80 once bundled in the app, plus browser_emulate_media).

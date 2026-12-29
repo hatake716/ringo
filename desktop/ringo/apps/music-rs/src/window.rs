@@ -422,7 +422,7 @@ impl MusicWindow {
             nav.push(&page);
         }
         sidebar.select_key(Some(&key));
-        if is_sidebar_page(page_id) {
+        if is_sidebar_page(page_id) && page_id != "settings" {
             let mut st = state_rc.borrow_mut();
             st.last_page = page_id.to_string();
             st.save();
@@ -440,6 +440,7 @@ impl MusicWindow {
         };
         ctx.catalog().invalidate(None);
         ctx.refresh_local_playlists(true, None);
+        ctx.refresh_youtube_playlists(true);
         self.inner.borrow().sidebar.refresh();
         self.navigate_inner(&pid, params, true);
     }

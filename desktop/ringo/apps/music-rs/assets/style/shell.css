@@ -238,7 +238,74 @@ window.music list.music-sidebar-list label.music-sidebar-section {
   color: var(--m-section-label);
 }
 
-/* 下端の状態「● cliamp · 再生中」 */
+/* 下端の状態「● cliamp · 再生中」と「サービス連携・設定」 */
+window.music .music-sidebar-footer {
+  padding-top: 4px;
+  border-top: 1px solid var(--m-separator);
+}
+
+window.music button.music-sidebar-settings,
+window.music button.music-sidebar-settings:backdrop {
+  min-height: 32px;
+  margin: 4px 8px 0 10px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 8px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: var(--m-label);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+window.music button.music-sidebar-settings:hover {
+  background-color: var(--m-hover);
+  border: none;
+  box-shadow: none;
+}
+
+window.music button.music-sidebar-settings:active {
+  background-color: var(--m-wash-08);
+  border: none;
+  box-shadow: none;
+}
+
+window.music button.music-sidebar-settings.selected,
+window.music button.music-sidebar-settings.selected:hover {
+  background-color: var(--m-selected);
+  color: var(--m-selected-text);
+  border: none;
+  box-shadow: none;
+}
+
+window.music button.music-sidebar-settings image.music-sidebar-icon {
+  color: var(--m-key-text);
+  min-width: 18px;
+}
+
+window.music button.music-sidebar-settings.selected image.music-sidebar-icon,
+window.music button.music-sidebar-settings.selected label.music-sidebar-label {
+  color: var(--m-selected-text);
+  font-weight: 700;
+}
+
+window.music button.music-sidebar-settings label.music-sidebar-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--m-label);
+}
+
+window.music .music-sidebar-service-dot {
+  min-width: 6px;
+  min-height: 6px;
+  border-radius: 9999px;
+  background-color: var(--m-dot-off);
+}
+
+window.music .music-sidebar-service-dot.ok { background-color: var(--m-green); }
+window.music .music-sidebar-service-dot.warn { background-color: var(--m-warning); }
+window.music .music-sidebar-service-dot.off { background-color: var(--m-dot-off); }
+
 window.music menubutton.music-sidebar-status {
   margin: 0;
   padding: 0;

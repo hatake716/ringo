@@ -6,12 +6,21 @@ pub mod playlists;
 pub mod radio;
 pub mod recent;
 pub mod search;
+pub mod settings;
 
 use adw::prelude::*;
 
 use crate::context::{AppContext, NavParams};
 
-pub const SIDEBAR_PAGES: &[&str] = &["home", "search", "radio", "recent", "nowplaying", "playlists"];
+pub const SIDEBAR_PAGES: &[&str] = &[
+    "home",
+    "search",
+    "radio",
+    "recent",
+    "nowplaying",
+    "playlists",
+    "settings",
+];
 
 pub fn is_sidebar_page(page_id: &str) -> bool {
     SIDEBAR_PAGES.contains(&page_id)
@@ -74,6 +83,7 @@ pub fn create_page(ctx: &AppContext, page_id: &str, params: &NavParams) -> adw::
         "nowplaying" => nowplaying::build(ctx),
         "playlists" => playlists::build_all(ctx),
         "playlist" => playlists::build_detail(ctx, params),
+        "settings" => settings::build(ctx, &params.provider),
         _ => home::build(ctx),
     }
 }

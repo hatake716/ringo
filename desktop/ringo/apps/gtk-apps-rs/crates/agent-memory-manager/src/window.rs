@@ -14,6 +14,7 @@ use app_common::{
 use common_glass as glass;
 
 use crate::adapters::SOURCE_ORDER;
+use crate::github::{GitHubBackupConfig, RestoreOptions, ToolSecretPolicy};
 use crate::graph_view::{build_graph_page, GraphWidgets};
 use crate::index::Hit;
 use crate::notes::TYPES as NOTE_TYPES;
@@ -74,7 +75,7 @@ fn page_meta(page_id: &str) -> (&'static str, &'static str) {
         "codex" => ("Codex", "memories_v2 / memories / state_*.sqlite"),
         "opencode" => ("OpenCode", "opencode.db（閲覧専用）"),
         "antigravity" => ("Antigravity", "conversation_summaries.db / brain / knowledge"),
-        "config" => ("除外設定・バックアップ", "config.json・エクスポート/インポート・backups/ の管理"),
+        "config" => ("除外設定・バックアップ", "config.json・GitHub 自動バックアップ・エクスポート/インポート・backups/"),
         "index" => ("索引・自動想起ログ", "index.sqlite・接続診断・recall.log"),
         _ => ("AI 共有記憶", "Claude Code・Codex・OpenCode・Antigravity"),
     }
@@ -280,6 +281,28 @@ struct ConfigWidgets {
     reset_btn: gtk::Button,
     source_switches: Vec<(&'static str, gtk::Switch)>,
     projects_tv: gtk::TextView,
+    gh_enabled_switch: gtk::Switch,
+    gh_auto_switch: gtk::Switch,
+    gh_repo_entry: gtk::Entry,
+    gh_create_private_btn: gtk::Button,
+    gh_branch_entry: gtk::Entry,
+    gh_secret_policy_dd: gtk::DropDown,
+    gh_chk_shared_notes: gtk::CheckButton,
+    gh_chk_history: gtk::CheckButton,
+    gh_chk_trash: gtk::CheckButton,
+    gh_chk_config: gtk::CheckButton,
+    gh_chk_claude: gtk::CheckButton,
+    gh_chk_codex: gtk::CheckButton,
+    gh_chk_antigravity: gtk::CheckButton,
+    gh_status_badge: gtk::Label,
+    gh_status_label: gtk::Label,
+    gh_save_btn: gtk::Button,
+    gh_sync_btn: gtk::Button,
+    gh_restore_btn: gtk::Button,
+    gh_check_btn: gtk::Button,
+    gh_log_btn: gtk::Button,
+    gh_debounce_secs: Cell<u64>,
+    gh_busy: Cell<bool>,
     export_summary_label: gtk::Label,
     export_btn: gtk::Button,
     import_btn: gtk::Button,
@@ -1437,6 +1460,7 @@ impl AppState {
             sw.set_active(!cfg.exclude_sources.iter().any(|x| x == src));
         }
         set_textview_text(&self.config.projects_tv, &cfg.exclude_projects.join("\n"));
+        self.load_github_backup_ui();
 
         let exp_counts = self.store.get_export_counts();
         let cfg_text = if exp_counts.config_exists {
@@ -1948,6 +1972,558 @@ impl AppState {
             },
         );
     }
+
+    // ---- GitHub Backup UI & Async Actions ----
+    fn load_github_backup_ui(&self) {
+        let (cfg, cfg_err) = match self.store.get_github_config() {
+            Ok(c) => (c, None),
+            Err(e) => (GitHubBackupConfig::default(), Some(e.to_string())),
+        };
+        self.config.gh_enabled_switch.set_active(cfg.enabled);
+        self.config.gh_auto_switch.set_active(cfg.auto_backup);
+        self.config.gh_repo_entry.set_text(&cfg.repo);
+        self.config.gh_branch_entry.set_text(&cfg.branch);
+        self.config.gh_secret_policy_dd.set_selected(match cfg.tool_secret_policy {
+            ToolSecretPolicy::Redact => 0,
+            ToolSecretPolicy::Abort => 1,
+        });
+        self.config.gh_chk_shared_notes.set_active(cfg.include_shared_notes);
+        self.config.gh_chk_history.set_active(cfg.include_history);
+        self.config.gh_chk_trash.set_active(cfg.include_trash);
+        self.config.gh_chk_config.set_active(cfg.include_config);
+        self.config.gh_chk_claude.set_active(cfg.include_claude_md);
+        self.config.gh_chk_codex.set_active(cfg.include_codex_md);
+        self.config.gh_chk_antigravity.set_active(cfg.include_antigravity_md);
+        self.config.gh_debounce_secs.set(cfg.watch_debounce_secs.clamp(1, 60));
+
+        let st = self.store.get_github_status();
+        for cls in ["shared", "warn", "project"] {
+            self.config.gh_status_badge.remove_css_class(cls);
+        }
+        if let Some(err) = cfg_err {
+            self.config.gh_status_badge.set_text("設定エラー");
+            self.config.gh_status_badge.add_css_class("project");
+            self.config.gh_status_label.set_text(&err);
+            return;
+        }
+        if !self.store.paths.github_config().is_file() {
+            self.config.gh_status_badge.set_text("未設定");
+            self.config.gh_status_label.set_text(
+                "リポジトリ（Private 推奨）を指定して保存すると、記憶更新のたびに自動バックアップします。",
+            );
+            return;
+        }
+        if !cfg.enabled {
+            self.config.gh_status_badge.set_text("無効");
+            self.config.gh_status_badge.add_css_class("warn");
+            self.config.gh_status_label.set_text(&format!(
+                "一時停止中（リポジトリ: {}）",
+                if cfg.repo.is_empty() { "未設定" } else { &cfg.repo }
+            ));
+            return;
+        }
+
+        let (badge_text, badge_cls) = match st.last_status.as_str() {
+            "ok" | "noop" if st.pending_commits == 0 => ("同期済み", Some("shared")),
+            "ok" | "noop" => ("未送信あり", Some("warn")),
+            "error" => ("エラー", Some("project")),
+            _ => ("待機中", Some("warn")),
+        };
+        self.config.gh_status_badge.set_text(badge_text);
+        if let Some(cls) = badge_cls {
+            self.config.gh_status_badge.add_css_class(cls);
+        }
+
+        let sha_short: String = if st.last_commit.is_empty() {
+            "—".into()
+        } else {
+            st.last_commit.chars().take(8).collect()
+        };
+        let mut msg = format!(
+            "最終成功: {}  ·  コミット: {}  ·  対象: {} 件  ·  未送信: {} 件",
+            if st.last_success_at.is_empty() {
+                "未実行"
+            } else {
+                &st.last_success_at
+            },
+            sha_short,
+            st.total_files,
+            st.pending_commits
+        );
+        if !st.last_error.is_empty() {
+            msg.push_str(&format!("\n直近エラー: {}", st.last_error));
+        }
+        self.config.gh_status_label.set_text(&msg);
+    }
+
+    fn collect_github_config_from_ui(&self) -> GitHubBackupConfig {
+        let branch_raw = self.config.gh_branch_entry.text().trim().to_string();
+        GitHubBackupConfig {
+            enabled: self.config.gh_enabled_switch.is_active(),
+            repo: self.config.gh_repo_entry.text().trim().to_string(),
+            branch: if branch_raw.is_empty() {
+                "main".into()
+            } else {
+                branch_raw
+            },
+            auto_backup: self.config.gh_auto_switch.is_active(),
+            include_shared_notes: self.config.gh_chk_shared_notes.is_active(),
+            include_history: self.config.gh_chk_history.is_active(),
+            include_trash: self.config.gh_chk_trash.is_active(),
+            include_config: self.config.gh_chk_config.is_active(),
+            include_claude_md: self.config.gh_chk_claude.is_active(),
+            include_codex_md: self.config.gh_chk_codex.is_active(),
+            include_antigravity_md: self.config.gh_chk_antigravity.is_active(),
+            tool_secret_policy: match self.config.gh_secret_policy_dd.selected() {
+                1 => ToolSecretPolicy::Abort,
+                _ => ToolSecretPolicy::Redact,
+            },
+            watch_debounce_secs: self.config.gh_debounce_secs.get().clamp(1, 60),
+        }
+    }
+
+    fn set_github_busy(&self, busy: bool) {
+        self.config.gh_busy.set(busy);
+        let sens = !busy;
+        self.config.gh_save_btn.set_sensitive(sens);
+        self.config.gh_sync_btn.set_sensitive(sens);
+        self.config.gh_restore_btn.set_sensitive(sens);
+        self.config.gh_check_btn.set_sensitive(sens);
+        self.config.gh_create_private_btn.set_sensitive(sens);
+    }
+
+    fn run_github_sync_async(self: &Rc<Self>, save_ui_first: bool) {
+        if self.config.gh_busy.get() {
+            self.toast("GitHub バックアップを実行中です");
+            return;
+        }
+        if save_ui_first {
+            let mut ui_cfg = self.collect_github_config_from_ui();
+            if !ui_cfg.enabled {
+                ui_cfg.enabled = true;
+            }
+            if let Err(e) = self.store.save_github_config(&ui_cfg) {
+                self.show_error("GitHub 設定エラー", &e.to_string());
+                return;
+            }
+        } else {
+            match self.store.get_github_config() {
+                Ok(c) if c.enabled && !c.repo.is_empty() => {}
+                Ok(_) => {
+                    self.toast("GitHub バックアップが未設定または無効です");
+                    return;
+                }
+                Err(e) => {
+                    self.show_error("GitHub 設定エラー", &e.to_string());
+                    return;
+                }
+            }
+        }
+
+        self.set_github_busy(true);
+        self.config.gh_status_label.set_text("GitHub へ同期しています…");
+        let store = self.store.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = store.sync_github_now(true, "gui", "GUI から手動バックアップ");
+            let _ = tx.send(res);
+        });
+
+        let s = self.clone();
+        glib::timeout_add_local(Duration::from_millis(60), move || {
+            match rx.try_recv() {
+                Ok(res) => {
+                    s.set_github_busy(false);
+                    s.load_github_backup_ui();
+                    match res {
+                        Ok(rep) => {
+                            if rep.committed && rep.pushed {
+                                let red = if rep.redacted_files > 0 {
+                                    format!("・伏せ字 {} 件", rep.redacted_files)
+                                } else {
+                                    String::new()
+                                };
+                                s.toast(&format!(
+                                    "GitHub へバックアップしました（対象 {} 件・変更 {} 件{red}）",
+                                    rep.counts.total_files, rep.changed_files
+                                ));
+                            } else if rep.pushed {
+                                s.toast("未送信のバックアップを GitHub へ送信しました");
+                            } else {
+                                s.toast("GitHub バックアップは最新です（変更なし）");
+                            }
+                        }
+                        Err(e) => s.show_error("GitHub バックアップエラー", &e.to_string()),
+                    }
+                    glib::ControlFlow::Break
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    s.set_github_busy(false);
+                    s.load_github_backup_ui();
+                    glib::ControlFlow::Break
+                }
+            }
+        });
+    }
+
+    fn run_github_check_async(self: &Rc<Self>) {
+        if self.config.gh_busy.get() {
+            self.toast("GitHub 処理を実行中です");
+            return;
+        }
+        let cfg = self.collect_github_config_from_ui();
+        self.set_github_busy(true);
+        let store = self.store.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let info = store.get_github_env(Some(&cfg));
+            let _ = tx.send(info);
+        });
+
+        let s = self.clone();
+        glib::timeout_add_local(Duration::from_millis(60), move || {
+            match rx.try_recv() {
+                Ok(info) => {
+                    s.set_github_busy(false);
+                    let priv_str = match info.repo_is_private {
+                        Some(true) => "Private (安全)",
+                        Some(false) => "Public (警告: 公開リポジトリです)",
+                        None => "不明（ローカル / 未確認 / URL 直接指定）",
+                    };
+                    let mut body = format!(
+                        "git: {}\ngh CLI: {}\nGit プロトコル: {}\nリモート URL: {}\n公開範囲: {}",
+                        if info.git_available {
+                            &info.git_version
+                        } else {
+                            "見つかりません"
+                        },
+                        if info.gh_authenticated {
+                            format!("認証済み ({})", info.gh_user)
+                        } else if info.gh_available {
+                            "未認証（gh auth login が必要）".into()
+                        } else {
+                            "見つかりません".into()
+                        },
+                        if info.gh_protocol.is_empty() {
+                            "https (既定)"
+                        } else {
+                            &info.gh_protocol
+                        },
+                        if info.repo_resolved_url.is_empty() {
+                            "未指定"
+                        } else {
+                            &info.repo_resolved_url
+                        },
+                        priv_str,
+                    );
+                    if let Some(ref w) = info.warning {
+                        body.push_str(&format!("\n\n{w}"));
+                    }
+                    let dlg = adw::AlertDialog::new(Some("GitHub 接続環境の確認"), Some(&body));
+                    dlg.add_response("ok", "閉じる");
+                    dlg.set_default_response(Some("ok"));
+                    dlg.present(Some(&s.window));
+                    glib::ControlFlow::Break
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    s.set_github_busy(false);
+                    glib::ControlFlow::Break
+                }
+            }
+        });
+    }
+
+    fn open_create_private_repo_dialog(self: &Rc<Self>) {
+        if self.config.gh_busy.get() {
+            self.toast("GitHub 処理を実行中です");
+            return;
+        }
+        let dlg = adw::AlertDialog::new(
+            Some("Private リポジトリを新規作成"),
+            Some("GitHub CLI (gh) を使って非公開 (Private) リポジトリを作成し、この PC のバックアップ先に設定します。"),
+        );
+        let bx = make_box(true, 8, "");
+        let name_e = make_form_entry("agent-memory-backup");
+        name_e.set_text("agent-memory-backup");
+        let desc_e = make_form_entry("AI shared memory automatic backup (agent-memory)");
+        desc_e.set_text("AI shared memory automatic backup (agent-memory)");
+        bx.append(&make_field_label_left("リポジトリ名:"));
+        bx.append(&name_e);
+        bx.append(&make_field_label_left("説明 (任意):"));
+        bx.append(&desc_e);
+        dlg.set_extra_child(Some(&bx));
+
+        dlg.add_response("cancel", "キャンセル");
+        dlg.add_response("create", "Private リポジトリを作成");
+        dlg.set_response_appearance("create", adw::ResponseAppearance::Suggested);
+        dlg.set_default_response(Some("create"));
+
+        let s = self.clone();
+        dlg.connect_response(None, move |_, resp| {
+            if resp != "create" {
+                return;
+            }
+            let rname = name_e.text().trim().to_string();
+            let rdesc = desc_e.text().trim().to_string();
+            if rname.is_empty() {
+                s.show_error("入力エラー", "リポジトリ名を入力してください。");
+                return;
+            }
+            s.set_github_busy(true);
+            s.config.gh_status_label.set_text("Private リポジトリを作成しています…");
+            let store = s.store.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let res = store.create_private_github_repo(&rname, &rdesc);
+                let _ = tx.send(res);
+            });
+
+            let s2 = s.clone();
+            glib::timeout_add_local(Duration::from_millis(60), move || {
+                match rx.try_recv() {
+                    Ok(res) => {
+                        s2.set_github_busy(false);
+                        match res {
+                            Ok((nwo, _url)) => {
+                                s2.config.gh_repo_entry.set_text(&nwo);
+                                s2.config.gh_enabled_switch.set_active(true);
+                                s2.config.gh_auto_switch.set_active(true);
+                                let cfg = s2.collect_github_config_from_ui();
+                                match s2.store.save_github_config(&cfg) {
+                                    Ok(_) => {
+                                        s2.load_github_backup_ui();
+                                        s2.toast(&format!(
+                                            "Private リポジトリを作成しました: {nwo}。初回バックアップを開始します…"
+                                        ));
+                                        s2.run_github_sync_async(false);
+                                    }
+                                    Err(e) => s2.show_error("設定保存エラー", &e.to_string()),
+                                }
+                            }
+                            Err(e) => {
+                                s2.load_github_backup_ui();
+                                s2.show_error("リポジトリ作成エラー", &e.to_string());
+                            }
+                        }
+                        glib::ControlFlow::Break
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        s2.set_github_busy(false);
+                        s2.load_github_backup_ui();
+                        glib::ControlFlow::Break
+                    }
+                }
+            });
+        });
+        dlg.present(Some(&self.window));
+    }
+
+    fn open_github_restore_dialog(self: &Rc<Self>) {
+        if self.config.gh_busy.get() {
+            self.toast("GitHub 処理を実行中です");
+            return;
+        }
+        let mut cfg = self.collect_github_config_from_ui();
+        if cfg.repo.is_empty() {
+            self.show_error("復元エラー", "復元元のリポジトリを指定してください。");
+            return;
+        }
+        if let Err(e) = self.store.save_github_config(&cfg) {
+            self.show_error("設定エラー", &e.to_string());
+            return;
+        }
+        let _ = &mut cfg;
+
+        self.set_github_busy(true);
+        self.config.gh_status_label.set_text("GitHub のバックアップ内容を確認しています…");
+        let store = self.store.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = store.restore_from_github(&RestoreOptions {
+                dry_run: true,
+                reindex: false,
+                ..Default::default()
+            });
+            let _ = tx.send(res);
+        });
+
+        let s = self.clone();
+        glib::timeout_add_local(Duration::from_millis(60), move || {
+            match rx.try_recv() {
+                Ok(res) => {
+                    s.set_github_busy(false);
+                    s.load_github_backup_ui();
+                    let preview = match res {
+                        Ok(p) => p,
+                        Err(e) => {
+                            s.show_error("GitHub 確認エラー", &e.to_string());
+                            return glib::ControlFlow::Break;
+                        }
+                    };
+                    let sha_disp = preview.commit_sha.as_deref().unwrap_or("—");
+                    let body = format!(
+                        "対象リビジョン: {sha_disp}\n\n\
+                         共有ノート: 新規 {} / 競合 {} / 同一 {}\n\
+                         変更履歴:   新規 {} / 競合 {}\n\
+                         ゴミ箱:     新規 {} / 競合 {}\n\
+                         Claude MD:  新規 {} / 競合 {}\n\
+                         Codex MD:   新規 {} / 競合 {}\n\
+                         Antigravity: 新規 {} / 競合 {}",
+                        preview.shared_notes.added,
+                        preview.shared_notes.skipped,
+                        preview.shared_notes.unchanged,
+                        preview.history.added,
+                        preview.history.skipped,
+                        preview.trash.added,
+                        preview.trash.skipped,
+                        preview.claude.added,
+                        preview.claude.skipped,
+                        preview.codex.added,
+                        preview.codex.skipped,
+                        preview.antigravity.added,
+                        preview.antigravity.skipped,
+                    );
+
+                    let dlg = adw::AlertDialog::new(Some("GitHub バックアップから復元"), Some(&body));
+                    let bx = make_box(true, 6, "");
+
+                    let c_notes = gtk::CheckButton::with_label("共有ノート (notes/)");
+                    c_notes.set_active(true);
+                    let c_hist = gtk::CheckButton::with_label("変更履歴 (history/)");
+                    c_hist.set_active(true);
+                    let c_trash = gtk::CheckButton::with_label("ゴミ箱 (trash/)");
+                    c_trash.set_active(true);
+                    let c_cfg = gtk::CheckButton::with_label("除外設定 (config.json)");
+                    c_cfg.set_active(false);
+                    let c_claude = gtk::CheckButton::with_label("Claude Code MD");
+                    c_claude.set_active(true);
+                    let c_codex = gtk::CheckButton::with_label("Codex MD");
+                    c_codex.set_active(true);
+                    let c_agy = gtk::CheckButton::with_label("Antigravity MD");
+                    c_agy.set_active(true);
+
+                    let conflict_dd = gtk::DropDown::from_strings(&[
+                        "既存ファイルをスキップ（安全・既定）",
+                        "既存ファイルを上書き（退避あり）",
+                        "別名で復元（-restored を付与）",
+                    ]);
+                    conflict_dd.add_css_class("mm-filter-dd");
+
+                    for w in [
+                        &c_notes, &c_hist, &c_trash, &c_cfg, &c_claude, &c_codex, &c_agy,
+                    ] {
+                        bx.append(w);
+                    }
+                    bx.append(&make_field_label_left("重複時の処理:"));
+                    bx.append(&conflict_dd);
+                    dlg.set_extra_child(Some(&bx));
+
+                    dlg.add_response("cancel", "キャンセル");
+                    dlg.add_response("restore", "復元を実行");
+                    dlg.set_response_appearance("restore", adw::ResponseAppearance::Suggested);
+                    dlg.set_default_response(Some("restore"));
+
+                    let s2 = s.clone();
+                    dlg.connect_response(None, move |_, resp| {
+                        if resp != "restore" {
+                            return;
+                        }
+                        let conflict = match conflict_dd.selected() {
+                            1 => ConflictPolicy::Overwrite,
+                            2 => ConflictPolicy::Rename,
+                            _ => ConflictPolicy::Skip,
+                        };
+                        let opts = RestoreOptions {
+                            include_shared_notes: c_notes.is_active(),
+                            include_history: c_hist.is_active(),
+                            include_trash: c_trash.is_active(),
+                            include_config: c_cfg.is_active(),
+                            include_claude_md: c_claude.is_active(),
+                            include_codex_md: c_codex.is_active(),
+                            include_antigravity_md: c_agy.is_active(),
+                            conflict,
+                            dry_run: false,
+                            reindex: true,
+                        };
+                        s2.set_github_busy(true);
+                        let store2 = s2.store.clone();
+                        let (tx2, rx2) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            let r = store2.restore_from_github(&opts);
+                            let _ = tx2.send(r);
+                        });
+                        let s3 = s2.clone();
+                        glib::timeout_add_local(Duration::from_millis(60), move || {
+                            match rx2.try_recv() {
+                                Ok(r) => {
+                                    s3.set_github_busy(false);
+                                    match r {
+                                        Ok(rep) => {
+                                            s3.toast(&format!(
+                                                "GitHub から復元完了: 共有ノート +{} / 上書き {} / 別名 {} / ツールMD +{}",
+                                                rep.shared_notes.added,
+                                                rep.shared_notes.overwritten,
+                                                rep.shared_notes.renamed,
+                                                rep.claude.added + rep.codex.added + rep.antigravity.added
+                                            ));
+                                            s3.graph.dirty.set(true);
+                                            s3.load_config_and_backups();
+                                            if let Ok(stats) = s3.store.get_overview_stats(false) {
+                                                s3.update_sidebar_counts(&stats);
+                                            }
+                                        }
+                                        Err(e) => s3.show_error("GitHub 復元エラー", &e.to_string()),
+                                    }
+                                    glib::ControlFlow::Break
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                    glib::ControlFlow::Continue
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                    s3.set_github_busy(false);
+                                    glib::ControlFlow::Break
+                                }
+                            }
+                        });
+                    });
+                    dlg.present(Some(&s.window));
+                    glib::ControlFlow::Break
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    s.set_github_busy(false);
+                    s.load_github_backup_ui();
+                    glib::ControlFlow::Break
+                }
+            }
+        });
+    }
+
+    fn open_github_log_dialog(&self) {
+        let lines = self.store.get_github_log(120);
+        let text = if lines.is_empty() {
+            "GitHub バックアップのログはまだありません。".to_string()
+        } else {
+            lines.join("\n")
+        };
+        let dlg = adw::AlertDialog::new(Some("GitHub バックアップログ"), None);
+        let (sc, tv) = make_doc_editor(false, 260, false);
+        sc.set_size_request(540, 260);
+        set_textview_text(&tv, &text);
+        dlg.set_extra_child(Some(&sc));
+        dlg.add_response("close", "閉じる");
+        dlg.set_default_response(Some("close"));
+        dlg.present(Some(&self.window));
+    }
+}
+
+fn make_field_label_left(text: &str) -> gtk::Label {
+    let lbl = make_label(text, "mm-field-label", false, false, false);
+    lbl.set_xalign(0.0);
+    lbl
 }
 
 fn make_export_file_filters() -> (gtk::gio::ListStore, gtk::FileFilter) {
@@ -2100,11 +2676,43 @@ fn make_icon_compose_button(tooltip: &str) -> gtk::Button {
 
 // ---- Application Entry ----
 
-pub fn build_and_run(smoke_test: bool) -> i32 {
+fn parse_graph_cli_args(args: &[std::ffi::OsString]) -> (bool, Option<String>) {
+    let mut open_graph = false;
+    let mut focus_id: Option<String> = None;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].to_string_lossy();
+        if arg == "--graph" {
+            open_graph = true;
+        } else if arg == "--focus" {
+            if let Some(next) = args.get(idx + 1) {
+                let id = next.to_string_lossy();
+                if !id.is_empty() {
+                    open_graph = true;
+                    focus_id = Some(id.into_owned());
+                }
+                idx += 1;
+            }
+        } else if let Some(id) = arg.strip_prefix("--focus=") {
+            if !id.is_empty() {
+                open_graph = true;
+                focus_id = Some(id.to_string());
+            }
+        }
+        idx += 1;
+    }
+    (open_graph, focus_id)
+}
+
+pub fn build_and_run(
+    smoke_test: bool,
+    start_graph: bool,
+    focus_doc_id: Option<String>,
+) -> i32 {
     let flags = if smoke_test {
         gtk::gio::ApplicationFlags::NON_UNIQUE
     } else {
-        gtk::gio::ApplicationFlags::FLAGS_NONE
+        gtk::gio::ApplicationFlags::HANDLES_COMMAND_LINE
     };
     let app = adw::Application::builder()
         .application_id(APP_ID)
@@ -2112,7 +2720,36 @@ pub fn build_and_run(smoke_test: bool) -> i32 {
         .build();
 
     let state_cell: Rc<RefCell<Option<Rc<AppState>>>> = Rc::new(RefCell::new(None));
+    let pending_route: Rc<RefCell<Option<(bool, Option<String>)>>> = Rc::new(RefCell::new(None));
     let sc_clone = state_cell.clone();
+    let pending_act = pending_route.clone();
+    let init_focus_doc_id = focus_doc_id.clone();
+
+    if !smoke_test {
+        let pending_cmd = pending_route.clone();
+        let sc_cmd = state_cell.clone();
+        app.connect_command_line(move |app_ref, cli| {
+            let args = cli.arguments();
+            let (open_graph, focus) = parse_graph_cli_args(&args);
+            *pending_cmd.borrow_mut() = Some((open_graph, focus));
+            app_ref.activate();
+            if let Some((open_graph, focus)) = pending_cmd.borrow_mut().take() {
+                if let Some(ref st) = *sc_cmd.borrow() {
+                    if open_graph || focus.is_some() {
+                        if focus.is_some() {
+                            st.graph.dirty.set(true);
+                        }
+                        st.switch_to_page("graph");
+                        if let Some(ref id) = focus {
+                            st.graph.canvas.select_and_focus_node(id);
+                        }
+                    }
+                    st.window.present();
+                }
+            }
+            0
+        });
+    }
 
     app.connect_activate(move |app_ref| {
         if let Some(ref existing) = *sc_clone.borrow() {
@@ -2405,8 +3042,22 @@ pub fn build_and_run(smoke_test: bool) -> i32 {
         );
         register_shortcuts(app_ref, &st);
 
-        st.switch_to_page("search");
-        st.load_search_results(true);
+        let route = pending_act
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| (start_graph, init_focus_doc_id.clone()));
+        if route.0 || route.1.is_some() {
+            if route.1.is_some() {
+                st.graph.dirty.set(true);
+            }
+            st.switch_to_page("graph");
+            if let Some(ref id) = route.1 {
+                st.graph.canvas.select_and_focus_node(id);
+            }
+        } else {
+            st.switch_to_page("search");
+            st.load_search_results(true);
+        }
         window.present();
 
         if smoke_test {
@@ -2436,7 +3087,19 @@ pub fn build_and_run(smoke_test: bool) -> i32 {
         *sc_clone.borrow_mut() = Some(st);
     });
 
-    app.run_with_args::<&str>(&[]).into()
+    if smoke_test {
+        app.run_with_args::<&str>(&[]).into()
+    } else {
+        let mut launch_args = vec!["agent-memory-manager".to_string()];
+        if start_graph || focus_doc_id.is_some() {
+            launch_args.push("--graph".to_string());
+        }
+        if let Some(ref id) = focus_doc_id {
+            launch_args.push("--focus".to_string());
+            launch_args.push(id.clone());
+        }
+        app.run_with_args(&launch_args).into()
+    }
 }
 
 fn register_shortcuts(app: &adw::Application, st: &Rc<AppState>) {
@@ -2532,6 +3195,21 @@ fn register_shortcuts(app: &adw::Application, st: &Rc<AppState>) {
     }
     win.add_action(&act_import);
     app.set_accels_for_action("win.import-memory", &["<Primary><Shift>i"]);
+
+    let act_gh_sync = gtk::gio::SimpleAction::new("github-sync", None);
+    {
+        let s = st.clone();
+        act_gh_sync.connect_activate(move |_, _| {
+            let cur = s
+                .stack
+                .visible_child_name()
+                .map(|g| g.to_string())
+                .unwrap_or_default();
+            s.run_github_sync_async(cur == "config");
+        });
+    }
+    win.add_action(&act_gh_sync);
+    app.set_accels_for_action("win.github-sync", &["<Primary><Shift>b"]);
 }
 
 // ---- Page Builders ----
@@ -3244,6 +3922,177 @@ fn build_config_page(store: &MemoryStore) -> (gtk::Widget, ConfigWidgets) {
     sec2.append(&proj_sc);
     page.append(&sec2);
 
+    // Section 2.3: GitHub 自動バックアップ
+    let sec_gh = make_box(true, 8, "");
+    let sec_gh_hdr = make_settings_section_header("GitHub 自動バックアップ");
+    let gh_restore_btn = gtk::Button::with_label("GitHub から復元…");
+    gh_restore_btn.add_css_class("mm-action");
+    sec_gh_hdr.append(&gh_restore_btn);
+    let gh_sync_btn = gtk::Button::with_label("今すぐバックアップ");
+    gh_sync_btn.set_tooltip_text(Some("記憶を GitHub へ今すぐバックアップ (Ctrl+Shift+B)"));
+    gh_sync_btn.add_css_class("mm-primary");
+    sec_gh_hdr.append(&gh_sync_btn);
+    sec_gh.append(&sec_gh_hdr);
+
+    let gh_grp = make_box(true, 0, "mm-settings-group");
+
+    let gh_en_row = make_box(false, 12, "mm-settings-row");
+    let gh_en_left = make_box(true, 2, "");
+    gh_en_left.set_hexpand(true);
+    gh_en_left.set_valign(gtk::Align::Center);
+    gh_en_left.append(&make_label(
+        "GitHub バックアップを有効化",
+        "mm-settings-row-title",
+        false,
+        false,
+        false,
+    ));
+    gh_en_left.append(&make_label(
+        "共有記憶と編集可能なツール記憶をミラーし、指定の Private リポジトリへ同期します",
+        "mm-muted",
+        true,
+        false,
+        false,
+    ));
+    gh_en_row.append(&gh_en_left);
+    let gh_enabled_switch = gtk::Switch::builder()
+        .active(false)
+        .valign(gtk::Align::Center)
+        .build();
+    gh_en_row.append(&gh_enabled_switch);
+    gh_grp.append(&gh_en_row);
+
+    let gh_auto_row = make_box(false, 12, "mm-settings-row");
+    let gh_auto_left = make_box(true, 2, "");
+    gh_auto_left.set_hexpand(true);
+    gh_auto_left.set_valign(gtk::Align::Center);
+    gh_auto_left.append(&make_label(
+        "記憶を更新するたびに自動バックアップ",
+        "mm-settings-row-title",
+        false,
+        false,
+        false,
+    ));
+    gh_auto_left.append(&make_label(
+        "MCP・CLI・GUI での更新、および各ツールが直接書き換えた Markdown 変更を検知して自動プッシュします",
+        "mm-muted",
+        true,
+        false,
+        false,
+    ));
+    gh_auto_row.append(&gh_auto_left);
+    let gh_auto_switch = gtk::Switch::builder()
+        .active(true)
+        .valign(gtk::Align::Center)
+        .build();
+    gh_auto_row.append(&gh_auto_switch);
+    gh_grp.append(&gh_auto_row);
+
+    let gh_repo_row = make_box(false, 8, "mm-settings-row");
+    let gh_repo_lbl = make_label("リポジトリ", "mm-settings-row-title", false, false, false);
+    gh_repo_lbl.set_size_request(96, -1);
+    gh_repo_lbl.set_valign(gtk::Align::Center);
+    gh_repo_row.append(&gh_repo_lbl);
+    let gh_repo_entry = make_form_entry("owner/repo または git@github.com:...");
+    gh_repo_row.append(&gh_repo_entry);
+    let gh_create_private_btn = gtk::Button::with_label("Private 新規作成…");
+    gh_create_private_btn.add_css_class("mm-action");
+    gh_create_private_btn.set_valign(gtk::Align::Center);
+    gh_repo_row.append(&gh_create_private_btn);
+    gh_grp.append(&gh_repo_row);
+
+    let gh_br_row = make_box(false, 8, "mm-settings-row");
+    let gh_br_lbl = make_label("ブランチ", "mm-settings-row-title", false, false, false);
+    gh_br_lbl.set_size_request(96, -1);
+    gh_br_lbl.set_valign(gtk::Align::Center);
+    gh_br_row.append(&gh_br_lbl);
+    let gh_branch_entry = make_form_entry("main");
+    gh_branch_entry.set_hexpand(false);
+    gh_branch_entry.set_width_chars(16);
+    gh_br_row.append(&gh_branch_entry);
+    let gh_pol_lbl = make_label("ツール秘密検査:", "mm-muted", false, false, false);
+    gh_pol_lbl.set_margin_start(8);
+    gh_pol_lbl.set_valign(gtk::Align::Center);
+    gh_br_row.append(&gh_pol_lbl);
+    let gh_secret_policy_dd =
+        gtk::DropDown::from_strings(&["伏せ字にして続行 (推奨)", "検出時に中断"]);
+    gh_secret_policy_dd.add_css_class("mm-filter-dd");
+    gh_secret_policy_dd.set_hexpand(true);
+    gh_br_row.append(&gh_secret_policy_dd);
+    gh_grp.append(&gh_br_row);
+
+    let gh_scope_row = make_box(true, 6, "mm-settings-row");
+    gh_scope_row.append(&make_label(
+        "バックアップ対象",
+        "mm-settings-row-title",
+        false,
+        false,
+        false,
+    ));
+    let gh_scope_1 = make_box(false, 12, "");
+    let gh_chk_shared_notes = gtk::CheckButton::with_label("共有ノート");
+    gh_chk_shared_notes.set_active(true);
+    let gh_chk_history = gtk::CheckButton::with_label("変更履歴");
+    gh_chk_history.set_active(true);
+    let gh_chk_trash = gtk::CheckButton::with_label("ゴミ箱");
+    gh_chk_trash.set_active(true);
+    let gh_chk_config = gtk::CheckButton::with_label("除外設定");
+    gh_chk_config.set_active(true);
+    gh_scope_1.append(&gh_chk_shared_notes);
+    gh_scope_1.append(&gh_chk_history);
+    gh_scope_1.append(&gh_chk_trash);
+    gh_scope_1.append(&gh_chk_config);
+    gh_scope_row.append(&gh_scope_1);
+
+    let gh_scope_2 = make_box(false, 12, "");
+    let gh_chk_claude = gtk::CheckButton::with_label("Claude Code MD");
+    gh_chk_claude.set_active(true);
+    let gh_chk_codex = gtk::CheckButton::with_label("Codex MD");
+    gh_chk_codex.set_active(true);
+    let gh_chk_antigravity = gtk::CheckButton::with_label("Antigravity MD");
+    gh_chk_antigravity.set_active(true);
+    gh_scope_2.append(&gh_chk_claude);
+    gh_scope_2.append(&gh_chk_codex);
+    gh_scope_2.append(&gh_chk_antigravity);
+    gh_scope_row.append(&gh_scope_2);
+    gh_grp.append(&gh_scope_row);
+
+    let gh_st_row = make_box(false, 10, "mm-settings-row");
+    let gh_st_left = make_box(true, 4, "");
+    gh_st_left.set_hexpand(true);
+    gh_st_left.set_valign(gtk::Align::Center);
+    let gh_st_top = make_box(false, 8, "");
+    let gh_status_badge = make_label("未設定", "mm-badge", false, false, false);
+    gh_st_top.append(&gh_status_badge);
+    gh_st_left.append(&gh_st_top);
+    let gh_status_label = make_label("", "mm-muted mm-mono", true, true, false);
+    gh_st_left.append(&gh_status_label);
+    gh_st_row.append(&gh_st_left);
+
+    let gh_btns = make_box(false, 6, "");
+    gh_btns.set_valign(gtk::Align::Center);
+    let gh_save_btn = gtk::Button::with_label("設定を保存");
+    gh_save_btn.add_css_class("mm-primary");
+    let gh_check_btn = gtk::Button::with_label("接続確認");
+    gh_check_btn.add_css_class("mm-action");
+    let gh_log_btn = gtk::Button::with_label("ログ表示");
+    gh_log_btn.add_css_class("mm-action");
+    gh_btns.append(&gh_log_btn);
+    gh_btns.append(&gh_check_btn);
+    gh_btns.append(&gh_save_btn);
+    gh_st_row.append(&gh_btns);
+    gh_grp.append(&gh_st_row);
+
+    sec_gh.append(&gh_grp);
+    sec_gh.append(&make_label(
+        "既存の Git / SSH / gh CLI 認証を利用し、トークンは保存しません。共有記憶に秘密情報が見つかった場合は常に中断し、backups/ や index.sqlite は対象外です。",
+        "mm-settings-caption",
+        true,
+        false,
+        false,
+    ));
+    page.append(&sec_gh);
+
     // Section 2.5: エクスポート / インポート
     let sec_io = make_box(true, 8, "");
     sec_io.append(&make_settings_section_header(
@@ -3377,6 +4226,28 @@ fn build_config_page(store: &MemoryStore) -> (gtk::Widget, ConfigWidgets) {
             reset_btn,
             source_switches,
             projects_tv,
+            gh_enabled_switch,
+            gh_auto_switch,
+            gh_repo_entry,
+            gh_create_private_btn,
+            gh_branch_entry,
+            gh_secret_policy_dd,
+            gh_chk_shared_notes,
+            gh_chk_history,
+            gh_chk_trash,
+            gh_chk_config,
+            gh_chk_claude,
+            gh_chk_codex,
+            gh_chk_antigravity,
+            gh_status_badge,
+            gh_status_label,
+            gh_save_btn,
+            gh_sync_btn,
+            gh_restore_btn,
+            gh_check_btn,
+            gh_log_btn,
+            gh_debounce_secs: Cell::new(3),
+            gh_busy: Cell::new(false),
             export_summary_label,
             export_btn,
             import_btn,
@@ -4438,6 +5309,53 @@ fn connect_all_signals(
                 }
                 Err(e) => s.show_error("エラー", &e.to_string()),
             });
+    }
+    {
+        let s = st.clone();
+        st.config.gh_save_btn.connect_clicked(move |_| {
+            let cfg = s.collect_github_config_from_ui();
+            match s.store.save_github_config(&cfg) {
+                Ok(saved) => {
+                    s.load_github_backup_ui();
+                    s.toast(if saved.enabled {
+                        "GitHub バックアップ設定を保存しました"
+                    } else {
+                        "GitHub バックアップ設定を保存しました（現在無効）"
+                    });
+                }
+                Err(e) => s.show_error("GitHub 設定エラー", &e.to_string()),
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.config.gh_sync_btn.connect_clicked(move |_| {
+            s.run_github_sync_async(true);
+        });
+    }
+    {
+        let s = st.clone();
+        st.config.gh_restore_btn.connect_clicked(move |_| {
+            s.open_github_restore_dialog();
+        });
+    }
+    {
+        let s = st.clone();
+        st.config.gh_check_btn.connect_clicked(move |_| {
+            s.run_github_check_async();
+        });
+    }
+    {
+        let s = st.clone();
+        st.config.gh_create_private_btn.connect_clicked(move |_| {
+            s.open_create_private_repo_dialog();
+        });
+    }
+    {
+        let s = st.clone();
+        st.config.gh_log_btn.connect_clicked(move |_| {
+            s.open_github_log_dialog();
+        });
     }
     {
         let s = st.clone();

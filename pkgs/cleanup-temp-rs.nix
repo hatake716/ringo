@@ -1,38 +1,21 @@
 # 一時データの並列集計と一括削除 (cleanup-temp の Rust 版: apps/cleanup-temp-rs)。
 {
   lib,
-  fastCrane,
-  pkg-config,
-  sqlite,
+  gtkWorkspaces,
   git,
   ...
 }:
 
-let
-  srcDir = ../apps/cleanup-temp-rs;
-in
-fastCrane.mkFastPackage {
+gtkWorkspaces.mkAppsGtkPackage {
   pname = "cleanup-temp-rs";
   version = "1.0.0";
-  depsSrc = lib.cleanSourceWith {
-    src = srcDir;
-    name = "source";
-    filter = path: type:
-      builtins.baseNameOf path != "target" && lib.cleanSourceFilter path type;
-  };
-  src = lib.fileset.toSource {
-    root = srcDir;
-    fileset = lib.fileset.difference srcDir (lib.fileset.maybeMissing (srcDir + "/target"));
-  };
-
-  cargoLock = ../apps/cleanup-temp-rs/Cargo.lock;
-
-  nativeBuildInputs = [
-    pkg-config
-  ];
-
-  buildInputs = [
-    sqlite
+  memberDir = "cleanup-temp-rs";
+  memberPackage = "cleanup-temp-rs";
+  fileset = [
+    (lib.fileset.difference
+      ../apps/cleanup-temp-rs
+      (lib.fileset.maybeMissing ../apps/cleanup-temp-rs/target)
+    )
   ];
 
   nativeCheckInputs = [

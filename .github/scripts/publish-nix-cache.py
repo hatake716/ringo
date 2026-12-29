@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 import datetime as dt
 import hashlib
 import json
@@ -207,6 +208,151 @@ def nixbase32_encode(raw: bytes) -> str:
             c |= (raw[i + 1] << (8 - j)) & 0x1F
         chars.append(NIXBASE32_ALPHABET[c])
     return "".join(chars)
+
+
+# Pure-Python RFC 8032 Ed25519 signing/verification (stdlib only) for 1-pass Nix cache export.
+_ED25519_Q = 2**255 - 19
+_ED25519_L = 2**252 + 27742317777372353535851937790883648493
+_ED25519_D = (-121665 * pow(121666, _ED25519_Q - 2, _ED25519_Q)) % _ED25519_Q
+_ED25519_I = pow(2, (_ED25519_Q - 1) // 4, _ED25519_Q)
+
+
+def _ed_xrecover(y: int) -> int:
+    q = _ED25519_Q
+    xx = (y * y - 1) * pow(_ED25519_D * y * y + 1, q - 2, q) % q
+    x = pow(xx, (q + 3) // 8, q)
+    if (x * x - xx) % q != 0:
+        x = (x * _ED25519_I) % q
+    if x % 2 != 0:
+        x = q - x
+    return x
+
+
+_ED25519_BY = (4 * pow(5, _ED25519_Q - 2, _ED25519_Q)) % _ED25519_Q
+_ED25519_BX = _ed_xrecover(_ED25519_BY)
+_ED25519_B = (_ED25519_BX, _ED25519_BY, 1, (_ED25519_BX * _ED25519_BY) % _ED25519_Q)
+
+
+def _ed_add(p: tuple[int, int, int, int], q_pt: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    q = _ED25519_Q
+    x1, y1, z1, t1 = p
+    x2, y2, z2, t2 = q_pt
+    a = ((y1 - x1) * (y2 - x2)) % q
+    b = ((y1 + x1) * (y2 + x2)) % q
+    c = (t1 * 2 * _ED25519_D * t2) % q
+    d = (z1 * 2 * z2) % q
+    e = (b - a) % q
+    f = (d - c) % q
+    g = (d + c) % q
+    h = (b + a) % q
+    return ((e * f) % q, (g * h) % q, (f * g) % q, (e * h) % q)
+
+
+def _ed_double(p: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    q = _ED25519_Q
+    x1, y1, z1, _ = p
+    a = (x1 * x1) % q
+    b = (y1 * y1) % q
+    c = (2 * z1 * z1) % q
+    d = (-a) % q
+    e = ((x1 + y1) * (x1 + y1) - a - b) % q
+    g = (d + b) % q
+    f = (g - c) % q
+    h = (d - b) % q
+    return ((e * f) % q, (g * h) % q, (f * g) % q, (e * h) % q)
+
+
+def _ed_scalarmult(p: tuple[int, int, int, int], e: int) -> tuple[int, int, int, int]:
+    acc = (0, 1, 1, 0)
+    cur = p
+    k = e
+    while k > 0:
+        if k & 1:
+            acc = _ed_add(acc, cur)
+        cur = _ed_double(cur)
+        k >>= 1
+    return acc
+
+
+def _ed_encodepoint(p: tuple[int, int, int, int]) -> bytes:
+    q = _ED25519_Q
+    x, y, z, _ = p
+    zi = pow(z, q - 2, q)
+    ax = (x * zi) % q
+    ay = (y * zi) % q
+    encoded = bytearray(ay.to_bytes(32, "little"))
+    encoded[31] |= (ax & 1) << 7
+    return bytes(encoded)
+
+
+def _ed_decodepoint(raw: bytes) -> tuple[int, int, int, int]:
+    if len(raw) != 32:
+        raise ValueError("Ed25519 point must be 32 bytes")
+    q = _ED25519_Q
+    y_val = int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    if y_val >= q:
+        raise ValueError("Ed25519 y coordinate out of range")
+    x = _ed_xrecover(y_val)
+    if (x & 1) != ((raw[31] >> 7) & 1):
+        x = q - x
+    if (-x * x + y_val * y_val - 1 - _ED25519_D * x * x * y_val * y_val) % q != 0:
+        raise ValueError("Point not on Ed25519 curve")
+    return (x, y_val, 1, (x * y_val) % q)
+
+
+def _parse_nix_secret_key(key_text: str) -> tuple[str, bytes, bytes]:
+    stripped = key_text.strip()
+    if ":" not in stripped:
+        raise RuntimeError("Invalid Nix signing secret key format (missing ':')")
+    key_name, b64 = stripped.split(":", 1)
+    raw = base64.b64decode(b64.strip())
+    if len(raw) != 64:
+        raise RuntimeError(f"Expected 64-byte Nix Ed25519 secret key, got {len(raw)} bytes")
+    return key_name, raw[:32], raw[32:]
+
+
+def sign_nix_fingerprint(key_text: str, fingerprint: bytes) -> str:
+    key_name, seed, expected_pub = _parse_nix_secret_key(key_text)
+    h = bytearray(hashlib.sha512(seed).digest())
+    h[0] &= 248
+    h[31] &= 127
+    h[31] |= 64
+    a = int.from_bytes(h[:32], "little")
+    a_pub = _ed_encodepoint(_ed_scalarmult(_ED25519_B, a))
+    if a_pub != expected_pub:
+        raise RuntimeError("Nix secret key public part does not match derived Ed25519 key")
+    r = int.from_bytes(hashlib.sha512(bytes(h[32:64]) + fingerprint).digest(), "little") % _ED25519_L
+    r_bytes = _ed_encodepoint(_ed_scalarmult(_ED25519_B, r))
+    k = int.from_bytes(hashlib.sha512(r_bytes + a_pub + fingerprint).digest(), "little") % _ED25519_L
+    s = (r + k * a) % _ED25519_L
+    sig_bytes = r_bytes + s.to_bytes(32, "little")
+    return f"{key_name}:{base64.b64encode(sig_bytes).decode('ascii')}"
+
+
+def verify_nix_fingerprint(pubkey_text: str, fingerprint: bytes, sig_text: str) -> bool:
+    if ":" not in pubkey_text or ":" not in sig_text:
+        return False
+    pk_name, pk_b64 = pubkey_text.strip().split(":", 1)
+    sig_name, sig_b64 = sig_text.strip().split(":", 1)
+    if pk_name != sig_name:
+        return False
+    try:
+        pk_bytes = base64.b64decode(pk_b64.strip())
+        sig_bytes = base64.b64decode(sig_b64.strip())
+        if len(pk_bytes) != 32 or len(sig_bytes) != 64:
+            return False
+        a_pt = _ed_decodepoint(pk_bytes)
+        r_bytes = sig_bytes[:32]
+        r_pt = _ed_decodepoint(r_bytes)
+        s = int.from_bytes(sig_bytes[32:], "little")
+        if s >= _ED25519_L:
+            return False
+        k = int.from_bytes(hashlib.sha512(r_bytes + pk_bytes + fingerprint).digest(), "little") % _ED25519_L
+        lhs = _ed_scalarmult(_ED25519_B, s)
+        rhs = _ed_add(r_pt, _ed_scalarmult(a_pt, k))
+        return _ed_encodepoint(lhs) == _ed_encodepoint(rhs)
+    except Exception:
+        return False
 
 
 _ZSTD_FRAMES_RE = re.compile(r"^# Zstandard Frames:\s*(\d+)\s*$", re.MULTILINE)
@@ -536,7 +682,7 @@ let
     free = if builtins.isAttrs p then isFree p else true;
     redist = if builtins.isAttrs p then isRedist p else true;
   }};
-  pkgMap = builtins.mapAttrs (_n: p: extract "packages" p) ps;
+  pkgMap = builtins.mapAttrs (_n: p: extract "packages" p) (builtins.removeAttrs ps [ "installer-iso" ]);
 {extras_expr}
 in pkgMap // extrasMap
 """
@@ -995,6 +1141,161 @@ def copy_to_target_store(
     run_cmd(["nix", "store", "sign", "--key-file", str(key_file)] + selected_paths)
     run_cmd(["nix", "copy", "--to", target_store] + selected_paths)
     log(f"External target store sync complete: {target_store}")
+
+
+def collect_deps_artifacts_paths(flake_dir: Path, target_pkgs: list[str]) -> list[str]:
+    """Return existing local `/nix/store` cargoDepsArtifacts paths for external store caching."""
+    bare = [p for p in target_pkgs if not p.startswith(EXTRA_PREFIX)]
+    if not bare:
+        return []
+    expr = f"""
+let
+  fl = builtins.getFlake "{flake_dir.as_posix()}";
+  ps = fl.packages.x86_64-linux;
+  names = {json.dumps(bare)};
+in
+builtins.filter (x: x != null) (map (n:
+  let p = ps.${{n}} or null; in
+  if p != null && p ? cargoDepsArtifacts && p.cargoDepsArtifacts != null then
+    p.cargoDepsArtifacts.outPath
+  else
+    null
+) names)
+"""
+    res = run_cmd(["nix", "eval", "--impure", "--json", "--expr", expr], capture=True, check=False)
+    if res.returncode != 0:
+        return []
+    try:
+        paths = json.loads(res.stdout.decode("utf-8"))
+    except Exception:
+        return []
+    return sorted({p for p in paths if isinstance(p, str) and p.startswith("/nix/store/") and os.path.exists(p)})
+
+
+def export_single_path_one_pass(
+    *,
+    cache_dir: Path,
+    store_dir: str,
+    full_path: str,
+    meta: dict[str, Any],
+    key_text: str,
+    pubkey: str,
+) -> tuple[Path, Path]:
+    """Stream `nix store dump-path` directly into single-frame `zstd -T1 -3` and write signed `.narinfo`."""
+    store_prefix = store_dir.rstrip("/") + "/"
+    refs_basenames = sorted(
+        {
+            r[len(store_prefix) :] if r.startswith(store_prefix) else os.path.basename(r)
+            for r in (meta.get("references") or [])
+            if r
+        }
+    )
+    deriver_raw = meta.get("deriver")
+    deriver_base = os.path.basename(deriver_raw) if isinstance(deriver_raw, str) and deriver_raw else None
+
+    fd, tmp_raw = tempfile.mkstemp(dir=cache_dir, prefix=".nar-", suffix=".nar.zst")
+    os.close(fd)
+    tmp_nar = Path(tmp_raw)
+    nar_sha = hashlib.sha256()
+    nar_size = 0
+
+    dump: subprocess.Popen[bytes] | None = None
+    enc: subprocess.Popen[bytes] | None = None
+    try:
+        dump = subprocess.Popen(
+            ["nix", "store", "dump-path", full_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        enc = subprocess.Popen(
+            ["zstd", "-T1", "-3", "-c", "-f", "-o", str(tmp_nar)],
+            stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert dump.stdout is not None and enc.stdin is not None
+        try:
+            while True:
+                chunk = dump.stdout.read(1024 * 1024)
+                if not chunk:
+                    break
+                nar_sha.update(chunk)
+                nar_size += len(chunk)
+                enc.stdin.write(chunk)
+        finally:
+            try:
+                enc.stdin.flush()
+            except Exception:
+                pass
+            enc.stdin.close()
+            dump.stdout.close()
+
+        enc_err = enc.stderr.read().decode("utf-8", errors="replace").strip() if enc.stderr else ""
+        dump_err = dump.stderr.read().decode("utf-8", errors="replace").strip() if dump.stderr else ""
+        if enc.stderr is not None:
+            enc.stderr.close()
+        if dump.stderr is not None:
+            dump.stderr.close()
+        if dump.wait() != 0:
+            raise RuntimeError(f"nix store dump-path failed for {full_path}: {dump_err}")
+        if enc.wait() != 0:
+            raise RuntimeError(f"zstd compression failed for {full_path}: {enc_err}")
+
+        exp_nar_size = meta.get("narSize")
+        if isinstance(exp_nar_size, int) and nar_size != exp_nar_size:
+            raise RuntimeError(
+                f"NAR size mismatch for {full_path}: expected {exp_nar_size}, got {nar_size}"
+            )
+
+        file_sha = hashlib.sha256()
+        file_size = 0
+        with tmp_nar.open("rb") as fh:
+            while True:
+                block = fh.read(1024 * 1024)
+                if not block:
+                    break
+                file_sha.update(block)
+                file_size += len(block)
+
+        file_hash_nix32 = nixbase32_encode(file_sha.digest())
+        nar_hash_nix32 = f"sha256:{nixbase32_encode(nar_sha.digest())}"
+        final_nar = cache_dir / f"{file_hash_nix32}.nar.zst"
+        os.replace(tmp_nar, final_nar)
+        tmp_nar = final_nar
+
+        frames = count_zstd_frames(final_nar)
+        if frames != 1:
+            raise RuntimeError(f"NAR {final_nar.name} has {frames} zstd frames; expected 1")
+
+        ref_full_paths = [f"{store_prefix}{b}" for b in refs_basenames]
+        fingerprint = f"1;{full_path};{nar_hash_nix32};{nar_size};{','.join(ref_full_paths)}"
+        sig_line = sign_nix_fingerprint(key_text, fingerprint.encode("utf-8"))
+        if not verify_nix_fingerprint(pubkey, fingerprint.encode("utf-8"), sig_line):
+            raise RuntimeError(f"Internal Ed25519 signature verification failed for {full_path}")
+
+        narinfo_lines = [
+            f"StorePath: {full_path}",
+            f"URL: {final_nar.name}",
+            "Compression: zstd",
+            f"FileHash: sha256:{file_hash_nix32}",
+            f"FileSize: {file_size}",
+            f"NarHash: {nar_hash_nix32}",
+            f"NarSize: {nar_size}",
+            f"References: {' '.join(refs_basenames)}" if refs_basenames else "References: ",
+        ]
+        if deriver_base:
+            narinfo_lines.append(f"Deriver: {deriver_base}")
+        narinfo_lines.append(f"Sig: {sig_line}")
+
+        narinfo_path = cache_dir / f"{store_path_hash(full_path)}.narinfo"
+        narinfo_path.write_text("\n".join(narinfo_lines) + "\n", encoding="utf-8")
+        return final_nar, narinfo_path
+    except BaseException:
+        for proc in (dump, enc):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        tmp_nar.unlink(missing_ok=True)
+        raise
 
 
 def compute_protected_plan(
@@ -1696,6 +1997,11 @@ def main() -> int:
         default=os.environ.get("RINGO_NIX_CACHE_TARGET_STORE") or "",
         help="Optional additional Nix store URL (e.g. s3://bucket?endpoint=...)",
     )
+    parser.add_argument(
+        "--include-deps-artifacts",
+        action="store_true",
+        help="Also copy cargoDepsArtifacts to --target-store (never uploaded to GitHub Releases)",
+    )
     args = parser.parse_args()
 
     if args.repack_multiframe:
@@ -1988,10 +2294,18 @@ def main() -> int:
         return reconcile_if_direct()
 
     if args.target_store:
+        extra_deps_paths: list[str] = []
+        if args.include_deps_artifacts:
+            extra_deps_paths = collect_deps_artifacts_paths(flake_dir, build_pkgs)
+            if extra_deps_paths:
+                log(
+                    f"Including {len(extra_deps_paths)} cargoDepsArtifacts path(s) for "
+                    f"external target store {args.target_store}."
+                )
         copy_to_target_store(
             target_store=args.target_store,
             key_file=key_file,
-            selected_paths=selected_paths,
+            selected_paths=selected_paths + extra_deps_paths,
             dry_run=args.dry_run,
         )
 
@@ -2001,60 +2315,39 @@ def main() -> int:
             f"Single upload batch needs {asset_count_needed} release assets, exceeding --max-assets={args.max_assets}"
         )
 
+    key_text = key_file.read_text(encoding="utf-8")
+
     def prepare_cache_dir(cache_dir: Path) -> tuple[list[Path], list[Path], Path]:
         cache_dir.mkdir(parents=True, exist_ok=True)
-        log(f"Signing and exporting {len(selected_paths)} store path(s) (zstd, parallel) ...")
-        store_url = (
-            f"file://{cache_dir.as_posix()}"
-            f"?compression=zstd&parallel-compression=true&priority=50&secret-key={key_file.as_posix()}"
-        )
-        # Note: `nix copy --no-recursive` rejects paths referencing upstream `cache.nixos.org`
-        # paths not present in the destination cache. Copy full closure to temp dir, then
-        # strictly prune back to ONLY `selected_paths` before flattening and uploading.
-        run_cmd(["nix", "copy", "--to", store_url] + selected_paths)
-
-        keep_hashes = {store_path_hash(p) for p in selected_paths}
-        keep_store_paths = set(selected_paths)
-        keep_nars: set[str] = set()
-        pruned_narinfos = 0
-        url_re = re.compile(r"^URL:\s*nar/([^\s]+)\s*$", re.MULTILINE)
-        store_path_re = re.compile(r"^StorePath:\s*(/[^\s]+)\s*$", re.MULTILINE)
-        for nf in sorted(cache_dir.glob("*.narinfo")):
-            stem = nf.name[: -len(".narinfo")]
-            if stem not in keep_hashes:
-                nf.unlink()
-                pruned_narinfos += 1
-                continue
-            text = nf.read_text(encoding="utf-8")
-            sp_match = store_path_re.search(text)
-            if not sp_match or sp_match.group(1) not in keep_store_paths:
-                nf.unlink()
-                pruned_narinfos += 1
-                continue
-            sp_base = os.path.basename(sp_match.group(1))
-            if EXCLUDED_CLOSURE_RE.search(sp_base):
-                raise RuntimeError(f"Refusing to keep excluded store path: {sp_base}")
-            m = url_re.search(text)
-            if not m:
-                raise RuntimeError(f"Expected 'URL: nar/...' line missing in {nf.name}")
-            keep_nars.add(m.group(1))
-
-        nar_dir = cache_dir / "nar"
-        pruned_nars = 0
-        if nar_dir.is_dir():
-            for entry in sorted(nar_dir.iterdir()):
-                if entry.name not in keep_nars:
-                    entry.unlink()
-                    pruned_nars += 1
         log(
-            f"Pruned {pruned_narinfos} upstream/excluded .narinfo and {pruned_nars} NAR files; "
-            f"kept {len(keep_nars)} NARs for {len(selected_paths)} path(s)."
+            f"1-pass streaming dump, single-frame zstd compression, and Ed25519 signing for "
+            f"{len(selected_paths)} store path(s) ..."
         )
 
-        nar_files, narinfo_files, cache_info = flatten_and_verify_cache(cache_dir, key_name)
+        def export_one(sp: str) -> tuple[Path, Path]:
+            h = store_path_hash(sp)
+            _, meta = non_upstream_meta_by_hash[h]
+            return export_single_path_one_pass(
+                cache_dir=cache_dir,
+                store_dir=store_dir,
+                full_path=sp,
+                meta=meta,
+                key_text=key_text,
+                pubkey=pubkey,
+            )
+
+        workers = min(4, max(1, os.cpu_count() or 2), len(selected_paths))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(export_one, selected_paths))
+
+        nar_files = sorted({nar for nar, _ in results}, key=lambda p: p.name)
+        narinfo_files = sorted((nf for _, nf in results), key=lambda p: p.name)
+        cache_info = cache_dir / CACHE_INFO_ASSET_NAME
+        cache_info.write_text(CACHE_INFO_CONTENT, encoding="utf-8")
+
         compressed_mib = sum(p.stat().st_size for p in nar_files) / (1024 * 1024)
         log(
-            f"Flattened cache verified: {len(nar_files)} .nar.zst ({compressed_mib:.1f} MiB), "
+            f"1-pass cache verified: {len(nar_files)} .nar.zst ({compressed_mib:.1f} MiB), "
             f"{len(narinfo_files)} .narinfo, 1 {CACHE_INFO_ASSET_NAME}"
         )
 

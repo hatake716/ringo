@@ -26,7 +26,6 @@
   graphene,
   gdk-pixbuf,
   gtk4,
-  libadwaita,
   gtk4-layer-shell,
   libsoup_3,
   fontconfig,
@@ -82,81 +81,215 @@ let
       );
   };
 
-  unwrapped = fastCrane.mkFastPackage {
+  shellBuildInputs = [
+    wayland
+    wayland-protocols
+    libinput
+    libxkbcommon
+    seatd
+    systemd
+    libgbm
+    libdrm
+    mesa
+    libGL
+    linux-pam
+    udev
+    glib
+    pango
+    cairo
+    graphene
+    gdk-pixbuf
+    librsvg
+    gtk4
+    gtk4-layer-shell
+    libsoup_3
+    fontconfig
+    freetype
+    dbus
+  ];
+
+  shellCargoLock = ../desktop/ringo/shell/ringo-shell-rs/Cargo.lock;
+  shellTargetsExclude = lib.fileset.unions [
+    (lib.fileset.maybeMissing ../desktop/ringo/shell/ringo-shell-rs/target)
+    (lib.fileset.maybeMissing ../desktop/ringo/shell/ringo-common/target)
+  ];
+
+  shellDummySrc =
+    if fastCrane.hasCrane then
+      fastCrane.craneLib.mkDummySrc {
+        src = shellDepsSrc;
+        cargoLock = shellCargoLock;
+      }
+    else
+      null;
+
+  shellArtifacts =
+    if fastCrane.hasCrane then
+      fastCrane.craneLib.buildDepsOnly {
+        pname = "ringo-shell-rs-deps";
+        version = "0.1.0";
+        dummySrc = shellDummySrc;
+        cargoTomlContents = ''
+          [package]
+          name = "ringo-shell-rs-deps"
+          version = "0.1.0"
+        '';
+        sourceRoot = "source/shell/ringo-shell-rs";
+        cargoLock = shellCargoLock;
+        cargoVendorDir = fastCrane.craneLib.vendorCargoDeps {
+          cargoLock = shellCargoLock;
+        };
+        cargoExtraArgs = "--locked --workspace";
+        nativeBuildInputs = [ pkg-config ];
+        buildInputs = shellBuildInputs;
+        doCheck = false;
+        installCargoArtifactsMode = "use-symlink";
+        env = fastCrane.defaultFastRustEnv;
+      }
+    else
+      null;
+
+  fullRealSrc = lib.fileset.toSource {
+    root = ../desktop/ringo;
+    fileset = lib.fileset.difference
+      (lib.fileset.unions [
+        ../desktop/ringo/shell/ringo-shell-rs
+        ../desktop/ringo/shell/ringo-common
+        ../desktop/ringo/extensions/ringo-dock-rs/Cargo.toml
+        ../desktop/ringo/extensions/ringo-dock-rs/crates/dock-core
+        ../desktop/ringo/extensions/ringo-liquid-glass-rs/Cargo.toml
+        ../desktop/ringo/extensions/ringo-liquid-glass-rs/crates/lg-core
+        ../desktop/ringo/extensions/ringo-menu-bar-rs/Cargo.toml
+        ../desktop/ringo/extensions/ringo-menu-bar-rs/crates/menubar-core
+        ../desktop/ringo/extensions/ringo-global-menu-rs/Cargo.toml
+        ../desktop/ringo/extensions/ringo-global-menu-rs/crates/global-menu-core
+        ../desktop/ringo/extensions/ringo-notch-rs/Cargo.toml
+        ../desktop/ringo/extensions/ringo-notch-rs/crates/notchnux-core
+      ])
+      shellTargetsExclude;
+  };
+
+  compRealSrc = lib.fileset.toSource {
+    root = ../desktop/ringo;
+    fileset = lib.fileset.difference
+      (lib.fileset.unions [
+        ../desktop/ringo/shell/ringo-shell-rs/Cargo.toml
+        ../desktop/ringo/shell/ringo-shell-rs/crates/ringo-ipc
+        ../desktop/ringo/shell/ringo-shell-rs/crates/ringo-comp
+        ../desktop/ringo/shell/ringo-common
+      ])
+      shellTargetsExclude;
+  };
+
+  uiRealSrc = lib.fileset.toSource {
+    root = ../desktop/ringo;
+    fileset = lib.fileset.difference
+      (lib.fileset.unions [
+        ../desktop/ringo/shell/ringo-shell-rs/Cargo.toml
+        ../desktop/ringo/shell/ringo-shell-rs/crates/ringo-ipc
+        ../desktop/ringo/shell/ringo-shell-rs/crates/ringo-ui
+        ../desktop/ringo/shell/ringo-common
+        ../desktop/ringo/extensions/ringo-dock-rs/Cargo.toml
+        ../desktop/ringo/extensions/ringo-dock-rs/crates/dock-core
+        ../desktop/ringo/extensions/ringo-liquid-glass-rs/Cargo.toml
+        ../desktop/ringo/extensions/ringo-liquid-glass-rs/crates/lg-core
+        ../desktop/ringo/extensions/ringo-menu-bar-rs/Cargo.toml
+        ../desktop/ringo/extensions/ringo-menu-bar-rs/crates/menubar-core
+        ../desktop/ringo/extensions/ringo-global-menu-rs/Cargo.toml
+        ../desktop/ringo/extensions/ringo-global-menu-rs/crates/global-menu-core
+        ../desktop/ringo/extensions/ringo-notch-rs/Cargo.toml
+        ../desktop/ringo/extensions/ringo-notch-rs/crates/notchnux-core
+      ])
+      shellTargetsExclude;
+  };
+
+  fullUnwrappedFallback = fastCrane.mkFastPackage {
     pname = "ringo-shell-rs-unwrapped";
     version = "0.1.0";
-
     depsSrc = shellDepsSrc;
-    src = lib.fileset.toSource {
-      root = ../desktop/ringo;
-      fileset = lib.fileset.difference
-        (lib.fileset.unions [
-          ../desktop/ringo/shell/ringo-shell-rs
-          ../desktop/ringo/shell/ringo-common
-          ../desktop/ringo/extensions/ringo-dock-rs/Cargo.toml
-          ../desktop/ringo/extensions/ringo-dock-rs/crates/dock-core
-          ../desktop/ringo/extensions/ringo-liquid-glass-rs/Cargo.toml
-          ../desktop/ringo/extensions/ringo-liquid-glass-rs/crates/lg-core
-          ../desktop/ringo/extensions/ringo-menu-bar-rs/Cargo.toml
-          ../desktop/ringo/extensions/ringo-menu-bar-rs/crates/menubar-core
-          ../desktop/ringo/extensions/ringo-global-menu-rs/Cargo.toml
-          ../desktop/ringo/extensions/ringo-global-menu-rs/crates/global-menu-core
-          ../desktop/ringo/extensions/ringo-notch-rs/Cargo.toml
-          ../desktop/ringo/extensions/ringo-notch-rs/crates/notchnux-core
-          ../desktop/ringo/extensions/ringo-notch-rs/crates/notchnux-prefs
-        ])
-        (lib.fileset.unions [
-          (lib.fileset.maybeMissing ../desktop/ringo/shell/ringo-shell-rs/target)
-          (lib.fileset.maybeMissing ../desktop/ringo/shell/ringo-common/target)
-        ]);
-    };
+    src = fullRealSrc;
     sourceRoot = "source/shell/ringo-shell-rs";
-
-    cargoLock = ../desktop/ringo/shell/ringo-shell-rs/Cargo.lock;
-
-    nativeBuildInputs = [
-      pkg-config
-    ];
-
-    buildInputs = [
-      wayland
-      wayland-protocols
-      libinput
-      libxkbcommon
-      seatd
-      systemd
-      libgbm
-      libdrm
-      mesa
-      libGL
-      linux-pam
-      udev
-      glib
-      pango
-      cairo
-      graphene
-      gdk-pixbuf
-      librsvg
-      gtk4
-      libadwaita
-      gtk4-layer-shell
-      libsoup_3
-      fontconfig
-      freetype
-      dbus
-    ];
-
+    cargoLock = shellCargoLock;
+    nativeBuildInputs = [ pkg-config patchelf ];
+    buildInputs = shellBuildInputs;
     cargoExtraArgs = "--locked --workspace";
     cargoTestExtraArgs = "--locked --lib --bins";
-
     postFixup = ''
       oldRpath=$(patchelf --print-rpath "$out/bin/ringo-shell")
       patchelf --set-rpath "/run/opengl-driver/lib:${lib.makeLibraryPath runtimeLibs}''${oldRpath:+:$oldRpath}" \
         "$out/bin/ringo-shell"
     '';
-
     doInstallCheck = false;
   };
+
+  compUnwrapped =
+    if fastCrane.hasCrane then
+      fastCrane.mkFastPackage {
+        pname = "ringo-shell-comp-unwrapped";
+        version = "0.1.0";
+        src = fastCrane.mkMemberSrc {
+          dummySrc = shellDummySrc;
+          realSrc = compRealSrc;
+          overlaySubdirs = [
+            "shell/ringo-shell-rs/Cargo.toml"
+            "shell/ringo-shell-rs/crates/ringo-ipc"
+            "shell/ringo-shell-rs/crates/ringo-comp"
+            "shell/ringo-common"
+          ];
+        };
+        cargoArtifacts = shellArtifacts;
+        sourceRoot = "source/shell/ringo-shell-rs";
+        cargoLock = shellCargoLock;
+        nativeBuildInputs = [ pkg-config patchelf ];
+        buildInputs = shellBuildInputs;
+        cargoExtraArgs = "--locked -p ringo-comp";
+        cargoTestExtraArgs = "--locked -p ringo-comp --bins";
+        postFixup = ''
+          oldRpath=$(patchelf --print-rpath "$out/bin/ringo-shell")
+          patchelf --set-rpath "/run/opengl-driver/lib:${lib.makeLibraryPath runtimeLibs}''${oldRpath:+:$oldRpath}" \
+            "$out/bin/ringo-shell"
+        '';
+        doInstallCheck = false;
+      }
+    else
+      fullUnwrappedFallback;
+
+  uiUnwrapped =
+    if fastCrane.hasCrane then
+      fastCrane.mkFastPackage {
+        pname = "ringo-shell-ui-unwrapped";
+        version = "0.1.0";
+        src = fastCrane.mkMemberSrc {
+          dummySrc = shellDummySrc;
+          realSrc = uiRealSrc;
+          overlaySubdirs = [
+            "shell/ringo-shell-rs/Cargo.toml"
+            "shell/ringo-shell-rs/crates/ringo-ipc"
+            "shell/ringo-shell-rs/crates/ringo-ui"
+            "shell/ringo-common"
+            "extensions/ringo-dock-rs/Cargo.toml"
+            "extensions/ringo-dock-rs/crates/dock-core"
+            "extensions/ringo-liquid-glass-rs/Cargo.toml"
+            "extensions/ringo-liquid-glass-rs/crates/lg-core"
+            "extensions/ringo-menu-bar-rs/Cargo.toml"
+            "extensions/ringo-menu-bar-rs/crates/menubar-core"
+            "extensions/ringo-global-menu-rs/Cargo.toml"
+            "extensions/ringo-global-menu-rs/crates/global-menu-core"
+            "extensions/ringo-notch-rs/Cargo.toml"
+            "extensions/ringo-notch-rs/crates/notchnux-core"
+          ];
+        };
+        cargoArtifacts = shellArtifacts;
+        sourceRoot = "source/shell/ringo-shell-rs";
+        cargoLock = shellCargoLock;
+        nativeBuildInputs = [ pkg-config ];
+        buildInputs = shellBuildInputs;
+        cargoExtraArgs = "--locked -p ringo-ui";
+        cargoTestExtraArgs = "--locked -p ringo-ui --bins";
+        doInstallCheck = false;
+      }
+    else
+      fullUnwrappedFallback;
 in
 stdenvNoCC.mkDerivation {
   pname = "ringo-shell-rs";
@@ -191,7 +324,6 @@ stdenvNoCC.mkDerivation {
     gdk-pixbuf
     librsvg
     gtk4
-    libadwaita
     gtk4-layer-shell
     libsoup_3
     fontconfig
@@ -201,15 +333,9 @@ stdenvNoCC.mkDerivation {
 
   installPhase = ''
     runHook preInstall
-    mkdir -p "$out/bin" "$out/lib/systemd/user" "$out/share/locale/ja/LC_MESSAGES" "$out/share/applications" "$out/share/wayland-sessions"
+    mkdir -p "$out/bin" "$out/lib/systemd/user" "$out/share/locale/ja/LC_MESSAGES" "$out/share/wayland-sessions"
     msgfmt --check -o "$out/share/locale/ja/LC_MESSAGES/notchnux.mo" \
       ${../desktop/ringo/ui/ja/notch.po}
-
-    cat > "$out/bin/ringo-notch-prefs" <<EOF
-    #!/bin/sh
-    exec "$out/bin/ringo-shell-ui" --notch-prefs "\$@"
-    EOF
-    chmod 0755 "$out/bin/ringo-notch-prefs"
 
     cat > "$out/bin/ringo-session" <<'EOF'
     #!/usr/bin/env bash
@@ -284,19 +410,6 @@ stdenvNoCC.mkDerivation {
     EOF
     chmod 0755 "$out/bin/ringo-session"
 
-    cat > "$out/share/applications/org.ringo.NotchPrefs.desktop" <<EOF
-    [Desktop Entry]
-    Type=Application
-    Name=Notch Settings
-    Name[ja]=ノッチの設定
-    Comment=Configure the Ringo Notch island and dashboard
-    Comment[ja]=Ringo ノッチの外観と機能を設定します
-    Exec=$out/bin/ringo-notch-prefs
-    Icon=preferences-system-symbolic
-    Categories=Settings;DesktopSettings;
-    StartupWMClass=org.ringo.NotchPrefs
-    EOF
-
     cat > "$out/lib/systemd/user/org.ringo.Shell@user.service" <<EOF
     [Unit]
     Description=Ringo Shell (Rust/Smithay)
@@ -351,7 +464,7 @@ stdenvNoCC.mkDerivation {
   '';
 
   preFixup = ''
-    makeWrapper "${unwrapped}/bin/ringo-shell-ui" "$out/bin/ringo-shell-ui" \
+    makeWrapper "${uiUnwrapped}/bin/ringo-shell-ui" "$out/bin/ringo-shell-ui" \
       --set-default DISABLE_LSFGVK 1 \
       --set-default DISABLE_LSFGVK_DUAL_GPU 1 \
       --prefix LD_PRELOAD : "${mimalloc}/lib/libmimalloc.so" \
@@ -363,7 +476,7 @@ stdenvNoCC.mkDerivation {
       --set-default RINGO_NOTCH_LOCALE_DIR "$out/share/locale" \
       --suffix PATH : "${lib.makeBinPath [ glib wireplumber dconf systemd dbus curl zip unzip gnutar ]}" \
       "''${gappsWrapperArgs[@]}"
-    makeWrapper "${unwrapped}/bin/ringo-shell" "$out/bin/ringo-shell" \
+    makeWrapper "${compUnwrapped}/bin/ringo-shell" "$out/bin/ringo-shell" \
       --prefix LD_PRELOAD : "${mimalloc}/lib/libmimalloc.so" \
       --set-default MIMALLOC_PURGE_DELAY 100 \
       --set-default MIMALLOC_PURGE_DECOMMITS 1 \
@@ -379,7 +492,7 @@ stdenvNoCC.mkDerivation {
   nativeInstallCheckInputs = [ patchelf ];
   installCheckPhase = ''
     runHook preInstallCheck
-    rpath=$(patchelf --print-rpath "${unwrapped}/bin/ringo-shell")
+    rpath=$(patchelf --print-rpath "${compUnwrapped}/bin/ringo-shell")
     echo "$rpath" | grep -q '/run/opengl-driver/lib'
     test -e "${lib.getLib libGL}/lib/libEGL.so.1"
     test -e "${lib.getLib libGL}/lib/libGLESv2.so.2"
@@ -389,7 +502,9 @@ stdenvNoCC.mkDerivation {
     "$out/bin/ringo-shell-ui" --version
     "$out/bin/ringo-shell-ui" --self-check
     test -f "$out/share/locale/ja/LC_MESSAGES/notchnux.mo"
-    test -x "$out/bin/ringo-notch-prefs"
+    ! test -e "$out/bin/ringo-notch-prefs"
+    ! test -e "$out/share/applications/org.ringo.NotchPrefs.desktop"
+    ! "$out/bin/ringo-shell-ui" --help | grep -q -- '--notch-prefs'
     test -x "$out/bin/ringo-session"
     bash -n "$out/bin/ringo-session"
     test -f "$out/lib/systemd/user/ringo-session.target"
@@ -407,7 +522,17 @@ stdenvNoCC.mkDerivation {
 
   passthru = {
     providedSessions = [ "ringo" ];
-    tests = unwrapped.tests;
+    inherit compUnwrapped uiUnwrapped;
+    cargoDepsArtifacts = shellArtifacts;
+    tests =
+      if fastCrane.hasCrane then
+        {
+          unit-comp = compUnwrapped.tests.unit;
+          unit-ui = uiUnwrapped.tests.unit;
+          unit = uiUnwrapped.tests.unit;
+        }
+      else
+        fullUnwrappedFallback.tests;
   };
 
   meta = {

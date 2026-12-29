@@ -181,7 +181,7 @@ class RingoInstallerTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertIn("1.4.4", ver_proc.stdout)
+        self.assertIn("1.4.5", ver_proc.stdout)
 
         cpu_proc = subprocess.run(
             [str(bin_path), "--check-cpu"],
@@ -509,9 +509,9 @@ class RingoInstallerTests(unittest.TestCase):
             for dev_uuid in re.findall(r"by-uuid/([0-9A-Fa-f-]+)", dev_hw.read_text(encoding="utf-8")):
                 self.assertNotIn(dev_uuid.lower(), hw_cfg_txt.lower())
 
-        # Confirm installer v1.4.4 (1024 MiB ESP / 1022 MiB usable /boot), ThinLTO + 8 Rust kernel optimizations, RNIX diff tests & unified Software Update UI are baked into ISO flake-src
+        # Confirm installer v1.4.5 (1024 MiB ESP / 1022 MiB usable /boot), ThinLTO + 8 Rust kernel optimizations, RNIX diff tests & unified Software Update UI are baked into ISO flake-src
         installer_nix = (src_dir / "pkgs" / "ringo-installer-rs.nix").read_text(encoding="utf-8")
-        self.assertIn('version = "1.4.4"', installer_nix)
+        self.assertIn('version = "1.4.5"', installer_nix)
         installer_model_rs = (
             src_dir / "apps" / "ringo-installer-rs" / "src" / "model.rs"
         ).read_text(encoding="utf-8")
@@ -568,6 +568,35 @@ class RingoInstallerTests(unittest.TestCase):
                 (src_dir / opt_rel).is_file(),
                 f"missing build-optimization file in ISO flake-src: {opt_rel}",
             )
+
+        # Confirm latest widget suite, Screen Time, agent-memory GitHub sync, RNIX dynamic cores, and mkStandalonePkgs are baked into ISO flake-src
+        self.assertIn(
+            "compute_dynamic_build_cores",
+            (src_dir / "apps" / "rnix-rs" / "snix" / "build-glue" / "src" / "scheduler.rs").read_text(encoding="utf-8"),
+        )
+        self.assertIn(
+            "mkStandalonePkgs",
+            (src_dir / "lib" / "mk-host.nix").read_text(encoding="utf-8"),
+        )
+        self.assertTrue(
+            (src_dir / "desktop" / "ringo" / "shell" / "ringo-common" / "src" / "screen_time.rs").is_file()
+        )
+        for ui_rel in [
+            "ipod_music_widget.rs",
+            "ai_quota.rs",
+            "calendar_widget.rs",
+            "market.rs",
+            "memory_graph_widget.rs",
+            "screen_time.rs",
+            "screen_time_widget.rs",
+            "desktop/widget_preview.rs",
+        ]:
+            self.assertTrue(
+                (shell_crates / "ringo-ui" / "src" / ui_rel).is_file(),
+                f"missing ringo-ui file in ISO flake-src: {ui_rel}",
+            )
+        self.assertTrue((gtk_crates / "system-settings" / "src" / "screen_time.rs").is_file())
+        self.assertTrue((gtk_crates / "agent-memory-core" / "src" / "github.rs").is_file())
 
         # Confirm RINGO_SRC_PATH and all 5 nested flake inputs are pre-seeded in flake-inputs.env
         # and cleanly lock + evaluate a thin host Flake completely offline.

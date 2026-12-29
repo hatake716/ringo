@@ -7,7 +7,8 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -18,7 +19,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::common::{monotonic_secs, xdg_config_home};
-use crate::protocol::Track;
+use crate::protocol::{PlaylistInfo, Track};
 use crate::ytmusic;
 
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -73,8 +74,65 @@ fn credentials_path() -> PathBuf {
         .join(CRED_FILENAME)
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountStatus {
+    pub connected: bool,
+    pub has_client_config: bool,
+    pub client_id_preview: String,
+    pub channel_title: String,
+    pub channel_handle: String,
+}
+
+fn mask_client_id(id: &str) -> String {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 18 {
+        trimmed.to_string()
+    } else {
+        let head: String = chars[..8].iter().collect();
+        let tail: String = chars[chars.len() - 8..].iter().collect();
+        format!("{head}…{tail}")
+    }
+}
+
 pub fn is_connected() -> bool {
-    credentials_path().is_file()
+    let Some(creds) = load_credentials() else {
+        return false;
+    };
+    let has_str = |k: &str| {
+        creds
+            .get(k)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    has_str("refresh_token") && has_str("client_id") && has_str("client_secret")
+}
+
+pub fn status() -> AccountStatus {
+    let Some(creds) = load_credentials() else {
+        return AccountStatus::default();
+    };
+    let get_s = |k: &str| {
+        creds
+            .get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
+    };
+    let client_id = get_s("client_id");
+    let client_secret = get_s("client_secret");
+    let refresh_token = get_s("refresh_token");
+    AccountStatus {
+        connected: !refresh_token.is_empty() && !client_id.is_empty() && !client_secret.is_empty(),
+        has_client_config: !client_id.is_empty() && !client_secret.is_empty(),
+        client_id_preview: mask_client_id(&client_id),
+        channel_title: get_s("channel_title"),
+        channel_handle: get_s("channel_handle"),
+    }
 }
 
 fn load_credentials() -> Option<serde_json::Map<String, Value>> {
@@ -146,8 +204,15 @@ fn http_error(code: u16, body: &str) -> YouTubeAccountError {
             }
         }
     }
-    if code == 400 && error_code == "invalid_grant" {
-        return YouTubeAccountError::new("YouTube Music に再接続してください");
+    if code == 400 {
+        if error_code == "invalid_grant" {
+            return YouTubeAccountError::new("Google アカウントの認証期限が切れました。再ログインしてください");
+        }
+        if error_code == "invalid_client" {
+            return YouTubeAccountError::new(
+                "OAuth クライアント ID またはシークレットが正しくありません",
+            );
+        }
     }
     if code == 401 {
         return YouTubeAccountError::new("認証が切れました。再認証してください");
@@ -160,7 +225,9 @@ fn http_error(code: u16, body: &str) -> YouTubeAccountError {
             return YouTubeAccountError::new("API利用枠を超過しました");
         }
         if reason == "accessNotConfigured" {
-            return YouTubeAccountError::new("APIが有効になっていません");
+            return YouTubeAccountError::new(
+                "Google Cloud Console で YouTube Data API v3 が有効になっていません",
+            );
         }
         return YouTubeAccountError::new("権限がありません");
     }
@@ -345,43 +412,92 @@ fn api_pages(resource: &str, params: &[(&str, &str)]) -> Result<Vec<Value>, YouT
     Err(YouTubeAccountError::new("ページ数が多すぎます"))
 }
 
-pub fn authorize(client_json_path: &Path) -> Result<(), YouTubeAccountError> {
+pub fn parse_client_json(client_json_path: &Path) -> Result<(String, String), YouTubeAccountError> {
     if !client_json_path.is_file() {
-        return Err(YouTubeAccountError::new("クライアントJSONが見つかりません"));
+        return Err(YouTubeAccountError::new("クライアント JSON ファイルが見つかりません"));
     }
     let text = fs::read_to_string(client_json_path)
-        .map_err(|_| YouTubeAccountError::new("クライアントJSONが不正です"))?;
+        .map_err(|_| YouTubeAccountError::new("クライアント JSON ファイルを読めませんでした"))?;
     let raw: Value = serde_json::from_str(&text)
-        .map_err(|_| YouTubeAccountError::new("クライアントJSONが不正です"))?;
-    let installed = raw
-        .get("installed")
-        .and_then(Value::as_object)
-        .ok_or_else(|| YouTubeAccountError::new("クライアントJSONが不正です"))?;
+        .map_err(|_| YouTubeAccountError::new("クライアント JSON の形式が正しくありません"))?;
+    let Some(installed) = raw.get("installed").and_then(Value::as_object) else {
+        if raw.get("web").is_some() {
+            return Err(YouTubeAccountError::new(
+                "この JSON は「ウェブ アプリケーション」用です。Google Cloud Console で種類「デスクトップ アプリ」の OAuth クライアントを作成してダウンロードしてください",
+            ));
+        }
+        return Err(YouTubeAccountError::new("クライアント JSON の形式が正しくありません"));
+    };
     let client_id = installed
         .get("client_id")
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| YouTubeAccountError::new("クライアントJSONが不正です"))?;
+        .ok_or_else(|| YouTubeAccountError::new("クライアント JSON に client_id がありません"))?
+        .to_string();
     let client_secret = installed
         .get("client_secret")
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| YouTubeAccountError::new("クライアントJSONが不正です"))?;
+        .ok_or_else(|| YouTubeAccountError::new("クライアント JSON に client_secret がありません"))?
+        .to_string();
+    Ok((client_id, client_secret))
+}
 
-    let (redirect_uri, code, verifier) = run_oauth_flow(client_id)?;
+fn fetch_channel_info(access_token: &str) -> Option<(String, String)> {
+    let url = format!("{YOUTUBE_API_BASE}/channels?part=snippet&mine=true");
+    let data = send_req("GET", &url, Some(access_token), None, None).ok()?;
+    let first = data.get("items")?.as_array()?.first()?;
+    let snippet = first.get("snippet")?;
+    let title = snippet
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let handle = snippet
+        .get("customUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Some((title, handle))
+}
+
+pub fn authorize_with_client(
+    client_id: &str,
+    client_secret: &str,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<AccountStatus, YouTubeAccountError> {
+    let cid = client_id.trim();
+    let csec = client_secret.trim();
+    if cid.is_empty() || csec.is_empty() {
+        return Err(YouTubeAccountError::new(
+            "クライアント ID とクライアント シークレットを入力してください",
+        ));
+    }
+
+    let (redirect_uri, code, verifier) = run_oauth_flow(cid, cancel.as_ref())?;
     let form = [
         ("code", code.as_str()),
-        ("client_id", client_id),
-        ("client_secret", client_secret),
+        ("client_id", cid),
+        ("client_secret", csec),
         ("redirect_uri", redirect_uri.as_str()),
         ("grant_type", "authorization_code"),
         ("code_verifier", verifier.as_str()),
     ];
     let data = send_req("POST", GOOGLE_TOKEN_URL, None, None, Some(&form))?;
+    let existing_refresh = load_credentials()
+        .filter(|c| c.get("client_id").and_then(Value::as_str) == Some(cid))
+        .and_then(|c| c.get("refresh_token").and_then(Value::as_str).map(String::from))
+        .filter(|s| !s.trim().is_empty());
     let refresh = data
         .get("refresh_token")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or(existing_refresh)
         .ok_or_else(|| YouTubeAccountError::new("リフレッシュトークンの取得に失敗しました"))?;
     let access = data
         .get("access_token")
@@ -392,23 +508,106 @@ pub fn authorize(client_json_path: &Path) -> Result<(), YouTubeAccountError> {
     if !scope.is_empty() && !scope.split_whitespace().any(|s| s == YOUTUBE_SCOPE) {
         return Err(YouTubeAccountError::new("必要な権限が許可されていません"));
     }
+
+    let (channel_title, channel_handle) = fetch_channel_info(access).unwrap_or_default();
     save_credentials(&json!({
-        "client_id": client_id,
-        "client_secret": client_secret,
+        "client_id": cid,
+        "client_secret": csec,
         "refresh_token": refresh,
+        "channel_title": channel_title,
+        "channel_handle": channel_handle,
     }))?;
     let expires_in = data
         .get("expires_in")
         .and_then(Value::as_f64)
         .unwrap_or(3600.0);
-    let mut cache = token_cache().lock().unwrap();
-    cache.path = Some(credentials_path());
-    cache.access_token = Some(access.to_string());
-    cache.expires_at = monotonic_secs() + (expires_in - ACCESS_TOKEN_SAFETY_MARGIN).max(0.0);
-    Ok(())
+    {
+        let mut cache = token_cache().lock().unwrap();
+        cache.path = Some(credentials_path());
+        cache.access_token = Some(access.to_string());
+        cache.expires_at = monotonic_secs() + (expires_in - ACCESS_TOKEN_SAFETY_MARGIN).max(0.0);
+    }
+    Ok(status())
 }
 
-fn run_oauth_flow(client_id: &str) -> Result<(String, String, String), YouTubeAccountError> {
+pub fn authorize_from_file(
+    client_json_path: &Path,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<AccountStatus, YouTubeAccountError> {
+    let (client_id, client_secret) = parse_client_json(client_json_path)?;
+    authorize_with_client(&client_id, &client_secret, cancel)
+}
+
+pub fn authorize_saved(cancel: Option<Arc<AtomicBool>>) -> Result<AccountStatus, YouTubeAccountError> {
+    let creds = load_credentials()
+        .ok_or_else(|| YouTubeAccountError::new("保存された OAuth クライアント設定がありません"))?;
+    let client_id = creds
+        .get("client_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let client_secret = creds
+        .get("client_secret")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if client_id.is_empty() || client_secret.is_empty() {
+        return Err(YouTubeAccountError::new(
+            "保存された OAuth クライアント設定がありません",
+        ));
+    }
+    authorize_with_client(&client_id, &client_secret, cancel)
+}
+
+pub fn authorize(client_json_path: &Path) -> Result<(), YouTubeAccountError> {
+    authorize_from_file(client_json_path, None).map(|_| ())
+}
+
+pub fn disconnect() -> Result<(), YouTubeAccountError> {
+    {
+        let mut cache = token_cache().lock().unwrap();
+        cache.access_token = None;
+        cache.expires_at = 0.0;
+        cache.path = None;
+    }
+    match fs::remove_file(credentials_path()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(YouTubeAccountError::new("認証情報を削除できませんでした")),
+    }
+}
+
+pub fn test_connection() -> Result<(AccountStatus, usize), YouTubeAccountError> {
+    let token = get_access_token()?;
+    if let Some((title, handle)) = fetch_channel_info(&token) {
+        if let Some(mut creds) = load_credentials() {
+            let old_title = creds
+                .get("channel_title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let old_handle = creds
+                .get("channel_handle")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if old_title != title || old_handle != handle {
+                creds.insert("channel_title".into(), Value::String(title));
+                creds.insert("channel_handle".into(), Value::String(handle));
+                let _ = save_credentials(&Value::Object(creds));
+            }
+        }
+    }
+    let pls = list_playlists_info()?;
+    Ok((status(), pls.len()))
+}
+
+fn run_oauth_flow(
+    client_id: &str,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<(String, String, String), YouTubeAccountError> {
     let mut verifier_bytes = [0u8; 32];
     let mut state_bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut verifier_bytes);
@@ -447,8 +646,12 @@ fn run_oauth_flow(client_id: &str) -> Result<(String, String, String), YouTubeAc
 
     let deadline = monotonic_secs() + AUTHORIZE_TIMEOUT;
     while monotonic_secs() < deadline {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(YouTubeAccountError::new("認証をキャンセルしました"));
+        }
         match listener.accept() {
             Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).unwrap_or(0);
@@ -499,10 +702,32 @@ fn run_oauth_flow(client_id: &str) -> Result<(String, String, String), YouTubeAc
     Err(YouTubeAccountError::new("認証がタイムアウトしました"))
 }
 
-pub fn list_playlists() -> Result<Vec<(String, String)>, YouTubeAccountError> {
+fn best_yt_thumb(thumbnails: Option<&Value>) -> String {
+    let Some(obj) = thumbnails.and_then(Value::as_object) else {
+        return String::new();
+    };
+    for key in ["maxres", "standard", "high", "medium", "default"] {
+        if let Some(url) = obj
+            .get(key)
+            .and_then(|v| v.get("url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        {
+            return url.to_string();
+        }
+    }
+    String::new()
+}
+
+pub fn list_playlists_info() -> Result<Vec<PlaylistInfo>, YouTubeAccountError> {
     let items = api_pages(
         "playlists",
-        &[("part", "snippet"), ("mine", "true"), ("maxResults", "50")],
+        &[
+            ("part", "snippet,contentDetails"),
+            ("mine", "true"),
+            ("maxResults", "50"),
+        ],
     )?;
     let mut out = Vec::new();
     for it in items {
@@ -512,10 +737,35 @@ pub fn list_playlists() -> Result<Vec<(String, String)>, YouTubeAccountError> {
         let title = it
             .pointer("/snippet/title")
             .and_then(Value::as_str)
-            .unwrap_or("");
-        out.push((pid.to_string(), title.to_string()));
+            .unwrap_or("")
+            .to_string();
+        let owner = it
+            .pointer("/snippet/channelTitle")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let track_count = it
+            .pointer("/contentDetails/itemCount")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let image = best_yt_thumb(it.pointer("/snippet/thumbnails"));
+        out.push(PlaylistInfo {
+            provider: "youtube-account".to_string(),
+            id: pid.to_string(),
+            name: if title.is_empty() { pid.to_string() } else { title },
+            track_count,
+            duration: 0,
+            section: String::new(),
+            owner,
+            image,
+        });
     }
     Ok(out)
+}
+
+pub fn list_playlists() -> Result<Vec<(String, String)>, YouTubeAccountError> {
+    let list = list_playlists_info()?;
+    Ok(list.into_iter().map(|p| (p.id, p.name)).collect())
 }
 
 pub fn list_tracks(playlist_id: &str) -> Result<Vec<Track>, YouTubeAccountError> {
@@ -550,10 +800,16 @@ pub fn list_tracks(playlist_id: &str) -> Result<Vec<Track>, YouTubeAccountError>
             .pointer("/snippet/videoOwnerChannelTitle")
             .and_then(Value::as_str)
             .unwrap_or("");
+        let thumb = best_yt_thumb(it.pointer("/snippet/thumbnails"));
+        let mut meta = std::collections::BTreeMap::new();
+        if !thumb.is_empty() {
+            meta.insert("art".to_string(), thumb);
+        }
         tracks.push(Track {
             path: format!("https://music.youtube.com/watch?v={vid}"),
             title: title.to_string(),
             artist: artist.to_string(),
+            meta,
             ..Default::default()
         });
     }
@@ -615,4 +871,54 @@ pub fn save_playlist_to_library(playlist_id: &str) -> Result<(), YouTubeAccountE
     let token = get_access_token()?;
     ytmusic::save_playlist_to_library(playlist_id, &token)
         .map_err(YouTubeAccountError::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_client_json_handles_installed_web_and_invalid() {
+        let dir = std::env::temp_dir().join(format!(
+            "cliamp-music-yt-json-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let valid = dir.join("installed.json");
+        fs::write(
+            &valid,
+            r#"{"installed":{"client_id":" 12345.apps.googleusercontent.com ","client_secret":" sec_abc "}}"#,
+        )
+        .unwrap();
+        let (cid, csec) = parse_client_json(&valid).unwrap();
+        assert_eq!(cid, "12345.apps.googleusercontent.com");
+        assert_eq!(csec, "sec_abc");
+
+        let web = dir.join("web.json");
+        fs::write(
+            &web,
+            r#"{"web":{"client_id":"web_id","client_secret":"web_sec"}}"#,
+        )
+        .unwrap();
+        let err_web = parse_client_json(&web).unwrap_err();
+        assert!(err_web.message.contains("デスクトップ アプリ"));
+
+        let bad = dir.join("bad.json");
+        fs::write(&bad, "not json").unwrap();
+        assert!(parse_client_json(&bad).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mask_client_id_truncates_long_ids_cleanly() {
+        assert_eq!(mask_client_id(""), "");
+        assert_eq!(mask_client_id("short_id"), "short_id");
+        assert_eq!(
+            mask_client_id("1234567890-abcdef.apps.googleusercontent.com"),
+            "12345678…tent.com"
+        );
+    }
 }

@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::fan_core::{preset_config, validate_config, Draft};
 use crate::fan_widgets::Sparkline;
+use crate::scale::{scaled_i32, scaled_spacing, LayoutState};
 
 pub struct FanCard {
     pub widget: gtk::Box,
@@ -32,6 +33,8 @@ pub struct FanCard {
     mode_label: gtk::Label,
     rpm_label: gtk::Label,
     sparkline: Sparkline,
+    mode_row: gtk::Box,
+    mode_caption: gtk::Label,
     mode_drop: gtk::DropDown,
     fixed_scale: gtk::Scale,
     limit_label: gtk::Label,
@@ -41,6 +44,8 @@ pub struct FanCard {
     curve_info: gtk::Label,
     apply_btn: gtk::Button,
     restore_btn: gtk::Button,
+    pairing_row: gtk::Box,
+    pairing_caption: gtk::Label,
     pairing_drop: gtk::DropDown,
 }
 
@@ -54,13 +59,13 @@ impl FanCard {
         on_metadata: Rc<dyn Fn(Rc<FanCard>)>,
     ) -> Rc<Self> {
         let widget = make_box(true, 12, "sm-card sm-fan-card");
-        widget.set_size_request(320, -1);
 
         let header = make_box(true, 2, "");
         widget.append(&header);
 
         let alias_entry = gtk::Entry::builder()
             .max_length(80)
+            .width_chars(8)
             .placeholder_text(default_name)
             .text(default_name)
             .build();
@@ -82,7 +87,7 @@ impl FanCard {
         mode_label.set_valign(gtk::Align::Center);
         status_row.append(&mode_label);
 
-        let rpm_label = make_label("— RPM", "sm-caption", false, false, false);
+        let rpm_label = make_label("— RPM", "sm-caption", false, false, true);
         rpm_label.set_hexpand(true);
         rpm_label.set_xalign(1.0);
         rpm_label.set_valign(gtk::Align::Center);
@@ -174,6 +179,8 @@ impl FanCard {
             mode_label,
             rpm_label,
             sparkline,
+            mode_row,
+            mode_caption,
             mode_drop: mode_drop.clone(),
             fixed_scale: fixed_scale.clone(),
             limit_label,
@@ -183,6 +190,8 @@ impl FanCard {
             curve_info,
             apply_btn: apply_btn.clone(),
             restore_btn: restore_btn.clone(),
+            pairing_row,
+            pairing_caption,
             pairing_drop: pairing_drop.clone(),
         });
 
@@ -243,6 +252,41 @@ impl FanCard {
 
         card.update_curve_summary();
         card
+    }
+
+    pub fn apply_layout(&self, state: LayoutState) {
+        self.widget
+            .set_spacing(scaled_spacing(12, state.scale, 7));
+        self.sparkline.set_scale(state.scale);
+        let stacked = state.content_width < 420;
+        for (row, cap) in [
+            (&self.mode_row, &self.mode_caption),
+            (&self.pairing_row, &self.pairing_caption),
+        ] {
+            row.set_orientation(if stacked {
+                gtk::Orientation::Vertical
+            } else {
+                gtk::Orientation::Horizontal
+            });
+            row.set_spacing(if stacked {
+                4
+            } else {
+                scaled_spacing(10, state.scale, 6)
+            });
+            row.set_valign(if stacked {
+                gtk::Align::Fill
+            } else {
+                gtk::Align::Center
+            });
+            cap.set_size_request(
+                if stacked {
+                    -1
+                } else {
+                    scaled_i32(88, state.scale, 68)
+                },
+                -1,
+            );
+        }
     }
 
     fn update_curve_summary(&self) {

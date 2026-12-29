@@ -4,30 +4,21 @@
 # がこの出力のバイナリをラップして配布する。
 {
   lib,
-  fastCrane,
+  gtkWorkspaces,
   ...
 }:
 
-let
-  srcDir = ../desktop/ringo/apps/web-launchers-rs;
-in
-fastCrane.mkFastPackage {
+gtkWorkspaces.mkDesktopGtkPackage {
   pname = "web-launchers-rs";
   version = "0.1.0";
-  depsSrc = lib.cleanSourceWith {
-    src = srcDir;
-    name = "source";
-    filter = path: type:
-      builtins.baseNameOf path != "target" && lib.cleanSourceFilter path type;
-  };
-  src = lib.fileset.toSource {
-    root = srcDir;
-    fileset = lib.fileset.difference srcDir (lib.fileset.maybeMissing (srcDir + "/target"));
-  };
-
-  cargoLock = ../desktop/ringo/apps/web-launchers-rs/Cargo.lock;
-  cargoExtraArgs = "--locked --workspace";
-  cargoTestExtraArgs = "--locked --workspace";
+  overlaySubdirs = [ "apps/web-launchers-rs" ];
+  fileset = [
+    (lib.fileset.difference
+      ../desktop/ringo/apps/web-launchers-rs
+      (lib.fileset.maybeMissing ../desktop/ringo/apps/web-launchers-rs/target)
+    )
+  ];
+  cargoExtraArgs = "-p web-launchers-rs";
 
   doInstallCheck = true;
   installCheckPhase = ''

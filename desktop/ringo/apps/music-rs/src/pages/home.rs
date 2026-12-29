@@ -220,6 +220,17 @@ pub fn build(ctx: &AppContext) -> adw::NavigationPage {
                 body.append(&sec);
             }
 
+            // 5.5 YouTube Music プレイリスト
+            let yt_pls = ctx.youtube_playlists();
+            if !yt_pls.is_empty() {
+                let sec = gtk::Box::new(gtk::Orientation::Vertical, 10);
+                let (hdr, _) = section_header("YouTube Music のプレイリスト", None);
+                sec.append(&hdr);
+                let cards = playlist_cards(&ctx, &yt_pls[..yt_pls.len().min(12)]);
+                sec.append(&shelf(cards));
+                body.append(&sec);
+            }
+
             // 6. オンラインプロバイダーのプレイリスト (非同期取得)
             if store.connected() && store.supports("providers") {
                 let prov_box = gtk::Box::new(gtk::Orientation::Vertical, 22);
@@ -288,6 +299,8 @@ pub fn build(ctx: &AppContext) -> adw::NavigationPage {
     ctx.connect_saved_playlists_changed(move || r4());
     let r5 = rebuild.clone();
     ctx.charts().connect_changed(move || r5());
+    let r6 = rebuild.clone();
+    ctx.connect_youtube_playlists_changed(move || r6());
 
     rebuild();
     sc.page

@@ -383,6 +383,70 @@ fn search_youtube_playlists(
     Ok(out_hits)
 }
 
+pub fn test_ytmusic_cookies(cookies_from: &str) -> Result<String, String> {
+    let trimmed = cookies_from.trim();
+    let mut cmd = Command::new("yt-dlp");
+    cmd.args([
+        "--flat-playlist",
+        "--playlist-end",
+        "1",
+        "-J",
+        "--no-warnings",
+        "--ignore-errors",
+    ]);
+    if !trimmed.is_empty() {
+        cmd.args(["--cookies-from-browser", trimmed]);
+    }
+    cmd.arg("ytsearch1:music");
+    let out = cmd
+        .output()
+        .map_err(|e| format!("yt-dlp を起動できませんでした: {e}"))?;
+
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() && out.stdout.is_empty() {
+        return Err(format_ytdlp_cookie_error(&stderr, !trimmed.is_empty()));
+    }
+
+    let val: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|_| format_ytdlp_cookie_error(&stderr, !trimmed.is_empty()))?;
+    let has_entry = val["entries"]
+        .as_array()
+        .map(|a| !a.is_empty())
+        .unwrap_or(false)
+        || val["id"].as_str().is_some_and(|s| !s.is_empty());
+
+    if !has_entry {
+        return Err(format_ytdlp_cookie_error(&stderr, !trimmed.is_empty()));
+    }
+
+    if trimmed.is_empty() {
+        Ok("標準モード（ログイン不要）での YouTube Music 取得に成功しました".to_string())
+    } else {
+        Ok("ブラウザ Cookie を使った YouTube Music 取得に成功しました".to_string())
+    }
+}
+
+fn format_ytdlp_cookie_error(stderr: &str, with_cookies: bool) -> String {
+    let low = stderr.to_ascii_lowercase();
+    if with_cookies {
+        if low.contains("could not find") && low.contains("cookies") {
+            return "指定したブラウザの Cookie データベースが見つかりませんでした。別のブラウザを選ぶか「使わない」を選択してください".to_string();
+        }
+        if low.contains("failed to decrypt") || low.contains("keyring") || low.contains("secretstorage") {
+            return "ブラウザ Cookie の復号に失敗しました。ブラウザを一度起動した状態でお試しください".to_string();
+        }
+        if low.contains("database is locked") || low.contains("locked") {
+            return "ブラウザが Cookie ファイルをロックしています。ブラウザを閉じてから再試行するか、別のブラウザをお試しください".to_string();
+        }
+    }
+    if stderr.is_empty() {
+        "YouTube Music への接続確認に失敗しました".to_string()
+    } else {
+        let first_line = stderr.lines().next().unwrap_or(stderr).trim();
+        format!("YouTube Music の接続確認に失敗しました: {first_line}")
+    }
+}
+
 #[derive(Deserialize)]
 struct RadioStation {
     name: Option<String>,

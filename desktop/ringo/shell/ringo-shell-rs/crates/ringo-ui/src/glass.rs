@@ -7,10 +7,13 @@
 //! Center, Notification Center, and OSD.
 
 use gtk::prelude::*;
-use std::cell::RefCell;
+use gtk::subclass::prelude::*;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::SystemTime;
+
+use crate::pixel_widgets::{draw_pixel_widget_frame, WidgetRenderStyle};
 
 const MAX_BLUR_W: i32 = 480;
 const MAX_BLUR_H: i32 = 270;
@@ -121,19 +124,44 @@ pub struct BlurredWallpaper {
     pub uri: String,
     pub sigma: i32,
     pub surface: cairo::ImageSurface,
+    pub sharp_surface: cairo::ImageSurface,
     pub texture: gdk::Texture,
     pub surf_w: i32,
     pub surf_h: i32,
 }
 
+fn rgba_to_cairo_surface(rgba: &[u8], w: usize, h: usize) -> Option<cairo::ImageSurface> {
+    let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w as i32, h as i32).ok()?;
+    let cairo_stride = surface.stride() as usize;
+    {
+        let mut data = surface.data().ok()?;
+        for y in 0..h {
+            for x in 0..w {
+                let si = (y * w + x) * 4;
+                let di = y * cairo_stride + x * 4;
+                data[di] = rgba[si + 2];     // B
+                data[di + 1] = rgba[si + 1]; // G
+                data[di + 2] = rgba[si];     // R
+                data[di + 3] = 255;          // A
+            }
+        }
+    }
+    Some(surface)
+}
+
 #[derive(Clone, Default)]
 pub struct GlassBackdropCache {
     inner: Rc<RefCell<Option<BlurredWallpaper>>>,
+    generation: Rc<Cell<u64>>,
 }
 
 impl GlassBackdropCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.get()
     }
 
     /// Loads and blurs the wallpaper URI if it changed (no-op when URI + sigma match).
@@ -147,6 +175,7 @@ impl GlassBackdropCache {
         }
         if trimmed.is_empty() {
             *self.inner.borrow_mut() = None;
+            self.generation.set(self.generation.get().wrapping_add(1));
             return true;
         }
         let path_str = if let Some(rest) = trimmed.strip_prefix("file://") {
@@ -162,6 +191,10 @@ impl GlassBackdropCache {
             return false;
         };
 
+        let Some(sharp_surface) = rgba_to_cairo_surface(&rgba, w, h) else {
+            return false;
+        };
+
         // 3-pass separable box blur approximates Gaussian blur cleanly.
         let radius = ((clamped_sigma as f64 * 0.25).round() as usize).clamp(2, 18);
         if clamped_sigma > 0 {
@@ -171,22 +204,9 @@ impl GlassBackdropCache {
         }
 
         // Convert RGBA -> Cairo ARGB32 (little-endian BGRA).
-        let Ok(mut surface) = cairo::ImageSurface::create(cairo::Format::ARgb32, w as i32, h as i32) else {
+        let Some(surface) = rgba_to_cairo_surface(&rgba, w, h) else {
             return false;
         };
-        let cairo_stride = surface.stride() as usize;
-        if let Ok(mut data) = surface.data() {
-            for y in 0..h {
-                for x in 0..w {
-                    let si = (y * w + x) * 4;
-                    let di = y * cairo_stride + x * 4;
-                    data[di] = rgba[si + 2];     // B
-                    data[di + 1] = rgba[si + 1]; // G
-                    data[di + 2] = rgba[si];     // R
-                    data[di + 3] = 255;          // A
-                }
-            }
-        }
 
         let texture: gdk::Texture = gdk::MemoryTexture::new(
             w as i32,
@@ -201,11 +221,17 @@ impl GlassBackdropCache {
             uri: trimmed.to_string(),
             sigma: clamped_sigma,
             surface,
+            sharp_surface,
             texture,
             surf_w: w as i32,
             surf_h: h as i32,
         });
+        self.generation.set(self.generation.get().wrapping_add(1));
         true
+    }
+
+    pub fn has_wallpaper(&self) -> bool {
+        self.inner.borrow().is_some()
     }
 
     /// Returns the cached GPU-resident blurred wallpaper texture and its dimensions.
@@ -347,6 +373,105 @@ impl GlassBackdropCache {
             let _ = cr.restore();
         }
     }
+
+    /// Paints the aspect-fill ("zoom") cropped wallpaper (sharp or blurred) centered into a
+    /// preview stage `(0, 0, stage_w, stage_h)`. Returns `true` if a wallpaper was painted.
+    pub fn paint_stage_cover(
+        &self,
+        cr: &cairo::Context,
+        stage_w: f64,
+        stage_h: f64,
+        sharp: bool,
+        nearest: bool,
+    ) -> bool {
+        let borrow = self.inner.borrow();
+        let Some(wp) = borrow.as_ref() else {
+            return false;
+        };
+        if stage_w <= 0.5 || stage_h <= 0.5 {
+            return false;
+        }
+        let _ = cr.save();
+        let scale = (stage_w / wp.surf_w as f64).max(stage_h / wp.surf_h as f64);
+        let scaled_w = wp.surf_w as f64 * scale;
+        let scaled_h = wp.surf_h as f64 * scale;
+        let ox = (stage_w - scaled_w) * 0.5;
+        let oy = (stage_h - scaled_h) * 0.5;
+
+        cr.translate(ox, oy);
+        cr.scale(scale, scale);
+        let surf = if sharp {
+            &wp.sharp_surface
+        } else {
+            &wp.surface
+        };
+        let _ = cr.set_source_surface(surf, 0.0, 0.0);
+        let pat = cr.source();
+        pat.set_filter(if nearest {
+            cairo::Filter::Nearest
+        } else {
+            cairo::Filter::Bilinear
+        });
+        let _ = cr.paint();
+        let _ = cr.restore();
+        true
+    }
+
+    /// Paints the aligned blurred/pixelated wallpaper behind a preview card located at `(card_x, card_y)`
+    /// with scale `scale` inside a preview stage of `(stage_w, stage_h)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_stage_subregion(
+        &self,
+        cr: &cairo::Context,
+        stage_w: f64,
+        stage_h: f64,
+        card_x: f64,
+        card_y: f64,
+        scale: f64,
+        card_w: f64,
+        card_h: f64,
+        radius: f64,
+        nearest: bool,
+    ) -> bool {
+        let borrow = self.inner.borrow();
+        let Some(wp) = borrow.as_ref() else {
+            return false;
+        };
+        if stage_w <= 1.0
+            || stage_h <= 1.0
+            || card_w <= 0.5
+            || card_h <= 0.5
+            || !scale.is_finite()
+            || scale <= 0.01
+        {
+            return false;
+        }
+        let _ = cr.save();
+        if radius > 0.5 {
+            rounded_rect_path(cr, 0.0, 0.0, card_w, card_h, radius);
+            cr.clip();
+        }
+
+        let wp_scale = (stage_w / wp.surf_w as f64).max(stage_h / wp.surf_h as f64);
+        let scaled_w = wp.surf_w as f64 * wp_scale;
+        let scaled_h = wp.surf_h as f64 * wp_scale;
+        let ox = (stage_w - scaled_w) * 0.5;
+        let oy = (stage_h - scaled_h) * 0.5;
+
+        cr.scale(1.0 / scale, 1.0 / scale);
+        cr.translate(-card_x + ox, -card_y + oy);
+        cr.scale(wp_scale, wp_scale);
+        let _ = cr.set_source_surface(&wp.surface, 0.0, 0.0);
+        let pat = cr.source();
+        pat.set_filter(if nearest {
+            cairo::Filter::Nearest
+        } else {
+            cairo::Filter::Bilinear
+        });
+        let _ = cr.paint();
+        let _ = cr.restore();
+        true
+    }
 }
 
 /// Builds a non-interactive frosted backdrop `DrawingArea` anchored at fixed screen coordinates.
@@ -389,6 +514,240 @@ where
         cache.paint_region(cr, wf, hf, sx, sy, mw, mh, radius);
     });
     da
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PixelBackdropCacheKey {
+    w: i32,
+    h: i32,
+    scale: i32,
+    sx: i32,
+    sy: i32,
+    mw: i32,
+    mh: i32,
+    kind: String,
+    mode: u8,
+    accent_rgb: [u8; 3],
+    tint_milli: i32,
+    high_contrast: bool,
+    dragging: bool,
+    wp_gen: u64,
+}
+
+struct WidgetBackdropInner {
+    cache: GlassBackdropCache,
+    pos: Rc<Cell<(f64, f64)>>,
+    mon_dims: Rc<Cell<(f64, f64)>>,
+    radius: f64,
+    kind: String,
+    render_style: Rc<Cell<WidgetRenderStyle>>,
+}
+
+mod backdrop_imp {
+    use super::*;
+
+    pub struct GlassBackdropWidgetPriv {
+        pub(super) inner: RefCell<Option<WidgetBackdropInner>>,
+        pub(super) pixel_cache: RefCell<Option<(PixelBackdropCacheKey, gdk::MemoryTexture)>>,
+    }
+
+    impl Default for GlassBackdropWidgetPriv {
+        fn default() -> Self {
+            Self {
+                inner: RefCell::new(None),
+                pixel_cache: RefCell::new(None),
+            }
+        }
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for GlassBackdropWidgetPriv {
+        const NAME: &'static str = "RingoGlassBackdropWidget";
+        type Type = super::GlassBackdropWidget;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for GlassBackdropWidgetPriv {
+        fn constructed(&self) {
+            self.parent_constructed();
+            let obj = self.obj();
+            obj.set_can_target(false);
+            obj.set_hexpand(true);
+            obj.set_vexpand(true);
+        }
+    }
+
+    impl WidgetImpl for GlassBackdropWidgetPriv {
+        fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            (0, 0, -1, -1)
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            let wi = obj.width();
+            let hi = obj.height();
+            if wi <= 0 || hi <= 0 {
+                return;
+            }
+            let Ok(guard) = self.inner.try_borrow() else {
+                return;
+            };
+            let Some(st) = guard.as_ref() else {
+                return;
+            };
+            let rstyle = st.render_style.get();
+            let (sx, sy) = st.pos.get();
+            let (mw, mh) = st.mon_dims.get();
+
+            if !rstyle.pixel_art {
+                if let Some((tex, surf_w, surf_h)) = st.cache.gpu_texture() {
+                    if mw > 1.0 && mh > 1.0 && surf_w > 0 && surf_h > 0 {
+                        let wf = wi as f64;
+                        let hf = hi as f64;
+                        let scale = (mw / surf_w as f64).max(mh / surf_h as f64);
+                        let scaled_w = surf_w as f64 * scale;
+                        let scaled_h = surf_h as f64 * scale;
+                        let ox = (mw - scaled_w) * 0.5 - sx;
+                        let oy = (mh - scaled_h) * 0.5 - sy;
+                        let bounds = gtk::graphene::Rect::new(0.0, 0.0, wf as f32, hf as f32);
+                        let rr = gtk::gsk::RoundedRect::from_rect(bounds, st.radius as f32);
+                        snapshot.push_rounded_clip(&rr);
+                        let tex_rect = gtk::graphene::Rect::new(
+                            ox as f32,
+                            oy as f32,
+                            scaled_w as f32,
+                            scaled_h as f32,
+                        );
+                        snapshot.append_scaled_texture(
+                            &tex,
+                            gtk::gsk::ScalingFilter::Linear,
+                            &tex_rect,
+                        );
+                        snapshot.pop();
+                    }
+                }
+                return;
+            }
+
+            let dragging = obj
+                .parent()
+                .is_some_and(|p| p.has_css_class("dragging") || p.has_css_class("resizing"));
+            let scale = obj.scale_factor().max(1);
+            let mode_u8 = if rstyle.mode == ringo_ipc::AppearanceMode::Dark {
+                1
+            } else {
+                0
+            };
+            let key = PixelBackdropCacheKey {
+                w: wi,
+                h: hi,
+                scale,
+                sx: sx.round() as i32,
+                sy: sy.round() as i32,
+                mw: mw.round() as i32,
+                mh: mh.round() as i32,
+                kind: st.kind.clone(),
+                mode: mode_u8,
+                accent_rgb: rstyle.accent_rgb,
+                tint_milli: (rstyle.tint * 1000.0).round() as i32,
+                high_contrast: rstyle.high_contrast,
+                dragging,
+                wp_gen: st.cache.generation(),
+            };
+            let bounds = gtk::graphene::Rect::new(0.0, 0.0, wi as f32, hi as f32);
+            if let Ok(pc) = self.pixel_cache.try_borrow() {
+                if let Some((cached_key, cached_tex)) = pc.as_ref() {
+                    if *cached_key == key {
+                        snapshot.append_texture(cached_tex, &bounds);
+                        return;
+                    }
+                }
+            }
+
+            let cache_clone = st.cache.clone();
+            let kind_str = st.kind.clone();
+            drop(guard);
+
+            if let Ok(mut surf) = cairo::ImageSurface::create(
+                cairo::Format::ARgb32,
+                wi.saturating_mul(scale).max(1),
+                hi.saturating_mul(scale).max(1),
+            ) {
+                if let Ok(cr) = cairo::Context::new(&surf) {
+                    if scale > 1 {
+                        cr.scale(scale as f64, scale as f64);
+                    }
+                    draw_pixel_widget_frame(
+                        &cr,
+                        wi as f64,
+                        hi as f64,
+                        &kind_str,
+                        rstyle,
+                        dragging,
+                        &cache_clone,
+                        sx,
+                        sy,
+                        mw,
+                        mh,
+                    );
+                }
+                surf.flush();
+                let stride = surf.stride() as usize;
+                if let Ok(data) = surf.data() {
+                    let bytes = glib::Bytes::from(&*data);
+                    let tex = gdk::MemoryTexture::new(
+                        wi.saturating_mul(scale).max(1),
+                        hi.saturating_mul(scale).max(1),
+                        gdk::MemoryFormat::B8g8r8a8Premultiplied,
+                        &bytes,
+                        stride,
+                    );
+                    snapshot.append_texture(&tex, &bounds);
+                    drop(data);
+                    if let Ok(mut pc) = self.pixel_cache.try_borrow_mut() {
+                        *pc = Some((key, tex));
+                    }
+                }
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct GlassBackdropWidget(ObjectSubclass<backdrop_imp::GlassBackdropWidgetPriv>)
+        @extends gtk::Widget;
+}
+
+impl GlassBackdropWidget {
+    pub fn clear_cache(&self) {
+        if let Ok(mut pc) = self.imp().pixel_cache.try_borrow_mut() {
+            *pc = None;
+        }
+        if let Ok(mut inner) = self.imp().inner.try_borrow_mut() {
+            *inner = None;
+        }
+    }
+}
+
+/// Builds a GPU-backed frosted / pixel-cached backdrop widget for Desktop Widget cards.
+pub fn make_widget_glass_backdrop(
+    cache: GlassBackdropCache,
+    pos: Rc<Cell<(f64, f64)>>,
+    mon_dims: Rc<Cell<(f64, f64)>>,
+    radius: f64,
+    kind: &str,
+    render_style: Rc<Cell<WidgetRenderStyle>>,
+) -> GlassBackdropWidget {
+    let w: GlassBackdropWidget = glib::Object::new();
+    *w.imp().inner.borrow_mut() = Some(WidgetBackdropInner {
+        cache,
+        pos,
+        mon_dims,
+        radius,
+        kind: kind.to_string(),
+        render_style,
+    });
+    w
 }
 
 pub fn bottom_rounded_rect_path(
@@ -531,5 +890,58 @@ mod tests {
         assert_eq!(compute_blur_target_dims(3440, 1440), (480, 201));
         assert_eq!(compute_blur_target_dims(1080, 1920), (152, 270));
         assert_eq!(compute_blur_target_dims(200, 100), (200, 100));
+    }
+
+    #[test]
+    fn stage_cover_and_subregion_paint_from_loaded_wallpaper() {
+        let cache = GlassBackdropCache::new();
+        assert!(!cache.has_wallpaper());
+
+        let rgba = vec![120u8; 32 * 18 * 4];
+        let sharp = rgba_to_cairo_surface(&rgba, 32, 18).unwrap();
+        let blurred = rgba_to_cairo_surface(&rgba, 32, 18).unwrap();
+        let texture: gdk::Texture = gdk::MemoryTexture::new(
+            32,
+            18,
+            gdk::MemoryFormat::R8g8b8a8Premultiplied,
+            &glib::Bytes::from_owned(rgba),
+            32 * 4,
+        )
+        .upcast();
+        *cache.inner.borrow_mut() = Some(BlurredWallpaper {
+            uri: "mem://test".to_string(),
+            sigma: 12,
+            surface: blurred,
+            sharp_surface: sharp,
+            texture,
+            surf_w: 32,
+            surf_h: 18,
+        });
+        assert!(cache.has_wallpaper());
+
+        let mut stage_surf =
+            cairo::ImageSurface::create(cairo::Format::ARgb32, 240, 160).unwrap();
+        {
+            let cr = cairo::Context::new(&stage_surf).unwrap();
+            assert!(cache.paint_stage_cover(&cr, 240.0, 160.0, true, false));
+        }
+        stage_surf.flush();
+        assert!(stage_surf.data().unwrap().chunks_exact(4).any(|px| px[3] == 255));
+
+        let mut card_surf =
+            cairo::ImageSurface::create(cairo::Format::ARgb32, 168, 168).unwrap();
+        {
+            let cr = cairo::Context::new(&card_surf).unwrap();
+            assert!(cache.paint_stage_subregion(
+                &cr, 240.0, 160.0, 48.0, 16.0, 0.75, 168.0, 168.0, 24.0, false
+            ));
+        }
+        card_surf.flush();
+        assert!(card_surf.data().unwrap().chunks_exact(4).any(|px| px[3] == 255));
+        assert_eq!(cache.generation(), 0);
+        assert!(!cache.ensure_loaded("mem://test", 12));
+        let prev_gen = cache.generation();
+        assert!(cache.ensure_loaded("", 12));
+        assert_eq!(cache.generation(), prev_gen + 1);
     }
 }

@@ -61,7 +61,7 @@ stdenvNoCC.mkDerivation {
   '';
 
   preFixup = ''
-    makeWrapper ${localPackages.gtk-apps-rs}/bin/nixos-about-bin "$out/bin/nixos-about" \
+    makeWrapper ${localPackages.gtk-apps-rs.apps.about-this-computer}/bin/nixos-about-bin "$out/bin/nixos-about" \
       --set-default DISABLE_LSFGVK 1 \
       --set-default DISABLE_LSFGVK_DUAL_GPU 1 \
       --set-default NIXOS_ABOUT_AMDGPU_IDS ${amdgpuIds} \
@@ -81,6 +81,10 @@ stdenvNoCC.mkDerivation {
     "$out/bin/nixos-about" --print > /dev/null
     runHook postInstallCheck
   '';
+
+  passthru = {
+    tests = localPackages.gtk-apps-rs.apps.about-this-computer.tests or { };
+  };
 
   meta = {
     description = "macOS-style About This Computer window for Ringo (Rust)";

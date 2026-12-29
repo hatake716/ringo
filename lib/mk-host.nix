@@ -31,6 +31,14 @@ let
       kernelPkgs = mkKernelPkgs system;
     };
 
+  mkStandalonePkgs =
+    system:
+    import nixpkgs {
+      inherit system;
+      config = mkPkgsConfig;
+      overlays = [ (mkOverlayFor system) ];
+    };
+
   mkHost =
     {
       hostDir,
@@ -201,6 +209,7 @@ in
     mkKernelPkgs
     mkOverlayFor
     mkPkgsConfig
+    mkStandalonePkgs
     ;
   kernelPkgs = mkKernelPkgs "x86_64-linux";
   mkOverlay = mkOverlayFor "x86_64-linux";

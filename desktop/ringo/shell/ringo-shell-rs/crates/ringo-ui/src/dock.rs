@@ -2877,7 +2877,9 @@ impl DockWindow {
                 sp_p.set(g.current_event_state().contains(gdk::ModifierType::SHIFT_MASK));
                 ds_p.set((x, y));
                 let hit = {
-                    let mut st = st_p.borrow_mut();
+                    let Ok(mut st) = st_p.try_borrow_mut() else {
+                        return;
+                    };
                     if st.popover_open_count > 0 {
                         st.pressed_index = None;
                         st.drag = None;
@@ -2906,10 +2908,14 @@ impl DockWindow {
             ldrag.connect_drag_update(move |g, dx, dy| {
                 let (sx, sy) = ds_u.get();
                 let (just_started, needs_draw) = {
-                    let mut st = st_u.borrow_mut();
+                    let Ok(mut st) = st_u.try_borrow_mut() else {
+                        return;
+                    };
                     let (js, nd) = st.update_drag_pointer(sx + dx, sy + dy);
                     if js {
-                        cancel_hide_timer(&mut ah_u.borrow_mut());
+                        if let Ok(mut ah) = ah_u.try_borrow_mut() {
+                            cancel_hide_timer(&mut ah);
+                        }
                         sync_input_region(&w_u, &mut st, false);
                     }
                     (js, nd)
@@ -2938,12 +2944,14 @@ impl DockWindow {
                 let (cur_x, cur_y) = (sx + dx, sy + dy);
 
                 let (was_dragging, persisted_favs, action_idx, action_kind, needs_tick) = {
-                    let mut st = st_r.borrow_mut();
+                    let Ok(mut st) = st_r.try_borrow_mut() else {
+                        return;
+                    };
                     if st.is_dragging() {
-                        let persisted = {
-                            let mut favs = fav_r.borrow_mut();
-                            st.finish_drag(&mut favs)
-                        };
+                        let persisted = fav_r
+                            .try_borrow_mut()
+                            .ok()
+                            .and_then(|mut favs| st.finish_drag(&mut favs));
                         st.pointer_x = cur_x;
                         st.pointer_y = cur_y;
                         if st.pointer_inside

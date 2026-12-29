@@ -332,6 +332,29 @@ impl DaemonState {
         Value::Object(obj)
     }
 
+    fn integrations_status_json(&self) -> Value {
+        let cfg = self.config.lock().unwrap().clone();
+        let soloist_dir = self.paths.soloist_session_dir();
+        let binary_installed = self.paths.data_dir.join("soloist").join("soloist").is_file();
+        let has_api_key = soloist_dir.join("credentials").join("api_key").is_file();
+        let paired = soloist_dir.join("paired").is_file();
+        let ready = check_soloist_paths(&self.paths).is_ok();
+        json!({
+            "ok": true,
+            "spotify": self.spotify.status(),
+            "soloist": {
+                "enabled": self.soloist_enabled,
+                "binary_installed": binary_installed,
+                "has_api_key": has_api_key,
+                "paired": paired,
+                "ready": ready,
+            },
+            "ytmusic": {
+                "cookies_from": cfg.ytmusic_cookies_from,
+            },
+        })
+    }
+
     fn play_index_internal(&self, idx: usize) -> Result<(), String> {
         let track = {
             let mut q = self.queue.lock().unwrap();
@@ -1158,9 +1181,76 @@ impl DaemonState {
                     }
                 } else {
                     match self.spotify.connect_playback_pkce() {
-                        Ok(username) => json!({ "ok": true, "username": username }),
+                        Ok(info) => json!({
+                            "ok": true,
+                            "username": info["username"],
+                            "display_name": info["display_name"],
+                            "product": info["product"],
+                        }),
                         Err(e) => err_response(e),
                     }
+                }
+            }
+            "integrations_status" => self.integrations_status_json(),
+            "integrations_set" => {
+                let mut cfg = self.config.lock().unwrap();
+                if req.reset_client_id == Some(true) {
+                    cfg.spotify_client_id.clear();
+                    self.spotify.set_client_id("");
+                } else if let Some(cid) = req.client_id {
+                    let trimmed = cid.trim().to_string();
+                    cfg.spotify_client_id = trimmed.clone();
+                    self.spotify.set_client_id(&trimmed);
+                }
+                if let Some(cf) = req.cookies_from {
+                    let trimmed = cf.trim().to_string();
+                    cfg.ytmusic_cookies_from = trimmed.clone();
+                    self.engine.set_cookies_from(trimmed);
+                }
+                if let Err(e) = cfg.save(&self.paths) {
+                    return err_response(e);
+                }
+                drop(cfg);
+                self.integrations_status_json()
+            }
+            "spotify_connect" => match self.spotify.connect_playback_pkce() {
+                Ok(info) => json!({
+                    "ok": true,
+                    "username": info["username"],
+                    "display_name": info["display_name"],
+                    "product": info["product"],
+                }),
+                Err(e) => err_response(e),
+            },
+            "spotify_cancel_connect" => {
+                self.spotify.cancel_connect();
+                json!({ "ok": true })
+            }
+            "spotify_disconnect" => match self.spotify.disconnect() {
+                Ok(()) => json!({ "ok": true }),
+                Err(e) => err_response(e),
+            },
+            "spotify_test" => match self.spotify.test_connection() {
+                Ok(info) => json!({
+                    "ok": true,
+                    "username": info["username"],
+                    "display_name": info["display_name"],
+                    "product": info["product"],
+                }),
+                Err(spotify::SpotifyError::NeedsAuth(m)) => needs_auth_response(m),
+                Err(spotify::SpotifyError::Message(m)) => err_response(m),
+            },
+            "soloist_release" => {
+                self.engine.release_soloist();
+                json!({ "ok": true })
+            }
+            "ytmusic_test_cookies" => {
+                let spec = req
+                    .cookies_from
+                    .unwrap_or_else(|| self.config.lock().unwrap().ytmusic_cookies_from.clone());
+                match catalog::test_ytmusic_cookies(&spec) {
+                    Ok(msg) => json!({ "ok": true, "message": msg }),
+                    Err(e) => err_response(e),
                 }
             }
             "plugin.commands" => json!({ "ok": true, "commands": [] }),
@@ -1690,5 +1780,36 @@ mod tests {
         if dev_list["ok"] == true {
             assert!(dev_list["devices"].is_array());
         }
+
+        // Integration IPC commands roundtrip
+        let ist0 = call(json!({ "cmd": "integrations_status" }));
+        assert_eq!(ist0["ok"], true);
+        assert_eq!(ist0["spotify"]["connected"], false);
+        assert_eq!(ist0["spotify"]["using_default_client_id"], true);
+        assert_eq!(ist0["ytmusic"]["cookies_from"], "");
+
+        let ist1 = call(json!({
+            "cmd": "integrations_set",
+            "client_id": "custom_cid_999",
+            "cookies_from": "chrome:/tmp/test-profile"
+        }));
+        assert_eq!(ist1["ok"], true);
+        assert_eq!(ist1["spotify"]["custom_client_id"], "custom_cid_999");
+        assert_eq!(ist1["spotify"]["using_default_client_id"], false);
+        assert_eq!(ist1["ytmusic"]["cookies_from"], "chrome:/tmp/test-profile");
+
+        let ist2 = call(json!({
+            "cmd": "integrations_set",
+            "reset_client_id": true,
+            "cookies_from": ""
+        }));
+        assert_eq!(ist2["ok"], true);
+        assert_eq!(ist2["spotify"]["custom_client_id"], "");
+        assert_eq!(ist2["spotify"]["using_default_client_id"], true);
+        assert_eq!(ist2["ytmusic"]["cookies_from"], "");
+
+        assert_eq!(call(json!({ "cmd": "spotify_cancel_connect" }))["ok"], true);
+        assert_eq!(call(json!({ "cmd": "spotify_disconnect" }))["ok"], true);
+        assert_eq!(call(json!({ "cmd": "soloist_release" }))["ok"], true);
     }
 }

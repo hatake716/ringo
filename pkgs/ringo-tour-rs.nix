@@ -61,7 +61,7 @@ pkgs.stdenvNoCC.mkDerivation {
   '';
 
   postFixup = ''
-    makeWrapper ${localPackages.gtk-apps-rs}/bin/ringo-tour-bin "$out/bin/ringo-tour" \
+    makeWrapper ${localPackages.gtk-apps-rs.apps.ringo-tour}/bin/ringo-tour-bin "$out/bin/ringo-tour" \
       --set-default DISABLE_LSFGVK 1 \
       --set-default DISABLE_LSFGVK_DUAL_GPU 1 \
       --set RINGO_DESKTOP_SCHEMA_DIR ${glassSchemaDir} \
@@ -81,6 +81,10 @@ pkgs.stdenvNoCC.mkDerivation {
       sh -eu -c '"$1" --self-check; "$1" --smoke-test' _ "$out/bin/ringo-tour"
     runHook postInstallCheck
   '';
+
+  passthru = {
+    tests = localPackages.gtk-apps-rs.apps.ringo-tour.tests or { };
+  };
 
   meta = {
     description = "Graphical first-boot welcome tour and maintenance guide for Ringo OS (Rust + GTK4/libadwaita)";

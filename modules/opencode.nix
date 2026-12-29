@@ -19,7 +19,7 @@ let
     meta.mainProgram = "opencode-askpass";
   } ''
     mkdir -p "$out/bin"
-    makeWrapper ${pkgs.localPackages.strata-rs}/bin/opencode-askpass "$out/bin/opencode-askpass" \
+    makeWrapper ${pkgs.localPackages.strata-rs.crates.strata-cli}/bin/opencode-askpass "$out/bin/opencode-askpass" \
       --set-default OPENCODE_ZENITY_BIN "${pkgs.zenity}/bin/zenity"
   '';
   strataCheck = pkgs.runCommand "strata-check" {
@@ -27,7 +27,7 @@ let
     meta.mainProgram = "strata-check";
   } ''
     mkdir -p "$out/bin"
-    makeWrapper ${pkgs.localPackages.strata-rs}/bin/strata-check "$out/bin/strata-check"
+    makeWrapper ${pkgs.localPackages.strata-rs.crates.strata-cli}/bin/strata-check "$out/bin/strata-check"
   '';
 
   # Strata の MCP 設定には command = "node" がある。Strata 本体は起動時に
@@ -110,32 +110,7 @@ let
   };
 in
 lib.mkIf (sp.features.strataAi && sp.settings.strataAi.opencodeEnable) {
-  # opencode 2.2.5 の node_modules は宣言された outputHash と実体のハッシュが合わず、
-  # そのままではビルドが失敗する。版・アーキテクチャ・旧ハッシュがすべて一致するときだけ
-  # 正しいハッシュへ差し替えるので、upstream が修正すれば条件が外れて自動的に無効化する。
-  # opencode-desktop は opencode を callPackage で受け取り node_modules を継承するため、
-  # この 1 箇所の補正で CLI とデスクトップ版の両方が直る。
-  nixpkgs.overlays = [
-    (
-      _final: prev: {
-        opencode =
-          if
-            prev.stdenv.hostPlatform.system == "x86_64-linux"
-            && prev.opencode.version == "2.2.5"
-            && prev.opencode.node_modules.outputHash == "sha256-xfOVcw1+waLVNhFDwzOtzxrUSQEogvn88YomydOlhwc="
-          then
-            prev.opencode.overrideAttrs (
-              old: {
-                node_modules = old.node_modules.overrideAttrs (_: {
-                  outputHash = "sha256-prx9dX7kUvs/E3zopkaPk5LXh3xJAy5sZeum/W8L7cA=";
-                });
-              }
-            )
-          else
-            prev.opencode;
-      }
-    )
-  ];
+  # opencode 2.2.5 の node_modules ハッシュ補正は pkgs/lib/mk-overlay.nix に一元化済み。
 
   # nixpkgs の版は flake.lock の nixpkgs で決まる（移行の検証は 2.2.1）。
   # 版を上げるときは、先に docs/opencode-migration/files/tools/acceptance-mock.sh を新しい版で通す。

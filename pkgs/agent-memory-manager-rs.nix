@@ -74,10 +74,18 @@ pkgs.stdenvNoCC.mkDerivation {
   '';
 
   postFixup = ''
-    makeWrapper ${localPackages.gtk-apps-rs}/bin/agent-memory-manager-bin "$out/bin/agent-memory-manager" \
+    makeWrapper ${localPackages.gtk-apps-rs.apps.agent-memory-manager}/bin/agent-memory-manager-bin "$out/bin/agent-memory-manager" \
       --set-default DISABLE_LSFGVK 1 \
       --set-default DISABLE_LSFGVK_DUAL_GPU 1 \
       --set RINGO_DESKTOP_SCHEMA_DIR ${glassSchemaDir} \
+      --suffix PATH : ${
+        lib.makeBinPath [
+          localPackages.agent-memory-rs
+          pkgs.git
+          pkgs.gh
+          pkgs.openssh
+        ]
+      } \
       "''${gappsWrapperArgs[@]}"
     ln -s agent-memory-manager "$out/bin/agent-memory-gui"
   '';
@@ -94,6 +102,10 @@ pkgs.stdenvNoCC.mkDerivation {
     "$out/bin/agent-memory-manager" --stats > /dev/null
     runHook postInstallCheck
   '';
+
+  passthru = {
+    tests = localPackages.gtk-apps-rs.apps.agent-memory-manager.tests or { };
+  };
 
   meta = {
     description = "Claude Code・Codex・OpenCode・Antigravity の共有記憶と各ツールの記憶を閲覧・編集するデスクトップアプリ (Rust)";

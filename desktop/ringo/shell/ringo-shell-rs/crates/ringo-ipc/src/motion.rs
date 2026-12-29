@@ -38,6 +38,22 @@ pub const LAUNCHER_OPEN_FADE_MS: u64 = 95;
 pub const LAUNCHER_CLOSE_MS: u64 = 320;
 pub const LAUNCHER_CLOSE_FADE_START: f32 = 0.68;
 
+// ---- iPhone / iOS SpringBoard App Launcher icon reorder physics ----
+pub const IOS_ICON_REFLOW_OMEGA: f32 = 19.5;
+pub const IOS_ICON_DROP_POS_OMEGA: f32 = 25.0;
+pub const IOS_ICON_DROP_POS_DAMPING: f32 = 0.86;
+pub const IOS_ICON_SCALE_OMEGA: f32 = 28.0;
+pub const IOS_ICON_SCALE_DAMPING: f32 = 0.72;
+pub const IOS_ICON_DRAG_SCALE: f32 = 1.18;
+pub const IOS_ICON_PRESS_SCALE: f32 = 0.92;
+pub const IOS_ICON_DRAG_LIFT_Y: f32 = -4.0;
+pub const IOS_ICON_DRAG_OPACITY: f32 = 0.92;
+pub const IOS_ICON_JIGGLE_MAX_DEG: f32 = 1.75;
+pub const IOS_ICON_JIGGLE_PIXEL_MAX_DEG: f32 = 1.35;
+pub const IOS_ICON_REORDER_DWELL_MS: u64 = 75;
+pub const IOS_ICON_HOLD_LIFT_MS: u64 = 420;
+pub const IOS_ICON_EDGE_FLIP_MS: u64 = 450;
+
 pub const WINDOW_OPEN_SCALE: f32 = 0.96;
 pub const WINDOW_CLOSE_SCALE: f32 = 0.97;
 pub const SPOTLIGHT_OPEN_SCALE: f32 = 0.95;
@@ -367,6 +383,54 @@ pub fn step_critically_damped_spring(
     (next_pos, next_vel)
 }
 
+/// Advances a general damped harmonic spring (`omega` rad/s, damping ratio `damping_ratio` > 0)
+/// analytically over `dt_s` seconds:
+/// - `damping_ratio < 1.0`: underdamped (snappy spring with natural overshoot, e.g. iOS icon pop)
+/// - `damping_ratio == 1.0`: critically damped (`step_critically_damped_spring`)
+/// - `damping_ratio > 1.0`: overdamped (monotonic settle)
+///
+/// Preserves C^1 position & velocity across variable frame rates and mid-flight retargeting.
+#[inline]
+pub fn step_damped_spring(
+    pos: f32,
+    vel: f32,
+    target: f32,
+    omega: f32,
+    damping_ratio: f32,
+    dt_s: f32,
+) -> (f32, f32) {
+    if dt_s <= 0.0 || !dt_s.is_finite() {
+        return (pos, vel);
+    }
+    let w = omega.max(0.001);
+    let zeta = damping_ratio.max(0.05);
+    if (zeta - 1.0).abs() <= 1e-4 {
+        return step_critically_damped_spring(pos, vel, target, w, dt_s);
+    }
+    if zeta < 1.0 {
+        let wd = w * (1.0 - zeta * zeta).sqrt();
+        let decay = (-zeta * w * dt_s).exp();
+        let (s, c) = (wd * dt_s).sin_cos();
+        let a = pos - target;
+        let b = (vel + zeta * w * a) / wd;
+        let next_pos = target + decay * (a * c + b * s);
+        let next_vel = decay * ((b * wd - a * zeta * w) * c - (a * wd + b * zeta * w) * s);
+        (next_pos, next_vel)
+    } else {
+        let g = w * (zeta * zeta - 1.0).sqrt();
+        let r1 = -zeta * w + g;
+        let r2 = -zeta * w - g;
+        let x0 = pos - target;
+        let c1 = (vel - r2 * x0) / (2.0 * g);
+        let c2 = (r1 * x0 - vel) / (2.0 * g);
+        let e1 = (r1 * dt_s).exp();
+        let e2 = (r2 * dt_s).exp();
+        let next_pos = target + c1 * e1 + c2 * e2;
+        let next_vel = c1 * r1 * e1 + c2 * r2 * e2;
+        (next_pos, next_vel)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,5 +577,71 @@ mod tests {
 
         let r_zero = ios_morph_corner_radius(1920.0, 1080.0, 0.0, 1.0);
         assert!(r_zero.abs() < 1e-4, "r_zero={r_zero}");
+    }
+
+    #[test]
+    fn damped_spring_supports_underdamped_critical_and_overdamped_regimes() {
+        // 1. Underdamped spring overshoots target then settles smoothly.
+        let mut pos = 1.0_f32;
+        let mut vel = 0.0_f32;
+        let mut peak = pos;
+        for _ in 0..80 {
+            let (np, nv) = step_damped_spring(
+                pos,
+                vel,
+                IOS_ICON_DRAG_SCALE,
+                IOS_ICON_SCALE_OMEGA,
+                IOS_ICON_SCALE_DAMPING,
+                0.016,
+            );
+            peak = peak.max(np);
+            pos = np;
+            vel = nv;
+        }
+        assert!(
+            peak > IOS_ICON_DRAG_SCALE && peak < 1.24,
+            "underdamped icon pop peak={peak}"
+        );
+        assert!((pos - IOS_ICON_DRAG_SCALE).abs() < 0.002, "final pos={pos}");
+
+        // 2. Frame-rate invariance across 8 x 16ms vs 1 x 128ms (underdamped & overdamped).
+        for zeta in [IOS_ICON_SCALE_DAMPING, 1.0, 1.35] {
+            let mut p_fine = 0.0_f32;
+            let mut v_fine = 2.0_f32;
+            for _ in 0..8 {
+                (p_fine, v_fine) =
+                    step_damped_spring(p_fine, v_fine, 100.0, 22.0, zeta, 0.016);
+            }
+            let (p_coarse, v_coarse) =
+                step_damped_spring(0.0, 2.0, 100.0, 22.0, zeta, 0.128);
+            assert!(
+                (p_fine - p_coarse).abs() < 1e-3 && (v_fine - v_coarse).abs() < 1e-2,
+                "zeta={zeta}: fine=({p_fine}, {v_fine}) vs coarse=({p_coarse}, {v_coarse})"
+            );
+        }
+
+        // 3. Critical equivalence with step_critically_damped_spring.
+        let c1 = step_damped_spring(12.0, -4.0, 48.0, 20.0, 1.0, 0.032);
+        let c2 = step_critically_damped_spring(12.0, -4.0, 48.0, 20.0, 0.032);
+        assert!((c1.0 - c2.0).abs() < 1e-5 && (c1.1 - c2.1).abs() < 1e-5);
+
+        // 4. Overdamped spring is strictly monotonic toward target from rest.
+        let mut op = 0.0_f32;
+        let mut ov = 0.0_f32;
+        for step in 0..60 {
+            let (np, nv) = step_damped_spring(op, ov, 1.0, 18.0, 1.4, 0.016);
+            assert!(
+                np >= op - 1e-6 && np <= 1.0 + 1e-6,
+                "overdamped step {step} regressed or overshot: {op} -> {np}"
+            );
+            op = np;
+            ov = nv;
+        }
+        assert!((op - 1.0).abs() < 0.01);
+
+        // 5. C^1 continuity on mid-flight retargeting.
+        let (pr, vr) = step_damped_spring(0.0, 0.0, 100.0, 24.0, 0.72, 0.048);
+        let (p0, v0) = step_damped_spring(pr, vr, 20.0, 24.0, 0.86, 0.0);
+        assert!((p0 - pr).abs() < 1e-6 && (v0 - vr).abs() < 1e-6);
     }
 }

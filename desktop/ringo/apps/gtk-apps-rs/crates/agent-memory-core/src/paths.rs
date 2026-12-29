@@ -90,6 +90,30 @@ impl Paths {
     pub fn state(&self) -> PathBuf {
         self.cache.join("state")
     }
+
+    pub fn github_config(&self) -> PathBuf {
+        self.data.join("github-backup.json")
+    }
+
+    pub fn github_mirror_dir(&self) -> PathBuf {
+        self.cache.join("github-backup/repo")
+    }
+
+    pub fn github_lock_file(&self) -> PathBuf {
+        self.state().join("github-backup.lock")
+    }
+
+    pub fn github_pending_file(&self) -> PathBuf {
+        self.state().join("github-backup.pending")
+    }
+
+    pub fn github_status_file(&self) -> PathBuf {
+        self.state().join("github-backup-status.json")
+    }
+
+    pub fn github_log_file(&self) -> PathBuf {
+        self.state().join("github-backup.log")
+    }
 }
 
 fn fallback_home_dir() -> String {

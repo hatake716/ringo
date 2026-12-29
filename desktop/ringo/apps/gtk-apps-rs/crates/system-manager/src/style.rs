@@ -111,6 +111,8 @@ fn find_liquid_glass_settings() -> Option<gio::Settings> {
 struct StyleRuntime {
     _base_provider: gtk::CssProvider,
     _tint_provider: gtk::CssProvider,
+    scale_provider: gtk::CssProvider,
+    last_scale_css: String,
     _handles: Vec<gio::Settings>,
 }
 
@@ -185,15 +187,48 @@ pub fn install_styles(display: &gtk::gdk::Display) {
         gtk::STYLE_PROVIDER_PRIORITY_USER + 2,
     );
 
+    let scale_provider = gtk::CssProvider::new();
+    gtk::style_context_add_provider_for_display(
+        display,
+        &scale_provider,
+        gtk::STYLE_PROVIDER_PRIORITY_USER + 3,
+    );
+
     STYLE_RUNTIMES.with(|m| {
         m.borrow_mut().insert(
             key,
             StyleRuntime {
                 _base_provider: base_provider,
                 _tint_provider: tint_provider,
+                scale_provider,
+                last_scale_css: String::new(),
                 _handles: handles,
             },
         );
+    });
+}
+
+/// Apply proportional scale CSS overrides for `display` at `STYLE_PROVIDER_PRIORITY_USER + 3`.
+pub fn apply_scale(display: &gtk::gdk::Display, scale: f64) {
+    let clamped = if scale.is_finite() {
+        scale.clamp(crate::scale::MIN_SCALE, crate::scale::MAX_SCALE)
+    } else {
+        crate::scale::MAX_SCALE
+    };
+    let css = if (clamped - crate::scale::MAX_SCALE).abs() < 1e-6 {
+        String::new()
+    } else {
+        crate::scale::scale_css(clamped)
+    };
+    let key = display.as_ptr() as usize;
+    STYLE_RUNTIMES.with(|m| {
+        if let Some(rt) = m.borrow_mut().get_mut(&key) {
+            if rt.last_scale_css == css {
+                return;
+            }
+            rt.scale_provider.load_from_string(&css);
+            rt.last_scale_css = css;
+        }
     });
 }
 
@@ -245,6 +280,12 @@ mod tests {
         assert_eq!(app_common::validate_css(STYLE_CSS), Ok(()));
         for tint in [0.0, glass::DEFAULT_TINT, 1.0] {
             assert_eq!(app_common::validate_css(&glass_tint_css(tint)), Ok(()));
+        }
+        for scale in [0.78, 0.84, 0.90, 0.96, 1.0] {
+            assert_eq!(
+                app_common::validate_css(&crate::scale::scale_css(scale)),
+                Ok(())
+            );
         }
     }
 }

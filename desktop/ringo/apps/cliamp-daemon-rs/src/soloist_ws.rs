@@ -2265,6 +2265,32 @@ impl SoloistManager {
         }
     }
 
+    /// 実行中の Soloist セッションを終了して `soloist-session/.lock` を解放する（再起動可能）。
+    pub fn release_session(&self) {
+        let waiter = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.shutting_down {
+                return;
+            }
+            inner.active_track_gen = None;
+            inner.hibernated = None;
+            inner.stopped_since = None;
+            inner.active_waiter.take()
+        };
+        if let Some(rp) = waiter {
+            notify_ready_pair(&rp);
+        }
+
+        let daemon = {
+            let _life = self.lifecycle_lock.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap();
+            inner.daemon.take()
+        };
+        if let Some(d) = daemon {
+            d.close();
+        }
+    }
+
     pub fn shutdown_now(&self) {
         self.housekeeper_stop.store(true, Ordering::SeqCst);
         {

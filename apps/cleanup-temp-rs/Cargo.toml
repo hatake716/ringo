@@ -26,9 +26,3 @@ unicode-width = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
-
-[profile.release]
-opt-level = 2
-lto = false
-codegen-units = 16
-strip = "symbols"

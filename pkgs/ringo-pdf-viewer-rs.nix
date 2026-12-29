@@ -63,7 +63,7 @@ pkgs.stdenvNoCC.mkDerivation {
   '';
 
   postFixup = ''
-    makeWrapper ${localPackages.gtk-apps-rs}/bin/ringo-pdf-viewer-bin "$out/bin/ringo-pdf-viewer" \
+    makeWrapper ${localPackages.gtk-apps-rs.apps.ringo-pdf-viewer}/bin/ringo-pdf-viewer-bin "$out/bin/ringo-pdf-viewer" \
       --set-default DISABLE_LSFGVK 1 \
       --set-default DISABLE_LSFGVK_DUAL_GPU 1 \
       --set RINGO_DESKTOP_SCHEMA_DIR ${glassSchemaDir} \
@@ -81,6 +81,10 @@ pkgs.stdenvNoCC.mkDerivation {
       sh -eu -c '"$1" --self-check; "$1" --smoke-test' _ "$out/bin/ringo-pdf-viewer"
     runHook postInstallCheck
   '';
+
+  passthru = {
+    tests = localPackages.gtk-apps-rs.apps.ringo-pdf-viewer.tests or { };
+  };
 
   meta = {
     description = "Ringo Liquid Glass PDF viewer (Rust + GTK4/libadwaita + Poppler)";

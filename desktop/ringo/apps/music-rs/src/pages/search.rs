@@ -152,12 +152,28 @@ pub fn build(ctx: &AppContext, initial_query: &str) -> adw::NavigationPage {
 
                     if tracks.is_empty() && pl_list.is_empty() {
                         if let Some(err) = track_err {
-                            let (e, _, _) = empty_state(
+                            let low = err.to_lowercase();
+                            let need_spotify_setup = scope_owned == "spotify"
+                                && (low.contains("未連携")
+                                    || low.contains("サインイン")
+                                    || low.contains("ログイン")
+                                    || low.contains("認証")
+                                    || low.contains("needs_auth")
+                                    || low.contains("unauthorized"));
+                            let (e, _, btn) = empty_state(
                                 "music-search-symbolic",
                                 "検索できませんでした",
                                 &err,
-                                None,
+                                if need_spotify_setup {
+                                    Some("サービス連携で Spotify を設定")
+                                } else {
+                                    None
+                                },
                             );
+                            if let Some(b) = btn {
+                                let c = ctx.clone();
+                                b.connect_clicked(move |_| c.open_settings("spotify"));
+                            }
                             results_box.append(&e);
                         } else {
                             let (e, _, _) = empty_state(

@@ -758,28 +758,26 @@ fn scan_installed_extensions() -> HashMap<String, HashMap<String, OwnedValue>> {
     out
 }
 
-fn open_prefs_for_uuid(uuid: &str) {
+fn prefs_command_for_uuid(uuid: &str) -> Option<&'static str> {
     match uuid {
-        "notch@ringo.local" => {
-            let bin = std::env::var("RINGO_SHELL_UI_BIN")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "ringo-shell-ui".to_string());
-            let quoted = format!("'{}' --notch-prefs", bin.replace('\'', "'\\''"));
-            crate::session::spawn_detached(&quoted, &[]);
-        }
         "desktop@ringo.local" | "dock@ringo.local" | "tiling@ringo.local" => {
-            crate::session::spawn_detached("nixos-system-settings --panel desktop", &[]);
+            Some("nixos-system-settings --panel desktop")
         }
         "liquid-glass@ringo.local" | "blur@ringo.local" => {
-            crate::session::spawn_detached("nixos-system-settings --panel appearance", &[]);
+            Some("nixos-system-settings --panel appearance")
         }
-        "menu-bar@ringo.local" => {
-            crate::session::spawn_detached("nixos-system-settings --panel menubar", &[]);
+        "notch@ringo.local" | "menu-bar@ringo.local" => {
+            Some("nixos-system-settings --panel menubar")
         }
-        other => {
-            tracing::info!("OpenExtensionPrefs requested for unsupported extension UUID: {other}");
-        }
+        _ => None,
+    }
+}
+
+fn open_prefs_for_uuid(uuid: &str) {
+    if let Some(cmd) = prefs_command_for_uuid(uuid) {
+        crate::session::spawn_detached(cmd, &[]);
+    } else {
+        tracing::info!("OpenExtensionPrefs requested for unsupported extension UUID: {uuid}");
     }
 }
 
@@ -1587,5 +1585,18 @@ mod background_portal_tests {
         assert!(content.contains("Exec=flatpak run \"--command=/app/bin/dropbox launcher\" com.dropbox.Client\n"));
         assert!(content.contains("X-Flatpak=com.dropbox.Client\n"));
         assert!(content.contains("DBusActivatable=true\n"));
+    }
+
+    #[test]
+    fn prefs_command_for_uuid_routes_notch_and_menubar_to_system_settings() {
+        assert_eq!(
+            prefs_command_for_uuid("notch@ringo.local"),
+            Some("nixos-system-settings --panel menubar")
+        );
+        assert_eq!(
+            prefs_command_for_uuid("menu-bar@ringo.local"),
+            Some("nixos-system-settings --panel menubar")
+        );
+        assert_eq!(prefs_command_for_uuid("unknown@ringo.local"), None);
     }
 }

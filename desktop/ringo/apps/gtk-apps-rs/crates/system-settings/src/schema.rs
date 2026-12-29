@@ -124,7 +124,7 @@ pub fn search_aliases(panel_id: &str) -> &'static str {
         "network" => "有線 インターネット 接続 IP DNS ethernet",
         "bluetooth" => "ワイヤレス ペアリング Bluetooth 詳細設定 アダプタ 検出 信頼 ブロック 名前変更 MAC アドレス rfkill スキャン LE Classic",
         "notifications" => "通知 バナー notification",
-        "applications" => "既定 アプリ 権限 バックグラウンド 自動起動 通知 カメラ マイク 位置情報 default apps background autostart notifications",
+        "applications" => "既定 アプリ 権限 バックグラウンド 自動起動 通知 カメラ マイク 位置情報 スクリーンタイム 使用時間 利用時間 グラフ ウィジェット screen time default apps background autostart notifications",
         "system" => "一般 バージョン メモリ CPU ストレージ 地域 言語 キーボード 配列 日本語 英語 about language keyboard layout locale SPモード SP mode 8GB 省メモリ 拡張機能 Dropbox Google Drive Steam VM Strata Sunshine Tailscale GPU ROCm RAID ファイル共有",
         "software-update" => "ソフトウェアアップデート アップデート 更新 software update upgrade flatpak nixpkgs home-manager flake ringo 独自パッケージ 一括 rebuild switch",
         "keyboard" => "キーボード 入力 リピート 連続入力 ショートカット キーバインド shortcut keybinding omarchy キーボード配列 配列 日本語 英語 JIS US layout",

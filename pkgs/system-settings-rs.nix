@@ -113,7 +113,7 @@ stdenvNoCC.mkDerivation {
   '';
 
   preFixup = ''
-    makeWrapper ${localPackages.gtk-apps-rs}/bin/system-settings-bin "$out/bin/nixos-system-settings" \
+    makeWrapper ${localPackages.gtk-apps-rs.apps.system-settings}/bin/system-settings-bin "$out/bin/nixos-system-settings" \
       --set-default DISABLE_LSFGVK 1 \
       --set-default DISABLE_LSFGVK_DUAL_GPU 1 \
       --set RINGO_DESKTOP_SCHEMA_DIR ${glassSchemaDir} \
@@ -140,6 +140,10 @@ stdenvNoCC.mkDerivation {
       ' _ "$out/bin/nixos-system-settings"
     runHook postInstallCheck
   '';
+
+  passthru = {
+    tests = localPackages.gtk-apps-rs.apps.system-settings.tests or { };
+  };
 
   meta = {
     description = "macOS-style system settings for GNOME (Rust)";
