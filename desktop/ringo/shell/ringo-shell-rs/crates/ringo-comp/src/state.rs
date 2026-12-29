@@ -21,11 +21,14 @@ use smithay::input::{Seat, SeatState};
 use smithay::output::Output;
 use smithay::reexports::calloop::{LoopHandle, LoopSignal};
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason, GlobalId};
+use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{DisplayHandle, Resource};
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER};
-use smithay::wayland::compositor::CompositorClientState;
-use smithay::wayland::compositor::CompositorState;
+use smithay::wayland::compositor::{
+    with_surface_tree_downward, CompositorClientState, CompositorState, SurfaceAttributes,
+    TraversalAction,
+};
 use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState};
@@ -44,6 +47,7 @@ use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use smithay::wayland::selection::wlr_data_control::DataControlState;
+use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::session_lock::{SessionLockManagerState, SessionLocker};
 use smithay::wayland::shell::wlr_layer::WlrLayerShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
@@ -2079,6 +2083,50 @@ impl RingoState {
         }
     }
 
+    fn is_window_actively_visible(&self, win: &Window) -> bool {
+        let Some(rw) = self.ringo_window_for_space_elem(win) else {
+            return true;
+        };
+        let (minimized, ws, sticky) = rw
+            .meta
+            .lock()
+            .map(|m| (m.minimized, m.workspace, m.sticky))
+            .unwrap_or((false, 0, true));
+        if minimized && !self.animations.is_window_minimizing(rw.id) {
+            return false;
+        }
+        let now = Instant::now();
+        self.animations.overview_progress() > 0.001
+            || sticky
+            || self.animations.workspace_progress_2d(now).is_some()
+            || self.is_workspace_visible(ws)
+    }
+
+    fn visible_window_fallback_output(&self, win: &Window, out: &Output) -> Option<Output> {
+        if !self.is_window_actively_visible(win) {
+            return None;
+        }
+        let owner_out = self
+            .space
+            .outputs_for_element(win)
+            .into_iter()
+            .max_by_key(|o| o.current_mode().map(|m| m.refresh).unwrap_or(60_000));
+        if owner_out.as_ref() == Some(out) {
+            return Some(out.clone());
+        }
+        if owner_out.is_none()
+            && self.ringo_window_for_space_elem(win).is_some_and(|rw| {
+                rw.meta
+                    .lock()
+                    .map(|m| m.monitor == out.name())
+                    .unwrap_or(false)
+            })
+        {
+            return Some(out.clone());
+        }
+        None
+    }
+
     /// Updates per-surface primary scanout outputs from DRM `RenderElementStates`, delivers
     /// per-output scanout DMA-BUF feedback (enabling zero-copy direct scanout for fullscreen
     /// clients), and collects `OutputPresentationFeedback` to complete on the matching VBlank.
@@ -2112,17 +2160,22 @@ impl RingoState {
             let is_fullscreen = self
                 .ringo_window_for_space_elem(win)
                 .is_some_and(|rw| rw.is_fullscreen());
+            let fallback_out = self.visible_window_fallback_output(win, out);
             if let Some(fb) = select_dmabuf_feedback_for_surface(
                 false,
                 is_fullscreen,
                 scanout_feedback,
                 self.default_dmabuf_feedback.as_ref(),
             ) {
-                win.send_dmabuf_feedback(out, surface_primary_scanout_output, |_, _| fb);
+                win.send_dmabuf_feedback(
+                    out,
+                    |s, states| surface_primary_scanout_output(s, states).or_else(|| fallback_out.clone()),
+                    |_, _| fb,
+                );
             }
             win.take_presentation_feedback(
                 &mut pres_feedback,
-                surface_primary_scanout_output,
+                |s, states| surface_primary_scanout_output(s, states).or_else(|| fallback_out.clone()),
                 |surface, _| surface_presentation_feedback_flags_from_states(surface, render_states),
             );
         }
@@ -2159,6 +2212,126 @@ impl RingoState {
         }
 
         pres_feedback
+    }
+
+    /// Drains `wl_surface.frame` callbacks for all surfaces rendered on `out` so they can be
+    /// fired cleanly upon the matching hardware DRM VBlank (or output-paced interval on empty frames).
+    pub fn take_rendered_frame_callbacks_for_output(&self, out: &Output) -> Vec<WlCallback> {
+        let mut callbacks = Vec::new();
+        let out_geo = self.space.output_geometry(out);
+
+        for win in self.space.elements() {
+            if let Some(surface) = win.wl_surface() {
+                let fallback_out = self.visible_window_fallback_output(win, out);
+                take_surface_tree_frame_callbacks(
+                    &surface,
+                    out,
+                    fallback_out.as_ref(),
+                    &mut callbacks,
+                    false,
+                );
+                for (popup, _) in PopupManager::popups_for_surface(&surface) {
+                    take_surface_tree_frame_callbacks(
+                        popup.wl_surface(),
+                        out,
+                        fallback_out.as_ref(),
+                        &mut callbacks,
+                        false,
+                    );
+                }
+            }
+        }
+
+        let map = layer_map_for_output(out);
+        for ls in map.layers() {
+            let surface = ls.wl_surface();
+            take_surface_tree_frame_callbacks(surface, out, None, &mut callbacks, false);
+            for (popup, _) in PopupManager::popups_for_surface(surface) {
+                take_surface_tree_frame_callbacks(
+                    popup.wl_surface(),
+                    out,
+                    None,
+                    &mut callbacks,
+                    false,
+                );
+            }
+        }
+
+        for or_x11 in &self.override_redirect_x11 {
+            if let Some(wl) = or_x11.wl_surface() {
+                let g = or_x11.geometry();
+                if out_geo.is_none_or(|og| og.overlaps(g)) {
+                    take_surface_tree_frame_callbacks(&wl, out, None, &mut callbacks, true);
+                }
+            }
+        }
+
+        if let Some(lock_surf) = self.lock_surfaces.get(&out.name()) {
+            take_surface_tree_frame_callbacks(
+                lock_surf.wl_surface(),
+                out,
+                None,
+                &mut callbacks,
+                true,
+            );
+        }
+
+        callbacks
+    }
+
+    /// Sends throttled fallback `wl_surface.frame` callbacks ONLY for occluded or offscreen
+    /// surfaces that currently have no primary scanout output (`surface_primary_scanout_output == None`).
+    pub fn send_throttled_frame_callbacks_for_output(&self, out: &Output) {
+        let elapsed = self.start_time.elapsed();
+        let win_throttle = std::time::Duration::from_millis(250);
+        let layer_throttle = std::time::Duration::from_millis(100);
+
+        for win in self.space.elements() {
+            if self.is_window_actively_visible(win)
+                && (!self.space.outputs_for_element(win).is_empty()
+                    || self.ringo_window_for_space_elem(win).is_some_and(|rw| {
+                        rw.meta
+                            .lock()
+                            .map(|m| !m.monitor.is_empty())
+                            .unwrap_or(false)
+                    }))
+            {
+                continue;
+            }
+            let outputs = self.space.outputs_for_element(win);
+            let owner_out = outputs
+                .into_iter()
+                .max_by_key(|o| o.current_mode().map(|m| m.refresh).unwrap_or(60_000));
+            if owner_out.as_ref().is_some_and(|o| o != out) {
+                continue;
+            }
+            if let Some(surface) = win.wl_surface() {
+                send_throttled_surface_tree(&surface, elapsed, win_throttle);
+                for (popup, _) in PopupManager::popups_for_surface(&surface) {
+                    send_throttled_surface_tree(popup.wl_surface(), elapsed, win_throttle);
+                }
+            }
+        }
+
+        let map = layer_map_for_output(out);
+        for ls in map.layers() {
+            let surface = ls.wl_surface();
+            send_throttled_surface_tree(surface, elapsed, layer_throttle);
+            for (popup, _) in PopupManager::popups_for_surface(surface) {
+                send_throttled_surface_tree(popup.wl_surface(), elapsed, layer_throttle);
+            }
+        }
+    }
+
+    /// Completes a batch of `wl_surface.frame` callbacks with the compositor's current timestamp.
+    pub fn finish_frame_callbacks(&self, callbacks: Vec<WlCallback>) {
+        if callbacks.is_empty() {
+            return;
+        }
+        let time_ms = self.start_time.elapsed().as_millis() as u32;
+        for cb in callbacks {
+            cb.done(time_ms);
+        }
     }
 
     /// Sends `wl_surface.frame` callbacks ONLY for surfaces whose primary scanout output is
@@ -6538,6 +6711,92 @@ impl RingoState {
     }
 }
 
+#[derive(Default)]
+struct RingoOccludedThrottleState(std::sync::Mutex<Option<std::time::Duration>>);
+
+fn surface_owned_by_output(
+    primary: Option<&Output>,
+    fallback: Option<&Output>,
+    out: &Output,
+    ignore_primary: bool,
+) -> bool {
+    ignore_primary || primary.or(fallback) == Some(out)
+}
+
+fn take_surface_tree_frame_callbacks(
+    surface: &WlSurface,
+    out: &Output,
+    fallback_out: Option<&Output>,
+    out_callbacks: &mut Vec<WlCallback>,
+    ignore_primary_check: bool,
+) {
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, &()| TraversalAction::DoChildren(()),
+        |s, states, &()| {
+            let primary = surface_primary_scanout_output(s, states);
+            let owned_here = surface_owned_by_output(
+                primary.as_ref(),
+                fallback_out,
+                out,
+                ignore_primary_check,
+            );
+            if owned_here {
+                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                out_callbacks.extend(attrs.current().frame_callbacks.drain(..));
+            }
+        },
+        |_, _, &()| true,
+    );
+}
+
+fn send_throttled_surface_tree(
+    surface: &WlSurface,
+    elapsed: std::time::Duration,
+    throttle: std::time::Duration,
+) {
+    let time_ms = elapsed.as_millis() as u32;
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, &()| TraversalAction::DoChildren(()),
+        |s, states, &()| {
+            // Never steal frame callbacks from surfaces owned by an active scanout output.
+            if surface_primary_scanout_output(s, states).is_some() {
+                return;
+            }
+            states
+                .data_map
+                .insert_if_missing_threadsafe(RingoOccludedThrottleState::default);
+            let st = states
+                .data_map
+                .get::<RingoOccludedThrottleState>()
+                .expect("RingoOccludedThrottleState inserted");
+            let should_send = {
+                let mut guard = st.0.lock().unwrap_or_else(|e| e.into_inner());
+                let due = guard
+                    .map(|last| elapsed.saturating_sub(last) >= throttle)
+                    .unwrap_or(true);
+                if due {
+                    *guard = Some(elapsed);
+                }
+                due
+            };
+            if should_send {
+                let drained: Vec<WlCallback> = {
+                    let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                    attrs.current().frame_callbacks.drain(..).collect()
+                };
+                for cb in drained {
+                    cb.done(time_ms);
+                }
+            }
+        },
+        |_, _, &()| true,
+    );
+}
+
 #[cfg(test)]
 mod brightness_tests {
     use super::*;
@@ -6939,5 +7198,37 @@ mod brightness_tests {
             select_dmabuf_feedback_for_surface::<&str>(false, false, Some(&scanout), None),
             None
         );
+    }
+
+    #[test]
+    fn surface_owned_by_output_uses_fallback_for_active_rounded_or_occluded_windows() {
+        use smithay::output::{Output, PhysicalProperties, Subpixel};
+
+        let make_out = |name: &str| {
+            Output::new(
+                name.into(),
+                PhysicalProperties {
+                    size: (600, 340).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "Ringo".into(),
+                    model: name.into(),
+                },
+            )
+        };
+        let dp2 = make_out("DP-2");
+        let hdmi = make_out("HDMI-A-1");
+
+        // Rounded TextureShaderElement window or occluded root surface:
+        // primary == None, fallback == Some(DP-2) -> true on DP-2, false on HDMI-A-1.
+        assert!(surface_owned_by_output(None, Some(&dp2), &dp2, false));
+        assert!(!surface_owned_by_output(None, Some(&dp2), &hdmi, false));
+
+        // Primary scanout on HDMI-A-1 must not be stolen by fallback for DP-2.
+        assert!(!surface_owned_by_output(Some(&hdmi), Some(&dp2), &dp2, false));
+        assert!(surface_owned_by_output(Some(&hdmi), Some(&dp2), &hdmi, false));
+
+        // Minimized / hidden-workspace windows (fallback == None) delegate to throttled fallback.
+        assert!(!surface_owned_by_output(None, None, &dp2, false));
+        assert!(surface_owned_by_output(None, None, &dp2, true));
     }
 }

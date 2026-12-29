@@ -28,9 +28,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::glass::{rounded_rect_path, trim_process_heap};
+use crate::glass::trim_process_heap;
 use crate::pixel_widgets::{
-    draw_stepped_outline, mix_u8, rgb_f, stepped_rect_path, WidgetRenderStyle, PIXEL_STEP,
+    gsk_stepped_rect_path, mix_u8, rect_f, rgb_f, snapshot_stepped_outline, WidgetRenderStyle,
+    PIXEL_STEP,
 };
 use crate::sysinfo;
 
@@ -3302,22 +3303,18 @@ fn draw_artwork_square(
         ));
         snapshot.append_texture(&texture, &rect);
         snapshot.pop();
-        let cr = snapshot.append_cairo(&rect);
         if is_pixel {
-            cr.set_antialias(cairo::Antialias::None);
-            set_u8_rgba(&cr, [20, 24, 34], 0.85);
-            draw_stepped_outline(&cr, ax, ay, aw, ah, 1.5);
+            snapshot_stepped_outline(snapshot, ax, ay, aw, ah, 1.5, &rgba_u8([20, 24, 34], 0.85));
         } else {
-            rounded_rect_path(&cr, ax + 0.5, ay + 0.5, aw - 1.0, ah - 1.0, 6.0);
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.28);
-            cr.set_line_width(1.0);
-            let _ = cr.stroke();
+            let br = rect_f(ax + 0.5, ay + 0.5, aw - 1.0, ah - 1.0);
+            let rr = gtk::gsk::RoundedRect::from_rect(br, 6.0);
+            let stroke = gdk::RGBA::new(1.0, 1.0, 1.0, 0.28);
+            snapshot.append_border(&rr, &[1.0; 4], &[stroke; 4]);
         }
         return;
     }
 
-    // Stylish deterministic music-note / vinyl artwork placeholder
-    let cr = snapshot.append_cairo(&rect);
+    // Stylish deterministic music-note / vinyl artwork placeholder via pure GPU GSK.
     let mut hash: u32 = 2166136261;
     for b in seed_label.as_bytes() {
         hash ^= u32::from(*b);
@@ -3332,51 +3329,54 @@ fn draw_artwork_square(
     let bot_c = mix_u8(top_c, if dark_lcd { [18, 22, 34] } else { [36, 48, 76] }, 0.52);
 
     if is_pixel {
-        cr.set_antialias(cairo::Antialias::None);
-        set_u8_rgba(&cr, top_c, 0.96);
-        cr.rectangle(ax, ay, aw, ah);
-        let _ = cr.fill();
-        set_u8_rgba(&cr, bot_c, 0.92);
-        cr.rectangle(ax, ay + ah * 0.55, aw, ah * 0.45);
-        let _ = cr.fill();
-        set_u8_rgba(&cr, [255, 255, 255], 0.90);
-        // Pixel beamed music note
+        snapshot.append_color(&rgba_u8(top_c, 0.96), &rect);
+        snapshot.append_color(&rgba_u8(bot_c, 0.92), &rect_f(ax, ay + ah * 0.55, aw, ah * 0.45));
+        let white = gdk::RGBA::new(1.0, 1.0, 1.0, 0.90);
         let cx = (ax + aw * 0.5).floor();
         let cy = (ay + ah * 0.5).floor();
         let s = (aw / 16.0).max(2.0).floor();
-        cr.rectangle(cx - 3.0 * s, cy - 3.0 * s, 6.0 * s, s * 1.4);
-        cr.rectangle(cx - 3.0 * s, cy - 2.0 * s, s, 4.5 * s);
-        cr.rectangle(cx + 2.0 * s, cy - 2.5 * s, s, 4.5 * s);
-        cr.rectangle(cx - 4.5 * s, cy + 1.5 * s, 2.5 * s, 2.0 * s);
-        cr.rectangle(cx + 0.5 * s, cy + 1.0 * s, 2.5 * s, 2.0 * s);
-        let _ = cr.fill();
+        snapshot.append_color(&white, &rect_f(cx - 3.0 * s, cy - 3.0 * s, 6.0 * s, s * 1.4));
+        snapshot.append_color(&white, &rect_f(cx - 3.0 * s, cy - 2.0 * s, s, 4.5 * s));
+        snapshot.append_color(&white, &rect_f(cx + 2.0 * s, cy - 2.5 * s, s, 4.5 * s));
+        snapshot.append_color(&white, &rect_f(cx - 4.5 * s, cy + 1.5 * s, 2.5 * s, 2.0 * s));
+        snapshot.append_color(&white, &rect_f(cx + 0.5 * s, cy + 1.0 * s, 2.5 * s, 2.0 * s));
     } else {
-        rounded_rect_path(&cr, ax, ay, aw, ah, 6.0);
-        let grad = cairo::LinearGradient::new(ax, ay, ax + aw, ay + ah);
-        let (tr, tg, tb) = rgb_f(top_c);
-        let (br, bg, bb) = rgb_f(bot_c);
-        grad.add_color_stop_rgb(0.0, tr, tg, tb);
-        grad.add_color_stop_rgb(1.0, br, bg, bb);
-        let _ = cr.set_source(&grad);
-        let _ = cr.fill_preserve();
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.25);
-        cr.set_line_width(1.0);
-        let _ = cr.stroke();
+        let rr = gtk::gsk::RoundedRect::from_rect(rect, 6.0);
+        snapshot.push_rounded_clip(&rr);
+        snapshot.append_linear_gradient(
+            &rect,
+            &gtk::graphene::Point::new(ax as f32, ay as f32),
+            &gtk::graphene::Point::new((ax + aw) as f32, (ay + ah) as f32),
+            &[
+                gtk::gsk::ColorStop::new(0.0, rgba_u8(top_c, 1.0)),
+                gtk::gsk::ColorStop::new(1.0, rgba_u8(bot_c, 1.0)),
+            ],
+        );
+        snapshot.pop();
+        let border_c = gdk::RGBA::new(1.0, 1.0, 1.0, 0.25);
+        snapshot.append_border(&rr, &[1.0; 4], &[border_c; 4]);
 
-        // Crisp vector music note inside placeholder
-        let cx = ax + aw * 0.5;
-        let cy = ay + ah * 0.5;
-        let r = aw * 0.13;
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.90);
-        cr.arc(cx - aw * 0.12, cy + ah * 0.16, r, 0.0, TAU);
-        cr.arc(cx + aw * 0.12, cy + ah * 0.10, r, 0.0, TAU);
-        let _ = cr.fill();
-        cr.set_line_width((aw * 0.07).max(2.0));
-        cr.move_to(cx - aw * 0.04, cy + ah * 0.15);
-        cr.line_to(cx - aw * 0.04, cy - ah * 0.20);
-        cr.line_to(cx + aw * 0.20, cy - ah * 0.26);
-        cr.line_to(cx + aw * 0.20, cy + ah * 0.09);
-        let _ = cr.stroke();
+        let note_c = gdk::RGBA::new(1.0, 1.0, 1.0, 0.90);
+        let cx = (ax + aw * 0.5) as f32;
+        let cy = (ay + ah * 0.5) as f32;
+        let r = (aw * 0.13) as f32;
+        let awf = aw as f32;
+        let ahf = ah as f32;
+        let heads = gtk::gsk::PathBuilder::new();
+        heads.add_circle(&gtk::graphene::Point::new(cx - awf * 0.12, cy + ahf * 0.16), r);
+        heads.add_circle(&gtk::graphene::Point::new(cx + awf * 0.12, cy + ahf * 0.10), r);
+        snapshot.append_fill(&heads.to_path(), gtk::gsk::FillRule::Winding, &note_c);
+
+        let beam = gtk::gsk::PathBuilder::new();
+        beam.move_to(cx - awf * 0.04, cy + ahf * 0.15);
+        beam.line_to(cx - awf * 0.04, cy - ahf * 0.20);
+        beam.line_to(cx + awf * 0.20, cy - ahf * 0.26);
+        beam.line_to(cx + awf * 0.20, cy + ahf * 0.09);
+        snapshot.append_stroke(
+            &beam.to_path(),
+            &gtk::gsk::Stroke::new((awf * 0.07).max(2.0)),
+            &note_c,
+        );
     }
 }
 
@@ -3506,39 +3506,37 @@ fn render_ipod_lcd(
     let [ink, _shadow, accent, tint, paper] = pal;
 
     let rect = gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
-    {
-        let cr = snapshot.append_cairo(&rect);
-        if is_pixel {
-            cr.set_antialias(cairo::Antialias::None);
-            let p = PIXEL_STEP;
-            stepped_rect_path(&cr, 0.0, 0.0, w, h, p);
-            if dark_lcd {
-                set_u8_rgba(&cr, [16, 20, 30], 0.96);
-            } else {
-                set_u8_rgba(&cr, [242, 246, 252], 0.98);
-            }
-            let _ = cr.fill();
-            set_u8_rgba(&cr, ink, 0.95);
-            draw_stepped_outline(&cr, 0.0, 0.0, w, h, p);
+    if is_pixel {
+        let p = PIXEL_STEP;
+        let bezel_bg = if dark_lcd {
+            rgba_u8([16, 20, 30], 0.96)
         } else {
-            // Classic recessed glossy iPod LCD bezel
-            rounded_rect_path(&cr, 0.0, 0.0, w, h, 8.0);
-            if dark_lcd {
-                cr.set_source_rgba(0.05, 0.06, 0.09, 0.96);
-            } else {
-                cr.set_source_rgba(0.95, 0.97, 0.99, 0.98);
-            }
-            let _ = cr.fill();
-
-            rounded_rect_path(&cr, 0.5, 0.5, w - 1.0, h - 1.0, 8.0);
-            if dark_lcd {
-                cr.set_source_rgba(0.0, 0.0, 0.0, 0.72);
-            } else {
-                cr.set_source_rgba(0.28, 0.32, 0.38, 0.45);
-            }
-            cr.set_line_width(1.2);
-            let _ = cr.stroke();
-        }
+            rgba_u8([242, 246, 252], 0.98)
+        };
+        let path = gsk_stepped_rect_path(0.0, 0.0, w, h, p);
+        snapshot.append_fill(&path, gtk::gsk::FillRule::Winding, &bezel_bg);
+        snapshot_stepped_outline(snapshot, 0.0, 0.0, w, h, p, &rgba_u8(ink, 0.95));
+    } else {
+        let rr = gtk::gsk::RoundedRect::from_rect(rect, 8.0);
+        let bg = if dark_lcd {
+            gdk::RGBA::new(0.05, 0.06, 0.09, 0.96)
+        } else {
+            gdk::RGBA::new(0.95, 0.97, 0.99, 0.98)
+        };
+        snapshot.push_rounded_clip(&rr);
+        snapshot.append_color(&bg, &rect);
+        snapshot.pop();
+        let border_c = if dark_lcd {
+            gdk::RGBA::new(0.0, 0.0, 0.0, 0.72)
+        } else {
+            gdk::RGBA::new(0.28, 0.32, 0.38, 0.45)
+        };
+        let br = rect_f(0.5, 0.5, w - 1.0, h - 1.0);
+        snapshot.append_border(
+            &gtk::gsk::RoundedRect::from_rect(br, 8.0),
+            &[1.2; 4],
+            &[border_c; 4],
+        );
     }
 
     let pad = if is_pixel { 3.0 } else { 2.0 };
@@ -3550,125 +3548,127 @@ fn render_ipod_lcd(
     // Status bar height
     let bar_h = if st.size == "small" { 16.0 } else { 20.0 };
     {
-        let bar_rect = gtk::graphene::Rect::new(ix as f32, iy as f32, iw as f32, bar_h as f32);
-        let cr = snapshot.append_cairo(&bar_rect);
+        let bar_rect = rect_f(ix, iy, iw, bar_h);
         if is_pixel {
-            cr.set_antialias(cairo::Antialias::None);
             let bar_bg = if dark_lcd {
                 mix_u8(ink, [30, 36, 52], 0.5)
             } else {
                 mix_u8(paper, [212, 222, 236], 0.6)
             };
-            set_u8_rgba(&cr, bar_bg, 0.98);
-            cr.rectangle(ix, iy, iw, bar_h);
-            let _ = cr.fill();
-            set_u8_rgba(&cr, ink, 0.85);
-            cr.rectangle(ix, iy + bar_h - 1.5, iw, 1.5);
-            let _ = cr.fill();
+            snapshot.append_color(&rgba_u8(bar_bg, 0.98), &bar_rect);
+            snapshot.append_color(&rgba_u8(ink, 0.85), &rect_f(ix, iy + bar_h - 1.5, iw, 1.5));
         } else {
-            let grad = cairo::LinearGradient::new(ix, iy, ix, iy + bar_h);
-            if dark_lcd {
-                grad.add_color_stop_rgba(0.0, 0.20, 0.22, 0.28, 0.96);
-                grad.add_color_stop_rgba(1.0, 0.11, 0.13, 0.17, 0.96);
+            let (top_c, bot_c) = if dark_lcd {
+                (
+                    gdk::RGBA::new(0.20, 0.22, 0.28, 0.96),
+                    gdk::RGBA::new(0.11, 0.13, 0.17, 0.96),
+                )
             } else {
-                grad.add_color_stop_rgba(0.0, 0.96, 0.98, 1.0, 0.98);
-                grad.add_color_stop_rgba(1.0, 0.82, 0.86, 0.91, 0.98);
-            }
-            let _ = cr.set_source(&grad);
-            cr.rectangle(ix, iy, iw, bar_h);
-            let _ = cr.fill();
-            cr.set_source_rgba(0.0, 0.0, 0.0, if dark_lcd { 0.45 } else { 0.16 });
-            cr.rectangle(ix, iy + bar_h - 1.0, iw, 1.0);
-            let _ = cr.fill();
+                (
+                    gdk::RGBA::new(0.96, 0.98, 1.0, 0.98),
+                    gdk::RGBA::new(0.82, 0.86, 0.91, 0.98),
+                )
+            };
+            snapshot.append_linear_gradient(
+                &bar_rect,
+                &gtk::graphene::Point::new(ix as f32, iy as f32),
+                &gtk::graphene::Point::new(ix as f32, (iy + bar_h) as f32),
+                &[
+                    gtk::gsk::ColorStop::new(0.0, top_c),
+                    gtk::gsk::ColorStop::new(1.0, bot_c),
+                ],
+            );
+            snapshot.append_color(
+                &gdk::RGBA::new(0.0, 0.0, 0.0, if dark_lcd { 0.45 } else { 0.16 }),
+                &rect_f(ix, iy + bar_h - 1.0, iw, 1.0),
+            );
         }
 
-        // Authentic iPod top status bar: Left playback icon, centered title, right clock & green battery capsule
+        // Authentic iPod top status bar: Left playback icon, right green battery capsule
         let icon_y = iy + bar_h * 0.5;
         let left_x = ix + 7.0;
-        if dark_lcd {
-            cr.set_source_rgba(0.92, 0.95, 1.0, 0.92);
+        let icon_rgba = if dark_lcd {
+            gdk::RGBA::new(0.92, 0.95, 1.0, 0.92)
         } else {
-            cr.set_source_rgba(0.14, 0.18, 0.25, 0.92);
-        }
+            gdk::RGBA::new(0.14, 0.18, 0.25, 0.92)
+        };
         if st.snap.status.state == "playing" {
-            cr.move_to(left_x, icon_y - 4.0);
-            cr.line_to(left_x + 6.5, icon_y);
-            cr.line_to(left_x, icon_y + 4.0);
-            cr.close_path();
-            let _ = cr.fill();
+            let pb = gtk::gsk::PathBuilder::new();
+            pb.move_to(left_x as f32, (icon_y - 4.0) as f32);
+            pb.line_to((left_x + 6.5) as f32, icon_y as f32);
+            pb.line_to(left_x as f32, (icon_y + 4.0) as f32);
+            pb.close();
+            snapshot.append_fill(&pb.to_path(), gtk::gsk::FillRule::Winding, &icon_rgba);
         } else if st.snap.status.state == "paused" {
-            cr.rectangle(left_x, icon_y - 3.5, 2.2, 7.0);
-            cr.rectangle(left_x + 3.6, icon_y - 3.5, 2.2, 7.0);
-            let _ = cr.fill();
+            snapshot.append_color(&icon_rgba, &rect_f(left_x, icon_y - 3.5, 2.2, 7.0));
+            snapshot.append_color(&icon_rgba, &rect_f(left_x + 3.6, icon_y - 3.5, 2.2, 7.0));
         } else {
-            cr.rectangle(left_x, icon_y - 2.6, 5.2, 5.2);
-            let _ = cr.fill();
+            snapshot.append_color(&icon_rgba, &rect_f(left_x, icon_y - 2.6, 5.2, 5.2));
         }
 
-        // Right: Classic iPod green battery/connection capsule
         let bat_w = if st.size == "small" { 11.0 } else { 15.0 };
         let bat_h = if st.size == "small" { 6.0 } else { 8.0 };
         let bat_x = ix + iw - bat_w - 8.0;
         let bat_y = icon_y - bat_h * 0.5;
         if is_pixel {
-            set_u8_rgba(&cr, ink, 0.88);
-            cr.rectangle(bat_x, bat_y, bat_w, bat_h);
-            cr.rectangle(bat_x + bat_w, icon_y - 1.5, 2.0, 3.0);
-            let _ = cr.fill();
+            let ink_rgba = rgba_u8(ink, 0.88);
+            snapshot.append_color(&ink_rgba, &rect_f(bat_x, bat_y, bat_w, bat_h));
+            snapshot.append_color(&ink_rgba, &rect_f(bat_x + bat_w, icon_y - 1.5, 2.0, 3.0));
             if st.snap.status.connected {
-                set_u8_rgba(&cr, [48, 209, 88], 0.98);
-                cr.rectangle(bat_x + 1.5, bat_y + 1.5, (bat_w - 3.0).max(2.0), (bat_h - 3.0).max(2.0));
+                snapshot.append_color(
+                    &rgba_u8([48, 209, 88], 0.98),
+                    &rect_f(bat_x + 1.5, bat_y + 1.5, (bat_w - 3.0).max(2.0), (bat_h - 3.0).max(2.0)),
+                );
             } else {
-                set_u8_rgba(&cr, [228, 72, 62], 0.92);
-                cr.rectangle(bat_x + 1.5, bat_y + 1.5, 3.0, (bat_h - 3.0).max(2.0));
+                snapshot.append_color(
+                    &rgba_u8([228, 72, 62], 0.92),
+                    &rect_f(bat_x + 1.5, bat_y + 1.5, 3.0, (bat_h - 3.0).max(2.0)),
+                );
             }
-            let _ = cr.fill();
         } else {
-            rounded_rect_path(&cr, bat_x, bat_y, bat_w, bat_h, 1.8);
-            cr.set_source_rgba(
-                if dark_lcd { 1.0 } else { 0.0 },
-                if dark_lcd { 1.0 } else { 0.0 },
-                if dark_lcd { 1.0 } else { 0.0 },
-                if dark_lcd { 0.30 } else { 0.14 },
-            );
-            let _ = cr.fill();
+            let bat_r = rect_f(bat_x, bat_y, bat_w, bat_h);
+            let bat_rr = gtk::gsk::RoundedRect::from_rect(bat_r, 1.8);
+            let track_bg = if dark_lcd {
+                gdk::RGBA::new(1.0, 1.0, 1.0, 0.30)
+            } else {
+                gdk::RGBA::new(0.0, 0.0, 0.0, 0.14)
+            };
+            snapshot.push_rounded_clip(&bat_rr);
+            snapshot.append_color(&track_bg, &bat_r);
+            snapshot.pop();
             if st.snap.status.connected {
-                let b_grad = cairo::LinearGradient::new(bat_x, bat_y, bat_x, bat_y + bat_h);
-                b_grad.add_color_stop_rgba(0.0, 0.45, 0.92, 0.54, 0.98);
-                b_grad.add_color_stop_rgba(1.0, 0.14, 0.66, 0.28, 0.98);
-                rounded_rect_path(
-                    &cr,
+                let fill_r = rect_f(
                     bat_x + 1.2,
                     bat_y + 1.2,
                     (bat_w - 2.4).max(2.0),
                     (bat_h - 2.4).max(2.0),
-                    1.0,
                 );
-                let _ = cr.set_source(&b_grad);
-                let _ = cr.fill();
+                let fill_rr = gtk::gsk::RoundedRect::from_rect(fill_r, 1.0);
+                snapshot.push_rounded_clip(&fill_rr);
+                snapshot.append_linear_gradient(
+                    &fill_r,
+                    &gtk::graphene::Point::new(bat_x as f32, bat_y as f32),
+                    &gtk::graphene::Point::new(bat_x as f32, (bat_y + bat_h) as f32),
+                    &[
+                        gtk::gsk::ColorStop::new(0.0, gdk::RGBA::new(0.45, 0.92, 0.54, 0.98)),
+                        gtk::gsk::ColorStop::new(1.0, gdk::RGBA::new(0.14, 0.66, 0.28, 0.98)),
+                    ],
+                );
+                snapshot.pop();
             } else {
-                rounded_rect_path(
-                    &cr,
-                    bat_x + 1.2,
-                    bat_y + 1.2,
-                    3.0,
-                    (bat_h - 2.4).max(2.0),
-                    1.0,
-                );
-                cr.set_source_rgba(0.92, 0.30, 0.26, 0.94);
-                let _ = cr.fill();
+                let fill_r = rect_f(bat_x + 1.2, bat_y + 1.2, 3.0, (bat_h - 2.4).max(2.0));
+                let fill_rr = gtk::gsk::RoundedRect::from_rect(fill_r, 1.0);
+                snapshot.push_rounded_clip(&fill_rr);
+                snapshot.append_color(&gdk::RGBA::new(0.92, 0.30, 0.26, 0.94), &fill_r);
+                snapshot.pop();
             }
-            rounded_rect_path(&cr, bat_x, bat_y, bat_w, bat_h, 1.8);
-            cr.set_source_rgba(
-                if dark_lcd { 0.85 } else { 0.22 },
-                if dark_lcd { 0.88 } else { 0.26 },
-                if dark_lcd { 0.94 } else { 0.34 },
-                0.78,
-            );
-            cr.set_line_width(0.9);
-            let _ = cr.stroke();
-            cr.rectangle(bat_x + bat_w + 0.4, icon_y - 1.6, 1.8, 3.2);
-            let _ = cr.fill();
+            let cap_c = if dark_lcd {
+                gdk::RGBA::new(0.85, 0.88, 0.94, 0.78)
+            } else {
+                gdk::RGBA::new(0.22, 0.26, 0.34, 0.78)
+            };
+            snapshot.append_border(&bat_rr, &[0.9; 4], &[cap_c; 4]);
+            snapshot.append_color(&cap_c, &rect_f(bat_x + bat_w + 0.4, icon_y - 1.6, 1.8, 3.2));
         }
     }
 
@@ -3830,12 +3830,7 @@ fn render_menu_lcd(
         gdk::RGBA::new(0.36, 0.40, 0.48, 0.85)
     };
 
-    let list_rect = gtk::graphene::Rect::new(x as f32, y as f32, list_w as f32, h as f32);
     {
-        let cr = snapshot.append_cairo(&list_rect);
-        if is_pixel {
-            cr.set_antialias(cairo::Antialias::None);
-        }
         for v in 0..vis_rows {
             let idx = scroll + v;
             if idx >= rows.len() {
@@ -3843,29 +3838,27 @@ fn render_menu_lcd(
             }
             let ry = y + (v as f64) * row_h;
             if idx == selected {
+                let row_rect = rect_f(x, ry, item_w, row_h);
                 if is_pixel {
-                    set_u8_rgba(&cr, accent, 0.96);
-                    cr.rectangle(x, ry, item_w, row_h);
-                    let _ = cr.fill();
+                    snapshot.append_color(&rgba_u8(accent, 0.96), &row_rect);
                 } else {
-                    let grad = cairo::LinearGradient::new(x, ry, x, ry + row_h);
-                    let (r1, g1, b1) = rgb_f(sel_top);
-                    let (r2, g2, b2) = rgb_f(sel_bot);
-                    grad.add_color_stop_rgb(0.0, r1, g1, b1);
-                    grad.add_color_stop_rgb(1.0, r2, g2, b2);
-                    let _ = cr.set_source(&grad);
-                    cr.rectangle(x, ry, item_w, row_h);
-                    let _ = cr.fill();
+                    snapshot.append_linear_gradient(
+                        &row_rect,
+                        &gtk::graphene::Point::new(x as f32, ry as f32),
+                        &gtk::graphene::Point::new(x as f32, (ry + row_h) as f32),
+                        &[
+                            gtk::gsk::ColorStop::new(0.0, rgba_u8(sel_top, 1.0)),
+                            gtk::gsk::ColorStop::new(1.0, rgba_u8(sel_bot, 1.0)),
+                        ],
+                    );
                 }
             } else if v > 0 {
-                cr.set_source_rgba(
-                    if dark_lcd { 1.0 } else { 0.0 },
-                    if dark_lcd { 1.0 } else { 0.0 },
-                    if dark_lcd { 1.0 } else { 0.0 },
-                    if dark_lcd { 0.06 } else { 0.05 },
-                );
-                cr.rectangle(x + 4.0, ry, item_w - 8.0, 0.8);
-                let _ = cr.fill();
+                let sep_c = if dark_lcd {
+                    gdk::RGBA::new(1.0, 1.0, 1.0, 0.06)
+                } else {
+                    gdk::RGBA::new(0.0, 0.0, 0.0, 0.05)
+                };
+                snapshot.append_color(&sep_c, &rect_f(x + 4.0, ry, item_w - 8.0, 0.8));
             }
         }
 
@@ -3873,22 +3866,18 @@ fn render_menu_lcd(
         if rows.len() > vis_rows && sb_w > 0.0 {
             let track_x = x + list_w - sb_w + 1.0;
             let track_h = (h - 4.0).max(8.0);
-            cr.set_source_rgba(
-                if dark_lcd { 1.0 } else { 0.0 },
-                if dark_lcd { 1.0 } else { 0.0 },
-                if dark_lcd { 1.0 } else { 0.0 },
-                if dark_lcd { 0.12 } else { 0.10 },
-            );
-            cr.rectangle(track_x, y + 2.0, 2.5, track_h);
-            let _ = cr.fill();
+            let tr_c = if dark_lcd {
+                gdk::RGBA::new(1.0, 1.0, 1.0, 0.12)
+            } else {
+                gdk::RGBA::new(0.0, 0.0, 0.0, 0.10)
+            };
+            snapshot.append_color(&tr_c, &rect_f(track_x, y + 2.0, 2.5, track_h));
 
             let frac_h = (vis_rows as f64 / rows.len() as f64).clamp(0.14, 1.0);
             let thumb_h = (track_h * frac_h).max(10.0);
             let max_scroll = rows.len().saturating_sub(vis_rows).max(1) as f64;
             let thumb_y = y + 2.0 + (track_h - thumb_h) * (scroll as f64 / max_scroll).clamp(0.0, 1.0);
-            set_u8_rgba(&cr, accent, 0.85);
-            cr.rectangle(track_x, thumb_y, 2.5, thumb_h);
-            let _ = cr.fill();
+            snapshot.append_color(&rgba_u8(accent, 0.85), &rect_f(track_x, thumb_y, 2.5, thumb_h));
         }
     }
 
@@ -3973,26 +3962,19 @@ fn render_menu_lcd(
     if split {
         let px = x + list_w;
         let pw = (w - list_w).max(24.0);
-        let pane_rect = gtk::graphene::Rect::new(px as f32, y as f32, pw as f32, h as f32);
-        {
-            let cr = snapshot.append_cairo(&pane_rect);
-            cr.set_source_rgba(
-                if dark_lcd { 0.0 } else { 0.88 },
-                if dark_lcd { 0.0 } else { 0.91 },
-                if dark_lcd { 0.0 } else { 0.95 },
-                if dark_lcd { 0.22 } else { 0.65 },
-            );
-            cr.rectangle(px, y, pw, h);
-            let _ = cr.fill();
-            cr.set_source_rgba(
-                if dark_lcd { 1.0 } else { 0.0 },
-                if dark_lcd { 1.0 } else { 0.0 },
-                if dark_lcd { 1.0 } else { 0.0 },
-                if dark_lcd { 0.14 } else { 0.12 },
-            );
-            cr.rectangle(px, y, 1.0, h);
-            let _ = cr.fill();
-        }
+        let pane_rect = rect_f(px, y, pw, h);
+        let pane_bg = if dark_lcd {
+            gdk::RGBA::new(0.0, 0.0, 0.0, 0.22)
+        } else {
+            gdk::RGBA::new(0.88, 0.91, 0.95, 0.65)
+        };
+        snapshot.append_color(&pane_bg, &pane_rect);
+        let div_c = if dark_lcd {
+            gdk::RGBA::new(1.0, 1.0, 1.0, 0.14)
+        } else {
+            gdk::RGBA::new(0.0, 0.0, 0.0, 0.12)
+        };
+        snapshot.append_color(&div_c, &rect_f(px, y, 1.0, h));
 
         let highlighted_pl = st.highlighted_playlist();
         let in_settings = matches!(st.current_screen(), IpodScreen::Settings { .. });
@@ -4053,25 +4035,16 @@ fn render_menu_lcd(
             let refl_y = art_y + art_sz + 1.0;
             let refl_h = (h - (refl_y - y) - 28.0).clamp(0.0, 12.0);
             if refl_h > 3.0 {
-                let rrect = gtk::graphene::Rect::new(
-                    art_x as f32,
-                    refl_y as f32,
-                    art_sz as f32,
-                    refl_h as f32,
+                let rrect = rect_f(art_x, refl_y, art_sz, refl_h);
+                snapshot.append_linear_gradient(
+                    &rrect,
+                    &gtk::graphene::Point::new(art_x as f32, refl_y as f32),
+                    &gtk::graphene::Point::new(art_x as f32, (refl_y + refl_h) as f32),
+                    &[
+                        gtk::gsk::ColorStop::new(0.0, rgba_u8(accent, 0.22)),
+                        gtk::gsk::ColorStop::new(1.0, gdk::RGBA::new(0.0, 0.0, 0.0, 0.0)),
+                    ],
                 );
-                let cr = snapshot.append_cairo(&rrect);
-                let rgrad = cairo::LinearGradient::new(art_x, refl_y, art_x, refl_y + refl_h);
-                rgrad.add_color_stop_rgba(
-                    0.0,
-                    f64::from(accent[0]) / 255.0,
-                    f64::from(accent[1]) / 255.0,
-                    f64::from(accent[2]) / 255.0,
-                    0.22,
-                );
-                rgrad.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0);
-                let _ = cr.set_source(&rgrad);
-                cr.rectangle(art_x, refl_y, art_sz, refl_h);
-                let _ = cr.fill();
             }
         }
 
@@ -4325,22 +4298,25 @@ fn render_now_playing_lcd(
     let bh = if st.size == "small" { 6.0 } else { 8.0 };
     let by = y + h - if st.size == "small" { 11.0 } else { 20.0 };
 
-    let bar_rect = gtk::graphene::Rect::new(bx as f32, by as f32, bw as f32, bh as f32);
+    let bar_rect = rect_f(bx, by, bw, bh);
     {
-        let cr = snapshot.append_cairo(&bar_rect);
         if is_pixel {
-            cr.set_antialias(cairo::Antialias::None);
-            set_u8_rgba(&cr, if dark_lcd { [34, 40, 56] } else { [208, 214, 224] }, 0.95);
-            cr.rectangle(bx, by, bw, bh);
-            let _ = cr.fill();
-        } else {
-            rounded_rect_path(&cr, bx, by, bw, bh, bh * 0.5);
-            if dark_lcd {
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+            let tr_c = if dark_lcd {
+                rgba_u8([34, 40, 56], 0.95)
             } else {
-                cr.set_source_rgba(0.0, 0.0, 0.0, 0.14);
-            }
-            let _ = cr.fill();
+                rgba_u8([208, 214, 224], 0.95)
+            };
+            snapshot.append_color(&tr_c, &bar_rect);
+        } else {
+            let rr = gtk::gsk::RoundedRect::from_rect(bar_rect, (bh * 0.5) as f32);
+            let tr_c = if dark_lcd {
+                gdk::RGBA::new(1.0, 1.0, 1.0, 0.14)
+            } else {
+                gdk::RGBA::new(0.0, 0.0, 0.0, 0.14)
+            };
+            snapshot.push_rounded_clip(&rr);
+            snapshot.append_color(&tr_c, &bar_rect);
+            snapshot.pop();
         }
 
         let (fill_frac, is_vol, is_scrub) = match overlay_active {
@@ -4358,33 +4334,41 @@ fn render_now_playing_lcd(
         if fill_w > 0.5 {
             if is_pixel {
                 let c = if is_vol { tint } else { accent };
-                set_u8_rgba(&cr, c, 0.98);
-                cr.rectangle(bx, by, fill_w, bh);
-                let _ = cr.fill();
+                snapshot.append_color(&rgba_u8(c, 0.98), &rect_f(bx, by, fill_w, bh));
             } else {
-                rounded_rect_path(&cr, bx, by, fill_w.max(bh.min(fill_w)), bh, bh * 0.5);
+                let fw = fill_w.max(bh.min(fill_w));
+                let fill_r = rect_f(bx, by, fw, bh);
+                let fill_rr = gtk::gsk::RoundedRect::from_rect(fill_r, (bh * 0.5) as f32);
                 let top_c = mix_u8(accent, [96, 196, 255], if is_vol { 0.45 } else { 0.28 });
                 let bot_c = mix_u8(accent, [14, 92, 200], 0.35);
-                let grad = cairo::LinearGradient::new(bx, by, bx, by + bh);
-                let (r1, g1, b1) = rgb_f(top_c);
-                let (r2, g2, b2) = rgb_f(bot_c);
-                grad.add_color_stop_rgb(0.0, r1, g1, b1);
-                grad.add_color_stop_rgb(1.0, r2, g2, b2);
-                let _ = cr.set_source(&grad);
-                let _ = cr.fill();
+                snapshot.push_rounded_clip(&fill_rr);
+                snapshot.append_linear_gradient(
+                    &fill_r,
+                    &gtk::graphene::Point::new(bx as f32, by as f32),
+                    &gtk::graphene::Point::new(bx as f32, (by + bh) as f32),
+                    &[
+                        gtk::gsk::ColorStop::new(0.0, rgba_u8(top_c, 1.0)),
+                        gtk::gsk::ColorStop::new(1.0, rgba_u8(bot_c, 1.0)),
+                    ],
+                );
+                snapshot.pop();
             }
         }
 
         if is_scrub {
-            let sx = bx + fill_w;
-            let sy = by + bh * 0.5;
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.98);
-            cr.move_to(sx, sy - 5.0);
-            cr.line_to(sx + 5.0, sy);
-            cr.line_to(sx, sy + 5.0);
-            cr.line_to(sx - 5.0, sy);
-            cr.close_path();
-            let _ = cr.fill();
+            let sx = (bx + fill_w) as f32;
+            let sy = (by + bh * 0.5) as f32;
+            let pb = gtk::gsk::PathBuilder::new();
+            pb.move_to(sx, sy - 5.0);
+            pb.line_to(sx + 5.0, sy);
+            pb.line_to(sx, sy + 5.0);
+            pb.line_to(sx - 5.0, sy);
+            pb.close();
+            snapshot.append_fill(
+                &pb.to_path(),
+                gtk::gsk::FillRule::Winding,
+                &gdk::RGBA::new(1.0, 1.0, 1.0, 0.98),
+            );
         }
     }
 
@@ -5357,16 +5341,22 @@ fn render_click_wheel(
         );
     }
 
-    // Dynamic rotary finger-tracking or scroll-wheel glow arc
+    // Dynamic rotary finger-tracking or scroll-wheel glow arc via pure GPU GSK.
     if !is_pixel {
         if let Some(ang) = active_glow_angle {
-            let cr = snapshot.append_cairo(&rect);
             let mid_r = (outer_r + center_r) * 0.5;
-            cr.set_line_width((outer_r - center_r) * 0.55);
-            cr.set_line_cap(cairo::LineCap::Round);
-            set_u8_rgba(&cr, accent, 0.22);
-            cr.arc(cx, cy, mid_r, ang - 0.34, ang + 0.34);
-            let _ = cr.stroke();
+            let a0 = ang - 0.34;
+            let a1 = ang + 0.34;
+            let x0 = (cx + mid_r * a0.cos()) as f32;
+            let y0 = (cy + mid_r * a0.sin()) as f32;
+            let x1 = (cx + mid_r * a1.cos()) as f32;
+            let y1 = (cy + mid_r * a1.sin()) as f32;
+            let pb = gtk::gsk::PathBuilder::new();
+            pb.move_to(x0, y0);
+            pb.svg_arc_to(mid_r as f32, mid_r as f32, 0.0, false, true, x1, y1);
+            let stroke = gtk::gsk::Stroke::new(((outer_r - center_r) * 0.55) as f32);
+            stroke.set_line_cap(gtk::gsk::LineCap::Round);
+            snapshot.append_stroke(&pb.to_path(), &stroke, &rgba_u8(accent, 0.22));
         }
     }
 

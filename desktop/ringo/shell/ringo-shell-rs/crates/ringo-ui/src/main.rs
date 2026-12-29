@@ -610,6 +610,120 @@ fn ensure_monitor_chrome(
     }
 }
 
+fn assert_zero_cairo_snapshot(label: &str, draw_fn: impl FnOnce(&gtk::Snapshot)) {
+    let snap = gtk::Snapshot::new();
+    draw_fn(&snap);
+    let node = snap
+        .to_node()
+        .unwrap_or_else(|| panic!("{label}: snapshot produced no GSK RenderNode"));
+    let cairo_count = dock::count_cairo_nodes(&node);
+    assert_eq!(
+        cairo_count, 0,
+        "{label}: expected ZERO GskCairoNodes, found {cairo_count}"
+    );
+}
+
+fn run_gpu_widgets_gtk_smoke_check() {
+    let cache = GlassBackdropCache::new_for_smoke_test();
+    let mon_dims = Rc::new(Cell::new((1920.0, 1080.0)));
+    let pos = Rc::new(Cell::new((64.0, 96.0)));
+
+    // 1. GlassBackdropWidget: Liquid Glass + 16-bit Pixel Art across card variants & drag states.
+    for &pixel_art in &[false, true] {
+        for kind in ["clock", "weather", "calendar", "ipod"] {
+            for &dragging in &[false, true] {
+                let rs = Rc::new(Cell::new(pixel_widgets::WidgetRenderStyle {
+                    pixel_art,
+                    mode: if dragging {
+                        AppearanceMode::Light
+                    } else {
+                        AppearanceMode::Dark
+                    },
+                    ..pixel_widgets::WidgetRenderStyle::default()
+                }));
+                let bd = glass::make_widget_glass_backdrop(
+                    cache.clone(),
+                    Rc::clone(&pos),
+                    Rc::clone(&mon_dims),
+                    24.0,
+                    kind,
+                    rs,
+                );
+                let _holder = if dragging {
+                    let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                    b.add_css_class("dragging");
+                    b.append(&bd);
+                    Some(b)
+                } else {
+                    None
+                };
+                assert_zero_cairo_snapshot(
+                    &format!("GlassBackdropWidget(pixel={pixel_art}, kind={kind}, drag={dragging})"),
+                    |s| bd.snapshot_for_dims(s, 352, 168),
+                );
+            }
+        }
+    }
+
+    // 2. GpuGlassBackdrop: fixed, dynamic, and notch bottom-rounded with brightness adjustment.
+    let fixed_bd = glass::make_glass_backdrop(cache.clone(), 40.0, 60.0, 1920.0, 1080.0, 24.0);
+    assert_zero_cairo_snapshot("GpuGlassBackdrop(fixed)", |s| fixed_bd.snapshot_for_dims(s, 240, 320));
+
+    let dyn_bd = glass::make_dynamic_glass_backdrop(cache.clone(), 20.0, |w, _| {
+        (1920.0 - w - 16.0, 40.0, 1920.0, 1080.0)
+    });
+    assert_zero_cairo_snapshot("GpuGlassBackdrop(dynamic)", |s| dyn_bd.snapshot_for_dims(s, 336, 420));
+
+    let notch_bd = glass::make_notch_glass_backdrop(move |wf, _hf| {
+        let (tex, tex_w, tex_h) = cache.gpu_texture()?;
+        Some(glass::GlassBackdropPaint {
+            tex,
+            tex_w,
+            tex_h,
+            sx: (1920.0 - wf) * 0.5,
+            sy: 0.0,
+            mw: 1920.0,
+            mh: 1080.0,
+            top_radius: 0.0,
+            bottom_radius: 24.0,
+            brightness: 1.15,
+        })
+    });
+    assert_zero_cairo_snapshot("GpuGlassBackdrop(notch)", |s| notch_bd.snapshot_for_dims(s, 520, 280));
+
+    // 3. GpuWidgetGuideOverlay (glass & pixel-art).
+    for &pixel_art in &[false, true] {
+        let guide = widgets::GpuWidgetGuideOverlay::new_for_smoke_test(pixel_art);
+        assert_zero_cairo_snapshot(&format!("GpuWidgetGuideOverlay(pixel={pixel_art})"), |s| {
+            guide.snapshot_for_dims(s, 1920, 1080)
+        });
+    }
+
+    // 4. GpuRubberbandOverlay.
+    let rb = desktop::GpuRubberbandOverlay::new();
+    rb.set_painter(|| Some((100.0, 120.0, 280.0, 180.0, [0.21, 0.52, 0.89])));
+    assert_zero_cairo_snapshot("GpuRubberbandOverlay", |s| rb.snapshot_for_dims(s, 1920, 1080));
+
+    // 5. GpuNotchEqWidget.
+    let eq = notch::GpuNotchEqWidget::new(Rc::new(Cell::new(true)), Rc::new(Cell::new(0.8)));
+    assert_zero_cairo_snapshot("GpuNotchEqWidget", |s| eq.snapshot_for_dims(s, 14, 12));
+
+    // 6. GpuAnalogClockWidget (glass & pixel-art).
+    let glass_clock = pixel_widgets::build_glass_analog_clock_dial();
+    assert_zero_cairo_snapshot("GpuAnalogClockWidget(glass)", |s| {
+        glass_clock.snapshot_for_dims(s, 94, 94)
+    });
+    let pixel_clock = pixel_widgets::build_pixel_analog_clock_dial(Rc::new(Cell::new(
+        pixel_widgets::WidgetRenderStyle {
+            pixel_art: true,
+            ..pixel_widgets::WidgetRenderStyle::default()
+        },
+    )));
+    assert_zero_cairo_snapshot("GpuAnalogClockWidget(pixel)", |s| {
+        pixel_clock.snapshot_for_dims(s, 92, 92)
+    });
+}
+
 fn main() {
     ringo_ipc::memory::sanitize_mimalloc_preload_env();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -654,6 +768,7 @@ fn main() {
                         css.contains(".ringo-widget-launcher")
                             && css.contains(".ringo-launcher-tile")
                             && css.contains(".ringo-launcher-grid.reordering")
+                            && css.contains(".ringo-launcher-grid.scrolling")
                             && css.contains(".ringo-launcher-tile.pressed .ringo-launcher-icon-wrap")
                             && css.contains(".ringo-launcher-tile.dragging .ringo-launcher-icon-wrap")
                             && css.contains("ringo-launcher-tap")
@@ -2384,15 +2499,16 @@ fn main() {
                     pump();
 
                     dock::run_dock_gtk_smoke_check();
+                    run_gpu_widgets_gtk_smoke_check();
                     gtk::style_context_remove_provider_for_display(&display, &smoke_provider);
                     if multi_mon_verified {
                         println!(
-                            "ringo-shell-ui desktop-smoke-test OK (0 CSS errors, panel {}px, notch pill/expand/collapse, menus, dock fit & multi-monitor CC/NC verified)",
+                            "ringo-shell-ui desktop-smoke-test OK (0 CSS errors, panel {}px, notch pill/expand/collapse, menus, dock fit, 0-Cairo GPU widgets & multi-monitor CC/NC verified)",
                             panel::PANEL_HEIGHT
                         );
                     } else {
                         println!(
-                            "ringo-shell-ui desktop-smoke-test OK (0 CSS errors, panel {}px, notch pill/expand/collapse, menus & dock fit verified)",
+                            "ringo-shell-ui desktop-smoke-test OK (0 CSS errors, panel {}px, notch pill/expand/collapse, menus, dock fit & 0-Cairo GPU widgets verified)",
                             panel::PANEL_HEIGHT
                         );
                     }

@@ -54,6 +54,17 @@ pub const IOS_ICON_REORDER_DWELL_MS: u64 = 75;
 pub const IOS_ICON_HOLD_LIFT_MS: u64 = 420;
 pub const IOS_ICON_EDGE_FLIP_MS: u64 = 450;
 
+// ---- iPhone / iOS SpringBoard App Launcher page scroll physics ----
+pub const IOS_PAGE_SCROLL_OMEGA: f32 = 15.5;
+pub const IOS_PAGE_SCROLL_DAMPING: f32 = 1.0;
+pub const IOS_PAGE_SWIPE_SETTLE_OMEGA: f32 = 16.5;
+pub const IOS_PAGE_SWIPE_SETTLE_DAMPING: f32 = 0.96;
+pub const IOS_PAGE_BOUNCE_OMEGA: f32 = 19.0;
+pub const IOS_PAGE_BOUNCE_DAMPING: f32 = 0.92;
+pub const IOS_PAGE_RUBBER_MAX: f64 = 0.28;
+pub const IOS_PAGE_FLICK_LOOKAHEAD_S: f64 = 0.14;
+pub const IOS_PAGE_FLICK_MIN_VEL: f64 = 0.75;
+
 pub const WINDOW_OPEN_SCALE: f32 = 0.96;
 pub const WINDOW_CLOSE_SCALE: f32 = 0.97;
 pub const SPOTLIGHT_OPEN_SCALE: f32 = 0.95;
@@ -643,5 +654,55 @@ mod tests {
         let (pr, vr) = step_damped_spring(0.0, 0.0, 100.0, 24.0, 0.72, 0.048);
         let (p0, v0) = step_damped_spring(pr, vr, 20.0, 24.0, 0.86, 0.0);
         assert!((p0 - pr).abs() < 1e-6 && (v0 - vr).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ios_page_scroll_and_bounce_springs_match_contract() {
+        // 1. Page scroll spring glides monotonically 0 -> 1 with zero overshoot and settles by ~500ms.
+        let mut pos = 0.0_f32;
+        let mut vel = 0.0_f32;
+        for step in 0..32 {
+            let (np, nv) = step_damped_spring(
+                pos,
+                vel,
+                1.0,
+                IOS_PAGE_SCROLL_OMEGA,
+                IOS_PAGE_SCROLL_DAMPING,
+                0.016,
+            );
+            assert!(
+                np >= pos - 1e-6 && np <= 1.0 + 1e-6,
+                "page scroll step {step} regressed or overshot: {pos} -> {np}"
+            );
+            pos = np;
+            vel = nv;
+        }
+        assert!(
+            (pos - 1.0).abs() < 0.005,
+            "page scroll did not settle within ~512ms: pos={pos}"
+        );
+
+        // 2. Edge rubber-band bounce spring deflects cleanly on an impulse from 0.0 and returns to 0.0.
+        let mut b_pos = 0.0_f32;
+        let mut b_vel = 2.0_f32;
+        let mut peak = 0.0_f32;
+        for _ in 0..45 {
+            let (np, nv) = step_damped_spring(
+                b_pos,
+                b_vel,
+                0.0,
+                IOS_PAGE_BOUNCE_OMEGA,
+                IOS_PAGE_BOUNCE_DAMPING,
+                0.016,
+            );
+            peak = peak.max(np.abs());
+            b_pos = np;
+            b_vel = nv;
+        }
+        assert!(peak > 0.03, "bounce impulse must deflect noticeably: peak={peak}");
+        assert!(
+            b_pos.abs() < 0.005 && b_vel.abs() < 0.05,
+            "bounce did not settle back to 0.0: pos={b_pos}, vel={b_vel}"
+        );
     }
 }

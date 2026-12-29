@@ -3,6 +3,7 @@
 pub use agent_memory_core::{
     adapters, frontmatter, github, graph, index, install, notes, paths, query, scrub, transfer,
 };
+mod github_page;
 mod graph_sim;
 mod graph_view;
 mod store;
@@ -16,7 +17,7 @@ const VERSION: &str = "1.0.0";
 
 fn print_help() {
     println!(
-        "usage: agent-memory-manager [--help] [--version] [--self-check] [--stats] [--smoke-test] [--graph] [--focus ID]\n\n\
+        "usage: agent-memory-manager [--help] [--version] [--self-check] [--stats] [--smoke-test] [--graph] [--github] [--focus ID]\n\n\
          Claude Code・Codex・OpenCode・Antigravity の共有記憶と各ツールの記憶を閲覧・編集するデスクトップアプリ\n\n\
          options:\n\
            --help         このヘルプを表示して終了\n\
@@ -25,6 +26,7 @@ fn print_help() {
            --stats        記憶データと索引の統計を JSON で出力して終了する\n\
            --smoke-test   全画面を構築・巡回して自動終了するスモークテストを実行する\n\
            --graph        起動時に共有記憶グラフページを開く\n\
+           --github       起動時に GitHub 連携設定ページを開く\n\
            --focus ID     共有記憶グラフで指定ノード ID にフォーカスする（--graph を暗黙指定）"
     );
 }
@@ -52,6 +54,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut smoke_test = false;
     let mut start_graph = false;
+    let mut start_github = false;
     let mut focus_doc_id: Option<String> = None;
 
     let mut idx = 0usize;
@@ -95,6 +98,9 @@ fn main() -> ExitCode {
             "--graph" => {
                 start_graph = true;
             }
+            "--github" => {
+                start_github = true;
+            }
             "--focus" => {
                 let Some(id) = args.get(idx + 1) else {
                     eprintln!("--focus requires a node document ID");
@@ -125,7 +131,7 @@ fn main() -> ExitCode {
         idx += 1;
     }
 
-    let code = window::build_and_run(smoke_test, start_graph, focus_doc_id);
+    let code = window::build_and_run(smoke_test, start_graph, start_github, focus_doc_id);
     if code == 0 {
         ExitCode::SUCCESS
     } else {

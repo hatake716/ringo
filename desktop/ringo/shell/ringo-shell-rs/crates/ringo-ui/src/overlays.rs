@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::glass::{make_dynamic_glass_backdrop, GlassBackdropCache};
+use crate::glass::{make_dynamic_glass_backdrop, GlassBackdropCache, GpuGlassBackdrop};
 use crate::ipc_client::IpcClient;
 use crate::panel::PANEL_HEIGHT;
 use crate::sysinfo::{self, MediaCmd};
@@ -72,7 +72,7 @@ pub fn plan_overlay_toggle(
 
 pub struct ControlCenter {
     pub window: gtk::ApplicationWindow,
-    backdrop: gtk::DrawingArea,
+    backdrop: GpuGlassBackdrop,
     mon_dims: Rc<Cell<(f64, f64)>>,
     monitor_name: RefCell<Option<String>>,
     light_btn: gtk::Button,
@@ -839,11 +839,11 @@ pub struct NotificationCenter {
     mon_dims: Rc<Cell<(f64, f64)>>,
     banner_mon_dims: Rc<Cell<(f64, f64)>>,
     monitor_name: Rc<RefCell<Option<String>>>,
-    cal_backdrop: gtk::DrawingArea,
-    hdr_backdrop: gtk::DrawingArea,
-    quick_backdrop: gtk::DrawingArea,
+    cal_backdrop: GpuGlassBackdrop,
+    hdr_backdrop: GpuGlassBackdrop,
+    quick_backdrop: GpuGlassBackdrop,
     pub banner_window: gtk::ApplicationWindow,
-    banner_backdrop: gtk::DrawingArea,
+    banner_backdrop: GpuGlassBackdrop,
     banner_app: gtk::Label,
     banner_title: gtk::Label,
     banner_body: gtk::Label,
@@ -923,6 +923,8 @@ impl NotificationCenter {
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_max_content_height(340);
         scroll.set_propagate_natural_height(true);
+        scroll.set_kinetic_scrolling(true);
+        scroll.set_overlay_scrolling(true);
         let list_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
         scroll.set_child(Some(&list_box));
         column.append(&scroll);
@@ -1554,7 +1556,7 @@ pub fn compute_osd_bar_state(ev: &OsdEvent) -> (Option<f64>, bool) {
 
 pub struct OsdOverlay {
     pub window: gtk::ApplicationWindow,
-    backdrop: gtk::DrawingArea,
+    backdrop: GpuGlassBackdrop,
     mon_dims: Rc<Cell<(f64, f64)>>,
     icon: gtk::Image,
     label: gtk::Label,
@@ -1734,7 +1736,7 @@ impl OsdOverlay {
 
 pub struct SystemDialog {
     pub window: gtk::ApplicationWindow,
-    backdrop: gtk::DrawingArea,
+    backdrop: GpuGlassBackdrop,
     mon_dims: Rc<Cell<(f64, f64)>>,
     content: gtk::Box,
     ipc: IpcClient,
@@ -1844,6 +1846,8 @@ impl SystemDialog {
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_max_content_height(280);
         scroll.set_propagate_natural_height(true);
+        scroll.set_kinetic_scrolling(true);
+        scroll.set_overlay_scrolling(true);
         let list = gtk::Box::new(gtk::Orientation::Vertical, 6);
 
         let visible_windows: Vec<&WindowSnapshot> = windows
@@ -2224,6 +2228,8 @@ impl SystemDialog {
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_max_content_height(460);
         scroll.set_propagate_natural_height(true);
+        scroll.set_kinetic_scrolling(true);
+        scroll.set_overlay_scrolling(true);
         let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
 
         let rows: Rc<RefCell<Vec<(String, gtk::Widget)>>> = Rc::new(RefCell::new(Vec::new()));
@@ -2311,6 +2317,8 @@ impl SystemDialog {
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_max_content_height(380);
         scroll.set_propagate_natural_height(true);
+        scroll.set_kinetic_scrolling(true);
+        scroll.set_overlay_scrolling(true);
         let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
         let loading = gtk::Label::new(Some("読み込み中…"));
         loading.add_css_class("ringo-muted");

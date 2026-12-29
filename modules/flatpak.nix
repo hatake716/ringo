@@ -197,10 +197,18 @@ let
 
     ensure_flag() {
       file="$HOME/.var/app/$1/config/$2"
-      if grep -qxF -- "$flag" "$file" 2>/dev/null; then return 0; fi
+      f="$3"
+      if grep -qxF -- "$f" "$file" 2>/dev/null; then return 0; fi
       mkdir -p "$(dirname "$file")"
       if [ -s "$file" ] && [ -n "$(tail -c1 "$file")" ]; then echo >> "$file"; fi
-      printf '%s\n' "$flag" >> "$file"
+      printf '%s\n' "$f" >> "$file"
+    }
+
+    ensure_app_flags() {
+      ensure_flag "$1" "$2" "$flag"
+      ensure_flag "$1" "$2" "--enable-gpu-rasterization"
+      ensure_flag "$1" "$2" "--enable-smooth-scrolling"
+      ensure_flag "$1" "$2" "--ignore-gpu-blocklist"
     }
 
     override_exec() {
@@ -219,7 +227,7 @@ let
       fi
     }
 
-    ${lib.concatStrings (lib.mapAttrsToList (app: rel: "ensure_flag '${app}' '${rel}'\n") chromiumFlagFiles)}
+    ${lib.concatStrings (lib.mapAttrsToList (app: rel: "ensure_app_flags '${app}' '${rel}'\n") chromiumFlagFiles)}
     ${lib.concatMapStrings (app: "override_exec '${app}'\n") chromiumExecApps}
   '';
 

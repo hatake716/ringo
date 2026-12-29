@@ -4587,7 +4587,8 @@ button.ringo-nc-clear-btn.ringo-chip-active:hover {{
     border-color: {tile_border};
 }}
 
-.ringo-launcher-grid.reordering .ringo-launcher-tile:hover {{
+.ringo-launcher-grid.reordering .ringo-launcher-tile:hover,
+.ringo-launcher-grid.scrolling .ringo-launcher-tile:hover {{
     background-color: transparent;
     border-color: transparent;
 }}
@@ -4733,7 +4734,8 @@ button.ringo-nc-clear-btn.ringo-chip-active:hover {{
     border-color: {pixel_border};
 }}
 
-.ringo-widget-card.pixel-art .ringo-launcher-grid.reordering .ringo-launcher-tile:hover {{
+.ringo-widget-card.pixel-art .ringo-launcher-grid.reordering .ringo-launcher-tile:hover,
+.ringo-widget-card.pixel-art .ringo-launcher-grid.scrolling .ringo-launcher-tile:hover {{
     background-color: transparent;
     border-color: transparent;
 }}

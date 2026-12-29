@@ -2652,6 +2652,7 @@ mod imp {
         pub inner: RefCell<CanvasInner>,
         pub static_cache: RefCell<Option<(GraphCacheKey, gdk::MemoryTexture)>>,
         pub last_pulse_draw_us: Cell<i64>,
+        pub last_anim_tick_us: Cell<i64>,
     }
 
     impl Default for MemoryGraphCanvasPriv {
@@ -2660,6 +2661,7 @@ mod imp {
                 inner: RefCell::new(CanvasInner::default()),
                 static_cache: RefCell::new(None),
                 last_pulse_draw_us: Cell::new(0),
+                last_anim_tick_us: Cell::new(0),
             }
         }
     }
@@ -2848,12 +2850,15 @@ mod imp {
             }
 
             if !pulse_by_idx.is_empty() {
-                let cr = snapshot.append_cairo(&rect);
-                if is_pixel {
-                    cr.set_antialias(cairo::Antialias::None);
-                } else {
-                    rounded_rect_path(&cr, 1.0, 1.0, (w - 2.0).max(0.0), (h - 2.0).max(0.0), 13.5);
-                    cr.clip();
+                let clipped_glass = !is_pixel;
+                if clipped_glass {
+                    let clip_r = gtk::graphene::Rect::new(
+                        1.0,
+                        1.0,
+                        (w - 2.0).max(0.0) as f32,
+                        (h - 2.0).max(0.0) as f32,
+                    );
+                    snapshot.push_rounded_clip(&gtk::gsk::RoundedRect::from_rect(clip_r, 13.5));
                 }
                 for (&i, &(pkind, frac)) in &pulse_by_idx {
                     if !st.active.get(i).copied().unwrap_or(false) {
@@ -2876,35 +2881,8 @@ mod imp {
                     }
 
                     let (pr, pg, pb) = pulse_rgb(pkind, dark);
-                    let wave_alpha = (1.0 - frac).powf(1.4) * 0.88;
+                    let wave_alpha = ((1.0 - frac).powf(1.4) * 0.88) as f32;
                     let wave_r = r + 3.0 + frac * (14.0 + r * 0.9);
-                    if is_pixel {
-                        let side = q2(wave_r * 2.0).max(4.0);
-                        let px = q2(nx - side * 0.5);
-                        let py = q2(ny - side * 0.5);
-                        cr.set_source_rgba(pr, pg, pb, wave_alpha);
-                        cr.rectangle(px, py, side, PIXEL_STEP);
-                        cr.rectangle(px, py + side - PIXEL_STEP, side, PIXEL_STEP);
-                        cr.rectangle(px, py + PIXEL_STEP, PIXEL_STEP, (side - 4.0).max(0.0));
-                        cr.rectangle(
-                            px + side - PIXEL_STEP,
-                            py + PIXEL_STEP,
-                            PIXEL_STEP,
-                            (side - 4.0).max(0.0),
-                        );
-                        let _ = cr.fill();
-                    } else {
-                        cr.set_source_rgba(pr, pg, pb, wave_alpha * 0.28);
-                        cr.new_sub_path();
-                        cr.arc(nx, ny, wave_r, 0.0, TAU);
-                        let _ = cr.fill();
-                        cr.set_source_rgba(pr, pg, pb, wave_alpha);
-                        cr.set_line_width(1.8);
-                        cr.new_sub_path();
-                        cr.arc(nx, ny, wave_r, 0.0, TAU);
-                        let _ = cr.stroke();
-                    }
-
                     let (cr_r, cr_g, cr_b) = node_color(
                         node,
                         st.cfg.color_mode,
@@ -2912,23 +2890,156 @@ mod imp {
                         st.snap.min_ts,
                         st.snap.max_ts,
                     );
-                    draw_single_node(
-                        &cr,
-                        is_pixel,
-                        dark,
-                        ink,
-                        accent_c,
-                        nx,
-                        ny,
-                        r,
-                        cr_r,
-                        cr_g,
-                        cr_b,
-                        0.96,
-                        false,
-                        st.hovered == Some(i),
-                        st.selected == Some(i),
-                    );
+                    let hovered = st.hovered == Some(i);
+                    let selected = st.selected == Some(i);
+
+                    if is_pixel {
+                        let side_p = q2(wave_r * 2.0).max(4.0);
+                        let px_p = q2(nx - side_p * 0.5);
+                        let py_p = q2(ny - side_p * 0.5);
+                        let wave_rgba = gdk::RGBA::new(pr as f32, pg as f32, pb as f32, wave_alpha);
+                        let mid_h = (side_p - 4.0).max(0.0) as f32;
+                        let step_f = PIXEL_STEP as f32;
+                        snapshot.append_color(
+                            &wave_rgba,
+                            &gtk::graphene::Rect::new(px_p as f32, py_p as f32, side_p as f32, step_f),
+                        );
+                        snapshot.append_color(
+                            &wave_rgba,
+                            &gtk::graphene::Rect::new(
+                                px_p as f32,
+                                (py_p + side_p - PIXEL_STEP) as f32,
+                                side_p as f32,
+                                step_f,
+                            ),
+                        );
+                        snapshot.append_color(
+                            &wave_rgba,
+                            &gtk::graphene::Rect::new(px_p as f32, (py_p + PIXEL_STEP) as f32, step_f, mid_h),
+                        );
+                        snapshot.append_color(
+                            &wave_rgba,
+                            &gtk::graphene::Rect::new(
+                                (px_p + side_p - PIXEL_STEP) as f32,
+                                (py_p + PIXEL_STEP) as f32,
+                                step_f,
+                                mid_h,
+                            ),
+                        );
+
+                        let side = q2((r * 2.0).max(4.0)).max(4.0);
+                        let px = q2(nx - side * 0.5);
+                        let py = q2(ny - side * 0.5);
+                        if hovered || selected {
+                            let halo = gdk::RGBA::new(
+                                f32::from(accent_c[0]) / 255.0,
+                                f32::from(accent_c[1]) / 255.0,
+                                f32::from(accent_c[2]) / 255.0,
+                                0.88,
+                            );
+                            snapshot.append_color(
+                                &halo,
+                                &gtk::graphene::Rect::new(
+                                    (px - 4.0) as f32,
+                                    (py - 4.0) as f32,
+                                    (side + 8.0) as f32,
+                                    (side + 8.0) as f32,
+                                ),
+                            );
+                        }
+                        let outline = gdk::RGBA::new(
+                            f32::from(ink[0]) / 255.0,
+                            f32::from(ink[1]) / 255.0,
+                            f32::from(ink[2]) / 255.0,
+                            0.82,
+                        );
+                        snapshot.append_color(
+                            &outline,
+                            &gtk::graphene::Rect::new(
+                                (px - 2.0) as f32,
+                                (py - 2.0) as f32,
+                                (side + 4.0) as f32,
+                                (side + 4.0) as f32,
+                            ),
+                        );
+                        let fill = gdk::RGBA::new(cr_r as f32, cr_g as f32, cr_b as f32, 0.96);
+                        snapshot.append_color(
+                            &fill,
+                            &gtk::graphene::Rect::new(px as f32, py as f32, side as f32, side as f32),
+                        );
+                        if side >= 6.0 {
+                            snapshot.append_color(
+                                &gdk::RGBA::new(1.0, 1.0, 1.0, 0.45),
+                                &gtk::graphene::Rect::new(px as f32, py as f32, step_f, step_f),
+                            );
+                        }
+                    } else {
+                        let center = gtk::graphene::Point::new(nx as f32, ny as f32);
+                        let rf = r as f32;
+                        let wr = wave_r as f32;
+
+                        let wave_pb = gtk::gsk::PathBuilder::new();
+                        wave_pb.add_circle(&center, wr);
+                        let wave_path = wave_pb.to_path();
+                        snapshot.append_fill(
+                            &wave_path,
+                            gtk::gsk::FillRule::Winding,
+                            &gdk::RGBA::new(pr as f32, pg as f32, pb as f32, wave_alpha * 0.28),
+                        );
+                        snapshot.append_stroke(
+                            &wave_path,
+                            &gtk::gsk::Stroke::new(1.8),
+                            &gdk::RGBA::new(pr as f32, pg as f32, pb as f32, wave_alpha),
+                        );
+
+                        if hovered || selected {
+                            let halo_pb = gtk::gsk::PathBuilder::new();
+                            halo_pb.add_circle(&center, rf + 5.0);
+                            snapshot.append_fill(
+                                &halo_pb.to_path(),
+                                gtk::gsk::FillRule::Winding,
+                                &gdk::RGBA::new(cr_r as f32, cr_g as f32, cr_b as f32, 0.28),
+                            );
+                        }
+
+                        let node_pb = gtk::gsk::PathBuilder::new();
+                        node_pb.add_circle(&center, rf);
+                        let node_path = node_pb.to_path();
+                        snapshot.append_fill(
+                            &node_path,
+                            gtk::gsk::FillRule::Winding,
+                            &gdk::RGBA::new(cr_r as f32, cr_g as f32, cr_b as f32, 0.96),
+                        );
+
+                        if selected || hovered {
+                            let ring_pb = gtk::gsk::PathBuilder::new();
+                            ring_pb.add_circle(&center, rf + 1.5);
+                            let border_c = if dark {
+                                gdk::RGBA::new(1.0, 1.0, 1.0, 0.92)
+                            } else {
+                                gdk::RGBA::new(0.10, 0.12, 0.16, 0.86)
+                            };
+                            snapshot.append_stroke(
+                                &ring_pb.to_path(),
+                                &gtk::gsk::Stroke::new(if selected { 2.0 } else { 1.4 }),
+                                &border_c,
+                            );
+                        } else {
+                            let border_c = if dark {
+                                gdk::RGBA::new(0.0, 0.0, 0.0, 0.28)
+                            } else {
+                                gdk::RGBA::new(1.0, 1.0, 1.0, 0.55)
+                            };
+                            snapshot.append_stroke(
+                                &node_path,
+                                &gtk::gsk::Stroke::new(0.75),
+                                &border_c,
+                            );
+                        }
+                    }
+                }
+                if clipped_glass {
+                    snapshot.pop();
                 }
             }
 
@@ -3147,6 +3258,7 @@ impl MemoryGraphCanvas {
         if !should_start {
             return;
         }
+        self.imp().last_anim_tick_us.set(0);
 
         let weak = self.downgrade();
         self.add_tick_callback(move |_, clock| {
@@ -3155,6 +3267,14 @@ impl MemoryGraphCanvas {
             };
             let now = Instant::now();
             let frame_us = clock.frame_time();
+            let prev_tick_us = w.imp().last_anim_tick_us.get();
+            let dt_s = if prev_tick_us > 0 && frame_us > prev_tick_us {
+                ((frame_us - prev_tick_us) as f64 / 1_000_000.0).clamp(1.0 / 240.0, 0.05)
+            } else {
+                1.0 / 144.0
+            };
+            w.imp().last_anim_tick_us.set(frame_us);
+            let lerp_alpha = (1.0 - (-18.0 * dt_s).exp()).clamp(0.05, 1.0);
             let mut redraw = false;
             let mut anim_step = false;
             let keep = {
@@ -3181,9 +3301,9 @@ impl MemoryGraphCanvas {
                             st.cam.zoom = anim.target_zoom;
                             st.anim = None;
                         } else {
-                            st.cam.cam_x += dx * 0.22;
-                            st.cam.cam_y += dy * 0.22;
-                            st.cam.zoom += dz * 0.22;
+                            st.cam.cam_x += dx * lerp_alpha;
+                            st.cam.cam_y += dy * lerp_alpha;
+                            st.cam.zoom += dz * lerp_alpha;
                         }
                         anim_step = true;
                         redraw = true;
@@ -3191,7 +3311,7 @@ impl MemoryGraphCanvas {
                     let has_pulses = st.has_active_pulses(now);
                     if has_pulses {
                         let last_us = w.imp().last_pulse_draw_us.get();
-                        if anim_step || last_us <= 0 || frame_us.saturating_sub(last_us) >= 33_000 {
+                        if anim_step || last_us <= 0 || frame_us.saturating_sub(last_us) >= 6_500 {
                             w.imp().last_pulse_draw_us.set(frame_us.max(1));
                             redraw = true;
                         }
@@ -3425,25 +3545,49 @@ impl MemoryGraphCanvas {
                 if width <= 1.0 || height <= 1.0 {
                     return glib::Propagation::Proceed;
                 }
+                let mut need_tick = false;
                 let interactive = {
                     let Ok(mut st) = w.imp().inner.try_borrow_mut() else {
                         return glib::Propagation::Proceed;
                     };
                     let (mx, my) = st.last_cursor.unwrap_or((width * 0.5, height * 0.5));
                     let factor = (-dy * 0.14).exp();
-                    let next_zoom = (st.cam.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-                    if (next_zoom - st.cam.zoom).abs() > 1e-6 {
-                        let (wx, wy) = st.cam.screen_to_world(mx, my, width, height);
-                        st.cam.zoom = next_zoom;
-                        st.cam.cam_x = wx - (mx - width * 0.5) / next_zoom;
-                        st.cam.cam_y = wy - (my - height * 0.5) / next_zoom;
-                        st.anim = None;
+                    let base = match st.anim {
+                        Some(a) => CameraState {
+                            cam_x: a.target_x,
+                            cam_y: a.target_y,
+                            zoom: a.target_zoom,
+                        },
+                        None => st.cam.clone(),
+                    };
+                    let next_zoom = (base.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+                    if (next_zoom - base.zoom).abs() > 1e-6 {
+                        let (wx, wy) = base.screen_to_world(mx, my, width, height);
+                        let target_x = wx - (mx - width * 0.5) / next_zoom;
+                        let target_y = wy - (my - height * 0.5) / next_zoom;
+                        if st.render_style.get().enable_animations && w.is_mapped() {
+                            st.anim = Some(AnimCamera {
+                                target_x,
+                                target_y,
+                                target_zoom: next_zoom,
+                            });
+                            need_tick = true;
+                        } else {
+                            st.cam.zoom = next_zoom;
+                            st.cam.cam_x = target_x;
+                            st.cam.cam_y = target_y;
+                            st.anim = None;
+                        }
                         st.manual_camera = (next_zoom - st.fit_zoom).abs() > st.fit_zoom * 0.06;
                     }
                     st.is_interactive_zoom()
                 };
                 w.sync_interactive_class(interactive);
-                w.queue_draw();
+                if need_tick {
+                    w.ensure_tick();
+                } else {
+                    w.queue_draw();
+                }
                 glib::Propagation::Stop
             });
         }

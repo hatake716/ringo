@@ -434,6 +434,7 @@ EOF
         set_gtk_setting "$settings_dir" gtk-cursor-theme-size 24
         set_gtk_setting "$settings_dir" gtk-decoration-layout close,minimize,maximize:
         set_gtk_setting "$settings_dir" gtk-enable-animations true
+        set_gtk_setting "$settings_dir" gtk-overlay-scrolling true
         set_gtk_setting "$settings_dir" gtk-font-name 'Geist 11'
 
         # colorreload-gtk-module was left by an older theme stack and GTK 4

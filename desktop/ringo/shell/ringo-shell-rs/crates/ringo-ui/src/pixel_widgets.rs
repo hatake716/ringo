@@ -7,6 +7,7 @@
 
 use chrono::{Local, Timelike};
 use gtk::prelude::*;
+use gtk::subclass::prelude::*;
 use ringo_common::color::icons8_accent_palette;
 use ringo_ipc::{AppearanceMode, RingoSettingsSnapshot};
 use std::cell::{Cell, RefCell};
@@ -695,6 +696,593 @@ pub(crate) fn draw_pixel_widget_frame_with_backdrop<F>(
     let _ = cr.restore();
 }
 
+#[inline]
+pub(crate) fn rgba_u8(c: [u8; 3], a: f32) -> gdk::RGBA {
+    gdk::RGBA::new(
+        f32::from(c[0]) / 255.0,
+        f32::from(c[1]) / 255.0,
+        f32::from(c[2]) / 255.0,
+        a.clamp(0.0, 1.0),
+    )
+}
+
+#[inline]
+pub(crate) fn rect_f(x: f64, y: f64, w: f64, h: f64) -> gtk::graphene::Rect {
+    gtk::graphene::Rect::new(x as f32, y as f32, w.max(0.0) as f32, h.max(0.0) as f32)
+}
+
+/// Returns horizontal `[y0, y1, x0, x1]` row bands for a 3-step orthogonal staircase rectangle.
+fn stepped_outer_row_bands(x: f64, y: f64, w: f64, h: f64, p: f64) -> Vec<(f64, f64, f64, f64)> {
+    let p = p.max(1.0);
+    if w <= 6.0 * p || h <= 6.0 * p {
+        return vec![(y, y + h, x, x + w)];
+    }
+    vec![
+        (y, y + p, x + 3.0 * p, x + w - 3.0 * p),
+        (y + p, y + 2.0 * p, x + 2.0 * p, x + w - 2.0 * p),
+        (y + 2.0 * p, y + 3.0 * p, x + p, x + w - p),
+        (y + 3.0 * p, y + h - 3.0 * p, x, x + w),
+        (y + h - 3.0 * p, y + h - 2.0 * p, x + p, x + w - p),
+        (y + h - 2.0 * p, y + h - p, x + 2.0 * p, x + w - 2.0 * p),
+        (y + h - p, y + h, x + 3.0 * p, x + w - 3.0 * p),
+    ]
+}
+
+/// Returns horizontal `[y0, y1, x0, x1]` row bands for the 2-step interior (`ix, iy, iw, ih`)
+/// inside a `p`-thick 3-step outer border around `(x, y, w, h)`.
+fn stepped_inner_row_bands(x: f64, y: f64, w: f64, h: f64, p: f64) -> Vec<(f64, f64, f64, f64)> {
+    let p = p.max(1.0);
+    let ix = x + p;
+    let iy = y + p;
+    let iw = (w - 2.0 * p).max(0.0);
+    let ih = (h - 2.0 * p).max(0.0);
+    if iw <= 4.0 * p || ih <= 4.0 * p {
+        return vec![(iy, iy + ih, ix, ix + iw)];
+    }
+    vec![
+        (iy, iy + p, ix + 2.0 * p, ix + iw - 2.0 * p),
+        (iy + p, iy + 2.0 * p, ix + p, ix + iw - p),
+        (iy + 2.0 * p, iy + ih - 2.0 * p, ix, ix + iw),
+        (iy + ih - 2.0 * p, iy + ih - p, ix + p, ix + iw - p),
+        (iy + ih - p, iy + ih, ix + 2.0 * p, ix + iw - 2.0 * p),
+    ]
+}
+
+/// Builds a `gsk::Path` for a 3-step staircase-corner rectangle (`3p / 2p / 1p` cutouts).
+pub(crate) fn gsk_stepped_rect_path(x: f64, y: f64, w: f64, h: f64, p: f64) -> gtk::gsk::Path {
+    let p = p.max(1.0) as f32;
+    let x = x as f32;
+    let y = y as f32;
+    let w = w.max(0.0) as f32;
+    let h = h.max(0.0) as f32;
+    let pb = gtk::gsk::PathBuilder::new();
+    if w <= 6.0 * p || h <= 6.0 * p {
+        pb.add_rect(&gtk::graphene::Rect::new(x, y, w, h));
+        return pb.to_path();
+    }
+    pb.move_to(x + 3.0 * p, y);
+    pb.line_to(x + w - 3.0 * p, y);
+    pb.line_to(x + w - 3.0 * p, y + p);
+    pb.line_to(x + w - 2.0 * p, y + p);
+    pb.line_to(x + w - 2.0 * p, y + 2.0 * p);
+    pb.line_to(x + w - p, y + 2.0 * p);
+    pb.line_to(x + w - p, y + 3.0 * p);
+    pb.line_to(x + w, y + 3.0 * p);
+    pb.line_to(x + w, y + h - 3.0 * p);
+    pb.line_to(x + w - p, y + h - 3.0 * p);
+    pb.line_to(x + w - p, y + h - 2.0 * p);
+    pb.line_to(x + w - 2.0 * p, y + h - 2.0 * p);
+    pb.line_to(x + w - 2.0 * p, y + h - p);
+    pb.line_to(x + w - 3.0 * p, y + h - p);
+    pb.line_to(x + w - 3.0 * p, y + h);
+    pb.line_to(x + 3.0 * p, y + h);
+    pb.line_to(x + 3.0 * p, y + h - p);
+    pb.line_to(x + 2.0 * p, y + h - p);
+    pb.line_to(x + 2.0 * p, y + h - 2.0 * p);
+    pb.line_to(x + p, y + h - 2.0 * p);
+    pb.line_to(x + p, y + h - 3.0 * p);
+    pb.line_to(x, y + h - 3.0 * p);
+    pb.line_to(x, y + 3.0 * p);
+    pb.line_to(x + p, y + 3.0 * p);
+    pb.line_to(x + p, y + 2.0 * p);
+    pb.line_to(x + 2.0 * p, y + 2.0 * p);
+    pb.line_to(x + 2.0 * p, y + p);
+    pb.line_to(x + 3.0 * p, y + p);
+    pb.close();
+    pb.to_path()
+}
+
+/// Builds a `gsk::Path` for the exact 2-step interior inside `(x, y, w, h)` with border `p`.
+fn gsk_stepped_inner_rect_path(x: f64, y: f64, w: f64, h: f64, p: f64) -> gtk::gsk::Path {
+    let p = p.max(1.0) as f32;
+    let ix = (x as f32) + p;
+    let iy = (y as f32) + p;
+    let iw = ((w as f32) - 2.0 * p).max(0.0);
+    let ih = ((h as f32) - 2.0 * p).max(0.0);
+    let pb = gtk::gsk::PathBuilder::new();
+    if iw <= 4.0 * p || ih <= 4.0 * p {
+        pb.add_rect(&gtk::graphene::Rect::new(ix, iy, iw, ih));
+        return pb.to_path();
+    }
+    pb.move_to(ix + 2.0 * p, iy);
+    pb.line_to(ix + iw - 2.0 * p, iy);
+    pb.line_to(ix + iw - 2.0 * p, iy + p);
+    pb.line_to(ix + iw - p, iy + p);
+    pb.line_to(ix + iw - p, iy + 2.0 * p);
+    pb.line_to(ix + iw, iy + 2.0 * p);
+    pb.line_to(ix + iw, iy + ih - 2.0 * p);
+    pb.line_to(ix + iw - p, iy + ih - 2.0 * p);
+    pb.line_to(ix + iw - p, iy + ih - p);
+    pb.line_to(ix + iw - 2.0 * p, iy + ih - p);
+    pb.line_to(ix + iw - 2.0 * p, iy + ih);
+    pb.line_to(ix + 2.0 * p, iy + ih);
+    pb.line_to(ix + 2.0 * p, iy + ih - p);
+    pb.line_to(ix + p, iy + ih - p);
+    pb.line_to(ix + p, iy + ih - 2.0 * p);
+    pb.line_to(ix, iy + ih - 2.0 * p);
+    pb.line_to(ix, iy + 2.0 * p);
+    pb.line_to(ix + p, iy + 2.0 * p);
+    pb.line_to(ix + p, iy + p);
+    pb.line_to(ix + 2.0 * p, iy + p);
+    pb.close();
+    pb.to_path()
+}
+
+/// Emits a `p`-thick orthogonal stepped pixel outline via GPU `append_color` nodes.
+pub(crate) fn snapshot_stepped_outline(
+    snapshot: &gtk::Snapshot,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    p: f64,
+    color: &gdk::RGBA,
+) {
+    let p = p.max(1.0);
+    if w <= 6.0 * p || h <= 6.0 * p {
+        snapshot.append_color(color, &rect_f(x, y, w, p));
+        snapshot.append_color(color, &rect_f(x, y + h - p, w, p));
+        snapshot.append_color(color, &rect_f(x, y + p, p, (h - 2.0 * p).max(0.0)));
+        snapshot.append_color(color, &rect_f(x + w - p, y + p, p, (h - 2.0 * p).max(0.0)));
+        return;
+    }
+    snapshot.append_color(color, &rect_f(x + 3.0 * p, y, w - 6.0 * p, p));
+    snapshot.append_color(color, &rect_f(x + 3.0 * p, y + h - p, w - 6.0 * p, p));
+    snapshot.append_color(color, &rect_f(x, y + 3.0 * p, p, h - 6.0 * p));
+    snapshot.append_color(color, &rect_f(x + w - p, y + 3.0 * p, p, h - 6.0 * p));
+    let corners = [
+        (x + 2.0 * p, y + p),
+        (x + p, y + 2.0 * p),
+        (x + w - 3.0 * p, y + p),
+        (x + w - 2.0 * p, y + 2.0 * p),
+        (x + 2.0 * p, y + h - 2.0 * p),
+        (x + p, y + h - 3.0 * p),
+        (x + w - 3.0 * p, y + h - 2.0 * p),
+        (x + w - 2.0 * p, y + h - 3.0 * p),
+    ];
+    for (cx, cy) in corners {
+        snapshot.append_color(color, &rect_f(cx, cy, p, p));
+    }
+}
+
+/// Emits horizontal `color` strips restricted to `[band_y0, band_y1)` AND the stepped interior bands.
+fn snapshot_interior_band_fill(
+    snapshot: &gtk::Snapshot,
+    inner_bands: &[(f64, f64, f64, f64)],
+    band_y0: f64,
+    band_y1: f64,
+    color: &gdk::RGBA,
+) {
+    if band_y1 <= band_y0 {
+        return;
+    }
+    for &(iy0, iy1, ix0, ix1) in inner_bands {
+        let y0 = iy0.max(band_y0);
+        let y1 = iy1.min(band_y1);
+        if y1 > y0 && ix1 > ix0 {
+            snapshot.append_color(color, &rect_f(ix0, y0, ix1 - ix0, y1 - y0));
+        }
+    }
+}
+
+/// Emits non-overlapping hard offset shadow quads at `(off, off, cw, ch)` outside `(0, 0, cw, ch)`.
+fn snapshot_pixel_offset_shadow(
+    snapshot: &gtk::Snapshot,
+    cw: f64,
+    ch: f64,
+    p: f64,
+    off: f64,
+    shadow_rgba: &gdk::RGBA,
+) {
+    let card_bands = stepped_outer_row_bands(0.0, 0.0, cw, ch, p);
+    let shadow_bands = stepped_outer_row_bands(off, off, cw, ch, p);
+
+    for (sy0, sy1, sx0, sx1) in shadow_bands {
+        if sy1 <= sy0 || sx1 <= sx0 {
+            continue;
+        }
+        let mut splits = vec![sy0, sy1];
+        for &(cy0, cy1, _, _) in &card_bands {
+            if cy0 > sy0 && cy0 < sy1 {
+                splits.push(cy0);
+            }
+            if cy1 > sy0 && cy1 < sy1 {
+                splits.push(cy1);
+            }
+        }
+        splits.sort_by(|a, b| a.total_cmp(b));
+        splits.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+
+        for pair in splits.windows(2) {
+            let y0 = pair[0];
+            let y1 = pair[1];
+            if y1 - y0 <= 1e-4 {
+                continue;
+            }
+            let mid_y = (y0 + y1) * 0.5;
+            if let Some(&(_, _, cx0, cx1)) = card_bands
+                .iter()
+                .find(|&&(cy0, cy1, _, _)| mid_y >= cy0 && mid_y < cy1)
+            {
+                if sx0 < cx0 {
+                    let rx1 = cx0.min(sx1);
+                    if rx1 > sx0 {
+                        snapshot.append_color(shadow_rgba, &rect_f(sx0, y0, rx1 - sx0, y1 - y0));
+                    }
+                }
+                if sx1 > cx1 {
+                    let rx0 = cx1.max(sx0);
+                    if sx1 > rx0 {
+                        snapshot.append_color(shadow_rgba, &rect_f(rx0, y0, sx1 - rx0, y1 - y0));
+                    }
+                }
+            } else {
+                snapshot.append_color(shadow_rgba, &rect_f(sx0, y0, sx1 - sx0, y1 - y0));
+            }
+        }
+    }
+}
+
+/// Pure-GPU GSK equivalent of `draw_pixel_widget_frame`: emits only GPU `RenderNode`s (zero Cairo).
+#[allow(clippy::too_many_arguments)]
+pub fn snapshot_pixel_widget_frame(
+    snapshot: &gtk::Snapshot,
+    w: f64,
+    h: f64,
+    kind: &str,
+    style: WidgetRenderStyle,
+    dragging: bool,
+    wallpaper_tex: Option<&(gdk::Texture, i32, i32)>,
+    screen_x: f64,
+    screen_y: f64,
+    mon_w: f64,
+    mon_h: f64,
+) {
+    if w <= 8.0 || h <= 8.0 {
+        return;
+    }
+    let p = PIXEL_STEP;
+    let cw = (w - PIXEL_SHADOW_OFFSET).max(16.0);
+    let ch = (h - PIXEL_SHADOW_OFFSET).max(16.0);
+
+    let pal = icons8_accent_palette(style.accent_rgb);
+    let [ink, _shadow, accent, tint, paper] = pal;
+    let is_light = style.mode == AppearanceMode::Light;
+    let t = if style.tint.is_finite() {
+        style.tint.clamp(0.0, 1.0)
+    } else {
+        0.61
+    };
+    let op = pixel_widget_opacity(t, style.high_contrast);
+
+    // 1. Hard offset pixel drop shadow strictly outside `(0, 0, cw, ch)`.
+    let shadow_rgba = rgba_u8(ink, if dragging { op.shadow_dragging } else { op.shadow } as f32);
+    snapshot_pixel_offset_shadow(snapshot, cw, ch, p, PIXEL_SHADOW_OFFSET, &shadow_rgba);
+
+    let inner_bands = stepped_inner_row_bands(0.0, 0.0, cw, ch, p);
+
+    // 2. Nearest-neighbor pixelated wallpaper mosaic peek underneath translucent surfaces.
+    if !style.high_contrast && mon_w > 1.0 && mon_h > 1.0 {
+        if let Some((tex, surf_w, surf_h)) = wallpaper_tex {
+            if *surf_w > 0 && *surf_h > 0 {
+                let scale = (mon_w / *surf_w as f64).max(mon_h / *surf_h as f64);
+                let scaled_w = *surf_w as f64 * scale;
+                let scaled_h = *surf_h as f64 * scale;
+                let ox = (mon_w - scaled_w) * 0.5 - screen_x;
+                let oy = (mon_h - scaled_h) * 0.5 - screen_y;
+                let tex_rect = rect_f(ox, oy, scaled_w, scaled_h);
+                for &(iy0, iy1, ix0, ix1) in &inner_bands {
+                    if iy1 > iy0 && ix1 > ix0 {
+                        snapshot.push_clip(&rect_f(ix0, iy0, ix1 - ix0, iy1 - iy0));
+                        snapshot.append_scaled_texture(
+                            tex,
+                            gtk::gsk::ScalingFilter::Nearest,
+                            &tex_rect,
+                        );
+                        snapshot.pop();
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Card interior surface & 16-bit flat cel styling.
+    match kind {
+        "weather" => {
+            let bands: [[u8; 3]; 3] = if is_light {
+                [[46, 116, 198], [74, 152, 224], [112, 184, 240]]
+            } else {
+                [[22, 42, 84], [32, 64, 118], [46, 88, 146]]
+            };
+            let y1 = ((ch * 0.36) / p).round() * p;
+            let y2 = ((ch * 0.70) / p).round() * p;
+            let b0 = rgba_u8(bands[0], 1.0);
+            let b1 = rgba_u8(bands[1], 1.0);
+            let b2 = rgba_u8(bands[2], 1.0);
+
+            // Wrap non-overlapping sky strips + stepped brick teeth in a single OpacityNode.
+            snapshot.push_opacity(op.weather_fill);
+            let s1_top = (y1 - p).max(p);
+            let s2_top = (y2 - p).max(y1);
+            snapshot_interior_band_fill(snapshot, &inner_bands, p, s1_top, &b0);
+
+            if y1 > s1_top {
+                let mut cur_x = p;
+                let mut bx = p * 2.0;
+                while bx + 4.0 < cw - p * 2.0 {
+                    if bx > cur_x {
+                        snapshot.append_color(&b0, &rect_f(cur_x, s1_top, bx - cur_x, y1 - s1_top));
+                    }
+                    snapshot.append_color(&b1, &rect_f(bx, s1_top, 4.0, y1 - s1_top));
+                    cur_x = bx + 4.0;
+                    bx += 12.0;
+                }
+                if (cw - p) > cur_x {
+                    snapshot.append_color(&b0, &rect_f(cur_x, s1_top, (cw - p) - cur_x, y1 - s1_top));
+                }
+            }
+
+            snapshot_interior_band_fill(snapshot, &inner_bands, y1, s2_top, &b1);
+
+            if y2 > s2_top {
+                let mut cur_x = p;
+                let mut bx = p * 2.0;
+                while bx + 4.0 < cw - p * 2.0 {
+                    let tx = bx + 4.0;
+                    if tx + 4.0 >= cw - p * 2.0 {
+                        break;
+                    }
+                    if tx > cur_x {
+                        snapshot.append_color(&b1, &rect_f(cur_x, s2_top, tx - cur_x, y2 - s2_top));
+                    }
+                    snapshot.append_color(&b2, &rect_f(tx, s2_top, 4.0, y2 - s2_top));
+                    cur_x = tx + 4.0;
+                    bx += 12.0;
+                }
+                if (cw - p) > cur_x {
+                    snapshot.append_color(&b1, &rect_f(cur_x, s2_top, (cw - p) - cur_x, y2 - s2_top));
+                }
+            }
+
+            snapshot_interior_band_fill(snapshot, &inner_bands, y2, ch - p, &b2);
+            snapshot.pop();
+
+            if !is_light {
+                let star_rgba = gdk::RGBA::new(1.0, 0.96, 0.76, 0.92);
+                for (sx, sy) in [
+                    (cw - 44.0, 12.0),
+                    (cw - 24.0, 20.0),
+                    (cw - 62.0, 24.0),
+                    (cw - 32.0, 38.0),
+                ] {
+                    if sx > 52.0 && sy < ch - 12.0 {
+                        snapshot.append_color(&star_rgba, &rect_f(sx, sy, p, p));
+                    }
+                }
+            }
+
+            let sky_hi_a = if style.high_contrast {
+                if is_light { 0.35 } else { 0.16 }
+            } else if is_light {
+                0.20 + 0.18 * t
+            } else {
+                0.10 + 0.08 * t
+            };
+            snapshot.append_color(
+                &gdk::RGBA::new(1.0, 1.0, 1.0, sky_hi_a as f32),
+                &rect_f(3.0 * p, p, (cw - 6.0 * p).max(0.0), p),
+            );
+        }
+        "calendar" => {
+            let hdr_h = 28.0;
+            let hdr_rgb = if is_light { [0xbe, 0x25, 0x40] } else { [0xa9, 0x23, 0x3d] };
+            let hdr_rgba = rgba_u8(hdr_rgb, op.calendar_header as f32);
+            snapshot_interior_band_fill(snapshot, &inner_bands, p, hdr_h, &hdr_rgba);
+
+            let hdr_hi_a = if style.high_contrast { 0.85 } else { 0.30 + 0.55 * t };
+            snapshot.append_color(
+                &gdk::RGBA::new(0.88, 0.29, 0.39, hdr_hi_a as f32),
+                &rect_f(3.0 * p, p, (cw - 6.0 * p).max(0.0), p),
+            );
+
+            let border_rgba = rgba_u8(ink, op.border as f32);
+            snapshot.append_color(
+                &border_rgba,
+                &rect_f(p, hdr_h, (cw - 2.0 * p).max(0.0), p),
+            );
+
+            let peg_inner_a = if style.high_contrast { 1.0 } else { 0.55 + 0.45 * t };
+            let peg_rgba = rgba_u8(paper, peg_inner_a as f32);
+            for peg_x in [cw - 30.0, cw - 18.0] {
+                if peg_x > 84.0 {
+                    snapshot.append_color(&border_rgba, &rect_f(peg_x - p, 8.0, 6.0, 6.0));
+                    snapshot.append_color(&peg_rgba, &rect_f(peg_x, 10.0, 4.0, 4.0));
+                }
+            }
+
+            let dark_body = mix_u8(ink, [20, 22, 32], 0.55);
+            let body_rgba = if is_light {
+                rgba_u8(paper, op.card_fill as f32)
+            } else {
+                rgba_u8(dark_body, op.card_fill as f32)
+            };
+            snapshot_interior_band_fill(snapshot, &inner_bands, hdr_h + p, ch - p, &body_rgba);
+        }
+        "ipod" => {
+            let body_rgb = if is_light {
+                mix_u8(paper, [224, 229, 238], 0.65)
+            } else {
+                mix_u8(ink, [36, 40, 52], 0.58)
+            };
+            let body_rgba = rgba_u8(body_rgb, op.card_fill as f32);
+            let inner_path = gsk_stepped_inner_rect_path(0.0, 0.0, cw, ch, p);
+            snapshot.append_fill(&inner_path, gtk::gsk::FillRule::Winding, &body_rgba);
+
+            if is_light {
+                let hi = gdk::RGBA::new(1.0, 1.0, 1.0, op.bevel_hi_light as f32);
+                snapshot.append_color(&hi, &rect_f(3.0 * p, p, (cw - 6.0 * p).max(0.0), p));
+                snapshot.append_color(&hi, &rect_f(p, 3.0 * p, p, (ch - 6.0 * p).max(0.0)));
+
+                let shade = mix_u8(tint, [146, 156, 174], 0.55);
+                let sh = rgba_u8(shade, op.bevel_shade_light as f32);
+                snapshot.append_color(&sh, &rect_f(3.0 * p, ch - 2.0 * p, (cw - 6.0 * p).max(0.0), p));
+                snapshot.append_color(&sh, &rect_f(cw - 2.0 * p, 3.0 * p, p, (ch - 6.0 * p).max(0.0)));
+            } else {
+                let bevel_hi = mix_u8(tint, [148, 160, 182], 0.50);
+                let hi = rgba_u8(bevel_hi, op.bevel_hi_dark as f32);
+                snapshot.append_color(&hi, &rect_f(3.0 * p, p, (cw - 6.0 * p).max(0.0), p));
+                snapshot.append_color(&hi, &rect_f(p, 3.0 * p, p, (ch - 6.0 * p).max(0.0)));
+
+                let sh = rgba_u8(ink, op.bevel_shade_dark as f32);
+                snapshot.append_color(&sh, &rect_f(3.0 * p, ch - 2.0 * p, (cw - 6.0 * p).max(0.0), p));
+                snapshot.append_color(&sh, &rect_f(cw - 2.0 * p, 3.0 * p, p, (ch - 6.0 * p).max(0.0)));
+            }
+
+            snapshot.append_color(
+                &gdk::RGBA::new(1.0, 1.0, 1.0, if is_light { 0.18 } else { 0.08 }),
+                &rect_f(3.0 * p, 3.0 * p, (cw - 6.0 * p).max(0.0), p),
+            );
+            let pip_a = if style.high_contrast { 0.58 } else { 0.26 + 0.28 * t };
+            let pip_rgba = rgba_u8(accent, pip_a as f32);
+            for (px, py) in [
+                (2.0 * p, 2.0 * p),
+                (cw - 3.0 * p, 2.0 * p),
+                (2.0 * p, ch - 3.0 * p),
+                (cw - 3.0 * p, ch - 3.0 * p),
+            ] {
+                snapshot.append_color(&pip_rgba, &rect_f(px, py, p, p));
+            }
+        }
+        _ => {
+            let inner_path = gsk_stepped_inner_rect_path(0.0, 0.0, cw, ch, p);
+            if is_light {
+                snapshot.append_fill(
+                    &inner_path,
+                    gtk::gsk::FillRule::Winding,
+                    &rgba_u8(paper, op.card_fill as f32),
+                );
+                let hi = gdk::RGBA::new(1.0, 1.0, 1.0, op.bevel_hi_light as f32);
+                snapshot.append_color(&hi, &rect_f(3.0 * p, p, (cw - 6.0 * p).max(0.0), p));
+                snapshot.append_color(&hi, &rect_f(p, 3.0 * p, p, (ch - 6.0 * p).max(0.0)));
+
+                let sh = rgba_u8(tint, op.bevel_shade_light as f32);
+                snapshot.append_color(&sh, &rect_f(3.0 * p, ch - 2.0 * p, (cw - 6.0 * p).max(0.0), p));
+                snapshot.append_color(&sh, &rect_f(cw - 2.0 * p, 3.0 * p, p, (ch - 6.0 * p).max(0.0)));
+
+                let pip_a = if style.high_contrast { 0.54 } else { 0.24 + 0.30 * t };
+                let pip_rgba = rgba_u8(accent, pip_a as f32);
+                for (px, py) in [
+                    (2.0 * p, 2.0 * p),
+                    (cw - 3.0 * p, 2.0 * p),
+                    (2.0 * p, ch - 3.0 * p),
+                    (cw - 3.0 * p, ch - 3.0 * p),
+                ] {
+                    snapshot.append_color(&pip_rgba, &rect_f(px, py, p, p));
+                }
+            } else {
+                let dark_body = mix_u8(ink, [20, 22, 32], 0.55);
+                snapshot.append_fill(
+                    &inner_path,
+                    gtk::gsk::FillRule::Winding,
+                    &rgba_u8(dark_body, op.card_fill as f32),
+                );
+
+                let bevel_hi = mix_u8(accent, tint, 0.35);
+                let hi = rgba_u8(bevel_hi, op.bevel_hi_dark as f32);
+                snapshot.append_color(&hi, &rect_f(3.0 * p, p, (cw - 6.0 * p).max(0.0), p));
+                snapshot.append_color(&hi, &rect_f(p, 3.0 * p, p, (ch - 6.0 * p).max(0.0)));
+
+                let sh = rgba_u8(ink, op.bevel_shade_dark as f32);
+                snapshot.append_color(&sh, &rect_f(3.0 * p, ch - 2.0 * p, (cw - 6.0 * p).max(0.0), p));
+                snapshot.append_color(&sh, &rect_f(cw - 2.0 * p, 3.0 * p, p, (ch - 6.0 * p).max(0.0)));
+
+                let pip_a = if style.high_contrast { 0.60 } else { 0.28 + 0.32 * t };
+                let pip_rgba = rgba_u8(tint, pip_a as f32);
+                for (px, py) in [
+                    (2.0 * p, 2.0 * p),
+                    (cw - 3.0 * p, 2.0 * p),
+                    (2.0 * p, ch - 3.0 * p),
+                    (cw - 3.0 * p, ch - 3.0 * p),
+                ] {
+                    snapshot.append_color(&pip_rgba, &rect_f(px, py, p, p));
+                }
+            }
+        }
+    }
+
+    // 4. Crisp 2px stepped outer border.
+    if dragging {
+        snapshot_stepped_outline(snapshot, 0.0, 0.0, cw, ch, p, &rgba_u8(accent, 1.0));
+    } else if is_light {
+        snapshot_stepped_outline(
+            snapshot,
+            0.0,
+            0.0,
+            cw,
+            ch,
+            p,
+            &rgba_u8(ink, op.border as f32),
+        );
+    } else {
+        snapshot_stepped_outline(
+            snapshot,
+            0.0,
+            0.0,
+            cw,
+            ch,
+            p,
+            &rgba_u8(ink, op.border as f32),
+        );
+        let top_hl_a = if style.high_contrast {
+            0.28
+        } else {
+            0.24 + 0.12 * (1.0 - t)
+        };
+        snapshot.append_color(
+            &rgba_u8(tint, top_hl_a as f32),
+            &rect_f(3.0 * p, p, (cw - 6.0 * p).max(0.0), p),
+        );
+    }
+}
+
+/// Pure-GPU stepped 16-bit pixel snap preview frame during grid-snapped drag.
+pub fn snapshot_pixel_snap_rect(
+    snapshot: &gtk::Snapshot,
+    sx: f64,
+    sy: f64,
+    sw: f64,
+    sh: f64,
+    accent_rgb: [u8; 3],
+) {
+    let p = PIXEL_STEP;
+    let cw = (sw - PIXEL_SHADOW_OFFSET).max(16.0);
+    let ch = (sh - PIXEL_SHADOW_OFFSET).max(16.0);
+    let [_, _, accent, _, _] = icons8_accent_palette(accent_rgb);
+    let path = gsk_stepped_rect_path(sx, sy, cw, ch, p);
+    snapshot.append_fill(&path, gtk::gsk::FillRule::Winding, &rgba_u8(accent, 0.18));
+    snapshot_stepped_outline(snapshot, sx, sy, cw, ch, p, &rgba_u8(accent, 0.92));
+}
+
 /// Draws a stepped 16-bit pixel snap preview frame during grid-snapped drag.
 pub fn draw_pixel_snap_rect(
     cr: &cairo::Context,
@@ -831,18 +1419,338 @@ pub(crate) fn draw_pixel_analog_clock_dial(
     let _ = cr.restore();
 }
 
-/// Draws a 92x92 (`46x46` grid at `p=2`) 16-bit pixel-art analog clock dial.
-pub fn build_pixel_analog_clock_dial(style: Rc<Cell<WidgetRenderStyle>>) -> gtk::DrawingArea {
-    let dial = gtk::DrawingArea::new();
-    dial.set_content_width(92);
-    dial.set_content_height(92);
-    dial.set_halign(gtk::Align::Center);
-    dial.set_valign(gtk::Align::Center);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PixelDialFaceCacheKey {
+    w: i32,
+    h: i32,
+    light: bool,
+    high_contrast: bool,
+    accent_rgb: [u8; 3],
+    tint_milli: i32,
+}
 
-    dial.set_draw_func(move |_da, cr, w, h| {
-        draw_pixel_analog_clock_dial(cr, w as f64, h as f64, style.get());
-    });
+fn build_pixel_dial_static_face_texture(
+    wi: i32,
+    hi: i32,
+    st: WidgetRenderStyle,
+) -> Option<gdk::Texture> {
+    let w = wi as f64;
+    let h = hi as f64;
+    let p = PIXEL_STEP;
+    let cols = (w / p).floor() as i32;
+    let rows = (h / p).floor() as i32;
+    if cols < 8 || rows < 8 || wi <= 0 || hi <= 0 {
+        return None;
+    }
+    let op = pixel_widget_opacity(st.tint, st.high_contrast);
+    let [ink, shadow, accent, tint, paper] = icons8_accent_palette(st.accent_rgb);
+    let is_light = st.mode == AppearanceMode::Light;
+    let cx = cols / 2;
+    let cy = rows / 2;
+    let rad = (cx.min(cy) - 1) as f64;
+    let face_c = if is_light { [250u8, 250, 253] } else { mix_u8(ink, [26, 28, 40], 0.50) };
+    let bevel_c = if is_light { tint } else { shadow };
+    let hand_c = if is_light { ink } else { paper };
 
+    let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, wi, hi).ok()?;
+    {
+        let cr = cairo::Context::new(&surf).ok()?;
+        let ox = (w - (cols as f64) * p) * 0.5;
+        let oy = (h - (rows as f64) * p) * 0.5;
+        cr.set_antialias(cairo::Antialias::None);
+        for gy in 0..rows {
+            for gx in 0..cols {
+                let dx = (gx - cx) as f64 + 0.5;
+                let dy = (gy - cy) as f64 + 0.5;
+                let dist = dx.hypot(dy);
+                if dist <= rad {
+                    let (c, alpha) = if dist >= rad - 1.15 {
+                        (ink, op.border)
+                    } else if dist >= rad - 2.15 {
+                        (bevel_c, op.clock_face)
+                    } else {
+                        (face_c, op.clock_face)
+                    };
+                    let (r, g, b) = rgb_f(c);
+                    cr.set_source_rgba(r, g, b, alpha);
+                    cr.rectangle(ox + (gx as f64) * p, oy + (gy as f64) * p, p, p);
+                    let _ = cr.fill();
+                }
+            }
+        }
+        for hour in 0..12 {
+            let ang = (hour as f64) * PI / 6.0;
+            let dist = rad - 4.0;
+            let mx = cx + (ang.sin() * dist).round() as i32;
+            let my = cy - (ang.cos() * dist).round() as i32;
+            if hour == 0 {
+                let (r, g, b) = rgb_f(accent);
+                cr.set_source_rgb(r, g, b);
+                cr.rectangle(ox + ((mx - 1) as f64) * p, oy + (my as f64) * p, 2.0 * p, 2.0 * p);
+            } else if hour % 3 == 0 {
+                let (r, g, b) = rgb_f(hand_c);
+                cr.set_source_rgb(r, g, b);
+                cr.rectangle(ox + (mx as f64) * p, oy + (my as f64) * p, 1.5 * p, 1.5 * p);
+            } else {
+                let (r, g, b) = rgb_f(hand_c);
+                cr.set_source_rgba(r, g, b, 0.65);
+                cr.rectangle(ox + (mx as f64) * p, oy + (my as f64) * p, p, p);
+            }
+            let _ = cr.fill();
+        }
+    }
+    surf.flush();
+    let stride = surf.stride() as usize;
+    let data = surf.data().ok()?;
+    let bytes = glib::Bytes::from(&*data);
+    let tex: gdk::Texture = gdk::MemoryTexture::new(
+        wi,
+        hi,
+        gdk::MemoryFormat::B8g8r8a8Premultiplied,
+        &bytes,
+        stride,
+    )
+    .upcast();
+    drop(data);
+    Some(tex)
+}
+
+fn snapshot_gpu_pixel_line(
+    snapshot: &gtk::Snapshot,
+    ox: f64,
+    oy: f64,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    p: f64,
+    thick: bool,
+    rgba: &gdk::RGBA,
+) {
+    let sz = if thick { p * 1.5 } else { p };
+    for (gx, gy) in bresenham_points(x0, y0, x1, y1) {
+        snapshot.append_color(rgba, &rect_f(ox + f64::from(gx) * p, oy + f64::from(gy) * p, sz, sz));
+    }
+}
+
+mod clock_imp {
+    use super::*;
+
+    pub struct GpuAnalogClockWidgetPriv {
+        pub(super) pixel_style: RefCell<Option<Rc<Cell<WidgetRenderStyle>>>>,
+        pub(super) face_cache: RefCell<Option<(PixelDialFaceCacheKey, gdk::Texture)>>,
+    }
+
+    impl Default for GpuAnalogClockWidgetPriv {
+        fn default() -> Self {
+            Self {
+                pixel_style: RefCell::new(None),
+                face_cache: RefCell::new(None),
+            }
+        }
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for GpuAnalogClockWidgetPriv {
+        const NAME: &'static str = "RingoGpuAnalogClockWidget";
+        type Type = super::GpuAnalogClockWidget;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for GpuAnalogClockWidgetPriv {
+        fn constructed(&self) {
+            self.parent_constructed();
+            let obj = self.obj();
+            obj.set_can_target(false);
+            obj.set_halign(gtk::Align::Center);
+            obj.set_valign(gtk::Align::Center);
+        }
+    }
+
+    impl WidgetImpl for GpuAnalogClockWidgetPriv {
+        fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            let is_pixel = self.pixel_style.borrow().is_some();
+            let sz = if is_pixel { 92 } else { 94 };
+            match orientation {
+                gtk::Orientation::Horizontal | gtk::Orientation::Vertical => (sz, sz, -1, -1),
+                _ => (0, 0, -1, -1),
+            }
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            self.snapshot_for_dims(snapshot, obj.width(), obj.height());
+        }
+    }
+
+    impl GpuAnalogClockWidgetPriv {
+        pub(super) fn snapshot_for_dims(&self, snapshot: &gtk::Snapshot, wi: i32, hi: i32) {
+            if wi <= 0 || hi <= 0 {
+                return;
+            }
+            let style_opt = self.pixel_style.borrow().as_ref().map(|c| c.get());
+            if let Some(st) = style_opt {
+                let p = PIXEL_STEP;
+                let cols = (wi as f64 / p).floor() as i32;
+                let rows = (hi as f64 / p).floor() as i32;
+                if cols < 8 || rows < 8 {
+                    return;
+                }
+                let is_light = st.mode == AppearanceMode::Light;
+                let key = PixelDialFaceCacheKey {
+                    w: wi,
+                    h: hi,
+                    light: is_light,
+                    high_contrast: st.high_contrast,
+                    accent_rgb: st.accent_rgb,
+                    tint_milli: (st.tint * 1000.0).round() as i32,
+                };
+                let cached_tex = {
+                    let mut guard = self.face_cache.borrow_mut();
+                    let hit = guard
+                        .as_ref()
+                        .and_then(|(k, t)| if *k == key { Some(t.clone()) } else { None });
+                    if let Some(t) = hit {
+                        Some(t)
+                    } else if let Some(t) = build_pixel_dial_static_face_texture(wi, hi, st) {
+                        *guard = Some((key, t.clone()));
+                        Some(t)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(tex) = cached_tex {
+                    snapshot.append_scaled_texture(
+                        &tex,
+                        gtk::gsk::ScalingFilter::Nearest,
+                        &rect_f(0.0, 0.0, wi as f64, hi as f64),
+                    );
+                }
+
+                let [ink, _, accent, _, paper] = icons8_accent_palette(st.accent_rgb);
+                let hand_c = if is_light { ink } else { paper };
+                let sec_c = if is_light { [0xd9u8, 0x38, 0x29] } else { accent };
+                let cx = cols / 2;
+                let cy = rows / 2;
+                let rad = (cx.min(cy) - 1) as f64;
+                let ox = (wi as f64 - (cols as f64) * p) * 0.5;
+                let oy = (hi as f64 - (rows as f64) * p) * 0.5;
+
+                let now = Local::now();
+                let hour_ang =
+                    (((now.hour() % 12) as f64) + (now.minute() as f64) / 60.0) * PI / 6.0;
+                let min_ang = ((now.minute() as f64) + (now.second() as f64) / 60.0) * PI / 30.0;
+                let sec_ang = (now.second() as f64) * PI / 30.0;
+                let hand_tip = |ang: f64, frac: f64| -> (i32, i32) {
+                    (
+                        cx + (ang.sin() * rad * frac).round() as i32,
+                        cy - (ang.cos() * rad * frac).round() as i32,
+                    )
+                };
+                let hand_rgba = rgba_u8(hand_c, 1.0);
+                let sec_rgba = rgba_u8(sec_c, 1.0);
+                let (hx, hy) = hand_tip(hour_ang, 0.48);
+                snapshot_gpu_pixel_line(snapshot, ox, oy, cx, cy, hx, hy, p, true, &hand_rgba);
+                let (mx, my) = hand_tip(min_ang, 0.68);
+                snapshot_gpu_pixel_line(snapshot, ox, oy, cx, cy, mx, my, p, false, &hand_rgba);
+                let (sx, sy) = hand_tip(sec_ang, 0.74);
+                snapshot_gpu_pixel_line(snapshot, ox, oy, cx, cy, sx, sy, p, false, &sec_rgba);
+                snapshot.append_color(
+                    &hand_rgba,
+                    &rect_f(
+                        ox + ((cx - 1) as f64) * p,
+                        oy + ((cy - 1) as f64) * p,
+                        2.0 * p,
+                        2.0 * p,
+                    ),
+                );
+                return;
+            }
+
+            // Liquid Glass pure GPU vector clock dial.
+            let wf = wi as f32;
+            let hf = hi as f32;
+            let radius = wf.min(hf) * 0.5 - 2.0;
+            if radius <= 4.0 {
+                return;
+            }
+            let cx = wf * 0.5;
+            let cy = hf * 0.5;
+            let center = gtk::graphene::Point::new(cx, cy);
+
+            let dial_pb = gtk::gsk::PathBuilder::new();
+            dial_pb.add_circle(&center, radius);
+            snapshot.append_fill(
+                &dial_pb.to_path(),
+                gtk::gsk::FillRule::Winding,
+                &gdk::RGBA::new(0.98, 0.98, 0.99, 1.0),
+            );
+
+            let major_pb = gtk::gsk::PathBuilder::new();
+            let minor_pb = gtk::gsk::PathBuilder::new();
+            for tick in 0..60 {
+                let angle = (tick as f32) * (PI as f32) / 30.0;
+                let (s, c) = angle.sin_cos();
+                let major = tick % 5 == 0;
+                let inner = if major { 0.77 } else { 0.87 };
+                let target = if major { &major_pb } else { &minor_pb };
+                target.move_to(cx + s * radius * inner, cy - c * radius * inner);
+                target.line_to(cx + s * radius * 0.93, cy - c * radius * 0.93);
+            }
+            let major_stroke = gtk::gsk::Stroke::new(2.0);
+            major_stroke.set_line_cap(gtk::gsk::LineCap::Round);
+            snapshot.append_stroke(
+                &major_pb.to_path(),
+                &major_stroke,
+                &gdk::RGBA::new(0.08, 0.09, 0.12, 0.92),
+            );
+            let minor_stroke = gtk::gsk::Stroke::new(0.7);
+            minor_stroke.set_line_cap(gtk::gsk::LineCap::Round);
+            snapshot.append_stroke(
+                &minor_pb.to_path(),
+                &minor_stroke,
+                &gdk::RGBA::new(0.08, 0.09, 0.12, 0.32),
+            );
+
+            let now = Local::now();
+            let hour_angle =
+                ((now.hour() % 12) as f32 + (now.minute() as f32) / 60.0) * (PI as f32) / 6.0;
+            let min_angle = ((now.minute() as f32) + (now.second() as f32) / 60.0) * (PI as f32) / 30.0;
+            let sec_angle = (now.second() as f32) * (PI as f32) / 30.0;
+
+            let draw_hand = |angle: f32, length: f32, width: f32, color: gdk::RGBA| {
+                let (s, c) = angle.sin_cos();
+                let pb = gtk::gsk::PathBuilder::new();
+                pb.move_to(cx - s * radius * 0.12, cy + c * radius * 0.12);
+                pb.line_to(cx + s * radius * length, cy - c * radius * length);
+                let stroke = gtk::gsk::Stroke::new(width);
+                stroke.set_line_cap(gtk::gsk::LineCap::Round);
+                snapshot.append_stroke(&pb.to_path(), &stroke, &color);
+            };
+            let hand_color = gdk::RGBA::new(0.06, 0.07, 0.10, 1.0);
+            draw_hand(hour_angle, 0.50, 3.4, hand_color);
+            draw_hand(min_angle, 0.72, 2.2, hand_color);
+            draw_hand(sec_angle, 0.78, 1.0, gdk::RGBA::new(0.92, 0.32, 0.18, 1.0));
+
+            let hub_pb = gtk::gsk::PathBuilder::new();
+            hub_pb.add_circle(&center, 3.0);
+            snapshot.append_fill(&hub_pb.to_path(), gtk::gsk::FillRule::Winding, &hand_color);
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct GpuAnalogClockWidget(ObjectSubclass<clock_imp::GpuAnalogClockWidgetPriv>)
+        @extends gtk::Widget;
+}
+
+impl GpuAnalogClockWidget {
+    pub(crate) fn snapshot_for_dims(&self, snapshot: &gtk::Snapshot, wi: i32, hi: i32) {
+        self.imp().snapshot_for_dims(snapshot, wi, hi);
+    }
+}
+
+fn spawn_clock_tick(dial: &GpuAnalogClockWidget) {
     let weak = dial.downgrade();
     glib::timeout_add_seconds_local(1, move || {
         let Some(d) = weak.upgrade() else {
@@ -853,7 +1761,22 @@ pub fn build_pixel_analog_clock_dial(style: Rc<Cell<WidgetRenderStyle>>) -> gtk:
         }
         glib::ControlFlow::Continue
     });
+}
 
+/// Builds a pure-GPU macOS Liquid Glass analog clock dial (`94x94`).
+pub fn build_glass_analog_clock_dial() -> GpuAnalogClockWidget {
+    let dial: GpuAnalogClockWidget = glib::Object::new();
+    dial.set_size_request(94, 94);
+    spawn_clock_tick(&dial);
+    dial
+}
+
+/// Draws a 92x92 (`46x46` grid at `p=2`) 16-bit pixel-art analog clock dial using GPU GSK.
+pub fn build_pixel_analog_clock_dial(style: Rc<Cell<WidgetRenderStyle>>) -> GpuAnalogClockWidget {
+    let dial: GpuAnalogClockWidget = glib::Object::new();
+    *dial.imp().pixel_style.borrow_mut() = Some(style);
+    dial.set_size_request(92, 92);
+    spawn_clock_tick(&dial);
     dial
 }
 

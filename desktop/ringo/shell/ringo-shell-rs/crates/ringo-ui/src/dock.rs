@@ -4005,7 +4005,7 @@ pub(crate) fn write_favorite_apps_dconf(apps: &[String]) {
     crate::sysinfo::spawn_and_reap(cmd);
 }
 
-fn count_cairo_nodes(node: &gtk::gsk::RenderNode) -> usize {
+pub(crate) fn count_cairo_nodes(node: &gtk::gsk::RenderNode) -> usize {
     use gtk::gsk;
     if node.node_type() == gsk::RenderNodeType::CairoNode {
         return 1;

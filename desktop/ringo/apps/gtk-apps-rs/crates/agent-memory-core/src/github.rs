@@ -179,6 +179,25 @@ pub struct GitHubEnvInfo {
     pub warning: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitHubRepoItem {
+    pub name_with_owner: String,
+    pub is_private: bool,
+    pub description: String,
+    pub default_branch: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WatcherServiceState {
+    Active,
+    PathWaiting,
+    Inactive,
+    NotInstalled,
+    #[default]
+    Unknown,
+}
+
 #[derive(Debug, Clone)]
 pub struct SyncOptions {
     pub push: bool,
@@ -1073,6 +1092,145 @@ pub fn check_github_env(paths: &Paths, cfg_opt: Option<&GitHubBackupConfig>) -> 
         }
     }
     info
+}
+
+pub fn repo_web_url(repo: &str) -> Option<String> {
+    extract_github_slug(repo).map(|slug| format!("https://github.com/{slug}"))
+}
+
+fn parse_repo_list_json(raw: &str) -> Result<Vec<GitHubRepoItem>, AppError> {
+    let items: Vec<serde_json::Value> = serde_json::from_str(raw)
+        .map_err(|e| AppError::Io(format!("gh repo list の JSON 解析に失敗しました: {e}")))?;
+    let mut out = Vec::with_capacity(items.len());
+    for v in items {
+        let name_with_owner = v
+            .get("nameWithOwner")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if name_with_owner.is_empty() {
+            continue;
+        }
+        let is_private = v.get("isPrivate").and_then(|x| x.as_bool()).unwrap_or(false);
+        let description = v
+            .get("description")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let default_branch = v
+            .get("defaultBranchRef")
+            .and_then(|x| x.get("name"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main")
+            .to_string();
+        let url = v
+            .get("url")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("https://github.com/{name_with_owner}"));
+        out.push(GitHubRepoItem {
+            name_with_owner,
+            is_private,
+            description,
+            default_branch,
+            url,
+        });
+    }
+    out.sort_by(|a, b| {
+        let a_pref = a
+            .name_with_owner
+            .to_ascii_lowercase()
+            .ends_with("/agent-memory-backup");
+        let b_pref = b
+            .name_with_owner
+            .to_ascii_lowercase()
+            .ends_with("/agent-memory-backup");
+        b.is_private
+            .cmp(&a.is_private)
+            .then_with(|| b_pref.cmp(&a_pref))
+            .then_with(|| {
+                a.name_with_owner
+                    .to_ascii_lowercase()
+                    .cmp(&b.name_with_owner.to_ascii_lowercase())
+            })
+    });
+    Ok(out)
+}
+
+pub fn list_user_repos(limit: usize) -> Result<Vec<GitHubRepoItem>, AppError> {
+    let auth = run_gh(&["api", "user", "--jq", ".login"])?;
+    if !auth.success || auth.stdout.trim().is_empty() {
+        return Err(AppError::Config(
+            "GitHub CLI (gh) でログインしていません。ステップ 1 の「GitHub にログイン…」から認証してください".into(),
+        ));
+    }
+    let lim = limit.clamp(1, 100).to_string();
+    let out = run_gh(&[
+        "repo",
+        "list",
+        "--limit",
+        &lim,
+        "--json",
+        "nameWithOwner,isPrivate,description,defaultBranchRef,url",
+    ])?;
+    if !out.success {
+        let msg = if out.stderr.trim().is_empty() {
+            out.stdout.trim()
+        } else {
+            out.stderr.trim()
+        };
+        return Err(AppError::Io(format!(
+            "リポジトリ一覧の取得に失敗しました: {msg}"
+        )));
+    }
+    parse_repo_list_json(&out.stdout)
+}
+
+fn run_systemctl_user(args: &[&str]) -> Option<CmdOut> {
+    let mut cmd = Command::new("systemctl");
+    cmd.arg("--user");
+    cmd.args(args);
+    cmd.env("LC_ALL", "C");
+    cmd.output().ok().map(|out| CmdOut {
+        success: out.status.success(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
+pub fn check_watcher_service_state() -> WatcherServiceState {
+    if let Some(out) = run_systemctl_user(&["is-active", "agent-memory-github-backup.service"]) {
+        if out.success && out.stdout.trim() == "active" {
+            return WatcherServiceState::Active;
+        }
+    } else {
+        return WatcherServiceState::Unknown;
+    }
+
+    if let Some(out) = run_systemctl_user(&["is-active", "agent-memory-github-backup.path"]) {
+        if out.success && out.stdout.trim() == "active" {
+            return WatcherServiceState::PathWaiting;
+        }
+    }
+
+    if let Some(out) =
+        run_systemctl_user(&["list-unit-files", "agent-memory-github-backup.service"])
+    {
+        if out.stdout.contains("agent-memory-github-backup.service") {
+            return WatcherServiceState::Inactive;
+        }
+        if out.success {
+            return WatcherServiceState::NotInstalled;
+        }
+    }
+
+    WatcherServiceState::Unknown
 }
 
 pub fn create_private_repo(repo_name: &str, description: &str) -> Result<(String, String), AppError> {
@@ -3462,5 +3620,46 @@ mod tests {
         assert!(fs::read_to_string(dst.notes().join("restore-note.md"))
             .unwrap()
             .contains("リモートの本文です。"));
+    }
+
+    #[test]
+    fn parse_repo_list_sorts_private_and_default_name_first() {
+        let raw = r#"[
+            {"nameWithOwner":"alice/z-public","isPrivate":false,"description":"","defaultBranchRef":{"name":"main"},"url":"https://github.com/alice/z-public"},
+            {"nameWithOwner":"alice/private-notes","isPrivate":true,"description":"Notes","defaultBranchRef":null,"url":"https://github.com/alice/private-notes"},
+            {"nameWithOwner":"alice/agent-memory-backup","isPrivate":true,"description":"Backup","defaultBranchRef":{"name":"master"},"url":"https://github.com/alice/agent-memory-backup"},
+            {"nameWithOwner":"alice/agent-memory-backup-public","isPrivate":false,"description":"Pub","defaultBranchRef":{"name":"main"},"url":""}
+        ]"#;
+        let list = parse_repo_list_json(raw).unwrap();
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[0].name_with_owner, "alice/agent-memory-backup");
+        assert!(list[0].is_private);
+        assert_eq!(list[0].default_branch, "master");
+        assert_eq!(list[1].name_with_owner, "alice/private-notes");
+        assert_eq!(list[1].default_branch, "main");
+        assert!(!list[2].is_private);
+        assert!(!list[3].is_private);
+        assert_eq!(
+            list[2].url,
+            "https://github.com/alice/agent-memory-backup-public"
+        );
+    }
+
+    #[test]
+    fn repo_web_url_handles_slugs_ssh_https_and_local_paths() {
+        assert_eq!(
+            repo_web_url("octocat/agent-memory-backup").as_deref(),
+            Some("https://github.com/octocat/agent-memory-backup")
+        );
+        assert_eq!(
+            repo_web_url("git@github.com:octocat/agent-memory-backup.git").as_deref(),
+            Some("https://github.com/octocat/agent-memory-backup")
+        );
+        assert_eq!(
+            repo_web_url("https://github.com/octocat/agent-memory-backup.git").as_deref(),
+            Some("https://github.com/octocat/agent-memory-backup")
+        );
+        assert_eq!(repo_web_url("/tmp/bare-remote.git"), None);
+        assert_eq!(repo_web_url("file:///tmp/bare.git"), None);
     }
 }

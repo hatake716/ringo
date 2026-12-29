@@ -7,6 +7,7 @@ pub mod state;
 pub mod widget_preview;
 
 use gtk::prelude::*;
+use gtk::subclass::prelude::*;
 use notchnux_core::calendar::CalendarStore;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -77,13 +78,113 @@ struct ActiveIconDrag {
     active: bool,
 }
 
+type RubberbandPainter = Box<dyn Fn() -> Option<(f64, f64, f64, f64, [f64; 3])>>;
+
+mod rubberband_imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct GpuRubberbandOverlayPriv {
+        pub(super) painter: RefCell<Option<RubberbandPainter>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for GpuRubberbandOverlayPriv {
+        const NAME: &'static str = "RingoGpuRubberbandOverlay";
+        type Type = super::GpuRubberbandOverlay;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for GpuRubberbandOverlayPriv {
+        fn constructed(&self) {
+            self.parent_constructed();
+            let obj = self.obj();
+            obj.set_can_target(false);
+            obj.set_hexpand(true);
+            obj.set_vexpand(true);
+        }
+    }
+
+    impl WidgetImpl for GpuRubberbandOverlayPriv {
+        fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            (0, 0, -1, -1)
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            self.snapshot_for_dims(snapshot, obj.width(), obj.height());
+        }
+    }
+
+    impl GpuRubberbandOverlayPriv {
+        pub(super) fn snapshot_for_dims(&self, snapshot: &gtk::Snapshot, wi: i32, hi: i32) {
+            if wi <= 0 || hi <= 0 {
+                return;
+            }
+            let Ok(guard) = self.painter.try_borrow() else {
+                return;
+            };
+            let Some(ref f) = *guard else {
+                return;
+            };
+            let Some((x, y, w, h, [r, g, b])) = f() else {
+                return;
+            };
+            if w <= 2.0 || h <= 2.0 {
+                return;
+            }
+            let rect = gtk::graphene::Rect::new(
+                (x + 0.5) as f32,
+                (y + 0.5) as f32,
+                w as f32,
+                h as f32,
+            );
+            let rr = gtk::gsk::RoundedRect::from_rect(rect, 4.0);
+            let fill = gdk::RGBA::new(r as f32, g as f32, b as f32, 0.22);
+            let border = gdk::RGBA::new(r as f32, g as f32, b as f32, 0.85);
+            snapshot.push_rounded_clip(&rr);
+            snapshot.append_color(&fill, &rect);
+            snapshot.pop();
+            snapshot.append_border(&rr, &[1.0; 4], &[border; 4]);
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct GpuRubberbandOverlay(ObjectSubclass<rubberband_imp::GpuRubberbandOverlayPriv>)
+        @extends gtk::Widget;
+}
+
+impl Default for GpuRubberbandOverlay {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GpuRubberbandOverlay {
+    pub fn new() -> Self {
+        glib::Object::new()
+    }
+
+    pub fn set_painter<F>(&self, painter: F)
+    where
+        F: Fn() -> Option<(f64, f64, f64, f64, [f64; 3])> + 'static,
+    {
+        *self.imp().painter.borrow_mut() = Some(Box::new(painter));
+    }
+
+    pub(crate) fn snapshot_for_dims(&self, snapshot: &gtk::Snapshot, wi: i32, hi: i32) {
+        self.imp().snapshot_for_dims(snapshot, wi, hi);
+    }
+}
+
 struct MonitorHost {
     monitor: gdk::Monitor,
     monitor_index: usize,
     is_primary: bool,
     _window: gtk::ApplicationWindow,
     canvas: gtk::Fixed,
-    rubberband_area: gtk::DrawingArea,
+    rubberband_area: GpuRubberbandOverlay,
     mon_w: Cell<f64>,
     mon_h: Cell<f64>,
     dock_fixed: Cell<bool>,
@@ -815,7 +916,7 @@ impl DesktopManager {
         is_primary: bool,
         window: gtk::ApplicationWindow,
         canvas: gtk::Fixed,
-        rubberband_area: gtk::DrawingArea,
+        rubberband_area: GpuRubberbandOverlay,
         mon_w: f64,
         mon_h: f64,
         dock_fixed: bool,
@@ -840,27 +941,20 @@ impl DesktopManager {
             icon_drag: RefCell::new(None),
         });
 
-        // Draw rubberband marquee when dragging on empty desktop.
+        // Draw rubberband marquee when dragging on empty desktop via GPU GSK.
         {
-            let h_draw = host.clone();
-            let inner_draw = self.inner.clone();
-            rubberband_area.set_draw_func(move |_, cr, _w, _h| {
-                let rb_opt = h_draw.rubberband.try_borrow().ok().and_then(|g| *g);
-                if let Some(rb) = rb_opt {
-                    let x = rb.init_x.min(rb.cur_x);
-                    let y = rb.init_y.min(rb.cur_y);
-                    let w = (rb.cur_x - rb.init_x).abs();
-                    let h = (rb.cur_y - rb.init_y).abs();
-                    if w > 2.0 && h > 2.0 {
-                        let [r, g, b] = inner_draw.accent_rgb.get();
-                        crate::glass::rounded_rect_path(cr, x + 0.5, y + 0.5, w, h, 4.0);
-                        cr.set_source_rgba(r, g, b, 0.22);
-                        let _ = cr.fill_preserve();
-                        cr.set_line_width(1.0);
-                        cr.set_source_rgba(r, g, b, 0.85);
-                        let _ = cr.stroke();
-                    }
-                }
+            let h_draw = Rc::downgrade(&host);
+            let inner_draw = Rc::downgrade(&self.inner);
+            let rb_widget = host.rubberband_area.clone();
+            rb_widget.set_painter(move || {
+                let h = h_draw.upgrade()?;
+                let inner = inner_draw.upgrade()?;
+                let rb = h.rubberband.try_borrow().ok().and_then(|g| *g)?;
+                let x = rb.init_x.min(rb.cur_x);
+                let y = rb.init_y.min(rb.cur_y);
+                let w = (rb.cur_x - rb.init_x).abs();
+                let h = (rb.cur_y - rb.init_y).abs();
+                Some((x, y, w, h, inner.accent_rgb.get()))
             });
         }
 

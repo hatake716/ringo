@@ -7,7 +7,7 @@ use std::process::{Command, ExitCode, Stdio};
 
 #[cfg(test)]
 use serde::{Deserialize, Serialize};
-use web_launchers_rs::{RENDER_NODE_OVERRIDE, home_dir};
+use web_launchers_rs::{GPU_SMOOTH_SCROLL_FLAGS, RENDER_NODE_OVERRIDE, home_dir};
 
 const KINDLE_URL: &str = "https://read.amazon.co.jp";
 
@@ -99,7 +99,7 @@ fn retire_legacy_extension(home: &Path) -> bool {
 }
 
 fn build_command(chromium: &str, app_url: &str, extension: &str, home: &Path) -> Vec<String> {
-    vec![
+    let mut cmd = vec![
         chromium.to_string(),
         format!("--app={app_url}"),
         format!("--user-data-dir={}", data_root(home).display()),
@@ -115,7 +115,9 @@ fn build_command(chromium: &str, app_url: &str, extension: &str, home: &Path) ->
         "--accept-lang=ja-JP,ja,en-US,en".to_string(),
         "--ozone-platform-hint=auto".to_string(),
         RENDER_NODE_OVERRIDE.to_string(),
-    ]
+    ];
+    cmd.extend(GPU_SMOOTH_SCROLL_FLAGS.iter().map(|s| (*s).to_string()));
+    cmd
 }
 
 fn run_detached(command: &[String], home: &Path) -> std::io::Result<u32> {
@@ -243,6 +245,12 @@ mod tests {
         assert!(cmd.contains(&"--lang=ja-JP".to_string()));
         assert!(cmd.contains(&"--ozone-platform-hint=auto".to_string()));
         assert!(cmd.contains(&"--render-node-override=/dev/dri/by-path/pci-0000:06:00.0-render".to_string()));
+        for flag in GPU_SMOOTH_SCROLL_FLAGS {
+            assert!(
+                cmd.contains(&(*flag).to_string()),
+                "missing GPU/smooth-scroll flag {flag} in kindle cmd"
+            );
+        }
     }
 
     #[test]

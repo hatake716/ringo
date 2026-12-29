@@ -8,6 +8,7 @@
 use chrono::{Datelike, Local, Timelike, Utc};
 use gdk::prelude::*;
 use gtk::prelude::*;
+use gtk::subclass::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use notchnux_core::calendar::{format_event_time, CalendarStore, CalendarSyncState};
 use notchnux_core::config::{blur_preset, ConfigStore, WeatherLocation};
@@ -23,7 +24,7 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::glass::GlassBackdropCache;
+use crate::glass::{make_notch_glass_backdrop, GlassBackdropCache, GlassBackdropPaint, GpuGlassBackdrop};
 use crate::ipc_client::IpcClient;
 use crate::panel::weekday_ja_short;
 use crate::sysinfo::{self, MediaCmd};
@@ -375,12 +376,113 @@ fn marquee_slice(full: &str, offset: usize, width: usize) -> String {
     (0..width).map(|i| ring[(start + i) % len]).collect()
 }
 
+mod eq_imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct GpuNotchEqWidgetPriv {
+        pub(super) playing: RefCell<Option<Rc<Cell<bool>>>>,
+        pub(super) phase: RefCell<Option<Rc<Cell<f64>>>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for GpuNotchEqWidgetPriv {
+        const NAME: &'static str = "RingoGpuNotchEqWidget";
+        type Type = super::GpuNotchEqWidget;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for GpuNotchEqWidgetPriv {
+        fn constructed(&self) {
+            self.parent_constructed();
+            let obj = self.obj();
+            obj.set_can_target(false);
+            obj.set_valign(gtk::Align::Center);
+        }
+    }
+
+    impl WidgetImpl for GpuNotchEqWidgetPriv {
+        fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            match orientation {
+                gtk::Orientation::Horizontal => (14, 14, -1, -1),
+                gtk::Orientation::Vertical => (12, 12, -1, -1),
+                _ => (0, 0, -1, -1),
+            }
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            self.snapshot_for_dims(snapshot, obj.width(), obj.height());
+        }
+    }
+
+    impl GpuNotchEqWidgetPriv {
+        pub(super) fn snapshot_for_dims(&self, snapshot: &gtk::Snapshot, wi: i32, hi: i32) {
+            if wi <= 0 || hi <= 0 {
+                return;
+            }
+            let playing = self
+                .playing
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| p.get());
+            let t = self.phase.borrow().as_ref().map(|p| p.get()).unwrap_or(0.0);
+            let base = self.obj().color();
+            let rgba = gdk::RGBA::new(
+                base.red(),
+                base.green(),
+                base.blue(),
+                if playing { 0.96 } else { 0.55 },
+            );
+            let wf = wi as f64;
+            let hf = hi as f64;
+            for i in 0..3 {
+                let amp = if playing {
+                    let phase = t + i as f64 * 1.9;
+                    (0.28 + 0.68 * (0.5 + 0.5 * phase.sin())).clamp(0.22, 0.96)
+                } else {
+                    [0.36, 0.52, 0.30][i]
+                };
+                let bh = (hf * amp).max(2.5) as f32;
+                let bx = (i as f64 * (wf / 3.0) + 1.0) as f32;
+                let by = (hf as f32) - bh;
+                let r = gtk::graphene::Rect::new(bx, by, 2.5, bh);
+                let rr = gtk::gsk::RoundedRect::from_rect(r, 1.0);
+                snapshot.push_rounded_clip(&rr);
+                snapshot.append_color(&rgba, &r);
+                snapshot.pop();
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct GpuNotchEqWidget(ObjectSubclass<eq_imp::GpuNotchEqWidgetPriv>)
+        @extends gtk::Widget;
+}
+
+impl GpuNotchEqWidget {
+    pub(crate) fn new(playing: Rc<Cell<bool>>, phase: Rc<Cell<f64>>) -> Self {
+        let w: Self = glib::Object::new();
+        *w.imp().playing.borrow_mut() = Some(playing);
+        *w.imp().phase.borrow_mut() = Some(phase);
+        w.add_css_class("ringo-notch-accent");
+        w.set_size_request(14, 12);
+        w.set_valign(gtk::Align::Center);
+        w
+    }
+
+    pub(crate) fn snapshot_for_dims(&self, snapshot: &gtk::Snapshot, wi: i32, hi: i32) {
+        self.imp().snapshot_for_dims(snapshot, wi, hi);
+    }
+}
+
 #[derive(Clone)]
 struct NotchControls {
     window: gtk::ApplicationWindow,
     wrap: gtk::Box,
     island: gtk::Box,
-    blur_backdrop: gtk::DrawingArea,
+    blur_backdrop: GpuGlassBackdrop,
     dash: gtk::Box,
     peek_box: gtk::Box,
     notif_box: gtk::Box,
@@ -631,11 +733,7 @@ impl NotchWindow {
         island_overlay.set_halign(gtk::Align::Center);
         island_overlay.set_valign(gtk::Align::Start);
 
-        let blur_backdrop = gtk::DrawingArea::new();
-        blur_backdrop.set_can_target(false);
-        blur_backdrop.set_hexpand(true);
-        blur_backdrop.set_vexpand(true);
-        {
+        let blur_backdrop = {
             let cfg_bd = Rc::clone(&config);
             let exp_bd = Rc::clone(&expanded);
             let peek_bd = Rc::clone(&peeking);
@@ -643,17 +741,15 @@ impl NotchWindow {
             let dims_bd = Rc::clone(&mon_dims);
             let cache_col = blur_collapsed;
             let cache_exp = blur_expanded;
-            blur_backdrop.set_draw_func(move |_da, cr, w, h| {
+            make_notch_glass_backdrop(move |wf, _hf| {
                 if hc_bd.get() {
-                    return;
+                    return None;
                 }
                 let blur = cfg_bd.borrow().blur();
                 if !blur.enabled {
-                    return;
+                    return None;
                 }
                 let preset = blur_preset(&blur.preset);
-                let wf = w as f64;
-                let hf = h as f64;
                 let (mw, mh) = dims_bd.get();
                 let is_large = exp_bd.get() || peek_bd.get();
                 let radius = if exp_bd.get() {
@@ -665,9 +761,21 @@ impl NotchWindow {
                 };
                 let sx = (mw - wf) * 0.5;
                 let cache = if is_large { &cache_exp } else { &cache_col };
-                cache.paint_notch_region(cr, wf, hf, sx, 0.0, mw, mh, radius, preset.brightness);
-            });
-        }
+                let (tex, tex_w, tex_h) = cache.gpu_texture()?;
+                Some(GlassBackdropPaint {
+                    tex,
+                    tex_w,
+                    tex_h,
+                    sx,
+                    sy: 0.0,
+                    mw,
+                    mh,
+                    top_radius: 0.0,
+                    bottom_radius: radius,
+                    brightness: preset.brightness,
+                })
+            })
+        };
 
         let island = gtk::Box::new(gtk::Orientation::Vertical, 0);
         island.add_css_class("ringo-notch-island");
@@ -691,41 +799,7 @@ impl NotchWindow {
 
         let eq_playing = Rc::new(Cell::new(false));
         let eq_phase = Rc::new(Cell::new(0.0_f64));
-        let eq_area = gtk::DrawingArea::new();
-        eq_area.add_css_class("ringo-notch-accent");
-        eq_area.set_content_width(14);
-        eq_area.set_content_height(12);
-        eq_area.set_valign(gtk::Align::Center);
-        {
-            let ph = Rc::clone(&eq_phase);
-            let pl = Rc::clone(&eq_playing);
-            eq_area.set_draw_func(move |widget, cr, w, h| {
-                let color = widget.color();
-                let wf = w as f64;
-                let hf = h as f64;
-                let playing = pl.get();
-                let t = ph.get();
-                cr.set_source_rgba(
-                    color.red() as f64,
-                    color.green() as f64,
-                    color.blue() as f64,
-                    if playing { 0.96 } else { 0.55 },
-                );
-                for i in 0..3 {
-                    let amp = if playing {
-                        let phase = t + i as f64 * 1.9;
-                        (0.28 + 0.68 * (0.5 + 0.5 * phase.sin())).clamp(0.22, 0.96)
-                    } else {
-                        [0.36, 0.52, 0.30][i]
-                    };
-                    let bh = (hf * amp).max(2.5);
-                    let bx = i as f64 * (wf / 3.0) + 1.0;
-                    let by = hf - bh;
-                    cr.rectangle(bx, by, 2.5, bh);
-                    let _ = cr.fill();
-                }
-            });
-        }
+        let eq_area = GpuNotchEqWidget::new(Rc::clone(&eq_playing), Rc::clone(&eq_phase));
         {
             let weak_eq = eq_area.downgrade();
             let weak_win_eq = window.downgrade();
@@ -986,6 +1060,8 @@ impl NotchWindow {
 
         let tab_scroll = gtk::ScrolledWindow::new();
         tab_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
+        tab_scroll.set_kinetic_scrolling(true);
+        tab_scroll.set_overlay_scrolling(true);
         tab_scroll.set_hexpand(true);
         tab_scroll.set_propagate_natural_height(true);
 
@@ -1482,6 +1558,8 @@ impl NotchWindow {
         notif_scroll.set_max_content_height(notification_scroll_max_height(init_h));
         notif_scroll.set_propagate_natural_height(true);
         notif_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        notif_scroll.set_kinetic_scrolling(true);
+        notif_scroll.set_overlay_scrolling(true);
         let notif_list = gtk::Box::new(gtk::Orientation::Vertical, 6);
         notif_scroll.set_child(Some(&notif_list));
         notif_card.append(&notif_scroll);

@@ -7,6 +7,7 @@
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Weekday};
 use gtk::prelude::*;
+use gtk::subclass::prelude::*;
 use notchnux_core::calendar::{
     format_event_time, CalendarEvent, CalendarStore, CalendarSyncState,
 };
@@ -278,46 +279,241 @@ fn build_event_tooltip(ev: &CalendarEvent) -> String {
     lines.join("\n")
 }
 
+mod cal_gpu_imp {
+    use super::*;
+
+    pub struct GpuCalDotWidgetPriv {
+        pub(super) colors: RefCell<Vec<Option<String>>>,
+        pub(super) on_filled_pill: Cell<bool>,
+        pub(super) single_color: RefCell<Option<String>>,
+        pub(super) render_style: RefCell<Option<Rc<Cell<WidgetRenderStyle>>>>,
+    }
+
+    impl Default for GpuCalDotWidgetPriv {
+        fn default() -> Self {
+            Self {
+                colors: RefCell::new(Vec::new()),
+                on_filled_pill: Cell::new(false),
+                single_color: RefCell::new(None),
+                render_style: RefCell::new(None),
+            }
+        }
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for GpuCalDotWidgetPriv {
+        const NAME: &'static str = "RingoGpuCalDotWidget";
+        type Type = super::GpuCalDotWidget;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for GpuCalDotWidgetPriv {
+        fn constructed(&self) {
+            self.parent_constructed();
+            self.obj().set_can_target(false);
+        }
+    }
+
+    impl WidgetImpl for GpuCalDotWidgetPriv {
+        fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            let is_single = self.single_color.borrow().is_some();
+            if is_single {
+                (6, 6, -1, -1)
+            } else {
+                match orientation {
+                    gtk::Orientation::Horizontal => (14, 14, -1, -1),
+                    gtk::Orientation::Vertical => (3, 3, -1, -1),
+                    _ => (0, 0, -1, -1),
+                }
+            }
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            let wi = obj.width();
+            let hi = obj.height();
+            if wi <= 0 || hi <= 0 {
+                return;
+            }
+            let Some(st) = self.render_style.borrow().as_ref().map(|r| r.get()) else {
+                return;
+            };
+            let wf = wi as f64;
+            let hf = hi as f64;
+
+            if let Some(ref hex) = *self.single_color.borrow() {
+                let (r, g, b) = parse_event_color_rgb(Some(hex.as_str()), st.accent_rgb);
+                let rgba = gdk::RGBA::new(r as f32, g as f32, b as f32, 0.96);
+                if st.pixel_art {
+                    snapshot.append_color(
+                        &rgba,
+                        &gtk::graphene::Rect::new(
+                            1.0,
+                            1.0,
+                            (wf - 2.0).max(3.0) as f32,
+                            (hf - 2.0).max(3.0) as f32,
+                        ),
+                    );
+                } else {
+                    let pb = gtk::gsk::PathBuilder::new();
+                    pb.add_circle(
+                        &gtk::graphene::Point::new((wf * 0.5) as f32, (hf * 0.5) as f32),
+                        2.5,
+                    );
+                    snapshot.append_fill(&pb.to_path(), gtk::gsk::FillRule::Winding, &rgba);
+                }
+                return;
+            }
+
+            let colors = self.colors.borrow();
+            if colors.is_empty() {
+                return;
+            }
+            let on_filled_pill = self.on_filled_pill.get();
+            let count = colors.len().min(3);
+            let step = 4.0;
+            let total_w = (count as f64) * 2.5 + ((count.saturating_sub(1)) as f64) * 1.5;
+            let start_x = ((wf - total_w) * 0.5).max(0.0);
+            let cy = (hf * 0.5).max(1.0);
+            for (idx, hex_opt) in colors.iter().take(3).enumerate() {
+                let (r, g, b) = if on_filled_pill {
+                    (1.0, 1.0, 1.0)
+                } else {
+                    parse_event_color_rgb(hex_opt.as_deref(), st.accent_rgb)
+                };
+                let rgba = gdk::RGBA::new(r as f32, g as f32, b as f32, 0.96);
+                let x = start_x + (idx as f64) * step;
+                if st.pixel_art {
+                    snapshot.append_color(
+                        &rgba,
+                        &gtk::graphene::Rect::new(
+                            x.floor() as f32,
+                            (cy - 1.0).floor().max(0.0) as f32,
+                            2.0,
+                            2.0,
+                        ),
+                    );
+                } else {
+                    let pb = gtk::gsk::PathBuilder::new();
+                    pb.add_circle(&gtk::graphene::Point::new((x + 1.25) as f32, cy as f32), 1.25);
+                    snapshot.append_fill(&pb.to_path(), gtk::gsk::FillRule::Winding, &rgba);
+                }
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub struct GpuCalBarWidgetPriv {
+        pub(super) color_hex: RefCell<Option<String>>,
+        pub(super) render_style: RefCell<Option<Rc<Cell<WidgetRenderStyle>>>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for GpuCalBarWidgetPriv {
+        const NAME: &'static str = "RingoGpuCalBarWidget";
+        type Type = super::GpuCalBarWidget;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for GpuCalBarWidgetPriv {
+        fn constructed(&self) {
+            self.parent_constructed();
+            self.obj().set_can_target(false);
+        }
+    }
+
+    impl WidgetImpl for GpuCalBarWidgetPriv {
+        fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            match orientation {
+                gtk::Orientation::Horizontal => (3, 3, -1, -1),
+                gtk::Orientation::Vertical => (14, 14, -1, -1),
+                _ => (0, 0, -1, -1),
+            }
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            let wi = obj.width();
+            let hi = obj.height();
+            if wi <= 0 || hi <= 0 {
+                return;
+            }
+            let Some(st) = self.render_style.borrow().as_ref().map(|r| r.get()) else {
+                return;
+            };
+            let hex = self.color_hex.borrow();
+            let (r, g, b) = parse_event_color_rgb(hex.as_deref(), st.accent_rgb);
+            let rgba = gdk::RGBA::new(r as f32, g as f32, b as f32, 0.96);
+            let wf = (wi as f32).max(2.0);
+            let hf = (hi as f32).max(8.0);
+            let bar_r = gtk::graphene::Rect::new(0.0, 1.0, wf, (hf - 2.0).max(2.0));
+            if st.pixel_art {
+                snapshot.append_color(&rgba, &bar_r);
+            } else {
+                let rad = (wf * 0.5).min(1.5);
+                let rr = gtk::gsk::RoundedRect::from_rect(bar_r, rad);
+                snapshot.push_rounded_clip(&rr);
+                snapshot.append_color(&rgba, &bar_r);
+                snapshot.pop();
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct GpuCalDotWidget(ObjectSubclass<cal_gpu_imp::GpuCalDotWidgetPriv>)
+        @extends gtk::Widget;
+}
+
+impl GpuCalDotWidget {
+    fn new_multi(
+        colors: Vec<Option<String>>,
+        on_filled_pill: bool,
+        render_style: Rc<Cell<WidgetRenderStyle>>,
+    ) -> Self {
+        let w: Self = glib::Object::new();
+        *w.imp().colors.borrow_mut() = colors;
+        w.imp().on_filled_pill.set(on_filled_pill);
+        *w.imp().render_style.borrow_mut() = Some(render_style);
+        w.set_size_request(14, 3);
+        w.set_halign(gtk::Align::Center);
+        w.set_valign(gtk::Align::End);
+        w.set_margin_bottom(1);
+        w
+    }
+
+    fn new_single(hex: String, render_style: Rc<Cell<WidgetRenderStyle>>) -> Self {
+        let w: Self = glib::Object::new();
+        *w.imp().single_color.borrow_mut() = Some(hex);
+        *w.imp().render_style.borrow_mut() = Some(render_style);
+        w.set_size_request(6, 6);
+        w.set_valign(gtk::Align::Center);
+        w
+    }
+}
+
+glib::wrapper! {
+    pub struct GpuCalBarWidget(ObjectSubclass<cal_gpu_imp::GpuCalBarWidgetPriv>)
+        @extends gtk::Widget;
+}
+
+impl GpuCalBarWidget {
+    fn new(color_hex: Option<String>, render_style: Rc<Cell<WidgetRenderStyle>>) -> Self {
+        let w: Self = glib::Object::new();
+        *w.imp().color_hex.borrow_mut() = color_hex;
+        *w.imp().render_style.borrow_mut() = Some(render_style);
+        w.set_size_request(3, 14);
+        w.set_vexpand(true);
+        w
+    }
+}
+
 fn build_day_dots_overlay(
     colors: Vec<Option<String>>,
     on_filled_pill: bool,
     render_style: Rc<Cell<WidgetRenderStyle>>,
-) -> gtk::DrawingArea {
-    let area = gtk::DrawingArea::new();
-    area.set_can_target(false);
-    area.set_content_width(14);
-    area.set_content_height(3);
-    area.set_halign(gtk::Align::Center);
-    area.set_valign(gtk::Align::End);
-    area.set_margin_bottom(1);
-    area.set_draw_func(move |_da, cr, w, h| {
-        if colors.is_empty() {
-            return;
-        }
-        let st = render_style.get();
-        let count = colors.len().min(3);
-        let step = 4.0;
-        let total_w = (count as f64) * 2.5 + ((count.saturating_sub(1)) as f64) * 1.5;
-        let start_x = ((w as f64 - total_w) * 0.5).max(0.0);
-        let cy = (h as f64 * 0.5).max(1.0);
-        for (idx, hex_opt) in colors.iter().take(3).enumerate() {
-            let (r, g, b) = if on_filled_pill {
-                (1.0, 1.0, 1.0)
-            } else {
-                parse_event_color_rgb(hex_opt.as_deref(), st.accent_rgb)
-            };
-            cr.set_source_rgba(r, g, b, 0.96);
-            let x = start_x + (idx as f64) * step;
-            if st.pixel_art {
-                cr.rectangle(x.floor(), (cy - 1.0).floor().max(0.0), 2.0, 2.0);
-                let _ = cr.fill();
-            } else {
-                cr.arc(x + 1.25, cy, 1.25, 0.0, 2.0 * std::f64::consts::PI);
-                let _ = cr.fill();
-            }
-        }
-    });
-    area
+) -> GpuCalDotWidget {
+    GpuCalDotWidget::new_multi(colors, on_filled_pill, render_style)
 }
 
 fn build_calendar_grid_with_markers(
@@ -475,26 +671,7 @@ fn build_event_row(
     let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     hbox.set_hexpand(true);
 
-    let bar = gtk::DrawingArea::new();
-    bar.set_content_width(3);
-    bar.set_content_height(14);
-    bar.set_vexpand(true);
-    let ev_color = ev.color.clone();
-    let rs_bar = Rc::clone(&render_style);
-    bar.set_draw_func(move |_da, cr, w, h| {
-        let st = rs_bar.get();
-        let (r, g, b) = parse_event_color_rgb(ev_color.as_deref(), st.accent_rgb);
-        cr.set_source_rgba(r, g, b, 0.96);
-        let wf = (w as f64).max(2.0);
-        let hf = (h as f64).max(8.0);
-        if st.pixel_art {
-            cr.rectangle(0.0, 1.0, wf, (hf - 2.0).max(2.0));
-        } else {
-            let rad = (wf * 0.5).min(1.5);
-            crate::glass::rounded_rect_path(cr, 0.0, 1.0, wf, (hf - 2.0).max(2.0), rad);
-        }
-        let _ = cr.fill();
-    });
+    let bar = GpuCalBarWidget::new(ev.color.clone(), Rc::clone(&render_style));
 
     let body = gtk::Box::new(gtk::Orientation::Vertical, 1);
     body.set_hexpand(true);
@@ -731,6 +908,8 @@ fn build_schedule_list(
 fn make_non_propagating_scroll(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
     let scroll = gtk::ScrolledWindow::new();
     scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroll.set_kinetic_scrolling(true);
+    scroll.set_overlay_scrolling(true);
     scroll.set_propagate_natural_width(false);
     scroll.set_propagate_natural_height(false);
     scroll.set_min_content_width(0);
@@ -847,22 +1026,7 @@ fn build_small_strip_button(
     row.set_hexpand(true);
 
     if let Some(hex) = summary.color.clone() {
-        let dot = gtk::DrawingArea::new();
-        dot.set_content_width(6);
-        dot.set_content_height(6);
-        dot.set_valign(gtk::Align::Center);
-        let rs_dot = Rc::clone(&render_style);
-        dot.set_draw_func(move |_da, cr, w, h| {
-            let st = rs_dot.get();
-            let (r, g, b) = parse_event_color_rgb(Some(&hex), st.accent_rgb);
-            cr.set_source_rgba(r, g, b, 0.96);
-            if st.pixel_art {
-                cr.rectangle(1.0, 1.0, (w as f64 - 2.0).max(3.0), (h as f64 - 2.0).max(3.0));
-            } else {
-                cr.arc(w as f64 * 0.5, h as f64 * 0.5, 2.5, 0.0, 2.0 * std::f64::consts::PI);
-            }
-            let _ = cr.fill();
-        });
+        let dot = GpuCalDotWidget::new_single(hex, Rc::clone(&render_style));
         row.append(&dot);
     }
 
@@ -1465,28 +1629,7 @@ pub(crate) fn populate_calendar_preview_card(
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
             row.set_hexpand(true);
             if let Some(hex) = summary.color.clone() {
-                let dot = gtk::DrawingArea::new();
-                dot.set_content_width(6);
-                dot.set_content_height(6);
-                dot.set_valign(gtk::Align::Center);
-                let rs_dot = Rc::clone(&render_style);
-                dot.set_draw_func(move |_da, cr, w, h| {
-                    let st = rs_dot.get();
-                    let (r, g, b) = parse_event_color_rgb(Some(&hex), st.accent_rgb);
-                    cr.set_source_rgba(r, g, b, 0.96);
-                    if st.pixel_art {
-                        cr.rectangle(1.0, 1.0, (w as f64 - 2.0).max(3.0), (h as f64 - 2.0).max(3.0));
-                    } else {
-                        cr.arc(
-                            w as f64 * 0.5,
-                            h as f64 * 0.5,
-                            2.5,
-                            0.0,
-                            2.0 * std::f64::consts::PI,
-                        );
-                    }
-                    let _ = cr.fill();
-                });
+                let dot = GpuCalDotWidget::new_single(hex, Rc::clone(&render_style));
                 row.append(&dot);
             }
             let lbl = gtk::Label::new(Some(&summary.text));

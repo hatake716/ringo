@@ -1967,7 +1967,7 @@ impl BuildScheduler {
             enum LookupState {
                 GenMismatch,
                 CachedBits(Vec<(u32, u64)>),
-                NeedRefs(Vec<StorePath>),
+                NeedRefs(u32, Vec<StorePath>),
                 Missing,
             }
             let cached = {
@@ -1978,7 +1978,7 @@ impl BuildScheduler {
                     if let Some(ref bits) = cc.closures[id as usize] {
                         LookupState::CachedBits(bits.clone())
                     } else {
-                        LookupState::NeedRefs(cc.nodes[id as usize].references.clone())
+                        LookupState::NeedRefs(id, cc.nodes[id as usize].references.clone())
                     }
                 } else {
                     LookupState::Missing
@@ -1993,7 +1993,8 @@ impl BuildScheduler {
                 LookupState::CachedBits(bits) => {
                     ClosureCache::sparse_union(&mut combined_bits, &bits);
                 }
-                LookupState::NeedRefs(refs) => {
+                LookupState::NeedRefs(id, refs) => {
+                    ClosureCache::sparse_insert(&mut combined_bits, id);
                     need_compute.push(sp);
                     for r in refs {
                         if seen.insert(r.clone()) {
@@ -2046,11 +2047,14 @@ impl BuildScheduler {
             if cc.generation != start_gen {
                 false
             } else {
+                let mut all_ok = true;
                 for sp in &need_compute {
                     let Some(&id) = cc.index.get(sp) else {
-                        continue;
+                        all_ok = false;
+                        break;
                     };
-                    if cc.closures[id as usize].is_some() {
+                    if let Some(ref pre) = cc.closures[id as usize] {
+                        ClosureCache::sparse_union(&mut combined_bits, pre);
                         continue;
                     }
                     // Compute transitive closure via iterative BFS over cached nodes only.
@@ -2060,6 +2064,7 @@ impl BuildScheduler {
                     vis.insert(id);
                     q.push_back(id);
                     ClosureCache::sparse_insert(&mut local_bits, id);
+                    let mut complete = true;
                     while let Some(cur) = q.pop_front() {
                         if cur != id
                             && let Some(ref pre) = cc.closures[cur as usize]
@@ -2069,27 +2074,48 @@ impl BuildScheduler {
                         }
                         let refs = cc.nodes[cur as usize].references.clone();
                         for r in refs {
-                            if let Some(&rid) = cc.index.get(&r)
-                                && vis.insert(rid)
-                            {
-                                ClosureCache::sparse_insert(&mut local_bits, rid);
-                                q.push_back(rid);
+                            if let Some(&rid) = cc.index.get(&r) {
+                                if vis.insert(rid) {
+                                    ClosureCache::sparse_insert(&mut local_bits, rid);
+                                    q.push_back(rid);
+                                }
+                            } else {
+                                complete = false;
+                                break;
                             }
                         }
+                        if !complete {
+                            break;
+                        }
+                    }
+                    if !complete {
+                        all_ok = false;
+                        break;
                     }
                     ClosureCache::sparse_union(&mut combined_bits, &local_bits);
                     cc.closures[id as usize] = Some(local_bits);
                 }
 
-                ClosureCache::sparse_for_each(&combined_bits, |id| {
-                    if let Some(meta) = cc.nodes.get(id as usize) {
-                        resolved_inputs.insert(meta.store_path.clone(), meta.clone());
-                    }
-                });
-                true
+                if all_ok {
+                    ClosureCache::sparse_for_each(&combined_bits, |id| {
+                        if let Some(meta) = cc.nodes.get(id as usize) {
+                            resolved_inputs.insert(meta.store_path.clone(), meta.clone());
+                        }
+                    });
+                }
+                all_ok
             }
         };
         if !gen_ok {
+            return self
+                .collect_input_closure_metadata_uncached(direct_inputs)
+                .await;
+        }
+
+        if !direct_inputs
+            .iter()
+            .all(|sp| resolved_inputs.contains_key(sp))
+        {
             return self
                 .collect_input_closure_metadata_uncached(direct_inputs)
                 .await;
@@ -2742,6 +2768,190 @@ mod tests {
         assert!(closure.contains_key(&path_a));
         assert!(closure.contains_key(&path_b));
         assert!(closure.contains_key(&path_c));
+    }
+
+    #[tokio::test]
+    async fn test_collect_input_closure_metadata_need_refs_unions_concurrent_closure() {
+        let (scheduler, _known_paths) = setup_scheduler(Arc::new(MockBuildService::new())).await;
+
+        let path_c = StorePath::from_bytes(b"00000000000000000000000000000000-c").unwrap();
+        let path_b = StorePath::from_bytes(b"11111111111111111111111111111111-b").unwrap();
+        let path_a = StorePath::from_bytes(b"22222222222222222222222222222222-a").unwrap();
+        let dir_digest = Directory::default().digest();
+
+        let make_info = |sp: &StorePath, refs: Vec<StorePath>| PathInfo {
+            store_path: sp.clone(),
+            node: Node::Directory {
+                digest: dir_digest.clone(),
+                size: 0,
+            },
+            references: refs,
+            nar_size: 0,
+            nar_sha256: [0; 32],
+            signatures: vec![],
+            deriver: None,
+            ca: None,
+        };
+
+        let info_c = make_info(&path_c, vec![]);
+        let info_b = make_info(&path_b, vec![path_c.clone()]);
+        let info_a = make_info(&path_a, vec![path_b.clone()]);
+        scheduler.path_info_service.put(info_c.clone()).await.unwrap();
+        scheduler.path_info_service.put(info_b.clone()).await.unwrap();
+        scheduler.path_info_service.put(info_a.clone()).await.unwrap();
+
+        // Scenario 1: Node A is indexed without a finalized closure while B already has its closure,
+        // and B's transitive dep C was previously computed into B's cached bitset.
+        {
+            let mut cc = scheduler.closure_cache.lock();
+            let id_c = cc.get_or_insert_node(info_c.metadata());
+            let id_b = cc.get_or_insert_node(info_b.metadata());
+            let _id_a = cc.get_or_insert_node(info_a.metadata());
+            let mut bits_c = Vec::new();
+            ClosureCache::sparse_insert(&mut bits_c, id_c);
+            cc.closures[id_c as usize] = Some(bits_c);
+            let mut bits_b = Vec::new();
+            ClosureCache::sparse_insert(&mut bits_b, id_b);
+            ClosureCache::sparse_insert(&mut bits_b, id_c);
+            cc.closures[id_b as usize] = Some(bits_b);
+            // Leave A with closures[id_a] == None -> NeedRefs!
+        }
+
+        let closure = scheduler
+            .collect_input_closure_metadata(std::slice::from_ref(&path_a))
+            .await
+            .unwrap();
+        assert_eq!(closure.len(), 3);
+        assert!(closure.contains_key(&path_a));
+        assert!(closure.contains_key(&path_b));
+        assert!(closure.contains_key(&path_c));
+
+        // Scenario 2: Stress 16 concurrent overlapping DAG closure resolutions.
+        let (stress_sched, _) = setup_scheduler(Arc::new(MockBuildService::new())).await;
+        let mut chain: Vec<StorePath> = Vec::new();
+        for i in 0..24u8 {
+            let tag = format!("{:032}-node-{i}", i + 10);
+            let sp = StorePath::from_bytes(tag.as_bytes()).unwrap();
+            let refs = if i == 0 {
+                vec![]
+            } else if i < 3 {
+                vec![chain[(i - 1) as usize].clone()]
+            } else {
+                vec![
+                    chain[(i - 1) as usize].clone(),
+                    chain[(i - 3) as usize].clone(),
+                ]
+            };
+            stress_sched
+                .path_info_service
+                .put(make_info(&sp, refs))
+                .await
+                .unwrap();
+            chain.push(sp);
+        }
+
+        let mut handles = Vec::new();
+        for task_idx in 0..16usize {
+            let s = Arc::clone(&stress_sched);
+            let expected_chain = chain.clone();
+            let inputs: Vec<StorePath> = expected_chain
+                .iter()
+                .rev()
+                .take(1 + (task_idx % 6))
+                .cloned()
+                .collect();
+            handles.push(tokio::spawn(async move {
+                let res = s.collect_input_closure_metadata(&inputs).await.unwrap();
+                assert_eq!(
+                    res.len(),
+                    expected_chain.len(),
+                    "concurrent closure task {task_idx} dropped paths"
+                );
+                for sp in &expected_chain {
+                    assert!(res.contains_key(sp));
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_collect_input_closure_metadata_incomplete_index_does_not_poison_cache() {
+        let (scheduler, _known_paths) = setup_scheduler(Arc::new(MockBuildService::new())).await;
+
+        let path_b = StorePath::from_bytes(b"11111111111111111111111111111111-b").unwrap();
+        let path_a = StorePath::from_bytes(b"22222222222222222222222222222222-a").unwrap();
+        let path_x = StorePath::from_bytes(b"33333333333333333333333333333333-x").unwrap();
+        let dir_digest = Directory::default().digest();
+
+        let make_info = |sp: &StorePath, refs: Vec<StorePath>| PathInfo {
+            store_path: sp.clone(),
+            node: Node::Directory {
+                digest: dir_digest.clone(),
+                size: 0,
+            },
+            references: refs,
+            nar_size: 0,
+            nar_sha256: [0; 32],
+            signatures: vec![],
+            deriver: None,
+            ca: None,
+        };
+
+        let info_b = make_info(&path_b, vec![]);
+        let info_a = make_info(&path_a, vec![path_b.clone()]);
+        let info_x = make_info(&path_x, vec![]);
+        scheduler.path_info_service.put(info_b.clone()).await.unwrap();
+        scheduler.path_info_service.put(info_a.clone()).await.unwrap();
+        scheduler.path_info_service.put(info_x.clone()).await.unwrap();
+
+        // Simulate a partial cache state where A is indexed without B in `cc.index`.
+        {
+            let mut cc = scheduler.closure_cache.lock();
+            cc.get_or_insert_node(info_a.metadata());
+        }
+
+        // First call resolves A -> B (and inserts B via BFS queue).
+        let res1 = scheduler
+            .collect_input_closure_metadata(std::slice::from_ref(&path_a))
+            .await
+            .unwrap();
+        assert_eq!(res1.len(), 2);
+        assert!(res1.contains_key(&path_a));
+        assert!(res1.contains_key(&path_b));
+
+        // Now force an un-indexed reference via an inconsistent cache node and verify
+        // a truncated closure is NOT written into `cc.closures`:
+        {
+            let mut cc = scheduler.closure_cache.lock();
+            cc.nodes.clear();
+            cc.index.clear();
+            cc.closures.clear();
+            let mut broken_x_meta = info_x.metadata();
+            broken_x_meta.references = vec![path_b.clone()];
+            let id_x = cc.get_or_insert_node(broken_x_meta);
+            assert_eq!(cc.closures[id_x as usize], None);
+        }
+        let res2 = scheduler
+            .collect_input_closure_metadata(std::slice::from_ref(&path_x))
+            .await
+            .unwrap();
+        assert!(res2.contains_key(&path_x));
+        assert!(res2.contains_key(&path_b));
+        {
+            let cc = scheduler.closure_cache.lock();
+            let id_x = cc.index[&path_x];
+            let cached_len = cc.closures[id_x as usize]
+                .as_ref()
+                .map(|bits| {
+                    let mut count = 0usize;
+                    ClosureCache::sparse_for_each(bits, |_| count += 1);
+                    count
+                });
+            assert_eq!(cached_len, Some(2));
+        }
     }
 
     #[tokio::test]

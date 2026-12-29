@@ -210,6 +210,7 @@ stdenv.mkDerivation (finalAttrs: {
       --run 'node=/dev/dri/by-path/pci-0000:06:00.0-render; if [ -c "$node" ]; then set -- "--render-node-override=$node" "$@"; fi' \
       --prefix XDG_DATA_DIRS : "$GSETTINGS_SCHEMAS_PATH" \
       --suffix PATH : ${lib.makeBinPath [ xdg-utils qemu_kvm bubblewrap socat openssh ]} \
+      --add-flags "--enable-gpu-rasterization --enable-smooth-scrolling --ignore-gpu-blocklist" \
       --add-flags "\''${NIXOS_OZONE_WL:+\''${WAYLAND_DISPLAY:+--ozone-platform-hint=auto --enable-features=WaylandWindowDecorations --enable-wayland-ime=true}}"
 
     # .desktop の Exec を絶対パスへ (メインエントリと Desktop Action の両方)

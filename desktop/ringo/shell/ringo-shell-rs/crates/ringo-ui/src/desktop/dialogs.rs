@@ -36,7 +36,7 @@ use crate::desktop::state::{
     StackGroupBy, StartCorner,
 };
 use crate::desktop::widget_preview::{build_widget_preview, WidgetPreviewSpec};
-use crate::glass::{make_dynamic_glass_backdrop, GlassBackdropCache};
+use crate::glass::{make_dynamic_glass_backdrop, GlassBackdropCache, GpuGlassBackdrop};
 use crate::ipod_music_widget::{
     cached_playlists, delete_ipod_config, load_ipod_config, open_music_app, play_playlist_now,
     request_refresh_playlists, save_ipod_config, IpodFinish,
@@ -68,7 +68,7 @@ const PANEL_RADIUS: f64 = 20.0;
 pub struct ViewOptionsPanel {
     window: gtk::ApplicationWindow,
     content_slot: gtk::Box,
-    backdrop: gtk::DrawingArea,
+    backdrop: GpuGlassBackdrop,
     mon_dims: Rc<Cell<(f64, f64)>>,
     settings: Rc<RefCell<DesktopViewSettings>>,
     on_changed: Rc<dyn Fn()>,
@@ -198,6 +198,8 @@ impl ViewOptionsPanel {
         scroll.set_max_content_height(560);
         scroll.set_propagate_natural_height(true);
         scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroll.set_kinetic_scrolling(true);
+        scroll.set_overlay_scrolling(true);
 
         let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
 
@@ -2227,6 +2229,7 @@ impl WidgetEditorOverlay {
         let left_scroll = gtk::ScrolledWindow::new();
         left_scroll.add_css_class("ringo-we-scroll");
         left_scroll.set_overlay_scrolling(false);
+        left_scroll.set_kinetic_scrolling(true);
         left_scroll.set_vexpand(true);
         left_scroll.set_hexpand(true);
         left_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
@@ -2277,6 +2280,7 @@ impl WidgetEditorOverlay {
         let right_scroll = gtk::ScrolledWindow::new();
         right_scroll.add_css_class("ringo-we-scroll");
         right_scroll.set_overlay_scrolling(false);
+        right_scroll.set_kinetic_scrolling(true);
         right_scroll.set_vexpand(true);
         right_scroll.set_hexpand(true);
         right_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
@@ -2345,6 +2349,7 @@ impl WidgetEditorOverlay {
         let detail_scroll = gtk::ScrolledWindow::new();
         detail_scroll.add_css_class("ringo-we-scroll");
         detail_scroll.set_overlay_scrolling(false);
+        detail_scroll.set_kinetic_scrolling(true);
         detail_scroll.set_vexpand(true);
         detail_scroll.set_hexpand(true);
         detail_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);

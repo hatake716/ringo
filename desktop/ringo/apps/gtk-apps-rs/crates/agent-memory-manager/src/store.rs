@@ -17,8 +17,8 @@ use crate::adapters::{
 };
 use crate::frontmatter::{dump, parse as parse_frontmatter, FmValue};
 use crate::github::{
-    self, GitHubBackupConfig, GitHubEnvInfo, GitHubSyncStatus, RestoreOptions, RestoreReport,
-    SyncOptions, SyncReport,
+    self, GitHubBackupConfig, GitHubEnvInfo, GitHubRepoItem, GitHubSyncStatus, RestoreOptions,
+    RestoreReport, SyncOptions, SyncReport, WatcherServiceState,
 };
 use crate::graph::{GraphBuildOptions, GraphData};
 use crate::index::{escape_like, load_config, parse_meta, Hit, Index, RefreshResult};
@@ -1499,6 +1499,14 @@ impl MemoryStore {
 
     pub fn trigger_github_auto_backup(&self, trigger: &str, reason: &str) {
         github::trigger_auto_backup(&self.paths, trigger, reason);
+    }
+
+    pub fn list_github_repos(&self, limit: usize) -> Result<Vec<GitHubRepoItem>, AppError> {
+        github::list_user_repos(limit)
+    }
+
+    pub fn get_github_watcher_state(&self) -> WatcherServiceState {
+        github::check_watcher_service_state()
     }
 
     fn allowed_md_roots(&self) -> Vec<PathBuf> {

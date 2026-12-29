@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use crate::app_resolver;
-use crate::glass::{make_dynamic_glass_backdrop, GlassBackdropCache};
+use crate::glass::{make_dynamic_glass_backdrop, GlassBackdropCache, GpuGlassBackdrop};
 use crate::ipc_client::IpcClient;
 use crate::style::{bar_alpha, PanelCornerStyle};
 use crate::sysinfo;
@@ -357,7 +357,7 @@ pub struct PanelWindow {
     overlay: gtk::Overlay,
     bar: gtk::CenterBox,
     clock_btn: gtk::Button,
-    backdrop: gtk::DrawingArea,
+    backdrop: GpuGlassBackdrop,
     logo_glyph: gtk::DrawingArea,
     cc_glyph: gtk::DrawingArea,
     mon_dims: Rc<Cell<(f64, f64)>>,
@@ -367,7 +367,7 @@ pub struct PanelWindow {
     top_scroll_strip: gtk::ApplicationWindow,
     left_bar: gtk::ApplicationWindow,
     left_bar_overlay: gtk::Overlay,
-    left_bar_backdrop: gtk::DrawingArea,
+    left_bar_backdrop: GpuGlassBackdrop,
     left_bar_box: gtk::CenterBox,
     left_bar_apps_scroll: gtk::ScrolledWindow,
     left_bar_apps_box: gtk::Box,

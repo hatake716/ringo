@@ -44,7 +44,7 @@ agent-memory doctor
 
 ## 人が使うとき
 
-アプリ一覧の **「AI 共有記憶」**（または端末から `agent-memory-manager` / `agent-memory-gui`）を起動すると、共有ノート（`notes/`・`history/`・`trash/`・`backups/`・`config.json`）、検索索引（`index.sqlite`）、自動想起ログ（`recall.log`）、および Claude Code・Codex・OpenCode・Antigravity の各記憶を GUI で直接閲覧・編集・復元できます（本体は [agent-memory-manager](../desktop/ringo/apps/gtk-apps-rs/crates/agent-memory-manager/)、パッケージは [`pkgs/agent-memory-manager-rs.nix`](../pkgs/agent-memory-manager-rs.nix)）。また、サイドバーの「グラフビュー」（`Ctrl+G`）からは Obsidian 風の全体・ローカルグラフ（`[[wikilink]]`・ID 参照・訂正関係・TF-IDF 関連性・タイムラプス・バックリンク）で記憶のつながりを探索でき、ツールバーまたは「除外設定・バックアップ」画面から共有記憶の JSON エクスポート／インポート（`Ctrl+Shift+E` / `Ctrl+Shift+I`）および **GitHub 自動バックアップ連携**（`Ctrl+Shift+B` で手動同期）を行えます。
+アプリ一覧の **「AI 共有記憶」**（または端末から `agent-memory-manager` / `agent-memory-gui`）を起動すると、共有ノート（`notes/`・`history/`・`trash/`・`backups/`・`config.json`）、検索索引（`index.sqlite`）、自動想起ログ（`recall.log`）、および Claude Code・Codex・OpenCode・Antigravity の各記憶を GUI で直接閲覧・編集・復元できます（本体は [agent-memory-manager](../desktop/ringo/apps/gtk-apps-rs/crates/agent-memory-manager/)、パッケージは [`pkgs/agent-memory-manager-rs.nix`](../pkgs/agent-memory-manager-rs.nix)）。また、サイドバーの「グラフビュー」（`Ctrl+G`）からは Obsidian 風の全体・ローカルグラフ（`[[wikilink]]`・ID 参照・訂正関係・TF-IDF 関連性・タイムラプス・バックリンク）で記憶のつながりを探索でき、専用の **「GitHub 連携」** 画面（`agent-memory-manager --github`）からはガイドに沿ってログイン・Private リポジトリ作成・自動同期（`Ctrl+Shift+B` で手動同期）・復元をボタン操作で設定できます。さらにツールバーまたは「除外設定・バックアップ」画面から共有記憶の JSON エクスポート／インポート（`Ctrl+Shift+E` / `Ctrl+Shift+I`）を行えます。
 
 CLI から使う場合:
 
@@ -78,7 +78,7 @@ agent-memory github disable                             # 自動バックアッ�
 
 ## GitHub 自動バックアップ連携
 
-`agent-memory github setup` または GUI の「除外設定・バックアップ → GitHub 自動バックアップ」で設定すると、記憶が更新されるたびに自動で GitHub リポジトリへ差分コミット＆プッシュされます。
+`agent-memory github setup` または GUI サイドバーの **「GitHub 連携」** 専用画面（`agent-memory-manager --github`）のガイド（ログイン → Private リポジトリ作成/選択 → 範囲設定・開始）に沿って設定すると、記憶が更新されるたびに自動で GitHub リポジトリへ差分コミット＆プッシュされます。
 
 - **対象範囲（項目ごとに ON/OFF 可・既定 ON）**:
   - 共有記憶 (`~/.local/share/agent-memory/`): `notes/*.md`、`history/*.md`、`trash/*.md`、`config.json`

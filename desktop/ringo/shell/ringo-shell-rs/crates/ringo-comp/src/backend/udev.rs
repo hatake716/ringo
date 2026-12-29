@@ -32,6 +32,7 @@ use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
+use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::utils::{Clock, DeviceFd, Logical, Monotonic, Point, Rectangle, Transform};
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder};
@@ -76,15 +77,18 @@ struct OutputRenderState {
     next_retry_at: Option<Instant>,
     last_frame_cb_at: Instant,
     deferred_frame_cb_at: Option<Instant>,
+    in_flight_frame_callbacks: Vec<WlCallback>,
+    deferred_frame_callbacks: Vec<WlCallback>,
     scene_cache: SceneBufferCache,
 }
 
 /// Computes the minimum frame-callback pacing interval used when an output renders an empty
-/// damage set or retries after a skipped frame, avoiding 0ms frame-callback busy loops.
+/// damage set or retries after a skipped frame, matching the output's real refresh rate
+/// (e.g. ~6.94 ms at 144 Hz) while avoiding 0ms busy loops.
 pub(crate) fn output_frame_pacing_duration(out: &Output) -> Duration {
     let refresh_mhz = out.current_mode().map(|m| m.refresh).unwrap_or(60_000).max(1_000) as u64;
     let period = Duration::from_nanos(1_000_000_000_000 / refresh_mhz);
-    period.max(Duration::from_millis(16))
+    period.clamp(Duration::from_millis(2), Duration::from_millis(100))
 }
 
 /// Returns `None` if enough pacing time has elapsed to emit callbacks now, or `Some(due)`
@@ -102,14 +106,21 @@ pub(crate) fn schedule_or_fire_frame_callback(
     }
 }
 
-fn pace_or_defer_frame_callbacks(ors: &mut OutputRenderState, state: &RingoState) {
+fn pace_or_defer_frame_callbacks(
+    ors: &mut OutputRenderState,
+    state: &RingoState,
+    new_callbacks: Vec<WlCallback>,
+) {
+    ors.deferred_frame_callbacks.extend(new_callbacks);
     let now = Instant::now();
     let pacing = output_frame_pacing_duration(&ors.output);
     match schedule_or_fire_frame_callback(ors.last_frame_cb_at, now, pacing) {
         None => {
             ors.last_frame_cb_at = now;
             ors.deferred_frame_cb_at = None;
-            state.send_frame_callbacks_for_output(&ors.output);
+            let cbs = std::mem::take(&mut ors.deferred_frame_callbacks);
+            state.finish_frame_callbacks(cbs);
+            state.send_throttled_frame_callbacks_for_output(&ors.output);
         }
         Some(due) => {
             ors.deferred_frame_cb_at = Some(match ors.deferred_frame_cb_at {
@@ -434,6 +445,9 @@ pub fn run_udev(
                             ors.next_retry_at = None;
                             ors.pending_redraw = true;
                             ors.needs_modeset_commit = true;
+                            ors.deferred_frame_cb_at = None;
+                            state.finish_frame_callbacks(std::mem::take(&mut ors.in_flight_frame_callbacks));
+                            state.finish_frame_callbacks(std::mem::take(&mut ors.deferred_frame_callbacks));
                         }
                     }
                     session_resumed = true;
@@ -490,7 +504,10 @@ pub fn run_udev(
                                 pres_fb.presented::<_, Monotonic>(ts, refresh, seq, flags);
                             }
 
-                            state.send_frame_callbacks_for_output(&ors.output);
+                            let mut cbs = std::mem::take(&mut ors.in_flight_frame_callbacks);
+                            cbs.extend(std::mem::take(&mut ors.deferred_frame_callbacks));
+                            state.finish_frame_callbacks(cbs);
+                            state.send_throttled_frame_callbacks_for_output(&ors.output);
                             ors.last_frame_cb_at = Instant::now();
                             ors.deferred_frame_cb_at = None;
                         }
@@ -506,6 +523,9 @@ pub fn run_udev(
                                 ors.next_retry_at = None;
                                 ors.pending_redraw = true;
                                 ors.needs_modeset_commit = true;
+                                ors.deferred_frame_cb_at = None;
+                                state.finish_frame_callbacks(std::mem::take(&mut ors.in_flight_frame_callbacks));
+                                state.finish_frame_callbacks(std::mem::take(&mut ors.deferred_frame_callbacks));
                             }
                         }
                         state.needs_redraw = true;
@@ -525,7 +545,9 @@ pub fn run_udev(
                 if ors.deferred_frame_cb_at.is_some_and(|due| cb_now >= due) {
                     ors.deferred_frame_cb_at = None;
                     ors.last_frame_cb_at = cb_now;
-                    state.send_frame_callbacks_for_output(&ors.output);
+                    let cbs = std::mem::take(&mut ors.deferred_frame_callbacks);
+                    state.finish_frame_callbacks(cbs);
+                    state.send_throttled_frame_callbacks_for_output(&ors.output);
                     fired_deferred = true;
                 }
             }
@@ -680,6 +702,8 @@ pub fn run_udev(
                 }
             }
         }
+        // Flush pending input/pointer/axis events to Wayland clients immediately before GPU compositing.
+        let _ = state.display_handle.flush_clients();
         for gpu in gpus.values_mut() {
             render_gpu_outputs(gpu, state, false);
         }
@@ -698,7 +722,7 @@ pub fn run_udev(
             .filter_map(|o| o.deferred_frame_cb_at)
             .min();
         let mut dispatch_timeout = if any_active {
-            Duration::from_millis(7)
+            Duration::from_millis(4)
         } else {
             Duration::from_millis(40)
         };
@@ -738,6 +762,9 @@ fn render_gpu_outputs(gpu: &mut GpuDeviceState, state: &mut RingoState, force: b
             ors.next_retry_at = None;
             ors.pending_redraw = true;
             ors.needs_modeset_commit = true;
+            ors.deferred_frame_cb_at = None;
+            state.finish_frame_callbacks(std::mem::take(&mut ors.in_flight_frame_callbacks));
+            state.finish_frame_callbacks(std::mem::take(&mut ors.deferred_frame_callbacks));
         }
 
         let force_this = force || ors.needs_modeset_commit;
@@ -802,6 +829,8 @@ fn render_gpu_outputs(gpu: &mut GpuDeviceState, state: &mut RingoState, force: b
                     &res.states,
                     ors.dmabuf_feedback.as_ref(),
                 );
+                let mut frame_cbs = std::mem::take(&mut ors.deferred_frame_callbacks);
+                frame_cbs.extend(state.take_rendered_frame_callbacks_for_output(&ors.output));
                 if !res.is_empty || force_this {
                     match ors.compositor.queue_frame(Some(pres_fb)) {
                         Ok(()) => {
@@ -809,26 +838,28 @@ fn render_gpu_outputs(gpu: &mut GpuDeviceState, state: &mut RingoState, force: b
                             ors.vblank_since = Some(Instant::now());
                             ors.needs_modeset_commit = false;
                             ors.next_retry_at = None;
+                            ors.in_flight_frame_callbacks.extend(frame_cbs);
                         }
                         Err(err) => {
                             tracing::warn!("queue_frame skipped on {}: {err}", ors.output_name);
                             ors.pending_redraw = true;
                             ors.needs_modeset_commit = true;
                             ors.next_retry_at = Some(Instant::now() + Duration::from_millis(120));
-                            pace_or_defer_frame_callbacks(ors, state);
+                            pace_or_defer_frame_callbacks(ors, state, frame_cbs);
                         }
                     }
                 } else {
                     drop(pres_fb);
                     ors.needs_modeset_commit = false;
-                    pace_or_defer_frame_callbacks(ors, state);
+                    pace_or_defer_frame_callbacks(ors, state, frame_cbs);
                 }
             }
             Err(err) => {
                 tracing::warn!("render_frame failed on {}: {err}", ors.output_name);
                 ors.pending_redraw = true;
                 ors.next_retry_at = Some(Instant::now() + Duration::from_millis(120));
-                pace_or_defer_frame_callbacks(ors, state);
+                let frame_cbs = state.take_rendered_frame_callbacks_for_output(&ors.output);
+                pace_or_defer_frame_callbacks(ors, state, frame_cbs);
             }
         }
     }
@@ -1378,6 +1409,8 @@ fn scan_connectors(
                 next_retry_at: None,
                 last_frame_cb_at: Instant::now(),
                 deferred_frame_cb_at: None,
+                in_flight_frame_callbacks: Vec::new(),
+                deferred_frame_callbacks: Vec::new(),
                 scene_cache: SceneBufferCache::new(),
             },
         );
@@ -1494,17 +1527,15 @@ mod tests {
     use smithay::output::{Mode, PhysicalProperties, Subpixel};
 
     #[test]
-    fn empty_frame_pacing_clamps_high_refresh_to_at_least_16ms_and_defers_within_window() {
-        let out = Output::new(
-            "DP-2".into(),
-            PhysicalProperties {
-                size: (600, 340).into(),
-                subpixel: Subpixel::Unknown,
-                make: "Ringo".into(),
-                model: "DP-2".into(),
-            },
-        );
-        out.change_current_state(
+    fn empty_frame_pacing_matches_output_refresh_and_defers_within_window() {
+        let phys = PhysicalProperties {
+            size: (600, 340).into(),
+            subpixel: Subpixel::Unknown,
+            make: "Ringo".into(),
+            model: "DP-2".into(),
+        };
+        let out_144 = Output::new("DP-2".into(), phys.clone());
+        out_144.change_current_state(
             Some(Mode {
                 size: (1920, 1080).into(),
                 refresh: 144_000,
@@ -1513,8 +1544,42 @@ mod tests {
             None,
             None,
         );
-        let pacing = output_frame_pacing_duration(&out);
-        assert!(pacing >= Duration::from_millis(16), "pacing was {pacing:?}");
+        let pacing = output_frame_pacing_duration(&out_144);
+        assert!(
+            pacing >= Duration::from_millis(6) && pacing <= Duration::from_millis(8),
+            "144Hz pacing was {pacing:?}"
+        );
+
+        let out_60 = Output::new("HDMI-A-1".into(), phys.clone());
+        out_60.change_current_state(
+            Some(Mode {
+                size: (1920, 1080).into(),
+                refresh: 60_000,
+            }),
+            None,
+            None,
+            None,
+        );
+        let pacing_60 = output_frame_pacing_duration(&out_60);
+        assert!(
+            pacing_60 >= Duration::from_millis(16) && pacing_60 <= Duration::from_millis(17),
+            "60Hz pacing was {pacing_60:?}"
+        );
+
+        let out_1000 = Output::new("TEST-1000".into(), phys);
+        out_1000.change_current_state(
+            Some(Mode {
+                size: (1920, 1080).into(),
+                refresh: 1_000_000,
+            }),
+            None,
+            None,
+            None,
+        );
+        assert!(
+            output_frame_pacing_duration(&out_1000) >= Duration::from_millis(2),
+            "floor pacing must be >= 2ms"
+        );
 
         let t0 = Instant::now();
         assert_eq!(

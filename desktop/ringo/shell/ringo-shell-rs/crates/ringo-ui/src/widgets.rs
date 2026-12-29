@@ -19,6 +19,7 @@
 
 use chrono::{Datelike, Local, Timelike, Utc, Weekday};
 use gtk::prelude::*;
+use gtk::subclass::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use ringo_common::weather::{open_meteo_forecast_url, WeatherLocation};
 use ringo_ipc::MonitorSnapshot;
@@ -34,7 +35,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::app_launcher_widget::{LAUNCHER_MIN_H, LAUNCHER_MIN_W};
-use crate::desktop::DesktopManager;
+use crate::desktop::{DesktopManager, GpuRubberbandOverlay};
 use crate::glass::{make_widget_glass_backdrop, GlassBackdropCache, GlassBackdropWidget};
 use crate::ipc_client::IpcClient;
 use crate::memory_graph_widget::{MEMORY_GRAPH_MIN_H, MEMORY_GRAPH_MIN_W};
@@ -310,7 +311,7 @@ struct PlacedWidgetCard {
 }
 
 #[derive(Default)]
-struct DragGuideState {
+pub(crate) struct DragGuideState {
     snap_rect: Option<(f64, f64, f64, f64)>,
     guide_spring: Option<RectSpring>,
     size_badge: Option<(f64, f64, f64, f64, String)>,
@@ -413,6 +414,349 @@ struct ActiveWidgetDrag {
     active: bool,
 }
 
+struct GuideOverlayInner {
+    guide_state: Rc<RefCell<DragGuideState>>,
+    render_style: Rc<Cell<WidgetRenderStyle>>,
+    accent_fn: Box<dyn Fn() -> [f64; 3]>,
+}
+
+mod guide_imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct GpuWidgetGuideOverlayPriv {
+        pub(super) inner: RefCell<Option<GuideOverlayInner>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for GpuWidgetGuideOverlayPriv {
+        const NAME: &'static str = "RingoGpuWidgetGuideOverlay";
+        type Type = super::GpuWidgetGuideOverlay;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for GpuWidgetGuideOverlayPriv {
+        fn constructed(&self) {
+            self.parent_constructed();
+            let obj = self.obj();
+            obj.set_can_target(false);
+            obj.set_hexpand(true);
+            obj.set_vexpand(true);
+        }
+    }
+
+    impl WidgetImpl for GpuWidgetGuideOverlayPriv {
+        fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            (0, 0, -1, -1)
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            self.snapshot_for_dims(snapshot, obj.width(), obj.height());
+        }
+    }
+
+    impl GpuWidgetGuideOverlayPriv {
+        pub(super) fn snapshot_for_dims(&self, snapshot: &gtk::Snapshot, wi: i32, hi: i32) {
+            if wi <= 0 || hi <= 0 {
+                return;
+            }
+            let Ok(inner_guard) = self.inner.try_borrow() else {
+                return;
+            };
+            let Some(ref inner) = *inner_guard else {
+                return;
+            };
+            let Ok(st) = inner.guide_state.try_borrow() else {
+                return;
+            };
+            if st.snap_rect.is_none() && st.v_lines.is_empty() && st.h_lines.is_empty() {
+                return;
+            }
+            let [r, g, b] = (inner.accent_fn)();
+            let (rf, gf, bf) = (r as f32, g as f32, b as f32);
+
+            if let Some((sx, sy, sw, sh)) = st.snap_rect {
+                let cur_rs = inner.render_style.get();
+                if cur_rs.pixel_art {
+                    pixel_widgets::snapshot_pixel_snap_rect(
+                        snapshot,
+                        sx,
+                        sy,
+                        sw,
+                        sh,
+                        cur_rs.accent_rgb,
+                    );
+                } else {
+                    let snap_rect = gtk::graphene::Rect::new(
+                        (sx + 1.0) as f32,
+                        (sy + 1.0) as f32,
+                        (sw - 2.0).max(1.0) as f32,
+                        (sh - 2.0).max(1.0) as f32,
+                    );
+                    let rr = gtk::gsk::RoundedRect::from_rect(snap_rect, CARD_RADIUS as f32);
+                    let fill = gdk::RGBA::new(rf, gf, bf, 0.14);
+                    let stroke = gdk::RGBA::new(rf, gf, bf, 0.85);
+                    snapshot.push_rounded_clip(&rr);
+                    snapshot.append_color(&fill, &snap_rect);
+                    snapshot.pop();
+                    snapshot.append_border(&rr, &[2.0; 4], &[stroke; 4]);
+                }
+            }
+
+            if let Some((bx, by, bw, bh, ref label)) = st.size_badge {
+                let layout = self.obj().create_pango_layout(Some(label));
+                let mut fd = pango::FontDescription::new();
+                fd.set_family("Sans");
+                fd.set_weight(pango::Weight::Bold);
+                fd.set_absolute_size(12.0 * f64::from(pango::SCALE));
+                layout.set_font_description(Some(&fd));
+                let (lw, lh) = layout.pixel_size();
+                let pw = (lw as f32) + 20.0;
+                let ph = 26.0_f32;
+                let px = ((bx + bw) as f32 - pw - 12.0).max(bx as f32 + 10.0);
+                let py = ((by + bh) as f32 - ph - 12.0).max(by as f32 + 10.0);
+                let pill_rect = gtk::graphene::Rect::new(px, py, pw, ph);
+                let rr = gtk::gsk::RoundedRect::from_rect(pill_rect, 13.0);
+                snapshot.push_rounded_clip(&rr);
+                snapshot.append_color(&gdk::RGBA::new(0.08, 0.09, 0.12, 0.78), &pill_rect);
+                snapshot.pop();
+                let border = gdk::RGBA::new(rf, gf, bf, 0.90);
+                snapshot.append_border(&rr, &[1.2; 4], &[border; 4]);
+                snapshot.save();
+                snapshot.translate(&gtk::graphene::Point::new(
+                    px + 10.0,
+                    py + (ph - lh as f32) * 0.5,
+                ));
+                snapshot.append_layout(&layout, &gdk::RGBA::new(1.0, 1.0, 1.0, 0.96));
+                snapshot.restore();
+            }
+
+            if !st.v_lines.is_empty() || !st.h_lines.is_empty() {
+                let line_rgba = gdk::RGBA::new(rf, gf, bf, 0.55);
+                for &vx in &st.v_lines {
+                    snapshot.append_color(
+                        &line_rgba,
+                        &gtk::graphene::Rect::new(vx as f32, 0.0, 1.0, hi as f32),
+                    );
+                }
+                for &hy in &st.h_lines {
+                    snapshot.append_color(
+                        &line_rgba,
+                        &gtk::graphene::Rect::new(0.0, hy as f32, wi as f32, 1.0),
+                    );
+                }
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct GpuWidgetGuideOverlay(ObjectSubclass<guide_imp::GpuWidgetGuideOverlayPriv>)
+        @extends gtk::Widget;
+}
+
+impl GpuWidgetGuideOverlay {
+    pub(crate) fn new<F>(
+        guide_state: Rc<RefCell<DragGuideState>>,
+        render_style: Rc<Cell<WidgetRenderStyle>>,
+        accent_fn: F,
+    ) -> Self
+    where
+        F: Fn() -> [f64; 3] + 'static,
+    {
+        let w: Self = glib::Object::new();
+        *w.imp().inner.borrow_mut() = Some(GuideOverlayInner {
+            guide_state,
+            render_style,
+            accent_fn: Box::new(accent_fn),
+        });
+        w
+    }
+
+    pub(crate) fn snapshot_for_dims(&self, snapshot: &gtk::Snapshot, wi: i32, hi: i32) {
+        self.imp().snapshot_for_dims(snapshot, wi, hi);
+    }
+
+    pub(crate) fn new_for_smoke_test(pixel_art: bool) -> Self {
+        let rs = WidgetRenderStyle {
+            pixel_art,
+            ..WidgetRenderStyle::default()
+        };
+        let gs = DragGuideState {
+            snap_rect: Some((120.0, 140.0, 352.0, 168.0)),
+            guide_spring: None,
+            size_badge: Some((120.0, 140.0, 352.0, 168.0, "352×168".to_string())),
+            size_badge_label: Some("352×168".to_string()),
+            v_lines: vec![120.0, 472.0],
+            h_lines: vec![140.0, 308.0],
+        };
+        Self::new(
+            Rc::new(RefCell::new(gs)),
+            Rc::new(Cell::new(rs)),
+            || [0.21, 0.52, 0.89],
+        )
+    }
+}
+
+mod grip_imp {
+    use super::*;
+
+    pub struct GpuResizeGripWidgetPriv {
+        pub(super) corner: Cell<ResizeEdge>,
+        pub(super) render_style: RefCell<Option<Rc<Cell<WidgetRenderStyle>>>>,
+    }
+
+    impl Default for GpuResizeGripWidgetPriv {
+        fn default() -> Self {
+            Self {
+                corner: Cell::new(ResizeEdge::SE),
+                render_style: RefCell::new(None),
+            }
+        }
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for GpuResizeGripWidgetPriv {
+        const NAME: &'static str = "RingoGpuResizeGripWidget";
+        type Type = super::GpuResizeGripWidget;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for GpuResizeGripWidgetPriv {
+        fn constructed(&self) {
+            self.parent_constructed();
+            let obj = self.obj();
+            obj.add_css_class("ringo-widget-resize-handle");
+            obj.add_css_class("ringo-widget-resize-corner");
+        }
+    }
+
+    impl WidgetImpl for GpuResizeGripWidgetPriv {
+        fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            let sz = if self.corner.get() == ResizeEdge::SE { 20 } else { 14 };
+            (sz, sz, -1, -1)
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            let wi = obj.width();
+            let hi = obj.height();
+            if wi <= 0 || hi <= 0 {
+                return;
+            }
+            let Some(st) = self.render_style.borrow().as_ref().map(|r| r.get()) else {
+                return;
+            };
+            let corner = self.corner.get();
+            let resizing = obj.parent().is_some_and(|p| p.has_css_class("resizing"));
+            let wf = wi as f32;
+            let hf = hi as f32;
+
+            if corner == ResizeEdge::SE {
+                if st.pixel_art {
+                    let [ink, _, accent, _, _] =
+                        ringo_common::color::icons8_accent_palette(st.accent_rgb);
+                    let primary = if resizing {
+                        pixel_widgets::rgba_u8(accent, 0.92)
+                    } else {
+                        pixel_widgets::rgba_u8(ink, 0.55)
+                    };
+                    snapshot.append_color(
+                        &primary,
+                        &gtk::graphene::Rect::new(wf - 12.0, hf - 6.0, 6.0, 2.0),
+                    );
+                    snapshot.append_color(
+                        &primary,
+                        &gtk::graphene::Rect::new(wf - 8.0, hf - 12.0, 2.0, 6.0),
+                    );
+                    let dot = pixel_widgets::rgba_u8(accent, if resizing { 0.98 } else { 0.75 });
+                    snapshot.append_color(
+                        &dot,
+                        &gtk::graphene::Rect::new(wf - 10.0, hf - 8.0, 2.0, 2.0),
+                    );
+                } else {
+                    let rgba = if resizing {
+                        let [_, _, accent, _, _] =
+                            ringo_common::color::icons8_accent_palette(st.accent_rgb);
+                        pixel_widgets::rgba_u8(accent, 0.92)
+                    } else if st.mode == ringo_ipc::AppearanceMode::Light {
+                        gdk::RGBA::new(0.12, 0.14, 0.18, 0.36)
+                    } else {
+                        gdk::RGBA::new(1.0, 1.0, 1.0, 0.42)
+                    };
+                    let pb = gtk::gsk::PathBuilder::new();
+                    pb.move_to(wf - 11.0, hf - 5.0);
+                    pb.line_to(wf - 5.0, hf - 11.0);
+                    pb.move_to(wf - 7.0, hf - 5.0);
+                    pb.line_to(wf - 5.0, hf - 7.0);
+                    let stroke = gtk::gsk::Stroke::new(if resizing { 2.0 } else { 1.5 });
+                    stroke.set_line_cap(gtk::gsk::LineCap::Round);
+                    snapshot.append_stroke(&pb.to_path(), &stroke, &rgba);
+                }
+            } else {
+                let rgba = if resizing {
+                    let [_, _, accent, _, _] =
+                        ringo_common::color::icons8_accent_palette(st.accent_rgb);
+                    pixel_widgets::rgba_u8(accent, 0.85)
+                } else if st.mode == ringo_ipc::AppearanceMode::Light {
+                    gdk::RGBA::new(0.12, 0.14, 0.18, 0.22)
+                } else {
+                    gdk::RGBA::new(1.0, 1.0, 1.0, 0.26)
+                };
+                let pb = gtk::gsk::PathBuilder::new();
+                match corner {
+                    ResizeEdge::NW => {
+                        pb.move_to(5.0, 9.5);
+                        pb.line_to(9.5, 5.0);
+                    }
+                    ResizeEdge::NE => {
+                        pb.move_to(wf - 9.5, 5.0);
+                        pb.line_to(wf - 5.0, 9.5);
+                    }
+                    ResizeEdge::SW => {
+                        pb.move_to(5.0, hf - 9.5);
+                        pb.line_to(9.5, hf - 5.0);
+                    }
+                    _ => {}
+                }
+                let stroke = gtk::gsk::Stroke::new(if resizing { 1.8 } else { 1.4 });
+                stroke.set_line_cap(gtk::gsk::LineCap::Round);
+                snapshot.append_stroke(&pb.to_path(), &stroke, &rgba);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct GpuResizeGripWidget(ObjectSubclass<grip_imp::GpuResizeGripWidgetPriv>)
+        @extends gtk::Widget;
+}
+
+impl GpuResizeGripWidget {
+    pub(crate) fn new(corner: ResizeEdge, render_style: Rc<Cell<WidgetRenderStyle>>) -> Self {
+        let w: Self = glib::Object::new();
+        w.imp().corner.set(corner);
+        *w.imp().render_style.borrow_mut() = Some(render_style);
+        let sz = if corner == ResizeEdge::SE { 20 } else { 14 };
+        w.add_css_class(corner.css_class());
+        w.set_size_request(sz, sz);
+        w.set_halign(if corner.moves_left() {
+            gtk::Align::Start
+        } else {
+            gtk::Align::End
+        });
+        w.set_valign(if corner.moves_top() {
+            gtk::Align::Start
+        } else {
+            gtk::Align::End
+        });
+        w.set_cursor_from_name(Some(corner.cursor_name()));
+        w.set_tooltip_text(Some("ドラッグして枠の大きさを変更（Shift でグリッド吸着）"));
+        w
+    }
+}
+
 pub struct WidgetsWindow {
     pub monitor_name: String,
     pub monitor_index: usize,
@@ -433,7 +777,7 @@ pub struct WidgetsWindow {
     last_pixel_art: bool,
     last_icon_gen: u64,
     guide_state: Rc<RefCell<DragGuideState>>,
-    guide_area: gtk::DrawingArea,
+    guide_area: GpuWidgetGuideOverlay,
     drag_state: Rc<RefCell<Option<ActiveWidgetDrag>>>,
     anim_tick_active: Rc<Cell<bool>>,
     last_tick_us: Rc<Cell<Option<i64>>>,
@@ -2109,30 +2453,9 @@ pub(crate) fn draw_default_analog_clock_dial(cr: &cairo::Context, wf: f64, hf: f
     let _ = cr.restore();
 }
 
-/// Draws the macOS-style 96x96 analog clock dial mirroring `desktop-widgets.js::_renderClock`.
-fn build_analog_clock_dial() -> gtk::DrawingArea {
-    let dial = gtk::DrawingArea::new();
-    dial.set_content_width(94);
-    dial.set_content_height(94);
-    dial.set_halign(gtk::Align::Center);
-    dial.set_valign(gtk::Align::Center);
-
-    dial.set_draw_func(|_da, cr, w, h| {
-        draw_default_analog_clock_dial(cr, w as f64, h as f64);
-    });
-
-    let weak = dial.downgrade();
-    glib::timeout_add_seconds_local(1, move || {
-        let Some(d) = weak.upgrade() else {
-            return glib::ControlFlow::Break;
-        };
-        if d.is_mapped() {
-            d.queue_draw();
-        }
-        glib::ControlFlow::Continue
-    });
-
-    dial
+/// Builds a pure-GPU macOS-style 94x94 analog clock dial.
+fn build_analog_clock_dial() -> pixel_widgets::GpuAnalogClockWidget {
+    pixel_widgets::build_glass_analog_clock_dial()
 }
 
 pub(crate) fn build_calendar_grid(year: i32, month: u32, today: u32) -> gtk::Grid {
@@ -2523,6 +2846,8 @@ fn build_widget_card(
             let scroll = gtk::ScrolledWindow::new();
             scroll.set_vexpand(true);
             scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+            scroll.set_kinetic_scrolling(true);
+            scroll.set_overlay_scrolling(true);
             let list = gtk::Box::new(gtk::Orientation::Vertical, 3);
             scroll.set_child(Some(&list));
             card.append(&scroll);
@@ -2984,130 +3309,7 @@ fn build_widget_card(
         }
 
         for corner in [ResizeEdge::NW, ResizeEdge::NE, ResizeEdge::SW, ResizeEdge::SE] {
-            let grip = gtk::DrawingArea::new();
-            grip.add_css_class("ringo-widget-resize-handle");
-            grip.add_css_class("ringo-widget-resize-corner");
-            grip.add_css_class(corner.css_class());
-            let sz = if corner == ResizeEdge::SE { 20 } else { 14 };
-            grip.set_content_width(sz);
-            grip.set_content_height(sz);
-            grip.set_halign(if corner.moves_left() {
-                gtk::Align::Start
-            } else {
-                gtk::Align::End
-            });
-            grip.set_valign(if corner.moves_top() {
-                gtk::Align::Start
-            } else {
-                gtk::Align::End
-            });
-            grip.set_cursor_from_name(Some(corner.cursor_name()));
-            grip.set_tooltip_text(Some("ドラッグして枠の大きさを変更（Shift でグリッド吸着）"));
-            let rs_grip = Rc::clone(&render_style);
-            grip.set_draw_func(move |area, cr, gw, gh| {
-                let st = rs_grip.get();
-                let resizing = area
-                    .parent()
-                    .is_some_and(|p| p.has_css_class("resizing"));
-                let wf = gw as f64;
-                let hf = gh as f64;
-                if corner == ResizeEdge::SE {
-                    if st.pixel_art {
-                        let [ink, _, accent, _, _] =
-                            ringo_common::color::icons8_accent_palette(st.accent_rgb);
-                        let _ = cr.save();
-                        cr.set_antialias(cairo::Antialias::None);
-                        if resizing {
-                            cr.set_source_rgba(
-                                f64::from(accent[0]) / 255.0,
-                                f64::from(accent[1]) / 255.0,
-                                f64::from(accent[2]) / 255.0,
-                                0.92,
-                            );
-                        } else {
-                            cr.set_source_rgba(
-                                f64::from(ink[0]) / 255.0,
-                                f64::from(ink[1]) / 255.0,
-                                f64::from(ink[2]) / 255.0,
-                                0.55,
-                            );
-                        }
-                        cr.rectangle(wf - 12.0, hf - 6.0, 6.0, 2.0);
-                        cr.rectangle(wf - 8.0, hf - 12.0, 2.0, 6.0);
-                        let _ = cr.fill();
-                        cr.set_source_rgba(
-                            f64::from(accent[0]) / 255.0,
-                            f64::from(accent[1]) / 255.0,
-                            f64::from(accent[2]) / 255.0,
-                            if resizing { 0.98 } else { 0.75 },
-                        );
-                        cr.rectangle(wf - 10.0, hf - 8.0, 2.0, 2.0);
-                        let _ = cr.fill();
-                        let _ = cr.restore();
-                    } else {
-                        if resizing {
-                            let [_, _, accent, _, _] =
-                                ringo_common::color::icons8_accent_palette(st.accent_rgb);
-                            cr.set_source_rgba(
-                                f64::from(accent[0]) / 255.0,
-                                f64::from(accent[1]) / 255.0,
-                                f64::from(accent[2]) / 255.0,
-                                0.92,
-                            );
-                        } else {
-                            let light = st.mode == ringo_ipc::AppearanceMode::Light;
-                            if light {
-                                cr.set_source_rgba(0.12, 0.14, 0.18, 0.36);
-                            } else {
-                                cr.set_source_rgba(1.0, 1.0, 1.0, 0.42);
-                            }
-                        }
-                        cr.set_line_width(if resizing { 2.0 } else { 1.5 });
-                        cr.set_line_cap(cairo::LineCap::Round);
-                        cr.move_to(wf - 11.0, hf - 5.0);
-                        cr.line_to(wf - 5.0, hf - 11.0);
-                        cr.move_to(wf - 7.0, hf - 5.0);
-                        cr.line_to(wf - 5.0, hf - 7.0);
-                        let _ = cr.stroke();
-                    }
-                } else {
-                    if resizing {
-                        let [_, _, accent, _, _] =
-                            ringo_common::color::icons8_accent_palette(st.accent_rgb);
-                        cr.set_source_rgba(
-                            f64::from(accent[0]) / 255.0,
-                            f64::from(accent[1]) / 255.0,
-                            f64::from(accent[2]) / 255.0,
-                            0.85,
-                        );
-                    } else {
-                        let light = st.mode == ringo_ipc::AppearanceMode::Light;
-                        if light {
-                            cr.set_source_rgba(0.12, 0.14, 0.18, 0.22);
-                        } else {
-                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.26);
-                        }
-                    }
-                    cr.set_line_width(if resizing { 1.8 } else { 1.4 });
-                    cr.set_line_cap(cairo::LineCap::Round);
-                    match corner {
-                        ResizeEdge::NW => {
-                            cr.move_to(5.0, 9.5);
-                            cr.line_to(9.5, 5.0);
-                        }
-                        ResizeEdge::NE => {
-                            cr.move_to(wf - 9.5, 5.0);
-                            cr.line_to(wf - 5.0, 9.5);
-                        }
-                        ResizeEdge::SW => {
-                            cr.move_to(5.0, hf - 9.5);
-                            cr.line_to(9.5, hf - 5.0);
-                        }
-                        _ => {}
-                    }
-                    let _ = cr.stroke();
-                }
-            });
+            let grip = GpuResizeGripWidget::new(corner, Rc::clone(&render_style));
             frame.add_overlay(&grip);
             frame.set_measure_overlay(&grip, false);
         }
@@ -4380,7 +4582,7 @@ fn start_widget_anim_tick(
     cards: &Rc<RefCell<Vec<PlacedWidgetCard>>>,
     drag_state: &Rc<RefCell<Option<ActiveWidgetDrag>>>,
     guide_state: &Rc<RefCell<DragGuideState>>,
-    guide_area: &gtk::DrawingArea,
+    guide_area: &GpuWidgetGuideOverlay,
     render_style: &Rc<Cell<WidgetRenderStyle>>,
     anim_tick_active: &Rc<Cell<bool>>,
     last_tick_us: &Rc<Cell<Option<i64>>>,
@@ -4572,85 +4774,16 @@ impl WidgetsWindow {
         canvas.set_hexpand(true);
         canvas.set_vexpand(true);
 
-        let rubberband_area = gtk::DrawingArea::new();
-        rubberband_area.set_can_target(false);
-        rubberband_area.set_hexpand(true);
-        rubberband_area.set_vexpand(true);
-
-        let guide_area = gtk::DrawingArea::new();
-        guide_area.set_can_target(false);
-        guide_area.set_hexpand(true);
-        guide_area.set_vexpand(true);
+        let rubberband_area = GpuRubberbandOverlay::new();
 
         let guide_state = Rc::new(RefCell::new(DragGuideState::default()));
         let render_style_cell = Rc::new(Cell::new(render_style));
-        {
-            let gs_draw = Rc::clone(&guide_state);
-            let desk_draw = desktop.clone();
-            let rs_guide = Rc::clone(&render_style_cell);
-            guide_area.set_draw_func(move |_, cr, w, h| {
-                let Ok(st) = gs_draw.try_borrow() else {
-                    return;
-                };
-                if st.snap_rect.is_none() && st.v_lines.is_empty() && st.h_lines.is_empty() {
-                    return;
-                }
-                let [r, g, b] = desk_draw.accent_rgb();
-                if let Some((sx, sy, sw, sh)) = st.snap_rect {
-                    let cur_rs = rs_guide.get();
-                    if cur_rs.pixel_art {
-                        pixel_widgets::draw_pixel_snap_rect(cr, sx, sy, sw, sh, cur_rs.accent_rgb);
-                    } else {
-                        crate::glass::rounded_rect_path(
-                            cr,
-                            sx + 1.0,
-                            sy + 1.0,
-                            (sw - 2.0).max(1.0),
-                            (sh - 2.0).max(1.0),
-                            CARD_RADIUS,
-                        );
-                        cr.set_source_rgba(r, g, b, 0.14);
-                        let _ = cr.fill_preserve();
-                        cr.set_line_width(2.0);
-                        cr.set_source_rgba(r, g, b, 0.85);
-                        let _ = cr.stroke();
-                    }
-                }
-                if let Some((bx, by, bw, bh, ref label)) = st.size_badge {
-                    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
-                    cr.set_font_size(12.0);
-                    if let Ok(ext) = cr.text_extents(label) {
-                        let pw = ext.width() + 20.0;
-                        let ph = 26.0;
-                        let px = (bx + bw - pw - 12.0).max(bx + 10.0);
-                        let py = (by + bh - ph - 12.0).max(by + 10.0);
-                        crate::glass::rounded_rect_path(cr, px, py, pw, ph, 13.0);
-                        cr.set_source_rgba(0.08, 0.09, 0.12, 0.78);
-                        let _ = cr.fill_preserve();
-                        cr.set_line_width(1.2);
-                        cr.set_source_rgba(r, g, b, 0.9);
-                        let _ = cr.stroke();
-                        cr.set_source_rgba(1.0, 1.0, 1.0, 0.96);
-                        cr.move_to(px + 10.0, py + 17.5);
-                        let _ = cr.show_text(label);
-                    }
-                }
-                if !st.v_lines.is_empty() || !st.h_lines.is_empty() {
-                    cr.set_line_width(1.0);
-                    cr.set_source_rgba(r, g, b, 0.55);
-                    for &vx in &st.v_lines {
-                        cr.move_to(vx + 0.5, 0.0);
-                        cr.line_to(vx + 0.5, h as f64);
-                        let _ = cr.stroke();
-                    }
-                    for &hy in &st.h_lines {
-                        cr.move_to(0.0, hy + 0.5);
-                        cr.line_to(w as f64, hy + 0.5);
-                        let _ = cr.stroke();
-                    }
-                }
-            });
-        }
+        let desk_draw = desktop.clone();
+        let guide_area = GpuWidgetGuideOverlay::new(
+            Rc::clone(&guide_state),
+            Rc::clone(&render_style_cell),
+            move || desk_draw.accent_rgb(),
+        );
 
         let root_overlay = gtk::Overlay::new();
         root_overlay.set_child(Some(&canvas));

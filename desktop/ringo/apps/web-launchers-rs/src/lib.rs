@@ -12,6 +12,11 @@ use std::process::{Command, ExitCode};
 
 pub const RENDER_NODE_OVERRIDE: &str =
     "--render-node-override=/dev/dri/by-path/pci-0000:06:00.0-render";
+pub const GPU_SMOOTH_SCROLL_FLAGS: &[&str] = &[
+    "--enable-gpu-rasterization",
+    "--enable-smooth-scrolling",
+    "--ignore-gpu-blocklist",
+];
 
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
@@ -175,6 +180,7 @@ pub fn build_standard_command(spec: &StandardAppSpec, chromium: &str, profile: &
         "--ozone-platform-hint=auto".to_string(),
         RENDER_NODE_OVERRIDE.to_string(),
     ];
+    cmd.extend(GPU_SMOOTH_SCROLL_FLAGS.iter().map(|s| (*s).to_string()));
     cmd.extend(spec.extra_args.iter().cloned());
     cmd
 }
@@ -265,6 +271,32 @@ where
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn build_standard_command_includes_gpu_and_smooth_scroll_flags() {
+        let spec = StandardAppSpec {
+            prog: "demo",
+            version: "1.0",
+            app_name: "demo",
+            app_class: "org.nixos.Demo",
+            app_url: "https://example.com",
+            window_size: "1200,800",
+            chromium_env: "DEMO_CHROMIUM",
+            chromium_fallback: "/bin/chromium",
+            extra_args: vec!["--lang=ja-JP".to_string()],
+            retire_legacy_ext: false,
+            refuse_symlinks: true,
+        };
+        let cmd = build_standard_command(&spec, "/bin/chromium", Path::new("/tmp/profile"));
+        for flag in GPU_SMOOTH_SCROLL_FLAGS {
+            assert!(
+                cmd.contains(&(*flag).to_string()),
+                "missing GPU/smooth-scroll flag {flag} in {cmd:?}"
+            );
+        }
+        assert!(!cmd.contains(&"--enable-zero-copy".to_string()));
+        assert!(cmd.contains(&"--lang=ja-JP".to_string()));
+    }
 
     #[test]
     fn data_root_handles_absolute_unicode_and_relative_fallback() {

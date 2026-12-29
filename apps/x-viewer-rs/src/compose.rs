@@ -140,6 +140,13 @@ pub fn build_x_webview(session: &webkit6::NetworkSession) -> webkit6::WebView {
     settings.set_enable_webgl(false);
     settings.set_enable_webaudio(false);
     settings.set_enable_page_cache(false);
+    settings.set_enable_smooth_scrolling(true);
+    let hw_policy = if std::env::var("GSK_RENDERER").as_deref() == Ok("cairo") {
+        webkit6::HardwareAccelerationPolicy::Never
+    } else {
+        webkit6::HardwareAccelerationPolicy::Always
+    };
+    settings.set_hardware_acceleration_policy(hw_policy);
     settings.set_default_font_family("Sans");
     if let Some(raw_ua) = settings.user_agent() {
         if let Some(ua) = sanitized_user_agent(raw_ua.as_str()) {

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::SystemTime;
 
-use crate::pixel_widgets::{draw_pixel_widget_frame, WidgetRenderStyle};
+use crate::pixel_widgets::{snapshot_pixel_widget_frame, WidgetRenderStyle};
 
 const MAX_BLUR_W: i32 = 480;
 const MAX_BLUR_H: i32 = 270;
@@ -158,6 +158,34 @@ pub struct GlassBackdropCache {
 impl GlassBackdropCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn new_for_smoke_test() -> Self {
+        let w = 32usize;
+        let h = 18usize;
+        let rgba = vec![140u8; w * h * 4];
+        let sharp = rgba_to_cairo_surface(&rgba, w, h).expect("cairo surf");
+        let surface = rgba_to_cairo_surface(&rgba, w, h).expect("cairo surf");
+        let texture: gdk::Texture = gdk::MemoryTexture::new(
+            w as i32,
+            h as i32,
+            gdk::MemoryFormat::R8g8b8a8Premultiplied,
+            &glib::Bytes::from_owned(rgba),
+            w * 4,
+        )
+        .upcast();
+        let cache = Self::new();
+        *cache.inner.borrow_mut() = Some(BlurredWallpaper {
+            uri: "mem://smoke".to_string(),
+            sigma: 12,
+            surface,
+            sharp_surface: sharp,
+            texture,
+            surf_w: w as i32,
+            surf_h: h as i32,
+        });
+        cache.generation.set(1);
+        cache
     }
 
     pub fn generation(&self) -> u64 {
@@ -474,7 +502,162 @@ impl GlassBackdropCache {
     }
 }
 
-/// Builds a non-interactive frosted backdrop `DrawingArea` anchored at fixed screen coordinates.
+/// Parameters describing one frame of a GPU-composited frosted wallpaper backdrop.
+pub struct GlassBackdropPaint {
+    pub tex: gdk::Texture,
+    pub tex_w: i32,
+    pub tex_h: i32,
+    pub sx: f64,
+    pub sy: f64,
+    pub mw: f64,
+    pub mh: f64,
+    pub top_radius: f64,
+    pub bottom_radius: f64,
+    pub brightness: f64,
+}
+
+type BackdropPaintFn = Box<dyn Fn(f64, f64) -> Option<GlassBackdropPaint>>;
+
+mod gpu_glass_imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct GpuGlassBackdropPriv {
+        pub(super) paint_fn: RefCell<Option<BackdropPaintFn>>,
+        pub(super) on_resize: RefCell<Option<Box<dyn Fn(&super::GpuGlassBackdrop, i32, i32)>>>,
+        pub(super) last_alloc: Cell<(i32, i32)>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for GpuGlassBackdropPriv {
+        const NAME: &'static str = "RingoGpuGlassBackdrop";
+        type Type = super::GpuGlassBackdrop;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for GpuGlassBackdropPriv {
+        fn constructed(&self) {
+            self.parent_constructed();
+            let obj = self.obj();
+            obj.set_can_target(false);
+            obj.set_hexpand(true);
+            obj.set_vexpand(true);
+        }
+    }
+
+    impl WidgetImpl for GpuGlassBackdropPriv {
+        fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            (0, 0, -1, -1)
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            self.parent_size_allocate(width, height, baseline);
+            if self.last_alloc.replace((width, height)) != (width, height) {
+                if let Some(ref f) = *self.on_resize.borrow() {
+                    f(&self.obj(), width, height);
+                }
+            }
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            self.snapshot_for_dims(snapshot, obj.width(), obj.height());
+        }
+    }
+
+    impl GpuGlassBackdropPriv {
+        pub(super) fn snapshot_for_dims(&self, snapshot: &gtk::Snapshot, wi: i32, hi: i32) {
+            if wi <= 0 || hi <= 0 {
+                return;
+            }
+            let Ok(guard) = self.paint_fn.try_borrow() else {
+                return;
+            };
+            let Some(ref f) = *guard else {
+                return;
+            };
+            let wf = wi as f64;
+            let hf = hi as f64;
+            let Some(p) = f(wf, hf) else {
+                return;
+            };
+            if p.mw <= 1.0 || p.mh <= 1.0 || p.tex_w <= 0 || p.tex_h <= 0 {
+                return;
+            }
+            let bounds = gtk::graphene::Rect::new(0.0, 0.0, wf as f32, hf as f32);
+            let max_r = if p.top_radius <= 0.5 {
+                (wf * 0.5).min(hf)
+            } else {
+                (wf * 0.5).min(hf * 0.5)
+            };
+            let top_r = p.top_radius.clamp(0.0, max_r) as f32;
+            let bot_r = p.bottom_radius.clamp(0.0, max_r) as f32;
+            let clipped = top_r > 0.5 || bot_r > 0.5;
+            if clipped {
+                let top_sz = gtk::graphene::Size::new(top_r, top_r);
+                let bot_sz = gtk::graphene::Size::new(bot_r, bot_r);
+                let rr = gtk::gsk::RoundedRect::new(bounds, top_sz, top_sz, bot_sz, bot_sz);
+                snapshot.push_rounded_clip(&rr);
+            }
+
+            let scale = (p.mw / p.tex_w as f64).max(p.mh / p.tex_h as f64);
+            let scaled_w = p.tex_w as f64 * scale;
+            let scaled_h = p.tex_h as f64 * scale;
+            let ox = (p.mw - scaled_w) * 0.5 - p.sx;
+            let oy = (p.mh - scaled_h) * 0.5 - p.sy;
+            let tex_rect = gtk::graphene::Rect::new(
+                ox as f32,
+                oy as f32,
+                scaled_w as f32,
+                scaled_h as f32,
+            );
+            snapshot.append_scaled_texture(&p.tex, gtk::gsk::ScalingFilter::Linear, &tex_rect);
+
+            let delta = p.brightness - 1.0;
+            if delta.abs() > 0.005 {
+                let rgba = if delta > 0.0 {
+                    gdk::RGBA::new(1.0, 1.0, 1.0, (delta * 1.4).clamp(0.0, 0.25) as f32)
+                } else {
+                    gdk::RGBA::new(0.0, 0.0, 0.0, (-delta * 1.6).clamp(0.0, 0.35) as f32)
+                };
+                snapshot.append_color(&rgba, &bounds);
+            }
+
+            if clipped {
+                snapshot.pop();
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct GpuGlassBackdrop(ObjectSubclass<gpu_glass_imp::GpuGlassBackdropPriv>)
+        @extends gtk::Widget;
+}
+
+impl GpuGlassBackdrop {
+    pub fn from_painter<F>(paint_fn: F) -> Self
+    where
+        F: Fn(f64, f64) -> Option<GlassBackdropPaint> + 'static,
+    {
+        let w: Self = glib::Object::new();
+        *w.imp().paint_fn.borrow_mut() = Some(Box::new(paint_fn));
+        w
+    }
+
+    pub fn connect_resize<F>(&self, f: F)
+    where
+        F: Fn(&Self, i32, i32) + 'static,
+    {
+        *self.imp().on_resize.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub(crate) fn snapshot_for_dims(&self, snapshot: &gtk::Snapshot, wi: i32, hi: i32) {
+        self.imp().snapshot_for_dims(snapshot, wi, hi);
+    }
+}
+
+/// Builds a pure-GPU frosted backdrop widget anchored at fixed screen coordinates.
 pub fn make_glass_backdrop(
     cache: GlassBackdropCache,
     screen_x: f64,
@@ -482,56 +665,58 @@ pub fn make_glass_backdrop(
     mon_w: f64,
     mon_h: f64,
     radius: f64,
-) -> gtk::DrawingArea {
-    let da = gtk::DrawingArea::new();
-    da.set_can_target(false);
-    da.set_hexpand(true);
-    da.set_vexpand(true);
-    da.set_draw_func(move |_da, cr, w, h| {
-        cache.paint_region(cr, w as f64, h as f64, screen_x, screen_y, mon_w, mon_h, radius);
-    });
-    da
+) -> GpuGlassBackdrop {
+    GpuGlassBackdrop::from_painter(move |_w, _h| {
+        let (tex, tex_w, tex_h) = cache.gpu_texture()?;
+        Some(GlassBackdropPaint {
+            tex,
+            tex_w,
+            tex_h,
+            sx: screen_x,
+            sy: screen_y,
+            mw: mon_w,
+            mh: mon_h,
+            top_radius: radius,
+            bottom_radius: radius,
+            brightness: 1.0,
+        })
+    })
 }
 
-/// Builds a non-interactive frosted backdrop `DrawingArea` whose screen origin is computed lazily
+/// Builds a pure-GPU frosted backdrop widget whose screen origin is computed lazily
 /// from its live allocated size (ideal for centered bottom Dock or top-right overlays).
 pub fn make_dynamic_glass_backdrop<F>(
     cache: GlassBackdropCache,
     radius: f64,
     rect_fn: F,
-) -> gtk::DrawingArea
+) -> GpuGlassBackdrop
 where
     F: Fn(f64, f64) -> (f64, f64, f64, f64) + 'static,
 {
-    let da = gtk::DrawingArea::new();
-    da.set_can_target(false);
-    da.set_hexpand(true);
-    da.set_vexpand(true);
-    da.set_draw_func(move |_da, cr, w, h| {
-        let wf = w as f64;
-        let hf = h as f64;
+    GpuGlassBackdrop::from_painter(move |wf, hf| {
         let (sx, sy, mw, mh) = rect_fn(wf, hf);
-        cache.paint_region(cr, wf, hf, sx, sy, mw, mh, radius);
-    });
-    da
+        let (tex, tex_w, tex_h) = cache.gpu_texture()?;
+        Some(GlassBackdropPaint {
+            tex,
+            tex_w,
+            tex_h,
+            sx,
+            sy,
+            mw,
+            mh,
+            top_radius: radius,
+            bottom_radius: radius,
+            brightness: 1.0,
+        })
+    })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PixelBackdropCacheKey {
-    w: i32,
-    h: i32,
-    scale: i32,
-    sx: i32,
-    sy: i32,
-    mw: i32,
-    mh: i32,
-    kind: String,
-    mode: u8,
-    accent_rgb: [u8; 3],
-    tint_milli: i32,
-    high_contrast: bool,
-    dragging: bool,
-    wp_gen: u64,
+/// Builds a pure-GPU Notch frosted backdrop widget using caller-supplied per-frame paint params.
+pub fn make_notch_glass_backdrop<F>(paint_fn: F) -> GpuGlassBackdrop
+where
+    F: Fn(f64, f64) -> Option<GlassBackdropPaint> + 'static,
+{
+    GpuGlassBackdrop::from_painter(paint_fn)
 }
 
 struct WidgetBackdropInner {
@@ -546,18 +731,9 @@ struct WidgetBackdropInner {
 mod backdrop_imp {
     use super::*;
 
+    #[derive(Default)]
     pub struct GlassBackdropWidgetPriv {
         pub(super) inner: RefCell<Option<WidgetBackdropInner>>,
-        pub(super) pixel_cache: RefCell<Option<(PixelBackdropCacheKey, gdk::MemoryTexture)>>,
-    }
-
-    impl Default for GlassBackdropWidgetPriv {
-        fn default() -> Self {
-            Self {
-                inner: RefCell::new(None),
-                pixel_cache: RefCell::new(None),
-            }
-        }
     }
 
     #[glib::object_subclass]
@@ -584,11 +760,16 @@ mod backdrop_imp {
 
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             let obj = self.obj();
-            let wi = obj.width();
-            let hi = obj.height();
+            self.snapshot_for_dims(snapshot, obj.width(), obj.height());
+        }
+    }
+
+    impl GlassBackdropWidgetPriv {
+        pub(super) fn snapshot_for_dims(&self, snapshot: &gtk::Snapshot, wi: i32, hi: i32) {
             if wi <= 0 || hi <= 0 {
                 return;
             }
+            let obj = self.obj();
             let Ok(guard) = self.inner.try_borrow() else {
                 return;
             };
@@ -632,83 +813,20 @@ mod backdrop_imp {
             let dragging = obj
                 .parent()
                 .is_some_and(|p| p.has_css_class("dragging") || p.has_css_class("resizing"));
-            let scale = obj.scale_factor().max(1);
-            let mode_u8 = if rstyle.mode == ringo_ipc::AppearanceMode::Dark {
-                1
-            } else {
-                0
-            };
-            let key = PixelBackdropCacheKey {
-                w: wi,
-                h: hi,
-                scale,
-                sx: sx.round() as i32,
-                sy: sy.round() as i32,
-                mw: mw.round() as i32,
-                mh: mh.round() as i32,
-                kind: st.kind.clone(),
-                mode: mode_u8,
-                accent_rgb: rstyle.accent_rgb,
-                tint_milli: (rstyle.tint * 1000.0).round() as i32,
-                high_contrast: rstyle.high_contrast,
+            let wp_tex = st.cache.gpu_texture();
+            snapshot_pixel_widget_frame(
+                snapshot,
+                wi as f64,
+                hi as f64,
+                &st.kind,
+                rstyle,
                 dragging,
-                wp_gen: st.cache.generation(),
-            };
-            let bounds = gtk::graphene::Rect::new(0.0, 0.0, wi as f32, hi as f32);
-            if let Ok(pc) = self.pixel_cache.try_borrow() {
-                if let Some((cached_key, cached_tex)) = pc.as_ref() {
-                    if *cached_key == key {
-                        snapshot.append_texture(cached_tex, &bounds);
-                        return;
-                    }
-                }
-            }
-
-            let cache_clone = st.cache.clone();
-            let kind_str = st.kind.clone();
-            drop(guard);
-
-            if let Ok(mut surf) = cairo::ImageSurface::create(
-                cairo::Format::ARgb32,
-                wi.saturating_mul(scale).max(1),
-                hi.saturating_mul(scale).max(1),
-            ) {
-                if let Ok(cr) = cairo::Context::new(&surf) {
-                    if scale > 1 {
-                        cr.scale(scale as f64, scale as f64);
-                    }
-                    draw_pixel_widget_frame(
-                        &cr,
-                        wi as f64,
-                        hi as f64,
-                        &kind_str,
-                        rstyle,
-                        dragging,
-                        &cache_clone,
-                        sx,
-                        sy,
-                        mw,
-                        mh,
-                    );
-                }
-                surf.flush();
-                let stride = surf.stride() as usize;
-                if let Ok(data) = surf.data() {
-                    let bytes = glib::Bytes::from(&*data);
-                    let tex = gdk::MemoryTexture::new(
-                        wi.saturating_mul(scale).max(1),
-                        hi.saturating_mul(scale).max(1),
-                        gdk::MemoryFormat::B8g8r8a8Premultiplied,
-                        &bytes,
-                        stride,
-                    );
-                    snapshot.append_texture(&tex, &bounds);
-                    drop(data);
-                    if let Ok(mut pc) = self.pixel_cache.try_borrow_mut() {
-                        *pc = Some((key, tex));
-                    }
-                }
-            }
+                wp_tex.as_ref(),
+                sx,
+                sy,
+                mw,
+                mh,
+            );
         }
     }
 }
@@ -720,12 +838,13 @@ glib::wrapper! {
 
 impl GlassBackdropWidget {
     pub fn clear_cache(&self) {
-        if let Ok(mut pc) = self.imp().pixel_cache.try_borrow_mut() {
-            *pc = None;
-        }
         if let Ok(mut inner) = self.imp().inner.try_borrow_mut() {
             *inner = None;
         }
+    }
+
+    pub(crate) fn snapshot_for_dims(&self, snapshot: &gtk::Snapshot, wi: i32, hi: i32) {
+        self.imp().snapshot_for_dims(snapshot, wi, hi);
     }
 }
 

@@ -11,6 +11,7 @@ let
   gpuVendor = if gpuOn then gpuCfg.gpuVendor else "auto";
   pinDisplayNode = gpuOn && gpuCfg.dualGpuEnable && gpuCfg.displayGpuPci != "";
   displayNode = "/dev/dri/by-path/pci-${gpuCfg.displayGpuPci}-render";
+  chromiumSmoothGpuFlags = "--enable-gpu-rasterization --enable-smooth-scrolling --ignore-gpu-blocklist";
   heavy = sp.features.heavyFlatpakApps;
   heavyCfg = sp.settings.heavyFlatpakApps;
   heavyAppEnabled = key:
@@ -28,6 +29,7 @@ let
         ${lib.concatStringsSep " \\\n        " (
           lib.optional pinDisplayNode ''--run 'node=${displayNode}; if [ -c "$node" ]; then set -- "--render-node-override=$node" "$@"; fi' ''
           ++ [
+            ''--add-flags "${chromiumSmoothGpuFlags}"''
             ''--add-flags "\''${NIXOS_OZONE_WL:+\''${WAYLAND_DISPLAY:+--enable-wayland-ime=true}}"''
           ]
         )}
@@ -47,6 +49,7 @@ let
           lib.optional pinDisplayNode ''--run 'node=${displayNode}; if [ -c "$node" ]; then set -- "--render-node-override=$node" "$@"; fi' ''
           ++ [
             "--suffix PATH : ${lib.makeBinPath [ pkgs.xdg-utils pkgs.git pkgs.bubblewrap ]}"
+            ''--add-flags "${chromiumSmoothGpuFlags}"''
             ''--add-flags "\''${NIXOS_OZONE_WL:+\''${WAYLAND_DISPLAY:+--enable-wayland-ime=true}}"''
           ]
         )}
@@ -65,6 +68,7 @@ let
         ${lib.concatStringsSep " \\\n        " (
           lib.optional pinDisplayNode ''--run 'node=${displayNode}; if [ -c "$node" ]; then set -- "--render-node-override=$node" "$@"; fi' ''
           ++ [
+            ''--add-flags "${chromiumSmoothGpuFlags}"''
             ''--add-flags "\''${NIXOS_OZONE_WL:+\''${WAYLAND_DISPLAY:+--enable-wayland-ime=true}}"''
           ]
         )}

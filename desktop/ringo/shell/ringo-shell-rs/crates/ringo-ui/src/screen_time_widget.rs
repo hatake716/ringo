@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use chrono::{Datelike, Local, Timelike};
 use gtk::prelude::*;
+use gtk::subclass::prelude::*;
 use ringo_common::color::icons8_accent_palette;
 use ringo_common::screen_time::{
     date_key_from_ymd, format_duration_compact_ja, format_duration_ja, format_duration_live_ja,
@@ -91,384 +92,622 @@ pub(crate) fn open_screen_time_settings() {
     sysinfo::spawn_detached_app("nixos-system-settings", &["--panel", "applications"]);
 }
 
-pub(crate) fn draw_donut_chart(
-    cr: &cairo::Context,
-    w: f64,
-    h: f64,
-    data: &ScreenTimeWidgetData,
-    style: WidgetRenderStyle,
-) {
-    if w <= 8.0 || h <= 8.0 {
-        return;
+mod st_gpu_imp {
+    use super::*;
+
+    #[inline]
+    fn rgba_u8(c: [u8; 3], a: f32) -> gdk::RGBA {
+        gdk::RGBA::new(
+            f32::from(c[0]) / 255.0,
+            f32::from(c[1]) / 255.0,
+            f32::from(c[2]) / 255.0,
+            a,
+        )
     }
-    let cx = w * 0.5;
-    let cy = h * 0.5;
-    let is_light = style.mode == AppearanceMode::Light;
-    let total: u64 = data.donut.iter().map(|(_, _, s)| *s).sum();
 
-    if style.pixel_art {
-        let [ink, _, _, _, paper] = icons8_accent_palette(style.accent_rgb);
-        let p = pixel_widgets::PIXEL_STEP;
-        let _ = cr.save();
-        cr.set_antialias(cairo::Antialias::None);
+    #[derive(Default)]
+    pub struct GpuStDotWidgetPriv {
+        pub(super) rgb: Cell<[u8; 3]>,
+        pub(super) render_style: RefCell<Option<Rc<Cell<WidgetRenderStyle>>>>,
+    }
 
-        let outer_r = (w.min(h) * 0.5 - 2.0).max(10.0);
-        let inner_r = (outer_r - 8.0).max(4.0);
-        let track_c = if is_light { ink } else { paper };
-        let steps = ((outer_r * 2.0 * PI) / p).ceil().max(24.0) as usize;
+    #[glib::object_subclass]
+    impl ObjectSubclass for GpuStDotWidgetPriv {
+        const NAME: &'static str = "RingoGpuStDotWidget";
+        type Type = super::GpuStDotWidget;
+        type ParentType = gtk::Widget;
+    }
 
-        for i in 0..steps {
-            let a = (i as f64 / steps as f64) * 2.0 * PI - 0.5 * PI;
-            let mid_r = (outer_r + inner_r) * 0.5;
-            for dr in [-2.0_f64, 0.0, 2.0] {
-                let r = (mid_r + dr).clamp(inner_r, outer_r);
-                let px = ((cx + r * a.cos()) / p).round() * p;
-                let py = ((cy + r * a.sin()) / p).round() * p;
-                cr.set_source_rgba(
-                    f64::from(track_c[0]) / 255.0,
-                    f64::from(track_c[1]) / 255.0,
-                    f64::from(track_c[2]) / 255.0,
-                    0.18,
-                );
-                cr.rectangle(px - 1.0, py - 1.0, p, p);
-                let _ = cr.fill();
+    impl ObjectImpl for GpuStDotWidgetPriv {
+        fn constructed(&self) {
+            self.parent_constructed();
+            let obj = self.obj();
+            obj.set_can_target(false);
+            obj.set_valign(gtk::Align::Center);
+        }
+    }
+
+    impl WidgetImpl for GpuStDotWidgetPriv {
+        fn measure(&self, _o: gtk::Orientation, _f: i32) -> (i32, i32, i32, i32) {
+            (6, 6, -1, -1)
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            let (wi, hi) = (obj.width(), obj.height());
+            if wi <= 0 || hi <= 0 {
+                return;
+            }
+            let pixel_art = self
+                .render_style
+                .borrow()
+                .as_ref()
+                .is_some_and(|r| r.get().pixel_art);
+            let rgba = rgba_u8(self.rgb.get(), 1.0);
+            let (wf, hf) = (wi as f32, hi as f32);
+            if pixel_art {
+                snapshot.append_color(&rgba, &gtk::graphene::Rect::new(0.0, 0.0, wf, hf));
+            } else {
+                let pb = gtk::gsk::PathBuilder::new();
+                pb.add_circle(&gtk::graphene::Point::new(wf * 0.5, hf * 0.5), wf.min(hf) * 0.5);
+                snapshot.append_fill(&pb.to_path(), gtk::gsk::FillRule::Winding, &rgba);
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub struct GpuStUsageBarPriv {
+        pub(super) frac: RefCell<Option<Rc<Cell<f64>>>>,
+        pub(super) rgb: Cell<[u8; 3]>,
+        pub(super) bar_h: Cell<i32>,
+        pub(super) render_style: RefCell<Option<Rc<Cell<WidgetRenderStyle>>>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for GpuStUsageBarPriv {
+        const NAME: &'static str = "RingoGpuStUsageBar";
+        type Type = super::GpuStUsageBar;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for GpuStUsageBarPriv {
+        fn constructed(&self) {
+            self.parent_constructed();
+            let obj = self.obj();
+            obj.set_can_target(false);
+            obj.set_hexpand(true);
+        }
+    }
+
+    impl WidgetImpl for GpuStUsageBarPriv {
+        fn measure(&self, o: gtk::Orientation, _f: i32) -> (i32, i32, i32, i32) {
+            match o {
+                gtk::Orientation::Vertical => {
+                    let h = self.bar_h.get().max(4);
+                    (h, h, -1, -1)
+                }
+                _ => (0, 0, -1, -1),
             }
         }
 
-        if total > 0 {
-            let mut cursor = 0usize;
-            for (idx, (_, rgb, secs)) in data.donut.iter().enumerate() {
-                let frac = *secs as f64 / total as f64;
-                let seg_steps = if idx + 1 == data.donut.len() {
-                    steps.saturating_sub(cursor)
-                } else {
-                    ((frac * steps as f64).round() as usize).max(1)
-                };
-                let end = (cursor + seg_steps).min(steps);
-                cr.set_source_rgb(
-                    f64::from(rgb[0]) / 255.0,
-                    f64::from(rgb[1]) / 255.0,
-                    f64::from(rgb[2]) / 255.0,
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            let (wi, hi) = (obj.width(), obj.height());
+            if wi <= 2 || hi <= 2 {
+                return;
+            }
+            let Some(style) = self.render_style.borrow().as_ref().map(|r| r.get()) else {
+                return;
+            };
+            let f = self.frac.borrow().as_ref().map(|c| c.get()).unwrap_or(0.0).clamp(0.0, 1.0);
+            let rgb = self.rgb.get();
+            let (w, h) = (wi as f64, hi as f64);
+            let is_light = style.mode == AppearanceMode::Light;
+
+            if style.pixel_art {
+                let [ink, _, _, _, paper] = icons8_accent_palette(style.accent_rgb);
+                let p = pixel_widgets::PIXEL_STEP;
+                let track_c = if is_light { ink } else { paper };
+                snapshot.append_color(
+                    &rgba_u8(track_c, 0.18),
+                    &gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32),
                 );
-                for i in cursor..end {
+                if f > 0.0 {
+                    let fw = (((w * f) / p).round() * p).clamp(p, w) as f32;
+                    snapshot.append_color(
+                        &rgba_u8(rgb, 1.0),
+                        &gtk::graphene::Rect::new(0.0, 0.0, fw, h as f32),
+                    );
+                }
+                return;
+            }
+
+            let wf = w as f32;
+            let hf = h as f32;
+            let r = (hf * 0.5).min(wf * 0.5);
+            let track_r = gtk::graphene::Rect::new(0.0, 0.0, wf, hf);
+            let track_rr = gtk::gsk::RoundedRect::from_rect(track_r, r);
+            let track_bg = if is_light {
+                gdk::RGBA::new(0.0, 0.0, 0.0, 0.09)
+            } else {
+                gdk::RGBA::new(1.0, 1.0, 1.0, 0.12)
+            };
+            snapshot.push_rounded_clip(&track_rr);
+            snapshot.append_color(&track_bg, &track_r);
+            snapshot.pop();
+
+            if f > 0.0 {
+                let fw = ((w * f).max(h.min(w))) as f32;
+                let fr = (hf * 0.5).min(fw * 0.5);
+                let fill_r = gtk::graphene::Rect::new(0.0, 0.0, fw, hf);
+                let fill_rr = gtk::gsk::RoundedRect::from_rect(fill_r, fr);
+                snapshot.push_rounded_clip(&fill_rr);
+                snapshot.append_color(&rgba_u8(rgb, 0.95), &fill_r);
+                snapshot.pop();
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub struct GpuStDonutChartPriv {
+        pub(super) data: RefCell<Option<Rc<RefCell<super::ScreenTimeWidgetData>>>>,
+        pub(super) render_style: RefCell<Option<Rc<Cell<WidgetRenderStyle>>>>,
+        pub(super) dim: Cell<i32>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for GpuStDonutChartPriv {
+        const NAME: &'static str = "RingoGpuStDonutChart";
+        type Type = super::GpuStDonutChart;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for GpuStDonutChartPriv {
+        fn constructed(&self) {
+            self.parent_constructed();
+            let obj = self.obj();
+            obj.set_can_target(false);
+            obj.set_valign(gtk::Align::Center);
+        }
+    }
+
+    impl WidgetImpl for GpuStDonutChartPriv {
+        fn measure(&self, _o: gtk::Orientation, _f: i32) -> (i32, i32, i32, i32) {
+            let d = self.dim.get().max(50);
+            (d, d, -1, -1)
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            let (wi, hi) = (obj.width(), obj.height());
+            if wi <= 8 || hi <= 8 {
+                return;
+            }
+            let (Some(d_rc), Some(rs_rc)) = (
+                self.data.borrow().as_ref().cloned(),
+                self.render_style.borrow().as_ref().cloned(),
+            ) else {
+                return;
+            };
+            let data = d_rc.borrow();
+            let style = rs_rc.get();
+            let (w, h) = (wi as f64, hi as f64);
+            let cx = w * 0.5;
+            let cy = h * 0.5;
+            let is_light = style.mode == AppearanceMode::Light;
+            let total: u64 = data.donut.iter().map(|(_, _, s)| *s).sum();
+
+            if style.pixel_art {
+                let [ink, _, _, _, paper] = icons8_accent_palette(style.accent_rgb);
+                let p = pixel_widgets::PIXEL_STEP;
+                let outer_r = (w.min(h) * 0.5 - 2.0).max(10.0);
+                let inner_r = (outer_r - 8.0).max(4.0);
+                let track_c = if is_light { ink } else { paper };
+                let track_rgba = rgba_u8(track_c, 0.18);
+                let steps = ((outer_r * 2.0 * PI) / p).ceil().max(24.0) as usize;
+                let pf = p as f32;
+
+                for i in 0..steps {
                     let a = (i as f64 / steps as f64) * 2.0 * PI - 0.5 * PI;
                     let mid_r = (outer_r + inner_r) * 0.5;
                     for dr in [-2.0_f64, 0.0, 2.0] {
                         let r = (mid_r + dr).clamp(inner_r, outer_r);
-                        let px = ((cx + r * a.cos()) / p).round() * p;
-                        let py = ((cy + r * a.sin()) / p).round() * p;
-                        cr.rectangle(px - 1.0, py - 1.0, p, p);
+                        let px = (((cx + r * a.cos()) / p).round() * p - 1.0) as f32;
+                        let py = (((cy + r * a.sin()) / p).round() * p - 1.0) as f32;
+                        snapshot.append_color(&track_rgba, &gtk::graphene::Rect::new(px, py, pf, pf));
                     }
                 }
-                let _ = cr.fill();
-                cursor = end;
-            }
-        }
 
-        let _ = cr.restore();
-        return;
-    }
-
-    let stroke_w = if w >= 54.0 { 7.5 } else { 6.0 };
-    let radius = (w.min(h) * 0.5 - stroke_w * 0.5 - 2.0).max(8.0);
-    cr.set_line_width(stroke_w);
-    cr.set_line_cap(cairo::LineCap::Butt);
-    if is_light {
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.09);
-    } else {
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.12);
-    }
-    cr.arc(cx, cy, radius, 0.0, 2.0 * PI);
-    let _ = cr.stroke();
-
-    if total > 0 {
-        let gap = if data.donut.len() > 1 { 0.04 } else { 0.0 };
-        let mut angle = -0.5 * PI;
-        for (_, rgb, secs) in &data.donut {
-            let full = (*secs as f64 / total as f64) * 2.0 * PI;
-            let draw = (full - gap).max(0.03);
-            cr.set_source_rgba(
-                f64::from(rgb[0]) / 255.0,
-                f64::from(rgb[1]) / 255.0,
-                f64::from(rgb[2]) / 255.0,
-                0.96,
-            );
-            cr.arc(cx, cy, radius, angle, angle + draw);
-            let _ = cr.stroke();
-            angle += full;
-        }
-    }
-}
-
-pub(crate) fn draw_hourly_stacked_bars(
-    cr: &cairo::Context,
-    w: f64,
-    h: f64,
-    data: &ScreenTimeWidgetData,
-    style: WidgetRenderStyle,
-    show_axis_labels: bool,
-) {
-    if w < 40.0 || h < 20.0 {
-        return;
-    }
-    let is_light = style.mode == AppearanceMode::Light;
-    let bottom_pad = if show_axis_labels { 14.0 } else { 2.0 };
-    let top_pad = 3.0;
-    let plot_h = (h - top_pad - bottom_pad).max(6.0);
-    let y_bot = top_pad + plot_h;
-    let count = data.hourly_slots.len().max(1);
-    let slot_w = w / count as f64;
-    let max_secs = data
-        .hourly_slots
-        .iter()
-        .map(|s| s.total_secs)
-        .max()
-        .unwrap_or(0)
-        .max(60);
-
-    if style.pixel_art {
-        let [ink, _, _, _, paper] = icons8_accent_palette(style.accent_rgb);
-        let p = pixel_widgets::PIXEL_STEP;
-        let _ = cr.save();
-        cr.set_antialias(cairo::Antialias::None);
-
-        let base_c = if is_light { ink } else { paper };
-        cr.set_source_rgba(
-            f64::from(base_c[0]) / 255.0,
-            f64::from(base_c[1]) / 255.0,
-            f64::from(base_c[2]) / 255.0,
-            0.22,
-        );
-        let by = (y_bot / p).floor() * p;
-        cr.rectangle(0.0, by, w, p);
-        let _ = cr.fill();
-
-        let bar_w = ((slot_w - 2.0).max(p) / p).floor().max(1.0) * p;
-        for (idx, slot) in data.hourly_slots.iter().enumerate() {
-            let bx = ((idx as f64 * slot_w + (slot_w - bar_w) * 0.5) / p).round() * p;
-            if idx == data.current_hour {
-                cr.set_source_rgba(
-                    f64::from(base_c[0]) / 255.0,
-                    f64::from(base_c[1]) / 255.0,
-                    f64::from(base_c[2]) / 255.0,
-                    0.10,
-                );
-                cr.rectangle(bx, top_pad, bar_w, (by - top_pad).max(0.0));
-                let _ = cr.fill();
-            }
-            if slot.total_secs == 0 {
-                continue;
-            }
-            let total_h = ((((slot.total_secs as f64 / max_secs as f64) * (by - top_pad)) / p)
-                .round()
-                * p)
-                .clamp(p, (by - top_pad).max(p));
-            let y_top = by - total_h;
-            let mut cur_y = by;
-            for (sidx, (_, rgb, seg_secs)) in slot.segments.iter().enumerate() {
-                if *seg_secs == 0 {
-                    continue;
+                if total > 0 {
+                    let mut cursor = 0usize;
+                    for (idx, (_, rgb, secs)) in data.donut.iter().enumerate() {
+                        let frac = *secs as f64 / total as f64;
+                        let seg_steps = if idx + 1 == data.donut.len() {
+                            steps.saturating_sub(cursor)
+                        } else {
+                            ((frac * steps as f64).round() as usize).max(1)
+                        };
+                        let end = (cursor + seg_steps).min(steps);
+                        let seg_rgba = rgba_u8(*rgb, 1.0);
+                        for i in cursor..end {
+                            let a = (i as f64 / steps as f64) * 2.0 * PI - 0.5 * PI;
+                            let mid_r = (outer_r + inner_r) * 0.5;
+                            for dr in [-2.0_f64, 0.0, 2.0] {
+                                let r = (mid_r + dr).clamp(inner_r, outer_r);
+                                let px = (((cx + r * a.cos()) / p).round() * p - 1.0) as f32;
+                                let py = (((cy + r * a.sin()) / p).round() * p - 1.0) as f32;
+                                snapshot.append_color(
+                                    &seg_rgba,
+                                    &gtk::graphene::Rect::new(px, py, pf, pf),
+                                );
+                            }
+                        }
+                        cursor = end;
+                    }
                 }
-                let seg_h = if sidx + 1 == slot.segments.len() {
-                    (cur_y - y_top).max(0.0)
-                } else {
-                    (((*seg_secs as f64 / slot.total_secs as f64) * total_h) / p)
+                return;
+            }
+
+            let stroke_w = if w >= 54.0 { 7.5_f32 } else { 6.0_f32 };
+            let radius = (w.min(h) * 0.5 - f64::from(stroke_w) * 0.5 - 2.0).max(8.0);
+            let rf = radius as f32;
+            let cxf = cx as f32;
+            let cyf = cy as f32;
+            let center = gtk::graphene::Point::new(cxf, cyf);
+            let stroke = gtk::gsk::Stroke::new(stroke_w);
+            stroke.set_line_cap(gtk::gsk::LineCap::Butt);
+
+            let bg_pb = gtk::gsk::PathBuilder::new();
+            bg_pb.add_circle(&center, rf);
+            let track_rgba = if is_light {
+                gdk::RGBA::new(0.0, 0.0, 0.0, 0.09)
+            } else {
+                gdk::RGBA::new(1.0, 1.0, 1.0, 0.12)
+            };
+            snapshot.append_stroke(&bg_pb.to_path(), &stroke, &track_rgba);
+
+            if total > 0 {
+                let gap = if data.donut.len() > 1 { 0.04 } else { 0.0 };
+                let mut angle = -0.5 * PI;
+                for (_, rgb, secs) in &data.donut {
+                    let full = (*secs as f64 / total as f64) * 2.0 * PI;
+                    let draw = (full - gap).max(0.03);
+                    let rgba = rgba_u8(*rgb, 0.96);
+                    let pb = gtk::gsk::PathBuilder::new();
+                    if draw >= 2.0 * PI - 0.005 {
+                        pb.add_circle(&center, rf);
+                    } else {
+                        let a0 = angle;
+                        let a1 = angle + draw;
+                        let large_arc = draw > PI;
+                        pb.move_to((cx + radius * a0.cos()) as f32, (cy + radius * a0.sin()) as f32);
+                        pb.svg_arc_to(
+                            rf,
+                            rf,
+                            0.0,
+                            large_arc,
+                            true,
+                            (cx + radius * a1.cos()) as f32,
+                            (cy + radius * a1.sin()) as f32,
+                        );
+                    }
+                    snapshot.append_stroke(&pb.to_path(), &stroke, &rgba);
+                    angle += full;
+                }
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub struct GpuStHourlyChartPriv {
+        pub(super) data: RefCell<Option<Rc<RefCell<super::ScreenTimeWidgetData>>>>,
+        pub(super) render_style: RefCell<Option<Rc<Cell<WidgetRenderStyle>>>>,
+        pub(super) size_dims: Cell<(i32, i32)>,
+        pub(super) show_axis_labels: Cell<bool>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for GpuStHourlyChartPriv {
+        const NAME: &'static str = "RingoGpuStHourlyChart";
+        type Type = super::GpuStHourlyChart;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for GpuStHourlyChartPriv {
+        fn constructed(&self) {
+            self.parent_constructed();
+            self.obj().set_can_target(false);
+        }
+    }
+
+    impl WidgetImpl for GpuStHourlyChartPriv {
+        fn measure(&self, o: gtk::Orientation, _f: i32) -> (i32, i32, i32, i32) {
+            let (dw, dh) = self.size_dims.get();
+            match o {
+                gtk::Orientation::Horizontal => (dw.max(40), dw.max(40), -1, -1),
+                gtk::Orientation::Vertical => (dh.max(20), dh.max(20), -1, -1),
+                _ => (0, 0, -1, -1),
+            }
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            let (wi, hi) = (obj.width(), obj.height());
+            let (w, h) = (wi as f64, hi as f64);
+            if w < 40.0 || h < 20.0 {
+                return;
+            }
+            let (Some(d_rc), Some(rs_rc)) = (
+                self.data.borrow().as_ref().cloned(),
+                self.render_style.borrow().as_ref().cloned(),
+            ) else {
+                return;
+            };
+            let data = d_rc.borrow();
+            let style = rs_rc.get();
+            let show_axis_labels = self.show_axis_labels.get();
+            let is_light = style.mode == AppearanceMode::Light;
+            let bottom_pad = if show_axis_labels { 14.0 } else { 2.0 };
+            let top_pad = 3.0;
+            let plot_h = (h - top_pad - bottom_pad).max(6.0);
+            let y_bot = top_pad + plot_h;
+            let count = data.hourly_slots.len().max(1);
+            let slot_w = w / count as f64;
+            let max_secs = data
+                .hourly_slots
+                .iter()
+                .map(|s| s.total_secs)
+                .max()
+                .unwrap_or(0)
+                .max(60);
+
+            if style.pixel_art {
+                let [ink, _, _, _, paper] = icons8_accent_palette(style.accent_rgb);
+                let p = pixel_widgets::PIXEL_STEP;
+                let base_c = if is_light { ink } else { paper };
+                let by = (y_bot / p).floor() * p;
+                snapshot.append_color(
+                    &rgba_u8(base_c, 0.22),
+                    &gtk::graphene::Rect::new(0.0, by as f32, w as f32, p as f32),
+                );
+                let bar_w = ((slot_w - 2.0).max(p) / p).floor().max(1.0) * p;
+                for (idx, slot) in data.hourly_slots.iter().enumerate() {
+                    let bx = ((idx as f64 * slot_w + (slot_w - bar_w) * 0.5) / p).round() * p;
+                    if idx == data.current_hour {
+                        snapshot.append_color(
+                            &rgba_u8(base_c, 0.10),
+                            &gtk::graphene::Rect::new(
+                                bx as f32,
+                                top_pad as f32,
+                                bar_w as f32,
+                                (by - top_pad).max(0.0) as f32,
+                            ),
+                        );
+                    }
+                    if slot.total_secs == 0 {
+                        continue;
+                    }
+                    let total_h = ((((slot.total_secs as f64 / max_secs as f64) * (by - top_pad)) / p)
                         .round()
-                        .max(1.0)
-                        * p
-                };
-                let ny = (cur_y - seg_h).max(y_top);
-                cr.set_source_rgb(
-                    f64::from(rgb[0]) / 255.0,
-                    f64::from(rgb[1]) / 255.0,
-                    f64::from(rgb[2]) / 255.0,
-                );
-                cr.rectangle(bx, ny, bar_w, (cur_y - ny).max(0.0));
-                let _ = cr.fill();
-                cur_y = ny;
-            }
-        }
-        let _ = cr.restore();
-    } else {
-        // Baseline + middle subtle guide
-        if is_light {
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.10);
-        } else {
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.12);
-        }
-        cr.set_line_width(1.0);
-        cr.move_to(0.0, y_bot);
-        cr.line_to(w, y_bot);
-        let _ = cr.stroke();
-
-        let gap = (slot_w * 0.28).clamp(1.2, 4.0);
-        let bar_w = (slot_w - gap).max(2.0);
-        for (idx, slot) in data.hourly_slots.iter().enumerate() {
-            let bx = idx as f64 * slot_w + (slot_w - bar_w) * 0.5;
-            if idx == data.current_hour {
-                if is_light {
-                    cr.set_source_rgba(0.0, 0.0, 0.0, 0.06);
-                } else {
-                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.08);
+                        * p)
+                        .clamp(p, (by - top_pad).max(p));
+                    let y_top = by - total_h;
+                    let mut cur_y = by;
+                    for (sidx, (_, rgb, seg_secs)) in slot.segments.iter().enumerate() {
+                        if *seg_secs == 0 {
+                            continue;
+                        }
+                        let seg_h = if sidx + 1 == slot.segments.len() {
+                            (cur_y - y_top).max(0.0)
+                        } else {
+                            (((*seg_secs as f64 / slot.total_secs as f64) * total_h) / p)
+                                .round()
+                                .max(1.0)
+                                * p
+                        };
+                        let ny = (cur_y - seg_h).max(y_top);
+                        let sh = (cur_y - ny).max(0.0);
+                        if sh > 0.0 {
+                            snapshot.append_color(
+                                &rgba_u8(*rgb, 1.0),
+                                &gtk::graphene::Rect::new(
+                                    bx as f32,
+                                    ny as f32,
+                                    bar_w as f32,
+                                    sh as f32,
+                                ),
+                            );
+                        }
+                        cur_y = ny;
+                    }
                 }
-                cr.rectangle(idx as f64 * slot_w + 0.5, top_pad, (slot_w - 1.0).max(1.0), plot_h);
-                let _ = cr.fill();
-            }
-            if slot.total_secs == 0 || slot.segments.is_empty() {
-                continue;
-            }
-            let total_h = ((slot.total_secs as f64 / max_secs as f64) * plot_h).clamp(2.0, plot_h);
-            let y_top = y_bot - total_h;
-            let r = (bar_w * 0.35).min(2.5).min(total_h * 0.5);
-            let _ = cr.save();
-            cr.new_sub_path();
-            cr.move_to(bx, y_bot);
-            cr.line_to(bx, y_top + r);
-            cr.arc(bx + r, y_top + r, r, PI, 1.5 * PI);
-            cr.line_to(bx + bar_w - r, y_top);
-            cr.arc(bx + bar_w - r, y_top + r, r, 1.5 * PI, 2.0 * PI);
-            cr.line_to(bx + bar_w, y_bot);
-            cr.close_path();
-            cr.clip();
-
-            let mut cur_y = y_bot;
-            for (sidx, (_, rgb, seg_secs)) in slot.segments.iter().enumerate() {
-                if *seg_secs == 0 {
-                    continue;
-                }
-                let seg_h = if sidx + 1 == slot.segments.len() {
-                    (cur_y - y_top).max(0.0)
+            } else {
+                let base_rgba = if is_light {
+                    gdk::RGBA::new(0.0, 0.0, 0.0, 0.10)
                 } else {
-                    ((*seg_secs as f64 / slot.total_secs as f64) * total_h).max(1.0)
+                    gdk::RGBA::new(1.0, 1.0, 1.0, 0.12)
                 };
-                let ny = (cur_y - seg_h).max(y_top);
-                cr.set_source_rgba(
-                    f64::from(rgb[0]) / 255.0,
-                    f64::from(rgb[1]) / 255.0,
-                    f64::from(rgb[2]) / 255.0,
-                    0.95,
+                snapshot.append_color(
+                    &base_rgba,
+                    &gtk::graphene::Rect::new(0.0, (y_bot - 0.5) as f32, w as f32, 1.0),
                 );
-                cr.rectangle(bx, ny, bar_w, (cur_y - ny).max(0.0));
-                let _ = cr.fill();
-                cur_y = ny;
-            }
-            let _ = cr.restore();
-        }
-    }
+                let gap = (slot_w * 0.28).clamp(1.2, 4.0);
+                let bar_w = (slot_w - gap).max(2.0);
+                for (idx, slot) in data.hourly_slots.iter().enumerate() {
+                    let bx = idx as f64 * slot_w + (slot_w - bar_w) * 0.5;
+                    if idx == data.current_hour {
+                        let cur_rgba = if is_light {
+                            gdk::RGBA::new(0.0, 0.0, 0.0, 0.06)
+                        } else {
+                            gdk::RGBA::new(1.0, 1.0, 1.0, 0.08)
+                        };
+                        snapshot.append_color(
+                            &cur_rgba,
+                            &gtk::graphene::Rect::new(
+                                (idx as f64 * slot_w + 0.5) as f32,
+                                top_pad as f32,
+                                (slot_w - 1.0).max(1.0) as f32,
+                                plot_h as f32,
+                            ),
+                        );
+                    }
+                    if slot.total_secs == 0 || slot.segments.is_empty() {
+                        continue;
+                    }
+                    let total_h =
+                        ((slot.total_secs as f64 / max_secs as f64) * plot_h).clamp(2.0, plot_h);
+                    let y_top = y_bot - total_h;
+                    let r = (bar_w * 0.35).min(2.5).min(total_h * 0.5) as f32;
+                    let bar_rect = gtk::graphene::Rect::new(
+                        bx as f32,
+                        y_top as f32,
+                        bar_w as f32,
+                        total_h as f32,
+                    );
+                    let top_sz = gtk::graphene::Size::new(r, r);
+                    let zero_sz = gtk::graphene::Size::zero();
+                    let rr = gtk::gsk::RoundedRect::new(bar_rect, top_sz, top_sz, zero_sz, zero_sz);
+                    snapshot.push_rounded_clip(&rr);
 
-    if show_axis_labels {
-        cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
-        cr.set_font_size(8.5);
-        if is_light {
-            cr.set_source_rgba(0.18, 0.20, 0.24, 0.70);
-        } else {
-            cr.set_source_rgba(0.92, 0.93, 0.96, 0.65);
-        }
-        for &(hour, lbl) in &[(0usize, "0時"), (6, "6時"), (12, "12時"), (18, "18時"), (23, "24時")]
-        {
-            if let Ok(ext) = cr.text_extents(lbl) {
-                let raw_x = if hour == 23 {
-                    w - ext.width()
+                    let mut cur_y = y_bot;
+                    for (sidx, (_, rgb, seg_secs)) in slot.segments.iter().enumerate() {
+                        if *seg_secs == 0 {
+                            continue;
+                        }
+                        let seg_h = if sidx + 1 == slot.segments.len() {
+                            (cur_y - y_top).max(0.0)
+                        } else {
+                            ((*seg_secs as f64 / slot.total_secs as f64) * total_h).max(1.0)
+                        };
+                        let ny = (cur_y - seg_h).max(y_top);
+                        let sh = (cur_y - ny).max(0.0);
+                        if sh > 0.0 {
+                            snapshot.append_color(
+                                &rgba_u8(*rgb, 0.95),
+                                &gtk::graphene::Rect::new(
+                                    bx as f32,
+                                    ny as f32,
+                                    bar_w as f32,
+                                    sh as f32,
+                                ),
+                            );
+                        }
+                        cur_y = ny;
+                    }
+                    snapshot.pop();
+                }
+            }
+
+            if show_axis_labels {
+                let lbl_rgba = if is_light {
+                    gdk::RGBA::new(0.18, 0.20, 0.24, 0.70)
                 } else {
-                    hour as f64 * slot_w
+                    gdk::RGBA::new(0.92, 0.93, 0.96, 0.65)
                 };
-                let tx = raw_x.clamp(0.0, (w - ext.width()).max(0.0));
-                cr.move_to(tx, h - 2.0);
-                let _ = cr.show_text(lbl);
+                let mut fd = pango::FontDescription::new();
+                fd.set_family("Sans");
+                fd.set_absolute_size(8.5 * f64::from(pango::SCALE));
+                for &(hour, lbl) in &[(0usize, "0時"), (6, "6時"), (12, "12時"), (18, "18時"), (23, "24時")]
+                {
+                    let layout = obj.create_pango_layout(Some(lbl));
+                    layout.set_font_description(Some(&fd));
+                    let (lw, lh) = layout.pixel_size();
+                    let raw_x = if hour == 23 {
+                        w - lw as f64
+                    } else {
+                        hour as f64 * slot_w
+                    };
+                    let tx = raw_x.clamp(0.0, (w - lw as f64).max(0.0));
+                    let ty = (h - lh as f64 - 1.0).max(0.0);
+                    snapshot.save();
+                    snapshot.translate(&gtk::graphene::Point::new(tx as f32, ty as f32));
+                    snapshot.append_layout(&layout, &lbl_rgba);
+                    snapshot.restore();
+                }
             }
         }
     }
 }
 
-pub(crate) fn draw_app_progress_bar(
-    cr: &cairo::Context,
-    w: f64,
-    h: f64,
-    frac: f64,
-    rgb: [u8; 3],
-    style: WidgetRenderStyle,
-) {
-    if w <= 2.0 || h <= 2.0 {
-        return;
-    }
-    let f = frac.clamp(0.0, 1.0);
-    let is_light = style.mode == AppearanceMode::Light;
+glib::wrapper! {
+    pub struct GpuStDotWidget(ObjectSubclass<st_gpu_imp::GpuStDotWidgetPriv>)
+        @extends gtk::Widget;
+}
 
-    if style.pixel_art {
-        let [ink, _, _, _, paper] = icons8_accent_palette(style.accent_rgb);
-        let p = pixel_widgets::PIXEL_STEP;
-        let _ = cr.save();
-        cr.set_antialias(cairo::Antialias::None);
-        let track_c = if is_light { ink } else { paper };
-        cr.set_source_rgba(
-            f64::from(track_c[0]) / 255.0,
-            f64::from(track_c[1]) / 255.0,
-            f64::from(track_c[2]) / 255.0,
-            0.18,
-        );
-        cr.rectangle(0.0, 0.0, w, h);
-        let _ = cr.fill();
-
-        if f > 0.0 {
-            let fw = (((w * f) / p).round() * p).clamp(p, w);
-            cr.set_source_rgb(
-                f64::from(rgb[0]) / 255.0,
-                f64::from(rgb[1]) / 255.0,
-                f64::from(rgb[2]) / 255.0,
-            );
-            cr.rectangle(0.0, 0.0, fw, h);
-            let _ = cr.fill();
-        }
-        let _ = cr.restore();
-        return;
-    }
-
-    let r = (h * 0.5).min(w * 0.5);
-    if is_light {
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.09);
-    } else {
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.12);
-    }
-    cr.new_sub_path();
-    cr.arc(r, r, r, 0.5 * PI, 1.5 * PI);
-    cr.line_to(w - r, 0.0);
-    cr.arc(w - r, r, r, 1.5 * PI, 0.5 * PI);
-    cr.close_path();
-    let _ = cr.fill();
-
-    if f > 0.0 {
-        let fw = (w * f).max(h.min(w));
-        let fr = (h * 0.5).min(fw * 0.5);
-        cr.set_source_rgba(
-            f64::from(rgb[0]) / 255.0,
-            f64::from(rgb[1]) / 255.0,
-            f64::from(rgb[2]) / 255.0,
-            0.95,
-        );
-        cr.new_sub_path();
-        cr.arc(fr, fr, fr, 0.5 * PI, 1.5 * PI);
-        cr.line_to(fw - fr, 0.0);
-        cr.arc(fw - fr, fr, fr, 1.5 * PI, 0.5 * PI);
-        cr.close_path();
-        let _ = cr.fill();
+impl GpuStDotWidget {
+    fn new(rgb: [u8; 3], render_style: Rc<Cell<WidgetRenderStyle>>) -> Self {
+        let w: Self = glib::Object::new();
+        w.imp().rgb.set(rgb);
+        *w.imp().render_style.borrow_mut() = Some(render_style);
+        w.set_size_request(6, 6);
+        w
     }
 }
 
-pub(crate) fn draw_color_dot(cr: &cairo::Context, w: f64, h: f64, rgb: [u8; 3], pixel_art: bool) {
-    cr.set_source_rgb(
-        f64::from(rgb[0]) / 255.0,
-        f64::from(rgb[1]) / 255.0,
-        f64::from(rgb[2]) / 255.0,
-    );
-    if pixel_art {
-        let _ = cr.save();
-        cr.set_antialias(cairo::Antialias::None);
-        cr.rectangle(0.0, 0.0, w, h);
-        let _ = cr.fill();
-        let _ = cr.restore();
-    } else {
-        cr.arc(w * 0.5, h * 0.5, w.min(h) * 0.5, 0.0, 2.0 * PI);
-        let _ = cr.fill();
+glib::wrapper! {
+    pub struct GpuStUsageBar(ObjectSubclass<st_gpu_imp::GpuStUsageBarPriv>)
+        @extends gtk::Widget;
+}
+
+impl GpuStUsageBar {
+    fn new(
+        bar_h: i32,
+        frac: Rc<Cell<f64>>,
+        rgb: [u8; 3],
+        render_style: Rc<Cell<WidgetRenderStyle>>,
+    ) -> Self {
+        let w: Self = glib::Object::new();
+        w.imp().bar_h.set(bar_h);
+        *w.imp().frac.borrow_mut() = Some(frac);
+        w.imp().rgb.set(rgb);
+        *w.imp().render_style.borrow_mut() = Some(render_style);
+        w.set_size_request(-1, bar_h);
+        w
+    }
+}
+
+glib::wrapper! {
+    pub struct GpuStDonutChart(ObjectSubclass<st_gpu_imp::GpuStDonutChartPriv>)
+        @extends gtk::Widget;
+}
+
+impl GpuStDonutChart {
+    fn new(
+        dim: i32,
+        data: Rc<RefCell<ScreenTimeWidgetData>>,
+        render_style: Rc<Cell<WidgetRenderStyle>>,
+    ) -> Self {
+        let w: Self = glib::Object::new();
+        w.imp().dim.set(dim);
+        *w.imp().data.borrow_mut() = Some(data);
+        *w.imp().render_style.borrow_mut() = Some(render_style);
+        w.set_size_request(dim, dim);
+        w
+    }
+}
+
+glib::wrapper! {
+    pub struct GpuStHourlyChart(ObjectSubclass<st_gpu_imp::GpuStHourlyChartPriv>)
+        @extends gtk::Widget;
+}
+
+impl GpuStHourlyChart {
+    fn new(
+        w_req: i32,
+        h_req: i32,
+        data: Rc<RefCell<ScreenTimeWidgetData>>,
+        render_style: Rc<Cell<WidgetRenderStyle>>,
+        show_axis_labels: bool,
+        hexpand: bool,
+    ) -> Self {
+        let w: Self = glib::Object::new();
+        w.imp().size_dims.set((w_req, h_req));
+        w.imp().show_axis_labels.set(show_axis_labels);
+        *w.imp().data.borrow_mut() = Some(data);
+        *w.imp().render_style.borrow_mut() = Some(render_style);
+        w.set_size_request(w_req, h_req);
+        w.set_hexpand(hexpand);
+        w
     }
 }
 
@@ -476,7 +715,7 @@ pub(crate) fn draw_color_dot(cr: &cairo::Context, w: f64, h: f64, rgb: [u8; 3], 
 struct WidgetAppRowHandle {
     time_lbl: gtk::Label,
     bar_frac: Rc<Cell<f64>>,
-    bar_area: Option<gtk::DrawingArea>,
+    bar_area: Option<GpuStUsageBar>,
 }
 
 fn rebuild_widget_app_rows(
@@ -575,15 +814,7 @@ fn rebuild_widget_app_rows(
     }
 
     for app in visible {
-        let dot = gtk::DrawingArea::new();
-        dot.set_content_width(6);
-        dot.set_content_height(6);
-        dot.set_valign(gtk::Align::Center);
-        let dot_rgb = app.color_rgb;
-        let rs_dot = Rc::clone(render_style);
-        dot.set_draw_func(move |_, cr, w, h| {
-            draw_color_dot(cr, w as f64, h as f64, dot_rgb, rs_dot.get().pixel_art);
-        });
+        let dot = GpuStDotWidget::new(app.color_rgb, Rc::clone(render_style));
 
         let name_lbl = gtk::Label::new(Some(&app.display_name));
         name_lbl.add_css_class("ringo-st-app-name");
@@ -635,22 +866,13 @@ fn rebuild_widget_app_rows(
             top.append(&name_lbl);
             top.append(&time_lbl);
 
-            let bar_area = gtk::DrawingArea::new();
-            bar_area.set_content_height(if size == "large" { 5 } else { 4 });
-            bar_area.set_hexpand(true);
-            let bar_rgb = app.color_rgb;
-            let frac_draw = Rc::clone(&bar_frac);
-            let rs_bar = Rc::clone(render_style);
-            bar_area.set_draw_func(move |_, cr, w, h| {
-                draw_app_progress_bar(
-                    cr,
-                    w as f64,
-                    h as f64,
-                    frac_draw.get(),
-                    bar_rgb,
-                    rs_bar.get(),
-                );
-            });
+            let bar_h = if size == "large" { 5 } else { 4 };
+            let bar_area = GpuStUsageBar::new(
+                bar_h,
+                Rc::clone(&bar_frac),
+                app.color_rgb,
+                Rc::clone(render_style),
+            );
 
             row.append(&top);
             row.append(&bar_area);
@@ -814,15 +1036,7 @@ pub(crate) fn populate_screen_time_preview_card(
             hero.set_vexpand(true);
             hero.set_valign(gtk::Align::Center);
 
-            let da = gtk::DrawingArea::new();
-            da.set_content_width(50);
-            da.set_content_height(50);
-            da.set_valign(gtk::Align::Center);
-            let d_ref = Rc::clone(&data_rc);
-            let rs_ref = Rc::clone(&render_style);
-            da.set_draw_func(move |_, cr, w, h| {
-                draw_donut_chart(cr, w as f64, h as f64, &d_ref.borrow(), rs_ref.get());
-            });
+            let da = GpuStDonutChart::new(50, Rc::clone(&data_rc), Rc::clone(&render_style));
 
             let right = gtk::Box::new(gtk::Orientation::Vertical, 1);
             right.set_valign(gtk::Align::Center);
@@ -852,21 +1066,14 @@ pub(crate) fn populate_screen_time_preview_card(
             left.set_size_request(124, -1);
             left.set_valign(gtk::Align::Center);
 
-            let ch = gtk::DrawingArea::new();
-            ch.set_content_width(120);
-            ch.set_content_height(42);
-            let d_ref = Rc::clone(&data_rc);
-            let rs_ref = Rc::clone(&render_style);
-            ch.set_draw_func(move |_, cr, w, h| {
-                draw_hourly_stacked_bars(
-                    cr,
-                    w as f64,
-                    h as f64,
-                    &d_ref.borrow(),
-                    rs_ref.get(),
-                    false,
-                );
-            });
+            let ch = GpuStHourlyChart::new(
+                120,
+                42,
+                Rc::clone(&data_rc),
+                Rc::clone(&render_style),
+                false,
+                false,
+            );
 
             left.append(&total_lbl);
             left.append(&ch);
@@ -895,35 +1102,19 @@ pub(crate) fn populate_screen_time_preview_card(
             hero_left.append(&total_lbl);
             hero_left.append(&active_lbl);
 
-            let da = gtk::DrawingArea::new();
-            da.set_content_width(54);
-            da.set_content_height(54);
-            da.set_valign(gtk::Align::Center);
-            let d_ref = Rc::clone(&data_rc);
-            let rs_ref = Rc::clone(&render_style);
-            da.set_draw_func(move |_, cr, w, h| {
-                draw_donut_chart(cr, w as f64, h as f64, &d_ref.borrow(), rs_ref.get());
-            });
+            let da = GpuStDonutChart::new(54, Rc::clone(&data_rc), Rc::clone(&render_style));
             hero.append(&hero_left);
             hero.append(&da);
             card.append(&hero);
 
-            let ch = gtk::DrawingArea::new();
-            ch.set_content_width(290);
-            ch.set_content_height(68);
-            ch.set_hexpand(true);
-            let d_ref_c = Rc::clone(&data_rc);
-            let rs_ref_c = Rc::clone(&render_style);
-            ch.set_draw_func(move |_, cr, w, h| {
-                draw_hourly_stacked_bars(
-                    cr,
-                    w as f64,
-                    h as f64,
-                    &d_ref_c.borrow(),
-                    rs_ref_c.get(),
-                    true,
-                );
-            });
+            let ch = GpuStHourlyChart::new(
+                290,
+                68,
+                Rc::clone(&data_rc),
+                Rc::clone(&render_style),
+                true,
+                true,
+            );
             card.append(&ch);
 
             rows_box.set_vexpand(true);
@@ -1028,8 +1219,8 @@ pub fn populate_screen_time_widget_card(
     active_lbl.set_xalign(0.0);
     active_lbl.set_ellipsize(pango::EllipsizeMode::End);
 
-    let mut donut_area: Option<gtk::DrawingArea> = None;
-    let mut chart_area: Option<gtk::DrawingArea> = None;
+    let mut donut_area: Option<GpuStDonutChart> = None;
+    let mut chart_area: Option<GpuStHourlyChart> = None;
     let rows_box = gtk::Box::new(gtk::Orientation::Vertical, if size == "large" { 4 } else { 3 });
 
     match size {
@@ -1042,15 +1233,7 @@ pub fn populate_screen_time_widget_card(
             hero.set_vexpand(true);
             hero.set_valign(gtk::Align::Center);
 
-            let da = gtk::DrawingArea::new();
-            da.set_content_width(50);
-            da.set_content_height(50);
-            da.set_valign(gtk::Align::Center);
-            let d_ref = Rc::clone(&data_rc);
-            let rs_ref = Rc::clone(&render_style);
-            da.set_draw_func(move |_, cr, w, h| {
-                draw_donut_chart(cr, w as f64, h as f64, &d_ref.borrow(), rs_ref.get());
-            });
+            let da = GpuStDonutChart::new(50, Rc::clone(&data_rc), Rc::clone(&render_style));
 
             let right = gtk::Box::new(gtk::Orientation::Vertical, 1);
             right.set_valign(gtk::Align::Center);
@@ -1081,21 +1264,14 @@ pub fn populate_screen_time_widget_card(
             left.set_size_request(124, -1);
             left.set_valign(gtk::Align::Center);
 
-            let ch = gtk::DrawingArea::new();
-            ch.set_content_width(120);
-            ch.set_content_height(42);
-            let d_ref = Rc::clone(&data_rc);
-            let rs_ref = Rc::clone(&render_style);
-            ch.set_draw_func(move |_, cr, w, h| {
-                draw_hourly_stacked_bars(
-                    cr,
-                    w as f64,
-                    h as f64,
-                    &d_ref.borrow(),
-                    rs_ref.get(),
-                    false,
-                );
-            });
+            let ch = GpuStHourlyChart::new(
+                120,
+                42,
+                Rc::clone(&data_rc),
+                Rc::clone(&render_style),
+                false,
+                false,
+            );
 
             left.append(&total_lbl);
             left.append(&ch);
@@ -1125,35 +1301,19 @@ pub fn populate_screen_time_widget_card(
             hero_left.append(&total_lbl);
             hero_left.append(&active_lbl);
 
-            let da = gtk::DrawingArea::new();
-            da.set_content_width(54);
-            da.set_content_height(54);
-            da.set_valign(gtk::Align::Center);
-            let d_ref = Rc::clone(&data_rc);
-            let rs_ref = Rc::clone(&render_style);
-            da.set_draw_func(move |_, cr, w, h| {
-                draw_donut_chart(cr, w as f64, h as f64, &d_ref.borrow(), rs_ref.get());
-            });
+            let da = GpuStDonutChart::new(54, Rc::clone(&data_rc), Rc::clone(&render_style));
             hero.append(&hero_left);
             hero.append(&da);
             card.append(&hero);
 
-            let ch = gtk::DrawingArea::new();
-            ch.set_content_width(290);
-            ch.set_content_height(68);
-            ch.set_hexpand(true);
-            let d_ref_c = Rc::clone(&data_rc);
-            let rs_ref_c = Rc::clone(&render_style);
-            ch.set_draw_func(move |_, cr, w, h| {
-                draw_hourly_stacked_bars(
-                    cr,
-                    w as f64,
-                    h as f64,
-                    &d_ref_c.borrow(),
-                    rs_ref_c.get(),
-                    true,
-                );
-            });
+            let ch = GpuStHourlyChart::new(
+                290,
+                68,
+                Rc::clone(&data_rc),
+                Rc::clone(&render_style),
+                true,
+                true,
+            );
             card.append(&ch);
 
             rows_box.set_vexpand(true);

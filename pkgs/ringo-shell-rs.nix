@@ -370,6 +370,8 @@ stdenvNoCC.mkDerivation {
       AMD_VULKAN_ICD
       LIBVA_DRIVER_NAME
       FREETYPE_PROPERTIES
+      GSK_RENDERER
+      MESA_SHADER_CACHE_MAX_SIZE
     )
 
     present_vars=()

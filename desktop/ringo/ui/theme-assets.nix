@@ -522,6 +522,9 @@ EOF
   # configures a primary display PCI address.
   chromeFlatpakFlags = pkgs.writeText "chrome-flatpak-flags.conf" (
     "--ozone-platform=x11\n"
+    + "--enable-gpu-rasterization\n"
+    + "--enable-smooth-scrolling\n"
+    + "--ignore-gpu-blocklist\n"
     + lib.optionalString (chromeRenderNode != null && chromeRenderNode != "")
       "--render-node-override=${chromeRenderNode}\n"
   );

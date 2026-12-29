@@ -13,6 +13,7 @@
 //!   (`LauncherArrangeMode::Alphabetical`) synced live with installed apps.
 
 use gtk::prelude::*;
+use gtk::subclass::prelude::*;
 use ringo_common::color::icons8_accent_palette;
 use ringo_ipc::{CompositorCommand, RectI32};
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,14 @@ const TILE_SCALE_VEL_EPS: f64 = 0.02;
 const TILE_LIFT_EPS: f64 = 0.1;
 const TILE_LOOKUP_PX: i32 = 56;
 const TILE_LOOKUP_ZOOM: f64 = 1.5;
+
+const PAGE_SETTLE_POS_PX: f64 = 0.35;
+const PAGE_SETTLE_VEL_PX: f64 = 1.5;
+const PAGE_SAVE_DEBOUNCE_MS: u64 = 280;
+const WHEEL_SETTLE_MS: u64 = 135;
+const MAX_CACHED_PAGES: usize = 5;
+
+static NEXT_LAUNCHER_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn deterministic_jiggle_params(desktop_id: &str) -> (f64, f64) {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -381,6 +390,448 @@ impl TileMotionState {
 
     pub fn ready_to_remove(&self) -> bool {
         self.exiting && self.cur_opacity <= TILE_OPACITY_EPS
+    }
+}
+
+pub(crate) fn page_stride_for_grid(grid_w: f64) -> f64 {
+    let w = grid_w.max(48.0);
+    w + (w * 0.055).clamp(10.0, 28.0)
+}
+
+pub(crate) fn rubber_band_distance(overshoot: f64, max_band: f64) -> f64 {
+    if overshoot <= 0.0 || max_band <= 0.0 {
+        return 0.0;
+    }
+    const COEFF: f64 = 0.55;
+    (COEFF * overshoot * max_band) / (max_band + COEFF * overshoot)
+}
+
+pub(crate) fn apply_page_rubber_band(raw_page: f64, page_count: usize) -> f64 {
+    let max_p = page_count.saturating_sub(1) as f64;
+    if raw_page < 0.0 {
+        -rubber_band_distance(-raw_page, ringo_ipc::motion::IOS_PAGE_RUBBER_MAX)
+    } else if raw_page > max_p {
+        max_p + rubber_band_distance(raw_page - max_p, ringo_ipc::motion::IOS_PAGE_RUBBER_MAX)
+    } else {
+        raw_page
+    }
+}
+
+pub(crate) fn inverse_page_rubber_band(vis_page: f64, page_count: usize) -> f64 {
+    let max_p = page_count.saturating_sub(1) as f64;
+    let max_band = ringo_ipc::motion::IOS_PAGE_RUBBER_MAX;
+    const COEFF: f64 = 0.55;
+    if vis_page < 0.0 {
+        let y = (-vis_page).min(max_band * 0.99);
+        -((y * max_band) / (COEFF * (max_band - y).max(1e-4)))
+    } else if vis_page > max_p {
+        let y = (vis_page - max_p).min(max_band * 0.99);
+        max_p + ((y * max_band) / (COEFF * (max_band - y).max(1e-4)))
+    } else {
+        vis_page
+    }
+}
+
+pub(crate) fn resolve_page_swipe_target(
+    start_page: usize,
+    cur_page_f: f64,
+    vel_pages: f64,
+    page_count: usize,
+) -> usize {
+    if page_count <= 1 {
+        return 0;
+    }
+    let max_p = (page_count - 1) as isize;
+    let max_pf = max_p as f64;
+    if cur_page_f < 0.0 && vel_pages <= 0.0 {
+        return 0;
+    }
+    if cur_page_f > max_pf && vel_pages >= 0.0 {
+        return max_p as usize;
+    }
+
+    let start_i = (start_page as isize).clamp(0, max_p);
+    let start_f = start_i as f64;
+    let projected = cur_page_f + vel_pages * ringo_ipc::motion::IOS_PAGE_FLICK_LOOKAHEAD_S;
+
+    if (cur_page_f - start_f).abs() < 1.0 {
+        if vel_pages >= ringo_ipc::motion::IOS_PAGE_FLICK_MIN_VEL
+            && cur_page_f > start_f - 0.15
+            && projected >= start_f + 0.18
+        {
+            return (start_i + 1).clamp(0, max_p) as usize;
+        }
+        if vel_pages <= -ringo_ipc::motion::IOS_PAGE_FLICK_MIN_VEL
+            && cur_page_f < start_f + 0.15
+            && projected <= start_f - 0.18
+        {
+            return (start_i - 1).clamp(0, max_p) as usize;
+        }
+        (projected.round() as isize).clamp((start_i - 1).max(0), (start_i + 1).min(max_p)) as usize
+    } else {
+        let capped = if vel_pages > 0.0 {
+            projected.min(cur_page_f + 1.0)
+        } else if vel_pages < 0.0 {
+            projected.max(cur_page_f - 1.0)
+        } else {
+            cur_page_f
+        };
+        (capped.round() as isize).clamp(0, max_p) as usize
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageScrollMode {
+    Settled,
+    Spring,
+    Bounce,
+    Gesture,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WheelScrollOutcome {
+    Ignored,
+    PreviewMoved,
+    CommittedPage(usize),
+    EdgeBounce,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PageScrollState {
+    pub pos: f64,
+    pub vel: f64,
+    pub raw_pos: f64,
+    pub target_page: usize,
+    pub gesture_start_page: usize,
+    pub mode: PageScrollMode,
+    pub omega: f32,
+    pub damping: f32,
+    pub wheel_accum: f64,
+    pub wheel_preview_active: bool,
+    pub last_wheel_time: Option<Instant>,
+    pub last_input_time: Option<Instant>,
+    pub vel_sample_pos: f64,
+    pub last_gesture_end: Option<Instant>,
+}
+
+impl PageScrollState {
+    pub fn new_settled(page: usize) -> Self {
+        let p = page as f64;
+        Self {
+            pos: p,
+            vel: 0.0,
+            raw_pos: p,
+            target_page: page,
+            gesture_start_page: page,
+            mode: PageScrollMode::Settled,
+            omega: ringo_ipc::motion::IOS_PAGE_SCROLL_OMEGA,
+            damping: ringo_ipc::motion::IOS_PAGE_SCROLL_DAMPING,
+            wheel_accum: 0.0,
+            wheel_preview_active: false,
+            last_wheel_time: None,
+            last_input_time: None,
+            vel_sample_pos: p,
+            last_gesture_end: None,
+        }
+    }
+
+    pub fn is_scrolling(&self) -> bool {
+        self.mode != PageScrollMode::Settled
+    }
+
+    pub fn snap_to_page(&mut self, page: usize) {
+        let p = page as f64;
+        self.pos = p;
+        self.vel = 0.0;
+        self.raw_pos = p;
+        self.target_page = page;
+        self.gesture_start_page = page;
+        self.mode = PageScrollMode::Settled;
+        self.omega = ringo_ipc::motion::IOS_PAGE_SCROLL_OMEGA;
+        self.damping = ringo_ipc::motion::IOS_PAGE_SCROLL_DAMPING;
+        self.wheel_accum = 0.0;
+        self.wheel_preview_active = false;
+        self.last_wheel_time = None;
+        self.last_input_time = None;
+        self.vel_sample_pos = p;
+        self.last_gesture_end = None;
+    }
+
+    pub fn scroll_to_page(&mut self, page: usize, page_count: usize, animate: bool) {
+        let clamped = page.min(page_count.saturating_sub(1));
+        self.wheel_accum = 0.0;
+        self.wheel_preview_active = false;
+        self.last_gesture_end = None;
+        if !animate {
+            self.snap_to_page(clamped);
+            return;
+        }
+        self.target_page = clamped;
+        self.raw_pos = clamped as f64;
+        self.omega = ringo_ipc::motion::IOS_PAGE_SCROLL_OMEGA;
+        self.damping = ringo_ipc::motion::IOS_PAGE_SCROLL_DAMPING;
+        if (self.pos - clamped as f64).abs() <= 1e-4 && self.vel.abs() <= 1e-3 {
+            self.pos = clamped as f64;
+            self.vel = 0.0;
+            self.mode = PageScrollMode::Settled;
+        } else {
+            self.mode = PageScrollMode::Spring;
+        }
+    }
+
+    pub fn bump_edge(&mut self, dir: i8, page_count: usize) {
+        if page_count <= 1 || dir == 0 {
+            return;
+        }
+        let max_p = page_count.saturating_sub(1);
+        self.target_page = if dir < 0 { 0 } else { max_p };
+        self.raw_pos = self.target_page as f64;
+        self.vel = (self.vel + f64::from(dir.signum()) * 2.0).clamp(-3.0, 3.0);
+        self.mode = PageScrollMode::Bounce;
+        self.omega = ringo_ipc::motion::IOS_PAGE_BOUNCE_OMEGA;
+        self.damping = ringo_ipc::motion::IOS_PAGE_BOUNCE_DAMPING;
+        self.wheel_accum = 0.0;
+        self.wheel_preview_active = false;
+        self.last_gesture_end = None;
+    }
+
+    pub fn begin_gesture(&mut self, page_count: usize, now: Instant) {
+        let max_p = page_count.saturating_sub(1);
+        self.gesture_start_page = (self.pos.round().max(0.0) as usize).min(max_p);
+        self.raw_pos = inverse_page_rubber_band(self.pos, page_count);
+        self.vel = 0.0;
+        self.mode = PageScrollMode::Gesture;
+        self.wheel_accum = 0.0;
+        self.wheel_preview_active = false;
+        self.last_wheel_time = None;
+        self.last_input_time = Some(now);
+        self.vel_sample_pos = self.pos;
+        self.last_gesture_end = None;
+    }
+
+    fn record_gesture_pos(&mut self, now: Instant, page_count: usize) {
+        self.pos = apply_page_rubber_band(self.raw_pos, page_count);
+        let dt_ev = self
+            .last_input_time
+            .map(|t| now.saturating_duration_since(t).as_secs_f64())
+            .unwrap_or(0.0);
+        if (0.004..=0.15).contains(&dt_ev) {
+            let inst_v = (self.pos - self.vel_sample_pos) / dt_ev;
+            self.vel = self.vel * 0.45 + inst_v * 0.55;
+            self.last_input_time = Some(now);
+            self.vel_sample_pos = self.pos;
+        } else if dt_ev > 0.15 {
+            self.vel = 0.0;
+            self.last_input_time = Some(now);
+            self.vel_sample_pos = self.pos;
+        }
+    }
+
+    pub fn update_gesture_delta(&mut self, delta_pages: f64, now: Instant, page_count: usize) {
+        if self.mode != PageScrollMode::Gesture {
+            self.begin_gesture(page_count, now);
+        }
+        self.raw_pos += delta_pages;
+        self.record_gesture_pos(now, page_count);
+    }
+
+    pub fn update_gesture_absolute(&mut self, offset_pages: f64, now: Instant, page_count: usize) {
+        if self.mode != PageScrollMode::Gesture {
+            self.begin_gesture(page_count, now);
+        }
+        self.raw_pos = self.gesture_start_page as f64 + offset_pages;
+        self.record_gesture_pos(now, page_count);
+    }
+
+    pub fn end_gesture(
+        &mut self,
+        page_count: usize,
+        now: Instant,
+        vel_override: Option<f64>,
+    ) -> usize {
+        let max_p = page_count.saturating_sub(1);
+        let eff_vel = vel_override.unwrap_or(self.vel).clamp(-12.0, 12.0);
+        self.vel = eff_vel;
+        self.target_page =
+            resolve_page_swipe_target(self.gesture_start_page, self.pos, eff_vel, page_count)
+                .min(max_p);
+        let max_pf = max_p as f64;
+        if self.pos < 0.0 || self.pos > max_pf {
+            self.mode = PageScrollMode::Bounce;
+            self.omega = ringo_ipc::motion::IOS_PAGE_BOUNCE_OMEGA;
+            self.damping = ringo_ipc::motion::IOS_PAGE_BOUNCE_DAMPING;
+        } else {
+            self.mode = PageScrollMode::Spring;
+            self.omega = ringo_ipc::motion::IOS_PAGE_SWIPE_SETTLE_OMEGA;
+            self.damping = ringo_ipc::motion::IOS_PAGE_SWIPE_SETTLE_DAMPING;
+        }
+        self.wheel_accum = 0.0;
+        self.wheel_preview_active = false;
+        self.last_gesture_end = Some(now);
+        self.target_page
+    }
+
+    pub fn apply_decelerate_velocity(
+        &mut self,
+        vel_pages: f64,
+        now: Instant,
+        page_count: usize,
+    ) -> Option<usize> {
+        if self.mode == PageScrollMode::Gesture {
+            return None;
+        }
+        let recent = self
+            .last_gesture_end
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(60));
+        if !recent {
+            return None;
+        }
+        if vel_pages.abs() < 0.02 {
+            return Some(self.target_page);
+        }
+        let max_p = page_count.saturating_sub(1);
+        let eff_vel = vel_pages.clamp(-12.0, 12.0);
+        self.vel = eff_vel;
+        self.target_page =
+            resolve_page_swipe_target(self.gesture_start_page, self.pos, eff_vel, page_count)
+                .min(max_p);
+        let max_pf = max_p as f64;
+        if self.pos < 0.0 || self.pos > max_pf {
+            self.mode = PageScrollMode::Bounce;
+            self.omega = ringo_ipc::motion::IOS_PAGE_BOUNCE_OMEGA;
+            self.damping = ringo_ipc::motion::IOS_PAGE_BOUNCE_DAMPING;
+        } else {
+            self.mode = PageScrollMode::Spring;
+            self.omega = ringo_ipc::motion::IOS_PAGE_SWIPE_SETTLE_OMEGA;
+            self.damping = ringo_ipc::motion::IOS_PAGE_SWIPE_SETTLE_DAMPING;
+        }
+        Some(self.target_page)
+    }
+
+    pub fn apply_wheel_delta(
+        &mut self,
+        delta: f64,
+        now: Instant,
+        page_count: usize,
+        animate: bool,
+    ) -> WheelScrollOutcome {
+        if page_count <= 1 || delta.abs() < 1e-4 {
+            return WheelScrollOutcome::Ignored;
+        }
+        let timed_out = self
+            .last_wheel_time
+            .is_some_and(|t| now.saturating_duration_since(t) > Duration::from_millis(220));
+        let sign_flipped = self.wheel_accum != 0.0 && (self.wheel_accum * delta) < 0.0;
+        if timed_out || sign_flipped {
+            self.wheel_accum = 0.0;
+            if self.wheel_preview_active {
+                self.vel_sample_pos = self.pos;
+            }
+        }
+        self.last_wheel_time = Some(now);
+        self.wheel_accum += delta;
+
+        if self.wheel_accum.abs() >= 0.85 {
+            let step = if self.wheel_accum > 0.0 {
+                1isize
+            } else {
+                -1isize
+            };
+            if delta.abs() >= 0.85 {
+                self.wheel_accum = 0.0;
+            } else {
+                self.wheel_accum -= step as f64;
+            }
+            self.wheel_preview_active = false;
+            let max_p = (page_count - 1) as isize;
+            let cur_target = self.target_page.min(page_count - 1) as isize;
+            let next = (cur_target + step).clamp(0, max_p) as usize;
+            if next != cur_target as usize {
+                self.scroll_to_page(next, page_count, animate);
+                WheelScrollOutcome::CommittedPage(next)
+            } else if animate {
+                self.bump_edge(step as i8, page_count);
+                WheelScrollOutcome::EdgeBounce
+            } else {
+                WheelScrollOutcome::Ignored
+            }
+        } else if animate && (self.mode == PageScrollMode::Settled || self.wheel_preview_active) {
+            if !self.wheel_preview_active {
+                self.last_input_time = Some(now);
+                self.vel_sample_pos = self.pos;
+                self.vel = 0.0;
+            }
+            self.wheel_preview_active = true;
+            self.mode = PageScrollMode::Gesture;
+            let base = self.target_page.min(page_count - 1) as f64;
+            self.raw_pos = base + self.wheel_accum * 0.55;
+            self.record_gesture_pos(now, page_count);
+            WheelScrollOutcome::PreviewMoved
+        } else {
+            WheelScrollOutcome::Ignored
+        }
+    }
+
+    pub fn settle_wheel_preview(&mut self, page_count: usize, animate: bool) -> Option<usize> {
+        if !self.wheel_preview_active {
+            return None;
+        }
+        self.wheel_preview_active = false;
+        let max_p = (page_count.saturating_sub(1)) as isize;
+        let cur_target = self.target_page.min(page_count.saturating_sub(1)) as isize;
+        let next = if self.wheel_accum.abs() >= 0.45 && page_count > 1 {
+            let step = if self.wheel_accum > 0.0 { 1 } else { -1 };
+            (cur_target + step).clamp(0, max_p) as usize
+        } else {
+            cur_target as usize
+        };
+        self.wheel_accum = 0.0;
+        self.scroll_to_page(next, page_count, animate);
+        Some(next)
+    }
+
+    pub fn step(&mut self, dt_s: f64, page_stride: f64) -> bool {
+        match self.mode {
+            PageScrollMode::Settled => false,
+            PageScrollMode::Gesture => false,
+            PageScrollMode::Spring | PageScrollMode::Bounce => {
+                let target = self.target_page as f32;
+                let (np, nv) = ringo_ipc::motion::step_damped_spring(
+                    self.pos as f32,
+                    self.vel as f32,
+                    target,
+                    self.omega,
+                    self.damping,
+                    dt_s as f32,
+                );
+                self.pos = f64::from(np);
+                self.vel = f64::from(nv);
+                let stride = page_stride.max(48.0);
+                let settled = (self.pos - self.target_page as f64).abs() * stride
+                    <= PAGE_SETTLE_POS_PX
+                    && self.vel.abs() * stride <= PAGE_SETTLE_VEL_PX;
+                if settled {
+                    self.pos = self.target_page as f64;
+                    self.vel = 0.0;
+                    self.raw_pos = self.pos;
+                    self.mode = PageScrollMode::Settled;
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+    }
+
+    pub fn visible_page_range(&self, page_count: usize) -> (usize, usize) {
+        let max_p = page_count.saturating_sub(1);
+        let lo = (self.pos.floor().max(0.0) as usize).min(max_p);
+        let hi = (self.pos.ceil().max(0.0) as usize).min(max_p);
+        (lo, hi)
+    }
+
+    pub fn highlighted_page(&self, page_count: usize) -> usize {
+        (self.pos.round().max(0.0) as usize).min(page_count.saturating_sub(1))
     }
 }
 
@@ -746,29 +1197,32 @@ pub fn load_launcher_config(widget_id: &str) -> AppLauncherConfig {
 }
 
 thread_local! {
-    static LAUNCHER_LISTENERS: RefCell<Vec<(String, glib::WeakRef<gtk::Box>, Rc<dyn Fn()>)>> =
+    static LAUNCHER_LISTENERS: RefCell<Vec<(String, u64, glib::WeakRef<gtk::Box>, Rc<dyn Fn()>)>> =
         const { RefCell::new(Vec::new()) };
 }
 
 fn register_launcher_listener(
     widget_id: &str,
+    runtime_id: u64,
     card_ref: glib::WeakRef<gtk::Box>,
     cb: Rc<dyn Fn()>,
 ) {
     LAUNCHER_LISTENERS.with(|cell| {
         let mut list = cell.borrow_mut();
-        list.retain(|(_, w, _)| w.upgrade().is_some());
-        list.push((widget_id.to_string(), card_ref, cb));
+        list.retain(|(_, _, w, _)| w.upgrade().is_some());
+        list.push((widget_id.to_string(), runtime_id, card_ref, cb));
     });
 }
 
-fn notify_launcher_listeners(widget_id: &str) {
+fn notify_launcher_listeners(widget_id: &str, origin_runtime_id: Option<u64>) {
     let cbs: Vec<Rc<dyn Fn()>> = LAUNCHER_LISTENERS.with(|cell| {
         let mut list = cell.borrow_mut();
-        list.retain(|(_, w, _)| w.upgrade().is_some());
+        list.retain(|(_, _, w, _)| w.upgrade().is_some());
         list.iter()
-            .filter(|(id, _, _)| id == widget_id)
-            .map(|(_, _, cb)| Rc::clone(cb))
+            .filter(|(id, rt_id, _, _)| {
+                id == widget_id && origin_runtime_id.is_none_or(|orig| orig != *rt_id)
+            })
+            .map(|(_, _, _, cb)| Rc::clone(cb))
             .collect()
     });
     if !cbs.is_empty() {
@@ -781,13 +1235,21 @@ fn notify_launcher_listeners(widget_id: &str) {
 }
 
 pub fn save_launcher_config(widget_id: &str, cfg: &AppLauncherConfig) {
+    save_launcher_config_with_origin(widget_id, cfg, None);
+}
+
+fn save_launcher_config_with_origin(
+    widget_id: &str,
+    cfg: &AppLauncherConfig,
+    origin_runtime_id: Option<u64>,
+) {
     let path = launcher_configs_path();
     let mut map = load_all_configs_at(&path);
     map.insert(widget_id.to_string(), cfg.clone());
     if let Ok(json) = serde_json::to_string_pretty(&map) {
         let _ = atomic_write(&path, json.as_bytes());
         LAUNCHER_CFG_REV.fetch_add(1, Ordering::Relaxed);
-        notify_launcher_listeners(widget_id);
+        notify_launcher_listeners(widget_id, origin_runtime_id);
     }
 }
 
@@ -2290,6 +2752,7 @@ pub fn estimate_icon_global_rect(
 
 struct LiveTile {
     desktop_id: String,
+    page: usize,
     widget: gtk::Overlay,
     tile_inner: gtk::Box,
     icon_wrap: gtk::Box,
@@ -2304,6 +2767,29 @@ struct LiveTile {
     applied_label_visible: bool,
     applied_label_compact: bool,
     applied_elevated: bool,
+    applied_visible: bool,
+    applied_opacity: f64,
+    applied_screen_x: f64,
+    applied_screen_y: f64,
+    applied_identity_transform: bool,
+}
+
+struct PagerWidgets {
+    page_count: usize,
+    max_dots: usize,
+    start: usize,
+    end: usize,
+    active_page: usize,
+    prev_btn: gtk::Button,
+    next_btn: gtk::Button,
+    dots: Vec<(usize, gtk::Button)>,
+    count_lbl: Option<gtk::Label>,
+}
+
+struct ActivePageSwipe {
+    active: bool,
+    start_x: f64,
+    start_y: f64,
 }
 
 struct ActiveIconDrag {
@@ -2348,6 +2834,7 @@ impl ActiveIconDrag {
 }
 
 struct LauncherCardRuntime {
+    runtime_id: u64,
     widget_id: String,
     monitor_name: String,
     mon_origin: Rc<Cell<(i32, i32)>>,
@@ -2364,18 +2851,27 @@ struct LauncherCardRuntime {
     metrics: LauncherGridMetrics,
     layout: PlacedLauncherLayout,
     tiles: Vec<LiveTile>,
+    materialized_pages: HashSet<usize>,
+    page_scroll: PageScrollState,
     icon_paintables: HashMap<String, gdk::Paintable>,
     icon_cache_scale: i32,
     icon_cache_gen: u64,
     last_header_key: Option<(i32, bool, bool, LauncherArrangeMode)>,
-    last_pager_key: Option<(usize, usize, usize)>,
+    pager_widgets: Option<PagerWidgets>,
     last_displayed_page: usize,
     initialized: bool,
     is_resizing: bool,
     grid_overflow_visible: bool,
+    applied_scrolling_class: bool,
     anim_tick_active: bool,
     last_tick_us: Option<i64>,
     drag: Option<ActiveIconDrag>,
+    page_swipe: Option<ActivePageSwipe>,
+    wheel_settle_timer: Option<glib::SourceId>,
+    page_save_timer: Option<glib::SourceId>,
+    prewarm_idle: Option<glib::SourceId>,
+    page_save_dirty: bool,
+    scroll_gesture_has_begin: bool,
     header: gtk::Box,
     title_lbl: gtk::Label,
     freq_btn: gtk::Button,
@@ -2383,7 +2879,7 @@ struct LauncherCardRuntime {
     align_btn: gtk::Button,
     grid_overlay: gtk::Overlay,
     grid_fixed: gtk::Fixed,
-    drop_guide: gtk::DrawingArea,
+    drop_guide: GpuLauncherDropGuide,
     pager_box: gtk::Box,
     frame_ref: glib::WeakRef<gtk::Box>,
 }
@@ -2393,6 +2889,201 @@ impl Drop for LauncherCardRuntime {
         if let Some(mut drag) = self.drag.take() {
             drag.cancel_timers();
         }
+        if let Some(t) = self.wheel_settle_timer.take() {
+            t.remove();
+        }
+        if let Some(t) = self.page_save_timer.take() {
+            t.remove();
+        }
+        if let Some(t) = self.prewarm_idle.take() {
+            t.remove();
+        }
+    }
+}
+
+mod drop_guide_imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct GpuLauncherDropGuidePriv {
+        pub(super) runtime: RefCell<Option<Weak<RefCell<super::LauncherCardRuntime>>>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for GpuLauncherDropGuidePriv {
+        const NAME: &'static str = "RingoGpuLauncherDropGuide";
+        type Type = super::GpuLauncherDropGuide;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for GpuLauncherDropGuidePriv {
+        fn constructed(&self) {
+            self.parent_constructed();
+            let obj = self.obj();
+            obj.set_can_target(false);
+            obj.set_hexpand(true);
+            obj.set_vexpand(true);
+        }
+    }
+
+    impl WidgetImpl for GpuLauncherDropGuidePriv {
+        fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            (0, 0, -1, -1)
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            if obj.width() <= 0 || obj.height() <= 0 {
+                return;
+            }
+            let Some(st_rc) = self
+                .runtime
+                .borrow()
+                .as_ref()
+                .and_then(|w| w.upgrade())
+            else {
+                return;
+            };
+            let Ok(guard) = st_rc.try_borrow() else {
+                return;
+            };
+            let Some(drag) = guard.drag.as_ref().filter(|d| d.active) else {
+                return;
+            };
+            let m = guard.metrics;
+            let rs = guard.render_style.get();
+            let [_, _, accent, _, _] = icons8_accent_palette(rs.accent_rgb);
+
+            if drag.hover_edge != 0 {
+                let p = drag
+                    .edge_hover_started
+                    .map(|t| {
+                        (t.elapsed().as_secs_f64()
+                            / (ringo_ipc::motion::IOS_ICON_EDGE_FLIP_MS as f64 / 1000.0))
+                            .clamp(0.0, 1.0)
+                    })
+                    .unwrap_or(0.0);
+                let strip_w = (m.cell_w * 0.36).clamp(18.0, 34.0).min(m.grid_w * 0.28);
+                let sx = if drag.hover_edge < 0 {
+                    2.0
+                } else {
+                    (m.grid_w - strip_w - 2.0).max(2.0)
+                };
+                let sy = 4.0;
+                let sh = (m.grid_h - 8.0).max(16.0);
+                if rs.pixel_art {
+                    crate::pixel_widgets::snapshot_pixel_snap_rect(
+                        snapshot,
+                        sx,
+                        sy,
+                        strip_w,
+                        sh,
+                        rs.accent_rgb,
+                    );
+                } else {
+                    let srect = gtk::graphene::Rect::new(
+                        sx as f32,
+                        sy as f32,
+                        strip_w as f32,
+                        sh as f32,
+                    );
+                    let rr = gtk::gsk::RoundedRect::from_rect(srect, 12.0);
+                    let fill = crate::pixel_widgets::rgba_u8(accent, (0.14 + 0.16 * p) as f32);
+                    let stroke = crate::pixel_widgets::rgba_u8(accent, (0.42 + 0.42 * p) as f32);
+                    snapshot.push_rounded_clip(&rr);
+                    snapshot.append_color(&fill, &srect);
+                    snapshot.pop();
+                    snapshot.append_border(&rr, &[1.2; 4], &[stroke; 4]);
+                }
+
+                let cx = (sx + strip_w * 0.5) as f32;
+                let cy = (sy + sh * 0.5) as f32;
+                let arm = ((strip_w * 0.24).clamp(4.0, 7.0)) as f32;
+                let dir = if drag.hover_edge < 0 { -1.0_f32 } else { 1.0_f32 };
+                let pb = gtk::gsk::PathBuilder::new();
+                pb.move_to(cx - dir * arm * 0.45, cy - arm);
+                pb.line_to(cx + dir * arm * 0.55, cy);
+                pb.line_to(cx - dir * arm * 0.45, cy + arm);
+                let stroke = gtk::gsk::Stroke::new(if rs.pixel_art { 2.0 } else { 2.2 });
+                stroke.set_line_cap(gtk::gsk::LineCap::Round);
+                stroke.set_line_join(gtk::gsk::LineJoin::Round);
+                snapshot.append_stroke(
+                    &pb.to_path(),
+                    &stroke,
+                    &crate::pixel_widgets::rgba_u8(accent, (0.72 + 0.28 * p) as f32),
+                );
+                return;
+            }
+
+            if !guard.cfg.auto_arrange {
+                if let DragPreviewModel::Free { base_slots, .. } = &drag.model {
+                    let target = drag.preview_target;
+                    let is_empty = !base_slots
+                        .iter()
+                        .any(|(id, &slot)| id != &drag.desktop_id && slot == target);
+                    if is_empty {
+                        let (_, col, row) = target;
+                        let tx = col as f64 * m.cell_w;
+                        let ty = row as f64 * m.cell_h;
+                        let icon_sz = f64::from(m.icon_px.max(20));
+                        let ix = tx + ((m.cell_w - icon_sz) * 0.5).max(0.0);
+                        let iy = if m.show_labels {
+                            ty + ((m.cell_h - (icon_sz + 16.0)) * 0.5).max(2.0)
+                        } else {
+                            ty + ((m.cell_h - icon_sz) * 0.5).max(0.0)
+                        };
+                        if rs.pixel_art {
+                            let step = 2.0_f32;
+                            let arm = ((icon_sz * 0.26).max(6.0)) as f32;
+                            let c = crate::pixel_widgets::rgba_u8(accent, 0.58);
+                            let pb = gtk::gsk::PathBuilder::new();
+                            for (dx, dy, sx_dir, sy_dir) in [
+                                (ix as f32, iy as f32, 1.0_f32, 1.0_f32),
+                                ((ix + icon_sz) as f32, iy as f32, -1.0, 1.0),
+                                (ix as f32, (iy + icon_sz) as f32, 1.0, -1.0),
+                                ((ix + icon_sz) as f32, (iy + icon_sz) as f32, -1.0, -1.0),
+                            ] {
+                                pb.move_to(dx + sx_dir * arm, dy);
+                                pb.line_to(dx, dy);
+                                pb.line_to(dx, dy + sy_dir * arm);
+                            }
+                            let stroke = gtk::gsk::Stroke::new(step);
+                            snapshot.append_stroke(&pb.to_path(), &stroke, &c);
+                        } else {
+                            let r = gtk::graphene::Rect::new(
+                                ix as f32,
+                                iy as f32,
+                                icon_sz as f32,
+                                icon_sz as f32,
+                            );
+                            let rr = gtk::gsk::RoundedRect::from_rect(r, (icon_sz * 0.24) as f32);
+                            snapshot.push_rounded_clip(&rr);
+                            snapshot.append_color(&gdk::RGBA::new(1.0, 1.0, 1.0, 0.10), &r);
+                            snapshot.pop();
+                            let border = crate::pixel_widgets::rgba_u8(accent, 0.28);
+                            snapshot.append_border(&rr, &[1.1; 4], &[border; 4]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct GpuLauncherDropGuide(ObjectSubclass<drop_guide_imp::GpuLauncherDropGuidePriv>)
+        @extends gtk::Widget;
+}
+
+impl GpuLauncherDropGuide {
+    fn new() -> Self {
+        let w: Self = glib::Object::new();
+        w.set_size_request(0, 0);
+        w
+    }
+
+    fn bind_runtime(&self, rt: Weak<RefCell<LauncherCardRuntime>>) {
+        *self.imp().runtime.borrow_mut() = Some(rt);
     }
 }
 
@@ -2413,9 +3104,12 @@ impl AppLauncherHandle {
         if guard.drag.is_some() {
             cancel_active_icon_drag(&mut guard, &weak);
         }
+        guard.page_swipe = None;
+        cancel_wheel_settle_timer(&mut guard);
+        cancel_prewarm_idle(&mut guard);
         guard.card_w = w;
         guard.card_h = h;
-        reconcile_launcher_contents(&mut guard, &weak, None, animate);
+        reconcile_launcher_contents(&mut guard, &weak, None, animate, false);
     }
 
     pub fn set_resizing(&self, resizing: bool) {
@@ -2429,9 +3123,15 @@ impl AppLauncherHandle {
             let weak = Rc::downgrade(&self.runtime);
             cancel_active_icon_drag(&mut guard, &weak);
         }
+        if resizing {
+            guard.page_swipe = None;
+            cancel_wheel_settle_timer(&mut guard);
+            cancel_prewarm_idle(&mut guard);
+        }
         guard.is_resizing = resizing;
         sync_grid_overflow_clip(&mut guard);
         if !resizing && !guard.anim_tick_active {
+            schedule_prewarm_adjacent_pages(&mut guard, &Rc::downgrade(&self.runtime));
             schedule_publish_launcher_rects(&guard.monitor_name, &guard.ipc);
         }
     }
@@ -2440,7 +3140,16 @@ impl AppLauncherHandle {
         let Ok(mut guard) = self.runtime.try_borrow_mut() else {
             return;
         };
+        guard.page_swipe = None;
+        cancel_wheel_settle_timer(&mut guard);
+        cancel_prewarm_idle(&mut guard);
+        cancel_pending_page_save(&mut guard);
+        let target_page = guard.cfg.current_page.min(guard.layout.page_count.saturating_sub(1));
+        guard.page_scroll.snap_to_page(target_page);
         let cell_h = guard.metrics.cell_h;
+        let grid_w = guard.metrics.grid_w;
+        let page_stride = page_stride_for_grid(grid_w);
+        let scroll_pos = guard.page_scroll.pos;
         let pixel_art = guard.render_style.get().pixel_art;
         let grid_fixed = guard.grid_fixed.clone();
         let mut i = 0;
@@ -2453,24 +3162,46 @@ impl AppLauncherHandle {
             } else {
                 guard.tiles[i].motion.target_jiggle_amp = 0.0;
                 guard.tiles[i].motion.snap_to_target();
-                apply_tile_visual(&grid_fixed, &mut guard.tiles[i], cell_h, pixel_art);
+                apply_tile_visual(
+                    &grid_fixed,
+                    &mut guard.tiles[i],
+                    cell_h,
+                    grid_w,
+                    scroll_pos,
+                    page_stride,
+                    false,
+                    pixel_art,
+                );
                 i += 1;
             }
         }
         guard.anim_tick_active = false;
         guard.last_tick_us = None;
         sync_grid_overflow_clip(&mut guard);
+        sync_grid_scrolling_class(&mut guard);
         schedule_publish_launcher_rects(&guard.monitor_name, &guard.ipc);
     }
 }
 
-fn find_tile_at(tiles: &[LiveTile], x: f64, y: f64) -> Option<usize> {
+fn tile_viewport_x(tile: &LiveTile, scroll_pos: f64, page_stride: f64) -> f64 {
+    if tile.motion.dragging {
+        tile.motion.cur_x
+    } else {
+        tile.motion.cur_x + (tile.page as f64 - scroll_pos) * page_stride
+    }
+}
+
+fn find_tile_at(tiles: &[LiveTile], x: f64, y: f64, scroll_pos: f64, page_stride: f64) -> Option<usize> {
     tiles.iter().position(|t| {
         !t.motion.exiting
-            && x >= t.motion.cur_x
-            && x <= t.motion.cur_x + t.motion.cur_w
-            && y >= t.motion.cur_y
-            && y <= t.motion.cur_y + t.motion.cur_h
+            && t.applied_visible
+            && {
+                let vx = tile_viewport_x(t, scroll_pos, page_stride);
+                x >= vx
+                    && x <= vx + t.motion.cur_w
+                    && y >= t.motion.cur_y
+                    && y <= t.motion.cur_y + t.motion.cur_h
+            }
     })
 }
 
@@ -2554,44 +3285,75 @@ fn sync_header_controls(rt: &mut LauncherCardRuntime) {
     );
 }
 
-fn rebuild_pager_dots(rt: &mut LauncherCardRuntime, state_weak: &Weak<RefCell<LauncherCardRuntime>>) {
-    let page_count = rt.layout.page_count;
-    let cur_page = rt.cfg.current_page.min(page_count.saturating_sub(1));
-    rebuild_pager_dots_for(rt, state_weak, page_count, cur_page);
-}
-
-fn rebuild_pager_dots_for(
+fn sync_pager_widgets(
     rt: &mut LauncherCardRuntime,
     state_weak: &Weak<RefCell<LauncherCardRuntime>>,
     page_count: usize,
-    cur_page: usize,
+    active_page: usize,
 ) {
     let page_count = page_count.max(1);
-    let cur_page = cur_page.min(page_count.saturating_sub(1));
-    let max_dots = (((rt.metrics.grid_w - 52.0) / 14.0).floor() as usize).clamp(0, 12);
-    let pager_key = if page_count <= 1 {
-        (0, 1, 0)
-    } else {
-        (cur_page, page_count, max_dots)
-    };
-    if rt.last_pager_key == Some(pager_key) {
+    let active_page = active_page.min(page_count.saturating_sub(1));
+    if page_count <= 1 {
+        if rt.pager_widgets.take().is_some() {
+            while let Some(c) = rt.pager_box.first_child() {
+                rt.pager_box.remove(&c);
+            }
+        }
+        rt.pager_box.set_visible(false);
         return;
     }
-    rt.last_pager_key = Some(pager_key);
+
+    let max_dots = (((rt.metrics.grid_w - 52.0) / 14.0).floor() as usize).clamp(0, 12);
+    let (start, end) = if max_dots < 2 {
+        (0, 0)
+    } else {
+        let count = page_count.min(max_dots);
+        let half = count / 2;
+        let s = if page_count <= count {
+            0
+        } else {
+            active_page
+                .saturating_sub(half)
+                .min(page_count.saturating_sub(count))
+        };
+        (s, (s + count).min(page_count))
+    };
+
+    if let Some(ref mut pw) = rt.pager_widgets {
+        if pw.page_count == page_count
+            && pw.max_dots == max_dots
+            && pw.start == start
+            && pw.end == end
+        {
+            if pw.active_page == active_page {
+                return;
+            }
+            pw.active_page = active_page;
+            pw.prev_btn.set_sensitive(active_page > 0);
+            pw.next_btn.set_sensitive(active_page + 1 < page_count);
+            if let Some(ref lbl) = pw.count_lbl {
+                lbl.set_text(&format!("{}/{}", active_page + 1, page_count));
+            }
+            for (p, dot) in &pw.dots {
+                if *p == active_page {
+                    dot.add_css_class("active");
+                } else {
+                    dot.remove_css_class("active");
+                }
+            }
+            return;
+        }
+    }
 
     while let Some(c) = rt.pager_box.first_child() {
         rt.pager_box.remove(&c);
-    }
-    if page_count <= 1 {
-        rt.pager_box.set_visible(false);
-        return;
     }
     rt.pager_box.set_visible(true);
 
     let prev_btn = gtk::Button::with_label("‹");
     prev_btn.add_css_class("ringo-launcher-page-btn");
     prev_btn.set_has_frame(false);
-    prev_btn.set_sensitive(cur_page > 0);
+    prev_btn.set_sensitive(active_page > 0);
     {
         let st = Weak::clone(state_weak);
         prev_btn.connect_clicked(move |_| {
@@ -2599,38 +3361,33 @@ fn rebuild_pager_dots_for(
             let Ok(mut guard) = st_rc.try_borrow_mut() else {
                 return;
             };
-            if guard.drag.is_some() {
+            if guard.drag.is_some() || guard.page_swipe.is_some() {
                 return;
             }
-            if guard.cfg.current_page > 0 {
-                guard.cfg.current_page -= 1;
-                save_launcher_config(&guard.widget_id, &guard.cfg);
-                reconcile_launcher_contents(&mut guard, &st, None, true);
+            let cur = guard
+                .page_scroll
+                .target_page
+                .min(guard.layout.page_count.saturating_sub(1));
+            if cur > 0 {
+                scroll_to_page_interactive(&mut guard, &st, cur - 1, true);
             }
         });
     }
     rt.pager_box.append(&prev_btn);
 
+    let mut dots = Vec::new();
+    let mut count_lbl = None;
     if max_dots < 2 {
-        let lbl = gtk::Label::new(Some(&format!("{}/{}", cur_page + 1, page_count)));
+        let lbl = gtk::Label::new(Some(&format!("{}/{}", active_page + 1, page_count)));
         lbl.add_css_class("ringo-launcher-page-count");
         lbl.set_valign(gtk::Align::Center);
         rt.pager_box.append(&lbl);
+        count_lbl = Some(lbl);
     } else {
-        let count = page_count.min(max_dots);
-        let half = count / 2;
-        let start = if page_count <= count {
-            0
-        } else {
-            cur_page
-                .saturating_sub(half)
-                .min(page_count.saturating_sub(count))
-        };
-        let end = (start + count).min(page_count);
         for p in start..end {
             let dot = gtk::Button::new();
             dot.add_css_class("ringo-launcher-dot");
-            if p == cur_page {
+            if p == active_page {
                 dot.add_css_class("active");
             }
             dot.set_has_frame(false);
@@ -2642,23 +3399,23 @@ fn rebuild_pager_dots_for(
                 let Ok(mut guard) = st_rc.try_borrow_mut() else {
                     return;
                 };
-                if guard.drag.is_some() {
+                if guard.drag.is_some() || guard.page_swipe.is_some() {
                     return;
                 }
-                if guard.cfg.current_page != p {
-                    guard.cfg.current_page = p;
-                    save_launcher_config(&guard.widget_id, &guard.cfg);
-                    reconcile_launcher_contents(&mut guard, &st, None, true);
+                let page_count = guard.layout.page_count;
+                if p < page_count && guard.page_scroll.target_page != p {
+                    scroll_to_page_interactive(&mut guard, &st, p, true);
                 }
             });
             rt.pager_box.append(&dot);
+            dots.push((p, dot));
         }
     }
 
     let next_btn = gtk::Button::with_label("›");
     next_btn.add_css_class("ringo-launcher-page-btn");
     next_btn.set_has_frame(false);
-    next_btn.set_sensitive(cur_page + 1 < page_count);
+    next_btn.set_sensitive(active_page + 1 < page_count);
     {
         let st = Weak::clone(state_weak);
         next_btn.connect_clicked(move |_| {
@@ -2666,17 +3423,31 @@ fn rebuild_pager_dots_for(
             let Ok(mut guard) = st_rc.try_borrow_mut() else {
                 return;
             };
-            if guard.drag.is_some() {
+            if guard.drag.is_some() || guard.page_swipe.is_some() {
                 return;
             }
-            if guard.cfg.current_page + 1 < guard.layout.page_count {
-                guard.cfg.current_page += 1;
-                save_launcher_config(&guard.widget_id, &guard.cfg);
-                reconcile_launcher_contents(&mut guard, &st, None, true);
+            let cur = guard
+                .page_scroll
+                .target_page
+                .min(guard.layout.page_count.saturating_sub(1));
+            if cur + 1 < guard.layout.page_count {
+                scroll_to_page_interactive(&mut guard, &st, cur + 1, true);
             }
         });
     }
     rt.pager_box.append(&next_btn);
+
+    rt.pager_widgets = Some(PagerWidgets {
+        page_count,
+        max_dots,
+        start,
+        end,
+        active_page,
+        prev_btn,
+        next_btn,
+        dots,
+        count_lbl,
+    });
 }
 
 fn compute_tile_icon_global_rect(rt: &LauncherCardRuntime, tile: &LiveTile) -> RectI32 {
@@ -2698,11 +3469,13 @@ fn compute_tile_icon_global_rect(rt: &LauncherCardRuntime, tile: &LiveTile) -> R
             }
         }
     }
+    let page_stride = page_stride_for_grid(rt.metrics.grid_w);
+    let vx = tile_viewport_x(tile, rt.page_scroll.pos, page_stride);
     estimate_icon_global_rect(
         (mx, my),
         rt.card_pos.get(),
         &rt.metrics,
-        tile.motion.cur_x,
+        vx,
         tile.motion.cur_y,
         tile.motion.cur_w,
         tile.motion.cur_h,
@@ -2750,7 +3523,10 @@ fn publish_monitor_launcher_rects_now(monitor_name: &str, ipc_override: Option<&
             ipc_client = Some(guard.ipc.clone());
         }
         for tile in &guard.tiles {
-            if tile.motion.exiting {
+            if tile.motion.exiting
+                || tile.page != guard.cfg.current_page
+                || !tile.applied_visible
+            {
                 continue;
             }
             if tile.icon_stage.width() <= 4 || tile.icon_stage.height() <= 4 {
@@ -2971,7 +3747,13 @@ fn build_app_tile_widget(
     (tile, tile_inner, icon_wrap, icon_stage, icon_pic, icon_img, lbl)
 }
 
-fn apply_tile_transform(grid_fixed: &gtk::Fixed, tile: &LiveTile, pixel_art: bool) {
+fn apply_tile_transform(
+    grid_fixed: &gtk::Fixed,
+    tile: &mut LiveTile,
+    draw_x: f64,
+    draw_y: f64,
+    pixel_art: bool,
+) {
     let (angle_deg, wobble_x, wobble_y) = jiggle_transform_offsets(&tile.motion, pixel_art);
     let is_identity = (tile.motion.cur_scale - 1.0).abs() < 0.001
         && angle_deg.abs() < 0.02
@@ -2979,13 +3761,25 @@ fn apply_tile_transform(grid_fixed: &gtk::Fixed, tile: &LiveTile, pixel_art: boo
         && wobble_x.abs() < 0.05
         && wobble_y.abs() < 0.05;
     if is_identity {
-        grid_fixed.move_(&tile.widget, tile.motion.cur_x, tile.motion.cur_y);
+        if tile.applied_identity_transform
+            && (draw_x - tile.applied_screen_x).abs() < 0.01
+            && (draw_y - tile.applied_screen_y).abs() < 0.01
+        {
+            return;
+        }
+        tile.applied_identity_transform = true;
+        tile.applied_screen_x = draw_x;
+        tile.applied_screen_y = draw_y;
+        grid_fixed.move_(&tile.widget, draw_x, draw_y);
         return;
     }
+    tile.applied_identity_transform = false;
+    tile.applied_screen_x = f64::NAN;
+    tile.applied_screen_y = f64::NAN;
     let cx = (tile.motion.cur_w * 0.5) as f32;
     let cy = (tile.motion.cur_h * 0.5) as f32;
-    let tx = (tile.motion.cur_x + wobble_x) as f32 + cx;
-    let ty = (tile.motion.cur_y + tile.motion.cur_lift_y + wobble_y) as f32 + cy;
+    let tx = (draw_x + wobble_x) as f32 + cx;
+    let ty = (draw_y + tile.motion.cur_lift_y + wobble_y) as f32 + cy;
     let mut transform = gtk::gsk::Transform::new().translate(&gtk::graphene::Point::new(tx, ty));
     if angle_deg.abs() >= 0.02 {
         transform = transform.rotate(angle_deg as f32);
@@ -2998,12 +3792,33 @@ fn apply_tile_transform(grid_fixed: &gtk::Fixed, tile: &LiveTile, pixel_art: boo
     grid_fixed.set_child_transform(&tile.widget, Some(&transform));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_tile_visual(
     grid_fixed: &gtk::Fixed,
     tile: &mut LiveTile,
     cell_h: f64,
+    grid_w: f64,
+    scroll_pos: f64,
+    page_stride: f64,
+    grid_overflow_visible: bool,
     pixel_art: bool,
 ) {
+    let draw_x = tile_viewport_x(tile, scroll_pos, page_stride);
+    let in_viewport = tile.motion.dragging
+        || tile.motion.landing
+        || (draw_x + tile.motion.cur_w > -12.0 && draw_x < grid_w + 12.0);
+    if !in_viewport {
+        if tile.applied_visible {
+            tile.applied_visible = false;
+            tile.widget.set_visible(false);
+        }
+        return;
+    }
+    if !tile.applied_visible {
+        tile.applied_visible = true;
+        tile.widget.set_visible(true);
+    }
+
     let tw = tile.motion.cur_w.round().max(20.0) as i32;
     let th = tile.motion.cur_h.round().max(20.0) as i32;
     if tw != tile.applied_w || th != tile.applied_h {
@@ -3053,8 +3868,22 @@ fn apply_tile_visual(
         tile.widget.set_clip_overlay(&tile.tile_inner, !elevated);
     }
 
-    tile.widget.set_opacity(tile.motion.cur_opacity.clamp(0.0, 1.0));
-    apply_tile_transform(grid_fixed, tile, pixel_art);
+    let mut eff_opacity = tile.motion.cur_opacity.clamp(0.0, 1.0);
+    if grid_overflow_visible
+        && !tile.motion.dragging
+        && !tile.motion.landing
+        && (draw_x < 0.0 || draw_x + tile.motion.cur_w > grid_w)
+    {
+        let visible_w = ((draw_x + tile.motion.cur_w).min(grid_w) - draw_x.max(0.0)).max(0.0);
+        eff_opacity *= (visible_w / tile.motion.cur_w.max(1.0)).clamp(0.0, 1.0);
+    }
+    if (eff_opacity - tile.applied_opacity).abs() > 0.002 {
+        tile.applied_opacity = eff_opacity;
+        tile.widget.set_opacity(eff_opacity);
+    }
+
+    let draw_y = tile.motion.cur_y;
+    apply_tile_transform(grid_fixed, tile, draw_x, draw_y, pixel_art);
 }
 
 fn sync_grid_overflow_clip(rt: &mut LauncherCardRuntime) {
@@ -3072,6 +3901,390 @@ fn sync_grid_overflow_clip(rt: &mut LauncherCardRuntime) {
         rt.grid_overlay.set_overflow(ov);
         rt.grid_overlay.set_clip_overlay(&rt.grid_fixed, !allow_overflow);
     }
+}
+
+fn sync_grid_scrolling_class(rt: &mut LauncherCardRuntime) {
+    let scrolling =
+        rt.page_scroll.is_scrolling() || rt.page_swipe.as_ref().is_some_and(|s| s.active);
+    if scrolling != rt.applied_scrolling_class {
+        rt.applied_scrolling_class = scrolling;
+        if scrolling {
+            rt.grid_fixed.add_css_class("scrolling");
+        } else {
+            rt.grid_fixed.remove_css_class("scrolling");
+        }
+    }
+}
+
+fn cancel_wheel_settle_timer(rt: &mut LauncherCardRuntime) {
+    if let Some(t) = rt.wheel_settle_timer.take() {
+        t.remove();
+    }
+}
+
+fn cancel_prewarm_idle(rt: &mut LauncherCardRuntime) {
+    if let Some(t) = rt.prewarm_idle.take() {
+        t.remove();
+    }
+}
+
+fn cancel_pending_page_save(rt: &mut LauncherCardRuntime) {
+    if let Some(t) = rt.page_save_timer.take() {
+        t.remove();
+    }
+    rt.page_save_dirty = false;
+}
+
+fn schedule_debounced_page_save(
+    rt: &mut LauncherCardRuntime,
+    state_weak: &Weak<RefCell<LauncherCardRuntime>>,
+) {
+    if let Some(t) = rt.page_save_timer.take() {
+        t.remove();
+    }
+    rt.page_save_dirty = true;
+    let st = Weak::clone(state_weak);
+    let timer_id = glib::timeout_add_local_once(
+        Duration::from_millis(PAGE_SAVE_DEBOUNCE_MS),
+        move || {
+            let Some(st_rc) = st.upgrade() else { return };
+            let to_save = {
+                let Ok(mut guard) = st_rc.try_borrow_mut() else {
+                    return;
+                };
+                guard.page_save_timer = None;
+                if !guard.page_save_dirty {
+                    return;
+                }
+                guard.page_save_dirty = false;
+                (
+                    guard.widget_id.clone(),
+                    guard.cfg.clone(),
+                    guard.runtime_id,
+                )
+            };
+            save_launcher_config_with_origin(&to_save.0, &to_save.1, Some(to_save.2));
+        },
+    );
+    rt.page_save_timer = Some(timer_id);
+}
+
+fn ensure_page_materialized(rt: &mut LauncherCardRuntime, page: usize) {
+    if rt.materialized_pages.contains(&page) || page >= rt.layout.page_count {
+        return;
+    }
+    let existing_ids: HashSet<String> = rt
+        .tiles
+        .iter()
+        .filter(|t| !t.motion.exiting)
+        .map(|t| t.desktop_id.clone())
+        .collect();
+    let apps_by_id: HashMap<&str, &LauncherAppInfo> = rt
+        .apps
+        .iter()
+        .map(|a| (a.desktop_id.as_str(), a))
+        .collect();
+    let metrics = rt.metrics;
+    let scale_factor = rt.grid_fixed.scale_factor().max(1);
+    let scroll_pos = rt.page_scroll.pos;
+    let page_stride = page_stride_for_grid(metrics.grid_w);
+
+    for item in rt.layout.items.iter().filter(|p| p.page == page) {
+        if existing_ids.contains(&item.desktop_id) {
+            continue;
+        }
+        let Some(&app_info) = apps_by_id.get(item.desktop_id.as_str()) else {
+            continue;
+        };
+        let x0 = (item.col as f64 * metrics.cell_w).floor();
+        let x1 = ((item.col + 1) as f64 * metrics.cell_w)
+            .floor()
+            .min(metrics.grid_w.floor());
+        let y0 = (item.row as f64 * metrics.cell_h).floor();
+        let y1 = ((item.row + 1) as f64 * metrics.cell_h)
+            .floor()
+            .min(metrics.grid_h.floor());
+        let tw = (x1 - x0).max(20.0);
+        let th = (y1 - y0).max(20.0);
+
+        let motion = TileMotionState::new_settled(
+            x0,
+            y0,
+            tw,
+            th,
+            metrics.icon_px,
+            metrics.show_labels,
+        )
+        .with_jiggle_id(&item.desktop_id);
+
+        let (tile_w, tile_inner, icon_wrap, icon_stage, icon_pic, icon_img, label) =
+            build_app_tile_widget(
+                app_info,
+                &mut rt.icon_paintables,
+                &metrics,
+                scale_factor,
+                tw.round() as i32,
+                th.round() as i32,
+                1.0,
+            );
+        let draw_x = x0 + (page as f64 - scroll_pos) * page_stride;
+        let in_viewport = draw_x + tw > -12.0 && draw_x < metrics.grid_w + 12.0;
+        tile_w.set_visible(in_viewport);
+        rt.grid_fixed.put(&tile_w, draw_x, y0);
+        let live = LiveTile {
+            desktop_id: item.desktop_id.clone(),
+            page,
+            widget: tile_w,
+            tile_inner,
+            icon_wrap,
+            icon_stage,
+            icon_pic,
+            icon_img,
+            label,
+            motion,
+            applied_w: tw.round() as i32,
+            applied_h: th.round() as i32,
+            applied_icon_px: metrics.icon_px,
+            applied_label_visible: metrics.show_labels,
+            applied_label_compact: metrics.cell_h < 62.0,
+            applied_elevated: false,
+            applied_visible: in_viewport,
+            applied_opacity: 1.0,
+            applied_screen_x: draw_x,
+            applied_screen_y: y0,
+            applied_identity_transform: true,
+        };
+        rt.tiles.push(live);
+    }
+
+    rt.materialized_pages.insert(page);
+
+    if let Some(top_widget) = rt
+        .tiles
+        .iter()
+        .find(|t| t.motion.dragging || t.motion.landing)
+        .map(|t| t.widget.clone())
+    {
+        if let Some(last) = rt.grid_fixed.last_child() {
+            if last != *top_widget.upcast_ref::<gtk::Widget>() {
+                top_widget.insert_after(&rt.grid_fixed, Some(&last));
+            }
+        }
+    }
+}
+
+fn ensure_visible_pages_materialized(rt: &mut LauncherCardRuntime) {
+    let (lo, hi) = rt.page_scroll.visible_page_range(rt.layout.page_count);
+    for p in lo..=hi {
+        ensure_page_materialized(rt, p);
+    }
+}
+
+fn next_unmaterialized_neighbor(rt: &LauncherCardRuntime) -> Option<usize> {
+    let page_count = rt.layout.page_count;
+    if page_count <= 1 {
+        return None;
+    }
+    let cur = rt.cfg.current_page.min(page_count.saturating_sub(1));
+    let candidates = [
+        (cur + 1 < page_count).then_some(cur + 1),
+        (cur > 0).then_some(cur - 1),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|p| !rt.materialized_pages.contains(p))
+}
+
+fn schedule_prewarm_adjacent_pages(
+    rt: &mut LauncherCardRuntime,
+    state_weak: &Weak<RefCell<LauncherCardRuntime>>,
+) {
+    if rt.layout.page_count <= 1
+        || rt.is_resizing
+        || rt.drag.is_some()
+        || rt.page_swipe.is_some()
+        || rt.prewarm_idle.is_some()
+        || next_unmaterialized_neighbor(rt).is_none()
+    {
+        return;
+    }
+    let st = Weak::clone(state_weak);
+    let weak_grid = rt.grid_fixed.downgrade();
+    let id = glib::idle_add_local_once(move || {
+        let (Some(_grid), Some(st_rc)) = (weak_grid.upgrade(), st.upgrade()) else {
+            return;
+        };
+        let Ok(mut guard) = st_rc.try_borrow_mut() else {
+            return;
+        };
+        guard.prewarm_idle = None;
+        if guard.is_resizing || guard.drag.is_some() || guard.page_swipe.is_some() {
+            return;
+        }
+        if let Some(p) = next_unmaterialized_neighbor(&guard) {
+            ensure_page_materialized(&mut guard, p);
+        }
+        schedule_prewarm_adjacent_pages(&mut guard, &st);
+    });
+    rt.prewarm_idle = Some(id);
+}
+
+fn prune_distant_materialized_pages(rt: &mut LauncherCardRuntime) {
+    if rt.page_scroll.mode != PageScrollMode::Settled
+        || rt.drag.is_some()
+        || rt.page_swipe.is_some()
+        || rt.materialized_pages.len() <= MAX_CACHED_PAGES
+    {
+        return;
+    }
+    let cur = rt
+        .cfg
+        .current_page
+        .min(rt.layout.page_count.saturating_sub(1));
+    let mut ranked: Vec<usize> = rt.materialized_pages.iter().copied().collect();
+    ranked.sort_by_key(|&p| (p.abs_diff(cur), p));
+    let keep: HashSet<usize> = ranked.into_iter().take(MAX_CACHED_PAGES).collect();
+
+    let mut i = 0;
+    while i < rt.tiles.len() {
+        let t = &rt.tiles[i];
+        if !keep.contains(&t.page) && !t.motion.dragging && !t.motion.landing && !t.motion.exiting {
+            let dead = rt.tiles.swap_remove(i);
+            if dead.widget.parent().is_some() {
+                rt.grid_fixed.remove(&dead.widget);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    rt.materialized_pages.retain(|p| keep.contains(p));
+}
+
+fn apply_all_tiles_for_page_scroll(
+    rt: &mut LauncherCardRuntime,
+    state_weak: &Weak<RefCell<LauncherCardRuntime>>,
+) {
+    ensure_visible_pages_materialized(rt);
+    let cell_h = rt.metrics.cell_h;
+    let grid_w = rt.metrics.grid_w;
+    let page_stride = page_stride_for_grid(grid_w);
+    let scroll_pos = rt.page_scroll.pos;
+    let grid_ov = rt.grid_overflow_visible;
+    let pixel_art = rt.render_style.get().pixel_art;
+    let grid_fixed = rt.grid_fixed.clone();
+    for tile in &mut rt.tiles {
+        apply_tile_visual(
+            &grid_fixed,
+            tile,
+            cell_h,
+            grid_w,
+            scroll_pos,
+            page_stride,
+            grid_ov,
+            pixel_art,
+        );
+    }
+    let page_count = rt.layout.page_count;
+    let hi_page = rt.page_scroll.highlighted_page(page_count);
+    sync_pager_widgets(rt, state_weak, page_count, hi_page);
+    sync_grid_scrolling_class(rt);
+}
+
+fn scroll_to_page_interactive(
+    rt: &mut LauncherCardRuntime,
+    state_weak: &Weak<RefCell<LauncherCardRuntime>>,
+    target_page: usize,
+    save_page: bool,
+) {
+    let page_count = rt.layout.page_count.max(1);
+    let clamped = target_page.min(page_count.saturating_sub(1));
+    rt.page_swipe = None;
+    cancel_wheel_settle_timer(rt);
+    cancel_prewarm_idle(rt);
+
+    let should_animate = rt.initialized
+        && rt.render_style.get().enable_animations
+        && rt.grid_fixed.is_mapped();
+    let page_changed = rt.cfg.current_page != clamped;
+    rt.cfg.current_page = clamped;
+    rt.last_displayed_page = clamped;
+    rt.page_scroll.scroll_to_page(clamped, page_count, should_animate);
+    ensure_page_materialized(rt, clamped);
+    apply_all_tiles_for_page_scroll(rt, state_weak);
+    if save_page && page_changed {
+        schedule_debounced_page_save(rt, state_weak);
+    }
+    if should_animate && rt.page_scroll.is_scrolling() {
+        ensure_tile_anim_tick(rt, state_weak);
+    } else {
+        prune_distant_materialized_pages(rt);
+        schedule_prewarm_adjacent_pages(rt, state_weak);
+        if !rt.is_resizing {
+            schedule_publish_launcher_rects(&rt.monitor_name, &rt.ipc);
+        }
+    }
+}
+
+fn schedule_wheel_settle(
+    rt: &mut LauncherCardRuntime,
+    state_weak: &Weak<RefCell<LauncherCardRuntime>>,
+) {
+    cancel_wheel_settle_timer(rt);
+    let st = Weak::clone(state_weak);
+    let timer_id = glib::timeout_add_local_once(
+        Duration::from_millis(WHEEL_SETTLE_MS),
+        move || {
+            let Some(st_rc) = st.upgrade() else { return };
+            let Ok(mut guard) = st_rc.try_borrow_mut() else {
+                return;
+            };
+            guard.wheel_settle_timer = None;
+            if guard.drag.is_some() || guard.page_swipe.is_some() {
+                return;
+            }
+            let page_count = guard.layout.page_count;
+            let should_animate = guard.initialized
+                && guard.render_style.get().enable_animations
+                && guard.grid_fixed.is_mapped();
+            let settled_target = if guard.page_scroll.wheel_preview_active {
+                guard
+                    .page_scroll
+                    .settle_wheel_preview(page_count, should_animate)
+            } else if guard.page_scroll.mode == PageScrollMode::Gesture
+                && !guard.scroll_gesture_has_begin
+            {
+                let target = guard
+                    .page_scroll
+                    .end_gesture(page_count, Instant::now(), None);
+                if !should_animate {
+                    guard.page_scroll.snap_to_page(target);
+                }
+                Some(target)
+            } else {
+                None
+            };
+            if let Some(target) = settled_target {
+                let page_changed = guard.cfg.current_page != target;
+                guard.cfg.current_page = target;
+                guard.last_displayed_page = target;
+                if page_changed {
+                    schedule_debounced_page_save(&mut guard, &st);
+                }
+                apply_all_tiles_for_page_scroll(&mut guard, &st);
+                if should_animate && guard.page_scroll.is_scrolling() {
+                    ensure_tile_anim_tick(&mut guard, &st);
+                } else {
+                    prune_distant_materialized_pages(&mut guard);
+                    schedule_prewarm_adjacent_pages(&mut guard, &st);
+                    if !guard.is_resizing {
+                        schedule_publish_launcher_rects(&guard.monitor_name, &guard.ipc);
+                    }
+                }
+            }
+        },
+    );
+    rt.wheel_settle_timer = Some(timer_id);
 }
 
 fn ensure_tile_anim_tick(rt: &mut LauncherCardRuntime, state_weak: &Weak<RefCell<LauncherCardRuntime>>) {
@@ -3097,12 +4310,30 @@ fn ensure_tile_anim_tick(rt: &mut LauncherCardRuntime, state_weak: &Weak<RefCell
             Some(prev) => ((now_us - prev) as f64 / 1_000_000.0).clamp(1.0 / 240.0, 0.05),
             None => 1.0 / 60.0,
         };
+        let was_page_scrolling = guard.page_scroll.is_scrolling();
+        let grid_w = guard.metrics.grid_w;
+        let page_stride = page_stride_for_grid(grid_w);
+        let page_moving = guard.page_scroll.step(dt_s, page_stride);
+        if page_moving {
+            ensure_visible_pages_materialized(&mut guard);
+        }
+        let page_stepped = was_page_scrolling || page_moving;
+        let scroll_pos = guard.page_scroll.pos;
         let cell_h = guard.metrics.cell_h;
+        let grid_ov = guard.grid_overflow_visible;
         let pixel_art = guard.render_style.get().pixel_art;
-        let mut any_active = false;
+        let mut any_active = page_moving;
         let mut i = 0;
         while i < guard.tiles.len() {
-            let moving = guard.tiles[i].motion.step(dt_s);
+            let moving = if guard.tiles[i].applied_visible
+                || guard.tiles[i].motion.exiting
+                || guard.tiles[i].motion.dragging
+                || guard.tiles[i].motion.landing
+            {
+                guard.tiles[i].motion.step(dt_s)
+            } else {
+                false
+            };
             let done_exit = guard.tiles[i].motion.ready_to_remove();
             if done_exit {
                 let dead = guard.tiles.swap_remove(i);
@@ -3110,7 +4341,18 @@ fn ensure_tile_anim_tick(rt: &mut LauncherCardRuntime, state_weak: &Weak<RefCell
                     grid.remove(&dead.widget);
                 }
             } else {
-                apply_tile_visual(grid, &mut guard.tiles[i], cell_h, pixel_art);
+                if moving || page_stepped || guard.tiles[i].motion.exiting {
+                    apply_tile_visual(
+                        grid,
+                        &mut guard.tiles[i],
+                        cell_h,
+                        grid_w,
+                        scroll_pos,
+                        page_stride,
+                        grid_ov,
+                        pixel_art,
+                    );
+                }
                 if moving || guard.tiles[i].motion.exiting {
                     any_active = true;
                 }
@@ -3126,9 +4368,15 @@ fn ensure_tile_anim_tick(rt: &mut LauncherCardRuntime, state_weak: &Weak<RefCell
             any_active = true;
         }
         sync_grid_overflow_clip(&mut guard);
+        let page_count = guard.layout.page_count;
+        let hi_page = guard.page_scroll.highlighted_page(page_count);
+        sync_pager_widgets(&mut guard, &st, page_count, hi_page);
+        sync_grid_scrolling_class(&mut guard);
         if !any_active {
             guard.anim_tick_active = false;
             guard.last_tick_us = None;
+            prune_distant_materialized_pages(&mut guard);
+            schedule_prewarm_adjacent_pages(&mut guard, &st);
             if !guard.is_resizing {
                 schedule_publish_launcher_rects(&guard.monitor_name, &guard.ipc);
             }
@@ -3144,6 +4392,7 @@ fn reconcile_launcher_contents(
     state_weak: &Weak<RefCell<LauncherCardRuntime>>,
     preserve_drag_id: Option<&str>,
     animate: bool,
+    preserve_page_scroll: bool,
 ) {
     let scale_factor = rt.grid_fixed.scale_factor().max(1);
     let icon_gen = app_resolver::icon_cache_generation();
@@ -3156,6 +4405,7 @@ fn reconcile_launcher_contents(
                 rt.grid_fixed.remove(&dead.widget);
             }
         }
+        rt.materialized_pages.clear();
     }
 
     let apps_by_id: HashMap<&str, &LauncherAppInfo> = rt
@@ -3178,6 +4428,7 @@ fn reconcile_launcher_contents(
         rt.cfg.current_page = rt.layout.page_count.saturating_sub(1);
     }
     let cur_page = rt.cfg.current_page;
+    let page_count = rt.layout.page_count;
     let pixel_art = rt.render_style.get().pixel_art;
 
     let should_animate = animate
@@ -3185,16 +4436,23 @@ fn reconcile_launcher_contents(
         && rt.render_style.get().enable_animations
         && rt.grid_fixed.is_mapped();
 
-    let page_changed = rt.initialized && !rt.is_resizing && cur_page != rt.last_displayed_page;
-    let page_slide: f64 = if !page_changed || !should_animate {
-        0.0
-    } else if cur_page > rt.last_displayed_page {
-        1.0
+    if !preserve_page_scroll || !should_animate {
+        rt.page_scroll.snap_to_page(cur_page);
     } else {
-        -1.0
-    };
-    let enter_offset_x = page_slide * metrics.grid_w * 0.32;
-    let exit_drift_x = -page_slide * metrics.grid_w * 0.32;
+        rt.page_scroll.target_page = rt
+            .page_scroll
+            .target_page
+            .min(page_count.saturating_sub(1));
+        if !rt.page_scroll.is_scrolling() {
+            rt.page_scroll.snap_to_page(cur_page);
+        }
+    }
+
+    let page_stride = page_stride_for_grid(metrics.grid_w);
+    let scroll_pos = rt.page_scroll.pos;
+    let (vis_lo, vis_hi) = rt.page_scroll.visible_page_range(page_count);
+    let mut active_pages: HashSet<usize> = (vis_lo..=vis_hi).collect();
+    active_pages.insert(cur_page);
 
     let mut existing: HashMap<String, LiveTile> = HashMap::with_capacity(rt.tiles.len());
     for tile in rt.tiles.drain(..) {
@@ -3205,10 +4463,11 @@ fn reconcile_launcher_contents(
         }
     }
 
-    let mut next_tiles: Vec<LiveTile> = Vec::with_capacity(metrics.per_page + existing.len());
+    let mut next_tiles: Vec<LiveTile> =
+        Vec::with_capacity(metrics.per_page * active_pages.len().max(1) + existing.len());
     let mut preserve_widget: Option<gtk::Overlay> = None;
 
-    for item in rt.layout.items.iter().filter(|p| p.page == cur_page) {
+    for item in rt.layout.items.iter().filter(|p| active_pages.contains(&p.page)) {
         let x0 = (item.col as f64 * metrics.cell_w).floor();
         let x1 = ((item.col + 1) as f64 * metrics.cell_w)
             .floor()
@@ -3223,13 +4482,41 @@ fn reconcile_launcher_contents(
         if let Some(mut tile) = existing.remove(&item.desktop_id) {
             let is_dragged = preserve_drag_id == Some(item.desktop_id.as_str());
             if is_dragged {
+                tile.page = item.page;
                 tile.motion.dragging = true;
                 tile.motion.target_w = tw;
                 tile.motion.target_h = th;
                 tile.motion.target_icon_px = f64::from(metrics.icon_px.max(16));
                 tile.motion.target_jiggle_amp = 0.0;
                 preserve_widget = Some(tile.widget.clone());
+            } else if !tile.applied_visible {
+                tile.page = item.page;
+                tile.motion = if should_animate && !rt.page_scroll.is_scrolling() {
+                    TileMotionState::new_entering(
+                        x0,
+                        y0,
+                        tw,
+                        th,
+                        metrics.icon_px,
+                        metrics.show_labels,
+                    )
+                } else {
+                    TileMotionState::new_settled(
+                        x0,
+                        y0,
+                        tw,
+                        th,
+                        metrics.icon_px,
+                        metrics.show_labels,
+                    )
+                }
+                .with_jiggle_id(&item.desktop_id);
+                tile.widget.set_can_target(true);
             } else {
+                if tile.page != item.page {
+                    tile.motion.cur_x += (tile.page as f64 - item.page as f64) * page_stride;
+                    tile.page = item.page;
+                }
                 tile.motion.dragging = false;
                 tile.motion.target_jiggle_amp = 0.0;
                 tile.motion.retarget(x0, y0, tw, th, metrics.icon_px, metrics.show_labels);
@@ -3237,8 +4524,17 @@ fn reconcile_launcher_contents(
             }
             if !should_animate {
                 tile.motion.snap_to_target();
-                apply_tile_visual(&rt.grid_fixed, &mut tile, metrics.cell_h, pixel_art);
             }
+            apply_tile_visual(
+                &rt.grid_fixed,
+                &mut tile,
+                metrics.cell_h,
+                metrics.grid_w,
+                scroll_pos,
+                page_stride,
+                rt.grid_overflow_visible,
+                pixel_art,
+            );
             next_tiles.push(tile);
             continue;
         }
@@ -3246,16 +4542,8 @@ fn reconcile_launcher_contents(
         let Some(&app_info) = apps_by_id.get(item.desktop_id.as_str()) else {
             continue;
         };
-        let motion = if should_animate {
-            TileMotionState::new_entering_with_offset(
-                x0,
-                y0,
-                enter_offset_x,
-                tw,
-                th,
-                metrics.icon_px,
-                metrics.show_labels,
-            )
+        let motion = if should_animate && !rt.page_scroll.is_scrolling() {
+            TileMotionState::new_entering(x0, y0, tw, th, metrics.icon_px, metrics.show_labels)
         } else {
             TileMotionState::new_settled(x0, y0, tw, th, metrics.icon_px, metrics.show_labels)
         }
@@ -3271,9 +4559,13 @@ fn reconcile_launcher_contents(
                 th.round() as i32,
                 motion.cur_opacity,
             );
-        rt.grid_fixed.put(&tile_w, motion.cur_x, motion.cur_y);
+        let init_x = x0 + (item.page as f64 - scroll_pos) * page_stride;
+        let in_viewport = init_x + tw > -12.0 && init_x < metrics.grid_w + 12.0;
+        tile_w.set_visible(in_viewport);
+        rt.grid_fixed.put(&tile_w, init_x, motion.cur_y);
         let mut live = LiveTile {
             desktop_id: item.desktop_id.clone(),
+            page: item.page,
             widget: tile_w,
             tile_inner,
             icon_wrap,
@@ -3288,27 +4580,36 @@ fn reconcile_launcher_contents(
             applied_label_visible: metrics.show_labels,
             applied_label_compact: metrics.cell_h < 62.0,
             applied_elevated: false,
+            applied_visible: in_viewport,
+            applied_opacity: 1.0,
+            applied_screen_x: init_x,
+            applied_screen_y: y0,
+            applied_identity_transform: true,
         };
-        if !should_animate {
-            apply_tile_visual(&rt.grid_fixed, &mut live, metrics.cell_h, pixel_art);
-        }
+        live.applied_opacity = live.motion.cur_opacity;
+        apply_tile_visual(
+            &rt.grid_fixed,
+            &mut live,
+            metrics.cell_h,
+            metrics.grid_w,
+            scroll_pos,
+            page_stride,
+            rt.grid_overflow_visible,
+            pixel_art,
+        );
         next_tiles.push(live);
     }
 
-    // Leftover existing tiles (either preserved floating drag across pages, or departed tiles).
+    // Leftover existing tiles (preserved floating drag, or departed/pruned tiles).
     for (id, mut tile) in existing {
         if preserve_drag_id == Some(id.as_str()) {
             tile.motion.dragging = true;
             tile.motion.target_jiggle_amp = 0.0;
             preserve_widget = Some(tile.widget.clone());
             next_tiles.push(tile);
-        } else if should_animate {
+        } else if should_animate && tile.applied_visible {
             tile.motion.dragging = false;
-            if exit_drift_x.abs() >= 1.0 {
-                tile.motion.mark_exiting_with_drift(exit_drift_x);
-            } else {
-                tile.motion.mark_exiting();
-            }
+            tile.motion.mark_exiting();
             tile.widget.set_can_target(false);
             next_tiles.push(tile);
         } else if tile.widget.parent().is_some() {
@@ -3317,6 +4618,7 @@ fn reconcile_launcher_contents(
     }
 
     rt.tiles = next_tiles;
+    rt.materialized_pages = active_pages;
     rt.last_displayed_page = cur_page;
 
     let top_widget = preserve_widget.or_else(|| {
@@ -3334,15 +4636,33 @@ fn reconcile_launcher_contents(
     }
 
     sync_header_controls(rt);
-    rebuild_pager_dots(rt, state_weak);
+    let hi_page = rt.page_scroll.highlighted_page(page_count);
+    sync_pager_widgets(rt, state_weak, page_count, hi_page);
     sync_grid_overflow_clip(rt);
+    sync_grid_scrolling_class(rt);
     rt.drop_guide.queue_draw();
     rt.initialized = true;
 
-    if should_animate {
+    let has_moving_tiles = should_animate
+        && (rt.page_scroll.is_scrolling()
+            || rt.tiles.iter().any(|t| {
+                t.motion.exiting
+                    || t.motion.landing
+                    || (t.motion.cur_x - t.motion.target_x).abs() > TILE_POS_EPS
+                    || (t.motion.cur_y - t.motion.target_y).abs() > TILE_POS_EPS
+                    || (t.motion.cur_w - t.motion.target_w).abs() > TILE_SIZE_EPS
+                    || (t.motion.cur_h - t.motion.target_h).abs() > TILE_SIZE_EPS
+                    || (t.motion.cur_opacity - t.motion.target_opacity).abs() > TILE_OPACITY_EPS
+                    || (t.motion.cur_scale - t.motion.target_scale).abs() > TILE_SCALE_EPS
+            }));
+
+    if has_moving_tiles {
         ensure_tile_anim_tick(rt, state_weak);
-    } else if !rt.is_resizing {
-        schedule_publish_launcher_rects(&rt.monitor_name, &rt.ipc);
+    } else {
+        schedule_prewarm_adjacent_pages(rt, state_weak);
+        if !rt.is_resizing {
+            schedule_publish_launcher_rects(&rt.monitor_name, &rt.ipc);
+        }
     }
 }
 
@@ -3395,22 +4715,24 @@ fn apply_live_drag_preview(
         }
     }
 
-    let enter_offset_x = if page_slide_dir != 0 {
-        f64::from(page_slide_dir) * metrics.grid_w * 0.35
-    } else {
-        24.0
-    };
-    let exit_drift_x = if page_slide_dir != 0 {
-        -f64::from(page_slide_dir) * metrics.grid_w * 0.35
-    } else {
-        24.0
-    };
+    let preview_pages = preview.page_count.max(orig_page_count);
+    let page_stride = page_stride_for_grid(metrics.grid_w);
+    let scroll_pos = rt.page_scroll.pos;
+    let (vis_lo, vis_hi) = rt.page_scroll.visible_page_range(preview_pages);
+    let mut active_pages: HashSet<usize> = (vis_lo..=vis_hi).collect();
+    active_pages.insert(cur_page);
+
     let sibling_jiggle = if should_animate { 1.0 } else { 0.0 };
 
-    let mut next_tiles: Vec<LiveTile> = Vec::with_capacity(metrics.per_page + existing.len());
+    let mut next_tiles: Vec<LiveTile> =
+        Vec::with_capacity(metrics.per_page * active_pages.len().max(1) + existing.len());
     let mut preserve_widget: Option<gtk::Overlay> = None;
 
-    for item in preview.items.iter().filter(|p| p.page == cur_page) {
+    for item in preview
+        .items
+        .iter()
+        .filter(|p| active_pages.contains(&p.page))
+    {
         let x0 = (item.col as f64 * metrics.cell_w).floor();
         let x1 = ((item.col + 1) as f64 * metrics.cell_w)
             .floor()
@@ -3424,10 +4746,22 @@ fn apply_live_drag_preview(
 
         if let Some(mut tile) = existing.remove(&item.desktop_id) {
             if item.desktop_id == drag_id {
+                tile.page = item.page;
                 tile.motion.dragging = true;
                 tile.motion.target_jiggle_amp = 0.0;
                 preserve_widget = Some(tile.widget.clone());
             } else {
+                if tile.page != item.page {
+                    if tile.applied_visible {
+                        tile.motion.cur_x +=
+                            (tile.page as f64 - item.page as f64) * page_stride;
+                    } else {
+                        tile.motion.cur_x = x0;
+                        tile.motion.cur_y = y0;
+                        tile.motion.cur_opacity = 1.0;
+                    }
+                    tile.page = item.page;
+                }
                 tile.motion.dragging = false;
                 tile.motion.target_jiggle_amp = sibling_jiggle;
                 tile.motion.retarget_for_reorder(
@@ -3442,8 +4776,17 @@ fn apply_live_drag_preview(
             }
             if !should_animate {
                 tile.motion.snap_to_target();
-                apply_tile_visual(&rt.grid_fixed, &mut tile, metrics.cell_h, pixel_art);
             }
+            apply_tile_visual(
+                &rt.grid_fixed,
+                &mut tile,
+                metrics.cell_h,
+                metrics.grid_w,
+                scroll_pos,
+                page_stride,
+                rt.grid_overflow_visible,
+                pixel_art,
+            );
             next_tiles.push(tile);
             continue;
         }
@@ -3451,20 +4794,9 @@ fn apply_live_drag_preview(
         let Some(&app_info) = apps_by_id.get(item.desktop_id.as_str()) else {
             continue;
         };
-        let mut motion = if should_animate {
-            TileMotionState::new_entering_with_offset(
-                x0,
-                y0,
-                enter_offset_x,
-                tw,
-                th,
-                metrics.icon_px,
-                metrics.show_labels,
-            )
-        } else {
+        let mut motion =
             TileMotionState::new_settled(x0, y0, tw, th, metrics.icon_px, metrics.show_labels)
-        }
-        .with_jiggle_id(&item.desktop_id);
+                .with_jiggle_id(&item.desktop_id);
         motion.target_jiggle_amp = sibling_jiggle;
 
         let (tile_w, tile_inner, icon_wrap, icon_stage, icon_pic, icon_img, label) =
@@ -3475,11 +4807,15 @@ fn apply_live_drag_preview(
                 scale_factor,
                 tw.round() as i32,
                 th.round() as i32,
-                motion.cur_opacity,
+                1.0,
             );
-        rt.grid_fixed.put(&tile_w, motion.cur_x, motion.cur_y);
+        let init_x = x0 + (item.page as f64 - scroll_pos) * page_stride;
+        let in_viewport = init_x + tw > -12.0 && init_x < metrics.grid_w + 12.0;
+        tile_w.set_visible(in_viewport);
+        rt.grid_fixed.put(&tile_w, init_x, y0);
         let mut live = LiveTile {
             desktop_id: item.desktop_id.clone(),
+            page: item.page,
             widget: tile_w,
             tile_inner,
             icon_wrap,
@@ -3494,10 +4830,22 @@ fn apply_live_drag_preview(
             applied_label_visible: metrics.show_labels,
             applied_label_compact: metrics.cell_h < 62.0,
             applied_elevated: false,
+            applied_visible: in_viewport,
+            applied_opacity: 1.0,
+            applied_screen_x: init_x,
+            applied_screen_y: y0,
+            applied_identity_transform: true,
         };
-        if !should_animate {
-            apply_tile_visual(&rt.grid_fixed, &mut live, metrics.cell_h, pixel_art);
-        }
+        apply_tile_visual(
+            &rt.grid_fixed,
+            &mut live,
+            metrics.cell_h,
+            metrics.grid_w,
+            scroll_pos,
+            page_stride,
+            rt.grid_overflow_visible,
+            pixel_art,
+        );
         next_tiles.push(live);
     }
 
@@ -3507,9 +4855,9 @@ fn apply_live_drag_preview(
             tile.motion.target_jiggle_amp = 0.0;
             preserve_widget = Some(tile.widget.clone());
             next_tiles.push(tile);
-        } else if should_animate {
+        } else if should_animate && tile.applied_visible {
             tile.motion.dragging = false;
-            tile.motion.mark_exiting_with_drift(exit_drift_x);
+            tile.motion.mark_exiting();
             tile.widget.set_can_target(false);
             next_tiles.push(tile);
         } else if tile.widget.parent().is_some() {
@@ -3518,11 +4866,12 @@ fn apply_live_drag_preview(
     }
 
     rt.tiles = next_tiles;
+    rt.materialized_pages = active_pages;
     if page_slide_dir != 0 {
         rt.last_displayed_page = cur_page;
-        let preview_pages = preview.page_count.max(orig_page_count);
-        rebuild_pager_dots_for(rt, state_weak, preview_pages, cur_page);
     }
+    let hi_page = rt.page_scroll.highlighted_page(preview_pages);
+    sync_pager_widgets(rt, state_weak, preview_pages, hi_page);
 
     if let Some(dt) = preserve_widget {
         if let Some(last) = rt.grid_fixed.last_child() {
@@ -3533,6 +4882,7 @@ fn apply_live_drag_preview(
     }
 
     sync_grid_overflow_clip(rt);
+    sync_grid_scrolling_class(rt);
     rt.drop_guide.queue_draw();
     if should_animate {
         ensure_tile_anim_tick(rt, state_weak);
@@ -3564,6 +4914,8 @@ fn activate_icon_drag(
     guard: &mut LauncherCardRuntime,
     state_weak: &Weak<RefCell<LauncherCardRuntime>>,
 ) -> Option<ActivatedIconDragUi> {
+    cancel_wheel_settle_timer(guard);
+    cancel_prewarm_idle(guard);
     let drag = guard.drag.as_mut()?;
     if let Some(t) = drag.hold_timer.take() {
         t.remove();
@@ -3586,15 +4938,27 @@ fn activate_icon_drag(
         && guard.render_style.get().enable_animations
         && guard.grid_fixed.is_mapped();
     let cell_h = guard.metrics.cell_h;
+    let grid_w = guard.metrics.grid_w;
+    let page_stride = page_stride_for_grid(grid_w);
+    let scroll_pos = guard.page_scroll.pos;
+    let grid_ov = guard.grid_overflow_visible;
     let pixel_art = guard.render_style.get().pixel_art;
     let drag_scale = f64::from(ringo_ipc::motion::IOS_ICON_DRAG_SCALE);
     let drag_lift_y = f64::from(ringo_ipc::motion::IOS_ICON_DRAG_LIFT_Y);
     let drag_opacity = f64::from(ringo_ipc::motion::IOS_ICON_DRAG_OPACITY);
+    let mut drag_page = drag.cur_page;
+    let mut dragged_vx = drag.orig_x;
 
     for t in &mut guard.tiles {
         if t.desktop_id == drag_id {
+            let vx = tile_viewport_x(t, scroll_pos, page_stride);
+            drag_page = t.page;
+            dragged_vx = vx;
             t.motion.dragging = true;
             t.motion.landing = false;
+            t.motion.cur_x = vx;
+            t.motion.target_x = vx;
+            t.motion.vel_x = 0.0;
             t.motion.target_scale = drag_scale;
             t.motion.target_lift_y = drag_lift_y;
             t.motion.target_opacity = drag_opacity;
@@ -3606,14 +4970,41 @@ fn activate_icon_drag(
                 t.motion.cur_opacity = drag_opacity;
                 t.motion.cur_label_opacity = 0.0;
                 t.motion.jiggle_amp = 0.0;
-                apply_tile_visual(&guard.grid_fixed, t, cell_h, pixel_art);
+                apply_tile_visual(
+                    &guard.grid_fixed,
+                    t,
+                    cell_h,
+                    grid_w,
+                    scroll_pos,
+                    page_stride,
+                    grid_ov,
+                    pixel_art,
+                );
             }
         } else if !t.motion.exiting {
             t.motion.target_jiggle_amp = if should_animate { 1.0 } else { 0.0 };
         }
     }
 
+    if let Some(drag_mut) = guard.drag.as_mut() {
+        drag_mut.cur_page = drag_page;
+        drag_mut.orig_x = dragged_vx;
+        drag_mut.last_mx = dragged_vx;
+    }
+
+    if guard.page_scroll.is_scrolling() {
+        let page_count = guard.layout.page_count;
+        guard
+            .page_scroll
+            .scroll_to_page(drag_page, page_count, should_animate);
+        guard.cfg.current_page = drag_page;
+        guard.last_displayed_page = drag_page;
+        let hi_page = guard.page_scroll.highlighted_page(page_count);
+        sync_pager_widgets(guard, state_weak, page_count, hi_page);
+    }
+
     sync_grid_overflow_clip(guard);
+    sync_grid_scrolling_class(guard);
     guard.drop_guide.queue_draw();
     if should_animate {
         ensure_tile_anim_tick(guard, state_weak);
@@ -3633,9 +5024,15 @@ fn cancel_active_icon_drag(
     drag.tile.remove_css_class("pressed");
     drag.tile.remove_css_class("dragging");
     let show_labels = guard.metrics.show_labels;
+    let page_stride = page_stride_for_grid(guard.metrics.grid_w);
+    let scroll_pos = guard.page_scroll.pos;
     for t in &mut guard.tiles {
         t.motion.target_jiggle_amp = 0.0;
         if t.desktop_id == drag.desktop_id {
+            if t.motion.dragging {
+                t.motion.cur_x -= (drag.start_page as f64 - scroll_pos) * page_stride;
+            }
+            t.page = drag.start_page;
             t.motion.dragging = false;
             t.motion.landing = true;
             t.motion.pos_omega = ringo_ipc::motion::IOS_ICON_DROP_POS_OMEGA;
@@ -3646,8 +5043,15 @@ fn cancel_active_icon_drag(
             t.motion.target_label_opacity = if show_labels { 1.0 } else { 0.0 };
         }
     }
+    let should_animate = guard.initialized
+        && guard.render_style.get().enable_animations
+        && guard.grid_fixed.is_mapped();
+    let page_count = guard.layout.page_count;
     guard.cfg.current_page = drag.start_page;
-    reconcile_launcher_contents(guard, state_weak, None, true);
+    guard
+        .page_scroll
+        .scroll_to_page(drag.start_page, page_count, should_animate);
+    reconcile_launcher_contents(guard, state_weak, None, true, true);
     guard.drop_guide.queue_draw();
 }
 
@@ -3748,6 +5152,12 @@ fn schedule_edge_page_flip(state_weak: &Weak<RefCell<LauncherCardRuntime>>, dir:
                     drag.edge_hover_started = None;
                 }
                 guard.cfg.current_page = next_page;
+                let should_animate = guard.initialized
+                    && guard.render_style.get().enable_animations
+                    && guard.grid_fixed.is_mapped();
+                guard
+                    .page_scroll
+                    .scroll_to_page(next_page, page_count, should_animate);
 
                 apply_live_drag_preview(&mut guard, &st, dir);
                 drop(guard);
@@ -4088,11 +5498,7 @@ pub fn build_app_launcher_card_content(
     grid_fixed.set_hexpand(true);
     grid_fixed.set_vexpand(true);
 
-    let drop_guide = gtk::DrawingArea::new();
-    drop_guide.set_size_request(0, 0);
-    drop_guide.set_can_target(false);
-    drop_guide.set_hexpand(true);
-    drop_guide.set_vexpand(true);
+    let drop_guide = GpuLauncherDropGuide::new();
 
     let grid_overlay = gtk::Overlay::new();
     grid_overlay.add_css_class("ringo-launcher-interactive");
@@ -4118,8 +5524,10 @@ pub fn build_app_launcher_card_content(
     let init_page = cfg
         .current_page
         .min(layout.page_count.saturating_sub(1));
+    let runtime_id = NEXT_LAUNCHER_RUNTIME_ID.fetch_add(1, Ordering::Relaxed);
 
     let runtime = Rc::new(RefCell::new(LauncherCardRuntime {
+        runtime_id,
         widget_id,
         monitor_name: monitor_name.clone(),
         mon_origin,
@@ -4136,18 +5544,27 @@ pub fn build_app_launcher_card_content(
         metrics,
         layout,
         tiles: Vec::new(),
+        materialized_pages: HashSet::new(),
+        page_scroll: PageScrollState::new_settled(init_page),
         icon_paintables: HashMap::new(),
         icon_cache_scale: grid_fixed.scale_factor().max(1),
         icon_cache_gen: app_resolver::icon_cache_generation(),
         last_header_key: None,
-        last_pager_key: None,
+        pager_widgets: None,
         last_displayed_page: init_page,
         initialized: false,
         is_resizing: false,
         grid_overflow_visible: false,
+        applied_scrolling_class: false,
         anim_tick_active: false,
         last_tick_us: None,
         drag: None,
+        page_swipe: None,
+        wheel_settle_timer: None,
+        page_save_timer: None,
+        prewarm_idle: None,
+        page_save_dirty: false,
+        scroll_gesture_has_begin: false,
         header,
         title_lbl,
         freq_btn: freq_btn.clone(),
@@ -4162,130 +5579,10 @@ pub fn build_app_launcher_card_content(
 
     let rt_weak = Rc::downgrade(&runtime);
     register_live_launcher(&monitor_name, card.downgrade(), Weak::clone(&rt_weak));
-    reconcile_launcher_contents(&mut runtime.borrow_mut(), &rt_weak, None, false);
+    reconcile_launcher_contents(&mut runtime.borrow_mut(), &rt_weak, None, false, false);
 
-    // Draw iPhone-style edge-flip glow and (in free mode) empty-slot footprint during icon drag.
-    {
-        let st_draw = Weak::clone(&rt_weak);
-        drop_guide.set_draw_func(move |_, cr, _w, _h| {
-            let Some(st_rc) = st_draw.upgrade() else { return };
-            let Ok(guard) = st_rc.try_borrow() else {
-                return;
-            };
-            let Some(drag) = guard.drag.as_ref().filter(|d| d.active) else {
-                return;
-            };
-            let m = guard.metrics;
-            let rs = guard.render_style.get();
-            let [_, _, accent, _, _] = icons8_accent_palette(rs.accent_rgb);
-            let r = f64::from(accent[0]) / 255.0;
-            let g = f64::from(accent[1]) / 255.0;
-            let b = f64::from(accent[2]) / 255.0;
-
-            if drag.hover_edge != 0 {
-                let p = drag
-                    .edge_hover_started
-                    .map(|t| {
-                        (t.elapsed().as_secs_f64()
-                            / (ringo_ipc::motion::IOS_ICON_EDGE_FLIP_MS as f64 / 1000.0))
-                            .clamp(0.0, 1.0)
-                    })
-                    .unwrap_or(0.0);
-                let strip_w = (m.cell_w * 0.36).clamp(18.0, 34.0).min(m.grid_w * 0.28);
-                let sx = if drag.hover_edge < 0 {
-                    2.0
-                } else {
-                    (m.grid_w - strip_w - 2.0).max(2.0)
-                };
-                let sy = 4.0;
-                let sh = (m.grid_h - 8.0).max(16.0);
-                if rs.pixel_art {
-                    crate::pixel_widgets::draw_pixel_snap_rect(
-                        cr,
-                        sx,
-                        sy,
-                        strip_w,
-                        sh,
-                        rs.accent_rgb,
-                    );
-                } else {
-                    crate::glass::rounded_rect_path(cr, sx, sy, strip_w, sh, 12.0);
-                    cr.set_source_rgba(r, g, b, 0.14 + 0.16 * p);
-                    let _ = cr.fill_preserve();
-                    cr.set_line_width(1.2);
-                    cr.set_source_rgba(r, g, b, 0.42 + 0.42 * p);
-                    let _ = cr.stroke();
-                }
-
-                // Draw directional chevron inside the edge strip.
-                let cx = sx + strip_w * 0.5;
-                let cy = sy + sh * 0.5;
-                let arm = (strip_w * 0.24).clamp(4.0, 7.0);
-                let dir = if drag.hover_edge < 0 { -1.0 } else { 1.0 };
-                cr.set_line_width(if rs.pixel_art { 2.0 } else { 2.2 });
-                cr.set_line_cap(cairo::LineCap::Round);
-                cr.set_line_join(cairo::LineJoin::Round);
-                cr.set_source_rgba(r, g, b, 0.72 + 0.28 * p);
-                cr.move_to(cx - dir * arm * 0.45, cy - arm);
-                cr.line_to(cx + dir * arm * 0.55, cy);
-                cr.line_to(cx - dir * arm * 0.45, cy + arm);
-                let _ = cr.stroke();
-                return;
-            }
-
-            if !guard.cfg.auto_arrange {
-                if let DragPreviewModel::Free { base_slots, .. } = &drag.model {
-                    let target = drag.preview_target;
-                    let is_empty = !base_slots
-                        .iter()
-                        .any(|(id, &slot)| id != &drag.desktop_id && slot == target);
-                    if is_empty {
-                        let (_, col, row) = target;
-                        let tx = col as f64 * m.cell_w;
-                        let ty = row as f64 * m.cell_h;
-                        let icon_sz = f64::from(m.icon_px.max(20));
-                        let ix = tx + ((m.cell_w - icon_sz) * 0.5).max(0.0);
-                        let iy = if m.show_labels {
-                            ty + ((m.cell_h - (icon_sz + 16.0)) * 0.5).max(2.0)
-                        } else {
-                            ty + ((m.cell_h - icon_sz) * 0.5).max(0.0)
-                        };
-                        if rs.pixel_art {
-                            let step = 2.0;
-                            let arm = (icon_sz * 0.26).max(6.0);
-                            cr.set_source_rgba(r, g, b, 0.58);
-                            cr.set_line_width(step);
-                            for (dx, dy, sx_dir, sy_dir) in [
-                                (ix, iy, 1.0, 1.0),
-                                (ix + icon_sz, iy, -1.0, 1.0),
-                                (ix, iy + icon_sz, 1.0, -1.0),
-                                (ix + icon_sz, iy + icon_sz, -1.0, -1.0),
-                            ] {
-                                cr.move_to(dx + sx_dir * arm, dy);
-                                cr.line_to(dx, dy);
-                                cr.line_to(dx, dy + sy_dir * arm);
-                                let _ = cr.stroke();
-                            }
-                        } else {
-                            crate::glass::rounded_rect_path(
-                                cr,
-                                ix,
-                                iy,
-                                icon_sz,
-                                icon_sz,
-                                icon_sz * 0.24,
-                            );
-                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
-                            let _ = cr.fill_preserve();
-                            cr.set_line_width(1.1);
-                            cr.set_source_rgba(r, g, b, 0.28);
-                            let _ = cr.stroke();
-                        }
-                    }
-                }
-            }
-        });
-    }
+    // Draw iPhone-style edge-flip glow and (in free mode) empty-slot footprint via GPU GSK.
+    drop_guide.bind_runtime(Weak::clone(&rt_weak));
 
     // Header pill: toggle Frequently Used auto-arrangement.
     {
@@ -4295,6 +5592,10 @@ pub fn build_app_launcher_card_content(
             let Ok(mut guard) = st_rc.try_borrow_mut() else {
                 return;
             };
+            cancel_pending_page_save(&mut guard);
+            cancel_wheel_settle_timer(&mut guard);
+            cancel_prewarm_idle(&mut guard);
+            guard.page_swipe = None;
             guard.cfg.arrange_mode =
                 if guard.cfg.arrange_mode == LauncherArrangeMode::FrequentlyUsed {
                     LauncherArrangeMode::Manual
@@ -4304,8 +5605,12 @@ pub fn build_app_launcher_card_content(
             guard.cfg.current_page = 0;
             guard.apps = list_launcher_apps();
             guard.usage_scores = load_usage_scores();
-            save_launcher_config(&guard.widget_id, &guard.cfg);
-            reconcile_launcher_contents(&mut guard, &st_freq, None, true);
+            save_launcher_config_with_origin(
+                &guard.widget_id,
+                &guard.cfg,
+                Some(guard.runtime_id),
+            );
+            reconcile_launcher_contents(&mut guard, &st_freq, None, true, false);
         });
     }
 
@@ -4317,6 +5622,10 @@ pub fn build_app_launcher_card_content(
             let Ok(mut guard) = st_rc.try_borrow_mut() else {
                 return;
             };
+            cancel_pending_page_save(&mut guard);
+            cancel_wheel_settle_timer(&mut guard);
+            cancel_prewarm_idle(&mut guard);
+            guard.page_swipe = None;
             guard.cfg.arrange_mode =
                 if guard.cfg.arrange_mode == LauncherArrangeMode::Alphabetical {
                     LauncherArrangeMode::Manual
@@ -4325,8 +5634,12 @@ pub fn build_app_launcher_card_content(
                 };
             guard.cfg.current_page = 0;
             guard.apps = list_launcher_apps();
-            save_launcher_config(&guard.widget_id, &guard.cfg);
-            reconcile_launcher_contents(&mut guard, &st_alpha, None, true);
+            save_launcher_config_with_origin(
+                &guard.widget_id,
+                &guard.cfg,
+                Some(guard.runtime_id),
+            );
+            reconcile_launcher_contents(&mut guard, &st_alpha, None, true, false);
         });
     }
 
@@ -4338,6 +5651,10 @@ pub fn build_app_launcher_card_content(
             let Ok(mut guard) = st_rc.try_borrow_mut() else {
                 return;
             };
+            cancel_pending_page_save(&mut guard);
+            cancel_wheel_settle_timer(&mut guard);
+            cancel_prewarm_idle(&mut guard);
+            guard.page_swipe = None;
             match guard.cfg.arrange_mode {
                 LauncherArrangeMode::FrequentlyUsed => {
                     guard.apps = list_launcher_apps();
@@ -4349,46 +5666,224 @@ pub fn build_app_launcher_card_content(
                 LauncherArrangeMode::Manual => {
                     let snapshot = guard.layout.clone();
                     auto_arrange_now(&mut guard.cfg, &snapshot);
-                    save_launcher_config(&guard.widget_id, &guard.cfg);
+                    save_launcher_config_with_origin(
+                        &guard.widget_id,
+                        &guard.cfg,
+                        Some(guard.runtime_id),
+                    );
                 }
             }
-            reconcile_launcher_contents(&mut guard, &st_align, None, true);
+            reconcile_launcher_contents(&mut guard, &st_align, None, true, false);
         });
     }
 
-    // Scroll wheel / trackpad gesture flips launcher pages cleanly.
+    // Continuous trackpad / high-res wheel / discrete mouse wheel page scrolling.
     {
         let scroll = gtk::EventControllerScroll::new(
-            gtk::EventControllerScrollFlags::BOTH_AXES | gtk::EventControllerScrollFlags::DISCRETE,
+            gtk::EventControllerScrollFlags::BOTH_AXES | gtk::EventControllerScrollFlags::KINETIC,
         );
-        let st_sc = Weak::clone(&rt_weak);
-        scroll.connect_scroll(move |_, dx, dy| {
-            let delta = if dx.abs() > dy.abs() { dx } else { dy };
-            if delta.abs() < 0.05 {
-                return glib::Propagation::Proceed;
-            }
-            let Some(st_rc) = st_sc.upgrade() else {
-                return glib::Propagation::Proceed;
-            };
-            let Ok(mut guard) = st_rc.try_borrow_mut() else {
-                return glib::Propagation::Proceed;
-            };
-            if guard.layout.page_count <= 1 {
-                return glib::Propagation::Proceed;
-            }
-            let next = if delta > 0.0 {
-                (guard.cfg.current_page + 1).min(guard.layout.page_count - 1)
-            } else {
-                guard.cfg.current_page.saturating_sub(1)
-            };
-            if next != guard.cfg.current_page {
-                guard.cfg.current_page = next;
-                save_launcher_config(&guard.widget_id, &guard.cfg);
-                reconcile_launcher_contents(&mut guard, &st_sc, None, true);
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        });
+        {
+            let st_sb = Weak::clone(&rt_weak);
+            scroll.connect_scroll_begin(move |_| {
+                let Some(st_rc) = st_sb.upgrade() else { return };
+                let Ok(mut guard) = st_rc.try_borrow_mut() else {
+                    return;
+                };
+                if guard.drag.is_some()
+                    || guard.page_swipe.is_some()
+                    || guard.layout.page_count <= 1
+                {
+                    return;
+                }
+                cancel_wheel_settle_timer(&mut guard);
+                cancel_prewarm_idle(&mut guard);
+                guard.scroll_gesture_has_begin = true;
+                let page_count = guard.layout.page_count;
+                guard.page_scroll.begin_gesture(page_count, Instant::now());
+                ensure_visible_pages_materialized(&mut guard);
+                sync_grid_scrolling_class(&mut guard);
+            });
+        }
+        {
+            let st_sc = Weak::clone(&rt_weak);
+            scroll.connect_scroll(move |ctrl, dx, dy| {
+                let Some(st_rc) = st_sc.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                let Ok(mut guard) = st_rc.try_borrow_mut() else {
+                    return glib::Propagation::Proceed;
+                };
+                if guard.drag.is_some()
+                    || guard.page_swipe.is_some()
+                    || guard.layout.page_count <= 1
+                {
+                    return glib::Propagation::Proceed;
+                }
+                let page_count = guard.layout.page_count;
+                let should_animate = guard.initialized
+                    && guard.render_style.get().enable_animations
+                    && guard.grid_fixed.is_mapped();
+                let now = Instant::now();
+
+                match ctrl.unit() {
+                    gdk::ScrollUnit::Surface => {
+                        let delta_px = if dx.abs() > dy.abs() { dx } else { dy };
+                        if delta_px.abs() < 1e-4 {
+                            return glib::Propagation::Proceed;
+                        }
+                        if guard.page_scroll.mode != PageScrollMode::Gesture {
+                            cancel_prewarm_idle(&mut guard);
+                            guard.page_scroll.begin_gesture(page_count, now);
+                        }
+                        if !guard.scroll_gesture_has_begin {
+                            schedule_wheel_settle(&mut guard, &st_sc);
+                        }
+                        let gesture_span = guard.metrics.grid_w.clamp(160.0, 520.0);
+                        guard.page_scroll.update_gesture_delta(
+                            delta_px / gesture_span,
+                            now,
+                            page_count,
+                        );
+                        apply_all_tiles_for_page_scroll(&mut guard, &st_sc);
+                        glib::Propagation::Stop
+                    }
+                    gdk::ScrollUnit::Wheel | _ => {
+                        let delta = if dx.abs() > dy.abs() { dx } else { dy };
+                        match guard.page_scroll.apply_wheel_delta(
+                            delta,
+                            now,
+                            page_count,
+                            should_animate,
+                        ) {
+                            WheelScrollOutcome::CommittedPage(next) => {
+                                cancel_wheel_settle_timer(&mut guard);
+                                cancel_prewarm_idle(&mut guard);
+                                guard.cfg.current_page = next;
+                                guard.last_displayed_page = next;
+                                schedule_debounced_page_save(&mut guard, &st_sc);
+                                ensure_page_materialized(&mut guard, next);
+                                apply_all_tiles_for_page_scroll(&mut guard, &st_sc);
+                                if should_animate && guard.page_scroll.is_scrolling() {
+                                    ensure_tile_anim_tick(&mut guard, &st_sc);
+                                } else {
+                                    prune_distant_materialized_pages(&mut guard);
+                                    schedule_prewarm_adjacent_pages(&mut guard, &st_sc);
+                                    if !guard.is_resizing {
+                                        schedule_publish_launcher_rects(
+                                            &guard.monitor_name,
+                                            &guard.ipc,
+                                        );
+                                    }
+                                }
+                                glib::Propagation::Stop
+                            }
+                            WheelScrollOutcome::EdgeBounce => {
+                                cancel_wheel_settle_timer(&mut guard);
+                                sync_grid_scrolling_class(&mut guard);
+                                if should_animate {
+                                    ensure_tile_anim_tick(&mut guard, &st_sc);
+                                }
+                                glib::Propagation::Stop
+                            }
+                            WheelScrollOutcome::PreviewMoved => {
+                                apply_all_tiles_for_page_scroll(&mut guard, &st_sc);
+                                schedule_wheel_settle(&mut guard, &st_sc);
+                                glib::Propagation::Stop
+                            }
+                            WheelScrollOutcome::Ignored => glib::Propagation::Proceed,
+                        }
+                    }
+                }
+            });
+        }
+        {
+            let st_se = Weak::clone(&rt_weak);
+            scroll.connect_scroll_end(move |_| {
+                let Some(st_rc) = st_se.upgrade() else { return };
+                let Ok(mut guard) = st_rc.try_borrow_mut() else {
+                    return;
+                };
+                guard.scroll_gesture_has_begin = false;
+                cancel_wheel_settle_timer(&mut guard);
+                if guard.page_scroll.mode != PageScrollMode::Gesture {
+                    return;
+                }
+                let page_count = guard.layout.page_count;
+                let should_animate = guard.initialized
+                    && guard.render_style.get().enable_animations
+                    && guard.grid_fixed.is_mapped();
+                let target = guard
+                    .page_scroll
+                    .end_gesture(page_count, Instant::now(), None);
+                if !should_animate {
+                    guard.page_scroll.snap_to_page(target);
+                }
+                let page_changed = guard.cfg.current_page != target;
+                guard.cfg.current_page = target;
+                guard.last_displayed_page = target;
+                if page_changed {
+                    schedule_debounced_page_save(&mut guard, &st_se);
+                }
+                ensure_page_materialized(&mut guard, target);
+                apply_all_tiles_for_page_scroll(&mut guard, &st_se);
+                if should_animate && guard.page_scroll.is_scrolling() {
+                    ensure_tile_anim_tick(&mut guard, &st_se);
+                } else {
+                    prune_distant_materialized_pages(&mut guard);
+                    schedule_prewarm_adjacent_pages(&mut guard, &st_se);
+                    if !guard.is_resizing {
+                        schedule_publish_launcher_rects(&guard.monitor_name, &guard.ipc);
+                    }
+                }
+            });
+        }
+        {
+            let st_sd = Weak::clone(&rt_weak);
+            scroll.connect_decelerate(move |_, vx, vy| {
+                let Some(st_rc) = st_sd.upgrade() else { return };
+                let Ok(mut guard) = st_rc.try_borrow_mut() else {
+                    return;
+                };
+                if guard.drag.is_some() || guard.page_swipe.is_some() {
+                    return;
+                }
+                let page_count = guard.layout.page_count;
+                if page_count <= 1 {
+                    return;
+                }
+                let vel_px = if vx.abs() > vy.abs() { vx } else { vy };
+                let gesture_span = guard.metrics.grid_w.clamp(160.0, 520.0);
+                if let Some(target) = guard.page_scroll.apply_decelerate_velocity(
+                    vel_px / gesture_span,
+                    Instant::now(),
+                    page_count,
+                ) {
+                    let should_animate = guard.initialized
+                        && guard.render_style.get().enable_animations
+                        && guard.grid_fixed.is_mapped();
+                    if !should_animate {
+                        guard.page_scroll.snap_to_page(target);
+                    }
+                    let page_changed = guard.cfg.current_page != target;
+                    guard.cfg.current_page = target;
+                    guard.last_displayed_page = target;
+                    if page_changed {
+                        schedule_debounced_page_save(&mut guard, &st_sd);
+                    }
+                    ensure_page_materialized(&mut guard, target);
+                    apply_all_tiles_for_page_scroll(&mut guard, &st_sd);
+                    if should_animate && guard.page_scroll.is_scrolling() {
+                        ensure_tile_anim_tick(&mut guard, &st_sd);
+                    } else {
+                        prune_distant_materialized_pages(&mut guard);
+                        schedule_prewarm_adjacent_pages(&mut guard, &st_sd);
+                        if !guard.is_resizing {
+                            schedule_publish_launcher_rects(&guard.monitor_name, &guard.ipc);
+                        }
+                    }
+                }
+            });
+        }
         grid_overlay.add_controller(scroll);
     }
 
@@ -4414,7 +5909,10 @@ pub fn build_app_launcher_card_content(
             let Ok(guard) = st_strong.try_borrow() else {
                 return;
             };
-            let hit_tile = find_tile_at(&guard.tiles, lx, ly).map(|i| &guard.tiles[i]);
+            let page_stride = page_stride_for_grid(guard.metrics.grid_w);
+            let hit_tile =
+                find_tile_at(&guard.tiles, lx, ly, guard.page_scroll.pos, page_stride)
+                    .map(|i| &guard.tiles[i]);
             let hit_app = hit_tile.map(|t| t.desktop_id.clone());
             let hit_icon_rect = hit_tile.map(|t| compute_tile_icon_global_rect(&guard, t));
             let (cx, cy) = guard.card_pos.get();
@@ -4437,7 +5935,8 @@ pub fn build_app_launcher_card_content(
         grid_fixed.add_controller(rclick);
     }
 
-    // Stationary left-button drag controller on `grid_fixed` for click-to-launch + iPhone icon D&D.
+    // Stationary left-button drag controller on `grid_fixed` for click-to-launch,
+    // iPhone icon D&D, and empty-space horizontal page swipe.
     let icon_drag = gtk::GestureDrag::builder().button(1).build();
     {
         let st_b = Weak::clone(&rt_weak);
@@ -4453,18 +5952,22 @@ pub fn build_app_launcher_card_content(
                     gesture.set_state(gtk::EventSequenceState::Denied);
                     return;
                 };
-                if let Some(idx) = find_tile_at(&guard.tiles, sx, sy) {
+                let scroll_pos = guard.page_scroll.pos;
+                let page_stride = page_stride_for_grid(guard.metrics.grid_w);
+                if let Some(idx) = find_tile_at(&guard.tiles, sx, sy, scroll_pos, page_stride) {
                     if let Some(mut old_drag) = guard.drag.take() {
                         old_drag.cancel_timers();
                     }
+                    guard.page_swipe = None;
                     let desktop_id = guard.tiles[idx].desktop_id.clone();
-                    let orig_x = guard.tiles[idx].motion.cur_x;
+                    let tile_page = guard.tiles[idx].page;
+                    let orig_x = tile_viewport_x(&guard.tiles[idx], scroll_pos, page_stride);
+                    let local_x = guard.tiles[idx].motion.cur_x;
                     let orig_y = guard.tiles[idx].motion.cur_y;
                     let tile_widget = guard.tiles[idx].widget.clone();
 
                     let m = guard.metrics;
-                    let cur_page = guard.cfg.current_page;
-                    let fallback_col = (((orig_x + m.cell_w * 0.5) / m.cell_w).floor() as isize)
+                    let fallback_col = (((local_x + m.cell_w * 0.5) / m.cell_w).floor() as isize)
                         .clamp(0, m.cols.saturating_sub(1) as isize) as usize;
                     let fallback_row = (((orig_y + m.cell_h * 0.5) / m.cell_h).floor() as isize)
                         .clamp(0, m.rows.saturating_sub(1) as isize) as usize;
@@ -4474,7 +5977,7 @@ pub fn build_app_launcher_card_content(
                         .iter()
                         .find(|it| it.desktop_id == desktop_id)
                         .map(|it| (it.page, it.col, it.row))
-                        .unwrap_or((cur_page, fallback_col, fallback_row));
+                        .unwrap_or((tile_page, fallback_col, fallback_row));
                     let orig_layout = guard.layout.clone();
                     let model = build_drag_preview_model(&guard.cfg, &orig_layout, &desktop_id);
 
@@ -4483,17 +5986,27 @@ pub fn build_app_launcher_card_content(
                         && guard.grid_fixed.is_mapped();
                     let press_scale = f64::from(ringo_ipc::motion::IOS_ICON_PRESS_SCALE);
                     let cell_h = guard.metrics.cell_h;
+                    let grid_w = guard.metrics.grid_w;
+                    let grid_ov = guard.grid_overflow_visible;
                     let pixel_art = guard.render_style.get().pixel_art;
                     let grid_fixed = guard.grid_fixed.clone();
                     {
                         let t = &mut guard.tiles[idx];
-                        t.motion.dragging = true;
                         t.motion.landing = false;
                         t.motion.target_scale = press_scale;
                         t.motion.target_lift_y = 0.0;
                         if !should_animate {
                             t.motion.cur_scale = press_scale;
-                            apply_tile_visual(&grid_fixed, t, cell_h, pixel_art);
+                            apply_tile_visual(
+                                &grid_fixed,
+                                t,
+                                cell_h,
+                                grid_w,
+                                scroll_pos,
+                                page_stride,
+                                grid_ov,
+                                pixel_art,
+                            );
                         }
                     }
                     tile_widget.add_css_class("pressed");
@@ -4511,8 +6024,8 @@ pub fn build_app_launcher_card_content(
                         vel_y: 0.0,
                         tile: tile_widget,
                         active: false,
-                        start_page: cur_page,
-                        cur_page,
+                        start_page: tile_page,
+                        cur_page: tile_page,
                         orig_slot,
                         preview_target: orig_slot,
                         pending_target: None,
@@ -4528,6 +6041,14 @@ pub fn build_app_launcher_card_content(
                         ensure_tile_anim_tick(&mut guard, &st_b);
                     }
                     hold_to_schedule = Some(gesture.downgrade());
+                    false
+                } else if !guard.is_resizing && guard.layout.page_count > 1 && guard.drag.is_none()
+                {
+                    guard.page_swipe = Some(ActivePageSwipe {
+                        active: false,
+                        start_x: sx,
+                        start_y: sy,
+                    });
                     false
                 } else {
                     true
@@ -4578,6 +6099,75 @@ pub fn build_app_launcher_card_content(
         let st_u = Weak::clone(&rt_weak);
         icon_drag.connect_drag_update(move |gesture, dx, dy| {
             let Some(st_strong) = st_u.upgrade() else { return };
+            enum SwipeUpdateAction {
+                Handled,
+                Deny,
+                ContinueIconDrag,
+            }
+            let mut swipe_claim_desktop: Option<DesktopManager> = None;
+            let swipe_action = {
+                let Ok(mut guard) = st_strong.try_borrow_mut() else {
+                    return;
+                };
+                if guard.page_swipe.is_some() {
+                    let was_active = guard.page_swipe.as_ref().is_some_and(|s| s.active);
+                    if !was_active {
+                        if dx.hypot(dy) < 6.0 {
+                            SwipeUpdateAction::Handled
+                        } else if dx.abs() >= dy.abs() * 0.85 {
+                            if let Some(ref mut s) = guard.page_swipe {
+                                s.active = true;
+                            }
+                            cancel_wheel_settle_timer(&mut guard);
+                            cancel_prewarm_idle(&mut guard);
+                            let page_count = guard.layout.page_count;
+                            guard.page_scroll.begin_gesture(page_count, Instant::now());
+                            swipe_claim_desktop = Some(guard.desktop.clone());
+                            SwipeUpdateAction::Handled
+                        } else {
+                            guard.page_swipe = None;
+                            SwipeUpdateAction::Deny
+                        }
+                    } else {
+                        let page_count = guard.layout.page_count;
+                        let stride = page_stride_for_grid(guard.metrics.grid_w);
+                        guard.page_scroll.update_gesture_absolute(
+                            -dx / stride,
+                            Instant::now(),
+                            page_count,
+                        );
+                        apply_all_tiles_for_page_scroll(&mut guard, &st_u);
+                        SwipeUpdateAction::Handled
+                    }
+                } else {
+                    SwipeUpdateAction::ContinueIconDrag
+                }
+            };
+            match swipe_action {
+                SwipeUpdateAction::Deny => {
+                    gesture.set_state(gtk::EventSequenceState::Denied);
+                    return;
+                }
+                SwipeUpdateAction::Handled => {
+                    if let Some(desk) = swipe_claim_desktop {
+                        gesture.set_state(gtk::EventSequenceState::Claimed);
+                        desk.close_menu();
+                        if let Ok(mut guard) = st_strong.try_borrow_mut() {
+                            let page_count = guard.layout.page_count;
+                            let stride = page_stride_for_grid(guard.metrics.grid_w);
+                            guard.page_scroll.update_gesture_absolute(
+                                -dx / stride,
+                                Instant::now(),
+                                page_count,
+                            );
+                            apply_all_tiles_for_page_scroll(&mut guard, &st_u);
+                        }
+                    }
+                    return;
+                }
+                SwipeUpdateAction::ContinueIconDrag => {}
+            }
+
             let newly_activated = {
                 let Ok(mut guard) = st_strong.try_borrow_mut() else {
                     return;
@@ -4658,7 +6248,7 @@ pub fn build_app_launcher_card_content(
                     t.motion.target_y = my;
                     t.motion.vel_x = 0.0;
                     t.motion.vel_y = 0.0;
-                    apply_tile_transform(&grid_fixed_u, t, pixel_art);
+                    apply_tile_transform(&grid_fixed_u, t, mx, my, pixel_art);
                 }
 
                 let new_edge =
@@ -4744,6 +6334,38 @@ pub fn build_app_launcher_card_content(
             let Ok(mut guard) = st_strong.try_borrow_mut() else {
                 return;
             };
+            if let Some(swipe) = guard.page_swipe.take() {
+                if swipe.active {
+                    let page_count = guard.layout.page_count;
+                    let should_animate = guard.initialized
+                        && guard.render_style.get().enable_animations
+                        && guard.grid_fixed.is_mapped();
+                    let target = guard
+                        .page_scroll
+                        .end_gesture(page_count, Instant::now(), None);
+                    if !should_animate {
+                        guard.page_scroll.snap_to_page(target);
+                    }
+                    let page_changed = guard.cfg.current_page != target;
+                    guard.cfg.current_page = target;
+                    guard.last_displayed_page = target;
+                    if page_changed {
+                        schedule_debounced_page_save(&mut guard, &st_e);
+                    }
+                    ensure_page_materialized(&mut guard, target);
+                    apply_all_tiles_for_page_scroll(&mut guard, &st_e);
+                    if should_animate && guard.page_scroll.is_scrolling() {
+                        ensure_tile_anim_tick(&mut guard, &st_e);
+                    } else {
+                        prune_distant_materialized_pages(&mut guard);
+                        schedule_prewarm_adjacent_pages(&mut guard, &st_e);
+                        if !guard.is_resizing {
+                            schedule_publish_launcher_rects(&guard.monitor_name, &guard.ipc);
+                        }
+                    }
+                }
+                return;
+            }
             let Some(mut drag) = guard.drag.take() else {
                 return;
             };
@@ -4753,6 +6375,9 @@ pub fn build_app_launcher_card_content(
             drag.tile.remove_css_class("dragging");
             if !drag.active {
                 let m = guard.metrics;
+                let scroll_pos = guard.page_scroll.pos;
+                let page_stride = page_stride_for_grid(m.grid_w);
+                let grid_ov = guard.grid_overflow_visible;
                 let pixel_art = guard.render_style.get().pixel_art;
                 let grid_fixed = guard.grid_fixed.clone();
                 if let Some(t) = guard
@@ -4768,7 +6393,16 @@ pub fn build_app_launcher_card_content(
                     t.motion.target_lift_y = 0.0;
                     t.motion.cur_lift_y = 0.0;
                     t.motion.target_jiggle_amp = 0.0;
-                    apply_tile_visual(&grid_fixed, t, m.cell_h, pixel_art);
+                    apply_tile_visual(
+                        &grid_fixed,
+                        t,
+                        m.cell_h,
+                        m.grid_w,
+                        scroll_pos,
+                        page_stride,
+                        grid_ov,
+                        pixel_art,
+                    );
                 }
                 let ipc = guard.ipc.clone();
                 let did = drag.desktop_id.clone();
@@ -4813,11 +6447,21 @@ pub fn build_app_launcher_card_content(
                 drag.pending_target.unwrap_or(drag.preview_target)
             };
 
+            let changed = final_target != drag.orig_slot;
+            let target_page = if changed {
+                final_target.0
+            } else {
+                drag.start_page
+            };
+            let page_stride = page_stride_for_grid(m.grid_w);
+            let scroll_pos = guard.page_scroll.pos;
             let land_vx = (drag.vel_x * 0.45).clamp(-420.0, 420.0);
             let land_vy = (drag.vel_y * 0.45).clamp(-420.0, 420.0);
             for t in &mut guard.tiles {
                 t.motion.target_jiggle_amp = 0.0;
                 if t.desktop_id == drag.desktop_id {
+                    t.motion.cur_x -= (target_page as f64 - scroll_pos) * page_stride;
+                    t.page = target_page;
                     t.motion.dragging = false;
                     t.motion.landing = true;
                     t.motion.pos_omega = ringo_ipc::motion::IOS_ICON_DROP_POS_OMEGA;
@@ -4831,7 +6475,11 @@ pub fn build_app_launcher_card_content(
                 }
             }
 
-            if final_target != drag.orig_slot {
+            let should_animate = guard.initialized
+                && guard.render_style.get().enable_animations
+                && guard.grid_fixed.is_mapped();
+            if changed {
+                cancel_pending_page_save(&mut guard);
                 apply_icon_drop(
                     &mut guard.cfg,
                     &drag.orig_layout,
@@ -4842,11 +6490,23 @@ pub fn build_app_launcher_card_content(
                     final_target.2,
                 );
                 guard.cfg.current_page = final_target.0;
-                save_launcher_config(&guard.widget_id, &guard.cfg);
+                let dest_pages = guard.layout.page_count.max(final_target.0 + 1);
+                guard
+                    .page_scroll
+                    .scroll_to_page(final_target.0, dest_pages, should_animate);
+                save_launcher_config_with_origin(
+                    &guard.widget_id,
+                    &guard.cfg,
+                    Some(guard.runtime_id),
+                );
             } else {
+                let page_count = guard.layout.page_count;
                 guard.cfg.current_page = drag.start_page;
+                guard
+                    .page_scroll
+                    .scroll_to_page(drag.start_page, page_count, should_animate);
             }
-            reconcile_launcher_contents(&mut guard, &st_e, None, true);
+            reconcile_launcher_contents(&mut guard, &st_e, None, true, true);
             guard.drop_guide.queue_draw();
         });
     }
@@ -4857,6 +6517,28 @@ pub fn build_app_launcher_card_content(
             let Ok(mut guard) = st_strong.try_borrow_mut() else {
                 return;
             };
+            if let Some(swipe) = guard.page_swipe.take() {
+                if swipe.active {
+                    let page_count = guard.layout.page_count;
+                    let back = guard
+                        .page_scroll
+                        .gesture_start_page
+                        .min(page_count.saturating_sub(1));
+                    let should_animate = guard.initialized
+                        && guard.render_style.get().enable_animations
+                        && guard.grid_fixed.is_mapped();
+                    guard
+                        .page_scroll
+                        .scroll_to_page(back, page_count, should_animate);
+                    guard.cfg.current_page = back;
+                    guard.last_displayed_page = back;
+                    apply_all_tiles_for_page_scroll(&mut guard, &st_c);
+                    if should_animate && guard.page_scroll.is_scrolling() {
+                        ensure_tile_anim_tick(&mut guard, &st_c);
+                    }
+                }
+                return;
+            }
             cancel_active_icon_drag(&mut guard, &st_c);
         });
     }
@@ -4865,27 +6547,41 @@ pub fn build_app_launcher_card_content(
     // Instant same-frame sync when config is edited from context menu or Widget Editor.
     {
         let st_lst = Weak::clone(&rt_weak);
-        let wid_lst = runtime.borrow().widget_id.clone();
+        let (wid_lst, rt_id_lst) = {
+            let g = runtime.borrow();
+            (g.widget_id.clone(), g.runtime_id)
+        };
         register_launcher_listener(
             &wid_lst,
+            rt_id_lst,
             card.downgrade(),
             Rc::new(move || {
                 let Some(st_rc) = st_lst.upgrade() else { return };
                 let Ok(mut guard) = st_rc.try_borrow_mut() else {
                     return;
                 };
-                if guard.drag.is_some() {
+                if guard.drag.is_some()
+                    || guard.page_swipe.is_some()
+                    || guard.page_scroll.mode == PageScrollMode::Gesture
+                {
                     return;
                 }
                 let next_cfg = load_launcher_config(&guard.widget_id);
                 let next_scores = load_usage_scores();
                 if next_cfg != guard.cfg || next_scores != guard.usage_scores {
+                    cancel_pending_page_save(&mut guard);
+                    let mut page_only_cfg = guard.cfg.clone();
+                    page_only_cfg.current_page = next_cfg.current_page;
+                    if next_cfg == page_only_cfg && next_scores == guard.usage_scores {
+                        scroll_to_page_interactive(&mut guard, &st_lst, next_cfg.current_page, false);
+                        return;
+                    }
                     if next_cfg.arrange_mode != guard.cfg.arrange_mode {
                         guard.apps = list_launcher_apps();
                     }
                     guard.cfg = next_cfg;
                     guard.usage_scores = next_scores;
-                    reconcile_launcher_contents(&mut guard, &st_lst, None, true);
+                    reconcile_launcher_contents(&mut guard, &st_lst, None, true, false);
                 }
             }),
         );
@@ -4919,7 +6615,11 @@ pub fn build_app_launcher_card_content(
         let Ok(mut guard) = st_rc.try_borrow_mut() else {
             return glib::ControlFlow::Continue;
         };
-        if guard.drag.is_some() {
+        if guard.drag.is_some()
+            || guard.page_swipe.is_some()
+            || guard.page_scroll.is_scrolling()
+            || guard.page_save_dirty
+        {
             return glib::ControlFlow::Continue;
         }
         let apps_changed = agen != last_app_gen;
@@ -4946,7 +6646,7 @@ pub fn build_app_launcher_card_content(
             dirty = true;
         }
         if dirty {
-            reconcile_launcher_contents(&mut guard, &st_sync, None, true);
+            reconcile_launcher_contents(&mut guard, &st_sync, None, true, false);
         }
         glib::ControlFlow::Continue
     });
@@ -4956,11 +6656,20 @@ pub fn build_app_launcher_card_content(
         let mon_d = runtime.borrow().monitor_name.clone();
         let ipc_d = runtime.borrow().ipc.clone();
         card.connect_destroy(move |_| {
-            if let Some(st_rc) = st_d.upgrade() {
+            let pending_save = if let Some(st_rc) = st_d.upgrade() {
                 if let Ok(mut guard) = st_rc.try_borrow_mut() {
                     let rt = &mut *guard;
                     if let Some(mut drag) = rt.drag.take() {
                         drag.cancel_timers();
+                    }
+                    if let Some(t) = rt.wheel_settle_timer.take() {
+                        t.remove();
+                    }
+                    if let Some(t) = rt.page_save_timer.take() {
+                        t.remove();
+                    }
+                    if let Some(t) = rt.prewarm_idle.take() {
+                        t.remove();
                     }
                     rt.anim_tick_active = false;
                     for dead in rt.tiles.drain(..) {
@@ -4968,8 +6677,22 @@ pub fn build_app_launcher_card_content(
                             rt.grid_fixed.remove(&dead.widget);
                         }
                     }
+                    rt.materialized_pages.clear();
                     rt.icon_paintables.clear();
+                    if rt.page_save_dirty {
+                        rt.page_save_dirty = false;
+                        Some((rt.widget_id.clone(), rt.cfg.clone(), rt.runtime_id))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            if let Some((wid, cfg, rt_id)) = pending_save {
+                save_launcher_config_with_origin(&wid, &cfg, Some(rt_id));
             }
             LIVE_LAUNCHER_RUNTIMES.with(|cell| {
                 cell.borrow_mut()
@@ -5865,5 +7588,200 @@ mod tests {
         assert!((dragged.cur_y - 120.0).abs() <= TILE_POS_EPS);
         assert!((dragged.cur_scale - 1.0).abs() <= TILE_SCALE_EPS);
         assert!((dragged.cur_lift_y - 0.0).abs() <= TILE_LIFT_EPS);
+    }
+
+    #[test]
+    fn page_scroll_spring_is_monotonic_c1_continuous_and_pixel_accurate() {
+        let mut ps = PageScrollState::new_settled(0);
+        let stride = page_stride_for_grid(352.0);
+        assert!(stride > 352.0);
+
+        // 1. Scroll 0 -> 1 glides monotonically and settles pixel-accurately.
+        ps.scroll_to_page(1, 4, true);
+        assert!(ps.is_scrolling());
+        let mut prev_pos = ps.pos;
+        let mut mid_pos = ps.pos;
+        let mut mid_vel = ps.vel;
+        for step in 0..12 {
+            assert!(ps.step(1.0 / 60.0, stride));
+            assert!(
+                ps.pos >= prev_pos - 1e-6 && ps.pos <= 1.0 + 1e-6,
+                "step {step} regressed or overshot: {prev_pos} -> {}",
+                ps.pos
+            );
+            prev_pos = ps.pos;
+            mid_pos = ps.pos;
+            mid_vel = ps.vel;
+        }
+        assert!(mid_vel > 0.0);
+
+        // 2. Rapid retarget 1 -> 2 preserves C^1 position & velocity.
+        ps.scroll_to_page(2, 4, true);
+        assert_eq!(ps.pos, mid_pos);
+        assert_eq!(ps.vel, mid_vel);
+        assert_eq!(ps.target_page, 2);
+
+        let mut settled = false;
+        for _ in 0..120 {
+            if !ps.step(1.0 / 60.0, stride) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "page scroll must settle within 2s");
+        assert!(!ps.is_scrolling());
+        assert_eq!(ps.pos, 2.0);
+        assert_eq!(ps.vel, 0.0);
+
+        // 3. Mid-flight reversal 2 -> 0 preserves C^1 continuity and settles at 0.0.
+        ps.scroll_to_page(0, 4, true);
+        for _ in 0..8 {
+            ps.step(1.0 / 60.0, stride);
+        }
+        let rev_pos = ps.pos;
+        let rev_vel = ps.vel;
+        assert!(rev_vel < 0.0);
+        ps.scroll_to_page(2, 4, true);
+        assert_eq!(ps.pos, rev_pos);
+        assert_eq!(ps.vel, rev_vel);
+
+        // 4. `animate = false` snaps instantaneously.
+        ps.scroll_to_page(3, 4, false);
+        assert!(!ps.is_scrolling());
+        assert_eq!(ps.pos, 3.0);
+        assert_eq!(ps.vel, 0.0);
+    }
+
+    #[test]
+    fn page_scroll_rubber_band_is_asymptotic_and_invertible() {
+        let max_band = ringo_ipc::motion::IOS_PAGE_RUBBER_MAX;
+        // Linear inside [0, page_count - 1].
+        for raw in [0.0, 0.42, 1.5, 2.0] {
+            let vis = apply_page_rubber_band(raw, 3);
+            assert!((vis - raw).abs() < 1e-9);
+            assert!((inverse_page_rubber_band(vis, 3) - raw).abs() < 1e-9);
+        }
+
+        // Asymptotic past edges, strictly bounded inside IOS_PAGE_RUBBER_MAX.
+        let mut prev_neg = 0.0;
+        let mut prev_pos = 2.0;
+        for over in [0.05, 0.25, 0.8, 3.0, 12.0] {
+            let vis_neg = apply_page_rubber_band(-over, 3);
+            assert!(vis_neg < prev_neg && vis_neg > -max_band);
+            prev_neg = vis_neg;
+            let inv_neg = inverse_page_rubber_band(vis_neg, 3);
+            assert!((inv_neg - (-over)).abs() < 1e-6);
+
+            let vis_pos = apply_page_rubber_band(2.0 + over, 3);
+            assert!(vis_pos > prev_pos && vis_pos < 2.0 + max_band);
+            prev_pos = vis_pos;
+            let inv_pos = inverse_page_rubber_band(vis_pos, 3);
+            assert!((inv_pos - (2.0 + over)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn page_scroll_swipe_target_selection_handles_flicks_reversals_and_bounds() {
+        // Fast forward flick from small offset commits next page.
+        assert_eq!(resolve_page_swipe_target(1, 1.12, 1.6, 4), 2);
+        // Fast backward flick commits previous page.
+        assert_eq!(resolve_page_swipe_target(1, 0.88, -1.6, 4), 0);
+        // Slow drag < 50% snaps back; > 50% advances.
+        assert_eq!(resolve_page_swipe_target(1, 1.32, 0.1, 4), 1);
+        assert_eq!(resolve_page_swipe_target(1, 1.62, 0.05, 4), 2);
+        // Cancel reversal near start returns to start page.
+        assert_eq!(resolve_page_swipe_target(1, 1.15, -1.4, 4), 1);
+        // Out-of-bounds rubber band returns cleanly to boundary.
+        assert_eq!(resolve_page_swipe_target(0, -0.18, -1.0, 4), 0);
+        assert_eq!(resolve_page_swipe_target(3, 3.21, 1.2, 4), 3);
+        // Single page always clamps to 0.
+        assert_eq!(resolve_page_swipe_target(0, 0.3, 2.0, 1), 0);
+    }
+
+    #[test]
+    fn page_scroll_wheel_handles_discrete_rapid_ticks_high_res_and_edge_bounce() {
+        let mut ps = PageScrollState::new_settled(0);
+        let t0 = Instant::now();
+        let stride = page_stride_for_grid(352.0);
+
+        // Discrete tick forward commits page 1.
+        assert_eq!(
+            ps.apply_wheel_delta(1.0, t0, 3, true),
+            WheelScrollOutcome::CommittedPage(1)
+        );
+        assert_eq!(ps.target_page, 1);
+
+        // Advance a few frames, then rapid second tick commits page 2 while preserving velocity.
+        for _ in 0..5 {
+            ps.step(1.0 / 60.0, stride);
+        }
+        let vel_before = ps.vel;
+        assert!(vel_before > 0.0);
+        assert_eq!(
+            ps.apply_wheel_delta(1.0, t0 + Duration::from_millis(80), 3, true),
+            WheelScrollOutcome::CommittedPage(2)
+        );
+        assert_eq!(ps.vel, vel_before);
+        assert_eq!(ps.target_page, 2);
+
+        // At last page, forward tick triggers EdgeBounce and settles back to 2.0.
+        assert_eq!(
+            ps.apply_wheel_delta(1.0, t0 + Duration::from_millis(120), 3, true),
+            WheelScrollOutcome::EdgeBounce
+        );
+        assert_eq!(ps.mode, PageScrollMode::Bounce);
+        for _ in 0..120 {
+            if !ps.step(1.0 / 60.0, stride) {
+                break;
+            }
+        }
+        assert_eq!(ps.pos, 2.0);
+        assert!(!ps.is_scrolling());
+
+        // High-res sub-detent wheel tracks preview and settles cleanly.
+        let mut hr = PageScrollState::new_settled(1);
+        assert_eq!(
+            hr.apply_wheel_delta(-0.25, t0, 3, true),
+            WheelScrollOutcome::PreviewMoved
+        );
+        assert!(hr.pos < 1.0 && hr.pos > 0.7);
+        assert!(hr.wheel_preview_active);
+        // Stopping below threshold rebounds to page 1.
+        assert_eq!(hr.settle_wheel_preview(3, true), Some(1));
+        assert!(!hr.wheel_preview_active);
+        assert_eq!(hr.target_page, 1);
+
+        // Stopping above 0.45 commits adjacent page.
+        hr.snap_to_page(1);
+        assert_eq!(
+            hr.apply_wheel_delta(-0.55, t0 + Duration::from_millis(400), 3, true),
+            WheelScrollOutcome::PreviewMoved
+        );
+        assert_eq!(hr.settle_wheel_preview(3, true), Some(0));
+        assert_eq!(hr.target_page, 0);
+    }
+
+    #[test]
+    fn page_scroll_visible_range_and_highlighted_page_match_viewport() {
+        let mut ps = PageScrollState::new_settled(1);
+        assert_eq!(ps.visible_page_range(4), (1, 1));
+        assert_eq!(ps.highlighted_page(4), 1);
+
+        ps.pos = 1.49;
+        assert_eq!(ps.visible_page_range(4), (1, 2));
+        assert_eq!(ps.highlighted_page(4), 1);
+
+        ps.pos = 1.51;
+        assert_eq!(ps.visible_page_range(4), (1, 2));
+        assert_eq!(ps.highlighted_page(4), 2);
+
+        // Overscroll clamps visible range safely within [0, page_count - 1].
+        ps.pos = -0.22;
+        assert_eq!(ps.visible_page_range(4), (0, 0));
+        assert_eq!(ps.highlighted_page(4), 0);
+
+        ps.pos = 3.24;
+        assert_eq!(ps.visible_page_range(4), (3, 3));
+        assert_eq!(ps.highlighted_page(4), 3);
     }
 }
