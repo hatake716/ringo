@@ -247,8 +247,12 @@ pub const MIB: u64 = 1024 * 1024;
 pub const GIB: u64 = 1024 * 1024 * 1024;
 /// Minimum root partition size for Ringo OS (standard closure is ~10 GiB unpacked).
 pub const MIN_ROOT_BYTES: u64 = 16 * GIB;
-/// Size of a newly created EFI System Partition when none exists on a GPT disk.
-pub const NEW_ESP_BYTES: u64 = 512 * MIB;
+/// Start alignment (1 MiB) and size of a newly created EFI System Partition
+/// (1024 MiB / 1 GiB partition -> 1022 MiB usable FAT32 `/boot` capacity).
+pub const ESP_START_MIB: u64 = 1;
+pub const NEW_ESP_MIB: u64 = 1024;
+pub const NEW_ESP_END_MIB: u64 = ESP_START_MIB + NEW_ESP_MIB;
+pub const NEW_ESP_BYTES: u64 = NEW_ESP_MIB * MIB;
 /// Size of a newly created BIOS Boot Partition (`bios_grub`) for Legacy BIOS on GPT.
 pub const BIOS_GRUB_BYTES: u64 = MIB;
 
@@ -816,5 +820,12 @@ mod tests {
         let (ls, le) = logical_gap.aligned_bounds().expect("logical gap bounds");
         assert_eq!(ls, 101 * MIB);
         assert_eq!(le, 20_100 * MIB - 1);
+    }
+
+    #[test]
+    fn new_esp_size_matches_1024_mib_partition() {
+        assert_eq!(NEW_ESP_MIB, 1024);
+        assert_eq!(NEW_ESP_BYTES, GIB);
+        assert_eq!(NEW_ESP_END_MIB, 1025);
     }
 }

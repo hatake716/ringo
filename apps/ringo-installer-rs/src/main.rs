@@ -945,10 +945,10 @@ fn choose_free_partition_target(
                 )
             }
         } else if t.ja() {
-            "\n既存の EFI パーティションがないため、未割り当て領域の先頭に 512 MiB の EFI パーティションを自動作成します。"
+            "\n既存の EFI パーティションがないため、未割り当て領域の先頭に 1024 MiB（実効 1022 MiB）の EFI パーティションを自動作成します。"
                 .to_string()
         } else {
-            "\nNo existing EFI partition found; a 512 MiB ESP will be created in the chosen unallocated space."
+            "\nNo existing EFI partition found; a 1024 MiB (1022 MiB usable) ESP will be created in the chosen unallocated space."
                 .to_string()
         }
     } else {
@@ -979,9 +979,9 @@ fn choose_free_partition_target(
                 };
                 if create_new_esp_if_gap {
                     desc.push_str(if t.ja() {
-                        "（先頭に 512 MiB EFI を作成）"
+                        "（先頭に 1024 MiB EFI を作成）"
                     } else {
-                        " (+ 512 MiB EFI partition)"
+                        " (+ 1024 MiB EFI partition)"
                     });
                 } else if create_bios_grub_if_gap {
                     desc.push_str(if t.ja() {
@@ -1159,7 +1159,13 @@ fn format_summary(a: &InstallAnswers, t: Text, dry_run: bool) -> String {
                 "Erase entire disk (Single OS)".to_string()
             };
             let b = match a.boot_mode {
-                BootMode::Uefi => "UEFI (systemd-boot, /boot)".to_string(),
+                BootMode::Uefi => {
+                    if t.ja() {
+                        "UEFI (systemd-boot, /boot 1024 MiB / 実効 1022 MiB)".to_string()
+                    } else {
+                        "UEFI (systemd-boot, /boot 1024 MiB / 1022 MiB usable)".to_string()
+                    }
+                }
                 BootMode::Bios => "Legacy BIOS (GRUB2)".to_string(),
             };
             (m, b)
@@ -1186,9 +1192,9 @@ fn format_summary(a: &InstallAnswers, t: Text, dry_run: bool) -> String {
                         }
                     } else if *create_new_esp {
                         if t.ja() {
-                            "UEFI GRUB2 + os-prober（空き領域に 512 MiB ESP を新規作成 → /boot/efi）".to_string()
+                            "UEFI GRUB2 + os-prober（空き領域に 1024 MiB ESP を新規作成 → /boot/efi）".to_string()
                         } else {
-                            "UEFI GRUB2 + os-prober (new 512 MiB ESP in free space -> /boot/efi)".to_string()
+                            "UEFI GRUB2 + os-prober (new 1024 MiB ESP in free space -> /boot/efi)".to_string()
                         }
                     } else {
                         "UEFI GRUB2 + os-prober (/boot/efi)".to_string()

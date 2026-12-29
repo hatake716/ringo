@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::model::{
-    BIOS_GRUB_BYTES, BootMode, DiskInfo, DiskLayout, FreeSpaceRegion, GIB, InstallAnswers,
-    InstallTargetMode, KeyboardLayout, MIB, MIN_ROOT_BYTES, NEW_ESP_BYTES, PartitionInfo,
-    PartitionTable, PartitionTarget,
+    BIOS_GRUB_BYTES, BootMode, DiskInfo, DiskLayout, ESP_START_MIB, FreeSpaceRegion, GIB,
+    InstallAnswers, InstallTargetMode, KeyboardLayout, MIB, MIN_ROOT_BYTES, NEW_ESP_BYTES,
+    NEW_ESP_END_MIB, PartitionInfo, PartitionTable, PartitionTarget,
 };
 use crate::sp_presets::{
     render_host_flake_nix, render_initial_flatpak_apps_json, render_initial_local_nix,
@@ -1246,6 +1246,10 @@ fn partition_path(disk: &str, num: u32) -> String {
     }
 }
 
+fn erase_disk_uefi_esp_bounds() -> (String, String) {
+    (format!("{ESP_START_MIB}MiB"), format!("{NEW_ESP_END_MIB}MiB"))
+}
+
 fn run_cmd(program: &str, args: &[&str]) -> Result<(), String> {
     let status = Command::new(program)
         .args(args)
@@ -1537,15 +1541,32 @@ pub fn execute_install(
 
             let (efi, root) = match answers.boot_mode {
                 BootMode::Uefi => {
+                    let (esp_start, esp_end) = erase_disk_uefi_esp_bounds();
                     run_cmd("parted", &["-s", &disk.path, "mklabel", "gpt"])?;
                     run_cmd(
                         "parted",
-                        &["-s", &disk.path, "mkpart", "ESP", "fat32", "1MiB", "513MiB"],
+                        &[
+                            "-s",
+                            &disk.path,
+                            "mkpart",
+                            "ESP",
+                            "fat32",
+                            &esp_start,
+                            &esp_end,
+                        ],
                     )?;
                     run_cmd("parted", &["-s", &disk.path, "set", "1", "esp", "on"])?;
                     run_cmd(
                         "parted",
-                        &["-s", &disk.path, "mkpart", "RINGO_ROOT", "ext4", "513MiB", "100%"],
+                        &[
+                            "-s",
+                            &disk.path,
+                            "mkpart",
+                            "RINGO_ROOT",
+                            "ext4",
+                            &esp_end,
+                            "100%",
+                        ],
                     )?;
                     (Some(partition_path(&disk.path, 1)), partition_path(&disk.path, 2))
                 }
@@ -2229,5 +2250,48 @@ UNKNOWN_KEY=/nix/store/ggg-unknown
             "ringo",
             "/etc/ringo-installer/flake-src".to_string()
         ));
+    }
+
+    #[test]
+    fn erase_disk_uefi_esp_bounds_uses_1024_mib_partition() {
+        assert_eq!(
+            erase_disk_uefi_esp_bounds(),
+            ("1MiB".to_string(), "1025MiB".to_string())
+        );
+    }
+
+    #[test]
+    fn unallocated_uefi_without_esp_requires_17_gib() {
+        let disk = DiskInfo {
+            path: "/dev/nvme0n1".into(),
+            size_bytes: 256 * GIB,
+            model: "Test NVMe".into(),
+            transport: "nvme".into(),
+            removable: false,
+        };
+        let make_layout = |gap_bytes: u64| DiskLayout {
+            disk: disk.clone(),
+            table: PartitionTable::Gpt,
+            whole_disk_fstype: String::new(),
+            partitions: Vec::new(),
+            free_regions: vec![FreeSpaceRegion {
+                disk_path: disk.path.clone(),
+                start_bytes: MIB,
+                end_bytes: MIB + gap_bytes - 1,
+                size_bytes: gap_bytes,
+                inside_extended: false,
+            }],
+            has_existing_data: true,
+            mbr_primary_count: 0,
+            has_mbr_extended: false,
+        };
+
+        let too_small = make_layout(16 * GIB + 512 * MIB);
+        assert!(eligible_free_targets(&too_small, BootMode::Uefi, false).is_empty());
+
+        let exact_ok = make_layout(17 * GIB);
+        let candidates = eligible_free_targets(&exact_ok, BootMode::Uefi, false);
+        assert_eq!(candidates.len(), 1);
+        assert!(matches!(candidates[0], PartitionTarget::UnallocatedSpace(_)));
     }
 }

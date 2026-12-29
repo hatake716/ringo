@@ -286,7 +286,7 @@ impl Text {
     }
 
     pub fn kernel_summary(&self) -> &'static str {
-        "Ringo Linux 7.4 v2 (linux-ringo / ThinLTO / Rust BORE-RS+GPU-RS+IO+NTSYNC / x86-64-v3)"
+        "Ringo Linux 7.4 v3 (linux-ringo / ThinLTO / Rust BORE-RS+GPU-RS+IO+NTSYNC / x86-64-v3)"
     }
 
     pub fn initial_apps_summary(&self) -> &'static str {
@@ -403,9 +403,9 @@ impl Text {
             });
         } else if boot_mode == BootMode::Uefi && !has_esp {
             reasons.push(if self.ja() {
-                "• 既存の EFI システムパーティションが見つかりません。GPT ディスク上に 16.5 GiB 以上の未割り当て領域が必要です。"
+                "• 既存の EFI システムパーティションが見つかりません。GPT ディスク上に 17 GiB 以上の未割り当て領域が必要です。"
             } else {
-                "• No existing EFI System Partition was found. At least 16.5 GiB of unallocated space on GPT is needed to create one."
+                "• No existing EFI System Partition was found. At least 17 GiB of unallocated space on GPT is needed to create one."
             });
         } else if boot_mode == BootMode::Bios
             && layout.table == PartitionTable::Gpt

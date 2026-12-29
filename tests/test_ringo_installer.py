@@ -181,7 +181,7 @@ class RingoInstallerTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertIn("1.4.2", ver_proc.stdout)
+        self.assertIn("1.4.3", ver_proc.stdout)
 
         cpu_proc = subprocess.run(
             [str(bin_path), "--check-cpu"],
@@ -203,6 +203,10 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertIn("linux-ringo", res_empty.stdout)
         self.assertIn("BORE-RS", res_empty.stdout)
         self.assertIn("ThinLTO", res_empty.stdout)
+        self.assertIn("7.4 v3", res_empty.stdout)
+        if Path("/sys/firmware/efi").exists():
+            self.assertIn("1022 MiB", res_empty.stdout)
+            self.assertIn("1024 MiB", res_empty.stdout)
         sp_file = Path("/tmp/ringo-installer-dry-run/sp-mode-overrides.json")
         data = json.loads(sp_file.read_text(encoding="utf-8"))
         self.assertFalse(data["spModeEnabled"])
@@ -505,9 +509,17 @@ class RingoInstallerTests(unittest.TestCase):
             for dev_uuid in re.findall(r"by-uuid/([0-9A-Fa-f-]+)", dev_hw.read_text(encoding="utf-8")):
                 self.assertNotIn(dev_uuid.lower(), hw_cfg_txt.lower())
 
-        # Confirm installer v1.4.2, ThinLTO + 8 Rust kernel optimizations, RNIX diff tests & unified Software Update UI are baked into ISO flake-src
+        # Confirm installer v1.4.3 (1024 MiB ESP / 1022 MiB usable /boot), ThinLTO + 8 Rust kernel optimizations, RNIX diff tests & unified Software Update UI are baked into ISO flake-src
         installer_nix = (src_dir / "pkgs" / "ringo-installer-rs.nix").read_text(encoding="utf-8")
-        self.assertIn('version = "1.4.2"', installer_nix)
+        self.assertIn('version = "1.4.3"', installer_nix)
+        installer_model_rs = (
+            src_dir / "apps" / "ringo-installer-rs" / "src" / "model.rs"
+        ).read_text(encoding="utf-8")
+        self.assertIn("pub const NEW_ESP_MIB: u64 = 1024;", installer_model_rs)
+        installer_system_rs = (
+            src_dir / "apps" / "ringo-installer-rs" / "src" / "system.rs"
+        ).read_text(encoding="utf-8")
+        self.assertIn("erase_disk_uefi_esp_bounds", installer_system_rs)
         for k_patch in [
             "0004-ringo-cross-lto-rust.patch",
             "0005-ringo-ntsync-rs.patch",
