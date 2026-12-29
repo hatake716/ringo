@@ -18,9 +18,11 @@ use nix_compat::store_path::{StorePath, StorePathNameBuf};
 use rnix_local_store::gc::GcAction;
 use rnix_local_store::profiles;
 use serde_json::{Value as JsonValue, json};
+use snix_build_glue::fetchers::format_nix_timestamp;
 use snix_build_glue::scheduler::SchedulerConfig;
 use snix_glue::builtins::FlakeCheckHooks;
 use snix_glue::flakes::installable::{FlakeInstallable, InstallableKind};
+use snix_glue::flakes::lockfile::LockFile;
 use snix_glue::flakes::{
     FlakeEvalOptions, ResolvedFlake, flake_ref_attrs_to_string as flake_ref_to_string,
     resolve_flake_graph,
@@ -195,7 +197,7 @@ pub fn flake_opts_from_common(
 ) -> FlakeEvalOptions {
     FlakeEvalOptions {
         write_lock_file: write_lock_file && !opts.no_write_lock_file,
-        recreate_lock_file,
+        recreate_lock_file: recreate_lock_file || opts.recreate_lock_file,
         update_inputs: opts.update_inputs.clone(),
         override_inputs: opts.override_inputs.clone(),
         impure: opts.impure,
@@ -345,6 +347,7 @@ pub fn resolve_and_eval_flake_drv_paths_with_cache_dir(
     let cache_enabled = !opts.impure
         && !opts.no_eval_cache
         && !opts.refresh
+        && !opts.recreate_lock_file
         && opts.args_expr.is_empty()
         && opts.args_str.is_empty();
 
@@ -2047,23 +2050,9 @@ fn cmd_flake(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
         }
         "lock" => {
             let flake_ref = positionals.first().map(|s| s.as_str()).unwrap_or(".");
-            let fopts = flake_opts_from_common(&opts, true, false);
+            let fopts = flake_opts_from_common(&opts, false, false);
             let resolved = resolve_flake_graph(Rc::clone(&rt.store_io), flake_ref, &fopts)?;
-            if let Some(ref dir) = resolved.local_dir {
-                let lock_path = dir.join("flake.lock");
-                resolved.lock_file.write_to_file(&lock_path)?;
-                eprintln!("wrote lock file '{}'", lock_path.display());
-                if commit_lock_file {
-                    let _ = Command::new("git")
-                        .args(["add", "flake.lock"])
-                        .current_dir(dir)
-                        .status();
-                    let _ = Command::new("git")
-                        .args(["commit", "-m", "flake.lock: Update", "flake.lock"])
-                        .current_dir(dir)
-                        .status();
-                }
-            }
+            persist_and_report_lock_update(&resolved, &opts, commit_lock_file, "updated")?;
             Ok(())
         }
         "update" => {
@@ -2077,23 +2066,9 @@ fn cmd_flake(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
             };
             let recreate = inputs_to_update.is_empty() && opts.update_inputs.is_empty();
             opts.update_inputs.extend(inputs_to_update);
-            let fopts = flake_opts_from_common(&opts, true, recreate);
+            let fopts = flake_opts_from_common(&opts, false, recreate);
             let resolved = resolve_flake_graph(Rc::clone(&rt.store_io), flake_ref, &fopts)?;
-            if let Some(ref dir) = resolved.local_dir {
-                let lock_path = dir.join("flake.lock");
-                resolved.lock_file.write_to_file(&lock_path)?;
-                eprintln!("updated lock file '{}'", lock_path.display());
-                if commit_lock_file {
-                    let _ = Command::new("git")
-                        .args(["add", "flake.lock"])
-                        .current_dir(dir)
-                        .status();
-                    let _ = Command::new("git")
-                        .args(["commit", "-m", "flake.lock: Update", "flake.lock"])
-                        .current_dir(dir)
-                        .status();
-                }
-            }
+            persist_and_report_lock_update(&resolved, &opts, commit_lock_file, "updated")?;
             Ok(())
         }
         "show" => {
@@ -2159,6 +2134,172 @@ in builtins.mapAttrs inspectKey outs
             Ok(())
         }
     }
+}
+
+fn format_locked_node_summary(lock: &LockFile, node_key: &str) -> Option<String> {
+    let locked = lock.nodes.get(node_key)?.locked.as_ref()?;
+    let url = flake_ref_to_string(locked).unwrap_or_else(|_| node_key.to_string());
+    if let Some(lm) = locked.get("lastModified").and_then(|v| v.as_i64())
+        && lm > 0
+    {
+        let ts = format_nix_timestamp(lm);
+        if ts.len() >= 8 {
+            return Some(format!(
+                "'{url}' ({}-{}-{})",
+                &ts[0..4],
+                &ts[4..6],
+                &ts[6..8]
+            ));
+        }
+    }
+    Some(format!("'{url}'"))
+}
+
+fn format_lockfile_diff(old: Option<&LockFile>, new: &LockFile) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut root_inputs = BTreeSet::new();
+    if let Some(old_lock) = old
+        && let Some(old_root) = old_lock.nodes.get(&old_lock.root)
+    {
+        root_inputs.extend(old_root.inputs.keys().cloned());
+    }
+    if let Some(new_root) = new.nodes.get(&new.root) {
+        root_inputs.extend(new_root.inputs.keys().cloned());
+    }
+
+    for name in root_inputs {
+        let old_target = old.and_then(|l| l.resolve_input(&l.root, &name).ok());
+        let new_target = new.resolve_input(&new.root, &name).ok();
+        match (old_target.as_deref(), new_target.as_deref()) {
+            (None, Some(new_t)) => {
+                let new_s = format_locked_node_summary(new, new_t)
+                    .unwrap_or_else(|| format!("'{new_t}'"));
+                lines.push(format!("• Added input '{name}':\n    {new_s}"));
+            }
+            (Some(_), None) => {
+                lines.push(format!("• Removed input '{name}'"));
+            }
+            (Some(old_t), Some(new_t)) => {
+                let old_lock = old.expect("old_target implies old lockfile exists");
+                let old_locked = old_lock.nodes.get(old_t).and_then(|n| n.locked.as_ref());
+                let new_locked = new.nodes.get(new_t).and_then(|n| n.locked.as_ref());
+                if old_locked != new_locked {
+                    let old_s = format_locked_node_summary(old_lock, old_t)
+                        .unwrap_or_else(|| format!("'{old_t}'"));
+                    let new_s = format_locked_node_summary(new, new_t)
+                        .unwrap_or_else(|| format!("'{new_t}'"));
+                    lines.push(format!(
+                        "• Updated input '{name}':\n    {old_s}\n  → {new_s}"
+                    ));
+                }
+
+                let mut child_inputs = BTreeSet::new();
+                if let Some(old_node) = old_lock.nodes.get(old_t) {
+                    child_inputs.extend(old_node.inputs.keys().cloned());
+                }
+                if let Some(new_node) = new.nodes.get(new_t) {
+                    child_inputs.extend(new_node.inputs.keys().cloned());
+                }
+                for child in child_inputs {
+                    let old_child = old_lock.resolve_input(old_t, &child).ok();
+                    let new_child = new.resolve_input(new_t, &child).ok();
+                    match (old_child.as_deref(), new_child.as_deref()) {
+                        (None, Some(nc)) => {
+                            let ns = format_locked_node_summary(new, nc)
+                                .unwrap_or_else(|| format!("'{nc}'"));
+                            lines.push(format!("• Added input '{name}/{child}':\n    {ns}"));
+                        }
+                        (Some(_), None) => {
+                            lines.push(format!("• Removed input '{name}/{child}'"));
+                        }
+                        (Some(oc), Some(nc)) => {
+                            let oc_locked =
+                                old_lock.nodes.get(oc).and_then(|n| n.locked.as_ref());
+                            let nc_locked = new.nodes.get(nc).and_then(|n| n.locked.as_ref());
+                            if oc_locked != nc_locked {
+                                let os = format_locked_node_summary(old_lock, oc)
+                                    .unwrap_or_else(|| format!("'{oc}'"));
+                                let ns = format_locked_node_summary(new, nc)
+                                    .unwrap_or_else(|| format!("'{nc}'"));
+                                lines.push(format!(
+                                    "• Updated input '{name}/{child}':\n    {os}\n  → {ns}"
+                                ));
+                            }
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    lines
+}
+
+fn persist_and_report_lock_update(
+    resolved: &ResolvedFlake,
+    opts: &CommonOpts,
+    commit_lock_file: bool,
+    verb: &str,
+) -> io::Result<()> {
+    if opts.no_write_lock_file {
+        return Ok(());
+    }
+    let Some(ref dir) = resolved.local_dir else {
+        return Ok(());
+    };
+    let mut lock_path = dir.clone();
+    if let Some(ref d) = resolved.source_info.subdir {
+        lock_path.push(d.trim_start_matches('/'));
+    }
+    lock_path.push("flake.lock");
+
+    let old_lock = LockFile::from_file(&lock_path).ok();
+    if old_lock.as_ref() == Some(&resolved.lock_file) {
+        eprintln!(
+            "lock file '{}' is already up to date (no input changes)",
+            lock_path.display()
+        );
+        return Ok(());
+    }
+
+    resolved.lock_file.write_to_file(&lock_path)?;
+    let diff_lines = format_lockfile_diff(old_lock.as_ref(), &resolved.lock_file);
+    if old_lock.is_none() {
+        if diff_lines.is_empty() {
+            eprintln!("wrote lock file '{}'", lock_path.display());
+        } else {
+            eprintln!("wrote lock file '{}':", lock_path.display());
+        }
+    } else if diff_lines.is_empty() {
+        eprintln!("{verb} lock file '{}'", lock_path.display());
+    } else {
+        eprintln!("{verb} lock file '{}':", lock_path.display());
+    }
+    for line in &diff_lines {
+        eprintln!("{line}");
+    }
+
+    if commit_lock_file {
+        let git_dir = lock_path.parent().unwrap_or(dir);
+        let _ = Command::new("git")
+            .args(["-c", "safe.directory=*", "add", "flake.lock"])
+            .current_dir(git_dir)
+            .status();
+        let _ = Command::new("git")
+            .args([
+                "-c",
+                "safe.directory=*",
+                "commit",
+                "-m",
+                "flake.lock: Update",
+                "flake.lock",
+            ])
+            .current_dir(git_dir)
+            .status();
+    }
+    Ok(())
 }
 
 const DEFAULT_FLAKE_CHECK_RSS_LIMIT_BYTES: u64 = 6 * 1024 * 1024 * 1024;
@@ -2371,7 +2512,14 @@ fn is_local_git_dirty(dir: &Path) -> bool {
         return false;
     }
     let Ok(out) = Command::new("git")
-        .args(["-C", &dir.to_string_lossy(), "status", "--porcelain"])
+        .args([
+            "-c",
+            "safe.directory=*",
+            "-C",
+            &dir.to_string_lossy(),
+            "status",
+            "--porcelain",
+        ])
         .output()
     else {
         return false;
@@ -3240,6 +3388,7 @@ fn cmd_flake_check(
     let cache_enabled = !opts.impure
         && !opts.no_eval_cache
         && !opts.refresh
+        && !opts.recreate_lock_file
         && opts.args_expr.is_empty()
         && opts.args_str.is_empty();
     let cache_file = if cache_enabled {
@@ -4844,5 +4993,133 @@ mod tests {
         raw[63] ^= 0xff;
         let bad = format!("{name}:{}", data_encoding::BASE64.encode(&raw));
         assert!(convert_nix_secret_to_public(&bad).is_err());
+    }
+
+    #[test]
+    fn format_lockfile_diff_reports_added_updated_transitive_and_noop() {
+        let old_lock = LockFile::from_json_str(
+            r#"{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1798000000,
+        "narHash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "1111111111111111111111111111111111111111",
+        "type": "github"
+      }
+    },
+    "nixpkgs_2": {
+      "locked": {
+        "lastModified": 1798000000,
+        "narHash": "sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "2222222222222222222222222222222222222222",
+        "type": "github"
+      }
+    },
+    "ringo": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_2"
+      },
+      "locked": {
+        "lastModified": 1798000000,
+        "narHash": "sha256-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=",
+        "owner": "hatake716",
+        "repo": "ringo",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "ringo": "ringo"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}"#,
+        )
+        .unwrap();
+
+        let new_lock = LockFile::from_json_str(
+            r#"{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1798271609,
+        "narHash": "sha256-DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "3333333333333333333333333333333333333333",
+        "type": "github"
+      }
+    },
+    "nixpkgs_2": {
+      "locked": {
+        "lastModified": 1798271609,
+        "narHash": "sha256-EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "4444444444444444444444444444444444444444",
+        "type": "github"
+      }
+    },
+    "ringo": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_2"
+      },
+      "locked": {
+        "lastModified": 1798271609,
+        "narHash": "sha256-FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF=",
+        "owner": "hatake716",
+        "repo": "ringo",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "ringo": "ringo"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}"#,
+        )
+        .unwrap();
+
+        let added = format_lockfile_diff(None, &old_lock).join("\n");
+        assert!(added.contains("• Added input 'nixpkgs':"), "{added}");
+        assert!(added.contains("• Added input 'ringo':"), "{added}");
+
+        assert!(format_lockfile_diff(Some(&old_lock), &old_lock).is_empty());
+
+        let updated = format_lockfile_diff(Some(&old_lock), &new_lock).join("\n");
+        assert!(updated.contains("• Updated input 'nixpkgs':"), "{updated}");
+        assert!(updated.contains("• Updated input 'ringo':"), "{updated}");
+        assert!(
+            updated.contains("• Updated input 'ringo/nixpkgs':"),
+            "{updated}"
+        );
+        assert!(updated.contains("3333333333333333333333333333333333333333"));
+        assert!(updated.contains("4444444444444444444444444444444444444444"));
+    }
+
+    #[test]
+    fn try_parse_common_flag_sets_recreate_lock_file() {
+        let mut opts = CommonOpts::default();
+        let args = vec!["--recreate-lock-file".to_string()];
+        let mut idx = 0;
+        assert!(try_parse_common_flag(&args, &mut idx, &mut opts).unwrap());
+        assert_eq!(idx, 1);
+        assert!(opts.recreate_lock_file);
+        assert!(flake_opts_from_common(&opts, true, false).recreate_lock_file);
     }
 }

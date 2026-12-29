@@ -100,7 +100,7 @@ pub fn run_nixos_rebuild(args: &[String]) -> io::Result<()> {
                 out_link = args.get(i).map(PathBuf::from);
             }
             "--fast" | "--upgrade" | "--upgrade-all" | "--no-build-nix" | "-s"
-            | "--use-substitutes" | "--recreate-lock-file" | "--commit-lock-file" => {}
+            | "--use-substitutes" | "--commit-lock-file" => {}
             "-h" | "--help" => {
                 print_nixos_rebuild_help();
                 return Ok(());

@@ -71,6 +71,7 @@ async fn run_git_bytes(cwd: Option<&Path>, args: &[&str]) -> Result<Vec<u8>, Fet
         cmd.current_dir(dir);
     }
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.args(["-c", "safe.directory=*"]);
     cmd.args(args);
 
     let output = cmd.output().await.map_err(FetcherError::Io)?;
@@ -106,6 +107,7 @@ async fn collect_export_ignored_paths(
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_dir)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["-c", "safe.directory=*"])
         .args(["check-attr", "-z", "export-ignore", "--stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -330,6 +332,8 @@ async fn prepare_git_checkout(
         std::fs::create_dir_all(&archive_dir).map_err(FetcherError::Io)?;
         let tar_bytes = Command::new("git")
             .current_dir(&repo_dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["-c", "safe.directory=*"])
             .args(["archive", "--format=tar", "HEAD"])
             .output()
             .await

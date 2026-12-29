@@ -55,6 +55,7 @@ pub struct CommonOpts {
     pub override_inputs: BTreeMap<String, String>,
     pub update_inputs: Vec<String>,
     pub no_write_lock_file: bool,
+    pub recreate_lock_file: bool,
     pub no_warn_dirty: bool,
     pub no_eval_cache: bool,
     pub refresh: bool,
@@ -1478,9 +1479,13 @@ pub fn try_parse_common_flag(
             *idx += 1;
             Ok(true)
         }
+        "--recreate-lock-file" => {
+            opts.recreate_lock_file = true;
+            *idx += 1;
+            Ok(true)
+        }
         // Silently accept common cosmetic / compatibility flags so drop-in scripts never break
-        "-v" | "--verbose" | "-Q" | "--quiet" | "--accept-flake-config"
-        | "--recreate-lock-file" => {
+        "-v" | "--verbose" | "-Q" | "--quiet" | "--accept-flake-config" => {
             *idx += 1;
             Ok(true)
         }

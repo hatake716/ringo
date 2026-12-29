@@ -990,6 +990,12 @@ fn read_flake_file(io: &SnixStoreIO, source_info: &FlakeSourceInfo, rel_name: &s
         full.push(d.trim_start_matches('/'));
     }
     full.push(rel_name);
+    if !io.path_exists(&full)? {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("flake file '{}' not found", full.display()),
+        ));
+    }
     let mut reader = io.open(&full)?;
     let mut content = String::new();
     reader.read_to_string(&mut content)?;

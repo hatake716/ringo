@@ -1957,3 +1957,228 @@ fn test_e2e_nix_store_load_db_dump_db_and_register_validity() {
     let gen1_target = std::fs::read_link(prof_dir.join("system-1-link")).unwrap();
     assert_eq!(gen1_target, std::fs::canonicalize(&path_b_disk).unwrap());
 }
+
+fn find_git_binary_for_test() -> Option<PathBuf> {
+    if let Ok(out) = Command::new("which").arg("git").output()
+        && out.status.success()
+    {
+        let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir("/nix/store") {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.len() > 33 && s[33..].starts_with("git-") {
+                let p = entry.path().join("bin/git");
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn test_e2e_flake_update_diffs_noop_recreate_and_no_spurious_lock_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let store_root = tmp.path().join("root");
+    let dep_dir = tmp.path().join("dep-no-lock");
+    let parent_dir = tmp.path().join("parent-flake");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&dep_dir).unwrap();
+    std::fs::create_dir_all(&parent_dir).unwrap();
+    install_all_symlinks(&bin_dir);
+    let store_str = store_root.to_str().unwrap();
+
+    // Child flake intentionally has NO flake.lock (mirroring NixOS/nixpkgs).
+    std::fs::write(dep_dir.join("flake.nix"), "{ outputs = { self }: { val = 1; }; }\n").unwrap();
+    std::fs::write(
+        parent_dir.join("flake.nix"),
+        format!(
+            "{{ inputs.dep.url = \"path:{}\"; outputs = {{ self, dep }}: {{ out = dep.val; }}; }}\n",
+            dep_dir.display()
+        ),
+    )
+    .unwrap();
+
+    // 1. Initial `nix flake lock`: writes flake.lock, reports Added input, and emits NO snix_store_io ERROR.
+    let lock_out = run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", store_str, "flake", "lock", &format!("path:{}", parent_dir.display())],
+        tmp.path(),
+        &[],
+    );
+    let lock_stderr = String::from_utf8_lossy(&lock_out.stderr);
+    assert!(
+        !lock_stderr.contains("ERROR snix_glue::snix_store_io")
+            && !lock_stderr.contains("snix_store_io:"),
+        "spurious missing flake.lock error in stderr:\n{lock_stderr}"
+    );
+    assert!(lock_stderr.contains("wrote lock file"), "stderr:\n{lock_stderr}");
+    assert!(lock_stderr.contains("Added input 'dep':"), "stderr:\n{lock_stderr}");
+
+    let lock_path = parent_dir.join("flake.lock");
+    let mtime_1 = std::fs::metadata(&lock_path).unwrap().modified().unwrap();
+    let lock_1: JsonValue = serde_json::from_str(&std::fs::read_to_string(&lock_path).unwrap()).unwrap();
+    let hash_1 = lock_1["nodes"]["dep"]["locked"]["narHash"].as_str().unwrap().to_string();
+
+    // 2. Immediate `nix flake update` with no changes: must not rewrite flake.lock and must report up to date.
+    std::thread::sleep(Duration::from_millis(20));
+    let noop_out = run_cmd(
+        &bin_dir.join("nix"),
+        &["--store", store_str, "flake", "update", "--flake", &format!("path:{}", parent_dir.display())],
+        tmp.path(),
+        &[],
+    );
+    let noop_stderr = String::from_utf8_lossy(&noop_out.stderr);
+    assert!(
+        !noop_stderr.contains("ERROR snix_glue::snix_store_io")
+            && !noop_stderr.contains("snix_store_io:"),
+        "spurious error in noop stderr:\n{noop_stderr}"
+    );
+    assert!(noop_stderr.contains("already up to date"), "stderr:\n{noop_stderr}");
+    let mtime_2 = std::fs::metadata(&lock_path).unwrap().modified().unwrap();
+    assert_eq!(mtime_1, mtime_2, "noop flake update must not rewrite flake.lock");
+
+    // 3. Advance child flake and run `nix flake update dep`: updates lock and prints Updated input diff.
+    std::fs::write(dep_dir.join("flake.nix"), "{ outputs = { self }: { val = 2; }; }\n").unwrap();
+    let upd_out = run_cmd(
+        &bin_dir.join("nix"),
+        &[
+            "--store",
+            store_str,
+            "flake",
+            "update",
+            "--flake",
+            &format!("path:{}", parent_dir.display()),
+            "dep",
+        ],
+        tmp.path(),
+        &[],
+    );
+    let upd_stderr = String::from_utf8_lossy(&upd_out.stderr);
+    assert!(
+        !upd_stderr.contains("ERROR snix_glue::snix_store_io")
+            && !upd_stderr.contains("snix_store_io:"),
+        "spurious error in update stderr:\n{upd_stderr}"
+    );
+    assert!(upd_stderr.contains("Updated input 'dep':"), "stderr:\n{upd_stderr}");
+    let lock_2: JsonValue = serde_json::from_str(&std::fs::read_to_string(&lock_path).unwrap()).unwrap();
+    let hash_2 = lock_2["nodes"]["dep"]["locked"]["narHash"].as_str().unwrap().to_string();
+    assert_ne!(hash_1, hash_2, "narHash must advance after child change");
+
+    // 4. Advance child flake again and verify `nix flake lock --recreate-lock-file` updates it.
+    std::fs::write(dep_dir.join("flake.nix"), "{ outputs = { self }: { val = 3; }; }\n").unwrap();
+    let rec_out = run_cmd(
+        &bin_dir.join("nix"),
+        &[
+            "--store",
+            store_str,
+            "flake",
+            "lock",
+            "--recreate-lock-file",
+            &format!("path:{}", parent_dir.display()),
+        ],
+        tmp.path(),
+        &[],
+    );
+    let rec_stderr = String::from_utf8_lossy(&rec_out.stderr);
+    assert!(
+        !rec_stderr.contains("ERROR snix_glue::snix_store_io")
+            && !rec_stderr.contains("snix_store_io:"),
+        "spurious error in recreate stderr:\n{rec_stderr}"
+    );
+    assert!(rec_stderr.contains("Updated input 'dep':"), "stderr:\n{rec_stderr}");
+    let lock_3: JsonValue = serde_json::from_str(&std::fs::read_to_string(&lock_path).unwrap()).unwrap();
+    let hash_3 = lock_3["nodes"]["dep"]["locked"]["narHash"].as_str().unwrap().to_string();
+    assert_ne!(hash_2, hash_3, "--recreate-lock-file must update lock to latest input");
+
+    // 5. If `git` is available in environment/store, also exercise git+file:// flake updates & diffs.
+    if let Some(git_bin) = find_git_binary_for_test() {
+        let git_parent_dir = git_bin.parent().unwrap().to_string_lossy().into_owned();
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let path_env = if orig_path.is_empty() {
+            git_parent_dir
+        } else {
+            format!("{git_parent_dir}:{orig_path}")
+        };
+
+        let git_dep = tmp.path().join("git-dep");
+        let git_host = tmp.path().join("git-host");
+        std::fs::create_dir_all(&git_dep).unwrap();
+        std::fs::create_dir_all(&git_host).unwrap();
+
+        let git_envs = [
+            ("GIT_AUTHOR_NAME", "RNIX Test"),
+            ("GIT_AUTHOR_EMAIL", "test@rnix.invalid"),
+            ("GIT_COMMITTER_NAME", "RNIX Test"),
+            ("GIT_COMMITTER_EMAIL", "test@rnix.invalid"),
+            ("GIT_AUTHOR_DATE", "1798271609 +0000"),
+            ("GIT_COMMITTER_DATE", "1798271609 +0000"),
+        ];
+        run_cmd(&git_bin, &["init", "--quiet"], &git_dep, &git_envs);
+        std::fs::write(git_dep.join("flake.nix"), "{ outputs = { self }: { v = 1; }; }\n").unwrap();
+        run_cmd(&git_bin, &["add", "flake.nix"], &git_dep, &git_envs);
+        run_cmd(&git_bin, &["commit", "--quiet", "-m", "v1"], &git_dep, &git_envs);
+        let rev_1 = String::from_utf8_lossy(
+            &run_cmd(&git_bin, &["rev-parse", "HEAD"], &git_dep, &git_envs).stdout,
+        )
+        .trim()
+        .to_string();
+
+        std::fs::write(
+            git_host.join("flake.nix"),
+            format!(
+                "{{ inputs.dep.url = \"git+file://{}\"; outputs = {{ self, dep }}: {{ v = dep.v; }}; }}\n",
+                git_dep.display()
+            ),
+        )
+        .unwrap();
+
+        let envs = [("PATH", path_env.as_str())];
+        run_cmd(
+            &bin_dir.join("nix"),
+            &["--store", store_str, "flake", "lock", &format!("path:{}", git_host.display())],
+            tmp.path(),
+            &envs,
+        );
+
+        let git_envs_2 = [
+            ("GIT_AUTHOR_NAME", "RNIX Test"),
+            ("GIT_AUTHOR_EMAIL", "test@rnix.invalid"),
+            ("GIT_COMMITTER_NAME", "RNIX Test"),
+            ("GIT_COMMITTER_EMAIL", "test@rnix.invalid"),
+            ("GIT_AUTHOR_DATE", "1798411770 +0000"),
+            ("GIT_COMMITTER_DATE", "1798411770 +0000"),
+        ];
+        std::fs::write(git_dep.join("flake.nix"), "{ outputs = { self }: { v = 2; }; }\n").unwrap();
+        run_cmd(&git_bin, &["add", "flake.nix"], &git_dep, &git_envs_2);
+        run_cmd(&git_bin, &["commit", "--quiet", "-m", "v2"], &git_dep, &git_envs_2);
+        let rev_2 = String::from_utf8_lossy(
+            &run_cmd(&git_bin, &["rev-parse", "HEAD"], &git_dep, &git_envs_2).stdout,
+        )
+        .trim()
+        .to_string();
+
+        let git_upd = run_cmd(
+            &bin_dir.join("nix"),
+            &["--store", store_str, "flake", "update", "--flake", &format!("path:{}", git_host.display())],
+            tmp.path(),
+            &envs,
+        );
+        let git_upd_stderr = String::from_utf8_lossy(&git_upd.stderr);
+        assert!(
+            !git_upd_stderr.contains("ERROR snix_glue::snix_store_io")
+                && !git_upd_stderr.contains("snix_store_io:"),
+            "spurious error in git update stderr:\n{git_upd_stderr}"
+        );
+        assert!(git_upd_stderr.contains("Updated input 'dep':"), "stderr:\n{git_upd_stderr}");
+        assert!(git_upd_stderr.contains(&rev_1), "missing old rev:\n{git_upd_stderr}");
+        assert!(git_upd_stderr.contains(&rev_2), "missing new rev:\n{git_upd_stderr}");
+    }
+}
