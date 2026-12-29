@@ -598,8 +598,8 @@ impl Default for RingoSettingsSnapshot {
             multicolor_native: String::new(),
             gtk_theme: String::new(),
             icon_theme: String::new(),
-            app_icon_style: ringo_common::icon_style::PIXEL_ART.to_string(),
-            widget_style: ringo_common::widget_style::PIXEL_ART.to_string(),
+            app_icon_style: ringo_common::icon_style::DEFAULT.to_string(),
+            widget_style: ringo_common::widget_style::DEFAULT.to_string(),
             accent_hex: native_accent_hex("purple").to_string(),
             accent_choice: "multicolor".to_string(),
             manual_palette: String::new(),
@@ -1593,12 +1593,13 @@ mod tests {
     #[test]
     fn widget_style_defaults_and_does_not_alter_appearance_key() {
         let mut snap = RingoSettingsSnapshot::default();
-        assert_eq!(snap.widget_style, "pixel-art");
-        assert!(snap.is_pixel_art_widgets());
+        assert_eq!(snap.app_icon_style, "default");
+        assert_eq!(snap.widget_style, "default");
+        assert!(!snap.is_pixel_art_widgets());
 
         let base_key = snap.appearance_key();
-        snap.widget_style = "default".to_string();
-        assert!(!snap.is_pixel_art_widgets());
+        snap.widget_style = "pixel-art".to_string();
+        assert!(snap.is_pixel_art_widgets());
         assert_eq!(snap.appearance_key(), base_key);
 
         let dconf = parse_dconf_dump("[desktop]\nwidget-style='PIXEL-ART'\n");

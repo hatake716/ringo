@@ -1023,7 +1023,7 @@ pub fn load_widget_auto_align() -> bool {
 pub fn load_widget_style() -> String {
     dconf_read_str("/org/ringo/shell/extensions/desktop/widget-style")
         .map(|raw| ringo_common::widget_style::normalize(&unquote_gvariant(&raw)).to_string())
-        .unwrap_or_else(|| ringo_common::widget_style::PIXEL_ART.to_string())
+        .unwrap_or_else(|| ringo_common::widget_style::DEFAULT.to_string())
 }
 
 pub fn load_world_zones() -> Vec<String> {

@@ -53,4 +53,4 @@
 - **デフォルト (`default`)**: Liquid Glass と角丸カード・滑らかなアナログ時計・ベクトルアイコンを使う標準デザイン。
 - **ピクセルアート (`pixel-art`)**: 現在のアクセントカラーに連動した 5 階調 16bit ピクセルアート風デザイン（段差コーナー枠・ハードシャドウ・ドット絵アナログ時計・3 帯空バンド＋16×16 ドット天気アイコン・10 セグメント電池ゲージ・ドット折れ線株価チャート・モノスペース数値表示）。カード背景・カレンダーヘッダー・時計文字盤・電池ゲージ・入力欄やチップの透明度も、**システム設定 → 外観** の「透明度」（`desktop-widget-tint-strength` / `glass-tint`）へ標準の Liquid Glass ウィジェットと同じレンジでリアルタイム同期し、ハイコントラスト有効時は不透明表示になる。
 - **切替導線**: **システム設定 → 外観** の「ウィジェット」、デスクトップ上の **ウィジェットを編集…** の「デザイン」、またはウィジェット右クリックメニューの **デザイン** サブメニューから即座に切り替え可能。
-- **保存先スキーマ**: `org.ringo.shell.extensions.desktop` の `widget-style`（`/org/ringo/shell/extensions/desktop/widget-style`、既定 `'pixel-art'`）。
+- **保存先スキーマ**: `org.ringo.shell.extensions.desktop` の `widget-style`（`/org/ringo/shell/extensions/desktop/widget-style`、既定 `'default'`）。

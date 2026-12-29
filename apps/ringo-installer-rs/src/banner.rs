@@ -373,6 +373,84 @@ pub fn render_banner(
     out
 }
 
+/// Renders a compact 3-row header banner when the terminal viewport is very short (`term_rows < 26`).
+pub fn render_compact_banner(
+    term_width: usize,
+    step_num: Option<(usize, usize)>,
+    subtitle: &str,
+    truecolor: bool,
+) -> String {
+    let inner_width = term_width.clamp(56, 92).saturating_sub(2);
+    let border_fg = if truecolor {
+        "\x1b[38;2;75;99;171m"
+    } else {
+        "\x1b[90m"
+    };
+    let white_bold = "\x1b[1;97m";
+    let muted = if truecolor {
+        "\x1b[38;2;153;158;169m"
+    } else {
+        "\x1b[37m"
+    };
+    let soft_accent = if truecolor {
+        "\x1b[38;2;96;175;255m"
+    } else {
+        "\x1b[36m"
+    };
+    let rst = "\x1b[0m";
+
+    let dots = format!(
+        "{}● {}● {}●{rst}",
+        fg_rgb(Rgb(255, 95, 86), truecolor, "31"),
+        fg_rgb(Rgb(255, 189, 46), truecolor, "33"),
+        fg_rgb(Rgb(39, 201, 63), truecolor, "32"),
+    );
+    let step_badge = match step_num {
+        Some((cur, total)) => format!("Step {cur} / {total}"),
+        None => "Ringo OS".to_string(),
+    };
+    let left_w = 5; // "● ● ●"
+    let right_w = display_width(&step_badge);
+    let title = "Ringo OS Installer";
+    let title_w = display_width(title);
+    let sep = " — ";
+    let max_center_w = inner_width.saturating_sub(2 + left_w + 2 + right_w + 2);
+    let (center_colored, center_w) =
+        if !subtitle.is_empty() && title_w + 3 + display_width(subtitle) <= max_center_w {
+            (
+                format!("{white_bold}{title}{rst}{muted}{sep}{subtitle}{rst}"),
+                title_w + 3 + display_width(subtitle),
+            )
+        } else {
+            let t = truncate_display(title, max_center_w);
+            let w = display_width(&t);
+            (format!("{white_bold}{t}{rst}"), w)
+        };
+    let total_used = 1 + left_w + center_w + right_w + 1;
+    let (pad_l, pad_r) = if inner_width > total_used {
+        let spare = inner_width - total_used;
+        (spare / 2, spare - spare / 2)
+    } else {
+        (1, 1)
+    };
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{border_fg}╭{}╮{rst}\n",
+        "─".repeat(inner_width)
+    ));
+    out.push_str(&format!(
+        "{border_fg}│{rst} {dots}{}{center_colored}{}{soft_accent}{step_badge}{rst} {border_fg}│{rst}\n",
+        " ".repeat(pad_l),
+        " ".repeat(pad_r)
+    ));
+    out.push_str(&format!(
+        "{border_fg}╰{}╯{rst}\n",
+        "─".repeat(inner_width)
+    ));
+    out
+}
+
 /// Approximate terminal display column width (CJK wide chars count as 2).
 pub fn display_width(s: &str) -> usize {
     s.chars()
@@ -449,6 +527,19 @@ mod tests {
                     display_width(line),
                     expected_w,
                     "Line {i} width mismatch for cols={cols}: {line:?}"
+                );
+            }
+
+            let compact = render_compact_banner(cols, Some((3, 8)), "Wi-Fi", tc);
+            let compact_stripped = strip_ansi(&compact);
+            let compact_lines: Vec<&str> = compact_stripped.lines().collect();
+            assert_eq!(compact_lines.len(), 3);
+            let compact_w = display_width(compact_lines[0]);
+            for (i, line) in compact_lines.iter().enumerate() {
+                assert_eq!(
+                    display_width(line),
+                    compact_w,
+                    "Compact line {i} width mismatch for cols={cols}: {line:?}"
                 );
             }
         }

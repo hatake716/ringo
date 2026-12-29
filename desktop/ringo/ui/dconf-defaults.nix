@@ -72,21 +72,21 @@ in
     edge-tiling = false;
   };
 
-  # Ringo の既定外観 (ダークモード・マルチカラー・16bit ピクセルアイコン・16bit ピクセルウィジェット・
+  # Ringo の既定外観 (ダークモード・マルチカラー・デフォルトアプリアイコン・デフォルト Liquid Glass ウィジェット・
   # 外観の透明度 61% = 0.61・Dock 常時表示・Dock アイコン拡大率 2.5・自動タイリング有効)。
-  # multicolor-native-accent は初回起動時の Matugen / ピクセルアイコン自動生成を
+  # multicolor-native-accent は初回起動時の Matugen 動的マルチカラー自動生成を
   # 確実に走らせるため意図的に未設定とする。
   # システムの dconf 既定層にのみ置くため、設定アプリで変更すれば利用者の値が優先される。
   "org/ringo/shell/extensions/desktop" = {
     accent-color-choice = "multicolor";
-    app-icon-style = "pixel-art";
+    app-icon-style = "default";
     appearance-auto = false;
     dock-autohide = false;
     dock-magnification-scale = 2.5;
     dock-visible = true;
     glass-tint = 0.61;
     tiling-window-mode = true;
-    widget-style = "pixel-art";
+    widget-style = "default";
   };
   "org/ringo/shell/extensions/desktop/widgets" = {
     auto-align = true;

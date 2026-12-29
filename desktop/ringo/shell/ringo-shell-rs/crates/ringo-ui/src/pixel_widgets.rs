@@ -32,7 +32,7 @@ pub struct WidgetRenderStyle {
 impl Default for WidgetRenderStyle {
     fn default() -> Self {
         Self {
-            pixel_art: true,
+            pixel_art: false,
             mode: AppearanceMode::Dark,
             accent_rgb: [0x35, 0x84, 0xe4],
             tint: 0.61,

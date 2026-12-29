@@ -133,7 +133,7 @@
         <choice value="default"/>
         <choice value="pixel-art"/>
       </choices>
-      <default>'pixel-art'</default>
+      <default>'default'</default>
       <summary>アプリアイコンのスタイル</summary>
       <description>
         システム設定の外観にある「アプリアイコン」の選択。default は現在の
@@ -147,7 +147,7 @@
         <choice value="default"/>
         <choice value="pixel-art"/>
       </choices>
-      <default>'pixel-art'</default>
+      <default>'default'</default>
       <summary>デスクトップウィジェットのデザイン</summary>
       <description>
         システム設定の外観およびウィジェット編集にある「ウィジェット」のデザイン選択。

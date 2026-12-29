@@ -10,7 +10,7 @@ let
 in
 fastCrane.mkFastPackage {
   pname = "ringo-installer-rs";
-  version = "1.5.0";
+  version = "1.5.1";
 
   depsSrc = lib.cleanSourceWith {
     src = srcDir;
@@ -34,7 +34,7 @@ fastCrane.mkFastPackage {
     runHook preInstallCheck
     test -x "$out/bin/ringo-installer"
     "$out/bin/ringo-installer" --help | grep -q -- --check-cpu
-    "$out/bin/ringo-installer" --version | grep -q "1.5.0"
+    "$out/bin/ringo-installer" --version | grep -q "1.5.1"
     "$out/bin/ringo-installer" --preview-banner | grep -q "Ringo OS Installer"
     runHook postInstallCheck
   '';

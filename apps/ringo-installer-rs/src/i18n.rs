@@ -29,9 +29,9 @@ impl Text {
 
     pub fn nav_hint(&self) -> &'static str {
         if self.ja() {
-            "↑/↓: 選択  Enter: 決定  数字キー: 直接選択  Esc/b: 戻る  Ctrl+C: 終了"
+            "↑/↓・PgUp/PgDn: 選択  Enter: 決定  数字: 直接選択  Esc/b: 戻る  Ctrl+C: 終了"
         } else {
-            "↑/↓: Move  Enter: Select  1-9: Quick pick  Esc/b: Back  Ctrl+C: Exit"
+            "↑/↓ PgUp/PgDn: Move  Enter: Select  1-9: Pick  Esc/b: Back  Ctrl+C: Exit"
         }
     }
 

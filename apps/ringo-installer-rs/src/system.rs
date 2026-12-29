@@ -1,16 +1,17 @@
 //! Hardware discovery, disk safety filtering, network helpers, and NixOS install execution.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::model::{
     BIOS_GRUB_BYTES, BootMode, DiskInfo, DiskLayout, ESP_START_MIB, FreeSpaceRegion, GIB,
-    InstallAnswers, InstallTargetMode, KeyboardLayout, MIB, MIN_ROOT_BYTES, NEW_ESP_BYTES,
-    NEW_ESP_END_MIB, PartitionInfo, PartitionTable, PartitionTarget,
+    InstallAnswers, InstallTargetMode, KeyboardLayout, Language, MIB, MIN_ROOT_BYTES,
+    NEW_ESP_BYTES, NEW_ESP_END_MIB, PartitionInfo, PartitionTable, PartitionTarget,
 };
+use crate::term::InstallProgress;
 use crate::sp_presets::{
     render_host_flake_nix, render_initial_flatpak_apps_json, render_initial_local_nix,
     render_install_json, render_standard_sp_overrides_json,
@@ -1230,6 +1231,55 @@ pub fn sync_ntp_clock() {
     }
 }
 
+/// Parses `nmcli -t -f SSID,SIGNAL,SECURITY device wifi list`, deduplicates by keeping
+/// the highest-signal BSSID per SSID, and sorts descending by signal strength.
+pub fn parse_wifi_list_output(output: &str) -> Vec<(String, String)> {
+    let mut best: BTreeMap<String, (u8, String)> = BTreeMap::new();
+    for line in output.lines() {
+        let Some((left, security)) = line.rsplit_once(':') else {
+            continue;
+        };
+        let Some((raw_ssid, raw_signal)) = left.rsplit_once(':') else {
+            continue;
+        };
+        let ssid = raw_ssid.replace("\\:", ":").trim().to_string();
+        if ssid.is_empty() {
+            continue;
+        }
+        let signal = raw_signal.trim().parse::<u8>().unwrap_or(0).min(100);
+        let sec_label = if security.trim().is_empty() {
+            "Open".to_string()
+        } else {
+            security.trim().to_string()
+        };
+        match best.get_mut(&ssid) {
+            Some((cur_sig, cur_sec)) => {
+                let better = signal > *cur_sig
+                    || (signal == *cur_sig && *cur_sec == "Open" && sec_label != "Open");
+                if better {
+                    *cur_sig = signal;
+                    *cur_sec = sec_label;
+                }
+            }
+            None => {
+                best.insert(ssid, (signal, sec_label));
+            }
+        }
+    }
+    let mut rows: Vec<(String, u8, String)> = best
+        .into_iter()
+        .map(|(ssid, (sig, sec))| (ssid, sig, sec))
+        .collect();
+    rows.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    rows.into_iter()
+        .map(|(ssid, sig, sec)| (ssid, format!("Signal {sig:>3}%  {sec}")))
+        .collect()
+}
+
 pub fn scan_wifi_ssids() -> Vec<(String, String)> {
     let _ = Command::new("nmcli")
         .args(["device", "wifi", "rescan"])
@@ -1242,28 +1292,7 @@ pub fn scan_wifi_ssids() -> Vec<(String, String)> {
     else {
         return Vec::new();
     };
-    let mut seen = BTreeSet::new();
-    let mut list = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let Some((left, security)) = line.rsplit_once(':') else {
-            continue;
-        };
-        let Some((raw_ssid, signal)) = left.rsplit_once(':') else {
-            continue;
-        };
-        let ssid = raw_ssid.replace("\\:", ":").trim().to_string();
-        if ssid.is_empty() || !seen.insert(ssid.clone()) {
-            continue;
-        }
-        let sec_label = if security.trim().is_empty() {
-            "Open"
-        } else {
-            security.trim()
-        };
-        let detail = format!("Signal {}%  {}", signal.trim(), sec_label);
-        list.push((ssid, detail));
-    }
-    list
+    parse_wifi_list_output(&String::from_utf8_lossy(&out.stdout))
 }
 
 fn connect_wifi_impl(ssid: &str, password: &str, hidden: bool) -> Result<(), String> {
@@ -1622,14 +1651,203 @@ pub fn build_netinstall_nix_args(target_attr: &str) -> Vec<String> {
     ]
 }
 
+pub fn strip_nix_store_hash(entry_name: &str) -> &str {
+    let bytes = entry_name.as_bytes();
+    if bytes.len() > 33
+        && bytes[32] == b'-'
+        && bytes[..32].iter().all(|b| b.is_ascii_alphanumeric())
+    {
+        &entry_name[33..]
+    } else {
+        entry_name
+    }
+}
+
+pub fn estimate_netinstall_progress(
+    installed_paths: usize,
+    used_bytes: u64,
+    eval_elapsed_secs: u64,
+) -> u8 {
+    if installed_paths == 0 {
+        let eval_bump = (eval_elapsed_secs / 6).min(4) as u8;
+        return 18 + eval_bump;
+    }
+    let path_frac = (installed_paths as f64 / 1950.0).min(0.98);
+    let size_frac = (used_bytes as f64 / (20.0 * GIB as f64)).min(0.98);
+    let frac = (0.5 * path_frac + 0.5 * size_frac)
+        .max(path_frac * 0.85)
+        .clamp(0.0, 0.98);
+    (22.0 + frac * 62.0).round().clamp(22.0, 84.0) as u8
+}
+
+fn query_mnt_used_bytes() -> u64 {
+    let Ok(out) = Command::new("df")
+        .args(["-B1", "--output=used", "/mnt"])
+        .output()
+    else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .nth(1)
+        .and_then(|l| l.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn probe_mnt_netinstall_status(eval_started: std::time::Instant, ja: bool) -> (u8, String, String) {
+    let mut installed_paths = 0usize;
+    let mut newest: Option<(std::time::SystemTime, String)> = None;
+    if let Ok(rd) = fs::read_dir("/mnt/nix/store") {
+        for entry in rd.flatten() {
+            let name_os = entry.file_name();
+            let name = name_os.to_string_lossy();
+            if name.starts_with('.') || name.ends_with(".drv") {
+                continue;
+            }
+            installed_paths += 1;
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(mtime) = meta.modified() {
+                    if newest.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                        newest = Some((mtime, strip_nix_store_hash(&name).to_string()));
+                    }
+                }
+            }
+        }
+    }
+    let used_bytes = query_mnt_used_bytes();
+    let pct = estimate_netinstall_progress(
+        installed_paths,
+        used_bytes,
+        eval_started.elapsed().as_secs(),
+    );
+    if installed_paths == 0 {
+        let act = if ja {
+            "Ringo OS 構成の評価・ダウンロード計画を作成中 (nix build)..."
+        } else {
+            "Evaluating Ringo OS configuration & planning downloads (nix build)..."
+        }
+        .to_string();
+        let det = if ja {
+            "依存関係とバイナリキャッシュを照会中..."
+        } else {
+            "Resolving derivations and querying binary caches..."
+        }
+        .to_string();
+        return (pct, act, det);
+    }
+
+    let used_gib = used_bytes as f64 / GIB as f64;
+    let latest_pkg = newest.map(|(_, s)| s).unwrap_or_default();
+    let act = if ja {
+        "Ringo OS パッケージを取得・導入先 SSD へ展開中 (nix build)..."
+    } else {
+        "Downloading & unpacking Ringo OS packages to SSD (nix build)..."
+    }
+    .to_string();
+    let det = if ja {
+        if latest_pkg.is_empty() {
+            format!("{installed_paths} 件 / {used_gib:.1} GiB 展開済み")
+        } else {
+            format!("{installed_paths} 件 / {used_gib:.1} GiB — {latest_pkg}")
+        }
+    } else if latest_pkg.is_empty() {
+        format!("{installed_paths} paths / {used_gib:.1} GiB unpacked")
+    } else {
+        format!("{installed_paths} paths / {used_gib:.1} GiB — {latest_pkg}")
+    };
+    (pct, act, det)
+}
+
+fn run_command_streaming(
+    mut cmd: Command,
+    cmd_label: &str,
+    progress: &InstallProgress,
+    capture_stdout: bool,
+) -> Result<String, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start {cmd_label}: {e}"))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let (captured_stdout, last_err_line) = std::thread::scope(|s| {
+        let out_handle = s.spawn(|| -> String {
+            let Some(mut pipe) = stdout_pipe else {
+                return String::new();
+            };
+            if capture_stdout {
+                let mut buf = String::new();
+                let _ = pipe.read_to_string(&mut buf);
+                buf
+            } else {
+                let reader = BufReader::new(pipe);
+                for line in reader.lines().map_while(Result::ok) {
+                    let clean = line.trim_end_matches('\r');
+                    if !clean.is_empty() {
+                        progress.log_line(&format!("    {clean}"));
+                    }
+                }
+                String::new()
+            }
+        });
+        let err_handle = s.spawn(|| -> String {
+            let Some(pipe) = stderr_pipe else {
+                return String::new();
+            };
+            let mut last = String::new();
+            let reader = BufReader::new(pipe);
+            for line in reader.lines().map_while(Result::ok) {
+                let clean = line.trim_end_matches('\r');
+                if !clean.is_empty() {
+                    last = clean.to_string();
+                    progress.log_line(&format!("    {clean}"));
+                }
+            }
+            last
+        });
+        (
+            out_handle.join().unwrap_or_default(),
+            err_handle.join().unwrap_or_default(),
+        )
+    });
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting for {cmd_label}: {e}"))?;
+    if status.success() {
+        Ok(captured_stdout)
+    } else if last_err_line.is_empty() {
+        Err(format!("{cmd_label} failed with status {status}"))
+    } else {
+        Err(format!("{cmd_label} failed with status {status}: {last_err_line}"))
+    }
+}
+
+fn run_cmd_progress(
+    program: &str,
+    args: &[&str],
+    progress: &InstallProgress,
+) -> Result<(), String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let label = format!("{program} {}", args.join(" "));
+    let _ = run_command_streaming(cmd, &label, progress, false)?;
+    Ok(())
+}
+
 /// Executes installation (or stages generated thin host configs in `/tmp/ringo-installer-dry-run` on dry run).
 pub fn execute_install(
     answers: &InstallAnswers,
     ringo_override: Option<&Path>,
     dry_run: bool,
-    mut on_progress: impl FnMut(usize, usize, &str),
+    progress: &InstallProgress,
 ) -> Result<PathBuf, String> {
     let total_steps = 7;
+    let ja = answers.language == Language::Japanese;
     let disk = answers
         .target_disk
         .as_ref()
@@ -1645,7 +1863,17 @@ pub fn execute_install(
         let stage = PathBuf::from("/tmp/ringo-installer-dry-run");
         fs::create_dir_all(&stage).map_err(|e| format!("create dry-run dir: {e}"))?;
         let _ = fs::remove_file(stage.join(".ringo-upstream.json"));
-        on_progress(1, total_steps, "Dry-run: writing flake.nix / local.nix / flatpak-apps.json");
+        progress.set_stage(
+            15,
+            1,
+            total_steps,
+            if ja {
+                "Dry-run: flake.nix / local.nix / flatpak-apps.json を生成中..."
+            } else {
+                "Dry-run: writing flake.nix / local.nix / flatpak-apps.json"
+            },
+            &stage.display().to_string(),
+        );
         fs::write(stage.join("flake.nix"), &host_flake_nix)
             .map_err(|e| format!("write flake.nix: {e}"))?;
         fs::write(stage.join("local.nix"), &local_nix)
@@ -1654,10 +1882,30 @@ pub fn execute_install(
             .map_err(|e| format!("write flatpak-apps.json: {e}"))?;
         fs::write(stage.join("ringo-install.json"), &install_json)
             .map_err(|e| format!("write ringo-install.json: {e}"))?;
-        on_progress(2, total_steps, "Dry-run: writing sp-mode-overrides.json");
+        progress.set_stage(
+            55,
+            2,
+            total_steps,
+            if ja {
+                "Dry-run: sp-mode-overrides.json を生成中..."
+            } else {
+                "Dry-run: writing sp-mode-overrides.json"
+            },
+            &stage.display().to_string(),
+        );
         fs::write(stage.join("sp-mode-overrides.json"), &sp_json)
             .map_err(|e| format!("write sp-mode-overrides.json: {e}"))?;
-        on_progress(7, total_steps, "Dry-run complete (no disks modified)");
+        progress.set_stage(
+            100,
+            7,
+            total_steps,
+            if ja {
+                "Dry-run 完了（ディスクは変更していません）"
+            } else {
+                "Dry-run complete (no disks modified)"
+            },
+            &stage.display().to_string(),
+        );
         return Ok(stage);
     }
 
@@ -1669,15 +1917,25 @@ pub fn execute_install(
         .status();
     let (efi_part, format_efi, root_part) = match &answers.install_mode {
         InstallTargetMode::EraseDisk => {
-            on_progress(1, total_steps, &format!("Partitioning {} (full erase) ...", disk.path));
+            progress.set_stage(
+                4,
+                1,
+                total_steps,
+                &if ja {
+                    format!("ディスク {} のパーティションを作成中（全消去）...", disk.path)
+                } else {
+                    format!("Partitioning {} (full erase)...", disk.path)
+                },
+                &disk.path,
+            );
             let _ = Command::new("swapoff").arg("-a").status();
             let _ = Command::new("wipefs").args(["-af", &disk.path]).status();
 
             let (efi, root) = match answers.boot_mode {
                 BootMode::Uefi => {
                     let (esp_start, esp_end) = erase_disk_uefi_esp_bounds();
-                    run_cmd("parted", &["-s", &disk.path, "mklabel", "gpt"])?;
-                    run_cmd(
+                    run_cmd_progress("parted", &["-s", &disk.path, "mklabel", "gpt"], progress)?;
+                    run_cmd_progress(
                         "parted",
                         &[
                             "-s",
@@ -1688,9 +1946,10 @@ pub fn execute_install(
                             &esp_start,
                             &esp_end,
                         ],
+                        progress,
                     )?;
-                    run_cmd("parted", &["-s", &disk.path, "set", "1", "esp", "on"])?;
-                    run_cmd(
+                    run_cmd_progress("parted", &["-s", &disk.path, "set", "1", "esp", "on"], progress)?;
+                    run_cmd_progress(
                         "parted",
                         &[
                             "-s",
@@ -1701,16 +1960,18 @@ pub fn execute_install(
                             &esp_end,
                             "100%",
                         ],
+                        progress,
                     )?;
                     (Some(partition_path(&disk.path, 1)), partition_path(&disk.path, 2))
                 }
                 BootMode::Bios => {
-                    run_cmd("parted", &["-s", &disk.path, "mklabel", "msdos"])?;
-                    run_cmd(
+                    run_cmd_progress("parted", &["-s", &disk.path, "mklabel", "msdos"], progress)?;
+                    run_cmd_progress(
                         "parted",
                         &["-s", &disk.path, "mkpart", "primary", "ext4", "1MiB", "100%"],
+                        progress,
                     )?;
-                    run_cmd("parted", &["-s", &disk.path, "set", "1", "boot", "on"])?;
+                    run_cmd_progress("parted", &["-s", &disk.path, "set", "1", "boot", "on"], progress)?;
                     (None, partition_path(&disk.path, 1))
                 }
             };
@@ -1732,13 +1993,16 @@ pub fn execute_install(
                             p.path
                         ));
                     }
-                    on_progress(
+                    progress.set_stage(
+                        4,
                         1,
                         total_steps,
-                        &format!(
-                            "Preparing existing partition {} (preserving all other partitions) ...",
-                            p.path
-                        ),
+                        &if ja {
+                            format!("パーティション {} を準備中（他 OS・データ保持）...", p.path)
+                        } else {
+                            format!("Preparing existing partition {} (preserving all other partitions)...", p.path)
+                        },
+                        &p.path,
                     );
                     let _ = Command::new("umount").arg(&p.path).status();
                     let _ = Command::new("swapoff").arg(&p.path).status();
@@ -1756,13 +2020,16 @@ pub fn execute_install(
                     (efi, false, p.path.clone())
                 }
                 PartitionTarget::UnallocatedSpace(region) => {
-                    on_progress(
+                    progress.set_stage(
+                        4,
                         1,
                         total_steps,
-                        &format!(
-                            "Creating Ringo partition in unallocated space on {} (preserving existing OS/data) ...",
-                            disk.path
-                        ),
+                        &if ja {
+                            format!("{} の未割り当て領域へ Ringo パーティションを作成中...", disk.path)
+                        } else {
+                            format!("Creating Ringo partition in unallocated space on {}...", disk.path)
+                        },
+                        &disk.path,
                     );
                     let live_layout = inspect_disk_layout(disk, false);
                     let (mut cur_start, end_bytes) = region.aligned_bounds().ok_or_else(|| {
@@ -1840,30 +2107,50 @@ pub fn execute_install(
     };
 
     // Step 2: Format target root (and only newly created ESP) & mount filesystems
-    on_progress(2, total_steps, "Formatting and mounting filesystems ...");
+    progress.set_stage(
+        8,
+        2,
+        total_steps,
+        if ja {
+            "ファイルシステムを初期化・マウント中 (mkfs.ext4 / mkfs.fat)..."
+        } else {
+            "Formatting & mounting filesystems (mkfs.ext4 / mkfs.fat)..."
+        },
+        &root_part,
+    );
     if format_efi {
         if let Some(ref efi) = efi_part {
-            run_cmd("mkfs.fat", &["-F", "32", "-n", "RINGO_EFI", efi])?;
+            run_cmd_progress("mkfs.fat", &["-F", "32", "-n", "RINGO_EFI", efi], progress)?;
         }
     }
-    run_cmd("mkfs.ext4", &["-F", "-L", "RINGO_ROOT", &root_part])?;
+    run_cmd_progress("mkfs.ext4", &["-F", "-L", "RINGO_ROOT", &root_part], progress)?;
     let _ = Command::new("udevadm").arg("settle").status();
     let _ = Command::new("modprobe").arg("ext4").status();
     let _ = Command::new("modprobe").arg("vfat").status();
     let _ = Command::new("modprobe").arg("ntfs3").status();
     fs::create_dir_all("/mnt").map_err(|e| format!("mkdir /mnt: {e}"))?;
-    if run_cmd("mount", &["-t", "ext4", &root_part, "/mnt"]).is_err() {
+    if run_cmd_progress("mount", &["-t", "ext4", &root_part, "/mnt"], progress).is_err() {
         std::thread::sleep(std::time::Duration::from_secs(2));
-        run_cmd("mount", &["-t", "ext4", &root_part, "/mnt"])?;
+        run_cmd_progress("mount", &["-t", "ext4", &root_part, "/mnt"], progress)?;
     }
     if let (Some(efi), Some(efi_mp)) = (&efi_part, answers.efi_mount_point()) {
         let target_efi_dir = format!("/mnt{efi_mp}");
         fs::create_dir_all(&target_efi_dir).map_err(|e| format!("mkdir {target_efi_dir}: {e}"))?;
-        run_cmd("mount", &["-t", "vfat", "-o", "umask=0077", efi, &target_efi_dir])?;
+        run_cmd_progress("mount", &["-t", "vfat", "-o", "umask=0077", efi, &target_efi_dir], progress)?;
     }
 
     // Step 3: Write thin host flake & initial host config files into /mnt/etc/nixos
-    on_progress(3, total_steps, "Writing thin Ringo host configuration to /mnt/etc/nixos ...");
+    progress.set_stage(
+        10,
+        3,
+        total_steps,
+        if ja {
+            "薄いホスト Flake 設定を /mnt/etc/nixos へ生成中..."
+        } else {
+            "Writing thin Ringo host configuration to /mnt/etc/nixos..."
+        },
+        "flake.nix / local.nix / flatpak-apps.json",
+    );
     let target_nixos = Path::new("/mnt/etc/nixos");
     fs::create_dir_all(target_nixos).map_err(|e| format!("mkdir /mnt/etc/nixos: {e}"))?;
     fs::write(target_nixos.join("flake.nix"), &host_flake_nix)
@@ -1874,10 +2161,16 @@ pub fn execute_install(
         .map_err(|e| format!("write flatpak-apps.json: {e}"))?;
 
     // Step 4: Generate hardware-configuration.nix and write installer configs
-    on_progress(
+    progress.set_stage(
+        14,
         4,
         total_steps,
-        "Generating hardware-configuration.nix & applying answers ...",
+        if ja {
+            "ハードウェア設定を検出しインストール回答を反映中 (nixos-generate-config)..."
+        } else {
+            "Generating hardware-configuration.nix & applying answers..."
+        },
+        "/mnt/etc/nixos/hardware-configuration.nix",
     );
     let hw_out = Command::new("nixos-generate-config")
         .args(["--root", "/mnt", "--show-hardware-config"])
@@ -1900,10 +2193,16 @@ pub fn execute_install(
     // Always installs `#ringo` (unified AI-ready base closure with clean `/etc/nixos/sp-mode-overrides.json`).
     let config_name = select_install_config_name();
     let target_attr = format!("/mnt/etc/nixos#nixosConfigurations.{config_name}.config.system.build.toplevel");
-    on_progress(
+    progress.set_stage(
+        16,
         5,
         total_steps,
-        &format!("Downloading & installing Ringo OS (#{config_name}) directly to SSD — this may take several minutes ..."),
+        if ja {
+            "ネットワーク確認・Flake 依存を固定中 (nix flake lock)..."
+        } else {
+            "Verifying network & locking flake inputs (nix flake lock)..."
+        },
+        "github:hatake716/ringo/stable",
     );
 
     if ringo_override.is_none() && !check_internet() {
@@ -1920,30 +2219,40 @@ pub fn execute_install(
         .map_err(|e| format!("mkdir {}: {e}", ssd_cache_dir.display()))?;
 
     let lock_args = build_flake_lock_args(ringo_override);
-    let lock_status = Command::new("nix")
+    let mut lock_cmd = Command::new("nix");
+    lock_cmd
         .current_dir(target_nixos)
         .args(&lock_args)
         .env("TMPDIR", ssd_tmp_guard.path())
-        .env("XDG_CACHE_HOME", &ssd_cache_dir)
-        .status()
-        .map_err(|e| format!("Failed to start nix flake lock: {e}"))?;
-    if !lock_status.success() {
-        return Err(format!("nix flake lock failed with status {lock_status}"));
-    }
+        .env("XDG_CACHE_HOME", &ssd_cache_dir);
+    let _ = run_command_streaming(lock_cmd, "nix flake lock", progress, false)?;
+
+    progress.update_status(
+        18,
+        if ja {
+            "Ringo OS 構成の評価・ダウンロード計画を作成中 (nix build)..."
+        } else {
+            "Evaluating Ringo OS configuration & planning downloads (nix build)..."
+        },
+        "cache.nixos.org + hatake716/ringo@nix-cache -> /mnt/nix/store",
+    );
+
+    let eval_started = std::time::Instant::now();
+    progress.set_live_probe(Some(Box::new(move || {
+        Some(probe_mnt_netinstall_status(eval_started, ja))
+    })));
 
     let build_args = build_netinstall_nix_args(&target_attr);
-    let build_out = Command::new("nix")
+    let mut build_cmd = Command::new("nix");
+    build_cmd
         .args(&build_args)
         .env("TMPDIR", ssd_tmp_guard.path())
-        .env("XDG_CACHE_HOME", &ssd_cache_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|e| format!("Failed to start nix build: {e}"))?;
-    if !build_out.status.success() {
-        return Err(format!("nix build failed with status {}", build_out.status));
-    }
-    let built_system = String::from_utf8_lossy(&build_out.stdout)
+        .env("XDG_CACHE_HOME", &ssd_cache_dir);
+    let build_stdout = run_command_streaming(build_cmd, "nix build", progress, true);
+    progress.set_live_probe(None);
+    let build_stdout = build_stdout?;
+
+    let built_system = build_stdout
         .lines()
         .last()
         .unwrap_or("")
@@ -1969,7 +2278,35 @@ pub fn execute_install(
         None
     };
 
-    let status = Command::new("nixos-install")
+    progress.update_status(
+        86,
+        if ja {
+            "システムプロファイルとブートローダーを導入中 (nixos-install)..."
+        } else {
+            "Installing bootloader & system profile (nixos-install)..."
+        },
+        "systemd-boot / GRUB -> /mnt",
+    );
+    let boot_started = std::time::Instant::now();
+    progress.set_live_probe(Some(Box::new(move || {
+        let pct = (86 + (boot_started.elapsed().as_secs() / 6).min(6)) as u8;
+        let act = if ja {
+            "システムプロファイルとブートローダーを導入中 (nixos-install)..."
+        } else {
+            "Installing bootloader & system profile (nixos-install)..."
+        }
+        .to_string();
+        let det = if ja {
+            "カーネル・initrd・起動メニューを構成中..."
+        } else {
+            "Configuring kernel, initrd & boot menu..."
+        }
+        .to_string();
+        Some((pct, act, det))
+    })));
+
+    let mut install_cmd = Command::new("nixos-install");
+    install_cmd
         .args([
             "--root",
             "/mnt",
@@ -1979,16 +2316,24 @@ pub fn execute_install(
             &built_system,
         ])
         .env("TMPDIR", ssd_tmp_guard.path())
-        .env("XDG_CACHE_HOME", &ssd_cache_dir)
-        .status()
-        .map_err(|e| format!("Failed to start nixos-install: {e}"))?;
+        .env("XDG_CACHE_HOME", &ssd_cache_dir);
+    let install_res = run_command_streaming(install_cmd, "nixos-install", progress, false);
+    progress.set_live_probe(None);
     drop(_udev_guard);
-    if !status.success() {
-        return Err(format!("nixos-install failed with status {status}"));
-    }
+    let _ = install_res?;
 
     // Step 6: Set user and administrator passwords securely into target /etc/shadow
-    on_progress(6, total_steps, "Setting account passwords & network profiles ...");
+    progress.set_stage(
+        95,
+        6,
+        total_steps,
+        if ja {
+            "ユーザーパスワードとネットワーク接続設定を反映中..."
+        } else {
+            "Setting account passwords & network profiles..."
+        },
+        &answers.user_name,
+    );
     copy_live_nm_connections();
     if answers.user_is_admin {
         set_target_password(&answers.user_name, &answers.admin_password)?;
@@ -2002,13 +2347,32 @@ pub fn execute_install(
     drop(ssd_tmp_guard);
 
     // Step 7: Sync and unmount cleanly
-    on_progress(7, total_steps, "Syncing disks and unmounting /mnt ...");
+    progress.set_stage(
+        98,
+        7,
+        total_steps,
+        if ja {
+            "ディスク書き込みを同期し /mnt をアンマウント中..."
+        } else {
+            "Syncing disks and unmounting /mnt..."
+        },
+        "sync && umount -R /mnt",
+    );
     let _ = Command::new("sync").status();
     let _ = Command::new("umount")
         .args(["-R", "/mnt"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+    progress.update_status(
+        100,
+        if ja {
+            "インストール処理が完了しました！"
+        } else {
+            "Installation complete!"
+        },
+        "",
+    );
 
     Ok(PathBuf::from("/mnt/etc/nixos"))
 }
@@ -2305,5 +2669,45 @@ NAME="nvme0n1p5" PATH="/dev/nvme0n1p5" SIZE="1073741824" TYPE="part" FSTYPE="ntf
         let candidates = eligible_free_targets(&exact_ok, BootMode::Uefi, false);
         assert_eq!(candidates.len(), 1);
         assert!(matches!(candidates[0], PartitionTarget::UnallocatedSpace(_)));
+    }
+
+    #[test]
+    fn wifi_list_sorts_by_strongest_signal_and_dedups_strongest_bssid() {
+        let sample = "\
+NeighborLow:25:WPA2
+HomeMesh:42:WPA2
+Escaped\\:Net:68:WPA3
+:90:WPA2
+HomeMesh:88:WPA2
+OpenCafe:88:
+FreeSpot:88:WPA2
+Alpha:100:WPA2
+";
+        let parsed = parse_wifi_list_output(sample);
+        let ssids: Vec<&str> = parsed.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(
+            ssids,
+            vec!["Alpha", "FreeSpot", "HomeMesh", "OpenCafe", "Escaped:Net", "NeighborLow"]
+        );
+        // Tie-break kept highest-signal HomeMesh (88%, not 42%)
+        assert!(parsed[2].1.contains("88%"));
+        // 88% WPA2 (FreeSpot) or alphabetical ties handled cleanly; same-SSID Open vs WPA2 test:
+        let dup_sec = parse_wifi_list_output("SameNet:70:\nSameNet:70:WPA2\n");
+        assert_eq!(dup_sec.len(), 1);
+        assert!(dup_sec[0].1.contains("WPA2"));
+    }
+
+    #[test]
+    fn strip_hash_and_netinstall_progress_estimate_behave_monotonically() {
+        assert_eq!(
+            strip_nix_store_hash("0123456789abcdef0123456789abcdef-chromium-140.0"),
+            "chromium-140.0"
+        );
+        assert_eq!(strip_nix_store_hash("short-name"), "short-name");
+        assert_eq!(estimate_netinstall_progress(0, 0, 0), 18);
+        assert_eq!(estimate_netinstall_progress(0, 0, 30), 22);
+        let mid = estimate_netinstall_progress(975, 10 * GIB, 120);
+        assert!((45..=65).contains(&mid), "unexpected mid={mid}");
+        assert_eq!(estimate_netinstall_progress(5000, 30 * GIB, 500), 83);
     }
 }

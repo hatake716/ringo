@@ -54,7 +54,7 @@ pub const SLIDES: &[SlideHeader] = &[
             filename: "01-desktop-overview.png",
             tab_label: "初期デスクトップ",
             title: "Ringo デスクトップ全体（クリーンインストール直後）",
-            caption: "ダークモード既定・Matugen 動的マルチカラー・16bit ピクセルアイコン＆ピクセルウィジェット・Liquid Glass 61%・すりガラスノッチ（3 タブ・全モニター対応）・左端 28px 縦型ワークスペースバー（初期 2 段）・常時表示 5 項目 Dock・初期 5 ウィジェット（アプリランチャー含む）・20×20 Ringo エンブレム統一",
+            caption: "ダークモード既定・Matugen 動的マルチカラー・デフォルトアプリアイコン＆Liquid Glass ウィジェット（16bit ピクセルアート切替対応）・Liquid Glass 61%・すりガラスノッチ（3 タブ・全モニター対応）・左端 28px 縦型ワークスペースバー（初期 2 段）・常時表示 5 項目 Dock・初期 5 ウィジェット（アプリランチャー含む）・20×20 Ringo エンブレム統一",
         }],
     },
     SlideHeader {
@@ -85,8 +85,8 @@ pub const SLIDES: &[SlideHeader] = &[
             ScreenshotSpec {
                 filename: "05-shortcuts-overlay.png",
                 tab_label: "ショートカット",
-                title: "検索対応キーボードショートカット一覧 (Super+K) & ピクセルウィジェット",
-                caption: "Super+K で全ショートカットを検索（システム設定で変更可）。初期配置の 5 つの 16bit ピクセルアートウィジェット（世界時計・時計・カレンダー・天気・iPhone 風アプリランチャー）は全ディスプレイ同期＆グリッド自動整列／自由リサイズに対応します。",
+                title: "検索対応キーボードショートカット一覧 (Super+K) & Bento ウィジェット",
+                caption: "Super+K で全ショートカットを検索（システム設定で変更可）。初期配置の 5 つの Bento ウィジェット（世界時計・時計・カレンダー・天気・iPhone 風アプリランチャー）は全ディスプレイ同期＆グリッド自動整列／自由リサイズに対応します。",
             },
         ],
     },
@@ -177,7 +177,7 @@ pub const RINGO_FEATURES: &[FeatureCard] = &[
     FeatureCard {
         icon: "preferences-desktop-appearance-symbolic",
         title: "洗練された初期 UI & 20×20 エンブレム統一",
-        body: "初期設定からダークモード・Matugen 動的マルチカラー（100 テーマ選択可）・16bit ピクセルアイコン＆16bit ピクセルウィジェット・Liquid Glass 61%・3 タブすりガラスノッチ・左端 28px ワークスペースバー（初期 2 段）・5 項目 Dock・アプリランチャー含む 5 ウィジェットが有効です。",
+        body: "初期設定からダークモード・Matugen 動的マルチカラー（100 テーマ選択可）・デフォルトアプリアイコン＆Liquid Glass ウィジェット（16bit ピクセルアート切替可）・Liquid Glass 61%・3 タブすりガラスノッチ・左端 28px ワークスペースバー（初期 2 段）・5 項目 Dock・アプリランチャー含む 5 ウィジェットが有効です。",
     },
     FeatureCard {
         icon: "application-x-executable-symbolic",
@@ -199,8 +199,8 @@ pub const DESKTOP_USAGE_CARDS: &[FeatureCard] = &[
     },
     FeatureCard {
         icon: "view-more-symbolic",
-        title: "3 タブノッチ・拡大 Dock・ピクセルウィジェット",
-        body: "ノッチ展開でカレンダー（天気統合・初期表示）・コントロール（CPU/RAM/GPU 計器・トグル・全トレイ集約）・通知にアクセス。下部 Dock は拡大率 2.5 倍、初期 5 つの 16bit ピクセルウィジェット（よく使う順アプリランチャー含む）は全ディスプレイ同期＆グリッド自動整列が有効です。",
+        title: "3 タブノッチ・拡大 Dock・Bento ウィジェット",
+        body: "ノッチ展開でカレンダー（天気統合・初期表示）・コントロール（CPU/RAM/GPU 計器・トグル・全トレイ集約）・通知にアクセス。下部 Dock は拡大率 2.5 倍、初期 5 つの Liquid Glass ウィジェット（よく使う順アプリランチャー含む）は全ディスプレイ同期＆グリッド自動整列が有効です。",
     },
     FeatureCard {
         icon: "window-new-symbolic",

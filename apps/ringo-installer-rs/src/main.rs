@@ -12,7 +12,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
-use banner::{render_banner, supports_truecolor};
+use banner::{display_width, render_banner, render_compact_banner, supports_truecolor, truncate_display};
 use i18n::Text;
 use model::{
     BootMode, COMMON_TIMEZONES_EN, COMMON_TIMEZONES_JA, DiskLayout, InstallAnswers,
@@ -24,7 +24,7 @@ use system::{
     detect_boot_mode, discover_all_esps, discover_disks, eligible_free_targets, execute_install,
     inspect_disk_layout, list_all_timezones, open_nmtui, scan_wifi_ssids, sync_ntp_clock,
 };
-use term::{PromptOutcome, Screen, terminal_width};
+use term::{InstallProgress, PromptOutcome, Screen, section_header_rows, terminal_height, terminal_width};
 
 /// Special exit codes recognized by `ringo-installer-session` to restart `cage`
 /// with the selected XKB keyboard layout seamlessly.
@@ -753,29 +753,50 @@ fn main() -> ExitCode {
                             }
                         }
 
-                        // Execute installation
-                        screen.clear_and_banner(None, t.banner_subtitle());
-                        screen.print_section_header(
-                            if t.ja() {
-                                "Ringo OS をインストール中..."
-                            } else {
-                                "Installing Ringo OS..."
-                            },
-                            if t.ja() {
-                                "完了するまで電源を切らないでください。"
-                            } else {
-                                "Please do not power off your machine until installation completes."
-                            },
-                        );
+                        // Execute installation with pinned bottom progress bar & live status
+                        let term_cols = terminal_width();
+                        let term_rows = terminal_height();
+                        let banner = if term_rows >= 26 {
+                            render_banner(term_cols, None, t.banner_subtitle(), screen.truecolor)
+                        } else {
+                            render_compact_banner(
+                                term_cols,
+                                None,
+                                t.banner_subtitle(),
+                                screen.truecolor,
+                            )
+                        };
+                        let install_title = if t.ja() {
+                            "Ringo OS をインストール中..."
+                        } else {
+                            "Installing Ringo OS..."
+                        };
+                        let install_desc = if t.ja() {
+                            "完了するまで電源を切らないでください。"
+                        } else {
+                            "Please do not power off your machine until installation completes."
+                        };
+                        {
+                            let mut out = std::io::stdout().lock();
+                            let _ = std::io::Write::write_all(
+                                &mut out,
+                                format!("\x1b[2J\x1b[H{banner}\n").as_bytes(),
+                            );
+                            let _ = std::io::Write::flush(&mut out);
+                        }
+                        screen.print_section_header(install_title, install_desc);
+                        let header_rows = banner.lines().count()
+                            + 1
+                            + section_header_rows(install_title, install_desc, term_cols);
 
+                        let progress = InstallProgress::start(t.ja(), screen.truecolor, header_rows);
                         let res = execute_install(
                             &answers,
                             cli.ringo_override.as_deref(),
                             cli.dry_run,
-                            |cur, tot, msg| {
-                                println!("\n  \x1b[1;36m[{cur}/{tot}]\x1b[0m {msg}");
-                            },
+                            &progress,
                         );
+                        progress.finish();
 
                         match res {
                             Ok(out_dir) => {
@@ -804,10 +825,20 @@ fn main() -> ExitCode {
     }
 }
 
+fn format_wifi_menu_label(ssid: &str, detail: &str) -> String {
+    const MAX_SSID_COLS: usize = 32;
+    let shown = truncate_display(ssid, MAX_SSID_COLS);
+    let pad = MAX_SSID_COLS.saturating_sub(display_width(&shown));
+    format!("{shown}{}  {detail}", " ".repeat(pad))
+}
+
 fn connect_wifi_interactive(screen: &Screen, t: Text) -> PromptOutcome<()> {
     loop {
         let ssids = scan_wifi_ssids();
-        let mut items: Vec<(String, String)> = ssids.clone();
+        let mut items: Vec<(String, String)> = ssids
+            .iter()
+            .map(|(ssid, detail)| (format_wifi_menu_label(ssid, detail), String::new()))
+            .collect();
         let hidden_idx = items.len();
         items.push((t.net_wifi_hidden_option().to_string(), String::new()));
         let rescan_idx = items.len();
@@ -1509,5 +1540,20 @@ fn show_complete(
             let _ = Command::new("systemctl").arg("poweroff").status();
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wifi_menu_label_formats_one_line_with_padded_ssid() {
+        let ascii = format_wifi_menu_label("MyHomeWiFi", "Signal  88%  WPA2");
+        assert!(!ascii.contains('\n'));
+        assert!(ascii.ends_with("  Signal  88%  WPA2"));
+        let wide = format_wifi_menu_label("あいうえおあいうえおあいうえおあいうえお", "Signal  70%  WPA3");
+        let (left, _) = wide.split_once("  Signal").expect("separator");
+        assert!(display_width(left) <= 32);
     }
 }
