@@ -36,7 +36,7 @@ Geminiの応答は、最小化した一時ウィンドウでは構造が `displa
 
 ## Ambient Light
 
-Upstream 2.38.17をバンドルし、JS/CSSは変更していません。MIT LICENSEを含みます。設定永続化のためアプリ固有のstable manifest.keyを追加しています。公開キーは認証情報ではありません。
+Upstream 2.39.3をバンドルし、JS/CSSは変更していません。MIT LICENSEを含みます。設定永続化のためアプリ固有のstable manifest.keyを追加しています。公開キーは認証情報ではありません。
 
 ## プロファイル
 

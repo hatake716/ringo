@@ -33,12 +33,12 @@ let
   };
 
   ambientZip = fetchurl {
-    url = "https://github.com/WesselKroos/youtube-ambilight/releases/download/2.38.17/youtube-ambilight-v2.38.17-mv3.zip";
-    hash = "sha256-V4BsW/EKNjptarfX9twndFKSt6j09I10rKCXQI18mLo=";
+    url = "https://github.com/WesselKroos/youtube-ambilight/releases/download/2.39.3/youtube-ambilight-v2.39.3-mv3-chromium.zip";
+    hash = "sha256-7z07Wezq7rC3TB+vc+QmHUscUc3Fxdt+A2xYXUdmHEQ=";
   };
 
   ambientLicense = fetchurl {
-    url = "https://raw.githubusercontent.com/WesselKroos/youtube-ambilight/2.38.17/LICENSE";
+    url = "https://raw.githubusercontent.com/WesselKroos/youtube-ambilight/2.39.3/LICENSE";
     hash = "sha256-7vMIgrHH2jNvNWISxenQAlg6T4wGXB6FtrRdMnhj6qI=";
   };
 
