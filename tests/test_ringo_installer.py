@@ -181,7 +181,7 @@ class RingoInstallerTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertIn("1.4.3", ver_proc.stdout)
+        self.assertIn("1.4.4", ver_proc.stdout)
 
         cpu_proc = subprocess.run(
             [str(bin_path), "--check-cpu"],
@@ -509,9 +509,9 @@ class RingoInstallerTests(unittest.TestCase):
             for dev_uuid in re.findall(r"by-uuid/([0-9A-Fa-f-]+)", dev_hw.read_text(encoding="utf-8")):
                 self.assertNotIn(dev_uuid.lower(), hw_cfg_txt.lower())
 
-        # Confirm installer v1.4.3 (1024 MiB ESP / 1022 MiB usable /boot), ThinLTO + 8 Rust kernel optimizations, RNIX diff tests & unified Software Update UI are baked into ISO flake-src
+        # Confirm installer v1.4.4 (1024 MiB ESP / 1022 MiB usable /boot), ThinLTO + 8 Rust kernel optimizations, RNIX diff tests & unified Software Update UI are baked into ISO flake-src
         installer_nix = (src_dir / "pkgs" / "ringo-installer-rs.nix").read_text(encoding="utf-8")
-        self.assertIn('version = "1.4.3"', installer_nix)
+        self.assertIn('version = "1.4.4"', installer_nix)
         installer_model_rs = (
             src_dir / "apps" / "ringo-installer-rs" / "src" / "model.rs"
         ).read_text(encoding="utf-8")
@@ -535,6 +535,22 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertIn('ATTR{queue/scheduler}="bore-io"', perf_nix)
         self.assertTrue(
             (src_dir / "apps" / "rnix-rs" / "snix" / "cli" / "rnix" / "tests" / "rnix_cpp_hash_diff.rs").is_file()
+        )
+        self.assertIn(
+            "if !io.path_exists(&full)?",
+            (src_dir / "apps" / "rnix-rs" / "snix" / "glue" / "src" / "flakes" / "mod.rs").read_text(encoding="utf-8"),
+        )
+        self.assertIn(
+            "fn format_lockfile_diff(",
+            (src_dir / "apps" / "rnix-rs" / "snix" / "cli" / "rnix" / "src" / "nix2.rs").read_text(encoding="utf-8"),
+        )
+        self.assertIn(
+            "pub recreate_lock_file: bool",
+            (src_dir / "apps" / "rnix-rs" / "snix" / "cli" / "rnix" / "src" / "runtime.rs").read_text(encoding="utf-8"),
+        )
+        self.assertIn(
+            '"safe.directory=*"',
+            (src_dir / "apps" / "rnix-rs" / "snix" / "build-glue" / "src" / "fetchers" / "git.rs").read_text(encoding="utf-8"),
         )
         sw_update_rs = (gtk_crates / "system-settings" / "src" / "software_update.rs").read_text(encoding="utf-8")
         self.assertIn("Provides a unified 3-item UI across all host modes", sw_update_rs)
@@ -620,6 +636,7 @@ class RingoInstallerTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(lock_res.returncode, 0, lock_res.stderr + "\n" + lock_res.stdout)
+            self.assertNotIn("No such file or directory", lock_res.stderr)
             lock_data = json.loads((thin_host / "flake.lock").read_text(encoding="utf-8"))
             self.assertEqual(lock_data["nodes"]["ringo"]["locked"]["type"], "path")
             self.assertEqual(lock_data["nodes"]["nixpkgs"]["locked"]["type"], "path")

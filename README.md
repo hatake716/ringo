@@ -60,12 +60,12 @@
 <p align="center">
   <img src="docs/assets/screenshots/01-desktop-overview.png" alt="Ringo デスクトップ全体（最新インストーラー新規導入直後）" width="100%" />
   <br />
-  <sub>最新インストーラー（Ringo 27.05 / v1.4.3）から新規インストールした直後の Ringo デスクトップ — ダークモード既定・Matugen 動的マルチカラー・16bit ピクセルアートアプリアイコン &amp; 16bit ピクセルウィジェット・Liquid Glass 透明度 61%（<code>0.61</code>）・すりガラスノッチ（カレンダー〔東京 初期地域・天気連動〕／コントロール／通知、ぼかしオン <code>22</code> / <code>44</code>・全モニター表示・初期通知ゼロ）・左端 28px 縦型ワークスペースバー（凹コーナー＆初期 2 段構成）・常時表示の拡大率 2.5 初期 5 項目 Dock・自動タイリング既定オン・初期 5 ウィジェット（世界時計・時計・カレンダー・天気・よく使うアプリ）・厳選デフォルト壁紙 10 枚・20×20 Ringo エンブレム</sub>
+  <sub>最新インストーラー（Ringo 27.05 / v1.4.4）から新規インストールした直後の Ringo デスクトップ — ダークモード既定・Matugen 動的マルチカラー・16bit ピクセルアートアプリアイコン &amp; 16bit ピクセルウィジェット・Liquid Glass 透明度 61%（<code>0.61</code>）・すりガラスノッチ（カレンダー〔東京 初期地域・天気連動〕／コントロール／通知、ぼかしオン <code>22</code> / <code>44</code>・全モニター表示・初期通知ゼロ）・左端 28px 縦型ワークスペースバー（凹コーナー＆初期 2 段構成）・常時表示の拡大率 2.5 初期 5 項目 Dock・自動タイリング既定オン・初期 5 ウィジェット（世界時計・時計・カレンダー・天気・よく使うアプリ）・厳選デフォルト壁紙 10 枚・20×20 Ringo エンブレム</sub>
 </p>
 
 **Ringo** は、`gnome-shell`・`mutter`・`gjs`・`gnome-session`・`gnome-settings-daemon`・`nautilus`・`gnome-control-center`・`gnome-software` などの GNOME ランタイムを一切使わず、**純 systemd ユーザーセッション（`ringo-session`）＋ Smithay 0.7 ベースの純 Rust Wayland コンポジタ（`ringo-shell`）＋ GTK4 layer-shell デスクトップ UI（`ringo-shell-ui`）＋ Snix ベースの純 Rust Nix/NixOS ビルドシステム（`RNIX`）＋ Ringo 専用 Linux 7.4 カーネル v3（`linux-ringo`）＋ 純 Rust / GTK4・libadwaita 製独自アプリ群**で構成されたデスクトップ環境および NixOS ディストリビューションです。
 
-最新インストーラー（v1.4.3）によるオフライン完結インストール直後から **Chromium・Codex・Claude Code・Antigravity（各 CLI およびデスクトップアプリ）＋ 基本 Flatpak 7 種** を標準搭載しており、初回起動ツアーガイド・検証済み `stable` チャネルによる安全なソフトウェアアップデート・プロンプト駆動の **Ringo SPモード** によって、AI エージェントと対話しながらお使いの PC に合わせて環境を育てられます。
+最新インストーラー（v1.4.4）によるオフライン完結インストール直後から **Chromium・Codex・Claude Code・Antigravity（各 CLI およびデスクトップアプリ）＋ 基本 Flatpak 7 種** を標準搭載しており、初回起動ツアーガイド・検証済み `stable` チャネルによる安全なソフトウェアアップデート・プロンプト駆動の **Ringo SPモード** によって、AI エージェントと対話しながらお使いの PC に合わせて環境を育てられます。
 
 > **Note**: このリポジトリは開発用リポジトリから Ringo 環境・汎用 OS モジュール・独自アプリ群のみを自動抽出・サニタイズして一方向同期している公開リポジトリです。本ページのスクリーンショットはすべて、最新インストーラー ISO から仮想マシン（UEFI / OVMF）へクリーンインストールした実環境で撮影しています。
 
@@ -324,7 +324,7 @@ Ringo の標準デスクトップアプリ群は、すべて **純 Rust + GTK4 /
 | パッケージ名 | 特徴・役割 |
 |---|---|
 | `linux-ringo` | Ringo 専用 Linux 7.4 カーネル v3 (`7.4.0-ringo3`・Win11 x86-64-v3 限定・Clang/LLD ThinLTO・数学最適化純 Rust 8 サブシステム〔`BORE-RS`・`Ringo GPU-RS` / 連続 `BORE-GPU Fair`〔Radeon RX 7000+ / GeForce RTX 3000+ Nova Rust / Intel Arc Xe / Intel iGPU Gen9.5-12 i915〕・`NTSYNC-RS`・`ZRAM-RS`・`POWER-RS`〔Intel HWP Pareto TDP〕・`BORE-IO`・`NET-RS`・VRAM/Syncobj〕・`/dev/ntsync`) |
-| `ringo-installer-rs` | 対話型ターミナルインストーラー v1.4.3（外部クレート 0 の純 Rust・7 ステップ対話・デュアルブート対応・Win11 CPU 判定・薄いホスト Flake 生成） |
+| `ringo-installer-rs` | 対話型ターミナルインストーラー v1.4.4（外部クレート 0 の純 Rust・7 ステップ対話・デュアルブート対応・Win11 CPU 判定・薄いホスト Flake 生成） |
 | `x-viewer-rs` | GTK4 + WebKitGTK 6.0 製マルチカラム X ビューアー（Ringo Liquid Glass UI 統合・投稿コンポーザー・ライト/ダーク両対応・`Super + Shift + X`） |
 | `cleanup-temp-rs` | 一時ファイル・キャッシュを並列集計し安全に整理する高速 CLI（`cleanup-temp`） |
 | `package-update-rs` | 独自パッケージの台帳検証・並列更新チェック・ハッシュ更新・GitHub 同期エンジン（`package-update`） |
@@ -486,12 +486,12 @@ sudo nixos-rebuild switch --rollback
 </p>
 
 <p align="center">
-  <img src="docs/assets/screenshots/08-installer.png" alt="Ringo OS 対話型ターミナルインストーラー v1.4.3 確認画面" width="100%" />
+  <img src="docs/assets/screenshots/08-installer.png" alt="Ringo OS 対話型ターミナルインストーラー v1.4.4 確認画面" width="100%" />
   <br />
-  <sub>Ringo OS 対話型ターミナルインストーラー v1.4.3（確認画面）— <code>linux-ringo 7.4</code> カーネル・Win11 x86-64-v3 CPU 自動判定・標準搭載 AI エージェント＋基本 Flatpak 7 種・UEFI / Legacy BIOS 対応</sub>
+  <sub>Ringo OS 対話型ターミナルインストーラー v1.4.4（確認画面）— <code>linux-ringo 7.4</code> カーネル・Win11 x86-64-v3 CPU 自動判定・標準搭載 AI エージェント＋基本 Flatpak 7 種・UEFI / Legacy BIOS 対応</sub>
 </p>
 
-- **オフライン完結のハイブリッド ISO (`#installer-iso`、約 5.5 GiB / 16 GB USB 対応)**: USB メモリから起動すると専用ピクセルアート GRUB メニューを経て、`cage + foot`（DRM 非対応環境は Linux VT へ自動フォールバック）上で外部クレート 0 の純 Rust 対話型インストーラー（`ringo-installer` v1.4.3）が立ち上がります。RNIX の `--load-db` / `--register-validity` によるストア DB 事前登録と事前キャッシュにより、ネットワーク未接続でも最後まで導入できます。ライブ環境自体が `linux-ringo 7.4` で動作し、確認画面では Win11 x86-64-v3 CPU 互換性と導入内容を明示します。
+- **オフライン完結のハイブリッド ISO (`#installer-iso`、約 5.5 GiB / 16 GB USB 対応)**: USB メモリから起動すると専用ピクセルアート GRUB メニューを経て、`cage + foot`（DRM 非対応環境は Linux VT へ自動フォールバック）上で外部クレート 0 の純 Rust 対話型インストーラー（`ringo-installer` v1.4.4）が立ち上がります。RNIX の `--load-db` / `--register-validity` によるストア DB 事前登録、欠損 `flake.lock` 誤ログ抑制・ロック差分出力・`--recreate-lock-file`・Git `safe.directory` 対応、および事前キャッシュにより、ネットワーク未接続でも最後まで導入できます。ライブ環境自体が `linux-ringo 7.4` で動作し、確認画面では Win11 x86-64-v3 CPU 互換性と導入内容を明示します。
 - **7 ステップ対話 & デュアルブート対応**: 言語・キーボード配列・タイムゾーン・地域・ユーザー名・管理者設定・パスワード・インストール先ディスクの 7 ステップに答えるだけで、**100% オフライン**で導入が完了します。既存データがあるディスクでは **ディスク全消去（単独インストール・UEFI 時は `/boot` 用 ESP を 1024 MiB / FAT32 実効 1022 MiB で作成）** または **空きパーティション／未割り当て領域を選んでのデュアルブート導入（GRUB2 + `os-prober`・既存 ESP `/boot/efi` 共有）** を選択できます。
 
 ---
