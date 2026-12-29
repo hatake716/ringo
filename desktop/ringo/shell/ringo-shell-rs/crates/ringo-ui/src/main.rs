@@ -18,12 +18,13 @@ mod sysinfo;
 mod tray;
 mod widgets;
 
+use gio::prelude::*;
 use gtk::prelude::*;
 use gtk4_layer_shell::LayerShell;
 use ringo_ipc::{
     read_ringo_settings, AppearanceMode, CompositorCommand, CompositorEvent, GlassConfig,
     LiquidGlassSettings, MatugenSurfaceTokens, MonitorSnapshot, RingoSettingsSnapshot,
-    WindowSnapshot,
+    WindowSnapshot, WorkspaceSnapshot,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -92,19 +93,68 @@ fn reload_notch_blur_caches(
     c || e
 }
 
+fn collect_gdk_monitors(display: &gdk::Display) -> Vec<gdk::Monitor> {
+    let list = display.monitors();
+    (0..list.n_items())
+        .filter_map(|i| list.item(i).and_then(|o| o.downcast::<gdk::Monitor>().ok()))
+        .collect()
+}
+
+fn select_gdk_monitor_index(
+    candidates: &[(bool, Option<&str>)],
+    target_name: &str,
+    total_ipc_monitors: usize,
+) -> Option<usize> {
+    if let Some(idx) = candidates
+        .iter()
+        .rposition(|(valid, conn)| *valid && *conn == Some(target_name))
+    {
+        return Some(idx);
+    }
+    if total_ipc_monitors == 1 {
+        let valid_count = candidates.iter().filter(|(valid, _)| *valid).count();
+        if valid_count == 1 {
+            if let Some(idx) = candidates
+                .iter()
+                .position(|(valid, conn)| *valid && conn.is_none())
+            {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_live_gdk_monitor(
+    display: &gdk::Display,
+    name: &str,
+    total_ipc_monitors: usize,
+) -> Option<gdk::Monitor> {
+    let mons = collect_gdk_monitors(display);
+    let connectors: Vec<Option<glib::GString>> = mons.iter().map(|m| m.connector()).collect();
+    let candidates: Vec<(bool, Option<&str>)> = mons
+        .iter()
+        .zip(connectors.iter())
+        .map(|(m, c)| (m.is_valid(), c.as_deref()))
+        .collect();
+    let idx = select_gdk_monitor_index(&candidates, name, total_ipc_monitors)?;
+    mons.into_iter().nth(idx)
+}
+
 fn gdk_monitor_index(display: &gdk::Display, name: &str, fallback_idx: usize) -> usize {
     let list = display.monitors();
+    let mut found = None;
     for i in 0..list.n_items() {
         if let Some(m) = list
             .item(i)
             .and_then(|o| o.downcast::<gdk::Monitor>().ok())
         {
-            if m.connector().as_deref() == Some(name) {
-                return i as usize;
+            if m.is_valid() && m.connector().as_deref() == Some(name) {
+                found = Some(i as usize);
             }
         }
     }
-    fallback_idx
+    found.unwrap_or(fallback_idx)
 }
 
 fn appearance_state_path(filename: &str) -> Option<PathBuf> {
@@ -167,12 +217,7 @@ fn spawn_dconf_watcher() -> mpsc::Receiver<()> {
 
 fn find_gdk_monitor(name: &str, fallback: &gdk::Monitor) -> gdk::Monitor {
     gdk::Display::default()
-        .and_then(|d| {
-            let mons = d.monitors();
-            (0..mons.n_items())
-                .filter_map(|i| mons.item(i).and_then(|o| o.downcast::<gdk::Monitor>().ok()))
-                .find(|gm| gm.connector().as_deref() == Some(name))
-        })
+        .and_then(|d| resolve_live_gdk_monitor(&d, name, 2))
         .unwrap_or_else(|| fallback.clone())
 }
 
@@ -186,6 +231,61 @@ fn resolve_monitor_dims(
     }
     let geo = mon.geometry();
     (geo.width().max(1280), geo.height().max(720))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remove_monitor_chrome(
+    name: &str,
+    ipc: Option<&IpcClient>,
+    desktop_mgr: &DesktopManager,
+    panels: &Rc<RefCell<HashMap<String, PanelWindow>>>,
+    docks: &Rc<RefCell<HashMap<String, DockWindow>>>,
+    widgets_map: &Rc<RefCell<HashMap<String, WidgetsWindow>>>,
+    notches: &Rc<RefCell<HashMap<String, NotchWindow>>>,
+) {
+    let old_panel = panels.borrow_mut().remove(name);
+    if let Some(p) = old_panel {
+        p.window.set_visible(false);
+        p.window.destroy();
+    }
+    let old_dock = docks.borrow_mut().remove(name);
+    if let Some(d) = old_dock {
+        d.window.set_visible(false);
+        d.window.destroy();
+    }
+    let old_widget = widgets_map.borrow_mut().remove(name);
+    if let Some(w) = old_widget {
+        if let Some(ipc_live) = ipc {
+            app_launcher_widget::clear_monitor_launcher_rects(name, ipc_live);
+        }
+        desktop_mgr.detach_monitor(name);
+        w.window.set_visible(false);
+        w.window.destroy();
+    }
+    let old_notch = notches.borrow_mut().remove(name);
+    if let Some(n) = old_notch {
+        n.window.set_visible(false);
+        n.window.destroy();
+    }
+}
+
+fn attach_monitor_listeners(
+    mon: &gdk::Monitor,
+    watched: &Rc<RefCell<Vec<glib::WeakRef<gdk::Monitor>>>>,
+    schedule_reconcile: &Rc<dyn Fn()>,
+) {
+    {
+        let mut list = watched.borrow_mut();
+        list.retain(|w| w.upgrade().is_some());
+        if list.iter().any(|w| w.upgrade().as_ref() == Some(mon)) {
+            return;
+        }
+        list.push(mon.downgrade());
+    }
+    let cb1 = Rc::clone(schedule_reconcile);
+    mon.connect_connector_notify(move |_| cb1());
+    let cb2 = Rc::clone(schedule_reconcile);
+    mon.connect_invalidate(move |_| cb2());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -215,7 +315,7 @@ fn ensure_monitor_chrome(
     dlg_ref: &Rc<RefCell<Option<SystemDialog>>>,
     last_windows: &Rc<RefCell<Vec<WindowSnapshot>>>,
     last_monitors: &Rc<RefCell<Vec<MonitorSnapshot>>>,
-    primary_bound: &Rc<RefCell<Option<(String, i32, i32)>>>,
+    primary_bound: &Rc<RefCell<Option<(String, glib::WeakRef<gdk::Monitor>, i32, i32)>>>,
     on_appearance_slot: &Rc<RefCell<Option<Rc<dyn Fn(AppearanceMode, bool)>>>>,
     on_tiling_mode_slot: &Rc<RefCell<Option<Rc<dyn Fn(bool)>>>>,
 ) {
@@ -223,6 +323,19 @@ fn ensure_monitor_chrome(
     let mon_w = mon_snap.map(|m| m.width).unwrap_or_else(|| geo.width().max(1280));
     let mon_h = mon_snap.map(|m| m.height).unwrap_or_else(|| geo.height().max(720));
 
+    let stale_widget = widgets_map
+        .borrow()
+        .get(name)
+        .is_some_and(|w| w.window.monitor().as_ref() != Some(mon));
+    if stale_widget {
+        let old = widgets_map.borrow_mut().remove(name);
+        if let Some(w) = old {
+            app_launcher_widget::clear_monitor_launcher_rects(name, ipc);
+            desktop_mgr.detach_monitor(name);
+            w.window.set_visible(false);
+            w.window.destroy();
+        }
+    }
     if !widgets_map.borrow().contains_key(name) {
         let weather_loc = notch_config.borrow().weather_location();
         let w = WidgetsWindow::new(
@@ -244,6 +357,17 @@ fn ensure_monitor_chrome(
         widgets_map.borrow_mut().insert(name.to_string(), w);
     }
 
+    let stale_panel = panels
+        .borrow()
+        .get(name)
+        .is_some_and(|p| !p.is_bound_to(mon));
+    if stale_panel {
+        let old = panels.borrow_mut().remove(name);
+        if let Some(p) = old {
+            p.window.set_visible(false);
+            p.window.destroy();
+        }
+    }
     if !panels.borrow().contains_key(name) {
         let cc_t = cc_ref.clone();
         let nc_t_for_cc = nc_ref.clone();
@@ -331,6 +455,17 @@ fn ensure_monitor_chrome(
         panels.borrow_mut().insert(name.to_string(), panel);
     }
 
+    let stale_dock = docks
+        .borrow()
+        .get(name)
+        .is_some_and(|d| d.window.monitor().as_ref() != Some(mon));
+    if stale_dock {
+        let old = docks.borrow_mut().remove(name);
+        if let Some(d) = old {
+            d.window.set_visible(false);
+            d.window.destroy();
+        }
+    }
     if !docks.borrow().contains_key(name) {
         let dock_pill_style = style::compute_dock_pill_style(
             settings.appearance,
@@ -358,6 +493,17 @@ fn ensure_monitor_chrome(
 
     let notch_display_monitor = notch_config.borrow().display_monitor();
     let want_notch = notch::should_show_on_monitor(&notch_display_monitor, monitor_index, is_primary);
+    let stale_notch = notches
+        .borrow()
+        .get(name)
+        .is_some_and(|n| n.window.monitor().as_ref() != Some(mon));
+    if stale_notch {
+        let old = notches.borrow_mut().remove(name);
+        if let Some(n) = old {
+            n.window.set_visible(false);
+            n.window.destroy();
+        }
+    }
     if want_notch && !notches.borrow().contains_key(name) {
         let app_slot = Rc::clone(on_appearance_slot);
         let tm_slot = Rc::clone(on_tiling_mode_slot);
@@ -419,9 +565,10 @@ fn ensure_monitor_chrome(
                 nc.set_monitor(mon, name, mon_w, mon_h);
             }
         }
-        let desired = (name.to_string(), mon_w, mon_h);
-        let need_bind = primary_bound.borrow().as_ref() != Some(&desired);
-        if need_bind {
+        let same_primary = primary_bound.borrow().as_ref().is_some_and(|(bn, bm, bw, bh)| {
+            bn == name && *bw == mon_w && *bh == mon_h && bm.upgrade().as_ref() == Some(mon)
+        });
+        if !same_primary {
             if let Some(nc) = nc_ref.borrow().as_ref() {
                 nc.set_banner_monitor(mon, mon_w, mon_h);
             }
@@ -431,7 +578,7 @@ fn ensure_monitor_chrome(
             if let Some(dlg) = dlg_ref.borrow().as_ref() {
                 dlg.set_monitor(mon, mon_w, mon_h);
             }
-            *primary_bound.borrow_mut() = Some(desired);
+            *primary_bound.borrow_mut() = Some((name.to_string(), mon.downgrade(), mon_w, mon_h));
         }
     }
 }
@@ -1511,6 +1658,8 @@ fn main() {
             return;
         }
 
+        let app_hold: Rc<RefCell<Option<gio::ApplicationHoldGuard>>> =
+            Rc::new(RefCell::new(Some(app.hold())));
         sysinfo::start_poller();
         tray::ensure_watcher_started();
         tray::ensure_custom_icons_loaded();
@@ -1585,7 +1734,11 @@ fn main() {
         let world_zones: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(load_world_zones()));
         let last_windows: Rc<RefCell<Vec<WindowSnapshot>>> = Rc::new(RefCell::new(Vec::new()));
         let last_monitors: Rc<RefCell<Vec<MonitorSnapshot>>> = Rc::new(RefCell::new(Vec::new()));
+        let last_workspaces: Rc<RefCell<Vec<WorkspaceSnapshot>>> = Rc::new(RefCell::new(Vec::new()));
+        let last_active_workspace: Rc<Cell<usize>> = Rc::new(Cell::new(0));
+        let last_focused_window: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
         let last_overview: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+        let snapshot_received: Rc<Cell<bool>> = Rc::new(Cell::new(false));
         let settings_state: Rc<RefCell<RingoSettingsSnapshot>> =
             Rc::new(RefCell::new(initial_settings.clone()));
         let luma_state: Rc<Cell<f64>> = Rc::new(Cell::new(initial_luma));
@@ -1680,6 +1833,7 @@ fn main() {
         let ipc_holder: Rc<RefCell<Option<IpcClient>>> = Rc::new(RefCell::new(None));
         let ipc_cb_holder = ipc_holder.clone();
         let app_clone = app.clone();
+        let app_hold_cb = Rc::clone(&app_hold);
         let panels_cb = panels.clone();
         let docks_cb = docks.clone();
         let widgets_cb = widgets_map.clone();
@@ -1687,11 +1841,13 @@ fn main() {
         let notch_cfg_cb = notch_config.clone();
         let notch_bc_cb = notch_blur_collapsed.clone();
         let notch_be_cb = notch_blur_expanded.clone();
-        let wlayout_cb = widget_layout.clone();
-        let wzones_cb = world_zones.clone();
         let last_win_cb = last_windows.clone();
         let last_mon_cb = last_monitors.clone();
+        let last_ws_cb = last_workspaces.clone();
+        let last_active_ws_cb = last_active_workspace.clone();
+        let last_foc_cb = last_focused_window.clone();
         let last_ov_cb = last_overview.clone();
+        let snap_rx_cb = snapshot_received.clone();
         let css_cb = css_provider.clone();
         let last_css_cb = last_css.clone();
         let settings_cb = settings_state.clone();
@@ -1706,15 +1862,398 @@ fn main() {
             Rc::new(RefCell::new(None));
         let on_tiling_mode_slot: Rc<RefCell<Option<Rc<dyn Fn(bool)>>>> =
             Rc::new(RefCell::new(None));
-        let primary_bound: Rc<RefCell<Option<(String, i32, i32)>>> = Rc::new(RefCell::new(None));
+        let primary_bound: Rc<RefCell<Option<(String, glib::WeakRef<gdk::Monitor>, i32, i32)>>> =
+            Rc::new(RefCell::new(None));
+
+        let reconcile_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let reconciling = Rc::new(Cell::new(false));
+        let reconcile_pending = Rc::new(Cell::new(false));
+        let retry_pending = Rc::new(Cell::new(false));
+        let retry_attempts = Rc::new(Cell::new(0u32));
+        {
+            let app_rec = app.clone();
+            let ipc_rec = ipc_holder.clone();
+            let panels_rec = panels.clone();
+            let docks_rec = docks.clone();
+            let widgets_rec = widgets_map.clone();
+            let notches_rec = notches.clone();
+            let notch_cfg_rec = notch_config.clone();
+            let notch_bc_rec = notch_blur_collapsed.clone();
+            let notch_be_rec = notch_blur_expanded.clone();
+            let wlayout_rec = widget_layout.clone();
+            let wzones_rec = world_zones.clone();
+            let last_win_rec = last_windows.clone();
+            let last_mon_rec = last_monitors.clone();
+            let last_ws_rec = last_workspaces.clone();
+            let last_aws_rec = last_active_workspace.clone();
+            let last_foc_rec = last_focused_window.clone();
+            let last_ov_rec = last_overview.clone();
+            let settings_rec = settings_state.clone();
+            let glass_rec = glass_cache.clone();
+            let desktop_rec = desktop_mgr.clone();
+            let cc_rec = cc_ref.clone();
+            let nc_rec = nc_ref.clone();
+            let osd_rec = osd_ref.clone();
+            let dlg_rec = dlg_ref.clone();
+            let primary_rec = primary_bound.clone();
+            let on_app_rec = on_appearance_slot.clone();
+            let on_tm_rec = on_tiling_mode_slot.clone();
+            let rec_slot_inner = Rc::clone(&reconcile_slot);
+            let reconciling_c = Rc::clone(&reconciling);
+            let rec_pending_c = Rc::clone(&reconcile_pending);
+            let retry_pending_c = Rc::clone(&retry_pending);
+            let retry_attempts_c = Rc::clone(&retry_attempts);
+
+            let reconcile_fn: Rc<dyn Fn()> = Rc::new(move || {
+                if reconciling_c.get() {
+                    rec_pending_c.set(true);
+                    return;
+                }
+                reconciling_c.set(true);
+                loop {
+                    rec_pending_c.set(false);
+                    let mons_snap = last_mon_rec.borrow().clone();
+                    let ipc_opt = ipc_rec.borrow().clone();
+
+                    if mons_snap.is_empty() {
+                        let mut existing_names: Vec<String> = panels_rec
+                            .borrow()
+                            .keys()
+                            .chain(docks_rec.borrow().keys())
+                            .chain(widgets_rec.borrow().keys())
+                            .chain(notches_rec.borrow().keys())
+                            .cloned()
+                            .collect();
+                        existing_names.sort();
+                        existing_names.dedup();
+                        for name in existing_names {
+                            remove_monitor_chrome(
+                                &name,
+                                ipc_opt.as_ref(),
+                                &desktop_rec,
+                                &panels_rec,
+                                &docks_rec,
+                                &widgets_rec,
+                                &notches_rec,
+                            );
+                        }
+                        *primary_rec.borrow_mut() = None;
+                        if let Some(cc) = cc_rec.borrow().as_ref() {
+                            cc.hide();
+                            cc.clear_monitor();
+                        }
+                        if let Some(nc) = nc_rec.borrow().as_ref() {
+                            nc.hide();
+                            nc.clear_monitor();
+                            nc.clear_banner_monitor();
+                        }
+                        if let Some(osd) = osd_rec.borrow().as_ref() {
+                            osd.clear_monitor();
+                        }
+                        if let Some(dlg) = dlg_rec.borrow().as_ref() {
+                            dlg.clear_monitor();
+                        }
+                        retry_attempts_c.set(0);
+                    } else {
+                        let alive_names: Vec<String> =
+                            mons_snap.iter().map(|m| m.name.clone()).collect();
+                        let mut to_remove: Vec<String> = Vec::new();
+                        for (k, p) in panels_rec.borrow().iter() {
+                            let invalid = p.window.monitor().is_some_and(|m| !m.is_valid());
+                            if !alive_names.contains(k) || invalid {
+                                to_remove.push(k.clone());
+                            }
+                        }
+                        for (k, d) in docks_rec.borrow().iter() {
+                            let invalid = d.window.monitor().is_some_and(|m| !m.is_valid());
+                            if !alive_names.contains(k) || invalid {
+                                to_remove.push(k.clone());
+                            }
+                        }
+                        for (k, w) in widgets_rec.borrow().iter() {
+                            let invalid = w.window.monitor().is_some_and(|m| !m.is_valid());
+                            if !alive_names.contains(k) || invalid {
+                                to_remove.push(k.clone());
+                            }
+                        }
+                        for (k, n) in notches_rec.borrow().iter() {
+                            let invalid = n.window.monitor().is_some_and(|m| !m.is_valid());
+                            if !alive_names.contains(k) || invalid {
+                                to_remove.push(k.clone());
+                            }
+                        }
+                        to_remove.sort();
+                        to_remove.dedup();
+                        for name in to_remove {
+                            remove_monitor_chrome(
+                                &name,
+                                ipc_opt.as_ref(),
+                                &desktop_rec,
+                                &panels_rec,
+                                &docks_rec,
+                                &widgets_rec,
+                                &notches_rec,
+                            );
+                        }
+
+                        if let Some(cc) = cc_rec.borrow().as_ref() {
+                            let invalid_mon = cc.window.monitor().is_some_and(|m| !m.is_valid());
+                            if invalid_mon
+                                || cc.monitor_name().is_some_and(|n| !alive_names.contains(&n))
+                            {
+                                cc.hide();
+                                cc.clear_monitor();
+                            }
+                        }
+                        if let Some(nc) = nc_rec.borrow().as_ref() {
+                            let invalid_mon = nc.window.monitor().is_some_and(|m| !m.is_valid());
+                            if invalid_mon
+                                || nc.monitor_name().is_some_and(|n| !alive_names.contains(&n))
+                            {
+                                nc.hide();
+                                nc.clear_monitor();
+                            }
+                            if nc.banner_monitor().is_some_and(|m| !m.is_valid()) {
+                                nc.clear_banner_monitor();
+                                *primary_rec.borrow_mut() = None;
+                            }
+                        }
+                        let stale_primary = primary_rec.borrow().as_ref().is_some_and(
+                            |(bn, bm, _, _)| {
+                                !alive_names.contains(bn)
+                                    || bm.upgrade().is_none_or(|m| !m.is_valid())
+                            },
+                        );
+                        if stale_primary {
+                            *primary_rec.borrow_mut() = None;
+                        }
+
+                        let cur_settings = settings_rec.borrow().clone();
+                        let cur_layout = wlayout_rec.borrow().clone();
+                        let cur_zones = wzones_rec.borrow().clone();
+                        let windows = last_win_rec.borrow().clone();
+                        let workspaces = last_ws_rec.borrow().clone();
+                        let active_workspace = last_aws_rec.get();
+                        let overview_active = last_ov_rec.get();
+                        let focused = last_foc_rec
+                            .get()
+                            .and_then(|id| windows.iter().find(|w| w.id == id));
+
+                        let row_count = workspaces
+                            .iter()
+                            .map(|w| w.row + 1)
+                            .max()
+                            .unwrap_or(2)
+                            .max(1);
+                        let active_row = workspaces
+                            .iter()
+                            .find(|w| w.index == active_workspace)
+                            .map(|w| w.row)
+                            .unwrap_or(0);
+
+                        let mut ordered_mons: Vec<&MonitorSnapshot> = mons_snap.iter().collect();
+                        ordered_mons.sort_by_key(|m| if m.primary { 0 } else { 1 });
+
+                        let mut slot_order: Vec<&MonitorSnapshot> = mons_snap.iter().collect();
+                        slot_order.sort_by(|a, b| {
+                            (a.x, a.y)
+                                .cmp(&(b.x, b.y))
+                                .then_with(|| a.name.cmp(&b.name))
+                        });
+
+                        let (hide_panel, reclaim_space, hide_date_menu, top_scroll) = {
+                            let c = notch_cfg_rec.borrow();
+                            (
+                                c.is_feature_enabled("hidePanel"),
+                                c.is_feature_enabled("reclaimSpace"),
+                                c.is_feature_enabled("hideShellDateMenu"),
+                                c.is_feature_enabled("topScroll"),
+                            )
+                        };
+
+                        let mut missing_any = false;
+                        if let Some(display) = gdk::Display::default() {
+                            let total_mons = ordered_mons.len();
+                            for (fallback_idx, mon) in ordered_mons.into_iter().enumerate() {
+                                let Some(gdk_mon) =
+                                    resolve_live_gdk_monitor(&display, &mon.name, total_mons)
+                                else {
+                                    missing_any = true;
+                                    continue;
+                                };
+                                let mon_idx = gdk_monitor_index(&display, &mon.name, fallback_idx);
+                                if let Some(ipc_live) = ipc_opt.as_ref() {
+                                    ensure_monitor_chrome(
+                                        &app_rec,
+                                        &gdk_mon,
+                                        &mon.name,
+                                        mon_idx,
+                                        mon.primary,
+                                        Some(mon),
+                                        &cur_settings,
+                                        &cur_layout,
+                                        &cur_zones,
+                                        &glass_rec,
+                                        &desktop_rec,
+                                        ipc_live,
+                                        &panels_rec,
+                                        &docks_rec,
+                                        &widgets_rec,
+                                        &notches_rec,
+                                        &notch_cfg_rec,
+                                        &notch_bc_rec,
+                                        &notch_be_rec,
+                                        &cc_rec,
+                                        &nc_rec,
+                                        &osd_rec,
+                                        &dlg_rec,
+                                        &last_win_rec,
+                                        &last_mon_rec,
+                                        &primary_rec,
+                                        &on_app_rec,
+                                        &on_tm_rec,
+                                    );
+                                }
+                                if let Some(p) = panels_rec.borrow().get(&mon.name) {
+                                    p.apply_notch_panel_config(
+                                        hide_panel,
+                                        reclaim_space,
+                                        hide_date_menu,
+                                        top_scroll,
+                                        Some(mon),
+                                        overview_active,
+                                    );
+                                    p.update_workspace_rows(row_count, active_row);
+                                    let mon_slot = slot_order
+                                        .iter()
+                                        .position(|m| m.name == mon.name)
+                                        .unwrap_or(0);
+                                    let (top_spaces, top_active) = panel::build_top_bar_spaces(
+                                        &workspaces,
+                                        active_workspace,
+                                        mon_slot,
+                                    );
+                                    p.update_workspace_cols(&top_spaces, top_active);
+                                    p.update(
+                                        mon,
+                                        cur_settings.appearance,
+                                        cur_settings.liquid_glass.top_bar_tint,
+                                    );
+                                }
+                                if let Some(d) = docks_rec.borrow_mut().get_mut(&mon.name) {
+                                    d.update(mon, &windows, overview_active);
+                                }
+                                if let Some(w) = widgets_rec.borrow_mut().get_mut(&mon.name) {
+                                    w.sync_monitor(
+                                        mon,
+                                        cur_settings.dock_fixed,
+                                        &cur_layout,
+                                        &cur_zones,
+                                        glass_rec.clone(),
+                                        pixel_widgets::WidgetRenderStyle::from_settings(
+                                            &cur_settings,
+                                        ),
+                                    );
+                                    let has_focused_on_mon = focused.is_some_and(|fw| {
+                                        !fw.minimized
+                                            && fw.monitor == mon.name
+                                            && !app_resolver::is_shell_ui_app_id(&fw.app_id)
+                                    });
+                                    w.set_subdued(
+                                        cur_settings.widgets_subdue_when_focused
+                                            && has_focused_on_mon,
+                                    );
+                                }
+                                if let Some(n) = notches_rec.borrow().get(&mon.name) {
+                                    n.update(mon, overview_active);
+                                }
+                            }
+                        } else {
+                            missing_any = true;
+                        }
+
+                        if missing_any {
+                            let attempt = retry_attempts_c.get();
+                            if attempt < 25 && !retry_pending_c.replace(true) {
+                                retry_attempts_c.set(attempt + 1);
+                                if attempt >= 5 {
+                                    if let Some(ipc_live) = ipc_opt.as_ref() {
+                                        ipc_live.send(CompositorCommand::RequestSnapshot);
+                                    }
+                                }
+                                let retry_flag = Rc::clone(&retry_pending_c);
+                                let slot_retry = Rc::clone(&rec_slot_inner);
+                                glib::timeout_add_local_once(
+                                    Duration::from_millis(80),
+                                    move || {
+                                        retry_flag.set(false);
+                                        if let Some(cb) = slot_retry.borrow().as_ref().cloned() {
+                                            cb();
+                                        }
+                                    },
+                                );
+                            }
+                        } else {
+                            retry_attempts_c.set(0);
+                        }
+                    }
+
+                    if !rec_pending_c.get() {
+                        break;
+                    }
+                }
+                reconciling_c.set(false);
+            });
+            *reconcile_slot.borrow_mut() = Some(reconcile_fn);
+        }
+        let reconcile_monitors = reconcile_slot
+            .borrow()
+            .as_ref()
+            .expect("reconcile_monitors initialized")
+            .clone();
+        let gdk_reconcile_queued = Rc::new(Cell::new(false));
+        let schedule_gdk_reconcile: Rc<dyn Fn()> = {
+            let queued = Rc::clone(&gdk_reconcile_queued);
+            let rec = Rc::clone(&reconcile_monitors);
+            Rc::new(move || {
+                if queued.replace(true) {
+                    return;
+                }
+                let q = Rc::clone(&queued);
+                let r = Rc::clone(&rec);
+                glib::idle_add_local_once(move || {
+                    q.set(false);
+                    r();
+                });
+            })
+        };
+        let watched_monitors: Rc<RefCell<Vec<glib::WeakRef<gdk::Monitor>>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        if let Some(display) = gdk::Display::default() {
+            let mons_model = display.monitors();
+            for i in 0..mons_model.n_items() {
+                if let Some(mon) = mons_model.item(i).and_then(|o| o.downcast::<gdk::Monitor>().ok()) {
+                    attach_monitor_listeners(&mon, &watched_monitors, &schedule_gdk_reconcile);
+                }
+            }
+            let watched_c = Rc::clone(&watched_monitors);
+            let sched_c = Rc::clone(&schedule_gdk_reconcile);
+            mons_model.connect_items_changed(move |model, pos, _removed, added| {
+                for idx in pos..(pos + added) {
+                    if let Some(mon) = model.item(idx).and_then(|o| o.downcast::<gdk::Monitor>().ok()) {
+                        attach_monitor_listeners(&mon, &watched_c, &sched_c);
+                    }
+                }
+                sched_c();
+            });
+        }
 
         let cc_cb = cc_ref.clone();
         let nc_cb = nc_ref.clone();
         let osd_cb = osd_ref.clone();
         let dlg_cb = dlg_ref.clone();
         let on_appearance_cb = on_appearance_slot.clone();
-        let on_tiling_mode_cb = on_tiling_mode_slot.clone();
-        let primary_bound_cb = primary_bound.clone();
+        let reconcile_cb = Rc::clone(&reconcile_monitors);
 
         let notif_policy = Rc::new(notifications_policy::NotificationPolicyEngine::new());
         let last_locked = Rc::new(Cell::new(false));
@@ -1739,9 +2278,13 @@ fn main() {
                 ..
             } => {
                 last_locked_cb.set(locked);
+                snap_rx_cb.set(true);
                 *last_win_cb.borrow_mut() = windows.clone();
                 desktop_cb.set_running_windows(&windows);
                 *last_mon_cb.borrow_mut() = monitors.clone();
+                *last_ws_cb.borrow_mut() = workspaces.clone();
+                last_active_ws_cb.set(active_workspace);
+                last_foc_cb.set(focused_window);
                 last_ov_cb.set(overview_active);
                 luma_cb.set(wallpaper_luma);
                 {
@@ -1845,192 +2388,7 @@ fn main() {
                     }
                 }
 
-                let cur_settings = settings_cb.borrow().clone();
-                let cur_layout = wlayout_cb.borrow().clone();
-                let cur_zones = wzones_cb.borrow().clone();
-                let focused = focused_window.and_then(|id| windows.iter().find(|w| w.id == id));
-
-                let alive_names: Vec<String> = monitors.iter().map(|m| m.name.clone()).collect();
-                panels_cb.borrow_mut().retain(|k, p| {
-                    if alive_names.contains(k) {
-                        true
-                    } else {
-                        p.window.set_visible(false);
-                        p.window.destroy();
-                        false
-                    }
-                });
-                docks_cb.borrow_mut().retain(|k, d| {
-                    if alive_names.contains(k) {
-                        true
-                    } else {
-                        d.window.set_visible(false);
-                        d.window.destroy();
-                        false
-                    }
-                });
-                widgets_cb.borrow_mut().retain(|k, w| {
-                    if alive_names.contains(k) {
-                        true
-                    } else {
-                        if let Some(ipc_live) = ipc_cb_holder.borrow().as_ref() {
-                            app_launcher_widget::clear_monitor_launcher_rects(k, ipc_live);
-                        }
-                        desktop_cb.detach_monitor(k);
-                        w.window.set_visible(false);
-                        w.window.destroy();
-                        false
-                    }
-                });
-                notches_cb.borrow_mut().retain(|k, n| {
-                    if alive_names.contains(k) {
-                        true
-                    } else {
-                        n.window.set_visible(false);
-                        n.window.destroy();
-                        false
-                    }
-                });
-
-                if let Some(cc) = cc_cb.borrow().as_ref() {
-                    if cc
-                        .monitor_name()
-                        .is_some_and(|n| !alive_names.contains(&n))
-                    {
-                        cc.hide();
-                        cc.clear_monitor();
-                    }
-                }
-                if let Some(nc) = nc_cb.borrow().as_ref() {
-                    if nc
-                        .monitor_name()
-                        .is_some_and(|n| !alive_names.contains(&n))
-                    {
-                        nc.hide();
-                        nc.clear_monitor();
-                    }
-                }
-
-                let row_count = workspaces
-                    .iter()
-                    .map(|w| w.row + 1)
-                    .max()
-                    .unwrap_or(2)
-                    .max(1);
-                let active_row = workspaces
-                    .iter()
-                    .find(|w| w.index == active_workspace)
-                    .map(|w| w.row)
-                    .unwrap_or(0);
-
-                // Order monitors deterministically: primary first, then secondaries.
-                // Monitor index uses GDK `display.monitors()` order to match `notchnux-prefs`.
-                let mut ordered_mons: Vec<&MonitorSnapshot> = monitors.iter().collect();
-                ordered_mons.sort_by_key(|m| if m.primary { 0 } else { 1 });
-
-                // Compositor viewport slots are ordered left-to-right by `(x, y, name)`.
-                let mut slot_order: Vec<&MonitorSnapshot> = monitors.iter().collect();
-                slot_order.sort_by(|a, b| (a.x, a.y).cmp(&(b.x, b.y)).then_with(|| a.name.cmp(&b.name)));
-
-                let (hide_panel, reclaim_space, hide_date_menu, top_scroll) = {
-                    let c = notch_cfg_cb.borrow();
-                    (
-                        c.is_feature_enabled("hidePanel"),
-                        c.is_feature_enabled("reclaimSpace"),
-                        c.is_feature_enabled("hideShellDateMenu"),
-                        c.is_feature_enabled("topScroll"),
-                    )
-                };
-
-                if let Some(display) = gdk::Display::default() {
-                    let gdk_monitors = display.monitors();
-                    for (fallback_idx, mon) in ordered_mons.into_iter().enumerate() {
-                        let gdk_mon = (0..gdk_monitors.n_items())
-                            .filter_map(|i| gdk_monitors.item(i).and_then(|o| o.downcast::<gdk::Monitor>().ok()))
-                            .find(|gm| gm.connector().as_deref() == Some(mon.name.as_str()))
-                            .or_else(|| gdk_monitors.item(0).and_then(|o| o.downcast::<gdk::Monitor>().ok()));
-                        let mon_idx = gdk_monitor_index(&display, &mon.name, fallback_idx);
-                        if let (Some(gdk_mon), Some(ipc_live)) = (gdk_mon, ipc_cb_holder.borrow().as_ref()) {
-                            ensure_monitor_chrome(
-                                &app_clone,
-                                &gdk_mon,
-                                &mon.name,
-                                mon_idx,
-                                mon.primary,
-                                Some(mon),
-                                &cur_settings,
-                                &cur_layout,
-                                &cur_zones,
-                                &glass_cb,
-                                &desktop_cb,
-                                ipc_live,
-                                &panels_cb,
-                                &docks_cb,
-                                &widgets_cb,
-                                &notches_cb,
-                                &notch_cfg_cb,
-                                &notch_bc_cb,
-                                &notch_be_cb,
-                                &cc_cb,
-                                &nc_cb,
-                                &osd_cb,
-                                &dlg_cb,
-                                &last_win_cb,
-                                &last_mon_cb,
-                                &primary_bound_cb,
-                                &on_appearance_cb,
-                                &on_tiling_mode_cb,
-                            );
-                        }
-                        if let Some(p) = panels_cb.borrow().get(&mon.name) {
-                            p.apply_notch_panel_config(
-                                hide_panel,
-                                reclaim_space,
-                                hide_date_menu,
-                                top_scroll,
-                                Some(mon),
-                                overview_active,
-                            );
-                            p.update_workspace_rows(row_count, active_row);
-                            let mon_slot = slot_order
-                                .iter()
-                                .position(|m| m.name == mon.name)
-                                .unwrap_or(0);
-                            let (top_spaces, top_active) =
-                                panel::build_top_bar_spaces(&workspaces, active_workspace, mon_slot);
-                            p.update_workspace_cols(&top_spaces, top_active);
-                            p.update(
-                                mon,
-                                cur_settings.appearance,
-                                cur_settings.liquid_glass.top_bar_tint,
-                            );
-                        }
-                        if let Some(d) = docks_cb.borrow_mut().get_mut(&mon.name) {
-                            d.update(mon, &windows, overview_active);
-                        }
-                        if let Some(w) = widgets_cb.borrow_mut().get_mut(&mon.name) {
-                            w.sync_monitor(
-                                mon,
-                                cur_settings.dock_fixed,
-                                &cur_layout,
-                                &cur_zones,
-                                glass_cb.clone(),
-                                pixel_widgets::WidgetRenderStyle::from_settings(&cur_settings),
-                            );
-                            let has_focused_on_mon = focused.is_some_and(|fw| {
-                                !fw.minimized
-                                    && fw.monitor == mon.name
-                                    && !app_resolver::is_shell_ui_app_id(&fw.app_id)
-                            });
-                            w.set_subdued(
-                                cur_settings.widgets_subdue_when_focused && has_focused_on_mon,
-                            );
-                        }
-                        if let Some(n) = notches_cb.borrow().get(&mon.name) {
-                            n.update(mon, overview_active);
-                        }
-                    }
-                }
+                reconcile_cb();
             }
             CompositorEvent::NotificationAdded(mut item) => {
                 let decision = notif_policy_cb.evaluate_and_record(&item, last_locked_cb.get());
@@ -2217,6 +2575,7 @@ fn main() {
                 sysinfo::spawn_detached_app("pulsar-circle-worker", &[]);
             }
             CompositorEvent::Shutdown => {
+                app_hold_cb.borrow_mut().take();
                 app_clone.quit();
             }
             _ => {}
@@ -2428,8 +2787,9 @@ fn main() {
             let ipc_fb = ipc.clone();
             let on_app_fb = on_appearance_slot.clone();
             let on_tm_fb = on_tiling_mode_slot.clone();
+            let snap_rx_fb = snapshot_received.clone();
             glib::timeout_add_local_once(Duration::from_millis(1500), move || {
-                if !panels_fb.borrow().is_empty() {
+                if snap_rx_fb.get() || !panels_fb.borrow().is_empty() {
                     return;
                 }
                 if let Some(display) = gdk::Display::default() {
@@ -2441,6 +2801,9 @@ fn main() {
                         if let Some(mon) =
                             gdk_monitors.item(i).and_then(|o| o.downcast::<gdk::Monitor>().ok())
                         {
+                            if !mon.is_valid() {
+                                continue;
+                            }
                             let name = mon
                                 .connector()
                                 .map(|s| s.to_string())
@@ -2512,7 +2875,6 @@ fn main() {
         let dconf_quiet_deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
         let poll_ticks = Rc::new(Cell::new(0u32));
 
-        let app_watch = app.clone();
         let settings_watch = settings_state.clone();
         let luma_watch = luma_state.clone();
         let css_watch = css_provider.clone();
@@ -2534,14 +2896,11 @@ fn main() {
         let cc_watch = cc_ref.clone();
         let nc_watch = nc_ref.clone();
         let osd_watch = osd_ref.clone();
-        let dlg_watch = dlg_ref.clone();
-        let primary_bound_watch = primary_bound.clone();
         let desktop_watch = desktop_mgr.clone();
         let ipc_watch = ipc.clone();
         let appearance_watch = appearance_coord.clone();
         let on_app_watch = on_appearance.clone();
-        let on_app_slot_watch = on_appearance_slot.clone();
-        let on_tm_slot_watch = on_tiling_mode_slot.clone();
+        let reconcile_watch = Rc::clone(&reconcile_monitors);
 
         glib::timeout_add_local(Duration::from_millis(250), move || {
             let mut dirty = false;
@@ -2681,73 +3040,9 @@ fn main() {
             // Reconcile Notch windows (target monitor), feature flags, and panel config.
             let mons_snap = last_mon_watch.borrow().clone();
             let wins_snap = last_win_watch.borrow().clone();
-            let ov_now = last_ov_watch.get();
 
             if notch_event || settings_changed {
-                if let Some(display) = gdk::Display::default() {
-                    let gdk_monitors = display.monitors();
-                    let mut ordered_mons: Vec<MonitorSnapshot> = mons_snap.clone();
-                    ordered_mons.sort_by_key(|m| if m.primary { 0 } else { 1 });
-                    for (fallback_idx, mon) in ordered_mons.iter().enumerate() {
-                        let gdk_mon = (0..gdk_monitors.n_items())
-                            .filter_map(|i| gdk_monitors.item(i).and_then(|o| o.downcast::<gdk::Monitor>().ok()))
-                            .find(|gm| gm.connector().as_deref() == Some(mon.name.as_str()))
-                            .or_else(|| gdk_monitors.item(0).and_then(|o| o.downcast::<gdk::Monitor>().ok()));
-                        let mon_idx = gdk_monitor_index(&display, &mon.name, fallback_idx);
-                        if let Some(gdk_mon) = gdk_mon {
-                            ensure_monitor_chrome(
-                                &app_watch,
-                                &gdk_mon,
-                                &mon.name,
-                                mon_idx,
-                                mon.primary,
-                                Some(mon),
-                                &new_settings,
-                                &new_layout,
-                                &new_zones,
-                                &glass_watch,
-                                &desktop_watch,
-                                &ipc_watch,
-                                &panels_watch,
-                                &docks_watch,
-                                &widgets_watch,
-                                &notches_watch,
-                                &notch_cfg_watch,
-                                &notch_bc_watch,
-                                &notch_be_watch,
-                                &cc_watch,
-                                &nc_watch,
-                                &osd_watch,
-                                &dlg_watch,
-                                &last_win_watch,
-                                &last_mon_watch,
-                                &primary_bound_watch,
-                                &on_app_slot_watch,
-                                &on_tm_slot_watch,
-                            );
-                        }
-                    }
-                }
-                let (hide_panel, reclaim_space, hide_date_menu, top_scroll) = {
-                    let c = notch_cfg_watch.borrow();
-                    (
-                        c.is_feature_enabled("hidePanel"),
-                        c.is_feature_enabled("reclaimSpace"),
-                        c.is_feature_enabled("hideShellDateMenu"),
-                        c.is_feature_enabled("topScroll"),
-                    )
-                };
-                for (name, p) in panels_watch.borrow().iter() {
-                    let m_opt = mons_snap.iter().find(|m| &m.name == name);
-                    p.apply_notch_panel_config(
-                        hide_panel,
-                        reclaim_space,
-                        hide_date_menu,
-                        top_scroll,
-                        m_opt,
-                        ov_now,
-                    );
-                }
+                reconcile_watch();
                 for n in notches_watch.borrow().values() {
                     n.apply_config(new_settings.high_contrast);
                 }
@@ -3531,6 +3826,34 @@ mod tests {
             let default_day = style_extract(&css, "\n.ringo-widget-day {");
             assert!(default_day.contains("border-radius: 999px;"));
         }
+    }
+
+    #[test]
+    fn gdk_monitor_selection_never_misbinds_to_other_connector_during_hotplug_race() {
+        // (a) Hotplug race where DP-2 is requested while only HDMI-A-1 exists in GDK -> None
+        let only_other = [(true, Some("HDMI-A-1"))];
+        assert_eq!(select_gdk_monitor_index(&only_other, "DP-2", 2), None);
+        assert_eq!(select_gdk_monitor_index(&only_other, "DP-2", 1), None);
+
+        // (b) Invalidated + valid same-name connector -> picks latest valid index
+        let stale_and_live = [
+            (false, Some("DP-2")),
+            (true, Some("HDMI-A-1")),
+            (true, Some("DP-2")),
+        ];
+        assert_eq!(select_gdk_monitor_index(&stale_and_live, "DP-2", 2), Some(2));
+        // If only an invalidated DP-2 exists alongside valid HDMI-A-1, still returns None
+        let only_stale = [(false, Some("DP-2")), (true, Some("HDMI-A-1"))];
+        assert_eq!(select_gdk_monitor_index(&only_stale, "DP-2", 2), None);
+
+        // (c) Single untagged (None) valid monitor with total_ipc_monitors == 1 -> Some(0)
+        let single_untagged = [(true, None)];
+        assert_eq!(select_gdk_monitor_index(&single_untagged, "DP-2", 1), Some(0));
+
+        // (d) Multi-monitor (total_ipc_monitors == 2) with untagged None -> None
+        assert_eq!(select_gdk_monitor_index(&single_untagged, "DP-2", 2), None);
+        let multi_untagged = [(true, None), (true, Some("HDMI-A-1"))];
+        assert_eq!(select_gdk_monitor_index(&multi_untagged, "DP-2", 2), None);
     }
 }
 

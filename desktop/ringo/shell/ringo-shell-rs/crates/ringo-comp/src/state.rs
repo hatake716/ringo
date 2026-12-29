@@ -20,7 +20,7 @@ use smithay::input::pointer::CursorImageStatus;
 use smithay::input::{Seat, SeatState};
 use smithay::output::Output;
 use smithay::reexports::calloop::{LoopHandle, LoopSignal};
-use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
+use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason, GlobalId};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{DisplayHandle, Resource};
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER};
@@ -419,6 +419,9 @@ pub struct RingoState {
     pub popups: PopupManager,
     pub seat: Seat<Self>,
     pub outputs: Vec<Output>,
+    pub output_globals: HashMap<String, GlobalId>,
+    pub pending_global_removals: Vec<(GlobalId, Instant)>,
+    pub removed_output_workareas: HashMap<String, RectI32>,
     pub primary_output_name: Option<String>,
     pub windows: Vec<RingoWindow>,
     pub override_redirect_x11: Vec<X11Surface>,
@@ -627,6 +630,9 @@ impl RingoState {
             popups: PopupManager::default(),
             seat,
             outputs: Vec::new(),
+            output_globals: HashMap::new(),
+            pending_global_removals: Vec::new(),
+            removed_output_workareas: HashMap::new(),
             primary_output_name: None,
             windows: Vec::new(),
             override_redirect_x11: Vec::new(),
@@ -748,7 +754,7 @@ impl RingoState {
         }
     }
 
-    fn sync_dbus_monitor_transforms(&self) {
+    pub(crate) fn sync_dbus_monitor_transforms(&self) {
         if let Some(tx) = &self.dbus_signal_tx {
             let mut map = HashMap::new();
             for out in &self.outputs {
@@ -768,7 +774,7 @@ impl RingoState {
         }
     }
 
-    fn sync_dbus_monitor_modes(&self) {
+    pub(crate) fn sync_dbus_monitor_modes(&self) {
         let Some(tx) = &self.dbus_signal_tx else {
             return;
         };
@@ -820,7 +826,7 @@ impl RingoState {
         let _ = tx.send(crate::dbus::DbusSignal::UpdateMonitorModes(map));
     }
 
-    fn notify_monitors_changed(&self) {
+    pub(crate) fn notify_monitors_changed(&self) {
         if let Some(tx) = &self.dbus_signal_tx {
             let _ = tx.send(crate::dbus::DbusSignal::MonitorsChanged);
         }
@@ -1042,60 +1048,7 @@ impl RingoState {
         let (mw, mh) = self.max_output_physical_size();
         self.wallpaper.set_max_output_size(mw, mh);
 
-        let new_geos: HashMap<String, Rectangle<i32, Logical>> = self
-            .outputs
-            .iter()
-            .filter_map(|o| self.space.output_geometry(o).map(|g| (o.name(), g)))
-            .collect();
-
-        let wins = self.windows.clone();
-        for rw in wins {
-            let mon_name = rw.meta.lock().map(|m| m.monitor.clone()).unwrap_or_default();
-            let (Some(old_g), Some(new_g)) = (old_geos.get(&mon_name), new_geos.get(&mon_name))
-            else {
-                continue;
-            };
-            let dx = new_g.loc.x - old_g.loc.x;
-            let dy = new_g.loc.y - old_g.loc.y;
-            let is_fs = rw.is_fullscreen()
-                || rw.meta.lock().map(|m| m.fullscreen_space.is_some()).unwrap_or(false);
-            if is_fs && (dx != 0 || dy != 0 || old_g.size != new_g.size) {
-                let new_rect = RectI32::new(new_g.loc.x, new_g.loc.y, new_g.size.w, new_g.size.h);
-                if let Ok(mut m) = rw.meta.lock() {
-                    m.last_rect = new_rect;
-                }
-                if old_g.size != new_g.size || rw.is_x11() {
-                    rw.configure_rect(new_rect);
-                }
-                self.place_space_window(&rw, (new_rect.x, new_rect.y));
-            } else if dx != 0 || dy != 0 {
-                let new_pos = if let Ok(mut m) = rw.meta.lock() {
-                    m.last_rect.x += dx;
-                    m.last_rect.y += dy;
-                    if let Some(tr) = m.tiled_rect.as_mut() {
-                        tr.x += dx;
-                        tr.y += dy;
-                    }
-                    if let Some(tw) = m.tile_workarea.as_mut() {
-                        tw.x += dx;
-                        tw.y += dy;
-                    }
-                    if let Some(sr) = m.saved_floating_rect.as_mut() {
-                        sr.x += dx;
-                        sr.y += dy;
-                    }
-                    Some(m.last_rect)
-                } else {
-                    None
-                };
-                if let Some(nl) = new_pos {
-                    self.place_space_window(&rw, (nl.x, nl.y));
-                    if rw.is_x11() {
-                        rw.configure_rect(nl);
-                    }
-                }
-            }
-        }
+        self.translate_windows_after_layout_change(&old_geos);
 
         crate::input::clamp_pointer(self);
         self.reconcile_workspaces();
@@ -1401,24 +1354,29 @@ impl RingoState {
 
     pub fn add_output(&mut self, output: Output, location: Point<i32, Logical>, primary: bool) {
         let name = output.name();
+        if self.outputs.iter().any(|o| o.name() == name) {
+            self.remove_output_by_name(&name);
+        }
         let size = output
             .current_mode()
             .map(|m| (m.size.w as u32, m.size.h as u32))
             .unwrap_or((1920, 1080));
-        output.create_global::<Self>(&self.display_handle);
+        let global_id = output.create_global::<Self>(&self.display_handle);
+        self.output_globals.insert(name.clone(), global_id);
+        self.removed_output_workareas.remove(&name);
         self.space.map_output(&output, location);
         self.fbo_pool.ensure_output(&name, size.0, size.1);
         if primary || self.primary_output_name.is_none() {
             self.primary_output_name = Some(name.clone());
         }
-        if !self.outputs.iter().any(|o| o.name() == name) {
-            self.outputs.push(output);
-        }
+        self.outputs.push(output);
         let (mw, mh) = self.max_output_physical_size();
         self.wallpaper.set_max_output_size(mw, mh);
         self.sync_dbus_monitor_transforms();
         self.sync_dbus_monitor_modes();
         self.reconcile_workspaces();
+        self.ensure_windows_inside_outputs();
+        crate::input::clamp_pointer(self);
         self.workarea_dirty = true;
         self.snapshot_dirty = true;
         self.needs_redraw = true;
@@ -1426,38 +1384,272 @@ impl RingoState {
         tracing::info!("output added: {name} {}x{} @ ({},{}) primary={primary}", size.0, size.1, location.x, location.y);
     }
 
-    /// Cleanly removes an output (e.g. secondary GPU detached for Win11 VM VFIO passthrough).
+    /// Translates window geometries when existing outputs move or resize after a layout update.
+    pub fn translate_windows_after_layout_change(
+        &mut self,
+        old_geos: &HashMap<String, Rectangle<i32, Logical>>,
+    ) {
+        let new_geos: HashMap<String, Rectangle<i32, Logical>> = self
+            .outputs
+            .iter()
+            .filter_map(|o| self.space.output_geometry(o).map(|g| (o.name(), g)))
+            .collect();
+
+        let wins = self.windows.clone();
+        for rw in wins {
+            let mon_name = rw.meta.lock().map(|m| m.monitor.clone()).unwrap_or_default();
+            let (Some(old_g), Some(new_g)) = (old_geos.get(&mon_name), new_geos.get(&mon_name))
+            else {
+                continue;
+            };
+            let dx = new_g.loc.x - old_g.loc.x;
+            let dy = new_g.loc.y - old_g.loc.y;
+            let is_fs = rw.is_fullscreen()
+                || rw.meta.lock().map(|m| m.fullscreen_space.is_some()).unwrap_or(false);
+            if is_fs && (dx != 0 || dy != 0 || old_g.size != new_g.size) {
+                let new_rect = RectI32::new(new_g.loc.x, new_g.loc.y, new_g.size.w, new_g.size.h);
+                if let Ok(mut m) = rw.meta.lock() {
+                    m.last_rect = new_rect;
+                }
+                if old_g.size != new_g.size || rw.is_x11() {
+                    rw.configure_rect(new_rect);
+                }
+                self.place_space_window(&rw, (new_rect.x, new_rect.y));
+            } else if dx != 0 || dy != 0 {
+                let new_pos = if let Ok(mut m) = rw.meta.lock() {
+                    m.last_rect.x += dx;
+                    m.last_rect.y += dy;
+                    if let Some(tr) = m.tiled_rect.as_mut() {
+                        tr.x += dx;
+                        tr.y += dy;
+                    }
+                    if let Some(tw) = m.tile_workarea.as_mut() {
+                        tw.x += dx;
+                        tw.y += dy;
+                    }
+                    if let Some(sr) = m.saved_floating_rect.as_mut() {
+                        sr.x += dx;
+                        sr.y += dy;
+                    }
+                    Some(m.last_rect)
+                } else {
+                    None
+                };
+                if let Some(nl) = new_pos {
+                    self.place_space_window(&rw, (nl.x, nl.y));
+                    if rw.is_x11() {
+                        rw.configure_rect(nl);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cleanly removes an output (e.g. monitor powered off/unplugged or secondary GPU detached for VFIO).
     pub fn remove_output_by_name(&mut self, name: &str) {
         if let Some(pos) = self.outputs.iter().position(|o| o.name() == name) {
             let output = self.outputs.remove(pos);
+            let removed_wa = self.output_workarea(&output);
+            self.removed_output_workareas.insert(name.to_string(), removed_wa);
+
+            {
+                let mut map = layer_map_for_output(&output);
+                let layers: Vec<LayerSurface> = map.layers().cloned().collect();
+                for ls in &layers {
+                    ls.layer_surface().send_close();
+                    map.unmap_layer(ls);
+                }
+            }
+            let removed_layer_keys: Vec<u64> = self
+                .layer_surfaces
+                .iter()
+                .filter(|(o, _, _)| o == &output || o.name() == name)
+                .map(|(_, ls, _)| crate::render::wl_surface_key(ls.wl_surface()))
+                .collect();
+            for skey in removed_layer_keys {
+                self.layer_has_buffer.remove(&skey);
+                self.layer_last_rects.remove(&skey);
+            }
+            self.layer_surfaces
+                .retain(|(o, _, _)| o != &output && o.name() != name);
+
+            if let Some(global_id) = self.output_globals.remove(name) {
+                // Disable immediately so clients get wl_registry.global_remove, then drop global later.
+                self.display_handle.disable_global::<Self>(global_id.clone());
+                self.pending_global_removals
+                    .push((global_id, Instant::now() + std::time::Duration::from_secs(5)));
+            }
+
             self.space.unmap_output(&output);
             self.fbo_pool.remove_output(name);
             self.tiling.last_workareas.remove(name);
             self.overlays.remove_output(name);
             self.lock_surfaces.remove(name);
             self.output_serials.remove(name);
-            self.layer_surfaces.retain(|(o, _, _)| o.name() != name);
+            self.dock_icon_rects.remove(name);
+            self.launcher_icon_rects.remove(name);
+            if self.dock_edge_hovered_monitor.as_deref() == Some(name) {
+                self.dock_edge_hovered_monitor = None;
+            }
             self.sync_dbus_monitor_transforms();
             self.sync_dbus_monitor_modes();
             self.notify_monitors_changed();
             if self.primary_output_name.as_deref() == Some(name) {
                 self.primary_output_name = self.outputs.first().map(|o| o.name());
             }
-            // Re-home any windows previously assigned to the removed output.
-            if let Some(fallback) = self.primary_output_name.clone() {
-                for w in &self.windows {
-                    if let Ok(mut meta) = w.meta.lock() {
-                        if meta.monitor == name {
-                            meta.monitor = fallback.clone();
+
+            // Reconcile workspaces BEFORE rewriting meta.monitor so sync_windows_to_viewport
+            // detects `cur_mon == name != target_name` and translates visible windows.
+            self.reconcile_workspaces();
+
+            // Re-home any remaining windows (inactive workspaces or sticky) previously on `name`.
+            if let Some(fallback_name) = self.primary_output_name.clone() {
+                if let Some(dst_out) = self.output_by_name(&fallback_name) {
+                    let dst_geo = self.output_geometry_rect(&dst_out);
+                    let dst_wa = self.output_workarea(&dst_out);
+                    let wins = self.windows.clone();
+                    let mut retile_ws: Option<usize> = None;
+                    for rw in wins {
+                        let (should_move, has_fs_space, ws, last_rect, tiled_rect, tile_workarea) =
+                            match rw.meta.lock() {
+                                Ok(m) if m.monitor == name => (
+                                    true,
+                                    m.fullscreen_space.is_some(),
+                                    m.workspace,
+                                    m.last_rect,
+                                    m.tiled_rect,
+                                    m.tile_workarea,
+                                ),
+                                _ => (false, false, 0, RectI32::default(), None, None),
+                            };
+                        if !should_move {
+                            continue;
                         }
+                        let is_fs = has_fs_space || rw.is_fullscreen();
+                        let src_wa = tile_workarea.unwrap_or(removed_wa);
+                        self.relocate_window_between_workareas(
+                            &rw,
+                            &fallback_name,
+                            is_fs,
+                            last_rect,
+                            tiled_rect,
+                            src_wa,
+                            dst_wa,
+                            dst_geo,
+                        );
+                        if self.tiling.settings.tiling_window_mode
+                            && self.is_auto_tile_candidate(&rw)
+                            && self.is_workspace_visible(ws)
+                        {
+                            retile_ws = Some(ws);
+                        }
+                    }
+                    if let Some(ws) = retile_ws {
+                        self.retile_workspace_monitor(ws, &fallback_name);
                     }
                 }
             }
-            self.reconcile_workspaces();
+            crate::input::clamp_pointer(self);
             self.workarea_dirty = true;
             self.snapshot_dirty = true;
             self.needs_redraw = true;
             tracing::info!("output removed cleanly: {name}");
+        }
+    }
+
+    pub fn flush_pending_global_removals(&mut self, now: Instant) {
+        let mut remaining = Vec::new();
+        for (gid, deadline) in std::mem::take(&mut self.pending_global_removals) {
+            if now >= deadline {
+                self.display_handle.remove_global::<Self>(gid);
+            } else {
+                remaining.push((gid, deadline));
+            }
+        }
+        self.pending_global_removals = remaining;
+    }
+
+    /// Ensures every tracked window sits on an active output and inside its logical bounds
+    /// after monitor reconnects or 0-output recovery.
+    pub fn ensure_windows_inside_outputs(&mut self) {
+        if self.outputs.is_empty() {
+            return;
+        }
+        let Some(fallback_name) = self
+            .primary_output_name
+            .clone()
+            .or_else(|| self.outputs.first().map(|o| o.name()))
+        else {
+            return;
+        };
+        let wins = self.windows.clone();
+        for rw in wins {
+            if is_desktop_icons_window(&rw.app_id()) {
+                continue;
+            }
+            let (cur_mon, last_rect, tiled_rect, tile_workarea, has_fs_space) = match rw.meta.lock() {
+                Ok(m) => (
+                    m.monitor.clone(),
+                    m.last_rect,
+                    m.tiled_rect,
+                    m.tile_workarea,
+                    m.fullscreen_space.is_some(),
+                ),
+                Err(_) => continue,
+            };
+            let is_fs = has_fs_space || rw.is_fullscreen();
+            let Some(out) = self
+                .output_by_name(&cur_mon)
+                .or_else(|| self.output_by_name(&fallback_name))
+            else {
+                continue;
+            };
+            let target_name = out.name();
+            let dst_geo = self.output_geometry_rect(&out);
+            let dst_wa = self.output_workarea(&out);
+            let mon_missing = cur_mon != target_name;
+            let off_screen = !last_rect.is_empty() && !dst_geo.overlap(last_rect);
+            if mon_missing || off_screen {
+                if let Some(src_wa) = self
+                    .removed_output_workareas
+                    .get(&cur_mon)
+                    .copied()
+                    .or(tile_workarea)
+                {
+                    self.relocate_window_between_workareas(
+                        &rw,
+                        &target_name,
+                        is_fs,
+                        last_rect,
+                        tiled_rect,
+                        src_wa,
+                        dst_wa,
+                        dst_geo,
+                    );
+                } else {
+                    let new_last = if is_fs {
+                        dst_geo
+                    } else {
+                        let w = last_rect.width.min(dst_wa.width).max(1);
+                        let h = last_rect.height.min(dst_wa.height).max(1);
+                        let nx = last_rect
+                            .x
+                            .clamp(dst_wa.x, (dst_wa.x + dst_wa.width - w).max(dst_wa.x));
+                        let ny = last_rect
+                            .y
+                            .clamp(dst_wa.y, (dst_wa.y + dst_wa.height - h).max(dst_wa.y));
+                        RectI32::new(nx, ny, w, h)
+                    };
+                    if let Ok(mut m) = rw.meta.lock() {
+                        m.monitor = target_name;
+                        m.last_rect = new_last;
+                    }
+                    self.place_space_window(&rw, (new_last.x, new_last.y));
+                    if rw.is_x11() || is_fs {
+                        rw.configure_rect(new_last);
+                    }
+                }
+            }
         }
     }
 
@@ -1527,6 +1719,101 @@ impl RingoState {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn relocate_window_between_workareas(
+        &mut self,
+        rw: &RingoWindow,
+        target_name: &str,
+        is_fs: bool,
+        last_rect: RectI32,
+        tiled_rect: Option<RectI32>,
+        src_wa: RectI32,
+        dst_wa: RectI32,
+        dst_geo: RectI32,
+    ) {
+        if is_fs {
+            let new_rect = RectI32::new(dst_geo.x, dst_geo.y, dst_geo.width, dst_geo.height);
+            if let Ok(mut m) = rw.meta.lock() {
+                m.monitor = target_name.to_string();
+                m.last_rect = new_rect;
+            }
+            if new_rect.width != last_rect.width
+                || new_rect.height != last_rect.height
+                || rw.is_x11()
+            {
+                rw.configure_rect(new_rect);
+            }
+            self.place_space_window(rw, (new_rect.x, new_rect.y));
+        } else if src_wa.width == dst_wa.width && src_wa.height == dst_wa.height {
+            let dx = dst_wa.x - src_wa.x;
+            let dy = dst_wa.y - src_wa.y;
+            let nx = (last_rect.x + dx).clamp(
+                dst_wa.x,
+                (dst_wa.x + dst_wa.width - last_rect.width).max(dst_wa.x),
+            );
+            let ny = (last_rect.y + dy).clamp(
+                dst_wa.y,
+                (dst_wa.y + dst_wa.height - last_rect.height).max(dst_wa.y),
+            );
+            let eff_dx = nx - last_rect.x;
+            let eff_dy = ny - last_rect.y;
+            let new_last = RectI32::new(nx, ny, last_rect.width, last_rect.height);
+            if let Ok(mut m) = rw.meta.lock() {
+                m.monitor = target_name.to_string();
+                m.last_rect = new_last;
+                if let Some(tr) = m.tiled_rect.as_mut() {
+                    tr.x += eff_dx;
+                    tr.y += eff_dy;
+                }
+                if let Some(tw) = m.tile_workarea.as_mut() {
+                    tw.x += eff_dx;
+                    tw.y += eff_dy;
+                }
+                if let Some(sr) = m.saved_floating_rect.as_mut() {
+                    sr.x += eff_dx;
+                    sr.y += eff_dy;
+                }
+            }
+            self.place_space_window(rw, (new_last.x, new_last.y));
+            if rw.is_x11() {
+                rw.configure_rect(new_last);
+            }
+        } else {
+            let sw = src_wa.width.max(1) as f32;
+            let sh = src_wa.height.max(1) as f32;
+            let dw = dst_wa.width.max(1) as f32;
+            let dh = dst_wa.height.max(1) as f32;
+            let map_rect = |r: RectI32| -> RectI32 {
+                let rx = ((r.x - src_wa.x) as f32 / sw).clamp(0.0, 1.0);
+                let ry = ((r.y - src_wa.y) as f32 / sh).clamp(0.0, 1.0);
+                let rw_f = (r.width as f32 / sw).clamp(0.05, 1.0);
+                let rh_f = (r.height as f32 / sh).clamp(0.05, 1.0);
+                let min_w = dst_wa.width.min(240);
+                let min_h = dst_wa.height.min(160);
+                let w = (rw_f * dw).round().clamp(min_w as f32, dw) as i32;
+                let h = (rh_f * dh).round().clamp(min_h as f32, dh) as i32;
+                let x = (dst_wa.x + (rx * dw).round() as i32)
+                    .clamp(dst_wa.x, (dst_wa.x + dst_wa.width - w).max(dst_wa.x));
+                let y = (dst_wa.y + (ry * dh).round() as i32)
+                    .clamp(dst_wa.y, (dst_wa.y + dst_wa.height - h).max(dst_wa.y));
+                RectI32::new(x, y, w, h)
+            };
+            let new_last = map_rect(last_rect);
+            let new_tiled = tiled_rect.map(map_rect);
+            if let Ok(mut m) = rw.meta.lock() {
+                m.monitor = target_name.to_string();
+                m.last_rect = new_last;
+                m.tiled_rect = new_tiled;
+                m.tile_workarea = Some(dst_wa);
+                if let Some(sr) = m.saved_floating_rect.as_mut() {
+                    *sr = map_rect(*sr);
+                }
+            }
+            rw.configure_rect(new_last);
+            self.place_space_window(rw, (new_last.x, new_last.y));
+        }
+    }
+
     /// Re-homes windows whose workspace lies inside the active multi-monitor viewport onto the
     /// monitor currently assigned to that workspace slot, shifting or scaling geometry cleanly.
     pub fn sync_windows_to_viewport(&mut self) {
@@ -1562,98 +1849,27 @@ impl RingoState {
             if !cur_mon.is_empty() && cur_mon == target_name {
                 continue;
             }
-            let dst_geo = self
-                .space
-                .output_geometry(&target_out)
-                .unwrap_or_else(|| Rectangle::new((0, 0).into(), (1920, 1080).into()));
+            let dst_geo = self.output_geometry_rect(&target_out);
             let dst_wa = self.output_workarea(&target_out);
             let src_wa = self
                 .output_by_name(&cur_mon)
                 .map(|o| self.output_workarea(&o))
+                .or_else(|| self.removed_output_workareas.get(&cur_mon).copied())
                 .or(tile_workarea)
                 .unwrap_or(dst_wa);
 
-            if is_fs {
-                let new_rect = RectI32::new(dst_geo.loc.x, dst_geo.loc.y, dst_geo.size.w, dst_geo.size.h);
-                if let Ok(mut m) = rw.meta.lock() {
-                    m.monitor = target_name.clone();
-                    m.last_rect = new_rect;
-                }
-                if new_rect.width != last_rect.width
-                    || new_rect.height != last_rect.height
-                    || rw.is_x11()
-                {
-                    rw.configure_rect(new_rect);
-                }
-                self.place_space_window(&rw, (new_rect.x, new_rect.y));
-            } else if src_wa.width == dst_wa.width && src_wa.height == dst_wa.height {
-                let dx = dst_wa.x - src_wa.x;
-                let dy = dst_wa.y - src_wa.y;
-                let new_last = RectI32::new(
-                    last_rect.x + dx,
-                    last_rect.y + dy,
-                    last_rect.width,
-                    last_rect.height,
-                );
-                if let Ok(mut m) = rw.meta.lock() {
-                    m.monitor = target_name.clone();
-                    m.last_rect = new_last;
-                    if let Some(tr) = m.tiled_rect.as_mut() {
-                        tr.x += dx;
-                        tr.y += dy;
-                    }
-                    if let Some(tw) = m.tile_workarea.as_mut() {
-                        tw.x += dx;
-                        tw.y += dy;
-                    }
-                    if let Some(sr) = m.saved_floating_rect.as_mut() {
-                        sr.x += dx;
-                        sr.y += dy;
-                    }
-                }
-                self.place_space_window(&rw, (new_last.x, new_last.y));
-                if rw.is_x11() {
-                    rw.configure_rect(new_last);
-                }
-                if self.tiling.settings.tiling_window_mode && self.is_auto_tile_candidate(&rw) {
-                    retile_pairs.insert((ws, target_name));
-                }
-            } else {
-                let sw = src_wa.width.max(1) as f32;
-                let sh = src_wa.height.max(1) as f32;
-                let dw = dst_wa.width.max(1) as f32;
-                let dh = dst_wa.height.max(1) as f32;
-                let map_rect = |r: RectI32| -> RectI32 {
-                    let rx = ((r.x - src_wa.x) as f32 / sw).clamp(0.0, 1.0);
-                    let ry = ((r.y - src_wa.y) as f32 / sh).clamp(0.0, 1.0);
-                    let rw_f = (r.width as f32 / sw).clamp(0.05, 1.0);
-                    let rh_f = (r.height as f32 / sh).clamp(0.05, 1.0);
-                    let min_w = dst_wa.width.min(240);
-                    let min_h = dst_wa.height.min(160);
-                    let w = (rw_f * dw).round().clamp(min_w as f32, dw) as i32;
-                    let h = (rh_f * dh).round().clamp(min_h as f32, dh) as i32;
-                    let x = (dst_wa.x + (rx * dw).round() as i32)
-                        .clamp(dst_wa.x, (dst_wa.x + dst_wa.width - w).max(dst_wa.x));
-                    let y = (dst_wa.y + (ry * dh).round() as i32)
-                        .clamp(dst_wa.y, (dst_wa.y + dst_wa.height - h).max(dst_wa.y));
-                    RectI32::new(x, y, w, h)
-                };
-                let new_last = map_rect(last_rect);
-                let new_tiled = tiled_rect.map(map_rect);
-                if let Ok(mut m) = rw.meta.lock() {
-                    m.monitor = target_name.clone();
-                    m.last_rect = new_last;
-                    m.tiled_rect = new_tiled;
-                    m.tile_workarea = Some(dst_wa);
-                    if let Some(sr) = m.saved_floating_rect.as_mut() {
-                        *sr = map_rect(*sr);
-                    }
-                }
-                rw.configure_rect(new_last);
-                self.place_space_window(&rw, (new_last.x, new_last.y));
-                if self.tiling.settings.tiling_window_mode && self.is_auto_tile_candidate(&rw) {
-                    retile_pairs.insert((ws, target_name));
-                }
+            self.relocate_window_between_workareas(
+                &rw,
+                &target_name,
+                is_fs,
+                last_rect,
+                tiled_rect,
+                src_wa,
+                dst_wa,
+                dst_geo,
+            );
+            if self.tiling.settings.tiling_window_mode && self.is_auto_tile_candidate(&rw) {
+                retile_pairs.insert((ws, target_name));
             }
         }
 
@@ -1969,6 +2185,7 @@ impl RingoState {
     pub fn flush_snapshot_if_dirty(&mut self) {
         if self.snapshot_dirty {
             self.snapshot_dirty = false;
+            let _ = self.display_handle.flush_clients();
             let snap = self.build_snapshot();
             self.emit_event(snap);
         }
@@ -6232,6 +6449,7 @@ impl RingoState {
         }
         // Tick Tile Assistant timers (600ms top-edge hold, 150ms monitor-switch grace, focus hint).
         let now = Instant::now();
+        self.flush_pending_global_removals(now);
         if let Some(drag_mon) = self.tiling.drag.as_ref().map(|d| (d.window_id, d.monitor_name.clone(), d.last_pointer)) {
             if let Some(out) = self.output_by_name(&drag_mon.1).or_else(|| self.active_output()) {
                 let mon_geo = self.output_geometry_rect(&out);
@@ -6592,5 +6810,69 @@ mod brightness_tests {
             rects: HashMap::new(),
         });
         assert_eq!(state.resolve_launcher_close_target(&origin, "DP-2"), None);
+    }
+
+    #[test]
+    fn output_disconnect_removes_global_queues_removal_and_flushes_expired_globals() {
+        use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+        use smithay::reexports::calloop::EventLoop;
+        use smithay::reexports::wayland_server::Display;
+
+        let display: Display<RingoState> = Display::new().expect("display init");
+        let event_loop: EventLoop<'static, RingoState> =
+            EventLoop::try_new().expect("event loop init");
+        let mut state = RingoState::new(
+            display.handle(),
+            event_loop.handle(),
+            event_loop.get_signal(),
+            "ringo-hotplug-state-test".into(),
+            None,
+        );
+
+        let make_out = |name: &str, x: i32| {
+            let out = Output::new(
+                name.into(),
+                PhysicalProperties {
+                    size: (600, 340).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "Ringo".into(),
+                    model: name.into(),
+                },
+            );
+            let mode = Mode {
+                size: (1920, 1080).into(),
+                refresh: 60_000,
+            };
+            out.change_current_state(Some(mode), None, None, Some((x, 0).into()));
+            out.set_preferred(mode);
+            out
+        };
+
+        state.add_output(make_out("HDMI-A-1", 0), (0, 0).into(), false);
+        state.add_output(make_out("DP-2", 1920), (1920, 0).into(), true);
+        assert!(state.output_globals.contains_key("HDMI-A-1"));
+        assert!(state.output_globals.contains_key("DP-2"));
+        assert!(state.pending_global_removals.is_empty());
+
+        state.remove_output_by_name("DP-2");
+        assert!(!state.output_globals.contains_key("DP-2"));
+        assert!(state.output_globals.contains_key("HDMI-A-1"));
+        assert_eq!(state.pending_global_removals.len(), 1);
+        assert_eq!(
+            state.removed_output_workareas.get("DP-2").map(|r| r.x),
+            Some(1920)
+        );
+        assert_eq!(
+            state.primary_output_name.as_deref(),
+            Some("HDMI-A-1")
+        );
+
+        // Before the 5s grace window expires, pending removals stay queued.
+        state.flush_pending_global_removals(Instant::now());
+        assert_eq!(state.pending_global_removals.len(), 1);
+
+        // Past the grace window, expired globals are removed permanently.
+        state.flush_pending_global_removals(Instant::now() + std::time::Duration::from_secs(6));
+        assert!(state.pending_global_removals.is_empty());
     }
 }

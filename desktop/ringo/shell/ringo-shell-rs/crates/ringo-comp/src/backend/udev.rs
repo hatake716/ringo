@@ -27,26 +27,30 @@ use smithay::backend::udev::{all_gpus, primary_gpu, UdevBackend, UdevEvent};
 use smithay::desktop::utils::OutputPresentationFeedback;
 use smithay::output::{Mode as WlMode, Output, PhysicalProperties, Scale as OutputScale, Subpixel};
 use smithay::reexports::calloop::EventLoop;
-use smithay::reexports::drm::control::{connector, crtc, Device as ControlDevice};
+use smithay::reexports::drm::control::{connector, crtc, property, Device as ControlDevice};
 use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use smithay::reexports::wayland_server::DisplayHandle;
-use smithay::utils::{Clock, DeviceFd, Logical, Monotonic, Point, Transform};
+use smithay::utils::{Clock, DeviceFd, Logical, Monotonic, Point, Rectangle, Transform};
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder};
 use smithay::wayland::drm_syncobj::{supports_syncobj_eventfd, DrmSyncobjState};
 use smithay::wayland::presentation::Refresh;
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::input::process_input_event;
 use crate::protocols::screencopy::{fulfill_drm_screencopies, fulfill_drm_screenshots};
 use crate::render::{compose_output_elements, GpuWallpaperCache, RingoShaders, SceneBufferCache};
 use crate::state::RingoState;
+
+const DRM_MODE_LINK_STATUS_GOOD: u64 = 0;
+const DRM_MODE_LINK_STATUS_BAD: u64 = 1;
+const MAX_CONNECTOR_RETRIES: u8 = 20;
 
 type RingoDrmCompositor = DrmCompositor<
     GbmAllocator<DrmDeviceFd>,
@@ -56,6 +60,8 @@ type RingoDrmCompositor = DrmCompositor<
 >;
 
 struct OutputRenderState {
+    #[allow(dead_code)]
+    connector: connector::Handle,
     output: Output,
     output_name: String,
     compositor: RingoDrmCompositor,
@@ -64,7 +70,10 @@ struct OutputRenderState {
     vrr_supported: bool,
     vrr_active: bool,
     waiting_vblank: bool,
+    vblank_since: Option<Instant>,
     pending_redraw: bool,
+    needs_modeset_commit: bool,
+    next_retry_at: Option<Instant>,
     scene_cache: SceneBufferCache,
 }
 
@@ -79,6 +88,7 @@ struct GpuDeviceState {
     crtcs: HashMap<crtc::Handle, OutputRenderState>,
     output_names: HashMap<connector::Handle, (crtc::Handle, String)>,
     connected_edids: HashMap<connector::Handle, ConnectedMonitorInfo>,
+    pending_connectors: HashMap<connector::Handle, (Option<crtc::Handle>, u8, Instant)>,
     is_primary: bool,
 }
 
@@ -377,7 +387,10 @@ pub fn run_udev(
                             let _ = ors.compositor.reset_state();
                             ors.compositor.reset_buffers();
                             ors.waiting_vblank = false;
+                            ors.vblank_since = None;
+                            ors.next_retry_at = None;
                             ors.pending_redraw = true;
+                            ors.needs_modeset_commit = true;
                         }
                     }
                     session_resumed = true;
@@ -405,6 +418,8 @@ pub fn run_udev(
                                 .flatten()
                                 .flatten();
                             ors.waiting_vblank = false;
+                            ors.vblank_since = None;
+                            ors.next_retry_at = None;
 
                             if let Some(mut pres_fb) = submitted_fb {
                                 let refresh_mhz = ors
@@ -437,6 +452,18 @@ pub fn run_udev(
                     }
                     DrmEvent::Error(err) => {
                         tracing::warn!("DRM event error on {node}: {err}");
+                        for ors in gpu.crtcs.values_mut() {
+                            if ors.waiting_vblank {
+                                let _ = ors.compositor.reset_state();
+                                ors.compositor.reset_buffers();
+                                ors.waiting_vblank = false;
+                                ors.vblank_since = None;
+                                ors.next_retry_at = None;
+                                ors.pending_redraw = true;
+                                ors.needs_modeset_commit = true;
+                            }
+                        }
+                        state.needs_redraw = true;
                     }
                 }
             }
@@ -478,9 +505,18 @@ pub fn run_udev(
                 UdevEvent::Changed { device_id } => {
                     if let Ok(node) = DrmNode::from_dev_id(device_id) {
                         if let Some(gpu) = gpus.get_mut(&node) {
+                            for ors in gpu.crtcs.values_mut() {
+                                if ors.next_retry_at.is_some() {
+                                    let _ = ors.compositor.reset_state();
+                                    ors.compositor.reset_buffers();
+                                    ors.next_retry_at = None;
+                                    ors.pending_redraw = true;
+                                    ors.needs_modeset_commit = true;
+                                }
+                            }
                             let latest_configs = load_saved_monitor_configs();
-                            scan_connectors(gpu, state, &latest_configs);
-                            render_gpu_outputs(gpu, state, true);
+                            scan_connectors(gpu, state, &latest_configs, true);
+                            render_gpu_outputs(gpu, state, false);
                         }
                     }
                 }
@@ -497,6 +533,19 @@ pub fn run_udev(
                             );
                         }
                     }
+                }
+            }
+        }
+
+        let retry_now = Instant::now();
+        if gpus
+            .values()
+            .any(|g| g.pending_connectors.values().any(|(_, _, at)| retry_now >= *at))
+        {
+            let latest_configs = load_saved_monitor_configs();
+            for gpu in gpus.values_mut() {
+                if gpu.pending_connectors.values().any(|(_, _, at)| retry_now >= *at) {
+                    scan_connectors(gpu, state, &latest_configs, false);
                 }
             }
         }
@@ -523,6 +572,7 @@ pub fn run_udev(
                             match ors.compositor.use_mode(drm_mode) {
                                 Ok(()) => {
                                     ors.pending_redraw = true;
+                                    ors.needs_modeset_commit = true;
                                     applied = true;
                                     tracing::info!(
                                         "applied DRM mode {}x{}@{:.3} on {out_name}",
@@ -566,9 +616,10 @@ pub fn run_udev(
         let _ = state.display_handle.flush_clients();
         let any_active = state.animations.is_animating()
             || gpus.values().any(|g| {
-                g.crtcs
-                    .values()
-                    .any(|o| o.pending_redraw || o.waiting_vblank)
+                !g.pending_connectors.is_empty()
+                    || g.crtcs.values().any(|o| {
+                        o.pending_redraw || o.waiting_vblank || o.needs_modeset_commit
+                    })
             });
         let dispatch_timeout = if any_active {
             Duration::from_millis(7)
@@ -591,7 +642,35 @@ fn render_gpu_outputs(gpu: &mut GpuDeviceState, state: &mut RingoState, force: b
     };
 
     for ors in gpu.crtcs.values_mut() {
-        if !force && (!ors.pending_redraw || ors.waiting_vblank) {
+        if ors.waiting_vblank
+            && ors
+                .vblank_since
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
+        {
+            tracing::warn!(
+                "VBlank watchdog expired on {}, resetting DRM compositor state",
+                ors.output_name
+            );
+            let _ = ors.compositor.reset_state();
+            ors.compositor.reset_buffers();
+            ors.waiting_vblank = false;
+            ors.vblank_since = None;
+            ors.next_retry_at = None;
+            ors.pending_redraw = true;
+            ors.needs_modeset_commit = true;
+        }
+
+        let force_this = force || ors.needs_modeset_commit;
+        if ors.waiting_vblank {
+            if force_this {
+                ors.pending_redraw = true;
+            }
+            continue;
+        }
+        if ors.next_retry_at.is_some_and(|t| Instant::now() < t) {
+            continue;
+        }
+        if !force_this && !ors.pending_redraw {
             continue;
         }
         ors.pending_redraw = false;
@@ -643,23 +722,32 @@ fn render_gpu_outputs(gpu: &mut GpuDeviceState, state: &mut RingoState, force: b
                     &res.states,
                     ors.dmabuf_feedback.as_ref(),
                 );
-                if !res.is_empty || force {
+                if !res.is_empty || force_this {
                     match ors.compositor.queue_frame(Some(pres_fb)) {
                         Ok(()) => {
                             ors.waiting_vblank = true;
+                            ors.vblank_since = Some(Instant::now());
+                            ors.needs_modeset_commit = false;
+                            ors.next_retry_at = None;
                         }
                         Err(err) => {
                             tracing::warn!("queue_frame skipped on {}: {err}", ors.output_name);
+                            ors.pending_redraw = true;
+                            ors.needs_modeset_commit = true;
+                            ors.next_retry_at = Some(Instant::now() + Duration::from_millis(120));
                             state.send_frame_callbacks_for_output(&ors.output);
                         }
                     }
                 } else {
                     drop(pres_fb);
+                    ors.needs_modeset_commit = false;
                     state.send_frame_callbacks_for_output(&ors.output);
                 }
             }
             Err(err) => {
                 tracing::warn!("render_frame failed on {}: {err}", ors.output_name);
+                ors.pending_redraw = true;
+                ors.next_retry_at = Some(Instant::now() + Duration::from_millis(120));
                 state.send_frame_callbacks_for_output(&ors.output);
             }
         }
@@ -746,16 +834,136 @@ fn open_gpu(
         crtcs: HashMap::new(),
         output_names: HashMap::new(),
         connected_edids: HashMap::new(),
+        pending_connectors: HashMap::new(),
         is_primary,
     };
-    scan_connectors(&mut gpu, state, saved_configs);
+    scan_connectors(&mut gpu, state, saved_configs, false);
     Ok((node, gpu))
+}
+
+fn read_connector_link_status(drm: &DrmDevice, conn: connector::Handle) -> Option<(property::Handle, u64)> {
+    let props = drm.get_properties(conn).ok()?;
+    let (ids, vals) = props.as_props_and_values();
+    for (&prop_id, &val) in ids.iter().zip(vals.iter()) {
+        let Ok(info) = drm.get_property(prop_id) else {
+            continue;
+        };
+        if info.name().to_str() == Ok("link-status") {
+            return Some((prop_id, val));
+        }
+    }
+    None
+}
+
+fn pick_available_crtc(
+    gpu: &GpuDeviceState,
+    claimed_crtcs: &HashSet<crtc::Handle>,
+    conn: &connector::Info,
+) -> Option<crtc::Handle> {
+    let res = gpu.drm.resource_handles().ok()?;
+    if let Some(enc_h) = conn.current_encoder() {
+        if let Ok(enc) = gpu.drm.get_encoder(enc_h) {
+            if let Some(cur_crtc) = enc.crtc() {
+                if !claimed_crtcs.contains(&cur_crtc) {
+                    return Some(cur_crtc);
+                }
+            }
+            for crtc_h in res.filter_crtcs(enc.possible_crtcs()) {
+                if !claimed_crtcs.contains(&crtc_h) {
+                    return Some(crtc_h);
+                }
+            }
+        }
+    }
+    for &enc_h in conn.encoders() {
+        let Ok(enc) = gpu.drm.get_encoder(enc_h) else {
+            continue;
+        };
+        for crtc_h in res.filter_crtcs(enc.possible_crtcs()) {
+            if !claimed_crtcs.contains(&crtc_h) {
+                return Some(crtc_h);
+            }
+        }
+    }
+    None
+}
+
+fn find_saved_monitor_entry<'a>(
+    cfg: &'a MonitorConfig,
+    name: &str,
+    make: &str,
+    model: &str,
+    serial: &str,
+) -> Option<(
+    &'a ringo_ipc::LogicalMonitorConfig,
+    Option<&'a ringo_ipc::MonitorModeSpec>,
+)> {
+    let norm = ringo_ipc::normalize_connector_name(name);
+    for lm in &cfg.logical_monitors {
+        if let Some((_, ms)) = lm.monitors.iter().find(|(s, _)| {
+            ringo_ipc::normalize_connector_name(&s.connector) == norm
+                && (s.vendor.is_empty() || s.vendor == make)
+                && (s.product.is_empty() || s.product == model)
+                && (s.serial.is_empty() || s.serial == serial)
+        }) {
+            return Some((lm, Some(ms)));
+        }
+    }
+    for lm in &cfg.logical_monitors {
+        if let Some((_, ms)) = lm.monitors.iter().find(|(s, _)| {
+            (!s.vendor.is_empty()
+                && s.vendor == make
+                && s.product == model
+                && (s.serial.is_empty() || s.serial == serial))
+                || ringo_ipc::normalize_connector_name(&s.connector) == norm
+        }) {
+            return Some((lm, Some(ms)));
+        }
+    }
+    None
+}
+
+fn select_best_drm_mode(
+    modes: &[smithay::reexports::drm::control::Mode],
+    desired: Option<&ringo_ipc::MonitorModeSpec>,
+    fallback: smithay::reexports::drm::control::Mode,
+) -> smithay::reexports::drm::control::Mode {
+    let Some(ms) = desired else {
+        return fallback;
+    };
+    let target_mhz = (ms.rate * 1000.0).round() as i32;
+    modes
+        .iter()
+        .filter(|m| m.size().0 as i32 == ms.width && m.size().1 as i32 == ms.height)
+        .min_by_key(|m| {
+            let mhz = WlMode::from(**m).refresh;
+            if target_mhz > 0 {
+                mhz.abs_diff(target_mhz)
+            } else {
+                u32::MAX - (mhz.max(0) as u32)
+            }
+        })
+        .copied()
+        .unwrap_or(fallback)
+}
+
+fn scale_from_f64(scale: f64) -> Option<OutputScale> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let rounded = scale.round();
+    if (scale - rounded).abs() < 1e-3 && rounded >= 1.0 {
+        Some(OutputScale::Integer(rounded as i32))
+    } else {
+        Some(OutputScale::Fractional(scale))
+    }
 }
 
 fn scan_connectors(
     gpu: &mut GpuDeviceState,
     state: &mut RingoState,
     saved_configs: &[MonitorConfig],
+    reprobe_pending: bool,
 ) {
     let events = match gpu.scanner.scan_connectors(&gpu.drm) {
         Ok(e) => e,
@@ -765,17 +973,41 @@ fn scan_connectors(
         }
     };
 
+    let mut claimed_crtcs: HashSet<crtc::Handle> = gpu.crtcs.keys().copied().collect();
+    let mut disconnected_any = false;
     let mut added_conns = Vec::new();
     for event in events {
         match event {
             DrmScanEvent::Connected { connector, crtc } => {
-                let Some(crtc_h) = crtc else {
+                let conn_h = connector.handle();
+                gpu.pending_connectors.remove(&conn_h);
+                if let Some((old_crtc, old_name)) = gpu.output_names.remove(&conn_h) {
+                    gpu.crtcs.remove(&old_crtc);
+                    claimed_crtcs.remove(&old_crtc);
+                    state.remove_output_by_name(&old_name);
+                    disconnected_any = true;
+                }
+                let crtc_opt = crtc
+                    .filter(|c| !claimed_crtcs.contains(c))
+                    .or_else(|| pick_available_crtc(gpu, &claimed_crtcs, &connector));
+                if crtc_opt.is_none() || connector.modes().is_empty() {
+                    tracing::info!(
+                        "connector {}-{} not ready (crtc={crtc_opt:?}, modes={}), scheduling reprobe",
+                        connector.interface().as_str(),
+                        connector.interface_id(),
+                        connector.modes().len()
+                    );
+                    gpu.pending_connectors.insert(
+                        conn_h,
+                        (crtc_opt, 0, Instant::now() + Duration::from_millis(250)),
+                    );
                     continue;
-                };
+                }
+                let crtc_h = crtc_opt.unwrap();
                 let name = format!("{}-{}", connector.interface().as_str(), connector.interface_id());
-                let (make, model, serial) = read_connector_edid(&gpu.drm, connector.handle());
+                let (make, model, serial) = read_connector_edid(&gpu.drm, conn_h);
                 gpu.connected_edids.insert(
-                    connector.handle(),
+                    conn_h,
                     ConnectedMonitorInfo {
                         connector: name.clone(),
                         vendor: make.clone(),
@@ -783,17 +1015,117 @@ fn scan_connectors(
                         serial: serial.clone(),
                     },
                 );
-                added_conns.push((connector, crtc_h, name, make, model, serial));
+                claimed_crtcs.insert(crtc_h);
+                added_conns.push((connector, crtc_h, name, make, model, serial, 0u8));
             }
             DrmScanEvent::Disconnected { connector, crtc: _ } => {
-                gpu.connected_edids.remove(&connector.handle());
-                if let Some((crtc_h, name)) = gpu.output_names.remove(&connector.handle()) {
+                let conn_h = connector.handle();
+                gpu.pending_connectors.remove(&conn_h);
+                gpu.connected_edids.remove(&conn_h);
+                if let Some((crtc_h, name)) = gpu.output_names.remove(&conn_h) {
                     gpu.crtcs.remove(&crtc_h);
+                    claimed_crtcs.remove(&crtc_h);
                     state.remove_output_by_name(&name);
+                    disconnected_any = true;
                 }
             }
         }
     }
+
+    // Re-probe connectors that previously lacked EDID modes or a free CRTC.
+    let now = Instant::now();
+    let due_pending: Vec<(connector::Handle, Option<crtc::Handle>, u8)> = gpu
+        .pending_connectors
+        .iter()
+        .filter(|(_, (_, _, at))| reprobe_pending || now >= *at)
+        .map(|(&h, &(crtc_opt, attempts, _))| (h, crtc_opt, attempts))
+        .collect();
+    for (conn_h, prev_crtc, attempts) in due_pending {
+        gpu.pending_connectors.remove(&conn_h);
+        if gpu.output_names.contains_key(&conn_h) {
+            continue;
+        }
+        match gpu.drm.get_connector(conn_h, true) {
+            Ok(conn) if conn.state() == connector::State::Connected => {
+                let crtc_opt = prev_crtc
+                    .filter(|c| !claimed_crtcs.contains(c))
+                    .or_else(|| pick_available_crtc(gpu, &claimed_crtcs, &conn));
+                if let (Some(crtc_h), false) = (crtc_opt, conn.modes().is_empty()) {
+                    let name = format!("{}-{}", conn.interface().as_str(), conn.interface_id());
+                    let (make, model, serial) = read_connector_edid(&gpu.drm, conn_h);
+                    gpu.connected_edids.insert(
+                        conn_h,
+                        ConnectedMonitorInfo {
+                            connector: name.clone(),
+                            vendor: make.clone(),
+                            product: model.clone(),
+                            serial: serial.clone(),
+                        },
+                    );
+                    claimed_crtcs.insert(crtc_h);
+                    added_conns.push((conn, crtc_h, name, make, model, serial, attempts));
+                } else if attempts + 1 < MAX_CONNECTOR_RETRIES {
+                    gpu.pending_connectors.insert(
+                        conn_h,
+                        (crtc_opt, attempts + 1, Instant::now() + Duration::from_millis(250)),
+                    );
+                } else {
+                    tracing::warn!(
+                        "giving up on connector {}-{} after {} retries",
+                        conn.interface().as_str(),
+                        conn.interface_id(),
+                        MAX_CONNECTOR_RETRIES
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(_) if attempts + 1 < MAX_CONNECTOR_RETRIES => {
+                gpu.pending_connectors.insert(
+                    conn_h,
+                    (prev_crtc, attempts + 1, Instant::now() + Duration::from_millis(250)),
+                );
+            }
+            Err(_) => {}
+        }
+    }
+
+    // Recover DisplayPort/HDMI connectors flagged link-status=BAD without a Disconnect event.
+    let active_conns: Vec<(connector::Handle, crtc::Handle, String)> = gpu
+        .output_names
+        .iter()
+        .map(|(&ch, &(crtc_h, ref n))| (ch, crtc_h, n.clone()))
+        .collect();
+    for (conn_h, crtc_h, name) in active_conns {
+        if let Some((prop_id, status)) = read_connector_link_status(&gpu.drm, conn_h) {
+            if status == DRM_MODE_LINK_STATUS_BAD {
+                tracing::warn!("link-status=BAD on {name}, resetting link and forcing modeset");
+                if let Err(err) = gpu.drm.set_property(conn_h, prop_id, DRM_MODE_LINK_STATUS_GOOD) {
+                    tracing::warn!("failed to reset link-status on {name}: {err}");
+                }
+                if let Some(ors) = gpu.crtcs.get_mut(&crtc_h) {
+                    let _ = ors.compositor.reset_state();
+                    ors.compositor.reset_buffers();
+                    ors.waiting_vblank = false;
+                    ors.vblank_since = None;
+                    ors.next_retry_at = None;
+                    ors.pending_redraw = true;
+                    ors.needs_modeset_commit = true;
+                }
+                state.needs_redraw = true;
+            }
+        }
+    }
+
+    if !disconnected_any && added_conns.is_empty() {
+        return;
+    }
+
+    // Capture existing output geometries BEFORE applying new layouts so windows stay in sync.
+    let old_geos: HashMap<String, Rectangle<i32, Logical>> = state
+        .outputs
+        .iter()
+        .filter_map(|o| state.space.output_geometry(o).map(|g| (o.name(), g)))
+        .collect();
 
     // Match against ALL currently connected monitors across all active GPUs (up to 4+ monitors),
     // and start fallback_x past existing outputs so hotplugged screens never overlap at (0, 0).
@@ -819,63 +1151,19 @@ fn scan_connectors(
         .max()
         .unwrap_or(0);
 
-    for (conn, crtc_h, name, make, model, serial) in added_conns {
+    for (conn, crtc_h, name, make, model, serial, attempts) in added_conns {
         let Some(first_mode) = conn.modes().first().copied() else {
             continue;
         };
-        let saved_lm = matched.and_then(|cfg| {
-            let norm = ringo_ipc::normalize_connector_name(&name);
-            cfg.logical_monitors.iter().find(|lm| {
-                lm.monitors.iter().any(|(s, _)| {
-                    ringo_ipc::normalize_connector_name(&s.connector) == norm
-                        || (!s.vendor.is_empty() && s.vendor == make && s.product == model)
-                })
-            })
-        });
+        let saved_entry = matched
+            .and_then(|cfg| find_saved_monitor_entry(cfg, &name, &make, &model, &serial));
 
-        let (loc, transform, scale_opt, primary, drm_mode) = if let Some(lm) = saved_lm {
-            let desired_mode = lm
-                .monitors
-                .iter()
-                .find(|(s, _)| {
-                    ringo_ipc::normalize_connector_name(&s.connector)
-                        == ringo_ipc::normalize_connector_name(&name)
-                        || (!s.vendor.is_empty() && s.vendor == make && s.product == model)
-                })
-                .map(|(_, ms)| ms)
-                .or_else(|| lm.monitors.first().map(|(_, ms)| ms));
-            let best_mode = if let Some(ms) = desired_mode {
-                let target_mhz = (ms.rate * 1000.0).round() as i32;
-                conn.modes()
-                    .iter()
-                    .filter(|m| m.size().0 as i32 == ms.width && m.size().1 as i32 == ms.height)
-                    .min_by_key(|m| {
-                        let mhz = WlMode::from(**m).refresh;
-                        if target_mhz > 0 {
-                            mhz.abs_diff(target_mhz)
-                        } else {
-                            u32::MAX - (mhz.max(0) as u32)
-                        }
-                    })
-                    .copied()
-                    .unwrap_or(first_mode)
-            } else {
-                first_mode
-            };
-            let out_scale = if lm.scale > 0.0 {
-                let rounded = lm.scale.round();
-                if (lm.scale - rounded).abs() < 1e-3 && rounded >= 1.0 {
-                    Some(OutputScale::Integer(rounded as i32))
-                } else {
-                    Some(OutputScale::Fractional(lm.scale))
-                }
-            } else {
-                None
-            };
+        let (loc, transform, scale_opt, primary, drm_mode) = if let Some((lm, desired_mode)) = saved_entry {
+            let best_mode = select_best_drm_mode(conn.modes(), desired_mode, first_mode);
             (
                 Point::<i32, Logical>::from((lm.x, lm.y)),
                 map_transform(lm.transform),
-                out_scale,
+                scale_from_f64(lm.scale),
                 lm.primary,
                 best_mode,
             )
@@ -908,6 +1196,12 @@ fn scan_connectors(
             Ok(s) => s,
             Err(err) => {
                 tracing::error!("create_surface failed for {name}: {err}");
+                if attempts + 1 < MAX_CONNECTOR_RETRIES {
+                    gpu.pending_connectors.insert(
+                        conn.handle(),
+                        (Some(crtc_h), attempts + 1, Instant::now() + Duration::from_millis(250)),
+                    );
+                }
                 continue;
             }
         };
@@ -938,6 +1232,12 @@ fn scan_connectors(
             Ok(c) => c,
             Err(err) => {
                 tracing::error!("DrmCompositor::new failed for {name}: {err}");
+                if attempts + 1 < MAX_CONNECTOR_RETRIES {
+                    gpu.pending_connectors.insert(
+                        conn.handle(),
+                        (Some(crtc_h), attempts + 1, Instant::now() + Duration::from_millis(250)),
+                    );
+                }
                 continue;
             }
         };
@@ -981,6 +1281,7 @@ fn scan_connectors(
         gpu.crtcs.insert(
             crtc_h,
             OutputRenderState {
+                connector: conn.handle(),
                 output: output.clone(),
                 output_name: name.clone(),
                 compositor,
@@ -989,7 +1290,10 @@ fn scan_connectors(
                 vrr_supported,
                 vrr_active: false,
                 waiting_vblank: false,
+                vblank_since: None,
                 pending_redraw: true,
+                needs_modeset_commit: true,
+                next_retry_at: None,
                 scene_cache: SceneBufferCache::new(),
             },
         );
@@ -997,4 +1301,105 @@ fn scan_connectors(
         state.set_output_serial(&name, serial);
         state.add_output(output, loc, primary);
     }
+
+    // Reconcile existing outputs' layout when topology changed (e.g., 2nd monitor reconnected
+    // seconds after 1st, or 2->1 disconnect) so monitors never overlap at (0,0) or leave gaps.
+    if let Some(cfg) = matched {
+        let min_x = cfg.logical_monitors.iter().map(|lm| lm.x).min().unwrap_or(0);
+        let min_y = cfg.logical_monitors.iter().map(|lm| lm.y).min().unwrap_or(0);
+        let mut matched_primary: Option<String> = None;
+        for out in state.outputs.clone() {
+            let out_name = out.name();
+            let props = out.physical_properties();
+            let serial = state.output_serials.get(&out_name).cloned().unwrap_or_default();
+            let Some((lm, desired_mode)) =
+                find_saved_monitor_entry(cfg, &out_name, &props.make, &props.model, &serial)
+            else {
+                continue;
+            };
+            if lm.primary && matched_primary.is_none() {
+                matched_primary = Some(out_name.clone());
+            }
+            let target_loc = Point::<i32, Logical>::from((lm.x - min_x, lm.y - min_y));
+            let target_transform = map_transform(lm.transform);
+            let target_scale = scale_from_f64(lm.scale);
+            let mut next_wl_mode = None;
+            if let Some(ors) = gpu.crtcs.values_mut().find(|o| o.output_name == out_name) {
+                if let Some(&first_mode) = ors.available_drm_modes.first() {
+                    let best_drm = select_best_drm_mode(&ors.available_drm_modes, desired_mode, first_mode);
+                    let best_wl = WlMode::from(best_drm);
+                    if out.current_mode() != Some(best_wl) {
+                        if ors.compositor.use_mode(best_drm).is_ok() {
+                            ors.pending_redraw = true;
+                            ors.needs_modeset_commit = true;
+                            next_wl_mode = Some(best_wl);
+                        }
+                    }
+                }
+            }
+            out.change_current_state(next_wl_mode, Some(target_transform), target_scale, Some(target_loc));
+            state.space.map_output(&out, target_loc);
+            if let Some(m) = out.current_mode() {
+                state.fbo_pool.ensure_output(&out_name, m.size.w.max(1) as u32, m.size.h.max(1) as u32);
+            }
+        }
+        if let Some(prim) = matched_primary {
+            state.primary_output_name = Some(prim);
+        }
+    } else if state.outputs.len() == 1 {
+        let out = state.outputs[0].clone();
+        let cur_loc = state.space.output_geometry(&out).map(|g| g.loc).unwrap_or_default();
+        if cur_loc != (0, 0).into() {
+            out.change_current_state(None, None, None, Some((0, 0).into()));
+            state.space.map_output(&out, (0, 0));
+        }
+        state.primary_output_name = Some(out.name());
+    } else if state.outputs.len() > 1 {
+        let geos: Vec<(Output, Rectangle<i32, Logical>)> = state
+            .outputs
+            .iter()
+            .filter_map(|o| state.space.output_geometry(o).map(|g| (o.clone(), g)))
+            .collect();
+        let mut has_overlap = false;
+        for i in 0..geos.len() {
+            for j in (i + 1)..geos.len() {
+                if geos[i].1.overlaps(geos[j].1) {
+                    has_overlap = true;
+                    break;
+                }
+            }
+            if has_overlap {
+                break;
+            }
+        }
+        if has_overlap {
+            let mut ordered = geos;
+            ordered.sort_by(|a, b| {
+                (a.1.loc.x, a.1.loc.y)
+                    .cmp(&(b.1.loc.x, b.1.loc.y))
+                    .then_with(|| a.0.name().cmp(&b.0.name()))
+            });
+            let mut next_x = 0;
+            for (out, g) in ordered {
+                let loc = Point::<i32, Logical>::from((next_x, 0));
+                out.change_current_state(None, None, None, Some(loc));
+                state.space.map_output(&out, loc);
+                next_x += g.size.w.max(1);
+            }
+        }
+    }
+
+    let (mw, mh) = state.max_output_physical_size();
+    state.wallpaper.set_max_output_size(mw, mh);
+    state.translate_windows_after_layout_change(&old_geos);
+    state.reconcile_workspaces();
+    state.ensure_windows_inside_outputs();
+    state.sync_dbus_monitor_transforms();
+    state.sync_dbus_monitor_modes();
+    state.notify_monitors_changed();
+    crate::input::clamp_pointer(state);
+    state.workarea_dirty = true;
+    state.snapshot_dirty = true;
+    state.needs_redraw = true;
+    let _ = state.display_handle.flush_clients();
 }

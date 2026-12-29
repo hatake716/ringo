@@ -559,6 +559,9 @@ pub struct NotchWindow {
 impl Drop for NotchWindow {
     fn drop(&mut self) {
         self.controls.input_region.detach_from_surface();
+        if let Some(id) = self.controls.peek_source.borrow_mut().take() {
+            notchnux_core::remove_source_if_present(id);
+        }
         for pop in self.mirror_popovers.borrow_mut().drain(..) {
             pop.unparent();
         }

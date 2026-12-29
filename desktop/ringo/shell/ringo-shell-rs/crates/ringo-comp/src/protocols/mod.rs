@@ -1265,11 +1265,17 @@ impl WlrLayerShellHandler for RingoState {
         _layer: Layer,
         namespace: String,
     ) {
-        let out = output
-            .as_ref()
-            .and_then(Output::from_resource)
-            .or_else(|| self.active_output());
+        let out = if let Some(wl_out) = output.as_ref() {
+            Output::from_resource(wl_out)
+                .filter(|o| self.outputs.iter().any(|live| live == o))
+        } else {
+            self.active_output()
+        };
         let Some(out) = out else {
+            tracing::debug!(
+                "closing layer surface {namespace} requested on dead or unavailable output"
+            );
+            surface.send_close();
             return;
         };
         let layer_surf = LayerSurface::new(surface, namespace.clone());
@@ -5475,5 +5481,340 @@ mod tests {
             Some(wa_dp2)
         );
         let _ = dp3;
+    }
+
+    fn encode_wl_string(buf: &mut Vec<u8>, s: &str) {
+        let len_with_nul = (s.len() + 1) as u32;
+        buf.extend_from_slice(&len_with_nul.to_ne_bytes());
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(0);
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+    }
+
+    fn push_wl_packet(buf: &mut Vec<u8>, obj: u32, op: u16, payload: &[u8]) {
+        let total = (8 + payload.len()) as u32;
+        buf.extend_from_slice(&obj.to_ne_bytes());
+        buf.extend_from_slice(&((total << 16) | (op as u32)).to_ne_bytes());
+        buf.extend_from_slice(payload);
+    }
+
+    fn decode_wl_string(payload: &[u8], off: usize) -> Option<(String, usize)> {
+        if off + 4 > payload.len() {
+            return None;
+        }
+        let len = u32::from_ne_bytes(payload[off..off + 4].try_into().ok()?) as usize;
+        let padded = (len + 3) & !3;
+        let start = off + 4;
+        if len == 0 || start + padded > payload.len() {
+            return None;
+        }
+        let s = std::str::from_utf8(&payload[start..start + len - 1]).ok()?.to_string();
+        Some((s, start + padded))
+    }
+
+    fn make_test_output(name: &str, x: i32, y: i32) -> Output {
+        use smithay::output::{Mode, PhysicalProperties, Subpixel};
+        let out = Output::new(
+            name.into(),
+            PhysicalProperties {
+                size: (600, 340).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Ringo".into(),
+                model: name.into(),
+            },
+        );
+        let mode = Mode {
+            size: (1920, 1080).into(),
+            refresh: 60_000,
+        };
+        out.change_current_state(Some(mode), None, None, Some((x, y).into()));
+        out.set_preferred(mode);
+        out
+    }
+
+    #[test]
+    fn output_disconnect_relocates_windows_and_cleans_pending_globals() {
+        use std::time::{Duration, Instant};
+
+        let (mut display, _el, mut state) = init_test_compositor();
+        // Configure HDMI-A-1 at (0,0) and DP-2 at (1920,0) primary.
+        state.remove_output_by_name("DP-2");
+        state.flush_pending_global_removals(Instant::now() + Duration::from_secs(10));
+        state.add_output(make_test_output("HDMI-A-1", 0, 0), (0, 0).into(), false);
+        state.add_output(make_test_output("DP-2", 1920, 0), (1920, 0).into(), true);
+
+        let mut client = TestWaylandClient::connect(&mut display, &mut state);
+        state.pointer_location = (2400.0, 400.0).into();
+        let (win_id, _tl) = client.create_mapped_toplevel(&mut display, &mut state, 800, 600);
+
+        {
+            let rw = state.windows.iter().find(|w| w.id == win_id).unwrap();
+            let meta = rw.meta.lock().unwrap();
+            assert_eq!(meta.monitor, "DP-2");
+            assert!(meta.last_rect.x >= 1920);
+        }
+
+        // Disconnect DP-2 while HDMI-A-1 stays online.
+        state.remove_output_by_name("DP-2");
+        assert!(!state.output_globals.contains_key("DP-2"));
+        assert_eq!(state.pending_global_removals.len(), 1);
+        state.reconcile_workspaces();
+        state.sync_windows_to_viewport();
+
+        let hdmi = state.output_by_name("HDMI-A-1").unwrap();
+        let hdmi_wa = state.output_workarea(&hdmi);
+        {
+            let rw = state.windows.iter().find(|w| w.id == win_id).unwrap().clone();
+            let meta = rw.meta.lock().unwrap();
+            assert_eq!(meta.monitor, "HDMI-A-1");
+            assert!(
+                meta.last_rect.x >= hdmi_wa.x
+                    && meta.last_rect.x + meta.last_rect.width <= hdmi_wa.x + hdmi_wa.width,
+                "window must relocate inside HDMI-A-1 workarea {:?}, got {:?}",
+                hdmi_wa,
+                meta.last_rect
+            );
+            let elem = state.space_window_for(&rw).unwrap();
+            let loc = state.space.element_location(&elem).unwrap();
+            assert!(
+                loc.x >= hdmi_wa.x && loc.x < hdmi_wa.x + hdmi_wa.width,
+                "space location {loc:?} must sit inside {hdmi_wa:?}"
+            );
+        }
+
+        // Disconnect remaining HDMI-A-1 (0 outputs) and place window far offscreen, then reconnect DP-2.
+        state.remove_output_by_name("HDMI-A-1");
+        assert_eq!(state.outputs.len(), 0);
+        {
+            let rw = state.windows.iter().find(|w| w.id == win_id).unwrap().clone();
+            rw.meta.lock().unwrap().last_rect = RectI32::new(5000, 4000, 800, 600);
+        }
+
+        state.add_output(make_test_output("DP-2", 0, 0), (0, 0).into(), true);
+        state.reconcile_workspaces();
+        state.ensure_windows_inside_outputs();
+
+        let dp2 = state.output_by_name("DP-2").unwrap();
+        let dp2_wa = state.output_workarea(&dp2);
+        {
+            let rw = state.windows.iter().find(|w| w.id == win_id).unwrap();
+            let meta = rw.meta.lock().unwrap();
+            assert_eq!(meta.monitor, "DP-2");
+            assert!(
+                meta.last_rect.x >= dp2_wa.x
+                    && meta.last_rect.x + meta.last_rect.width <= dp2_wa.x + dp2_wa.width,
+                "0->1 recovery must clamp off-screen window inside {dp2_wa:?}, got {:?}",
+                meta.last_rect
+            );
+        }
+
+        // Expired globals must be cleared once the grace delay elapses.
+        state.flush_pending_global_removals(Instant::now() + Duration::from_secs(10));
+        assert!(state.pending_global_removals.is_empty());
+    }
+
+    #[test]
+    fn output_disconnect_and_reconnect_removes_stale_wl_output_and_restores_layer_surfaces() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        let (mut display, _el, mut state) = init_test_compositor();
+        state.remove_output_by_name("DP-2");
+        state.flush_pending_global_removals(Instant::now() + Duration::from_secs(10));
+        state.add_output(make_test_output("HDMI-A-1", 0, 0), (0, 0).into(), false);
+        state.add_output(make_test_output("DP-2", 1920, 0), (1920, 0).into(), true);
+
+        let mut client = TestWaylandClient::connect(&mut display, &mut state);
+        let ls_mgr = client.bind_global(&mut display, &mut state, "zwlr_layer_shell_v1", 4);
+
+        // Drain registry globals (including events sent during connect & bind_global? connect
+        // already drained into drain_raw_events, so reconnect or send wl_display.get_registry to inspect live globals!).
+        let reg2 = client.next_id;
+        client.next_id += 1;
+        let mut reg_wire = Vec::new();
+        TestWaylandClient::push_msg(&mut reg_wire, 1, 1, &[reg2]); // wl_display.get_registry
+        client.sock.write_all(&reg_wire).expect("get_registry");
+        display.dispatch_clients(&mut state).expect("dispatch get_registry");
+        display.flush_clients().expect("flush get_registry");
+        let events = client.drain_raw_events();
+
+        let mut wl_output_globals: Vec<(u32, u32)> = Vec::new();
+        for (obj, op, payload) in &events {
+            if *obj == reg2 && *op == 0 && payload.len() >= 8 {
+                let name = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+                if let Some((iface, off)) = decode_wl_string(payload, 4) {
+                    if iface == "wl_output" && off + 4 <= payload.len() {
+                        let ver = u32::from_ne_bytes(payload[off..off + 4].try_into().unwrap());
+                        wl_output_globals.push((name, ver.min(4)));
+                    }
+                }
+            }
+        }
+        assert_eq!(wl_output_globals.len(), 2, "expected 2 wl_output globals: {wl_output_globals:?}");
+
+        // Bind both wl_output globals on reg2 and map each global name -> output connector name.
+        let mut bind_wire = Vec::new();
+        let mut bound_ids = Vec::new();
+        for &(gname, ver) in &wl_output_globals {
+            let oid = client.next_id;
+            client.next_id += 1;
+            TestWaylandClient::push_bind(&mut bind_wire, reg2, gname, "wl_output", ver, oid);
+            bound_ids.push((gname, oid));
+        }
+        client.sock.write_all(&bind_wire).expect("bind wl_outputs");
+        display.dispatch_clients(&mut state).expect("dispatch bind wl_outputs");
+        display.flush_clients().expect("flush bind wl_outputs");
+        let out_events = client.drain_raw_events();
+
+        let mut dp2_global_name = None;
+        let mut dp2_oid = None;
+        let mut hdmi_oid = None;
+        for (obj, op, payload) in &out_events {
+            if *op == 4 {
+                // wl_output.name(name: string)
+                if let Some((oname, _)) = decode_wl_string(payload, 0) {
+                    if let Some(&(gname, oid)) = bound_ids.iter().find(|(_, id)| id == obj) {
+                        if oname == "DP-2" {
+                            dp2_global_name = Some(gname);
+                            dp2_oid = Some(oid);
+                        } else if oname == "HDMI-A-1" {
+                            hdmi_oid = Some(oid);
+                        }
+                    }
+                }
+            }
+        }
+        let dp2_gname = dp2_global_name.expect("DP-2 wl_output global");
+        let dp2_oid = dp2_oid.expect("DP-2 bound wl_output");
+        let _hdmi_oid = hdmi_oid.expect("HDMI-A-1 bound wl_output");
+
+        let create_panel_on = |client: &mut TestWaylandClient,
+                               display: &mut smithay::reexports::wayland_server::Display<RingoState>,
+                               state: &mut RingoState,
+                               out_id: u32| -> (u32, Vec<(u32, u16, Vec<u8>)>) {
+            let surf_id = client.next_id;
+            let ls_id = client.next_id + 1;
+            client.next_id += 2;
+            let mut wire = Vec::new();
+            TestWaylandClient::push_msg(&mut wire, client.compositor_id, 0, &[surf_id]); // create_surface
+            let mut ls_payload = Vec::new();
+            ls_payload.extend_from_slice(&ls_id.to_ne_bytes());
+            ls_payload.extend_from_slice(&surf_id.to_ne_bytes());
+            ls_payload.extend_from_slice(&out_id.to_ne_bytes());
+            ls_payload.extend_from_slice(&2u32.to_ne_bytes()); // layer = Top
+            encode_wl_string(&mut ls_payload, "ringo-glass-panel");
+            push_wl_packet(&mut wire, ls_mgr, 0, &ls_payload); // get_layer_surface
+            TestWaylandClient::push_msg(&mut wire, ls_id, 0, &[1920, 32]); // set_size
+            TestWaylandClient::push_msg(&mut wire, surf_id, 6, &[]); // commit
+            client.sock.write_all(&wire).expect("create layer surface");
+            display.dispatch_clients(state).expect("dispatch layer surface");
+            display.flush_clients().expect("flush layer surface");
+            (ls_id, client.drain_raw_events())
+        };
+
+        // 1. Live DP-2 wl_output maps ringo-glass-panel cleanly and emits configure.
+        let (dp2_ls_id, ev_live) = create_panel_on(&mut client, &mut display, &mut state, dp2_oid);
+        assert!(
+            ev_live.iter().any(|(o, op, _)| *o == dp2_ls_id && *op == 0),
+            "expected configure on live DP-2 layer surface: {ev_live:?}"
+        );
+        assert!(
+            !ev_live.iter().any(|(o, op, _)| *o == dp2_ls_id && *op == 1),
+            "live DP-2 layer surface must not be closed: {ev_live:?}"
+        );
+        let dp2_out = state.output_by_name("DP-2").unwrap();
+        {
+            let map = smithay::desktop::layer_map_for_output(&dp2_out);
+            assert!(
+                map.layers().any(|l| l.namespace() == "ringo-glass-panel"),
+                "ringo-glass-panel should be mapped on DP-2"
+            );
+        }
+
+        // 2. Remove DP-2 -> client gets wl_registry.global_remove AND zwlr_layer_surface_v1.closed.
+        state.remove_output_by_name("DP-2");
+        display.dispatch_clients(&mut state).expect("dispatch dp2 remove");
+        display.flush_clients().expect("flush dp2 remove");
+        let ev_remove = client.drain_raw_events();
+        assert!(
+            ev_remove.iter().any(|(o, op, p)| {
+                *o == reg2 && *op == 1 && p.len() >= 4 && u32::from_ne_bytes(p[0..4].try_into().unwrap()) == dp2_gname
+            }),
+            "expected wl_registry.global_remove for DP-2 global {dp2_gname}: {ev_remove:?}"
+        );
+        assert!(
+            ev_remove.iter().any(|(o, op, _)| *o == dp2_ls_id && *op == 1),
+            "expected zwlr_layer_surface_v1.closed for disconnected DP-2 panel: {ev_remove:?}"
+        );
+
+        // 3. Creating a new layer surface on the stale dead DP-2 wl_output is rejected & closed.
+        let (stale_ls_id, ev_stale) = create_panel_on(&mut client, &mut display, &mut state, dp2_oid);
+        assert!(
+            ev_stale.iter().any(|(o, op, _)| *o == stale_ls_id && *op == 1),
+            "stale wl_output must receive zwlr_layer_surface_v1.closed: {ev_stale:?}"
+        );
+
+        // 4. Removing last output (0 outputs) causes output=0 layer surface request to receive closed.
+        state.remove_output_by_name("HDMI-A-1");
+        let (zero_ls_id, ev_zero) = create_panel_on(&mut client, &mut display, &mut state, 0);
+        assert!(
+            ev_zero.iter().any(|(o, op, _)| *o == zero_ls_id && *op == 1),
+            "0-output get_layer_surface must receive closed: {ev_zero:?}"
+        );
+
+        // 5. Reconnecting DP-2 announces a fresh wl_output global whose layer surface configures & maps cleanly.
+        state.add_output(make_test_output("DP-2", 0, 0), (0, 0).into(), true);
+        display.dispatch_clients(&mut state).expect("dispatch dp2 reconnect");
+        display.flush_clients().expect("flush dp2 reconnect");
+        let ev_reconn = client.drain_raw_events();
+        let mut new_dp2_global = None;
+        for (obj, op, payload) in &ev_reconn {
+            if *obj == reg2 && *op == 0 && payload.len() >= 8 {
+                let gname = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+                if let Some((iface, off)) = decode_wl_string(payload, 4) {
+                    if iface == "wl_output" && off + 4 <= payload.len() {
+                        let ver = u32::from_ne_bytes(payload[off..off + 4].try_into().unwrap());
+                        new_dp2_global = Some((gname, ver.min(4)));
+                    }
+                }
+            }
+        }
+        let (new_gname, new_ver) = new_dp2_global.expect("reconnected DP-2 must emit new wl_output global");
+        assert_ne!(new_gname, dp2_gname);
+
+        let new_dp2_oid = client.next_id;
+        client.next_id += 1;
+        let mut rebind_wire = Vec::new();
+        TestWaylandClient::push_bind(&mut rebind_wire, reg2, new_gname, "wl_output", new_ver, new_dp2_oid);
+        client.sock.write_all(&rebind_wire).expect("bind new DP-2");
+        display.dispatch_clients(&mut state).expect("dispatch bind new DP-2");
+        display.flush_clients().expect("flush bind new DP-2");
+        let ev_rebind = client.drain_raw_events();
+        assert!(
+            ev_rebind.iter().any(|(o, op, p)| {
+                *o == new_dp2_oid && *op == 4 && decode_wl_string(p, 0).map(|(s, _)| s == "DP-2").unwrap_or(false)
+            }),
+            "new wl_output must announce name DP-2: {ev_rebind:?}"
+        );
+
+        let (reconn_ls_id, ev_new_panel) = create_panel_on(&mut client, &mut display, &mut state, new_dp2_oid);
+        assert!(
+            ev_new_panel.iter().any(|(o, op, _)| *o == reconn_ls_id && *op == 0),
+            "reconnected DP-2 layer surface must configure cleanly: {ev_new_panel:?}"
+        );
+        assert!(
+            !ev_new_panel.iter().any(|(o, op, _)| *o == reconn_ls_id && *op == 1),
+            "reconnected DP-2 layer surface must not receive closed: {ev_new_panel:?}"
+        );
+        let new_dp2_out = state.output_by_name("DP-2").unwrap();
+        {
+            let map = smithay::desktop::layer_map_for_output(&new_dp2_out);
+            assert!(
+                map.layers().any(|l| l.namespace() == "ringo-glass-panel"),
+                "ringo-glass-panel must map onto reconnected DP-2"
+            );
+        }
     }
 }

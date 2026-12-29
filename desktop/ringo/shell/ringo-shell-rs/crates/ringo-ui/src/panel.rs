@@ -1193,6 +1193,13 @@ impl PanelWindow {
         self.logo_glyph.queue_draw();
         self.cc_glyph.queue_draw();
     }
+
+    pub fn is_bound_to(&self, monitor: &gdk::Monitor) -> bool {
+        self.window.monitor().as_ref() == Some(monitor)
+            && self.left_bar.monitor().as_ref() == Some(monitor)
+            && self.corner_win.monitor().as_ref() == Some(monitor)
+            && self.top_scroll_strip.monitor().as_ref() == Some(monitor)
+    }
 }
 
 fn widget_tree_has_css_class(root: &gtk::Widget, cls: &str) -> bool {

@@ -41,6 +41,20 @@ pub enum OverlayToggleAction {
     MoveToMonitor,
 }
 
+fn rebind_layer_window_monitor(window: &gtk::ApplicationWindow, monitor: &gdk::Monitor) -> bool {
+    if window.monitor().as_ref() == Some(monitor) {
+        return false;
+    }
+    if window.is_visible() {
+        window.set_visible(false);
+        window.set_monitor(Some(monitor));
+        window.set_visible(true);
+    } else {
+        window.set_monitor(Some(monitor));
+    }
+    true
+}
+
 pub fn plan_overlay_toggle(
     is_visible: bool,
     current_monitor: Option<&str>,
@@ -703,16 +717,14 @@ impl ControlCenter {
 
     pub fn clear_monitor(&self) {
         *self.monitor_name.borrow_mut() = None;
+        self.window.set_monitor(None);
     }
 
     pub fn set_monitor(&self, monitor: &gdk::Monitor, mon_name: &str, mon_w: i32, mon_h: i32) {
         let name_changed = self.monitor_name.borrow().as_deref() != Some(mon_name);
-        let mon_changed = self.window.monitor().as_ref() != Some(monitor);
+        let mon_changed = rebind_layer_window_monitor(&self.window, monitor);
         let new_dims = (mon_w.max(1) as f64, mon_h.max(1) as f64);
         let dims_changed = self.mon_dims.get() != new_dims;
-        if name_changed || mon_changed {
-            self.window.set_monitor(Some(monitor));
-        }
         if name_changed {
             *self.monitor_name.borrow_mut() = Some(mon_name.to_string());
         }
@@ -1168,6 +1180,12 @@ impl NotificationCenter {
 
     pub fn clear_monitor(&self) {
         *self.monitor_name.borrow_mut() = None;
+        self.window.set_monitor(None);
+    }
+
+    pub fn clear_banner_monitor(&self) {
+        self.banner_window.set_visible(false);
+        self.banner_window.set_monitor(None);
     }
 
     pub fn banner_monitor(&self) -> Option<gdk::Monitor> {
@@ -1176,12 +1194,9 @@ impl NotificationCenter {
 
     pub fn set_monitor(&self, monitor: &gdk::Monitor, mon_name: &str, mon_w: i32, mon_h: i32) {
         let name_changed = self.monitor_name.borrow().as_deref() != Some(mon_name);
-        let mon_changed = self.window.monitor().as_ref() != Some(monitor);
+        let mon_changed = rebind_layer_window_monitor(&self.window, monitor);
         let new_dims = (mon_w.max(1) as f64, mon_h.max(1) as f64);
         let dims_changed = self.mon_dims.get() != new_dims;
-        if name_changed || mon_changed {
-            self.window.set_monitor(Some(monitor));
-        }
         if name_changed {
             *self.monitor_name.borrow_mut() = Some(mon_name.to_string());
         }
@@ -1194,12 +1209,9 @@ impl NotificationCenter {
     }
 
     pub fn set_banner_monitor(&self, monitor: &gdk::Monitor, mon_w: i32, mon_h: i32) {
-        let mon_changed = self.banner_window.monitor().as_ref() != Some(monitor);
+        let mon_changed = rebind_layer_window_monitor(&self.banner_window, monitor);
         let new_dims = (mon_w.max(1) as f64, mon_h.max(1) as f64);
         let dims_changed = self.banner_mon_dims.get() != new_dims;
-        if mon_changed {
-            self.banner_window.set_monitor(Some(monitor));
-        }
         if dims_changed {
             self.banner_mon_dims.set(new_dims);
         }
@@ -1664,10 +1676,21 @@ impl OsdOverlay {
         }
     }
 
+    pub fn clear_monitor(&self) {
+        self.window.set_visible(false);
+        self.window.set_monitor(None);
+    }
+
     pub fn set_monitor(&self, monitor: &gdk::Monitor, mon_w: i32, mon_h: i32) {
-        self.window.set_monitor(Some(monitor));
-        self.mon_dims.set((mon_w.max(1) as f64, mon_h.max(1) as f64));
-        self.backdrop.queue_draw();
+        let mon_changed = rebind_layer_window_monitor(&self.window, monitor);
+        let new_dims = (mon_w.max(1) as f64, mon_h.max(1) as f64);
+        let dims_changed = self.mon_dims.get() != new_dims;
+        if dims_changed {
+            self.mon_dims.set(new_dims);
+        }
+        if mon_changed || dims_changed {
+            self.backdrop.queue_draw();
+        }
     }
 
     pub fn refresh_backdrop(&self) {
@@ -1828,10 +1851,21 @@ impl SystemDialog {
         }
     }
 
+    pub fn clear_monitor(&self) {
+        self.window.set_visible(false);
+        self.window.set_monitor(None);
+    }
+
     pub fn set_monitor(&self, monitor: &gdk::Monitor, mon_w: i32, mon_h: i32) {
-        self.window.set_monitor(Some(monitor));
-        self.mon_dims.set((mon_w.max(1) as f64, mon_h.max(1) as f64));
-        self.backdrop.queue_draw();
+        let mon_changed = rebind_layer_window_monitor(&self.window, monitor);
+        let new_dims = (mon_w.max(1) as f64, mon_h.max(1) as f64);
+        let dims_changed = self.mon_dims.get() != new_dims;
+        if dims_changed {
+            self.mon_dims.set(new_dims);
+        }
+        if mon_changed || dims_changed {
+            self.backdrop.queue_draw();
+        }
     }
 
     pub fn refresh_backdrop(&self) {

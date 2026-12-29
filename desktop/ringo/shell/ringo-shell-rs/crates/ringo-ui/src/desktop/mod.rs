@@ -669,6 +669,7 @@ impl DesktopManager {
     }
 
     pub fn detach_monitor(&self, monitor_name: &str) {
+        self.close_menu();
         self.inner.hosts.borrow_mut().remove(monitor_name);
     }
 
