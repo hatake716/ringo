@@ -72,6 +72,23 @@ case "${1:-system}" in
     run_package_update "$@"
     exit $?
     ;;
+  ai)
+    shift
+    if [[ "${1:-}" == "--check" ]]; then
+      shift
+      if [[ $# -ne 0 ]]; then
+        echo "ai --check は追加引数を取りません。" >&2
+        exit 2
+      fi
+      run_package_update check
+    elif [[ $# -eq 0 ]]; then
+      run_package_update update --all --build
+    else
+      echo "使い方: ./update.sh ai [--check]" >&2
+      exit 2
+    fi
+    exit $?
+    ;;
   publish-cache)
     shift
     if [[ ! -f public-sync/publish-nix-cache.py ]]; then
@@ -200,6 +217,7 @@ EOF
   ./update.sh                           Ringo 独自パッケージ/カーネル同期・OS/HM・Flatpak 更新と全体ビルド
   ./update.sh system                    同上 (switch は別途実行)
   ./update.sh update-kernel [opts]      linux-ringo 最新版確認/適用/ビルド確認 (--check/--version/--track/--update-nixpkgs-kernel/--publish)
+  ./update.sh ai [--check]              AI アプリ 6 本の最新版確認 / 一括更新＆ビルド確認
   ./update.sh packages sync-ringo       GitHub (hatake716/ringo) から Ringo 独自パッケージ群を同期
   ./update.sh packages list             独自パッケージと更新方法の一覧
   ./update.sh packages check            自動更新対象の候補を並列確認

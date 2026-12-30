@@ -11,7 +11,7 @@ use url::Url;
 use crate::http::{UpstreamFetcher, DEFAULT_BINARY_LIMIT};
 use crate::model::{
     entry_str, https_url, https_url_from_value, is_valid_version_str, sri_from_hex, version_key,
-    Candidate, PackageEntry, UpdateConfig, UpdateError,
+    Candidate, PackageEntry, PrimaryRuntimeCandidate, UpdateConfig, UpdateError,
 };
 
 fn stanza_split_regex() -> &'static Regex {
@@ -102,6 +102,8 @@ pub fn github_candidate(
             version: version.to_string(),
             url,
             hash,
+            build_id: None,
+            primary_runtime: None,
         };
         match &best {
             Some((best_key, _)) if &key <= best_key => {}
@@ -175,6 +177,8 @@ pub fn apt_candidate(
             version: version.to_string(),
             url,
             hash: Some(hash),
+            build_id: None,
+            primary_runtime: None,
         };
         match &best {
             Some((best_key, _)) if &key <= best_key => {}
@@ -222,6 +226,113 @@ pub async fn android_cli_candidate(
         version,
         url,
         hash: Some(hash),
+        build_id: None,
+        primary_runtime: None,
+    })
+}
+
+fn unquote_yaml_scalar(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+pub fn parse_antigravity_hub_manifest(text: &str) -> Result<(String, String), UpdateError> {
+    let mut version: Option<String> = None;
+    let mut first_file_url: Option<String> = None;
+    let mut in_files = false;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let is_indented = line.starts_with(' ') || line.starts_with('\t');
+        if !is_indented {
+            in_files = false;
+            if let Some(rest) = trimmed.strip_prefix("version:") {
+                let v = unquote_yaml_scalar(rest);
+                version_key(v)?;
+                version = Some(v.to_string());
+            } else if trimmed == "files:" {
+                in_files = true;
+            }
+            continue;
+        }
+        if in_files && first_file_url.is_none() {
+            let item = trimmed.strip_prefix('-').map(str::trim).unwrap_or(trimmed);
+            if let Some(rest) = item.strip_prefix("url:") {
+                let u = unquote_yaml_scalar(rest);
+                https_url(u)?;
+                first_file_url = Some(u.to_string());
+            }
+        }
+    }
+
+    let version = version.ok_or_else(|| {
+        UpdateError::new("Antigravity Hub YAML manifest missing valid version")
+    })?;
+    let file_url = first_file_url.ok_or_else(|| {
+        UpdateError::new("Antigravity Hub YAML manifest missing files[].url")
+    })?;
+    let parsed = Url::parse(&file_url)
+        .map_err(|_| UpdateError::new("Invalid Antigravity Hub YAML file URL"))?;
+    let ver_prefix = format!("{version}-");
+    let build_id = parsed
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .find_map(|seg| seg.strip_prefix(&ver_prefix))
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| {
+            UpdateError::new("Antigravity Hub YAML manifest URL missing numeric buildId")
+        })?
+        .to_string();
+    Ok((version, build_id))
+}
+
+async fn resolve_chatgpt_primary_runtime(
+    manifest_url: &str,
+    fetcher: &dyn UpstreamFetcher,
+) -> Result<PrimaryRuntimeCandidate, UpdateError> {
+    let body = fetcher.fetch_text(manifest_url).await?;
+    let data: Value = serde_json::from_str(&body)?;
+    let Some(obj) = data.as_object() else {
+        return Err(UpdateError::new(
+            "Expected ChatGPT primary runtime manifest object",
+        ));
+    };
+    let version = obj
+        .get("bundleVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    version_key(version)?;
+    let url = https_url_from_value(obj.get("archiveUrl"))?;
+    let format_ok = match obj.get("format").and_then(Value::as_str) {
+        Some(fmt) => matches!(fmt.to_ascii_lowercase().as_str(), "tar.xz" | "tar.gz"),
+        None => url.ends_with(".tar.xz") || url.ends_with(".tar.gz"),
+    };
+    if !format_ok {
+        return Err(UpdateError::new(
+            "Unsupported ChatGPT primary runtime archive format",
+        ));
+    }
+    let sha256_hex = obj
+        .get("archiveSha256")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let hash = sri_from_hex(sha256_hex, "sha256")?;
+    Ok(PrimaryRuntimeCandidate {
+        version: version.to_string(),
+        url,
+        hash: Some(hash),
     })
 }
 
@@ -253,6 +364,17 @@ pub async fn resolve_candidate(
             let body = fetcher.fetch_text(index).await?;
             apt_candidate(&body, entry, wanted)
         }
+        "chatgpt-apt" => {
+            let index = entry_str(entry, "index").unwrap_or("");
+            let pr_manifest = entry_str(entry, "primaryRuntimeManifest").unwrap_or("");
+            let (body, pr) = tokio::try_join!(
+                fetcher.fetch_text(index),
+                resolve_chatgpt_primary_runtime(pr_manifest, fetcher),
+            )?;
+            let mut candidate = apt_candidate(&body, entry, wanted)?;
+            candidate.primary_runtime = Some(pr);
+            Ok(candidate)
+        }
         "claude-code" => {
             let version = match wanted {
                 Some(w) => w.to_string(),
@@ -262,16 +384,37 @@ pub async fn resolve_candidate(
                 }
             };
             version_key(&version)?;
-            let base = entry_str(entry, "baseUrl").unwrap_or("");
-            let url = https_url(&format!(
-                "{}/{version}/linux-x64/claude.zst",
-                base.trim_end_matches('/')
-            ))?
-            .to_string();
+            let base = entry_str(entry, "baseUrl").unwrap_or("").trim_end_matches('/');
+            let url = https_url(&format!("{base}/{version}/linux-x64/claude.zst"))?.to_string();
+            let hash = if let Some(manifest_file) = entry_str(entry, "manifestFile") {
+                let manifest_url_raw = format!(
+                    "{base}/{version}/{}",
+                    manifest_file.trim_start_matches('/')
+                );
+                let manifest_url = https_url(&manifest_url_raw)?;
+                let body = fetcher.fetch_text(manifest_url).await?;
+                let data: Value = serde_json::from_str(&body)?;
+                let plat = data
+                    .pointer("/platforms/linux-x64")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| UpdateError::new("Claude manifest missing platforms.linux-x64"))?;
+                if plat.get("binary").and_then(Value::as_str) != Some("claude.zst") {
+                    return Err(UpdateError::new("Claude manifest binary mismatch"));
+                }
+                let checksum = plat
+                    .get("checksum")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| UpdateError::new("Claude manifest missing checksum"))?;
+                Some(sri_from_hex(checksum, "sha256")?)
+            } else {
+                None
+            };
             Ok(Candidate {
                 version,
                 url,
-                hash: None,
+                hash,
+                build_id: None,
+                primary_runtime: None,
             })
         }
         "antigravity" => {
@@ -295,6 +438,62 @@ pub async fn resolve_candidate(
                 version: version.to_string(),
                 url,
                 hash: Some(hash),
+                build_id: None,
+                primary_runtime: None,
+            })
+        }
+        "antigravity-hub" => {
+            let manifest_url = entry_str(entry, "manifest").unwrap_or("");
+            let body = fetcher.fetch_text(manifest_url).await?;
+            let (version, build_id) = parse_antigravity_hub_manifest(&body)?;
+            if wanted.is_some_and(|w| w != version) {
+                return Err(UpdateError::new(
+                    "Antigravity Hub manifest only supplies its current version",
+                ));
+            }
+            let base = entry_str(entry, "baseUrl").unwrap_or("").trim_end_matches('/');
+            let asset = entry_str(entry, "asset").unwrap_or("").trim_start_matches('/');
+            let url = https_url(&format!("{base}/{version}-{build_id}/{asset}"))?.to_string();
+            Ok(Candidate {
+                version,
+                url,
+                hash: None,
+                build_id: Some(build_id),
+                primary_runtime: None,
+            })
+        }
+        "antigravity-cli" => {
+            let version = match wanted {
+                Some(w) => w.to_string(),
+                None => {
+                    let latest = entry_str(entry, "latest").unwrap_or("");
+                    fetcher.fetch_text(latest).await?.trim().to_string()
+                }
+            };
+            version_key(&version)?;
+            let base = entry_str(entry, "baseUrl").unwrap_or("").trim_end_matches('/');
+            let platform = entry_str(entry, "platform").unwrap_or("");
+            let manifest_url_raw = format!("{base}/{version}/manifest.json");
+            let manifest_url = https_url(&manifest_url_raw)?;
+            let body = fetcher.fetch_text(manifest_url).await?;
+            let manifest: Value = serde_json::from_str(&body)?;
+            let plat = manifest
+                .get("platforms")
+                .and_then(Value::as_object)
+                .and_then(|m| m.get(platform))
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    UpdateError::new(format!("Antigravity CLI manifest missing platform {platform}"))
+                })?;
+            let url = https_url_from_value(plat.get("url"))?;
+            let sha512 = plat.get("sha512").and_then(Value::as_str).unwrap_or("");
+            let hash = sri_from_hex(sha512, "sha512")?;
+            Ok(Candidate {
+                version,
+                url,
+                hash: Some(hash),
+                build_id: None,
+                primary_runtime: None,
             })
         }
         "android-cli" => android_cli_candidate(entry, wanted, fetcher).await,

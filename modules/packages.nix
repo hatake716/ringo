@@ -19,60 +19,55 @@ let
   periph = sp.features.peripheralsAndCooling;
   periphCfg = sp.settings.peripheralsAndCooling;
 
-  chromiumBrowser = pkgs.symlinkJoin {
-    name = "chromium-${pkgs.chromium.version}";
-    paths = [ pkgs.chromium ];
-    nativeBuildInputs = [ pkgs.makeShellWrapper ];
-    postBuild = ''
-      rm "$out/bin/chromium" "$out/bin/chromium-browser"
-      makeShellWrapper ${pkgs.chromium}/bin/chromium "$out/bin/chromium" \
-        ${lib.concatStringsSep " \\\n        " (
-          lib.optional pinDisplayNode ''--run 'node=${displayNode}; if [ -c "$node" ]; then set -- "--render-node-override=$node" "$@"; fi' ''
-          ++ [
-            ''--add-flags "${chromiumSmoothGpuFlags}"''
-            ''--add-flags "\''${NIXOS_OZONE_WL:+\''${WAYLAND_DISPLAY:+--enable-wayland-ime=true}}"''
-          ]
-        )}
-      ln -s chromium "$out/bin/chromium-browser"
-    '';
-    meta = pkgs.chromium.meta;
+  wrapRingoElectronApp =
+    {
+      pkg,
+      name ? "${pkg.pname}-${pkg.version}",
+      binName,
+      extraAliases ? [ ],
+      extraPath ? [ ],
+      postWrap ? "",
+    }:
+    pkgs.symlinkJoin {
+      inherit name;
+      paths = [ pkg ];
+      nativeBuildInputs = [ pkgs.makeShellWrapper ];
+      postBuild = ''
+        rm "$out/bin/${binName}"
+        ${lib.concatMapStringsSep "\n" (alias: ''rm -f "$out/bin/${alias}"'') extraAliases}
+        makeShellWrapper ${pkg}/bin/${binName} "$out/bin/${binName}" \
+          ${lib.concatStringsSep " \\\n        " (
+            lib.optional pinDisplayNode ''--run 'node=${displayNode}; if [ -c "$node" ]; then set -- "--render-node-override=$node" "$@"; fi' ''
+            ++ lib.optional (extraPath != [ ]) "--suffix PATH : ${lib.makeBinPath extraPath}"
+            ++ [
+              ''--add-flags "${chromiumSmoothGpuFlags}"''
+              ''--add-flags "\''${NIXOS_OZONE_WL:+\''${WAYLAND_DISPLAY:+--enable-wayland-ime=true}}"''
+            ]
+          )}
+        ${lib.concatMapStringsSep "\n" (alias: ''ln -s ${binName} "$out/bin/${alias}"'') extraAliases}
+        ${postWrap}
+      '';
+      meta = pkg.meta;
+    };
+
+  chromiumBrowser = wrapRingoElectronApp {
+    pkg = pkgs.chromium;
+    binName = "chromium";
+    extraAliases = [ "chromium-browser" ];
   };
 
-  antigravityHub = pkgs.symlinkJoin {
-    name = "antigravity-hub-${pkgs.antigravity-hub.version}";
-    paths = [ pkgs.antigravity-hub ];
-    nativeBuildInputs = [ pkgs.makeShellWrapper ];
-    postBuild = ''
-      rm "$out/bin/antigravity"
-      makeShellWrapper ${pkgs.antigravity-hub}/bin/antigravity "$out/bin/antigravity" \
-        ${lib.concatStringsSep " \\\n        " (
-          lib.optional pinDisplayNode ''--run 'node=${displayNode}; if [ -c "$node" ]; then set -- "--render-node-override=$node" "$@"; fi' ''
-          ++ [
-            "--suffix PATH : ${lib.makeBinPath [ pkgs.xdg-utils pkgs.git pkgs.bubblewrap ]}"
-            ''--add-flags "${chromiumSmoothGpuFlags}"''
-            ''--add-flags "\''${NIXOS_OZONE_WL:+\''${WAYLAND_DISPLAY:+--enable-wayland-ime=true}}"''
-          ]
-        )}
-      ln -s antigravity "$out/bin/antigravity-desktop"
-    '';
-    meta = pkgs.antigravity-hub.meta;
+  antigravityHub = wrapRingoElectronApp {
+    pkg = pkgs.antigravity-hub;
+    binName = "antigravity";
+    extraAliases = [ "antigravity-desktop" ];
+    extraPath = [ pkgs.xdg-utils pkgs.git pkgs.bubblewrap ];
   };
 
-  chatgptDesktop = pkgs.symlinkJoin {
-    name = "chatgpt-${pkgs.chatgpt.version}";
-    paths = [ pkgs.chatgpt ];
-    nativeBuildInputs = [ pkgs.makeShellWrapper ];
-    postBuild = ''
-      rm "$out/bin/chatgpt"
-      makeShellWrapper ${pkgs.chatgpt}/bin/chatgpt "$out/bin/chatgpt" \
-        ${lib.concatStringsSep " \\\n        " (
-          lib.optional pinDisplayNode ''--run 'node=${displayNode}; if [ -c "$node" ]; then set -- "--render-node-override=$node" "$@"; fi' ''
-          ++ [
-            ''--add-flags "${chromiumSmoothGpuFlags}"''
-            ''--add-flags "\''${NIXOS_OZONE_WL:+\''${WAYLAND_DISPLAY:+--enable-wayland-ime=true}}"''
-          ]
-        )}
-      ln -s chatgpt "$out/bin/codex-desktop"
+  chatgptDesktop = wrapRingoElectronApp {
+    pkg = pkgs.chatgpt;
+    binName = "chatgpt";
+    extraAliases = [ "codex-desktop" ];
+    postWrap = ''
       # ChatGPT デスクトップの MimeType から一般 http/https を除外し、
       # システム設定「アプリケーション → Web ブラウザ」候補への誤混入を防ぐ。
       if [ -f "$out/share/applications/chatgpt.desktop" ]; then
@@ -82,7 +77,11 @@ let
           > "$out/share/applications/chatgpt.desktop"
       fi
     '';
-    meta = pkgs.chatgpt.meta;
+  };
+
+  claudeDesktop = wrapRingoElectronApp {
+    pkg = pkgs.localPackages.claude-desktop;
+    binName = "claude-desktop";
   };
 
   # PATH に mesa-overlay-control.py / mesa-screenshot-control.py だけを出す
@@ -110,7 +109,7 @@ in
       claude-code
       antigravity-cli
       chatgptDesktop
-      localPackages.claude-desktop
+      claudeDesktop
       antigravityHub
       clipcat
       fastfetch

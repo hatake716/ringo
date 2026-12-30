@@ -126,4 +126,34 @@ in
       final.localPackages.gamemode-ringo
     else
       prev.gamemode;
+
+  antigravity-cli =
+    if prev ? antigravity-cli then
+      final.localPackages.antigravity-cli
+    else
+      prev.antigravity-cli;
+
+  antigravity-hub =
+    if prev ? antigravity-hub then
+      final.localPackages.antigravity-hub
+    else
+      prev.antigravity-hub;
+
+  chatgpt =
+    if prev ? chatgpt then
+      final.localPackages.chatgpt
+    else
+      prev.chatgpt;
+
+  claude-code =
+    if prev ? claude-code then
+      final.localPackages.claude-code
+    else
+      prev.claude-code;
+
+  codex =
+    if prev ? codex then
+      final.localPackages.codex
+    else
+      prev.codex;
 }

@@ -1,7 +1,39 @@
 {
+  "antigravity-cli": {
+    "hash": "sha512-wJS8JvKOX+GAitncaDYssePTuqAt28dDHaha7naiQIh1Vss09BKBDMlThRsy5cuWZwE3ldV0sbz7tjfIn0nJag==",
+    "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.6-5246849309868032/linux-x64/cli_linux_x64.tar.gz",
+    "version": "1.6.6"
+  },
+  "antigravity-hub": {
+    "buildId": "4643048328658944",
+    "hash": "sha256-Ku1ZvFvoxQ32s7dQC6ebhz3M132AhgbofOVPGXHM5Eo=",
+    "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.43.1-4643048328658944/linux-x64/Antigravity.tar.gz",
+    "version": "2.43.1"
+  },
+  "chatgpt": {
+    "hash": "sha256-G1G9SEyiwUj9e+4fECVNzpV1DcjIhT1uiqnBAHK26Qs=",
+    "primaryRuntime": {
+      "hash": "sha256-P8p214mAn7wbeQcVRMbvj8LLUZkVUV20roSj4BuyUak=",
+      "url": "https://persistent.oaistatic.com/codex-primary-runtime/26.1221.11919/codex-primary-runtime-linux-x64-26.1221.11919.tar.xz",
+      "version": "26.1221.11919"
+    },
+    "url": "https://persistent.oaistatic.com/codex-app-prod/linux/deb/pool/main/c/chatgpt/chatgpt_26.1218.102019_amd64.deb",
+    "version": "26.1218.102019"
+  },
+  "claude-code": {
+    "checksum": "b6c7bb2d1f4e027908d26d995486368c4e28b394a9f2534d3dadfbc1660b3612",
+    "hash": "sha256-tse7LR9OAnkI0m2ZVIY2jE4os5Sp8lNNPa37wWYLNhI=",
+    "url": "https://downloads.claude.ai/claude-code-releases/2.1.358/linux-x64/claude.zst",
+    "version": "2.1.358"
+  },
   "claude-desktop": {
     "hash": "sha256-DJz/qqGj0PjlK5UDUe65M48RCmfr8qLf7bAXrtBaK2E=",
     "url": "https://downloads.claude.ai/claude-desktop/apt/stable/pool/main/c/claude-desktop/claude-desktop_20.10192.1_amd64.deb",
     "version": "20.10192.1"
+  },
+  "codex": {
+    "hash": "sha256-LLi8w5KrfVoY52e71zUPvYjUma2iXWunuq8z3BC3DLI=",
+    "url": "https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-package-x86_64-unknown-linux-musl.tar.gz",
+    "version": "0.180.0"
   }
 }

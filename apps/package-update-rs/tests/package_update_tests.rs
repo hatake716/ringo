@@ -8,12 +8,14 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use package_update::adapters::{apt_candidate, github_candidate, resolve_candidate};
+use package_update::adapters::{
+    apt_candidate, github_candidate, parse_antigravity_hub_manifest, resolve_candidate,
+};
 use package_update::cli::{parse_args, Command, ParseOutcome};
 use package_update::http::UpstreamFetcher;
 use package_update::model::{
-    decode_sri, https_url, sri_from_hex, version_key, Candidate, PackageEntry, SourceLock,
-    SourceStatus, UpdateError,
+    decode_sri, https_url, sri_from_hex, version_key, Candidate, PackageEntry,
+    PrimaryRuntimeCandidate, PrimaryRuntimeLock, SourceLock, SourceStatus, UpdateError,
 };
 use package_update::repo::{
     build_packages, flake_diff, inventory, load_metadata, package_rows, prefetch, source_status,
@@ -179,8 +181,10 @@ impl RepoFixture {
             sources_json.insert(
                 name.to_string(),
                 SourceLock {
+                    build_id: None,
                     checksum: None,
                     hash: SHA256.to_string(),
+                    primary_runtime: None,
                     url: URL.to_string(),
                     version: "1.0".to_string(),
                 },
@@ -294,6 +298,8 @@ fn apt_selects_package_architecture_and_numeric_latest() {
             version: "1.10".to_string(),
             url: "https://example.com/apt/pool/1.10.deb".to_string(),
             hash: Some(SHA256.to_string()),
+            build_id: None,
+            primary_runtime: None,
         }
     );
     assert_eq!(apt_candidate(&text, &entry, Some("1.9")).unwrap().version, "1.9");
@@ -344,6 +350,8 @@ async fn claude_check_only_reads_latest_and_uses_zst() {
             version: "2.1.3".to_string(),
             url: "https://example.com/releases/2.1.3/linux-x64/claude.zst".to_string(),
             hash: None,
+            build_id: None,
+            primary_runtime: None,
         }
     );
 }
@@ -455,6 +463,8 @@ fn prefetch_claude_uses_compressed_hash_and_rejects_wrong_hash() {
         version: "2.1.3".to_string(),
         url: "https://example.com/2.1.3/linux-x64/claude.zst".to_string(),
         hash: None,
+        build_id: None,
+        primary_runtime: None,
     };
     let entry: PackageEntry = json!({ "adapter": "claude-code" })
         .as_object()
@@ -472,6 +482,8 @@ fn prefetch_claude_uses_compressed_hash_and_rejects_wrong_hash() {
         version: "1".to_string(),
         url: URL.to_string(),
         hash: Some(sha512_zeros()),
+        build_id: None,
+        primary_runtime: None,
     };
     assert!(prefetch(&wrong, &entry_github(), &runner).is_err());
 }
@@ -501,8 +513,10 @@ fn https_version_and_hash_validation() {
 #[test]
 fn same_version_changed_digest_fails() {
     let current = SourceLock {
+        build_id: None,
         checksum: None,
         hash: SHA256.to_string(),
+        primary_runtime: None,
         url: URL.to_string(),
         version: "1".to_string(),
     };
@@ -513,6 +527,8 @@ fn same_version_changed_digest_fails() {
                 version: "1".to_string(),
                 url: URL.to_string(),
                 hash: None,
+                build_id: None,
+                primary_runtime: None,
             }
         )
         .unwrap(),
@@ -524,6 +540,8 @@ fn same_version_changed_digest_fails() {
             version: "1".to_string(),
             url: URL.to_string(),
             hash: Some(sha512_zeros()),
+            build_id: None,
+            primary_runtime: None,
         }
     )
     .is_err());
@@ -813,8 +831,10 @@ fn adapter_urls_and_malformed_lock_validated_offline() {
     src3.insert(
         "one".to_string(),
         SourceLock {
+            build_id: None,
             checksum: Some("ff".repeat(32)),
             hash: SHA256.to_string(),
+            primary_runtime: None,
             url: "https://example.com/2.1.3/linux-x64/claude.zst".to_string(),
             version: "2.1.3".to_string(),
         },
@@ -905,4 +925,212 @@ async fn update_all_sources_validates_updates_newer_and_skips_older() {
         ),
         _ => panic!("expected parsed update --all"),
     }
+}
+
+#[tokio::test]
+async fn claude_code_with_manifest_file_verifies_checksum() {
+    let entry: PackageEntry = json!({
+        "adapter": "claude-code",
+        "latest": "https://example.com/latest",
+        "baseUrl": "https://example.com/releases",
+        "manifestFile": "manifest.zst.json"
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let manifest = json!({
+        "version": "2.1.360",
+        "platforms": {
+            "linux-x64": {
+                "binary": "claude.zst",
+                "checksum": "00".repeat(32)
+            }
+        }
+    })
+    .to_string();
+    let fetcher = MockFetcher::from_texts(vec![Ok("2.1.360\n".to_string()), Ok(manifest)]);
+    let res = resolve_candidate(&entry, None, fetcher.as_ref()).await.unwrap();
+    assert_eq!(res.version, "2.1.360");
+    assert_eq!(res.hash.as_deref(), Some(SHA256));
+    assert_eq!(
+        fetcher.calls(),
+        vec![
+            "https://example.com/latest",
+            "https://example.com/releases/2.1.360/manifest.zst.json"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn antigravity_hub_yaml_parses_build_id_and_rejects_malformed() {
+    let entry: PackageEntry = json!({
+        "adapter": "antigravity-hub",
+        "manifest": "https://example.com/manifest/latest-x64-linux.yml",
+        "baseUrl": "https://example.com/hub",
+        "asset": "linux-x64/Antigravity.tar.gz"
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let yml = "\
+version: '2.43.1'
+files:
+  - url: https://example.com/hub/2.43.1-4643048328658944/linux-x64/Antigravity.AppImage
+    sha512: deadbeef
+path: Antigravity.AppImage
+";
+    let fetcher = MockFetcher::from_texts(vec![Ok(yml.to_string()), Ok(yml.to_string())]);
+    let cand = resolve_candidate(&entry, None, fetcher.as_ref()).await.unwrap();
+    assert_eq!(cand.version, "2.43.1");
+    assert_eq!(cand.build_id.as_deref(), Some("4643048328658944"));
+    assert_eq!(
+        cand.url,
+        "https://example.com/hub/2.43.1-4643048328658944/linux-x64/Antigravity.tar.gz"
+    );
+    assert!(cand.hash.is_none());
+
+    assert!(resolve_candidate(&entry, Some("2.42.0"), fetcher.as_ref())
+        .await
+        .is_err());
+    assert!(parse_antigravity_hub_manifest("version: 2.43.1\n").is_err());
+    assert!(parse_antigravity_hub_manifest(
+        "version: 2.43.1\nfiles:\n  - url: https://example.com/hub/2.43.1-notdigits/a.AppImage\n"
+    )
+    .is_err());
+}
+
+#[tokio::test]
+async fn antigravity_cli_manifest_and_sha512() {
+    let entry: PackageEntry = json!({
+        "adapter": "antigravity-cli",
+        "latest": "https://example.com/cli/latest",
+        "baseUrl": "https://example.com/cli",
+        "platform": "linux-x64"
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let manifest = json!({
+        "version": "1.6.6",
+        "platforms": {
+            "linux-x64": {
+                "url": "https://example.com/cli/1.6.6-524/linux-x64/cli_linux_x64.tar.gz",
+                "sha512": "00".repeat(64)
+            }
+        }
+    })
+    .to_string();
+    let fetcher = MockFetcher::from_texts(vec![Ok("1.6.6\n".to_string()), Ok(manifest)]);
+    let cand = resolve_candidate(&entry, None, fetcher.as_ref()).await.unwrap();
+    assert_eq!(cand.version, "1.6.6");
+    assert_eq!(cand.hash.as_deref(), Some(sha512_zeros().as_str()));
+    assert_eq!(
+        fetcher.calls(),
+        vec![
+            "https://example.com/cli/latest",
+            "https://example.com/cli/1.6.6/manifest.json"
+        ]
+    );
+
+    let bad_fetcher = MockFetcher::from_texts(vec![
+        Ok("1.6.6\n".to_string()),
+        Ok(json!({ "version": "1.6.6", "platforms": {} }).to_string()),
+    ]);
+    assert!(resolve_candidate(&entry, None, bad_fetcher.as_ref())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn chatgpt_apt_tracks_primary_runtime_updates_and_rejects_bad_format() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let fix = RepoFixture::new();
+    let mut cfg = fix.config_json.clone();
+    cfg["packages"]["one"] = json!({
+        "kind": "release",
+        "adapter": "chatgpt-apt",
+        "index": "https://example.com/apt/Packages.gz",
+        "baseUrl": "https://example.com/apt/",
+        "package": "chatgpt",
+        "architecture": "amd64",
+        "primaryRuntimeManifest": "https://example.com/runtime/LATEST.json"
+    });
+    fs::write(
+        fix.root.join("pkgs/update-config.json"),
+        serde_json::to_vec(&cfg).unwrap(),
+    )
+    .unwrap();
+    let mut src = fix.sources_json.clone();
+    src.insert(
+        "one".to_string(),
+        SourceLock {
+            build_id: None,
+            checksum: None,
+            hash: SHA256.to_string(),
+            primary_runtime: Some(PrimaryRuntimeLock {
+                hash: SHA256.to_string(),
+                url: "https://example.com/runtime/26.1.0.tar.xz".to_string(),
+                version: "26.1.0".to_string(),
+            }),
+            url: "https://example.com/apt/pool/chatgpt_1.0_amd64.deb".to_string(),
+            version: "1.0".to_string(),
+        },
+    );
+    fs::write(&fix.sources_path, serde_json::to_vec(&src).unwrap()).unwrap();
+
+    let apt_text = format!(
+        "Package: chatgpt\nArchitecture: amd64\nVersion: 1.0\nFilename: pool/chatgpt_1.0_amd64.deb\nSHA256: {}\n",
+        "00".repeat(32)
+    );
+    let pr_newer = json!({
+        "bundleVersion": "26.2.0",
+        "archiveUrl": "https://example.com/runtime/26.2.0.tar.xz",
+        "archiveSha256": "00".repeat(32),
+        "format": "tar.xz"
+    })
+    .to_string();
+
+    let fetcher = MockFetcher::from_texts(vec![Ok(apt_text.clone()), Ok(pr_newer)]);
+    let runner = MockRunner::default();
+    let (changes, _) = update_sources(&fix.root, &["one".to_string()], 4, None, fetcher, &runner)
+        .await
+        .unwrap();
+    assert_eq!(changes, vec!["one"]);
+    assert_eq!(runner.prefetch_calls.lock().unwrap().len(), 2);
+
+    let updated: BTreeMap<String, SourceLock> =
+        serde_json::from_slice(&fs::read(&fix.sources_path).unwrap()).unwrap();
+    assert_eq!(
+        updated["one"].primary_runtime.as_ref().unwrap().version,
+        "26.2.0"
+    );
+
+    let pr_bad_fmt = json!({
+        "bundleVersion": "26.3.0",
+        "archiveUrl": "https://example.com/runtime/26.3.0.zip",
+        "archiveSha256": "00".repeat(32),
+        "format": "zip"
+    })
+    .to_string();
+    let bad_fetcher = MockFetcher::from_texts(vec![Ok(apt_text), Ok(pr_bad_fmt)]);
+    assert!(
+        update_sources(&fix.root, &["one".to_string()], 4, None, bad_fetcher, &runner)
+            .await
+            .is_err()
+    );
+
+    // Older primary runtime with same main version must report Older.
+    let current = &updated["one"];
+    let cand_older_pr = Candidate {
+        version: "1.0".to_string(),
+        url: current.url.clone(),
+        hash: Some(SHA256.to_string()),
+        build_id: None,
+        primary_runtime: Some(PrimaryRuntimeCandidate {
+            version: "26.1.0".to_string(),
+            url: "https://example.com/runtime/26.1.0.tar.xz".to_string(),
+            hash: Some(SHA256.to_string()),
+        }),
+    };
+    assert_eq!(source_status(current, &cand_older_pr).unwrap(), SourceStatus::Older);
 }

@@ -13,6 +13,10 @@
 # 自動取得に対応した更新候補を並列確認。ファイルは変更しない
 ./update.sh packages check
 
+# AI デスクトップ 3 本＋CLI 3 本だけを一括更新・ビルド確認（nixpkgs 全体は更新しない）
+./update.sh ai
+./update.sh ai --check
+
 # 更新するものを選び、固定情報の更新と対象だけのビルドを実行
 ./update.sh packages update claude-desktop --build
 
@@ -60,7 +64,7 @@ sudo nixos-rebuild switch --flake /etc/nixos#nixos --no-update-lock-file
 
 | 種別 | 対象・操作 |
 |---|---|
-| 公式配布物の定型更新 | Claude Desktop。`packages check/update` で候補とハッシュを取得する |
+| 公式配布物の定型更新 | `claude-desktop` / `chatgpt` / `antigravity-hub` / `claude-code` / `codex` / `antigravity-cli`。`./update.sh ai` または `packages check/update` で候補とハッシュを取得する |
 | ローカルアプリ | `apps/` 等を編集して `packages build 名前`。外部の最新版探索は不要 |
 | 別リポジトリの flake 入力 | 対象の入力を更新してパッケージをビルド |
 | 組み合わせの検証が必要 | QtScrcpy、Strata、GNOME 拡張、GPU レイヤー等。`packages list` の注記と各レシピのガードに従う |
@@ -102,7 +106,7 @@ stdenvNoCC.mkDerivation {
 }
 ```
 
-既存 adapter は `github-release`、`apt`、`claude-code`、`antigravity`。GitHub は安定版タグと正確な asset 名、APT は Package と Architecture を照合する。新しい配布方式には adapter と異常系の fixture テストを追加する。Nix 式の正規表現による書き換えは行わない。
+既存 adapter は `github-release`、`apt`、`chatgpt-apt`、`claude-code`、`antigravity`、`antigravity-hub`、`antigravity-cli`、`android-cli`。GitHub は安定版タグと正確な asset 名、APT は Package と Architecture を照合する（`chatgpt-apt` は `.gz` パッケージ一覧と `codex-primary-runtime` も取得）。新しい配布方式には adapter と異常系の fixture テストを追加する。Nix 式の正規表現による書き換えは行わない。
 
 `claude-code` の `checksum` は **圧縮された `claude.zst` 自体の SHA256**。上流 manifest にある展開後のバイナリの値とは異なる。ツールが `hash` と `checksum` の一致も検証する。
 

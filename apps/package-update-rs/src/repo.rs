@@ -14,8 +14,9 @@ use tempfile::Builder as TempFileBuilder;
 use crate::adapters::find_candidates;
 use crate::http::UpstreamFetcher;
 use crate::model::{
-    decode_sri, entry_str, https_url, is_valid_name, is_valid_tag_or_asset, version_key, Candidate,
-    PackageEntry, SourceLock, SourceStatus, UpdateConfig, UpdateError, ADAPTERS,
+    decode_sri, entry_str, https_url, is_valid_asset_relpath, is_valid_name, is_valid_tag_or_asset,
+    version_key, Candidate, PackageEntry, PrimaryRuntimeLock, SourceLock, SourceStatus,
+    UpdateConfig, UpdateError, ADAPTERS,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -222,9 +223,11 @@ pub fn load_metadata(
             }
             let required_fields: &[&str] = match adapter {
                 "github-release" => &["api"],
-                "claude-code" | "android-cli" => &["latest", "baseUrl"],
+                "claude-code" | "android-cli" | "antigravity-cli" => &["latest", "baseUrl"],
                 "antigravity" => &["manifest"],
+                "antigravity-hub" => &["manifest", "baseUrl"],
                 "apt" => &["index", "baseUrl"],
+                "chatgpt-apt" => &["index", "baseUrl", "primaryRuntimeManifest"],
                 _ => unreachable!(),
             };
             for field in required_fields {
@@ -246,12 +249,36 @@ pub fn load_metadata(
                     )));
                 }
             }
-            if adapter == "apt" {
+            if adapter == "apt" || adapter == "chatgpt-apt" {
                 let pkg = entry_str(entry, "package").unwrap_or("");
                 let arch = entry_str(entry, "architecture").unwrap_or("");
                 if !is_valid_name(pkg) || !is_valid_name(arch) {
                     return Err(UpdateError::new(format!(
                         "Invalid APT package configuration for {name}"
+                    )));
+                }
+            }
+            if adapter == "antigravity-hub" {
+                let asset = entry_str(entry, "asset").unwrap_or("");
+                if !is_valid_asset_relpath(asset) {
+                    return Err(UpdateError::new(format!(
+                        "Invalid Antigravity Hub asset path for {name}"
+                    )));
+                }
+            }
+            if adapter == "antigravity-cli" {
+                let platform = entry_str(entry, "platform").unwrap_or("");
+                if platform.is_empty() || !is_valid_tag_or_asset(platform) {
+                    return Err(UpdateError::new(format!(
+                        "Invalid Antigravity CLI platform for {name}"
+                    )));
+                }
+            }
+            if adapter == "claude-code" && entry.contains_key("manifestFile") {
+                let mf = entry_str(entry, "manifestFile").unwrap_or("");
+                if mf.is_empty() || !is_valid_tag_or_asset(mf) {
+                    return Err(UpdateError::new(format!(
+                        "Invalid Claude Code manifestFile for {name}"
                     )));
                 }
             }
@@ -303,7 +330,7 @@ pub fn load_metadata(
             .ok_or_else(|| UpdateError::new("Invalid SRI hash: None"))?;
         let (algorithm, digest) = decode_sri(hash_str)?;
         let adapter = entry_str(entry, "adapter").unwrap_or("");
-        let expected_algorithm = if adapter == "antigravity" {
+        let expected_algorithm = if matches!(adapter, "antigravity" | "antigravity-cli") {
             "sha512"
         } else {
             "sha256"
@@ -313,6 +340,66 @@ pub fn load_metadata(
                 "{name}: expected a {expected_algorithm} source hash"
             )));
         }
+        let build_id = match source_obj.get("buildId") {
+            None => {
+                if adapter == "antigravity-hub" {
+                    return Err(UpdateError::new(format!(
+                        "{name}: missing Antigravity Hub buildId"
+                    )));
+                }
+                None
+            }
+            Some(Value::String(id)) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => {
+                Some(id.clone())
+            }
+            Some(_) => {
+                return Err(UpdateError::new(format!(
+                    "{name}: invalid Antigravity Hub buildId"
+                )));
+            }
+        };
+        let primary_runtime = match source_obj.get("primaryRuntime") {
+            None => {
+                if adapter == "chatgpt-apt" {
+                    return Err(UpdateError::new(format!(
+                        "{name}: missing ChatGPT primaryRuntime lock"
+                    )));
+                }
+                None
+            }
+            Some(Value::Object(pr_obj)) => {
+                let pr_ver = pr_obj
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| UpdateError::new(format!("{name}: invalid primaryRuntime version")))?;
+                version_key(pr_ver)?;
+                let pr_url = pr_obj
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| UpdateError::new(format!("{name}: invalid primaryRuntime url")))?;
+                https_url(pr_url)?;
+                let pr_hash = pr_obj
+                    .get("hash")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| UpdateError::new(format!("{name}: invalid primaryRuntime hash")))?;
+                let (pr_algo, _) = decode_sri(pr_hash)?;
+                if pr_algo != "sha256" {
+                    return Err(UpdateError::new(format!(
+                        "{name}: primaryRuntime expected a sha256 source hash"
+                    )));
+                }
+                Some(PrimaryRuntimeLock {
+                    hash: pr_hash.to_string(),
+                    url: pr_url.to_string(),
+                    version: pr_ver.to_string(),
+                })
+            }
+            Some(_) => {
+                return Err(UpdateError::new(format!(
+                    "{name}: invalid primaryRuntime lock"
+                )));
+            }
+        };
         let checksum = if adapter == "claude-code" {
             let expected_hex = hex::encode(&digest);
             let actual = source_obj.get("checksum").and_then(Value::as_str);
@@ -336,8 +423,10 @@ pub fn load_metadata(
         sources.insert(
             name.clone(),
             SourceLock {
+                build_id,
                 checksum,
                 hash: hash_str.to_string(),
+                primary_runtime,
                 url: url_str.to_string(),
                 version: version.to_string(),
             },
@@ -398,12 +487,36 @@ pub fn selected_packages(
 }
 
 pub fn source_status(current: &SourceLock, candidate: &Candidate) -> Result<SourceStatus, UpdateError> {
-    if current.version == candidate.version && current.url == candidate.url {
+    let main_same = current.version == candidate.version
+        && current.url == candidate.url
+        && current.build_id == candidate.build_id;
+    if main_same {
         if let Some(cand_hash) = &candidate.hash {
             if cand_hash != &current.hash {
                 return Err(UpdateError::new(
                     "Upstream changed the digest of the currently locked asset",
                 ));
+            }
+        }
+        if let Some(cand_pr) = &candidate.primary_runtime {
+            match &current.primary_runtime {
+                None => return Ok(SourceStatus::Update),
+                Some(cur_pr) => {
+                    if cur_pr.version == cand_pr.version && cur_pr.url == cand_pr.url {
+                        if let Some(cand_pr_hash) = &cand_pr.hash {
+                            if cand_pr_hash != &cur_pr.hash {
+                                return Err(UpdateError::new(
+                                    "Upstream changed the digest of the currently locked primary runtime",
+                                ));
+                            }
+                        }
+                        return Ok(SourceStatus::Current);
+                    }
+                    if version_key(&cand_pr.version)? < version_key(&cur_pr.version)? {
+                        return Ok(SourceStatus::Older);
+                    }
+                    return Ok(SourceStatus::Update);
+                }
             }
         }
         return Ok(SourceStatus::Current);
@@ -414,16 +527,16 @@ pub fn source_status(current: &SourceLock, candidate: &Candidate) -> Result<Sour
     Ok(SourceStatus::Update)
 }
 
-pub fn prefetch(
-    candidate: &Candidate,
-    entry: &PackageEntry,
+fn prefetch_url_with_expected(
+    expected_hash: Option<&str>,
+    url: &str,
     runner: &dyn CommandRunner,
-) -> Result<SourceLock, UpdateError> {
-    let algorithm = match &candidate.hash {
+) -> Result<(String, Vec<u8>), UpdateError> {
+    let algorithm = match expected_hash {
         Some(h) => decode_sri(h)?.0,
         None => "sha256",
     };
-    let stdout = runner.prefetch_file(algorithm, &candidate.url)?;
+    let stdout = runner.prefetch_file(algorithm, url)?;
     let data: Value = serde_json::from_str(&stdout)?;
     let digest = data
         .get("hash")
@@ -431,23 +544,42 @@ pub fn prefetch(
         .ok_or_else(|| UpdateError::new("Invalid SRI hash: None"))?;
     let (actual_algorithm, raw) = decode_sri(digest)?;
     if actual_algorithm != algorithm
-        || candidate
-            .hash
-            .as_deref()
-            .is_some_and(|expected| digest != expected)
+        || expected_hash.is_some_and(|expected| digest != expected)
     {
         return Err(UpdateError::new(
             "Downloaded asset checksum differs from upstream metadata",
         ));
     }
+    Ok((digest.to_string(), raw))
+}
+
+pub fn prefetch(
+    candidate: &Candidate,
+    entry: &PackageEntry,
+    runner: &dyn CommandRunner,
+) -> Result<SourceLock, UpdateError> {
+    let (digest, raw) = prefetch_url_with_expected(candidate.hash.as_deref(), &candidate.url, runner)?;
+    let primary_runtime = match &candidate.primary_runtime {
+        Some(pr) => {
+            let (pr_digest, _) = prefetch_url_with_expected(pr.hash.as_deref(), &pr.url, runner)?;
+            Some(PrimaryRuntimeLock {
+                hash: pr_digest,
+                url: pr.url.clone(),
+                version: pr.version.clone(),
+            })
+        }
+        None => None,
+    };
     let checksum = if entry_str(entry, "adapter") == Some("claude-code") {
         Some(hex::encode(&raw))
     } else {
         None
     };
     Ok(SourceLock {
+        build_id: candidate.build_id.clone(),
         checksum,
-        hash: digest.to_string(),
+        hash: digest,
+        primary_runtime,
         url: candidate.url.clone(),
         version: candidate.version.clone(),
     })

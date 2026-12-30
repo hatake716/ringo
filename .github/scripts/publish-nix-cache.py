@@ -64,15 +64,21 @@ CACHE_INFO_CONTENT = "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 50\n"
 EXTRA_PREFIX = "extra:"
 
 EXPLICIT_EXCLUDED_PACKAGES = {
+    "antigravity-cli",
+    "antigravity-hub",
+    "chatgpt",
+    "claude-code",
     "claude-desktop",
+    "codex",
     "lsfg-vk-dual-gpu",
     "steam-dual-gpu",
     "installer-iso",
 }
 
 EXCLUDED_CLOSURE_RE = re.compile(
-    r"(?:claude-desktop|lsfg-vk-dual-gpu|antigravity-cli|android-sdk-platform-tools|"
-    r"android-sdk|google-chrome|spotify|discord|steam-unwrapped|chatgpt-primary-runtime)",
+    r"(?:claude-desktop|claude-code|lsfg-vk-dual-gpu|antigravity-hub|antigravity-cli|"
+    r"android-sdk-platform-tools|android-sdk|google-chrome|spotify|discord|"
+    r"steam-unwrapped|chatgpt|chatgpt-primary-runtime)",
     re.IGNORECASE,
 )
 

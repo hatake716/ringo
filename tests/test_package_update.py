@@ -129,6 +129,73 @@ class PackageUpdateCliTests(unittest.TestCase):
         self.assertEqual(res3.returncode, 1)
         self.assertIn("compressed asset SHA256", res3.stderr)
 
+    def test_validates_new_ai_adapters_and_rejects_bad_locks_offline(self):
+        cfg = json.loads(json.dumps(self.config))
+        cfg["packages"]["one"] = {
+            "kind": "release",
+            "adapter": "antigravity-hub",
+            "manifest": "https://example.com/latest-x64-linux.yml",
+            "baseUrl": "https://example.com/hub",
+            "asset": "linux-x64/Antigravity.tar.gz",
+        }
+        cfg["packages"]["two"] = {
+            "kind": "release",
+            "adapter": "chatgpt-apt",
+            "index": "https://example.com/Packages.gz",
+            "baseUrl": "https://example.com/apt/",
+            "package": "chatgpt",
+            "architecture": "amd64",
+            "primaryRuntimeManifest": "https://example.com/LATEST.json",
+        }
+        (self.root / "pkgs/update-config.json").write_text(json.dumps(cfg))
+
+        good_src = {
+            "one": {
+                "version": "2.43.1",
+                "url": "https://example.com/hub/2.43.1-1234/linux-x64/Antigravity.tar.gz",
+                "hash": SHA256,
+                "buildId": "1234",
+            },
+            "two": {
+                "version": "26.1218.102019",
+                "url": "https://example.com/apt/pool/chatgpt.deb",
+                "hash": SHA256,
+                "primaryRuntime": {
+                    "version": "26.1221.11919",
+                    "url": "https://example.com/runtime.tar.xz",
+                    "hash": SHA256,
+                },
+            },
+        }
+        self.sources_path.write_text(json.dumps(good_src))
+        ok = run_cli(self.root, "validate", env=self.env)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        # Missing buildId must be rejected.
+        bad_hub = json.loads(json.dumps(good_src))
+        del bad_hub["one"]["buildId"]
+        self.sources_path.write_text(json.dumps(bad_hub))
+        fail_hub = run_cli(self.root, "validate", env=self.env)
+        self.assertEqual(fail_hub.returncode, 1)
+        self.assertIn("buildId", fail_hub.stderr)
+
+        # Missing primaryRuntime must be rejected.
+        bad_gpt = json.loads(json.dumps(good_src))
+        del bad_gpt["two"]["primaryRuntime"]
+        self.sources_path.write_text(json.dumps(bad_gpt))
+        fail_gpt = run_cli(self.root, "validate", env=self.env)
+        self.assertEqual(fail_gpt.returncode, 1)
+        self.assertIn("primaryRuntime", fail_gpt.stderr)
+
+        # Escaping asset relpath for antigravity-hub must be rejected.
+        bad_cfg = json.loads(json.dumps(cfg))
+        bad_cfg["packages"]["one"]["asset"] = "../escape.tar.gz"
+        (self.root / "pkgs/update-config.json").write_text(json.dumps(bad_cfg))
+        self.sources_path.write_text(json.dumps(good_src))
+        fail_asset = run_cli(self.root, "validate", env=self.env)
+        self.assertEqual(fail_asset.returncode, 1)
+        self.assertIn("asset", fail_asset.stderr)
+
     def test_cli_validation_for_non_release_and_version_flag_and_shell_payload(self):
         res_non_rel = run_cli(self.root, "check", "local-app", env=self.env)
         self.assertEqual(res_non_rel.returncode, 1)

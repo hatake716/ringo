@@ -11,6 +11,7 @@
   lib,
   stdenv,
   fetchurl,
+  autoPatchelfHook,
   dpkg,
   makeShellWrapper,
   wrapGAppsHook3,
@@ -88,6 +89,7 @@ stdenv.mkDerivation (finalAttrs: {
   };
 
   nativeBuildInputs = [
+    autoPatchelfHook
     dpkg
     # NIXOS_OZONE_WL / WAYLAND_DISPLAY を --add-flags 内でシェル展開するため、
     # バイナリラッパ (makeCWrapper) ではなくシェルラッパを使う。
@@ -99,67 +101,77 @@ stdenv.mkDerivation (finalAttrs: {
   ];
 
   buildInputs = [
-    gtk3 # GSETTINGS_SCHEMAS_PATH のため
+    alsa-lib
+    at-spi2-atk
+    at-spi2-core
+    atk
+    cairo
+    cups
+    curl
+    dbus
+    expat
+    fontconfig
+    freetype
+    gdk-pixbuf
     glib
+    gtk3
+    libappindicator-gtk3
+    libcap_ng # 同梱 virtiofsd (Cowork VM) が必要とする
+    libdrm
+    libgbm
+    libnotify
+    libpulseaudio
+    libseccomp # 同上
+    libsecret
+    libuuid
+    libxcb
+    libxkbcommon
+    nspr
+    nss
+    pango
+    pipewire
+    stdenv.cc.cc.lib
+    systemd
+    wayland
+
+    libx11
+    libxcomposite
+    libxcursor
+    libxdamage
+    libxext
+    libxfixes
+    libxi
+    libxkbfile
+    libxrandr
+    libxrender
+    libxscrnsaver
+    libxshmfence
+    libxtst
   ];
 
-  # Electron 同梱バイナリは自前で patchelf する
+  runtimeDependencies = map lib.getLib [
+    alsa-lib
+    cups
+    curl
+    libGL
+    libappindicator-gtk3
+    libdrm
+    libgbm
+    libnotify
+    libpulseaudio
+    libsecret
+    pipewire
+    systemd
+    wayland
+  ];
+
+  appendRunpaths = [ "${lib.getLib libGL}/lib" ];
+
   dontUnpack = true;
   dontBuild = true;
-  dontPatchELF = true;
+  dontStrip = true;
   dontWrapGApps = true; # ラッパーは自前で作り、gappsWrapperArgs だけ借りる
-
-  rpath =
-    lib.makeLibraryPath [
-      alsa-lib
-      at-spi2-atk
-      at-spi2-core
-      atk
-      cairo
-      cups
-      curl
-      dbus
-      expat
-      fontconfig
-      freetype
-      gdk-pixbuf
-      glib
-      gtk3
-      libGL
-      libappindicator-gtk3
-      libcap_ng # 同梱 virtiofsd (Cowork VM) が必要とする
-      libdrm
-      libgbm
-      libnotify
-      libpulseaudio
-      libseccomp # 同上
-      libsecret
-      libuuid
-      libxcb
-      libxkbcommon
-      nspr
-      nss
-      pango
-      pipewire
-      stdenv.cc.cc
-      systemd
-      wayland
-
-      libx11
-      libxcomposite
-      libxcursor
-      libxdamage
-      libxext
-      libxfixes
-      libxi
-      libxkbfile
-      libxrandr
-      libxrender
-      libxscrnsaver
-      libxshmfence
-      libxtst
-    ]
-    + ":${lib.getLib stdenv.cc.cc}/lib64";
+  strictDeps = true;
 
   installPhase = ''
     runHook preInstall
@@ -172,13 +184,6 @@ stdenv.mkDerivation (finalAttrs: {
     mv usr/* $out
 
     chmod -R g-w $out
-
-    # 同梱バイナリ (Electron 本体 / virtiofsd / cowork-linux-helper /
-    # chrome-native-host / *.node) を Nix store のライブラリに向ける
-    for file in $(find $out -type f \( -perm /0111 -o -name \*.so\* -o -name \*.node \) ); do
-      patchelf --set-interpreter "$(cat $NIX_CC/nix-support/dynamic-linker)" "$file" 2>/dev/null || true
-      patchelf --set-rpath "${finalAttrs.rpath}:$out/lib/claude-desktop" "$file" 2>/dev/null || true
-    done
 
     # Nix store 上では setuid を付けられないので SUID sandbox ヘルパは使えない。
     # 削除して Electron を namespace sandbox にフォールバックさせる
@@ -198,26 +203,23 @@ stdenv.mkDerivation (finalAttrs: {
         --replace-fail "//usr/bin/true;" "/${coreutils}/bin/true;"
     fi
 
-    # /usr/bin/claude-desktop の壊れた symlink を起動ラッパで置き換える
-    #
-    # Wayland では Chromium の本体プロセスが描画ノードを 1 本開いたままにし、
-    # 子 (cowork-linux-helper・Claude Code) にも継がせる。指定が無いと画面に
-    # つないでいない ASRock (renderD129) を選び、Windows 11 VM の起動前検査が
-    # 「GPU を使用中」と拒否する。画面のある ASUS を PCI アドレスで選ぶ。
+    # /usr/bin/claude-desktop の壊れた symlink を除去し、postFixup でラップする。
+    # (.desktop の Exec=claude-desktop は modules/packages.nix の共通ラッパー経由で解決させる)
     rm -f $out/bin/claude-desktop
-    makeWrapper $out/lib/claude-desktop/claude-desktop $out/bin/claude-desktop \
-      "''${gappsWrapperArgs[@]}" \
-      --run 'node=/dev/dri/by-path/pci-0000:06:00.0-render; if [ -c "$node" ]; then set -- "--render-node-override=$node" "$@"; fi' \
-      --prefix XDG_DATA_DIRS : "$GSETTINGS_SCHEMAS_PATH" \
-      --suffix PATH : ${lib.makeBinPath [ xdg-utils qemu_kvm bubblewrap socat openssh ]} \
-      --add-flags "--enable-gpu-rasterization --enable-smooth-scrolling --ignore-gpu-blocklist" \
-      --add-flags "\''${NIXOS_OZONE_WL:+\''${WAYLAND_DISPLAY:+--ozone-platform-hint=auto --enable-features=WaylandWindowDecorations --enable-wayland-ime=true}}"
-
-    # .desktop の Exec を絶対パスへ (メインエントリと Desktop Action の両方)
-    substituteInPlace $out/share/applications/com.anthropic.Claude.desktop \
-      --replace-fail "Exec=claude-desktop" "Exec=$out/bin/claude-desktop"
 
     runHook postInstall
+  '';
+
+  preFixup = ''
+    addAutoPatchelfSearchPath "$out/lib/claude-desktop"
+  '';
+
+  postFixup = ''
+    makeShellWrapper $out/lib/claude-desktop/claude-desktop $out/bin/claude-desktop \
+      "''${gappsWrapperArgs[@]}" \
+      --prefix XDG_DATA_DIRS : "$GSETTINGS_SCHEMAS_PATH" \
+      --suffix PATH : ${lib.makeBinPath [ xdg-utils qemu_kvm bubblewrap socat openssh ]} \
+      --add-flags "\''${NIXOS_OZONE_WL:+\''${WAYLAND_DISPLAY:+--ozone-platform-hint=auto --enable-features=WaylandWindowDecorations}}"
   '';
 
   meta = {

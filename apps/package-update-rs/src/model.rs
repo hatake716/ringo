@@ -13,7 +13,10 @@ pub const ADAPTERS: &[&str] = &[
     "github-release",
     "claude-code",
     "antigravity",
+    "antigravity-hub",
+    "antigravity-cli",
     "apt",
+    "chatgpt-apt",
     "android-cli",
 ];
 
@@ -90,6 +93,15 @@ pub fn is_valid_version_str(value: &str) -> bool {
 
 pub fn is_valid_tag_or_asset(value: &str) -> bool {
     tag_asset_regex().is_match(value)
+}
+
+pub fn is_valid_asset_relpath(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('/')
+        && !value.contains('\\')
+        && !value.contains(':')
+        && !value.chars().any(char::is_whitespace)
+        && value.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
 pub fn https_url(value: &str) -> Result<&str, UpdateError> {
@@ -181,10 +193,19 @@ pub fn decode_sri(value: &str) -> Result<(&str, Vec<u8>), UpdateError> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrimaryRuntimeCandidate {
+    pub version: String,
+    pub url: String,
+    pub hash: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub version: String,
     pub url: String,
     pub hash: Option<String>,
+    pub build_id: Option<String>,
+    pub primary_runtime: Option<PrimaryRuntimeCandidate>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,10 +227,22 @@ impl SourceStatus {
 
 /// Canonical alphabetical field order matches Python `json.dumps(..., sort_keys=True)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrimaryRuntimeLock {
+    pub hash: String,
+    pub url: String,
+    pub version: String,
+}
+
+/// Canonical alphabetical field order matches Python `json.dumps(..., sort_keys=True)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceLock {
+    #[serde(rename = "buildId", skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checksum: Option<String>,
     pub hash: String,
+    #[serde(rename = "primaryRuntime", skip_serializing_if = "Option::is_none")]
+    pub primary_runtime: Option<PrimaryRuntimeLock>,
     pub url: String,
     pub version: String,
 }
