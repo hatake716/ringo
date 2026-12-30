@@ -7,13 +7,13 @@ Rust 製 Nix 実装である **Snix**（commit `995d39be5d902a49b74d8cf3cbac4354
 
 - **評価器の完全互換化**: RFC 148 パイプ演算子（`|>` / `<|`）、`rec { __overrides = ...; }`、Nix 2.x 組み込み関数群、`builtins.nixPath`、`scopedImport`、`fromTOML` 日時対応、循環表示 `«repeated»` 等を網羅。
 - **Nix Flakes v7 エンジン & `flake check` / `lock` / `update` 互換**: `flake.lock` v7 読み書き、推移的 `follows`、Flake レジストリ、`--override-input` / `--update-input` / `--recreate-lock-file`、installable（`flake#attr^outputs`）、Git（`safe.directory=*` 対応）・署名付きバイナリキャッシュフェッチャ、`nix flake check` 全スキーマ検証（`--no-build` / `--keep-going` / `--all-systems`・ワーカー分離・`rnix-flake-check-v1` eval-cache）、および `nix flake lock` / `update` の C++ Nix 形式差分出力（`Added` / `Updated` / `Removed input`）をネイティブ実装。
-- **Linux サンドボックスビルダー & 動的コア割り当てスケジューラ**: `bubblewrap`（0.9+ / 非特権コンテナ対応・FUSE 不要）による実ビルド、ゼロコピー `ro-bind` 入力＆8 GB 省メモリ設計、動的 `NIX_BUILD_CORES` スケーリング、CPM 優先度スケジューラ、`timeout` 強制終了、FOD ハッシュ検証、`outputChecks`、`passAsFile`、`--check` 決定性検証、組み込みビルダー（`builtin:fetchurl`, `builtin:unpack-channel`, `builtin:buildenv`）を搭載。
+- **Linux サンドボックスビルダー & 動的コア割り当てスケジューラ**: `bubblewrap`（0.9+ / 非特権コンテナ対応・FUSE 不要）による実ビルド、ゼロコピー `ro-bind` 入力、動的 `NIX_BUILD_CORES` スケーリング、CPM 優先度スケジューラ、`timeout` 強制終了、FOD ハッシュ検証、`outputChecks`、`passAsFile`、`--check` 決定性検証、組み込みビルダー（`builtin:fetchurl`, `builtin:unpack-channel`, `builtin:buildenv`）を搭載。ビルド・置換・ハッシュ・DB クエリでは省メモリかつ高速に動作します（一方、単一プロセスでの NixOS フル評価 Peak RSS は現状 `5.55 GiB` で、今後の重点改善対象です）。
 - **C++ Nix 1:1 互換ローカルストア & SQLite DB**: `/nix/var/nix/db/db.sqlite`（スキーマ v10）、フル `nix.conf` パーサ、プロファイル世代管理・ロールバック、ハードリンク最適化、マーク＆スイープ GC、NAR 整合性検証、オフライン DB 操作（`--load-db` / `--dump-db` / `--register-validity`）、マルチフレーム Zstd NAR 展開に対応。
 - **Nix Daemon プロトコル 1.37**: Unix ドメインソケットおよび `--stdio` 待受、`DAEMON_MAX_WIRE_BUF_SIZE = 64 MiB`、`Realisation` `built_outputs` ワイヤー互換（C++ Nix 2.35+ 相互運用）、クライアント切断時のビルド自動キャンセルを実装。
 - **C++ Nix ハッシュ完全互換 & 自動差分テスト**: 参照集合の `BTreeSet` ソート＋`:self` 分離、`0o100` 単一 NAR シリアライザ統一、論理 `store_dir` 全面貫通、CA / Impure / Deferred / `text` / `git` 出力を実装し、C++ Nix `2.31.2` 対照の 14 項目差分テスト（`rnix_cpp_hash_diff`）で一致を検証済み。
 - **15 種のドロップイン CLI + `nixos-rebuild`**: `mimalloc` グローバルアロケータ搭載の単一マルチコールバイナリ `rnix` から `nix`, `nix-build`, `nix-instantiate`, `nix-store`, `nix-daemon`, `nixos-rebuild`, `nixos-option`, `nixos-version` 等をそのまま置換利用可能。
 - **C++ Nix 準拠エラーコード & OS 言語別診断出力**: 終了コード `1` / `100` / `101` / `102` / `104` / `--keep-going` ビット論理和 `100..=111` / `store verify` ビットマスク `1..=7` を再現しつつ、OS 言語設定に応じて日本語／英語でエラー内容と具体的な改善方法を自動出力。
-- **出力不変の数学的ビルド最適化 & ThinLTO パッケージング**: 出力ハッシュ・`.drvPath`・言語セマンティクスを 1 ビットも変えずに、アルゴリズム改善・AVX2 SIMD・Curve25519 バッチ署名検証・CPM スケジューリング・SQLite CTE・Crane + `mold` + ThinLTO を実装（`builtins.sort` 最大 **489.2 倍**・`/etc/nixos` フル評価 **-4.3 秒**）。
+- **C++ Nix 2.35.6+1 実測比較と出力不変の最適化**: 出力ハッシュ・`.drvPath`・言語セマンティクスを変えずにアルゴリズム改善・AVX2 SIMD・Curve25519 バッチ署名検証・CPM スケジューリング・SQLite CTE・Crane + `mold` + ThinLTO を適用。同一実機 21 項目（出力比較対象 **20/20 一致**）の比較では、CLI 起動（**4.16x〜5.33x**）・`replaceStrings`（**4.51x**）・ハッシュ計算（**1.47x〜1.53x**）・SQLite クロージャ検索（**2.05x〜3.85x**）・並列サンドボックスビルド（**2.29x**）・署名付き Zstd キャッシュ置換（**1.11x**・RSS **-53%**）・unwrapped クロージャ（**-38.2%**）で C++ Nix を上回る一方、大規模 Nixpkgs/NixOS 評価の速度・Peak RSS・`flake metadata`・`dump-path` には改善の余地があります（詳細は「[C++ Nix との実測ベンチマーク比較・性能特性と最適化設計](#c-nix-との実測ベンチマーク比較性能特性と最適化設計)」を参照）。
 
 ---
 
@@ -178,7 +178,7 @@ cargo build --release -p rnix-cli
 
 `pkgs/rnix.nix` では `rnix-unwrapped` と薄い `stdenvNoCC` ラッパー（`rnix`）を分離し、ラッパーや systemd ユニット変更時の Rust 再コンパイルを回避しています。
 
-- `makeWrapper --inherit-argv0` で `bubblewrap` / `busybox-sandbox-shell` / `coreutils` / `git` を `PATH` に通し、`SNIX_BUILD_SANDBOX_SHELL`・`SSL_CERT_FILE`・`NIX_SSL_CERT_FILE` の既定値を設定（スリムインストーラ ISO 向けの `gitMinimal` 差し替え対応）。
+- `makeWrapper --inherit-argv0` で `bubblewrap` / `busybox-sandbox-shell` / `coreutils` / `git` を `PATH` に通し、`SNIX_BUILD_SANDBOX_SHELL`・`SSL_CERT_FILE`・`NIX_SSL_CERT_FILE` の既定値を設定（スリムインストーラ ISO 向けの `gitMinimal` 差し替え対応）。実測フットプリントは `rnix-unwrapped` 単体 ELF **49.94 MiB** / クロージャ **109.26 MiB**、標準ラッパー同梱クロージャ **443.10 MiB**、`makeWrapper` の起動オーバーヘッドは `nix --version` で約 **0.94 ms**（wrapped `4.29 ms` vs unwrapped `3.35 ms`）です。
 - ビルドバックエンドは `fastCrane.craneLib`（`vendorCargoDeps` + `buildDepsOnly` + `buildPackage` + `cargoTest` + `mold` + ThinLTO）を優先し、未提供時は `rustPlatform.buildRustPackage` へフォールバック。
 - `nix-daemon.service`、`nix-daemon.socket`、および `tmpfiles.d` 設定をパッケージに同梱。
 
@@ -248,7 +248,7 @@ LC_ALL=C nix eval --expr '({ a = 1; }).b'
 
 ## C++ Nix ハッシュ互換・不変条件と差分テスト
 
-C++ Nix（`2.28.0` 基準、実バイナリ `2.31.2` 対照）とストアパス・`.drvPath`・出力ハッシュを一致させるため、以下の 4 つの不変条件および互換修正を組み込んでいます。
+C++ Nix（`2.28.0` 基準、自動差分テストは実バイナリ `2.31.2` 対照）とストアパス・`.drvPath`・出力ハッシュを一致させるため、以下の 4 つの不変条件および互換修正を組み込んでいます。これに加え、2026-12-30 の C++ Nix `2.35.6+1` 対照ベンチマークにおいても、出力比較対象の **20 項目すべて**（`nixpkgs` 複数パッケージ、NixOS フル構成 `toplevel.drvPath`、`nix hash path`、`nix store dump-path`、実 DB クロージャ、32 Derivation 並列 DAG ビルド、署名付き Zstd キャッシュ置換）で出力完全一致を確認しています。
 
 ### 中核不変条件（4 点）
 
@@ -267,15 +267,108 @@ C++ Nix（`2.28.0` 基準、実バイナリ `2.31.2` 対照）とストアパス
 
 ---
 
-## 省メモリ設計・動的コア割り当て・数学的最適化とベンチマーク
+## C++ Nix との実測ベンチマーク比較・性能特性と最適化設計
 
-### 8 GB 省メモリ設計 & 動的並列実行
+### C++ Nix 2.35.6+1 との実測ベンチマーク比較
 
-- **ゼロコピー入力と同一マウント作業領域**: メタデータ参照ビルドと `ro-bind` によるローカルストア入力のゼロコピーマウント（`direct_local_outputs` / `direct_store_dir`）、同一マウント上の `.rnix-builds` 配置（`EXDEV` 回避）、クライアント切断時のビルド自動キャンセルによりメモリ消費とコピー負荷を抑えます。
+#### 計測環境・条件
+
+| 項目 | 内容 |
+| :--- | :--- |
+| **計測日** | 2026-12-30 |
+| **ハードウェア** | AMD Ryzen 7 5700X3D（8 コア / 16 スレッド）、RAM 62 GiB（物理 64 GB）、CPU governor `powersave` / EPP `balance_performance` |
+| **OS / カーネル** | Ringo `27.05 (Axolotl)` / Linux `7.4.0-ringo3` (`x86_64`) |
+| **比較対象 (RNIX)** | `nix (RNIX) 2.28.0-rnix`（`/nix/store/r9njxkra4sdj84hp39xwbbdmka2lbx9m-rnix-2.28.0-rnix`、`crane` + `mold` + ThinLTO + `codegen-units = 16` + `strip = "symbols"` + `mimalloc`） |
+| **比較対象 (RNIX unwrapped)** | `/nix/store/cf95cwbxwsv30s383hf3kvhnw9vx61zd-rnix-unwrapped-2.28.0-rnix/bin/rnix`（起動計測で `makeWrapper` ラッパー差分を分離計測） |
+| **比較対象 (C++ Nix)** | `nix (Nix) 2.35.6+1`（`/nix/store/hkchw0mhg9ijgjmdpwbbagbxk9ymfgmp-nix-2.35.6+1`、`nixpkgs` 既定 `pkgs.nix`） |
+| **固定入力** | `nixpkgs` rev `08188e72276848880a783b2a36619fe3766f3173`、静的 `busybox-sandbox-shell` `1.37.0`、実機 DB コピー（`db.sqlite` **157.8 MiB**） |
+| **公平化ルール** | `LC_ALL=C`、専用一時 `HOME` / `XDG_CACHE_HOME` / `XDG_CONFIG_HOME`、`--no-eval-cache`、`--offline`、`--no-update-lock-file`。実稼働中の `nix-daemon`（RNIX 製）との混線を避けるため、評価・ビルド・置換・DB クエリは独立 `--store "local?root=<tmp>"` で実行（`nixos_toplevel_drv` のみ既存 `/nix/store` 上の実運用条件で計測）。ウォームアップ 1 回後に交互実行（起動系 10 回、通常 5 回、重量級・ビルド系 3 回）し、**中央値 (median)** と GNU `time -f %M` の **Peak RSS** を取得。 |
+| **出力一致検証** | 計測全 21 項目のうち、`nix --version` を除く **20 項目すべてで RNIX と C++ Nix の出力（`.drvPath` / ハッシュ / パス集合 SHA-256 / JSON / 数値）が完全一致**。 |
+
+#### 1. パッケージ・バイナリ・クロージャサイズ
+
+| 項目 | RNIX (`2.28.0-rnix`) | C++ Nix (`2.35.6+1`) | 比較 |
+| :--- | ---: | ---: | :--- |
+| コアバイナリ / ライブラリ合計 | **49.94 MiB**（単一 ELF `rnix-unwrapped`） | **21.61 MiB**（`bin/nix` `4.63 MiB` + `libnix*.so` 7 本 `16.98 MiB`） | C++ Nix の **2.31x** |
+| ランタイムクロージャ（unwrapped） | **109.26 MiB** | **176.83 MiB** | RNIX **-38.2%**（`0.62x`） |
+| ランタイムクロージャ（wrapped） | **443.10 MiB**（`git` / `coreutils` / `bubblewrap` / `busybox` / `cacert` 同梱） | **176.83 MiB** | C++ Nix の **2.51x** |
+
+#### 2. CLI 起動 & 純粋 Nix 言語評価（10 回 / 5 回の中央値）
+
+| ベンチマーク項目 | RNIX (ms) | C++ Nix (ms) | 速度比較 | RNIX RSS (MiB) | C++ Nix RSS (MiB) | メモリ比較 | 一致 |
+| :--- | ---: | ---: | :--- | ---: | ---: | :--- | :---: |
+| `nix --version`（wrapped） | **4.29** | 17.84 | RNIX **4.16x** 高速 | **13.0** | 41.1 | RNIX **-68%**（`0.32x`） | — |
+| `nix --version`（unwrapped ELF） | **3.35** | 17.84 | RNIX **5.33x** 高速 | **12.8** | 41.1 | RNIX **-69%**（`0.31x`） | — |
+| `nix eval --expr '1 + 2'`（wrapped） | **8.33** | 19.14 | RNIX **2.30x** 高速 | **42.3** | 48.0 | RNIX **-12%**（`0.88x`） | ✓ |
+| `nix eval --expr '1 + 2'`（unwrapped ELF） | **9.52** | 19.14 | RNIX **2.01x** 高速 | **42.3** | 48.0 | RNIX **-12%**（`0.88x`） | ✓ |
+| `builtins.sort`（4,000 要素逆順） | 55.79 | **18.74** | C++ Nix **2.98x** 高速 | **45.0** | 48.3 | RNIX **-7%**（`0.93x`） | ✓ |
+| `builtins.sort`（8,000 要素逆順） | 108.06 | **20.79** | C++ Nix **5.20x** 高速 | 48.6 | **48.5** | 同等（`1.00x`） | ✓ |
+| `builtins.replaceStrings`（64 パターン・約 180 KB） | **10.44** | 47.04 | RNIX **4.51x** 高速 | **50.9** | 58.4 | RNIX **-13%**（`0.87x`） | ✓ |
+| `builtins.genericClosure`（10,000 キー） | 43.50 | **23.81** | C++ Nix **1.83x** 高速 | **49.1** | 51.9 | RNIX **-5%**（`0.95x`） | ✓ |
+| `listToAttrs` + `mapAttrs` + `toJSON`（10,000 属性） | 54.56 | **29.72** | C++ Nix **1.84x** 高速 | 60.9 | **57.1** | C++ Nix **-6%**（`1.07x`） | ✓ |
+| `builtins.foldl'`（100,000 要素） | 188.99 | **33.05** | C++ Nix **5.72x** 高速 | 94.5 | **58.9** | C++ Nix **-38%**（`1.60x`） | ✓ |
+
+#### 3. 実世界 Nixpkgs・Flake・NixOS 評価（5 回 / 3 回の中央値）
+
+| ベンチマーク項目 | RNIX (ms) | C++ Nix (ms) | 速度比較 | RNIX RSS (MiB) | C++ Nix RSS (MiB) | メモリ比較 | 一致 |
+| :--- | ---: | ---: | :--- | ---: | ---: | :--- | :---: |
+| `nixpkgs` `hello.drvPath`（独立空ストア） | 3,930.23 | **492.60** | C++ Nix **7.98x** 高速 | 421.2 | **122.5** | C++ Nix **-71%**（`3.44x`） | ✓ |
+| `nixpkgs` 5 パッケージ `drvPath` 一括（`hello`, `ripgrep`, `git`, `jq`, `python3`・独立空ストア） | 4,824.18 | **1,036.10** | C++ Nix **4.66x** 高速 | 664.5 | **174.8** | C++ Nix **-74%**（`3.80x`） | ✓ |
+| `nixpkgs` 全トップレベル属性数（29,150 属性） | 258.43 | **140.02** | C++ Nix **1.85x** 高速 | 332.0 | **94.0** | C++ Nix **-72%**（`3.53x`） | ✓ |
+| `nix flake metadata --json --offline /etc/nixos` | 718.36 | **54.27** | C++ Nix **13.24x** 高速 | **50.6** | 59.4 | RNIX **-15%**（`0.85x`） | ✓ |
+| NixOS フル構成 `toplevel.drvPath`（`/etc/nixos`・既存 `/nix/store` 条件） | 43,206.20 | **13,934.80** | C++ Nix **3.10x** 高速 | 5,552.0 | **1,068.4** | C++ Nix **-81%**（`5.20x`） | ✓ |
+
+#### 4. ストア・NAR・暗号ハッシュ・SQLite DB クエリ（5 回の中央値）
+
+| ベンチマーク項目 | RNIX (ms) | C++ Nix (ms) | 速度比較 | RNIX RSS (MiB) | C++ Nix RSS (MiB) | メモリ比較 | 一致 |
+| :--- | ---: | ---: | :--- | ---: | ---: | :--- | :---: |
+| `nix hash path`（単一バイナリ 49.9 MiB） | **34.42** | 50.53 | RNIX **1.47x** 高速 | **13.9** | 41.0 | RNIX **-66%**（`0.34x`） | ✓ |
+| `nix hash path`（`nixpkgs/nixos` 4,781 ファイル・21.6 MiB） | **45.70** | 69.97 | RNIX **1.53x** 高速 | **18.3** | 40.7 | RNIX **-55%**（`0.45x`） | ✓ |
+| `nix store dump-path`（49.9 MiB → `/dev/null`） | 73.98 | **24.07** | C++ Nix **3.07x** 高速 | 44.0 | **41.2** | C++ Nix **-6%**（`1.07x`） | ✓ |
+| `nix-store -q --requisites`（実 DB コピー・システム 2,743 パス） | **21.59** | 83.04 | RNIX **3.85x** 高速 | **40.1** | 54.1 | RNIX **-26%**（`0.74x`） | ✓ |
+| `nix-store -q --referrers-closure`（実 DB コピー・`glibc` 5,096 パス） | **200.81** | 412.48 | RNIX **2.05x** 高速 | **50.5** | 70.4 | RNIX **-28%**（`0.72x`） | ✓ |
+
+> **注記**: `dump-path` は本計測前に両エンジンの出力 SHA-256 一致（`f106c0081b8f31cbb6f3c470b493ceaf5333bfa5c74b99e838e10416e84de6e5`）を検証済みです。`requisites` / `referrers-closure` はソート済みパス集合の SHA-256 で完全一致を確認しています。
+
+#### 5. サンドボックスビルド & 署名付きバイナリキャッシュ置換（毎回空ストア・3 回の中央値）
+
+| ベンチマーク項目 | RNIX (ms) | C++ Nix (ms) | 速度比較 | RNIX RSS (MiB) | C++ Nix RSS (MiB) | メモリ比較 | 一致 |
+| :--- | ---: | ---: | :--- | ---: | ---: | :--- | :---: |
+| 単一 Derivation サンドボックスビルド（`sandbox=true`） | **43.75** | 96.89 | RNIX **2.21x** 高速 | **52.5** | 64.5 | RNIX **-19%**（`0.81x`） | ✓ |
+| 32 Derivation 並列 DAG ビルド（`max-jobs=8`, `sandbox=true`, 各 ~256 KiB＋依存参照） | **140.23** | 321.18 | RNIX **2.29x** 高速 | 112.2 | **94.2** | C++ Nix **-16%**（`1.19x`） | ✓ |
+| 署名付き Zstd `file://` キャッシュ置換（32 パス・`require-sigs=true`） | **65.12** | 72.13 | RNIX **1.11x** 高速 | **81.4** | 173.8 | RNIX **-53%**（`0.47x`） | ✓ |
+
+---
+
+### 実測結果の分析：強みと今後の最適化課題
+
+#### RNIX が C++ Nix を上回る領域
+
+- **CLI 起動・軽量呼び出し**: `nix --version` は **4.16x**（unwrapped で **5.33x**）、`nix eval '1 + 2'` は **2.30x** 高速で、起動時 RSS も **12.8〜13.0 MiB**（C++ Nix は `41.1 MiB`）と軽量です。
+- **Aho-Corasick 文字列置換・ハッシュ計算**: `builtins.replaceStrings`（64 パターン・約 180 KB）は **4.51x** 高速。`nix hash path` は単一バイナリ・多数ファイルツリー（4,781 ファイル）の双方で **1.47x〜1.53x** 高速かつ Peak RSS を **55%〜66%** 削減しています。
+- **SQLite グラフクエリ**: `WITH RECURSIVE` CTE により `--requisites`（2,743 パス）で **3.85x**、`--referrers-closure`（5,096 パス）で **2.05x** 高速かつ RSS も **26%〜28%** 削減しています。
+- **サンドボックスビルド & 署名付きキャッシュ置換**: `bwrap` + ゼロコピー `ro-bind` + CPM スケジューラにより単一ビルド **2.21x**・32 Derivation 並列 DAG ビルド **2.29x** 高速。署名付き Zstd キャッシュ置換（32 パス・`require-sigs=true`）も **1.11x** 高速かつ RSS **53%** 削減しています。
+- **unwrapped ランタイムクロージャ**: `109.26 MiB` vs `176.83 MiB`（**-38.2%**）。
+
+#### 今後の最適化課題（C++ Nix 2.35.6+1 が優位な領域）
+
+1. **大規模 Nixpkgs / NixOS 評価の速度と Peak RSS 削減（最優先）**: `nixpkgs` 単体・複数パッケージ評価で C++ Nix が **4.66x〜7.98x**、NixOS フル構成 `toplevel.drvPath` で **3.10x** 高速です。Peak RSS も RNIX `5,552.0 MiB`（`5.55 GiB`）に対し C++ Nix `1,068.4 MiB`（`1.07 GiB`）と約 **5.2 倍** の開きがあり、8 GB RAM 環境で単一プロセス評価を安定化させる上での最大の課題です。
+2. **高頻度 VM ループ・クロージャ呼び出し最適化**: `builtins.foldl'`（100,000 要素）で **5.72x**、`builtins.sort`（8,000 要素逆順）で **5.20x**、`builtins.genericClosure`（10,000 キー）で **1.83x**、`listToAttrs + mapAttrs + toJSON`（10,000 属性）で **1.84x** C++ Nix が高速です。
+3. **`nix flake metadata --offline /etc/nixos` の高速パス**: C++ Nix が **13.24x** 高速（`54.27 ms` vs `718.36 ms`）。ローカル作業ツリーのメタデータ取得・ハッシュ処理に改善余地があります。
+4. **`nix store dump-path` のストリーミング高速化**: 49.9 MiB バイナリの NAR 書き出しで C++ Nix が **3.07x** 高速（`24.07 ms` vs `73.98 ms`）。バッファリングと非同期書き込み経路の見直し対象です。
+5. **コアバイナリおよび wrapped クロージャの軽量化**: 単一 ELF `49.94 MiB`（C++ Nix `bin/nix + libnix*.so` 合計 `21.61 MiB` の **2.31x**）。wrapped パッケージは `git` / `coreutils` / `bubblewrap` / `busybox` / `cacert` 同梱により **443.10 MiB** となるため、スリム環境では `gitMinimal` 差し替え等で削減しています。
+
+---
+
+### 実装済みの省メモリ・高速化設計
+
+#### ビルド・キャッシュ置換・ワーカー分離の省メモリ & 動的並列実行
+
+- **ゼロコピー入力と同一マウント作業領域**: メタデータ参照ビルドと `ro-bind` によるローカルストア入力のゼロコピーマウント（`direct_local_outputs` / `direct_store_dir`）、同一マウント上の `.rnix-builds` 配置（`EXDEV` 回避）、クライアント切断時のビルド自動キャンセルにより、実ビルド・置換時のメモリ消費とコピー負荷を抑えています（上表のハッシュ・DB・置換ベンチマークで実証済み）。
 - **動的 `NIX_BUILD_CORES` 割り当て (`compute_dynamic_build_cores`)**: `max-jobs = 1` では `cores` を厳守し、`max-jobs > 1` では待機・実行中ジョブ数に応じて `min(cores * max_jobs, avail_cpus) / clamp(active + queued, 1, max_jobs)`（下限 `base_cores`）を算出し、アイドルコアを有効活用します。
-- **並行安全キャッシュ・`flake check` 分離ワーカー・マルチフレーム Zstd**: 完全 BFS インデックス付きの並行安全 `ClosureCache`、`nix flake check` 分離ワーカー（6 GiB ソフト RSS リサイクル・`MemAvailable >= 44 GiB` 時のみ並列チェック実行・`rnix-flake-check-v1` eval-cache）、およびマルチフレーム Zstd NAR 展開に対応しています。
+- **`flake check` 分離ワーカー & 並行安全キャッシュ**: 単一プロセスでの大規模評価は現状約 `5.55 GiB` の Peak RSS を消費するため、8 GB 端末での `nix flake check` は分離ワーカー（**6 GiB ソフト RSS リサイクル**・`MemAvailable >= 44 GiB` 時のみ並列チェック実行・`rnix-flake-check-v1` eval-cache）で制御しています。また完全 BFS インデックス付きの並行安全 `ClosureCache` およびマルチフレーム Zstd NAR 展開に対応しています。
 
-### 出力不変の数学的ビルド最適化（4 層）
+#### 出力不変の数学的ビルド最適化（4 層）
 
 出力ハッシュ・`.drvPath`・言語セマンティクスを変えずに、以下の 4 層で最適化を実装しています（`crates.io` 新規依存追加なし、`Cargo.lock` 内の `curve25519-dalek` 4.1.3 を再利用）。
 
@@ -284,7 +377,7 @@ C++ Nix（`2.28.0` 基準、実バイナリ `2.31.2` 対照）とストアパス
 3. **グラフスケジューリング・パイプライン I/O・SQLite CTE (`snix/store`, `snix/local-store`, `snix/build`, `snix/build-glue`, `snix/nix-daemon`)**: クリティカルパス法（CPM）優先度付き `PrioritySemaphore`＆一括 `realize_derivations_batch`、世代安全・疎ビットセット `ClosureCache`（上限 16,384）、64 並列 `query_missing`／`FuturesUnordered` `.narinfo` 取得＆並列フォールバックプローブ、12 並列 Kahn 位相順 NAR パイプライン展開（`IO_BUF_SIZE = 64 KiB` / `PIPE_BUF_SIZE = 128 KiB`＋1 ワーカー非同期 refscan）、1 パス `SingleFileNarHasher`、ゼロコピー `ScanState`＋`MovePreCanonicalized`、SQLite `WITH RECURSIVE` CTE クロージャ検索（500 件チャンク）＆`write_derivations_batch`、LRU キャッシュ拡充（`LocalNixStore`: `node_cache` 256 / `meta_cache` 32,768、`DaemonPathInfoService`: `meta_cache` 4,096 / `cache` 64）を実装。
 4. **コンパイラ最適化・Crane パッケージング ([`snix/Cargo.toml`](snix/Cargo.toml), `pkgs/rnix.nix`)**: `[profile.release]` に ThinLTO（`lto = "thin"`）＋`codegen-units = 16`＋`strip = "symbols"`（`CARGO_BUILD_RUSTFLAGS = "-C debuginfo=0"`）を適用し、Nix ビルド側では `fastCrane.craneLib`＋`mold`（`rustPlatform.buildRustPackage` フォールバック付き）で増分ビルドを高速化。
 
-### 実測ベンチマーク（最適化前後、全項目で出力完全一致を確認）
+#### 参考：RNIX 内部最適化前後の推移（旧 RNIX 対比・全項目で出力完全一致）
 
 | ベンチマーク項目 | 最適化前 | 最適化後 | 改善倍率 / 効果 |
 | :--- | ---: | ---: | ---: |
@@ -295,7 +388,7 @@ C++ Nix（`2.28.0` 基準、実バイナリ `2.31.2` 対照）とストアパス
 | NixOS フル構成評価（`/etc/nixos` `toplevel.drvPath`） | 42,989.6 ms | 38,681.5 ms | **1.11x（-4.3 秒）** |
 | リリースバイナリサイズ（`codegen-units = 1` 計測時） | 62.2 MB (`62,249,824 B`) | 46.6 MB (`46,644,088 B`) | **-25.1%** |
 
-> **注記**: 上表のバイナリサイズ（`46.6 MB`）は `codegen-units = 1` 時点の最適化前後比較です。その後、増分リビルド高速化のための `codegen-units = 16` 化および診断モジュール `diagnostics.rs` の追加を経た現在の unwrapped リリースバイナリは約 **50 MiB** です。
+> **注記**: 上表は最適化導入直後（`codegen-units = 1`・旧テスト式・当時の `/etc/nixos` 構成）の RNIX 内部比較履歴です。その後の増分ビルド高速化のための `codegen-units = 16` 化、診断モジュール `diagnostics.rs` の追加、および計測条件の違い（独立入力式・最新 `/etc/nixos` 構成）により、現行版の実測値は上の C++ Nix 比較表（バイナリ `49.94 MiB`・`/etc/nixos` `43,206.20 ms`・`replaceStrings` `10.44 ms`）を参照してください。
 
 ---
 
