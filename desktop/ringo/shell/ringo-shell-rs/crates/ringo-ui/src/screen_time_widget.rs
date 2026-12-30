@@ -12,7 +12,6 @@ use std::time::Duration;
 use chrono::{Datelike, Local, Timelike};
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
-use ringo_common::color::icons8_accent_palette;
 use ringo_common::screen_time::{
     date_key_from_ymd, format_duration_compact_ja, format_duration_ja, format_duration_live_ja,
     AppUsageEntry, ScreenTimeStore, StackedBarSlot,
@@ -205,20 +204,18 @@ mod st_gpu_imp {
             let is_light = style.mode == AppearanceMode::Light;
 
             if style.pixel_art {
-                let [ink, _, _, _, paper] = icons8_accent_palette(style.accent_rgb);
-                let p = pixel_widgets::PIXEL_STEP;
-                let track_c = if is_light { ink } else { paper };
-                snapshot.append_color(
-                    &rgba_u8(track_c, 0.18),
-                    &gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32),
+                let pal = pixel_widgets::macos9_palette(style);
+                let frac = f;
+                pixel_widgets::snapshot_mac9_fluted_bar(
+                    snapshot,
+                    0.0,
+                    0.0,
+                    w,
+                    h,
+                    frac,
+                    if frac > 0.0 { rgb } else { pal.accent },
+                    style,
                 );
-                if f > 0.0 {
-                    let fw = (((w * f) / p).round() * p).clamp(p, w) as f32;
-                    snapshot.append_color(
-                        &rgba_u8(rgb, 1.0),
-                        &gtk::graphene::Rect::new(0.0, 0.0, fw, h as f32),
-                    );
-                }
                 return;
             }
 
@@ -298,23 +295,38 @@ mod st_gpu_imp {
             let total: u64 = data.donut.iter().map(|(_, _, s)| *s).sum();
 
             if style.pixel_art {
-                let [ink, _, _, _, paper] = icons8_accent_palette(style.accent_rgb);
+                let pal = pixel_widgets::macos9_palette(style);
                 let p = pixel_widgets::PIXEL_STEP;
-                let outer_r = (w.min(h) * 0.5 - 2.0).max(10.0);
+                let outer_r = (w.min(h) * 0.5 - 3.0).max(10.0);
                 let inner_r = (outer_r - 8.0).max(4.0);
-                let track_c = if is_light { ink } else { paper };
-                let track_rgba = rgba_u8(track_c, 0.18);
+                let rim_rgba = rgba_u8(pal.ink, 0.85);
+                let track_rgba = rgba_u8(pal.chrome_shade, 0.34);
+                let sh_rgba = rgba_u8(pal.ink, 0.24);
                 let steps = ((outer_r * 2.0 * PI) / p).ceil().max(24.0) as usize;
                 let pf = p as f32;
 
+                // Hard Mac OS 9 drop shadow beneath donut
                 for i in 0..steps {
                     let a = (i as f64 / steps as f64) * 2.0 * PI - 0.5 * PI;
-                    let mid_r = (outer_r + inner_r) * 0.5;
                     for dr in [-2.0_f64, 0.0, 2.0] {
-                        let r = (mid_r + dr).clamp(inner_r, outer_r);
+                        let r = ((outer_r + inner_r) * 0.5 + dr).clamp(inner_r, outer_r);
+                        let px = (((cx + r * a.cos()) / p).round() * p) as f32;
+                        let py = (((cy + r * a.sin()) / p).round() * p) as f32;
+                        snapshot.append_color(&sh_rgba, &gtk::graphene::Rect::new(px, py, pf, pf));
+                    }
+                }
+
+                // Crisp dark ink outer/inner rings + Platinum track
+                for i in 0..steps {
+                    let a = (i as f64 / steps as f64) * 2.0 * PI - 0.5 * PI;
+                    for (r, rgba) in [
+                        (outer_r + 1.0, &rim_rgba),
+                        ((inner_r - 1.0).max(2.0), &rim_rgba),
+                        ((outer_r + inner_r) * 0.5, &track_rgba),
+                    ] {
                         let px = (((cx + r * a.cos()) / p).round() * p - 1.0) as f32;
                         let py = (((cy + r * a.sin()) / p).round() * p - 1.0) as f32;
-                        snapshot.append_color(&track_rgba, &gtk::graphene::Rect::new(px, py, pf, pf));
+                        snapshot.append_color(rgba, &gtk::graphene::Rect::new(px, py, pf, pf));
                     }
                 }
 
@@ -329,6 +341,7 @@ mod st_gpu_imp {
                         };
                         let end = (cursor + seg_steps).min(steps);
                         let seg_rgba = rgba_u8(*rgb, 1.0);
+                        let seg_hi = rgba_u8(pixel_widgets::mix_u8(*rgb, [255, 255, 255], 0.42), 1.0);
                         for i in cursor..end {
                             let a = (i as f64 / steps as f64) * 2.0 * PI - 0.5 * PI;
                             let mid_r = (outer_r + inner_r) * 0.5;
@@ -336,10 +349,8 @@ mod st_gpu_imp {
                                 let r = (mid_r + dr).clamp(inner_r, outer_r);
                                 let px = (((cx + r * a.cos()) / p).round() * p - 1.0) as f32;
                                 let py = (((cy + r * a.sin()) / p).round() * p - 1.0) as f32;
-                                snapshot.append_color(
-                                    &seg_rgba,
-                                    &gtk::graphene::Rect::new(px, py, pf, pf),
-                                );
+                                let c_use = if dr < 0.0 && a.sin() < 0.0 { &seg_hi } else { &seg_rgba };
+                                snapshot.append_color(c_use, &gtk::graphene::Rect::new(px, py, pf, pf));
                             }
                         }
                         cursor = end;
@@ -462,12 +473,31 @@ mod st_gpu_imp {
                 .max(60);
 
             if style.pixel_art {
-                let [ink, _, _, _, paper] = icons8_accent_palette(style.accent_rgb);
+                let pal = pixel_widgets::macos9_palette(style);
                 let p = pixel_widgets::PIXEL_STEP;
-                let base_c = if is_light { ink } else { paper };
+                let base_c = if is_light { pal.ink } else { pal.fg };
                 let by = (y_bot / p).floor() * p;
+                // Sunken Mac OS 9 chart frame + horizontal dotted grid line
+                pixel_widgets::snapshot_mac9_outline(
+                    snapshot,
+                    0.0,
+                    top_pad - 1.0,
+                    w,
+                    (by - top_pad + 3.0).max(4.0),
+                    1.0,
+                    &rgba_u8(pal.chrome_dark, 0.35),
+                );
+                let mid_y = (((top_pad + by) * 0.5) / p).floor() * p;
+                let mut gx = 2.0;
+                while gx < w - 2.0 {
+                    snapshot.append_color(
+                        &rgba_u8(base_c, 0.14),
+                        &gtk::graphene::Rect::new(gx as f32, mid_y as f32, p as f32, 1.0),
+                    );
+                    gx += 6.0;
+                }
                 snapshot.append_color(
-                    &rgba_u8(base_c, 0.22),
+                    &rgba_u8(base_c, 0.35),
                     &gtk::graphene::Rect::new(0.0, by as f32, w as f32, p as f32),
                 );
                 let bar_w = ((slot_w - 2.0).max(p) / p).floor().max(1.0) * p;
@@ -475,7 +505,7 @@ mod st_gpu_imp {
                     let bx = ((idx as f64 * slot_w + (slot_w - bar_w) * 0.5) / p).round() * p;
                     if idx == data.current_hour {
                         snapshot.append_color(
-                            &rgba_u8(base_c, 0.10),
+                            &rgba_u8(pal.accent, 0.14),
                             &gtk::graphene::Rect::new(
                                 bx as f32,
                                 top_pad as f32,
@@ -517,6 +547,13 @@ mod st_gpu_imp {
                                     sh as f32,
                                 ),
                             );
+                            if bar_w >= 4.0 && sh >= 4.0 {
+                                let hi = pixel_widgets::mix_u8(*rgb, [255, 255, 255], 0.42);
+                                snapshot.append_color(
+                                    &rgba_u8(hi, 1.0),
+                                    &gtk::graphene::Rect::new(bx as f32, ny as f32, bar_w as f32, 1.0),
+                                );
+                            }
                         }
                         cur_y = ny;
                     }

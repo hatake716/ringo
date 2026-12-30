@@ -1586,8 +1586,8 @@ where
 }
 
 /// Build a preview card comparing Liquid Glass desktop widgets (`"default"`)
-/// with 16-bit console-style pixel-art desktop widgets (`"pixel-art"`) tinted with the active accent
-/// and synchronized with System Settings transparency.
+/// with Mac OS 9 Platinum & Classic icon-inspired pixel-art desktop widgets (`"pixel-art"`)
+/// tinted with the active accent and synchronized with System Settings transparency.
 pub fn build_widget_style_preview<F, T>(
     style: &'static str,
     get_accent_rgb: F,
@@ -1632,15 +1632,15 @@ where
             let [r, g, b] = accent;
             bg.add_color_stop_rgb(
                 0.0,
-                0.09 + f64::from(r) / 255.0 * 0.09,
-                0.10 + f64::from(g) / 255.0 * 0.09,
-                0.15 + f64::from(b) / 255.0 * 0.12,
+                0.28 + f64::from(r) / 255.0 * 0.14,
+                0.36 + f64::from(g) / 255.0 * 0.14,
+                0.50 + f64::from(b) / 255.0 * 0.18,
             );
             bg.add_color_stop_rgb(
                 1.0,
-                0.14 + f64::from(r) / 255.0 * 0.12,
-                0.13 + f64::from(g) / 255.0 * 0.11,
-                0.22 + f64::from(b) / 255.0 * 0.14,
+                0.22 + f64::from(r) / 255.0 * 0.12,
+                0.30 + f64::from(g) / 255.0 * 0.12,
+                0.44 + f64::from(b) / 255.0 * 0.16,
             );
         } else {
             bg.add_color_stop_rgb(0.0, 0.89, 0.92, 0.97);
@@ -1661,103 +1661,170 @@ where
         if style == "pixel-art" {
             cr.set_antialias(cairo::Antialias::None);
             let p = 2.0;
-            let [ink, _shadow, acc, tint, paper] =
+            let [pal_ink, pal_shadow, acc, pal_tint, pal_paper] =
                 ringo_common::color::icons8_accent_palette(accent);
-            let f_rgb = |c: [u8; 3]| {
+            let mix_rgb = |a: [u8; 3], b: [u8; 3], amt: f64| -> (f64, f64, f64) {
+                let u = amt.clamp(0.0, 1.0);
                 (
-                    f64::from(c[0]) / 255.0,
-                    f64::from(c[1]) / 255.0,
-                    f64::from(c[2]) / 255.0,
+                    (f64::from(a[0]) * (1.0 - u) + f64::from(b[0]) * u) / 255.0,
+                    (f64::from(a[1]) * (1.0 - u) + f64::from(b[1]) * u) / 255.0,
+                    (f64::from(a[2]) * (1.0 - u) + f64::from(b[2]) * u) / 255.0,
                 )
             };
-            let ink_f = f_rgb(ink);
-            let acc_f = f_rgb(acc);
-            let tint_f = f_rgb(tint);
-            let paper_f = f_rgb(paper);
+            // Subtle Mac OS 9 woven desktop pixel pattern behind preview windows
+            let weave = mix_rgb([74, 98, 142], pal_shadow, 0.25);
+            cr.set_source_rgba(weave.0, weave.1, weave.2, 0.55);
+            let mut py = 0.0;
+            while py < hf {
+                let mut px = 0.0;
+                while px < wf {
+                    cr.rectangle(px, py, 2.0, 1.0);
+                    cr.rectangle(px + 2.0, py + 1.0, 2.0, 1.0);
+                    px += 4.0;
+                }
+                py += 4.0;
+            }
+            let _ = cr.fill();
 
-            let stepped_path = |x: f64, y: f64, cw: f64, ch: f64| {
-                cr.new_sub_path();
-                cr.move_to(x + 2.0 * p, y);
-                cr.line_to(x + cw - 2.0 * p, y);
-                cr.line_to(x + cw - 2.0 * p, y + p);
-                cr.line_to(x + cw - p, y + p);
-                cr.line_to(x + cw - p, y + 2.0 * p);
-                cr.line_to(x + cw, y + 2.0 * p);
-                cr.line_to(x + cw, y + ch - 2.0 * p);
-                cr.line_to(x + cw - p, y + ch - 2.0 * p);
-                cr.line_to(x + cw - p, y + ch - p);
-                cr.line_to(x + cw - 2.0 * p, y + ch - p);
-                cr.line_to(x + cw - 2.0 * p, y + ch);
-                cr.line_to(x + 2.0 * p, y + ch);
-                cr.line_to(x + 2.0 * p, y + ch - p);
-                cr.line_to(x + p, y + ch - p);
-                cr.line_to(x + p, y + ch - 2.0 * p);
-                cr.line_to(x, y + ch - 2.0 * p);
-                cr.line_to(x, y + 2.0 * p);
-                cr.line_to(x + p, y + 2.0 * p);
-                cr.line_to(x + p, y + p);
-                cr.line_to(x + 2.0 * p, y + p);
-                cr.close_path();
-            };
-            let draw_outline = |x: f64, y: f64, cw: f64, ch: f64| {
+            let ink_f = mix_rgb(pal_ink, [16, 17, 22], 0.68);
+            let chrome_f = mix_rgb([222, 222, 227], pal_paper, 0.16);
+            let stripe_f = mix_rgb([154, 154, 166], pal_tint, 0.14);
+            let shade_f = mix_rgb([164, 164, 176], pal_tint, 0.16);
+            let well_f = mix_rgb([249, 249, 252], pal_paper, 0.18);
+            let acc_f = mix_rgb(acc, acc, 0.0);
+
+            let draw_mac9_mini_window = |x: f64, y: f64, cw: f64, ch: f64, weather_sky: bool| {
+                // Hard orthogonal Mac OS 9 window drop shadow
+                {
+                    let _ = cr.save();
+                    cr.push_group();
+                    cr.rectangle(x + p, y + p, cw, ch);
+                    cr.set_source_rgba(ink_f.0, ink_f.1, ink_f.2, pixel_shadow_alpha);
+                    let _ = cr.fill();
+                    cr.set_operator(cairo::Operator::Clear);
+                    cr.rectangle(x, y, cw, ch);
+                    let _ = cr.fill();
+                    let _ = cr.pop_group_to_source();
+                    let _ = cr.paint();
+                    let _ = cr.restore();
+                }
+                let hdr_h = 8.0;
+                let bx = x + 1.0;
+                let by = y + 1.0;
+                let bw = cw - 2.0;
+                let bh = ch - 2.0;
+
+                // Platinum outer frame bevel
+                cr.set_source_rgba(chrome_f.0, chrome_f.1, chrome_f.2, (0.45 + 0.55 * t).clamp(card_alpha, 0.98));
+                cr.rectangle(bx, by, bw, bh);
+                let _ = cr.fill();
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.72 + 0.24 * t);
+                cr.rectangle(bx, by, bw, 1.0);
+                cr.rectangle(bx, by, 1.0, bh);
+                let _ = cr.fill();
+                cr.set_source_rgba(shade_f.0, shade_f.1, shade_f.2, 0.70 + 0.25 * t);
+                cr.rectangle(bx, by + bh - 1.0, bw, 1.0);
+                cr.rectangle(bx + bw - 1.0, by, 1.0, bh);
+                let _ = cr.fill();
+
+                // Platinum titlebar pinstripes + Close Box (left) + WindowShade Box (right)
+                cr.set_source_rgba(stripe_f.0, stripe_f.1, stripe_f.2, (0.55 + 0.40 * t).min(0.95));
+                for sy in [y + 2.0, y + 4.0, y + 6.0] {
+                    cr.rectangle(bx + 7.0, sy, (bw - 14.0).max(4.0), 1.0);
+                }
+                let _ = cr.fill();
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.65 + 0.25 * t);
+                for sy in [y + 3.0, y + 5.0] {
+                    cr.rectangle(bx + 7.0, sy, (bw - 14.0).max(4.0), 1.0);
+                }
+                let _ = cr.fill();
+                // Left Close Box & Right WindowShade Box
+                cr.set_source_rgba(chrome_f.0, chrome_f.1, chrome_f.2, 0.95);
+                cr.rectangle(bx + 2.0, y + 2.0, 4.0, 4.0);
+                cr.rectangle(bx + bw - 6.0, y + 2.0, 4.0, 4.0);
+                let _ = cr.fill();
                 cr.set_source_rgba(ink_f.0, ink_f.1, ink_f.2, pixel_border_alpha);
-                cr.rectangle(x + 2.0 * p, y, cw - 4.0 * p, p);
-                cr.rectangle(x + 2.0 * p, y + ch - p, cw - 4.0 * p, p);
-                cr.rectangle(x, y + 2.0 * p, p, ch - 4.0 * p);
-                cr.rectangle(x + cw - p, y + 2.0 * p, p, ch - 4.0 * p);
-                cr.rectangle(x + p, y + p, p, p);
-                cr.rectangle(x + cw - 2.0 * p, y + p, p, p);
-                cr.rectangle(x + p, y + ch - 2.0 * p, p, p);
-                cr.rectangle(x + cw - 2.0 * p, y + ch - 2.0 * p, p, p);
+                cr.rectangle(bx + 2.0, y + 2.0, 4.0, 1.0);
+                cr.rectangle(bx + 2.0, y + 5.0, 4.0, 1.0);
+                cr.rectangle(bx + bw - 6.0, y + 2.0, 4.0, 1.0);
+                cr.rectangle(bx + bw - 6.0, y + 4.0, 4.0, 1.0);
+                cr.rectangle(bx, y + hdr_h, bw, 1.0);
+                let _ = cr.fill();
+
+                // Sunken interior content well
+                let wx = bx + 2.0;
+                let wy = y + hdr_h + 2.0;
+                let ww = (bw - 4.0).max(4.0);
+                let wh = (ch - hdr_h - 4.0).max(4.0);
+                if weather_sky {
+                    let _ = cr.save();
+                    cr.rectangle(wx, wy, ww, wh);
+                    cr.clip();
+                    cr.push_group();
+                    cr.set_source_rgb(0.18, 0.45, 0.78);
+                    cr.rectangle(wx, wy, ww, 8.0);
+                    let _ = cr.fill();
+                    cr.set_source_rgb(0.29, 0.60, 0.88);
+                    cr.rectangle(wx, wy + 8.0, ww, 8.0);
+                    let _ = cr.fill();
+                    cr.set_source_rgb(0.44, 0.72, 0.94);
+                    cr.rectangle(wx, wy + 16.0, ww, (wh - 16.0).max(0.0));
+                    let _ = cr.fill();
+                    // 2x2 Bayer dither checkerboard seam
+                    cr.set_source_rgb(0.29, 0.60, 0.88);
+                    let mut dx = wx;
+                    while dx + p <= wx + ww {
+                        cr.rectangle(dx, wy + 6.0, p, p);
+                        dx += p * 2.0;
+                    }
+                    cr.set_source_rgb(0.44, 0.72, 0.94);
+                    let mut dx2 = wx + p;
+                    while dx2 + p <= wx + ww {
+                        cr.rectangle(dx2, wy + 14.0, p, p);
+                        dx2 += p * 2.0;
+                    }
+                    let _ = cr.fill();
+                    let _ = cr.pop_group_to_source();
+                    let _ = cr.paint_with_alpha(weather_alpha);
+                    let _ = cr.restore();
+                } else {
+                    cr.set_source_rgba(well_f.0, well_f.1, well_f.2, card_alpha);
+                    cr.rectangle(wx, wy, ww, wh);
+                    let _ = cr.fill();
+                }
+                // Sunken well 1px shadow on top/left & highlight on bottom/right
+                cr.set_source_rgba(shade_f.0, shade_f.1, shade_f.2, 0.78);
+                cr.rectangle(wx, wy, ww, 1.0);
+                cr.rectangle(wx, wy, 1.0, wh);
+                let _ = cr.fill();
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.75);
+                cr.rectangle(wx, wy + wh - 1.0, ww, 1.0);
+                cr.rectangle(wx + ww - 1.0, wy, 1.0, wh);
+                let _ = cr.fill();
+
+                // Sharp 1px Mac OS 9 outer black window frame
+                cr.set_source_rgba(ink_f.0, ink_f.1, ink_f.2, pixel_border_alpha);
+                cr.rectangle(x, y, cw, 1.0);
+                cr.rectangle(x, y + ch - 1.0, cw, 1.0);
+                cr.rectangle(x, y, 1.0, ch);
+                cr.rectangle(x + cw - 1.0, y, 1.0, ch);
                 let _ = cr.fill();
             };
 
-            // Left miniature pixel clock card
-            {
-                let _ = cr.save();
-                cr.push_group();
-                stepped_path(left_x + p, cy + p, card_w, card_h);
-                cr.set_source_rgba(ink_f.0, ink_f.1, ink_f.2, pixel_shadow_alpha);
-                let _ = cr.fill();
-                cr.set_operator(cairo::Operator::Clear);
-                stepped_path(left_x, cy, card_w, card_h);
-                let _ = cr.fill();
-                let _ = cr.pop_group_to_source();
-                let _ = cr.paint();
-                let _ = cr.restore();
-            }
-            {
-                let _ = cr.save();
-                stepped_path(left_x, cy, card_w, card_h);
-                cr.clip();
-                cr.set_source_rgba(paper_f.0, paper_f.1, paper_f.2, card_alpha);
-                cr.rectangle(left_x, cy, card_w, card_h);
-                let _ = cr.fill();
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.50 + 0.40 * t);
-                cr.rectangle(left_x + 2.0 * p, cy + p, card_w - 4.0 * p, p);
-                cr.rectangle(left_x + p, cy + 2.0 * p, p, card_h - 4.0 * p);
-                let _ = cr.fill();
-                cr.set_source_rgba(tint_f.0, tint_f.1, tint_f.2, 0.24 + 0.50 * t);
-                cr.rectangle(left_x + 2.0 * p, cy + card_h - 2.0 * p, card_w - 4.0 * p, p);
-                let _ = cr.fill();
-                let _ = cr.restore();
-            }
-            draw_outline(left_x, cy, card_w, card_h);
-
-            // Pixel clock sprite inside left card (10x10 grid at p=2 -> 20x20)
-            let dial_ox = left_x + 6.0;
-            let dial_oy = cy + 7.0;
-            let clock_sprite: [&str; 10] = [
-                "...0000...",
-                "..0WWWW0..",
-                ".0WWAAWW0.",
-                "0WWWWWWWW0",
-                "0WW0WW0WW0",
-                "0WWW000WW0",
-                "0WWWWWWWW0",
-                ".0WWWWWW0.",
-                "..0WWWW0..",
-                "...0000...",
+            // Left miniature Mac OS 9 Clock window + Watch desk accessory dial (9x9 grid at p=2 -> 18x18)
+            draw_mac9_mini_window(left_x, cy, card_w, card_h, false);
+            let dial_ox = left_x + 7.0;
+            let dial_oy = cy + 12.0;
+            let clock_sprite: [&str; 9] = [
+                "..00000..",
+                ".0WWAAW0.",
+                "0WWW0WWW0",
+                "0WWW0WWW0",
+                "0WWW000W0",
+                "0WWWWWWW0",
+                "0WWWWWWW0",
+                ".0WWWWW0.",
+                "..00000..",
             ];
             for (gy, row) in clock_sprite.iter().enumerate() {
                 for (gx, ch) in row.bytes().enumerate() {
@@ -1775,42 +1842,10 @@ where
                 }
             }
 
-            // Right miniature pixel weather card (3 flat retro sky bands + sun & cloud sprite)
-            {
-                let _ = cr.save();
-                cr.push_group();
-                stepped_path(right_x + p, cy + p, card_w, card_h);
-                cr.set_source_rgba(ink_f.0, ink_f.1, ink_f.2, pixel_shadow_alpha);
-                let _ = cr.fill();
-                cr.set_operator(cairo::Operator::Clear);
-                stepped_path(right_x, cy, card_w, card_h);
-                let _ = cr.fill();
-                let _ = cr.pop_group_to_source();
-                let _ = cr.paint();
-                let _ = cr.restore();
-            }
-            {
-                let _ = cr.save();
-                stepped_path(right_x, cy, card_w, card_h);
-                cr.clip();
-                cr.push_group();
-                cr.set_source_rgb(0.18, 0.45, 0.78);
-                cr.rectangle(right_x, cy, card_w, 12.0);
-                let _ = cr.fill();
-                cr.set_source_rgb(0.29, 0.60, 0.88);
-                cr.rectangle(right_x, cy + 12.0, card_w, 11.0);
-                let _ = cr.fill();
-                cr.set_source_rgb(0.44, 0.72, 0.94);
-                cr.rectangle(right_x, cy + 23.0, card_w, card_h - 23.0);
-                let _ = cr.fill();
-                let _ = cr.pop_group_to_source();
-                let _ = cr.paint_with_alpha(weather_alpha);
-                let _ = cr.restore();
-            }
-            draw_outline(right_x, cy, card_w, card_h);
-
+            // Right miniature Mac OS 9 Weather window + shaded sun/cloud sprite
+            draw_mac9_mini_window(right_x, cy, card_w, card_h, true);
             let weather_ox = right_x + 6.0;
-            let weather_oy = cy + 6.0;
+            let weather_oy = cy + 12.0;
             let weather_sprite: [&str; 8] = [
                 "..YY......",
                 ".YYYY.WW..",

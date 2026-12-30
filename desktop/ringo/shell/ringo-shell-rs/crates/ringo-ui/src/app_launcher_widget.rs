@@ -3041,20 +3041,23 @@ mod drop_guide_imp {
                         if rs.pixel_art {
                             let step = 2.0_f32;
                             let arm = ((icon_sz * 0.26).max(6.0)) as f32;
-                            let c = crate::pixel_widgets::rgba_u8(accent, 0.58);
-                            let pb = gtk::gsk::PathBuilder::new();
+                            let pal = crate::pixel_widgets::macos9_palette(rs);
+                            let c = crate::pixel_widgets::rgba_u8(pal.accent, 0.90);
+                            let hi = crate::pixel_widgets::rgba_u8(pal.chrome_hi, 0.85);
                             for (dx, dy, sx_dir, sy_dir) in [
                                 (ix as f32, iy as f32, 1.0_f32, 1.0_f32),
                                 ((ix + icon_sz) as f32, iy as f32, -1.0, 1.0),
                                 (ix as f32, (iy + icon_sz) as f32, 1.0, -1.0),
                                 ((ix + icon_sz) as f32, (iy + icon_sz) as f32, -1.0, -1.0),
                             ] {
-                                pb.move_to(dx + sx_dir * arm, dy);
-                                pb.line_to(dx, dy);
-                                pb.line_to(dx, dy + sy_dir * arm);
+                                let hx = if sx_dir > 0.0 { dx } else { dx - arm };
+                                let vy = if sy_dir > 0.0 { dy } else { dy - arm };
+                                let vx = if sx_dir > 0.0 { dx } else { dx - step };
+                                let hy = if sy_dir > 0.0 { dy } else { dy - step };
+                                snapshot.append_color(&c, &gtk::graphene::Rect::new(hx, hy, arm, step));
+                                snapshot.append_color(&c, &gtk::graphene::Rect::new(vx, vy, step, arm));
+                                snapshot.append_color(&hi, &gtk::graphene::Rect::new(vx, hy, step, step));
                             }
-                            let stroke = gtk::gsk::Stroke::new(step);
-                            snapshot.append_stroke(&pb.to_path(), &stroke, &c);
                         } else {
                             let r = gtk::graphene::Rect::new(
                                 ix as f32,

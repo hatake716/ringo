@@ -1904,6 +1904,7 @@ impl SessionLockHandler for RingoState {
 
     fn lock(&mut self, confirmation: SessionLocker) {
         crate::input::deactivate_active_pointer_constraint(self);
+        self.cancel_mouse_gesture();
         self.overlays.begin_lock();
         // Confirm the ext-session-lock-v1 lock immediately so external lockers don't hang.
         confirmation.lock();

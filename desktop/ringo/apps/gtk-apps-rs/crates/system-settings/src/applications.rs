@@ -1,5 +1,5 @@
 //! Default applications, removable media handling, live background execution control,
-//! and real-time synchronized notification/device permissions (`applications`).
+//! and real-time synchronized device permissions (`applications`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1004,97 +1004,6 @@ fn populate_background_group(
     }
 }
 
-fn notification_row_subtitle(app: &notifications::UnifiedNotificationApp) -> String {
-    let state = if !app.enabled {
-        "通知しない"
-    } else if app.show_banners {
-        "バナーを出す"
-    } else {
-        "通知のみ (バナーなし)"
-    };
-    if app.name != app.app_id {
-        format!("{state} · {}", app.app_id)
-    } else {
-        state.to_string()
-    }
-}
-
-fn populate_notifications_group(
-    root: &gtk::Box,
-    group: &adw::PreferencesGroup,
-    rows: &RefCell<Vec<gtk::Widget>>,
-    apps: &[notifications::UnifiedNotificationApp],
-    global_banners: bool,
-    on_mutated: &Rc<dyn Fn()>,
-) {
-    for old in rows.borrow_mut().drain(..) {
-        group.remove(&old);
-    }
-
-    let desc = if !global_banners {
-        format!(
-            "通知を出してよいか（{} 件・おやすみモード中: バナー非表示・「アプリごとの通知」とリアルタイム同期）",
-            apps.len()
-        )
-    } else if !apps.is_empty() {
-        format!(
-            "通知を出してよいか（{} 件・「アプリごとの通知」および通知デーモンとリアルタイム同期）",
-            apps.len()
-        )
-    } else {
-        "通知を出してよいか（「アプリごとの通知」および通知デーモンとリアルタイム同期）"
-            .to_string()
-    };
-    group.set_description(Some(&desc));
-
-    if apps.is_empty() {
-        let empty = adw::ActionRow::builder()
-            .title("通知を出したアプリがまだありません")
-            .subtitle("アプリが通知を出すと自動的にここへ追加されます")
-            .build();
-        group.add(&empty);
-        rows.borrow_mut().push(empty.upcast());
-        return;
-    }
-
-    for app in apps {
-        let row = adw::SwitchRow::builder()
-            .title(&app.name)
-            .subtitle(notification_row_subtitle(app))
-            .build();
-        if let Some(ic) = notifications::app_icon_for(&app.app_id) {
-            let img = gtk::Image::from_gicon(&ic);
-            img.set_pixel_size(24);
-            row.add_prefix(&img);
-        }
-        let syncing = Rc::new(Cell::new(true));
-        row.set_active(app.enabled);
-        syncing.set(false);
-
-        let root_err = root.clone();
-        let app_id = app.app_id.clone();
-        let on_mutated_cb = Rc::clone(on_mutated);
-        let syncing_cb = Rc::clone(&syncing);
-        row.connect_active_notify(move |sw| {
-            if syncing_cb.get() {
-                return;
-            }
-            let allow = sw.is_active();
-            if let Some(err) = notifications::set_unified_notification_enabled(&app_id, allow) {
-                syncing_cb.set(true);
-                sw.set_active(!allow);
-                syncing_cb.set(false);
-                helpers::show_error_for(&root_err, "通知の権限を変えられなかった", &err);
-            } else {
-                on_mutated_cb();
-            }
-        });
-
-        group.add(&row);
-        rows.borrow_mut().push(row.upcast());
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SimplePermRowModel {
     app_id: String,
@@ -1201,15 +1110,6 @@ pub fn build_applications_page() -> gtk::Box {
     let last_bg: Rc<RefCell<Option<Vec<BackgroundRowModel>>>> = Rc::new(RefCell::new(None));
     page.add(&bg_grp);
 
-    let notif_grp = adw::PreferencesGroup::builder()
-        .title("通知")
-        .description("通知を出してよいか（「アプリごとの通知」および通知デーモンとリアルタイム同期）")
-        .build();
-    let notif_rows: Rc<RefCell<Vec<gtk::Widget>>> = Rc::new(RefCell::new(Vec::new()));
-    let last_notif: Rc<RefCell<Option<(bool, Vec<notifications::UnifiedNotificationApp>)>>> =
-        Rc::new(RefCell::new(None));
-    page.add(&notif_grp);
-
     let mut extra_groups = Vec::new();
     for &(table, key, title, subtitle) in EXTRA_PERMISSION_TABLES {
         let g = adw::PreferencesGroup::builder()
@@ -1229,10 +1129,6 @@ pub fn build_applications_page() -> gtk::Box {
 
     root.append(&page);
 
-    // Keep live per-child GSettings watchers so toggling inside 「アプリごとの通知」
-    // (or via gsettings/dconf) updates the 「通知」 section instantaneously.
-    let child_notif_watchers: Rc<RefCell<HashMap<String, gio::Settings>>> =
-        Rc::new(RefCell::new(HashMap::new()));
     let refresh_queued = Rc::new(Cell::new(false));
     let refresh_fn_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
 
@@ -1254,32 +1150,6 @@ pub fn build_applications_page() -> gtk::Box {
         })
     };
 
-    let sync_child_watchers = {
-        let watchers = Rc::clone(&child_notif_watchers);
-        let sched = Rc::clone(&schedule_refresh);
-        Rc::new(move |apps: &[notifications::UnifiedNotificationApp]| {
-            let wanted: HashSet<String> = apps
-                .iter()
-                .filter(|a| !a.child.is_empty())
-                .map(|a| a.child.clone())
-                .collect();
-            let mut map = watchers.borrow_mut();
-            map.retain(|k, _| wanted.contains(k));
-            for child in wanted {
-                if map.contains_key(&child) {
-                    continue;
-                }
-                if let Some(settings) = notifications::app_settings(&child) {
-                    let s1 = Rc::clone(&sched);
-                    settings.connect_changed(Some("enable"), move |_, _| s1());
-                    let s2 = Rc::clone(&sched);
-                    settings.connect_changed(Some("show-banners"), move |_, _| s2());
-                    map.insert(child, settings);
-                }
-            }
-        })
-    };
-
     let refresh_all: Rc<dyn Fn()> = {
         let root_w = root.downgrade();
         let defaults_grp = defaults_grp.clone();
@@ -1288,10 +1158,6 @@ pub fn build_applications_page() -> gtk::Box {
         let bg_grp = bg_grp.clone();
         let bg_rows = Rc::clone(&bg_rows);
         let last_bg = Rc::clone(&last_bg);
-        let notif_grp = notif_grp.clone();
-        let notif_rows = Rc::clone(&notif_rows);
-        let last_notif = Rc::clone(&last_notif);
-        let sync_watchers = Rc::clone(&sync_child_watchers);
         let sched = Rc::clone(&schedule_refresh);
         let extra_groups = extra_groups.clone();
         Rc::new(move || {
@@ -1311,24 +1177,6 @@ pub fn build_applications_page() -> gtk::Box {
                 *last_bg.borrow_mut() = Some(bg_models);
             }
 
-            let global_banners = helpers::try_settings(notif_common::BASE_SCHEMA)
-                .map(|s| s.boolean("show-banners"))
-                .unwrap_or(true);
-            let notif_apps = notifications::list_unified_notification_apps();
-            sync_watchers(&notif_apps);
-            let notif_snap = (global_banners, notif_apps);
-            if last_notif.borrow().as_ref() != Some(&notif_snap) {
-                populate_notifications_group(
-                    &root_live,
-                    &notif_grp,
-                    &notif_rows,
-                    &notif_snap.1,
-                    notif_snap.0,
-                    &sched,
-                );
-                *last_notif.borrow_mut() = Some(notif_snap);
-            }
-
             for (table, key, grp, rows, last_slot) in &extra_groups {
                 let models = collect_extra_permission_models(table, key);
                 if last_slot.borrow().as_ref() != Some(&models) {
@@ -1339,20 +1187,10 @@ pub fn build_applications_page() -> gtk::Box {
         })
     };
 
-    notifications::reconcile_stale_portal_disables();
     *refresh_fn_slot.borrow_mut() = Some(Rc::clone(&refresh_all));
     refresh_all();
 
     // --- Real-time system subscriptions ---
-    let base_notif_settings: Rc<RefCell<Option<gio::Settings>>> = Rc::new(RefCell::new(None));
-    if let Some(base) = helpers::try_settings(notif_common::BASE_SCHEMA) {
-        let s1 = Rc::clone(&schedule_refresh);
-        base.connect_changed(Some("application-children"), move |_, _| s1());
-        let s2 = Rc::clone(&schedule_refresh);
-        base.connect_changed(Some("show-banners"), move |_, _| s2());
-        *base_notif_settings.borrow_mut() = Some(base);
-    }
-
     let app_monitor = gio::AppInfoMonitor::get();
     let app_mon_sig = {
         let sched = Rc::clone(&schedule_refresh);
@@ -1362,11 +1200,9 @@ pub fn build_applications_page() -> gtk::Box {
     let dbus_subs: Rc<RefCell<Vec<(gio::DBusConnection, gio::SignalSubscriptionId)>>> =
         Rc::new(RefCell::new(Vec::new()));
     if let Some(bus) = notifications::session_bus() {
-        // 1. PermissionStore.Changed (background, notifications, devices, location).
+        // 1. PermissionStore.Changed (background, devices, location).
         {
             let sched = Rc::clone(&schedule_refresh);
-            let prev_notif_portal =
-                Rc::new(RefCell::new(notifications::lookup_notification_permissions()));
             let id = bus.signal_subscribe(
                 Some(notif_common::PERMISSION_STORE_BUS),
                 Some(notif_common::PERMISSION_STORE_IFACE),
@@ -1375,30 +1211,11 @@ pub fn build_applications_page() -> gtk::Box {
                 None,
                 gio::DBusSignalFlags::NONE,
                 move |_conn, _sender, _path, _iface, _signal, params| {
-                    let table = params.child_value(0).str().map(str::to_string);
-                    let id = params.child_value(1).str().map(str::to_string);
-                    if table.as_deref() == Some(notif_common::NOTIFICATIONS_TABLE)
-                        && id.as_deref() == Some(notif_common::NOTIFICATIONS_ID)
-                    {
-                        if let Some(raw_map) =
-                            params.child_value(4).get::<HashMap<String, Vec<String>>>()
-                        {
-                            let parsed: HashMap<String, bool> = raw_map
-                                .into_iter()
-                                .filter(|(app, _)| !app.is_empty())
-                                .map(|(app, vals)| (app, vals.iter().any(|v| v == "yes")))
-                                .collect();
-                            let changed = notifications::diff_portal_permissions(
-                                &prev_notif_portal.borrow(),
-                                &parsed,
-                            );
-                            *prev_notif_portal.borrow_mut() = parsed;
-                            if !changed.is_empty() {
-                                notifications::sync_portal_notifications_to_gsettings(&changed);
-                            }
-                        }
+                    let table_val = params.child_value(0);
+                    let table = table_val.str();
+                    if matches!(table, Some("background" | "devices" | "location")) {
+                        sched();
                     }
-                    sched();
                 },
             );
             dbus_subs.borrow_mut().push((bus.clone(), id));
@@ -1486,8 +1303,6 @@ pub fn build_applications_page() -> gtk::Box {
     let app_mon_sig_cell = RefCell::new(Some(app_mon_sig));
     root.connect_destroy(move |_| {
         *refresh_fn_slot.borrow_mut() = None;
-        let _ = base_notif_settings.borrow_mut().take();
-        child_notif_watchers.borrow_mut().clear();
         for (bus, id) in dbus_subs.borrow_mut().drain(..) {
             bus.signal_unsubscribe(id);
         }

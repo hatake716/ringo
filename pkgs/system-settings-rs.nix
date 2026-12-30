@@ -136,7 +136,7 @@ stdenvNoCC.mkDerivation {
       GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none ADW_DISABLE_PORTAL=1 \
       sh -eu -c '
         RINGO_EXPECT_LIQUID_GLASS=1 "$1" --self-check
-        "$1" --panel appearance,desktop,system,keyboard,sound,control-center,online-accounts,power,printers,applications,bluetooth,display,network,software-update --smoke-test
+        "$1" --panel appearance,desktop,system,keyboard,mouse,trackpad,sound,control-center,online-accounts,power,printers,notifications,applications,bluetooth,display,network,software-update --smoke-test
       ' _ "$out/bin/nixos-system-settings"
     runHook postInstallCheck
   '';

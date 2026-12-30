@@ -16,8 +16,8 @@ pub use decorations::{
     DecorationCache, SsdButton, SsdHit, SSD_CORNER_RADIUS, SSD_TITLEBAR_HEIGHT,
 };
 pub use overlay::{
-    DragLayoutPickerOverlay, FocusHintOverlay, OverlayState, SnapLayoutModalOverlay,
-    TilePreviewOverlay, TilingPopupOverlay,
+    DragLayoutPickerOverlay, FocusHintOverlay, MouseGestureOverlay, OverlayState,
+    SnapLayoutModalOverlay, TilePreviewOverlay, TilingPopupOverlay,
 };
 pub use scene::{
     compose_output_elements, wl_surface_key, GpuWallpaperCache, RingoRenderElement, SceneBufferCache,

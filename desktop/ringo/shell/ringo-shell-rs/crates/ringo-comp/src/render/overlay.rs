@@ -375,6 +375,15 @@ pub struct FocusHintOverlay {
     pub alpha: u8,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct MouseGestureOverlay {
+    pub monitor_name: String,
+    pub points: Vec<(f64, f64)>,
+    pub stroke_arrows: String,
+    pub action_label: String,
+    pub matched: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct OverlayState {
     pub overview_active: bool,
@@ -394,6 +403,7 @@ pub struct OverlayState {
     pub snap_layout_modal: Option<SnapLayoutModalOverlay>,
     pub tiling_popup: Option<TilingPopupOverlay>,
     pub focus_hint: Option<FocusHintOverlay>,
+    pub mouse_gesture: Option<MouseGestureOverlay>,
     version: u64,
     raster_serial: u64,
     pam_tx: Option<Receiver<bool>>,
@@ -454,6 +464,7 @@ impl OverlayState {
             || self.snap_layout_modal.is_some()
             || self.tiling_popup.is_some()
             || self.focus_hint.is_some()
+            || self.mouse_gesture.is_some()
     }
 
     pub fn has_active_for_output(&self, output_name: &str) -> bool {
@@ -479,6 +490,10 @@ impl OverlayState {
                 .focus_hint
                 .as_ref()
                 .is_some_and(|h| h.monitor_name == output_name)
+            || self
+                .mouse_gesture
+                .as_ref()
+                .is_some_and(|mg| mg.monitor_name == output_name)
     }
 
     pub fn is_instant_overlay_for_output(&self, output_name: &str) -> bool {
@@ -502,6 +517,10 @@ impl OverlayState {
                 .focus_hint
                 .as_ref()
                 .is_some_and(|h| h.monitor_name == output_name)
+            || self
+                .mouse_gesture
+                .as_ref()
+                .is_some_and(|mg| mg.monitor_name == output_name)
     }
 
     pub fn is_sole_focus_hint_for_output(&self, output_name: &str) -> bool {
@@ -513,6 +532,7 @@ impl OverlayState {
             && self.drag_layout_picker.is_none()
             && self.snap_layout_modal.is_none()
             && self.tiling_popup.is_none()
+            && self.mouse_gesture.is_none()
             && self
                 .focus_hint
                 .as_ref()
@@ -560,6 +580,7 @@ impl OverlayState {
         self.snap_layout_modal = None;
         self.tiling_popup = None;
         self.focus_hint = None;
+        self.mouse_gesture = None;
         self.lock_password.clear();
         self.lock_error = None;
         self.lock_verifying = false;
@@ -795,6 +816,12 @@ impl OverlayState {
                     draw_tiling_popup(&mut pixmap, tp, out_geo, appearance, accent, font_sys, swash);
                 }
             }
+            // Mouse gesture trail + stroke HUD.
+            if let Some(mg) = &self.mouse_gesture {
+                if mg.monitor_name == output_name {
+                    draw_mouse_gesture_overlay(&mut pixmap, mg, out_geo, appearance, accent, font_sys, swash);
+                }
+            }
         }
 
         self.raster_serial = self.raster_serial.wrapping_add(1).max(1);
@@ -904,6 +931,151 @@ fn draw_focus_hint(pixmap: &mut Pixmap, fh: &FocusHintOverlay, out_geo: RectI32,
         Color::from_rgba8(0, 0, 0, 0),
         Some((Color::from_rgba8(fh.color[0], fh.color[1], fh.color[2], alpha), s)),
     );
+}
+
+fn draw_mouse_gesture_overlay(
+    pixmap: &mut Pixmap,
+    mg: &MouseGestureOverlay,
+    out_geo: RectI32,
+    appearance: AppearanceMode,
+    accent: [u8; 3],
+    font_sys: &mut FontSystem,
+    swash: &mut SwashCache,
+) {
+    if mg.points.len() >= 2 {
+        let mut pb = PathBuilder::new();
+        let ox = out_geo.x as f64;
+        let oy = out_geo.y as f64;
+        pb.move_to((mg.points[0].0 - ox) as f32, (mg.points[0].1 - oy) as f32);
+        for &(gx, gy) in &mg.points[1..] {
+            pb.line_to((gx - ox) as f32, (gy - oy) as f32);
+        }
+        if let Some(path) = pb.finish() {
+            let mut glow_paint = Paint::default();
+            glow_paint.anti_alias = true;
+            glow_paint.set_color(Color::from_rgba8(accent[0], accent[1], accent[2], 70));
+            let mut glow_stroke = Stroke::default();
+            glow_stroke.width = 11.0;
+            glow_stroke.line_cap = LineCap::Round;
+            glow_stroke.line_join = tiny_skia::LineJoin::Round;
+            pixmap.stroke_path(&path, &glow_paint, &glow_stroke, Transform::identity(), None);
+
+            let mut line_paint = Paint::default();
+            line_paint.anti_alias = true;
+            let line_alpha = if mg.matched { 245 } else { 190 };
+            line_paint.set_color(Color::from_rgba8(accent[0], accent[1], accent[2], line_alpha));
+            let mut line_stroke = Stroke::default();
+            line_stroke.width = 4.2;
+            line_stroke.line_cap = LineCap::Round;
+            line_stroke.line_join = tiny_skia::LineJoin::Round;
+            pixmap.stroke_path(&path, &line_paint, &line_stroke, Transform::identity(), None);
+        }
+
+        let draw_dot = |pm: &mut Pixmap, x: f32, y: f32, r: f32, col: Color| {
+            let mut pb = PathBuilder::new();
+            pb.push_circle(x, y, r);
+            if let Some(p) = pb.finish() {
+                let mut paint = Paint::default();
+                paint.anti_alias = true;
+                paint.set_color(col);
+                pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+        };
+        let sx = (mg.points[0].0 - ox) as f32;
+        let sy = (mg.points[0].1 - oy) as f32;
+        draw_dot(pixmap, sx, sy, 5.0, Color::from_rgba8(255, 255, 255, 220));
+        if let Some(&(ex, ey)) = mg.points.last() {
+            draw_dot(
+                pixmap,
+                (ex - ox) as f32,
+                (ey - oy) as f32,
+                6.0,
+                Color::from_rgba8(accent[0], accent[1], accent[2], 245),
+            );
+        }
+    }
+
+    let arrow_text = if mg.stroke_arrows.is_empty() {
+        "ジェスチャー".to_string()
+    } else {
+        mg.stroke_arrows.clone()
+    };
+    let has_action = !mg.action_label.is_empty();
+    let (_, arrow_w) = shape_single_line(&arrow_text, 22.0, pixmap.width() as f32, font_sys);
+    let (_, act_w) = if has_action {
+        shape_single_line(&mg.action_label, 14.0, pixmap.width() as f32, font_sys)
+    } else {
+        (None, 0.0)
+    };
+    let pill_w = arrow_w.max(act_w).max(120.0) + 52.0;
+    let pill_h = if has_action { 68.0 } else { 44.0 };
+    let px = ((pixmap.width() as f32) - pill_w) * 0.5;
+    let py = ((pixmap.height() as f32) - pill_h) * 0.5;
+
+    let is_dark = appearance == AppearanceMode::Dark;
+    let bg = if is_dark {
+        Color::from_rgba8(24, 27, 36, 224)
+    } else {
+        Color::from_rgba8(248, 249, 252, 232)
+    };
+    let border_col = if mg.matched {
+        Color::from_rgba8(accent[0], accent[1], accent[2], 210)
+    } else if is_dark {
+        Color::from_rgba8(255, 255, 255, 72)
+    } else {
+        Color::from_rgba8(0, 0, 0, 42)
+    };
+    let primary_fg = if is_dark {
+        [248, 250, 255, 245]
+    } else {
+        [24, 28, 36, 245]
+    };
+    let secondary_fg = if mg.matched {
+        if is_dark {
+            [225, 236, 255, 238]
+        } else {
+            [30, 56, 108, 238]
+        }
+    } else if is_dark {
+        [182, 189, 204, 210]
+    } else {
+        [92, 98, 112, 215]
+    };
+
+    draw_soft_shadow(pixmap, px, py, pill_w, pill_h, 18.0, mg.matched.then_some(accent));
+    draw_glass_surface(
+        pixmap,
+        px,
+        py,
+        pill_w,
+        pill_h,
+        18.0,
+        bg,
+        Some((border_col, 1.5)),
+        if is_dark { 58 } else { 150 },
+    );
+    draw_text_centered(
+        pixmap,
+        &arrow_text,
+        px + pill_w * 0.5,
+        py + if has_action { 9.0 } else { 9.0 },
+        22.0,
+        primary_fg,
+        font_sys,
+        swash,
+    );
+    if has_action {
+        draw_text_centered(
+            pixmap,
+            &mg.action_label,
+            px + pill_w * 0.5,
+            py + 40.0,
+            14.0,
+            secondary_fg,
+            font_sys,
+            swash,
+        );
+    }
 }
 
 fn draw_tile_preview(

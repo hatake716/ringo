@@ -110,6 +110,13 @@ const OUTSIDE_SCHEMA: &[OutsideEntry] = &[
         who: "設定アプリのシステム (system.rs)",
     },
     OutsideEntry {
+        schema: "org.gnome.desktop.notifications",
+        from_app: true,
+        keys: &["show-banners", "show-in-lock-screen"],
+        prefix_match: false,
+        who: "設定アプリの通知 (notifications.rs)",
+    },
+    OutsideEntry {
         schema: "org.gnome.desktop.notifications.application",
         from_app: true,
         keys: &[
@@ -135,6 +142,35 @@ const OUTSIDE_SCHEMA: &[OutsideEntry] = &[
         keys: &["repeat", "delay", "repeat-interval"],
         prefix_match: false,
         who: "設定アプリのキーボード (keyboard.rs)",
+    },
+    OutsideEntry {
+        schema: "org.gnome.desktop.peripherals.mouse",
+        from_app: true,
+        keys: &[
+            "speed",
+            "natural-scroll",
+            "left-handed",
+            "double-click",
+            "middle-click-emulation",
+        ],
+        prefix_match: false,
+        who: "設定アプリのマウス (mouse.rs)",
+    },
+    OutsideEntry {
+        schema: "org.gnome.desktop.peripherals.touchpad",
+        from_app: true,
+        keys: &[
+            "speed",
+            "tap-to-click",
+            "tap-and-drag",
+            "click-method",
+            "natural-scroll",
+            "two-finger-scrolling-enabled",
+            "disable-while-typing",
+            "send-events",
+        ],
+        prefix_match: false,
+        who: "設定アプリのトラックパッド (trackpad.rs)",
     },
     OutsideEntry {
         schema: "org.gnome.settings-daemon.plugins.color",

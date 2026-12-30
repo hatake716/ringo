@@ -2,6 +2,10 @@
 //! Snap Assist (Tiling Popup) + Snap Layouts (`Super+Z`) navigation, drag-to-untile,
 //! complementing tile-group resize, `zwp_keyboard_shortcuts_inhibit_v1`, and 3-finger gestures.
 
+use ringo_common::gestures::{
+    config_path as gestures_config_path, GestureBinding, GesturesConfig, StrokeRecognizer,
+    GESTURE_ACTIONS,
+};
 use ringo_common::keybindings::{
     config_path as keybindings_config_path, parse_accel, KeybindingsConfig, BUILTIN_SHORTCUTS,
 };
@@ -11,12 +15,16 @@ use ringo_ipc::{
 };
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureBeginEvent,
-    GestureEndEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent, KeyState,
-    KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+    GestureEndEvent, GesturePinchUpdateEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent,
+    KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
 };
 use smithay::input::keyboard::{keysyms, FilterResult, Keysym, ModifiersState};
 use smithay::input::pointer::{
-    AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, MotionEvent, RelativeMotionEvent,
+    AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, GestureHoldBeginEvent,
+    GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent,
+    GesturePinchUpdateEvent as PointerGesturePinchUpdateEvent, GestureSwipeBeginEvent,
+    GestureSwipeEndEvent, GestureSwipeUpdateEvent as PointerGestureSwipeUpdateEvent, MotionEvent,
+    RelativeMotionEvent,
 };
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER};
@@ -29,6 +37,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::render::decorations::{
     hit_test_ssd, is_in_traffic_light_cluster, ssd_hit_cursor, SsdButton, SsdHit,
 };
+use crate::render::MouseGestureOverlay;
 use crate::session::spawn_detached_scoped;
 use crate::state::{InteractiveGrab, RingoState};
 use crate::wm::{
@@ -621,6 +630,709 @@ pub fn match_keybinding_with_raw(
     default_runtime().match_key(mods, sym, raw_sym)
 }
 
+/// Live-reloading trackpad & mouse gesture matcher backed by `~/.config/ringo/gestures.json`.
+pub struct GesturesRuntime {
+    config: GesturesConfig,
+    path: Option<PathBuf>,
+    last_mtime: Option<SystemTime>,
+    last_check: Instant,
+}
+
+impl GesturesRuntime {
+    pub fn from_config(config: GesturesConfig) -> Self {
+        Self {
+            config,
+            path: None,
+            last_mtime: None,
+            last_check: Instant::now(),
+        }
+    }
+
+    pub fn load() -> Self {
+        let path = gestures_config_path();
+        let last_mtime = path.as_ref().and_then(file_mtime);
+        let config = path
+            .as_deref()
+            .map(GesturesConfig::load_from)
+            .unwrap_or_default();
+        Self {
+            config,
+            path,
+            last_mtime,
+            last_check: Instant::now(),
+        }
+    }
+
+    pub fn reload_if_changed(&mut self) -> bool {
+        let Some(path) = self.path.clone() else {
+            return false;
+        };
+        let now = Instant::now();
+        if now.saturating_duration_since(self.last_check) < Duration::from_millis(250) {
+            return false;
+        }
+        self.last_check = now;
+        let cur_mtime = file_mtime(&path);
+        if cur_mtime == self.last_mtime {
+            return false;
+        }
+        self.last_mtime = cur_mtime;
+        self.config = GesturesConfig::load_from(&path);
+        true
+    }
+
+    pub fn config(&self) -> &GesturesConfig {
+        &self.config
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_config_for_test(&mut self, config: GesturesConfig) {
+        self.config = config;
+    }
+}
+
+pub struct ActiveMouseGesture {
+    pub button: u32,
+    pub press_time: u32,
+    pub recognizer: StrokeRecognizer,
+    pub wheel_triggered: bool,
+}
+
+const XKB_KEY_TAB: u32 = 23;
+const XKB_KEY_W: u32 = 25;
+const XKB_KEY_R: u32 = 27;
+const XKB_KEY_T: u32 = 28;
+const XKB_KEY_CTRL_L: u32 = 37;
+const XKB_KEY_SHIFT_L: u32 = 50;
+const XKB_KEY_Z: u32 = 52;
+const XKB_KEY_C: u32 = 54;
+const XKB_KEY_V: u32 = 55;
+const XKB_KEY_ALT_L: u32 = 64;
+const XKB_KEY_KP_MINUS: u32 = 82;
+const XKB_KEY_KP_PLUS: u32 = 86;
+const XKB_KEY_0: u32 = 19;
+const XKB_KEY_LEFT: u32 = 113;
+const XKB_KEY_RIGHT: u32 = 114;
+
+fn send_synthetic_key_chord(state: &mut RingoState, mod_xkb_codes: &[u32], key_xkb_code: u32) {
+    if state.overlays.locked {
+        return;
+    }
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        return;
+    };
+    if keyboard.current_focus().is_none() {
+        return;
+    }
+    let pressed = keyboard.pressed_keys();
+    let cur_mods = keyboard.modifier_state();
+    let mut pressed_mods: Vec<u32> = Vec::with_capacity(mod_xkb_codes.len());
+    let time = state.start_time.elapsed().as_millis() as u32;
+    for &mc in mod_xkb_codes {
+        let already_active = match mc {
+            XKB_KEY_CTRL_L => cur_mods.ctrl,
+            XKB_KEY_SHIFT_L => cur_mods.shift,
+            XKB_KEY_ALT_L => cur_mods.alt,
+            _ => false,
+        };
+        let kc = smithay::backend::input::Keycode::new(mc);
+        if !already_active && !pressed.contains(&kc) {
+            keyboard.input::<(), _>(
+                state,
+                kc,
+                KeyState::Pressed,
+                SERIAL_COUNTER.next_serial(),
+                time,
+                |_, _, _| FilterResult::Forward,
+            );
+            pressed_mods.push(mc);
+        }
+    }
+    let main_kc = smithay::backend::input::Keycode::new(key_xkb_code);
+    keyboard.input::<(), _>(
+        state,
+        main_kc,
+        KeyState::Pressed,
+        SERIAL_COUNTER.next_serial(),
+        time,
+        |_, _, _| FilterResult::Forward,
+    );
+    keyboard.input::<(), _>(
+        state,
+        main_kc,
+        KeyState::Released,
+        SERIAL_COUNTER.next_serial(),
+        time,
+        |_, _, _| FilterResult::Forward,
+    );
+    for &mc in pressed_mods.iter().rev() {
+        keyboard.input::<(), _>(
+            state,
+            smithay::backend::input::Keycode::new(mc),
+            KeyState::Released,
+            SERIAL_COUNTER.next_serial(),
+            time,
+            |_, _, _| FilterResult::Forward,
+        );
+    }
+}
+
+fn focus_cycle_window(state: &mut RingoState, delta: i32) {
+    let mut ids: Vec<u64> = state
+        .windows
+        .iter()
+        .filter(|w| {
+            let app_id = w.app_id();
+            if crate::wm::is_desktop_icons_window(&app_id)
+                || crate::wm::is_spotlight_window(&app_id)
+            {
+                return false;
+            }
+            w.meta
+                .lock()
+                .ok()
+                .is_some_and(|m| !m.minimized && (state.is_workspace_visible(m.workspace) || m.sticky))
+        })
+        .map(|w| w.id)
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    ids.sort_unstable();
+    let cur_idx = state
+        .focused_window_id
+        .and_then(|fid| ids.iter().position(|&id| id == fid));
+    let next_idx = match cur_idx {
+        Some(i) => (i as isize + delta as isize).rem_euclid(ids.len() as isize) as usize,
+        None => 0,
+    };
+    if let Some(&target_id) = ids.get(next_idx) {
+        state.focus_window(target_id);
+    }
+}
+
+pub(crate) fn is_supported_gesture_action_id(id: &str) -> bool {
+    matches!(
+        id,
+        "none"
+            | "overview"
+            | "ws_next"
+            | "ws_prev"
+            | "ws_row_up"
+            | "ws_row_down"
+            | "ws_former"
+            | "show_desktop"
+            | "launch_spotlight"
+            | "toggle_app_grid"
+            | "close_window"
+            | "minimize_window"
+            | "toggle_maximize"
+            | "toggle_fullscreen"
+            | "tile_left_half"
+            | "tile_right_half"
+            | "tile_top_half"
+            | "tile_bottom_half"
+            | "toggle_floating"
+            | "focus_next_window"
+            | "focus_prev_window"
+            | "move_ws_next"
+            | "move_ws_prev"
+            | "browser_back"
+            | "browser_forward"
+            | "browser_reload"
+            | "tab_new"
+            | "tab_close"
+            | "tab_reopen"
+            | "tab_next"
+            | "tab_prev"
+            | "zoom_in"
+            | "zoom_out"
+            | "zoom_reset"
+            | "edit_copy"
+            | "edit_paste"
+            | "edit_undo"
+            | "volume_up"
+            | "volume_down"
+            | "volume_mute"
+            | "media_play_pause"
+            | "media_next"
+            | "media_prev"
+            | "toggle_control_center"
+            | "toggle_notification_center"
+            | "show_clipboard"
+            | "screenshot_full"
+            | "screenshot_ocr"
+            | "lock_screen"
+            | "custom"
+    )
+}
+
+pub(crate) fn execute_gesture_action(
+    state: &mut RingoState,
+    binding: &GestureBinding,
+    osd_title: &str,
+    show_osd: bool,
+    icon_name: &str,
+) -> bool {
+    let canon = binding.canonicalized();
+    if canon.is_none() {
+        return false;
+    }
+    match canon.action.as_str() {
+        "overview" => execute_key_action(state, KeyAction::ToggleOverview),
+        "ws_next" => execute_key_action(state, KeyAction::StepWorkspace(1)),
+        "ws_prev" => execute_key_action(state, KeyAction::StepWorkspace(-1)),
+        "ws_row_up" => execute_key_action(state, KeyAction::StepWorkspaceRow(-1)),
+        "ws_row_down" => execute_key_action(state, KeyAction::StepWorkspaceRow(1)),
+        "ws_former" => execute_key_action(state, KeyAction::SwitchFormerWorkspace),
+        "show_desktop" => execute_key_action(state, KeyAction::ToggleShowDesktop),
+        "launch_spotlight" => execute_key_action(state, KeyAction::LaunchSpotlight),
+        "toggle_app_grid" => execute_key_action(state, KeyAction::ToggleAppGrid),
+        "close_window" => execute_key_action(state, KeyAction::CloseFocused),
+        "minimize_window" => execute_key_action(state, KeyAction::MinimizeFocused),
+        "toggle_maximize" => {
+            if let Some(id) = state.focused_window_id {
+                let is_max = state
+                    .windows
+                    .iter()
+                    .find(|w| w.id == id)
+                    .and_then(|w| w.meta.lock().ok().map(|m| m.tiled == TiledState::Maximized))
+                    .unwrap_or(false);
+                let next = if is_max {
+                    TiledState::None
+                } else {
+                    TiledState::Maximized
+                };
+                state.apply_tile_state(id, next);
+            }
+        }
+        "toggle_fullscreen" => execute_key_action(state, KeyAction::ToggleFullscreenSpace),
+        "tile_left_half" => execute_key_action(state, KeyAction::TileAction(TileAction::LeftHalf)),
+        "tile_right_half" => execute_key_action(state, KeyAction::TileAction(TileAction::RightHalf)),
+        "tile_top_half" => execute_key_action(state, KeyAction::TileAction(TileAction::TopHalf)),
+        "tile_bottom_half" => {
+            execute_key_action(state, KeyAction::TileAction(TileAction::BottomHalf))
+        }
+        "toggle_floating" => execute_key_action(state, KeyAction::ToggleFloatingTiling),
+        "focus_next_window" => focus_cycle_window(state, 1),
+        "focus_prev_window" => focus_cycle_window(state, -1),
+        "move_ws_next" => execute_key_action(state, KeyAction::MoveFocusedToWorkspaceDelta(1)),
+        "move_ws_prev" => execute_key_action(state, KeyAction::MoveFocusedToWorkspaceDelta(-1)),
+        "browser_back" => send_synthetic_key_chord(state, &[XKB_KEY_ALT_L], XKB_KEY_LEFT),
+        "browser_forward" => send_synthetic_key_chord(state, &[XKB_KEY_ALT_L], XKB_KEY_RIGHT),
+        "browser_reload" => send_synthetic_key_chord(state, &[XKB_KEY_CTRL_L], XKB_KEY_R),
+        "tab_new" => send_synthetic_key_chord(state, &[XKB_KEY_CTRL_L], XKB_KEY_T),
+        "tab_close" => send_synthetic_key_chord(state, &[XKB_KEY_CTRL_L], XKB_KEY_W),
+        "tab_reopen" => {
+            send_synthetic_key_chord(state, &[XKB_KEY_CTRL_L, XKB_KEY_SHIFT_L], XKB_KEY_T)
+        }
+        "tab_next" => send_synthetic_key_chord(state, &[XKB_KEY_CTRL_L], XKB_KEY_TAB),
+        "tab_prev" => {
+            send_synthetic_key_chord(state, &[XKB_KEY_CTRL_L, XKB_KEY_SHIFT_L], XKB_KEY_TAB)
+        }
+        "zoom_in" => send_synthetic_key_chord(state, &[XKB_KEY_CTRL_L], XKB_KEY_KP_PLUS),
+        "zoom_out" => send_synthetic_key_chord(state, &[XKB_KEY_CTRL_L], XKB_KEY_KP_MINUS),
+        "zoom_reset" => send_synthetic_key_chord(state, &[XKB_KEY_CTRL_L], XKB_KEY_0),
+        "edit_copy" => send_synthetic_key_chord(state, &[XKB_KEY_CTRL_L], XKB_KEY_C),
+        "edit_paste" => send_synthetic_key_chord(state, &[XKB_KEY_CTRL_L], XKB_KEY_V),
+        "edit_undo" => send_synthetic_key_chord(state, &[XKB_KEY_CTRL_L], XKB_KEY_Z),
+        "volume_up" => execute_key_action(state, KeyAction::VolumeStep(5)),
+        "volume_down" => execute_key_action(state, KeyAction::VolumeStep(-5)),
+        "volume_mute" => execute_key_action(state, KeyAction::VolumeMute),
+        "media_play_pause" => execute_key_action(state, KeyAction::MediaAction("play-pause")),
+        "media_next" => execute_key_action(state, KeyAction::MediaAction("next")),
+        "media_prev" => execute_key_action(state, KeyAction::MediaAction("previous")),
+        "toggle_control_center" => execute_key_action(state, KeyAction::ToggleControlCenter),
+        "toggle_notification_center" => {
+            execute_key_action(state, KeyAction::ToggleNotificationCenter)
+        }
+        "show_clipboard" => execute_key_action(state, KeyAction::ShowClipboardManager),
+        "screenshot_full" => {
+            execute_key_action(state, KeyAction::Screenshot(ScreenshotMode::Full))
+        }
+        "screenshot_ocr" => {
+            execute_key_action(state, KeyAction::Screenshot(ScreenshotMode::CircleToSearch))
+        }
+        "lock_screen" => execute_key_action(state, KeyAction::LockScreen),
+        "custom" => {
+            if let Some(cmd) = canon.command.as_deref() {
+                execute_key_action(state, KeyAction::LaunchCommand(cmd.to_string()));
+            } else {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+
+    if show_osd
+        && !matches!(
+            canon.action.as_str(),
+            "volume_up" | "volume_down" | "volume_mute" | "lock_screen"
+        )
+    {
+        let label = if osd_title.is_empty() {
+            canon.display_label()
+        } else {
+            format!("{osd_title} · {}", canon.display_label())
+        };
+        state.emit_event(CompositorEvent::Osd(OsdEvent {
+            kind: OsdKind::Custom,
+            level: None,
+            max_level: None,
+            muted: false,
+            icon_name: Some(icon_name.to_string()),
+            label: Some(label),
+        }));
+    }
+    true
+}
+
+pub(crate) fn process_gesture_swipe_begin(state: &mut RingoState, fingers: u32, time: u32) {
+    state.reload_gestures_if_changed();
+    state.swipe_fingers = fingers;
+    state.swipe_accum = (0.0, 0.0);
+    let capture = {
+        let tp = &state.gestures.config().trackpad;
+        tp.enabled
+            && !state.overlays.locked
+            && !input_shortcuts_inhibited(state)
+            && tp.has_swipe_binding(fingers)
+    };
+    state.swipe_consumed = capture;
+    if !capture && !state.overlays.locked {
+        if let Some(ptr) = state.seat.get_pointer() {
+            ptr.gesture_swipe_begin(
+                state,
+                &GestureSwipeBeginEvent {
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                    fingers,
+                },
+            );
+        }
+    }
+}
+
+pub(crate) fn process_gesture_swipe_update(
+    state: &mut RingoState,
+    delta: Point<f64, Logical>,
+    time: u32,
+) {
+    if state.swipe_consumed {
+        state.swipe_accum.0 += delta.x;
+        state.swipe_accum.1 += delta.y;
+    } else if !state.overlays.locked {
+        if let Some(ptr) = state.seat.get_pointer() {
+            ptr.gesture_swipe_update(
+                state,
+                &PointerGestureSwipeUpdateEvent { time, delta },
+            );
+        }
+    }
+}
+
+pub(crate) fn process_gesture_swipe_end(state: &mut RingoState, cancelled: bool, time: u32) {
+    let fingers = state.swipe_fingers;
+    let accum = state.swipe_accum;
+    let consumed = state.swipe_consumed;
+    state.swipe_fingers = 0;
+    state.swipe_accum = (0.0, 0.0);
+    state.swipe_consumed = false;
+
+    if consumed {
+        if !cancelled && !state.overlays.locked && !input_shortcuts_inhibited(state) {
+            let tp = state.gestures.config().trackpad.clone();
+            let threshold = tp.clamped_swipe_threshold();
+            let (dx, dy) = accum;
+            let slot_opt = if dx.abs() >= dy.abs() && dx.abs() >= threshold {
+                let mut is_left = dx < 0.0;
+                if tp.invert_horizontal {
+                    is_left = !is_left;
+                }
+                match (fingers, is_left) {
+                    (3, true) => Some("swipe_3_left"),
+                    (3, false) => Some("swipe_3_right"),
+                    (4, true) => Some("swipe_4_left"),
+                    (4, false) => Some("swipe_4_right"),
+                    _ => None,
+                }
+            } else if dy.abs() > dx.abs() && dy.abs() >= threshold {
+                let is_up = dy < 0.0;
+                match (fingers, is_up) {
+                    (3, true) => Some("swipe_3_up"),
+                    (3, false) => Some("swipe_3_down"),
+                    (4, true) => Some("swipe_4_up"),
+                    (4, false) => Some("swipe_4_down"),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(slot_id) = slot_opt {
+                let binding = tp.effective_binding(slot_id);
+                execute_gesture_action(
+                    state,
+                    &binding,
+                    &format!("{fingers}本指スワイプ"),
+                    tp.show_osd,
+                    "input-touchpad-symbolic",
+                );
+            }
+        }
+    } else if !state.overlays.locked {
+        if let Some(ptr) = state.seat.get_pointer() {
+            ptr.gesture_swipe_end(
+                state,
+                &GestureSwipeEndEvent {
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                    cancelled,
+                },
+            );
+        }
+    }
+}
+
+pub(crate) fn process_gesture_pinch_begin(state: &mut RingoState, fingers: u32, time: u32) {
+    state.reload_gestures_if_changed();
+    state.pinch_fingers = fingers;
+    state.pinch_scale = 1.0;
+    // Always preserve 2-finger pinch-to-zoom for applications (browsers, image/PDF viewers).
+    let capture = {
+        let tp = &state.gestures.config().trackpad;
+        fingers >= 3
+            && tp.enabled
+            && !state.overlays.locked
+            && !input_shortcuts_inhibited(state)
+            && tp.has_pinch_binding(fingers)
+    };
+    state.pinch_consumed = capture;
+    if !capture && !state.overlays.locked {
+        if let Some(ptr) = state.seat.get_pointer() {
+            ptr.gesture_pinch_begin(
+                state,
+                &GesturePinchBeginEvent {
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                    fingers,
+                },
+            );
+        }
+    }
+}
+
+pub(crate) fn process_gesture_pinch_update(
+    state: &mut RingoState,
+    delta: Point<f64, Logical>,
+    scale: f64,
+    rotation: f64,
+    time: u32,
+) {
+    if state.pinch_consumed {
+        state.pinch_scale = scale;
+    } else if !state.overlays.locked {
+        if let Some(ptr) = state.seat.get_pointer() {
+            ptr.gesture_pinch_update(
+                state,
+                &PointerGesturePinchUpdateEvent {
+                    time,
+                    delta,
+                    scale,
+                    rotation,
+                },
+            );
+        }
+    }
+}
+
+pub(crate) fn process_gesture_pinch_end(state: &mut RingoState, cancelled: bool, time: u32) {
+    let fingers = state.pinch_fingers;
+    let scale = state.pinch_scale;
+    let consumed = state.pinch_consumed;
+    state.pinch_fingers = 0;
+    state.pinch_scale = 1.0;
+    state.pinch_consumed = false;
+
+    if consumed {
+        if !cancelled && !state.overlays.locked && !input_shortcuts_inhibited(state) {
+            let tp = state.gestures.config().trackpad.clone();
+            let thresh = tp.clamped_pinch_threshold();
+            let slot_opt = match fingers {
+                3 if scale <= 1.0 - thresh => Some("pinch_3_in"),
+                3 if scale >= 1.0 + thresh => Some("pinch_3_out"),
+                4 if scale <= 1.0 - thresh => Some("pinch_4_in"),
+                4 if scale >= 1.0 + thresh => Some("pinch_4_out"),
+                _ => None,
+            };
+            if let Some(slot_id) = slot_opt {
+                let binding = tp.effective_binding(slot_id);
+                execute_gesture_action(
+                    state,
+                    &binding,
+                    &format!("{fingers}本指ピンチ"),
+                    tp.show_osd,
+                    "input-touchpad-symbolic",
+                );
+            }
+        }
+    } else if !state.overlays.locked {
+        if let Some(ptr) = state.seat.get_pointer() {
+            ptr.gesture_pinch_end(
+                state,
+                &GesturePinchEndEvent {
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                    cancelled,
+                },
+            );
+        }
+    }
+}
+
+pub(crate) fn process_gesture_hold_begin(state: &mut RingoState, fingers: u32, time: u32) {
+    state.reload_gestures_if_changed();
+    state.hold_fingers = fingers;
+    state.hold_started_at = Some(Instant::now());
+    let capture = {
+        let tp = &state.gestures.config().trackpad;
+        fingers >= 3
+            && tp.enabled
+            && !state.overlays.locked
+            && !input_shortcuts_inhibited(state)
+            && tp.has_hold_binding(fingers)
+    };
+    state.hold_consumed = capture;
+    if !capture && !state.overlays.locked {
+        if let Some(ptr) = state.seat.get_pointer() {
+            ptr.gesture_hold_begin(
+                state,
+                &GestureHoldBeginEvent {
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                    fingers,
+                },
+            );
+        }
+    }
+}
+
+pub(crate) fn process_gesture_hold_end(state: &mut RingoState, cancelled: bool, time: u32) {
+    let elapsed = state
+        .hold_started_at
+        .map(|t| t.elapsed())
+        .unwrap_or_default();
+    process_gesture_hold_end_with_elapsed(state, cancelled, time, elapsed);
+}
+
+pub(crate) fn process_gesture_hold_end_with_elapsed(
+    state: &mut RingoState,
+    cancelled: bool,
+    time: u32,
+    elapsed: Duration,
+) {
+    let fingers = state.hold_fingers;
+    let consumed = state.hold_consumed;
+    state.hold_fingers = 0;
+    state.hold_started_at = None;
+    state.hold_consumed = false;
+
+    if consumed {
+        if !cancelled
+            && elapsed >= Duration::from_millis(220)
+            && !state.overlays.locked
+            && !input_shortcuts_inhibited(state)
+        {
+            let tp = state.gestures.config().trackpad.clone();
+            let slot_opt = match fingers {
+                3 => Some("hold_3"),
+                4 => Some("hold_4"),
+                _ => None,
+            };
+            if let Some(slot_id) = slot_opt {
+                let binding = tp.effective_binding(slot_id);
+                execute_gesture_action(
+                    state,
+                    &binding,
+                    &format!("{fingers}本指ホールド"),
+                    tp.show_osd,
+                    "input-touchpad-symbolic",
+                );
+            }
+        }
+    } else if !state.overlays.locked {
+        if let Some(ptr) = state.seat.get_pointer() {
+            ptr.gesture_hold_end(
+                state,
+                &GestureHoldEndEvent {
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                    cancelled,
+                },
+            );
+        }
+    }
+}
+
+fn update_mouse_gesture_trail_overlay(state: &mut RingoState) {
+    let show_trail = state.gestures.config().mouse.show_trail;
+    let active_data = state.mouse_gesture.as_ref().and_then(|mg| {
+        if !show_trail || mg.wheel_triggered || !mg.recognizer.is_active() {
+            return None;
+        }
+        Some((
+            mg.recognizer.points().to_vec(),
+            mg.recognizer.pattern(),
+            mg.recognizer.arrows(),
+        ))
+    });
+    let Some((points, pattern, stroke_arrows)) = active_data else {
+        if state.overlays.mouse_gesture.take().is_some() {
+            state.overlays.bump();
+            state.overlays.clear_cache_if_idle();
+            state.needs_redraw = true;
+        }
+        return;
+    };
+
+    let monitor_name = state
+        .active_output()
+        .or_else(|| state.outputs.first().cloned())
+        .map(|o| o.name())
+        .unwrap_or_default();
+    let matched_binding = state.gestures.config().mouse.match_stroke(&pattern);
+    let action_label = matched_binding
+        .as_ref()
+        .map(|b| b.display_label())
+        .unwrap_or_else(|| {
+            if pattern.is_empty() {
+                String::new()
+            } else {
+                "未割り当て".to_string()
+            }
+        });
+    state.overlays.mouse_gesture = Some(MouseGestureOverlay {
+        monitor_name,
+        points,
+        stroke_arrows,
+        action_label,
+        matched: matched_binding.is_some(),
+    });
+    state.overlays.bump();
+    state.needs_redraw = true;
+}
+
+fn handle_mouse_gesture_motion(state: &mut RingoState) {
+    let pos = (state.pointer_location.x, state.pointer_location.y);
+    if let Some(mg) = state.mouse_gesture.as_mut() {
+        mg.recognizer.update(pos);
+    }
+    update_mouse_gesture_trail_overlay(state);
+    if let Some(out) = state.active_output() {
+        state.mark_output_dirty(&out.name());
+    }
+    state.needs_redraw = true;
+}
+
 pub fn process_input_event<B: InputBackend>(state: &mut RingoState, event: InputEvent<B>) {
     state.notify_user_activity();
     match event {
@@ -630,25 +1342,34 @@ pub fn process_input_event<B: InputBackend>(state: &mut RingoState, event: Input
         InputEvent::PointerButton { event } => handle_pointer_button::<B>(state, event),
         InputEvent::PointerAxis { event } => handle_pointer_axis::<B>(state, event),
         InputEvent::GestureSwipeBegin { event } => {
-            state.swipe_fingers = event.fingers();
-            state.swipe_accum = (0.0, 0.0);
+            process_gesture_swipe_begin(state, event.fingers(), event.time_msec());
         }
         InputEvent::GestureSwipeUpdate { event } => {
-            state.swipe_accum.0 += event.delta_x();
-            state.swipe_accum.1 += event.delta_y();
+            process_gesture_swipe_update(state, event.delta(), event.time_msec());
         }
         InputEvent::GestureSwipeEnd { event } => {
-            if !event.cancelled() && state.swipe_fingers == 3 {
-                let (dx, dy) = state.swipe_accum;
-                if dx.abs() > 80.0 && dx.abs() > dy.abs() {
-                    let delta = if dx < 0.0 { 1 } else { -1 };
-                    state.apply_ipc_command(CompositorCommand::StepWorkspace(delta));
-                } else if dy < -70.0 {
-                    state.apply_ipc_command(CompositorCommand::ToggleOverview);
-                }
-            }
-            state.swipe_fingers = 0;
-            state.swipe_accum = (0.0, 0.0);
+            process_gesture_swipe_end(state, event.cancelled(), event.time_msec());
+        }
+        InputEvent::GesturePinchBegin { event } => {
+            process_gesture_pinch_begin(state, event.fingers(), event.time_msec());
+        }
+        InputEvent::GesturePinchUpdate { event } => {
+            process_gesture_pinch_update(
+                state,
+                event.delta(),
+                event.scale(),
+                event.rotation(),
+                event.time_msec(),
+            );
+        }
+        InputEvent::GesturePinchEnd { event } => {
+            process_gesture_pinch_end(state, event.cancelled(), event.time_msec());
+        }
+        InputEvent::GestureHoldBegin { event } => {
+            process_gesture_hold_begin(state, event.fingers(), event.time_msec());
+        }
+        InputEvent::GestureHoldEnd { event } => {
+            process_gesture_hold_end(state, event.cancelled(), event.time_msec());
         }
         _ => {}
     }
@@ -938,8 +1659,12 @@ pub(crate) fn process_keyboard_key(
                     st.super_pressed_alone = false;
                 }
 
-                // Close overlays or open xdg_popups on Escape.
+                // Close active mouse gesture, overlays, or open xdg_popups on Escape.
                 if raw == keysyms::KEY_Escape {
+                    if st.mouse_gesture.is_some() {
+                        st.cancel_mouse_gesture();
+                        return FilterResult::Intercept(KeyAction::None);
+                    }
                     if st.overlays.overview_drag.as_ref().is_some_and(|d| d.dragging) {
                         st.overlays.clear_overview_drag();
                         st.cursor_status = CursorImageStatus::default_named();
@@ -1838,6 +2563,22 @@ pub(crate) fn process_pointer_motion(
         }
     }
 
+    if state.mouse_gesture.is_some() {
+        if state.overlays.locked
+            || state.overlays.overview_active
+            || state.interactive_grab.is_some()
+            || pointer_has_active_lock(state).is_some()
+            || input_shortcuts_inhibited(state)
+        {
+            state.cancel_mouse_gesture();
+        } else {
+            state.pointer_location += delta;
+            clamp_pointer(state);
+            handle_mouse_gesture_motion(state);
+            return;
+        }
+    }
+
     state.pointer_location += delta;
     clamp_pointer(state);
     update_pointer_focus_with_relative(state, time, Some(rel_event));
@@ -1864,6 +2605,19 @@ fn handle_pointer_abs<B: InputBackend>(
     let pos = event.position_transformed(geo.size);
     state.pointer_location = (geo.loc.x as f64 + pos.x, geo.loc.y as f64 + pos.y).into();
     clamp_pointer(state);
+    if state.mouse_gesture.is_some() {
+        if state.overlays.locked
+            || state.overlays.overview_active
+            || state.interactive_grab.is_some()
+            || pointer_has_active_lock(state).is_some()
+            || input_shortcuts_inhibited(state)
+        {
+            state.cancel_mouse_gesture();
+        } else {
+            handle_mouse_gesture_motion(state);
+            return;
+        }
+    }
     update_pointer_focus(state, event.time_msec());
 }
 
@@ -3023,11 +3777,13 @@ pub(crate) fn process_pointer_button(
     }
 
     if state.overlays.locked {
+        state.cancel_mouse_gesture();
         return;
     }
 
     // Click handling for Snap Assist (Tiling Popup).
     if state.tiling.popup.is_some() {
+        state.cancel_mouse_gesture();
         if btn_state == ButtonState::Pressed {
             let pos = state.pointer_location;
             let px = pos.x.round() as i32;
@@ -3058,6 +3814,7 @@ pub(crate) fn process_pointer_button(
 
     // Click handling for `Super+Z` Snap Layouts modal.
     if state.tiling.snap_layouts_modal.is_some() {
+        state.cancel_mouse_gesture();
         if btn_state == ButtonState::Pressed {
             let pos = state.pointer_location;
             let px = pos.x.round() as i32;
@@ -3080,6 +3837,7 @@ pub(crate) fn process_pointer_button(
     }
 
     if pointer_has_active_lock(state).is_some() {
+        state.cancel_mouse_gesture();
         let button_serial = SERIAL_COUNTER.next_serial();
         if let Some(ptr) = state.seat.get_pointer() {
             ptr.button(
@@ -3095,6 +3853,90 @@ pub(crate) fn process_pointer_button(
         }
         return;
     }
+
+    if btn_state == ButtonState::Pressed {
+        if let Some(prev_mg) = state.mouse_gesture.take() {
+            let was_active = prev_mg.recognizer.is_active() || prev_mg.wheel_triggered;
+            state.cancel_mouse_gesture();
+            if was_active {
+                return;
+            }
+            deliver_pointer_button_normal(state, prev_mg.button, ButtonState::Pressed, prev_mg.press_time);
+        } else {
+            state.reload_gestures_if_changed();
+            let pos = state.pointer_location;
+            let mods = state
+                .seat
+                .get_keyboard()
+                .map(|k| k.modifier_state())
+                .unwrap_or_default();
+            let mg_cfg = state.gestures.config().mouse.clone();
+            let trigger_matches = mg_cfg.enabled
+                && button == mg_cfg.trigger_button.evdev_code()
+                && !state.overlays.overview_active
+                && !input_shortcuts_inhibited(state)
+                && mg_cfg.trigger_modifier.matches(mods.ctrl, mods.alt, mods.logo);
+            if trigger_matches {
+                let on_chrome = pointer_over_chrome_layer(state, pos)
+                    || matches!(pointer_target_under(state, pos), Some(PointerTarget::SsdChrome { .. }));
+                if !on_chrome {
+                    state.mouse_gesture = Some(ActiveMouseGesture {
+                        button,
+                        press_time: time,
+                        recognizer: StrokeRecognizer::new(
+                            (pos.x, pos.y),
+                            mg_cfg.clamped_threshold_px(),
+                        ),
+                        wheel_triggered: false,
+                    });
+                    state.mouse_gesture_wheel_v120 = 0.0;
+                    state.mouse_gesture_wheel_px = 0.0;
+                    state.mouse_gesture_wheel_last = None;
+                    return;
+                }
+            }
+        }
+    } else if btn_state == ButtonState::Released
+        && state.mouse_gesture.as_ref().is_some_and(|mg| mg.button == button)
+    {
+        let mg = state.mouse_gesture.take().unwrap();
+        state.mouse_gesture_wheel_v120 = 0.0;
+        state.mouse_gesture_wheel_px = 0.0;
+        state.mouse_gesture_wheel_last = None;
+        if state.overlays.mouse_gesture.take().is_some() {
+            state.overlays.bump();
+            state.overlays.clear_cache_if_idle();
+            state.needs_redraw = true;
+        }
+        if !mg.recognizer.is_active() && !mg.wheel_triggered {
+            deliver_pointer_button_normal(state, button, ButtonState::Pressed, mg.press_time);
+            deliver_pointer_button_normal(state, button, ButtonState::Released, time);
+        } else if mg.recognizer.is_active() && !mg.wheel_triggered {
+            let pattern = mg.recognizer.pattern();
+            let mg_cfg = state.gestures.config().mouse.clone();
+            if let Some(binding) = mg_cfg.match_stroke(&pattern) {
+                let arrows = mg.recognizer.arrows();
+                execute_gesture_action(
+                    state,
+                    &binding,
+                    &arrows,
+                    mg_cfg.show_osd,
+                    "input-mouse-symbolic",
+                );
+            }
+        }
+        return;
+    }
+
+    deliver_pointer_button_normal(state, button, btn_state, time);
+}
+
+fn deliver_pointer_button_normal(
+    state: &mut RingoState,
+    button: u32,
+    btn_state: ButtonState,
+    time: u32,
+) {
 
     if btn_state == ButtonState::Pressed {
         let pos = state.pointer_location;
@@ -3488,6 +4330,49 @@ pub(crate) fn process_pointer_axis_values(
     h120_opt: Option<f64>,
     v120_opt: Option<f64>,
 ) {
+    if state.mouse_gesture.is_some() && !state.overlays.locked && !input_shortcuts_inhibited(state) {
+        let mg_cfg = state.gestures.config().mouse.clone();
+        if mg_cfg.has_wheel_binding() {
+            let (is_v120, is_stop, delta) =
+                extract_axis_scroll_input(source, v_opt, None, v120_opt, None, false);
+            if is_stop || delta != 0.0 {
+                if let Some(mg) = state.mouse_gesture.as_mut() {
+                    mg.wheel_triggered = true;
+                }
+                if state.overlays.mouse_gesture.take().is_some() {
+                    state.overlays.bump();
+                    state.overlays.clear_cache_if_idle();
+                    state.needs_redraw = true;
+                }
+                if let Some(step) = accumulate_workspace_scroll_step(
+                    &mut state.mouse_gesture_wheel_v120,
+                    &mut state.mouse_gesture_wheel_px,
+                    &mut state.mouse_gesture_wheel_last,
+                    Instant::now(),
+                    is_v120,
+                    is_stop,
+                    delta,
+                ) {
+                    let (binding, title) = if step < 0 {
+                        (&mg_cfg.wheel_up, "トリガー + 上スクロール")
+                    } else {
+                        (&mg_cfg.wheel_down, "トリガー + 下スクロール")
+                    };
+                    if !binding.is_none() {
+                        execute_gesture_action(
+                            state,
+                            binding,
+                            title,
+                            mg_cfg.show_osd,
+                            "input-mouse-symbolic",
+                        );
+                    }
+                }
+            }
+            return;
+        }
+    }
+
     // Super + scroll (horizontal or vertical) steps the workspace strip strictly 1 screen per scroll.
     let logo_held = state
         .seat
@@ -4054,5 +4939,191 @@ mod tests {
         assert_eq!(clamp_pointer_to_rects(&quad, (500.0, 1500.0)), Some((500.0, 1500.0)));
         assert_eq!(clamp_pointer_to_rects(&quad, (2500.0, 1200.0)), Some((2500.0, 1079.0)));
         assert_eq!(clamp_pointer_to_rects(&quad, (3700.0, 1500.0)), Some((3840.0, 1500.0)));
+    }
+
+    #[test]
+    fn all_gesture_actions_have_compositor_dispatch() {
+        for act in GESTURE_ACTIONS {
+            assert!(
+                is_supported_gesture_action_id(act.id),
+                "missing gesture dispatch for action id: {}",
+                act.id
+            );
+        }
+    }
+
+    #[test]
+    fn trackpad_gestures_execute_configured_slots_invert_and_respect_lock() {
+        use smithay::reexports::calloop::EventLoop;
+        use smithay::reexports::wayland_server::Display;
+
+        let display: Display<RingoState> = Display::new().expect("display init");
+        let event_loop: EventLoop<'static, RingoState> =
+            EventLoop::try_new().expect("event loop init");
+        let mut state = RingoState::new(
+            display.handle(),
+            event_loop.handle(),
+            event_loop.get_signal(),
+            "ringo-tp-gesture-test".into(),
+            None,
+        );
+
+        let mut cfg = GesturesConfig::default();
+        cfg.trackpad.enabled = true;
+        cfg.trackpad.swipe_threshold = 70.0;
+        cfg.trackpad.pinch_threshold = 0.25;
+        cfg.trackpad
+            .set_binding("pinch_4_in", GestureBinding::builtin("overview"));
+        cfg.trackpad
+            .set_binding("hold_3", GestureBinding::builtin("overview"));
+        state.gestures.set_config_for_test(cfg.clone());
+        state.workspaces.reconcile(&[0]);
+
+        // 3-finger swipe left -> ws_next (workspace 0 -> 1)
+        assert_eq!(state.workspaces.active(), 0);
+        process_gesture_swipe_begin(&mut state, 3, 10);
+        assert!(state.swipe_consumed);
+        process_gesture_swipe_update(&mut state, (-90.0, 5.0).into(), 20);
+        process_gesture_swipe_end(&mut state, false, 30);
+        assert_eq!(state.workspaces.active(), 1);
+
+        // With invert_horizontal = true, swipe left -> ws_prev (workspace 1 -> 0)
+        cfg.trackpad.invert_horizontal = true;
+        state.gestures.set_config_for_test(cfg.clone());
+        process_gesture_swipe_begin(&mut state, 3, 40);
+        process_gesture_swipe_update(&mut state, (-90.0, 0.0).into(), 50);
+        process_gesture_swipe_end(&mut state, false, 60);
+        assert_eq!(state.workspaces.active(), 0);
+
+        // 3-finger swipe up -> overview
+        assert!(!state.overlays.overview_active);
+        process_gesture_swipe_begin(&mut state, 3, 70);
+        process_gesture_swipe_update(&mut state, (0.0, -90.0).into(), 80);
+        process_gesture_swipe_end(&mut state, false, 90);
+        assert!(state.overlays.overview_active);
+        state.overlays.set_overview_mode(ringo_ipc::OverviewMode::Closed);
+
+        // 2-finger pinch must NEVER be captured by compositor
+        process_gesture_pinch_begin(&mut state, 2, 100);
+        assert!(!state.pinch_consumed);
+        process_gesture_pinch_end(&mut state, false, 110);
+
+        // 3-finger pinch has no bindings by default -> not captured
+        process_gesture_pinch_begin(&mut state, 3, 120);
+        assert!(!state.pinch_consumed);
+        process_gesture_pinch_end(&mut state, false, 130);
+
+        // 4-finger pinch in -> overview
+        assert!(!state.overlays.overview_active);
+        process_gesture_pinch_begin(&mut state, 4, 140);
+        assert!(state.pinch_consumed);
+        process_gesture_pinch_update(&mut state, (0.0, 0.0).into(), 0.70, 0.0, 150);
+        process_gesture_pinch_end(&mut state, false, 160);
+        assert!(state.overlays.overview_active);
+        state.overlays.set_overview_mode(ringo_ipc::OverviewMode::Closed);
+
+        // 3-finger hold: <220ms ignored, >=220ms executes
+        process_gesture_hold_begin(&mut state, 3, 170);
+        assert!(state.hold_consumed);
+        process_gesture_hold_end_with_elapsed(&mut state, false, 180, Duration::from_millis(120));
+        assert!(!state.overlays.overview_active);
+
+        process_gesture_hold_begin(&mut state, 3, 190);
+        process_gesture_hold_end_with_elapsed(&mut state, false, 200, Duration::from_millis(260));
+        assert!(state.overlays.overview_active);
+        state.overlays.set_overview_mode(ringo_ipc::OverviewMode::Closed);
+
+        // Locked screen ignores trackpad gestures
+        state.overlays.locked = true;
+        process_gesture_swipe_begin(&mut state, 3, 210);
+        assert!(!state.swipe_consumed);
+        process_gesture_swipe_update(&mut state, (-120.0, 0.0).into(), 220);
+        process_gesture_swipe_end(&mut state, false, 230);
+        assert_eq!(state.workspaces.active(), 0);
+    }
+
+    #[test]
+    fn mouse_gestures_replay_clicks_execute_strokes_cancel_esc_and_wheel() {
+        use smithay::reexports::calloop::EventLoop;
+        use smithay::reexports::wayland_server::Display;
+
+        let display: Display<RingoState> = Display::new().expect("display init");
+        let event_loop: EventLoop<'static, RingoState> =
+            EventLoop::try_new().expect("event loop init");
+        let mut state = RingoState::new(
+            display.handle(),
+            event_loop.handle(),
+            event_loop.get_signal(),
+            "ringo-mouse-gesture-test".into(),
+            None,
+        );
+        state.workspaces.reconcile(&[0]);
+
+        let mut cfg = GesturesConfig::default();
+        cfg.mouse.enabled = true;
+        cfg.mouse.threshold_px = 32.0;
+        cfg.mouse.show_trail = true;
+        cfg.mouse
+            .set_preset("DR", GestureBinding::builtin("overview"));
+        cfg.mouse.wheel_up = GestureBinding::builtin("ws_next");
+        cfg.mouse.wheel_down = GestureBinding::builtin("ws_prev");
+        state.gestures.set_config_for_test(cfg);
+
+        // 1. Small movement inside deadzone -> normal click replay, no action
+        state.pointer_location = (400.0, 400.0).into();
+        process_pointer_button(&mut state, 0x111, ButtonState::Pressed, 10);
+        assert!(state.mouse_gesture.is_some());
+        process_pointer_motion(&mut state, (5.0, 5.0).into(), (5.0, 5.0).into(), 20, 20_000);
+        assert!(state.overlays.mouse_gesture.is_none());
+        process_pointer_button(&mut state, 0x111, ButtonState::Released, 30);
+        assert!(state.mouse_gesture.is_none());
+        assert!(!state.overlays.overview_active);
+
+        // 2. Active stroke "DR" -> updates trail overlay and triggers overview on release
+        state.pointer_location = (400.0, 400.0).into();
+        process_pointer_button(&mut state, 0x111, ButtonState::Pressed, 40);
+        process_pointer_motion(&mut state, (0.0, 60.0).into(), (0.0, 60.0).into(), 50, 50_000);
+        process_pointer_motion(&mut state, (60.0, 0.0).into(), (60.0, 0.0).into(), 60, 60_000);
+        let ov = state
+            .overlays
+            .mouse_gesture
+            .as_ref()
+            .expect("trail overlay should be visible");
+        assert!(ov.matched);
+        assert_eq!(ov.stroke_arrows, "↓ →");
+        process_pointer_button(&mut state, 0x111, ButtonState::Released, 70);
+        assert!(state.overlays.mouse_gesture.is_none());
+        assert!(state.overlays.overview_active);
+        state.overlays.set_overview_mode(ringo_ipc::OverviewMode::Closed);
+
+        // 3. Pressing Esc cancels active gesture and prevents execution on release
+        state.pointer_location = (400.0, 400.0).into();
+        process_pointer_button(&mut state, 0x111, ButtonState::Pressed, 80);
+        process_pointer_motion(&mut state, (0.0, 60.0).into(), (0.0, 60.0).into(), 90, 90_000);
+        process_pointer_motion(&mut state, (60.0, 0.0).into(), (60.0, 0.0).into(), 100, 100_000);
+        assert!(state.mouse_gesture.is_some());
+        state.cancel_mouse_gesture();
+        assert!(state.mouse_gesture.is_none());
+        assert!(state.overlays.mouse_gesture.is_none());
+        process_pointer_button(&mut state, 0x111, ButtonState::Released, 110);
+        assert!(!state.overlays.overview_active);
+
+        // 4. Trigger button + scroll wheel triggers wheel_up immediately
+        assert_eq!(state.workspaces.active(), 0);
+        state.pointer_location = (400.0, 400.0).into();
+        process_pointer_button(&mut state, 0x111, ButtonState::Pressed, 120);
+        process_pointer_axis_values(
+            &mut state,
+            AxisSource::Wheel,
+            130,
+            None,
+            Some(-15.0),
+            None,
+            Some(-120.0),
+        );
+        assert_eq!(state.workspaces.active(), 1);
+        assert!(state.mouse_gesture.as_ref().is_some_and(|m| m.wheel_triggered));
+        process_pointer_button(&mut state, 0x111, ButtonState::Released, 140);
+        assert!(state.mouse_gesture.is_none());
     }
 }

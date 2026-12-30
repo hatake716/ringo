@@ -1972,8 +1972,8 @@ const WIDGET_CATALOG: &[WidgetCatalogEntry] = &[
     },
     WidgetCatalogEntry {
         kind: "ipod",
-        title: "iPod ミュージック",
-        desc: "Musicアプリのプレイリストを選んでクリックホイールで操作できるiPod風プレイヤー",
+        title: "音楽プレイヤー",
+        desc: "Musicアプリのプレイリストを選んでクリックホイールで操作できる音楽プレイヤー",
         icon: "multimedia-player-symbolic",
     },
     WidgetCatalogEntry {
@@ -4537,7 +4537,7 @@ impl WidgetEditorOverlay {
         let cfg = load_ipod_config(widget_id);
 
         let hdr_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let hdr = gtk::Label::new(Some("iPod ミュージックの設定"));
+        let hdr = gtk::Label::new(Some("音楽プレイヤーの設定"));
         hdr.add_css_class("ringo-we-card-title");
         hdr.set_xalign(0.0);
         hdr.set_hexpand(true);
@@ -5241,6 +5241,17 @@ mod tests {
         let agents = vec!["codex".to_string(), "claude-code".to_string()];
 
         for entry in WIDGET_CATALOG {
+            assert!(
+                !entry.title.to_ascii_lowercase().contains("ipod")
+                    && !entry.desc.to_ascii_lowercase().contains("ipod"),
+                "catalog entry {} must not expose iPod wording: {} / {}",
+                entry.kind,
+                entry.title,
+                entry.desc
+            );
+            if entry.kind == "ipod" {
+                assert_eq!(entry.title, "音楽プレイヤー");
+            }
             let gal_spec = WidgetPreviewSpec::for_gallery_with_context(
                 entry.kind,
                 &zones,

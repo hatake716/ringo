@@ -1,5 +1,6 @@
 //! Shared Ringo desktop constants and contracts used across Rust workspaces.
 
+pub mod gestures;
 pub mod keybindings;
 pub mod screen_time;
 pub mod weather;

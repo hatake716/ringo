@@ -442,20 +442,25 @@ pub fn build_css_with_notch(
 
     let pixel_accent_rgb = parse_hex_rgb(&accent).unwrap_or([0x35, 0x84, 0xe4]);
     let pixel_pal = ringo_common::color::icons8_accent_palette(pixel_accent_rgb);
+    let mac9_chrome_rgb = if is_light {
+        mix_rgb([222, 222, 227], pixel_pal[4], 0.16)
+    } else {
+        mix_rgb([52, 55, 66], pixel_pal[1], 0.22)
+    };
     let pixel_accent_fg = if is_light {
         rgb_to_hex(pixel_pal[1])
     } else {
         rgb_to_hex(pixel_pal[3])
     };
     let pixel_fg = if is_light {
-        rgb_to_hex(pixel_pal[0])
+        "#111114".to_string()
     } else {
-        rgb_to_hex(pixel_pal[4])
+        "#f2f3f7".to_string()
     };
     let pixel_fg_muted = if is_light {
-        rgba(pixel_pal[0], 0.72)
+        "rgba(17, 17, 20, 0.70)".to_string()
     } else {
-        rgba(pixel_pal[4], 0.76)
+        "rgba(242, 243, 247, 0.74)".to_string()
     };
     let pixel_entry_a = if high_contrast {
         1.0
@@ -475,6 +480,38 @@ pub fn build_css_with_notch(
         glass_surface_alpha(lg.desktop_widget_tint, 0.58, 1.0)
     };
     let pixel_border = rgba(pixel_pal[0], pixel_border_a);
+    let mac9_plate_a = if high_contrast {
+        1.0
+    } else {
+        glass_surface_alpha(lg.desktop_widget_tint, 0.42, 0.96)
+    };
+    let mac9_title_plate = rgba(mac9_chrome_rgb, mac9_plate_a);
+    let mac9_cal_plate = rgba(if is_light { [190, 37, 64] } else { [169, 35, 61] }, mac9_plate_a);
+    let mac9_stickies_plate = rgba(if is_light { [232, 212, 98] } else { [88, 76, 36] }, mac9_plate_a);
+    let mac9_stickies_fg = if is_light { "#261f08" } else { "#f8f0c8" };
+    let mac9_stickies_muted = if is_light {
+        "rgba(38, 31, 8, 0.68)"
+    } else {
+        "rgba(248, 240, 200, 0.72)"
+    };
+    let (mac9_btn_bg, mac9_btn_hi, mac9_btn_shade, mac9_well_inset_hi, mac9_well_inset_shade) =
+        if is_light {
+            (
+                rgba(mac9_chrome_rgb, if high_contrast { 1.0 } else { (0.68 + 0.30 * lg.desktop_widget_tint).clamp(0.68, 0.98) }),
+                "rgba(255, 255, 255, 0.92)".to_string(),
+                "rgba(118, 118, 132, 0.72)".to_string(),
+                "rgba(255, 255, 255, 0.85)".to_string(),
+                "rgba(108, 108, 122, 0.65)".to_string(),
+            )
+        } else {
+            (
+                rgba(mac9_chrome_rgb, if high_contrast { 1.0 } else { (0.64 + 0.32 * lg.desktop_widget_tint).clamp(0.64, 0.96) }),
+                "rgba(140, 148, 172, 0.48)".to_string(),
+                "rgba(10, 12, 18, 0.82)".to_string(),
+                "rgba(116, 124, 148, 0.38)".to_string(),
+                "rgba(8, 10, 16, 0.82)".to_string(),
+            )
+        };
 
     let cc_bg = rgba(eff_glass, cc_a);
     let nc_bg = rgba(eff_glass, nc_a);
@@ -509,6 +546,11 @@ pub fn build_css_with_notch(
     let light_accent_pill = parse_hex_rgb(&accent)
         .map(|rgb| rgb_to_hex(mix_rgb(rgb, [255, 255, 255], if is_light && !matugen.active { 0.28 } else { 0.0 })))
         .unwrap_or_else(|| accent.clone());
+    let mac9_button_fg = if parse_hex_rgb(&light_accent_pill).map(rgb_luma).unwrap_or(0.0) > 0.42 {
+        "#111114"
+    } else {
+        "#ffffff"
+    };
     let slider_accent_rgb = parse_hex_rgb(&light_accent_pill).unwrap_or([10, 132, 255]);
     let slider_fill_top = rgb_to_hex(mix_rgb(slider_accent_rgb, [255, 255, 255], 0.12));
     let slider_fill_bottom = if is_light {
@@ -3018,7 +3060,7 @@ button.ringo-cal-action-btn {{
     border-radius: 999px;
 }}
 
-/* ---- 16-bit Pixel-Art Desktop Widgets (strictly scoped to .pixel-art) ---- */
+/* ---- Mac OS 9 Platinum & Classic Pixel-Art Desktop Widgets (strictly scoped to .pixel-art) ---- */
 .ringo-widget-frame.pixel-art {{
     border-radius: 0;
     box-shadow: none;
@@ -3040,7 +3082,7 @@ button.ringo-cal-action-btn {{
     background-color: transparent;
     border: none;
     border-radius: 0;
-    padding: 12px 16px 16px 12px;
+    padding: 4px 14px 12px 10px;
     color: {pixel_fg};
 }}
 
@@ -3056,33 +3098,87 @@ button.ringo-cal-action-btn {{
     opacity: 1.0;
 }}
 
+/* Centered Mac OS 9 Charcoal titlebar plate interrupting Platinum pinstripes */
+.ringo-widget-card.pixel-art > .ringo-widget-title {{
+    min-height: 18px;
+    margin: 0 18px 8px 18px;
+    padding: 1px 7px;
+    background-color: {mac9_title_plate};
+    color: {pixel_fg};
+    font-family: "Geist", "IBM Plex Sans JP", "Noto Sans CJK JP", sans-serif;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.2px;
+}}
+
+/* Mac OS 9 Stickies Note (Reminders) */
+.ringo-widget-card.pixel-art.ringo-widget-reminders {{
+    padding: 2px 14px 10px 10px;
+    color: {mac9_stickies_fg};
+}}
+
+.ringo-widget-card.pixel-art.ringo-widget-reminders > .ringo-widget-title {{
+    min-height: 16px;
+    margin: 0 18px 6px 18px;
+    padding: 0 6px;
+    background-color: {mac9_stickies_plate};
+    color: {mac9_stickies_fg};
+}}
+
+.ringo-widget-card.pixel-art.ringo-widget-reminders .ringo-widget-check {{
+    color: {mac9_stickies_fg};
+}}
+
+.ringo-widget-card.pixel-art.ringo-widget-reminders .ringo-widget-check.done {{
+    color: {mac9_stickies_muted};
+}}
+
+/* Mac OS 9 Floating Utility Palettes (Windoids) — clear 16px top titlebar */
+.ringo-widget-card.pixel-art.ringo-widget-stocks,
+.ringo-widget-card.pixel-art.ringo-widget-ai-quota,
+.ringo-widget-card.pixel-art.ringo-widget-screen-time {{
+    padding: 20px 14px 12px 10px;
+}}
+
+/* Mac OS 9 Date Book Calendar Window */
 .ringo-widget-card.pixel-art.ringo-widget-calendar {{
     background-color: transparent;
-    padding: 5px 12px 8px 10px;
+    padding: 4px 12px 8px 10px;
+}}
+
+.ringo-widget-card.pixel-art.ringo-widget-calendar .ringo-cal-header {{
+    margin-left: 14px;
+    margin-right: 16px;
 }}
 
 .ringo-widget-card.pixel-art.ringo-widget-calendar .ringo-widget-cal-title {{
+    background-color: {mac9_cal_plate};
     color: #ffffff;
-    font-family: "Fira Mono", monospace;
+    font-family: "Geist", "IBM Plex Sans JP", "Noto Sans CJK JP", sans-serif;
     font-size: 11px;
     font-weight: 800;
-    letter-spacing: 0.5px;
+    letter-spacing: 0.2px;
     text-shadow: 1px 1px 0 rgba(0, 0, 0, 0.35);
+    padding: 1px 6px;
+    min-height: 18px;
     margin-bottom: 6px;
+    border-radius: 0;
 }}
 
 .ringo-widget-card.pixel-art.ringo-widget-calendar .ringo-cal-header button.ringo-cal-nav-btn,
 .ringo-widget-card.pixel-art.ringo-widget-calendar .ringo-cal-header button.ringo-cal-today-btn {{
+    background-color: {mac9_cal_plate};
     color: #ffffff;
     font-family: "Fira Mono", monospace;
     font-weight: 800;
     border-radius: 0;
+    min-height: 18px;
     margin-bottom: 6px;
 }}
 
 .ringo-widget-card.pixel-art.ringo-widget-calendar .ringo-cal-header button.ringo-cal-nav-btn:hover,
 .ringo-widget-card.pixel-art.ringo-widget-calendar .ringo-cal-header button.ringo-cal-today-btn:hover {{
-    background-color: rgba(255, 255, 255, 0.22);
+    background-color: rgba(255, 255, 255, 0.24);
 }}
 
 .ringo-widget-card.pixel-art button.ringo-cal-day-btn {{
@@ -3093,7 +3189,7 @@ button.ringo-cal-action-btn {{
 }}
 
 .ringo-widget-card.pixel-art button.ringo-cal-day-btn.sunday {{
-    color: #ff6b7d;
+    color: #d62839;
 }}
 
 .ringo-widget-card.pixel-art button.ringo-cal-day-btn.saturday {{
@@ -3112,7 +3208,8 @@ button.ringo-cal-action-btn {{
     background-color: #be2540;
     color: #ffffff;
     border-radius: 0;
-    box-shadow: 2px 2px 0 rgba(0, 0, 0, 0.28);
+    border: 1px solid {pixel_border};
+    box-shadow: inset 1px 1px 0 rgba(255, 255, 255, 0.45), 2px 2px 0 rgba(0, 0, 0, 0.28);
 }}
 
 .ringo-widget-card.pixel-art button.ringo-cal-day-btn.today.selected {{
@@ -3148,7 +3245,8 @@ button.ringo-cal-action-btn {{
 .ringo-widget-card.pixel-art button.ringo-cal-small-strip {{
     border-radius: 0;
     border: 2px solid {pixel_border};
-    background-color: {pixel_entry_bg};
+    background-color: {mac9_btn_bg};
+    box-shadow: inset 1px 1px 0 {mac9_btn_hi}, inset -1px -1px 0 {mac9_btn_shade};
 }}
 
 .ringo-widget-card.pixel-art .ringo-cal-small-strip-lbl {{
@@ -3163,6 +3261,9 @@ button.ringo-cal-action-btn {{
 .ringo-widget-card.pixel-art button.ringo-cal-action-btn {{
     border-radius: 0;
     border: 2px solid {pixel_border};
+    background-color: {mac9_btn_bg};
+    color: {pixel_fg};
+    box-shadow: inset 1px 1px 0 {mac9_btn_hi}, inset -1px -1px 0 {mac9_btn_shade};
     font-family: "Fira Mono", monospace;
 }}
 
@@ -3178,6 +3279,7 @@ button.ringo-cal-action-btn {{
 .ringo-widget-card.pixel-art .ringo-cal-count-badge {{
     border-radius: 0;
     border: 1px solid {pixel_border};
+    background-color: {mac9_btn_bg};
     color: {pixel_fg};
 }}
 
@@ -3186,19 +3288,24 @@ button.ringo-cal-action-btn {{
     color: #ffffff;
 }}
 
-.ringo-widget-card.pixel-art.ringo-widget-weather .ringo-widget-value {{
-    color: #ffffff;
-    text-shadow: 2px 2px 0 rgba(12, 22, 44, 0.55);
+.ringo-widget-card.pixel-art.ringo-widget-weather > .ringo-widget-title {{
+    background-color: {mac9_title_plate};
+    color: {pixel_fg};
+    text-shadow: none;
 }}
 
-.ringo-widget-card.pixel-art.ringo-widget-weather .ringo-widget-title,
+.ringo-widget-card.pixel-art.ringo-widget-weather .ringo-widget-value {{
+    color: #ffffff;
+    text-shadow: 2px 2px 0 rgba(10, 16, 36, 0.72);
+}}
+
 .ringo-widget-card.pixel-art.ringo-widget-weather .ringo-widget-caption {{
     color: #ffffff;
-    text-shadow: 1px 1px 0 rgba(12, 22, 44, 0.50);
+    text-shadow: 1px 1px 0 rgba(10, 16, 36, 0.65);
 }}
 
 .ringo-widget-card.pixel-art.ringo-widget-photos {{
-    padding: 8px 12px 12px 8px;
+    padding: 4px 12px 12px 8px;
 }}
 
 .ringo-widget-card.ringo-widget-photos:not(.pixel-art) .ringo-pv-photo-art {{
@@ -3207,6 +3314,7 @@ button.ringo-cal-action-btn {{
 
 .ringo-widget-card.pixel-art.ringo-widget-photos picture,
 .ringo-widget-card.pixel-art.ringo-widget-photos .ringo-pv-photo-art {{
+    margin-top: 26px;
     border: 2px solid {pixel_border};
     border-radius: 0;
 }}
@@ -3214,8 +3322,8 @@ button.ringo-cal-action-btn {{
 .ringo-widget-card.pixel-art .ringo-widget-title {{
     font-size: 11px;
     font-weight: 800;
-    letter-spacing: 0.6px;
-    color: {pixel_accent_fg};
+    letter-spacing: 0.4px;
+    color: {pixel_fg};
 }}
 
 .ringo-widget-card.pixel-art .ringo-widget-caption,
@@ -3274,12 +3382,15 @@ button.ringo-cal-action-btn {{
 .ringo-widget-card.pixel-art .ringo-widget-check check {{
     border-radius: 0;
     border: 2px solid {pixel_border};
+    background-color: {pixel_entry_bg};
+    box-shadow: inset 1px 1px 0 {mac9_well_inset_shade}, inset -1px -1px 0 {mac9_well_inset_hi};
 }}
 
 .ringo-widget-card.pixel-art entry {{
     border-radius: 0;
     border: 2px solid {pixel_border};
     background-color: {pixel_entry_bg};
+    box-shadow: inset 1px 1px 0 {mac9_well_inset_shade}, inset -1px -1px 0 {mac9_well_inset_hi};
     color: {pixel_fg};
     font-size: 11px;
     min-height: 22px;
@@ -3293,7 +3404,7 @@ button.ringo-cal-action-btn {{
 }}
 
 .ringo-widget-card.pixel-art button.ringo-stock-live-btn:hover {{
-    background-color: {pixel_entry_bg};
+    background-color: {mac9_btn_bg};
     color: {pixel_fg};
 }}
 
@@ -3331,11 +3442,11 @@ button.ringo-cal-action-btn {{
 }}
 
 .ringo-widget-card.pixel-art .ringo-stock-price.tick-up {{
-    color: #30d158;
+    color: #24a848;
 }}
 
 .ringo-widget-card.pixel-art .ringo-stock-price.tick-down {{
-    color: #ff453a;
+    color: #e0362e;
 }}
 
 .ringo-widget-card.pixel-art .ringo-stock-up,
@@ -3353,6 +3464,7 @@ button.ringo-cal-action-btn {{
 .ringo-widget-card.pixel-art .ringo-aiq-item {{
     background-color: {pixel_entry_bg};
     border: 2px solid {pixel_border};
+    box-shadow: inset 1px 1px 0 {mac9_well_inset_shade}, inset -1px -1px 0 {mac9_well_inset_hi};
     border-radius: 0;
     padding: 3px 6px;
 }}
@@ -3386,7 +3498,8 @@ button.ringo-cal-action-btn {{
     font-weight: 800;
     border-radius: 0;
     border: 1px solid {pixel_border};
-    background-color: {pixel_entry_bg};
+    background-color: {mac9_btn_bg};
+    box-shadow: inset 1px 1px 0 {mac9_btn_hi}, inset -1px -1px 0 {mac9_btn_shade};
     color: {pixel_fg_muted};
 }}
 
@@ -3399,7 +3512,7 @@ button.ringo-cal-action-btn {{
 .ringo-widget-card.pixel-art .ringo-aiq-tag.crit,
 .ringo-widget-card.pixel-art .ringo-aiq-status-pill.crit,
 .ringo-widget-card.pixel-art .ringo-aiq-pct.crit {{
-    color: #ff453a;
+    color: #e0362e;
 }}
 
 .ringo-widget-card.pixel-art .ringo-aiq-reset {{
@@ -3417,7 +3530,7 @@ button.ringo-cal-action-btn {{
 }}
 
 .ringo-widget-card.pixel-art .ringo-aiq-pct.ok {{
-    color: #2ecc5c;
+    color: #24a848;
 }}
 
 .ringo-widget-card.pixel-art .ringo-aiq-pct.unlimited {{
@@ -3434,12 +3547,14 @@ button.ringo-cal-action-btn {{
     font-weight: 800;
     border-radius: 0;
     border: 1px solid {pixel_border};
-    background-color: {pixel_entry_bg};
-    color: {pixel_fg_muted};
+    background-color: {mac9_btn_bg};
+    box-shadow: inset 1px 1px 0 {mac9_btn_hi}, inset -1px -1px 0 {mac9_btn_shade};
+    color: {pixel_fg};
 }}
 
 .ringo-widget-card.pixel-art button.ringo-st-open-btn:hover {{
-    color: {pixel_fg};
+    background-color: {light_accent_pill};
+    color: {mac9_button_fg};
 }}
 
 .ringo-widget-card.pixel-art .ringo-st-total-sm,
@@ -4706,12 +4821,13 @@ button.ringo-nc-clear-btn.ringo-chip-active:hover {{
     background-color: {slider_hover_glow};
 }}
 
-/* Pixel-Art overrides for App Launcher widget */
+/* Mac OS 9 Platinum overrides for App Launcher widget */
 .ringo-widget-card.pixel-art .ringo-launcher-chip {{
     background-color: {pixel_entry_bg};
     background-image: none;
     color: {pixel_fg_muted};
     border: 2px solid {pixel_border};
+    box-shadow: inset 1px 1px 0 {mac9_btn_hi}, inset -1px -1px 0 {mac9_btn_shade};
     border-radius: 0;
     font-family: "Fira Mono", monospace;
     font-size: 10px;
@@ -4720,8 +4836,9 @@ button.ringo-nc-clear-btn.ringo-chip-active:hover {{
 
 .ringo-widget-card.pixel-art .ringo-launcher-chip.active {{
     background-color: {light_accent_pill};
-    color: {pixel_accent_fg};
+    color: {mac9_button_fg};
     border-color: {pixel_border};
+    box-shadow: inset 1px 1px 0 rgba(255, 255, 255, 0.35), inset -1px -1px 0 rgba(0, 0, 0, 0.35);
 }}
 
 .ringo-widget-card.pixel-art .ringo-launcher-tile {{
@@ -4730,7 +4847,7 @@ button.ringo-nc-clear-btn.ringo-chip-active:hover {{
 }}
 
 .ringo-widget-card.pixel-art .ringo-launcher-tile:hover {{
-    background-color: {pixel_entry_bg};
+    background-color: {mac9_btn_bg};
     border-color: {pixel_border};
 }}
 
@@ -4759,10 +4876,11 @@ button.ringo-nc-clear-btn.ringo-chip-active:hover {{
 }}
 
 .ringo-widget-card.pixel-art .ringo-launcher-page-btn {{
-    background-color: {pixel_entry_bg};
+    background-color: {mac9_btn_bg};
     background-image: none;
     color: {pixel_fg};
     border: 2px solid {pixel_border};
+    box-shadow: inset 1px 1px 0 {mac9_btn_hi}, inset -1px -1px 0 {mac9_btn_shade};
     border-radius: 0;
     font-family: "Fira Mono", monospace;
 }}
@@ -4793,7 +4911,7 @@ button.ringo-nc-clear-btn.ringo-chip-active:hover {{
 }}
 
 .ringo-widget-card.pixel-art.ringo-widget-mgraph {{
-    padding: 10px 12px 12px 10px;
+    padding: 20px 14px 12px 10px;
 }}
 
 .ringo-mgraph-header {{
@@ -4946,7 +5064,7 @@ button.ringo-mgraph-open-btn {{
     box-shadow: none;
 }}
 
-/* Pixel-Art overrides for AI Shared Memory Graph widget */
+/* Mac OS 9 Platinum overrides for AI Shared Memory Graph widget */
 .ringo-widget-card.pixel-art button.ringo-mgraph-live-btn {{
     border-radius: 0;
     color: {pixel_fg_muted};
@@ -4964,17 +5082,19 @@ button.ringo-mgraph-open-btn {{
 }}
 
 .ringo-widget-card.pixel-art button.ringo-mgraph-tool-btn {{
-    background-color: {pixel_entry_bg};
+    background-color: {mac9_btn_bg};
     border: 2px solid {pixel_border};
+    box-shadow: inset 1px 1px 0 {mac9_btn_hi}, inset -1px -1px 0 {mac9_btn_shade};
     border-radius: 0;
     color: {pixel_fg};
 }}
 
 .ringo-widget-card.pixel-art button.ringo-mgraph-source-chip {{
-    background-color: {pixel_entry_bg};
+    background-color: {mac9_btn_bg};
     background-image: none;
     color: {pixel_fg};
     border: 2px solid {pixel_border};
+    box-shadow: inset 1px 1px 0 {mac9_btn_hi}, inset -1px -1px 0 {mac9_btn_shade};
     border-radius: 0;
     font-family: "Fira Mono", monospace;
     font-size: 9px;
@@ -4994,6 +5114,7 @@ button.ringo-mgraph-open-btn {{
 .ringo-widget-card.pixel-art .ringo-mgraph-activity {{
     background-color: {pixel_entry_bg};
     border: 2px solid {pixel_border};
+    box-shadow: inset 1px 1px 0 {mac9_well_inset_shade}, inset -1px -1px 0 {mac9_well_inset_hi};
     border-radius: 0;
     color: {pixel_fg};
     font-family: "Fira Mono", monospace;
@@ -5003,8 +5124,9 @@ button.ringo-mgraph-open-btn {{
 
 .ringo-widget-card.pixel-art button.ringo-mgraph-open-btn {{
     background-color: {light_accent_pill};
-    color: {pixel_accent_fg};
+    color: {mac9_button_fg};
     border: 2px solid {pixel_border};
+    box-shadow: inset 1px 1px 0 rgba(255, 255, 255, 0.35), inset -1px -1px 0 rgba(0, 0, 0, 0.35);
     border-radius: 0;
     font-family: "Fira Mono", monospace;
     font-size: 9.5px;
@@ -5324,5 +5446,11 @@ mod tests {
         assert!(entry_hc.contains("1.000)"));
         assert!(chip_light_low.contains("background-color: rgba(255, 255, 255, 0.240);"));
         assert!(chip_light_low.contains("0.580)"));
+
+        // Mac OS 9 archetype CSS rules are present and scoped to .pixel-art.
+        assert!(css_light_low.contains(".ringo-widget-card.pixel-art > .ringo-widget-title {"));
+        assert!(css_light_low.contains(".ringo-widget-card.pixel-art.ringo-widget-reminders {"));
+        assert!(css_light_low.contains(".ringo-widget-card.pixel-art.ringo-widget-stocks,"));
+        assert!(css_light_low.contains(".ringo-widget-card.pixel-art.ringo-widget-photos picture,"));
     }
 }

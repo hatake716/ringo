@@ -30,7 +30,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use crate::pixel_widgets::{pixel_widget_opacity, WidgetRenderStyle, PIXEL_STEP};
+use crate::pixel_widgets::{
+    draw_mac9_bevel_rect, draw_mac9_outline, macos9_palette, pixel_widget_opacity, WidgetRenderStyle,
+    PIXEL_STEP,
+};
 
 pub const MEMORY_GRAPH_MIN_W: f64 = 168.0;
 pub const MEMORY_GRAPH_MIN_H: f64 = 168.0;
@@ -2228,7 +2231,7 @@ fn draw_single_node(
         }
         if !dimmed {
             let (ir, ig, ib) = rgb_f(ink);
-            cr.set_source_rgba(ir, ig, ib, 0.82);
+            cr.set_source_rgba(ir, ig, ib, 0.88);
             cr.rectangle(px - 2.0, py - 2.0, side + 4.0, side + 4.0);
             let _ = cr.fill();
         }
@@ -2236,8 +2239,13 @@ fn draw_single_node(
         cr.rectangle(px, py, side, side);
         let _ = cr.fill();
         if side >= 6.0 && !dimmed {
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.45);
-            cr.rectangle(px, py, PIXEL_STEP, PIXEL_STEP);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.62);
+            cr.rectangle(px, py, (side - PIXEL_STEP).max(PIXEL_STEP), PIXEL_STEP);
+            cr.rectangle(px, py + PIXEL_STEP, PIXEL_STEP, (side - 2.0 * PIXEL_STEP).max(0.0));
+            let _ = cr.fill();
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.34);
+            cr.rectangle(px + PIXEL_STEP, py + side - PIXEL_STEP, (side - PIXEL_STEP).max(PIXEL_STEP), PIXEL_STEP);
+            cr.rectangle(px + side - PIXEL_STEP, py, PIXEL_STEP, side);
             let _ = cr.fill();
         }
     } else {
@@ -2301,38 +2309,38 @@ fn render_graph_static_texture(
     let is_pixel = key.pixel_art;
     let dark = key.dark;
     let op = pixel_widget_opacity(rstyle.tint, rstyle.high_contrast);
-    let [ink, _shadow, accent_c, _tint_c, paper] = key.palette;
+    let [ink, _shadow, accent_c, _tint_c, _paper] = key.palette;
 
     {
         let cr = cairo::Context::new(&surface).ok()?;
         if is_pixel {
             cr.set_antialias(cairo::Antialias::None);
-            let (ir, ig, ib) = rgb_f(ink);
-            let (pr, pg, pb) = rgb_f(paper);
+            let mac9 = macos9_palette(rstyle);
+            let (ir, ig, ib) = rgb_f(mac9.ink);
+            let (wr, wg, wb) = rgb_f(mac9.well_bg);
             let well_a = if rstyle.high_contrast {
                 1.0
             } else {
-                (0.30 + 0.36 * rstyle.tint).clamp(0.30, 0.72)
+                (0.32 + 0.42 * rstyle.tint).clamp(0.32, 0.78)
             };
-            if dark {
-                cr.set_source_rgba(0.06, 0.07, 0.11, well_a);
-            } else {
-                cr.set_source_rgba(pr, pg, pb, well_a);
-            }
+            cr.set_source_rgba(wr, wg, wb, well_a);
             cr.rectangle(2.0, 2.0, (w - 4.0).max(0.0), (h - 4.0).max(0.0));
             let _ = cr.fill();
 
-            cr.set_source_rgba(ir, ig, ib, op.border * 0.75);
-            cr.rectangle(0.0, 0.0, w, PIXEL_STEP);
-            cr.rectangle(0.0, (h - PIXEL_STEP).max(0.0), w, PIXEL_STEP);
-            cr.rectangle(0.0, PIXEL_STEP, PIXEL_STEP, (h - 2.0 * PIXEL_STEP).max(0.0));
-            cr.rectangle(
-                (w - PIXEL_STEP).max(0.0),
-                PIXEL_STEP,
-                PIXEL_STEP,
-                (h - 2.0 * PIXEL_STEP).max(0.0),
+            draw_mac9_bevel_rect(
+                &cr,
+                1.0,
+                1.0,
+                (w - 2.0).max(0.0),
+                (h - 2.0).max(0.0),
+                1.0,
+                mac9.chrome_dark,
+                0.72,
+                mac9.chrome_hi,
+                if dark { 0.34 } else { 0.82 },
             );
-            let _ = cr.fill();
+            cr.set_source_rgba(ir, ig, ib, op.border * 0.82);
+            draw_mac9_outline(&cr, 0.0, 0.0, w, h, 1.0);
         } else {
             let well_a = if rstyle.high_contrast {
                 0.92
@@ -2626,9 +2634,11 @@ fn render_graph_static_texture(
                 let _ = cr.fill();
             }
             if !pixel_highlights.is_empty() {
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.45);
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.62);
                 for &(px, py) in &pixel_highlights {
                     cr.rectangle(px, py, PIXEL_STEP, PIXEL_STEP);
+                    cr.rectangle(px + PIXEL_STEP, py, PIXEL_STEP, PIXEL_STEP);
+                    cr.rectangle(px, py + PIXEL_STEP, PIXEL_STEP, PIXEL_STEP);
                 }
                 let _ = cr.fill();
             }

@@ -666,26 +666,36 @@ mod grip_imp {
 
             if corner == ResizeEdge::SE {
                 if st.pixel_art {
-                    let [ink, _, accent, _, _] =
-                        ringo_common::color::icons8_accent_palette(st.accent_rgb);
-                    let primary = if resizing {
-                        pixel_widgets::rgba_u8(accent, 0.92)
-                    } else {
-                        pixel_widgets::rgba_u8(ink, 0.55)
-                    };
-                    snapshot.append_color(
-                        &primary,
-                        &gtk::graphene::Rect::new(wf - 12.0, hf - 6.0, 6.0, 2.0),
+                    let pal = pixel_widgets::macos9_palette(st);
+                    let bx = (wf - 20.0).max(0.0);
+                    let by = (hf - 20.0).max(0.0);
+                    let ink = pixel_widgets::rgba_u8(pal.ink, 0.90);
+                    let fill = pixel_widgets::rgba_u8(pal.chrome_bg, 0.96);
+                    let hi = pixel_widgets::rgba_u8(pal.chrome_hi, 0.94);
+                    let sh = pixel_widgets::rgba_u8(
+                        if resizing { pal.accent } else { pal.chrome_dark },
+                        0.95,
                     );
-                    snapshot.append_color(
-                        &primary,
-                        &gtk::graphene::Rect::new(wf - 8.0, hf - 12.0, 2.0, 6.0),
+                    let ridge = pixel_widgets::rgba_u8(
+                        if resizing { pal.accent } else { pal.ink },
+                        if resizing { 0.98 } else { 0.72 },
                     );
-                    let dot = pixel_widgets::rgba_u8(accent, if resizing { 0.98 } else { 0.75 });
-                    snapshot.append_color(
-                        &dot,
-                        &gtk::graphene::Rect::new(wf - 10.0, hf - 8.0, 2.0, 2.0),
-                    );
+                    // Mac OS 9 Classic Window Grow Box (14x14 docked inside bottom-right card corner)
+                    snapshot.append_color(&fill, &gtk::graphene::Rect::new(bx, by, 14.0, 14.0));
+                    snapshot.append_color(&ink, &gtk::graphene::Rect::new(bx, by, 14.0, 1.0));
+                    snapshot.append_color(&ink, &gtk::graphene::Rect::new(bx, by + 1.0, 1.0, 13.0));
+                    snapshot.append_color(&hi, &gtk::graphene::Rect::new(bx + 1.0, by + 1.0, 12.0, 1.0));
+                    snapshot.append_color(&hi, &gtk::graphene::Rect::new(bx + 1.0, by + 2.0, 1.0, 11.0));
+                    // Overlapping Mac OS 9 Grow Box squares
+                    snapshot.append_color(&sh, &gtk::graphene::Rect::new(bx + 3.0, by + 3.0, 6.0, 1.0));
+                    snapshot.append_color(&sh, &gtk::graphene::Rect::new(bx + 3.0, by + 4.0, 1.0, 5.0));
+                    snapshot.append_color(&hi, &gtk::graphene::Rect::new(bx + 4.0, by + 4.0, 4.0, 1.0));
+                    snapshot.append_color(&ridge, &gtk::graphene::Rect::new(bx + 5.0, by + 5.0, 7.0, 7.0));
+                    snapshot.append_color(&fill, &gtk::graphene::Rect::new(bx + 6.0, by + 6.0, 5.0, 5.0));
+                    snapshot.append_color(&hi, &gtk::graphene::Rect::new(bx + 6.0, by + 6.0, 4.0, 1.0));
+                    snapshot.append_color(&hi, &gtk::graphene::Rect::new(bx + 6.0, by + 7.0, 1.0, 3.0));
+                    snapshot.append_color(&sh, &gtk::graphene::Rect::new(bx + 7.0, by + 10.0, 4.0, 1.0));
+                    snapshot.append_color(&sh, &gtk::graphene::Rect::new(bx + 10.0, by + 7.0, 1.0, 3.0));
                 } else {
                     let rgba = if resizing {
                         let [_, _, accent, _, _] =
@@ -705,6 +715,21 @@ mod grip_imp {
                     stroke.set_line_cap(gtk::gsk::LineCap::Round);
                     snapshot.append_stroke(&pb.to_path(), &stroke, &rgba);
                 }
+            } else if st.pixel_art {
+                let pal = pixel_widgets::macos9_palette(st);
+                let c = pixel_widgets::rgba_u8(
+                    if resizing { pal.accent } else { pal.chrome_dark },
+                    if resizing { 0.92 } else { 0.60 },
+                );
+                let hi = pixel_widgets::rgba_u8(pal.chrome_hi, 0.85);
+                let (px, py) = match corner {
+                    ResizeEdge::NW => (5.0_f32, 5.0_f32),
+                    ResizeEdge::NE => ((wf - 11.0).max(0.0), 5.0_f32),
+                    ResizeEdge::SW => (5.0_f32, (hf - 11.0).max(0.0)),
+                    _ => (0.0, 0.0),
+                };
+                snapshot.append_color(&c, &gtk::graphene::Rect::new(px, py, 4.0, 4.0));
+                snapshot.append_color(&hi, &gtk::graphene::Rect::new(px + 1.0, py + 1.0, 2.0, 2.0));
             } else {
                 let rgba = if resizing {
                     let [_, _, accent, _, _] =
@@ -2595,9 +2620,15 @@ fn build_widget_card(
 
     match item.kind.as_str() {
         "clock" => {
+            card.add_css_class("ringo-widget-clock");
             let title = gtk::Label::new(Some("時計"));
             title.add_css_class("ringo-widget-title");
-            title.set_xalign(0.0);
+            if is_pixel {
+                title.set_halign(gtk::Align::Center);
+                title.set_xalign(0.5);
+            } else {
+                title.set_xalign(0.0);
+            }
             card.append(&title);
 
             let dial = if is_pixel {
@@ -2692,9 +2723,15 @@ fn build_widget_card(
             }
         }
         "world-clock" => {
+            card.add_css_class("ringo-widget-world-clock");
             let title = gtk::Label::new(Some("世界時計"));
             title.add_css_class("ringo-widget-title");
-            title.set_xalign(0.0);
+            if is_pixel {
+                title.set_halign(gtk::Align::Center);
+                title.set_xalign(0.5);
+            } else {
+                title.set_xalign(0.0);
+            }
             card.append(&title);
 
             let rows = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -2757,7 +2794,13 @@ fn build_widget_card(
             card.add_css_class("ringo-widget-weather");
             let title = gtk::Label::new(Some(&weather_location.name));
             title.add_css_class("ringo-widget-title");
-            title.set_xalign(0.0);
+            if is_pixel {
+                title.set_halign(gtk::Align::Center);
+                title.set_xalign(0.5);
+                title.set_ellipsize(pango::EllipsizeMode::End);
+            } else {
+                title.set_xalign(0.0);
+            }
 
             let mid = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             mid.set_vexpand(true);
@@ -2848,9 +2891,15 @@ fn build_widget_card(
             });
         }
         "reminders" => {
+            card.add_css_class("ringo-widget-reminders");
             let title = gtk::Label::new(Some("リマインダー"));
             title.add_css_class("ringo-widget-title");
-            title.set_xalign(0.0);
+            if is_pixel {
+                title.set_halign(gtk::Align::Center);
+                title.set_xalign(0.5);
+            } else {
+                title.set_xalign(0.0);
+            }
             card.append(&title);
 
             let items_state = Rc::new(RefCell::new(load_reminders()));
@@ -2937,7 +2986,12 @@ fn build_widget_card(
             if images.is_empty() {
                 let title = gtk::Label::new(Some("写真"));
                 title.add_css_class("ringo-widget-title");
-                title.set_xalign(0.0);
+                if is_pixel {
+                    title.set_halign(gtk::Align::Center);
+                    title.set_xalign(0.5);
+                } else {
+                    title.set_xalign(0.0);
+                }
                 let ic: gtk::Widget = if is_pixel {
                     pixel_widgets::build_pixel_photo_icon(Rc::clone(&render_style)).upcast()
                 } else {
@@ -2990,9 +3044,15 @@ fn build_widget_card(
             }
         }
         "battery" => {
+            card.add_css_class("ringo-widget-battery");
             let title = gtk::Label::new(Some("バッテリー"));
             title.add_css_class("ringo-widget-title");
-            title.set_xalign(0.0);
+            if is_pixel {
+                title.set_halign(gtk::Align::Center);
+                title.set_xalign(0.5);
+            } else {
+                title.set_xalign(0.0);
+            }
             card.append(&title);
 
             let rows = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -3025,6 +3085,7 @@ fn build_widget_card(
             });
         }
         "stocks" => {
+            card.add_css_class("ringo-widget-stocks");
             let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             header.add_css_class("ringo-stock-header");
 
@@ -3106,6 +3167,7 @@ fn build_widget_card(
             });
         }
         "ai-quota" => {
+            card.add_css_class("ringo-widget-ai-quota");
             if item.size == "large" {
                 card.set_spacing(3);
             }

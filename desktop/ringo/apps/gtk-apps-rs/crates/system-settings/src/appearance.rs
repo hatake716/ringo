@@ -1656,7 +1656,7 @@ pub fn build_appearance_page() -> gtk::Box {
     widget_style_text.set_valign(gtk::Align::Center);
     widget_style_text.append(&heading("ウィジェット", "appearance-row-title"));
     let widget_style_note = app_common::make_label(
-        "Liquid Glass のウィジェットから、現在のアクセントカラーを使った 16bit ピクセルアート風に切り替えます。",
+        "Liquid Glass のウィジェットから、Mac OS 9 の Platinum ウィンドウとクラシックアイコンをモデルにしたピクセルアートデザインへ切り替えます。",
         "appearance-glass-note",
         true,
         false,

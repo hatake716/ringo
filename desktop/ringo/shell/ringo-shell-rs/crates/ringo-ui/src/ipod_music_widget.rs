@@ -30,8 +30,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::glass::trim_process_heap;
 use crate::pixel_widgets::{
-    gsk_stepped_rect_path, mix_u8, rect_f, rgb_f, snapshot_stepped_outline, WidgetRenderStyle,
-    PIXEL_STEP,
+    macos9_palette, mix_u8, rect_f, rgb_f, snapshot_mac9_bevel_rect, snapshot_mac9_fluted_bar,
+    snapshot_mac9_outline, WidgetRenderStyle, PIXEL_STEP,
 };
 use crate::sysinfo;
 
@@ -2485,7 +2485,7 @@ enum IpodScreen {
 impl IpodScreen {
     fn title(&self) -> String {
         match self {
-            Self::RootMenu { .. } => "iPod".to_string(),
+            Self::RootMenu { .. } => "音楽プレイヤー".to_string(),
             Self::Playlists { .. } => "プレイリスト".to_string(),
             Self::PlaylistTracks { playlist, .. } => playlist.name.clone(),
             Self::Queue { .. } => "再生キュー".to_string(),
@@ -3331,7 +3331,7 @@ fn draw_artwork_square(
         snapshot.append_texture(&texture, &rect);
         snapshot.pop();
         if is_pixel {
-            snapshot_stepped_outline(snapshot, ax, ay, aw, ah, 1.5, &rgba_u8([20, 24, 34], 0.85));
+            snapshot_mac9_outline(snapshot, ax, ay, aw, ah, 1.5, &rgba_u8([18, 20, 26], 0.90));
         } else {
             let br = rect_f(ax + 0.5, ay + 0.5, aw - 1.0, ah - 1.0);
             let rr = gtk::gsk::RoundedRect::from_rect(br, 6.0);
@@ -3530,19 +3530,29 @@ fn render_ipod_lcd(
     let finish = st.cfg.finish;
     let dark_lcd = is_dark_sys || finish == IpodFinish::Black;
     let pal = icons8_accent_palette(rstyle.accent_rgb);
-    let [ink, _shadow, accent, tint, paper] = pal;
+    let mac9 = macos9_palette(rstyle);
+    let [ink, _shadow, accent, tint, _paper] = pal;
 
     let rect = gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
     if is_pixel {
         let p = PIXEL_STEP;
         let bezel_bg = if dark_lcd {
-            rgba_u8([16, 20, 30], 0.96)
+            rgba_u8([18, 24, 32], 0.98)
         } else {
-            rgba_u8([242, 246, 252], 0.98)
+            rgba_u8([226, 234, 222], 0.98)
         };
-        let path = gsk_stepped_rect_path(0.0, 0.0, w, h, p);
-        snapshot.append_fill(&path, gtk::gsk::FillRule::Winding, &bezel_bg);
-        snapshot_stepped_outline(snapshot, 0.0, 0.0, w, h, p, &rgba_u8(ink, 0.95));
+        snapshot.append_color(&bezel_bg, &rect);
+        snapshot_mac9_bevel_rect(
+            snapshot,
+            p,
+            p,
+            (w - 2.0 * p).max(4.0),
+            (h - 2.0 * p).max(4.0),
+            1.5,
+            &rgba_u8(mac9.chrome_dark, 0.85),
+            &rgba_u8(mac9.chrome_hi, if dark_lcd { 0.35 } else { 0.85 }),
+        );
+        snapshot_mac9_outline(snapshot, 0.0, 0.0, w, h, p, &rgba_u8(mac9.ink, 0.96));
     } else {
         let rr = gtk::gsk::RoundedRect::from_rect(rect, 8.0);
         let bg = if dark_lcd {
@@ -3578,12 +3588,22 @@ fn render_ipod_lcd(
         let bar_rect = rect_f(ix, iy, iw, bar_h);
         if is_pixel {
             let bar_bg = if dark_lcd {
-                mix_u8(ink, [30, 36, 52], 0.5)
+                mix_u8(mac9.chrome_bg, [26, 32, 46], 0.45)
             } else {
-                mix_u8(paper, [212, 222, 236], 0.6)
+                mac9.chrome_bg
             };
             snapshot.append_color(&rgba_u8(bar_bg, 0.98), &bar_rect);
-            snapshot.append_color(&rgba_u8(ink, 0.85), &rect_f(ix, iy + bar_h - 1.5, iw, 1.5));
+            snapshot_mac9_bevel_rect(
+                snapshot,
+                ix,
+                iy,
+                iw,
+                (bar_h - 1.5).max(4.0),
+                1.0,
+                &rgba_u8(mac9.chrome_hi, if dark_lcd { 0.48 } else { 0.90 }),
+                &rgba_u8(mac9.chrome_shade, 0.65),
+            );
+            snapshot.append_color(&rgba_u8(mac9.ink, 0.92), &rect_f(ix, iy + bar_h - 1.5, iw, 1.5));
         } else {
             let (top_c, bot_c) = if dark_lcd {
                 (
@@ -3705,14 +3725,18 @@ fn render_ipod_lcd(
         gdk::RGBA::new(0.10, 0.13, 0.18, 0.96)
     };
     let bar_pt = if st.size == "small" { 7.5 } else { 8.5 };
-    let title_pad = if st.size == "small" { 20.0 } else { 52.0 };
+    let (title_left, title_right) = match st.size.as_str() {
+        "small" => (20.0, 20.0),
+        "medium" => (18.0, 58.0),
+        _ => (52.0, 52.0),
+    };
     draw_pango_text(
         widget,
         snapshot,
         &st.current_screen().title(),
-        ix + title_pad,
+        ix + title_left,
         iy + if st.size == "small" { 2.0 } else { 3.0 },
-        (iw - title_pad * 2.0).max(20.0),
+        (iw - title_left - title_right).max(20.0),
         bar_pt,
         true,
         is_pixel,
@@ -3867,7 +3891,11 @@ fn render_menu_lcd(
             if idx == selected {
                 let row_rect = rect_f(x, ry, item_w, row_h);
                 if is_pixel {
+                    let row_hi = mix_u8(accent, [255, 255, 255], 0.35);
+                    let row_sh = mix_u8(accent, [0, 0, 0], 0.35);
                     snapshot.append_color(&rgba_u8(accent, 0.96), &row_rect);
+                    snapshot.append_color(&rgba_u8(row_hi, 0.88), &rect_f(x, ry, item_w, 1.0));
+                    snapshot.append_color(&rgba_u8(row_sh, 0.82), &rect_f(x, ry + row_h - 1.0, item_w, 1.0));
                 } else {
                     snapshot.append_linear_gradient(
                         &row_rect,
@@ -4016,7 +4044,7 @@ fn render_menu_lcd(
             let (cur_t, cur_s) = if let Some(ref tr) = st.snap.status.track {
                 (tr.art_url.clone(), tr.display_title())
             } else {
-                (String::new(), "iPod 設定".to_string())
+                (String::new(), "音楽プレイヤー設定".to_string())
             };
             (
                 cur_t,
@@ -4038,8 +4066,8 @@ fn render_menu_lcd(
         } else {
             (
                 String::new(),
-                "iPod Music".to_string(),
-                "iPod Music".to_string(),
+                "音楽プレイヤー".to_string(),
+                "音楽プレイヤー".to_string(),
                 format!("{} プレイリスト", st.snap.playlists.len()),
             )
         };
@@ -4322,82 +4350,96 @@ fn render_now_playing_lcd(
     // Bottom bar: Volume overlay OR glossy scrubber bar
     let bx = x + pad_x;
     let bw = (w - pad_x * 2.0).max(20.0);
-    let bh = if st.size == "small" { 6.0 } else { 8.0 };
-    let by = y + h - if st.size == "small" { 11.0 } else { 20.0 };
-
-    let bar_rect = rect_f(bx, by, bw, bh);
-    {
-        if is_pixel {
-            let tr_c = if dark_lcd {
-                rgba_u8([34, 40, 56], 0.95)
-            } else {
-                rgba_u8([208, 214, 224], 0.95)
-            };
-            snapshot.append_color(&tr_c, &bar_rect);
+        let bh = if is_pixel {
+            if st.size == "small" { 8.0 } else { 10.0 }
+        } else if st.size == "small" {
+            6.0
         } else {
-            let rr = gtk::gsk::RoundedRect::from_rect(bar_rect, (bh * 0.5) as f32);
-            let tr_c = if dark_lcd {
-                gdk::RGBA::new(1.0, 1.0, 1.0, 0.14)
-            } else {
-                gdk::RGBA::new(0.0, 0.0, 0.0, 0.14)
-            };
-            snapshot.push_rounded_clip(&rr);
-            snapshot.append_color(&tr_c, &bar_rect);
-            snapshot.pop();
-        }
-
-        let (fill_frac, is_vol, is_scrub) = match overlay_active {
-            Some(IpodWheelOverlay::Volume { .. }) => {
-                let vf = ((st.snap.status.volume_db - VOLUME_MIN_DB)
-                    / (VOLUME_MAX_DB - VOLUME_MIN_DB))
-                    .clamp(0.0, 1.0);
-                (vf, true, false)
-            }
-            Some(IpodWheelOverlay::Scrub { .. }) => (frac, false, true),
-            _ => (frac, false, false),
+            8.0
         };
+        let by = y + h - if st.size == "small" { 11.0 } else { 20.0 };
 
-        let fill_w = (bw * fill_frac).clamp(0.0, bw);
-        if fill_w > 0.5 {
+        let bar_rect = rect_f(bx, by, bw, bh);
+        {
+            let (fill_frac, is_vol, is_scrub) = match overlay_active {
+                Some(IpodWheelOverlay::Volume { .. }) => {
+                    let vf = ((st.snap.status.volume_db - VOLUME_MIN_DB)
+                        / (VOLUME_MAX_DB - VOLUME_MIN_DB))
+                        .clamp(0.0, 1.0);
+                    (vf, true, false)
+                }
+                Some(IpodWheelOverlay::Scrub { .. }) => (frac, false, true),
+                _ => (frac, false, false),
+            };
+            let fill_w = (bw * fill_frac).clamp(0.0, bw);
+
             if is_pixel {
                 let c = if is_vol { tint } else { accent };
-                snapshot.append_color(&rgba_u8(c, 0.98), &rect_f(bx, by, fill_w, bh));
-            } else {
-                let fw = fill_w.max(bh.min(fill_w));
-                let fill_r = rect_f(bx, by, fw, bh);
-                let fill_rr = gtk::gsk::RoundedRect::from_rect(fill_r, (bh * 0.5) as f32);
-                let top_c = mix_u8(accent, [96, 196, 255], if is_vol { 0.45 } else { 0.28 });
-                let bot_c = mix_u8(accent, [14, 92, 200], 0.35);
-                snapshot.push_rounded_clip(&fill_rr);
-                snapshot.append_linear_gradient(
-                    &fill_r,
-                    &gtk::graphene::Point::new(bx as f32, by as f32),
-                    &gtk::graphene::Point::new(bx as f32, (by + bh) as f32),
-                    &[
-                        gtk::gsk::ColorStop::new(0.0, rgba_u8(top_c, 1.0)),
-                        gtk::gsk::ColorStop::new(1.0, rgba_u8(bot_c, 1.0)),
-                    ],
+                snapshot_mac9_fluted_bar(
+                    snapshot,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    fill_frac,
+                    c,
+                    st.render_style.get(),
                 );
+            } else {
+                let rr = gtk::gsk::RoundedRect::from_rect(bar_rect, (bh * 0.5) as f32);
+                let tr_c = if dark_lcd {
+                    gdk::RGBA::new(1.0, 1.0, 1.0, 0.14)
+                } else {
+                    gdk::RGBA::new(0.0, 0.0, 0.0, 0.14)
+                };
+                snapshot.push_rounded_clip(&rr);
+                snapshot.append_color(&tr_c, &bar_rect);
                 snapshot.pop();
+
+                if fill_w > 0.5 {
+                    let fw = fill_w.max(bh.min(fill_w));
+                    let fill_r = rect_f(bx, by, fw, bh);
+                    let fill_rr = gtk::gsk::RoundedRect::from_rect(fill_r, (bh * 0.5) as f32);
+                    let top_c = mix_u8(accent, [96, 196, 255], if is_vol { 0.45 } else { 0.28 });
+                    let bot_c = mix_u8(accent, [14, 92, 200], 0.35);
+                    snapshot.push_rounded_clip(&fill_rr);
+                    snapshot.append_linear_gradient(
+                        &fill_r,
+                        &gtk::graphene::Point::new(bx as f32, by as f32),
+                        &gtk::graphene::Point::new(bx as f32, (by + bh) as f32),
+                        &[
+                            gtk::gsk::ColorStop::new(0.0, rgba_u8(top_c, 1.0)),
+                            gtk::gsk::ColorStop::new(1.0, rgba_u8(bot_c, 1.0)),
+                        ],
+                    );
+                    snapshot.pop();
+                }
+            }
+
+            if is_scrub {
+                if is_pixel {
+                    let mac9 = macos9_palette(st.render_style.get());
+                    let sx = (bx + fill_w - 4.0).clamp(bx, bx + bw - 8.0);
+                    let sy = by - 1.0;
+                    snapshot.append_color(&rgba_u8([246, 247, 250], 0.98), &rect_f(sx, sy, 8.0, bh + 2.0));
+                    snapshot_mac9_outline(snapshot, sx, sy, 8.0, bh + 2.0, 1.0, &rgba_u8(mac9.ink, 0.92));
+                } else {
+                    let sx = (bx + fill_w) as f32;
+                    let sy = (by + bh * 0.5) as f32;
+                    let pb = gtk::gsk::PathBuilder::new();
+                    pb.move_to(sx, sy - 5.0);
+                    pb.line_to(sx + 5.0, sy);
+                    pb.line_to(sx, sy + 5.0);
+                    pb.line_to(sx - 5.0, sy);
+                    pb.close();
+                    snapshot.append_fill(
+                        &pb.to_path(),
+                        gtk::gsk::FillRule::Winding,
+                        &gdk::RGBA::new(1.0, 1.0, 1.0, 0.98),
+                    );
+                }
             }
         }
-
-        if is_scrub {
-            let sx = (bx + fill_w) as f32;
-            let sy = (by + bh * 0.5) as f32;
-            let pb = gtk::gsk::PathBuilder::new();
-            pb.move_to(sx, sy - 5.0);
-            pb.line_to(sx + 5.0, sy);
-            pb.line_to(sx, sy + 5.0);
-            pb.line_to(sx - 5.0, sy);
-            pb.close();
-            snapshot.append_fill(
-                &pb.to_path(),
-                gtk::gsk::FillRule::Winding,
-                &gdk::RGBA::new(1.0, 1.0, 1.0, 0.98),
-            );
-        }
-    }
 
     if st.size != "small" {
         let label_y = by + bh + 2.0;
@@ -5070,6 +5112,8 @@ fn draw_click_wheel_base(
         let gcy = rows as f64 * 0.5;
         let r_out_g = (outer_r / p).floor();
         let r_in_g = (center_r / p).floor();
+        let rim_hi = mix_u8(wheel_top, [255, 255, 255], 0.55);
+        let rim_sh = mix_u8(wheel_bot, [0, 0, 0], 0.35);
 
         for gy in 0..rows {
             for gx in 0..cols {
@@ -5081,9 +5125,13 @@ fn draw_click_wheel_base(
                 }
                 let color = if d > r_out_g - 1.1 {
                     wheel_rim
+                } else if d > r_out_g - 2.1 {
+                    if dx + dy < 0.0 { rim_hi } else { rim_sh }
                 } else if d <= r_in_g {
                     if d > r_in_g - 1.1 {
                         wheel_rim
+                    } else if d > r_in_g - 2.1 {
+                        if dx + dy < 0.0 { rim_hi } else { rim_sh }
                     } else if ws.pressed == Some(WheelZone::Center) {
                         mix_u8(center_bot, accent, 0.28)
                     } else if dy < 0.0 {
@@ -5956,7 +6004,7 @@ mod tests {
         );
         assert_eq!(st.current_screen().title(), "プレイリスト");
         st.pop_menu();
-        assert_eq!(st.current_screen().title(), "iPod");
+        assert_eq!(st.current_screen().title(), "音楽プレイヤー");
         let root_labels: Vec<String> = st.current_rows().into_iter().map(|r| r.label).collect();
         assert_eq!(
             root_labels,
@@ -5979,7 +6027,7 @@ mod tests {
         );
 
         st.return_to_root();
-        assert_eq!(st.current_screen().title(), "iPod");
+        assert_eq!(st.current_screen().title(), "音楽プレイヤー");
         delete_ipod_config("test-ipod-widget");
     }
 

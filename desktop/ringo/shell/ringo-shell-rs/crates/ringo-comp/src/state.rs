@@ -477,6 +477,17 @@ pub struct RingoState {
     pub last_titlebar_click: Option<(u64, Instant)>,
     pub swipe_accum: (f64, f64),
     pub swipe_fingers: u32,
+    pub swipe_consumed: bool,
+    pub pinch_fingers: u32,
+    pub pinch_scale: f64,
+    pub pinch_consumed: bool,
+    pub hold_fingers: u32,
+    pub hold_started_at: Option<Instant>,
+    pub hold_consumed: bool,
+    pub mouse_gesture: Option<crate::input::ActiveMouseGesture>,
+    pub mouse_gesture_wheel_v120: f64,
+    pub mouse_gesture_wheel_px: f64,
+    pub mouse_gesture_wheel_last: Option<Instant>,
     pub wheel_ws_accum_v120: f64,
     pub wheel_ws_accum_px: f64,
     pub wheel_ws_last: Option<Instant>,
@@ -502,6 +513,7 @@ pub struct RingoState {
     pub settings: RingoSettingsSnapshot,
     pub libinput_devices: Vec<smithay::reexports::input::Device>,
     pub keybindings: crate::input::KeybindingsRuntime,
+    pub gestures: crate::input::GesturesRuntime,
     pub glass_config: GlassConfig,
     pub dock_icon_rects: HashMap<String, HashMap<String, RectI32>>,
     pub launcher_icon_rects: HashMap<String, HashMap<String, RectI32>>,
@@ -702,6 +714,17 @@ impl RingoState {
             last_titlebar_click: None,
             swipe_accum: (0.0, 0.0),
             swipe_fingers: 0,
+            swipe_consumed: false,
+            pinch_fingers: 0,
+            pinch_scale: 1.0,
+            pinch_consumed: false,
+            hold_fingers: 0,
+            hold_started_at: None,
+            hold_consumed: false,
+            mouse_gesture: None,
+            mouse_gesture_wheel_v120: 0.0,
+            mouse_gesture_wheel_px: 0.0,
+            mouse_gesture_wheel_last: None,
             wheel_ws_accum_v120: 0.0,
             wheel_ws_accum_px: 0.0,
             wheel_ws_last: None,
@@ -723,6 +746,7 @@ impl RingoState {
             settings,
             libinput_devices: Vec::new(),
             keybindings: crate::input::KeybindingsRuntime::load(),
+            gestures: crate::input::GesturesRuntime::load(),
             glass_config,
             dock_icon_rects: HashMap::new(),
             launcher_icon_rects: HashMap::new(),
@@ -773,6 +797,24 @@ impl RingoState {
     pub fn reload_keybindings_if_changed(&mut self) {
         if self.keybindings.reload_if_changed() {
             tracing::info!("reloaded user keybindings from keybindings.json");
+        }
+    }
+
+    pub fn reload_gestures_if_changed(&mut self) {
+        if self.gestures.reload_if_changed() {
+            tracing::info!("reloaded user gestures from gestures.json");
+        }
+    }
+
+    pub fn cancel_mouse_gesture(&mut self) {
+        let had_active = self.mouse_gesture.take().is_some();
+        self.mouse_gesture_wheel_v120 = 0.0;
+        self.mouse_gesture_wheel_px = 0.0;
+        self.mouse_gesture_wheel_last = None;
+        if self.overlays.mouse_gesture.take().is_some() || had_active {
+            self.overlays.bump();
+            self.overlays.clear_cache_if_idle();
+            self.needs_redraw = true;
         }
     }
 
@@ -6831,6 +6873,7 @@ impl RingoState {
                 if self.overlays.clear_overview_drag() {
                     self.cursor_status = CursorImageStatus::default_named();
                 }
+                self.cancel_mouse_gesture();
                 self.overlays.begin_lock();
                 self.notify_screen_lock_changed(true);
                 self.snapshot_dirty = true;
@@ -6844,6 +6887,7 @@ impl RingoState {
                     if self.overlays.clear_overview_drag() {
                         self.cursor_status = CursorImageStatus::default_named();
                     }
+                    self.cancel_mouse_gesture();
                     self.overlays.begin_lock();
                     self.notify_screen_lock_changed(true);
                     self.snapshot_dirty = true;
@@ -6955,6 +6999,7 @@ impl RingoState {
                 crate::input::deactivate_active_pointer_constraint(self);
                 self.animations
                     .set_overview_state(ringo_ipc::OverviewMode::Closed);
+                self.cancel_mouse_gesture();
                 self.overlays.begin_lock();
                 self.notify_screen_lock_changed(true);
                 self.snapshot_dirty = true;

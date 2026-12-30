@@ -282,6 +282,7 @@ fn main() {
         );
         let _ = event_loop.handle().insert_source(timer, |_, _, state| {
             state.reload_keybindings_if_changed();
+            state.reload_gestures_if_changed();
             if let Some(sup) = &mut state.ui_supervisor {
                 sup.spawn_if_needed();
             }

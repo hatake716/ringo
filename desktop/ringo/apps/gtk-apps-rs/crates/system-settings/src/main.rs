@@ -7,11 +7,13 @@ mod applications;
 mod bluetooth;
 mod chrome;
 mod displays;
+mod gestures_ui;
 mod goa;
 mod helpers;
 mod keyboard;
 mod manual_themes;
 mod menubar;
+mod mouse;
 mod network;
 mod notch_config;
 mod notifications;
@@ -24,6 +26,7 @@ mod sound;
 mod sp_mode;
 mod style;
 mod system;
+mod trackpad;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -116,15 +119,7 @@ impl RowBuilder {
         title: &str,
         subtitle: Option<&str>,
     ) -> gtk::Widget {
-        let row = adw::SwitchRow::builder().title(title).build();
-        if let Some(sub) = subtitle {
-            row.set_subtitle(sub);
-        }
-        settings
-            .bind(key, &row, "active")
-            .flags(gio::SettingsBindFlags::DEFAULT)
-            .build();
-        row.upcast()
+        gestures_ui::build_gsettings_switch(settings, key, title, subtitle).upcast()
     }
 
     fn build_enum(
@@ -135,40 +130,7 @@ impl RowBuilder {
         subtitle: Option<&str>,
         choices: &'static [schema::StrChoice],
     ) -> gtk::Widget {
-        let labels: Vec<&str> = choices.iter().map(|c| c.label).collect();
-        let row = adw::ComboRow::builder().title(title).build();
-        if let Some(sub) = subtitle {
-            row.set_subtitle(sub);
-        }
-        row.set_model(Some(&gtk::StringList::new(&labels)));
-
-        let cur = settings.string(key);
-        if let Some(pos) = choices.iter().position(|c| c.value == cur.as_str()) {
-            row.set_selected(pos as u32);
-        }
-
-        let settings_sel = settings.clone();
-        row.connect_selected_notify(move |combo| {
-            if let Some(choice) = choices.get(combo.selected() as usize) {
-                let _ = settings_sel.set_string(key, choice.value);
-            }
-        });
-
-        let row_weak = row.downgrade();
-        settings.connect_changed(Some(key), move |s, k| {
-            let Some(combo) = row_weak.upgrade() else {
-                return;
-            };
-            let val = s.string(k);
-            if let Some(pos) = choices.iter().position(|c| c.value == val.as_str()) {
-                let pos_u32 = pos as u32;
-                if combo.selected() != pos_u32 {
-                    combo.set_selected(pos_u32);
-                }
-            }
-        });
-
-        row.upcast()
+        gestures_ui::build_gsettings_combo(settings, key, title, subtitle, choices).upcast()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -183,47 +145,8 @@ impl RowBuilder {
         step: f64,
         digits: u32,
     ) -> gtk::Widget {
-        let row = adw::ActionRow::builder().title(title).build();
-        if let Some(sub) = subtitle {
-            row.set_subtitle(sub);
-        }
-        let p = digits as usize;
-        let range_tip = format!("範囲: {lo:.p$} 〜 {hi:.p$}");
-
-        let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, lo, hi, step);
-        helpers::disable_scale_scroll(&scale);
-        scale.set_draw_value(false);
-        scale.set_digits(digits as i32);
-        scale.set_hexpand(false);
-        scale.set_size_request(132, -1);
-        scale.set_valign(gtk::Align::Center);
-        scale.set_tooltip_text(Some(&range_tip));
-        scale.add_css_class("settings-range-scale");
-
-        let entry = gtk::SpinButton::with_range(lo, hi, step);
-        entry.set_digits(digits);
-        entry.set_numeric(true);
-        entry.set_width_chars(4);
-        entry.set_max_width_chars(5);
-        entry.set_valign(gtk::Align::Center);
-        entry.set_tooltip_text(Some(&range_tip));
-        entry.add_css_class("settings-range-spin");
-
-        settings
-            .bind(key, &scale.adjustment(), "value")
-            .flags(gio::SettingsBindFlags::DEFAULT)
-            .build();
-        settings
-            .bind(key, &entry.adjustment(), "value")
-            .flags(gio::SettingsBindFlags::DEFAULT)
-            .build();
-
-        let controls = app_common::make_box(false, 8, "settings-range-controls");
-        controls.set_valign(gtk::Align::Center);
-        controls.append(&scale);
-        controls.append(&entry);
-        row.add_suffix(&controls);
-        row.upcast()
+        gestures_ui::build_gsettings_range(settings, key, title, subtitle, lo, hi, step, digits)
+            .upcast()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -237,17 +160,7 @@ impl RowBuilder {
         hi: f64,
         step: f64,
     ) -> gtk::Widget {
-        let row = adw::SpinRow::with_range(lo, hi, step);
-        row.set_title(title);
-        if let Some(sub) = subtitle {
-            row.set_subtitle(sub);
-        }
-        row.set_digits(0);
-        settings
-            .bind(key, &row, "value")
-            .flags(gio::SettingsBindFlags::DEFAULT)
-            .build();
-        row.upcast()
+        gestures_ui::build_gsettings_int(settings, key, title, subtitle, lo, hi, step).upcast()
     }
 }
 
@@ -500,10 +413,12 @@ fn build_custom_page(kind: CustomPageKind) -> gtk::Box {
         CustomPageKind::Bluetooth => bluetooth::build_bluetooth_page(),
         CustomPageKind::Appearance => appearance::build_appearance_page(),
         CustomPageKind::MenuBar => menubar::build_menubar_page(),
-        CustomPageKind::AppNotifications => notifications::build_app_notifications_page(),
+        CustomPageKind::Notifications => notifications::build_notifications_page(),
         CustomPageKind::Sound => sound::build_sound_page(),
         CustomPageKind::Displays => displays::build_displays_page(),
         CustomPageKind::Keyboard => keyboard::build_keyboard_page(),
+        CustomPageKind::Mouse => mouse::build_mouse_page(),
+        CustomPageKind::Trackpad => trackpad::build_trackpad_page(),
         CustomPageKind::System => system::build_system_page(),
         CustomPageKind::SoftwareUpdate => software_update::build_software_update_page(),
         CustomPageKind::Power => power::build_power_page(),
@@ -978,10 +893,34 @@ mod tests {
     fn schema_panels_and_sidebar_order_match() {
         let panel_ids: HashSet<&str> = PANELS.iter().map(|p| p.id).collect();
         assert_eq!(panel_ids.len(), PANELS.len(), "duplicate panel IDs");
-        assert_eq!(SIDEBAR_ORDER.len(), 22);
+        assert_eq!(SIDEBAR_ORDER.len(), 21);
         for &id in SIDEBAR_ORDER {
             assert!(panel_ids.contains(id), "missing panel: {id}");
         }
+        assert!(!panel_ids.contains("app-notifications"));
+        assert!(!SIDEBAR_ORDER.contains(&"app-notifications"));
+        assert!(schema::find_panel("app-notifications").is_none());
+
+        let notif_panel = schema::find_panel("notifications").expect("notifications panel");
+        assert!(matches!(
+            notif_panel.content,
+            PanelContent::Custom(CustomPageKind::Notifications)
+        ));
+        let notif_pos = SIDEBAR_ORDER
+            .iter()
+            .position(|&id| id == "notifications")
+            .expect("notifications in SIDEBAR_ORDER");
+        assert_eq!(SIDEBAR_ORDER[notif_pos + 1], "applications");
+        assert_eq!(SIDEBAR_ORDER[notif_pos + 2], "sound");
+
+        let notif_aliases = schema::search_aliases("notifications");
+        for term in ["アプリごとの通知", "ロック画面", "バナー"] {
+            assert!(notif_aliases.contains(term), "missing notifications alias: {term}");
+        }
+        let app_aliases = schema::search_aliases("applications");
+        assert!(!app_aliases.contains("通知"));
+        assert!(!app_aliases.contains("notifications"));
+
         let system_pos = SIDEBAR_ORDER
             .iter()
             .position(|&id| id == "system")
@@ -2026,6 +1965,34 @@ InputSlot/Media Source: *Auto Tray1
         }
         for f in notch_config::FEATURE_DEFS {
             assert!(!banned.iter().any(|b| f.label.contains(b) || f.description.contains(b)), "notch feature {}: {}", f.id, f.description);
+        }
+    }
+
+    #[test]
+    fn mouse_and_trackpad_panels_and_aliases_configured() {
+        let mouse = schema::find_panel("mouse").expect("mouse panel");
+        assert!(matches!(
+            mouse.content,
+            schema::PanelContent::Custom(CustomPageKind::Mouse)
+        ));
+        let trackpad = schema::find_panel("trackpad").expect("trackpad panel");
+        assert!(matches!(
+            trackpad.content,
+            schema::PanelContent::Custom(CustomPageKind::Trackpad)
+        ));
+        let mouse_aliases = schema::search_aliases("mouse");
+        for term in ["マウスジェスチャー", "ストローク", "ホイール", "mouse", "gesture"] {
+            assert!(
+                mouse_aliases.contains(term),
+                "missing mouse alias: {term}"
+            );
+        }
+        let tp_aliases = schema::search_aliases("trackpad");
+        for term in ["トラックパッド", "3本指", "4本指", "スワイプ", "ピンチ", "trackpad"] {
+            assert!(
+                tp_aliases.contains(term),
+                "missing trackpad alias: {term}"
+            );
         }
     }
 }

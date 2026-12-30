@@ -1,5 +1,5 @@
-//! Per-application notification settings (`org.gnome.desktop.notifications`) with
-//! real-time bidirectional synchronization to `org.freedesktop.impl.portal.PermissionStore`.
+//! Global and per-application notification settings (`org.gnome.desktop.notifications`)
+//! with real-time bidirectional synchronization to `org.freedesktop.impl.portal.PermissionStore`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use glib::clone;
 use ringo_common::notifications as notif_common;
 
 use crate::helpers;
@@ -246,20 +245,6 @@ pub fn mirror_gsettings_enable_to_portal(desktop_id: &str, allow: bool) -> Optio
     set_notification_permission(&app_id, allow)
 }
 
-/// Atomically updates both GSettings (`org.gnome.desktop.notifications.application::enable`)
-/// and PermissionStore (`notifications`/`notification`) for an app.
-pub fn set_unified_notification_enabled(app_id: &str, allow: bool) -> Option<String> {
-    let desktop_id = notif_common::desktop_id_for_app_id(app_id);
-    if let Some(child) = ensure_gsettings_notification_child(&desktop_id) {
-        if let Some(settings) = app_settings(&child) {
-            if settings.boolean("enable") != allow || settings.user_value("enable").is_none() {
-                let _ = settings.set_boolean("enable", allow);
-            }
-        }
-    }
-    mirror_gsettings_enable_to_portal(&desktop_id, allow)
-}
-
 /// Computes only the entries whose boolean value actually changed between `prev` and `next`
 /// (ignoring unchanged stale entries carried along in `PermissionStore.Changed`).
 pub fn diff_portal_permissions(
@@ -457,9 +442,14 @@ fn build_app_row(entry: UnifiedNotificationApp) -> Option<adw::ExpanderRow> {
     let desktop_id_mirror = entry.desktop_id.clone();
     settings.connect_changed(Some("enable"), move |s, _| {
         u1();
+        let _ = ensure_gsettings_notification_child(&desktop_id_mirror);
         let _ = mirror_gsettings_enable_to_portal(&desktop_id_mirror, s.boolean("enable"));
     });
-    settings.connect_changed(Some("show-banners"), move |_, _| update_subtitle());
+    let desktop_id_banners = entry.desktop_id.clone();
+    settings.connect_changed(Some("show-banners"), move |_, _| {
+        update_subtitle();
+        let _ = ensure_gsettings_notification_child(&desktop_id_banners);
+    });
 
     for &(key, title, subtitle) in APP_KEYS {
         let sub = adw::SwitchRow::builder().title(title).build();
@@ -476,60 +466,112 @@ fn build_app_row(entry: UnifiedNotificationApp) -> Option<adw::ExpanderRow> {
                 .flags(gio::SettingsBindFlags::GET)
                 .build();
         }
+        if key != "enable" && key != "show-banners" {
+            let desktop_id_child = entry.desktop_id.clone();
+            settings.connect_changed(Some(key), move |_, _| {
+                let _ = ensure_gsettings_notification_child(&desktop_id_child);
+            });
+        }
         row.add_row(&sub);
     }
     Some(row)
 }
 
-pub fn build_app_notifications_page() -> gtk::Box {
+fn format_apps_group_description(global_banners: bool, count: usize) -> String {
+    if !global_banners {
+        if count > 0 {
+            format!("{count} 件・おやすみモード中: バナー非表示・通知デーモンとリアルタイム同期")
+        } else {
+            "おやすみモード中: バナー非表示・通知デーモンとリアルタイム同期".to_string()
+        }
+    } else if count > 0 {
+        format!("{count} 件・通知デーモンとリアルタイム同期")
+    } else {
+        "アプリが通知を出すと自動的にここへ追加されます".to_string()
+    }
+}
+
+pub fn build_notifications_page() -> gtk::Box {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let page_holder: Rc<RefCell<Option<adw::PreferencesPage>>> = Rc::new(RefCell::new(None));
+    let page = adw::PreferencesPage::new();
+    page.set_vexpand(true);
+
+    let base_settings = helpers::try_settings(notif_common::BASE_SCHEMA);
+    if let Some(base) = &base_settings {
+        let global_group = adw::PreferencesGroup::builder().title("通知").build();
+        for (key, title) in [
+            ("show-banners", "通知を画面に出す"),
+            ("show-in-lock-screen", "ロック画面にも出す"),
+        ] {
+            let row = adw::SwitchRow::builder().title(title).build();
+            base.bind(key, &row, "active")
+                .flags(gio::SettingsBindFlags::DEFAULT)
+                .build();
+            global_group.add(&row);
+        }
+        page.add(&global_group);
+    }
+
+    let apps_group = adw::PreferencesGroup::builder()
+        .title("アプリごとの通知")
+        .build();
+    page.add(&apps_group);
+    root.append(&page);
+
+    let apps_rows: Rc<RefCell<Vec<gtk::Widget>>> = Rc::new(RefCell::new(Vec::new()));
     let last_app_ids: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let last_app_count: Rc<Cell<usize>> = Rc::new(Cell::new(0));
     let rebuild_queued = Rc::new(Cell::new(false));
 
-    let rebuild = clone!(
-        #[weak]
-        root,
-        #[strong]
-        page_holder,
-        #[strong]
-        last_app_ids,
+    let update_apps_description = {
+        let apps_group = apps_group.clone();
+        let base_settings = base_settings.clone();
+        let last_app_count = Rc::clone(&last_app_count);
+        move || {
+            let global_banners = base_settings
+                .as_ref()
+                .map(|s| s.boolean("show-banners"))
+                .unwrap_or(true);
+            let desc = format_apps_group_description(global_banners, last_app_count.get());
+            apps_group.set_description(Some(&desc));
+        }
+    };
+
+    let rebuild = {
+        let apps_group = apps_group.clone();
+        let apps_rows = Rc::clone(&apps_rows);
+        let last_app_ids = Rc::clone(&last_app_ids);
+        let last_app_count = Rc::clone(&last_app_count);
+        let update_apps_description = update_apps_description.clone();
         move |force: bool| {
             let apps = list_unified_notification_apps();
             let ids: Vec<String> = apps.iter().map(|a| a.app_id.clone()).collect();
-            if !force && *last_app_ids.borrow() == ids && page_holder.borrow().is_some() {
+            last_app_count.set(apps.len());
+            update_apps_description();
+            if !force && *last_app_ids.borrow() == ids && !apps_rows.borrow().is_empty() {
                 return;
             }
-            *last_app_ids.borrow_mut() = ids;
-            if let Some(old) = page_holder.borrow_mut().take() {
-                root.remove(&old);
+            for old in apps_rows.borrow_mut().drain(..) {
+                apps_group.remove(&old);
             }
-            let page = adw::PreferencesPage::new();
-            page.set_vexpand(true);
+            *last_app_ids.borrow_mut() = ids;
             if apps.is_empty() {
-                page.add(&helpers::status_group(
-                    "通知を出したアプリがまだない",
-                    Some("一度通知を出すとここに並ぶ"),
-                ));
-            } else {
-                let group = adw::PreferencesGroup::builder()
-                    .title("アプリ")
-                    .description(format!(
-                        "{} 件。システム設定の「アプリケーション」および通知デーモンとリアルタイム同期",
-                        apps.len()
-                    ))
+                let empty = adw::ActionRow::builder()
+                    .title("通知を出したアプリがまだありません")
+                    .subtitle("アプリが通知を出すと自動的にここへ追加されます")
                     .build();
+                apps_group.add(&empty);
+                apps_rows.borrow_mut().push(empty.upcast());
+            } else {
                 for app in apps {
                     if let Some(r) = build_app_row(app) {
-                        group.add(&r);
+                        apps_group.add(&r);
+                        apps_rows.borrow_mut().push(r.upcast());
                     }
                 }
-                page.add(&group);
             }
-            root.append(&page);
-            *page_holder.borrow_mut() = Some(page);
         }
-    );
+    };
 
     let schedule_rebuild = {
         let rebuild = rebuild.clone();
@@ -551,10 +593,14 @@ pub fn build_app_notifications_page() -> gtk::Box {
     rebuild(true);
 
     let base_holder: Rc<RefCell<Option<gio::Settings>>> = Rc::new(RefCell::new(None));
-    if let Some(base) = helpers::try_settings(notif_common::BASE_SCHEMA) {
+    if let Some(base) = base_settings {
         let sched = schedule_rebuild.clone();
         base.connect_changed(Some("application-children"), move |_, _| {
             sched();
+        });
+        let upd_desc = update_apps_description.clone();
+        base.connect_changed(Some("show-banners"), move |_, _| {
+            upd_desc();
         });
         *base_holder.borrow_mut() = Some(base);
     }
@@ -602,6 +648,9 @@ pub fn build_app_notifications_page() -> gtk::Box {
         );
         *bus_sub.borrow_mut() = Some((bus, sub_id));
     }
+
+    let root_map_sched = schedule_rebuild.clone();
+    root.connect_map(move |_| root_map_sched());
 
     let app_monitor_drop = app_monitor;
     let app_mon_sig_cell = RefCell::new(Some(app_mon_sig));

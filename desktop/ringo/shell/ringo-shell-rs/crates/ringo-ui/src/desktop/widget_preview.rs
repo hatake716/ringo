@@ -31,11 +31,10 @@ use crate::memory_graph_widget::{
     MEMORY_GRAPH_MIN_W,
 };
 use crate::pixel_widgets::{
-    draw_pixel_agent_badge, draw_pixel_analog_clock_dial, draw_pixel_battery_bar,
-    draw_pixel_line, draw_pixel_quota_bar, draw_pixel_sparkline, draw_pixel_weather_sprite,
-    draw_pixel_widget_frame_with_backdrop, draw_stepped_outline, mix_u8, pixel_widget_opacity,
-    rgb_f, stepped_inner_rect_path, stepped_rect_path, WidgetRenderStyle, PIXEL_SHADOW_OFFSET,
-    PIXEL_STEP,
+    draw_mac9_bevel_rect, draw_mac9_fluted_bar, draw_mac9_outline, draw_pixel_analog_clock_dial,
+    draw_pixel_battery_bar, draw_pixel_line, draw_pixel_quota_bar, draw_pixel_sparkline,
+    draw_pixel_weather_sprite, draw_pixel_widget_frame_with_backdrop, macos9_palette, mix_u8,
+    rgb_f, WidgetRenderStyle, PIXEL_SHADOW_OFFSET, PIXEL_STEP,
 };
 use crate::screen_time_widget::populate_screen_time_preview_card;
 use crate::style::glass_surface_alpha;
@@ -239,46 +238,53 @@ pub fn draw_preview_stage_backdrop(
 
     if style.pixel_art {
         cr.set_antialias(cairo::Antialias::None);
+        let pal = macos9_palette(style);
         let base_a = if is_light {
-            mix_u8(paper, tint, 0.35)
+            mix_u8([106, 134, 178], pal.accent_light, 0.25)
         } else {
-            mix_u8(ink, [18, 22, 34], 0.60)
+            mix_u8([36, 46, 68], pal.accent_dark, 0.30)
         };
         let base_b = if is_light {
-            mix_u8(tint, accent, 0.28)
+            mix_u8([88, 114, 158], pal.accent, 0.22)
         } else {
-            mix_u8(shadow, [24, 34, 58], 0.45)
+            mix_u8([26, 34, 52], pal.ink, 0.35)
         };
-        let top_h = (hf * 0.52 / 4.0).round() * 4.0;
+        let hi_pip = if is_light {
+            mix_u8([148, 176, 214], pal.chrome_hi, 0.30)
+        } else {
+            mix_u8([52, 66, 94], pal.accent, 0.20)
+        };
         set_source_u8_rgba(cr, base_a, 1.0);
-        cr.rectangle(0.0, 0.0, wf, top_h);
-        let _ = cr.fill();
-        set_source_u8_rgba(cr, base_b, 1.0);
-        cr.rectangle(0.0, top_h, wf, (hf - top_h).max(0.0));
+        cr.rectangle(0.0, 0.0, wf, hf);
         let _ = cr.fill();
 
-        // Checkerboard dither seam
-        let step = 4.0;
-        let mut bx = 0.0;
-        while bx < wf {
-            set_source_u8_rgba(cr, base_b, 1.0);
-            cr.rectangle(bx, top_h - step, step, step);
-            set_source_u8_rgba(cr, base_a, 1.0);
-            cr.rectangle(bx + step, top_h, step, step);
-            bx += step * 2.0;
+        // Mac OS 9 woven desktop pixel tile (4x4 lattice stepped by 2px)
+        let cell = 2.0;
+        let tile = 8.0;
+        set_source_u8_rgba(cr, base_b, 1.0);
+        let mut y = 0.0;
+        while y < hf {
+            let mut x = 0.0;
+            while x < wf {
+                cr.rectangle(x, y, cell * 2.0, cell);
+                cr.rectangle(x + cell * 2.0, y + cell, cell * 2.0, cell);
+                cr.rectangle(x + cell, y + cell * 2.0, cell, cell * 2.0);
+                cr.rectangle(x + cell * 3.0, y, cell, cell * 2.0);
+                x += tile;
+            }
+            y += tile;
         }
         let _ = cr.fill();
 
-        // Accent pixel stars / bokeh blocks
-        let dot_c = if is_light { accent } else { tint };
-        set_source_u8_rgba(cr, dot_c, if is_light { 0.32 } else { 0.38 });
-        for (fx, fy, sz) in [
-            (0.12, 0.20, 4.0),
-            (0.84, 0.18, 6.0),
-            (0.18, 0.78, 6.0),
-            (0.88, 0.74, 4.0),
-        ] {
-            cr.rectangle((wf * fx).floor(), (hf * fy).floor(), sz, sz);
+        set_source_u8_rgba(cr, hi_pip, 0.45);
+        let mut y = cell * 2.0;
+        while y < hf {
+            let mut x = 0.0;
+            while x < wf {
+                cr.rectangle(x, y, cell, cell);
+                x += tile * 2.0;
+            }
+            y += tile * 2.0;
         }
         let _ = cr.fill();
     } else {
@@ -350,132 +356,7 @@ pub fn draw_preview_card_frame(
     };
 
     if style.pixel_art {
-        let p = PIXEL_STEP;
-        let cw = (w - PIXEL_SHADOW_OFFSET).max(16.0);
-        let ch = (h - PIXEL_SHADOW_OFFSET).max(16.0);
-        let [ink, _shadow, accent, tint, paper] = icons8_accent_palette(style.accent_rgb);
-        let op = pixel_widget_opacity(t, style.high_contrast);
-
-        let _ = cr.save();
-        cr.set_antialias(cairo::Antialias::None);
-
-        // Hard offset shadow clipped outside card
-        cr.push_group();
-        stepped_rect_path(cr, PIXEL_SHADOW_OFFSET, PIXEL_SHADOW_OFFSET, cw, ch, p);
-        set_source_u8_rgba(cr, ink, op.shadow);
-        let _ = cr.fill();
-        cr.set_operator(cairo::Operator::Clear);
-        stepped_rect_path(cr, 0.0, 0.0, cw, ch, p);
-        let _ = cr.fill();
-        let _ = cr.pop_group_to_source();
-        let _ = cr.paint();
-
-        // Card interior
-        let _ = cr.save();
-        stepped_inner_rect_path(cr, 0.0, 0.0, cw, ch, p);
-        cr.clip();
-        match kind {
-            "weather" => {
-                let bands: [[u8; 3]; 3] = if is_light {
-                    [[46, 116, 198], [74, 152, 224], [112, 184, 240]]
-                } else {
-                    [[22, 42, 84], [32, 64, 118], [46, 88, 146]]
-                };
-                let y1 = ((ch * 0.36) / p).round() * p;
-                let y2 = ((ch * 0.70) / p).round() * p;
-                cr.push_group();
-                for (c, yt, yb) in [
-                    (bands[0], 0.0, y1),
-                    (bands[1], y1, y2),
-                    (bands[2], y2, ch),
-                ] {
-                    set_source_u8_rgba(cr, c, 1.0);
-                    cr.rectangle(0.0, yt, cw, (yb - yt).max(0.0));
-                    let _ = cr.fill();
-                }
-                let mut bx = p * 2.0;
-                while bx + 4.0 < cw - p * 2.0 {
-                    set_source_u8_rgba(cr, bands[1], 1.0);
-                    cr.rectangle(bx, y1 - p, 4.0, p);
-                    let _ = cr.fill();
-                    set_source_u8_rgba(cr, bands[2], 1.0);
-                    cr.rectangle(bx + 4.0, y2 - p, 4.0, p);
-                    let _ = cr.fill();
-                    bx += 12.0;
-                }
-                let _ = cr.pop_group_to_source();
-                let _ = cr.paint_with_alpha(op.weather_fill);
-                if !is_light {
-                    cr.set_source_rgba(1.0, 0.96, 0.76, 0.90);
-                    for (sx, sy) in [(cw - 24.0, 10.0), (cw - 14.0, 16.0), (cw - 36.0, 18.0)] {
-                        if sx > 28.0 && sy < ch - 8.0 {
-                            cr.rectangle(sx, sy, p, p);
-                        }
-                    }
-                    let _ = cr.fill();
-                }
-            }
-            "calendar" => {
-                let hdr_h = 20.0;
-                let hdr_c = if is_light { [0xbe, 0x25, 0x40] } else { [0xa9, 0x23, 0x3d] };
-                set_source_u8_rgba(cr, hdr_c, op.calendar_header);
-                cr.rectangle(0.0, 0.0, cw, hdr_h);
-                let _ = cr.fill();
-                set_source_u8_rgba(cr, ink, op.border);
-                cr.rectangle(0.0, hdr_h, cw, p);
-                let _ = cr.fill();
-                for peg_x in [cw - 20.0, cw - 12.0] {
-                    if peg_x > 56.0 {
-                        set_source_u8_rgba(cr, paper, 0.90);
-                        cr.rectangle(peg_x, 7.0, 3.0, 3.0);
-                        let _ = cr.fill();
-                    }
-                }
-                let body_c = if is_light {
-                    paper
-                } else {
-                    mix_u8(ink, [20, 22, 32], 0.55)
-                };
-                set_source_u8_rgba(cr, body_c, op.card_fill);
-                cr.rectangle(0.0, hdr_h + p, cw, (ch - hdr_h - p).max(0.0));
-                let _ = cr.fill();
-            }
-            _ => {
-                if is_light {
-                    set_source_u8_rgba(cr, paper, op.card_fill);
-                    cr.rectangle(0.0, 0.0, cw, ch);
-                    let _ = cr.fill();
-                    cr.set_source_rgba(1.0, 1.0, 1.0, op.bevel_hi_light);
-                    cr.rectangle(3.0 * p, p, (cw - 6.0 * p).max(0.0), p);
-                    cr.rectangle(p, 3.0 * p, p, (ch - 6.0 * p).max(0.0));
-                    let _ = cr.fill();
-                    set_source_u8_rgba(cr, tint, op.bevel_shade_light);
-                    cr.rectangle(3.0 * p, ch - 2.0 * p, (cw - 6.0 * p).max(0.0), p);
-                    cr.rectangle(cw - 2.0 * p, 3.0 * p, p, (ch - 6.0 * p).max(0.0));
-                    let _ = cr.fill();
-                } else {
-                    let dark_body = mix_u8(ink, [20, 22, 32], 0.55);
-                    set_source_u8_rgba(cr, dark_body, op.card_fill);
-                    cr.rectangle(0.0, 0.0, cw, ch);
-                    let _ = cr.fill();
-                    let bevel_hi = mix_u8(accent, tint, 0.35);
-                    set_source_u8_rgba(cr, bevel_hi, op.bevel_hi_dark);
-                    cr.rectangle(3.0 * p, p, (cw - 6.0 * p).max(0.0), p);
-                    cr.rectangle(p, 3.0 * p, p, (ch - 6.0 * p).max(0.0));
-                    let _ = cr.fill();
-                    set_source_u8_rgba(cr, ink, op.bevel_shade_dark);
-                    cr.rectangle(3.0 * p, ch - 2.0 * p, (cw - 6.0 * p).max(0.0), p);
-                    cr.rectangle(cw - 2.0 * p, 3.0 * p, p, (ch - 6.0 * p).max(0.0));
-                    let _ = cr.fill();
-                }
-            }
-        }
-        let _ = cr.restore();
-
-        // Stepped outer outline
-        set_source_u8_rgba(cr, ink, op.border);
-        draw_stepped_outline(cr, 0.0, 0.0, cw, ch, p);
-        let _ = cr.restore();
+        draw_pixel_widget_frame_with_backdrop(cr, w, h, kind, style, false, |_, _, _| {});
         return;
     }
 
@@ -591,7 +472,7 @@ pub fn draw_preview_photo_artwork(
         let p = PIXEL_STEP;
         let cw = (w - PIXEL_SHADOW_OFFSET).max(16.0);
         let ch = (h - PIXEL_SHADOW_OFFSET).max(16.0);
-        stepped_inner_rect_path(cr, 0.0, 0.0, cw, ch, p);
+        cr.rectangle(p, p, (cw - 2.0 * p).max(4.0), (ch - 2.0 * p).max(4.0));
         cr.clip();
         cr.set_antialias(cairo::Antialias::None);
 
@@ -936,12 +817,19 @@ pub fn draw_preview_launcher_icon(
         set_source_u8_rgba(cr, ink, 0.96);
         cr.rectangle(ox, oy, sz, sz);
         let _ = cr.fill();
+        let iw = (sz - 2.0 * p).max(2.0);
         set_source_u8_rgba(cr, color_rgb, 1.0);
-        cr.rectangle(ox + p, oy + p, (sz - 2.0 * p).max(2.0), (sz - 2.0 * p).max(2.0));
+        cr.rectangle(ox + p, oy + p, iw, iw);
         let _ = cr.fill();
-        let hi = mix_u8(color_rgb, [255, 255, 255], 0.35);
+        let hi = mix_u8(color_rgb, [255, 255, 255], 0.40);
+        let sh = mix_u8(color_rgb, ink, 0.35);
         set_source_u8_rgba(cr, hi, 1.0);
-        cr.rectangle(ox + p, oy + p, (sz - 2.0 * p).max(2.0), p);
+        cr.rectangle(ox + p, oy + p, iw, p);
+        cr.rectangle(ox + p, oy + p, p, iw);
+        let _ = cr.fill();
+        set_source_u8_rgba(cr, sh, 1.0);
+        cr.rectangle(ox + p, oy + p + iw - p, iw, p);
+        cr.rectangle(ox + p + iw - p, oy + p, p, iw);
         let _ = cr.fill();
     } else {
         let r = (sz * 0.26).clamp(3.0, 8.0);
@@ -1123,7 +1011,8 @@ pub fn draw_preview_ipod(cr: &cairo::Context, w: f64, h: f64, style: WidgetRende
         return;
     }
     let is_light = style.mode == AppearanceMode::Light;
-    let [ink, _, accent, tint, paper] = icons8_accent_palette(style.accent_rgb);
+    let [ink, _, accent, tint, _paper] = icons8_accent_palette(style.accent_rgb);
+    let _ = &ink;
     let landscape = w > h * 1.2;
 
     let (lcd_x, lcd_y, lcd_w, lcd_h, wh_cx, wh_cy, wh_r) = if landscape {
@@ -1146,48 +1035,108 @@ pub fn draw_preview_ipod(cr: &cairo::Context, w: f64, h: f64, style: WidgetRende
     if style.pixel_art {
         cr.set_antialias(cairo::Antialias::None);
         let p = PIXEL_STEP;
-        // LCD frame
-        set_source_u8_rgba(cr, ink, 0.94);
-        cr.rectangle(lcd_x, lcd_y, lcd_w, lcd_h);
+        let pal = macos9_palette(style);
+        let lx = (lcd_x / p).round() * p;
+        let ly = (lcd_y / p).round() * p;
+        let lw = (lcd_w / p).round() * p;
+        let lh = (lcd_h / p).round() * p;
+
+        // Sunken LCD well frame
+        let lcd_bg = if is_light { [226, 234, 222] } else { [18, 24, 32] };
+        let lcd_hdr = if is_light { pal.chrome_stripe } else { pal.chrome_shade };
+        let lcd_fg = if is_light { pal.ink } else { [204, 226, 200] };
+        set_source_u8_rgba(cr, lcd_bg, 0.98);
+        cr.rectangle(lx, ly, lw, lh);
         let _ = cr.fill();
-        set_source_u8_rgba(cr, paper, 0.96);
-        cr.rectangle(lcd_x + p, lcd_y + p, (lcd_w - 2.0 * p).max(4.0), (lcd_h - 2.0 * p).max(4.0));
+        draw_mac9_bevel_rect(
+            cr,
+            lx + p,
+            ly + p,
+            (lw - 2.0 * p).max(4.0),
+            (lh - 2.0 * p).max(4.0),
+            1.0,
+            pal.chrome_dark,
+            0.88,
+            pal.chrome_hi,
+            0.82,
+        );
+        set_source_u8_rgba(cr, pal.ink, 0.94);
+        draw_mac9_outline(cr, lx, ly, lw, lh, p);
+
+        // LCD Platinum header bar + hairline separator
+        let bar_h = ((lh * 0.28).max(7.0) / p).round() * p;
+        let ix = lx + p;
+        let iy = ly + p;
+        let iw = (lw - 2.0 * p).max(4.0);
+        set_source_u8_rgba(cr, lcd_hdr, 0.95);
+        cr.rectangle(ix, iy, iw, bar_h);
         let _ = cr.fill();
-        // LCD blue title bar
-        let bar_h = (lcd_h * 0.28).max(7.0);
-        set_source_u8_rgba(cr, accent, 0.95);
-        cr.rectangle(lcd_x + p, lcd_y + p, (lcd_w - 2.0 * p).max(4.0), bar_h);
-        let _ = cr.fill();
-        // Mini art tile + track lines + scrub bar
-        let inner_y = lcd_y + p + bar_h + 3.0;
-        let art_s = (lcd_h - bar_h - 12.0).clamp(8.0, 22.0);
-        if lcd_w > art_s + 14.0 && lcd_h > bar_h + 12.0 {
-            set_source_u8_rgba(cr, tint, 0.90);
-            cr.rectangle(lcd_x + p + 3.0, inner_y, art_s, art_s);
-            let _ = cr.fill();
-            set_source_u8_rgba(cr, ink, 0.72);
-            cr.rectangle(lcd_x + p + art_s + 6.0, inner_y + 2.0, (lcd_w - art_s - 18.0).max(8.0), 3.0);
-            cr.rectangle(lcd_x + p + art_s + 6.0, inner_y + 8.0, (lcd_w - art_s - 24.0).max(6.0), 2.0);
-            let _ = cr.fill();
-        }
-        set_source_u8_rgba(cr, accent, 0.90);
-        cr.rectangle(lcd_x + p + 3.0, lcd_y + lcd_h - p - 5.0, ((lcd_w - 10.0) * 0.62).max(4.0), 3.0);
+        set_source_u8_rgba(cr, pal.ink, 0.85);
+        cr.rectangle(ix, iy + bar_h, iw, 1.0);
         let _ = cr.fill();
 
-        // Stepped pixel Click Wheel
-        let ws = wh_r * 2.0;
-        let wx = ((wh_cx - wh_r) / p).round() * p;
-        let wy = ((wh_cy - wh_r) / p).round() * p;
-        stepped_rect_path(cr, wx, wy, ws, ws, p);
-        set_source_u8_rgba(cr, if is_light { [248, 250, 254] } else { [54, 58, 70] }, 0.95);
+        // Mini beveled CD art tile + crisp pixel track lines + Mac OS 9 fluted scrub bar
+        let inner_y = iy + bar_h + 3.0;
+        let art_s = ((lh - bar_h - 14.0).clamp(8.0, 20.0) / p).round() * p;
+        if lw > art_s + 14.0 && lh > bar_h + 14.0 {
+            set_source_u8_rgba(cr, accent, 0.95);
+            cr.rectangle(ix + 3.0, inner_y, art_s, art_s);
+            let _ = cr.fill();
+            set_source_u8_rgba(cr, pal.ink, 0.90);
+            draw_mac9_outline(cr, ix + 3.0, inner_y, art_s, art_s, 1.0);
+            set_source_u8_rgba(cr, lcd_fg, 0.85);
+            cr.rectangle(ix + art_s + 6.0, inner_y + 2.0, (lw - art_s - 18.0).max(8.0), 3.0);
+            set_source_u8_rgba(cr, pal.fg_muted, 0.80);
+            cr.rectangle(ix + art_s + 6.0, inner_y + 8.0, (lw - art_s - 24.0).max(6.0), 2.0);
+            let _ = cr.fill();
+        }
+        let pb_w = (iw - 6.0).max(6.0);
+        draw_mac9_fluted_bar(
+            cr,
+            ix + 3.0,
+            ly + lh - p - 6.0,
+            pb_w,
+            4.0,
+            0.62,
+            accent,
+            style,
+            false,
+        );
+
+        // Beveled Platinum rotary wheel
+        let ws = ((wh_r * 2.0) / p).round() * p;
+        let wx = ((wh_cx - ws * 0.5) / p).round() * p;
+        let wy = ((wh_cy - ws * 0.5) / p).round() * p;
+        set_source_u8_rgba(cr, pal.chrome_bg, 0.98);
+        cr.rectangle(wx, wy, ws, ws);
         let _ = cr.fill();
-        set_source_u8_rgba(cr, ink, 0.90);
-        draw_stepped_outline(cr, wx, wy, ws, ws, p);
-        let cs = (ws * 0.36).max(6.0);
-        let cx = wx + (ws - cs) * 0.5;
-        let cy = wy + (ws - cs) * 0.5;
-        set_source_u8_rgba(cr, accent, 0.92);
+        draw_mac9_bevel_rect(
+            cr,
+            wx + p,
+            wy + p,
+            (ws - 2.0 * p).max(4.0),
+            (ws - 2.0 * p).max(4.0),
+            p,
+            pal.chrome_hi,
+            0.92,
+            pal.chrome_dark,
+            0.88,
+        );
+        set_source_u8_rgba(cr, pal.ink, 0.92);
+        draw_mac9_outline(cr, wx, wy, ws, ws, p);
+        let cs = ((ws * 0.36).max(8.0) / p).round() * p;
+        let cx = wx + ((ws - cs) * 0.5 / p).round() * p;
+        let cy = wy + ((ws - cs) * 0.5 / p).round() * p;
+        set_source_u8_rgba(cr, accent, 0.96);
         cr.rectangle(cx, cy, cs, cs);
+        let _ = cr.fill();
+        set_source_u8_rgba(cr, pal.ink, 0.90);
+        draw_mac9_outline(cr, cx, cy, cs, cs, 1.0);
+        set_source_u8_rgba(cr, pal.fg, 0.85);
+        cr.rectangle(wx + (ws - 6.0) * 0.5, wy + p + 2.0, 6.0, 2.0);
+        cr.rectangle(wx + (ws - 6.0) * 0.5, wy + ws - p - 4.0, 6.0, 2.0);
+        cr.rectangle(wx + p + 2.0, wy + (ws - 4.0) * 0.5, 3.0, 4.0);
+        cr.rectangle(wx + ws - p - 5.0, wy + (ws - 4.0) * 0.5, 3.0, 4.0);
         let _ = cr.fill();
     } else {
         // Liquid Glass LCD screen
@@ -1931,9 +1880,10 @@ fn populate_preview_card_content(
 
     match spec.kind.as_str() {
         "clock" => {
+            card.add_css_class("ringo-widget-clock");
             let title = gtk::Label::new(Some("時計"));
             title.add_css_class("ringo-widget-title");
-            title.set_xalign(0.0);
+            title.set_xalign(if is_pixel { 0.5 } else { 0.0 });
             card.append(&title);
 
             // Timer-free analog dial matching desktop `build_analog_clock_dial` / `build_pixel_analog_clock_dial`.
@@ -1986,9 +1936,10 @@ fn populate_preview_card_content(
             }
         }
         "world-clock" => {
+            card.add_css_class("ringo-widget-world-clock");
             let title = gtk::Label::new(Some("世界時計"));
             title.add_css_class("ringo-widget-title");
-            title.set_xalign(0.0);
+            title.set_xalign(if is_pixel { 0.5 } else { 0.0 });
             card.append(&title);
 
             let rows = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -2034,7 +1985,7 @@ fn populate_preview_card_content(
             };
             let title = gtk::Label::new(Some(city));
             title.add_css_class("ringo-widget-title");
-            title.set_xalign(0.0);
+            title.set_xalign(if is_pixel { 0.5 } else { 0.0 });
             title.set_ellipsize(pango::EllipsizeMode::End);
 
             let mid = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -2071,9 +2022,10 @@ fn populate_preview_card_content(
             card.append(&desc_lbl);
         }
         "reminders" => {
+            card.add_css_class("ringo-widget-reminders");
             let title = gtk::Label::new(Some("リマインダー"));
             title.add_css_class("ringo-widget-title");
-            title.set_xalign(0.0);
+            title.set_xalign(if is_pixel { 0.5 } else { 0.0 });
             card.append(&title);
 
             let scroll = gtk::ScrolledWindow::new();
@@ -2156,7 +2108,7 @@ fn populate_preview_card_content(
             } else {
                 let title = gtk::Label::new(Some("写真"));
                 title.add_css_class("ringo-widget-title");
-                title.set_xalign(0.0);
+                title.set_xalign(if is_pixel { 0.5 } else { 0.0 });
                 let ic: gtk::Widget = if is_pixel {
                     crate::pixel_widgets::build_pixel_photo_icon(Rc::clone(&render_style)).upcast()
                 } else {
@@ -2180,9 +2132,10 @@ fn populate_preview_card_content(
             }
         }
         "battery" => {
+            card.add_css_class("ringo-widget-battery");
             let title = gtk::Label::new(Some("バッテリー"));
             title.add_css_class("ringo-widget-title");
-            title.set_xalign(0.0);
+            title.set_xalign(if is_pixel { 0.5 } else { 0.0 });
             card.append(&title);
 
             let rows = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -2231,6 +2184,7 @@ fn populate_preview_card_content(
             card.append(&rows);
         }
         "stocks" => {
+            card.add_css_class("ringo-widget-stocks");
             let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             header.add_css_class("ringo-stock-header");
 
@@ -2308,6 +2262,7 @@ fn populate_preview_card_content(
             populate_stock_rows(&rows, &syms, &snap, show_details, &render_style);
         }
         "ai-quota" => {
+            card.add_css_class("ringo-widget-ai-quota");
             if spec.size == "large" {
                 card.set_spacing(3);
             }
@@ -2438,6 +2393,7 @@ fn populate_preview_card_content(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pixel_widgets::draw_pixel_agent_badge;
 
     const ALL_KINDS: &[&str] = &[
         "clock",

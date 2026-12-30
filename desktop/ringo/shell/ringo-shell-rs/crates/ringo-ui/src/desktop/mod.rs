@@ -1573,7 +1573,7 @@ impl DesktopManager {
             };
             vec![
                 MenuEntry::action_with_opts(
-                    "小 (ミニ iPod)",
+                    "小 (ミニプレイヤー)",
                     None,
                     is_small,
                     true,

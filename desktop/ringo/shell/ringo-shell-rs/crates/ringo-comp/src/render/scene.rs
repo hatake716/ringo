@@ -1066,8 +1066,9 @@ pub fn compose_output_elements(
     let should_draw_overlay = in_overview
         || active_here
         || (ov_alpha > 0.005 && cache.overlay_tex.is_some());
-    let overlay_above_chrome =
-        state.overlays.switcher_active || state.overlays.snap_layout_modal.is_some();
+    let overlay_above_chrome = state.overlays.switcher_active
+        || state.overlays.snap_layout_modal.is_some()
+        || state.overlays.mouse_gesture.is_some();
 
     if should_draw_overlay && overlay_above_chrome {
         append_overlay_element(state, renderer, &out_name, out_geo_rect, scale, ov_alpha, cache, &mut elements);

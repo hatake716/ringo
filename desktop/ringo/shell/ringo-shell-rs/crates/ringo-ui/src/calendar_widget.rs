@@ -449,6 +449,11 @@ mod cal_gpu_imp {
             let bar_r = gtk::graphene::Rect::new(0.0, 1.0, wf, (hf - 2.0).max(2.0));
             if st.pixel_art {
                 snapshot.append_color(&rgba, &bar_r);
+                let hi = gdk::RGBA::new(1.0, 1.0, 1.0, 0.35);
+                snapshot.append_color(
+                    &hi,
+                    &gtk::graphene::Rect::new(0.0, 1.0, (wf * 0.5).max(1.0), (hf - 2.0).max(2.0)),
+                );
             } else {
                 let rad = (wf * 0.5).min(1.5);
                 let rr = gtk::gsk::RoundedRect::from_rect(bar_r, rad);
@@ -935,7 +940,7 @@ fn build_month_nav_header(
     hdr_row.set_halign(if mode == CalLayoutMode::NotificationCenter {
         gtk::Align::Fill
     } else {
-        // Keep top-right corner clear of 16-bit pixel-art binding pegs (`cw - 30`, `cw - 18`).
+        // Keep top-right corner clear of Mac OS 9 WindowShade box (`cw - 17 .. cw - 7`).
         gtk::Align::Start
     });
 
