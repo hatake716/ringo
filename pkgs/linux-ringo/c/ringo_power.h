@@ -4,7 +4,17 @@
 
 #include <linux/types.h>
 
-#define RINGO_POWER_VERSION	"2.0.0-ringo3"
+#define RINGO_POWER_VERSION		"3.0.0-ringo4"
+#define RINGO_POWER_MAX_CSTATES		10
+#define RINGO_CSTATE_FLAG_DISABLED	(1U << 0)
+#define RINGO_CSTATE_FLAG_POLLING	(1U << 1)
+
+struct ringo_cstate_desc {
+	s64 exit_latency_ns;
+	s64 target_residency_ns;
+	u8  flags;
+	u8  _pad[7];
+};
 
 struct ringo_power_stats {
 	u64 cstate_clamps;
@@ -13,6 +23,9 @@ struct ringo_power_stats {
 	u64 intel_igpu_tdp_balances;
 	u64 interactive_events;
 	u64 gpu_interactive_events;
+	u64 ticks_stopped;
+	u64 ticks_kept;
+	u64 deep_idle_entries;
 };
 
 #ifdef CONFIG_RINGO_POWER_RS
@@ -26,6 +39,18 @@ extern u8  ringo_power_pstate_boost_pct;
 extern void ringo_power_rs_notify_cpu_interactive(u32 cpu, u64 now_ns);
 extern void ringo_power_rs_notify_gpu_interactive(u64 now_ns);
 extern s64  ringo_power_rs_clamp_latency(u32 cpu, s64 orig_lat_ns, u64 now_ns);
+extern u32  ringo_power_rs_select_state(u32 cpu,
+					const struct ringo_cstate_desc *states,
+					u32 state_count,
+					s64 orig_lat_ns,
+					s64 sleep_len_ns,
+					s64 delta_tick_ns,
+					s64 tick_nsec,
+					bool tick_stopped,
+					u64 now_ns,
+					bool *stop_tick_out);
+extern void ringo_power_rs_reflect(u32 cpu, u64 measured_ns,
+				   bool non_timer_wakeup, u64 tick_nsec);
 extern void ringo_power_rs_adjust_perf(u32 cpu, u8 *min_perf, u8 *des_perf,
 				       u8 max_perf, u8 min_limit, u8 cap_perf,
 				       u64 now_ns);

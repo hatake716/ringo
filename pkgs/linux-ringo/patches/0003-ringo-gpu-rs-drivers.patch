@@ -12,12 +12,12 @@ diff --git a/drivers/gpu/Kconfig b/drivers/gpu/Kconfig
 +	select DRM_SCHED
 +	default y
 +	help
-+	  Enables Ringo Kernel v3's in-kernel Rust GPU generation arbiter,
++	  Enables Ringo Kernel v4's in-kernel Rust GPU generation arbiter,
 +	  unified backend router (AMD Radeon RX 7000+ RDNA3/4, NVIDIA GeForce
 +	  RTX 3000+ Ampere/Ada/Blackwell with Linux 7.4 Nova Rust arbitration,
 +	  Intel Arc full-lineup unified on Xe, and Win11 Intel iGPU Gen9.5-12
-+	  accelerations on i915), and continuous Lipschitz BORE-GPU fair DRM
-+	  scheduler coupled with BORE-RS.
++	  accelerations on i915), async parallel PCI probe, and continuous
++	  Lipschitz BORE-GPU fair DRM scheduler coupled with BORE-RS.
 diff --git a/drivers/gpu/Makefile b/drivers/gpu/Makefile
 --- a/drivers/gpu/Makefile
 +++ b/drivers/gpu/Makefile
@@ -76,6 +76,14 @@ diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c b/drivers/gpu/drm/amd/amdgp
  	adev = devm_drm_dev_alloc(&pdev->dev, &amdgpu_kms_driver, typeof(*adev), ddev);
  	if (IS_ERR(adev))
  		return PTR_ERR(adev);
+@@ -3225,6 +3230,7 @@
+ 	.remove = amdgpu_pci_remove,
+ 	.shutdown = amdgpu_pci_shutdown,
+ 	.driver.pm = pm_ptr(&amdgpu_pm_ops),
++	.driver.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ 	.err_handler = &amdgpu_pci_err_handler,
+ 	.dev_groups = amdgpu_sysfs_groups,
+ };
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c
@@ -178,6 +186,16 @@ diff --git a/drivers/gpu/drm/i915/i915_pci.c b/drivers/gpu/drm/i915/i915_pci.c
  	if (intel_info->require_force_probe) {
  		dev_info(&pdev->dev, "Force probing unsupported Device ID %04x, tainting kernel\n",
  			 pdev->device);
+@@ -1033,8 +1038,9 @@
+ 	.probe = i915_pci_probe,
+ 	.remove = i915_pci_remove,
+ 	.shutdown = i915_pci_shutdown,
+ 	.driver.pm = &i915_pm_ops,
++	.driver.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ };
+ 
+ int i915_pci_register_driver(void)
+ {
 diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
 --- a/drivers/gpu/drm/nouveau/nouveau_drm.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
@@ -398,6 +416,16 @@ diff --git a/drivers/gpu/drm/xe/xe_pci.c b/drivers/gpu/drm/xe/xe_pci.c
  
  	if (xe_display_driver_probe_defer(pdev))
  		return -EPROBE_DEFER;
+@@ -1511,8 +1524,9 @@
+ 	.err_handler = &xe_pci_error_handlers,
+ #ifdef CONFIG_PM_SLEEP
+ 	.driver.pm = &xe_pm_ops,
+ #endif
++	.driver.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ };
+ 
+ /**
+  * xe_pci_to_pf_device() - Get PF &xe_device.
 diff --git a/drivers/gpu/nova-core/driver.rs b/drivers/gpu/nova-core/driver.rs
 --- a/drivers/gpu/nova-core/driver.rs
 +++ b/drivers/gpu/nova-core/driver.rs

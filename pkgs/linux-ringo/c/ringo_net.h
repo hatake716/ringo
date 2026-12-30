@@ -4,7 +4,7 @@
 
 #include <linux/types.h>
 
-#define RINGO_NET_VERSION	"2.0.0-ringo3"
+#define RINGO_NET_VERSION	"3.0.0-ringo4"
 
 struct sk_buff;
 
@@ -21,6 +21,7 @@ extern u8  ringo_net_interactive_bore_max;
 extern u32 ringo_net_small_pkt_bytes;
 
 extern u8   ringo_net_rs_classify_band(u8 base_band, u32 skb_len,
+				       u32 flow_hash,
 				       bool is_udp, bool is_tcp,
 				       u8 dscp, u8 bore_score, bool in_task);
 extern void ringo_net_rs_get_stats(struct ringo_net_stats *out);

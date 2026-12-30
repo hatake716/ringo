@@ -181,7 +181,7 @@ class RingoInstallerTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertIn("1.5.2", ver_proc.stdout)
+        self.assertIn("1.5.3", ver_proc.stdout)
 
         cpu_proc = subprocess.run(
             [str(bin_path), "--check-cpu"],
@@ -204,7 +204,7 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertIn("linux-ringo", res_empty.stdout)
         self.assertIn("BORE-RS", res_empty.stdout)
         self.assertIn("ThinLTO", res_empty.stdout)
-        self.assertIn("7.4 v3", res_empty.stdout)
+        self.assertIn("7.4 v4", res_empty.stdout)
         self.assertIn("ネットワーク導入", res_empty.stdout)
         if Path("/sys/firmware/efi").exists():
             self.assertIn("1022 MiB", res_empty.stdout)
@@ -405,7 +405,7 @@ class RingoInstallerTests(unittest.TestCase):
             "ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo=",
             imeta["extraTrustedKeys"],
         )
-        self.assertEqual(imeta["kernelModDirVersion"], "7.4.0-ringo3")
+        self.assertEqual(imeta["kernelModDirVersion"], "7.4.0-ringo4")
         self.assertEqual(imeta["registryKeys"], [])
         self.assertFalse(imeta["memtestEnable"])
         self.assertFalse(imeta["gitEnable"])

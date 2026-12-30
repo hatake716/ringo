@@ -21,12 +21,14 @@ pub static ringo_net_interactive_bore_max: AtomicU8 =
 pub static ringo_net_small_pkt_bytes: AtomicU32 = AtomicU32::new(DEFAULT_NET_SMALL_PKT_BYTES);
 
 const PERCPU_SLOTS: usize = 256;
+const FLOW_AVG_SLOTS: usize = 16;
 
 #[repr(align(64))]
 struct PerCpuNetStats {
     band_counts: [AtomicU64; 3],
     interactive_promotions: AtomicU64,
     bulk_demotions: AtomicU64,
+    flow_avg: [AtomicU32; FLOW_AVG_SLOTS],
 }
 
 impl PerCpuNetStats {
@@ -35,6 +37,7 @@ impl PerCpuNetStats {
             band_counts: [const { AtomicU64::new(0) }; 3],
             interactive_promotions: AtomicU64::new(0),
             bulk_demotions: AtomicU64::new(0),
+            flow_avg: [const { AtomicU32::new(0) }; FLOW_AVG_SLOTS],
         }
     }
 }
@@ -57,6 +60,7 @@ fn cpu_slot() -> &'static PerCpuNetStats {
 pub unsafe extern "C" fn ringo_net_rs_classify_band(
     base_band: u8,
     skb_len: u32,
+    flow_hash: u32,
     is_udp: bool,
     is_tcp: bool,
     dscp: u8,
@@ -69,11 +73,23 @@ pub unsafe extern "C" fn ringo_net_rs_classify_band(
         heavy_bore_min: DEFAULT_NET_HEAVY_BORE_MIN,
         small_pkt_bytes: ringo_net_small_pkt_bytes.load(Ordering::Relaxed),
     };
-    let band = classify_fq_band(
-        base_band, skb_len, is_udp, is_tcp, dscp, bore_score, in_task, &cfg,
-    );
-
     let slot = cpu_slot();
+    let fidx = (flow_hash as usize) & (FLOW_AVG_SLOTS - 1);
+    let prev_avg = slot.flow_avg[fidx].load(Ordering::Relaxed);
+    let next_avg = if flow_hash == 0 {
+        0
+    } else if prev_avg == 0 {
+        skb_len
+    } else {
+        ((prev_avg as u64 * 3 + skb_len as u64 + 2) >> 2) as u32
+    };
+    if flow_hash != 0 {
+        slot.flow_avg[fidx].store(next_avg, Ordering::Relaxed);
+    }
+
+    let band = classify_fq_band_flow(
+        base_band, skb_len, prev_avg, is_udp, is_tcp, dscp, bore_score, in_task, &cfg,
+    );
     let idx = usize::from(band.min(2));
     let cur = slot.band_counts[idx].load(Ordering::Relaxed);
     slot.band_counts[idx].store(cur.wrapping_add(1), Ordering::Relaxed);

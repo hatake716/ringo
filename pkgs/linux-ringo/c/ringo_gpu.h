@@ -4,7 +4,7 @@
 
 #include <linux/types.h>
 
-#define RINGO_GPU_VERSION	"3.0.0-ringo3"
+#define RINGO_GPU_VERSION	"4.0.0-ringo4"
 #define RINGO_GPU_PROGNAME	"Ringo GPU-RS Hybrid Driver & Continuous BORE-GPU Scheduler"
 
 /*

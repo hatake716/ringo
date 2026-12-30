@@ -1,9 +1,9 @@
 [package]
 name = "ringo-bore-core"
-version = "7.4.3"
+version = "7.4.4"
 edition = "2021"
 license = "GPL-2.0-only"
-description = "Pure no_std Rust core for Ringo Kernel v3 (math-optimized BORE-RS CPU scheduler + Intel iGPU / GPU-RS driver & continuous BORE-GPU scheduler)"
+description = "Pure no_std Rust core for Ringo Kernel v4 (non-x86/legacy pruned, LZ4+deferred-init fast boot, BORE-RS MAD hysteresis, GPU-RS IP_VERSION fix + async probe, POWER-RS EDP tickless NO_HZ_IDLE, NTSYNC-RS Ski-Rental adaptive spin, NET-RS flow EWMA)"
 publish = false
 
 [lib]

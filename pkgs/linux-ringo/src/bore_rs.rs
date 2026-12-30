@@ -980,7 +980,7 @@ pub unsafe extern "C" fn bore_fork(
 #[export]
 pub unsafe extern "C" fn bore_init() {
     pr_info!(
-        "{} {} (pure Rust v3: minimax log2 + EOQ vslice + concave credit + renewal duty + active BC + Intel hybrid guard, based on BORE by {})\n",
+        "{} {} (pure Rust v4: minimax log2 + EOQ vslice + concave credit + MAD Kalman hysteresis + active BC + Intel hybrid guard, based on BORE by {})\n",
         BORE_PROGNAME,
         BORE_VERSION,
         BORE_AUTHOR

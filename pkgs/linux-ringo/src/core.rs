@@ -6,7 +6,7 @@
 // (`kernel/sched/bore_rs.rs`) and the host unit-test crate (`ringo-bore-core`).
 
 /// Version identifier reported in dmesg and `/proc/bore`.
-pub const BORE_VERSION: &str = "7.2.0-ringo3";
+pub const BORE_VERSION: &str = "7.2.0-ringo4";
 
 /// Author credit for the upstream BORE algorithm.
 pub const BORE_AUTHOR: &str = "Masahito Suzuki";
@@ -331,35 +331,48 @@ pub fn binary_smooth(new_val: u32, old_val: u32, smoothness: u8) -> u32 {
     }
 }
 
-/// v3 duty-cycle & EWMD-aware asymmetric burst penalty smoother.
+/// v4 duty-cycle & EWMD/MAD Kalman-inspired adaptive asymmetric burst penalty smoother.
 ///
 /// - When `math_opt` is disabled, delegates to [`binary_smooth`].
-/// - High-duty CPU hogs (`duty_q8 > 192`, >75% running) decay slowly when
-///   dropping (`old - ((old - new) >> 1)`) to defeat brief sleep-gaming.
-/// - Low-duty periodic interactive tasks (`duty_q8 < 64`, <25% running) apply
-///   stronger upward smoothing (`min(smoothness + 1, 3)`) so single-frame
-///   spikes do not abruptly demote them.
+/// - Rising penalty (`new_val > old_val`):
+///   - Low-duty interactive tasks (`duty_q8 < 64`) or high-jitter tasks (`mad >= 256`,
+///     >= 1 nice level EWMD variance) apply stronger upward smoothing (`min(s + 1, 3)`)
+///     to prevent priority chattering and cache thrashing.
+///   - Stable tasks (`mad < 64`) undergoing a clear regime jump (`diff >= 512`) at
+///     sustained duty (`duty_q8 >= 128`) drop smoothing shift by 1 to classify batch
+///     transitions promptly.
+/// - Falling penalty (`new_val <= old_val`):
+///   - High-duty CPU hogs (`duty_q8 > 192`) decay by `diff / 2` to defeat brief sleep-gaming.
+///   - Mid-to-high duty jittery tasks (`duty_q8 > 128 && mad >= 384`) decay by `3/4`
+///     to suppress oscillation across brief pauses.
 #[inline]
 pub fn smooth_penalty_v3(
     new_val: u32,
     old_val: u32,
     smoothness: u8,
     duty_q8: u8,
-    _mad: u16,
+    mad: u16,
     math_opt: bool,
 ) -> u32 {
     if !math_opt {
         return binary_smooth(new_val, old_val, smoothness);
     }
     if new_val > old_val {
-        let eff_smooth = if duty_q8 < 64 {
-            smoothness.saturating_add(1).min(3)
+        let base_s = smoothness.min(3);
+        let diff = new_val - old_val;
+        let eff_smooth = if duty_q8 < 64 || mad >= 256 {
+            base_s.saturating_add(1).min(3)
+        } else if mad < 64 && diff >= 512 && duty_q8 >= 128 {
+            base_s.saturating_sub(1)
         } else {
-            smoothness.min(3)
+            base_s
         };
         binary_smooth(new_val, old_val, eff_smooth)
     } else if duty_q8 > 192 {
         old_val - ((old_val - new_val) >> 1)
+    } else if duty_q8 > 128 && mad >= 384 {
+        let drop = old_val - new_val;
+        old_val - ((drop.saturating_mul(3)) >> 2)
     } else {
         new_val
     }

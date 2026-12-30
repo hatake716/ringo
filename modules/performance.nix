@@ -357,11 +357,14 @@ lib.mkMerge [
     boot.kernel.sysctl = {
       "vm.dirty_background_bytes" = if hiMem then 67108864 else 33554432;
       "vm.dirty_bytes" = if hiMem then 268435456 else 134217728;
+      "vm.dirty_writeback_centisecs" = 1500;
+      "vm.dirty_expire_centisecs" = 3000;
       "vm.swappiness" = if hiMem then hiCfg.swappiness else 150;
       "vm.vfs_cache_pressure" = if hiMem then hiCfg.vfsCachePressure else 100;
       "vm.page-cluster" = 0;
       "vm.stat_interval" = 10;
       "kernel.nmi_watchdog" = 0;
+      "kernel.timer_migration" = 1;
       "vm.watermark_scale_factor" = if hiMem then hiCfg.watermarkScaleFactor else 20;
       "vm.min_free_kbytes" = if hiMem then hiCfg.minFreeKbytes else 65536;
       "vm.compaction_proactiveness" = 20;

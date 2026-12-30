@@ -62,66 +62,65 @@ bool ringo_power_intel_hwp_should_boost(u32 cpu, bool has_intel_igpu)
 EXPORT_SYMBOL_GPL(ringo_power_intel_hwp_should_boost);
 
 /*
- * `ringo_teo` cpuidle governor: selects the deepest enabled idle state whose
- * exit latency stays within the BORE-RS/GPU-RS dynamically clamped budget.
+ * `ringo_teo` cpuidle governor v4: probabilistic break-even C-state selection
+ * with per-CPU `.reflect` idle-duration EWMA learning and proper `NO_HZ_IDLE`
+ * tick-stopping when idle sleeps exceed one tick period.
  */
 static int ringo_teo_select(struct cpuidle_driver *drv,
 			    struct cpuidle_device *dev,
 			    bool *stop_tick)
 {
+	struct ringo_cstate_desc descs[RINGO_POWER_MAX_CSTATES] = { 0 };
 	s64 latency_req = cpuidle_governor_latency_req(dev->cpu);
 	ktime_t delta_tick = TICK_NSEC / 2;
-	s64 eff_lat_req;
-	s64 predicted_ns;
-	int i, idx = -1;
+	s64 sleep_len_ns;
+	bool should_stop = true;
+	u32 count, i, idx;
 
-	eff_lat_req = ringo_power_rs_clamp_latency(dev->cpu, latency_req,
-						   ktime_get_mono_fast_ns());
+	count = (u32)drv->state_count;
+	if (count > RINGO_POWER_MAX_CSTATES)
+		count = RINGO_POWER_MAX_CSTATES;
 
-	/* Fast shallow idle state selection when interactive window is hot. */
-	if (eff_lat_req < latency_req) {
-		for (i = 0; i < drv->state_count; i++) {
-			if (dev->states_usage[i].disable)
-				continue;
-			if (drv->states[i].exit_latency_ns > eff_lat_req)
-				continue;
-			idx = i;
-		}
-		if (idx < 0)
-			idx = 0;
-		*stop_tick = false;
-		return idx;
-	}
-
-	/* Standard timer-event-oriented selection when idle/background. */
-	predicted_ns = tick_nohz_get_sleep_length(&delta_tick);
-	for (i = 0; i < drv->state_count; i++) {
-		struct cpuidle_state *s = &drv->states[i];
+	for (i = 0; i < count; i++) {
+		const struct cpuidle_state *s = &drv->states[i];
+		u8 flags = 0;
 
 		if (dev->states_usage[i].disable)
-			continue;
-		if (s->exit_latency_ns > eff_lat_req)
-			continue;
-		if (s->target_residency_ns > predicted_ns)
-			break;
-		idx = i;
+			flags |= RINGO_CSTATE_FLAG_DISABLED;
+		if (s->flags & CPUIDLE_FLAG_POLLING)
+			flags |= RINGO_CSTATE_FLAG_POLLING;
+		descs[i].exit_latency_ns = s->exit_latency_ns;
+		descs[i].target_residency_ns = s->target_residency_ns;
+		descs[i].flags = flags;
 	}
 
-	if (idx < 0)
-		idx = 0;
+	sleep_len_ns = tick_nohz_get_sleep_length(&delta_tick);
+	idx = ringo_power_rs_select_state(dev->cpu, descs, count,
+					  latency_req,
+					  sleep_len_ns,
+					  delta_tick,
+					  TICK_NSEC,
+					  tick_nohz_tick_stopped(),
+					  ktime_get_mono_fast_ns(),
+					  &should_stop);
+	*stop_tick = should_stop;
+	return (int)idx;
+}
 
-	if (drv->states[idx].flags & CPUIDLE_FLAG_POLLING)
-		*stop_tick = false;
-	else if (drv->states[idx].target_residency_ns < TICK_NSEC)
-		*stop_tick = false;
+static void ringo_teo_reflect(struct cpuidle_device *dev, int index)
+{
+	bool non_timer_wakeup = !tick_nohz_idle_got_tick();
 
-	return idx;
+	dev->last_state_idx = index;
+	ringo_power_rs_reflect(dev->cpu, dev->last_residency_ns,
+			       non_timer_wakeup, TICK_NSEC);
 }
 
 static struct cpuidle_governor ringo_teo_governor = {
-	.name	= "ringo_teo",
-	.rating	= 25,
-	.select	= ringo_teo_select,
+	.name		= "ringo_teo",
+	.rating		= 25,
+	.select		= ringo_teo_select,
+	.reflect	= ringo_teo_reflect,
 };
 
 static int __init ringo_teo_init(void)
@@ -190,7 +189,7 @@ static int ringo_power_proc_show(struct seq_file *m, void *v)
 	ringo_power_rs_get_stats(&s);
 	seq_printf(m,
 		   "# ringo-power-rs %s enable=%u hold_us=%u cstate_lat_us=%u pstate_boost_pct=%u\n"
-		   "cstate_clamps=%llu pstate_boosts=%llu intel_pstate_boosts=%llu intel_igpu_tdp_balances=%llu interactive_events=%llu gpu_interactive_events=%llu\n",
+		   "cstate_clamps=%llu pstate_boosts=%llu intel_pstate_boosts=%llu intel_igpu_tdp_balances=%llu interactive_events=%llu gpu_interactive_events=%llu ticks_stopped=%llu ticks_kept=%llu deep_idle_entries=%llu\n",
 		   RINGO_POWER_VERSION,
 		   READ_ONCE(ringo_power_enable),
 		   READ_ONCE(ringo_power_hold_us),
@@ -198,7 +197,8 @@ static int ringo_power_proc_show(struct seq_file *m, void *v)
 		   READ_ONCE(ringo_power_pstate_boost_pct),
 		   s.cstate_clamps, s.pstate_boosts,
 		   s.intel_pstate_boosts, s.intel_igpu_tdp_balances,
-		   s.interactive_events, s.gpu_interactive_events);
+		   s.interactive_events, s.gpu_interactive_events,
+		   s.ticks_stopped, s.ticks_kept, s.deep_idle_entries);
 	return 0;
 }
 

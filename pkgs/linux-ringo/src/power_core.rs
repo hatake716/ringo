@@ -10,6 +10,185 @@ pub const DEFAULT_POWER_CSTATE_LAT_US: u32 = 20;
 pub const DEFAULT_POWER_PSTATE_BOOST_PCT: u8 = 25;
 
 pub const NSEC_PER_USEC_PWR: u64 = 1_000;
+pub const MAX_CPUIDLE_STATES: usize = 10;
+pub const CSTATE_FLAG_DISABLED: u8 = 1 << 0;
+pub const CSTATE_FLAG_POLLING: u8 = 1 << 1;
+pub const IDLE_EWMA_CLAMP_NS: u64 = 100_000_000; // 100 ms
+
+/// Compact descriptor of a hardware C-state for pure Rust selection.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CStateDesc {
+    pub exit_latency_ns: i64,
+    pub target_residency_ns: i64,
+    pub flags: u8,
+}
+
+impl CStateDesc {
+    pub const fn empty() -> Self {
+        Self {
+            exit_latency_ns: 0,
+            target_residency_ns: 0,
+            flags: CSTATE_FLAG_DISABLED,
+        }
+    }
+
+    #[inline]
+    pub const fn is_disabled(self) -> bool {
+        (self.flags & CSTATE_FLAG_DISABLED) != 0
+    }
+
+    #[inline]
+    pub const fn is_polling(self) -> bool {
+        (self.flags & CSTATE_FLAG_POLLING) != 0
+    }
+}
+
+/// Updates per-CPU idle-duration EWMA and short non-timer intercept ratio (Q8, `alpha = 1/4`).
+#[inline]
+pub const fn update_idle_ewma(
+    prev_idle_ns: u64,
+    measured_ns: u64,
+    prev_short_q8: u16,
+    was_short_intercept: bool,
+) -> (u64, u16) {
+    let sample_ns = if measured_ns > IDLE_EWMA_CLAMP_NS {
+        IDLE_EWMA_CLAMP_NS
+    } else {
+        measured_ns
+    };
+    let next_idle = if prev_idle_ns == 0 {
+        sample_ns
+    } else {
+        ((prev_idle_ns as u128 * 3 + sample_ns as u128 + 2) >> 2) as u64
+    };
+    let short_sample: u32 = if was_short_intercept { 255 } else { 0 };
+    let next_short = ((prev_short_q8 as u32 * 3 + short_sample + 2) >> 2) as u16;
+    let clamped_short = if next_short > 255 { 255 } else { next_short };
+    (next_idle, clamped_short)
+}
+
+/// v4 probabilistic break-even C-state selector with proper `NO_HZ_IDLE` tick stopping.
+///
+/// Fixes the v3 bug where `target_residency_ns < TICK_NSEC` unconditionally disabled
+/// tickless idle on modern Ryzen/Intel shallow C-states (e.g. C2 `36 us`).
+/// Returns `(selected_state_idx, stop_tick, latency_was_clamped)`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn select_cstate_edp(
+    states: &[CStateDesc],
+    orig_lat_ns: i64,
+    enabled: bool,
+    tier: u8,
+    cstate_lat_us: u32,
+    sleep_len_ns: i64,
+    delta_tick_ns: i64,
+    tick_nsec: i64,
+    tick_stopped: bool,
+    idle_ewma_ns: u64,
+    short_idle_q8: u16,
+) -> (usize, bool, bool) {
+    let count = states.len().min(MAX_CPUIDLE_STATES);
+    if count == 0 {
+        return (0, false, false);
+    }
+
+    let (eff_lat_ns, clamped) =
+        calc_effective_cstate_latency_tiered_ns(orig_lat_ns, enabled, tier, cstate_lat_us);
+
+    let safe_sleep_ns = if sleep_len_ns < 0 { 0i64 } else { sleep_len_ns };
+    let ewma_i64 = idle_ewma_ns.min(i64::MAX as u64) as i64;
+    let expected_sleep_ns = if short_idle_q8 >= 160 && ewma_i64 > 0 {
+        safe_sleep_ns.min(ewma_i64)
+    } else if tier == 3 && ewma_i64 > 0 {
+        safe_sleep_ns.min(ewma_i64.saturating_mul(2))
+    } else {
+        safe_sleep_ns
+    };
+
+    // Find first enabled fallback state, then deepest enabled state meeting
+    // both the EDP exit-latency ceiling and the energy break-even residency floor.
+    let mut first_enabled: Option<usize> = None;
+    let mut idx: Option<usize> = None;
+    let mut i = 0usize;
+    while i < count {
+        let s = states[i];
+        if !s.is_disabled() {
+            if first_enabled.is_none() {
+                first_enabled = Some(i);
+            }
+            if s.exit_latency_ns <= eff_lat_ns && s.target_residency_ns <= expected_sleep_ns {
+                idx = Some(i);
+            }
+        }
+        i += 1;
+    }
+
+    let mut chosen = idx.or(first_enabled).unwrap_or(0);
+
+    // Tickless (`NO_HZ_IDLE`) decision: stop the periodic scheduler tick whenever
+    // the next scheduled timer is at least one tick away and the CPU is neither
+    // in its hottest interactive window (`tier == 3`) nor dominated by frequent
+    // sub-tick non-timer interrupts.
+    let mut stop_tick = if states[chosen].is_polling() {
+        false
+    } else if tick_stopped {
+        true
+    } else {
+        safe_sleep_ns >= tick_nsec && tier < 3 && short_idle_q8 < 170
+    };
+
+    // If keeping the tick active, avoid entering a state whose break-even
+    // residency exceeds `delta_tick_ns` (prevents net energy loss).
+    if !stop_tick && delta_tick_ns > 0 && states[chosen].target_residency_ns > delta_tick_ns {
+        let mut fallback = first_enabled.unwrap_or(0);
+        let mut j = 0usize;
+        while j < chosen {
+            let s = states[j];
+            if !s.is_disabled()
+                && s.exit_latency_ns <= eff_lat_ns
+                && s.target_residency_ns <= delta_tick_ns
+            {
+                fallback = j;
+            }
+            j += 1;
+        }
+        chosen = fallback;
+        if states[chosen].is_polling() {
+            stop_tick = false;
+        }
+    }
+
+    (chosen, stop_tick, clamped)
+}
+
+/// v4 convex-power tiered interactive performance floor for `amd-pstate`.
+///
+/// Decays boost smoothly across EDP tiers (`3 -> 100%`, `2 -> 60%`, `1/0 -> 0%`)
+/// to cut unnecessary high V-F residency during cooling/idle windows.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub const fn calc_pstate_interactive_perf_tiered(
+    min_perf: u8,
+    des_perf: u8,
+    max_perf: u8,
+    min_limit: u8,
+    cap_perf: u8,
+    enabled: bool,
+    tier: u8,
+    boost_pct: u8,
+) -> (u8, u8, bool) {
+    if !enabled || tier < 2 || boost_pct == 0 || cap_perf == 0 {
+        return (min_perf, des_perf, false);
+    }
+    let eff_pct = if tier >= 3 {
+        boost_pct
+    } else {
+        (((boost_pct as u32) * 3) / 5) as u8
+    };
+    calc_pstate_interactive_perf(
+        min_perf, des_perf, max_perf, min_limit, cap_perf, enabled, true, eff_pct,
+    )
+}
 
 /// Returns `true` if either per-CPU interactive activity or global GPU
 /// interactive frame activity occurred within their hold windows.

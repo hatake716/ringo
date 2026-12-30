@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 //! Ringo GPU-RS — in-kernel Rust GPU generation arbiter, unified backend router,
 //! Intel iGPU (`i915` + `xe`) performance engine, and continuous BORE-GPU
-//! burst-aware fair DRM scheduler for Ringo Kernel v3 (`7.4.0-ringo3`).
+//! burst-aware fair DRM scheduler for Ringo Kernel v4 (`7.4.0-ringo4`).
 //!
 //! Covers all three target GPU ecosystems:
 //! - AMD Radeon RX 7000+ (RDNA3 / GFX11, RDNA3.5 / GFX11.5-11.7, RDNA4 / GFX12+)

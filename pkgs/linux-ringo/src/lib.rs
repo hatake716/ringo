@@ -1,5 +1,5 @@
-//! Host unit-test crate for the pure `no_std` Ringo Kernel v3 Rust cores
-//! (math-optimized BORE-RS CPU scheduler + Intel iGPU / GPU-RS driver & continuous BORE-GPU scheduler).
+//! Host unit-test crate for the pure `no_std` Ringo Kernel v4 Rust cores
+//! (non-x86/legacy pruned, MAD Kalman BORE-RS, IP_VERSION-fixed GPU-RS, EDP tickless POWER-RS, Ski-Rental NTSYNC-RS, flow-EWMA NET-RS).
 
 #![no_std]
 
@@ -206,6 +206,14 @@ mod tests {
         let bc_raw = BoreBc::updated_value_v3(0, 4, 1600, 2, 1600, 100_000_000);
         // avg_all = 400, avg_active = 800, blend = (1200 + 800)/4 = 500
         assert_eq!(BoreBc::penalty(bc_raw), 500);
+
+        // v4 EWMD/MAD Kalman-inspired adaptive hysteresis
+        // High jitter (mad >= 256) strengthens rising smoothing (shift 1 -> 2)
+        assert_eq!(smooth_penalty_v3(100, 0, 1, 128, 300, true), 25);
+        // Stable task (mad < 64) with large jump (>= 512) at sustained duty (>= 128) reacts faster (shift 1 -> 0)
+        assert_eq!(smooth_penalty_v3(600, 0, 1, 150, 32, true), 600);
+        // Mid-high duty (> 128) + high jitter (mad >= 384) damps falling drops by 3/4
+        assert_eq!(smooth_penalty_v3(0, 1000, 1, 150, 400, true), 250);
     }
 
     #[test]
@@ -303,7 +311,15 @@ mod gpu_tests {
         // CHIP_IP_DISCOVERY (36) proceeds to IP discovery
         assert_eq!(decide_amd_pre_discovery(AMD_CHIP_IP_DISCOVERY, true), ProbeDecision::AcceptTier1);
 
-        // RDNA3 (RX 7000 series): Navi 31, Navi 32, Navi 33, Phoenix, Strix Point, Gorgon Halo
+        // RDNA3 (RX 7000 series): Navi 31, Navi 32 (including real HW 0x0b000300), Navi 33, Phoenix, Strix Point, Gorgon Halo
+        assert_eq!(amd_ip_version(11, 0, 3), 0x0b00_0300);
+        assert_eq!(amd_ip_major(0x0b00_0300), 11);
+        assert_eq!(amd_ip_minor(0x0b00_0300), 0);
+        assert_eq!(amd_ip_rev(0x0b00_0300), 3);
+        assert_eq!(
+            decide_amd_discovery(0x0b00_0300, false, true),
+            (GpuGen::AmdRdna3Navi32, ProbeDecision::AcceptTier1)
+        );
         assert_eq!(
             decide_amd_discovery(amd_ip_version(11, 0, 0), false, true),
             (GpuGen::AmdRdna3Navi31, ProbeDecision::AcceptTier1)
@@ -815,6 +831,18 @@ mod suite_tests {
         assert!(!sort_unique_addrs(&mut dup));
         let mut adj_dup = [10usize, 20, 20];
         assert!(!sort_unique_addrs(&mut adj_dup));
+
+        // v4 Ski-Rental 2-competitive adaptive spin budget
+        assert_eq!(calc_adaptive_spin_ns(0, 4, 12, true), 4_000);
+        assert_eq!(calc_adaptive_spin_ns(3_000, 4, 12, true), 4_000);
+        assert_eq!(calc_adaptive_spin_ns(8_000, 4, 12, true), 8_000);
+        assert_eq!(calc_adaptive_spin_ns(12_000, 4, 12, true), 2_000);
+        assert_eq!(calc_adaptive_spin_ns(20_000, 4, 12, true), 0);
+        assert_eq!(calc_adaptive_spin_ns(0, 4, 12, false), 0);
+        assert_eq!(calc_adaptive_spin_ns(0, 25, 12, true), 0);
+        assert_eq!(update_wait_ewma_ns(0, 4_000), 4_000);
+        assert_eq!(update_wait_ewma_ns(4_000, 8_000), 5_000);
+        assert_eq!(update_wait_ewma_ns(0, 99_000_000), NTSYNC_WAIT_EWMA_CLAMP_NS);
     }
 
     #[test]
@@ -980,6 +1008,52 @@ mod suite_tests {
         assert!(should_intel_hwp_dynamic_boost(true, 3, 0, true));
         assert!(!should_intel_hwp_dynamic_boost(true, 3, 2, true));
         assert!(should_intel_hwp_dynamic_boost(true, 3, 2, false));
+
+        // v4 probabilistic break-even C-state selection + tickless NO_HZ_IDLE fix
+        // Model actual Ryzen desktop states: POLL(0,0), C1(1us,2us), C2(18us,36us)
+        let ryzen_states = [
+            CStateDesc { exit_latency_ns: 0, target_residency_ns: 0, flags: CSTATE_FLAG_POLLING },
+            CStateDesc { exit_latency_ns: 1_000, target_residency_ns: 2_000, flags: 0 },
+            CStateDesc { exit_latency_ns: 18_000, target_residency_ns: 36_000, flags: 0 },
+        ];
+        // Long idle sleep (5 ms, tier 0) MUST select C2 and stop the periodic tick!
+        assert_eq!(
+            select_cstate_edp(&ryzen_states, 200_000, true, 0, 20, 5_000_000, 500_000, 1_000_000, false, 4_000_000, 10),
+            (2, true, false)
+        );
+        // Short sleep (10 us) picks C1 (below C2's 36 us break-even) and keeps tick
+        assert_eq!(
+            select_cstate_edp(&ryzen_states, 200_000, true, 0, 20, 10_000, 10_000, 1_000_000, false, 10_000, 200),
+            (1, false, false)
+        );
+        // Hottest interactive window (tier 3) keeps tick while clamping exit latency to 20 us
+        assert_eq!(
+            select_cstate_edp(&ryzen_states, 200_000, true, 3, 20, 5_000_000, 500_000, 1_000_000, false, 0, 0),
+            (2, false, true)
+        );
+        // Cooling tier 2 with long sleep & low short-interrupt ratio stops tick
+        assert_eq!(
+            select_cstate_edp(&ryzen_states, 200_000, true, 2, 20, 5_000_000, 500_000, 1_000_000, false, 4_000_000, 20),
+            (2, true, true)
+        );
+        // Sub-tick delta fallback prevents entering C2 when tick is kept and delta_tick < 36 us
+        assert_eq!(
+            select_cstate_edp(&ryzen_states, 200_000, true, 3, 20, 2_000_000, 20_000, 1_000_000, false, 0, 0),
+            (1, false, true)
+        );
+
+        // Idle EWMA reflection
+        let (e1, s1) = update_idle_ewma(0, 2_000_000, 0, false);
+        assert_eq!((e1, s1), (2_000_000, 0));
+        let (e2, s2) = update_idle_ewma(e1, 200_000, s1, true);
+        assert_eq!(e2, 1_550_000);
+        assert!(s2 > 50);
+
+        // v4 convex-power tiered amd-pstate boost decay
+        assert_eq!(calc_pstate_interactive_perf_tiered(10, 20, 200, 10, 160, true, 3, 25), (40, 40, true));
+        assert_eq!(calc_pstate_interactive_perf_tiered(10, 20, 200, 10, 160, true, 2, 25), (24, 24, true));
+        assert_eq!(calc_pstate_interactive_perf_tiered(10, 20, 200, 10, 160, true, 1, 25), (10, 20, false));
+        assert_eq!(calc_pstate_interactive_perf_tiered(10, 20, 200, 10, 160, true, 0, 25), (10, 20, false));
     }
 
     #[test]
@@ -1051,5 +1125,14 @@ mod suite_tests {
         // Disabled returns base band
         let off = NetClassifierConfig { enabled: false, ..cfg };
         assert_eq!(classify_fq_band(1, 66, false, true, 46, 0, true, &off), 1);
+
+        // v4 flow-EWMA: bulk flow prevents small non-ACK tail packet from stealing band 0
+        assert_eq!(classify_fq_band_flow(1, 300, 1400, false, true, 0, 4, true, &cfg), 1);
+        // Pure TCP ACK stays in band 0 even inside a bulk flow
+        assert_eq!(classify_fq_band_flow(1, 66, 1400, false, true, 0, 28, true, &cfg), 0);
+        // Interactive small-average flow still promotes to band 0
+        assert_eq!(classify_fq_band_flow(1, 300, 280, true, false, 0, 4, true, &cfg), 0);
+        // Heavy large segment in bulk flow demotes to band 2
+        assert_eq!(classify_fq_band_flow(1, 1460, 1400, false, true, 0, 28, true, &cfg), 2);
     }
 }

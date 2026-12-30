@@ -4,7 +4,7 @@
 
 #include <linux/types.h>
 
-#define RINGO_NTSYNC_VERSION		"2.0.0-ringo3"
+#define RINGO_NTSYNC_VERSION		"3.0.0-ringo4"
 #define RINGO_NTSYNC_STACK_WAIT_MAX	8
 
 enum ringo_ntsync_type {
@@ -33,6 +33,7 @@ struct ringo_ntsync_stats {
 	u64 sem_releases;
 	u64 mutex_unlocks;
 	u64 event_sets;
+	u64 spin_hits;
 };
 
 #ifdef CONFIG_NTSYNC_RINGO_RS
@@ -51,6 +52,8 @@ extern u32  ringo_ntsync_rs_event_set(struct ringo_ntsync_obj_state *st,
 				      bool pulse);
 extern u32  ringo_ntsync_rs_event_reset(struct ringo_ntsync_obj_state *st);
 extern bool ringo_ntsync_rs_sort_unique_addrs(uintptr_t *addrs, u32 len);
+extern u64  ringo_ntsync_rs_spin_budget_ns(u8 bore_score, bool single_runnable);
+extern void ringo_ntsync_rs_record_wait_ns(u64 wait_ns);
 extern void ringo_ntsync_rs_stat_inc(u32 counter_id);
 extern void ringo_ntsync_rs_get_stats(struct ringo_ntsync_stats *out);
 
@@ -63,6 +66,7 @@ enum ringo_ntsync_stat_id {
 	RINGO_NTSYNC_STAT_SEM_RELEASES	= 5,
 	RINGO_NTSYNC_STAT_MUTEX_UNLOCKS	= 6,
 	RINGO_NTSYNC_STAT_EVENT_SETS	= 7,
+	RINGO_NTSYNC_STAT_SPIN_HITS	= 8,
 };
 
 #endif /* CONFIG_NTSYNC_RINGO_RS */

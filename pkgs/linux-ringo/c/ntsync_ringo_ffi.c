@@ -27,6 +27,7 @@
 #include <linux/sched/bore.h>
 #endif
 #include <linux/sched/signal.h>
+#include <linux/sched/stat.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -560,6 +561,9 @@ static int ntsync_schedule(const struct ntsync_q *q, const struct ntsync_wait_ar
 	ktime_t timeout = ns_to_ktime(args->timeout);
 	clockid_t clock = CLOCK_MONOTONIC;
 	ktime_t *timeout_ptr;
+	u64 spin_budget = 0;
+	u64 wait_start = 0;
+	u8 score = 0;
 	int ret = 0;
 
 	timeout_ptr = (args->timeout == U64_MAX ? NULL : &timeout);
@@ -567,6 +571,34 @@ static int ntsync_schedule(const struct ntsync_q *q, const struct ntsync_wait_ar
 		clock = CLOCK_REALTIME;
 	else
 		timeout = timens_ktime_to_host(clock, timeout);
+
+#ifdef CONFIG_SCHED_BORE
+	score = bore_score(current);
+#endif
+	if (timeout_ptr == NULL || ktime_compare(timeout, ktime_get()) > 0) {
+		if (!signal_pending(current) && !need_resched())
+			spin_budget = ringo_ntsync_rs_spin_budget_ns(score, single_task_running());
+	}
+
+	if (spin_budget > 0) {
+		u64 start = ktime_get_mono_fast_ns();
+		u64 elapsed = 0;
+
+		wait_start = start;
+		do {
+			if (atomic_read(&q->signaled) != -1) {
+				ringo_ntsync_rs_stat_inc(RINGO_NTSYNC_STAT_SPIN_HITS);
+				ringo_ntsync_rs_record_wait_ns(ktime_get_mono_fast_ns() - start);
+				return 0;
+			}
+			if (signal_pending(current) || need_resched())
+				break;
+			cpu_relax();
+			elapsed = ktime_get_mono_fast_ns() - start;
+		} while (elapsed < spin_budget);
+	} else {
+		wait_start = ktime_get_mono_fast_ns();
+	}
 
 	ringo_ntsync_rs_stat_inc(RINGO_NTSYNC_STAT_BORE_SLEEPS);
 	do {
@@ -592,6 +624,9 @@ static int ntsync_schedule(const struct ntsync_q *q, const struct ntsync_wait_ar
 #endif
 	} while (ret < 0);
 	__set_current_state(TASK_RUNNING);
+
+	if (wait_start != 0)
+		ringo_ntsync_rs_record_wait_ns(ktime_get_mono_fast_ns() - wait_start);
 
 	return ret;
 }
@@ -1011,12 +1046,12 @@ static int ringo_ntsync_proc_show(struct seq_file *m, void *v)
 	ringo_ntsync_rs_get_stats(&s);
 	seq_printf(m,
 		   "# ringo-ntsync-rs %s\n"
-		   "wait_any_fast=%llu wait_any_slow=%llu wait_all_fast=%llu wait_all_slow=%llu bore_sleeps=%llu sem_releases=%llu mutex_unlocks=%llu event_sets=%llu\n",
+		   "wait_any_fast=%llu wait_any_slow=%llu wait_all_fast=%llu wait_all_slow=%llu bore_sleeps=%llu sem_releases=%llu mutex_unlocks=%llu event_sets=%llu spin_hits=%llu\n",
 		   RINGO_NTSYNC_VERSION,
 		   s.wait_any_fast, s.wait_any_slow,
 		   s.wait_all_fast, s.wait_all_slow,
 		   s.bore_sleeps, s.sem_releases,
-		   s.mutex_unlocks, s.event_sets);
+		   s.mutex_unlocks, s.event_sets, s.spin_hits);
 	return 0;
 }
 

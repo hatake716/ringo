@@ -58,6 +58,7 @@ u8 ringo_net_fq_classify_band(const struct sk_buff *skb, u8 base_band)
 #endif
 
 	return ringo_net_rs_classify_band(base_band, skb->len,
+					  skb_get_hash_raw(skb),
 					  is_udp, is_tcp, dscp, score, task_ctx);
 }
 EXPORT_SYMBOL_GPL(ringo_net_fq_classify_band);

@@ -67,14 +67,14 @@ in
   # mount monitor の次の処理を待ち、systemd-binfmt → sysinit が約 1 秒止まる。
   systemd.targets.sysinit.wants = [ "proc-sys-fs-binfmt_misc.mount" ];
 
-  # Ringo 専用 Linux 7.4 カーネル v3 (7.4.0-ringo3: Win11 x86-64-v3・数学最適化 BORE-RS・Intel iGPU/GPU-RS)。
+  # Ringo 専用 Linux 7.4 カーネル v4 (7.4.0-ringo4: 非x86/レガシー切断・LZ4高速起動・tickless EDP省電力・数学最適化 Rust 8 サブシステム)。
   boot.kernelPackages =
     pkgs.localPackages.linux-ringo.passthru.linuxPackages
       or (pkgs.linuxPackagesFor pkgs.localPackages.linux-ringo);
 
   # linux-ringo は CONFIG_FIREWIRE=n / CONFIG_ATA_SFF=n / CONFIG_SCSI_HPSA=n / CONFIG_FUSION=n /
-  # CONFIG_MEGARAID_*=n / CONFIG_SCSI_AACRAID=n / CONFIG_SCSI_SMARTPQI=n でレガシー FireWire・PATA・
-  # SFF-SATA およびエンタープライズ RAID/SAS HBA を排除しているため、initrd の必須モジュール候補からも除外する (ahci / nvme は維持)。
+  # CONFIG_MEGARAID_*=n / CONFIG_SCSI_AACRAID=n / CONFIG_SCSI_SMARTPQI=n / v4 旧 SCSI・SATA HBA 無効化により
+  # レガシー周辺機器とエンタープライズ RAID/SAS HBA を排除しているため、initrd の必須モジュール候補からも除外する (ahci / nvme は維持)。
   boot.initrd.availableKernelModules = lib.genAttrs [
     "ata_piix"
     "ohci1394"
@@ -127,6 +127,36 @@ in
     "megaraid_sas"
     "aacraid"
     "smartpqi"
+    "aic7xxx"
+    "aic79xx"
+    "aic94xx"
+    "sym53c8xx"
+    "3w-9xxx"
+    "3w-sas"
+    "BusLogic"
+    "advansys"
+    "initio"
+    "a100u2w"
+    "dmx3191d"
+    "dc395x"
+    "am53c974"
+    "wd719x"
+    "arcmsr"
+    "esas2r"
+    "mvsas"
+    "pm8001"
+    "isci"
+    "ipr"
+    "snic"
+    "qla2xxx"
+    "qla4xxx"
+    "qla1280"
+    "lpfc"
+    "bfa"
+    "bnx2i"
+    "bnx2fc"
+    "sata_sil24"
+    "sata_acard_ahci"
   ] (_: lib.mkForce false);
 
   # Wine / Proton / Steam から /dev/ntsync へ直接アクセス可能にする。
@@ -164,9 +194,6 @@ in
   ++ lib.optionals (gpuOn && gpuCfg.disablePcieAspm) [
     # PCIe ASPM を無効化して GPU 転送・VFIO 切替時のレイテンシと安定性を改善。
     "pcie_aspm=off"
-  ]
-  ++ lib.optionals (wantVfio && (cpuVendor == "amd" || cpuVendor == "auto")) [
-    "amd_iommu=on"
   ]
   ++ lib.optionals (wantVfio && (cpuVendor == "intel" || cpuVendor == "auto")) [
     "intel_iommu=on"

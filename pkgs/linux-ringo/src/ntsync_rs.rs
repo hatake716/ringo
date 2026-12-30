@@ -23,6 +23,8 @@ struct PerCpuNtsyncStats {
     sem_releases: AtomicU64,
     mutex_unlocks: AtomicU64,
     event_sets: AtomicU64,
+    spin_hits: AtomicU64,
+    wait_ewma_ns: AtomicU64,
 }
 
 impl PerCpuNtsyncStats {
@@ -36,6 +38,8 @@ impl PerCpuNtsyncStats {
             sem_releases: AtomicU64::new(0),
             mutex_unlocks: AtomicU64::new(0),
             event_sets: AtomicU64::new(0),
+            spin_hits: AtomicU64::new(0),
+            wait_ewma_ns: AtomicU64::new(0),
         }
     }
 }
@@ -277,6 +281,35 @@ pub unsafe extern "C" fn ringo_ntsync_rs_sort_unique_addrs(addrs: *mut usize, le
     sort_unique_addrs(slice)
 }
 
+/// Computes the Ski-Rental adaptive pre-sleep spin budget in nanoseconds.
+///
+/// # Safety
+///
+/// Always safe to call.
+#[export]
+pub unsafe extern "C" fn ringo_ntsync_rs_spin_budget_ns(
+    bore_score: u8,
+    single_runnable: bool,
+) -> u64 {
+    let idx = (kernel::cpu::CpuId::current().as_u32() as usize) & (PERCPU_SLOTS - 1);
+    let ewma = PERCPU_STATS[idx].wait_ewma_ns.load(Ordering::Relaxed);
+    calc_adaptive_spin_ns(ewma, bore_score, NTSYNC_INTERACTIVE_BORE_MAX, single_runnable)
+}
+
+/// Records an observed wait duration into the current CPU's EWMA slot.
+///
+/// # Safety
+///
+/// Always safe to call.
+#[export]
+pub unsafe extern "C" fn ringo_ntsync_rs_record_wait_ns(wait_ns: u64) {
+    let idx = (kernel::cpu::CpuId::current().as_u32() as usize) & (PERCPU_SLOTS - 1);
+    let slot = &PERCPU_STATS[idx];
+    let prev = slot.wait_ewma_ns.load(Ordering::Relaxed);
+    slot.wait_ewma_ns
+        .store(update_wait_ewma_ns(prev, wait_ns), Ordering::Relaxed);
+}
+
 /// Increments a per-CPU cache-line-aligned ntsync telemetry counter.
 ///
 /// # Safety
@@ -311,6 +344,9 @@ pub unsafe extern "C" fn ringo_ntsync_rs_stat_inc(counter_id: u32) {
         7 => {
             slot.event_sets.fetch_add(1, Ordering::Relaxed);
         }
+        8 => {
+            slot.spin_hits.fetch_add(1, Ordering::Relaxed);
+        }
         _ => {}
     }
 }
@@ -334,6 +370,7 @@ pub unsafe extern "C" fn ringo_ntsync_rs_get_stats(out: *mut bindings::ringo_nts
         sem_releases: 0,
         mutex_unlocks: 0,
         event_sets: 0,
+        spin_hits: 0,
     };
     for slot in &PERCPU_STATS {
         s.wait_any_fast = s
@@ -360,6 +397,9 @@ pub unsafe extern "C" fn ringo_ntsync_rs_get_stats(out: *mut bindings::ringo_nts
         s.event_sets = s
             .event_sets
             .wrapping_add(slot.event_sets.load(Ordering::Relaxed));
+        s.spin_hits = s
+            .spin_hits
+            .wrapping_add(slot.spin_hits.load(Ordering::Relaxed));
     }
     // SAFETY: `out` is non-null and writable per caller contract.
     unsafe { *out = s };

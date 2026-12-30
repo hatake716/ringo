@@ -434,7 +434,7 @@ impl Text {
     }
 
     pub fn kernel_summary(&self) -> &'static str {
-        "Ringo Linux 7.4 v3 (linux-ringo / ThinLTO / Rust BORE-RS+GPU-RS+IO+NTSYNC / x86-64-v3)"
+        "Ringo Linux 7.4 v4 (linux-ringo / ThinLTO / Rust BORE-RS+GPU-RS+POWER-RS+IO+NTSYNC / x86-64-v3)"
     }
 
     pub fn initial_apps_summary(&self) -> &'static str {

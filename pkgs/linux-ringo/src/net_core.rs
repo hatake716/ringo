@@ -86,3 +86,49 @@ pub const fn classify_fq_band(
 
     clamped
 }
+
+/// v4 flow-aware `sch_fq` band classifier using per-flow EWMA packet size.
+///
+/// Preserves DSCP, `SO_PRIORITY`, and pure TCP ACK (`<= 96B`) protection verbatim,
+/// while preventing occasional small non-ACK tail segments inside a high-average
+/// bulk transfer flow (`flow_avg_len >= NET_BULK_MIN_BYTES`) from stealing band 0
+/// slots from truly interactive gaming/voice/compositor flows.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub const fn classify_fq_band_flow(
+    base_band: u8,
+    skb_len: u32,
+    flow_avg_len: u32,
+    is_udp: bool,
+    is_tcp: bool,
+    dscp: u8,
+    bore_score: u8,
+    in_task: bool,
+    cfg: &NetClassifierConfig,
+) -> u8 {
+    let clamped = if base_band > 2 { 2 } else { base_band };
+    if !cfg.enabled {
+        return clamped;
+    }
+    if dscp >= 46 {
+        return 0;
+    }
+    if dscp == 8 || dscp == 1 {
+        return 2;
+    }
+    if clamped != 1 {
+        return clamped;
+    }
+    if is_tcp && skb_len <= NET_TCP_ACK_MAX_BYTES {
+        return 0;
+    }
+    if flow_avg_len >= NET_BULK_MIN_BYTES {
+        if in_task && bore_score >= cfg.heavy_bore_min && skb_len >= NET_BULK_MIN_BYTES {
+            return 2;
+        }
+        return clamped;
+    }
+    classify_fq_band(
+        base_band, skb_len, is_udp, is_tcp, dscp, bore_score, in_task, cfg,
+    )
+}

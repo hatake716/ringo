@@ -1,20 +1,24 @@
-# Ringo 専用 Linux 7.4 カーネル v3 (`linux-ringo`, `7.4.0-ringo3`)
+# Ringo 専用 Linux 7.4 カーネル v4 (`linux-ringo`, `7.4.0-ringo4`)
 #
 # - ベース: Linux 7.4 (公式 mainline tarball)
-# - 特化目的: ゲームプレイ・デスクトップアプリケーションの低レイテンシ応答性
+# - 特化目的: ゲームプレイ・デスクトップアプリケーションの低レイテンシ応答性・高速起動・省電力化
 # - CPU 要件: Windows 11 対応 Intel (第 8 世代以降) / AMD (Zen+/Zen 2 以降) の
-#   x86-64-v3 ISA ベースラインに限定し、それ以前のハードウェア互換性を排除
+#   x86-64-v3 ISA ベースラインに限定し、ARM/SoC/DT 等の非 x86 要素とレガシー周辺機器を徹底排除
+# - 起動高速化: LZ4 カーネル圧縮・並列ページ初期化 (`DEFERRED_STRUCT_PAGE_INIT`)・
+#   ルート必須ドライバ built-in 化・GPU 非同期並列プローブ・重量デバッグ機構撤去・幽霊 UART 排除
 # - スケジューラ: BORE 7.2 を純 Rust 数学最適化で書き直したインカーネル実装
 #   (`kernel/sched/bore_core.rs` + `kernel/sched/bore_rs.rs`) を `CONFIG_RUST=y`
 #   で vmlinux へ直接組み込み (`kernel/sched/bore.c` は存在しない)
-# - GPU サブシステム (Ringo GPU-RS v3):
+# - GPU サブシステム (Ringo GPU-RS v4):
 #   - インカーネル純 Rust 実装 (`drivers/gpu/ringo_gpu_core.rs` + `drivers/gpu/ringo_gpu_rs.rs`)
-#     による 3 社世代アービタ・バックエンド調停・連続 Lipschitz BORE-GPU Fair スケジューラ
+#     による 3 社世代アービタ・バックエンド調停・32bit `IP_VERSION` 修正・非同期プローブ・連続 Lipschitz BORE-GPU Fair
 #   - AMD Radeon RX 7000 番台以降 (RDNA3 / GFX11・RDNA4 / GFX12+、レガシー DCE/GCN/Radeon 排除)
 #   - NVIDIA GeForce RTX 3000 番台以降 (Ampere / Ada / Blackwell、Linux 7.4 公式 Rust
 #     `nova-core`/`nova-drm` 有効化 + KMS 安全バックエンド調停)
 #   - Intel Arc 全機種 (`xe` 統一＋UMA/GuC 最適化) および Win11 世代 Intel 内蔵 GPU
 #     Gen9.5–12 (`i915` 優先度/RPS/LLC Ring/busywait/waitboost 最適化)
+# - 省電力/低遅延: POWER-RS v4 (`.reflect` 学習 + ブレークイーブン C-state + `NO_HZ_IDLE` tickless 復活)、
+#   NTSYNC-RS v4 (Ski-Rental 適応スピン)、NET-RS v4 (16-slot フロー EWMA 分類)
 {
   lib,
   fetchurl,
@@ -22,6 +26,7 @@
   runCommand,
   python3,
   llvmPackages,
+  lz4,
   fastDevBuild ? false,
   ...
 }@args:
@@ -29,7 +34,7 @@
 let
   version = "7.4.0";
   srcVersion = "7.4";
-  localVersion = "-ringo3";
+  localVersion = "-ringo4";
   modDirVersion = "${version}${localVersion}";
 
   src = fetchurl {
@@ -92,13 +97,14 @@ let
     PY
   '';
 in
-buildLinux (
+(buildLinux (
   (removeAttrs args [
     "runCommand"
     "python3"
     "fetchurl"
     "buildLinux"
     "llvmPackages"
+    "lz4"
     "fastDevBuild"
   ])
   // {
@@ -498,12 +504,356 @@ buildLinux (
       NET_VENDOR_XILINX = lib.mkForce (option no);
       NET_VENDOR_ZTE = lib.mkForce (option no);
       DINGHAI = lib.mkForce (option no);
+
+      ## ---- v4: 非 x86 (ARM / RISC-V / PowerPC / SoC / DeviceTree) 完全排除 -
+      OF = lib.mkForce no;
+      OF_OVERLAY = lib.mkForce (option no);
+
+      # ARM / モバイル MIPI ディスプレイ・非 PC DRM ブリッジ排除
+      # (DRM_PANEL / DRM_MIPI_DSI コアは i915 / xe が select するため維持)
+      DRM_MIPI_DBI = lib.mkForce (option no);
+      DRM_KOMEDA = lib.mkForce (option no);
+      DRM_ETNAVIV = lib.mkForce (option no);
+      DRM_ARCPGU = lib.mkForce (option no);
+      DRM_HISI_HIBMC = lib.mkForce (option no);
+      DRM_LOGICVC = lib.mkForce (option no);
+      DRM_GM12U320 = lib.mkForce (option no);
+      DRM_GUD = lib.mkForce (option no);
+      DRM_APPLETBDRM = lib.mkForce (option no);
+      DRM_CIRRUS_QEMU = lib.mkForce (option no);
+      DRM_MGAG200 = lib.mkForce (option no);
+      DRM_AST = lib.mkForce (option no);
+      DRM_I2C_ADV7511 = lib.mkForce (option no);
+      DRM_I2C_NXP_TDA998X = lib.mkForce (option no);
+      DRM_ANALOGIX_ANX6345 = lib.mkForce (option no);
+      DRM_ANALOGIX_ANX7625 = lib.mkForce (option no);
+      DRM_ANALOGIX_ANX78XX = lib.mkForce (option no);
+      DRM_CDNS_DSI = lib.mkForce (option no);
+      DRM_CDNS_MHDP8546 = lib.mkForce (option no);
+      DRM_CHIPONE_ICN6211 = lib.mkForce (option no);
+      DRM_CHRONTEL_CH7033 = lib.mkForce (option no);
+      DRM_ITE_IT6263 = lib.mkForce (option no);
+      DRM_ITE_IT6505 = lib.mkForce (option no);
+      DRM_ITE_IT66121 = lib.mkForce (option no);
+      DRM_LONTIUM_LT8713SX = lib.mkForce (option no);
+      DRM_LONTIUM_LT8912B = lib.mkForce (option no);
+      DRM_LONTIUM_LT9211 = lib.mkForce (option no);
+      DRM_LONTIUM_LT9611 = lib.mkForce (option no);
+      DRM_LONTIUM_LT9611UXC = lib.mkForce (option no);
+      DRM_LVDS_CODEC = lib.mkForce (option no);
+      DRM_MEGACHIPS_STDPXXXX_GE_B850V3_FW = lib.mkForce (option no);
+
+      # ARM / スマホ CSI-2 カメラセンサー・レンズ排除 (USB UVC カメラは維持)
+      VIDEO_CAMERA_SENSOR = lib.mkForce (option no);
+      VIDEO_CAMERA_LENS = lib.mkForce (option no);
+      V4L2_FLASH_LED_CLASS = lib.mkForce (option no);
+
+      # PC 標準 CMOS RTC を built-in 維持 (RTC_I2C_AND_SPI は非 prompt 既定値 y if I2C=y のため触らない)
+      RTC_DRV_CMOS = lib.mkForce yes;
+
+      # ARM / SoC 向けサブシステム・バス・FPGA・1-Wire・DSA スイッチ排除
+      SPMI = lib.mkForce no;
+      SLIMBUS = lib.mkForce no;
+      INTERCONNECT = lib.mkForce no;
+      REMOTEPROC = lib.mkForce no;
+      RPMSG_CHAR = lib.mkForce (option no);
+      RPMSG_CTRL = lib.mkForce (option no);
+      RPMSG_NS = lib.mkForce (option no);
+      RPMSG_MTK_SCP = lib.mkForce (option no);
+      RPMSG_QCOM_GLINK_RPM = lib.mkForce (option no);
+      RPMSG_QCOM_GLINK_SMEM = lib.mkForce (option no);
+      RPMSG_QCOM_SMD = lib.mkForce (option no);
+      RPMSG_VIRTIO = lib.mkForce (option no);
+      FPGA = lib.mkForce no;
+      HSI = lib.mkForce no;
+      GNSS = lib.mkForce no;
+      W1 = lib.mkForce no;
+      BATTERY_DS2780 = lib.mkForce (option no);
+      BATTERY_DS2781 = lib.mkForce (option no);
+      MOST = lib.mkForce no;
+      GREYBUS = lib.mkForce no;
+      COUNTER = lib.mkForce no;
+      NET_DSA = lib.mkForce no;
+      FSL_EDMA = lib.mkForce (option no);
+      QCOM_EMAC = lib.mkForce (option no);
+      QCOM_HIDMA = lib.mkForce (option no);
+      QCOM_HIDMA_MGMT = lib.mkForce (option no);
+      MTK_T7XX = lib.mkForce (option no);
+      MEDIATEK_GE_PHY = lib.mkForce (option no);
+      RENESAS_PHY = lib.mkForce (option no);
+      ROCKCHIP_PHY = lib.mkForce (option no);
+
+      # IBM PowerPC 専用 842 圧縮排除
+      CRYPTO_842 = lib.mkForce (option no);
+      "842_COMPRESS" = lib.mkForce (option no);
+      "842_DECOMPRESS" = lib.mkForce (option no);
+      ZRAM_BACKEND_842 = lib.mkForce (option no);
+
+      # Pre-Win11 古い Intel SoC pinctrl 排除
+      PINCTRL_BAYTRAIL = lib.mkForce (option no);
+      PINCTRL_CHERRYVIEW = lib.mkForce (option no);
+      PINCTRL_BROXTON = lib.mkForce (option no);
+      PINCTRL_GEMINILAKE = lib.mkForce (option no);
+      PINCTRL_DENVERTON = lib.mkForce (option no);
+      PINCTRL_SUNRISEPOINT = lib.mkForce (option no);
+
+      # ARM / 組込み向け SND_SOC プラットフォーム排除 (SOF / AMD / HDA / USB Audio は維持)
+      SND_SOC_ADI = lib.mkForce (option no);
+      SND_SOC_ATMEL_SSC = lib.mkForce (option no);
+      SND_SOC_BCM2835 = lib.mkForce (option no);
+      SND_SOC_FSL_ASRC = lib.mkForce (option no);
+      SND_SOC_FSL_SAI = lib.mkForce (option no);
+      SND_SOC_FSL_SSI = lib.mkForce (option no);
+      SND_SOC_FSL_SPDIF = lib.mkForce (option no);
+      SND_SOC_FSL_ESAI = lib.mkForce (option no);
+      SND_SOC_FSL_MICFIL = lib.mkForce (option no);
+      SND_SOC_FSL_EASRC = lib.mkForce (option no);
+      SND_SOC_HISILICON = lib.mkForce (option no);
+      SND_SOC_IMG = lib.mkForce (option no);
+      SND_SOC_MEDIATEK = lib.mkForce (option no);
+      SND_SOC_MESON = lib.mkForce (option no);
+      SND_SOC_QCOM = lib.mkForce (option no);
+      SND_SOC_ROCKCHIP = lib.mkForce (option no);
+      SND_SOC_SAMSUNG = lib.mkForce (option no);
+      SND_SOC_SUN4I_CODEC = lib.mkForce (option no);
+      SND_SOC_SUN8I_CODEC = lib.mkForce (option no);
+      SND_SOC_TEGRA = lib.mkForce (option no);
+      SND_SOC_TI_EDMA_PCM = lib.mkForce (option no);
+      SND_SOC_TI_SDMA_PCM = lib.mkForce (option no);
+      SND_SOC_XILINX_I2S = lib.mkForce (option no);
+      SND_SOC_XILINX_AUDIO_FORMATTER = lib.mkForce (option no);
+      SND_SOC_XILINX_SPDIF = lib.mkForce (option no);
+
+      ## ---- v4: 現代 PC レガシー周辺機器互換性のさらなる切断 ----------------
+      # 旧 SCSI テープ・チェンジャー・旧 HBA / FC / iSCSI 排除 (CDROM/BLK_DEV_SR は ISO/VM 用に維持)
+      CHR_DEV_ST = lib.mkForce no;
+      CHR_DEV_OSST = lib.mkForce (option no);
+      CHR_DEV_SCH = lib.mkForce no;
+      SCSI_3W_9XXX = lib.mkForce (option no);
+      SCSI_3W_SAS = lib.mkForce (option no);
+      SCSI_ACARD = lib.mkForce (option no);
+      SCSI_ADVANSYS = lib.mkForce (option no);
+      SCSI_AIC7XXX = lib.mkForce (option no);
+      AIC7XXX_DEBUG_ENABLE = lib.mkForce (option no);
+      SCSI_AIC79XX = lib.mkForce (option no);
+      AIC79XX_DEBUG_ENABLE = lib.mkForce (option no);
+      SCSI_AIC94XX = lib.mkForce (option no);
+      AIC94XX_DEBUG = lib.mkForce (option no);
+      SCSI_AM53C974 = lib.mkForce (option no);
+      SCSI_ARCMSR = lib.mkForce (option no);
+      SCSI_BFA_FC = lib.mkForce (option no);
+      SCSI_BNX2_ISCSI = lib.mkForce (option no);
+      SCSI_BNX2X_FCOE = lib.mkForce (option no);
+      SCSI_BUSLOGIC = lib.mkForce (option no);
+      SCSI_DC395x = lib.mkForce (option no);
+      SCSI_DMX3191D = lib.mkForce (option no);
+      SCSI_ESAS2R = lib.mkForce (option no);
+      SCSI_INITIO = lib.mkForce (option no);
+      SCSI_INIA100 = lib.mkForce (option no);
+      SCSI_IPR = lib.mkForce (option no);
+      SCSI_ISCI = lib.mkForce (option no);
+      SCSI_LPFC = lib.mkForce (option no);
+      SCSI_MVSAS = lib.mkForce (option no);
+      SCSI_MYLEX = lib.mkForce (option no);
+      SCSI_PM8001 = lib.mkForce (option no);
+      SCSI_QLA_FC = lib.mkForce (option no);
+      SCSI_QLA_ISCSI = lib.mkForce (option no);
+      SCSI_QLOGIC_1280 = lib.mkForce (option no);
+      SCSI_SNIC = lib.mkForce (option no);
+      SCSI_SYM53C8XX_2 = lib.mkForce (option no);
+      SCSI_WD719X = lib.mkForce (option no);
+      ATA_OVER_ETH = lib.mkForce (option no);
+      SATA_SIL24 = lib.mkForce (option no);
+      SATA_ACARD_AHCI = lib.mkForce (option no);
+
+      # レガシー PC スピーカー・シリアル・旧入力・音声合成器排除
+      PCSPKR_PLATFORM = lib.mkForce no;
+      INPUT_PCSPKR = lib.mkForce (option no);
+      SND_PCSP = lib.mkForce (option no);
+      SND_MPU401 = lib.mkForce (option no);
+      SND_MTPAV = lib.mkForce (option no);
+      SND_SERIAL_U16550 = lib.mkForce (option no);
+      SND_SERIAL_GENERIC = lib.mkForce (option no);
+      SERIAL_8250_NR_UARTS = lib.mkForce (freeform "4");
+      SERIAL_8250_RUNTIME_UARTS = lib.mkForce (freeform "0");
+      SERIAL_8250_EXTENDED = lib.mkForce no;
+      SERIAL_8250_MANY_PORTS = lib.mkForce (option no);
+      SERIAL_8250_RSA = lib.mkForce (option no);
+      SERIAL_8250_PCI = lib.mkForce (option no);
+      SERIAL_8250_EXAR = lib.mkForce (option no);
+      SERIAL_8250_MOXA_PCIE = lib.mkForce (option no);
+      SERIAL_8250_MEN_MCB = lib.mkForce (option no);
+      SERIAL_8250_PERICOM = lib.mkForce (option no);
+      SERIAL_8250_NI = lib.mkForce (option no);
+      SERIAL_8250_MID = lib.mkForce (option no);
+      SERIAL_8250_DFL = lib.mkForce (option no);
+      SERIAL_8250_KEBA = lib.mkForce (option no);
+      SERIAL_8250_PCI1XXXX = lib.mkForce (option no);
+      MOUSE_SERIAL = lib.mkForce (option no);
+      MOUSE_VSXXXAA = lib.mkForce (option no);
+      JOYSTICK_IFORCE_232 = lib.mkForce (option no);
+      TABLET_SERIAL_WACOM4 = lib.mkForce (option no);
+      SPEAKUP = lib.mkForce no;
+
+      # レガシー USB カメラ (GSPCA)・非 PC HCD・特殊雑貨ドライバ排除
+      USB_GSPCA = lib.mkForce no;
+      USB_ISP116X_HCD = lib.mkForce (option no);
+      USB_ISP1760 = lib.mkForce (option no);
+      USB_OXU210HP_HCD = lib.mkForce (option no);
+      USB_R8A66597_HCD = lib.mkForce (option no);
+      USB_MAX3421_HCD = lib.mkForce (option no);
+      USB_SL811_HCD = lib.mkForce (option no);
+      USB_CHIPIDEA = lib.mkForce (option no);
+      USB_FOT210_HCD = lib.mkForce (option no);
+      USB_EHCI_FSL = lib.mkForce (option no);
+      USB_EHCI_HCD_PLATFORM = lib.mkForce (option no);
+      USB_OHCI_HCD_PLATFORM = lib.mkForce (option no);
+      USB_ADUTUX = lib.mkForce (option no);
+      USB_EMI26 = lib.mkForce (option no);
+      USB_EMI62 = lib.mkForce (option no);
+      USB_RIO500 = lib.mkForce (option no);
+      USB_LEGOTOWER = lib.mkForce (option no);
+      USB_LCD = lib.mkForce (option no);
+      USB_LD = lib.mkForce (option no);
+      USB_CYPRESS_CY7C63 = lib.mkForce (option no);
+      USB_CYTHERM = lib.mkForce (option no);
+      USB_IDMOUSE = lib.mkForce (option no);
+      USB_FTDI_ELAN = lib.mkForce (option no);
+      USB_APPLEDISPLAY = lib.mkForce (option no);
+      USB_SISUSBVGA = lib.mkForce (option no);
+      USB_TRANCEVIBRATOR = lib.mkForce (option no);
+      USB_IOWARRIOR = lib.mkForce (option no);
+      USB_ISIGHTFW = lib.mkForce (option no);
+      USB_YUREX = lib.mkForce (option no);
+      USB_EZUSB_FX2 = lib.mkForce (option no);
+      USB_SERIAL_WHITEHEAT = lib.mkForce (option no);
+      USB_SERIAL_KEYSPAN_PDA = lib.mkForce (option no);
+      USB_SERIAL_KEYSPAN = lib.mkForce (option no);
+      USB_CHAOSKEY = lib.mkForce (option no);
+      USB_MDC800 = lib.mkForce (option no);
+      USB_MICROTEK = lib.mkForce (option no);
+      USB_ATM = lib.mkForce (option no);
+      USB_USS720 = lib.mkForce (option no);
+      USB_SEVSEG = lib.mkForce (option no);
+      USB_LINK_LAYER_TEST = lib.mkForce (option no);
+
+      # レガシー / 組込みネットワークプロトコル & サーバー専用機能排除
+      CAN = lib.mkForce no;
+      NFC = lib.mkForce no;
+      "6LOWPAN" = lib.mkForce no;
+      IEEE802154 = lib.mkForce no;
+      BT_6LOWPAN = lib.mkForce (option no);
+      X25 = lib.mkForce no;
+      LAPB = lib.mkForce no;
+      PHONET = lib.mkForce no;
+      RDS = lib.mkForce no;
+      TIPC = lib.mkForce no;
+      MCTP = lib.mkForce no;
+      BATMAN_ADV = lib.mkForce (option no);
+      HSR = lib.mkForce no;
+      DCB = lib.mkForce no;
+      WAN = lib.mkForce no;
+      SLIP = lib.mkForce (option no);
+      SLIP_COMPRESSED = lib.mkForce (option no);
+      SLIP_SMART = lib.mkForce (option no);
+      PLIP = lib.mkForce (option no);
+      EQUALIZER = lib.mkForce (option no);
+      NET_SB1000 = lib.mkForce (option no);
+      NET_FC = lib.mkForce (option no);
+      IP_VS = lib.mkForce no;
+      IP_VS_PROTO_TCP = lib.mkForce (option no);
+      IP_VS_PROTO_UDP = lib.mkForce (option no);
+      IP_VS_PROTO_ESP = lib.mkForce (option no);
+      IP_VS_PROTO_AH = lib.mkForce (option no);
+      IP_VS_IPV6 = lib.mkForce (option no);
+      NVME_TARGET = lib.mkForce no;
+      NVME_TARGET_PASSTHRU = lib.mkForce (option no);
+      NVME_TARGET_AUTH = lib.mkForce (option no);
+      NVME_TARGET_TCP_TLS = lib.mkForce (option no);
+      NITRO_ENCLAVES = lib.mkForce (option no);
+      ACRN_GUEST = lib.mkForce (option no);
+      JAILHOUSE_GUEST = lib.mkForce (option no);
+      VBOXGUEST = lib.mkForce (option no);
+      VBOXSF_FS = lib.mkForce (option no);
+
+      # レガシー / 非 PC ファイルシステム排除 (ext4/btrfs/xfs/f2fs/vfat/exfat/ntfs3/fuse/overlay/squashfs/cifs/nfs/9p/hfsplus は維持)
+      ADFS_FS = lib.mkForce (option no);
+      AFFS_FS = lib.mkForce (option no);
+      BEFS_FS = lib.mkForce (option no);
+      HPFS_FS = lib.mkForce (option no);
+      OMFS_FS = lib.mkForce (option no);
+      QNX4FS_FS = lib.mkForce (option no);
+      QNX6FS_FS = lib.mkForce (option no);
+      ORANGEFS_FS = lib.mkForce (option no);
+      CODA_FS = lib.mkForce (option no);
+      ZONEFS_FS = lib.mkForce (option no);
+      MSDOS_FS = lib.mkForce (option no);
+      EXT2_FS = lib.mkForce no;
+      EXT2_FS_XATTR = lib.mkForce (option no);
+      EXT2_FS_POSIX_ACL = lib.mkForce (option no);
+      EXT2_FS_SECURITY = lib.mkForce (option no);
+      NTFS_FS = lib.mkForce no;
+      NTFS_FS_POSIX_ACL = lib.mkForce (option no);
+      NTFS_FS_WOF_COMPRESSION = lib.mkForce (option no);
+
+      ## ---- v4: 起動高速化・性能改善・省電力化 ------------------------------
+      # 情報理論的ロード＋展開時間最小化: ZSTD より ~4x 高速な LZ4 bzImage 展開
+      KERNEL_ZSTD = lib.mkForce no;
+      KERNEL_LZ4 = lib.mkForce yes;
+      RD_BZIP2 = lib.mkForce no;
+      RD_LZMA = lib.mkForce no;
+      RD_LZO = lib.mkForce no;
+
+      # Amdahl 並列メモリ初期化 & ルート必須ドライバ built-in 化 (クリティカルパス短縮)
+      DEFERRED_STRUCT_PAGE_INIT = lib.mkForce yes;
+      NVME_CORE = lib.mkForce yes;
+      NVME_AUTH = lib.mkForce yes;
+      BLK_DEV_NVME = lib.mkForce yes;
+      EXT4_FS = lib.mkForce yes;
+      EXT4_USE_FOR_EXT2 = lib.mkForce yes;
+      USB_XHCI_HCD = lib.mkForce yes;
+      USB_XHCI_PCI = lib.mkForce yes;
+
+      # 常時デバッグ・プロファイリングオーバーヘッド除去
+      MEM_ALLOC_PROFILING = lib.mkForce no;
+      MEM_ALLOC_PROFILING_ENABLED_BY_DEFAULT = lib.mkForce (option no);
+      PAGE_POISONING = lib.mkForce no;
+      PM_DEBUG = lib.mkForce no;
+      PM_ADVANCED_DEBUG = lib.mkForce (option no);
+      PM_SLEEP_DEBUG = lib.mkForce (option no);
+      PM_TRACE = lib.mkForce (option no);
+      PM_TRACE_RTC = lib.mkForce (option no);
+      DYNAMIC_DEBUG = lib.mkForce no;
+      SCHEDSTATS = lib.mkForce no;
+      FUNCTION_PROFILER = lib.mkForce no;
+      PRINTK_INDEX = lib.mkForce no;
+      SUNRPC_DEBUG = lib.mkForce (option no);
+      CRASH_DUMP = lib.mkForce no;
+      PROC_VMCORE = lib.mkForce (option no);
+      KEXEC_HANDOVER = lib.mkForce (option no);
+      KEXEC_HANDOVER_DEBUGFS = lib.mkForce (option no);
+      DEBUG_MEMORY_INIT = lib.mkForce no;
+      PNP_DEBUG_MESSAGES = lib.mkForce (option no);
+      SCSI_MVSAS_DEBUG = lib.mkForce (option no);
+      SCSI_IPR_TRACE = lib.mkForce (option no);
+      SCSI_IPR_DUMP = lib.mkForce (option no);
+      CIFS_DEBUG = lib.mkForce (option no);
+      NETCONSOLE = lib.mkForce (option no);
+      NETCONSOLE_DYNAMIC = lib.mkForce (option no);
+
+      # 省電力デフォルト最適化 (VFIO/SP disablePcieAspm 時は cmdline pcie_aspm=off が優先)
+      WQ_POWER_EFFICIENT_DEFAULT = lib.mkForce yes;
+      PCIEASPM_DEFAULT = lib.mkForce (option no);
+      PCIEASPM_POWERSAVE = lib.mkForce yes;
+      SND_HDA_POWER_SAVE_DEFAULT = lib.mkForce (freeform "1");
     };
 
     extraMeta = {
-      description = "Ringo dedicated Linux 7.4 kernel v3 (Win11 x86-64-v3, math-optimized pure Rust BORE-RS + continuous BORE-GPU + Intel iGPU i915/xe/HWP Pareto TDP + Radeon RX 7000+ + GeForce RTX 3000+ Nova Rust)";
+      description = "Ringo dedicated Linux 7.4 kernel v4 (Win11 x86-64-v3, non-x86/legacy pruned, LZ4+deferred-init fast boot, MAD-Kalman BORE-RS, IP_VERSION-fixed GPU-RS + async probe, tickless EDP POWER-RS, Ski-Rental NTSYNC-RS, flow-EWMA NET-RS)";
       branch = "7.4";
       platforms = [ "x86_64-linux" ];
     };
   }
-)
+)).overrideAttrs (old: {
+  nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ lz4 ];
+})

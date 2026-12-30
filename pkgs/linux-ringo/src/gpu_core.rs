@@ -17,7 +17,7 @@
 // (`drivers/gpu/ringo_gpu_rs.rs`) and the host unit-test crate (`pkgs/linux-ringo`).
 
 /// Version identifier reported in dmesg and `/proc/ringo_gpu`.
-pub const RINGO_GPU_VERSION: &str = "3.0.0-ringo3";
+pub const RINGO_GPU_VERSION: &str = "4.0.0-ringo4";
 
 /// Program banner reported on boot.
 pub const RINGO_GPU_PROGNAME: &str = "Ringo GPU-RS Hybrid Driver & BORE-GPU Scheduler";
@@ -524,27 +524,31 @@ impl ProbeDecision {
 // ============================================================================
 
 /// Extracts the major version from Linux `amdgpu`'s `IP_VERSION(maj, min, rev)`.
+///
+/// In Linux 7.4 `amdgpu_ip.h`: `IP_VERSION_FULL(mj, mn, rv, var, srev)` places
+/// `major` in bits `31:24`, `minor` in `23:16`, `rev` in `15:8`, and variant/subrev
+/// in `7:0` (e.g. Navi 32 / RX 7800 XT GC IP 11.0.3 is `0x0b000300`).
 #[inline]
 pub const fn amd_ip_major(ip_ver: u32) -> u8 {
-    ((ip_ver >> 16) & 0xff) as u8
+    ((ip_ver >> 24) & 0xff) as u8
 }
 
 /// Extracts the minor version from Linux `amdgpu`'s `IP_VERSION(maj, min, rev)`.
 #[inline]
 pub const fn amd_ip_minor(ip_ver: u32) -> u8 {
-    ((ip_ver >> 8) & 0xff) as u8
+    ((ip_ver >> 16) & 0xff) as u8
 }
 
 /// Extracts the revision from Linux `amdgpu`'s `IP_VERSION(maj, min, rev)`.
 #[inline]
 pub const fn amd_ip_rev(ip_ver: u32) -> u8 {
-    (ip_ver & 0xff) as u8
+    ((ip_ver >> 8) & 0xff) as u8
 }
 
-/// Builds a Linux `amdgpu` `IP_VERSION(major, minor, rev)` packed `u32`.
+/// Builds a Linux 7.4 `amdgpu` `IP_VERSION(major, minor, rev)` packed `u32`.
 #[inline]
 pub const fn amd_ip_version(major: u8, minor: u8, rev: u8) -> u32 {
-    ((major as u32) << 16) | ((minor as u32) << 8) | (rev as u32)
+    ((major as u32) << 24) | ((minor as u32) << 16) | ((rev as u32) << 8)
 }
 
 /// Pre-discovery ASIC check in `amdgpu_pci_probe()`.

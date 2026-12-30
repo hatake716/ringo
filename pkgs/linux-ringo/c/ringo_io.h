@@ -4,7 +4,7 @@
 
 #include <linux/types.h>
 
-#define RINGO_IO_VERSION		"2.0.0-ringo3"
+#define RINGO_IO_VERSION		"3.0.0-ringo4"
 #define BORE_IO_NUM_DOMAINS		5
 #define BORE_IO_LATENCY_BUCKETS		8
 

@@ -12,7 +12,7 @@ struct sched_class;
 
 #define SCHED_BORE_AUTHOR   "Masahito Suzuki"
 #define SCHED_BORE_PROGNAME "Ringo BORE-RS CPU Scheduler"
-#define SCHED_BORE_VERSION  "7.2.0-ringo3"
+#define SCHED_BORE_VERSION  "7.2.0-ringo4"
 
 /*
  * Constants exposed cleanly to Rust via bindgen (macros with casts/shifts

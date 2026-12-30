@@ -28,22 +28,32 @@ const PERCPU_SLOTS: usize = 256;
 #[repr(align(64))]
 struct PerCpuPowerState {
     last_interactive_ns: AtomicU64,
+    idle_ewma_ns: AtomicU64,
+    short_idle_q8: AtomicU32,
     cstate_clamps: AtomicU64,
     pstate_boosts: AtomicU64,
     intel_pstate_boosts: AtomicU64,
     intel_igpu_tdp_balances: AtomicU64,
     interactive_events: AtomicU64,
+    ticks_stopped: AtomicU64,
+    ticks_kept: AtomicU64,
+    deep_idle_entries: AtomicU64,
 }
 
 impl PerCpuPowerState {
     const fn new() -> Self {
         Self {
             last_interactive_ns: AtomicU64::new(0),
+            idle_ewma_ns: AtomicU64::new(0),
+            short_idle_q8: AtomicU32::new(0),
             cstate_clamps: AtomicU64::new(0),
             pstate_boosts: AtomicU64::new(0),
             intel_pstate_boosts: AtomicU64::new(0),
             intel_igpu_tdp_balances: AtomicU64::new(0),
             interactive_events: AtomicU64::new(0),
+            ticks_stopped: AtomicU64::new(0),
+            ticks_kept: AtomicU64::new(0),
+            deep_idle_entries: AtomicU64::new(0),
         }
     }
 }
@@ -123,7 +133,119 @@ pub unsafe extern "C" fn ringo_power_rs_clamp_latency(
     eff
 }
 
-/// Applies interactive performance floor boost inside `amd_pstate_adjust_perf()`.
+/// Selects optimal C-state and tickless (`NO_HZ_IDLE`) decision using v4 EDP break-even math.
+///
+/// # Safety
+///
+/// `states` must point to `state_count` valid `ringo_cstate_desc` entries and
+/// `stop_tick_out` must be null or a valid writable `bool` pointer.
+#[export]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ringo_power_rs_select_state(
+    cpu: u32,
+    states: *const bindings::ringo_cstate_desc,
+    state_count: u32,
+    orig_lat_ns: i64,
+    sleep_len_ns: i64,
+    delta_tick_ns: i64,
+    tick_nsec: i64,
+    tick_stopped: bool,
+    now_ns: u64,
+    stop_tick_out: *mut bool,
+) -> u32 {
+    if states.is_null() || state_count == 0 {
+        if !stop_tick_out.is_null() {
+            // SAFETY: Caller guarantees non-null writable pointer.
+            unsafe { *stop_tick_out = false };
+        }
+        return 0;
+    }
+
+    let n = (state_count as usize).min(MAX_CPUIDLE_STATES);
+    let mut local = [CStateDesc::empty(); MAX_CPUIDLE_STATES];
+    let mut i = 0usize;
+    while i < n {
+        // SAFETY: Caller guarantees `states` holds `state_count` valid entries.
+        let s = unsafe { &*states.add(i) };
+        local[i] = CStateDesc {
+            exit_latency_ns: s.exit_latency_ns,
+            target_residency_ns: s.target_residency_ns,
+            flags: s.flags,
+        };
+        i += 1;
+    }
+
+    let slot = cpu_slot(cpu);
+    let enabled = ringo_power_enable.load(Ordering::Relaxed) != 0;
+    let last_cpu = slot.last_interactive_ns.load(Ordering::Relaxed);
+    let last_gpu = LAST_GPU_INTERACTIVE_NS.load(Ordering::Relaxed);
+    let hold_us = ringo_power_hold_us.load(Ordering::Relaxed);
+    let gpu_hold_us = hold_us.saturating_mul(2).max(DEFAULT_POWER_GPU_HOLD_US);
+    let tier = calc_interactive_decay_tier(now_ns, last_cpu, last_gpu, hold_us, gpu_hold_us);
+    let idle_ewma = slot.idle_ewma_ns.load(Ordering::Relaxed);
+    let short_q8 = slot.short_idle_q8.load(Ordering::Relaxed) as u16;
+
+    let (chosen, should_stop, clamped) = select_cstate_edp(
+        &local[..n],
+        orig_lat_ns,
+        enabled,
+        tier,
+        ringo_power_cstate_lat_us.load(Ordering::Relaxed),
+        sleep_len_ns,
+        delta_tick_ns,
+        tick_nsec,
+        tick_stopped,
+        idle_ewma,
+        short_q8,
+    );
+
+    if clamped {
+        let c = slot.cstate_clamps.load(Ordering::Relaxed);
+        slot.cstate_clamps.store(c.wrapping_add(1), Ordering::Relaxed);
+    }
+    if should_stop {
+        let ts = slot.ticks_stopped.load(Ordering::Relaxed);
+        slot.ticks_stopped.store(ts.wrapping_add(1), Ordering::Relaxed);
+    } else {
+        let tk = slot.ticks_kept.load(Ordering::Relaxed);
+        slot.ticks_kept.store(tk.wrapping_add(1), Ordering::Relaxed);
+    }
+    if chosen > 0 && local[chosen].exit_latency_ns >= 10_000 {
+        let d = slot.deep_idle_entries.load(Ordering::Relaxed);
+        slot.deep_idle_entries.store(d.wrapping_add(1), Ordering::Relaxed);
+    }
+
+    if !stop_tick_out.is_null() {
+        // SAFETY: Caller guarantees non-null writable pointer.
+        unsafe { *stop_tick_out = should_stop };
+    }
+    chosen as u32
+}
+
+/// Updates per-CPU idle-duration EWMA and sub-tick non-timer intercept ratio.
+///
+/// # Safety
+///
+/// Always safe to call.
+#[export]
+pub unsafe extern "C" fn ringo_power_rs_reflect(
+    cpu: u32,
+    measured_ns: u64,
+    non_timer_wakeup: bool,
+    tick_nsec: u64,
+) {
+    let slot = cpu_slot(cpu);
+    let prev_idle = slot.idle_ewma_ns.load(Ordering::Relaxed);
+    let prev_short = slot.short_idle_q8.load(Ordering::Relaxed) as u16;
+    let was_short = non_timer_wakeup && measured_ns < tick_nsec;
+    let (next_idle, next_short) =
+        update_idle_ewma(prev_idle, measured_ns, prev_short, was_short);
+    slot.idle_ewma_ns.store(next_idle, Ordering::Relaxed);
+    slot.short_idle_q8.store(u32::from(next_short), Ordering::Relaxed);
+}
+
+/// Applies interactive performance floor boost inside `amd_pstate_adjust_perf()`
+/// with v4 convex-power tiered decay.
 ///
 /// # Safety
 ///
@@ -149,7 +271,7 @@ pub unsafe extern "C" fn ringo_power_rs_adjust_perf(
     let last_cpu = slot.last_interactive_ns.load(Ordering::Relaxed);
     let last_gpu = LAST_GPU_INTERACTIVE_NS.load(Ordering::Relaxed);
     let hold_us = ringo_power_hold_us.load(Ordering::Relaxed);
-    let active = is_interactive_window_active(
+    let tier = calc_interactive_decay_tier(
         now_ns,
         last_cpu,
         last_gpu,
@@ -158,14 +280,14 @@ pub unsafe extern "C" fn ringo_power_rs_adjust_perf(
     );
     // SAFETY: Caller guarantees non-null writable pointers.
     let (cur_min, cur_des) = unsafe { (*min_perf, *des_perf) };
-    let (new_min, new_des, boosted) = calc_pstate_interactive_perf(
+    let (new_min, new_des, boosted) = calc_pstate_interactive_perf_tiered(
         cur_min,
         cur_des,
         max_perf,
         min_limit,
         cap_perf,
         enabled,
-        active,
+        tier,
         ringo_power_pstate_boost_pct.load(Ordering::Relaxed),
     );
     if boosted {
@@ -281,6 +403,9 @@ pub unsafe extern "C" fn ringo_power_rs_get_stats(out: *mut bindings::ringo_powe
         intel_igpu_tdp_balances: 0,
         interactive_events: 0,
         gpu_interactive_events: GPU_INTERACTIVE_EVENTS.load(Ordering::Relaxed),
+        ticks_stopped: 0,
+        ticks_kept: 0,
+        deep_idle_entries: 0,
     };
     for slot in &PERCPU_POWER {
         s.cstate_clamps = s
@@ -298,6 +423,15 @@ pub unsafe extern "C" fn ringo_power_rs_get_stats(out: *mut bindings::ringo_powe
         s.interactive_events = s
             .interactive_events
             .wrapping_add(slot.interactive_events.load(Ordering::Relaxed));
+        s.ticks_stopped = s
+            .ticks_stopped
+            .wrapping_add(slot.ticks_stopped.load(Ordering::Relaxed));
+        s.ticks_kept = s
+            .ticks_kept
+            .wrapping_add(slot.ticks_kept.load(Ordering::Relaxed));
+        s.deep_idle_entries = s
+            .deep_idle_entries
+            .wrapping_add(slot.deep_idle_entries.load(Ordering::Relaxed));
     }
     // SAFETY: `out` is non-null and writable per caller contract.
     unsafe { *out = s };
