@@ -70,6 +70,19 @@ lib.mkIf sp.features.extraStorage {
     raid456 = lib.mkForce false;
   };
   boot.kernelModules = raidModules;
+  # Stage-2 udev による ahci の即時ロードを抑止し、vfat/r8169 等が
+  # ata1..ata6 のグローバル async domain 完了を待つ 2.6 秒のストールを防ぐ。
+  boot.blacklistedKernelModules = lib.mkIf stCfg.deferAhciToStage2 [ "ahci" ];
+
+  systemd.services.ringo-ahci-deferred = lib.mkIf stCfg.deferAhciToStage2 {
+    description = "Deferred AHCI SATA controller probe after boot critical path";
+    wantedBy = [ "graphical.target" ];
+    after = [ "local-fs.target" "NetworkManager.service" "greetd.service" ];
+    serviceConfig = {
+      Type = "simple";
+      ExecStart = "${pkgs.kmod}/bin/modprobe ahci";
+    };
+  };
 
   boot.supportedFilesystems = lib.optionals stCfg.enableNtfsExfatSupport [ "ntfs" "exfat" ];
 

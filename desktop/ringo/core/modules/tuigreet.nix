@@ -377,6 +377,15 @@ in
     '';
   };
 
+  # greetd が systemd-user-sessions 経由で NetworkManager (network.target) の完了を
+  # 待たないようにし、ログイン画面の表示を早める。
+  systemd.services.systemd-user-sessions.unitConfig.After = [
+    ""
+    "remote-fs.target"
+    "nss-user-lookup.target"
+    "home.mount"
+  ];
+
   systemd.services.ringo-tuigreet-theme-sync = {
     description = "Sync active Ringo accent color to greetd VT palette, fastfetch logo, and Plymouth logo";
     after = [ "local-fs.target" ];

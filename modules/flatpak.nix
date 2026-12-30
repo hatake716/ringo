@@ -383,6 +383,27 @@ in
 
     environment.systemPackages = [ ringoFlatpakApply ];
 
+    # 起動・ログイン直後の同期負荷を避け、遅延タイマーと宣言ファイル変更検知で実行する。
+    # (ringo-software からの明示 start や日次 update タイマー、activation は維持)
+    systemd.services.flatpak-managed-install.wantedBy = lib.mkForce [ ];
+    systemd.timers.flatpak-managed-install-boot = {
+      description = "Deferred system Flatpak declarative sync after boot";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "30s";
+        AccuracySec = "5s";
+        Unit = "flatpak-managed-install.service";
+      };
+    };
+    systemd.paths.flatpak-managed-install-declared = {
+      description = "Watch declarative system Flatpak manifest changes";
+      wantedBy = [ "multi-user.target" ];
+      pathConfig = {
+        PathChanged = "/etc/ringo/flatpak-declared.json";
+        Unit = "flatpak-managed-install.service";
+      };
+    };
+
     # 大容量 Flatpak アプリの宣言的インストール中に既定の 5 分タイムアウトで中断しないよう延長する。
     systemd.services."home-manager-${ringoInstall.userName}".serviceConfig.TimeoutStartSec =
       lib.mkForce "30m";
@@ -408,6 +429,17 @@ in
           before = [ ];
           data = "run ${renderNodeSetup}";
         };
+
+      systemd.user.services.flatpak-managed-install.Install.WantedBy = lib.mkForce [ ];
+      systemd.user.timers.flatpak-managed-install-login = {
+        Unit.Description = "Deferred user Flatpak declarative sync after login";
+        Timer = {
+          OnStartupSec = "30s";
+          AccuracySec = "5s";
+          Unit = "flatpak-managed-install.service";
+        };
+        Install.WantedBy = [ "timers.target" ];
+      };
     };
   };
 }

@@ -68,6 +68,20 @@ in
 
   services.fstrim.enable = true;
 
+  ## ---- man-db 更新の遅延実行 -----------------------------------------------
+  # 起動クリティカルパス上の大量 I/O (約 1.8s / 174 MiB) を避けるためタイマー起動へ移行する。
+  systemd.services.mandb.wantedBy = lib.mkForce [ ];
+  systemd.timers.mandb = {
+    description = "Periodic man-db cache update";
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnBootSec = "3min";
+      OnUnitActiveSec = "1d";
+      AccuracySec = "1min";
+      Unit = "mandb.service";
+    };
+  };
+
   ## ---- ログとクラッシュダンプの上限 ----------------------------------------
 
   services.journald.settings.Journal = {

@@ -80,8 +80,7 @@ lib.mkIf (sp.features.peripheralsAndCooling && (pCfg.fanStudioEnable || sensorMo
         ++ lib.optionals (!useCustomProfileFile && hasProfileArg) [ builtinProfileFile ];
 
       serviceConfig = {
-        Type = "notify";
-        NotifyAccess = "main";
+        Type = "exec";
         ExecStart = "${startScript}";
         ExecStopPost = "${package}/bin/fan-studio-daemon --limits-file /etc/fan-studio/limits.json --recover";
         Restart = "on-failure";

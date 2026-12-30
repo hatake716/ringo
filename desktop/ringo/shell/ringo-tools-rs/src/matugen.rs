@@ -2429,6 +2429,123 @@ fn kde_overlay_keys(ini: &mut IniText, generated_ini: &IniText) {
     }
 }
 
+fn is_icon_theme_installed(active_icon: &str, data_root: &Path, host_data: &Path) -> bool {
+    data_root
+        .join("icons")
+        .join(active_icon)
+        .join("index.theme")
+        .is_file()
+        || host_data
+            .join("icons")
+            .join(active_icon)
+            .join("index.theme")
+            .is_file()
+}
+
+fn can_sync_multicolor_icon_direct(
+    conf: &Path,
+    section: &str,
+    key: &str,
+    active_icon: &str,
+    data_root: &Path,
+    host_data: &Path,
+) -> bool {
+    if !is_icon_theme_installed(active_icon, data_root, host_data) {
+        return false;
+    }
+    let Ok(ini) = read_ini(conf) else {
+        return false;
+    };
+    let Some(cur) = ini.get(Some(section), key) else {
+        return false;
+    };
+    if cur == active_icon {
+        return true;
+    }
+    let base_cur = ringo_common::icon_style::strip_pixel_art_wrapper(&cur);
+    crate::accent_icons::is_managed_static(base_cur)
+        || base_cur == "Ringo-Icons-Light"
+        || base_cur == "Ringo-Icons-Dark"
+}
+
+fn try_sync_multicolor_icon_direct(
+    conf: &Path,
+    section: &str,
+    key: &str,
+    active_icon: &str,
+    data_root: &Path,
+    host_data: &Path,
+    result: &mut ApplyResult,
+) -> bool {
+    if !is_icon_theme_installed(active_icon, data_root, host_data) {
+        return false;
+    }
+    let Ok(ini) = read_ini(conf) else {
+        return false;
+    };
+    let Some(cur) = ini.get(Some(section), key) else {
+        return false;
+    };
+    if cur == active_icon {
+        return true;
+    }
+    let base_cur = ringo_common::icon_style::strip_pixel_art_wrapper(&cur);
+    if crate::accent_icons::is_managed_static(base_cur)
+        || base_cur == "Ringo-Icons-Light"
+        || base_cur == "Ringo-Icons-Dark"
+    {
+        edit_file(conf, "qt", result, |ini| {
+            ini.set(Some(section), key, active_icon);
+        });
+        return true;
+    }
+    false
+}
+
+fn sync_multicolor_config_icons(
+    conf: &Path,
+    section: &str,
+    key: &str,
+    data_root: &Path,
+    p: &RootEditParams<'_>,
+    result: &mut ApplyResult,
+) {
+    if try_sync_multicolor_icon_direct(
+        conf,
+        section,
+        key,
+        p.active_icon,
+        data_root,
+        p.host_data,
+        result,
+    ) {
+        return;
+    }
+    let pc_before = result.problems;
+    edit_config_icons(
+        p.root_path,
+        p.manifest,
+        p.closest_native,
+        p.mode,
+        data_root,
+        conf,
+        section,
+        key,
+        result,
+    );
+    if result.problems == pc_before {
+        apply_matugen_icon_theme_if_managed(
+            conf,
+            section,
+            key,
+            p.active_icon,
+            data_root,
+            p.host_data,
+            result,
+        );
+    }
+}
+
 fn apply_matugen_icon_theme_if_managed(
     conf: &Path,
     section: &str,
@@ -2438,17 +2555,7 @@ fn apply_matugen_icon_theme_if_managed(
     host_data: &Path,
     result: &mut ApplyResult,
 ) {
-    let installed = data_root
-        .join("icons")
-        .join(active_icon)
-        .join("index.theme")
-        .is_file()
-        || host_data
-            .join("icons")
-            .join(active_icon)
-            .join("index.theme")
-            .is_file();
-    if !installed {
+    if !is_icon_theme_installed(active_icon, data_root, host_data) {
         return;
     }
     edit_file(conf, "qt", result, |ini| {
@@ -2749,6 +2856,14 @@ fn apply_multicolor_root_configs(
         if qt_ready {
             let conf = cfg_root.join(qt_name).join(format!("{qt_name}.conf"));
             if p.icon_ok {
+                let icon_direct = can_sync_multicolor_icon_direct(
+                    &conf,
+                    "Appearance",
+                    "icon_theme",
+                    p.active_icon,
+                    data_root,
+                    p.host_data,
+                );
                 let decorated = crate::accent_icons::decorate_spec(
                     qtct_spec(),
                     p.root_path.to_path_buf(),
@@ -2758,33 +2873,19 @@ fn apply_multicolor_root_configs(
                     data_root.to_path_buf(),
                     "Appearance",
                     "icon_theme",
-                    true,
+                    !icon_direct,
                 );
                 let pc_before = result.problems;
                 edit_restorable(&conf, "qt", &decorated, p.mode, p.store, true, result);
                 if result.problems == pc_before {
-                    edit_config_icons(
-                        p.root_path,
-                        p.manifest,
-                        p.closest_native,
-                        p.mode,
-                        data_root,
+                    sync_multicolor_config_icons(
                         &conf,
                         "Appearance",
                         "icon_theme",
+                        data_root,
+                        p,
                         result,
                     );
-                    if result.problems == pc_before {
-                        apply_matugen_icon_theme_if_managed(
-                            &conf,
-                            "Appearance",
-                            "icon_theme",
-                            p.active_icon,
-                            data_root,
-                            p.host_data,
-                            result,
-                        );
-                    }
                 }
             }
             let pal_str = colors_dir.join(&active_fname).to_string_lossy().into_owned();
@@ -2820,6 +2921,15 @@ fn apply_multicolor_root_configs(
     {
         if let Ok(generated_ini) = read_ini(&active_kde_path) {
             let base_spec = kdeglobals_spec(p.light_kde_res.clone());
+            let icon_direct = p.icon_ok
+                && can_sync_multicolor_icon_direct(
+                    &kg,
+                    "Icons",
+                    "Theme",
+                    p.active_icon,
+                    data_root,
+                    p.host_data,
+                );
             let decorated = crate::accent_icons::decorate_spec(
                 base_spec,
                 p.root_path.to_path_buf(),
@@ -2829,18 +2939,34 @@ fn apply_multicolor_root_configs(
                 data_root.to_path_buf(),
                 "Icons",
                 "Theme",
-                p.icon_ok,
+                p.icon_ok && !icon_direct,
             );
             let pc_before = result.problems;
             if p.mode == "light" {
                 if let Ok(cur_ini) = read_ini(&kg) {
                     let cur = cur_ini.get(Some("General"), "ColorScheme").unwrap_or_default();
                     if !cur.starts_with("RingoAccentLight-") {
-                        edit_restorable(&kg, "qt", &decorated, p.mode, p.store, p.icon_ok, result);
+                        edit_restorable(
+                            &kg,
+                            "qt",
+                            &decorated,
+                            p.mode,
+                            p.store,
+                            p.icon_ok,
+                            result,
+                        );
                     }
                 }
             } else {
-                edit_restorable(&kg, "qt", &decorated, p.mode, p.store, p.icon_ok, result);
+                edit_restorable(
+                    &kg,
+                    "qt",
+                    &decorated,
+                    p.mode,
+                    p.store,
+                    p.icon_ok,
+                    result,
+                );
             }
 
             edit_file(&kg, "qt", result, |ini| {
@@ -2851,28 +2977,14 @@ fn apply_multicolor_root_configs(
             });
 
             if p.icon_ok && result.problems == pc_before {
-                edit_config_icons(
-                    p.root_path,
-                    p.manifest,
-                    p.closest_native,
-                    p.mode,
-                    data_root,
+                sync_multicolor_config_icons(
                     &kg,
                     "Icons",
                     "Theme",
+                    data_root,
+                    p,
                     result,
                 );
-                if result.problems == pc_before {
-                    apply_matugen_icon_theme_if_managed(
-                        &kg,
-                        "Icons",
-                        "Theme",
-                        p.active_icon,
-                        data_root,
-                        p.host_data,
-                        result,
-                    );
-                }
             }
         }
     }
@@ -3567,6 +3679,77 @@ mod tests {
             &mut res,
         );
         assert!(fs::read_to_string(&managed_conf).unwrap().contains(&format!("icon_theme={mat_icon}")));
+        assert!(fs::read_to_string(&custom_conf).unwrap().contains("icon_theme=Papirus"));
+    }
+
+    #[test]
+    fn direct_multicolor_icon_sync_is_idempotent_and_skips_custom() {
+        let td = tempfile::tempdir().unwrap();
+        let data = td.path().join("data");
+        let mat_icon = "Ringo-Light-matugen-a2447d98";
+        fs::create_dir_all(data.join("icons").join(mat_icon)).unwrap();
+        fs::write(data.join("icons").join(mat_icon).join("index.theme"), "[Icon Theme]\n").unwrap();
+
+        let managed_conf = td.path().join("managed.conf");
+        fs::write(&managed_conf, "[Appearance]\nicon_theme=Ringo-Light-teal\n").unwrap();
+        let custom_conf = td.path().join("custom.conf");
+        fs::write(&custom_conf, "[Appearance]\nicon_theme=Papirus\n").unwrap();
+
+        // First pass updates managed static theme directly to active matugen theme.
+        let mut res1 = ApplyResult::default();
+        assert!(try_sync_multicolor_icon_direct(
+            &managed_conf,
+            "Appearance",
+            "icon_theme",
+            mat_icon,
+            &data,
+            &data,
+            &mut res1,
+        ));
+        assert_eq!(res1.changed.len(), 1);
+        assert!(fs::read_to_string(&managed_conf).unwrap().contains(&format!("icon_theme={mat_icon}")));
+
+        // Second pass is a no-op with zero file rewrites.
+        let mut res2 = ApplyResult::default();
+        assert!(can_sync_multicolor_icon_direct(
+            &managed_conf,
+            "Appearance",
+            "icon_theme",
+            mat_icon,
+            &data,
+            &data,
+        ));
+        assert!(try_sync_multicolor_icon_direct(
+            &managed_conf,
+            "Appearance",
+            "icon_theme",
+            mat_icon,
+            &data,
+            &data,
+            &mut res2,
+        ));
+        assert!(res2.changed.is_empty());
+
+        // Custom icon theme is untouched and not claimed by the direct path.
+        let mut res_custom = ApplyResult::default();
+        assert!(!can_sync_multicolor_icon_direct(
+            &custom_conf,
+            "Appearance",
+            "icon_theme",
+            mat_icon,
+            &data,
+            &data,
+        ));
+        assert!(!try_sync_multicolor_icon_direct(
+            &custom_conf,
+            "Appearance",
+            "icon_theme",
+            mat_icon,
+            &data,
+            &data,
+            &mut res_custom,
+        ));
+        assert!(res_custom.changed.is_empty());
         assert!(fs::read_to_string(&custom_conf).unwrap().contains("icon_theme=Papirus"));
     }
 

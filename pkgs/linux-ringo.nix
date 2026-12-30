@@ -158,6 +158,10 @@ in
         name = "ringo-net-rs";
         patch = ./linux-ringo/patches/0009-ringo-net-rs.patch;
       }
+      {
+        name = "ringo-fast-module-ftrace-and-btrtl-fix";
+        patch = ./linux-ringo/patches/0010-ringo-fast-module-ftrace-and-btrtl-fix.patch;
+      }
     ];
 
     structuredExtraConfig = with lib.kernel; {
@@ -813,6 +817,10 @@ in
       EXT4_USE_FOR_EXT2 = lib.mkForce yes;
       USB_XHCI_HCD = lib.mkForce yes;
       USB_XHCI_PCI = lib.mkForce yes;
+      FAT_FS = lib.mkForce yes;
+      VFAT_FS = lib.mkForce yes;
+      NLS_CODEPAGE_437 = lib.mkForce yes;
+      NLS_ISO8859_1 = lib.mkForce yes;
 
       # 常時デバッグ・プロファイリングオーバーヘッド除去
       MEM_ALLOC_PROFILING = lib.mkForce no;

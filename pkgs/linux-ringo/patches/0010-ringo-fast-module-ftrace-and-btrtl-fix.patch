@@ -1,0 +1,303 @@
+diff --git a/include/linux/module.h b/include/linux/module.h
+--- a/include/linux/module.h	2026-12-21 05:38:16.000000000 +0900
++++ b/include/linux/module.h	2026-12-30 12:39:18.010546864 +0900
+@@ -984,6 +984,9 @@
+ 
+ unsigned long find_kallsyms_symbol_value(struct module *mod, const char *name);
+ 
++unsigned long *module_kallsyms_collect_sorted_addrs(struct module *mod,
++						    unsigned int *num_addrs);
++
+ #else	/* CONFIG_MODULES && CONFIG_KALLSYMS */
+ 
+ static inline int module_kallsyms_on_each_symbol(const char *modname,
+@@ -1027,6 +1030,14 @@
+ 	return 0;
+ }
+ 
++static inline unsigned long *
++module_kallsyms_collect_sorted_addrs(struct module *mod,
++				     unsigned int *num_addrs)
++{
++	*num_addrs = 0;
++	return NULL;
++}
++
+ #endif  /* CONFIG_MODULES && CONFIG_KALLSYMS */
+ 
+ /* Define __free(module_put) macro for struct module *. */
+diff --git a/kernel/module/kallsyms.c b/kernel/module/kallsyms.c
+--- a/kernel/module/kallsyms.c	2026-12-21 05:38:16.000000000 +0900
++++ b/kernel/module/kallsyms.c	2026-12-30 12:39:18.010875812 +0900
+@@ -10,6 +10,8 @@
+ #include <linux/kallsyms.h>
+ #include <linux/buildid.h>
+ #include <linux/bsearch.h>
++#include <linux/slab.h>
++#include <linux/sort.h>
+ #include "internal.h"
+ 
+ /* Lookup exported symbol in given range of kernel_symbols */
+@@ -319,6 +321,93 @@
+ 	return kallsyms_symbol_name(kallsyms, best);
+ }
+ 
++static int cmp_ulong(const void *a, const void *b)
++{
++	unsigned long va = *(const unsigned long *)a;
++	unsigned long vb = *(const unsigned long *)b;
++
++	if (va < vb)
++		return -1;
++	if (va > vb)
++		return 1;
++	return 0;
++}
++
++/*
++ * Snapshot and sort all valid symbol addresses in a module's kallsyms table so
++ * callers validating many addresses (e.g. ftrace_module_enable) can binary-search
++ * in O((N + M) log N) instead of linearly scanning kallsyms per record.
++ *
++ * Caller must free the returned buffer with kvfree(). Returns NULL on empty
++ * symtab, allocation failure, or concurrent table growth.
++ */
++unsigned long *module_kallsyms_collect_sorted_addrs(struct module *mod,
++						    unsigned int *num_addrs)
++{
++	struct mod_kallsyms *kallsyms;
++	unsigned long *addrs;
++	unsigned int i, count = 0, n = 0;
++	bool overflow = false;
++
++	*num_addrs = 0;
++
++	rcu_read_lock();
++	kallsyms = rcu_dereference(mod->kallsyms);
++	if (kallsyms) {
++		for (i = 1; i < kallsyms->num_symtab; i++) {
++			const Elf_Sym *sym = &kallsyms->symtab[i];
++			const char *name;
++
++			if (sym->st_shndx == SHN_UNDEF)
++				continue;
++			name = kallsyms_symbol_name(kallsyms, i);
++			if (*name == '\0' || is_ignored_kernel_symbol(name))
++				continue;
++			count++;
++		}
++	}
++	rcu_read_unlock();
++
++	if (!count)
++		return NULL;
++
++	addrs = kvmalloc_array(count, sizeof(*addrs), GFP_KERNEL);
++	if (!addrs)
++		return NULL;
++
++	rcu_read_lock();
++	kallsyms = rcu_dereference(mod->kallsyms);
++	if (kallsyms) {
++		for (i = 1; i < kallsyms->num_symtab; i++) {
++			const Elf_Sym *sym = &kallsyms->symtab[i];
++			const char *name;
++
++			if (sym->st_shndx == SHN_UNDEF)
++				continue;
++			name = kallsyms_symbol_name(kallsyms, i);
++			if (*name == '\0' || is_ignored_kernel_symbol(name))
++				continue;
++			if (n >= count) {
++				overflow = true;
++				break;
++			}
++			addrs[n++] = kallsyms_symbol_value(sym);
++		}
++	}
++	rcu_read_unlock();
++
++	if (overflow || !n) {
++		kvfree(addrs);
++		return NULL;
++	}
++
++	if (n > 1)
++		sort(addrs, n, sizeof(*addrs), cmp_ulong, NULL);
++
++	*num_addrs = n;
++	return addrs;
++}
++
+ void * __weak dereference_module_function_descriptor(struct module *mod,
+ 						     void *ptr)
+ {
+diff --git a/kernel/trace/ftrace.c b/kernel/trace/ftrace.c
+--- a/kernel/trace/ftrace.c	2026-12-21 05:38:16.000000000 +0900
++++ b/kernel/trace/ftrace.c	2026-12-30 12:39:18.013443382 +0900
+@@ -4390,6 +4390,57 @@
+ 	return 1;
+ }
+ 
++#if defined(CONFIG_MODULES) && defined(CONFIG_KALLSYMS)
++static int test_for_valid_mod_rec(struct module *mod,
++				  struct dyn_ftrace *rec,
++				  const unsigned long *sorted_addrs,
++				  unsigned int num_addrs)
++{
++	struct module_memory *mod_mem = NULL;
++	unsigned int lo = 0, hi = num_addrs;
++	unsigned long base, sym_addr;
++
++	for_each_mod_mem_type(type) {
++#ifndef CONFIG_KALLSYMS_ALL
++		if (!mod_mem_type_is_text(type))
++			continue;
++#endif
++		if (within_module_mem_type(rec->ip, mod, type)) {
++			mod_mem = &mod->mem[type];
++			break;
++		}
++	}
++
++	if (!mod_mem) {
++		rec->flags |= FTRACE_FL_DISABLED;
++		return 0;
++	}
++
++	base = (unsigned long)mod_mem->base;
++	while (lo < hi) {
++		unsigned int mid = lo + (hi - lo) / 2;
++
++		if (sorted_addrs[mid] <= rec->ip)
++			lo = mid + 1;
++		else
++			hi = mid;
++	}
++
++	if (!lo) {
++		rec->flags |= FTRACE_FL_DISABLED;
++		return 0;
++	}
++
++	sym_addr = sorted_addrs[lo - 1];
++	if (sym_addr < base || rec->ip - sym_addr > FTRACE_MCOUNT_MAX_OFFSET) {
++		rec->flags |= FTRACE_FL_DISABLED;
++		return 0;
++	}
++
++	return 1;
++}
++#endif
++
+ static struct workqueue_struct *ftrace_check_wq __initdata;
+ static struct work_struct ftrace_check_work __initdata;
+ 
+@@ -8046,6 +8097,13 @@
+ {
+ 	struct dyn_ftrace *rec;
+ 	struct ftrace_page *pg;
++#if defined(FTRACE_MCOUNT_MAX_OFFSET) && defined(CONFIG_MODULES) && defined(CONFIG_KALLSYMS)
++	unsigned long *sorted_addrs = NULL;
++	unsigned int num_addrs = 0;
++
++	if (!READ_ONCE(ftrace_disabled))
++		sorted_addrs = module_kallsyms_collect_sorted_addrs(mod, &num_addrs);
++#endif
+ 
+ 	mutex_lock(&ftrace_lock);
+ 
+@@ -8082,7 +8140,12 @@
+ 		cond_resched();
+ 
+ 		/* Weak functions should still be ignored */
++#if defined(FTRACE_MCOUNT_MAX_OFFSET) && defined(CONFIG_MODULES) && defined(CONFIG_KALLSYMS)
++		if (sorted_addrs ? !test_for_valid_mod_rec(mod, rec, sorted_addrs, num_addrs) :
++				   !test_for_valid_rec(rec)) {
++#else
+ 		if (!test_for_valid_rec(rec)) {
++#endif
+ 			/* Clear all other flags. Should not be enabled anyway */
+ 			rec->flags = FTRACE_FL_DISABLED;
+ 			continue;
+@@ -8119,6 +8182,10 @@
+  out_unlock:
+ 	mutex_unlock(&ftrace_lock);
+ 
++#if defined(FTRACE_MCOUNT_MAX_OFFSET) && defined(CONFIG_MODULES) && defined(CONFIG_KALLSYMS)
++	kvfree(sorted_addrs);
++#endif
++
+ 	process_cached_mods(mod->name);
+ }
+ 
+diff --git a/drivers/bluetooth/btrtl.c b/drivers/bluetooth/btrtl.c
+--- a/drivers/bluetooth/btrtl.c	2026-12-21 05:38:16.000000000 +0900
++++ b/drivers/bluetooth/btrtl.c	2026-12-30 12:39:18.013924896 +0900
+@@ -1086,25 +1086,29 @@
+ 
+ check_version:
+ 	ret = btrtl_vendor_read_reg16(hdev, RTL_CHIP_SUBVER, reg_val);
+-	if (ret < 0)
+-		goto err_free;
+-	lmp_subver = get_unaligned_le16(reg_val);
+-
+-	if (lmp_subver == RTL_ROM_LMP_8822B) {
+-		ret = btrtl_vendor_read_reg16(hdev, RTL_CHIP_REV, reg_val);
+-		if (ret < 0)
+-			goto err_free;
+-		hci_rev = get_unaligned_le16(reg_val);
++	if (ret == 0) {
++		lmp_subver = get_unaligned_le16(reg_val);
+ 
+-		/* 8822E */
+-		if (hci_rev == 0x000e) {
+-			hci_ver = 0x0c;
+-			lmp_ver = 0x0c;
+-			btrtl_dev->ic_info = btrtl_match_ic(lmp_subver, hci_rev,
+-							    hci_ver, hdev->bus,
+-							    chip_type);
+-			goto next;
++		if (lmp_subver == RTL_ROM_LMP_8822B) {
++			ret = btrtl_vendor_read_reg16(hdev, RTL_CHIP_REV, reg_val);
++			if (ret < 0)
++				goto err_free;
++			hci_rev = get_unaligned_le16(reg_val);
++
++			/* 8822E */
++			if (hci_rev == 0x000e) {
++				hci_ver = 0x0c;
++				lmp_ver = 0x0c;
++				btrtl_dev->ic_info = btrtl_match_ic(lmp_subver, hci_rev,
++								    hci_ver, hdev->bus,
++								    chip_type);
++				goto next;
++			}
+ 		}
++	} else {
++		rtl_dev_warn(hdev,
++			     "RTL: Read chip subver failed (%d), falling back to local version",
++			     ret);
+ 	}
+ 
+ 	skb = btrtl_read_local_version(hdev);
+@@ -1187,10 +1191,16 @@
+ 	}
+ 
+ 	ret = btrtl_vendor_read_reg16(hdev, RTL_SEC_PROJ, reg_val);
+-	if (ret < 0)
++	if (ret == -ETIMEDOUT || ret == -EOPNOTSUPP) {
++		rtl_dev_warn(hdev,
++			     "RTL: Read sec proj failed (%d), assuming key id 0",
++			     ret);
++		key_id = 0;
++	} else if (ret < 0) {
+ 		goto err_free;
+-
+-	key_id = reg_val[0];
++	} else {
++		key_id = reg_val[0];
++	}
+ 	btrtl_dev->key_id = key_id;
+ 	rtl_dev_info(hdev, "%s: key id %u", __func__, key_id);
+ 
