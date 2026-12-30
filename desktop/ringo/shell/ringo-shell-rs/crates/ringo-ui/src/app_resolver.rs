@@ -8,6 +8,7 @@ use ringo_ipc::WindowSnapshot;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -133,6 +134,13 @@ pub struct ProcHints {
     pub exe_bin: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirFingerprint {
+    mtime: Option<SystemTime>,
+    dev: u64,
+    ino: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct DesktopIndex {
     records: Vec<DesktopEntryRecord>,
@@ -149,7 +157,7 @@ pub struct DesktopIndex {
     current_desktops: Vec<String>,
     xdg_data_dirs: Vec<PathBuf>,
     app_dirs: Vec<PathBuf>,
-    dir_mtimes: Vec<Option<SystemTime>>,
+    dir_fingerprints: Vec<Option<DirFingerprint>>,
     last_check: Instant,
     generation: u64,
 }
@@ -162,9 +170,9 @@ impl DesktopIndex {
             .map(|d| d.join("applications"))
             .collect();
         let current_desktops = parse_current_desktops();
-        let dir_mtimes = read_dir_mtimes(&app_dirs);
+        let dir_fingerprints = read_dir_fingerprints(&app_dirs);
         let records = scan_app_dirs(&app_dirs, &preferred_locales());
-        let mut idx = Self::build(records, current_desktops, xdg_data_dirs, app_dirs, dir_mtimes);
+        let mut idx = Self::build(records, current_desktops, xdg_data_dirs, app_dirs, dir_fingerprints);
         idx.generation = 1;
         idx
     }
@@ -181,7 +189,7 @@ impl DesktopIndex {
         current_desktops: Vec<String>,
         xdg_data_dirs: Vec<PathBuf>,
         app_dirs: Vec<PathBuf>,
-        dir_mtimes: Vec<Option<SystemTime>>,
+        dir_fingerprints: Vec<Option<DirFingerprint>>,
     ) -> Self {
         let mut by_id_exact = HashMap::new();
         let mut by_id_ci = HashMap::new();
@@ -264,7 +272,7 @@ impl DesktopIndex {
             current_desktops,
             xdg_data_dirs,
             app_dirs,
-            dir_mtimes,
+            dir_fingerprints,
             last_check: Instant::now(),
             generation: 0,
         }
@@ -291,8 +299,8 @@ impl DesktopIndex {
             return false;
         }
         self.last_check = Instant::now();
-        let current_mtimes = read_dir_mtimes(&self.app_dirs);
-        if current_mtimes == self.dir_mtimes {
+        let current_fingerprints = read_dir_fingerprints(&self.app_dirs);
+        if current_fingerprints == self.dir_fingerprints {
             return false;
         }
         let locales = preferred_locales();
@@ -303,7 +311,7 @@ impl DesktopIndex {
             self.current_desktops.clone(),
             self.xdg_data_dirs.clone(),
             self.app_dirs.clone(),
-            current_mtimes,
+            current_fingerprints,
         );
         self.generation = next_gen;
         true
@@ -422,6 +430,9 @@ impl DesktopIndex {
             if let Some(no_ver) = strip_version_suffix(unwrapped) {
                 candidates.push(no_ver);
             }
+            if let Some(no_app) = strip_app_suffix(unwrapped) {
+                candidates.push(no_app);
+            }
             if base.eq_ignore_ascii_case("steamwebhelper") {
                 candidates.push("steam");
             }
@@ -442,6 +453,12 @@ impl DesktopIndex {
             let mut variants = vec![unwrapped.to_ascii_lowercase()];
             if let Some(no_ver) = strip_version_suffix(unwrapped) {
                 variants.push(no_ver.to_ascii_lowercase());
+            }
+            if let Some(no_app) = strip_app_suffix(unwrapped) {
+                let lower = no_app.to_ascii_lowercase();
+                if !variants.contains(&lower) {
+                    variants.push(lower);
+                }
             }
             let sep_norm = unwrapped.to_ascii_lowercase().replace('_', "-");
             if !variants.contains(&sep_norm) {
@@ -1235,6 +1252,10 @@ fn tier8_icon_candidates(windows: &[&WindowSnapshot]) -> Vec<String> {
                 push(no_ver.to_string());
                 push(no_ver.to_ascii_lowercase());
             }
+            if let Some(no_app) = strip_app_suffix(unwrapped) {
+                push(no_app.to_string());
+                push(no_app.to_ascii_lowercase());
+            }
             if t.contains('.') {
                 if let Some(last) = t.rsplit('.').next() {
                     let ll = last.to_ascii_lowercase();
@@ -1354,6 +1375,31 @@ pub fn strip_version_suffix(s: &str) -> Option<&str> {
     } else {
         None
     }
+}
+
+/// Strips a trailing `-app` or `_app` packaging suffix (e.g. `antigravity-app` -> `Some("antigravity")`)
+/// while rejecting short or generic prefixes such as `ui-app`, `node-app`, or `client-app`.
+pub fn strip_app_suffix(s: &str) -> Option<&str> {
+    let t = s.trim();
+    let bytes = t.as_bytes();
+    if bytes.len() < 7 {
+        return None;
+    }
+    let split = bytes.len() - 4;
+    let tail = &bytes[split..];
+    if !(tail.eq_ignore_ascii_case(b"-app") || tail.eq_ignore_ascii_case(b"_app")) {
+        return None;
+    }
+    // Safe UTF-8 boundary: tail is strictly ASCII (`-app` / `_app`).
+    let prefix = &t[..split];
+    if prefix.len() < 3 {
+        return None;
+    }
+    let lower = prefix.to_ascii_lowercase();
+    if is_generic_exec_bin(&lower) || is_generic_rdns_segment(&lower) {
+        return None;
+    }
+    Some(prefix)
 }
 
 fn normalize_identity_token(s: &str) -> String {
@@ -1506,9 +1552,15 @@ fn collect_xdg_data_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn read_dir_mtimes(dirs: &[PathBuf]) -> Vec<Option<SystemTime>> {
+fn read_dir_fingerprints(dirs: &[PathBuf]) -> Vec<Option<DirFingerprint>> {
     dirs.iter()
-        .map(|d| fs::metadata(d).and_then(|m| m.modified()).ok())
+        .map(|d| {
+            fs::metadata(d).ok().map(|m| DirFingerprint {
+                mtime: m.modified().ok(),
+                dev: m.dev(),
+                ino: m.ino(),
+            })
+        })
         .collect()
 }
 
@@ -2114,5 +2166,93 @@ mod tests {
             .map(|r| r.desktop_id)
             .collect();
         assert_eq!(visible, vec!["gnome-app.desktop", "zebra.desktop"]);
+    }
+
+    #[test]
+    fn resolves_antigravity_app_suffix_and_exec_fallback() {
+        let updated_idx = DesktopIndex::from_records(
+            vec![rec(
+                "antigravity-hub.desktop",
+                Some("antigravity-app"),
+                Some("antigravity"),
+                Some("antigravity"),
+            )],
+            vec!["Ringo".into()],
+        );
+        assert_eq!(
+            updated_idx
+                .resolve_identity(&id("antigravity-app"), &[])
+                .map(|r| r.desktop_id.as_str()),
+            Some("antigravity-hub.desktop")
+        );
+        assert_eq!(
+            updated_idx
+                .resolve_identity(&id("antigravity"), &[])
+                .map(|r| r.desktop_id.as_str()),
+            Some("antigravity-hub.desktop")
+        );
+
+        let stale_idx = DesktopIndex::from_records(
+            vec![rec(
+                "antigravity-hub.desktop",
+                Some("antigravity"),
+                Some("antigravity"),
+                Some("antigravity"),
+            )],
+            vec!["Ringo".into()],
+        );
+        assert_eq!(
+            stale_idx
+                .resolve_identity(&id("antigravity-app"), &[])
+                .map(|r| r.desktop_id.as_str()),
+            Some("antigravity-hub.desktop")
+        );
+    }
+
+    #[test]
+    fn strip_app_suffix_rejects_generic_and_short_prefixes() {
+        assert_eq!(strip_app_suffix("antigravity-app"), Some("antigravity"));
+        assert_eq!(strip_app_suffix("Foo_APP"), Some("Foo"));
+        assert_eq!(strip_app_suffix("ui-app"), None);
+        assert_eq!(strip_app_suffix("client-app"), None);
+        assert_eq!(strip_app_suffix("node-app"), None);
+        assert_eq!(strip_app_suffix("ab-app"), None);
+        assert_eq!(strip_app_suffix("app-app"), None);
+    }
+
+    #[test]
+    fn dir_fingerprints_detect_inode_change_with_identical_mtime() {
+        let base = std::env::temp_dir().join(format!(
+            "ringo-app-resolver-fp-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dir_a = base.join("store-gen-a");
+        let dir_b = base.join("store-gen-b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let times = [
+            libc::timespec {
+                tv_sec: 1,
+                tv_nsec: 0,
+            },
+            libc::timespec {
+                tv_sec: 1,
+                tv_nsec: 0,
+            },
+        ];
+        for dir in [&dir_a, &dir_b] {
+            let c_dir = std::ffi::CString::new(dir.to_string_lossy().as_bytes()).unwrap();
+            let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_dir.as_ptr(), times.as_ptr(), 0) };
+            assert_eq!(rc, 0);
+        }
+
+        let fp_a = read_dir_fingerprints(&[dir_a]);
+        let fp_b = read_dir_fingerprints(&[dir_b]);
+        assert_eq!(fp_a[0].unwrap().mtime, fp_b[0].unwrap().mtime);
+        assert_ne!(fp_a, fp_b);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
