@@ -35,6 +35,9 @@ const NIX_BIN: &str = "/run/current-system/sw/bin/nix";
 const NIXOS_REBUILD_BIN: &str = "/run/current-system/sw/bin/nixos-rebuild";
 const FLATPAK_BIN: &str = "/run/current-system/sw/bin/flatpak";
 const PACKAGE_UPDATE_BIN: &str = "/run/current-system/sw/bin/package-update";
+const PYTHON3_BIN: &str = "/run/current-system/sw/bin/python3";
+const KERNEL_OSRELEASE_PATH: &str = "/proc/sys/kernel/osrelease";
+const NEXT_BOOT_MODULES_DIR: &str = "/nix/var/nix/profiles/system/kernel-modules/lib/modules";
 
 const MAX_TERMINAL_LINES: i32 = 4000;
 
@@ -107,7 +110,7 @@ impl UpdateTarget {
                     "検証済み Ringo (stable) チャネル・Flatpak アプリを一括更新し、ビルド成功後に安全に nixos-rebuild switch まで反映"
                 }
                 HostMode::DevRepo => {
-                    "nixpkgs・home-manager・Ringo独自パッケージ・Flatpak アプリを一括更新し、ビルド成功後に安全に nixos-rebuild switch まで反映"
+                    "Ringo v4 カーネル同期・nixpkgs・home-manager・Ringo独自パッケージ・Flatpak アプリを一括更新し、ビルド成功後に安全に nixos-rebuild switch まで反映"
                 }
                 HostMode::LegacyFullCopy => {
                     "GitHub (hatake716/ringo) の最新構成・Ringo独自パッケージ・Flatpak アプリを一括更新し、ビルド成功後に安全に nixos-rebuild switch まで反映"
@@ -152,7 +155,74 @@ struct SystemSummary {
     flake_target: String,
     profile_label: String,
     nixpkgs_label: String,
+    kernel_label: String,
     ringo_packages_label: String,
+}
+
+fn parse_kernel_source_label(raw: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let version = val.get("version")?.as_str()?.trim();
+    let local_version = val.get("localVersion")?.as_str()?.trim();
+    if version.is_empty() || local_version.is_empty() {
+        return None;
+    }
+    Some(format!("{version}{local_version}"))
+}
+
+fn format_kernel_summary(
+    running: Option<&str>,
+    next_boot: Option<&str>,
+    configured: Option<&str>,
+) -> String {
+    let run = running.map(str::trim).filter(|s| !s.is_empty());
+    let next = next_boot.map(str::trim).filter(|s| !s.is_empty());
+    let cfg = configured.map(str::trim).filter(|s| !s.is_empty());
+
+    match (run, next, cfg) {
+        (Some(r), Some(n), Some(c)) if r == n && n == c => r.to_string(),
+        (Some(r), Some(n), Some(c)) if r != n && n == c => {
+            format!("稼働中 {r} → 次回起動 {n}")
+        }
+        (Some(r), Some(n), Some(c)) if r != n => {
+            format!("稼働中 {r} → 次回起動 {n}（構成 {c}）")
+        }
+        (Some(r), _, Some(c)) if r != c => {
+            format!("稼働中 {r}（構成 {c}）")
+        }
+        (Some(r), Some(n), None) if r != n => {
+            format!("稼働中 {r} → 次回起動 {n}")
+        }
+        (Some(r), _, _) => r.to_string(),
+        (None, Some(n), Some(c)) if n != c => format!("次回起動 {n}（構成 {c}）"),
+        (None, Some(n), _) => n.to_string(),
+        (None, None, Some(c)) => format!("構成 {c}"),
+        (None, None, None) => "不明".to_string(),
+    }
+}
+
+fn read_next_boot_kernel_version(modules_dir: &Path) -> Option<String> {
+    let mut entries: Vec<String> = std::fs::read_dir(modules_dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    entries.sort();
+    entries.pop()
+}
+
+fn collect_kernel_summary(dir: &Path) -> String {
+    let running = std::fs::read_to_string(KERNEL_OSRELEASE_PATH).ok();
+    let next_boot = read_next_boot_kernel_version(Path::new(NEXT_BOOT_MODULES_DIR));
+    let configured = std::fs::read_to_string(dir.join("pkgs/linux-ringo/source.json"))
+        .ok()
+        .as_deref()
+        .and_then(parse_kernel_source_label);
+    format_kernel_summary(
+        running.as_deref(),
+        next_boot.as_deref(),
+        configured.as_deref(),
+    )
 }
 
 fn nixos_dir() -> PathBuf {
@@ -432,6 +502,7 @@ fn collect_system_summary() -> SystemSummary {
         resolve_flake_target_from_json(overrides_raw.as_deref(), active_raw.as_deref());
 
     let lock_raw = std::fs::read_to_string(dir.join("flake.lock")).ok();
+    let kernel_label = collect_kernel_summary(&dir);
     if host_mode == HostMode::ThinClient {
         let thin_sum = lock_raw.as_deref().and_then(parse_thin_client_lock_summary);
         let nixpkgs_label = thin_sum
@@ -447,6 +518,7 @@ fn collect_system_summary() -> SystemSummary {
             flake_target: flake_target.to_string(),
             profile_label: profile_label.to_string(),
             nixpkgs_label,
+            kernel_label,
             ringo_packages_label,
         };
     }
@@ -476,6 +548,7 @@ fn collect_system_summary() -> SystemSummary {
         flake_target: flake_target.to_string(),
         profile_label: profile_label.to_string(),
         nixpkgs_label,
+        kernel_label,
         ringo_packages_label,
     }
 }
@@ -739,6 +812,7 @@ fn strip_ansi(text: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PhaseKind {
     Flatpak,
+    KernelSync,
     NixFlakeUpdate,
     RingoSync,
     PackageUpdate,
@@ -809,6 +883,7 @@ impl ProgressTracker {
 
         let candidate = match self.phase_kind {
             PhaseKind::Flatpak => self.estimate_flatpak(line),
+            PhaseKind::KernelSync => self.estimate_kernel_sync(line),
             PhaseKind::NixFlakeUpdate => self.estimate_flake_update(line),
             PhaseKind::RingoSync => self.estimate_ringo_sync(line),
             PhaseKind::PackageUpdate => self.estimate_package_update(line),
@@ -847,6 +922,16 @@ impl ProgressTracker {
         }
         if lower.starts_with("updating ") {
             return Some((self.phase_sub + 0.08).min(0.92));
+        }
+        None
+    }
+
+    fn estimate_kernel_sync(&self, line: &str) -> Option<f64> {
+        if line.contains("最新です")
+            || line.contains("同期しました")
+            || line.contains("スキップしました")
+        {
+            return Some(0.96);
         }
         None
     }
@@ -2783,6 +2868,57 @@ impl JobContext {
         Ok(())
     }
 
+    fn step_dev_repo_kernel_sync(&self, range: (f64, f64)) {
+        self.begin_phase(
+            range.0,
+            range.1,
+            PhaseKind::KernelSync,
+            "Ringo v4 カーネルのキャッシュ済み更新を確認中…",
+        );
+        self.emit_line("\n\x1b[1;34m==> 2/6  Ringo v4 カーネル更新を同期\x1b[0m");
+
+        let updater = self.nixos_dir.join("pkgs/linux-ringo/update-kernel.py");
+        if !updater.is_file() {
+            self.emit_line(
+                "\x1b[33m  注: pkgs/linux-ringo/update-kernel.py が見つからないため、カーネル同期をスキップしました。\x1b[0m",
+            );
+            self.finish_phase("カーネル同期をスキップ");
+            return;
+        }
+
+        let python = resolve_executable(PYTHON3_BIN, "python3");
+        let needs_root = !is_dir_writable(&self.nixos_dir);
+        let res = self.run_cmd(
+            &python,
+            &[
+                updater.to_string_lossy().into_owned(),
+                "sync-local".into(),
+                "--root".into(),
+                self.nixos_dir.to_string_lossy().into_owned(),
+            ],
+            Some(&self.nixos_dir),
+            needs_root,
+        );
+        match res {
+            Ok(out) if out.exit_code == 0 => {
+                self.finish_phase("Ringo v4 カーネル同期完了");
+            }
+            Ok(out) => {
+                self.emit_line(format!(
+                    "\x1b[33m  ⚠ カーネル同期に失敗したため現行カーネル構成で続行します（終了コード: {}）。\x1b[0m",
+                    out.exit_code
+                ));
+                self.finish_phase("カーネル同期をスキップ（現行維持）");
+            }
+            Err(err) => {
+                self.emit_line(format!(
+                    "\x1b[33m  ⚠ カーネル同期をスキップしました: {err}\x1b[0m"
+                ));
+                self.finish_phase("カーネル同期をスキップ（現行維持）");
+            }
+        }
+    }
+
     fn step_dev_repo_system_update(
         &self,
         flake_backup: &mut Option<PathBuf>,
@@ -2793,21 +2929,23 @@ impl JobContext {
             PhaseKind::NixFlakeUpdate,
             "実行前の空き容量を診断中…",
         );
-        self.emit_line("\n\x1b[1;34m==> 1/5  事前診断\x1b[0m");
+        self.emit_line("\n\x1b[1;34m==> 1/6  事前診断\x1b[0m");
         self.check_disk_space_preflight()?;
         self.finish_phase("事前診断完了");
 
-        self.emit_line("\n\x1b[1;34m==> 2/5  nixpkgs と home-manager（flake.lock）を更新\x1b[0m");
-        *flake_backup = self.step_nixpkgs((0.04, 0.20))?;
+        self.step_dev_repo_kernel_sync((0.04, 0.10));
 
-        self.emit_line("\n\x1b[1;34m==> 3/5  Ringo独自パッケージ（sources.json）を検証・更新\x1b[0m");
-        self.step_ringo_source_locks((0.20, 0.30))?;
+        self.emit_line("\n\x1b[1;34m==> 3/6  nixpkgs と home-manager（flake.lock）を更新\x1b[0m");
+        *flake_backup = self.step_nixpkgs((0.10, 0.24))?;
 
-        self.emit_line("\n\x1b[1;34m==> 4/5  新システム構成の事前ビルドと Flatpak 更新\x1b[0m");
-        let built_path = self.step_build_toplevel((0.30, 0.76))?;
+        self.emit_line("\n\x1b[1;34m==> 4/6  Ringo独自パッケージ（sources.json）を検証・更新\x1b[0m");
+        self.step_ringo_source_locks((0.24, 0.34))?;
+
+        self.emit_line("\n\x1b[1;34m==> 5/6  新システム構成の事前ビルドと Flatpak 更新\x1b[0m");
+        let built_path = self.step_build_toplevel((0.34, 0.76))?;
         self.step_flatpak((0.76, 0.83), (0.83, 0.88))?;
 
-        self.emit_line("\n\x1b[1;34m==> 5/5  システムを切替 (nixos-rebuild switch)\x1b[0m");
+        self.emit_line("\n\x1b[1;34m==> 6/6  システムを切替 (nixos-rebuild switch)\x1b[0m");
         self.step_switch_built_system((0.88, 1.00), built_path)?;
         Ok(())
     }
@@ -3158,6 +3296,7 @@ struct UpdateUiState {
     root: gtk::Box,
     profile_val: gtk::Label,
     nixpkgs_val: gtk::Label,
+    kernel_val: gtk::Label,
     ringo_val: gtk::Label,
     action_buttons: Vec<gtk::Button>,
 
@@ -3180,6 +3319,7 @@ impl UpdateUiState {
         let sum = collect_system_summary();
         self.profile_val.set_label(&sum.profile_label);
         self.nixpkgs_val.set_label(&sum.nixpkgs_label);
+        self.kernel_val.set_label(&sum.kernel_label);
         self.ringo_val.set_label(&sum.ringo_packages_label);
     }
 
@@ -3568,6 +3708,14 @@ pub fn build_software_update_page() -> gtk::Box {
     nixpkgs_row.add_suffix(&nixpkgs_val);
     status_group.add(&nixpkgs_row);
 
+    let kernel_row = adw::ActionRow::builder()
+        .title("Ringo カーネル")
+        .subtitle("稼働中・次回起動・pkgs/linux-ringo/source.json の構成状態")
+        .build();
+    let kernel_val = helpers::dim_value_label(&summary.kernel_label, true, true, Some(36));
+    kernel_row.add_suffix(&kernel_val);
+    status_group.add(&kernel_row);
+
     let ringo_subtitle = match summary.host_mode {
         HostMode::ThinClient => "/etc/nixos/flake.lock の inputs.ringo 追従状況",
         HostMode::DevRepo => "/etc/nixos 開発リポジトリ（pkgs/・sources.json）の管理状況",
@@ -3691,6 +3839,7 @@ pub fn build_software_update_page() -> gtk::Box {
         root: root.clone(),
         profile_val,
         nixpkgs_val,
+        kernel_val,
         ringo_val,
         action_buttons,
         runner_group,
@@ -4266,5 +4415,44 @@ these 2 paths will be fetched:
             .contains("20.2.0"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn kernel_source_label_and_summary_formatting() {
+        assert_eq!(
+            parse_kernel_source_label(r#"{"version":"7.4.1","localVersion":"-ringo4"}"#).as_deref(),
+            Some("7.4.1-ringo4")
+        );
+        assert_eq!(parse_kernel_source_label(r#"{"version":""}"#), None);
+
+        assert_eq!(
+            format_kernel_summary(
+                Some("7.4.0-ringo4"),
+                Some("7.4.0-ringo4"),
+                Some("7.4.0-ringo4"),
+            ),
+            "7.4.0-ringo4"
+        );
+        assert_eq!(
+            format_kernel_summary(
+                Some("7.4.0-ringo4"),
+                Some("7.4.1-ringo4"),
+                Some("7.4.1-ringo4"),
+            ),
+            "稼働中 7.4.0-ringo4 → 次回起動 7.4.1-ringo4"
+        );
+        assert_eq!(
+            format_kernel_summary(
+                Some("7.4.0-ringo4"),
+                Some("7.4.0-ringo4"),
+                Some("7.4.1-ringo4"),
+            ),
+            "稼働中 7.4.0-ringo4（構成 7.4.1-ringo4）"
+        );
+
+        let mut tr = ProgressTracker::new();
+        let s0 = tr.begin_phase(0.04, 0.10, PhaseKind::KernelSync);
+        let s1 = tr.feed_line("カーネル定義は最新です: 7.4.0-ringo4");
+        assert!(s1 > s0 && s1 <= 0.10);
     }
 }

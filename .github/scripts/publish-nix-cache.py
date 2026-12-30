@@ -131,6 +131,7 @@ def run_cmd(
     cmd: list[str],
     *,
     capture: bool = False,
+    capture_stdout_only: bool = False,
     check: bool = True,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
@@ -141,7 +142,7 @@ def run_cmd(
         cwd=str(cwd) if cwd else None,
         env=env,
         input=input_bytes,
-        stdout=subprocess.PIPE if capture else None,
+        stdout=subprocess.PIPE if (capture or capture_stdout_only) else None,
         stderr=subprocess.PIPE if capture else None,
         check=False,
     )
@@ -1747,6 +1748,7 @@ def merge_and_upload_staged(
     headroom_assets: int,
     auto_prune: bool,
     mark_channel: str,
+    partial_upload: bool = False,
     dry_run: bool,
 ) -> int:
     pubkey = resolve_public_key(key_file)
@@ -1809,7 +1811,7 @@ def merge_and_upload_staged(
                 pubkey=pubkey,
                 flake_dir=flake_dir,
                 include_extras=include_extras,
-                partial_upload=False,
+                partial_upload=partial_upload,
                 auto_prune=auto_prune,
                 mark_channel=mark_channel,
                 dry_run=dry_run,
@@ -1864,7 +1866,7 @@ def merge_and_upload_staged(
             pubkey=pubkey,
             flake_dir=flake_dir if has_flake else None,
             include_extras=include_extras,
-            partial_upload=False,
+            partial_upload=partial_upload,
             auto_prune=auto_prune,
             mark_channel=mark_channel,
             dry_run=dry_run,
@@ -2071,6 +2073,11 @@ def main() -> int:
     parser.add_argument("--mark-channel", default="")
     parser.add_argument("--repack-multiframe", action="store_true")
     parser.add_argument("--no-auto-prune", action="store_true")
+    parser.add_argument(
+        "--partial",
+        action="store_true",
+        help="Preserve existing main/stable channel roots when publishing a package subset",
+    )
     parser.add_argument("--packages", default="", help="Comma-separated package subset to build")
     parser.add_argument("--stage-dir", type=Path, default=None)
     parser.add_argument("--upload-staged", type=Path, nargs="+", default=None)
@@ -2109,6 +2116,7 @@ def main() -> int:
             headroom_assets=args.headroom_assets,
             auto_prune=auto_prune,
             mark_channel=args.mark_channel.strip(),
+            partial_upload=args.partial,
             dry_run=args.dry_run,
         )
 
@@ -2280,7 +2288,7 @@ def main() -> int:
             str(args.cores),
         ]
         + build_targets,
-        capture=True,
+        capture_stdout_only=True,
     )
     built_paths = [
         line.strip()
@@ -2485,7 +2493,7 @@ def main() -> int:
             pubkey=pubkey,
             flake_dir=flake_dir,
             include_extras=args.include_cache_extras,
-            partial_upload=bool(requested_subset),
+            partial_upload=bool(requested_subset) or args.partial,
             auto_prune=auto_prune,
             mark_channel="",
             dry_run=args.dry_run,

@@ -13,6 +13,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 INSTALLER_CRATE = REPO_ROOT / "apps" / "ringo-installer-rs"
 
 
+def expected_kernel_mod_dir_version() -> str:
+    data = json.loads((REPO_ROOT / "pkgs" / "linux-ringo" / "source.json").read_text(encoding="utf-8"))
+    return f"{data['version']}{data['localVersion']}"
+
+
 class RingoInstallerTests(unittest.TestCase):
     def test_cargo_unit_tests_pass(self) -> None:
         proc = subprocess.run(
@@ -405,7 +410,7 @@ class RingoInstallerTests(unittest.TestCase):
             "ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo=",
             imeta["extraTrustedKeys"],
         )
-        self.assertEqual(imeta["kernelModDirVersion"], "7.4.0-ringo4")
+        self.assertEqual(imeta["kernelModDirVersion"], expected_kernel_mod_dir_version())
         self.assertEqual(imeta["registryKeys"], [])
         self.assertFalse(imeta["memtestEnable"])
         self.assertFalse(imeta["gitEnable"])

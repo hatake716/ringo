@@ -1,0 +1,11 @@
+{
+  "branch": "7.4",
+  "hash": "sha256-WeSkSScQEgwru7QwiiMBN9QOXDrd/aZW70QxU/AsXbY=",
+  "localVersion": "-ringo4",
+  "moniker": "mainline",
+  "released": "2026-12-20",
+  "srcVersion": "7.4",
+  "track": "latest",
+  "url": "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.4.tar.xz",
+  "version": "7.4.0"
+}

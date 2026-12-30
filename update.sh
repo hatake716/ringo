@@ -82,32 +82,124 @@ case "${1:-system}" in
     ;;
   update-kernel)
     shift
-    if [[ $# -ne 0 ]]; then
-      echo "update-kernel は引数を取りません。" >&2
-      exit 2
+    kernel_check_only=0
+    kernel_version=""
+    kernel_track=""
+    kernel_update_nixpkgs=0
+    kernel_publish=0
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --check)
+          kernel_check_only=1
+          shift
+          ;;
+        --version)
+          if [[ $# -lt 2 ]]; then
+            echo "update-kernel: --version にはバージョン引数が必要です。" >&2
+            exit 2
+          fi
+          kernel_version="$2"
+          shift 2
+          ;;
+        --track)
+          if [[ $# -lt 2 ]]; then
+            echo "update-kernel: --track には latest または branch が必要です。" >&2
+            exit 2
+          fi
+          kernel_track="$2"
+          shift 2
+          ;;
+        --update-nixpkgs-kernel)
+          kernel_update_nixpkgs=1
+          shift
+          ;;
+        --publish)
+          kernel_publish=1
+          shift
+          ;;
+        -h|--help)
+          cat <<'EOF'
+使い方: ./update.sh update-kernel [オプション]
+  --check                  kernel.org の最新安定版とキャッシュ状況を確認（変更なし）
+  --version X.Y[.Z]        指定バージョンを pkgs/linux-ringo/source.json へ適用してビルド
+  --track latest|branch    追従トラック指定（既定: source.json の設定）
+  --update-nixpkgs-kernel  nixpkgs-kernel 入力も更新
+  --publish                (開発元専用) ビルド検証後に nix-cache 署名公開・コミット＆push
+EOF
+          exit 0
+          ;;
+        *)
+          echo "update-kernel: 不明なオプション: $1" >&2
+          exit 2
+          ;;
+      esac
+    done
+
+    kernel_tool="pkgs/linux-ringo/update-kernel.py"
+    if [[ "$kernel_check_only" -eq 1 ]]; then
+      check_args=(check --root "$(pwd)" --resolve-hash)
+      if [[ -n "$kernel_track" ]]; then check_args+=(--track "$kernel_track"); fi
+      if [[ -n "$kernel_version" ]]; then check_args+=(--version "$kernel_version"); fi
+      python3 "$kernel_tool" "${check_args[@]}"
+      python3 "$kernel_tool" check-cache --root "$(pwd)" || true
+      exit 0
     fi
-    echo "== カーネル専用 nixpkgs-kernel 入力を更新 =="
-    nix flake update nixpkgs-kernel
+
+    if [[ "$kernel_update_nixpkgs" -eq 1 ]]; then
+      echo "== カーネル専用 nixpkgs-kernel 入力を更新 =="
+      nix flake update nixpkgs-kernel
+    fi
+
+    if [[ -n "$kernel_version" ]]; then
+      apply_args=(apply --root "$(pwd)" --version "$kernel_version")
+      if [[ -n "$kernel_track" ]]; then apply_args+=(--track "$kernel_track"); fi
+      python3 "$kernel_tool" "${apply_args[@]}"
+    elif [[ "$kernel_update_nixpkgs" -eq 0 ]]; then
+      cand_json=$(python3 "$kernel_tool" check --root "$(pwd)" --json ${kernel_track:+--track "$kernel_track"})
+      has_update=$(printf '%s' "$cand_json" | python3 -c 'import json,sys; print("1" if json.load(sys.stdin)["updateAvailable"] else "0")')
+      if [[ "$has_update" == "1" ]]; then
+        cand_ver=$(printf '%s' "$cand_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["candidate"]["version"])')
+        cand_url=$(printf '%s' "$cand_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["candidate"]["url"])')
+        cand_moniker=$(printf '%s' "$cand_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["candidate"]["moniker"])')
+        cand_released=$(printf '%s' "$cand_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["candidate"].get("released",""))')
+        apply_args=(apply --root "$(pwd)" --version "$cand_ver" --url "$cand_url" --moniker "$cand_moniker" --released "$cand_released")
+        if [[ -n "$kernel_track" ]]; then apply_args+=(--track "$kernel_track"); fi
+        python3 "$kernel_tool" "${apply_args[@]}"
+      else
+        echo "== カーネルソースは既に最新です =="
+      fi
+    fi
+
     echo "== linux-ringo & v4l2loopback-ringo ビルド確認 =="
-    local -a kernel_build_flags=()
-    local mem_kib=0
-    if [[ -r /proc/meminfo ]]; then
-      mem_kib=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)
+    build_args=(build --root "$(pwd)")
+    if [[ "$kernel_publish" -eq 1 ]]; then
+      build_args+=(--run-checks)
     fi
-    if [[ "$mem_kib" -ge 16777216 ]]; then
-      kernel_build_flags=(--max-jobs 1 --cores "$(nproc)")
+    python3 "$kernel_tool" "${build_args[@]}"
+
+    if [[ "$kernel_publish" -eq 1 ]]; then
+      if [[ ! -f public-sync/publish-nix-cache.py ]]; then
+        echo "--publish は開発元リポジトリ専用です。" >&2
+        exit 1
+      fi
+      echo "== linux-ringo & v4l2loopback-ringo を nix-cache へ署名公開 =="
+      python3 public-sync/publish-nix-cache.py --packages "linux-ringo,v4l2loopback-ringo" --partial --no-auto-prune
+      kernel_label=$(python3 -c 'import json; d=json.load(open("pkgs/linux-ringo/source.json")); print(d["version"]+d["localVersion"])')
+      git add pkgs/linux-ringo/source.json
+      if [[ "$kernel_update_nixpkgs" -eq 1 ]]; then git add flake.lock; fi
+      if ! git diff --cached --quiet; then
+        git commit -m "chore(kernel): bump linux-ringo to ${kernel_label}"
+        git push origin master
+      fi
     fi
-    nix build --no-link --no-update-lock-file "${kernel_build_flags[@]}" \
-      .#packages.x86_64-linux.linux-ringo^* \
-      .#packages.x86_64-linux.v4l2loopback-ringo
     exit 0
     ;;
   -h|--help|help)
     cat <<'EOF'
 使い方:
-  ./update.sh                           Ringo 独自パッケージ同期・OS/HM・Flatpak 更新と全体ビルド
+  ./update.sh                           Ringo 独自パッケージ/カーネル同期・OS/HM・Flatpak 更新と全体ビルド
   ./update.sh system                    同上 (switch は別途実行)
-  ./update.sh update-kernel             カーネル用 nixpkgs-kernel を更新し linux-ringo をビルド確認
+  ./update.sh update-kernel [opts]      linux-ringo 最新版確認/適用/ビルド確認 (--check/--version/--track/--update-nixpkgs-kernel/--publish)
   ./update.sh packages sync-ringo       GitHub (hatake716/ringo) から Ringo 独自パッケージ群を同期
   ./update.sh packages list             独自パッケージと更新方法の一覧
   ./update.sh packages check            自動更新対象の候補を並列確認
@@ -171,6 +263,13 @@ if [[ "$is_thin_client" -eq 1 ]]; then
 else
   echo "== 1/4  GitHub (hatake716/ringo) から Ringo 独自パッケージを同期 =="
   run_package_update sync-ringo
+
+  if [[ -f public-sync/sync.py && -f pkgs/linux-ringo/update-kernel.py && "${SKIP_KERNEL_SYNC:-0}" != "1" ]]; then
+    echo
+    echo "== Ringo v4 カーネル更新を同期 (キャッシュ済みのみ) =="
+    python3 pkgs/linux-ringo/update-kernel.py sync-local --root "$(pwd)" \
+      || echo "  ⚠ カーネル同期に失敗したため現行カーネル構成で続行します。" >&2
+  fi
 
   echo
   echo "== 2/4  nixpkgs と home-manager を更新 =="

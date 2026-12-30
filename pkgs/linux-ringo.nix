@@ -32,14 +32,20 @@
 }@args:
 
 let
-  version = "7.4.0";
-  srcVersion = "7.4";
-  localVersion = "-ringo4";
+  kernelSource = builtins.fromJSON (builtins.readFile ./linux-ringo/source.json);
+  version = kernelSource.version;
+  srcVersion = kernelSource.srcVersion;
+  branch = kernelSource.branch;
+  majorSeries = lib.head (lib.splitString "." branch);
+  localVersion = kernelSource.localVersion;
   modDirVersion = "${version}${localVersion}";
 
   src = fetchurl {
-    url = "mirror://kernel/linux/kernel/v7.x/linux-${srcVersion}.tar.xz";
-    hash = "sha256-WeSkSScQEgwru7QwiiMBN9QOXDrd/aZW70QxU/AsXbY=";
+    urls = [
+      "mirror://kernel/linux/kernel/v${majorSeries}.x/linux-${srcVersion}.tar.xz"
+      kernelSource.url
+    ];
+    hash = kernelSource.hash;
   };
 
   # Ringo v3 Rust カーネルコンポーネント群 (BORE-RS / GPU-RS / NTSYNC-RS /
@@ -857,8 +863,8 @@ in
     };
 
     extraMeta = {
-      description = "Ringo dedicated Linux 7.4 kernel v4 (Win11 x86-64-v3, non-x86/legacy pruned, LZ4+deferred-init fast boot, MAD-Kalman BORE-RS, IP_VERSION-fixed GPU-RS + async probe, tickless EDP POWER-RS, Ski-Rental NTSYNC-RS, flow-EWMA NET-RS)";
-      branch = "7.4";
+      description = "Ringo dedicated Linux ${branch} kernel v4 (Win11 x86-64-v3, non-x86/legacy pruned, LZ4+deferred-init fast boot, MAD-Kalman BORE-RS, IP_VERSION-fixed GPU-RS + async probe, tickless EDP POWER-RS, Ski-Rental NTSYNC-RS, flow-EWMA NET-RS)";
+      inherit branch;
       platforms = [ "x86_64-linux" ];
     };
   }

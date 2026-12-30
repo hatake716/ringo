@@ -13,6 +13,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures" / "hosts"
 
 
+def expected_kernel_mod_dir_version() -> str:
+    data = json.loads((REPO_ROOT / "pkgs" / "linux-ringo" / "source.json").read_text(encoding="utf-8"))
+    return f"{data['version']}{data['localVersion']}"
+
+
 def write_thin_host_flake(host_dir: Path, channel: str = "stable") -> None:
     (host_dir / "flake.nix").write_text(
         "{\n"
@@ -65,6 +70,7 @@ def eval_thin_host_summary(host_dir: Path, ringo_path: Path, config_name: str = 
 
 class HostUpgradeCompatTests(unittest.TestCase):
     def test_all_fixture_hosts_evaluate_via_thin_flake(self) -> None:
+        expected_kernel = expected_kernel_mod_dir_version()
         with tempfile.TemporaryDirectory(prefix="ringo-host-compat-") as tmp:
             tmp_dir = Path(tmp)
 
@@ -74,7 +80,7 @@ class HostUpgradeCompatTests(unittest.TestCase):
             write_thin_host_flake(d10)
             s10 = eval_thin_host_summary(d10, REPO_ROOT, "ringo")
             self.assertEqual(s10["failedAssertions"], [])
-            self.assertEqual(s10["kernelModDirVersion"], "7.4.0-ringo4")
+            self.assertEqual(s10["kernelModDirVersion"], expected_kernel)
             self.assertEqual(s10["nixPackageName"], "rnix")
             self.assertEqual(s10["normalUsers"], ["legacyuser"])
             self.assertTrue(s10["systemdBoot"])
@@ -102,7 +108,7 @@ class HostUpgradeCompatTests(unittest.TestCase):
             self.assertTrue((d_dual / "flake.lock").is_file())
             s_dual = eval_thin_host_summary(d_dual, REPO_ROOT, "ringo", locked_offline=True)
             self.assertEqual(s_dual["failedAssertions"], [])
-            self.assertEqual(s_dual["kernelModDirVersion"], "7.4.0-ringo4")
+            self.assertEqual(s_dual["kernelModDirVersion"], expected_kernel)
             self.assertEqual(s_dual["nixPackageName"], "rnix")
             self.assertEqual(s_dual["normalUsers"], ["taro"])
             self.assertNotIn("takeshi", s_dual["normalUsers"])
@@ -118,7 +124,7 @@ class HostUpgradeCompatTests(unittest.TestCase):
             write_thin_host_flake(d_bios)
             s_bios = eval_thin_host_summary(d_bios, REPO_ROOT, "ringo")
             self.assertEqual(s_bios["failedAssertions"], [])
-            self.assertEqual(s_bios["kernelModDirVersion"], "7.4.0-ringo4")
+            self.assertEqual(s_bios["kernelModDirVersion"], expected_kernel)
             self.assertEqual(s_bios["nixPackageName"], "rnix")
             self.assertEqual(sorted(s_bios["normalUsers"]), ["alice", "sysadmin"])
             self.assertTrue(s_bios["grubEnable"])
@@ -131,7 +137,7 @@ class HostUpgradeCompatTests(unittest.TestCase):
             write_thin_host_flake(d_sp)
             s_sp = eval_thin_host_summary(d_sp, REPO_ROOT, "ringo-sp")
             self.assertEqual(s_sp["failedAssertions"], [])
-            self.assertEqual(s_sp["kernelModDirVersion"], "7.4.0-ringo4")
+            self.assertEqual(s_sp["kernelModDirVersion"], expected_kernel)
             self.assertEqual(s_sp["nixPackageName"], "rnix")
             self.assertEqual(s_sp["normalUsers"], ["builder"])
             self.assertTrue(s_sp["spModeEnabled"])
@@ -166,7 +172,7 @@ class HostUpgradeCompatTests(unittest.TestCase):
             )
             s = eval_thin_host_summary(thin_default, export_dir, "ringo")
             self.assertEqual(s["failedAssertions"], [])
-            self.assertEqual(s["kernelModDirVersion"], "7.4.0-ringo4")
+            self.assertEqual(s["kernelModDirVersion"], expected_kernel_mod_dir_version())
             self.assertEqual(s["nixPackageName"], "rnix")
             self.assertEqual(s["normalUsers"], ["ringo"])
 

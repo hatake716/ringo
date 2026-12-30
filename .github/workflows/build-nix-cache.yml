@@ -103,7 +103,7 @@ jobs:
     if: ${{ github.repository == 'hatake716/ringo' && needs.plan.outputs.has_missing == 'true' }}
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 300
     strategy:
       fail-fast: true
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
@@ -173,9 +173,12 @@ jobs:
             --max-assets 900
             --packages "${{ matrix.packages }}"
             --stage-dir "$RUNNER_TEMP/staged-${{ matrix.shard }}"
-            --max-jobs 2
-            --cores 2
           )
+          if [ "${{ matrix.shard }}" = "linux-ringo" ]; then
+            args+=(--max-jobs 1 --cores "$(nproc)")
+          else
+            args+=(--max-jobs 2 --cores 2)
+          fi
           if [ "${{ inputs.force }}" = "true" ]; then
             args+=(--force)
           fi

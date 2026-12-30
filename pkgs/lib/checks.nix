@@ -179,6 +179,8 @@ in
 } // lib.optionalAttrs (mkHost != null) {
   host-schema-compat =
     let
+      kernelSource = builtins.fromJSON (builtins.readFile ../linux-ringo/source.json);
+      expectedKernelModDirVersion = "${kernelSource.version}${kernelSource.localVersion}";
       hostV10 = (mkHost { hostDir = ../../tests/fixtures/hosts/v1_0_minimal; }).nixosConfigurations.ringo.config;
       hostDualUefi = (mkHost { hostDir = ../../tests/fixtures/hosts/v1_3_dualboot_uefi; }).nixosConfigurations.ringo.config;
       hostBiosAdmin = (mkHost { hostDir = ../../tests/fixtures/hosts/v1_3_bios_separate_admin; }).nixosConfigurations.ringo.config;
@@ -214,17 +216,19 @@ in
     pkgs.runCommand "ringo-host-schema-compat-check" {
       nativeBuildInputs = [ pkgs.python3 ];
       passAsFile = [ "summaryJson" ];
-      inherit summaryJson;
+      inherit summaryJson expectedKernelModDirVersion;
     } ''
       python3 - "$summaryJsonPath" <<'PY'
       import json
+      import os
       import sys
       from pathlib import Path
 
       data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+      expected_kernel = os.environ["expectedKernelModDirVersion"]
       for name, item in data.items():
           assert item["failedAssertions"] == [], f"{name}: failed assertions: {item['failedAssertions']}"
-          assert item["kernelModDirVersion"] == "7.4.0-ringo4", f"{name}: wrong kernel: {item['kernelModDirVersion']}"
+          assert item["kernelModDirVersion"] == expected_kernel, f"{name}: wrong kernel: {item['kernelModDirVersion']} != {expected_kernel}"
           assert item["nixPackageName"] == "rnix", f"{name}: wrong nix.package: {item['nixPackageName']}"
           assert item["toplevelDrv"].endswith(".drv"), f"{name}: invalid drvPath: {item['toplevelDrv']}"
 

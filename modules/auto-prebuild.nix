@@ -53,6 +53,13 @@ let
       git -C "$workdir" init -q
       git -C "$workdir" add -A
 
+      # 0. 公開済みの最新キャッシュ済み Ringo カーネル定義があれば一時ツリーへ先行同期
+      if [ -f "$workdir/pkgs/linux-ringo/update-kernel.py" ]; then
+        python3 "$workdir/pkgs/linux-ringo/update-kernel.py" sync-local --root "$workdir" --no-git-ff \
+          || echo "ringo-weekly-prebuild: kernel sync skipped (non-fatal)" >&2
+        git -C "$workdir" add -A
+      fi
+
       # 1. nixpkgs / home-manager のみ更新 (nixpkgs-kernel / crane は独立維持)
       nix flake update --flake "$workdir" nixpkgs home-manager
 

@@ -590,7 +590,7 @@ Ringo の標準デスクトップアプリ群は、すべて **純 Rust + GTK4 /
 
 | パッケージ名 | 特徴・役割 |
 |---|---|
-| `linux-ringo` | Ringo 専用 Linux 7.4 カーネル v4 (`7.4.0-ringo4`・Win11 x86-64-v3 限定・非 x86/レガシー切断・LZ4+並列ページ初期化+GPU 非同期プローブ高速起動・Clang/LLD ThinLTO・数学最適化純 Rust 8 サブシステム〔`BORE-RS` (MAD-Kalman)・`Ringo GPU-RS` (`IP_VERSION` 修正)・`NTSYNC-RS` (Ski-Rental)・`ZRAM-RS v2`・`POWER-RS` (`.reflect`/tickless EDP)・`BORE-IO`・`NET-RS` (フロー EWMA)・VRAM/Syncobj〕・`/dev/ntsync`) |
+| `linux-ringo` | Ringo 専用 Linux 7.4 カーネル v4 (`7.4.0-ringo4`・ソース定義は `pkgs/linux-ringo/source.json`・`update-kernel.py` と `build-kernel-candidate.yml` による最新安定版の自動ビルド＆キャッシュ配布対応・Win11 x86-64-v3 限定・非 x86/レガシー切断・LZ4+並列ページ初期化+GPU 非同期プローブ高速起動・Clang/LLD ThinLTO・数学最適化純 Rust 8 サブシステム〔`BORE-RS` (MAD-Kalman)・`Ringo GPU-RS` (`IP_VERSION` 修正)・`NTSYNC-RS` (Ski-Rental)・`ZRAM-RS v2`・`POWER-RS` (`.reflect`/tickless EDP)・`BORE-IO`・`NET-RS` (フロー EWMA)・VRAM/Syncobj〕・`/dev/ntsync`) |
 | `rnix` | Snix ベースの純 Rust 製 Nix / NixOS ビルドシステム (`2.28.0-rnix`・15 互換 CLI & `nix-daemon`・C++ Nix 準拠エラーコード＆OS 言語別診断ガイダンス・出力不変の数学的ビルド最適化・C++ Nix ハッシュ完全互換) |
 | `ringo-installer-rs` | 対話型ターミナルインストーラー **v1.5.4**（外部クレート 0 の純 Rust・8 ステップ対話・スクロール＆電波順 Wi-Fi 接続・DECSTBM 固定 4 行進捗バー・選択言語の RNIX 診断伝播・デュアルブート対応・Win11 CPU 判定・SSD 直接ビルド＆薄いホスト Flake 生成） |
 | `x-viewer-rs` | GTK4 + WebKitGTK 6.0 製マルチカラム X ビューアー（Ringo Liquid Glass UI 統合・投稿コンポーザー・ライト/ダーク両対応・`Super + Shift + X`） |
