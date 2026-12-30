@@ -142,8 +142,7 @@ mod pure_builtins {
     #[builtin("all")]
     async fn builtin_all(co: GenCo, pred: Value, list: Value) -> Result<Value, ErrorKind> {
         for value in list.to_list()?.into_iter() {
-            let pred_result = generators::request_call_with(&co, pred.clone(), [value]).await;
-            let pred_result = try_value!(generators::request_force(&co, pred_result).await);
+            let pred_result = try_value!(generators::request_call1_force(&co, pred.clone(), value).await);
 
             if !pred_result.as_bool()? {
                 return Ok(Value::Bool(false));
@@ -156,8 +155,7 @@ mod pure_builtins {
     #[builtin("any")]
     async fn builtin_any(co: GenCo, pred: Value, list: Value) -> Result<Value, ErrorKind> {
         for value in list.to_list()?.into_iter() {
-            let pred_result = generators::request_call_with(&co, pred.clone(), [value]).await;
-            let pred_result = try_value!(generators::request_force(&co, pred_result).await);
+            let pred_result = try_value!(generators::request_call1_force(&co, pred.clone(), value).await);
 
             if pred_result.as_bool()? {
                 return Ok(Value::Bool(true));
@@ -299,8 +297,7 @@ mod pure_builtins {
         let list = list.to_list()?;
         let mut res = Vec::new();
         for val in list {
-            let out = generators::request_call_with(&co, f.clone(), [val]).await;
-            let out = try_value!(generators::request_force(&co, out).await);
+            let out = try_value!(generators::request_call1_force(&co, f.clone(), val).await);
             res.extend(out.to_list()?);
         }
         Ok(Value::List(res.into()))
@@ -423,8 +420,8 @@ mod pure_builtins {
         let mut out = Vec::new();
 
         for value in list {
-            let result = generators::request_call_with(&co, pred.clone(), [value.clone()]).await;
-            let verdict = try_value!(generators::request_force(&co, result).await);
+            let verdict =
+                try_value!(generators::request_call1_force(&co, pred.clone(), value.clone()).await);
             if verdict.as_bool()? {
                 out.push(value);
             }
@@ -463,20 +460,11 @@ mod pure_builtins {
         #[lazy] nul: Value,
         list: Value,
     ) -> Result<Value, ErrorKind> {
-        let mut nul = nul;
         let list = list.to_list()?;
-        for val in list {
-            // Every call of `op` is forced immediately, but `nul` is not, see
-            // https://github.com/NixOS/nix/blob/940e9eb8/src/libexpr/primops.cc#L3069-L3070C36
-            // and our tests for foldl'.
-            nul = generators::request_call_with(&co, op.clone(), [nul, val]).await;
-            nul = generators::request_force(&co, nul).await;
-            if let c @ Value::Catchable(_) = nul {
-                return Ok(c);
-            }
+        if list.is_empty() {
+            return Ok(nul);
         }
-
-        Ok(nul)
+        Ok(generators::request_foldl_strict(&co, op, nul, list).await)
     }
 
     #[builtin("functionArgs")]
@@ -504,16 +492,12 @@ mod pure_builtins {
 
     #[builtin("toJSON")]
     async fn builtin_to_json(co: GenCo, val: Value) -> Result<Value, ErrorKind> {
-        match val.into_contextful_json(&co).await {
+        match val.into_contextful_json_string(&co).await {
             Err(ErrorKind::CatchableError(catchable)) => Ok(Value::Catchable(Box::new(catchable))),
             Err(err) => Err(err),
-            Ok((json, context)) => {
-                let json_str = crate::to_nix_json_string(&json)
-                    .map_err(|err| ErrorKind::JsonError(err.to_string()))?;
-                Ok(Value::String(NixString::new_context_from(
-                    context, json_str,
-                )))
-            }
+            Ok((json_str, context)) => Ok(Value::String(NixString::new_context_from(
+                context, json_str,
+            ))),
         }
     }
 
@@ -575,11 +559,8 @@ mod pure_builtins {
 
             res.push(val.clone());
 
-            let op_result = generators::request_force(
-                &co,
-                generators::request_call_with(&co, operator.clone(), [val]).await,
-            )
-            .await;
+            let op_result =
+                generators::request_call1_force(&co, operator.clone(), val).await;
 
             work_set.extend(op_result.to_list()?);
         }
@@ -967,7 +948,27 @@ mod pure_builtins {
     #[builtin("listToAttrs")]
     async fn builtin_list_to_attrs(co: GenCo, list: Value) -> Result<Value, ErrorKind> {
         let list = list.to_list()?;
-        let mut map = FxHashMap::default();
+        if list.is_empty() {
+            return Ok(Value::attrs(NixAttrs::empty()));
+        }
+        if list.len() <= 16 {
+            let mut entries: Vec<(NixString, Value)> = Vec::with_capacity(list.len());
+            for val in list {
+                let attrs = try_value!(generators::request_force(&co, val).await).to_attrs()?;
+                let name = try_value!(
+                    generators::request_force(&co, attrs.select_required("name")?.clone()).await
+                )
+                .to_str()?;
+                let value = attrs.select_required("value")?.clone();
+                if !entries.iter().any(|(k, _)| k == &name) {
+                    entries.push((name, value));
+                }
+            }
+            entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            return Ok(Value::attrs(NixAttrs::from_sorted_parts(entries, None)));
+        }
+        let mut map =
+            FxHashMap::with_capacity_and_hasher(list.len(), rustc_hash::FxBuildHasher);
         for val in list {
             let attrs = try_value!(generators::request_force(&co, val).await).to_attrs()?;
             let name = try_value!(
@@ -1004,23 +1005,23 @@ mod pure_builtins {
         attrs: Value,
     ) -> Result<Value, ErrorKind> {
         let attrs = attrs.to_attrs()?;
-        let mut out = FxHashMap::default();
+        if attrs.is_empty() {
+            return Ok(Value::attrs(NixAttrs::empty()));
+        }
 
         // the best span we can get…
         let span = generators::request_span(&co).await;
 
-        for (key, value) in attrs.into_iter() {
-            let result = Value::Thunk(Thunk::new_suspended_call(
+        let out = attrs.map_values(|key, value| {
+            Value::Thunk(Thunk::new_suspended_call2(
                 f.clone(),
                 key.clone().into(),
+                value.clone(),
                 span,
-            ));
-            let result = Value::Thunk(Thunk::new_suspended_call(result, value, span));
+            ))
+        });
 
-            out.insert(key, result);
-        }
-
-        Ok(Value::attrs(out.into()))
+        Ok(Value::attrs(out))
     }
 
     #[builtin("match")]
@@ -1363,32 +1364,71 @@ mod pure_builtins {
         }
         let mut data = list.into_inner();
 
-        // Bottom-up natural-run stable merge sort: O(n) on already-sorted input and O(n log n)
-        // worst-case VM comparator calls. Always picks `left` on ties to match Nix stability.
+        // Bottom-up natural-run stable merge sort: detects both non-decreasing and strictly
+        // descending runs (reversing strictly descending runs in-place preserves stability
+        // because equal elements return `false` and end the descending run).
         let mut runs: Vec<usize> = Vec::with_capacity((len / 4).max(4));
         runs.push(0);
         let mut i = 1usize;
         while i < len {
+            let run_start = i - 1;
             let right_less = try_value!(
-                generators::request_force(
+                generators::request_call2_force(
                     &co,
-                    generators::request_call_with(
-                        &co,
-                        comparator.clone(),
-                        [data[i].clone(), data[i - 1].clone()],
-                    )
-                    .await,
+                    comparator.clone(),
+                    data[i].clone(),
+                    data[i - 1].clone(),
                 )
                 .await
             )
             .as_bool()
             .context("evaluating comparator in `builtins.sort`")?;
             if right_less {
-                runs.push(i);
+                i += 1;
+                while i < len {
+                    let dec = try_value!(
+                        generators::request_call2_force(
+                            &co,
+                            comparator.clone(),
+                            data[i].clone(),
+                            data[i - 1].clone(),
+                        )
+                        .await
+                    )
+                    .as_bool()
+                    .context("evaluating comparator in `builtins.sort`")?;
+                    if !dec {
+                        break;
+                    }
+                    i += 1;
+                }
+                data[run_start..i].reverse();
+            } else {
+                i += 1;
+                while i < len {
+                    let dec = try_value!(
+                        generators::request_call2_force(
+                            &co,
+                            comparator.clone(),
+                            data[i].clone(),
+                            data[i - 1].clone(),
+                        )
+                        .await
+                    )
+                    .as_bool()
+                    .context("evaluating comparator in `builtins.sort`")?;
+                    if dec {
+                        break;
+                    }
+                    i += 1;
+                }
             }
+            runs.push(i);
             i += 1;
         }
-        runs.push(len);
+        if *runs.last().unwrap() != len {
+            runs.push(len);
+        }
 
         if runs.len() > 2 {
             let mut scratch: Vec<Value> = Vec::with_capacity(len);
@@ -1407,14 +1447,11 @@ mod pure_builtins {
                     let mut ri = mid;
                     while li < mid && ri < hi {
                         let right_less = try_value!(
-                            generators::request_force(
+                            generators::request_call2_force(
                                 &co,
-                                generators::request_call_with(
-                                    &co,
-                                    comparator.clone(),
-                                    [data[ri].clone(), data[li].clone()],
-                                )
-                                .await,
+                                comparator.clone(),
+                                data[ri].clone(),
+                                data[li].clone(),
                             )
                             .await
                         )
@@ -1684,20 +1721,19 @@ mod pure_builtins {
         let span = generators::request_span(&co).await;
 
         // apply the function to each element
-        let attrs = merged.into_iter().map(|(key, vals)| {
-            let val = Value::Thunk(Thunk::new_suspended_call(
-                Value::Thunk(Thunk::new_suspended_call(
-                    f.clone(),
-                    key.clone().into(),
-                    span,
-                )),
+        let mut out: Vec<(NixString, Value)> = Vec::with_capacity(merged.len());
+        for (key, vals) in merged {
+            let val = Value::Thunk(Thunk::new_suspended_call2(
+                f.clone(),
+                key.clone().into(),
                 Value::List(NixList::construct(vals.len(), vals)),
                 span,
             ));
-            (key, val)
-        });
+            out.push((key, val));
+        }
+        out.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
 
-        Ok(Value::attrs(NixAttrs::from_iter(attrs)))
+        Ok(Value::attrs(NixAttrs::from_sorted_parts(out, None)))
     }
 
     #[builtin("convertHash")]
@@ -1837,7 +1873,6 @@ impl GenericClosureKeys {
         co: &GenCo,
         key: Value,
     ) -> Result<Result<bool, CatchableErrorKind>, ErrorKind> {
-        let span = generators::request_span(co).await;
         let key = generators::request_force(co, key).await;
         match key {
             Value::Catchable(c) => Ok(Err(*c)),
@@ -1848,6 +1883,7 @@ impl GenericClosureKeys {
                 Ok(Ok(set.insert(n)))
             }
             other_key => {
+                let span = generators::request_span(co).await;
                 // Migrate previously inserted ints into `other` so mixed comparisons (`1 == 1.0`,
                 // type errors) match Nix semantics identically.
                 if let Some(ints) = self.ints.take() {
@@ -1917,10 +1953,245 @@ impl GenericClosureKeys {
     }
 }
 
+fn attach_sync_builtins(builtins: &mut [(&'static str, Value)]) {
+    fn sync_is_null(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        Ok(Value::Bool(matches!(args[0], Value::Null)))
+    }
+    fn sync_is_bool(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        Ok(Value::Bool(matches!(args[0], Value::Bool(_))))
+    }
+    fn sync_is_int(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        Ok(Value::Bool(matches!(args[0], Value::Integer(_))))
+    }
+    fn sync_is_float(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        Ok(Value::Bool(matches!(args[0], Value::Float(_))))
+    }
+    fn sync_is_string(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        Ok(Value::Bool(matches!(args[0], Value::String(_))))
+    }
+    fn sync_is_path(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        Ok(Value::Bool(matches!(args[0], Value::Path(_))))
+    }
+    fn sync_is_list(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        Ok(Value::Bool(matches!(args[0], Value::List(_))))
+    }
+    fn sync_is_attrs(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        Ok(Value::Bool(matches!(args[0], Value::Attrs(_))))
+    }
+    fn sync_is_function(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        Ok(Value::Bool(matches!(
+            args[0],
+            Value::Closure(_) | Value::Builtin(_)
+        )))
+    }
+    fn sync_type_of(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        Ok(Value::from(args[0].type_of()))
+    }
+    fn sync_length(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        Ok(Value::Integer(args[0].to_list()?.len() as i64))
+    }
+    fn sync_head(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        let xs = args[0].to_list()?;
+        xs.get(0).cloned().ok_or(ErrorKind::IndexOutOfBounds { index: 0 })
+    }
+    fn sync_tail(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        let xs = args[0].to_list()?;
+        if xs.is_empty() {
+            Err(ErrorKind::TailEmptyList)
+        } else {
+            let output: Vec<Value> = xs.into_iter().skip(1).collect();
+            Ok(Value::List(NixList::construct(output.len(), output)))
+        }
+    }
+    fn sync_elem_at(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        let xs = args[0].to_list()?;
+        let i = args[1].as_int()?;
+        if i < 0 {
+            Err(ErrorKind::IndexOutOfBounds { index: i })
+        } else {
+            xs.get(i as usize)
+                .cloned()
+                .ok_or(ErrorKind::IndexOutOfBounds { index: i })
+        }
+    }
+    fn sync_has_attr(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        let k = args[0].to_str()?;
+        let xs = args[1].to_attrs()?;
+        Ok(Value::Bool(xs.contains(&k)))
+    }
+    fn sync_get_attr(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        let k = args[0].to_str()?;
+        let xs = args[1].to_attrs()?;
+        xs.select(&k).cloned().ok_or_else(|| ErrorKind::AttributeNotFound {
+            name: k.to_string(),
+        })
+    }
+    fn sync_attr_names(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        let xs = args[0].to_attrs()?;
+        let mut output = Vec::with_capacity(xs.len());
+        for (k, _) in xs.iter_sorted() {
+            output.push(Value::from(k.clone()));
+        }
+        Ok(Value::List(NixList::construct(output.len(), output)))
+    }
+    fn sync_attr_values(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        let xs = args[0].to_attrs()?;
+        let mut output = Vec::with_capacity(xs.len());
+        for (_, v) in xs.iter_sorted() {
+            output.push(v.clone());
+        }
+        Ok(Value::List(NixList::construct(output.len(), output)))
+    }
+    fn sync_map(args: &mut [Value], span: codemap::Span) -> Result<Value, ErrorKind> {
+        let list = args[1].to_list()?;
+        let f = &args[0];
+        let mut out = Vec::with_capacity(list.len());
+        for val in list {
+            out.push(Value::Thunk(Thunk::new_suspended_call(
+                f.clone(),
+                val,
+                span,
+            )));
+        }
+        Ok(Value::List(out.into()))
+    }
+    fn sync_map_attrs(args: &mut [Value], span: codemap::Span) -> Result<Value, ErrorKind> {
+        let attrs = args[1].to_attrs()?;
+        if attrs.is_empty() {
+            return Ok(Value::attrs(NixAttrs::empty()));
+        }
+        let f = &args[0];
+        let out = attrs.map_values(|k, v| {
+            Value::Thunk(Thunk::new_suspended_call2(
+                f.clone(),
+                k.clone().into(),
+                v.clone(),
+                span,
+            ))
+        });
+        Ok(Value::attrs(out))
+    }
+    fn sync_gen_list(args: &mut [Value], span: codemap::Span) -> Result<Value, ErrorKind> {
+        let len = args[1].as_int()?;
+        let cap: usize = len
+            .try_into()
+            .map_err(|_| ErrorKind::Abort(format!("can not create list of size {len}")))?;
+        let f = &args[0];
+        let mut out = Vec::with_capacity(cap);
+        for i in 0..len {
+            out.push(Value::Thunk(Thunk::new_suspended_call(
+                f.clone(),
+                i.into(),
+                span,
+            )));
+        }
+        Ok(Value::List(out.into()))
+    }
+    fn sync_function_args(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        if matches!(args[0], Value::Builtin(_)) {
+            return Ok(Value::attrs(NixAttrs::empty()));
+        }
+        let lambda = args[0].as_closure()?.lambda();
+        let Some(formals) = &lambda.formals else {
+            return Ok(Value::attrs(NixAttrs::empty()));
+        };
+        Ok(Value::attrs(NixAttrs::from_iter(
+            formals.arguments.iter().map(|(k, v)| (k.clone(), *v)),
+        )))
+    }
+    fn sync_intersect_attrs(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        if matches!(args[0], Value::Attrs(_)) && matches!(args[1], Value::Attrs(_)) {
+            let x = args[0].to_attrs()?;
+            let y = args[1].to_attrs()?;
+            return Ok(Value::attrs(x.intersect(&y)));
+        }
+        Err(ErrorKind::TypeError {
+            expected: "set",
+            actual: if matches!(args[0], Value::Attrs(_)) {
+                args[1].type_of()
+            } else {
+                args[0].type_of()
+            },
+        })
+    }
+    fn sync_add(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        arithmetic_op!(&args[0], &args[1], +)
+    }
+    fn sync_sub(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        arithmetic_op!(&args[0], &args[1], -)
+    }
+    fn sync_mul(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        arithmetic_op!(&args[0], &args[1], *)
+    }
+    fn sync_div(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        arithmetic_op!(&args[0], &args[1], /)
+    }
+    fn sync_bit_and(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        Ok(Value::Integer(args[0].as_int()? & args[1].as_int()?))
+    }
+    fn sync_bit_or(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        Ok(Value::Integer(args[0].as_int()? | args[1].as_int()?))
+    }
+    fn sync_bit_xor(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        Ok(Value::Integer(args[0].as_int()? ^ args[1].as_int()?))
+    }
+    fn sync_seq(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+        Ok(std::mem::replace(&mut args[1], Value::Null))
+    }
+
+    for (name, val) in builtins.iter_mut() {
+        let spec: Option<(u8, u8, crate::value::BuiltinSyncFn)> = match *name {
+            "isNull" => Some((0b01, 0, sync_is_null)),
+            "isBool" => Some((0b01, 0, sync_is_bool)),
+            "isInt" => Some((0b01, 0, sync_is_int)),
+            "isFloat" => Some((0b01, 0, sync_is_float)),
+            "isString" => Some((0b01, 0, sync_is_string)),
+            "isPath" => Some((0b01, 0, sync_is_path)),
+            "isList" => Some((0b01, 0, sync_is_list)),
+            "isAttrs" => Some((0b01, 0, sync_is_attrs)),
+            "isFunction" => Some((0b01, 0, sync_is_function)),
+            "typeOf" => Some((0b01, 0, sync_type_of)),
+            "length" => Some((0b01, 0, sync_length)),
+            "head" => Some((0b01, 0, sync_head)),
+            "tail" => Some((0b01, 0, sync_tail)),
+            "elemAt" => Some((0b11, 0, sync_elem_at)),
+            "hasAttr" => Some((0b11, 0, sync_has_attr)),
+            "getAttr" => Some((0b11, 0, sync_get_attr)),
+            "attrNames" => Some((0b01, 0, sync_attr_names)),
+            "attrValues" => Some((0b01, 0, sync_attr_values)),
+            "map" => Some((0b10, 0, sync_map)),
+            "mapAttrs" => Some((0b10, 0, sync_map_attrs)),
+            "genList" => Some((0b10, 0, sync_gen_list)),
+            "functionArgs" => Some((0b01, 0, sync_function_args)),
+            "intersectAttrs" => Some((0b11, 0, sync_intersect_attrs)),
+            "add" => Some((0b11, 0, sync_add)),
+            "sub" => Some((0b11, 0, sync_sub)),
+            "mul" => Some((0b11, 0, sync_mul)),
+            "div" => Some((0b11, 0, sync_div)),
+            "bitAnd" => Some((0b11, 0, sync_bit_and)),
+            "bitOr" => Some((0b11, 0, sync_bit_or)),
+            "bitXor" => Some((0b11, 0, sync_bit_xor)),
+            "seq" => Some((0b01, 0, sync_seq)),
+            _ => None,
+        };
+        if let (Some((strict_mask, catch_mask, f)), Value::Builtin(b)) = (spec, val) {
+            let updated = std::mem::replace(
+                b,
+                crate::value::Builtin::new("", None, 0, |_| {
+                    unreachable!("placeholder builtin swapped immediately")
+                }),
+            )
+            .set_sync(strict_mask, catch_mask, f);
+            *b = updated;
+        }
+    }
+}
+
 /// The set of standard pure builtins in Nix, mostly concerned with
 /// data structure manipulation (string, attrs, list, etc. functions).
 pub fn pure_builtins() -> Vec<(&'static str, Value)> {
     let mut result = pure_builtins::builtins(Rc::new(BuiltinState::default()));
+    attach_sync_builtins(&mut result);
 
     // Pure-value builtins
     result.push(("nixVersion", Value::from("2.28.0-rnix")));

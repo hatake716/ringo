@@ -23,7 +23,7 @@ struct SourceSpan {
     span: codemap::Span,
 
     /// Index of the first operation covered by this span.
-    start: usize,
+    start: u32,
 }
 
 /// A chunk is a representation of a sequence of bytecode
@@ -110,6 +110,11 @@ impl Chunk {
         self.spans[0].span
     }
 
+    /// Get the first span of a chunk, if any.
+    pub fn first_span_opt(&self) -> Option<codemap::Span> {
+        self.spans.first().map(|s| s.span)
+    }
+
     /// Return the last op in the chunk together with its index, if any.
     pub fn last_op(&self) -> Option<(Op, usize)> {
         if self.code.is_empty() {
@@ -131,6 +136,7 @@ impl Chunk {
     }
 
     fn push_span(&mut self, span: codemap::Span, start: usize) {
+        let start = u32::try_from(start).expect("bytecode chunk offset exceeds u32::MAX");
         match self.spans.last_mut() {
             // We do not need to insert the same span again, as this
             // instruction was compiled from the same span as the last
@@ -145,9 +151,8 @@ impl Chunk {
     /// Retrieve the [codemap::Span] from which the instruction at
     /// `offset` was compiled.
     pub fn get_span(&self, offset: CodeIdx) -> codemap::Span {
-        let position = self
-            .spans
-            .binary_search_by(|span| span.start.cmp(&offset.0));
+        let target = offset.0 as u32;
+        let position = self.spans.binary_search_by(|span| span.start.cmp(&target));
 
         let span = match position {
             Ok(index) => &self.spans[index],
@@ -235,6 +240,18 @@ impl Chunk {
             }
 
             OpArg::Custom => match op {
+                Op::Attrs => {
+                    let mut cidx = idx.0 + 1;
+                    let (count, s1) = self.read_uvarint(cidx);
+                    cidx += s1;
+                    let (pos_start, s2) = self.read_uvarint(cidx);
+                    cidx += s2;
+                    let (pos_len, s3) = self.read_uvarint(cidx);
+                    cidx += s3;
+                    writeln!(writer, "OpAttrs(count={count}, pos={pos_start}..+{pos_len})")?;
+                    Ok(cidx - idx.0)
+                }
+
                 Op::CoerceToString => {
                     let kind: CoercionKind = self.code[idx.0 + 1].into();
                     writeln!(writer, "Op{op:?}({kind:?})")?;
@@ -271,6 +288,14 @@ impl Chunk {
         }
     }
 
+    /// Release unused capacity after compilation completes.
+    pub fn shrink_to_fit(&mut self) {
+        self.code.shrink_to_fit();
+        self.constants.shrink_to_fit();
+        self.attrsets_pos_spans.shrink_to_fit();
+        self.spans.shrink_to_fit();
+    }
+
     /// Count the number of Opcodes. This function has O(n) time complexity.
     pub fn op_count(&self) -> usize {
         if self.code.is_empty() {
@@ -289,6 +314,17 @@ impl Chunk {
                 }
                 OpArg::Fixed => 3,
                 OpArg::Custom => match op {
+                    Op::Attrs => {
+                        let mut len = 1;
+                        let (_, s1) = self.read_uvarint(idx + len);
+                        len += s1;
+                        let (_, s2) = self.read_uvarint(idx + len);
+                        len += s2;
+                        let (_, s3) = self.read_uvarint(idx + len);
+                        len += s3;
+                        len
+                    }
+
                     Op::CoerceToString => 2,
 
                     Op::Closure | Op::ThunkClosure | Op::ThunkSuspended => {

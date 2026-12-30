@@ -41,14 +41,8 @@ impl Arbitrary for NixAttrs {
             )
                 .prop_map(|(name, value)| AttrsRep::KV { name, value }.into()),
             // Map representation
-            btree_map(NixString::arbitrary(), Value::arbitrary_with(args), 0..100).prop_map(
-                |map| AttrsRep::Map {
-                    attrs: map.into_iter().collect(),
-                    pos: None,
-                    sorted_keys: std::cell::OnceCell::new(),
-                }
-                .into()
-            )
+            btree_map(NixString::arbitrary(), Value::arbitrary_with(args), 0..100)
+                .prop_map(NixAttrs::from)
         ]
         .boxed()
     }

@@ -58,6 +58,7 @@ pub use crate::value::{NixContext, NixContextElement};
 pub use crate::vm::{EvalMode, generators};
 pub use crate::warnings::{EvalWarning, WarningKind};
 pub use builtin_macros;
+pub use rnix;
 use smol_str::SmolStr;
 
 pub use crate::value::{Builtin, CoercionKind, NixAttrs, NixList, NixString, Value};

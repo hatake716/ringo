@@ -10,26 +10,12 @@ use snix_castore::{
 use tracing::{Span, info, instrument, warn};
 use uuid::Uuid;
 
-use super::BuildService;
+use super::{BuildService, resolve_sandbox_shell};
 use crate::{
     buildservice::{BuildConstraints, BuildRequest, BuildUpdate, streaming::run_build_streaming},
     bwrap::Bwrap,
     sandbox::{Mount, SandboxSpec},
 };
-pub(crate) fn resolve_sandbox_shell() -> PathBuf {
-    if let Ok(p) = std::env::var("SNIX_BUILD_SANDBOX_SHELL") {
-        return PathBuf::from(p);
-    }
-    if let Some(p) = option_env!("SNIX_BUILD_SANDBOX_SHELL") {
-        return PathBuf::from(p);
-    }
-    for candidate in ["/bin/busybox", "/usr/bin/busybox", "/bin/sh"] {
-        if Path::new(candidate).exists() {
-            return PathBuf::from(candidate);
-        }
-    }
-    PathBuf::from("/bin/sh")
-}
 const DEFAULT_CONCURRENT_BUILDS: usize = 4;
 
 #[derive(serde::Deserialize, Clone, Debug, PartialEq, Eq)]

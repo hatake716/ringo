@@ -7,14 +7,30 @@ mod dummy;
 mod from_addr;
 mod grpc;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "fuse"))]
 mod oci;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "fuse"))]
 mod bwrap;
 
 #[cfg(target_os = "linux")]
 pub mod local_bwrap;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn resolve_sandbox_shell() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("SNIX_BUILD_SANDBOX_SHELL") {
+        return std::path::PathBuf::from(p);
+    }
+    if let Some(p) = option_env!("SNIX_BUILD_SANDBOX_SHELL") {
+        return std::path::PathBuf::from(p);
+    }
+    for candidate in ["/bin/busybox", "/usr/bin/busybox", "/bin/sh"] {
+        if std::path::Path::new(candidate).exists() {
+            return std::path::PathBuf::from(candidate);
+        }
+    }
+    std::path::PathBuf::from("/bin/sh")
+}
 
 pub mod streaming;
 

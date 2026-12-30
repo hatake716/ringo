@@ -5,8 +5,8 @@ version.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-snix-build.path = "../build"
-snix-castore.path = "../castore"
+snix-build = { path = "../build", default-features = false }
+snix-castore = { path = "../castore", default-features = false }
 snix-store = { path = "../store", default-features = false, features = [] }
 snix-tracing.path = "../tracing"
 nix-compat.path = "../nix-compat"

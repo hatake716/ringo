@@ -284,7 +284,6 @@ impl Op {
     pub fn arg_type(&self) -> OpArg {
         match self {
             Op::Constant
-            | Op::Attrs
             | Op::PushWith
             | Op::List
             | Op::Interpolate
@@ -301,9 +300,11 @@ impl Op {
             | Op::JumpIfNotFound
             | Op::JumpIfNoFinaliseRequest => OpArg::Fixed,
 
-            Op::CoerceToString | Op::Closure | Op::ThunkClosure | Op::ThunkSuspended => {
-                OpArg::Custom
-            }
+            Op::Attrs
+            | Op::CoerceToString
+            | Op::Closure
+            | Op::ThunkClosure
+            | Op::ThunkSuspended => OpArg::Custom,
             _ => OpArg::None,
         }
     }

@@ -21,8 +21,8 @@ fn test_simple_attrs() {
         .unwrap();
 
     assert!(
-        matches!(attrs.0.as_ref(), AttrsRep::Map { .. }),
-        "simple attribute set should use map representation",
+        matches!(attrs.0.as_ref(), AttrsRep::Sorted { .. }),
+        "simple attribute set should use sorted representation",
     )
 }
 
@@ -114,50 +114,37 @@ fn test_update_small_lhs_into_large_rhs_preserves_pos_semantics() {
     let span_b = file.span.subspan(1, 2);
     let span_rhs_override = file.span.subspan(2, 3);
 
-    let mut lhs_attrs = FxHashMap::default();
-    lhs_attrs.insert("only_lhs".into(), Value::Integer(1));
-    lhs_attrs.insert("overridden_no_rhs_pos".into(), Value::Integer(2));
-    lhs_attrs.insert("overridden_with_rhs_pos".into(), Value::Integer(3));
-    let mut lhs_pos = FxHashMap::default();
-    lhs_pos.insert("only_lhs".into(), span_a);
-    lhs_pos.insert("overridden_no_rhs_pos".into(), span_b);
-    lhs_pos.insert("overridden_with_rhs_pos".into(), span_a);
-    let lhs = NixAttrs::from(AttrsRep::Map {
-        attrs: lhs_attrs,
-        pos: Some(Box::new(lhs_pos)),
-        sorted_keys: OnceCell::new(),
-    });
+    let lhs = NixAttrs::from_sorted_parts(
+        vec![
+            ("only_lhs".into(), Value::Integer(1)),
+            ("overridden_no_rhs_pos".into(), Value::Integer(2)),
+            ("overridden_with_rhs_pos".into(), Value::Integer(3)),
+        ],
+        Some(SortedPos::All(Box::new([span_a, span_b, span_a]))),
+    );
 
-    // Make RHS larger than LHS (`m1.len() < m2.len()`), hitting the small-LHS merge branch.
-    let mut rhs_attrs = FxHashMap::default();
-    rhs_attrs.insert("overridden_no_rhs_pos".into(), Value::Integer(20));
-    rhs_attrs.insert("overridden_with_rhs_pos".into(), Value::Integer(30));
-    rhs_attrs.insert("extra1".into(), Value::Integer(1));
-    rhs_attrs.insert("extra2".into(), Value::Integer(2));
-    rhs_attrs.insert("extra3".into(), Value::Integer(3));
-    let mut rhs_pos = FxHashMap::default();
-    rhs_pos.insert("overridden_with_rhs_pos".into(), span_rhs_override);
-    let rhs = NixAttrs::from(AttrsRep::Map {
-        attrs: rhs_attrs,
-        pos: Some(Box::new(rhs_pos)),
-        sorted_keys: OnceCell::new(),
-    });
+    // Make RHS larger than LHS, hitting the small-LHS merge branch.
+    let rhs = NixAttrs::from_sorted_parts(
+        vec![
+            ("extra1".into(), Value::Integer(1)),
+            ("extra2".into(), Value::Integer(2)),
+            ("extra3".into(), Value::Integer(3)),
+            ("overridden_no_rhs_pos".into(), Value::Integer(20)),
+            ("overridden_with_rhs_pos".into(), Value::Integer(30)),
+        ],
+        SortedPos::from_opts(vec![None, None, None, None, Some(span_rhs_override)]),
+    );
 
     let merged = lhs.update(rhs);
     assert_eq!(merged.select("only_lhs").unwrap().as_int().unwrap(), 1);
     assert_eq!(merged.select("overridden_no_rhs_pos").unwrap().as_int().unwrap(), 20);
     assert_eq!(merged.select("overridden_with_rhs_pos").unwrap().as_int().unwrap(), 30);
-    match merged.0.as_ref() {
-        AttrsRep::Map { pos: Some(pos), .. } => {
-            assert_eq!(pos.get(&NixString::from("only_lhs")), Some(&span_a));
-            assert_eq!(pos.get(&NixString::from("overridden_no_rhs_pos")), None);
-            assert_eq!(
-                pos.get(&NixString::from("overridden_with_rhs_pos")),
-                Some(&span_rhs_override)
-            );
-        }
-        other => panic!("unexpected attrs rep: {other:?}"),
-    }
+    assert_eq!(merged.get_attr_pos("only_lhs"), Some(span_a));
+    assert_eq!(merged.get_attr_pos("overridden_no_rhs_pos"), None);
+    assert_eq!(
+        merged.get_attr_pos("overridden_with_rhs_pos"),
+        Some(span_rhs_override)
+    );
 }
 
 #[test]
@@ -171,31 +158,23 @@ fn test_update_shared_rc_preserves_values_and_pos_both_directions() {
     let span_r1 = file.span.subspan(2, 3);
     let span_r2 = file.span.subspan(3, 4);
 
-    let mut small_attrs = FxHashMap::default();
-    small_attrs.insert("shared".into(), Value::Integer(1));
-    small_attrs.insert("only_small".into(), Value::Integer(2));
-    let mut small_pos = FxHashMap::default();
-    small_pos.insert("shared".into(), span_l1);
-    small_pos.insert("only_small".into(), span_l2);
-    let small = NixAttrs::from(AttrsRep::Map {
-        attrs: small_attrs,
-        pos: Some(Box::new(small_pos)),
-        sorted_keys: OnceCell::new(),
-    });
+    let small = NixAttrs::from_sorted_parts(
+        vec![
+            ("only_small".into(), Value::Integer(2)),
+            ("shared".into(), Value::Integer(1)),
+        ],
+        Some(SortedPos::All(Box::new([span_l2, span_l1]))),
+    );
 
-    let mut large_attrs = FxHashMap::default();
-    large_attrs.insert("shared".into(), Value::Integer(10));
-    large_attrs.insert("extra_a".into(), Value::Integer(20));
-    large_attrs.insert("extra_b".into(), Value::Integer(30));
-    large_attrs.insert("extra_c".into(), Value::Integer(40));
-    let mut large_pos = FxHashMap::default();
-    large_pos.insert("shared".into(), span_r1);
-    large_pos.insert("extra_a".into(), span_r2);
-    let large = NixAttrs::from(AttrsRep::Map {
-        attrs: large_attrs,
-        pos: Some(Box::new(large_pos)),
-        sorted_keys: OnceCell::new(),
-    });
+    let large = NixAttrs::from_sorted_parts(
+        vec![
+            ("extra_a".into(), Value::Integer(20)),
+            ("extra_b".into(), Value::Integer(30)),
+            ("extra_c".into(), Value::Integer(40)),
+            ("shared".into(), Value::Integer(10)),
+        ],
+        SortedPos::from_opts(vec![Some(span_r2), None, None, Some(span_r1)]),
+    );
 
     // Keep extra clones alive so both `small` and `large` have strong_count > 1.
     let small_pin = small.clone();
@@ -234,33 +213,23 @@ fn test_overlay_update_pos_iter_sorted_intersect_remove() {
     let s2 = file.span.subspan(1, 2);
     let s3 = file.span.subspan(2, 3);
 
-    let mut base_attrs = FxHashMap::default();
-    let mut base_pos = FxHashMap::default();
-    for i in 0..100 {
-        let k: NixString = format!("k{i:03}").into();
-        base_attrs.insert(k.clone(), Value::Integer(i));
-        base_pos.insert(k, s1);
-    }
-    let base = NixAttrs::from(AttrsRep::Map {
-        attrs: base_attrs,
-        pos: Some(Box::new(base_pos)),
-        sorted_keys: OnceCell::new(),
-    });
+    let base_entries: Vec<(NixString, Value)> = (0..100)
+        .map(|i| (format!("k{i:03}").into(), Value::Integer(i)))
+        .collect();
+    let base_pos = vec![s1; 100].into_boxed_slice();
+    let base = NixAttrs::from_sorted_parts(base_entries, Some(SortedPos::All(base_pos)));
     let base_pin = base.clone(); // force strong_count > 1
 
-    let mut d1_attrs = FxHashMap::default();
-    d1_attrs.insert("k000".into(), Value::Integer(1000));
-    d1_attrs.insert("new_a".into(), Value::Integer(2000));
-    let mut d1_pos = FxHashMap::default();
-    d1_pos.insert("new_a".into(), s2);
-    let d1 = NixAttrs::from(AttrsRep::Map {
-        attrs: d1_attrs,
-        pos: Some(Box::new(d1_pos)),
-        sorted_keys: OnceCell::new(),
-    });
+    let d1 = NixAttrs::from_sorted_parts(
+        vec![
+            ("k000".into(), Value::Integer(1000)),
+            ("new_a".into(), Value::Integer(2000)),
+        ],
+        SortedPos::from_opts(vec![None, Some(s2)]),
+    );
 
     let ov1 = base.update(d1);
-    assert!(matches!(ov1.0.as_ref(), AttrsRep::Overlay { depth: 1, .. }));
+    assert!(matches!(ov1.0.as_ref(), AttrsRep::Overlay(ov) if ov.depth == 1));
     assert_eq!(ov1.len(), 101);
     assert_eq!(ov1.select("k000").unwrap().as_int().unwrap(), 1000);
     // Overridden key without rhs pos MUST return None (not base's s1)!
@@ -269,17 +238,12 @@ fn test_overlay_update_pos_iter_sorted_intersect_remove() {
     assert_eq!(ov1.get_attr_pos("new_a"), Some(s2));
 
     let ov1_pin = ov1.clone();
-    let mut d2_attrs = FxHashMap::default();
-    d2_attrs.insert("k000".into(), Value::Integer(9999));
-    let mut d2_pos = FxHashMap::default();
-    d2_pos.insert("k000".into(), s3);
-    let d2 = NixAttrs::from(AttrsRep::Map {
-        attrs: d2_attrs,
-        pos: Some(Box::new(d2_pos)),
-        sorted_keys: OnceCell::new(),
-    });
+    let d2 = NixAttrs::from_sorted_parts(
+        vec![("k000".into(), Value::Integer(9999))],
+        Some(SortedPos::All(Box::new([s3]))),
+    );
     let ov2 = ov1.update(d2);
-    assert!(matches!(ov2.0.as_ref(), AttrsRep::Overlay { depth: 2, .. }));
+    assert!(matches!(ov2.0.as_ref(), AttrsRep::Overlay(ov) if ov.depth == 2));
     assert_eq!(ov2.len(), 101);
     assert_eq!(ov2.select("k000").unwrap().as_int().unwrap(), 9999);
     assert_eq!(ov2.get_attr_pos("k000"), Some(s3));

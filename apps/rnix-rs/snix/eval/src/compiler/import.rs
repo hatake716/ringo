@@ -50,14 +50,14 @@ async fn import_with_globals(
     reader.read_to_string(&mut contents)?;
 
     let parsed = rnix::ast::Root::parse(&contents);
-    let errors = parsed.errors();
-    let file = source.add_file(path.to_string_lossy().to_string(), contents.to_owned());
+    let errors = parsed.errors().to_vec();
+    let file = source.add_file(path.to_string_lossy().to_string(), contents);
 
     if !errors.is_empty() {
         return Err(ErrorKind::ImportParseError {
             path,
             file,
-            errors: errors.to_vec(),
+            errors,
         });
     }
 

@@ -1691,6 +1691,27 @@ fn cmd_store(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
         return Ok(());
     }
 
+    if sub == "dump-path" {
+        let p = positionals.first().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "nix store dump-path requires a store path")
+        })?;
+        let cfg = opts.build_config()?;
+        nix_compat::store_path::set_global_store_dir(&cfg.logical_store_dir);
+        let direct_real = if let Ok((sp, _subpath)) = StorePath::from_absolute_path_full(p) {
+            Some(cfg.store_dir.join(sp.to_string()))
+        } else {
+            None
+        };
+        if let Some(real) = direct_real
+            && real.symlink_metadata().is_ok()
+        {
+            let mut stdout = io::stdout().lock();
+            snix_store::nar::write_fs_to_nar(&real, &mut stdout)?;
+            io::Write::flush(&mut stdout)?;
+            return Ok(());
+        }
+    }
+
     let rt = RnixRuntime::new(&opts)?;
 
     match sub {

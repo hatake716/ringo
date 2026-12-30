@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use super::{
     BuildConstraints, BuildFailure, BuildRequest, BuildService, BuildUpdate,
-    bwrap::resolve_sandbox_shell,
+    resolve_sandbox_shell,
     streaming::{run_build_streaming, run_build_streaming_local},
 };
 use crate::{

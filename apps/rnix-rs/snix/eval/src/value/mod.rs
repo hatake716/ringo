@@ -28,12 +28,14 @@ use crate::errors::{CatchableErrorKind, ErrorKind};
 use crate::opcode::StackIdx;
 use crate::vm::generators::{self, GenCo};
 pub use attrs::NixAttrs;
-pub use builtin::{Builtin, BuiltinResult};
+pub(crate) use builtin::BuiltinFastResult;
+pub use builtin::{Builtin, BuiltinSyncFn};
 pub(crate) use function::Formals;
 pub use function::{Closure, Lambda};
 pub use list::NixList;
 pub use path::canon_path;
 pub use string::{NixContext, NixContextElement, NixString};
+pub(crate) use thunk::ForceStep;
 pub use thunk::Thunk;
 
 pub use self::thunk::ThunkSet;

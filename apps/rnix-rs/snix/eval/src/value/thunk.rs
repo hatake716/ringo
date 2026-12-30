@@ -28,7 +28,6 @@ use std::{
 use crate::{
     Value,
     errors::ErrorKind,
-    opcode::Op,
     upvalues::Upvalues,
     value::Closure,
     vm::generators::{self, GenCo},
@@ -37,6 +36,30 @@ use crate::{
 use super::{Lambda, TotalDisplay};
 use codemap::Span;
 
+pub(crate) enum ForceStep {
+    Evaluated(Value),
+    InfiniteRecursion(ErrorKind),
+    Native(Box<dyn Fn() -> Result<Value, ErrorKind>>),
+    Suspended {
+        lambda: Rc<Lambda>,
+        upvalues: Rc<Upvalues>,
+        span: Span,
+    },
+    SuspendedCall {
+        callee: Value,
+        arg: Value,
+        span: Span,
+    },
+    SuspendedCall2 {
+        callee: Value,
+        arg1: Value,
+        arg2: Value,
+        span: Span,
+    },
+    FlattenSelf,
+    Nested(Thunk),
+}
+
 /// Internal representation of a suspended native thunk.
 struct SuspendedNative(Box<dyn Fn() -> Result<Value, ErrorKind>>);
 
@@ -44,6 +67,13 @@ impl Debug for SuspendedNative {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "SuspendedNative({:p})", self.0)
     }
+}
+
+#[derive(Debug)]
+struct BlackholeInfo {
+    forced_at: Span,
+    suspended_at: Option<Span>,
+    content_span: Option<Span>,
 }
 
 /// Internal representation of the different states of a thunk.
@@ -58,28 +88,21 @@ enum ThunkRepr {
     Suspended {
         lambda: Rc<Lambda>,
         upvalues: Rc<Upvalues>,
-        span: Span,
     },
+
+    /// Lightweight suspended single-argument call `callee arg` (avoids allocating a Lambda/Chunk).
+    SuspendedCall(Box<(Value, Value, Span)>),
+
+    /// Lightweight suspended two-argument call `(callee arg1) arg2` (avoids double-wrapping).
+    SuspendedCall2(Box<(Value, Value, Value, Span)>),
 
     /// Thunk is a suspended native computation.
     Native(SuspendedNative),
 
     /// Thunk currently under-evaluation; encountering a blackhole
     /// value means that infinite recursion has occurred.
-    Blackhole {
-        /// Span at which the thunk was first forced.
-        forced_at: Span,
+    Blackhole(Box<BlackholeInfo>),
 
-        /// Span at which the thunk was originally suspended.
-        suspended_at: Option<Span>,
-
-        /// Span of the first instruction of the actual code inside
-        /// the thunk.
-        content_span: Option<Span>,
-    },
-
-    // TODO(amjoseph): consider changing `Value` to `Rc<Value>` to avoid
-    // expensive clone()s in Thunk::force().
     /// Fully evaluated thunk.
     Evaluated(Value),
 }
@@ -91,6 +114,8 @@ impl ThunkRepr {
             ThunkRepr::Blackhole { .. } => "thunk(blackhole)".to_string(),
             ThunkRepr::Native(_) => "thunk(native)".to_string(),
             ThunkRepr::Suspended { lambda, .. } => format!("thunk({:p})", *lambda),
+            ThunkRepr::SuspendedCall(_) => "thunk(call)".to_string(),
+            ThunkRepr::SuspendedCall2(_) => "thunk(call2)".to_string(),
         }
     }
 
@@ -100,7 +125,10 @@ impl ThunkRepr {
         match self {
             ThunkRepr::Evaluated(value) => value,
             ThunkRepr::Blackhole { .. } => panic!("Thunk::expect() called on a black-holed thunk"),
-            ThunkRepr::Suspended { .. } | ThunkRepr::Native(_) => {
+            ThunkRepr::Suspended { .. }
+            | ThunkRepr::SuspendedCall(_)
+            | ThunkRepr::SuspendedCall2(_)
+            | ThunkRepr::Native(_) => {
                 panic!("Thunk::expect() called on a suspended thunk")
             }
         }
@@ -110,7 +138,10 @@ impl ThunkRepr {
         match self {
             ThunkRepr::Evaluated(value) => value,
             ThunkRepr::Blackhole { .. } => panic!("Thunk::expect() called on a black-holed thunk"),
-            ThunkRepr::Suspended { .. } | ThunkRepr::Native(_) => {
+            ThunkRepr::Suspended { .. }
+            | ThunkRepr::SuspendedCall(_)
+            | ThunkRepr::SuspendedCall2(_)
+            | ThunkRepr::Native(_) => {
                 panic!("Thunk::expect() called on a suspended thunk")
             }
         }
@@ -133,21 +164,39 @@ impl ThunkRepr {
 pub struct Thunk(Rc<RefCell<ThunkRepr>>);
 
 impl Thunk {
-    pub fn new_closure(lambda: Rc<Lambda>) -> Self {
+    pub fn new_closure_with_upvalues(lambda: Rc<Lambda>, upvalues: Rc<Upvalues>) -> Self {
         Thunk(Rc::new(RefCell::new(ThunkRepr::Evaluated(Value::Closure(
-            Rc::new(Closure {
-                upvalues: Rc::new(Upvalues::with_capacity(lambda.upvalue_count)),
-                lambda: lambda.clone(),
-            }),
+            Rc::new(Closure { upvalues, lambda }),
         )))))
     }
 
-    pub fn new_suspended(lambda: Rc<Lambda>, span: Span) -> Self {
+    pub fn new_suspended_with_upvalues(
+        lambda: Rc<Lambda>,
+        upvalues: Rc<Upvalues>,
+        _span: Span,
+    ) -> Self {
         Thunk(Rc::new(RefCell::new(ThunkRepr::Suspended {
-            upvalues: Rc::new(Upvalues::with_capacity(lambda.upvalue_count)),
-            lambda: lambda.clone(),
-            span,
+            upvalues,
+            lambda,
         })))
+    }
+
+    pub fn new_closure(lambda: Rc<Lambda>) -> Self {
+        let upvalues = if lambda.upvalue_count == 0 {
+            Upvalues::empty_rc()
+        } else {
+            Rc::new(Upvalues::with_capacity(lambda.upvalue_count as usize))
+        };
+        Self::new_closure_with_upvalues(lambda, upvalues)
+    }
+
+    pub fn new_suspended(lambda: Rc<Lambda>, span: Span) -> Self {
+        let upvalues = if lambda.upvalue_count == 0 {
+            Upvalues::empty_rc()
+        } else {
+            Rc::new(Upvalues::with_capacity(lambda.upvalue_count as usize))
+        };
+        Self::new_suspended_with_upvalues(lambda, upvalues, span)
     }
 
     pub fn new_suspended_native(native: Box<dyn Fn() -> Result<Value, ErrorKind>>) -> Self {
@@ -156,51 +205,49 @@ impl Thunk {
         )))))
     }
 
-    /// Helper function to create a [`Thunk`] that calls a function given as the
-    /// [`Value`] `callee` with the argument `arg` when it is forced. This is
-    /// particularly useful in builtin implementations if the result of calling
-    /// a function does not need to be forced immediately, because e.g. it is
-    /// stored in an attribute set.
+    /// Helper function to create a [`Thunk`] that calls `callee arg` when forced,
+    /// without allocating a full `Lambda` / `Chunk` / `Upvalues`.
     pub fn new_suspended_call(callee: Value, arg: Value, span: Span) -> Self {
-        let mut lambda = Lambda::default();
+        Thunk(Rc::new(RefCell::new(ThunkRepr::SuspendedCall(Box::new((
+            callee, arg, span,
+        ))))))
+    }
 
-        let arg_idx = lambda.chunk().push_constant(arg);
-        let f_idx = lambda.chunk().push_constant(callee);
-
-        // This is basically a recreation of compile_apply():
-        // We need to push the argument onto the stack and then the function.
-        // The function (not the argument) needs to be forced before calling.
-        lambda.chunk.push_op(Op::Constant, span);
-        lambda.chunk.push_uvarint(arg_idx.0 as u64);
-        lambda.chunk.push_op(Op::Constant, span);
-        lambda.chunk.push_uvarint(f_idx.0 as u64);
-        lambda.chunk.push_op(Op::Force, span);
-        lambda.chunk.push_op(Op::Call, span);
-
-        // Inform the VM that the chunk has ended
-        lambda.chunk.push_op(Op::Return, span);
-
-        Thunk(Rc::new(RefCell::new(ThunkRepr::Suspended {
-            upvalues: Rc::new(Upvalues::with_capacity(0)),
-            lambda: Rc::new(lambda),
-            span,
-        })))
+    /// Helper function to create a [`Thunk`] that calls `(callee arg1) arg2` when forced,
+    /// avoiding double-wrapping two suspended call thunks in `mapAttrs` / `zipAttrsWith`.
+    pub fn new_suspended_call2(callee: Value, arg1: Value, arg2: Value, span: Span) -> Self {
+        Thunk(Rc::new(RefCell::new(ThunkRepr::SuspendedCall2(Box::new((
+            callee, arg1, arg2, span,
+        ))))))
     }
 
     fn prepare_blackhole(&self, forced_at: Span) -> ThunkRepr {
-        match &*self.0.borrow() {
-            ThunkRepr::Suspended { span, lambda, .. } => ThunkRepr::Blackhole {
+        let info = match &*self.0.borrow() {
+            ThunkRepr::Suspended { lambda, .. } => {
+                let first = lambda.chunk.first_span_opt();
+                BlackholeInfo {
+                    forced_at,
+                    suspended_at: first,
+                    content_span: first,
+                }
+            }
+            ThunkRepr::SuspendedCall(boxed) => BlackholeInfo {
                 forced_at,
-                suspended_at: Some(*span),
-                content_span: Some(lambda.chunk.first_span()),
+                suspended_at: Some(boxed.2),
+                content_span: Some(boxed.2),
             },
-
-            _ => ThunkRepr::Blackhole {
+            ThunkRepr::SuspendedCall2(boxed) => BlackholeInfo {
+                forced_at,
+                suspended_at: Some(boxed.3),
+                content_span: Some(boxed.3),
+            },
+            _ => BlackholeInfo {
                 forced_at,
                 suspended_at: None,
                 content_span: None,
             },
-        }
+        };
+        ThunkRepr::Blackhole(Box::new(info))
     }
 
     pub async fn force(myself: Thunk, co: GenCo, span: Span) -> Result<Value, ErrorKind> {
@@ -231,15 +278,11 @@ impl Thunk {
             match inner {
                 // If there was already a blackhole in the thunk, this is an
                 // evaluation cycle.
-                ThunkRepr::Blackhole {
-                    forced_at,
-                    suspended_at,
-                    content_span,
-                } => {
+                ThunkRepr::Blackhole(info) => {
                     return Err(ErrorKind::InfiniteRecursion {
-                        first_force: forced_at,
-                        suspended_at,
-                        content_span,
+                        first_force: info.forced_at,
+                        suspended_at: info.suspended_at,
+                        content_span: info.content_span,
                     });
                 }
 
@@ -253,15 +296,40 @@ impl Thunk {
 
                 // When encountering a suspended thunk, request that the VM enters
                 // it and produces the result.
-                ThunkRepr::Suspended {
-                    lambda,
-                    upvalues,
-                    span,
-                } => {
-                    // TODO(amjoseph): use #[tailcall::mutual] here.  This can
-                    // be turned into a tailcall to vm::execute_bytecode() by
-                    // passing `also_update` to it.
-                    let value = generators::request_enter_lambda(co, lambda, upvalues, span).await;
+                ThunkRepr::Suspended { lambda, upvalues } => {
+                    let thunk_span = lambda.chunk.first_span_opt().unwrap_or(span);
+                    let value =
+                        generators::request_enter_lambda(co, lambda, upvalues, thunk_span).await;
+                    myself.0.replace(ThunkRepr::Evaluated(value));
+                    continue;
+                }
+
+                ThunkRepr::SuspendedCall(boxed) => {
+                    let (callee, arg, _call_span) = *boxed;
+                    let callee = generators::request_force(co, callee).await;
+                    let value = if callee.is_catchable() {
+                        callee
+                    } else {
+                        generators::request_call_with(co, callee, [arg]).await
+                    };
+                    myself.0.replace(ThunkRepr::Evaluated(value));
+                    continue;
+                }
+
+                ThunkRepr::SuspendedCall2(boxed) => {
+                    let (callee, arg1, arg2, _call_span) = *boxed;
+                    let callee = generators::request_force(co, callee).await;
+                    let value = if callee.is_catchable() {
+                        callee
+                    } else {
+                        let partial = generators::request_call_with(co, callee, [arg1]).await;
+                        let partial = generators::request_force(co, partial).await;
+                        if partial.is_catchable() {
+                            partial
+                        } else {
+                            generators::request_call_with(co, partial, [arg2]).await
+                        }
+                    };
                     myself.0.replace(ThunkRepr::Evaluated(value));
                     continue;
                 }
@@ -314,13 +382,97 @@ impl Thunk {
     pub fn is_suspended(&self) -> bool {
         matches!(
             *self.0.borrow(),
-            ThunkRepr::Suspended { .. } | ThunkRepr::Native(_)
+            ThunkRepr::Suspended { .. }
+                | ThunkRepr::SuspendedCall(_)
+                | ThunkRepr::SuspendedCall2(_)
+                | ThunkRepr::Native(_)
         )
     }
 
-    /// Returns true if forcing this thunk will not change it.
     pub fn is_forced(&self) -> bool {
         self.0.borrow().is_forced()
+    }
+
+    /// Return a cloned value if this thunk is already fully evaluated, else `None`.
+    #[inline]
+    pub fn peek_forced(&self) -> Option<Value> {
+        let borrow = self.0.borrow();
+        if borrow.is_forced() {
+            Some(borrow.expect_ref().clone())
+        } else {
+            None
+        }
+    }
+
+    /// Unwrap or clone the evaluated value if already fully forced; otherwise return `Err(self)`.
+    #[inline]
+    pub fn try_unwrap_forced(self) -> Result<Value, Self> {
+        if self.is_forced() {
+            Ok(self.unwrap_or_clone())
+        } else {
+            Err(self)
+        }
+    }
+
+    /// Begin forcing this thunk for the VM's zero-generator `force_thunk` loop.
+    pub(crate) fn take_force_step(&self, forced_at: Span) -> ForceStep {
+        {
+            let borrow = self.0.borrow();
+            if borrow.is_forced() {
+                return ForceStep::Evaluated(borrow.expect_ref().clone());
+            }
+        }
+        let inner = self.0.replace(self.prepare_blackhole(forced_at));
+        match inner {
+            ThunkRepr::Blackhole(info) => {
+                ForceStep::InfiniteRecursion(ErrorKind::InfiniteRecursion {
+                    first_force: info.forced_at,
+                    suspended_at: info.suspended_at,
+                    content_span: info.content_span,
+                })
+            }
+            ThunkRepr::Native(native) => ForceStep::Native(native.0),
+            ThunkRepr::Suspended { lambda, upvalues } => {
+                let span = lambda.chunk.first_span_opt().unwrap_or(forced_at);
+                ForceStep::Suspended {
+                    lambda,
+                    upvalues,
+                    span,
+                }
+            }
+            ThunkRepr::SuspendedCall(boxed) => {
+                let (callee, arg, span) = *boxed;
+                ForceStep::SuspendedCall { callee, arg, span }
+            }
+            ThunkRepr::SuspendedCall2(boxed) => {
+                let (callee, arg1, arg2, span) = *boxed;
+                ForceStep::SuspendedCall2 {
+                    callee,
+                    arg1,
+                    arg2,
+                    span,
+                }
+            }
+            ThunkRepr::Evaluated(Value::Thunk(inner_thunk)) => {
+                match Rc::try_unwrap(inner_thunk.0) {
+                    Ok(refcell) => {
+                        self.0.replace(refcell.into_inner());
+                        ForceStep::FlattenSelf
+                    }
+                    Err(rc) => ForceStep::Nested(Thunk(rc)),
+                }
+            }
+            ThunkRepr::Evaluated(val) => {
+                self.0.replace(ThunkRepr::Evaluated(val.clone()));
+                ForceStep::Evaluated(val)
+            }
+        }
+    }
+
+    /// Replace this thunk's contents with a fully evaluated `Value`.
+    #[inline]
+    pub(crate) fn set_evaluated(&self, value: Value) {
+        self.0.replace(ThunkRepr::Evaluated(value));
     }
 
     /// Returns a reference to the inner evaluated value of a thunk.
@@ -333,7 +485,10 @@ impl Thunk {
         Ref::map(self.0.borrow(), |thunk| match thunk {
             ThunkRepr::Evaluated(value) => value,
             ThunkRepr::Blackhole { .. } => panic!("Thunk::value called on a black-holed thunk"),
-            ThunkRepr::Suspended { .. } | ThunkRepr::Native(_) => {
+            ThunkRepr::Suspended { .. }
+            | ThunkRepr::SuspendedCall(_)
+            | ThunkRepr::SuspendedCall2(_)
+            | ThunkRepr::Native(_) => {
                 panic!("Thunk::value called on a suspended thunk")
             }
         })
@@ -400,7 +555,10 @@ impl TotalDisplay for Thunk {
 
         match &*self.0.borrow() {
             ThunkRepr::Evaluated(v) => v.total_fmt(f, set),
-            ThunkRepr::Suspended { .. } | ThunkRepr::Native(_) => f.write_str("<CODE>"),
+            ThunkRepr::Suspended { .. }
+            | ThunkRepr::SuspendedCall(_)
+            | ThunkRepr::SuspendedCall2(_)
+            | ThunkRepr::Native(_) => f.write_str("<CODE>"),
             other => write!(f, "internal[{}]", other.debug_repr()),
         }
     }
@@ -429,5 +587,19 @@ impl ThunkSet {
     /// has already been seen. Will mark the pointer as seen otherwise.
     pub(crate) fn insert_ptr(&mut self, ptr: *const ()) -> bool {
         self.0.insert(ptr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ThunkRepr;
+
+    #[test]
+    fn thunk_repr_size() {
+        assert!(
+            std::mem::size_of::<ThunkRepr>() <= 24,
+            "ThunkRepr size was {}",
+            std::mem::size_of::<ThunkRepr>()
+        );
     }
 }

@@ -26,11 +26,11 @@ rustyline.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-snix-build = { path = "../../build" }
+snix-build = { path = "../../build", default-features = false }
 snix-build-glue = { path = "../../build-glue" }
-snix-castore = { path = "../../castore" }
-snix-eval = { path = "../../eval" }
-snix-glue = { path = "../../glue" }
+snix-castore = { path = "../../castore", default-features = false }
+snix-eval = { path = "../../eval", default-features = false, features = ["impure"] }
+snix-glue = { path = "../../glue", default-features = false }
 snix-store = { path = "../../store", default-features = false, features = [] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["full"] }

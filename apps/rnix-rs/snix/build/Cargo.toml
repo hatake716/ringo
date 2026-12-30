@@ -16,8 +16,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["process"] }
 tokio-util = { workspace = true, features = ["io"] }
 tonic.workspace = true
-# TODO: put the fuse dep behind a feature flag?
-snix-castore = { path = "../castore", features = ["fuse"] }
+snix-castore = { path = "../castore", default-features = false }
 snix-tracing = { path = "../tracing", features = ["clap", "tonic"] }
 tracing.workspace = true
 tracing-futures = { version = "0.2.5", default-features = false, features = [
@@ -43,7 +42,8 @@ uuid = { version = "1.7.0", features = ["v4"] }
 tonic-prost-build.workspace = true
 
 [features]
-default = []
+default = ["fuse"]
+fuse = ["snix-castore/fuse"]
 
 [dev-dependencies]
 rstest.workspace = true

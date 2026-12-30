@@ -183,7 +183,7 @@ impl SnixStoreIO {
         }
         if self
             .tokio_handle
-            .block_on(self.scheduler.realize_store_path_metadata(store_path))?
+            .block_on(self.scheduler.realize_known_store_path_metadata(store_path))?
             .is_some()
             && self.is_valid_on_disk(store_path)
         {
@@ -280,7 +280,7 @@ impl SnixStoreIO {
         store_path: &StorePathRef<'_>,
         sub_path: &snix_castore::Path,
     ) -> io::Result<Option<PathInfo>> {
-        let mut path_info = match self.scheduler.realize_store_path(store_path).await? {
+        let mut path_info = match self.scheduler.realize_known_store_path(store_path).await? {
             Some(pi) => pi,
             None => return Ok(None),
         };

@@ -12,10 +12,10 @@ parking_lot.workspace = true
 rnix-local-store.path = "../local-store"
 serde_json.workspace = true
 sha2.workspace = true
-snix-castore.path = "../castore"
-snix-store.path = "../store"
+snix-castore = { path = "../castore", default-features = false }
+snix-store = { path = "../store", default-features = false }
 snix-build-glue.path = "../build-glue"
-snix-build.path = "../build"
+snix-build = { path = "../build", default-features = false }
 tokio = { workspace = true }
 url.workspace = true
 tracing.workspace = true

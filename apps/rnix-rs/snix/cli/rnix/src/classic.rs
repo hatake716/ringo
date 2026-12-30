@@ -506,6 +506,15 @@ pub fn run_nix_store(args: &[String]) -> io::Result<()> {
         let target = positionals.first().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "nix-store --dump requires a path")
         })?;
+        let cfg = opts.build_config()?;
+        nix_compat::store_path::set_global_store_dir(&cfg.logical_store_dir);
+        let target_path = Path::new(target);
+        if target_path.symlink_metadata().is_ok() {
+            let mut stdout = io::stdout().lock();
+            snix_store::nar::write_fs_to_nar(target_path, &mut stdout)?;
+            io::Write::flush(&mut stdout)?;
+            return Ok(());
+        }
         let rt = RnixRuntime::new(&opts)?;
         rt.tokio_rt.block_on(async {
             let mut nar_reader = snix_store::nar::stream_disk_path_as_nar(PathBuf::from(target))?;

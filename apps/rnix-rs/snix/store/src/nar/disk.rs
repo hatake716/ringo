@@ -26,7 +26,7 @@ use tokio_util::io::StreamReader;
 
 use crate::nar::NarIngestionError;
 
-const IO_BUF_SIZE: usize = 64 * 1024;
+const IO_BUF_SIZE: usize = 256 * 1024;
 const PIPE_BUF_SIZE: usize = 128 * 1024;
 const ASYNC_SCAN_THRESHOLD: u64 = 256 * 1024;
 const SCAN_CHANNEL_DEPTH: usize = 8;

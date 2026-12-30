@@ -192,26 +192,17 @@ struct TrackedBinding {
     binding: Binding,
 }
 
-impl TrackedBinding {
-    /// Does this binding match the given key?
-    ///
-    /// Used to determine which binding to merge another one into.
-    fn matches(&self, key: &str) -> bool {
-        match &self.key_slot {
-            KeySlot::None { name } => name == key,
-            KeySlot::Static { name, .. } => name == key,
-            KeySlot::Dynamic { .. } => false,
-        }
-    }
-}
-
 struct TrackedBindings {
     bindings: Vec<TrackedBinding>,
+    by_name: FxHashMap<SmolStr, usize>,
 }
 
 impl TrackedBindings {
     fn new() -> Self {
-        TrackedBindings { bindings: vec![] }
+        TrackedBindings {
+            bindings: vec![],
+            by_name: FxHashMap::default(),
+        }
     }
 
     /// Attempt to merge an entry into an existing matching binding, assuming
@@ -241,10 +232,8 @@ impl TrackedBindings {
 
         // If there is no existing binding with this key, the entry can not be
         // merged.
-        // TODO: benchmark whether using a map or something is useful over the
-        // `find` here
-        let binding = match self.bindings.iter_mut().find(|b| b.matches(&name_str)) {
-            Some(b) => b,
+        let binding = match self.by_name.get(&name_str).copied() {
+            Some(idx) => &mut self.bindings[idx],
             None => return Err(entry),
         };
 
@@ -271,6 +260,13 @@ impl TrackedBindings {
 
     /// Add a completely new binding to the tracked bindings.
     fn track_new(&mut self, key_slot: KeySlot, value_slot: LocalIdx, binding: Binding) {
+        let idx = self.bindings.len();
+        match &key_slot {
+            KeySlot::None { name } | KeySlot::Static { name, .. } => {
+                self.by_name.entry(name.clone()).or_insert(idx);
+            }
+            KeySlot::Dynamic { .. } => {}
+        }
         self.bindings.push(TrackedBinding {
             key_slot,
             value_slot,
@@ -332,6 +328,7 @@ impl Compiler<'_, '_> {
         slot: LocalIdx,
         kind: BindingsKind,
         count: &mut usize,
+        pos_spans: &mut Vec<Span>,
         node: &N,
     ) -> Vec<(ast::Expr, SmolStr, Span)>
     where
@@ -387,7 +384,9 @@ impl Compiler<'_, '_> {
                         if kind.is_attrs() {
                             self.emit_constant(name.as_str().into(), &attr);
                             let span = self.span_for(&attr);
-                            self.push_attrset_pos(span);
+                            if self.file.name() != crate::REPL_LOCATION {
+                                pos_spans.push(span);
+                            }
                             self.scope_mut().declare_phantom(span, true);
                         }
 
@@ -594,7 +593,7 @@ impl Compiler<'_, '_> {
 
     /// Actually binds all tracked bindings by emitting the bytecode that places
     /// them in their stack slots.
-    fn bind_values(&mut self, bindings: TrackedBindings) {
+    fn bind_values(&mut self, bindings: TrackedBindings, pos_spans: &mut Vec<Span>) {
         let mut value_indices: Vec<LocalIdx> = vec![];
 
         for binding in bindings.bindings.into_iter() {
@@ -611,7 +610,9 @@ impl Compiler<'_, '_> {
                     let span = self.scope()[slot].span;
                     self.emit_constant(name.as_str().into(), &OrEntireFile(span));
                     self.scope_mut().mark_initialised(slot);
-                    self.push_attrset_pos(pos_span);
+                    if self.file.name() != crate::REPL_LOCATION {
+                        pos_spans.push(pos_span);
+                    }
                 }
 
                 KeySlot::Dynamic {
@@ -621,7 +622,9 @@ impl Compiler<'_, '_> {
                 } => {
                     self.compile_attr(slot, &attr);
                     self.scope_mut().mark_initialised(slot);
-                    self.push_attrset_pos(pos_span);
+                    if self.file.name() != crate::REPL_LOCATION {
+                        pos_spans.push(pos_span);
+                    }
                 }
             }
 
@@ -757,8 +760,9 @@ impl Compiler<'_, '_> {
             // as a local thunk selecting from `self` (`self.<name>`), so `__overrides` overrides
             // every recursive reference inside the set.
             let mut static_names: Vec<(SmolStr, Span)> = vec![];
+            let mut seen_static: rustc_hash::FxHashSet<SmolStr> = rustc_hash::FxHashSet::default();
             let mut push_static = |name: SmolStr, span: Span| {
-                if !static_names.iter().any(|(n, _)| n == &name) {
+                if seen_static.insert(name.clone()) {
                     static_names.push((name, span));
                 }
             };
@@ -793,11 +797,14 @@ impl Compiler<'_, '_> {
             // Step 3: Compile the base attrset as a non-recursive attrset inside this scope.
             let base_guard = c.scope_mut().begin_scope("compile_rec_with_overrides_base");
             let mut count = 0usize;
+            let mut pos_spans: Vec<Span> = Vec::new();
 
             for (name, span, temp_slot) in plain_inherits {
                 count += 1;
                 c.emit_constant(name.as_str().into(), &span);
-                c.push_attrset_pos(span);
+                if c.file.name() != crate::REPL_LOCATION {
+                    pos_spans.push(span);
+                }
                 c.scope_mut().declare_phantom(span, true);
 
                 let stack_idx = c.scope().stack_index(temp_slot);
@@ -810,10 +817,13 @@ impl Compiler<'_, '_> {
             count += inherit_froms.len();
             c.declare_namespaced_inherits(BindingsKind::Attrs, inherit_froms, &mut bindings);
             c.declare_bindings(BindingsKind::Attrs, &mut count, &mut bindings, node);
-            c.bind_values(bindings);
+            c.bind_values(bindings, &mut pos_spans);
 
+            let (pos_start, pos_len) = c.append_attrset_pos(pos_spans);
             c.push_op(Op::Attrs, node);
             c.push_uvarint(count as u64);
+            c.push_uvarint(pos_start as u64);
+            c.push_uvarint(pos_len as u64);
             c.scope_mut().end_scope(base_guard);
 
             // Step 4: Update base_attrs with base_attrs.__overrides (`base_attrs // base_attrs.__overrides`).
@@ -860,12 +870,14 @@ impl Compiler<'_, '_> {
         }
 
         let mut count = 0;
+        let mut pos_spans: Vec<Span> = Vec::new();
         let scope_guard = self.scope_mut().begin_scope("compile_bindings");
 
         // Vector to track all observed bindings.
         let mut bindings = TrackedBindings::new();
 
-        let inherit_froms = self.compile_plain_inherits(slot, kind, &mut count, node);
+        let inherit_froms =
+            self.compile_plain_inherits(slot, kind, &mut count, &mut pos_spans, node);
         self.declare_namespaced_inherits(kind, inherit_froms, &mut bindings);
         self.declare_bindings(kind, &mut count, &mut bindings, node);
 
@@ -882,11 +894,14 @@ impl Compiler<'_, '_> {
         }
 
         // Actually bind values and ensure they are on the stack.
-        self.bind_values(bindings);
+        self.bind_values(bindings, &mut pos_spans);
 
         if kind.is_attrs() {
+            let (pos_start, pos_len) = self.append_attrset_pos(pos_spans);
             self.push_op(Op::Attrs, node);
             self.push_uvarint(count as u64);
+            self.push_uvarint(pos_start as u64);
+            self.push_uvarint(pos_len as u64);
         }
 
         scope_guard
@@ -896,11 +911,11 @@ impl Compiler<'_, '_> {
     ///
     /// Unless in a non-standard scope, the encountered values are simply pushed
     /// on the stack and their indices noted in the entries vector.
-    pub(super) fn compile_let_in(&mut self, slot: LocalIdx, node: &ast::LetIn) {
+    pub(super) fn compile_let_in(&mut self, slot: LocalIdx, node: &ast::LetIn, strict: bool) {
         let guard = self.compile_bindings(slot, BindingsKind::LetIn, node);
 
         // Deal with the body, then clean up the locals afterwards.
-        self.compile(slot, node.body().unwrap());
+        self.compile_inner(slot, node.body().unwrap(), strict);
         self.cleanup_scope(node, guard);
     }
 
@@ -1039,8 +1054,12 @@ impl Compiler<'_, '_> {
 
         self.contexts[ctx_idx].scope.upvalues.push(Upvalue { kind });
 
-        let idx = UpvalueIdx(self.contexts[ctx_idx].lambda.upvalue_count);
-        self.contexts[ctx_idx].lambda.upvalue_count += 1;
+        let idx = UpvalueIdx(self.contexts[ctx_idx].lambda.upvalue_count as usize);
+        self.contexts[ctx_idx].lambda.upvalue_count = self.contexts[ctx_idx]
+            .lambda
+            .upvalue_count
+            .checked_add(1)
+            .expect("upvalue_count overflowed u32");
         idx
     }
 }

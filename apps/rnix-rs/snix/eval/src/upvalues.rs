@@ -8,8 +8,13 @@
 //! "Upvalue" is a term taken from Lua.
 
 use std::ops::Index;
+use std::rc::Rc;
 
 use crate::{Value, opcode::UpvalueIdx};
+
+thread_local! {
+    static EMPTY_UPVALUES: Rc<Upvalues> = Rc::new(Upvalues::empty());
+}
 
 /// Wrapper type to assist with assembling [Upvalues].
 /// The first bit is used to signify that data for a `with` scope is
@@ -63,63 +68,118 @@ impl UpvalueData {
 /// - Dynamic identifiers, which are not bound in any enclosing
 ///   scope
 #[derive(Clone, Debug)]
-pub struct Upvalues {
-    /// The upvalues of static identifiers.  Each static identifier
-    /// is assigned an integer identifier at compile time, which is
-    /// an index into this Vec.
-    static_upvalues: Vec<Value>,
-
-    /// The upvalues of dynamic identifiers, if any exist.  This
-    /// consists of the value passed to each enclosing `with val;`,
-    /// from outermost to innermost.
-    with_stack: Vec<Value>,
+enum UpvaluesRepr {
+    Empty,
+    One(Value),
+    Many(Box<[Value]>),
+    WithStack(Box<(Box<[Value]>, Box<[Value]>)>),
 }
 
+#[derive(Clone, Debug)]
+pub struct Upvalues(UpvaluesRepr);
+
 impl Upvalues {
-    pub fn with_capacity(count: usize) -> Self {
-        Upvalues {
-            static_upvalues: Vec::with_capacity(count),
-            with_stack: vec![],
-        }
+    #[inline]
+    pub fn empty() -> Self {
+        Upvalues(UpvaluesRepr::Empty)
+    }
+
+    #[inline]
+    pub fn one(val: Value) -> Self {
+        Upvalues(UpvaluesRepr::One(val))
+    }
+
+    #[inline]
+    pub fn empty_rc() -> Rc<Self> {
+        EMPTY_UPVALUES.with(Rc::clone)
+    }
+
+    pub fn with_capacity(_count: usize) -> Self {
+        Self::empty()
     }
 
     /// Construct an [Upvalues] instance from the raw static and with stacks.
-    pub fn from_raw_parts(static_upvalues: Vec<Value>, with_stack: Vec<Value>) -> Self {
-        Self {
-            static_upvalues,
-            with_stack,
+    pub fn from_raw_parts(mut static_upvalues: Vec<Value>, with_stack: Vec<Value>) -> Self {
+        if with_stack.is_empty() {
+            match static_upvalues.len() {
+                0 => Upvalues(UpvaluesRepr::Empty),
+                1 => Upvalues(UpvaluesRepr::One(static_upvalues.pop().unwrap())),
+                _ => Upvalues(UpvaluesRepr::Many(static_upvalues.into_boxed_slice())),
+            }
+        } else {
+            Upvalues(UpvaluesRepr::WithStack(Box::new((
+                static_upvalues.into_boxed_slice(),
+                with_stack.into_boxed_slice(),
+            ))))
         }
     }
 
     /// Get the number of static upvalues
+    #[inline]
     pub fn len(&self) -> usize {
-        self.static_upvalues.len()
+        match &self.0 {
+            UpvaluesRepr::Empty => 0,
+            UpvaluesRepr::One(_) => 1,
+            UpvaluesRepr::Many(s) => s.len(),
+            UpvaluesRepr::WithStack(b) => b.0.len(),
+        }
     }
 
     /// Retrieve a single value from the `with_stack`. Returns `None`
     /// if the stack doesn't exist or the value isn't in range.
     pub fn get_from_with_stack(&self, index: usize) -> Option<Value> {
-        self.with_stack.get(index).cloned()
+        match &self.0 {
+            UpvaluesRepr::WithStack(b) => b.1.get(index).cloned(),
+            _ => None,
+        }
     }
 
-    pub fn with_stack(&self) -> &Vec<Value> {
-        self.with_stack.as_ref()
+    pub fn with_stack(&self) -> &[Value] {
+        match &self.0 {
+            UpvaluesRepr::WithStack(b) => &b.1,
+            _ => &[],
+        }
     }
 
     pub fn with_stack_len(&self) -> usize {
-        self.with_stack.len()
+        match &self.0 {
+            UpvaluesRepr::WithStack(b) => b.1.len(),
+            _ => 0,
+        }
     }
 
     pub fn into_static_upvalues(self) -> Vec<Value> {
-        self.static_upvalues
+        match self.0 {
+            UpvaluesRepr::Empty => Vec::new(),
+            UpvaluesRepr::One(v) => vec![v],
+            UpvaluesRepr::Many(s) => s.into_vec(),
+            UpvaluesRepr::WithStack(b) => b.0.into_vec(),
+        }
     }
 
     /// Resolve deferred upvalues from the provided stack slice,
     /// mutating them in the internal upvalue slots.
     pub fn resolve_deferred_upvalues(&mut self, stack: &[Value]) {
-        for upvalue in self.static_upvalues.iter_mut() {
-            if let Value::DeferredUpvalue(update_from_idx) = upvalue {
-                *upvalue = stack[update_from_idx.0].clone();
+        match &mut self.0 {
+            UpvaluesRepr::Empty => {}
+            UpvaluesRepr::One(upvalue) => {
+                if let Value::DeferredUpvalue(update_from_idx) = upvalue {
+                    *upvalue = stack[update_from_idx.0].clone();
+                }
+            }
+            UpvaluesRepr::Many(slice) => {
+                for upvalue in slice.iter_mut() {
+                    if let Value::DeferredUpvalue(update_from_idx) = upvalue {
+                        *upvalue = stack[update_from_idx.0].clone();
+                    }
+                }
+            }
+            UpvaluesRepr::WithStack(b) => {
+                for upvalue in b.0.iter_mut() {
+                    if let Value::DeferredUpvalue(update_from_idx) = upvalue {
+                        *upvalue = stack[update_from_idx.0].clone();
+                    }
+                }
             }
         }
     }
@@ -128,8 +188,17 @@ impl Upvalues {
 impl Index<UpvalueIdx> for Upvalues {
     type Output = Value;
 
+    #[inline]
     fn index(&self, index: UpvalueIdx) -> &Self::Output {
-        &self.static_upvalues[index.0]
+        match &self.0 {
+            UpvaluesRepr::Empty => panic!("upvalue index out of bounds: {}", index.0),
+            UpvaluesRepr::One(v) => {
+                debug_assert_eq!(index.0, 0);
+                v
+            }
+            UpvaluesRepr::Many(s) => &s[index.0],
+            UpvaluesRepr::WithStack(b) => &b.0[index.0],
+        }
     }
 }
 
@@ -158,5 +227,14 @@ mod tests {
         let value = UpvalueData::from_raw(value.into_raw());
         assert!(value.captures_with());
         assert_eq!(value.count(), 1024);
+    }
+
+    #[test]
+    fn upvalues_size() {
+        assert!(
+            std::mem::size_of::<super::Upvalues>() <= 24,
+            "Upvalues size was {}",
+            std::mem::size_of::<super::Upvalues>()
+        );
     }
 }

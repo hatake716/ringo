@@ -4,8 +4,6 @@
 
 use bstr::{BStr, BString, ByteSlice, Chars};
 use rnix::ast;
-#[cfg(feature = "no_leak")]
-use rustc_hash::FxHashSet;
 use rustc_hash::FxHasher;
 use std::alloc::dealloc;
 use std::alloc::{Layout, alloc, handle_alloc_error};
@@ -18,6 +16,7 @@ use std::ops::Deref;
 use std::ptr::{self, NonNull};
 use std::slice;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde::Deserialize;
 use serde::de::{Deserializer, Visitor};
@@ -26,88 +25,54 @@ mod context;
 
 pub use context::{NixContext, NixContextElement};
 
+const IMMORTAL_REFCOUNT: u32 = u32::MAX;
+
 /// This type is never instantiated, but serves to document the memory layout of the actual heap
-/// allocation for Nix strings.
+/// allocation for Nix strings (16-byte header, now atomically refcounted).
 #[allow(dead_code)]
+#[repr(C)]
 struct NixStringInner {
-    /// The string context, if any.  Note that this is boxed to take advantage of the null pointer
-    /// niche, otherwise this field ends up being very large:
-    ///
-    /// ```notrust
-    /// >> std::mem::size_of::<Option<HashSet<String>>>()
-    /// 48
-    ///
-    /// >> std::mem::size_of::<Option<Box<HashSet<String>>>>()
-    /// 8
-    /// ```
+    /// The string context, if any.
     context: Option<Arc<NixContext>>,
-    /// The length of the data, stored *inline in the allocation*
-    length: usize,
-    /// The actual data for the string itself. Will always be `length` bytes long
+    /// Atomic reference count (`IMMORTAL_REFCOUNT` for interned strings).
+    refcount: AtomicU32,
+    /// The length of the data, stored *inline in the allocation*.
+    length: u32,
+    /// The actual data for the string itself. Will always be `length` bytes long.
     data: [u8],
 }
 
 #[allow(clippy::zst_offset)]
 impl NixStringInner {
-    /// Construct a [`Layout`] for a nix string allocation with the given length.
-    ///
-    /// Returns a tuple of:
-    /// 1. The layout itself.
-    /// 2. The offset of [`Self::length`] within the allocation, assuming the allocation starts at 0
-    /// 3. The offset of the data array within the allocation, assuming the allocation starts at 0
-    fn layout(len: usize) -> (Layout, usize, usize) {
-        let layout = Layout::new::<Option<Arc<NixContext>>>();
-        let (layout, len_offset) = layout.extend(Layout::new::<usize>()).unwrap();
-        let (layout, data_offset) = layout.extend(Layout::array::<u8>(len).unwrap()).unwrap();
-        (layout, len_offset, data_offset)
+    const RC_OFFSET: usize = std::mem::size_of::<Option<Arc<NixContext>>>();
+    const LEN_OFFSET: usize = Self::RC_OFFSET + std::mem::size_of::<AtomicU32>();
+    const DATA_OFFSET: usize = Self::LEN_OFFSET + std::mem::size_of::<u32>();
+
+    fn layout(len: usize) -> Layout {
+        let header = Layout::from_size_align(
+            Self::DATA_OFFSET,
+            std::mem::align_of::<Option<Arc<NixContext>>>(),
+        )
+        .unwrap();
+        let (layout, data_offset) = header.extend(Layout::array::<u8>(len).unwrap()).unwrap();
+        debug_assert_eq!(data_offset, Self::DATA_OFFSET);
+        layout
     }
 
-    /// Returns the [`Layout`] for an *already-allocated* nix string, loading the length from the
-    /// pointer.
-    ///
-    /// Returns a tuple of:
-    /// 1. The layout itself.
-    /// 2. The offset of [`Self::length`] within the allocation, assuming the allocation starts at 0
-    /// 3. The offset of the data array within the allocation, assuming the allocation starts at 0
-    ///
-    /// # Safety
-    ///
-    /// This function must only be called on a pointer that has been properly initialized with
-    /// [`Self::alloc`]. The data buffer may not necessarily be initialized
-    unsafe fn layout_of(this: NonNull<c_void>) -> (Layout, usize, usize) {
-        unsafe {
-            let layout = Layout::new::<Option<Arc<NixContext>>>();
-            let (_, len_offset) = layout.extend(Layout::new::<usize>()).unwrap();
-            // SAFETY: Layouts are linear, so even though we haven't involved data at all yet, we know
-            // the len_offset is a valid offset into the second field of the allocation
-            let len = *(this.as_ptr().add(len_offset) as *const usize);
-            Self::layout(len)
-        }
+    unsafe fn layout_of(this: NonNull<c_void>) -> Layout {
+        unsafe { Self::layout(Self::len(this)) }
     }
 
-    /// Allocate an *uninitialized* nix string with the given length. Writes the length to the
-    /// length value in the pointer, but leaves both context and data uninitialized
-    ///
-    /// This function is safe to call (as constructing pointers of any sort of validity is always
-    /// safe in Rust) but it is unsafe to use the resulting pointer to do anything other than
-    ///
-    /// 1. Read the length
-    /// 2. Write the context
-    /// 3. Write the data
-    ///
-    /// until the string is fully initialized
-    fn alloc(len: usize) -> NonNull<c_void> {
-        let (layout, len_offset, _data_offset) = Self::layout(len);
+    fn alloc(len: usize, initial_rc: u32) -> NonNull<c_void> {
+        let len_u32 = u32::try_from(len).expect("NixString length exceeds u32::MAX");
+        let layout = Self::layout(len);
         debug_assert_ne!(layout.size(), 0);
         unsafe {
-            // SAFETY: Layout has non-zero size, since the layout of the context and the
-            // layout of the len both have non-zero size
             let ptr = alloc(layout);
-
-            if let Some(this) = NonNull::new(ptr as *mut _) {
-                // SAFETY: We've allocated with a layout that causes the len_offset to be in-bounds
-                // and writeable, and if the allocation succeeded it won't wrap
-                ((this.as_ptr() as *mut u8).add(len_offset) as *mut usize).write(len);
+            if let Some(this) = NonNull::new(ptr as *mut c_void) {
+                let base = this.as_ptr() as *mut u8;
+                (base.add(Self::RC_OFFSET) as *mut AtomicU32).write(AtomicU32::new(initial_rc));
+                (base.add(Self::LEN_OFFSET) as *mut u32).write(len_u32);
                 debug_assert_eq!(Self::len(this), len);
                 this
             } else {
@@ -116,100 +81,40 @@ impl NixStringInner {
         }
     }
 
-    /// Deallocate the Nix string at the given pointer
-    ///
-    /// # Safety
-    ///
-    /// This function must only be called with a pointer that has been properly initialized with
-    /// [`Self::alloc`]
     unsafe fn dealloc(this: NonNull<c_void>) {
         unsafe {
             ptr::drop_in_place(Self::context_ptr(this));
-            let (layout, _, _) = Self::layout_of(this);
-            // SAFETY: okay because of the safety guarantees of this method
+            let layout = Self::layout_of(this);
             dealloc(this.as_ptr() as *mut u8, layout)
         }
     }
 
-    /// Return the length of the Nix string at the given pointer
-    ///
-    /// # Safety
-    ///
-    /// This function must only be called with a pointer that has been properly initialized with
-    /// [`Self::alloc`]
-    unsafe fn len(this: NonNull<c_void>) -> usize {
-        unsafe {
-            let (_, len_offset, _) = Self::layout_of(this);
-            // SAFETY: As long as the safety guarantees of this method are upheld, we've allocated with
-            // a layout that causes the len_offset to be in-bounds and writeable, and if the allocation
-            // succeeded it won't wrap
-            *(this.as_ptr().add(len_offset) as *const usize)
-        }
+    #[inline]
+    unsafe fn refcount_ref<'a>(this: NonNull<c_void>) -> &'a AtomicU32 {
+        unsafe { &*((this.as_ptr() as *const u8).add(Self::RC_OFFSET) as *const AtomicU32) }
     }
 
-    /// Return a pointer to the context value within the given Nix string pointer
-    ///
-    /// # Safety
-    ///
-    /// This function must only be called with a pointer that has been properly initialized with
-    /// [`Self::alloc`]
+    #[inline]
+    unsafe fn len(this: NonNull<c_void>) -> usize {
+        unsafe { *((this.as_ptr() as *const u8).add(Self::LEN_OFFSET) as *const u32) as usize }
+    }
+
+    #[inline]
     unsafe fn context_ptr(this: NonNull<c_void>) -> *mut Option<Arc<NixContext>> {
-        // SAFETY: The context is the first field in the layout of the allocation
         this.as_ptr() as *mut Option<Arc<NixContext>>
     }
 
-    /// Construct a shared reference to the context value within the given Nix string pointer
-    ///
-    /// # Safety
-    ///
-    /// This function must only be called with a pointer that has been properly initialized with
-    /// [`Self::alloc`], and where the context has been properly initialized (by writing to the
-    /// pointer returned from [`Self::context_ptr`]).
-    ///
-    /// Also, all the normal Rust rules about pointer-to-reference conversion apply. See
-    /// [`NonNull::as_ref`] for more.
+    #[inline]
     unsafe fn context_ref<'a>(this: NonNull<c_void>) -> &'a Option<Arc<NixContext>> {
         unsafe { Self::context_ptr(this).as_ref().unwrap() }
     }
 
-    /// Construct a mutable reference to the context value within the given Nix string pointer
-    ///
-    /// # Safety
-    ///
-    /// This function must only be called with a pointer that has been properly initialized with
-    /// [`Self::alloc`], and where the context has been properly initialized (by writing to the
-    /// pointer returned from [`Self::context_ptr`]).
-    ///
-    /// Also, all the normal Rust rules about pointer-to-reference conversion apply. See
-    /// [`NonNull::as_mut`] for more.
-    unsafe fn context_mut<'a>(this: NonNull<c_void>) -> &'a mut Option<Arc<NixContext>> {
-        unsafe { Self::context_ptr(this).as_mut().unwrap() }
-    }
-
-    /// Return a pointer to the data array within the given Nix string pointer
-    ///
-    /// # Safety
-    ///
-    /// This function must only be called with a pointer that has been properly initialized with
-    /// [`Self::alloc`]
+    #[inline]
     unsafe fn data_ptr(this: NonNull<c_void>) -> *mut u8 {
-        unsafe {
-            let (_, _, data_offset) = Self::layout_of(this);
-            // SAFETY: data is the third field in the layout of the allocation
-            this.as_ptr().add(data_offset) as *mut u8
-        }
+        unsafe { (this.as_ptr() as *mut u8).add(Self::DATA_OFFSET) }
     }
 
-    /// Construct a shared reference to the data slice within the given Nix string pointer
-    ///
-    /// # Safety
-    ///
-    /// This function must only be called with a pointer that has been properly initialized with
-    /// [`Self::alloc`], and where the data array has been properly initialized (by writing to the
-    /// pointer returned from [`Self::data_ptr`]).
-    ///
-    /// Also, all the normal Rust rules about pointer-to-reference conversion apply. See
-    /// [`slice::from_raw_parts`] for more.
+    #[inline]
     unsafe fn data_slice<'a>(this: NonNull<c_void>) -> &'a [u8] {
         unsafe {
             let len = Self::len(this);
@@ -218,16 +123,6 @@ impl NixStringInner {
         }
     }
 
-    /// Construct a mutable reference to the data slice within the given Nix string pointer
-    ///
-    /// # Safety
-    ///
-    /// This function must only be called with a pointer that has been properly initialized with
-    /// [`Self::alloc`], and where the data array has been properly initialized (by writing to the
-    /// pointer returned from [`Self::data_ptr`]).
-    ///
-    /// Also, all the normal Rust rules about pointer-to-reference conversion apply. See
-    /// [`slice::from_raw_parts_mut`] for more.
     #[allow(dead_code)]
     unsafe fn data_slice_mut<'a>(this: NonNull<c_void>) -> &'a mut [u8] {
         unsafe {
@@ -236,37 +131,11 @@ impl NixStringInner {
             slice::from_raw_parts_mut(data, len)
         }
     }
-
-    /// Clone the Nix string pointed to by this pointer, and return a pointer to a new Nix string
-    /// containing the same data and context.
-    ///
-    /// # Safety
-    ///
-    /// This function must only be called with a pointer that has been properly initialized with
-    /// [`Self::alloc`], and where the context has been properly initialized (by writing to the
-    /// pointer returned from [`Self::context_ptr`]), and the data array has been properly
-    /// initialized (by writing to the pointer returned from [`Self::data_ptr`]).
-    unsafe fn clone(this: NonNull<c_void>) -> NonNull<c_void> {
-        unsafe {
-            let (layout, _, _) = Self::layout_of(this);
-            let ptr = alloc(layout);
-            if let Some(new) = NonNull::new(ptr as *mut _) {
-                ptr::copy_nonoverlapping(this.as_ptr(), new.as_ptr(), layout.size());
-                Self::context_ptr(new).write(Self::context_ref(this).clone());
-                new
-            } else {
-                handle_alloc_error(layout);
-            }
-        }
-    }
 }
 
 #[derive(Default)]
 struct InternerInner {
     map: hashbrown::HashTable<NonNull<c_void>>,
-    #[cfg(feature = "no_leak")]
-    #[allow(clippy::disallowed_types)] // Not using the default hasher
-    interned_strings: FxHashSet<NonNull<c_void>>,
 }
 
 unsafe impl Send for InternerInner {}
@@ -283,15 +152,17 @@ where
 impl InternerInner {
     pub fn intern(&mut self, contents: &[u8]) -> NixString {
         let hashed = hash(contents);
-        if let Some(s) = self.map.find(hashed, |m| NixString(*m) == contents) {
+        if let Some(s) = self
+            .map
+            .find(hashed, |m| unsafe { NixStringInner::data_slice(*m) == contents })
+        {
             return NixString(*s);
         }
 
-        let string = NixString::new_inner(contents, None);
-        self.map
-            .insert_unique(hashed, string.0, |val| hash(NixString(*val).as_bytes()));
-        #[cfg(feature = "no_leak")]
-        self.interned_strings.insert(string.0);
+        let string = NixString::new_inner(contents, None, IMMORTAL_REFCOUNT);
+        self.map.insert_unique(hashed, string.0, |val| unsafe {
+            hash(NixStringInner::data_slice(*val))
+        });
         string
     }
 }
@@ -302,11 +173,6 @@ struct Interner(RefCell<InternerInner>);
 impl Interner {
     pub fn intern(&self, s: &[u8]) -> NixString {
         self.0.borrow_mut().intern(s)
-    }
-
-    #[cfg(feature = "no_leak")]
-    pub fn is_interned_string(&self, string: &NixString) -> bool {
-        self.0.borrow().interned_strings.contains(&string.0)
     }
 }
 
@@ -333,42 +199,32 @@ unsafe impl Send for NixString {}
 unsafe impl Sync for NixString {}
 
 impl Drop for NixString {
-    #[cfg(not(feature = "no_leak"))]
     fn drop(&mut self) {
-        if self.has_context() {
-            // SAFETY: There's no way to construct a NixString that doesn't leave the allocation correct
-            // according to the rules of dealloc
-            unsafe {
+        unsafe {
+            let rc = NixStringInner::refcount_ref(self.0);
+            if rc.load(Ordering::Relaxed) == IMMORTAL_REFCOUNT {
+                return;
+            }
+            if rc.fetch_sub(1, Ordering::Release) == 1 {
+                std::sync::atomic::fence(Ordering::Acquire);
                 NixStringInner::dealloc(self.0);
             }
-        }
-    }
-
-    #[cfg(feature = "no_leak")]
-    fn drop(&mut self) {
-        if INTERNER.with(|i| i.is_interned_string(self)) {
-            return;
-        }
-
-        // SAFETY: There's no way to construct a NixString that doesn't leave the allocation correct
-        // according to the rules of dealloc
-        unsafe {
-            NixStringInner::dealloc(self.0);
         }
     }
 }
 
 impl Clone for NixString {
+    #[inline]
     fn clone(&self) -> Self {
-        if cfg!(feature = "no_leak") || self.has_context() {
-            // SAFETY: There's no way to construct a NixString that doesn't leave the allocation correct
-            // according to the rules of clone
-            unsafe { Self(NixStringInner::clone(self.0)) }
-        } else {
-            // SAFETY:
-            //
-            // - NixStrings are never mutated
-            // - NixStrings are never freed
+        unsafe {
+            let rc = NixStringInner::refcount_ref(self.0);
+            let prev = rc.load(Ordering::Relaxed);
+            if prev != IMMORTAL_REFCOUNT {
+                let old = rc.fetch_add(1, Ordering::Relaxed);
+                if old == IMMORTAL_REFCOUNT - 1 {
+                    rc.store(IMMORTAL_REFCOUNT, Ordering::Relaxed);
+                }
+            }
             Self(self.0)
         }
     }
@@ -582,31 +438,19 @@ impl NixString {
             "BUG: initialized with empty context"
         );
 
-        if !cfg!(feature = "no_leak") /* It's only safe to intern if we leak strings, since there's
-                                       * nothing yet preventing interned strings from getting freed
-                                       * (and then used by other copies) otherwise
-                                       */
+        if !cfg!(feature = "no_leak")
             && contents.len() <= INTERN_THRESHOLD
             && context.is_none()
         {
             return INTERNER.with(|i| i.intern(contents));
         }
 
-        Self::new_inner(contents, context)
+        Self::new_inner(contents, context, 1)
     }
 
-    fn new_inner(contents: &[u8], context: Option<Arc<NixContext>>) -> Self {
-        // SAFETY: We're always fully initializing a NixString here:
-        //
-        // 1. NixStringInner::alloc sets up the len for us
-        // 2. We set the context, using ptr::write to make sure that the uninitialized memory isn't
-        //    read or dropped
-        // 3. We set the data, using copy_from_nonoverlapping to make sure that the uninitialized
-        //    memory isn't read or dropped
-        //
-        // Only *then* can we construct a NixString
+    fn new_inner(contents: &[u8], context: Option<Arc<NixContext>>, initial_rc: u32) -> Self {
         unsafe {
-            let inner = NixStringInner::alloc(contents.len());
+            let inner = NixStringInner::alloc(contents.len(), initial_rc);
             NixStringInner::context_ptr(inner).write(context);
             NixStringInner::data_ptr(inner)
                 .copy_from_nonoverlapping(contents.as_ptr(), contents.len());
@@ -614,22 +458,13 @@ impl NixString {
         }
     }
 
-    pub fn new_inherit_context_from<T>(other: &NixString, new_contents: T) -> Self
-    where
-        NixString: From<T>,
-    {
-        Self::new(
-            Self::from(new_contents).as_ref(),
-            other.context_arc().cloned(),
-        )
+    pub fn new_inherit_context_from<T: AsRef<[u8]>>(other: &NixString, new_contents: T) -> Self {
+        Self::new(new_contents.as_ref(), other.context_arc().cloned())
     }
 
-    pub fn new_context_from<T>(context: NixContext, contents: T) -> Self
-    where
-        NixString: From<T>,
-    {
+    pub fn new_context_from<T: AsRef<[u8]>>(context: NixContext, contents: T) -> Self {
         Self::new(
-            Self::from(contents).as_ref(),
+            contents.as_ref(),
             if context.is_empty() {
                 None
             } else {
@@ -638,12 +473,12 @@ impl NixString {
         )
     }
 
-    pub(crate) fn new_context_from_arc<T>(context: Option<Arc<NixContext>>, contents: T) -> Self
-    where
-        NixString: From<T>,
-    {
+    pub(crate) fn new_context_from_arc<T: AsRef<[u8]>>(
+        context: Option<Arc<NixContext>>,
+        contents: T,
+    ) -> Self {
         let normalized = context.filter(|c| !c.is_empty());
-        Self::new(Self::from(contents).as_ref(), normalized)
+        Self::new(contents.as_ref(), normalized)
     }
 
     /// Union `other` into `acc` in O(1) when either is empty or both share the same `Arc`.
@@ -716,12 +551,27 @@ impl NixString {
     }
 
     pub fn concat(&self, other: &Self) -> Self {
-        let mut s = self.to_vec();
-        s.extend(&(***other));
-
+        let a = self.as_bytes();
+        let b = other.as_bytes();
+        let total = a.len().checked_add(b.len()).expect("NixString concat overflow");
         let mut context = self.context_arc().cloned();
         Self::extend_context_arc(&mut context, other.context_arc().cloned());
-        Self::new_context_from_arc(context, s)
+
+        if !cfg!(feature = "no_leak") && total <= INTERN_THRESHOLD && context.is_none() {
+            let mut buf = [0u8; INTERN_THRESHOLD];
+            buf[..a.len()].copy_from_slice(a);
+            buf[a.len()..total].copy_from_slice(b);
+            return INTERNER.with(|i| i.intern(&buf[..total]));
+        }
+
+        unsafe {
+            let inner = NixStringInner::alloc(total, 1);
+            NixStringInner::context_ptr(inner).write(context);
+            let dst = NixStringInner::data_ptr(inner);
+            dst.copy_from_nonoverlapping(a.as_ptr(), a.len());
+            dst.add(a.len()).copy_from_nonoverlapping(b.as_ptr(), b.len());
+            Self(inner)
+        }
     }
 
     pub(crate) fn context_arc(&self) -> Option<&Arc<NixContext>> {
@@ -743,22 +593,6 @@ impl NixString {
 
         debug_assert!(
             !context.is_some_and(NixContext::is_empty),
-            "BUG: empty context"
-        );
-
-        context
-    }
-
-    pub(crate) fn context_mut(&mut self) -> &mut Option<Arc<NixContext>> {
-        // SAFETY: There's no way to construct an uninitialized or invalid NixString (see the SAFETY
-        // comment in `new`).
-        //
-        // Also, we're using the same lifetime and mutability as self, to fit the
-        // pointer-to-reference conversion rules
-        let context = unsafe { NixStringInner::context_mut(self.0) };
-
-        debug_assert!(
-            !context.as_deref().is_some_and(NixContext::is_empty),
             "BUG: empty context"
         );
 
@@ -801,8 +635,17 @@ impl NixString {
     }
 
     /// This clears the context of the string, returning the shared `Arc<NixContext>`.
+    /// Uses copy-on-write when this `NixString` shares its backing allocation.
     pub(crate) fn take_context_arc(&mut self) -> Option<Arc<NixContext>> {
-        self.context_mut().take()
+        let ctx = self.context_arc()?.clone();
+        unsafe {
+            let rc = NixStringInner::refcount_ref(self.0);
+            if rc.load(Ordering::Acquire) == 1 {
+                return NixStringInner::context_ptr(self.0).as_mut().unwrap().take();
+            }
+            *self = Self::new(self.as_bytes(), None);
+        }
+        Some(ctx)
     }
 
     /// This clears the context of the string, returning

@@ -43,7 +43,7 @@ tokio-util = { workspace = true, features = ["io", "io-util", "compat"] }
 tonic.workspace = true
 tonic-prost.workspace = true
 tower.workspace = true
-snix-castore = { path = "../castore" }
+snix-castore = { path = "../castore", default-features = false, features = ["compat-accept-bigger-sizes"] }
 url = { workspace = true, features = ["serde"] }
 reqwest = { workspace = true, features = ["stream"] }
 reqwest-middleware.workspace = true

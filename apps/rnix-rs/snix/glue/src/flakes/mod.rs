@@ -1056,11 +1056,262 @@ struct DeclaredInput {
     nested_follows: BTreeMap<String, Vec<String>>,
 }
 
+fn try_parse_declared_inputs_static(
+    content: &str,
+) -> Option<(Option<String>, BTreeMap<String, DeclaredInput>)> {
+    use snix_eval::rnix::ast::{self, HasEntry};
+
+    fn extract_static_str(expr: &ast::Expr) -> Option<String> {
+        let ast::Expr::Str(s) = expr else {
+            return None;
+        };
+        let mut out = String::new();
+        for part in s.normalized_parts() {
+            match part {
+                ast::InterpolPart::Literal(lit) => out.push_str(&lit),
+                ast::InterpolPart::Interpolation(_) => return None,
+            }
+        }
+        Some(out)
+    }
+
+    fn extract_static_bool(expr: &ast::Expr) -> Option<bool> {
+        let ast::Expr::Ident(id) = expr else {
+            return None;
+        };
+        match id.ident_token()?.text() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        }
+    }
+
+    fn attr_key_static(attr: ast::Attr) -> Option<String> {
+        match attr {
+            ast::Attr::Ident(id) => Some(id.ident_token()?.text().to_string()),
+            ast::Attr::Str(s) => {
+                let mut out = String::new();
+                for part in s.normalized_parts() {
+                    match part {
+                        ast::InterpolPart::Literal(lit) => out.push_str(&lit),
+                        ast::InterpolPart::Interpolation(_) => return None,
+                    }
+                }
+                Some(out)
+            }
+            ast::Attr::Dynamic(_) => None,
+        }
+    }
+
+    fn set_input_field(
+        input: &mut DeclaredInput,
+        path: &[String],
+        val: &ast::Expr,
+    ) -> Option<()> {
+        match path {
+            [field] => match field.as_str() {
+                "url" => {
+                    input.url = Some(extract_static_str(val)?);
+                }
+                "type" | "owner" | "repo" | "ref" | "rev" | "dir" | "id" | "narHash" => {
+                    let s = extract_static_str(val)?;
+                    input
+                        .attrs
+                        .get_or_insert_with(BTreeMap::new)
+                        .insert(field.clone(), JsonValue::String(s));
+                }
+                "follows" => {
+                    let s = extract_static_str(val)?;
+                    input.follows = Some(
+                        s.split('/')
+                            .filter(|p| !p.is_empty())
+                            .map(String::from)
+                            .collect(),
+                    );
+                }
+                "flake" => {
+                    input.is_flake = extract_static_bool(val)?;
+                }
+                "inputs" => {
+                    let ast::Expr::AttrSet(sub_set) = val else {
+                        return None;
+                    };
+                    if sub_set.rec_token().is_some() || sub_set.inherits().next().is_some() {
+                        return None;
+                    }
+                    for entry in sub_set.attrpath_values() {
+                        let sub_keys: Vec<String> = entry
+                            .attrpath()?
+                            .attrs()
+                            .map(attr_key_static)
+                            .collect::<Option<_>>()?;
+                        let sub_val = entry.value()?;
+                        set_input_sub_field(input, &sub_keys, &sub_val)?;
+                    }
+                }
+                // `path` requires resolving relative paths against flake dir; fall back to eval.
+                _ => return None,
+            },
+            [first, rest @ ..] if first == "inputs" => {
+                set_input_sub_field(input, rest, val)?;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn set_input_sub_field(
+        input: &mut DeclaredInput,
+        path: &[String],
+        val: &ast::Expr,
+    ) -> Option<()> {
+        match path {
+            [sub_name] => {
+                let ast::Expr::AttrSet(sub_set) = val else {
+                    return None;
+                };
+                if sub_set.rec_token().is_some() || sub_set.inherits().next().is_some() {
+                    return None;
+                }
+                for entry in sub_set.attrpath_values() {
+                    let keys: Vec<String> = entry
+                        .attrpath()?
+                        .attrs()
+                        .map(attr_key_static)
+                        .collect::<Option<_>>()?;
+                    if keys.as_slice() != ["follows"] {
+                        return None;
+                    }
+                    let f_str = extract_static_str(&entry.value()?)?;
+                    input.nested_follows.insert(
+                        sub_name.clone(),
+                        f_str
+                            .split('/')
+                            .filter(|p| !p.is_empty())
+                            .map(String::from)
+                            .collect(),
+                    );
+                }
+                Some(())
+            }
+            [sub_name, field] if field == "follows" => {
+                let f_str = extract_static_str(val)?;
+                input.nested_follows.insert(
+                    sub_name.clone(),
+                    f_str
+                        .split('/')
+                        .filter(|p| !p.is_empty())
+                        .map(String::from)
+                        .collect(),
+                );
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    fn apply_input_entry(
+        inputs: &mut BTreeMap<String, DeclaredInput>,
+        path: &[String],
+        val: &ast::Expr,
+    ) -> Option<()> {
+        let Some((name, rest)) = path.split_first() else {
+            return None;
+        };
+        let entry = inputs.entry(name.clone()).or_insert_with(|| DeclaredInput {
+            url: None,
+            attrs: None,
+            follows: None,
+            is_flake: true,
+            nested_follows: BTreeMap::new(),
+        });
+        if rest.is_empty() {
+            let ast::Expr::AttrSet(in_set) = val else {
+                return None;
+            };
+            if in_set.rec_token().is_some() || in_set.inherits().next().is_some() {
+                return None;
+            }
+            for apv in in_set.attrpath_values() {
+                let sub_keys: Vec<String> = apv
+                    .attrpath()?
+                    .attrs()
+                    .map(attr_key_static)
+                    .collect::<Option<_>>()?;
+                let sub_val = apv.value()?;
+                set_input_field(entry, &sub_keys, &sub_val)?;
+            }
+            Some(())
+        } else {
+            set_input_field(entry, rest, val)
+        }
+    }
+
+    let parsed = snix_eval::rnix::ast::Root::parse(content);
+    if !parsed.errors().is_empty() {
+        return None;
+    }
+    let root_expr = parsed.tree().expr()?;
+    let ast::Expr::AttrSet(top_set) = root_expr else {
+        return None;
+    };
+    if top_set.rec_token().is_some() || top_set.inherits().next().is_some() {
+        return None;
+    }
+
+    let mut description: Option<String> = None;
+    let mut inputs: BTreeMap<String, DeclaredInput> = BTreeMap::new();
+
+    for apv in top_set.attrpath_values() {
+        let keys: Vec<String> = apv
+            .attrpath()?
+            .attrs()
+            .map(attr_key_static)
+            .collect::<Option<_>>()?;
+        let val = apv.value()?;
+        match keys.as_slice() {
+            [k] if k == "description" => {
+                description = Some(extract_static_str(&val)?);
+            }
+            [k] if k == "inputs" => {
+                let ast::Expr::AttrSet(in_set) = val else {
+                    return None;
+                };
+                if in_set.rec_token().is_some() || in_set.inherits().next().is_some() {
+                    return None;
+                }
+                for in_apv in in_set.attrpath_values() {
+                    let in_keys: Vec<String> = in_apv
+                        .attrpath()?
+                        .attrs()
+                        .map(attr_key_static)
+                        .collect::<Option<_>>()?;
+                    let in_val = in_apv.value()?;
+                    apply_input_entry(&mut inputs, &in_keys, &in_val)?;
+                }
+            }
+            [k, rest @ ..] if k == "inputs" => {
+                apply_input_entry(&mut inputs, rest, &val)?;
+            }
+            _ => {}
+        }
+    }
+
+    Some((description, inputs))
+}
+
 fn parse_declared_inputs(
     io: Rc<SnixStoreIO>,
     flake_nix_path: &Path,
     impure: bool,
 ) -> io::Result<(Option<String>, BTreeMap<String, DeclaredInput>)> {
+    if let Ok((phys, _)) = io.resolve_physical_store_path(flake_nix_path)
+        && let Ok(content) = std::fs::read_to_string(phys.as_ref())
+        && let Some(parsed) = try_parse_declared_inputs_static(&content)
+    {
+        return Ok(parsed);
+    }
+
     let extract_expr = format!(
         r#"
 let

@@ -36,7 +36,7 @@ use crate::{
     opcode::{CodeIdx, Op, Position, UpvalueIdx},
     upvalues::{UpvalueData, Upvalues},
     value::{
-        Builtin, BuiltinResult, Closure, CoercionKind, Lambda, NixAttrs, NixContext, NixList,
+        Builtin, BuiltinFastResult, Closure, CoercionKind, Lambda, NixAttrs, NixContext, NixList,
         PointerEquality, Thunk, Value, canon_path,
     },
     vm::generators::GenCo,
@@ -112,6 +112,10 @@ impl<T, S: GetSpan, IO> WithSpan<T, S, IO> for Result<T, ErrorKind> {
                                 vm.source.clone(),
                             );
                         }
+                        Frame::ThunkUpdate { .. }
+                        | Frame::CallArg { .. }
+                        | Frame::ForceResult(_)
+                        | Frame::Foldl { .. } => {}
                     }
                 }
 
@@ -135,6 +139,9 @@ struct BytecodeFrame {
 
     /// Stack offset, i.e. the frames "view" into the VM's full stack.
     stack_offset: usize,
+
+    /// Base index into `VM::with_stack` belonging to this frame.
+    with_stack_base: usize,
 }
 
 impl BytecodeFrame {
@@ -227,12 +234,44 @@ enum Frame {
         /// Generator itself, which can be resumed with `.resume()`.
         generator: Generator,
     },
+
+    /// Updates `thunk` (and any flattened outer `also_update` thunks) with the
+    /// result left on top of `VM::stack` by the child frame.
+    ThunkUpdate {
+        thunk: Thunk,
+        also_update: Vec<Thunk>,
+        span: Span,
+    },
+
+    /// Receives a forced/evaluated callable on top of `VM::stack`, pushes `arg`,
+    /// and invokes it (used by `SuspendedCall`, `SuspendedCall2`, `Call1Force`, `Call2Force`).
+    CallArg {
+        arg: Value,
+        span: Span,
+    },
+
+    /// Ensures the value left on top of `VM::stack` is forced before returning
+    /// to the caller frame (used by `Call1Force` and `Call2Force`).
+    ForceResult(Span),
+
+    /// Drives `builtins.foldl'` without allocating a generator round-trip per element.
+    Foldl {
+        op: Value,
+        list: NixList,
+        idx: usize,
+        span: Span,
+    },
 }
 
 impl Frame {
     pub fn span(&self) -> Span {
         match self {
-            Frame::BytecodeFrame { span, .. } | Frame::Generator { span, .. } => *span,
+            Frame::BytecodeFrame { span, .. }
+            | Frame::Generator { span, .. }
+            | Frame::ThunkUpdate { span, .. }
+            | Frame::CallArg { span, .. }
+            | Frame::ForceResult(span)
+            | Frame::Foldl { span, .. } => *span,
         }
     }
 }
@@ -467,6 +506,101 @@ where
                         Err(err) => return Err(err),
                     };
                 }
+
+                Frame::ThunkUpdate {
+                    thunk,
+                    mut also_update,
+                    span,
+                } => {
+                    let val = self.stack_pop();
+                    if let Value::Thunk(next) = val {
+                        also_update.push(thunk);
+                        self.force_thunk_with_also(next, also_update, span)?;
+                    } else {
+                        thunk.set_evaluated(val.clone());
+                        for other in also_update {
+                            other.set_evaluated(val.clone());
+                        }
+                        self.stack.push(val);
+                    }
+                }
+
+                Frame::CallArg { arg, span } => {
+                    let callee = self.stack_pop();
+                    if let Value::Thunk(t) = callee {
+                        match t.try_unwrap_forced() {
+                            Ok(forced) => {
+                                if forced.is_catchable() {
+                                    self.stack.push(forced);
+                                } else {
+                                    self.stack.push(arg);
+                                    self.call_value(span, None, forced)?;
+                                }
+                            }
+                            Err(unforced) => {
+                                self.frames.push(Frame::CallArg { arg, span });
+                                self.force_thunk(unforced, span)?;
+                            }
+                        }
+                    } else if callee.is_catchable() {
+                        self.stack.push(callee);
+                    } else {
+                        self.stack.push(arg);
+                        self.call_value(span, None, callee)?;
+                    }
+                }
+
+                Frame::ForceResult(span) => {
+                    let val = self.stack_pop();
+                    if let Value::Thunk(t) = val {
+                        match t.try_unwrap_forced() {
+                            Ok(forced) => self.stack.push(forced),
+                            Err(unforced) => self.force_thunk(unforced, span)?,
+                        }
+                    } else {
+                        self.stack.push(val);
+                    }
+                }
+
+                Frame::Foldl {
+                    op,
+                    list,
+                    mut idx,
+                    span,
+                } => {
+                    let mut acc = self.stack_pop();
+                    if let Value::Thunk(t) = acc {
+                        match t.try_unwrap_forced() {
+                            Ok(forced) => acc = forced,
+                            Err(unforced) => {
+                                self.frames.push(Frame::Foldl {
+                                    op,
+                                    list,
+                                    idx,
+                                    span,
+                                });
+                                self.force_thunk(unforced, span)?;
+                                continue;
+                            }
+                        }
+                    }
+                    if acc.is_catchable() || idx >= list.len() {
+                        self.stack.push(acc);
+                    } else {
+                        let elem = list[idx].clone();
+                        idx += 1;
+                        let op_call = op.clone();
+                        self.frames.push(Frame::Foldl {
+                            op,
+                            list,
+                            idx,
+                            span,
+                        });
+                        self.frames.push(Frame::CallArg { arg: elem, span });
+                        self.stack.push(acc);
+                        self.call_value(span, None, op_call)?;
+                    }
+                }
             }
         }
 
@@ -515,7 +649,7 @@ where
 
                     let upvalues = self.populate_upvalues(&mut frame)?;
                     debug_assert!(
-                        upvalues.len() == blueprint.upvalue_count,
+                        upvalues.len() == blueprint.upvalue_count as usize,
                         "TODO: new upvalue count not correct",
                     );
 
@@ -524,19 +658,16 @@ where
                             ((upvalues.len() > 0) || (upvalues.with_stack_len() > 0)),
                             "OpThunkClosure should not be called for plain lambdas",
                         );
-                        Thunk::new_closure(blueprint)
+                        Thunk::new_closure_with_upvalues(blueprint, Rc::new(upvalues))
                     } else {
-                        Thunk::new_suspended(blueprint, frame.current_span())
+                        Thunk::new_suspended_with_upvalues(
+                            blueprint,
+                            Rc::new(upvalues),
+                            frame.current_span(),
+                        )
                     };
 
-                    self.stack.push(Value::Thunk(thunk.clone()));
-
-                    // From this point on we internally mutate the
-                    // upvalues. The closure (if `is_closure`) is
-                    // already in its stack slot, which means that it
-                    // can capture itself as an upvalue for
-                    // self-recursion.
-                    *thunk.upvalues_mut() = upvalues;
+                    self.stack.push(Value::Thunk(thunk));
                 }
 
                 Op::Force => {
@@ -545,15 +676,17 @@ where
                             Value::Thunk(t) => t,
                             _ => unreachable!(),
                         };
-
-                        let gen_span = frame.current_span();
-
-                        self.push_bytecode_frame(span, frame);
-                        self.enqueue_generator("force", gen_span, |co| {
-                            Thunk::force(thunk, co, gen_span)
-                        });
-
-                        return Ok(false);
+                        match thunk.try_unwrap_forced() {
+                            Ok(val) => {
+                                self.stack.push(val);
+                            }
+                            Err(unforced) => {
+                                let gen_span = frame.current_span();
+                                self.push_bytecode_frame(span, frame);
+                                self.force_thunk(unforced, gen_span)?;
+                                return Ok(false);
+                            }
+                        }
                     }
                 }
 
@@ -618,7 +751,7 @@ where
                     let upvalues = self.populate_upvalues(&mut frame)?;
                     let upvalue_count = upvalues.len();
                     debug_assert!(
-                        upvalue_count == blueprint.upvalue_count,
+                        upvalue_count == blueprint.upvalue_count as usize,
                         "TODO: new upvalue count not correct in closure",
                     );
 
@@ -727,6 +860,28 @@ where
 
                 Op::Equal => lifted_pop! {
                     self(b, a) => {
+                        let fast_eq = match (&a, &b) {
+                            (Value::Null, Value::Null) => Some(true),
+                            (Value::Bool(b1), Value::Bool(b2)) => Some(b1 == b2),
+                            (Value::Integer(i1), Value::Integer(i2)) => Some(i1 == i2),
+                            (Value::Float(f1), Value::Float(f2)) => Some(f1 == f2),
+                            (Value::Integer(i), Value::Float(f)) => Some(*i as f64 == *f),
+                            (Value::Float(f), Value::Integer(i)) => Some(*i as f64 == *f),
+                            (Value::String(s1), Value::String(s2)) => Some(s1 == s2),
+                            (Value::Path(p1), Value::Path(p2)) => Some(p1 == p2),
+                            (Value::Thunk(_), _)
+                            | (_, Value::Thunk(_))
+                            | (Value::List(_), Value::List(_))
+                            | (Value::Attrs(_), Value::Attrs(_)) => None,
+                            // At top-level (`PointerEquality::ForbidAll`), closures/builtins and mismatched
+                            // non-numeric leaf types are always `false`.
+                            _ => Some(false),
+                        };
+                        if let Some(eq) = fast_eq {
+                            self.stack.push(Value::Bool(eq));
+                            continue;
+                        }
+
                         let gen_span = frame.current_span();
                         self.push_bytecode_frame(span, frame);
                         self.enqueue_generator("nix_eq", gen_span, |co| {
@@ -768,7 +923,12 @@ where
                     }
                 }
 
-                Op::Attrs => self.run_attrset(frame.read_uvarint() as usize, &frame)?,
+                Op::Attrs => {
+                    let count = frame.read_uvarint() as usize;
+                    let pos_start = frame.read_uvarint() as usize;
+                    let pos_len = frame.read_uvarint() as usize;
+                    self.run_attrset(count, pos_start, pos_len, &frame)?
+                }
 
                 Op::AttrsUpdate => lifted_pop! {
                     self(rhs, lhs) => {
@@ -821,6 +981,9 @@ where
                         let rhs = rhs.to_list().with_span(&frame, self)?.into_inner();
                         let mut lhs = lhs.to_list().with_span(&frame, self)?.into_inner();
                         lhs.extend(rhs.into_iter());
+                        if lhs.capacity() > lhs.len().saturating_mul(2) && lhs.capacity() > 16 {
+                            lhs.shrink_to_fit();
+                        }
                         self.stack.push(Value::List(lhs.into()))
                     }
                 },
@@ -830,6 +993,7 @@ where
 
                     // Re-enqueue this frame.
                     let op_span = frame.current_span();
+                    let with_stack_base = frame.with_stack_base;
                     self.push_bytecode_frame(span, frame);
 
                     // Construct a generator frame doing the lookup in constant
@@ -841,7 +1005,13 @@ where
                         .unwrap_or(0);
 
                     self.enqueue_generator("resolve_with", op_span, |co| {
-                        resolve_with(co, ident.into(), with_stack_len, closed_with_stack_len)
+                        resolve_with(
+                            co,
+                            ident.into(),
+                            with_stack_base,
+                            with_stack_len,
+                            closed_with_stack_len,
+                        )
                     });
 
                     return Ok(false);
@@ -861,6 +1031,34 @@ where
                     frame.ip.0 += 1;
 
                     let value = self.stack_pop();
+                    match value {
+                        Value::String(_) => {
+                            self.stack.push(value);
+                            continue;
+                        }
+                        Value::Path(ref p) if !kind.import_paths => {
+                            let s = NixString::from(p.as_os_str().as_encoded_bytes());
+                            self.stack.push(Value::String(s));
+                            continue;
+                        }
+                        Value::Null | Value::Bool(false) if kind.strong => {
+                            self.stack.push(Value::String(NixString::from("")));
+                            continue;
+                        }
+                        Value::Bool(true) if kind.strong => {
+                            self.stack.push(Value::String(NixString::from("1")));
+                            continue;
+                        }
+                        Value::Integer(i) if kind.strong => {
+                            self.stack.push(Value::String(NixString::from(i.to_string())));
+                            continue;
+                        }
+                        Value::Float(f) if kind.strong => {
+                            self.stack.push(Value::String(NixString::from(format!("{f:.6}"))));
+                            continue;
+                        }
+                        _ => {}
+                    }
                     let gen_span = frame.current_span();
                     self.push_bytecode_frame(span, frame);
 
@@ -899,6 +1097,29 @@ where
 
                 Op::Add => lifted_pop! {
                     self(b, a) => {
+                        match (&a, &b) {
+                            (Value::Integer(i1), Value::Integer(i2)) => {
+                                self.stack.push(Value::Integer(i1 + i2));
+                                continue;
+                            }
+                            (Value::Float(f1), Value::Float(f2)) => {
+                                self.stack.push(Value::Float(f1 + f2));
+                                continue;
+                            }
+                            (Value::Integer(i1), Value::Float(f2)) => {
+                                self.stack.push(Value::Float(*i1 as f64 + f2));
+                                continue;
+                            }
+                            (Value::Float(f1), Value::Integer(i2)) => {
+                                self.stack.push(Value::Float(f1 + *i2 as f64));
+                                continue;
+                            }
+                            (Value::String(s1), Value::String(s2)) => {
+                                self.stack.push(Value::String(s1.concat(s2)));
+                                continue;
+                            }
+                            _ => {}
+                        }
                         let gen_span = frame.current_span();
                         self.push_bytecode_frame(span, frame);
 
@@ -1040,11 +1261,22 @@ where
         &self.stack[self.stack.len() - 1 - offset]
     }
 
-    fn run_attrset(&mut self, count: usize, frame: &BytecodeFrame) -> EvalResult<()> {
+    fn run_attrset(
+        &mut self,
+        count: usize,
+        pos_start: usize,
+        pos_len: usize,
+        frame: &BytecodeFrame,
+    ) -> EvalResult<()> {
+        let spans = if pos_len == 0 {
+            &[]
+        } else {
+            &frame.chunk().attrsets_pos_spans[pos_start..pos_start + pos_len]
+        };
         let attrs = NixAttrs::construct(
             count,
             self.stack.split_off(self.stack.len() - count * 2),
-            &frame.chunk().attrsets_pos_spans,
+            spans,
         )
         .with_span(frame, self)?
         .map(Value::attrs)
@@ -1158,18 +1390,164 @@ where
     ///
     /// Due to this, once control flow exits this function, the generator will
     /// automatically be run by the VM.
-    fn call_builtin(&mut self, span: Span, mut builtin: Builtin) -> EvalResult<()> {
+    /// Force a thunk directly via lightweight VM frames (`ThunkUpdate`/`CallArg`)
+    /// without allocating a `genawaiter` coroutine.
+    pub(super) fn force_thunk(&mut self, thunk: Thunk, span: Span) -> EvalResult<()> {
+        self.force_thunk_with_also(thunk, Vec::new(), span)
+    }
+
+    pub(super) fn force_thunk_with_also(
+        &mut self,
+        mut thunk: Thunk,
+        mut also_update: Vec<Thunk>,
+        span: Span,
+    ) -> EvalResult<()> {
+        use crate::value::ForceStep;
+        loop {
+            match thunk.take_force_step(span) {
+                ForceStep::Evaluated(val) => {
+                    for other in also_update {
+                        other.set_evaluated(val.clone());
+                    }
+                    self.stack.push(val);
+                    return Ok(());
+                }
+                ForceStep::InfiniteRecursion(err) => {
+                    return Err(err).with_span(span, self);
+                }
+                ForceStep::Native(native) => {
+                    let val = native().with_span(span, self)?;
+                    thunk.set_evaluated(val);
+                    continue;
+                }
+                ForceStep::FlattenSelf => {
+                    continue;
+                }
+                ForceStep::Nested(inner) => {
+                    also_update.push(thunk);
+                    thunk = inner;
+                    continue;
+                }
+                ForceStep::Suspended {
+                    lambda,
+                    upvalues,
+                    span: thunk_span,
+                } => {
+                    self.frames.push(Frame::ThunkUpdate {
+                        thunk,
+                        also_update,
+                        span: thunk_span,
+                    });
+                    self.frames.push(Frame::BytecodeFrame {
+                        span: thunk_span,
+                        bytecode_frame: BytecodeFrame {
+                            lambda,
+                            upvalues,
+                            ip: CodeIdx(0),
+                            stack_offset: self.stack.len(),
+                            with_stack_base: self.with_stack.len(),
+                        },
+                    });
+                    return Ok(());
+                }
+                ForceStep::SuspendedCall {
+                    callee,
+                    arg,
+                    span: call_span,
+                } => {
+                    self.frames.push(Frame::ThunkUpdate {
+                        thunk,
+                        also_update,
+                        span: call_span,
+                    });
+                    if let Value::Thunk(ct) = callee {
+                        match ct.try_unwrap_forced() {
+                            Ok(forced) => {
+                                if forced.is_catchable() {
+                                    self.stack.push(forced);
+                                    return Ok(());
+                                }
+                                self.stack.push(arg);
+                                return self.call_value(call_span, None, forced);
+                            }
+                            Err(unforced) => {
+                                self.frames.push(Frame::CallArg {
+                                    arg,
+                                    span: call_span,
+                                });
+                                thunk = unforced;
+                                also_update = Vec::new();
+                                continue;
+                            }
+                        }
+                    } else if callee.is_catchable() {
+                        self.stack.push(callee);
+                        return Ok(());
+                    } else {
+                        self.stack.push(arg);
+                        return self.call_value(call_span, None, callee);
+                    }
+                }
+                ForceStep::SuspendedCall2 {
+                    callee,
+                    arg1,
+                    arg2,
+                    span: call_span,
+                } => {
+                    self.frames.push(Frame::ThunkUpdate {
+                        thunk,
+                        also_update,
+                        span: call_span,
+                    });
+                    self.frames.push(Frame::CallArg {
+                        arg: arg2,
+                        span: call_span,
+                    });
+                    if let Value::Thunk(ct) = callee {
+                        match ct.try_unwrap_forced() {
+                            Ok(forced) => {
+                                if forced.is_catchable() {
+                                    self.stack.push(forced);
+                                    return Ok(());
+                                }
+                                self.stack.push(arg1);
+                                return self.call_value(call_span, None, forced);
+                            }
+                            Err(unforced) => {
+                                self.frames.push(Frame::CallArg {
+                                    arg: arg1,
+                                    span: call_span,
+                                });
+                                thunk = unforced;
+                                also_update = Vec::new();
+                                continue;
+                            }
+                        }
+                    } else if callee.is_catchable() {
+                        self.stack.push(callee);
+                        return Ok(());
+                    } else {
+                        self.stack.push(arg1);
+                        return self.call_value(call_span, None, callee);
+                    }
+                }
+            }
+        }
+    }
+
+    fn call_builtin(&mut self, span: Span, builtin: Builtin) -> EvalResult<()> {
         let builtin_name = builtin.name();
         self.observer.observe_enter_builtin(builtin_name);
 
-        builtin.apply_arg(self.stack_pop());
+        let arg = self.stack_pop();
 
-        match builtin.call() {
-            // Partially applied builtin is just pushed back on the stack.
-            BuiltinResult::Partial(partial) => self.stack.push(Value::Builtin(partial)),
-
-            // Builtin is fully applied and the generator needs to be run by the VM.
-            BuiltinResult::Called(name, generator) => self.frames.push(Frame::Generator {
+        match builtin.call_with_arg(arg, span) {
+            BuiltinFastResult::Partial(partial) => self.stack.push(Value::Builtin(partial)),
+            BuiltinFastResult::Sync(res) => {
+                let val = res.with_span(span, self)?;
+                self.stack.push(val);
+            }
+            BuiltinFastResult::Async(name, generator) => self.frames.push(Frame::Generator {
                 generator,
                 span,
                 name,
@@ -1187,7 +1565,15 @@ where
         callable: Value,
     ) -> EvalResult<()> {
         match callable {
-            Value::Builtin(builtin) => self.call_builtin(span, builtin),
+            Value::Builtin(builtin) => {
+                if let Some((parent_span, parent_frame)) = parent
+                    && parent_frame.chunk().code.get(parent_frame.ip.0).copied()
+                        != Some(Op::Return as u8)
+                {
+                    self.push_bytecode_frame(parent_span, parent_frame);
+                }
+                self.call_builtin(span, builtin)
+            }
             Value::Thunk(thunk) => self.call_value(span, parent, thunk.value().clone()),
 
             Value::Closure(closure) => {
@@ -1214,6 +1600,7 @@ where
                         upvalues: closure.upvalues(),
                         ip: CodeIdx(0),
                         stack_offset,
+                        with_stack_base: self.with_stack.len(),
                     },
                 );
 
@@ -1231,6 +1618,12 @@ where
             }
 
             val @ Value::Catchable(_) => {
+                if let Some((parent_span, parent_frame)) = parent
+                    && parent_frame.chunk().code.get(parent_frame.ip.0).copied()
+                        != Some(Op::Return as u8)
+                {
+                    self.push_bytecode_frame(parent_span, parent_frame);
+                }
                 // the argument that we tried to apply a catchable to
                 self.stack.pop();
                 // applying a `throw` to anything is still a `throw`, so we just
@@ -1252,16 +1645,51 @@ where
         let count = data.count();
         let capture_with = data.captures_with();
 
-        let mut static_upvalues = vec![];
+        if !capture_with && count == 0 {
+            return Ok(Upvalues::empty());
+        }
+
+        if !capture_with && count == 1 {
+            let pos = Position(frame.read_uvarint());
+            let val = if let Some(stack_idx) = pos.runtime_stack_index() {
+                let idx = frame.stack_offset + stack_idx.0;
+                match self.stack.get(idx) {
+                    Some(val) => val.clone(),
+                    None => {
+                        return frame.error(
+                            self,
+                            ErrorKind::SnixBug {
+                                msg: "upvalue to be captured was missing on stack",
+                                metadata: Some(Rc::new(json!({
+                                    "ip": format!("{:#x}", frame.ip.0 - 1),
+                                    "stack_idx(relative)": stack_idx.0,
+                                    "stack_idx(absolute)": idx,
+                                }))),
+                            },
+                        );
+                    }
+                }
+            } else if let Some(idx) = pos.runtime_deferred_local() {
+                Value::DeferredUpvalue(idx)
+            } else if let Some(idx) = pos.runtime_upvalue_index() {
+                frame.upvalue(idx).clone()
+            } else {
+                panic!("Snix bug: invalid capture position emitted")
+            };
+            return Ok(Upvalues::one(val));
+        }
+
+        let mut static_upvalues = Vec::with_capacity(count);
 
         let with_stack = if capture_with {
             // Start the captured with_stack off of the
             // current bytecode frame's captured with_stack, ...
-            let mut captured_with_stack = frame.upvalues.with_stack().clone();
-            // and extend it to a size that fits the current with_stack
-            captured_with_stack.reserve_exact(self.with_stack.len());
+            let mut captured_with_stack = frame.upvalues.with_stack().to_vec();
+            let local_with = &self.with_stack[frame.with_stack_base..];
+            // and extend it to a size that fits this frame's with_stack
+            captured_with_stack.reserve_exact(local_with.len());
 
-            for idx in &self.with_stack {
+            for idx in local_with {
                 captured_with_stack.push(self.stack[*idx].clone());
             }
 
@@ -1314,6 +1742,7 @@ where
 async fn resolve_with(
     co: GenCo,
     ident: BString,
+    vm_with_base: usize,
     vm_with_len: usize,
     upvalue_with_len: usize,
 ) -> Result<Value, ErrorKind> {
@@ -1333,7 +1762,7 @@ async fn resolve_with(
         }
     }
 
-    for with_stack_idx in (0..vm_with_len).rev() {
+    for with_stack_idx in (vm_with_base..vm_with_len).rev() {
         // TODO(tazjin): is this branch still live with the current with-thunking?
         let with = fetch_forced_with(&co, with_stack_idx).await;
 
@@ -1506,9 +1935,10 @@ where
         span: root_span,
         bytecode_frame: BytecodeFrame {
             lambda,
-            upvalues: Rc::new(Upvalues::with_capacity(0)),
+            upvalues: Upvalues::empty_rc(),
             ip: CodeIdx(0),
             stack_offset: 0,
+            with_stack_base: 0,
         },
     });
 

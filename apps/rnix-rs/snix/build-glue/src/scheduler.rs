@@ -539,6 +539,63 @@ impl BuildScheduler {
             .map_err(io::Error::other)
     }
 
+    /// Look up a [StorePath] in `PathInfoService` or `KnownPaths` (fetch/build) without
+    /// falling back to blind binary-cache substitution for unknown paths.
+    ///
+    /// Matches C++ Nix evaluation I/O semantics, where probing/reading a store path during
+    /// evaluation does not trigger downloading unrelated store paths from substituters.
+    #[instrument(skip_all, fields(%store_path), ret(level = Level::TRACE), err(level = Level::TRACE))]
+    pub async fn realize_known_store_path_metadata(
+        self: &Arc<Self>,
+        store_path: &StorePathRef<'_>,
+    ) -> io::Result<Option<PathMetadata>> {
+        if let Some(meta) = self
+            .path_info_service
+            .get_metadata(*store_path.digest())
+            .await
+            .map_err(io::Error::other)?
+        {
+            return Ok(Some(meta));
+        }
+
+        let fetch_or_drv = {
+            let known_paths = self.known_paths.read();
+            (
+                known_paths.get_fetch_for_output_path(store_path),
+                known_paths
+                    .get_drv_path_for_output_path(store_path)
+                    .cloned(),
+            )
+        };
+        match fetch_or_drv {
+            (Some((name, fetch)), _) => self
+                .realize_fetch(store_path.to_owned(), name, fetch)
+                .await
+                .map(Some),
+            (_, Some(drv)) => self
+                .realize_derivation_metadata(store_path, drv)
+                .await
+                .map(Some),
+            (_, _) => Ok(None),
+        }
+    }
+
+    /// Look up a [StorePath] in `PathInfoService` or `KnownPaths` without invoking substituters,
+    /// returning the full [`PathInfo`] if known.
+    #[instrument(skip_all, fields(%store_path), ret(level = Level::TRACE), err(level = Level::TRACE))]
+    pub async fn realize_known_store_path(
+        self: &Arc<Self>,
+        store_path: &StorePathRef<'_>,
+    ) -> io::Result<Option<PathInfo>> {
+        let Some(meta) = self.realize_known_store_path_metadata(store_path).await? else {
+            return Ok(None);
+        };
+        self.path_info_service
+            .get(*meta.store_path.digest())
+            .await
+            .map_err(io::Error::other)
+    }
+
     /// Realizes a given [StorePath] by substituting, fetching, or building it, returning
     /// lightweight [`PathMetadata`] without ingesting local store contents into castore memory.
     #[instrument(skip_all, fields(%store_path), ret(level = Level::TRACE), err(level = Level::TRACE))]

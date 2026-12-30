@@ -19,8 +19,8 @@ nix-compat = { path = "../nix-compat", features = [
 reqwest = { workspace = true }
 snix-build = { path = "../build", default-features = false, features = [] }
 snix-build-glue.path = "../build-glue"
-snix-eval = { path = "../eval" }
-snix-castore = { path = "../castore" }
+snix-eval = { path = "../eval", default-features = false, features = ["impure"] }
+snix-castore = { path = "../castore", default-features = false }
 snix-store = { path = "../store", default-features = false, features = [] }
 snix-tracing = { path = "../tracing" }
 tracing.workspace = true

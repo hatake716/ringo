@@ -77,6 +77,15 @@ pub enum VMRequest {
     /// prepared on the stack. Value must already be forced.
     Call(Value),
 
+    /// Call `callee arg` and force the result in one round-trip.
+    Call1Force(Value, Value),
+
+    /// Call `(callee arg1) arg2` and force the result in one round-trip.
+    Call2Force(Value, Value, Value),
+
+    /// Drive `builtins.foldl' op nul list` inside the VM frame loop.
+    FoldlStrict(Value, Value, NixList),
+
     /// Request a bytecode frame entering the given lambda immediately. This can be
     /// used to force thunks.
     EnterLambda {
@@ -173,6 +182,9 @@ impl Display for VMRequest {
                 v.type_of()
             ),
             VMRequest::Call(v) => write!(f, "call({v})"),
+            VMRequest::Call1Force(v, _) => write!(f, "call1_force({v})"),
+            VMRequest::Call2Force(v, _, _) => write!(f, "call2_force({v})"),
+            VMRequest::FoldlStrict(v, _, _) => write!(f, "foldl_strict({v})"),
             VMRequest::EnterLambda { lambda, .. } => {
                 write!(f, "enter_lambda({:p})", *lambda)
             }
@@ -331,9 +343,14 @@ where
                         // back to the outer VM loop.
                         VMRequest::ForceValue(value) => {
                             self.reenqueue_generator(name, span, generator);
-                            self.enqueue_generator("force", span, |co| {
-                                value.force_owned_genco(co, span)
-                            });
+                            if let Value::Thunk(t) = value {
+                                match t.try_unwrap_forced() {
+                                    Ok(forced) => self.stack.push(forced),
+                                    Err(unforced) => self.force_thunk(unforced, span)?,
+                                }
+                            } else {
+                                self.stack.push(value);
+                            }
                             return Ok(false);
                         }
 
@@ -403,6 +420,83 @@ where
                             return Ok(false);
                         }
 
+                        VMRequest::Call1Force(callee, arg) => {
+                            self.reenqueue_generator(name, span, generator);
+                            self.frames.push(Frame::ForceResult(span));
+                            if let Value::Thunk(t) = callee {
+                                match t.try_unwrap_forced() {
+                                    Ok(forced) => {
+                                        if forced.is_catchable() {
+                                            self.stack.push(forced);
+                                        } else {
+                                            self.stack.push(arg);
+                                            self.call_value(span, None, forced)?;
+                                        }
+                                    }
+                                    Err(unforced) => {
+                                        self.frames.push(Frame::CallArg { arg, span });
+                                        self.force_thunk(unforced, span)?;
+                                    }
+                                }
+                            } else if callee.is_catchable() {
+                                self.stack.push(callee);
+                            } else {
+                                self.stack.push(arg);
+                                self.call_value(span, None, callee)?;
+                            }
+                            return Ok(false);
+                        }
+
+                        VMRequest::Call2Force(callee, arg1, arg2) => {
+                            self.reenqueue_generator(name, span, generator);
+                            self.frames.push(Frame::ForceResult(span));
+                            self.frames.push(Frame::CallArg { arg: arg2, span });
+                            if let Value::Thunk(t) = callee {
+                                match t.try_unwrap_forced() {
+                                    Ok(forced) => {
+                                        if forced.is_catchable() {
+                                            self.stack.push(forced);
+                                        } else {
+                                            self.stack.push(arg1);
+                                            self.call_value(span, None, forced)?;
+                                        }
+                                    }
+                                    Err(unforced) => {
+                                        self.frames.push(Frame::CallArg { arg: arg1, span });
+                                        self.force_thunk(unforced, span)?;
+                                    }
+                                }
+                            } else if callee.is_catchable() {
+                                self.stack.push(callee);
+                            } else {
+                                self.stack.push(arg1);
+                                self.call_value(span, None, callee)?;
+                            }
+                            return Ok(false);
+                        }
+
+                        VMRequest::FoldlStrict(op, nul, list) => {
+                            if list.is_empty() {
+                                message = VMResponse::Value(nul);
+                            } else if op.is_catchable() {
+                                message = VMResponse::Value(op);
+                            } else {
+                                let elem0 = list[0].clone();
+                                let op_call = op.clone();
+                                self.reenqueue_generator(name, span, generator);
+                                self.frames.push(Frame::Foldl {
+                                    op,
+                                    list,
+                                    idx: 1,
+                                    span,
+                                });
+                                self.frames.push(Frame::CallArg { arg: elem0, span });
+                                self.stack.push(nul);
+                                self.call_value(span, None, op_call)?;
+                                return Ok(false);
+                            }
+                        }
+
                         VMRequest::EnterLambda {
                             lambda,
                             upvalues,
@@ -417,6 +511,7 @@ where
                                     upvalues,
                                     ip: CodeIdx(0),
                                     stack_offset: self.stack.len(),
+                                    with_stack_base: self.with_stack.len(),
                                 },
                             });
 
@@ -651,13 +746,39 @@ pub async fn request_stack_pop(co: &GenCo) -> Value {
 
 /// Force any value and return the evaluated result from the VM.
 pub async fn request_force(co: &GenCo, val: Value) -> Value {
-    if let Value::Thunk(_) = val {
-        match co.yield_(VMRequest::ForceValue(val)).await {
-            VMResponse::Value(value) => value,
-            msg => panic!("Snix bug: VM responded with incorrect generator message: {msg}"),
-        }
-    } else {
-        val
+    match val {
+        Value::Thunk(t) => match t.try_unwrap_forced() {
+            Ok(forced) => forced,
+            Err(unforced) => match co.yield_(VMRequest::ForceValue(Value::Thunk(unforced))).await {
+                VMResponse::Value(value) => value,
+                msg => panic!("Snix bug: VM responded with incorrect generator message: {msg}"),
+            },
+        },
+        other => other,
+    }
+}
+
+/// Call `callee arg` and force the result in a single VM round-trip.
+pub async fn request_call1_force(co: &GenCo, callee: Value, arg: Value) -> Value {
+    match co.yield_(VMRequest::Call1Force(callee, arg)).await {
+        VMResponse::Value(value) => value,
+        msg => panic!("Snix bug: VM responded with incorrect generator message: {msg}"),
+    }
+}
+
+/// Call `(callee arg1) arg2` and force the result in a single VM round-trip.
+pub async fn request_call2_force(co: &GenCo, callee: Value, arg1: Value, arg2: Value) -> Value {
+    match co.yield_(VMRequest::Call2Force(callee, arg1, arg2)).await {
+        VMResponse::Value(value) => value,
+        msg => panic!("Snix bug: VM responded with incorrect generator message: {msg}"),
+    }
+}
+
+/// Drive `builtins.foldl'` inside the VM without per-element generator yields.
+pub async fn request_foldl_strict(co: &GenCo, op: Value, nul: Value, list: NixList) -> Value {
+    match co.yield_(VMRequest::FoldlStrict(op, nul, list)).await {
+        VMResponse::Value(value) => value,
+        msg => panic!("Snix bug: VM responded with incorrect generator message: {msg}"),
     }
 }
 

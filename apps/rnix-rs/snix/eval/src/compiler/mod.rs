@@ -341,73 +341,146 @@ impl Compiler<'_, '_> {
         }
     }
 
-    fn push_attrset_pos(&mut self, span: Span) {
-        if self.file.name() != crate::REPL_LOCATION {
-            self.chunk().attrsets_pos_spans.push(span);
+    fn append_attrset_pos(&mut self, spans: Vec<Span>) -> (usize, usize) {
+        if spans.is_empty() || self.file.name() == crate::REPL_LOCATION {
+            return (0, 0);
         }
+        let start = self.chunk().attrsets_pos_spans.len();
+        let len = spans.len();
+        self.chunk().attrsets_pos_spans.extend(spans);
+        (start, len)
     }
 }
 
 // Actual code-emitting AST traversal methods.
 impl Compiler<'_, '_> {
+    #[inline]
     fn compile(&mut self, slot: LocalIdx, expr: ast::Expr) {
+        self.compile_inner(slot, expr, false);
+    }
+
+    #[inline]
+    fn compile_strict(&mut self, slot: LocalIdx, expr: ast::Expr) {
+        self.compile_inner(slot, expr, true);
+    }
+
+    fn compile_inner(&mut self, slot: LocalIdx, expr: ast::Expr, strict: bool) {
         let expr = optimiser::optimise_expr(self, slot, expr);
 
         match &expr {
             ast::Expr::Literal(literal) => self.compile_literal(literal),
-            ast::Expr::PathAbs(path) => self.compile_abs_path(slot, path),
-            ast::Expr::PathHome(path) => self.compile_home_path(slot, path),
-            ast::Expr::PathRel(path) => self.compile_rel_path(slot, path),
-            ast::Expr::PathSearch(path) => self.compile_search_path(slot, path),
-            ast::Expr::Str(s) => self.compile_str(slot, s),
+            ast::Expr::PathAbs(path) => self.compile_abs_path(slot, path, strict),
+            ast::Expr::PathHome(path) => self.compile_home_path(slot, path, strict),
+            ast::Expr::PathRel(path) => self.compile_rel_path(slot, path, strict),
+            ast::Expr::PathSearch(path) => self.compile_search_path(slot, path, strict),
+            ast::Expr::Str(s) => self.compile_str(slot, s, strict),
 
-            ast::Expr::UnaryOp(op) => self.thunk(slot, op, move |c, s| c.compile_unary_op(s, op)),
+            ast::Expr::UnaryOp(op) => {
+                if strict {
+                    self.compile_unary_op(slot, op);
+                } else {
+                    self.thunk(slot, op, move |c, s| c.compile_unary_op(s, op));
+                }
+            }
 
             ast::Expr::BinOp(binop) => {
-                self.thunk(slot, binop, move |c, s| c.compile_binop(s, binop))
+                if strict {
+                    self.compile_binop(slot, binop);
+                } else {
+                    self.thunk(slot, binop, move |c, s| c.compile_binop(s, binop));
+                }
             }
 
             ast::Expr::HasAttr(has_attr) => {
-                self.thunk(slot, has_attr, move |c, s| c.compile_has_attr(s, has_attr))
+                if strict {
+                    self.compile_has_attr(slot, has_attr);
+                } else {
+                    self.thunk(slot, has_attr, move |c, s| c.compile_has_attr(s, has_attr));
+                }
             }
 
-            ast::Expr::List(list) => self.thunk(slot, list, move |c, s| c.compile_list(s, list)),
+            ast::Expr::List(list) => {
+                if strict {
+                    self.compile_list(slot, list);
+                } else {
+                    self.thunk(slot, list, move |c, s| c.compile_list(s, list));
+                }
+            }
 
             ast::Expr::AttrSet(attrs) => {
-                self.thunk(slot, attrs, move |c, s| c.compile_attr_set(s, attrs))
+                if strict {
+                    self.compile_attr_set(slot, attrs);
+                } else {
+                    self.thunk(slot, attrs, move |c, s| c.compile_attr_set(s, attrs));
+                }
             }
 
             ast::Expr::Select(select) => {
-                self.thunk(slot, select, move |c, s| c.compile_select(s, select))
+                if strict {
+                    self.compile_select(slot, select, true);
+                } else {
+                    self.thunk(slot, select, move |c, s| c.compile_select(s, select, true));
+                }
             }
 
             ast::Expr::Assert(assert) => {
-                self.thunk(slot, assert, move |c, s| c.compile_assert(s, assert))
+                if strict {
+                    self.compile_assert(slot, assert, true);
+                } else {
+                    self.thunk(slot, assert, move |c, s| c.compile_assert(s, assert, true));
+                }
             }
             ast::Expr::IfElse(if_else) => {
-                self.thunk(slot, if_else, move |c, s| c.compile_if_else(s, if_else))
+                if strict {
+                    self.compile_if_else(slot, if_else, true);
+                } else {
+                    self.thunk(slot, if_else, move |c, s| c.compile_if_else(s, if_else, true));
+                }
             }
 
             ast::Expr::LetIn(let_in) => {
-                self.thunk(slot, let_in, move |c, s| c.compile_let_in(s, let_in))
+                if strict {
+                    self.compile_let_in(slot, let_in, true);
+                } else {
+                    self.thunk(slot, let_in, move |c, s| c.compile_let_in(s, let_in, true));
+                }
             }
 
             ast::Expr::Ident(ident) => self.compile_ident(slot, ident),
-            ast::Expr::With(with) => self.thunk(slot, with, |c, s| c.compile_with(s, with)),
-            ast::Expr::Lambda(lambda) => self.thunk(slot, lambda, move |c, s| {
-                c.compile_lambda_or_thunk(false, s, lambda, |c, s| c.compile_lambda(s, lambda))
-            }),
+            ast::Expr::With(with) => {
+                if strict {
+                    self.compile_with(slot, with, true);
+                } else {
+                    self.thunk(slot, with, |c, s| c.compile_with(s, with, true));
+                }
+            }
+            ast::Expr::Lambda(lambda) => {
+                // A lambda is already in WHNF; avoid wrapping it in a redundant outer thunk.
+                self.compile_lambda_or_thunk(false, slot, lambda, |c, s| {
+                    c.compile_lambda(s, lambda)
+                });
+            }
             ast::Expr::Apply(apply) => {
-                self.thunk(slot, apply, move |c, s| c.compile_apply(s, apply))
+                if strict {
+                    self.compile_apply(slot, apply);
+                } else {
+                    self.thunk(slot, apply, move |c, s| c.compile_apply(s, apply));
+                }
             }
 
             // Parenthesized expressions are simply unwrapped, leaving
             // their value on the stack.
-            ast::Expr::Paren(paren) => self.compile(slot, paren.expr().unwrap()),
+            ast::Expr::Paren(paren) => self.compile_inner(slot, paren.expr().unwrap(), strict),
 
-            ast::Expr::LegacyLet(legacy_let) => self.thunk(slot, legacy_let, move |c, s| {
-                c.compile_legacy_let(s, legacy_let)
-            }),
+            ast::Expr::LegacyLet(legacy_let) => {
+                if strict {
+                    self.compile_legacy_let(slot, legacy_let);
+                } else {
+                    self.thunk(slot, legacy_let, move |c, s| {
+                        c.compile_legacy_let(s, legacy_let)
+                    });
+                }
+            }
 
             ast::Expr::CurPos(curpos) => self.compile_cur_pos(curpos),
 
@@ -445,16 +518,23 @@ impl Compiler<'_, '_> {
         self.emit_constant(value, node);
     }
 
-    fn compile_abs_path(&mut self, slot: LocalIdx, node: &ast::PathAbs) {
+    fn compile_abs_path(&mut self, slot: LocalIdx, node: &ast::PathAbs, strict: bool) {
         let parts = node.parts();
 
         if is_interpolated_path(&parts) {
-            self.thunk(slot, node, move |c, s| {
+            if strict {
                 let len = parts.len();
-                c.emit_path_ipol_parts(s, node, parts.into_iter());
-                c.push_op(Op::InterpolatePath, node);
-                c.push_uvarint(len as u64);
-            });
+                self.emit_path_ipol_parts(slot, node, parts.into_iter());
+                self.push_op(Op::InterpolatePath, node);
+                self.push_uvarint(len as u64);
+            } else {
+                self.thunk(slot, node, move |c, s| {
+                    let len = parts.len();
+                    c.emit_path_ipol_parts(s, node, parts.into_iter());
+                    c.push_op(Op::InterpolatePath, node);
+                    c.push_uvarint(len as u64);
+                });
+            }
             return;
         }
 
@@ -465,7 +545,7 @@ impl Compiler<'_, '_> {
         self.emit_constant(value, node);
     }
 
-    fn compile_home_path(&mut self, slot: LocalIdx, node: &ast::PathHome) {
+    fn compile_home_path(&mut self, slot: LocalIdx, node: &ast::PathHome, strict: bool) {
         let parts = node.parts();
         let home_subpath = match &parts[0] {
             ast::InterpolPart::Literal(part) => &part.text()[2..].to_string(),
@@ -477,15 +557,25 @@ impl Compiler<'_, '_> {
         };
 
         if is_interpolated_path(&parts) {
-            self.thunk(slot, node, move |c, s| {
+            if strict {
                 let len = parts.len();
-                c.emit_path_ipol_parts(s, node, parts.into_iter().skip(1));
-                c.emit_constant(Value::UnresolvedPath(Box::new(home_subpath.into())), node);
-                c.push_op(Op::ResolveHomePath, node);
+                self.emit_path_ipol_parts(slot, node, parts.into_iter().skip(1));
+                self.emit_constant(Value::UnresolvedPath(Box::new(home_subpath.into())), node);
+                self.push_op(Op::ResolveHomePath, node);
 
-                c.push_op(Op::InterpolatePath, node);
-                c.push_uvarint(len as u64);
-            });
+                self.push_op(Op::InterpolatePath, node);
+                self.push_uvarint(len as u64);
+            } else {
+                self.thunk(slot, node, move |c, s| {
+                    let len = parts.len();
+                    c.emit_path_ipol_parts(s, node, parts.into_iter().skip(1));
+                    c.emit_constant(Value::UnresolvedPath(Box::new(home_subpath.into())), node);
+                    c.push_op(Op::ResolveHomePath, node);
+
+                    c.push_op(Op::InterpolatePath, node);
+                    c.push_uvarint(len as u64);
+                });
+            }
             return;
         }
 
@@ -493,7 +583,7 @@ impl Compiler<'_, '_> {
         self.push_op(Op::ResolveHomePath, node);
     }
 
-    fn compile_rel_path(&mut self, slot: LocalIdx, node: &ast::PathRel) {
+    fn compile_rel_path(&mut self, slot: LocalIdx, node: &ast::PathRel, strict: bool) {
         let parts = node.parts();
         let abs = match &parts[0] {
             ast::InterpolPart::Literal(part) => self.root_dir.join(part.text()),
@@ -503,14 +593,23 @@ impl Compiler<'_, '_> {
         };
 
         if is_interpolated_path(&parts) {
-            self.thunk(slot, node, move |c, s| {
+            if strict {
                 let len = parts.len();
-                c.emit_path_ipol_parts(s, node, parts.into_iter().skip(1));
-                c.emit_constant(Value::Path(abs.into()), node);
+                self.emit_path_ipol_parts(slot, node, parts.into_iter().skip(1));
+                self.emit_constant(Value::Path(abs.into()), node);
 
-                c.push_op(Op::InterpolatePath, node);
-                c.push_uvarint(len as u64);
-            });
+                self.push_op(Op::InterpolatePath, node);
+                self.push_uvarint(len as u64);
+            } else {
+                self.thunk(slot, node, move |c, s| {
+                    let len = parts.len();
+                    c.emit_path_ipol_parts(s, node, parts.into_iter().skip(1));
+                    c.emit_constant(Value::Path(abs.into()), node);
+
+                    c.push_op(Op::InterpolatePath, node);
+                    c.push_uvarint(len as u64);
+                });
+            }
             return;
         }
 
@@ -518,14 +617,18 @@ impl Compiler<'_, '_> {
         self.emit_constant(value, node);
     }
 
-    fn compile_search_path(&mut self, slot: LocalIdx, node: &ast::PathSearch) {
+    fn compile_search_path(&mut self, slot: LocalIdx, node: &ast::PathSearch, strict: bool) {
         let raw_path = node.to_string();
         let path = &raw_path[1..(raw_path.len() - 1)];
-        // Make a thunk to resolve the path (without using `findFile`, at least for now?)
-        self.thunk(slot, node, move |c, _| {
-            c.emit_constant(Value::UnresolvedPath(Box::new(path.into())), node);
-            c.push_op(Op::FindFile, node);
-        });
+        if strict {
+            self.emit_constant(Value::UnresolvedPath(Box::new(path.into())), node);
+            self.push_op(Op::FindFile, node);
+        } else {
+            self.thunk(slot, node, move |c, _| {
+                c.emit_constant(Value::UnresolvedPath(Box::new(path.into())), node);
+                c.push_op(Op::FindFile, node);
+            });
+        }
     }
 
     /// Helper that compiles the given string parts strictly. The caller
@@ -537,18 +640,11 @@ impl Compiler<'_, '_> {
         parent_node: &ast::Str,
         parts: Vec<ast::InterpolPart<String>>,
     ) {
-        // The string parts are produced in literal order, however
-        // they need to be reversed on the stack in order to
-        // efficiently create the real string in case of
-        // interpolation.
+        let scope_guard = self.scope_mut().begin_scope("compile_str_parts");
         for part in parts.iter().rev() {
             match part {
-                // Interpolated expressions are compiled as normal and
-                // dealt with by the VM before being assembled into
-                // the final string. We need to coerce them here,
-                // so OpInterpolate definitely has a string to consume.
                 ast::InterpolPart::Interpolation(ipol) => {
-                    self.compile(slot, ipol.expr().unwrap());
+                    self.compile_strict(slot, ipol.expr().unwrap());
                     // implicitly forces as well
                     self.push_op(Op::CoerceToString, ipol);
 
@@ -559,13 +655,18 @@ impl Compiler<'_, '_> {
                     .into();
 
                     self.push_u8(encoded);
+                    let span = self.span_for(ipol);
+                    self.scope_mut().declare_phantom(span, true);
                 }
 
                 ast::InterpolPart::Literal(lit) => {
                     self.emit_constant(Value::from(lit.as_str()), parent_node);
+                    let span = self.span_for(parent_node);
+                    self.scope_mut().declare_phantom(span, true);
                 }
             }
         }
+        self.scope_mut().end_scope(scope_guard);
 
         if parts.len() != 1 {
             self.push_op(Op::Interpolate, parent_node);
@@ -573,15 +674,12 @@ impl Compiler<'_, '_> {
         }
     }
 
-    fn compile_str(&mut self, slot: LocalIdx, node: &ast::Str) {
+    fn compile_str(&mut self, slot: LocalIdx, node: &ast::Str, strict: bool) {
         let parts = node.normalized_parts();
 
-        // We need to thunk string expressions if they are the result of
-        // interpolation. A string that only consists of a single part (`"${foo}"`)
-        // can't desugar to the enclosed expression (`foo`) because we need to
-        // coerce the result to a string value. This would require forcing the
-        // value of the inner expression, so we need to wrap it in another thunk.
-        if parts.len() != 1 || matches!(&parts[0], ast::InterpolPart::Interpolation(_)) {
+        if !strict
+            && (parts.len() != 1 || matches!(&parts[0], ast::InterpolPart::Interpolation(_)))
+        {
             self.thunk(slot, node, move |c, s| {
                 c.compile_str_parts(s, node, parts);
             });
@@ -591,7 +689,7 @@ impl Compiler<'_, '_> {
     }
 
     fn compile_unary_op(&mut self, slot: LocalIdx, op: &ast::UnaryOp) {
-        self.compile(slot, op.expr().unwrap());
+        self.compile_strict(slot, op.expr().unwrap());
         self.emit_force(op);
 
         let opcode = match op.operator().unwrap() {
@@ -618,16 +716,28 @@ impl Compiler<'_, '_> {
             // `lhs |> rhs` evaluates to `rhs lhs`
             // `lhs <| rhs` evaluates to `lhs rhs`
             BinOpKind::PipeRight => {
-                self.compile(slot, op.lhs().unwrap());
-                self.compile(slot, op.rhs().unwrap());
-                self.emit_force(&op.rhs().unwrap());
+                let g = self.scope_mut().begin_scope("compile_binop_pipe_right");
+                let lhs = op.lhs().unwrap();
+                let lhs_span = self.span_for(&lhs);
+                self.compile(slot, lhs);
+                self.scope_mut().declare_phantom(lhs_span, true);
+                let rhs = op.rhs().unwrap();
+                self.compile_strict(slot, rhs.clone());
+                self.emit_force(&rhs);
+                self.scope_mut().end_scope(g);
                 self.push_op(Op::Call, op);
                 return;
             }
             BinOpKind::PipeLeft => {
-                self.compile(slot, op.rhs().unwrap());
-                self.compile(slot, op.lhs().unwrap());
-                self.emit_force(&op.lhs().unwrap());
+                let g = self.scope_mut().begin_scope("compile_binop_pipe_left");
+                let rhs = op.rhs().unwrap();
+                let rhs_span = self.span_for(&rhs);
+                self.compile(slot, rhs);
+                self.scope_mut().declare_phantom(rhs_span, true);
+                let lhs = op.lhs().unwrap();
+                self.compile_strict(slot, lhs.clone());
+                self.emit_force(&lhs);
+                self.scope_mut().end_scope(g);
                 self.push_op(Op::Call, op);
                 return;
             }
@@ -635,14 +745,19 @@ impl Compiler<'_, '_> {
             _ => {}
         };
 
-        // For all other operators, the two values need to be left on
-        // the stack in the correct order before pushing the
-        // instruction for the operation itself.
-        self.compile(slot, op.lhs().unwrap());
-        self.emit_force(&op.lhs().unwrap());
+        // For all other operators, keep the pushed lhs accounted for in the compiler's
+        // scope while compiling rhs strictly (so Op::GetLocal indices inside rhs are exact).
+        let g = self.scope_mut().begin_scope("compile_binop");
+        let lhs = op.lhs().unwrap();
+        let lhs_span = self.span_for(&lhs);
+        self.compile_strict(slot, lhs.clone());
+        self.emit_force(&lhs);
+        self.scope_mut().declare_phantom(lhs_span, true);
 
-        self.compile(slot, op.rhs().unwrap());
-        self.emit_force(&op.rhs().unwrap());
+        let rhs = op.rhs().unwrap();
+        self.compile_strict(slot, rhs.clone());
+        self.emit_force(&rhs);
+        self.scope_mut().end_scope(g);
 
         match op.operator().unwrap() {
             BinOpKind::Add => self.push_op(Op::Add, op),
@@ -678,7 +793,7 @@ impl Compiler<'_, '_> {
         );
 
         // Leave left-hand side value on the stack.
-        self.compile(slot, node.lhs().unwrap());
+        self.compile_strict(slot, node.lhs().unwrap());
         self.emit_force(&node.lhs().unwrap());
 
         let throw_idx = self.push_op(Op::JumpIfCatchable, node);
@@ -692,7 +807,7 @@ impl Compiler<'_, '_> {
         // right-hand side on the stack. Its result is now the value
         // of the whole expression.
         self.push_op(Op::Pop, node);
-        self.compile(slot, node.rhs().unwrap());
+        self.compile_strict(slot, node.rhs().unwrap());
         self.emit_force(&node.rhs().unwrap());
 
         self.patch_jump(end_idx);
@@ -708,7 +823,7 @@ impl Compiler<'_, '_> {
         );
 
         // Leave left-hand side value on the stack
-        self.compile(slot, node.lhs().unwrap());
+        self.compile_strict(slot, node.lhs().unwrap());
         self.emit_force(&node.lhs().unwrap());
 
         let throw_idx = self.push_op(Op::JumpIfCatchable, node);
@@ -718,7 +833,7 @@ impl Compiler<'_, '_> {
         let end_idx = self.push_op(Op::JumpIfTrue, node);
         self.push_u16(0);
         self.push_op(Op::Pop, node);
-        self.compile(slot, node.rhs().unwrap());
+        self.compile_strict(slot, node.rhs().unwrap());
         self.emit_force(&node.rhs().unwrap());
 
         self.patch_jump(end_idx);
@@ -734,7 +849,7 @@ impl Compiler<'_, '_> {
         );
 
         // Leave left-hand side value on the stack and invert it.
-        self.compile(slot, node.lhs().unwrap());
+        self.compile_strict(slot, node.lhs().unwrap());
         self.emit_force(&node.lhs().unwrap());
         let throw_idx = self.push_op(Op::JumpIfCatchable, node);
         self.push_u16(0);
@@ -745,7 +860,7 @@ impl Compiler<'_, '_> {
         self.push_u16(0);
 
         self.push_op(Op::Pop, node);
-        self.compile(slot, node.rhs().unwrap());
+        self.compile_strict(slot, node.rhs().unwrap());
         self.emit_force(&node.rhs().unwrap());
 
         self.patch_jump(end_idx);
@@ -760,7 +875,7 @@ impl Compiler<'_, '_> {
     ///
     /// The VM, after evaluating the code for each element, simply
     /// constructs the list from the given number of elements.
-    fn compile_list(&mut self, slot: LocalIdx, node: &ast::List) {
+    fn compile_list(&mut self, _slot: LocalIdx, node: &ast::List) {
         let mut count = 0;
 
         // Open a temporary scope to correctly account for stack items
@@ -768,16 +883,10 @@ impl Compiler<'_, '_> {
         let scope_guard = self.scope_mut().begin_scope("compile_list");
 
         for item in node.items() {
-            // Start tracing new stack slots from the second list
-            // element onwards. The first list element is located in
-            // the stack slot of the list itself.
-            let item_slot = match count {
-                0 => slot,
-                _ => {
-                    let item_span = self.span_for(&item);
-                    self.scope_mut().declare_phantom(item_span, false)
-                }
-            };
+            // Always allocate a fresh phantom slot in this list's scope so we never mutate
+            // an outer scope's `initialised` flag when `compile_list` is inlined strictly.
+            let item_span = self.span_for(&item);
+            let item_slot = self.scope_mut().declare_phantom(item_span, false);
 
             count += 1;
             self.compile(item_slot, item);
@@ -792,12 +901,12 @@ impl Compiler<'_, '_> {
     fn compile_attr(&mut self, slot: LocalIdx, node: &ast::Attr) {
         match node {
             ast::Attr::Dynamic(dynamic) => {
-                self.compile(slot, dynamic.expr().unwrap());
+                self.compile_strict(slot, dynamic.expr().unwrap());
                 self.emit_force(&dynamic.expr().unwrap());
             }
 
             ast::Attr::Str(s) => {
-                self.compile_str(slot, s);
+                self.compile_str(slot, s, true);
                 self.emit_force(s);
             }
 
@@ -806,9 +915,13 @@ impl Compiler<'_, '_> {
     }
 
     fn compile_has_attr(&mut self, slot: LocalIdx, node: &ast::HasAttr) {
-        // Put the attribute set on the stack.
-        self.compile(slot, node.expr().unwrap());
+        let g = self.scope_mut().begin_scope("compile_has_attr");
+        // Put the attribute set on the stack and track it as a phantom while compiling fragments.
+        let expr = node.expr().unwrap();
+        let expr_span = self.span_for(&expr);
+        self.compile_strict(slot, expr);
         self.emit_force(node);
+        self.scope_mut().declare_phantom(expr_span, true);
 
         // Push all path fragments with an operation for fetching the
         // next nested element, for all fragments except the last one.
@@ -820,6 +933,7 @@ impl Compiler<'_, '_> {
 
             self.compile_attr(slot, &fragment);
         }
+        self.scope_mut().end_scope(g);
 
         // After the last fragment, emit the actual instruction that
         // leaves a boolean on the stack.
@@ -871,24 +985,24 @@ impl Compiler<'_, '_> {
         false
     }
 
-    fn compile_select(&mut self, slot: LocalIdx, node: &ast::Select) {
+    fn compile_select(&mut self, slot: LocalIdx, node: &ast::Select, strict: bool) {
         let set = node.expr().unwrap();
         let path = node.attrpath().unwrap();
 
         if node.or_token().is_some() {
-            return self.compile_select_or(slot, set, path, node.default_expr().unwrap());
+            return self.compile_select_or(slot, set, path, node.default_expr().unwrap(), strict);
         }
 
-        // Push the set onto the stack
-        self.compile(slot, set.clone());
+        // Push the set onto the stack and account for it while compiling attr fragments.
+        let g = self.scope_mut().begin_scope("compile_select");
+        let set_span = self.span_for(&set);
+        self.compile_strict(slot, set.clone());
         if self.optimise_select(&path) {
+            self.scope_mut().end_scope(g);
             return;
         }
+        self.scope_mut().declare_phantom(set_span, true);
 
-        // Compile each key fragment and emit access instructions.
-        //
-        // TODO: multi-select instruction to avoid re-pushing attrs on
-        // nested selects.
         for fragment in path.attrs() {
             // Force the current set value.
             self.emit_force(&set);
@@ -896,6 +1010,7 @@ impl Compiler<'_, '_> {
             self.compile_attr(slot, &fragment);
             self.push_op(Op::AttrsSelect, &fragment);
         }
+        self.scope_mut().end_scope(g);
     }
 
     /// Compile an `or` expression into a chunk of conditional jumps.
@@ -933,11 +1048,16 @@ impl Compiler<'_, '_> {
         set: ast::Expr,
         path: ast::Attrpath,
         default: ast::Expr,
+        strict: bool,
     ) {
-        self.compile(slot, set);
+        let g = self.scope_mut().begin_scope("compile_select_or");
+        let set_span = self.span_for(&set);
+        self.compile_strict(slot, set);
         if self.optimise_select(&path) {
+            self.scope_mut().end_scope(g);
             return;
         }
+        self.scope_mut().declare_phantom(set_span, true);
 
         let mut jumps = vec![];
 
@@ -948,6 +1068,7 @@ impl Compiler<'_, '_> {
             jumps.push(self.push_op(Op::JumpIfNotFound, &fragment));
             self.push_u16(0);
         }
+        self.scope_mut().end_scope(g);
 
         let final_jump = self.push_op(Op::Jump, &path);
         self.push_u16(0);
@@ -958,7 +1079,7 @@ impl Compiler<'_, '_> {
 
         // Compile the default value expression and patch the final
         // jump to point *beyond* it.
-        self.compile(slot, default);
+        self.compile_inner(slot, default, strict);
         self.patch_jump(final_jump);
     }
 
@@ -974,9 +1095,9 @@ impl Compiler<'_, '_> {
     ///  if condition is true.└┼─5─→     ...         │
     ///                        └─────────────────────┘
     /// ```
-    fn compile_assert(&mut self, slot: LocalIdx, node: &ast::Assert) {
+    fn compile_assert(&mut self, slot: LocalIdx, node: &ast::Assert, strict: bool) {
         // Compile the assertion condition to leave its value on the stack.
-        self.compile(slot, node.condition().unwrap());
+        self.compile_strict(slot, node.condition().unwrap());
         self.emit_force(&node.condition().unwrap());
 
         let throw_idx = self.push_op(Op::JumpIfCatchable, node);
@@ -986,7 +1107,7 @@ impl Compiler<'_, '_> {
         self.push_u16(0);
 
         self.push_op(Op::Pop, node);
-        self.compile(slot, node.body().unwrap());
+        self.compile_inner(slot, node.body().unwrap(), strict);
 
         let else_idx = self.push_op(Op::Jump, node);
         self.push_u16(0);
@@ -1012,8 +1133,8 @@ impl Compiler<'_, '_> {
     ///  if condition is true.└┼─6─→     ...        ←┼───┘
     ///                        └─────────────────────┘
     /// ```
-    fn compile_if_else(&mut self, slot: LocalIdx, node: &ast::IfElse) {
-        self.compile(slot, node.condition().unwrap());
+    fn compile_if_else(&mut self, slot: LocalIdx, node: &ast::IfElse, strict: bool) {
+        self.compile_strict(slot, node.condition().unwrap());
         self.emit_force(&node.condition().unwrap());
 
         let throw_idx = self.push_op(Op::JumpIfCatchable, &node.condition().unwrap());
@@ -1023,14 +1144,14 @@ impl Compiler<'_, '_> {
         self.push_u16(0);
 
         self.push_op(Op::Pop, node); // discard condition value
-        self.compile(slot, node.body().unwrap());
+        self.compile_inner(slot, node.body().unwrap(), strict);
 
         let else_idx = self.push_op(Op::Jump, node);
         self.push_u16(0);
 
         self.patch_jump(then_idx); // patch jump *to* else_body
         self.push_op(Op::Pop, node); // discard condition value
-        self.compile(slot, node.else_body().unwrap());
+        self.compile_inner(slot, node.else_body().unwrap(), strict);
 
         self.patch_jump(else_idx); // patch jump *over* else body
         self.patch_jump(throw_idx); // patch jump *over* else body
@@ -1039,20 +1160,13 @@ impl Compiler<'_, '_> {
     /// Compile `with` expressions by emitting instructions that
     /// pop/remove the indices of attribute sets that are implicitly
     /// in scope through `with` on the "with-stack".
-    fn compile_with(&mut self, slot: LocalIdx, node: &ast::With) {
+    fn compile_with(&mut self, slot: LocalIdx, node: &ast::With, strict: bool) {
         let scope_guard = self.scope_mut().begin_scope("compile_with");
-        // TODO: Detect if the namespace is just an identifier, and
-        // resolve that directly (thus avoiding duplication on the
-        // stack).
+        // Namespace stays lazy (`strict = false`) in case nothing references it.
         self.compile(slot, node.namespace().unwrap());
 
         let span = self.span_for(&node.namespace().unwrap());
 
-        // The attribute set from which `with` inherits values
-        // occupies a slot on the stack, but this stack slot is not
-        // directly accessible. As it must be accounted for to
-        // calculate correct offsets, what we call a "phantom" local
-        // is declared here.
         let local_idx = self.scope_mut().declare_phantom(span, true);
         let with_idx = self.scope().stack_index(local_idx);
 
@@ -1061,7 +1175,7 @@ impl Compiler<'_, '_> {
         self.push_op(Op::PushWith, &node.namespace().unwrap());
         self.push_uvarint(with_idx.0 as u64);
 
-        self.compile(slot, node.body().unwrap());
+        self.compile_inner(slot, node.body().unwrap(), strict);
 
         self.push_op(Op::PopWith, node);
         self.scope_mut().pop_with();
@@ -1293,17 +1407,17 @@ impl Compiler<'_, '_> {
                 self.scope_mut().mark_initialised(idx);
 
                 // Store the parameter name for toXML
-                self.context_mut().lambda.param_name = name;
+                self.context_mut().lambda.param_name = SmolStr::new(&name);
 
                 None
             }
         };
 
-        self.compile(slot, node.body().unwrap());
+        self.compile_strict(slot, node.body().unwrap());
         if let Some((formals, throw_idx)) = formals {
-            self.context_mut().lambda.formals = Some(formals);
+            self.context_mut().lambda.formals = Some(Box::new(formals));
             // For formals, there's no single parameter name, use empty string
-            self.context_mut().lambda.param_name = String::new();
+            self.context_mut().lambda.param_name = SmolStr::default();
             Some(throw_idx)
         } else {
             self.context_mut().lambda.formals = None;
@@ -1361,6 +1475,7 @@ impl Compiler<'_, '_> {
             .lambda
             .chunk
             .push_op(Op::Return, self.span_for(node));
+        compiled.lambda.chunk.shrink_to_fit();
 
         let lambda = Rc::new(compiled.lambda);
         if is_suspended_thunk {
@@ -1431,9 +1546,15 @@ impl Compiler<'_, '_> {
         // followed by the function expression itself, and then emit a
         // call instruction. This way, the stack is perfectly laid out
         // to enter the function call straight away.
-        self.compile(slot, node.argument().unwrap());
-        self.compile(slot, node.lambda().unwrap());
-        self.emit_force(&node.lambda().unwrap());
+        let g = self.scope_mut().begin_scope("compile_apply");
+        let arg = node.argument().unwrap();
+        let arg_span = self.span_for(&arg);
+        self.compile(slot, arg);
+        self.scope_mut().declare_phantom(arg_span, true);
+        let lambda = node.lambda().unwrap();
+        self.compile_strict(slot, lambda.clone());
+        self.emit_force(&lambda);
+        self.scope_mut().end_scope(g);
         self.push_op(Op::Call, node);
     }
 
@@ -1796,7 +1917,7 @@ pub fn compile(
 
     let root_span = c.span_for(expr);
     let root_slot = c.scope_mut().declare_phantom(root_span, false);
-    c.compile(root_slot, expr.clone());
+    c.compile_strict(root_slot, expr.clone());
 
     // The final operation of any top-level Nix program must always be
     // `OpForce`. A thunk should not be returned to the user in an

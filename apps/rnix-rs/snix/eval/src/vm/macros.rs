@@ -38,6 +38,19 @@ macro_rules! cmp_op {
     ( $vm:ident, $frame:ident, $span:ident, $op:tt ) => {{
         lifted_pop! {
             $vm(b, a) => {
+                let fast_ord = match (&a, &b) {
+                    (Value::Integer(i1), Value::Integer(i2)) => Some(i1.cmp(i2)),
+                    (Value::Float(f1), Value::Float(f2)) => Some(f1.total_cmp(f2)),
+                    (Value::Integer(i1), Value::Float(f2)) => Some((*i1 as f64).total_cmp(f2)),
+                    (Value::Float(f1), Value::Integer(i2)) => Some(f1.total_cmp(&(*i2 as f64))),
+                    (Value::String(s1), Value::String(s2)) => Some(s1.cmp(s2)),
+                    _ => None,
+                };
+                if let Some(ordering) = fast_ord {
+                    $vm.stack.push(Value::Bool(cmp_op!(@order $op ordering)));
+                    continue;
+                }
+
                 async fn compare(a: Value, b: Value, co: GenCo) -> Result<Value, ErrorKind> {
                     let a = generators::request_force(&co, a).await;
                     let b = generators::request_force(&co, b).await;

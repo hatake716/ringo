@@ -423,6 +423,145 @@ impl Value {
         };
         Ok((value, context))
     }
+
+    /// Stream `self` directly into a compact JSON string matching C++ Nix
+    /// (`nlohmann::json::dump`) without constructing an intermediate
+    /// `serde_json::Value` tree or recursing with `Box::pin`.
+    pub async fn into_contextful_json_string(
+        self,
+        co: &GenCo,
+    ) -> Result<(String, NixContext), ErrorKind> {
+        enum Item {
+            Value(Value),
+            Byte(u8),
+            Key(crate::NixString, Value, bool),
+            ListElem(Value, bool),
+        }
+
+        #[inline]
+        fn write_escaped_str(out: &mut Vec<u8>, s: &str) -> Result<(), ErrorKind> {
+            let mut ser = serde_json::Serializer::with_formatter(
+                out,
+                NlohmannCompactFormatter(CompactFormatter),
+            );
+            s.serialize(&mut ser)
+                .map_err(|e| ErrorKind::JsonError(e.to_string()))
+        }
+
+        let mut out = Vec::with_capacity(256);
+        let mut context = NixContext::new();
+        let mut stack: Vec<Item> = vec![Item::Value(self)];
+
+        while let Some(item) = stack.pop() {
+            match item {
+                Item::Byte(b) => out.push(b),
+                Item::ListElem(val, need_comma) => {
+                    if need_comma {
+                        out.push(b',');
+                    }
+                    stack.push(Item::Value(val));
+                }
+                Item::Key(k, v, need_comma) => {
+                    if need_comma {
+                        out.push(b',');
+                    }
+                    write_escaped_str(&mut out, k.to_str()?)?;
+                    out.push(b':');
+                    stack.push(Item::Value(v));
+                }
+                Item::Value(val) => {
+                    let forced = generators::request_force(co, val).await;
+                    match forced {
+                        Value::Null => out.extend_from_slice(b"null"),
+                        Value::Bool(true) => out.extend_from_slice(b"true"),
+                        Value::Bool(false) => out.extend_from_slice(b"false"),
+                        Value::Integer(i) => {
+                            let mut ser = serde_json::Serializer::with_formatter(
+                                &mut out,
+                                NlohmannCompactFormatter(CompactFormatter),
+                            );
+                            i.serialize(&mut ser)
+                                .map_err(|e| ErrorKind::JsonError(e.to_string()))?;
+                        }
+                        Value::Float(f) => {
+                            let _ = to_value(f)?;
+                            out.extend_from_slice(format_nlohmann_f64(f).as_bytes());
+                        }
+                        Value::String(s) => {
+                            context.mimic(&s);
+                            write_escaped_str(&mut out, s.to_str()?)?;
+                        }
+                        Value::Path(p) => {
+                            let imported = generators::request_path_import(co, *p).await;
+                            let path = imported.to_string_lossy().to_string();
+                            write_escaped_str(&mut out, &path)?;
+                            context = context.append(crate::NixContextElement::Plain(path));
+                        }
+                        Value::List(l) => {
+                            out.push(b'[');
+                            stack.push(Item::Byte(b']'));
+                            let len = l.len();
+                            for (i, elem) in l.into_iter().enumerate().rev() {
+                                stack.push(Item::ListElem(elem, i != 0 && len > 1));
+                            }
+                        }
+                        Value::Attrs(attrs) => {
+                            if attrs.select("__toString").is_some() {
+                                let span = generators::request_span(co).await;
+                                match Value::Attrs(attrs)
+                                    .coerce_to_string_(
+                                        co,
+                                        CoercionKind {
+                                            strong: false,
+                                            import_paths: false,
+                                        },
+                                        span,
+                                    )
+                                    .await?
+                                {
+                                    Value::Catchable(cek) => {
+                                        return Err(ErrorKind::CatchableError(*cek));
+                                    }
+                                    Value::String(s) => {
+                                        context.mimic(&s);
+                                        write_escaped_str(&mut out, s.to_str()?)?;
+                                        continue;
+                                    }
+                                    _ => {
+                                        panic!("Value::coerce_to_string_() returned a non-string!")
+                                    }
+                                }
+                            }
+                            if let Some(out_path) = attrs.select("outPath") {
+                                stack.push(Item::Value(out_path.clone()));
+                                continue;
+                            }
+                            out.push(b'{');
+                            stack.push(Item::Byte(b'}'));
+                            let len = attrs.len();
+                            for (i, (k, v)) in attrs.into_iter_sorted().enumerate().rev() {
+                                stack.push(Item::Key(k, v, i != 0 && len > 1));
+                            }
+                        }
+                        Value::Catchable(c) => return Err(ErrorKind::CatchableError(*c)),
+                        val @ Value::Closure(_)
+                        | val @ Value::Thunk(_)
+                        | val @ Value::Builtin(_)
+                        | val @ Value::AttrNotFound
+                        | val @ Value::Blueprint(_)
+                        | val @ Value::DeferredUpvalue(_)
+                        | val @ Value::UnresolvedPath(_)
+                        | val @ Value::FinaliseRequest(_) => {
+                            return Err(ErrorKind::NotSerialisableToJson(val.type_of()));
+                        }
+                    }
+                }
+            }
+        }
+
+        let s = String::from_utf8(out).expect("serde_json outputs valid UTF-8");
+        Ok((s, context))
+    }
 }
 
 #[cfg(test)]

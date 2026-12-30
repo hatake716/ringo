@@ -62,12 +62,12 @@ pub struct Lambda {
     /// Number of upvalues which the code in this Lambda closes
     /// over, and which need to be initialised at
     /// runtime.
-    pub(crate) upvalue_count: usize,
-    pub(crate) formals: Option<Formals>,
+    pub(crate) upvalue_count: u32,
+    pub(crate) formals: Option<Box<Formals>>,
 
     /// Parameter name for simple functions (e.g., `name: ...`).
     /// Used by builtins.toXML to generate proper parameter names.
-    pub(crate) param_name: String,
+    pub(crate) param_name: SmolStr,
 }
 
 impl Lambda {
@@ -91,10 +91,12 @@ pub struct Closure {
 
 impl Closure {
     pub fn new(lambda: Rc<Lambda>) -> Self {
-        Self::new_with_upvalues(
-            Rc::new(Upvalues::with_capacity(lambda.upvalue_count)),
-            lambda,
-        )
+        let upvalues = if lambda.upvalue_count == 0 {
+            Upvalues::empty_rc()
+        } else {
+            Rc::new(Upvalues::with_capacity(lambda.upvalue_count as usize))
+        };
+        Self::new_with_upvalues(upvalues, lambda)
     }
 
     pub fn new_with_upvalues(upvalues: Rc<Upvalues>, lambda: Rc<Lambda>) -> Self {

@@ -1,17 +1,17 @@
 use std::sync::Arc;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "fuse"))]
 use crate::buildservice::bwrap::BubblewrapBuildService;
 
 use super::{BuildService, DummyBuildService, grpc::GRPCBuildService};
 use snix_castore::{blob_engine::BlobEngine, directoryservice::DirectoryService};
 use url::Url;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "fuse"))]
 use super::oci::OCIBuildService;
-#[cfg(all(not(target_os = "linux"), doc))]
+#[cfg(all(not(all(target_os = "linux", feature = "fuse")), doc))]
 struct OCIBuildService;
-#[cfg(all(not(target_os = "linux"), doc))]
+#[cfg(all(not(all(target_os = "linux", feature = "fuse")), doc))]
 struct BubblewrapBuildService;
 
 /// Constructs a new instance of a [BuildService] from an URI.
@@ -48,7 +48,7 @@ where
             }
             Arc::new(DummyBuildService::default())
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "fuse"))]
         "oci" => {
             // oci wants no authority component in the URI
             if url.has_authority() {
@@ -67,7 +67,7 @@ where
                 directory_service,
             ))
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "fuse"))]
         "bwrap" => {
             // bwrap wants no authority component in the URI
             if url.has_authority() {
@@ -146,13 +146,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     use tempfile::TempDir;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "fuse"))]
     static TMPDIR_OCI_1: LazyLock<TempDir> = LazyLock::new(|| TempDir::new().unwrap());
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "fuse"))]
     static TMPDIR_OCI_2: LazyLock<TempDir> = LazyLock::new(|| TempDir::new().unwrap());
     #[cfg(target_os = "linux")]
     static TMPDIR_BWRAP_1: LazyLock<TempDir> = LazyLock::new(|| TempDir::new().unwrap());
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "fuse"))]
     static TMPDIR_BWRAP_2: LazyLock<TempDir> = LazyLock::new(|| TempDir::new().unwrap());
 
     #[rstest]
@@ -177,28 +177,28 @@ mod tests {
     /// Correct scheme to connect to localhost over http, but with additional path, which is invalid.
     #[case::grpc_invalid_host_and_path("grpc+http://localhost/some-path", false)]
     /// This configures OCI, but doesn't specify the bundle path
-    #[cfg_attr(target_os = "linux", case::oci_missing_bundle_dir("oci:", false))]
+    #[cfg_attr(all(target_os = "linux", feature = "fuse"), case::oci_missing_bundle_dir("oci:", false))]
     /// This configures OCI, specifying the bundle path
-    #[cfg_attr(target_os = "linux", case::oci_bundle_path(&format!("oci:{}", TMPDIR_OCI_1.path().to_str().unwrap()), true))]
+    #[cfg_attr(all(target_os = "linux", feature = "fuse"), case::oci_bundle_path(&format!("oci:{}", TMPDIR_OCI_1.path().to_str().unwrap()), true))]
     /// oci, but with authority.
     #[cfg_attr(
-        target_os = "linux",
+        all(target_os = "linux", feature = "fuse"),
         case::oci_bundle_path_authority(&format!("oci://{}", TMPDIR_OCI_2.path().to_str().unwrap()), false)
     )]
     /// This configures bwrap, but doesn't specify the bundle path
-    #[cfg_attr(target_os = "linux", case::bwrap_missing_bundle_dir("bwrap:", false))]
+    #[cfg_attr(all(target_os = "linux", feature = "fuse"), case::bwrap_missing_bundle_dir("bwrap:", false))]
     /// This configures bwrap, specifying the bundle path
-    #[cfg_attr(target_os = "linux", case::bwrap_bundle_path(&format!("bwrap:{}", TMPDIR_BWRAP_1.path().to_str().unwrap()), true))]
-    #[cfg_attr(target_os = "linux", case::bwrap_with_config(&format!("bwrap:{}?mount_kvm=true", TMPDIR_BWRAP_1.path().to_str().unwrap()), std::path::Path::new("/dev/kvm").exists()))]
-    #[cfg_attr(target_os = "linux", case::bwrap_with_config(&format!("bwrap:{}?mount_kvm=false", TMPDIR_BWRAP_1.path().to_str().unwrap()), true))]
-    #[cfg_attr(target_os = "linux", case::bwrap_with_config(&format!("bwrap:{}?concurrent_builds=5", TMPDIR_BWRAP_1.path().to_str().unwrap()), true))]
-    #[cfg_attr(target_os = "linux", case::bwrap_with_config(&format!("bwrap:{}?j=5", TMPDIR_BWRAP_1.path().to_str().unwrap()), true))]
-    #[cfg_attr(target_os = "linux", case::bwrap_with_config(&format!("bwrap:{}?concurrent_builds=0", TMPDIR_BWRAP_1.path().to_str().unwrap()), true))]
+    #[cfg_attr(all(target_os = "linux", feature = "fuse"), case::bwrap_bundle_path(&format!("bwrap:{}", TMPDIR_BWRAP_1.path().to_str().unwrap()), true))]
+    #[cfg_attr(all(target_os = "linux", feature = "fuse"), case::bwrap_with_config(&format!("bwrap:{}?mount_kvm=true", TMPDIR_BWRAP_1.path().to_str().unwrap()), std::path::Path::new("/dev/kvm").exists()))]
+    #[cfg_attr(all(target_os = "linux", feature = "fuse"), case::bwrap_with_config(&format!("bwrap:{}?mount_kvm=false", TMPDIR_BWRAP_1.path().to_str().unwrap()), true))]
+    #[cfg_attr(all(target_os = "linux", feature = "fuse"), case::bwrap_with_config(&format!("bwrap:{}?concurrent_builds=5", TMPDIR_BWRAP_1.path().to_str().unwrap()), true))]
+    #[cfg_attr(all(target_os = "linux", feature = "fuse"), case::bwrap_with_config(&format!("bwrap:{}?j=5", TMPDIR_BWRAP_1.path().to_str().unwrap()), true))]
+    #[cfg_attr(all(target_os = "linux", feature = "fuse"), case::bwrap_with_config(&format!("bwrap:{}?concurrent_builds=0", TMPDIR_BWRAP_1.path().to_str().unwrap()), true))]
     #[cfg_attr(target_os = "linux", case::local_bwrap_valid(&format!("local-bwrap:{}?j=2", TMPDIR_BWRAP_1.path().to_str().unwrap()), true))]
     #[cfg_attr(target_os = "linux", case::local_bwrap_missing_dir("local-bwrap:", false))]
     /// bwrap, but with authority.
     #[cfg_attr(
-        target_os = "linux",
+        all(target_os = "linux", feature = "fuse"),
         case::bwrap_bundle_path_authority(&format!("bwrap://{}", TMPDIR_BWRAP_2.path().to_str().unwrap()), false)
     )]
     #[tokio::test]

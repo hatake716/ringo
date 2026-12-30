@@ -8,6 +8,10 @@ use super::TotalDisplay;
 use super::Value;
 use super::thunk::ThunkSet;
 
+thread_local! {
+    static EMPTY_LIST: Rc<Vec<Value>> = Rc::new(Vec::new());
+}
+
 #[repr(transparent)]
 #[derive(Clone, Debug, Deserialize)]
 pub struct NixList(Rc<Vec<Value>>);
@@ -31,11 +35,18 @@ impl TotalDisplay for NixList {
 
 impl From<Vec<Value>> for NixList {
     fn from(vs: Vec<Value>) -> Self {
+        if vs.is_empty() {
+            return Self::empty();
+        }
         Self(Rc::new(vs))
     }
 }
 
 impl NixList {
+    #[inline]
+    pub fn empty() -> Self {
+        Self(EMPTY_LIST.with(Rc::clone))
+    }
     pub fn len(&self) -> usize {
         self.0.len()
     }
@@ -56,6 +67,9 @@ impl NixList {
             stack_slice.len(),
         );
 
+        if count == 0 {
+            return Self::empty();
+        }
         NixList(Rc::new(stack_slice))
     }
 
