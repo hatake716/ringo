@@ -12,7 +12,7 @@ use smithay::backend::drm::Framebuffer;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement};
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
-use smithay::backend::renderer::{Bind, Color32F, ExportMem, Offscreen, TextureMapping};
+use smithay::backend::renderer::{Bind, Color32F, ExportMem, Offscreen};
 use smithay::output::Output;
 use smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::{
     zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
@@ -52,6 +52,21 @@ pub struct PendingScreencopy {
 
 pub fn init_screencopy(dh: &DisplayHandle) {
     dh.create_global::<RingoState, ZwlrScreencopyManagerV1, ()>(3, ());
+}
+
+/// Returns whether pixels read back via `GlesRenderer::copy_framebuffer` from an offscreen
+/// `GlesTexture` FBO are vertically inverted relative to top-left `(0, 0)` image/SHM order.
+///
+/// Smithay's `GlesRenderer::render` applies `flip180` so top-left `y = 0` lands at `gl_y = 0`
+/// (row 0), and DRM scanout DMA-BUFs also store row 0 at the top. `glReadPixels` reads rows in
+/// ascending `gl_y` order, so mapped bytes are already ordered top-to-bottom (upright).
+///
+/// Do NOT use `GlesMapping::flipped()`: Smithay defines `TextureMapping::flipped()` relative
+/// to OpenGL's lower-left `(0, 0)` origin (hardcoded `true`), which caused both built-in PNG
+/// screenshots and `zwlr_screencopy_manager_v1` SHM clients to flip upright frames upside down.
+#[inline]
+const fn gles_fbo_readback_y_inverted() -> bool {
+    false
 }
 
 fn emit_frame_ready(frame: &ZwlrScreencopyFrameV1, y_invert: bool) {
@@ -189,7 +204,7 @@ pub fn fulfill_drm_screencopies<B, F, E>(
             let mapping = renderer
                 .copy_framebuffer(&fb, copy_rect, Fourcc::Argb8888)
                 .map_err(|e| format!("copy_framebuffer: {e}"))?;
-            let flipped = mapping.flipped();
+            let y_invert = gles_fbo_readback_y_inverted();
             let pixels = renderer
                 .map_texture(&mapping)
                 .map_err(|e| format!("map_texture: {e}"))?;
@@ -199,11 +214,11 @@ pub fn fulfill_drm_screencopies<B, F, E>(
                 copy_rect.size.w as usize,
                 copy_rect.size.h as usize,
             )?;
-            Ok(flipped)
+            Ok(y_invert)
         })();
 
         match copy_res {
-            Ok(flipped) => emit_frame_ready(&req.frame, flipped),
+            Ok(y_invert) => emit_frame_ready(&req.frame, y_invert),
             Err(err) => {
                 tracing::warn!("screencopy readback failed on {out_name}: {err}");
                 req.frame.failed();
@@ -234,7 +249,7 @@ pub fn fulfill_winit_screencopies<E>(
         .map(|m| m.size)
         .unwrap_or_else(|| (1280, 720).into());
     let scale = Scale::from(output.current_scale().fractional_scale());
-    let buf_size: Size<i32, BufferCoord> = (mode_size.w.max(1), mode_size.h.max(1)).into();
+    let transform = output.current_transform();
 
     let mut remaining = Vec::new();
     for req in pending.drain(..) {
@@ -249,6 +264,31 @@ pub fn fulfill_winit_screencopies<E>(
             .iter()
             .filter(|e| req.overlay_cursor || e.kind() != Kind::Cursor)
             .collect();
+        let (target_size, blit_transform, copy_rect) = if req.is_full_output {
+            (
+                mode_size,
+                transform,
+                Rectangle::<i32, BufferCoord>::from_size(
+                    (mode_size.w.max(1), mode_size.h.max(1)).into(),
+                ),
+            )
+        } else {
+            let upright_size = transform.transform_size(mode_size);
+            let region_phys: Rectangle<i32, Physical> =
+                req.region.to_f64().to_physical_precise_round(scale);
+            let rx = region_phys.loc.x.clamp(0, (upright_size.w - 1).max(0));
+            let ry = region_phys.loc.y.clamp(0, (upright_size.h - 1).max(0));
+            let rw = region_phys.size.w.clamp(1, (upright_size.w - rx).max(1));
+            let rh = region_phys.size.h.clamp(1, (upright_size.h - ry).max(1));
+            (
+                upright_size,
+                Transform::Normal,
+                Rectangle::<i32, BufferCoord>::new((rx, ry).into(), (rw, rh).into()),
+            )
+        };
+        let buf_size: Size<i32, BufferCoord> =
+            (target_size.w.max(1), target_size.h.max(1)).into();
+
         let copy_res = (|| -> Result<bool, String> {
             let mut offscreen: GlesTexture = renderer
                 .create_buffer(Fourcc::Abgr8888, buf_size)
@@ -256,31 +296,29 @@ pub fn fulfill_winit_screencopies<E>(
             let mut fb = renderer
                 .bind(&mut offscreen)
                 .map_err(|e| format!("bind offscreen: {e}"))?;
-            let mut tracker = OutputDamageTracker::new(mode_size, scale, Transform::Normal);
+            let mut tracker = OutputDamageTracker::new(target_size, scale, blit_transform);
             tracker
                 .render_output(renderer, &mut fb, 0, &filtered, bg)
                 .map_err(|e| format!("render_output: {e:?}"))?;
 
-            let region_phys: Rectangle<i32, Physical> = req.region.to_f64().to_physical_precise_round(scale);
-            let rx = region_phys.loc.x.clamp(0, (mode_size.w - 1).max(0));
-            let ry = region_phys.loc.y.clamp(0, (mode_size.h - 1).max(0));
-            let rw = region_phys.size.w.clamp(1, (mode_size.w - rx).max(1));
-            let rh = region_phys.size.h.clamp(1, (mode_size.h - ry).max(1));
-            let copy_rect = Rectangle::<i32, BufferCoord>::new((rx, ry).into(), (rw, rh).into());
-
             let mapping = renderer
                 .copy_framebuffer(&fb, copy_rect, Fourcc::Argb8888)
                 .map_err(|e| format!("copy_framebuffer: {e}"))?;
-            let flipped = mapping.flipped();
+            let y_invert = gles_fbo_readback_y_inverted();
             let pixels = renderer
                 .map_texture(&mapping)
                 .map_err(|e| format!("map_texture: {e}"))?;
-            write_pixels_to_shm(&req.buffer, pixels, rw as usize, rh as usize)?;
-            Ok(flipped)
+            write_pixels_to_shm(
+                &req.buffer,
+                pixels,
+                copy_rect.size.w as usize,
+                copy_rect.size.h as usize,
+            )?;
+            Ok(y_invert)
         })();
 
         match copy_res {
-            Ok(flipped) => emit_frame_ready(&req.frame, flipped),
+            Ok(y_invert) => emit_frame_ready(&req.frame, y_invert),
             Err(err) => {
                 tracing::warn!("winit screencopy failed on {out_name}: {err}");
                 req.frame.failed();
@@ -385,12 +423,12 @@ pub fn fulfill_drm_screenshots<B, F, E>(
         let mapping = renderer
             .copy_framebuffer(&fb, rect, Fourcc::Abgr8888)
             .map_err(|e| format!("copy_framebuffer: {e}"))?;
-        let flipped = mapping.flipped();
+        let y_invert = gles_fbo_readback_y_inverted();
         let bytes = renderer
             .map_texture(&mapping)
             .map_err(|e| format!("map_texture: {e}"))?
             .to_vec();
-        Ok((bytes, buf_size.w as u32, buf_size.h as u32, flipped))
+        Ok((bytes, buf_size.w as u32, buf_size.h as u32, y_invert))
     })();
 
     match captured {
@@ -456,12 +494,12 @@ pub fn fulfill_winit_screenshots<E>(
         let mapping = renderer
             .copy_framebuffer(&fb, rect, Fourcc::Abgr8888)
             .map_err(|e| format!("copy_framebuffer: {e}"))?;
-        let flipped = mapping.flipped();
+        let y_invert = gles_fbo_readback_y_inverted();
         let bytes = renderer
             .map_texture(&mapping)
             .map_err(|e| format!("map_texture: {e}"))?
             .to_vec();
-        Ok((bytes, buf_size.w as u32, buf_size.h as u32, flipped))
+        Ok((bytes, buf_size.w as u32, buf_size.h as u32, y_invert))
     })();
 
     if let Ok((bytes, w, h, flipped)) = captured {
@@ -665,5 +703,63 @@ impl Dispatch<ZwlrScreencopyFrameV1, ScreencopyFrameData> for RingoState {
             zwlr_screencopy_frame_v1::Request::Destroy => {}
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gles_fbo_readback_is_not_y_inverted() {
+        assert!(!gles_fbo_readback_y_inverted());
+    }
+
+    #[test]
+    fn save_screenshot_png_preserves_top_to_bottom_row_order_when_not_flipped() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let dest = dir.path().join("upright.png");
+        let rgba = vec![
+            // Top row (y = 0): red
+            255, 0, 0, 255, 255, 0, 0, 255,
+            // Bottom row (y = 1): blue
+            0, 0, 255, 255, 0, 0, 255, 255,
+        ];
+
+        let saved = save_screenshot_png(
+            Some(dest.to_str().expect("utf-8 path")),
+            &rgba,
+            2,
+            2,
+            gles_fbo_readback_y_inverted(),
+        )
+        .expect("save screenshot png");
+        let loaded = image::open(&saved).expect("open saved png").to_rgba8();
+        assert_eq!(loaded.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(loaded.get_pixel(0, 1).0, [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn save_screenshot_png_flips_rows_when_flipped_true() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let dest = dir.path().join("flipped.png");
+        let rgba = vec![
+            // Top row in source: red
+            255, 0, 0, 255, 255, 0, 0, 255,
+            // Bottom row in source: blue
+            0, 0, 255, 255, 0, 0, 255, 255,
+        ];
+
+        let saved = save_screenshot_png(
+            Some(dest.to_str().expect("utf-8 path")),
+            &rgba,
+            2,
+            2,
+            true,
+        )
+        .expect("save screenshot png");
+        let loaded = image::open(&saved).expect("open saved png").to_rgba8();
+        assert_eq!(loaded.get_pixel(0, 0).0, [0, 0, 255, 255]);
+        assert_eq!(loaded.get_pixel(0, 1).0, [255, 0, 0, 255]);
     }
 }
