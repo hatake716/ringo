@@ -1574,31 +1574,49 @@ pub fn rect_minus_rect(base: RectI32, cut: RectI32) -> Vec<RectI32> {
     result
 }
 
-/// Subtracts a list of rectangles from `base` (`utility.js:782-803`).
+/// Subtracts a list of rectangles from `base` using strictly disjoint strip splitting
+/// (`O(k^2)` worst case, zero overlapping fragments or `.contains()` linear dedup).
 pub fn rect_minus_rects(base: RectI32, cuts: &[RectI32]) -> Vec<RectI32> {
     if base.is_empty() {
         return Vec::new();
     }
-    if cuts.is_empty() {
-        return vec![base];
-    }
-    let mut current = rect_minus_rect(base, cuts[0]);
-    for &cut in &cuts[1..] {
+    let mut current = vec![base];
+    let mut next = Vec::new();
+    for &cut in cuts {
         if current.is_empty() {
             break;
         }
-        let next_cuts = rect_minus_rect(base, cut);
-        let mut intersections = Vec::new();
-        for left_over in &next_cuts {
-            for free_rect in &current {
-                if let Some(inter) = free_rect.intersect(*left_over) {
-                    if !intersections.contains(&inter) {
-                        intersections.push(inter);
-                    }
+        if cut.is_empty() {
+            continue;
+        }
+        next.clear();
+        for r in current.drain(..) {
+            if let Some(inter) = r.intersect(cut) {
+                // Top strip (full width of r)
+                let top_h = inter.y - r.y;
+                if top_h > 0 {
+                    next.push(RectI32::new(r.x, r.y, r.width, top_h));
                 }
+                // Bottom strip (full width of r)
+                let bot_h = r.y2() - inter.y2();
+                if bot_h > 0 {
+                    next.push(RectI32::new(r.x, inter.y2(), r.width, bot_h));
+                }
+                // Left middle strip (height of intersection)
+                let left_w = inter.x - r.x;
+                if left_w > 0 && inter.height > 0 {
+                    next.push(RectI32::new(r.x, inter.y, left_w, inter.height));
+                }
+                // Right middle strip (height of intersection)
+                let right_w = r.x2() - inter.x2();
+                if right_w > 0 && inter.height > 0 {
+                    next.push(RectI32::new(inter.x2(), inter.y, right_w, inter.height));
+                }
+            } else {
+                next.push(r);
             }
         }
-        current = intersections;
+        std::mem::swap(&mut current, &mut next);
     }
     current
 }

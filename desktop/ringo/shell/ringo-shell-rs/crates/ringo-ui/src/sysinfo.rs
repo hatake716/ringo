@@ -225,6 +225,32 @@ static TELEMETRY: LazyLock<Mutex<SystemTelemetry>> =
 static TELEMETRY_REV: AtomicU64 = AtomicU64::new(0);
 static POLLER_STARTED: AtomicBool = AtomicBool::new(false);
 static DND_STATE: AtomicBool = AtomicBool::new(false);
+static SCREEN_LOCKED: AtomicBool = AtomicBool::new(false);
+static PRESSURE_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+static REFRESH_NOTIFY: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+static TZIF_CACHE: LazyLock<Mutex<ringo_ipc::BoundedLruCache<String, std::sync::Arc<[u8]>>>> =
+    LazyLock::new(|| Mutex::new(ringo_ipc::BoundedLruCache::new(32, 4 * 1024 * 1024)));
+
+pub fn set_screen_locked(locked: bool) {
+    SCREEN_LOCKED.store(locked, Ordering::Relaxed);
+}
+
+pub fn is_screen_locked() -> bool {
+    SCREEN_LOCKED.load(Ordering::Relaxed)
+}
+
+pub fn set_pressure_level(level: ringo_ipc::PressureLevel) {
+    PRESSURE_LEVEL.store(level as u8, Ordering::Relaxed);
+}
+
+pub fn current_pressure_level_u8() -> u8 {
+    PRESSURE_LEVEL.load(Ordering::Relaxed)
+}
+
+pub fn current_pressure_level() -> ringo_ipc::PressureLevel {
+    ringo_ipc::PressureLevel::from_u8(PRESSURE_LEVEL.load(Ordering::Relaxed))
+}
 
 pub fn runtime() -> Option<&'static tokio::runtime::Runtime> {
     if let Some(rt) = SHARED_RT.get() {
@@ -280,24 +306,47 @@ pub fn start_poller() {
             let mut prev_cpu: Option<(u64, u64)> = read_proc_stat();
             let mut cached_camera = false;
             let mut cached_audio_in = AudioEndpoint::default();
-            let mut tick: u64 = 0;
+            let mut last_cam_probe: Option<std::time::Instant> = None;
             loop {
-                let probe_slow = tick % 2 == 0;
-                let snap = collect_telemetry(
-                    &mut prev_cpu,
-                    probe_slow,
-                    &mut cached_camera,
-                    &mut cached_audio_in,
-                )
-                .await;
-                if let Ok(mut guard) = TELEMETRY.lock() {
-                    if *guard != snap {
-                        *guard = snap;
-                        TELEMETRY_REV.fetch_add(1, Ordering::Relaxed);
+                let forced = REFRESH_PENDING.swap(false, Ordering::AcqRel);
+                let locked = is_screen_locked();
+                let pressure = current_pressure_level();
+                if !locked || forced {
+                    let cam_interval = match pressure {
+                        ringo_ipc::PressureLevel::Normal => std::time::Duration::from_secs(15),
+                        ringo_ipc::PressureLevel::Elevated => std::time::Duration::from_secs(45),
+                        ringo_ipc::PressureLevel::Critical => std::time::Duration::from_secs(3600),
+                    };
+                    let probe_cam = !locked
+                        && pressure != ringo_ipc::PressureLevel::Critical
+                        && last_cam_probe
+                            .is_none_or(|t| t.elapsed() >= cam_interval);
+                    if probe_cam {
+                        last_cam_probe = Some(std::time::Instant::now());
+                    }
+                    let snap = collect_telemetry(
+                        &mut prev_cpu,
+                        probe_cam,
+                        forced || probe_cam,
+                        &mut cached_camera,
+                        &mut cached_audio_in,
+                    )
+                    .await;
+                    if let Ok(mut guard) = TELEMETRY.lock() {
+                        if *guard != snap {
+                            *guard = snap;
+                            TELEMETRY_REV.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
-                tick = tick.wrapping_add(1);
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let sleep_secs = 3u64 * (pressure.poll_multiplier() as u64);
+                let sleep_dur = std::time::Duration::from_secs(if locked { sleep_secs.max(15) } else { sleep_secs });
+                tokio::select! {
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                    _ = REFRESH_NOTIFY.notified() => {
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    }
+                }
             }
         });
     }
@@ -315,18 +364,8 @@ pub fn snapshot() -> SystemTelemetry {
 }
 
 pub fn refresh_soon() {
-    if let Some(rt) = runtime() {
-        rt.spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-            let mut dummy = read_proc_stat();
-            let mut cam = snapshot().camera_in_use;
-            let mut audio_in = snapshot().audio_in;
-            let snap = collect_telemetry(&mut dummy, true, &mut cam, &mut audio_in).await;
-            if let Ok(mut guard) = TELEMETRY.lock() {
-                *guard = snap;
-                TELEMETRY_REV.fetch_add(1, Ordering::Relaxed);
-            }
-        });
+    if !REFRESH_PENDING.swap(true, Ordering::AcqRel) {
+        REFRESH_NOTIFY.notify_one();
     }
 }
 
@@ -617,7 +656,8 @@ pub fn set_brightness(fraction: f64) {
 
 async fn collect_telemetry(
     prev_cpu: &mut Option<(u64, u64)>,
-    probe_slow: bool,
+    probe_camera: bool,
+    probe_audio_fallback: bool,
     cached_camera: &mut bool,
     cached_audio_in: &mut AudioEndpoint,
 ) -> SystemTelemetry {
@@ -637,21 +677,29 @@ async fn collect_telemetry(
     };
 
     let brightness = probe_brightness(session.as_ref()).await;
-    let (mic_in_use, parsed_sink, parsed_source) = probe_audio_and_mic();
-    let audio_out = parsed_sink.unwrap_or_else(|| read_wpctl_volume("@DEFAULT_AUDIO_SINK@"));
-    let audio_in = if let Some(src) = parsed_source {
-        *cached_audio_in = src.clone();
-        src
-    } else if probe_slow {
-        let src = read_wpctl_volume("@DEFAULT_AUDIO_SOURCE@");
-        *cached_audio_in = src.clone();
-        src
-    } else {
-        cached_audio_in.clone()
-    };
-    if probe_slow {
-        *cached_camera = detect_camera_in_use();
-    }
+    let cur_cam = *cached_camera;
+    let cur_in = cached_audio_in.clone();
+    let (mic_in_use, audio_out, audio_in, next_cam) = tokio::task::spawn_blocking(move || {
+        let (mic, parsed_sink, parsed_source) = probe_audio_and_mic();
+        let aout = parsed_sink.unwrap_or_else(|| read_wpctl_volume("@DEFAULT_AUDIO_SINK@"));
+        let ain = if let Some(src) = parsed_source {
+            src
+        } else if probe_audio_fallback {
+            read_wpctl_volume("@DEFAULT_AUDIO_SOURCE@")
+        } else {
+            cur_in
+        };
+        let cam = if probe_camera {
+            detect_camera_in_use()
+        } else {
+            cur_cam
+        };
+        (mic, aout, ain, cam)
+    })
+    .await
+    .unwrap_or((false, AudioEndpoint::default(), cached_audio_in.clone(), *cached_camera));
+    *cached_audio_in = audio_in.clone();
+    *cached_camera = next_cam;
     let camera_in_use = *cached_camera;
     let (show_banners, night_light) = read_show_banners_cached();
     let dnd = !show_banners;
@@ -1482,6 +1530,13 @@ fn tzif_utc_offset_at(zone: &str, unix_ts: i64) -> Option<i32> {
     if zone.is_empty() || zone.contains("..") || zone.starts_with('/') {
         return None;
     }
+    if let Some(cached) = TZIF_CACHE
+        .lock()
+        .ok()
+        .and_then(|mut c| c.get(&zone.to_string()).cloned())
+    {
+        return parse_tzif_offset(&cached, unix_ts);
+    }
     let mut dirs = Vec::new();
     if let Ok(tzdir) = std::env::var("TZDIR") {
         if !tzdir.is_empty() {
@@ -1492,11 +1547,16 @@ fn tzif_utc_offset_at(zone: &str, unix_ts: i64) -> Option<i32> {
     dirs.push(PathBuf::from("/run/current-system/sw/share/zoneinfo"));
     dirs.push(PathBuf::from("/usr/share/zoneinfo"));
 
-    let bytes = dirs
+    let raw = dirs
         .into_iter()
         .map(|d| d.join(zone))
         .find_map(|p| fs::read(p).ok())?;
-    parse_tzif_offset(&bytes, unix_ts)
+    let arc: std::sync::Arc<[u8]> = std::sync::Arc::from(raw);
+    let len = arc.len();
+    if let Ok(mut cache) = TZIF_CACHE.lock() {
+        cache.insert(zone.to_string(), std::sync::Arc::clone(&arc), len);
+    }
+    parse_tzif_offset(&arc, unix_ts)
 }
 
 fn parse_tzif_offset(bytes: &[u8], unix_ts: i64) -> Option<i32> {

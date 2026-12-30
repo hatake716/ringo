@@ -62,12 +62,7 @@ pub fn run_headless(
         if !state.pending_screenshots.is_empty() {
             state.pending_screenshots.clear();
         }
-        if let Some(ipc) = &mut state.ipc {
-            let cmds = ipc.poll_io();
-            for cmd in cmds {
-                state.apply_ipc_command(cmd);
-            }
-        }
+        state.poll_ipc_clients();
         state.send_all_frame_callbacks();
         let _ = state.display_handle.flush_clients();
         event_loop

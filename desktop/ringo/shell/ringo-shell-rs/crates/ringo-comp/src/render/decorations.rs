@@ -67,6 +67,44 @@ pub struct TitlebarKey {
     pub square_top: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TitlebarKeyRef<'a> {
+    pub width: i32,
+    pub scale_int: i32,
+    pub title: &'a str,
+    pub focused: bool,
+    pub appearance: AppearanceMode,
+    pub cluster_hovered: bool,
+    pub hovered_button: Option<SsdButton>,
+    pub square_top: bool,
+}
+
+impl<'a> TitlebarKeyRef<'a> {
+    fn matches(&self, owned: &TitlebarKey) -> bool {
+        owned.width == self.width
+            && owned.scale_int == self.scale_int
+            && owned.focused == self.focused
+            && owned.appearance == self.appearance
+            && owned.cluster_hovered == self.cluster_hovered
+            && owned.hovered_button == self.hovered_button
+            && owned.square_top == self.square_top
+            && owned.title == self.title
+    }
+
+    fn to_owned(&self) -> TitlebarKey {
+        TitlebarKey {
+            width: self.width,
+            scale_int: self.scale_int,
+            title: self.title.to_string(),
+            focused: self.focused,
+            appearance: self.appearance,
+            cluster_hovered: self.cluster_hovered,
+            hovered_button: self.hovered_button,
+            square_top: self.square_top,
+        }
+    }
+}
+
 /// Strictly bounded per-window cache of rasterized SSD titlebar `MemoryRenderBuffer`s.
 #[derive(Default)]
 pub struct DecorationCache {
@@ -86,14 +124,36 @@ impl DecorationCache {
         key: TitlebarKey,
         font_sys: &mut FontSystem,
         swash: &mut SwashCache,
-    ) -> &MemoryRenderBuffer {
+    ) -> Option<&MemoryRenderBuffer> {
+        let key_ref = TitlebarKeyRef {
+            width: key.width,
+            scale_int: key.scale_int,
+            title: &key.title,
+            focused: key.focused,
+            appearance: key.appearance,
+            cluster_hovered: key.cluster_hovered,
+            hovered_button: key.hovered_button,
+            square_top: key.square_top,
+        };
+        self.get_or_rasterize_ref(window_id, key_ref, font_sys, swash)
+    }
+
+    /// Zero-allocation cache hit path using a borrowed window title slice.
+    pub fn get_or_rasterize_ref(
+        &mut self,
+        window_id: u64,
+        key: TitlebarKeyRef<'_>,
+        font_sys: &mut FontSystem,
+        swash: &mut SwashCache,
+    ) -> Option<&MemoryRenderBuffer> {
         let needs_rebuild = self
             .entries
             .get(&window_id)
-            .is_none_or(|(existing, _)| existing != &key);
+            .is_none_or(|(existing, _)| !key.matches(existing));
         if needs_rebuild {
-            let scale_int = key.scale_int.clamp(1, 3);
-            let pixmap = rasterize_ssd_titlebar(&key, font_sys, swash);
+            let owned = key.to_owned();
+            let scale_int = owned.scale_int.clamp(1, 3);
+            let pixmap = rasterize_ssd_titlebar(&owned, font_sys, swash)?;
             let buf = MemoryRenderBuffer::from_slice(
                 pixmap.data(),
                 Fourcc::Abgr8888,
@@ -102,9 +162,9 @@ impl DecorationCache {
                 SmithayTransform::Normal,
                 None,
             );
-            self.entries.insert(window_id, (key, buf));
+            self.entries.insert(window_id, (owned, buf));
         }
-        &self.entries.get(&window_id).expect("titlebar cached").1
+        self.entries.get(&window_id).map(|(_, buf)| buf)
     }
 
     pub fn retain_windows(&mut self, alive_ids: &HashSet<u64>) {
@@ -357,57 +417,6 @@ fn button_colors(
     }
 }
 
-fn measure_title_width(text: &str, font_size: f32, font_sys: &mut FontSystem) -> f32 {
-    if text.is_empty()
-        || font_sys.db().is_empty()
-        || font_sys.get_font_matches(Attrs::new()).is_empty()
-    {
-        return 0.0;
-    }
-    let mut buffer = Buffer::new(font_sys, Metrics::new(font_size, font_size * 1.25));
-    buffer.set_size(font_sys, Some(4096.0), Some(font_size * 2.0));
-    buffer.set_text(font_sys, text, Attrs::new(), Shaping::Advanced);
-    buffer.shape_until_scroll(font_sys, false);
-    buffer
-        .layout_runs()
-        .map(|run| run.line_w)
-        .fold(0.0_f32, f32::max)
-}
-
-fn truncate_title_to_width(
-    title: &str,
-    max_w: f32,
-    font_size: f32,
-    font_sys: &mut FontSystem,
-) -> String {
-    if title.is_empty() || max_w <= 4.0 {
-        return String::new();
-    }
-    if measure_title_width(title, font_size, font_sys) <= max_w {
-        return title.to_string();
-    }
-    let chars: Vec<char> = title.chars().collect();
-    let mut lo = 0usize;
-    let mut hi = chars.len();
-    while lo < hi {
-        let mid = (lo + hi + 1) / 2;
-        let mut candidate: String = chars[..mid].iter().collect();
-        candidate.push('…');
-        if measure_title_width(&candidate, font_size, font_sys) <= max_w {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    if lo == 0 {
-        "…".to_string()
-    } else {
-        let mut out: String = chars[..lo].iter().collect();
-        out.push('…');
-        out
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn draw_title_text(
     pixmap: &mut Pixmap,
@@ -429,21 +438,53 @@ fn draw_title_text(
         return;
     }
     let font_size = 13.0 * scale;
-    let fitted = truncate_title_to_width(title, avail_w, font_size, font_sys);
-    if fitted.is_empty() {
-        return;
-    }
-    let text_w = measure_title_width(&fitted, font_size, font_sys);
+    let metrics = Metrics::new(font_size, font_size * 1.25);
+
+    // Single-pass shaping: shape the full title once.
+    let mut buffer = Buffer::new(font_sys, metrics);
+    buffer.set_size(font_sys, Some(4096.0), Some(font_size * 2.0));
+    buffer.set_text(font_sys, title, Attrs::new(), Shaping::Advanced);
+    buffer.shape_until_scroll(font_sys, false);
+
+    let full_w = buffer
+        .layout_runs()
+        .map(|run| run.line_w)
+        .fold(0.0_f32, f32::max);
+
+    // If truncated, scan glyph advances in a single pass and re-shape once with ellipsis.
+    let text_w = if full_w <= avail_w {
+        full_w
+    } else {
+        let ellipsis_reserve = font_size * 0.95;
+        let max_prefix_w = (avail_w - ellipsis_reserve).max(0.0);
+        let mut cut_byte = 0usize;
+        if let Some(run) = buffer.layout_runs().next() {
+            for g in run.glyphs.iter() {
+                if g.x + g.w > max_prefix_w {
+                    break;
+                }
+                cut_byte = g.end.min(title.len());
+            }
+        }
+        while cut_byte > 0 && !title.is_char_boundary(cut_byte) {
+            cut_byte -= 1;
+        }
+        let mut fitted = String::with_capacity(cut_byte + 4);
+        fitted.push_str(&title[..cut_byte]);
+        fitted.push('…');
+        buffer.set_text(font_sys, &fitted, Attrs::new(), Shaping::Advanced);
+        buffer.shape_until_scroll(font_sys, false);
+        buffer
+            .layout_runs()
+            .map(|run| run.line_w)
+            .fold(0.0_f32, f32::max)
+    };
+
     let min_x = (TITLE_LEFT_MARGIN * scale).round() as i32;
     let max_x = ((logical_w - 20.0) * scale).round() as i32;
     let ideal_x = ((logical_w * scale - text_w) * 0.5).round() as i32;
     let draw_x = ideal_x.clamp(min_x, (max_x - text_w.round() as i32).max(min_x));
     let draw_y = (((SSD_TITLEBAR_HEIGHT as f32 * scale) - font_size * 1.25) * 0.5).round() as i32;
-
-    let mut buffer = Buffer::new(font_sys, Metrics::new(font_size, font_size * 1.25));
-    buffer.set_size(font_sys, Some(pixmap.width() as f32), Some(pixmap.height() as f32));
-    buffer.set_text(font_sys, &fitted, Attrs::new(), Shaping::Advanced);
-    buffer.shape_until_scroll(font_sys, false);
 
     let pw = pixmap.width() as i32;
     let ph = pixmap.height() as i32;
@@ -470,16 +511,18 @@ fn draw_title_text(
 }
 
 /// Renders a macOS 27 SSD titlebar into a premultiplied RGBA `Pixmap` (`tiny_skia`).
+/// Clamps dimensions to safe bounds and returns `None` on allocation failure (never panics).
 pub fn rasterize_ssd_titlebar(
     key: &TitlebarKey,
     font_sys: &mut FontSystem,
     swash: &mut SwashCache,
-) -> Pixmap {
+) -> Option<Pixmap> {
     let scale_int = key.scale_int.clamp(1, 3);
     let scale = scale_int as f32;
-    let logical_w = key.width.max(64) as f32;
-    let pw = (key.width.max(64) * scale_int) as u32;
-    let ph = (SSD_TITLEBAR_HEIGHT * scale_int) as u32;
+    let clamped_w = key.width.clamp(64, 8192);
+    let logical_w = clamped_w as f32;
+    let pw = (clamped_w.saturating_mul(scale_int) as u32).clamp(1, 8192);
+    let ph = (SSD_TITLEBAR_HEIGHT.saturating_mul(scale_int) as u32).clamp(1, 256);
     let w = pw as f32;
     let h = ph as f32;
     let corner_r = if key.square_top {
@@ -488,7 +531,7 @@ pub fn rasterize_ssd_titlebar(
         SSD_CORNER_RADIUS * scale
     };
 
-    let mut pixmap = Pixmap::new(pw, ph).expect("SSD titlebar pixmap allocation");
+    let mut pixmap = Pixmap::new(pw, ph)?;
 
     let (bg, top_highlight, border, separator, title_color) = match key.appearance {
         AppearanceMode::Light => {
@@ -602,7 +645,7 @@ pub fn rasterize_ssd_titlebar(
         swash,
     );
 
-    pixmap
+    Some(pixmap)
 }
 
 #[cfg(test)]
@@ -747,7 +790,7 @@ mod tests {
                 hovered_button: None,
                 square_top: false,
             };
-            let pixmap = rasterize_ssd_titlebar(&key, &mut font_sys, &mut swash);
+            let pixmap = rasterize_ssd_titlebar(&key, &mut font_sys, &mut swash).expect("titlebar pixmap");
             assert_eq!((pixmap.width(), pixmap.height()), (640, SSD_TITLEBAR_HEIGHT as u32));
             let px = |x: u32, y: u32| -> [u8; 4] {
                 let i = ((y * pixmap.width() + x) * 4) as usize;

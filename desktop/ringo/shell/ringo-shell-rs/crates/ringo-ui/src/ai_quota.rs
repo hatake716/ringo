@@ -480,16 +480,15 @@ fn run_command_capture_with_timeout(
     let stdout_pipe = child.stdout.take()?;
     let stderr_pipe = child.stderr.take()?;
 
+    const MAX_SUBPROC_OUTPUT_BYTES: u64 = 1024 * 1024;
     let stdout_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let mut reader = stdout_pipe;
-        let _ = reader.read_to_end(&mut buf);
+        let _ = stdout_pipe.take(MAX_SUBPROC_OUTPUT_BYTES).read_to_end(&mut buf);
         buf
     });
     let stderr_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let mut reader = stderr_pipe;
-        let _ = reader.read_to_end(&mut buf);
+        let _ = stderr_pipe.take(MAX_SUBPROC_OUTPUT_BYTES).read_to_end(&mut buf);
         buf
     });
 
@@ -1768,10 +1767,19 @@ fn poller_loop() {
                 st.force_refresh = false;
                 st.selected_agents.clone()
             } else {
-                let wait_secs = BACKOFF_STEPS_SECS
+                let base_wait = BACKOFF_STEPS_SECS
                     .get(st.backoff_idx)
                     .copied()
                     .unwrap_or(POLL_INTERVAL_SECS);
+                let mult = ringo_ipc::PressureLevel::from_u8(
+                    crate::sysinfo::current_pressure_level_u8(),
+                )
+                .poll_multiplier() as u64;
+                let mut wait_secs = base_wait.saturating_mul(mult);
+                if crate::sysinfo::is_screen_locked() || crate::widgets::is_desktop_occluded() {
+                    wait_secs = wait_secs.saturating_mul(2);
+                }
+                wait_secs = wait_secs.min(300);
                 let (guard, timeout_res) = h
                     .cvar
                     .wait_timeout(st, Duration::from_secs(wait_secs))

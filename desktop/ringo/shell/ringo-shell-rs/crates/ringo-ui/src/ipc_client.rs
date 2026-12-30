@@ -4,8 +4,8 @@ use ringo_ipc::{
     default_ipc_socket_path, read_capped_line, write_json_line, CompositorCommand, CompositorEvent,
     IPC_MAX_LINE_BYTES,
 };
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -16,19 +16,40 @@ use std::time::Duration;
 
 static NEXT_DRAIN_ID: AtomicUsize = AtomicUsize::new(1);
 
+enum WriterMsg {
+    Cmd(CompositorCommand),
+    ReaderExited,
+}
+
 thread_local! {
     static DRAIN_CALLBACKS: RefCell<HashMap<usize, Box<dyn FnMut()>>> = RefCell::new(HashMap::new());
+    static DRAINING: Cell<bool> = const { Cell::new(false) };
+    static PENDING_DRAINS: RefCell<VecDeque<usize>> = RefCell::new(VecDeque::new());
 }
 
 fn run_drain_callback(id: usize) {
-    // Take callback out while executing to avoid RefCell borrow conflicts on re-entrant UI updates.
-    let cb = DRAIN_CALLBACKS.with(|map| map.borrow_mut().remove(&id));
-    if let Some(mut f) = cb {
-        f();
-        DRAIN_CALLBACKS.with(|map| {
-            map.borrow_mut().insert(id, f);
+    if DRAINING.with(|d| d.get()) {
+        PENDING_DRAINS.with(|q| {
+            let mut q = q.borrow_mut();
+            if !q.contains(&id) {
+                q.push_back(id);
+            }
         });
+        return;
     }
+    DRAINING.with(|d| d.set(true));
+    let mut next_id = Some(id);
+    while let Some(cur_id) = next_id {
+        let cb = DRAIN_CALLBACKS.with(|map| map.borrow_mut().remove(&cur_id));
+        if let Some(mut f) = cb {
+            f();
+            DRAIN_CALLBACKS.with(|map| {
+                map.borrow_mut().insert(cur_id, f);
+            });
+        }
+        next_id = PENDING_DRAINS.with(|q| q.borrow_mut().pop_front());
+    }
+    DRAINING.with(|d| d.set(false));
 }
 
 fn schedule_drain(id: usize, scheduled: &Arc<AtomicBool>) {
@@ -39,9 +60,47 @@ fn schedule_drain(id: usize, scheduled: &Arc<AtomicBool>) {
     }
 }
 
+/// Coalesces redundant buffered events (`Snapshot` keeps latest; `DockEdgeHover` keeps latest per monitor)
+/// while preserving ordering of all discrete events.
+pub(crate) fn coalesce_ipc_events(raw: Vec<CompositorEvent>) -> Vec<CompositorEvent> {
+    if raw.len() <= 1 {
+        return raw;
+    }
+    let mut last_snapshot_idx: Option<usize> = None;
+    let mut last_dock_hover_idx: HashMap<String, usize> = HashMap::new();
+    for (idx, ev) in raw.iter().enumerate() {
+        match ev {
+            CompositorEvent::Snapshot { .. } => {
+                last_snapshot_idx = Some(idx);
+            }
+            CompositorEvent::DockEdgeHover { monitor, .. } => {
+                last_dock_hover_idx.insert(monitor.clone(), idx);
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for (idx, ev) in raw.into_iter().enumerate() {
+        match &ev {
+            CompositorEvent::Snapshot { .. } => {
+                if last_snapshot_idx == Some(idx) {
+                    out.push(ev);
+                }
+            }
+            CompositorEvent::DockEdgeHover { monitor, .. } => {
+                if last_dock_hover_idx.get(monitor).copied() == Some(idx) {
+                    out.push(ev);
+                }
+            }
+            _ => out.push(ev),
+        }
+    }
+    out
+}
+
 #[derive(Clone)]
 pub struct IpcClient {
-    cmd_tx: Sender<CompositorCommand>,
+    cmd_tx: Sender<WriterMsg>,
 }
 
 impl IpcClient {
@@ -53,13 +112,22 @@ impl IpcClient {
 
     /// Creates an in-memory IPC client + receiver pair for smoke tests that verify emitted commands.
     pub fn capturing() -> (Self, Receiver<CompositorCommand>) {
+        let (w_tx, w_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        (Self { cmd_tx }, cmd_rx)
+        std::thread::spawn(move || {
+            while let Ok(msg) = w_rx.recv() {
+                if let WriterMsg::Cmd(cmd) = msg {
+                    if cmd_tx.send(cmd).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (Self { cmd_tx: w_tx }, cmd_rx)
     }
 
     pub fn connect_async(on_event: impl Fn(CompositorEvent) + 'static) -> Self {
-        let (cmd_tx, cmd_rx): (Sender<CompositorCommand>, Receiver<CompositorCommand>) =
-            mpsc::channel();
+        let (cmd_tx, cmd_rx): (Sender<WriterMsg>, Receiver<WriterMsg>) = mpsc::channel();
         let (ev_tx, ev_rx): (Sender<CompositorEvent>, Receiver<CompositorEvent>) = mpsc::channel();
 
         let drain_id = NEXT_DRAIN_ID.fetch_add(1, Ordering::Relaxed);
@@ -70,7 +138,11 @@ impl IpcClient {
                 drain_id,
                 Box::new(move || {
                     sched_cb.store(false, Ordering::Release);
+                    let mut batch = Vec::new();
                     while let Ok(ev) = ev_rx.try_recv() {
+                        batch.push(ev);
+                    }
+                    for ev in coalesce_ipc_events(batch) {
                         on_event(ev);
                     }
                 }),
@@ -81,6 +153,7 @@ impl IpcClient {
             .map(PathBuf::from)
             .unwrap_or_else(default_ipc_socket_path);
         let sched_bg = Arc::clone(&scheduled);
+        let exit_tx = cmd_tx.clone();
 
         std::thread::Builder::new()
             .name("ringo-ui-ipc".to_string())
@@ -98,6 +171,7 @@ impl IpcClient {
                     let mut write_stream = stream;
                     let ev_tx_reader = ev_tx.clone();
                     let sched_reader = Arc::clone(&sched_bg);
+                    let exit_reader = exit_tx.clone();
 
                     // Spawn dedicated reader so incoming events never wait behind writes.
                     // Event-driven wakeup via MainContext::invoke eliminates idle polling.
@@ -116,19 +190,24 @@ impl IpcClient {
                                 Ok(None) | Err(_) => break,
                             }
                         }
+                        let _ = exit_reader.send(WriterMsg::ReaderExited);
                     });
 
-                    // Drain outgoing commands until reader drops.
+                    // Blocking recv() gives 0 Hz idle wakeups while waking instantly on commands or EOF.
                     let _ = write_json_line(&mut write_stream, &CompositorCommand::RequestSnapshot);
-                    while !reader_handle.is_finished() {
-                        match cmd_rx.recv_timeout(Duration::from_millis(100)) {
-                            Ok(cmd) => {
+                    loop {
+                        match cmd_rx.recv() {
+                            Ok(WriterMsg::Cmd(cmd)) => {
                                 if write_json_line(&mut write_stream, &cmd).is_err() {
                                     break;
                                 }
                             }
-                            Err(mpsc::RecvTimeoutError::Timeout) => {}
-                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            Ok(WriterMsg::ReaderExited) => {
+                                if reader_handle.is_finished() {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
                                 let _ = write_stream.shutdown(std::net::Shutdown::Both);
                                 let _ = reader_handle.join();
                                 return;
@@ -146,6 +225,6 @@ impl IpcClient {
     }
 
     pub fn send(&self, cmd: CompositorCommand) {
-        let _ = self.cmd_tx.send(cmd);
+        let _ = self.cmd_tx.send(WriterMsg::Cmd(cmd));
     }
 }

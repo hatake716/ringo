@@ -35,8 +35,10 @@ float squircle_sdf(vec2 p, vec2 b, float r, float smooth_k) {
     vec2 q = abs(p) - b + vec2(r);
     vec2 o = max(q, 0.0);
     float outside;
-    if (o.x <= 0.0001 && o.y <= 0.0001) {
-        outside = 0.0;
+    if (o.x <= 0.0001) {
+        outside = o.y;
+    } else if (o.y <= 0.0001) {
+        outside = o.x;
     } else {
         float n = mix(2.0, 4.0, clamp(smooth_k, 0.0, 1.0));
         outside = pow(pow(o.x, n) + pow(o.y, n), 1.0 / n);
@@ -58,6 +60,12 @@ void main() {
         // mask == 1.0 and no duplicate top border while preserving side borders & bottom radius.
         pos.y += 10.0;
         half_sz.y += 10.0;
+    }
+    // Interior fast path: skip SDF & pow() for >90% of pixels strictly inside corners & border.
+    float inset = corner_radius + border_width + 1.0;
+    if (abs(pos.x) <= half_sz.x - inset && abs(pos.y) <= half_sz.y - inset) {
+        gl_FragColor = color * alpha;
+        return;
     }
     float d = squircle_sdf(pos, half_sz, corner_radius, smoothing);
     float mask = 1.0 - smoothstep(-0.75, 0.75, d);

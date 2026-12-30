@@ -5,7 +5,7 @@
 //! `large` 352×352) in both Liquid Glass and 16-bit Pixel-Art render modes,
 //! plus the Notification Center calendar card (`build_nc_calendar_card`).
 
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Weekday};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Timelike, Weekday};
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use notchnux_core::calendar::{
@@ -1403,16 +1403,25 @@ fn wire_live_calendar_card(
         });
     }
 
-    // Periodic 60s refresh to update midnight rollover and ongoing/past event styles.
+    // Periodic 60s refresh gated on date rollover or occlusion so hidden grids never rebuild unnecessarily.
     let card_weak = card.downgrade();
     let v_timer = Rc::clone(&view);
     let rb_timer = Rc::clone(&rebuild_fn);
+    let init_now = Local::now();
+    let mut last_date = init_now.date_naive();
+    let mut last_minute = init_now.hour() * 60 + init_now.minute();
     glib::timeout_add_seconds_local(60, move || {
         if card_weak.upgrade().is_none() {
             return glib::ControlFlow::Break;
         }
-        let today = Local::now().date_naive();
-        if today != v_timer.last_today.get() {
+        if crate::widgets::is_desktop_occluded() || crate::sysinfo::is_screen_locked() {
+            return glib::ControlFlow::Continue;
+        }
+        let now = Local::now();
+        let today = now.date_naive();
+        let cur_min = now.hour() * 60 + now.minute();
+        let date_changed = today != v_timer.last_today.get();
+        if date_changed {
             let prev_today = v_timer.last_today.replace(today);
             if v_timer.selected_date.get() == prev_today {
                 v_timer.selected_date.set(today);
@@ -1424,7 +1433,11 @@ fn wire_live_calendar_card(
                 v_timer.display_month.set(today.month());
             }
         }
-        rb_timer();
+        if date_changed || today != last_date || cur_min != last_minute {
+            last_date = today;
+            last_minute = cur_min;
+            rb_timer();
+        }
         glib::ControlFlow::Continue
     });
 }

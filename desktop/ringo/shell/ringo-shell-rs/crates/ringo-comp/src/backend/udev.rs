@@ -6,7 +6,7 @@
 
 use ringo_ipc::{
     match_monitors_config, parse_monitors_xml, AppearanceMode, ConnectedMonitorInfo,
-    MonitorConfig, MonitorTransform,
+    FramePacingController, MonitorConfig, MonitorTransform,
 };
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::Fourcc;
@@ -79,6 +79,8 @@ struct OutputRenderState {
     deferred_frame_cb_at: Option<Instant>,
     in_flight_frame_callbacks: Vec<WlCallback>,
     deferred_frame_callbacks: Vec<WlCallback>,
+    pacing: FramePacingController,
+    next_submit_at: Option<Instant>,
     scene_cache: SceneBufferCache,
 }
 
@@ -443,6 +445,7 @@ pub fn run_udev(
                             ors.waiting_vblank = false;
                             ors.vblank_since = None;
                             ors.next_retry_at = None;
+                            ors.next_submit_at = None;
                             ors.pending_redraw = true;
                             ors.needs_modeset_commit = true;
                             ors.deferred_frame_cb_at = None;
@@ -477,6 +480,16 @@ pub fn run_udev(
                             ors.waiting_vblank = false;
                             ors.vblank_since = None;
                             ors.next_retry_at = None;
+                            ors.next_submit_at = None;
+                            let vb_refresh_mhz = ors
+                                .output
+                                .current_mode()
+                                .map(|m| m.refresh.max(1_000) as u64)
+                                .unwrap_or(60_000);
+                            ors.pacing.record_vblank(
+                                Instant::now(),
+                                1_000_000_000_000 / vb_refresh_mhz,
+                            );
 
                             if let Some(mut pres_fb) = submitted_fb {
                                 let refresh_mhz = ors
@@ -635,11 +648,7 @@ pub fn run_udev(
         }
 
         state.tick();
-        if let Some(ipc) = &mut state.ipc {
-            for cmd in ipc.poll_io() {
-                state.apply_ipc_command(cmd);
-            }
-        }
+        state.poll_ipc_clients();
         for (out_name, target_mode) in std::mem::take(&mut state.pending_drm_mode_changes) {
             let target_hz = target_mode.refresh;
             let mut applied = false;
@@ -657,6 +666,10 @@ pub fn run_udev(
                                 Ok(()) => {
                                     ors.pending_redraw = true;
                                     ors.needs_modeset_commit = true;
+                                    ors.next_submit_at = None;
+                                    ors.pacing.set_refresh_ns(
+                                        1_000_000_000_000 / (target_hz.max(1_000) as u64),
+                                    );
                                     applied = true;
                                     tracing::info!(
                                         "applied DRM mode {}x{}@{:.3} on {out_name}",
@@ -685,13 +698,19 @@ pub fn run_udev(
             }
         }
 
-        let dirty_all = state.needs_redraw || state.animations.is_animating();
+        let anim_dirty = state.animations.dirty_outputs();
+        let dirty_all = state.needs_redraw
+            || matches!(anim_dirty, crate::render::animations::AnimDirtyOutputs::All);
         let dirty_outputs = if dirty_all {
             state.needs_redraw = false;
             state.dirty_outputs.clear();
             std::collections::HashSet::new()
         } else {
-            std::mem::take(&mut state.dirty_outputs)
+            let mut merged = std::mem::take(&mut state.dirty_outputs);
+            if let crate::render::animations::AnimDirtyOutputs::Specific(outs) = anim_dirty {
+                merged.extend(outs);
+            }
+            merged
         };
         if dirty_all || !dirty_outputs.is_empty() {
             for gpu in gpus.values_mut() {
@@ -707,34 +726,54 @@ pub fn run_udev(
         for gpu in gpus.values_mut() {
             render_gpu_outputs(gpu, state, false);
         }
-
-        let _ = state.display_handle.flush_clients();
-        let any_active = state.animations.is_animating()
-            || gpus.values().any(|g| {
-                !g.pending_connectors.is_empty()
-                    || g.crtcs.values().any(|o| {
-                        o.pending_redraw || o.waiting_vblank || o.needs_modeset_commit
-                    })
-            });
-        let earliest_deferred = gpus
+        let max_overrun = gpus
             .values()
             .flat_map(|g| g.crtcs.values())
-            .filter_map(|o| o.deferred_frame_cb_at)
-            .min();
-        let mut dispatch_timeout = if any_active {
-            Duration::from_millis(4)
-        } else {
-            Duration::from_millis(40)
+            .map(|o| o.pacing.overrun_ratio())
+            .fold(0.0_f32, f32::max);
+        state.update_pressure_level(max_overrun);
+
+        let _ = state.display_handle.flush_clients();
+        let now = Instant::now();
+        let mut earliest_deadline = state.next_housekeeping_deadline(now);
+        let mut consider_deadline = |d: Instant| {
+            earliest_deadline = Some(match earliest_deadline {
+                Some(prev) => prev.min(d),
+                None => d,
+            });
         };
-        if let Some(due) = earliest_deferred {
-            let wait = due.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
-            dispatch_timeout = dispatch_timeout.min(wait);
+        for gpu in gpus.values() {
+            for &(_, _, at) in gpu.pending_connectors.values() {
+                consider_deadline(at);
+            }
+            for o in gpu.crtcs.values() {
+                if let Some(d) = o.next_submit_at {
+                    consider_deadline(d);
+                }
+                if let Some(d) = o.deferred_frame_cb_at {
+                    consider_deadline(d);
+                }
+                if let Some(d) = o.next_retry_at {
+                    consider_deadline(d);
+                }
+                if o.waiting_vblank {
+                    if let Some(since) = o.vblank_since {
+                        consider_deadline(since + Duration::from_secs(2));
+                    }
+                }
+            }
         }
+        let dispatch_timeout = match earliest_deadline {
+            Some(due) if due <= now => Duration::ZERO,
+            Some(due) => due.saturating_duration_since(now).max(Duration::from_millis(1)).min(Duration::from_secs(5)),
+            None => Duration::from_secs(5),
+        };
         event_loop
             .dispatch(dispatch_timeout, state)
             .map_err(|e| format!("udev event loop error: {e}"))?;
     }
 
+    state.flush_pending_brightness_save();
     Ok(())
 }
 
@@ -778,8 +817,16 @@ fn render_gpu_outputs(gpu: &mut GpuDeviceState, state: &mut RingoState, force: b
             continue;
         }
         if !force_this && !ors.pending_redraw {
+            ors.next_submit_at = None;
             continue;
         }
+        if !force_this {
+            if let Some(deadline) = ors.pacing.submit_deadline(Instant::now()) {
+                ors.next_submit_at = Some(deadline);
+                continue;
+            }
+        }
+        ors.next_submit_at = None;
         ors.pending_redraw = false;
 
         // Enable seamless VRR (no modeset) only while this output displays a fullscreen window.
@@ -801,6 +848,7 @@ fn render_gpu_outputs(gpu: &mut GpuDeviceState, state: &mut RingoState, force: b
             }
         }
 
+        let render_start = Instant::now();
         let elements = compose_output_elements(
             state,
             &mut gpu.renderer,
@@ -811,6 +859,7 @@ fn render_gpu_outputs(gpu: &mut GpuDeviceState, state: &mut RingoState, force: b
         );
         match ors.compositor.render_frame(&mut gpu.renderer, &elements, bg, FrameFlags::DEFAULT) {
             Ok(res) => {
+                ors.pacing.record_render_duration(render_start.elapsed());
                 // Fulfill any pending GPU screencopy & screenshot requests for this output before queueing.
                 if !state.pending_screencopies.is_empty() {
                     fulfill_drm_screencopies(
@@ -1411,6 +1460,10 @@ fn scan_connectors(
                 deferred_frame_cb_at: None,
                 in_flight_frame_callbacks: Vec::new(),
                 deferred_frame_callbacks: Vec::new(),
+                pacing: FramePacingController::new(
+                    1_000_000_000_000 / (wl_mode.refresh.max(1_000) as u64),
+                ),
+                next_submit_at: None,
                 scene_cache: SceneBufferCache::new(),
             },
         );

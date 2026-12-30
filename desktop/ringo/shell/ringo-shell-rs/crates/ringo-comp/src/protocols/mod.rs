@@ -309,7 +309,7 @@ fn resolve_im_popup_parent_info(state: &RingoState, parent: &WlSurface) -> Optio
                 states
                     .data_map
                     .get::<XdgPopupSurfaceData>()
-                    .map(|d| d.lock().unwrap().current.geometry)
+                    .map(|d| d.lock().unwrap_or_else(|e| e.into_inner()).current.geometry)
             })
             .unwrap_or_else(|| xdg.with_pending_state(|s| s.geometry));
             xdg_chain_offset += pgeo.loc;
@@ -657,12 +657,7 @@ impl CompositorHandler for RingoState {
         let mut matched_role = false;
 
         // Update matching Wayland window, send initial XDG configure if pending, & Spotlight centering.
-        if let Some(win) = self
-            .windows
-            .iter()
-            .find(|w| w.wl_surface().as_ref() == Some(surface))
-            .cloned()
-        {
+        if let Some(win) = self.ringo_window_by_surface(surface).cloned() {
             matched_role = true;
             if let Some(wl) = win.as_wayland() {
                 if let Some(toplevel) = wl.toplevel() {
@@ -670,7 +665,7 @@ impl CompositorHandler for RingoState {
                         states
                             .data_map
                             .get::<XdgToplevelSurfaceData>()
-                            .map(|d| d.lock().unwrap().initial_configure_sent)
+                            .map(|d| d.lock().unwrap_or_else(|e| e.into_inner()).initial_configure_sent)
                     })
                     .unwrap_or(true);
                     if !sent {
@@ -784,7 +779,8 @@ impl CompositorHandler for RingoState {
                     } else {
                         WindowAnimKind::Map
                     };
-                    self.animations.start_window(win.id, kind, None);
+                    self.animations
+                        .start_window_on_output(win.id, kind, None, win_mon);
                 }
                 crate::input::sync_pointer_focus_if_target_changed(self);
                 force_all_redraw = true;
@@ -814,7 +810,7 @@ impl CompositorHandler for RingoState {
                     states
                         .data_map
                         .get::<XdgPopupSurfaceData>()
-                        .map(|d| d.lock().unwrap().initial_configure_sent)
+                        .map(|d| d.lock().unwrap_or_else(|e| e.into_inner()).initial_configure_sent)
                 })
                 .unwrap_or(true);
                 if !sent {
@@ -866,18 +862,43 @@ impl CompositorHandler for RingoState {
             .cloned()
         {
             matched_role = true;
-            let mut map = layer_map_for_output(&out);
-            map.arrange();
-            let geo_opt = map.layer_geometry(&ls);
-            drop(map);
-
             let sent = with_states(surface, |states| {
                 states
                     .data_map
                     .get::<LayerSurfaceData>()
-                    .map(|d| d.lock().unwrap().initial_configure_sent)
+                    .map(|d| d.lock().unwrap_or_else(|e| e.into_inner()).initial_configure_sent)
             })
             .unwrap_or(true);
+            let lkey = wl_surface_key(surface);
+            let has_buf = surface_has_buffer(surface);
+            let mut map = layer_map_for_output(&out);
+            let prev_rect = self.layer_last_rects.get(&lkey).copied();
+            let pre_geo = map.layer_geometry(&ls);
+            let pre_rect = pre_geo
+                .map(|g| RectI32::new(g.loc.x, g.loc.y, g.size.w.max(1), g.size.h.max(1)));
+            let needs_arrange = !sent
+                || self.workarea_dirty
+                || pre_rect != prev_rect
+                || (has_buf && !self.layer_has_buffer.contains(&lkey))
+                || (!has_buf && self.layer_has_buffer.contains(&lkey));
+            let geo_opt = if needs_arrange {
+                map.arrange();
+                map.layer_geometry(&ls)
+            } else {
+                pre_geo
+            };
+            let nz = map.non_exclusive_zone();
+            drop(map);
+            let out_geo = self.output_geometry_rect(&out);
+            let cur_wa = RectI32::new(
+                out_geo.x + nz.loc.x,
+                out_geo.y + nz.loc.y,
+                nz.size.w.max(64),
+                nz.size.h.max(64),
+            );
+            let wa_differs = self.workarea_dirty
+                || self.tiling.last_workareas.get(&out.name()).copied() != Some(cur_wa);
+
             if !sent {
                 ls.layer_surface().send_configure();
                 tracing::debug!("sent initial configure for layer surface {ns}");
@@ -885,13 +906,10 @@ impl CompositorHandler for RingoState {
                 ls.layer_surface().send_pending_configure();
             }
 
-            let lkey = wl_surface_key(surface);
-            let has_buf = surface_has_buffer(surface);
             let mut layer_state_changed = false;
             if has_buf {
                 let cur_rect = geo_opt
                     .map(|g| RectI32::new(g.loc.x, g.loc.y, g.size.w.max(1), g.size.h.max(1)));
-                let prev_rect = self.layer_last_rects.get(&lkey).copied();
                 if cur_rect != prev_rect {
                     layer_state_changed = true;
                 }
@@ -926,8 +944,13 @@ impl CompositorHandler for RingoState {
                     );
                 }
             }
-            let workarea_changed = self.refit_tiled_windows_if_workarea_changed();
-            self.workarea_dirty = false;
+            let workarea_changed = if wa_differs {
+                let changed = self.refit_tiled_windows_if_workarea_changed();
+                self.workarea_dirty = false;
+                changed
+            } else {
+                false
+            };
             if workarea_changed || layer_state_changed {
                 self.snapshot_dirty = true;
             }
@@ -935,6 +958,35 @@ impl CompositorHandler for RingoState {
                 force_all_redraw = true;
             } else if !force_all_redraw {
                 single_dirty_output = Some(out.name());
+            }
+        }
+
+        if !matched_role {
+            let mut cur = surface.clone();
+            for _ in 0..16 {
+                let Some(parent) = smithay::wayland::compositor::get_parent(&cur) else {
+                    break;
+                };
+                if let Some(win) = self.ringo_window_by_surface(&parent) {
+                    if let Some(elem) = self.space_window_for(win) {
+                        let outs = self.space.outputs_for_element(&elem);
+                        if outs.len() == 1 {
+                            single_dirty_output = Some(outs[0].name());
+                            matched_role = true;
+                        }
+                    }
+                    break;
+                }
+                if let Some((out, _, _)) = self
+                    .layer_surfaces
+                    .iter()
+                    .find(|(_, ls, _)| ls.wl_surface() == &parent)
+                {
+                    single_dirty_output = Some(out.name());
+                    matched_role = true;
+                    break;
+                }
+                cur = parent;
             }
         }
 
@@ -1232,7 +1284,7 @@ impl RingoState {
             .cloned();
         if let Some(rw) = maybe_rw {
             let (prev_applied, tiled, last_rect) = {
-                let mut m = rw.meta.lock().unwrap();
+                let mut m = rw.meta.lock().unwrap_or_else(|e| e.into_inner());
                 m.ssd_enabled = want_ssd;
                 (m.applied_ssd_h, m.tiled, m.last_rect)
             };
@@ -1346,7 +1398,7 @@ impl WlrLayerShellHandler for RingoState {
                 states
                     .data_map
                     .get::<LayerSurfaceData>()
-                    .map(|d| d.lock().unwrap().initial_configure_sent)
+                    .map(|d| d.lock().unwrap_or_else(|e| e.into_inner()).initial_configure_sent)
             })
             .unwrap_or(false);
             if initial_configure_sent {
@@ -1776,8 +1828,12 @@ impl XdgActivationHandler for RingoState {
                     && !is_desktop_icons_window(&app_id)
                     && self.rect_belongs_to_output(&win_mon, origin.rect)
                 {
-                    self.animations
-                        .start_window(id, WindowAnimKind::LauncherOpen { from: origin.rect }, None);
+                    self.animations.start_window_on_output(
+                        id,
+                        WindowAnimKind::LauncherOpen { from: origin.rect },
+                        None,
+                        win_mon,
+                    );
                     self.needs_redraw = true;
                 }
             }
@@ -3003,6 +3059,8 @@ mod tests {
             "ringo-zorder-test".into(),
             None,
         );
+        state.settings.tiling.tiling_window_mode = false;
+        state.tiling.settings.tiling_window_mode = false;
         let output = Output::new(
             "DP-2".into(),
             PhysicalProperties {

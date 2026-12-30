@@ -357,13 +357,33 @@ fn compute_dock_canvas_layout(
         cx += sw + metrics.spacing;
     }
 
-    // Cap effective hover magnification so the worst-case magnified widget span across ALL cursor
-    // positions never exceeds the monitor's horizontal work span (`max_w - 2*(edge + inner_pad)`).
+    // Cap effective hover magnification in O(N) by sampling extremal cursor positions
+    // (first magnifying slot, middle slot, last magnifying slot) rather than all N slots.
+    let mag_indices: Vec<usize> = rel_inputs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, inp)| inp.magnifies.then_some(i))
+        .collect();
+    let sample_indices: [usize; 3] = if mag_indices.is_empty() {
+        [0, 0, 0]
+    } else {
+        [
+            mag_indices[0],
+            mag_indices[mag_indices.len() / 2],
+            mag_indices[mag_indices.len() - 1],
+        ]
+    };
     let max_work_span = (max_w_f - 2.0 * (hover_edge_margin + inner_pad)).max(0.0);
     let mut effective_zoom = requested_zoom;
-    if requested_zoom > DOCK_MAGNIFY_THRESHOLD && !rel_inputs.is_empty() {
+    if requested_zoom > DOCK_MAGNIFY_THRESHOLD && !mag_indices.is_empty() {
         let mut max_unit_growth = 0.0_f64;
-        for inp_cursor in rel_inputs.iter().filter(|i| i.magnifies) {
+        let mut prev_idx = usize::MAX;
+        for idx in sample_indices {
+            if idx == prev_idx {
+                continue;
+            }
+            prev_idx = idx;
+            let inp_cursor = &rel_inputs[idx];
             let out = compute_pulsar_magnification(
                 &rel_inputs,
                 inp_cursor.center,
@@ -406,13 +426,18 @@ fn compute_dock_canvas_layout(
         20.0
     };
 
-    // Exact worst-case horizontal overhang at `effective_zoom` across every magnifying slot so edge
-    // icons and the expanding frosted pill never clip at left/right canvas bounds.
+    // Worst-case horizontal overhang at `effective_zoom` evaluated at extremal cursor positions.
     let mut side_extra = 0.0_f64;
-    if effective_zoom > DOCK_MAGNIFY_THRESHOLD && !rel_inputs.is_empty() {
+    if effective_zoom > DOCK_MAGNIFY_THRESHOLD && !mag_indices.is_empty() {
         let rest_min = 0.0_f64;
         let rest_max = rest_content_w;
-        for inp_cursor in rel_inputs.iter().filter(|i| i.magnifies) {
+        let mut prev_idx = usize::MAX;
+        for idx in sample_indices {
+            if idx == prev_idx {
+                continue;
+            }
+            prev_idx = idx;
+            let inp_cursor = &rel_inputs[idx];
             let out = compute_pulsar_magnification(
                 &rel_inputs,
                 inp_cursor.center,
@@ -1961,8 +1986,16 @@ impl DockGpuCanvas {
 
 fn sync_input_region(window: &gtk::ApplicationWindow, state: &mut MagAnimState, force: bool) {
     let rect = state.desired_input_rect();
-    if !force && state.last_input_rect == Some(rect) {
-        return;
+    if !force {
+        if let Some(prev) = state.last_input_rect {
+            if (prev.0 - rect.0).abs() < 2
+                && (prev.1 - rect.1).abs() < 2
+                && (prev.2 - rect.2).abs() < 2
+                && (prev.3 - rect.3).abs() < 2
+            {
+                return;
+            }
+        }
     }
     if let Some(surface) = window.surface() {
         let region = cairo::Region::create_rectangle(&cairo::RectangleInt::new(
@@ -1991,7 +2024,9 @@ fn ensure_mag_tick(
     let st_c = Rc::clone(mag_state);
     dock_canvas.add_tick_callback(move |_widget, clock| {
         let now_us = clock.frame_time();
-        let mut st = st_c.borrow_mut();
+        let Ok(mut st) = st_c.try_borrow_mut() else {
+            return glib::ControlFlow::Continue;
+        };
         if st.entries.is_empty() {
             st.tick_running = false;
             st.last_frame_us = 0;
@@ -2808,12 +2843,13 @@ impl DockWindow {
                     return;
                 }
                 let should_tick = {
-                    let mut st = st_move.borrow_mut();
+                    let Ok(mut st) = st_move.try_borrow_mut() else {
+                        return;
+                    };
                     st.pointer_inside = true;
                     st.pointer_x = x;
                     st.pointer_y = y;
                     if st.is_dragging() {
-                        sync_input_region(&w_move, &mut st, false);
                         true
                     } else {
                         let in_zone = st.magnification_enabled()
@@ -2823,7 +2859,6 @@ impl DockWindow {
                             st.targets_dirty = true;
                         }
                         st.mag_active = in_zone;
-                        sync_input_region(&w_move, &mut st, false);
                         in_zone || st.has_displaced()
                     }
                 };
@@ -3058,7 +3093,9 @@ impl DockWindow {
             ldrag.connect_cancel(move |_, _| {
                 dc_c.set_cursor_from_name(None);
                 let needs_tick = {
-                    let mut st = st_c.borrow_mut();
+                    let Ok(mut st) = st_c.try_borrow_mut() else {
+                        return;
+                    };
                     let had_press = st.pressed_index.take().is_some();
                     let canceled = st.cancel_drag();
                     sync_input_region(&w_c, &mut st, false);
@@ -3178,7 +3215,7 @@ impl DockWindow {
             enable_animations,
             autohide_state,
             last_exclusive_zone: Cell::new(init_exclusive_zone),
-            last_trash_full: Cell::new(is_trash_non_empty()),
+            last_trash_full: Cell::new(cached_trash_non_empty()),
             last_trash_check: Cell::new(std::time::Instant::now()),
         }
     }
@@ -3388,7 +3425,7 @@ impl DockWindow {
         let minimized_wins: Vec<&WindowSnapshot> = windows.iter().filter(|w| w.minimized).collect();
         let trash_full = if self.last_trash_check.get().elapsed() >= std::time::Duration::from_secs(5) {
             self.last_trash_check.set(std::time::Instant::now());
-            let full = is_trash_non_empty();
+            let full = cached_trash_non_empty();
             self.last_trash_full.set(full);
             full
         } else {
@@ -3892,6 +3929,36 @@ impl Drop for DockWindow {
     }
 }
 
+static TRASH_NON_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TRASH_WATCHER_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn ensure_trash_watcher() {
+    if TRASH_WATCHER_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("ringo-trash-watch".to_string())
+        .spawn(|| {
+            loop {
+                TRASH_NON_EMPTY.store(
+                    is_trash_non_empty(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                let mult = ringo_ipc::PressureLevel::from_u8(
+                    crate::sysinfo::current_pressure_level_u8(),
+                )
+                .poll_multiplier() as u64;
+                std::thread::sleep(std::time::Duration::from_secs(10 * mult));
+            }
+        });
+}
+
+fn cached_trash_non_empty() -> bool {
+    ensure_trash_watcher();
+    TRASH_NON_EMPTY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn is_trash_non_empty() -> bool {
     let trash = gio::File::for_uri("trash:///");
     trash
@@ -4270,6 +4337,123 @@ mod tests {
             EDGE_DISTANCE + m16.rest_pill_h.ceil() as i32 + DOCK_WINDOW_GAP
         );
         assert!(dock_exclusive_zone(16) < dock_exclusive_zone(48));
+    }
+
+    #[test]
+    fn dock_canvas_layout_fast_extremal_sampling_matches_full_scan() {
+        for &mon_w in &[800, 1280, 1920, 2560] {
+            for &count in &[1usize, 5, 12, 24] {
+                for &zoom in &[1.0_f64, 1.5, 2.2, 3.0] {
+                    let metrics = DockFitMetrics::for_icon_size(48);
+                    let slots: Vec<(f64, bool)> = (0..count)
+                        .map(|i| {
+                            if count > 4 && i == count - 2 {
+                                (1.0, false) // divider
+                            } else {
+                                (metrics.item_w, true)
+                            }
+                        })
+                        .collect();
+                    let fast = compute_dock_canvas_layout(mon_w, metrics, zoom, &slots);
+
+                    // Reference O(N^2) all-slot scan
+                    let icon_f = metrics.icon_size.max(MIN_EXTREME_ICON_SIZE) as f64;
+                    let rest_content_w: f64 = slots.iter().map(|(w, _)| *w).sum::<f64>()
+                        + (slots.len().saturating_sub(1) as f64) * metrics.spacing;
+                    let inner_pad = metrics.inner_pad();
+                    let rest_pill_w = rest_content_w + 2.0 * inner_pad;
+                    let hover_edge_margin = metrics.hover_edge_margin().min(mon_w as f64 * 0.25);
+                    let mut rel_inputs = Vec::with_capacity(slots.len());
+                    let mut cx = 0.0_f64;
+                    for &(sw, magnifies) in &slots {
+                        rel_inputs.push(MagnifyItemInput {
+                            center: cx + sw * 0.5,
+                            length: sw,
+                            magnifies,
+                        });
+                        cx += sw + metrics.spacing;
+                    }
+                    let max_work_span = (mon_w as f64 - 2.0 * (hover_edge_margin + inner_pad)).max(0.0);
+                    let mut eff_zoom = if zoom > DOCK_MAGNIFY_THRESHOLD { zoom } else { 1.0 };
+                    if eff_zoom > DOCK_MAGNIFY_THRESHOLD {
+                        let mut max_unit = 0.0_f64;
+                        for c in rel_inputs.iter().filter(|i| i.magnifies) {
+                            let out = compute_pulsar_magnification(
+                                &rel_inputs,
+                                c.center,
+                                icon_f,
+                                2.0,
+                                PULSAR_MAGNIFY_EXTENT,
+                                PULSAR_MAGNIFY_CONVEXITY,
+                                f64::NEG_INFINITY,
+                                f64::INFINITY,
+                            );
+                            let mut min_l = f64::INFINITY;
+                            let mut max_r = f64::NEG_INFINITY;
+                            for (inp, o) in rel_inputs.iter().zip(out.iter()) {
+                                let sc = if inp.magnifies { 1.0 + o.level } else { 1.0 };
+                                let half = inp.length * sc * 0.5;
+                                min_l = min_l.min(inp.center + o.translation - half);
+                                max_r = max_r.max(inp.center + o.translation + half);
+                            }
+                            max_unit = max_unit.max((max_r - min_l) - rest_content_w);
+                        }
+                        if max_unit > 1e-6 {
+                            eff_zoom = (1.0 + (max_work_span - rest_content_w).max(0.0) / max_unit)
+                                .clamp(1.0, zoom);
+                        }
+                        if eff_zoom <= DOCK_MAGNIFY_THRESHOLD {
+                            eff_zoom = 1.0;
+                        }
+                    }
+                    let mut side_extra = 0.0_f64;
+                    if eff_zoom > DOCK_MAGNIFY_THRESHOLD {
+                        for c in rel_inputs.iter().filter(|i| i.magnifies) {
+                            let out = compute_pulsar_magnification(
+                                &rel_inputs,
+                                c.center,
+                                icon_f,
+                                eff_zoom,
+                                PULSAR_MAGNIFY_EXTENT,
+                                PULSAR_MAGNIFY_CONVEXITY,
+                                f64::NEG_INFINITY,
+                                f64::INFINITY,
+                            );
+                            for (inp, o) in rel_inputs.iter().zip(out.iter()) {
+                                let sc = if inp.magnifies {
+                                    1.0 + (eff_zoom - 1.0) * o.level
+                                } else {
+                                    1.0
+                                };
+                                let half = inp.length * sc * 0.5;
+                                side_extra = side_extra
+                                    .max(-(inp.center + o.translation - half))
+                                    .max((inp.center + o.translation + half) - rest_content_w);
+                            }
+                        }
+                        if side_extra > 0.0 {
+                            side_extra = side_extra.ceil() + 4.0;
+                        }
+                    }
+                    let ref_w = (rest_pill_w + 2.0 * (metrics.shadow_pad_x + side_extra))
+                        .ceil() as i32;
+                    let min_w = (rest_pill_w + 2.0 * hover_edge_margin).ceil() as i32;
+                    let ref_canvas_w = ref_w.min(mon_w.max(320)).max(min_w.min(mon_w.max(320)));
+                    assert!(
+                        (fast.effective_zoom - eff_zoom).abs() < 0.02,
+                        "mon_w={mon_w} count={count} zoom={zoom}: fast={} ref={}",
+                        fast.effective_zoom,
+                        eff_zoom
+                    );
+                    assert!(
+                        (fast.canvas_w - ref_canvas_w).abs() <= 4,
+                        "mon_w={mon_w} count={count} zoom={zoom}: fast_w={} ref_w={}",
+                        fast.canvas_w,
+                        ref_canvas_w
+                    );
+                }
+            }
+        }
     }
 
     #[test]

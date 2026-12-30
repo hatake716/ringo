@@ -1179,8 +1179,13 @@ pub fn record_app_launch(desktop_id: &str) {
         map.insert(dedup_key, now);
     }
     let now_secs = chrono::Utc::now().timestamp();
-    record_app_launch_at(&app_usage_path(), &canonical, now_secs);
-    USAGE_REV.fetch_add(1, Ordering::Relaxed);
+    let path = app_usage_path();
+    let _ = std::thread::Builder::new()
+        .name("ringo-app-usage".to_string())
+        .spawn(move || {
+            record_app_launch_at(&path, &canonical, now_secs);
+            USAGE_REV.fetch_add(1, Ordering::Relaxed);
+        });
 }
 
 fn load_all_configs_at(path: &Path) -> HashMap<String, AppLauncherConfig> {
@@ -2766,6 +2771,7 @@ struct LiveTile {
     applied_icon_px: i32,
     applied_label_visible: bool,
     applied_label_compact: bool,
+    applied_label_opacity: f64,
     applied_elevated: bool,
     applied_visible: bool,
     applied_opacity: f64,
@@ -3844,7 +3850,11 @@ fn apply_tile_visual(
         tile.icon_wrap.set_vexpand(!label_visible);
     }
     if label_visible {
-        tile.label.set_opacity(tile.motion.cur_label_opacity.clamp(0.0, 1.0));
+        let target_op = tile.motion.cur_label_opacity.clamp(0.0, 1.0);
+        if (target_op - tile.applied_label_opacity).abs() > 0.005 {
+            tile.applied_label_opacity = target_op;
+            tile.label.set_opacity(target_op);
+        }
         let compact = cell_h < 62.0;
         if compact != tile.applied_label_compact {
             tile.applied_label_compact = compact;
@@ -4047,6 +4057,7 @@ fn ensure_page_materialized(rt: &mut LauncherCardRuntime, page: usize) {
             applied_icon_px: metrics.icon_px,
             applied_label_visible: metrics.show_labels,
             applied_label_compact: metrics.cell_h < 62.0,
+            applied_label_opacity: if metrics.show_labels { 1.0 } else { 0.0 },
             applied_elevated: false,
             applied_visible: in_viewport,
             applied_opacity: 1.0,
@@ -4579,6 +4590,7 @@ fn reconcile_launcher_contents(
             applied_icon_px: metrics.icon_px,
             applied_label_visible: metrics.show_labels,
             applied_label_compact: metrics.cell_h < 62.0,
+            applied_label_opacity: if metrics.show_labels { 1.0 } else { 0.0 },
             applied_elevated: false,
             applied_visible: in_viewport,
             applied_opacity: 1.0,
@@ -4829,6 +4841,7 @@ fn apply_live_drag_preview(
             applied_icon_px: metrics.icon_px,
             applied_label_visible: metrics.show_labels,
             applied_label_compact: metrics.cell_h < 62.0,
+            applied_label_opacity: if metrics.show_labels { 1.0 } else { 0.0 },
             applied_elevated: false,
             applied_visible: in_viewport,
             applied_opacity: 1.0,

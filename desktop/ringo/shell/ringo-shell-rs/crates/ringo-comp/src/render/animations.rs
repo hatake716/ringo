@@ -81,6 +81,7 @@ pub enum WindowAnimKind {
 #[derive(Debug, Clone)]
 pub struct WindowAnimation {
     pub kind: WindowAnimKind,
+    pub output_name: String,
     pub started: Instant,
     pub duration: Duration,
     pub dock_target: Option<RectI32>,
@@ -830,6 +831,13 @@ impl ClosingLayerAnim {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnimDirtyOutputs {
+    None,
+    Specific(std::collections::HashSet<String>),
+    All,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceSlideAxis {
     Horizontal,
@@ -888,6 +896,16 @@ impl AnimationManager {
     }
 
     pub fn start_window(&mut self, window_id: u64, kind: WindowAnimKind, dock_target: Option<RectI32>) {
+        self.start_window_on_output(window_id, kind, dock_target, String::new());
+    }
+
+    pub fn start_window_on_output(
+        &mut self,
+        window_id: u64,
+        kind: WindowAnimKind,
+        dock_target: Option<RectI32>,
+        output_name: String,
+    ) {
         if !self.enabled {
             self.window_anims.remove(&window_id);
             return;
@@ -906,6 +924,7 @@ impl AnimationManager {
             window_id,
             WindowAnimation {
                 kind,
+                output_name,
                 started: Instant::now(),
                 duration,
                 dock_target,
@@ -1449,6 +1468,58 @@ impl AnimationManager {
             || self.workspace_transition.is_some()
             || self.overview_last_tick.is_some()
             || self.overlay_last_tick.is_some()
+    }
+
+    /// Returns which outputs must redraw for currently active animations, allowing idle
+    /// secondary monitors to stay at 0 Hz during single-output popups/window/layer animations.
+    pub fn dirty_outputs(&self) -> AnimDirtyOutputs {
+        if self.workspace_transition.is_some()
+            || self.overview_last_tick.is_some()
+            || self.overlay_last_tick.is_some()
+        {
+            return AnimDirtyOutputs::All;
+        }
+        let mut outs = std::collections::HashSet::new();
+        for anim in self.window_anims.values() {
+            if anim.output_name.is_empty() {
+                return AnimDirtyOutputs::All;
+            }
+            outs.insert(anim.output_name.clone());
+        }
+        for cw in self.closing_windows.values() {
+            if cw.output_name.is_empty() {
+                return AnimDirtyOutputs::All;
+            }
+            outs.insert(cw.output_name.clone());
+        }
+        for cp in self.closing_popups.values() {
+            if cp.output_name.is_empty() {
+                return AnimDirtyOutputs::All;
+            }
+            outs.insert(cp.output_name.clone());
+        }
+        for cl in self.closing_layers.values() {
+            if cl.output_name.is_empty() {
+                return AnimDirtyOutputs::All;
+            }
+            outs.insert(cl.output_name.clone());
+        }
+        for key in self.layer_open_anims.keys() {
+            if let Some((out_name, _)) = key.split_once("::") {
+                outs.insert(out_name.to_string());
+            } else {
+                return AnimDirtyOutputs::All;
+            }
+        }
+        if !self.popup_anims.is_empty() {
+            // PopupAnim doesn't store output_name; redraw all outputs while popup blooms (280ms).
+            return AnimDirtyOutputs::All;
+        }
+        if outs.is_empty() {
+            AnimDirtyOutputs::None
+        } else {
+            AnimDirtyOutputs::Specific(outs)
+        }
     }
 
     pub fn live_count(&self) -> u64 {

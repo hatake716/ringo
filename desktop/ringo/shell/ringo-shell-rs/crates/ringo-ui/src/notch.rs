@@ -735,6 +735,7 @@ impl NotchWindow {
 
         let blur_backdrop = {
             let cfg_bd = Rc::clone(&config);
+            let cached_blur = Rc::new(RefCell::new(cfg_bd.borrow().blur()));
             let exp_bd = Rc::clone(&expanded);
             let peek_bd = Rc::clone(&peeking);
             let hc_bd = Rc::clone(&high_contrast);
@@ -745,7 +746,13 @@ impl NotchWindow {
                 if hc_bd.get() {
                     return None;
                 }
-                let blur = cfg_bd.borrow().blur();
+                let blur = if let Ok(c) = cfg_bd.try_borrow() {
+                    let b = c.blur();
+                    *cached_blur.borrow_mut() = b.clone();
+                    b
+                } else {
+                    cached_blur.borrow().clone()
+                };
                 if !blur.enabled {
                     return None;
                 }
@@ -800,23 +807,46 @@ impl NotchWindow {
         let eq_playing = Rc::new(Cell::new(false));
         let eq_phase = Rc::new(Cell::new(0.0_f64));
         let eq_area = GpuNotchEqWidget::new(Rc::clone(&eq_playing), Rc::clone(&eq_phase));
-        {
+        let eq_timer_active: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+        let ensure_eq_timer: Rc<dyn Fn()> = {
             let weak_eq = eq_area.downgrade();
             let weak_win_eq = window.downgrade();
             let playing_c = Rc::clone(&eq_playing);
             let expanded_c = Rc::clone(&expanded);
             let phase_c = Rc::clone(&eq_phase);
-            glib::timeout_add_local(Duration::from_millis(85), move || {
-                let (Some(area), Some(win)) = (weak_eq.upgrade(), weak_win_eq.upgrade()) else {
-                    return glib::ControlFlow::Break;
+            let active_c = Rc::clone(&eq_timer_active);
+            Rc::new(move || {
+                if active_c.get() || !playing_c.get() || !expanded_c.get() {
+                    return;
+                }
+                let Some(win) = weak_win_eq.upgrade() else {
+                    return;
                 };
-                if playing_c.get() && expanded_c.get() && win.is_visible() {
+                if !win.is_visible() {
+                    return;
+                }
+                active_c.set(true);
+                let weak_eq = weak_eq.clone();
+                let weak_win_eq = weak_win_eq.clone();
+                let playing_c = Rc::clone(&playing_c);
+                let expanded_c = Rc::clone(&expanded_c);
+                let phase_c = Rc::clone(&phase_c);
+                let active_c = Rc::clone(&active_c);
+                glib::timeout_add_local(Duration::from_millis(85), move || {
+                    let (Some(area), Some(win)) = (weak_eq.upgrade(), weak_win_eq.upgrade()) else {
+                        active_c.set(false);
+                        return glib::ControlFlow::Break;
+                    };
+                    if !playing_c.get() || !expanded_c.get() || !win.is_visible() {
+                        active_c.set(false);
+                        return glib::ControlFlow::Break;
+                    }
                     phase_c.set(phase_c.get() + 0.55);
                     area.queue_draw();
-                }
-                glib::ControlFlow::Continue
-            });
-        }
+                    glib::ControlFlow::Continue
+                });
+            })
+        };
 
         let music_title = gtk::Label::new(None);
         music_title.add_css_class("ringo-notch-pill-title");
@@ -829,43 +859,74 @@ impl NotchWindow {
 
         let full_track_text: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
         let marquee_offset: Rc<Cell<usize>> = Rc::new(Cell::new(0));
-        {
+        let marquee_timer_active: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+        let ensure_marquee_timer: Rc<dyn Fn()> = {
             let weak_mt = music_title.downgrade();
             let weak_win_mq = window.downgrade();
             let full_c = Rc::clone(&full_track_text);
             let off_c = Rc::clone(&marquee_offset);
             let pl_c = Rc::clone(&eq_playing);
             let cfg_c = Rc::clone(&config);
-            glib::timeout_add_local(Duration::from_millis(240), move || {
-                let (Some(mt), Some(win)) = (weak_mt.upgrade(), weak_win_mq.upgrade()) else {
-                    return glib::ControlFlow::Break;
+            let active_c = Rc::clone(&marquee_timer_active);
+            Rc::new(move || {
+                if active_c.get() || !pl_c.get() {
+                    return;
+                }
+                let do_now = cfg_c.borrow().is_feature_enabled("pillMarquee")
+                    && full_c.borrow().chars().count() > MARQUEE_WINDOW_CHARS;
+                if !do_now {
+                    return;
+                }
+                let Some(win) = weak_win_mq.upgrade() else {
+                    return;
                 };
                 if !win.is_visible() {
-                    return glib::ControlFlow::Continue;
+                    return;
                 }
-                let full = full_c.borrow();
-                if full.is_empty() {
-                    return glib::ControlFlow::Continue;
-                }
-                let do_marquee = pl_c.get()
-                    && cfg_c.borrow().is_feature_enabled("pillMarquee")
-                    && full.chars().count() > MARQUEE_WINDOW_CHARS;
-                if do_marquee {
-                    let next = off_c.get().wrapping_add(1);
-                    off_c.set(next);
-                    let slice = marquee_slice(&full, next, MARQUEE_WINDOW_CHARS);
-                    if mt.text().as_str() != slice {
-                        mt.set_text(&slice);
+                active_c.set(true);
+                let weak_mt = weak_mt.clone();
+                let weak_win_mq = weak_win_mq.clone();
+                let full_c = Rc::clone(&full_c);
+                let off_c = Rc::clone(&off_c);
+                let pl_c = Rc::clone(&pl_c);
+                let cfg_c = Rc::clone(&cfg_c);
+                let active_c = Rc::clone(&active_c);
+                glib::timeout_add_local(Duration::from_millis(240), move || {
+                    let (Some(mt), Some(win)) = (weak_mt.upgrade(), weak_win_mq.upgrade()) else {
+                        active_c.set(false);
+                        return glib::ControlFlow::Break;
+                    };
+                    if !win.is_visible() {
+                        active_c.set(false);
+                        return glib::ControlFlow::Break;
                     }
-                } else {
-                    off_c.set(0);
-                    if mt.text().as_str() != full.as_str() {
-                        mt.set_text(&full);
+                    let full = full_c.borrow();
+                    if full.is_empty() {
+                        active_c.set(false);
+                        return glib::ControlFlow::Break;
                     }
-                }
-                glib::ControlFlow::Continue
-            });
-        }
+                    let do_marquee = pl_c.get()
+                        && cfg_c.borrow().is_feature_enabled("pillMarquee")
+                        && full.chars().count() > MARQUEE_WINDOW_CHARS;
+                    if do_marquee {
+                        let next = off_c.get().wrapping_add(1);
+                        off_c.set(next);
+                        let slice = marquee_slice(&full, next, MARQUEE_WINDOW_CHARS);
+                        if mt.text().as_str() != slice {
+                            mt.set_text(&slice);
+                        }
+                        glib::ControlFlow::Continue
+                    } else {
+                        off_c.set(0);
+                        if mt.text().as_str() != full.as_str() {
+                            mt.set_text(&full);
+                        }
+                        active_c.set(false);
+                        glib::ControlFlow::Break
+                    }
+                });
+            })
+        };
 
         // Center zone: bold date & time between two expanding spacers.
         let spacer_l = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -2116,7 +2177,7 @@ impl NotchWindow {
             });
         }
 
-        let sync_pill_indicators: Rc<dyn Fn()> = {
+        let sync_pill_indicators_with: Rc<dyn Fn(&sysinfo::SystemTelemetry)> = {
             let pl = clock_lbl.clone();
             let bb = batt_box.clone();
             let bi = batt_icon.clone();
@@ -2126,7 +2187,7 @@ impl NotchWindow {
             let ci = cam_priv.clone();
             let cfg_p = Rc::clone(&config);
             let ctl_p = controls.clone();
-            Rc::new(move || {
+            Rc::new(move |t: &sysinfo::SystemTelemetry| {
                 let (show_date, show_batt, show_priv) = {
                     let c = cfg_p.borrow();
                     (
@@ -2139,7 +2200,6 @@ impl NotchWindow {
                 if pl.text().as_str() != pill_time {
                     pl.set_text(&pill_time);
                 }
-                let t = sysinfo::snapshot();
                 if show_batt {
                     if let Some(bat) = t.batteries.iter().find(|b| b.is_primary) {
                         bi.set_icon_name(Some(&bat.icon_name));
@@ -2152,19 +2212,33 @@ impl NotchWindow {
                     bb.set_visible(false);
                 }
 
-                mi.remove_css_class("priv-green");
-                mi.remove_css_class("priv-orange");
-                mi.remove_css_class("priv-red");
+                let mic_class = if show_priv {
+                    if t.audio_in.muted {
+                        Some("priv-red")
+                    } else if t.mic_in_use {
+                        Some("priv-orange")
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                for cls in ["priv-green", "priv-orange", "priv-red"] {
+                    let want = mic_class == Some(cls);
+                    if want && !mi.has_css_class(cls) {
+                        mi.add_css_class(cls);
+                    } else if !want && mi.has_css_class(cls) {
+                        mi.remove_css_class(cls);
+                    }
+                }
                 let mut any_priv = false;
                 if show_priv {
                     if t.audio_in.muted {
                         mi.set_icon_name(Some("microphone-disabled-symbolic"));
-                        mi.add_css_class("priv-red");
                         mi.set_visible(true);
                         any_priv = true;
                     } else if t.mic_in_use {
                         mi.set_icon_name(Some("audio-input-microphone-symbolic"));
-                        mi.add_css_class("priv-orange");
                         mi.set_visible(true);
                         any_priv = true;
                     } else {
@@ -2222,7 +2296,11 @@ impl NotchWindow {
         let cfg_loop = Rc::clone(&config);
         let ctl_loop = controls.clone();
         let cal_ymd_loop = Rc::clone(&cal_ymd);
-        let sync_pill_loop = Rc::clone(&sync_pill_indicators);
+        let sync_pill_indicators: Rc<dyn Fn()> = {
+            let f = Rc::clone(&sync_pill_indicators_with);
+            Rc::new(move || f(&sysinfo::snapshot()))
+        };
+        let sync_pill_loop = Rc::clone(&sync_pill_indicators_with);
         let rebuild_mirror_loop = Rc::clone(&rebuild_mirror_tray);
         let last_art_url: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
         let mut last_music_visible = false;
@@ -2523,24 +2601,27 @@ impl NotchWindow {
             let Some(win) = weak_window.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if !win.is_visible() {
+            if !win.is_visible() || sysinfo::is_screen_locked() {
                 return glib::ControlFlow::Continue;
             }
 
-            sync_pill_loop();
+            let t = sysinfo::snapshot();
+            let now = Local::now();
+            sync_pill_loop(&t);
 
             let tray_rev = tray::tray_revision();
             if tray_rev != last_tray_rev && rebuild_mirror_loop() {
                 last_tray_rev = tray_rev;
             }
 
-            let now = Local::now();
-            let t = sysinfo::snapshot();
-
             // Pill left music zone (only visible when MPRIS2 track exists).
             let has_media = t.media.has_track();
             let playing_changed = eq_flag.get() != t.media.playing;
             eq_flag.set(t.media.playing);
+            if t.media.playing {
+                ensure_eq_timer();
+                ensure_marquee_timer();
+            }
             if playing_changed {
                 if let Some(eq) = weak_eq.upgrade() {
                     eq.queue_draw();

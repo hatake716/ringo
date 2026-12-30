@@ -4,11 +4,16 @@
 pub mod memory;
 pub mod monitors_xml;
 pub mod motion;
+pub mod perf;
 pub mod protocol;
 pub mod settings;
 pub mod sun;
 
 pub use memory::{read_self_memory, MemoryStats, ProcessMemory};
+pub use perf::{
+    compute_pressure_score, compute_rounded_opaque_cross, AdaptiveInterval, BoundedLruCache,
+    FramePacingController, OcclusionAccumulator, PressureGovernor, PressureLevel,
+};
 pub use monitors_xml::{
     match_monitors_config, monitors_xml_path, normalize_connector_name, parse_monitors_xml,
     save_monitors_xml, serialize_monitors_xml, upsert_monitors_config, ConnectedMonitorInfo,

@@ -123,8 +123,8 @@ fn load_downscaled_rgba(path: &std::path::Path, path_str: &str) -> Option<(usize
 pub struct BlurredWallpaper {
     pub uri: String,
     pub sigma: i32,
-    pub surface: cairo::ImageSurface,
-    pub sharp_surface: cairo::ImageSurface,
+    pub surface: Option<cairo::ImageSurface>,
+    pub sharp_surface: Option<cairo::ImageSurface>,
     pub texture: gdk::Texture,
     pub surf_w: i32,
     pub surf_h: i32,
@@ -178,8 +178,8 @@ impl GlassBackdropCache {
         *cache.inner.borrow_mut() = Some(BlurredWallpaper {
             uri: "mem://smoke".to_string(),
             sigma: 12,
-            surface,
-            sharp_surface: sharp,
+            surface: Some(surface),
+            sharp_surface: Some(sharp),
             texture,
             surf_w: w as i32,
             surf_h: h as i32,
@@ -194,10 +194,23 @@ impl GlassBackdropCache {
 
     /// Loads and blurs the wallpaper URI if it changed (no-op when URI + sigma match).
     pub fn ensure_loaded(&self, uri: &str, sigma: i32) -> bool {
+        self.ensure_loaded_inner(uri, sigma, true)
+    }
+
+    /// Loads and blurs the wallpaper URI keeping ONLY the GPU `gdk::Texture` (skips both CPU
+    /// Cairo surfaces and 2× RGBA->ARGB32 swizzles — saves ~1 MiB per cache for GPU-only consumers).
+    pub fn ensure_loaded_gpu_only(&self, uri: &str, sigma: i32) -> bool {
+        self.ensure_loaded_inner(uri, sigma, false)
+    }
+
+    fn ensure_loaded_inner(&self, uri: &str, sigma: i32, with_cairo: bool) -> bool {
         let trimmed = uri.trim();
         let clamped_sigma = sigma.clamp(0, 120);
         if let Some(cur) = self.inner.borrow().as_ref() {
-            if cur.uri == trimmed && cur.sigma == clamped_sigma {
+            if cur.uri == trimmed
+                && cur.sigma == clamped_sigma
+                && (!with_cairo || (cur.surface.is_some() && cur.sharp_surface.is_some()))
+            {
                 return false;
             }
         }
@@ -219,21 +232,31 @@ impl GlassBackdropCache {
             return false;
         };
 
-        let Some(sharp_surface) = rgba_to_cairo_surface(&rgba, w, h) else {
-            return false;
+        let sharp_surface = if with_cairo {
+            let Some(s) = rgba_to_cairo_surface(&rgba, w, h) else {
+                return false;
+            };
+            Some(s)
+        } else {
+            None
         };
 
-        // 3-pass separable box blur approximates Gaussian blur cleanly.
+        // 3-pass separable box blur reusing a single scratch buffer (eliminates 2× ~518 KiB allocs).
         let radius = ((clamped_sigma as f64 * 0.25).round() as usize).clamp(2, 18);
         if clamped_sigma > 0 {
-            box_blur_rgba(&mut rgba, w, h, radius);
-            box_blur_rgba(&mut rgba, w, h, radius);
-            box_blur_rgba(&mut rgba, w, h, (radius / 2).max(1));
+            let mut tmp = vec![0u8; rgba.len()];
+            box_blur_rgba_with_tmp(&mut rgba, &mut tmp, w, h, radius);
+            box_blur_rgba_with_tmp(&mut rgba, &mut tmp, w, h, radius);
+            box_blur_rgba_with_tmp(&mut rgba, &mut tmp, w, h, (radius / 2).max(1));
         }
 
-        // Convert RGBA -> Cairo ARGB32 (little-endian BGRA).
-        let Some(surface) = rgba_to_cairo_surface(&rgba, w, h) else {
-            return false;
+        let surface = if with_cairo {
+            let Some(s) = rgba_to_cairo_surface(&rgba, w, h) else {
+                return false;
+            };
+            Some(s)
+        } else {
+            None
         };
 
         let texture: gdk::Texture = gdk::MemoryTexture::new(
@@ -303,9 +326,13 @@ impl GlassBackdropCache {
         let ox = (mon_w - scaled_w) * 0.5 - screen_x;
         let oy = (mon_h - scaled_h) * 0.5 - screen_y;
 
+        let Some(surf) = wp.surface.as_ref() else {
+            let _ = cr.restore();
+            return;
+        };
         cr.translate(ox, oy);
         cr.scale(scale, scale);
-        let _ = cr.set_source_surface(&wp.surface, 0.0, 0.0);
+        let _ = cr.set_source_surface(surf, 0.0, 0.0);
         let pat = cr.source();
         pat.set_filter(cairo::Filter::Bilinear);
         let _ = cr.paint();
@@ -329,6 +356,9 @@ impl GlassBackdropCache {
         let Some(wp) = borrow.as_ref() else {
             return;
         };
+        let Some(surf) = wp.surface.as_ref() else {
+            return;
+        };
         if widget_w <= 0.5 || widget_h <= 0.5 || mon_w <= 1.0 || mon_h <= 1.0 {
             return;
         }
@@ -341,7 +371,7 @@ impl GlassBackdropCache {
 
         cr.translate(ox, oy);
         cr.scale(scale, scale);
-        let _ = cr.set_source_surface(&wp.surface, 0.0, 0.0);
+        let _ = cr.set_source_surface(surf, 0.0, 0.0);
         let pat = cr.source();
         pat.set_filter(cairo::Filter::Nearest);
         let _ = cr.paint();
@@ -380,9 +410,13 @@ impl GlassBackdropCache {
         let ox = (mon_w - scaled_w) * 0.5 - screen_x;
         let oy = (mon_h - scaled_h) * 0.5 - screen_y;
 
+        let Some(surf) = wp.surface.as_ref() else {
+            let _ = cr.restore();
+            return;
+        };
         cr.translate(ox, oy);
         cr.scale(scale, scale);
-        let _ = cr.set_source_surface(&wp.surface, 0.0, 0.0);
+        let _ = cr.set_source_surface(surf, 0.0, 0.0);
         let pat = cr.source();
         pat.set_filter(cairo::Filter::Bilinear);
         let _ = cr.paint();
@@ -429,9 +463,13 @@ impl GlassBackdropCache {
         cr.translate(ox, oy);
         cr.scale(scale, scale);
         let surf = if sharp {
-            &wp.sharp_surface
+            wp.sharp_surface.as_ref()
         } else {
-            &wp.surface
+            wp.surface.as_ref()
+        };
+        let Some(surf) = surf else {
+            let _ = cr.restore();
+            return false;
         };
         let _ = cr.set_source_surface(surf, 0.0, 0.0);
         let pat = cr.source();
@@ -488,8 +526,12 @@ impl GlassBackdropCache {
 
         cr.scale(1.0 / scale, 1.0 / scale);
         cr.translate(-card_x + ox, -card_y + oy);
+        let Some(surf) = wp.surface.as_ref() else {
+            let _ = cr.restore();
+            return false;
+        };
         cr.scale(wp_scale, wp_scale);
-        let _ = cr.set_source_surface(&wp.surface, 0.0, 0.0);
+        let _ = cr.set_source_surface(surf, 0.0, 0.0);
         let pat = cr.source();
         pat.set_filter(if nearest {
             cairo::Filter::Nearest
@@ -900,12 +942,11 @@ pub fn rounded_rect_path(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r:
     cr.close_path();
 }
 
-/// Separable O(W*H) horizontal + vertical box blur over packed RGBA8.
-fn box_blur_rgba(buf: &mut [u8], w: usize, h: usize, r: usize) {
+/// Separable O(W*H) horizontal + vertical box blur over packed RGBA8 reusing a caller-owned scratch buffer.
+fn box_blur_rgba_with_tmp(buf: &mut [u8], tmp: &mut [u8], w: usize, h: usize, r: usize) {
     if r == 0 || w < 2 || h < 2 {
         return;
     }
-    let mut tmp = vec![0u8; buf.len()];
     let diam = (2 * r + 1) as u32;
 
     // Horizontal pass.
@@ -1030,8 +1071,8 @@ mod tests {
         *cache.inner.borrow_mut() = Some(BlurredWallpaper {
             uri: "mem://test".to_string(),
             sigma: 12,
-            surface: blurred,
-            sharp_surface: sharp,
+            surface: Some(blurred),
+            sharp_surface: Some(sharp),
             texture,
             surf_w: 32,
             surf_h: 18,

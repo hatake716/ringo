@@ -14,7 +14,9 @@
 use chrono::{Datelike, Weekday};
 use cosmic_text::{Attrs, Buffer, Color as TextColor, FontSystem, Metrics, Shaping, SwashCache};
 use ringo_ipc::{AppearanceMode, OverviewMode, RectI32, WindowSnapshot, WorkspaceSnapshot};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -395,8 +397,8 @@ pub struct OverlayState {
     version: u64,
     raster_serial: u64,
     pam_tx: Option<Receiver<bool>>,
-    cached_surfaces: HashMap<String, (String, RasterSurface)>,
-    cached_overview_headers: HashMap<String, (String, RasterSurface)>,
+    cached_surfaces: HashMap<String, (u64, RasterSurface)>,
+    cached_overview_headers: HashMap<String, (u64, RasterSurface)>,
 }
 
 impl OverlayState {
@@ -502,6 +504,37 @@ impl OverlayState {
                 .is_some_and(|h| h.monitor_name == output_name)
     }
 
+    pub fn is_sole_focus_hint_for_output(&self, output_name: &str) -> bool {
+        !self.locked
+            && !self.overview_active
+            && !self.app_grid_active
+            && !self.switcher_active
+            && self.tile_preview_overlay.is_none()
+            && self.drag_layout_picker.is_none()
+            && self.snap_layout_modal.is_none()
+            && self.tiling_popup.is_none()
+            && self
+                .focus_hint
+                .as_ref()
+                .is_some_and(|h| h.monitor_name == output_name)
+    }
+
+    pub fn release_uploaded_rgba(&mut self, output_name: &str) {
+        if let Some((_, surf)) = self.cached_surfaces.get_mut(output_name) {
+            if !surf.rgba.is_empty() {
+                surf.rgba = Vec::new();
+            }
+        }
+    }
+
+    pub fn release_uploaded_overview_header_rgba(&mut self, output_name: &str) {
+        if let Some((_, surf)) = self.cached_overview_headers.get_mut(output_name) {
+            if !surf.rgba.is_empty() {
+                surf.rgba = Vec::new();
+            }
+        }
+    }
+
     pub fn remove_output(&mut self, output_name: &str) {
         self.cached_surfaces.remove(output_name);
         self.cached_overview_headers.remove(output_name);
@@ -586,6 +619,7 @@ impl OverlayState {
 
     /// Rasterizes the active overlay for `output_name` (translating global coordinates via `out_geo`).
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn ensure_rasterized(
         &mut self,
         output_name: &str,
@@ -598,84 +632,113 @@ impl OverlayState {
         font_sys: &mut FontSystem,
         swash: &mut SwashCache,
     ) -> Option<&RasterSurface> {
+        self.ensure_rasterized_with_uploaded(
+            output_name,
+            out_geo,
+            appearance,
+            workspaces,
+            active_ws,
+            windows,
+            accent_hex,
+            font_sys,
+            swash,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_rasterized_with_uploaded(
+        &mut self,
+        output_name: &str,
+        out_geo: RectI32,
+        appearance: AppearanceMode,
+        workspaces: &[WorkspaceSnapshot],
+        active_ws: usize,
+        windows: &[WindowSnapshot],
+        accent_hex: &str,
+        font_sys: &mut FontSystem,
+        swash: &mut SwashCache,
+        uploaded_version: Option<u64>,
+    ) -> Option<&RasterSurface> {
         let output_w = out_geo.width.max(0) as u32;
         let output_h = out_geo.height.max(0) as u32;
         if !self.has_active_for_output(output_name) || output_w == 0 || output_h == 0 {
             self.cached_surfaces.remove(output_name);
             return None;
         }
-        let lock_minute = if self.locked {
-            chrono::Local::now().format("%Y%m%d%H%M").to_string()
-        } else {
-            String::new()
-        };
-        let active_row = workspaces
-            .iter()
-            .find(|w| w.index == active_ws)
-            .map(|w| w.row)
-            .unwrap_or(0);
-        let ov_key = if self.overview_active {
-            let mut s = format!("|orow={active_row}|ows={active_ws}|ws=[");
-            for ws in workspaces {
-                s.push_str(&format!(
-                    "{}:{}:{}:{}:{}:{},",
-                    ws.index, ws.row, ws.col, ws.name, ws.is_fullscreen_space as u8, ws.window_count
-                ));
+        let sole_focus_hint = self.is_sole_focus_hint_for_output(output_name);
+        let mut hasher = DefaultHasher::new();
+        output_name.hash(&mut hasher);
+        output_w.hash(&mut hasher);
+        output_h.hash(&mut hasher);
+        out_geo.x.hash(&mut hasher);
+        out_geo.y.hash(&mut hasher);
+        std::mem::discriminant(&appearance).hash(&mut hasher);
+        accent_hex.hash(&mut hasher);
+        self.locked.hash(&mut hasher);
+        if self.locked {
+            let minute = chrono::Local::now().timestamp().div_euclid(60);
+            minute.hash(&mut hasher);
+            self.lock_error.hash(&mut hasher);
+            self.lock_password.len().hash(&mut hasher);
+        }
+        self.overview_active.hash(&mut hasher);
+        self.app_grid_active.hash(&mut hasher);
+        self.switcher_active.hash(&mut hasher);
+        if self.switcher_active {
+            self.switcher_index.hash(&mut hasher);
+        }
+        if self.app_grid_active {
+            self.app_grid_page.hash(&mut hasher);
+        }
+        if sole_focus_hint {
+            if let Some(fh) = &self.focus_hint {
+                fh.monitor_name.hash(&mut hasher);
+                fh.rect.x.hash(&mut hasher);
+                fh.rect.y.hash(&mut hasher);
+                fh.rect.width.hash(&mut hasher);
+                fh.rect.height.hash(&mut hasher);
+                fh.color.hash(&mut hasher);
+                fh.outline_size.hash(&mut hasher);
+                fh.border_radius.hash(&mut hasher);
             }
-            s.push_str("]|win=[");
+        } else {
+            self.version.hash(&mut hasher);
+        }
+        if self.overview_active {
+            active_ws.hash(&mut hasher);
+            for ws in workspaces {
+                ws.index.hash(&mut hasher);
+                ws.row.hash(&mut hasher);
+                ws.col.hash(&mut hasher);
+                ws.name.hash(&mut hasher);
+                ws.is_fullscreen_space.hash(&mut hasher);
+                ws.window_count.hash(&mut hasher);
+            }
             for win in windows {
                 if !win.minimized && !crate::wm::is_desktop_icons_window(&win.app_id) {
-                    s.push_str(&format!(
-                        "{}:{}:{}:{}x{}:{},",
-                        win.id,
-                        win.workspace,
-                        win.focused as u8,
-                        win.rect.width,
-                        win.rect.height,
-                        win.title.len()
-                    ));
+                    win.id.hash(&mut hasher);
+                    win.workspace.hash(&mut hasher);
+                    win.focused.hash(&mut hasher);
+                    win.rect.width.hash(&mut hasher);
+                    win.rect.height.hash(&mut hasher);
+                    win.title.len().hash(&mut hasher);
                 }
             }
-            s.push_str("]|drag=");
             if let Some(d) = self.overview_drag.as_ref().filter(|d| d.dragging) {
-                s.push_str(&format!("{}:{:?}", d.window_id, d.hovered_target));
-            } else {
-                s.push_str("none");
+                d.window_id.hash(&mut hasher);
+                format!("{:?}", d.hovered_target).hash(&mut hasher);
             }
             let grid_hover = match self.overview_hover {
                 Some(OverviewHoverTarget::AllCloseOverview) => None,
                 other => other,
             };
-            s.push_str(&format!("|hov={grid_hover:?}"));
-            s
-        } else {
-            String::new()
-        };
-        let key = format!(
-            "{}:{}x{}@{},{}:v{}:{:?}:{}:lock={}:{}:ov={}:ag={}:sw={}:si={}:err={:?}:pw={}{}",
-            output_name,
-            output_w,
-            output_h,
-            out_geo.x,
-            out_geo.y,
-            self.version,
-            appearance,
-            accent_hex,
-            self.locked,
-            lock_minute,
-            self.overview_active,
-            self.app_grid_active,
-            self.switcher_active,
-            self.switcher_index,
-            self.lock_error,
-            self.lock_password.len(),
-            ov_key
-        );
-        if self
-            .cached_surfaces
-            .get(output_name)
-            .is_some_and(|(k, _)| *k == key)
-        {
+            format!("{grid_hover:?}").hash(&mut hasher);
+        }
+        let key = hasher.finish();
+        if self.cached_surfaces.get(output_name).is_some_and(|(k, s)| {
+            *k == key && (!s.rgba.is_empty() || uploaded_version == Some(s.version))
+        }) {
             return self.cached_surfaces.get(output_name).map(|(_, s)| s);
         }
 
@@ -702,10 +765,10 @@ impl OverlayState {
         } else if self.switcher_active {
             draw_switcher(&mut pixmap, windows, self.switcher_index, accent, font_sys, swash);
         } else {
-            // Focus hint (drawn underneath previews/modals).
+            // Focus hint (drawn underneath previews/modals; full alpha when sole overlay for GPU fade).
             if let Some(fh) = &self.focus_hint {
                 if fh.monitor_name == output_name {
-                    draw_focus_hint(&mut pixmap, fh, out_geo);
+                    draw_focus_hint(&mut pixmap, fh, out_geo, sole_focus_hint);
                 }
             }
             // Tile preview (edge snap / adaptive Ctrl split / layout hover).
@@ -756,16 +819,46 @@ impl OverlayState {
         font_sys: &mut FontSystem,
         swash: &mut SwashCache,
     ) -> Option<&RasterSurface> {
+        self.ensure_overview_header_rasterized_with_uploaded(
+            output_name,
+            out_w,
+            appearance,
+            accent_hex,
+            font_sys,
+            swash,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_overview_header_rasterized_with_uploaded(
+        &mut self,
+        output_name: &str,
+        out_w: u32,
+        appearance: AppearanceMode,
+        accent_hex: &str,
+        font_sys: &mut FontSystem,
+        swash: &mut SwashCache,
+        uploaded_version: Option<u64>,
+    ) -> Option<&RasterSurface> {
         if !self.overview_active || out_w == 0 {
             self.cached_overview_headers.remove(output_name);
             return None;
         }
         let close_hov = self.overview_hover == Some(OverviewHoverTarget::AllCloseOverview);
-        let key = format!("{output_name}:{out_w}:{appearance:?}:{accent_hex}:close_hov={close_hov}");
+        let mut hasher = DefaultHasher::new();
+        output_name.hash(&mut hasher);
+        out_w.hash(&mut hasher);
+        std::mem::discriminant(&appearance).hash(&mut hasher);
+        accent_hex.hash(&mut hasher);
+        close_hov.hash(&mut hasher);
+        let key = hasher.finish();
         if self
             .cached_overview_headers
             .get(output_name)
-            .is_some_and(|(k, _)| *k == key)
+            .is_some_and(|(k, s)| {
+                *k == key && (!s.rgba.is_empty() || uploaded_version == Some(s.version))
+            })
         {
             return self.cached_overview_headers.get(output_name).map(|(_, s)| s);
         }
@@ -794,12 +887,13 @@ fn to_local(r: RectI32, out_geo: RectI32) -> (f32, f32, f32, f32) {
     )
 }
 
-fn draw_focus_hint(pixmap: &mut Pixmap, fh: &FocusHintOverlay, out_geo: RectI32) {
+fn draw_focus_hint(pixmap: &mut Pixmap, fh: &FocusHintOverlay, out_geo: RectI32, full_alpha: bool) {
     let s = fh.outline_size.max(1) as f32;
     let (x, y, w, h) = to_local(fh.rect, out_geo);
     if w <= 0.0 || h <= 0.0 {
         return;
     }
+    let alpha = if full_alpha { 255 } else { fh.alpha };
     draw_rounded_rect(
         pixmap,
         x - s * 0.5,
@@ -808,7 +902,7 @@ fn draw_focus_hint(pixmap: &mut Pixmap, fh: &FocusHintOverlay, out_geo: RectI32)
         h + s,
         (fh.border_radius.max(0) as f32).max(10.0),
         Color::from_rgba8(0, 0, 0, 0),
-        Some((Color::from_rgba8(fh.color[0], fh.color[1], fh.color[2], fh.alpha), s)),
+        Some((Color::from_rgba8(fh.color[0], fh.color[1], fh.color[2], alpha), s)),
     );
 }
 

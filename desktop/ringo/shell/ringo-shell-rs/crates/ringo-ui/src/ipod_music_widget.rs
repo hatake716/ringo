@@ -1417,6 +1417,7 @@ impl Drop for IpodHubLease {
         g.leases = g.leases.saturating_sub(1);
         if g.leases == 0 {
             g.running = false;
+            g.threads_started = false;
             g.cmd_tx = None;
             IPOD_HUB.wake.notify_all();
         }
@@ -1449,7 +1450,7 @@ fn bump_hub_revision(g: &mut HubShared) {
 pub fn register_widget_lease() -> IpodHubLease {
     let mut g = IPOD_HUB.state.lock().unwrap_or_else(|e| e.into_inner());
     g.leases += 1;
-    if g.test_override.is_none() && !g.threads_started {
+    if g.test_override.is_none() && (!g.threads_started || !g.running || g.cmd_tx.is_none()) {
         let (tx, rx) = mpsc::channel::<HubCommand>();
         g.running = true;
         g.threads_started = true;
@@ -1937,7 +1938,21 @@ fn cmd_thread_loop(rx: mpsc::Receiver<HubCommand>) {
                     }
                     match res {
                         Ok(tracks) => {
-                            g.snap.track_cache.insert((provider, id), tracks);
+                            let key = (provider, id);
+                            if g.snap.track_cache.len() >= 16
+                                && !g.snap.track_cache.contains_key(&key)
+                            {
+                                if let Some(evict) = g
+                                    .snap
+                                    .track_cache
+                                    .keys()
+                                    .find(|k| *k != &key)
+                                    .cloned()
+                                {
+                                    g.snap.track_cache.remove(&evict);
+                                }
+                            }
+                            g.snap.track_cache.insert(key, tracks);
                             bump_hub_revision(&mut g);
                             Ok(())
                         }
@@ -1970,9 +1985,21 @@ fn cmd_thread_loop(rx: mpsc::Receiver<HubCommand>) {
                     Ok(tracks) if !tracks.is_empty() => {
                         {
                             let mut g = IPOD_HUB.state.lock().unwrap_or_else(|e| e.into_inner());
-                            g.snap
-                                .track_cache
-                                .insert((provider.clone(), id.clone()), tracks.clone());
+                            let key = (provider.clone(), id.clone());
+                            if g.snap.track_cache.len() >= 16
+                                && !g.snap.track_cache.contains_key(&key)
+                            {
+                                if let Some(evict) = g
+                                    .snap
+                                    .track_cache
+                                    .keys()
+                                    .find(|k| *k != &key)
+                                    .cloned()
+                                {
+                                    g.snap.track_cache.remove(&evict);
+                                }
+                            }
+                            g.snap.track_cache.insert(key, tracks.clone());
                             bump_hub_revision(&mut g);
                         }
                         if let Some(shuf) = shuffle_override {
@@ -5664,7 +5691,10 @@ pub fn build_ipod_card_content(
             lease.take();
             return glib::ControlFlow::Break;
         };
-        if !card_c.is_mapped() {
+        if !card_c.is_mapped()
+            || crate::widgets::is_desktop_occluded()
+            || crate::sysinfo::is_screen_locked()
+        {
             return glib::ControlFlow::Continue;
         }
         tick_count = tick_count.wrapping_add(1);

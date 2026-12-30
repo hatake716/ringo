@@ -14,7 +14,7 @@ use smithay::input::pointer::{CursorIcon, CursorImageAttributes};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Transform};
 use smithay::wayland::compositor::with_states;
-use std::collections::HashMap;
+use ringo_ipc::BoundedLruCache;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform as SkTransform};
@@ -26,11 +26,11 @@ pub struct CachedCursor {
     pub hotspot: Point<i32, Logical>,
 }
 
-/// Strictly bounded per-output cursor texture cache (<= 48 entries across all named icons & scales).
+/// Strictly bounded per-output cursor texture cache (<= 48 entries, 1 MiB LRU).
 pub struct CursorCache {
     theme_dirs: Vec<PathBuf>,
     base_size: u32,
-    entries: HashMap<(CursorIcon, i32), CachedCursor>,
+    entries: BoundedLruCache<(CursorIcon, i32), CachedCursor>,
 }
 
 impl Default for CursorCache {
@@ -67,7 +67,7 @@ impl CursorCache {
         Self {
             theme_dirs,
             base_size,
-            entries: HashMap::new(),
+            entries: BoundedLruCache::new(48, 1024 * 1024),
         }
     }
 
@@ -80,14 +80,12 @@ impl CursorCache {
         let scale = scale_int.clamp(1, 3);
         let key = (icon, scale);
         if !self.entries.contains_key(&key) {
-            if self.entries.len() >= 48 {
-                self.entries.clear();
-            }
             let target_px = (self.base_size * scale as u32).clamp(16, 64);
             let loaded = self
                 .load_xcursor(icon, target_px, scale)
                 .unwrap_or_else(|| render_fallback_cursor(icon, target_px, scale));
-            self.entries.insert(key, loaded);
+            let est_bytes = (target_px as usize) * (target_px as usize) * 4;
+            self.entries.insert(key, loaded, est_bytes);
         }
         self.entries.get(&key).expect("cursor inserted")
     }

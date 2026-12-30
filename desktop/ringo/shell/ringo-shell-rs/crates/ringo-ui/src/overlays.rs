@@ -569,129 +569,142 @@ impl ControlCenter {
         });
         window.add_controller(key_ctrl);
 
-        // Live 500ms telemetry sync into Control Center tiles/sliders/Now Playing.
+        // Live 500ms telemetry sync into Control Center tiles/sliders/Now Playing,
+        // plus immediate sync on `map` so opening renders fresh values on frame 1.
+        let last_rev = Rc::new(Cell::new(u64::MAX));
+        let sync_telemetry: Rc<dyn Fn()> = {
+            let last_rev = Rc::clone(&last_rev);
+            Rc::new(move || {
+                let rev = sysinfo::telemetry_revision();
+                if rev != last_rev.get() {
+                    last_rev.set(rev);
+                    let t = sysinfo::snapshot();
+
+                    // Wi-Fi tile
+                    if t.wifi.connected {
+                        wifi_btn.add_css_class("active");
+                        wifi_sub.set_text(if t.wifi.ssid.is_empty() { "接続済み" } else { &t.wifi.ssid });
+                        wifi_img.set_icon_name(Some(if t.wifi.ssid == "有線LAN" {
+                            "network-wired-symbolic"
+                        } else {
+                            "network-wireless-signal-excellent-symbolic"
+                        }));
+                    } else if t.wifi.enabled {
+                        wifi_btn.add_css_class("active");
+                        wifi_sub.set_text("未接続");
+                        wifi_img.set_icon_name(Some("network-wireless-signal-none-symbolic"));
+                    } else {
+                        wifi_btn.remove_css_class("active");
+                        wifi_sub.set_text("オフ");
+                        wifi_img.set_icon_name(Some("network-wireless-offline-symbolic"));
+                    }
+
+                    // Bluetooth tile
+                    if t.bluetooth.powered {
+                        bt_btn.add_css_class("active");
+                        bt_img.set_icon_name(Some("bluetooth-active-symbolic"));
+                        if let Some(first) = t.bluetooth.connected_devices.first() {
+                            bt_sub.set_text(first);
+                        } else {
+                            bt_sub.set_text("オン");
+                        }
+                    } else {
+                        bt_btn.remove_css_class("active");
+                        bt_img.set_icon_name(Some("bluetooth-disabled-symbolic"));
+                        bt_sub.set_text(if t.bluetooth.available { "オフ" } else { "利用不可" });
+                    }
+
+                    // DND tile
+                    if t.dnd {
+                        dnd_btn.add_css_class("active");
+                        dnd_sub.set_text("オン");
+                    } else {
+                        dnd_btn.remove_css_class("active");
+                        dnd_sub.set_text("オフ");
+                    }
+
+                    // Night Shift tile
+                    if t.night_light {
+                        nl_btn.add_css_class("active");
+                        nl_sub.set_text("オン");
+                    } else {
+                        nl_btn.remove_css_class("active");
+                        nl_sub.set_text("オフ");
+                    }
+
+                    // Backlight slider inside Display section
+                    if let Some(br) = t.brightness {
+                        br_row.set_visible(true);
+                        br_sep.set_visible(true);
+                        br_syncing.set(true);
+                        br_scale.set_value(br);
+                        br_syncing.set(false);
+                    } else {
+                        br_row.set_visible(false);
+                        br_sep.set_visible(false);
+                    }
+
+                    // Output volume slider
+                    vol_syncing.set(true);
+                    vol_scale.set_value(t.audio_out.volume);
+                    vol_syncing.set(false);
+                    vol_pct.set_text(&if t.audio_out.muted {
+                        "消音".to_string()
+                    } else {
+                        format!("{}%", (t.audio_out.volume * 100.0).round() as i32)
+                    });
+                    vol_mute_btn.set_icon_name(if t.audio_out.muted || t.audio_out.volume <= 0.01 {
+                        "audio-volume-muted-symbolic"
+                    } else {
+                        "audio-volume-high-symbolic"
+                    });
+
+                    // Input microphone slider
+                    mic_syncing.set(true);
+                    mic_scale.set_value(t.audio_in.volume);
+                    mic_syncing.set(false);
+                    mic_pct.set_text(&if t.audio_in.muted {
+                        "消音".to_string()
+                    } else {
+                        format!("{}%", (t.audio_in.volume * 100.0).round() as i32)
+                    });
+                    mic_mute_btn.set_icon_name(if t.audio_in.muted {
+                        "microphone-sensitivity-muted-symbolic"
+                    } else {
+                        "audio-input-microphone-symbolic"
+                    });
+
+                    // Now Playing
+                    if t.media.has_track() {
+                        np_lbl.set_text(&t.media.title);
+                        np_sub.set_text(if t.media.artist.is_empty() { "再生中" } else { &t.media.artist });
+                    } else {
+                        np_lbl.set_text("再生中のメディアなし");
+                        np_sub.set_text("メディア");
+                    }
+                    play.set_icon_name(if t.media.playing {
+                        "media-playback-pause-symbolic"
+                    } else {
+                        "media-playback-start-symbolic"
+                    });
+                }
+            })
+        };
+        {
+            let sync_map = Rc::clone(&sync_telemetry);
+            window.connect_map(move |_| {
+                sync_map();
+            });
+        }
         let weak_win = window.downgrade();
-        let mut last_rev = u64::MAX;
         glib::timeout_add_local(Duration::from_millis(500), move || {
             let Some(w) = weak_win.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            let rev = sysinfo::telemetry_revision();
-            if !w.is_visible() && rev == last_rev {
+            if !w.is_visible() {
                 return glib::ControlFlow::Continue;
             }
-            if rev != last_rev {
-                last_rev = rev;
-                let t = sysinfo::snapshot();
-
-                // Wi-Fi tile
-                if t.wifi.connected {
-                    wifi_btn.add_css_class("active");
-                    wifi_sub.set_text(if t.wifi.ssid.is_empty() { "接続済み" } else { &t.wifi.ssid });
-                    wifi_img.set_icon_name(Some(if t.wifi.ssid == "有線LAN" {
-                        "network-wired-symbolic"
-                    } else {
-                        "network-wireless-signal-excellent-symbolic"
-                    }));
-                } else if t.wifi.enabled {
-                    wifi_btn.add_css_class("active");
-                    wifi_sub.set_text("未接続");
-                    wifi_img.set_icon_name(Some("network-wireless-signal-none-symbolic"));
-                } else {
-                    wifi_btn.remove_css_class("active");
-                    wifi_sub.set_text("オフ");
-                    wifi_img.set_icon_name(Some("network-wireless-offline-symbolic"));
-                }
-
-                // Bluetooth tile
-                if t.bluetooth.powered {
-                    bt_btn.add_css_class("active");
-                    bt_img.set_icon_name(Some("bluetooth-active-symbolic"));
-                    if let Some(first) = t.bluetooth.connected_devices.first() {
-                        bt_sub.set_text(first);
-                    } else {
-                        bt_sub.set_text("オン");
-                    }
-                } else {
-                    bt_btn.remove_css_class("active");
-                    bt_img.set_icon_name(Some("bluetooth-disabled-symbolic"));
-                    bt_sub.set_text(if t.bluetooth.available { "オフ" } else { "利用不可" });
-                }
-
-                // DND tile
-                if t.dnd {
-                    dnd_btn.add_css_class("active");
-                    dnd_sub.set_text("オン");
-                } else {
-                    dnd_btn.remove_css_class("active");
-                    dnd_sub.set_text("オフ");
-                }
-
-                // Night Shift tile
-                if t.night_light {
-                    nl_btn.add_css_class("active");
-                    nl_sub.set_text("オン");
-                } else {
-                    nl_btn.remove_css_class("active");
-                    nl_sub.set_text("オフ");
-                }
-
-                // Backlight slider inside Display section
-                if let Some(br) = t.brightness {
-                    br_row.set_visible(true);
-                    br_sep.set_visible(true);
-                    br_syncing.set(true);
-                    br_scale.set_value(br);
-                    br_syncing.set(false);
-                } else {
-                    br_row.set_visible(false);
-                    br_sep.set_visible(false);
-                }
-
-                // Output volume slider
-                vol_syncing.set(true);
-                vol_scale.set_value(t.audio_out.volume);
-                vol_syncing.set(false);
-                vol_pct.set_text(&if t.audio_out.muted {
-                    "消音".to_string()
-                } else {
-                    format!("{}%", (t.audio_out.volume * 100.0).round() as i32)
-                });
-                vol_mute_btn.set_icon_name(if t.audio_out.muted || t.audio_out.volume <= 0.01 {
-                    "audio-volume-muted-symbolic"
-                } else {
-                    "audio-volume-high-symbolic"
-                });
-
-                // Input microphone slider
-                mic_syncing.set(true);
-                mic_scale.set_value(t.audio_in.volume);
-                mic_syncing.set(false);
-                mic_pct.set_text(&if t.audio_in.muted {
-                    "消音".to_string()
-                } else {
-                    format!("{}%", (t.audio_in.volume * 100.0).round() as i32)
-                });
-                mic_mute_btn.set_icon_name(if t.audio_in.muted {
-                    "microphone-sensitivity-muted-symbolic"
-                } else {
-                    "audio-input-microphone-symbolic"
-                });
-
-                // Now Playing
-                if t.media.has_track() {
-                    np_lbl.set_text(&t.media.title);
-                    np_sub.set_text(if t.media.artist.is_empty() { "再生中" } else { &t.media.artist });
-                } else {
-                    np_lbl.set_text("再生中のメディアなし");
-                    np_sub.set_text("メディア");
-                }
-                play.set_icon_name(if t.media.playing {
-                    "media-playback-pause-symbolic"
-                } else {
-                    "media-playback-start-symbolic"
-                });
-            }
+            sync_telemetry();
             glib::ControlFlow::Continue
         });
 
@@ -851,6 +864,7 @@ pub struct NotificationCenter {
     banner_hide_source: Rc<RefCell<Option<glib::SourceId>>>,
     banner_hovered: Rc<Cell<bool>>,
     last_favorites: RefCell<Vec<String>>,
+    notif_dirty: Cell<bool>,
     calendar_store: CalendarStore,
 }
 
@@ -1128,6 +1142,7 @@ impl NotificationCenter {
             banner_hide_source,
             banner_hovered,
             last_favorites: RefCell::new(Vec::new()),
+            notif_dirty: Cell::new(false),
             calendar_store,
         };
 
@@ -1258,7 +1273,11 @@ impl NotificationCenter {
             }
             hist.push_front(item);
         }
-        self.rebuild();
+        if self.window.is_visible() {
+            self.rebuild();
+        } else {
+            self.notif_dirty.set(true);
+        }
         if show_banner {
             self.show_banner(&banner_item);
         }
@@ -1320,9 +1339,17 @@ impl NotificationCenter {
         *self.banner_hide_source.borrow_mut() = Some(src);
     }
 
+    fn rebuild_if_visible(&self) {
+        if self.window.is_visible() {
+            self.rebuild();
+        } else {
+            self.notif_dirty.set(true);
+        }
+    }
+
     pub fn remove(&self, id: u32) {
         self.history.borrow_mut().retain(|n| n.id != id);
-        self.rebuild();
+        self.rebuild_if_visible();
     }
 
     /// Dismisses the most recent notification and hides any active banner (`Super+,`).
@@ -1337,7 +1364,7 @@ impl NotificationCenter {
                 id: item.id,
                 reason: 2,
             });
-            self.rebuild();
+            self.rebuild_if_visible();
         }
     }
 
@@ -1354,7 +1381,7 @@ impl NotificationCenter {
                 reason: 2,
             });
         }
-        self.rebuild();
+        self.rebuild_if_visible();
     }
 
     #[allow(dead_code)]
@@ -1379,6 +1406,9 @@ impl NotificationCenter {
             }
             self.cal_slot
                 .append(&crate::calendar_widget::build_nc_calendar_card(&self.calendar_store));
+        }
+        if self.notif_dirty.replace(false) {
+            self.rebuild();
         }
         self.refresh_drawer_backdrop();
     }
@@ -1712,10 +1742,15 @@ impl OsdOverlay {
                 .or_else(|| ev.level.map(|l| format!("{}%", (l * 100.0).round() as i32)))
                 .unwrap_or_default()
         };
-        self.label.set_text(&text);
+        let changed_text = self.label.text().as_str() != text;
+        if changed_text {
+            self.label.set_text(&text);
+        }
         self.label.set_visible(!text.is_empty());
-        self.window.set_default_size(1, 1);
-        self.window.queue_resize();
+        if changed_text || !self.window.is_visible() {
+            self.window.set_default_size(1, 1);
+            self.window.queue_resize();
+        }
         self.window.set_visible(true);
         self.backdrop.queue_draw();
 
@@ -2340,9 +2375,9 @@ impl SystemDialog {
         if let Some(rt) = sysinfo::runtime() {
             rt.spawn(async move {
                 let res = async {
-                    let conn = zbus::Connection::session()
+                    let conn = sysinfo::session_connection()
                         .await
-                        .map_err(|e| e.to_string())?;
+                        .ok_or_else(|| "D-Bus session unavailable".to_string())?;
                     let reply = conn
                         .call_method(
                             Some("org.clipcat.clipcat"),
@@ -2420,7 +2455,7 @@ impl SystemDialog {
                                 btn.connect_clicked(move |_| {
                                     if let Some(rt) = sysinfo::runtime() {
                                         rt.spawn(async move {
-                                            if let Ok(conn) = zbus::Connection::session().await {
+                                            if let Some(conn) = sysinfo::session_connection().await {
                                                 let _ = conn
                                                     .call_method(
                                                         Some("org.clipcat.clipcat"),
@@ -2467,7 +2502,7 @@ impl SystemDialog {
         clear_btn.connect_clicked(move |_| {
             if let Some(rt) = sysinfo::runtime() {
                 rt.spawn(async move {
-                    if let Ok(conn) = zbus::Connection::session().await {
+                    if let Some(conn) = sysinfo::session_connection().await {
                         let _ = conn
                             .call_method(
                                 Some("org.clipcat.clipcat"),

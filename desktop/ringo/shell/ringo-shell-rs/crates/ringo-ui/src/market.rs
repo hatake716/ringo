@@ -857,7 +857,7 @@ struct HubState {
     active_widgets: usize,
     active_symbols: Vec<String>,
     quotes: HashMap<String, MarketQuote>,
-    fallback_5d: HashMap<String, (Instant, Vec<f64>)>,
+    fallback_5d: ringo_ipc::BoundedLruCache<String, (Instant, Vec<f64>)>,
     last_updated: Option<DateTime<Local>>,
     last_error: bool,
     fetching: bool,
@@ -872,7 +872,7 @@ impl Default for HubState {
             active_widgets: 0,
             active_symbols: Vec::new(),
             quotes: HashMap::new(),
-            fallback_5d: HashMap::new(),
+            fallback_5d: ringo_ipc::BoundedLruCache::new(32, 256 * 1024),
             last_updated: None,
             last_error: false,
             fetching: false,
@@ -994,10 +994,19 @@ fn poller_loop() {
                 st.force_refresh = false;
                 st.active_symbols.clone()
             } else {
-                let wait_secs = BACKOFF_STEPS_SECS
+                let base_wait = BACKOFF_STEPS_SECS
                     .get(st.backoff_idx)
                     .copied()
                     .unwrap_or(REALTIME_POLL_SECS);
+                let mult = ringo_ipc::PressureLevel::from_u8(
+                    crate::sysinfo::current_pressure_level_u8(),
+                )
+                .poll_multiplier() as u64;
+                let mut wait_secs = base_wait.saturating_mul(mult);
+                if crate::sysinfo::is_screen_locked() || crate::widgets::is_desktop_occluded() {
+                    wait_secs = wait_secs.saturating_mul(2);
+                }
+                wait_secs = wait_secs.min(300);
                 let (guard, timeout_res) = h
                     .cvar
                     .wait_timeout(st, Duration::from_secs(wait_secs))
@@ -1027,7 +1036,7 @@ fn poller_loop() {
             let mut need_5d_fetch = Vec::new();
             let mut cached_5d: HashMap<String, Vec<f64>> = HashMap::new();
             {
-                let st = h.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = h.state.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();
                 for sym in &short_series_syms {
                     if let Some((at, series)) = st.fallback_5d.get(sym) {
@@ -1050,7 +1059,8 @@ fn poller_loop() {
                 let now = Instant::now();
                 for sym in need_5d_fetch {
                     let series = fresh_5d.get(&sym).cloned().unwrap_or_default();
-                    st.fallback_5d.insert(sym.clone(), (now, series.clone()));
+                    let w_bytes = series.len() * std::mem::size_of::<f64>();
+                    st.fallback_5d.insert(sym.clone(), (now, series.clone()), w_bytes);
                     cached_5d.insert(sym, series);
                 }
             }

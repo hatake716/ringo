@@ -42,8 +42,26 @@ fn ensure_ime_poller() {
     if let Some(rt) = sysinfo::runtime() {
         rt.spawn(async move {
             let mut proxy: Option<zbus::Proxy<'static>> = None;
+            let mut backoff = ringo_ipc::AdaptiveInterval::new(600, 10_000);
+            let mut prev_ime = IME_ACTIVE.load(Ordering::Relaxed);
             loop {
-                if proxy.is_none() {
+                let changed = if let Some(ref p) = proxy {
+                    match p.call::<_, _, i32>("State", &()).await {
+                        Ok(state) => {
+                            let active = state == 2;
+                            IME_ACTIVE.store(active, Ordering::Relaxed);
+                            let diff = active != prev_ime;
+                            prev_ime = active;
+                            diff
+                        }
+                        Err(_) => {
+                            IME_ACTIVE.store(false, Ordering::Relaxed);
+                            proxy = None;
+                            prev_ime = false;
+                            false
+                        }
+                    }
+                } else {
                     if let Some(conn) = sysinfo::session_connection().await {
                         proxy = zbus::Proxy::new(
                             &conn,
@@ -54,19 +72,18 @@ fn ensure_ime_poller() {
                         .await
                         .ok();
                     }
+                    false
+                };
+                let pressure = ringo_ipc::PressureLevel::from_u8(
+                    sysinfo::current_pressure_level_u8(),
+                );
+                if changed {
+                    backoff.note_change();
+                } else {
+                    backoff.note_unchanged();
                 }
-                if let Some(ref p) = proxy {
-                    match p.call::<_, _, i32>("State", &()).await {
-                        Ok(state) => {
-                            IME_ACTIVE.store(state == 2, Ordering::Relaxed);
-                        }
-                        Err(_) => {
-                            IME_ACTIVE.store(false, Ordering::Relaxed);
-                            proxy = None;
-                        }
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                let sleep_dur = backoff.next_delay(pressure);
+                tokio::time::sleep(sleep_dur).await;
             }
         });
     }
@@ -868,10 +885,20 @@ impl PanelWindow {
         let mut last_bt_avail = false;
         let mut last_ime: Option<bool> = None;
 
-        glib::timeout_add_local(std::time::Duration::from_millis(400), move || {
+        let weak_win_timer = window.downgrade();
+        glib::timeout_add_local(std::time::Duration::from_millis(1000), move || {
             let Some(lbl) = weak_label.upgrade() else {
                 return glib::ControlFlow::Break;
             };
+            if weak_win_timer
+                .upgrade()
+                .is_some_and(|w| !w.is_visible())
+            {
+                return glib::ControlFlow::Continue;
+            }
+            if sysinfo::is_screen_locked() {
+                return glib::ControlFlow::Continue;
+            }
             let clock_text = format_clock_ja();
             if lbl.text().as_str() != clock_text {
                 lbl.set_text(&clock_text);
@@ -1532,6 +1559,36 @@ fn rebuild_top_bar_pills(
         return;
     }
     let active = active_idx.min(spaces.len() - 1);
+    {
+        let btns = buttons.borrow();
+        let can_update_in_place = btns.len() == spaces.len()
+            && btns.iter().zip(spaces.iter()).all(|(btn, item)| {
+                let want_tip = if item.is_fullscreen && !item.name.is_empty() {
+                    format!("{} へ切り替え", item.name)
+                } else {
+                    format!("デスクトップ {} へ切り替え", item.col + 1)
+                };
+                btn.tooltip_text().as_deref() == Some(want_tip.as_str())
+            });
+        if can_update_in_place {
+            for (i, btn) in btns.iter().enumerate() {
+                let is_active = i == active;
+                if is_active && !btn.has_css_class("active") {
+                    btn.add_css_class("active");
+                } else if !is_active && btn.has_css_class("active") {
+                    btn.remove_css_class("active");
+                }
+                if let Some(pill) = btn.child() {
+                    if is_active && !pill.has_css_class("active") {
+                        pill.add_css_class("active");
+                    } else if !is_active && pill.has_css_class("active") {
+                        pill.remove_css_class("active");
+                    }
+                }
+            }
+            return;
+        }
+    }
     while let Some(child) = spaces_box.first_child() {
         spaces_box.remove(&child);
     }

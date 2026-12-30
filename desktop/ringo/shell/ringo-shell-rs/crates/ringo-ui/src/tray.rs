@@ -362,13 +362,33 @@ fn open_tray_item_menu_or_activate(item: &TrayItem, pop: &gtk::Popover, is_conte
         return;
     };
 
-    let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<DbusMenuItem>, ()>>();
+    let weak_pop = pop.downgrade();
+    let bus_cb = item.bus_name.clone();
+    let obj_cb = item.object_path.clone();
+    let iface_cb = item.interface_name.clone();
+    let mpath_cb = menu_path;
     let bus = item.bus_name.clone();
-    let mpath = menu_path.clone();
+    let mpath = mpath_cb.clone();
     if let Some(rt) = sysinfo::runtime() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
             let res = fetch_dbusmenu_items(&bus, &mpath).await.ok_or(());
             let _ = tx.send(res);
+        });
+        glib::MainContext::default().spawn_local(async move {
+            let res = rx.await.unwrap_or(Err(()));
+            match res {
+                Ok(entries) if !entries.is_empty() => {
+                    if let Some(p) = weak_pop.upgrade() {
+                        let menu_box = build_dbusmenu_widget(&entries, &bus_cb, &mpath_cb, &p);
+                        p.set_child(Some(&menu_box));
+                        p.popup();
+                    }
+                }
+                _ => {
+                    trigger_sni_method(bus_cb, obj_cb, iface_cb, fallback_method);
+                }
+            }
         });
     } else {
         trigger_sni_method(
@@ -377,41 +397,7 @@ fn open_tray_item_menu_or_activate(item: &TrayItem, pop: &gtk::Popover, is_conte
             item.interface_name.clone(),
             fallback_method,
         );
-        return;
     }
-
-    let weak_pop = pop.downgrade();
-    let bus_cb = item.bus_name.clone();
-    let obj_cb = item.object_path.clone();
-    let iface_cb = item.interface_name.clone();
-    let mpath_cb = menu_path;
-    let mut ticks = 0u32;
-    glib::timeout_add_local(Duration::from_millis(8), move || {
-        ticks = ticks.saturating_add(1);
-        match rx.try_recv() {
-            Ok(Ok(entries)) if !entries.is_empty() => {
-                if let Some(p) = weak_pop.upgrade() {
-                    let menu_box = build_dbusmenu_widget(&entries, &bus_cb, &mpath_cb, &p);
-                    p.set_child(Some(&menu_box));
-                    p.popup();
-                }
-                glib::ControlFlow::Break
-            }
-            Ok(_) => {
-                trigger_sni_method(
-                    bus_cb.clone(),
-                    obj_cb.clone(),
-                    iface_cb.clone(),
-                    fallback_method,
-                );
-                glib::ControlFlow::Break
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) if ticks < 400 => {
-                glib::ControlFlow::Continue
-            }
-            Err(_) => glib::ControlFlow::Break,
-        }
-    });
 }
 
 fn build_dbusmenu_widget(
@@ -1712,12 +1698,15 @@ async fn run_sni_watcher() {
                     let _ = dbus_proxy.add_match_rule(b.build()).await;
                 }
             }
-            if let Ok(b) = zbus::MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .interface("org.freedesktop.DBus.Properties")
-                .and_then(|b| b.member("PropertiesChanged"))
-            {
-                let _ = dbus_proxy.add_match_rule(b.build()).await;
+            for prop_iface in [KDE_SNI_IFACE, FDO_SNI_IFACE] {
+                if let Ok(b) = zbus::MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .interface("org.freedesktop.DBus.Properties")
+                    .and_then(|b| b.member("PropertiesChanged"))
+                    .and_then(|b| b.arg(0, prop_iface))
+                {
+                    let _ = dbus_proxy.add_match_rule(b.build()).await;
+                }
             }
             if let Ok(b) = zbus::MatchRule::builder()
                 .msg_type(zbus::message::Type::Signal)
@@ -1729,6 +1718,7 @@ async fn run_sni_watcher() {
             }
         }
 
+        let in_flight = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<String>::new()));
         let mut stream = zbus::MessageStream::from(&*conn_sig);
         while let Some(Ok(msg)) = sysinfo::next_dbus_message(&mut stream).await {
             let hdr = msg.header();
@@ -1781,10 +1771,20 @@ async fn run_sni_watcher() {
                     .map(|i| (i.service.clone(), i.unique_name.clone(), i.object_path.clone()))
             });
             if let Some((svc, bus, obj)) = matched {
-                let c = Arc::clone(&conn_sig);
-                tokio::spawn(async move {
-                    refresh_existing_item(&c, &svc, &bus, &obj).await;
-                });
+                let should_spawn = in_flight
+                    .lock()
+                    .map(|mut set| set.insert(svc.clone()))
+                    .unwrap_or(false);
+                if should_spawn {
+                    let c = Arc::clone(&conn_sig);
+                    let inflight_cb = Arc::clone(&in_flight);
+                    tokio::spawn(async move {
+                        refresh_existing_item(&c, &svc, &bus, &obj).await;
+                        if let Ok(mut set) = inflight_cb.lock() {
+                            set.remove(&svc);
+                        }
+                    });
+                }
             }
         }
     });
@@ -1792,27 +1792,34 @@ async fn run_sni_watcher() {
     // Safety-net periodic prune in case any NameOwnerChanged signal was missed.
     let dbus_proxy = zbus::fdo::DBusProxy::new(&conn).await.ok();
     loop {
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
         let Some(ref proxy) = dbus_proxy else {
             continue;
         };
-        let current: Vec<TrayItem> = SHARED_TRAY
+        let current: Vec<(String, String)> = SHARED_TRAY
             .lock()
-            .map(|st| st.items.clone())
+            .map(|st| {
+                st.items
+                    .iter()
+                    .map(|item| {
+                        let target = if !item.unique_name.is_empty() {
+                            item.unique_name.clone()
+                        } else {
+                            item.bus_name.clone()
+                        };
+                        (item.service.clone(), target)
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         if current.is_empty() {
             continue;
         }
         let mut dead = Vec::new();
-        for item in &current {
-            let check_target = if !item.unique_name.is_empty() {
-                item.unique_name.as_str()
-            } else {
-                item.bus_name.as_str()
-            };
-            if let Ok(name) = zbus::names::BusName::try_from(check_target) {
+        for (service, check_target) in &current {
+            if let Ok(name) = zbus::names::BusName::try_from(check_target.as_str()) {
                 if matches!(proxy.name_has_owner(name).await, Ok(false)) {
-                    dead.push(item.service.clone());
+                    dead.push(service.clone());
                 }
             }
         }

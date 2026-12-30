@@ -184,6 +184,63 @@ fn matches_accel_list(mods: ModifiersState, sym: Keysym, list: &[String]) -> boo
     false
 }
 
+/// Pre-parsed tiling shortcut table to avoid allocating/parsing accelerator strings per keypress.
+#[derive(Debug, Clone, Default)]
+pub struct PrecompiledTilingBindings {
+    entries: Vec<(bool, bool, bool, bool, u32, TileAction)>,
+}
+
+impl PrecompiledTilingBindings {
+    pub fn from_settings(settings: &TilingSettings) -> Self {
+        let table: &[(&[String], TileAction)] = &[
+            (&settings.key_tile_left_half, TileAction::LeftHalf),
+            (&settings.key_tile_right_half, TileAction::RightHalf),
+            (&settings.key_tile_top_half, TileAction::TopHalf),
+            (&settings.key_tile_bottom_half, TileAction::BottomHalf),
+            (&settings.key_tile_topleft_quarter, TileAction::TopLeft),
+            (&settings.key_tile_topright_quarter, TileAction::TopRight),
+            (&settings.key_tile_bottomleft_quarter, TileAction::BottomLeft),
+            (&settings.key_tile_bottomright_quarter, TileAction::BottomRight),
+            (&settings.key_tile_maximize, TileAction::Maximize),
+            (&settings.key_tile_maximize_vertically, TileAction::MaximizeVertically),
+            (&settings.key_tile_maximize_horizontally, TileAction::MaximizeHorizontally),
+            (&settings.key_restore_window, TileAction::Restore),
+            (&settings.key_center_window, TileAction::Center),
+            (&settings.key_auto_tile, TileAction::AutoTile),
+            (&settings.key_toggle_tiling_popup, TileAction::ToggleTilingPopup),
+        ];
+        let mut entries = Vec::with_capacity(24);
+        for &(list, action) in table {
+            for spec in list {
+                if let Some((ctrl, alt, shift, super_key, target)) = parse_accelerator(spec) {
+                    entries.push((ctrl, alt, shift, super_key, target, action));
+                }
+            }
+        }
+        Self { entries }
+    }
+
+    pub fn match_key(&self, mods: ModifiersState, sym: Keysym) -> Option<TileAction> {
+        let raw = sym.raw();
+        let lower_raw = if (keysyms::KEY_A..=keysyms::KEY_Z).contains(&raw) {
+            raw + 32
+        } else {
+            raw
+        };
+        for &(ctrl, alt, shift, super_key, target, action) in &self.entries {
+            if (raw == target || lower_raw == target)
+                && mods.ctrl == ctrl
+                && mods.alt == alt
+                && mods.shift == shift
+                && mods.logo == super_key
+            {
+                return Some(action);
+            }
+        }
+        None
+    }
+}
+
 /// Matches user-configured Tile Assistant dconf shortcuts before falling back to standard keybindings.
 pub fn match_tiling_keybinding(
     mods: ModifiersState,
@@ -943,7 +1000,7 @@ pub(crate) fn process_keyboard_key(
                 }
                 if !shortcuts_inhibited {
                     if matched == KeyAction::None {
-                        if let Some(ta) = match_tiling_keybinding(*mods, sym, &st.tiling.settings) {
+                        if let Some(ta) = st.precompiled_tiling_keys.match_key(*mods, sym) {
                             matched = KeyAction::TileAction(ta);
                         }
                     }
@@ -2641,22 +2698,18 @@ fn update_pointer_focus_with_relative(
                 if let Some(session) = state.tiling.resize_session.clone() {
                     let (new_logical, partner_updates) = session.compute_step(dx, dy);
                     let wa = session.workarea;
-                    let settings = state.tiling.settings.clone();
-
-                    let mut apply_one = |wid: u64, logical: RectI32| {
-                        let actual = rect_add_gaps(logical, wa, &settings);
-                        if let Some(rw) = state.windows.iter().find(|w| w.id == wid).cloned() {
+                    let updates: Vec<(u64, RectI32, RectI32)> = std::iter::once((window_id, new_logical))
+                        .chain(partner_updates)
+                        .map(|(wid, logical)| (wid, rect_add_gaps(logical, wa, &state.tiling.settings), logical))
+                        .collect();
+                    for (wid, actual, logical) in updates {
+                        if let Some(rw) = state.ringo_window_by_id(wid).cloned() {
                             if let Ok(mut m) = rw.meta.lock() {
                                 m.tiled_rect = Some(logical);
                             }
                             rw.configure_rect(actual);
                             state.place_space_window(&rw, (actual.x, actual.y));
                         }
-                    };
-
-                    apply_one(window_id, new_logical);
-                    for (pid, prect) in partner_updates {
-                        apply_one(pid, prect);
                     }
                     state.needs_redraw = true;
                 } else if let Some(rw) = state.windows.iter().find(|w| w.id == window_id).cloned() {
@@ -2832,7 +2885,29 @@ fn update_pointer_focus_with_relative(
                     ptr.frame(state);
                 }
             }
-            state.needs_redraw = true;
+            let cur_out = state
+                .outputs
+                .iter()
+                .find(|o| {
+                    state
+                        .space
+                        .output_geometry(o)
+                        .is_some_and(|g| g.to_f64().contains(pos))
+                })
+                .map(|o| o.name());
+            match cur_out {
+                Some(name) => {
+                    state.mark_output_dirty(&name);
+                    if let Some(prev) = state.prev_pointer_output.replace(name.clone()) {
+                        if prev != name {
+                            state.mark_output_dirty(&prev);
+                        }
+                    }
+                }
+                None => {
+                    state.needs_redraw = true;
+                }
+            }
         }
     }
 }

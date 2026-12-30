@@ -258,6 +258,7 @@ impl smithay::xwayland::XwmHandler for RingoState {
                 .map_element(space_win, (client_x, client_y), !policy.skip_focus);
         }
         self.windows.push(rw);
+        self.rebuild_window_indices();
         self.reconcile_workspaces();
         if !is_desktop_icons && !policy.skip_focus {
             let is_transient = window.is_transient_for().is_some();
@@ -297,7 +298,8 @@ impl smithay::xwayland::XwmHandler for RingoState {
             } else {
                 WindowAnimKind::Map
             };
-            self.animations.start_window(id, kind, None);
+            self.animations
+                .start_window_on_output(id, kind, None, win_mon);
             self.focus_window(id);
         }
         self.snapshot_dirty = true;
@@ -481,7 +483,7 @@ impl smithay::xwayland::XwmHandler for RingoState {
                 if let Some(rw) = self.windows.iter().find(|w| w.as_x11() == Some(&window)).cloned() {
                     let new_ssd_h = rw.ssd_height();
                     let (prev_ssd_h, tiled, last_rect) = {
-                        let mut meta = rw.meta.lock().unwrap();
+                        let mut meta = rw.meta.lock().unwrap_or_else(|e| e.into_inner());
                         let prev = meta.applied_ssd_h;
                         meta.applied_ssd_h = new_ssd_h;
                         (prev, meta.tiled, meta.last_rect)

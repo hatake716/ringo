@@ -61,6 +61,7 @@ pub struct WindowMeta {
     pub ssd_enabled: bool,
     pub applied_ssd_h: i32,
     pub cached_steam_game_pid: Option<(u32, bool)>,
+    pub cached_pid: Option<u32>,
     pub launcher_origin: Option<LauncherOrigin>,
 }
 
@@ -88,6 +89,7 @@ impl WindowMeta {
             ssd_enabled: false,
             applied_ssd_h: 0,
             cached_steam_game_pid: None,
+            cached_pid: None,
             launcher_origin: None,
         }
     }
@@ -501,11 +503,20 @@ impl RingoWindow {
     }
 
     pub fn snapshot(&self, focused_id: Option<u64>, resolved_pid: Option<u32>) -> WindowSnapshot {
-        let meta = self.meta.lock().unwrap().clone();
+        let meta = self
+            .meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let app_id = self.app_id();
         let wm_class_instance = self.wm_class_instance();
         let title = self.title();
-        let pid = self.pid().or(resolved_pid);
+        let pid = meta.cached_pid.or_else(|| self.pid()).or(resolved_pid);
+        if pid.is_some() && meta.cached_pid.is_none() {
+            if let Ok(mut m) = self.meta.lock() {
+                m.cached_pid = pid;
+            }
+        }
         let class_steam = rules::is_steam_game_class(&app_id)
             || rules::is_steam_game_class(&wm_class_instance);
         let pid_steam = if !class_steam {

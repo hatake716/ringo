@@ -31,8 +31,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
+
+static DESKTOP_OCCLUDED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_desktop_occluded(occluded: bool) {
+    DESKTOP_OCCLUDED.store(occluded, Ordering::Relaxed);
+}
+
+pub fn is_desktop_occluded() -> bool {
+    DESKTOP_OCCLUDED.load(Ordering::Relaxed)
+}
 
 use crate::app_launcher_widget::{LAUNCHER_MIN_H, LAUNCHER_MIN_W};
 use crate::desktop::{DesktopManager, GpuRubberbandOverlay};
@@ -2993,14 +3004,22 @@ fn build_widget_card(
             let wr = rows.downgrade();
             let rs_bat = Rc::clone(&render_style);
             let mut last_rev = sysinfo::telemetry_revision();
+            let mut last_bat_state = sysinfo::snapshot().batteries;
             glib::timeout_add_seconds_local(5, move || {
                 let Some(r) = wr.upgrade() else {
                     return glib::ControlFlow::Break;
                 };
+                if is_desktop_occluded() || sysinfo::is_screen_locked() {
+                    return glib::ControlFlow::Continue;
+                }
                 let rev = sysinfo::telemetry_revision();
                 if rev != last_rev {
                     last_rev = rev;
-                    populate_battery_rows(&r, &rs_bat);
+                    let cur = sysinfo::snapshot().batteries;
+                    if cur != last_bat_state {
+                        last_bat_state = cur;
+                        populate_battery_rows(&r, &rs_bat);
+                    }
                 }
                 glib::ControlFlow::Continue
             });

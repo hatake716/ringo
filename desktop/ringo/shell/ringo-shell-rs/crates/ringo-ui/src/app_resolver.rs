@@ -786,13 +786,38 @@ pub fn resolve_verified_gicon(
 }
 
 const MAX_ICON_TEX_CACHE_ENTRIES: usize = 96;
+const MAX_ICON_TEX_CACHE_BYTES: usize = 12 * 1024 * 1024;
 static ICON_CACHE_GEN: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    static ICON_TEX_CACHE: RefCell<(String, HashMap<(String, i32), gdk::Texture>)> =
-        RefCell::new((String::new(), HashMap::new()));
+    static ICON_TEX_CACHE: RefCell<(String, ringo_ipc::BoundedLruCache<(String, i32), gdk::Texture>)> =
+        RefCell::new((
+            String::new(),
+            ringo_ipc::BoundedLruCache::new(MAX_ICON_TEX_CACHE_ENTRIES, MAX_ICON_TEX_CACHE_BYTES),
+        ));
     static FALLBACK_CAIRO_RENDERER: RefCell<Option<gtk::gsk::CairoRenderer>> =
         const { RefCell::new(None) };
+}
+
+/// Trims icon texture cache proportionally when system memory/CPU pressure escalates.
+pub fn trim_for_pressure(level: ringo_ipc::PressureLevel) {
+    match level {
+        ringo_ipc::PressureLevel::Normal => {}
+        ringo_ipc::PressureLevel::Elevated => {
+            ICON_TEX_CACHE.with(|cell| {
+                cell.borrow_mut()
+                    .1
+                    .trim_to(MAX_ICON_TEX_CACHE_ENTRIES / 2, MAX_ICON_TEX_CACHE_BYTES / 2);
+            });
+            trim_idle_caches();
+        }
+        ringo_ipc::PressureLevel::Critical => {
+            ICON_TEX_CACHE.with(|cell| {
+                cell.borrow_mut().1.trim_to(16, 2 * 1024 * 1024);
+            });
+            trim_idle_caches();
+        }
+    }
 }
 
 /// Monotonic counter incremented whenever the icon texture cache is explicitly invalidated.
@@ -888,15 +913,16 @@ fn lookup_cached_icon_texture(
     }
 
     let tex = build()?;
+    let est_bytes = (tex.width().max(1) as usize)
+        .saturating_mul(tex.height().max(1) as usize)
+        .saturating_mul(4);
     ICON_TEX_CACHE.with(|cell| {
         let mut guard = cell.borrow_mut();
         if guard.0 != theme_name {
             guard.0 = theme_name;
             guard.1.clear();
-        } else if guard.1.len() >= MAX_ICON_TEX_CACHE_ENTRIES {
-            guard.1.clear();
         }
-        guard.1.insert(key, tex.clone());
+        guard.1.insert(key, tex.clone(), est_bytes);
     });
     Some(tex)
 }
@@ -926,6 +952,24 @@ pub fn resolve_icon_texture(
         (hi, s, (hi * s).clamp(16, 256))
     };
 
+    let fast_key = rec
+        .map(|r| format!("d:{}:{}", r.desktop_id, r.icon.as_deref().unwrap_or("")))
+        .or_else(|| desktop_id_hint.map(|h| format!("h:{h}")))
+        .or_else(|| windows.first().map(|w| format!("w:{}", w.app_id)))
+        .unwrap_or_else(|| format!("f:{fallback_name}"));
+    let theme_name = active_icon_theme_name();
+    if let Some(hit) = ICON_TEX_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.0 != theme_name {
+            guard.0 = theme_name.clone();
+            guard.1.clear();
+            return None;
+        }
+        guard.1.get(&(fast_key.clone(), target_px)).cloned()
+    }) {
+        return Some(hit);
+    }
+
     let display = gdk::Display::default()?;
     let theme = gtk::IconTheme::for_display(&display);
     let gicon = resolve_verified_gicon(rec, desktop_id_hint, windows, Some(&theme));
@@ -936,7 +980,7 @@ pub fn resolve_icon_texture(
         None => format!("f:{fallback_name}"),
     };
 
-    lookup_cached_icon_texture(&cache_key, target_px, || {
+    let tex = lookup_cached_icon_texture(&cache_key, target_px, || {
         let paintable = match gicon.as_ref() {
             Some(ic) => theme.lookup_by_gicon(
                 ic,
@@ -955,7 +999,16 @@ pub fn resolve_icon_texture(
             ),
         };
         bake_paintable_to_texture(&paintable.upcast(), target_px, renderer)
-    })
+    })?;
+    if fast_key != cache_key {
+        ICON_TEX_CACHE.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if guard.0 == theme_name {
+                guard.1.insert((fast_key, target_px), tex.clone(), 64);
+            }
+        });
+    }
+    Some(tex)
 }
 
 /// Resolves and caches a named icon as a GPU-resident `gdk::Texture` (e.g. Trash icon refresh).

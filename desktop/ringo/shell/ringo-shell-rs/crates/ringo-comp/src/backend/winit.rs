@@ -83,11 +83,7 @@ pub fn run_winit(
             break;
         }
         state.tick();
-        if let Some(ipc) = &mut state.ipc {
-            for cmd in ipc.poll_io() {
-                state.apply_ipc_command(cmd);
-            }
-        }
+        state.poll_ipc_clients();
 
         if state.needs_redraw || !state.dirty_outputs.is_empty() || state.animations.is_animating() {
             state.needs_redraw = false;

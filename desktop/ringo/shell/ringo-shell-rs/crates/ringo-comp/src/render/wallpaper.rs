@@ -98,6 +98,47 @@ impl WallpaperManager {
         })
     }
 
+    pub fn target_max_size(&self) -> (u32, u32) {
+        self.target_max_size
+    }
+
+    pub fn last_uri(&self) -> &str {
+        &self.last_uri
+    }
+
+    pub fn install_predecoded(&mut self, wp: PredecodedWallpaper) -> bool {
+        if wp.uri.trim().is_empty() || wp.uri == self.last_uri {
+            return false;
+        }
+        self.generation += 1;
+        self.last_uri = wp.uri;
+        let top_luma = wp.top_luma;
+        let w = wp.width;
+        let h = wp.height;
+        let cap = wp.decoded_cap;
+        self.meta = Some(LoadedWallpaperMeta {
+            path: wp.path,
+            width: w,
+            height: h,
+            top_luma,
+            generation: self.generation,
+            decoded_cap: cap,
+        });
+        self.staged = Some(StagedWallpaperPixels {
+            width: w,
+            height: h,
+            rgba: wp.rgba,
+        });
+        trim_process_heap();
+        tracing::info!(
+            "loaded wallpaper {} ({w}x{h}, cap={}x{}, luma={top_luma:.3})",
+            self.last_uri,
+            cap.0,
+            cap.1
+        );
+        true
+    }
+
     pub fn clear(&mut self) {
         self.meta = None;
         self.staged = None;
@@ -132,48 +173,10 @@ impl WallpaperManager {
         if trimmed.is_empty() || trimmed == self.last_uri {
             return false;
         }
-        let path_str = if let Some(rest) = trimmed.strip_prefix("file://") {
-            percent_decode_path(rest)
-        } else {
-            trimmed.to_string()
-        };
-        let path = PathBuf::from(&path_str);
-        if !path.is_file() {
+        let Some(wp) = decode_wallpaper_uri(trimmed, self.target_max_size) else {
             return false;
-        }
-        let cap = self.target_max_size;
-        match decode_wallpaper_capped(&path, cap) {
-            Ok((w, h, raw)) => {
-                let top_luma = compute_top_band_luma(&raw, w, h, 32);
-                self.generation += 1;
-                self.last_uri = trimmed.to_string();
-                self.meta = Some(LoadedWallpaperMeta {
-                    path,
-                    width: w,
-                    height: h,
-                    top_luma,
-                    generation: self.generation,
-                    decoded_cap: cap,
-                });
-                self.staged = Some(StagedWallpaperPixels {
-                    width: w,
-                    height: h,
-                    rgba: raw,
-                });
-                trim_process_heap();
-                tracing::info!(
-                    "loaded wallpaper {} ({w}x{h}, cap={}x{}, luma={top_luma:.3})",
-                    self.last_uri,
-                    cap.0,
-                    cap.1
-                );
-                true
-            }
-            Err(err) => {
-                tracing::warn!("failed to decode wallpaper {}: {err}", path.display());
-                false
-            }
-        }
+        };
+        self.install_predecoded(wp)
     }
 
     /// Returns the staged CPU RGBA pixels (freeing them from `WallpaperManager`),
@@ -210,6 +213,52 @@ impl WallpaperManager {
 }
 
 /// Computes average sRGB relative luminance of the top `band_px` rows.
+/// Pre-decoded wallpaper payload produced on a worker thread.
+pub struct PredecodedWallpaper {
+    pub uri: String,
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub top_luma: f64,
+    pub decoded_cap: (u32, u32),
+    pub rgba: Vec<u8>,
+}
+
+/// Decodes a wallpaper URI off the compositor main thread.
+pub fn decode_wallpaper_uri(uri: &str, cap: (u32, u32)) -> Option<PredecodedWallpaper> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path_str = if let Some(rest) = trimmed.strip_prefix("file://") {
+        percent_decode_path(rest)
+    } else {
+        trimmed.to_string()
+    };
+    let path = PathBuf::from(&path_str);
+    if !path.is_file() {
+        return None;
+    }
+    match decode_wallpaper_capped(&path, cap) {
+        Ok((width, height, rgba)) => {
+            let top_luma = compute_top_band_luma(&rgba, width, height, 32);
+            Some(PredecodedWallpaper {
+                uri: trimmed.to_string(),
+                path,
+                width,
+                height,
+                top_luma,
+                decoded_cap: cap,
+                rgba,
+            })
+        }
+        Err(err) => {
+            tracing::warn!("failed to decode wallpaper {}: {err}", path.display());
+            None
+        }
+    }
+}
+
 pub fn compute_top_band_luma(rgba: &[u8], width: u32, height: u32, band_px: u32) -> f64 {
     if width == 0 || height == 0 {
         return 0.5;

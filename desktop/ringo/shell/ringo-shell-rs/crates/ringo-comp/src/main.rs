@@ -187,7 +187,11 @@ fn main() {
         let dh = DbusHandle::start(kind == BackendKind::Udev);
         state.dbus_tx = Some(dh.event_tx);
         state.dbus_signal_tx = Some(dh.signal_tx);
-        state.dbus_rx = Some(dh.rx);
+        let _ = event_loop.handle().insert_source(dh.rx, |event, _, state| {
+            if let smithay::reexports::calloop::channel::Event::Msg(ev) = event {
+                state.apply_dbus_event(ev);
+            }
+        });
         Some(dh.shared)
     } else {
         None
@@ -225,18 +229,27 @@ fn main() {
         )
         .expect("register Wayland display");
 
-    // Register IPC socket listener.
+    // Register IPC socket listener + dynamically register accepted client fds in calloop.
     if let Some(fd) = ipc_fd {
         let _ = register_ipc_listener(&event_loop.handle(), fd, |state: &mut RingoState| {
-            if let Some(ipc) = &mut state.ipc {
-                let accepted = ipc.accept_pending();
-                if !accepted.is_empty() {
-                    let snap = state.build_snapshot();
-                    if let Some(ipc) = &mut state.ipc {
-                        for id in accepted {
-                            ipc.send_to(id, &snap);
-                        }
+            let accepted = if let Some(ipc) = &mut state.ipc {
+                ipc.accept_pending()
+            } else {
+                Vec::new()
+            };
+            if !accepted.is_empty() {
+                let snap = state.build_snapshot_fresh_mem();
+                let handle = state.loop_handle.clone();
+                if let Some(ipc) = &mut state.ipc {
+                    for &id in &accepted {
+                        ipc.send_to(id, &snap);
                     }
+                    ipc.register_client_sources(&accepted, &handle, |st: &mut RingoState| {
+                        st.poll_ipc_clients();
+                    });
+                    ipc.sync_client_interests(&handle, |st: &mut RingoState| {
+                        st.poll_ipc_clients();
+                    });
                 }
             }
         });
@@ -265,7 +278,7 @@ fn main() {
     state.ui_supervisor = Some(ui_sup);
     if spawn_ui {
         let timer = smithay::reexports::calloop::timer::Timer::from_duration(
-            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(5),
         );
         let _ = event_loop.handle().insert_source(timer, |_, _, state| {
             state.reload_keybindings_if_changed();
@@ -273,7 +286,7 @@ fn main() {
                 sup.spawn_if_needed();
             }
             smithay::reexports::calloop::timer::TimeoutAction::ToDuration(
-                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(5),
             )
         });
     }
@@ -285,6 +298,7 @@ fn main() {
     };
 
     sd_notify("STOPPING=1");
+    state.flush_pending_brightness_save();
     state.emit_event(ringo_ipc::CompositorEvent::Shutdown);
     if let Some(sup) = &mut state.ui_supervisor {
         sup.terminate();

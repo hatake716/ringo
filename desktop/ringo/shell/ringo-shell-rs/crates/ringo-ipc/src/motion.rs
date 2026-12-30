@@ -234,18 +234,18 @@ pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
         return 1.0;
     }
 
-    let sample_x = |u: f32| -> f32 {
-        let inv = 1.0 - u;
-        3.0 * inv * inv * u * x1 + 3.0 * inv * u * u * x2 + u * u * u
-    };
-    let sample_dx = |u: f32| -> f32 {
-        let inv = 1.0 - u;
-        3.0 * inv * inv * x1 + 6.0 * inv * u * (x2 - x1) + 3.0 * u * u * (1.0 - x2)
-    };
-    let sample_y = |u: f32| -> f32 {
-        let inv = 1.0 - u;
-        3.0 * inv * inv * u * y1 + 3.0 * inv * u * u * y2 + u * u * u
-    };
+    // Precompute Horner-form cubic polynomial coefficients once (avoids repeated Bernstein expansion).
+    let cx = 3.0 * x1;
+    let bx = 3.0 * (x2 - x1) - cx;
+    let ax = 1.0 - cx - bx;
+
+    let cy = 3.0 * y1;
+    let by = 3.0 * (y2 - y1) - cy;
+    let ay = 1.0 - cy - by;
+
+    let sample_x = |u: f32| -> f32 { ((ax * u + bx) * u + cx) * u };
+    let sample_dx = |u: f32| -> f32 { (3.0 * ax * u + 2.0 * bx) * u + cx };
+    let sample_y = |u: f32| -> f32 { ((ay * u + by) * u + cy) * u };
 
     let mut lo = 0.0_f32;
     let mut hi = 1.0_f32;

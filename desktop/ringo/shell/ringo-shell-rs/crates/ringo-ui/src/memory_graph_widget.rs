@@ -1302,20 +1302,53 @@ fn resolve_agent_memory_bin() -> Option<PathBuf> {
 fn fetch_graph_json_via_cli() -> Result<ParsedGraphData, String> {
     let bin = resolve_agent_memory_bin()
         .ok_or_else(|| "agent-memory コマンドが見つかりません".to_string())?;
-    let out = Command::new(&bin)
+    let mut child = Command::new(&bin)
         .args(["graph", "--json"])
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("agent-memory 起動失敗: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout_h = child.stdout.take().map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_h = child.stderr.take().map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("agent-memory graph がタイムアウトしました (10s)".to_string());
+            }
+            Err(e) => return Err(format!("agent-memory 待機失敗: {e}")),
+        }
+    };
+    let stdout = stdout_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = stderr_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    if !status.success() {
+        let stderr_s = String::from_utf8_lossy(&stderr);
         return Err(format!(
             "agent-memory graph 終了コード {:?}: {}",
-            out.status.code(),
-            stderr.trim()
+            status.code(),
+            stderr_s.trim()
         ));
     }
-    parse_graph_json_bytes(&out.stdout)
+    parse_graph_json_bytes(&stdout)
 }
 
 // ---- Shared Multi-Widget / Multi-Monitor Hub ----
@@ -1466,6 +1499,8 @@ pub fn current_snapshot() -> Arc<GraphSnapshotData> {
     Arc::clone(&st.snapshot)
 }
 
+const MAX_RECALL_TAIL_BYTES: u64 = 512 * 1024;
+
 fn read_recall_tail(path: &Path, offset: &mut u64) -> Vec<RecallLogEvent> {
     let Ok(meta) = fs::metadata(path) else {
         *offset = 0;
@@ -1478,6 +1513,10 @@ fn read_recall_tail(path: &Path, offset: &mut u64) -> Vec<RecallLogEvent> {
     if len == *offset {
         return Vec::new();
     }
+    // Cap unread tail window to 512 KiB so bursts never allocate unbounded memory.
+    if len - *offset > MAX_RECALL_TAIL_BYTES {
+        *offset = len - MAX_RECALL_TAIL_BYTES;
+    }
     let Ok(mut f) = File::open(path) else {
         return Vec::new();
     };
@@ -1485,7 +1524,7 @@ fn read_recall_tail(path: &Path, offset: &mut u64) -> Vec<RecallLogEvent> {
         return Vec::new();
     }
     let mut buf = Vec::with_capacity((len - *offset).min(65536) as usize);
-    if f.read_to_end(&mut buf).is_err() || buf.is_empty() {
+    if f.take(MAX_RECALL_TAIL_BYTES).read_to_end(&mut buf).is_err() || buf.is_empty() {
         return Vec::new();
     }
     let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
@@ -1557,8 +1596,20 @@ fn worker_loop() {
             InotifyBatch::default()
         };
 
+        let pressure =
+            ringo_ipc::PressureLevel::from_u8(crate::sysinfo::current_pressure_level_u8());
+        let locked = crate::sysinfo::is_screen_locked();
+        let occluded = crate::widgets::is_desktop_occluded();
+        let skip_fallback_fp = locked || pressure == ringo_ipc::PressureLevel::Critical;
+        let fallback_interval = if occluded || pressure == ringo_ipc::PressureLevel::Elevated {
+            Duration::from_secs(12)
+        } else {
+            FALLBACK_POLL_INTERVAL
+        };
+
         // Fast-path recall.log check
-        let recall_events = if batch.any_recall || last_fp_poll.elapsed() >= FALLBACK_POLL_INTERVAL
+        let recall_events = if batch.any_recall
+            || (!skip_fallback_fp && last_fp_poll.elapsed() >= fallback_interval)
         {
             read_recall_tail(&paths.recall_log(), &mut recall_offset)
         } else {
@@ -1612,7 +1663,7 @@ fn worker_loop() {
 
         if batch.any_memory_change || unknown_recalled_doc {
             pending_since.get_or_insert_with(Instant::now);
-        } else if last_fp_poll.elapsed() >= FALLBACK_POLL_INTERVAL {
+        } else if !skip_fallback_fp && last_fp_poll.elapsed() >= fallback_interval {
             last_fp_poll = Instant::now();
             if let Some(ref mut w) = watcher {
                 w.sync_watches(&paths);
@@ -4456,6 +4507,9 @@ pub fn build_memory_graph_card_content(
             lease.take();
             return glib::ControlFlow::Break;
         };
+        if crate::sysinfo::is_screen_locked() || crate::widgets::is_desktop_occluded() {
+            return glib::ControlFlow::Continue;
+        }
         let hrev = hub_revision();
         let crev = memory_graph_config_revision();
         let rseq = current_camera_reset_seq(&wid_poll);

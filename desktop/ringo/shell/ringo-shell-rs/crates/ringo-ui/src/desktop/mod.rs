@@ -210,7 +210,7 @@ struct DesktopManagerInner {
     selected_ids: RefCell<HashSet<String>>,
     expanded_stacks: RefCell<HashSet<String>>,
     items_cache: RefCell<Vec<DesktopItem>>,
-    thumb_cache: RefCell<HashMap<(PathBuf, i64, i32), gdk::Texture>>,
+    thumb_cache: RefCell<ringo_ipc::BoundedLruCache<(PathBuf, i64, i32), gdk::Texture>>,
     menu_overlay: ContextMenuOverlay,
     view_options: ViewOptionsPanel,
     widget_editor: WidgetEditorOverlay,
@@ -318,7 +318,7 @@ impl DesktopManager {
             selected_ids: RefCell::new(HashSet::new()),
             expanded_stacks: RefCell::new(HashSet::new()),
             items_cache: RefCell::new(Vec::new()),
-            thumb_cache: RefCell::new(HashMap::new()),
+            thumb_cache: RefCell::new(ringo_ipc::BoundedLruCache::new(64, 8 * 1024 * 1024)),
             menu_overlay,
             view_options,
             widget_editor,
@@ -3961,12 +3961,25 @@ impl DesktopManager {
         box_root.upcast()
     }
 
+    pub fn trim_thumb_cache(&self, level: ringo_ipc::PressureLevel) {
+        let mut cache = self.inner.thumb_cache.borrow_mut();
+        match level {
+            ringo_ipc::PressureLevel::Normal => {}
+            ringo_ipc::PressureLevel::Elevated => {
+                cache.trim_to(32, 4 * 1024 * 1024);
+            }
+            ringo_ipc::PressureLevel::Critical => {
+                cache.trim_to(8, 1024 * 1024);
+            }
+        }
+    }
+
     fn make_icon_image(&self, item: &DesktopItem, settings: &DesktopViewSettings) -> gtk::Image {
         if settings.show_icon_preview && item.is_image_previewable() {
             if let Some(ref path) = item.path {
                 let key = (path.clone(), item.modified_secs, settings.icon_size_px);
-                if let Some(tex) = self.inner.thumb_cache.borrow().get(&key) {
-                    let img = gtk::Image::from_paintable(Some(tex));
+                if let Some(tex) = self.inner.thumb_cache.borrow_mut().get(&key).cloned() {
+                    let img = gtk::Image::from_paintable(Some(&tex));
                     img.set_pixel_size(settings.icon_size_px);
                     return img;
                 }
@@ -3977,13 +3990,13 @@ impl DesktopManager {
                     true,
                 ) {
                     let tex = gdk::Texture::for_pixbuf(&pb);
-                    {
-                        let mut cache = self.inner.thumb_cache.borrow_mut();
-                        if cache.len() >= 64 {
-                            cache.clear();
-                        }
-                        cache.insert(key, tex.clone());
-                    }
+                    let est_bytes = (tex.width().max(1) as usize)
+                        .saturating_mul(tex.height().max(1) as usize)
+                        .saturating_mul(4);
+                    self.inner
+                        .thumb_cache
+                        .borrow_mut()
+                        .insert(key, tex.clone(), est_bytes);
                     let img = gtk::Image::from_paintable(Some(&tex));
                     img.set_pixel_size(settings.icon_size_px);
                     return img;

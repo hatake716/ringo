@@ -17,7 +17,7 @@
 //! 7. `Layer::Bottom` & `Layer::Background` surfaces (`ding-daemon`, widgets)
 //! 8. Cached Wallpaper buffer (re-uploaded only when `wallpaper.generation` changes)
 
-use ringo_ipc::RectI32;
+use ringo_ipc::{compute_rounded_opaque_cross, OcclusionAccumulator, PressureLevel, RectI32};
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
@@ -28,9 +28,9 @@ use smithay::backend::renderer::element::texture::TextureRenderElement;
 use smithay::backend::renderer::element::utils::{
     Relocate, RelocateRenderElement, RescaleRenderElement,
 };
-use smithay::backend::renderer::element::{AsRenderElements, Element, Id, Kind};
-use smithay::backend::renderer::gles::element::TextureShaderElement;
-use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture, Uniform};
+use smithay::backend::renderer::element::{AsRenderElements, Element, Id, Kind, RenderElement};
+use smithay::backend::renderer::gles::{GlesError, GlesFrame, GlesRenderer, GlesTexProgram, GlesTexture, Uniform};
+use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions};
 use smithay::backend::renderer::{ContextId, ImportMem, Renderer, Texture};
 use smithay::desktop::{layer_map_for_output, PopupManager};
 use smithay::input::pointer::CursorImageStatus;
@@ -50,6 +50,198 @@ use crate::render::decorations::{DecorationCache, TitlebarKey, SSD_CORNER_RADIUS
 use crate::render::shaders::RingoShaders;
 use crate::state::RingoState;
 
+enum RingoShaderSource {
+    Surface {
+        el: WaylandSurfaceRenderElement<GlesRenderer>,
+        dst_loc: Point<f64, Physical>,
+        dst_size: Size<i32, Logical>,
+    },
+    Texture {
+        inner: TextureRenderElement<GlesTexture>,
+        texture: GlesTexture,
+    },
+}
+
+/// Zero-allocation, stable-`Id` shader render element replacing Smithay's `TextureShaderElement`.
+/// Preserves `OutputDamageTracker` identity and exact `CommitCounter`/partial surface damage across
+/// frames, avoids per-frame `Vec<Uniform>` heap allocations, and supplies Minkowski-inset opaque
+/// regions for rounded windows.
+pub struct RingoShaderElement {
+    id: Id,
+    source: RingoShaderSource,
+    program: GlesTexProgram,
+    uniforms: [Uniform<'static>; 8],
+    uniform_len: usize,
+    opaque_rects: [Option<Rectangle<i32, Physical>>; 2],
+}
+
+impl RingoShaderElement {
+    pub fn from_surface(
+        id: Id,
+        el: WaylandSurfaceRenderElement<GlesRenderer>,
+        dst_loc: Point<f64, Physical>,
+        dst_size: Size<i32, Logical>,
+        program: GlesTexProgram,
+        uniforms: [Uniform<'static>; 8],
+        uniform_len: usize,
+        opaque_rects: [Option<Rectangle<i32, Physical>>; 2],
+    ) -> Self {
+        Self {
+            id,
+            source: RingoShaderSource::Surface {
+                el,
+                dst_loc,
+                dst_size,
+            },
+            program,
+            uniforms,
+            uniform_len: uniform_len.min(8),
+            opaque_rects,
+        }
+    }
+
+    pub fn from_texture(
+        id: Id,
+        inner: TextureRenderElement<GlesTexture>,
+        texture: GlesTexture,
+        program: GlesTexProgram,
+        uniforms: [Uniform<'static>; 8],
+        uniform_len: usize,
+        opaque_rects: [Option<Rectangle<i32, Physical>>; 2],
+    ) -> Self {
+        Self {
+            id,
+            source: RingoShaderSource::Texture { inner, texture },
+            program,
+            uniforms,
+            uniform_len: uniform_len.min(8),
+            opaque_rects,
+        }
+    }
+}
+
+impl Element for RingoShaderElement {
+    fn id(&self) -> &Id {
+        &self.id
+    }
+
+    fn current_commit(&self) -> CommitCounter {
+        match &self.source {
+            RingoShaderSource::Surface { el, .. } => el.current_commit(),
+            RingoShaderSource::Texture { inner, .. } => inner.current_commit(),
+        }
+    }
+
+    fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        match &self.source {
+            RingoShaderSource::Surface {
+                dst_loc, dst_size, ..
+            } => Rectangle::new(
+                dst_loc.to_i32_round(),
+                dst_size.to_f64().to_physical_precise_round(scale),
+            ),
+            RingoShaderSource::Texture { inner, .. } => inner.geometry(scale),
+        }
+    }
+
+    fn transform(&self) -> Transform {
+        match &self.source {
+            RingoShaderSource::Surface { el, .. } => el.transform(),
+            RingoShaderSource::Texture { inner, .. } => inner.transform(),
+        }
+    }
+
+    fn src(&self) -> Rectangle<f64, BufferCoord> {
+        match &self.source {
+            RingoShaderSource::Surface { el, .. } => el.src(),
+            RingoShaderSource::Texture { inner, .. } => inner.src(),
+        }
+    }
+
+    fn damage_since(
+        &self,
+        scale: Scale<f64>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
+        match &self.source {
+            RingoShaderSource::Surface { el, .. } => {
+                let geo = self.geometry(scale);
+                if el.geometry(scale) == geo {
+                    el.damage_since(scale, commit)
+                } else {
+                    DamageSet::from_slice(&[Rectangle::from_size(geo.size)])
+                }
+            }
+            RingoShaderSource::Texture { inner, .. } => inner.damage_since(scale, commit),
+        }
+    }
+
+    fn opaque_regions(&self, _scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        let mut buf = [Rectangle::<i32, Physical>::default(); 2];
+        let mut len = 0;
+        for r in self.opaque_rects.into_iter().flatten() {
+            buf[len] = r;
+            len += 1;
+        }
+        if len == 0 {
+            OpaqueRegions::default()
+        } else {
+            OpaqueRegions::from_slice(&buf[..len])
+        }
+    }
+
+    fn alpha(&self) -> f32 {
+        match &self.source {
+            RingoShaderSource::Surface { el, .. } => el.alpha(),
+            RingoShaderSource::Texture { inner, .. } => inner.alpha(),
+        }
+    }
+
+    fn kind(&self) -> Kind {
+        match &self.source {
+            RingoShaderSource::Surface { el, .. } => el.kind(),
+            RingoShaderSource::Texture { inner, .. } => inner.kind(),
+        }
+    }
+
+    fn location(&self, scale: Scale<f64>) -> Point<i32, Physical> {
+        match &self.source {
+            RingoShaderSource::Surface { dst_loc, .. } => dst_loc.to_i32_round(),
+            RingoShaderSource::Texture { inner, .. } => inner.location(scale),
+        }
+    }
+}
+
+impl RenderElement<GlesRenderer> for RingoShaderElement {
+    fn draw(
+        &self,
+        frame: &mut GlesFrame<'_, '_>,
+        src: Rectangle<f64, BufferCoord>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+    ) -> Result<(), GlesError> {
+        let tex = match &self.source {
+            RingoShaderSource::Surface { el, .. } => match el.texture() {
+                WaylandSurfaceTexture::Texture(t) => t,
+                _ => return Ok(()),
+            },
+            RingoShaderSource::Texture { texture, .. } => texture,
+        };
+        frame.render_texture_from_to(
+            tex,
+            src,
+            dst,
+            damage,
+            opaque_regions,
+            self.transform(),
+            self.alpha(),
+            Some(&self.program),
+            &self.uniforms[..self.uniform_len],
+        )
+    }
+}
+
 render_elements! {
     pub RingoRenderElement<=GlesRenderer>;
     Surface=WaylandSurfaceRenderElement<GlesRenderer>,
@@ -59,8 +251,8 @@ render_elements! {
     Texture=TextureRenderElement<GlesTexture>,
     RescaledTexture=RescaleRenderElement<TextureRenderElement<GlesTexture>>,
     TransformedTexture=RelocateRenderElement<RescaleRenderElement<TextureRenderElement<GlesTexture>>>,
-    Shader=TextureShaderElement,
-    RescaledShader=RescaleRenderElement<TextureShaderElement>,
+    Shader=RingoShaderElement,
+    RescaledShader=RescaleRenderElement<RingoShaderElement>,
     Solid=SolidColorRenderElement,
     Memory=MemoryRenderBufferRenderElement<GlesRenderer>,
     RescaledMemory=RescaleRenderElement<MemoryRenderBufferRenderElement<GlesRenderer>>,
@@ -138,10 +330,16 @@ pub struct SceneBufferCache {
     overlay_tex: Option<UploadedOverlay>,
     overview_header_tex: Option<UploadedOverlay>,
     overview_scrim_buffers: HashMap<String, SolidColorBuffer>,
+    overview_scrim_params: HashMap<String, (Size<i32, Logical>, [f32; 4])>,
     overview_card_ids: Vec<Id>,
     overview_card_fallback_buffers: Vec<SolidColorBuffer>,
     output_geo_cache: HashMap<String, (u32, u32)>,
     dim_buffers: HashMap<String, SolidColorBuffer>,
+    dim_buffer_params: HashMap<String, (Size<i32, Logical>, [f32; 4])>,
+    window_shader_ids: HashMap<u64, (u64, Id)>,
+    window_snapshot_keys: HashMap<u64, (CommitCounter, RectI32)>,
+    popup_snapshot_keys: HashMap<u64, (CommitCounter, RectI32)>,
+    layer_snapshot_keys: HashMap<String, (CommitCounter, RectI32)>,
     live_windows: HashMap<u64, CachedSurfaceSnapshot>,
     closing_windows: HashMap<u64, CachedSurfaceSnapshot>,
     live_popups: HashMap<u64, CachedSurfaceSnapshot>,
@@ -179,10 +377,16 @@ impl SceneBufferCache {
             overlay_tex: None,
             overview_header_tex: None,
             overview_scrim_buffers: HashMap::new(),
+            overview_scrim_params: HashMap::new(),
             overview_card_ids: Vec::new(),
             overview_card_fallback_buffers: Vec::new(),
             output_geo_cache: HashMap::new(),
             dim_buffers: HashMap::new(),
+            dim_buffer_params: HashMap::new(),
+            window_shader_ids: HashMap::new(),
+            window_snapshot_keys: HashMap::new(),
+            popup_snapshot_keys: HashMap::new(),
+            layer_snapshot_keys: HashMap::new(),
             live_windows: HashMap::new(),
             closing_windows: HashMap::new(),
             live_popups: HashMap::new(),
@@ -643,17 +847,23 @@ fn push_magic_lamp_elements(
             None,
             Kind::Unspecified,
         );
-        let shader_el = TextureShaderElement::new(
+        let shader_el = RingoShaderElement::from_texture(
+            Id::new(),
             tex_el,
+            tex.clone(),
             shaders.magic_lamp.clone(),
-            vec![
+            [
                 Uniform::new("progress", p),
                 Uniform::new("win_rect", [win_x, win_y, win_w, win_h]),
                 Uniform::new("icon_rect", [icon_x, icon_y, icon_w, icon_h]),
                 Uniform::new("dst_rect", [dst_left, dst_top, dst_w, dst_h]),
                 Uniform::new("uv_rect", uv_rect),
                 Uniform::new("y_sign", y_sign),
+                Uniform::new("y_sign", y_sign),
+                Uniform::new("y_sign", y_sign),
             ],
+            6,
+            [None, None],
         );
         out.push(shader_el.into());
     }
@@ -1012,7 +1222,7 @@ pub fn compose_output_elements(
                             hovered_button: None,
                             square_top: is_maximized_flush,
                         };
-                        let buf = cache.decorations.get_or_rasterize(
+                        let buf_opt = cache.decorations.get_or_rasterize(
                             drag.window_id,
                             key,
                             &mut state.font_system,
@@ -1024,16 +1234,18 @@ pub fn compose_output_elements(
                         ))
                         .to_physical(scale);
                         let tb_size_log: Size<i32, Logical> = (outer_w.max(64), ssd_h).into();
-                        MemoryRenderBufferRenderElement::from_buffer(
-                            renderer,
-                            tb_loc_phys,
-                            buf,
-                            Some(alpha),
-                            None,
-                            Some(tb_size_log),
-                            Kind::Unspecified,
-                        )
-                        .ok()
+                        buf_opt.and_then(|buf| {
+                            MemoryRenderBufferRenderElement::from_buffer(
+                                renderer,
+                                tb_loc_phys,
+                                buf,
+                                Some(alpha),
+                                None,
+                                Some(tb_size_log),
+                                Kind::Unspecified,
+                            )
+                            .ok()
+                        })
                     } else {
                         None
                     };
@@ -1252,6 +1464,10 @@ pub fn compose_output_elements(
         })
         .collect();
 
+    let allow_occlusion = !in_overview && ws_transition.is_none();
+    let mut occlusion = OcclusionAccumulator::new();
+    let critical_pressure = state.pressure_governor.level() == PressureLevel::Critical;
+
     for (
         space_win,
         win_id,
@@ -1443,19 +1659,42 @@ pub fn compose_output_elements(
             20.0_f32
         };
 
+        // Skip windows wholly occluded by opaque windows above them.
+        if allow_occlusion
+            && win_anim.is_none()
+            && occlusion.is_occluded(outer_rect_rel)
+        {
+            continue;
+        }
+
         let raw_els: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
             space_win.render_elements(renderer, rel_phys, scale, tf.alpha.clamp(0.0, 1.0));
 
-        // Capture zero-copy Arc<GlesTexture> snapshot while un-animated/live so close anims are instant.
-        if let Some(snap) = snapshot_from_elements(
-            &raw_els,
-            scale,
-            content_rect_rel,
-            content_rect_rel,
-            final_corner_r,
-            is_csd,
-        ) {
-            cache.live_windows.insert(win_id, snap);
+        // Capture zero-copy Arc<GlesTexture> snapshot lazily by (CommitCounter, RectI32).
+        let keep_snap = !critical_pressure || state.focused_window_id == Some(win_id);
+        if keep_snap {
+            let snap_key = raw_els
+                .first()
+                .map(|el| (el.current_commit(), content_rect_rel));
+            let needs_snap = snap_key.is_some_and(|k| {
+                cache.window_snapshot_keys.get(&win_id).copied() != Some(k)
+                    || !cache.live_windows.contains_key(&win_id)
+            });
+            if needs_snap {
+                if let Some(snap) = snapshot_from_elements(
+                    &raw_els,
+                    scale,
+                    content_rect_rel,
+                    content_rect_rel,
+                    final_corner_r,
+                    is_csd,
+                ) {
+                    cache.live_windows.insert(win_id, snap);
+                    if let Some(k) = snap_key {
+                        cache.window_snapshot_keys.insert(win_id, k);
+                    }
+                }
+            }
         }
 
         // Prepare SSD titlebar element before pushing client surface so front-to-back order puts
@@ -1474,7 +1713,7 @@ pub fn compose_output_elements(
                     .map(|(_, b)| b),
                 square_top: is_maximized_flush,
             };
-            let buf = cache.decorations.get_or_rasterize(
+            let buf_opt = cache.decorations.get_or_rasterize(
                 win_id,
                 key,
                 &mut state.font_system,
@@ -1486,16 +1725,18 @@ pub fn compose_output_elements(
             ))
             .to_physical(scale);
             let tb_size_log: Size<i32, Logical> = (outer_w.max(64), ssd_h).into();
-            MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
-                tb_loc_phys,
-                buf,
-                Some(tf.alpha.clamp(0.0, 1.0)),
-                None,
-                Some(tb_size_log),
-                Kind::Unspecified,
-            )
-            .ok()
+            buf_opt.and_then(|buf| {
+                MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    tb_loc_phys,
+                    buf,
+                    Some(tf.alpha.clamp(0.0, 1.0)),
+                    None,
+                    Some(tb_size_log),
+                    Kind::Unspecified,
+                )
+                .ok()
+            })
         } else {
             None
         };
@@ -1510,6 +1751,22 @@ pub fn compose_output_elements(
             && tf.translate.1.abs() <= 0.25;
 
         let mut pushed_rounded = false;
+        let can_try_round = !skip_rounding
+            && is_identity_tf
+            && !(ssd_h > 0 && is_maximized_flush)
+            && raw_els.len() == 1;
+
+        // Evaluate occlusion from underlying surface BEFORE optionally moving `raw_els[0]` into `RingoShaderElement`.
+        let covers_content_for_occ = if allow_occlusion && is_identity_tf && win_anim.is_none() && tf.alpha >= 0.999 && raw_els.len() == 1 {
+            let opaque = raw_els[0].opaque_regions(scale);
+            let el_geo_phys = raw_els[0].geometry(scale);
+            opaque.iter().any(|r| {
+                r.size.w + 2 >= el_geo_phys.size.w && r.size.h + 2 >= el_geo_phys.size.h
+            })
+        } else {
+            false
+        };
+
         if !in_overview && ws_offset_x.abs() <= 0.1 && ws_offset_y.abs() <= 0.1 {
             if let Some(morph) = win_anim
                 .as_ref()
@@ -1534,32 +1791,81 @@ pub fn compose_output_elements(
                 }
             }
         }
-        if !pushed_rounded
-            && is_identity_tf
-            && !skip_rounding
-            && !(ssd_h > 0 && is_maximized_flush)
-            && raw_els.len() == 1
-        {
+        let mut raw_els_opt = Some(raw_els);
+        if !pushed_rounded && can_try_round {
             let border_color = match state.glass_config.appearance {
                 ringo_ipc::AppearanceMode::Light => [0.0_f32, 0.0, 0.0, 0.10],
                 ringo_ipc::AppearanceMode::Dark => [1.0_f32, 1.0, 1.0, 0.20],
             };
-            pushed_rounded = push_rounded_window_element(
-                renderer,
-                shaders,
-                &raw_els[0],
-                content_rect_rel,
-                final_corner_r,
-                border_color,
-                tf.alpha.clamp(0.0, 1.0),
-                ssd_h > 0,
-                scale,
-                &mut elements,
-            );
+            let mut uhash = DefaultHasher::new();
+            (content_rect_rel.x, content_rect_rel.y, content_rect_rel.width, content_rect_rel.height).hash(&mut uhash);
+            final_corner_r.to_bits().hash(&mut uhash);
+            for c in border_color {
+                c.to_bits().hash(&mut uhash);
+            }
+            (ssd_h > 0).hash(&mut uhash);
+            ((tf.alpha.clamp(0.0, 1.0) * 255.0).round() as u8).hash(&mut uhash);
+            let uniform_hash = uhash.finish();
+            let stable_id = match cache.window_shader_ids.get(&win_id) {
+                Some((prev_h, prev_id)) if *prev_h == uniform_hash => prev_id.clone(),
+                _ => {
+                    let next_id = Id::new();
+                    cache
+                        .window_shader_ids
+                        .insert(win_id, (uniform_hash, next_id.clone()));
+                    next_id
+                }
+            };
+            if let Some(el) = raw_els_opt.as_mut().and_then(Vec::pop) {
+                match push_rounded_window_element(
+                    shaders,
+                    stable_id,
+                    el,
+                    content_rect_rel,
+                    final_corner_r,
+                    border_color,
+                    tf.alpha.clamp(0.0, 1.0),
+                    ssd_h > 0,
+                    scale,
+                    &mut elements,
+                ) {
+                    Ok(()) => pushed_rounded = true,
+                    Err(el_back) => {
+                        raw_els_opt = Some(vec![el_back]);
+                    }
+                }
+            }
+        }
+
+        // Feed truly opaque front windows into the occlusion accumulator for culling below.
+        if covers_content_for_occ {
+            if pushed_rounded && final_corner_r > 0.5 {
+                let cross = compute_rounded_opaque_cross(
+                    content_rect_rel,
+                    final_corner_r,
+                    1.75,
+                    ssd_h > 0,
+                );
+                for bar in cross.into_iter().flatten() {
+                    occlusion.add(bar);
+                }
+            } else {
+                occlusion.add(content_rect_rel);
+            }
+            if ssd_h > 0 && !pushed_rounded {
+                occlusion.add(RectI32::new(
+                    outer_rect_rel.x,
+                    outer_rect_rel.y,
+                    outer_rect_rel.width,
+                    ssd_h,
+                ));
+            }
         }
 
         if !pushed_rounded {
-            push_transformed_surface_elements(raw_els, outer_rect_rel, tf, scale, &mut elements);
+            if let Some(remaining) = raw_els_opt {
+                push_transformed_surface_elements(remaining, outer_rect_rel, tf, scale, &mut elements);
+            }
         }
         if let Some(tb_el) = ssd_titlebar_el {
             push_transformed_memory_element(tb_el, outer_rect_rel, tf, scale, &mut elements);
@@ -1584,34 +1890,39 @@ pub fn compose_output_elements(
         .as_ref()
         .filter(|_| ov_p > 0.001)
         .map(|(_, _, cam)| (*cam, ov_p));
-    append_layer_elements(
-        state,
-        renderer,
-        output,
-        &out_name,
-        Layer::Bottom,
-        scale,
-        now,
-        desktop_overview_cam,
-        cache,
-        &mut seen_popups,
-        &mut seen_layers,
-        &mut elements,
-    );
-    append_layer_elements(
-        state,
-        renderer,
-        output,
-        &out_name,
-        Layer::Background,
-        scale,
-        now,
-        desktop_overview_cam,
-        cache,
-        &mut seen_popups,
-        &mut seen_layers,
-        &mut elements,
-    );
+    let out_rel_rect = RectI32::new(0, 0, out_geo.size.w, out_geo.size.h);
+    let full_occluded = allow_occlusion && occlusion.is_occluded(out_rel_rect);
+
+    if !full_occluded {
+        append_layer_elements(
+            state,
+            renderer,
+            output,
+            &out_name,
+            Layer::Bottom,
+            scale,
+            now,
+            desktop_overview_cam,
+            cache,
+            &mut seen_popups,
+            &mut seen_layers,
+            &mut elements,
+        );
+        append_layer_elements(
+            state,
+            renderer,
+            output,
+            &out_name,
+            Layer::Background,
+            scale,
+            now,
+            desktop_overview_cam,
+            cache,
+            &mut seen_popups,
+            &mut seen_layers,
+            &mut elements,
+        );
+    }
 
     // 7b & 7c. Ensure wallpaper GPU texture is ready, then push GPU per-card rounded miniature
     //          wallpapers and GPU backdrop scrim for 全体ビュー (drawn above full-screen wallpaper).
@@ -1635,13 +1946,21 @@ pub fn compose_output_elements(
     }
 
     // Prune stale live snapshots and cached SSD titlebars for surfaces no longer on this output.
-    cache.live_windows.retain(|id, _| seen_windows.contains(id));
+    cache.live_windows.retain(|id, _| {
+        seen_windows.contains(id) && (!critical_pressure || state.focused_window_id == Some(*id))
+    });
+    cache.window_snapshot_keys.retain(|id, _| seen_windows.contains(id));
+    cache.window_shader_ids.retain(|id, _| seen_windows.contains(id));
     cache.decorations.retain_windows(&seen_windows);
     cache.live_popups.retain(|id, _| seen_popups.contains(id));
+    cache.popup_snapshot_keys.retain(|id, _| seen_popups.contains(id));
     cache.live_layers.retain(|k, _| seen_layers.contains(k));
+    cache.layer_snapshot_keys.retain(|k, _| seen_layers.contains(k));
 
-    // 8. Cached GPU-shared Wallpaper texture.
-    append_wallpaper_element(state, renderer, out_w, out_h, scale, gpu_wallpaper, &mut elements);
+    // 8. Cached GPU-shared Wallpaper texture (skipped when fully occluded by opaque windows).
+    if !full_occluded {
+        append_wallpaper_element(state, renderer, out_w, out_h, scale, gpu_wallpaper, &mut elements);
+    }
 
     // 9. Per-output software brightness dimming overlay (zero cost at 100%).
     apply_output_brightness(state, &out_name, out_geo, scale, cache, &mut elements);
@@ -1668,7 +1987,11 @@ fn apply_output_brightness(
         .dim_buffers
         .entry(out_name.to_string())
         .or_insert_with(|| SolidColorBuffer::new(out_geo.size, color));
-    buf.update(out_geo.size, color);
+    let param = (out_geo.size, color);
+    if cache.dim_buffer_params.get(out_name).copied() != Some(param) {
+        buf.update(out_geo.size, color);
+        cache.dim_buffer_params.insert(out_name.to_string(), param);
+    }
     elements.insert(
         0,
         SolidColorRenderElement::from_buffer(buf, (0, 0), scale, 1.0, Kind::Unspecified).into(),
@@ -1752,8 +2075,19 @@ fn append_layer_elements(
                     pop_tf.alpha.clamp(0.0, 1.0),
                     Kind::Unspecified,
                 );
-            if let Some(snap) = snapshot_from_elements(&pop_els, scale, pop_bounds, pop_bounds, 12.0, true) {
-                cache.live_popups.insert(pop_key, snap);
+            let pop_key_snap = pop_els
+                .first()
+                .map(|el| (el.current_commit(), pop_bounds));
+            if pop_key_snap.is_some_and(|k| {
+                cache.popup_snapshot_keys.get(&pop_key).copied() != Some(k)
+                    || !cache.live_popups.contains_key(&pop_key)
+            }) {
+                if let Some(snap) = snapshot_from_elements(&pop_els, scale, pop_bounds, pop_bounds, 12.0, true) {
+                    cache.live_popups.insert(pop_key, snap);
+                    if let Some(k) = pop_key_snap {
+                        cache.popup_snapshot_keys.insert(pop_key, k);
+                    }
+                }
             }
             push_transformed_surface_elements(pop_els, pop_bounds, pop_tf, scale, out);
         }
@@ -1801,8 +2135,19 @@ fn append_layer_elements(
                 Kind::Unspecified,
             );
         if matches!(layer, Layer::Overlay | Layer::Top) {
-            if let Some(snap) = snapshot_from_elements(&ls_els, scale, layer_bounds, layer_bounds, 12.0, true) {
-                cache.live_layers.insert(layer_key, snap);
+            let ls_key_snap = ls_els
+                .first()
+                .map(|el| (el.current_commit(), layer_bounds));
+            if ls_key_snap.is_some_and(|k| {
+                cache.layer_snapshot_keys.get(&layer_key).copied() != Some(k)
+                    || !cache.live_layers.contains_key(&layer_key)
+            }) {
+                if let Some(snap) = snapshot_from_elements(&ls_els, scale, layer_bounds, layer_bounds, 12.0, true) {
+                    cache.live_layers.insert(layer_key.clone(), snap);
+                    if let Some(k) = ls_key_snap {
+                        cache.layer_snapshot_keys.insert(layer_key, k);
+                    }
+                }
             }
         }
         push_transformed_surface_elements(ls_els, layer_bounds, layer_tf, scale, out);
@@ -1880,13 +2225,19 @@ fn append_all_workspaces_chrome_elements(
         let accent = state.glass_config.accent_hex.clone();
         let appearance = state.glass_config.appearance;
 
-        if let Some(hdr) = state.overlays.ensure_overview_header_rasterized(
+        let uploaded_hdr_ver = cache
+            .overview_header_tex
+            .as_ref()
+            .filter(|t| t.context_id == ctx_id)
+            .map(|t| t.version);
+        if let Some(hdr) = state.overlays.ensure_overview_header_rasterized_with_uploaded(
             out_name,
             out_w,
             appearance,
             &accent,
             &mut state.font_system,
             &mut state.swash_cache,
+            uploaded_hdr_ver,
         ) {
             let need_upload = cache
                 .overview_header_tex
@@ -1904,6 +2255,7 @@ fn append_all_workspaces_chrome_elements(
                             width: hdr.width,
                             height: hdr.height,
                         });
+                        state.overlays.release_uploaded_overview_header_rgba(out_name);
                         uploaded_first_frame = true;
                     }
                     Err(err) => {
@@ -1913,7 +2265,12 @@ fn append_all_workspaces_chrome_elements(
             }
         }
 
-        if let Some(surf) = state.overlays.ensure_rasterized(
+        let uploaded_ov_ver = cache
+            .overlay_tex
+            .as_ref()
+            .filter(|t| t.context_id == ctx_id)
+            .map(|t| t.version);
+        if let Some(surf) = state.overlays.ensure_rasterized_with_uploaded(
             out_name,
             out_geo,
             appearance,
@@ -1923,6 +2280,7 @@ fn append_all_workspaces_chrome_elements(
             &accent,
             &mut state.font_system,
             &mut state.swash_cache,
+            uploaded_ov_ver,
         ) {
             let need_upload = cache
                 .overlay_tex
@@ -1940,6 +2298,7 @@ fn append_all_workspaces_chrome_elements(
                             width: surf.width,
                             height: surf.height,
                         });
+                        state.overlays.release_uploaded_rgba(out_name);
                         uploaded_first_frame = true;
                     }
                     Err(err) => {
@@ -2121,10 +2480,12 @@ fn append_all_workspaces_card_wallpapers_and_scrim(
             };
             let border_width = if is_active { 1.5 } else { 1.0 } / camera.zoom.max(1.0);
             let corner_radius = (13.5 * p_clamped) / camera.zoom.max(1.0);
-            let shader_el = TextureShaderElement::new(
+            let shader_el = RingoShaderElement::from_texture(
+                Id::new(),
                 tex_el,
+                wp.texture.clone(),
                 shaders.rounded_corner.clone(),
-                vec![
+                [
                     Uniform::new("geo_size", [card_w_i as f32, card_h_i as f32]),
                     Uniform::new("corner_radius", corner_radius),
                     Uniform::new("border_color", border_color),
@@ -2134,6 +2495,8 @@ fn append_all_workspaces_card_wallpapers_and_scrim(
                     Uniform::new("y_sign", y_sign),
                     Uniform::new("ssd_attached", 0.0_f32),
                 ],
+                8,
+                [None, None],
             );
             if use_zoom {
                 out.push(
@@ -2198,7 +2561,11 @@ fn append_all_workspaces_card_wallpapers_and_scrim(
             .overview_scrim_buffers
             .entry(out_name.to_string())
             .or_insert_with(|| SolidColorBuffer::new(scrim_size, scrim_color));
-        buf.update(scrim_size, scrim_color);
+        let param = (scrim_size, scrim_color);
+        if cache.overview_scrim_params.get(out_name).copied() != Some(param) {
+            buf.update(scrim_size, scrim_color);
+            cache.overview_scrim_params.insert(out_name.to_string(), param);
+        }
         out.push(
             SolidColorRenderElement::from_buffer(buf, (0, 0), scale, 1.0, Kind::Unspecified).into(),
         );
@@ -2239,7 +2606,12 @@ fn append_overlay_element(
         let accent = state.glass_config.accent_hex.clone();
         let appearance = state.glass_config.appearance;
 
-        if let Some(surf) = state.overlays.ensure_rasterized(
+        let uploaded_ov_ver = cache
+            .overlay_tex
+            .as_ref()
+            .filter(|t| t.context_id == ctx_id)
+            .map(|t| t.version);
+        if let Some(surf) = state.overlays.ensure_rasterized_with_uploaded(
             out_name,
             out_geo,
             appearance,
@@ -2249,6 +2621,7 @@ fn append_overlay_element(
             &accent,
             &mut state.font_system,
             &mut state.swash_cache,
+            uploaded_ov_ver,
         ) {
             let need_upload = cache
                 .overlay_tex
@@ -2266,6 +2639,7 @@ fn append_overlay_element(
                             width: surf.width,
                             height: surf.height,
                         });
+                        state.overlays.release_uploaded_rgba(out_name);
                     }
                     Err(err) => {
                         tracing::warn!("failed to upload overlay texture to GPU: {err}");
@@ -2279,7 +2653,17 @@ fn append_overlay_element(
         if tex.context_id != ctx_id {
             return;
         }
-        let alpha = overlay_alpha.clamp(0.0, 1.0);
+        let fh_gpu_alpha = if state.overlays.is_sole_focus_hint_for_output(out_name) {
+            state
+                .overlays
+                .focus_hint
+                .as_ref()
+                .map(|h| h.alpha as f32 / 255.0)
+                .unwrap_or(1.0)
+        } else {
+            1.0
+        };
+        let alpha = (overlay_alpha * fh_gpu_alpha).clamp(0.0, 1.0);
         if alpha <= 0.002 {
             return;
         }
@@ -2397,9 +2781,9 @@ fn append_wallpaper_element(
 /// continuous corners, `y_sign`/`uv_rect` normalization, and subtle 1px Light/Dark glass border.
 #[allow(clippy::too_many_arguments)]
 fn push_rounded_window_element(
-    renderer: &GlesRenderer,
     shaders: &RingoShaders,
-    el: &WaylandSurfaceRenderElement<GlesRenderer>,
+    stable_id: Id,
+    el: WaylandSurfaceRenderElement<GlesRenderer>,
     win_rect: RectI32,
     corner_radius: f32,
     border_color: [f32; 4],
@@ -2407,13 +2791,18 @@ fn push_rounded_window_element(
     ssd_attached: bool,
     scale: Scale<f64>,
     out: &mut Vec<RingoRenderElement>,
-) -> bool {
-    let WaylandSurfaceTexture::Texture(tex) = el.texture() else {
-        return false;
+) -> Result<(), WaylandSurfaceRenderElement<GlesRenderer>> {
+    let (tw, th, y_sign) = match el.texture() {
+        WaylandSurfaceTexture::Texture(tex) => {
+            let tex_sz = tex.size();
+            (
+                tex_sz.w.max(1) as f32,
+                tex_sz.h.max(1) as f32,
+                if tex.is_y_inverted() { -1.0_f32 } else { 1.0_f32 },
+            )
+        }
+        _ => return Err(el),
     };
-    let tex_sz = tex.size();
-    let tw = tex_sz.w.max(1) as f32;
-    let th = tex_sz.h.max(1) as f32;
     let src_buf = el.src();
     let uv_rect = [
         src_buf.loc.x as f32 / tw,
@@ -2421,34 +2810,43 @@ fn push_rounded_window_element(
         src_buf.size.w as f32 / tw,
         src_buf.size.h as f32 / th,
     ];
-    let y_sign = if tex.is_y_inverted() { -1.0_f32 } else { 1.0_f32 };
-    let buf_log = el.buffer_size();
-    let buf_scale = if buf_log.w > 0 {
-        (tex_sz.w / buf_log.w).max(1)
-    } else {
-        1
-    };
     let dst_loc_phys = Point::<f64, Logical>::from((win_rect.x as f64, win_rect.y as f64))
         .to_physical(scale);
     let dst_size_log: Size<i32, Logical> = (win_rect.width.max(1), win_rect.height.max(1)).into();
 
-    let tex_el = TextureRenderElement::from_static_texture(
-        el.id().clone(),
-        renderer.context_id(),
+    let mut opaque_rects = [None, None];
+    if alpha >= 0.999 && corner_radius > 0.5 {
+        let el_opaque = el.opaque_regions(scale);
+        let el_geo_phys = el.geometry(scale);
+        let covers = el_opaque.iter().any(|r| {
+            r.size.w + 2 >= el_geo_phys.size.w && r.size.h + 2 >= el_geo_phys.size.h
+        });
+        if covers {
+            let cross =
+                compute_rounded_opaque_cross(win_rect, corner_radius, 1.75, ssd_attached);
+            let mut idx = 0;
+            for bar in cross.into_iter().flatten() {
+                if idx < 2 {
+                    opaque_rects[idx] = Some(
+                        Rectangle::<f64, Logical>::new(
+                            ((bar.x - win_rect.x) as f64, (bar.y - win_rect.y) as f64).into(),
+                            (bar.width as f64, bar.height as f64).into(),
+                        )
+                        .to_physical_precise_round(scale),
+                    );
+                    idx += 1;
+                }
+            }
+        }
+    }
+
+    let shader_el = RingoShaderElement::from_surface(
+        stable_id,
+        el,
         dst_loc_phys,
-        tex.clone(),
-        buf_scale,
-        el.transform(),
-        Some(alpha),
-        Some(el.view().src),
-        Some(dst_size_log),
-        None,
-        Kind::Unspecified,
-    );
-    let shader_el = TextureShaderElement::new(
-        tex_el,
+        dst_size_log,
         shaders.rounded_corner.clone(),
-        vec![
+        [
             Uniform::new("geo_size", [win_rect.width.max(1) as f32, win_rect.height.max(1) as f32]),
             Uniform::new("corner_radius", corner_radius),
             Uniform::new("border_color", border_color),
@@ -2458,9 +2856,11 @@ fn push_rounded_window_element(
             Uniform::new("y_sign", y_sign),
             Uniform::new("ssd_attached", if ssd_attached { 1.0_f32 } else { 0.0_f32 }),
         ],
+        8,
+        opaque_rects,
     );
     out.push(shader_el.into());
-    true
+    Ok(())
 }
 
 /// Renders an actively opening window morphing out of an App Launcher icon using
@@ -2557,10 +2957,12 @@ fn push_launcher_morph_surface(
         None,
         Kind::Unspecified,
     );
-    let shader_el = TextureShaderElement::new(
+    let shader_el = RingoShaderElement::from_texture(
+        Id::new(),
         tex_el,
+        tex.clone(),
         shaders.rounded_corner.clone(),
-        vec![
+        [
             Uniform::new("geo_size", [dst_size_log.w as f32, dst_size_log.h as f32]),
             Uniform::new("corner_radius", corner_r),
             Uniform::new("border_color", border_color),
@@ -2570,6 +2972,8 @@ fn push_launcher_morph_surface(
             Uniform::new("y_sign", y_sign),
             Uniform::new("ssd_attached", if ssd_h > 0 { 1.0_f32 } else { 0.0_f32 }),
         ],
+        8,
+        [None, None],
     );
     out.push(shader_el.into());
     true
@@ -2643,10 +3047,12 @@ fn push_launcher_morph_snapshot(
         None,
         Kind::Unspecified,
     );
-    let shader_el = TextureShaderElement::new(
+    let shader_el = RingoShaderElement::from_texture(
+        Id::new(),
         tex_el,
+        part.texture.clone(),
         shaders.rounded_corner.clone(),
-        vec![
+        [
             Uniform::new("geo_size", [dst_size_log.w as f32, dst_size_log.h as f32]),
             Uniform::new("corner_radius", corner_r),
             Uniform::new("border_color", border_color),
@@ -2656,6 +3062,8 @@ fn push_launcher_morph_snapshot(
             Uniform::new("y_sign", y_sign),
             Uniform::new("ssd_attached", 0.0_f32),
         ],
+        8,
+        [None, None],
     );
     out.push(shader_el.into());
     true

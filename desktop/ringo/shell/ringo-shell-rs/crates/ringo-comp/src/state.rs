@@ -3,8 +3,8 @@
 use cosmic_text::{FontSystem, SwashCache};
 use ringo_ipc::{
     read_ringo_settings, AppearanceMode, CompositorCommand, CompositorEvent, GlassConfig,
-    MemoryStats, MonitorSnapshot, NotificationItem, OsdEvent, PowerAction, RectI32,
-    RingoSettingsSnapshot, ScreenshotMode, TiledState, WindowSnapshot,
+    MemoryStats, MonitorSnapshot, NotificationItem, OsdEvent, PowerAction, PressureGovernor,
+    PressureLevel, RectI32, RingoSettingsSnapshot, ScreenshotMode, TiledState, WindowSnapshot,
 };
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::renderer::element::RenderElementStates;
@@ -20,7 +20,7 @@ use smithay::input::pointer::CursorImageStatus;
 use smithay::input::{Seat, SeatState};
 use smithay::output::Output;
 use smithay::reexports::calloop::{LoopHandle, LoopSignal};
-use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason, GlobalId};
+use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason, GlobalId, ObjectId};
 use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{DisplayHandle, Resource};
@@ -61,7 +61,10 @@ use smithay::wayland::xdg_activation::XdgActivationState;
 use smithay::wayland::xwayland_shell::XWaylandShellState;
 use smithay::xwayland::{X11Surface, X11Wm};
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy)]
+struct RingoWindowIdTag(u64);
 
 use crate::ipc::IpcServer;
 use crate::render::{
@@ -504,10 +507,21 @@ pub struct RingoState {
 
     // IPC & D-Bus bridge
     pub ipc: Option<IpcServer>,
-    pub dbus_tx: Option<std::sync::mpsc::Sender<CompositorEvent>>,
-    pub dbus_signal_tx: Option<std::sync::mpsc::Sender<crate::dbus::DbusSignal>>,
-    pub dbus_rx: Option<std::sync::mpsc::Receiver<DbusToCompEvent>>,
+    pub dbus_tx: Option<tokio::sync::mpsc::UnboundedSender<CompositorEvent>>,
+    pub dbus_signal_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::dbus::DbusSignal>>,
+    pub screenshot_done_tx: Option<smithay::reexports::calloop::channel::Sender<std::path::PathBuf>>,
+    pub settings_reload_tx: Option<smithay::reexports::calloop::channel::Sender<(u64, AppearanceMode, RingoSettingsSnapshot, Option<crate::render::wallpaper::PredecodedWallpaper>)>>,
+    pub settings_reload_gen: u64,
     pub audio_tx: Option<std::sync::mpsc::Sender<crate::input::AudioControlRequest>>,
+    pub last_mem_stats: std::sync::Mutex<Option<(Instant, MemoryStats)>>,
+    pub last_activity_dbus_sent: std::sync::Mutex<Option<Instant>>,
+    pub last_lock_clock_minute: Option<i64>,
+    pub pressure_governor: PressureGovernor,
+    pub pending_brightness_save_at: Option<Instant>,
+    pub precompiled_tiling_keys: crate::input::PrecompiledTilingBindings,
+    pub window_id_to_index: HashMap<u64, usize>,
+    pub surface_id_to_window_id: HashMap<ObjectId, u64>,
+    pub prev_pointer_output: Option<String>,
     pub output_serials: HashMap<String, String>,
     pub pending_drm_mode_changes: Vec<(String, smithay::output::Mode)>,
     pub mru_windows: Vec<u64>,
@@ -607,6 +621,8 @@ impl RingoState {
         }
 
         let tiling = TilingManager::from_settings(settings.tiling.clone());
+        let precompiled_tiling_keys =
+            crate::input::PrecompiledTilingBindings::from_settings(&settings.tiling);
         let animations = AnimationManager::new(settings.enable_animations);
 
         Self {
@@ -712,8 +728,19 @@ impl RingoState {
             ipc,
             dbus_tx: None,
             dbus_signal_tx: None,
-            dbus_rx: None,
+            screenshot_done_tx: None,
+            settings_reload_tx: None,
+            settings_reload_gen: 0,
             audio_tx: None,
+            last_mem_stats: std::sync::Mutex::new(None),
+            last_activity_dbus_sent: std::sync::Mutex::new(None),
+            last_lock_clock_minute: None,
+            pressure_governor: PressureGovernor::new(),
+            pending_brightness_save_at: None,
+            precompiled_tiling_keys,
+            window_id_to_index: HashMap::new(),
+            surface_id_to_window_id: HashMap::new(),
+            prev_pointer_output: None,
             output_serials: HashMap::new(),
             pending_drm_mode_changes: Vec::new(),
             mru_windows: Vec::new(),
@@ -766,10 +793,246 @@ impl RingoState {
         }
     }
 
-    pub fn notify_user_activity(&self) {
-        if let Some(tx) = &self.dbus_signal_tx {
-            let _ = tx.send(crate::dbus::DbusSignal::UserActivity);
+    pub fn notify_user_activity(&mut self) {
+        self.idle_notifier_state.notify_activity(&self.seat);
+        let now = Instant::now();
+        let should_send = {
+            let mut last = self
+                .last_activity_dbus_sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if last.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1)) {
+                *last = Some(now);
+                true
+            } else {
+                false
+            }
+        };
+        if should_send {
+            if let Some(tx) = &self.dbus_signal_tx {
+                let _ = tx.send(crate::dbus::DbusSignal::UserActivity);
+            }
         }
+    }
+
+    pub fn screenshot_done_tx(&mut self) -> smithay::reexports::calloop::channel::Sender<std::path::PathBuf> {
+        if let Some(tx) = &self.screenshot_done_tx {
+            return tx.clone();
+        }
+        let (tx, rx) = smithay::reexports::calloop::channel::channel::<std::path::PathBuf>();
+        if let Err(err) = self.loop_handle.insert_source(rx, |event, _, state| {
+            if let smithay::reexports::calloop::channel::Event::Msg(saved) = event {
+                state.emit_screenshot_notification(&saved);
+            }
+        }) {
+            tracing::warn!("failed to register screenshot done channel: {err}");
+        }
+        self.screenshot_done_tx = Some(tx.clone());
+        tx
+    }
+
+    pub fn poll_ipc_clients(&mut self) {
+        let Some(mut ipc) = self.ipc.take() else {
+            return;
+        };
+        let cmds = ipc.poll_io_with_handle(&self.loop_handle, |st: &mut RingoState| {
+            st.poll_ipc_clients();
+        });
+        self.ipc = Some(ipc);
+        for cmd in cmds {
+            self.apply_ipc_command(cmd);
+        }
+    }
+
+    pub fn mark_output_dirty(&mut self, name: &str) {
+        if !name.is_empty() {
+            self.dirty_outputs.insert(name.to_string());
+        }
+    }
+
+    pub fn rebuild_window_indices(&mut self) {
+        self.window_id_to_index.clear();
+        self.surface_id_to_window_id.clear();
+        self.window_id_to_index.reserve(self.windows.len());
+        self.surface_id_to_window_id.reserve(self.windows.len());
+        for (idx, rw) in self.windows.iter().enumerate() {
+            self.window_id_to_index.insert(rw.id, idx);
+            if let Some(wl) = rw.as_wayland() {
+                wl.user_data().insert_if_missing(|| RingoWindowIdTag(rw.id));
+                if let Some(surf) = wl.wl_surface() {
+                    self.surface_id_to_window_id.insert(surf.id(), rw.id);
+                }
+            } else if let Some(elem) = self.space.elements().find(|e| rw.matches_space_window(e)) {
+                elem.user_data().insert_if_missing(|| RingoWindowIdTag(rw.id));
+                if let Some(surf) = elem.wl_surface() {
+                    self.surface_id_to_window_id.insert(surf.id(), rw.id);
+                }
+            }
+        }
+    }
+
+    pub fn ringo_window_by_id(&self, id: u64) -> Option<&RingoWindow> {
+        if let Some(&idx) = self.window_id_to_index.get(&id) {
+            if let Some(rw) = self.windows.get(idx) {
+                if rw.id == id {
+                    return Some(rw);
+                }
+            }
+        }
+        self.windows.iter().find(|w| w.id == id)
+    }
+
+    pub fn ringo_window_by_surface(&self, surface: &WlSurface) -> Option<&RingoWindow> {
+        if let Some(&id) = self.surface_id_to_window_id.get(&surface.id()) {
+            if let Some(rw) = self.ringo_window_by_id(id) {
+                if rw.wl_surface().as_ref() == Some(surface) {
+                    return Some(rw);
+                }
+            }
+        }
+        self.windows.iter().find(|w| w.wl_surface().as_ref() == Some(surface))
+    }
+
+    pub fn flush_pending_brightness_save(&mut self) {
+        if self.pending_brightness_save_at.take().is_some() {
+            save_brightness_state(&BrightnessStateFile {
+                global: self.global_brightness,
+                outputs: self.output_brightness.clone(),
+            });
+        }
+    }
+
+    pub fn update_pressure_level(&mut self, overrun_ratio: f32) {
+        let prev = self.pressure_governor.level();
+        if let Some(next) = self.pressure_governor.update(overrun_ratio) {
+            if next > prev && matches!(next, PressureLevel::Elevated | PressureLevel::Critical) {
+                self.swash_cache = SwashCache::new();
+                tracing::debug!("pressure escalated {:?} -> {:?}, trimmed swash cache", prev, next);
+            }
+        }
+    }
+
+    pub fn apply_loaded_settings(
+        &mut self,
+        gen: u64,
+        appearance: AppearanceMode,
+        new_settings: RingoSettingsSnapshot,
+        predecoded_wp: Option<crate::render::wallpaper::PredecodedWallpaper>,
+    ) {
+        if gen != self.settings_reload_gen {
+            return;
+        }
+        let was_tiling_mode = self.tiling.settings.tiling_window_mode;
+        let old_xkb_layout = self.settings.xkb_layout.clone();
+        let old_xkb_model = self.settings.xkb_model.clone();
+        let old_touchpad = self.settings.touchpad.clone();
+        let old_mouse = self.settings.mouse.clone();
+        self.settings = new_settings;
+        if self.settings.touchpad != old_touchpad || self.settings.mouse != old_mouse {
+            self.reapply_libinput_settings();
+        }
+        self.tiling.update_settings(self.settings.tiling.clone());
+        self.precompiled_tiling_keys =
+            crate::input::PrecompiledTilingBindings::from_settings(&self.settings.tiling);
+        self.animations.enabled = self.settings.enable_animations;
+        if !was_tiling_mode && self.tiling.settings.tiling_window_mode {
+            self.tiling.popup = None;
+            self.retile_all_active_outputs();
+        }
+        if self.settings.xkb_layout != old_xkb_layout
+            || self.settings.xkb_model != old_xkb_model
+        {
+            let new_layout = self.settings.xkb_layout.clone();
+            let new_model = self.settings.xkb_model.clone();
+            if let Some(kb) = self.seat.get_keyboard() {
+                let xkb_config = smithay::input::keyboard::XkbConfig {
+                    layout: &new_layout,
+                    model: &new_model,
+                    ..Default::default()
+                };
+                match kb.set_xkb_config(self, xkb_config) {
+                    Ok(()) => tracing::info!(
+                        "updated keyboard layout to {new_layout} (model {new_model})"
+                    ),
+                    Err(err) => tracing::warn!(
+                        "failed to update keyboard layout to {new_layout}/{new_model}: {err}"
+                    ),
+                }
+            }
+        }
+        if self.glass_config.appearance == appearance {
+            if let Some(wp) = predecoded_wp {
+                self.wallpaper.install_predecoded(wp);
+            }
+        }
+        self.overlays.bump();
+        self.snapshot_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    fn settings_reload_tx(
+        &mut self,
+    ) -> smithay::reexports::calloop::channel::Sender<(
+        u64,
+        AppearanceMode,
+        RingoSettingsSnapshot,
+        Option<crate::render::wallpaper::PredecodedWallpaper>,
+    )> {
+        if let Some(tx) = &self.settings_reload_tx {
+            return tx.clone();
+        }
+        let (tx, rx) = smithay::reexports::calloop::channel::channel();
+        if let Err(err) = self.loop_handle.insert_source(rx, |event, _, state| {
+            if let smithay::reexports::calloop::channel::Event::Msg((gen, app, settings, wp)) = event {
+                state.apply_loaded_settings(gen, app, settings, wp);
+            }
+        }) {
+            tracing::warn!("failed to register settings reload channel: {err}");
+        }
+        self.settings_reload_tx = Some(tx.clone());
+        tx
+    }
+
+    pub fn next_housekeeping_deadline(&self, now: Instant) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |t: Instant| {
+            earliest = Some(match earliest {
+                Some(prev) => prev.min(t),
+                None => t,
+            });
+        };
+        if let Some(t) = self.pending_brightness_save_at {
+            consider(t);
+        }
+        for &(_, deadline) in &self.pending_global_removals {
+            consider(deadline);
+        }
+        if let Some(drag) = &self.tiling.drag {
+            if let Some(deadline) = drag.monitor_grace_until {
+                consider(deadline);
+            }
+            if let Some(started) = drag.top_edge_hold_started {
+                if !drag.top_edge_toggled && !drag.picker_visible {
+                    consider(started + Duration::from_millis(self.tiling.settings.toggle_maximize_tophalf_timer_ms));
+                }
+            }
+        }
+        if let Some((_, started)) = self.tiling.focus_hint_flash {
+            if self.tiling.settings.focus_hint == 1 || self.tiling.settings.focus_hint == 2 {
+                let end = started + Duration::from_millis(360);
+                if end > now {
+                    consider((now + Duration::from_millis(16)).min(end));
+                } else {
+                    consider(now);
+                }
+            }
+        }
+        if self.overlays.locked {
+            let secs_into_min = chrono::Utc::now().timestamp().rem_euclid(60) as u64;
+            let wait_secs = (60 - secs_into_min).max(1);
+            consider(now + Duration::from_secs(wait_secs));
+        }
+        earliest
     }
 
     pub fn set_output_serial(&mut self, name: &str, serial: String) {
@@ -1196,7 +1459,12 @@ impl RingoState {
                     }
                     let mon = rw.meta.lock().map(|m| m.monitor.clone()).ok();
                     let target = self.dock_rect_for_monitor(&rw.app_id(), mon.as_deref());
-                    self.animations.start_window(id, WindowAnimKind::Unminimize, target);
+                    self.animations.start_window_on_output(
+                        id,
+                        WindowAnimKind::Unminimize,
+                        target,
+                        mon.unwrap_or_default(),
+                    );
                     last_restored = Some(id);
                 }
             }
@@ -1225,7 +1493,12 @@ impl RingoState {
                     m.minimized = true;
                 }
                 let target = self.dock_rect_for_monitor(&app_id, mon.as_deref());
-                self.animations.start_window(id, WindowAnimKind::Minimize, target);
+                self.animations.start_window_on_output(
+                    id,
+                    WindowAnimKind::Minimize,
+                    target,
+                    mon.unwrap_or_default(),
+                );
                 self.show_desktop_hidden.push(id);
             }
             self.focused_window_id = None;
@@ -1953,8 +2226,21 @@ impl RingoState {
     }
 
     pub fn memory_stats(&self) -> MemoryStats {
+        let now = Instant::now();
+        {
+            let guard = self.last_mem_stats.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, stats)) = guard.as_ref() {
+                if now.saturating_duration_since(*at) < Duration::from_secs(1) {
+                    return stats.clone();
+                }
+            }
+        }
+        self.refresh_memory_stats(now)
+    }
+
+    fn refresh_memory_stats(&self, now: Instant) -> MemoryStats {
         let proc_mem = ringo_ipc::read_self_memory();
-        MemoryStats {
+        let stats = MemoryStats {
             rss_kib: proc_mem.rss_kib,
             hwm_kib: proc_mem.hwm_kib,
             live_windows: self.windows.len() as u64,
@@ -1962,7 +2248,15 @@ impl RingoState {
             fbo_pool_entries: self.fbo_pool.total_entries(),
             texture_cache_entries: self.wallpaper.cache_entries(),
             live_animations: self.animations.live_count(),
-        }
+        };
+        let mut guard = self.last_mem_stats.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((now, stats.clone()));
+        stats
+    }
+
+    pub fn build_snapshot_fresh_mem(&mut self) -> CompositorEvent {
+        let _ = self.refresh_memory_stats(Instant::now());
+        self.build_snapshot()
     }
 
     pub fn build_snapshot(&self) -> CompositorEvent {
@@ -2038,8 +2332,11 @@ impl RingoState {
     }
 
     pub fn emit_event(&mut self, event: CompositorEvent) {
-        if let Some(ipc) = &mut self.ipc {
-            ipc.broadcast(&event);
+        if let Some(mut ipc) = self.ipc.take() {
+            ipc.broadcast_with_handle(&event, &self.loop_handle, |st: &mut RingoState| {
+                st.poll_ipc_clients();
+            });
+            self.ipc = Some(ipc);
         }
         if let Some(tx) = &self.dbus_tx {
             let _ = tx.send(event);
@@ -2428,11 +2725,15 @@ impl RingoState {
         }
         if is_desktop_icons {
             self.map_window_at_bottom(&window, (x, y));
+            window.user_data().insert_if_missing(|| RingoWindowIdTag(rw.id));
             self.windows.push(rw);
+            self.rebuild_window_indices();
             self.reconcile_workspaces();
         } else {
+            window.user_data().insert_if_missing(|| RingoWindowIdTag(rw.id));
             self.space.map_element(window, (x, y + ssd_h), true);
             self.windows.push(rw);
+            self.rebuild_window_indices();
             self.reconcile_workspaces();
             // Map animation starts on first non-null buffer commit in `protocols/mod.rs::commit`
             // so slow-starting Wayland clients play the full 220ms macOS center bloom from frame 0.
@@ -2638,12 +2939,20 @@ impl RingoState {
     }
 
     pub fn ringo_window_for_space_elem(&self, elem: &Window) -> Option<&RingoWindow> {
+        if let Some(tag) = elem.user_data().get::<RingoWindowIdTag>() {
+            if let Some(rw) = self.ringo_window_by_id(tag.0) {
+                if rw.matches_space_window(elem) {
+                    return Some(rw);
+                }
+            }
+        }
         self.windows.iter().find(|rw| rw.matches_space_window(elem))
     }
 
     pub fn remove_window_by_id(&mut self, id: u64) {
         if let Some(pos) = self.windows.iter().position(|w| w.id == id) {
             let rw = self.windows.remove(pos);
+            self.rebuild_window_indices();
             let app_id = rw.app_id();
             let preferred_parent = rw
                 .as_wayland()
@@ -2800,7 +3109,12 @@ impl RingoState {
             unminimized = true;
             let mon = rw.meta.lock().map(|m| m.monitor.clone()).ok();
             let target = self.dock_rect_for_monitor(&rw.app_id(), mon.as_deref());
-            self.animations.start_window(id, WindowAnimKind::Unminimize, target);
+            self.animations.start_window_on_output(
+                id,
+                WindowAnimKind::Unminimize,
+                target,
+                mon.unwrap_or_default(),
+            );
         }
         self.show_desktop_hidden.retain(|&w| w != id);
         self.mru_windows.retain(|&w| w != id);
@@ -3182,7 +3496,7 @@ impl RingoState {
         let coarse_state = classify_tiled_state(logical_rect, wa);
 
         let old_rect = {
-            let mut meta = rw.meta.lock().unwrap();
+            let mut meta = rw.meta.lock().unwrap_or_else(|e| e.into_inner());
             let prev = meta.last_rect;
             if meta.saved_floating_rect.is_none() && !meta.is_tiled && meta.tiled == TiledState::None {
                 meta.saved_floating_rect = Some(prev);
@@ -3251,7 +3565,7 @@ impl RingoState {
         let wa = self.output_workarea(&output);
 
         let (old_rect, target_rect) = {
-            let mut meta = rw.meta.lock().unwrap();
+            let mut meta = rw.meta.lock().unwrap_or_else(|e| e.into_inner());
             let current = meta.last_rect;
             let saved = meta.saved_floating_rect.take().unwrap_or(RectI32::new(
                 wa.x + wa.width / 8,
@@ -3349,12 +3663,24 @@ impl RingoState {
         if from == to || from.width <= 0 || from.height <= 0 {
             return;
         }
+        let out_name = self
+            .ringo_window_by_id(id)
+            .and_then(|w| w.meta.lock().ok().map(|m| m.monitor.clone()))
+            .unwrap_or_default();
         if self.tiling.settings.tiling_window_mode {
-            self.animations
-                .start_window(id, WindowAnimKind::TilingGeometry { from, to }, None);
+            self.animations.start_window_on_output(
+                id,
+                WindowAnimKind::TilingGeometry { from, to },
+                None,
+                out_name,
+            );
         } else if self.tiling.settings.enable_tile_animations {
-            self.animations
-                .start_window(id, WindowAnimKind::Geometry { from, to }, None);
+            self.animations.start_window_on_output(
+                id,
+                WindowAnimKind::Geometry { from, to },
+                None,
+                out_name,
+            );
         }
     }
 
@@ -3379,7 +3705,7 @@ impl RingoState {
         let coarse_state = classify_tiled_state(logical_rect, wa);
 
         let old_rect = {
-            let mut meta = rw.meta.lock().unwrap();
+            let mut meta = rw.meta.lock().unwrap_or_else(|e| e.into_inner());
             let prev = meta.last_rect;
             if meta.saved_floating_rect.is_none() && !meta.is_tiled && meta.tiled == TiledState::None {
                 meta.saved_floating_rect = Some(prev);
@@ -5418,7 +5744,7 @@ impl RingoState {
                 let reclaim_mon = self
                     .output_for_workspace(old_ws)
                     .map(|o| o.name())
-                    .unwrap_or(monitor_name);
+                    .unwrap_or_else(|| monitor_name.clone());
                 if !reclaim_mon.is_empty() {
                     self.reclaim_tiling_mode_on_leave(old_ws, &reclaim_mon, old_tiled_rect);
                 }
@@ -5429,13 +5755,14 @@ impl RingoState {
                     .start_workspace_switch_2d(old_vp, old_row, new_vp, new_row);
             }
             if prev_rect.width > 0 && prev_rect.height > 0 {
-                self.animations.start_window(
+                self.animations.start_window_on_output(
                     id,
                     WindowAnimKind::Geometry {
                         from: prev_rect,
                         to: fs_rect,
                     },
                     None,
+                    monitor_name.clone(),
                 );
             }
         }
@@ -5460,7 +5787,12 @@ impl RingoState {
         if let Ok(mut m) = rw.meta.lock() {
             m.minimized = true;
         }
-        self.animations.start_window(id, WindowAnimKind::Minimize, target);
+        self.animations.start_window_on_output(
+            id,
+            WindowAnimKind::Minimize,
+            target,
+            mon.clone(),
+        );
         if was_candidate && self.tiling.settings.tiling_window_mode {
             self.reclaim_tiling_mode_on_leave(ws, &mon, tiled_rect);
         }
@@ -6395,63 +6727,46 @@ impl RingoState {
                 }
             },
             CompositorCommand::UpdateGlassConfig(cfg) => {
-                let was_tiling_mode = self.tiling.settings.tiling_window_mode;
-                let old_xkb_layout = self.settings.xkb_layout.clone();
-                let old_xkb_model = self.settings.xkb_model.clone();
-                let old_touchpad = self.settings.touchpad.clone();
-                let old_mouse = self.settings.mouse.clone();
-                self.settings = read_ringo_settings();
-                if self.settings.touchpad != old_touchpad || self.settings.mouse != old_mouse {
-                    self.reapply_libinput_settings();
-                }
-                self.tiling.update_settings(self.settings.tiling.clone());
-                self.animations.enabled = self.settings.enable_animations;
-                if !was_tiling_mode && self.tiling.settings.tiling_window_mode {
-                    self.tiling.popup = None;
-                    self.retile_all_active_outputs();
-                }
-                if self.settings.xkb_layout != old_xkb_layout
-                    || self.settings.xkb_model != old_xkb_model
-                {
-                    let new_layout = self.settings.xkb_layout.clone();
-                    let new_model = self.settings.xkb_model.clone();
-                    if let Some(kb) = self.seat.get_keyboard() {
-                        let xkb_config = smithay::input::keyboard::XkbConfig {
-                            layout: &new_layout,
-                            model: &new_model,
-                            ..Default::default()
-                        };
-                        match kb.set_xkb_config(self, xkb_config) {
-                            Ok(()) => tracing::info!(
-                                "updated keyboard layout to {new_layout} (model {new_model})"
-                            ),
-                            Err(err) => tracing::warn!(
-                                "failed to update keyboard layout to {new_layout}/{new_model}: {err}"
-                            ),
-                        }
-                    }
-                }
-                let target_uri = match cfg.appearance {
-                    AppearanceMode::Dark if !self.settings.wallpaper_uri_dark.is_empty() => {
-                        self.settings.wallpaper_uri_dark.clone()
-                    }
-                    _ => self.settings.wallpaper_uri_light.clone(),
-                };
-                if !target_uri.is_empty() {
-                    self.wallpaper.load_uri(&target_uri);
-                }
+                let appearance = cfg.appearance;
                 self.glass_config = cfg;
                 self.overlays.bump();
                 self.snapshot_dirty = true;
                 self.needs_redraw = true;
+
+                self.settings_reload_gen = self.settings_reload_gen.wrapping_add(1);
+                let gen = self.settings_reload_gen;
+                let tx = self.settings_reload_tx();
+                let wp_cap = self.wallpaper.target_max_size();
+                let prev_wp_uri = self.wallpaper.last_uri().to_string();
+                let _ = std::thread::Builder::new()
+                    .name("ringo-settings-reload".to_string())
+                    .spawn(move || {
+                        let new_settings = read_ringo_settings();
+                        let target_uri = match appearance {
+                            AppearanceMode::Dark if !new_settings.wallpaper_uri_dark.is_empty() => {
+                                new_settings.wallpaper_uri_dark.as_str()
+                            }
+                            _ => new_settings.wallpaper_uri_light.as_str(),
+                        };
+                        let predecoded_wp = if !target_uri.is_empty() && target_uri.trim() != prev_wp_uri {
+                            crate::render::wallpaper::decode_wallpaper_uri(target_uri, wp_cap)
+                        } else {
+                            None
+                        };
+                        let _ = tx.send((gen, appearance, new_settings, predecoded_wp));
+                    });
             }
             CompositorCommand::TriggerScreenshot { mode } => match mode {
                 ScreenshotMode::CircleToSearch => {
                     self.emit_event(CompositorEvent::CircleToSearchTrigger);
                 }
                 other => {
-                    self.pending_screenshots.push(PendingScreenshot { mode: other, path: None });
-                    self.needs_redraw = true;
+                    if self.pending_screenshots.len() < 4 {
+                        self.pending_screenshots.push(PendingScreenshot { mode: other, path: None });
+                        self.needs_redraw = true;
+                    } else {
+                        tracing::warn!("dropping screenshot request: pending queue capped at 4");
+                    }
                 }
             },
             CompositorCommand::SetKeyboardFocusExclusive { .. } => {}
@@ -6549,11 +6864,15 @@ impl RingoState {
                 self.last_sleep_or_resume_at = Some(Instant::now());
             }
             DbusToCompEvent::ScreenshotRequest { path, mode } => {
-                self.pending_screenshots.push(PendingScreenshot {
-                    mode,
-                    path: Some(path),
-                });
-                self.needs_redraw = true;
+                if self.pending_screenshots.len() < 4 {
+                    self.pending_screenshots.push(PendingScreenshot {
+                        mode,
+                        path: Some(path),
+                    });
+                    self.needs_redraw = true;
+                } else {
+                    tracing::warn!("dropping D-Bus screenshot request: pending queue capped at 4");
+                }
             }
             DbusToCompEvent::SetBrightness { output, value } => {
                 self.set_brightness(output.as_deref(), value);
@@ -6587,10 +6906,7 @@ impl RingoState {
                 self.output_brightness.clear();
             }
         }
-        save_brightness_state(&BrightnessStateFile {
-            global: self.global_brightness,
-            outputs: self.output_brightness.clone(),
-        });
+        self.pending_brightness_save_at = Some(Instant::now() + Duration::from_millis(250));
         if let Some(tx) = &self.dbus_signal_tx {
             let _ = tx.send(crate::dbus::DbusSignal::UpdateBrightness {
                 global: self.global_brightness,
@@ -6607,7 +6923,7 @@ impl RingoState {
     pub fn reset_brightness(&mut self) {
         self.global_brightness = 1.0;
         self.output_brightness.clear();
-        save_brightness_state(&BrightnessStateFile::default());
+        self.pending_brightness_save_at = Some(Instant::now() + Duration::from_millis(250));
         if let Some(tx) = &self.dbus_signal_tx {
             let _ = tx.send(crate::dbus::DbusSignal::UpdateBrightness {
                 global: 1.0,
@@ -6625,34 +6941,52 @@ impl RingoState {
         self.apply_tile_state(window_id, target.to_tiled_state());
     }
 
-    /// Runs a periodic compositor housekeeping tick (animations, PAM completion, dead windows, D-Bus events).
+    /// Runs a periodic compositor housekeeping tick (animations, PAM completion, dead windows).
     pub fn tick(&mut self) {
-        let mut pending_dbus = Vec::new();
-        if let Some(rx) = &self.dbus_rx {
-            while let Ok(ev) = rx.try_recv() {
-                pending_dbus.push(ev);
-            }
-        }
-        for ev in pending_dbus {
-            self.apply_dbus_event(ev);
+        let now = Instant::now();
+        if self
+            .pending_brightness_save_at
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.flush_pending_brightness_save();
         }
         if self.overlays.poll_pam() {
             self.active_session_locker = None;
+            self.last_lock_clock_minute = None;
             self.notify_screen_lock_changed(false);
             self.snapshot_dirty = true;
             self.needs_redraw = true;
         }
-        // Keep the lock screen clock fresh across minute boundaries even without keypresses.
+        // Keep the lock screen clock fresh only across minute boundaries instead of spinning at 60-144 FPS.
         if self.overlays.locked {
-            self.needs_redraw = true;
+            let minute = chrono::Utc::now().timestamp().div_euclid(60);
+            if self.last_lock_clock_minute != Some(minute) {
+                self.last_lock_clock_minute = Some(minute);
+                self.needs_redraw = true;
+            }
+        } else if self.last_lock_clock_minute.is_some() {
+            self.last_lock_clock_minute = None;
         }
         let was_animating = self.animations.is_animating();
-        let finished = self.animations.tick(Instant::now());
+        let finished = self.animations.tick(now);
         if was_animating || !finished.is_empty() || self.animations.is_animating() {
-            self.needs_redraw = true;
+            match self.animations.dirty_outputs() {
+                crate::render::animations::AnimDirtyOutputs::None => {
+                    if !finished.is_empty() {
+                        self.needs_redraw = true;
+                    }
+                }
+                crate::render::animations::AnimDirtyOutputs::Specific(outs) => {
+                    for name in outs {
+                        self.mark_output_dirty(&name);
+                    }
+                }
+                crate::render::animations::AnimDirtyOutputs::All => {
+                    self.needs_redraw = true;
+                }
+            }
         }
         // Tick Tile Assistant timers (600ms top-edge hold, 150ms monitor-switch grace, focus hint).
-        let now = Instant::now();
         self.flush_pending_global_removals(now);
         if let Some(drag_mon) = self.tiling.drag.as_ref().map(|d| (d.window_id, d.monitor_name.clone(), d.last_pointer)) {
             if let Some(out) = self.output_by_name(&drag_mon.1).or_else(|| self.active_output()) {
@@ -6693,11 +7027,31 @@ impl RingoState {
         }
         if let Some((_, started)) = self.tiling.focus_hint_flash {
             if self.tiling.settings.focus_hint == 1 || self.tiling.settings.focus_hint == 2 {
-                if now.saturating_duration_since(started).as_millis() >= 360 {
+                let elapsed_ms = now.saturating_duration_since(started).as_millis();
+                if elapsed_ms >= 360 {
                     self.tiling.focus_hint_flash = None;
+                    if let Some(fh) = self.overlays.focus_hint.take() {
+                        self.mark_output_dirty(&fh.monitor_name);
+                    }
+                    self.overlays.bump();
+                    self.overlays.clear_cache_if_idle();
+                } else {
+                    let t = 1.0 - (elapsed_ms as f32 / 360.0);
+                    let next_alpha = (220.0 * t).round() as u8;
+                    if let Some(fh) = self.overlays.focus_hint.as_mut() {
+                        if fh.alpha != next_alpha {
+                            fh.alpha = next_alpha;
+                            let mon = fh.monitor_name.clone();
+                            self.mark_output_dirty(&mon);
+                        }
+                    } else {
+                        self.sync_tiling_overlays();
+                        if let Some(fh) = self.overlays.focus_hint.as_ref() {
+                            let mon = fh.monitor_name.clone();
+                            self.mark_output_dirty(&mon);
+                        }
+                    }
                 }
-                self.sync_tiling_overlays();
-                self.needs_redraw = true;
             }
         }
         if self.workarea_dirty {

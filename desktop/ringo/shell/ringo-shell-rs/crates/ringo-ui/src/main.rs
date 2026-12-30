@@ -60,14 +60,50 @@ fn build_notch_style_config(cfg: &ConfigStore) -> style::NotchStyleConfig {
     style::NotchStyleConfig { blur: cfg.blur() }
 }
 
+static DCONF_WAKE_TRIGGER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DCONF_DEBOUNCE_SCHEDULED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    static DCONF_WATCH_CALLBACK: RefCell<Option<Rc<dyn Fn()>>> =
+        const { RefCell::new(None) };
+}
+
+#[derive(Clone, PartialEq)]
+struct CssInputKey {
+    appearance: AppearanceMode,
+    liquid_glass: ringo_ipc::LiquidGlassSettings,
+    accent_hex: String,
+    matugen: ringo_ipc::MatugenSurfaceTokens,
+    luma_bucket: i32,
+    high_contrast: bool,
+    notch_blur: notchnux_core::config::BlurConfig,
+}
+
 fn apply_css_provider(
     provider: &gtk::CssProvider,
-    last_css: &RefCell<String>,
+    last_css_key: &RefCell<Option<CssInputKey>>,
     settings: &RingoSettingsSnapshot,
     notch_cfg: &ConfigStore,
     luma: f64,
 ) {
     let notch_style = build_notch_style_config(notch_cfg);
+    let key = CssInputKey {
+        appearance: settings.appearance,
+        liquid_glass: settings.liquid_glass.clone(),
+        accent_hex: settings.accent_hex.clone(),
+        matugen: settings.matugen.clone(),
+        luma_bucket: (luma.clamp(0.0, 1.0) * 200.0).round() as i32,
+        high_contrast: settings.high_contrast,
+        notch_blur: notch_style.blur.clone(),
+    };
+    {
+        let prev = last_css_key.borrow();
+        if prev.as_ref() == Some(&key) {
+            return;
+        }
+    }
     let css = style::build_css_with_notch(
         settings.appearance,
         &settings.liquid_glass,
@@ -77,11 +113,8 @@ fn apply_css_provider(
         settings.high_contrast,
         &notch_style,
     );
-    let mut prev = last_css.borrow_mut();
-    if *prev != css {
-        provider.load_from_string(&css);
-        *prev = css;
-    }
+    provider.load_from_string(&css);
+    *last_css_key.borrow_mut() = Some(key);
 }
 
 fn notch_config_mtime(cfg: &ConfigStore) -> Option<SystemTime> {
@@ -99,8 +132,8 @@ fn reload_notch_blur_caches(
     if !blur.enabled || high_contrast {
         return false;
     }
-    let c = collapsed.ensure_loaded(wp_uri, blur.collapsed_radius);
-    let e = expanded.ensure_loaded(wp_uri, blur.expanded_radius);
+    let c = collapsed.ensure_loaded_gpu_only(wp_uri, blur.collapsed_radius);
+    let e = expanded.ensure_loaded_gpu_only(wp_uri, blur.expanded_radius);
     c || e
 }
 
@@ -2556,7 +2589,7 @@ fn main() {
         );
 
         let css_provider = gtk::CssProvider::new();
-        let last_css: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+        let last_css: Rc<RefCell<Option<CssInputKey>>> = Rc::new(RefCell::new(None));
         apply_css_provider(
             &css_provider,
             &last_css,
@@ -3245,6 +3278,20 @@ fn main() {
                 ..
             } => {
                 last_locked_cb.set(locked);
+                sysinfo::set_screen_locked(locked);
+                let desktop_occluded = locked
+                    || (!monitors.is_empty()
+                        && !overview_active
+                        && monitors.iter().all(|m| {
+                            m.fullscreen
+                                || windows.iter().any(|w| {
+                                    w.monitor == m.name
+                                        && !w.minimized
+                                        && w.rect.width >= m.workarea.width.saturating_sub(32)
+                                        && w.rect.height >= m.workarea.height.saturating_sub(32)
+                                })
+                        }));
+                widgets::set_desktop_occluded(desktop_occluded);
                 snap_rx_cb.set(true);
                 *last_win_cb.borrow_mut() = windows.clone();
                 desktop_cb.set_running_windows(&windows);
@@ -3885,15 +3932,64 @@ fn main() {
         let on_app_watch = on_appearance.clone();
         let reconcile_watch = Rc::clone(&reconcile_monitors);
 
-        glib::timeout_add_local(Duration::from_millis(250), move || {
+        // Closed-loop resource pressure governor (3s cadence): adapts polling rates & trims caches.
+        {
+            let mut governor = ringo_ipc::PressureGovernor::new();
+            let desktop_pg = desktop_mgr.clone();
+            glib::timeout_add_seconds_local(3, move || {
+                let prev = governor.level();
+                if let Some(next) = governor.update(0.0) {
+                    sysinfo::set_pressure_level(next);
+                    if next > prev
+                        && matches!(
+                            next,
+                            ringo_ipc::PressureLevel::Elevated
+                                | ringo_ipc::PressureLevel::Critical
+                        )
+                    {
+                        app_resolver::trim_for_pressure(next);
+                        glass::purge_base_wallpaper_cache();
+                        desktop_pg.trim_thumb_cache(next);
+                        glass::trim_process_heap();
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
+        }
+
+        // Background bridge wakes the main context immediately (~80ms debounce) when `dconf watch` emits a change.
+        let _dconf_bridge = std::thread::Builder::new()
+            .name("ringo-dconf-bridge".to_string())
+            .spawn(move || {
+                while dconf_rx.recv().is_ok() {
+                    while dconf_rx.try_recv().is_ok() {}
+                    DCONF_WAKE_TRIGGER.store(true, std::sync::atomic::Ordering::Release);
+                    if !DCONF_DEBOUNCE_SCHEDULED
+                        .swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        glib::MainContext::default().invoke(|| {
+                            glib::timeout_add_local_once(Duration::from_millis(80), || {
+                                DCONF_DEBOUNCE_SCHEDULED
+                                    .store(false, std::sync::atomic::Ordering::Release);
+                                let cb = DCONF_WATCH_CALLBACK
+                                    .with(|c| c.borrow().as_ref().cloned());
+                                if let Some(cb) = cb {
+                                    cb();
+                                }
+                            });
+                        });
+                    }
+                }
+            });
+
+        // Shared watch pass invoked immediately (80ms debounced) on dconf changes,
+        // and on a low-frequency 2s fallback for file mtime checks (matugen/accent/notchnux).
+        let run_watch_pass: Rc<dyn Fn()> = Rc::new(move || {
             let mut dirty = false;
-            let mut dconf_event = false;
+            let dconf_event = DCONF_WAKE_TRIGGER.swap(false, std::sync::atomic::Ordering::AcqRel);
             let mut notch_event = notch_dirty.replace(false);
-            while dconf_rx.try_recv().is_ok() {
-                dirty = true;
-                dconf_event = true;
-            }
             if dconf_event {
+                dirty = true;
                 dconf_quiet_deadline.set(Some(Instant::now() + Duration::from_millis(50)));
             }
             let mut appearance_applied = false;
@@ -3935,7 +4031,7 @@ fn main() {
                         appearance_watch.sync(&cur, false);
                     }
                 }
-                return glib::ControlFlow::Continue;
+                return;
             }
             tray::reload_custom_icons();
 
@@ -3986,7 +4082,7 @@ fn main() {
                 && !notch_event
                 && !appearance_applied
             {
-                return glib::ControlFlow::Continue;
+                return;
             }
 
             if !old_settings.appearance_auto && new_settings.appearance_auto {
@@ -3998,7 +4094,7 @@ fn main() {
                 if desired != new_settings.appearance {
                     dconf_quiet_deadline.set(None);
                     on_app_watch(desired, true);
-                    return glib::ControlFlow::Continue;
+                    return;
                 }
             }
 
@@ -4185,6 +4281,12 @@ fn main() {
                 }));
             }
 
+        });
+        DCONF_WATCH_CALLBACK.with(|c| {
+            *c.borrow_mut() = Some(Rc::clone(&run_watch_pass));
+        });
+        glib::timeout_add_local(Duration::from_millis(2000), move || {
+            run_watch_pass();
             glib::ControlFlow::Continue
         });
 
@@ -4205,7 +4307,6 @@ fn main() {
             }
             glass::purge_base_wallpaper_cache();
             app_resolver::trim_idle_caches();
-            glass::trim_process_heap();
             glib::ControlFlow::Continue
         });
     });

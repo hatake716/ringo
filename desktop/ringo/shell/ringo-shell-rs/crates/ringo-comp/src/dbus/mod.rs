@@ -17,7 +17,8 @@ use ringo_ipc::{
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc, RwLock};
+use smithay::reexports::calloop::channel::Sender as CompEventTx;
+use std::sync::{Arc, RwLock};
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::OwnedValue;
 
@@ -103,17 +104,18 @@ static NEXT_NOTIF_ID: AtomicU32 = AtomicU32::new(1);
 
 pub struct DbusHandle {
     pub shared: Arc<RwLock<SharedShellState>>,
-    pub rx: mpsc::Receiver<DbusToCompEvent>,
-    pub event_tx: mpsc::Sender<CompositorEvent>,
-    pub signal_tx: mpsc::Sender<DbusSignal>,
+    pub rx: smithay::reexports::calloop::channel::Channel<DbusToCompEvent>,
+    pub event_tx: tokio::sync::mpsc::UnboundedSender<CompositorEvent>,
+    pub signal_tx: tokio::sync::mpsc::UnboundedSender<DbusSignal>,
 }
 
 impl DbusHandle {
     pub fn start(inhibit_power_key: bool) -> Self {
         let shared = Arc::new(RwLock::new(SharedShellState::default()));
-        let (to_comp_tx, to_comp_rx) = mpsc::channel::<DbusToCompEvent>();
-        let (from_comp_tx, from_comp_rx) = mpsc::channel::<CompositorEvent>();
-        let (signal_tx, signal_rx) = mpsc::channel::<DbusSignal>();
+        let (to_comp_tx, to_comp_rx) =
+            smithay::reexports::calloop::channel::channel::<DbusToCompEvent>();
+        let (from_comp_tx, from_comp_rx) = tokio::sync::mpsc::unbounded_channel::<CompositorEvent>();
+        let (signal_tx, signal_rx) = tokio::sync::mpsc::unbounded_channel::<DbusSignal>();
         let shared_thread = Arc::clone(&shared);
 
         std::thread::Builder::new()
@@ -178,7 +180,7 @@ async fn acquire_logind_power_key_inhibitor(
 
 fn spawn_logind_sleep_watcher(
     sys_conn: zbus::Connection,
-    tx: mpsc::Sender<DbusToCompEvent>,
+    tx: CompEventTx<DbusToCompEvent>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if let Ok(dbus_proxy) = zbus::fdo::DBusProxy::new(&sys_conn).await {
@@ -210,7 +212,7 @@ async fn try_setup_logind_power_management(
     power_key_inhibit: &mut Option<zbus::zvariant::OwnedFd>,
     sleep_watcher: &mut Option<tokio::task::JoinHandle<()>>,
     next_logind_attempt: &mut std::time::Instant,
-    tx: &mpsc::Sender<DbusToCompEvent>,
+    tx: &CompEventTx<DbusToCompEvent>,
 ) {
     if sys_conn.is_none() {
         match zbus::Connection::system().await {
@@ -242,9 +244,9 @@ async fn try_setup_logind_power_management(
 
 async fn run_dbus_loop(
     shared: Arc<RwLock<SharedShellState>>,
-    tx: mpsc::Sender<DbusToCompEvent>,
-    rx: mpsc::Receiver<CompositorEvent>,
-    signal_rx: mpsc::Receiver<DbusSignal>,
+    tx: CompEventTx<DbusToCompEvent>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<CompositorEvent>,
+    signal_rx: tokio::sync::mpsc::UnboundedReceiver<DbusSignal>,
     inhibit_power_key: bool,
 ) {
     let conn = match zbus::connection::Builder::session() {
@@ -323,72 +325,49 @@ async fn run_dbus_loop(
         )
         .await;
     }
+    let mut rx = rx;
+    let mut signal_rx = signal_rx;
+    let mut pending_evs: Vec<CompositorEvent> = Vec::new();
+    let mut pending_sigs: Vec<DbusSignal> = Vec::new();
     loop {
-        if inhibit_power_key
-            && power_key_inhibit.is_none()
-            && std::time::Instant::now() >= next_logind_attempt
-        {
-            try_setup_logind_power_management(
-                &mut sys_conn,
-                &mut power_key_inhibit,
-                &mut sleep_watcher,
-                &mut next_logind_attempt,
-                &tx,
-            )
-            .await;
-        }
-        while let Ok(ev) = rx.try_recv() {
-            match ev {
-                CompositorEvent::Snapshot {
-                    monitors,
-                    windows,
-                    overview_active,
-                    locked,
-                    ..
-                } => {
-                    let next_app_states = compute_background_app_states(&windows);
-                    let app_states_changed = next_app_states != last_portal_app_states;
-                    if app_states_changed {
-                        last_portal_app_states = next_app_states;
+        let need_logind_retry = inhibit_power_key && power_key_inhibit.is_none();
+        if pending_evs.is_empty() && pending_sigs.is_empty() {
+            tokio::select! {
+                ev_opt = rx.recv() => {
+                    match ev_opt {
+                        Some(ev) => pending_evs.push(ev),
+                        None => return,
                     }
-                    let mut lock_changed = None;
-                    if let Ok(mut s) = shared.write() {
-                        s.monitors = monitors;
-                        s.windows = windows;
-                        s.overview_active = overview_active;
-                        let was_locked = s.locked;
-                        s.locked = locked;
-                        if locked && !was_locked {
-                            s.lock_started = Some(std::time::Instant::now());
-                            lock_changed = Some(true);
-                        } else if !locked && was_locked {
-                            s.lock_started = None;
-                            lock_changed = Some(false);
-                        }
-                        s.serial = s.serial.wrapping_add(1);
-                    }
-                    if app_states_changed {
-                        if let Ok(iface) = conn
-                            .object_server()
-                            .interface::<_, BackgroundPortalIface>("/org/freedesktop/portal/desktop")
-                            .await
-                        {
-                            let _ = BackgroundPortalIface::running_applications_changed(
-                                iface.signal_emitter(),
-                            )
-                            .await;
-                        }
-                    }
-                    if let Some(active) = lock_changed {
-                        if let Ok(iface) = conn
-                            .object_server()
-                            .interface::<_, ScreenShieldIface>("/org/gnome/ScreenSaver")
-                            .await
-                        {
-                            let _ = ScreenShieldIface::active_changed(iface.signal_emitter(), active).await;
-                        }
+                    while let Ok(ev) = rx.try_recv() {
+                        pending_evs.push(ev);
                     }
                 }
+                sig_opt = signal_rx.recv() => {
+                    if let Some(sig) = sig_opt {
+                        pending_sigs.push(sig);
+                    }
+                    while let Ok(sig) = signal_rx.try_recv() {
+                        pending_sigs.push(sig);
+                    }
+                }
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next_logind_attempt)), if need_logind_retry => {
+                    try_setup_logind_power_management(
+                        &mut sys_conn,
+                        &mut power_key_inhibit,
+                        &mut sleep_watcher,
+                        &mut next_logind_attempt,
+                        &tx,
+                    )
+                    .await;
+                    continue;
+                }
+            }
+        }
+        // Coalesce consecutive Snapshot events to the latest one in the batch.
+        let mut latest_snap: Option<CompositorEvent> = None;
+        for ev in pending_evs.drain(..) {
+            match ev {
+                CompositorEvent::Snapshot { .. } => latest_snap = Some(ev),
                 CompositorEvent::Shutdown => {
                     if let Some(handle) = sleep_watcher.take() {
                         handle.abort();
@@ -399,7 +378,58 @@ async fn run_dbus_loop(
                 _ => {}
             }
         }
-        while let Ok(sig) = signal_rx.try_recv() {
+        if let Some(CompositorEvent::Snapshot {
+            monitors,
+            windows,
+            overview_active,
+            locked,
+            ..
+        }) = latest_snap
+        {
+            let next_app_states = compute_background_app_states(&windows);
+            let app_states_changed = next_app_states != last_portal_app_states;
+            if app_states_changed {
+                last_portal_app_states = next_app_states;
+            }
+            let mut lock_changed = None;
+            if let Ok(mut s) = shared.write() {
+                s.monitors = monitors;
+                s.windows = windows;
+                s.overview_active = overview_active;
+                let was_locked = s.locked;
+                s.locked = locked;
+                if locked && !was_locked {
+                    s.lock_started = Some(std::time::Instant::now());
+                    lock_changed = Some(true);
+                } else if !locked && was_locked {
+                    s.lock_started = None;
+                    lock_changed = Some(false);
+                }
+                s.serial = s.serial.wrapping_add(1);
+            }
+            if app_states_changed {
+                if let Ok(iface) = conn
+                    .object_server()
+                    .interface::<_, BackgroundPortalIface>("/org/freedesktop/portal/desktop")
+                    .await
+                {
+                    let _ = BackgroundPortalIface::running_applications_changed(
+                        iface.signal_emitter(),
+                    )
+                    .await;
+                }
+            }
+            if let Some(active) = lock_changed {
+                if let Ok(iface) = conn
+                    .object_server()
+                    .interface::<_, ScreenShieldIface>("/org/gnome/ScreenSaver")
+                    .await
+                {
+                    let _ = ScreenShieldIface::active_changed(iface.signal_emitter(), active).await;
+                }
+            }
+        }
+        for sig in pending_sigs.drain(..) {
             match sig {
                 DbusSignal::NotificationClosed { id, reason } => {
                     if let Ok(iface) = conn
@@ -487,14 +517,13 @@ async fn run_dbus_loop(
                 }
             }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }
 
 // --- org.gnome.Shell ---
 struct GnomeShellIface {
     shared: Arc<RwLock<SharedShellState>>,
-    tx: mpsc::Sender<DbusToCompEvent>,
+    tx: CompEventTx<DbusToCompEvent>,
 }
 
 #[zbus::interface(name = "org.gnome.Shell")]
@@ -865,7 +894,7 @@ impl LiquidGlassIface {
 
 // --- org.gnome.Shell.Notifications (/org/freedesktop/Notifications) ---
 struct NotificationsIface {
-    tx: mpsc::Sender<DbusToCompEvent>,
+    tx: CompEventTx<DbusToCompEvent>,
 }
 
 #[zbus::interface(name = "org.freedesktop.Notifications")]
@@ -966,7 +995,7 @@ impl NotificationsIface {
 // --- org.gnome.Shell.ScreenShield (/org/gnome/ScreenSaver) ---
 struct ScreenShieldIface {
     shared: Arc<RwLock<SharedShellState>>,
-    tx: mpsc::Sender<DbusToCompEvent>,
+    tx: CompEventTx<DbusToCompEvent>,
 }
 
 #[zbus::interface(name = "org.gnome.ScreenSaver")]
@@ -997,7 +1026,7 @@ impl ScreenShieldIface {
 
 // --- org.gnome.Shell.Screenshot ---
 struct ScreenshotIface {
-    tx: mpsc::Sender<DbusToCompEvent>,
+    tx: CompEventTx<DbusToCompEvent>,
 }
 
 #[zbus::interface(name = "org.gnome.Shell.Screenshot")]
@@ -1050,7 +1079,7 @@ impl ScreenshotIface {
 // --- org.gnome.Mutter.DisplayConfig ---
 struct DisplayConfigIface {
     shared: Arc<RwLock<SharedShellState>>,
-    tx: mpsc::Sender<DbusToCompEvent>,
+    tx: CompEventTx<DbusToCompEvent>,
 }
 
 #[zbus::interface(name = "org.gnome.Mutter.DisplayConfig")]
@@ -1247,7 +1276,7 @@ impl IdleMonitorIface {
 
 // --- org.gnome.SessionManager.EndSessionDialog ---
 struct EndSessionDialogIface {
-    tx: mpsc::Sender<DbusToCompEvent>,
+    tx: CompEventTx<DbusToCompEvent>,
 }
 
 #[zbus::interface(name = "org.gnome.SessionManager.EndSessionDialog")]
@@ -1280,7 +1309,7 @@ impl EndSessionDialogIface {
 // --- org.ringo.Shell.Brightness ---
 struct BrightnessIface {
     shared: Arc<RwLock<SharedShellState>>,
-    tx: mpsc::Sender<DbusToCompEvent>,
+    tx: CompEventTx<DbusToCompEvent>,
 }
 
 #[zbus::interface(name = "org.ringo.Shell.Brightness")]
@@ -1356,7 +1385,7 @@ impl BrightnessIface {
 // --- org.freedesktop.impl.portal.Background (/org/freedesktop/portal/desktop) ---
 struct BackgroundPortalIface {
     shared: Arc<RwLock<SharedShellState>>,
-    tx: mpsc::Sender<DbusToCompEvent>,
+    tx: CompEventTx<DbusToCompEvent>,
 }
 
 /// Computes `xdg-desktop-portal` Background `GetAppState` map:

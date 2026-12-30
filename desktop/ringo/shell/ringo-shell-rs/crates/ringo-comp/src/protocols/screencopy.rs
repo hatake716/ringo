@@ -395,15 +395,24 @@ pub fn fulfill_drm_screenshots<B, F, E>(
 
     match captured {
         Ok((bytes, w, h, flipped)) => {
-            for req in reqs {
-                match save_screenshot_png(req.path.as_deref(), &bytes, w, h, flipped) {
-                    Ok(saved) => {
-                        tracing::info!("saved screenshot ({:?}) -> {}", req.mode, saved.display());
-                        state.emit_screenshot_notification(&saved);
+            let done_tx = state.screenshot_done_tx();
+            let req_items: Vec<(String, Option<String>)> = reqs
+                .into_iter()
+                .map(|r| (format!("{:?}", r.mode), r.path))
+                .collect();
+            let _ = std::thread::Builder::new()
+                .name("ringo-shot-png".to_string())
+                .spawn(move || {
+                    for (mode_lbl, path_opt) in req_items {
+                        match save_screenshot_png(path_opt.as_deref(), &bytes, w, h, flipped) {
+                            Ok(saved) => {
+                                tracing::info!("saved screenshot ({mode_lbl}) -> {}", saved.display());
+                                let _ = done_tx.send(saved);
+                            }
+                            Err(err) => tracing::warn!("screenshot save failed: {err}"),
+                        }
                     }
-                    Err(err) => tracing::warn!("screenshot save failed: {err}"),
-                }
-            }
+                });
         }
         Err(err) => {
             tracing::warn!("DRM screenshot capture failed: {err}");
@@ -621,13 +630,29 @@ impl Dispatch<ZwlrScreencopyFrameV1, ScreencopyFrameData> for RingoState {
         _data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
-            zwlr_screencopy_frame_v1::Request::Copy { buffer }
-            | zwlr_screencopy_frame_v1::Request::CopyWithDamage { buffer } => {
+            zwlr_screencopy_frame_v1::Request::Copy { buffer } => {
+                if state.pending_screencopies.len() >= 16 {
+                    resource.failed();
+                    return;
+                }
+                let out_name = data.output_name.clone();
+                state.pending_screencopies.push(PendingScreencopy {
+                    frame: resource.clone(),
+                    output_name: out_name.clone(),
+                    region: data.region,
+                    is_full_output: data.is_full_output,
+                    overlay_cursor: data.overlay_cursor,
+                    buffer,
+                });
+                state.dirty_outputs.insert(out_name);
+            }
+            zwlr_screencopy_frame_v1::Request::CopyWithDamage { buffer } => {
                 // Cap pending queue to prevent unbounded memory growth if a client spams requests.
                 if state.pending_screencopies.len() >= 16 {
                     resource.failed();
                     return;
                 }
+                // Wait for real damage instead of forcing continuous max-Hz repaints on a static desktop.
                 state.pending_screencopies.push(PendingScreencopy {
                     frame: resource.clone(),
                     output_name: data.output_name.clone(),
@@ -636,7 +661,6 @@ impl Dispatch<ZwlrScreencopyFrameV1, ScreencopyFrameData> for RingoState {
                     overlay_cursor: data.overlay_cursor,
                     buffer,
                 });
-                state.needs_redraw = true;
             }
             zwlr_screencopy_frame_v1::Request::Destroy => {}
             _ => {}

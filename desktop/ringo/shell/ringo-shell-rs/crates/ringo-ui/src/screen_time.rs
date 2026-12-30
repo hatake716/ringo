@@ -276,18 +276,29 @@ impl TrackerState {
 
     fn write_live(&self, live_path: Option<&Path>) {
         if let Some(p) = live_path {
-            if let Err(err) = self.store.save_atomic(p) {
-                tracing::debug!("failed to write live screen time snapshot: {err}");
-            }
+            let store_clone = self.store.clone();
+            let path = p.to_path_buf();
+            let _ = std::thread::Builder::new()
+                .name("ringo-screentime-io".to_string())
+                .spawn(move || {
+                    if let Err(err) = store_clone.save_atomic(&path) {
+                        tracing::debug!("failed to write live screen time snapshot: {err}");
+                    }
+                });
         }
     }
 
     fn write_persistent(&mut self, persist_path: Option<&Path>) {
         if let Some(p) = persist_path {
-            if let Err(err) = self.store.save_atomic(p) {
-                tracing::warn!("failed to write persistent screen time store: {err}");
-                return;
-            }
+            let store_clone = self.store.clone();
+            let path = p.to_path_buf();
+            let _ = std::thread::Builder::new()
+                .name("ringo-screentime-io".to_string())
+                .spawn(move || {
+                    if let Err(err) = store_clone.save_atomic(&path) {
+                        tracing::warn!("failed to write persistent screen time store: {err}");
+                    }
+                });
         }
         self.dirty_persistent = false;
     }
