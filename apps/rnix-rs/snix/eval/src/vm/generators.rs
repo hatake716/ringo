@@ -274,7 +274,7 @@ where
 {
     /// Helper function to re-enqueue the current generator while it
     /// is awaiting a value.
-    fn reenqueue_generator(&mut self, name: &'static str, span: Span, generator: Generator) {
+    fn reenqueue_generator(&mut self, name: &'static str, span: Span, generator: Box<Generator>) {
         self.frames.push(Frame::Generator {
             name,
             generator,
@@ -293,7 +293,7 @@ where
             name,
             span,
             state: GeneratorState::Running,
-            generator: Gen::new(|co| pin_generator(r#gen(co))),
+            generator: Box::new(Gen::new(|co| pin_generator(r#gen(co)))),
         });
     }
 
@@ -308,7 +308,7 @@ where
         span: Span,
         frame_id: usize,
         state: GeneratorState,
-        mut generator: Generator,
+        mut generator: Box<Generator>,
         initial_message: Option<VMResponse>,
     ) -> EvalResult<bool> {
         // Determine what to send to the generator based on its state.
@@ -481,18 +481,14 @@ where
                             } else if op.is_catchable() {
                                 message = VMResponse::Value(op);
                             } else {
-                                let elem0 = list[0].clone();
-                                let op_call = op.clone();
                                 self.reenqueue_generator(name, span, generator);
+                                self.stack.push(nul);
                                 self.frames.push(Frame::Foldl {
                                     op,
                                     list,
-                                    idx: 1,
+                                    idx: 0,
                                     span,
                                 });
-                                self.frames.push(Frame::CallArg { arg: elem0, span });
-                                self.stack.push(nul);
-                                self.call_value(span, None, op_call)?;
                                 return Ok(false);
                             }
                         }

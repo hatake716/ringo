@@ -248,6 +248,24 @@ pub enum Op {
     /// frame, hence the name.
     Return,
 
+    /// Superinstruction: `GetLocal` immediately followed by `Force`.
+    GetLocalForce,
+
+    /// Superinstruction: `GetUpvalue` immediately followed by `Force`.
+    GetUpvalueForce,
+
+    /// Superinstruction: `AttrsSelect` with a cached static constant key.
+    AttrsSelectConst,
+
+    /// Superinstruction: `AttrsTrySelect` with a cached static constant key.
+    AttrsTrySelectConst,
+
+    /// Superinstruction: `GetLocal(set)` + `AttrsSelectConst(cache)`.
+    GetLocalSelectConst,
+
+    /// Superinstruction: `GetLocal(set)` + `AttrsTrySelectConst(cache)`.
+    GetLocalTrySelectConst,
+
     /// Sentinel value to signal invalid bytecode. This MUST always be the last
     /// value in the enum. Do not move it!
     Invalid,
@@ -289,8 +307,12 @@ impl Op {
             | Op::Interpolate
             | Op::InterpolatePath
             | Op::GetLocal
+            | Op::GetLocalForce
             | Op::CloseScope
             | Op::GetUpvalue
+            | Op::GetUpvalueForce
+            | Op::AttrsSelectConst
+            | Op::AttrsTrySelectConst
             | Op::Finalise => OpArg::Uvarint,
 
             Op::Jump
@@ -304,7 +326,9 @@ impl Op {
             | Op::CoerceToString
             | Op::Closure
             | Op::ThunkClosure
-            | Op::ThunkSuspended => OpArg::Custom,
+            | Op::ThunkSuspended
+            | Op::GetLocalSelectConst
+            | Op::GetLocalTrySelectConst => OpArg::Custom,
             _ => OpArg::None,
         }
     }

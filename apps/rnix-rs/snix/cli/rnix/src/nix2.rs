@@ -37,8 +37,9 @@ use crate::classic::{
 };
 use crate::diagnostics::{RnixError, combine_build_exit_codes, exit_code_for_error, report_error};
 use crate::runtime::{
-    CommonOpts, EvalOutputMode, RnixRuntime, format_attr_selector, format_eval_errors,
-    print_missing_paths_summary, sign_nix_fingerprint, try_parse_common_flag, value_as_string,
+    CommonOpts, EvalOutputMode, EvalWorkerFactory, RnixRuntime, format_attr_selector,
+    format_eval_errors, parallel_eval_worker_limit, print_missing_paths_summary,
+    sign_nix_fingerprint, try_parse_common_flag, value_as_string, wrap_extract_drv_paths_list,
 };
 
 unsafe extern "C" {
@@ -283,17 +284,22 @@ fn compute_flake_eval_cache_key(
     data_encoding::HEXLOWER.encode(&h.finalize())
 }
 
-fn all_drv_paths_valid(rt: &RnixRuntime, drv_paths: &[StorePath]) -> bool {
+fn all_drv_paths_valid_with(
+    tokio_rt: &tokio::runtime::Handle,
+    daemon_client: Option<&Arc<crate::daemon_client::DaemonClient>>,
+    local_store: &Arc<rnix_local_store::LocalNixStore>,
+    drv_paths: &[StorePath],
+) -> bool {
     if drv_paths.is_empty() {
         return false;
     }
-    let valid_ok = if let Some(ref daemon) = rt.daemon_client {
-        rt.tokio_rt
+    let valid_ok = if let Some(daemon) = daemon_client {
+        tokio_rt
             .block_on(daemon.query_valid_paths(drv_paths, false))
             .map(|v| v.len() == drv_paths.len())
             .unwrap_or(false)
     } else {
-        rt.local_store
+        local_store
             .query_valid_paths_batch(drv_paths)
             .map(|v| v.len() == drv_paths.len())
             .unwrap_or(false)
@@ -301,12 +307,21 @@ fn all_drv_paths_valid(rt: &RnixRuntime, drv_paths: &[StorePath]) -> bool {
     if !valid_ok {
         return false;
     }
-    if rt.local_store.store_dir().exists() {
+    if local_store.store_dir().exists() {
         return drv_paths
             .iter()
-            .all(|sp| rt.local_store.real_path(sp).symlink_metadata().is_ok());
+            .all(|sp| local_store.real_path(sp).symlink_metadata().is_ok());
     }
     true
+}
+
+fn all_drv_paths_valid(rt: &RnixRuntime, drv_paths: &[StorePath]) -> bool {
+    all_drv_paths_valid_with(
+        rt.tokio_rt.handle(),
+        rt.daemon_client.as_ref(),
+        &rt.local_store,
+        drv_paths,
+    )
 }
 
 fn write_eval_cache_atomic(cache_file: &Path, drv_paths: &[StorePath]) {
@@ -418,6 +433,140 @@ pub fn resolve_and_eval_flake_drv_paths_with_cache_dir(
     }
 
     Ok((resolved, drv_paths))
+}
+
+fn eval_flake_group_drv_paths(
+    factory: &EvalWorkerFactory,
+    store_io: &Rc<snix_glue::snix_store_io::SnixStoreIO>,
+    flake_ref: &str,
+    selectors: &[String],
+    opts: &CommonOpts,
+    write_lock_file: bool,
+    cache_dir_override: Option<&Path>,
+) -> io::Result<Vec<Vec<StorePath>>> {
+    let fopts = flake_opts_from_common(opts, write_lock_file, false);
+    let resolved = resolve_flake_graph(Rc::clone(store_io), flake_ref, &fopts)?;
+
+    let cache_enabled = !opts.impure
+        && !opts.no_eval_cache
+        && !opts.refresh
+        && !opts.recreate_lock_file
+        && opts.args_expr.is_empty()
+        && opts.args_str.is_empty();
+    let cache_dir = if cache_enabled {
+        cache_dir_override
+            .map(Path::to_path_buf)
+            .or_else(default_eval_cache_dir)
+    } else {
+        None
+    };
+
+    let mut results: Vec<Option<Vec<StorePath>>> = vec![None; selectors.len()];
+    let mut misses: Vec<(usize, String, Option<PathBuf>)> = Vec::new();
+    let system = &factory.config.system;
+    let store_dir = factory.local_store.store_dir();
+
+    for (idx, sel) in selectors.iter().enumerate() {
+        let cf = cache_dir.as_ref().map(|d| {
+            let key = compute_flake_eval_cache_key(&resolved.eval_expr, sel, system, store_dir);
+            d.join(format!("{key}.json"))
+        });
+        if let Some(ref cache_file) = cf
+            && let Ok(bytes) = std::fs::read(cache_file)
+            && let Ok(raw_paths) = serde_json::from_slice::<Vec<String>>(&bytes)
+            && let Ok(parsed) = raw_paths
+                .iter()
+                .map(|p| StorePath::from_absolute_path(p.as_bytes()))
+                .collect::<Result<Vec<_>, _>>()
+            && all_drv_paths_valid_with(
+                &factory.tokio_handle,
+                factory.daemon_client.as_ref(),
+                &factory.local_store,
+                &parsed,
+            )
+        {
+            results[idx] = Some(parsed);
+            continue;
+        }
+        misses.push((idx, sel.clone(), cf));
+    }
+
+    if misses.is_empty() {
+        return Ok(results.into_iter().map(|r| r.unwrap()).collect());
+    }
+
+    let source_dir = resolved.flake_nix_path.parent().map(Path::to_path_buf);
+    if misses.len() == 1 {
+        let (idx, ref sel, ref cf) = misses[0];
+        let combined = format!("let flake = (\n{}\n); in (\n{}\n)", resolved.eval_expr, sel);
+        let res = factory.evaluate_expression_with_options(
+            store_io,
+            &combined,
+            source_dir,
+            None,
+            true,
+            EvalOutputMode::ExtractDrvPaths,
+            true,
+            None,
+        )?;
+        if !res.errors.is_empty() {
+            return Err(format_eval_errors(&res));
+        }
+        let json_str = value_as_string(
+            res.value
+                .as_ref()
+                .ok_or_else(|| io::Error::other("flake evaluation produced no derivation"))?,
+        )?;
+        let paths_str: Vec<String> = serde_json::from_str(&json_str)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let drv_paths: Vec<StorePath> = paths_str
+            .iter()
+            .map(|p| {
+                StorePath::from_absolute_path(p.as_bytes())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        if let Some(cache_file) = cf
+            && !drv_paths.is_empty()
+        {
+            write_eval_cache_atomic(cache_file, &drv_paths);
+        }
+        results[idx] = Some(drv_paths);
+    } else {
+        let miss_sels: Vec<String> = misses.iter().map(|(_, s, _)| s.clone()).collect();
+        let body = wrap_extract_drv_paths_list(&miss_sels);
+        let combined = format!("let flake = (\n{}\n); in (\n{}\n)", resolved.eval_expr, body);
+        let res = factory.evaluate_wrapped_with_store_io(
+            store_io, &combined, source_dir, true, true, None,
+        )?;
+        if !res.errors.is_empty() {
+            return Err(format_eval_errors(&res));
+        }
+        let json_str = value_as_string(
+            res.value
+                .as_ref()
+                .ok_or_else(|| io::Error::other("flake evaluation produced no derivation"))?,
+        )?;
+        let raw_groups: Vec<Vec<String>> = serde_json::from_str(&json_str)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        for ((idx, _, cf), group) in misses.into_iter().zip(raw_groups.into_iter()) {
+            let drv_paths: Vec<StorePath> = group
+                .iter()
+                .map(|p| {
+                    StorePath::from_absolute_path(p.as_bytes())
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            if let Some(ref cache_file) = cf
+                && !drv_paths.is_empty()
+            {
+                write_eval_cache_atomic(cache_file, &drv_paths);
+            }
+            results[idx] = Some(drv_paths);
+        }
+    }
+
+    Ok(results.into_iter().map(|r| r.unwrap()).collect())
 }
 
 /// Evaluate a pure flake selector to `.drv` paths using the default eval cache directory.
@@ -642,25 +791,35 @@ fn cmd_build(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
         } else {
             positionals.iter().map(|s| Some(s.as_str())).collect()
         };
-        for ap in attrs {
-            let res = rt.evaluate_expression(
-                &code,
-                Some(fp.clone()),
-                ap,
-                &opts,
-                true,
-                EvalOutputMode::ExtractDrvPaths,
-            )?;
-            if !res.errors.is_empty() {
-                return Err(format_eval_errors(&res));
+        if attrs.len() >= 2 {
+            let groups =
+                rt.evaluate_multi_attr_drv_paths(&code, Some(fp.clone()), &attrs, &opts)?;
+            for group in groups {
+                for sp in group {
+                    targets.push((sp, None));
+                }
             }
-            let paths: Vec<String> =
-                serde_json::from_str(&value_as_string(res.value.as_ref().unwrap())?)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            for p in paths {
-                let sp = StorePath::from_absolute_path(p.as_bytes())
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                targets.push((sp, None));
+        } else {
+            for ap in attrs {
+                let res = rt.evaluate_expression(
+                    &code,
+                    Some(fp.clone()),
+                    ap,
+                    &opts,
+                    true,
+                    EvalOutputMode::ExtractDrvPaths,
+                )?;
+                if !res.errors.is_empty() {
+                    return Err(format_eval_errors(&res));
+                }
+                let paths: Vec<String> =
+                    serde_json::from_str(&value_as_string(res.value.as_ref().unwrap())?)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                for p in paths {
+                    let sp = StorePath::from_absolute_path(p.as_bytes())
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    targets.push((sp, None));
+                }
             }
         }
     } else {
@@ -669,28 +828,143 @@ fn cmd_build(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
         } else {
             positionals
         };
-        for inst_str in &inst_list {
-            // Direct `.drv` store path?
+        if inst_list.len() == 1 {
+            let inst_str = &inst_list[0];
             let (base_p, caret) = inst_str.rsplit_once('^').unwrap_or((inst_str.as_str(), ""));
             if base_p.ends_with(".drv") && !base_p.contains('#') {
                 let sp = rt.parse_store_path_arg(base_p)?;
                 let req_outs = parse_caret_outputs(caret)?;
                 targets.push((sp, req_outs));
-                continue;
+            } else {
+                let inst = FlakeInstallable::parse(inst_str);
+                let req_outs = parse_installable_outputs(&inst)?;
+                let selector = build_flake_candidate_selector(
+                    &inst,
+                    InstallableKind::Build,
+                    &rt.config.system,
+                );
+                let (_resolved, paths) = resolve_and_eval_flake_drv_paths(
+                    &rt,
+                    &inst.flake_ref,
+                    &selector,
+                    &opts,
+                    true,
+                )?;
+                for sp in paths {
+                    targets.push((sp, req_outs.clone()));
+                }
             }
-            let inst = FlakeInstallable::parse(inst_str);
-            let req_outs = parse_installable_outputs(&inst)?;
-            let selector =
-                build_flake_candidate_selector(&inst, InstallableKind::Build, &rt.config.system);
-            let (_resolved, paths) = resolve_and_eval_flake_drv_paths(
-                &rt,
-                &inst.flake_ref,
-                &selector,
-                &opts,
-                true,
-            )?;
-            for sp in paths {
-                targets.push((sp, req_outs.clone()));
+        } else {
+            enum SlotKind {
+                Direct(StorePath, Option<Vec<OutputName>>),
+                Flake(usize, usize, Option<Vec<OutputName>>),
+            }
+            struct FlakeGroup {
+                flake_ref: String,
+                selectors: Vec<String>,
+            }
+            let mut slot_kinds: Vec<SlotKind> = Vec::with_capacity(inst_list.len());
+            let mut groups: Vec<FlakeGroup> = Vec::new();
+            let mut group_map: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+
+            for inst_str in &inst_list {
+                let (base_p, caret) =
+                    inst_str.rsplit_once('^').unwrap_or((inst_str.as_str(), ""));
+                if base_p.ends_with(".drv") && !base_p.contains('#') {
+                    let sp = rt.parse_store_path_arg(base_p)?;
+                    let req_outs = parse_caret_outputs(caret)?;
+                    slot_kinds.push(SlotKind::Direct(sp, req_outs));
+                    continue;
+                }
+                let inst = FlakeInstallable::parse(inst_str);
+                let req_outs = parse_installable_outputs(&inst)?;
+                let selector = build_flake_candidate_selector(
+                    &inst,
+                    InstallableKind::Build,
+                    &rt.config.system,
+                );
+                let g_idx = if let Some(&existing) = group_map.get(&inst.flake_ref) {
+                    existing
+                } else {
+                    let idx = groups.len();
+                    group_map.insert(inst.flake_ref.clone(), idx);
+                    groups.push(FlakeGroup {
+                        flake_ref: inst.flake_ref,
+                        selectors: Vec::new(),
+                    });
+                    idx
+                };
+                let item_idx = groups[g_idx].selectors.len();
+                groups[g_idx].selectors.push(selector);
+                slot_kinds.push(SlotKind::Flake(g_idx, item_idx, req_outs));
+            }
+
+            let factory = rt.eval_worker_factory(&opts);
+            let n_workers = parallel_eval_worker_limit(groups.len());
+            let group_results: Vec<Vec<Vec<StorePath>>> = if n_workers >= 2 {
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let slots: Vec<std::sync::Mutex<Option<io::Result<Vec<Vec<StorePath>>>>>> =
+                    (0..groups.len()).map(|_| std::sync::Mutex::new(None)).collect();
+                std::thread::scope(|s| {
+                    for _ in 0..n_workers {
+                        let factory = &factory;
+                        let groups = &groups;
+                        let opts = &opts;
+                        let next_idx = &next_idx;
+                        let slots = &slots;
+                        s.spawn(move || {
+                            let store_io = factory.build_store_io();
+                            loop {
+                                let idx =
+                                    next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(g) = groups.get(idx) else {
+                                    break;
+                                };
+                                let r = eval_flake_group_drv_paths(
+                                    factory,
+                                    &store_io,
+                                    &g.flake_ref,
+                                    &g.selectors,
+                                    opts,
+                                    true,
+                                    None,
+                                );
+                                *slots[idx].lock().unwrap() = Some(r);
+                            }
+                            snix_eval::release_eval_arenas();
+                        });
+                    }
+                });
+                slots
+                    .into_iter()
+                    .map(|m| m.into_inner().unwrap().unwrap())
+                    .collect::<io::Result<Vec<_>>>()?
+            } else {
+                let mut out = Vec::with_capacity(groups.len());
+                for g in &groups {
+                    out.push(eval_flake_group_drv_paths(
+                        &factory,
+                        &rt.store_io,
+                        &g.flake_ref,
+                        &g.selectors,
+                        &opts,
+                        true,
+                        None,
+                    )?);
+                }
+                out
+            };
+
+            for slot in slot_kinds {
+                match slot {
+                    SlotKind::Direct(sp, req_outs) => targets.push((sp, req_outs)),
+                    SlotKind::Flake(g_idx, item_idx, req_outs) => {
+                        for sp in &group_results[g_idx][item_idx] {
+                            targets.push((sp.clone(), req_outs.clone()));
+                        }
+                    }
+                }
             }
         }
     }
@@ -1405,9 +1679,72 @@ fn cmd_hash(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
                 FsHashMode::Recursive
             });
             let effective_algo = algo.unwrap_or(HashAlgo::Sha256);
-            for p in &positionals {
-                let h = compute_path_hash_with_mode(Path::new(p), effective_mode, effective_algo)?;
-                println!("{}", format_nix_hash(&h, &fmt, false));
+            if positionals.len() >= 2 {
+                let n_workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(1, 8)
+                    .min(positionals.len());
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let abort = std::sync::atomic::AtomicBool::new(false);
+                let first_err: std::sync::Mutex<Option<io::Error>> = std::sync::Mutex::new(None);
+                let slots: Vec<std::sync::Mutex<Option<NixHash>>> =
+                    (0..positionals.len()).map(|_| std::sync::Mutex::new(None)).collect();
+                std::thread::scope(|s| {
+                    for _ in 0..n_workers {
+                        let positionals = &positionals;
+                        let next_idx = &next_idx;
+                        let abort = &abort;
+                        let first_err = &first_err;
+                        let slots = &slots;
+                        s.spawn(move || {
+                            loop {
+                                if abort.load(std::sync::atomic::Ordering::Relaxed) {
+                                    break;
+                                }
+                                let idx =
+                                    next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(p) = positionals.get(idx) else {
+                                    break;
+                                };
+                                match compute_path_hash_with_mode(
+                                    Path::new(p),
+                                    effective_mode,
+                                    effective_algo,
+                                ) {
+                                    Ok(h) => {
+                                        *slots[idx].lock().unwrap() = Some(h);
+                                    }
+                                    Err(e) => {
+                                        let mut guard = first_err.lock().unwrap();
+                                        if guard.is_none() {
+                                            *guard = Some(e);
+                                        }
+                                        abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        return;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+                if let Some(err) = first_err.into_inner().unwrap() {
+                    return Err(err);
+                }
+                for slot in slots {
+                    if let Some(h) = slot.into_inner().unwrap() {
+                        println!("{}", format_nix_hash(&h, &fmt, false));
+                    }
+                }
+            } else {
+                for p in &positionals {
+                    let h = compute_path_hash_with_mode(
+                        Path::new(p),
+                        effective_mode,
+                        effective_algo,
+                    )?;
+                    println!("{}", format_nix_hash(&h, &fmt, false));
+                }
             }
             Ok(())
         }

@@ -63,6 +63,7 @@ use smol_str::SmolStr;
 
 pub use crate::value::{Builtin, CoercionKind, NixAttrs, NixList, NixString, Value};
 pub use crate::value::json::to_nix_json_string;
+pub use crate::value::release_eval_arenas;
 
 pub(crate) const REPL_LOCATION: &str = "[code]";
 

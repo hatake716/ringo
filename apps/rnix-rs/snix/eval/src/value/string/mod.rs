@@ -151,12 +151,18 @@ where
 
 impl InternerInner {
     pub fn intern(&mut self, contents: &[u8]) -> NixString {
+        if contents.len() > MAX_INTERN_LEN {
+            return NixString::new_inner(contents, None, 1);
+        }
         let hashed = hash(contents);
         if let Some(s) = self
             .map
             .find(hashed, |m| unsafe { NixStringInner::data_slice(*m) == contents })
         {
             return NixString(*s);
+        }
+        if self.map.len() >= MAX_INTERNED_STRINGS {
+            return NixString::new_inner(contents, None, 1);
         }
 
         let string = NixString::new_inner(contents, None, IMMORTAL_REFCOUNT);
@@ -334,7 +340,7 @@ impl From<Box<str>> for NixString {
 
 impl From<ast::Ident> for NixString {
     fn from(ident: ast::Ident) -> Self {
-        ident.ident_token().unwrap().text().into()
+        Self::intern(ident.ident_token().unwrap().text().as_bytes())
     }
 }
 
@@ -428,8 +434,8 @@ mod arbitrary {
     }
 }
 
-/// Set non-scientifically. TODO(aspen): think more about what this should be
-const INTERN_THRESHOLD: usize = 32;
+const MAX_INTERN_LEN: usize = 64;
+const MAX_INTERNED_STRINGS: usize = 131_072;
 
 impl NixString {
     fn new(contents: &[u8], context: Option<Arc<NixContext>>) -> Self {
@@ -439,13 +445,31 @@ impl NixString {
         );
 
         if !cfg!(feature = "no_leak")
-            && contents.len() <= INTERN_THRESHOLD
+            && contents.len() <= MAX_INTERN_LEN
             && context.is_none()
         {
             return INTERNER.with(|i| i.intern(contents));
         }
 
         Self::new_inner(contents, context, 1)
+    }
+
+    /// Create an immortal contextless string (zero atomic refcount operations on clone/drop).
+    pub(crate) fn new_immortal(contents: &[u8]) -> Self {
+        Self::new_inner(contents, None, IMMORTAL_REFCOUNT)
+    }
+
+    /// Intern a contextless string slice into the bounded thread-local interner when short enough.
+    pub(crate) fn intern(contents: &[u8]) -> Self {
+        if !cfg!(feature = "no_leak") && contents.len() <= MAX_INTERN_LEN {
+            return INTERNER.with(|i| i.intern(contents));
+        }
+        Self::new_inner(contents, None, 1)
+    }
+
+    #[inline]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        self.0 == other.0
     }
 
     fn new_inner(contents: &[u8], context: Option<Arc<NixContext>>, initial_rc: u32) -> Self {
@@ -557,8 +581,8 @@ impl NixString {
         let mut context = self.context_arc().cloned();
         Self::extend_context_arc(&mut context, other.context_arc().cloned());
 
-        if !cfg!(feature = "no_leak") && total <= INTERN_THRESHOLD && context.is_none() {
-            let mut buf = [0u8; INTERN_THRESHOLD];
+        if !cfg!(feature = "no_leak") && total <= MAX_INTERN_LEN && context.is_none() {
+            let mut buf = [0u8; MAX_INTERN_LEN];
             buf[..a.len()].copy_from_slice(a);
             buf[a.len()..total].copy_from_slice(b);
             return INTERNER.with(|i| i.intern(&buf[..total]));

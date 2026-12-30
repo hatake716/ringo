@@ -1,11 +1,13 @@
 //! Nix garbage collector, GC roots, store optimiser (`.links` hardlinking), and store verifier.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use nix_compat::store_path::StorePath;
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
@@ -238,95 +240,261 @@ impl LocalNixStore {
     /// Deduplicate identical regular files across the store using content-addressed hardlinks
     /// under `<store_dir>/.links/<sha256>`, matching `nix-store --optimise`.
     pub fn optimise_store(&self) -> io::Result<OptimiseResult> {
-        let links_dir = self.store_dir().join(".links");
+        let store_dir = self.store_dir().to_path_buf();
+        let links_dir = store_dir.join(".links");
         std::fs::create_dir_all(&links_dir)?;
 
-        let mut res = OptimiseResult::default();
-        for sp in self.db.query_all_valid_paths()? {
-            let root = self.real_path(&sp);
-            if !root.exists() {
-                continue;
-            }
-            for entry in WalkDir::new(&root).into_iter().flatten() {
-                let p = entry.path();
-                let Ok(meta) = std::fs::symlink_metadata(p) else {
-                    continue;
-                };
-                if !meta.is_file() || meta.len() == 0 {
-                    continue;
-                }
-                let Ok(bytes) = std::fs::read(p) else {
-                    continue;
-                };
-                let hash = Sha256::digest(&bytes);
-                let link_name = data_encoding::HEXLOWER.encode(&hash);
-                let link_path = links_dir.join(&link_name);
+        let roots: Vec<PathBuf> = self
+            .db
+            .query_all_valid_paths()?
+            .into_iter()
+            .map(|sp| self.real_path(&sp))
+            .filter(|p| p.exists())
+            .collect();
+        if roots.is_empty() {
+            return Ok(OptimiseResult::default());
+        }
 
-                if !link_path.exists() {
-                    let _ = std::fs::hard_link(p, &link_path);
-                    continue;
-                }
+        let n_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(roots.len());
+        let next_idx = AtomicUsize::new(0);
+        let dedup_count = AtomicU64::new(0);
+        let saved_bytes = AtomicU64::new(0);
+        let link_locks: [Mutex<()>; 64] = std::array::from_fn(|_| Mutex::new(()));
+        let store_dir_lock = Mutex::new(());
+        let pid = std::process::id();
 
-                let Ok(link_meta) = std::fs::symlink_metadata(&link_path) else {
-                    continue;
-                };
-                if link_meta.ino() == meta.ino() && link_meta.dev() == meta.dev() {
-                    continue;
-                }
-                if link_meta.permissions().mode() != meta.permissions().mode() {
-                    continue;
-                }
+        std::thread::scope(|s| {
+            for worker_idx in 0..n_workers {
+                let roots = &roots;
+                let store_dir = &store_dir;
+                let links_dir = &links_dir;
+                let next_idx = &next_idx;
+                let dedup_count = &dedup_count;
+                let saved_bytes = &saved_bytes;
+                let link_locks = &link_locks;
+                let store_dir_lock = &store_dir_lock;
+                s.spawn(move || {
+                    let mut buf = vec![0u8; 256 * 1024];
+                    let mut local_dedup = 0u64;
+                    let mut local_saved = 0u64;
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(root) = roots.get(idx) else {
+                            break;
+                        };
+                        for entry in WalkDir::new(root).into_iter().flatten() {
+                            let p = entry.path();
+                            let Ok(meta) = std::fs::symlink_metadata(p) else {
+                                continue;
+                            };
+                            if !meta.is_file() || meta.len() == 0 {
+                                continue;
+                            }
+                            let Ok(mut f) = std::fs::File::open(p) else {
+                                continue;
+                            };
+                            let mut hasher = Sha256::new();
+                            let mut read_ok = true;
+                            loop {
+                                match f.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => hasher.update(&buf[..n]),
+                                    Err(_) => {
+                                        read_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            drop(f);
+                            if !read_ok {
+                                continue;
+                            }
 
-                // Temporarily unlock parent directory to atomically replace with hardlink
-                if let Some(parent) = p.parent() {
-                    let old_parent_mode = std::fs::metadata(parent)
-                        .ok()
-                        .map(|m| m.permissions().mode());
-                    let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
-                    let tmp = parent.join(format!(".rnix-opt-{}", std::process::id()));
-                    let _ = std::fs::remove_file(&tmp);
-                    if std::fs::hard_link(&link_path, &tmp).is_ok() {
-                        if std::fs::rename(&tmp, p).is_ok() {
-                            res.files_deduplicated += 1;
-                            res.bytes_saved += meta.len();
-                        } else {
-                            let _ = std::fs::remove_file(&tmp);
+                            let hash: [u8; 32] = hasher.finalize().into();
+                            let link_name = data_encoding::HEXLOWER.encode(&hash);
+                            let link_path = links_dir.join(&link_name);
+
+                            let stripe = &link_locks[(hash[0] as usize) & 63];
+                            let link_meta = {
+                                let _guard = stripe.lock();
+                                match std::fs::symlink_metadata(&link_path) {
+                                    Ok(m) => m,
+                                    Err(_) => match std::fs::hard_link(p, &link_path) {
+                                        Ok(()) => continue,
+                                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                                            match std::fs::symlink_metadata(&link_path) {
+                                                Ok(m) => m,
+                                                Err(_) => continue,
+                                            }
+                                        }
+                                        Err(_) => continue,
+                                    },
+                                }
+                            };
+
+                            if link_meta.ino() == meta.ino() && link_meta.dev() == meta.dev() {
+                                continue;
+                            }
+                            if link_meta.permissions().mode() != meta.permissions().mode() {
+                                continue;
+                            }
+
+                            // Temporarily unlock parent directory to atomically replace with hardlink.
+                            // Each worker owns disjoint `StorePath` roots; only top-level file paths share `store_dir`.
+                            if let Some(parent) = p.parent() {
+                                let _top_guard = (parent == store_dir.as_path())
+                                    .then(|| store_dir_lock.lock());
+                                let old_parent_mode = std::fs::metadata(parent)
+                                    .ok()
+                                    .map(|m| m.permissions().mode());
+                                let _ = std::fs::set_permissions(
+                                    parent,
+                                    std::fs::Permissions::from_mode(0o755),
+                                );
+                                let tmp = parent.join(format!(".rnix-opt-{pid}-{worker_idx}"));
+                                let _ = std::fs::remove_file(&tmp);
+                                if std::fs::hard_link(&link_path, &tmp).is_ok() {
+                                    if std::fs::rename(&tmp, p).is_ok() {
+                                        local_dedup += 1;
+                                        local_saved += meta.len();
+                                    } else {
+                                        let _ = std::fs::remove_file(&tmp);
+                                    }
+                                }
+                                if let Some(m) = old_parent_mode {
+                                    let _ = std::fs::set_permissions(
+                                        parent,
+                                        std::fs::Permissions::from_mode(m),
+                                    );
+                                }
+                            }
                         }
                     }
-                    if let Some(m) = old_parent_mode {
-                        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(m));
-                    }
-                }
+                    dedup_count.fetch_add(local_dedup, Ordering::Relaxed);
+                    saved_bytes.fetch_add(local_saved, Ordering::Relaxed);
+                });
             }
-        }
-        Ok(res)
+        });
+
+        Ok(OptimiseResult {
+            files_deduplicated: dedup_count.load(Ordering::Relaxed),
+            bytes_saved: saved_bytes.load(Ordering::Relaxed),
+        })
     }
 
     /// Verify all registered store paths exist on disk (and optionally verify NAR hashes).
     pub async fn verify_store(&self, check_contents: bool) -> io::Result<VerifyResult> {
-        let mut res = VerifyResult::default();
-        for sp in self.db.query_all_valid_paths()? {
-            res.checked_paths += 1;
-            let disk_path = self.real_path(&sp);
-            if !disk_path.exists() && !disk_path.is_symlink() {
-                res.missing_paths.push(sp);
-                continue;
-            }
-            if check_contents
-                && let Some(rec) = self.db.query_path_info(&sp)?
-            {
-                let scan = snix_store::nar::scan_and_hash_path(
-                    disk_path,
-                    vec![],
-                    snix_store::nar::DiskExtraHash::None,
-                )
-                .await?;
+        let items: Vec<(StorePath, PathBuf, Option<(u64, [u8; 32])>)> = if check_contents {
+            self.db
+                .query_all_valid_path_hashes()?
+                .into_iter()
+                .map(|(sp, nar_size, sha)| {
+                    let disk_path = self.real_path(&sp);
+                    (sp, disk_path, Some((nar_size, sha)))
+                })
+                .collect()
+        } else {
+            self.db
+                .query_all_valid_paths()?
+                .into_iter()
+                .map(|sp| {
+                    let disk_path = self.real_path(&sp);
+                    (sp, disk_path, None)
+                })
+                .collect()
+        };
 
-                if scan.nar_size != rec.nar_size || scan.nar_sha256 != rec.nar_sha256 {
-                    res.corrupted_paths.push(sp);
-                }
+        tokio::task::spawn_blocking(move || {
+            let checked_paths = items.len();
+            if items.is_empty() {
+                return Ok(VerifyResult::default());
             }
-        }
-        Ok(res)
+            let n_workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 8)
+                .min(items.len());
+            let next_idx = AtomicUsize::new(0);
+            let abort = AtomicBool::new(false);
+            let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
+            let worker_results: Mutex<Vec<(Vec<StorePath>, Vec<StorePath>)>> =
+                Mutex::new(Vec::with_capacity(n_workers));
+
+            std::thread::scope(|s| {
+                for _ in 0..n_workers {
+                    let items = &items;
+                    let next_idx = &next_idx;
+                    let abort = &abort;
+                    let first_err = &first_err;
+                    let worker_results = &worker_results;
+                    s.spawn(move || {
+                        let mut missing = Vec::new();
+                        let mut corrupted = Vec::new();
+                        loop {
+                            if abort.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            let Some((sp, disk_path, expected)) = items.get(idx) else {
+                                break;
+                            };
+                            if !disk_path.exists() && !disk_path.is_symlink() {
+                                missing.push(sp.clone());
+                                continue;
+                            }
+                            if let Some((exp_size, exp_sha)) = expected {
+                                match snix_store::nar::scan_and_hash_path_sync(
+                                    disk_path,
+                                    &[],
+                                    snix_store::nar::DiskExtraHash::None,
+                                ) {
+                                    Ok(scan) => {
+                                        if scan.nar_size != *exp_size
+                                            || scan.nar_sha256 != *exp_sha
+                                        {
+                                            corrupted.push(sp.clone());
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let mut guard = first_err.lock();
+                                        if guard.is_none() {
+                                            *guard = Some(e);
+                                        }
+                                        abort.store(true, Ordering::Relaxed);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        worker_results.lock().push((missing, corrupted));
+                    });
+                }
+            });
+
+            if let Some(err) = first_err.into_inner() {
+                return Err(err);
+            }
+
+            let mut missing_paths = Vec::new();
+            let mut corrupted_paths = Vec::new();
+            for (m, c) in worker_results.into_inner() {
+                missing_paths.extend(m);
+                corrupted_paths.extend(c);
+            }
+            missing_paths.sort();
+            corrupted_paths.sort();
+
+            Ok(VerifyResult {
+                checked_paths,
+                missing_paths,
+                corrupted_paths,
+            })
+        })
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))?
     }
 }

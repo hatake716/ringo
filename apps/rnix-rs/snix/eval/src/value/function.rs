@@ -1,6 +1,7 @@
 //! This module implements the runtime representation of functions.
-use std::{collections::BTreeMap, hash::Hash, rc::Rc};
+use std::{borrow::Borrow, hash::Hash, rc::Rc};
 
+use bstr::BStr;
 use codemap::Span;
 use smol_str::SmolStr;
 
@@ -10,8 +11,8 @@ use super::NixString;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Formals {
-    /// Map from argument name, to whether that argument is required
-    pub(crate) arguments: BTreeMap<NixString, bool>,
+    /// Sorted `(argument_name, has_default)` pairs.
+    pub(crate) arguments: Box<[(NixString, bool)]>,
 
     /// Do the formals of this function accept extra arguments
     pub(crate) ellipsis: bool,
@@ -29,13 +30,35 @@ impl Formals {
     ///
     /// This is true if it is either listed in the list of arguments, or the formals have an
     /// ellipsis
+    #[inline]
     pub(crate) fn contains<Q>(&self, arg: &Q) -> bool
     where
-        Q: ?Sized + Hash + Ord + Eq,
-        NixString: std::borrow::Borrow<Q>,
+        Q: ?Sized + Hash + Borrow<BStr> + Eq,
     {
-        self.ellipsis || self.arguments.contains_key(arg)
+        if self.ellipsis {
+            return true;
+        }
+        let key: &BStr = arg.borrow();
+        if self.arguments.len() <= 12 {
+            self.arguments.iter().any(|(k, _)| k.as_bstr() == key)
+        } else {
+            self.arguments
+                .binary_search_by(|(k, _)| k.as_bstr().cmp(key))
+                .is_ok()
+        }
     }
+}
+
+#[derive(Debug)]
+pub(crate) enum CurriedCapture {
+    Arg,
+    OuterUpvalue(usize),
+}
+
+#[derive(Debug)]
+pub(crate) struct CurriedInner {
+    pub(crate) inner: Rc<Lambda>,
+    pub(crate) captures: Box<[CurriedCapture]>,
 }
 
 /// The opcodes for a thunk or closure, plus the number of
@@ -68,6 +91,9 @@ pub struct Lambda {
     /// Parameter name for simple functions (e.g., `name: ...`).
     /// Used by builtins.toXML to generate proper parameter names.
     pub(crate) param_name: SmolStr,
+
+    /// Pre-decoded metadata when this lambda is a pure curried 2-argument function `a: b: ...`.
+    pub(crate) curried_inner: Option<Box<CurriedInner>>,
 }
 
 impl Lambda {

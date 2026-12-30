@@ -464,6 +464,7 @@ mod pure_builtins {
         if list.is_empty() {
             return Ok(nul);
         }
+        let op = try_value!(generators::request_force(&co, op).await);
         Ok(generators::request_foldl_strict(&co, op, nul, list).await)
     }
 
@@ -1567,6 +1568,7 @@ mod pure_builtins {
         // Nix doesn't assert that the length argument is
         // non-negative when the starting index is GTE the
         // string's length.
+        use bstr::BString;
         if beg >= x.len() {
             return Ok(Value::from(NixString::new_inherit_context_from(
                 &x,
@@ -1954,96 +1956,135 @@ impl GenericClosureKeys {
 }
 
 fn attach_sync_builtins(builtins: &mut [(&'static str, Value)]) {
-    fn sync_is_null(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        Ok(Value::Bool(matches!(args[0], Value::Null)))
+    fn sync_is_null(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        Some(Ok(Value::Bool(matches!(args[0], Value::Null))))
     }
-    fn sync_is_bool(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        Ok(Value::Bool(matches!(args[0], Value::Bool(_))))
+    fn sync_is_bool(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        Some(Ok(Value::Bool(matches!(args[0], Value::Bool(_)))))
     }
-    fn sync_is_int(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        Ok(Value::Bool(matches!(args[0], Value::Integer(_))))
+    fn sync_is_int(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        Some(Ok(Value::Bool(matches!(args[0], Value::Integer(_)))))
     }
-    fn sync_is_float(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        Ok(Value::Bool(matches!(args[0], Value::Float(_))))
+    fn sync_is_float(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        Some(Ok(Value::Bool(matches!(args[0], Value::Float(_)))))
     }
-    fn sync_is_string(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        Ok(Value::Bool(matches!(args[0], Value::String(_))))
+    fn sync_is_string(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        Some(Ok(Value::Bool(matches!(args[0], Value::String(_)))))
     }
-    fn sync_is_path(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        Ok(Value::Bool(matches!(args[0], Value::Path(_))))
+    fn sync_is_path(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        Some(Ok(Value::Bool(matches!(args[0], Value::Path(_)))))
     }
-    fn sync_is_list(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        Ok(Value::Bool(matches!(args[0], Value::List(_))))
+    fn sync_is_list(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        Some(Ok(Value::Bool(matches!(args[0], Value::List(_)))))
     }
-    fn sync_is_attrs(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        Ok(Value::Bool(matches!(args[0], Value::Attrs(_))))
+    fn sync_is_attrs(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        Some(Ok(Value::Bool(matches!(args[0], Value::Attrs(_)))))
     }
-    fn sync_is_function(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        Ok(Value::Bool(matches!(
+    fn sync_is_function(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        Some(Ok(Value::Bool(matches!(
             args[0],
             Value::Closure(_) | Value::Builtin(_)
-        )))
+        ))))
     }
-    fn sync_type_of(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        Ok(Value::from(args[0].type_of()))
+    fn sync_type_of(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        Some(Ok(Value::from(args[0].type_of())))
     }
-    fn sync_length(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        Ok(Value::Integer(args[0].to_list()?.len() as i64))
+    fn sync_length(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        Some(args[0].to_list().map(|l| Value::Integer(l.len() as i64)))
     }
-    fn sync_head(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        let xs = args[0].to_list()?;
-        xs.get(0).cloned().ok_or(ErrorKind::IndexOutOfBounds { index: 0 })
+    fn sync_head(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        let xs = match args[0].to_list() {
+            Ok(xs) => xs,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(
+            xs.get(0)
+                .cloned()
+                .ok_or(ErrorKind::IndexOutOfBounds { index: 0 }),
+        )
     }
-    fn sync_tail(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        let xs = args[0].to_list()?;
+    fn sync_tail(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        let xs = match args[0].to_list() {
+            Ok(xs) => xs,
+            Err(e) => return Some(Err(e)),
+        };
         if xs.is_empty() {
-            Err(ErrorKind::TailEmptyList)
+            Some(Err(ErrorKind::TailEmptyList))
         } else {
             let output: Vec<Value> = xs.into_iter().skip(1).collect();
-            Ok(Value::List(NixList::construct(output.len(), output)))
+            Some(Ok(Value::List(NixList::construct(output.len(), output))))
         }
     }
-    fn sync_elem_at(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        let xs = args[0].to_list()?;
-        let i = args[1].as_int()?;
+    fn sync_elem_at(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        let xs = match args[0].to_list() {
+            Ok(xs) => xs,
+            Err(e) => return Some(Err(e)),
+        };
+        let i = match args[1].as_int() {
+            Ok(i) => i,
+            Err(e) => return Some(Err(e)),
+        };
         if i < 0 {
-            Err(ErrorKind::IndexOutOfBounds { index: i })
+            Some(Err(ErrorKind::IndexOutOfBounds { index: i }))
         } else {
-            xs.get(i as usize)
-                .cloned()
-                .ok_or(ErrorKind::IndexOutOfBounds { index: i })
+            Some(
+                xs.get(i as usize)
+                    .cloned()
+                    .ok_or(ErrorKind::IndexOutOfBounds { index: i }),
+            )
         }
     }
-    fn sync_has_attr(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        let k = args[0].to_str()?;
-        let xs = args[1].to_attrs()?;
-        Ok(Value::Bool(xs.contains(&k)))
+    fn sync_has_attr(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        let k = match args[0].to_str() {
+            Ok(k) => k,
+            Err(e) => return Some(Err(e)),
+        };
+        let xs = match args[1].to_attrs() {
+            Ok(xs) => xs,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(Ok(Value::Bool(xs.contains(&k))))
     }
-    fn sync_get_attr(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        let k = args[0].to_str()?;
-        let xs = args[1].to_attrs()?;
-        xs.select(&k).cloned().ok_or_else(|| ErrorKind::AttributeNotFound {
+    fn sync_get_attr(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        let k = match args[0].to_str() {
+            Ok(k) => k,
+            Err(e) => return Some(Err(e)),
+        };
+        let xs = match args[1].to_attrs() {
+            Ok(xs) => xs,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(xs.select(&k).cloned().ok_or_else(|| ErrorKind::AttributeNotFound {
             name: k.to_string(),
-        })
+        }))
     }
-    fn sync_attr_names(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        let xs = args[0].to_attrs()?;
+    fn sync_attr_names(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        let xs = match args[0].to_attrs() {
+            Ok(xs) => xs,
+            Err(e) => return Some(Err(e)),
+        };
         let mut output = Vec::with_capacity(xs.len());
         for (k, _) in xs.iter_sorted() {
             output.push(Value::from(k.clone()));
         }
-        Ok(Value::List(NixList::construct(output.len(), output)))
+        Some(Ok(Value::List(NixList::construct(output.len(), output))))
     }
-    fn sync_attr_values(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        let xs = args[0].to_attrs()?;
+    fn sync_attr_values(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        let xs = match args[0].to_attrs() {
+            Ok(xs) => xs,
+            Err(e) => return Some(Err(e)),
+        };
         let mut output = Vec::with_capacity(xs.len());
         for (_, v) in xs.iter_sorted() {
             output.push(v.clone());
         }
-        Ok(Value::List(NixList::construct(output.len(), output)))
+        Some(Ok(Value::List(NixList::construct(output.len(), output))))
     }
-    fn sync_map(args: &mut [Value], span: codemap::Span) -> Result<Value, ErrorKind> {
-        let list = args[1].to_list()?;
+    fn sync_map(args: &mut [Value], span: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        let list = match args[1].to_list() {
+            Ok(l) => l,
+            Err(e) => return Some(Err(e)),
+        };
         let f = &args[0];
         let mut out = Vec::with_capacity(list.len());
         for val in list {
@@ -2053,12 +2094,15 @@ fn attach_sync_builtins(builtins: &mut [(&'static str, Value)]) {
                 span,
             )));
         }
-        Ok(Value::List(out.into()))
+        Some(Ok(Value::List(out.into())))
     }
-    fn sync_map_attrs(args: &mut [Value], span: codemap::Span) -> Result<Value, ErrorKind> {
-        let attrs = args[1].to_attrs()?;
+    fn sync_map_attrs(args: &mut [Value], span: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        let attrs = match args[1].to_attrs() {
+            Ok(a) => a,
+            Err(e) => return Some(Err(e)),
+        };
         if attrs.is_empty() {
-            return Ok(Value::attrs(NixAttrs::empty()));
+            return Some(Ok(Value::attrs(NixAttrs::empty())));
         }
         let f = &args[0];
         let out = attrs.map_values(|k, v| {
@@ -2069,13 +2113,21 @@ fn attach_sync_builtins(builtins: &mut [(&'static str, Value)]) {
                 span,
             ))
         });
-        Ok(Value::attrs(out))
+        Some(Ok(Value::attrs(out)))
     }
-    fn sync_gen_list(args: &mut [Value], span: codemap::Span) -> Result<Value, ErrorKind> {
-        let len = args[1].as_int()?;
-        let cap: usize = len
-            .try_into()
-            .map_err(|_| ErrorKind::Abort(format!("can not create list of size {len}")))?;
+    fn sync_gen_list(args: &mut [Value], span: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        let len = match args[1].as_int() {
+            Ok(l) => l,
+            Err(e) => return Some(Err(e)),
+        };
+        let cap: usize = match len.try_into() {
+            Ok(c) => c,
+            Err(_) => {
+                return Some(Err(ErrorKind::Abort(format!(
+                    "can not create list of size {len}"
+                ))));
+            }
+        };
         let f = &args[0];
         let mut out = Vec::with_capacity(cap);
         for i in 0..len {
@@ -2085,58 +2137,341 @@ fn attach_sync_builtins(builtins: &mut [(&'static str, Value)]) {
                 span,
             )));
         }
-        Ok(Value::List(out.into()))
+        Some(Ok(Value::List(out.into())))
     }
-    fn sync_function_args(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+    fn sync_function_args(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
         if matches!(args[0], Value::Builtin(_)) {
-            return Ok(Value::attrs(NixAttrs::empty()));
+            return Some(Ok(Value::attrs(NixAttrs::empty())));
         }
-        let lambda = args[0].as_closure()?.lambda();
-        let Some(formals) = &lambda.formals else {
-            return Ok(Value::attrs(NixAttrs::empty()));
+        let lambda = match args[0].as_closure() {
+            Ok(c) => c.lambda(),
+            Err(e) => return Some(Err(e)),
         };
-        Ok(Value::attrs(NixAttrs::from_iter(
+        let Some(formals) = &lambda.formals else {
+            return Some(Ok(Value::attrs(NixAttrs::empty())));
+        };
+        Some(Ok(Value::attrs(NixAttrs::from_iter(
             formals.arguments.iter().map(|(k, v)| (k.clone(), *v)),
-        )))
+        ))))
     }
-    fn sync_intersect_attrs(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
+    fn sync_intersect_attrs(
+        args: &mut [Value],
+        _: codemap::Span,
+    ) -> Option<Result<Value, ErrorKind>> {
         if matches!(args[0], Value::Attrs(_)) && matches!(args[1], Value::Attrs(_)) {
-            let x = args[0].to_attrs()?;
-            let y = args[1].to_attrs()?;
-            return Ok(Value::attrs(x.intersect(&y)));
+            let x = match args[0].to_attrs() {
+                Ok(a) => a,
+                Err(e) => return Some(Err(e)),
+            };
+            let y = match args[1].to_attrs() {
+                Ok(a) => a,
+                Err(e) => return Some(Err(e)),
+            };
+            return Some(Ok(Value::attrs(x.intersect(&y))));
         }
-        Err(ErrorKind::TypeError {
+        Some(Err(ErrorKind::TypeError {
             expected: "set",
             actual: if matches!(args[0], Value::Attrs(_)) {
                 args[1].type_of()
             } else {
                 args[0].type_of()
             },
-        })
+        }))
     }
-    fn sync_add(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        arithmetic_op!(&args[0], &args[1], +)
+    fn sync_add(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        Some(arithmetic_op!(&args[0], &args[1], +))
     }
-    fn sync_sub(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        arithmetic_op!(&args[0], &args[1], -)
+    fn sync_sub(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        Some(arithmetic_op!(&args[0], &args[1], -))
     }
-    fn sync_mul(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        arithmetic_op!(&args[0], &args[1], *)
+    fn sync_mul(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        Some(arithmetic_op!(&args[0], &args[1], *))
     }
-    fn sync_div(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        arithmetic_op!(&args[0], &args[1], /)
+    fn sync_div(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        Some(arithmetic_op!(&args[0], &args[1], /))
     }
-    fn sync_bit_and(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        Ok(Value::Integer(args[0].as_int()? & args[1].as_int()?))
+    fn sync_bit_and(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        let a = match args[0].as_int() {
+            Ok(i) => i,
+            Err(e) => return Some(Err(e)),
+        };
+        let b = match args[1].as_int() {
+            Ok(i) => i,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(Ok(Value::Integer(a & b)))
     }
-    fn sync_bit_or(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        Ok(Value::Integer(args[0].as_int()? | args[1].as_int()?))
+    fn sync_bit_or(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        let a = match args[0].as_int() {
+            Ok(i) => i,
+            Err(e) => return Some(Err(e)),
+        };
+        let b = match args[1].as_int() {
+            Ok(i) => i,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(Ok(Value::Integer(a | b)))
     }
-    fn sync_bit_xor(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        Ok(Value::Integer(args[0].as_int()? ^ args[1].as_int()?))
+    fn sync_bit_xor(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        let a = match args[0].as_int() {
+            Ok(i) => i,
+            Err(e) => return Some(Err(e)),
+        };
+        let b = match args[1].as_int() {
+            Ok(i) => i,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(Ok(Value::Integer(a ^ b)))
     }
-    fn sync_seq(args: &mut [Value], _: codemap::Span) -> Result<Value, ErrorKind> {
-        Ok(std::mem::replace(&mut args[1], Value::Null))
+    fn sync_seq(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        Some(Ok(std::mem::replace(&mut args[1], Value::Null)))
+    }
+    fn sync_trace_verbose(
+        args: &mut [Value],
+        _: codemap::Span,
+    ) -> Option<Result<Value, ErrorKind>> {
+        Some(Ok(std::mem::replace(&mut args[1], Value::Null)))
+    }
+    fn sync_break(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        Some(Ok(std::mem::replace(&mut args[0], Value::Null)))
+    }
+    fn sync_string_length(
+        args: &mut [Value],
+        _: codemap::Span,
+    ) -> Option<Result<Value, ErrorKind>> {
+        let Value::String(ref s) = args[0] else {
+            return None;
+        };
+        Some(Ok(Value::Integer(s.len() as i64)))
+    }
+    fn sync_substring(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        let beg = match args[0].as_int() {
+            Ok(i) => i,
+            Err(e) => return Some(Err(e)),
+        };
+        let len = match args[1].as_int() {
+            Ok(i) => i,
+            Err(e) => return Some(Err(e)),
+        };
+        let Value::String(ref x) = args[2] else {
+            return None;
+        };
+        if beg < 0 {
+            return Some(Err(ErrorKind::IndexOutOfBounds { index: beg }));
+        }
+        let beg = beg as usize;
+        use bstr::BString;
+        if beg >= x.len() {
+            return Some(Ok(Value::from(NixString::new_inherit_context_from(
+                x,
+                BString::default(),
+            ))));
+        }
+        let end = if len < 0 {
+            x.len()
+        } else {
+            cmp::min(beg + (len as usize), x.len())
+        };
+        Some(Ok(Value::from(NixString::new_inherit_context_from(
+            x,
+            &x[beg..end],
+        ))))
+    }
+    fn sync_dir_of(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        use bstr::{B, ByteSlice};
+        use os_str_bytes::OsStringBytes;
+        match &args[0] {
+            Value::String(s) => {
+                let result = s
+                    .rfind_char('/')
+                    .map(|last_slash| {
+                        let x = &s[..last_slash];
+                        if x.is_empty() { B("/") } else { x }
+                    })
+                    .unwrap_or(b".");
+                Some(Ok(Value::from(NixString::new_inherit_context_from(
+                    s, result,
+                ))))
+            }
+            Value::Path(p) => {
+                let bs = p.as_os_str().as_encoded_bytes();
+                let result = bstr::BStr::new(bs)
+                    .rfind_char('/')
+                    .map(|last_slash| {
+                        let x = &bs[..last_slash];
+                        if x.is_empty() { B("/") } else { x }
+                    })
+                    .unwrap_or(b".");
+                Some(Ok(Value::Path(Box::new(PathBuf::from(
+                    std::ffi::OsString::assert_from_raw_vec(result.to_owned()),
+                )))))
+            }
+            _ => None,
+        }
+    }
+    fn sync_base_name_of(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        use bstr::ByteSlice;
+        match &args[0] {
+            Value::String(s) => {
+                let out = match s.rfind_char('/') {
+                    Some(last_slash) => &s[(last_slash + 1)..],
+                    None => s.as_bytes(),
+                };
+                Some(Ok(NixString::new_inherit_context_from(s, out).into()))
+            }
+            Value::Path(p) => {
+                let bs = p.as_os_str().as_encoded_bytes();
+                let out = match bstr::BStr::new(bs).rfind_char('/') {
+                    Some(last_slash) => &bs[(last_slash + 1)..],
+                    None => bs,
+                };
+                Some(Ok(NixString::from(out).into()))
+            }
+            _ => None,
+        }
+    }
+    fn sync_concat_lists(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        let lists = match args[0].to_list() {
+            Ok(l) => l,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut total = 0usize;
+        let mut forced_lists: Vec<NixList> = Vec::with_capacity(lists.len());
+        for val in lists.iter() {
+            let l = match val {
+                Value::List(l) => l.clone(),
+                Value::Thunk(t) => match t.peek_forced() {
+                    Some(Value::List(l)) => l,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            total += l.len();
+            forced_lists.push(l);
+        }
+        let mut out = Vec::with_capacity(total);
+        for l in forced_lists {
+            out.extend(l);
+        }
+        Some(Ok(Value::List(out.into())))
+    }
+    fn sync_remove_attrs(args: &mut [Value], _: codemap::Span) -> Option<Result<Value, ErrorKind>> {
+        let attrs = match args[0].to_attrs() {
+            Ok(a) => a,
+            Err(e) => return Some(Err(e)),
+        };
+        let keys = match args[1].to_list() {
+            Ok(l) => l,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut set = FxHashSet::with_capacity_and_hasher(keys.len(), rustc_hash::FxBuildHasher);
+        for val in keys.iter() {
+            match val {
+                Value::String(s) if !s.has_context() => {
+                    set.insert(s.clone());
+                }
+                Value::Thunk(t) => match t.peek_forced() {
+                    Some(Value::String(s)) if !s.has_context() => {
+                        set.insert(s);
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        Some(Ok(Value::attrs(attrs.remove_attrs(&set))))
+    }
+    fn sync_concat_strings_sep(
+        args: &mut [Value],
+        _: codemap::Span,
+    ) -> Option<Result<Value, ErrorKind>> {
+        let mut separator = match args[0].to_contextful_str() {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        let list = match args[1].to_list() {
+            Ok(l) => l,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut strs: Vec<NixString> = Vec::with_capacity(list.len());
+        let mut total_bytes = 0usize;
+        for val in list.iter() {
+            let s = match val {
+                Value::String(s) => s.clone(),
+                Value::Thunk(t) => match t.peek_forced() {
+                    Some(Value::String(s)) => s,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            total_bytes += s.len();
+            strs.push(s);
+        }
+        if !strs.is_empty() {
+            total_bytes += separator.len() * (strs.len() - 1);
+        }
+        use crate::NixContext;
+        use bstr::{BString, ByteVec};
+        let mut context: Option<Arc<NixContext>> = separator.take_context_arc();
+        let mut res = BString::from(Vec::with_capacity(total_bytes));
+        for (i, mut s) in strs.into_iter().enumerate() {
+            if i != 0 {
+                res.push_str(&separator);
+            }
+            res.push_str(&s);
+            NixString::extend_context_arc(&mut context, s.take_context_arc());
+        }
+        Some(Ok(NixString::new_context_from_arc(context, res).into()))
+    }
+    fn sync_list_to_attrs(
+        args: &mut [Value],
+        _: codemap::Span,
+    ) -> Option<Result<Value, ErrorKind>> {
+        let list = match args[0].to_list() {
+            Ok(l) => l,
+            Err(e) => return Some(Err(e)),
+        };
+        if list.is_empty() {
+            return Some(Ok(Value::attrs(NixAttrs::empty())));
+        }
+        let mut pairs: Vec<(NixString, Value)> = Vec::with_capacity(list.len());
+        for val in list.iter() {
+            let attrs = match val {
+                Value::Attrs(a) => a.clone(),
+                Value::Thunk(t) => match t.peek_forced() {
+                    Some(Value::Attrs(a)) => a,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let name_val = attrs.select("name")?;
+            let value_val = attrs.select("value")?;
+            let name = match name_val {
+                Value::String(s) if !s.has_context() => s.clone(),
+                Value::Thunk(t) => match t.peek_forced() {
+                    Some(Value::String(s)) if !s.has_context() => s,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            pairs.push((name, value_val.clone()));
+        }
+        if pairs.len() <= 16 {
+            let mut entries: Vec<(NixString, Value)> = Vec::with_capacity(pairs.len());
+            for (name, value) in pairs {
+                if !entries.iter().any(|(k, _)| k == &name) {
+                    entries.push((name, value));
+                }
+            }
+            entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            return Some(Ok(Value::attrs(NixAttrs::from_sorted_parts(entries, None))));
+        }
+        let mut map =
+            FxHashMap::with_capacity_and_hasher(pairs.len(), rustc_hash::FxBuildHasher);
+        for (name, value) in pairs {
+            map.entry(name).or_insert(value);
+        }
+        Some(Ok(Value::attrs(NixAttrs::from(map))))
     }
 
     for (name, val) in builtins.iter_mut() {
@@ -2172,6 +2507,16 @@ fn attach_sync_builtins(builtins: &mut [(&'static str, Value)]) {
             "bitOr" => Some((0b11, 0, sync_bit_or)),
             "bitXor" => Some((0b11, 0, sync_bit_xor)),
             "seq" => Some((0b01, 0, sync_seq)),
+            "traceVerbose" => Some((0b00, 0b11, sync_trace_verbose)),
+            "break" => Some((0b00, 0b01, sync_break)),
+            "stringLength" => Some((0b01, 0, sync_string_length)),
+            "substring" => Some((0b111, 0, sync_substring)),
+            "dirOf" => Some((0b01, 0, sync_dir_of)),
+            "baseNameOf" => Some((0b01, 0, sync_base_name_of)),
+            "concatLists" => Some((0b01, 0, sync_concat_lists)),
+            "removeAttrs" => Some((0b11, 0, sync_remove_attrs)),
+            "concatStringsSep" => Some((0b11, 0, sync_concat_strings_sep)),
+            "listToAttrs" => Some((0b01, 0, sync_list_to_attrs)),
             _ => None,
         };
         if let (Some((strict_mask, catch_mask, f)), Value::Builtin(b)) = (spec, val) {
@@ -2391,7 +2736,28 @@ mod placeholder_builtins {
 }
 
 pub fn placeholders() -> Vec<(&'static str, Value)> {
-    placeholder_builtins::builtins()
+    fn sync_add_error_context(
+        args: &mut [Value],
+        _: codemap::Span,
+    ) -> Option<Result<Value, ErrorKind>> {
+        Some(Ok(std::mem::replace(&mut args[1], Value::Null)))
+    }
+    let mut list = placeholder_builtins::builtins();
+    for (name, val) in list.iter_mut() {
+        if *name == "addErrorContext"
+            && let Value::Builtin(b) = val
+        {
+            let updated = std::mem::replace(
+                b,
+                crate::value::Builtin::new("", None, 0, |_| {
+                    unreachable!("placeholder builtin swapped immediately")
+                }),
+            )
+            .set_sync(0b00, 0b11, sync_add_error_context);
+            *b = updated;
+        }
+    }
+    list
 }
 
 #[cfg(test)]

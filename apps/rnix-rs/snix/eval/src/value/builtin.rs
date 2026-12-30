@@ -26,7 +26,8 @@ impl<F: Fn(Vec<Value>) -> Generator> BuiltinGen for F {}
 
 /// Optional synchronous fast-path function invoked directly by the VM when all
 /// strict arguments are already forced (avoiding `genawaiter` allocation).
-pub type BuiltinSyncFn = fn(&mut [Value], Span) -> Result<Value, ErrorKind>;
+/// Returning `None` falls back cleanly to the asynchronous generator implementation.
+pub type BuiltinSyncFn = fn(&mut [Value], Span) -> Option<Result<Value, ErrorKind>>;
 
 struct BuiltinDef {
     name: &'static str,
@@ -102,7 +103,7 @@ fn try_run_sync(def: &BuiltinDef, args: &mut [Value], span: Span) -> Option<Resu
             }
         }
     }
-    Some(sync_fn(args, span))
+    sync_fn(args, span)
 }
 
 impl Builtin {

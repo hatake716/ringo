@@ -15,6 +15,9 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use url::Url;
 
+#[path = "git_inproc.rs"]
+mod git_inproc;
+
 use super::FetcherError;
 
 /// Options for fetching a Git repository.
@@ -182,7 +185,7 @@ async fn prepare_git_checkout(
         && args.r#ref.is_none()
     {
         // Check if working tree is dirty
-        let status = run_git(Some(local), &["status", "--porcelain"]).await?;
+        let status = run_git(Some(local), &["status", "--porcelain", "-uno"]).await?;
         dirty = !status.is_empty();
 
         if dirty {
@@ -759,22 +762,155 @@ fn insert_git_tree_entry(root: &mut GitDirTree, rel_bytes: &[u8], entry: GitTree
     cur.entries.insert(prev.to_vec(), entry);
 }
 
+const GIT_NAR_IO_BUF_SIZE: usize = 256 * 1024;
+const GIT_NAR_BATCH_FILES: usize = 128;
+const GIT_PARALLEL_NAR_FILE_THRESHOLD: usize = 16;
+
+fn collect_git_small_files<'a>(dir: &'a GitDirTree, out: &mut Vec<(&'a Path, u64)>, regular: &mut usize) {
+    for entry in dir.entries.values() {
+        match entry {
+            GitTreeEntry::Dir(sub) => collect_git_small_files(sub, out, regular),
+            GitTreeEntry::Symlink { .. } => {}
+            GitTreeEntry::File { src, size, .. } => {
+                *regular += 1;
+                if *size > 0 && *size <= GIT_NAR_IO_BUF_SIZE as u64 {
+                    out.push((src.as_path(), *size));
+                }
+            }
+        }
+    }
+}
+
+fn read_git_small_file(src: &Path, size: u64) -> std::io::Result<Vec<u8>> {
+    let mut f = std::fs::File::open(src)?;
+    let target = size as usize;
+    let mut buf = vec![0u8; target];
+    let mut pos = 0usize;
+    while pos < target {
+        let n = std::io::Read::read(&mut f, &mut buf[pos..])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("file '{}' truncated while hashing git tree", src.display()),
+            ));
+        }
+        pos += n;
+    }
+    Ok(buf)
+}
+
+struct GitSmallBatchReader<'a> {
+    files: &'a [(&'a Path, u64)],
+    cursor: usize,
+    batch_start: usize,
+    batch: Vec<std::io::Result<Vec<u8>>>,
+}
+
+impl<'a> GitSmallBatchReader<'a> {
+    fn new(files: &'a [(&'a Path, u64)]) -> Self {
+        Self {
+            files,
+            cursor: 0,
+            batch_start: 0,
+            batch: Vec::new(),
+        }
+    }
+
+    fn take_next(&mut self) -> std::io::Result<Vec<u8>> {
+        let idx = self.cursor;
+        self.cursor += 1;
+        let rel = idx.wrapping_sub(self.batch_start);
+        if rel >= self.batch.len() {
+            self.batch.clear();
+            self.batch_start = idx;
+            let end = (idx + GIT_NAR_BATCH_FILES).min(self.files.len());
+            let slice = &self.files[idx..end];
+            if slice.len() >= 8 {
+                let n_workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(1, 8)
+                    .min(slice.len());
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let slots: Vec<std::sync::Mutex<Option<std::io::Result<Vec<u8>>>>> =
+                    (0..slice.len()).map(|_| std::sync::Mutex::new(None)).collect();
+                std::thread::scope(|s| {
+                    for _ in 0..n_workers {
+                        let next_idx = &next_idx;
+                        let slots = &slots;
+                        s.spawn(move || {
+                            loop {
+                                let i =
+                                    next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(&(p, sz)) = slice.get(i) else {
+                                    break;
+                                };
+                                let r = read_git_small_file(p, sz);
+                                *slots[i].lock().unwrap() = Some(r);
+                            }
+                        });
+                    }
+                });
+                self.batch = slots
+                    .into_iter()
+                    .map(|m| m.into_inner().unwrap().unwrap())
+                    .collect();
+            } else {
+                self.batch = slice
+                    .iter()
+                    .map(|&(p, sz)| read_git_small_file(p, sz))
+                    .collect();
+            }
+        }
+        std::mem::replace(
+            &mut self.batch[idx - self.batch_start],
+            Err(std::io::Error::other("consumed")),
+        )
+    }
+}
+
 fn write_git_tree_to_nar<W: Write>(
     dir: &GitDirTree,
     nar_node: nix_compat::nar::writer::Node<'_, W>,
+    io_buf: &mut [u8],
+) -> std::io::Result<()> {
+    let mut small_files = Vec::new();
+    let mut regular = 0usize;
+    collect_git_small_files(dir, &mut small_files, &mut regular);
+    let mut small_reader = (regular >= GIT_PARALLEL_NAR_FILE_THRESHOLD && !small_files.is_empty())
+        .then(|| GitSmallBatchReader::new(&small_files));
+    write_git_tree_to_nar_inner(dir, nar_node, &mut small_reader, io_buf)
+}
+
+fn write_git_tree_to_nar_inner<W: Write>(
+    dir: &GitDirTree,
+    nar_node: nix_compat::nar::writer::Node<'_, W>,
+    small_reader: &mut Option<GitSmallBatchReader<'_>>,
     io_buf: &mut [u8],
 ) -> std::io::Result<()> {
     let mut nar_dir = nar_node.directory()?;
     for (name, entry) in &dir.entries {
         let child = nar_dir.entry(name)?;
         match entry {
-            GitTreeEntry::Dir(sub) => write_git_tree_to_nar(sub, child, io_buf)?,
+            GitTreeEntry::Dir(sub) => {
+                write_git_tree_to_nar_inner(sub, child, small_reader, io_buf)?;
+            }
             GitTreeEntry::Symlink { target } => child.symlink(target)?,
             GitTreeEntry::File {
                 src,
                 size,
                 executable,
             } => {
+                if *size > 0
+                    && *size <= GIT_NAR_IO_BUF_SIZE as u64
+                    && let Some(sr) = small_reader.as_mut()
+                {
+                    let data = sr.take_next()?;
+                    let (w, manual) = child.file_manual_write(*executable, *size)?;
+                    w.write_all(&data)?;
+                    manual.close(w)?;
+                    continue;
+                }
                 let (w, manual) = child.file_manual_write(*executable, *size)?;
                 let mut f = std::fs::File::open(src)?;
                 let mut remaining = *size;
@@ -829,8 +965,18 @@ async fn fetch_local_git_in_place<PS: PathInfoService>(
     local: &Path,
     args: &GitFetchArgs,
 ) -> Result<Option<GitFetchResult>, FetcherError> {
+    let local_for_inproc = local.to_path_buf();
+    let shallow_flag = args.shallow;
+    if let Ok(Some(snap)) = tokio::task::spawn_blocking(move || {
+        git_inproc::inspect_local_git_inproc(&local_for_inproc, shallow_flag)
+    })
+    .await
+    {
+        return fetch_local_git_from_inproc(path_info_service, name, local, args, snap).await;
+    }
+
     let (status_res, log_res, count_res, ls_res) = tokio::join!(
-        run_git(Some(local), &["status", "--porcelain"]),
+        run_git(Some(local), &["status", "--porcelain", "-uno"]),
         run_git(Some(local), &["log", "-1", "--format=%H%n%T%n%ct", "HEAD"]),
         async {
             if args.shallow {
@@ -1133,6 +1279,251 @@ async fn fetch_local_git_in_place<PS: PathInfoService>(
     Ok(None)
 }
 
+async fn fetch_local_git_from_inproc<PS: PathInfoService>(
+    path_info_service: &PS,
+    name: &StorePathName,
+    local: &Path,
+    args: &GitFetchArgs,
+    snap: git_inproc::InProcGitSnapshot,
+) -> Result<Option<GitFetchResult>, FetcherError> {
+    let dirty = snap.dirty;
+    if !dirty && args.export_ignore {
+        // Defer clean exportIgnore repos to `git archive` so directory-level `.gitattributes` rules match git exactly.
+        return Ok(None);
+    }
+    let rev = if dirty {
+        "0000000000000000000000000000000000000000".to_string()
+    } else {
+        snap.head_rev
+    };
+    let short_rev: String = rev.chars().take(7).collect();
+    let rev_count = snap.rev_count;
+    let head_commit_time = snap.head_commit_time;
+
+    if !dirty && !args.export_ignore {
+        let tree_oid_owned = snap.tree_oid.clone();
+        let cache_hit = tokio::task::spawn_blocking(move || {
+            let cache = load_git_tree_cache();
+            cache.get(&tree_oid_owned).and_then(|e| {
+                let bytes = data_encoding::HEXLOWER.decode(e.nar_sha256.as_bytes()).ok()?;
+                let sha: [u8; 32] = bytes.try_into().ok()?;
+                Some((e.nar_size, sha))
+            })
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if let Some((nar_size, nar_sha256)) = cache_hit {
+            if let Some(exp) = args.exp_nar_sha256
+                && exp != nar_sha256
+            {
+                let fallback_url =
+                    Url::parse(&args.url).unwrap_or_else(|_| Url::parse("file:///git").unwrap());
+                return Err(FetcherError::hash_mismatch(
+                    fallback_url,
+                    NixHash::Sha256(exp),
+                    NixHash::Sha256(nar_sha256),
+                ));
+            }
+            let ca_hash = CAHash::Nar(NixHash::Sha256(nar_sha256));
+            let store_path =
+                build_ca_path(name, true, &ca_hash.hash(), [], false).to_owned();
+            if path_info_service
+                .has(*store_path.digest())
+                .await
+                .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
+            {
+                let path_meta = PathMetadata {
+                    store_path: store_path.clone(),
+                    references: vec![],
+                    nar_size,
+                    nar_sha256,
+                    signatures: vec![],
+                    deriver: None,
+                    ca: Some(ca_hash),
+                };
+                return Ok(Some(GitFetchResult {
+                    store_path,
+                    path_info: path_meta,
+                    rev,
+                    short_rev,
+                    rev_count,
+                    last_modified: head_commit_time,
+                    last_modified_date: format_nix_timestamp(head_commit_time),
+                    submodules: false,
+                    dirty: false,
+                }));
+            }
+        }
+    }
+
+    let ignored: std::collections::HashSet<Vec<u8>> = if args.export_ignore {
+        let rel_only: Vec<&[u8]> = snap.entries.iter().map(|e| e.rel_path.as_slice()).collect();
+        collect_export_ignored_paths(local, &rel_only)
+            .await?
+            .into_iter()
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+
+    let local_owned = local.to_path_buf();
+    let tree_oid_owned = snap.tree_oid.clone();
+    let can_cache = !dirty && !args.export_ignore;
+    let last_modified = if dirty {
+        head_commit_time.max(snap.max_dirty_mtime)
+    } else {
+        head_commit_time
+    };
+    let entries = snap.entries;
+
+    let (tree, nar_size, nar_sha256) = tokio::task::spawn_blocking(
+        move || -> std::io::Result<(GitDirTree, u64, [u8; 32])> {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+
+            let mut root = GitDirTree::default();
+            for item in entries {
+                if ignored.contains(&item.rel_path) {
+                    continue;
+                }
+                if item.gitlink {
+                    if !dirty || item.exists {
+                        insert_git_tree_entry(
+                            &mut root,
+                            &item.rel_path,
+                            GitTreeEntry::Dir(GitDirTree::default()),
+                        );
+                    }
+                    continue;
+                }
+                if !item.exists {
+                    continue;
+                }
+                if item.symlink {
+                    let target = match item.symlink_target {
+                        Some(t) => t,
+                        None => {
+                            let rel = Path::new(OsStr::from_bytes(&item.rel_path));
+                            std::fs::read_link(local_owned.join(rel))?
+                                .as_os_str()
+                                .as_bytes()
+                                .to_vec()
+                        }
+                    };
+                    insert_git_tree_entry(
+                        &mut root,
+                        &item.rel_path,
+                        GitTreeEntry::Symlink { target },
+                    );
+                } else if item.regular {
+                    let src = local_owned.join(Path::new(OsStr::from_bytes(&item.rel_path)));
+                    insert_git_tree_entry(
+                        &mut root,
+                        &item.rel_path,
+                        GitTreeEntry::File {
+                            src,
+                            size: item.size,
+                            executable: item.executable,
+                        },
+                    );
+                }
+            }
+
+            let mut writer = NarHashSizeWriter {
+                digester: Sha256Digester::new(),
+                size: 0,
+            };
+            let mut io_buf = vec![0u8; 256 * 1024];
+            {
+                let mut bw = std::io::BufWriter::with_capacity(256 * 1024, &mut writer);
+                let nar_node = nix_compat::nar::writer::open(&mut bw)?;
+                write_git_tree_to_nar(&root, nar_node, &mut io_buf)?;
+                bw.flush()?;
+            }
+            let sha: [u8; 32] = writer.digester.finalize().into();
+            if can_cache {
+                store_git_tree_cache(&tree_oid_owned, writer.size, sha);
+            }
+            Ok((root, writer.size, sha))
+        },
+    )
+    .await
+    .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
+    .map_err(FetcherError::Io)?;
+
+    if let Some(exp) = args.exp_nar_sha256
+        && exp != nar_sha256
+    {
+        let fallback_url =
+            Url::parse(&args.url).unwrap_or_else(|_| Url::parse("file:///git").unwrap());
+        return Err(FetcherError::hash_mismatch(
+            fallback_url,
+            NixHash::Sha256(exp),
+            NixHash::Sha256(nar_sha256),
+        ));
+    }
+
+    let ca_hash = CAHash::Nar(NixHash::Sha256(nar_sha256));
+    let store_path = build_ca_path(name, true, &ca_hash.hash(), [], false).to_owned();
+    let path_meta = PathMetadata {
+        store_path: store_path.clone(),
+        references: vec![],
+        nar_size,
+        nar_sha256,
+        signatures: vec![],
+        deriver: None,
+        ca: Some(ca_hash),
+    };
+
+    if path_info_service
+        .has(*store_path.digest())
+        .await
+        .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
+    {
+        return Ok(Some(GitFetchResult {
+            store_path,
+            path_info: path_meta,
+            rev,
+            short_rev,
+            rev_count,
+            last_modified,
+            last_modified_date: format_nix_timestamp(last_modified),
+            submodules: false,
+            dirty,
+        }));
+    }
+
+    let tmp = tempfile::tempdir().map_err(FetcherError::Io)?;
+    let export_dir = tmp.path().join("export");
+    let export_clone = export_dir.clone();
+    tokio::task::spawn_blocking(move || copy_git_tree_to_dir(&tree, &export_clone))
+        .await
+        .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
+        .map_err(FetcherError::Io)?;
+
+    if let Some(registered) = path_info_service
+        .put_from_disk(path_meta.clone(), export_dir, DiskTransferMode::Move)
+        .await
+        .map_err(|e| FetcherError::Io(std::io::Error::other(e)))?
+    {
+        return Ok(Some(GitFetchResult {
+            store_path,
+            path_info: registered,
+            rev,
+            short_rev,
+            rev_count,
+            last_modified,
+            last_modified_date: format_nix_timestamp(last_modified),
+            submodules: false,
+            dirty,
+        }));
+    }
+
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1194,5 +1585,224 @@ mod tests {
         assert!(meta1.last_modified >= 1_700_000_000);
         assert_eq!(meta1.last_modified, meta2.last_modified);
         assert_eq!(meta1.last_modified_date, meta2.last_modified_date);
+    }
+
+    fn init_test_repo(repo_dir: &Path) {
+        std::fs::create_dir_all(repo_dir).unwrap();
+        let git_ok = |args: &[&str], envs: &[(&str, &str)]| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.current_dir(repo_dir).args(args);
+            for (k, v) in envs {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git_ok(&["init", "--quiet"], &[]);
+        git_ok(&["config", "user.name", "RNIX Test"], &[]);
+        git_ok(&["config", "user.email", "test@example.com"], &[]);
+    }
+
+    fn run_git_test(repo_dir: &Path, args: &[&str], envs: &[(&str, &str)]) {
+        let mut cmd = std::process::Command::new("git");
+        cmd.current_dir(repo_dir).args(args);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn inproc_git_clean_untracked_dirty_staged_deleted_packed_v4_and_gitlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_test_repo(&repo);
+
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::write(repo.join("a.txt"), "hello world\n").unwrap();
+        std::fs::write(repo.join("sub/script.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(
+            repo.join("sub/script.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("a.txt", repo.join("link.txt")).unwrap();
+        run_git_test(&repo, &["add", "."], &[]);
+        run_git_test(
+            &repo,
+            &["commit", "--quiet", "-m", "c1"],
+            &[
+                ("GIT_AUTHOR_DATE", "1700000000 +0000"),
+                ("GIT_COMMITTER_DATE", "1700000000 +0000"),
+            ],
+        );
+
+        // Second commit + delta target + packed repo
+        std::fs::write(repo.join("a.txt"), "hello world v2\nextra line for delta\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "second file\n").unwrap();
+        run_git_test(&repo, &["add", "."], &[]);
+        run_git_test(
+            &repo,
+            &["commit", "--quiet", "-m", "c2"],
+            &[
+                ("GIT_AUTHOR_DATE", "1700000100 +0000"),
+                ("GIT_COMMITTER_DATE", "1700000100 +0000"),
+            ],
+        );
+
+        // Repack into v2 pack + packed-refs
+        run_git_test(&repo, &["gc", "--quiet", "--aggressive"], &[]);
+
+        let snap1 = git_inproc::inspect_local_git_inproc(&repo, false).expect("clean packed v2");
+        assert!(!snap1.dirty);
+        assert_eq!(snap1.rev_count, 2);
+        assert_eq!(snap1.head_commit_time, 1_700_000_100);
+        assert_eq!(snap1.entries.len(), 4);
+
+        // Untracked-only file MUST NOT mark repo dirty (matching C++ Nix 2.35+)
+        std::fs::write(repo.join("untracked.tmp"), "ignore me\n").unwrap();
+        let snap_untracked =
+            git_inproc::inspect_local_git_inproc(&repo, false).expect("untracked still clean");
+        assert!(!snap_untracked.dirty);
+        assert_eq!(snap_untracked.rev_count, 2);
+        assert_eq!(snap_untracked.entries.len(), 4);
+        std::fs::remove_file(repo.join("untracked.tmp")).unwrap();
+
+        // Index version 4
+        run_git_test(&repo, &["update-index", "--index-version", "4"], &[]);
+        let snap_v4 = git_inproc::inspect_local_git_inproc(&repo, false).expect("index v4");
+        assert!(!snap_v4.dirty);
+        assert_eq!(snap_v4.rev_count, 2);
+        assert_eq!(snap_v4.head_rev, snap1.head_rev);
+        assert_eq!(snap_v4.tree_oid, snap1.tree_oid);
+
+        // Modified tracked file -> dirty
+        std::fs::write(repo.join("b.txt"), "dirty modification\n").unwrap();
+        let snap_mod = git_inproc::inspect_local_git_inproc(&repo, false).expect("modified dirty");
+        assert!(snap_mod.dirty);
+        assert_eq!(snap_mod.rev_count, 0);
+
+        // Restore b.txt -> clean again
+        run_git_test(&repo, &["checkout", "--", "b.txt"], &[]);
+        assert!(!git_inproc::inspect_local_git_inproc(&repo, false).unwrap().dirty);
+
+        // Staged addition -> dirty (worktree == index, but index != HEAD)
+        std::fs::write(repo.join("staged.txt"), "staged\n").unwrap();
+        run_git_test(&repo, &["add", "staged.txt"], &[]);
+        let snap_staged = git_inproc::inspect_local_git_inproc(&repo, false).expect("staged dirty");
+        assert!(snap_staged.dirty);
+        assert!(snap_staged.entries.iter().any(|e| e.rel_path == b"staged.txt"));
+
+        // Unstage staged.txt -> back to clean
+        run_git_test(&repo, &["reset", "--quiet", "HEAD", "staged.txt"], &[]);
+        std::fs::remove_file(repo.join("staged.txt")).unwrap();
+        assert!(!git_inproc::inspect_local_git_inproc(&repo, false).unwrap().dirty);
+
+        // Deleted tracked file -> dirty
+        std::fs::remove_file(repo.join("b.txt")).unwrap();
+        let snap_del = git_inproc::inspect_local_git_inproc(&repo, false).expect("deleted dirty");
+        assert!(snap_del.dirty);
+        let b_entry = snap_del.entries.iter().find(|e| e.rel_path == b"b.txt").unwrap();
+        assert!(!b_entry.exists);
+
+        // Gitlink 160000 entry without nested .git stays clean
+        run_git_test(&repo, &["checkout", "--", "b.txt"], &[]);
+        let oid_hex = snap1.head_rev.clone();
+        run_git_test(
+            &repo,
+            &["update-index", "--add", "--cacheinfo", &format!("160000,{oid_hex},submod")],
+            &[],
+        );
+        run_git_test(
+            &repo,
+            &["commit", "--quiet", "-m", "gitlink"],
+            &[
+                ("GIT_AUTHOR_DATE", "1700000200 +0000"),
+                ("GIT_COMMITTER_DATE", "1700000200 +0000"),
+            ],
+        );
+        std::fs::create_dir_all(repo.join("submod")).unwrap();
+        let snap_gl = git_inproc::inspect_local_git_inproc(&repo, false).expect("gitlink clean");
+        assert!(!snap_gl.dirty);
+        assert_eq!(snap_gl.rev_count, 3);
+        let gl_entry = snap_gl.entries.iter().find(|e| e.rel_path == b"submod").unwrap();
+        assert!(gl_entry.gitlink);
+        assert!(gl_entry.exists);
+    }
+
+    #[test]
+    fn inproc_git_parallel_worktree_and_nar_hash_80_files() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo80");
+        init_test_repo(&repo);
+
+        for i in 0..80usize {
+            let sub = repo.join(format!("dir{}", i % 4));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join(format!("f{i:02}.txt")), format!("content-{i}\n")).unwrap();
+        }
+        run_git_test(&repo, &["add", "."], &[]);
+        run_git_test(
+            &repo,
+            &["commit", "--quiet", "-m", "80"],
+            &[
+                ("GIT_AUTHOR_DATE", "1700000300 +0000"),
+                ("GIT_COMMITTER_DATE", "1700000300 +0000"),
+            ],
+        );
+
+        let snap = git_inproc::inspect_local_git_inproc(&repo, false).expect("parallel 80 files");
+        assert!(!snap.dirty);
+        assert_eq!(snap.entries.len(), 80);
+
+        let mut root = GitDirTree::default();
+        for item in &snap.entries {
+            let rel = Path::new(std::ffi::OsStr::from_bytes(&item.rel_path));
+            insert_git_tree_entry(
+                &mut root,
+                &item.rel_path,
+                GitTreeEntry::File {
+                    src: repo.join(rel),
+                    size: item.size,
+                    executable: item.executable,
+                },
+            );
+        }
+        let mut w = NarHashSizeWriter {
+            digester: Sha256Digester::new(),
+            size: 0,
+        };
+        let mut io_buf = vec![0u8; 256 * 1024];
+        {
+            let mut bw = std::io::BufWriter::new(&mut w);
+            let node = nix_compat::nar::writer::open(&mut bw).unwrap();
+            write_git_tree_to_nar(&root, node, &mut io_buf).unwrap();
+            bw.flush().unwrap();
+        }
+        let got_sha: [u8; 32] = w.digester.finalize().into();
+
+        let export = tmp.path().join("export");
+        copy_git_tree_to_dir(&root, &export).unwrap();
+        let disk_hash = snix_store::nar::compute_fs_hash(
+            &export,
+            snix_store::nar::FsHashMode::Recursive,
+            nix_compat::nixhash::HashAlgo::Sha256,
+        )
+        .unwrap();
+        assert_eq!(disk_hash.digest_as_bytes(), &got_sha);
     }
 }

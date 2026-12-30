@@ -1,6 +1,7 @@
 use crate::opcode::{CodeIdx, ConstantIdx, Op, OpArg};
-use crate::value::Value;
+use crate::value::{NixString, Value, fxhash_bytes};
 use crate::{CoercionKind, SourceCode};
+use std::cell::Cell;
 use std::io::Write;
 
 /// Maximum size of a u64 encoded in the vu128 varint encoding.
@@ -26,6 +27,14 @@ struct SourceSpan {
     start: u32,
 }
 
+/// Inline cache slot for selecting a statically known attribute key.
+#[derive(Debug)]
+pub struct AttrSelectCache {
+    pub key_const_idx: u32,
+    pub key_hash: u64,
+    pub hint_idx: Cell<u32>,
+}
+
 /// A chunk is a representation of a sequence of bytecode
 /// instructions, associated constants and additional metadata as
 /// emitted by the compiler.
@@ -33,6 +42,9 @@ struct SourceSpan {
 pub struct Chunk {
     pub code: Vec<u8>,
     pub constants: Vec<Value>,
+
+    /// Inline caches for constant-key attribute selection superinstructions.
+    pub attr_select_caches: Vec<AttrSelectCache>,
 
     /// Spans for AttrSet's keys. Needed for `unsafeGetAttrPos` builtin.
     ///
@@ -47,14 +59,45 @@ pub struct Chunk {
     /// Index of the last operation (i.e. not data) written to the code vector.
     /// Some operations (e.g. jump patching) need to know this.
     last_op: usize,
+
+    /// True if no jump target has been patched onto `code.len()` after `last_op`.
+    can_fuse_last_op: bool,
 }
 
 impl Chunk {
     pub fn push_op(&mut self, op: Op, span: codemap::Span) -> usize {
         self.last_op = self.code.len();
+        self.can_fuse_last_op = true;
         self.code.push(op as u8);
         self.push_span(span, self.last_op);
         self.last_op
+    }
+
+    pub fn try_fuse_last_force(&mut self) -> bool {
+        if !self.can_fuse_last_op || self.code.is_empty() {
+            return false;
+        }
+        let op = Op::from(self.code[self.last_op]);
+        let fused = match op {
+            Op::GetLocal => Op::GetLocalForce,
+            Op::GetUpvalue => Op::GetUpvalueForce,
+            _ => return false,
+        };
+        self.code[self.last_op] = fused as u8;
+        self.can_fuse_last_op = false;
+        true
+    }
+
+    pub fn push_attr_select_cache(&mut self, key: NixString) -> usize {
+        let key_hash = fxhash_bytes(key.as_bytes());
+        let const_idx = self.push_constant(Value::String(key));
+        let idx = self.attr_select_caches.len();
+        self.attr_select_caches.push(AttrSelectCache {
+            key_const_idx: u32::try_from(const_idx.0).expect("constant idx overflow"),
+            key_hash,
+            hint_idx: Cell::new(0),
+        });
+        idx
     }
 
     pub fn push_uvarint(&mut self, data: u64) {
@@ -90,7 +133,8 @@ impl Chunk {
     /// to point to the *next* instruction that will be emitted.
     pub fn patch_jump(&mut self, idx: usize) {
         let offset = (self.code.len() - idx - /* arg idx = */ 1 - /* jump arg size = */ 2) as u16;
-        self.code[idx + 1..idx + 3].copy_from_slice(&offset.to_le_bytes())
+        self.code[idx + 1..idx + 3].copy_from_slice(&offset.to_le_bytes());
+        self.can_fuse_last_op = false;
     }
 
     pub fn read_u16(&self, idx: usize) -> u16 {
@@ -232,8 +276,15 @@ impl Chunk {
             OpArg::Uvarint => {
                 let (arg, size) = self.read_uvarint(idx.0 + 1);
                 write!(writer, "Op{op:?}({arg})")?;
-                if let Op::Constant = &op {
-                    write!(writer, " (={})", self.constants[arg as usize])?;
+                match op {
+                    Op::Constant => {
+                        write!(writer, " (={})", self.constants[arg as usize])?;
+                    }
+                    Op::AttrsSelectConst | Op::AttrsTrySelectConst => {
+                        let cidx = self.attr_select_caches[arg as usize].key_const_idx as usize;
+                        write!(writer, " (={})", self.constants[cidx])?;
+                    }
+                    _ => {}
                 }
                 writeln!(writer)?;
                 Ok(1 + size)
@@ -256,6 +307,21 @@ impl Chunk {
                     let kind: CoercionKind = self.code[idx.0 + 1].into();
                     writeln!(writer, "Op{op:?}({kind:?})")?;
                     Ok(2)
+                }
+
+                Op::GetLocalSelectConst | Op::GetLocalTrySelectConst => {
+                    let mut cidx = idx.0 + 1;
+                    let (local_idx, s1) = self.read_uvarint(cidx);
+                    cidx += s1;
+                    let (cache_idx, s2) = self.read_uvarint(cidx);
+                    cidx += s2;
+                    let kidx = self.attr_select_caches[cache_idx as usize].key_const_idx as usize;
+                    writeln!(
+                        writer,
+                        "Op{op:?}(local={local_idx}, key={})",
+                        self.constants[kidx]
+                    )?;
+                    Ok(cidx - idx.0)
                 }
 
                 Op::Closure | Op::ThunkClosure | Op::ThunkSuspended => {
@@ -292,6 +358,7 @@ impl Chunk {
     pub fn shrink_to_fit(&mut self) {
         self.code.shrink_to_fit();
         self.constants.shrink_to_fit();
+        self.attr_select_caches.shrink_to_fit();
         self.attrsets_pos_spans.shrink_to_fit();
         self.spans.shrink_to_fit();
     }
@@ -326,6 +393,15 @@ impl Chunk {
                     }
 
                     Op::CoerceToString => 2,
+
+                    Op::GetLocalSelectConst | Op::GetLocalTrySelectConst => {
+                        let mut len = 1;
+                        let (_, s1) = self.read_uvarint(idx + len);
+                        len += s1;
+                        let (_, s2) = self.read_uvarint(idx + len);
+                        len += s2;
+                        len
+                    }
 
                     Op::Closure | Op::ThunkClosure | Op::ThunkSuspended => {
                         let mut len = 1;

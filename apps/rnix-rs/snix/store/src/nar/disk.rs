@@ -10,7 +10,11 @@ use std::{
     os::unix::ffi::OsStrExt,
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
-    sync::mpsc as std_mpsc,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc as std_mpsc,
+    },
 };
 
 use bytes::Bytes;
@@ -333,7 +337,12 @@ pub fn git_hash_path(path: &Path, algo: HashAlgo) -> io::Result<NixHash> {
         d.finalize()
     }
 
-    fn hash_node(path: &Path, algo: HashAlgo, io_buf: &mut [u8]) -> io::Result<(NixHash, bool)> {
+    fn hash_node(
+        path: &Path,
+        algo: HashAlgo,
+        allow_parallel: bool,
+        io_buf: &mut [u8],
+    ) -> io::Result<(NixHash, bool)> {
         let meta = fs::symlink_metadata(path)?;
         let ft = meta.file_type();
         if ft.is_symlink() {
@@ -362,13 +371,19 @@ pub fn git_hash_path(path: &Path, algo: HashAlgo) -> io::Result<NixHash> {
             return Ok((d.finalize(), false));
         }
         if ft.is_dir() {
+            struct RawChild {
+                sort_key: Vec<u8>,
+                mode: &'static str,
+                name: Vec<u8>,
+                path: PathBuf,
+            }
             struct TreeItem {
                 sort_key: Vec<u8>,
                 mode: &'static str,
                 name: Vec<u8>,
                 digest: Vec<u8>,
             }
-            let mut items = Vec::new();
+            let mut raw_children = Vec::new();
             for entry_res in fs::read_dir(path)? {
                 let entry = entry_res?;
                 let name = entry.file_name().as_bytes().to_vec();
@@ -391,18 +406,93 @@ pub fn git_hash_path(path: &Path, algo: HashAlgo) -> io::Result<NixHash> {
                         format!("unsupported file type at '{}'", child_path.display()),
                     ));
                 };
-                let (child_hash, _) = hash_node(&child_path, algo, io_buf)?;
                 let mut sort_key = name.clone();
                 if is_dir {
                     sort_key.push(b'/');
                 }
-                items.push(TreeItem {
+                raw_children.push(RawChild {
                     sort_key,
                     mode,
                     name,
-                    digest: child_hash.digest_as_bytes().to_vec(),
+                    path: child_path,
                 });
             }
+
+            let mut items: Vec<TreeItem> = if allow_parallel && raw_children.len() >= 4 {
+                let n_workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(1, 8)
+                    .min(raw_children.len());
+                let next_idx = AtomicUsize::new(0);
+                let abort = AtomicBool::new(false);
+                let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
+                let worker_items: Mutex<Vec<Vec<TreeItem>>> =
+                    Mutex::new(Vec::with_capacity(n_workers));
+
+                std::thread::scope(|s| {
+                    for _ in 0..n_workers {
+                        let raw_children = &raw_children;
+                        let next_idx = &next_idx;
+                        let abort = &abort;
+                        let first_err = &first_err;
+                        let worker_items = &worker_items;
+                        s.spawn(move || {
+                            let mut local_buf = vec![0u8; IO_BUF_SIZE];
+                            let mut out = Vec::new();
+                            loop {
+                                if abort.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                let Some(child) = raw_children.get(idx) else {
+                                    break;
+                                };
+                                match hash_node(&child.path, algo, false, &mut local_buf) {
+                                    Ok((child_hash, _)) => {
+                                        out.push(TreeItem {
+                                            sort_key: child.sort_key.clone(),
+                                            mode: child.mode,
+                                            name: child.name.clone(),
+                                            digest: child_hash.digest_as_bytes().to_vec(),
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let mut guard = first_err.lock().unwrap();
+                                        if guard.is_none() {
+                                            *guard = Some(e);
+                                        }
+                                        abort.store(true, Ordering::Relaxed);
+                                        return;
+                                    }
+                                }
+                            }
+                            worker_items.lock().unwrap().push(out);
+                        });
+                    }
+                });
+                if let Some(err) = first_err.into_inner().unwrap() {
+                    return Err(err);
+                }
+                let mut merged = Vec::with_capacity(raw_children.len());
+                for chunk in worker_items.into_inner().unwrap() {
+                    merged.extend(chunk);
+                }
+                merged
+            } else {
+                let mut out = Vec::with_capacity(raw_children.len());
+                for child in raw_children {
+                    let (child_hash, _) = hash_node(&child.path, algo, allow_parallel, io_buf)?;
+                    out.push(TreeItem {
+                        sort_key: child.sort_key,
+                        mode: child.mode,
+                        name: child.name,
+                        digest: child_hash.digest_as_bytes().to_vec(),
+                    });
+                }
+                out
+            };
+
             items.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
             let mut body = Vec::new();
             for item in items {
@@ -421,7 +511,267 @@ pub fn git_hash_path(path: &Path, algo: HashAlgo) -> io::Result<NixHash> {
     }
 
     let mut io_buf = vec![0u8; IO_BUF_SIZE];
-    Ok(hash_node(path, algo, &mut io_buf)?.0)
+    Ok(hash_node(path, algo, true, &mut io_buf)?.0)
+}
+
+const NAR_BATCH_FILES: usize = 128;
+const PARALLEL_NAR_FILE_THRESHOLD: usize = 32;
+
+enum NarManifestNode {
+    Dir(Vec<(Vec<u8>, NarManifestNode)>),
+    Symlink(Vec<u8>),
+    File {
+        path: PathBuf,
+        size: u64,
+        executable: bool,
+    },
+}
+
+fn build_nar_manifest(path: &Path, allow_parallel: bool) -> io::Result<NarManifestNode> {
+    let meta = fs::symlink_metadata(path)?;
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        let target = fs::read_link(path)?;
+        return Ok(NarManifestNode::Symlink(target.as_os_str().as_bytes().to_vec()));
+    }
+    if ft.is_file() {
+        return Ok(NarManifestNode::File {
+            path: path.to_path_buf(),
+            size: meta.size(),
+            executable: is_nix_executable(meta.permissions().mode()),
+        });
+    }
+    if ft.is_dir() {
+        let mut entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
+        for entry_res in fs::read_dir(path)? {
+            let entry = entry_res?;
+            entries.push((entry.file_name().as_bytes().to_vec(), entry.path()));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        if allow_parallel && entries.len() >= 4 {
+            let n_workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 8)
+                .min(entries.len());
+            let next_idx = AtomicUsize::new(0);
+            let abort = AtomicBool::new(false);
+            let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
+            let slots: Vec<Mutex<Option<NarManifestNode>>> =
+                (0..entries.len()).map(|_| Mutex::new(None)).collect();
+
+            std::thread::scope(|s| {
+                for _ in 0..n_workers {
+                    let entries = &entries;
+                    let next_idx = &next_idx;
+                    let abort = &abort;
+                    let first_err = &first_err;
+                    let slots = &slots;
+                    s.spawn(move || {
+                        loop {
+                            if abort.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            let Some((_, child_path)) = entries.get(idx) else {
+                                break;
+                            };
+                            match build_nar_manifest(child_path, false) {
+                                Ok(node) => {
+                                    *slots[idx].lock().unwrap() = Some(node);
+                                }
+                                Err(e) => {
+                                    let mut guard = first_err.lock().unwrap();
+                                    if guard.is_none() {
+                                        *guard = Some(e);
+                                    }
+                                    abort.store(true, Ordering::Relaxed);
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(err) = first_err.into_inner().unwrap() {
+                return Err(err);
+            }
+            let mut children = Vec::with_capacity(entries.len());
+            for ((name, _), slot) in entries.into_iter().zip(slots.into_iter()) {
+                children.push((name, slot.into_inner().unwrap().unwrap()));
+            }
+            return Ok(NarManifestNode::Dir(children));
+        }
+
+        let mut children = Vec::with_capacity(entries.len());
+        for (name, child_path) in entries {
+            children.push((name, build_nar_manifest(&child_path, allow_parallel)?));
+        }
+        return Ok(NarManifestNode::Dir(children));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("unsupported file type at '{}'", path.display()),
+    ))
+}
+
+fn collect_manifest_small_files<'a>(
+    node: &'a NarManifestNode,
+    small_files: &mut Vec<(&'a Path, u64)>,
+    regular_files: &mut usize,
+) {
+    match node {
+        NarManifestNode::Dir(children) => {
+            for (_, child) in children {
+                collect_manifest_small_files(child, small_files, regular_files);
+            }
+        }
+        NarManifestNode::Symlink(_) => {}
+        NarManifestNode::File { path, size, .. } => {
+            *regular_files += 1;
+            if *size > 0 && *size <= IO_BUF_SIZE as u64 {
+                small_files.push((path.as_path(), *size));
+            }
+        }
+    }
+}
+
+fn read_exact_small_file(path: &Path, size: u64) -> io::Result<Vec<u8>> {
+    let mut f = fs::File::open(path)?;
+    let target = size as usize;
+    let mut buf = vec![0u8; target];
+    let mut pos = 0usize;
+    while pos < target {
+        let n = f.read(&mut buf[pos..])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("file '{}' truncated while reading", path.display()),
+            ));
+        }
+        pos += n;
+    }
+    Ok(buf)
+}
+
+struct SmallFileBatchReader<'a> {
+    files: &'a [(&'a Path, u64)],
+    cursor: usize,
+    batch_start: usize,
+    batch: Vec<io::Result<Vec<u8>>>,
+}
+
+impl<'a> SmallFileBatchReader<'a> {
+    fn new(files: &'a [(&'a Path, u64)]) -> Self {
+        Self {
+            files,
+            cursor: 0,
+            batch_start: 0,
+            batch: Vec::new(),
+        }
+    }
+
+    fn take_next(&mut self) -> io::Result<Vec<u8>> {
+        let idx = self.cursor;
+        self.cursor += 1;
+        let rel = idx.wrapping_sub(self.batch_start);
+        if rel >= self.batch.len() {
+            self.batch.clear();
+            self.batch_start = idx;
+            let end = (idx + NAR_BATCH_FILES).min(self.files.len());
+            let slice = &self.files[idx..end];
+            if slice.len() >= 8 {
+                let n_workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(1, 8)
+                    .min(slice.len());
+                let next_idx = AtomicUsize::new(0);
+                let slots: Vec<Mutex<Option<io::Result<Vec<u8>>>>> =
+                    (0..slice.len()).map(|_| Mutex::new(None)).collect();
+                std::thread::scope(|s| {
+                    for _ in 0..n_workers {
+                        let next_idx = &next_idx;
+                        let slots = &slots;
+                        s.spawn(move || {
+                            loop {
+                                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                                let Some(&(p, sz)) = slice.get(i) else {
+                                    break;
+                                };
+                                let res = read_exact_small_file(p, sz);
+                                *slots[i].lock().unwrap() = Some(res);
+                            }
+                        });
+                    }
+                });
+                self.batch = slots
+                    .into_iter()
+                    .map(|m| m.into_inner().unwrap().unwrap())
+                    .collect();
+            } else {
+                self.batch = slice
+                    .iter()
+                    .map(|&(p, sz)| read_exact_small_file(p, sz))
+                    .collect();
+            }
+        }
+        std::mem::replace(
+            &mut self.batch[idx - self.batch_start],
+            Err(io::Error::other("consumed")),
+        )
+    }
+}
+
+fn write_manifest_to_nar<W: Write>(
+    node: &NarManifestNode,
+    nar_node: nar_writer::Node<'_, W>,
+    small_reader: &mut Option<SmallFileBatchReader<'_>>,
+    io_buf: &mut [u8],
+) -> io::Result<()> {
+    match node {
+        NarManifestNode::Symlink(target) => nar_node.symlink(target),
+        NarManifestNode::File {
+            path,
+            size,
+            executable,
+        } => {
+            if *size > 0
+                && *size <= IO_BUF_SIZE as u64
+                && let Some(sr) = small_reader.as_mut()
+            {
+                let data = sr.take_next()?;
+                let (w, manual) = nar_node.file_manual_write(*executable, *size)?;
+                w.write_all(&data)?;
+                return manual.close(w);
+            }
+            let (w, manual) = nar_node.file_manual_write(*executable, *size)?;
+            let mut f = fs::File::open(path)?;
+            let mut remaining = *size;
+            while remaining > 0 {
+                let max_read = io_buf.len().min(remaining as usize);
+                let n = f.read(&mut io_buf[..max_read])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("file '{}' truncated while reading", path.display()),
+                    ));
+                }
+                w.write_all(&io_buf[..n])?;
+                remaining -= n as u64;
+            }
+            manual.close(w)
+        }
+        NarManifestNode::Dir(children) => {
+            let mut dir = nar_node.directory()?;
+            for (name, child) in children {
+                let child_node = dir.entry(name)?;
+                write_manifest_to_nar(child, child_node, small_reader, io_buf)?;
+            }
+            dir.close()
+        }
+    }
 }
 
 /// Compute a Flat, Recursive (NAR), or Git hash of `path` using the single canonical implementation.
@@ -442,7 +792,24 @@ pub fn compute_fs_hash(path: &Path, mode: FsHashMode, algo: HashAlgo) -> io::Res
         }
         FsHashMode::Recursive => {
             let mut dw = DigesterWriter(NixHashDigester::new(algo));
-            write_fs_to_nar(path, &mut dw)?;
+            let meta = fs::symlink_metadata(path)?;
+            if meta.file_type().is_dir() {
+                let manifest = build_nar_manifest(path, true)?;
+                let mut small_files = Vec::new();
+                let mut regular_files = 0usize;
+                collect_manifest_small_files(&manifest, &mut small_files, &mut regular_files);
+                let mut small_reader = (regular_files >= PARALLEL_NAR_FILE_THRESHOLD
+                    && !small_files.is_empty())
+                .then(|| SmallFileBatchReader::new(&small_files));
+                let mut bw = BufWriter::with_capacity(IO_BUF_SIZE, &mut dw);
+                let mut io_buf = vec![0u8; IO_BUF_SIZE];
+                let nar_node = nar_writer::open(&mut bw)?;
+                write_manifest_to_nar(&manifest, nar_node, &mut small_reader, &mut io_buf)?;
+                bw.flush()?;
+                drop(bw);
+            } else {
+                write_fs_to_nar(path, &mut dw)?;
+            }
             Ok(dw.0.finalize())
         }
         FsHashMode::Git => git_hash_path(path, algo),

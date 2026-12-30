@@ -23,7 +23,6 @@ use rnix::ast::{self, AstToken, InterpolPart, PathContent};
 use rustc_hash::FxHashMap;
 use scope::ScopeGuard;
 use smol_str::SmolStr;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
@@ -34,7 +33,7 @@ use crate::observer::{CompilerObserver, OptionalCompilerObserver};
 use crate::opcode::{CodeIdx, Op, Position, UpvalueIdx};
 use crate::spans::ToSpan;
 use crate::upvalues::UpvalueData;
-use crate::value::{Closure, Formals, Lambda, NixAttrs, Thunk, Value};
+use crate::value::{Closure, CurriedCapture, CurriedInner, Formals, Lambda, NixAttrs, Thunk, Value};
 use crate::warnings::{EvalWarning, WarningKind};
 use crate::{CoercionKind, NixString};
 
@@ -660,7 +659,7 @@ impl Compiler<'_, '_> {
                 }
 
                 ast::InterpolPart::Literal(lit) => {
-                    self.emit_constant(Value::from(lit.as_str()), parent_node);
+                    self.emit_constant(Value::String(NixString::intern(lit.as_bytes())), parent_node);
                     let span = self.span_for(parent_node);
                     self.scope_mut().declare_phantom(span, true);
                 }
@@ -1007,8 +1006,15 @@ impl Compiler<'_, '_> {
             // Force the current set value.
             self.emit_force(&set);
 
-            self.compile_attr(slot, &fragment);
-            self.push_op(Op::AttrsSelect, &fragment);
+            if let Some(key_str) = expr_static_attr_str(&fragment) {
+                let key = NixString::intern(key_str.as_bytes());
+                let cache_idx = self.chunk().push_attr_select_cache(key);
+                self.push_op(Op::AttrsSelectConst, &fragment);
+                self.push_uvarint(cache_idx as u64);
+            } else {
+                self.compile_attr(slot, &fragment);
+                self.push_op(Op::AttrsSelect, &fragment);
+            }
         }
         self.scope_mut().end_scope(g);
     }
@@ -1063,8 +1069,15 @@ impl Compiler<'_, '_> {
 
         for fragment in path.attrs() {
             self.emit_force(&fragment);
-            self.compile_attr(slot, &fragment.clone());
-            self.push_op(Op::AttrsTrySelect, &fragment);
+            if let Some(key_str) = expr_static_attr_str(&fragment) {
+                let key = NixString::intern(key_str.as_bytes());
+                let cache_idx = self.chunk().push_attr_select_cache(key);
+                self.push_op(Op::AttrsTrySelectConst, &fragment);
+                self.push_uvarint(cache_idx as u64);
+            } else {
+                self.compile_attr(slot, &fragment.clone());
+                self.push_op(Op::AttrsTrySelect, &fragment);
+            }
             jumps.push(self.push_op(Op::JumpIfNotFound, &fragment));
             self.push_u16(0);
         }
@@ -1252,13 +1265,16 @@ impl Compiler<'_, '_> {
         // the bindings to first declare them, then populate them, and
         // then finalise any necessary recursion into the scope.
         let mut entries: Vec<TrackedFormal> = vec![];
-        let mut arguments = BTreeMap::default();
+        let mut arguments: Vec<(NixString, bool)> = Vec::new();
 
         for entry in pattern.pat_entries() {
             let ident = entry.ident().unwrap();
             let idx = self.declare_local(&ident, ident.to_string());
 
-            arguments.insert(ident.into(), entry.default().is_some());
+            arguments.push((
+                NixString::intern(ident.ident_token().unwrap().text().as_bytes()),
+                entry.default().is_some(),
+            ));
 
             if let Some(default_expr) = entry.default() {
                 entries.push(TrackedFormal::WithDefault {
@@ -1280,15 +1296,15 @@ impl Compiler<'_, '_> {
                 });
             }
         }
+        arguments.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        arguments.dedup_by(|a, b| a.0 == b.0);
 
-        // For each of the bindings, push the set on the stack and
-        // attempt to select from it.
+        // For each of the bindings, select directly from the pattern argument local using a cached key.
         let stack_idx = self.scope().stack_index(set_idx);
         for tracked_formal in entries.iter() {
-            self.push_op(Op::GetLocal, pattern);
-            self.push_uvarint(stack_idx.0 as u64);
-            self.emit_literal_ident(&tracked_formal.pattern_entry().ident().unwrap());
-
+            let ident = tracked_formal.pattern_entry().ident().unwrap();
+            let key = NixString::intern(ident.ident_token().unwrap().text().as_bytes());
+            let cache_idx = self.chunk().push_attr_select_cache(key);
             let idx = tracked_formal.local_idx();
 
             // Use the same mechanism as `compile_select_or` if a
@@ -1296,26 +1312,11 @@ impl Compiler<'_, '_> {
             match tracked_formal {
                 TrackedFormal::WithDefault {
                     default_expr,
-                    pattern_entry,
                     ..
                 } => {
-                    // The tricky bit about compiling a formal argument with a default value
-                    // is that the default may be a thunk that may depend on the value of
-                    // other formal arguments, i.e. may need to be finalised. This
-                    // finalisation can only happen if we are actually using the default
-                    // value—otherwise OpFinalise will crash on an already finalised (or
-                    // non-thunk) value.
-                    //
-                    // Thus we use an additional local to track whether we wound up
-                    // defaulting or not. `FinaliseRequest(false)` indicates that we should
-                    // not finalise, as we did not default.
-                    //
-                    // We are being wasteful with VM stack space in case of default
-                    // expressions that don't end up needing to be finalised. Unfortunately
-                    // we only know better after compiling the default expression, so
-                    // avoiding unnecessary locals would mean we'd need to modify the chunk
-                    // after the fact.
-                    self.push_op(Op::AttrsTrySelect, &pattern_entry.ident().unwrap());
+                    self.push_op(Op::GetLocalTrySelectConst, &ident);
+                    self.push_uvarint(stack_idx.0 as u64);
+                    self.push_uvarint(cache_idx as u64);
                     let jump_to_default = self.push_op(Op::JumpIfNotFound, default_expr);
                     self.push_u16(0);
 
@@ -1333,8 +1334,10 @@ impl Compiler<'_, '_> {
 
                     self.patch_jump(jump_over_default);
                 }
-                TrackedFormal::NoDefault { pattern_entry, .. } => {
-                    self.push_op(Op::AttrsSelect, &pattern_entry.ident().unwrap());
+                TrackedFormal::NoDefault { .. } => {
+                    self.push_op(Op::GetLocalSelectConst, &ident);
+                    self.push_uvarint(stack_idx.0 as u64);
+                    self.push_uvarint(cache_idx as u64);
                 }
             }
 
@@ -1379,7 +1382,7 @@ impl Compiler<'_, '_> {
 
         (
             (Formals {
-                arguments,
+                arguments: arguments.into_boxed_slice(),
                 ellipsis,
                 span,
                 name: pat_bind_name,
@@ -1476,6 +1479,13 @@ impl Compiler<'_, '_> {
             .chunk
             .push_op(Op::Return, self.span_for(node));
         compiled.lambda.chunk.shrink_to_fit();
+
+        if !is_suspended_thunk
+            && compiled.lambda.formals.is_none()
+            && !compiled.captures_with_stack
+        {
+            compiled.lambda.curried_inner = detect_curried_inner(&compiled.lambda.chunk);
+        }
 
         let lambda = Rc::new(compiled.lambda);
         if is_suspended_thunk {
@@ -1625,7 +1635,8 @@ impl Compiler<'_, '_> {
     /// several operations related to attribute sets, where
     /// identifiers are used as string keys.
     fn emit_literal_ident(&mut self, ident: &ast::Ident) {
-        self.emit_constant(Value::String(ident.clone().into()), ident);
+        let key = NixString::intern(ident.ident_token().unwrap().text().as_bytes());
+        self.emit_constant(Value::String(key), ident);
     }
 
     /// Patch the jump instruction at the given index, setting its
@@ -1708,6 +1719,12 @@ impl Compiler<'_, '_> {
     }
 
     fn emit_force<N: ToSpan>(&mut self, node: &N) {
+        if self.dead_scope > 0 {
+            return;
+        }
+        if self.chunk().try_fuse_last_force() {
+            return;
+        }
         self.push_op(Op::Force, node);
     }
 
@@ -1720,6 +1737,70 @@ impl Compiler<'_, '_> {
         let span = self.span_for(node);
         self.errors
             .push(Error::new(kind, span, self.source.clone()))
+    }
+}
+
+/// Detect pure curried 2-argument lambdas `a: b: ...` whose body solely constructs
+/// an inner closure (or returns a constant zero-upvalue closure) followed by `Op::Return`.
+fn detect_curried_inner(chunk: &Chunk) -> Option<Box<CurriedInner>> {
+    if chunk.code.len() < 3 {
+        return None;
+    }
+    let first_op = Op::from(chunk.code[0]);
+    match first_op {
+        Op::Closure => {
+            let mut cursor = 1usize;
+            let (bp_idx, s1) = chunk.read_uvarint(cursor);
+            cursor += s1;
+            let (raw_updata, s2) = chunk.read_uvarint(cursor);
+            cursor += s2;
+            let updata = UpvalueData::from_raw(raw_updata);
+            if updata.captures_with() {
+                return None;
+            }
+            let count = updata.count();
+            let mut captures = Vec::with_capacity(count);
+            for _ in 0..count {
+                let (raw_pos, s) = chunk.read_uvarint(cursor);
+                cursor += s;
+                let pos = Position(raw_pos);
+                if pos.runtime_stack_index() == Some(crate::opcode::StackIdx(0)) {
+                    captures.push(CurriedCapture::Arg);
+                } else if let Some(u) = pos.runtime_upvalue_index() {
+                    captures.push(CurriedCapture::OuterUpvalue(u.0));
+                } else {
+                    return None;
+                }
+            }
+            if cursor + 1 != chunk.code.len() || Op::from(chunk.code[cursor]) != Op::Return {
+                return None;
+            }
+            let Value::Blueprint(inner) = chunk.constants.get(bp_idx as usize)? else {
+                return None;
+            };
+            Some(Box::new(CurriedInner {
+                inner: Rc::clone(inner),
+                captures: captures.into_boxed_slice(),
+            }))
+        }
+        Op::Constant => {
+            let (cidx, s1) = chunk.read_uvarint(1);
+            let cursor = 1 + s1;
+            if cursor + 1 != chunk.code.len() || Op::from(chunk.code[cursor]) != Op::Return {
+                return None;
+            }
+            let Value::Closure(c) = chunk.constants.get(cidx as usize)? else {
+                return None;
+            };
+            if c.upvalues.len() != 0 || c.upvalues.with_stack_len() != 0 {
+                return None;
+            }
+            Some(Box::new(CurriedInner {
+                inner: c.lambda(),
+                captures: Box::new([]),
+            }))
+        }
+        _ => None,
     }
 }
 

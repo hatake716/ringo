@@ -28,10 +28,13 @@ use snix_store::path_info::PathInfo;
 use snix_store::pathinfoservice::PathInfoService;
 use url::Url;
 
+use std::rc::Rc;
+
 use crate::diagnostics::{RnixError, combine_build_exit_codes, exit_code_for_error, report_error};
 use crate::runtime::{
-    CommonOpts, EvalOutputMode, RnixRuntime, format_eval_errors, print_missing_paths_summary,
-    sign_nix_fingerprint, try_parse_common_flag, value_as_string,
+    CommonOpts, EvalOutputMode, EvalWorkerFactory, RnixRuntime, format_eval_errors,
+    parallel_eval_worker_limit, print_missing_paths_summary, sign_nix_fingerprint,
+    try_parse_common_flag, value_as_string,
 };
 
 /// `nix-instantiate` drop-in CLI.
@@ -148,50 +151,134 @@ pub fn run_nix_instantiate(args: &[String]) -> io::Result<()> {
         attr_paths.iter().map(|s| Some(s.as_str())).collect()
     };
 
-    let mut root_idx = 0usize;
-    for (code, src_path) in &targets {
-        for ap in &attrs_to_eval {
-            if eval_mode {
-                let mode = if json {
-                    EvalOutputMode::Json
-                } else if xml {
-                    EvalOutputMode::Xml
-                } else if raw {
-                    EvalOutputMode::Raw
-                } else {
-                    EvalOutputMode::NixValue
-                };
-                let res = rt.evaluate_expression(
+    if eval_mode {
+        let mode = if json {
+            EvalOutputMode::Json
+        } else if xml {
+            EvalOutputMode::Xml
+        } else if raw {
+            EvalOutputMode::Raw
+        } else {
+            EvalOutputMode::NixValue
+        };
+        let eff_strict = strict || json || xml;
+
+        let eval_one_target = |factory: &EvalWorkerFactory,
+                               store_io: &Rc<snix_glue::snix_store_io::SnixStoreIO>,
+                               code: &str,
+                               src_path: &Option<PathBuf>|
+         -> io::Result<Vec<(bool, String)>> {
+            if (json || xml || raw) && attrs_to_eval.len() >= 2 {
+                let strs = factory.evaluate_multi_attr_formatted(
+                    store_io,
+                    code,
+                    src_path.clone(),
+                    &attrs_to_eval,
+                    eff_strict,
+                    mode,
+                )?;
+                return Ok(strs.into_iter().map(|s| (raw, s)).collect());
+            }
+            let mut out = Vec::with_capacity(attrs_to_eval.len());
+            for ap in &attrs_to_eval {
+                let res = factory.evaluate_expression_with_options(
+                    store_io,
                     code,
                     src_path.clone(),
                     *ap,
-                    &opts,
-                    strict || json || xml,
+                    eff_strict,
                     mode,
+                    true,
+                    None,
                 )?;
                 if !res.errors.is_empty() {
                     return Err(format_eval_errors(&res));
                 }
-                let val = res.value.ok_or_else(|| io::Error::other("no value produced"))?;
+                let val = res
+                    .value
+                    .ok_or_else(|| io::Error::other("no value produced"))?;
                 if json || xml || raw {
-                    let s = value_as_string(&val)?;
-                    if raw {
-                        print!("{s}");
-                    } else {
-                        println!("{s}");
-                    }
+                    out.push((raw, value_as_string(&val)?));
                 } else {
-                    println!("{val}");
+                    out.push((false, val.to_string()));
                 }
-            } else {
-                // Instantiate derivation(s) -> write .drv files and print their store paths
-                let res = rt.evaluate_expression(
+            }
+            Ok(out)
+        };
+
+        let factory = rt.eval_worker_factory(&opts);
+        let n_workers = parallel_eval_worker_limit(targets.len());
+        let all_outputs: Vec<Vec<(bool, String)>> = if n_workers >= 2 {
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<io::Result<Vec<(bool, String)>>>>> =
+                (0..targets.len()).map(|_| std::sync::Mutex::new(None)).collect();
+            std::thread::scope(|s| {
+                for _ in 0..n_workers {
+                    let factory = &factory;
+                    let targets = &targets;
+                    let next_idx = &next_idx;
+                    let slots = &slots;
+                    s.spawn(move || {
+                        let store_io = factory.build_store_io();
+                        loop {
+                            let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((code, src_path)) = targets.get(idx) else {
+                                break;
+                            };
+                            let r = eval_one_target(factory, &store_io, code, src_path);
+                            *slots[idx].lock().unwrap() = Some(r);
+                        }
+                        snix_eval::release_eval_arenas();
+                    });
+                }
+            });
+            slots
+                .into_iter()
+                .map(|m| m.into_inner().unwrap().unwrap())
+                .collect::<io::Result<Vec<_>>>()?
+        } else {
+            let mut res_all = Vec::with_capacity(targets.len());
+            for (code, src_path) in &targets {
+                res_all.push(eval_one_target(&factory, &rt.store_io, code, src_path)?);
+            }
+            res_all
+        };
+
+        for group in all_outputs {
+            for (is_raw, s) in group {
+                if is_raw {
+                    print!("{s}");
+                } else {
+                    println!("{s}");
+                }
+            }
+        }
+    } else {
+        let eval_one_target = |factory: &EvalWorkerFactory,
+                               store_io: &Rc<snix_glue::snix_store_io::SnixStoreIO>,
+                               code: &str,
+                               src_path: &Option<PathBuf>|
+         -> io::Result<Vec<StorePath>> {
+            if attrs_to_eval.len() >= 2 {
+                let groups = factory.evaluate_multi_attr_drv_paths(
+                    store_io,
+                    code,
+                    src_path.clone(),
+                    &attrs_to_eval,
+                )?;
+                return Ok(groups.into_iter().flatten().collect());
+            }
+            let mut out = Vec::new();
+            for ap in &attrs_to_eval {
+                let res = factory.evaluate_expression_with_options(
+                    store_io,
                     code,
                     src_path.clone(),
                     *ap,
-                    &opts,
                     true,
                     EvalOutputMode::ExtractDrvPaths,
+                    true,
+                    None,
                 )?;
                 if !res.errors.is_empty() {
                     return Err(format_eval_errors(&res));
@@ -200,22 +287,68 @@ pub fn run_nix_instantiate(args: &[String]) -> io::Result<()> {
                 let json_str = value_as_string(&val)?;
                 let drv_paths: Vec<String> = serde_json::from_str(&json_str)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
                 for drv_str in drv_paths {
-                    let sp = StorePath::from_absolute_path(drv_str.as_bytes())
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    if let Some(ref root_base) = add_root {
-                        let link = numbered_link(root_base, root_idx);
-                        root_idx += 1;
-                        if indirect {
-                            rt.add_perm_root(&sp, &link)?;
-                        } else {
-                            atomic_symlink(&rt.local_store.real_path(&sp), &link)?;
+                    out.push(
+                        StorePath::from_absolute_path(drv_str.as_bytes())
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+                    );
+                }
+            }
+            Ok(out)
+        };
+
+        let factory = rt.eval_worker_factory(&opts);
+        let n_workers = parallel_eval_worker_limit(targets.len());
+        let all_drvs: Vec<Vec<StorePath>> = if n_workers >= 2 {
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<io::Result<Vec<StorePath>>>>> =
+                (0..targets.len()).map(|_| std::sync::Mutex::new(None)).collect();
+            std::thread::scope(|s| {
+                for _ in 0..n_workers {
+                    let factory = &factory;
+                    let targets = &targets;
+                    let next_idx = &next_idx;
+                    let slots = &slots;
+                    s.spawn(move || {
+                        let store_io = factory.build_store_io();
+                        loop {
+                            let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((code, src_path)) = targets.get(idx) else {
+                                break;
+                            };
+                            let r = eval_one_target(factory, &store_io, code, src_path);
+                            *slots[idx].lock().unwrap() = Some(r);
                         }
-                        println!("{}", link.display());
+                        snix_eval::release_eval_arenas();
+                    });
+                }
+            });
+            slots
+                .into_iter()
+                .map(|m| m.into_inner().unwrap().unwrap())
+                .collect::<io::Result<Vec<_>>>()?
+        } else {
+            let mut res_all = Vec::with_capacity(targets.len());
+            for (code, src_path) in &targets {
+                res_all.push(eval_one_target(&factory, &rt.store_io, code, src_path)?);
+            }
+            res_all
+        };
+
+        let mut root_idx = 0usize;
+        for drvs in all_drvs {
+            for sp in drvs {
+                if let Some(ref root_base) = add_root {
+                    let link = numbered_link(root_base, root_idx);
+                    root_idx += 1;
+                    if indirect {
+                        rt.add_perm_root(&sp, &link)?;
                     } else {
-                        println!("{drv_str}");
+                        atomic_symlink(&rt.local_store.real_path(&sp), &link)?;
                     }
+                    println!("{}", link.display());
+                } else {
+                    println!("{}", sp.to_absolute_path());
                 }
             }
         }
@@ -277,16 +410,31 @@ pub fn run_nix_build(args: &[String]) -> io::Result<()> {
         attr_paths.iter().map(|s| Some(s.as_str())).collect()
     };
 
-    let mut drv_paths: Vec<StorePath> = Vec::new();
-    for (code, src_path) in &targets {
+    let eval_one_target = |factory: &EvalWorkerFactory,
+                           store_io: &Rc<snix_glue::snix_store_io::SnixStoreIO>,
+                           code: &str,
+                           src_path: &Option<PathBuf>|
+     -> io::Result<Vec<StorePath>> {
+        if attrs_to_eval.len() >= 2 {
+            let groups = factory.evaluate_multi_attr_drv_paths(
+                store_io,
+                code,
+                src_path.clone(),
+                &attrs_to_eval,
+            )?;
+            return Ok(groups.into_iter().flatten().collect());
+        }
+        let mut out = Vec::new();
         for ap in &attrs_to_eval {
-            let res = rt.evaluate_expression(
+            let res = factory.evaluate_expression_with_options(
+                store_io,
                 code,
                 src_path.clone(),
                 *ap,
-                &opts,
                 true,
                 EvalOutputMode::ExtractDrvPaths,
+                true,
+                None,
             )?;
             if !res.errors.is_empty() {
                 return Err(format_eval_errors(&res));
@@ -298,10 +446,52 @@ pub fn run_nix_build(args: &[String]) -> io::Result<()> {
             for p in paths {
                 let sp = StorePath::from_absolute_path(p.as_bytes())
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                drv_paths.push(sp);
+                out.push(sp);
             }
         }
-    }
+        Ok(out)
+    };
+
+    let factory = rt.eval_worker_factory(&opts);
+    let n_workers = parallel_eval_worker_limit(targets.len());
+    let drv_paths: Vec<StorePath> = if n_workers >= 2 {
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<io::Result<Vec<StorePath>>>>> =
+            (0..targets.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..n_workers {
+                let factory = &factory;
+                let targets = &targets;
+                let next_idx = &next_idx;
+                let slots = &slots;
+                s.spawn(move || {
+                    let store_io = factory.build_store_io();
+                    loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((code, src_path)) = targets.get(idx) else {
+                            break;
+                        };
+                        let r = eval_one_target(factory, &store_io, code, src_path);
+                        *slots[idx].lock().unwrap() = Some(r);
+                    }
+                    snix_eval::release_eval_arenas();
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .map(|m| m.into_inner().unwrap().unwrap())
+            .collect::<io::Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        let mut out = Vec::new();
+        for (code, src_path) in &targets {
+            out.extend(eval_one_target(&factory, &rt.store_io, code, src_path)?);
+        }
+        out
+    };
 
     if dry_run {
         let summary = rt.query_missing_derivations(&drv_paths)?;

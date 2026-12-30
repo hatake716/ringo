@@ -232,14 +232,14 @@ enum Frame {
         state: GeneratorState,
 
         /// Generator itself, which can be resumed with `.resume()`.
-        generator: Generator,
+        generator: Box<Generator>,
     },
 
     /// Updates `thunk` (and any flattened outer `also_update` thunks) with the
     /// result left on top of `VM::stack` by the child frame.
     ThunkUpdate {
         thunk: Thunk,
-        also_update: Vec<Thunk>,
+        also_update: Option<Box<Vec<Thunk>>>,
         span: Span,
     },
 
@@ -509,17 +509,20 @@ where
 
                 Frame::ThunkUpdate {
                     thunk,
-                    mut also_update,
+                    also_update,
                     span,
                 } => {
                     let val = self.stack_pop();
                     if let Value::Thunk(next) = val {
-                        also_update.push(thunk);
-                        self.force_thunk_with_also(next, also_update, span)?;
+                        let mut also = also_update.unwrap_or_default();
+                        also.push(thunk);
+                        self.force_thunk_with_also(next, Some(also), span)?;
                     } else {
                         thunk.set_evaluated(val.clone());
-                        for other in also_update {
-                            other.set_evaluated(val.clone());
+                        if let Some(also) = also_update {
+                            for other in *also {
+                                other.set_evaluated(val.clone());
+                            }
                         }
                         self.stack.push(val);
                     }
@@ -569,37 +572,120 @@ where
                     span,
                 } => {
                     let mut acc = self.stack_pop();
-                    if let Value::Thunk(t) = acc {
-                        match t.try_unwrap_forced() {
-                            Ok(forced) => acc = forced,
-                            Err(unforced) => {
-                                self.frames.push(Frame::Foldl {
-                                    op,
-                                    list,
-                                    idx,
-                                    span,
-                                });
-                                self.force_thunk(unforced, span)?;
-                                continue;
+                    if idx > 0 {
+                        if let Value::Thunk(t) = acc {
+                            match t.try_unwrap_forced() {
+                                Ok(forced) => acc = forced,
+                                Err(unforced) => {
+                                    self.frames.push(Frame::Foldl {
+                                        op,
+                                        list,
+                                        idx,
+                                        span,
+                                    });
+                                    self.force_thunk(unforced, span)?;
+                                    continue;
+                                }
                             }
                         }
+                        if acc.is_catchable() {
+                            self.stack.push(acc);
+                            continue;
+                        }
                     }
-                    if acc.is_catchable() || idx >= list.len() {
+                    if idx >= list.len() {
                         self.stack.push(acc);
-                    } else {
-                        let elem = list[idx].clone();
-                        idx += 1;
-                        let op_call = op.clone();
-                        self.frames.push(Frame::Foldl {
-                            op,
-                            list,
-                            idx,
-                            span,
-                        });
-                        self.frames.push(Frame::CallArg { arg: elem, span });
-                        self.stack.push(acc);
-                        self.call_value(span, None, op_call)?;
+                        continue;
                     }
+                    if self.observer.0.is_none()
+                        && let Value::Closure(ref outer_c) = op
+                        && let Some(ref ci) = outer_c.lambda.curried_inner
+                    {
+                        let mut upvals = if ci.captures.is_empty() {
+                            Upvalues::empty_rc()
+                        } else {
+                            Upvalues::build_foldl_captures(&ci.captures, &acc, &outer_c.upvalues)
+                        };
+                        let mut first_iter = true;
+                        loop {
+                            if !first_iter {
+                                if let Value::Thunk(t) = acc {
+                                    match t.try_unwrap_forced() {
+                                        Ok(forced) => acc = forced,
+                                        Err(unforced) => {
+                                            self.frames.push(Frame::Foldl {
+                                                op,
+                                                list,
+                                                idx,
+                                                span,
+                                            });
+                                            self.force_thunk(unforced, span)?;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if acc.is_catchable() || idx >= list.len() {
+                                    self.stack.push(acc);
+                                    break;
+                                }
+                                if !ci.captures.is_empty() {
+                                    if let Some(uv_mut) = Rc::get_mut(&mut upvals) {
+                                        uv_mut.update_foldl_captures(
+                                            &ci.captures,
+                                            &acc,
+                                            &outer_c.upvalues,
+                                        );
+                                    } else {
+                                        upvals = Upvalues::build_foldl_captures(
+                                            &ci.captures,
+                                            &acc,
+                                            &outer_c.upvalues,
+                                        );
+                                    }
+                                }
+                            }
+                            first_iter = false;
+                            let elem = list[idx].clone();
+                            idx += 1;
+                            self.stack.push(elem);
+                            let base_frames = self.frames.len();
+                            let bf = BytecodeFrame {
+                                lambda: Rc::clone(&ci.inner),
+                                upvalues: Rc::clone(&upvals),
+                                ip: CodeIdx(0),
+                                stack_offset: self.stack.len() - 1,
+                                with_stack_base: self.with_stack.len(),
+                            };
+                            let _completed = self.execute_bytecode(span, bf)?;
+                            if self.frames.len() == base_frames {
+                                acc = self.stack_pop();
+                            } else {
+                                self.frames.insert(
+                                    base_frames,
+                                    Frame::Foldl {
+                                        op,
+                                        list,
+                                        idx,
+                                        span,
+                                    },
+                                );
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    let elem = list[idx].clone();
+                    idx += 1;
+                    let op_call = op.clone();
+                    self.frames.push(Frame::Foldl {
+                        op,
+                        list,
+                        idx,
+                        span,
+                    });
+                    self.frames.push(Frame::CallArg { arg: elem, span });
+                    self.stack.push(acc);
+                    self.call_value(span, None, op_call)?;
                 }
             }
         }
@@ -720,6 +806,43 @@ where
 
                 Op::Call => {
                     let callable = self.stack_pop();
+                    if let Value::Builtin(builtin) = callable {
+                        let call_span = frame.current_span();
+                        self.observer.observe_enter_builtin(builtin.name());
+                        let arg = self.stack_pop();
+                        match builtin.call_with_arg(arg, call_span) {
+                            BuiltinFastResult::Partial(partial) => {
+                                self.stack.push(Value::Builtin(partial));
+                                continue;
+                            }
+                            BuiltinFastResult::Sync(res) => {
+                                let val = res.with_span(call_span, self).map_err(|err| {
+                                    // Preserve bytecode frame context when a sync builtin fails.
+                                    Error::new(
+                                        ErrorKind::BytecodeError(Box::new(err)),
+                                        span,
+                                        self.source.clone(),
+                                    )
+                                })?;
+                                self.stack.push(val);
+                                continue;
+                            }
+                            BuiltinFastResult::Async(gen_name, generator) => {
+                                if frame.chunk().code.get(frame.ip.0).copied()
+                                    != Some(Op::Return as u8)
+                                {
+                                    self.push_bytecode_frame(span, frame);
+                                }
+                                self.frames.push(Frame::Generator {
+                                    generator: Box::new(generator),
+                                    span: call_span,
+                                    name: gen_name,
+                                    state: GeneratorState::Running,
+                                });
+                                return Ok(true);
+                            }
+                        }
+                    }
                     self.call_value(frame.current_span(), Some((span, frame)), callable)?;
 
                     // exit this loop and let the outer loop enter the new call
@@ -730,15 +853,9 @@ where
                 // but retain the top value.
                 Op::CloseScope => {
                     let count = frame.read_uvarint() as usize;
-                    // Immediately move the top value into the right
-                    // position.
                     let target_idx = self.stack.len() - 1 - count;
                     self.stack[target_idx] = self.stack_pop();
-
-                    // Then drop the remaining values.
-                    for _ in 0..(count - 1) {
-                        self.stack.pop();
-                    }
+                    self.stack.truncate(target_idx + 1);
                 }
 
                 Op::Closure => {
@@ -947,10 +1064,14 @@ where
 
                 Op::List => {
                     let count = frame.read_uvarint() as usize;
-                    let list =
-                        NixList::construct(count, self.stack.split_off(self.stack.len() - count));
-
-                    self.stack.push(Value::List(list));
+                    if count == 0 {
+                        self.stack.push(Value::List(NixList::empty()));
+                    } else {
+                        let start = self.stack.len() - count;
+                        let list =
+                            NixList::construct(count, self.stack.drain(start..).collect());
+                        self.stack.push(Value::List(list));
+                    }
                 }
 
                 Op::JumpIfTrue => {
@@ -1238,6 +1359,143 @@ where
                         .push(Value::from(CatchableErrorKind::AssertionFailed));
                 }
 
+                Op::GetLocalForce => {
+                    let local_idx = frame.read_uvarint() as usize;
+                    let idx = frame.stack_offset + local_idx;
+                    match &self.stack[idx] {
+                        Value::Thunk(t) => {
+                            if let Some(forced) = t.peek_forced() {
+                                self.stack.push(forced);
+                            } else {
+                                let unforced = t.clone();
+                                let gen_span = frame.current_span();
+                                self.push_bytecode_frame(span, frame);
+                                self.force_thunk(unforced, gen_span)?;
+                                return Ok(false);
+                            }
+                        }
+                        other => self.stack.push(other.clone()),
+                    }
+                }
+
+                Op::GetUpvalueForce => {
+                    let idx = UpvalueIdx(frame.read_uvarint() as usize);
+                    match frame.upvalue(idx) {
+                        Value::Thunk(t) => {
+                            if let Some(forced) = t.peek_forced() {
+                                self.stack.push(forced);
+                            } else {
+                                let unforced = t.clone();
+                                let gen_span = frame.current_span();
+                                self.push_bytecode_frame(span, frame);
+                                self.force_thunk(unforced, gen_span)?;
+                                return Ok(false);
+                            }
+                        }
+                        other => self.stack.push(other.clone()),
+                    }
+                }
+
+                Op::AttrsSelectConst => {
+                    let cache_idx = frame.read_uvarint() as usize;
+                    let attrs = self.stack_pop();
+                    if attrs.is_catchable() {
+                        self.stack.push(attrs);
+                        continue;
+                    }
+                    let attrs = attrs.to_attrs().with_span(&frame, self)?;
+                    let cache = &frame.chunk().attr_select_caches[cache_idx];
+                    let key = match &frame.chunk().constants[cache.key_const_idx as usize] {
+                        Value::String(s) => s,
+                        _ => unreachable!(),
+                    };
+                    match attrs.select_cached(key, cache.key_hash, &cache.hint_idx) {
+                        Some(value) => self.stack.push(value.clone()),
+                        None => {
+                            return frame.error(
+                                self,
+                                ErrorKind::AttributeNotFound {
+                                    name: key.to_str_lossy().into_owned(),
+                                },
+                            );
+                        }
+                    }
+                }
+
+                Op::AttrsTrySelectConst => {
+                    let cache_idx = frame.read_uvarint() as usize;
+                    let value = match self.stack_pop() {
+                        Value::Attrs(attrs) => {
+                            let cache = &frame.chunk().attr_select_caches[cache_idx];
+                            let key = match &frame.chunk().constants[cache.key_const_idx as usize] {
+                                Value::String(s) => s,
+                                _ => unreachable!(),
+                            };
+                            match attrs.select_cached(key, cache.key_hash, &cache.hint_idx) {
+                                Some(value) => value.clone(),
+                                None => Value::AttrNotFound,
+                            }
+                        }
+                        _ => Value::AttrNotFound,
+                    };
+                    self.stack.push(value);
+                }
+
+                Op::GetLocalSelectConst => {
+                    let local_idx = frame.read_uvarint() as usize;
+                    let cache_idx = frame.read_uvarint() as usize;
+                    let target = &self.stack[frame.stack_offset + local_idx];
+                    if target.is_catchable() {
+                        self.stack.push(target.clone());
+                        continue;
+                    }
+                    let cache = &frame.chunk().attr_select_caches[cache_idx];
+                    let key = match &frame.chunk().constants[cache.key_const_idx as usize] {
+                        Value::String(s) => s,
+                        _ => unreachable!(),
+                    };
+                    let selected = match target {
+                        Value::Attrs(attrs) => {
+                            attrs.select_cached(key, cache.key_hash, &cache.hint_idx).cloned()
+                        }
+                        other => {
+                            let attrs = other.to_attrs().with_span(&frame, self)?;
+                            attrs.select_cached(key, cache.key_hash, &cache.hint_idx).cloned()
+                        }
+                    };
+                    match selected {
+                        Some(value) => self.stack.push(value),
+                        None => {
+                            return frame.error(
+                                self,
+                                ErrorKind::AttributeNotFound {
+                                    name: key.to_str_lossy().into_owned(),
+                                },
+                            );
+                        }
+                    }
+                }
+
+                Op::GetLocalTrySelectConst => {
+                    let local_idx = frame.read_uvarint() as usize;
+                    let cache_idx = frame.read_uvarint() as usize;
+                    let value = match &self.stack[frame.stack_offset + local_idx] {
+                        Value::Attrs(attrs) => {
+                            let cache = &frame.chunk().attr_select_caches[cache_idx];
+                            let key = match &frame.chunk().constants[cache.key_const_idx as usize] {
+                                Value::String(s) => s,
+                                _ => unreachable!(),
+                            };
+                            match attrs.select_cached(key, cache.key_hash, &cache.hint_idx) {
+                                Some(value) => value.clone(),
+                                None => Value::AttrNotFound,
+                            }
+                        }
+                        _ => Value::AttrNotFound,
+                    };
+                    self.stack.push(value);
+                }
+
                 // Encountering an invalid opcode is a critical error in the
                 // VM/compiler.
                 Op::Invalid => {
@@ -1268,19 +1526,20 @@ where
         pos_len: usize,
         frame: &BytecodeFrame,
     ) -> EvalResult<()> {
+        if count == 0 {
+            self.stack.push(Value::attrs(NixAttrs::empty()));
+            return Ok(());
+        }
         let spans = if pos_len == 0 {
             &[]
         } else {
             &frame.chunk().attrsets_pos_spans[pos_start..pos_start + pos_len]
         };
-        let attrs = NixAttrs::construct(
-            count,
-            self.stack.split_off(self.stack.len() - count * 2),
-            spans,
-        )
-        .with_span(frame, self)?
-        .map(Value::attrs)
-        .into();
+        let start = self.stack.len() - count * 2;
+        let attrs = NixAttrs::construct_from_drain(count, self.stack.drain(start..), spans)
+            .with_span(frame, self)?
+            .map(Value::attrs)
+            .into();
 
         self.stack.push(attrs);
         Ok(())
@@ -1393,21 +1652,23 @@ where
     /// Force a thunk directly via lightweight VM frames (`ThunkUpdate`/`CallArg`)
     /// without allocating a `genawaiter` coroutine.
     pub(super) fn force_thunk(&mut self, thunk: Thunk, span: Span) -> EvalResult<()> {
-        self.force_thunk_with_also(thunk, Vec::new(), span)
+        self.force_thunk_with_also(thunk, None, span)
     }
 
     pub(super) fn force_thunk_with_also(
         &mut self,
         mut thunk: Thunk,
-        mut also_update: Vec<Thunk>,
+        mut also_update: Option<Box<Vec<Thunk>>>,
         span: Span,
     ) -> EvalResult<()> {
         use crate::value::ForceStep;
         loop {
             match thunk.take_force_step(span) {
                 ForceStep::Evaluated(val) => {
-                    for other in also_update {
-                        other.set_evaluated(val.clone());
+                    if let Some(also) = also_update {
+                        for other in *also {
+                            other.set_evaluated(val.clone());
+                        }
                     }
                     self.stack.push(val);
                     return Ok(());
@@ -1424,7 +1685,7 @@ where
                     continue;
                 }
                 ForceStep::Nested(inner) => {
-                    also_update.push(thunk);
+                    also_update.get_or_insert_with(Default::default).push(thunk);
                     thunk = inner;
                     continue;
                 }
@@ -1476,7 +1737,7 @@ where
                                     span: call_span,
                                 });
                                 thunk = unforced;
-                                also_update = Vec::new();
+                                also_update = None;
                                 continue;
                             }
                         }
@@ -1519,7 +1780,7 @@ where
                                     span: call_span,
                                 });
                                 thunk = unforced;
-                                also_update = Vec::new();
+                                also_update = None;
                                 continue;
                             }
                         }
@@ -1548,7 +1809,7 @@ where
                 self.stack.push(val);
             }
             BuiltinFastResult::Async(name, generator) => self.frames.push(Frame::Generator {
-                generator,
+                generator: Box::new(generator),
                 span,
                 name,
                 state: GeneratorState::Running,

@@ -27,8 +27,8 @@ use super::thunk::ThunkSet;
 use crate::CatchableErrorKind;
 use crate::errors::ErrorKind;
 
-static NAME: LazyLock<NixString> = LazyLock::new(|| "name".into());
-static VALUE: LazyLock<NixString> = LazyLock::new(|| "value".into());
+static NAME: LazyLock<NixString> = LazyLock::new(|| NixString::new_immortal(b"name"));
+static VALUE: LazyLock<NixString> = LazyLock::new(|| NixString::new_immortal(b"value"));
 
 thread_local! {
     static EMPTY_ATTRS: Rc<AttrsRep> = Rc::new(AttrsRep::Empty);
@@ -43,7 +43,7 @@ const OVERLAY_MIN_BASE_LEN: usize = 17;
 const OVERLAY_MAX_DEPTH: u8 = 12;
 
 #[inline]
-fn fxhash_bytes(bytes: &[u8]) -> u64 {
+pub(crate) fn fxhash_bytes(bytes: &[u8]) -> u64 {
     let mut hasher = FxHasher::default();
     bytes.hash(&mut hasher);
     hasher.finish()
@@ -119,8 +119,13 @@ impl AttrHashIndex {
 
     #[inline]
     fn find(&self, entries: &[(NixString, Value)], key: &BStr) -> Option<usize> {
+        self.find_with_hash(entries, key, fxhash_bytes(key.as_ref()))
+    }
+
+    #[inline]
+    fn find_with_hash(&self, entries: &[(NixString, Value)], key: &BStr, hash: u64) -> Option<usize> {
         let mask = self.slots.len() - 1;
-        let mut slot = (fxhash_bytes(key.as_ref()) as usize) & mask;
+        let mut slot = (hash as usize) & mask;
         loop {
             let raw = self.slots[slot];
             if raw == 0 {
@@ -238,6 +243,60 @@ impl AttrsRep {
                 }
                 AttrsRep::Overlay(ov) => {
                     if let Some(val) = ov.delta.select(key) {
+                        return Some(val);
+                    }
+                    cur = ov.base.as_ref();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn select_cached(
+        &self,
+        key: &NixString,
+        key_hash: u64,
+        hint: &std::cell::Cell<u32>,
+    ) -> Option<&Value> {
+        let key_bstr = key.as_bstr();
+        let mut cur = self;
+        loop {
+            match cur {
+                AttrsRep::Empty => return None,
+                AttrsRep::KV { name, value } => {
+                    return match &**key_bstr {
+                        b"name" => Some(name),
+                        b"value" => Some(value),
+                        _ => None,
+                    };
+                }
+                AttrsRep::Sorted { entries, .. } => {
+                    let h = hint.get() as usize;
+                    if let Some((k, v)) = entries.get(h)
+                        && (k.ptr_eq(key) || k.as_bstr() == key_bstr)
+                    {
+                        return Some(v);
+                    }
+                    let idx = find_in_sorted(entries, key_bstr)?;
+                    hint.set(idx as u32);
+                    return Some(&entries[idx].1);
+                }
+                AttrsRep::Indexed(m) => {
+                    let h = hint.get() as usize;
+                    if let Some((k, v)) = m.entries.get(h)
+                        && (k.ptr_eq(key) || k.as_bstr() == key_bstr)
+                    {
+                        return Some(v);
+                    }
+                    let idx = m
+                        .index
+                        .get_or_init(|| AttrHashIndex::build(&m.entries))
+                        .find_with_hash(&m.entries, key_bstr, key_hash)?;
+                    hint.set(idx as u32);
+                    return Some(&m.entries[idx].1);
+                }
+                AttrsRep::Overlay(ov) => {
+                    if let Some(val) = ov.delta.select(key_bstr) {
                         return Some(val);
                     }
                     cur = ov.base.as_ref();
@@ -871,6 +930,16 @@ impl NixAttrs {
         self.0.select(key.borrow())
     }
 
+    #[inline]
+    pub(crate) fn select_cached(
+        &self,
+        key: &NixString,
+        key_hash: u64,
+        hint: &std::cell::Cell<u32>,
+    ) -> Option<&Value> {
+        self.0.select_cached(key, key_hash, hint)
+    }
+
     /// Select a required value from an attribute set by key, return
     /// an `AttributeNotFound` error if it is missing.
     pub fn select_required<K>(&self, key: &K) -> Result<&Value, ErrorKind>
@@ -1000,6 +1069,25 @@ impl NixAttrs {
             count,
             stack_slice.len(),
         );
+        Self::construct_from_drain(count, stack_slice.drain(..), spans)
+    }
+
+    /// Construct an attribute set directly from a drained `(key, value)` sequence (most recent
+    /// pairs at the end of the iterator) without reallocating `stack_slice`.
+    pub(crate) fn construct_from_drain<I>(
+        count: usize,
+        mut iter: I,
+        spans: &[Span],
+    ) -> Result<Result<Self, CatchableErrorKind>, ErrorKind>
+    where
+        I: DoubleEndedIterator<Item = Value> + ExactSizeIterator,
+    {
+        debug_assert!(
+            iter.len() == count * 2,
+            "construct_attrs called with count == {}, but iter.len() == {}",
+            count,
+            iter.len(),
+        );
         debug_assert!(
             spans.len() == count || spans.is_empty(),
             "construct_attrs called with count == {}, but spans.len() == {}",
@@ -1013,19 +1101,36 @@ impl NixAttrs {
         }
 
         // Optimisation: KV pattern
-        if count == 2
-            && let Some(kv) = attempt_optimise_kv(&mut stack_slice)
-        {
-            return Ok(Ok(kv));
+        if count == 2 {
+            let v1 = iter.next().unwrap();
+            let v2 = iter.next().unwrap();
+            let v3 = iter.next().unwrap();
+            let v4 = iter.next().unwrap();
+            let mut arr = [v1, v2, v3, v4];
+            if let Some(kv) = attempt_optimise_kv(&mut arr) {
+                return Ok(Ok(kv));
+            }
+            return Self::construct_from_slice_rev(arr.into_iter().rev(), count, spans);
         }
 
+        Self::construct_from_slice_rev(iter.rev(), count, spans)
+    }
+
+    fn construct_from_slice_rev<I>(
+        mut rev_vals: I,
+        count: usize,
+        spans: &[Span],
+    ) -> Result<Result<Self, CatchableErrorKind>, ErrorKind>
+    where
+        I: Iterator<Item = Value>,
+    {
         if !spans.is_empty() {
             let mut items: Vec<(NixString, Value, Span)> = Vec::with_capacity(count);
             let mut spans_rev = spans.iter().rev().copied();
 
             for _ in 0..count {
-                let value = stack_slice.pop().unwrap();
-                let key = stack_slice.pop().unwrap();
+                let value = rev_vals.next().unwrap();
+                let key = rev_vals.next().unwrap();
                 let span = spans_rev.next().unwrap();
 
                 match key {
@@ -1061,8 +1166,8 @@ impl NixAttrs {
 
         let mut entries: Vec<(NixString, Value)> = Vec::with_capacity(count);
         for _ in 0..count {
-            let value = stack_slice.pop().unwrap();
-            let key = stack_slice.pop().unwrap();
+            let value = rev_vals.next().unwrap();
+            let key = rev_vals.next().unwrap();
 
             match key {
                 Value::String(ks) => entries.push((ks, value)),

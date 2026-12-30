@@ -628,6 +628,32 @@ impl NixDb {
         Ok(out)
     }
 
+    /// Return all registered valid paths along with their expected NAR size and SHA-256 digest.
+    pub fn query_all_valid_path_hashes(&self) -> io::Result<Vec<(StorePath, u64, [u8; 32])>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT path, hash, narSize FROM ValidPaths ORDER BY path")
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            })
+            .map_err(sqlite_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (s, hash_s, nar_size) = row.map_err(sqlite_err)?;
+            if let Ok(sp) = StorePath::from_absolute_path(s.as_bytes()) {
+                let sha = parse_db_sha256(&hash_s)?;
+                out.push((sp, nar_size.unwrap_or(0).max(0) as u64, sha));
+            }
+        }
+        Ok(out)
+    }
+
     /// Query direct referrers of `path` (paths whose `Refs` point to `path`).
     pub fn query_referrers(&self, path: &StorePath) -> io::Result<Vec<StorePath>> {
         let conn = self.conn.lock();

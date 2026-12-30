@@ -10,7 +10,11 @@
 use std::ops::Index;
 use std::rc::Rc;
 
-use crate::{Value, opcode::UpvalueIdx};
+use crate::{
+    Value,
+    opcode::UpvalueIdx,
+    value::CurriedCapture,
+};
 
 thread_local! {
     static EMPTY_UPVALUES: Rc<Upvalues> = Rc::new(Upvalues::empty());
@@ -180,6 +184,58 @@ impl Upvalues {
                         *upvalue = stack[update_from_idx.0].clone();
                     }
                 }
+            }
+        }
+    }
+
+    pub(crate) fn update_foldl_captures(
+        &mut self,
+        captures: &[CurriedCapture],
+        arg: &Value,
+        outer_upvalues: &Upvalues,
+    ) {
+        match (&mut self.0, captures) {
+            (UpvaluesRepr::One(dst), [cap]) => {
+                *dst = match cap {
+                    CurriedCapture::Arg => arg.clone(),
+                    CurriedCapture::OuterUpvalue(i) => outer_upvalues[UpvalueIdx(*i)].clone(),
+                };
+            }
+            (UpvaluesRepr::Many(slice), caps) if slice.len() == caps.len() => {
+                for (dst, cap) in slice.iter_mut().zip(caps.iter()) {
+                    *dst = match cap {
+                        CurriedCapture::Arg => arg.clone(),
+                        CurriedCapture::OuterUpvalue(i) => outer_upvalues[UpvalueIdx(*i)].clone(),
+                    };
+                }
+            }
+            _ => unreachable!("foldl upvalues shape mismatch"),
+        }
+    }
+
+    pub(crate) fn build_foldl_captures(
+        captures: &[CurriedCapture],
+        arg: &Value,
+        outer_upvalues: &Upvalues,
+    ) -> Rc<Self> {
+        match captures {
+            [] => Self::empty_rc(),
+            [cap] => {
+                let val = match cap {
+                    CurriedCapture::Arg => arg.clone(),
+                    CurriedCapture::OuterUpvalue(i) => outer_upvalues[UpvalueIdx(*i)].clone(),
+                };
+                Rc::new(Self::one(val))
+            }
+            caps => {
+                let mut vec = Vec::with_capacity(caps.len());
+                for cap in caps {
+                    vec.push(match cap {
+                        CurriedCapture::Arg => arg.clone(),
+                        CurriedCapture::OuterUpvalue(i) => outer_upvalues[UpvalueIdx(*i)].clone(),
+                    });
+                }
+                Rc::new(Upvalues(UpvaluesRepr::Many(vec.into_boxed_slice())))
             }
         }
     }

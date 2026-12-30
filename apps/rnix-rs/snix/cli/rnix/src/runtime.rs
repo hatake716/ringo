@@ -167,6 +167,242 @@ pub fn apply_store_uri_to_config(uri: &str, cfg: &mut FullNixConfig) {
     }
 }
 
+/// Compute a safe parallel evaluation worker count from `/proc/meminfo` `MemAvailable`
+/// (~2 GiB headroom per VM), CPU cores, hard cap 8, and `task_count`.
+pub fn parallel_eval_worker_limit(task_count: usize) -> usize {
+    if task_count <= 1 {
+        return task_count.max(1);
+    }
+    let cpu_cap = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8);
+    let mem_cap = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines().find_map(|line| {
+                let rest = line.strip_prefix("MemAvailable:")?.trim();
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                Some(((kb / 1024) / 2048).max(1) as usize)
+            })
+        })
+        .unwrap_or(4);
+    cpu_cap.min(mem_cap).clamp(1, 8).min(task_count)
+}
+
+fn build_store_io_with(
+    local_store: &Arc<LocalNixStore>,
+    path_info_service: &Arc<dyn PathInfoService>,
+    build_service: &Arc<dyn BuildService>,
+    daemon_client: Option<&Arc<DaemonClient>>,
+    tokio_handle: &tokio::runtime::Handle,
+    config: &FullNixConfig,
+    print_build_logs: bool,
+) -> Rc<SnixStoreIO> {
+    let max_jobs = config.max_jobs.max(1);
+    let mut store_io = SnixStoreIO::new_with_concurrency(
+        Arc::clone(&local_store.blob_engine),
+        Arc::clone(&local_store.directory_service),
+        Arc::clone(path_info_service),
+        Arc::clone(&local_store.nar_calculation_service),
+        Arc::clone(build_service),
+        tokio_handle.clone(),
+        vec![],
+        max_jobs,
+        max_jobs.max(8),
+    )
+    .with_logical_store_dir(config.logical_store_dir.clone())
+    .with_direct_store_dir(config.store_dir.clone());
+
+    if let Some(daemon) = daemon_client {
+        let d = Arc::clone(daemon);
+        let h = tokio_handle.clone();
+        store_io = store_io.with_path_validator(Arc::new(move |sp: &StorePath| {
+            h.block_on(d.is_valid_path(sp)).unwrap_or(false)
+        }));
+    }
+    let store_io = Rc::new(store_io);
+
+    let substituters: Vec<Url> = config
+        .substituters
+        .iter()
+        .filter_map(|s| Url::parse(s).ok())
+        .collect();
+    store_io.scheduler.set_config(SchedulerConfig {
+        substituters,
+        trusted_public_keys: config.trusted_public_keys.clone(),
+        require_sigs: config.require_sigs,
+        build_cores: (config.cores > 0).then_some(config.cores),
+        print_build_logs,
+        fallback: config.fallback,
+        allow_local_builds: config.max_jobs > 0,
+        narinfo_cache_negative_ttl: config.narinfo_cache_negative_ttl,
+        build_timeout: config.timeout,
+    });
+    store_io
+}
+
+/// Thread-safe factory allowing parallel evaluation workers to construct independent
+/// single-threaded `Rc<SnixStoreIO>` handles sharing the underlying stores and Tokio runtime.
+#[derive(Clone)]
+pub struct EvalWorkerFactory {
+    pub tokio_handle: tokio::runtime::Handle,
+    pub config: FullNixConfig,
+    pub local_store: Arc<LocalNixStore>,
+    pub path_info_service: Arc<dyn PathInfoService>,
+    pub daemon_client: Option<Arc<DaemonClient>>,
+    pub build_service: Arc<dyn BuildService>,
+    pub opts: CommonOpts,
+}
+
+impl EvalWorkerFactory {
+    pub fn build_store_io(&self) -> Rc<SnixStoreIO> {
+        build_store_io_with(
+            &self.local_store,
+            &self.path_info_service,
+            &self.build_service,
+            self.daemon_client.as_ref(),
+            &self.tokio_handle,
+            &self.config,
+            self.opts.print_build_logs,
+        )
+    }
+
+    pub fn evaluate_wrapped_with_store_io(
+        &self,
+        store_io: &Rc<SnixStoreIO>,
+        wrapped_expr: &str,
+        source_path: Option<PathBuf>,
+        strict: bool,
+        persist_drvs: bool,
+        flake_check_hooks: Option<Rc<FlakeCheckHooks>>,
+    ) -> io::Result<snix_eval::EvaluationResult> {
+        evaluate_wrapped_on_store_io(
+            store_io,
+            &self.tokio_handle,
+            &self.local_store,
+            self.daemon_client.as_ref(),
+            &self.opts,
+            wrapped_expr,
+            source_path,
+            strict,
+            persist_drvs,
+            flake_check_hooks,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_expression_with_options(
+        &self,
+        store_io: &Rc<SnixStoreIO>,
+        raw_expr: &str,
+        source_path: Option<PathBuf>,
+        attr_path: Option<&str>,
+        strict: bool,
+        output_mode: EvalOutputMode,
+        persist_drvs: bool,
+        flake_check_hooks: Option<Rc<FlakeCheckHooks>>,
+    ) -> io::Result<snix_eval::EvaluationResult> {
+        let (effective_raw, effective_location) =
+            resolve_effective_expr(raw_expr, source_path, &self.opts);
+        let wrapped = wrap_with_autoargs_and_attr(
+            &effective_raw,
+            attr_path,
+            &self.opts.args_expr,
+            &self.opts.args_str,
+            output_mode,
+        );
+        self.evaluate_wrapped_with_store_io(
+            store_io,
+            &wrapped,
+            effective_location,
+            strict,
+            persist_drvs,
+            flake_check_hooks,
+        )
+    }
+
+    pub fn evaluate_multi_attr_drv_paths(
+        &self,
+        store_io: &Rc<SnixStoreIO>,
+        raw_expr: &str,
+        source_path: Option<PathBuf>,
+        attr_paths: &[Option<&str>],
+    ) -> io::Result<Vec<Vec<StorePath>>> {
+        let (effective_raw, effective_location) =
+            resolve_effective_expr(raw_expr, source_path, &self.opts);
+        let wrapped = wrap_with_autoargs_and_multi_attr(
+            &effective_raw,
+            attr_paths,
+            &self.opts.args_expr,
+            &self.opts.args_str,
+            EvalOutputMode::ExtractDrvPaths,
+        );
+        let res = self.evaluate_wrapped_with_store_io(
+            store_io,
+            &wrapped,
+            effective_location,
+            true,
+            true,
+            None,
+        )?;
+        if !res.errors.is_empty() {
+            return Err(format_eval_errors(&res));
+        }
+        let val = res.value.ok_or_else(|| io::Error::other("no drv produced"))?;
+        let json_str = value_as_string(&val)?;
+        let raw_groups: Vec<Vec<String>> = serde_json::from_str(&json_str)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        raw_groups
+            .into_iter()
+            .map(|group| {
+                group
+                    .into_iter()
+                    .map(|p| {
+                        StorePath::from_absolute_path(p.as_bytes())
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+                    })
+                    .collect::<io::Result<Vec<StorePath>>>()
+            })
+            .collect()
+    }
+
+    pub fn evaluate_multi_attr_formatted(
+        &self,
+        store_io: &Rc<SnixStoreIO>,
+        raw_expr: &str,
+        source_path: Option<PathBuf>,
+        attr_paths: &[Option<&str>],
+        strict: bool,
+        output_mode: EvalOutputMode,
+    ) -> io::Result<Vec<String>> {
+        let (effective_raw, effective_location) =
+            resolve_effective_expr(raw_expr, source_path, &self.opts);
+        let wrapped = wrap_with_autoargs_and_multi_attr(
+            &effective_raw,
+            attr_paths,
+            &self.opts.args_expr,
+            &self.opts.args_str,
+            output_mode,
+        );
+        let res = self.evaluate_wrapped_with_store_io(
+            store_io,
+            &wrapped,
+            effective_location,
+            strict,
+            true,
+            None,
+        )?;
+        if !res.errors.is_empty() {
+            return Err(format_eval_errors(&res));
+        }
+        let val = res.value.ok_or_else(|| io::Error::other("no value produced"))?;
+        let json_str = value_as_string(&val)?;
+        serde_json::from_str(&json_str)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
+
 /// Live RNIX runtime owning the Tokio runtime, `LocalNixStore`, optional `DaemonClient`,
 /// `LocalBwrapBuildService`, and `SnixStoreIO`.
 pub struct RnixRuntime {
@@ -313,46 +549,15 @@ impl RnixRuntime {
                 (None, Arc::clone(&local_store) as Arc<dyn PathInfoService>)
             };
 
-        let max_jobs = config.max_jobs.max(1);
-        let mut store_io = SnixStoreIO::new_with_concurrency(
-            blob_engine,
-            directory_service,
-            Arc::clone(&path_info_service),
-            nar_calculation_service,
-            build_service.clone(),
-            tokio_rt.handle().clone(),
-            vec![],
-            max_jobs,
-            max_jobs.max(8),
-        )
-        .with_logical_store_dir(config.logical_store_dir.clone())
-        .with_direct_store_dir(config.store_dir.clone());
-
-        if let Some(ref daemon) = daemon_client {
-            let d = Arc::clone(daemon);
-            let h = tokio_rt.handle().clone();
-            store_io = store_io.with_path_validator(Arc::new(move |sp: &StorePath| {
-                h.block_on(d.is_valid_path(sp)).unwrap_or(false)
-            }));
-        }
-        let store_io = Rc::new(store_io);
-
-        let substituters: Vec<Url> = config
-            .substituters
-            .iter()
-            .filter_map(|s| Url::parse(s).ok())
-            .collect();
-        store_io.scheduler.set_config(SchedulerConfig {
-            substituters,
-            trusted_public_keys: config.trusted_public_keys.clone(),
-            require_sigs: config.require_sigs,
-            build_cores: (config.cores > 0).then_some(config.cores),
-            print_build_logs: opts.print_build_logs,
-            fallback: config.fallback,
-            allow_local_builds: config.max_jobs > 0,
-            narinfo_cache_negative_ttl: config.narinfo_cache_negative_ttl,
-            build_timeout: config.timeout,
-        });
+        let store_io = build_store_io_with(
+            &local_store,
+            &path_info_service,
+            &build_service,
+            daemon_client.as_ref(),
+            tokio_rt.handle(),
+            &config,
+            opts.print_build_logs,
+        );
 
         Ok(Self {
             tokio_rt,
@@ -388,6 +593,19 @@ impl RnixRuntime {
         )
     }
 
+    /// Build a cloneable factory for parallel worker evaluation threads sharing stores/runtime.
+    pub fn eval_worker_factory(&self, opts: &CommonOpts) -> EvalWorkerFactory {
+        EvalWorkerFactory {
+            tokio_handle: self.tokio_rt.handle().clone(),
+            config: self.config.clone(),
+            local_store: Arc::clone(&self.local_store),
+            path_info_service: Arc::clone(&self.path_info_service),
+            daemon_client: self.daemon_client.clone(),
+            build_service: Arc::clone(&self.build_service),
+            opts: opts.clone(),
+        }
+    }
+
     /// Evaluate a Nix expression with explicit control over `.drv` store persistence and
     /// optional internal `nix flake check` hooks.
     #[allow(clippy::too_many_arguments)]
@@ -402,17 +620,8 @@ impl RnixRuntime {
         persist_drvs: bool,
         flake_check_hooks: Option<Rc<FlakeCheckHooks>>,
     ) -> io::Result<snix_eval::EvaluationResult> {
-        let (effective_raw, effective_location) = if !opts.args_expr.is_empty()
-            && let Some(ref sp) = source_path
-            && sp.exists()
-        {
-            let canon = std::fs::canonicalize(sp).unwrap_or_else(|_| sp.clone());
-            let import_expr = format!("import {}", canon.display());
-            let cwd_loc = std::env::current_dir().ok();
-            (import_expr, cwd_loc)
-        } else {
-            (raw_expr.to_string(), source_path)
-        };
+        let (effective_raw, effective_location) =
+            resolve_effective_expr(raw_expr, source_path, opts);
 
         let wrapped = wrap_with_autoargs_and_attr(
             &effective_raw,
@@ -422,38 +631,61 @@ impl RnixRuntime {
             output_mode,
         );
 
-        let io = Rc::new(SnixIO::new(Rc::clone(&self.store_io) as Rc<dyn EvalIO>)) as Rc<dyn EvalIO>;
-        let mut eval_builder = snix_eval::Evaluation::builder(io)
-            .enable_import()
-            .mode(if strict {
-                EvalMode::Strict
-            } else {
-                EvalMode::Lazy
-            });
-        // Always include impure builtins unless strictly pure flake eval disabled them
-        eval_builder = eval_builder.add_builtins(snix_eval::builtins::impure_builtins());
-        eval_builder = configure_nix_path(eval_builder, &opts.effective_nix_path());
-        eval_builder = add_derivation_builtins(eval_builder, Rc::clone(&self.store_io));
-        eval_builder = add_fetcher_builtins(eval_builder, Rc::clone(&self.store_io));
-        eval_builder = add_import_builtins(eval_builder, Rc::clone(&self.store_io));
-        if let Some(hooks) = flake_check_hooks {
-            eval_builder = add_flake_check_builtins(eval_builder, hooks);
-        }
+        evaluate_wrapped_on_store_io(
+            &self.store_io,
+            self.tokio_rt.handle(),
+            &self.local_store,
+            self.daemon_client.as_ref(),
+            opts,
+            &wrapped,
+            effective_location,
+            strict,
+            persist_drvs,
+            flake_check_hooks,
+        )
+    }
 
-        let eval = eval_builder.build();
-        let res = eval.evaluate(&wrapped, effective_location);
+    /// Evaluate multiple `-A` attribute paths on the same expression inside one shared VM.
+    pub fn evaluate_multi_attr_drv_paths(
+        &self,
+        raw_expr: &str,
+        source_path: Option<PathBuf>,
+        attr_paths: &[Option<&str>],
+        opts: &CommonOpts,
+    ) -> io::Result<Vec<Vec<StorePath>>> {
+        self.eval_worker_factory(opts).evaluate_multi_attr_drv_paths(
+            &self.store_io,
+            raw_expr,
+            source_path,
+            attr_paths,
+        )
+    }
 
-        if persist_drvs {
-            // Persist all instantiated derivations into LocalNixStore so `.drv` files exist on disk!
-            self.persist_known_derivations()?;
-        }
-
-        Ok(res)
+    /// Evaluate multiple `-A` attribute paths in one shared VM, returning serialized outputs.
+    pub fn evaluate_multi_attr_formatted(
+        &self,
+        raw_expr: &str,
+        source_path: Option<PathBuf>,
+        attr_paths: &[Option<&str>],
+        opts: &CommonOpts,
+        strict: bool,
+        output_mode: EvalOutputMode,
+    ) -> io::Result<Vec<String>> {
+        self.eval_worker_factory(opts)
+            .evaluate_multi_attr_formatted(
+                &self.store_io,
+                raw_expr,
+                source_path,
+                attr_paths,
+                strict,
+                output_mode,
+            )
     }
 
     /// Release cached evaluation derivations and ask mimalloc to return unused heap pages.
     pub fn release_eval_memory(&self) {
         self.store_io.scheduler.known_paths.write().clear_derivations();
+        snix_eval::release_eval_arenas();
         // Safety: mimalloc is linked as the global allocator in `main.rs`.
         unsafe { mi_collect(true); }
     }
@@ -461,116 +693,195 @@ impl RnixRuntime {
     /// Persist every known derivation in `store_io.scheduler.known_paths` into `LocalNixStore`
     /// in dependency order so `.drv` files exist on disk and in `db.sqlite`.
     pub fn persist_known_derivations(&self) -> io::Result<()> {
-        let all_drvs: Vec<StorePath> = {
-            let kp = self.store_io.scheduler.known_paths.read();
-            kp.get_derivations()
-                .map(|(sp, _)| sp.to_owned())
-                .collect()
-        };
-        if all_drvs.is_empty() {
-            return Ok(());
-        }
-
-        // Batch-check validity before building topological sort structures so repeated evaluations
-        // with no missing `.drv` files return immediately in a single pass.
-        let valid_set: HashSet<StorePath> = self.tokio_rt.block_on(async {
-            if let Some(ref daemon) = self.daemon_client {
-                let mut valid = HashSet::new();
-                for chunk in all_drvs.chunks(1000) {
-                    if let Ok(resp) = daemon.query_valid_paths(chunk, false).await {
-                        valid.extend(resp);
-                    }
-                }
-                Ok::<_, io::Error>(valid)
-            } else {
-                self.local_store.query_valid_paths_batch(&all_drvs)
-            }
-        })?;
-
-        let missing_drvs: Vec<StorePath> = all_drvs
-            .into_iter()
-            .filter(|sp| !valid_set.contains(sp))
-            .collect();
-        if missing_drvs.is_empty() {
-            return Ok(());
-        }
-
-        let ordered: Vec<StorePath> = {
-            let kp = self.store_io.scheduler.known_paths.read();
-            let missing_set: HashSet<StorePath> = missing_drvs.iter().cloned().collect();
-            let mut visited: HashSet<StorePath> = HashSet::with_capacity(missing_drvs.len());
-            let mut ordered = Vec::with_capacity(missing_drvs.len());
-            fn visit(
-                sp: &StorePath,
-                kp: &snix_build_glue::known_paths::KnownPaths,
-                missing_set: &HashSet<StorePath>,
-                visited: &mut HashSet<StorePath>,
-                ordered: &mut Vec<StorePath>,
-            ) {
-                if !visited.insert(sp.clone()) {
-                    return;
-                }
-                if let Some(drv) = kp.get_drv_by_drvpath(&sp.as_ref()) {
-                    for dep in drv.input_derivations().keys() {
-                        if missing_set.contains(dep) {
-                            visit(dep, kp, missing_set, visited, ordered);
-                        }
-                    }
-                    ordered.push(sp.clone());
-                }
-            }
-            for sp in &missing_drvs {
-                visit(sp, &kp, &missing_set, &mut visited, &mut ordered);
-            }
-            ordered
-        };
-
-        self.tokio_rt.block_on(async {
-            if let Some(ref daemon) = self.daemon_client {
-                for sp in ordered {
-                    let encoded = {
-                        let kp = self.store_io.scheduler.known_paths.read();
-                        kp.get_drv_by_drvpath(&sp.as_ref()).map(|drv| {
-                            let aterm = drv.as_unverified().to_aterm_bytes();
-                            let mut refs: Vec<StorePath> =
-                                drv.input_sources().iter().cloned().collect();
-                            refs.extend(drv.input_derivations().keys().cloned());
-                            refs.sort();
-                            refs.dedup();
-                            (aterm, refs)
-                        })
-                    };
-                    if let Some((aterm, refs)) = encoded {
-                        let name: &str = sp.name().as_ref();
-                        daemon.add_text_to_store(name, &aterm, &refs).await?;
-                    }
-                }
-            } else {
-                let mut batch = Vec::with_capacity(ordered.len());
-                {
-                    let kp = self.store_io.scheduler.known_paths.read();
-                    for sp in ordered {
-                        if let Some(drv) = kp.get_drv_by_drvpath(&sp.as_ref()) {
-                            let aterm = drv.as_unverified().to_aterm_bytes();
-                            let mut refs: Vec<StorePath> =
-                                drv.input_sources().iter().cloned().collect();
-                            refs.extend(drv.input_derivations().keys().cloned());
-                            let outs: BTreeMap<String, StorePath> = drv
-                                .outputs()
-                                .iter()
-                                .map(|(n, p)| (n.as_str().to_string(), p.clone()))
-                                .collect();
-                            batch.push((sp, aterm, refs, outs));
-                        }
-                    }
-                }
-                if !batch.is_empty() {
-                    self.local_store.write_derivations_batch(&batch).await?;
-                }
-            }
-            Ok::<_, io::Error>(())
-        })
+        persist_known_derivations_for(
+            self.tokio_rt.handle(),
+            &self.local_store,
+            self.daemon_client.as_ref(),
+            &self.store_io,
+        )
     }
+}
+
+fn resolve_effective_expr(
+    raw_expr: &str,
+    source_path: Option<PathBuf>,
+    opts: &CommonOpts,
+) -> (String, Option<PathBuf>) {
+    if !opts.args_expr.is_empty()
+        && let Some(ref sp) = source_path
+        && sp.exists()
+    {
+        let canon = std::fs::canonicalize(sp).unwrap_or_else(|_| sp.clone());
+        let import_expr = format!("import {}", canon.display());
+        let cwd_loc = std::env::current_dir().ok();
+        (import_expr, cwd_loc)
+    } else {
+        (raw_expr.to_string(), source_path)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_wrapped_on_store_io(
+    store_io: &Rc<SnixStoreIO>,
+    tokio_handle: &tokio::runtime::Handle,
+    local_store: &Arc<LocalNixStore>,
+    daemon_client: Option<&Arc<DaemonClient>>,
+    opts: &CommonOpts,
+    wrapped: &str,
+    effective_location: Option<PathBuf>,
+    strict: bool,
+    persist_drvs: bool,
+    flake_check_hooks: Option<Rc<FlakeCheckHooks>>,
+) -> io::Result<snix_eval::EvaluationResult> {
+    let io = Rc::new(SnixIO::new(Rc::clone(store_io) as Rc<dyn EvalIO>)) as Rc<dyn EvalIO>;
+    let mut eval_builder = snix_eval::Evaluation::builder(io)
+        .enable_import()
+        .mode(if strict {
+            EvalMode::Strict
+        } else {
+            EvalMode::Lazy
+        });
+    // Always include impure builtins unless strictly pure flake eval disabled them
+    eval_builder = eval_builder.add_builtins(snix_eval::builtins::impure_builtins());
+    eval_builder = configure_nix_path(eval_builder, &opts.effective_nix_path());
+    eval_builder = add_derivation_builtins(eval_builder, Rc::clone(store_io));
+    eval_builder = add_fetcher_builtins(eval_builder, Rc::clone(store_io));
+    eval_builder = add_import_builtins(eval_builder, Rc::clone(store_io));
+    if let Some(hooks) = flake_check_hooks {
+        eval_builder = add_flake_check_builtins(eval_builder, hooks);
+    }
+
+    let eval = eval_builder.build();
+    let res = eval.evaluate(wrapped, effective_location);
+
+    if persist_drvs {
+        // Persist all instantiated derivations into LocalNixStore so `.drv` files exist on disk!
+        persist_known_derivations_for(tokio_handle, local_store, daemon_client, store_io)?;
+    }
+
+    Ok(res)
+}
+
+/// Persist every known derivation in `store_io.scheduler.known_paths` into `LocalNixStore`
+/// in dependency order so `.drv` files exist on disk and in `db.sqlite`.
+pub fn persist_known_derivations_for(
+    tokio_rt: &tokio::runtime::Handle,
+    local_store: &Arc<LocalNixStore>,
+    daemon_client: Option<&Arc<DaemonClient>>,
+    store_io: &SnixStoreIO,
+) -> io::Result<()> {
+    let all_drvs: Vec<StorePath> = {
+        let kp = store_io.scheduler.known_paths.read();
+        kp.get_derivations()
+            .map(|(sp, _)| sp.to_owned())
+            .collect()
+    };
+    if all_drvs.is_empty() {
+        return Ok(());
+    }
+
+    // Batch-check validity before building topological sort structures so repeated evaluations
+    // with no missing `.drv` files return immediately in a single pass.
+    let valid_set: HashSet<StorePath> = tokio_rt.block_on(async {
+        if let Some(daemon) = daemon_client {
+            let mut valid = HashSet::new();
+            for chunk in all_drvs.chunks(1000) {
+                if let Ok(resp) = daemon.query_valid_paths(chunk, false).await {
+                    valid.extend(resp);
+                }
+            }
+            Ok::<_, io::Error>(valid)
+        } else {
+            local_store.query_valid_paths_batch(&all_drvs)
+        }
+    })?;
+
+    let missing_drvs: Vec<StorePath> = all_drvs
+        .into_iter()
+        .filter(|sp| !valid_set.contains(sp))
+        .collect();
+    if missing_drvs.is_empty() {
+        return Ok(());
+    }
+
+    let ordered: Vec<StorePath> = {
+        let kp = store_io.scheduler.known_paths.read();
+        let missing_set: HashSet<StorePath> = missing_drvs.iter().cloned().collect();
+        let mut visited: HashSet<StorePath> = HashSet::with_capacity(missing_drvs.len());
+        let mut ordered = Vec::with_capacity(missing_drvs.len());
+        fn visit(
+            sp: &StorePath,
+            kp: &snix_build_glue::known_paths::KnownPaths,
+            missing_set: &HashSet<StorePath>,
+            visited: &mut HashSet<StorePath>,
+            ordered: &mut Vec<StorePath>,
+        ) {
+            if !visited.insert(sp.clone()) {
+                return;
+            }
+            if let Some(drv) = kp.get_drv_by_drvpath(&sp.as_ref()) {
+                for dep in drv.input_derivations().keys() {
+                    if missing_set.contains(dep) {
+                        visit(dep, kp, missing_set, visited, ordered);
+                    }
+                }
+                ordered.push(sp.clone());
+            }
+        }
+        for sp in &missing_drvs {
+            visit(sp, &kp, &missing_set, &mut visited, &mut ordered);
+        }
+        ordered
+    };
+
+    tokio_rt.block_on(async {
+        if let Some(daemon) = daemon_client {
+            for sp in ordered {
+                let encoded = {
+                    let kp = store_io.scheduler.known_paths.read();
+                    kp.get_drv_by_drvpath(&sp.as_ref()).map(|drv| {
+                        let aterm = drv.as_unverified().to_aterm_bytes();
+                        let mut refs: Vec<StorePath> =
+                            drv.input_sources().iter().cloned().collect();
+                        refs.extend(drv.input_derivations().keys().cloned());
+                        refs.sort();
+                        refs.dedup();
+                        (aterm, refs)
+                    })
+                };
+                if let Some((aterm, refs)) = encoded {
+                    let name: &str = sp.name().as_ref();
+                    daemon.add_text_to_store(name, &aterm, &refs).await?;
+                }
+            }
+        } else {
+            let mut batch = Vec::with_capacity(ordered.len());
+            {
+                let kp = store_io.scheduler.known_paths.read();
+                for sp in ordered {
+                    if let Some(drv) = kp.get_drv_by_drvpath(&sp.as_ref()) {
+                        let aterm = drv.as_unverified().to_aterm_bytes();
+                        let mut refs: Vec<StorePath> =
+                            drv.input_sources().iter().cloned().collect();
+                        refs.extend(drv.input_derivations().keys().cloned());
+                        let outs: BTreeMap<String, StorePath> = drv
+                            .outputs()
+                            .iter()
+                            .map(|(n, p)| (n.as_str().to_string(), p.clone()))
+                            .collect();
+                        batch.push((sp, aterm, refs, outs));
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                local_store.write_derivations_batch(&batch).await?;
+            }
+        }
+        Ok::<_, io::Error>(())
+    })
+}
+
+impl RnixRuntime {
 
     /// Realize multiple derivations concurrently (using CPM critical-path priorities in local
     /// mode or batched `BuildPathsWithResults` in daemon mode), returning results in input order.
@@ -1140,6 +1451,133 @@ pub fn format_attr_selector(base: &str, attr_path: &str) -> String {
     out
 }
 
+const EXTRACT_DRV_PATHS_HELPERS: &str = r#"  __rnix_isDrv = v: builtins.isAttrs v && (v ? drvPath);
+  __rnix_collect_elem = v:
+    if __rnix_isDrv v then
+      [ (builtins.unsafeDiscardStringContext v.drvPath) ]
+    else if builtins.isList v then
+      builtins.concatLists (map __rnix_collect_elem v)
+    else if builtins.isAttrs v && (v.recurseForDerivations or false) then
+      builtins.concatLists (map (k: __rnix_collect_attr v.${k}) (builtins.attrNames v))
+    else if builtins.isAttrs v then
+      []
+    else
+      throw "expression does not evaluate to a derivation (or a set or list of those) (type: ${builtins.typeOf v})";
+  __rnix_collect_attr = v:
+    if __rnix_isDrv v then
+      [ (builtins.unsafeDiscardStringContext v.drvPath) ]
+    else if builtins.isList v then
+      builtins.concatLists (map __rnix_collect_elem v)
+    else if builtins.isAttrs v && (v.recurseForDerivations or false) then
+      builtins.concatLists (map (k: __rnix_collect_attr v.${k}) (builtins.attrNames v))
+    else
+      [];
+  __rnix_collect_top = v:
+    if __rnix_isDrv v then
+      [ (builtins.unsafeDiscardStringContext v.drvPath) ]
+    else if builtins.isList v then
+      builtins.concatLists (map __rnix_collect_elem v)
+    else if builtins.isAttrs v then
+      builtins.concatLists (map (k: __rnix_collect_attr v.${k}) (builtins.attrNames v))
+    else
+      throw "expression does not evaluate to a derivation (or a set or list of those) (type: ${builtins.typeOf v})";"#;
+
+/// Wrap multiple Nix selector expressions in a shared `__rnix_collect_top` block
+/// returning `builtins.toJSON [ [drv...] [drv...] ... ]`.
+pub fn wrap_extract_drv_paths_list(selectors: &[String]) -> String {
+    let mut items = String::new();
+    for sel in selectors {
+        items.push_str(&format!("  (__rnix_collect_top (\n{sel}\n  ))\n"));
+    }
+    format!(
+        "let\n{EXTRACT_DRV_PATHS_HELPERS}\nin builtins.toJSON [\n{items}]"
+    )
+}
+
+fn wrap_with_autoargs_and_multi_attr(
+    raw_expr: &str,
+    attr_paths: &[Option<&str>],
+    args_expr: &[(String, String)],
+    args_str: &[(String, String)],
+    output_mode: EvalOutputMode,
+) -> String {
+    let mut arg_bindings = String::new();
+    for (k, expr) in args_expr {
+        let k_q = serde_json::to_string(k).unwrap();
+        arg_bindings.push_str(&format!("  {k_q} = ({expr});\n"));
+    }
+    for (k, val) in args_str {
+        let k_q = serde_json::to_string(k).unwrap();
+        let v_q = serde_json::to_string(val).unwrap();
+        arg_bindings.push_str(&format!("  {k_q} = {v_q};\n"));
+    }
+    let has_args = !args_expr.is_empty() || !args_str.is_empty();
+    let mut selectors = Vec::with_capacity(attr_paths.len());
+    for ap in attr_paths {
+        let sel = match ap {
+            Some(p) if !p.is_empty() => {
+                let s = format_attr_selector("__rnix_root", p);
+                if has_args {
+                    format!("(__rnix_autoCall ({s}))")
+                } else {
+                    s
+                }
+            }
+            _ => "__rnix_root".to_string(),
+        };
+        selectors.push(sel);
+    }
+
+    let body = match output_mode {
+        EvalOutputMode::ExtractDrvPaths => wrap_extract_drv_paths_list(&selectors),
+        EvalOutputMode::Json => {
+            let elems: String = selectors
+                .iter()
+                .map(|s| format!("  (builtins.toJSON ({s}))\n"))
+                .collect();
+            format!("builtins.toJSON [\n{elems}]")
+        }
+        EvalOutputMode::Xml => {
+            let elems: String = selectors
+                .iter()
+                .map(|s| format!("  (builtins.toXML ({s}))\n"))
+                .collect();
+            format!("builtins.toJSON [\n{elems}]")
+        }
+        EvalOutputMode::Raw => {
+            let elems: String = selectors
+                .iter()
+                .map(|s| format!("  (builtins.toString ({s}))\n"))
+                .collect();
+            format!("builtins.toJSON [\n{elems}]")
+        }
+        EvalOutputMode::NixValue => {
+            let elems: String = selectors.iter().map(|s| format!("  ({s})\n")).collect();
+            format!("[\n{elems}]")
+        }
+    };
+
+    format!(
+        r#"let
+  __rnix_args = {{
+{arg_bindings}  }};
+  __rnix_autoCall = f:
+    if builtins.isFunction f then
+      let
+        formals = builtins.functionArgs f;
+      in
+        if formals == {{}} then f __rnix_args
+        else f (builtins.intersectAttrs formals __rnix_args)
+    else f;
+  __rnix_raw = (
+{raw_expr}
+  );
+  __rnix_root = __rnix_autoCall __rnix_raw;
+in
+{body}"#
+    )
+}
+
 /// Wrap an expression with Nix's `--arg`/`--argstr` auto-calling logic (identical to C++ Nix
 /// `autoCallFunction`, passing `--arg`/`--argstr` and calling functions with default args),
 /// optional `-A` attribute selection, and optional JSON/XML/Raw/DrvPath extraction.
@@ -1218,38 +1656,7 @@ in
         EvalOutputMode::Xml => format!("builtins.toXML ({selected})"),
         EvalOutputMode::Raw => format!("builtins.toString ({selected})"),
         EvalOutputMode::ExtractDrvPaths => format!(
-            r#"let
-  __rnix_isDrv = v: builtins.isAttrs v && (v ? drvPath);
-  __rnix_collect_elem = v:
-    if __rnix_isDrv v then
-      [ (builtins.unsafeDiscardStringContext v.drvPath) ]
-    else if builtins.isList v then
-      builtins.concatLists (map __rnix_collect_elem v)
-    else if builtins.isAttrs v && (v.recurseForDerivations or false) then
-      builtins.concatLists (map (k: __rnix_collect_attr v.${{k}}) (builtins.attrNames v))
-    else if builtins.isAttrs v then
-      []
-    else
-      throw "expression does not evaluate to a derivation (or a set or list of those) (type: ${{builtins.typeOf v}})";
-  __rnix_collect_attr = v:
-    if __rnix_isDrv v then
-      [ (builtins.unsafeDiscardStringContext v.drvPath) ]
-    else if builtins.isList v then
-      builtins.concatLists (map __rnix_collect_elem v)
-    else if builtins.isAttrs v && (v.recurseForDerivations or false) then
-      builtins.concatLists (map (k: __rnix_collect_attr v.${{k}}) (builtins.attrNames v))
-    else
-      [];
-  __rnix_collect_top = v:
-    if __rnix_isDrv v then
-      [ (builtins.unsafeDiscardStringContext v.drvPath) ]
-    else if builtins.isList v then
-      builtins.concatLists (map __rnix_collect_elem v)
-    else if builtins.isAttrs v then
-      builtins.concatLists (map (k: __rnix_collect_attr v.${{k}}) (builtins.attrNames v))
-    else
-      throw "expression does not evaluate to a derivation (or a set or list of those) (type: ${{builtins.typeOf v}})";
-in builtins.toJSON (__rnix_collect_top ({selected}))"#
+            "let\n{EXTRACT_DRV_PATHS_HELPERS}\nin builtins.toJSON (__rnix_collect_top ({selected}))"
         ),
     }
 }
