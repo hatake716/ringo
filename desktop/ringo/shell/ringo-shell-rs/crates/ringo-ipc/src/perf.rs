@@ -20,7 +20,7 @@ use crate::protocol::RectI32;
 
 const DEFAULT_REFRESH_NS: u64 = 16_666_667; // 60 Hz fallback
 const HW_MARGIN_NS: f64 = 600_000.0; // 0.6 ms kernel atomic commit margin
-const MIN_LEAD_NS: f64 = 1_500_000.0; // 1.5 ms minimum safe lead time
+const MIN_LEAD_NS: f64 = 2_000_000.0; // 2.0 ms minimum safe lead time
 const MAX_LEAD_FRAC: f64 = 0.85;
 const EWMA_ALPHA_UP: f64 = 0.35; // fast upward reaction to spikes
 const EWMA_ALPHA_DOWN: f64 = 0.08; // conservative downward decay
@@ -73,6 +73,25 @@ impl FramePacingController {
     pub fn record_vblank(&mut self, now: Instant, refresh_ns: u64) {
         self.set_refresh_ns(refresh_ns);
         self.last_vblank = Some(now);
+    }
+
+    /// Records a VBlank completion and feeds a high-duration penalty sample when the
+    /// submitted frame missed its target VBlank interval due to GPU/driver queueing.
+    pub fn record_vblank_completion(
+        &mut self,
+        now: Instant,
+        refresh_ns: u64,
+        submitted_at: Option<Instant>,
+    ) {
+        self.record_vblank(now, refresh_ns);
+        if let Some(sub) = submitted_at {
+            let period = Duration::from_nanos(self.refresh_ns);
+            let miss_threshold = period + period / 2;
+            if now.saturating_duration_since(sub) > miss_threshold {
+                let penalty_ns = ((self.refresh_ns as f64) * 0.90).round() as u64;
+                self.record_render_duration(Duration::from_nanos(penalty_ns));
+            }
+        }
     }
 
     /// Updates asymmetric EWMA render time estimate, MAD deviation, and 32-frame overrun window.
@@ -897,6 +916,26 @@ mod tests {
             after_recover > lead_steady && after_recover < after_spike,
             "lead_steady={lead_steady:?} after_spike={after_spike:?} after_recover={after_recover:?}"
         );
+        assert!(fc.overrun_ratio() > 0.0);
+    }
+
+    #[test]
+    fn frame_pacing_expands_lead_time_on_vblank_miss() {
+        let period_144 = 6_944_444_u64;
+        let mut fc = FramePacingController::new(period_144);
+        let t0 = Instant::now();
+        fc.record_vblank(t0, period_144);
+        for _ in 0..8 {
+            fc.record_render_duration(Duration::from_micros(500));
+        }
+        let before = fc.lead_time();
+
+        // Simulate a frame submitted at t0 + 1ms whose VBlank did not complete until ~2 periods later.
+        let sub = t0 + Duration::from_millis(1);
+        let vblank_late = t0 + Duration::from_nanos(period_144 * 2);
+        fc.record_vblank_completion(vblank_late, period_144, Some(sub));
+
+        assert!(fc.lead_time() > before, "expected lead_time to expand after missed VBlank");
         assert!(fc.overrun_ratio() > 0.0);
     }
 

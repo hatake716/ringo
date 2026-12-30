@@ -10,6 +10,7 @@ let
   isDualGpu = gpuOn && gpuCfg.dualGpuEnable;
   wantSteam = sp.features.steamGaming;
   stCfg = sp.settings.steamGaming;
+  ananicyActive = sp.features.highMemoryTuning && sp.settings.highMemoryTuning.ananicyEnable;
   wantSunshine = sp.features.sunshine;
   suCfg = sp.settings.sunshine;
   steamDualGpu = pkgs.localPackages.steam-dual-gpu;
@@ -65,10 +66,10 @@ lib.mkMerge [
     programs.gamemode.settings = lib.mkIf stCfg.gamemodeEnable {
       general = {
         igpu_power_threshold = 10000;
-        renice = 10;
+        renice = if ananicyActive then 5 else 10;
         ioprio = 0;
         inhibit_screensaver = 1;
-        softrealtime = "auto";
+        softrealtime = "off";
       };
       cpu = {
         desiredgov = "performance";

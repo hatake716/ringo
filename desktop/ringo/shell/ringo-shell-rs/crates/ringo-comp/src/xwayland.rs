@@ -15,7 +15,7 @@ use std::process::Stdio;
 
 use crate::render::WindowAnimKind;
 use crate::state::RingoState;
-use crate::wm::rules::{is_desktop_icons_window, is_spotlight_window};
+use crate::wm::rules::{is_desktop_icons_window, is_shell_ui_window, is_spotlight_window};
 use crate::wm::{apply_spotlight_rule, RingoWindow};
 
 /// Lightweight auxiliary X11 connection used solely to keep root `_NET_ACTIVE_WINDOW`
@@ -198,23 +198,26 @@ impl smithay::xwayland::XwmHandler for RingoState {
     fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
         let _ = window.set_mapped(true);
         let output = self.active_output();
-        let monitor_name = output.as_ref().map(|o| o.name()).unwrap_or_default();
+        let active_mon_name = output.as_ref().map(|o| o.name()).unwrap_or_default();
         let wa = output
             .as_ref()
             .map(|o| self.output_workarea(o))
             .unwrap_or_else(|| RectI32::new(0, 32, 1920, 970));
 
-        let mon_ws = self.workspace_for_output(&monitor_name);
-        let rw = RingoWindow::new_x11(window.clone(), mon_ws, monitor_name);
+        let mon_ws = self.workspace_for_output(&active_mon_name);
+        let rw = RingoWindow::new_x11(window.clone(), mon_ws, active_mon_name.clone());
+        rw.populate_steam_game_cache();
         let id = rw.id;
         let app_id = rw.app_id();
         let ssd_h = rw.ssd_height();
         let g = window.geometry();
-        let output_geos: Vec<Rectangle<i32, Logical>> = self
+        let output_infos: Vec<(String, Rectangle<i32, Logical>)> = self
             .outputs
             .iter()
-            .filter_map(|o| self.space.output_geometry(o))
+            .filter_map(|o| self.space.output_geometry(o).map(|og| (o.name(), og)))
             .collect();
+        let output_geos: Vec<Rectangle<i32, Logical>> =
+            output_infos.iter().map(|(_, og)| *og).collect();
         let policy = classify_x11_map_policy(
             window.window_type(),
             window.is_transient_for().is_some(),
@@ -226,10 +229,42 @@ impl smithay::xwayland::XwmHandler for RingoState {
         } else {
             (g.size.w.max(64), g.size.h.max(64))
         };
+        let explicit_pos = g.loc.x != 0 || g.loc.y != 0;
+        let borderless_target: Option<(String, Rectangle<i32, Logical>)> = if !policy.is_popup_like
+            && ssd_h == 0
+            && !is_spotlight_window(&app_id)
+            && !is_desktop_icons_window(&app_id)
+            && !is_shell_ui_window(&app_id)
+        {
+            output_infos
+                .iter()
+                .find(|(_, og)| {
+                    explicit_pos
+                        && (cw - og.size.w).abs() <= 2
+                        && (ch - og.size.h).abs() <= 2
+                        && (g.loc.x - og.loc.x).abs() <= 2
+                        && (g.loc.y - og.loc.y).abs() <= 2
+                })
+                .cloned()
+                .or_else(|| {
+                    output_infos
+                        .iter()
+                        .find(|(name, og)| {
+                            name == &active_mon_name
+                                && (cw - og.size.w).abs() <= 2
+                                && (ch - og.size.h).abs() <= 2
+                        })
+                        .cloned()
+                })
+        } else {
+            None
+        };
         let outer_w = cw;
         let outer_h = ch + ssd_h;
         let (outer_x, outer_y) = if is_spotlight_window(&app_id) {
             apply_spotlight_rule(wa, cw, ch)
+        } else if let Some((_, og)) = &borderless_target {
+            (og.loc.x, og.loc.y)
         } else if policy.preserve_client_pos {
             (g.loc.x, g.loc.y - ssd_h)
         } else {
@@ -243,6 +278,12 @@ impl smithay::xwayland::XwmHandler for RingoState {
         let client_y = outer_y + ssd_h;
         let _ = window.configure(Rectangle::new((client_x, client_y).into(), (cw, ch).into()));
         if let Ok(mut meta) = rw.meta.lock() {
+            if let Some((ref target_mon, _)) = borderless_target {
+                if meta.monitor != *target_mon {
+                    meta.monitor = target_mon.clone();
+                    meta.workspace = self.workspace_for_output(target_mon);
+                }
+            }
             meta.last_rect = outer_rect;
             meta.applied_ssd_h = ssd_h;
             meta.mapped = true;
@@ -264,6 +305,7 @@ impl smithay::xwayland::XwmHandler for RingoState {
             let is_transient = window.is_transient_for().is_some();
             let rw_opt = self.windows.iter().find(|w| w.id == id).cloned();
             let tiling_mode_win = self.tiling.settings.tiling_window_mode
+                && borderless_target.is_none()
                 && rw_opt
                     .as_ref()
                     .is_some_and(|w| self.is_auto_tile_candidate(w));

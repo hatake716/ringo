@@ -95,17 +95,19 @@ fn print_usage() {
        steam-dual-gpu --doctor                 (動作環境診断)
 
 オプション:
-  --role <mode>                   GPU 役割分担 (auto|display-render|compute-render|single-fg)
+  --role <mode>                   GPU 役割分担 (auto|display-render|compute-render|single-fg|single-native)
                                   - auto:           PCIe 帯域を検出し最適構成を自動選択 [既定]
-                                                    (B550 PCIe 3.0 x4 時は単体 ASUS で最速 FG、
+                                                    (B550 PCIe 3.0 x4 時は single-native で無加工・低遅延起動、
                                                      広帯域 PCIe 時は display-render で分担)
                                   - display-render: 表示側(ASUS)で描画・ASRockでFG
                                   - compute-render: ASRockで描画・ASUSでFG
                                   - single-fg:      単体GPUで描画+FG (PCIe転送なし)
+                                  - single-native:  表示側GPUのみでネイティブ起動 (FG 無効)
   --render-pci <PCI>              描画 GPU を指定 (既定は --role に従う、VM 使用中は ASUS)
   --fg-pci <PCI>                  FG GPU を指定 (既定は --role に従う、VM 使用時は FG なし)
+  --fg                            狭帯域 PCIe 環境でも auto 時に単体 FG を強制有効化
   --multiplier <2..8>             フレーム生成の倍率 (デフォルト: 2)
-  --flow-scale <0.25..1.0>        オプティカルフロー解像度倍率 (デフォルト: 1.0)
+  --flow-scale <0.25..1.0>        オプティカルフロー解像度倍率 (デフォルト: 1.0、単体FG最適化時は 0.75)
   --performance-mode              パフォーマンスモードを有効化 (デフォルト)
   --quality-mode                  クオリティモード (performance_mode=0)
   --no-fp16                       FP16 演算を無効化 (LSFGVK_NO_FP16=1)
@@ -148,6 +150,7 @@ struct CliOptions {
     fg_pci: String,
     multiplier: String,
     flow_scale: String,
+    explicit_flow_scale: bool,
     performance_mode: bool,
     no_fp16: bool,
     pacing: String,
@@ -161,6 +164,7 @@ struct CliOptions {
     no_exclude: bool,
     use_config: bool,
     dll_path: String,
+    fg: bool,
     no_fg: bool,
     no_gamemode: bool,
     no_dxvk_filter: bool,
@@ -176,6 +180,7 @@ impl Default for CliOptions {
             fg_pci: String::new(),
             multiplier: "2".to_string(),
             flow_scale: "1.0".to_string(),
+            explicit_flow_scale: false,
             performance_mode: true,
             no_fp16: false,
             pacing: "vsync".to_string(),
@@ -189,6 +194,7 @@ impl Default for CliOptions {
             no_exclude: false,
             use_config: false,
             dll_path: String::new(),
+            fg: false,
             no_fg: false,
             no_gamemode: false,
             no_dxvk_filter: false,
@@ -246,7 +252,7 @@ fn parse_args(args: &[OsString]) -> Result<ParsedMode, String> {
                     args,
                     &mut i,
                     "--role",
-                    "--role にモード名 (auto|display-render|compute-render|single-fg) が必要",
+                    "--role にモード名 (auto|display-render|compute-render|single-fg|single-native) が必要",
                 )?;
             }
             Some("--render-pci") => {
@@ -268,6 +274,7 @@ fn parse_args(args: &[OsString]) -> Result<ParsedMode, String> {
             Some("--flow-scale") => {
                 opts.flow_scale =
                     take_opt_value(args, &mut i, "--flow-scale", "--flow-scale に数値が必要")?;
+                opts.explicit_flow_scale = true;
             }
             Some("--performance-mode") => opts.performance_mode = true,
             Some("--quality-mode") => opts.performance_mode = false,
@@ -333,6 +340,7 @@ fn parse_args(args: &[OsString]) -> Result<ParsedMode, String> {
             Some("--dll") => {
                 opts.dll_path = take_opt_value(args, &mut i, "--dll", "--dll にパスが必要")?;
             }
+            Some("--fg") => opts.fg = true,
             Some("--no-fg") => opts.no_fg = true,
             Some("--no-gamemode") => opts.no_gamemode = true,
             Some("--no-dxvk-filter") => opts.no_dxvk_filter = true,
@@ -515,8 +523,14 @@ where
     let requested_role = validate_enum(
         &opts.role,
         "--role",
-        &["auto", "display-render", "compute-render", "single-fg"],
+        &["auto", "display-render", "compute-render", "single-fg", "single-native"],
     )?;
+    let explicit_fg_opt = opts.fg
+        || opts.use_config
+        || !opts.fg_pci.is_empty()
+        || !opts.performance_mode
+        || opts.explicit_flow_scale
+        || opts.multiplier != "2";
     let scan = scan_render_nodes(sysfs_root);
     let asus = scan.asus;
     let mut asrock = scan.asrock;
@@ -549,7 +563,11 @@ where
                     read_pcie_bandwidth_score(sysfs_root, other),
                 ) {
                     (Some(a), Some(b)) if a.min(b) <= NARROW_PCIE_THRESHOLD => {
-                        "single-fg".to_string()
+                        if explicit_fg_opt {
+                            "single-fg".to_string()
+                        } else {
+                            "single-native".to_string()
+                        }
                     }
                     _ => "display-render".to_string(),
                 }
@@ -576,7 +594,7 @@ where
         return Err("エラー: ホスト上に使用可能な ASUS / ASRock Radeon がありません".to_string());
     }
 
-    let mut no_fg = opts.no_fg;
+    let mut no_fg = opts.no_fg || effective_role == "single-native";
     let fg_pci = if opts.fg_pci.is_empty() {
         if no_fg {
             String::new()
@@ -620,7 +638,16 @@ where
     validate_gpu_class(sysfs_root, &render_pci, "描画 GPU")?;
 
     let multiplier = validate_multiplier(&opts.multiplier)?;
-    let flow_scale = validate_flow_scale(&opts.flow_scale)?;
+    let raw_flow_scale = if !opts.explicit_flow_scale
+        && opts.performance_mode
+        && !no_fg
+        && fg_pci == render_pci
+    {
+        "0.75"
+    } else {
+        opts.flow_scale.as_str()
+    };
+    let flow_scale = validate_flow_scale(raw_flow_scale)?;
     let pacing = validate_enum(&opts.pacing, "--pacing", &["vsync"])?;
     let color_space = opts
         .color_space
@@ -674,7 +701,10 @@ where
     set_vars.push(("DRI_PRIME", dri_prime.clone()));
 
     let mut no_dxvk_filter = opts.no_dxvk_filter;
-    let mesa_force_default = if no_fg && asus.as_deref() == Some(render_pci.as_str()) {
+    let mesa_force_default = if no_fg
+        && (asus.as_deref() == Some(render_pci.as_str())
+            || display_pci.as_deref() == Some(render_pci.as_str()))
+    {
         set_vars.push(("MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE", "1".to_string()));
         no_dxvk_filter = true;
         Some("1".to_string())
@@ -927,7 +957,7 @@ fn print_env_summary(plan: &EnvPlan, game_cmd: &[OsString]) {
             plan.exclude_processes.as_deref().unwrap_or("")
         );
     } else {
-        println!("FG=無効 (--no-fg)");
+        println!("FG=無効 (--no-fg / single-native)");
     }
     println!("DISABLE_LSFG=1");
     println!("DISABLE_LSFGVK=1");
@@ -989,7 +1019,7 @@ fn run_doctor() -> i32 {
             match (bw_r, bw_f) {
                 (Some(a), Some(b)) if a.min(b) <= 40.0 => {
                     println!(
-                        "--role auto の既定解決: single-fg (描画+FG={render} / 狭帯域 PCIe 接続のため零コピー単体 FG が最速; {fg} は解放)"
+                        "--role auto の既定解決: single-native (描画={render} / 狭帯域 PCIe 接続のため FG 無効・低遅延起動; {fg} は解放; FG 有効化は --fg)"
                     );
                 }
                 _ => {
@@ -1315,7 +1345,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_role_selects_single_fg_on_narrow_pcie_and_releases_asrock_lease() {
+    fn auto_role_selects_single_native_on_narrow_pcie_and_respects_fg_flag() {
         let fx = TestFixture::new("auto_narrow");
         fx.add_gpu("0000:06:00.0", ASUS_SUBSYSTEM, 128, "amdgpu");
         fx.add_gpu("0000:0b:00.0", ASROCK_SUBSYSTEM, 129, "amdgpu");
@@ -1325,6 +1355,7 @@ mod tests {
         let mut lease = GpuLease::acquire(&fx.lock);
         assert!(lease.has_lease());
 
+        // Default --role auto on narrow PCIe must avoid mandatory single-GPU FG and run native.
         let opts = CliOptions {
             multiplier: "2".to_string(),
             dll_path: fx.dll.to_string_lossy().into_owned(),
@@ -1336,22 +1367,67 @@ mod tests {
             &mut lease,
             None,
             None,
-            || None,
-            |pci| Ok(format!("uuid-for-{pci}")),
+            || panic!("should not search DLL in single-native mode"),
+            |_| panic!("should not query UUID when no_dxvk_filter is implied by no_fg"),
         )
         .unwrap();
         assert!(warnings.is_empty());
         assert!(!lease.has_lease());
-        assert!(!res.plan.no_fg);
-        assert_eq!(res.plan.role, "single-fg");
+        assert!(res.plan.no_fg);
+        assert_eq!(res.plan.role, "single-native");
         assert_eq!(res.plan.render_pci, "0000:06:00.0");
-        assert_eq!(res.plan.fg_pci.as_deref(), Some("0000:06:00.0"));
-        assert_eq!(res.plan.lsfg_gpu, None);
-        assert!(res.unset_vars.contains(&"LSFGVK_GPU"));
+        assert_eq!(res.plan.fg_pci, None);
+        let env = env_map(&res);
+        assert_eq!(env["DISABLE_LSFGVK_DUAL_GPU"], "1");
+        assert_eq!(env["MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE"], "1");
+
+        // Passing --fg opts back into single-fg on narrow PCIe with optimized 0.75 flow scale.
+        fs::write(&fx.lock, b"").unwrap();
+        let mut lease_fg = GpuLease::acquire(&fx.lock);
+        let opts_fg = CliOptions {
+            fg: true,
+            dll_path: fx.dll.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let (res_fg, _) = resolve_launch(
+            opts_fg,
+            &fx.sysfs,
+            &mut lease_fg,
+            None,
+            None,
+            || None,
+            |pci| Ok(format!("uuid-for-{pci}")),
+        )
+        .unwrap();
+        assert!(!lease_fg.has_lease());
+        assert!(!res_fg.plan.no_fg);
+        assert_eq!(res_fg.plan.role, "single-fg");
+        assert_eq!(res_fg.plan.fg_pci.as_deref(), Some("0000:06:00.0"));
+        assert_eq!(res_fg.plan.flow_scale, "0.75");
+        assert_eq!(env_map(&res_fg)["LSFGVK_FLOW_SCALE"], "0.75");
         assert_eq!(
-            res.plan.dxvk_filter_uuid.as_deref(),
+            res_fg.plan.dxvk_filter_uuid.as_deref(),
             Some("uuid-for-0000:06:00.0")
         );
+
+        // Explicit --role single-native forces no_fg even when --fg is unrelated.
+        let mut lease_sn = GpuLease::acquire(&fx.lock);
+        let opts_sn = CliOptions {
+            role: "single-native".to_string(),
+            ..Default::default()
+        };
+        let (res_sn, _) = resolve_launch(
+            opts_sn,
+            &fx.sysfs,
+            &mut lease_sn,
+            None,
+            None,
+            || panic!("should not search DLL for explicit single-native"),
+            |_| Ok("u".into()),
+        )
+        .unwrap();
+        assert!(res_sn.plan.no_fg);
+        assert_eq!(res_sn.plan.role, "single-native");
     }
 
     #[test]

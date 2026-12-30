@@ -628,6 +628,7 @@ impl CompositorHandler for RingoState {
                 if !acquire_point.is_signaled() {
                     if let Ok((blocker, source)) = acquire_point.generate_blocker() {
                         let client = surface.client();
+                        let surf_for_cb = surface.clone();
                         if state
                             .loop_handle
                             .insert_source(source, move |_, _, data| {
@@ -635,7 +636,7 @@ impl CompositorHandler for RingoState {
                                 if let Some(client) = &client {
                                     data.client_compositor_state(client).blocker_cleared(data, &dh);
                                 }
-                                data.needs_redraw = true;
+                                data.mark_surface_dirty(&surf_for_cb);
                                 Ok(())
                             })
                             .is_ok()

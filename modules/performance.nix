@@ -143,7 +143,9 @@ let
     text = ''
       mode="''${1:-}"
       gpu_vendor="${gpuVendor}"
-      compute_pci="${if gpuCfg.dualGpuEnable then gpuCfg.computeGpuPci else gpuCfg.displayGpuPci}"
+      display_pci="${gpuCfg.displayGpuPci}"
+      display_dev="/sys/bus/pci/devices/''${display_pci}"
+      compute_pci="${if gpuCfg.dualGpuEnable then gpuCfg.computeGpuPci else ""}"
       compute_dev="/sys/bus/pci/devices/''${compute_pci}"
 
       set_cpu_mode() {
@@ -160,22 +162,35 @@ let
         done
       }
 
-      set_amd_gpu() {
-        local level="$1"
-        local profile="$2"
+      set_amd_gpu_dev() {
+        local pci="$1"
+        local dev="$2"
+        local level="$3"
+        local profile="$4"
         local drv
-        [ -n "$compute_pci" ] || return 0
-        [ -L "$compute_dev/driver" ] || return 0
-        drv="$(basename "$(readlink -f "$compute_dev/driver")")"
+        [ -n "$pci" ] || return 0
+        [ -L "$dev/driver" ] || return 0
+        drv="$(basename "$(readlink -f "$dev/driver")")"
         [ "$drv" = "amdgpu" ] || return 0
-        if [ -w "$compute_dev/power_dpm_force_performance_level" ]; then
-          printf 'manual\n' > "$compute_dev/power_dpm_force_performance_level" 2>/dev/null || true
+        if [ -w "$dev/power_dpm_force_performance_level" ]; then
+          printf 'manual\n' > "$dev/power_dpm_force_performance_level" 2>/dev/null || true
         fi
-        if [ -w "$compute_dev/pp_power_profile_mode" ]; then
-          printf '%s\n' "$profile" > "$compute_dev/pp_power_profile_mode" 2>/dev/null || true
+        if [ -w "$dev/pp_power_profile_mode" ]; then
+          printf '%s\n' "$profile" > "$dev/pp_power_profile_mode" 2>/dev/null || true
         fi
-        if [ -w "$compute_dev/power_dpm_force_performance_level" ]; then
-          printf '%s\n' "$level" > "$compute_dev/power_dpm_force_performance_level" 2>/dev/null || true
+        if [ -w "$dev/power_dpm_force_performance_level" ]; then
+          printf '%s\n' "$level" > "$dev/power_dpm_force_performance_level" 2>/dev/null || true
+        fi
+      }
+
+      set_amd_gpu() {
+        local disp_level="$1"
+        local disp_profile="$2"
+        local comp_level="$3"
+        local comp_profile="$4"
+        set_amd_gpu_dev "$display_pci" "$display_dev" "$disp_level" "$disp_profile"
+        if [ -n "$compute_pci" ] && [ "$compute_pci" != "$display_pci" ]; then
+          set_amd_gpu_dev "$compute_pci" "$compute_dev" "$comp_level" "$comp_profile"
         fi
       }
 
@@ -233,35 +248,37 @@ let
       }
 
       apply_gpu_profile() {
-        local level="$1"
-        local amd_profile="$2"
+        local disp_level="$1"
+        local disp_profile="$2"
+        local comp_level="$3"
+        local comp_profile="$4"
         case "$gpu_vendor" in
-          amd) set_amd_gpu "$level" "$amd_profile" ;;
-          intel) set_intel_gpu "$level" ;;
-          nvidia) set_nvidia_gpu "$level" ;;
-          *) set_amd_gpu "$level" "$amd_profile"; set_intel_gpu "$level" ;;
+          amd) set_amd_gpu "$disp_level" "$disp_profile" "$comp_level" "$comp_profile" ;;
+          intel) set_intel_gpu "$comp_level" ;;
+          nvidia) set_nvidia_gpu "$comp_level" ;;
+          *) set_amd_gpu "$disp_level" "$disp_profile" "$comp_level" "$comp_profile"; set_intel_gpu "$comp_level" ;;
         esac
       }
 
       case "$mode" in
         game)
           set_cpu_mode performance performance
-          apply_gpu_profile high 1
+          apply_gpu_profile high 1 high 1
           ;;
         game-end-compute)
           set_cpu_mode powersave balance_performance
-          apply_gpu_profile high 5
+          apply_gpu_profile high 7 high 5
           ;;
         game-end-idle)
           set_cpu_mode powersave balance_performance
-          apply_gpu_profile auto 5
+          apply_gpu_profile high 7 auto 5
           ;;
         compute)
-          apply_gpu_profile high 5
+          apply_gpu_profile high 7 high 5
           ;;
         idle)
           set_cpu_mode powersave balance_performance
-          apply_gpu_profile auto 5
+          apply_gpu_profile high 7 auto 5
           ;;
         *)
           echo "usage: gpu-perf-mode {game|game-end-compute|game-end-idle|compute|idle}" >&2
@@ -380,6 +397,11 @@ lib.mkMerge [
         { name = "ringo-shell"; type = "LowLatency_RT"; }
         { name = "strata-runtime"; nice = 5; }
         { name = "strata-server"; nice = 5; }
+        { name = "start_protected_game.exe"; type = "Game"; }
+        { name = "EasyAntiCheat_EOS.exe"; type = "Game"; }
+        { name = "EasyAntiCheat.exe"; type = "Game"; }
+        { name = "BEService.exe"; type = "Game"; }
+        { name = "steam-runtime-launcher-interface-0"; type = "Game"; }
       ];
     };
 

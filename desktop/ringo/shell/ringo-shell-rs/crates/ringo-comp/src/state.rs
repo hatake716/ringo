@@ -199,6 +199,14 @@ pub enum PowerButtonDispatch {
     Hibernate,
 }
 
+/// Returns `true` when `rect` matches `out_geo` within +-2 px (borderless full-output surface).
+pub(crate) fn rect_covers_output(rect: RectI32, out_geo: Rectangle<i32, Logical>) -> bool {
+    (rect.x - out_geo.loc.x).abs() <= 2
+        && (rect.y - out_geo.loc.y).abs() <= 2
+        && (rect.width - out_geo.size.w).abs() <= 2
+        && (rect.height - out_geo.size.h).abs() <= 2
+}
+
 /// Selects DMA-BUF feedback for a surface on an output.
 /// Transparent layer surfaces and non-fullscreen windows never receive `TrancheFlags::Scanout`
 /// preferences (which otherwise trigger `VK_SUBOPTIMAL_KHR` swapchain thrashing on Mesa RADV).
@@ -848,6 +856,118 @@ impl RingoState {
         if !name.is_empty() {
             self.dirty_outputs.insert(name.to_string());
         }
+    }
+
+    pub fn is_window_effective_fullscreen(
+        &self,
+        rw: &RingoWindow,
+        out_geo: Rectangle<i32, Logical>,
+    ) -> bool {
+        let app_id = rw.app_id();
+        if is_spotlight_window(&app_id)
+            || is_desktop_icons_window(&app_id)
+            || is_shell_ui_window(&app_id)
+            || rw.is_override_redirect()
+        {
+            return false;
+        }
+        if rw.is_fullscreen() {
+            return true;
+        }
+        if rw.ssd_height() != 0 || !(rw.is_x11() || rw.is_vm_or_steam_game_cached()) {
+            return false;
+        }
+        let last_rect = rw
+            .meta
+            .lock()
+            .map(|m| m.last_rect)
+            .unwrap_or(RectI32::default());
+        if rect_covers_output(last_rect, out_geo) {
+            return true;
+        }
+        if let Some(elem) = self.space_window_for(rw) {
+            if let Some(loc) = self.space.element_location(&elem) {
+                let geo = elem.geometry();
+                let (cw, ch) = rw.current_size();
+                let elem_rect = RectI32::new(loc.x, loc.y, geo.size.w.max(cw), geo.size.h.max(ch));
+                return rect_covers_output(elem_rect, out_geo);
+            }
+        }
+        false
+    }
+
+    pub fn output_has_effective_fullscreen(&self, out_name: &str) -> bool {
+        let Some(out) = self.outputs.iter().find(|o| o.name() == out_name) else {
+            return false;
+        };
+        let Some(out_geo) = self.space.output_geometry(out) else {
+            return false;
+        };
+        let out_ws = self.workspace_for_output(out_name);
+        self.windows.iter().any(|w| {
+            let on_active = w
+                .meta
+                .lock()
+                .map(|m| m.monitor == out_name && m.workspace == out_ws && !m.minimized)
+                .unwrap_or(false);
+            on_active && self.is_window_effective_fullscreen(w, out_geo)
+        })
+    }
+
+    pub fn output_has_active_game_or_vm(&self, out_name: &str) -> bool {
+        let out_ws = self.workspace_for_output(out_name);
+        self.windows.iter().any(|w| {
+            let on_active = w
+                .meta
+                .lock()
+                .map(|m| m.monitor == out_name && m.workspace == out_ws && !m.minimized)
+                .unwrap_or(false);
+            on_active && w.is_vm_or_steam_game_cached()
+        })
+    }
+
+    pub fn mark_surface_dirty(&mut self, surface: &WlSurface) {
+        if self.snapshot_dirty || self.animations.is_animating() {
+            self.needs_redraw = true;
+            return;
+        }
+        let mut cur = surface.clone();
+        for _ in 0..16 {
+            if let Some(win) = self.ringo_window_by_surface(&cur) {
+                if let Some(elem) = self.space_window_for(win) {
+                    let outs = self.space.outputs_for_element(&elem);
+                    if outs.len() == 1 {
+                        self.mark_output_dirty(&outs[0].name());
+                        return;
+                    }
+                } else {
+                    let (mon, ws, minimized) = win
+                        .meta
+                        .lock()
+                        .map(|m| (m.monitor.clone(), m.workspace, m.minimized))
+                        .unwrap_or_default();
+                    if !minimized && !mon.is_empty() && self.workspace_for_output(&mon) == ws {
+                        self.mark_output_dirty(&mon);
+                        return;
+                    }
+                }
+                self.needs_redraw = true;
+                return;
+            }
+            if let Some((out, _, _)) = self
+                .layer_surfaces
+                .iter()
+                .find(|(_, ls, _)| ls.wl_surface() == &cur)
+            {
+                self.mark_output_dirty(&out.name());
+                return;
+            }
+            let Some(parent) = smithay::wayland::compositor::get_parent(&cur) else {
+                break;
+            };
+            cur = parent;
+        }
+        self.needs_redraw = true;
     }
 
     pub fn rebuild_window_indices(&mut self) {
@@ -2290,9 +2410,7 @@ impl RingoState {
                 let props = out.physical_properties();
                 let primary = self.primary_output_name.as_deref() == Some(name.as_str());
                 let mon_ws = self.workspace_for_output(&name);
-                let fullscreen = windows
-                    .iter()
-                    .any(|w| w.monitor == name && w.workspace == mon_ws && w.fullscreen && !w.minimized);
+                let fullscreen = self.output_has_effective_fullscreen(&name);
                 let vm_blocked = windows
                     .iter()
                     .any(|w| w.monitor == name && w.workspace == mon_ws && w.is_vm && !w.minimized);
@@ -2450,13 +2568,17 @@ impl RingoState {
             }
         }
 
+        let out_geo_opt = self.space.output_geometry(out);
         for win in self.space.elements() {
             win.with_surfaces(|surface, states| {
                 update_surface_primary_scanout_output(surface, out, states, render_states, compare);
             });
-            let is_fullscreen = self
-                .ringo_window_for_space_elem(win)
-                .is_some_and(|rw| rw.is_fullscreen());
+            let is_fullscreen = self.ringo_window_for_space_elem(win).is_some_and(|rw| {
+                out_geo_opt.map_or_else(
+                    || rw.is_fullscreen(),
+                    |og| self.is_window_effective_fullscreen(rw, og),
+                )
+            });
             let fallback_out = self.visible_window_fallback_output(win, out);
             if let Some(fb) = select_dmabuf_feedback_for_surface(
                 false,
@@ -3629,6 +3751,18 @@ impl RingoState {
             .unwrap_or(false)
         {
             return false;
+        }
+        let monitor = rw
+            .meta
+            .lock()
+            .map(|m| m.monitor.clone())
+            .unwrap_or_default();
+        if let Some(out) = self.outputs.iter().find(|o| o.name() == monitor) {
+            if let Some(out_geo) = self.space.output_geometry(out) {
+                if self.is_window_effective_fullscreen(rw, out_geo) {
+                    return false;
+                }
+            }
         }
         if let Some(wl) = rw.as_wayland() {
             if wl.toplevel().and_then(|t| t.parent()).is_some() {
@@ -7584,5 +7718,15 @@ mod brightness_tests {
         // Minimized / hidden-workspace windows (fallback == None) delegate to throttled fallback.
         assert!(!surface_owned_by_output(None, None, &dp2, false));
         assert!(surface_owned_by_output(None, None, &dp2, true));
+    }
+
+    #[test]
+    fn rect_covers_output_matches_within_two_pixels() {
+        let out_geo = Rectangle::new((2560, 0).into(), (2560, 1440).into());
+        assert!(rect_covers_output(RectI32::new(2560, 0, 2560, 1440), out_geo));
+        assert!(rect_covers_output(RectI32::new(2561, 1, 2558, 1439), out_geo));
+        // Normal maximized window leaving room for panel/workarea must not match.
+        assert!(!rect_covers_output(RectI32::new(2560, 32, 2560, 1408), out_geo));
+        assert!(!rect_covers_output(RectI32::new(0, 0, 2560, 1440), out_geo));
     }
 }

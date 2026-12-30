@@ -1075,15 +1075,9 @@ pub fn compose_output_elements(
         cache.clear_overlay();
     }
 
-    // Determine if this output currently shows a fullscreen or VM window.
-    let monitor_fullscreen = state.windows.iter().any(|w| {
-        let on_active = w
-            .meta
-            .lock()
-            .map(|m| m.monitor == out_name && m.workspace == out_ws && !m.minimized)
-            .unwrap_or(false);
-        on_active && w.is_fullscreen()
-    });
+    // Determine if this output currently shows an effective fullscreen window
+    // (explicit fullscreen OR borderless full-output X11/Steam/VM surface).
+    let monitor_fullscreen = state.output_has_effective_fullscreen(&out_name);
 
     let mut seen_popups: HashSet<u64> = HashSet::new();
     let mut seen_layers: HashSet<String> = HashSet::new();
@@ -1443,7 +1437,7 @@ pub fn compose_output_elements(
                 return None;
             };
             let title = rw.title();
-            let is_fs = rw.is_fullscreen();
+            let is_fs = state.is_window_effective_fullscreen(rw, out_geo);
             let ssd_h = rw.ssd_height();
             let is_maximized_flush =
                 tiled_state == ringo_ipc::TiledState::Maximized && !maximize_with_gap;
@@ -1670,8 +1664,20 @@ pub fn compose_output_elements(
         let raw_els: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
             space_win.render_elements(renderer, rel_phys, scale, tf.alpha.clamp(0.0, 1.0));
 
+        let is_identity_tf = (tf.scale_x - 1.0).abs() <= 1e-4
+            && (tf.scale_y - 1.0).abs() <= 1e-4
+            && tf.translate.0.abs() <= 0.25
+            && tf.translate.1.abs() <= 0.25;
+        let skip_direct_scanout_snap = pure_fullscreen_candidate
+            && is_fs
+            && is_identity_tf
+            && tf.alpha >= 0.999
+            && ssd_h == 0
+            && win_anim.is_none();
+
         // Capture zero-copy Arc<GlesTexture> snapshot lazily by (CommitCounter, RectI32).
-        let keep_snap = !critical_pressure || state.focused_window_id == Some(win_id);
+        let keep_snap = !skip_direct_scanout_snap
+            && (!critical_pressure || state.focused_window_id == Some(win_id));
         if keep_snap {
             let snap_key = raw_els
                 .first()
@@ -1745,11 +1751,6 @@ pub fn compose_output_elements(
         // on non-fullscreen, non-CSD-shadowed windows (skipping GNOME/libadwaita apps that draw
         // their own CSD rounded corners & shadows, matching legacy rounded-corners.js), or run
         // the dynamic iOS squircle morph when launching from the App Launcher widget.
-        let is_identity_tf = (tf.scale_x - 1.0).abs() <= 1e-4
-            && (tf.scale_y - 1.0).abs() <= 1e-4
-            && tf.translate.0.abs() <= 0.25
-            && tf.translate.1.abs() <= 0.25;
-
         let mut pushed_rounded = false;
         let can_try_round = !skip_rounding
             && is_identity_tf

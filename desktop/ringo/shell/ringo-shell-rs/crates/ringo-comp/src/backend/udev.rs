@@ -81,6 +81,7 @@ struct OutputRenderState {
     deferred_frame_callbacks: Vec<WlCallback>,
     pacing: FramePacingController,
     next_submit_at: Option<Instant>,
+    last_submit_at: Option<Instant>,
     scene_cache: SceneBufferCache,
 }
 
@@ -446,6 +447,7 @@ pub fn run_udev(
                             ors.vblank_since = None;
                             ors.next_retry_at = None;
                             ors.next_submit_at = None;
+                            ors.last_submit_at = None;
                             ors.pending_redraw = true;
                             ors.needs_modeset_commit = true;
                             ors.deferred_frame_cb_at = None;
@@ -486,9 +488,23 @@ pub fn run_udev(
                                 .current_mode()
                                 .map(|m| m.refresh.max(1_000) as u64)
                                 .unwrap_or(60_000);
-                            ors.pacing.record_vblank(
-                                Instant::now(),
+                            let wall_now = Instant::now();
+                            let vblank_now = if let Some(DrmTime::Monotonic(hw_dur)) =
+                                metadata.as_ref().map(|m| m.time)
+                            {
+                                let clock_now = Duration::from(Clock::<Monotonic>::new().now());
+                                let skew = clock_now
+                                    .checked_sub(hw_dur)
+                                    .filter(|&d| d < Duration::from_millis(50))
+                                    .unwrap_or(Duration::ZERO);
+                                wall_now.checked_sub(skew).unwrap_or(wall_now)
+                            } else {
+                                wall_now
+                            };
+                            ors.pacing.record_vblank_completion(
+                                vblank_now,
                                 1_000_000_000_000 / vb_refresh_mhz,
+                                ors.last_submit_at.take(),
                             );
 
                             if let Some(mut pres_fb) = submitted_fb {
@@ -534,6 +550,7 @@ pub fn run_udev(
                                 ors.waiting_vblank = false;
                                 ors.vblank_since = None;
                                 ors.next_retry_at = None;
+                                ors.last_submit_at = None;
                                 ors.pending_redraw = true;
                                 ors.needs_modeset_commit = true;
                                 ors.deferred_frame_cb_at = None;
@@ -765,7 +782,7 @@ pub fn run_udev(
         }
         let dispatch_timeout = match earliest_deadline {
             Some(due) if due <= now => Duration::ZERO,
-            Some(due) => due.saturating_duration_since(now).max(Duration::from_millis(1)).min(Duration::from_secs(5)),
+            Some(due) => due.saturating_duration_since(now).max(Duration::from_micros(250)).min(Duration::from_secs(5)),
             None => Duration::from_secs(5),
         };
         event_loop
@@ -799,6 +816,7 @@ fn render_gpu_outputs(gpu: &mut GpuDeviceState, state: &mut RingoState, force: b
             ors.waiting_vblank = false;
             ors.vblank_since = None;
             ors.next_retry_at = None;
+            ors.last_submit_at = None;
             ors.pending_redraw = true;
             ors.needs_modeset_commit = true;
             ors.deferred_frame_cb_at = None;
@@ -820,7 +838,21 @@ fn render_gpu_outputs(gpu: &mut GpuDeviceState, state: &mut RingoState, force: b
             ors.next_submit_at = None;
             continue;
         }
-        if !force_this {
+
+        // Enable seamless VRR (no modeset) while this output displays an effective fullscreen window.
+        let has_effective_fs = state.output_has_effective_fullscreen(&ors.output_name);
+        if ors.vrr_supported {
+            let want_vrr = has_effective_fs;
+            if want_vrr != ors.vrr_active && ors.compositor.use_vrr(want_vrr).is_ok() {
+                ors.vrr_active = want_vrr;
+                tracing::debug!("VRR set to {want_vrr} on {}", ors.output_name);
+            }
+        }
+
+        let has_active_game_or_vm = state.output_has_active_game_or_vm(&ors.output_name);
+        let bypass_pacing =
+            should_bypass_frame_pacing(has_effective_fs, ors.vrr_active, has_active_game_or_vm);
+        if !force_this && !bypass_pacing {
             if let Some(deadline) = ors.pacing.submit_deadline(Instant::now()) {
                 ors.next_submit_at = Some(deadline);
                 continue;
@@ -828,25 +860,6 @@ fn render_gpu_outputs(gpu: &mut GpuDeviceState, state: &mut RingoState, force: b
         }
         ors.next_submit_at = None;
         ors.pending_redraw = false;
-
-        // Enable seamless VRR (no modeset) only while this output displays a fullscreen window.
-        if ors.vrr_supported {
-            let out_ws = state.workspace_for_output(&ors.output_name);
-            let want_vrr = state.windows.iter().any(|w| {
-                let on_active = w
-                    .meta
-                    .lock()
-                    .map(|m| {
-                        m.monitor == ors.output_name && m.workspace == out_ws && !m.minimized
-                    })
-                    .unwrap_or(false);
-                on_active && w.is_fullscreen()
-            });
-            if want_vrr != ors.vrr_active && ors.compositor.use_vrr(want_vrr).is_ok() {
-                ors.vrr_active = want_vrr;
-                tracing::debug!("VRR set to {want_vrr} on {}", ors.output_name);
-            }
-        }
 
         let render_start = Instant::now();
         let elements = compose_output_elements(
@@ -883,8 +896,10 @@ fn render_gpu_outputs(gpu: &mut GpuDeviceState, state: &mut RingoState, force: b
                 if !res.is_empty || force_this {
                     match ors.compositor.queue_frame(Some(pres_fb)) {
                         Ok(()) => {
+                            let now_sub = Instant::now();
                             ors.waiting_vblank = true;
-                            ors.vblank_since = Some(Instant::now());
+                            ors.vblank_since = Some(now_sub);
+                            ors.last_submit_at = Some(now_sub);
                             ors.needs_modeset_commit = false;
                             ors.next_retry_at = None;
                             ors.in_flight_frame_callbacks.extend(frame_cbs);
@@ -1270,6 +1285,7 @@ fn scan_connectors(
                     ors.waiting_vblank = false;
                     ors.vblank_since = None;
                     ors.next_retry_at = None;
+                    ors.last_submit_at = None;
                     ors.pending_redraw = true;
                     ors.needs_modeset_commit = true;
                 }
@@ -1464,6 +1480,7 @@ fn scan_connectors(
                     1_000_000_000_000 / (wl_mode.refresh.max(1_000) as u64),
                 ),
                 next_submit_at: None,
+                last_submit_at: None,
                 scene_cache: SceneBufferCache::new(),
             },
         );
@@ -1574,6 +1591,14 @@ fn scan_connectors(
     let _ = state.display_handle.flush_clients();
 }
 
+pub(crate) fn should_bypass_frame_pacing(
+    has_effective_fs: bool,
+    vrr_active: bool,
+    has_active_game_or_vm: bool,
+) -> bool {
+    has_effective_fs || vrr_active || has_active_game_or_vm
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1643,5 +1668,13 @@ mod tests {
             schedule_or_fire_frame_callback(t0, t0 + pacing, pacing),
             None
         );
+    }
+
+    #[test]
+    fn frame_pacing_bypass_for_fullscreen_vrr_or_game() {
+        assert!(!should_bypass_frame_pacing(false, false, false));
+        assert!(should_bypass_frame_pacing(true, false, false));
+        assert!(should_bypass_frame_pacing(false, true, false));
+        assert!(should_bypass_frame_pacing(false, false, true));
     }
 }

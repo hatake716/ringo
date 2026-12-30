@@ -502,6 +502,52 @@ impl RingoWindow {
         self.meta.lock().map(|m| m.workspace).unwrap_or(0)
     }
 
+    pub fn populate_steam_game_cache(&self) {
+        let _ = self.is_steam_game_cached();
+    }
+
+    pub fn is_steam_game_cached(&self) -> bool {
+        let app_id = self.app_id();
+        let wm_class_instance = self.wm_class_instance();
+        self.resolve_steam_game_cached(&app_id, &wm_class_instance, None).1
+    }
+
+    pub fn is_vm_or_steam_game_cached(&self) -> bool {
+        let app_id = self.app_id();
+        let wm_class_instance = self.wm_class_instance();
+        rules::is_vm_window_class(&app_id)
+            || rules::is_vm_window_class(&wm_class_instance)
+            || self.resolve_steam_game_cached(&app_id, &wm_class_instance, None).1
+    }
+
+    fn resolve_steam_game_cached(
+        &self,
+        app_id: &str,
+        wm_class_instance: &str,
+        resolved_pid: Option<u32>,
+    ) -> (Option<u32>, bool) {
+        let mut guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        let pid = guard.cached_pid.or_else(|| self.pid()).or(resolved_pid);
+        if pid.is_some() && guard.cached_pid.is_none() {
+            guard.cached_pid = pid;
+        }
+        if rules::is_steam_game_class(app_id) || rules::is_steam_game_class(wm_class_instance) {
+            return (pid, true);
+        }
+        let Some(p) = pid else {
+            return (None, false);
+        };
+        let is_steam = match guard.cached_steam_game_pid {
+            Some((cp, val)) if cp == p => val,
+            _ => {
+                let val = rules::is_steam_game_pid(p);
+                guard.cached_steam_game_pid = Some((p, val));
+                val
+            }
+        };
+        (pid, is_steam)
+    }
+
     pub fn snapshot(&self, focused_id: Option<u64>, resolved_pid: Option<u32>) -> WindowSnapshot {
         let meta = self
             .meta
@@ -511,33 +557,8 @@ impl RingoWindow {
         let app_id = self.app_id();
         let wm_class_instance = self.wm_class_instance();
         let title = self.title();
-        let pid = meta.cached_pid.or_else(|| self.pid()).or(resolved_pid);
-        if pid.is_some() && meta.cached_pid.is_none() {
-            if let Ok(mut m) = self.meta.lock() {
-                m.cached_pid = pid;
-            }
-        }
-        let class_steam = rules::is_steam_game_class(&app_id)
-            || rules::is_steam_game_class(&wm_class_instance);
-        let pid_steam = if !class_steam {
-            if let Some(p) = pid {
-                match meta.cached_steam_game_pid {
-                    Some((cp, val)) if cp == p => val,
-                    _ => {
-                        let val = rules::is_steam_game_pid(p);
-                        if let Ok(mut m) = self.meta.lock() {
-                            m.cached_steam_game_pid = Some((p, val));
-                        }
-                        val
-                    }
-                }
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        let is_steam_game = class_steam || pid_steam;
+        let (pid, is_steam_game) =
+            self.resolve_steam_game_cached(&app_id, &wm_class_instance, resolved_pid);
         let is_vm = rules::is_vm_window_class(&app_id)
             || rules::is_vm_window_class(&wm_class_instance)
             || is_steam_game;

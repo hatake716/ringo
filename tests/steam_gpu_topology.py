@@ -17,7 +17,11 @@ def build_binary(attribute, name):
         ["nix", "build", "--no-link", "--print-out-paths", "--no-update-lock-file",
          f"{ROOT}#{attribute}"], text=True,
     ).strip()
-    return Path(output) / "bin" / name
+    for root in output.splitlines():
+        candidate = Path(root) / "bin" / name
+        if candidate.exists():
+            return candidate
+    return Path(output.splitlines()[0]) / "bin" / name
 
 
 def add_radeon(sysfs, bdf, subsystem, render_index):
@@ -105,16 +109,26 @@ with open('/run/lock/win11-gpu.lock') as stream:
     assert dual["LSFGVK_GPU"] == "0000:0d:04.1" and dual["DXVK_FILTER_DEVICE_UUID"] == "test-asus-uuid"
     assert_game_lock(True)
 
-    # Simulate narrow B550 PCIe 3.0 x4 on ASUS + wide PCIe 4.0 x16 on ASRock: auto selects single-fg on ASUS without locking ASRock.
+    # Simulate narrow B550 PCIe 3.0 x4 on ASUS + wide PCIe 4.0 x16 on ASRock:
+    # auto defaults to single-native on ASUS without locking ASRock, while --fg opts into single-fg.
     (sysfs / "bus/pci/devices/0000:12:01.0/current_link_speed").write_text("8.0 GT/s PCIe\n")
     (sysfs / "bus/pci/devices/0000:12:01.0/current_link_width").write_text("4\n")
     (sysfs / "bus/pci/devices/0000:0d:04.1/current_link_speed").write_text("16.0 GT/s PCIe\n")
     (sysfs / "bus/pci/devices/0000:0d:04.1/current_link_width").write_text("16\n")
     narrow_auto = env()
-    assert narrow_auto["ROLE"] == "single-fg"
-    assert narrow_auto["RENDER_PCI"] == "0000:12:01.0" and narrow_auto["FG_PCI"] == "0000:12:01.0"
+    assert narrow_auto["ROLE"] == "single-native"
+    assert narrow_auto["RENDER_PCI"] == "0000:12:01.0" and narrow_auto.get("FG_PCI", "") == ""
     assert narrow_auto.get("LSFGVK_GPU", "") == ""
+    assert narrow_auto["DISABLE_LSFGVK_DUAL_GPU"] == "1"
+    assert narrow_auto["MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE"] == "1"
     assert_game_lock(False)
+
+    narrow_fg = env("--fg")
+    assert narrow_fg["ROLE"] == "single-fg"
+    assert narrow_fg["RENDER_PCI"] == "0000:12:01.0" and narrow_fg["FG_PCI"] == "0000:12:01.0"
+    assert narrow_fg["LSFGVK_FLOW_SCALE"] == "0.75"
+    assert narrow_fg.get("LSFGVK_GPU", "") == ""
+    assert_game_lock(False, "--fg")
 
     # Explicit display-render still overrides auto when dual-GPU VRAM offload is wanted.
     explicit_dual = env("--role", "display-render")
@@ -134,6 +148,7 @@ with open('/run/lock/win11-gpu.lock') as stream:
     single = env("--role", "single-fg")
     assert single["ROLE"] == "single-fg"
     assert single["RENDER_PCI"] == "0000:12:01.0" and single["FG_PCI"] == "0000:12:01.0"
+    assert single["LSFGVK_FLOW_SCALE"] == "0.75"
     assert single.get("LSFGVK_GPU", "") == ""
     assert_game_lock(False, "--role", "single-fg")
 
