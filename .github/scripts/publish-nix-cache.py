@@ -41,6 +41,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -788,29 +789,94 @@ def parse_narinfo_meta(text: str, now_iso: str) -> tuple[str, dict[str, Any]] | 
     }
 
 
+_GH_TOKEN_CACHE: str | None = None
+
+
+class _StripAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization/Accept headers when redirected across hosts (e.g. GitHub API -> blob storage)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        old_host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower()
+        new_host = (urllib.parse.urlsplit(newurl).hostname or "").lower()
+        if old_host != new_host:
+            for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                for key in list(hdr_dict.keys()):
+                    if key.lower() in ("authorization", "accept"):
+                        hdr_dict.pop(key, None)
+        return new_req
+
+
+def _github_auth_token() -> str:
+    global _GH_TOKEN_CACHE
+    env_tok = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+    if env_tok:
+        return env_tok
+    if _GH_TOKEN_CACHE is not None:
+        return _GH_TOKEN_CACHE
+    try:
+        res = subprocess.run(
+            ["gh", "auth", "token"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        _GH_TOKEN_CACHE = res.stdout.strip() if res.returncode == 0 else ""
+    except Exception:
+        _GH_TOKEN_CACHE = ""
+    return _GH_TOKEN_CACHE
+
+
 def fetch_release_asset_text(meta: dict[str, Any], max_retries: int = 3) -> str | None:
     url = str(meta.get("url") or "").strip()
-    if not url:
-        return None
-    for attempt in range(1, max_retries + 1):
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "ringo-publish-nix-cache/1"},
+    api_url = str(meta.get("apiUrl") or "").strip()
+    token = _github_auth_token()
+    candidates: list[tuple[str, dict[str, str]]] = []
+    if token and api_url:
+        candidates.append(
+            (
+                api_url,
+                {
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/octet-stream",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                    "User-Agent": "ringo-publish-nix-cache/1",
+                },
+            )
         )
-        try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                return resp.read().decode("utf-8")
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                return None
-            if attempt == max_retries:
-                log(f"WARNING: failed downloading {meta.get('name', url)} ({exc})")
-                return None
-        except Exception as exc:
-            if attempt == max_retries:
-                log(f"WARNING: failed downloading {meta.get('name', url)}: {exc}")
-                return None
-        time.sleep(attempt * 2)
+    if url:
+        candidates.append((url, {"User-Agent": "ringo-publish-nix-cache/1"}))
+    if not candidates:
+        return None
+
+    opener = urllib.request.build_opener(_StripAuthRedirectHandler())
+    for idx, (target_url, hdrs) in enumerate(candidates):
+        has_fallback = idx + 1 < len(candidates)
+        for attempt in range(1, max_retries + 1):
+            req = urllib.request.Request(target_url, headers=hdrs)
+            try:
+                with opener.open(req, timeout=20) as resp:
+                    return resp.read().decode("utf-8")
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    return None
+                if exc.code in (401, 403) and has_fallback:
+                    log(
+                        f"INFO: {meta.get('name', target_url)} returned HTTP {exc.code} via API; "
+                        "falling back to direct release URL."
+                    )
+                    break
+                if attempt == max_retries:
+                    log(f"WARNING: failed downloading {meta.get('name', target_url)} ({exc})")
+                    return None
+            except Exception as exc:
+                if attempt == max_retries:
+                    log(f"WARNING: failed downloading {meta.get('name', target_url)}: {exc}")
+                    return None
+            time.sleep(attempt * 2)
     return None
 
 
@@ -829,7 +895,9 @@ def load_remote_manifest(existing_map: dict[str, dict[str, Any]]) -> dict[str, A
         return empty_manifest()
     raw = fetch_release_asset_text(meta)
     if not raw:
-        return empty_manifest()
+        raise RuntimeError(
+            f"Failed to download existing {MANIFEST_ASSET_NAME}; aborting to prevent accidental cache pruning"
+        )
     try:
         parsed = json.loads(raw)
         if not isinstance(parsed, dict) or parsed.get("schemaVersion") != 1:
@@ -896,11 +964,20 @@ def resolve_manifest_closure(
                 _, info = parsed
                 return h, info
 
+            failed_fetches: list[str] = []
             with ThreadPoolExecutor(max_workers=NETWORK_MAX_WORKERS) as pool:
                 for h, info in pool.map(fetch_one, to_fetch):
                     if info is not None:
                         entries[h] = info
                         fetched_count += 1
+                    else:
+                        failed_fetches.append(h)
+            if failed_fetches:
+                sample = ", ".join(f"{h}.narinfo" for h in failed_fetches[:5])
+                raise RuntimeError(
+                    f"Failed to download/parse {len(failed_fetches)} existing .narinfo asset(s) "
+                    f"({sample}); aborting to prevent accidental cache pruning"
+                )
 
         next_frontier: list[str] = []
         for h in frontier:
@@ -1345,6 +1422,11 @@ def compute_protected_plan(
             now_iso=now_iso,
             known_nars=known_nars,
         )
+        if flake_root_hashes and not resolved_flake_hashes:
+            raise RuntimeError(
+                f"Resolved 0 reachable hashes from {len(flake_root_hashes)} flake root(s); "
+                "aborting to prevent accidental cache pruning"
+            )
         if partial_upload:
             prev_main_resolved = resolve_manifest_closure(
                 root_hashes=prev_main_hashes,
