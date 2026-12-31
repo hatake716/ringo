@@ -162,21 +162,72 @@ upstreamPkgs.vscodium.overrideAttrs (old: {
     cp -a "$jaSrc/." "$jaDst/"
     chmod -R u+rwX,go+rX,go-w "$jaDst"
 
-    # 3. 初期プラグイン 5 本 (実ディレクトリ + 内部ファイルシンボリックリンク配置)
-    link_ext() {
+    # 3. 初期プラグイン 5 本
+    # Node.js 拡張ホストは require("vscode") 呼び出し元を realpath で解決し、
+    # $out/lib/vscode/resources/app/extensions/<ext> 配下の拡張 ID へ対応付ける。
+    # extension.js 等を外部 store へのシンボリックリンクにすると nullExtensionDescription に
+    # 誤判定されて URI ハンドラ登録で衝突するため、JS/JSON 資産は実ファイルとしてコピーし、
+    # 大容量のネイティブバイナリ・ブラウザ用 Webview 資産のみシンボリックリンクで維持する。
+    install_ext() {
       local src="$1"
       local dst="$2"
-      test -d "$src"
-      rm -rf "$dst"
-      mkdir -p "$dst"
-      cp -as "$src/." "$dst/"
+      shift 2
+      ${python3}/bin/python3 - "$src" "$dst" "$@" <<'PY'
+import os
+import shutil
+import sys
+from pathlib import Path
+
+src_root = Path(sys.argv[1]).resolve()
+dst_root = Path(sys.argv[2])
+if not src_root.is_dir():
+    raise FileNotFoundError(f"extension source directory not found: {src_root}")
+
+symlink_subs = []
+for raw_sub in sys.argv[3:]:
+    clean = raw_sub.strip("/")
+    rel_sub = Path(clean)
+    if not clean or rel_sub.is_absolute() or ".." in rel_sub.parts:
+        raise ValueError(f"invalid symlink subpath: {raw_sub!r}")
+    if not (src_root / rel_sub).exists():
+        raise FileNotFoundError(f"missing symlink subpath {rel_sub} in {src_root}")
+    symlink_subs.append(rel_sub)
+
+if dst_root.is_symlink() or dst_root.is_file():
+    dst_root.unlink()
+elif dst_root.exists():
+    shutil.rmtree(dst_root)
+
+def is_under_symlink_sub(rel: Path) -> bool:
+    return any(rel == s or s in rel.parents for s in symlink_subs)
+
+def copy_tree(src_dir: Path, dst_dir: Path, rel_dir: Path) -> None:
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(dst_dir, 0o755)
+    for entry in src_dir.iterdir():
+        rel = rel_dir / entry.name
+        dst_entry = dst_dir / entry.name
+        in_symlink = is_under_symlink_sub(rel)
+        if entry.is_dir() and not (in_symlink and entry.is_symlink()):
+            next_src = entry.resolve() if entry.is_symlink() else entry
+            copy_tree(next_src, dst_entry, rel)
+        elif in_symlink:
+            os.symlink(os.path.realpath(entry), dst_entry)
+        else:
+            real_src = Path(os.path.realpath(entry))
+            shutil.copyfile(real_src, dst_entry)
+            perm = 0o755 if (real_src.stat().st_mode & 0o111) else 0o644
+            os.chmod(dst_entry, perm)
+
+copy_tree(src_root, dst_root, Path("."))
+PY
     }
 
-    link_ext "${nixIdeExt}/share/vscode/extensions/${nixIdeExt.vscodeExtUniqueId}" "$extDir/jnoortheen.nix-ide"
-    link_ext "${jetbrainsProductIconTheme}/share/vscode/extensions/fogio.jetbrains-product-icon-theme" "$extDir/fogio.jetbrains-product-icon-theme"
-    link_ext "${claudeCodeExt}/share/vscode/extensions/${claudeCodeExt.vscodeExtUniqueId}" "$extDir/anthropic.claude-code"
-    link_ext "${openaiChatgptExt}/share/vscode/extensions/openai.chatgpt" "$extDir/openai.chatgpt"
-    link_ext "${googleAntigravityExt}/share/vscode/extensions/google.google-antigravity" "$extDir/google.google-antigravity"
+    install_ext "${nixIdeExt}/share/vscode/extensions/${nixIdeExt.vscodeExtUniqueId}" "$extDir/jnoortheen.nix-ide"
+    install_ext "${jetbrainsProductIconTheme}/share/vscode/extensions/fogio.jetbrains-product-icon-theme" "$extDir/fogio.jetbrains-product-icon-theme"
+    install_ext "${claudeCodeExt}/share/vscode/extensions/${claudeCodeExt.vscodeExtUniqueId}" "$extDir/anthropic.claude-code" "resources/native-binary"
+    install_ext "${openaiChatgptExt}/share/vscode/extensions/openai.chatgpt" "$extDir/openai.chatgpt" "bin" "webview"
+    install_ext "${googleAntigravityExt}/share/vscode/extensions/google.google-antigravity" "$extDir/google.google-antigravity"
 
     # 4. 日本語化パッチ適用 (product.json の checksums 対象ファイルは無改変)
     ${python3}/bin/python3 ${patchScript} \
@@ -241,20 +292,60 @@ PY
     appDir="$out/lib/vscode/resources/app"
     extDir="$appDir/extensions"
 
-    # 1. 全 7 拡張が実ディレクトリとして存在し package.json を読むことができる
-    for ext in \
-      theme-ringo \
-      ms-ceintl.vscode-language-pack-ja \
-      jnoortheen.nix-ide \
-      fogio.jetbrains-product-icon-theme \
-      anthropic.claude-code \
-      openai.chatgpt \
-      google.google-antigravity
-    do
-      test -d "$extDir/$ext"
-      test ! -L "$extDir/$ext"
-      test -f "$extDir/$ext/package.json"
-    done
+    # 1. 全 7 拡張が実ディレクトリとして存在し package.json / JS ファイルが実体配置されている
+    ${python3}/bin/python3 - "$extDir" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+ext_root = Path(sys.argv[1])
+exts = [
+    "theme-ringo",
+    "ms-ceintl.vscode-language-pack-ja",
+    "jnoortheen.nix-ide",
+    "fogio.jetbrains-product-icon-theme",
+    "anthropic.claude-code",
+    "openai.chatgpt",
+    "google.google-antigravity",
+]
+
+for name in exts:
+    ext_dir = ext_root / name
+    assert ext_dir.is_dir() and not ext_dir.is_symlink(), f"extension dir missing or symlink: {ext_dir}"
+    real_ext = os.path.realpath(ext_dir)
+    pkg_json = ext_dir / "package.json"
+    assert pkg_json.is_file() and not pkg_json.is_symlink(), f"package.json missing or symlink: {pkg_json}"
+    meta = json.loads(pkg_json.read_text(encoding="utf-8"))
+
+    main_rel = meta.get("main")
+    if isinstance(main_rel, str) and main_rel:
+        main_path = ext_dir / main_rel
+        if not main_path.exists() and not main_path.suffix:
+            main_path = Path(str(main_path) + ".js")
+        assert main_path.is_file(), f"missing main entry: {main_path}"
+        assert not main_path.is_symlink(), f"main entry must not be symlink: {main_path}"
+        real_main = os.path.realpath(main_path)
+        assert real_main.startswith(real_ext + os.sep), f"main realpath escapes ext_dir: {real_main}"
+
+    for p in ext_dir.rglob("*"):
+        if p.suffix not in (".js", ".cjs", ".mjs"):
+            continue
+        rel = p.relative_to(ext_dir)
+        if name == "openai.chatgpt" and rel.parts and rel.parts[0] == "webview":
+            continue
+        assert p.is_file() and not p.is_symlink(), f"JS file must not be symlink: {p}"
+        real_p = os.path.realpath(p)
+        assert real_p.startswith(real_ext + os.sep), f"JS realpath escapes ext_dir: {real_p}"
+
+for heavy in [
+    ext_root / "anthropic.claude-code/resources/native-binary/claude",
+    ext_root / "openai.chatgpt/bin/linux-x86_64/codex",
+    ext_root / "openai.chatgpt/webview/index.html",
+]:
+    assert heavy.exists(), f"missing bundled runtime asset: {heavy}"
+    assert Path(os.path.realpath(heavy)).exists(), f"broken symlink target: {heavy}"
+PY
 
     # 2. 日本語言語パックマニフェスト・翻訳ファイル実在確認
     test -f "$appDir/out/ringo-languagepacks.json"

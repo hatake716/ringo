@@ -3213,6 +3213,7 @@ impl RingoState {
                 self.overlays.bump();
             }
             self.reconcile_workspaces();
+            self.cancel_interactive_grab_for_window(id);
             self.emit_event(CompositorEvent::WindowRemoved(id));
             self.snapshot_dirty = true;
             self.needs_redraw = true;
@@ -3662,7 +3663,11 @@ impl RingoState {
         let old_rect = {
             let mut meta = rw.meta.lock().unwrap_or_else(|e| e.into_inner());
             let prev = meta.last_rect;
-            if meta.saved_floating_rect.is_none() && !meta.is_tiled && meta.tiled == TiledState::None {
+            if meta.saved_floating_rect.is_none()
+                && !meta.is_tiled
+                && meta.tiled == TiledState::None
+                && meta.first_buffer_committed
+            {
                 meta.saved_floating_rect = Some(prev);
             }
             if !fake_tile {
@@ -3883,7 +3888,11 @@ impl RingoState {
         let old_rect = {
             let mut meta = rw.meta.lock().unwrap_or_else(|e| e.into_inner());
             let prev = meta.last_rect;
-            if meta.saved_floating_rect.is_none() && !meta.is_tiled && meta.tiled == TiledState::None {
+            if meta.saved_floating_rect.is_none()
+                && !meta.is_tiled
+                && meta.tiled == TiledState::None
+                && meta.first_buffer_committed
+            {
                 meta.saved_floating_rect = Some(prev);
             }
             meta.monitor = mon_name.to_string();
@@ -5337,6 +5346,7 @@ impl RingoState {
             origin_monitor: origin_monitor.clone(),
             origin_workspace,
         });
+        crate::input::begin_interactive_pointer_grab(self, pointer);
         if !started_tiled && is_tile_cand {
             if let Some(out) = self.active_output() {
                 let wa = self.output_workarea(&out);
@@ -5575,6 +5585,7 @@ impl RingoState {
             top_edge,
             bottom_edge,
         });
+        crate::input::begin_interactive_pointer_grab(self, pointer);
 
         if is_tiled {
             if let (Some(tr), Some(out)) = (tiled_rect, self.output_by_name(&monitor).or_else(|| self.active_output())) {
@@ -5629,6 +5640,37 @@ impl RingoState {
         }
         self.snapshot_dirty = true;
         self.needs_redraw = true;
+    }
+
+    pub fn cancel_interactive_grab(&mut self) {
+        if let Some(grab) = self.interactive_grab.take() {
+            match grab {
+                InteractiveGrab::Move { .. } => {
+                    let _ = self.tiling.finish_drag();
+                    self.tiling.clear_preview();
+                    self.sync_tiling_overlays();
+                }
+                InteractiveGrab::Resize { .. } => {
+                    self.tiling.resize_session = None;
+                }
+            }
+            let time = self.start_time.elapsed().as_millis() as u32;
+            crate::input::end_interactive_pointer_grab(self, None, time);
+            crate::input::sync_pointer_focus_if_target_changed(self);
+            self.snapshot_dirty = true;
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn cancel_interactive_grab_for_window(&mut self, id: u64) {
+        let matches_win = match self.interactive_grab {
+            Some(InteractiveGrab::Move { window_id, .. })
+            | Some(InteractiveGrab::Resize { window_id, .. }) => window_id == id,
+            None => false,
+        };
+        if matches_win {
+            self.cancel_interactive_grab();
+        }
     }
 
     /// Detects output workarea changes (e.g. Dock/panel/resize) and refits tiled windows proportionally
@@ -5980,6 +6022,7 @@ impl RingoState {
                 kb.set_focus(self, None, SERIAL_COUNTER.next_serial());
             }
         }
+        self.cancel_interactive_grab_for_window(id);
         self.snapshot_dirty = true;
         self.needs_redraw = true;
     }
@@ -6875,6 +6918,7 @@ impl RingoState {
                 }
                 self.cancel_mouse_gesture();
                 self.overlays.begin_lock();
+                self.cancel_interactive_grab();
                 self.notify_screen_lock_changed(true);
                 self.snapshot_dirty = true;
                 self.needs_redraw = true;
@@ -6889,6 +6933,7 @@ impl RingoState {
                     }
                     self.cancel_mouse_gesture();
                     self.overlays.begin_lock();
+                    self.cancel_interactive_grab();
                     self.notify_screen_lock_changed(true);
                     self.snapshot_dirty = true;
                     self.needs_redraw = true;
@@ -7001,6 +7046,7 @@ impl RingoState {
                     .set_overview_state(ringo_ipc::OverviewMode::Closed);
                 self.cancel_mouse_gesture();
                 self.overlays.begin_lock();
+                self.cancel_interactive_grab();
                 self.notify_screen_lock_changed(true);
                 self.snapshot_dirty = true;
                 self.needs_redraw = true;

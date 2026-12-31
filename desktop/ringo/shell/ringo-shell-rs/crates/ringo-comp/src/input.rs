@@ -19,12 +19,13 @@ use smithay::backend::input::{
     KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
 };
 use smithay::input::keyboard::{keysyms, FilterResult, Keysym, ModifiersState};
+use smithay::input::SeatHandler;
 use smithay::input::pointer::{
-    AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, GestureHoldBeginEvent,
-    GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent,
+    AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, Focus as PointerGrabFocus,
+    GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent,
     GesturePinchUpdateEvent as PointerGesturePinchUpdateEvent, GestureSwipeBeginEvent,
-    GestureSwipeEndEvent, GestureSwipeUpdateEvent as PointerGestureSwipeUpdateEvent, MotionEvent,
-    RelativeMotionEvent,
+    GestureSwipeEndEvent, GestureSwipeUpdateEvent as PointerGestureSwipeUpdateEvent,
+    GrabStartData, MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
 };
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER};
@@ -3666,6 +3667,183 @@ fn update_pointer_focus_with_relative(
     }
 }
 
+struct InteractivePointerGrab {
+    start_data: GrabStartData<RingoState>,
+}
+
+impl InteractivePointerGrab {
+    fn new(location: Point<f64, Logical>) -> Self {
+        Self {
+            start_data: GrabStartData {
+                focus: None,
+                button: 0x110,
+                location,
+            },
+        }
+    }
+}
+
+impl PointerGrab<RingoState> for InteractivePointerGrab {
+    fn motion(
+        &mut self,
+        data: &mut RingoState,
+        handle: &mut PointerInnerHandle<'_, RingoState>,
+        _focus: Option<(<RingoState as SeatHandler>::PointerFocus, Point<f64, Logical>)>,
+        event: &MotionEvent,
+    ) {
+        handle.motion(data, None, event);
+    }
+
+    fn relative_motion(
+        &mut self,
+        _data: &mut RingoState,
+        _handle: &mut PointerInnerHandle<'_, RingoState>,
+        _focus: Option<(<RingoState as SeatHandler>::PointerFocus, Point<f64, Logical>)>,
+        _event: &RelativeMotionEvent,
+    ) {
+    }
+
+    fn button(
+        &mut self,
+        data: &mut RingoState,
+        handle: &mut PointerInnerHandle<'_, RingoState>,
+        event: &ButtonEvent,
+    ) {
+        // Do not forward button events to clients while an interactive WM grab owns the pointer.
+        if handle.current_pressed().is_empty() {
+            handle.unset_grab(self, data, event.serial, event.time, false);
+        }
+    }
+
+    fn axis(
+        &mut self,
+        _data: &mut RingoState,
+        _handle: &mut PointerInnerHandle<'_, RingoState>,
+        _details: AxisFrame,
+    ) {
+    }
+
+    fn frame(&mut self, _data: &mut RingoState, _handle: &mut PointerInnerHandle<'_, RingoState>) {}
+
+    fn gesture_swipe_begin(
+        &mut self,
+        _data: &mut RingoState,
+        _handle: &mut PointerInnerHandle<'_, RingoState>,
+        _event: &GestureSwipeBeginEvent,
+    ) {
+    }
+
+    fn gesture_swipe_update(
+        &mut self,
+        _data: &mut RingoState,
+        _handle: &mut PointerInnerHandle<'_, RingoState>,
+        _event: &PointerGestureSwipeUpdateEvent,
+    ) {
+    }
+
+    fn gesture_swipe_end(
+        &mut self,
+        _data: &mut RingoState,
+        _handle: &mut PointerInnerHandle<'_, RingoState>,
+        _event: &GestureSwipeEndEvent,
+    ) {
+    }
+
+    fn gesture_pinch_begin(
+        &mut self,
+        _data: &mut RingoState,
+        _handle: &mut PointerInnerHandle<'_, RingoState>,
+        _event: &GesturePinchBeginEvent,
+    ) {
+    }
+
+    fn gesture_pinch_update(
+        &mut self,
+        _data: &mut RingoState,
+        _handle: &mut PointerInnerHandle<'_, RingoState>,
+        _event: &PointerGesturePinchUpdateEvent,
+    ) {
+    }
+
+    fn gesture_pinch_end(
+        &mut self,
+        _data: &mut RingoState,
+        _handle: &mut PointerInnerHandle<'_, RingoState>,
+        _event: &GesturePinchEndEvent,
+    ) {
+    }
+
+    fn gesture_hold_begin(
+        &mut self,
+        _data: &mut RingoState,
+        _handle: &mut PointerInnerHandle<'_, RingoState>,
+        _event: &GestureHoldBeginEvent,
+    ) {
+    }
+
+    fn gesture_hold_end(
+        &mut self,
+        _data: &mut RingoState,
+        _handle: &mut PointerInnerHandle<'_, RingoState>,
+        _event: &GestureHoldEndEvent,
+    ) {
+    }
+
+    fn start_data(&self) -> &GrabStartData<RingoState> {
+        &self.start_data
+    }
+
+    fn unset(&mut self, _data: &mut RingoState) {}
+}
+
+/// Installs a compositor pointer grab with `Focus::Clear` so `wl_pointer::leave`
+/// terminates any client-side press/drag gesture when a WM move/resize starts.
+pub(crate) fn begin_interactive_pointer_grab(state: &mut RingoState, pos: Point<f64, Logical>) {
+    if let Some(ptr) = state.seat.get_pointer() {
+        ptr.set_grab(
+            state,
+            InteractivePointerGrab::new(pos),
+            SERIAL_COUNTER.next_serial(),
+            PointerGrabFocus::Clear,
+        );
+    }
+}
+
+/// Releases Smithay's active `pressed_buttons` and pointer grab without delivering
+/// a stray `wl_pointer::button(..., Released)` event to clients.
+pub(crate) fn end_interactive_pointer_grab(
+    state: &mut RingoState,
+    button: Option<u32>,
+    time: u32,
+) {
+    if let Some(ptr) = state.seat.get_pointer() {
+        ptr.motion(
+            state,
+            None,
+            &MotionEvent {
+                location: state.pointer_location,
+                serial: SERIAL_COUNTER.next_serial(),
+                time,
+            },
+        );
+        if let Some(btn) = button {
+            ptr.button(
+                state,
+                &ButtonEvent {
+                    button: btn,
+                    state: ButtonState::Released,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            ptr.frame(state);
+        }
+        if ptr.is_grabbed() {
+            ptr.unset_grab(state, SERIAL_COUNTER.next_serial(), time);
+        }
+    }
+}
+
 pub(crate) fn sync_pointer_focus_if_target_changed(state: &mut RingoState) {
     if state.overlays.locked
         || state.overlays.overview_drag.as_ref().is_some_and(|d| d.dragging)
@@ -3773,6 +3951,9 @@ pub(crate) fn process_pointer_button(
                     state.finish_window_resize_grab();
                 }
             }
+            end_interactive_pointer_grab(state, Some(button), time);
+            sync_pointer_focus_if_target_changed(state);
+            return;
         }
     }
 

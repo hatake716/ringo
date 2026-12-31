@@ -1906,6 +1906,7 @@ impl SessionLockHandler for RingoState {
         crate::input::deactivate_active_pointer_constraint(self);
         self.cancel_mouse_gesture();
         self.overlays.begin_lock();
+        self.cancel_interactive_grab();
         // Confirm the ext-session-lock-v1 lock immediately so external lockers don't hang.
         confirmation.lock();
         self.active_session_locker = None;
@@ -5911,5 +5912,246 @@ mod tests {
                 "ringo-glass-panel must map onto reconnected DP-2"
             );
         }
+    }
+
+    #[test]
+    fn interactive_move_grab_sends_pointer_leave_and_suppresses_released_leak() {
+        use smithay::backend::input::ButtonState;
+
+        let (mut display, _el, mut state) = init_test_compositor();
+        let mut client = TestWaylandClient::connect(&mut display, &mut state);
+        let ptr_id = client.get_pointer(&mut display, &mut state);
+
+        let (win_id, _xdg_surf_id, toplevel_id) = client.create_mapped_toplevel_detailed(
+            &mut display,
+            &mut state,
+            800,
+            600,
+            None,
+            None,
+        );
+        let rw = state.windows.iter().find(|w| w.id == win_id).unwrap().clone();
+        let elem = state.space_window_for(&rw).unwrap();
+        state.move_window_preserving_z_order(&elem, (100, 100));
+        rw.meta.lock().unwrap().last_rect = RectI32::new(100, 100, 800, 600 + rw.ssd_height());
+        let win_surf = rw.wl_surface().unwrap();
+        let (surf_loc, _) =
+            crate::input::surface_location_and_bounds(&state, &win_surf).expect("surface bounds");
+
+        state.pointer_location = (surf_loc.x + 120.0, surf_loc.y + 24.0).into();
+        crate::input::update_pointer_focus(&mut state, 10);
+        display.flush_clients().expect("flush enter");
+        let enter_events = client.drain_raw_events();
+        assert!(
+            enter_events
+                .iter()
+                .any(|(obj, op, _)| *obj == ptr_id && *op == 0),
+            "expected wl_pointer.enter before move grab: {enter_events:?}"
+        );
+
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 20);
+        display.flush_clients().expect("flush press");
+        let press_events = client.drain_raw_events();
+        let press_serial = press_events
+            .iter()
+            .find_map(|(obj, op, payload)| {
+                if *obj == ptr_id && *op == 3 && payload.len() >= 16 {
+                    let btn_state = u32::from_ne_bytes(payload[12..16].try_into().unwrap());
+                    if btn_state == 1 {
+                        return Some(u32::from_ne_bytes(payload[0..4].try_into().unwrap()));
+                    }
+                }
+                None
+            })
+            .expect("expected wl_pointer.button press serial");
+
+        // Trigger xdg_toplevel.move (opcode 5) and verify immediate wl_pointer.leave + grab.
+        let mut move_wire = Vec::new();
+        TestWaylandClient::push_msg(&mut move_wire, toplevel_id, 5, &[client.seat_id, press_serial]);
+        client.send_words(&mut display, &mut state, &move_wire);
+        let grab_events = client.drain_raw_events();
+        assert!(
+            grab_events
+                .iter()
+                .any(|(obj, op, _)| *obj == ptr_id && *op == 1),
+            "xdg_toplevel.move must emit wl_pointer.leave immediately: {grab_events:?}"
+        );
+        let ptr = state.seat.get_pointer().unwrap();
+        assert!(ptr.is_grabbed(), "pointer must enter InteractivePointerGrab");
+        assert!(
+            ptr.current_focus().is_none(),
+            "pointer focus must be cleared during interactive move grab"
+        );
+        assert!(state.interactive_grab.is_some());
+
+        // Move and release BTN_LEFT; client must NOT receive a leaked wl_pointer.button(Released).
+        state.pointer_location = (surf_loc.x + 180.0, surf_loc.y + 84.0).into();
+        crate::input::update_pointer_focus(&mut state, 30);
+        display.flush_clients().expect("flush drag");
+        let drag_events = client.drain_raw_events();
+        assert!(
+            !drag_events
+                .iter()
+                .any(|(obj, op, _)| *obj == ptr_id && (*op == 0 || *op == 3)),
+            "interactive move drag must not deliver enter/button events: {drag_events:?}"
+        );
+
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 40);
+        display.flush_clients().expect("flush release");
+        let release_events = client.drain_raw_events();
+        assert!(
+            !release_events
+                .iter()
+                .any(|(obj, op, _)| *obj == ptr_id && *op == 3),
+            "interactive move release must not leak wl_pointer.button(Released): {release_events:?}"
+        );
+        assert!(
+            release_events
+                .iter()
+                .any(|(obj, op, _)| *obj == ptr_id && *op == 0),
+            "dropping interactive move over surface must resync wl_pointer.enter: {release_events:?}"
+        );
+        assert!(!ptr.is_grabbed(), "pointer grab must clear after release");
+        assert!(state.interactive_grab.is_none());
+
+        // A subsequent normal click must deliver Pressed and Released cleanly.
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 50);
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 60);
+        display.flush_clients().expect("flush post-drag click");
+        let click_events: Vec<u32> = client
+            .drain_raw_events()
+            .into_iter()
+            .filter_map(|(obj, op, payload)| {
+                if obj == ptr_id && op == 3 && payload.len() >= 16 {
+                    Some(u32::from_ne_bytes(payload[12..16].try_into().unwrap()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(click_events, vec![1, 0]);
+    }
+
+    #[test]
+    fn interactive_resize_grab_sends_pointer_leave_and_suppresses_released_leak() {
+        use smithay::backend::input::ButtonState;
+
+        let (mut display, _el, mut state) = init_test_compositor();
+        let mut client = TestWaylandClient::connect(&mut display, &mut state);
+        let ptr_id = client.get_pointer(&mut display, &mut state);
+
+        let (win_id, _surf_id) =
+            client.create_mapped_toplevel_with_surface(&mut display, &mut state, 800, 600);
+        let rw = state.windows.iter().find(|w| w.id == win_id).unwrap().clone();
+        let elem = state.space_window_for(&rw).unwrap();
+        state.move_window_preserving_z_order(&elem, (100, 100));
+        rw.meta.lock().unwrap().last_rect = RectI32::new(100, 100, 800, 600 + rw.ssd_height());
+        let win_surf = rw.wl_surface().unwrap();
+        let (surf_loc, _) =
+            crate::input::surface_location_and_bounds(&state, &win_surf).expect("surface bounds");
+
+        state.pointer_location = (surf_loc.x + 200.0, surf_loc.y + 150.0).into();
+        crate::input::update_pointer_focus(&mut state, 10);
+        display.flush_clients().expect("flush enter");
+        let enter_events = client.drain_raw_events();
+        assert!(
+            enter_events
+                .iter()
+                .any(|(obj, op, _)| *obj == ptr_id && *op == 0),
+            "expected wl_pointer.enter before resize grab: {enter_events:?}"
+        );
+
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Pressed, 20);
+        display.flush_clients().expect("flush press");
+        let _ = client.drain_raw_events();
+
+        state.start_window_resize_grab(
+            win_id,
+            state.pointer_location,
+            false,
+            true,
+            false,
+            true,
+        );
+        display.flush_clients().expect("flush resize grab leave");
+        let grab_events = client.drain_raw_events();
+        assert!(
+            grab_events
+                .iter()
+                .any(|(obj, op, _)| *obj == ptr_id && *op == 1),
+            "start_window_resize_grab must emit wl_pointer.leave immediately: {grab_events:?}"
+        );
+        let ptr = state.seat.get_pointer().unwrap();
+        assert!(ptr.is_grabbed());
+        assert!(ptr.current_focus().is_none());
+
+        state.pointer_location = (surf_loc.x + 160.0, surf_loc.y + 120.0).into();
+        crate::input::update_pointer_focus(&mut state, 30);
+        crate::input::process_pointer_button(&mut state, 0x110, ButtonState::Released, 40);
+        display.flush_clients().expect("flush resize release");
+        let release_events = client.drain_raw_events();
+        assert!(
+            !release_events
+                .iter()
+                .any(|(obj, op, _)| *obj == ptr_id && *op == 3),
+            "interactive resize release must not leak wl_pointer.button(Released): {release_events:?}"
+        );
+        assert!(
+            release_events
+                .iter()
+                .any(|(obj, op, _)| *obj == ptr_id && *op == 0),
+            "dropping interactive resize over surface must resync wl_pointer.enter: {release_events:?}"
+        );
+        assert!(!ptr.is_grabbed());
+        assert!(state.interactive_grab.is_none());
+    }
+
+    #[test]
+    fn auto_tile_before_first_commit_does_not_save_placeholder_floating_rect() {
+        let (mut display, _el, mut state) = init_test_compositor();
+        state.settings.tiling.tiling_window_mode = true;
+        state.tiling.settings.tiling_window_mode = true;
+        let mut client = TestWaylandClient::connect(&mut display, &mut state);
+
+        let out = state.active_output().unwrap();
+        let wa = state.output_workarea(&out);
+        let expected_fallback_w = (wa.width * 3 / 4).max(400);
+        let expected_fallback_h = (wa.height * 3 / 4).max(300);
+
+        // Uncommitted Wayland toplevel gets auto-tiled before any buffer is attached;
+        // synthetic (800, 600) placeholder must NOT be stored as saved_floating_rect.
+        let (win1, _) = client.create_toplevel(&mut display, &mut state, None);
+        {
+            let rw1 = state.windows.iter().find(|w| w.id == win1).unwrap();
+            let meta1 = rw1.meta.lock().unwrap();
+            assert!(!meta1.first_buffer_committed);
+            assert_eq!(meta1.saved_floating_rect, None);
+        }
+        let restored1 = state.untile_window(win1, true, None).expect("untile win1");
+        assert_eq!(restored1.width, expected_fallback_w);
+        assert_eq!(restored1.height, expected_fallback_h);
+
+        // By contrast, a floating window with first_buffer_committed == true MUST preserve
+        // its actual floating geometry when later tiled and untiled.
+        state.settings.tiling.tiling_window_mode = false;
+        state.tiling.settings.tiling_window_mode = false;
+        let (win2, _) = client.create_mapped_toplevel(&mut display, &mut state, 1120, 820);
+        let floating_rect = {
+            let rw2 = state.windows.iter().find(|w| w.id == win2).unwrap();
+            let meta2 = rw2.meta.lock().unwrap();
+            assert!(meta2.first_buffer_committed);
+            assert_eq!(meta2.last_rect.width, 1120);
+            meta2.last_rect
+        };
+        state.settings.tiling.tiling_window_mode = true;
+        state.tiling.settings.tiling_window_mode = true;
+        state.auto_tile_on_window_open(win2, false);
+        {
+            let rw2 = state.windows.iter().find(|w| w.id == win2).unwrap();
+            let meta2 = rw2.meta.lock().unwrap();
+            assert_eq!(meta2.saved_floating_rect, Some(floating_rect));
+        }
+        let restored2 = state.untile_window(win2, true, None).expect("untile win2");
+        assert_eq!(restored2, floating_rect);
     }
 }

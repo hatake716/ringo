@@ -118,6 +118,24 @@ fn parse_args() -> Result<CliArgs, String> {
     Ok(out)
 }
 
+/// Configure the sidebar navigation `GtkListBox` so Tab focus traversal treats the list
+/// as a single focusable item (`GTK_LIST_TAB_ITEM`), preventing `AdwBreakpointBin`'s
+/// double `TAB_FORWARD` replay during uncollapse from advancing selection to the next tab
+/// while keeping Up/Down arrow navigation intact.
+fn configure_sidebar_nav_list(nav_list: &gtk::ListBox) {
+    nav_list.add_css_class("navigation-sidebar");
+    nav_list.add_css_class("sm-sidebar-list");
+    nav_list.set_selection_mode(gtk::SelectionMode::Single);
+    nav_list.set_activate_on_single_click(true);
+    if nav_list.find_property("tab-behavior").is_some() {
+        nav_list.set_property("tab-behavior", gtk::ListTabBehavior::Item);
+    }
+}
+
+fn should_apply_tab_selection(active: Option<&str>, next: &str) -> bool {
+    active != Some(next)
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(a) => a,
@@ -283,10 +301,7 @@ fn main() -> ExitCode {
             sidebar.add_top_bar(&side_header);
 
             let nav_list = gtk::ListBox::new();
-            nav_list.add_css_class("navigation-sidebar");
-            nav_list.add_css_class("sm-sidebar-list");
-            nav_list.set_selection_mode(gtk::SelectionMode::Single);
-            nav_list.set_activate_on_single_click(true);
+            configure_sidebar_nav_list(&nav_list);
 
             let footer = make_box(false, 8, "sm-sidebar-footer");
             let emblem = match texture_from_svg_bytes(ICON_SVG, 20, 20) {
@@ -477,6 +492,7 @@ fn main() -> ExitCode {
 
             let mut nav_rows: HashMap<&'static str, gtk::ListBoxRow> = HashMap::new();
             let mut row_meta: HashMap<i32, (&'static str, &'static str)> = HashMap::new();
+            let active_tab: Rc<Cell<Option<&'static str>>> = Rc::new(Cell::new(None));
             let setup_path = setup_binary_path();
 
             for (sec_idx, &(group_title, items)) in SECTIONS.iter().enumerate() {
@@ -522,6 +538,7 @@ fn main() -> ExitCode {
                 let act_c = activity.clone();
                 let q_c = quotas.clone();
                 let setup_c = setup_path.clone();
+                let active_tab_c = active_tab.clone();
 
                 nav_list.connect_row_selected(move |_, selected| {
                     let Some(row) = selected else {
@@ -530,6 +547,13 @@ fn main() -> ExitCode {
                     let Some(&(name, title)) = row_meta.get(&row.index()) else {
                         return;
                     };
+                    if !should_apply_tab_selection(active_tab_c.get(), name) {
+                        if split_c.is_collapsed() {
+                            split_c.set_show_sidebar(false);
+                        }
+                        return;
+                    }
+                    active_tab_c.set(Some(name));
                     title_c.set_label(title);
                     if name == "fan" {
                         if st_c.fans.borrow().is_none() {
@@ -689,4 +713,35 @@ fn main() -> ExitCode {
     let _ = Duration::from_secs(0);
     app.run_with_args(&["system-manager"]);
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_selection_guard_skips_redundant_active_tab() {
+        assert!(should_apply_tab_selection(None, "activity"));
+        assert!(!should_apply_tab_selection(Some("activity"), "activity"));
+        assert!(should_apply_tab_selection(Some("activity"), "fan"));
+    }
+
+    #[test]
+    fn configure_sidebar_nav_list_sets_item_tab_behavior() {
+        if gtk::init().is_err() {
+            return;
+        }
+        let list = gtk::ListBox::new();
+        configure_sidebar_nav_list(&list);
+        assert!(list.has_css_class("navigation-sidebar"));
+        assert!(list.has_css_class("sm-sidebar-list"));
+        assert_eq!(list.selection_mode(), gtk::SelectionMode::Single);
+        assert!(list.activates_on_single_click());
+        if list.find_property("tab-behavior").is_some() {
+            assert_eq!(
+                list.property::<gtk::ListTabBehavior>("tab-behavior"),
+                gtk::ListTabBehavior::Item
+            );
+        }
+    }
 }
