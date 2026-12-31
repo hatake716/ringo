@@ -186,7 +186,7 @@ class RingoInstallerTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertIn("1.5.5", ver_proc.stdout)
+        self.assertIn("1.5.6", ver_proc.stdout)
 
         cpu_proc = subprocess.run(
             [str(bin_path), "--check-cpu"],
@@ -221,6 +221,7 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertFalse(data["features"]["heavyFlatpakApps"])
         self.assertNotIn("com.adobe.Reader", data["settings"]["heavyFlatpakApps"]["apps"])
         self.assertNotIn("md.obsidian.Obsidian", data["settings"]["heavyFlatpakApps"]["apps"])
+        self.assertNotIn("com.vscodium.codium", data["settings"]["heavyFlatpakApps"]["apps"])
         self.assertFalse(data["features"]["extraStorage"])
         self.assertFalse(data["features"]["wifiDisabledDesktopNet"])
         hi_mem = data["settings"]["highMemoryTuning"]
@@ -325,6 +326,7 @@ class RingoInstallerTests(unittest.TestCase):
             self.assertIn(".local/state/home-manager/gcroots", joined_pre)
         for prefix in [
             "chromium-",
+            "vscodium-ringo",
             "codex",
             "claude-code",
             "antigravity-cli",

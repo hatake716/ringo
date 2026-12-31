@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -27,6 +28,7 @@ pub struct SoloistStatus {
     pub has_api_key: bool,
     pub paired: bool,
     pub session_dir: PathBuf,
+    pub version: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +63,25 @@ fn data_home() -> PathBuf {
     PathBuf::from(base).join("cliamp-music")
 }
 
+pub fn parse_changelog_version(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("## Release ") {
+            let ver = rest.trim();
+            if !ver.is_empty() {
+                return Some(ver.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn installed_version() -> Option<String> {
+    let changelog = data_home().join("soloist").join("CHANGELOG.md");
+    let raw = fs::read_to_string(changelog).ok()?;
+    parse_changelog_version(&raw)
+}
+
 pub fn status() -> SoloistStatus {
     let root = data_home();
     let dir = root.join("soloist-session");
@@ -70,11 +91,64 @@ pub fn status() -> SoloistStatus {
         has_api_key: dir.join("credentials").join("api_key").is_file(),
         paired: dir.join("paired").is_file(),
         session_dir: dir,
+        version: if executable.is_file() {
+            installed_version().unwrap_or_default()
+        } else {
+            String::new()
+        },
+    }
+}
+
+fn process_is_soloist(pid: u32) -> bool {
+    let cmdline_path = format!("/proc/{pid}/cmdline");
+    let Ok(bytes) = fs::read(cmdline_path) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    text.contains("soloist")
+}
+
+fn pid_exists(pid: libc::pid_t) -> bool {
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn stop_stale_soloist_in_session(dir: &Path) {
+    let Ok(pid_raw) = fs::read_to_string(dir.join("soloist.pid")) else {
+        return;
+    };
+    let Ok(pid) = pid_raw.trim().parse::<u32>() else {
+        return;
+    };
+    if pid <= 1 || pid == std::process::id() || !process_is_soloist(pid) {
+        return;
+    }
+    let c_pid = pid as libc::pid_t;
+    unsafe {
+        libc::kill(c_pid, libc::SIGTERM);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+    while std::time::Instant::now() < deadline {
+        if !pid_exists(c_pid) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    unsafe {
+        libc::kill(c_pid, libc::SIGKILL);
+    }
+    let kill_deadline = std::time::Instant::now() + Duration::from_millis(300);
+    while std::time::Instant::now() < kill_deadline {
+        if !pid_exists(c_pid) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
 pub fn unpair(clear_api_key: bool) -> Result<(), String> {
     let dir = data_home().join("soloist-session");
+    stop_stale_soloist_in_session(&dir);
     match fs::remove_file(dir.join("paired")) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -112,6 +186,12 @@ fn run_cancellable(
         cmd.stdin(Stdio::piped());
     } else {
         cmd.stdin(Stdio::null());
+    }
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
     }
 
     let mut child = cmd.spawn().map_err(|_| not_found_msg.to_string())?;
@@ -220,6 +300,7 @@ where
                     "Spotify の接続情報を保存するフォルダーを準備できませんでした".to_string()
                 })?;
                 let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+                stop_stale_soloist_in_session(&dir);
 
                 if !executable.exists() {
                     emit_prog(SetupProgress::Installing);
@@ -279,8 +360,10 @@ where
                 .map_err(|e| {
                     if e.contains("キャンセル") {
                         e
+                    } else if e.trim().is_empty() || e == "処理に失敗しました" {
+                        "ペアリングが完了しませんでした。同じ Wi-Fi / LAN のスマホまたは PC の Spotify アプリで「ミュージック」を選んで再試行してください".to_string()
                     } else {
-                        "ペアリングが完了しませんでした。Spotify アプリで「ミュージック」を選んで再試行してください".to_string()
+                        format!("ペアリングが完了しませんでした（{e}）。同じ Wi-Fi / LAN のスマホまたは PC の Spotify アプリで「ミュージック」を選んで再試行してください")
                     }
                 })?;
                 mark_paired(&dir);
@@ -317,6 +400,70 @@ where
                 }
                 return glib::ControlFlow::Break;
             }
+        }
+    });
+
+    handle
+}
+
+pub fn start_update_async<D>(on_done: D) -> SetupHandle
+where
+    D: FnOnce(Result<Option<String>, String>) + 'static,
+{
+    let cancel = Arc::new(AtomicBool::new(false));
+    let child_pid = Arc::new(Mutex::new(None));
+    let handle = SetupHandle {
+        cancel: Arc::clone(&cancel),
+        child_pid: Arc::clone(&child_pid),
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel::<Result<Option<String>, String>>();
+    let dir = data_home().join("soloist-session");
+    let spawn_res = thread::Builder::new()
+        .name("soloist-update".to_string())
+        .spawn(move || {
+            let res = (|| {
+                stop_stale_soloist_in_session(&dir);
+                run_cancellable(
+                    Command::new(INSTALLER),
+                    None,
+                    &cancel,
+                    &child_pid,
+                    "Soloist のインストーラーが見つかりません。ミュージックを更新してください",
+                )
+                .map_err(|e| {
+                    if e.contains("キャンセル") {
+                        e
+                    } else {
+                        format!("Soloist の更新に失敗しました: {e}")
+                    }
+                })?;
+                Ok(installed_version())
+            })();
+            let _ = tx.send(res);
+        });
+
+    let mut on_done_opt = Some(on_done);
+    if let Err(err) = spawn_res {
+        if let Some(done) = on_done_opt.take() {
+            done(Err(format!("更新スレッドの起動に失敗しました: {err}")));
+        }
+        return handle;
+    }
+
+    glib::timeout_add_local(Duration::from_millis(40), move || match rx.try_recv() {
+        Ok(res) => {
+            if let Some(done) = on_done_opt.take() {
+                done(res);
+            }
+            glib::ControlFlow::Break
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            if let Some(done) = on_done_opt.take() {
+                done(Err("更新処理が予期せず終了しました".to_string()));
+            }
+            glib::ControlFlow::Break
         }
     });
 
@@ -505,4 +652,20 @@ pub fn present_soloist_setup<F: Fn() + 'static>(
     key.connect_activate(move |_| start_flow());
 
     win.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_changelog_version;
+
+    #[test]
+    fn parse_changelog_version_extracts_latest_release() {
+        let sample = "# Soloist Changelog\n\n## Release v2.1.1\n\n## Release v2.1.0\n";
+        assert_eq!(parse_changelog_version(sample).as_deref(), Some("v2.1.1"));
+
+        let legacy = "# Soloist Changelog\n\n## Release v1.4.0\n";
+        assert_eq!(parse_changelog_version(legacy).as_deref(), Some("v1.4.0"));
+
+        assert_eq!(parse_changelog_version("no release header"), None);
+    }
 }

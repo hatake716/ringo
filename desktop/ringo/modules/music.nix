@@ -13,6 +13,7 @@
 # 管理する (以前は Open-Voice が起動時に書き出していたが、もう上書きされない)。
 #
 {
+  lib,
   pkgs,
   ...
 }:
@@ -45,6 +46,16 @@ in
 
   # GUI・Spotlight・端末 CLI は同じソケットを使用する。初回接続を systemd が
   # 保持するので、デーモンの起動を待つためのポーリングは不要。
+  networking.firewall.allowedTCPPorts = [ 57621 ];
+
+  services.avahi.publish.enable = lib.mkForce null;
+  services.avahi.publish.userServices = lib.mkForce null;
+  services.avahi.settings.publish = {
+    disable-publishing = false;
+    disable-user-service-publishing = false;
+    publish-addresses = true;
+  };
+
   systemd.user.sockets.cliamp = {
     description = "cliamp music player IPC";
     wantedBy = [ "graphical-session.target" ];

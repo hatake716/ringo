@@ -232,6 +232,20 @@ let
         touch "$ringo_state/ringo-files-rs-config-v1"
       fi
 
+      # 旧 Flatpak 版 VSCodium の settings.json を NixOS 版へ一度だけコピー移行する。
+      if [[ ! -e "$ringo_state/ringo-vscodium-config-v1" ]]; then
+        cfg_home="''${XDG_CONFIG_HOME:-$HOME/.config}"
+        old_vsc_settings="$HOME/.var/app/com.vscodium.codium/config/VSCodium/User/settings.json"
+        new_vsc_dir="$cfg_home/VSCodium/User"
+        new_vsc_settings="$new_vsc_dir/settings.json"
+        if [[ -f "$old_vsc_settings" && ! -L "$old_vsc_settings" && ! -e "$new_vsc_settings" ]]; then
+          mkdir -p "$new_vsc_dir"
+          cp -n "$old_vsc_settings" "$new_vsc_settings"
+        fi
+        mkdir -p "$ringo_state"
+        touch "$ringo_state/ringo-vscodium-config-v1"
+      fi
+
       # Nix-Spotlight のショートカットを親リストへ登録する。
       #
       # GNOME はカスタムキーバインドを「親リストに載っているものだけ」有効に

@@ -147,7 +147,6 @@ const OPTIONAL_HEAVY_APPS: &[&str] = &[
     "com.spotify.Client",
     "com.tradingview.tradingview",
     "com.usebottles.bottles",
-    "com.vscodium.codium",
     "com.xnview.XnConvert",
     "ffmpeg-full",
     "flatpak-builder",
@@ -449,6 +448,7 @@ mod tests {
         assert!(none.contains("\"heavyFlatpakApps\": false"));
         assert!(!none.contains("\"com.adobe.Reader\":"));
         assert!(!none.contains("\"md.obsidian.Obsidian\":"));
+        assert!(!none.contains("\"com.vscodium.codium\":"));
         assert!(none.contains("\"org.blender.Blender\": false"));
         assert!(none.contains("\"gpuVendor\": \"auto\""));
         assert!(none.contains("\"extraStorage\": false"));

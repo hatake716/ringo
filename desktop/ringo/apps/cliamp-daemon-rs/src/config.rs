@@ -607,6 +607,7 @@ pub fn list_local_playlists(paths: &AppPaths, imports: &SpotifyImports) -> Vec<P
         section: String::new(),
         track_count: hist.len() as i64,
         duration: hist_dur,
+        ..Default::default()
     });
 
     out.push(PlaylistInfo {
@@ -615,6 +616,7 @@ pub fn list_local_playlists(paths: &AppPaths, imports: &SpotifyImports) -> Vec<P
         section: "Favorites".to_string(),
         track_count: 0,
         duration: 0,
+        ..Default::default()
     });
 
     let mut files: Vec<String> = Vec::new();
@@ -639,6 +641,7 @@ pub fn list_local_playlists(paths: &AppPaths, imports: &SpotifyImports) -> Vec<P
             section: String::new(),
             track_count: tracks.len() as i64,
             duration: dur,
+            ..Default::default()
         });
     }
     out

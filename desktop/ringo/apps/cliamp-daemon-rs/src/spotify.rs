@@ -260,7 +260,9 @@ impl SpotifyClient {
             }
             Err(ureq::Error::Status(403, r)) => {
                 let body = r.into_string().unwrap_or_default();
-                if path_and_query.starts_with("/playlists/") && path_and_query.contains("/tracks") {
+                if path_and_query.starts_with("/playlists/")
+                    && (path_and_query.contains("/items") || path_and_query.contains("/tracks"))
+                {
                     Err(SpotifyError::Message(
                         "spotify: playlist not accessible: only playlists you own or collaborate on can be loaded"
                             .to_string(),
@@ -281,6 +283,24 @@ impl SpotifyClient {
         }
     }
 
+    fn send_write_once(
+        method: &str,
+        url: &str,
+        token: &str,
+        json_body: Option<&Value>,
+    ) -> Result<ureq::Response, ureq::Error> {
+        let req = ureq::request(method, url)
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("Accept", "application/json");
+        match json_body {
+            Some(v) => req.send_json(v.clone()),
+            None if method.eq_ignore_ascii_case("PUT") || method.eq_ignore_ascii_case("POST") => {
+                req.set("Content-Length", "0").send_bytes(&[])
+            }
+            None => req.call(),
+        }
+    }
+
     fn api_write_json(
         &self,
         method: &str,
@@ -289,12 +309,13 @@ impl SpotifyClient {
     ) -> Result<Value, SpotifyError> {
         let token = self.access_token()?;
         let url = format!("{API_BASE}{path}");
-        let req = ureq::request(method, &url)
-            .set("Authorization", &format!("Bearer {token}"))
-            .set("Accept", "application/json");
-        let resp = match json_body {
-            Some(v) => req.send_json(v),
-            None => req.call(),
+        let resp = match Self::send_write_once(method, &url, &token, json_body.as_ref()) {
+            Err(ureq::Error::Status(401, _)) => {
+                *self.cache.lock().unwrap() = None;
+                let token2 = self.access_token()?;
+                Self::send_write_once(method, &url, &token2, json_body.as_ref())
+            }
+            other => other,
         };
         match resp {
             Ok(r) => Ok(r.into_json().unwrap_or(Value::Null)),
@@ -326,6 +347,7 @@ impl SpotifyClient {
             section: "Library".to_string(),
             track_count: liked_count,
             duration: 0,
+            ..Default::default()
         });
 
         let mut offset = 0usize;
@@ -340,13 +362,20 @@ impl SpotifyClient {
                     continue;
                 };
                 let name = item["name"].as_str().unwrap_or(id).to_string();
-                let track_count = item["tracks"]["total"].as_i64().unwrap_or(0);
+                let track_count = playlist_total_count(item);
+                let owner = item["owner"]["display_name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                let image = first_image_url(&item["images"]);
                 out.push(PlaylistInfo {
                     id: id.to_string(),
                     name,
                     section: String::new(),
                     track_count,
                     duration: 0,
+                    owner,
+                    image,
                 });
             }
             if v["next"].is_null() {
@@ -369,7 +398,7 @@ impl SpotifyClient {
                     break;
                 }
                 for item in &items {
-                    if let Some(tr) = parse_spotify_track(&item["track"], "") {
+                    if let Some(tr) = extract_playlist_item_track(item) {
                         tracks.push(tr);
                     }
                 }
@@ -400,13 +429,13 @@ impl SpotifyClient {
         let pl_id = clean.strip_prefix("playlist:").unwrap_or(clean);
         let mut offset = 0usize;
         for _ in 0..6 {
-            let v = self.api_get(&format!("/playlists/{pl_id}/tracks?limit=50&offset={offset}"))?;
+            let v = self.api_get(&format!("/playlists/{pl_id}/items?limit=50&offset={offset}"))?;
             let items = v["items"].as_array().cloned().unwrap_or_default();
             if items.is_empty() {
                 break;
             }
             for item in &items {
-                if let Some(tr) = parse_spotify_track(&item["track"], "") {
+                if let Some(tr) = extract_playlist_item_track(item) {
                     tracks.push(tr);
                 }
             }
@@ -465,7 +494,7 @@ impl SpotifyClient {
                             .as_str()
                             .unwrap_or("")
                             .to_string(),
-                        track_count: item["tracks"]["total"].as_i64().unwrap_or(0),
+                        track_count: playlist_total_count(item),
                         image: first_image_url(&item["images"]),
                     },
                 ))
@@ -542,14 +571,14 @@ impl SpotifyClient {
             return Err(SpotifyError::Message("spotify: 保存対象の曲がありません".to_string()));
         }
         if dest_id == "liked" {
-            for chunk in ids.chunks(40) {
-                self.api_write("PUT", "/me/tracks", Some(json!({ "ids": chunk })))?;
+            for chunk in uris.chunks(40) {
+                self.api_write("PUT", &me_library_path(chunk), None)?;
             }
         } else {
             for chunk in uris.chunks(100) {
                 self.api_write(
                     "POST",
-                    &format!("/playlists/{dest_id}/tracks"),
+                    &format!("/playlists/{dest_id}/items"),
                     Some(json!({ "uris": chunk })),
                 )?;
             }
@@ -559,15 +588,19 @@ impl SpotifyClient {
 
     pub fn save_playlist_to_library(&self, id: &str) -> Result<(), SpotifyError> {
         let clean = id.trim();
-        if let Some(alb) = clean.strip_prefix("album:") {
-            return self.api_write("PUT", "/me/albums", Some(json!({ "ids": [alb] })));
-        }
-        let pl = clean.strip_prefix("playlist:").unwrap_or(clean);
-        self.api_write(
-            "PUT",
-            &format!("/playlists/{pl}/followers"),
-            Some(json!({ "public": false })),
-        )
+        let uri = if let Some(alb) = clean
+            .strip_prefix("spotify:album:")
+            .or_else(|| clean.strip_prefix("album:"))
+        {
+            format!("spotify:album:{alb}")
+        } else {
+            let pl = clean
+                .strip_prefix("spotify:playlist:")
+                .or_else(|| clean.strip_prefix("playlist:"))
+                .unwrap_or(clean);
+            format!("spotify:playlist:{pl}")
+        };
+        self.api_write("PUT", &me_library_path(&[uri]), None)
     }
 
     pub fn connect_playback_pkce(&self) -> Result<Value, String> {
@@ -743,6 +776,32 @@ fn first_image_url(images: &Value) -> String {
         .and_then(|img| img["url"].as_str())
         .unwrap_or("")
         .to_string()
+}
+
+fn playlist_total_count(item: &Value) -> i64 {
+    item.get("items")
+        .and_then(|v| v.get("total"))
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            item.get("tracks")
+                .and_then(|v| v.get("total"))
+                .and_then(Value::as_i64)
+        })
+        .unwrap_or(0)
+}
+
+fn extract_playlist_item_track(entry: &Value) -> Option<Track> {
+    let raw = entry
+        .get("item")
+        .filter(|v| !v.is_null())
+        .or_else(|| entry.get("track").filter(|v| !v.is_null()))?;
+    parse_spotify_track(raw, "")
+}
+
+fn me_library_path(uris: &[String]) -> String {
+    let joined = uris.join(",");
+    let encoded = utf8_percent_encode(&joined, NON_ALPHANUMERIC).to_string();
+    format!("/me/library?uris={encoded}")
 }
 
 fn parse_spotify_track(v: &Value, fallback_art: &str) -> Option<Track> {
@@ -1014,5 +1073,65 @@ mod tests {
         sp.disconnect().unwrap();
         assert!(!paths.spotify_creds_json().exists());
         assert_eq!(sp.status()["connected"], false);
+    }
+
+    #[test]
+    fn parses_2026_items_and_legacy_tracks_schemas() {
+        let modern_pl = json!({
+            "id": "pl_2026",
+            "name": "Modern Playlist",
+            "items": { "href": "https://api.spotify.com/v1/playlists/pl_2026/items", "total": 42 }
+        });
+        assert_eq!(playlist_total_count(&modern_pl), 42);
+
+        let legacy_pl = json!({
+            "id": "pl_old",
+            "name": "Legacy Playlist",
+            "tracks": { "total": 17 }
+        });
+        assert_eq!(playlist_total_count(&legacy_pl), 17);
+
+        let modern_entry = json!({
+            "added_at": "2026-12-30T00:00:00Z",
+            "item": {
+                "id": "73rdU71fLEd0nW7HENRhKF",
+                "name": "キュートなキューたい",
+                "artists": [{ "name": "CUTIE STREET" }],
+                "album": {
+                    "name": "キュートなキューたい / ナイスだね",
+                    "images": [{ "url": "https://i.scdn.co/image/abc" }]
+                },
+                "duration_ms": 236000,
+                "track_number": 1
+            }
+        });
+        let tr = extract_playlist_item_track(&modern_entry).expect("modern item should parse");
+        assert_eq!(tr.path, "spotify:track:73rdU71fLEd0nW7HENRhKF");
+        assert_eq!(tr.title, "キュートなキューたい");
+        assert_eq!(tr.artist, "CUTIE STREET");
+        assert_eq!(tr.duration, 236);
+
+        let legacy_entry = json!({
+            "item": null,
+            "track": {
+                "id": "78W4mTLIh4qoLu92W4IQhO",
+                "name": "ライラック",
+                "artists": [{ "name": "Mrs. GREEN APPLE" }],
+                "album": { "name": "ライラック", "images": [] },
+                "duration_ms": 288000,
+                "track_number": 1
+            }
+        });
+        let tr2 = extract_playlist_item_track(&legacy_entry).expect("legacy track should parse");
+        assert_eq!(tr2.path, "spotify:track:78W4mTLIh4qoLu92W4IQhO");
+        assert_eq!(tr2.title, "ライラック");
+
+        assert_eq!(
+            me_library_path(&[
+                "spotify:track:AAA".to_string(),
+                "spotify:album:BBB".to_string()
+            ]),
+            "/me/library?uris=spotify%3Atrack%3AAAA%2Cspotify%3Aalbum%3ABBB"
+        );
     }
 }

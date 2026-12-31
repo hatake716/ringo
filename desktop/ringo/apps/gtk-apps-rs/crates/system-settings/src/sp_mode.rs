@@ -405,8 +405,8 @@ const ALL_FEATURES: &[FeatureMeta] = &[
         group: FeatureGroup::AppsAudioDev,
         icon: "system-software-install-symbolic",
         title: "クリエイティブ・開発・追加アプリの導入",
-        subtitle: "Blender・GIMP・OBS・VSCodium・Discord・Obsidian などの追加アプリから必要なものを選んで導入するよう AI へ依頼（Chromium・Codex・Claude・Antigravity は標準搭載済み）",
-        overview: "3DCG・画像・動画・音声制作（Blender / GIMP / Krita / OBS Studio / Kdenlive / HandBrake / Audacity / FreeCAD / MuseScore / XnConvert）、開発・通話・メモ・ゲーム（VSCodium / Android Studio / Obsidian / Discord / Thunderbird / Spotify / Moonlight / Bottles / Remmina 等）、ビルドツール（rustc / ffmpeg-full / flatpak-builder / GParted）から必要なアプリだけを選んで宣言的に導入します。※ Chromium・Codex・Claude Code・Antigravity（CLI およびデスクトップアプリ）は標準搭載済みです。",
+        subtitle: "Blender・GIMP・OBS・Discord・Obsidian などの追加アプリから必要なものを選んで導入するよう AI へ依頼（Chromium・VSCodium・Codex・Claude・Antigravity は標準搭載済み）",
+        overview: "3DCG・画像・動画・音声制作（Blender / GIMP / Krita / OBS Studio / Kdenlive / HandBrake / Audacity / FreeCAD / MuseScore / XnConvert）、開発・通話・メモ・ゲーム（Android Studio / Obsidian / Discord / Thunderbird / Spotify / Moonlight / Bottles / Remmina 等）、ビルドツール（rustc / ffmpeg-full / flatpak-builder / GParted）から必要なアプリだけを選んで宣言的に導入します。※ Chromium・機能追加版 VSCodium・Codex・Claude Code・Antigravity（CLI およびデスクトップアプリ）は標準搭載済みです。",
         modules_hint: "/etc/nixos/modules/ringo-profile.nix (`features.heavyFlatpakApps` / `settings.heavyFlatpakApps`), /etc/nixos/modules/flatpak.nix, /etc/nixos/modules/packages.nix",
         inspect_commands: "df -h / && flatpak list --app 2>/dev/null || true",
         confirm_points: "制作系・開発/コミュニケーション系・追加システムツールのカテゴリごとに、どのアプリを導入したいか（または不要か）を一覧で提示して確認してください。",
@@ -439,7 +439,7 @@ pub fn build_full_audit_prompt(intent: PromptIntent) -> String {
 ## 2. 提案と確認
 - 上記の調査結果から、SP モード 17 カテゴリのうちこの PC に推奨される項目・不要な項目・注意点を一覧でわかりやすく説明してください。
 - 特に「用途（制作 / 開発 / ゲーム / 仮想化 / ローカル LLM）」「追加したいアプリ」「増設ディスクやクラウド連携の有無」を私に質問して確定させてから編集してください。
-- ※ Chromium・Codex・Claude Code・Antigravity（CLI & デスクトップアプリ）は標準構成に含まれています。
+- ※ Chromium・機能追加版 VSCodium・Codex・Claude Code・Antigravity（CLI & デスクトップアプリ）は標準構成に含まれています。
 
 ## 3. 安全な設定変更と検証
 - 既存ユーザーの個人設定やデータを壊さず、`system.stateVersion = "25.05"` / `home.stateVersion = "25.05"` を維持してください。
@@ -460,7 +460,7 @@ pub fn build_full_audit_prompt(intent: PromptIntent) -> String {
 - 承認後に `/etc/nixos/sp-mode-overrides.json` または `/etc/nixos/local.nix` を宣言的に更新し（Ringo OS 本体モジュールは直接書き換えません）、`nix flake check --no-build --no-update-lock-file /etc/nixos` と `nixos-rebuild build` で検証してから `sudo nixos-rebuild switch` コマンドを案内してください。"#,
         ),
         PromptIntent::DisableAndRevert => String::from(
-            r#"この PC の Ringo OS（/etc/nixos）について、不要になった Ringo SPモード拡張を安全に無効化し、軽快な標準構成（Chromium・Codex・Claude Code・Antigravity 標準搭載の省メモリ構成）へ整理してください。
+            r#"この PC の Ringo OS（/etc/nixos）について、不要になった Ringo SPモード拡張を安全に無効化し、軽快な標準構成（Chromium・VSCodium・Codex・Claude Code・Antigravity 標準搭載の省メモリ構成）へ整理してください。
 
 ## 1. 事前確認（読み取り専用）
 - `/etc/ringo/sp-mode-active.json` と `/etc/nixos/sp-mode-overrides.json` を確認し、現在有効な SP 項目と、無効化すると影響があるもの（追加ディスクマウント、Wi-Fi 設定、VPN、仮想マシン等）を一覧で説明してください。

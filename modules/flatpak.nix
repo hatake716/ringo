@@ -51,7 +51,6 @@ let
     "com.spotify.Client"                     # Spotify デスクトップアプリ
     "com.tradingview.tradingview"            # TradingView
     "com.usebottles.bottles"                 # Bottles (Wine 管理)
-    "com.vscodium.codium"                    # VSCodium
     "io.gitlab.adhami3310.Impression"        # Impression (Linux / Windows 起動 USB 作成)
     "io.gitlab.ilshat_apps.gitpulsar"        # Gitpulsar
     "net.davidotek.pupgui2"                  # ProtonUp-Qt
@@ -415,9 +414,6 @@ in
         overrides.settings = lib.mkMerge [
           (lib.mkIf (appEnabled "com.google.AndroidStudio" heavyCfg.includeDevAndGameApps && builtins.elem "com.google.AndroidStudio" userAppIds && (config.fileSystems ? "/mnt/backup")) {
             "com.google.AndroidStudio".Context.filesystems = [ "/mnt/backup/android-development" ];
-          })
-          (lib.mkIf (pinGpu && appEnabled "com.vscodium.codium" heavyCfg.includeDevAndGameApps && builtins.elem "com.vscodium.codium" userAppIds) {
-            "com.vscodium.codium".Environment.EDITOR_RUNTIME_ARGS = asusRenderFlag;
           })
         ];
         uninstallUnused = true;

@@ -84,6 +84,26 @@ let
     binName = "claude-desktop";
   };
 
+  vscodiumRingo =
+    let
+      pkg = pkgs.localPackages.vscodium-ringo;
+    in
+    pkgs.symlinkJoin {
+      name = "${pkg.pname}-${pkg.version}";
+      paths = [ pkg ];
+      nativeBuildInputs = [ pkgs.makeShellWrapper ];
+      postBuild = ''
+        rm "$out/bin/codium"
+        makeShellWrapper ${pkg}/bin/codium "$out/bin/codium" \
+          --run 'case " $* " in *" --version "*|*" --help "*|*" --list-extensions "*|*" --locate-shell-integration-path "*) ;; *) cfg="''${XDG_CONFIG_HOME:-$HOME/.config}/VSCodium/User/settings.json"; if [ ! -e "$cfg" ] && [ -w "$HOME" ]; then if [ -n "''${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v ringo-appearance-apply >/dev/null 2>&1; then ringo-appearance-apply >/dev/null 2>&1 || true; fi; if [ ! -e "$cfg" ]; then mkdir -p "$(dirname "$cfg")" 2>/dev/null || true; printf "{\n  \"workbench.colorTheme\": \"Ringo Dark\",\n  \"workbench.productIconTheme\": \"jetbrains-product-icon-theme\"\n}\n" > "$cfg" 2>/dev/null || true; fi; fi ;; esac'${lib.optionalString pinDisplayNode '' \
+          --run 'case " $* " in *" --version "*|*" --help "*|*" --list-extensions "*|*" --locate-shell-integration-path "*) ;; *) node=${displayNode}; if [ -c "$node" ]; then set -- "--render-node-override=$node" "$@"; fi ;; esac' ''}
+      '';
+      passthru = (pkg.passthru or { }) // {
+        inherit (pkg) pname version;
+      };
+      meta = pkg.meta;
+    };
+
   # PATH に mesa-overlay-control.py / mesa-screenshot-control.py だけを出す
   # (Vulkan ICD/レイヤー重複回避のため bin のみ露出)。
   mesaOverlayTools = pkgs.runCommand "mesa-overlay-tools-${pkgs.mesa.version}" { } ''
@@ -103,8 +123,9 @@ in
       localPackages.package-update-rs
       localPackages.agent-memory-rs
       localPackages.x-viewer-rs
-      # 初期インストール Web ブラウザ & AI エージェント (CLI + デスクトップアプリ)
+      # 初期インストール Web ブラウザ・エディター & AI エージェント (CLI + デスクトップアプリ)
       chromiumBrowser
+      vscodiumRingo
       codex
       claude-code
       antigravity-cli

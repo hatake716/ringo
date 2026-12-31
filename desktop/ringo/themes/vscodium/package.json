@@ -1,0 +1,30 @@
+{
+  "name": "theme-ringo",
+  "displayName": "%displayName%",
+  "description": "%description%",
+  "version": "1.0.0",
+  "publisher": "ringo",
+  "license": "MIT",
+  "categories": [
+    "Themes"
+  ],
+  "engines": {
+    "vscode": "*"
+  },
+  "contributes": {
+    "themes": [
+      {
+        "id": "Ringo Dark",
+        "label": "%ringoDarkLabel%",
+        "uiTheme": "vs-dark",
+        "path": "./themes/ringo-dark.json"
+      },
+      {
+        "id": "Ringo Light",
+        "label": "%ringoLightLabel%",
+        "uiTheme": "vs",
+        "path": "./themes/ringo-light.json"
+      }
+    ]
+  }
+}

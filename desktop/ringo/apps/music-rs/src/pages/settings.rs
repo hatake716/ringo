@@ -512,7 +512,7 @@ pub fn build(ctx: &AppContext, focus_service: &str) -> adw::NavigationPage {
     sp_sol_block.append(&sp_sol_checks);
 
     let sp_sol_steps = make_wrapped_label(
-        "1. 下のリンクから Soloist API キーを発行してコピーします\n2. 下の欄に API キーを貼り付けて「セットアップしてペアリング」を押します\n3. スマホやブラウザの Spotify アプリで「デバイスに接続」→「ミュージック」を選びます",
+        "1. 下のリンクから Soloist API キーを発行してコピーします\n2. 下の欄に API キーを貼り付けて「セットアップしてペアリング」を押します\n3. 同じ Wi-Fi / LAN にあるスマホや PC の公式 Spotify アプリで「デバイスに接続」→「ミュージック」を選びます（Web ブラウザ版はローカル検索非対応）",
         &["music-settings-steps"],
         0.0,
         5,
@@ -525,7 +525,11 @@ pub fn build(ctx: &AppContext, focus_service: &str) -> adw::NavigationPage {
         "Spotify for Developers で Soloist API キーを発行",
     );
     sol_link.add_css_class("music-settings-link");
+    sol_link.set_hexpand(true);
+    sol_link.set_halign(gtk::Align::Start);
+    let sol_update_btn = make_action_button("再生エンジンを更新", "secondary");
     sol_link_row.append(&sol_link);
+    sol_link_row.append(&sol_update_btn);
     sp_sol_block.append(&sol_link_row);
 
     let sol_input_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -779,6 +783,7 @@ pub fn build(ctx: &AppContext, focus_service: &str) -> adw::NavigationPage {
         let sol_pair_val = sol_pair_val.clone();
         let sol_key_entry = sol_key_entry.clone();
         let sol_setup_btn = sol_setup_btn.clone();
+        let sol_update_btn = sol_update_btn.clone();
         let sol_unpair_btn = sol_unpair_btn.clone();
         let sol_busy = sol_busy.clone();
 
@@ -896,11 +901,16 @@ pub fn build(ctx: &AppContext, focus_service: &str) -> adw::NavigationPage {
 
             // Spotify ステップ 2 (Soloist)
             set_dot(&sol_bin_dot, if sol.binary_installed { "ok" } else { "warn" });
-            sol_bin_val.set_text(if sol.binary_installed {
-                "導入済み"
+            let bin_text = if sol.binary_installed {
+                if sol.version.is_empty() {
+                    "導入済み".to_string()
+                } else {
+                    format!("導入済み ({})", sol.version)
+                }
             } else {
-                "未導入（セットアップ開始時に自動で導入します）"
-            });
+                "未導入（セットアップ開始時に自動で導入します）".to_string()
+            };
+            sol_bin_val.set_text(&bin_text);
 
             set_dot(&sol_key_dot, if sol.has_api_key { "ok" } else { "off" });
             sol_key_val.set_text(if sol.has_api_key {
@@ -939,6 +949,8 @@ pub fn build(ctx: &AppContext, focus_service: &str) -> adw::NavigationPage {
                 "セットアップしてペアリング"
             });
             sol_setup_btn.set_sensitive(!st.sol_busy);
+            sol_update_btn.set_visible(sol.binary_installed);
+            sol_update_btn.set_sensitive(!st.sol_busy);
             sol_unpair_btn.set_visible(sol.paired || sol.has_api_key);
             sol_unpair_btn.set_sensitive(!st.sol_busy);
             sol_busy.set_visible(st.sol_busy);
@@ -1490,7 +1502,7 @@ pub fn build(ctx: &AppContext, focus_service: &str) -> adw::NavigationPage {
                                 bl.set_text("API キーを安全に保存しています…");
                             }
                             SetupProgress::WaitingForPair => {
-                                bl.set_text("ペアリング待機中… スマホやブラウザの Spotify アプリで「デバイスに接続」→「ミュージック」を選んでください");
+                                bl.set_text("ペアリング待機中… 同じ Wi-Fi / LAN のスマホや PC の公式 Spotify アプリで「デバイスに接続」→「ミュージック」を選んでください");
                             }
                         }
                     },
@@ -1544,6 +1556,84 @@ pub fn build(ctx: &AppContext, focus_service: &str) -> adw::NavigationPage {
         let s1 = start_soloist.clone();
         sol_setup_btn.connect_clicked(move |_| s1());
         sol_key_entry.connect_activate(move |_| start_soloist());
+    }
+    {
+        let ctx = ctx.clone();
+        let state = Rc::clone(&state);
+        let apply_ui = Rc::clone(&apply_ui);
+        let refresh_all = Rc::clone(&refresh_all);
+        let busy_lbl = sol_busy_lbl.clone();
+        let fb = sol_feedback.clone();
+        let pw = sc.page.downgrade();
+
+        sol_update_btn.connect_clicked(move |_| {
+            {
+                let mut st = state.borrow_mut();
+                if st.sol_busy {
+                    return;
+                }
+                st.sol_busy = true;
+            }
+            busy_lbl.set_text("Spotify Soloist の最新版をダウンロード・更新しています…");
+            show_feedback(&fb, "", "info");
+            apply_ui(false);
+
+            let ctx_c = ctx.clone();
+            let st_c = Rc::clone(&state);
+            let apply_c = Rc::clone(&apply_ui);
+            let ra_c = Rc::clone(&refresh_all);
+            let fb_w = fb.downgrade();
+            let pw_c = pw.clone();
+
+            release_soloist_then(&ctx, move || {
+                let st_done = Rc::clone(&st_c);
+                let apply_done = Rc::clone(&apply_c);
+                let ra_done = Rc::clone(&ra_c);
+                let ctx_done = ctx_c.clone();
+                let fb_done = fb_w.clone();
+                let pw_done = pw_c.clone();
+
+                let handle = soloist_setup::start_update_async(move |res| {
+                    {
+                        let mut st = st_done.borrow_mut();
+                        st.sol_busy = false;
+                        st.sol_handle = None;
+                    }
+                    match res {
+                        Ok(ver) => {
+                            ctx_done.catalog().session_changed("spotify");
+                            ctx_done.emit_integrations_changed();
+                            if pw_done.upgrade().is_some() {
+                                if let Some(f) = fb_done.upgrade() {
+                                    let msg = match ver {
+                                        Some(v) => format!("Spotify Soloist を最新版 ({v}) に更新しました。"),
+                                        None => "Spotify Soloist を最新版に更新しました。".to_string(),
+                                    };
+                                    show_feedback(&f, &msg, "ok");
+                                }
+                                apply_done(false);
+                                ra_done(false);
+                            }
+                        }
+                        Err(msg) => {
+                            if pw_done.upgrade().is_some() {
+                                if let Some(f) = fb_done.upgrade() {
+                                    let kind = if msg.contains("キャンセル") {
+                                        "warn"
+                                    } else {
+                                        "err"
+                                    };
+                                    show_feedback(&f, &msg, kind);
+                                }
+                                apply_done(false);
+                                ra_done(false);
+                            }
+                        }
+                    }
+                });
+                st_c.borrow_mut().sol_handle = Some(handle);
+            });
+        });
     }
     {
         let state = Rc::clone(&state);
@@ -2026,6 +2116,15 @@ pub fn build(ctx: &AppContext, focus_service: &str) -> adw::NavigationPage {
     }
 
     refresh_all(true);
+
+    {
+        let st_unmap = Rc::clone(&state);
+        sc.page.connect_unmap(move |_| {
+            if let Some(ref h) = st_unmap.borrow().sol_handle {
+                h.cancel();
+            }
+        });
+    }
 
     if focus_service == "ytmusic" {
         let scr_w = sc.scroller.downgrade();

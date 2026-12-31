@@ -39,7 +39,7 @@ pub struct GhosttyThemeBundle {
     pub dark: GhosttyPalette,
 }
 
-fn ensure_min_contrast(color: Rgb, bg: Rgb, min_ratio: f64, lighten: bool) -> Rgb {
+pub(crate) fn ensure_min_contrast(color: Rgb, bg: Rgb, min_ratio: f64, lighten: bool) -> Rgb {
     if color.contrast_ratio(bg) >= min_ratio {
         return color;
     }
@@ -61,7 +61,7 @@ fn ensure_min_contrast(color: Rgb, bg: Rgb, min_ratio: f64, lighten: bool) -> Rg
     }
 }
 
-fn contrasting_accent_fg(accent: Rgb) -> Rgb {
+pub(crate) fn contrasting_accent_fg(accent: Rgb) -> Rgb {
     if accent.luminance() > 0.36 {
         Rgb { r: 0x1c, g: 0x1c, b: 0x1e }
     } else {
@@ -69,7 +69,7 @@ fn contrasting_accent_fg(accent: Rgb) -> Rgb {
     }
 }
 
-fn build_ansi16(
+pub(crate) fn build_ansi16(
     bg: Rgb,
     fg: Rgb,
     accent: Rgb,

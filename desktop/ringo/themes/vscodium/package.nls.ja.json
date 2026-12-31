@@ -1,0 +1,6 @@
+{
+  "displayName": "Ringo テーマ",
+  "description": "Ringo OS の外観テーマ（ライト/ダーク・アクセントカラー・Matugen・100 テーマ）と自動連携する配色テーマ",
+  "ringoDarkLabel": "Ringo Dark",
+  "ringoLightLabel": "Ringo Light"
+}

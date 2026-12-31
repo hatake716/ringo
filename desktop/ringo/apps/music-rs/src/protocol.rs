@@ -1854,8 +1854,8 @@ pub fn parse_playlists(d: &Map<String, Value>, provider: &str) -> Vec<PlaylistIn
             track_count: as_i64(obj.get("track_count")).max(0),
             duration: as_i64(obj.get("duration")).max(0),
             section: as_str(obj.get("section")),
-            owner: String::new(),
-            image: String::new(),
+            owner: as_str(obj.get("owner")),
+            image: as_str(obj.get("image")),
         });
     }
     out

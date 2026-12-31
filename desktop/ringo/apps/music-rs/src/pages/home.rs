@@ -301,6 +301,8 @@ pub fn build(ctx: &AppContext) -> adw::NavigationPage {
     ctx.charts().connect_changed(move || r5());
     let r6 = rebuild.clone();
     ctx.connect_youtube_playlists_changed(move || r6());
+    let r7 = rebuild.clone();
+    ctx.connect_account_playlists_changed(move |_| r7());
 
     rebuild();
     sc.page

@@ -182,7 +182,7 @@ pub const RINGO_FEATURES: &[FeatureCard] = &[
     FeatureCard {
         icon: "application-x-executable-symbolic",
         title: "純 Rust 標準アプリ群 & AI エージェント標準搭載",
-        body: "Files(RS)・Ringo Terminal・Spotlight・システム設定（最大 4 台モニター D&D 対応）・システム管理（グラフィカル htop）・Ringo ソフトウェア・AI 共有記憶（グラフビュー）に加え、Chromium・Codex・Claude Code・Antigravity・基本 Flatpak 7 種を初期装備。",
+        body: "Files(RS)・Ringo Terminal・Spotlight・システム設定（最大 4 台モニター D&D 対応）・システム管理（グラフィカル htop）・Ringo ソフトウェア・AI 共有記憶（グラフビュー）に加え、Chromium・機能追加版 VSCodium（Ringo テーマ連携・日本語化・AI/Nix 拡張入り）・Codex・Claude Code・Antigravity・基本 Flatpak 9 種を初期装備。",
     },
     FeatureCard {
         icon: "security-high-symbolic",

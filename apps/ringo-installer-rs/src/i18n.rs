@@ -439,9 +439,9 @@ impl Text {
 
     pub fn initial_apps_summary(&self) -> &'static str {
         if self.ja() {
-            "Ringo 標準アプリ + Chromium・AI エージェント 6 種・Web アプリ 5 種 + Google Chrome・LibreOffice・Adobe Reader・Obsidian 等の基本 Flatpak 9 種"
+            "Ringo 標準アプリ + Chromium・機能追加版 VSCodium（Ringo テーマ連携・日本語化・AI/Nix プラグイン入り）・AI エージェント 6 種・Web アプリ 5 種 + 基本 Flatpak 9 種"
         } else {
-            "Ringo core apps + Chromium, 6 AI agents, 5 Web apps + 9 base Flatpaks (Google Chrome, LibreOffice, Adobe Reader, Obsidian, etc.)"
+            "Ringo core apps + Chromium, enhanced VSCodium (Ringo theme sync, Japanese, AI/Nix plugins), 6 AI agents, 5 Web apps + 9 base Flatpaks"
         }
     }
 

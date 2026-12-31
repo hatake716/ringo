@@ -201,6 +201,10 @@ pub struct PlaylistInfo {
     pub track_count: i64,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub duration: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

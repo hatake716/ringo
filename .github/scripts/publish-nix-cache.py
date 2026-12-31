@@ -72,11 +72,13 @@ EXPLICIT_EXCLUDED_PACKAGES = {
     "codex",
     "lsfg-vk-dual-gpu",
     "steam-dual-gpu",
+    "vscodium-ringo",
     "installer-iso",
 }
 
 EXCLUDED_CLOSURE_RE = re.compile(
     r"(?:claude-desktop|claude-code|lsfg-vk-dual-gpu|antigravity-hub|antigravity-cli|"
+    r"vscodium-ringo|google-antigravity|"
     r"android-sdk-platform-tools|android-sdk|google-chrome|spotify|discord|"
     r"steam-unwrapped|chatgpt|chatgpt-primary-runtime)",
     re.IGNORECASE,

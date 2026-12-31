@@ -540,7 +540,7 @@ in
       heavyFlatpakApps = {
         pinRenderNode = boolOpt true "Pin Chromium/Electron Flatpaks to display GPU render node.";
         includeCreativeSuite = boolOpt true "Include creative Flatpak apps (Blender, GIMP, Krita, etc.).";
-        includeDevAndGameApps = boolOpt true "Include dev/game Flatpak apps (Android Studio, VSCodium, Discord, etc.).";
+        includeDevAndGameApps = boolOpt true "Include dev/game Flatpak apps (Android Studio, Discord, Obsidian, etc.).";
         includeDesktopAiApps = boolOpt true "Include desktop AI/build packages (Antigravity, Claude, ChatGPT, rustc, etc.).";
         apps = mkOption {
           type = types.attrsOf types.bool;
@@ -565,7 +565,6 @@ in
             "com.spotify.Client" = cfg.settings.heavyFlatpakApps.includeDevAndGameApps;
             "com.tradingview.tradingview" = cfg.settings.heavyFlatpakApps.includeDevAndGameApps;
             "com.usebottles.bottles" = cfg.settings.heavyFlatpakApps.includeDevAndGameApps;
-            "com.vscodium.codium" = cfg.settings.heavyFlatpakApps.includeDevAndGameApps;
             "io.gitlab.adhami3310.Impression" = cfg.settings.heavyFlatpakApps.includeDevAndGameApps;
             "io.gitlab.ilshat_apps.gitpulsar" = cfg.settings.heavyFlatpakApps.includeDevAndGameApps;
             "md.obsidian.Obsidian" = cfg.settings.heavyFlatpakApps.includeDevAndGameApps;

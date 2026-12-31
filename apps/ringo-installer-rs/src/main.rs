@@ -1487,9 +1487,9 @@ fn show_complete(
             out_dir.display()
         )
     } else if t.ja() {
-        "USB メディアを取り外してから再起動してください。\n初回ログイン時には「Ringo ツアーガイド」が自動で開き、使い方・初回推奨のソフトウェア一括アップデート・AI エージェントによる日常保守＆アプリ追加方法を案内します。\n初期状態から Chromium・AI エージェント 6 種・Web アプリ 5 種・基本 Flatpak 9 種（Google Chrome / LibreOffice / Adobe Reader / Obsidian 等）が利用でき、SP 拡張も「システム設定 → システム → Ringo SPモード」の専用プロンプトから簡単に依頼できます。".to_string()
+        "USB メディアを取り外してから再起動してください。\n初回ログイン時には「Ringo ツアーガイド」が自動で開き、使い方・初回推奨のソフトウェア一括アップデート・AI エージェントによる日常保守＆アプリ追加方法を案内します。\n初期状態から Chromium・機能追加版 VSCodium（Ringo テーマ連携・日本語化・Nix/JetBrains/Claude/Codex/Antigravity 拡張入り）・AI エージェント 6 種・Web アプリ 5 種・基本 Flatpak 9 種（Google Chrome / LibreOffice / Adobe Reader / Obsidian 等）が利用でき、SP 拡張も「システム設定 → システム → Ringo SPモード」の専用プロンプトから簡単に依頼できます。".to_string()
     } else {
-        "Remove the USB installation media before rebooting.\nOn first login, the graphical Ringo Welcome Tour launches automatically to guide you through Ringo features, the recommended bulk Software Update, and AI-assisted maintenance & app installation.\nChromium, 6 AI agents, 5 Web apps, and 9 base Flatpaks (Google Chrome, LibreOffice, Adobe Reader, Obsidian, etc.) are preconfigured, and SP extensions are available via prompts in System Settings -> System -> Ringo SP Mode.".to_string()
+        "Remove the USB installation media before rebooting.\nOn first login, the graphical Ringo Welcome Tour launches automatically to guide you through Ringo features, the recommended bulk Software Update, and AI-assisted maintenance & app installation.\nChromium, enhanced VSCodium (Ringo theme sync, Japanese, Nix/JetBrains/Claude/Codex/Antigravity extensions), 6 AI agents, 5 Web apps, and 9 base Flatpaks (Google Chrome, LibreOffice, Adobe Reader, Obsidian, etc.) are preconfigured, and SP extensions are available via prompts in System Settings -> System -> Ringo SP Mode.".to_string()
     };
     if !dry_run && answers.is_dual_boot() {
         desc.push_str(if t.ja() {

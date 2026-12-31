@@ -21,6 +21,7 @@ pub mod symbolic_logo;
 pub mod symbolize;
 pub mod tuigreet_theme;
 pub mod verify;
+pub mod vscodium_theme;
 pub mod xml_dom;
 
 use std::collections::{BTreeMap, BTreeSet};

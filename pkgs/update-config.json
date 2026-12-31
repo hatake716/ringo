@@ -254,6 +254,10 @@
       "kind": "local",
       "note": "linux-ringo 向け depmod 競合除去済み v4l2loopback カーネルモジュール。"
     },
+    "vscodium-ringo": {
+      "kind": "local",
+      "note": "Ringo 外観テーマ連携・日本語化パッチ・初期プラグイン 5 本 (Nix IDE / JetBrains Product Icon Theme / Claude Code / Codex / Google Antigravity) 同梱の機能追加版 VSCodium。"
+    },
     "web-launchers-rs": {
       "kind": "local",
       "note": "Web アプリ Chromium ランチャー群と YouTube 拡張準備ツールの Rust ワークスペース (desktop/ringo/apps/web-launchers-rs)。cargo test とパッケージビルドで確認。"

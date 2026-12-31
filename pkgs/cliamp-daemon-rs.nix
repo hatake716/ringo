@@ -32,6 +32,7 @@ let
       SOLOIST_NIX_LD = nixLd;
       SOLOIST_NIX_LD_LIBRARY_PATH = soloistLibPath;
       SOLOIST_SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+      SOLOIST_AVAHI_PUBLISH_BIN = "${pkgs.avahi}/bin/avahi-publish-service";
     };
     doInstallCheck = false;
   };

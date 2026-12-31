@@ -149,6 +149,7 @@ pub fn fetch_playlists(
                 section: String::new(),
                 track_count: 1,
                 duration: 0,
+                ..Default::default()
             })
             .collect()),
         "radio" => Ok(vec![PlaylistInfo {
@@ -157,6 +158,7 @@ pub fn fetch_playlists(
             section: String::new(),
             track_count: 0,
             duration: 0,
+            ..Default::default()
         }]),
         "spotify" => spotify.playlists().map_err(CatalogError::from),
         _ => Ok(Vec::new()),
