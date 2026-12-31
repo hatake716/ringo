@@ -104,6 +104,7 @@ case "${1:-system}" in
     kernel_track=""
     kernel_update_nixpkgs=0
     kernel_publish=0
+    kernel_cpu=0
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --check)
@@ -134,6 +135,10 @@ case "${1:-system}" in
           kernel_publish=1
           shift
           ;;
+        --cpu)
+          kernel_cpu=1
+          shift
+          ;;
         -h|--help)
           cat <<'EOF'
 使い方: ./update.sh update-kernel [オプション]
@@ -141,6 +146,7 @@ case "${1:-system}" in
   --version X.Y[.Z]        指定バージョンを pkgs/linux-ringo/source.json へ適用してビルド
   --track latest|branch    追従トラック指定（既定: source.json の設定）
   --update-nixpkgs-kernel  nixpkgs-kernel 入力も更新
+  --cpu                    ホスト規定の gpucc ではなく標準 CPU (GCC) カーネルを明示ビルド
   --publish                (開発元専用) ビルド検証後に nix-cache 署名公開・コミット＆push
 EOF
           exit 0
@@ -189,6 +195,9 @@ EOF
 
     echo "== linux-ringo & v4l2loopback-ringo ビルド確認 =="
     build_args=(build --root "$(pwd)")
+    if [[ "$kernel_cpu" -eq 1 ]]; then
+      build_args+=(--cpu)
+    fi
     if [[ "$kernel_publish" -eq 1 ]]; then
       build_args+=(--run-checks)
     fi
@@ -211,12 +220,17 @@ EOF
     fi
     exit 0
     ;;
+  build-kernel-gpucc)
+    shift
+    exec python3 "$(pwd)/pkgs/linux-ringo/build-gpucc.py" "$@"
+    ;;
   -h|--help|help)
     cat <<'EOF'
 使い方:
   ./update.sh                           Ringo 独自パッケージ/カーネル同期・OS/HM・Flatpak 更新と全体ビルド
   ./update.sh system                    同上 (switch は別途実行)
   ./update.sh update-kernel [opts]      linux-ringo 最新版確認/適用/ビルド確認 (--check/--version/--track/--update-nixpkgs-kernel/--publish)
+  ./update.sh build-kernel-gpucc [opts] Ringo 7.4v4-gpucc カーネルを gpucc で一括ビルド＆QEMU 検証 (--phase all|--clean|--only-failed)
   ./update.sh ai [--check]              AI アプリ 6 本の最新版確認 / 一括更新＆ビルド確認
   ./update.sh packages sync-ringo       GitHub (hatake716/ringo) から Ringo 独自パッケージ群を同期
   ./update.sh packages list             独自パッケージと更新方法の一覧

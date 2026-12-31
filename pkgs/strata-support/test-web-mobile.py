@@ -20,7 +20,7 @@ const assert = require('node:assert/strict'), vm = require('node:vm');
 const input = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const nodes = new Map(), notices = [], created = [];
 class Element {
-  constructor(tag) { this.tagName = tag; this.children = []; this.events = {}; this.style = {}; this.value = ''; this.dataset = {}; }
+  constructor(tag) { this.tagName = tag; this.children = []; this.events = {}; this.style = {}; this.value = ''; this.dataset = {}; this.hidden = false; }
   append(...nodes) { this.children.push(...nodes); }
   appendChild(node) { this.children.push(node); }
   remove() { this.removed = true; }
@@ -42,8 +42,10 @@ const context = {
     activeElement: null, querySelectorAll: () => []},
   $: get, toast: (...args) => notices.push(args), SPRITE: 'web/sprite.svg', setTimeout: () => {},
   send: () => { context.sends = (context.sends || 0) + 1; },
-  window: {}, tab: 'chat', lastMetrics: null, location: {hash: '', pathname: '/'}, history: {replaceState() {}},
-  loadMcp() {}, loadConfig() {}, render() {}, StrataExperts: {start() {}, stop() {}}
+  window: {}, tab: 'chat', requestedView: 'chat', lastMetrics: null, health: {}, busy: null, panel: null, pending: null,
+  location: {hash: '', pathname: '/', search: ''}, history: {replaceState() {}},
+  loadMcp() {}, loadConfig() {}, render() {}, refreshMetrics() {}, placeToasts() {}, connectExperts() {},
+  showDrop() {}, openDrawer() {}, setSidebar() {}, autosize() {}, scrollDown() {}, StrataExperts: {start() {}, stop() {}}
 };
 vm.createContext(context); vm.runInContext(input.functions, context);
 (async () => {
@@ -89,7 +91,8 @@ vm.createContext(context); vm.runInContext(input.functions, context);
     assert.equal(context.sends, prior);
   } else if (input.action === 'tabs') {
     vm.runInContext(input.tabFunction, context); context.showTab('chat');
-    assert.equal(!!get('input').focused, !input.coarse);
+    if (input.tabFunction.includes('$("input").focus()')) assert.equal(!!get('input').focused, !input.coarse);
+    else assert.equal(!!get('input').focused, false);
     context.showTab('monitor'); assert.equal(get('view-monitor').hidden, false);
     context.showTab('about'); assert.equal(get('view-about').hidden, false);
   }
@@ -112,7 +115,10 @@ async function check(phase) {
     window: {strataHistory: {ready: true, currentId: 'first-chat'},
       strataModels: {prepare: () => model},
       strataWorkspace: {prepare: () => { workspaceCalled = true; return workspace; }}},
-    busy: null, panel: null, attachments: [], messages: [], $: () => field,
+    busy: null, panel: null, attachments: [], messages: [], chatsLoading: false, imageMode: false,
+    pending: null, submitting: null, health: {images: true}, H: {newChat: () => ({id: 'turn-1'})},
+    $: () => field, readingFiles: () => false, hasFileIssue: () => false,
+    composerPayload: () => ({text: field.value, images: [], files: []}),
     clearUndo() {}, renderAttachments() {}, autosize() {},
     generateReply({prepared}) { generated.push(prepared); context.busy = {}; },
   };
@@ -191,13 +197,13 @@ class Tests(unittest.TestCase):
         if "/web/chats-ui.js" not in assets:
             self.skipTest("0.2.6 keeps saveChat in app.js")
         source = assets["/web/chats-ui.js"][1].decode()
-        start, end = source.index("function saveChat() {"), source.index("\nfunction stillWriting()")
+        start, end = source.index("function saveChat("), source.index("\nfunction stillWriting()")
         subprocess.run([os.environ.get("STRATA_TEST_NODE", "node"), "-e", '''
 const assert = require('node:assert/strict'), vm = require('node:vm');
 const source = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 let saved = 0;
 const context = {window: {strataHistory: {changed(immediate) { assert.equal(immediate, true); saved++; }}}};
-vm.createContext(context); vm.runInContext(source, context); context.saveChat(); assert.equal(saved, 1);
+vm.createContext(context); vm.runInContext(source, context); assert.equal(context.saveChat(), true); assert.equal(saved, 1);
 '''], input=json.dumps(source[start:end]), text=True, capture_output=True, check=True)
         self.assertIn('aria-labelledby="g-chats" hidden>', assets[""][1].decode())
         self.assertIn('chatList: false, chatEdit: false, whileBusy: "wait"', self.app)

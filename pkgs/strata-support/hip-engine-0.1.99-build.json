@@ -1,0 +1,46 @@
+{
+  "date": "2026-12-31",
+  "source_commit": "03bfd7fa6b43cb5cde8f060b01ffb526eda0d7b3",
+  "terminal_commit": "03bfd7fa6b43cb5cde8f060b01ffb526eda0d7b3",
+  "build": {
+    "source": "local-hip",
+    "backend": "hip",
+    "version": "0.1.99",
+    "archs": [
+      "gfx1101"
+    ],
+    "vision": "cpu",
+    "lib_dirs": [
+      "/nix/store/jkcmjqq96qngrldywa8d8mcsi6wyg8gj-strata-rocm-7.2.4/lib"
+    ],
+    "src": "68bb7deb397b0f2c",
+    "vision_src": "6be74ef36bbffaf0"
+  },
+  "binary_sha256": {
+    "strata": "727c2233b00d11d2e224acfa557ae810e27c77e4cd9840225173d8c7f1e7f3f4",
+    "strata-device": "ffad1e002bc95323b2e2a010cc477bbc26cdcafd122b1254970fc0cc3af40119",
+    "strata-vision": "f6e0f64ad694bbe5b48de368eaa0d6562cd2ea116ccf0471eaa47a9bd6d47318",
+    "q4-lite/strata": "2088935570df528d81dac1e59f03c424405141c1304665bee76b5d17324ad04c",
+    "glimmer/strata-glimmer": "7b2ef124a7ae28bc6ca450d6cf16e2407b530b641dd2b6fb44a664f67b5fab38"
+  },
+  "binary_bytes": {
+    "strata": 31226952,
+    "strata-device": 56568,
+    "strata-vision": 540304,
+    "q4-lite/strata": 33133752,
+    "glimmer/strata-glimmer": 4633496
+  },
+  "rebuild": {
+    "scripts": [
+      "pkgs/strata-support/build-hip-0.1.99.sh",
+      "pkgs/strata-support/build-q4-lite-0.1.99.sh",
+      "pkgs/strata-support/build-glimmer-0.1.99.sh"
+    ],
+    "patches": [
+      "resident-mlock-0.1.99.patch",
+      "runtime-compat-0.2.47.patch"
+    ],
+    "runtime": "strata-runtime (ROCm 7.2.4)"
+  },
+  "validated_terminal_commit": "03bfd7fa6b43cb5cde8f060b01ffb526eda0d7b3"
+}

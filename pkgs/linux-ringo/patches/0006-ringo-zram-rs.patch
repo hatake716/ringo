@@ -1,12 +1,11 @@
 diff --git a/drivers/block/Makefile b/drivers/block/Makefile
 --- a/drivers/block/Makefile
 +++ b/drivers/block/Makefile
-@@ -32,6 +32,8 @@
+@@ -32,6 +32,7 @@
  obj-$(CONFIG_BLK_DEV_PCIESSD_MTIP32XX)	+= mtip32xx/
  
  obj-$(CONFIG_ZRAM) += zram/
-+RINGO_CROSS_LTO_ringo_zram_rs := y
-+obj-$(CONFIG_RINGO_ZRAM_RS) += ringo_zram_ffi.o ringo_zram_rs.o
++obj-$(CONFIG_RINGO_ZRAM_RS) += ringo_zram_ffi.o ringo_zram_c.o
  obj-$(CONFIG_BLK_DEV_RNBD)	+= rnbd/
  
  obj-$(CONFIG_BLK_DEV_NULL_BLK)	+= null_blk/
@@ -19,11 +18,11 @@ diff --git a/drivers/block/zram/Kconfig b/drivers/block/zram/Kconfig
  	  requires ZRAM_TRACK_ENTRY_ACTIME.
 +
 +config RINGO_ZRAM_RS
-+	bool "Ringo ZRAM-RS Rust tiered compression and same-page detector"
-+	depends on RUST && ZRAM
++	bool "Ringo ZRAM-C tiered compression and same-page detector"
++	depends on ZRAM
 +	default y
 +	help
-+	  Enables Ringo's Rust branchless same-element page detector, fast
++	  Enables Ringo's pure C branchless same-element page detector, fast
 +	  entropy bypass probe, and BORE-aware tiered LZ4/ZSTD compression.
 diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
 --- a/drivers/block/zram/zram_drv.c
@@ -165,14 +164,3 @@ diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
  	for (prio = ZRAM_PRIMARY_COMP; prio < ZRAM_MAX_COMPS; prio++) {
  		if (!zram->comp_algs[prio])
  			continue;
-diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
---- a/rust/bindings/bindings_helper.h
-+++ b/rust/bindings/bindings_helper.h
-@@ -183,3 +183,7 @@
- #if defined(CONFIG_NTSYNC_RINGO_RS)
- #include <linux/ringo_ntsync.h>
- #endif
-+
-+#if defined(CONFIG_RINGO_ZRAM_RS)
-+#include <linux/ringo_zram.h>
-+#endif

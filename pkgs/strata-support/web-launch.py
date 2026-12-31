@@ -109,8 +109,10 @@ async function copyText(text, btn) {
   return true;
 }
 ''' + app[end:]
-    app = replace_once(app, '  if (tab === "chat") $("input").focus();',
-        '  if (tab === "chat" && !strataTouchInput()) $("input").focus();', "touch tab focus")
+    if focus := '  if (tab === "chat") $("input").focus();':
+        if focus in app:
+            app = replace_once(app, focus,
+                '  if (tab === "chat" && !strataTouchInput()) $("input").focus();', "touch tab focus")
     if 'tr("composer.newline", "Shift+Enter: new line")' in app:
         app = replace_once(app, 'tr("composer.newline", "Shift+Enter: new line")',
             '(strataTouchInput() ? "Enter: 改行 · 送信ボタンで送信" : tr("composer.newline", "Shift+Enter: new line"))',
@@ -143,9 +145,10 @@ $("input").addEventListener("keydown", (e) => {
 def web_assets(source):
     web = source / "serve" / "web"
     html = (web / "index.html").read_text()
-    html = replace_once(html, '<meta name="viewport" content="width=device-width, initial-scale=1">',
-        '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">',
-        "HTML viewport")
+    if 'viewport-fit=cover' not in html:
+        html = replace_once(html, '<meta name="viewport" content="width=device-width, initial-scale=1">',
+            '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">',
+            "HTML viewport")
     html = replace_once(html, '</head>',
         '<link rel="stylesheet" href="web/chat-history.css">\n'
         '<link rel="stylesheet" href="web/system-profile.css">\n'
@@ -175,8 +178,12 @@ def web_assets(source):
         # 0.2.7 moved saveChat to a separate script and added browser-only
         # conversation IDs. Keep the existing server-backed history and its
         # workspace IDs authoritative; do not enable the competing store.
-        chats = replace_once((web / "chats-ui.js").read_text(), 'function saveChat() {',
-            'function saveChat() {\n  if (window.strataHistory) { window.strataHistory.changed(true); return; }',
+        raw_chats = (web / "chats-ui.js").read_text()
+        save_sig = ('function saveChat({interrupted = false, reserve = false} = {}) {'
+                    if 'function saveChat({interrupted = false, reserve = false} = {}) {' in raw_chats
+                    else 'function saveChat() {')
+        chats = replace_once(raw_chats, save_sig,
+            save_sig + '\n  if (window.strataHistory) { window.strataHistory.changed(true); return true; }',
             "chat module saveChat")
         extra_assets["/web/chats-ui.js"] = ("text/javascript; charset=utf-8", chats.encode())
         html = replace_once(html, '<div class="drawer-group" role="group" aria-labelledby="g-chats">',
@@ -205,8 +212,12 @@ function strataReplyCurrent(prepared) {
         app = replace_once(app, 'async function send(payload) {', prepare + '''async function send(payload) {
   const prepared = await strataPrepareReply();
   if (!strataReplyCurrent(prepared)) return;''', "send guard")
-        if '  return generateReply({user});' in app:
-            app = replace_once(app, '  return generateReply({user});', '  return generateReply({user, prepared});', "send workspace")
+        if '  return generateReply({user, own});' in app:
+            app = replace_once(app, '  return generateReply({user, own});',
+                '  return generateReply({user, own, prepared});', "send workspace")
+        elif '  return generateReply({user});' in app:
+            app = replace_once(app, '  return generateReply({user});',
+                '  return generateReply({user, prepared});', "send workspace")
         else:
             app = replace_once(app, '  return generateReply();', '  return generateReply({prepared});', "send workspace")
         reply_anchor = reply_with_options if has_reply_options else reply_without_options
@@ -253,11 +264,16 @@ function strataReplyCurrent(prepared) {
         replacements = [(old, new, label) for old, new, label in replacements
                         if label not in ("saveChat", "send guard", "model send controls", "user turn save", "context progress",
                                          "startup restore")]  # 0.2.11: /?q= only fills the box, nothing to hold back
+        turn_save_modern = ('  busy = {controller, msg: m, cut: false, cutAfterTool: false};\n'
+                            '  setBusy(true);\n  paintLive();')
+        turn_save_old = '  setBusy(true);\n  paintLive();'
+        turn_save_anchor = turn_save_modern if turn_save_modern in app else turn_save_old
         replacements += [
             ('  if (settings.chatEdit) syncActions();',
              '  window.strataModels?.syncControls();\n  if (settings.chatEdit) syncActions();', "model send controls"),
-            ('  setBusy(true);\n  paintLive();',
-             '  setBusy(true);\n  window.strataHistory?.changed(true);\n  paintLive();', "user turn save"),
+            (turn_save_anchor,
+             turn_save_anchor.replace('  setBusy(true);\n', '  setBusy(true);\n  window.strataHistory?.changed(true);\n', 1),
+             "user turn save"),
             ('        if (j.strata_mcp) {',
              '        if (j.strata_context) window.strataContext?.onEvent(m, j.strata_context);\n        if (j.strata_mcp) {',
              "context progress"),

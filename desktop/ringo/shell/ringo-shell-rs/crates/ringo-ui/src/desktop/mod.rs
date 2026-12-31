@@ -1929,12 +1929,14 @@ impl DesktopManager {
             let app_name = crate::app_resolver::resolve_desktop_display_name(&app_id);
             let app_rec = crate::app_resolver::desktop_record(&app_id);
             let mon_str = monitor_name.to_string();
-            let app_stem = app_id.trim_end_matches(".desktop");
+            let app_stem = app_id.strip_suffix(".desktop").unwrap_or(&app_id);
             let is_running = self.inner.running_windows.borrow().iter().any(|w| {
                 crate::app_resolver::resolve_window_record(w, &[])
                     .is_some_and(|r| r.desktop_id.eq_ignore_ascii_case(&app_id))
+                    || w.app_id.eq_ignore_ascii_case(app_stem)
                     || w.app_id
-                        .trim_end_matches(".desktop")
+                        .strip_suffix(".desktop")
+                        .unwrap_or(&w.app_id)
                         .eq_ignore_ascii_case(app_stem)
             });
             {

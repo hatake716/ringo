@@ -329,14 +329,12 @@ impl DesktopIndex {
         if let Some(&i) = self.by_id_ci.get(&lower) {
             return Some(&self.records[i]);
         }
-        if !trimmed.ends_with(".desktop") {
-            let with_ext = format!("{trimmed}.desktop");
-            if let Some(&i) = self.by_id_exact.get(&with_ext) {
-                return Some(&self.records[i]);
-            }
-            if let Some(&i) = self.by_id_ci.get(&with_ext.to_ascii_lowercase()) {
-                return Some(&self.records[i]);
-            }
+        let with_ext = format!("{trimmed}.desktop");
+        if let Some(&i) = self.by_id_exact.get(&with_ext) {
+            return Some(&self.records[i]);
+        }
+        if let Some(&i) = self.by_id_ci.get(&with_ext.to_ascii_lowercase()) {
+            return Some(&self.records[i]);
         }
         None
     }
@@ -372,12 +370,19 @@ impl DesktopIndex {
     ) -> Option<&DesktopEntryRecord> {
         // Tier 1: `gtk_application_id`
         if let Some(gtk_id) = id.gtk_application_id {
-            let stem = gtk_id.strip_suffix(".desktop").unwrap_or(gtk_id);
+            let trimmed = gtk_id.trim();
+            let stem = trimmed.strip_suffix(".desktop");
             if let Some(r) = self
-                .pick_from_map_exact(&self.by_stem_exact, stem, favorites)
-                .or_else(|| self.pick_from_map_ci(&self.by_stem_ci, stem, favorites))
-                .or_else(|| self.pick_from_map_exact(&self.by_wm_exact, gtk_id, favorites))
-                .or_else(|| self.pick_from_map_ci(&self.by_wm_ci, gtk_id, favorites))
+                .pick_from_map_exact(&self.by_stem_exact, trimmed, favorites)
+                .or_else(|| {
+                    stem.and_then(|s| self.pick_from_map_exact(&self.by_stem_exact, s, favorites))
+                })
+                .or_else(|| self.pick_from_map_ci(&self.by_stem_ci, trimmed, favorites))
+                .or_else(|| {
+                    stem.and_then(|s| self.pick_from_map_ci(&self.by_stem_ci, s, favorites))
+                })
+                .or_else(|| self.pick_from_map_exact(&self.by_wm_exact, trimmed, favorites))
+                .or_else(|| self.pick_from_map_ci(&self.by_wm_ci, trimmed, favorites))
             {
                 return Some(r);
             }
@@ -387,15 +392,23 @@ impl DesktopIndex {
 
         // Tier 2: Desktop ID stem match (`app_id`, `wm_class`, `wm_class_instance`).
         for tok in &tokens {
-            let stem = tok.strip_suffix(".desktop").unwrap_or(tok);
-            if let Some(r) = self.pick_from_map_exact(&self.by_stem_exact, stem, favorites) {
+            if let Some(r) = self.pick_from_map_exact(&self.by_stem_exact, tok, favorites) {
                 return Some(r);
+            }
+            if let Some(stem) = tok.strip_suffix(".desktop") {
+                if let Some(r) = self.pick_from_map_exact(&self.by_stem_exact, stem, favorites) {
+                    return Some(r);
+                }
             }
         }
         for tok in &tokens {
-            let stem = tok.strip_suffix(".desktop").unwrap_or(tok);
-            if let Some(r) = self.pick_from_map_ci(&self.by_stem_ci, stem, favorites) {
+            if let Some(r) = self.pick_from_map_ci(&self.by_stem_ci, tok, favorites) {
                 return Some(r);
+            }
+            if let Some(stem) = tok.strip_suffix(".desktop") {
+                if let Some(r) = self.pick_from_map_ci(&self.by_stem_ci, stem, favorites) {
+                    return Some(r);
+                }
             }
         }
 
@@ -743,7 +756,10 @@ pub fn resolve_desktop_display_name(desktop_id: &str) -> String {
             return name;
         }
     }
-    desktop_id.trim_end_matches(".desktop").to_string()
+    desktop_id
+        .strip_suffix(".desktop")
+        .unwrap_or(desktop_id)
+        .to_string()
 }
 
 /// Active GTK icon theme name (included in Dock rebuild cache key so theme switches refresh icons).
@@ -2254,5 +2270,31 @@ mod tests {
         assert_ne!(fp_a, fp_b);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolves_double_desktop_suffix_id_and_window() {
+        let idx = DesktopIndex::from_records(
+            vec![rec(
+                "ai.opencode.desktop.desktop",
+                None,
+                Some("opencode-desktop"),
+                None,
+            )],
+            vec!["Ringo".into()],
+        );
+        assert_eq!(
+            idx.canonical_desktop_id("ai.opencode.desktop.desktop"),
+            Some("ai.opencode.desktop.desktop".to_string())
+        );
+        assert_eq!(
+            idx.canonical_desktop_id("ai.opencode.desktop"),
+            Some("ai.opencode.desktop.desktop".to_string())
+        );
+        assert_eq!(
+            idx.resolve_identity(&id("ai.opencode.desktop"), &[])
+                .map(|r| r.desktop_id.as_str()),
+            Some("ai.opencode.desktop.desktop")
+        );
     }
 }

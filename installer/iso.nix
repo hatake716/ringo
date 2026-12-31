@@ -370,14 +370,15 @@ in
     zfs = lib.mkForce false;
   };
   boot.kernelModules = [ "ext4" "vfat" "btrfs" "xfs" "exfat" "ntfs3" ];
-  boot.consoleLogLevel = 3;
+  boot.consoleLogLevel = 0;
   boot.kernelParams = [
     "quiet"
     "splash"
-    "loglevel=3"
+    "rd.udev.log_level=3"
     "udev.log_level=3"
-    "rd.systemd.show_status=auto"
-    "systemd.show_status=auto"
+    "rd.systemd.show_status=false"
+    "systemd.show_status=false"
+    "plymouth.ignore-serial-consoles"
     "vt.global_cursor_default=0"
   ];
   boot.loader.grub.memtest86.enable = lib.mkForce false;

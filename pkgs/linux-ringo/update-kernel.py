@@ -377,7 +377,7 @@ def compute_recipe_hash(root: Path) -> str:
     if main_nix.is_file():
         recipe_files.append(main_nix)
     base_dir = root / "pkgs/linux-ringo"
-    for sub in ("c", "src", "patches"):
+    for sub in ("c", "tests", "patches"):
         sub_dir = base_dir / sub
         if not sub_dir.is_dir():
             continue
@@ -393,13 +393,24 @@ def compute_recipe_hash(root: Path) -> str:
     return h.hexdigest()
 
 
-def evaluate_kernel_store_paths(root: Path, *, runtime_only: bool = False) -> dict[str, list[str]]:
+def evaluate_kernel_store_paths(
+    root: Path,
+    *,
+    runtime_only: bool = False,
+    variant: str = "cpu",
+) -> dict[str, list[str]]:
     """Evaluate store paths for linux-ringo (outputs) and v4l2loopback-ringo in flake `root`."""
+    if variant == "cpu":
+        sel_k = "fl.packages.x86_64-linux.linux-ringo.passthru.cpu or fl.packages.x86_64-linux.linux-ringo"
+        sel_v = "fl.packages.x86_64-linux.v4l2loopback-ringo.passthru.cpu or fl.packages.x86_64-linux.v4l2loopback-ringo"
+    else:
+        sel_k = "fl.packages.x86_64-linux.linux-ringo"
+        sel_v = "fl.packages.x86_64-linux.v4l2loopback-ringo"
     expr = f"""
 let
   fl = builtins.getFlake "{root.resolve().as_posix()}";
-  k = fl.packages.x86_64-linux.linux-ringo;
-  v = fl.packages.x86_64-linux.v4l2loopback-ringo;
+  k = {sel_k};
+  v = {sel_v};
   wanted = {"[ \"out\" \"modules\" ]" if runtime_only else "k.outputs"};
 in {{
   linux-ringo = map (o: k.${{o}}.outPath) (builtins.filter (o: builtins.elem o wanted) k.outputs);
@@ -465,16 +476,8 @@ let
       problems.handlers.libguestfs.broken = "warn";
     }};
   }};
-  llvmPkgs = kPkgs.llvmPackages;
-  llvmStdenv = kPkgs.stdenvAdapters.overrideCC kPkgs.stdenv (
-    kPkgs.wrapCCWith {{
-      cc = llvmPkgs.clang-unwrapped;
-      bintools = llvmPkgs.bintools;
-    }}
-  );
   linuxRingo = kPkgs.callPackage {tmp_dir.as_posix()}/linux-ringo.nix {{
-    stdenv = llvmStdenv;
-    llvmPackages = llvmPkgs;
+    stdenv = kPkgs.stdenv;
   }};
   localPackages = {{
     linux-ringo = linuxRingo // {{
@@ -722,7 +725,11 @@ def cmd_recipe_hash(args: argparse.Namespace) -> int:
 
 def cmd_check_cache(args: argparse.Namespace) -> int:
     root = args.root.resolve()
-    paths_by_pkg = evaluate_kernel_store_paths(root, runtime_only=args.runtime_only)
+    paths_by_pkg = evaluate_kernel_store_paths(
+        root,
+        runtime_only=args.runtime_only,
+        variant=args.variant,
+    )
     result = check_cache_presence(
         paths_by_pkg,
         repo=args.repo,
@@ -733,7 +740,7 @@ def cmd_check_cache(args: argparse.Namespace) -> int:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
         status = "CACHED" if result["cached"] else "MISSING"
-        print(f"Kernel cache status ({args.repo}@{args.tag}): {status}")
+        print(f"Kernel cache status ({args.repo}@{args.tag}, variant={args.variant}): {status}")
         if result["missing"]:
             print("Missing store paths:")
             for sp in result["missing"]:
@@ -745,6 +752,18 @@ def cmd_build(args: argparse.Namespace) -> int:
     root = args.root.resolve()
     cores = args.cores if args.cores is not None else detect_adaptive_cores()
     max_jobs = args.max_jobs
+    if args.cpu:
+        targets = [
+            f"{root.as_posix()}#legacyPackages.x86_64-linux.linux-ringo-cpu^*",
+            f"{root.as_posix()}#legacyPackages.x86_64-linux.v4l2loopback-ringo-cpu",
+        ]
+        variant_label = "CPU (linux-ringo-cpu)"
+    else:
+        targets = [
+            f"{root.as_posix()}#packages.x86_64-linux.linux-ringo^*",
+            f"{root.as_posix()}#packages.x86_64-linux.v4l2loopback-ringo",
+        ]
+        variant_label = "default (packages.linux-ringo)"
     cmd = [
         "nix",
         "build",
@@ -754,10 +773,9 @@ def cmd_build(args: argparse.Namespace) -> int:
         str(max_jobs),
         "--cores",
         str(cores),
-        f"{root.as_posix()}#packages.x86_64-linux.linux-ringo^*",
-        f"{root.as_posix()}#packages.x86_64-linux.v4l2loopback-ringo",
+        *targets,
     ]
-    print(f"Building linux-ringo & v4l2loopback-ringo (--max-jobs {max_jobs} --cores {cores}) ...", flush=True)
+    print(f"Building {variant_label} & v4l2loopback (--max-jobs {max_jobs} --cores {cores}) ...", flush=True)
     proc = subprocess.run(cmd, cwd=str(root), check=False)
     if proc.returncode != 0:
         return proc.returncode
@@ -1017,6 +1035,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cache.add_argument("--repo", default=DEFAULT_CACHE_REPO)
     p_cache.add_argument("--tag", default=DEFAULT_CACHE_TAG)
     p_cache.add_argument("--runtime-only", action="store_true")
+    p_cache.add_argument("--variant", choices=["cpu", "default"], default="cpu")
     p_cache.add_argument("--allow-local-store", action="store_true")
     p_cache.add_argument("--json", action="store_true")
     p_cache.set_defaults(func=cmd_check_cache)
@@ -1024,6 +1043,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_build = sub.add_parser("build", help="Build linux-ringo & v4l2loopback-ringo with adaptive cores.")
     p_build.add_argument("--root", type=Path, default=Path("."))
     p_build.add_argument("--run-checks", action="store_true")
+    p_build.add_argument("--cpu", action="store_true", help="Build standard CPU GCC kernel variant instead of host default")
     p_build.add_argument("--max-jobs", type=int, default=1)
     p_build.add_argument("--cores", type=int, default=None)
     p_build.set_defaults(func=cmd_build)

@@ -1,7 +1,7 @@
 //! OpenCode JSONC config renderer (`opencode-render-config`).
 
 use crate::http_local::{request_http, split_http_url};
-use crate::model_config::{DEFAULT_MODEL_ID, ENPITSU_JA_ID, Q4_K_S_ID};
+use crate::model_config::{DEFAULT_MODEL_ID, ENPITSU_JA_ID, MUSE_GLIMMER_ID, Q4_K_S_ID};
 pub use crate::model_config::read_selected_model;
 use crate::paths::{expand_tilde, home_dir, xdg_config_home};
 use chrono::Local;
@@ -387,7 +387,7 @@ pub fn live_models_from_snapshot(
             if let Some(label) = m.get("label") {
                 obj.insert("name".to_string(), label.clone());
             }
-            if matches!(id, Q4_K_S_ID | ENPITSU_JA_ID)
+            if matches!(id, Q4_K_S_ID | ENPITSU_JA_ID | MUSE_GLIMMER_ID)
                 && let Some(context) = m.get("max_context").and_then(Value::as_u64).filter(|v| *v > 8)
                 && let Some(limit) = obj.get_mut("limit").and_then(Value::as_object_mut)
             {
@@ -841,12 +841,20 @@ mod tests {
                     "capabilities": {"input": ["text", "image"]}
                 }),
             ),
+            (
+                MUSE_GLIMMER_ID.to_owned(),
+                serde_json::json!({
+                    "limit": {"context": 262144, "input": 262136, "output": 16384},
+                    "capabilities": {"input": ["text", "image"]}
+                }),
+            ),
         ]);
         let snapshot = serde_json::json!({
             "current": ENPITSU_JA_ID,
             "models": [
                 {"id": Q4_K_S_ID, "installed": true, "max_context": 524288},
-                {"id": ENPITSU_JA_ID, "installed": true, "max_context": 524288}
+                {"id": ENPITSU_JA_ID, "installed": true, "max_context": 524288},
+                {"id": MUSE_GLIMMER_ID, "installed": true, "max_context": 393216}
             ]
         });
         let (models, current) = live_models_from_snapshot(&snapshot, &profiles).unwrap();
@@ -865,6 +873,14 @@ mod tests {
         );
         assert_eq!(
             models[ENPITSU_JA_ID]["capabilities"]["input"],
+            serde_json::json!(["text", "image"])
+        );
+        assert_eq!(
+            models[MUSE_GLIMMER_ID]["limit"],
+            serde_json::json!({"context": 393216, "input": 393208, "output": 16384})
+        );
+        assert_eq!(
+            models[MUSE_GLIMMER_ID]["capabilities"]["input"],
             serde_json::json!(["text", "image"])
         );
     }

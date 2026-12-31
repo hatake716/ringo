@@ -67,7 +67,7 @@ in
   # mount monitor の次の処理を待ち、systemd-binfmt → sysinit が約 1 秒止まる。
   systemd.targets.sysinit.wants = [ "proc-sys-fs-binfmt_misc.mount" ];
 
-  # Ringo 専用 Linux 7.4 カーネル v4 (7.4.0-ringo4: 非x86/レガシー切断・LZ4高速起動・tickless EDP省電力・数学最適化 Rust 8 サブシステム)。
+  # Ringo 専用 Linux 7.4 カーネル v4-gpucc (7.4.0-ringo4-gpucc: 非x86/レガシー切断・LZ4高速起動・tickless EDP省電力・純 C 7 サブシステム & gpucc ビルド対応)。
   boot.kernelPackages =
     pkgs.localPackages.linux-ringo.passthru.linuxPackages
       or (pkgs.linuxPackagesFor pkgs.localPackages.linux-ringo);
@@ -186,7 +186,7 @@ in
   ]
   ++ lib.optionals (gpuOn && gpuVendor == "nvidia") [
     # Wayland コンポジタ向け NVIDIA DRM KMS / フレームバッファ有効化。
-    # Ringo GPU-RS のバックエンド調停を proprietary へ設定し、nova-core / nouveau との PCI 競合を防止する。
+    # Ringo GPU バックエンド調停を proprietary へ設定し、nouveau との PCI 競合を防止する。
     "ringo_gpu.nvidia_backend=proprietary"
     "nvidia-drm.modeset=1"
     "nvidia-drm.fbdev=1"

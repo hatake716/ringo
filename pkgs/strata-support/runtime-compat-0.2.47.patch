@@ -25,10 +25,10 @@ index 3701ca8..5bb183b 100644
  
  
 diff --git a/terminal/serve/runconfig.py b/terminal/serve/runconfig.py
-index 045f7e6..ed0027f 100644
+index c6180ef..8a3af88 100644
 --- a/terminal/serve/runconfig.py
 +++ b/terminal/serve/runconfig.py
-@@ -42,6 +42,8 @@ EDITABLE = [
+@@ -44,6 +44,8 @@ EDITABLE = [
      ("open_browser", "bool", "Open the chat page in the browser when the model is ready"),
      ("vram_reserve_mib", ("arg", "--vram-reserve-mib"),
       "VRAM in MiB the engine leaves free for other programs (engine default 700)"),
@@ -37,7 +37,7 @@ index 045f7e6..ed0027f 100644
  ]
  SPEC = {k: kind for k, kind, _ in EDITABLE}
  
-@@ -112,6 +114,13 @@ def check(key: str, v, cfg: dict):
+@@ -114,6 +116,13 @@ def check(key: str, v, cfg: dict):
          return _number(key, v)
      if k == "arg":
          return _number(key, v, whole=True)
@@ -52,10 +52,10 @@ index 045f7e6..ed0027f 100644
      if rule == "num>=0":
          return float(_number(key, v))
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index 3cd97f7..dbacd1e 100644
+index f302f33..4110844 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
-@@ -254,6 +254,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
+@@ -264,6 +264,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
      hook_reason,
      hook_text,
      igpu_cards,
@@ -63,7 +63,7 @@ index 3cd97f7..dbacd1e 100644
      layer_split_of,
      layer_split_value,
      learned_profile_args,
-@@ -11020,6 +11021,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+@@ -13779,6 +13780,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
      ap.add_argument("--mcp-config", help="a JSON file with MCP servers in Claude Desktop's format ({\"mcpServers\": "
                                           "{...}}); the web app's chat can use their tools (also \"mcp_servers\" in "
                                           "the config)")
@@ -73,7 +73,7 @@ index 3cd97f7..dbacd1e 100644
      ap.add_argument("--lazy", action="store_true", help="start the API unloaded (the engine and the vision encoder start with the first request)")
      ap.add_argument("--api-monitor", action="store_true",
                      help="the API request monitor at /api-monitor: keeps the last 100 requests' prompts and answers in "
-@@ -11139,6 +11143,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+@@ -13902,6 +13906,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
              ap.error("--batch-groups conflicts with the saved engine args")
          cfg["args"] = [*cfg["args"], "--batch-groups", a.batch_groups]
      lift_reasoning_effort_arg(cfg)
@@ -82,7 +82,7 @@ index 3cd97f7..dbacd1e 100644
      if a.replicas is not None:
          cfg["replicas"] = a.replicas
      if a.split_serve is not None:
-@@ -11303,8 +11309,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+@@ -14087,8 +14093,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                  raise SystemExit(f"[strata] config {e}")
              print(f"[strata] layer split across GPUs {gpu_list(cfg)} ({split})", flush=True)
          elif not groups and len(gpu_list(cfg)) > 1:
@@ -93,7 +93,7 @@ index 3cd97f7..dbacd1e 100644
          # a relative "exe" is the config's cwd's: Windows' CreateProcess resolves "engine/strata.exe" against nothing
          # it is told about (WinError 2), so it is made absolute here
          if engine_component.is_reference(cfg["exe"]):      # "component:strata-engine": the engine package for this PC
-@@ -11600,6 +11606,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+@@ -14506,6 +14512,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
      svc.terminal_topology_mode = ("replicas (configured)" if a.engine == "strata" and groups
                                    else "split serve (configured)" if a.engine == "strata" and split
                                    else "layer split (configured)" if a.engine == "strata" and layer_split_of(cfg)
@@ -102,7 +102,7 @@ index 3cd97f7..dbacd1e 100644
      svc.terminal_configured_split = (layer_split_value(cfg) if a.engine == "strata" and layer_split_of(cfg)
                                       else None)
 diff --git a/terminal/serve/server_parts/engines.py b/terminal/serve/server_parts/engines.py
-index 9f2b99b..32f0527 100644
+index 27fdc98..6b72810 100644
 --- a/terminal/serve/server_parts/engines.py
 +++ b/terminal/serve/server_parts/engines.py
 @@ -18,6 +18,7 @@ from typing import Iterator, Protocol
@@ -113,7 +113,7 @@ index 9f2b99b..32f0527 100644
  
  from serve.server_parts.base import ENGINE_SILENCE_S
  
-@@ -796,13 +797,26 @@ def layer_split_value(cfg: dict) -> str:
+@@ -834,14 +835,26 @@ def layer_split_value(cfg: dict) -> str:
      return ",".join(str(x) for x in vals)
  
  
@@ -130,21 +130,22 @@ index 9f2b99b..32f0527 100644
 +
  def layer_split_of(cfg: dict) -> bool:
 -    """Several GPUs in the config are a layer split, unless the args put the later card(s) to another use: with
--    --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665).
+-    --peer-device / --hy4-peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665).
 +    """Several GPUs imply a layer split unless an expert tier uses them. An explicit split keeps spare helpers.
-     NemoChonk (ncx) never uses --layer-split (#10329)."""
-     if str(cfg.get("arch") or "").lower() == "nemochonk":
+     NemoChonk (ncx), Muse-Glimmer, and Hy4.1-Flash never use --layer-split (#10329)."""
+     if str(cfg.get("arch") or "").lower() in ("nemochonk", "muse-glimmer", "hy4-flash"):
          return False
--    return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
+-    args = cfg.get("args") or ()
+-    return len(gpu_list(cfg)) > 1 and "--peer-device" not in args and "--hy4-peer-device" not in args
 +    args = user_args.merge(cfg.get("args", []), cfg.get("user_args", []))
-+    if len(gpu_list(cfg)) < 2 or "--peer-device" in args:
++    if len(gpu_list(cfg)) < 2 or "--peer-device" in args or "--hy4-peer-device" in args:
 +        return False
 +    return "--layer-split" in args or not helper_expert_caches_of(cfg)
  
  
  def own_path_context_warning(cfg: dict, args: list, vram_mib: float | None) -> str | None:
 diff --git a/terminal/serve/test_mcp.py b/terminal/serve/test_mcp.py
-index efbd20c..86481b4 100644
+index fc5a398..52a8a12 100644
 --- a/terminal/serve/test_mcp.py
 +++ b/terminal/serve/test_mcp.py
 @@ -306,6 +306,18 @@ class Config(unittest.TestCase):
@@ -193,19 +194,19 @@ index 2e624e9..5930855 100644
  
  class Http(unittest.TestCase):
 diff --git a/terminal/serve/test_server.py b/terminal/serve/test_server.py
-index 5304f41..4eb3dc9 100644
+index 66c4db4..37f83ed 100644
 --- a/terminal/serve/test_server.py
 +++ b/terminal/serve/test_server.py
-@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+@@ -25,7 +25,7 @@ from serve.fifo_lock import FifoLock  # noqa: E402
  from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
  from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
                            PP_DONE_TAIL, Service,
--                          StrataEngine, Vision, api_key_of, engine_args, key_matches, layer_split_value, prompt_progress,
-+                          StrataEngine, Vision, api_key_of, engine_args, key_matches, layer_split_of, layer_split_value, prompt_progress,
+-                          StrataEngine, Vision, api_key_of, engine_args, key_matches, layer_split_value, max_tokens_from_config, prompt_progress,
++                          StrataEngine, Vision, api_key_of, engine_args, key_matches, layer_split_of, layer_split_value, max_tokens_from_config, prompt_progress,
                            prompt_tokens_seen,
                            request_stats, request_timings, serve, start_failure_hint)
  from types import SimpleNamespace  # noqa: E402
-@@ -3169,6 +3169,42 @@ class PeerDevice(unittest.TestCase):
+@@ -3444,6 +3444,42 @@ class PeerDevice(unittest.TestCase):
          self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0,1")
  
  

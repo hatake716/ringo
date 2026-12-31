@@ -714,7 +714,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "strata-agent"
-version = "0.2.37"
+version = "0.2.47"
 dependencies = [
  "libc",
  "regex",
@@ -725,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "strata-cli"
-version = "0.2.37"
+version = "0.2.47"
 dependencies = [
  "chrono",
  "libc",

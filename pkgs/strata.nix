@@ -1,4 +1,4 @@
-# Desktop and user-service integration for locally installed Strata Qwen4 models.
+# Desktop and user-service integration for locally installed Strata Qwen4 / Muse-Glimmer models.
 { pkgs, lib, ... }:
 
 let
@@ -156,7 +156,7 @@ pkgs.symlinkJoin {
   '';
   passthru = { inherit runtime agent browserMcp playwrightMcp server setup command service webAssets webLauncher source opencodeRenderConfig; };
   meta = {
-    description = "Strata local AI server (Qwen4-35B-A3B AMD ROCm HIP) and Rust CLI";
+    description = "Strata local AI server (Qwen4-35B-A3B & Muse-Glimmer-1.5-30B AMD ROCm HIP) and Rust CLI";
     homepage = "https://github.com/Niko1221/Strata";
     platforms = [ "x86_64-linux" ];
     mainProgram = "strata";

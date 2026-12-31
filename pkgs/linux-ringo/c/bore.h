@@ -11,12 +11,11 @@ struct rq;
 struct sched_class;
 
 #define SCHED_BORE_AUTHOR   "Masahito Suzuki"
-#define SCHED_BORE_PROGNAME "Ringo BORE-RS CPU Scheduler"
-#define SCHED_BORE_VERSION  "7.2.0-ringo4"
+#define SCHED_BORE_PROGNAME "Ringo BORE-C CPU Scheduler"
+#define SCHED_BORE_VERSION  "7.2.0-ringo4-gpucc"
 
 /*
- * Constants exposed cleanly to Rust via bindgen (macros with casts/shifts
- * can otherwise be skipped by bindgen).
+ * Constants used by BORE-C scheduler hooks and FFI helpers.
  */
 enum bore_consts {
 	BORE_PF_KTHREAD		= PF_KTHREAD,

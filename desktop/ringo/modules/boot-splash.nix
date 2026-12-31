@@ -134,12 +134,26 @@ in
     fi
   '';
 
-  boot.consoleLogLevel = 3;
+  # Suppress kernel printk output (including KERN_CRIT such as amdgpu Overdrive
+  # notices that can fire before plymouth-start and break fbcon deferred takeover).
+  # Kernel panics still print via console_verbose()/drm_panic, and all messages
+  # remain in dmesg / journalctl.
+  boot.consoleLogLevel = 0;
   boot.kernelParams = [
     "quiet"
+    "rd.udev.log_level=3"
     "udev.log_level=3"
-    "rd.systemd.show_status=auto"
-    "systemd.show_status=auto"
+    "rd.systemd.show_status=false"
+    "systemd.show_status=false"
+    "plymouth.ignore-serial-consoles"
     "vt.global_cursor_default=0"
   ];
+
+  # Prevent libvirt-guests from writing to /dev/console over Plymouth or tuigreet.
+  systemd.services.libvirt-guests = lib.mkIf config.virtualisation.libvirtd.enable {
+    serviceConfig = {
+      StandardOutput = lib.mkForce "journal";
+      StandardError = lib.mkForce "journal";
+    };
+  };
 }

@@ -25,22 +25,28 @@ ACCENT_HEX_RE = re.compile(r'^#[0-9a-fA-F]{6}$')
 
 QWEN4_Q4_K_S = "qwen4_q4_k_s"
 QWEN4_ENPITSU_JA = "qwen4_enpitsu_ja"
+MUSE_GLIMMER_IQ3_S = "muse_glimmer_iq3_s"
 QWEN4_GGUF_MODELS = {
     QWEN4_Q4_K_S: ("qwen4-35b-a3b-gsq-rco-q4_k_s", "trunk40-GSQ-RCO-Q4_K_S.gguf", 20_437_597_504),
     QWEN4_ENPITSU_JA: ("qwen4-35b-a3b-enpitsu-ja-v2.1", "trunk40-Enpitsu-JA-v2.1-Q4_K_M.gguf", 23_498_153_120),
+}
+MUSE_GLIMMER_GGUF_MODELS = {
+    MUSE_GLIMMER_IQ3_S: ("glimmer-gsq-rco-iq3_s", "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf", 13_442_362_880),
 }
 QWEN4_PLE = {"Qwen4-35B-A3B-PLE-Q4.gguf": 11_520_226_288,
              "Qwen4-35B-A3B-PLE-Q8_0.gguf": 21_760_423_792}
 MODELS = {
     QWEN4_Q4_K_S: "Qwen4-35B-A3B GSQ-RCO-Q4_K_S",
     QWEN4_ENPITSU_JA: "Qwen4-35B-A3B Enpitsu-JA v2.1",
+    MUSE_GLIMMER_IQ3_S: "Meta Muse-Glimmer 1.5 30B GSQ-RCO-IQ3_S",
 }
 # Startup fallback order for a missing, malformed or retired saved selection.
-FALLBACK_ORDER = (QWEN4_Q4_K_S, QWEN4_ENPITSU_JA)
+FALLBACK_ORDER = (QWEN4_Q4_K_S, QWEN4_ENPITSU_JA, MUSE_GLIMMER_IQ3_S)
 # Keep setup's official family/model filename and advertised model_name.
 MODEL_CONFIGS = {
     QWEN4_Q4_K_S: "strata-qwen4-35b-a3b-gsq-rco-q4_k_s.json",
     QWEN4_ENPITSU_JA: "strata-qwen4-35b-a3b-enpitsu-ja.json",
+    MUSE_GLIMMER_IQ3_S: "strata-glimmer-gsq-rco-iq3_s.json",
 }
 # Upstream also accepts this Anthropic alias when its base URL ends in /v1.
 # Count it before forwarding: upstream normalizes it inside its POST handler.
@@ -54,12 +60,18 @@ MODEL_FIELDS = (
     "codex_thread_titles", "codex_compaction_cache", "config_path", "shared_path", "shared",
     "conv_log", "vram_reserve", "prompts", "model_arch", "answer_room",
     "requested_slots", "max_queue", "queue_timeout_s",
-    "family", "hy4", "inkling", "parser_cls", "_force_text", "reasoning_budget_configured",
-    "glm_clear_thinking", "reasoning_effort_lock",
+    "family", "hy4", "inkling", "ling32", "nemochonk", "muse", "dsv41",
+    "parser_cls", "think_open", "think_end", "wrap_up", "_force_text",
+    "_engine_shape", "_component_exe_ref", "_launcher_archs",
+    "reasoning_budget_configured", "glm_clear_thinking", "reasoning_effort_lock",
     "idle_unload_s",
 )
-OPTIONAL_MODEL_FIELDS = frozenset(("family", "hy4", "inkling", "parser_cls", "_force_text", "reasoning_budget_configured",
-                                  "glm_clear_thinking", "reasoning_effort_lock", "idle_unload_s"))
+OPTIONAL_MODEL_FIELDS = frozenset((
+    "family", "hy4", "inkling", "ling32", "nemochonk", "muse", "dsv41",
+    "parser_cls", "think_open", "think_end", "wrap_up", "_force_text",
+    "_engine_shape", "_component_exe_ref", "_launcher_archs",
+    "reasoning_budget_configured", "glm_clear_thinking", "reasoning_effort_lock", "idle_unload_s",
+))
 
 
 class SwitchError(Exception):
@@ -182,6 +194,24 @@ def validate_qwen4_gguf(model, cfg, args, resolve):
     _validate_qwen4_ple(model_name, resolve(args[args.index("--ple-gguf") + 1]))
 
 
+def validate_glimmer_gguf(model, cfg, args, resolve):
+    model_name, gguf_name, gguf_bytes = MUSE_GLIMMER_GGUF_MODELS[model]
+    if cfg.get("arch") != "muse-glimmer" or cfg.get("model_name") != model_name or Path(cfg["exe"]).name != "strata-glimmer":
+        raise ValueError(f"Muse-Glimmer {model_name} requires strata-glimmer engine, arch muse-glimmer, and model name")
+    if args.count("--model") != 1:
+        raise ValueError(f"Muse-Glimmer {model_name} requires --model")
+    main_gguf = resolve(args[args.index("--model") + 1])
+    if main_gguf.name != gguf_name or main_gguf.stat().st_size != gguf_bytes:
+        raise ValueError(f"Muse-Glimmer {model_name} GGUF asset is incomplete or unexpected: {main_gguf.name}")
+    _check_magic_header(main_gguf, b"GGUF", f"Muse-Glimmer {model_name} GGUF has an invalid header: {main_gguf.name}")
+    for flag in ("--draft", "--mmproj"):
+        if flag in args:
+            companion = resolve(args[args.index(flag) + 1])
+            if not companion.is_file() or companion.stat().st_size == 0:
+                raise ValueError(f"Muse-Glimmer {model_name} {flag} asset is missing or empty: {companion.name}")
+            _check_magic_header(companion, b"GGUF", f"Muse-Glimmer {model_name} {flag} has an invalid header: {companion.name}")
+
+
 def read_config(source, model):
     path = config_path(source, model)
     try:
@@ -202,7 +232,10 @@ def read_config(source, model):
         if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or
                                     not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("engine_ready_s must be a finite positive number")
-        validate_qwen4_gguf(model, cfg, args, resolve)
+        if model in MUSE_GLIMMER_GGUF_MODELS:
+            validate_glimmer_gguf(model, cfg, args, resolve)
+        else:
+            validate_qwen4_gguf(model, cfg, args, resolve)
         required.extend((tokenizer / "chat_template.jinja", tokenizer / "tokenizer.json"))
         prepared = []
         for option in ("--pack", "--native", "--ple-gguf", "--mtp"):
@@ -312,7 +345,7 @@ def runtime_policy(cfg):
     requested = cfg.get("parallel")
     if requested is None:
         args = cfg.get("args", [])
-        requested = next((int(args[args.index(flag) + 1]) for flag in ("--batch", "--slots")
+        requested = next((int(args[args.index(flag) + 1]) for flag in ("--batch", "--slots", "--parallel")
                           if flag in args), 1)
     if isinstance(requested, bool) or not isinstance(requested, int) or not 1 <= requested <= 1024:
         raise ValueError("parallel must be an integer in 1..1024")
@@ -331,8 +364,13 @@ def runtime_policy(cfg):
 
 def model_fields(service):
     # Optional fields allow the retained Qwen configurations to work with
-    # older upstream checkouts while DeepSeek requires the new family API.
-    defaults = {"reasoning_budget_configured": False, "idle_unload_s": 0, "inkling": False, "hy4": False}
+    # older upstream checkouts while newer families keep isolated fields.
+    defaults = {
+        "reasoning_budget_configured": False, "idle_unload_s": 0,
+        "inkling": False, "hy4": False, "ling32": False, "nemochonk": False, "muse": False, "dsv41": False,
+        "think_open": "<think>", "think_end": "</think>", "wrap_up": None,
+        "_engine_shape": None, "_component_exe_ref": None, "_launcher_archs": None,
+    }
     return {field: (getattr(service, field, defaults.get(field))
                     if field in OPTIONAL_MODEL_FIELDS else getattr(service, field)) for field in MODEL_FIELDS}
 
@@ -352,16 +390,24 @@ def sync_frontend_family(service):
 
 
 def configure_runtime_family(fresh, active, cfg, namespace=None):
-    fresh.model_arch = cfg.get("arch") or "qwen4exp"
+    arch = cfg.get("arch") or "qwen4exp"
+    fresh.model_arch = arch
     fresh.reasoning_budget_configured = cfg.get("reasoning_budget_tokens") is not None
     setter = getattr(fresh, "set_family", None)
     if callable(setter):
         try:
-            setter("qwen4" if cfg.get("arch") == "qwen4exp_q4_lite" else None)
+            if arch == "qwen4exp_q4_lite":
+                setter("qwen4")
+            elif arch == "muse-glimmer":
+                setter("muse")
+            else:
+                setter(None)
         finally:
             # set_family also changes the frontend module's effort table. The
             # target is still provisional until selection persistence succeeds.
             sync_frontend_family(active)
+    if arch == "muse-glimmer" and namespace and "muse_dialect" in namespace:
+        fresh._force_text = namespace["muse_dialect"].force_text
 
 
 def build_runtime(namespace, service, path, cfg, controller):
@@ -373,6 +419,7 @@ def build_runtime(namespace, service, path, cfg, controller):
     if isinstance(service.engine, ns["MockEngine"]):
         engine = ns["MockEngine"](tok, "Model switch mock reply.", max_context=service.engine.max_context)
         engine.inkling_engine = False
+        engine.muse_engine = (cfg.get("arch") == "muse-glimmer")
         fresh = ns["Service"](engine, tok, template, model_name=cfg["model_name"])
         fresh.config_path = str(path)
         configure_runtime_family(fresh, service, cfg, ns)
@@ -415,10 +462,11 @@ def build_runtime(namespace, service, path, cfg, controller):
         configure_runtime_family(fresh, service, cfg, ns)
         fresh.set_aliases(cfg.get("aliases"))
         qwen4 = cfg.get("arch") == "qwen4exp_q4_lite"
+        muse = cfg.get("arch") == "muse-glimmer"
         effort_level = cfg.get("reasoning_effort")
         if qwen4 and effort_level is None:
             effort_level = ns["qwen4_kind"].effort_default(cfg)
-        effort_options = {"qwen4": True} if qwen4 else {}
+        effort_options = {"qwen4": True} if qwen4 else {"muse": True} if muse else {}
         if effort_level is not None:
             defaults = ns["clean_shared_defaults"]({"reasoning_effort": effort_level}, **effort_options)
             fresh.config_effort = defaults.get("reasoning_effort")
@@ -553,7 +601,8 @@ class ModelController:
                 model_name = cfg.get("model_name")
                 args = list(cfg.get("args", [])) + list(cfg.get("user_args", []))
                 max_context = next((int(value) for flag, value in reversed(list(zip(args, args[1:])))
-                                    if flag in ("--max-context", "--max-ctx") and isinstance(value, str) and value.isdecimal()), None)
+                                    if flag in ("--max-context", "--max-ctx", "--ctx", "--capacity")
+                                    and isinstance(value, str) and value.isdecimal()), None)
             except SwitchError as error:
                 installed, reason, model_name, max_context = False, str(error), None, None
             catalog.append({"id": model, "label": label, "installed": installed, "reason": reason,

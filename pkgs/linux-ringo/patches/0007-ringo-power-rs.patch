@@ -32,12 +32,12 @@ diff --git a/drivers/cpuidle/Kconfig b/drivers/cpuidle/Kconfig
  	  to use.  Say Y here if you are not happy with the alternatives.
 +
 +config RINGO_POWER_RS
-+	bool "Ringo POWER-RS unified BORE/GPU cpuidle & pstate coordinator"
-+	depends on RUST && CPU_IDLE
++	bool "Ringo POWER-C unified BORE/GPU cpuidle & pstate coordinator"
++	depends on CPU_IDLE
 +	default y
 +	help
-+	  Registers the `ringo_teo` cpuidle governor and coordinates BORE-RS
-+	  and GPU-RS interactive bursts with shallow C-state latency clamping
++	  Registers the `ringo_teo` cpuidle governor and coordinates BORE
++	  and GPU interactive bursts with shallow C-state latency clamping
 +	  and amd-pstate performance floors.
  
  config CPU_IDLE_GOV_HALTPOLL
@@ -45,23 +45,11 @@ diff --git a/drivers/cpuidle/Kconfig b/drivers/cpuidle/Kconfig
 diff --git a/drivers/cpuidle/governors/Makefile b/drivers/cpuidle/governors/Makefile
 --- a/drivers/cpuidle/governors/Makefile
 +++ b/drivers/cpuidle/governors/Makefile
-@@ -7,3 +7,5 @@
+@@ -7,3 +7,4 @@
  obj-$(CONFIG_CPU_IDLE_GOV_MENU) += menu.o
  obj-$(CONFIG_CPU_IDLE_GOV_TEO) += teo.o
  obj-$(CONFIG_CPU_IDLE_GOV_HALTPOLL) += haltpoll.o
-+RINGO_CROSS_LTO_ringo_power_rs := y
-+obj-$(CONFIG_RINGO_POWER_RS) += ringo_power_ffi.o ringo_power_rs.o
-diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
---- a/rust/bindings/bindings_helper.h
-+++ b/rust/bindings/bindings_helper.h
-@@ -187,3 +187,7 @@
- #if defined(CONFIG_RINGO_ZRAM_RS)
- #include <linux/ringo_zram.h>
- #endif
-+
-+#if defined(CONFIG_RINGO_POWER_RS)
-+#include <linux/ringo_power.h>
-+#endif
++obj-$(CONFIG_RINGO_POWER_RS) += ringo_power_ffi.o ringo_power_c.o
 diff --git a/drivers/cpufreq/intel_pstate.c b/drivers/cpufreq/intel_pstate.c
 --- a/drivers/cpufreq/intel_pstate.c
 +++ b/drivers/cpufreq/intel_pstate.c

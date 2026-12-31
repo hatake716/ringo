@@ -4,7 +4,7 @@
 
 #include <linux/types.h>
 
-#define RINGO_POWER_VERSION		"3.0.0-ringo4"
+#define RINGO_POWER_VERSION		"3.0.0-ringo4-gpucc"
 #define RINGO_POWER_MAX_CSTATES		10
 #define RINGO_CSTATE_FLAG_DISABLED	(1U << 0)
 #define RINGO_CSTATE_FLAG_POLLING	(1U << 1)

@@ -520,6 +520,8 @@ impl RnixRuntime {
                 LocalBwrapConfig {
                     concurrent_builds: config.max_jobs.max(1),
                     mount_kvm: false,
+                    allow_rocm_gpu: config.system_features.iter().any(|f| f == "rocm-gpu"),
+                    sandbox_paths: config.sandbox_paths.clone(),
                     local_store_dir: Some(config.store_dir.clone()),
                     keep_failed: config.keep_failed,
                     direct_local_outputs: !use_daemon,

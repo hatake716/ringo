@@ -8,6 +8,8 @@
   extraPackages ? { },
   crane ? null,
   kernelPkgs ? null,
+  useGpuccKernel ? false,
+  gpucc ? null,
 }:
 
 let
@@ -59,26 +61,93 @@ let
   };
 
   effectiveKernelPkgs = if kernelPkgs != null then kernelPkgs else pkgs;
-  llvmKernelPackages = effectiveKernelPkgs.llvmPackages;
-  llvmKernelStdenv = effectiveKernelPkgs.stdenvAdapters.overrideCC effectiveKernelPkgs.stdenv (
-    effectiveKernelPkgs.wrapCCWith {
-      cc = llvmKernelPackages.clang-unwrapped;
-      bintools = llvmKernelPackages.bintools;
+  useGpucc = useGpuccKernel && gpucc != null;
+  linuxRingoCpuDrv = effectiveKernelPkgs.callPackage ./linux-ringo.nix {
+    stdenv = effectiveKernelPkgs.stdenv;
+  };
+  linuxRingoGpuccDrv = effectiveKernelPkgs.callPackage ./linux-ringo.nix {
+    stdenv = effectiveKernelPkgs.stdenv;
+    useGpucc = true;
+    inherit gpucc;
+  };
+  linuxRingoDrv = if useGpucc then linuxRingoGpuccDrv else linuxRingoCpuDrv;
+  linuxRingoDevDrv = effectiveKernelPkgs.callPackage ./linux-ringo.nix (
+    {
+      stdenv = effectiveKernelPkgs.stdenv;
+      fastDevBuild = true;
+    }
+    // pkgs.lib.optionalAttrs useGpucc {
+      useGpucc = true;
+      inherit gpucc;
     }
   );
-  linuxRingoDrv = effectiveKernelPkgs.callPackage ./linux-ringo.nix {
-    stdenv = llvmKernelStdenv;
-    llvmPackages = llvmKernelPackages;
-  };
-  linuxRingoDevDrv = effectiveKernelPkgs.callPackage ./linux-ringo.nix {
-    stdenv = llvmKernelStdenv;
-    llvmPackages = llvmKernelPackages;
-    fastDevBuild = true;
+  mkLinuxPackages = isGpucc: drv:
+    let
+      base = effectiveKernelPkgs.linuxPackagesFor drv;
+    in
+    if isGpucc then
+      base.extend (_: lpPrev: {
+        v4l2loopback = lpPrev.v4l2loopback.overrideAttrs (old: {
+          # Keep `gpucc` out of nativeBuildInputs so its freestanding `$out/include` does not
+          # shadow glibc headers during host/utils compilation (`--gpucc-dir` references `${gpucc}/bin`).
+          nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
+            effectiveKernelPkgs.python3
+            effectiveKernelPkgs.kmod
+          ];
+          requiredSystemFeatures = (old.requiredSystemFeatures or [ ]) ++ [ "rocm-gpu" ];
+          buildPhase = ''
+            runHook preBuild
+            python3 ${./linux-ringo/build-gpucc.py} --nix-extmod \
+              --kdir "${drv.dev}/lib/modules/${drv.modDirVersion}/build" \
+              --extmod-dir "$PWD" \
+              --work-dir "$NIX_BUILD_TOP/gpucc-extmod-work" \
+              --gpucc-dir "${gpucc}/bin" \
+              --jobs "$NIX_BUILD_CORES" \
+              -- "''${makeFlags[@]}"
+            make utils
+            runHook postBuild
+          '';
+          preInstall = (old.preInstall or "") + ''
+            real_cc=""
+            new_make_flags=()
+            for flag in "''${makeFlags[@]}"; do
+              case "$flag" in
+                CC=*) real_cc="''${flag#CC=}" ;;
+                *) new_make_flags+=("$flag") ;;
+              esac
+            done
+            if [ -n "$real_cc" ]; then
+              export GPUCC_REAL_CC="$real_cc"
+            else
+              export GPUCC_REAL_CC="$(command -v gcc || command -v cc)"
+            fi
+            export GPUCC_NIX_MODE=1
+            export GPUCC_EMPTY_STUB_O="$NIX_BUILD_TOP/gpucc-extmod-work/empty_stub.o"
+            export GPUCC_MANIFEST_PATH="$NIX_BUILD_TOP/gpucc-extmod-work/install_manifest.jsonl"
+            export GPUCC_CAPTURE_BASE="$PWD"
+            export GPUCC_SRCTREE="${drv.dev}/lib/modules/${drv.modDirVersion}/source"
+            export GPUCC_LINK_MODE=1
+            new_make_flags+=("CC=$NIX_BUILD_TOP/gpucc-extmod-work/capture_cc.sh")
+            makeFlags=("''${new_make_flags[@]}")
+          '';
+        });
+      })
+    else
+      base;
+  linuxRingoCpu = linuxRingoCpuDrv // {
+    passthru = (linuxRingoCpuDrv.passthru or { }) // {
+      linuxPackages = mkLinuxPackages false linuxRingoCpuDrv;
+      useGpucc = false;
+    };
   };
   linuxRingo = linuxRingoDrv // {
     passthru = (linuxRingoDrv.passthru or { }) // {
       dev = linuxRingoDevDrv;
-      linuxPackages = effectiveKernelPkgs.linuxPackagesFor linuxRingoDrv;
+      linuxPackages = mkLinuxPackages useGpucc linuxRingoDrv;
+      cpu = linuxRingoCpu;
+      inherit useGpucc;
+    } // pkgs.lib.optionalAttrs useGpucc {
+      inherit gpucc;
     };
   };
 

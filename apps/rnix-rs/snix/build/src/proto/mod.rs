@@ -156,6 +156,7 @@ impl From<crate::buildservice::BuildRequest> for BuildRequest {
                     BuildConstraints::NetworkAccess => constraints.network_access = true,
                 }
             }
+            constraints.available_ro_paths.sort();
             Some(constraints)
         };
         Self {

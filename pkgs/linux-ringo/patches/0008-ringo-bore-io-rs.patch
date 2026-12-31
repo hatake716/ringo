@@ -7,11 +7,11 @@ diff --git a/block/Kconfig.iosched b/block/Kconfig.iosched
  	  MQ version of the deadline IO scheduler.
 +
 +config IOSCHED_BORE_RS
-+	bool "Ringo BORE-IO Rust 5-domain NVMe I/O scheduler"
-+	depends on RUST && BLOCK
++	bool "Ringo BORE-IO pure C 5-domain NVMe I/O scheduler"
++	depends on BLOCK
 +	default y
 +	help
-+	  Enables the `bore-io` blk-mq I/O scheduler backed by pure Rust
++	  Enables the `bore-io` blk-mq I/O scheduler backed by pure C
 +	  5-domain BORE classification, lzcnt latency histograms, and adaptive
 +	  p99 queue-depth throttling.
  
@@ -20,23 +20,10 @@ diff --git a/block/Kconfig.iosched b/block/Kconfig.iosched
 diff --git a/block/Makefile b/block/Makefile
 --- a/block/Makefile
 +++ b/block/Makefile
-@@ -25,6 +25,8 @@
+@@ -25,5 +25,6 @@
  obj-$(CONFIG_BLK_CGROUP_IOCOST)	+= blk-iocost.o
  obj-$(CONFIG_MQ_IOSCHED_DEADLINE)	+= mq-deadline.o
  obj-$(CONFIG_MQ_IOSCHED_KYBER)	+= kyber-iosched.o
-+RINGO_CROSS_LTO_bore_io_rs	:= y
-+obj-$(CONFIG_IOSCHED_BORE_RS)	+= bore_io_ffi.o bore_io_rs.o
++obj-$(CONFIG_IOSCHED_BORE_RS)	+= bore_io_ffi.o bore_io_c.o
  bfq-y				:= bfq-iosched.o bfq-wf2q.o bfq-cgroup.o
  obj-$(CONFIG_IOSCHED_BFQ)	+= bfq.o
- 
-diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
---- a/rust/bindings/bindings_helper.h
-+++ b/rust/bindings/bindings_helper.h
-@@ -191,3 +191,7 @@
- #if defined(CONFIG_RINGO_POWER_RS)
- #include <linux/ringo_power.h>
- #endif
-+
-+#if defined(CONFIG_IOSCHED_BORE_RS)
-+#include <linux/ringo_io.h>
-+#endif

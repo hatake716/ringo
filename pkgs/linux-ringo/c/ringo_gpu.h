@@ -4,8 +4,8 @@
 
 #include <linux/types.h>
 
-#define RINGO_GPU_VERSION	"4.0.0-ringo4"
-#define RINGO_GPU_PROGNAME	"Ringo GPU-RS Hybrid Driver & Continuous BORE-GPU Scheduler"
+#define RINGO_GPU_VERSION	"4.0.0-ringo4-gpucc"
+#define RINGO_GPU_PROGNAME	"Ringo GPU-C Hybrid Driver & Continuous BORE-GPU Scheduler"
 
 /*
  * Probe arbitration outcomes (must match `ProbeDecision` in ringo_gpu_core.rs).

@@ -56,6 +56,7 @@ fn make_zero_ram_local_setup(
                 local_store_dir: Some(local_store_dir),
                 keep_failed: false,
                 direct_local_outputs: true,
+                ..Default::default()
             },
         ))
         .unwrap()
@@ -379,6 +380,7 @@ async fn daemon_propagates_failing_and_missing_output_builds() {
                 local_store_dir: Some(local_store.store_dir().to_path_buf()),
                 keep_failed: false,
                 direct_local_outputs: true,
+                ..Default::default()
             },
         )
         .await

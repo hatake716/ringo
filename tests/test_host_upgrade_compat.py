@@ -40,6 +40,7 @@ def eval_thin_host_summary(host_dir: Path, ringo_path: Path, config_name: str = 
     in {
       failedAssertions = map (a: a.message) (builtins.filter (a: !a.assertion) cfg.assertions);
       kernelModDirVersion = cfg.boot.kernelPackages.kernel.modDirVersion;
+      kernelUseGpucc = cfg.boot.kernelPackages.kernel.passthru.useGpucc or false;
       nixPackageName = cfg.nix.package.pname or cfg.nix.package.name;
       systemdBoot = cfg.boot.loader.systemd-boot.enable;
       grubEnable = cfg.boot.loader.grub.enable;
@@ -81,6 +82,7 @@ class HostUpgradeCompatTests(unittest.TestCase):
             s10 = eval_thin_host_summary(d10, REPO_ROOT, "ringo")
             self.assertEqual(s10["failedAssertions"], [])
             self.assertEqual(s10["kernelModDirVersion"], expected_kernel)
+            self.assertFalse(s10["kernelUseGpucc"])
             self.assertEqual(s10["nixPackageName"], "rnix")
             self.assertEqual(s10["normalUsers"], ["legacyuser"])
             self.assertTrue(s10["systemdBoot"])
@@ -109,6 +111,7 @@ class HostUpgradeCompatTests(unittest.TestCase):
             s_dual = eval_thin_host_summary(d_dual, REPO_ROOT, "ringo", locked_offline=True)
             self.assertEqual(s_dual["failedAssertions"], [])
             self.assertEqual(s_dual["kernelModDirVersion"], expected_kernel)
+            self.assertFalse(s_dual["kernelUseGpucc"])
             self.assertEqual(s_dual["nixPackageName"], "rnix")
             self.assertEqual(s_dual["normalUsers"], ["taro"])
             self.assertNotIn("takeshi", s_dual["normalUsers"])
@@ -125,6 +128,7 @@ class HostUpgradeCompatTests(unittest.TestCase):
             s_bios = eval_thin_host_summary(d_bios, REPO_ROOT, "ringo")
             self.assertEqual(s_bios["failedAssertions"], [])
             self.assertEqual(s_bios["kernelModDirVersion"], expected_kernel)
+            self.assertFalse(s_bios["kernelUseGpucc"])
             self.assertEqual(s_bios["nixPackageName"], "rnix")
             self.assertEqual(sorted(s_bios["normalUsers"]), ["alice", "sysadmin"])
             self.assertTrue(s_bios["grubEnable"])
@@ -138,6 +142,7 @@ class HostUpgradeCompatTests(unittest.TestCase):
             s_sp = eval_thin_host_summary(d_sp, REPO_ROOT, "ringo-sp")
             self.assertEqual(s_sp["failedAssertions"], [])
             self.assertEqual(s_sp["kernelModDirVersion"], expected_kernel)
+            self.assertFalse(s_sp["kernelUseGpucc"])
             self.assertEqual(s_sp["nixPackageName"], "rnix")
             self.assertEqual(s_sp["normalUsers"], ["builder"])
             self.assertTrue(s_sp["spModeEnabled"])
@@ -159,6 +164,7 @@ class HostUpgradeCompatTests(unittest.TestCase):
                 check=True,
             )
             self.assertFalse((export_dir / "local-dev.nix").exists())
+            self.assertFalse((export_dir / "local-gpucc").exists())
             self.assertFalse((export_dir / "sp-mode-overrides.json").exists())
             self.assertTrue((export_dir / "flake.nix").is_file())
             self.assertTrue((export_dir / "lib" / "mk-host.nix").is_file())
@@ -173,6 +179,7 @@ class HostUpgradeCompatTests(unittest.TestCase):
             s = eval_thin_host_summary(thin_default, export_dir, "ringo")
             self.assertEqual(s["failedAssertions"], [])
             self.assertEqual(s["kernelModDirVersion"], expected_kernel_mod_dir_version())
+            self.assertFalse(s["kernelUseGpucc"])
             self.assertEqual(s["nixPackageName"], "rnix")
             self.assertEqual(s["normalUsers"], ["ringo"])
 

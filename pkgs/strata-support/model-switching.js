@@ -22,6 +22,7 @@
   visibilityDialog.innerHTML = `<section class="models-visibility-panel" role="dialog" aria-modal="true" aria-labelledby="models-visibility-title" aria-describedby="models-visibility-help"><h2 id="models-visibility-title">モデルの表示設定</h2><p id="models-visibility-help">チェックしたモデルを一覧に表示します。変更は自動で保存され、この PC のアプリとブラウザーで共通です。使用中のモデルを非表示にしても会話は続けられます。</p><div id="models-visibility-options"></div><p id="models-visibility-error" role="alert" hidden></p><button type="button" id="models-visibility-close" class="models-memory">閉じる</button></section>`;
   document.body.appendChild(visibilityDialog);
   const descriptions = {
+    muse_glimmer_iq3_s: "Meta Muse-Glimmer 1.5 30B · DFlash-2 · テキスト・画像入力 · Radeon 2枚（VM時は1枚）で推論",
     qwen4_enpitsu_ja: "日本語特化・テキスト・画像入力 · Radeon 2枚（VM時は1枚）で推論",
     qwen4_q4_k_s: "テキスト・画像入力 · Radeon 2枚（VM時は1枚）で推論",
   };

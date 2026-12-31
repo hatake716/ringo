@@ -11,8 +11,10 @@ pub const Q4_K_S_ID: &str = "qwen4_q4_k_s";
 pub const Q4_K_S_CONFIG: &str = "strata-qwen4-35b-a3b-gsq-rco-q4_k_s.json";
 pub const ENPITSU_JA_ID: &str = "qwen4_enpitsu_ja";
 pub const ENPITSU_JA_CONFIG: &str = "strata-qwen4-35b-a3b-enpitsu-ja.json";
+pub const MUSE_GLIMMER_ID: &str = "muse_glimmer_iq3_s";
+pub const MUSE_GLIMMER_CONFIG: &str = "strata-glimmer-gsq-rco-iq3_s.json";
 pub const DEFAULT_MODEL_ID: &str = Q4_K_S_ID;
-pub const MODEL_FAMILY_LABEL: &str = "Qwen4-35B-A3B";
+pub const MODEL_FAMILY_LABEL: &str = "Qwen4 / Muse-Glimmer";
 
 struct Qwen4Pack {
     config: &'static str,
@@ -33,6 +35,20 @@ const ENPITSU_JA: Qwen4Pack = Qwen4Pack {
     model: "qwen4-35b-a3b-enpitsu-ja-v2.1",
     gguf_filename: "trunk40-Enpitsu-JA-v2.1-Q4_K_M.gguf",
     trunk_bytes: 23_498_153_120,
+};
+
+struct GlimmerPack {
+    config: &'static str,
+    model: &'static str,
+    gguf_filename: &'static str,
+    gguf_bytes: u64,
+}
+
+const MUSE_GLIMMER: GlimmerPack = GlimmerPack {
+    config: MUSE_GLIMMER_CONFIG,
+    model: "glimmer-gsq-rco-iq3_s",
+    gguf_filename: "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf",
+    gguf_bytes: 13_442_362_880,
 };
 
 pub fn read_selected_model() -> Option<String> {
@@ -179,8 +195,91 @@ fn qwen4_config(source: &Path, pack: &Qwen4Pack) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+fn check_nonempty_gguf(path: &Path) -> Result<(), String> {
+    let check = || -> std::io::Result<bool> {
+        let mut file = fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        let mut actual = [0u8; 4];
+        file.read_exact(&mut actual)?;
+        Ok(metadata.is_file() && metadata.len() > 0 && &actual == b"GGUF")
+    };
+    match check() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("invalid or empty GGUF asset: {}", path.display())),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn glimmer_config(source: &Path, pack: &GlimmerPack) -> Result<PathBuf, String> {
+    let path = source.join(pack.config);
+    let raw = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let cfg: Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+    if cfg["model_name"] != pack.model
+        || cfg["arch"] != "muse-glimmer"
+        || cfg["backend"] != "hip"
+    {
+        return Err(format!(
+            "{}: expected the {} muse-glimmer HIP configuration",
+            path.display(),
+            pack.model
+        ));
+    }
+    let cwd = source.join(cfg["cwd"].as_str().unwrap_or("."));
+    let resolve = |key: &str| {
+        cfg[key]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| cwd.join(s))
+            .ok_or_else(|| format!("{}: missing {key}", path.display()))
+    };
+    let args = cfg["args"]
+        .as_array()
+        .ok_or_else(|| format!("{}: missing args", path.display()))?;
+    let arg_path = |name: &str| {
+        args.windows(2)
+            .find(|pair| pair[0] == name)
+            .and_then(|pair| pair[1].as_str())
+            .map(|s| cwd.join(s))
+            .ok_or_else(|| format!("{}: missing {name}", path.display()))
+    };
+    let tokenizer = resolve("tokenizer")?;
+    let model_gguf = arg_path("--model")?;
+    let exe = resolve("exe")?;
+    if !model_gguf.ends_with(pack.gguf_filename) || !exe.ends_with("strata-glimmer") {
+        return Err(format!(
+            "{}: expected {} with strata-glimmer",
+            path.display(),
+            pack.gguf_filename
+        ));
+    }
+    check_asset(&model_gguf, pack.gguf_bytes, b"GGUF")?;
+    for flag in ["--draft", "--mmproj"] {
+        if let Ok(companion) = arg_path(flag) {
+            check_nonempty_gguf(&companion)?;
+        }
+    }
+    let mut required = vec![exe];
+    for name in [
+        "vocab.json",
+        "merges.txt",
+        "token_type.json",
+        "tokenizer.json",
+        "chat_template.jinja",
+    ] {
+        required.push(tokenizer.join(name));
+    }
+    for file in required {
+        let m = fs::metadata(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        if !m.is_file() || m.len() == 0 {
+            return Err(format!("missing or empty model asset: {}", file.display()));
+        }
+    }
+    Ok(path)
+}
+
 pub fn choose_config(source: &Path, selected: Option<&str>) -> Result<PathBuf, String> {
-    let mut candidates = [Q4_K_S_ID, ENPITSU_JA_ID];
+    let mut candidates = [Q4_K_S_ID, ENPITSU_JA_ID, MUSE_GLIMMER_ID];
     if let Some(index) = candidates.iter().position(|&id| Some(id) == selected) {
         candidates[..=index].rotate_right(1);
     }
@@ -188,6 +287,7 @@ pub fn choose_config(source: &Path, selected: Option<&str>) -> Result<PathBuf, S
     for id in candidates {
         let result = match id {
             ENPITSU_JA_ID => qwen4_config(source, &ENPITSU_JA),
+            MUSE_GLIMMER_ID => glimmer_config(source, &MUSE_GLIMMER),
             _ => qwen4_config(source, &Q4_K_S),
         };
         match result {
@@ -301,6 +401,51 @@ mod tests {
             choose_config(root, Some(ENPITSU_JA_ID))
                 .unwrap_err()
                 .contains(ENPITSU_JA.gguf_filename)
+        );
+    }
+
+    #[test]
+    fn muse_glimmer_iq3_s_validates_gguf_assets() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join(MUSE_GLIMMER.gguf_filename), b"GGUF").unwrap();
+        File::options()
+            .write(true)
+            .open(root.join(MUSE_GLIMMER.gguf_filename))
+            .unwrap()
+            .set_len(MUSE_GLIMMER.gguf_bytes)
+            .unwrap();
+        for file in [
+            "strata-glimmer",
+            "draft.gguf",
+            "mmproj.gguf",
+            "vocab.json",
+            "merges.txt",
+            "token_type.json",
+            "tokenizer.json",
+            "chat_template.jinja",
+        ] {
+            fs::write(root.join(file), b"GGUFfixture").unwrap();
+        }
+        let cfg = serde_json::json!({
+            "model_name": MUSE_GLIMMER.model,
+            "arch": "muse-glimmer",
+            "backend": "hip",
+            "exe": "strata-glimmer",
+            "tokenizer": ".",
+            "args": ["--model", MUSE_GLIMMER.gguf_filename, "--draft", "draft.gguf", "--mmproj", "mmproj.gguf", "--ctx", "262144"]
+        });
+        let cfg_path = root.join(MUSE_GLIMMER.config);
+        fs::write(&cfg_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+
+        assert_eq!(choose_config(root, Some(MUSE_GLIMMER_ID)).unwrap(), cfg_path);
+        assert_eq!(choose_config(root, None).unwrap(), cfg_path);
+
+        fs::write(root.join(MUSE_GLIMMER.gguf_filename), b"GGUF").unwrap();
+        assert!(
+            choose_config(root, Some(MUSE_GLIMMER_ID))
+                .unwrap_err()
+                .contains(MUSE_GLIMMER.gguf_filename)
         );
     }
 }

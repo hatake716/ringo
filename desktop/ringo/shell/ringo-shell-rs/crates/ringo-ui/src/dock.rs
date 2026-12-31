@@ -2088,15 +2088,13 @@ fn plan_dock_groups<'a>(
         let idx = pinned_slots.len();
         pinned_lookup.insert(fav_trimmed.to_ascii_lowercase(), idx);
         pinned_lookup.insert(
-            fav_trimmed
-                .trim_end_matches(".desktop")
-                .to_ascii_lowercase(),
+            strip_desktop_suffix(fav_trimmed).to_ascii_lowercase(),
             idx,
         );
         if let Some(c) = canon.as_deref() {
             pinned_lookup.entry(c.to_ascii_lowercase()).or_insert(idx);
             pinned_lookup
-                .entry(c.trim_end_matches(".desktop").to_ascii_lowercase())
+                .entry(strip_desktop_suffix(c).to_ascii_lowercase())
                 .or_insert(idx);
         }
         pinned_slots.push(DockSlot {
@@ -2114,12 +2112,12 @@ fn plan_dock_groups<'a>(
             let idx = pinned_slots.len();
             pinned_lookup.entry(def.to_ascii_lowercase()).or_insert(idx);
             pinned_lookup
-                .entry(def.trim_end_matches(".desktop").to_ascii_lowercase())
+                .entry(strip_desktop_suffix(&def).to_ascii_lowercase())
                 .or_insert(idx);
             if let Some(c) = canon.as_deref() {
                 pinned_lookup.entry(c.to_ascii_lowercase()).or_insert(idx);
                 pinned_lookup
-                    .entry(c.trim_end_matches(".desktop").to_ascii_lowercase())
+                    .entry(strip_desktop_suffix(c).to_ascii_lowercase())
                     .or_insert(idx);
             }
             pinned_slots.push(DockSlot {
@@ -2139,7 +2137,7 @@ fn plan_dock_groups<'a>(
         let resolved_id = resolve(w);
         if let Some(did) = resolved_id.as_deref() {
             let did_lower = did.to_ascii_lowercase();
-            let stem_lower = did.trim_end_matches(".desktop").to_ascii_lowercase();
+            let stem_lower = strip_desktop_suffix(did).to_ascii_lowercase();
             if let Some(&idx) = pinned_lookup
                 .get(&did_lower)
                 .or_else(|| pinned_lookup.get(&stem_lower))
@@ -2165,7 +2163,7 @@ fn plan_dock_groups<'a>(
                 continue;
             }
             let tl = t.to_ascii_lowercase();
-            let sl = t.trim_end_matches(".desktop").to_ascii_lowercase();
+            let sl = strip_desktop_suffix(t).to_ascii_lowercase();
             if let Some(&idx) = pinned_lookup.get(&tl).or_else(|| pinned_lookup.get(&sl)) {
                 matched_pinned = Some(idx);
                 break;
@@ -3594,7 +3592,7 @@ impl DockWindow {
                             .first()
                             .map(|w| app_resolver::resolve_window_display_name(w))
                     })
-                    .unwrap_or_else(|| slot.key.trim_end_matches(".desktop").to_string());
+                    .unwrap_or_else(|| strip_desktop_suffix(&slot.key).to_string());
 
                 let texture = app_resolver::resolve_icon_texture(
                     rec.as_ref(),
@@ -3638,10 +3636,10 @@ impl DockWindow {
                     }
                 };
                 insert_rect(&slot.key);
-                insert_rect(slot.key.trim_end_matches(".desktop"));
+                insert_rect(strip_desktop_suffix(&slot.key));
                 if let Some(did) = desktop_id {
                     insert_rect(did);
-                    insert_rect(did.trim_end_matches(".desktop"));
+                    insert_rect(strip_desktop_suffix(did));
                 }
                 if let Some(wm) = rec.as_ref().and_then(|r| r.startup_wm_class.as_deref()) {
                     insert_rect(wm);
@@ -5504,5 +5502,33 @@ mod tests {
             parse_favorite_apps_gvariant(&format!("@as {formatted}")),
             apps
         );
+    }
+
+    #[test]
+    fn plan_dock_groups_matches_double_desktop_suffix_without_overstripping() {
+        let favs = vec!["ai.opencode.desktop.desktop".to_string()];
+        let win_resolved = make_win(1, "opencode-win");
+        let win_unresolved_stem = make_win(2, "ai.opencode.desktop");
+        let win_other = make_win(3, "ai.opencode");
+        let wins = [win_resolved, win_unresolved_stem, win_other];
+
+        let (pinned, unpinned) = plan_dock_groups(
+            &favs,
+            &wins,
+            |w| {
+                if w.id == 1 {
+                    Some("ai.opencode.desktop.desktop".to_string())
+                } else {
+                    None
+                }
+            },
+            |s| Some(s.to_string()),
+        );
+
+        assert_eq!(pinned.len(), 1);
+        let pinned_ids: Vec<u64> = pinned[0].windows.iter().map(|w| w.id).collect();
+        assert_eq!(pinned_ids, vec![1, 2]);
+        assert_eq!(unpinned.len(), 1);
+        assert_eq!(unpinned[0].key, "ai.opencode");
     }
 }

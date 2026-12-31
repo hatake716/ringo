@@ -6110,8 +6110,84 @@ impl RingoState {
         })
     }
 
+    fn strip_desktop_suffix_once(raw: &str) -> &str {
+        let trimmed = raw.trim();
+        let bytes = trimmed.as_bytes();
+        if bytes.len() > 8 && bytes[bytes.len() - 8..].eq_ignore_ascii_case(b".desktop") {
+            &trimmed[..trimmed.len() - 8]
+        } else {
+            trimmed
+        }
+    }
+
+    fn xdg_application_dirs() -> Vec<std::path::PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            dirs.push(std::path::PathBuf::from(data_home).join("applications"));
+        } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            dirs.push(
+                std::path::PathBuf::from(home)
+                    .join(".local/share")
+                    .join("applications"),
+            );
+        }
+        let data_dirs = std::env::var("XDG_DATA_DIRS")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
+        for entry in data_dirs.split(':').filter(|s| !s.is_empty()) {
+            dirs.push(std::path::PathBuf::from(entry).join("applications"));
+        }
+        dirs
+    }
+
+    fn desktop_entry_exists_in_dirs(
+        desktop_file: &str,
+        app_dirs: &[std::path::PathBuf],
+    ) -> bool {
+        if desktop_file.is_empty()
+            || desktop_file == "."
+            || desktop_file == ".."
+            || desktop_file.contains('/')
+            || desktop_file.contains('\\')
+        {
+            return false;
+        }
+        app_dirs.iter().any(|dir| dir.join(desktop_file).is_file())
+    }
+
+    fn resolve_gtk_launch_desktop_id_in_dirs(
+        desktop_id: &str,
+        app_dirs: &[std::path::PathBuf],
+    ) -> String {
+        let trimmed = desktop_id.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        if trimmed.len() > 8 && trimmed.ends_with(".desktop") {
+            if Self::desktop_entry_exists_in_dirs(trimmed, app_dirs) {
+                return trimmed.to_string();
+            }
+            let with_ext = format!("{trimmed}.desktop");
+            if Self::desktop_entry_exists_in_dirs(&with_ext, app_dirs) {
+                return with_ext;
+            }
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}.desktop")
+        }
+    }
+
+    fn resolve_gtk_launch_desktop_id(desktop_id: &str) -> String {
+        Self::resolve_gtk_launch_desktop_id_in_dirs(desktop_id, &Self::xdg_application_dirs())
+    }
+
+    fn shell_single_quote(arg: &str) -> String {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+
     fn strip_nix_wrapper_token(raw: &str) -> &str {
-        let base = raw.trim().trim_end_matches(".desktop");
+        let base = Self::strip_desktop_suffix_once(raw);
         if let Some(inner) = base.strip_prefix('.') {
             inner.strip_suffix("-wrapped").unwrap_or(base)
         } else {
@@ -6148,12 +6224,19 @@ impl RingoState {
         .collect();
 
         for hint in hints {
+            let hint_trimmed = hint.trim();
             let hs = Self::strip_nix_wrapper_token(hint);
             if hs.is_empty() {
                 continue;
             }
             let hn = Self::normalize_match_token(hs);
             for wt in &win_tokens {
+                let wt_trimmed = wt.trim();
+                if wt_trimmed.eq_ignore_ascii_case(hint_trimmed)
+                    || wt_trimmed.eq_ignore_ascii_case(hs)
+                {
+                    return true;
+                }
                 let ws = Self::strip_nix_wrapper_token(wt);
                 if ws.eq_ignore_ascii_case(hs) {
                     return true;
@@ -6241,17 +6324,23 @@ impl RingoState {
 
     pub fn launcher_rect_for_monitor(&self, desktop_id: &str, monitor: &str) -> Option<RectI32> {
         let rects = self.launcher_icon_rects.get(monitor)?;
-        let stem = desktop_id.trim_end_matches(".desktop");
-        let with_desktop = format!("{stem}.desktop");
+        let trimmed = desktop_id.trim();
+        let stem = Self::strip_desktop_suffix_once(trimmed);
+        let with_desktop = format!("{trimmed}.desktop");
         rects
-            .get(desktop_id)
+            .get(trimmed)
             .or_else(|| rects.get(stem))
             .or_else(|| rects.get(&with_desktop))
             .copied()
             .or_else(|| {
                 rects.iter().find_map(|(k, v)| {
-                    let ks = k.trim_end_matches(".desktop");
-                    if k.eq_ignore_ascii_case(desktop_id) || ks.eq_ignore_ascii_case(stem) {
+                    let kt = k.trim();
+                    let ks = Self::strip_desktop_suffix_once(kt);
+                    if kt.eq_ignore_ascii_case(trimmed)
+                        || kt.eq_ignore_ascii_case(stem)
+                        || ks.eq_ignore_ascii_case(trimmed)
+                        || ks.eq_ignore_ascii_case(stem)
+                    {
                         Some(*v)
                     } else {
                         None
@@ -6330,12 +6419,14 @@ impl RingoState {
     }
 
     fn window_matches_app_id(w: &RingoWindow, target: &str) -> bool {
-        let target_stem = target.trim_end_matches(".desktop");
+        let target_trimmed = target.trim();
+        let target_stem = Self::strip_desktop_suffix_once(target_trimmed);
         let matches_tok = |tok: &str| {
-            !tok.is_empty()
-                && (tok.eq_ignore_ascii_case(target)
-                    || tok.eq_ignore_ascii_case(target_stem)
-                    || format!("{tok}.desktop").eq_ignore_ascii_case(target))
+            let t = tok.trim();
+            !t.is_empty()
+                && (t.eq_ignore_ascii_case(target_trimmed)
+                    || t.eq_ignore_ascii_case(target_stem)
+                    || format!("{t}.desktop").eq_ignore_ascii_case(target_trimmed))
         };
         if matches_tok(&w.app_id()) || matches_tok(&w.wm_class_instance()) {
             return true;
@@ -6620,30 +6711,33 @@ impl RingoState {
                 origin_monitor,
                 match_hints,
             } => {
-                let id = desktop_id.trim_end_matches(".desktop");
-                let activation_token = self
-                    .xdg_activation_state
-                    .create_external_token(None)
-                    .0
-                    .as_str()
-                    .to_string();
-                if let Some(rect) = origin_rect {
-                    self.record_pending_launcher_launch(
-                        desktop_id.clone(),
-                        match_hints,
-                        activation_token.clone(),
-                        rect,
-                        origin_monitor.unwrap_or_default(),
-                    );
+                let launch_id = Self::resolve_gtk_launch_desktop_id(&desktop_id);
+                if !launch_id.is_empty() {
+                    let activation_token = self
+                        .xdg_activation_state
+                        .create_external_token(None)
+                        .0
+                        .as_str()
+                        .to_string();
+                    if let Some(rect) = origin_rect {
+                        self.record_pending_launcher_launch(
+                            launch_id.clone(),
+                            match_hints,
+                            activation_token.clone(),
+                            rect,
+                            origin_monitor.unwrap_or_default(),
+                        );
+                    }
+                    let mut env: Vec<(&str, &str)> = vec![
+                        ("WAYLAND_DISPLAY", self.socket_name.as_str()),
+                        ("XDG_ACTIVATION_TOKEN", activation_token.as_str()),
+                    ];
+                    if discrete_gpu {
+                        env.push(("DRI_PRIME", "1"));
+                    }
+                    let cmd = format!("gtk-launch {}", Self::shell_single_quote(&launch_id));
+                    crate::session::spawn_detached_scoped(&launch_id, &cmd, &env);
                 }
-                let mut env: Vec<(&str, &str)> = vec![
-                    ("WAYLAND_DISPLAY", self.socket_name.as_str()),
-                    ("XDG_ACTIVATION_TOKEN", activation_token.as_str()),
-                ];
-                if discrete_gpu {
-                    env.push(("DRI_PRIME", "1"));
-                }
-                crate::session::spawn_detached_scoped(&id, &format!("gtk-launch {id}"), &env);
             }
             CompositorCommand::SwitchWorkspace(idx) => {
                 let from = self.workspaces.active();
@@ -7819,5 +7913,73 @@ mod brightness_tests {
         // Normal maximized window leaving room for panel/workarea must not match.
         assert!(!rect_covers_output(RectI32::new(2560, 32, 2560, 1408), out_geo));
         assert!(!rect_covers_output(RectI32::new(0, 0, 2560, 1440), out_geo));
+    }
+
+    #[test]
+    fn resolve_gtk_launch_desktop_id_handles_double_desktop_suffix() {
+        let base = std::env::temp_dir().join(format!(
+            "ringo-comp-launch-id-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("ai.opencode.desktop.desktop"), "[Desktop Entry]\n").unwrap();
+        std::fs::write(base.join("org.ringo.Terminal.desktop"), "[Desktop Entry]\n").unwrap();
+
+        let dirs = vec![base.clone()];
+        assert_eq!(
+            RingoState::resolve_gtk_launch_desktop_id_in_dirs("ai.opencode.desktop.desktop", &dirs),
+            "ai.opencode.desktop.desktop"
+        );
+        assert_eq!(
+            RingoState::resolve_gtk_launch_desktop_id_in_dirs("ai.opencode.desktop", &dirs),
+            "ai.opencode.desktop.desktop"
+        );
+        assert_eq!(
+            RingoState::resolve_gtk_launch_desktop_id_in_dirs("org.ringo.Terminal.desktop", &dirs),
+            "org.ringo.Terminal.desktop"
+        );
+        assert_eq!(
+            RingoState::resolve_gtk_launch_desktop_id_in_dirs("org.ringo.Terminal", &dirs),
+            "org.ringo.Terminal.desktop"
+        );
+        assert_eq!(
+            RingoState::resolve_gtk_launch_desktop_id_in_dirs("subdir-app.desktop", &dirs),
+            "subdir-app.desktop"
+        );
+        assert_eq!(
+            RingoState::resolve_gtk_launch_desktop_id_in_dirs("   ", &dirs),
+            ""
+        );
+        assert_eq!(
+            RingoState::shell_single_quote("ai.opencode.desktop.desktop"),
+            "'ai.opencode.desktop.desktop'"
+        );
+        assert_eq!(
+            RingoState::shell_single_quote("it's.desktop"),
+            "'it'\\''s.desktop'"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn strip_desktop_suffix_once_removes_at_most_one_suffix() {
+        assert_eq!(
+            RingoState::strip_desktop_suffix_once("ai.opencode.desktop.desktop"),
+            "ai.opencode.desktop"
+        );
+        assert_eq!(
+            RingoState::strip_desktop_suffix_once("ai.opencode.desktop"),
+            "ai.opencode"
+        );
+        assert_eq!(
+            RingoState::strip_desktop_suffix_once("org.ringo.Terminal.desktop"),
+            "org.ringo.Terminal"
+        );
+        assert_eq!(
+            RingoState::strip_desktop_suffix_once(".desktop"),
+            ".desktop"
+        );
     }
 }

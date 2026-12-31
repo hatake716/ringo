@@ -24,6 +24,37 @@ switching = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(switching)
 
 
+def muse_glimmer_gguf_config(root):
+    model_name, gguf_name, gguf_bytes = switching.MUSE_GLIMMER_GGUF_MODELS[switching.MUSE_GLIMMER_IQ3_S]
+    with (root / gguf_name).open("wb") as stream:
+        stream.write(b"GGUF")
+        stream.truncate(gguf_bytes)
+    for rel in ("engine/glimmer/strata-glimmer",
+                "models/glimmer/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+                "models/glimmer/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+                "glimmer-tok/vocab.json", "glimmer-tok/merges.txt", "glimmer-tok/token_type.json",
+                "glimmer-tok/tokenizer.json", "glimmer-tok/chat_template.jinja"):
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"GGUFok" if rel.endswith(".gguf") else b"ok")
+    return {
+        "cwd": str(root),
+        "exe": "engine/glimmer/strata-glimmer",
+        "tokenizer": "glimmer-tok",
+        "model_name": model_name,
+        "arch": "muse-glimmer",
+        "backend": "hip",
+        "reasoning_effort": "xhigh",
+        "args": [
+            "--model", gguf_name,
+            "--draft", "models/glimmer/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+            "--mmproj", "models/glimmer/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+            "--ctx", "262144",
+            "--parallel", "1",
+        ],
+    }
+
+
 def qwen4_gguf_config(root, model):
     model_name, trunk_name, trunk_bytes = switching.QWEN4_GGUF_MODELS[model]
     ple = "Qwen4-35B-A3B-PLE-Q8_0.gguf"
@@ -488,7 +519,7 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.events, [])
 
     def test_retired_ids_are_rejected_with_400(self):
-        self.assertEqual(set(switching.MODELS), {switching.QWEN4_Q4_K_S, switching.QWEN4_ENPITSU_JA})
+        self.assertEqual(set(switching.MODELS), {switching.QWEN4_Q4_K_S, switching.QWEN4_ENPITSU_JA, switching.MUSE_GLIMMER_IQ3_S})
         for retired in ("iq2_xs", "iq3_xxs", "iq3_s", "iq4_xs", "iq4_xs_v31", "q4_k_xl",
                         "inkling_sq20", "glm53_maya_xs", "qwen4_compact", "qwen4_ultra", "qwen4_balanced"):
             with self.assertRaises(switching.SwitchError) as error:
@@ -544,6 +575,7 @@ class Config(unittest.TestCase):
         self.assertEqual(switching.runtime_policy({"parallel": 4, "max_queue": 0, "queue_timeout": 30}),
                          {"requested_slots": 4, "max_queue": 0, "queue_timeout_s": 30.0})
         self.assertEqual(switching.runtime_policy({"args": ["--batch", "3"]})["requested_slots"], 3)
+        self.assertEqual(switching.runtime_policy({"args": ["--parallel", "2"]})["requested_slots"], 2)
         for config in ({"parallel": True}, {"parallel": 0}, {"parallel": "3"},
                        {"max_queue": -1}, {"max_queue": True}, {"queue_timeout": 30},
                        {"max_queue": 0, "queue_timeout": float("nan")},
@@ -596,11 +628,41 @@ class Config(unittest.TestCase):
         selected = self.root / "selected.json"
         for model in switching.MODELS:
             config = switching.config_path(self.root, model)
-            cfg = qwen4_gguf_config(self.root, model)
+            cfg = muse_glimmer_gguf_config(self.root) if model == switching.MUSE_GLIMMER_IQ3_S else qwen4_gguf_config(self.root, model)
             config.write_text(json.dumps(cfg))
             switching.save_selection(selected, model)
             self.assertEqual(switching.choose_config(self.root, selected), config)
             self.assertEqual(json.loads(selected.read_text()), {"model": model})
+
+    def test_muse_glimmer_validation_snapshot_and_companions(self):
+        cfg = muse_glimmer_gguf_config(self.root)
+        path = switching.config_path(self.root, switching.MUSE_GLIMMER_IQ3_S)
+        path.write_text(json.dumps(cfg))
+        self.assertEqual(switching.read_config(self.root, switching.MUSE_GLIMMER_IQ3_S), (path, cfg))
+        fields = {name: None for name in switching.MODEL_FIELDS}
+        fields["config_path"] = str(path)
+        fields["model"] = "x"
+        svc = SimpleNamespace(**fields, status_lock=threading.Lock(),
+                              status={"busy": False, "queued": 0}, loaded=lambda: False)
+        controller = switching.ModelController(svc, {}, source=self.root)
+        entry = next(m for m in controller.snapshot()["models"] if m["id"] == switching.MUSE_GLIMMER_IQ3_S)
+        self.assertTrue(entry["installed"])
+        self.assertEqual(entry["max_context"], 262144)
+        self.assertEqual(entry["model_name"], "glimmer-gsq-rco-iq3_s")
+        # Truncated main GGUF or invalid draft/mmproj header must fail cleanly.
+        gguf = self.root / "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf"
+        gguf.write_bytes(b"GGUF")
+        with self.assertRaises(switching.SwitchError):
+            switching.read_config(self.root, switching.MUSE_GLIMMER_IQ3_S)
+        with gguf.open("wb") as stream:
+            stream.write(b"GGUF")
+            stream.truncate(13_442_362_880)
+        draft = self.root / "models/glimmer/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"
+        draft.write_bytes(b"NOPE")
+        with self.assertRaises(switching.SwitchError):
+            switching.read_config(self.root, switching.MUSE_GLIMMER_IQ3_S)
+        draft.write_bytes(b"GGUFok")
+        self.assertEqual(switching.read_config(self.root, switching.MUSE_GLIMMER_IQ3_S), (path, cfg))
 
     def test_incomplete_enpitsu_ja_does_not_displace_working_q4_k_s(self):
         cfg = qwen4_gguf_config(self.root, switching.QWEN4_ENPITSU_JA)
@@ -934,6 +996,66 @@ class UpstreamIntegration(unittest.TestCase):
                 self.assertIs(svc.tok, saved_tok)
                 self.assertEqual(svc.model_arch, saved_arch)
                 self.assertEqual(svc.answer_room, saved_room)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                svc._strata_models.close()
+                thread.join(2)
+
+    def test_qwen4_and_muse_glimmer_switch_isolates_family_and_shared_settings(self):
+        import strata_tokenizer as ST
+        source = Path(os.environ["STRATA_TEST_SOURCE"])
+        sys.path.insert(0, str(source))
+        loaded = runpy.run_path(str(source / "serve/server.py"), run_name="strata_glimmer_switch_test")
+        ns = loaded["main"].__globals__
+        switching.install(ns, self.load_tokenizer)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            q_cfg = self.config(source, root)
+            switching.config_path(root, switching.QWEN4_Q4_K_S).write_text(json.dumps(q_cfg))
+            m_cfg = muse_glimmer_gguf_config(root)
+            tok_dir = root / "glimmer-tok"
+            tokens = [ST.BYTE_TO_UNICODE[b] for b in range(256)] + [
+                "<|begin_of_text|>", "<|end_of_text|>", "<|eot|>", "<think>", "</think>", "he"]
+            (tok_dir / "vocab.json").write_text(json.dumps({t: i for i, t in enumerate(tokens)}))
+            (tok_dir / "token_type.json").write_text(json.dumps([1] * 256 + [3] * 5 + [1]))
+            (tok_dir / "merges.txt").write_text("h e\n")
+            (tok_dir / "tokenizer.json").write_text(json.dumps({
+                "model": "gpt2", "pre": "llama4", "vocab_size": len(tokens),
+                "special_ids": {"bos": 256, "eos": 257},
+            }))
+            (tok_dir / "chat_template.jinja").write_text((source / "serve/chat_template.jinja").read_text())
+            switching.config_path(root, switching.MUSE_GLIMMER_IQ3_S).write_text(json.dumps(m_cfg))
+            # clean_shared_defaults must accept muse=True with xhigh.
+            self.assertEqual(ns["clean_shared_defaults"]({"reasoning_effort": "xhigh"}, muse=True),
+                             {"reasoning_effort": "xhigh"})
+            tok = ns["ByteTokenizer"]()
+            svc = ns["Service"](ns["MockEngine"](tok, "hello"), tok,
+                                ns["ChatTemplate"](source / "serve/chat_template.jinja"), model_name="init")
+            svc.config_path = str(root / switching.config_path(root, switching.QWEN4_Q4_K_S).name)
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), ns["make_handler"](svc))
+            svc._strata_models.selected = root / "selected.json"
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            url = f"http://127.0.0.1:{httpd.server_port}"
+            try:
+                for target, exp_arch, exp_family, exp_muse in (
+                    (switching.MUSE_GLIMMER_IQ3_S, "muse-glimmer", "muse", True),
+                    (switching.QWEN4_Q4_K_S, "qwen4exp_q4_lite", "qwen4", False),
+                    (switching.MUSE_GLIMMER_IQ3_S, "muse-glimmer", "muse", True),
+                ):
+                    req = urllib.request.Request(url + "/strata/models", data=json.dumps({"model": target}).encode(),
+                                                 headers={"Content-Type": "application/json"})
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        self.assertEqual(resp.status, 202)
+                    svc._strata_models.worker.join(5)
+                    with urllib.request.urlopen(url + "/strata/models", timeout=5) as resp:
+                        state = json.load(resp)
+                    self.assertEqual((state["state"], state["current"]), ("ready", target))
+                    self.assertEqual(svc.model_arch, exp_arch)
+                    self.assertEqual(svc.family, exp_family)
+                    self.assertEqual(svc.muse, exp_muse)
+                    self.assertEqual(svc.engine.muse_engine, exp_muse)
             finally:
                 httpd.shutdown()
                 httpd.server_close()

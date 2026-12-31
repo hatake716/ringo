@@ -88,5 +88,40 @@ class PackCompatibility(unittest.TestCase):
         self.assertGreater(new.last_reused, 0)
 
 
+class NonQwenFallbackTests(unittest.TestCase):
+    def test_non_qwen_pack_uses_upstream_tokenizer_and_caches(self):
+        import tempfile
+        source = os.environ.get("STRATA_TEST_SOURCE") or os.environ.get("STRATA_SOURCE")
+        if not source:
+            self.skipTest("set STRATA_TEST_SOURCE or STRATA_SOURCE")
+        tools = str(Path(source) / "tools")
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
+        import strata_tokenizer as reference
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pack = Path(tmp) / "tokenizer"
+            pack.mkdir()
+            tokens = [reference.BYTE_TO_UNICODE[b] for b in range(256)] + [
+                "<|begin_of_text|>", "<|end_of_text|>", "<|eot|>", "he", "llo"
+            ]
+            (pack / "vocab.json").write_text(json.dumps({t: i for i, t in enumerate(tokens)}))
+            (pack / "token_type.json").write_text(json.dumps([1] * 256 + [3, 3, 3, 1, 1]))
+            (pack / "merges.txt").write_text("h e\n\nhe llo\n")
+            (pack / "tokenizer.json").write_text(json.dumps({
+                "model": "gpt2",
+                "pre": "llama4",
+                "vocab_size": len(tokens),
+                "n_merges": 2,
+                "special_ids": {"bos": 256, "eos": 257},
+            }))
+            tok = load_pack(pack)
+            self.assertIsInstance(tok, reference.Tokenizer)
+            self.assertIs(tok, load_pack(pack))
+            self.assertEqual(tok.pre, "llama4")
+            self.assertEqual(tok.encode("hello<|eot|>", parse_special=True),
+                             tok.encode("hello<|eot|>", parse_special=True))
+
+
 if __name__ == "__main__":
     unittest.main()

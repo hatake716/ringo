@@ -44,6 +44,12 @@ pub struct LocalBwrapConfig {
     /// Whether to mount `/dev/kvm` into the build sandbox.
     #[serde(default)]
     pub mount_kvm: bool,
+    /// Whether to allow derivations requiring `rocm-gpu` to access `/dev/kfd`, `/dev/dri`, and `/sys`.
+    #[serde(default)]
+    pub allow_rocm_gpu: bool,
+    /// Additional host paths (`[guest=]host[?]`) to bind into the build sandbox.
+    #[serde(default)]
+    pub sandbox_paths: Vec<String>,
     /// Optional local `/nix/store` directory on disk to mount read-only directly
     /// when already materialized (falls back to castore materialization otherwise).
     #[serde(default)]
@@ -235,6 +241,42 @@ where
     Ok(())
 }
 
+fn push_sandbox_path_mount(
+    guest: &str,
+    host: &str,
+    optional: bool,
+    additional_mounts: &mut Vec<Mount>,
+    mounted_devices: &mut BTreeSet<PathBuf>,
+    mounted_ro_dests: &mut BTreeSet<PathBuf>,
+    missing_local_err: &mut Option<io::Error>,
+) {
+    let host_path = PathBuf::from(host);
+    let guest_path = PathBuf::from(guest);
+    let is_dev = host == "/dev" || host.starts_with("/dev/");
+
+    if !host_path.exists() {
+        if !optional && missing_local_err.is_none() {
+            *missing_local_err = Some(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("required sandbox path '{host}' does not exist on host"),
+            ));
+        }
+        return;
+    }
+
+    if is_dev && guest_path == host_path {
+        if mounted_devices.insert(host_path.clone()) {
+            additional_mounts.push(Mount::Device(host_path));
+        }
+    } else if mounted_ro_dests.insert(guest_path.clone()) {
+        additional_mounts.push(Mount::ReadOnlyInput {
+            host_src: host_path,
+            guest_dest: guest_path,
+            symlink_target: None,
+        });
+    }
+}
+
 impl<BE, DS> BuildService for LocalBwrapBuildService<BE, DS>
 where
     BE: BlobEngine + Clone + 'static,
@@ -260,12 +302,72 @@ where
 
         let guest_base = Path::new("/").join(&request.inputs_dir);
         let mut additional_mounts = Vec::new();
+        let mut mounted_devices: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut mounted_ro_dests: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut missing_local_err: Option<io::Error> = None;
+
         if mount_kvm {
-            additional_mounts.push(Mount::Device("/dev/kvm".into()));
+            let kvm_path = PathBuf::from("/dev/kvm");
+            additional_mounts.push(Mount::Device(kvm_path.clone()));
+            mounted_devices.insert(kvm_path);
+        }
+
+        let mut ro_paths: Vec<&String> = request
+            .constraints
+            .iter()
+            .filter_map(|c| match c {
+                BuildConstraints::AvailableReadOnlyPath(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        ro_paths.sort();
+
+        for path_str in ro_paths {
+            let is_rocm_path = matches!(path_str.as_str(), "/dev/kfd" | "/dev/dri" | "/sys");
+            if is_rocm_path && !self.config.allow_rocm_gpu {
+                if missing_local_err.is_none() {
+                    missing_local_err = Some(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "derivation requires system feature 'rocm-gpu', which is not enabled in nix.conf (add 'extra-system-features = rocm-gpu')",
+                    ));
+                }
+                continue;
+            }
+            push_sandbox_path_mount(
+                path_str,
+                path_str,
+                false,
+                &mut additional_mounts,
+                &mut mounted_devices,
+                &mut mounted_ro_dests,
+                &mut missing_local_err,
+            );
+        }
+
+        for entry in &self.config.sandbox_paths {
+            let (raw_spec, optional) = match entry.strip_suffix('?') {
+                Some(stripped) => (stripped, true),
+                None => (entry.as_str(), false),
+            };
+            let (guest, host) = match raw_spec.split_once('=') {
+                Some((g, h)) => (g, h),
+                None => (raw_spec, raw_spec),
+            };
+            if guest.is_empty() || host.is_empty() {
+                continue;
+            }
+            push_sandbox_path_mount(
+                guest,
+                host,
+                optional,
+                &mut additional_mounts,
+                &mut mounted_devices,
+                &mut mounted_ro_dests,
+                &mut missing_local_err,
+            );
         }
 
         let mut mounted_names: BTreeSet<PathComponent> = BTreeSet::new();
-        let mut missing_local_err: Option<io::Error> = None;
 
         for name in &request.local_input_names {
             let name_os = OsStr::from_bytes(name.as_ref());
@@ -460,6 +562,7 @@ mod tests {
                 local_store_dir: Some(store_dir.clone()),
                 keep_failed: false,
                 direct_local_outputs: true,
+                ..Default::default()
             },
         )
         .await
@@ -540,6 +643,7 @@ mod tests {
                 local_store_dir: Some(store_dir),
                 keep_failed: false,
                 direct_local_outputs: true,
+                ..Default::default()
             },
         )
         .await
@@ -582,6 +686,175 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&host_path).unwrap(),
             "val-0|val-2599"
+        );
+        drop(sandbox_guard);
+    }
+
+    #[tokio::test]
+    async fn rocm_gpu_constraint_rejected_unless_allowed_and_normal_builds_isolate_sys() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("store");
+        let work_dir = tmp.path().join("work");
+        std::fs::create_dir_all(&store_dir).unwrap();
+
+        let svc = LocalBwrapBuildService::new(
+            work_dir.clone(),
+            Arc::new(MockBlobEngine::new()),
+            Arc::new(MockDirectoryService::new()),
+            LocalBwrapConfig {
+                concurrent_builds: 1,
+                allow_rocm_gpu: false,
+                local_store_dir: Some(store_dir.clone()),
+                direct_local_outputs: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let rocm_req = BuildRequest {
+            command_args: vec!["/bin/sh".into(), "-c".into(), ":".into()],
+            outputs: vec![crate::buildservice::Output {
+                path: "nix/store/00000000000000000000000000009998-out".into(),
+                refscan_needles: vec![],
+            }],
+            environment_vars: vec![],
+            inputs: BTreeMap::new(),
+            local_input_names: BTreeSet::new(),
+            inputs_dir: "nix/store".into(),
+            constraints: [
+                BuildConstraints::ProvideBinSh,
+                BuildConstraints::AvailableReadOnlyPath("/dev/kfd".into()),
+                BuildConstraints::AvailableReadOnlyPath("/dev/dri".into()),
+                BuildConstraints::AvailableReadOnlyPath("/sys".into()),
+            ]
+            .into_iter()
+            .collect(),
+            working_dir: "build".into(),
+            scratch_paths: vec!["build".into(), "nix/store".into()],
+            additional_files: vec![],
+        };
+
+        let updates: Vec<_> = svc.do_build(rocm_req).collect().await;
+        let failure = updates.into_iter().find_map(|u| match u {
+            BuildUpdate::BuildFailure(e) => Some(e.to_string()),
+            _ => None,
+        });
+        assert!(
+            failure
+                .as_deref()
+                .is_some_and(|s| s.contains("rocm-gpu")),
+            "expected rocm-gpu rejection, got {failure:?}"
+        );
+
+        // Normal build without rocm-gpu must not expose /dev/kfd or /sys
+        let normal_out = "00000000000000000000000000009997-out";
+        let normal_req = BuildRequest {
+            command_args: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!(
+                    "printf '%s|%s' \"$(test -e /dev/kfd && echo yes || echo no)\" \"$(test -e /sys && echo yes || echo no)\" > /nix/store/{normal_out}"
+                ),
+            ],
+            outputs: vec![crate::buildservice::Output {
+                path: format!("nix/store/{normal_out}"),
+                refscan_needles: vec![],
+            }],
+            environment_vars: vec![],
+            inputs: BTreeMap::new(),
+            local_input_names: BTreeSet::new(),
+            inputs_dir: "nix/store".into(),
+            constraints: [BuildConstraints::ProvideBinSh].into_iter().collect(),
+            working_dir: "build".into(),
+            scratch_paths: vec!["build".into(), "nix/store".into()],
+            additional_files: vec![],
+        };
+
+        let updates: Vec<_> = svc.do_build(normal_req).collect().await;
+        let (host_path, sandbox_guard) = updates
+            .into_iter()
+            .find_map(|u| match u {
+                BuildUpdate::ProducedLocalOutput {
+                    host_path,
+                    _sandbox_guard,
+                    ..
+                } => Some((host_path, _sandbox_guard)),
+                BuildUpdate::BuildFailure(e) => panic!("normal isolation build failed: {e}"),
+                _ => None,
+            })
+            .expect("expected ProducedLocalOutput");
+        assert_eq!(std::fs::read_to_string(&host_path).unwrap(), "no|no");
+        drop(sandbox_guard);
+    }
+
+    #[tokio::test]
+    async fn sandbox_paths_mounts_mapped_and_skips_optional_missing() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("store");
+        let work_dir = tmp.path().join("work");
+        let host_file = tmp.path().join("host-extra.txt");
+        let missing_opt = tmp.path().join("does-not-exist?");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::write(&host_file, b"extra-sandbox-data").unwrap();
+
+        let out_name = "00000000000000000000000000009996-out";
+        let svc = LocalBwrapBuildService::new(
+            work_dir,
+            Arc::new(MockBlobEngine::new()),
+            Arc::new(MockDirectoryService::new()),
+            LocalBwrapConfig {
+                concurrent_builds: 1,
+                sandbox_paths: vec![
+                    format!("/sandbox-extra/data.txt={}", host_file.display()),
+                    missing_opt.display().to_string(),
+                ],
+                local_store_dir: Some(store_dir),
+                direct_local_outputs: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let req = BuildRequest {
+            command_args: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!(
+                    "IFS= read -r v < /sandbox-extra/data.txt; printf '%s' \"$v\" > /nix/store/{out_name}"
+                ),
+            ],
+            outputs: vec![crate::buildservice::Output {
+                path: format!("nix/store/{out_name}"),
+                refscan_needles: vec![],
+            }],
+            environment_vars: vec![],
+            inputs: BTreeMap::new(),
+            local_input_names: BTreeSet::new(),
+            inputs_dir: "nix/store".into(),
+            constraints: [BuildConstraints::ProvideBinSh].into_iter().collect(),
+            working_dir: "build".into(),
+            scratch_paths: vec!["build".into(), "nix/store".into()],
+            additional_files: vec![],
+        };
+
+        let updates: Vec<_> = svc.do_build(req).collect().await;
+        let (host_path, sandbox_guard) = updates
+            .into_iter()
+            .find_map(|u| match u {
+                BuildUpdate::ProducedLocalOutput {
+                    host_path,
+                    _sandbox_guard,
+                    ..
+                } => Some((host_path, _sandbox_guard)),
+                BuildUpdate::BuildFailure(e) => panic!("sandbox_paths build failed: {e}"),
+                _ => None,
+            })
+            .expect("expected ProducedLocalOutput");
+        assert_eq!(
+            std::fs::read_to_string(&host_path).unwrap(),
+            "extra-sandbox-data"
         );
         drop(sandbox_guard);
     }

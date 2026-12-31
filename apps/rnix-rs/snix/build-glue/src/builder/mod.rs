@@ -70,6 +70,15 @@ pub(crate) fn derivation_into_build_request_from_metadata<D: Into<UnverifiedDeri
         constraints.insert(BuildConstraints::NetworkAccess);
     }
 
+    if drv_opts.required_system_features.contains("kvm") {
+        constraints.insert(BuildConstraints::AvailableReadOnlyPath("/dev/kvm".into()));
+    }
+    if drv_opts.required_system_features.contains("rocm-gpu") {
+        constraints.insert(BuildConstraints::AvailableReadOnlyPath("/dev/kfd".into()));
+        constraints.insert(BuildConstraints::AvailableReadOnlyPath("/dev/dri".into()));
+        constraints.insert(BuildConstraints::AvailableReadOnlyPath("/sys".into()));
+    }
+
     let (build_inputs, local_input_names) = if let Some(nodes) = input_nodes {
         let map = nodes
             .iter()
@@ -808,6 +817,46 @@ declare -A unsafeDiscardReferences=(['dev']=1 )
                 },
             ],
             build_request.additional_files
+        );
+    }
+
+    #[test]
+    fn test_required_system_features_constraints() {
+        let normal_aterm = br#"Derive([("out","/nix/store/fhaj6gmwns62s6ypkcldbaj2ybvkhx3p-foo","","")],[],[],"x86_64-linux","/bin/sh",["-c",":"],[("builder","/bin/sh"),("name","foo"),("out","/nix/store/fhaj6gmwns62s6ypkcldbaj2ybvkhx3p-foo"),("system","x86_64-linux")])"#;
+        let normal_drv = UnverifiedDerivation::from_aterm_bytes(normal_aterm).expect("must parse");
+        let normal_req =
+            derivation_into_build_request(normal_drv, &BTreeMap::new()).expect("must succeed");
+        assert!(
+            !normal_req
+                .constraints
+                .iter()
+                .any(|c| matches!(c, BuildConstraints::AvailableReadOnlyPath(_))),
+            "normal derivation should not expose host device/sys paths"
+        );
+
+        let rocm_aterm = br#"Derive([("out","/nix/store/fhaj6gmwns62s6ypkcldbaj2ybvkhx3p-foo","","")],[],[],"x86_64-linux","/bin/sh",["-c",":"],[("builder","/bin/sh"),("name","foo"),("out","/nix/store/fhaj6gmwns62s6ypkcldbaj2ybvkhx3p-foo"),("requiredSystemFeatures","big-parallel rocm-gpu"),("system","x86_64-linux")])"#;
+        let rocm_drv = UnverifiedDerivation::from_aterm_bytes(rocm_aterm).expect("must parse");
+        let rocm_req =
+            derivation_into_build_request(rocm_drv, &BTreeMap::new()).expect("must succeed");
+        assert!(
+            rocm_req
+                .constraints
+                .contains(&BuildConstraints::AvailableReadOnlyPath("/dev/kfd".into()))
+        );
+        assert!(
+            rocm_req
+                .constraints
+                .contains(&BuildConstraints::AvailableReadOnlyPath("/dev/dri".into()))
+        );
+        assert!(
+            rocm_req
+                .constraints
+                .contains(&BuildConstraints::AvailableReadOnlyPath("/sys".into()))
+        );
+        assert!(
+            !rocm_req
+                .constraints
+                .contains(&BuildConstraints::AvailableReadOnlyPath("/dev/kvm".into()))
         );
     }
 }

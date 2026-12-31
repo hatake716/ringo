@@ -172,18 +172,22 @@ fn run_version() -> i32 {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "strata-runtime".to_string());
-    for qwen4_rel in ["engine/q4-lite/strata", "engine/strata-q4-lite"] {
-        let qwen4_engine = source.join(qwen4_rel);
-        if qwen4_engine.is_file() {
+    for extra_rel in [
+        "engine/q4-lite/strata",
+        "engine/strata-q4-lite",
+        "engine/glimmer/strata-glimmer",
+    ] {
+        let extra_engine = source.join(extra_rel);
+        if extra_engine.is_file() {
             match Command::new(&runtime_bin)
-                .arg(&qwen4_engine)
+                .arg(&extra_engine)
                 .arg("--version")
                 .status()
             {
                 Ok(status) if status.success() => {}
                 Ok(status) => return status.code().unwrap_or(1),
                 Err(e) => {
-                    eprintln!("strata: {}: {e}", qwen4_engine.display());
+                    eprintln!("strata: {}: {e}", extra_engine.display());
                     return 1;
                 }
             }
@@ -241,7 +245,7 @@ fn run_workspace(rest: &[String]) -> i32 {
 
 fn print_help() {
     println!("Usage: strata [open|web|start|stop|restart|status|logs|workspace [PATH]|release|version]");
-    println!("models: Qwen4-35B-A3B GSQ-RCO-Q4_K_S, Qwen4-35B-A3B Enpitsu-JA v2.1");
+    println!("models: Qwen4-35B-A3B GSQ-RCO-Q4_K_S, Qwen4-35B-A3B Enpitsu-JA v2.1, Meta Muse-Glimmer 1.5 30B GSQ-RCO-IQ3_S");
     println!("web (open): ブラウザーで従来のWebUIを開きます。通常の操作画面はOpenCodeです。");
     println!("workspace: 作業フォルダーを開きます。PATH を指定すると作業対象を変更して再起動します。");
     println!("release: アイドル状態の Strata の GPU メモリを解放します。");

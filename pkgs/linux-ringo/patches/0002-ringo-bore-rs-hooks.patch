@@ -46,17 +46,16 @@ diff --git a/include/linux/sched.h b/include/linux/sched.h
 diff --git a/init/Kconfig b/init/Kconfig
 --- a/init/Kconfig
 +++ b/init/Kconfig
-@@ -1296,6 +1296,15 @@
+@@ -1296,6 +1296,14 @@
  	  entries.
  
  	  If unsure, say N here.
 +
 +config SCHED_BORE
-+	bool "Ringo BORE-RS Burst-Oriented Response Enhancer (Rust)"
-+	depends on RUST
++	bool "Ringo BORE-C Burst-Oriented Response Enhancer"
 +	default y
 +	help
-+	  Enables Ringo's pure Rust in-kernel implementation of the BORE
++	  Enables Ringo's pure C in-kernel implementation of the BORE
 +	  (Burst-Oriented Response Enhancer) CPU scheduler, prioritizing
 +	  interactive desktop, compositor, audio, and gaming threads under load.
  
@@ -160,12 +159,11 @@ diff --git a/kernel/futex/waitwake.c b/kernel/futex/waitwake.c
 diff --git a/kernel/sched/Makefile b/kernel/sched/Makefile
 --- a/kernel/sched/Makefile
 +++ b/kernel/sched/Makefile
-@@ -40,3 +40,5 @@
+@@ -40,3 +40,4 @@
  obj-y += fair.o
  obj-y += build_policy.o
  obj-y += build_utility.o
-+RINGO_CROSS_LTO_bore_rs := y
-+obj-$(CONFIG_SCHED_BORE) += bore_ffi.o bore_rs.o
++obj-$(CONFIG_SCHED_BORE) += bore_ffi.o bore_c.o
 diff --git a/kernel/sched/build_utility.c b/kernel/sched/build_utility.c
 --- a/kernel/sched/build_utility.c
 +++ b/kernel/sched/build_utility.c
@@ -664,14 +662,3 @@ diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
  
  extern int sysctl_resched_latency_warn_ms;
  extern int sysctl_resched_latency_warn_once;
-diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
---- a/rust/bindings/bindings_helper.h
-+++ b/rust/bindings/bindings_helper.h
-@@ -171,3 +171,7 @@
- #include "../../drivers/android/binder/rust_binder.h"
- #include "../../drivers/android/binder/rust_binder_events.h"
- #endif
-+
-+#if defined(CONFIG_SCHED_BORE)
-+#include <linux/sched/bore.h>
-+#endif

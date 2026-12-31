@@ -7,26 +7,25 @@ diff --git a/drivers/gpu/Kconfig b/drivers/gpu/Kconfig
           KUnit tests for the GPU buddy allocator.
 +
 +config RINGO_GPU_RS
-+	bool "Ringo GPU-RS Rust GPU arbiter and BORE-GPU scheduler"
-+	depends on RUST && DRM
++	bool "Ringo GPU-C GPU arbiter and BORE-GPU scheduler"
++	depends on DRM
 +	select DRM_SCHED
 +	default y
 +	help
-+	  Enables Ringo Kernel v4's in-kernel Rust GPU generation arbiter,
++	  Enables Ringo Kernel v4's pure C in-kernel GPU generation arbiter,
 +	  unified backend router (AMD Radeon RX 7000+ RDNA3/4, NVIDIA GeForce
-+	  RTX 3000+ Ampere/Ada/Blackwell with Linux 7.4 Nova Rust arbitration,
-+	  Intel Arc full-lineup unified on Xe, and Win11 Intel iGPU Gen9.5-12
-+	  accelerations on i915), async parallel PCI probe, and continuous
-+	  Lipschitz BORE-GPU fair DRM scheduler coupled with BORE-RS.
++	  RTX 3000+ Ampere/Ada/Blackwell, Intel Arc full-lineup unified on Xe,
++	  and Win11 Intel iGPU Gen9.5-12 accelerations on i915), async parallel
++	  PCI probe, and continuous Lipschitz BORE-GPU fair DRM scheduler coupled
++	  with BORE.
 diff --git a/drivers/gpu/Makefile b/drivers/gpu/Makefile
 --- a/drivers/gpu/Makefile
 +++ b/drivers/gpu/Makefile
-@@ -4,6 +4,8 @@
+@@ -4,6 +4,7 @@
  # to ensure this currently.
  # Similarly, buddy must come first since it is used by other drivers.
  obj-$(CONFIG_GPU_BUDDY)	+= buddy.o
-+RINGO_CROSS_LTO_ringo_gpu_rs := y
-+obj-$(CONFIG_RINGO_GPU_RS)	+= ringo_gpu_ffi.o ringo_gpu_rs.o
++obj-$(CONFIG_RINGO_GPU_RS)	+= ringo_gpu_ffi.o ringo_gpu_c.o
  obj-y			+= host1x/ drm/ vga/ tests/
  obj-$(CONFIG_IMX_IPUV3_CORE)	+= ipu-v3/
  obj-$(CONFIG_TRACE_GPU_MEM)		+= trace/
@@ -426,67 +425,6 @@ diff --git a/drivers/gpu/drm/xe/xe_pci.c b/drivers/gpu/drm/xe/xe_pci.c
  
  /**
   * xe_pci_to_pf_device() - Get PF &xe_device.
-diff --git a/drivers/gpu/nova-core/driver.rs b/drivers/gpu/nova-core/driver.rs
---- a/drivers/gpu/nova-core/driver.rs
-+++ b/drivers/gpu/nova-core/driver.rs
-@@ -104,6 +104,16 @@
- 
-         try_pin_init!(NovaCore {
-             _: {
-+                #[cfg(CONFIG_RINGO_GPU_RS)]
-+                // SAFETY: `ringo_gpu_nova_allow_probe` accepts plain integers only.
-+                if !unsafe {
-+                    kernel::bindings::ringo_gpu_nova_allow_probe(
-+                        pdev.device_id(),
-+                        pdev.dev_id(),
-+                    )
-+                } {
-+                    return Err(ENODEV);
-+                }
-                 pdev.enable_device_mem()?;
-                 pdev.set_master();
-             },
-diff --git a/drivers/gpu/nova-core/gpu.rs b/drivers/gpu/nova-core/gpu.rs
---- a/drivers/gpu/nova-core/gpu.rs
-+++ b/drivers/gpu/nova-core/gpu.rs
-@@ -457,6 +457,26 @@
-                 dev_info!(dev,"NVIDIA ({})\n", spec);
-             })?,
- 
-+            #[cfg(CONFIG_RINGO_GPU_RS)]
-+            _: {
-+                // SAFETY: `ringo_gpu_nova_verify_chipset` accepts plain integers only.
-+                if !unsafe {
-+                    kernel::bindings::ringo_gpu_nova_verify_chipset(
-+                        pdev.device_id(),
-+                        pdev.dev_id(),
-+                        u32::from(spec.chipset),
-+                        u32::from(spec.chipset.arch()),
-+                    )
-+                } {
-+                    dev_info!(
-+                        dev,
-+                        "Ringo GPU-RS: rejecting pre-RTX 3000 NVIDIA GPU ({})\n",
-+                        &*spec
-+                    );
-+                    return Err(ENODEV);
-+                }
-+            },
-+
-             tree: Tree::new(pdev, bar, spec.chipset, irq::gsp::GSP_SUBTREE.into())?,
- 
-             // SAFETY: `tree` is initialized above, is pinned at a stable address, and is dropped
-diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
---- a/rust/bindings/bindings_helper.h
-+++ b/rust/bindings/bindings_helper.h
-@@ -175,3 +175,7 @@
- #if defined(CONFIG_SCHED_BORE)
- #include <linux/sched/bore.h>
- #endif
-+
-+#if defined(CONFIG_RINGO_GPU_RS)
-+#include <linux/ringo_gpu.h>
-+#endif
 diff --git a/drivers/gpu/drm/i915/i915_request.c b/drivers/gpu/drm/i915/i915_request.c
 --- a/drivers/gpu/drm/i915/i915_request.c
 +++ b/drivers/gpu/drm/i915/i915_request.c

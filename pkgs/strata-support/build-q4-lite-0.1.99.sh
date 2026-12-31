@@ -1,22 +1,21 @@
 #!/usr/bin/env bash
-# Build the local gfx1101 HIP Qwen4 0.1.89 main engine from Strata 0.2.37:
+# Build the local gfx1101 HIP Qwen4 0.1.99 main engine from Strata 0.2.47:
 #   - q4-lite/strata (main engine compiled with -DSTRATA_GEOMETRY=q4_lite)
-# Upstream retired standalone strata-q4-lite in 0.2.34; all Qwen4 tiers run on q4-lite/strata.
 set -euo pipefail
 
 if [[ -z "${ROCM_PATH:-}" ]]; then
   exec strata-runtime bash "$0" "$@"
 fi
 
-source_dir=${1:-"$HOME/src/Strata-0.2.37"}
+source_dir=${1:-"$HOME/src/Strata-0.2.47"}
 script_dir="$(cd "$(dirname "$0")" && pwd)"
-resident_patch="$script_dir/resident-mlock-0.1.62.patch"
+resident_patch="$script_dir/resident-mlock-0.1.99.patch"
 main_build_dir="$source_dir/build-main-q4-lite-gfx1101"
 engine_dir="$source_dir/terminal/engine"
 main_engine_dir="$engine_dir/q4-lite"
 
-if [[ "$(git -C "$source_dir" rev-parse HEAD)" != "7c98495a367b22cd968bb46f0a474058dbaf377b" ]]; then
-  echo "Expected the 0.2.37 / Control 0.1.89 checkout at $source_dir" >&2
+if [[ "$(git -C "$source_dir" rev-parse HEAD)" != "03bfd7fa6b43cb5cde8f060b01ffb526eda0d7b3" ]]; then
+  echo "Expected the 0.2.47 / Control 0.1.99 checkout at $source_dir" >&2
   exit 1
 fi
 if ! git -C "$source_dir" apply --reverse --check "$resident_patch" 2>/dev/null; then
@@ -41,7 +40,7 @@ trap 'rm -rf -- "$stage"' EXIT
 install -m755 "$main_build_dir/strata" "$stage/strata"
 main_version=$("$stage/strata" --version)
 main_geometry=$("$stage/strata" --geometry)
-if [[ "$main_version" != "strata 0.1.89" || "$main_geometry" != "q4_lite" ]]; then
+if [[ "$main_version" != "strata 0.1.99" || "$main_geometry" != "q4_lite" ]]; then
   echo "Unexpected Qwen4 main engine version/geometry: $main_version ($main_geometry)" >&2
   exit 1
 fi

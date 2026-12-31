@@ -4,7 +4,7 @@
 
 #include <linux/types.h>
 
-#define RINGO_NET_VERSION	"3.0.0-ringo4"
+#define RINGO_NET_VERSION	"3.0.0-ringo4-gpucc"
 
 struct sk_buff;
 

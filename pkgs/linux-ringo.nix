@@ -1,35 +1,40 @@
-# Ringo 専用 Linux 7.4 カーネル v4 (`linux-ringo`, `7.4.0-ringo4`)
+# Ringo 専用 Linux 7.4 カーネル v4-gpucc (`linux-ringo`, `7.4.0-ringo4-gpucc`)
 #
 # - ベース: Linux 7.4 (公式 mainline tarball)
 # - 特化目的: ゲームプレイ・デスクトップアプリケーションの低レイテンシ応答性・高速起動・省電力化
+# - 純 C & gpucc 一括ビルド対応: Ringo v4 の 7 サブシステムを純 C へ統一し、
+#   `CONFIG_RUST=n` かつ上流 Rust ドライバを無効化。GCC / `gpucc` 双方で
+#   built-in C + loadable `.ko` + `*.mod.c` + `v4l2loopback` までビルド可能。
 # - CPU 要件: Windows 11 対応 Intel (第 8 世代以降) / AMD (Zen+/Zen 2 以降) の
 #   x86-64-v3 ISA ベースラインに限定し、ARM/SoC/DT 等の非 x86 要素とレガシー周辺機器を徹底排除
 # - 起動高速化: LZ4 カーネル圧縮・並列ページ初期化 (`DEFERRED_STRUCT_PAGE_INIT`)・
 #   ルート必須ドライバ built-in 化・GPU 非同期並列プローブ・重量デバッグ機構撤去・幽霊 UART 排除
-# - スケジューラ: BORE 7.2 を純 Rust 数学最適化で書き直したインカーネル実装
-#   (`kernel/sched/bore_core.rs` + `kernel/sched/bore_rs.rs`) を `CONFIG_RUST=y`
-#   で vmlinux へ直接組み込み (`kernel/sched/bore.c` は存在しない)
-# - GPU サブシステム (Ringo GPU-RS v4):
-#   - インカーネル純 Rust 実装 (`drivers/gpu/ringo_gpu_core.rs` + `drivers/gpu/ringo_gpu_rs.rs`)
+# - スケジューラ: BORE 7.2 数学最適化を純 C コア + FFI として vmlinux へ直接組み込み
+#   (`kernel/sched/bore_ffi.c` + `kernel/sched/bore_c.c` + `bore_core.h`)
+# - GPU サブシステム (Ringo GPU-C v4):
+#   - 純 C インカーネル実装 (`drivers/gpu/ringo_gpu_ffi.c` + `drivers/gpu/ringo_gpu_c.c`)
 #     による 3 社世代アービタ・バックエンド調停・32bit `IP_VERSION` 修正・非同期プローブ・連続 Lipschitz BORE-GPU Fair
 #   - AMD Radeon RX 7000 番台以降 (RDNA3 / GFX11・RDNA4 / GFX12+、レガシー DCE/GCN/Radeon 排除)
-#   - NVIDIA GeForce RTX 3000 番台以降 (Ampere / Ada / Blackwell、Linux 7.4 公式 Rust
-#     `nova-core`/`nova-drm` 有効化 + KMS 安全バックエンド調停)
+#   - NVIDIA GeForce RTX 3000 番台以降 (`nouveau` + プロプライエタリ KMS 安全バックエンド調停、`nova-core` は無効化)
 #   - Intel Arc 全機種 (`xe` 統一＋UMA/GuC 最適化) および Win11 世代 Intel 内蔵 GPU
 #     Gen9.5–12 (`i915` 優先度/RPS/LLC Ring/busywait/waitboost 最適化)
-# - 省電力/低遅延: POWER-RS v4 (`.reflect` 学習 + ブレークイーブン C-state + `NO_HZ_IDLE` tickless 復活)、
-#   NTSYNC-RS v4 (Ski-Rental 適応スピン)、NET-RS v4 (16-slot フロー EWMA 分類)
+# - 省電力/低遅延: POWER-C v4 (`.reflect` 学習 + ブレークイーブン C-state + `NO_HZ_IDLE` tickless 復活)、
+#   NTSYNC-C v4 (Ski-Rental 適応スピン)、NET-C v4 (16-slot フロー EWMA 分類)
 {
   lib,
   fetchurl,
   buildLinux,
   runCommand,
   python3,
-  llvmPackages,
+  llvmPackages ? null,
   lz4,
   fastDevBuild ? false,
+  useGpucc ? false,
+  gpucc ? null,
   ...
 }@args:
+
+assert !useGpucc || gpucc != null;
 
 let
   kernelSource = builtins.fromJSON (builtins.readFile ./linux-ringo/source.json);
@@ -48,44 +53,45 @@ let
     hash = kernelSource.hash;
   };
 
-  # Ringo v3 Rust カーネルコンポーネント群 (BORE-RS / GPU-RS / NTSYNC-RS /
-  # ZRAM-RS / POWER-RS / BORE-IO / NET-RS) のソース計 28 ファイルを、
-  # configfile / kernel の双方へ同一内容で注入する決定的 unified diff パッチとして生成する。
-  ringoRsFilesPatch = runCommand "ringo-rs-files.patch" {
+  # Ringo v4-gpucc 純 C カーネルコンポーネント群 (BORE / GPU / NTSYNC /
+  # ZRAM / POWER / BORE-IO / NET) のソース計 29 ファイルを、
+  # configfile / kernel / build-gpucc のすべてへ同一内容で注入する決定的パッチとして生成する。
+  ringoCFilesPatch = runCommand "ringo-c-files.patch" {
     nativeBuildInputs = [ python3 ];
   } ''
     python3 - <<'PY' > "$out"
     from pathlib import Path
 
     files = [
+        ("include/linux/ringo_core_types.h", "${./linux-ringo/c/ringo_core_types.h}"),
         ("include/linux/sched/bore.h", "${./linux-ringo/c/bore.h}"),
+        ("kernel/sched/bore_core.h", "${./linux-ringo/c/bore_core.h}"),
         ("kernel/sched/bore_ffi.c", "${./linux-ringo/c/bore_ffi.c}"),
-        ("kernel/sched/bore_core.rs", "${./linux-ringo/src/core.rs}"),
-        ("kernel/sched/bore_rs.rs", "${./linux-ringo/src/bore_rs.rs}"),
+        ("kernel/sched/bore_c.c", "${./linux-ringo/c/bore_c.c}"),
         ("include/linux/ringo_gpu.h", "${./linux-ringo/c/ringo_gpu.h}"),
+        ("drivers/gpu/ringo_gpu_core.h", "${./linux-ringo/c/ringo_gpu_core.h}"),
         ("drivers/gpu/ringo_gpu_ffi.c", "${./linux-ringo/c/ringo_gpu_ffi.c}"),
-        ("drivers/gpu/ringo_gpu_core.rs", "${./linux-ringo/src/gpu_core.rs}"),
-        ("drivers/gpu/ringo_gpu_rs.rs", "${./linux-ringo/src/gpu_rs.rs}"),
+        ("drivers/gpu/ringo_gpu_c.c", "${./linux-ringo/c/ringo_gpu_c.c}"),
         ("include/linux/ringo_ntsync.h", "${./linux-ringo/c/ringo_ntsync.h}"),
+        ("drivers/misc/ringo_ntsync_core.h", "${./linux-ringo/c/ringo_ntsync_core.h}"),
         ("drivers/misc/ntsync_ringo_ffi.c", "${./linux-ringo/c/ntsync_ringo_ffi.c}"),
-        ("drivers/misc/ntsync_core.rs", "${./linux-ringo/src/ntsync_core.rs}"),
-        ("drivers/misc/ntsync_rs.rs", "${./linux-ringo/src/ntsync_rs.rs}"),
+        ("drivers/misc/ntsync_c.c", "${./linux-ringo/c/ntsync_c.c}"),
         ("include/linux/ringo_zram.h", "${./linux-ringo/c/ringo_zram.h}"),
+        ("drivers/block/ringo_zram_core.h", "${./linux-ringo/c/ringo_zram_core.h}"),
         ("drivers/block/ringo_zram_ffi.c", "${./linux-ringo/c/ringo_zram_ffi.c}"),
-        ("drivers/block/zram_core.rs", "${./linux-ringo/src/zram_core.rs}"),
-        ("drivers/block/ringo_zram_rs.rs", "${./linux-ringo/src/zram_rs.rs}"),
+        ("drivers/block/ringo_zram_c.c", "${./linux-ringo/c/ringo_zram_c.c}"),
         ("include/linux/ringo_power.h", "${./linux-ringo/c/ringo_power.h}"),
+        ("drivers/cpuidle/governors/ringo_power_core.h", "${./linux-ringo/c/ringo_power_core.h}"),
         ("drivers/cpuidle/governors/ringo_power_ffi.c", "${./linux-ringo/c/ringo_power_ffi.c}"),
-        ("drivers/cpuidle/governors/power_core.rs", "${./linux-ringo/src/power_core.rs}"),
-        ("drivers/cpuidle/governors/ringo_power_rs.rs", "${./linux-ringo/src/power_rs.rs}"),
+        ("drivers/cpuidle/governors/ringo_power_c.c", "${./linux-ringo/c/ringo_power_c.c}"),
         ("include/linux/ringo_io.h", "${./linux-ringo/c/ringo_io.h}"),
+        ("block/ringo_io_core.h", "${./linux-ringo/c/ringo_io_core.h}"),
         ("block/bore_io_ffi.c", "${./linux-ringo/c/bore_io_ffi.c}"),
-        ("block/io_core.rs", "${./linux-ringo/src/io_core.rs}"),
-        ("block/bore_io_rs.rs", "${./linux-ringo/src/io_rs.rs}"),
+        ("block/bore_io_c.c", "${./linux-ringo/c/bore_io_c.c}"),
         ("include/linux/ringo_net.h", "${./linux-ringo/c/ringo_net.h}"),
+        ("net/sched/ringo_net_core.h", "${./linux-ringo/c/ringo_net_core.h}"),
         ("net/sched/ringo_net_ffi.c", "${./linux-ringo/c/ringo_net_ffi.c}"),
-        ("net/sched/net_core.rs", "${./linux-ringo/src/net_core.rs}"),
-        ("net/sched/ringo_net_rs.rs", "${./linux-ringo/src/net_rs.rs}"),
+        ("net/sched/ringo_net_c.c", "${./linux-ringo/c/ringo_net_c.c}"),
     ]
 
     for dst_rel, src_path in files:
@@ -112,21 +118,19 @@ in
     "llvmPackages"
     "lz4"
     "fastDevBuild"
+    "useGpucc"
+    "gpucc"
   ])
   // {
     pname = "linux-ringo";
     inherit version modDirVersion src;
     enableCommonConfig = true;
     ignoreConfigErrors = false;
-    extraMakeFlags = [
-      "LLVM_IAS=1"
-      "LLVM_LINK=${llvmPackages.llvm}/bin/llvm-link"
-    ];
 
     kernelPatches = [
       {
-        name = "ringo-rs-files";
-        patch = ringoRsFilesPatch;
+        name = "ringo-c-files";
+        patch = ringoCFilesPatch;
       }
       {
         name = "ringo-win11-x86-64-v3-cpu";
@@ -139,10 +143,6 @@ in
       {
         name = "ringo-gpu-rs-drivers";
         patch = ./linux-ringo/patches/0003-ringo-gpu-rs-drivers.patch;
-      }
-      {
-        name = "ringo-cross-lto-rust";
-        patch = ./linux-ringo/patches/0004-ringo-cross-lto-rust.patch;
       }
       {
         name = "ringo-ntsync-rs";
@@ -175,14 +175,58 @@ in
       LOCALVERSION = lib.mkForce (freeform localVersion);
       LOCALVERSION_AUTO = lib.mkForce no;
 
-      ## ---- Clang + LLD ThinLTO & Rust inline helpers (v2) ------------------
-      LTO_NONE = lib.mkForce (if fastDevBuild then yes else no);
-      LTO_CLANG_THIN = lib.mkForce (if fastDevBuild then (option no) else yes);
-      RUST_INLINE_HELPERS = lib.mkForce (if fastDevBuild then (option no) else yes);
+      ## ---- 純 C & gpucc-native コンパイルプロファイル ---------------------
+      LTO_NONE = lib.mkForce yes;
+      LTO_CLANG_THIN = lib.mkForce (option no);
+      RUST_INLINE_HELPERS = lib.mkForce (option no);
       GCC_PLUGINS = lib.mkForce (option no);
 
-      ## ---- Rust サポート・BORE-RS スケジューラ & Ringo GPU-RS (v2) ----------
-      RUST = lib.mkForce yes;
+      ## ---- Rust 無効化・上流 Rust ドライバ廃止・純 C Binder 維持 -----------
+      RUST = lib.mkForce (option no);
+      BLK_DEV_RUST_NULL = lib.mkForce (option no);
+      DRM_PANIC_SCREEN_QR_CODE = lib.mkForce (option no);
+      ANDROID_BINDER_IPC_RUST = lib.mkForce (option no);
+      ANDROID_BINDER_DEVICES = lib.mkForce (option no);
+
+      ## ---- gpucc ネイティブビルド互換プロファイル (GCC & gpucc 共通) --------
+      MITIGATION_RETPOLINE = lib.mkForce no;
+      MITIGATION_SLS = lib.mkForce (option no);
+      MITIGATION_SRSO = lib.mkForce (option no);
+      MITIGATION_RETHUNK = lib.mkForce (option no);
+      MITIGATION_CALL_DEPTH_TRACKING = lib.mkForce (option no);
+      MITIGATION_ITS = lib.mkForce (option no);
+      MITIGATION_UNRET_ENTRY = lib.mkForce (option no);
+      X86_KERNEL_IBT = lib.mkForce (option no);
+      STACKPROTECTOR = lib.mkForce no;
+      STACKPROTECTOR_STRONG = lib.mkForce (option no);
+      RANDOMIZE_KSTACK_OFFSET = lib.mkForce no;
+      RANDOMIZE_KSTACK_OFFSET_DEFAULT = lib.mkForce (option no);
+      FTRACE = lib.mkForce no;
+      TRACEPOINTS = lib.mkForce (option no);
+      TRACING = lib.mkForce (option no);
+      EVENT_TRACING = lib.mkForce (option no);
+      FUNCTION_TRACER = lib.mkForce (option no);
+      DYNAMIC_FTRACE = lib.mkForce (option no);
+      FUNCTION_GRAPH_TRACER = lib.mkForce (option no);
+      FUNCTION_GRAPH_RETVAL = lib.mkForce (option no);
+      RING_BUFFER_BENCHMARK = lib.mkForce (option no);
+      FTRACE_SYSCALLS = lib.mkForce (option no);
+      STACK_TRACER = lib.mkForce (option no);
+      SCHED_TRACER = lib.mkForce (option no);
+      BPF_EVENTS = lib.mkForce (option no);
+      BPF_LSM = lib.mkForce (option no);
+      HID_BPF = lib.mkForce (option no);
+      KPROBE_EVENTS = lib.mkForce (option no);
+      UPROBE_EVENTS = lib.mkForce (option no);
+      BLK_DEV_IO_TRACE = lib.mkForce (option no);
+      NET_DROP_MONITOR = lib.mkForce (option no);
+      IWLWIFI_DEVICE_TRACING = lib.mkForce (option no);
+      TRACE_REMOTE = lib.mkForce (option no);
+      DEBUG_ENTRY = lib.mkForce no;
+      UNWINDER_ORC = lib.mkForce no;
+      UNWINDER_FRAME_POINTER = lib.mkForce yes;
+
+      ## ---- 純 C BORE-C スケジューラ & Ringo GPU-C / 各種 C サブシステム -----
       SCHED_BORE = lib.mkForce yes;
       MIN_BASE_SLICE_NS = lib.mkForce (freeform "2000000");
       DRM = lib.mkForce yes;
@@ -285,9 +329,9 @@ in
       DRM_AMDGPU_USERPTR = lib.mkForce yes;
       HSA_AMD = lib.mkForce yes;
 
-      # NVIDIA GeForce RTX 3000 番台以降 (Linux 7.4 公式 Rust Nova + KMS 安全フォールバック)
-      NOVA_CORE = lib.mkForce module;
-      DRM_NOVA = lib.mkForce module;
+      # NVIDIA GeForce RTX 3000 番台以降 (`nouveau` + プロプライエタリ KMS 安全バックエンド調停; Rust Nova 無効化)
+      NOVA_CORE = lib.mkForce (option no);
+      DRM_NOVA = lib.mkForce (option no);
       DRM_NOUVEAU = lib.mkForce module;
       DRM_NOUVEAU_SVM = lib.mkForce (option yes);
       DRM_NOUVEAU_CH7006 = lib.mkForce (option no);
@@ -839,7 +883,7 @@ in
       PM_TRACE_RTC = lib.mkForce (option no);
       DYNAMIC_DEBUG = lib.mkForce no;
       SCHEDSTATS = lib.mkForce no;
-      FUNCTION_PROFILER = lib.mkForce no;
+      FUNCTION_PROFILER = lib.mkForce (option no);
       PRINTK_INDEX = lib.mkForce no;
       SUNRPC_DEBUG = lib.mkForce (option no);
       CRASH_DUMP = lib.mkForce no;
@@ -863,11 +907,59 @@ in
     };
 
     extraMeta = {
-      description = "Ringo dedicated Linux ${branch} kernel v4 (Win11 x86-64-v3, non-x86/legacy pruned, LZ4+deferred-init fast boot, MAD-Kalman BORE-RS, IP_VERSION-fixed GPU-RS + async probe, tickless EDP POWER-RS, Ski-Rental NTSYNC-RS, flow-EWMA NET-RS)";
+      description = "Ringo dedicated Linux ${branch} kernel v4-gpucc (pure C 7 subsystems, Win11 x86-64-v3, non-x86/legacy pruned, LZ4+deferred-init fast boot, gpucc-native unmitigated/untraced profile)";
       inherit branch;
       platforms = [ "x86_64-linux" ];
     };
   }
-)).overrideAttrs (old: {
-  nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ lz4 ];
-})
+)).overrideAttrs (old:
+  {
+    # Keep `gpucc` out of nativeBuildInputs: its freestanding `$out/include/{limits,stddef,stdint}.h`
+    # would otherwise be added via `-isystem` to `NIX_CFLAGS_COMPILE` and shadow glibc for HOSTCC.
+    nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ lz4 ] ++ lib.optionals useGpucc [ python3 ];
+    passthru = (old.passthru or { }) // {
+      inherit ringoCFilesPatch useGpucc;
+    } // lib.optionalAttrs useGpucc {
+      inherit gpucc;
+    };
+  }
+  // lib.optionalAttrs useGpucc {
+    requiredSystemFeatures = (old.requiredSystemFeatures or [ ]) ++ [ "rocm-gpu" ];
+
+    buildPhase = ''
+      runHook preBuild
+      python3 ${./linux-ringo/build-gpucc.py} --nix-kbuild \
+        --srctree "$PWD" \
+        --objtree "$buildRoot" \
+        --work-dir "$NIX_BUILD_TOP/gpucc-work" \
+        --gpucc-dir "${gpucc}/bin" \
+        --jobs "$NIX_BUILD_CORES" \
+        -- "''${makeFlags[@]}"
+      runHook postBuild
+    '';
+
+    preInstall = (old.preInstall or "") + ''
+      real_cc=""
+      new_make_flags=()
+      for flag in "''${makeFlags[@]}"; do
+        case "$flag" in
+          CC=*) real_cc="''${flag#CC=}" ;;
+          *) new_make_flags+=("$flag") ;;
+        esac
+      done
+      if [ -n "$real_cc" ]; then
+        export GPUCC_REAL_CC="$real_cc"
+      else
+        export GPUCC_REAL_CC="$(command -v gcc || command -v cc)"
+      fi
+      export GPUCC_NIX_MODE=1
+      export GPUCC_EMPTY_STUB_O="$NIX_BUILD_TOP/gpucc-work/empty_stub.o"
+      export GPUCC_MANIFEST_PATH="$NIX_BUILD_TOP/gpucc-work/install_manifest.jsonl"
+      export GPUCC_CAPTURE_BASE="$buildRoot"
+      export GPUCC_SRCTREE="$PWD"
+      export GPUCC_LINK_MODE=1
+      new_make_flags+=("CC=$NIX_BUILD_TOP/gpucc-work/capture_cc.sh")
+      makeFlags=("''${new_make_flags[@]}")
+    '';
+  }
+)

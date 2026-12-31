@@ -24,20 +24,42 @@ let
       config = mkPkgsConfig;
     };
 
-  mkOverlayFor =
-    system:
+  mkGpuccFor =
+    system: gpuccSrc: gpuArch:
+    (mkKernelPkgs system).callPackage gpuccSrc {
+      inherit gpuArch;
+    };
+
+  mkOverlayWith =
+    {
+      system,
+      useGpuccKernel ? false,
+      gpucc ? null,
+    }:
     import ../pkgs/lib/mk-overlay.nix {
-      inherit crane;
+      inherit crane useGpuccKernel gpucc;
       kernelPkgs = mkKernelPkgs system;
     };
 
-  mkStandalonePkgs =
-    system:
+  mkOverlayFor = system: mkOverlayWith { inherit system; };
+
+  mkStandalonePkgsWith =
+    {
+      system ? "x86_64-linux",
+      useGpuccKernel ? false,
+      gpucc ? null,
+    }:
     import nixpkgs {
       inherit system;
       config = mkPkgsConfig;
-      overlays = [ (mkOverlayFor system) ];
+      overlays = [
+        (mkOverlayWith {
+          inherit system useGpuccKernel gpucc;
+        })
+      ];
     };
+
+  mkStandalonePkgs = system: mkStandalonePkgsWith { inherit system; };
 
   mkHost =
     {
@@ -47,6 +69,9 @@ let
       extraHomeModules ? [ ],
       defaultUserName ? "ringo",
       includeNixosAlias ? false,
+      useGpuccKernel ? false,
+      gpuccSrc ? null,
+      gpuccArch ? "gfx1101",
     }:
     let
       installJsonPath = hostDir + "/ringo-install.json";
@@ -73,12 +98,7 @@ let
             imports = [ basePrimaryUserModule ] ++ extraHomeModules;
           };
 
-      baseModules = [
-        {
-          nixpkgs.hostPlatform = system;
-          nixpkgs.config = mkPkgsConfig;
-          nixpkgs.overlays = lib.mkBefore [ (mkOverlayFor system) ];
-        }
+      commonModules = [
         nix-flatpak.nixosModules.nix-flatpak
         home-manager.nixosModules.home-manager
         ../configuration.nix
@@ -127,14 +147,36 @@ let
             );
           }
         )
-      ]
-      ++ extraModules;
+      ];
+
+      hostGpucc =
+        if
+          useGpuccKernel
+          && gpuccSrc != null
+          && builtins.pathExists (gpuccSrc + "/default.nix")
+        then
+          mkGpuccFor system gpuccSrc gpuccArch
+        else
+          null;
+      hostUseGpucc = useGpuccKernel && hostGpucc != null;
+      hostOverlay = mkOverlayWith {
+        inherit system;
+        useGpuccKernel = hostUseGpucc;
+        gpucc = hostGpucc;
+      };
+      cpuOverlay = mkOverlayFor system;
 
       mkSystem =
-        modules:
+        overlay: modules:
         lib.nixosSystem {
           specialArgs = { inherit ringoInstall; };
-          modules = baseModules ++ modules;
+          modules = [
+            {
+              nixpkgs.hostPlatform = system;
+              nixpkgs.config = mkPkgsConfig;
+              nixpkgs.overlays = lib.mkBefore [ overlay ];
+            }
+          ] ++ commonModules ++ modules;
         };
 
       hostOverridesModules = [
@@ -148,9 +190,9 @@ let
         }
       ] ++ lib.optional (builtins.pathExists localNixPath) localNixPath;
 
-      standardConfig = mkSystem hostOverridesModules;
-      spConfig = mkSystem ([ ../profiles/ringo-sp.nix ] ++ hostOverridesModules);
-      standardPureConfig = mkSystem [
+      standardConfig = mkSystem hostOverlay (hostOverridesModules ++ extraModules);
+      spConfig = mkSystem hostOverlay ([ ../profiles/ringo-sp.nix ] ++ hostOverridesModules ++ extraModules);
+      standardPureConfig = mkSystem cpuOverlay [
         {
           ringo.spMode.enable = false;
           ringo.spMode.overridesFile = null;
@@ -171,11 +213,14 @@ let
 in
 {
   inherit
+    mkGpuccFor
     mkHost
     mkKernelPkgs
     mkOverlayFor
+    mkOverlayWith
     mkPkgsConfig
     mkStandalonePkgs
+    mkStandalonePkgsWith
     ;
   kernelPkgs = mkKernelPkgs "x86_64-linux";
   mkOverlay = mkOverlayFor "x86_64-linux";

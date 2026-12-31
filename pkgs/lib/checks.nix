@@ -39,31 +39,33 @@ let
       else
         lib.fileset.difference ringoDir (lib.fileset.unions excludedDirs);
   };
-  boreRsSource = pkgs.lib.fileset.toSource {
+  ringoCoreCSource = pkgs.lib.fileset.toSource {
     root = ../..;
     fileset = pkgs.lib.fileset.unions [
-      ../linux-ringo/Cargo.toml
-      ../linux-ringo/src/lib.rs
-      ../linux-ringo/src/core.rs
-      ../linux-ringo/src/gpu_core.rs
-      ../linux-ringo/src/ntsync_core.rs
-      ../linux-ringo/src/zram_core.rs
-      ../linux-ringo/src/power_core.rs
-      ../linux-ringo/src/io_core.rs
-      ../linux-ringo/src/net_core.rs
+      ../linux-ringo/c/ringo_core_types.h
+      ../linux-ringo/c/bore_core.h
+      ../linux-ringo/c/ringo_gpu_core.h
+      ../linux-ringo/c/ringo_ntsync_core.h
+      ../linux-ringo/c/ringo_zram_core.h
+      ../linux-ringo/c/ringo_power_core.h
+      ../linux-ringo/c/ringo_io_core.h
+      ../linux-ringo/c/ringo_net_core.h
+      ../linux-ringo/tests/test_ringo_core.c
     ];
   };
 in
-{
-  ringo-bore-rs = pkgs.runCommand "ringo-bore-rs-check" {
-    nativeBuildInputs = [ pkgs.cargo pkgs.rustc pkgs.stdenv.cc ];
+rec {
+  ringo-bore-rs = pkgs.runCommand "ringo-core-c-check" {
+    nativeBuildInputs = [ pkgs.stdenv.cc ];
   } ''
-    cp -r ${boreRsSource}/pkgs/linux-ringo work
+    cp -r ${ringoCoreCSource}/pkgs/linux-ringo work
     chmod -R u+w work
     cd work
-    cargo test --offline
+    cc -O2 -Wall -Wextra -Werror tests/test_ringo_core.c -o test_ringo_core
+    ./test_ringo_core
     touch "$out"
   '';
+  ringo-core-c = ringo-bore-rs;
 
   steam-lossless-dll = pkgs.runCommand "steam-lossless-dll-check" {
     nativeBuildInputs = [ pkgs.python3 ];
@@ -191,6 +193,7 @@ in
         toplevelDrv = builtins.unsafeDiscardStringContext cfg.system.build.toplevel.drvPath;
         failedAssertions = map (a: a.message) (builtins.filter (a: !a.assertion) cfg.assertions);
         kernelModDirVersion = cfg.boot.kernelPackages.kernel.modDirVersion;
+        kernelUseGpucc = cfg.boot.kernelPackages.kernel.passthru.useGpucc or false;
         nixPackageName = cfg.nix.package.pname or cfg.nix.package.name;
         systemdBoot = cfg.boot.loader.systemd-boot.enable;
         grubEnable = cfg.boot.loader.grub.enable;
@@ -229,6 +232,7 @@ in
       for name, item in data.items():
           assert item["failedAssertions"] == [], f"{name}: failed assertions: {item['failedAssertions']}"
           assert item["kernelModDirVersion"] == expected_kernel, f"{name}: wrong kernel: {item['kernelModDirVersion']} != {expected_kernel}"
+          assert item["kernelUseGpucc"] is False, f"{name}: thin host kernel must not use gpucc by default"
           assert item["nixPackageName"] == "rnix", f"{name}: wrong nix.package: {item['nixPackageName']}"
           assert item["toplevelDrv"].endswith(".drv"), f"{name}: invalid drvPath: {item['toplevelDrv']}"
 

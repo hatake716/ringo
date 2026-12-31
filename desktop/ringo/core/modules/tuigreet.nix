@@ -360,6 +360,13 @@ in
     };
   };
 
+  # Upstream greetd.nix sets Type=idle, which delays tuigreet up to 5s after
+  # plymouth-quit-wait while deferred background jobs finish, leaving bare tty1
+  # exposed between the boot animation and login screen. With silent boot
+  # (consoleLogLevel=0, systemd.show_status=false) and TTYReset/TTYVHangup on
+  # tty1, launch greetd immediately after Plymouth exits.
+  systemd.services.greetd.serviceConfig.Type = lib.mkForce "simple";
+
   systemd.tmpfiles.rules = [
     "d /var/lib/ringo-tuigreet 0755 root root -"
     "C /var/lib/ringo-tuigreet/fastfetch-logo.txt 0644 root root - ${defaultFastfetchLogo}"

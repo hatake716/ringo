@@ -26,13 +26,27 @@ def replace_once(source, old, new, label):
 
 
 def patch_handler(source):
-    old = '''            cancel = threading.Event()
+    prepare_legacy = '            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)'
+    prepare_modern = (
+        '            # #12326: standalone NemoChonk engines do not implement logit_bias, so keeping tools in the prompt under\n'
+        '            # tool_choice="none" leaves nothing to ban [TOOL_CALLS] while parse_tools=False dumps raw markup as text.\n'
+        '            prompt_tools = None if (no_tools and getattr(svc, "nemochonk", False) and not svc._supports_logit_bias()) else tools\n'
+        '            ids, thinking, max_new = svc.prepare(messages, prompt_tools, kw, max_new, force=force, req=req, cancel=cancel)'
+    )
+    prepare_block = prepare_modern if prepare_modern in source else prepare_legacy
+    old = f'''            cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+{prepare_block}
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
-                               {t["name"] for t in extra}) if use_mcp else None'''
-    new = '''            cancel = threading.Event()
+                               {{t["name"] for t in extra}}) if use_mcp else None'''
+    else_prepare = (
+        '                prompt_tools = None if (no_tools and getattr(svc, "nemochonk", False) and not svc._supports_logit_bias()) else tools\n'
+        '                ids, thinking, max_new = svc.prepare(messages, prompt_tools, kw, max_new, force=force, req=req, cancel=cancel)'
+        if prepare_block is prepare_modern else
+        '                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)'
+    )
+    new = f'''            cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             if req.get("strata_context_compaction") is True:
                 if not self._own_page("automatic context compaction can be used"):
@@ -40,12 +54,12 @@ def patch_handler(source):
                 _strata_context_validate_chat_id(req.get("strata_chat_id"))
                 ids, thinking = [], kw.get("enable_thinking", True) is not False
                 run = _strata_context_run(svc, req, messages, tools, kw, max_req, cancel,
-                                          use_mcp, {t["name"] for t in extra} if use_mcp else set(), force)
+                                          use_mcp, {{t["name"] for t in extra}} if use_mcp else set(), force)
             else:
-                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+{else_prepare}
                 _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
                 run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
-                                   {t["name"] for t in extra}) if use_mcp else None'''
+                                   {{t["name"] for t in extra}}) if use_mcp else None'''
     source = replace_once(source, old, new, "initial OpenAI preparation")
     return replace_once(source,
         '''            if validator is not None:

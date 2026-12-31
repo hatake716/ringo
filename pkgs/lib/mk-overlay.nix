@@ -1,4 +1,4 @@
-{ crane ? null, kernelPkgs ? null }:
+{ crane ? null, kernelPkgs ? null, useGpuccKernel ? false, gpucc ? null }:
 final: prev:
 let
   # nixpkgs (cdaea047fcab) で clangStdenv が Clang 23 へ上がったことにより、
@@ -19,7 +19,7 @@ in
   localPackages = import ../default.nix {
     pkgs = final;
     upstreamPkgs = prev;
-    inherit crane kernelPkgs;
+    inherit crane kernelPkgs useGpuccKernel gpucc;
   };
 
   gnustep-base =
@@ -120,6 +120,66 @@ in
       })
     else
       prev.opencode;
+
+  opencode-desktop =
+    if prev ? opencode-desktop && prev.stdenv.hostPlatform.isLinux then
+      prev.opencode-desktop.overrideAttrs (old: {
+        postPatch = (old.postPatch or "") + ''
+          if [ -d "crates/opencode-i18n/locales" ]; then
+            ${prev.buildPackages.python3}/bin/python3 \
+              ${../patches/opencode-desktop-apply-ja.py} \
+              ${../patches/opencode-desktop-ja-fill.json}
+          fi
+        '';
+        postInstall = (old.postInstall or "") + ''
+          # Cargo 1.100+ では OUT_DIR が .../build/opencode-i18n/<hash>/out となるため、
+          # opencode-i18n/build.rs の ancestors().nth(3)/i18n は release/build/i18n に出力される。
+          if [ -d "crates/opencode-i18n/locales" ] && [ ! -d "$out/share/opencode-desktop/i18n" ]; then
+            i18n_dir=""
+            for candidate in \
+              "target/${prev.stdenv.hostPlatform.rust.rustcTargetSpec}/release/i18n" \
+              "target/${prev.stdenv.hostPlatform.rust.rustcTargetSpec}/release/build/i18n" \
+              "target/${prev.stdenv.hostPlatform.rust.rustcTargetSpec}/release-tmp/i18n" \
+              "target/${prev.stdenv.hostPlatform.rust.rustcTargetSpec}/release-tmp/build/i18n" \
+              "target/release/i18n" \
+              "target/release/build/i18n"
+            do
+              if [ -f "$candidate/ja.txt" ] && [ -f "$candidate/ja.spans" ]; then
+                i18n_dir="$candidate"
+                break
+              fi
+            done
+            if [ -z "$i18n_dir" ]; then
+              ja_txt="$(find target -type f -path '*/i18n/ja.txt' | head -n 1 || true)"
+              if [ -n "$ja_txt" ] && [ -f "$(dirname "$ja_txt")/ja.spans" ]; then
+                i18n_dir="$(dirname "$ja_txt")"
+              fi
+            fi
+            if [ -z "$i18n_dir" ]; then
+              echo "opencode-desktop postInstall: externalized i18n directory (ja.txt / ja.spans) not found" >&2
+              find target -maxdepth 4 2>/dev/null >&2 || true
+              exit 1
+            fi
+            mkdir -p "$out/share/opencode-desktop/i18n"
+            for f in "$i18n_dir"/*.txt "$i18n_dir"/*.spans; do
+              [ -f "$f" ] || continue
+              base="$(basename "$f")"
+              case "$base" in
+                en.txt|en.spans) continue ;;
+              esac
+              cp "$f" "$out/share/opencode-desktop/i18n/$base"
+            done
+            chmod 0644 "$out/share/opencode-desktop/i18n/"*
+            test -f "$out/share/opencode-desktop/i18n/ja.txt"
+            test -f "$out/share/opencode-desktop/i18n/ja.spans"
+          fi
+          if [ -e "$out/bin/.opencode-desktop-wrapped" ] && [ ! -e "$out/share/.opencode-desktop-wrapped" ]; then
+            ln -s opencode-desktop "$out/share/.opencode-desktop-wrapped"
+          fi
+        '';
+      })
+    else
+      prev.opencode-desktop;
 
   gamemode =
     if prev ? gamemode then

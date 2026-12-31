@@ -4,7 +4,7 @@
 
 #include <linux/types.h>
 
-#define RINGO_NTSYNC_VERSION		"3.0.0-ringo4"
+#define RINGO_NTSYNC_VERSION		"3.0.0-ringo4-gpucc"
 #define RINGO_NTSYNC_STACK_WAIT_MAX	8
 
 enum ringo_ntsync_type {

@@ -7,13 +7,13 @@ diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
  	  If unsure, say N.
 +
 +config NTSYNC_RINGO_RS
-+	bool "Ringo NTSYNC-RS Rust fast-path and BORE-RS wake coupling"
-+	depends on NTSYNC=y && RUST
++	bool "Ringo NTSYNC-C fast-path and BORE wake coupling"
++	depends on NTSYNC=y
 +	default y
 +	help
-+	  Replaces the stock C ntsync driver with Ringo's Rust state machine,
++	  Replaces the stock ntsync driver with Ringo's pure C state machine,
 +	  stack-allocated wait fast paths, deadlock-free lock-ordered wait_all
-+	  fast path (bypassing global wait_all_lock), and direct BORE-RS
++	  fast path (bypassing global wait_all_lock), and direct BORE
 +	  futex_waiting wake coupling.
  
  config VCPU_STALL_DETECTOR
@@ -21,27 +21,15 @@ diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
 diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
 --- a/drivers/misc/Makefile
 +++ b/drivers/misc/Makefile
-@@ -53,7 +53,12 @@
+@@ -53,7 +53,11 @@
  obj-$(CONFIG_PVPANIC)   	+= pvpanic/
  obj-$(CONFIG_UACCE)		+= uacce/
  obj-$(CONFIG_XILINX_SDFEC)	+= xilinx_sdfec.o
 +ifdef CONFIG_NTSYNC_RINGO_RS
-+RINGO_CROSS_LTO_ntsync_rs	:= y
-+obj-y				+= ntsync_ringo_ffi.o ntsync_rs.o
++obj-y				+= ntsync_ringo_ffi.o ntsync_c.o
 +else
  obj-$(CONFIG_NTSYNC)		+= ntsync.o
 +endif
  obj-$(CONFIG_HI6421V600_IRQ)	+= hi6421v600-irq.o
  obj-$(CONFIG_OPEN_DICE)		+= open-dice.o
  obj-$(CONFIG_GP_PCI1XXXX)	+= mchp_pci1xxxx/
-diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
---- a/rust/bindings/bindings_helper.h
-+++ b/rust/bindings/bindings_helper.h
-@@ -179,3 +179,7 @@
- #if defined(CONFIG_RINGO_GPU_RS)
- #include <linux/ringo_gpu.h>
- #endif
-+
-+#if defined(CONFIG_NTSYNC_RINGO_RS)
-+#include <linux/ringo_ntsync.h>
-+#endif

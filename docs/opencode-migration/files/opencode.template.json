@@ -40,6 +40,20 @@
             { "id": "high", "settings": { "reasoningEffort": "high" } },
             { "id": "xhigh", "settings": { "reasoningEffort": "xhigh" } }
           ]
+        },
+        "muse_glimmer_iq3_s": {
+          "modelID": "glimmer-gsq-rco-iq3_s",
+          "name": "Meta Muse-Glimmer 1.5 30B GSQ-RCO-IQ3_S",
+          "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"], "reasoning": { "supported": true } },
+          "compatibility": { "reasoningField": "reasoning_content" },
+          "limit": { "context": 524288, "input": 524280, "output": 16384 },
+          "settings": { "reasoningEffort": "xhigh" },
+          "variants": [
+            { "id": "low", "settings": { "reasoningEffort": "low" } },
+            { "id": "medium", "settings": { "reasoningEffort": "medium" } },
+            { "id": "high", "settings": { "reasoningEffort": "high" } },
+            { "id": "xhigh", "settings": { "reasoningEffort": "xhigh" } }
+          ]
         }
       }
     }

@@ -4,7 +4,7 @@
 
 #include <linux/types.h>
 
-#define RINGO_ZRAM_VERSION	"3.0.0-ringo4"
+#define RINGO_ZRAM_VERSION	"3.0.0-ringo4-gpucc"
 
 struct ringo_zram_stats {
 	u64 same_filled_hits;

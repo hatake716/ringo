@@ -36,12 +36,12 @@ let
     if fastCrane.hasCrane then
       fastCrane.craneLib.buildDepsOnly {
         pname = "strata-rs-deps";
-        version = "0.2.37";
+        version = "0.2.47";
         dummySrc = strataDummySrc;
         cargoTomlContents = ''
           [package]
           name = "strata-rs-deps"
-          version = "0.2.37"
+          version = "0.2.47"
         '';
         inherit cargoLock;
         cargoVendorDir = fastCrane.craneLib.vendorCargoDeps {
@@ -59,7 +59,7 @@ let
     if !fastCrane.hasCrane then
       fastCrane.mkFastPackage {
         pname = "strata-rs";
-        version = "0.2.37";
+        version = "0.2.47";
         inherit depsSrc cargoLock;
         src = fullSrc;
         cargoExtraArgs = "--locked -p strata-cli -p strata-agent -p mcp-nixos";
@@ -96,7 +96,7 @@ let
     if fastCrane.hasCrane then
       fastCrane.mkFastPackage {
         pname = "strata-rs-${crate}";
-        version = "0.2.37";
+        version = "0.2.47";
         src = fastCrane.mkMemberSrc {
           dummySrc = strataDummySrc;
           realSrc = lib.fileset.toSource {
@@ -178,7 +178,7 @@ let
 in
 if fastCrane.hasCrane then
   pkgs.symlinkJoin {
-    name = "strata-rs-0.2.37";
+    name = "strata-rs-0.2.47";
     paths = builtins.attrValues crates;
     passthru = {
       inherit crates;

@@ -1161,7 +1161,7 @@ pub fn record_app_launch(desktop_id: &str) {
             format!("{trimmed}.desktop")
         }
     });
-    if app_resolver::is_shell_ui_app_id(canonical.trim_end_matches(".desktop")) {
+    if app_resolver::is_shell_ui_app_id(canonical.strip_suffix(".desktop").unwrap_or(&canonical)) {
         return;
     }
     let dedup_key = canonical.to_ascii_lowercase();

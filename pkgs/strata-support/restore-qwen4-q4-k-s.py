@@ -31,7 +31,7 @@ PLE_NAME = "Qwen4-35B-A3B-PLE-Q8_0.gguf"
 PLE_BYTES = 21_760_423_792
 PLE_SHA256 = "d40e5a44c5859d1a9c215c219feb1108d212898f8f3b74565703e3147d7bbf56"
 
-TERMINAL = Path.home() / "src/Strata-0.2.37/terminal"
+TERMINAL = Path.home() / "src/Strata-0.2.47/terminal"
 MODELS_ROOT = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "strata/models/qwen4-35b-a3b"
 PREP_DIR = MODELS_ROOT / "gguf" / "gsq-rco-q4_k_s"
 
@@ -107,7 +107,7 @@ def run_step(cmd: list[str]) -> None:
 
 def main() -> int:
     if not TERMINAL.is_dir():
-        raise RuntimeError(f"Expected Strata 0.2.37 terminal checkout at {TERMINAL}")
+        raise RuntimeError(f"Expected Strata 0.2.47 terminal checkout at {TERMINAL}")
     sys.path.insert(0, str(TERMINAL))
 
     from strata_control import qwen4_family

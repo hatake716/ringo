@@ -40,8 +40,24 @@
         else
           { };
 
+      devUseGpucc = devHost.useGpuccKernel or false;
+      localGpuccPkg =
+        if
+          devUseGpucc
+          && (devHost.gpuccSrc or null) != null
+          && builtins.pathExists (devHost.gpuccSrc + "/default.nix")
+        then
+          hostBuilder.mkGpuccFor "x86_64-linux" devHost.gpuccSrc (devHost.gpuccArch or "gfx1101")
+        else
+          null;
+
       hostOut = hostBuilder.mkHost ({ hostDir = ./.; } // devHost);
-      standalonePkgs = hostBuilder.mkStandalonePkgs "x86_64-linux";
+      standalonePkgs = hostBuilder.mkStandalonePkgsWith {
+        system = "x86_64-linux";
+        useGpuccKernel = devUseGpucc && localGpuccPkg != null;
+        gpucc = localGpuccPkg;
+      };
+      cpuStandalonePkgs = hostBuilder.mkStandalonePkgs "x86_64-linux";
       kernelPkgs = hostBuilder.kernelPkgs;
       mkOverlay = hostBuilder.mkOverlay;
       ringoUiAssets = import ./desktop/ringo/ui/assets.nix { pkgs = standalonePkgs; };
@@ -121,10 +137,14 @@
       # overlays と config はホスト構成と同一のため drvPath は一致する。
       packages.x86_64-linux = standalonePkgs.localPackages // {
         installer-iso = installerConfig.config.system.build.isoImage;
+      } // lib.optionalAttrs (localGpuccPkg != null) {
+        gpucc = localGpuccPkg;
       };
 
       legacyPackages.x86_64-linux = {
         linux-ringo-dev = standalonePkgs.localPackages.linux-ringo.passthru.dev;
+        linux-ringo-cpu = cpuStandalonePkgs.localPackages.linux-ringo;
+        v4l2loopback-ringo-cpu = cpuStandalonePkgs.localPackages.v4l2loopback-ringo;
         cacheExtras = {
           gnustep-base = standalonePkgs.gnustep-base;
           unar = standalonePkgs.unar;
@@ -166,18 +186,56 @@
           '';
         };
         kernel = kernelPkgs.mkShell {
-          nativeBuildInputs =
-            (standalonePkgs.localPackages.linux-ringo.nativeBuildInputs or [ ])
-            ++ [
-              kernelPkgs.ccache
-              kernelPkgs.zstd
-              kernelPkgs.pahole
-            ];
+          nativeBuildInputs = [
+            kernelPkgs.gnumake
+            kernelPkgs.gcc
+            kernelPkgs.binutils
+            kernelPkgs.bison
+            kernelPkgs.flex
+            kernelPkgs.perl
+            kernelPkgs.bc
+            kernelPkgs.openssl.dev
+            kernelPkgs.elfutils.dev
+            kernelPkgs.zlib.dev
+            kernelPkgs.gmp.dev
+            kernelPkgs.mpfr.dev
+            kernelPkgs.libmpc
+            kernelPkgs.python3
+            kernelPkgs.lz4
+            kernelPkgs.pkg-config
+            kernelPkgs.rsync
+            kernelPkgs.util-linux
+            kernelPkgs.ccache
+            kernelPkgs.kmod
+            kernelPkgs.zstd
+            kernelPkgs.pahole
+            kernelPkgs.gnupatch
+            kernelPkgs.gnutar
+            kernelPkgs.gzip
+            kernelPkgs.cpio
+            kernelPkgs.e2fsprogs
+            kernelPkgs.qemu_kvm
+          ] ++ lib.optional (localGpuccPkg != null) localGpuccPkg;
+          buildInputs = [
+            kernelPkgs.openssl
+            kernelPkgs.elfutils
+            kernelPkgs.zlib
+            kernelPkgs.gmp
+            kernelPkgs.mpfr
+            kernelPkgs.libmpc
+          ];
+          RINGO_BUSYBOX_BIN = "${kernelPkgs.busybox}/bin/busybox";
+          PKG_CONFIG_PATH = "${kernelPkgs.openssl.dev}/lib/pkgconfig:${kernelPkgs.elfutils.dev}/lib/pkgconfig:${kernelPkgs.zlib.dev}/lib/pkgconfig";
+          CPATH = "${kernelPkgs.openssl.dev}/include:${kernelPkgs.elfutils.dev}/include:${kernelPkgs.zlib.dev}/include:${kernelPkgs.gmp.dev}/include:${kernelPkgs.mpfr.dev}/include:${kernelPkgs.libmpc}/include";
+          LIBRARY_PATH = "${kernelPkgs.openssl.out}/lib:${kernelPkgs.elfutils.out}/lib:${kernelPkgs.zlib.out}/lib:${kernelPkgs.gmp.out}/lib:${kernelPkgs.mpfr.out}/lib:${kernelPkgs.libmpc}/lib";
+          NIX_LDFLAGS = "-rpath ${kernelPkgs.openssl.out}/lib -rpath ${kernelPkgs.elfutils.out}/lib -rpath ${kernelPkgs.zlib.out}/lib -L${kernelPkgs.openssl.out}/lib -L${kernelPkgs.elfutils.out}/lib -L${kernelPkgs.zlib.out}/lib";
           shellHook = ''
+            export RINGO_BUSYBOX_BIN="${kernelPkgs.busybox}/bin/busybox"
+            ${lib.optionalString (localGpuccPkg != null) ''export RINGO_GPUCC_DIR="${localGpuccPkg}/bin"''}
             export CCACHE_DIR="''${XDG_CACHE_HOME:-$HOME/.cache}/ringo/kernel-ccache"
             mkdir -p "$CCACHE_DIR"
             ringo-kernel-dev-make() {
-              make -j"$(nproc)" LLVM=1 LLVM_IAS=1 CC="ccache clang" HOSTCC="ccache clang" "$@"
+              make -j"$(nproc)" CC="ccache gcc" HOSTCC="ccache gcc" "$@"
             }
             export -f ringo-kernel-dev-make
           '';

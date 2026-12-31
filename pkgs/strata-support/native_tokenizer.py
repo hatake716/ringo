@@ -208,6 +208,32 @@ _packs = weakref.WeakValueDictionary()
 _pack_lock = threading.Lock()
 
 
+def _load_upstream_tokenizer(directory):
+    try:
+        import strata_tokenizer as ST
+    except ModuleNotFoundError:
+        for env_name in ("STRATA_SOURCE", "STRATA_TEST_SOURCE"):
+            src = os.environ.get(env_name)
+            if src:
+                tools = str(Path(src) / "tools")
+                if tools not in sys.path:
+                    sys.path.insert(0, tools)
+        import strata_tokenizer as ST
+    vocab = json.loads((directory / "vocab.json").read_text(encoding="utf-8"))
+    tokens = [None] * len(vocab)
+    for token, idx in vocab.items():
+        tokens[idx] = token
+    merges = [m for m in (directory / "merges.txt").read_text(encoding="utf-8").split("\n") if m]
+    types = json.loads((directory / "token_type.json").read_text(encoding="utf-8"))
+    tcfg = json.loads((directory / "tokenizer.json").read_text(encoding="utf-8"))
+    return ST.Tokenizer(
+        tokens, merges, types,
+        tcfg.get("pre") or "qwen35",
+        tcfg.get("special_ids") or None,
+        normalizer=tcfg.get("normalizer"),
+    )
+
+
 def load_pack(directory):
     directory = Path(directory).resolve()
     with _pack_lock:
@@ -218,6 +244,10 @@ def load_pack(directory):
         key = directory, tuple(revision)
         tok = _packs.get(key)
         if tok is None:
-            tok = NativeTokenizer(directory)
+            config = json.loads((directory / "tokenizer.json").read_text(encoding="utf-8"))
+            if config.get("model") == "gpt2" and config.get("pre") in ("qwen35", "qwen4"):
+                tok = NativeTokenizer(directory)
+            else:
+                tok = _load_upstream_tokenizer(directory)
             _packs[key] = tok
         return tok

@@ -21,7 +21,7 @@ diff --git a/arch/x86/Kconfig.cpu b/arch/x86/Kconfig.cpu
 diff --git a/arch/x86/Makefile b/arch/x86/Makefile
 --- a/arch/x86/Makefile
 +++ b/arch/x86/Makefile
-@@ -168,6 +168,12 @@
+@@ -168,6 +168,10 @@
  
          # generate_rust_target.rs handles Rust APX gating.
          KBUILD_RUSTFLAGS += -Ctarget-cpu=native
@@ -29,8 +29,6 @@ diff --git a/arch/x86/Makefile b/arch/x86/Makefile
 +        KBUILD_CFLAGS += -march=x86-64-v3 -mtune=generic
 +        KBUILD_CFLAGS += $(call cc-option,-mno-apx-features=egpr)
 +        KBUILD_CFLAGS += -mno-sse -mno-mmx -mno-sse2 -mno-3dnow -mno-avx -mno-avx2 -mno-fma -mno-f16c -mno-sse4a
-+        KBUILD_RUSTFLAGS += -Ctarget-cpu=x86-64-v3
-+        KBUILD_RUSTFLAGS += -Ctarget-feature=-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,-fma,-f16c
  else
          KBUILD_CFLAGS += -march=x86-64 -mtune=generic
          KBUILD_RUSTFLAGS += -Ctarget-cpu=x86-64 -Ztune-cpu=generic

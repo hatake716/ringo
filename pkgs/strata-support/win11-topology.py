@@ -13,6 +13,32 @@ DISPLAY = "0000:06:00.0"
 GUEST = "0000:0b:00.0"
 SPLIT_FLAGS = {"--layer-split", "--trim-stage-weights", "--pipeline-windows", "--vram-reserve-later-mib"}
 DISPLAY_BALANCED_OPTIONS = {"--vram-reserve-mib": "1536", "--prefill": "auto", "--spec": "2"}
+GLIMMER_SINGLE_CARD_STRIP = {
+    "--gpus",
+    "--split-layer",
+    "--vision-mode",
+    "--mmproj-ram",
+    "--ctx",
+    "--capacity",
+    "--max-context",
+    "--kv",
+    "--kv-swa",
+    "--host-selector",
+    "--elastic",
+    "--kv-init",
+    "--prefill-chunk",
+}
+GLIMMER_DISPLAY_OPTIONS = {
+    "--gpus": "1",
+    "--vision-mode": "cpu",
+    "--host-selector": "1",
+    "--ctx": "131072",
+    "--kv": "q8_0",
+    "--kv-swa": "q8_0",
+    "--elastic": "1",
+    "--kv-init": "16384",
+    "--prefill-chunk": "1024",
+}
 
 
 def card_uuid(bdf):
@@ -79,12 +105,21 @@ def install(namespace):
             for flag, value in zip(args, args[1:])
         )
 
-    def single_card_args(args, balanced_display):
+    def is_glimmer(exe):
+        name = Path(str(exe)).name.lower().removesuffix(".exe")
+        return name.startswith(("strata-glimmer", "strata-muse")) and not name.endswith("-ref")
+
+    def single_card_args(args, balanced_display, glimmer_display=False):
         removed = SPLIT_FLAGS
-        if balanced_display:
+        if glimmer_display:
+            removed = removed.union(GLIMMER_SINGLE_CARD_STRIP)
+        elif balanced_display:
             removed = removed.union(DISPLAY_BALANCED_OPTIONS, {"--kv-resident"})
         result = [arg for group in groups(args) if group[0] not in removed for arg in group]
-        if balanced_display:
+        if glimmer_display:
+            for flag, value in GLIMMER_DISPLAY_OPTIONS.items():
+                result.extend([flag, value])
+        elif balanced_display:
             for flag, value in DISPLAY_BALANCED_OPTIONS.items():
                 result.extend([flag, value])
             if "--kv-grow" not in result:
@@ -107,6 +142,7 @@ def install(namespace):
             with engine_cards(wait=not lazy) as cards:
                 env = dict(base_env)
                 balanced_display = False
+                glimmer_display = False
                 if Path(exe).name == "strata-q4-lite":
                     # Standalone .strata engine takes one device; prefer guest card when free.
                     bdf = GUEST if len(cards) > 1 else DISPLAY
@@ -114,7 +150,8 @@ def install(namespace):
                     cards = cards[-1:]
                 else:
                     self.host_gpu_indices = list(range(len(cards)))
-                    balanced_display = len(cards) == 1 and is_q4_balanced(exe, base_args)
+                    glimmer_display = len(cards) == 1 and is_glimmer(exe)
+                    balanced_display = len(cards) == 1 and not glimmer_display and is_q4_balanced(exe, base_args)
                 self.host_gpu_uuids = tuple(cards)
                 devices = ",".join(str(i) for i in range(len(cards)))
                 env.update(ROCR_VISIBLE_DEVICES=",".join(cards), HIP_VISIBLE_DEVICES=devices,
@@ -122,10 +159,13 @@ def install(namespace):
                 args = base_args
                 retries = base_retries
                 if len(cards) == 1:
-                    args = single_card_args(base_args, balanced_display)
-                    retries = {key: single_card_args(alt, balanced_display) for key, alt in base_retries.items()}
+                    args = single_card_args(base_args, balanced_display, glimmer_display=glimmer_display)
+                    retries = {key: single_card_args(alt, balanced_display, glimmer_display=glimmer_display) for key, alt in base_retries.items()}
                     for key in ("STRATA_SPLIT_OWN_BUFFERS", "STRATA_MTP_STAGE0"):
                         env.pop(key, None)
+                    if glimmer_display:
+                        env["GLIMMER_IQ_REPACK"] = "0"
+                        env.pop("GLIMMER_DRAFT_DEVICE", None)
                 if not lazy:
                     print(f"[strata] host GPU(s): {','.join(cards)}", flush=True)
                 for key, alt in retries.items():
@@ -160,8 +200,21 @@ def install(namespace):
             self.gpu_index = devices[0]
         if devices is not None:
             args = self.engine.spawn[1]
-            self.terminal_configured_split = args[args.index("--layer-split") + 1] if "--layer-split" in args else None
-            self.terminal_topology_mode = "layer split (configured)" if self.terminal_configured_split else "single GPU or CPU"
+            if "--layer-split" in args and args.index("--layer-split") + 1 < len(args):
+                self.terminal_configured_split = args[args.index("--layer-split") + 1]
+                self.terminal_topology_mode = "layer split (configured)"
+            elif "--split-layer" in args and args.index("--split-layer") + 1 < len(args):
+                val = args[args.index("--split-layer") + 1]
+                self.terminal_configured_split = val if str(val) != "0" else None
+                self.terminal_topology_mode = "layer split (configured)" if self.terminal_configured_split else (
+                    "layer split (auto)" if "--gpus" in args and args.index("--gpus") + 1 < len(args) and str(args[args.index("--gpus") + 1]) == "2" else "single GPU or CPU"
+                )
+            elif "--gpus" in args and args.index("--gpus") + 1 < len(args) and str(args[args.index("--gpus") + 1]) == "2":
+                self.terminal_configured_split = None
+                self.terminal_topology_mode = "layer split (auto)"
+            else:
+                self.terminal_configured_split = None
+                self.terminal_topology_mode = "single GPU or CPU"
         return start_telemetry(self)
 
     @wraps(ensure_loaded)

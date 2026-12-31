@@ -1,8 +1,8 @@
 diff --git a/engine/src/core/expert_source.cpp b/engine/src/core/expert_source.cpp
-index 223426b..efc7d03 100644
+index f6d7779..ccd9072 100644
 --- a/engine/src/core/expert_source.cpp
 +++ b/engine/src/core/expert_source.cpp
-@@ -1606,13 +1606,11 @@ void FileExpertSource::close() {
+@@ -1740,11 +1740,11 @@ void FileExpertSource::close() {
      io_stop();
      inputs_.clear();
      if (complement_arena_ != nullptr) {
@@ -10,47 +10,41 @@ index 223426b..efc7d03 100644
 +        if (complement_locked_ > 0)
 +            strata::platform::unlock_resident((uint8_t*) complement_arena_ + complement_lock_off_, complement_locked_);
          if (complement_pinned_ && !complement_registered_) (void) cudaFreeHost(complement_arena_);
--        else {
+         else {
 -            if (complement_registered_) (void) cudaHostUnregister(complement_arena_);
 -            if (complement_locked_ > 0)
 -                strata::platform::unlock_resident((uint8_t*) complement_arena_ + complement_lock_off_, complement_locked_);
--            std::free(complement_arena_);
--        }
-+        else std::free(complement_arena_);
-     }
-     if (xstage_ != nullptr) {
-         if (xstage_pinned_) (void) cudaFreeHost(xstage_);
-@@ -3810,12 +3808,10 @@ bool FileExpertSource::pin_cache_complement(
+ #if defined(_WIN32) && defined(STRATA_Q4_LITE)
+             if (complement_virtual_alloc_) (void) VirtualFree(complement_arena_, 0, MEM_RELEASE);
+             else
+@@ -4622,10 +4622,10 @@ bool FileExpertSource::pin_cache_complement(
  #endif
      auto release = [&]() {
          if (arena == nullptr) return;
 +        if (partial_pin > 0) (void) cudaHostUnregister(arena);
 +        if (locked > 0) strata::platform::unlock_resident((uint8_t*) arena + lock_off, locked);
          if (pinned_ok) (void) cudaFreeHost(arena);
--        else {
+         else {
 -            if (partial_pin > 0) (void) cudaHostUnregister(arena);
 -            if (locked > 0) strata::platform::unlock_resident((uint8_t*) arena + lock_off, locked);
--            std::free(arena);
--        }
-+        else std::free(arena);
-         arena = nullptr;
-     };
- #if defined(__linux__)
-@@ -3902,6 +3898,13 @@ bool FileExpertSource::pin_cache_complement(
-             std::fprintf(stderr, "FileExpertSource: WARNING: NUMA placement FAILED: the complement is not page-locked, "
-                                  "nothing placed\n");
+ #if defined(_WIN32) && defined(STRATA_Q4_LITE)
+             if (virtual_alloc) (void) VirtualFree(arena, 0, MEM_RELEASE);
+             else
+@@ -4765,6 +4765,13 @@ bool FileExpertSource::pin_cache_complement(
+             }
          }
-+#endif
+ #endif
 +#if defined(__linux__) && defined(STRATA_USE_HIP)
 +        if (getenv("STRATA_RESIDENT_MLOCK") &&
 +            strcmp(getenv("STRATA_RESIDENT_MLOCK"), "1") == 0) {
 +            fprintf(stderr, "strict OS lock uses page-aligned ordinary RAM, bypasses driver host allocation\n");
 +            paced = true;
 +        }
- #endif
-         if (pin && !paced) {
-             const cudaError_t allocated = cudaHostAlloc(&arena, (size_t) bytes,
-@@ -4207,6 +4210,41 @@ bool FileExpertSource::pin_cache_complement(
++#endif
+ #ifdef STRATA_Q4_LITE
+         if (pin && !paced && !wddm_skip_pin && !wddm_partial) {
+ #else
+@@ -5322,6 +5329,41 @@ bool FileExpertSource::pin_cache_complement(
          release();
          return false;
      }
@@ -93,13 +87,13 @@ index 223426b..efc7d03 100644
      // The mapped pages this process touched (the GPU cache's fill and this copy) leave its working set for the
      // standby list: VirtualUnlock on pages that are not locked does exactly that (it then reports ERROR_NOT_LOCKED).
 diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
-index 08273c3..fc69e4b 100644
+index 87b184e..098dc85 100644
 --- a/engine/src/program/generate.cpp
 +++ b/engine/src/program/generate.cpp
-@@ -11398,6 +11398,17 @@ int main(int argc, char** argv) {
-         src.budget_is_automatic(ram_fallback_resident);   // its clamp line then names no flag
+@@ -17846,6 +17846,17 @@ int main(int argc, char** argv) {
          bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
-                                                     o.resident_headroom, o.resident_budget, &rank_all);
+                                                     o.resident_headroom, o.resident_budget, &rank_all,
+                                                     unified_fill ? &unified_gpu_fill : nullptr);
 +#if defined(__linux__) && defined(STRATA_USE_HIP)
 +        if (!resident_ok) {
 +            const char* mlock_env = std::getenv("STRATA_RESIDENT_MLOCK");

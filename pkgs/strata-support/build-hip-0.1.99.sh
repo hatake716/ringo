@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# Build the local gfx1101 HIP 0.1.89 engines and CPU vision encoder from Strata 0.2.37.
+# Build the local gfx1101 HIP 0.1.99 engines and CPU vision encoder from Strata 0.2.47.
 set -euo pipefail
 
 if [[ -z "${ROCM_PATH:-}" ]]; then
   exec strata-runtime bash "$0" "$@"
 fi
 
-source_dir=${1:-"$HOME/src/Strata-0.2.37"}
+source_dir=${1:-"$HOME/src/Strata-0.2.47"}
 script_dir="$(cd "$(dirname "$0")" && pwd)"
-resident_patch="$script_dir/resident-mlock-0.1.62.patch"
+resident_patch="$script_dir/resident-mlock-0.1.99.patch"
 build_dir="$source_dir/build-gfx1101"
 vision_dir="$source_dir/build-vision"
 runtime_dir="$source_dir/terminal/engine"
 
-if [[ "$(git -C "$source_dir" rev-parse HEAD)" != "7c98495a367b22cd968bb46f0a474058dbaf377b" ]]; then
-  echo "Expected the 0.2.37 / Control 0.1.89 checkout at $source_dir" >&2
+if [[ "$(git -C "$source_dir" rev-parse HEAD)" != "03bfd7fa6b43cb5cde8f060b01ffb526eda0d7b3" ]]; then
+  echo "Expected the 0.2.47 / Control 0.1.99 checkout at $source_dir" >&2
   exit 1
 fi
 if ! git -C "$source_dir" apply --reverse --check "$resident_patch" 2>/dev/null; then
@@ -43,8 +43,8 @@ trap 'rm -rf -- "$stage_dir"' EXIT
 install -m755 "$build_dir/strata" "$build_dir/strata-device" \
   "$vision_dir/bin/strata-vision" "$stage_dir/"
 engine_version=$("$stage_dir/strata" --version)
-if [[ "$engine_version" != "strata 0.1.89" ]]; then
-  echo "Expected strata 0.1.89, built $engine_version" >&2
+if [[ "$engine_version" != "strata 0.1.99" ]]; then
+  echo "Expected strata 0.1.99, built $engine_version" >&2
   exit 1
 fi
 
@@ -60,12 +60,12 @@ import setup
 
 if setup.engine_src().resolve() != Path(sys.argv[2]).resolve() / "engine":
     raise SystemExit(f"Unexpected engine_src: {setup.engine_src()}")
-if setup.source_version() != "0.1.89":
-    raise SystemExit(f"Expected source_version 0.1.89, got {setup.source_version()}")
+if setup.source_version() != "0.1.99":
+    raise SystemExit(f"Expected source_version 0.1.99, got {setup.source_version()}")
 metadata = {
     "source": "local-hip",
     "backend": "hip",
-    "version": "0.1.89",
+    "version": "0.1.99",
     "archs": ["gfx1101"],
     "vision": "cpu",
     "lib_dirs": [str(Path(os.environ["ROCM_PATH"]) / "lib")],
