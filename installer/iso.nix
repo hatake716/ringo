@@ -473,6 +473,7 @@ in
     fallback = true;
     max-jobs = 1;
     cores = 4;
+    http-connections = 10;
     download-buffer-size = 33554432;
   };
   programs.git.enable = lib.mkForce false;

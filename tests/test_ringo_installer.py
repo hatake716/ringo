@@ -186,7 +186,7 @@ class RingoInstallerTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertIn("1.5.8", ver_proc.stdout)
+        self.assertIn("1.5.9", ver_proc.stdout)
 
         cpu_proc = subprocess.run(
             [str(bin_path), "--check-cpu"],
@@ -382,6 +382,7 @@ class RingoInstallerTests(unittest.TestCase):
                   storeContentsCount = builtins.length c.isoImage.storeContents;
                   extraSubstituters = c.nix.settings.extra-substituters;
                   extraTrustedKeys = c.nix.settings.extra-trusted-public-keys;
+                  httpConnections = c.nix.settings.http-connections;
                   initrdMods = c.boot.initrd.availableKernelModules;
                   kernelModDirVersion = c.boot.kernelPackages.kernel.modDirVersion;
                   registryKeys = builtins.attrNames c.nix.registry;
@@ -414,6 +415,7 @@ class RingoInstallerTests(unittest.TestCase):
             "ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo=",
             imeta["extraTrustedKeys"],
         )
+        self.assertEqual(imeta["httpConnections"], 10)
         self.assertEqual(imeta["kernelModDirVersion"], expected_kernel_mod_dir_version())
         self.assertEqual(imeta["registryKeys"], [])
         self.assertFalse(imeta["memtestEnable"])

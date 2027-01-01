@@ -1,8 +1,8 @@
 {
   "antigravity-cli": {
-    "hash": "sha512-wJS8JvKOX+GAitncaDYssePTuqAt28dDHaha7naiQIh1Vss09BKBDMlThRsy5cuWZwE3ldV0sbz7tjfIn0nJag==",
-    "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.6-5246849309868032/linux-x64/cli_linux_x64.tar.gz",
-    "version": "1.6.6"
+    "hash": "sha512-zeKfH4JEasAeexKmmn5CYL2nM7/OtgxEJ1CVOZfojMZfmadnGJXj0CEeSFdvMw6kEJDg79c7e+9LAcX6wXm/Lw==",
+    "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.8-5104490874011648/linux-x64/cli_linux_x64.tar.gz",
+    "version": "1.6.8"
   },
   "antigravity-hub": {
     "buildId": "4643048328658944",
@@ -27,9 +27,9 @@
     "version": "2.1.358"
   },
   "claude-desktop": {
-    "hash": "sha256-DJz/qqGj0PjlK5UDUe65M48RCmfr8qLf7bAXrtBaK2E=",
-    "url": "https://downloads.claude.ai/claude-desktop/apt/stable/pool/main/c/claude-desktop/claude-desktop_20.10192.1_amd64.deb",
-    "version": "20.10192.1"
+    "hash": "sha256-66I/HywV6Ts1gVin9qdFB7hl93x6q91W2NeuyrAfBro=",
+    "url": "https://downloads.claude.ai/claude-desktop/apt/stable/pool/main/c/claude-desktop/claude-desktop_20.12914.0_amd64.deb",
+    "version": "20.12914.0"
   },
   "codex": {
     "hash": "sha256-LLi8w5KrfVoY52e71zUPvYjUma2iXWunuq8z3BC3DLI=",

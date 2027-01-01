@@ -1647,6 +1647,9 @@ pub fn build_netinstall_nix_args(target_attr: &str) -> Vec<String> {
         "--option".to_string(),
         "cores".to_string(),
         "4".to_string(),
+        "--option".to_string(),
+        "http-connections".to_string(),
+        "10".to_string(),
         target_attr.to_string(),
     ]
 }
@@ -2617,6 +2620,7 @@ NAME="nvme0n1p5" PATH="/dev/nvme0n1p5" SIZE="1073741824" TYPE="part" FSTYPE="ntf
         assert!(joined.contains(RINGO_CACHE_URL));
         assert!(joined.contains(CACHE_NIXOS_PUBKEY));
         assert!(joined.contains(RINGO_CACHE_PUBKEY));
+        assert!(args.windows(3).any(|w| w == ["--option", "http-connections", "10"]));
         assert!(!args.contains(&"--offline".to_string()));
     }
 

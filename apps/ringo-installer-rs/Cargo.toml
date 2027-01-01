@@ -1,6 +1,6 @@
 [package]
 name = "ringo-installer"
-version = "1.5.8"
+version = "1.5.9"
 edition = "2021"
 description = "Interactive terminal installer for Ringo OS"
 license = "MIT"
