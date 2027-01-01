@@ -409,6 +409,17 @@ pub struct OverlayState {
     pam_tx: Option<Receiver<bool>>,
     cached_surfaces: HashMap<String, (u64, RasterSurface)>,
     cached_overview_headers: HashMap<String, (u64, RasterSurface)>,
+    cached_overview_hover: HashMap<String, (u64, OverviewHoverPatch)>,
+}
+
+#[derive(Debug)]
+pub struct OverviewHoverPatch {
+    pub x: f32,
+    pub y: f32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub version: u64,
 }
 
 impl OverlayState {
@@ -555,15 +566,25 @@ impl OverlayState {
         }
     }
 
+    pub fn release_uploaded_overview_hover_rgba(&mut self, output_name: &str) {
+        if let Some((_, patch)) = self.cached_overview_hover.get_mut(output_name) {
+            if !patch.rgba.is_empty() {
+                patch.rgba = Vec::new();
+            }
+        }
+    }
+
     pub fn remove_output(&mut self, output_name: &str) {
         self.cached_surfaces.remove(output_name);
         self.cached_overview_headers.remove(output_name);
+        self.cached_overview_hover.remove(output_name);
     }
 
     pub fn clear_cache_if_idle(&mut self) {
         if !self.any_active() {
             self.cached_surfaces.clear();
             self.cached_overview_headers.clear();
+            self.cached_overview_hover.clear();
         }
     }
 
@@ -573,6 +594,7 @@ impl OverlayState {
         self.overview_mode = OverviewMode::Closed;
         self.overview_drag = None;
         self.overview_hover = None;
+        self.cached_overview_hover.clear();
         self.app_grid_active = false;
         self.switcher_active = false;
         self.tile_preview_overlay = None;
@@ -617,6 +639,7 @@ impl OverlayState {
                     self.lock_password.clear();
                     self.cached_surfaces.clear();
                     self.cached_overview_headers.clear();
+                    self.cached_overview_hover.clear();
                     self.bump();
                     return true;
                 }
@@ -750,11 +773,6 @@ impl OverlayState {
                 d.window_id.hash(&mut hasher);
                 format!("{:?}", d.hovered_target).hash(&mut hasher);
             }
-            let grid_hover = match self.overview_hover {
-                Some(OverviewHoverTarget::AllCloseOverview) => None,
-                other => other,
-            };
-            format!("{grid_hover:?}").hash(&mut hasher);
         }
         let key = hasher.finish();
         if self.cached_surfaces.get(output_name).is_some_and(|(k, s)| {
@@ -776,7 +794,7 @@ impl OverlayState {
                 active_ws,
                 windows,
                 self.overview_drag.as_ref(),
-                self.overview_hover,
+                None,
                 accent,
                 font_sys,
                 swash,
@@ -902,6 +920,116 @@ impl OverlayState {
         self.cached_overview_headers
             .insert(output_name.to_string(), (key, surf));
         self.cached_overview_headers.get(output_name).map(|(_, s)| s)
+    }
+
+    /// Rasterizes only the tiny hovered button/badge bounding box for 全体ビュー so pointer
+    /// hover changes never allocate, rasterize, or upload a full-screen 8.3 MB buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_overview_hover_patch(
+        &mut self,
+        output_name: &str,
+        out_geo: RectI32,
+        workspaces: &[WorkspaceSnapshot],
+        windows: &[WindowSnapshot],
+        accent_hex: &str,
+        font_sys: &mut FontSystem,
+        swash: &mut SwashCache,
+    ) -> Option<&OverviewHoverPatch> {
+        self.ensure_overview_hover_patch_with_uploaded(
+            output_name,
+            out_geo,
+            workspaces,
+            windows,
+            accent_hex,
+            font_sys,
+            swash,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_overview_hover_patch_with_uploaded(
+        &mut self,
+        output_name: &str,
+        out_geo: RectI32,
+        workspaces: &[WorkspaceSnapshot],
+        windows: &[WindowSnapshot],
+        accent_hex: &str,
+        font_sys: &mut FontSystem,
+        swash: &mut SwashCache,
+        uploaded_version: Option<u64>,
+    ) -> Option<&OverviewHoverPatch> {
+        let out_w = out_geo.width.max(0) as u32;
+        let out_h = out_geo.height.max(0) as u32;
+        let is_dragging = self.overview_drag.as_ref().is_some_and(|d| d.dragging);
+        let hover = match self.overview_hover {
+            Some(OverviewHoverTarget::AllCloseOverview) | None => {
+                self.cached_overview_hover.remove(output_name);
+                return None;
+            }
+            Some(_h) if !self.overview_active || out_w == 0 || out_h == 0 || is_dragging => {
+                self.cached_overview_hover.remove(output_name);
+                return None;
+            }
+            Some(h) => h,
+        };
+
+        let mut hasher = DefaultHasher::new();
+        output_name.hash(&mut hasher);
+        out_w.hash(&mut hasher);
+        out_h.hash(&mut hasher);
+        accent_hex.hash(&mut hasher);
+        format!("{hover:?}").hash(&mut hasher);
+        for ws in workspaces {
+            ws.index.hash(&mut hasher);
+            ws.row.hash(&mut hasher);
+            ws.col.hash(&mut hasher);
+            ws.is_fullscreen_space.hash(&mut hasher);
+            ws.window_count.hash(&mut hasher);
+        }
+        if matches!(hover, OverviewHoverTarget::AllCloseRow(_)) {
+            for win in windows {
+                if !win.minimized && !crate::wm::is_desktop_icons_window(&win.app_id) {
+                    win.workspace.hash(&mut hasher);
+                }
+            }
+        }
+        let key = hasher.finish();
+        if self
+            .cached_overview_hover
+            .get(output_name)
+            .is_some_and(|(k, p)| {
+                *k == key && (!p.rgba.is_empty() || uploaded_version == Some(p.version))
+            })
+        {
+            return self.cached_overview_hover.get(output_name).map(|(_, p)| p);
+        }
+
+        let Some((px, py, pixmap)) = draw_all_workspaces_hover_patch(
+            out_w as f32,
+            out_h as f32,
+            workspaces,
+            windows,
+            hover,
+            font_sys,
+            swash,
+        ) else {
+            self.cached_overview_hover.remove(output_name);
+            return None;
+        };
+
+        self.raster_serial = self.raster_serial.wrapping_add(1).max(1);
+        let patch = OverviewHoverPatch {
+            x: px,
+            y: py,
+            width: pixmap.width(),
+            height: pixmap.height(),
+            rgba: pixmap.take(),
+            version: self.raster_serial,
+        };
+        self.cached_overview_hover
+            .insert(output_name.to_string(), (key, patch));
+        self.cached_overview_hover.get(output_name).map(|(_, p)| p)
     }
 }
 
@@ -2434,6 +2562,140 @@ fn draw_all_workspaces_overview(
     }
 }
 
+fn draw_all_workspaces_hover_patch(
+    out_w: f32,
+    out_h: f32,
+    workspaces: &[WorkspaceSnapshot],
+    windows: &[WindowSnapshot],
+    hover: OverviewHoverTarget,
+    font_sys: &mut FontSystem,
+    swash: &mut SwashCache,
+) -> Option<(f32, f32, Pixmap)> {
+    let grid = compute_all_workspaces_grid(out_w, out_h, workspaces);
+    let non_fs_total = workspaces.iter().filter(|ws| !ws.is_fullscreen_space).count();
+    let row_count = workspaces.iter().map(|ws| ws.row + 1).max().unwrap_or(1);
+
+    let alloc_patch = |x0: f32, y0: f32, x1: f32, y1: f32| -> Option<(f32, f32, Pixmap)> {
+        let px = x0.floor().max(0.0);
+        let py = y0.floor().max(0.0);
+        let pw = (x1.ceil() - px).max(1.0) as u32;
+        let ph = (y1.ceil() - py).max(1.0) as u32;
+        Some((px, py, Pixmap::new(pw, ph)?))
+    };
+
+    match hover {
+        OverviewHoverTarget::AllCell(idx) | OverviewHoverTarget::AllCloseWorkspace(idx) => {
+            let is_fs = workspaces
+                .iter()
+                .find(|ws| ws.index == idx)
+                .is_some_and(|ws| ws.is_fullscreen_space);
+            if is_fs || non_fs_total <= 1 {
+                return None;
+            }
+            let cell = grid.cell_for_workspace(idx)?;
+            let (ccx, ccy) = cell.close_center();
+            let r = 11.0_f32;
+            let pad = r + 4.0;
+            let (px, py, mut pixmap) = alloc_patch(ccx - pad, ccy - pad, ccx + pad, ccy + pad)?;
+            let close_hov = matches!(hover, OverviewHoverTarget::AllCloseWorkspace(_));
+            draw_close_badge(&mut pixmap, ccx - px, ccy - py, r, close_hov, true);
+            Some((px, py, pixmap))
+        }
+        OverviewHoverTarget::AllCloseRow(row) => {
+            let row_spaces: Vec<&WorkspaceSnapshot> =
+                workspaces.iter().filter(|ws| ws.row == row).collect();
+            let row_win_count: usize = row_spaces
+                .iter()
+                .map(|rs| {
+                    windows
+                        .iter()
+                        .filter(|win| win.workspace == rs.index && !win.minimized)
+                        .count()
+                        .max(rs.window_count)
+                })
+                .sum();
+            if row_count <= 1 || row_spaces.len() < 2 || row_win_count != 0 {
+                return None;
+            }
+            let &(_, rcx, rcy, rr) = grid.row_close_buttons.iter().find(|&&(r, _, _, _)| r == row)?;
+            let pad = rr + 4.0;
+            let (px, py, mut pixmap) = alloc_patch(rcx - pad, rcy - pad, rcx + pad, rcy + pad)?;
+            draw_close_badge(&mut pixmap, rcx - px, rcy - py, rr, true, false);
+            Some((px, py, pixmap))
+        }
+        OverviewHoverTarget::AllAddInRow(row) => {
+            let &(_, ax, ay, aw, ah) = grid.row_add_buttons.iter().find(|&&(r, _, _, _, _)| r == row)?;
+            let pad = 4.0_f32;
+            let (px, py, mut pixmap) = alloc_patch(ax - pad, ay - pad, ax + aw + pad, ay + ah + pad)?;
+            let lx = ax - px;
+            let ly = ay - py;
+            draw_glass_surface(
+                &mut pixmap,
+                lx,
+                ly,
+                aw,
+                ah,
+                13.5,
+                Color::from_rgba8(255, 255, 255, 52),
+                Some((Color::from_rgba8(255, 255, 255, 196), 1.5)),
+                96,
+            );
+            draw_vector_plus_icon(
+                &mut pixmap,
+                lx + aw * 0.5,
+                ly + ah * 0.5,
+                8.5,
+                2.1,
+                Color::from_rgba8(248, 250, 255, 240),
+            );
+            Some((px, py, pixmap))
+        }
+        OverviewHoverTarget::AllAddRow => {
+            let (bx, by, bw, bh) = grid.add_row_button;
+            let pad = 4.0_f32;
+            let (px, py, mut pixmap) = alloc_patch(bx - pad, by - pad, bx + bw + pad, by + bh + pad)?;
+            let lx = bx - px;
+            let ly = by - py;
+            draw_glass_surface(
+                &mut pixmap,
+                lx,
+                ly,
+                bw,
+                bh,
+                14.0,
+                Color::from_rgba8(255, 255, 255, 56),
+                Some((Color::from_rgba8(255, 255, 255, 196), 1.4)),
+                104,
+            );
+            let add_row_lbl = "下に新しい段を追加";
+            let (add_row_buf, lbl_w) = shape_single_line(add_row_lbl, 13.0, bw.max(120.0), font_sys);
+            let total_inner_w = 18.0 + lbl_w;
+            let inner_x0 = lx + (bw - total_inner_w) * 0.5;
+            draw_vector_plus_icon(
+                &mut pixmap,
+                inner_x0 + 5.5,
+                ly + bh * 0.5,
+                5.0,
+                1.8,
+                Color::from_rgba8(248, 250, 255, 242),
+            );
+            if let Some(mut buf) = add_row_buf {
+                draw_text_buffer(
+                    &mut pixmap,
+                    &mut buf,
+                    inner_x0 + 18.0,
+                    ly + (bh - 15.0) * 0.5 - 1.0,
+                    [248, 250, 255, 242],
+                    font_sys,
+                    swash,
+                );
+            }
+            Some((px, py, pixmap))
+        }
+        OverviewHoverTarget::AllCloseOverview => None,
+    }
+}
+
 fn draw_app_grid(
     pixmap: &mut Pixmap,
     page: usize,
@@ -3287,7 +3549,7 @@ mod tests {
             0,
             "AllWorkspaces card interior must punch transparent aperture for wallpaper & live GPU windows"
         );
-        // Hovering close button updates cache cleanly and paints red close badge.
+        // Hovering close button updates ONLY the tiny hover patch & keeps the full-screen grid cached!
         assert!(ov.set_overview_hover(Some(OverviewHoverTarget::AllCloseWorkspace(1))));
         let surf_hov = ov
             .ensure_rasterized(
@@ -3301,8 +3563,76 @@ mod tests {
                 &mut font_sys,
                 &mut swash,
             )
-            .expect("hovered all workspaces surface");
-        assert_ne!(surf_hov.version, base_version);
+            .expect("cached full grid on close badge hover");
+        assert_eq!(
+            surf_hov.version, base_version,
+            "hovering close badge must NOT re-rasterize full 1920x1080 grid"
+        );
+        let patch_close = ov
+            .ensure_overview_hover_patch(
+                "DP-2",
+                RectI32::new(0, 0, 1920, 1080),
+                &workspaces,
+                &[],
+                "#0a84ff",
+                &mut font_sys,
+                &mut swash,
+            )
+            .expect("close badge hover patch");
+        assert!(
+            patch_close.width * patch_close.height < (1920 * 1080) / 8,
+            "hover patch must be tiny ({}x{})",
+            patch_close.width,
+            patch_close.height
+        );
+        let p_mid = (((patch_close.height / 2) * patch_close.width + (patch_close.width / 2)) * 4) as usize;
+        assert!(patch_close.rgba[p_mid + 3] > 0, "close badge patch center must be painted");
+        let patch_v1 = patch_close.version;
+
+        // Switching hover to another small target (AllAddInRow / AllAddRow / AllCell) keeps full grid unchanged.
+        assert!(ov.set_overview_hover(Some(OverviewHoverTarget::AllAddInRow(0))));
+        let patch_add = ov
+            .ensure_overview_hover_patch(
+                "DP-2",
+                RectI32::new(0, 0, 1920, 1080),
+                &workspaces,
+                &[],
+                "#0a84ff",
+                &mut font_sys,
+                &mut swash,
+            )
+            .expect("add-in-row hover patch");
+        assert_ne!(patch_add.version, patch_v1);
+        assert!(patch_add.width * patch_add.height < (1920 * 1080) / 8);
+
+        assert!(ov.set_overview_hover(Some(OverviewHoverTarget::AllAddRow)));
+        let patch_add_row = ov
+            .ensure_overview_hover_patch(
+                "DP-2",
+                RectI32::new(0, 0, 1920, 1080),
+                &workspaces,
+                &[],
+                "#0a84ff",
+                &mut font_sys,
+                &mut swash,
+            )
+            .expect("add-row hover patch");
+        assert!(patch_add_row.width * patch_add_row.height < (1920 * 1080) / 8);
+
+        let surf_still_cached = ov
+            .ensure_rasterized(
+                "DP-2",
+                RectI32::new(0, 0, 1920, 1080),
+                AppearanceMode::Dark,
+                &workspaces,
+                0,
+                &[],
+                "#0a84ff",
+                &mut font_sys,
+                &mut swash,
+            )
+            .expect("full grid remains cached across all hover targets");
+        assert_eq!(surf_still_cached.version, base_version);
 
         // Header HUD rasterizes cleanly to OVERVIEW_HEADER_H with non-zero shelf/button pixels.
         let header = ov

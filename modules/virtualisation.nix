@@ -464,7 +464,8 @@ lib.mkIf sp.features.virtualisation {
   # 同じ扱いになる (GPU はホストへ戻り、VM は起動し直されない)。
   systemd.services.win11-reboot-watch = {
     description = "Windows 11 の再起動の検出";
-    wantedBy = [ "libvirtd.service" ];
+    wantedBy = [ ];
+    partOf = [ "libvirtd.service" ];
     after = [ "libvirtd.service" ];
     path = [ pkgs.systemd ];
     serviceConfig = {
@@ -473,6 +474,16 @@ lib.mkIf sp.features.virtualisation {
       Restart = "on-failure";
       RestartSec = "2s";
       ExecStart = "${pkgs.localPackages.services-rs}/bin/win11-reboot-watch";
+    };
+  };
+  systemd.timers.win11-reboot-watch = {
+    description = "Defer Windows 11 reboot watcher start past boot critical path";
+    wantedBy = [ "libvirtd.service" ];
+    partOf = [ "libvirtd.service" ];
+    timerConfig = {
+      OnActiveSec = "5s";
+      AccuracySec = "1s";
+      Unit = "win11-reboot-watch.service";
     };
   };
   # ランチャーが `sudo -n` で呼ぶ。末尾の "" は引数つきの実行を許さない指定。
@@ -612,7 +623,7 @@ lib.mkIf sp.features.virtualisation {
   };
   networking.firewall.interfaces.virbr0.allowedTCPPorts = lib.optionals vCfg.sambaShareEnable [ 445 ];
   systemd.services.samba-smbd = lib.mkIf vCfg.sambaShareEnable {
-    wantedBy = lib.mkForce [ "sys-subsystem-net-devices-virbr0.device" ];
+    wantedBy = lib.mkForce [ ];
     bindsTo = [ "sys-subsystem-net-devices-virbr0.device" ];
     after = [ "sys-subsystem-net-devices-virbr0.device" ];
     # .device はブリッジの作成直後、IP の付与より先に active になる。
@@ -632,6 +643,17 @@ lib.mkIf sp.features.virtualisation {
     serviceConfig = {
       Restart = "on-failure";
       RestartSec = "3s";
+    };
+  };
+  systemd.timers.samba-smbd = lib.mkIf vCfg.sambaShareEnable {
+    description = "Defer Samba SMB daemon start until virbr0 IP is ready";
+    wantedBy = [ "sys-subsystem-net-devices-virbr0.device" ];
+    bindsTo = [ "sys-subsystem-net-devices-virbr0.device" ];
+    after = [ "sys-subsystem-net-devices-virbr0.device" ];
+    timerConfig = {
+      OnActiveSec = "5s";
+      AccuracySec = "1s";
+      Unit = "samba-smbd.service";
     };
   };
 

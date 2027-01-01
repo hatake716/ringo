@@ -3499,6 +3499,7 @@ fn update_pointer_focus_with_relative(
 
     if state.overlays.overview_active {
         if update_overview_drag_motion(state, pos, time) {
+            mark_pointer_output_dirty(state, pos);
             return;
         }
         if !pointer_over_chrome_layer(state, pos) {
@@ -3519,6 +3520,7 @@ fn update_pointer_focus_with_relative(
                     ptr.frame(state);
                 }
             }
+            mark_pointer_output_dirty(state, pos);
             return;
         }
         if !state.animations.is_overview_animating() && state.overlays.set_overview_hover(None) {
@@ -3640,29 +3642,36 @@ fn update_pointer_focus_with_relative(
                     ptr.frame(state);
                 }
             }
-            let cur_out = state
-                .outputs
-                .iter()
-                .find(|o| {
-                    state
-                        .space
-                        .output_geometry(o)
-                        .is_some_and(|g| g.to_f64().contains(pos))
-                })
-                .map(|o| o.name());
-            match cur_out {
-                Some(name) => {
-                    state.mark_output_dirty(&name);
-                    if let Some(prev) = state.prev_pointer_output.replace(name.clone()) {
-                        if prev != name {
-                            state.mark_output_dirty(&prev);
-                        }
-                    }
-                }
-                None => {
-                    state.needs_redraw = true;
+            mark_pointer_output_dirty(state, pos);
+        }
+    }
+}
+
+fn mark_pointer_output_dirty(
+    state: &mut RingoState,
+    pos: smithay::utils::Point<f64, smithay::utils::Logical>,
+) {
+    let cur_out = state
+        .outputs
+        .iter()
+        .find(|o| {
+            state
+                .space
+                .output_geometry(o)
+                .is_some_and(|g| g.to_f64().contains(pos))
+        })
+        .map(|o| o.name());
+    match cur_out {
+        Some(name) => {
+            state.mark_output_dirty(&name);
+            if let Some(prev) = state.prev_pointer_output.replace(name.clone()) {
+                if prev != name {
+                    state.mark_output_dirty(&prev);
                 }
             }
+        }
+        None => {
+            state.needs_redraw = true;
         }
     }
 }
@@ -5306,5 +5315,68 @@ mod tests {
         assert!(state.mouse_gesture.as_ref().is_some_and(|m| m.wheel_triggered));
         process_pointer_button(&mut state, 0x111, ButtonState::Released, 140);
         assert!(state.mouse_gesture.is_none());
+    }
+
+    #[test]
+    fn overview_pointer_motion_marks_output_dirty_without_hover_change() {
+        use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+        use smithay::reexports::calloop::EventLoop;
+        use smithay::reexports::wayland_server::Display;
+
+        let display: Display<RingoState> = Display::new().expect("display init");
+        let event_loop: EventLoop<'static, RingoState> =
+            EventLoop::try_new().expect("event loop init");
+        let mut state = RingoState::new(
+            display.handle(),
+            event_loop.handle(),
+            event_loop.get_signal(),
+            "ringo-overview-ptr-test".into(),
+            None,
+        );
+        let output = Output::new(
+            "DP-5".into(),
+            PhysicalProperties {
+                size: (600, 340).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Test".into(),
+                model: "Monitor".into(),
+            },
+        );
+        let mode = Mode {
+            size: (1920, 1080).into(),
+            refresh: 144_000,
+        };
+        output.change_current_state(Some(mode), None, None, Some((0, 0).into()));
+        output.set_preferred(mode);
+        state.space.map_output(&output, (0, 0));
+        state.outputs.push(output);
+
+        state.animations.enabled = false;
+        state.overlays.set_overview_mode(ringo_ipc::OverviewMode::AllWorkspaces);
+
+        // Prime initial hover target on workspace cell 0, then clear dirty state.
+        let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let ws_snaps = state.workspaces.snapshots(&win_ws);
+        let grid = crate::render::overlay::compute_all_workspaces_grid(1920.0, 1080.0, &ws_snaps);
+        let cell0 = &grid.cells[0];
+        state.pointer_location = (cell0.x as f64 + 40.0, cell0.y as f64 + 40.0).into();
+        process_pointer_motion(&mut state, (1.0, 1.0).into(), (1.0, 1.0).into(), 10, 10_000);
+        assert_eq!(
+            state.overlays.overview_hover,
+            Some(crate::render::overlay::OverviewHoverTarget::AllCell(cell0.flat_index))
+        );
+        state.dirty_outputs.clear();
+        state.needs_redraw = false;
+
+        // Move inside the same card (hover target unchanged) -> output must still become dirty for cursor updates!
+        process_pointer_motion(&mut state, (10.0, 5.0).into(), (10.0, 5.0).into(), 20, 20_000);
+        assert_eq!(
+            state.overlays.overview_hover,
+            Some(crate::render::overlay::OverviewHoverTarget::AllCell(cell0.flat_index))
+        );
+        assert!(
+            state.dirty_outputs.contains("DP-5"),
+            "pointer motion inside the same overview card must mark DP-5 dirty for cursor updates"
+        );
     }
 }

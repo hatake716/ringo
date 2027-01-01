@@ -189,6 +189,10 @@ in
       ANDROID_BINDER_DEVICES = lib.mkForce (option no);
 
       ## ---- gpucc ネイティブビルド互換プロファイル (GCC & gpucc 共通) --------
+      # rasdaemon (tracefs) と ananicy-cpp (tp/sched/sched_process_{exec,fork},
+      # CO-RE/BTF 不要) のため最小限のトレース基盤 (FTRACE/TRACING/EVENT_TRACING/
+      # TRACEPOINTS/KPROBE_EVENTS/BPF_EVENTS) のみ有効化し、-pg/mcount 系
+      # (FUNCTION_TRACER / DYNAMIC_FTRACE 等) は無効のまま維持する。
       MITIGATION_RETPOLINE = lib.mkForce no;
       MITIGATION_SLS = lib.mkForce (option no);
       MITIGATION_SRSO = lib.mkForce (option no);
@@ -201,10 +205,10 @@ in
       STACKPROTECTOR_STRONG = lib.mkForce (option no);
       RANDOMIZE_KSTACK_OFFSET = lib.mkForce no;
       RANDOMIZE_KSTACK_OFFSET_DEFAULT = lib.mkForce (option no);
-      FTRACE = lib.mkForce no;
-      TRACEPOINTS = lib.mkForce (option no);
-      TRACING = lib.mkForce (option no);
-      EVENT_TRACING = lib.mkForce (option no);
+      FTRACE = lib.mkForce yes;
+      TRACEPOINTS = lib.mkForce yes;
+      TRACING = lib.mkForce yes;
+      EVENT_TRACING = lib.mkForce yes;
       FUNCTION_TRACER = lib.mkForce (option no);
       DYNAMIC_FTRACE = lib.mkForce (option no);
       FUNCTION_GRAPH_TRACER = lib.mkForce (option no);
@@ -213,15 +217,20 @@ in
       FTRACE_SYSCALLS = lib.mkForce (option no);
       STACK_TRACER = lib.mkForce (option no);
       SCHED_TRACER = lib.mkForce (option no);
-      BPF_EVENTS = lib.mkForce (option no);
+      BPF_EVENTS = lib.mkForce yes;
       BPF_LSM = lib.mkForce (option no);
       HID_BPF = lib.mkForce (option no);
-      KPROBE_EVENTS = lib.mkForce (option no);
+      KPROBE_EVENTS = lib.mkForce yes;
       UPROBE_EVENTS = lib.mkForce (option no);
       BLK_DEV_IO_TRACE = lib.mkForce (option no);
       NET_DROP_MONITOR = lib.mkForce (option no);
       IWLWIFI_DEVICE_TRACING = lib.mkForce (option no);
       TRACE_REMOTE = lib.mkForce (option no);
+      TRACE_REMOTE_TEST = lib.mkForce (option no);
+      SIMPLE_RING_BUFFER = lib.mkForce (option no);
+      PREEMPTIRQ_DELAY_TEST = lib.mkForce (option no);
+      KPROBE_EVENT_GEN_TEST = lib.mkForce (option no);
+      STM_SOURCE_FTRACE = lib.mkForce (option no);
       DEBUG_ENTRY = lib.mkForce no;
       UNWINDER_ORC = lib.mkForce no;
       UNWINDER_FRAME_POINTER = lib.mkForce yes;

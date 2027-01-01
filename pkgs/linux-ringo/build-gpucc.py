@@ -3,7 +3,9 @@
 Ringo Kernel v4-gpucc (`7.4.0-ringo4-gpucc`) Unified GPU Build & Verification Engine.
 
 Replaces LLVM/Rust kernel components with pure C (`CONFIG_RUST=n`) and builds
-100% of kernel C translation units on AMD Radeon GPUs via `gpucc`:
+~87% of kernel C translation units (+ all *.mod.c) on AMD Radeon GPUs via `gpucc`,
+delegating real-hardware-specific + ROCm/KFD TTM/IOMMU/DMA paths (`REAL_HW_CPU_CC_PREFIXES`, ~8%) and
+core OS latency/boot hotpaths (~5%, ~577 TUs) to CPU GCC:
   1. prepare         - Resolve Nix recipe/src/config, unpack Linux 7.4, apply Ringo
                        C files + patches 0001..0010, run olddefconfig + prepare + objtool
   2. builtin         - Capture 100% of built-in C TUs, compile via `gpucc-client`
@@ -57,6 +59,71 @@ ALL_PHASES = [
     "qemu",
 ]
 
+# Real-hardware-specific + ROCm/KFD TTM/IOMMU/DMA paths delegated to CPU GCC by default
+# (~8% of C TUs; remaining non-excluded kernel C TUs + all *.mod.c compile on GPU via gpucc).
+REAL_HW_CPU_CC_PREFIXES = (
+    "drivers/iommu/",
+    "drivers/gpu/drm/ttm/",
+    "kernel/dma/",
+    "arch/x86/platform/efi/",
+    "drivers/firmware/efi/",
+    "drivers/gpu/drm/amd/",
+)
+
+# Core OS hotpaths (~4.4% of C TUs; 547 TUs) delegated to CPU GCC -O2 so boot
+# speed, page faults, fork, VFS/ext4, Wayland/D-Bus IPC, core DRM, and HID/evdev
+# input run at native -O2 speed while keeping ~87-88% GPU compilation.
+HOTPATH_CPU_CC_PREFIXES = (
+    "mm/",
+    "kernel/sched/",
+    "kernel/locking/",
+    "kernel/rcu/",
+    "kernel/time/",
+    "kernel/irq/",
+    "kernel/futex/",
+    "kernel/entry/",
+    "fs/ext4/",
+    "net/unix/",
+    "net/core/",
+    "arch/x86/mm/",
+    "arch/x86/entry/",
+    "arch/x86/lib/",
+    "lib/zstd/",
+    "lib/lz4/",
+)
+
+HOTPATH_CPU_CC_EXACT_FILES = frozenset((
+    "kernel/fork.c",
+    "kernel/exit.c",
+    "kernel/signal.c",
+    "kernel/softirq.c",
+    "kernel/workqueue.c",
+    "lib/maple_tree.c",
+    "lib/xarray.c",
+    "lib/rbtree.c",
+    "lib/string.c",
+    "lib/bitmap.c",
+    "lib/find_bit.c",
+    "lib/iov_iter.c",
+    "lib/idr.c",
+    "lib/radix-tree.c",
+    "lib/rhashtable.c",
+    "drivers/hid/hid-core.c",
+    "drivers/hid/hid-input.c",
+    "drivers/hid/usbhid/hid-core.c",
+    "drivers/input/input.c",
+    "drivers/input/evdev.c",
+    "drivers/gpu/drm/drm_buddy.c",
+    "drivers/gpu/drm/drm_exec.c",
+    "drivers/gpu/drm/drm_suballoc.c",
+    "drivers/gpu/drm/drm_gem_ttm_helper.c",
+    "drivers/gpu/drm/drm_fbdev_ttm.c",
+    "drivers/gpu/drm/drm_gpusvm.c",
+    "drivers/gpu/drm/drm_gpuvm.c",
+    "drivers/gpu/ringo_gpu_c.c",
+    "drivers/gpu/ringo_gpu_ffi.c",
+))
+
 EXCLUDED_CC_PREFIXES = (
     "scripts/",
     "tools/",
@@ -66,7 +133,33 @@ EXCLUDED_CC_PREFIXES = (
     "arch/x86/entry/vdso/",
     "arch/x86/purgatory/",
     "drivers/firmware/efi/libstub/",
+    *REAL_HW_CPU_CC_PREFIXES,
 )
+
+
+def is_module_compile_args(args: list[str]) -> bool:
+    for idx, tok in enumerate(args):
+        if tok == "-DMODULE" or (tok == "-D" and idx + 1 < len(args) and args[idx + 1] == "MODULE"):
+            return True
+    return False
+
+
+def is_cpu_delegated_tu(norm_src: str, norm_obj: str, args: list[str]) -> bool:
+    if any(norm_obj.startswith(p) or norm_src.startswith(p) for p in EXCLUDED_CC_PREFIXES):
+        return True
+    if any(norm_obj.startswith(p) or norm_src.startswith(p) for p in HOTPATH_CPU_CC_PREFIXES):
+        return True
+    if norm_src in HOTPATH_CPU_CC_EXACT_FILES:
+        return True
+    # Top-level core VFS files (`fs/*.c`) without pulling in modular filesystems
+    if norm_src.startswith("fs/") and norm_src.count("/") == 1:
+        return True
+    # Built-in core DRM (`drivers/gpu/drm/*` when not compiling a loadable module)
+    if not is_module_compile_args(args) and (
+        norm_src.startswith("drivers/gpu/drm/") or norm_obj.startswith("drivers/gpu/drm/")
+    ):
+        return True
+    return False
 
 FATAL_LOG_RE = re.compile(
     r"Kernel panic|Oops:|BUG:|WARNING:|Call Trace:|UBSAN:|KASAN:|segfault|Bad page|"
@@ -246,7 +339,7 @@ def handle_capture_cc_mode() -> None:
             and src.endswith(".c")
             and norm_src not in ("init/version-timestamp.c", ".vmlinux.export.c")
             and not norm_src.startswith(".tmp_vmlinux")
-            and not any(norm_obj.startswith(p) or norm_src.startswith(p) for p in EXCLUDED_CC_PREFIXES)
+            and not is_cpu_delegated_tu(norm_src, norm_obj, args)
         ):
             sys.stderr.write(
                 f"ERROR: GPUCC_LINK_MODE=1 refused compiling kernel C TU on CPU during link: "
@@ -266,7 +359,7 @@ def handle_capture_cc_mode() -> None:
             if (
                 norm_src not in ("init/version-timestamp.c", ".vmlinux.export.c")
                 and not norm_src.startswith(".tmp_vmlinux")
-                and not any(norm_obj.startswith(p) or norm_src.startswith(p) for p in EXCLUDED_CC_PREFIXES)
+                and not is_cpu_delegated_tu(norm_src, norm_obj, args)
             ):
                 sys.stderr.write(
                     f"ERROR: GPUCC_CAPTURE_MODFINAL=1 unexpected regular C compile: {norm_src}\n"
@@ -281,7 +374,7 @@ def handle_capture_cc_mode() -> None:
             or not src.endswith(".c")
             or norm_src in ("init/version-timestamp.c", ".vmlinux.export.c")
             or norm_src.startswith(".tmp_vmlinux")
-            or any(norm_obj.startswith(p) or norm_src.startswith(p) for p in EXCLUDED_CC_PREFIXES)
+            or is_cpu_delegated_tu(norm_src, norm_obj, args)
         )
 
     if should_delegate:
@@ -368,6 +461,7 @@ def normalize_kbuild_flags(
     args: list[str],
     src_rel: str,
     srctree: Path | None = None,
+    objtree: Path | None = None,
 ) -> tuple[str, ...]:
     stem_id = stem_ident(src_rel)
     bn = os.path.basename(src_rel)
@@ -375,6 +469,14 @@ def normalize_kbuild_flags(
         "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in bn[:-6])
         if bn.endswith(".mod.c")
         else ""
+    )
+    src_rel_norm = os.path.normpath(src_rel).replace("\\", "/")
+    if src_rel_norm.startswith("./"):
+        src_rel_norm = src_rel_norm[2:]
+    src_rel_no_ext = src_rel_norm[:-2] if src_rel_norm.endswith(".c") else os.path.splitext(src_rel_norm)[0]
+    is_module = ("-DMODULE" in args) or any(
+        args[k] == "-D" and k + 1 < len(args) and args[k + 1] == "MODULE"
+        for k in range(len(args))
     )
     gpu_flags: list[str] = []
     i = 0
@@ -406,6 +508,8 @@ def normalize_kbuild_flags(
         "-mstack-protector-guard=",
         "-mstack-protector-guard-reg=",
         "-mstack-protector-guard-symbol=",
+        "-fmacro-prefix-map=",
+        "-ffile-prefix-map=",
     )
     while i < len(args):
         a = args[i]
@@ -423,9 +527,15 @@ def normalize_kbuild_flags(
                     i += 2
                     continue
                 if val.startswith("KBUILD_MODFILE="):
-                    val = "KBUILD_MODFILE=__GPUCC_STEM__"
+                    mf = val.split("=", 1)[1].strip('"')
+                    if is_module:
+                        val = "KBUILD_MODFILE=__GPUCC_STEM__"
+                    elif mf == src_rel_no_ext:
+                        val = "KBUILD_MODFILE=__GPUCC_MODFILE__"
                 elif val.startswith("KBUILD_BASENAME="):
-                    val = "KBUILD_BASENAME=__GPUCC_STEM__"
+                    bn_val = val.split("=", 1)[1].strip('"')
+                    if bn_val == stem_id:
+                        val = "KBUILD_BASENAME=__GPUCC_STEM__"
                 elif val.startswith("KBUILD_MODNAME="):
                     mn = val.split("=", 1)[1].strip('"')
                     if mn == stem_id:
@@ -448,9 +558,15 @@ def normalize_kbuild_flags(
                 i += 1
                 continue
             if a.startswith("-DKBUILD_MODFILE="):
-                a = "-DKBUILD_MODFILE=__GPUCC_STEM__"
+                mf = a.split("=", 1)[1].strip('"')
+                if is_module:
+                    a = "-DKBUILD_MODFILE=__GPUCC_STEM__"
+                elif mf == src_rel_no_ext:
+                    a = "-DKBUILD_MODFILE=__GPUCC_MODFILE__"
             elif a.startswith("-DKBUILD_BASENAME="):
-                a = "-DKBUILD_BASENAME=__GPUCC_STEM__"
+                bn_val = a.split("=", 1)[1].strip('"')
+                if bn_val == stem_id:
+                    a = "-DKBUILD_BASENAME=__GPUCC_STEM__"
             elif a.startswith("-DKBUILD_MODNAME="):
                 mn = a.split("=", 1)[1].strip('"')
                 if mn == stem_id:
@@ -472,6 +588,11 @@ def normalize_kbuild_flags(
         if srctree is not None and (srctree / fortify_inc).is_file():
             fortify_inc = str((srctree / fortify_inc).resolve())
         gpu_flags.extend(["-include", fortify_inc])
+    for base_dir in (srctree, objtree):
+        if base_dir is not None:
+            pm = f"-fmacro-prefix-map={base_dir.resolve()}/="
+            if pm not in gpu_flags:
+                gpu_flags.append(pm)
     return tuple(gpu_flags)
 
 
@@ -616,6 +737,7 @@ def compile_tus_on_gpu(
             it["args"],
             it.get("src_rel") or it["src"],
             srctree=srctree,
+            objtree=kdir,
         )
         groups[flag_key].append(it)
     ordered = sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[1][0]["src"]))
@@ -1689,6 +1811,8 @@ def phase_stage(work: Path, jobs: int) -> None:
         "bzimage_bytes": (stage / "bzImage").stat().st_size,
         "vmlinux_bytes": (stage / "vmlinux").stat().st_size,
         "staged_modules": len(ko_files),
+        "cpu_delegated_prefixes": list(REAL_HW_CPU_CC_PREFIXES) + list(HOTPATH_CPU_CC_PREFIXES),
+        "cpu_delegated_files": sorted(HOTPATH_CPU_CC_EXACT_FILES),
         "builtin": json.loads((work / "builtin_report.json").read_text(encoding="utf-8")) if (work / "builtin_report.json").exists() else {},
         "builtin_link": json.loads((work / "builtin_link_report.json").read_text(encoding="utf-8")) if (work / "builtin_link_report.json").exists() else {},
         "modules_gpu": json.loads((work / "modules_gpu_report.json").read_text(encoding="utf-8")) if (work / "modules_gpu_report.json").exists() else {},

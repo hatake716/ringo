@@ -329,9 +329,11 @@ pub struct SceneBufferCache {
     decorations: DecorationCache,
     overlay_tex: Option<UploadedOverlay>,
     overview_header_tex: Option<UploadedOverlay>,
+    overview_hover_tex: Option<(UploadedOverlay, f32, f32)>,
     overview_scrim_buffers: HashMap<String, SolidColorBuffer>,
     overview_scrim_params: HashMap<String, (Size<i32, Logical>, [f32; 4])>,
     overview_card_ids: Vec<Id>,
+    overview_card_shader_ids: Vec<(u64, Id)>,
     overview_card_fallback_buffers: Vec<SolidColorBuffer>,
     output_geo_cache: HashMap<String, (u32, u32)>,
     dim_buffers: HashMap<String, SolidColorBuffer>,
@@ -376,9 +378,11 @@ impl SceneBufferCache {
             decorations: DecorationCache::new(),
             overlay_tex: None,
             overview_header_tex: None,
+            overview_hover_tex: None,
             overview_scrim_buffers: HashMap::new(),
             overview_scrim_params: HashMap::new(),
             overview_card_ids: Vec::new(),
+            overview_card_shader_ids: Vec::new(),
             overview_card_fallback_buffers: Vec::new(),
             output_geo_cache: HashMap::new(),
             dim_buffers: HashMap::new(),
@@ -399,11 +403,15 @@ impl SceneBufferCache {
     pub fn clear_overlay(&mut self) {
         self.overlay_tex = None;
         self.overview_header_tex = None;
+        self.overview_hover_tex = None;
+        self.overview_card_shader_ids.clear();
         self.overview_card_fallback_buffers.clear();
     }
 
     pub fn clear_overview_gpu_state(&mut self, out_name: &str) {
         self.overview_header_tex = None;
+        self.overview_hover_tex = None;
+        self.overview_card_shader_ids.clear();
         self.overview_scrim_buffers.remove(out_name);
         self.overview_card_fallback_buffers.clear();
     }
@@ -420,6 +428,9 @@ impl SceneBufferCache {
             n += 1;
         }
         if self.overview_header_tex.is_some() {
+            n += 1;
+        }
+        if self.overview_hover_tex.is_some() {
             n += 1;
         }
         n
@@ -2309,6 +2320,52 @@ fn append_all_workspaces_chrome_elements(
                 }
             }
         }
+
+        let uploaded_hov_ver = cache
+            .overview_hover_tex
+            .as_ref()
+            .filter(|(t, _, _)| t.context_id == ctx_id)
+            .map(|(t, _, _)| t.version);
+        if let Some(hov) = state.overlays.ensure_overview_hover_patch_with_uploaded(
+            out_name,
+            out_geo,
+            &ws_snaps,
+            &win_snaps,
+            &accent,
+            &mut state.font_system,
+            &mut state.swash_cache,
+            uploaded_hov_ver,
+        ) {
+            let need_upload = cache
+                .overview_hover_tex
+                .as_ref()
+                .is_none_or(|(t, _, _)| !t.matches(hov.version, &ctx_id));
+            if need_upload {
+                let size = Size::<i32, BufferCoord>::from((hov.width as i32, hov.height as i32));
+                match renderer.import_memory(&hov.rgba, Fourcc::Abgr8888, size, false) {
+                    Ok(texture) => {
+                        cache.overview_hover_tex = Some((
+                            UploadedOverlay {
+                                version: hov.version,
+                                id: Id::new(),
+                                context_id: ctx_id.clone(),
+                                texture,
+                                width: hov.width,
+                                height: hov.height,
+                            },
+                            hov.x,
+                            hov.y,
+                        ));
+                        state.overlays.release_uploaded_overview_hover_rgba(out_name);
+                    }
+                    Err(err) => {
+                        tracing::warn!("failed to upload overview hover patch texture: {err}");
+                    }
+                }
+            }
+        } else {
+            cache.overview_hover_tex = None;
+        }
     }
 
     if uploaded_first_frame {
@@ -2346,6 +2403,44 @@ fn append_all_workspaces_chrome_elements(
 
     let grid_alpha = ringo_ipc::motion::ease_out_quad((ov_p / 0.55).clamp(0.0, 1.0));
     if grid_alpha > 0.002 {
+        if let Some((hov_tex, hx, hy)) = &cache.overview_hover_tex {
+            if hov_tex.context_id == ctx_id {
+                let loc_phys =
+                    Point::<f64, Logical>::from((*hx as f64, *hy as f64)).to_physical(scale);
+                let dst_sz: Size<i32, Logical> =
+                    (hov_tex.width as i32, hov_tex.height as i32).into();
+                let elem = TextureRenderElement::from_static_texture(
+                    hov_tex.id.clone(),
+                    ctx_id.clone(),
+                    loc_phys,
+                    hov_tex.texture.clone(),
+                    1,
+                    Transform::Normal,
+                    Some(grid_alpha),
+                    None,
+                    Some(dst_sz),
+                    None,
+                    Kind::Unspecified,
+                );
+                if (camera.zoom - 1.0).abs() > 1e-4 {
+                    let origin_phys: Point<i32, Physical> = Point::<f64, Logical>::from((
+                        camera.pivot_x as f64,
+                        camera.pivot_y as f64,
+                    ))
+                    .to_physical_precise_round(scale);
+                    out.push(
+                        RescaleRenderElement::from_element(
+                            elem,
+                            origin_phys,
+                            Scale::from(camera.zoom as f64),
+                        )
+                        .into(),
+                    );
+                } else {
+                    out.push(elem.into());
+                }
+            }
+        }
         if let Some(grid_tex) = &cache.overlay_tex {
             if grid_tex.context_id == ctx_id {
                 let dst_sz: Size<i32, Logical> =
@@ -2418,6 +2513,9 @@ fn append_all_workspaces_card_wallpapers_and_scrim(
     while cache.overview_card_ids.len() < grid.cells.len() {
         cache.overview_card_ids.push(Id::new());
     }
+    while cache.overview_card_shader_ids.len() < grid.cells.len() {
+        cache.overview_card_shader_ids.push((0, Id::new()));
+    }
 
     // Step 7b: GPU per-card rounded miniature wallpapers (front-to-back above backdrop scrim).
     if let Some(wp) = &gpu_wallpaper.entry {
@@ -2475,15 +2573,53 @@ fn append_all_workspaces_card_wallpapers_and_scrim(
                 None,
                 Kind::Unspecified,
             );
+            let is_cell_hovered = matches!(
+                state.overlays.overview_hover,
+                Some(crate::render::overlay::OverviewHoverTarget::AllCell(idx))
+                    | Some(crate::render::overlay::OverviewHoverTarget::AllCloseWorkspace(idx))
+                    if idx == cell.flat_index
+            );
             let border_color = if is_active {
                 [ac_r, ac_g, ac_b, 0.55 * p_clamped]
+            } else if is_cell_hovered {
+                [1.0, 1.0, 1.0, 0.82 * p_clamped]
             } else {
                 [1.0, 1.0, 1.0, 0.22 * p_clamped]
             };
-            let border_width = if is_active { 1.5 } else { 1.0 } / camera.zoom.max(1.0);
+            let border_width = if is_active {
+                1.5
+            } else if is_cell_hovered {
+                1.8
+            } else {
+                1.0
+            } / camera.zoom.max(1.0);
             let corner_radius = (13.5 * p_clamped) / camera.zoom.max(1.0);
+            let mut uhash = DefaultHasher::new();
+            wp.generation.hash(&mut uhash);
+            card_loc_phys.x.to_bits().hash(&mut uhash);
+            card_loc_phys.y.to_bits().hash(&mut uhash);
+            card_w_i.hash(&mut uhash);
+            card_h_i.hash(&mut uhash);
+            corner_radius.to_bits().hash(&mut uhash);
+            for c in border_color {
+                c.to_bits().hash(&mut uhash);
+            }
+            border_width.to_bits().hash(&mut uhash);
+            card_alpha.to_bits().hash(&mut uhash);
+            for c in uv_rect {
+                c.to_bits().hash(&mut uhash);
+            }
+            y_sign.to_bits().hash(&mut uhash);
+            let uniform_hash = uhash.finish();
+            let shader_id = if cache.overview_card_shader_ids[idx].0 == uniform_hash {
+                cache.overview_card_shader_ids[idx].1.clone()
+            } else {
+                let next_id = Id::new();
+                cache.overview_card_shader_ids[idx] = (uniform_hash, next_id.clone());
+                next_id
+            };
             let shader_el = RingoShaderElement::from_texture(
-                Id::new(),
+                shader_id,
                 tex_el,
                 wp.texture.clone(),
                 shaders.rounded_corner.clone(),

@@ -426,6 +426,9 @@ stdenvNoCC.mkDerivation {
     Slice=session.slice
     Type=notify
     ExecStart=$out/bin/ringo-shell --mode=user
+    Nice=-10
+    IOSchedulingClass=best-effort
+    IOSchedulingPriority=0
     SuccessExitStatus=1
     ExecStopPost=-${systemd}/bin/systemctl --user unset-environment GNOME_SETUP_DISPLAY WAYLAND_DISPLAY DISPLAY XAUTHORITY
     Restart=no

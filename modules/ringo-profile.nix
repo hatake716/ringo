@@ -459,7 +459,7 @@ in
                 mountPoint = "/mnt/backup";
                 device = "UUID=${cfg.settings.extraStorage.backupUuid}";
                 fsType = "ext4";
-                options = "rw,nofail,noatime";
+                options = "rw,noauto,nofail,noatime,x-systemd.automount,x-systemd.device-timeout=30s";
                 hideInFileManager = true;
                 shareInVm = true;
               }

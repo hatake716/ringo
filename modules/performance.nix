@@ -317,7 +317,10 @@ lib.mkMerge [
         DefaultMemoryPressureDurationSec = "20s";
       };
     };
-    # session.slice (コンポジタ・PipeWire・dbus-broker) は app.slice より優先保護する。
+    # session.slice (コンポジタ・PipeWire・dbus-broker) は app.slice より優先保護し、
+    # user@.service へ LimitNICE を許可して org.ringo.Shell@user.service が起動直後から Nice=-10 を適用できるようにする。
+    systemd.services."user@".serviceConfig.LimitNICE = "-12";
+
     systemd.user.units."session.slice" = {
       overrideStrategy = "asDropin";
       text = ''
@@ -393,8 +396,14 @@ lib.mkMerge [
       enable = true;
       package = pkgs.ananicy-cpp;
       rulesProvider = pkgs.ananicy-rules-cachyos;
+      settings = {
+        apply_cgroup = false;
+        cgroup_realtime_workaround = false;
+        check_freq = 15;
+      };
       extraRules = [
         { name = "ringo-shell"; type = "LowLatency_RT"; }
+        { name = "ringo-shell-ui"; nice = -5; ioclass = "best-effort"; }
         { name = "strata-runtime"; nice = 5; }
         { name = "strata-server"; nice = 5; }
         { name = "start_protected_game.exe"; type = "Game"; }
