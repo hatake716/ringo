@@ -282,7 +282,7 @@ jobs:
         if: always()
         run: rm -f "$RUNNER_TEMP/nix-cache-secret.key"
 
-  verify-and-promote:
+  verify-rnix:
     needs: [checks, plan, build, publish]
     if: >-
       always() && !cancelled()
@@ -291,6 +291,154 @@ jobs:
       && needs.plan.result == 'success'
       && (needs.build.result == 'success' || needs.build.result == 'skipped')
       && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+        with:
+          extra-conf: |
+            extra-substituters = https://github.com/hatake716/ringo/releases/download/nix-cache
+            extra-trusted-public-keys = ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo=
+            fallback = true
+            narinfo-cache-negative-ttl = 0
+            connect-timeout = 30
+            http-connections = 10
+            download-buffer-size = 134217728
+
+      - name: Verify RNIX substitutes from binary cache (max-jobs=0, fallback=false) and dry-run reports zero heavy builds
+        run: |
+          RNIX_OUT="$(nix build --no-link --print-out-paths --no-update-lock-file \
+            --option max-jobs 0 \
+            --option builders "" \
+            --option fallback false \
+            --option narinfo-cache-negative-ttl 0 \
+            .#packages.x86_64-linux.rnix)"
+          echo "Testing RNIX binary at $RNIX_OUT/bin/nix"
+
+          RNIX_STORE_VERIFY="$RUNNER_TEMP/rnix-cache-verify"
+          chmod -R u+w "$RNIX_STORE_VERIFY" 2>/dev/null || true
+          rm -rf "$RNIX_STORE_VERIFY"
+          "$RNIX_OUT/bin/nix" build \
+            --store "local?root=$RNIX_STORE_VERIFY" \
+            --no-link --no-update-lock-file \
+            --option max-jobs 0 \
+            --option builders "" \
+            --option fallback false \
+            --option narinfo-cache-negative-ttl 0 \
+            --option substituters "https://cache.nixos.org https://github.com/hatake716/ringo/releases/download/nix-cache" \
+            --option trusted-public-keys "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo=" \
+            .#packages.x86_64-linux.rnix \
+            .#packages.x86_64-linux.linux-ringo \
+            .#packages.x86_64-linux.ringo-shell-rs \
+            .#packages.x86_64-linux.system-settings-rs \
+            .#legacyPackages.x86_64-linux.cacheExtras.whitesur-icon-theme
+          chmod -R u+w "$RNIX_STORE_VERIFY"
+          rm -rf "$RNIX_STORE_VERIFY"
+
+          HOST_DIR="$RUNNER_TEMP/sim-host"
+          rm -rf "$HOST_DIR"
+          mkdir -p "$HOST_DIR"
+          cp -a tests/fixtures/hosts/v1_3_dualboot_uefi/. "$HOST_DIR/"
+          printf '{\n  inputs.ringo.url = "path:%s";\n  outputs = { ringo, ... }: ringo.lib.mkHost { hostDir = ./.; };\n}\n' "$PWD" > "$HOST_DIR/flake.nix"
+
+          RNIX_DRY_STORE="$RUNNER_TEMP/rnix-dry-verify"
+          RNIX_DRY_LOG="$RUNNER_TEMP/rnix-thin-host-dry-run.log"
+          for attempt in 1 2; do
+            chmod -R u+w "$RNIX_DRY_STORE" 2>/dev/null || true
+            rm -rf "$RNIX_DRY_STORE"
+            "$RNIX_OUT/bin/nix" build --dry-run --no-write-lock-file \
+              --store "local?root=$RNIX_DRY_STORE" \
+              --option narinfo-cache-negative-ttl 0 \
+              --option substituters "https://cache.nixos.org https://github.com/hatake716/ringo/releases/download/nix-cache" \
+              --option trusted-public-keys "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo=" \
+              "path:$HOST_DIR#nixosConfigurations.ringo.config.system.build.toplevel" > "$RNIX_DRY_LOG" 2>&1 || true
+            cat "$RNIX_DRY_LOG"
+            if python3 - "$RNIX_DRY_LOG" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+          text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+          built_section = []
+          fetched_section = []
+          mode = None
+          for line in text.splitlines():
+              if line.startswith("these ") or line.startswith("this "):
+                  if "will be built" in line:
+                      mode = "build"
+                  elif "will be fetched" in line:
+                      mode = "fetch"
+                  else:
+                      mode = None
+                  continue
+              s = line.strip()
+              if not s:
+                  mode = None
+                  continue
+              if s.startswith("/nix/store/"):
+                  if mode == "build":
+                      built_section.append(s)
+                  elif mode == "fetch":
+                      fetched_section.append(s)
+          heavy = (
+              "linux-ringo", "rnix", "ringo-shell-rs", "gtk-apps-rs", "ringo-files-rs",
+              "ringo-terminal-rs", "spotlight-rs", "services-rs", "gnustep-base",
+              "unar", "solaar", "whitesur-icon-theme", "ringo-desktop-artwork",
+              "ringo-accent-assets",
+          )
+          synthetic_suffixes = (
+              "_fish-completions", "-fish-completions", "-modules", "-modules-shrunk",
+          )
+          synthetic_prefixes = ("initrd-", "unit-")
+          hits = []
+          for p in built_section:
+              base = os.path.basename(p).removesuffix(".drv")
+              label = base.split("-", 1)[1] if "-" in base else base
+              if label.endswith(synthetic_suffixes) or label.startswith(synthetic_prefixes):
+                  continue
+              if any(h in label for h in heavy):
+                  hits.append(p)
+          if hits:
+              print(f"ERROR: RNIX dry-run reported heavy local builds: {hits}", file=sys.stderr)
+              raise SystemExit(1)
+          if not fetched_section:
+              print("ERROR: RNIX dry-run reported zero substitutable paths ('will be fetched')", file=sys.stderr)
+              raise SystemExit(1)
+          print(
+              f"RNIX thin host dry-run OK ({len(fetched_section)} paths will be fetched, "
+              f"{len(built_section)} tiny host-local drv(s), 0 heavy builds)."
+          )
+          PY
+            then
+              break
+            fi
+            if [ "$attempt" -eq 2 ]; then
+              exit 1
+            fi
+            echo "Retrying RNIX thin-host dry-run after 90s cooldown..."
+            sleep 90
+          done
+          chmod -R u+w "$RNIX_DRY_STORE"
+          rm -rf "$RNIX_DRY_STORE"
+
+  verify-and-promote:
+    needs: [checks, plan, build, publish, verify-rnix]
+    if: >-
+      always() && !cancelled()
+      && github.repository == 'hatake716/ringo'
+      && needs.checks.result == 'success'
+      && needs.plan.result == 'success'
+      && (needs.build.result == 'success' || needs.build.result == 'skipped')
+      && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+      && needs.verify-rnix.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -389,104 +537,6 @@ jobs:
               raise SystemExit(f"ERROR: Heavy derivations would build locally instead of hitting cache: {hits}")
           print(f"Thin host dry-run OK ({len(built_section)} tiny host-local drv(s) only, 0 heavy builds).")
           PY
-
-      - name: Verify RNIX substitutes from binary cache (max-jobs=0, fallback=false) and dry-run reports zero heavy builds
-        run: |
-          RNIX_OUT="$(nix build --no-link --print-out-paths --no-update-lock-file \
-            --option max-jobs 0 \
-            --option builders "" \
-            --option fallback false \
-            --option narinfo-cache-negative-ttl 0 \
-            .#packages.x86_64-linux.rnix)"
-          echo "Testing RNIX binary at $RNIX_OUT/bin/nix"
-
-          RNIX_STORE_VERIFY="$RUNNER_TEMP/rnix-cache-verify"
-          chmod -R u+w "$RNIX_STORE_VERIFY" 2>/dev/null || true
-          rm -rf "$RNIX_STORE_VERIFY"
-          "$RNIX_OUT/bin/nix" build \
-            --store "local?root=$RNIX_STORE_VERIFY" \
-            --no-link --no-update-lock-file \
-            --option max-jobs 0 \
-            --option builders "" \
-            --option fallback false \
-            --option narinfo-cache-negative-ttl 0 \
-            --option substituters "https://cache.nixos.org https://github.com/hatake716/ringo/releases/download/nix-cache" \
-            --option trusted-public-keys "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo=" \
-            .#packages.x86_64-linux.rnix \
-            .#packages.x86_64-linux.linux-ringo \
-            .#packages.x86_64-linux.ringo-shell-rs \
-            .#packages.x86_64-linux.system-settings-rs \
-            .#legacyPackages.x86_64-linux.cacheExtras.whitesur-icon-theme
-          chmod -R u+w "$RNIX_STORE_VERIFY"
-          rm -rf "$RNIX_STORE_VERIFY"
-
-          HOST_DIR="$RUNNER_TEMP/sim-host"
-          RNIX_DRY_STORE="$RUNNER_TEMP/rnix-dry-verify"
-          RNIX_DRY_LOG="$RUNNER_TEMP/rnix-thin-host-dry-run.log"
-          chmod -R u+w "$RNIX_DRY_STORE" 2>/dev/null || true
-          rm -rf "$RNIX_DRY_STORE"
-          "$RNIX_OUT/bin/nix" build --dry-run --no-write-lock-file \
-            --store "local?root=$RNIX_DRY_STORE" \
-            --option narinfo-cache-negative-ttl 0 \
-            --option substituters "https://cache.nixos.org https://github.com/hatake716/ringo/releases/download/nix-cache" \
-            --option trusted-public-keys "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo=" \
-            "path:$HOST_DIR#nixosConfigurations.ringo.config.system.build.toplevel" > "$RNIX_DRY_LOG" 2>&1
-          cat "$RNIX_DRY_LOG"
-          python3 - "$RNIX_DRY_LOG" <<'PY'
-          import os
-          import sys
-          from pathlib import Path
-          text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
-          built_section = []
-          fetched_section = []
-          mode = None
-          for line in text.splitlines():
-              if line.startswith("these ") or line.startswith("this "):
-                  if "will be built" in line:
-                      mode = "build"
-                  elif "will be fetched" in line:
-                      mode = "fetch"
-                  else:
-                      mode = None
-                  continue
-              s = line.strip()
-              if not s:
-                  mode = None
-                  continue
-              if s.startswith("/nix/store/"):
-                  if mode == "build":
-                      built_section.append(s)
-                  elif mode == "fetch":
-                      fetched_section.append(s)
-          heavy = (
-              "linux-ringo", "rnix", "ringo-shell-rs", "gtk-apps-rs", "ringo-files-rs",
-              "ringo-terminal-rs", "spotlight-rs", "services-rs", "gnustep-base",
-              "unar", "solaar", "whitesur-icon-theme", "ringo-desktop-artwork",
-              "ringo-accent-assets",
-          )
-          synthetic_suffixes = (
-              "_fish-completions", "-fish-completions", "-modules", "-modules-shrunk",
-          )
-          synthetic_prefixes = ("initrd-", "unit-")
-          hits = []
-          for p in built_section:
-              base = os.path.basename(p).removesuffix(".drv")
-              label = base.split("-", 1)[1] if "-" in base else base
-              if label.endswith(synthetic_suffixes) or label.startswith(synthetic_prefixes):
-                  continue
-              if any(h in label for h in heavy):
-                  hits.append(p)
-          if hits:
-              raise SystemExit(f"ERROR: RNIX dry-run reported heavy local builds: {hits}")
-          if not fetched_section:
-              raise SystemExit("ERROR: RNIX dry-run reported zero substitutable paths ('will be fetched')")
-          print(
-              f"RNIX thin host dry-run OK ({len(fetched_section)} paths will be fetched, "
-              f"{len(built_section)} tiny host-local drv(s), 0 heavy builds)."
-          )
-          PY
-          chmod -R u+w "$RNIX_DRY_STORE"
-          rm -rf "$RNIX_DRY_STORE"
 
       - name: Promote stable branch
         run: git push --force origin "${GITHUB_SHA}:refs/heads/stable"

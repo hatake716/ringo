@@ -186,7 +186,7 @@ class RingoInstallerTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertIn("1.5.7", ver_proc.stdout)
+        self.assertIn("1.5.8", ver_proc.stdout)
 
         cpu_proc = subprocess.run(
             [str(bin_path), "--check-cpu"],
@@ -207,9 +207,11 @@ class RingoInstallerTests(unittest.TestCase):
             check=True,
         )
         self.assertIn("linux-ringo", res_empty.stdout)
-        self.assertIn("BORE-RS", res_empty.stdout)
-        self.assertIn("ThinLTO", res_empty.stdout)
-        self.assertIn("7.4 v4", res_empty.stdout)
+        self.assertIn("Pure C", res_empty.stdout)
+        self.assertIn("BORE-C", res_empty.stdout)
+        self.assertIn("7.4 v4-gpucc", res_empty.stdout)
+        self.assertNotIn("BORE-RS", res_empty.stdout)
+        self.assertNotIn("ThinLTO", res_empty.stdout)
         self.assertIn("ネットワーク導入", res_empty.stdout)
         if Path("/sys/firmware/efi").exists():
             self.assertIn("1022 MiB", res_empty.stdout)
