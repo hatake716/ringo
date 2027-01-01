@@ -49,21 +49,51 @@ pub fn is_youtube_gemini_helper_class(app_id: &str, wm_class_instance: &str) -> 
         || wm_class_instance.eq_ignore_ascii_case(YOUTUBE_GEMINI_HELPER_X11_INSTANCE)
 }
 
+fn is_valid_youtube_profile_path(path_str: &str) -> bool {
+    let trimmed = path_str.trim_end_matches('/');
+    trimmed.starts_with('/')
+        && trimmed.ends_with(YOUTUBE_DESKTOP_PROFILE_SUFFIX)
+        && !std::path::Path::new(trimmed)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
 pub fn cmdline_matches_youtube_desktop(cmdline_bytes: &[u8]) -> bool {
     let mut has_class = false;
     let mut has_profile = false;
-    for arg in cmdline_bytes.split(|&b| b == 0) {
-        if arg == YOUTUBE_DESKTOP_CLASS_ARG.as_bytes() {
+    for segment in cmdline_bytes.split(|&b| b == 0) {
+        if segment.is_empty() {
+            continue;
+        }
+        if segment == YOUTUBE_DESKTOP_CLASS_ARG.as_bytes() {
             has_class = true;
-        } else if let Some(rest) = arg.strip_prefix(b"--user-data-dir=") {
-            if let Ok(path_str) = std::str::from_utf8(rest) {
-                if path_str.starts_with('/')
-                    && path_str.ends_with(YOUTUBE_DESKTOP_PROFILE_SUFFIX)
-                    && !std::path::Path::new(path_str)
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
-                    has_profile = true;
+        } else if let Some(rest) = segment.strip_prefix(b"--user-data-dir=") {
+            if std::str::from_utf8(rest).is_ok_and(is_valid_youtube_profile_path) {
+                has_profile = true;
+            }
+        } else if segment.contains(&b' ') {
+            for token in segment.split(|&b| b == b' ') {
+                if token == YOUTUBE_DESKTOP_CLASS_ARG.as_bytes() {
+                    has_class = true;
+                } else if let Some(rest) = token.strip_prefix(b"--user-data-dir=") {
+                    if std::str::from_utf8(rest).is_ok_and(is_valid_youtube_profile_path) {
+                        has_profile = true;
+                    }
+                }
+            }
+            if !has_profile {
+                if let Ok(seg_str) = std::str::from_utf8(segment) {
+                    for (pos, _) in seg_str.match_indices("--user-data-dir=") {
+                        if pos > 0 && seg_str.as_bytes()[pos - 1] != b' ' {
+                            continue;
+                        }
+                        let after = &seg_str[pos + "--user-data-dir=".len()..];
+                        let end = after.find(" --").unwrap_or(after.len());
+                        if is_valid_youtube_profile_path(after[..end].trim_end()) {
+                            has_profile = true;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -185,6 +215,45 @@ mod tests {
             --user-data-dir=/tmp/evil/../nixos-youtube-desktop/profile\0\
             --class=org.nixos.YouTubeDesktop\0";
         assert!(!cmdline_matches_youtube_desktop(traversal_profile));
+
+        // Chromium SetProcessTitleFromCommandLine() replaces internal NULs with ASCII spaces.
+        let space_joined_valid = b"/nix/store/abc-chromium/bin/chromium \
+            --ozone-platform-hint=auto \
+            --user-data-dir=/home/takeshi/.local/share/nixos-youtube-desktop/profile \
+            --app=https://www.youtube.com/?hl=ja&gl=JP \
+            --class=org.nixos.YouTubeDesktop \
+            --name=org.nixos.YouTubeDesktop\0";
+        assert!(cmdline_matches_youtube_desktop(space_joined_valid));
+
+        let space_joined_with_home_space = b"/nix/store/abc-chromium/bin/chromium \
+            --user-data-dir=/home/my user/.local/share/nixos-youtube-desktop/profile \
+            --app=https://www.youtube.com/?hl=ja&gl=JP \
+            --class=org.nixos.YouTubeDesktop\0";
+        assert!(cmdline_matches_youtube_desktop(space_joined_with_home_space));
+
+        let space_joined_fake_class = b"/nix/store/abc-chromium/bin/chromium \
+            --user-data-dir=/home/takeshi/.local/share/nixos-youtube-desktop/profile \
+            --class=org.nixos.YouTubeDesktopFake\0";
+        assert!(!cmdline_matches_youtube_desktop(space_joined_fake_class));
+
+        let space_joined_wrong_profile = b"/nix/store/abc-chromium/bin/chromium \
+            --user-data-dir=/home/takeshi/.config/chromium \
+            --class=org.nixos.YouTubeDesktop\0";
+        assert!(!cmdline_matches_youtube_desktop(space_joined_wrong_profile));
+
+        let space_joined_relative = b"/nix/store/abc-chromium/bin/chromium \
+            --user-data-dir=nixos-youtube-desktop/profile \
+            --class=org.nixos.YouTubeDesktop\0";
+        assert!(!cmdline_matches_youtube_desktop(space_joined_relative));
+
+        let space_joined_traversal = b"/nix/store/abc-chromium/bin/chromium \
+            --user-data-dir=/tmp/evil/../nixos-youtube-desktop/profile \
+            --class=org.nixos.YouTubeDesktop\0";
+        assert!(!cmdline_matches_youtube_desktop(space_joined_traversal));
+
+        let space_joined_missing_class = b"/nix/store/abc-chromium/bin/chromium \
+            --user-data-dir=/home/takeshi/.local/share/nixos-youtube-desktop/profile\0";
+        assert!(!cmdline_matches_youtube_desktop(space_joined_missing_class));
 
         assert!(!cmdline_matches_youtube_desktop(b""));
     }

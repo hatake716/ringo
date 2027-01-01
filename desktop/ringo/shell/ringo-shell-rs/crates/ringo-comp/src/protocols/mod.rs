@@ -58,8 +58,8 @@ use smithay::wayland::session_lock::{
     LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
 };
 use smithay::wayland::shell::wlr_layer::{
-    Layer, LayerSurface as WlrLayerSurface, LayerSurfaceConfigure, LayerSurfaceData,
-    WlrLayerShellHandler, WlrLayerShellState,
+    Layer, LayerSurface as WlrLayerSurface, LayerSurfaceCachedState, LayerSurfaceConfigure,
+    LayerSurfaceData, WlrLayerShellHandler, WlrLayerShellState,
 };
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::{
@@ -90,6 +90,18 @@ use crate::wm::{is_desktop_icons_window, is_spotlight_window};
 
 fn surface_has_buffer(surface: &WlSurface) -> bool {
     with_renderer_surface_state(surface, |st| st.buffer().is_some()).unwrap_or(false)
+}
+
+fn layer_cached_state_eq(a: &LayerSurfaceCachedState, b: &LayerSurfaceCachedState) -> bool {
+    a.size == b.size
+        && a.anchor == b.anchor
+        && a.exclusive_zone == b.exclusive_zone
+        && a.margin.top == b.margin.top
+        && a.margin.right == b.margin.right
+        && a.margin.bottom == b.margin.bottom
+        && a.margin.left == b.margin.left
+        && a.keyboard_interactivity == b.keyboard_interactivity
+        && a.layer == b.layer
 }
 
 fn compute_popup_track_meta(
@@ -902,6 +914,16 @@ impl CompositorHandler for RingoState {
             .unwrap_or(true);
             let lkey = wl_surface_key(surface);
             let has_buf = surface_has_buffer(surface);
+            let cur_layer_state = with_states(surface, |states| {
+                *states
+                    .cached_state
+                    .get::<LayerSurfaceCachedState>()
+                    .current()
+            });
+            let layer_props_changed = self
+                .layer_last_cached_state
+                .get(&lkey)
+                .is_none_or(|prev| !layer_cached_state_eq(prev, &cur_layer_state));
             let mut map = layer_map_for_output(&out);
             let prev_rect = self.layer_last_rects.get(&lkey).copied();
             let pre_geo = map.layer_geometry(&ls);
@@ -909,11 +931,34 @@ impl CompositorHandler for RingoState {
                 .map(|g| RectI32::new(g.loc.x, g.loc.y, g.size.w.max(1), g.size.h.max(1)));
             let needs_arrange = !sent
                 || self.workarea_dirty
+                || layer_props_changed
                 || pre_rect != prev_rect
                 || (has_buf && !self.layer_has_buffer.contains(&lkey))
                 || (!has_buf && self.layer_has_buffer.contains(&lkey));
+            let mut peer_layers_to_reconfigure: Vec<WlrLayerSurface> = Vec::new();
             let geo_opt = if needs_arrange {
                 map.arrange();
+                self.layer_last_cached_state.insert(lkey, cur_layer_state);
+                if layer_props_changed {
+                    for peer in map.layers() {
+                        if peer.wl_surface() != surface {
+                            let peer_sent = with_states(peer.wl_surface(), |states| {
+                                states
+                                    .data_map
+                                    .get::<LayerSurfaceData>()
+                                    .map(|d| {
+                                        d.lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .initial_configure_sent
+                                    })
+                            })
+                            .unwrap_or(false);
+                            if peer_sent {
+                                peer_layers_to_reconfigure.push(peer.layer_surface().clone());
+                            }
+                        }
+                    }
+                }
                 map.layer_geometry(&ls)
             } else {
                 pre_geo
@@ -935,6 +980,9 @@ impl CompositorHandler for RingoState {
                 tracing::debug!("sent initial configure for layer surface {ns}");
             } else {
                 ls.layer_surface().send_pending_configure();
+            }
+            for peer_ls in peer_layers_to_reconfigure {
+                peer_ls.send_pending_configure();
             }
 
             let mut layer_state_changed = false;
@@ -984,6 +1032,9 @@ impl CompositorHandler for RingoState {
             };
             if workarea_changed || layer_state_changed {
                 self.snapshot_dirty = true;
+            }
+            if layer_props_changed || layer_state_changed {
+                crate::input::sync_pointer_focus_if_target_changed(self);
             }
             if workarea_changed {
                 force_all_redraw = true;
@@ -1042,6 +1093,7 @@ impl CompositorHandler for RingoState {
         let skey = wl_surface_key(surface);
         self.layer_has_buffer.remove(&skey);
         self.layer_last_rects.remove(&skey);
+        self.layer_last_cached_state.remove(&skey);
         if let Some(pm) = self.popup_meta.remove(&skey) {
             if pm.has_buffer {
                 self.animations.start_popup_close(
@@ -1494,6 +1546,7 @@ impl WlrLayerShellHandler for RingoState {
         let skey = wl_surface_key(&wl);
         let had_buf = self.layer_has_buffer.remove(&skey);
         let last_rect = self.layer_last_rects.remove(&skey);
+        self.layer_last_cached_state.remove(&skey);
         let mut closing_info = None;
         self.layer_surfaces.retain(|(out, ls, ns)| {
             if ls.wl_surface() == &wl {
@@ -6468,5 +6521,111 @@ mod tests {
             }
             _ => panic!("expected Snapshot"),
         }
+    }
+
+    #[test]
+    fn layer_surface_set_size_rearranges_and_reconfigures_dock() {
+        let (mut display, _el, mut state) = init_test_compositor();
+        let dp2 = state.outputs[0].clone();
+        let mut client = TestWaylandClient::connect(&mut display, &mut state);
+
+        // Layer::Overlay = 3, Anchor::Bottom = 2, initial 720x160, exclusive_zone = 77.
+        let (dock_surf, dock_ls_id, dock_vp_id, _) = client
+            .create_mapped_layer_surface_with_exclusive_zone(
+                &mut display,
+                &mut state,
+                3,
+                2,
+                720,
+                160,
+                77,
+                "ringo-glass-dock",
+            );
+        {
+            let map = smithay::desktop::layer_map_for_output(&dp2);
+            let dock_ls = map
+                .layers_on(smithay::wayland::shell::wlr_layer::Layer::Overlay)
+                .find(|ls| ls.namespace() == "ringo-glass-dock")
+                .expect("dock layer surface");
+            assert_eq!(
+                map.layer_geometry(dock_ls),
+                Some(smithay::utils::Rectangle::new((600, 920).into(), (720, 160).into()))
+            );
+        }
+
+        // Grow Dock via set_size + commit WITHOUT attaching a new buffer yet (gtk4-layer-shell flow).
+        let _ = client.drain_raw_events();
+        let mut grow_wire = Vec::new();
+        TestWaylandClient::push_msg(&mut grow_wire, dock_ls_id, 0, &[910u32, 160u32]); // set_size
+        TestWaylandClient::push_msg(&mut grow_wire, dock_surf, 6, &[]); // commit
+        client.send_words(&mut display, &mut state, &grow_wire);
+
+        let grow_events = client.drain_raw_events();
+        let grown_cfg = grow_events.iter().find_map(|(obj, op, payload)| {
+            if *obj == dock_ls_id && *op == 0 && payload.len() >= 12 {
+                let w = u32::from_ne_bytes(payload[4..8].try_into().unwrap()) as i32;
+                let h = u32::from_ne_bytes(payload[8..12].try_into().unwrap()) as i32;
+                Some((w, h))
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            grown_cfg,
+            Some((910, 160)),
+            "set_size on already-mapped Dock must trigger LayerMap::arrange and emit configure(910, 160); events={grow_events:?}"
+        );
+        {
+            let map = smithay::desktop::layer_map_for_output(&dp2);
+            let dock_ls = map
+                .layers_on(smithay::wayland::shell::wlr_layer::Layer::Overlay)
+                .find(|ls| ls.namespace() == "ringo-glass-dock")
+                .expect("dock layer surface");
+            let geo = map.layer_geometry(dock_ls).expect("dock geo");
+            assert_eq!(geo.loc.x, (1920 - 910) / 2);
+        }
+
+        let acked = client.ack_layer_surface_reconfigure(
+            &mut display,
+            &mut state,
+            dock_surf,
+            dock_ls_id,
+            dock_vp_id,
+            &grow_events,
+        );
+        assert_eq!(acked, (910, 160));
+        {
+            let map = smithay::desktop::layer_map_for_output(&dp2);
+            let dock_ls = map
+                .layers_on(smithay::wayland::shell::wlr_layer::Layer::Overlay)
+                .find(|ls| ls.namespace() == "ringo-glass-dock")
+                .expect("dock layer surface");
+            assert_eq!(
+                map.layer_geometry(dock_ls),
+                Some(smithay::utils::Rectangle::new((505, 920).into(), (910, 160).into()))
+            );
+        }
+
+        // Shrink Dock back to 720x160 before attaching buffer -> must emit configure(720, 160).
+        let _ = client.drain_raw_events();
+        let mut shrink_wire = Vec::new();
+        TestWaylandClient::push_msg(&mut shrink_wire, dock_ls_id, 0, &[720u32, 160u32]); // set_size
+        TestWaylandClient::push_msg(&mut shrink_wire, dock_surf, 6, &[]); // commit
+        client.send_words(&mut display, &mut state, &shrink_wire);
+        let shrink_events = client.drain_raw_events();
+        let shrunk_cfg = shrink_events.iter().find_map(|(obj, op, payload)| {
+            if *obj == dock_ls_id && *op == 0 && payload.len() >= 12 {
+                let w = u32::from_ne_bytes(payload[4..8].try_into().unwrap()) as i32;
+                let h = u32::from_ne_bytes(payload[8..12].try_into().unwrap()) as i32;
+                Some((w, h))
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            shrunk_cfg,
+            Some((720, 160)),
+            "shrinking Dock via set_size must emit configure(720, 160); events={shrink_events:?}"
+        );
     }
 }

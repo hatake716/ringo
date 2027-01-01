@@ -49,7 +49,7 @@ use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use smithay::wayland::selection::wlr_data_control::DataControlState;
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::session_lock::{SessionLockManagerState, SessionLocker};
-use smithay::wayland::shell::wlr_layer::WlrLayerShellState;
+use smithay::wayland::shell::wlr_layer::{LayerSurfaceCachedState, WlrLayerShellState};
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shm::ShmState;
@@ -522,6 +522,7 @@ pub struct RingoState {
     pub popup_meta: HashMap<u64, PopupTrackMeta>,
     pub layer_has_buffer: HashSet<u64>,
     pub layer_last_rects: HashMap<u64, RectI32>,
+    pub layer_last_cached_state: HashMap<u64, LayerSurfaceCachedState>,
     pub live_surface_count: u64,
     pub font_system: FontSystem,
     pub swash_cache: SwashCache,
@@ -757,6 +758,7 @@ impl RingoState {
             popup_meta: HashMap::new(),
             layer_has_buffer: HashSet::new(),
             layer_last_rects: HashMap::new(),
+            layer_last_cached_state: HashMap::new(),
             live_surface_count: 0,
             font_system: FontSystem::new(),
             swash_cache: SwashCache::new(),
@@ -1625,7 +1627,15 @@ impl RingoState {
                 meta.cached_pid = Some(pid);
             }
         }
-        is_youtube_desktop_pid(pid)
+        let matched = is_youtube_desktop_pid(pid);
+        tracing::debug!(
+            window_id = rw.id,
+            pid,
+            app_id = %rw.app_id(),
+            matched,
+            "evaluated YouTube hidden helper candidate"
+        );
+        matched
     }
 
     pub fn sync_hidden_helper_state(&mut self, rw: &RingoWindow) -> bool {
@@ -2042,6 +2052,7 @@ impl RingoState {
             for skey in removed_layer_keys {
                 self.layer_has_buffer.remove(&skey);
                 self.layer_last_rects.remove(&skey);
+                self.layer_last_cached_state.remove(&skey);
             }
             self.layer_surfaces
                 .retain(|(o, _, _)| o != &output && o.name() != name);

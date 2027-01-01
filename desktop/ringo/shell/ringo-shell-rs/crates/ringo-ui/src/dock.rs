@@ -1633,7 +1633,7 @@ mod imp {
         pub pill_style: RefCell<Option<Rc<Cell<DockPillStyle>>>>,
         pub glass_cache: RefCell<Option<GlassBackdropCache>>,
         pub last_alloc: Cell<(i32, i32)>,
-        pub on_resize: RefCell<Option<Box<dyn Fn()>>>,
+        pub on_resize: RefCell<Option<Box<dyn Fn(&super::DockGpuCanvas)>>>,
     }
 
     #[glib::object_subclass]
@@ -1681,7 +1681,7 @@ mod imp {
             }
             if self.last_alloc.replace((width, height)) != (width, height) {
                 if let Some(cb) = self.on_resize.borrow().as_ref() {
-                    cb();
+                    cb(&obj);
                 }
             }
         }
@@ -1969,7 +1969,7 @@ impl DockGpuCanvas {
         mon_dims: Rc<Cell<(f64, f64)>>,
         pill_style: Rc<Cell<DockPillStyle>>,
         glass_cache: GlassBackdropCache,
-        on_resize: impl Fn() + 'static,
+        on_resize: impl Fn(&Self) + 'static,
     ) -> Self {
         let obj: Self = glib::Object::builder().build();
         let imp = obj.imp();
@@ -1981,6 +1981,72 @@ impl DockGpuCanvas {
         obj.set_focusable(false);
         obj.set_overflow(gtk::Overflow::Visible);
         obj
+    }
+}
+
+fn adjust_pointer_for_dock_resize(
+    pointer_x: f64,
+    pointer_y: f64,
+    old_w: f64,
+    old_h: f64,
+    new_w: f64,
+    new_h: f64,
+) -> (f64, f64) {
+    if old_w > 0.0 && old_h > 0.0 {
+        (
+            pointer_x + (new_w - old_w) * 0.5,
+            pointer_y + (new_h - old_h),
+        )
+    } else {
+        (pointer_x, pointer_y)
+    }
+}
+
+type SavedEntryAnim = (
+    String,
+    f64,
+    f64,
+    f64,
+    f64,
+    f64,
+    f64,
+    Option<i64>,
+    f64,
+    f64,
+    bool,
+);
+
+fn restore_entries_anim_from_saved(entries: &mut [MagEntry], saved_anims: &mut [SavedEntryAnim]) {
+    let apply = |e: &mut MagEntry, saved: &mut SavedEntryAnim| {
+        saved.10 = true;
+        e.level = saved.2;
+        e.tx = saved.3;
+        e.press_scale = saved.4;
+        e.drop_ty = saved.5;
+        e.drop_scale = saved.6;
+        e.bounce_start_us = saved.7;
+        e.bounce_ty = saved.8;
+        e.bounce_scale = saved.9;
+    };
+    let mut matched = vec![false; entries.len()];
+    for (idx, e) in entries.iter_mut().enumerate() {
+        let key = entry_anim_key(&e.kind);
+        if let Some(saved) = saved_anims
+            .iter_mut()
+            .find(|s| !s.10 && s.0 == key && (s.1 - e.rest_center_x).abs() < 0.5)
+        {
+            apply(e, saved);
+            matched[idx] = true;
+        }
+    }
+    for (idx, e) in entries.iter_mut().enumerate() {
+        if matched[idx] {
+            continue;
+        }
+        let key = entry_anim_key(&e.kind);
+        if let Some(saved) = saved_anims.iter_mut().find(|s| !s.10 && s.0 == key) {
+            apply(e, saved);
+        }
     }
 }
 
@@ -2710,12 +2776,18 @@ impl DockWindow {
                 Rc::clone(&mon_dims),
                 Rc::clone(&pill_style_cell),
                 glass_cache,
-                move || {
+                move |dc| {
                     let st_idle = Rc::clone(&st_res);
                     let win_idle = win_res.clone();
+                    let dc_weak = dc.downgrade();
                     glib::idle_add_local_once(move || {
-                        let mut st = st_idle.borrow_mut();
-                        sync_input_region(&win_idle, &mut st, true);
+                        {
+                            let mut st = st_idle.borrow_mut();
+                            sync_input_region(&win_idle, &mut st, true);
+                        }
+                        if let Some(dc) = dc_weak.upgrade() {
+                            dc.queue_draw();
+                        }
                     });
                 },
             )
@@ -3796,7 +3868,9 @@ impl DockWindow {
 
         let should_resume_tick = {
             let mut st = self.mag_state.borrow_mut();
-            let mut saved_anims: Vec<(String, f64, f64, f64, f64, f64, f64, Option<i64>, f64, f64, bool)> = st
+            let old_canvas_w = st.canvas_w;
+            let old_canvas_h = st.canvas_h;
+            let mut saved_anims: Vec<SavedEntryAnim> = st
                 .entries
                 .iter()
                 .map(|old| {
@@ -3816,22 +3890,7 @@ impl DockWindow {
                 })
                 .collect();
             let mut entries = entries;
-            for e in &mut entries {
-                let key = entry_anim_key(&e.kind);
-                if let Some(saved) = saved_anims.iter_mut().find(|s| {
-                    !s.10 && s.0 == key && (s.1 - e.rest_center_x).abs() < 0.5
-                }) {
-                    saved.10 = true;
-                    e.level = saved.2;
-                    e.tx = saved.3;
-                    e.press_scale = saved.4;
-                    e.drop_ty = saved.5;
-                    e.drop_scale = saved.6;
-                    e.bounce_start_us = saved.7;
-                    e.bounce_ty = saved.8;
-                    e.bounce_scale = saved.9;
-                }
-            }
+            restore_entries_anim_from_saved(&mut entries, &mut saved_anims);
             st.entries = entries;
             st.eff_size = eff_size as f64;
             st.item_w = item_w;
@@ -3847,6 +3906,18 @@ impl DockWindow {
             st.pixel_art_icons = pixel_art_icons;
             st.canvas_w = layout.canvas_w as f64;
             st.canvas_h = layout.canvas_h as f64;
+            if st.pointer_inside {
+                let (nx, ny) = adjust_pointer_for_dock_resize(
+                    st.pointer_x,
+                    st.pointer_y,
+                    old_canvas_w,
+                    old_canvas_h,
+                    st.canvas_w,
+                    st.canvas_h,
+                );
+                st.pointer_x = nx;
+                st.pointer_y = ny;
+            }
             st.rest_pill = (
                 layout.rest_pill_x,
                 layout.rest_pill_y,
@@ -3862,9 +3933,11 @@ impl DockWindow {
             }
             st.last_frame_us = 0;
             st.rebuild_target_inputs();
+            st.targets_dirty = true;
             st.recompute_live_pill();
             let resume = st.pointer_inside
                 && !self.autohide_state.borrow().hidden
+                && st.popover_open_count == 0
                 && st.magnification_enabled()
                 && st.is_pointer_in_zone(st.pointer_x, st.pointer_y);
             st.mag_active = resume;
@@ -4273,7 +4346,7 @@ pub fn run_dock_gtk_smoke_check() {
         dims_rc,
         style_rc,
         GlassBackdropCache::new(),
-        || {},
+        |_| {},
     );
     let snap = gtk::Snapshot::new();
     canvas.imp().snapshot(&snap);
@@ -5530,5 +5603,39 @@ mod tests {
         assert_eq!(pinned_ids, vec![1, 2]);
         assert_eq!(unpinned.len(), 1);
         assert_eq!(unpinned[0].key, "ai.opencode");
+    }
+
+    #[test]
+    fn dock_resize_adjusts_pointer_and_preserves_shifted_entry_animation() {
+        let (nx, ny) = adjust_pointer_for_dock_resize(360.0, 110.0, 720.0, 160.0, 910.0, 180.0);
+        assert!((nx - 455.0).abs() < 1e-6);
+        assert!((ny - 130.0).abs() < 1e-6);
+        assert_eq!(
+            adjust_pointer_for_dock_resize(10.0, 20.0, 0.0, 160.0, 910.0, 180.0),
+            (10.0, 20.0)
+        );
+
+        let mut st = make_test_mag_state(2.22);
+        let target_key = entry_anim_key(&st.entries[1].kind);
+        let mut saved: Vec<SavedEntryAnim> = vec![(
+            target_key,
+            st.entries[1].rest_center_x,
+            0.85,
+            -12.5,
+            0.96,
+            0.0,
+            1.0,
+            Some(42_000),
+            -4.0,
+            1.04,
+            false,
+        )];
+        // Shift entry rest_center_x by >0.5px as happens when a new Dock icon grows the canvas.
+        st.entries[1].rest_center_x += 32.0;
+        restore_entries_anim_from_saved(&mut st.entries, &mut saved);
+        assert!((st.entries[1].level - 0.85).abs() < 1e-6);
+        assert!((st.entries[1].tx - (-12.5)).abs() < 1e-6);
+        assert_eq!(st.entries[1].bounce_start_us, Some(42_000));
+        assert!(saved[0].10);
     }
 }
