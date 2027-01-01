@@ -323,6 +323,8 @@ pub struct SchedulerConfig {
     pub narinfo_cache_negative_ttl: u64,
     /// Per-derivation build timeout in seconds (`0` disables build timeout).
     pub build_timeout: u64,
+    /// Maximum concurrent HTTP connections per substituter host.
+    pub http_connections: usize,
 }
 
 impl Default for SchedulerConfig {
@@ -337,7 +339,26 @@ impl Default for SchedulerConfig {
             allow_local_builds: true,
             narinfo_cache_negative_ttl: 3600,
             build_timeout: 0,
+            http_connections: 25,
         }
+    }
+}
+
+pub(crate) fn derivation_allows_substitutes(drv: &UnverifiedDerivation) -> bool {
+    if let Some(json_bytes) = drv.environment().get("__json") {
+        if let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_slice::<serde_json::Value>(json_bytes)
+        {
+            return map
+                .get("allowSubstitutes")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+        }
+        return true;
+    }
+    match drv.environment().get("allowSubstitutes") {
+        None => true,
+        Some(v) => v.as_slice() == b"1" || v.as_slice() == b"true",
     }
 }
 
@@ -422,6 +443,7 @@ impl BuildScheduler {
             .set_narinfo_negative_ttl(std::time::Duration::from_secs(
                 config.narinfo_cache_negative_ttl,
             ));
+        self.fetcher.set_http_connections(config.http_connections);
         *self.config.write() = config;
     }
 
@@ -1035,12 +1057,8 @@ impl BuildScheduler {
                     continue;
                 }
 
-                let allow_substitutes = !cfg.substituters.is_empty()
-                    && drv
-                        .environment()
-                        .get("allowSubstitutes")
-                        .map(|b| b.as_slice() != b"0" && b.as_slice() != b"false")
-                        .unwrap_or(true);
+                let allow_substitutes =
+                    !cfg.substituters.is_empty() && derivation_allows_substitutes(&drv);
 
                 if !allow_substitutes {
                     if will_build_set.insert(drv_path.clone()) {
@@ -1094,7 +1112,16 @@ impl BuildScheduler {
                 let item = entries.get_mut(&entry_id).expect("active probe entry");
                 match res {
                     Ok(closure_items) => item.sub_items.extend(closure_items),
-                    Err(_) => item.sub_ok = false,
+                    Err(e) => {
+                        if !crate::fetchers::is_fetcher_not_found(&e) {
+                            warn!(
+                                drv = %item.drv_path,
+                                error = %e,
+                                "substituter probe failed during query-missing"
+                            );
+                        }
+                        item.sub_ok = false;
+                    }
                 }
                 item.remaining_probes = item.remaining_probes.saturating_sub(1);
                 item.remaining_probes == 0
@@ -1189,11 +1216,7 @@ impl BuildScheduler {
 
         // Check `allowSubstitutes` and substitute ONLY missing requested outputs concurrently.
         let cfg = self.config();
-        let allow_substitutes = drv
-            .environment()
-            .get("allowSubstitutes")
-            .map(|b| b.as_slice() != b"0" && b.as_slice() != b"false")
-            .unwrap_or(true);
+        let allow_substitutes = derivation_allows_substitutes(&drv);
 
         if !check_mode && allow_substitutes && !cfg.substituters.is_empty() {
             let missing_targets: Vec<StorePath> = target_outputs
@@ -3750,5 +3773,64 @@ mod tests {
         waiter.await.unwrap();
         drop(p2);
         assert_eq!(sem.active_and_queued(), (0, 0));
+    }
+
+    #[test]
+    fn derivation_allows_substitutes_matches_nix_bool_semantics() {
+        let mut kp = KnownPaths::default();
+        let mut mk_drv = |name: &str, envs: &[(&str, &str)]| {
+            let mut b = nix_compat::derivation::DerivationBuilder::default();
+            b.command = "/bin/sh".into();
+            b.system = "x86_64-linux".into();
+            b.environment.insert("name".into(), name.into());
+            b.environment.insert("builder".into(), "/bin/sh".into());
+            b.environment.insert("system".into(), "x86_64-linux".into());
+            for (k, v) in envs {
+                b.environment.insert((*k).into(), (*v).into());
+            }
+            kp.add_derivation(StorePathName::from_str(name).unwrap(), b)
+                .unwrap()
+                .as_unverified()
+                .clone()
+        };
+
+        // Absent -> true (default)
+        assert!(derivation_allows_substitutes(&mk_drv("sub-default", &[])));
+        // Empty string (how Nix writes `allowSubstitutes = false;`) -> false
+        assert!(!derivation_allows_substitutes(&mk_drv(
+            "sub-empty",
+            &[("allowSubstitutes", "")]
+        )));
+        assert!(!derivation_allows_substitutes(&mk_drv(
+            "sub-zero",
+            &[("allowSubstitutes", "0")]
+        )));
+        assert!(!derivation_allows_substitutes(&mk_drv(
+            "sub-false",
+            &[("allowSubstitutes", "false")]
+        )));
+        // Explicit truthy values -> true
+        assert!(derivation_allows_substitutes(&mk_drv(
+            "sub-one",
+            &[("allowSubstitutes", "1")]
+        )));
+        assert!(derivation_allows_substitutes(&mk_drv(
+            "sub-true",
+            &[("allowSubstitutes", "true")]
+        )));
+
+        // __structuredAttrs JSON boolean takes precedence
+        assert!(!derivation_allows_substitutes(&mk_drv(
+            "sub-json-false",
+            &[("__json", r#"{"allowSubstitutes":false,"name":"x"}"#)]
+        )));
+        assert!(derivation_allows_substitutes(&mk_drv(
+            "sub-json-true",
+            &[("__json", r#"{"allowSubstitutes":true,"name":"x"}"#)]
+        )));
+        assert!(derivation_allows_substitutes(&mk_drv(
+            "sub-json-absent",
+            &[("__json", r#"{"name":"x"}"#)]
+        )));
     }
 }

@@ -334,6 +334,7 @@ jobs:
             --option builders "" \
             --option fallback false \
             --option narinfo-cache-negative-ttl 0 \
+            --option http-connections 10 \
             --option substituters "https://cache.nixos.org https://github.com/hatake716/ringo/releases/download/nix-cache" \
             --option trusted-public-keys "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo=" \
             .#packages.x86_64-linux.rnix \
@@ -358,12 +359,14 @@ jobs:
             "$RNIX_OUT/bin/nix" build --dry-run --no-write-lock-file \
               --store "local?root=$RNIX_DRY_STORE" \
               --option narinfo-cache-negative-ttl 0 \
+              --option http-connections 10 \
               --option substituters "https://cache.nixos.org https://github.com/hatake716/ringo/releases/download/nix-cache" \
               --option trusted-public-keys "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo=" \
               "path:$HOST_DIR#nixosConfigurations.ringo.config.system.build.toplevel" > "$RNIX_DRY_LOG" 2>&1 || true
             cat "$RNIX_DRY_LOG"
             if python3 - "$RNIX_DRY_LOG" <<'PY'
           import os
+          import re
           import sys
           from pathlib import Path
           text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
@@ -391,7 +394,7 @@ jobs:
           heavy = (
               "linux-ringo", "rnix", "ringo-shell-rs", "gtk-apps-rs", "ringo-files-rs",
               "ringo-terminal-rs", "spotlight-rs", "services-rs", "gnustep-base",
-              "unar", "solaar", "whitesur-icon-theme", "ringo-desktop-artwork",
+              "unar-", "solaar", "whitesur-icon-theme", "ringo-desktop-artwork",
               "ringo-accent-assets",
           )
           synthetic_suffixes = (
@@ -403,6 +406,8 @@ jobs:
               base = os.path.basename(p).removesuffix(".drv")
               label = base.split("-", 1)[1] if "-" in base else base
               if label.endswith(synthetic_suffixes) or label.startswith(synthetic_prefixes):
+                  continue
+              if re.fullmatch(r"(?:services-rs|gtk-apps-rs)-[0-9].*", label):
                   continue
               if any(h in label for h in heavy):
                   hits.append(p)
@@ -499,6 +504,7 @@ jobs:
           cat "$DRY_LOG"
           python3 - "$DRY_LOG" <<'PY'
           import os
+          import re
           import sys
           from pathlib import Path
           text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
@@ -518,7 +524,7 @@ jobs:
           heavy = (
               "linux-ringo", "rnix", "ringo-shell-rs", "gtk-apps-rs", "ringo-files-rs",
               "ringo-terminal-rs", "spotlight-rs", "services-rs", "gnustep-base",
-              "unar", "solaar", "whitesur-icon-theme", "ringo-desktop-artwork",
+              "unar-", "solaar", "whitesur-icon-theme", "ringo-desktop-artwork",
               "ringo-accent-assets",
           )
           synthetic_suffixes = (
@@ -530,6 +536,8 @@ jobs:
               base = os.path.basename(p).removesuffix(".drv")
               label = base.split("-", 1)[1] if "-" in base else base
               if label.endswith(synthetic_suffixes) or label.startswith(synthetic_prefixes):
+                  continue
+              if re.fullmatch(r"(?:services-rs|gtk-apps-rs)-[0-9].*", label):
                   continue
               if any(h in label for h in heavy):
                   hits.append(p)

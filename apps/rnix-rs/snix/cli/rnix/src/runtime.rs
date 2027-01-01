@@ -238,6 +238,7 @@ fn build_store_io_with(
         allow_local_builds: config.max_jobs > 0,
         narinfo_cache_negative_ttl: config.narinfo_cache_negative_ttl,
         build_timeout: config.timeout,
+        http_connections: config.http_connections,
     });
     store_io
 }

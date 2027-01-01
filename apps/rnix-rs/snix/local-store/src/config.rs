@@ -42,6 +42,7 @@ pub struct FullNixConfig {
     pub secret_key_files: Vec<PathBuf>,
     pub post_build_hook: Option<PathBuf>,
     pub connect_timeout: u64,
+    pub http_connections: usize,
     pub max_silent_time: u64,
     pub timeout: u64,
     pub narinfo_cache_negative_ttl: u64,
@@ -107,6 +108,7 @@ impl Default for FullNixConfig {
             secret_key_files: vec![],
             post_build_hook: None,
             connect_timeout: 0,
+            http_connections: 25,
             max_silent_time: 0,
             timeout: 0,
             narinfo_cache_negative_ttl: 3600,
@@ -290,6 +292,14 @@ impl FullNixConfig {
             "connect-timeout" => {
                 self.connect_timeout = val.parse().unwrap_or(0);
             }
+            "http-connections" => {
+                self.http_connections = val.parse().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid http-connections '{val}'"),
+                    )
+                })?;
+            }
             "max-silent-time" => {
                 self.max_silent_time = val.parse().unwrap_or(0);
             }
@@ -371,6 +381,7 @@ mod tests {
             # Comment line
             max-jobs = 12
             cores = 4
+            http-connections = 10
             sandbox = relaxed
             extra-substituters = https://my-cache.example.org
             extra-experimental-features = ca-derivations pipe-operators
@@ -383,6 +394,7 @@ mod tests {
 
         assert_eq!(cfg.max_jobs, 12);
         assert_eq!(cfg.cores, 4);
+        assert_eq!(cfg.http_connections, 10);
         assert_eq!(cfg.sandbox, SandboxSetting::Relaxed);
         assert!(cfg.auto_optimise_store);
         assert_eq!(cfg.narinfo_cache_negative_ttl, 0);

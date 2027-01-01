@@ -47,6 +47,7 @@ in
     "ringo-cache-1:TxVMv+0+vwiJc53NRkX8wsuT8vz7XOYOiZPqjZD3FUo="
   ];
   nix.settings.fallback = true;
+  nix.settings.http-connections = 10;
 
   systemd.services.nix-daemon.serviceConfig = lib.mkIf (!hiMem) {
     MemoryHigh = "5G";

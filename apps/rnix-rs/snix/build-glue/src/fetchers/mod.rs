@@ -34,6 +34,20 @@ impl Drop for NarInFlightGuard<'_> {
     }
 }
 
+struct WatchInFlightGuard<'a, K: Eq + std::hash::Hash, V> {
+    map: &'a parking_lot::Mutex<
+        std::collections::HashMap<K, tokio::sync::watch::Sender<Option<V>>>,
+    >,
+    key: K,
+    tx: tokio::sync::watch::Sender<Option<V>>,
+}
+
+impl<K: Eq + std::hash::Hash, V> Drop for WatchInFlightGuard<'_, K, V> {
+    fn drop(&mut self) {
+        self.map.lock().remove(&self.key);
+    }
+}
+
 mod error;
 pub mod git;
 pub use error::FetcherError;
@@ -205,6 +219,58 @@ impl Fetch {
 const MAX_NARINFO_CACHE_ENTRIES: usize = 65_536;
 const NARINFO_LOOKUPS_CONCURRENCY: usize = 64;
 const NAR_DOWNLOAD_CONCURRENCY: usize = 12;
+const DEFAULT_HTTP_CONNECTIONS: usize = 25;
+const MAX_HTTP_CONNECTIONS: usize = 64;
+const GITHUB_MANIFEST_SUCCESS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const GITHUB_MANIFEST_FAILURE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
+type NarInfoInFlightResult = Result<PendingNarInfo, (std::io::ErrorKind, String)>;
+type ManifestHashes = std::sync::Arc<std::collections::HashSet<[u8; 20]>>;
+
+#[derive(Clone)]
+struct ManifestCacheEntry {
+    hashes: Option<ManifestHashes>,
+    fetched_at: std::time::Instant,
+}
+
+fn is_github_release_substituter(sub: &Url) -> bool {
+    matches!(sub.scheme(), "http" | "https")
+        && sub
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+        && sub.path().contains("/releases/download/")
+}
+
+fn parse_cache_manifest_hashes(text: &str) -> Option<std::collections::HashSet<[u8; 20]>> {
+    let val: serde_json::Value = serde_json::from_str(text).ok()?;
+    let entries = val.get("entries")?.as_object()?;
+    if entries.is_empty() {
+        return None;
+    }
+    let mut hashes = std::collections::HashSet::with_capacity(entries.len());
+    for key in entries.keys() {
+        let digest = nix_compat::nixbase32::decode_fixed::<20>(key.as_bytes()).ok()?;
+        hashes.insert(digest);
+    }
+    Some(hashes)
+}
+
+fn fetcher_error_to_kind_msg(err: &FetcherError) -> (std::io::ErrorKind, String) {
+    match err {
+        FetcherError::Io(ioe) => (ioe.kind(), err.to_string()),
+        FetcherError::Http(e) => {
+            let kind = if e.is_timeout() {
+                std::io::ErrorKind::TimedOut
+            } else if e.is_connect() || e.is_body() || e.is_request() {
+                std::io::ErrorKind::ConnectionReset
+            } else {
+                std::io::ErrorKind::Other
+            };
+            (kind, err.to_string())
+        }
+        _ => (std::io::ErrorKind::Other, err.to_string()),
+    }
+}
 
 /// Knows how to fetch a given [Fetch].
 pub struct Fetcher<BE, DS, PS, NS> {
@@ -218,6 +284,19 @@ pub struct Fetcher<BE, DS, PS, NS> {
         parking_lot::Mutex<LruCache<(String, [u8; 20]), std::time::Instant>>,
     narinfo_positive_cache: parking_lot::Mutex<LruCache<(String, [u8; 20]), PendingNarInfo>>,
     narinfo_negative_ttl: parking_lot::RwLock<std::time::Duration>,
+    http_connections: parking_lot::RwLock<usize>,
+    host_semaphores:
+        parking_lot::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>,
+    in_flight_narinfos: parking_lot::Mutex<
+        std::collections::HashMap<
+            (String, [u8; 20]),
+            tokio::sync::watch::Sender<Option<NarInfoInFlightResult>>,
+        >,
+    >,
+    github_manifest_cache: parking_lot::Mutex<std::collections::HashMap<String, ManifestCacheEntry>>,
+    github_manifest_in_flight: parking_lot::Mutex<
+        std::collections::HashMap<String, tokio::sync::watch::Sender<Option<Option<ManifestHashes>>>>,
+    >,
     in_flight_nar_downloads:
         parking_lot::Mutex<std::collections::HashMap<StorePath, tokio::sync::watch::Sender<bool>>>,
 }
@@ -254,6 +333,11 @@ impl<BE, DS, PS, NS> Fetcher<BE, DS, PS, NS> {
             narinfo_negative_cache: parking_lot::Mutex::new(LruCache::new(cap)),
             narinfo_positive_cache: parking_lot::Mutex::new(LruCache::new(cap)),
             narinfo_negative_ttl: parking_lot::RwLock::new(std::time::Duration::from_secs(3600)),
+            http_connections: parking_lot::RwLock::new(DEFAULT_HTTP_CONNECTIONS),
+            host_semaphores: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            in_flight_narinfos: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            github_manifest_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            github_manifest_in_flight: parking_lot::Mutex::new(std::collections::HashMap::new()),
             in_flight_nar_downloads: parking_lot::Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -264,7 +348,38 @@ impl<BE, DS, PS, NS> Fetcher<BE, DS, PS, NS> {
         *self.narinfo_negative_ttl.write() = ttl;
         if ttl.is_zero() {
             self.narinfo_negative_cache.lock().clear();
+            self.github_manifest_cache.lock().clear();
         }
+    }
+
+    /// Configure maximum concurrent HTTP connections per host (`0` selects `MAX_HTTP_CONNECTIONS`).
+    pub fn set_http_connections(&self, connections: usize) {
+        let clamped = if connections == 0 {
+            MAX_HTTP_CONNECTIONS
+        } else {
+            connections.clamp(1, MAX_HTTP_CONNECTIONS)
+        };
+        let mut cur = self.http_connections.write();
+        if *cur != clamped {
+            *cur = clamped;
+            self.host_semaphores.lock().clear();
+        }
+    }
+
+    async fn acquire_host_permit(&self, url: &Url) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        let host = url.host_str()?.to_ascii_lowercase();
+        let limit = *self.http_connections.read();
+        let sem = {
+            let mut map = self.host_semaphores.lock();
+            std::sync::Arc::clone(
+                map.entry(host)
+                    .or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(limit))),
+            )
+        };
+        sem.acquire_owned().await.ok()
     }
 
     /// Downloads single url and returns its reader together with known byte length (when available).
@@ -306,12 +421,32 @@ impl<BE, DS, PS, NS> Fetcher<BE, DS, PS, NS> {
                 if !resp.status().is_success() {
                     use reqwest::StatusCode;
                     use std::io::ErrorKind;
-                    let kind = match resp.status() {
+                    let status = resp.status();
+                    let retry_after = resp
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let rate_limited_403 = status == StatusCode::FORBIDDEN
+                        && (retry_after.is_some()
+                            || resp
+                                .headers()
+                                .get("x-ratelimit-remaining")
+                                .and_then(|v| v.to_str().ok())
+                                .map(|v| v.trim() == "0")
+                                .unwrap_or(false));
+                    let kind = match status {
                         StatusCode::BAD_REQUEST
                         | StatusCode::NOT_ACCEPTABLE
                         | StatusCode::URI_TOO_LONG => ErrorKind::InvalidData,
-                        StatusCode::FORBIDDEN
-                        | StatusCode::UNAUTHORIZED
+                        StatusCode::FORBIDDEN => {
+                            if rate_limited_403 {
+                                ErrorKind::QuotaExceeded
+                            } else {
+                                ErrorKind::PermissionDenied
+                            }
+                        }
+                        StatusCode::UNAUTHORIZED
                         | StatusCode::NETWORK_AUTHENTICATION_REQUIRED => {
                             ErrorKind::PermissionDenied
                         }
@@ -326,10 +461,13 @@ impl<BE, DS, PS, NS> Fetcher<BE, DS, PS, NS> {
                         }
                         _ => ErrorKind::Other,
                     };
-                    return Err(FetcherError::Io(std::io::Error::new(
-                        kind,
-                        format!("unable to download '{}': {}", url, resp.status()),
-                    )));
+                    let detail = match retry_after {
+                        Some(ra) => {
+                            format!("unable to download '{}': {} (retry-after: {})", url, status, ra)
+                        }
+                        None => format!("unable to download '{}': {}", url, status),
+                    };
+                    return Err(FetcherError::Io(std::io::Error::new(kind, detail)));
                 }
 
                 let content_length = resp.content_length();
@@ -957,6 +1095,101 @@ pub async fn fetch_closure_verified_metadata(
     .await
 }
 
+    async fn fetch_github_release_manifest(&self, base_str: &str) -> Option<ManifestHashes> {
+        let manifest_url = Url::parse(&format!("{base_str}/cache-manifest.json")).ok()?;
+        for attempt in 1..=3usize {
+            let attempt_res: Result<String, FetcherError> = async {
+                let _permit = self.acquire_host_permit(&manifest_url).await;
+                let mut reader = self.do_download(manifest_url.clone()).await?;
+                let mut txt = String::new();
+                tokio::io::AsyncReadExt::read_to_string(&mut reader, &mut txt).await?;
+                Ok(txt)
+            }
+            .await;
+            match attempt_res {
+                Ok(txt) => {
+                    return parse_cache_manifest_hashes(&txt).map(std::sync::Arc::new);
+                }
+                Err(e) => {
+                    if attempt < 3 && is_transient_fetcher_error(&e) {
+                        let delay_ms = if attempt == 1 { 500 } else { 1500 };
+                        warn!(url = %manifest_url, attempt, error = %e, delay_ms, "transient error fetching cache-manifest.json; retrying");
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    async fn get_or_fetch_github_release_manifest(&self, sub: &Url) -> Option<ManifestHashes> {
+        let base_str = sub.as_str().trim_end_matches('/').to_string();
+        loop {
+            {
+                let cache = self.github_manifest_cache.lock();
+                if let Some(entry) = cache.get(&base_str) {
+                    let ttl = if entry.hashes.is_some() {
+                        GITHUB_MANIFEST_SUCCESS_TTL
+                    } else {
+                        GITHUB_MANIFEST_FAILURE_TTL
+                    };
+                    if entry.fetched_at.elapsed() < ttl {
+                        return entry.hashes.clone();
+                    }
+                }
+            }
+
+            enum ManifestWait {
+                Leader(tokio::sync::watch::Sender<Option<Option<ManifestHashes>>>),
+                Follower(tokio::sync::watch::Receiver<Option<Option<ManifestHashes>>>),
+            }
+            let wait = {
+                let mut map = self.github_manifest_in_flight.lock();
+                if let Some(tx) = map.get(&base_str) {
+                    ManifestWait::Follower(tx.subscribe())
+                } else {
+                    let (tx, _rx) = tokio::sync::watch::channel(None);
+                    map.insert(base_str.clone(), tx.clone());
+                    ManifestWait::Leader(tx)
+                }
+            };
+
+            match wait {
+                ManifestWait::Follower(mut rx) => {
+                    let val = if let Some(res) = rx.borrow().clone() {
+                        Some(res)
+                    } else {
+                        let _ = rx.changed().await;
+                        rx.borrow().clone()
+                    };
+                    if let Some(hashes) = val {
+                        return hashes;
+                    }
+                }
+                ManifestWait::Leader(tx) => {
+                    let guard = WatchInFlightGuard {
+                        map: &self.github_manifest_in_flight,
+                        key: base_str.clone(),
+                        tx,
+                    };
+                    let hashes = self.fetch_github_release_manifest(&base_str).await;
+                    self.github_manifest_cache.lock().insert(
+                        base_str.clone(),
+                        ManifestCacheEntry {
+                            hashes: hashes.clone(),
+                            fetched_at: std::time::Instant::now(),
+                        },
+                    );
+                    let _ = guard.tx.send(Some(hashes.clone()));
+                    drop(guard);
+                    return hashes;
+                }
+            }
+        }
+    }
+
     async fn lookup_narinfo_on_substituter(
         &self,
         sub: &Url,
@@ -970,98 +1203,192 @@ pub async fn fetch_closure_verified_metadata(
         let base_str = sub.as_str().trim_end_matches('/');
         let cache_key = (base_str.to_string(), *sp.digest());
 
-        if !neg_ttl.is_zero() {
-            let mut neg = self.narinfo_negative_cache.lock();
-            if let Some(ts) = neg.get(&cache_key) {
-                if ts.elapsed() < neg_ttl {
-                    return Err(FetcherError::Io(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!("cached substituter 404 for {sp} at {base_str}"),
-                    )));
-                }
-                neg.pop(&cache_key);
-            }
-        }
-
-        if let Some(cached) = self.narinfo_positive_cache.lock().get(&cache_key).cloned() {
-            if verify_now {
-                verify_pending_signatures(&cached, sp, trusted_keys, require_sigs)?;
-            }
-            return Ok(cached);
-        }
-
-        let narinfo_url = Url::parse(&format!("{base_str}/{hash_b32}.narinfo"))?;
-        let max_attempts = if sub.scheme() == "file" { 1 } else { 3 };
-        let mut narinfo_text = String::new();
-        let mut download_err: Option<FetcherError> = None;
-        for attempt in 1..=max_attempts {
-            let attempt_res: Result<String, FetcherError> = async {
-                let mut narinfo_reader = self.do_download(narinfo_url.clone()).await?;
-                let mut txt = String::new();
-                tokio::io::AsyncReadExt::read_to_string(&mut narinfo_reader, &mut txt).await?;
-                Ok(txt)
-            }
-            .await;
-            match attempt_res {
-                Ok(txt) => {
-                    narinfo_text = txt;
-                    download_err = None;
-                    break;
-                }
-                Err(e) => {
-                    if attempt < max_attempts && is_transient_fetcher_error(&e) {
-                        let delay_ms = if attempt == 1 { 500 } else { 1500 };
-                        warn!(%sp, url = %narinfo_url, attempt, error = %e, delay_ms, "transient error fetching narinfo; retrying");
-                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                        continue;
+        let check_caches = || -> Option<Result<PendingNarInfo, FetcherError>> {
+            if !neg_ttl.is_zero() {
+                let mut neg = self.narinfo_negative_cache.lock();
+                if let Some(ts) = neg.get(&cache_key) {
+                    if ts.elapsed() < neg_ttl {
+                        return Some(Err(FetcherError::Io(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!("cached substituter 404 for {sp} at {base_str}"),
+                        ))));
                     }
-                    download_err = Some(e);
-                    break;
+                    neg.pop(&cache_key);
                 }
             }
+
+            self.narinfo_positive_cache
+                .lock()
+                .get(&cache_key)
+                .cloned()
+                .map(Ok)
+        };
+
+        if let Some(cached_res) = check_caches() {
+            let entry = cached_res?;
+            if verify_now {
+                verify_pending_signatures(&entry, sp, trusted_keys, require_sigs)?;
+            }
+            return Ok(entry);
         }
-        if let Some(e) = download_err {
-            if is_fetcher_not_found(&e) && !neg_ttl.is_zero() {
+
+        if is_github_release_substituter(sub)
+            && let Some(hashes) = self.get_or_fetch_github_release_manifest(sub).await
+            && !hashes.contains(sp.digest())
+        {
+            if !neg_ttl.is_zero() {
                 self.narinfo_negative_cache
                     .lock()
                     .put(cache_key, std::time::Instant::now());
             }
-            return Err(e);
+            return Err(FetcherError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("not listed in cache-manifest.json for {sp} at {base_str}"),
+            )));
         }
 
-        let narinfo = nix_compat::narinfo::NarInfo::parse(&narinfo_text).map_err(|e| {
-            FetcherError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("invalid narinfo from {narinfo_url}: {e}"),
-            ))
-        })?;
+        let narinfo_url = Url::parse(&format!("{base_str}/{hash_b32}.narinfo"))?;
+        let max_attempts = if sub.scheme() == "file" { 1 } else { 3 };
 
-        let entry = PendingNarInfo {
-            sub_base: base_str.to_string(),
-            store_path: narinfo.store_path.to_owned(),
-            rel_or_abs_url: narinfo.url.to_string(),
-            nar_hash: narinfo.nar_hash,
-            nar_size: narinfo.nar_size,
-            file_size: narinfo.file_size,
-            references: narinfo.references.iter().map(|r| r.to_owned()).collect(),
-            signatures: narinfo
-                .signatures
-                .into_iter()
-                .map(|s| s.to_owned())
-                .collect(),
-            deriver: narinfo.deriver.map(|d| d.to_owned()),
-            ca: narinfo.ca,
-        };
+        loop {
+            if let Some(cached_res) = check_caches() {
+                let entry = cached_res?;
+                if verify_now {
+                    verify_pending_signatures(&entry, sp, trusted_keys, require_sigs)?;
+                }
+                return Ok(entry);
+            }
 
-        self.narinfo_positive_cache
-            .lock()
-            .put(cache_key, entry.clone());
+            enum NarInfoWait {
+                Leader(tokio::sync::watch::Sender<Option<NarInfoInFlightResult>>),
+                Follower(tokio::sync::watch::Receiver<Option<NarInfoInFlightResult>>),
+            }
+            let wait = {
+                let mut map = self.in_flight_narinfos.lock();
+                if let Some(tx) = map.get(&cache_key) {
+                    NarInfoWait::Follower(tx.subscribe())
+                } else {
+                    let (tx, _rx) = tokio::sync::watch::channel(None);
+                    map.insert(cache_key.clone(), tx.clone());
+                    NarInfoWait::Leader(tx)
+                }
+            };
 
-        if verify_now {
-            verify_pending_signatures(&entry, sp, trusted_keys, require_sigs)?;
+            match wait {
+                NarInfoWait::Follower(mut rx) => {
+                    let val = if let Some(res) = rx.borrow().clone() {
+                        Some(res)
+                    } else {
+                        let _ = rx.changed().await;
+                        rx.borrow().clone()
+                    };
+                    match val {
+                        Some(Ok(entry)) => {
+                            if verify_now {
+                                verify_pending_signatures(&entry, sp, trusted_keys, require_sigs)?;
+                            }
+                            return Ok(entry);
+                        }
+                        Some(Err((kind, msg))) => {
+                            return Err(FetcherError::Io(std::io::Error::new(kind, msg)));
+                        }
+                        None => continue,
+                    }
+                }
+                NarInfoWait::Leader(tx) => {
+                    let guard = WatchInFlightGuard {
+                        map: &self.in_flight_narinfos,
+                        key: cache_key.clone(),
+                        tx,
+                    };
+
+                    let mut narinfo_text = String::new();
+                    let mut download_err: Option<FetcherError> = None;
+                    for attempt in 1..=max_attempts {
+                        let attempt_res: Result<String, FetcherError> = async {
+                            let _permit = self.acquire_host_permit(&narinfo_url).await;
+                            let mut narinfo_reader = self.do_download(narinfo_url.clone()).await?;
+                            let mut txt = String::new();
+                            tokio::io::AsyncReadExt::read_to_string(&mut narinfo_reader, &mut txt)
+                                .await?;
+                            Ok(txt)
+                        }
+                        .await;
+                        match attempt_res {
+                            Ok(txt) => {
+                                narinfo_text = txt;
+                                download_err = None;
+                                break;
+                            }
+                            Err(e) => {
+                                if attempt < max_attempts && is_transient_fetcher_error(&e) {
+                                    let delay_ms = if attempt == 1 { 500 } else { 1500 };
+                                    warn!(%sp, url = %narinfo_url, attempt, error = %e, delay_ms, "transient error fetching narinfo; retrying");
+                                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms))
+                                        .await;
+                                    continue;
+                                }
+                                download_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some(e) = download_err {
+                        if is_fetcher_not_found(&e) && !neg_ttl.is_zero() {
+                            self.narinfo_negative_cache
+                                .lock()
+                                .put(cache_key, std::time::Instant::now());
+                        }
+                        let _ = guard.tx.send(Some(Err(fetcher_error_to_kind_msg(&e))));
+                        drop(guard);
+                        return Err(e);
+                    }
+
+                    let narinfo = match nix_compat::narinfo::NarInfo::parse(&narinfo_text) {
+                        Ok(parsed) => parsed,
+                        Err(e) => {
+                            let err = FetcherError::Io(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("invalid narinfo from {narinfo_url}: {e}"),
+                            ));
+                            let _ = guard.tx.send(Some(Err(fetcher_error_to_kind_msg(&err))));
+                            drop(guard);
+                            return Err(err);
+                        }
+                    };
+
+                    let entry = PendingNarInfo {
+                        sub_base: base_str.to_string(),
+                        store_path: narinfo.store_path.to_owned(),
+                        rel_or_abs_url: narinfo.url.to_string(),
+                        nar_hash: narinfo.nar_hash,
+                        nar_size: narinfo.nar_size,
+                        file_size: narinfo.file_size,
+                        references: narinfo.references.iter().map(|r| r.to_owned()).collect(),
+                        signatures: narinfo
+                            .signatures
+                            .into_iter()
+                            .map(|s| s.to_owned())
+                            .collect(),
+                        deriver: narinfo.deriver.map(|d| d.to_owned()),
+                        ca: narinfo.ca,
+                    };
+
+                    self.narinfo_positive_cache
+                        .lock()
+                        .put(cache_key, entry.clone());
+                    let _ = guard.tx.send(Some(Ok(entry.clone())));
+                    drop(guard);
+
+                    if verify_now {
+                        verify_pending_signatures(&entry, sp, trusted_keys, require_sigs)?;
+                    }
+
+                    return Ok(entry);
+                }
+            }
         }
-
-        Ok(entry)
     }
 
     async fn lookup_narinfo_for_path(
@@ -1329,6 +1656,7 @@ pub async fn fetch_closure_verified_metadata(
         let mut last_err: Option<FetcherError> = None;
         for attempt in 1..=max_attempts {
             let res: Result<(TempStagingDir, PathBuf, [u8; 32], u64), FetcherError> = async {
+                let _permit = self.acquire_host_permit(nar_url).await;
                 let nar_stream = self.do_download(nar_url.clone()).await?;
                 let mut decompressed = DecompressedReader::new(nar_stream).await?;
 
@@ -1680,6 +2008,7 @@ pub async fn fetch_closure_verified_metadata(
                 let mut ingested = None;
                 for attempt in 1..=max_attempts {
                     let res: Result<(Node, [u8; 32], u64), FetcherError> = async {
+                        let _permit = self.acquire_host_permit(&nar_url).await;
                         let nar_stream = self.do_download(nar_url.clone()).await?;
                         let mut decompressed = DecompressedReader::new(nar_stream).await?;
 
@@ -2915,5 +3244,63 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn github_release_manifest_helpers_and_http_connections() {
+        use super::*;
+
+        assert!(is_github_release_substituter(
+            &Url::parse("https://github.com/hatake716/ringo/releases/download/nix-cache").unwrap()
+        ));
+        assert!(!is_github_release_substituter(
+            &Url::parse("https://cache.nixos.org").unwrap()
+        ));
+        assert!(!is_github_release_substituter(
+            &Url::parse("file:///tmp/nix-cache").unwrap()
+        ));
+        assert!(!is_github_release_substituter(
+            &Url::parse("https://github.com/hatake716/ringo").unwrap()
+        ));
+
+        let valid_hash = "0jzmpy6g16rvksjp6ifg8zbdlg6d44p2";
+        let valid_json = format!(
+            r#"{{"schemaVersion":1,"entries":{{"{valid_hash}":{{"nar":"x.nar.zst"}}}}}}"#
+        );
+        let parsed = parse_cache_manifest_hashes(&valid_json).expect("valid manifest must parse");
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed.contains(&nix_compat::nixbase32::decode_fixed::<20>(valid_hash.as_bytes()).unwrap()));
+
+        assert!(parse_cache_manifest_hashes(r#"{"entries":{}}"#).is_none());
+        assert!(
+            parse_cache_manifest_hashes(
+                r#"{"entries":{"not-a-valid-nixbase32-digest":{}}}"#
+            )
+            .is_none()
+        );
+        assert!(parse_cache_manifest_hashes("{invalid json").is_none());
+
+        let blob_engine = snix_castore::utils::gen_test_blob_engine();
+        let dir_svc = std::sync::Arc::new(snix_castore::utils::gen_test_directory_service());
+        let nar_calc: std::sync::Arc<dyn NarCalculationService> =
+            std::sync::Arc::new(snix_store::nar::Renderer::new(
+                blob_engine.clone(),
+                dir_svc.clone(),
+            ));
+        let mock_pi = snix_store::pathinfoservice::MockPathInfoService::new();
+        let fetcher = Fetcher::new(
+            blob_engine,
+            dir_svc,
+            std::sync::Arc::new(mock_pi) as std::sync::Arc<dyn PathInfoService>,
+            nar_calc,
+            vec![],
+        );
+        assert_eq!(*fetcher.http_connections.read(), DEFAULT_HTTP_CONNECTIONS);
+        fetcher.set_http_connections(10);
+        assert_eq!(*fetcher.http_connections.read(), 10);
+        fetcher.set_http_connections(0);
+        assert_eq!(*fetcher.http_connections.read(), MAX_HTTP_CONNECTIONS);
+        fetcher.set_http_connections(200);
+        assert_eq!(*fetcher.http_connections.read(), MAX_HTTP_CONNECTIONS);
     }
 }

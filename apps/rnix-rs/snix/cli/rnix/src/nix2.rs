@@ -4929,6 +4929,7 @@ pub fn run_nix_daemon(mut opts: CommonOpts, args: &[String]) -> io::Result<()> {
         allow_local_builds: rt.config.max_jobs > 0,
         narinfo_cache_negative_ttl: rt.config.narinfo_cache_negative_ttl,
         build_timeout: rt.config.timeout,
+        http_connections: rt.config.http_connections,
     };
     let daemon_io = Arc::new(nix_daemon::SnixDaemon::with_local_store_concurrency(
         rt.local_store.clone(),
