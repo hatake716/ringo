@@ -1028,7 +1028,7 @@ pub fn compose_output_elements(
         || (!state.overlays.any_active() && ov_p > 0.001);
 
     let all_ws_layout = if in_overview {
-        let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let win_ws = state.visible_window_workspaces();
         let ws_snaps = state.workspaces.snapshots(&win_ws);
         let grid = crate::render::overlay::compute_all_workspaces_grid(
             out_w as f32,
@@ -1400,11 +1400,12 @@ pub fn compose_output_elements(
             let rw = state
                 .ringo_window_for_space_elem(space_win)
                 .filter(|rw| rw.wl_surface().is_some())?;
-            let (minimized, ws, sticky, mon, last_rect, tiled_state) = rw
+            let (hidden_helper, minimized, ws, sticky, mon, last_rect, tiled_state) = rw
                 .meta
                 .lock()
                 .map(|m| {
                     (
+                        m.hidden_helper,
                         m.minimized,
                         m.workspace,
                         m.sticky,
@@ -1415,12 +1416,16 @@ pub fn compose_output_elements(
                 })
                 .unwrap_or((
                     false,
+                    false,
                     out_ws,
                     false,
                     String::new(),
                     RectI32::default(),
                     ringo_ipc::TiledState::None,
                 ));
+            if hidden_helper {
+                return None;
+            }
             let is_minimizing = state.animations.is_window_minimizing(rw.id);
             if minimized && !is_minimizing {
                 return None;
@@ -2228,11 +2233,12 @@ fn append_all_workspaces_chrome_elements(
 
     if state.overlays.overview_active {
         let out_ws = state.workspace_for_output(out_name);
-        let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let win_ws = state.visible_window_workspaces();
         let ws_snaps = state.workspaces.snapshots(&win_ws);
         let win_snaps: Vec<_> = state
             .windows
             .iter()
+            .filter(|w| !w.is_hidden_helper())
             .map(|w| w.snapshot(state.focused_window_id, None))
             .collect();
         let accent = state.glass_config.accent_hex.clone();
@@ -2726,7 +2732,7 @@ fn append_overlay_element(
     let ctx_id = renderer.context_id();
     if state.overlays.has_active_for_output(out_name) {
         let out_ws = state.workspace_for_output(out_name);
-        let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let win_ws = state.visible_window_workspaces();
         let ws_snaps = state.workspaces.snapshots(&win_ws);
         let win_snaps: Vec<_> = if state.overlays.switcher_active {
             state
@@ -2738,6 +2744,7 @@ fn append_overlay_element(
             state
                 .windows
                 .iter()
+                .filter(|w| !w.is_hidden_helper())
                 .map(|w| w.snapshot(state.focused_window_id, None))
                 .collect()
         };

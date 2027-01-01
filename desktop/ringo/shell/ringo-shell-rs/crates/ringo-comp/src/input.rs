@@ -784,7 +784,8 @@ fn focus_cycle_window(state: &mut RingoState, delta: i32) {
         .iter()
         .filter(|w| {
             let app_id = w.app_id();
-            if crate::wm::is_desktop_icons_window(&app_id)
+            if w.is_hidden_helper()
+                || crate::wm::is_desktop_icons_window(&app_id)
                 || crate::wm::is_spotlight_window(&app_id)
             {
                 return false;
@@ -2338,7 +2339,11 @@ pub(crate) fn surface_location_and_bounds(
         let hidden = rw
             .meta
             .lock()
-            .map(|m| m.minimized || (!state.is_workspace_visible(m.workspace) && !m.sticky))
+            .map(|m| {
+                m.hidden_helper
+                    || m.minimized
+                    || (!state.is_workspace_visible(m.workspace) && !m.sticky)
+            })
             .unwrap_or(false);
         if hidden {
             return None;
@@ -2756,7 +2761,9 @@ pub(crate) fn pointer_target_under(
             .lock()
             .map(|m| {
                 (
-                    m.minimized || (!state.is_workspace_visible(m.workspace) && !m.sticky),
+                    m.hidden_helper
+                        || m.minimized
+                        || (!state.is_workspace_visible(m.workspace) && !m.sticky),
                     m.last_rect,
                     m.tiled,
                 )
@@ -2886,10 +2893,11 @@ fn closable_all_workspaces_targets(state: &RingoState) -> (Vec<usize>, Vec<usize
             .filter(|&r| {
                 state.workspaces.row_len(r) >= 2
                     && !state.windows.iter().any(|win| {
-                        state
-                            .workspaces
-                            .coords_of(win.workspace())
-                            .is_some_and(|(wr, _)| wr == r)
+                        !win.is_hidden_helper()
+                            && state
+                                .workspaces
+                                .coords_of(win.workspace())
+                                .is_some_and(|(wr, _)| wr == r)
                     })
             })
             .collect()
@@ -2913,7 +2921,7 @@ fn handle_overview_press(
     let h = geo.size.h as f32;
     let geo_rect = RectI32::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
 
-    let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+    let win_ws = state.visible_window_workspaces();
     let ws_snaps = state.workspaces.snapshots(&win_ws);
     let grid = crate::render::overlay::compute_all_workspaces_grid(w, h, &ws_snaps);
     let (closable_ws, closable_rows) = closable_all_workspaces_targets(state);
@@ -2942,7 +2950,8 @@ fn handle_overview_press(
             if let Some(cell) = grid.cell_for_workspace(flat_idx) {
                 let hit_win = state.space.elements().rev().find_map(|space_win| {
                     let rw = state.ringo_window_for_space_elem(space_win)?;
-                    if rw.is_minimized()
+                    if rw.is_hidden_helper()
+                        || rw.is_minimized()
                         || crate::wm::is_desktop_icons_window(&rw.app_id())
                         || rw.workspace() != flat_idx
                     {
@@ -3033,7 +3042,7 @@ fn compute_overview_drop_target(
     let rx = (pos.x - geo.loc.x as f64) as f32;
     let ry = (pos.y - geo.loc.y as f64) as f32;
 
-    let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+    let win_ws = state.visible_window_workspaces();
     let ws_snaps = state.workspaces.snapshots(&win_ws);
     let grid = crate::render::overlay::compute_all_workspaces_grid(
         geo.size.w as f32,
@@ -3198,7 +3207,7 @@ fn update_overview_hover(
     let w = geo.size.w as f32;
     let h = geo.size.h as f32;
 
-    let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+    let win_ws = state.visible_window_workspaces();
     let ws_snaps = state.workspaces.snapshots(&win_ws);
     let grid = crate::render::overlay::compute_all_workspaces_grid(w, h, &ws_snaps);
     let (closable_ws, closable_rows) = closable_all_workspaces_targets(state);
@@ -5355,7 +5364,7 @@ mod tests {
         state.overlays.set_overview_mode(ringo_ipc::OverviewMode::AllWorkspaces);
 
         // Prime initial hover target on workspace cell 0, then clear dirty state.
-        let win_ws: Vec<usize> = state.windows.iter().map(|w| w.workspace()).collect();
+        let win_ws = state.visible_window_workspaces();
         let ws_snaps = state.workspaces.snapshots(&win_ws);
         let grid = crate::render::overlay::compute_all_workspaces_grid(1920.0, 1080.0, &ws_snaps);
         let cell0 = &grid.cells[0];

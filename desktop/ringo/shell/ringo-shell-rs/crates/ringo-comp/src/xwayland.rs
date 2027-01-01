@@ -276,6 +276,22 @@ impl smithay::xwayland::XwmHandler for RingoState {
         let outer_rect = RectI32::new(outer_x, outer_y, outer_w, outer_h);
         let client_x = outer_x;
         let client_y = outer_y + ssd_h;
+        if self.is_hidden_helper_candidate(&rw) {
+            let _ = window.configure(Rectangle::new((client_x, client_y).into(), (cw, ch).into()));
+            if let Ok(mut meta) = rw.meta.lock() {
+                meta.last_rect = RectI32::new(outer_x, outer_y, cw, ch);
+                meta.applied_ssd_h = 0;
+                meta.mapped = true;
+                meta.first_buffer_committed = true;
+                meta.hidden_helper = true;
+                meta.minimized = true;
+            }
+            let space_win = smithay::desktop::Window::new_x11_window(window.clone());
+            self.map_window_at_bottom(&space_win, (client_x, client_y));
+            self.windows.push(rw);
+            self.rebuild_window_indices();
+            return;
+        }
         let _ = window.configure(Rectangle::new((client_x, client_y).into(), (cw, ch).into()));
         if let Ok(mut meta) = rw.meta.lock() {
             if let Some((ref target_mon, _)) = borderless_target {
@@ -516,6 +532,19 @@ impl smithay::xwayland::XwmHandler for RingoState {
     }
 
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
+        if let Some(rw) = self
+            .windows
+            .iter()
+            .find(|w| w.as_x11() == Some(&window))
+            .cloned()
+        {
+            if property == WmWindowProperty::Class && self.sync_hidden_helper_state(&rw) {
+                return;
+            }
+            if rw.is_hidden_helper() {
+                return;
+            }
+        }
         self.snapshot_dirty = true;
         match property {
             WmWindowProperty::Title => {

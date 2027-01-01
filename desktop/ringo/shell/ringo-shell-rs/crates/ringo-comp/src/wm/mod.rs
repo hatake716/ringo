@@ -5,7 +5,8 @@ pub mod workspace;
 
 pub use rules::{
     apply_spotlight_rule, is_desktop_icons_window, is_shell_ui_window, is_spotlight_window,
-    is_steam_game_class, is_steam_game_pid, is_vm_window_class,
+    is_steam_game_class, is_steam_game_pid, is_vm_window_class, is_youtube_desktop_pid,
+    is_youtube_gemini_helper_class, YOUTUBE_GEMINI_HELPER_APP_ID,
 };
 pub use tiling::{
     adaptive_tile_rect, classify_tiled_state, compute_snap_layout_assignments,

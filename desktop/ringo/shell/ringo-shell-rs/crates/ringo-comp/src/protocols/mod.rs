@@ -656,6 +656,7 @@ impl CompositorHandler for RingoState {
         let mut single_dirty_output: Option<String> = None;
         let mut force_all_redraw = false;
         let mut matched_role = false;
+        let mut skip_redraw = false;
 
         // Update matching Wayland window, send initial XDG configure if pending, & Spotlight centering.
         if let Some(win) = self.ringo_window_by_surface(surface).cloned() {
@@ -670,10 +671,37 @@ impl CompositorHandler for RingoState {
                     })
                     .unwrap_or(true);
                     if !sent {
-                        if self.tiling.settings.tiling_window_mode && self.is_auto_tile_candidate(&win) {
-                            self.auto_tile_on_window_open(win.id, false);
+                        if self.sync_hidden_helper_state(&win) {
+                            toplevel.send_configure();
+                        } else if is_desktop_icons_window(&win.app_id()) {
+                            let wa = self
+                                .output_for_window(&win)
+                                .map(|o| self.output_workarea(&o))
+                                .unwrap_or_else(|| RectI32::new(0, 32, 1920, 970));
+                            if let Ok(mut meta) = win.meta.lock() {
+                                meta.sticky = true;
+                                meta.last_rect = RectI32::new(
+                                    wa.x,
+                                    wa.y,
+                                    meta.last_rect.width,
+                                    meta.last_rect.height,
+                                );
+                            }
+                            self.place_space_window(&win, (wa.x, wa.y));
+                            self.reconcile_workspaces();
+                            self.snapshot_dirty = true;
+                            self.needs_redraw = true;
+                            toplevel.send_configure();
+                        } else {
+                            if self.tiling.settings.tiling_window_mode && self.is_auto_tile_candidate(&win) {
+                                self.auto_tile_on_window_open(win.id, false);
+                            }
+                            self.reconcile_workspaces();
+                            self.focus_window(win.id);
+                            self.snapshot_dirty = true;
+                            self.needs_redraw = true;
+                            toplevel.send_configure();
                         }
-                        toplevel.send_configure();
                     }
                 }
             }
@@ -704,7 +732,9 @@ impl CompositorHandler for RingoState {
                     false
                 }
             };
-            if should_animate_map {
+            if win.is_hidden_helper() {
+                skip_redraw = true;
+            } else if should_animate_map {
                 let app_id = win.app_id();
                 let tiling_mode_win =
                     self.tiling.settings.tiling_window_mode && self.is_auto_tile_candidate(&win);
@@ -969,7 +999,10 @@ impl CompositorHandler for RingoState {
                     break;
                 };
                 if let Some(win) = self.ringo_window_by_surface(&parent) {
-                    if let Some(elem) = self.space_window_for(win) {
+                    if win.is_hidden_helper() {
+                        skip_redraw = true;
+                        matched_role = true;
+                    } else if let Some(elem) = self.space_window_for(win) {
                         let outs = self.space.outputs_for_element(&elem);
                         if outs.len() == 1 {
                             single_dirty_output = Some(outs[0].name());
@@ -991,12 +1024,14 @@ impl CompositorHandler for RingoState {
             }
         }
 
-        if !matched_role || force_all_redraw {
-            self.needs_redraw = true;
-        } else if let Some(out_name) = single_dirty_output {
-            self.dirty_outputs.insert(out_name);
-        } else {
-            self.needs_redraw = true;
+        if !skip_redraw {
+            if !matched_role || force_all_redraw {
+                self.needs_redraw = true;
+            } else if let Some(out_name) = single_dirty_output {
+                self.dirty_outputs.insert(out_name);
+            } else {
+                self.needs_redraw = true;
+            }
         }
     }
 
@@ -1120,13 +1155,15 @@ impl XdgShellHandler for RingoState {
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
-        if let Some(id) = self
+        if let Some(win) = self
             .windows
             .iter()
             .find(|w| w.wl_surface().as_ref() == Some(surface.wl_surface()))
-            .map(|w| w.id)
+            .cloned()
         {
-            self.apply_tile_state(id, ringo_ipc::TiledState::Maximized);
+            if !win.is_hidden_helper() {
+                self.apply_tile_state(win.id, ringo_ipc::TiledState::Maximized);
+            }
         }
         surface.send_configure();
     }
@@ -1138,7 +1175,9 @@ impl XdgShellHandler for RingoState {
             .find(|w| w.wl_surface().as_ref() == Some(surface.wl_surface()))
             .cloned()
         {
-            if !self.tiling.settings.tiling_window_mode || !self.is_auto_tile_candidate(&win) {
+            if !win.is_hidden_helper()
+                && (!self.tiling.settings.tiling_window_mode || !self.is_auto_tile_candidate(&win))
+            {
                 self.apply_tile_state(win.id, ringo_ipc::TiledState::None);
             }
         }
@@ -1146,32 +1185,28 @@ impl XdgShellHandler for RingoState {
     }
 
     fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
-        if let Some(id) = self
+        if let Some(win) = self
             .windows
             .iter()
             .find(|w| w.wl_surface().as_ref() == Some(surface.wl_surface()))
-            .map(|w| w.id)
+            .cloned()
         {
-            self.toggle_fullscreen_space(id);
+            if !win.is_hidden_helper() {
+                self.toggle_fullscreen_space(win.id);
+            }
         }
         surface.send_configure();
     }
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
-        if let Some(id) = self
+        if let Some(win) = self
             .windows
             .iter()
             .find(|w| w.wl_surface().as_ref() == Some(surface.wl_surface()))
-            .map(|w| w.id)
+            .cloned()
         {
-            let is_fs = self
-                .windows
-                .iter()
-                .find(|w| w.id == id)
-                .map(|w| w.is_fullscreen())
-                .unwrap_or(false);
-            if is_fs {
-                self.toggle_fullscreen_space(id);
+            if !win.is_hidden_helper() && win.is_fullscreen() {
+                self.toggle_fullscreen_space(win.id);
             }
         }
         surface.send_configure();
@@ -1189,14 +1224,17 @@ impl XdgShellHandler for RingoState {
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, _seat: WlSeat, _serial: Serial) {
-        if let Some(id) = self
+        if let Some(win) = self
             .windows
             .iter()
             .find(|w| w.wl_surface().as_ref() == Some(surface.wl_surface()))
-            .map(|w| w.id)
+            .cloned()
         {
+            if win.is_hidden_helper() {
+                return;
+            }
             let pos = self.pointer_location;
-            self.start_window_move_grab(id, pos);
+            self.start_window_move_grab(win.id, pos);
         }
     }
 
@@ -1207,12 +1245,15 @@ impl XdgShellHandler for RingoState {
         _serial: Serial,
         edges: xdg_toplevel::ResizeEdge,
     ) {
-        if let Some(id) = self
+        if let Some(win) = self
             .windows
             .iter()
             .find(|w| w.wl_surface().as_ref() == Some(surface.wl_surface()))
-            .map(|w| w.id)
+            .cloned()
         {
+            if win.is_hidden_helper() {
+                return;
+            }
             let left_edge = matches!(
                 edges,
                 xdg_toplevel::ResizeEdge::Left
@@ -1238,7 +1279,7 @@ impl XdgShellHandler for RingoState {
                     | xdg_toplevel::ResizeEdge::BottomRight
             );
             let pos = self.pointer_location;
-            self.start_window_resize_grab(id, pos, left_edge, right_edge, top_edge, bottom_edge);
+            self.start_window_resize_grab(win.id, pos, left_edge, right_edge, top_edge, bottom_edge);
         }
     }
 
@@ -1254,11 +1295,28 @@ impl XdgShellHandler for RingoState {
     }
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(rw) = self
+            .windows
+            .iter()
+            .find(|w| w.wl_surface().as_ref() == Some(surface.wl_surface()))
+            .cloned()
+        {
+            if self.sync_hidden_helper_state(&rw) {
+                return;
+            }
+        }
         self.reposition_spotlight_if_needed(surface.wl_surface());
         self.snapshot_dirty = true;
     }
 
-    fn title_changed(&mut self, _surface: ToplevelSurface) {
+    fn title_changed(&mut self, surface: ToplevelSurface) {
+        if self
+            .windows
+            .iter()
+            .any(|w| w.wl_surface().as_ref() == Some(surface.wl_surface()) && w.is_hidden_helper())
+        {
+            return;
+        }
         self.snapshot_dirty = true;
         self.needs_redraw = true;
     }
@@ -1796,21 +1854,24 @@ impl XdgActivationHandler for RingoState {
         self.xdg_activation_state
             .retain_tokens(|_, d| d.timestamp.elapsed() < std::time::Duration::from_secs(30));
 
-        let Some((id, app_id, first_committed, win_mon)) = self
+        let Some((id, app_id, hidden_helper, first_committed, win_mon)) = self
             .windows
             .iter()
             .find(|w| w.wl_surface().as_ref() == Some(&surface))
             .map(|w| {
-                let (committed, mon) = w
+                let (hidden, committed, mon) = w
                     .meta
                     .lock()
-                    .map(|m| (m.first_buffer_committed, m.monitor.clone()))
-                    .unwrap_or((false, String::new()));
-                (w.id, w.app_id(), committed, mon)
+                    .map(|m| (m.hidden_helper, m.first_buffer_committed, m.monitor.clone()))
+                    .unwrap_or((false, false, String::new()));
+                (w.id, w.app_id(), hidden, committed, mon)
             })
         else {
             return;
         };
+        if hidden_helper {
+            return;
+        }
 
         if let Some(ref origin) = launcher_origin {
             if let Some(win) = self.windows.iter().find(|w| w.id == id) {
@@ -6153,5 +6214,259 @@ mod tests {
         }
         let restored2 = state.untile_window(win2, true, None).expect("untile win2");
         assert_eq!(restored2, floating_rect);
+    }
+
+    #[test]
+    fn youtube_gemini_helper_popup_stays_invisible_when_app_id_set_before_commit() {
+        let (mut display, _el, mut state) = init_test_compositor();
+        state.settings.tiling.tiling_window_mode = true;
+        state.tiling.settings.tiling_window_mode = true;
+        state.skip_hidden_helper_pid_check = true;
+        let mut client = TestWaylandClient::connect(&mut display, &mut state);
+
+        let (yt_main, _, _) = client.create_mapped_toplevel_detailed(
+            &mut display,
+            &mut state,
+            1200,
+            800,
+            Some("chrome-www.youtube.com__-Default"),
+            None,
+        );
+        state.animations.remove_window(yt_main);
+        let yt_rect = state
+            .windows
+            .iter()
+            .find(|w| w.id == yt_main)
+            .unwrap()
+            .meta
+            .lock()
+            .unwrap()
+            .last_rect;
+        state.snapshot_dirty = false;
+        state.needs_redraw = false;
+
+        let (helper_win, helper_xdg_surf, helper_tl) = client.create_mapped_toplevel_detailed(
+            &mut display,
+            &mut state,
+            1558,
+            957,
+            Some(crate::wm::YOUTUBE_GEMINI_HELPER_APP_ID),
+            None,
+        );
+
+        let helper_rect = {
+            let hw = state.windows.iter().find(|w| w.id == helper_win).unwrap();
+            assert!(hw.is_hidden_helper());
+            assert!(hw.is_minimized());
+            assert!(!hw.has_ssd());
+            hw.meta.lock().unwrap().last_rect
+        };
+        assert_eq!(state.focused_window_id, Some(yt_main));
+        assert!(is_window_pending_activated(&state, yt_main));
+        assert!(!is_window_pending_activated(&state, helper_win));
+        assert_eq!(
+            state
+                .windows
+                .iter()
+                .find(|w| w.id == yt_main)
+                .unwrap()
+                .meta
+                .lock()
+                .unwrap()
+                .last_rect,
+            yt_rect
+        );
+        assert!(!state.animations.is_animating());
+        assert!(!state.snapshot_dirty);
+        assert!(!state.needs_redraw);
+        match state.build_snapshot() {
+            ringo_ipc::CompositorEvent::Snapshot { windows, .. } => {
+                assert_eq!(windows.iter().map(|w| w.id).collect::<Vec<_>>(), vec![yt_main]);
+            }
+            _ => panic!("expected Snapshot"),
+        }
+        assert_eq!(
+            state
+                .mru_ordered_windows()
+                .iter()
+                .map(|w| w.id)
+                .collect::<Vec<_>>(),
+            vec![yt_main]
+        );
+        let probe = (
+            helper_rect.x as f64 + helper_rect.width as f64 * 0.5,
+            helper_rect.y as f64 + helper_rect.height as f64 * 0.5,
+        )
+            .into();
+        match crate::input::pointer_target_under(&state, probe) {
+            Some(crate::input::PointerTarget::Surface { window_id, .. }) => {
+                assert_eq!(window_id, Some(yt_main));
+            }
+            Some(crate::input::PointerTarget::SsdChrome { window_id, .. }) => {
+                panic!("expected surface hit on YouTube main window, got SsdChrome({window_id})");
+            }
+            None => panic!("expected pointer hit on YouTube main window, got None"),
+        }
+
+        // Chromium sends set_minimized + title updates while hidden -> must stay silent.
+        let mut update_wire = Vec::new();
+        TestWaylandClient::push_msg(&mut update_wire, helper_tl, 13, &[]); // set_minimized
+        TestWaylandClient::push_str_msg(&mut update_wire, helper_tl, 2, "Gemini"); // set_title
+        client.send_words(&mut display, &mut state, &update_wire);
+        assert_eq!(state.focused_window_id, Some(yt_main));
+        assert!(!state.animations.is_animating());
+        assert!(!state.snapshot_dirty);
+        assert!(!state.needs_redraw);
+
+        // Destroying helper must not spawn closing animations or dirty snapshots.
+        let mut destroy_wire = Vec::new();
+        TestWaylandClient::push_msg(&mut destroy_wire, helper_tl, 0, &[]); // xdg_toplevel.destroy
+        TestWaylandClient::push_msg(&mut destroy_wire, helper_xdg_surf, 0, &[]); // xdg_surface.destroy
+        client.send_words(&mut display, &mut state, &destroy_wire);
+        assert!(state.windows.iter().all(|w| w.id != helper_win));
+        assert_eq!(state.focused_window_id, Some(yt_main));
+        assert!(!state.animations.is_animating());
+        assert!(!state.animations.has_closing_window(helper_win));
+        assert!(!state.snapshot_dirty);
+        assert!(!state.needs_redraw);
+    }
+
+    #[test]
+    fn youtube_gemini_helper_late_set_app_id_restores_focus_and_reclaims_tiling() {
+        let (mut display, _el, mut state) = init_test_compositor();
+        state.settings.tiling.tiling_window_mode = true;
+        state.tiling.settings.tiling_window_mode = true;
+        state.skip_hidden_helper_pid_check = true;
+        let mut client = TestWaylandClient::connect(&mut display, &mut state);
+
+        let (yt_main, _, _) = client.create_mapped_toplevel_detailed(
+            &mut display,
+            &mut state,
+            1200,
+            800,
+            Some("chrome-www.youtube.com__-Default"),
+            None,
+        );
+        state.animations.remove_window(yt_main);
+        let yt_rect = state
+            .windows
+            .iter()
+            .find(|w| w.id == yt_main)
+            .unwrap()
+            .meta
+            .lock()
+            .unwrap()
+            .last_rect;
+
+        // Initial commit arrives before set_app_id.
+        let (helper_win, helper_tl) = client.create_toplevel(&mut display, &mut state, None);
+        assert_eq!(state.focused_window_id, Some(helper_win));
+
+        let mut app_id_wire = Vec::new();
+        TestWaylandClient::push_str_msg(
+            &mut app_id_wire,
+            helper_tl,
+            3,
+            crate::wm::YOUTUBE_GEMINI_HELPER_APP_ID,
+        );
+        client.send_words(&mut display, &mut state, &app_id_wire);
+
+        {
+            let hw = state.windows.iter().find(|w| w.id == helper_win).unwrap();
+            assert!(hw.is_hidden_helper());
+            assert!(hw.is_minimized());
+        }
+        assert_eq!(state.focused_window_id, Some(yt_main));
+        assert!(is_window_pending_activated(&state, yt_main));
+        assert!(!is_window_pending_activated(&state, helper_win));
+        assert_eq!(
+            state
+                .windows
+                .iter()
+                .find(|w| w.id == yt_main)
+                .unwrap()
+                .meta
+                .lock()
+                .unwrap()
+                .last_rect,
+            yt_rect
+        );
+        assert!(state.animations.get_window(helper_win).is_none());
+        match state.build_snapshot() {
+            ringo_ipc::CompositorEvent::Snapshot { windows, .. } => {
+                assert_eq!(windows.iter().map(|w| w.id).collect::<Vec<_>>(), vec![yt_main]);
+            }
+            _ => panic!("expected Snapshot"),
+        }
+        assert_eq!(
+            state
+                .mru_ordered_windows()
+                .iter()
+                .map(|w| w.id)
+                .collect::<Vec<_>>(),
+            vec![yt_main]
+        );
+    }
+
+    #[test]
+    fn youtube_gemini_helper_spoof_protection_fails_closed_without_youtube_pid() {
+        let (mut display, _el, mut state) = init_test_compositor();
+        assert!(!state.skip_hidden_helper_pid_check);
+        let mut client = TestWaylandClient::connect(&mut display, &mut state);
+
+        let (win_id, _, _) = client.create_mapped_toplevel_detailed(
+            &mut display,
+            &mut state,
+            800,
+            600,
+            Some(crate::wm::YOUTUBE_GEMINI_HELPER_APP_ID),
+            None,
+        );
+        let rw = state.windows.iter().find(|w| w.id == win_id).unwrap();
+        assert!(!rw.is_hidden_helper());
+        match state.build_snapshot() {
+            ringo_ipc::CompositorEvent::Snapshot { windows, .. } => {
+                assert_eq!(windows.iter().map(|w| w.id).collect::<Vec<_>>(), vec![win_id]);
+            }
+            _ => panic!("expected Snapshot"),
+        }
+    }
+
+    #[test]
+    fn youtube_main_and_options_windows_remain_visible_with_helper_rule_active() {
+        let (mut display, _el, mut state) = init_test_compositor();
+        state.skip_hidden_helper_pid_check = true;
+        let mut client = TestWaylandClient::connect(&mut display, &mut state);
+
+        let (yt_main, _, _) = client.create_mapped_toplevel_detailed(
+            &mut display,
+            &mut state,
+            1200,
+            800,
+            Some("chrome-www.youtube.com__-Default"),
+            None,
+        );
+        let (yt_opts, _, _) = client.create_mapped_toplevel_detailed(
+            &mut display,
+            &mut state,
+            900,
+            700,
+            Some("org.nixos.YouTubeDesktop"),
+            None,
+        );
+        for id in [yt_main, yt_opts] {
+            let rw = state.windows.iter().find(|w| w.id == id).unwrap();
+            assert!(!rw.is_hidden_helper());
+        }
+        assert_eq!(state.focused_window_id, Some(yt_opts));
+        match state.build_snapshot() {
+            ringo_ipc::CompositorEvent::Snapshot { windows, .. } => {
+                assert_eq!(
+                    windows.iter().map(|w| w.id).collect::<Vec<_>>(),
+                    vec![yt_main, yt_opts]
+                );
+            }
+            _ => panic!("expected Snapshot"),
+        }
     }
 }

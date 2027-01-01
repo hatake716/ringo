@@ -78,10 +78,11 @@ use crate::wm::{
     compute_snap_layout_assignments, compute_tiling_mode_insert, compute_tiling_mode_partition,
     compute_tiling_mode_reclaim, default_tile_rect, get_best_free_rect, get_free_screen,
     is_desktop_icons_window, is_shell_ui_window, is_spotlight_window, is_valid_full_partition,
-    rect_add_gaps, rect_get_neighbor, resolve_dynamic_tiling_state, Direction, DragModifiers,
-    DragMoveMode, DynamicTileDecision, EdgeSnapTarget, LauncherOrigin, ResizeGroupSession,
-    RingoWindow, SnapLayoutModalState, TileAction, TileRatios, TiledWindowInfo, TilingManager,
-    TilingPopupCandidate, TilingPopupState, WorkspaceManager,
+    is_youtube_desktop_pid, is_youtube_gemini_helper_class, rect_add_gaps, rect_get_neighbor,
+    resolve_dynamic_tiling_state, Direction, DragModifiers, DragMoveMode, DynamicTileDecision,
+    EdgeSnapTarget, LauncherOrigin, ResizeGroupSession, RingoWindow, SnapLayoutModalState,
+    TileAction, TileRatios, TiledWindowInfo, TilingManager, TilingPopupCandidate, TilingPopupState,
+    WorkspaceManager,
 };
 
 #[derive(Default)]
@@ -560,6 +561,8 @@ pub struct RingoState {
     pub dirty_outputs: HashSet<String>,
     pub needs_redraw: bool,
     pub should_quit: bool,
+    #[cfg(test)]
+    pub(crate) skip_hidden_helper_pid_check: bool,
 }
 
 impl RingoState {
@@ -791,6 +794,8 @@ impl RingoState {
             dirty_outputs: HashSet::new(),
             needs_redraw: true,
             should_quit: false,
+            #[cfg(test)]
+            skip_hidden_helper_pid_check: false,
         }
     }
 
@@ -906,7 +911,8 @@ impl RingoState {
         out_geo: Rectangle<i32, Logical>,
     ) -> bool {
         let app_id = rw.app_id();
-        if is_spotlight_window(&app_id)
+        if rw.is_hidden_helper()
+            || is_spotlight_window(&app_id)
             || is_desktop_icons_window(&app_id)
             || is_shell_ui_window(&app_id)
             || rw.is_override_redirect()
@@ -976,6 +982,9 @@ impl RingoState {
         let mut cur = surface.clone();
         for _ in 0..16 {
             if let Some(win) = self.ringo_window_by_surface(&cur) {
+                if win.is_hidden_helper() {
+                    return;
+                }
                 if let Some(elem) = self.space_window_for(win) {
                     let outs = self.space.outputs_for_element(&elem);
                     if outs.len() == 1 {
@@ -1590,18 +1599,119 @@ impl RingoState {
         }));
     }
 
+    pub fn resolve_window_pid(&self, rw: &RingoWindow) -> Option<u32> {
+        rw.pid().or_else(|| {
+            rw.wl_surface()
+                .and_then(|s| self.display_handle.get_client(s.id()).ok())
+                .and_then(|c| c.get_credentials(&self.display_handle).ok())
+                .map(|cred| cred.pid as u32)
+        })
+    }
+
+    pub fn is_hidden_helper_candidate(&self, rw: &RingoWindow) -> bool {
+        if !is_youtube_gemini_helper_class(&rw.app_id(), &rw.wm_class_instance()) {
+            return false;
+        }
+        #[cfg(test)]
+        if self.skip_hidden_helper_pid_check {
+            return true;
+        }
+        let cached = rw.meta.lock().ok().and_then(|m| m.cached_pid);
+        let Some(pid) = cached.or_else(|| self.resolve_window_pid(rw)) else {
+            return false;
+        };
+        if let Ok(mut meta) = rw.meta.lock() {
+            if meta.cached_pid.is_none() {
+                meta.cached_pid = Some(pid);
+            }
+        }
+        is_youtube_desktop_pid(pid)
+    }
+
+    pub fn sync_hidden_helper_state(&mut self, rw: &RingoWindow) -> bool {
+        if rw.is_hidden_helper() {
+            return true;
+        }
+        if !self.is_hidden_helper_candidate(rw) {
+            return false;
+        }
+        let (was_committed, ws, mon, tiled_rect, last_rect) = rw
+            .meta
+            .lock()
+            .map(|mut m| {
+                let prev = (
+                    m.first_buffer_committed,
+                    m.workspace,
+                    m.monitor.clone(),
+                    m.tiled_rect,
+                    m.last_rect,
+                );
+                m.hidden_helper = true;
+                m.minimized = true;
+                m.tiled = TiledState::None;
+                m.is_tiled = false;
+                m.tiled_rect = None;
+                m.tile_workarea = None;
+                m.saved_floating_rect = None;
+                prev
+            })
+            .unwrap_or((false, 0, String::new(), None, RectI32::default()));
+
+        self.animations.remove_window(rw.id);
+        self.tiling.clear_window(rw.id);
+        if tiled_rect.is_some() && self.tiling.settings.tiling_window_mode {
+            self.reclaim_tiling_mode_on_leave(ws, &mon, tiled_rect);
+        }
+        self.mru_windows.retain(|&w| w != rw.id);
+        self.show_desktop_hidden.retain(|&w| w != rw.id);
+        self.scratchpad_windows.retain(|&w| w != rw.id);
+        if self.tiling.focus_hint_flash.is_some_and(|(fid, _)| fid == rw.id) {
+            self.tiling.focus_hint_flash = None;
+        }
+        if let Some(elem) = self.space_window_for(rw) {
+            self.map_window_at_bottom(&elem, (last_rect.x, last_rect.y));
+        }
+        rw.set_activated(false);
+        let was_focused = self.focused_window_id == Some(rw.id);
+        if was_focused {
+            self.focused_window_id = self.next_focus_candidate(rw.id, None);
+            if let Some(next_id) = self.focused_window_id {
+                self.focus_window_internal(next_id, false);
+            } else if let Some(kb) = self.seat.get_keyboard() {
+                kb.set_focus(self, None, SERIAL_COUNTER.next_serial());
+            }
+        }
+        if was_committed || tiled_rect.is_some() || was_focused {
+            self.snapshot_dirty = true;
+            self.needs_redraw = true;
+            self.reconcile_workspaces();
+        }
+        true
+    }
+
+    pub fn visible_window_workspaces(&self) -> Vec<usize> {
+        self.windows
+            .iter()
+            .filter(|w| !w.is_hidden_helper())
+            .map(|w| w.workspace())
+            .collect()
+    }
+
     /// Returns windows ordered most-recently-focused first (for Alt+Tab / Super+Tab).
     pub fn mru_ordered_windows(&self) -> Vec<RingoWindow> {
         let mut ordered: Vec<RingoWindow> = Vec::with_capacity(self.windows.len());
         for &id in &self.mru_windows {
             if let Some(w) = self.windows.iter().find(|w| w.id == id) {
-                if !is_desktop_icons_window(&w.app_id()) {
+                if !w.is_hidden_helper() && !is_desktop_icons_window(&w.app_id()) {
                     ordered.push(w.clone());
                 }
             }
         }
         for w in self.windows.iter().rev() {
-            if !is_desktop_icons_window(&w.app_id()) && !ordered.iter().any(|o| o.id == w.id) {
+            if !w.is_hidden_helper()
+                && !is_desktop_icons_window(&w.app_id())
+                && !ordered.iter().any(|o| o.id == w.id)
+            {
                 ordered.push(w.clone());
             }
         }
@@ -1616,6 +1726,9 @@ impl RingoState {
             let mut last_restored = None;
             for id in restore_ids {
                 if let Some(rw) = self.windows.iter().find(|w| w.id == id).cloned() {
+                    if rw.is_hidden_helper() {
+                        continue;
+                    }
                     if let Ok(mut m) = rw.meta.lock() {
                         m.minimized = false;
                     }
@@ -1638,7 +1751,8 @@ impl RingoState {
                 .windows
                 .iter()
                 .filter(|w| {
-                    !w.is_minimized()
+                    !w.is_hidden_helper()
+                        && !w.is_minimized()
                         && self.is_workspace_visible(w.workspace())
                         && !is_desktop_icons_window(&w.app_id())
                 })
@@ -2043,7 +2157,7 @@ impl RingoState {
         };
         let wins = self.windows.clone();
         for rw in wins {
-            if is_desktop_icons_window(&rw.app_id()) {
+            if rw.is_hidden_helper() || is_desktop_icons_window(&rw.app_id()) {
                 continue;
             }
             let (cur_mon, last_rect, tiled_rect, tile_workarea, has_fs_space) = match rw.meta.lock() {
@@ -2168,7 +2282,7 @@ impl RingoState {
 
     pub fn has_visible_normal_window(&self) -> bool {
         self.windows.iter().any(|w| {
-            if w.is_minimized() || is_desktop_icons_window(&w.app_id()) {
+            if w.is_hidden_helper() || w.is_minimized() || is_desktop_icons_window(&w.app_id()) {
                 return false;
             }
             w.meta
@@ -2281,7 +2395,7 @@ impl RingoState {
 
         for rw in wins {
             let app_id = rw.app_id();
-            if is_desktop_icons_window(&app_id) {
+            if rw.is_hidden_helper() || is_desktop_icons_window(&app_id) {
                 continue;
             }
             let (ws, sticky, cur_mon, last_rect, tiled_rect, tile_workarea, has_fs_space) =
@@ -2423,18 +2537,15 @@ impl RingoState {
 
     pub fn build_snapshot(&self) -> CompositorEvent {
         let active_ws = self.workspaces.active();
-        let win_ws: Vec<usize> = self.windows.iter().map(|w| w.workspace()).collect();
+        let win_ws = self.visible_window_workspaces();
         let workspaces = self.workspaces.snapshots(&win_ws);
 
         let windows: Vec<WindowSnapshot> = self
             .windows
             .iter()
+            .filter(|w| !w.is_hidden_helper())
             .map(|w| {
-                let resolved_pid = w
-                    .wl_surface()
-                    .and_then(|s| self.display_handle.get_client(s.id()).ok())
-                    .and_then(|c| c.get_credentials(&self.display_handle).ok())
-                    .map(|cred| cred.pid as u32);
+                let resolved_pid = self.resolve_window_pid(w);
                 w.snapshot(self.focused_window_id, resolved_pid)
             })
             .collect();
@@ -2866,7 +2977,6 @@ impl RingoState {
 
         let mon_ws = self.workspace_for_output(&monitor_name);
         let rw = RingoWindow::new_wayland(window.clone(), mon_ws, monitor_name);
-        let id = rw.id;
         let app_id = rw.app_id();
         let (w, h) = rw.current_size();
         let is_desktop_icons = is_desktop_icons_window(&app_id);
@@ -2887,24 +2997,12 @@ impl RingoState {
             meta.applied_ssd_h = ssd_h;
             meta.mapped = true;
         }
-        if is_desktop_icons {
-            self.map_window_at_bottom(&window, (x, y));
-            window.user_data().insert_if_missing(|| RingoWindowIdTag(rw.id));
-            self.windows.push(rw);
-            self.rebuild_window_indices();
-            self.reconcile_workspaces();
-        } else {
-            window.user_data().insert_if_missing(|| RingoWindowIdTag(rw.id));
-            self.space.map_element(window, (x, y + ssd_h), true);
-            self.windows.push(rw);
-            self.rebuild_window_indices();
-            self.reconcile_workspaces();
-            // Map animation starts on first non-null buffer commit in `protocols/mod.rs::commit`
-            // so slow-starting Wayland clients play the full 220ms macOS center bloom from frame 0.
-            self.focus_window(id);
-        }
-        self.snapshot_dirty = true;
-        self.needs_redraw = true;
+        window.user_data().insert_if_missing(|| RingoWindowIdTag(rw.id));
+        // Map initially at bottom without focus/reconcile; initial wl_surface.commit
+        // promotes normal windows once `xdg_toplevel.set_app_id` has been processed.
+        self.map_window_at_bottom(&window, (x, y + ssd_h));
+        self.windows.push(rw);
+        self.rebuild_window_indices();
     }
 
     /// Updates `elem`'s position in `self.space` without altering stacking order or any
@@ -2965,7 +3063,11 @@ impl RingoState {
         preferred_parent: Option<&WlSurface>,
     ) -> Option<u64> {
         let is_eligible = |w: &RingoWindow| -> bool {
-            if w.id == exclude_id || w.is_minimized() || is_desktop_icons_window(&w.app_id()) {
+            if w.id == exclude_id
+                || w.is_hidden_helper()
+                || w.is_minimized()
+                || is_desktop_icons_window(&w.app_id())
+            {
                 return false;
             }
             w.meta
@@ -3130,7 +3232,7 @@ impl RingoState {
                     }
                 }
             }
-            let (last_rect, monitor, workspace, minimized, committed, tiled_rect, launcher_origin) =
+            let (last_rect, monitor, workspace, minimized, hidden_helper, committed, tiled_rect, launcher_origin) =
                 rw.meta
                     .lock()
                     .map(|m| {
@@ -3139,13 +3241,14 @@ impl RingoState {
                             m.monitor.clone(),
                             m.workspace,
                             m.minimized,
+                            m.hidden_helper,
                             m.first_buffer_committed,
                             m.tiled_rect,
                             m.launcher_origin.clone(),
                         )
                     })
-                    .unwrap_or((RectI32::default(), String::new(), 0, false, false, None, None));
-            let was_candidate = self.is_auto_tile_candidate(&rw);
+                    .unwrap_or((RectI32::default(), String::new(), 0, false, false, false, None, None));
+            let was_candidate = !hidden_helper && self.is_auto_tile_candidate(&rw);
             if let Some(elem) = self.space_window_for(&rw) {
                 self.space.unmap_elem(&elem);
             }
@@ -3153,7 +3256,7 @@ impl RingoState {
                 self.idle_inhibitors.remove(&surf);
                 self.shortcut_inhibitors.remove(&surf);
             }
-            if committed && !minimized && !is_desktop_icons_window(&app_id) {
+            if committed && !minimized && !hidden_helper && !is_desktop_icons_window(&app_id) {
                 let launcher_target = launcher_origin
                     .as_ref()
                     .and_then(|o| self.resolve_launcher_close_target(o, &monitor));
@@ -3181,6 +3284,18 @@ impl RingoState {
             }
             if self.last_titlebar_click.is_some_and(|(wid, _)| wid == id) {
                 self.last_titlebar_click = None;
+            }
+            if hidden_helper {
+                if was_focused {
+                    self.focused_window_id = self.next_focus_candidate(id, preferred_parent.as_ref());
+                    if let Some(next_id) = self.focused_window_id {
+                        self.focus_window(next_id);
+                    } else if let Some(kb) = self.seat.get_keyboard() {
+                        kb.set_focus(self, None, SERIAL_COUNTER.next_serial());
+                    }
+                }
+                self.cancel_interactive_grab_for_window(id);
+                return;
             }
             if was_candidate && self.tiling.settings.tiling_window_mode {
                 self.reclaim_tiling_mode_on_leave(workspace, &monitor, tiled_rect);
@@ -3243,6 +3358,9 @@ impl RingoState {
             return;
         };
         let rw = self.windows[idx].clone();
+        if rw.is_hidden_helper() {
+            return;
+        }
         let target_ws = rw.workspace();
         let is_sticky = rw.meta.lock().map(|m| m.sticky).unwrap_or(false);
         if !self.is_workspace_visible(target_ws) && !is_sticky {
@@ -3425,7 +3543,8 @@ impl RingoState {
         let mut minimized = Vec::new();
         for rw in ordered {
             let app_id = rw.app_id();
-            if is_spotlight_window(&app_id)
+            if rw.is_hidden_helper()
+                || is_spotlight_window(&app_id)
                 || is_desktop_icons_window(&app_id)
                 || is_shell_ui_window(&app_id)
                 || rw.is_override_redirect()
@@ -3782,7 +3901,8 @@ impl RingoState {
     /// Dialogs/sheets, Spotlight, Desktop Icons, override-redirect, minimized, and fullscreen windows stay excluded.
     pub fn is_auto_tile_candidate(&self, rw: &RingoWindow) -> bool {
         let app_id = rw.app_id();
-        if is_spotlight_window(&app_id)
+        if rw.is_hidden_helper()
+            || is_spotlight_window(&app_id)
             || is_desktop_icons_window(&app_id)
             || is_shell_ui_window(&app_id)
             || rw.is_override_redirect()
@@ -4180,7 +4300,10 @@ impl RingoState {
             .iter()
             .filter_map(|w| {
                 let app_id = w.app_id();
-                if is_desktop_icons_window(&app_id) || is_spotlight_window(&app_id) {
+                if w.is_hidden_helper()
+                    || is_desktop_icons_window(&app_id)
+                    || is_spotlight_window(&app_id)
+                {
                     return None;
                 }
                 let m = w.meta.lock().ok()?;
@@ -4520,7 +4643,11 @@ impl RingoState {
         let targets: Vec<RingoWindow> = self
             .windows
             .iter()
-            .filter(|w| self.is_workspace_visible(w.workspace()) && !is_desktop_icons_window(&w.app_id()))
+            .filter(|w| {
+                !w.is_hidden_helper()
+                    && self.is_workspace_visible(w.workspace())
+                    && !is_desktop_icons_window(&w.app_id())
+            })
             .cloned()
             .collect();
         for w in targets {
@@ -4605,7 +4732,10 @@ impl RingoState {
         let target_ws = self.workspace_for_output(&target_name);
         if let Some(win) = self.mru_ordered_windows().into_iter().find(|w| {
             let app_id = w.app_id();
-            if is_desktop_icons_window(&app_id) || is_spotlight_window(&app_id) {
+            if w.is_hidden_helper()
+                || is_desktop_icons_window(&app_id)
+                || is_spotlight_window(&app_id)
+            {
                 return false;
             }
             w.meta
@@ -5994,6 +6124,12 @@ impl RingoState {
         let Some(rw) = self.windows.iter().find(|w| w.id == id).cloned() else {
             return;
         };
+        if rw.is_hidden_helper() {
+            if let Ok(mut m) = rw.meta.lock() {
+                m.minimized = true;
+            }
+            return;
+        }
         let app_id = rw.app_id();
         let (ws, mon, tiled_rect) = rw
             .meta
@@ -6259,6 +6395,7 @@ impl RingoState {
     ) -> Option<LauncherOrigin> {
         let app_id = win.app_id();
         if is_transient
+            || win.is_hidden_helper()
             || is_spotlight_window(&app_id)
             || is_desktop_icons_window(&app_id)
             || is_shell_ui_window(&app_id)
@@ -6487,7 +6624,7 @@ impl RingoState {
     }
 
     pub fn reconcile_workspaces(&mut self) {
-        let win_ws: Vec<usize> = self.windows.iter().map(|w| w.workspace()).collect();
+        let win_ws = self.visible_window_workspaces();
         let remap = self
             .workspaces
             .reconcile_for_monitors_remapped(&win_ws, self.visible_monitor_count());
@@ -6554,7 +6691,8 @@ impl RingoState {
     /// real first-buffer dimensions are known (avoiding off-center placement from the 800x600 fallback).
     pub fn center_window_on_first_commit(&mut self, win: &RingoWindow) {
         let app_id = win.app_id();
-        if is_spotlight_window(&app_id)
+        if win.is_hidden_helper()
+            || is_spotlight_window(&app_id)
             || is_desktop_icons_window(&app_id)
             || win.is_fullscreen()
         {
@@ -6621,6 +6759,50 @@ impl RingoState {
         self.needs_redraw = true;
     }
 
+    fn quit_matched_windows(
+        &self,
+        matching: &[RingoWindow],
+        launcher_origin: Option<LauncherOrigin>,
+    ) {
+        let self_pid = std::process::id();
+        let mut closed_pids: HashSet<u32> = HashSet::new();
+        let mut line_pids: Vec<u32> = Vec::new();
+        for w in matching {
+            if let Some(ref origin) = launcher_origin {
+                if let Ok(mut meta) = w.meta.lock() {
+                    meta.launcher_origin = Some(origin.clone());
+                }
+            }
+            if let Some(p) = self.resolve_window_pid(w) {
+                if p > 1 && p != self_pid {
+                    closed_pids.insert(p);
+                }
+            }
+            w.send_close();
+            if Self::is_wine_tray_quit_app_id(&w.app_id()) {
+                if let Some(p) = self.resolve_window_pid(w) {
+                    if p > 1 && p != self_pid && !line_pids.contains(&p) {
+                        line_pids.push(p);
+                    }
+                }
+            }
+        }
+        if !closed_pids.is_empty() {
+            for hw in &self.windows {
+                if hw.is_hidden_helper()
+                    && self
+                        .resolve_window_pid(hw)
+                        .is_some_and(|p| closed_pids.contains(&p))
+                {
+                    hw.send_close();
+                }
+            }
+        }
+        for pid in line_pids {
+            Self::schedule_wine_line_quit(pid);
+        }
+    }
+
     pub fn apply_ipc_command(&mut self, cmd: CompositorCommand) {
         match cmd {
             CompositorCommand::FocusWindow(id) => self.focus_window(id),
@@ -6636,30 +6818,10 @@ impl RingoState {
                 let matching: Vec<RingoWindow> = self
                     .windows
                     .iter()
-                    .filter(|w| Self::window_matches_app_id(w, &app_id))
+                    .filter(|w| !w.is_hidden_helper() && Self::window_matches_app_id(w, &app_id))
                     .cloned()
                     .collect();
-                let self_pid = std::process::id();
-                let mut line_pids: Vec<u32> = Vec::new();
-                for w in &matching {
-                    w.send_close();
-                    if Self::is_wine_tray_quit_app_id(&w.app_id()) {
-                        let pid = w.pid().or_else(|| {
-                            w.wl_surface()
-                                .and_then(|s| self.display_handle.get_client(s.id()).ok())
-                                .and_then(|c| c.get_credentials(&self.display_handle).ok())
-                                .map(|cred| cred.pid as u32)
-                        });
-                        if let Some(p) = pid {
-                            if p > 1 && p != self_pid && !line_pids.contains(&p) {
-                                line_pids.push(p);
-                            }
-                        }
-                    }
-                }
-                for pid in line_pids {
-                    Self::schedule_wine_line_quit(pid);
-                }
+                self.quit_matched_windows(&matching, None);
             }
             CompositorCommand::QuitAppFromLauncher {
                 desktop_id,
@@ -6670,39 +6832,18 @@ impl RingoState {
                 let matching: Vec<RingoWindow> = self
                     .windows
                     .iter()
-                    .filter(|w| Self::window_matches_hints(w, &desktop_id, &match_hints))
+                    .filter(|w| {
+                        !w.is_hidden_helper()
+                            && Self::window_matches_hints(w, &desktop_id, &match_hints)
+                    })
                     .cloned()
                     .collect();
-                let self_pid = std::process::id();
-                let mut line_pids: Vec<u32> = Vec::new();
-                for w in &matching {
-                    if !origin_rect.is_empty() {
-                        if let Ok(mut meta) = w.meta.lock() {
-                            meta.launcher_origin = Some(LauncherOrigin {
-                                desktop_id: desktop_id.clone(),
-                                monitor: origin_monitor.clone(),
-                                rect: origin_rect,
-                            });
-                        }
-                    }
-                    w.send_close();
-                    if Self::is_wine_tray_quit_app_id(&w.app_id()) {
-                        let pid = w.pid().or_else(|| {
-                            w.wl_surface()
-                                .and_then(|s| self.display_handle.get_client(s.id()).ok())
-                                .and_then(|c| c.get_credentials(&self.display_handle).ok())
-                                .map(|cred| cred.pid as u32)
-                        });
-                        if let Some(p) = pid {
-                            if p > 1 && p != self_pid && !line_pids.contains(&p) {
-                                line_pids.push(p);
-                            }
-                        }
-                    }
-                }
-                for pid in line_pids {
-                    Self::schedule_wine_line_quit(pid);
-                }
+                let launcher_origin = (!origin_rect.is_empty()).then_some(LauncherOrigin {
+                    desktop_id,
+                    monitor: origin_monitor,
+                    rect: origin_rect,
+                });
+                self.quit_matched_windows(&matching, launcher_origin);
             }
             CompositorCommand::LaunchApp {
                 desktop_id,

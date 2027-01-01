@@ -14,6 +14,10 @@ pub const SHELL_UI_SMOKE_APP_ID: &str = "org.ringo.ShellUISmoke";
 pub const VM_WINDOW_CLASSES: &[&str] = &["looking-glass-client", "googlebook-os"];
 pub const STEAM_GAME_PREFIX: &str = "steam_app_";
 pub const STEAM_GAME_CLASSES: &[&str] = &["steam_proton", "gamescope"];
+pub const YOUTUBE_GEMINI_HELPER_APP_ID: &str = "chrome-khlcddhgakjekeiknonhjibaipkikdjg-Default";
+pub const YOUTUBE_GEMINI_HELPER_X11_INSTANCE: &str = "crx_khlcddhgakjekeiknonhjibaipkikdjg";
+pub const YOUTUBE_DESKTOP_CLASS_ARG: &str = "--class=org.nixos.YouTubeDesktop";
+pub const YOUTUBE_DESKTOP_PROFILE_SUFFIX: &str = "/nixos-youtube-desktop/profile";
 
 pub fn is_spotlight_window(app_id: &str) -> bool {
     app_id.eq_ignore_ascii_case(SPOTLIGHT_APP_ID)
@@ -37,6 +41,45 @@ pub fn is_steam_game_class(cls: &str) -> bool {
 pub fn is_vm_window_class(cls: &str) -> bool {
     let lower = cls.to_ascii_lowercase();
     VM_WINDOW_CLASSES.iter().any(|&c| c == lower)
+}
+
+pub fn is_youtube_gemini_helper_class(app_id: &str, wm_class_instance: &str) -> bool {
+    app_id.eq_ignore_ascii_case(YOUTUBE_GEMINI_HELPER_APP_ID)
+        || wm_class_instance.eq_ignore_ascii_case(YOUTUBE_GEMINI_HELPER_APP_ID)
+        || wm_class_instance.eq_ignore_ascii_case(YOUTUBE_GEMINI_HELPER_X11_INSTANCE)
+}
+
+pub fn cmdline_matches_youtube_desktop(cmdline_bytes: &[u8]) -> bool {
+    let mut has_class = false;
+    let mut has_profile = false;
+    for arg in cmdline_bytes.split(|&b| b == 0) {
+        if arg == YOUTUBE_DESKTOP_CLASS_ARG.as_bytes() {
+            has_class = true;
+        } else if let Some(rest) = arg.strip_prefix(b"--user-data-dir=") {
+            if let Ok(path_str) = std::str::from_utf8(rest) {
+                if path_str.starts_with('/')
+                    && path_str.ends_with(YOUTUBE_DESKTOP_PROFILE_SUFFIX)
+                    && !std::path::Path::new(path_str)
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    has_profile = true;
+                }
+            }
+        }
+        if has_class && has_profile {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks `/proc/<pid>/cmdline` to verify the process is the YouTube Desktop Chromium profile.
+pub fn is_youtube_desktop_pid(pid: u32) -> bool {
+    let Ok(bytes) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    cmdline_matches_youtube_desktop(&bytes)
 }
 
 /// Checks `/proc/<pid>/environ` for non-empty `SteamAppId=` or `SteamGameId=`.
@@ -90,5 +133,59 @@ mod tests {
         assert!(is_shell_ui_window("org.ringo.ShellUI"));
         assert!(is_shell_ui_window("org.ringo.ShellUISmoke"));
         assert!(!is_shell_ui_window("org.ringo.Terminal"));
+    }
+
+    #[test]
+    fn youtube_gemini_helper_class_and_cmdline_rules() {
+        assert!(is_youtube_gemini_helper_class(
+            "chrome-khlcddhgakjekeiknonhjibaipkikdjg-Default",
+            "chrome-khlcddhgakjekeiknonhjibaipkikdjg-Default"
+        ));
+        assert!(is_youtube_gemini_helper_class(
+            "CHROME-KHLCDDHGAkjekeiknonhjibaipkikdjg-default",
+            ""
+        ));
+        assert!(is_youtube_gemini_helper_class(
+            "Chromium-browser",
+            "crx_khlcddhgakjekeiknonhjibaipkikdjg"
+        ));
+        assert!(!is_youtube_gemini_helper_class(
+            "chrome-www.youtube.com__-Default",
+            "chrome-www.youtube.com__-Default"
+        ));
+        assert!(!is_youtube_gemini_helper_class(
+            "org.nixos.YouTubeDesktop",
+            "org.nixos.YouTubeDesktop"
+        ));
+        assert!(!is_youtube_gemini_helper_class("chromium", "chromium"));
+        assert!(!is_youtube_gemini_helper_class("", ""));
+
+        let valid_cmdline = b"/nix/store/abc-chromium/bin/chromium\0\
+            --user-data-dir=/home/takeshi/.local/share/nixos-youtube-desktop/profile\0\
+            --app=https://www.youtube.com/?hl=ja&gl=JP\0\
+            --class=org.nixos.YouTubeDesktop\0\
+            --name=org.nixos.YouTubeDesktop\0";
+        assert!(cmdline_matches_youtube_desktop(valid_cmdline));
+
+        let missing_class = b"/nix/store/abc-chromium/bin/chromium\0\
+            --user-data-dir=/home/takeshi/.local/share/nixos-youtube-desktop/profile\0";
+        assert!(!cmdline_matches_youtube_desktop(missing_class));
+
+        let wrong_profile = b"/nix/store/abc-chromium/bin/chromium\0\
+            --user-data-dir=/home/takeshi/.config/chromium\0\
+            --class=org.nixos.YouTubeDesktop\0";
+        assert!(!cmdline_matches_youtube_desktop(wrong_profile));
+
+        let relative_profile = b"/nix/store/abc-chromium/bin/chromium\0\
+            --user-data-dir=nixos-youtube-desktop/profile\0\
+            --class=org.nixos.YouTubeDesktop\0";
+        assert!(!cmdline_matches_youtube_desktop(relative_profile));
+
+        let traversal_profile = b"/nix/store/abc-chromium/bin/chromium\0\
+            --user-data-dir=/tmp/evil/../nixos-youtube-desktop/profile\0\
+            --class=org.nixos.YouTubeDesktop\0";
+        assert!(!cmdline_matches_youtube_desktop(traversal_profile));
+
+        assert!(!cmdline_matches_youtube_desktop(b""));
     }
 }

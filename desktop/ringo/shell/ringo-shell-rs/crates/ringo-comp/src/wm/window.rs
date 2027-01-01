@@ -51,6 +51,7 @@ pub struct WindowMeta {
     pub tile_ratios: Option<crate::wm::tiling::TileRatios>,
     pub needs_workarea_refit: bool,
     pub minimized: bool,
+    pub hidden_helper: bool,
     pub fullscreen_space: Option<usize>,
     pub return_workspace: Option<usize>,
     pub sticky: bool,
@@ -79,6 +80,7 @@ impl WindowMeta {
             tile_ratios: None,
             needs_workarea_refit: false,
             minimized: false,
+            hidden_helper: false,
             fullscreen_space: None,
             return_workspace: None,
             sticky: false,
@@ -165,7 +167,7 @@ impl RingoWindow {
     /// when `_MOTIF_WM_HINTS` sets `decorations == 0` (client-side decorated) and `false` when
     /// the client expects the window manager to draw server-side decorations.
     pub fn has_ssd(&self) -> bool {
-        if self.is_fullscreen() {
+        if self.is_fullscreen() || self.is_hidden_helper() {
             return false;
         }
         let app_id = self.app_id();
@@ -496,6 +498,10 @@ impl RingoWindow {
 
     pub fn is_minimized(&self) -> bool {
         self.meta.lock().map(|m| m.minimized).unwrap_or(false)
+    }
+
+    pub fn is_hidden_helper(&self) -> bool {
+        self.meta.lock().map(|m| m.hidden_helper).unwrap_or(false)
     }
 
     pub fn workspace(&self) -> usize {
