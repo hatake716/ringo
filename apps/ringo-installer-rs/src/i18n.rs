@@ -434,7 +434,7 @@ impl Text {
     }
 
     pub fn kernel_summary(&self) -> &'static str {
-        "Ringo Linux 7.4 v4-gpucc (linux-ringo / Pure C BORE-C+GPU-C+POWER-C+IO+NTSYNC / x86-64-v3)"
+        "Ringo Linux 7.4 v5 (linux-ringo 7.4.0-ringo5 / BORE 7.0.6 + PREEMPT_LAZY + Hardened / x86_64)"
     }
 
     pub fn initial_apps_summary(&self) -> &'static str {

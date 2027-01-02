@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """
-Ringo Kernel v4-gpucc (`7.4.0-ringo4-gpucc`) Unified GPU Build & Verification Engine.
+Ringo Kernel v5 (`7.4.0-ringo5`) Unified GPU Build & Verification Engine.
 
-Replaces LLVM/Rust kernel components with pure C (`CONFIG_RUST=n`) and builds
-~87% of kernel C translation units (+ all *.mod.c) on AMD Radeon GPUs via `gpucc`,
-delegating real-hardware-specific + ROCm/KFD TTM/IOMMU/DMA paths (`REAL_HW_CPU_CC_PREFIXES`, ~8%) and
-core OS latency/boot hotpaths (~5%, ~577 TUs) to CPU GCC:
-  1. prepare         - Resolve Nix recipe/src/config, unpack Linux 7.4, apply Ringo
-                       C files + patches 0001..0010, run olddefconfig + prepare + objtool
+Builds Linux 7.4 with upstream official BORE 7.0.6 (`0001-linux7.4-bore-7.0.6.patch`),
+minimal `btrtl.c` fallback fix (`0002-ringo-btrtl-fallback-fix.patch`), security-hardened
+mitigations/protections, `PREEMPT_LAZY`, and official Linux 7.4 C subsystems (`CONFIG_RUST=n`),
+compiling ~85% of kernel C translation units (+ all *.mod.c) on AMD Radeon GPUs via `gpucc`,
+delegating real-hardware-specific + ROCm/KFD TTM/IOMMU/DMA paths (`REAL_HW_CPU_CC_PREFIXES`) and
+core OS latency/I/O/network/boot hotpaths to CPU GCC `-O2`:
+  1. prepare         - Resolve Nix recipe/src/config, unpack Linux 7.4, apply patches,
+                       run olddefconfig + prepare + objtool
   2. builtin         - Capture 100% of built-in C TUs, compile via `gpucc-client`
                        daemon, run objtool, link LZ4 bzImage + vmlinux
   3. modules-capture - Capture 100% of loadable module leaf C TUs (`modules.order`)
@@ -18,7 +20,7 @@ core OS latency/boot hotpaths (~5%, ~577 TUs) to CPU GCC:
                        `gpucc-client`, link `v4l2loopback.ko`, verify vermagic
   7. stage           - Stage bzImage, vmlinux, `.config`, System.map, modules + depmod
   8. qemu            - Boot staged kernel + initramfs (BusyBox + kmod) in QEMU/KVM
-                       and verify Ringo sysctls, /proc views, bore-io, ntsync, zram,
+                       and verify BORE, ntsync, kyber, teo, zram multi-comp,
                        v4l2loopback, sch_cake, ext4, loopback, zero oops/panics
 
 Usage:
@@ -70,9 +72,9 @@ REAL_HW_CPU_CC_PREFIXES = (
     "drivers/gpu/drm/amd/",
 )
 
-# Core OS hotpaths (~4.4% of C TUs; 547 TUs) delegated to CPU GCC -O2 so boot
-# speed, page faults, fork, VFS/ext4, Wayland/D-Bus IPC, core DRM, and HID/evdev
-# input run at native -O2 speed while keeping ~87-88% GPU compilation.
+# Core OS hotpaths delegated to CPU GCC -O2 so boot speed, page faults, fork,
+# VFS/ext4, block/NVMe, networking/qdisc, DRM scheduler, ntsync, zram, USB host,
+# KVM, and HID/evdev input run at native -O2 speed while keeping ~85% GPU compilation.
 HOTPATH_CPU_CC_PREFIXES = (
     "mm/",
     "kernel/sched/",
@@ -82,12 +84,20 @@ HOTPATH_CPU_CC_PREFIXES = (
     "kernel/irq/",
     "kernel/futex/",
     "kernel/entry/",
+    "block/",
+    "drivers/nvme/",
+    "drivers/block/zram/",
+    "drivers/gpu/drm/scheduler/",
+    "drivers/usb/host/",
     "fs/ext4/",
     "net/unix/",
     "net/core/",
+    "net/ipv4/",
+    "net/sched/",
     "arch/x86/mm/",
     "arch/x86/entry/",
     "arch/x86/lib/",
+    "arch/x86/kvm/",
     "lib/zstd/",
     "lib/lz4/",
 )
@@ -108,6 +118,7 @@ HOTPATH_CPU_CC_EXACT_FILES = frozenset((
     "lib/idr.c",
     "lib/radix-tree.c",
     "lib/rhashtable.c",
+    "drivers/misc/ntsync.c",
     "drivers/hid/hid-core.c",
     "drivers/hid/hid-input.c",
     "drivers/hid/usbhid/hid-core.c",
@@ -120,8 +131,6 @@ HOTPATH_CPU_CC_EXACT_FILES = frozenset((
     "drivers/gpu/drm/drm_fbdev_ttm.c",
     "drivers/gpu/drm/drm_gpusvm.c",
     "drivers/gpu/drm/drm_gpuvm.c",
-    "drivers/gpu/ringo_gpu_c.c",
-    "drivers/gpu/ringo_gpu_ffi.c",
 ))
 
 EXCLUDED_CC_PREFIXES = (
@@ -165,7 +174,6 @@ FATAL_LOG_RE = re.compile(
     r"Kernel panic|Oops:|BUG:|WARNING:|Call Trace:|UBSAN:|KASAN:|segfault|Bad page|"
     r"general protection fault|rcu_sched|soft lockup|hung_task"
 )
-BENIGN_SRSO_SUBSTR = "kernel not compiled with MITIGATION_SRSO"
 
 
 def default_work_dir() -> Path:
@@ -973,7 +981,7 @@ def verify_sha_unchanged(sha_map: dict[str, str], base_dir: Path, label: str) ->
 
 
 def phase_prepare(work: Path, jobs: int, clean: bool) -> None:
-    print("==> Phase prepare: Resolving Nix kernel source, configfile, and ringo-c-files.patch...")
+    print("==> Phase prepare: Resolving Nix kernel source and configfile...")
     if clean and work.exists():
         print(f"    Cleaning {work}...")
         shutil.rmtree(work, ignore_errors=True)
@@ -983,12 +991,10 @@ def phase_prepare(work: Path, jobs: int, clean: bool) -> None:
         [
             "packages.x86_64-linux.linux-ringo.src",
             "packages.x86_64-linux.linux-ringo.configfile",
-            "packages.x86_64-linux.linux-ringo.passthru.ringoCFilesPatch",
         ]
     )
     src_tar = paths["packages.x86_64-linux.linux-ringo.src"]
     cfg_file = paths["packages.x86_64-linux.linux-ringo.configfile"]
-    cfiles_patch = paths["packages.x86_64-linux.linux-ringo.passthru.ringoCFilesPatch"]
 
     kdir = work / "kbuild"
     shutil.rmtree(kdir, ignore_errors=True)
@@ -997,7 +1003,7 @@ def phase_prepare(work: Path, jobs: int, clean: bool) -> None:
     print(f"    Unpacking {src_tar.name} into {kdir}...")
     subprocess.run(["tar", "-xf", str(src_tar), "--strip-components=1", "-C", str(kdir)], check=True)
 
-    all_patches = [cfiles_patch] + sorted(PATCHES_DIR.glob("*.patch"))
+    all_patches = sorted(PATCHES_DIR.glob("*.patch"))
     print(f"    Applying {len(all_patches)} patch(es)...")
     for p in all_patches:
         with open(p, "rb") as pf:
@@ -1963,18 +1969,6 @@ if [ -r /proc/sys/kernel/sched_bore ]; then
 else
     echo "TEST:SCHED_BORE=missing"
 fi
-RINGO_CNT=$(ls -1 /proc/sys/kernel/ringo_* 2>/dev/null | wc -l)
-echo "TEST:RINGO_SYSCTLS=$RINGO_CNT"
-
-PROC_OK=0
-for pf in /proc/bore /proc/ringo_gpu /proc/ringo_ntsync /proc/ringo_zram /proc/ringo_power /proc/ringo_io /proc/ringo_net; do
-    if [ -r "$pf" ] && head -n 1 "$pf" >/dev/null 2>&1; then
-        PROC_OK=$((PROC_OK + 1))
-    else
-        echo "TEST:PROC_MISSING=$pf"
-    fi
-done
-echo "TEST:PROC_VIEWS=$PROC_OK"
 
 for i in 1 2 3 4 5; do
     [ -b /dev/nvme0n1 ] && break
@@ -1983,34 +1977,41 @@ done
 
 ELEV=$(cat /sys/block/nvme0n1/queue/scheduler 2>/dev/null || true)
 echo "TEST:NVME_SCHED=$ELEV"
-case "$ELEV" in
-    *\\[bore-io\\]*) echo "TEST:BORE_IO=PASS" ;;
-    *)
-        echo "bore-io" > /sys/block/nvme0n1/queue/scheduler 2>/dev/null || true
-        ELEV2=$(cat /sys/block/nvme0n1/queue/scheduler 2>/dev/null || true)
-        case "$ELEV2" in
-            *\\[bore-io\\]*) echo "TEST:BORE_IO=PASS" ;;
-            *) echo "TEST:BORE_IO=FAIL($ELEV2)" ;;
-        esac
-        ;;
+echo "kyber" > /sys/block/nvme0n1/queue/scheduler 2>/dev/null || true
+echo 1000000 > /sys/block/nvme0n1/queue/iosched/read_lat_nsec 2>/dev/null || true
+ELEV2=$(cat /sys/block/nvme0n1/queue/scheduler 2>/dev/null || true)
+RLAT=$(cat /sys/block/nvme0n1/queue/iosched/read_lat_nsec 2>/dev/null || true)
+case "$ELEV2:$RLAT" in
+    *\\[kyber\\]*:1000000) echo "TEST:KYBER_IO=PASS" ;;
+    *) echo "TEST:KYBER_IO=FAIL($ELEV2:$RLAT)" ;;
 esac
 
 if [ -r /sys/devices/system/cpu/cpuidle/available_governors ]; then
     GOVS=$(cat /sys/devices/system/cpu/cpuidle/available_governors 2>/dev/null || true)
     echo "TEST:CPUIDLE_GOVS=$GOVS"
     case " $GOVS " in
-        *" ringo_teo "*) echo "TEST:RINGO_TEO=PASS" ;;
-        *) echo "TEST:RINGO_TEO=FAIL" ;;
+        *" teo "*) echo "TEST:TEO_GOV=PASS" ;;
+        *) echo "TEST:TEO_GOV=FAIL" ;;
     esac
 else
-    echo "TEST:RINGO_TEO=SKIP_NO_CPUIDLE"
+    echo "TEST:TEO_GOV=SKIP_NO_CPUIDLE"
 fi
 
 if modprobe zram && [ -e /dev/zram0 ]; then
+    echo "algo=zstd priority=1" > /sys/block/zram0/recomp_algorithm 2>/dev/null || true
+    echo "algo=zstd priority=2" > /sys/block/zram0/recomp_algorithm 2>/dev/null || true
+    echo "priority=2 level=5" > /sys/block/zram0/algorithm_params 2>/dev/null || true
+    RECOMP_INFO=$(tr -d '\\0' < /sys/block/zram0/recomp_algorithm 2>/dev/null || true)
+    if printf '%s\\n' "$RECOMP_INFO" | grep -qE '^#1:.*\\[zstd\\]' && printf '%s\\n' "$RECOMP_INFO" | grep -qE '^#2:.*\\[zstd\\]'; then
+        echo "TEST:ZRAM_MULTI_COMP=PASS"
+    else
+        echo "TEST:ZRAM_MULTI_COMP=FAIL($RECOMP_INFO)"
+    fi
     echo 16777216 > /sys/block/zram0/disksize 2>/dev/null || true
     printf "ringo-zram-ok" | dd of=/dev/zram0 bs=512 count=1 conv=sync 2>/dev/null || true
     echo "TEST:ZRAM_LIVE=PASS"
 else
+    echo "TEST:ZRAM_MULTI_COMP=FAIL"
     echo "TEST:ZRAM_LIVE=FAIL"
 fi
 
@@ -2039,7 +2040,7 @@ TMP_SHA=$(sha256sum /tmp/t.bin | awk '{print $1}')
 
 EXT4_RES=FAIL
 if [ -b /dev/nvme0n1 ] && mount -t ext4 /dev/nvme0n1 /mnt; then
-    (seq 1 2000; echo "ringo-v4-gpucc-ext4-verify") > /mnt/check.dat
+    (seq 1 2000; echo "ringo-v5-ext4-verify") > /mnt/check.dat
     EXPECTED_SHA=$(sha256sum /mnt/check.dat | awk '{print $1}')
     sync
     echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
@@ -2052,7 +2053,7 @@ echo "TEST:EXT4=$EXT4_RES"
 WORK_HASH=$( (seq 1 5000 | awk '{s+=$1*$1} END{print s}'; seq 1 2000 | gzip -n -c | gunzip -c | sha256sum) | sha256sum | awk '{print $1}' )
 echo "TEST:WORKLOAD_HASH=$WORK_HASH"
 
-ERR_CNT=$(dmesg | grep -v 'kernel not compiled with MITIGATION_SRSO' | grep -E -c 'Kernel panic|Oops:|BUG:|WARNING:|Call Trace:|UBSAN:|KASAN:|segfault' || true)
+ERR_CNT=$(dmesg | grep -E -c 'Kernel panic|Oops:|BUG:|WARNING:|Call Trace:|UBSAN:|KASAN:|segfault' || true)
 echo "TEST:DMESG_ERRORS=$ERR_CNT"
 echo "TEST:RINGO_TEST_COMPLETE=OK"
 sleep 1
@@ -2121,7 +2122,7 @@ def phase_qemu(work: Path) -> None:
         "-initrd",
         str(initrd_path),
         "-append",
-        "console=ttyS0 8250.nr_uarts=1 panic=1 rdinit=/init quiet loglevel=4",
+        "console=ttyS0 8250.nr_uarts=1 panic=1 preempt=lazy rdinit=/init quiet loglevel=4",
         "-drive",
         f"file={nvme_img},if=none,id=nv0,format=raw",
         "-device",
@@ -2141,17 +2142,16 @@ def phase_qemu(work: Path) -> None:
     fatal_lines = [
         ln
         for ln in r.stdout.splitlines()
-        if FATAL_LOG_RE.search(ln) and BENIGN_SRSO_SUBSTR not in ln and "TEST:" not in ln
+        if FATAL_LOG_RE.search(ln) and "TEST:" not in ln
     ]
 
     checks = {
         "uname_r": markers.get("UNAME_R") == moddir_ver,
         "ntsync": markers.get("NTSYNC") == "yes",
         "sched_bore": markers.get("SCHED_BORE") == "1",
-        "ringo_sysctls_22": markers.get("RINGO_SYSCTLS") == "22",
-        "proc_views_7": markers.get("PROC_VIEWS") == "7",
-        "bore_io": markers.get("BORE_IO") == "PASS",
-        "ringo_teo_not_failed": markers.get("RINGO_TEO") != "FAIL",
+        "kyber_io": markers.get("KYBER_IO") == "PASS",
+        "teo_gov_not_failed": markers.get("TEO_GOV") != "FAIL",
+        "zram_multi_comp": markers.get("ZRAM_MULTI_COMP") == "PASS",
         "zram_live": markers.get("ZRAM_LIVE") == "PASS",
         "v4l2_live": markers.get("V4L2_LIVE") == "PASS",
         "sch_cake_live": markers.get("SCH_CAKE_LIVE") == "PASS",
@@ -2187,8 +2187,8 @@ def phase_qemu(work: Path) -> None:
         )
     print(
         f"==> QEMU verification PASSED in {dt:.2f}s! "
-        f"uname={markers.get('UNAME_R')}, RINGO_SYSCTLS={markers.get('RINGO_SYSCTLS')}, "
-        f"PROC_VIEWS={markers.get('PROC_VIEWS')}, bore-io=PASS, zram=PASS, v4l2loopback=PASS, "
+        f"uname={markers.get('UNAME_R')}, sched_bore={markers.get('SCHED_BORE')}, "
+        f"kyber=PASS, zram_multi_comp=PASS, v4l2loopback=PASS, "
         f"sch_cake=PASS, DMESG_ERRORS=0"
     )
 
@@ -2397,7 +2397,7 @@ def main() -> int:
     ensure_kernel_dev_env()
     _strip_busybox_from_path()
 
-    ap = argparse.ArgumentParser(description="Ringo 7.4v4-gpucc unified GPU kernel builder")
+    ap = argparse.ArgumentParser(description="Ringo 7.4 v5 unified GPU kernel builder")
     ap.add_argument(
         "--phase",
         choices=[*ALL_PHASES, "all"],
@@ -2415,7 +2415,7 @@ def main() -> int:
     gpucc_exe, client_exe = resolve_gpucc_bins(args.gpucc_dir)
 
     phases = list(ALL_PHASES) if args.phase == "all" else [args.phase]
-    print(f"Ringo 7.4v4-gpucc builder: work={work}, gpucc={gpucc_exe}, phases={phases}")
+    print(f"Ringo 7.4 v5 gpucc builder: work={work}, gpucc={gpucc_exe}, phases={phases}")
 
     for ph in phases:
         if ph == "prepare":

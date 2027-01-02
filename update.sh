@@ -230,7 +230,7 @@ EOF
   ./update.sh                           Ringo 独自パッケージ/カーネル同期・OS/HM・Flatpak 更新と全体ビルド
   ./update.sh system                    同上 (switch は別途実行)
   ./update.sh update-kernel [opts]      linux-ringo 最新版確認/適用/ビルド確認 (--check/--version/--track/--update-nixpkgs-kernel/--publish)
-  ./update.sh build-kernel-gpucc [opts] Ringo 7.4v4-gpucc カーネルを gpucc で一括ビルド＆QEMU 検証 (--phase all|--clean|--only-failed)
+  ./update.sh build-kernel-gpucc [opts] Ringo 7.4 v5 カーネルを gpucc で一括ビルド＆QEMU 検証 (--phase all|--clean|--only-failed)
   ./update.sh ai [--check]              AI アプリ 6 本の最新版確認 / 一括更新＆ビルド確認
   ./update.sh packages sync-ringo       GitHub (hatake716/ringo) から Ringo 独自パッケージ群を同期
   ./update.sh packages list             独自パッケージと更新方法の一覧

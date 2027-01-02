@@ -120,7 +120,7 @@
     },
     "linux-ringo": {
       "kind": "local",
-      "note": "Ringo 専用 Linux 7.4 カーネル v4-gpucc (7.4.0-ringo4-gpucc: 純 C 7 サブシステム・CONFIG_RUST=n・Win11 x86-64-v3・非x86/レガシー周辺機器切断・LZ4+並列ページ初期化+GPU非同期プローブ高速起動・gpucc 一括ビルド対応)。pkgs/linux-ringo.nix と pkgs/linux-ringo/ で管理。"
+      "note": "Ringo 専用 Linux 7.4 カーネル v5 (7.4.0-ringo5: 公式 Linux 7.4 C 実装＋上流公式 BORE 7.0.6＋btrtl.c 回避パッチ・セキュリティ重視・PREEMPT_LAZY・標準 x86_64・非x86/レガシー周辺機器切断・LZ4+並列ページ初期化+GPU非同期プローブ高速起動・CPU GCC 既定 / gpucc 互換)。pkgs/linux-ringo.nix と pkgs/linux-ringo/ で管理。"
     },
     "looking-glass-client-ringo": {
       "kind": "local",

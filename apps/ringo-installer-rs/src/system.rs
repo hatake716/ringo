@@ -30,10 +30,7 @@ pub fn detect_boot_mode() -> BootMode {
     }
 }
 
-const REQUIRED_WIN11_X86_64_V3_FLAGS: &[&str] = &[
-    "pni", "ssse3", "sse4_1", "sse4_2", "popcnt", "cx16", "lahf_lm", "movbe",
-    "xsave", "avx", "f16c", "fma", "abm", "bmi1", "avx2", "bmi2",
-];
+const REQUIRED_X86_64_FLAGS: &[&str] = &["fpu", "sse", "sse2", "lm"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuCheckResult {
@@ -61,14 +58,14 @@ impl CpuCheckResult {
         if self.supported {
             if self.is_hypervisor {
                 if ja {
-                    format!("{name} [VM] (✓ Windows 11 / x86-64-v3 対応)")
+                    format!("{name} [VM] (✓ x86_64 対応)")
                 } else {
-                    format!("{name} [VM] (✓ Windows 11 / x86-64-v3 supported)")
+                    format!("{name} [VM] (✓ x86_64 supported)")
                 }
             } else if ja {
-                format!("{name} (✓ Windows 11 / x86-64-v3 対応)")
+                format!("{name} (✓ x86_64 対応)")
             } else {
-                format!("{name} (✓ Windows 11 / x86-64-v3 supported)")
+                format!("{name} (✓ x86_64 supported)")
             }
         } else if ja {
             format!("{name} (⚠ {})", self.reason_ja)
@@ -78,34 +75,7 @@ impl CpuCheckResult {
     }
 }
 
-fn is_win11_cpu_model(vendor: &str, family: u32, model: u32, stepping: u32) -> bool {
-    match vendor {
-        "AuthenticAMD" => {
-            if family >= 0x19 {
-                true
-            } else {
-                family == 0x17 && model >= 0x08 && model != 0x11
-            }
-        }
-        "GenuineIntel" => {
-            if family > 6 {
-                return true;
-            }
-            if family != 6 {
-                return false;
-            }
-            match model {
-                0x8E | 0x9E => stepping >= 0x0A,
-                0x55 => stepping >= 0x04,
-                0x66 | 0x6A | 0x6C | 0x7D | 0x7E | 0x8C | 0x8D | 0x8F | 0x97 | 0x9A => true,
-                _ => model >= 0xA0,
-            }
-        }
-        _ => false,
-    }
-}
-
-/// Evaluates whether parsed `/proc/cpuinfo` satisfies `linux-ringo` (Win11 x86-64-v3 baseline).
+/// Evaluates whether parsed `/proc/cpuinfo` satisfies `linux-ringo` standard `x86_64` baseline.
 pub fn parse_cpuinfo_text(text: &str) -> CpuCheckResult {
     let mut vendor = String::new();
     let mut model_name = String::new();
@@ -148,27 +118,11 @@ pub fn parse_cpuinfo_text(text: &str) -> CpuCheckResult {
     }
 
     let is_hypervisor = flags.contains("hypervisor");
-    let missing_flags: Vec<&'static str> = REQUIRED_WIN11_X86_64_V3_FLAGS
+    let missing_flags: Vec<&'static str> = REQUIRED_X86_64_FLAGS
         .iter()
         .copied()
         .filter(|f| !flags.contains(*f))
         .collect();
-
-    if vendor != "GenuineIntel" && vendor != "AuthenticAMD" {
-        let shown = if vendor.is_empty() { "unknown" } else { vendor.as_str() };
-        return CpuCheckResult {
-            supported: false,
-            is_hypervisor,
-            vendor: vendor.clone(),
-            model_name,
-            family,
-            model,
-            stepping,
-            missing_flags,
-            reason_ja: format!("未対応 CPU ベンダー ({shown}: Intel/AMD の Win11 対応 CPU が必須)"),
-            reason_en: format!("unsupported CPU vendor ({shown}: Win11 Intel/AMD required)"),
-        };
-    }
 
     if !missing_flags.is_empty() {
         let joined = missing_flags.join(", ");
@@ -181,27 +135,8 @@ pub fn parse_cpuinfo_text(text: &str) -> CpuCheckResult {
             model,
             stepping,
             missing_flags,
-            reason_ja: format!("x86-64-v3 命令拡張不足 ({joined})"),
-            reason_en: format!("missing required x86-64-v3 flags ({joined})"),
-        };
-    }
-
-    if !is_hypervisor && !is_win11_cpu_model(&vendor, family, model, stepping) {
-        return CpuCheckResult {
-            supported: false,
-            is_hypervisor,
-            vendor: vendor.clone(),
-            model_name,
-            family,
-            model,
-            stepping,
-            missing_flags,
-            reason_ja: format!(
-                "Win11 非対応の旧世代 CPU (family=0x{family:x}, model=0x{model:x}, stepping=0x{stepping:x})"
-            ),
-            reason_en: format!(
-                "pre-Win11 CPU unsupported (family=0x{family:x}, model=0x{model:x}, stepping=0x{stepping:x})"
-            ),
+            reason_ja: format!("x86_64 必須命令不足 ({joined})"),
+            reason_en: format!("missing required x86_64 flags ({joined})"),
         };
     }
 
@@ -214,12 +149,12 @@ pub fn parse_cpuinfo_text(text: &str) -> CpuCheckResult {
         model,
         stepping,
         missing_flags,
-        reason_ja: "Windows 11 対応 x86-64-v3 CPU を確認済み".to_string(),
-        reason_en: "verified Windows 11-compatible x86-64-v3 CPU".to_string(),
+        reason_ja: "標準 x86_64 CPU を確認済み".to_string(),
+        reason_en: "verified standard x86_64 CPU".to_string(),
     }
 }
 
-/// Checks `/proc/cpuinfo` against `linux-ringo`'s Windows 11 x86-64-v3 requirements.
+/// Checks `/proc/cpuinfo` against `linux-ringo`'s standard `x86_64` requirements.
 pub fn check_host_cpu() -> CpuCheckResult {
     match fs::read_to_string("/proc/cpuinfo") {
         Ok(text) => parse_cpuinfo_text(&text),
@@ -2544,8 +2479,11 @@ NAME="nvme0n1p5" PATH="/dev/nvme0n1p5" SIZE="1073741824" TYPE="part" FSTYPE="ntf
     }
 
     #[test]
-    fn win11_x86_64_v3_cpu_verification_matches_kernel_policy() {
-        let v3_flags = "fpu sse sse2 pni ssse3 sse4_1 sse4_2 popcnt cx16 lahf_lm movbe xsave avx f16c fma abm bmi1 avx2 bmi2";
+    fn x86_64_cpu_verification_matches_kernel_policy() {
+        let base_flags = "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 syscall nx lm";
+        let v3_flags = format!(
+            "{base_flags} pni ssse3 sse4_1 sse4_2 popcnt cx16 lahf_lm movbe xsave avx f16c fma abm bmi1 avx2 bmi2"
+        );
 
         // 1. AMD Ryzen 7 5700X3D (Zen 3, family 0x19) -> supported
         let amd_zen3 = format!(
@@ -2555,45 +2493,45 @@ NAME="nvme0n1p5" PATH="/dev/nvme0n1p5" SIZE="1073741824" TYPE="part" FSTYPE="ntf
         assert!(res_amd.supported, "{res_amd:?}");
         assert!(!res_amd.is_hypervisor);
 
-        // 2. Intel 8th Gen Coffee Lake (model 0x9E, stepping 10) -> supported
+        // 2. Intel 8th Gen Coffee Lake -> supported
         let intel_cfl = format!(
             "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 158\nmodel name\t: Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz\nstepping\t: 10\nflags\t\t: {v3_flags}\n"
         );
         assert!(parse_cpuinfo_text(&intel_cfl).supported);
 
-        // 3. Intel 6th Gen Skylake (model 0x5E, pre-Win11 bare metal despite v3 flags) -> rejected
+        // 3. Intel 6th Gen Skylake (standard x86_64 baseline supported)
         let intel_skl = format!(
-            "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 94\nmodel name\t: Intel(R) Core(TM) i7-6700K\nstepping\t: 3\nflags\t\t: {v3_flags}\n"
+            "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 94\nmodel name\t: Intel(R) Core(TM) i7-6700K\nstepping\t: 3\nflags\t\t: {base_flags}\n"
         );
         let res_skl = parse_cpuinfo_text(&intel_skl);
-        assert!(!res_skl.supported);
+        assert!(res_skl.supported);
         assert!(res_skl.missing_flags.is_empty());
 
-        // 4. AMD Zen 1 (family 0x17, model 1) -> rejected on bare metal
+        // 4. AMD Zen 1 -> supported under standard x86_64 baseline
         let amd_zen1 = format!(
-            "processor\t: 0\nvendor_id\t: AuthenticAMD\ncpu family\t: 23\nmodel\t\t: 1\nmodel name\t: AMD Ryzen 7 1700\nstepping\t: 1\nflags\t\t: {v3_flags}\n"
+            "processor\t: 0\nvendor_id\t: AuthenticAMD\ncpu family\t: 23\nmodel\t\t: 1\nmodel name\t: AMD Ryzen 7 1700\nstepping\t: 1\nflags\t\t: {base_flags}\n"
         );
-        assert!(!parse_cpuinfo_text(&amd_zen1).supported);
+        assert!(parse_cpuinfo_text(&amd_zen1).supported);
 
-        // 5. KVM guest with x86-64-v3 + hypervisor flag -> supported regardless of model ID
-        let kvm_v3 = format!(
-            "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 60\nmodel name\t: QEMU Virtual CPU\nstepping\t: 1\nflags\t\t: {v3_flags} hypervisor\n"
+        // 5. KVM guest with standard x86_64 + hypervisor flag -> supported
+        let kvm_x86_64 = format!(
+            "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 60\nmodel name\t: QEMU Virtual CPU\nstepping\t: 1\nflags\t\t: {base_flags} hypervisor\n"
         );
-        let res_kvm = parse_cpuinfo_text(&kvm_v3);
+        let res_kvm = parse_cpuinfo_text(&kvm_x86_64);
         assert!(res_kvm.supported);
         assert!(res_kvm.is_hypervisor);
 
-        // 6. Missing avx2/bmi2 -> rejected
-        let missing_avx2 = "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 158\nstepping\t: 10\nflags\t\t: fpu sse sse2 pni ssse3 sse4_1 sse4_2 popcnt cx16 lahf_lm movbe xsave avx f16c fma abm bmi1\n";
-        let res_miss = parse_cpuinfo_text(missing_avx2);
-        assert!(!res_miss.supported);
-        assert_eq!(res_miss.missing_flags, vec!["avx2", "bmi2"]);
-
-        // 7. Unsupported vendor -> rejected
+        // 6. Non-Intel/AMD 64-bit x86_64 CPU -> supported
         let other_vendor = format!(
-            "processor\t: 0\nvendor_id\t: CentaurHauls\ncpu family\t: 7\nmodel\t\t: 59\nstepping\t: 0\nflags\t\t: {v3_flags}\n"
+            "processor\t: 0\nvendor_id\t: CentaurHauls\ncpu family\t: 7\nmodel\t\t: 59\nstepping\t: 0\nflags\t\t: fpu sse sse2 lm\n"
         );
-        assert!(!parse_cpuinfo_text(&other_vendor).supported);
+        assert!(parse_cpuinfo_text(&other_vendor).supported);
+
+        // 7. 32-bit CPU missing sse2/lm -> rejected
+        let missing_x64 = "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 8\nstepping\t: 1\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse\n";
+        let res_miss = parse_cpuinfo_text(missing_x64);
+        assert!(!res_miss.supported);
+        assert_eq!(res_miss.missing_flags, vec!["sse2", "lm"]);
     }
 
     #[test]

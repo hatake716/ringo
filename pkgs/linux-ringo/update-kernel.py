@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ringo dedicated Linux kernel (linux-ringo v4) auto-update, cache check, and sync CLI.
+"""Ringo dedicated Linux kernel (linux-ringo v5) auto-update, cache check, and sync CLI.
 
 Zero external dependencies (Python 3 standard library only).
 """
@@ -377,7 +377,7 @@ def compute_recipe_hash(root: Path) -> str:
     if main_nix.is_file():
         recipe_files.append(main_nix)
     base_dir = root / "pkgs/linux-ringo"
-    for sub in ("c", "tests", "patches"):
+    for sub in ("patches",):
         sub_dir = base_dir / sub
         if not sub_dir.is_dir():
             continue

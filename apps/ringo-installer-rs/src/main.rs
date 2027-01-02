@@ -55,7 +55,7 @@ fn parse_args() -> Result<CliArgs, ExitCode> {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "ringo-installer {}\n\nUsage: ringo-installer [OPTIONS]\n  --dry-run                Run interactive Q&A without touching disks\n  --preview-banner         Print the top Ringo banner and exit\n  --check-cpu              Verify host CPU against linux-ringo Win11 x86-64-v3 baseline\n  --ringo-override <PATH>  Override inputs.ringo with a local flake path (dev/testing)\n  --state-file <PATH>      Path to resume state file for live keymap switching\n  --version                Show version",
+                    "ringo-installer {}\n\nUsage: ringo-installer [OPTIONS]\n  --dry-run                Run interactive Q&A without touching disks\n  --preview-banner         Print the top Ringo banner and exit\n  --check-cpu              Verify host CPU against linux-ringo x86_64 baseline\n  --ringo-override <PATH>  Override inputs.ringo with a local flake path (dev/testing)\n  --state-file <PATH>      Path to resume state file for live keymap switching\n  --version                Show version",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Err(ExitCode::SUCCESS);

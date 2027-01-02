@@ -39,30 +39,36 @@ let
       else
         lib.fileset.difference ringoDir (lib.fileset.unions excludedDirs);
   };
-  ringoCoreCSource = pkgs.lib.fileset.toSource {
+  ringoKernelV5Source = pkgs.lib.fileset.toSource {
     root = ../..;
     fileset = pkgs.lib.fileset.unions [
-      ../linux-ringo/c/ringo_core_types.h
-      ../linux-ringo/c/bore_core.h
-      ../linux-ringo/c/ringo_gpu_core.h
-      ../linux-ringo/c/ringo_ntsync_core.h
-      ../linux-ringo/c/ringo_zram_core.h
-      ../linux-ringo/c/ringo_power_core.h
-      ../linux-ringo/c/ringo_io_core.h
-      ../linux-ringo/c/ringo_net_core.h
-      ../linux-ringo/tests/test_ringo_core.c
+      ../linux-ringo/source.json
+      ../linux-ringo/patches/0001-linux7.4-bore-7.0.6.patch
+      ../linux-ringo/patches/0002-ringo-btrtl-fallback-fix.patch
+      ../linux-ringo/build-gpucc.py
+      ../linux-ringo/update-kernel.py
+      ../../tests/test_kernel_auto_update.py
     ];
   };
 in
 rec {
-  ringo-bore-rs = pkgs.runCommand "ringo-core-c-check" {
-    nativeBuildInputs = [ pkgs.stdenv.cc ];
+  ringo-bore-rs = pkgs.runCommand "ringo-kernel-v5-check" {
+    nativeBuildInputs = [ pkgs.python3 pkgs.git ];
   } ''
-    cp -r ${ringoCoreCSource}/pkgs/linux-ringo work
+    cp -r ${ringoKernelV5Source} work
     chmod -R u+w work
     cd work
-    cc -O2 -Wall -Wextra -Werror tests/test_ringo_core.c -o test_ringo_core
-    ./test_ringo_core
+    python3 - <<'PY'
+    import json
+    from pathlib import Path
+    meta = json.loads(Path("pkgs/linux-ringo/source.json").read_text(encoding="utf-8"))
+    assert meta["localVersion"] == "-ringo5", meta
+    assert not Path("pkgs/linux-ringo/c").exists(), "legacy c/ directory still present"
+    assert Path("pkgs/linux-ringo/patches/0001-linux7.4-bore-7.0.6.patch").is_file()
+    assert Path("pkgs/linux-ringo/patches/0002-ringo-btrtl-fallback-fix.patch").is_file()
+    PY
+    python3 -m py_compile pkgs/linux-ringo/build-gpucc.py pkgs/linux-ringo/update-kernel.py
+    python3 -m unittest discover -s tests -p 'test_kernel_auto_update.py' -v
     touch "$out"
   '';
   ringo-core-c = ringo-bore-rs;

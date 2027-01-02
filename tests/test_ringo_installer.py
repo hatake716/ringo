@@ -186,7 +186,7 @@ class RingoInstallerTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertIn("1.5.9", ver_proc.stdout)
+        self.assertIn("1.5.10", ver_proc.stdout)
 
         cpu_proc = subprocess.run(
             [str(bin_path), "--check-cpu"],
@@ -207,9 +207,12 @@ class RingoInstallerTests(unittest.TestCase):
             check=True,
         )
         self.assertIn("linux-ringo", res_empty.stdout)
-        self.assertIn("Pure C", res_empty.stdout)
-        self.assertIn("BORE-C", res_empty.stdout)
-        self.assertIn("7.4 v4-gpucc", res_empty.stdout)
+        self.assertIn("7.4 v5", res_empty.stdout)
+        self.assertIn("7.4.0-ringo5", res_empty.stdout)
+        self.assertIn("BORE 7.0.6", res_empty.stdout)
+        self.assertIn("PREEMPT_LAZY", res_empty.stdout)
+        self.assertNotIn("v4-gpucc", res_empty.stdout)
+        self.assertNotIn("x86-64-v3", res_empty.stdout)
         self.assertNotIn("BORE-RS", res_empty.stdout)
         self.assertNotIn("ThinLTO", res_empty.stdout)
         self.assertIn("ネットワーク導入", res_empty.stdout)
@@ -232,7 +235,7 @@ class RingoInstallerTests(unittest.TestCase):
         self.assertTrue(hi_mem["nixKeepOutputs"])
         self.assertEqual(hi_mem["nixCores"], 4)
         self.assertEqual(hi_mem["nixMaxJobs"], "4")
-        self.assertEqual(hi_mem["swappiness"], 150)
+        self.assertEqual(hi_mem["swappiness"], 80)
         self.assertEqual(hi_mem["thpMode"], "madvise")
         self.assertFalse(hi_mem["tmpUseZram"])
         self.assertEqual(hi_mem["vfsCachePressure"], 100)

@@ -1,0 +1,70 @@
+diff --git a/drivers/bluetooth/btrtl.c b/drivers/bluetooth/btrtl.c
+--- a/drivers/bluetooth/btrtl.c	2026-12-21 05:38:16.000000000 +0900
++++ b/drivers/bluetooth/btrtl.c	2026-12-30 12:39:18.013924896 +0900
+@@ -1086,25 +1086,29 @@
+ 
+ check_version:
+ 	ret = btrtl_vendor_read_reg16(hdev, RTL_CHIP_SUBVER, reg_val);
+-	if (ret < 0)
+-		goto err_free;
+-	lmp_subver = get_unaligned_le16(reg_val);
+-
+-	if (lmp_subver == RTL_ROM_LMP_8822B) {
+-		ret = btrtl_vendor_read_reg16(hdev, RTL_CHIP_REV, reg_val);
+-		if (ret < 0)
+-			goto err_free;
+-		hci_rev = get_unaligned_le16(reg_val);
++	if (ret == 0) {
++		lmp_subver = get_unaligned_le16(reg_val);
+ 
+-		/* 8822E */
+-		if (hci_rev == 0x000e) {
+-			hci_ver = 0x0c;
+-			lmp_ver = 0x0c;
+-			btrtl_dev->ic_info = btrtl_match_ic(lmp_subver, hci_rev,
+-							    hci_ver, hdev->bus,
+-							    chip_type);
+-			goto next;
++		if (lmp_subver == RTL_ROM_LMP_8822B) {
++			ret = btrtl_vendor_read_reg16(hdev, RTL_CHIP_REV, reg_val);
++			if (ret < 0)
++				goto err_free;
++			hci_rev = get_unaligned_le16(reg_val);
++
++			/* 8822E */
++			if (hci_rev == 0x000e) {
++				hci_ver = 0x0c;
++				lmp_ver = 0x0c;
++				btrtl_dev->ic_info = btrtl_match_ic(lmp_subver, hci_rev,
++								    hci_ver, hdev->bus,
++								    chip_type);
++				goto next;
++			}
+ 		}
++	} else {
++		rtl_dev_warn(hdev,
++			     "RTL: Read chip subver failed (%d), falling back to local version",
++			     ret);
+ 	}
+ 
+ 	skb = btrtl_read_local_version(hdev);
+@@ -1187,10 +1191,16 @@
+ 	}
+ 
+ 	ret = btrtl_vendor_read_reg16(hdev, RTL_SEC_PROJ, reg_val);
+-	if (ret < 0)
++	if (ret == -ETIMEDOUT || ret == -EOPNOTSUPP) {
++		rtl_dev_warn(hdev,
++			     "RTL: Read sec proj failed (%d), assuming key id 0",
++			     ret);
++		key_id = 0;
++	} else if (ret < 0) {
+ 		goto err_free;
+-
+-	key_id = reg_val[0];
++	} else {
++		key_id = reg_val[0];
++	}
+ 	btrtl_dev->key_id = key_id;
+ 	rtl_dev_info(hdev, "%s: key id %u", __func__, key_id);
+ 

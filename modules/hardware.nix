@@ -139,8 +139,8 @@ lib.mkMerge [
 
   ## ---- GPU ベンダー別構成: NVIDIA GeForce / RTX -----------------------------
   (lib.mkIf (gpuOn && gpuVendor == "nvidia") {
-    # proprietary / nvidia-open 使用時は Linux 7.4 Rust Nova モジュールとの PCI 競合を確実に防ぐ。
-    boot.blacklistedKernelModules = [ "nova_core" "nova_drm" ];
+    # proprietary / nvidia-open 使用時は nouveau および Linux 7.4 Rust Nova モジュールとの PCI 競合を確実に防ぐ。
+    boot.blacklistedKernelModules = [ "nouveau" "nova_core" "nova_drm" ];
     services.xserver.videoDrivers = [ "nvidia" ];
 
     hardware.nvidia = {

@@ -301,7 +301,7 @@ in
         tmpUseZram = boolOpt false "Mount /tmp on zram.";
         minFreeKbytes = intOpt 262144 "vm.min_free_kbytes value.";
         watermarkScaleFactor = intOpt 50 "vm.watermark_scale_factor value.";
-        swappiness = intOpt 150 "vm.swappiness value.";
+        swappiness = intOpt 80 "vm.swappiness value.";
         vfsCachePressure = intOpt 100 "vm.vfs_cache_pressure value.";
         unlimitedMemlock = boolOpt true "Set systemd DefaultLimitMEMLOCK=infinity.";
         ananicyEnable = boolOpt true "Enable ananicy-cpp with CachyOS rules.";

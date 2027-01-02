@@ -15,7 +15,7 @@ let
   tmpUseZram = if hiMem then hiCfg.tmpUseZram else false;
 
   # OS レベルのカーネル MM 数学的チューニング（MGLRU 下限障壁・mTHP パレート粒度・
-  # 選択的 CPU 予算拘束型 KSM・DAMON_RECLAIM 閉ループ PSI 制御）。
+  # 条件付き KSM・NVMe Kyber レイテンシ目標設定）。
   ringoMmTune = pkgs.writeShellApplication {
     name = "ringo-mm-tune";
     runtimeInputs = [ pkgs.coreutils ];
@@ -28,37 +28,60 @@ let
       }
 
       # 1. MGLRU ワーキングセット保護下限 (Denning の局所性原理)
-      write_sysfs /sys/kernel/mm/lru_gen/min_ttl_ms "${if hiMem then "2000" else "1000"}"
+      write_sysfs /sys/kernel/mm/lru_gen/min_ttl_ms "${if hiMem then "500" else "200"}"
 
       # 2. THP コンパクションストール防止 & mTHP パレート最適粒度 (32/64 KiB 中心)
       write_sysfs /sys/kernel/mm/transparent_hugepage/defrag "defer+madvise"
-      write_sysfs /sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled "${if hiMem then "inherit" else "madvise"}"
+      write_sysfs /sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled "${if hiMem then "always" else "madvise"}"
       write_sysfs /sys/kernel/mm/transparent_hugepage/hugepages-32kB/enabled "madvise"
       write_sysfs /sys/kernel/mm/transparent_hugepage/hugepages-2048kB/enabled "madvise"
 
-      # 3. 選択的・CPU 予算拘束型 KSM (smart_scan + scan-time advisor + zero pages)
+      # 3. 選択的・CPU 予算拘束型 KSM (仮想化有効時のみ稼働し、非 VM 用途のページ比較 CPU 消費を回避)
       if [ -d /sys/kernel/mm/ksm ]; then
+        ${if sp.features.virtualisation then ''
         write_sysfs /sys/kernel/mm/ksm/smart_scan "1"
         write_sysfs /sys/kernel/mm/ksm/use_zero_pages "1"
         write_sysfs /sys/kernel/mm/ksm/advisor_mode "scan-time"
         write_sysfs /sys/kernel/mm/ksm/advisor_max_cpu "${if hiMem then "2" else "1"}"
         write_sysfs /sys/kernel/mm/ksm/run "1"
+        '' else ''
+        write_sysfs /sys/kernel/mm/ksm/run "0"
+        ''}
       fi
 
-      # 4. DAMON_RECLAIM 閉ループ PSI フィードバック制御 (O(1) 確率的コールド領域回収)
-      damon_dir="/sys/module/damon_reclaim/parameters"
-      if [ -d "$damon_dir" ]; then
-        write_sysfs "$damon_dir/enabled" "N"
-        write_sysfs "$damon_dir/min_age" "${if hiMem then "300000000" else "120000000"}"
-        write_sysfs "$damon_dir/quota_ms" "10"
-        write_sysfs "$damon_dir/quota_sz" "${if hiMem then "268435456" else "134217728"}"
-        write_sysfs "$damon_dir/quota_reset_interval_ms" "1000"
-        write_sysfs "$damon_dir/wmarks_high" "${if hiMem then "350" else "500"}"
-        write_sysfs "$damon_dir/wmarks_mid" "${if hiMem then "250" else "400"}"
-        write_sysfs "$damon_dir/wmarks_low" "50"
-        write_sysfs "$damon_dir/quota_mem_pressure_us" "1000"
-        write_sysfs "$damon_dir/quota_autotune_feedback" "1"
-        write_sysfs "$damon_dir/enabled" "Y"
+      # 4. NVMe Kyber I/O スケジューラの読み取りレイテンシ目標 (1ms) を既存デバイスへ反映
+      for p in /sys/block/nvme*/queue/iosched/read_lat_nsec; do
+        write_sysfs "$p" "1000000"
+      done
+    '';
+  };
+
+  # zram-generator の disksize 設定前に多段 zstd 再圧縮アルゴリズムを登録する Pre-Setup ヘルパ。
+  ringoZramPreSetup = pkgs.writeShellApplication {
+    name = "ringo-zram-pre-setup";
+    runtimeInputs = [ pkgs.coreutils pkgs.kmod ];
+    text = ''
+      dev="''${1:-zram0}"
+      case "$dev" in
+        zram[0-9]*) ;;
+        *) exit 0 ;;
+      esac
+
+      zram_dir="/sys/block/$dev"
+      if [ ! -d "$zram_dir" ]; then
+        modprobe zram >/dev/null 2>&1 || true
+      fi
+      [ -d "$zram_dir" ] || exit 0
+
+      disksize="$(tr -d '\0\n' < "$zram_dir/disksize" 2>/dev/null || printf '0')"
+      if [ "$disksize" = "0" ]; then
+        if [ -w "$zram_dir/recomp_algorithm" ]; then
+          printf '%s\n' "algo=zstd priority=1" > "$zram_dir/recomp_algorithm" 2>/dev/null || true
+          printf '%s\n' "algo=zstd priority=2" > "$zram_dir/recomp_algorithm" 2>/dev/null || true
+        fi
+        if [ -w "$zram_dir/algorithm_params" ]; then
+          printf '%s\n' "priority=2 level=5" > "$zram_dir/algorithm_params" 2>/dev/null || true
+        fi
       fi
     '';
   };
@@ -113,14 +136,6 @@ let
         fi
       fi
 
-      # backing_dev 接続時のみゼロ解凍ライトバックを有効化して圧縮不能ページを退避
-      if [ -r "$zram_dir/backing_dev" ]; then
-        bdev="$(tr -d '\0\n' < "$zram_dir/backing_dev" 2>/dev/null || printf 'none')"
-        if [ -n "$bdev" ] && [ "$bdev" != "none" ]; then
-          write_sysfs "$zram_dir/compressed_writeback" "1"
-          write_sysfs "$zram_dir/writeback" "type=huge"
-        fi
-      fi
 
       # zsmalloc ヒステリシス・コンパクション (total >= 32 MiB かつ断片化率超過時のみ)
       if [ -r "$zram_dir/mm_stat" ]; then
@@ -389,7 +404,6 @@ lib.mkMerge [
       "vm.min_free_kbytes" = if hiMem then hiCfg.minFreeKbytes else 65536;
       "vm.compaction_proactiveness" = 20;
       "vm.max_map_count" = lib.mkIf (hiMem || sp.features.steamGaming) 2147483642;
-      "kernel.sched_autogroup_enabled" = lib.mkIf (hiMem || sp.features.strataAi) 0;
     };
 
     services.ananicy = lib.mkIf (hiMem && hiCfg.ananicyEnable) {
@@ -418,10 +432,15 @@ lib.mkMerge [
 
     fileSystems."/".options = [ "noatime" ];
 
-    # NVMe ドライブへ純 Rust BORE-IO (5 ドメイン + lzcnt p99 制御) を自動適用。
+    # NVMe ドライブへ公式 Kyber I/O スケジューラと読み取りレイテンシ目標 (1ms) を自動適用。
     services.udev.extraRules = ''
-      ACTION=="add|change", KERNEL=="nvme[0-9]n[0-9]", ATTR{queue/scheduler}="bore-io"
+      ACTION=="add|change", KERNEL=="nvme[0-9]n[0-9]", ATTR{queue/scheduler}="kyber", RUN+="${pkgs.bash}/bin/bash -c 'echo 1000000 > /sys%p/queue/iosched/read_lat_nsec 2>/dev/null || true'"
     '';
+
+    # zram-generator が disksize を設定する前に多段 zstd 再圧縮スロットを事前登録。
+    systemd.services."systemd-zram-setup@".serviceConfig.ExecStartPre = [
+      "${ringoZramPreSetup}/bin/ringo-zram-pre-setup %i"
+    ];
 
     environment.sessionVariables.MESA_SHADER_CACHE_MAX_SIZE =
       if gpuOn then gpuCfg.mesaShaderCacheMaxSize else "2G";

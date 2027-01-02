@@ -4,14 +4,14 @@
 
 # Ringo
 
-**純 Rust 製 Wayland コンポジタ × 純 Rust 製 Nix ビルドシステム (`RNIX`) × 専用 Linux 7.4 カーネル v4-gpucc (`linux-ringo`) × Liquid Glass UI × 標準搭載 AI エージェント × 自作 GTK4 アプリ群を備えた NixOS ベースのデスクトップ環境 & OS ディストリビューション**
+**純 Rust 製 Wayland コンポジタ × 純 Rust 製 Nix ビルドシステム (`RNIX`) × 専用 Linux 7.4 カーネル v5 (`linux-ringo`) × Liquid Glass UI × 標準搭載 AI エージェント × 自作 GTK4 アプリ群を備えた NixOS ベースのデスクトップ環境 & OS ディストリビューション**
 
-[![Installer ISO](https://img.shields.io/badge/Installer%20ISO-v1.5.9%20(%3C1.5%20GB)-0A84FF?logo=nixos&logoColor=white)](https://github.com/hatake716/ringo/releases/tag/installer-iso)
+[![Installer ISO](https://img.shields.io/badge/Installer%20ISO-v1.5.10%20(%3C1.5%20GB)-0A84FF?logo=nixos&logoColor=white)](https://github.com/hatake716/ringo/releases/tag/installer-iso)
 [![NixOS Flake](https://img.shields.io/badge/NixOS-Flake-5277C3?logo=nixos&logoColor=white)](flake.nix)
 [![RNIX](https://img.shields.io/badge/Nix%20Engine-RNIX%20(Pure%20Rust)-CE422B?logo=rust&logoColor=white)](pkgs/rnix.nix)
 [![Rust](https://img.shields.io/badge/Compositor%20%26%20Apps-Pure%20Rust-000000?logo=rust&logoColor=white)](desktop/ringo/shell/ringo-shell-rs/)
 [![Wayland](https://img.shields.io/badge/Display-Smithay%20Wayland%20144Hz-FFBC00?logo=wayland&logoColor=black)](desktop/ringo/shell/ringo-shell-rs/)
-[![Kernel](https://img.shields.io/badge/Kernel-Linux%207.4%20v4--gpucc%20Pure%20C%20BORE%20%2B%20GPU-2F855A?logo=linux&logoColor=white)](pkgs/linux-ringo.nix)
+[![Kernel](https://img.shields.io/badge/Kernel-Linux%207.4%20v5%20Pure%20C%20BORE%20%2B%20Hardened-2F855A?logo=linux&logoColor=white)](pkgs/linux-ringo.nix)
 [![GTK4](https://img.shields.io/badge/UI-GTK4%20%2F%20libadwaita-4A86CF?logo=gtk&logoColor=white)](desktop/ringo/apps/gtk-apps-rs/)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
@@ -44,7 +44,7 @@
         <img src="docs/assets/slides/ringo-slide-02-architecture.png" alt="Slide 02: 純 Rust 4 層コアアーキテクチャ" width="100%" />
       </a>
       <br />
-      <sub><b>02. 4 層コアアーキテクチャ</b> — Smithay 0.7 (144Hz / 純 GPU) / RNIX / linux-ringo 7.4 v4-gpucc (純 C)</sub>
+      <sub><b>02. 4 層コアアーキテクチャ</b> — Smithay 0.7 (144Hz / 純 GPU) / RNIX / linux-ringo 7.4 v5 (純 C)</sub>
     </td>
   </tr>
   <tr>
@@ -71,9 +71,9 @@
   <sub>最新ネットインストール ISO（Ringo 27.05 / v1.5.1）から新規インストールした直後の Ringo デスクトップ — ダークモード既定・Matugen 動的マルチカラー・デフォルトアプリアイコン &amp; Liquid Glass ウィジェット（16bit ピクセルアート切替対応）・Liquid Glass 透明度 61%（<code>0.61</code>）・すりガラスノッチ（カレンダー〔東京 初期地域・天気連動〕／コントロール／通知、ぼかしオン <code>22</code> / <code>44</code>・全モニター表示・初期通知ゼロ）・左端 28px 縦型バー（ワークスペース段切替＆アプリスイッチャー・凹コーナー＆初期 2 段構成）・常時表示の拡大率 2.5 初期 5 項目 Dock・自動タイリング既定オン・初期 5 ウィジェット（世界時計・時計・カレンダー・天気・<code>A-Z・あ</code> 自動並び替え対応アプリランチャー）・厳選デフォルト壁紙 10 枚・20×20 Ringo エンブレム</sub>
 </p>
 
-**Ringo** は、`gnome-shell`・`mutter`・`gjs`・`gnome-session`・`gnome-settings-daemon`・`nautilus`・`gnome-control-center`・`gnome-software` などの GNOME ランタイムを一切使わず、**純 systemd ユーザーセッション（`ringo-session`）＋ Smithay 0.7 ベースの純 Rust Wayland コンポジタ（`ringo-shell`、144Hz DRM VBlank ペーシング対応）＋ 純 GPU GSK 描画の GTK4 layer-shell デスクトップ UI（`ringo-shell-ui`）＋ Snix ベースの純 Rust Nix/NixOS ビルドシステム（`RNIX`）＋ Ringo 専用 Linux 7.4 カーネル v4-gpucc（`linux-ringo`）＋ 純 Rust / GTK4・libadwaita 製独自アプリ群**で構成されたデスクトップ環境および NixOS ディストリビューションです。
+**Ringo** は、`gnome-shell`・`mutter`・`gjs`・`gnome-session`・`gnome-settings-daemon`・`nautilus`・`gnome-control-center`・`gnome-software` などの GNOME ランタイムを一切使わず、**純 systemd ユーザーセッション（`ringo-session`）＋ Smithay 0.7 ベースの純 Rust Wayland コンポジタ（`ringo-shell`、144Hz DRM VBlank ペーシング対応）＋ 純 GPU GSK 描画の GTK4 layer-shell デスクトップ UI（`ringo-shell-ui`）＋ Snix ベースの純 Rust Nix/NixOS ビルドシステム（`RNIX`）＋ Ringo 専用 Linux 7.4 カーネル v5（`linux-ringo`）＋ 純 Rust / GTK4・libadwaita 製独自アプリ群**で構成されたデスクトップ環境および NixOS ディストリビューションです。
 
-[GitHub Releases](https://github.com/hatake716/ringo/releases/tag/installer-iso) から直接ダウンロードできる軽量ネットインストール ISO（**v1.5.9・約 676 MiB / 1.5 GB 未満**・SHA-256: `b7e9dfcaa8f23bf240f5fda2bd1d178da5ddee381de595ea2e8a402e8f1531e8`）から導入でき、導入直後から **Chromium・機能追加版 VSCodium（Ringo テーマ連携・日本語化・Nix IDE / JetBrains Product Icon Theme / Claude Code / Codex / Google Antigravity 拡張入り）・Codex・Claude Code・Antigravity（各 CLI およびデスクトップアプリ）・Chromium ベース Web アプリ 5 種（YouTube Desktop / Google カレンダー / Google マップ / Google フォト / Kindle）＋基本 Flatpak 9 種（Google Chrome・LibreOffice・Adobe Reader・Obsidian 等）** を標準搭載しています。初回起動ツアーガイド・検証済み `stable` チャネルによる安全なソフトウェアアップデート・プロンプト駆動の **Ringo SPモード** によって、AI エージェントと対話しながらお使いの PC に合わせて環境を育てられます。
+[GitHub Releases](https://github.com/hatake716/ringo/releases/tag/installer-iso) から直接ダウンロードできる軽量ネットインストール ISO（**v1.5.10・約 689 MiB / 1.5 GB 未満**・SHA-256: `77e27deac73e4b35c4e861e2c85444953868a593948251486dcc981c38016637`）から導入でき、導入直後から **Chromium・機能追加版 VSCodium（Ringo テーマ連携・日本語化・Nix IDE / JetBrains Product Icon Theme / Claude Code / Codex / Google Antigravity 拡張入り）・Codex・Claude Code・Antigravity（各 CLI およびデスクトップアプリ）・Chromium ベース Web アプリ 5 種（YouTube Desktop / Google カレンダー / Google マップ / Google フォト / Kindle）＋基本 Flatpak 9 種（Google Chrome・LibreOffice・Adobe Reader・Obsidian 等）** を標準搭載しています。初回起動ツアーガイド・検証済み `stable` チャネルによる安全なソフトウェアアップデート・プロンプト駆動の **Ringo SPモード** によって、AI エージェントと対話しながらお使いの PC に合わせて環境を育てられます。
 
 > **Note**: このリポジトリは開発用リポジトリから Ringo 環境・汎用 OS モジュール・独自アプリ群のみを自動抽出・サニタイズして一方向同期している公開リポジトリです。本ページのスクリーンショット（全 21 枚）はすべて、最新ネットインストール ISO（v1.5.1）から仮想マシン（UEFI / OVMF）へクリーンインストールした実環境で撮影しています。
 
@@ -91,13 +91,13 @@
 
 ## 最新仕様による Ringo OS の主な特徴
 
-### 1. 純 Rust Wayland コンポジタ × 純 Rust Nix (`RNIX`) × 専用 Linux 7.4 カーネル v4-gpucc (`linux-ringo`) × 超省メモリ設計
+### 1. 純 Rust Wayland コンポジタ × 純 Rust Nix (`RNIX`) × 専用 Linux 7.4 カーネル v5 (`linux-ringo`) × 超省メモリ設計
 
 - **GNOME ランタイム完全脱依存・144Hz VBlank & 純 GPU 描画**: `ringo-session` → `org.ringo.Shell@user.service` → `ringo-session.target` の純 systemd ユーザーセッションで、`ringo-shell`（Smithay 0.7）と `ringo-shell-ui`（GTK4 layer-shell）が直接起動します。`ringo-shell` は DRM ページフリップ／VBlank 完了に同期した **144Hz フレームペーシング**と不可視ウィンドウの自動スロットリングを備え、`ringo-shell-ui` のホットパス描画（ガラス背景・ガイド線・アナログ時計・ノッチ・各種ウィジェット）はすべて CPU 描画（Cairo）を介さない **純 GPU GSK レンダーノード** で滑らかに動作します。また、Chromium・Electron・Flatpak ブラウザ・Web ランチャー群にも GPU ラスタライズ／スムーズスクロール用フラグを標準適用しています。
 - **純 Rust 製 Nix / NixOS ビルドシステム (`RNIX` / [`pkgs/rnix.nix`](pkgs/rnix.nix))**: システム既定の `nix.package`・ライブ ISO・週次プリビルド・パッケージ更新ツールに至るまで C++ Nix を **RNIX (`2.28.0-rnix`)**（Snix ベース、`apps/rnix-rs`）へ完全置換しています。`nix`・`nix-build`・`nix-instantiate`・`nix-store`（`--load-db` / `--dump-db` / `--register-validity` 含む）・`nix-env`・`nix-daemon`（systemd ソケット起動対応）・`nixos-rebuild`・`nixos-option`・`nixos-version` の 15 互換コマンドを単一の純 Rust バイナリでドロップイン提供し、**出力不変の数学的ビルド最適化**（自然ラン安定マージソート `builtins.sort` 最大 489.2 倍・Aho-Corasick `replaceStrings`・AVX2 SIMD 参照スキャン・Curve25519 バッチ署名検証・CPM 優先度スケジューラ＆Kahn パイプライン展開・SQLite CTE・Crane + `mold` ThinLTO）と C++ Nix ハッシュ・ストア DB 完全互換（差分テスト検証済み）を備えます。
-- **Ringo 専用 Linux 7.4 カーネル v4-gpucc (`linux-ringo 7.4.0-ringo4-gpucc`)**: Windows 11 対応世代の `x86-64-v3` CPU（Intel 第 8 世代以降 / AMD Zen+・Zen 2 以降）に特化し、ARM/RISC-V/PowerPC/SoC/DeviceTree 等の非 x86 要素とレガシー周辺機器（旧 SCSI/HBA・幽霊 8250 UART・PC スピーカー・GSPCA・CAN/NFC/W1/FPGA/DSA・旧 FS 等）を徹底切断（`.config` `6,802` 項目 / `.ko.zst` `4,466` 本）。独自サブシステムをすべて**純 C** へ統一し（`CONFIG_RUST=n`・`LTO_NONE=y`・`UNWINDER_FRAME_POINTER=y`・`DEBUG_INFO_NONE=y`・`-pg/mcount` 無効のまま `rasdaemon`/`ananicy-cpp` 用最小トレース基盤を有効化、通常 PC・公開キャッシュでは CPU GCC 標準ビルドとしつつ `gpucc` ビルドにも互換）、**LZ4 bzImage 展開・並列メモリ初期化 (`DEFERRED_STRUCT_PAGE_INIT`)・NVMe/ext4/xHCI built-in 化・GPU 非同期並列プローブ・重量デバッグ機構撤去**による高速起動と、省電力デフォルト（`WQ_POWER_EFFICIENT_DEFAULT`・`PCIEASPM_POWERSAVE`・`SND_HDA_POWER_SAVE_DEFAULT=1`）を実装。数学最適化済み純 C 7 サブシステム（**BORE-C**〔MAD-Kalman 適応ヒステリシス・Minimax log2・EOQ 最適量子・凹クレジット〕・**Ringo GPU-C** / **連続 Lipschitz BORE-GPU Fair**〔32bit `IP_VERSION` シフト正規化・Radeon RX 7000+ RDNA3/4・GeForce RTX 3000+ `nouveau`＋プロプライエタリ KMS 調停（Rust `nova-core`/`nova-drm` 無効）・Intel Arc 全機種 `xe` 統一＋Win11 Intel iGPU Gen9.5–12 `i915` 最適化・VRAM/UMA BO ポリシー・Syncobj〕・**NTSYNC-C**〔Ski-Rental 適応スピン〕・**ZRAM-C**〔128 サンプル 3 特徴 popcnt エントロピーバイパス＆BORE 連動階層圧縮〕・**POWER-C**〔`ringo_teo` EWMA 学習＋3 段階減衰 C-state クランプ＋`NO_HZ_IDLE` tickless・階層 P-state〕・**BORE-IO**〔5 ドメイン・Little's Law PD 制御〕・**NET-C**〔`sch_fq` BORE-FQ 3 バンド分類〕）と `/dev/ntsync` ネイティブ有効化を両立します。
+- **Ringo 専用 Linux 7.4 カーネル v5 (`linux-ringo 7.4.0-ringo5`)**: 標準 `x86_64` ベースライン向けに ARM/RISC-V/PowerPC/SoC/DeviceTree 等の非 x86 要素とレガシー周辺機器（旧 SCSI/HBA・幽霊 8250 UART・PC スピーカー・GSPCA・CAN/NFC/W1/FPGA/DSA・旧 FS 等）を徹底切断し、純 C 統一・`gpucc` 互換プロファイル（`CONFIG_RUST=n`・`LTO_NONE=y`・`UNWINDER_FRAME_POINTER=y`・`DEBUG_INFO_NONE=y`・`-pg/mcount` 無効のまま `rasdaemon`/`ananicy-cpp` 用最小トレース基盤を有効化、通常 PC・公開キャッシュでは CPU GCC 標準ビルドとしつつ開発機 `gpucc` ハイブリッドビルドにも対応）を採用。CPU 脆弱性緩和策・`STACKPROTECTOR_STRONG`・`RANDOMIZE_KSTACK_OFFSET_DEFAULT`・`INIT_ON_ALLOC_DEFAULT_ON`・LSM `landlock,yama,bpf` によるセキュリティ重視構成を維持しつつ、**LZ4 bzImage 展開・並列メモリ初期化 (`DEFERRED_STRUCT_PAGE_INIT`)・NVMe/ext4/xHCI built-in 化・GPU 非同期並列プローブ・重量デバッグ機構 (`SLUB_DEBUG`・`KALLSYMS_ALL`) 撤去**による高速起動、`PREEMPT_LAZY` / `PREEMPT_DYNAMIC`（`preempt=lazy`）＋`HZ_1000`＋`RCU_BOOST_DELAY=300`、省電力バランス設定（`PCIEASPM_DEFAULT`・`WQ_POWER_EFFICIENT_DEFAULT=n`・`SND_HDA_POWER_SAVE_DEFAULT=1`）、さらに保守性と安定性を重視した **公式 Linux 7.4 C 実装＋上流公式 BORE 7.0.6**（`sched_autogroup_enabled=1` 既定・`teo`/`NO_HZ_IDLE`・`sch_fq`・`ntsync` `/dev/ntsync`・`zram` 多段 `zstd` 再圧縮・NVMe `kyber`）＋ Realtek Bluetooth (`btrtl.c`) 回避パッチを搭載します。
 - **20×20 かじられていない Ringo エンブレム SSOT & 5 色アクセント自動同期**: [`ringo-emblem-grid.txt`](desktop/ringo/shell/ringo-common/assets/ringo-emblem-grid.txt) を単一ソースとして、メニューバー左上・`greetd` + `tuigreet` ログイン画面・Plymouth 起動画面・`fastfetch`・「このコンピュータについて」・ツアーガイド・GRUB 起動画面／対話型インストーラーまで統一し、Matugen 壁紙抽出配色または固定／手動テーマと 5 色アクセントをリアルタイム同期します。
-- **洗練された初期デスクトップ設定 & 省メモリ二段 OOM 保護**: 起動直後のメモリ消費は **約 1.1〜1.5 GiB**。GPU 共有壁紙キャッシュ（`GpuWallpaperCache`）、GUI アプリの `app.slice` 分離、`session.slice` `MemoryLow`、`ringo-mm-tune`（MGLRU / mTHP / 予算拘束 KSM / `DAMON_RECLAIM`）、`ringo-zram-maintain`（ZRAM 3 階層再圧縮）、`systemd.oomd` + `earlyoom` の二段 OOM 保護、ネイティブ `ringo.portal` により RAM 8 GB ノート PC でも軽快・安定して動作します。初期設定から **ダークモード・Matugen 動的マルチカラー・デフォルトアプリアイコン & デフォルト Liquid Glass ウィジェット（16bit ピクセルアート切替対応）・外観透明度 61%・デフォルト壁紙 10 枚（`lofi-boy-landscape-3840x2160-15195.jpg` 既定＋EarthBound ミニマル壁紙追加）・すりガラス Liquid Glass ノッチ（ぼかしオン `22`/`44`・全モニター表示・天気地域「東京」初期連動・上部スクロール有効・初回 Fcitx5 通知抑止）・左端 28px 縦型バー（初期 2 段ワークスペース＋起動中アプリスイッチャー）・常時表示＆拡大率 2.5 の 5 項目 Dock（初期 5 アプリ固定）・自動タイリングモードオン・初期 5 ウィジェット（世界時計・時計・カレンダー・天気・よく使うアプリ ランチャー〔`A-Z・あ` 順対応〕）・Wi-Fi 有効・トラックパッドのナチュラルスクロール有効** ですぐに使い始められます。
+- **洗練された初期デスクトップ設定 & 省メモリ二段 OOM 保護**: 起動直後のメモリ消費は **約 1.1〜1.5 GiB**。GPU 共有壁紙キャッシュ（`GpuWallpaperCache`）、GUI アプリの `app.slice` 分離、`session.slice` `MemoryLow`、`ringo-mm-tune`（MGLRU `min_ttl_ms` / mTHP 32・64 KiB / 仮想化時限定 KSM / NVMe `kyber` `read_lat_nsec`）、`ringo-zram-pre-setup` / `ringo-zram-maintain`（`lz4` 一次＋`zstd` 多段再圧縮・`zsmalloc` 整理）、`systemd.oomd` + `earlyoom` の二段 OOM 保護、ネイティブ `ringo.portal` により RAM 8 GB ノート PC でも軽快・安定して動作します。初期設定から **ダークモード・Matugen 動的マルチカラー・デフォルトアプリアイコン & デフォルト Liquid Glass ウィジェット（16bit ピクセルアート切替対応）・外観透明度 61%・デフォルト壁紙 10 枚（`lofi-boy-landscape-3840x2160-15195.jpg` 既定＋EarthBound ミニマル壁紙追加）・すりガラス Liquid Glass ノッチ（ぼかしオン `22`/`44`・全モニター表示・天気地域「東京」初期連動・上部スクロール有効・初回 Fcitx5 通知抑止）・左端 28px 縦型バー（初期 2 段ワークスペース＋起動中アプリスイッチャー）・常時表示＆拡大率 2.5 の 5 項目 Dock（初期 5 アプリ固定）・自動タイリングモードオン・初期 5 ウィジェット（世界時計・時計・カレンダー・天気・よく使うアプリ ランチャー〔`A-Z・あ` 順対応〕）・Wi-Fi 有効・トラックパッドのナチュラルスクロール有効** ですぐに使い始められます。
 
 <p align="center">
   <img src="docs/assets/screenshots/19-tuigreet-login.png" alt="greetd + tuigreet ログイン画面" width="100%" />
@@ -130,11 +130,11 @@
 
 | 項目 | 要件 / 推奨環境 |
 |---|---|
-| **アーキテクチャ / CPU** | `x86_64`（**`x86-64-v3`**: Windows 11 対応 Intel 第 8 世代以降 / AMD Zen+・Zen 2 以降、専用 Linux 7.4 カーネル要件） |
+| **アーキテクチャ / CPU** | `x86_64`（標準 `x86_64` ベースライン、専用 Linux 7.4 カーネル要件） |
 | **メモリ (RAM)** | **8 GB 以上**（省メモリビルド＆二段 OOM 保護により 8 GB ノート PC で実用動作） |
 | **ストレージ** | **40 GB 以上**の空き容量（インストール先 SSD の `/mnt/nix/store` へ直接構築） |
 | **ネットワーク** | **必須**（ネットインストール ISO のため、導入時に有線 LAN または Wi-Fi 接続が必要） |
-| **USB メモリ** | **2 GB 以上**（ISO サイズ約 676 MiB） |
+| **USB メモリ** | **2 GB 以上**（ISO サイズ約 689 MiB） |
 | **ブート方式** | UEFI（推奨・単独導入時は `/boot` ESP 1024 MiB）および Legacy BIOS / デュアルブート（GRUB2 + `os-prober`）両対応 |
 
 ---
@@ -146,9 +146,9 @@
 #### 1-1. ISO イメージとチェックサムのダウンロード
 
 - **リリースページ**: [github.com/hatake716/ringo/releases/tag/installer-iso](https://github.com/hatake716/ringo/releases/tag/installer-iso)（[Releases Latest](https://github.com/hatake716/ringo/releases/latest)）
-- **ISO イメージ（約 676 MiB / 1.5 GB 未満）**: [`ringo-installer-27.05.20261231.11059ad-x86_64-linux.iso`](https://github.com/hatake716/ringo/releases/download/installer-iso/ringo-installer-27.05.20261231.11059ad-x86_64-linux.iso)
+- **ISO イメージ（約 689 MiB / 1.5 GB 未満）**: [`ringo-installer-27.05.20261231.11059ad-x86_64-linux.iso`](https://github.com/hatake716/ringo/releases/download/installer-iso/ringo-installer-27.05.20261231.11059ad-x86_64-linux.iso)
 - **SHA-256 チェックサム**: [`ringo-installer-27.05.20261231.11059ad-x86_64-linux.iso.sha256`](https://github.com/hatake716/ringo/releases/download/installer-iso/ringo-installer-27.05.20261231.11059ad-x86_64-linux.iso.sha256)
-  - 期待値: `b7e9dfcaa8f23bf240f5fda2bd1d178da5ddee381de595ea2e8a402e8f1531e8`
+  - 期待値: `77e27deac73e4b35c4e861e2c85444953868a593948251486dcc981c38016637`
 
 ダウンロード後、破損や改ざんがないか SHA-256 を検証してください。
 
@@ -197,7 +197,7 @@ Get-FileHash .\ringo-installer-27.05.20261231.11059ad-x86_64-linux.iso -Algorith
   <sub>Ringo OS インストール実行画面 (v1.5.1) — 画面最下部に固定された 4 行のライブ進捗バー（DECSTBM）により、パッケージ取得・展開・ブートローダー構成の進行率と動作状況をリアルタイム確認</sub>
 </p>
 
-1. **USB メモリから PC を起動**: PC のブートメニューから USB メモリを選択して起動すると、専用ピクセルアート GRUB メニューを経て `cage + foot`（DRM 非対応環境は Linux VT へ自動フォールバック）上で外部クレート 0 の純 Rust 対話型インストーラー（**`ringo-installer` v1.5.9**）が自動起動します。ライブ環境自体は x86-64 PC 向け厳選ファームウェアと `linux-ringo 7.4 v4-gpucc`・PGO/BOLT 最適化済み `gitMinimal` 版 RNIX（C++ Nix 準拠エラーコード＋OS 言語別改善ガイド対応）で構成され、**約 676 MiB（1.5 GB 未満）** で軽快に立ち上がります。
+1. **USB メモリから PC を起動**: PC のブートメニューから USB メモリを選択して起動すると、専用ピクセルアート GRUB メニューを経て `cage + foot`（DRM 非対応環境は Linux VT へ自動フォールバック）上で外部クレート 0 の純 Rust 対話型インストーラー（**`ringo-installer` v1.5.10**）が自動起動します。ライブ環境自体は x86-64 PC 向け厳選ファームウェアと `linux-ringo 7.4 v5`・PGO/BOLT 最適化済み `gitMinimal` 版 RNIX（C++ Nix 準拠エラーコード＋OS 言語別改善ガイド対応）で構成され、**約 689 MiB（1.5 GB 未満）** で軽快に立ち上がります。
 2. **8 ステップの対話設定に回答**:
    - **Step 1 / 2**: 言語（日本語 / English）・キーボード配列（`jp` / `us` — 変更時は `cage` の XKB 配列も即座に再起動反映）
    - **Step 3**: ネットワーク接続（有線 LAN の `cache.nixos.org` / Ringo キャッシュ到達確認、またはスクロール＆電波強度順ソート対応の Wi-Fi スキャン／非公開 SSID／`nmtui`）
@@ -210,7 +210,7 @@ Get-FileHash .\ringo-installer-27.05.20261231.11059ad-x86_64-linux.iso -Algorith
 
 ### 方法 2：ISO イメージを手元でビルドする
 
-自分で Flake から ISO を生成したい場合は、以下のコマンドで同一のネットインストール ISO（`約 676 MiB`）をビルドできます。
+自分で Flake から ISO を生成したい場合は、以下のコマンドで同一のネットインストール ISO（`約 689 MiB`）をビルドできます。
 
 - **前提**: `x86_64` 環境、空きストレージ 15〜20 GB 以上、メモリ 8 GB 以上（キャッシュから組み立てるため軽量）
 
@@ -570,7 +570,7 @@ Ringo の標準デスクトップアプリ群は、すべて **純 Rust + GTK4 /
 - **電卓（`ringo-calculator-rs`）**: 標準電卓と **関数電卓モード**（`sin`/`cos`/`tan`/`ln`/`log`/`√`/`xʸ`/`π`/`e`/`ans`・DEG/RAD 切替）をワンクリック切替。数式のキーボード直接入力・計算履歴・結果ワンクリックコピーに対応。
 - **画像ビューアー（`ringo-image-viewer-rs`）**: 高速なフィット／ズーム表示、90 度回転、同一ディレクトリ内画像の連続ギャラリー送り、解像度・ファイルサイズ HUD 表示に対応。
 - **PDF ビューアー（`ringo-pdf-viewer-rs`）**: Poppler ネイティブ描画による鮮明な表示、幅フィット／ページフィット／手動ズーム、本文検索バー、目次・サムネイルサイドバーを搭載。
-- **このコンピュータについて（`about-this-computer-rs`）**: 左上 Ringo エンブレムメニューから起動し、機種・CPU・GPU・メモリ・起動ディスク容量・Ringo OS バージョン・Wayland コンポジタ・`Linux 7.4.0-ringo4-gpucc` カーネル情報を一目で確認できます。
+- **このコンピュータについて（`about-this-computer-rs`）**: 左上 Ringo エンブレムメニューから起動し、機種・CPU・GPU・メモリ・起動ディスク容量・Ringo OS バージョン・Wayland コンポジタ・`Linux 7.4.0-ringo5` カーネル情報を一目で確認できます。
 
 ### 8. メディア・連係・AI 共有記憶アプリ（ミュージック・ファイル共有・Android ミラーリング・AI 共有記憶）
 
@@ -590,9 +590,9 @@ Ringo の標準デスクトップアプリ群は、すべて **純 Rust + GTK4 /
 
 | パッケージ名 | 特徴・役割 |
 |---|---|
-| `linux-ringo` | Ringo 専用 Linux 7.4 カーネル v4-gpucc (`7.4.0-ringo4-gpucc`・ソース定義は `pkgs/linux-ringo/source.json`・`update-kernel.py` と `build-kernel-candidate.yml` による最新安定版の自動ビルド＆キャッシュ配布対応・Win11 x86-64-v3 限定・非 x86/レガシー切断・LZ4+並列ページ初期化+GPU 非同期プローブ高速起動・純 C 統一〔`CONFIG_RUST=n`・`LTO_NONE=y`・CPU GCC 標準ビルド＆`gpucc` 互換プロファイル〕・数学最適化純 C 7 サブシステム〔`BORE-C` (MAD-Kalman)・`Ringo GPU-C` (`IP_VERSION` 正規化/`nouveau`+プロプライエタリ調停/`xe`+`i915`・VRAM/UMA 保護)・`NTSYNC-C` (Ski-Rental)・`ZRAM-C` (128 サンプルエントロピーバイパス)・`POWER-C` (`ringo_teo`/tickless EDP)・`BORE-IO` (5 ドメイン PD 制御)・`NET-C` (`sch_fq` BORE-FQ)〕・`/dev/ntsync`) |
+| `linux-ringo` | Ringo 専用 Linux 7.4 カーネル v5 (`7.4.0-ringo5`・ソース定義は `pkgs/linux-ringo/source.json`・`update-kernel.py` と `build-kernel-candidate.yml` による最新安定版の自動ビルド＆キャッシュ配布対応・標準 `x86_64`・非 x86/レガシー切断・LZ4+並列ページ初期化+GPU 非同期プローブ高速起動・純 C 統一〔`CONFIG_RUST=n`・`LTO_NONE=y`・CPU GCC 標準ビルド＆`gpucc` 互換プロファイル〕・セキュリティ重視構成〔CPU 脆弱性緩和・スタック保護・LSM `landlock,yama,bpf`〕・`PREEMPT_LAZY` (`preempt=lazy`)・公式 Linux 7.4 C 実装＋上流公式 **BORE 7.0.6**＋`btrtl.c` 回避パッチ＋`teo`/`sch_fq`/`ntsync` `/dev/ntsync`/`zram` 多段再圧縮/NVMe `kyber`) |
 | `rnix` | Snix ベースの純 Rust 製 Nix / NixOS ビルドシステム (`2.28.0-rnix`・15 互換 CLI & `nix-daemon`・C++ Nix 準拠エラーコード＆OS 言語別診断ガイダンス・出力不変の数学的ビルド最適化・C++ Nix ハッシュ完全互換) |
-| `ringo-installer-rs` | 対話型ターミナルインストーラー **v1.5.9**（外部クレート 0 の純 Rust・8 ステップ対話・スクロール＆電波順 Wi-Fi 接続・DECSTBM 固定 4 行進捗バー・選択言語の RNIX 診断伝播・デュアルブート対応・Win11 CPU 判定・SSD 直接ビルド＆薄いホスト Flake 生成） |
+| `ringo-installer-rs` | 対話型ターミナルインストーラー **v1.5.10**（外部クレート 0 の純 Rust・8 ステップ対話・スクロール＆電波順 Wi-Fi 接続・DECSTBM 固定 4 行進捗バー・選択言語の RNIX 診断伝播・デュアルブート対応・x86_64 CPU 判定・SSD 直接ビルド＆薄いホスト Flake 生成） |
 | `x-viewer-rs` | GTK4 + WebKitGTK 6.0 製マルチカラム X ビューアー（Ringo Liquid Glass UI 統合・投稿コンポーザー・ライト/ダーク両対応・`Super + Shift + X`） |
 | `cleanup-temp-rs` | 一時ファイル・キャッシュを並列集計し安全に整理する高速 CLI（`cleanup-temp`） |
 | `package-update-rs` | 独自パッケージの台帳検証・並列更新チェック・ハッシュ更新・GitHub 同期エンジン（`package-update`） |
@@ -755,11 +755,11 @@ sudo nixos-rebuild switch --rollback
 │   ├── mk-host.nix             # 薄いホストビルダー（ringo.lib.mkHost）
 │   └── install-config.nix      # インストール設定 (ringo-install.json) ローダー
 ├── desktop/ringo/              # Ringo デスクトップ環境本体（core / shell / extensions / apps [30 クレート] / modules / ui / themes / wallpapers / docs）
-├── apps/                       # RNIX (rnix-rs)・インストーラー (v1.5.9)・周辺機器設定・X ビューアー・常駐サービス・OS ツール群
-├── pkgs/                       # 独自パッケージレシピ (56 件)・RNIX (rnix.nix)・専用カーネル (linux-ringo v4-gpucc)・パッチ・検証チェック
+├── apps/                       # RNIX (rnix-rs)・インストーラー (v1.5.10)・周辺機器設定・X ビューアー・常駐サービス・OS ツール群
+├── pkgs/                       # 独自パッケージレシピ (56 件)・RNIX (rnix.nix)・専用カーネル (linux-ringo v5)・パッチ・検証チェック
 ├── modules/                    # Ringo OS 汎用 NixOS モジュール & SPモード定義
 ├── profiles/ringo-sp.nix       # Ringo SPモード有効化プロファイル
-├── installer/iso.nix           # 1.5 GB 未満（約 676 MiB）ハイブリッド UEFI / Legacy BIOS ネットインストールメディア定義
+├── installer/iso.nix           # 1.5 GB 未満（約 689 MiB）ハイブリッド UEFI / Legacy BIOS ネットインストールメディア定義
 ├── home/ringo-user.nix         # 汎用ユーザー向け Home Manager 設定
 ├── tests/                      # インストーラー・ホスト互換フィクスチャ・単体テスト
 └── docs/                       # ドキュメント・Ringo マーク・特徴紹介スライド 4 枚・実機スクリーンショット 21 枚（docs/assets/*, AGENT-MEMORY.md）

@@ -67,7 +67,7 @@ in
   # mount monitor の次の処理を待ち、systemd-binfmt → sysinit が約 1 秒止まる。
   systemd.targets.sysinit.wants = [ "proc-sys-fs-binfmt_misc.mount" ];
 
-  # Ringo 専用 Linux 7.4 カーネル v4-gpucc (7.4.0-ringo4-gpucc: 非x86/レガシー切断・LZ4高速起動・tickless EDP省電力・純 C 7 サブシステム & gpucc ビルド対応)。
+  # Ringo 専用 Linux 7.4 カーネル v5 (7.4.0-ringo5: 公式 C / 上流公式 BORE 7.0.6 + PREEMPT_LAZY + ハイブリッド gpucc ビルド対応)。
   boot.kernelPackages =
     pkgs.localPackages.linux-ringo.passthru.linuxPackages
       or (pkgs.linuxPackagesFor pkgs.localPackages.linux-ringo);
@@ -165,8 +165,10 @@ in
   '';
 
   boot.kernelParams = [
-    # デスクトップの応答性を優先するフルプリエンプション。
-    "preempt=full"
+    # サーバー／AI 処理のスループットとデスクトップ応答性を両立する Lazy プリエンプション。
+    "preempt=lazy"
+    # 主要 GPU ドライバの非同期プローブでブート時の直列初期化待ちを短縮。
+    "driver_async_probe=amdgpu,i915,xe"
     # Transparent Huge Pages: 8 GB 既定では madvise、SP 高メモリチューニング時は設定値 (既定 madvise)。
     "transparent_hugepage=${thpMode}"
   ]
@@ -179,15 +181,13 @@ in
     "amdgpu.no_system_mem_limit=1"
   ]
   ++ lib.optionals (gpuOn && gpuVendor == "intel" && gpuCfg.intelGuCEnable) [
-    # 非 Arc Intel iGPU 向け GuC/HuC 有効化および FBC 帯域省電力最適化
-    # (Intel Arc 全機種は Ringo GPU-RS によりモダン xe へ自動ルーティング)。
+    # Intel iGPU 向け GuC/HuC 有効化および FBC 帯域省電力最適化。
     "i915.enable_guc=3"
     "i915.enable_fbc=1"
   ]
   ++ lib.optionals (gpuOn && gpuVendor == "nvidia") [
     # Wayland コンポジタ向け NVIDIA DRM KMS / フレームバッファ有効化。
-    # Ringo GPU バックエンド調停を proprietary へ設定し、nouveau との PCI 競合を防止する。
-    "ringo_gpu.nvidia_backend=proprietary"
+    # nouveau との PCI 競合防止は modules/hardware.nix のブラックリスト設定で実施する。
     "nvidia-drm.modeset=1"
     "nvidia-drm.fbdev=1"
   ]
